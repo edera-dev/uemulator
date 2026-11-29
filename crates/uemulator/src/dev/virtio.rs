@@ -457,6 +457,12 @@ impl Queue {
         if entries.is_empty() {
             return;
         }
+        // The driver may move the rings after the last `pop` (a fenced GPU command completes
+        // later); the address sums below must not overflow, so check them again.
+        if !self.rings_in_ram(mem) {
+            self.broken = true;
+            return;
+        }
         let used_idx = mem.read_u16(self.used + USED_IDX);
         let mut next = used_idx;
         for &(head, len) in entries {
@@ -2767,6 +2773,23 @@ mod tests {
         assert_eq!(used_entry(&q.ram, USED0, 0), (0, 1));
         assert_eq!(used_entry(&q.ram, USED0, 1), (2, 22));
         assert!(q.queue.interrupt_due);
+    }
+
+    #[test]
+    fn push_used_all_with_the_rings_moved_out_of_ram_breaks_the_queue() {
+        for event_idx in [false, true] {
+            let mut q = if event_idx {
+                QueueRig::with_ring_features(4)
+            } else {
+                QueueRig::new(4)
+            };
+            q.queue.avail = 0xffff_ffff_ffff_fff0;
+            q.queue.used = 0xffff_ffff_ffff_fff0;
+            let mut mem = test_mem(&mut q.ram);
+            q.queue.push_used_all(&mut mem, &[(0, 0)]);
+            assert!(q.queue.broken, "event_idx {event_idx}");
+            assert!(!q.queue.interrupt_due);
+        }
     }
 
     #[test]
