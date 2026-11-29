@@ -19,6 +19,8 @@ mod hierarchy;
 #[cfg(test)]
 mod key_tests;
 mod nv;
+#[cfg(test)]
+mod nv_tests;
 mod object;
 #[cfg(test)]
 mod object_tests;

@@ -81,13 +81,16 @@ const fn flushing(command: CommandSpec) -> CommandSpec {
 }
 
 /// Sorted by code: `TPM_CAP_COMMANDS` lists them in this order.
-const COMMANDS: [CommandSpec; 53] = [
+const COMMANDS: [CommandSpec; 56] = [
     spec(CC_EVICT_CONTROL, 2, 1, 0),
     spec(CC_NV_UNDEFINE_SPACE, 2, 1, 0),
     spec(CC_CLEAR, 1, 1, 0),
     decrypting(spec(CC_HIERARCHY_CHANGE_AUTH, 1, 1, 0)),
     decrypting(spec(CC_NV_DEFINE_SPACE, 1, 1, 0)),
     encrypting(decrypting(spec(CC_CREATE_PRIMARY, 1, 1, 1))),
+    spec(CC_NV_INCREMENT, 2, 1, 0),
+    spec(CC_NV_SET_BITS, 2, 1, 0),
+    decrypting(spec(CC_NV_EXTEND, 2, 1, 0)),
     decrypting(spec(CC_NV_WRITE, 2, 1, 0)),
     spec(CC_DICTIONARY_ATTACK_LOCK_RESET, 1, 1, 0),
     decrypting(spec(CC_PCR_EVENT, 1, 1, 0)),
@@ -287,6 +290,8 @@ pub(crate) struct Tpm {
     pub(super) objects: Vec<Object>,
     pub(super) sessions: Vec<AuthSession>,
     pub(super) nv: Vec<NvIndex>,
+    /// The floor a new counter index starts from (`nv.rs`); mirrors the store.
+    pub(super) max_nv_counter: u64,
     next_transient: u32,
     pub(super) next_session: u32,
     pub(super) random: Random,
@@ -381,6 +386,7 @@ impl Tpm {
             objects: Vec::new(),
             sessions: Vec::new(),
             nv: Vec::new(),
+            max_nv_counter: 0,
             next_transient: TRANSIENT_FIRST,
             next_session: 0,
             random,
@@ -676,6 +682,9 @@ impl Tpm {
             CC_NV_READ_PUBLIC => self.nv_read_public(handles[0], parameters),
             CC_NV_READ => self.nv_read(handles[1], parameters),
             CC_NV_WRITE => self.nv_write(handles[1], parameters),
+            CC_NV_INCREMENT => self.nv_increment(handles[1], parameters),
+            CC_NV_SET_BITS => self.nv_set_bits(handles[1], parameters),
+            CC_NV_EXTEND => self.nv_extend(handles[1], parameters),
             CC_CLEAR => self.clear(handles[0], parameters),
             CC_HIERARCHY_CHANGE_AUTH => self.hierarchy_change_auth(handles[0], parameters),
             CC_DICTIONARY_ATTACK_LOCK_RESET => {

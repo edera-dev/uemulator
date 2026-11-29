@@ -337,6 +337,11 @@ impl Tpm {
         let loaded_sessions = self.loaded_session_count() as u32;
         let active_sessions = self.sessions.len() as u32;
         let persistent = self.persistent_count() as u32;
+        let counters = self
+            .nv
+            .iter()
+            .filter(|index| index.index_type() == super::nv::NT_COUNTER)
+            .count() as u32;
         let buffer = super::DATA_BUFFER_BYTES as u32;
         vec![
             (PT_FAMILY_INDICATOR, FAMILY_2_0),
@@ -404,8 +409,11 @@ impl Tpm {
                 PT_HR_PERSISTENT_AVAIL,
                 MAX_PERSISTENT_OBJECTS as u32 - persistent.min(MAX_PERSISTENT_OBJECTS as u32),
             ),
-            (PT_NV_COUNTERS, 0),
-            (PT_NV_COUNTERS_AVAIL, 0),
+            (PT_NV_COUNTERS, counters),
+            (
+                PT_NV_COUNTERS_AVAIL,
+                (super::nv::MAX_NV_INDICES - self.nv.len().min(super::nv::MAX_NV_INDICES)) as u32,
+            ),
             (PT_ALGORITHM_SET, 0),
             (PT_LOADED_CURVES, 1),
             (PT_LOCKOUT_COUNTER, 0),

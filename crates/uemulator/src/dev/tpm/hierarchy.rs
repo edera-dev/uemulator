@@ -197,6 +197,7 @@ impl Tpm {
                 self.nv.push(index);
             }
         }
+        self.load_nv_counter_max();
     }
 
     pub(super) fn save_state(&mut self) -> Result<(), u32> {
@@ -204,7 +205,7 @@ impl Tpm {
         self.store_set(STATE_KEY, &encoded)
     }
 
-    fn store_get(&self, key: Vec<u8>) -> Option<Vec<u8>> {
+    pub(super) fn store_get(&self, key: Vec<u8>) -> Option<Vec<u8>> {
         self.store.lock().unwrap().get(&key)
     }
 
