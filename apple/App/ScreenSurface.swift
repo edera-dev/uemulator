@@ -146,12 +146,15 @@ enum HIDUsage {
     static let space: UInt16 = 0x2C
     // F1 to F12 are consecutive from here.
     static let f1: UInt16 = 0x3A
+    // Delete Forward, the Delete key of a full keyboard; 0x2A (backspace) is Delete on a Mac's.
+    static let deleteForward: UInt16 = 0x4C
     static let right: UInt16 = 0x4F
     static let left: UInt16 = 0x50
     static let down: UInt16 = 0x51
     static let up: UInt16 = 0x52
     static let leftControl: UInt16 = 0xE0
     static let leftShift: UInt16 = 0xE1
+    static let leftAlt: UInt16 = 0xE2
 
     // A character the iOS software keyboard typed, as the key and whether it needs shift on a US
     // layout. Nil for what a US keyboard cannot type.

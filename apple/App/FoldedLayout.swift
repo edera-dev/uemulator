@@ -140,6 +140,9 @@ struct FoldedControls: View {
                     .fixedSize()
                 }
                 Spacer(minLength: 0)
+                if model.definition.display.hasScreen {
+                    CtrlAltDeleteButton(model: model)
+                }
                 Button(keyboardShown ? "Hide Keyboard" : "Keyboard",
                        systemImage: keyboardShown ? "keyboard.chevron.compact.down" : "keyboard") {
                     setKeyboard(!keyboardShown)
