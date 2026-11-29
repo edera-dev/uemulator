@@ -24,6 +24,19 @@ const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 /// IOMMU's page tables do not map, and every transfer faults.
 const VIRTIO_F_ACCESS_PLATFORM: u64 = 1 << 33;
 
+/// Feature bit 28: a chain may end in one descriptor whose buffer is a table of further
+/// descriptors (virtio 1.x 2.7.5.3). Offered on every device; Linux then puts a multi-segment
+/// request in one ring slot instead of one slot per segment.
+const VIRTIO_RING_F_INDIRECT_DESC: u64 = 1 << 28;
+
+/// Feature bit 29: the driver asks for interrupts with `used_event` (after the available ring)
+/// instead of the `NO_INTERRUPT` flag, and the device asks for kicks with `avail_event` (after
+/// the used ring) (virtio 1.x 2.7.7, 2.7.10).
+const VIRTIO_RING_F_EVENT_IDX: u64 = 1 << 29;
+
+/// Ring features every device offers, since the queue code implements them for all of them.
+const RING_FEATURES: u64 = VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX;
+
 /// Device status bits (virtio "device status field"). ACKNOWLEDGE (1) and DRIVER (2) are not
 /// checked, the driver sets them and we just store them.
 const STATUS_DRIVER_OK: u8 = 4;
@@ -117,10 +130,14 @@ pub(crate) const DESC_F_NEXT: u16 = 1;
 /// Buffer is device-writable (otherwise device-readable).
 pub(crate) const DESC_F_WRITE: u16 = 2;
 const DESC_F_INDIRECT: u16 = 4;
+/// Most descriptors one indirect table may hold. Bounds the host allocation for a table the
+/// guest sizes; QEMU's limit (`VIRTQUEUE_MAX_SIZE`). Linux sizes a table by the request's
+/// segments, not by the queue size, so this must stay above virtio-blk's `SEG_MAX` + 2.
+const INDIRECT_MAX_ENTRIES: u64 = 1024;
 /// Available ring: flags u16, idx u16, ring[size] of u16 head indices, used_event u16. Used ring:
-/// flags u16, idx u16, ring[size] of {id u32, len u32}, avail_event u16. Only the available
-/// ring's `NO_INTERRUPT` flag is honored; the used ring flags are not read and event idx is
-/// not negotiated.
+/// flags u16, idx u16, ring[size] of {id u32, len u32}, avail_event u16. Without event idx only
+/// the available ring's `NO_INTERRUPT` flag is honored; with it only `used_event` is. The used
+/// ring's flags are never written: `avail_event` is how this device asks for kicks.
 const AVAIL_FLAGS: u64 = 0;
 const AVAIL_F_NO_INTERRUPT: u16 = 1;
 const AVAIL_IDX: u64 = 2;
@@ -152,6 +169,56 @@ pub(crate) struct Queue {
     /// A completion was published since the transport last looked and the driver did not
     /// suppress interrupts for it.
     pub interrupt_due: bool,
+    /// `VIRTIO_RING_F_INDIRECT_DESC` was negotiated; without it an indirect descriptor breaks
+    /// the queue.
+    pub indirect_desc: bool,
+    /// `VIRTIO_RING_F_EVENT_IDX` was negotiated. Saved with the queue: a restored queue that
+    /// forgot it would stop writing `avail_event`, and the guest would stop kicking.
+    pub event_idx: bool,
+}
+
+/// One 16-byte descriptor, from the queue's table or from an indirect one.
+struct Descriptor {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+impl Descriptor {
+    fn read(mem: &GuestMem, at: u64) -> Option<Descriptor> {
+        let mut bytes = [0u8; DESC_SIZE as usize];
+        if !mem.read(at, &mut bytes) {
+            return None;
+        }
+        let field = |offset: u64, width: usize| {
+            let start = offset as usize;
+            let mut value = [0u8; 8];
+            value[..width].copy_from_slice(&bytes[start..start + width]);
+            u64::from_le_bytes(value)
+        };
+        Some(Descriptor {
+            addr: field(DESC_ADDR, 8),
+            len: field(DESC_LEN, 4) as u32,
+            flags: field(DESC_FLAGS, 2) as u16,
+            next: field(DESC_NEXT, 2) as u16,
+        })
+    }
+
+    /// The buffer as a segment; None if it is not wholly in RAM.
+    fn segment(&self, mem: &GuestMem) -> Option<Segment> {
+        mem.contains(self.addr, self.len as u64).then_some(Segment {
+            addr: self.addr,
+            len: self.len,
+            device_writable: self.flags & DESC_F_WRITE != 0,
+        })
+    }
+}
+
+/// `vring_need_event` (virtio 1.x 2.7.10): the other side asked to be told once index `event`
+/// was passed, and moving the index from `old` to `new` passed it. Everything wraps at 65536.
+fn need_event(event: u16, new: u16, old: u16) -> bool {
+    new.wrapping_sub(event).wrapping_sub(1) < new.wrapping_sub(old)
 }
 
 pub(crate) struct Segment {
@@ -283,17 +350,35 @@ impl Queue {
             && mem.contains(self.used, RING_FIXED_BYTES + USED_ENTRY_SIZE * size)
     }
 
+    /// `used_event` trails the available ring, `avail_event` the used ring.
+    fn used_event_addr(&self) -> u64 {
+        self.avail + AVAIL_RING + AVAIL_ENTRY_SIZE * self.size as u64
+    }
+
+    fn avail_event_addr(&self) -> u64 {
+        self.used + USED_RING + USED_ENTRY_SIZE * self.size as u64
+    }
+
     /// Takes the next available chain. A malformed queue (available index further ahead than
-    /// the ring is long, head or `next` index out of range, descriptor loop, indirect
-    /// descriptor, buffer outside RAM) is not worked around: the queue is marked `broken` and
-    /// yields nothing from then on.
-    pub fn pop(&mut self, mem: &GuestMem) -> Option<Chain> {
+    /// the ring is long, head or `next` index out of range, descriptor loop, a malformed or
+    /// unnegotiated indirect table, buffer outside RAM) is not worked around: the queue is
+    /// marked `broken` and yields nothing from then on.
+    pub fn pop(&mut self, mem: &mut GuestMem) -> Option<Chain> {
         if !self.ready() || self.broken {
             return None;
         }
         if !self.rings_in_ram(mem) {
             self.broken = true;
             return None;
+        }
+        if self.event_idx {
+            // Ask for a kick as soon as the driver publishes the entry after the ones consumed.
+            // Written before `idx` is read, and `write` fences: a driver that publishes after
+            // that read sees this value and kicks, one that published before it is seen here.
+            // Never writing it would leave 0 there and Linux would all but stop kicking. A
+            // device that stops before the ring is empty (or rewinds) leaves it behind; those
+            // queues are all serviced by `poll` too.
+            mem.write_u16(self.avail_event_addr(), self.last_avail);
         }
         let Some(avail_idx) = mem.try_read_u16(self.avail + AVAIL_IDX) else {
             self.broken = true;
@@ -322,7 +407,9 @@ impl Queue {
         Some(Chain { head, segs })
     }
 
-    /// Gathers the segments of the chain starting at `head`; None if it is malformed.
+    /// Gathers the segments of the chain starting at `head`; None if it is malformed. The chain
+    /// is zero or more descriptors of the queue's table and, with indirect descriptors, possibly
+    /// one last descriptor pointing at a table (the device requirement of 2.7.5.3.2).
     fn walk_chain(&self, mem: &GuestMem, head: u16) -> Option<Vec<Segment>> {
         let mut segs = Vec::new();
         let mut current = head;
@@ -332,26 +419,20 @@ impl Queue {
             if current >= self.size {
                 return None;
             }
-            let desc = self.desc + DESC_SIZE * current as u64;
-            let flags = mem.try_read_u16(desc + DESC_FLAGS)?;
-            // VIRTIO_RING_F_INDIRECT_DESC is not offered.
-            if flags & DESC_F_INDIRECT != 0 {
-                return None;
-            }
-            let addr = mem.try_read_u64(desc + DESC_ADDR)?;
-            let len = mem.try_read_u32(desc + DESC_LEN)?;
-            if !mem.contains(addr, len as u64) {
-                return None;
-            }
-            segs.push(Segment {
-                addr,
-                len,
-                device_writable: flags & DESC_F_WRITE != 0,
-            });
-            if flags & DESC_F_NEXT == 0 {
+            let descriptor = Descriptor::read(mem, self.desc + DESC_SIZE * current as u64)?;
+            if descriptor.flags & DESC_F_INDIRECT != 0 {
+                // The driver may not set NEXT with INDIRECT, so the table ends the chain.
+                if !self.indirect_desc || descriptor.flags & DESC_F_NEXT != 0 {
+                    return None;
+                }
+                walk_indirect_table(mem, &descriptor, &mut segs)?;
                 return Some(segs);
             }
-            current = mem.try_read_u16(desc + DESC_NEXT)?;
+            segs.push(descriptor.segment(mem)?);
+            if descriptor.flags & DESC_F_NEXT == 0 {
+                return Some(segs);
+            }
+            current = descriptor.next;
         }
         None
     }
@@ -385,15 +466,53 @@ impl Queue {
             next = next.wrapping_add(1);
         }
         mem.write_u16(self.used + USED_IDX, next);
-        // Read after publishing `idx`, as the spec orders it: the driver may toggle the flag
-        // concurrently and we must see the value that applies to this completion.
-        let suppressed = mem.read_u16(self.avail + AVAIL_FLAGS) & AVAIL_F_NO_INTERRUPT != 0;
-        self.interrupt_due |= !suppressed;
+        // Read after publishing `idx` (the write fences), as the spec orders it: the driver may
+        // change its mind concurrently and we must see the value that applies to this
+        // completion. With event idx the flag means nothing (2.7.7.2: the device must ignore
+        // it); `used_event` asks for an interrupt once the used index passes it.
+        let wanted = if self.event_idx {
+            need_event(mem.read_u16(self.used_event_addr()), next, used_idx)
+        } else {
+            mem.read_u16(self.avail + AVAIL_FLAGS) & AVAIL_F_NO_INTERRUPT == 0
+        };
+        self.interrupt_due |= wanted;
     }
 }
 
-/// A virtio device model behind a PCI `Transport`. The callbacks return true when buffers
-/// were completed (or config changed) and the guest should get an interrupt.
+/// Appends the segments of the indirect table `table` points at (2.7.5.3). Its `next` fields
+/// index the table, the chain starts at entry 0, and a table may not point at another table.
+/// The WRITE flag of the pointing descriptor means nothing and is ignored.
+fn walk_indirect_table(mem: &GuestMem, table: &Descriptor, segs: &mut Vec<Segment>) -> Option<()> {
+    let bytes = table.len as u64;
+    let entries = bytes / DESC_SIZE;
+    if bytes == 0 || !bytes.is_multiple_of(DESC_SIZE) || entries > INDIRECT_MAX_ENTRIES {
+        return None;
+    }
+    if !mem.contains(table.addr, bytes) {
+        return None;
+    }
+    let mut current = 0u64;
+    // As in the queue's own table: more steps than entries means a loop.
+    for _ in 0..entries {
+        if current >= entries {
+            return None;
+        }
+        let descriptor = Descriptor::read(mem, table.addr + DESC_SIZE * current)?;
+        if descriptor.flags & DESC_F_INDIRECT != 0 {
+            return None;
+        }
+        segs.push(descriptor.segment(mem)?);
+        if descriptor.flags & DESC_F_NEXT == 0 {
+            return Some(());
+        }
+        current = descriptor.next as u64;
+    }
+    None
+}
+
+/// A virtio device model behind a PCI `Transport`. `kick` and `poll` return true when buffers
+/// were completed; the device tests check it, but the transport interrupts for what the queues
+/// published (`Queue::interrupt_due`), so a device that answers wrong still interrupts.
 /// `Snapshot` is a supertrait so a `Box<dyn VirtioDev>` saves the device behind it; each device
 /// derives it and skips its host side (its disk, its frame queues, its console handle).
 pub(crate) trait VirtioDev: Send + Snapshot {
@@ -673,7 +792,7 @@ impl Transport {
         } else {
             0
         };
-        self.dev.features() | VIRTIO_F_VERSION_1 | access_platform
+        self.dev.features() | VIRTIO_F_VERSION_1 | RING_FEATURES | access_platform
     }
 
     /// Sets ISR bits and returns true only on the 0 -> nonzero transition. The PIC line is
@@ -685,11 +804,13 @@ impl Transport {
         edge
     }
 
-    /// Called after every device callback that may have touched the queues. `completed` is the
-    /// device's own "buffers were returned" answer; the interrupt is raised only if the driver
-    /// did not suppress it. A queue found broken puts the device into DEVICE_NEEDS_RESET and
-    /// notifies the driver with a configuration change, as the spec requires.
-    fn finish_device_call(&mut self, completed: bool) -> bool {
+    /// Called after every device callback that may have touched the queues. A queue interrupts
+    /// when a completion it published was not suppressed (`interrupt_due`, set only by a push),
+    /// whatever the device answered: with event idx the driver asks for one completion's
+    /// interrupt only once, and a dropped one is never made up by the next completion. A queue
+    /// found broken puts the device into DEVICE_NEEDS_RESET and notifies the driver with a
+    /// configuration change, as the spec requires.
+    fn finish_device_call(&mut self) -> bool {
         let mut due_queues = Vec::new();
         for (index, queue) in self.queues.iter_mut().enumerate() {
             if core::mem::take(&mut queue.interrupt_due) {
@@ -697,10 +818,8 @@ impl Transport {
             }
         }
         let mut raise = false;
-        if completed {
-            for index in due_queues {
-                raise |= self.queue_interrupt(index);
-            }
+        for index in due_queues {
+            raise |= self.queue_interrupt(index);
         }
         if self.status & STATUS_DEVICE_NEEDS_RESET == 0 && self.queues.iter().any(|q| q.broken) {
             self.status |= STATUS_DEVICE_NEEDS_RESET;
@@ -733,8 +852,8 @@ impl Transport {
         if !self.driver_ok() {
             return false;
         }
-        let completed = self.dev.poll(&mut self.queues, mem);
-        let mut raise = self.finish_device_call(completed);
+        self.dev.poll(&mut self.queues, mem);
+        let mut raise = self.finish_device_call();
         if self.dev.config_event() {
             self.config_gen = self.config_gen.wrapping_add(1);
             raise |= self.config_interrupt();
@@ -776,8 +895,8 @@ impl Transport {
                 // The queue is identified by the address, the written value is ignored.
                 let queue = (in_region / NOTIFY_OFF_MULTIPLIER as u64) as usize;
                 if queue < self.queues.len() && self.driver_ok() {
-                    let completed = self.dev.kick(queue, &mut self.queues, mem);
-                    return self.finish_device_call(completed);
+                    self.dev.kick(queue, &mut self.queues, mem);
+                    return self.finish_device_call();
                 }
             }
             _ => {}
@@ -873,6 +992,10 @@ impl Transport {
                         if wanted & VIRTIO_F_VERSION_1 == 0 || wanted & !self.dev_features() != 0 {
                             accepted &= !STATUS_FEATURES_OK;
                         } else {
+                            for queue in &mut self.queues {
+                                queue.indirect_desc = wanted & VIRTIO_RING_F_INDIRECT_DESC != 0;
+                                queue.event_idx = wanted & VIRTIO_RING_F_EVENT_IDX != 0;
+                            }
                             self.dev.features_negotiated(wanted);
                         }
                     }
@@ -1063,6 +1186,8 @@ mod tests {
         config_event: bool,
         /// Every feature set `features_negotiated` was told about.
         negotiated: Vec<u64>,
+        /// Kicks answer false even after completing buffers.
+        kick_denies_completion: bool,
     }
 
     /// The probe is the test's view of the device, not guest state: nothing to save.
@@ -1108,7 +1233,8 @@ mod tests {
         }
         fn kick(&mut self, queue: usize, queues: &mut [Queue], mem: &mut GuestMem) -> bool {
             self.0.lock().unwrap().kicks.push(queue);
-            self.drain(queue, queues, mem)
+            let completed = self.drain(queue, queues, mem);
+            completed && !self.0.lock().unwrap().kick_denies_completion
         }
         fn poll(&mut self, queues: &mut [Queue], mem: &mut GuestMem) -> bool {
             let queue = self.0.lock().unwrap().poll_pops_queue;
@@ -1178,16 +1304,25 @@ mod tests {
             self.write(COMMON_QUEUE_ENABLE, 2, 1);
         }
 
-        /// Full driver bring-up: negotiate everything offered, program queue 0 (and 1 if present),
-        /// set DRIVER_OK.
+        /// Full driver bring-up: negotiate everything offered but the ring features (so the
+        /// tests of the plain ring see `NO_INTERRUPT` honored), program queue 0 (and 1 if
+        /// present), set DRIVER_OK.
         fn bring_up(&mut self) {
+            self.bring_up_negotiating(self.transport.dev_features() & !RING_FEATURES);
+        }
+
+        /// `bring_up` taking indirect descriptors and event idx too.
+        fn bring_up_with_ring_features(&mut self) {
+            self.bring_up_negotiating(self.transport.dev_features());
+        }
+
+        fn bring_up_negotiating(&mut self, features: u64) {
             self.write(COMMON_DEVICE_STATUS, 1, STATUS_ACKNOWLEDGE as u32);
             self.write(
                 COMMON_DEVICE_STATUS,
                 1,
                 (STATUS_ACKNOWLEDGE | STATUS_DRIVER) as u32,
             );
-            let features = self.transport.dev_features();
             for select in 0..2 {
                 self.write(COMMON_DRIVER_FEATURE_SELECT, 4, select);
                 self.write(COMMON_DRIVER_FEATURE, 4, (features >> (32 * select)) as u32);
@@ -1367,7 +1502,10 @@ mod tests {
     fn device_feature_words_are_selected_by_device_feature_select() {
         let mut rig = Rig::new(1, OFFERED_FEATURES);
         rig.write(COMMON_DEVICE_FEATURE_SELECT, 4, 0);
-        assert_eq!(rig.read(COMMON_DEVICE_FEATURE, 4), 0x24);
+        assert_eq!(
+            rig.read(COMMON_DEVICE_FEATURE, 4),
+            0x24 | RING_FEATURES as u32
+        );
         rig.write(COMMON_DEVICE_FEATURE_SELECT, 4, 1);
         assert_eq!(
             rig.read(COMMON_DEVICE_FEATURE, 4),
@@ -1376,10 +1514,10 @@ mod tests {
     }
 
     #[test]
-    fn version_1_is_offered_even_when_the_device_offers_nothing() {
+    fn version_1_and_the_ring_features_are_offered_even_when_the_device_offers_nothing() {
         let mut rig = Rig::new(1, 0);
         rig.write(COMMON_DEVICE_FEATURE_SELECT, 4, 0);
-        assert_eq!(rig.read(COMMON_DEVICE_FEATURE, 4), 0);
+        assert_eq!(rig.read(COMMON_DEVICE_FEATURE, 4), RING_FEATURES as u32);
         rig.write(COMMON_DEVICE_FEATURE_SELECT, 4, 1);
         assert_eq!(rig.read(COMMON_DEVICE_FEATURE, 4), VERSION_1_HIGH_WORD_BIT);
     }
@@ -2354,9 +2492,28 @@ mod tests {
             QueueRig { ram, queue }
         }
 
+        /// A queue whose driver negotiated indirect descriptors and event idx.
+        fn with_ring_features(size: u16) -> QueueRig {
+            let mut rig = QueueRig::new(size);
+            rig.queue.indirect_desc = true;
+            rig.queue.event_idx = true;
+            rig
+        }
+
         fn pop(&mut self) -> Option<Chain> {
-            let mem = test_mem(&mut self.ram);
-            self.queue.pop(&mem)
+            let mut mem = test_mem(&mut self.ram);
+            self.queue.pop(&mut mem)
+        }
+
+        /// (address, length, device-writable) of each segment of the next chain.
+        fn pop_segments(&mut self) -> Option<PoppedChain> {
+            let chain = self.pop()?;
+            let segs = chain
+                .segs
+                .iter()
+                .map(|seg| (seg.addr, seg.len, seg.device_writable))
+                .collect();
+            Some((chain.head, segs))
         }
 
         fn push_used(&mut self, head: u16, len: u32) {
@@ -2709,22 +2866,439 @@ mod tests {
     }
 
     #[test]
-    fn indirect_descriptors_break_the_queue() {
+    fn indirect_descriptors_break_the_queue_when_not_negotiated() {
         let mut q = QueueRig::new(8);
-        put_desc(&mut q.ram, DESC0, 0, BUF_A, 16, DESC_F_INDIRECT, 0);
+        put_desc(&mut q.ram, TABLE, 0, BUF_A, 16, 0, 0);
+        put_desc(&mut q.ram, DESC0, 0, TABLE, 16, DESC_F_INDIRECT, 0);
         post(&mut q.ram, AVAIL0, 8, 0);
         assert!(q.pop().is_none());
         assert!(q.queue.broken);
     }
 
     #[test]
-    fn indirect_descriptor_in_the_middle_of_a_chain_breaks_the_queue() {
+    fn indirect_descriptor_ending_a_chain_breaks_the_queue_when_not_negotiated() {
         let mut q = QueueRig::new(8);
+        put_desc(&mut q.ram, TABLE, 0, BUF_A, 16, 0, 0);
         put_desc(&mut q.ram, DESC0, 0, BUF_A, 16, DESC_F_NEXT, 1);
-        put_desc(&mut q.ram, DESC0, 1, BUF_B, 16, DESC_F_INDIRECT, 0);
+        put_desc(&mut q.ram, DESC0, 1, TABLE, 16, DESC_F_INDIRECT, 0);
         post(&mut q.ram, AVAIL0, 8, 0);
         assert!(q.pop().is_none());
         assert!(q.queue.broken);
+    }
+
+    /// Indirect tables live here, away from the rings and the buffers.
+    const TABLE: u64 = 0xa000;
+    const BUF_C: u64 = 0xb000;
+
+    #[test]
+    fn indirect_table_yields_its_chain_in_next_order_under_the_heads_id() {
+        let mut q = QueueRig::with_ring_features(8);
+        // Entry 0 links to 2, 2 to 1: the order of the table is not the order of the chain.
+        put_desc(&mut q.ram, TABLE, 0, BUF_A, 16, DESC_F_NEXT, 2);
+        put_desc(
+            &mut q.ram,
+            TABLE,
+            2,
+            BUF_B,
+            512,
+            DESC_F_NEXT | DESC_F_WRITE,
+            1,
+        );
+        put_desc(&mut q.ram, TABLE, 1, BUF_C, 1, DESC_F_WRITE, 0);
+        // The pointing descriptor's WRITE flag means nothing.
+        put_desc(
+            &mut q.ram,
+            DESC0,
+            5,
+            TABLE,
+            3 * 16,
+            DESC_F_INDIRECT | DESC_F_WRITE,
+            0,
+        );
+        post(&mut q.ram, AVAIL0, 8, 5);
+        let (head, segs) = q.pop_segments().unwrap();
+        assert_eq!(head, 5);
+        assert_eq!(
+            segs,
+            vec![(BUF_A, 16, false), (BUF_B, 512, true), (BUF_C, 1, true)]
+        );
+        q.push_used(head, 513);
+        assert_eq!(used_entry(&q.ram, USED0, 0), (5, 513));
+        assert!(!q.queue.broken);
+    }
+
+    #[test]
+    fn direct_descriptors_may_lead_into_an_indirect_table() {
+        let mut q = QueueRig::with_ring_features(8);
+        put_desc(&mut q.ram, TABLE, 0, BUF_B, 8, DESC_F_WRITE, 0);
+        put_desc(&mut q.ram, DESC0, 0, BUF_A, 16, DESC_F_NEXT, 1);
+        put_desc(&mut q.ram, DESC0, 1, TABLE, 16, DESC_F_INDIRECT, 0);
+        post(&mut q.ram, AVAIL0, 8, 0);
+        let (_, segs) = q.pop_segments().unwrap();
+        assert_eq!(segs, vec![(BUF_A, 16, false), (BUF_B, 8, true)]);
+    }
+
+    #[test]
+    fn indirect_table_larger_than_the_queue_is_accepted() {
+        // Linux sizes the table by the request (virtio-blk: up to SEG_MAX + 2), not the queue.
+        const ENTRIES: u16 = 128;
+        let mut q = QueueRig::with_ring_features(8);
+        for entry in 0..ENTRIES {
+            let flags = if entry + 1 < ENTRIES { DESC_F_NEXT } else { 0 };
+            put_desc(&mut q.ram, TABLE, entry, BUF_A, 1, flags, entry + 1);
+        }
+        put_desc(
+            &mut q.ram,
+            DESC0,
+            0,
+            TABLE,
+            ENTRIES as u32 * 16,
+            DESC_F_INDIRECT,
+            0,
+        );
+        post(&mut q.ram, AVAIL0, 8, 0);
+        assert_eq!(q.pop_segments().unwrap().1.len(), ENTRIES as usize);
+    }
+
+    /// Posts a chain of one indirect descriptor pointing at `table_len` bytes at TABLE, flagged
+    /// `flags` besides INDIRECT, after `fill` wrote the table, and returns whether the queue broke.
+    fn indirect_breaks(table_len: u32, flags: u16, fill: impl FnOnce(&mut [u8])) -> bool {
+        let mut q = QueueRig::with_ring_features(8);
+        fill(&mut q.ram);
+        put_desc(
+            &mut q.ram,
+            DESC0,
+            0,
+            TABLE,
+            table_len,
+            DESC_F_INDIRECT | flags,
+            1,
+        );
+        put_desc(&mut q.ram, DESC0, 1, BUF_A, 4, 0, 0);
+        post(&mut q.ram, AVAIL0, 8, 0);
+        let popped = q.pop().is_some();
+        assert_eq!(
+            popped, !q.queue.broken,
+            "a chain or a broken queue, never both"
+        );
+        q.queue.broken
+    }
+
+    fn one_entry(ram: &mut [u8]) {
+        put_desc(ram, TABLE, 0, BUF_A, 4, 0, 0);
+    }
+
+    #[test]
+    fn a_well_formed_indirect_table_does_not_break_the_queue() {
+        assert!(!indirect_breaks(16, 0, one_entry));
+    }
+
+    #[test]
+    fn indirect_with_next_breaks_the_queue() {
+        assert!(indirect_breaks(16, DESC_F_NEXT, one_entry));
+    }
+
+    #[test]
+    fn empty_indirect_table_breaks_the_queue() {
+        assert!(indirect_breaks(0, 0, one_entry));
+    }
+
+    #[test]
+    fn indirect_table_length_not_a_whole_number_of_descriptors_breaks_the_queue() {
+        assert!(indirect_breaks(24, 0, one_entry));
+        assert!(indirect_breaks(15, 0, one_entry));
+    }
+
+    #[test]
+    fn indirect_table_over_the_limit_breaks_the_queue() {
+        assert!(indirect_breaks(
+            (INDIRECT_MAX_ENTRIES as u32 + 1) * 16,
+            0,
+            one_entry
+        ));
+    }
+
+    #[test]
+    fn indirect_table_outside_ram_breaks_the_queue() {
+        let mut q = QueueRig::with_ring_features(8);
+        let past_the_end = RAM_BYTES as u64 - 16;
+        put_desc(&mut q.ram, DESC0, 0, past_the_end, 32, DESC_F_INDIRECT, 0);
+        post(&mut q.ram, AVAIL0, 8, 0);
+        assert!(q.pop().is_none());
+        assert!(q.queue.broken);
+    }
+
+    #[test]
+    fn nested_indirect_table_breaks_the_queue() {
+        assert!(indirect_breaks(32, 0, |ram| {
+            put_desc(ram, TABLE, 0, BUF_A, 4, DESC_F_NEXT, 1);
+            put_desc(ram, TABLE, 1, TABLE, 16, DESC_F_INDIRECT, 0);
+        }));
+    }
+
+    #[test]
+    fn indirect_next_past_the_end_of_the_table_breaks_the_queue() {
+        assert!(indirect_breaks(32, 0, |ram| {
+            put_desc(ram, TABLE, 0, BUF_A, 4, DESC_F_NEXT, 2);
+            // Entry 2 would be valid in the queue's table, but this table has two entries.
+            put_desc(ram, TABLE, 2, BUF_A, 4, 0, 0);
+        }));
+    }
+
+    #[test]
+    fn indirect_table_loop_breaks_the_queue() {
+        assert!(indirect_breaks(32, 0, |ram| {
+            put_desc(ram, TABLE, 0, BUF_A, 4, DESC_F_NEXT, 1);
+            put_desc(ram, TABLE, 1, BUF_A, 4, DESC_F_NEXT, 0);
+        }));
+    }
+
+    #[test]
+    fn indirect_buffer_outside_ram_breaks_the_queue() {
+        assert!(indirect_breaks(16, 0, |ram| {
+            put_desc(ram, TABLE, 0, RAM_BYTES as u64 - 2, 4, 0, 0);
+        }));
+    }
+
+    #[test]
+    fn a_malformed_indirect_table_puts_the_device_into_needs_reset() {
+        let mut rig = Rig::new(1, 0);
+        rig.bring_up_with_ring_features();
+        put_desc(&mut rig.ram, TABLE, 0, BUF_A, 4, DESC_F_INDIRECT, 0);
+        put_desc(&mut rig.ram, DESC0, 0, TABLE, 16, DESC_F_INDIRECT, 0);
+        post(&mut rig.ram, AVAIL0, QUEUE_SIZE, 0);
+        assert!(rig.kick(0), "the driver is told through an interrupt");
+        assert_eq!(rig.popped(), 0);
+        assert_eq!(rig.read(ISR_OFFSET, 1), 2, "configuration change bit");
+        assert_ne!(rig.status() & STATUS_DEVICE_NEEDS_RESET, 0);
+    }
+
+    #[test]
+    fn an_indirect_chain_reaches_the_device_through_a_kick() {
+        let mut rig = Rig::new(1, 0);
+        rig.bring_up_with_ring_features();
+        put_desc(&mut rig.ram, TABLE, 0, BUF_A, 4, DESC_F_NEXT, 1);
+        put_desc(&mut rig.ram, TABLE, 1, BUF_B, 8, DESC_F_WRITE, 0);
+        put_desc(&mut rig.ram, DESC0, 0, TABLE, 32, DESC_F_INDIRECT, 0);
+        post(&mut rig.ram, AVAIL0, QUEUE_SIZE, 0);
+        assert!(rig.kick(0));
+        assert_eq!(
+            rig.probe.lock().unwrap().popped,
+            vec![(0, vec![(BUF_A, 4, false), (BUF_B, 8, true)])]
+        );
+        assert_eq!(used_entry(&rig.ram, USED0, 0), (0, 8));
+    }
+
+    #[test]
+    fn need_event_is_true_exactly_when_the_move_passes_the_event_index() {
+        assert!(need_event(0, 1, 0));
+        assert!(!need_event(1, 1, 0), "event 1 is passed by the move to 2");
+        assert!(need_event(1, 2, 0));
+        assert!(need_event(1, 3, 0));
+        assert!(!need_event(3, 3, 0));
+        assert!(!need_event(0, 3, 1), "the event was already behind");
+        assert!(need_event(0xffff, 1, 0xfffe), "across the wrap");
+        assert!(!need_event(1, 0, 0), "no move, nothing passed");
+    }
+
+    fn set_used_event(ram: &mut [u8], avail: u64, size: u16, event: u16) {
+        let at = (avail + AVAIL_RING + AVAIL_ENTRY_SIZE * size as u64) as usize;
+        ram[at..at + 2].copy_from_slice(&event.to_le_bytes());
+    }
+
+    fn avail_event(ram: &[u8], used: u64, size: u16) -> u16 {
+        let at = (used + USED_RING + USED_ENTRY_SIZE * size as u64) as usize;
+        u16::from_le_bytes([ram[at], ram[at + 1]])
+    }
+
+    #[test]
+    fn used_event_asks_for_the_interrupt_of_one_completion() {
+        let mut q = QueueRig::with_ring_features(8);
+        set_used_event(&mut q.ram, AVAIL0, 8, 2);
+        q.push_used(0, 0);
+        assert!(!q.queue.interrupt_due, "0 -> 1 does not pass entry 2");
+        q.push_used(0, 0);
+        assert!(!q.queue.interrupt_due, "1 -> 2 does not either");
+        q.push_used(0, 0);
+        assert!(q.queue.interrupt_due, "2 -> 3 publishes entry 2");
+        q.queue.interrupt_due = false;
+        q.push_used(0, 0);
+        assert!(!q.queue.interrupt_due, "only once");
+    }
+
+    #[test]
+    fn used_event_inside_a_batch_asks_for_its_interrupt() {
+        let mut q = QueueRig::with_ring_features(8);
+        set_used_event(&mut q.ram, AVAIL0, 8, 1);
+        let mut mem = test_mem(&mut q.ram);
+        q.queue.push_used_all(&mut mem, &[(0, 0), (1, 0), (2, 0)]);
+        assert!(q.queue.interrupt_due);
+    }
+
+    #[test]
+    fn used_event_behind_the_used_index_suppresses_interrupts() {
+        let mut q = QueueRig::with_ring_features(8);
+        set_used_event(&mut q.ram, AVAIL0, 8, 0);
+        q.push_used(0, 0);
+        assert!(q.queue.interrupt_due);
+        q.queue.interrupt_due = false;
+        for _ in 0..3 {
+            q.push_used(0, 0);
+        }
+        assert!(!q.queue.interrupt_due);
+    }
+
+    #[test]
+    fn with_event_idx_the_no_interrupt_flag_is_ignored() {
+        let mut q = QueueRig::with_ring_features(8);
+        set_avail_flags(&mut q.ram, AVAIL0, RING_F_NO_INTERRUPT);
+        q.push_used(0, 0);
+        assert!(
+            q.queue.interrupt_due,
+            "used_event 0 asked for the first one"
+        );
+        q.queue.interrupt_due = false;
+        set_avail_flags(&mut q.ram, AVAIL0, 0);
+        q.push_used(0, 0);
+        assert!(
+            !q.queue.interrupt_due,
+            "and the cleared flag asks for nothing either"
+        );
+    }
+
+    #[test]
+    fn without_event_idx_used_event_is_ignored() {
+        let mut q = QueueRig::new(8);
+        set_used_event(&mut q.ram, AVAIL0, 8, 5);
+        q.push_used(0, 0);
+        assert!(q.queue.interrupt_due);
+    }
+
+    #[test]
+    fn pop_asks_for_a_kick_at_the_next_unconsumed_entry() {
+        let mut q = QueueRig::with_ring_features(8);
+        for head in 0..3 {
+            put_desc(&mut q.ram, DESC0, head, BUF_A, 4, 0, 0);
+            post(&mut q.ram, AVAIL0, 8, head);
+        }
+        assert_eq!(avail_event(&q.ram, USED0, 8), 0);
+        q.pop().unwrap();
+        q.pop().unwrap();
+        assert_eq!(
+            avail_event(&q.ram, USED0, 8),
+            1,
+            "written before the second pop"
+        );
+        q.pop().unwrap();
+        assert!(q.pop().is_none());
+        assert_eq!(
+            avail_event(&q.ram, USED0, 8),
+            3,
+            "drained: the next entry the driver publishes is worth a kick"
+        );
+    }
+
+    #[test]
+    fn pop_on_an_empty_ring_still_asks_for_a_kick() {
+        let mut q = QueueRig::with_ring_features(8);
+        q.queue.last_avail = 40;
+        set_avail_idx(&mut q.ram, AVAIL0, 40);
+        assert!(q.pop().is_none());
+        assert_eq!(avail_event(&q.ram, USED0, 8), 40);
+    }
+
+    /// The `avail_event` write is guest RAM like any other DMA write: a delta snapshot that missed
+    /// it would restore a stale value and the guest would stop kicking (`cpu/dirty_tests.rs` has
+    /// the CPU's write paths; this queue is not reachable from there).
+    #[test]
+    fn pop_with_event_idx_marks_the_used_ring_in_the_dirty_log() {
+        const PARENT: [u8; 16] = [7; 16];
+        let mut q = QueueRig::with_ring_features(8);
+        let pages = crate::ram::CodePages::new(RAM_BYTES >> 12);
+        pages.dirty_log().arm(PARENT);
+        let mut mem = GuestMem::for_pages(q.ram.as_mut_slice(), &pages);
+        assert!(q.queue.pop(&mut mem).is_none());
+        drop(mem);
+        assert!(pages.dirty_log().is_dirty((USED0 >> 12) as usize));
+        assert!(!pages.dirty_log().is_dirty((AVAIL0 >> 12) as usize));
+        assert!(!pages.dirty_log().is_dirty((DESC0 >> 12) as usize));
+    }
+
+    #[test]
+    fn without_event_idx_pop_leaves_avail_event_alone() {
+        let mut q = QueueRig::new(8);
+        put_desc(&mut q.ram, DESC0, 0, BUF_A, 4, 0, 0);
+        post(&mut q.ram, AVAIL0, 8, 0);
+        let at = (USED0 + USED_RING + USED_ENTRY_SIZE * 8) as usize;
+        q.ram[at..at + 2].copy_from_slice(&0x1234u16.to_le_bytes());
+        q.pop().unwrap();
+        assert!(q.pop().is_none());
+        assert_eq!(avail_event(&q.ram, USED0, 8), 0x1234);
+    }
+
+    #[test]
+    fn the_queues_learn_the_negotiated_ring_features_and_a_reset_forgets_them() {
+        let mut rig = Rig::new(2, 0);
+        rig.bring_up();
+        assert!(
+            rig.transport
+                .queues
+                .iter()
+                .all(|queue| !queue.event_idx && !queue.indirect_desc)
+        );
+        rig.write(COMMON_DEVICE_STATUS, 1, 0);
+        rig.bring_up_with_ring_features();
+        assert!(
+            rig.transport
+                .queues
+                .iter()
+                .all(|queue| queue.event_idx && queue.indirect_desc)
+        );
+        rig.write(COMMON_DEVICE_STATUS, 1, 0);
+        assert!(
+            rig.transport
+                .queues
+                .iter()
+                .all(|queue| !queue.event_idx && !queue.indirect_desc)
+        );
+    }
+
+    #[test]
+    fn with_event_idx_a_kick_interrupts_only_when_used_event_asks() {
+        let mut rig = Rig::new(1, 0);
+        rig.bring_up_with_ring_features();
+        set_used_event(&mut rig.ram, AVAIL0, QUEUE_SIZE, 1);
+        put_desc(&mut rig.ram, DESC0, 0, BUF_A, 4, DESC_F_WRITE, 0);
+        post(&mut rig.ram, AVAIL0, QUEUE_SIZE, 0);
+        assert!(
+            !rig.kick(0),
+            "the driver wants the interrupt of the second completion"
+        );
+        assert_eq!(used_idx(&rig.ram, USED0), 1);
+        post(&mut rig.ram, AVAIL0, QUEUE_SIZE, 0);
+        assert!(rig.kick(0));
+        assert_eq!(avail_event(&rig.ram, USED0, QUEUE_SIZE), 2);
+    }
+
+    /// With event idx the driver asks once, for one completion; that interrupt cannot be put off
+    /// to the next one, so a published completion interrupts whatever the device answers.
+    #[test]
+    fn a_completion_the_device_did_not_report_still_interrupts_when_asked_for() {
+        let mut rig = Rig::new(1, 0);
+        rig.bring_up_with_ring_features();
+        rig.probe.lock().unwrap().kick_denies_completion = true;
+        put_desc(&mut rig.ram, DESC0, 0, BUF_A, 4, DESC_F_WRITE, 0);
+        post(&mut rig.ram, AVAIL0, QUEUE_SIZE, 0);
+        assert!(rig.kick(0));
+        assert_eq!(used_idx(&rig.ram, USED0), 1);
+    }
+
+    #[test]
+    fn every_device_is_offered_indirect_descriptors_and_event_idx() {
+        let mut rig = Rig::new(1, 0);
+        rig.write(COMMON_DEVICE_FEATURE_SELECT, 4, 0);
+        let low = rig.read(COMMON_DEVICE_FEATURE, 4) as u64;
+        assert_eq!(low & RING_FEATURES, RING_FEATURES);
     }
 
     #[test]
