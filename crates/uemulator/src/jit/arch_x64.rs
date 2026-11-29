@@ -176,6 +176,7 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
         materialize_flags: helpers::helper_materialize_flags as *const () as usize as u64,
         rdtsc: helpers::helper_rdtsc as *const () as usize as u64,
         pause: helpers::helper_pause as *const () as usize as u64,
+        rotate_flags: helpers::helper_set_rotate_flags as *const () as usize as u64,
         exit_ok: prologue.exit_ok,
         exit_fail: prologue.exit_fail,
         chain: if chaining { prologue.chain } else { 0 },

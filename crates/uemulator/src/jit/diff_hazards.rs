@@ -180,6 +180,76 @@ fn inc_and_dec_keep_the_carry_for_conditions_that_read_it() {
     }
 }
 
+/// adc and sbb at every width, into registers (high bytes included) and memory, after carries
+/// that are live in the host flags and ones that are only in the lazy record. A narrow one on
+/// aarch64 runs on operands shifted to the top of a W register, so the carry-in has to be fed in
+/// below them; a memory one on x86_64 has to keep its carry-in through the store's slow path to
+/// record it.
+#[test]
+fn adc_and_sbb_take_the_carry_and_leave_their_flags_at_every_width() {
+    const CARRY_SOURCES: [&[u8]; 5] = [
+        &[0xf9],                   // stc
+        &[0xf8],                   // clc
+        &[0x48, 0x39, 0xc8],       // cmp rax, rcx
+        &[0x00, 0x03],             // add byte ptr [rbx], al
+        &[0x66, 0x83, 0x03, 0x01], // add word ptr [rbx], 1
+    ];
+    const ADC_SBB: [&[u8]; 14] = [
+        &[0x10, 0xc8],                   // adc al, cl
+        &[0x66, 0x19, 0xc8],             // sbb ax, cx
+        &[0x10, 0xd4],                   // adc ah, dl
+        &[0x18, 0xe6],                   // sbb dh, ah
+        &[0x80, 0xd5, 0x80],             // adc ch, 0x80
+        &[0x1a, 0x0b],                   // sbb cl, byte ptr [rbx]
+        &[0x66, 0x13, 0x13],             // adc dx, word ptr [rbx]
+        &[0x10, 0x03],                   // adc byte ptr [rbx], al
+        &[0x66, 0x19, 0x03],             // sbb word ptr [rbx], ax
+        &[0x11, 0x03],                   // adc dword ptr [rbx], eax
+        &[0x48, 0x19, 0x03],             // sbb qword ptr [rbx], rax
+        &[0x48, 0x83, 0x13, 0x7f],       // adc qword ptr [rbx], 0x7f
+        &[0x80, 0x1b, 0x01],             // sbb byte ptr [rbx], 1
+        &[0x66, 0x81, 0x13, 0x01, 0x80], // adc word ptr [rbx], 0x8001
+    ];
+    for source in CARRY_SOURCES {
+        for operation in ADC_SBB {
+            run_with_every_condition(source, operation, &INPUTS);
+        }
+    }
+}
+
+/// rol and ror replace CF and OF and keep SF/ZF/PF/AF from the instruction before them, whether
+/// those are live in the host flags or only recorded, and a CL count of zero modulo the width
+/// keeps all of them.
+#[test]
+fn rotates_replace_cf_and_of_and_keep_the_other_flags() {
+    const FLAG_SOURCES: [&[u8]; 3] = [
+        &[0x48, 0x39, 0xc8], // cmp rax, rcx
+        &[0x00, 0x03],       // add byte ptr [rbx], al
+        &[0xf9],             // stc
+    ];
+    const ROTATES: [&[u8]; 8] = [
+        &[0xd3, 0xc0],       // rol eax, cl
+        &[0x48, 0xd3, 0xca], // ror rdx, cl
+        &[0x48, 0xd1, 0xca], // ror rdx, 1
+        &[0xc1, 0xc2, 0x1f], // rol edx, 31
+        &[0xc1, 0x03, 0x03], // rol dword ptr [rbx], 3
+        &[0x48, 0xd3, 0x0b], // ror qword ptr [rbx], cl
+        &[0x48, 0xd1, 0x03], // rol qword ptr [rbx], 1
+        &[0xd3, 0x0b],       // ror dword ptr [rbx], cl
+    ];
+    // rcx doubles as the count: zero, the width, and counts in between
+    let inputs: Vec<(u64, u64, u64, u64)> = INPUTS
+        .iter()
+        .zip([0, 1, 32, 64, 7, 63, 31, 0x41])
+        .map(|(&(rax, _, rdx, memory), count)| (rax, count, rdx, memory))
+        .collect();
+    for source in FLAG_SOURCES {
+        for rotate in ROTATES {
+            run_with_every_condition(source, rotate, &inputs);
+        }
+    }
+}
+
 #[test]
 fn a_shift_by_a_count_that_is_zero_modulo_the_width_leaves_the_earlier_flags() {
     const SHIFTS: [&[u8]; 7] = [

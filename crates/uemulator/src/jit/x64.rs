@@ -39,7 +39,9 @@ pub const SUB: u8 = 5;
 pub const XOR: u8 = 6;
 pub const CMP: u8 = 7;
 
-/// Shift operation numbers: ModRM.reg opcode extension of `0xc1`/`0xd3`.
+/// Shift and rotate operation numbers: ModRM.reg opcode extension of `0xc1`/`0xd3`.
+pub const ROL: u8 = 0;
+pub const ROR: u8 = 1;
 pub const SHL: u8 = 4;
 pub const SHR: u8 = 5;
 pub const SAR: u8 = 7;

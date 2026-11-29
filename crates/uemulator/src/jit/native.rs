@@ -2045,21 +2045,37 @@ mod tests {
     }
 
     #[test]
-    fn adc_and_sbb_are_lowered_inline_at_32_and_64_bits_only() {
+    fn adc_and_sbb_are_lowered_inline_at_every_width_and_into_memory() {
+        let _guard = serialize_jit_tests();
+        for code in [
+            // adc rax, rcx | sbb eax, ebx | adc rax, 5 | sbb dword ptr [rbx], 1 | adc rax, [rbx]
+            &[0x48, 0x11, 0xc8][..],
+            &[0x19, 0xd8],
+            &[0x48, 0x83, 0xd0, 0x05],
+            &[0x83, 0x1b, 0x01],
+            &[0x48, 0x13, 0x03],
+            // adc ax, cx | sbb al, bl | adc byte ptr [rbx], 1 | sbb ah, bh
+            &[0x66, 0x11, 0xc8],
+            &[0x18, 0xd8],
+            &[0x80, 0x13, 0x01],
+            &[0x18, 0xfc],
+        ] {
+            assert_eq!(inlined_in(&[code, &[0xf4]].concat()), 1, "{code:x?}");
+        }
+    }
+
+    #[test]
+    fn rol_and_ror_are_lowered_inline_at_32_and_64_bits() {
         let _guard = serialize_jit_tests();
         for (code, inlined) in [
-            // adc rax, rcx | sbb eax, ebx | adc rax, 5 | sbb dword ptr [rbx], 1 | adc rax, [rbx]
-            (&[0x48, 0x11, 0xc8][..], 1),
-            (&[0x19, 0xd8], 1),
-            (&[0x48, 0x83, 0xd0, 0x05], 1),
-            // A memory destination: only aarch64 lowers it. On x86_64 the carry waits in the
-            // register a read-modify-write store parks its result in.
-            (&[0x83, 0x1b, 0x01], cfg!(target_arch = "aarch64") as u64),
-            (&[0x48, 0x13, 0x03], 1),
-            // adc ax, cx | sbb al, bl | adc byte ptr [rbx], 1
-            (&[0x66, 0x11, 0xc8], 0),
-            (&[0x18, 0xd8], 0),
-            (&[0x80, 0x13, 0x01], 0),
+            // rol eax, 1 | ror rdx, 25 | rol rcx, cl | ror dword ptr [rbx], 3
+            (&[0xd1, 0xc0][..], 1),
+            (&[0x48, 0xc1, 0xca, 0x19], 1),
+            (&[0x48, 0xd3, 0xc1], 1),
+            (&[0xc1, 0x0b, 0x03], 1),
+            // rol ax, 1 | rcl eax, 1: the interpreter's
+            (&[0x66, 0xd1, 0xc0], 0),
+            (&[0xd1, 0xd0], 0),
         ] {
             assert_eq!(inlined_in(&[code, &[0xf4]].concat()), inlined, "{code:x?}");
         }
