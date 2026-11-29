@@ -9,7 +9,7 @@ use core::ptr;
 use crate::events;
 use crate::gop;
 use crate::handoff::Framebuffer;
-use crate::keys;
+use crate::keys::{self, KeyData, KeyNotifications, KeyState};
 use crate::protocols;
 use crate::serial;
 use crate::sync::Global;
@@ -37,18 +37,6 @@ const BRIGHT: usize = 8;
 const ATTRIBUTE_MASK: usize = 0x7f;
 
 #[repr(C)]
-struct KeyState {
-    shift_state: u32,
-    toggle_state: u8,
-}
-
-#[repr(C)]
-struct KeyData {
-    key: InputKey,
-    state: KeyState,
-}
-
-#[repr(C)]
 struct SimpleTextInputEx {
     reset: extern "efiapi" fn(*mut SimpleTextInputEx, u8) -> Status,
     read_key_stroke_ex: extern "efiapi" fn(*mut SimpleTextInputEx, *mut KeyData) -> Status,
@@ -74,6 +62,11 @@ static CONSOLE: Global<Console> = Global::new(Console {
     column: 0,
     row: 0,
 });
+
+static NOTIFICATIONS: Global<KeyNotifications> = Global::new(KeyNotifications::new());
+
+/// `EFI_KEY_NOTIFY_FUNCTION`.
+type KeyNotifyFunction = extern "efiapi" fn(*mut KeyData) -> Status;
 
 /// The text console on the framebuffer, with the framebuffer it draws on.
 static SCREEN: Global<Option<(TextScreen, Framebuffer)>> = Global::new(None);
@@ -330,17 +323,44 @@ extern "efiapi" fn enable_cursor(_: *mut SimpleTextOutput, visible: u8) -> Statu
     SUCCESS
 }
 
-/// Decodes one waiting keystroke into the lookahead slot.
+/// Decodes one waiting keystroke into the lookahead slot, and runs the key notifications for it
+/// there: each keystroke reaches the slot once, whether the application then waits for it,
+/// reads it, or neither.
 fn fill_pending() {
     let console = CONSOLE.get();
-    if console.pending_key.is_none() {
-        console.pending_key = virtio_input::read_key();
+    if console.pending_key.is_some() {
+        return;
     }
-    if console.pending_key.is_none() {
-        console.pending_key = keys::decode(serial::read_byte, || {
+    let decoded = virtio_input::read_key().or_else(|| {
+        keys::decode(serial::read_byte, || {
             keys::following_byte(serial::read_byte, time::now_ns)
-        });
+        })
+    });
+    console.pending_key = decoded;
+    if let Some(key) = decoded {
+        notify(key);
     }
+}
+
+/// Calls the functions registered for `key`, at `TPL_CALLBACK` as EDK2's consoles do. They may
+/// read the key, register or unregister, so nothing is borrowed across the calls.
+fn notify(key: InputKey) {
+    let pressed = KeyData {
+        key,
+        state: KeyState::default(),
+    };
+    let functions = NOTIFICATIONS.get().matching(&pressed);
+    if functions.is_empty() {
+        return;
+    }
+    let old_tpl = events::raise_tpl(TPL_CALLBACK);
+    for function in functions {
+        // Registered from a `KeyNotifyFunction` in `register_key_notify`.
+        let function: KeyNotifyFunction = unsafe { core::mem::transmute(function) };
+        let mut data = pressed;
+        function(&mut data);
+    }
+    events::restore_tpl(old_tpl);
 }
 
 extern "efiapi" fn wait_for_key_notify(event: Event, _: *mut c_void) {
@@ -408,21 +428,27 @@ extern "efiapi" fn set_state(_: *mut SimpleTextInputEx, _: *mut u8) -> Status {
     SUCCESS
 }
 
-/// Key notifications never fire; callers that register one get a token and no callbacks.
 extern "efiapi" fn register_key_notify(
     _: *mut SimpleTextInputEx,
-    _: *mut KeyData,
-    _: *mut c_void,
+    key: *mut KeyData,
+    function: *mut c_void,
     handle: *mut *mut c_void,
 ) -> Status {
-    if !handle.is_null() {
-        unsafe { handle.write(ptr::dangling_mut()) };
+    if key.is_null() || function.is_null() || handle.is_null() {
+        return INVALID_PARAMETER;
     }
+    let key = unsafe { key.read_unaligned() };
+    let token = NOTIFICATIONS.get().register(key, function as usize);
+    unsafe { handle.write_unaligned(token as *mut c_void) };
     SUCCESS
 }
 
-extern "efiapi" fn unregister_key_notify(_: *mut SimpleTextInputEx, _: *mut c_void) -> Status {
-    SUCCESS
+extern "efiapi" fn unregister_key_notify(_: *mut SimpleTextInputEx, handle: *mut c_void) -> Status {
+    if NOTIFICATIONS.get().unregister(handle as usize) {
+        SUCCESS
+    } else {
+        INVALID_PARAMETER
+    }
 }
 
 pub fn init() {

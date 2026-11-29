@@ -290,7 +290,7 @@ extern "efiapi" fn wait_for_event(count: usize, events: *mut Event, index: *mut 
     }
 }
 
-extern "efiapi" fn raise_tpl(new: usize) -> usize {
+pub extern "efiapi" fn raise_tpl(new: usize) -> usize {
     let state = STATE.get();
     let old = state.tpl;
     if new >= old {
@@ -306,7 +306,7 @@ extern "efiapi" fn raise_tpl(new: usize) -> usize {
 /// functions raise and restore the TPL themselves.
 static POLLING: Global<bool> = Global::new(false);
 
-extern "efiapi" fn restore_tpl(old: usize) {
+pub extern "efiapi" fn restore_tpl(old: usize) {
     STATE.get().tpl = old;
     if old < TPL_HIGH_LEVEL {
         cpu::enable_interrupts();
