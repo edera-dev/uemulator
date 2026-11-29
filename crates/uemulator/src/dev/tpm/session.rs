@@ -153,11 +153,18 @@ pub(super) struct Entity {
     pub admin_with_policy: bool,
     /// Wrong values count towards dictionary-attack lockout (`lockout.rs`).
     pub da_protected: bool,
+    /// A public-only object (`TPM2_LoadExternal` without a sensitive area) has no authorization
+    /// value to give: the reference `IsAuthValueAvailable` refuses it, so a password, an HMAC or
+    /// a policy that needs the value never authorizes it, while a policy session still can.
+    pub public_only: bool,
 }
 
 impl Entity {
     /// Whether a password or HMAC session (the authorization value) may act in this role.
     fn value_allowed(&self, admin: bool) -> bool {
+        if self.public_only {
+            return false;
+        }
         if admin {
             !self.admin_with_policy
         } else {
@@ -222,6 +229,7 @@ impl Tpm {
             // Of the simple entities only the lockout hierarchy is protected (Part 1,
             // "Dictionary Attack Protection"); `locked_out` treats it on its own.
             da_protected: handle == RH_LOCKOUT,
+            public_only: false,
         };
         match handle_type(handle) {
             HT_PCR => ((handle as usize) < super::engine::PCR_COUNT).then(|| simple(&[])),
@@ -240,6 +248,7 @@ impl Tpm {
                     user_with_auth: object.public.has(OBJECT_USER_WITH_AUTH),
                     admin_with_policy: object.public.has(OBJECT_ADMIN_WITH_POLICY),
                     da_protected: !object.public.has(OBJECT_NO_DA),
+                    public_only: object.is_public_only(),
                 })
             }
             HT_NV_INDEX => {
@@ -251,6 +260,7 @@ impl Tpm {
                     user_with_auth: true,
                     admin_with_policy: false,
                     da_protected: !index.has(super::nv::NV_NO_DA),
+                    public_only: false,
                 })
             }
             HT_HMAC_SESSION | HT_POLICY_SESSION => self.session(handle).map(|_| simple(&[])),
@@ -458,6 +468,10 @@ impl Tpm {
                     {
                         return Err(RC_PCR_CHANGED);
                     }
+                    if (session.password_needed || session.auth_value_needed) && entity.public_only
+                    {
+                        return Err(session_error(RC_AUTH_UNAVAILABLE, number));
+                    }
                     if session.password_needed {
                         if trim_auth(&entry.hmac) != entity.auth {
                             return Err(wrong_value());
@@ -553,6 +567,7 @@ impl Tpm {
                         user_with_auth: true,
                         admin_with_policy: false,
                         da_protected: false,
+                        public_only: false,
                     })
                 })
             })
