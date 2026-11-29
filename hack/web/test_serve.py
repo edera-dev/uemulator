@@ -147,6 +147,20 @@ class ServeTest(unittest.TestCase):
         response = conn.getresponse()
         self.assertEqual((response.status, response.read()), (200, b"0123456789"))
 
+    def test_range_reply_carries_last_modified(self):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=TIMEOUT)
+        conn.request("GET", "/file.txt", headers={"Range": "bytes=0-0"})
+        ranged = conn.getresponse()
+        ranged.read()
+        conn.request("GET", "/file.txt")
+        full = conn.getresponse()
+        full.read()
+        self.assertEqual(ranged.status, 206)
+        self.assertTrue(ranged.getheader("Last-Modified"))
+        self.assertEqual(ranged.getheader("Last-Modified"), full.getheader("Last-Modified"))
+
     def test_initial_continue_then_tcp_echo(self):
         listener, port = self.listener()
         client = self.open()
