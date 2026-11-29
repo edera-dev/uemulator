@@ -7,17 +7,22 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+use super::monitor;
 use super::packet::{
     self, ACK, Decoder, Incoming, MAX_PACKET_BYTES, NACK, from_hex, number, parse_number, to_hex,
 };
 use super::{
     BreakpointKinds, DebugConfig, ResumeAction, StopEvent, StopKind, WatchKind, Watchpoint,
 };
-use crate::cpu::gdb::{self as target, FEATURES, REG_XMM0, REGISTER_COUNT, REGISTERS, Vcpus};
+use crate::cpu::gdb::{self as target, FEATURES, REGISTER_COUNT, REGISTERS, Vcpus};
 use alloc::collections::VecDeque;
 
 /// The most memory one `m` answers: its hex has to fit in a packet.
 const MAX_READ_BYTES: usize = MAX_PACKET_BYTES / 2 - 16;
+/// The most `monitor` output one `O` packet carries, hex like a memory read.
+const MAX_CONSOLE_BYTES: usize = MAX_READ_BYTES;
+/// What `qHostInfo` names the target for lldb: a machine, not a process, so no OS.
+const HOST_TRIPLE: &str = "x86_64-unknown-unknown";
 /// The largest watchpoint accepted; gdb splits bigger ones itself or falls back to stepping.
 const MAX_WATCH_BYTES: u64 = 4096;
 
@@ -72,6 +77,8 @@ pub(super) struct Engine {
     hwbreak: bool,
     /// The client resumed the machine and waits for a stop reply.
     resume_pending: bool,
+    /// `O` packets (console output) that go out before the reply to the packet being handled.
+    console: Vec<Vec<u8>>,
 }
 
 impl Engine {
@@ -86,6 +93,7 @@ impl Engine {
             swbreak: false,
             hwbreak: false,
             resume_pending: false,
+            console: Vec::new(),
         }
     }
 
@@ -172,6 +180,9 @@ impl Engine {
                         stopped,
                     };
                     let (reply, outcome) = self.handle(&data, &mut context);
+                    for output in core::mem::take(&mut self.console) {
+                        self.send(&output, out);
+                    }
                     if let Some(reply) = reply {
                         self.send(&reply, out);
                     }
@@ -360,8 +371,8 @@ impl Engine {
                 }
             }
             return format!(
-                "PacketSize={MAX_PACKET_BYTES:x};qXfer:features:read+;QStartNoAckMode+;\
-                 vContSupported+;swbreak+;hwbreak+"
+                "PacketSize={MAX_PACKET_BYTES:x};qXfer:features:read+;qXfer:threads:read+;\
+                 QStartNoAckMode+;vContSupported+;swbreak+;hwbreak+"
             )
             .into_bytes();
         }
@@ -371,7 +382,46 @@ impl Engine {
             return b"OK".to_vec();
         }
         if let Some(request) = data.strip_prefix(b"qXfer:features:read:") {
-            return features_read(request);
+            return match split_once(request, b':') {
+                Some((b"target.xml", window)) => {
+                    xfer_window(target_description().as_bytes(), window)
+                }
+                Some(_) => ERROR_NO_ANNEX.to_vec(),
+                None => ERROR_BAD_PACKET.to_vec(),
+            };
+        }
+        if let Some(request) = data.strip_prefix(b"qXfer:threads:read:") {
+            return match split_once(request, b':') {
+                Some((b"", window)) => {
+                    xfer_window(threads_document(context.vcpus).as_bytes(), window)
+                }
+                Some(_) => ERROR_NO_ANNEX.to_vec(),
+                None => ERROR_BAD_PACKET.to_vec(),
+            };
+        }
+        if let Some(command) = data.strip_prefix(b"qRcmd,") {
+            let Some(command) = from_hex(command) else {
+                return ERROR_BAD_PACKET.to_vec();
+            };
+            let command = String::from_utf8_lossy(&command);
+            let selected = self.general_vcpu(context);
+            let output = monitor::run(&command, context.vcpus, selected);
+            // As gdbserver and QEMU answer: the output in `O` packets, then `OK`. gdb also takes
+            // bare hex as the reply, but lldb shows that raw.
+            for chunk in output.as_bytes().chunks(MAX_CONSOLE_BYTES) {
+                let mut packet = b"O".to_vec();
+                packet.extend(to_hex(chunk));
+                self.console.push(packet);
+            }
+            return b"OK".to_vec();
+        }
+        if data == b"qHostInfo" {
+            let triple = String::from_utf8(to_hex(HOST_TRIPLE.as_bytes())).unwrap_or_default();
+            // Watchpoints stop after the access, as x86 debug traps do.
+            return format!(
+                "triple:{triple};ptrsize:8;endian:little;watchpoint_exceptions_received:after;"
+            )
+            .into_bytes();
         }
         if data == b"qAttached" {
             return b"1".to_vec();
@@ -542,19 +592,12 @@ fn parse_vcont(text: &[u8], count: usize) -> Option<Vec<ResumeAction>> {
     )
 }
 
-/// `qXfer:features:read:annex:offset,length`: a window of the target description, `m` if more
-/// follows and `l` for the last part.
-fn features_read(request: &[u8]) -> Vec<u8> {
-    let Some((annex, window)) = split_once(request, b':') else {
-        return ERROR_BAD_PACKET.to_vec();
-    };
-    if annex != b"target.xml" {
-        return ERROR_NO_ANNEX.to_vec();
-    }
+/// The `offset,length` window of a `qXfer` read of `document`: `m` and the bytes if more
+/// follows, `l` and the bytes for the last part.
+fn xfer_window(document: &[u8], window: &[u8]) -> Vec<u8> {
     let Some((offset, length)) = parse_address_length(window) else {
         return ERROR_BAD_PACKET.to_vec();
     };
-    let document = target_description();
     let start = (offset as usize).min(document.len());
     // Escaping can double a byte, so stay within half a packet.
     let end = start
@@ -562,12 +605,28 @@ fn features_read(request: &[u8]) -> Vec<u8> {
             .min(MAX_PACKET_BYTES / 2)
             .min(document.len() - start);
     let mut reply = vec![if end < document.len() { b'm' } else { b'l' }];
-    reply.extend_from_slice(&document.as_bytes()[start..end]);
+    reply.extend_from_slice(&document[start..end]);
     reply
 }
 
-/// The target description: gdb's i386 features, which gdb needs to treat the target as amd64,
-/// and one of our own for the system registers.
+/// `qXfer:threads:read`: every vCPU in one document, which gdb prefers to `qfThreadInfo` and
+/// `qThreadExtraInfo` one thread at a time. The text is what `qThreadExtraInfo` says; it holds
+/// nothing XML would need escaped.
+pub(super) fn threads_document(vcpus: &mut dyn Vcpus) -> String {
+    let mut xml = String::from("<?xml version=\"1.0\"?>\n<threads>\n");
+    for index in 0..vcpus.count() {
+        xml += &format!(
+            "<thread id=\"{:x}\" core=\"{index}\" name=\"CPU#{index}\">{}</thread>\n",
+            index + 1,
+            target::describe(vcpus, index)
+        );
+    }
+    xml += "</threads>\n";
+    xml
+}
+
+/// The target description: gdb's i386 features, which gdb needs to treat the target as amd64
+/// and to show ymm and zmm, and one of our own for the system registers.
 pub(super) fn target_description() -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\"?>\n<!DOCTYPE target SYSTEM \"gdb-target.dtd\">\n\
@@ -575,7 +634,14 @@ pub(super) fn target_description() -> String {
     );
     for (name, registers) in FEATURES {
         xml += &format!("<feature name=\"{name}\">\n");
-        if registers.start == REG_XMM0 {
+        let uses = |kind: &str| {
+            registers
+                .clone()
+                .any(|number| REGISTERS[number].kind == kind)
+        };
+        // gdb looks a register's type up in its own feature (and among the predefined types), so
+        // each feature with xmm registers defines `vec128` again, as gdb's own descriptions do.
+        if uses("vec128") {
             // The type of the xmm registers, as gdb's own description of the SSE unit has it.
             xml += "<vector id=\"v4f\" type=\"ieee_single\" count=\"4\"/>\n\
                     <vector id=\"v2d\" type=\"ieee_double\" count=\"2\"/>\n\
@@ -588,6 +654,9 @@ pub(super) fn target_description() -> String {
                     <field name=\"v8_int16\" type=\"v8i16\"/><field name=\"v4_int32\" type=\"v4i32\"/>\
                     <field name=\"v2_int64\" type=\"v2i64\"/><field name=\"uint128\" type=\"uint128\"/>\
                     </union>\n";
+        }
+        if uses("v2ui128") {
+            xml += "<vector id=\"v2ui128\" type=\"uint128\" count=\"2\"/>\n";
         }
         for number in registers {
             let register = &REGISTERS[number];

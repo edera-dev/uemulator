@@ -3,7 +3,7 @@
 use super::engine::{Engine, Outcome, target_description};
 use super::packet::{Decoder, Incoming, frame, from_hex, to_hex};
 use super::*;
-use crate::cpu::gdb::{OneVcpu, SharedVcpus};
+use crate::cpu::gdb::{OneVcpu, REGISTER_COUNT, REGISTERS, SharedVcpus};
 use crate::testkit::{CODE_BASE, Harness, RAX, RBX, RCX, SCRATCH};
 use std::sync::Mutex;
 
@@ -389,12 +389,24 @@ fn registers_read_in_gdbs_order() {
     assert_eq!(session.ask("p2b"), "1032547698badcfeefcdab8967452301");
     // The `g` packet is every register in this order: 16 gprs, rip, eflags, 6 selectors, ...
     let all = from_hex(session.ask("g").as_bytes()).unwrap();
+    // ... then the system registers, ymm0h-15h, xmm16-31, ymm16h-31h, k0-7 and zmm0h-31h.
     assert_eq!(
         all.len(),
-        16 * 8 + 8 + 4 + 6 * 4 + 8 * 10 + 8 * 4 + 16 * 16 + 4 + 9 * 8
+        16 * 8
+            + 8
+            + 4
+            + 6 * 4
+            + 8 * 10
+            + 8 * 4
+            + 16 * 16
+            + 4
+            + 15 * 8
+            + 3 * 16 * 16
+            + 8 * 8
+            + 32 * 32
     );
     assert_eq!(&all[16 * 8..16 * 8 + 8], &rip.to_le_bytes());
-    assert_eq!(session.ask("p42"), "E01");
+    assert_eq!(session.ask(&format!("p{REGISTER_COUNT:x}")), "E01");
 }
 
 #[test]
@@ -938,4 +950,498 @@ fn a_new_client_does_not_inherit_breakpoints_from_one_that_left() {
     stub.disconnected();
     stub.connected();
     assert!(served.link.config().breakpoints.is_empty());
+}
+
+/// The `p`/`P` number of the register gdb knows as `name`.
+fn register_number(name: &str) -> usize {
+    REGISTERS
+        .iter()
+        .position(|register| register.name == name)
+        .unwrap_or_else(|| panic!("no register {name}"))
+}
+
+/// The offset of register `number` in the `g` packet.
+fn register_offset(number: usize) -> usize {
+    REGISTERS[..number]
+        .iter()
+        .map(|register| (register.bits / 8) as usize)
+        .sum()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    String::from_utf8(to_hex(bytes)).unwrap()
+}
+
+/// `length` distinct bytes starting at `seed`.
+fn pattern(seed: u8, length: usize) -> Vec<u8> {
+    (0..length as u8)
+        .map(|byte| seed.wrapping_add(byte))
+        .collect()
+}
+
+impl Session {
+    /// Every packet that answers `payload`, in order.
+    fn ask_all(&mut self, payload: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let outcome = self.engine.process(
+            &framed(payload.as_bytes()),
+            &mut OneVcpu(&mut self.harness.cpu),
+            &mut self.config,
+            Some(self.stop),
+            &mut out,
+        );
+        assert_eq!(outcome, None, "{payload}");
+        decode(&out)
+            .into_iter()
+            .filter_map(|item| match item {
+                Incoming::Packet(data) => Some(String::from_utf8(data).unwrap()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What `monitor command` prints: the `O` packets' text, which must end in `OK`.
+    fn monitor(&mut self, command: &str) -> String {
+        let mut replies = self.ask_all(&format!("qRcmd,{}", hex(command.as_bytes())));
+        assert_eq!(replies.pop().as_deref(), Some("OK"), "{command}");
+        replies
+            .iter()
+            .map(|reply| {
+                let output = reply.strip_prefix('O').expect("console output");
+                String::from_utf8(from_hex(output.as_bytes()).unwrap()).unwrap()
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn the_description_has_gdbs_avx_and_avx512_features_with_their_types() {
+    let document = target_description();
+    let feature = |name: &str| {
+        let start = document
+            .find(&format!("<feature name=\"{name}\">"))
+            .unwrap_or_else(|| panic!("no feature {name}"));
+        let end = start + document[start..].find("</feature>").unwrap();
+        document[start..end].to_string()
+    };
+    let avx = feature("org.gnu.gdb.i386.avx");
+    for number in 0..16 {
+        assert!(
+            avx.contains(&format!(
+                "<reg name=\"ymm{number}h\" bitsize=\"128\" type=\"uint128\""
+            )),
+            "ymm{number}h"
+        );
+    }
+    let avx512 = feature("org.gnu.gdb.i386.avx512");
+    // gdb resolves a register's type within its own feature: the avx512 one defines its own.
+    assert!(avx512.contains("<union id=\"vec128\">"));
+    assert!(avx512.contains("<vector id=\"v2ui128\" type=\"uint128\" count=\"2\"/>"));
+    for number in 16..32 {
+        assert!(avx512.contains(&format!(
+            "<reg name=\"xmm{number}\" bitsize=\"128\" type=\"vec128\""
+        )));
+        assert!(avx512.contains(&format!(
+            "<reg name=\"ymm{number}h\" bitsize=\"128\" type=\"uint128\""
+        )));
+    }
+    for number in 0..8 {
+        assert!(avx512.contains(&format!(
+            "<reg name=\"k{number}\" bitsize=\"64\" type=\"uint64\""
+        )));
+    }
+    for number in 0..32 {
+        assert!(avx512.contains(&format!(
+            "<reg name=\"zmm{number}h\" bitsize=\"256\" type=\"v2ui128\""
+        )));
+    }
+    // gdb's order within the feature: xmm16-31, ymm16h-31h, k0-7, zmm0h-31h.
+    let at = |name: &str| avx512.find(&format!("\"{name}\"")).unwrap();
+    assert!(at("xmm31") < at("ymm16h") && at("ymm31h") < at("k0") && at("k7") < at("zmm0h"));
+    let system = feature("org.uemulator.x86_64.system");
+    for name in ["dr0", "dr1", "dr2", "dr3", "dr6", "dr7"] {
+        assert!(system.contains(&format!("<reg name=\"{name}\" bitsize=\"64\"")));
+    }
+    // The registers that were there before keep their numbers.
+    assert_eq!(register_number("efer"), 65);
+    assert_eq!(register_number("dr0"), 66);
+    assert_eq!(register_number("zmm31h"), REGISTER_COUNT - 1);
+}
+
+#[test]
+fn avx_and_avx512_registers_read_from_the_vector_state() {
+    let mut session = Session::new(&[0xf4]);
+    let cpu = &mut session.harness.cpu;
+    cpu.ymm_hi[3] = 0x0303;
+    cpu.zmm_hi[1] = [0x1111, 0x2222];
+    cpu.zmm_extra[4] = [0x20, 0x21, 0x22, 0x23];
+    cpu.opmask[6] = 0xfedc_ba98_7654_3210;
+    let mut expect = |name: &str, bytes: Vec<u8>| {
+        assert_eq!(
+            session.ask(&format!("p{:x}", register_number(name))),
+            hex(&bytes),
+            "{name}"
+        );
+    };
+    expect("ymm3h", 0x0303u128.to_le_bytes().to_vec());
+    expect(
+        "zmm1h",
+        [0x1111u128.to_le_bytes(), 0x2222u128.to_le_bytes()].concat(),
+    );
+    expect("xmm20", 0x20u128.to_le_bytes().to_vec());
+    expect("ymm20h", 0x21u128.to_le_bytes().to_vec());
+    expect(
+        "zmm20h",
+        [0x22u128.to_le_bytes(), 0x23u128.to_le_bytes()].concat(),
+    );
+    expect("k6", 0xfedc_ba98_7654_3210u64.to_le_bytes().to_vec());
+    // And the same bytes sit in the `g` packet at the description's offsets.
+    let all = from_hex(session.ask("g").as_bytes()).unwrap();
+    let zmm20h = register_offset(register_number("zmm20h"));
+    assert_eq!(&all[zmm20h..zmm20h + 16], &0x22u128.to_le_bytes());
+    assert_eq!(&all[zmm20h + 16..zmm20h + 32], &0x23u128.to_le_bytes());
+    assert_eq!(zmm20h + 32 + 11 * 32, all.len());
+}
+
+#[test]
+fn avx_and_avx512_registers_round_trip_through_p_and_g() {
+    let mut session = Session::new(&[0xf4]);
+    let writes = [
+        ("ymm15h", pattern(0x10, 16)),
+        ("xmm31", pattern(0x20, 16)),
+        ("ymm16h", pattern(0x30, 16)),
+        ("k0", pattern(0x40, 8)),
+        ("zmm7h", pattern(0x50, 32)),
+        ("zmm31h", pattern(0x80, 32)),
+    ];
+    for (name, bytes) in &writes {
+        let number = register_number(name);
+        assert_eq!(
+            session.ask(&format!("P{number:x}={}", hex(bytes))),
+            "OK",
+            "{name}"
+        );
+        assert_eq!(session.ask(&format!("p{number:x}")), hex(bytes), "{name}");
+    }
+    let word = |bytes: &[u8]| u128::from_le_bytes(bytes.try_into().unwrap());
+    let cpu = &session.harness.cpu;
+    assert_eq!(cpu.ymm_hi[15], word(&writes[0].1));
+    assert_eq!(cpu.zmm_extra[15][0], word(&writes[1].1));
+    assert_eq!(cpu.zmm_extra[0][1], word(&writes[2].1));
+    assert_eq!(
+        cpu.opmask[0],
+        u64::from_le_bytes(writes[3].1[..].try_into().unwrap())
+    );
+    assert_eq!(
+        cpu.zmm_hi[7],
+        [word(&writes[4].1[..16]), word(&writes[4].1[16..])]
+    );
+    assert_eq!(
+        cpu.zmm_extra[15][2..],
+        [word(&writes[5].1[..16]), word(&writes[5].1[16..])]
+    );
+    assert_eq!(
+        session.ask(&format!("P{:x}=0011", register_number("zmm0h"))),
+        "E03",
+        "a wrong width"
+    );
+
+    // `G` with every new kind changed at once.
+    let mut bytes = from_hex(session.ask("g").as_bytes()).unwrap();
+    let changes = [
+        ("ymm0h", pattern(0xa0, 16)),
+        ("xmm16", pattern(0xb0, 16)),
+        ("ymm31h", pattern(0xc0, 16)),
+        ("k7", pattern(0xd0, 8)),
+        ("zmm15h", pattern(0xe0, 32)),
+        ("zmm16h", pattern(0x60, 32)),
+    ];
+    for (name, value) in &changes {
+        let offset = register_offset(register_number(name));
+        bytes[offset..offset + value.len()].copy_from_slice(value);
+    }
+    assert_eq!(session.ask(&format!("G{}", hex(&bytes))), "OK");
+    assert_eq!(session.ask("g"), hex(&bytes));
+    let cpu = &session.harness.cpu;
+    assert_eq!(cpu.ymm_hi[0], word(&changes[0].1));
+    assert_eq!(cpu.zmm_extra[0][0], word(&changes[1].1));
+    assert_eq!(cpu.zmm_extra[15][1], word(&changes[2].1));
+    assert_eq!(
+        cpu.opmask[7],
+        u64::from_le_bytes(changes[3].1[..].try_into().unwrap())
+    );
+    assert_eq!(
+        cpu.zmm_hi[15],
+        [word(&changes[4].1[..16]), word(&changes[4].1[16..])]
+    );
+    assert_eq!(
+        cpu.zmm_extra[0][2..],
+        [word(&changes[5].1[..16]), word(&changes[5].1[16..])]
+    );
+}
+
+/// DR7 L0 with R/W0 = 00 (execute) and LEN0 = 00.
+const DR7_L0_EXECUTE: u64 = 1;
+/// The bit of DR7 that always reads as one.
+const DR7_FIXED_ONE: u64 = 0x400;
+
+#[test]
+fn debug_registers_are_the_guests_and_write_as_mov_dr_does() {
+    // nop; nop; hlt
+    let mut session = Session::new(&[0x90, 0x90, 0xf4]);
+    let (dr0, dr6, dr7) = (
+        register_number("dr0"),
+        register_number("dr6"),
+        register_number("dr7"),
+    );
+    session.harness.cpu.dr[2] = 0x1234;
+    assert_eq!(session.register(register_number("dr2")), 0x1234);
+    let reset_dr7 = session.harness.cpu.dr[7];
+    assert_eq!(session.register(dr7), reset_dr7);
+    // DR6 and DR7 are 32 bits: a write with an upper bit set faults for MOV DR and is refused.
+    assert_eq!(session.ask(&format!("P{dr7:x}={}", hex64(1 << 32))), "E03");
+    assert_eq!(session.ask(&format!("P{dr6:x}={}", hex64(1 << 40))), "E03");
+    assert_eq!(session.harness.cpu.dr[7], reset_dr7);
+    // A guest breakpoint the debugger sets fires in the guest, as if the guest had set it.
+    assert_eq!(
+        session.ask(&format!("P{dr0:x}={}", hex64(CODE_BASE + 1))),
+        "OK"
+    );
+    assert_eq!(
+        session.ask(&format!("P{dr7:x}={}", hex64(DR7_L0_EXECUTE))),
+        "OK"
+    );
+    assert_eq!(
+        session.harness.cpu.dr[7],
+        DR7_L0_EXECUTE | DR7_FIXED_ONE,
+        "the fixed bits apply"
+    );
+    assert!(matches!(
+        session.harness.run(10),
+        crate::testkit::Stop::Fault { vector: 1, .. }
+    ));
+    assert_eq!(session.harness.cpu.rip, CODE_BASE + 1);
+    // `G` takes the guest's debug registers too, and refuses as a whole.
+    let mut bytes = from_hex(session.ask("g").as_bytes()).unwrap();
+    let offset = register_offset(dr7);
+    bytes[offset + 4] = 1;
+    assert_eq!(session.ask(&format!("G{}", hex(&bytes))), "E03");
+    bytes[offset..offset + 8].copy_from_slice(&0u64.to_le_bytes());
+    assert_eq!(session.ask(&format!("G{}", hex(&bytes))), "OK");
+    assert_eq!(session.harness.cpu.dr[7], DR7_FIXED_ONE);
+}
+
+#[test]
+fn q_supported_offers_the_thread_list_and_q_host_info_describes_the_target_for_lldb() {
+    let mut session = Session::new(&[0xf4]);
+    assert!(session.ask("qSupported").contains("qXfer:threads:read+"));
+    let info = session.ask("qHostInfo");
+    let fields: Vec<(&str, &str)> = info
+        .trim_end_matches(';')
+        .split(';')
+        .map(|field| field.split_once(':').unwrap())
+        .collect();
+    let field = |key| fields.iter().find(|(name, _)| *name == key).unwrap().1;
+    assert_eq!(
+        from_hex(field("triple").as_bytes()).unwrap(),
+        b"x86_64-unknown-unknown"
+    );
+    assert_eq!(field("ptrsize"), "8");
+    assert_eq!(field("endian"), "little");
+    assert_eq!(field("watchpoint_exceptions_received"), "after");
+}
+
+#[test]
+fn the_thread_list_names_every_vcpu_in_windows() {
+    let mut cpus = vcpus(3);
+    cpus[2].halted = true;
+    cpus[2].wait_for_sipi = false;
+    let mut engine = Engine::new();
+    let mut config = DebugConfig::default();
+    let mut ask = |payload: &str| {
+        let mut out = Vec::new();
+        engine.process(
+            &framed(payload.as_bytes()),
+            &mut SharedVcpus {
+                cpus: &mut cpus,
+                active: 0,
+            },
+            &mut config,
+            None,
+            &mut out,
+        );
+        decode(&out)
+            .into_iter()
+            .find_map(|item| match item {
+                Incoming::Packet(data) => Some(String::from_utf8(data).unwrap()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    ask("QStartNoAckMode");
+    let mut document = String::new();
+    loop {
+        let reply = ask(&format!("qXfer:threads:read::{:x},40", document.len()));
+        let (marker, data) = reply.split_at(1);
+        document += data;
+        if marker == "l" {
+            break;
+        }
+        assert_eq!(marker, "m", "{reply}");
+    }
+    assert!(document.starts_with("<?xml version=\"1.0\"?>\n<threads>\n"));
+    assert!(document.contains("<thread id=\"1\" core=\"0\" name=\"CPU#0\">CPU#0</thread>"));
+    assert!(document.contains(
+        "<thread id=\"2\" core=\"1\" name=\"CPU#1\">CPU#1 [waiting for start-up]</thread>"
+    ));
+    assert!(
+        document.contains("<thread id=\"3\" core=\"2\" name=\"CPU#2\">CPU#2 [halted]</thread>")
+    );
+    assert!(document.ends_with("</threads>\n"));
+    assert_eq!(ask("qXfer:threads:read:other:0,100"), "E00");
+    assert_eq!(ask("qXfer:threads:read::zz"), "E01");
+}
+
+#[test]
+fn monitor_help_and_unknown_commands_print_the_command_list() {
+    let mut session = Session::new(&[0xf4]);
+    let help = session.monitor("help");
+    for command in [
+        "info registers",
+        "info cpus",
+        "msr INDEX",
+        "translate ADDRESS",
+    ] {
+        assert!(help.contains(command), "{help}");
+    }
+    assert_eq!(session.monitor(""), help);
+    let unknown = session.monitor("frobnicate now");
+    assert!(
+        unknown.starts_with("unknown command: frobnicate now\n"),
+        "{unknown}"
+    );
+    assert!(unknown.ends_with(&help));
+    assert_eq!(session.ask("qRcmd,zz"), "E01");
+}
+
+#[test]
+fn monitor_info_registers_shows_what_the_register_packets_do_not() {
+    let mut session = Session::new(&[0xf4]);
+    let cpu = &mut session.harness.cpu;
+    cpu.gpr[RBX] = 0xb0b;
+    cpu.seg[crate::cpu::SEG_GS].base = 0xffff_8880_1234_0000;
+    cpu.gdtr.base = 0x5000;
+    cpu.gdtr.limit = 0x7f;
+    cpu.tr.sel = 0x40;
+    cpu.dr[3] = 0xd3;
+    let (cs, gs, cr3) = (
+        cpu.seg[crate::cpu::SEG_CS],
+        cpu.seg[crate::cpu::SEG_GS],
+        cpu.cr3,
+    );
+    let text = session.monitor("info registers");
+    for line in [
+        "rbx=0000000000000b0b".to_string(),
+        format!(
+            "cs   {:04x} base={:016x} limit={:08x} flags={:08x}",
+            cs.sel, cs.base, cs.limit, cs.flags
+        ),
+        format!("gs   {:04x} base=ffff888012340000", gs.sel),
+        "tr   0040 base=".into(),
+        "gdtr base=0000000000005000 limit=007f".into(),
+        format!("cr3={cr3:016x}"),
+        "dr3=00000000000000d3".into(),
+    ] {
+        assert!(text.contains(&line), "{line} in\n{text}");
+    }
+}
+
+#[test]
+fn monitor_msr_reads_as_rdmsr_does_and_reports_a_general_protection_fault() {
+    let mut session = Session::new(&[0xf4]);
+    session.harness.cpu.lstar = 0xffff_ffff_8100_0040;
+    assert_eq!(
+        session.monitor("msr 0xc0000082"),
+        "msr 0xc0000082 = 0xffffffff81000040\n"
+    );
+    assert_eq!(
+        session.monitor("msr c0000082"),
+        "msr 0xc0000082 = 0xffffffff81000040\n",
+        "the 0x is optional"
+    );
+    let pat = session.harness.cpu.pat;
+    assert_eq!(
+        session.monitor("msr 277"),
+        format!("msr 0x277 = {pat:#018x}\n")
+    );
+    assert_eq!(
+        session.monitor("msr 0xdeadbeef"),
+        "msr 0xdeadbeef: #GP (no such MSR)\n"
+    );
+    assert_eq!(
+        session.monitor("msr 100000000"),
+        "not an MSR index: 100000000\n"
+    );
+    assert_eq!(session.monitor("msr nope"), "not an MSR index: nope\n");
+}
+
+#[test]
+fn monitor_translate_walks_the_selected_vcpus_page_tables() {
+    let mut session = Session::new(&[0xf4]);
+    assert_eq!(
+        session.monitor(&format!("translate {SCRATCH:x}")),
+        format!("{SCRATCH:#018x} -> {SCRATCH:#x}\n")
+    );
+    assert_eq!(
+        session.monitor("translate ffff800000203000"),
+        "0xffff800000203000 is not mapped\n"
+    );
+    assert_eq!(session.monitor("translate zz"), "not an address: zz\n");
+}
+
+#[test]
+fn monitor_commands_look_at_the_vcpu_hg_selects() {
+    let mut cpus = two_vcpus();
+    cpus[0].rip = 0x1000;
+    cpus[1].rip = 0x2000;
+    cpus[1].lstar = 0x2222;
+    let mut engine = Engine::new();
+    let mut config = DebugConfig::default();
+    let mut monitor = |payload: &str| {
+        let mut out = Vec::new();
+        engine.process(
+            &framed(payload.as_bytes()),
+            &mut SharedVcpus {
+                cpus: &mut cpus,
+                active: 0,
+            },
+            &mut config,
+            None,
+            &mut out,
+        );
+        decode(&out)
+            .into_iter()
+            .filter_map(|item| match item {
+                Incoming::Packet(data) => Some(String::from_utf8(data).unwrap()),
+                _ => None,
+            })
+            .filter_map(|reply| {
+                let output = reply.strip_prefix('O')?;
+                Some(String::from_utf8(from_hex(output.as_bytes())?).unwrap())
+            })
+            .collect::<String>()
+    };
+    monitor("QStartNoAckMode");
+    let command = |text: &str| format!("qRcmd,{}", hex(text.as_bytes()));
+    assert_eq!(
+        monitor(&command("info cpus")),
+        "* CPU#0 rip=0000000000001000\n  CPU#1 [waiting for start-up] rip=0000000000002000\n"
+    );
+    monitor("Hg2");
+    assert!(monitor(&command("info cpus")).contains("* CPU#1"));
+    assert!(monitor(&command("info registers")).starts_with("rip=0000000000002000"));
+    assert_eq!(
+        monitor(&command("msr c0000082")),
+        "msr 0xc0000082 = 0x0000000000002222\n"
+    );
 }

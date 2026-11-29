@@ -13,6 +13,7 @@ use crate::prelude::*;
 mod engine;
 #[cfg(test)]
 mod machine_tests;
+mod monitor;
 pub(crate) mod packet;
 #[cfg(test)]
 mod tests;
@@ -153,6 +154,9 @@ pub(crate) struct DebugLink {
     stopped: AtomicBool,
     /// Per vCPU: held by the last resume (`ResumeAction::Hold`).
     held: Vec<AtomicBool>,
+    /// The last resume stepped a vCPU. A reset that comes first ends the step (`release_all`),
+    /// or a reboot would build vCPUs that know nothing of it and the client would wait forever.
+    stepping: AtomicBool,
     /// How many times the client resumed the machine (`StopEvent::resumes`).
     resumes: AtomicU64,
     /// A client is connected: halted vCPU threads poll for its pauses.
@@ -183,6 +187,7 @@ impl DebugLink {
             }),
             stopped: AtomicBool::new(false),
             held: (0..cpus).map(|_| AtomicBool::new(false)).collect(),
+            stepping: AtomicBool::new(false),
             resumes: AtomicU64::new(0),
             connected: AtomicBool::new(false),
             machine_stop,
@@ -222,10 +227,21 @@ impl DebugLink {
         }
     }
 
-    /// A reboot builds new vCPUs; none starts out held.
+    /// Whether the resume being applied steps a vCPU (`apply_resume`).
+    pub fn set_stepping(&self, stepping: bool) {
+        self.stepping.store(stepping, Ordering::Release);
+    }
+
+    /// A boot is about to build its vCPUs: none starts out held, and a step the reset cut
+    /// short stops before the first instruction of the new boot, as the reset vector is where
+    /// a step across a reset ends on hardware. Must run before `Cpu::attach_debugger`, which
+    /// arms the vCPUs for a pause it sees.
     pub fn release_all(&self) {
         for flag in &self.held {
             flag.store(false, Ordering::Release);
+        }
+        if self.stepping.swap(false, Ordering::AcqRel) {
+            self.request_pause(PAUSE_QUIET);
         }
     }
 

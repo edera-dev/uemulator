@@ -431,3 +431,146 @@ fn memory_is_read_through_the_guests_page_tables() {
         finish(machine);
     }
 }
+
+#[test]
+fn breakpoints_survive_a_guest_reboot() {
+    // inc qword [SCRATCH]; mov al, 0xfe; out 0x64, al (pulse reset); jmp $
+    const COUNT_THEN_RESET: [u8; 14] = [
+        0x48, 0xff, 0x04, 0x25, 0x00, 0x00, 0x40, 0x00, 0xb0, 0xfe, 0xe6, 0x64, 0xeb, 0xfe,
+    ];
+    const MOV: u64 = 8;
+    const RESET: u64 = 10;
+    for (jit, smp, clock) in every_engine() {
+        let reboots = Arc::new(StdMutex::new(0));
+        let counter = reboots.clone();
+        let config = MachineConfig::new()
+            .kernel(fake_bzimage(&COUNT_THEN_RESET))
+            .memory_mib(64)
+            .jit(jit)
+            .smp(smp)
+            .clock(clock)
+            .rng(false)
+            .reboot(true)
+            .log(move |line| {
+                if line.contains("rebooting") {
+                    *counter.lock().unwrap() += 1;
+                }
+            })
+            .gdb_stub(true);
+        let mut machine = EmulatedMachine::new(config).unwrap();
+        machine.start().unwrap();
+        let mut client = Client::connect(machine.gdb_stub().unwrap());
+        assert_eq!(client.ask("?"), "T05thread:1;");
+        let entry = client.rip();
+        let breakpoint = format!("{:x},1", entry + MOV);
+        assert_eq!(client.ask(&format!("Z0,{breakpoint}")), "OK");
+        assert_eq!(client.ask("c"), "T05thread:1;");
+        assert_eq!(client.rip(), entry + MOV);
+        assert_eq!(client.ask(&format!("m{SCRATCH:x},1")), "01");
+        // Off the breakpoint as gdb does it (remove, step, put back), then on into the reset.
+        // The reboot builds new vCPUs, armed with the breakpoint before they run.
+        assert_eq!(client.ask(&format!("z0,{breakpoint}")), "OK");
+        assert_eq!(client.ask("s"), "T05thread:1;");
+        assert_eq!(client.rip(), entry + RESET);
+        assert_eq!(client.ask(&format!("Z0,{breakpoint}")), "OK");
+        assert_eq!(client.ask("c"), "T05thread:1;", "{jit:?} {smp:?}");
+        assert_eq!(client.rip(), entry + MOV, "{jit:?} {smp:?}");
+        assert_eq!(*reboots.lock().unwrap(), 1, "{jit:?} {smp:?}");
+        // RAM was zeroed and the count began again: the second boot's first pass.
+        assert_eq!(client.ask(&format!("m{SCRATCH:x},1")), "01");
+        // A step over the reset itself ends before the next boot's first instruction.
+        assert_eq!(client.ask(&format!("z0,{breakpoint}")), "OK");
+        assert_eq!(client.ask("s"), "T05thread:1;");
+        assert_eq!(client.ask("s"), "T05thread:1;", "{jit:?} {smp:?}");
+        assert_eq!(client.rip(), entry, "{jit:?} {smp:?}");
+        assert_eq!(*reboots.lock().unwrap(), 2, "{jit:?} {smp:?}");
+        assert_eq!(client.ask(&format!("m{SCRATCH:x},1")), "00");
+        drop(client);
+        finish(machine);
+    }
+}
+
+/// A sink whose bytes the test can still read after the machine took it.
+#[derive(Clone, Default)]
+struct SharedSink(Arc<StdMutex<Vec<u8>>>);
+
+impl crate::snapshot::SnapshotSink for SharedSink {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), crate::snapshot::SnapshotError> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), crate::snapshot::SnapshotError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_snapshot_resumes_under_a_stub_that_stops_and_breaks_in_it() {
+    // 0: inc rax; 3: mov [SCRATCH], rax; 11: jmp 0
+    const COUNT: [u8; 13] = [
+        0x48, 0xff, 0xc0, 0x48, 0x89, 0x04, 0x25, 0x00, 0x00, 0x40, 0x00, 0xeb, 0xf3,
+    ];
+    const STORE: u64 = 3;
+    const JUMP: u64 = 11;
+    let entry = crate::testkit::CODE_BASE;
+    for (jit, smp, clock) in every_engine() {
+        let base = || {
+            MachineConfig::new()
+                .kernel(fake_bzimage(&COUNT))
+                .memory_mib(64)
+                .jit(jit)
+                .smp(smp)
+                .clock(clock)
+                .rng(false)
+                .reboot(false)
+        };
+        // Suspended mid-loop by a machine without a stub.
+        let sink = SharedSink::default();
+        let mut machine = EmulatedMachine::new(base().suspend_to(sink.clone())).unwrap();
+        let handle = machine.stop_handle();
+        machine.start().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        handle.suspend();
+        assert_eq!(machine.wait(), crate::machine::ExitReason::Suspended);
+        let snapshot = sink.0.lock().unwrap().clone();
+
+        let config = base()
+            .resume_from(crate::snapshot::MemorySnapshot::new(snapshot))
+            .gdb_stub(true);
+        let mut machine = EmulatedMachine::new(config).unwrap();
+        machine.start().unwrap();
+        let mut client = Client::connect(machine.gdb_stub().unwrap());
+        // The halt at start is where the snapshot was taken, not the kernel's entry.
+        assert_eq!(client.ask("?"), "T05thread:1;", "{jit:?} {smp:?}");
+        let rip = client.rip();
+        assert!(
+            (entry..entry + COUNT.len() as u64).contains(&rip),
+            "{jit:?} {smp:?}: {rip:#x}"
+        );
+        let count = client.register(0);
+        assert_ne!(count, 0, "the loop ran before the suspend");
+        let stored = u64::from_str_radix(&client.ask(&format!("m{SCRATCH:x},1")), 16).unwrap();
+        assert!(
+            stored as u8 == count as u8 || stored as u8 == count.wrapping_sub(1) as u8,
+            "RAM and registers come from the same moment: {stored:#x} {count:#x}"
+        );
+        // A breakpoint in the resumed machine is hit, and stepping over it works.
+        assert_eq!(client.ask(&format!("Z0,{:x},1", entry + STORE)), "OK");
+        assert_eq!(client.ask("c"), "T05thread:1;", "{jit:?} {smp:?}");
+        assert_eq!(client.rip(), entry + STORE);
+        let count = client.register(0);
+        assert_eq!(client.ask(&format!("z0,{:x},1", entry + STORE)), "OK");
+        assert_eq!(client.ask("s"), "T05thread:1;");
+        assert_eq!(client.rip(), entry + JUMP);
+        assert_eq!(client.ask(&format!("Z0,{:x},1", entry + STORE)), "OK");
+        assert_eq!(
+            client.ask(&format!("m{SCRATCH:x},8")),
+            String::from_utf8(packet::to_hex(&count.to_le_bytes())).unwrap()
+        );
+        assert_eq!(client.ask("c"), "T05thread:1;");
+        assert_eq!(client.register(0), count + 1);
+        drop(client);
+        finish(machine);
+    }
+}
