@@ -39,6 +39,8 @@ pub(super) const NV_POLICYREAD: u32 = 1 << 19;
 pub(super) const NV_CLEAR_STCLEAR: u32 = 1 << 27;
 const NV_READLOCKED: u32 = 1 << 28;
 const NV_WRITTEN: u32 = 1 << 29;
+/// Wrong values for the index do not count towards dictionary-attack lockout.
+pub(super) const NV_NO_DA: u32 = 1 << 25;
 const NV_PLATFORMCREATE: u32 = 1 << 30;
 /// Bits 8, 9 and 20..=24 are reserved.
 const NV_RESERVED: u32 = 0b11 << 8 | 0b1_1111 << 20;

@@ -69,6 +69,8 @@ pub(super) const RC_LOCALITY: u32 = 0x907;
 pub(super) const RC_REFERENCE_H0: u32 = 0x910;
 /// Likewise for the first session in the authorization area.
 pub(super) const RC_REFERENCE_S0: u32 = 0x918;
+/// Dictionary-attack lockout: the entity's authorization value cannot be used for now.
+pub(super) const RC_LOCKOUT: u32 = 0x921;
 pub(super) const RC_NV_UNAVAILABLE: u32 = 0x923;
 
 pub(super) fn handle_error(code: u32, number: u32) -> u32 {
@@ -94,6 +96,7 @@ pub(super) const CC_NV_SET_BITS: u32 = 0x135;
 pub(super) const CC_NV_EXTEND: u32 = 0x136;
 pub(super) const CC_NV_WRITE: u32 = 0x137;
 pub(super) const CC_DICTIONARY_ATTACK_LOCK_RESET: u32 = 0x139;
+pub(super) const CC_DICTIONARY_ATTACK_PARAMETERS: u32 = 0x13a;
 pub(super) const CC_PCR_EVENT: u32 = 0x13c;
 pub(super) const CC_PCR_RESET: u32 = 0x13d;
 pub(super) const CC_SEQUENCE_COMPLETE: u32 = 0x13e;

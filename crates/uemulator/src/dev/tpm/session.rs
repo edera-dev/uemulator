@@ -151,6 +151,8 @@ pub(super) struct Entity {
     pub user_with_auth: bool,
     /// `TPMA_OBJECT_adminWithPolicy`: the ADMIN role needs a policy session.
     pub admin_with_policy: bool,
+    /// Wrong values count towards dictionary-attack lockout (`lockout.rs`).
+    pub da_protected: bool,
 }
 
 impl Entity {
@@ -217,6 +219,9 @@ impl Tpm {
             policy: Vec::new(),
             user_with_auth: true,
             admin_with_policy: false,
+            // Of the simple entities only the lockout hierarchy is protected (Part 1,
+            // "Dictionary Attack Protection"); `locked_out` treats it on its own.
+            da_protected: handle == RH_LOCKOUT,
         };
         match handle_type(handle) {
             HT_PCR => ((handle as usize) < super::engine::PCR_COUNT).then(|| simple(&[])),
@@ -234,6 +239,7 @@ impl Tpm {
                     policy: object.public.auth_policy.clone(),
                     user_with_auth: object.public.has(OBJECT_USER_WITH_AUTH),
                     admin_with_policy: object.public.has(OBJECT_ADMIN_WITH_POLICY),
+                    da_protected: !object.public.has(OBJECT_NO_DA),
                 })
             }
             HT_NV_INDEX => {
@@ -244,6 +250,7 @@ impl Tpm {
                     policy: index.auth_policy.clone(),
                     user_with_auth: true,
                     admin_with_policy: false,
+                    da_protected: !index.has(super::nv::NV_NO_DA),
                 })
             }
             HT_HMAC_SESSION | HT_POLICY_SESSION => self.session(handle).map(|_| simple(&[])),
@@ -283,6 +290,7 @@ impl Tpm {
         handles: &[u32],
         sessions: Vec<CommandSession>,
         parameters: &[u8],
+        failed_entity: &mut Option<u32>,
     ) -> Result<Authorization, u32> {
         let authorized = command.authorized as usize;
         let mut decrypt = None;
@@ -389,12 +397,28 @@ impl Tpm {
                     self.nv_access_check(command.code, handles[0], handles[1], policy)?;
                 }
                 auths.push(entity.auth.clone());
+                // Only an authorization that uses the value is shut out by, and counts towards,
+                // dictionary-attack lockout.
+                let uses_value = session.is_none_or(|session| {
+                    session.kind == SessionKind::Hmac
+                        || session.auth_value_needed
+                        || session.password_needed
+                });
+                if uses_value && self.locked_out(handles[index], entity.da_protected) {
+                    return Err(RC_LOCKOUT);
+                }
+                let mut wrong_value = || {
+                    if uses_value && entity.da_protected {
+                        *failed_entity = Some(handles[index]);
+                    }
+                    session_error(RC_AUTH_FAIL, number)
+                };
                 let Some(session) = session else {
                     if !entity.value_allowed(admin) {
                         return Err(session_error(RC_AUTH_UNAVAILABLE, number));
                     }
                     if trim_auth(&entry.hmac) != entity.auth {
-                        return Err(session_error(RC_AUTH_FAIL, number));
+                        return Err(wrong_value());
                     }
                     continue;
                 };
@@ -436,7 +460,7 @@ impl Tpm {
                     }
                     if session.password_needed {
                         if trim_auth(&entry.hmac) != entity.auth {
-                            return Err(session_error(RC_AUTH_FAIL, number));
+                            return Err(wrong_value());
                         }
                         continue;
                     }
@@ -465,6 +489,10 @@ impl Tpm {
             let keyless_policy =
                 session.kind == SessionKind::Policy && key.is_empty() && entry.hmac.is_empty();
             if entry.hmac != expected && !keyless_policy {
+                let value_in_key = session.kind == SessionKind::Hmac || session.auth_value_needed;
+                if value_in_key && entity.as_ref().is_some_and(|entity| entity.da_protected) {
+                    *failed_entity = Some(handles[index]);
+                }
                 return Err(session_error(RC_AUTH_FAIL, number));
             }
         }
@@ -524,6 +552,7 @@ impl Tpm {
                         policy: Vec::new(),
                         user_with_auth: true,
                         admin_with_policy: false,
+                        da_protected: false,
                     })
                 })
             })
