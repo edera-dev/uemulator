@@ -5,7 +5,7 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
-use crate::cpu::gdb::{Vcpus, describe};
+use crate::cpu::gdb::{DR6, DR7, Vcpus, describe};
 use crate::cpu::{Cpu, Seg};
 use core::fmt::Write;
 
@@ -42,6 +42,13 @@ pub(super) fn run(command: &str, vcpus: &mut dyn Vcpus, selected: usize) -> Stri
                 return format!("not an MSR index: {index}\n");
             };
             match vcpus.cpu(selected) {
+                // Under x2AVIC `rdmsr` of such a register is a #VMEXIT, which is the guest's
+                // doing and not a debugger's.
+                Some(cpu) if cpu.avic_x2apic_read_would_exit(index) => {
+                    format!(
+                        "msr {index:#x}: not readable here (x2AVIC would exit to the hypervisor)\n"
+                    )
+                }
                 // `rdmsr` is the instruction's own handler: an MSR it does not know raises #GP.
                 Some(cpu) => match cpu.rdmsr(index) {
                     Ok(value) => format!("msr {index:#x} = {value:#018x}\n"),
@@ -126,12 +133,12 @@ fn info_registers(cpu: &Cpu) -> String {
         "efer={:016x} k_gs_base={:016x}",
         cpu.efer, cpu.kgsbase
     );
+    let [dr0, dr1, dr2, dr3, ..] = cpu.dr;
     let _ = writeln!(
         text,
-        "dr0={:016x} dr1={:016x} dr2={:016x} dr3={:016x}",
-        cpu.dr[0], cpu.dr[1], cpu.dr[2], cpu.dr[3]
+        "dr0={dr0:016x} dr1={dr1:016x} dr2={dr2:016x} dr3={dr3:016x}"
     );
-    let _ = writeln!(text, "dr6={:016x} dr7={:016x}", cpu.dr[6], cpu.dr[7]);
+    let _ = writeln!(text, "dr6={:016x} dr7={:016x}", cpu.dr[DR6], cpu.dr[DR7]);
     text
 }
 
