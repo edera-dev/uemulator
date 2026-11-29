@@ -41,36 +41,16 @@ const SIGNATURE_SUPPORT: [Guid; 6] = [
     signature_type::X509_SHA384,
 ];
 
-/// Secure Boot's state for this boot. With `secure_boot` on and no PK the default keys are
-/// enrolled first (into the persistent store, so a later boot without Secure Boot keeps them
-/// and shows `SetupMode` 0, `SecureBoot` 0). Shim and the OS read these variables to decide
-/// whether to verify what they load.
+/// Secure Boot's state for this boot (`Variables::start_secure_boot`), and what `SignatureSupport`
+/// lists.
 fn init_secure_boot(variables: &mut Variables<KvPort>, secure_boot: bool) {
     let visible = BOOTSERVICE_ACCESS | RUNTIME_ACCESS;
     let global = guids::GLOBAL_VARIABLE;
-    let defaults = secure_boot::defaults();
-    if secure_boot && variables.platform_key().is_none() {
-        // PK last: until it is there the machine is in setup mode.
-        let enrolled = variables.enroll("KEK", &global, &defaults.kek)
-            && variables.enroll("db", &guids::IMAGE_SECURITY_DATABASE, &defaults.db)
-            && variables.enroll("dbx", &guids::IMAGE_SECURITY_DATABASE, &defaults.dbx)
-            && variables.enroll("PK", &global, &defaults.pk);
-        if !enrolled {
-            crate::serial::println!("secure boot: the variable store has no room for the keys");
-        }
+    let start = variables.start_secure_boot(secure_boot);
+    if !start.enrolled_all {
+        crate::serial::println!("secure boot: the variable store has no room for the keys");
     }
-    let enforcing = secure_boot && variables.platform_key().is_some();
-    *ENFORCING.get() = enforcing;
-    variables.set_internal("SecureBoot", &global, visible, &[enforcing as u8]);
-    variables.refresh_setup_mode();
-    for (name, value) in [
-        ("PKDefault", &defaults.pk),
-        ("KEKDefault", &defaults.kek),
-        ("dbDefault", &defaults.db),
-        ("dbxDefault", &defaults.dbx),
-    ] {
-        variables.set_internal(name, &global, visible, value);
-    }
+    *ENFORCING.get() = start.enforcing;
     let support: Vec<u8> = SIGNATURE_SUPPORT
         .iter()
         .flat_map(|guid| guid.to_bytes())

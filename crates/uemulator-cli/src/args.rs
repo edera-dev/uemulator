@@ -216,7 +216,8 @@ pub struct HardwareArgs {
     /// Have the UEFI firmware enforce Secure Boot. The first boot with it enrolls a uemulator
     /// PK and Microsoft's KEKs, db (Windows and third-party UEFI CAs, 2011 and 2023) and dbx into
     /// the machine's nvram: shim-based distributions and Windows boot, unsigned kernels do not.
-    /// `--secure-boot=false` stops enforcing and keeps the keys
+    /// `--secure-boot=false` stops enforcing and keeps the keys; `quick edit --secure-boot-reset`
+    /// and the other key options change them
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub secure_boot: Option<bool>,
@@ -433,6 +434,74 @@ pub struct UefiBootArgs {
 impl UefiBootArgs {
     pub fn any(&self) -> bool {
         self.boot_menu || self.boot_timeout.is_some()
+    }
+}
+
+const SECURE_BOOT_KEY_OPTIONS: [&str; 4] = [
+    "secure_boot_pk",
+    "secure_boot_kek",
+    "secure_boot_db",
+    "secure_boot_dbx",
+];
+
+/// Changes to the Secure Boot keys in the machine's nvram (`docs/plans/26-tpm-secure-boot.md`).
+/// They are done once, when the command runs, and not saved in `machine.toml`. Each removes the
+/// enrolled PK, KEK, db, dbx, dbt and dbr first (with whatever the guest added, such as dbx
+/// updates); the TPM's state and the boot entries stay.
+#[derive(Args, Default)]
+pub struct SecureBootKeyArgs {
+    /// Remove the Secure Boot keys, so that the next boot with --secure-boot enrolls the
+    /// built-in ones again (also undoes --secure-boot-setup-mode and custom keys)
+    #[arg(long, conflicts_with_all = SECURE_BOOT_KEY_OPTIONS)]
+    pub secure_boot_reset: bool,
+    /// Remove the Secure Boot keys and enroll none: the firmware stays in setup mode
+    /// (SetupMode 1, SecureBoot 0, nothing checked) until the guest enrolls its own PK, with
+    /// `sbctl enroll-keys` or efi-updatevar; boots with --secure-boot enforce them from then on
+    #[arg(long, conflicts_with_all = SECURE_BOOT_KEY_OPTIONS, conflicts_with = "secure_boot_reset")]
+    pub secure_boot_setup_mode: bool,
+    /// The PK to enroll instead of uemulator's: one X.509 certificate, DER or PEM, or an EFI
+    /// signature list (.esl) holding one. With any of the key options the next boot with
+    /// --secure-boot enrolls the keys given and the built-in ones for the rest
+    #[arg(long, value_name = "FILE")]
+    pub secure_boot_pk: Option<PathBuf>,
+    /// KEK certificates to enroll instead of Microsoft's: DER or PEM certificates or EFI
+    /// signature lists; repeat for more
+    #[arg(long, value_name = "FILE")]
+    pub secure_boot_kek: Vec<PathBuf>,
+    /// db entries to enroll instead of Microsoft's CAs: DER or PEM certificates or EFI signature
+    /// lists (certificates or image hashes); repeat for more
+    #[arg(long, value_name = "FILE")]
+    pub secure_boot_db: Vec<PathBuf>,
+    /// dbx entries to enroll instead of Microsoft's revocations: DER or PEM certificates or EFI
+    /// signature lists; repeat for more
+    #[arg(long, value_name = "FILE")]
+    pub secure_boot_dbx: Vec<PathBuf>,
+}
+
+impl SecureBootKeyArgs {
+    /// The change these options ask for, with the key files read and checked.
+    pub fn change(&self) -> Result<Option<crate::firmware::SecureBootChange>, String> {
+        use crate::firmware::{CustomKeys, SecureBootChange};
+        if self.secure_boot_reset {
+            return Ok(Some(SecureBootChange::Reset));
+        }
+        if self.secure_boot_setup_mode {
+            return Ok(Some(SecureBootChange::SetupMode));
+        }
+        if self.secure_boot_pk.is_none()
+            && self.secure_boot_kek.is_empty()
+            && self.secure_boot_db.is_empty()
+            && self.secure_boot_dbx.is_empty()
+        {
+            return Ok(None);
+        }
+        CustomKeys::read(
+            self.secure_boot_pk.as_deref(),
+            &self.secure_boot_kek,
+            &self.secure_boot_db,
+            &self.secure_boot_dbx,
+        )
+        .map(|keys| Some(SecureBootChange::Custom(keys)))
     }
 }
 
