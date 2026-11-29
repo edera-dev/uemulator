@@ -165,8 +165,13 @@ impl Tpm {
                     parse(&mut reader).map_err(|_| RC_BAD_CONTEXT)?;
                 let public =
                     Public::read(&mut Reader::new(&public), 1).map_err(|_| RC_BAD_CONTEXT)?;
-                let sensitive = Sensitive::read(&mut Reader::new(&sensitive), &public, 1)
-                    .map_err(|_| RC_BAD_CONTEXT)?;
+                // `Object::sensitive_bytes` leaves a public-only object's sensitive area empty.
+                let sensitive = if sensitive.is_empty() {
+                    Sensitive::public_only()
+                } else {
+                    Sensitive::read(&mut Reader::new(&sensitive), &public, 1)
+                        .map_err(|_| RC_BAD_CONTEXT)?
+                };
                 self.check_transient_room()?;
                 let handle = self.allocate_transient();
                 let name = public.name();

@@ -83,6 +83,10 @@ impl NvIndex {
         self.attributes & attribute != 0
     }
 
+    pub fn is_written(&self) -> bool {
+        self.has(NV_WRITTEN)
+    }
+
     pub fn platform_created(&self) -> bool {
         self.has(NV_PLATFORMCREATE)
     }
@@ -129,6 +133,16 @@ fn read_public(reader: &mut Reader) -> Result<(u32, u16, u32, Vec<u8>, u16), Tru
         reader.sized()?.to_vec(),
         reader.u16()?,
     ))
+}
+
+/// Commands whose first handle authorizes access to the NV index in the second, and so go
+/// through `nv_access_check`.
+pub(super) fn nv_access_command(code: u32) -> bool {
+    is_nv_read(code) || matches!(code, CC_NV_WRITE)
+}
+
+fn is_nv_read(code: u32) -> bool {
+    matches!(code, CC_NV_READ | CC_POLICY_AUTHORIZE_NV)
 }
 
 impl Tpm {
@@ -263,7 +277,7 @@ impl Tpm {
         let Some(index) = self.nv_index(index_handle) else {
             return Ok(());
         };
-        let (owner, platform, auth, policy_bit) = if code == CC_NV_READ {
+        let (owner, platform, auth, policy_bit) = if is_nv_read(code) {
             (NV_OWNERREAD, NV_PPREAD, NV_AUTHREAD, NV_POLICYREAD)
         } else {
             (NV_OWNERWRITE, NV_PPWRITE, NV_AUTHWRITE, NV_POLICYWRITE)

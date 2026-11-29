@@ -1,7 +1,8 @@
 //! Authorization sessions (Part 1, "Authorizations and Acknowledgments", "Session-based
 //! encryption" and "Policy"; Part 3, "Session Commands" and "Enhanced Authorization"): password,
 //! HMAC and policy sessions, bound and salted ones, AES-CFB parameter encryption, and the policy
-//! commands `PolicyPCR`, `PolicyAuthValue`, `PolicyPassword`, `PolicyGetDigest` and
+//! commands `PolicyPCR`, `PolicyAuthValue`, `PolicyPassword`, `PolicyCommandCode`, `PolicyOR`,
+//! `PolicySecret`, `PolicyAuthorize`, `PolicyAuthorizeNV`, `PolicyGetDigest` and
 //! `PolicyRestart`.
 //!
 //! Every command goes through `authorize` before it runs and `respond` after. The order of the
@@ -42,6 +43,10 @@ pub(super) const MAX_ACTIVE_SESSIONS: usize = 64;
 pub(super) const MAX_LOADED_SESSIONS: usize = 8;
 /// The low 24 bits of a session handle; both session types draw from one space.
 const SESSION_INDEX_MASK: u32 = 0x00ff_ffff;
+/// `TPML_DIGEST` for `TPM2_PolicyOR` holds two to eight branches.
+const POLICY_OR_MIN_BRANCHES: usize = 2;
+const POLICY_OR_MAX_BRANCHES: usize = 8;
+const MS_PER_SECOND: u64 = 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Snapshot)]
 #[snapshot(new)]
@@ -72,6 +77,15 @@ pub(super) struct AuthSession {
     /// The PCR update counter `TPM2_PolicyPCR` saw; a change before the session authorizes
     /// anything fails the authorization.
     pub pcr_counter: Option<u32>,
+    /// `TPM2_PolicyCommandCode`: the only command the session may authorize.
+    pub command_code: Option<u32>,
+    /// `cpHashA` of `TPM2_PolicySecret`: the only command parameters it may authorize.
+    pub cp_hash: Option<Vec<u8>>,
+    /// TPM time (milliseconds since the TPM Reset) when the session started, which a
+    /// `TPM2_PolicySecret` expiration with `nonceTPM` counts from.
+    pub start_ms: u64,
+    /// The policy stops authorizing after this TPM time (`TPM2_PolicySecret`'s expiration).
+    pub timeout_ms: Option<u64>,
     /// The context sequence number while the session is saved (`TPM2_ContextSave`); a saved
     /// session keeps its handle but is not loaded.
     pub saved: Option<u64>,
@@ -84,6 +98,22 @@ impl AuthSession {
         self.auth_value_needed = false;
         self.password_needed = false;
         self.pcr_counter = None;
+        self.command_code = None;
+        self.cp_hash = None;
+        self.timeout_ms = None;
+    }
+
+    /// The reference implementation's `PolicyContextUpdate` with a `policyRef`: the digest is
+    /// extended with the command code and a name, then, in a second hash, with the reference.
+    /// The second step happens even for an empty reference, which is why `PolicySecret` with no
+    /// reference still hashes twice.
+    fn extend_policy_with_reference(&mut self, code: u32, name: &[u8], reference: &[u8]) {
+        self.extend_policy(&[&code.to_be_bytes(), name]);
+        self.extend_policy(&[reference]);
+    }
+
+    fn zero_policy(&mut self) {
+        self.policy_digest.iter_mut().for_each(|byte| *byte = 0);
     }
 
     fn extend_policy(&mut self, parts: &[&[u8]]) {
@@ -332,7 +362,7 @@ impl Tpm {
             let session = self.loaded_session(entry.handle);
             if let Some(entity) = &entity {
                 let policy = session.is_some_and(|session| session.kind != SessionKind::Hmac);
-                if matches!(command.code, CC_NV_READ | CC_NV_WRITE) && index == 0 {
+                if super::nv::nv_access_command(command.code) && index == 0 {
                     self.nv_access_check(command.code, handles[0], handles[1], policy)?;
                 }
                 auths.push(entity.auth.clone());
@@ -351,6 +381,25 @@ impl Tpm {
                     }
                     if session.policy_digest != entity.policy {
                         return Err(session_error(RC_POLICY_FAIL, number));
+                    }
+                    if session
+                        .command_code
+                        .is_some_and(|code| code != command.code)
+                    {
+                        return Err(session_error(RC_POLICY_CC, number));
+                    }
+                    if session
+                        .cp_hash
+                        .as_ref()
+                        .is_some_and(|expected| *expected != cp_hash(session.hash))
+                    {
+                        return Err(session_error(RC_POLICY_FAIL, number));
+                    }
+                    if session
+                        .timeout_ms
+                        .is_some_and(|timeout| self.now_ms() > timeout)
+                    {
+                        return Err(session_error(RC_EXPIRED, number));
                     }
                     if session
                         .pcr_counter
@@ -614,6 +663,10 @@ impl Tpm {
             auth_value_needed: false,
             password_needed: false,
             pcr_counter: None,
+            command_code: None,
+            cp_hash: None,
+            start_ms: self.now_ms(),
+            timeout_ms: None,
             saved: None,
         };
         session.reset_policy();
@@ -676,16 +729,23 @@ impl Tpm {
                 let label = &LABEL_SECRET[..LABEL_SECRET.len() - 1];
                 hash::kdfe(name_alg, &shared, label, &raw_x, static_x, digest_bits).ok_or(bad_salt)
             }
-            super::object::Secret::Data(_) => Err(handle_error(RC_KEY, 1)),
+            super::object::Secret::Data(_) | super::object::Secret::PublicOnly => {
+                Err(handle_error(RC_KEY, 1))
+            }
         }
     }
 
     fn policy_session(&mut self, handle: u32) -> Result<&mut AuthSession, u32> {
+        self.policy_session_at(handle, 1)
+    }
+
+    /// The policy session in handle position `number`.
+    fn policy_session_at(&mut self, handle: u32, number: u32) -> Result<&mut AuthSession, u32> {
         let session = self
             .loaded_session_mut(handle)
-            .ok_or(handle_error(RC_HANDLE, 1))?;
+            .ok_or(handle_error(RC_HANDLE, number))?;
         if session.kind == SessionKind::Hmac {
-            return Err(handle_error(RC_TYPE, 1));
+            return Err(handle_error(RC_TYPE, number));
         }
         Ok(session)
     }
@@ -765,6 +825,214 @@ impl Tpm {
     ) -> Result<Response, u32> {
         end_of(parameters)?;
         self.policy_session(handle)?.reset_policy();
+        Ok(Response::empty())
+    }
+
+    /// `TPM2_PolicyCommandCode`: the session may authorize only `code`. A command the TPM does
+    /// not implement is `TPM_RC_POLICY_CC`, as no session could ever authorize it.
+    pub(super) fn policy_command_code(
+        &mut self,
+        handle: u32,
+        parameters: &mut Reader,
+    ) -> Result<Response, u32> {
+        let code = parameters.u32()?;
+        end_of(parameters)?;
+        if !super::engine::commands()
+            .iter()
+            .any(|command| command.code == code)
+        {
+            return Err(parameter_error(RC_POLICY_CC, 1));
+        }
+        let session = self.policy_session(handle)?;
+        if session.command_code.is_some_and(|earlier| earlier != code) {
+            return Err(parameter_error(RC_VALUE, 1));
+        }
+        session.command_code = Some(code);
+        session.extend_policy(&[&CC_POLICY_COMMAND_CODE.to_be_bytes(), &code.to_be_bytes()]);
+        Ok(Response::empty())
+    }
+
+    /// `TPM2_PolicyOR`: the digest so far must be one of the branches (a trial session takes
+    /// it on trust), and becomes `H(0...0 || TPM_CC_PolicyOR || digests)`, so every branch
+    /// arrives at the same value.
+    pub(super) fn policy_or(
+        &mut self,
+        handle: u32,
+        parameters: &mut Reader,
+    ) -> Result<Response, u32> {
+        let count = parameters.u32()? as usize;
+        if !(POLICY_OR_MIN_BRANCHES..=POLICY_OR_MAX_BRANCHES).contains(&count) {
+            return Err(parameter_error(RC_SIZE, 1));
+        }
+        let mut branches = Vec::with_capacity(count);
+        for _ in 0..count {
+            let digest = parameters.sized()?;
+            if digest.len() > hash::MAX_DIGEST_BYTES {
+                return Err(parameter_error(RC_SIZE, 1));
+            }
+            branches.push(digest.to_vec());
+        }
+        end_of(parameters)?;
+        let session = self.policy_session(handle)?;
+        if session.kind != SessionKind::Trial && !branches.contains(&session.policy_digest) {
+            return Err(parameter_error(RC_VALUE, 1));
+        }
+        session.zero_policy();
+        let concatenated = branches.concat();
+        session.extend_policy(&[&CC_POLICY_OR.to_be_bytes(), &concatenated]);
+        Ok(Response::empty())
+    }
+
+    /// `TPM2_PolicySecret`: the authorization of `auth_handle` (checked before this runs, like
+    /// any command's) goes into the policy as `H(H(... || TPM_CC_PolicySecret || name) ||
+    /// policyRef)`. Only the null ticket comes back, since `TPM2_PolicyTicket` is not
+    /// implemented and nothing could use another.
+    pub(super) fn policy_secret(
+        &mut self,
+        auth_handle: u32,
+        session_handle: u32,
+        parameters: &mut Reader,
+    ) -> Result<Response, u32> {
+        let nonce_tpm = parameters.sized()?.to_vec();
+        let cp_hash = parameters.sized()?.to_vec();
+        let policy_ref = parameters.sized()?.to_vec();
+        let expiration = parameters.u32()? as i32;
+        end_of(parameters)?;
+        let name = self.entity_name(auth_handle);
+        let now = self.now_ms();
+        let session = self.policy_session_at(session_handle, 2)?;
+        let digest_bytes = hash::digest_len(session.hash).unwrap_or(0);
+        if policy_ref.len() > digest_bytes {
+            return Err(parameter_error(RC_SIZE, 3));
+        }
+        let mut timeout = None;
+        if session.kind != SessionKind::Trial {
+            if !nonce_tpm.is_empty() && nonce_tpm != session.nonce_tpm {
+                return Err(parameter_error(RC_NONCE, 1));
+            }
+            if expiration != 0 {
+                // The reference implementation's `ComputeAuthTimeout`: with nonceTPM the
+                // expiration counts from the session's start, without it it is absolute TPM
+                // time. Both are in seconds.
+                let base = if nonce_tpm.is_empty() {
+                    0
+                } else {
+                    session.start_ms
+                };
+                let deadline =
+                    base.saturating_add(expiration.unsigned_abs() as u64 * MS_PER_SECOND);
+                if deadline < now {
+                    return Err(parameter_error(RC_EXPIRED, 4));
+                }
+                timeout = Some(deadline);
+            }
+            if !cp_hash.is_empty() {
+                if cp_hash.len() != digest_bytes {
+                    return Err(parameter_error(RC_SIZE, 2));
+                }
+                if session
+                    .cp_hash
+                    .as_ref()
+                    .is_some_and(|earlier| *earlier != cp_hash)
+                {
+                    return Err(RC_CPHASH);
+                }
+                session.cp_hash = Some(cp_hash);
+            }
+            if let Some(deadline) = timeout {
+                session.timeout_ms = Some(session.timeout_ms.map_or(deadline, |t| t.min(deadline)));
+            }
+        }
+        session.extend_policy_with_reference(CC_POLICY_SECRET, &name, &policy_ref);
+        let mut writer = Writer::new();
+        writer.sized(&[]);
+        writer.u16(ST_AUTH_SECRET);
+        writer.u32(RH_NULL);
+        writer.sized(&[]);
+        Ok(Response::with(writer))
+    }
+
+    /// `TPM2_PolicyAuthorize`: a policy the holder of `keySign` approved replaces the digest so
+    /// far. The approval is a `TPMT_TK_VERIFIED` from `TPM2_VerifySignature` over
+    /// `aHash = H_keyNameAlg(approvedPolicy || policyRef)`, checked by recomputing its HMAC
+    /// (`verified_ticket`); a null ticket (a key in the null hierarchy) never matches.
+    pub(super) fn policy_authorize(
+        &mut self,
+        handle: u32,
+        parameters: &mut Reader,
+    ) -> Result<Response, u32> {
+        let approved = parameters.sized()?.to_vec();
+        let policy_ref = parameters.sized()?.to_vec();
+        let key_sign = parameters.sized()?.to_vec();
+        let ticket_tag = parameters.u16()?;
+        let ticket_hierarchy = parameters.u32()?;
+        let ticket_digest = parameters.sized()?.to_vec();
+        end_of(parameters)?;
+        let key_name_alg = (key_sign.len() >= 2)
+            .then(|| u16::from_be_bytes([key_sign[0], key_sign[1]]))
+            .ok_or(parameter_error(RC_SIZE, 3))?;
+        let key_digest_bytes = hash::digest_len(key_name_alg).ok_or(parameter_error(RC_HASH, 3))?;
+        if key_sign.len() != 2 + key_digest_bytes {
+            return Err(parameter_error(RC_SIZE, 3));
+        }
+        let trial = self.policy_session(handle)?.kind == SessionKind::Trial;
+        if !trial {
+            if ticket_tag != ST_VERIFIED {
+                return Err(parameter_error(RC_TAG, 4));
+            }
+            let session = self.policy_session(handle)?;
+            if approved != session.policy_digest {
+                return Err(parameter_error(RC_VALUE, 1));
+            }
+            let approval =
+                hash::digest(key_name_alg, &[&approved, &policy_ref]).unwrap_or_default();
+            let valid = matches!(ticket_hierarchy, RH_OWNER | RH_ENDORSEMENT | RH_PLATFORM)
+                && ticket_digest == self.verified_ticket(ticket_hierarchy, &approval, &key_sign);
+            if !valid {
+                return Err(parameter_error(RC_VALUE, 4));
+            }
+        }
+        let session = self.policy_session(handle)?;
+        session.zero_policy();
+        session.extend_policy_with_reference(CC_POLICY_AUTHORIZE, &key_sign, &policy_ref);
+        Ok(Response::empty())
+    }
+
+    /// `TPM2_PolicyAuthorizeNV`: like `PolicyAuthorize`, but the approved policy is the
+    /// `TPMT_HA` an NV index holds, so whoever may write the index approves policies. The
+    /// authorization to read the index was checked before this runs. The new digest is
+    /// `H(0...0 || TPM_CC_PolicyAuthorizeNV || nvIndexName)`, with no second hash.
+    pub(super) fn policy_authorize_nv(
+        &mut self,
+        index_handle: u32,
+        session_handle: u32,
+        parameters: &mut Reader,
+    ) -> Result<Response, u32> {
+        end_of(parameters)?;
+        let index = self
+            .nv_index(index_handle)
+            .ok_or(handle_error(RC_HANDLE, 2))?;
+        let index_name = index.name();
+        let written = index.is_written();
+        let stored = index.data.clone();
+        let session = self.policy_session_at(session_handle, 3)?;
+        if session.kind != SessionKind::Trial {
+            if !written {
+                return Err(RC_NV_UNINITIALIZED);
+            }
+            let digest_bytes = session.policy_digest.len();
+            let mut reader = Reader::new(&stored);
+            let algorithm = reader.u16().map_err(|_| RC_VALUE)?;
+            if algorithm != session.hash {
+                return Err(RC_HASH);
+            }
+            let approved = reader.take(digest_bytes).map_err(|_| RC_VALUE)?;
+            if approved != session.policy_digest {
+                return Err(RC_VALUE);
+            }
+        }
+        session.zero_policy();
+        session.extend_policy(&[&CC_POLICY_AUTHORIZE_NV.to_be_bytes(), &index_name]);
         Ok(Response::empty())
     }
 }
