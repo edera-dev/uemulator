@@ -76,7 +76,26 @@ const REG_CR3: usize = 62;
 const REG_CR4: usize = 63;
 const REG_CR8: usize = 64;
 const REG_EFER: usize = 65;
-pub(crate) const REGISTER_COUNT: usize = 66;
+/// dr0-dr3, dr6, dr7: the guest's own debug registers (lldb's names; gdb has no convention).
+/// DR4 and DR5 are aliases of DR6 and DR7 and are left out.
+const REG_DR0: usize = 66;
+const REG_DR3: usize = 69;
+const REG_DR6: usize = 70;
+const REG_DR7: usize = 71;
+/// ymm0h-ymm15h: bits 255:128 of YMM0-15 (`org.gnu.gdb.i386.avx`; gdb and lldb put the ymm
+/// registers together from these and the xmm registers).
+const REG_YMM0H: usize = 72;
+/// `org.gnu.gdb.i386.avx512`, in gdb's order: xmm16-31, ymm16h-31h, k0-k7, zmm0h-zmm31h (bits
+/// 511:256 of every ZMM register, 256 bits each).
+const REG_XMM16: usize = 88;
+const REG_YMM16H: usize = 104;
+const REG_K0: usize = 120;
+const REG_ZMM0H: usize = 128;
+pub(crate) const REGISTER_COUNT: usize = 160;
+/// ZMM registers whose upper half lives in `Cpu::zmm_hi`; the rest are `Cpu::zmm_extra`.
+const ZMM_HI_REGISTERS: usize = 16;
+/// The widest register (a zmm upper half): wider than the `u128` the others go through.
+const ZMM_HALF_BYTES: usize = 32;
 
 /// CR8 is the local APIC's task priority, bits 7:4 (SDM 10.8.6.1).
 const CR8_TPR_SHIFT: u32 = 4;
@@ -94,6 +113,9 @@ const X87_EXPONENT_MASK: u16 = 0x7fff;
 const X87_INTEGER_BIT: u64 = 1 << 63;
 const FSW_TOP_SHIFT: u32 = 11;
 const X87_REGISTERS: usize = 8;
+/// Slots of DR6 and DR7 in `Cpu::dr`.
+const DR6_INDEX: usize = 6;
+const DR7_INDEX: usize = 7;
 
 /// One register of the target description.
 pub(crate) struct Register {
@@ -114,6 +136,23 @@ const fn register(name: &'static str, bits: u32, kind: &'static str) -> Register
     }
 }
 
+const fn system(name: &'static str) -> Register {
+    Register {
+        name,
+        bits: 64,
+        kind: "int64",
+        group: Some("system"),
+    }
+}
+
+const fn ymm_high(name: &'static str) -> Register {
+    register(name, 128, "uint128")
+}
+
+const fn zmm_high(name: &'static str) -> Register {
+    register(name, 256, "v2ui128")
+}
+
 const fn float(name: &'static str) -> Register {
     Register {
         name,
@@ -123,8 +162,10 @@ const fn float(name: &'static str) -> Register {
     }
 }
 
-/// gdb's amd64 register order (the `g` packet), then what QEMU adds for system debugging: the
-/// segment bases and the control registers. Clients take the layout from `target.xml`.
+/// gdb's amd64 register order (the `g` packet), then what QEMU adds for system debugging (the
+/// segment bases and the control registers), the debug registers, and AVX and AVX-512 last, so
+/// the numbers of the older registers did not move when they came. Clients take the layout from
+/// `target.xml`.
 pub(crate) const REGISTERS: [Register; REGISTER_COUNT] = [
     register("rax", 64, "int64"),
     register("rbx", 64, "int64"),
@@ -197,18 +238,113 @@ pub(crate) const REGISTERS: [Register; REGISTER_COUNT] = [
     register("cr4", 64, "int64"),
     register("cr8", 64, "int64"),
     register("efer", 64, "int64"),
+    system("dr0"),
+    system("dr1"),
+    system("dr2"),
+    system("dr3"),
+    system("dr6"),
+    system("dr7"),
+    ymm_high("ymm0h"),
+    ymm_high("ymm1h"),
+    ymm_high("ymm2h"),
+    ymm_high("ymm3h"),
+    ymm_high("ymm4h"),
+    ymm_high("ymm5h"),
+    ymm_high("ymm6h"),
+    ymm_high("ymm7h"),
+    ymm_high("ymm8h"),
+    ymm_high("ymm9h"),
+    ymm_high("ymm10h"),
+    ymm_high("ymm11h"),
+    ymm_high("ymm12h"),
+    ymm_high("ymm13h"),
+    ymm_high("ymm14h"),
+    ymm_high("ymm15h"),
+    register("xmm16", 128, "vec128"),
+    register("xmm17", 128, "vec128"),
+    register("xmm18", 128, "vec128"),
+    register("xmm19", 128, "vec128"),
+    register("xmm20", 128, "vec128"),
+    register("xmm21", 128, "vec128"),
+    register("xmm22", 128, "vec128"),
+    register("xmm23", 128, "vec128"),
+    register("xmm24", 128, "vec128"),
+    register("xmm25", 128, "vec128"),
+    register("xmm26", 128, "vec128"),
+    register("xmm27", 128, "vec128"),
+    register("xmm28", 128, "vec128"),
+    register("xmm29", 128, "vec128"),
+    register("xmm30", 128, "vec128"),
+    register("xmm31", 128, "vec128"),
+    ymm_high("ymm16h"),
+    ymm_high("ymm17h"),
+    ymm_high("ymm18h"),
+    ymm_high("ymm19h"),
+    ymm_high("ymm20h"),
+    ymm_high("ymm21h"),
+    ymm_high("ymm22h"),
+    ymm_high("ymm23h"),
+    ymm_high("ymm24h"),
+    ymm_high("ymm25h"),
+    ymm_high("ymm26h"),
+    ymm_high("ymm27h"),
+    ymm_high("ymm28h"),
+    ymm_high("ymm29h"),
+    ymm_high("ymm30h"),
+    ymm_high("ymm31h"),
+    register("k0", 64, "uint64"),
+    register("k1", 64, "uint64"),
+    register("k2", 64, "uint64"),
+    register("k3", 64, "uint64"),
+    register("k4", 64, "uint64"),
+    register("k5", 64, "uint64"),
+    register("k6", 64, "uint64"),
+    register("k7", 64, "uint64"),
+    zmm_high("zmm0h"),
+    zmm_high("zmm1h"),
+    zmm_high("zmm2h"),
+    zmm_high("zmm3h"),
+    zmm_high("zmm4h"),
+    zmm_high("zmm5h"),
+    zmm_high("zmm6h"),
+    zmm_high("zmm7h"),
+    zmm_high("zmm8h"),
+    zmm_high("zmm9h"),
+    zmm_high("zmm10h"),
+    zmm_high("zmm11h"),
+    zmm_high("zmm12h"),
+    zmm_high("zmm13h"),
+    zmm_high("zmm14h"),
+    zmm_high("zmm15h"),
+    zmm_high("zmm16h"),
+    zmm_high("zmm17h"),
+    zmm_high("zmm18h"),
+    zmm_high("zmm19h"),
+    zmm_high("zmm20h"),
+    zmm_high("zmm21h"),
+    zmm_high("zmm22h"),
+    zmm_high("zmm23h"),
+    zmm_high("zmm24h"),
+    zmm_high("zmm25h"),
+    zmm_high("zmm26h"),
+    zmm_high("zmm27h"),
+    zmm_high("zmm28h"),
+    zmm_high("zmm29h"),
+    zmm_high("zmm30h"),
+    zmm_high("zmm31h"),
 ];
 
 /// The target description's features and the registers each holds. gdb insists on the first
-/// (it names the core registers it requires); the segment bases go where gdb looks for them.
-pub(crate) const FEATURES: [(&str, core::ops::Range<usize>); 4] = [
+/// (it names the core registers it requires); the segment bases go where gdb looks for them, and
+/// gdb takes the avx512 feature only beside the avx one. gdb checks the registers of its own
+/// features by name, so those names must stay exactly as gdb spells them.
+pub(crate) const FEATURES: [(&str, core::ops::Range<usize>); 6] = [
     ("org.gnu.gdb.i386.core", 0..REG_XMM0),
     ("org.gnu.gdb.i386.sse", REG_XMM0..REG_FS_BASE),
     ("org.gnu.gdb.i386.segments", REG_FS_BASE..REG_KERNEL_GS_BASE),
-    (
-        "org.uemulator.x86_64.system",
-        REG_KERNEL_GS_BASE..REGISTER_COUNT,
-    ),
+    ("org.uemulator.x86_64.system", REG_KERNEL_GS_BASE..REG_YMM0H),
+    ("org.gnu.gdb.i386.avx", REG_YMM0H..REG_XMM16),
+    ("org.gnu.gdb.i386.avx512", REG_XMM16..REGISTER_COUNT),
 ];
 
 /// Every vCPU of a stopped machine, as the protocol engine sees them.
@@ -394,9 +530,35 @@ impl Cpu {
             REG_CR4 => self.cr4 as u128,
             REG_CR8 => (tpr >> CR8_TPR_SHIFT) as u128,
             REG_EFER => self.efer as u128,
+            REG_DR0..=REG_DR3 => self.dr[register - REG_DR0] as u128,
+            REG_DR6 => self.dr[DR6_INDEX] as u128,
+            REG_DR7 => self.dr[DR7_INDEX] as u128,
+            REG_YMM0H..REG_XMM16 => self.ymm_hi[register - REG_YMM0H],
+            REG_XMM16..REG_YMM16H => self.zmm_extra[register - REG_XMM16][0],
+            REG_YMM16H..REG_K0 => self.zmm_extra[register - REG_YMM16H][1],
+            REG_K0..REG_ZMM0H => self.opmask[register - REG_K0] as u128,
+            REG_ZMM0H..REGISTER_COUNT => {
+                let lanes = self.zmm_upper_half(register - REG_ZMM0H);
+                return Some([lanes[0].to_le_bytes(), lanes[1].to_le_bytes()].concat());
+            }
             _ => return None,
         };
         Some(value.to_le_bytes()[..width].to_vec())
+    }
+
+    /// Bits 511:256 of ZMM`index`, as two 128-bit lanes, the lower first.
+    fn zmm_upper_half(&self, index: usize) -> [u128; 2] {
+        match index.checked_sub(ZMM_HI_REGISTERS) {
+            None => self.zmm_hi[index],
+            Some(extra) => [self.zmm_extra[extra][2], self.zmm_extra[extra][3]],
+        }
+    }
+
+    fn set_zmm_upper_half(&mut self, index: usize, lanes: [u128; 2]) {
+        match index.checked_sub(ZMM_HI_REGISTERS) {
+            None => self.zmm_hi[index] = lanes,
+            Some(extra) => self.zmm_extra[extra][2..].copy_from_slice(&lanes),
+        }
     }
 
     /// Values of registers gdb may otherwise write that are refused: EFLAGS.VM would switch to
@@ -411,6 +573,8 @@ impl Cpu {
                     || value & !(EFLAGS_DEFINED | flags::RESERVED_ONE) != 0
             }
             REG_MXCSR => value as u32 & !fpu::MXCSR_VALID_BITS != 0,
+            REG_DR6 => !sys::debug_register_value_is_valid(DR6_INDEX, value as u64),
+            REG_DR7 => !sys::debug_register_value_is_valid(DR7_INDEX, value as u64),
             _ => false,
         }
     }
@@ -426,9 +590,12 @@ impl Cpu {
         if bytes.len() != current.len() {
             return false;
         }
-        let mut wide = [0u8; 16];
-        wide[..bytes.len()].copy_from_slice(bytes);
-        let value = u128::from_le_bytes(wide);
+        if (REG_ZMM0H..REGISTER_COUNT).contains(&register) {
+            let (low, high) = bytes.split_at(ZMM_HALF_BYTES / 2);
+            self.set_zmm_upper_half(register - REG_ZMM0H, [low_u128(low), low_u128(high)]);
+            return true;
+        }
+        let value = low_u128(bytes);
         let value64 = value as u64;
         match register {
             _ if REG_GPRS.contains(&register) => self.gpr[GDB_GPR_ORDER[register]] = value64,
@@ -456,6 +623,14 @@ impl Cpu {
             REG_GS_BASE => self.seg[SEG_GS].base = value64,
             REG_KERNEL_GS_BASE => self.kgsbase = value64,
             REG_CR2 => self.cr2 = value64,
+            REG_DR0..=REG_DR3 => self.dr[register - REG_DR0] = value64,
+            // Checked above, so the write cannot fault; it applies the fixed bits as MOV DR does.
+            REG_DR6 => _ = self.write_debug_register(DR6_INDEX, value64),
+            REG_DR7 => _ = self.write_debug_register(DR7_INDEX, value64),
+            REG_YMM0H..REG_XMM16 => self.ymm_hi[register - REG_YMM0H] = value,
+            REG_XMM16..REG_YMM16H => self.zmm_extra[register - REG_XMM16][0] = value,
+            REG_YMM16H..REG_K0 => self.zmm_extra[register - REG_YMM16H][1] = value,
+            REG_K0..REG_ZMM0H => self.opmask[register - REG_K0] = value64,
             _ => return bytes == current.as_slice(),
         }
         true
@@ -552,10 +727,7 @@ pub(crate) fn write_registers(vcpus: &mut dyn Vcpus, index: usize, bytes: &[u8])
         offset += width;
     }
     let ok = writes.iter().all(|&(register, value)| {
-        let mut wide = [0u8; 16];
-        wide[..value.len()].copy_from_slice(value);
-        (register_is_writable(register)
-            && !cpu.refuses_register_value(register, u128::from_le_bytes(wide)))
+        (register_is_writable(register) && !cpu.refuses_register_value(register, low_u128(value)))
             || cpu.register_bytes(tpr, register).as_deref() == Some(value)
     });
     if !ok {
@@ -571,8 +743,20 @@ pub(crate) fn write_registers(vcpus: &mut dyn Vcpus, index: usize, bytes: &[u8])
 fn register_is_writable(register: usize) -> bool {
     matches!(
         register,
-        0..=REG_EFLAGS | REG_ST0..=REG_FTAG | REG_XMM0..=REG_KERNEL_GS_BASE | REG_CR2
+        0..=REG_EFLAGS
+            | REG_ST0..=REG_FTAG
+            | REG_XMM0..=REG_KERNEL_GS_BASE
+            | REG_CR2
+            | REG_DR0..REGISTER_COUNT
     )
+}
+
+/// The value of up to 16 little-endian bytes.
+fn low_u128(bytes: &[u8]) -> u128 {
+    let mut wide = [0u8; 16];
+    let length = bytes.len().min(wide.len());
+    wide[..length].copy_from_slice(&bytes[..length]);
+    u128::from_le_bytes(wide)
 }
 
 /// Up to `length` bytes of guest memory at linear address `address` as vCPU `index` sees it
@@ -684,6 +868,7 @@ pub(crate) fn apply_resume(
     config: &DebugConfig,
     actions: &[ResumeAction],
 ) {
+    link.set_stepping(actions.contains(&ResumeAction::Step));
     for (index, &action) in actions.iter().enumerate().take(vcpus.count()) {
         link.set_held(index, action == ResumeAction::Hold);
         let Some(cpu) = vcpus.cpu(index) else {

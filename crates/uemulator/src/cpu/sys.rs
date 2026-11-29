@@ -258,6 +258,12 @@ pub(super) fn is_canonical_at(address: u64, bits: u32) -> bool {
     sign_extension == 0 || sign_extension == -1
 }
 
+/// Whether MOV to DR`index` takes `value` rather than raising #GP: DR6 and DR7 are 32 bits wide
+/// in 64-bit mode, and setting any upper bit faults (SDM 18.2.6).
+pub(super) fn debug_register_value_is_valid(index: usize, value: u64) -> bool {
+    !matches!(index, DR6 | DR7) || value >> 32 == 0
+}
+
 impl Cpu {
     /// Width of a linear address in IA-32e mode: 57 bits with 5-level paging, else 48.
     pub(super) fn linear_address_bits(&self) -> u32 {
@@ -721,10 +727,12 @@ impl Cpu {
         }
     }
 
-    fn write_debug_register(&mut self, index: usize, v: u64) -> ExecResult<()> {
+    /// MOV to DR`index` (after `debug_register_index`). The GDB stub writes the guest's debug
+    /// registers through here too, after asking `debug_register_value_is_valid`.
+    pub(super) fn write_debug_register(&mut self, index: usize, v: u64) -> ExecResult<()> {
         match index {
             DR6 | DR7 => {
-                if v >> 32 != 0 {
+                if !debug_register_value_is_valid(index, v) {
                     return Err(Exception::general_protection(0));
                 }
                 self.dr[index] = if index == DR6 {
