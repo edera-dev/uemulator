@@ -30,17 +30,21 @@ export function baseKeyOrNull(drive, page = location.href) {
   }
 }
 
-// What a URL drive's server says identifies its current content (ETag, else Last-Modified), or
-// "" when it says nothing the page can read (a cross-origin server that does not expose them, a
-// failed request). A URL alone does not tell a rebuilt image from the old one of the same size.
+// What a URL drive's server says identifies its current content (ETag, else Last-Modified), ""
+// when the server answers but says nothing the page can read (no validator, a cross-origin server
+// that does not expose them, a server that does not do HEAD), and null when the check itself
+// failed (a network error, a 5xx or 429): the caller must not guess then, since a locator that
+// lost its validator would no longer match the overlay saved under it. A URL alone does not tell
+// a rebuilt image from the old one of the same size.
 export async function urlValidator(url) {
   try {
     const response = await fetch(url, { method: "HEAD", cache: "no-cache" });
-    if (!response.ok) return "";
+    if (response.status === 405 || response.status === 501) return "";
+    if (!response.ok) return null;
     const etag = response.headers.get("ETag")?.replace(/^W\//, "");
     return etag ? `etag:${etag}` : response.headers.has("Last-Modified") ? `modified:${response.headers.get("Last-Modified")}` : "";
   } catch {
-    return "";
+    return null;
   }
 }
 
