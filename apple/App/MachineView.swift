@@ -425,6 +425,20 @@ final class MachineModel: ObservableObject, ScreenInput {
     func scroll(clicks: Int) { engine.scroll(clicks: clicks) }
     func releaseAll() { engine.releaseAll() }
 
+    // The host keeps Ctrl+Alt+Delete for itself (and iOS cannot type it), so a button sends the
+    // chord to the guest's virtio keyboard, as the web page's does: pressed in order, released in
+    // reverse.
+    func sendCtrlAltDelete() {
+        let chord = [HIDUsage.leftControl, HIDUsage.leftAlt, HIDUsage.deleteForward]
+        for usage in chord { key(usage: usage, pressed: true) }
+        for usage in chord.reversed() { key(usage: usage, pressed: false) }
+    }
+
+    // The guest is up: before this (downloading, starting) no engine machine takes keys.
+    var guestRunning: Bool {
+        if case .running = state { true } else { false }
+    }
+
     func start() {
         problem = nil
         reload()
@@ -809,6 +823,10 @@ struct MachineView: View {
                     .labelStyle(.iconOnly)
                     .help("Terminal or screen")
                 }
+                // Shown whenever there is a virtio keyboard (a screen brings one), whatever the view.
+                ToolbarItem(placement: Self.statusPlacement) {
+                    CtrlAltDeleteButton(model: model)
+                }
                 if model.view == .screen {
                     #if os(iOS)
                     ToolbarItem(placement: Self.statusPlacement) {
@@ -885,6 +903,18 @@ struct StoppedPlaceholder: View {
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.background)
+    }
+}
+
+// Sends Ctrl+Alt+Delete to the guest (MachineModel.sendCtrlAltDelete).
+struct CtrlAltDeleteButton: View {
+    @ObservedObject var model: MachineModel
+
+    var body: some View {
+        Button("Ctrl+Alt+Delete", systemImage: "keyboard.badge.ellipsis") { model.sendCtrlAltDelete() }
+            .accessibilityLabel("Send Control-Alt-Delete")
+            .help("Send Ctrl+Alt+Delete to the guest's keyboard")
+            .disabled(!model.guestRunning)
     }
 }
 
