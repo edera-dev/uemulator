@@ -657,6 +657,116 @@ mod overlays {
     }
 }
 
+/// `Udisk::open_or_create_overlay`: the web page's overlays, kept across page loads.
+mod persistent_overlays {
+    use super::*;
+
+    const LOCATOR: &str = "https://example.test/disk.img";
+
+    fn options() -> UdiskOptions {
+        UdiskOptions::new(MIB, ID).backing_locator(LOCATOR)
+    }
+
+    fn raw_base(fill: u8) -> Box<dyn BlockBackend> {
+        counting_base(vec![fill; MIB as usize], None).0
+    }
+
+    fn open(storage: &Shared, options: &UdiskOptions, base: Box<dyn BlockBackend>) -> Udisk {
+        Udisk::open_or_create_overlay(storage.clone(), options, base).unwrap()
+    }
+
+    #[test]
+    fn empty_storage_gets_a_new_overlay_recording_the_locator() {
+        let storage = Shared::default();
+        let mut overlay = open(&storage, &options(), raw_base(7));
+        let backing = overlay.info().backing.clone().unwrap();
+        assert_eq!((backing.locator.as_str(), backing.size), (LOCATOR, MIB));
+        assert_eq!(read(&mut overlay, 0, 512), vec![7; 512]);
+        assert!(!storage.bytes().is_empty());
+    }
+
+    #[test]
+    fn flushed_writes_are_there_when_it_is_opened_again() {
+        let storage = Shared::default();
+        let mut overlay = open(&storage, &options(), raw_base(7));
+        overlay.write_at(CLUSTER as u64, &[1; 512]).unwrap();
+        overlay.flush().unwrap();
+        drop(overlay);
+        let mut again = open(&storage, &options(), raw_base(7));
+        assert_eq!(read(&mut again, CLUSTER as u64, 1024), {
+            let mut expected = vec![1; 512];
+            expected.extend([7; 512]);
+            expected
+        });
+    }
+
+    #[test]
+    fn dropping_it_without_a_flush_keeps_the_writes() {
+        let storage = Shared::default();
+        let mut overlay = open(&storage, &options(), raw_base(7));
+        overlay.write_at(0, &[2; 512]).unwrap();
+        drop(overlay);
+        let mut again = open(&storage, &options(), raw_base(7));
+        assert_eq!(read(&mut again, 0, 512), vec![2; 512]);
+    }
+
+    /// A page reload kills the worker mid-run: no flush and no drop. What the guest flushed is
+    /// kept, what it did not reads as the base again, and the image still opens.
+    #[test]
+    fn a_kill_loses_only_the_unflushed_writes() {
+        let storage = Shared::default();
+        let mut overlay = open(&storage, &options(), raw_base(7));
+        overlay.write_at(0, &[2; 512]).unwrap();
+        overlay.flush().unwrap();
+        overlay.write_at(4 * CLUSTER as u64, &[3; 512]).unwrap();
+        core::mem::forget(overlay);
+        let mut again = open(&storage, &options(), raw_base(7));
+        assert_eq!(read(&mut again, 0, 512), vec![2; 512]);
+        assert_eq!(read(&mut again, 4 * CLUSTER as u64, 512), vec![7; 512]);
+        // The leaked cluster is never handed out again: a new write lands elsewhere and reads
+        // back.
+        again.write_at(4 * CLUSTER as u64, &[4; 512]).unwrap();
+        again.flush().unwrap();
+        drop(again);
+        let mut third = open(&storage, &options(), raw_base(7));
+        assert_eq!(read(&mut third, 0, 512), vec![2; 512]);
+        assert_eq!(read(&mut third, 4 * CLUSTER as u64, 512), vec![4; 512]);
+    }
+
+    #[test]
+    fn another_locator_is_refused_and_the_overlay_left_alone() {
+        let storage = Shared::default();
+        let mut overlay = open(&storage, &options(), raw_base(7));
+        overlay.write_at(0, &[2; 512]).unwrap();
+        drop(overlay);
+        let before = storage.bytes();
+        let other = UdiskOptions::new(MIB, ID).backing_locator("https://example.test/other.img");
+        let refused = Udisk::open_or_create_overlay(storage.clone(), &other, raw_base(7));
+        assert_eq!(kind(refused), io::ErrorKind::InvalidData);
+        assert_eq!(storage.bytes(), before);
+    }
+
+    #[test]
+    fn a_base_of_another_size_is_refused() {
+        let storage = Shared::default();
+        drop(open(&storage, &options(), raw_base(7)));
+        let (bigger, _) = counting_base(vec![7; 2 * MIB as usize], None);
+        let refused = Udisk::open_or_create_overlay(storage.clone(), &options(), bigger);
+        assert_eq!(kind(refused), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn storage_holding_something_else_is_refused() {
+        let raw = Shared::with_bytes(vec![0xaa; 8192]);
+        let refused = Udisk::open_or_create_overlay(raw.clone(), &options(), raw_base(7));
+        assert_eq!(kind(refused), io::ErrorKind::InvalidData);
+        let standalone = Shared::default();
+        drop(Udisk::create(standalone.clone(), &UdiskOptions::new(MIB, ID), None).unwrap());
+        let refused = Udisk::open_or_create_overlay(standalone, &options(), raw_base(7));
+        assert_eq!(kind(refused), io::ErrorKind::InvalidData);
+    }
+}
+
 mod corruption {
     use super::*;
 

@@ -275,7 +275,7 @@
             <input id="drive-url" type="url" placeholder="https://… or a path on this server" spellcheck="false">
             <button type="button" id="drive-url-add">Add</button>
           </div>
-          <p class="hint">Read on demand, never downloaded whole; URLs need range requests. A CD is read-only. A disk keeps the guest's writes in memory until the machine stops. Drives are <code>vda</code>, <code>vdb</code>, … in this order, and UEFI boots the first one with a boot loader. Drop files anywhere to add them.</p>
+          <p class="hint">Read on demand, never downloaded whole; URLs need range requests. A CD is read-only. A disk keeps the guest's writes in this browser, over the image, across reloads (Reset disk discards them); a second tab on the same disk keeps its own in memory. Drives are <code>vda</code>, <code>vdb</code>, … in this order, and UEFI boots the first one with a boot loader. Drop files anywhere to add them.</p>
           <input id="cdrom-file" type="file" accept=".iso,.img,application/x-iso9660-image" multiple hidden>
           <input id="disk-file" type="file" multiple hidden>
         </section>
@@ -422,13 +422,14 @@
     <div class="glyph"><svg class="i"><use href="#i-disk"/></svg></div>
     <div class="name"></div>
     <div class="actions">
+      <button type="button" class="ghost" data-action="reset" aria-label="Reset disk" title="Reset disk: discard the changes saved for it" hidden><svg class="i"><use href="#i-restart"/></svg></button>
       <button type="button" class="ghost" data-action="up" aria-label="Move up" title="Move up"><svg class="i"><use href="#i-up"/></svg></button>
       <button type="button" class="ghost" data-action="down" aria-label="Move down" title="Move down"><svg class="i"><use href="#i-down"/></svg></button>
       <button type="button" class="ghost" data-action="remove" aria-label="Remove" title="Remove"><svg class="i"><use href="#i-x"/></svg></button>
     </div>
     <div class="meta">
       <span class="device mono"></span>
-      <select aria-label="Attach as" title="A CD is read-only; a disk takes the guest's writes (kept in memory)"><option value="cdrom">CD-ROM</option><option value="disk">Disk</option></select>
+      <select aria-label="Attach as" title="A CD is read-only; a disk takes the guest's writes, saved in this browser across reloads (Reset disk discards them)"><option value="cdrom">CD-ROM</option><option value="disk">Disk</option></select>
       <span class="size"></span>
     </div>
   </div>

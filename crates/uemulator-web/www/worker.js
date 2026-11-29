@@ -9,6 +9,7 @@ import {
 } from "./protocol.js";
 import { openRing, readRecords, writeRecords } from "./gpu.js";
 import { createJitHost } from "./jit_host.js";
+import { openOverlay } from "./overlays.js";
 import { createSegmentSender, netRingHasFrames, takeFrame } from "./segment.js";
 import { createWispSender, takeWispRecord, wispRingHasRecords } from "./wisp.js";
 
@@ -21,7 +22,9 @@ let wasm;
 let control;
 // Disk sources by the number `uw_add_disk` was given: { url } or { file }, and `readOnly` or
 // `writeThrough` (a URL that takes the guest's writes: the Apple app's page, apple/WebEngine), and
-// `retryUnreachable` (the app's loopback server, which comes back: `sendSync`).
+// `retryUnreachable` (the app's loopback server, which comes back: `sendSync`). A disk's saved
+// changes are a source too, { handle }: an OPFS sync access handle on its overlay (overlays.js),
+// held until the machine ends.
 const diskSources = [];
 // The NVRAM log's source (`uw_set_nvram`): { url, retryUnreachable }, from the Apple app's page
 // only. The web page keeps no NVRAM across loads.
@@ -223,8 +226,14 @@ const host = {
   // Blocks like the reads: the guest's write completes when the app has it.
   host_disk_write(source, offset, ptr, len) {
     try {
-      // A copy: XHR refuses views on shared memory.
-      postToDisk(diskSources[source], `offset=${offset}`, memoryBytes(ptr, len).slice());
+      // A copy: XHR refuses views on shared memory, and so may a sync access handle.
+      const bytes = memoryBytes(ptr, len).slice();
+      const { handle } = diskSources[source];
+      if (handle) {
+        if (handle.write(bytes, { at: offset }) !== len) throw new Error("short write");
+      } else {
+        postToDisk(diskSources[source], `offset=${offset}`, bytes);
+      }
       return 0;
     } catch (error) {
       postMessage({ type: "log", text: `disk write at ${offset} failed: ${error}` });
@@ -233,7 +242,9 @@ const host = {
   },
   host_disk_flush(source) {
     try {
-      postToDisk(diskSources[source], "flush=1", null);
+      const { handle } = diskSources[source];
+      if (handle) handle.flush();
+      else postToDisk(diskSources[source], "flush=1", null);
       return 0;
     } catch (error) {
       postMessage({ type: "log", text: `disk flush failed: ${error}` });
@@ -389,6 +400,12 @@ function rangeRequest(url, first, last, retry) {
 }
 
 function readDiskSource(source, offset, len) {
+  if (source.handle) {
+    // Into a buffer of its own, then copied: the module's memory is shared.
+    const bytes = new Uint8Array(len);
+    const count = source.handle.read(bytes, { at: offset });
+    return bytes.subarray(0, count);
+  }
   if (source.file) {
     return new Uint8Array(new FileReaderSync().readAsArrayBuffer(source.file.slice(offset, offset + len)));
   }
@@ -414,6 +431,36 @@ function loadNvram(source) {
   if (xhr.status === 404) return new Uint8Array(0);
   if (xhr.status !== 200) throw new Error(`${source.url}: answered with ${xhr.status}`);
   return new Uint8Array(xhr.response);
+}
+
+// The sync access handle on a disk's saved changes (`overlay` in the boot message: { name,
+// locator }, from main.js), or null to keep its writes in memory: no `overlay` (the Apple app's
+// page, which writes through instead), no OPFS, or the handle is taken. A handle is exclusive, so
+// a second tab on the same disk gets here instead of corrupting the first one's overlay.
+async function keptOverlay(source) {
+  if (!source.overlay) return null;
+  try {
+    return await openOverlay(source.overlay.name);
+  } catch (error) {
+    const label = source.label ?? "disk";
+    const why = error?.name === "NoModificationAllowedError"
+      ? "it is open in another tab"
+      : `the browser's storage is unavailable (${error?.name ?? error})`;
+    postMessage({ type: "notice", text: `${label}: changes are not saved this time, ${why}; they stay in memory` });
+    return null;
+  }
+}
+
+function closeOverlays() {
+  for (const source of diskSources) {
+    if (!source.handle) continue;
+    try {
+      source.handle.flush();
+      source.handle.close();
+    } catch (error) {
+      postMessage({ type: "log", text: `closing a disk's saved changes failed: ${error}` });
+    }
+  }
 }
 
 function lastError() {
@@ -499,8 +546,20 @@ async function boot(message) {
   const cmdlinePtr = upload(cmdline);
   for (const source of message.disks ?? []) {
     const index = diskSources.push(source) - 1;
-    if (wasm.uw_add_disk(index, diskLength(source), diskMode(source))) {
-      postMessage({ type: "exit", code: -2, message: `${source.label ?? "disk"}: ${lastError()}` });
+    const overlay = diskMode(source) === DISK_MODE.OVERLAY ? await keptOverlay(source) : null;
+    let failed;
+    if (overlay) {
+      const locator = new TextEncoder().encode(source.overlay.locator);
+      const overlayIndex = diskSources.push({ handle: overlay }) - 1;
+      failed = wasm.uw_add_persistent_disk(
+        index, diskLength(source), overlayIndex, overlay.getSize(), upload(locator), locator.length,
+      );
+    } else {
+      failed = wasm.uw_add_disk(index, diskLength(source), diskMode(source));
+    }
+    if (failed) {
+      const reset = overlay ? " (Reset disk discards the changes saved for it)" : "";
+      postMessage({ type: "exit", code: -2, message: `${source.label ?? "disk"}: ${lastError()}${reset}` });
       return;
     }
   }
@@ -515,6 +574,9 @@ async function boot(message) {
   postMessage({ type: "started" });
   lastFlush = performance.now();
   const code = wasm.uw_run();
+  // `uw_run` dropped the machine, which flushed the overlays' maps; now let go of them, so the
+  // next run (or another tab) can open them before this worker is gone.
+  closeOverlays();
   flushOutput();
   postMessage({ type: "exit", code, message: code === 4 ? lastError() : "" });
 }

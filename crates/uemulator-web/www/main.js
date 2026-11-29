@@ -7,6 +7,7 @@ import { COMMAND_RING_BYTES, COMPLETION_RING_BYTES, createRing } from "./gpu.js"
 import { formatMac, joinSegment, randomMac, randomTab } from "./segment.js";
 import { connectWisp } from "./wisp.js";
 import { chainingWorks, compileWorkerHelps, createCompileQueue } from "./jit_host.js";
+import { baseKey, overlayFor, overlaySize, overlaysSupported, removeOverlay } from "./overlays.js";
 
 const $ = (id) => document.getElementById(id);
 const term = window.term = new Terminal({ convertEol: false, cursorBlink: true, fontSize: 14, scrollback: 5000 });
@@ -100,6 +101,9 @@ let hasRun = false;
 let demos = [];
 // What the running (or last) machine was started with.
 let current = null;
+// The saved changes of each disk drive (overlays.js), by base key: their size in bytes, or
+// "busy" while a machine holds them. Absent: none saved, or not looked up yet.
+const savedChanges = new Map();
 
 // Picked files cannot be remembered or put in a form field, so sources live here: each is
 // { file } or { url }, with a `label` and, once known, a `size`.
@@ -397,7 +401,12 @@ function renderDrives() {
     row.querySelector(".name").title = drive.url ?? drive.label;
     // virtio-blk names them in PCI slot order, which is this order.
     row.querySelector(".device").textContent = driveDevice(index);
-    row.querySelector(".size").textContent = [formatBytes(drive.size), drive.url ? "URL" : "file"].filter(Boolean).join(" · ");
+    const saved = drive.kind === "disk" ? savedChanges.get(baseKey(drive)) : undefined;
+    const savedText = saved === "busy" ? "changes saved, in use" : saved != null ? `${formatBytes(saved)} of changes saved` : "";
+    row.querySelector(".size").textContent = [formatBytes(drive.size), drive.url ? "URL" : "file", savedText].filter(Boolean).join(" · ");
+    const reset = row.querySelector("button[data-action=reset]");
+    reset.hidden = saved == null;
+    reset.disabled = running();
     const select = row.querySelector("select");
     select.value = drive.kind;
     select.onchange = () => {
@@ -406,6 +415,10 @@ function renderDrives() {
     };
     for (const button of row.querySelectorAll("button[data-action]")) {
       const action = button.dataset.action;
+      if (action === "reset") {
+        button.onclick = () => resetDisk(drive);
+        continue;
+      }
       button.disabled = (action === "up" && index === 0) || (action === "down" && index === state.drives.length - 1);
       button.onclick = () => {
         if (action === "remove") state.drives.splice(index, 1);
@@ -418,6 +431,43 @@ function renderDrives() {
     }
     return row;
   }));
+  refreshSavedChanges();
+}
+
+// Looks up which disk drives have saved changes and redraws the list when that changed.
+let savedChangesQuery = null;
+async function refreshSavedChanges() {
+  if (!overlaysSupported()) return;
+  const query = savedChangesQuery = {};
+  const found = new Map();
+  for (const drive of state.drives) {
+    if (drive.kind !== "disk") continue;
+    const key = baseKey(drive);
+    const size = await overlaySize((await overlayFor(key)).name);
+    if (size != null) found.set(key, size);
+  }
+  // A newer lookup started meanwhile: its answer wins.
+  if (query !== savedChangesQuery) return;
+  const same = found.size === savedChanges.size && [...found].every(([key, size]) => savedChanges.get(key) === size);
+  if (same) return;
+  savedChanges.clear();
+  for (const [key, size] of found) savedChanges.set(key, size);
+  renderDrives();
+}
+
+// Reset disk: throws away what the guest wrote to a disk, so the next boot sees the image as it
+// is. Refused while a machine (here or in another tab) has the disk open.
+async function resetDisk(drive) {
+  if (running()) return;
+  if (!confirm(`Discard every change saved for ${drive.label}? The next boot sees the image as it is.`)) return;
+  try {
+    await removeOverlay((await overlayFor(baseKey(drive))).name);
+    toast(`${drive.label}: saved changes discarded`);
+  } catch (error) {
+    const why = error?.name === "NoModificationAllowedError" ? "a machine in another tab is using it" : String(error?.message ?? error);
+    toast(`${drive.label}: cannot discard the changes, ${why}`);
+  }
+  refreshSavedChanges();
 }
 
 // A kernel, initrd or firmware image: the file or URL chosen, or the two ways to choose one.
@@ -1335,6 +1385,9 @@ async function launch() {
         if (lastNetwork) showNetwork(lastNetwork);
       } else if (data.type === "log") {
         console.log("[uemulator]", data.text);
+      } else if (data.type === "notice") {
+        console.warn("[uemulator]", data.text);
+        toast(data.text);
       } else if (data.type === "started") {
         startedAt = performance.now();
         const tick = () => setStatus(`Running ${formatUptime((performance.now() - startedAt) / 1000)}`, "running");
@@ -1351,11 +1404,14 @@ async function launch() {
 
     // The worker reads the drives on demand (a File slice or an HTTP range request per miss), so
     // they are not downloaded here. A relative URL is resolved against the page, not the worker.
-    const disks = s.drives.map((drive) => ({
+    // A disk's writes go to its overlay in the browser's storage (overlays.js), kept across loads.
+    const persist = overlaysSupported();
+    const disks = await Promise.all(s.drives.map(async (drive) => ({
       ...(drive.file ? { file: drive.file } : { url: new URL(drive.url, location.href).href }),
       readOnly: drive.kind === "cdrom",
       label: drive.label,
-    }));
+      overlay: persist && drive.kind === "disk" ? await overlayFor(baseKey(drive)) : undefined,
+    })));
     const options = (s.jit ? OPTION.JIT : 0) | (s.acpi ? OPTION.ACPI : 0) | (s.iommu ? OPTION.IOMMU : 0) |
       (s.rng ? OPTION.RNG : 0) | (s.serial ? OPTION.SERIAL_CONSOLE : 0) | (s.reboot ? OPTION.REBOOT : 0) |
       (s.replaceCmdline ? OPTION.REPLACE_CMDLINE : 0) | (s.display !== "none" ? OPTION.DISPLAY : 0) |

@@ -87,6 +87,8 @@ mod api_tests {
     type LoadLinux = fn(&mut [u8], &[u8], Option<&[u8]>, &str) -> Result<BootState, Error>;
     /// An overlay's base, as `Udisk::open` and `Udisk::create` take it.
     type Base = Option<Box<dyn BlockBackend>>;
+    /// The base `Udisk::open_or_create_overlay` needs.
+    type BaseDisk = Box<dyn BlockBackend>;
     /// A frame for the segment and where it goes, as `SegmentAgent::take_for_segment` hands it.
     type Addressed = (SegmentDestination, Vec<u8>);
 
@@ -105,6 +107,8 @@ mod api_tests {
         let _: fn(Vec<u8>, Base) -> disk_io::Result<Udisk> = Udisk::open;
         let _: fn(Vec<u8>, &UdiskOptions, Base) -> disk_io::Result<Udisk> = Udisk::create;
         let _: fn(&mut dyn ImageStorage) -> disk_io::Result<Option<UdiskInfo>> = Udisk::probe;
+        let _: fn(Vec<u8>, &UdiskOptions, BaseDisk) -> disk_io::Result<Udisk> =
+            Udisk::open_or_create_overlay;
         let _: fn(&mut EmulatedMachine) -> ExitReason = EmulatedMachine::wait;
         let _: fn(&mut dyn SnapshotSource) -> Result<SnapshotInfo, SnapshotError> =
             read_snapshot_info;
