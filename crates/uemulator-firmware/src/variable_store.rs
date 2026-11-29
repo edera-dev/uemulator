@@ -17,6 +17,15 @@ const TIMESTAMP_PREFIX: &[u8] = b"vartime/";
 /// Present once anything changed PK, KEK, db or dbx through `SetVariable`: `VendorKeys` then
 /// reads 0 (UEFI 2.9 3.3) until the store is wiped.
 const KEYS_CHANGED_KEY: &[u8] = b"secure-boot/keys-changed";
+/// Present once a Secure Boot start-up enrolled the defaults (or found a PK already there).
+/// From then on a missing PK is setup mode, kept until the guest enrolls one (sbctl), instead
+/// of a cue to enroll Microsoft's keys again behind the owner's back. The host removes it
+/// (`--secure-boot-reset`, custom keys) to have the defaults enrolled at the next start-up, and
+/// sets it with the keys cleared for setup mode (`--secure-boot-setup-mode`).
+const ENROLLED_KEY: &[u8] = b"secure-boot/enrolled";
+/// `secure-boot/default/<PK|KEK|db|dbx>`: signature lists the host staged to be enrolled in
+/// place of the built-in ones, and published as `PKDefault` and the rest.
+const STAGED_PREFIX: &str = "secure-boot/default/";
 /// What PK, KEK, db, dbx, dbt and dbr are always stored with; `APPEND_WRITE` may come on top.
 pub const SECURE_ATTRIBUTES: u32 =
     NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS | TIME_BASED_AUTHENTICATED_WRITE_ACCESS;
@@ -211,6 +220,20 @@ fn timestamp_key(name: &[u16], guid: &Guid) -> Vec<u8> {
     key
 }
 
+fn staged_key(name: &str) -> Vec<u8> {
+    let mut key = STAGED_PREFIX.as_bytes().to_vec();
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+/// What a Secure Boot start-up decided.
+pub struct SecureBootStart {
+    /// `LoadImage` checks images for the rest of this boot.
+    pub enforcing: bool,
+    /// False when the store had no room for the defaults it had to enroll.
+    pub enrolled_all: bool,
+}
+
 fn split_value(value: &[u8]) -> Option<(u32, &[u8])> {
     Some((
         u32::from_le_bytes(value.get(..4)?.try_into().ok()?),
@@ -381,6 +404,75 @@ impl<P: Store> Variables<P> {
                 &[0; secure_boot::TIMESTAMP_BYTES],
                 true,
             )
+    }
+
+    /// The keys this machine enrolls: what the host staged under `secure-boot/default/`, each
+    /// one that is well formed, else the built-in ones.
+    fn machine_defaults(&mut self) -> secure_boot::Defaults {
+        let mut defaults = secure_boot::defaults();
+        let Some(store) = self.persistent.as_mut() else {
+            return defaults;
+        };
+        for (name, slot) in [
+            ("PK", &mut defaults.pk),
+            ("KEK", &mut defaults.kek),
+            ("db", &mut defaults.db),
+            ("dbx", &mut defaults.dbx),
+        ] {
+            let Some(staged) = store.get(&staged_key(name)) else {
+                continue;
+            };
+            let usable = if name == "PK" {
+                secure_boot::valid_platform_key(&staged)
+            } else {
+                !staged.is_empty() && secure_boot::entries(&staged).is_some()
+            };
+            if usable {
+                *slot = staged;
+            }
+        }
+        defaults
+    }
+
+    /// Secure Boot's state for this boot (UEFI 2.9 32.3). With `secure_boot` on, a store that
+    /// never had keys gets the machine's defaults, persistently, so a later boot without
+    /// Secure Boot keeps them and shows `SetupMode` 0, `SecureBoot` 0. After that the store is
+    /// marked and nothing is enrolled again: a missing PK is setup mode. Shim and the OS read
+    /// these variables to decide whether to verify what they load.
+    pub fn start_secure_boot(&mut self, secure_boot: bool) -> SecureBootStart {
+        let visible = BOOTSERVICE_ACCESS | RUNTIME_ACCESS;
+        let global = guids::GLOBAL_VARIABLE;
+        let defaults = self.machine_defaults();
+        let mut enrolled_all = true;
+        let marked = self.load(ENROLLED_KEY).is_some();
+        if secure_boot && !marked {
+            if self.platform_key().is_none() {
+                // PK last: until it is there the machine is in setup mode.
+                enrolled_all = self.enroll("KEK", &global, &defaults.kek)
+                    && self.enroll("db", &guids::IMAGE_SECURITY_DATABASE, &defaults.db)
+                    && self.enroll("dbx", &guids::IMAGE_SECURITY_DATABASE, &defaults.dbx)
+                    && self.enroll("PK", &global, &defaults.pk);
+            }
+            // A store from before the mark existed has its PK already: mark it too.
+            if enrolled_all {
+                self.store(ENROLLED_KEY, &[1], true);
+            }
+        }
+        let enforcing = secure_boot && self.platform_key().is_some();
+        self.set_internal("SecureBoot", &global, visible, &[enforcing as u8]);
+        self.refresh_setup_mode();
+        for (name, value) in [
+            ("PKDefault", &defaults.pk),
+            ("KEKDefault", &defaults.kek),
+            ("dbDefault", &defaults.db),
+            ("dbxDefault", &defaults.dbx),
+        ] {
+            self.set_internal(name, &global, visible, value);
+        }
+        SecureBootStart {
+            enforcing,
+            enrolled_all,
+        }
     }
 
     /// Whether PK, KEK, db or dbx were changed since the defaults were enrolled.
@@ -1086,5 +1178,236 @@ mod tests {
         assert_eq!(split_key(&key), Some((name("Boot0001"), CUSTOM)));
         assert_eq!(split_key(b"var/short"), None);
         assert_eq!(split_key(b"other/x"), None);
+    }
+
+    /// The next boot of the same machine: new RAM variables over the same persistent store.
+    fn reboot(variables: Box<Variables<Memory>>) -> Box<Variables<Memory>> {
+        let mut next = Box::new(Variables::new());
+        next.persistent = variables.persistent;
+        next
+    }
+
+    fn data(variables: &mut Variables<Memory>, text: &str) -> Option<Vec<u8>> {
+        let guid = match text {
+            "db" | "dbx" => guids::IMAGE_SECURITY_DATABASE,
+            _ => guids::GLOBAL_VARIABLE,
+        };
+        variables
+            .get(&name(text), &guid, false)
+            .ok()
+            .map(|(_, data)| data)
+    }
+
+    fn persistent(variables: &mut Variables<Memory>) -> &mut BTreeMap<Vec<u8>, Vec<u8>> {
+        &mut variables.persistent.as_mut().unwrap().0
+    }
+
+    const ENROLL_PK: &[u8] = include_bytes!("../testdata/enroll-pk.der");
+    const ENROLL_KEK_LIST: &[u8] = include_bytes!("../testdata/enroll-kek.esl");
+    const ENROLL_DB_AUTH: &[u8] = include_bytes!("../testdata/enroll-db.auth");
+    const ENROLL_KEK_AUTH: &[u8] = include_bytes!("../testdata/enroll-kek.auth");
+    const ENROLL_PK_AUTH: &[u8] = include_bytes!("../testdata/enroll-pk.auth");
+    const ENROLL_DB_APPEND: &[u8] = include_bytes!("../testdata/enroll-db-append.auth");
+    const ENROLL_DB_APPEND_STRANGER: &[u8] =
+        include_bytes!("../testdata/enroll-db-append-stranger.auth");
+    const ENROLL_PK_DELETE: &[u8] = include_bytes!("../testdata/enroll-pk-delete.auth");
+
+    fn x509_list(certificate: &[u8]) -> Vec<u8> {
+        secure_boot::signature_list(secure_boot::signature_type::X509, CUSTOM, &[certificate])
+    }
+
+    #[test]
+    fn the_defaults_are_enrolled_once_and_a_missing_pk_later_is_setup_mode() {
+        let mut variables = variables();
+        let start = variables.start_secure_boot(true);
+        assert!(start.enforcing && start.enrolled_all);
+        let defaults = secure_boot::defaults();
+        assert_eq!(data(&mut variables, "PK"), Some(defaults.pk.clone()));
+        assert_eq!(data(&mut variables, "KEK"), Some(defaults.kek.clone()));
+        assert_eq!(data(&mut variables, "db"), Some(defaults.db.clone()));
+        assert_eq!(data(&mut variables, "SecureBoot"), Some(vec![1]));
+        assert_eq!(data(&mut variables, "SetupMode"), Some(vec![0]));
+        assert!(persistent(&mut variables).contains_key(ENROLLED_KEY));
+        // The PK goes away (a guest's signed delete, here directly): the next boot stays in
+        // setup mode instead of enrolling Microsoft's keys behind the owner's back.
+        persistent(&mut variables).remove(&key_for(&name("PK"), &guids::GLOBAL_VARIABLE));
+        let mut variables = reboot(variables);
+        let start = variables.start_secure_boot(true);
+        assert!(!start.enforcing);
+        assert_eq!(data(&mut variables, "PK"), None);
+        assert_eq!(data(&mut variables, "SetupMode"), Some(vec![1]));
+        assert_eq!(data(&mut variables, "SecureBoot"), Some(vec![0]));
+    }
+
+    #[test]
+    fn without_secure_boot_nothing_is_enrolled_or_marked() {
+        let mut variables = variables();
+        let start = variables.start_secure_boot(false);
+        assert!(!start.enforcing);
+        assert_eq!(data(&mut variables, "PK"), None);
+        assert!(persistent(&mut variables).is_empty());
+        assert_eq!(data(&mut variables, "SetupMode"), Some(vec![1]));
+        assert_eq!(
+            data(&mut variables, "PKDefault"),
+            Some(secure_boot::defaults().pk)
+        );
+    }
+
+    #[test]
+    fn a_store_enrolled_before_the_marker_existed_keeps_its_keys() {
+        let mut variables = enrolled();
+        persistent(&mut variables).remove(ENROLLED_KEY);
+        let before = persistent(&mut variables).clone();
+        let mut variables = reboot(variables);
+        assert!(variables.start_secure_boot(true).enforcing);
+        let after = persistent(&mut variables);
+        assert!(after.remove(ENROLLED_KEY).is_some());
+        assert_eq!(*after, before);
+    }
+
+    #[test]
+    fn a_store_marked_enrolled_without_a_pk_is_in_setup_mode() {
+        let mut variables = variables();
+        persistent(&mut variables).insert(ENROLLED_KEY.to_vec(), vec![1]);
+        let start = variables.start_secure_boot(true);
+        assert!(!start.enforcing);
+        assert_eq!(data(&mut variables, "PK"), None);
+        assert_eq!(data(&mut variables, "KEK"), None);
+        assert_eq!(data(&mut variables, "SetupMode"), Some(vec![1]));
+    }
+
+    #[test]
+    fn staged_keys_replace_the_defaults_they_name() {
+        let mut variables = variables();
+        let pk = x509_list(ENROLL_PK);
+        let store = persistent(&mut variables);
+        store.insert(staged_key("PK"), pk.clone());
+        store.insert(staged_key("KEK"), ENROLL_KEK_LIST.to_vec());
+        assert!(variables.start_secure_boot(true).enforcing);
+        let defaults = secure_boot::defaults();
+        assert_eq!(data(&mut variables, "PK"), Some(pk.clone()));
+        assert_eq!(data(&mut variables, "KEK"), Some(ENROLL_KEK_LIST.to_vec()));
+        assert_eq!(data(&mut variables, "db"), Some(defaults.db.clone()));
+        assert_eq!(data(&mut variables, "dbx"), Some(defaults.dbx.clone()));
+        assert_eq!(data(&mut variables, "PKDefault"), Some(pk));
+        assert_eq!(
+            data(&mut variables, "KEKDefault"),
+            Some(ENROLL_KEK_LIST.to_vec())
+        );
+        assert_eq!(data(&mut variables, "dbDefault"), Some(defaults.db));
+    }
+
+    #[test]
+    fn malformed_staged_keys_fall_back_to_the_built_in_ones() {
+        let mut variables = variables();
+        let store = persistent(&mut variables);
+        // Two certificates are no PK; a truncated list is no KEK.
+        let two = [x509_list(ENROLL_PK), x509_list(ENROLL_PK)].concat();
+        store.insert(staged_key("PK"), two);
+        store.insert(staged_key("KEK"), ENROLL_KEK_LIST[..40].to_vec());
+        variables.start_secure_boot(true);
+        let defaults = secure_boot::defaults();
+        assert_eq!(data(&mut variables, "PK"), Some(defaults.pk));
+        assert_eq!(data(&mut variables, "KEK"), Some(defaults.kek));
+    }
+
+    /// What `sbctl enroll-keys` does from setup mode: db (signed by the new KEK), KEK (signed
+    /// by the new PK) and PK (signed by itself), each a time-based authenticated write.
+    #[test]
+    fn a_guest_enrolls_its_own_keys_from_setup_mode() {
+        let database = guids::IMAGE_SECURITY_DATABASE;
+        let global = guids::GLOBAL_VARIABLE;
+        let mut variables = variables();
+        persistent(&mut variables).insert(ENROLLED_KEY.to_vec(), vec![1]);
+        assert!(!variables.start_secure_boot(true).enforcing);
+        variables
+            .set(
+                &name("db"),
+                &database,
+                SECURE_ATTRIBUTES,
+                ENROLL_DB_AUTH,
+                true,
+            )
+            .unwrap();
+        variables
+            .set(
+                &name("KEK"),
+                &global,
+                SECURE_ATTRIBUTES,
+                ENROLL_KEK_AUTH,
+                true,
+            )
+            .unwrap();
+        assert_eq!(mode(&mut variables, "SetupMode"), 1);
+        variables
+            .set(
+                &name("PK"),
+                &global,
+                SECURE_ATTRIBUTES,
+                ENROLL_PK_AUTH,
+                true,
+            )
+            .unwrap();
+        assert_eq!(mode(&mut variables, "SetupMode"), 0);
+        assert_eq!(mode(&mut variables, "VendorKeys"), 0);
+        assert_eq!(
+            data(&mut variables, "PK"),
+            secure_boot::parse_authentication2(ENROLL_PK_AUTH)
+                .ok()
+                .map(|write| write.payload.to_vec())
+        );
+        // In user mode a db change needs the new KEK's signature.
+        assert_eq!(
+            variables.set(
+                &name("db"),
+                &database,
+                APPEND,
+                ENROLL_DB_APPEND_STRANGER,
+                true
+            ),
+            Err(VariableError::SecurityViolation)
+        );
+        let before = data(&mut variables, "db").unwrap().len();
+        variables
+            .set(&name("db"), &database, APPEND, ENROLL_DB_APPEND, true)
+            .unwrap();
+        assert!(data(&mut variables, "db").unwrap().len() > before);
+        // The next boot enforces the guest's keys and leaves them alone.
+        let pk = data(&mut variables, "PK");
+        let mut variables = reboot(variables);
+        assert!(variables.start_secure_boot(true).enforcing);
+        assert_eq!(data(&mut variables, "PK"), pk);
+        // The owner can give up the PK again (a signed empty write), and stays in setup mode.
+        variables
+            .set(
+                &name("PK"),
+                &global,
+                SECURE_ATTRIBUTES,
+                ENROLL_PK_DELETE,
+                true,
+            )
+            .unwrap();
+        assert_eq!(mode(&mut variables, "SetupMode"), 1);
+        let mut variables = reboot(variables);
+        assert!(!variables.start_secure_boot(true).enforcing);
+        assert_eq!(data(&mut variables, "PK"), None);
+    }
+
+    /// The host (`crates/uemulator-cli/src/firmware.rs`) writes these keys into the machine's
+    /// nvram without sharing code with the firmware; it pins the same bytes.
+    #[test]
+    fn the_keys_the_host_writes_are_these() {
+        assert_eq!(ENROLLED_KEY, b"secure-boot/enrolled");
+        assert_eq!(staged_key("PK"), b"secure-boot/default/PK");
+        assert_eq!(staged_key("dbx"), b"secure-boot/default/dbx");
+        assert_eq!(
+            key_for(&name("db"), &guids::IMAGE_SECURITY_DATABASE),
+            b"var/d719b2cb-3d3a-4596-a3bc-dad00e67656f/db"
+        );
+        assert_eq!(
+            timestamp_key(&name("PK"), &guids::GLOBAL_VARIABLE),
+            b"vartime/8be4df61-93ca-11d2-aa0d-00e098032b8c/PK"
+        );
+        assert_eq!(KEYS_CHANGED_KEY, b"secure-boot/keys-changed");
     }
 }

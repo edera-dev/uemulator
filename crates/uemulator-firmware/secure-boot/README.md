@@ -1,6 +1,6 @@
 # Secure Boot keys
 
-What the firmware enrolls when Secure Boot is turned on and the store has no PK (`src/secure_boot.rs`, `docs/plans/26-tpm-secure-boot.md`). All are public; none of the private keys exist here.
+What the firmware enrolls the first time Secure Boot is turned on, unless the CLI staged other keys (`src/secure_boot.rs`, `docs/plans/26-tpm-secure-boot.md`). All are public; none of the private keys exist here.
 
 | file | variable | what | source |
 |---|---|---|---|
@@ -22,4 +22,4 @@ The PK was made with
     openssl req -x509 -newkey rsa:2048 -nodes -keyout pk.key -outform der -out uemulator-pk.der \
         -days 36500 -sha256 -subj "/O=uemulator/CN=uemulator Platform Key (private key discarded)"
 
-and `pk.key` deleted, so no PK or KEK update can ever be signed: the OS can update db and dbx through Microsoft's KEKs (which is how dbx updates ship), and changing the PK or KEK means starting from an empty nvram. To refresh dbx, replace `dbx-x64-kek2023.auth2` with Microsoft's newer file; machines that already enrolled keep theirs until the OS applies the update.
+and `pk.key` deleted, so no PK or KEK update can ever be signed: the OS can update db and dbx through Microsoft's KEKs (which is how dbx updates ship), and changing the PK or KEK takes the CLI's `--secure-boot-setup-mode` (the guest enrolls its own) or `--secure-boot-pk` and friends (`docs/plans/26-tpm-secure-boot.md`). To refresh dbx, replace `dbx-x64-kek2023.auth2` with Microsoft's newer file; machines that already enrolled keep theirs until the OS applies the update.

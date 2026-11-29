@@ -444,6 +444,12 @@ pub fn run_uefi(
         None if nvram_setup.boot_menu || nvram_setup.boot_timeout.is_some() => {
             return Err("--boot-menu and --boot-timeout need --nvram".into());
         }
+        // Keys for this run only: the TPM's state lands in the same store and goes with it.
+        None if nvram_setup.secure_boot.is_some() => {
+            let mut store = uemulator::MemoryKeyValueStore::new();
+            nvram_setup.apply(&mut store).map_err(|e| e.to_string())?;
+            cfg = cfg.key_value_store(store);
+        }
         None => {}
     }
     run_config(cfg, settings, runtime, tty, &files)

@@ -23,7 +23,7 @@ use uemulator::ExitReason;
 
 use args::{
     BootSourceArgs, BootstrapArgs, FirmwareArgs, HardwareArgs, LinuxArgs, NewDiskArgs, RemoveArgs,
-    RuntimeArgs, Settings, UefiBootArgs, attach_only,
+    RuntimeArgs, SecureBootKeyArgs, Settings, UefiBootArgs, attach_only,
 };
 use quick::Distro;
 
@@ -157,6 +157,8 @@ enum QuickCmd {
         source: BootSourceArgs,
         #[command(flatten)]
         firmware: FirmwareArgs,
+        #[command(flatten)]
+        secure_boot_keys: SecureBootKeyArgs,
         /// Boot the machine once it is created
         #[arg(long)]
         boot: bool,
@@ -210,6 +212,8 @@ enum QuickCmd {
         source: BootSourceArgs,
         #[command(flatten)]
         firmware: FirmwareArgs,
+        #[command(flatten)]
+        secure_boot_keys: SecureBootKeyArgs,
     },
     /// Boot a machine, optionally with options that apply to this run only
     Boot {
@@ -303,6 +307,8 @@ enum AdvancedCmd {
         #[command(flatten)]
         firmware: FirmwareArgs,
         #[command(flatten)]
+        secure_boot_keys: SecureBootKeyArgs,
+        #[command(flatten)]
         runtime: RuntimeArgs,
     },
     /// Boot a firmware image (a BIOS, or a real-mode program) at the reset vector in real mode
@@ -335,6 +341,8 @@ enum AdvancedCmd {
         boot_options: Option<String>,
         #[command(flatten)]
         uefi: UefiBootArgs,
+        #[command(flatten)]
+        secure_boot_keys: SecureBootKeyArgs,
         #[command(flatten)]
         hardware: HardwareArgs,
         #[command(flatten)]
@@ -390,6 +398,36 @@ const BOOTSTRAP_TIMEOUT_HELP: &str = "Stop the machine after this many seconds: 
 const INSTALLER_BOOT_MENU: &str =
     "--boot-menu is for disk boots: the installer's kernel is booted directly, without the menu";
 
+fn refuse_keys_without_uefi(firmware: args::Firmware) -> Result<(), String> {
+    if firmware != args::Firmware::Uefi {
+        return Err("the --secure-boot-* key options need a machine with --firmware uefi".into());
+    }
+    Ok(())
+}
+
+/// Applies `change` to the machine's nvram (made if missing) and says what the next boot does.
+/// Nothing locks `nvram.kv`: changing it while the machine runs loses one side's writes.
+fn change_secure_boot_keys(
+    machine: &machines::Machine,
+    change: Option<&firmware::SecureBootChange>,
+) -> Result<(), String> {
+    let Some(change) = change else {
+        return Ok(());
+    };
+    refuse_keys_without_uefi(machine.firmware)?;
+    let path = machine.nvram_path();
+    let mut store = uemulator::FileKeyValueStore::open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    change
+        .apply(&mut store)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    eprintln!("{}", change.describe());
+    if !machine.settings.secure_boot {
+        eprintln!("(Secure Boot is off on this machine: --secure-boot turns it on)");
+    }
+    Ok(())
+}
+
 fn boot_launch(
     launch: machines::Launch,
     uefi: &UefiBootArgs,
@@ -400,6 +438,7 @@ fn boot_launch(
         boot_entry: None,
         boot_menu: uefi.boot_menu,
         boot_timeout: uefi.boot_timeout,
+        secure_boot: None,
     };
     match launch.source {
         args::BootSource::Disk => {
@@ -702,8 +741,14 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
             linux,
             source,
             firmware,
+            secure_boot_keys,
             boot,
         } => {
+            // Before the machine exists, so a bad key file leaves nothing behind.
+            let secure_boot_change = secure_boot_keys.change()?;
+            if secure_boot_change.is_some() {
+                refuse_keys_without_uefi(firmware.firmware.unwrap_or_default())?;
+            }
             let machine = machines::create(
                 &home,
                 &name,
@@ -718,6 +763,7 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
                 format!("{e}\nmachine {name} was created; `quick boot {name}` retries the download")
             })?;
             eprint!("{}", machines::describe(&machine));
+            change_secure_boot_keys(&machine, secure_boot_change.as_ref())?;
             if !boot {
                 return Ok(None);
             }
@@ -784,7 +830,15 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
             remove,
             source,
             firmware,
+            secure_boot_keys,
         } => {
+            let secure_boot_change = secure_boot_keys.change()?;
+            if secure_boot_change.is_some() {
+                // Before the edit, so a refusal changes nothing.
+                let machine = machines::load(&home, &name)?;
+                let firmware = firmware.firmware.unwrap_or(machine.firmware);
+                refuse_keys_without_uefi(firmware)?;
+            }
             let edited = machines::edit(
                 &home,
                 &name,
@@ -801,6 +855,7 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
                 );
             }
             eprint!("{}", machines::describe(&edited.machine));
+            change_secure_boot_keys(&edited.machine, secure_boot_change.as_ref())?;
             Ok(None)
         }
         QuickCmd::Boot {
@@ -932,9 +987,14 @@ fn advanced_command(cmd: AdvancedCmd) -> Result<ExitReason, String> {
             hardware,
             linux,
             firmware,
+            secure_boot_keys,
             runtime,
         } => {
             let firmware = firmware.firmware.unwrap_or_default();
+            let secure_boot_change = secure_boot_keys.change()?;
+            if secure_boot_change.is_some() {
+                refuse_keys_without_uefi(firmware)?;
+            }
             let args::HypervisorArgs {
                 hypervisor,
                 hypervisor_cmdline,
@@ -965,7 +1025,10 @@ fn advanced_command(cmd: AdvancedCmd) -> Result<ExitReason, String> {
                     &settings,
                     &runtime,
                     None,
-                    &firmware::NvramSetup::default(),
+                    &firmware::NvramSetup {
+                        secure_boot: secure_boot_change,
+                        ..firmware::NvramSetup::default()
+                    },
                 ),
                 args::Firmware::None => {
                     run::run(kernel_image, initramfs_image, &settings, &runtime)
@@ -989,6 +1052,7 @@ fn advanced_command(cmd: AdvancedCmd) -> Result<ExitReason, String> {
             boot_loader,
             boot_options,
             uefi,
+            secure_boot_keys,
             hardware,
             runtime,
         } => {
@@ -999,6 +1063,7 @@ fn advanced_command(cmd: AdvancedCmd) -> Result<ExitReason, String> {
                     .map(|loader| (loader, boot_options.as_deref().unwrap_or(""))),
                 boot_menu: uefi.boot_menu,
                 boot_timeout: uefi.boot_timeout,
+                secure_boot: secure_boot_keys.change()?,
             };
             run::run_uefi(
                 Vec::new(),
@@ -1167,6 +1232,7 @@ mod tests {
                         hardware,
                         linux,
                         firmware: _,
+                        secure_boot_keys: _,
                         runtime,
                     },
             } => Advanced {
@@ -2084,6 +2150,142 @@ mod tests {
                 "k",
                 "--disable-jit",
                 "false"
+            ]),
+            ErrorKind::UnknownArgument
+        );
+    }
+
+    fn secure_boot_keys(args: &[&str]) -> SecureBootKeyArgs {
+        match parse(args).unwrap().cmd {
+            Cmd::Quick {
+                cmd:
+                    QuickCmd::Create {
+                        secure_boot_keys, ..
+                    }
+                    | QuickCmd::Edit {
+                        secure_boot_keys, ..
+                    },
+            }
+            | Cmd::Advanced {
+                cmd:
+                    AdvancedCmd::Boot {
+                        secure_boot_keys, ..
+                    }
+                    | AdvancedCmd::BootUefi {
+                        secure_boot_keys, ..
+                    },
+            } => secure_boot_keys,
+            _ => panic!("expected a command with the Secure Boot key options"),
+        }
+    }
+
+    #[test]
+    fn secure_boot_key_options_parse_where_an_nvram_can_take_them() {
+        let edit = secure_boot_keys(&["quick", "edit", "m", "--secure-boot-reset"]);
+        assert!(edit.secure_boot_reset && !edit.secure_boot_setup_mode);
+        let create = secure_boot_keys(&[
+            "quick",
+            "create",
+            "m",
+            "--install",
+            "alpine",
+            "--secure-boot-pk",
+            "pk.der",
+            "--secure-boot-db",
+            "a.der",
+            "--secure-boot-db",
+            "b.esl",
+        ]);
+        assert_eq!(create.secure_boot_pk, Some(PathBuf::from("pk.der")));
+        assert_eq!(
+            create.secure_boot_db,
+            [PathBuf::from("a.der"), PathBuf::from("b.esl")]
+        );
+        let boot = secure_boot_keys(&[
+            "advanced",
+            "boot",
+            "--kernel",
+            "k",
+            "--secure-boot-setup-mode",
+        ]);
+        assert!(boot.secure_boot_setup_mode);
+        let uefi = secure_boot_keys(&[
+            "advanced",
+            "boot-uefi",
+            "--secure-boot-kek",
+            "k.pem",
+            "--secure-boot-dbx",
+            "x.esl",
+        ]);
+        assert_eq!(uefi.secure_boot_kek, [PathBuf::from("k.pem")]);
+        assert_eq!(uefi.secure_boot_dbx, [PathBuf::from("x.esl")]);
+        assert!(
+            secure_boot_keys(&["quick", "edit", "m"])
+                .change()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            secure_boot_keys(&["quick", "edit", "m", "--secure-boot-setup-mode"])
+                .change()
+                .unwrap(),
+            Some(firmware::SecureBootChange::SetupMode)
+        );
+    }
+
+    #[test]
+    fn a_key_change_goes_into_a_uefi_machines_nvram_only() {
+        use uemulator::KeyValueStore;
+        let home = crate::test_support::TempDir::new("main-secure-boot-keys");
+        let mut machine = machines::create(
+            home.path(),
+            "m",
+            Distro::Alpine,
+            &HardwareArgs::default(),
+            &LinuxArgs::default(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        change_secure_boot_keys(&machine, None).unwrap();
+        assert!(
+            !machine.nvram_path().exists(),
+            "nothing asked, nothing made"
+        );
+        change_secure_boot_keys(&machine, Some(&firmware::SecureBootChange::SetupMode)).unwrap();
+        let mut store = uemulator::FileKeyValueStore::open(machine.nvram_path()).unwrap();
+        assert_eq!(store.list(b""), [b"secure-boot/enrolled".to_vec()]);
+        machine.firmware = args::Firmware::Bios;
+        let error = change_secure_boot_keys(&machine, Some(&firmware::SecureBootChange::Reset))
+            .unwrap_err();
+        assert!(error.contains("--firmware uefi"), "{error}");
+    }
+
+    #[test]
+    fn secure_boot_key_options_that_contradict_each_other_are_refused() {
+        for extra in [
+            ["--secure-boot-reset", "--secure-boot-setup-mode"],
+            ["--secure-boot-reset", "--secure-boot-pk=p"],
+            ["--secure-boot-setup-mode", "--secure-boot-db=d"],
+            ["--secure-boot-setup-mode", "--secure-boot-kek=k"],
+        ] {
+            let mut args = vec!["quick", "edit", "m"];
+            args.extend_from_slice(&extra);
+            assert_eq!(error_kind(&args), ErrorKind::ArgumentConflict, "{extra:?}");
+        }
+        // One-shot changes to the nvram: not on the commands that only boot.
+        assert_eq!(
+            error_kind(&["quick", "boot", "m", "--secure-boot-reset"]),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(
+            error_kind(&[
+                "advanced",
+                "boot-firmware",
+                "--firmware",
+                "f",
+                "--secure-boot-reset"
             ]),
             ErrorKind::UnknownArgument
         );
