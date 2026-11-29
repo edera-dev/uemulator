@@ -250,7 +250,7 @@ impl SequenceKind {
 pub(super) struct Sequence {
     pub handle: u32,
     pub auth: Vec<u8>,
-    kind: SequenceKind,
+    pub kind: SequenceKind,
 }
 
 /// A command whose header and sessions have been taken apart.

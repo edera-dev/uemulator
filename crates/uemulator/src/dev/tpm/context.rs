@@ -6,8 +6,9 @@
 //! An object's context carries the whole object, encrypted and with an HMAC. A session's state
 //! stays inside the TPM (the reference implementation does the same with its gap counter): the
 //! session keeps its handle in a saved state, and its context only names it and the sequence
-//! number it was saved under, so an older context of the same session is refused. Hash
-//! sequences cannot be saved: their hash state is not serializable here.
+//! number it was saved under, so an older context of the same session is refused. A hash or
+//! event sequence's context carries its authorization value and each hash's state so far, like
+//! an object's.
 //!
 //! The keys come from a secret made at each TPM Reset, so contexts never load after a reset; the
 //! HMAC also covers the hierarchy's proof, so an object context stops loading when
@@ -15,8 +16,8 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
-use super::engine::{Response, Tpm, end_of};
-use super::hash::{self, ALG_SHA256};
+use super::engine::{Response, Sequence, SequenceKind, Tpm, end_of};
+use super::hash::{self, ALG_SHA256, Hash};
 use super::object::{AES_BLOCK_BYTES, Object, Public, Sensitive};
 use super::spec::*;
 use super::wire::{Reader, Truncated, Writer, marshal};
@@ -24,6 +25,9 @@ use uemulator_crypto::aes;
 
 const LABEL_CONTEXT: &[u8] = b"CONTEXT";
 const CONTEXT_KEY_BYTES: usize = 16;
+/// The first byte of a sequence context's payload: which `SequenceKind` it is.
+const SEQUENCE_HASH: u8 = 0;
+const SEQUENCE_EVENT: u8 = 1;
 /// `TPM_PT_MAX_OBJECT_CONTEXT`/`_SESSION_CONTEXT`: an RSA-2048 object needs about 800 bytes.
 pub(super) const MAX_OBJECT_CONTEXT_BYTES: usize = 2048;
 pub(super) const MAX_SESSION_CONTEXT_BYTES: usize = 128;
@@ -97,12 +101,18 @@ impl Tpm {
         self.context_sequence += 1;
         match handle_type(handle) {
             HT_TRANSIENT => {
-                if self
+                if let Some(saved) = self
                     .sequences
                     .iter()
-                    .any(|sequence| sequence.handle == handle)
+                    .find(|sequence| sequence.handle == handle)
                 {
-                    return Err(handle_error(RC_TYPE, 1));
+                    let payload = sequence_payload(saved);
+                    return Ok(Response::with(self.write_context(
+                        SAVED_SEQUENCE,
+                        RH_NULL,
+                        sequence,
+                        payload,
+                    )));
                 }
                 let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
                 let payload = marshal(|writer| {
@@ -188,6 +198,16 @@ impl Tpm {
                     parameters: Writer::new(),
                 })
             }
+            HT_TRANSIENT if saved_handle == SAVED_SEQUENCE => {
+                let (auth, kind) = read_sequence(&payload).ok_or(RC_BAD_CONTEXT)?;
+                self.check_transient_room()?;
+                let handle = self.allocate_transient();
+                self.sequences.push(Sequence { handle, auth, kind });
+                Ok(Response {
+                    handles: vec![handle],
+                    parameters: Writer::new(),
+                })
+            }
             HT_HMAC_SESSION | HT_POLICY_SESSION => {
                 if payload != saved_handle.to_be_bytes() {
                     return Err(RC_BAD_CONTEXT);
@@ -241,4 +261,42 @@ impl Tpm {
         }
         Ok(Response::empty())
     }
+}
+
+fn sequence_payload(sequence: &Sequence) -> Vec<u8> {
+    let (kind, hashes): (u8, Vec<&Hash>) = match &sequence.kind {
+        SequenceKind::Hash(hash) => (SEQUENCE_HASH, vec![hash]),
+        SequenceKind::Event(hashes) => (SEQUENCE_EVENT, hashes.iter().collect()),
+    };
+    marshal(|writer| {
+        writer.u8(kind);
+        writer.sized(&sequence.auth);
+        writer.u8(hashes.len() as u8);
+        for hash in hashes {
+            writer.u16(hash.id);
+            writer.sized(&hash.export());
+        }
+    })
+}
+
+/// The inverse of `sequence_payload`: the authorization value and the sequence.
+fn read_sequence(payload: &[u8]) -> Option<(Vec<u8>, SequenceKind)> {
+    let mut reader = Reader::new(payload);
+    let kind = reader.u8().ok()?;
+    let auth = reader.sized().ok()?.to_vec();
+    let count = reader.u8().ok()?;
+    let mut hashes = Vec::new();
+    for _ in 0..count {
+        let id = reader.u16().ok()?;
+        hashes.push(Hash::import(id, reader.sized().ok()?)?);
+    }
+    if reader.remaining() != 0 {
+        return None;
+    }
+    let kind = match kind {
+        SEQUENCE_HASH if hashes.len() == 1 => SequenceKind::Hash(Box::new(hashes.pop()?)),
+        SEQUENCE_EVENT => SequenceKind::Event(hashes),
+        _ => return None,
+    };
+    Some((auth, kind))
 }

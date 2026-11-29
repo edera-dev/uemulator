@@ -53,6 +53,18 @@ impl Hash {
     pub fn finish(self) -> Vec<u8> {
         self.hasher.finish()
     }
+
+    /// The hash state so far, which `import` takes back (a saved sequence context).
+    pub fn export(&self) -> Vec<u8> {
+        self.hasher.export_state()
+    }
+
+    pub fn import(id: u16, state: &[u8]) -> Option<Self> {
+        Some(Hash {
+            id,
+            hasher: Hasher::import_state(algorithm(id)?, state)?,
+        })
+    }
 }
 
 pub(crate) fn digest(id: u16, parts: &[&[u8]]) -> Option<Vec<u8>> {

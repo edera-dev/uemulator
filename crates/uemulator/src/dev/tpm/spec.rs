@@ -179,6 +179,8 @@ pub(super) const PERMANENT_HANDLES: [u32; 7] = [
 pub(super) const TRANSIENT_FIRST: u32 = 0x8000_0000;
 /// `TPMS_CONTEXT.savedHandle` for an object (Part 2, "TPMS_CONTEXT").
 pub(super) const SAVED_OBJECT: u32 = 0x8000_0000;
+/// `TPMS_CONTEXT.savedHandle` for a hash or event sequence.
+pub(super) const SAVED_SEQUENCE: u32 = 0x8000_0001;
 /// Persistent handles the owner may use; the platform has the upper half.
 pub(super) const PERSISTENT_OWNER_FIRST: u32 = 0x8100_0000;
 pub(super) const PERSISTENT_PLATFORM_FIRST: u32 = 0x8180_0000;
