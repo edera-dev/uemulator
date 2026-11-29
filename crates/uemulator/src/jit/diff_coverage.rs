@@ -359,6 +359,133 @@ fn divisions() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// The byte and word forms: ax by r/m8 (quotient to al, remainder to ah) and dx:ax by r/m16
+/// (to ax and dx), each merged into the registers' other bits.
+fn narrow_divisions() -> Vec<(&'static str, Vec<u8>)> {
+    let div_cl: &[u8] = &[0xf6, 0xf1];
+    let idiv_cl: &[u8] = &[0xf6, 0xf9];
+    let div_cx: &[u8] = &[0x66, 0xf7, 0xf1];
+    let idiv_cx: &[u8] = &[0x66, 0xf7, 0xf9];
+    // movzx eax, al; or cl, 1: a dividend below 256 by a divisor that is not zero, which fits
+    let small_byte: &[u8] = &[0x0f, 0xb6, 0xc0, 0x80, 0xc9, 0x01];
+    // movzx eax, ax; xor edx, edx; or cx, 1: the same for words
+    let small_word: &[u8] = &[0x0f, 0xb7, 0xc0, 0x31, 0xd2, 0x66, 0x83, 0xc9, 0x01];
+    // movsx eax, al; or cl, 1 | cwd; or cx, 1: signed, which fits unless the divisor is -1
+    let signed_byte: &[u8] = &[0x0f, 0xbe, 0xc0, 0x80, 0xc9, 0x01];
+    let signed_word: &[u8] = &[0x66, 0x99, 0x66, 0x83, 0xc9, 0x01];
+    let mov_ax = |value: u16| -> Vec<u8> { cat(&[&[0x66, 0xb8], &value.to_le_bytes()]) };
+    let mov_cx = |value: u16| -> Vec<u8> { cat(&[&[0x66, 0xb9], &value.to_le_bytes()]) };
+    let mov_dx = |value: u16| -> Vec<u8> { cat(&[&[0x66, 0xba], &value.to_le_bytes()]) };
+    vec![
+        // as seeded: mostly #DE, which must be raised the same way
+        ("div cl", div_cl.to_vec()),
+        ("idiv cl", idiv_cl.to_vec()),
+        ("div cx", div_cx.to_vec()),
+        ("idiv cx", idiv_cx.to_vec()),
+        ("div cl, fits", cat(&[small_byte, div_cl])),
+        ("idiv cl, signed", cat(&[signed_byte, idiv_cl])),
+        ("div cx, fits", cat(&[small_word, div_cx])),
+        ("idiv cx, signed", cat(&[signed_word, idiv_cx])),
+        // div ch | idiv bh | div dh: high-byte divisors (no REX)
+        ("div ch", cat(&[small_byte, &[0xf6, 0xf5]])),
+        ("idiv bh", cat(&[signed_byte, &[0xf6, 0xff]])),
+        ("div dh", cat(&[small_byte, &[0xf6, 0xf6]])),
+        // div ah: ax by its own high byte, always #DE (zero, or a quotient of at least 256)
+        ("div ah", cat(&[small_byte, &[0xf6, 0xf4]])),
+        // div sil | idiv spl | div r10b: with REX these are low bytes, not dh/ah
+        ("div sil", cat(&[small_byte, &[0x40, 0xf6, 0xf6]])),
+        ("idiv spl", cat(&[signed_byte, &[0x40, 0xf6, 0xfc]])),
+        ("div r10b", cat(&[small_byte, &[0x41, 0xf6, 0xf2]])),
+        // div r9w | idiv r9w
+        ("div r9w", cat(&[small_word, &[0x66, 0x41, 0xf7, 0xf1]])),
+        ("idiv r9w", cat(&[signed_word, &[0x66, 0x41, 0xf7, 0xf9]])),
+        // div byte [rbx] | idiv byte [rbx+8] | div word [rbx+2] | idiv word [rbx+6]
+        ("div mem8", cat(&[small_byte, &[0xf6, 0x33]])),
+        ("idiv mem8", cat(&[signed_byte, &[0xf6, 0x7b, 0x08]])),
+        ("div mem16", cat(&[small_word, &[0x66, 0xf7, 0x73, 0x02]])),
+        ("idiv mem16", cat(&[signed_word, &[0x66, 0xf7, 0x7b, 0x06]])),
+        // mov ax, 0xfeff; mov cl, 0xff: the largest quotient that fits, 0xff remainder 0xfe
+        (
+            "div cl, largest quotient",
+            cat(&[&mov_ax(0xfeff), &[0xb1, 0xff], div_cl]),
+        ),
+        // ax = 0x100 by 1: a quotient of 256, #DE
+        (
+            "div cl, overflow",
+            cat(&[&mov_ax(0x100), &[0xb1, 0x01], div_cl]),
+        ),
+        // xor ecx, ecx: by zero
+        ("div cl by zero", cat(&[&[0x31, 0xc9], div_cl])),
+        ("idiv cl by zero", cat(&[&[0x31, 0xc9], idiv_cl])),
+        ("div cx by zero", cat(&[&[0x31, 0xc9], div_cx])),
+        ("idiv cx by zero", cat(&[&[0x31, 0xc9], idiv_cx])),
+        // -128 by -1: 128, #DE; -128 by 1 fits; 0x8000 (-32768) by 2: -16384, #DE
+        (
+            "idiv cl, -128 / -1",
+            cat(&[&mov_ax(0xff80), &[0xb1, 0xff], idiv_cl]),
+        ),
+        (
+            "idiv cl, -128 / 1",
+            cat(&[&mov_ax(0xff80), &[0xb1, 0x01], idiv_cl]),
+        ),
+        (
+            "idiv cl, -32768 / 2",
+            cat(&[&mov_ax(0x8000), &[0xb1, 0x02], idiv_cl]),
+        ),
+        // -7 by 2: -3 remainder -1 (rounds toward zero); 7 by -2: -3 remainder 1
+        (
+            "idiv cl, negative",
+            cat(&[&mov_ax(0xfff9), &[0xb1, 0x02], idiv_cl]),
+        ),
+        (
+            "idiv cl, negative divisor",
+            cat(&[&mov_ax(7), &[0xb1, 0xfe], idiv_cl]),
+        ),
+        // dx:ax = 0x0003_xxxx by 4 fits; 0x0001_xxxx by 1 does not
+        ("div cx, dx set", cat(&[&mov_dx(3), &mov_cx(4), div_cx])),
+        ("div cx, overflow", cat(&[&mov_dx(1), &mov_cx(1), div_cx])),
+        // dx:ax = 0xffff_fffe by 0xffff: 0xffff remainder 0xfffe, the largest that fits
+        (
+            "div cx, largest quotient",
+            cat(&[&mov_dx(0xffff), &mov_ax(0xfffe), &mov_cx(0xffff), div_cx]),
+        ),
+        // -32768 by -1 (cwd): 32768, #DE; dx:ax = -2^31 by -1: 2^31, #DE; -32768 by 1 fits
+        (
+            "idiv cx, -32768 / -1",
+            cat(&[&mov_ax(0x8000), &[0x66, 0x99], &mov_cx(0xffff), idiv_cx]),
+        ),
+        (
+            "idiv cx, -2^31 / -1",
+            cat(&[&mov_dx(0x8000), &mov_ax(0), &mov_cx(0xffff), idiv_cx]),
+        ),
+        (
+            "idiv cx, -32768 / 1",
+            cat(&[&mov_ax(0x8000), &[0x66, 0x99], &mov_cx(1), idiv_cx]),
+        ),
+        // dx:ax = -7 by 2
+        (
+            "idiv cx, negative",
+            cat(&[&mov_dx(0xffff), &mov_ax(0xfff9), &mov_cx(2), idiv_cx]),
+        ),
+        // the flags of the cmp survive both widths
+        (
+            "flags after div cl",
+            cat(&[CMP_RAX_RBX, &mov_ax(100), &[0xb1, 0x03], div_cl, READ_FLAGS]),
+        ),
+        (
+            "flags after idiv cx",
+            cat(&[
+                CMP_RAX_RBX,
+                &mov_dx(0xffff),
+                &mov_ax(0xff00),
+                &mov_cx(3),
+                idiv_cx,
+                READ_FLAGS,
+            ]),
+        ),
+    ]
+}
+
 /// bt/bts/btr/btc in every form, between a flag writer and readers of all the flags.
 const BIT_TESTS: &[(&str, &[u8])] = &[
     ("bt rax, rcx", &[0x48, 0x0f, 0xa3, 0xc8]),
@@ -409,6 +536,39 @@ const MISC_INTEGER: &[(&str, &[u8])] = &[
 #[test]
 fn divisions_match_the_interpreter() {
     run_cases(&divisions(), true);
+}
+
+#[test]
+fn narrow_divisions_match_the_interpreter() {
+    run_cases(&narrow_divisions(), true);
+}
+
+/// Every byte and word division form reaches its inline path when it neither divides by zero
+/// nor overflows (a #DE takes the interpreter by design).
+#[test]
+#[cfg(feature = "jit")]
+fn narrow_divisions_run_without_the_interpreter() {
+    // mov eax, 500; mov edx, 3; mov ecx, 0x0707; mov r9d, 0x0707; mov dword [rbx], 0x07070707
+    let prefix: &[u8] = &[
+        0xb8, 0xf4, 0x01, 0x00, 0x00, 0xba, 0x03, 0x00, 0x00, 0x00, 0xb9, 0x07, 0x07, 0x00, 0x00,
+        0x41, 0xb9, 0x07, 0x07, 0x00, 0x00, 0xc7, 0x03, 0x07, 0x07, 0x07, 0x07,
+    ];
+    assert_lowered_after(
+        prefix,
+        &[
+            // div cl | idiv cl | div ch | idiv byte [rbx] | div r9b
+            &[0xf6, 0xf1],
+            &[0xf6, 0xf9],
+            &[0xf6, 0xf5],
+            &[0xf6, 0x3b],
+            &[0x41, 0xf6, 0xf1],
+            // div cx | idiv cx | div word [rbx] | idiv r9w
+            &[0x66, 0xf7, 0xf1],
+            &[0x66, 0xf7, 0xf9],
+            &[0x66, 0xf7, 0x33],
+            &[0x66, 0x41, 0xf7, 0xf9],
+        ],
+    );
 }
 
 #[test]

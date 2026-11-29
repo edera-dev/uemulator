@@ -1990,6 +1990,76 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
+    /// div and idiv r/m8 (ax by r/m8, quotient to al and remainder to ah) and r/m16 (dx:ax by
+    /// r/m16, to ax and dx), merged into the registers' other bits by narrow stores; the flags
+    /// stay, as in `divide`. The dividend has at most 32 bits, so the host's 64-bit division of
+    /// the extended operands cannot raise #DE except for a zero divisor, which goes to the
+    /// interpreter together with a quotient outside the operand width.
+    fn divide_narrow(
+        &mut self,
+        insn: &Insn,
+        size: u8,
+        signed: bool,
+        next: u64,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        let (divisor, scratch) = (OPERAND, SCRATCH_C);
+        let bits = 8 * size;
+        // The memory operand first: its slow path clobbers every scratch register.
+        if insn.md == MODRM_MOD_REGISTER {
+            let (reg, high) = Self::named_register(insn, insn.rm, size);
+            self.a
+                .ld_ext(divisor, register_slot(reg, high), size, signed);
+        } else {
+            self.ea(insn, next);
+            self.mem_load(ACC, size, signed, insn_index, rip);
+            self.a.mov_rr(divisor, ACC, true);
+        }
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
+        if size == 1 {
+            self.a
+                .ld_ext(ACC, register_slot(GUEST_RAX, false), 2, signed);
+        } else {
+            // rax = the 32-bit dividend dx:ax, extended
+            self.a
+                .ld_ext(ACC, register_slot(GUEST_RAX, false), 2, false);
+            self.a
+                .ld_ext(scratch, register_slot(GUEST_RDX, false), 2, false);
+            self.a.shift_ri(SHL, scratch, 16, false);
+            self.a.alu_rr(OR, ACC, scratch, false);
+            if signed {
+                self.a.ext_rr(ACC, ACC, 4, true);
+            }
+        }
+        self.a.test_rr(divisor, divisor, true);
+        self.a.jcc(E, slow);
+        if signed {
+            self.a.cdq(true);
+            self.a.idiv_r(divisor, true);
+            self.a.ext_rr(scratch, ACC, size, true);
+            self.a.alu_rr(CMP, scratch, ACC, true);
+            self.a.jcc(NE, slow);
+        } else {
+            self.a.mov_imm(ADDR, 0);
+            self.a.div_r(divisor, true);
+            self.a.mov_rr(scratch, ACC, true);
+            self.a.shift_ri(SHR, scratch, bits, true);
+            self.a.test_rr(scratch, scratch, true);
+            self.a.jcc(NE, slow);
+        }
+        // The host left the quotient in rax and the remainder in rdx.
+        if size == 1 {
+            self.a.st(register_slot(GUEST_RAX, false), ACC, 1);
+            self.a.st(register_slot(GUEST_RAX, true), ADDR, 1);
+        } else {
+            self.a.st(register_slot(GUEST_RAX, false), ACC, 2);
+            self.a.st(register_slot(GUEST_RDX, false), ADDR, 2);
+        }
+        self.a.bind(resume);
+        self.live = false;
+    }
+
     /// bt, bts, btr and btc (`operation`, `BIT_TEST`..`BIT_COMPLEMENT`) at 16, 32 and 64 bits:
     /// CF takes the selected bit, which the last three then set, clear or flip; every other flag
     /// stays (the interpreter keeps them; the architecture leaves OF/SF/AF/PF undefined and ZF
@@ -2624,6 +2694,16 @@ impl<'a> Gen<'a> {
             // group 3 /6 div and /7 idiv r/m at 32 and 64 bits
             0xf7 if wide && plain && matches!(insn.reg & 7, GROUP3_DIV | GROUP3_IDIV) => {
                 self.divide(&insn, insn.reg & 7 == GROUP3_IDIV, next, insn_index, rip);
+            }
+            // group 3 /6 div and /7 idiv r/m8, and r/m16 (66, no REX.W)
+            0xf6 | 0xf7
+                if plain
+                    && (insn.op == 0xf6 || osz == 2)
+                    && matches!(insn.reg & 7, GROUP3_DIV | GROUP3_IDIV) =>
+            {
+                let size = if insn.op == 0xf6 { 1 } else { 2 };
+                let signed = insn.reg & 7 == GROUP3_IDIV;
+                self.divide_narrow(&insn, size, signed, next, insn_index, rip);
             }
             // bt/bts/btr/btc r/m, r and r/m, imm8 at 16, 32 and 64 bits
             0x1a3 | 0x1ab | 0x1b3 | 0x1bb if wide && plain || word => {
