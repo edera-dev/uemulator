@@ -5,13 +5,14 @@
 //! without `TPMA_NV_NO_DA`) counts one failure; at `max_tries` failures every DA-protected
 //! entity answers `TPM_RC_LOCKOUT` to anything that uses its value, until a failure heals every
 //! `recovery_seconds` or the lockout hierarchy resets the count. A wrong lockout authorization
-//! shuts out the lockout hierarchy itself for `lockout_recovery_seconds`, or until the next TPM
-//! Reset when that is 0. Hierarchies other than lockout, PCRs and hash sequences are exempt, and
+//! shuts out the lockout hierarchy itself for `lockout_recovery_seconds` of TPM time, a TPM
+//! Reset included (the time counts again from the reset), or until the next TPM Reset when that
+//! is 0 (the reference implementation's `DAStartup`). Hierarchies other than lockout, PCRs and hash sequences are exempt, and
 //! so is a policy session that does not use the value (no `PolicyAuthValue` or
 //! `PolicyPassword`): it proves nothing about the value, so failing it guesses nothing.
 //!
-//! The parameters and the count persist in the store (`LOCKOUT_KEY`), so a guest cannot reset
-//! the count by rebooting. Healing runs on TPM time, which starts over at each TPM Reset (the
+//! The parameters, the count and whether the lockout hierarchy is shut out persist in the store
+//! (`LOCKOUT_KEY`), so a guest cannot end either lockout by rebooting. Healing runs on TPM time, which starts over at each TPM Reset (the
 //! reference implementation keeps it in NV across resets; here time off does not heal). The
 //! reference implementation also counts a failure when a TPM starts after a shutdown that was
 //! not orderly; this one does not, since an emulator's power loss is not an attack.
@@ -42,7 +43,8 @@ pub(super) struct DictionaryAttack {
     pub failed_tries: u32,
     /// TPM time the last failure healed (or the count started), for self-healing. Volatile.
     pub heal_from_ms: u64,
-    /// TPM time the lockout authorization failed, while it is shut out. Volatile.
+    /// TPM time the lockout authorization failed, while it is shut out. Whether it is shut out
+    /// persists; after a TPM Reset the recovery time counts from the reset.
     pub lockout_failed_ms: Option<u64>,
 }
 
@@ -65,6 +67,7 @@ impl DictionaryAttack {
             writer.u32(self.recovery_seconds);
             writer.u32(self.lockout_recovery_seconds);
             writer.u32(self.failed_tries);
+            writer.u8(self.lockout_failed_ms.is_some() as u8);
         })
     }
 
@@ -73,7 +76,7 @@ impl DictionaryAttack {
         if reader.u8().ok()? != STORE_VERSION {
             return None;
         }
-        let state = DictionaryAttack {
+        let mut state = DictionaryAttack {
             max_tries: reader.u32().ok()?,
             recovery_seconds: reader.u32().ok()?,
             lockout_recovery_seconds: reader.u32().ok()?,
@@ -81,6 +84,11 @@ impl DictionaryAttack {
             heal_from_ms: 0,
             lockout_failed_ms: None,
         };
+        // Decoding is a TPM Reset: TPM time is 0 again. With no recovery time only the reset
+        // could end the lockout, and it just did.
+        if reader.u8().ok()? != 0 && state.lockout_recovery_seconds != 0 {
+            state.lockout_failed_ms = Some(0);
+        }
         (reader.remaining() == 0).then_some(state)
     }
 
@@ -114,7 +122,9 @@ impl Tpm {
             && now.saturating_sub(failed) >= state.lockout_recovery_seconds as u64 * MS_PER_SECOND
         {
             state.lockout_failed_ms = None;
+            self.save_dictionary_attack();
         }
+        let state = &mut self.dictionary_attack;
         if state.recovery_seconds == 0 || state.failed_tries == 0 {
             state.heal_from_ms = now;
             return;
@@ -144,6 +154,7 @@ impl Tpm {
         let state = &mut self.dictionary_attack;
         if handle == RH_LOCKOUT {
             state.lockout_failed_ms = Some(now);
+            self.save_dictionary_attack();
             return;
         }
         if state.recovery_seconds == 0 {
