@@ -145,6 +145,22 @@ const CMOS_STATUS_A_UPDATE_IN_PROGRESS: u8 = 0x80;
 const CMOS_UPDATE_IN_PROGRESS_NS: u64 = 8 * NS_PER_SECOND / 32_768;
 /// Status B: 24-hour mode, BCD, no interrupts enabled.
 const CMOS_STATUS_B_VALUE: u8 = 0x02;
+/// Status B bit 7 (SET): the guest is setting the clock. While it is held the time registers
+/// stop and read back what was written; clearing it starts the clock from them (MC146818). It is
+/// the only writable bit of status B, kept in `cmos[CMOS_STATUS_B]`.
+const CMOS_STATUS_B_SET: u8 = 0x80;
+/// The registers a SET cycle latches. Day of week is latched so it reads back consistently, but
+/// the clock is rebuilt from the other seven: it is derived from the date anyway.
+const CMOS_CLOCK_REGISTERS: [usize; 8] = [
+    CMOS_SECONDS,
+    CMOS_MINUTES,
+    CMOS_HOURS,
+    CMOS_DAY_OF_WEEK,
+    CMOS_DAY_OF_MONTH,
+    CMOS_MONTH,
+    CMOS_YEAR,
+    CMOS_CENTURY,
+];
 /// Status D: battery good (VRT), so the kernel trusts the time.
 const CMOS_STATUS_D_VALUE: u8 = 0x80;
 
@@ -286,6 +302,28 @@ fn size_mask(size: u8) -> u32 {
 
 fn bcd(value: u64) -> u8 {
     (((value / 10) << 4) | (value % 10)) as u8
+}
+
+/// Two BCD digits, or `None` when either nibble is not a decimal digit.
+fn from_bcd(value: u8) -> Option<u64> {
+    let (tens, ones) = (value >> 4, value & 0xf);
+    (tens < 10 && ones < 10).then_some(tens as u64 * 10 + ones as u64)
+}
+
+/// (year, month, day) to days since 1970-01-01, the inverse of `civil` (Hinnant's
+/// days_from_civil). Out-of-range months and days are not rejected here: callers check the
+/// date by converting back.
+fn days_from_civil(year: i64, month: u64, day: u64) -> i64 {
+    const DAYS_FROM_0000_03_01_TO_UNIX_EPOCH: i64 = 719468;
+    const DAYS_PER_ERA: i64 = 146097;
+    const YEARS_PER_ERA: i64 = 400;
+    let year = year - (month <= 2) as i64;
+    let era = year.div_euclid(YEARS_PER_ERA);
+    let year_of_era = year.rem_euclid(YEARS_PER_ERA);
+    let month_from_march = (month as i64 + 9) % 12;
+    let day_of_year = (153 * month_from_march + 2) / 5 + day as i64 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * DAYS_PER_ERA + day_of_era - DAYS_FROM_0000_03_01_TO_UNIX_EPOCH
 }
 
 /// Days since 1970-01-01 to (year, month, day), proleptic Gregorian. Howard Hinnant's
@@ -1058,10 +1096,13 @@ impl Devices {
         handled
     }
 
-    /// `now` is virtual nanoseconds. Time registers are computed on read from `boot_unix`
-    /// plus elapsed virtual time; writes to them are stored but never read back.
-    fn cmos_read(&self, now: u64) -> u8 {
-        let index = (self.cmos_index & CMOS_INDEX_MASK) as usize;
+    /// The guest holds status B's SET bit: the clock registers read back from `cmos`.
+    fn rtc_setting(&self) -> bool {
+        self.cmos[CMOS_STATUS_B] & CMOS_STATUS_B_SET != 0
+    }
+
+    /// A clock register as the running clock has it: `boot_unix` plus elapsed virtual time.
+    fn clock_register(&self, index: usize, now: u64) -> u8 {
         let unix_seconds = self.boot_unix.saturating_add(now / NS_PER_SECOND);
         let days = unix_seconds / SECONDS_PER_DAY;
         let (year, month, day) = civil(days as i64);
@@ -1076,16 +1117,98 @@ impl Devices {
             CMOS_MONTH => bcd(month),
             CMOS_YEAR => bcd(year as u64 % 100),
             CMOS_CENTURY => bcd(year as u64 / 100),
+            _ => self.cmos[index],
+        }
+    }
+
+    /// `now` is virtual nanoseconds. The clock registers are computed on read from `boot_unix`
+    /// plus elapsed virtual time, except during a SET cycle.
+    fn cmos_read(&self, now: u64) -> u8 {
+        let index = (self.cmos_index & CMOS_INDEX_MASK) as usize;
+        match index {
+            _ if CMOS_CLOCK_REGISTERS.contains(&index) && self.rtc_setting() => self.cmos[index],
+            _ if CMOS_CLOCK_REGISTERS.contains(&index) => self.clock_register(index, now),
             // The time registers change at whole seconds of `now`, so the update is due then.
             CMOS_STATUS_A if now % NS_PER_SECOND >= NS_PER_SECOND - CMOS_UPDATE_IN_PROGRESS_NS => {
                 CMOS_STATUS_A_VALUE | CMOS_STATUS_A_UPDATE_IN_PROGRESS
             }
             CMOS_STATUS_A => CMOS_STATUS_A_VALUE,
-            CMOS_STATUS_B => CMOS_STATUS_B_VALUE,
+            CMOS_STATUS_B => CMOS_STATUS_B_VALUE | (self.cmos[index] & CMOS_STATUS_B_SET),
             CMOS_STATUS_C => 0,
             CMOS_STATUS_D => CMOS_STATUS_D_VALUE,
             _ => self.cmos[index],
         }
+    }
+
+    /// Setting the clock, as Linux's `mc146818_set_time` and the UEFI firmware's `SetTime` do:
+    /// raise SET, write the registers (BCD, 24-hour, which is all status B offers), clear SET.
+    /// A clock register written without SET changes that field alone, at once.
+    fn cmos_write(&mut self, byte: u8, now: u64) {
+        let index = (self.cmos_index & CMOS_INDEX_MASK) as usize;
+        let was_setting = self.rtc_setting();
+        if CMOS_CLOCK_REGISTERS.contains(&index) && !was_setting {
+            self.latch_clock(now);
+            self.cmos[index] = byte;
+            self.start_clock_from_registers(now);
+            return;
+        }
+        if index == CMOS_STATUS_B {
+            let setting = byte & CMOS_STATUS_B_SET != 0;
+            if setting && !was_setting {
+                self.latch_clock(now);
+            }
+            self.cmos[index] = byte;
+            if was_setting && !setting {
+                self.start_clock_from_registers(now);
+            }
+            return;
+        }
+        self.cmos[index] = byte;
+    }
+
+    /// Copies the running clock into `cmos`, so the fields a SET cycle leaves alone keep it.
+    fn latch_clock(&mut self, now: u64) {
+        for index in CMOS_CLOCK_REGISTERS {
+            self.cmos[index] = self.clock_register(index, now);
+        }
+    }
+
+    /// Restarts the clock at the date and time in `cmos`. A date that does not exist (or bytes
+    /// that are not BCD) leave the clock running as it was; real parts would count garbage.
+    fn start_clock_from_registers(&mut self, now: u64) {
+        let mut fields = [0u64; 7];
+        let indices = [
+            CMOS_SECONDS,
+            CMOS_MINUTES,
+            CMOS_HOURS,
+            CMOS_DAY_OF_MONTH,
+            CMOS_MONTH,
+            CMOS_YEAR,
+            CMOS_CENTURY,
+        ];
+        for (field, index) in fields.iter_mut().zip(indices) {
+            let Some(value) = from_bcd(self.cmos[index]) else {
+                return;
+            };
+            *field = value;
+        }
+        let [second, minute, hour, day, month, year, century] = fields;
+        let year = (century * 100 + year) as i64;
+        let days = days_from_civil(year, month, day);
+        if civil(days) != (year, month, day)
+            || hour >= 24
+            || minute >= SECONDS_PER_MINUTE
+            || second >= SECONDS_PER_MINUTE
+        {
+            return;
+        }
+        let Ok(days) = u64::try_from(days) else {
+            return;
+        };
+        let unix = days * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * 60 + second;
+        // Earlier than the virtual time already elapsed is not representable; the clock then
+        // starts at the epoch.
+        self.boot_unix = unix.saturating_sub(now / NS_PER_SECOND);
     }
 
     pub fn io_in(&mut self, port: u16, size: u8, now: u64) -> u32 {
@@ -1142,7 +1265,7 @@ impl Devices {
                 self.pit.set_gate2(byte & PORT_B_TIMER2_GATE != 0, now);
             }
             CMOS_INDEX_PORT => self.cmos_index = byte,
-            CMOS_DATA_PORT => self.cmos[(self.cmos_index & CMOS_INDEX_MASK) as usize] = byte,
+            CMOS_DATA_PORT => self.cmos_write(byte, now),
             KBC_COMMAND_PORT if byte == KBC_COMMAND_PULSE_RESET => self.reset_requested = true,
             FAST_A20_PORT => {
                 self.system_control_port_a = byte & FAST_A20_GATE;
@@ -1505,16 +1628,106 @@ mod tests {
         }
     }
 
+    fn cmos_read_at(dev: &mut Devices, index: u8, now: u64) -> u8 {
+        dev.io_out(CMOS_INDEX_PORT, 1, index as u32, now);
+        dev.io_in(CMOS_DATA_PORT, 1, now) as u8
+    }
+
+    fn cmos_write_at(dev: &mut Devices, index: u8, value: u8, now: u64) {
+        dev.io_out(CMOS_INDEX_PORT, 1, index as u32, now);
+        dev.io_out(CMOS_DATA_PORT, 1, value as u32, now);
+    }
+
+    /// 2024-02-29 12:34:56 written in a SET cycle, as Linux and the UEFI firmware set the clock.
+    fn set_clock_to_leap_day(dev: &mut Devices, now: u64) {
+        cmos_write_at(
+            dev,
+            CMOS_STATUS_B as u8,
+            CMOS_STATUS_B_VALUE | CMOS_STATUS_B_SET,
+            now,
+        );
+        for (index, value) in [
+            (CMOS_SECONDS, 0x56),
+            (CMOS_MINUTES, 0x34),
+            (CMOS_HOURS, 0x12),
+            (CMOS_DAY_OF_MONTH, 0x29),
+            (CMOS_MONTH, 0x02),
+            (CMOS_YEAR, 0x24),
+            (CMOS_CENTURY, 0x20),
+        ] {
+            cmos_write_at(dev, index as u8, value, now);
+        }
+        cmos_write_at(dev, CMOS_STATUS_B as u8, CMOS_STATUS_B_VALUE, now);
+    }
+
     #[test]
-    fn cmos_time_registers_ignore_writes() {
+    fn cmos_set_cycle_moves_the_clock_and_it_keeps_running() {
         let mut dev = bus();
         dev.set_boot_time(0);
-        cmos_write(&mut dev, CMOS_SECONDS as u8, 0x45);
+        let now = 5 * NS_PER_SECOND;
+        set_clock_to_leap_day(&mut dev, now);
+        let read = |dev: &mut Devices, index: usize, now| cmos_read_at(dev, index as u8, now);
+        assert_eq!(read(&mut dev, CMOS_SECONDS, now), 0x56);
+        assert_eq!(read(&mut dev, CMOS_DAY_OF_MONTH, now), 0x29);
+        assert_eq!(read(&mut dev, CMOS_MONTH, now), 0x02);
+        assert_eq!(read(&mut dev, CMOS_CENTURY, now), 0x20);
+        assert_eq!(read(&mut dev, CMOS_DAY_OF_WEEK, now), 5, "a Thursday");
+        let later = now + 4 * NS_PER_SECOND;
+        assert_eq!(read(&mut dev, CMOS_SECONDS, later), 0x00);
+        assert_eq!(read(&mut dev, CMOS_MINUTES, later), 0x35);
+    }
+
+    #[test]
+    fn cmos_clock_reads_back_the_written_registers_while_set_is_held() {
+        let mut dev = bus();
+        dev.set_boot_time(1_709_210_096);
+        cmos_write_at(&mut dev, CMOS_STATUS_B as u8, CMOS_STATUS_B_SET, 0);
+        assert_ne!(
+            cmos_read_at(&mut dev, CMOS_STATUS_B as u8, 0) & CMOS_STATUS_B_SET,
+            0
+        );
+        cmos_write_at(&mut dev, CMOS_MINUTES as u8, 0x07, 0);
+        let much_later = 100 * NS_PER_SECOND;
+        assert_eq!(cmos_read_at(&mut dev, CMOS_MINUTES as u8, much_later), 0x07);
+        assert_eq!(
+            cmos_read_at(&mut dev, CMOS_HOURS as u8, much_later),
+            0x12,
+            "fields left alone keep the time latched when SET rose"
+        );
+        cmos_write_at(&mut dev, CMOS_STATUS_B as u8, 0, much_later);
+        assert_eq!(cmos_read_at(&mut dev, CMOS_MINUTES as u8, much_later), 0x07);
+        assert_eq!(cmos_read_at(&mut dev, CMOS_SECONDS as u8, much_later), 0x56);
+    }
+
+    #[test]
+    fn cmos_clock_register_written_without_set_changes_that_field() {
+        let mut dev = bus();
+        dev.set_boot_time(0);
         cmos_write(&mut dev, CMOS_YEAR as u8, 0x99);
-        cmos_write(&mut dev, CMOS_CENTURY as u8, 0x30);
-        assert_eq!(cmos_read(&mut dev, CMOS_SECONDS as u8, 0), 0x00);
-        assert_eq!(cmos_read(&mut dev, CMOS_YEAR as u8, 0), 0x70);
+        assert_eq!(cmos_read(&mut dev, CMOS_YEAR as u8, 0), 0x99);
         assert_eq!(cmos_read(&mut dev, CMOS_CENTURY as u8, 0), 0x19);
+        assert_eq!(cmos_read(&mut dev, CMOS_MONTH as u8, 0), 0x01);
+    }
+
+    #[test]
+    fn cmos_set_cycle_with_an_impossible_date_leaves_the_clock_alone() {
+        let mut dev = bus();
+        dev.set_boot_time(0);
+        cmos_write(&mut dev, CMOS_STATUS_B as u8, CMOS_STATUS_B_SET);
+        cmos_write(&mut dev, CMOS_DAY_OF_MONTH as u8, 0x30);
+        cmos_write(&mut dev, CMOS_MONTH as u8, 0x02);
+        cmos_write(&mut dev, CMOS_STATUS_B as u8, 0);
+        assert_eq!(cmos_read(&mut dev, CMOS_DAY_OF_MONTH as u8, 0), 0x01);
+        cmos_write(&mut dev, CMOS_MINUTES as u8, 0x7a);
+        assert_eq!(cmos_read(&mut dev, CMOS_MINUTES as u8, 0), 0x00, "not BCD");
+    }
+
+    #[test]
+    fn days_from_civil_inverts_civil() {
+        for days in [-1, 0, 59, 11_016, 19_782, 2_932_896] {
+            let (year, month, day) = civil(days);
+            assert_eq!(days_from_civil(year, month, day), days, "day {days}");
+        }
     }
 
     #[test]
