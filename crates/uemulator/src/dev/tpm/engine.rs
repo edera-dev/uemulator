@@ -81,7 +81,7 @@ const fn flushing(command: CommandSpec) -> CommandSpec {
 }
 
 /// Sorted by code: `TPM_CAP_COMMANDS` lists them in this order.
-const COMMANDS: [CommandSpec; 51] = [
+const COMMANDS: [CommandSpec; 53] = [
     spec(CC_EVICT_CONTROL, 2, 1, 0),
     spec(CC_NV_UNDEFINE_SPACE, 2, 1, 0),
     spec(CC_CLEAR, 1, 1, 0),
@@ -99,6 +99,7 @@ const COMMANDS: [CommandSpec; 51] = [
     spec(CC_SHUTDOWN, 0, 0, 0),
     decrypting(spec(CC_STIR_RANDOM, 0, 0, 0)),
     encrypting(spec(CC_NV_READ, 2, 1, 0)),
+    encrypting(decrypting(spec(CC_OBJECT_CHANGE_AUTH, 2, 1, 0))),
     encrypting(decrypting(spec(CC_POLICY_SECRET, 2, 1, 0))),
     encrypting(decrypting(spec(CC_CREATE, 1, 1, 0))),
     encrypting(decrypting(spec(CC_ECDH_ZGEN, 1, 1, 0))),
@@ -132,6 +133,7 @@ const COMMANDS: [CommandSpec; 51] = [
     encrypting(spec(CC_POLICY_GET_DIGEST, 1, 0, 0)),
     spec(CC_TEST_PARMS, 0, 0, 0),
     spec(CC_POLICY_PASSWORD, 1, 0, 0),
+    encrypting(decrypting(spec(CC_CREATE_LOADED, 1, 1, 1))),
     spec(CC_POLICY_AUTHORIZE_NV, 3, 1, 0),
 ];
 
@@ -648,6 +650,8 @@ impl Tpm {
             }
             CC_CREATE_PRIMARY => self.create_primary(handles[0], parameters),
             CC_CREATE => self.create(handles[0], parameters),
+            CC_CREATE_LOADED => self.create_loaded(handles[0], parameters),
+            CC_OBJECT_CHANGE_AUTH => self.object_change_auth(handles[0], handles[1], parameters),
             CC_LOAD => self.load(handles[0], parameters),
             CC_READ_PUBLIC => self.read_public(handles[0], parameters),
             CC_UNSEAL => self.unseal(handles[0], parameters),
