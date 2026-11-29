@@ -2993,7 +2993,7 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// bt, bts, btr and btc (`operation` 0..3) at 32 and 64 bits without LOCK: CF takes the
+    /// bt, bts, btr and btc (`operation` 0..3) at 16, 32 and 64 bits without LOCK: CF takes the
     /// selected bit, which the last three then set, clear or flip; every other flag stays (the
     /// interpreter keeps them; the architecture leaves OF/SF/AF/PF undefined and ZF alone), so
     /// the flags are materialized first and CF is replaced in `Cpu::eflags` once the store has
@@ -3021,8 +3021,8 @@ impl<'a> Gen<'a> {
             }
             None => {
                 self.read_reg(insn.reg, false, size);
-                if size == 4 {
-                    self.c.op(op::I64_EXTEND32_S);
+                if let Some(extend) = sign_extend_opcode(size) {
+                    self.c.op(extend);
                 }
             }
         }
@@ -3068,8 +3068,9 @@ impl<'a> Gen<'a> {
                 self.mem_store(size, SCRATCH_B, index, rip, false);
                 stored = true;
             } else {
-                // A 32-bit result is zero-extended into the register.
-                self.write_reg(insn.rm, false, 8, SCRATCH_B);
+                // A 32-bit result, already zero-extended, replaces the register (as a 4-byte
+                // `write_reg` does); a 16-bit one is merged into it.
+                self.write_reg(insn.rm, false, size, SCRATCH_B);
             }
         }
         self.set_eflags_bit(CF, CARRY);
@@ -4171,6 +4172,8 @@ impl<'a> Gen<'a> {
         // No LOCK prefix, nor a 67 one on a memory operand: memory operands can use the inline
         // access path.
         let plain = addressing_ok && !insn.lock;
+        // A 66 prefix alone: a 16-bit operation (REX.W would have made it 64-bit).
+        let word = plain && insn.p66 && osz == 2;
         let mut store = false;
         match insn.op {
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg,
@@ -4197,15 +4200,17 @@ impl<'a> Gen<'a> {
             0xf7 if wide && plain && matches!(insn.reg & 7, GROUP3_DIV | GROUP3_IDIV) => {
                 self.divide(&insn, insn.reg & 7 == GROUP3_IDIV, next, k, rip);
             }
-            // bt/bts/btr/btc r/m, r and r/m, imm8 at 32 and 64 bits
-            0x1a3 | 0x1ab | 0x1b3 | 0x1bb if wide && plain => {
+            // bt/bts/btr/btc r/m, r and r/m, imm8 at 16, 32 and 64 bits
+            0x1a3 | 0x1ab | 0x1b3 | 0x1bb if wide && plain || word => {
                 let operation = BIT_TEST_REGISTER_OFFSET
                     .iter()
                     .position(|&op| op == insn.op)
                     .unwrap() as u8;
                 store = self.bit_test(&insn, operation, None, next, k, rip);
             }
-            BIT_TEST_IMMEDIATE if wide && plain && insn.reg & 7 >= GROUP8_FIRST_BIT_OP => {
+            BIT_TEST_IMMEDIATE
+                if (wide && plain || word) && insn.reg & 7 >= GROUP8_FIRST_BIT_OP =>
+            {
                 let operation = (insn.reg & 7) - GROUP8_FIRST_BIT_OP;
                 let offset = insn.imm as u32 & (8 * osz as u32 - 1);
                 store = self.bit_test(&insn, operation, Some(offset), next, k, rip);
@@ -4786,8 +4791,9 @@ impl<'a> Gen<'a> {
                 self.c.local_set(VALUE);
                 self.write_reg(insn.reg, false, 8, VALUE);
             }
-            // movzx (0f b6, b7) / movsx (0f be, bf) from a byte (even opcode) or word source
-            0x1b6 | 0x1b7 | 0x1be | 0x1bf if wide && (!is_mem || plain) => {
+            // movzx (0f b6, b7) / movsx (0f be, bf) from a byte (even opcode) or word source; a
+            // 16-bit destination (66) keeps bits 63:16
+            0x1b6 | 0x1b7 | 0x1be | 0x1bf if (wide || word) && (!is_mem || plain) => {
                 let source_size: u8 = if insn.op & 1 == 0 { 1 } else { 2 };
                 let signed = insn.op >= 0x1b8;
                 if is_mem {
@@ -4808,7 +4814,7 @@ impl<'a> Gen<'a> {
                     self.c.i64_const(LOW_DWORD).op(op::I64_AND);
                 }
                 self.c.local_set(VALUE);
-                self.write_reg(insn.reg, false, 8, VALUE);
+                self.write_reg(insn.reg, false, osz, VALUE);
             }
             // push r64. The register is read before rsp is stored, so `push rsp` pushes the old
             // value.
