@@ -364,6 +364,67 @@ fn an_event_sequence_extends_the_pcr_with_every_bank_it_has() {
     );
 }
 
+/// What Linux's resource manager does between two commands: save the sequence, flush it, load
+/// the context back. Returns the new handle.
+fn save_and_reload(tpm: &mut Tpm, handle: u32) -> u32 {
+    const CC_CONTEXT_SAVE: u32 = 0x162;
+    const CC_CONTEXT_LOAD: u32 = 0x161;
+    // ContextSave takes a handle but no authorization, so no session area.
+    let save = command_with_passwords(CC_CONTEXT_SAVE, &[handle], &[], &[]);
+    let saved = tpm.execute(&save, 0);
+    let context = parameters(&saved, 0).to_vec();
+    let flush = command(CC_FLUSH_CONTEXT, &[], &handle.to_be_bytes());
+    assert_eq!(code(&tpm.execute(&flush, 0)), RC_SUCCESS);
+    let loaded = tpm.execute(&command(CC_CONTEXT_LOAD, &[], &context), 0);
+    assert_eq!(code(&loaded), RC_SUCCESS);
+    u32::from_be_bytes(loaded[10..14].try_into().unwrap())
+}
+
+#[test]
+fn a_hash_sequence_survives_a_context_round_trip() {
+    let mut tpm = started();
+    let handle = start_sequence(&mut tpm, ALG_SHA384, b"secret");
+    let mut piece = Writer::new();
+    piece.sized(b"hello ");
+    let update =
+        |handle| command_with_passwords(CC_SEQUENCE_UPDATE, &[handle], &[b"secret"], &piece.bytes);
+    assert_eq!(code(&tpm.execute(&update(handle), 0)), RC_SUCCESS);
+    let handle = save_and_reload(&mut tpm, handle);
+    // The password came along too.
+    let wrong = command_with_passwords(CC_SEQUENCE_UPDATE, &[handle], &[b"guess"], &piece.bytes);
+    assert_eq!(code(&tpm.execute(&wrong, 0)), RC_AUTH_FAIL_SESSION_1);
+    assert_eq!(code(&tpm.execute(&update(handle), 0)), RC_SUCCESS);
+    let mut last = Writer::new();
+    last.sized(b"world");
+    last.u32(RH_NULL);
+    let complete =
+        command_with_passwords(CC_SEQUENCE_COMPLETE, &[handle], &[b"secret"], &last.bytes);
+    let response = tpm.execute(&complete, 0);
+    let mut reader = Reader::new(parameters(&response, 0));
+    let expected = uemulator_crypto::sha::HashAlgorithm::Sha384.digest(b"hello hello world");
+    assert_eq!(reader.sized().unwrap(), expected);
+
+    // An event sequence keeps every bank's hash.
+    let handle = start_sequence(&mut tpm, 0x0010, b"");
+    let mut data = Writer::new();
+    data.sized(b"measured ");
+    let update = command(CC_SEQUENCE_UPDATE, &[handle], &data.bytes);
+    assert_eq!(code(&tpm.execute(&update, 0)), RC_SUCCESS);
+    let handle = save_and_reload(&mut tpm, handle);
+    let mut data = Writer::new();
+    data.sized(b"blob");
+    let response = tpm.execute(
+        &command(CC_EVENT_SEQUENCE_COMPLETE, &[2, handle], &data.bytes),
+        0,
+    );
+    let mut reader = Reader::new(parameters(&response, 0));
+    assert_eq!(reader.u32().unwrap(), 4);
+    assert_eq!(
+        read_pcr(&mut tpm, 2),
+        sha256(&[&[0; 32], &sha256(&[b"measured blob"])])
+    );
+}
+
 #[test]
 fn sequences_are_listed_and_flushed_as_transient_handles() {
     let mut tpm = started();
