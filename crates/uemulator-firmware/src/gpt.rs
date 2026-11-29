@@ -74,7 +74,14 @@ fn read_bytes(disk: &mut impl Blocks, first: u64, length: usize) -> Option<Vec<u
     })
 }
 
-fn gpt_at(disk: &mut impl Blocks, header_block: u64) -> Option<Vec<Partition>> {
+/// A GPT's header and entry array, checked: signature, sizes and both CRCs.
+struct Table {
+    header: Vec<u8>,
+    entries: Vec<u8>,
+    entry_bytes: usize,
+}
+
+fn table_at(disk: &mut impl Blocks, header_block: u64) -> Option<Table> {
     let block = disk.block_bytes() as usize;
     let header = read_bytes(disk, header_block, block)?;
     if &header[..8] != HEADER_SIGNATURE {
@@ -103,14 +110,29 @@ fn gpt_at(disk: &mut impl Blocks, header_block: u64) -> Option<Vec<Partition>> {
     if crc32(&entries) != u32_at(&header, 88) {
         return None;
     }
+    Some(Table {
+        header: header[..header_bytes].to_vec(),
+        entries,
+        entry_bytes: entry_bytes as usize,
+    })
+}
+
+/// The entries in use: a zero type GUID marks a free slot.
+fn used_entries(table: &Table) -> impl Iterator<Item = (usize, &[u8])> {
+    table
+        .entries
+        .chunks_exact(table.entry_bytes)
+        .enumerate()
+        .filter(|(_, entry)| Guid::from_bytes(&entry[0..16]) != Guid::default())
+}
+
+fn gpt_at(disk: &mut impl Blocks, header_block: u64) -> Option<Vec<Partition>> {
+    let table = table_at(disk, header_block)?;
     Some(
-        entries
-            .chunks_exact(entry_bytes as usize)
-            .enumerate()
+        used_entries(&table)
             .filter_map(|(index, entry)| {
-                let type_guid = Guid::from_bytes(&entry[0..16]);
                 let (first, last) = (u64_at(entry, 32), u64_at(entry, 40));
-                if type_guid == Guid::default() || last < first || last >= disk.block_count() {
+                if last < first || last >= disk.block_count() {
                     return None;
                 }
                 Some(Partition {
@@ -118,13 +140,48 @@ fn gpt_at(disk: &mut impl Blocks, header_block: u64) -> Option<Vec<Partition>> {
                     first_block: first,
                     block_count: last - first + 1,
                     scheme: Scheme::Gpt {
-                        type_guid,
+                        type_guid: Guid::from_bytes(&entry[0..16]),
                         unique_guid: Guid::from_bytes(&entry[16..32]),
                     },
                 })
             })
             .collect(),
     )
+}
+
+/// Whether the MBR is a GPT's protective one.
+fn has_protective_mbr(disk: &mut impl Blocks) -> Option<bool> {
+    let mbr = read_bytes(disk, 0, disk.block_bytes() as usize)?;
+    Some(
+        mbr[510..512] == MBR_SIGNATURE
+            && (0..4).any(|slot| {
+                mbr[MBR_PARTITION_TABLE + slot * MBR_ENTRY_BYTES + 4] == MBR_TYPE_PROTECTIVE
+            }),
+    )
+}
+
+/// The GPT the firmware reads (the primary, else the backup in the last block).
+fn table(disk: &mut impl Blocks) -> Option<Table> {
+    if !has_protective_mbr(disk)? {
+        return None;
+    }
+    let backup = disk.block_count().checked_sub(1);
+    table_at(disk, 1).or_else(|| table_at(disk, backup?))
+}
+
+/// `UEFI_GPT_DATA`, what `EV_EFI_GPT_EVENT` logs (TCG PC Client PFP 1.05, 10.4.2.1): the
+/// header's defined 92 bytes, the number of entries in use, then those entries, each
+/// `SizeOfPartitionEntry` bytes, as EDK2's `Tpm2MeasureGptTable` builds it. `None` without a
+/// valid GPT.
+pub fn measurement_event(disk: &mut impl Blocks) -> Option<Vec<u8>> {
+    let table = table(disk)?;
+    let used: Vec<&[u8]> = used_entries(&table).map(|(_, entry)| entry).collect();
+    let mut event = table.header[..HEADER_MIN_BYTES].to_vec();
+    event.extend_from_slice(&(used.len() as u64).to_le_bytes());
+    for entry in used {
+        event.extend_from_slice(entry);
+    }
+    Some(event)
 }
 
 /// What a disk's first sectors say. `None` means "no partition table": the whole disk may be a
@@ -277,6 +334,29 @@ mod tests {
         assert!(found[0].is_esp());
         assert_eq!((found[1].number, found[1].first_block), (3, 512));
         assert!(!found[1].is_esp());
+    }
+
+    #[test]
+    fn the_measured_gpt_is_the_header_then_the_entries_in_use() {
+        let mut disk = gpt_disk(&[(ESP_TYPE, 64, 256), (LINUX_DATA, 512, 1024)]);
+        let event = measurement_event(&mut disk).unwrap();
+        assert_eq!(event.len(), 92 + 8 + 2 * 128);
+        assert_eq!(&event[..92], &disk.bytes[512..512 + 92]);
+        assert_eq!(&event[92..100], &2u64.to_le_bytes());
+        assert_eq!(&event[100..228], &disk.bytes[1024..1024 + 128]);
+        assert_eq!(&event[228..244], &LINUX_DATA.to_bytes());
+    }
+
+    #[test]
+    fn a_disk_without_a_gpt_has_nothing_to_measure() {
+        let mut disk = gpt_disk(&[(ESP_TYPE, 64, 256)]);
+        disk.bytes[512..520].fill(0);
+        let last = disk.bytes.len() - 512;
+        disk.bytes[last..].fill(0);
+        assert_eq!(measurement_event(&mut disk), None);
+        let mut blank = gpt_disk(&[]);
+        blank.bytes.fill(0);
+        assert_eq!(measurement_event(&mut blank), None);
     }
 
     #[test]

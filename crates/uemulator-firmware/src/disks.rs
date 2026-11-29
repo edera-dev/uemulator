@@ -60,6 +60,18 @@ struct DiskIo {
 }
 
 static DISKS: Global<Vec<*mut VirtioBlk>> = Global::new(Vec::new());
+/// Each GPT partition's handle with its disk's whole-disk device: measured boot logs the GPT of
+/// the disk an image is loaded from.
+static GPT_PARTITIONS: Global<Vec<(Handle, *mut BlockDevice)>> = Global::new(Vec::new());
+
+/// `UEFI_GPT_DATA` for the disk holding the partition `handle`, if it is a GPT partition.
+pub fn gpt_measurement_event(handle: Handle) -> Option<Vec<u8>> {
+    let &(_, whole) = GPT_PARTITIONS
+        .get()
+        .iter()
+        .find(|(partition, _)| *partition == handle)?;
+    gpt::measurement_event(&mut BlockStorage { device: whole })
+}
 
 /// Byte-addressed access to a `BlockDevice`, for the FAT reader and the partition scanner.
 pub struct BlockStorage {
@@ -389,7 +401,10 @@ pub fn init() {
         );
         for partition in partitions.unwrap_or_default() {
             let device = new_device(raw, partition.first_block, partition.block_count, true);
-            publish(device, &partition_path(&disk_path, &partition), true);
+            let handle = publish(device, &partition_path(&disk_path, &partition), true);
+            if let (Some(handle), Scheme::Gpt { .. }) = (handle, &partition.scheme) {
+                GPT_PARTITIONS.get().push((handle, whole));
+            }
         }
         if let Some(image) = boot_image {
             let device = new_device(raw, image.first_block, image.block_count, true);

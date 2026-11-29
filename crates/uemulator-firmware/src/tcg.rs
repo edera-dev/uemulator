@@ -14,7 +14,9 @@ pub const EV_EFI_VARIABLE_DRIVER_CONFIG: u32 = EV_EFI_EVENT_BASE + 0x1;
 pub const EV_EFI_BOOT_SERVICES_APPLICATION: u32 = EV_EFI_EVENT_BASE + 0x3;
 pub const EV_EFI_BOOT_SERVICES_DRIVER: u32 = EV_EFI_EVENT_BASE + 0x4;
 pub const EV_EFI_RUNTIME_SERVICES_DRIVER: u32 = EV_EFI_EVENT_BASE + 0x5;
+pub const EV_EFI_GPT_EVENT: u32 = EV_EFI_EVENT_BASE + 0x6;
 pub const EV_EFI_ACTION: u32 = EV_EFI_EVENT_BASE + 0x7;
+pub const EV_EFI_HANDOFF_TABLES2: u32 = EV_EFI_EVENT_BASE + 0xb;
 /// PFP 1.05 replaced `EV_EFI_VARIABLE_BOOT` (whose digest covered the data only) with this,
 /// whose digest covers the whole `UEFI_VARIABLE_DATA` like the other variable events.
 pub const EV_EFI_VARIABLE_BOOT2: u32 = EV_EFI_EVENT_BASE + 0xc;
@@ -271,10 +273,35 @@ pub fn image_load_event(
     out
 }
 
+/// `UEFI_HANDOFF_TABLE_POINTERS2` (PFP 1.05, 10.4.2.3), packed: the description's length and
+/// bytes, the number of tables, then each table's GUID and address.
+pub fn handoff_tables2(description: &[u8], tables: &[(Guid, u64)]) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::with_capacity(1 + description.len() + 8 + tables.len() * 24);
+    out.push(description.len() as u8);
+    out.extend_from_slice(description);
+    out.extend_from_slice(&(tables.len() as u64).to_le_bytes());
+    for (guid, address) in tables {
+        out.extend_from_slice(&guid.to_bytes());
+        out.extend_from_slice(&address.to_le_bytes());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::uefi::guids;
+
+    #[test]
+    fn handoff_tables_name_the_description_then_each_table() {
+        let event = handoff_tables2(b"SmbiosTable\0", &[(guids::SMBIOS3_TABLE, 0x2a_c390)]);
+        assert_eq!(event.len(), 1 + 12 + 8 + 24);
+        assert_eq!(event[0], 12);
+        assert_eq!(&event[1..13], b"SmbiosTable\0");
+        assert_eq!(&event[13..21], &1u64.to_le_bytes());
+        assert_eq!(&event[21..37], &guids::SMBIOS3_TABLE.to_bytes());
+        assert_eq!(&event[37..45], &0x2a_c390u64.to_le_bytes());
+    }
 
     #[test]
     fn the_spec_id_event_names_the_banks() {

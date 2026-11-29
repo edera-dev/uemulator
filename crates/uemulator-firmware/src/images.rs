@@ -181,6 +181,9 @@ fn load_checked(
         pe::PeError::Unsupported => UNSUPPORTED,
         _ => LOAD_ERROR,
     })?;
+    if !device_handle.is_null() {
+        crate::tpm::measure_gpt(|| crate::disks::gpt_measurement_event(device_handle));
+    }
     crate::tpm::measure_image(
         file,
         image.subsystem,

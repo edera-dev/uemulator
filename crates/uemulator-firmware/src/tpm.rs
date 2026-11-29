@@ -160,6 +160,7 @@ struct Tpm {
     log_handed_out: bool,
     boot_attempted: bool,
     exit_measured: bool,
+    gpt_measured: bool,
     /// The db entries already logged as `EV_EFI_VARIABLE_AUTHORITY`: each is measured once.
     authorities: Vec<Vec<u8>>,
 }
@@ -332,6 +333,7 @@ pub fn init(handoff: &Handoff) {
         log_handed_out: false,
         boot_attempted: false,
         exit_measured: false,
+        gpt_measured: false,
         authorities: Vec::new(),
     };
     let mut response = [0u8; COMMAND_BYTES];
@@ -449,6 +451,42 @@ pub fn measure_image(file: &[u8], subsystem: u16, link_address: u64, device_path
             device_path,
         );
         tpm.measure(pcr, event_type, &digests, &event, true);
+    });
+}
+
+/// The GPT of the disk the first image loaded from a GPT disk came from, into PCR 5, once per
+/// boot as EDK2's `DxeTpm2MeasureBootLib` does it (the boot disk's, in practice).
+/// `UEFI_GPT_DATA` from `gpt::measurement_event`; the digest is its hash.
+pub fn measure_gpt(event: impl FnOnce() -> Option<Vec<u8>>) {
+    with_tpm(|tpm| {
+        if tpm.gpt_measured {
+            return;
+        }
+        let Some(event) = event() else {
+            return;
+        };
+        tpm.gpt_measured = true;
+        tpm.measure_event(PCR_BOOT_MANAGER_DATA, EV_EFI_GPT_EVENT, &event);
+    });
+}
+
+/// The SMBIOS table into PCR 1 as EDK2's `SmbiosMeasurementDxe` measures it: the digest covers
+/// the structure table, the event names the SMBIOS 3 entry point. EDK2 blanks serial numbers,
+/// UUIDs and the like first so the PCR does not single out the machine; here they are constants
+/// (serial "0", a zero UUID) and the whole table is hashed.
+pub fn measure_smbios(structures: &[u8], entry_point: u64) {
+    /// EDK2's `SMBIOS_HANDOFF_TABLE_DESC`, with the NUL its `sizeof` counts.
+    const DESCRIPTION: &[u8] = b"SmbiosTable\0";
+    with_tpm(|tpm| {
+        let digests = tpm.digests_of(structures);
+        let event = handoff_tables2(DESCRIPTION, &[(guids::SMBIOS3_TABLE, entry_point)]);
+        tpm.measure(
+            PCR_PLATFORM_CONFIGURATION,
+            EV_EFI_HANDOFF_TABLES2,
+            &digests,
+            &event,
+            true,
+        );
     });
 }
 

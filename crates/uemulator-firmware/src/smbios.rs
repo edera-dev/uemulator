@@ -601,6 +601,10 @@ pub fn install(handoff: &crate::handoff::Handoff) {
     let table_address = storage[ENTRY_POINT_BYTES..].as_ptr() as u64;
     storage[..ENTRY_POINT_BYTES].copy_from_slice(&entry_point(table_address, table.len() as u32));
     tables::install_configuration(guids::SMBIOS3_TABLE, storage.as_mut_ptr().cast());
+    crate::tpm::measure_smbios(
+        &storage[ENTRY_POINT_BYTES..ENTRY_POINT_BYTES + table.len()],
+        storage.as_ptr() as u64,
+    );
 }
 
 #[cfg(test)]

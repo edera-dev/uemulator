@@ -33,10 +33,12 @@ The firmware starts the TPM (`TPM2_Startup(CLEAR)`; `TPM_RC_INITIALIZE` is accep
 |---|---|---|
 | 0 | `EV_S_CRTM_VERSION` "uemulator UEFI firmware 1" (UTF-16) | TPM start-up |
 | 7 | `EV_EFI_VARIABLE_DRIVER_CONFIG` SecureBoot, PK, KEK, db, dbx (empty ones too), then `EV_SEPARATOR` | start-up |
+| 1 | `EV_EFI_HANDOFF_TABLES2`: digest of the SMBIOS structure table (whole: its serial is "0" and its UUID zero, where EDK2 blanks them), `UEFI_HANDOFF_TABLE_POINTERS2` "SmbiosTable\0" with the SMBIOS 3 entry point, as EDK2's `SmbiosMeasurementDxe` | SMBIOS installed |
 | 1 | `EV_EFI_VARIABLE_BOOT2` BootOrder and each Boot#### it lists | first boot attempt |
 | 4 | `EV_EFI_ACTION` "Calling EFI Application from Boot Option" | each attempt; "Returning ..." after |
 | 0-6 | `EV_SEPARATOR` | first boot attempt |
 | 4 / 2 | `EV_EFI_BOOT_SERVICES_APPLICATION` / `_DRIVER` / `EV_EFI_RUNTIME_SERVICES_DRIVER`: Authenticode digest, `UEFI_IMAGE_LOAD_EVENT` with the file's buffer as location | every `LoadImage` |
+| 5 | `EV_EFI_GPT_EVENT`: `UEFI_GPT_DATA` (92-byte header, count, the entries in use) of the disk the image comes from, before its image event, as EDK2's `DxeTpm2MeasureBootLib` | first `LoadImage` from a GPT partition |
 | 7 | `EV_EFI_VARIABLE_AUTHORITY`: the db entry that allowed an image | once per entry |
 | 5 | `EV_EFI_ACTION` "Exit Boot Services Invocation" and "... Returned with Success" | `ExitBootServices`, once |
 | 8, 9 | `EV_IPL`: Xen's Multiboot2 ELF, dom0 kernel and initramfs (9), their command lines (8), as GRUB measures | the firmware's own Multiboot2 loader |
@@ -71,4 +73,4 @@ Cost: the firmware hashes what it measures in guest code. Debian's 12 MB kernel 
 - TPM: signing (`TPM2_Sign`, restricted signing keys, `Quote`, `Certify`), an EK certificate in NV for Windows' attestation, `ObjectChangeAuth`, `PolicySecret`/`PolicyOR`/`PolicyAuthorize`/`PolicyAuthorizeNV` (systemd-pcrlock and signed PCR policies), counter and extend NV indices, `CreateLoaded`, saving hash sequences, dictionary-attack lockout. BitLocker has not been tried.
 - A way back to setup mode (a CLI option that clears PK) and custom keys (sbctl).
 - The rest of the measurement cost (about 0.5 s): see what is left in `docs/plans/20-jit-perf.md`, round 4.
-- Private time-based authenticated variables, GPT measurement into PCR 5, `EV_EFI_HANDOFF_TABLES2`.
+- Private time-based authenticated variables.
