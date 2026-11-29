@@ -862,6 +862,8 @@ impl Cpu {
         let pages = ram_bytes >> PAGE_SHIFT;
         let cpu_count = dev_config.cpus.max(1) as u32;
         let profile = profile::CpuProfile::new(cpu_count, dev_config.smt);
+        #[cfg(not(freestanding))]
+        let acpi_tables = dev_config.acpi_tables;
         let devices = DevHandle::new(Devices::new(console, dev_config));
         let parts = MachineParts {
             ram,
@@ -872,7 +874,18 @@ impl Cpu {
             topology: profile.topology(0),
             with_decode_cache: true,
         };
-        Self::build(parts, boot, stop, log)
+        let cpu = Self::build(parts, boot, stop, log);
+        // `MachineConfig::boot_disk` needs a disk, so a freestanding build never gets here.
+        #[cfg(not(freestanding))]
+        let cpu = {
+            let mut cpu = cpu;
+            if boot.mode == crate::boot::BootMode::Bios {
+                cpu.bios_install(acpi_tables);
+                cpu.bios_boot();
+            }
+            cpu
+        };
+        cpu
     }
 
     /// A vCPU that is not the bootstrap processor: waiting for a start-up IPI. It shares the
@@ -1142,15 +1155,8 @@ impl Cpu {
                 cpu.seg[SEG_CS].base = (cpu.seg[SEG_CS].sel as u64) << 4;
             }
             crate::boot::BootMode::Protected32 => cpu.enter_boot_protected_mode(boot),
-            // `MachineConfig::boot_disk` needs a disk, so a freestanding build never gets here.
-            crate::boot::BootMode::Bios => {
-                cpu.reset_to_real_mode();
-                #[cfg(not(freestanding))]
-                {
-                    cpu.bios_install();
-                    cpu.bios_boot();
-                }
-            }
+            // `Cpu::new` installs the BIOS itself, because it alone still has the `DevConfig`.
+            crate::boot::BootMode::Bios => cpu.reset_to_real_mode(),
         }
         cpu
     }

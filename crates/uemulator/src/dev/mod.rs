@@ -229,6 +229,10 @@ pub(crate) struct DevConfig {
     pub tpm: Option<tpm::TpmConfig>,
     /// Adds the keyboard and tablet (`INPUT_FUNCTIONS` functions) after the GPU.
     pub input: Option<InputHandle>,
+    /// The ACPI tables are in RAM (`acpi::REGION_BASE`). No device reads it: the BIOS shim
+    /// (`cpu::bios`) does, to mark them in its E820 map, and it is here only because this is
+    /// what reaches `Cpu::new`.
+    pub acpi_tables: bool,
 }
 
 /// Most virtio functions one machine can hold (PCI slots 1..=31 but the reserved ones).

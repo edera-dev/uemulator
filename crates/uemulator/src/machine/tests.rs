@@ -2907,6 +2907,76 @@ mod boot_disk {
         ));
     }
 
+    /// Checks the 20-byte ACPI 1.0 checksum of whatever sits at 0xE0000 and its signature, then
+    /// writes 'R' (a valid RSDP) or 'N' to the UART and powers off:
+    /// mov ax,0xe000; mov ds,ax; xor si,si; mov cx,20; xor bl,bl; sum: lodsb; add bl,al;
+    /// loop sum; mov al,'N'; cmp dword [0],'RSD '; jne report; cmp dword [4],'PTR '; jne report;
+    /// test bl,bl; jnz report; mov al,'R'; report: mov dx,0x3f8; out dx,al; cli; hlt
+    const REPORT_RSDP: [u8; 53] = [
+        0xb8, 0x00, 0xe0, 0x8e, 0xd8, 0x31, 0xf6, 0xb9, 0x14, 0x00, 0x30, 0xdb, 0xac, 0x00, 0xc3,
+        0xe2, 0xfb, 0xb0, 0x4e, 0x66, 0x81, 0x3e, 0x00, 0x00, 0x52, 0x53, 0x44, 0x20, 0x75, 0x11,
+        0x66, 0x81, 0x3e, 0x04, 0x00, 0x50, 0x54, 0x52, 0x20, 0x75, 0x06, 0x84, 0xdb, 0x75, 0x02,
+        0xb0, 0x52, 0xba, 0xf8, 0x03, 0xee, 0xfa, 0xf4,
+    ];
+    const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
+    const RSDP_V1_BYTES: usize = 20;
+    const RSDP_V2_BYTES: usize = 36;
+    const RSDP_RSDT_AT: usize = 16;
+    const RSDP_XSDT_AT: usize = 24;
+    const LEGACY_SCAN: core::ops::Range<u64> = 0xe_0000..0x10_0000;
+    const LEGACY_SCAN_STEP: usize = 16;
+
+    fn unstarted_machine(acpi: bool) -> EmulatedMachine {
+        EmulatedMachine::new(
+            MachineConfig::new()
+                .boot_disk(true)
+                .acpi(acpi)
+                .disk(disk_with_boot_sector(&[0xf4]))
+                .memory_mib(MIN_MEMORY_MIB),
+        )
+        .expect("valid configuration")
+    }
+
+    /// Scans for an RSDP the way a legacy OS does (16-byte steps through 0xE0000..0xFFFFF;
+    /// the EBDA is empty) and returns its address and bytes once both checksums hold.
+    fn find_rsdp(machine: &EmulatedMachine) -> Option<(u64, Vec<u8>)> {
+        let ram = &machine.vcpu.as_ref().unwrap().ram;
+        LEGACY_SCAN.step_by(LEGACY_SCAN_STEP).find_map(|address| {
+            let start = address as usize;
+            let bytes = ram.get(start..start + RSDP_V2_BYTES)?;
+            let sums_to_zero =
+                |part: &[u8]| part.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)) == 0;
+            (bytes.starts_with(RSDP_SIGNATURE)
+                && sums_to_zero(&bytes[..RSDP_V1_BYTES])
+                && sums_to_zero(bytes))
+            .then(|| (address, bytes.to_vec()))
+        })
+    }
+
+    #[test]
+    fn a_bios_boot_publishes_acpi_tables_where_a_legacy_scan_finds_them() {
+        let machine = unstarted_machine(true);
+        let (address, rsdp) = find_rsdp(&machine).expect("an RSDP with valid checksums");
+        assert_eq!(address, crate::acpi::REGION_BASE);
+        let region = crate::acpi::REGION_BASE..crate::acpi::REGION_BASE + crate::acpi::REGION_BYTES;
+        let rsdt = u32::from_le_bytes(rsdp[RSDP_RSDT_AT..RSDP_RSDT_AT + 4].try_into().unwrap());
+        let xsdt = u64::from_le_bytes(rsdp[RSDP_XSDT_AT..RSDP_XSDT_AT + 8].try_into().unwrap());
+        assert!(region.contains(&(rsdt as u64)), "RSDT at {rsdt:#x}");
+        assert!(region.contains(&xsdt), "XSDT at {xsdt:#x}");
+    }
+
+    #[test]
+    fn a_bios_boot_without_acpi_publishes_no_tables() {
+        assert_eq!(find_rsdp(&unstarted_machine(false)), None);
+    }
+
+    #[test]
+    fn the_rsdp_survives_the_bios_setting_itself_up() {
+        let (exit, output) = boot(disk_with_boot_sector(&REPORT_RSDP));
+        assert_eq!(exit, ExitReason::Shutdown);
+        assert_eq!(output, b"R");
+    }
+
     #[test]
     fn a_guest_reset_ends_a_bios_boot_instead_of_restarting_it() {
         // mov al,0xfe; out 0x64,al; hlt

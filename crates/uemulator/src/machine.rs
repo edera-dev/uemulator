@@ -1146,6 +1146,7 @@ fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConf
         }),
         cpus: main.cpus,
         smt: main.smt,
+        acpi_tables: main.acpi_tables,
         // Verification always runs on a seeded stream, so cloning gives the twin the same bytes.
         rng: main.rng.clone(),
         // Seeded under verify, like the rng: the twin's TPM answers GetRandom with the same bytes.
@@ -1282,6 +1283,8 @@ impl Vcpu {
                 tpm: image.tpm.clone(),
                 display,
                 input: image.input.clone(),
+                // Only a kernel boot restarts; a BIOS disk boot ends at a reset.
+                acpi_tables: false,
             };
         }
     }
@@ -1919,7 +1922,7 @@ impl EmulatedMachine {
             (image.clone(), params)
         });
         let boot = match &cfg.firmware {
-            _ if cfg.boot_disk => boot::load_bios(),
+            _ if cfg.boot_disk => boot::load_bios(&mut ram, acpi.as_ref())?,
             _ if uefi.is_some() => {
                 let (image, params) = uefi.as_ref().unwrap();
                 boot::load_uefi_firmware(
@@ -1984,6 +1987,7 @@ impl EmulatedMachine {
                 ram.len() as u64,
             ),
             input: input.clone(),
+            acpi_tables: cfg.boot_disk && acpi.is_some(),
         };
         // A copy, not a clone: a clone of a `GuestRam` shares the memory.
         let boot_ram = if cfg.verify {
