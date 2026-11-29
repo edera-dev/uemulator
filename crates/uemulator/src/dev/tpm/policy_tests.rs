@@ -163,6 +163,27 @@ fn policy_secret_with_the_endorsement_hierarchy_gives_the_ek_policy() {
 }
 
 #[test]
+fn a_public_only_object_has_no_authorization_value_for_policy_secret() {
+    let mut client = Client::new(store());
+    let mut random = counting_random();
+    let signer = RsaPrivateKey::generate(2048, 0, &mut random).unwrap();
+    let public = rsa_signing_public(&signer.public.modulus);
+    let (key, _) = load_external(&mut client, &public, RH_OWNER).unwrap();
+    let trial = client.start_session(RH_NULL, SE_TRIAL, SESSION_CONTINUE);
+    // The public area is readable by anyone, so an empty password must not stand in for the
+    // real key's authorization value.
+    let refused = policy_secret(
+        &mut client,
+        key,
+        b"",
+        trial.handle,
+        &policy_secret_parameters(&[], &[], 0),
+    );
+    assert_eq!(refused.err(), Some(session_error(RC_AUTH_UNAVAILABLE, 1)));
+    assert_eq!(client.policy_digest(trial.handle), vec![0; DIGEST_BYTES]);
+}
+
+#[test]
 fn policy_secret_binds_the_command_parameters_and_expires() {
     let mut client = Client::new(store());
     let item = sealed_item(&mut client, &hex(EK_POLICY), &[]);
