@@ -1102,6 +1102,32 @@ fn flag_pushes_and_leavew_match_the_interpreter() {
     run_cases(&flag_pushes(), false);
 }
 
+/// pushf with the system flags it pushes as they are (NT, IOPL, AC, ID) and with RF, which it
+/// clears in the image; RF is still set when pushf is the first instruction to run.
+#[test]
+fn pushf_with_system_flags_matches_the_interpreter() {
+    const NESTED_TASK: u64 = 1 << 14;
+    const IOPL_3: u64 = 3 << 12;
+    const RESUME: u64 = 1 << 16;
+    const ALIGNMENT_CHECK: u64 = 1 << 18;
+    const ID: u64 = 1 << 21;
+    let system = NESTED_TASK | IOPL_3 | ALIGNMENT_CHECK | ID;
+    let cases = [
+        (
+            warmed(&cat(&[CMP_RAX_RBX, PUSHF, POP_RAX, &[0xf4]])),
+            system,
+        ),
+        (cat(&[PUSHF, POP_RAX, &[0xf4]]), system | RESUME),
+    ];
+    for (code, flags) in cases {
+        let result = run_checked(&code, |harness| {
+            setup(harness, 1);
+            harness.cpu.eflags |= flags;
+        });
+        assert_eq!(result.interpreter_stop, Stop::Halted);
+    }
+}
+
 /// A leavew whose load faults (rbp unmapped) changes neither rsp nor rbp.
 #[test]
 fn a_faulting_leavew_matches_the_interpreter() {

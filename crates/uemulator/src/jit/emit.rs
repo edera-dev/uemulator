@@ -3064,8 +3064,8 @@ impl<'a> Gen<'a> {
 
     /// Emits instruction `index` inline and returns true, or emits nothing and returns false if
     /// it has no inline lowering (or an unsupported form), in which case the caller uses
-    /// `helper`. Only 32- and 64-bit operand sizes are lowered; 8- and 16-bit forms need
-    /// partial-register merging and go to the interpreter.
+    /// `helper`. 8- and 16-bit forms need partial-register merging (`write_reg`) and are lowered
+    /// only where an arm says so; the rest go to the interpreter.
     fn try_inline(&mut self, index: usize, rip: u64, next_rip: u64) -> bool {
         let insn: Insn = self.insns[index];
         self.skip_flag_record = !self.flag_record_needed[index];
