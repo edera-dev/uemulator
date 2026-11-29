@@ -2,7 +2,7 @@
 // module and the same host imports as www/worker.js, with the console on stdout. For measuring
 // and for checking the WebAssembly JIT against a real guest without a browser.
 //
-//   node hack/wasm/boot.mjs [--kernel K] [--initrd I] [--disk D]... [--cdrom ISO]... [--cmdline S] [--memory MiB]
+//   node hack/wasm/boot.mjs [--kernel K] [--initrd I] [--disk D [--overlay O]]... [--cdrom ISO]... [--cmdline S] [--memory MiB]
 //                           [--firmware none|uefi|bios] [--cpus N] [--iommu] [--tpm] [--secure-boot] [--no-acpi] [--serial]
 //                           [--nvram FILE] [--suspend-to FILE] [--resume-from FILE]
 //                           [--hypervisor XEN [--hypervisor-cmdline S]]
@@ -10,10 +10,12 @@
 //                           [--seconds N] [--mark TEXT]... [--keys TEXT [--keys-after TEXT]]
 //
 // --disk is a raw or udisk image (a file, or an http(s) URL served with range requests) attached
-// the way the page attaches one: read on demand, writes kept in memory. --cdrom attaches an image
-// read-only, as the page attaches an ISO. Both repeat; the drives are vda, vdb, ... with every
-// --disk before every --cdrom. --cmdline is
-// appended to the library's default command line, as on the page. --firmware uefi reads
+// the way the page attaches one: read on demand, writes kept in memory. --cdrom attaches an
+// image read-only, as the page attaches an ISO. Both repeat; the drives are vda, vdb, ... with
+// every --disk before every --cdrom. --overlay keeps the writes of the --disk in the same place
+// in FILE instead, a udisk overlay over it made on first use, the way the page keeps them in
+// OPFS (`uw_add_persistent_disk`, www/overlays.js): a second run with the same --overlay sees
+// them. --cmdline is appended to the library's default command line, as on the page. --firmware uefi reads
 // target/web/uemulator-firmware.bin (hack/web.sh builds it) and boots the kernel through it, or the
 // disk when there is no kernel. --debug turns on the library's debug mode: on exit the state dump,
 // with the JIT's counters and the instructions that went through the interpreter, goes to stderr
@@ -45,8 +47,8 @@
 // timing the stages of a boot. --keys types TEXT on the console (JSON string escapes: "\r" is Enter)
 // once --keys-after's text has shown up, or at once: a boot loader menu that waits for a key.
 import {
-  closeSync, existsSync, fstatSync, fsyncSync, openSync, readFileSync, readSync, renameSync, unlinkSync,
-  writeSync,
+  closeSync, existsSync, fstatSync, fsyncSync, openSync, readFileSync, readSync, realpathSync, renameSync,
+  unlinkSync, writeSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { Worker } from "node:worker_threads";
@@ -63,6 +65,7 @@ const { values } = parseArgs({
     initrd: { type: "string" },
     disk: { type: "string", multiple: true, default: [] },
     cdrom: { type: "string", multiple: true, default: [] },
+    overlay: { type: "string", multiple: true, default: [] },
     cmdline: { type: "string", default: "earlycon=uart8250,io,0x3f8" },
     memory: { type: "string", default: "256" },
     cpus: { type: "string", default: "1" },
@@ -224,9 +227,25 @@ const host = {
   },
   host_now_ms: () => performance.now(),
   host_log: (ptr, len) => console.error("log:", decoder.decode(bytes(ptr, len))),
-  // Never write-through here (boot.mjs attaches disks read-only or with an in-memory overlay).
-  host_disk_write: () => 1,
-  host_disk_flush: () => 1,
+  // Only an --overlay's source takes writes (www/worker.js's OPFS handle does the same).
+  host_disk_write(source, offset, ptr, len) {
+    try {
+      diskSources[source].write(offset, bytes(ptr, len));
+      return 0;
+    } catch (error) {
+      console.error("disk:", error.message);
+      return 1;
+    }
+  },
+  host_disk_flush(source) {
+    try {
+      diskSources[source].flush();
+      return 0;
+    } catch (error) {
+      console.error("disk:", error.message);
+      return 1;
+    }
+  },
   // Durable before they return, as the store requires (the app's loopback server does the same).
   host_nvram_write(offset, ptr, len) {
     const fd = openSync(values.nvram, existsSync(values.nvram) ? "r+" : "w+");
@@ -297,6 +316,21 @@ function openDiskSource(name) {
     close: () => closeSync(fd),
   };
 }
+// An --overlay: read, written and fsynced in place, created empty when missing.
+function openOverlaySource(name) {
+  const fd = openSync(name, existsSync(name) ? "r+" : "w+");
+  return {
+    length: fstatSync(fd).size,
+    read(offset, len) {
+      const out = Buffer.alloc(len);
+      return out.subarray(0, readSync(fd, out, 0, len, offset));
+    },
+    write(offset, data) {
+      if (writeSync(fd, data, 0, data.length, offset) !== data.length) throw new Error(`${name}: short write`);
+    },
+    flush: () => fsyncSync(fd),
+  };
+}
 const diskSources = [];
 let diskReads = 0;
 let diskBytes = 0;
@@ -318,9 +352,22 @@ function upload(data) {
 const kernel = values.kernel ? readFileSync(values.kernel) : new Uint8Array(0);
 const initrd = values.initrd ? readFileSync(values.initrd) : new Uint8Array(0);
 const cmdline = new TextEncoder().encode(values.cmdline);
-for (const [name, readOnly] of [...values.disk.map((d) => [d, 0]), ...values.cdrom.map((d) => [d, 1])]) {
+if (values.overlay.length > values.disk.length) throw new Error("--overlay needs a --disk for each");
+for (const [name, readOnly, overlay] of [
+  ...values.disk.map((d, i) => [d, 0, values.overlay[i]]), ...values.cdrom.map((d) => [d, 1]),
+]) {
   const index = diskSources.push(openDiskSource(name)) - 1;
-  if (wasm.uw_add_disk(index, diskSources[index].length, readOnly)) {
+  let failed;
+  if (overlay) {
+    const overlayIndex = diskSources.push(openOverlaySource(overlay)) - 1;
+    const locator = new TextEncoder().encode(/^https?:\/\//.test(name) ? name : realpathSync(name));
+    failed = wasm.uw_add_persistent_disk(
+      index, diskSources[index].length, overlayIndex, diskSources[overlayIndex].length, upload(locator), locator.length,
+    );
+  } else {
+    failed = wasm.uw_add_disk(index, diskSources[index].length, readOnly);
+  }
+  if (failed) {
     console.error(`${name}:`, decoder.decode(bytes(wasm.uw_error_ptr(), wasm.uw_error_len())));
     process.exit(2);
   }

@@ -22,7 +22,7 @@ cp -L "$firmware" "$out/uemulator-firmware.bin"
 cp -L "$demo/vmlinuz-virt" "$demo/initramfs.gz" "$demo/xen.gz" "$demo/demo.json" "$out/demo/"
 rm -rf "$out/web"
 mkdir -p "$out/web"
-# The worker's imports: protocol.js, gpu.js, jit_host.js, segment.js, wisp.js (main.js and the
-# page's own scripts come along and are never loaded).
+# The worker's imports: protocol.js, gpu.js, jit_host.js, overlays.js, segment.js, wisp.js
+# (main.js and the page's own scripts come along and are never loaded).
 cp -L "$web"/*.js "$web/uemulator_web.wasm" "$out/web/"
 cp apple/WebEngine/engine.html apple/WebEngine/engine.js "$out/web/"

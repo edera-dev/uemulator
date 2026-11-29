@@ -386,9 +386,13 @@ const DISK_WRITE_THROUGH: i32 = 2;
 pub extern "C" fn uw_add_disk(source: i32, length: f64, mode: i32) -> i32 {
     let disk = match mode {
         DISK_WRITE_THROUGH => host_disk(source, length as u64),
-        DISK_READ_ONLY | DISK_OVERLAY => {
-            streamed_disk(source, length as u64, mode == DISK_READ_ONLY)
-        }
+        DISK_READ_ONLY => streamed_disk(source, length as u64).map(Disk::from_backend),
+        DISK_OVERLAY => streamed_disk(source, length as u64).and_then(|base| {
+            let options = overlay_options(&*base);
+            Udisk::create(Vec::<u8>::new(), &options, Some(base))
+                .map(Disk::from_backend)
+                .map_err(|e| e.to_string())
+        }),
         _ => Err(format!("unknown disk mode {mode}")),
     };
     match disk {
@@ -403,7 +407,8 @@ pub extern "C" fn uw_add_disk(source: i32, length: f64, mode: i32) -> i32 {
     }
 }
 
-/// A disk the host reads and writes for the guest, byte for byte: the host's file is the disk.
+/// Storage the host reads and writes for the guest, byte for byte: a `DISK_WRITE_THROUGH`
+/// source's file is the disk, a persistent overlay's (`uw_add_persistent_disk`) the overlay.
 struct HostImage {
     source: i32,
     length: u64,
@@ -456,7 +461,9 @@ fn host_disk(source: i32, length: u64) -> Result<Disk, String> {
     }
 }
 
-fn streamed_disk(source: i32, length: u64, read_only: bool) -> Result<Disk, String> {
+/// The page's image as the guest's disk would see it without an overlay: read on demand, and
+/// read-only (`RemoteImage` is, and so is anything over it).
+fn streamed_disk(source: i32, length: u64) -> Result<Box<dyn BlockBackend>, String> {
     if length == 0 {
         return Err("the disk image is empty".into());
     }
@@ -466,27 +473,68 @@ fn streamed_disk(source: i32, length: u64, read_only: bool) -> Result<Disk, Stri
             _ => Err(disk_io::Error::other("reading the disk image failed")),
         }
     });
-    let base: Box<dyn BlockBackend> = match Udisk::probe(&mut remote).map_err(|e| e.to_string())? {
-        Some(info) if info.backing.is_some() => {
-            return Err(
-                "the disk image is an overlay; the page cannot follow it to its base. \
-                        Flatten it first with `uemulator disk convert`"
-                    .into(),
-            );
-        }
-        Some(_) => Box::new(Udisk::open(remote, None).map_err(|e| e.to_string())?),
-        None => Box::new(RawImage::new(remote)),
-    };
-    // `RemoteImage` is read-only, and so is anything over it.
-    if read_only {
-        return Ok(Disk::from_backend(base));
+    match Udisk::probe(&mut remote).map_err(|e| e.to_string())? {
+        Some(info) if info.backing.is_some() => Err(
+            "the disk image is an overlay; the page cannot follow it to its base. \
+                    Flatten it first with `uemulator disk convert`"
+                .into(),
+        ),
+        Some(_) => Ok(Box::new(
+            Udisk::open(remote, None).map_err(|e| e.to_string())?,
+        )),
+        None => Ok(Box::new(RawImage::new(remote))),
     }
+}
+
+/// How an overlay over `base` is laid out: a fresh random id, and the base's size rounded up to
+/// whole sectors (a udisk's size is; the tail past the base reads as zeros).
+fn overlay_options(base: &dyn BlockBackend) -> UdiskOptions {
     let mut id = [0u8; 16];
     unsafe { host_random(id.as_mut_ptr(), id.len()) };
-    let size = base.len().div_ceil(SECTOR_BYTES) * SECTOR_BYTES;
-    let overlay = Udisk::create(Vec::<u8>::new(), &UdiskOptions::new(size, id), Some(base))
-        .map_err(|e| e.to_string())?;
-    Ok(Disk::from_backend(overlay))
+    UdiskOptions::new(base.len().div_ceil(SECTOR_BYTES) * SECTOR_BYTES, id)
+}
+
+/// A disk for the next `uw_create`, like `uw_add_disk`'s `DISK_OVERLAY`, whose overlay is kept
+/// by the host instead of in memory: disk source `overlay` (`overlay_length` bytes, 0 for a new
+/// one), which `host_disk_read`, `host_disk_write` and `host_disk_flush` serve like a
+/// `DISK_WRITE_THROUGH` source. The page keeps it in the browser's private file system so the
+/// guest's writes survive a reload (`docs/plans/13-web.md`). `locator` (UTF-8) names the base
+/// (its URL); an overlay made over another base is refused rather than reused or replaced, and
+/// the page offers to discard it. Returns 0, or 1 with the message in `uw_error_*`.
+///
+/// # Safety
+/// `locator` must come from `uw_alloc(locator_len)`; it is freed here.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uw_add_persistent_disk(
+    source: i32,
+    length: f64,
+    overlay: i32,
+    overlay_length: f64,
+    locator: *mut u8,
+    locator_len: usize,
+) -> i32 {
+    let locator = unsafe { take_buffer(locator, locator_len) };
+    let disk = String::from_utf8(locator)
+        .map_err(|_| "the disk's locator is not UTF-8".to_string())
+        .and_then(|locator| {
+            let base = streamed_disk(source, length as u64)?;
+            let options = overlay_options(&*base).backing_locator(locator);
+            let storage = HostImage {
+                source: overlay,
+                length: overlay_length as u64,
+            };
+            Udisk::open_or_create_overlay(storage, &options, base).map_err(|e| e.to_string())
+        });
+    match disk {
+        Ok(disk) => {
+            PENDING_DISKS.with(|disks| disks.borrow_mut().push(Disk::from_backend(disk)));
+            0
+        }
+        Err(message) => {
+            set_error(message);
+            1
+        }
+    }
 }
 
 /// Chooses the firmware for the next `uw_create`: a `FIRMWARE_*` kind and, for `FIRMWARE_UEFI`

@@ -494,6 +494,36 @@ impl Udisk {
         Self::open(storage, backing)
     }
 
+    /// The overlay over `base` that `storage` keeps across runs: made there (as `create` would)
+    /// when `storage` is empty, else opened. The web page keeps one per disk in the browser's
+    /// storage and names the base by its URL, so on open the recorded locator must equal
+    /// `options`' as well: `open` alone accepts any raw base of the right size, and a different
+    /// image of that size would show through the overlay's unwritten parts unnoticed. Nothing is
+    /// deleted on a mismatch; the caller decides whether to throw the overlay away.
+    pub fn open_or_create_overlay(
+        mut storage: impl ImageStorage + 'static,
+        options: &UdiskOptions,
+        base: Box<dyn BlockBackend>,
+    ) -> io::Result<Udisk> {
+        if storage.is_empty() {
+            return Self::create(storage, options, Some(base));
+        }
+        let recorded = match Self::probe(&mut storage)? {
+            Some(UdiskInfo {
+                backing: Some(backing),
+                ..
+            }) => backing.locator,
+            _ => return Err(corrupt("the saved overlay is not a udisk overlay")),
+        };
+        if recorded != options.backing_locator {
+            return Err(corrupt(format!(
+                "the saved overlay was made over {recorded:?}, not {:?}",
+                options.backing_locator
+            )));
+        }
+        Self::open(storage, Some(base))
+    }
+
     pub fn info(&self) -> &UdiskInfo {
         &self.info
     }

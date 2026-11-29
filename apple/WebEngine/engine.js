@@ -196,7 +196,9 @@ async function boot(settings) {
     } else if (data.type === "exit") {
       workerExited = true;
       sendText({ type: "exit", code: data.code, message: data.message });
-    } else if (data.type === "log") {
+    } else if (data.type === "log" || data.type === "notice") {
+      // A notice comes from a disk whose saved changes (the web page's OPFS overlay, `overlay`
+      // below) could not be opened; the app never asks for one, so this is only a safety net.
       sendText({ type: "log", text: data.text });
     } else if (data.type === "wisp") {
       wisp?.send(data.messages);
@@ -229,6 +231,8 @@ async function boot(settings) {
     // worker.js reads them with synchronous range requests, which the app's loopback server
     // answers; a writable disk writes through to the app's file with synchronous POSTs to the
     // same URL. Requests wait for a server iOS took away to come back (worker.js `sendSync`).
+    // No `overlay` (the web page's changes kept in OPFS, www/overlays.js): the app's machines
+    // keep theirs in their own files.
     disks: (settings.disks ?? []).map((disk) => ({
       url: new URL(disk.url, location.href).href, readOnly: disk.readOnly, writeThrough: !disk.readOnly,
       retryUnreachable: true,
