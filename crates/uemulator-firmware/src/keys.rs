@@ -1,5 +1,7 @@
 //! Turns the serial port's byte stream (a terminal's keystrokes) into UEFI key events.
 
+use alloc::vec::Vec;
+
 use crate::uefi::InputKey;
 
 pub const SCAN_NONE: u16 = 0;
@@ -134,9 +136,149 @@ fn decode_utf8(first: u8, next: &mut impl FnMut() -> Option<u8>) -> Option<Input
     })
 }
 
+/// `EFI_KEY_STATE`. The consoles report neither shift nor toggle state, so both are zero.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct KeyState {
+    pub shift_state: u32,
+    pub toggle_state: u8,
+}
+
+/// `EFI_KEY_DATA`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct KeyData {
+    pub key: InputKey,
+    pub state: KeyState,
+}
+
+impl KeyData {
+    /// Whether a keystroke is the one a notification was registered for, as EDK2's consoles
+    /// decide it: scan code and character must agree; a registered shift or toggle state of zero
+    /// matches any, anything else must be exactly the keystroke's.
+    pub fn notifies_for(&self, pressed: &KeyData) -> bool {
+        self.key == pressed.key
+            && (self.state.shift_state == 0 || self.state.shift_state == pressed.state.shift_state)
+            && (self.state.toggle_state == 0
+                || self.state.toggle_state == pressed.state.toggle_state)
+    }
+}
+
+struct Registration {
+    token: usize,
+    key: KeyData,
+    function: usize,
+}
+
+/// `RegisterKeyNotify`'s registrations. Functions are kept as addresses so that registering the
+/// same key and function twice can be recognised (the spec returns the first handle then);
+/// tokens are the handles, never zero and never reused.
+#[derive(Default)]
+pub struct KeyNotifications {
+    registrations: Vec<Registration>,
+    last_token: usize,
+}
+
+impl KeyNotifications {
+    pub const fn new() -> Self {
+        KeyNotifications {
+            registrations: Vec::new(),
+            last_token: 0,
+        }
+    }
+
+    pub fn register(&mut self, key: KeyData, function: usize) -> usize {
+        if let Some(existing) = self
+            .registrations
+            .iter()
+            .find(|entry| entry.key == key && entry.function == function)
+        {
+            return existing.token;
+        }
+        self.last_token += 1;
+        self.registrations.push(Registration {
+            token: self.last_token,
+            key,
+            function,
+        });
+        self.last_token
+    }
+
+    /// False for a token that is not registered.
+    pub fn unregister(&mut self, token: usize) -> bool {
+        let before = self.registrations.len();
+        self.registrations.retain(|entry| entry.token != token);
+        self.registrations.len() != before
+    }
+
+    /// The functions to call for `pressed`, copied out so that they can register and unregister
+    /// while they run.
+    pub fn matching(&self, pressed: &KeyData) -> Vec<usize> {
+        self.registrations
+            .iter()
+            .filter(|entry| entry.key.notifies_for(pressed))
+            .map(|entry| entry.function)
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn character(unicode_char: u16) -> KeyData {
+        KeyData {
+            key: InputKey {
+                scan_code: SCAN_NONE,
+                unicode_char,
+            },
+            state: KeyState::default(),
+        }
+    }
+
+    #[test]
+    fn key_notifications_fire_for_the_registered_key_only() {
+        let mut notifications = KeyNotifications::new();
+        let first = notifications.register(character(b'a' as u16), 0x1000);
+        let second = notifications.register(character(b'b' as u16), 0x2000);
+        let third = notifications.register(character(b'a' as u16), 0x3000);
+        assert!(first != 0 && first != second && second != third && first != third);
+        assert_eq!(
+            notifications.matching(&character(b'a' as u16)),
+            [0x1000, 0x3000]
+        );
+        assert_eq!(notifications.matching(&character(b'c' as u16)), []);
+        assert!(notifications.unregister(first));
+        assert!(!notifications.unregister(first), "already gone");
+        assert_eq!(notifications.matching(&character(b'a' as u16)), [0x3000]);
+    }
+
+    #[test]
+    fn registering_the_same_key_and_function_again_returns_the_first_handle() {
+        let mut notifications = KeyNotifications::new();
+        let first = notifications.register(character(b'q' as u16), 0x1000);
+        assert_eq!(
+            notifications.register(character(b'q' as u16), 0x1000),
+            first
+        );
+        assert_eq!(notifications.matching(&character(b'q' as u16)), [0x1000]);
+    }
+
+    #[test]
+    fn a_registered_shift_state_must_match_and_zero_matches_any() {
+        const SHIFT_STATE_VALID: u32 = 0x8000_0000;
+        const LEFT_CONTROL_PRESSED: u32 = 0x0000_0008;
+        let pressed = character(b'x' as u16);
+        let any = character(b'x' as u16);
+        let mut control = character(b'x' as u16);
+        control.state.shift_state = SHIFT_STATE_VALID | LEFT_CONTROL_PRESSED;
+        assert!(any.notifies_for(&pressed));
+        assert!(!control.notifies_for(&pressed));
+        assert!(control.notifies_for(&control));
+        let mut escape = pressed;
+        escape.key.scan_code = SCAN_ESCAPE;
+        assert!(!any.notifies_for(&escape), "scan codes differ");
+    }
 
     fn keys(bytes: &[u8]) -> alloc::vec::Vec<(u16, u16)> {
         let position = core::cell::Cell::new(0);

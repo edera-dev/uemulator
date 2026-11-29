@@ -645,7 +645,7 @@ pub struct SimpleTextInput {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct InputKey {
     pub scan_code: u16,
     pub unicode_char: u16,
