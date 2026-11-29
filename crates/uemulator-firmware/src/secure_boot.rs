@@ -218,7 +218,8 @@ pub fn append(existing: &[u8], new: &[u8]) -> Option<Vec<u8>> {
     Some(lists_of(&merged))
 }
 
-/// The variables the firmware enrolls when Secure Boot is turned on and there is no PK.
+/// The built-in keys the firmware enrolls the first time Secure Boot is on, each unless the host
+/// staged another (`Variables::start_secure_boot`).
 pub struct Defaults {
     pub pk: Vec<u8>,
     pub kek: Vec<u8>,

@@ -116,7 +116,7 @@ pub struct Handoff {
     pub payload: Option<Payload>,
     /// Present when the machine has a display.
     pub framebuffer: Option<Framebuffer>,
-    /// Enforce Secure Boot (enrolling the default keys when there is no PK).
+    /// Enforce Secure Boot (enrolling the default keys the first time, `start_secure_boot`).
     pub secure_boot: bool,
     /// The TPM's CRB registers, when the machine has a TPM.
     pub tpm_base: Option<u64>,
