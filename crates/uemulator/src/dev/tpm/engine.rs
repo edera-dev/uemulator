@@ -81,7 +81,7 @@ const fn flushing(command: CommandSpec) -> CommandSpec {
 }
 
 /// Sorted by code: `TPM_CAP_COMMANDS` lists them in this order.
-const COMMANDS: [CommandSpec; 44] = [
+const COMMANDS: [CommandSpec; 51] = [
     spec(CC_EVICT_CONTROL, 2, 1, 0),
     spec(CC_NV_UNDEFINE_SPACE, 2, 1, 0),
     spec(CC_CLEAR, 1, 1, 0),
@@ -99,6 +99,7 @@ const COMMANDS: [CommandSpec; 44] = [
     spec(CC_SHUTDOWN, 0, 0, 0),
     decrypting(spec(CC_STIR_RANDOM, 0, 0, 0)),
     encrypting(spec(CC_NV_READ, 2, 1, 0)),
+    encrypting(decrypting(spec(CC_POLICY_SECRET, 2, 1, 0))),
     encrypting(decrypting(spec(CC_CREATE, 1, 1, 0))),
     encrypting(decrypting(spec(CC_ECDH_ZGEN, 1, 1, 0))),
     encrypting(decrypting(spec(CC_LOAD, 1, 1, 1))),
@@ -108,10 +109,15 @@ const COMMANDS: [CommandSpec; 44] = [
     spec(CC_CONTEXT_SAVE, 1, 0, 0),
     encrypting(spec(CC_ECDH_KEYGEN, 1, 0, 0)),
     spec(CC_FLUSH_CONTEXT, 0, 0, 0),
+    encrypting(decrypting(spec(CC_LOAD_EXTERNAL, 0, 0, 1))),
     encrypting(spec(CC_NV_READ_PUBLIC, 1, 0, 0)),
+    decrypting(spec(CC_POLICY_AUTHORIZE, 1, 0, 0)),
     spec(CC_POLICY_AUTH_VALUE, 1, 0, 0),
+    spec(CC_POLICY_COMMAND_CODE, 1, 0, 0),
+    spec(CC_POLICY_OR, 1, 0, 0),
     encrypting(spec(CC_READ_PUBLIC, 1, 0, 0)),
     encrypting(decrypting(spec(CC_START_AUTH_SESSION, 2, 0, 1))),
+    decrypting(spec(CC_VERIFY_SIGNATURE, 1, 0, 0)),
     spec(CC_GET_CAPABILITY, 0, 0, 0),
     encrypting(spec(CC_GET_RANDOM, 0, 0, 0)),
     encrypting(spec(CC_GET_TEST_RESULT, 0, 0, 0)),
@@ -126,6 +132,7 @@ const COMMANDS: [CommandSpec; 44] = [
     encrypting(spec(CC_POLICY_GET_DIGEST, 1, 0, 0)),
     spec(CC_TEST_PARMS, 0, 0, 0),
     spec(CC_POLICY_PASSWORD, 1, 0, 0),
+    spec(CC_POLICY_AUTHORIZE_NV, 3, 1, 0),
 ];
 
 const TPMA_CC_COMMAND_INDEX_MASK: u32 = 0xffff;
@@ -283,6 +290,8 @@ pub(crate) struct Tpm {
     pub(super) random: Random,
     /// Virtual time at `_TPM_Init`, for `TPM2_ReadClock`.
     init_ns: u64,
+    /// Virtual time of the command being run; `now_ms` is TPM time from it.
+    now_ns: u64,
     #[snapshot(skip)]
     pub(super) store: SharedKeyValueStore,
     pub(super) state: PersistentState,
@@ -374,6 +383,7 @@ impl Tpm {
             next_session: 0,
             random,
             init_ns: now_ns,
+            now_ns,
             store,
             state: PersistentState {
                 platform: empty.clone(),
@@ -395,11 +405,11 @@ impl Tpm {
     /// Runs one command and returns the whole response. Never fails: every problem with the
     /// command is a response code.
     pub fn execute(&mut self, command: &[u8], now_ns: u64) -> Vec<u8> {
-        self.dispatch(command, now_ns)
-            .unwrap_or_else(error_response)
+        self.now_ns = now_ns;
+        self.dispatch(command).unwrap_or_else(error_response)
     }
 
-    fn dispatch(&mut self, bytes: &[u8], now_ns: u64) -> Result<Vec<u8>, u32> {
+    fn dispatch(&mut self, bytes: &[u8]) -> Result<Vec<u8>, u32> {
         let mut reader = Reader::new(bytes);
         let (tag, size, code) =
             (|| Ok::<_, Truncated>((reader.u16()?, reader.u32()?, reader.u32()?)))()
@@ -441,7 +451,6 @@ impl Tpm {
                 handles: handles.clone(),
                 parameters: Reader::new(&parameters),
             },
-            now_ns,
         )?;
         Ok(self.respond(tag, command, &handles, authorization, response))
     }
@@ -490,6 +499,11 @@ impl Tpm {
         Ok(sessions)
     }
 
+    /// TPM time: milliseconds since `_TPM_Init`.
+    pub(super) fn now_ms(&self) -> u64 {
+        self.now_ns.saturating_sub(self.init_ns) / NS_PER_MS
+    }
+
     pub(super) fn object(&self, handle: u32) -> Option<&Object> {
         self.objects.iter().find(|object| object.handle == handle)
     }
@@ -535,7 +549,7 @@ impl Tpm {
         }
     }
 
-    fn run(&mut self, code: u32, mut command: Command, now_ns: u64) -> Result<Response, u32> {
+    fn run(&mut self, code: u32, mut command: Command) -> Result<Response, u32> {
         let handles = &command.handles;
         let parameters = &mut command.parameters;
         match code {
@@ -622,7 +636,7 @@ impl Tpm {
             CC_CONTEXT_LOAD => self.context_load(parameters),
             CC_READ_CLOCK => {
                 end_of(parameters)?;
-                let milliseconds = now_ns.saturating_sub(self.init_ns) / NS_PER_MS;
+                let milliseconds = self.now_ms();
                 let mut writer = Writer::new();
                 writer.u64(milliseconds);
                 writer.u64(milliseconds);
@@ -646,6 +660,13 @@ impl Tpm {
             CC_POLICY_PASSWORD => self.policy_auth_value(handles[0], parameters, true),
             CC_POLICY_GET_DIGEST => self.policy_get_digest(handles[0], parameters),
             CC_POLICY_RESTART => self.policy_restart(handles[0], parameters),
+            CC_POLICY_COMMAND_CODE => self.policy_command_code(handles[0], parameters),
+            CC_POLICY_OR => self.policy_or(handles[0], parameters),
+            CC_POLICY_SECRET => self.policy_secret(handles[0], handles[1], parameters),
+            CC_POLICY_AUTHORIZE => self.policy_authorize(handles[0], parameters),
+            CC_POLICY_AUTHORIZE_NV => self.policy_authorize_nv(handles[1], handles[2], parameters),
+            CC_LOAD_EXTERNAL => self.load_external(parameters),
+            CC_VERIFY_SIGNATURE => self.verify_signature(handles[0], parameters),
             CC_NV_DEFINE_SPACE => self.nv_define_space(handles[0], parameters),
             CC_NV_UNDEFINE_SPACE => self.nv_undefine_space(handles[0], handles[1], parameters),
             CC_NV_READ_PUBLIC => self.nv_read_public(handles[0], parameters),

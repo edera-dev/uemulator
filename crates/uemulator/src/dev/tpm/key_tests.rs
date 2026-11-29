@@ -13,45 +13,51 @@ use crate::sync::{Arc, Mutex};
 use uemulator_crypto::sha::HashAlgorithm;
 use uemulator_crypto::{aes, ecc, kdf};
 
-const SE_HMAC: u8 = 0x00;
-const SE_POLICY: u8 = 0x01;
-const SE_TRIAL: u8 = 0x03;
-const AES_128_BITS: u16 = 128;
-const DIGEST_BYTES: usize = 32;
-const PCR_SECURE_BOOT: u32 = 7;
+pub(super) const SE_HMAC: u8 = 0x00;
+pub(super) const SE_POLICY: u8 = 0x01;
+pub(super) const SE_TRIAL: u8 = 0x03;
+pub(super) const AES_128_BITS: u16 = 128;
+pub(super) const DIGEST_BYTES: usize = 32;
+pub(super) const PCR_SECURE_BOOT: u32 = 7;
 /// What systemd and Linux ask for in a storage key: fixedTPM, fixedParent, sensitiveDataOrigin,
 /// userWithAuth, noDA, restricted, decrypt.
-const STORAGE_ATTRIBUTES: u32 = OBJECT_FIXED_TPM
+pub(super) const STORAGE_ATTRIBUTES: u32 = OBJECT_FIXED_TPM
     | OBJECT_FIXED_PARENT
     | OBJECT_SENSITIVE_DATA_ORIGIN
     | OBJECT_USER_WITH_AUTH
     | OBJECT_NO_DA
     | OBJECT_RESTRICTED
     | OBJECT_DECRYPT;
-const SEALED_ATTRIBUTES: u32 = OBJECT_FIXED_TPM | OBJECT_FIXED_PARENT | OBJECT_NO_DA;
-const NV_INDEX: u32 = 0x0150_0001;
-const SRK_HANDLE: u32 = 0x8100_0001;
+pub(super) const SEALED_ATTRIBUTES: u32 = OBJECT_FIXED_TPM | OBJECT_FIXED_PARENT | OBJECT_NO_DA;
+pub(super) const NV_INDEX: u32 = 0x0150_0001;
+pub(super) const SRK_HANDLE: u32 = 0x8100_0001;
 
-fn store() -> SharedKeyValueStore {
+pub(super) fn store() -> SharedKeyValueStore {
     let store: Box<dyn KeyValueStore> = Box::new(MemoryKeyValueStore::new());
     Arc::new(Mutex::new(store))
 }
 
-fn sha256(parts: &[&[u8]]) -> Vec<u8> {
+pub(super) fn sha256(parts: &[&[u8]]) -> Vec<u8> {
     hash::digest(ALG_SHA256, parts).unwrap()
 }
 
-fn kdfa(key: &[u8], label: &[u8], u: &[u8], v: &[u8], bits: u32) -> Vec<u8> {
+pub(super) fn kdfa(key: &[u8], label: &[u8], u: &[u8], v: &[u8], bits: u32) -> Vec<u8> {
     kdf::kdfa(HashAlgorithm::Sha256, key, label, u, v, bits)
 }
 
-fn hmac(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+pub(super) fn hmac(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     uemulator_crypto::hmac::hmac(HashAlgorithm::Sha256, key, parts)
 }
 
 /// AES-128-CFB over the first parameter of an area, as a session with decrypt or encrypt
 /// does it.
-fn crypt_first_parameter(key: &[u8], newer: &[u8], older: &[u8], area: &mut [u8], encrypt: bool) {
+pub(super) fn crypt_first_parameter(
+    key: &[u8],
+    newer: &[u8],
+    older: &[u8],
+    area: &mut [u8],
+    encrypt: bool,
+) {
     let material = kdfa(key, b"CFB", newer, older, 256);
     let iv: [u8; 16] = material[16..].try_into().unwrap();
     let size = u16::from_be_bytes([area[0], area[1]]) as usize;
@@ -64,36 +70,39 @@ fn crypt_first_parameter(key: &[u8], newer: &[u8], older: &[u8], area: &mut [u8]
 }
 
 #[derive(Clone)]
-struct Session {
-    handle: u32,
-    key: Vec<u8>,
-    nonce_tpm: Vec<u8>,
-    attributes: u8,
+pub(super) struct Session {
+    pub(super) handle: u32,
+    pub(super) key: Vec<u8>,
+    pub(super) nonce_tpm: Vec<u8>,
+    pub(super) attributes: u8,
     /// The authorized entity's value goes into the HMAC key (an HMAC session not bound to it,
     /// or a policy session after `PolicyAuthValue`).
-    entity_auth: Vec<u8>,
+    pub(super) entity_auth: Vec<u8>,
 }
 
-enum Auth<'a> {
+pub(super) enum Auth<'a> {
     Password(&'a [u8]),
     Session(&'a mut Session),
 }
 
-struct Client {
-    tpm: Tpm,
-    nonce_counter: u8,
+pub(super) struct Client {
+    pub(super) tpm: Tpm,
+    pub(super) nonce_counter: u8,
+    /// Virtual time each command runs at.
+    pub(super) now_ns: u64,
 }
 
-struct Reply {
-    handles: Vec<u32>,
-    parameters: Vec<u8>,
+pub(super) struct Reply {
+    pub(super) handles: Vec<u32>,
+    pub(super) parameters: Vec<u8>,
 }
 
 impl Client {
-    fn new(store: SharedKeyValueStore) -> Self {
+    pub(super) fn new(store: SharedKeyValueStore) -> Self {
         let mut client = Client {
             tpm: Tpm::new(Random::new(RngSource::Seeded(11)), 0, store),
             nonce_counter: 0,
+            now_ns: 0,
         };
         client
             .call(CC_STARTUP, &[], &mut [], &0u16.to_be_bytes(), 0)
@@ -101,17 +110,17 @@ impl Client {
         client
     }
 
-    fn fresh_nonce(&mut self) -> Vec<u8> {
+    pub(super) fn fresh_nonce(&mut self) -> Vec<u8> {
         self.nonce_counter += 1;
         vec![self.nonce_counter; DIGEST_BYTES]
     }
 
-    fn name(&self, handle: u32) -> Vec<u8> {
+    pub(super) fn name(&self, handle: u32) -> Vec<u8> {
         self.tpm.entity_name(handle)
     }
 
     /// Sends a command and checks the response the way a TSS does. `Err` is the response code.
-    fn call(
+    pub(super) fn call(
         &mut self,
         code: u32,
         handles: &[u32],
@@ -176,7 +185,7 @@ impl Client {
         writer.bytes(&parameters);
         let length = writer.bytes.len() as u32;
         writer.bytes[2..6].copy_from_slice(&length.to_be_bytes());
-        let response = self.tpm.execute(&writer.bytes, 0);
+        let response = self.tpm.execute(&writer.bytes, self.now_ns);
         let mut reader = Reader::new(&response);
         let tag = reader.u16().unwrap();
         assert_eq!(reader.u32().unwrap() as usize, response.len());
@@ -223,7 +232,7 @@ impl Client {
         })
     }
 
-    fn create_primary(&mut self, hierarchy: u32, template: &[u8]) -> (u32, Public) {
+    pub(super) fn create_primary(&mut self, hierarchy: u32, template: &[u8]) -> (u32, Public) {
         let reply = self
             .call(
                 CC_CREATE_PRIMARY,
@@ -239,7 +248,12 @@ impl Client {
     }
 
     /// Starts a session salted with `salt_key` (`RH_NULL` for none), the way ESYS and Linux do.
-    fn start_session(&mut self, salt_key: u32, session_type: u8, attributes: u8) -> Session {
+    pub(super) fn start_session(
+        &mut self,
+        salt_key: u32,
+        session_type: u8,
+        attributes: u8,
+    ) -> Session {
         let nonce_caller = self.fresh_nonce();
         let (encrypted_salt, salt) = if salt_key == RH_NULL {
             (Vec::new(), Vec::new())
@@ -279,26 +293,26 @@ impl Client {
         }
     }
 
-    fn flush(&mut self, handle: u32) {
+    pub(super) fn flush(&mut self, handle: u32) {
         self.call(CC_FLUSH_CONTEXT, &[], &mut [], &handle.to_be_bytes(), 0)
             .unwrap();
     }
 
-    fn policy_pcr(&mut self, session: u32, pcr: u32) -> Result<Reply, u32> {
+    pub(super) fn policy_pcr(&mut self, session: u32, pcr: u32) -> Result<Reply, u32> {
         let mut parameters = Writer::new();
         parameters.sized(&[]);
         parameters.bytes(&pcr_selection(pcr));
         self.call(CC_POLICY_PCR, &[session], &mut [], &parameters.bytes, 0)
     }
 
-    fn policy_digest(&mut self, session: u32) -> Vec<u8> {
+    pub(super) fn policy_digest(&mut self, session: u32) -> Vec<u8> {
         let reply = self
             .call(CC_POLICY_GET_DIGEST, &[session], &mut [], &[], 0)
             .unwrap();
         Reader::new(&reply.parameters).sized().unwrap().to_vec()
     }
 
-    fn extend(&mut self, pcr: u32, digest: &[u8]) {
+    pub(super) fn extend(&mut self, pcr: u32, digest: &[u8]) {
         let mut parameters = Writer::new();
         parameters.u32(1);
         parameters.u16(ALG_SHA256);
@@ -313,7 +327,7 @@ impl Client {
         .unwrap();
     }
 
-    fn read_pcr(&mut self, pcr: u32) -> Vec<u8> {
+    pub(super) fn read_pcr(&mut self, pcr: u32) -> Vec<u8> {
         let reply = self
             .call(CC_PCR_READ, &[], &mut [], &pcr_selection(pcr), 0)
             .unwrap();
@@ -327,7 +341,7 @@ impl Client {
 
 /// An encrypted salt for `public` and the salt itself: OAEP for RSA, an ephemeral ECDH point
 /// and KDFe for ECC.
-fn salt_for(public: &Public) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn salt_for(public: &Public) -> (Vec<u8>, Vec<u8>) {
     if let Some(point) = public.ecc_point() {
         let mut ephemeral = [0u8; 32];
         ephemeral[31] = 0x2a;
@@ -363,7 +377,7 @@ fn salt_for(public: &Public) -> (Vec<u8>, Vec<u8>) {
     }
 }
 
-fn pcr_selection(pcr: u32) -> Vec<u8> {
+pub(super) fn pcr_selection(pcr: u32) -> Vec<u8> {
     marshal(|writer| {
         writer.u32(1);
         writer.u16(ALG_SHA256);
@@ -374,7 +388,7 @@ fn pcr_selection(pcr: u32) -> Vec<u8> {
     })
 }
 
-fn ecc_storage_template() -> Vec<u8> {
+pub(super) fn ecc_storage_template() -> Vec<u8> {
     marshal(|writer| {
         writer.u16(ALG_ECC);
         writer.u16(ALG_SHA256);
@@ -391,7 +405,7 @@ fn ecc_storage_template() -> Vec<u8> {
     })
 }
 
-fn rsa_storage_template() -> Vec<u8> {
+pub(super) fn rsa_storage_template() -> Vec<u8> {
     marshal(|writer| {
         writer.u16(ALG_RSA);
         writer.u16(ALG_SHA256);
@@ -407,7 +421,7 @@ fn rsa_storage_template() -> Vec<u8> {
     })
 }
 
-fn sealed_template(attributes: u32, policy: &[u8]) -> Vec<u8> {
+pub(super) fn sealed_template(attributes: u32, policy: &[u8]) -> Vec<u8> {
     marshal(|writer| {
         writer.u16(ALG_KEYEDHASH);
         writer.u16(ALG_SHA256);
@@ -419,7 +433,7 @@ fn sealed_template(attributes: u32, policy: &[u8]) -> Vec<u8> {
 }
 
 /// `inSensitive`, `inPublic`, empty `outsideInfo` and `creationPCR`.
-fn create_parameters(auth: &[u8], data: &[u8], template: &[u8]) -> Vec<u8> {
+pub(super) fn create_parameters(auth: &[u8], data: &[u8], template: &[u8]) -> Vec<u8> {
     marshal(|writer| {
         writer.sized_with(|writer| {
             writer.sized(auth);
@@ -432,7 +446,7 @@ fn create_parameters(auth: &[u8], data: &[u8], template: &[u8]) -> Vec<u8> {
 }
 
 /// Creates a sealed object under `parent` and returns its private and public parts.
-fn seal(
+pub(super) fn seal(
     client: &mut Client,
     parent: u32,
     auth: &[u8],
@@ -455,7 +469,12 @@ fn seal(
     )
 }
 
-fn load(client: &mut Client, parent: u32, private: &[u8], public: &[u8]) -> Result<u32, u32> {
+pub(super) fn load(
+    client: &mut Client,
+    parent: u32,
+    private: &[u8],
+    public: &[u8],
+) -> Result<u32, u32> {
     let parameters = marshal(|writer| {
         writer.sized(private);
         writer.sized(public);
@@ -470,7 +489,7 @@ fn load(client: &mut Client, parent: u32, private: &[u8], public: &[u8]) -> Resu
     Ok(reply.handles[0])
 }
 
-fn unsealed(reply: Result<Reply, u32>) -> Result<Vec<u8>, u32> {
+pub(super) fn unsealed(reply: Result<Reply, u32>) -> Result<Vec<u8>, u32> {
     Ok(Reader::new(&reply?.parameters).sized().unwrap().to_vec())
 }
 
@@ -631,7 +650,7 @@ fn an_hmac_session_authorizes_with_the_value_mixed_into_its_key() {
 }
 
 /// ESYS's pattern: a password authorizes, a second salted session encrypts both ways.
-fn unseal_through_salted_session(salt_template: &[u8]) {
+pub(super) fn unseal_through_salted_session(salt_template: &[u8]) {
     let mut client = Client::new(store());
     let (parent, _) = client.create_primary(RH_OWNER, salt_template);
     let template = sealed_template(SEALED_ATTRIBUTES | OBJECT_USER_WITH_AUTH, &[]);
@@ -705,7 +724,7 @@ fn a_salt_the_key_cannot_decrypt_is_refused() {
 }
 
 /// What systemd-cryptenroll enrolls: a secret sealed to PCR 7 and a PIN.
-fn pcr_and_pin_policy(pcr_value: &[u8]) -> Vec<u8> {
+pub(super) fn pcr_and_pin_policy(pcr_value: &[u8]) -> Vec<u8> {
     let after_pcr = sha256(&[
         &[0; DIGEST_BYTES],
         &CC_POLICY_PCR.to_be_bytes(),
@@ -1063,7 +1082,12 @@ fn null_hierarchy_objects_cannot_be_persisted() {
     assert_eq!(reply.err(), Some(handle_error(RC_HIERARCHY, 2)));
 }
 
-fn define_nv(client: &mut Client, attributes: u32, auth: &[u8], size: u16) -> Result<Reply, u32> {
+pub(super) fn define_nv(
+    client: &mut Client,
+    attributes: u32,
+    auth: &[u8],
+    size: u16,
+) -> Result<Reply, u32> {
     let parameters = marshal(|writer| {
         writer.sized(auth);
         writer.sized_with(|writer| {
@@ -1083,7 +1107,7 @@ fn define_nv(client: &mut Client, attributes: u32, auth: &[u8], size: u16) -> Re
     )
 }
 
-fn nv_write(
+pub(super) fn nv_write(
     client: &mut Client,
     auth_handle: u32,
     password: &[u8],
@@ -1103,7 +1127,7 @@ fn nv_write(
     )
 }
 
-fn nv_read(
+pub(super) fn nv_read(
     client: &mut Client,
     auth_handle: u32,
     password: &[u8],

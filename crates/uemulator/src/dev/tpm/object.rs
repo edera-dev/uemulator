@@ -502,6 +502,9 @@ pub(super) enum Secret {
     Rsa(Box<RsaPrivateKey>),
     Ecc([u8; P256_BYTES]),
     Data(Vec<u8>),
+    /// A public key `TPM2_LoadExternal` loaded without its private part: it can verify
+    /// signatures and name itself, nothing else.
+    PublicOnly,
 }
 
 /// A `TPMT_SENSITIVE`.
@@ -523,6 +526,15 @@ impl Sensitive {
             Secret::Rsa(key) => writer.sized(&key.prime()),
             Secret::Ecc(private) => writer.sized(private),
             Secret::Data(data) => writer.sized(data),
+            Secret::PublicOnly => writer.sized(&[]),
+        }
+    }
+
+    pub fn public_only() -> Self {
+        Sensitive {
+            auth: Vec::new(),
+            seed: Vec::new(),
+            secret: Secret::PublicOnly,
         }
     }
 
@@ -612,8 +624,17 @@ impl Object {
         }
     }
 
+    /// The `TPMT_SENSITIVE`, or nothing for a public-only object: contexts tell the two apart
+    /// by that, and nothing else stores one (EvictControl refuses public-only objects).
     pub fn sensitive_bytes(&self) -> Vec<u8> {
+        if self.is_public_only() {
+            return Vec::new();
+        }
         marshal(|writer| self.sensitive.write(self.public.object_type, writer))
+    }
+
+    pub fn is_public_only(&self) -> bool {
+        matches!(self.sensitive.secret, Secret::PublicOnly)
     }
 
     /// `TPM2B_PRIVATE` of a child of this storage parent (Part 1, "Protected Storage"):
@@ -955,7 +976,8 @@ impl Tpm {
     /// A loaded storage parent, cloned so the caller can go on to change `self`.
     fn storage_parent(&self, handle: u32) -> Result<Object, u32> {
         let parent = self.object(handle).ok_or(handle_error(RC_HANDLE, 1))?;
-        if !parent.public.is_storage_parent() {
+        // A public-only parent has no seed to protect children with.
+        if !parent.public.is_storage_parent() || parent.is_public_only() {
             return Err(handle_error(RC_TYPE, 1));
         }
         Ok(parent.clone())
@@ -1026,7 +1048,7 @@ impl Tpm {
             self.remove_persistent(handle)?;
             return Ok(Response::empty());
         }
-        if object.public.has(OBJECT_ST_CLEAR) {
+        if object.public.has(OBJECT_ST_CLEAR) || object.is_public_only() {
             return Err(handle_error(RC_ATTRIBUTES, 2));
         }
         // The owner keeps the storage and endorsement hierarchies' objects, the platform

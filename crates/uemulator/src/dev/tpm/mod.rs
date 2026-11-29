@@ -20,10 +20,13 @@ mod hierarchy;
 mod key_tests;
 mod nv;
 mod object;
+#[cfg(test)]
+mod policy_tests;
 mod session;
 mod spec;
 #[cfg(test)]
 mod tests;
+mod verify;
 mod wire;
 
 use crate::dev::RngSource;
