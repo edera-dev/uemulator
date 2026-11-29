@@ -9,6 +9,7 @@ Answers single-range `Range: bytes=a-b` requests with 206, which streaming a dis
 page served from here has internet without anything else installed. Every destination is allowed:
 only pages from this server's own origin may use it."""
 import base64
+import email.utils
 import hashlib
 import http.server
 import os
@@ -84,6 +85,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Type", self.guess_type(path))
         self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.send_header("Content-Length", str(end - start + 1))
+        # What a full reply sends, so the page's disk check (a one-byte range GET, `urlValidator`
+        # in www/overlays.js) notices an image rebuilt in place.
+        self.send_header("Last-Modified", email.utils.formatdate(os.path.getmtime(path), usegmt=True))
         self.end_headers()
         with open(path, "rb") as file:
             file.seek(start)
