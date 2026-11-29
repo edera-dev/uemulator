@@ -1465,13 +1465,10 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) -> bool {
-        // adc and sbb (32- and 64-bit only: a narrow add runs on operands shifted to the top of
-        // the word, where the carry-in would have to enter below them) take the guest CF as
-        // their carry-in. With no host flags to read it from, the interpreter's
-        // `condition_holds` computes it, and that call comes before the operands are loaded
-        // because it clobbers every scratch register.
+        // adc and sbb take the guest CF as their carry-in. With no host flags to read it from,
+        // the interpreter's `condition_holds` computes it, and that call comes before the
+        // operands are loaded because it clobbers every scratch register.
         let carry_in = matches!(alu_op, ALU_ADC | ALU_SBB);
-        debug_assert!(!carry_in || size >= 4);
         if carry_in && self.live.is_none() {
             self.carry_from_lazy_record();
         }
@@ -1512,6 +1509,18 @@ impl<'a> Gen<'a> {
             // Inline memory accesses preserve the host flags, so a live carry is still there.
             if let Some(live) = self.live {
                 self.carry_from_live_flags(SAVED_EXTRA, live);
+            }
+            if size < 4 {
+                // The host carry enters at bit 0, below the shifted operands. With a carry-in,
+                // ones in the `shift` bits under the second operand make it ripple up into the
+                // operation's lowest bit and leave zeros behind (so Z still describes the narrow
+                // result): for `adcs` 1...1 + 0 + C=1, for `sbcs` 0 + ~(1...1) + C=0 (sbcs adds
+                // the complement, with C = no borrow). Without one the low bits stay zero and
+                // nothing ripples. The fill is (CF << shift) - CF; neither op touches the flags.
+                let fill = SCRATCH_C;
+                self.asm.lsl_imm_sized(fill, SAVED_EXTRA, shift, false);
+                self.asm.sub(fill, fill, SAVED_EXTRA, false);
+                self.asm.orr(b, b, fill, false);
             }
             // Host C = the carry-in for `adcs`, its complement for `sbcs`.
             if alu_op == ALU_ADC {
@@ -3153,14 +3162,11 @@ impl<'a> Gen<'a> {
         let mut is_store = false;
         match insn.op {
             // add/or/adc/sbb/and/sub/xor/cmp: r/m8,r8 (0), r/m,r (1), r8,r/m8 (2), r,r/m (3),
-            // al,imm8 (4) and eax,imm32 (5). adc and sbb below 32 bits go to the interpreter.
+            // al,imm8 (4) and eax,imm32 (5).
             0x00..=0x3f if insn.op & 7 < 6 && plain => {
                 let alu_op = ((insn.op >> 3) & 7) as u8;
                 let form = insn.op & 7;
                 let size = if form & 1 == 0 { 1 } else { operand_size };
-                if matches!(alu_op, ALU_ADC | ALU_SBB) && size < 4 {
-                    return false;
-                }
                 let (dst, src) = match form {
                     0 | 1 => (Self::rm_dst(&insn, size), Self::reg_src(&insn, size)),
                     2 | 3 => (Self::reg_dst(&insn, size), Self::rm_src(&insn, size)),
@@ -3175,9 +3181,6 @@ impl<'a> Gen<'a> {
             0x80 | 0x81 | 0x83 if plain => {
                 let alu_op = insn.reg & 7;
                 let size = if insn.op == 0x80 { 1 } else { operand_size };
-                if matches!(alu_op, ALU_ADC | ALU_SBB) && size < 4 {
-                    return false;
-                }
                 let immediate = Self::immediate_for(size, insn.imm);
                 is_store = self.alu(
                     &insn,
@@ -5070,6 +5073,57 @@ mod tests {
                                     assert_eq!(
                                         aarch64_condition_holds(host, &nzcv),
                                         expected,
+                                        "{kind:?} size {size} {a:#x}, {b:#x}, carry {carry}: condition {condition}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A byte or word `adc`/`sbb` runs as a W-register `adcs`/`sbcs` on operands shifted to the
+    /// top, with the carry-in rippled up through ones filled in below the second operand (`alu`).
+    /// Modelled here bit for bit: the result shifted back down and every offered condition must
+    /// be the narrow x86 operation's.
+    #[test]
+    fn narrow_adc_and_sbb_on_shifted_operands_match_the_x86_flags() {
+        for kind in [FlagKind::Adc, FlagKind::Sbb] {
+            for size in [1u8, 2] {
+                let shift = WORD_BITS - 8 * size as u32;
+                for a in OPERAND_VALUES {
+                    for b in OPERAND_VALUES {
+                        for carry in [0u64, 1] {
+                            let mask = flags::mask(size);
+                            let fill = (carry << shift) - carry;
+                            let shifted_a = (a & mask) << shift;
+                            let shifted_b = ((b & mask) << shift) | fill;
+                            // sbcs adds the complement, its C meaning "no borrow"
+                            let (addend, host_carry) = match kind {
+                                FlagKind::Adc => (shifted_b, carry),
+                                _ => (!shifted_b & u32::MAX as u64, 1 - carry),
+                            };
+                            let sum = shifted_a + addend + host_carry;
+                            let word = sum & u32::MAX as u64;
+                            let sign = 1u64 << 31;
+                            let nzcv = Nzcv {
+                                n: word & sign != 0,
+                                z: word == 0,
+                                c: sum >> 32 != 0,
+                                v: (!(shifted_a ^ addend) & (shifted_a ^ word)) & sign != 0,
+                            };
+                            let result = word >> shift;
+                            let (expected_result, _) =
+                                nzcv_after_with_carry_in(kind, size, a, b, carry);
+                            assert_eq!(result, expected_result, "{kind:?} size {size}");
+                            let eflags = flags::compute(lazy_op(kind), size, result, b, carry, 0);
+                            for condition in 0..16u8 {
+                                if let Some(CondMap::Cond(host)) = cond_map(kind, condition) {
+                                    assert_eq!(
+                                        aarch64_condition_holds(host, &nzcv),
+                                        x86_condition_holds(condition, eflags),
                                         "{kind:?} size {size} {a:#x}, {b:#x}, carry {carry}: condition {condition}"
                                     );
                                 }

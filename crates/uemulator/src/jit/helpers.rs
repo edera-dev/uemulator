@@ -84,7 +84,7 @@ pub(crate) extern "C" fn helper_exec_pair(cpu: &mut Cpu, pair: &[u64; 2], page_b
 /// Finishes an inlined `rol`/`ror`: they replace CF and OF and leave SF/ZF/PF/AF as the
 /// instructions before them made them (`Cpu::shift_rotate`), which only the interpreter can
 /// resolve from the lazy flags. `packed` has CF in bit 0 and OF in bit 1.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) extern "C" fn helper_set_rotate_flags(cpu: &mut Cpu, packed: u64) {
     merge_rotate_flags(cpu, packed);
 }
@@ -98,7 +98,11 @@ pub(crate) extern "C" fn helper_set_rotate_flags(cpu: &mut Cpu, packed: u64) -> 
     0
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32"
+))]
 fn merge_rotate_flags(cpu: &mut Cpu, packed: u64) {
     use crate::cpu::flags::{AF, CF, OF, PF, SF, ZF};
     let mut flags = cpu.eflags_full() & (PF | AF | ZF | SF);

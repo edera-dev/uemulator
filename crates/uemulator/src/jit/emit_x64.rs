@@ -174,7 +174,8 @@ const SAVED_VALUE: u8 = R13;
 /// path: its flags are recorded only after the store succeeded, so both must outlive the helper
 /// call. Also the home of a value that a memory access in the middle of an instruction would
 /// otherwise lose (an inc/dec carry-in, the outcome of a condition code for a cmov with a memory
-/// source); those are dead before any such store runs, hence the sharing.
+/// source); those are dead before any such store runs, hence the sharing. The one exception, the
+/// carry-in of an adc/sbb into memory, waits out its store in `CARRY_IN_SLOT` instead.
 const SAVED_RESULT: u8 = R14;
 const SAVED_OPERAND: u8 = R15;
 const SAVED_CONDITION: u8 = R14;
@@ -224,7 +225,13 @@ pub(crate) const PAGE_BASE_SLOT: i32 = 40;
 pub(crate) const JUMP_CACHE_SLOT: i32 = 48;
 /// The validity table (`Jit::valid`), passed the same way.
 pub(crate) const VALID_SLOT: i32 = 56;
-const _: () = assert!(PAGE_BASE_SLOT >= OUT + 8 && VALID_SLOT + 8 <= FRAME);
+/// Where `adc`/`sbb` with a memory destination keep their carry-in across the store: the slow
+/// path of a preserving store parks the result in `SAVED_RESULT`, which is also
+/// `SAVED_CONDITION`, and the carry-in is only recorded (`LAZY_SRC2`) once the store succeeded.
+const CARRY_IN_SLOT: i32 = 64;
+const _: () = assert!(
+    PAGE_BASE_SLOT >= OUT + 8 && VALID_SLOT + 8 <= CARRY_IN_SLOT && CARRY_IN_SLOT + 8 <= FRAME
+);
 /// Offset from rsp of the 8-byte slot `helper_load_via_out` writes its result to. Above the shadow space so the
 /// callee cannot spill its register arguments over it.
 const OUT: i32 = 32;
@@ -297,6 +304,8 @@ const CONDITION_ABOVE: u8 = 7;
 const BMI_GROUP_BLSR: u8 = 1;
 const BMI_GROUP_BLSMSK: u8 = 2;
 const BMI_GROUP_BLSI: u8 = 3;
+const SHIFT_ROL: u8 = 0;
+const SHIFT_ROR: u8 = 1;
 const SHIFT_SHL: u8 = 4;
 const SHIFT_SHR: u8 = 5;
 const SHIFT_SAL_ALIAS: u8 = 6;
@@ -305,9 +314,10 @@ const SHIFT_SAR: u8 = 7;
 /// `SzpCfOf` packs CF in bit 0 and OF in bit 1 of `lazy_src`; the shift code builds that word
 /// with a scaled `lea`, which needs OF's position to be the scale.
 const _: () = assert!(SZP_CF_OF_SRC_CF_BIT == 0 && SZP_CF_OF_SRC_OF_BIT == 1);
-/// Extra bit above CF/OF in the word a shift by CL leaves in `OPERAND`: set when the masked count
-/// was not zero, i.e. when the flags change. It has to survive the destination store (a slow
-/// path keeps `OPERAND`), where the count itself would not, and is masked off before recording.
+/// Extra bit above CF/OF in the word a shift or rotate by CL leaves in `OPERAND`: set when the
+/// masked count was not zero, i.e. when the flags change. It has to survive the destination store
+/// (a slow path keeps `OPERAND`), where the count itself would not, and is masked off before
+/// recording.
 const SHIFT_APPLIED: i32 = 1 << 2;
 const CF_OF_MASK: i32 = (1 << 2) - 1;
 /// Value of CF = OF in the `SzpCfOf` word when `imul`'s product does not fit.
@@ -412,6 +422,8 @@ pub(crate) struct Addrs {
     /// `helper_rdtsc(cpu, unused)` and `helper_pause(cpu, unused)`.
     pub rdtsc: u64,
     pub pause: u64,
+    /// `helper_set_rotate_flags(cpu, packed CF/OF)`.
+    pub rotate_flags: u64,
     pub exit_ok: u64,
     pub exit_fail: u64,
     /// The block-to-block transfer stub (see `arch_x64::chain_stub`), or 0 when chaining is off
@@ -1233,12 +1245,14 @@ impl<'a> Gen<'a> {
         // adc and sbb take the guest CF as their carry-in: taken from the host flags when they
         // are live, else from `helper_cond`, before the operands are loaded (which clobbers the
         // host flags). It waits in `SAVED_CONDITION` until the record of the flags is written.
-        // That register is also where a read-modify-write store parks its result, so adc and
-        // sbb only get here with a register destination (see `try_inline`).
+        // That register is also where a read-modify-write store's slow path parks its result,
+        // so with a memory destination a copy waits out the store in `CARRY_IN_SLOT`.
         let carry_in = matches!(alu_op, ALU_ADC | ALU_SBB);
-        debug_assert!(!carry_in || (size >= 4 && matches!(dst, Dst::Reg(..))));
         if carry_in {
             self.condition_to_register(CONDITION_BELOW as u8, SAVED_CONDITION);
+            if matches!(dst, Dst::Mem) {
+                self.a.st(mem(RSP, CARRY_IN_SLOT), SAVED_CONDITION, 8);
+            }
         }
         match (dst, src) {
             (Dst::Mem, Src::Reg(reg, high)) => {
@@ -1282,6 +1296,9 @@ impl<'a> Gen<'a> {
         let stored = alu_op != ALU_CMP
             && alu_op != ALU_TEST
             && self.store_dst(dst, size, true, insn_index, rip);
+        if carry_in && stored && !self.skip_flag_record {
+            self.a.ld(SAVED_CONDITION, mem(RSP, CARRY_IN_SLOT));
+        }
         self.store_lazy_op(lazy_op, size, stored);
         stored
     }
@@ -1500,6 +1517,83 @@ impl<'a> Gen<'a> {
         }
         // Not mirrored by the host flags (a zero count leaves the old ones in place, which is
         // also the right state for the CL form, but the code above clobbered them).
+        self.live = false;
+        stored
+    }
+
+    /// `rol`/`ror` of a 32- or 64-bit operand by an immediate (`count` is Some: masked, not zero)
+    /// or by CL, with the host's own rotate. Rotates replace CF and OF and keep SF/ZF/PF/AF,
+    /// which only the lazy record of whatever came before can supply, so CF and OF go packed
+    /// (CF in bit 0, OF in bit 1) to `helper_set_rotate_flags`, which merges them into the guest
+    /// flags. They are worked out from the result rather than taken from the host: the host's OF
+    /// is undefined for counts other than 1, while `Cpu::shift_rotate` defines it for every count.
+    /// The packed word rides in `OPERAND` through the destination store, as for `shift`, with
+    /// `SHIFT_APPLIED` telling a CL count that is zero after masking, which changes no flag and no
+    /// value (the destination is still written: a 32-bit register zero-extends).
+    #[allow(clippy::too_many_arguments)]
+    fn rotate(
+        &mut self,
+        insn: &Insn,
+        left: bool,
+        dst: Dst,
+        count: Option<u32>,
+        size: u8,
+        next: u64,
+        insn_index: u32,
+        rip: u64,
+    ) -> bool {
+        let is64 = size == 8;
+        let bits = 8 * size;
+        let host_op = if left { ROL } else { ROR };
+        let (carry, overflow) = (SCRATCH_C, SCRATCH_D);
+        self.load_dst(insn, dst, ACC, size, next, insn_index, rip);
+        let zero_count = self.a.label();
+        let merge = self.a.label();
+        match count {
+            Some(count) => self.a.shift_ri(host_op, ACC, count as u8, is64),
+            None => {
+                self.ld_gpr(OPERAND, GUEST_RCX);
+                self.a.test_ri(OPERAND, bits as i32 - 1, false);
+                self.a.jcc(E, zero_count);
+                self.a.shift_cl(host_op, ACC, is64);
+            }
+        }
+        // left: CF = the new low bit, OF = new msb ^ CF; right: CF = the new msb, OF = new msb ^
+        // the bit below it
+        let (carry_bit, other_bit) = if left {
+            (0, bits - 1)
+        } else {
+            (bits - 1, bits - 2)
+        };
+        for (register, bit) in [(carry, carry_bit), (overflow, other_bit)] {
+            self.a.mov_rr(register, ACC, true);
+            if bit != 0 {
+                self.a.shift_ri(SHR, register, bit, true);
+            }
+            self.a.alu_ri(AND, register, 1, false);
+        }
+        self.a.alu_rr(XOR, overflow, carry, false);
+        const _: () = assert!(CF_OF_MASK == 3 && SHIFT_APPLIED == 4);
+        self.a
+            .lea(OPERAND, mem_idx(carry, overflow, 1, SHIFT_APPLIED));
+        if count.is_none() {
+            self.a.jmp(merge);
+            self.a.bind(zero_count);
+            self.a.alu_rr(XOR, OPERAND, OPERAND, false);
+            self.a.bind(merge);
+        }
+        let stored = self.store_dst(dst, size, true, insn_index, rip);
+        let unchanged = self.a.label();
+        if count.is_none() {
+            self.a.test_ri(OPERAND, SHIFT_APPLIED, false);
+            self.a.jcc(E, unchanged);
+        }
+        // `OPERAND` is `ARGS[0]` on Win64: it moves out before `CPU` moves in.
+        self.a.mov_rr(ARGS[1], OPERAND, false);
+        self.a.alu_ri(AND, ARGS[1], CF_OF_MASK, false);
+        self.a.mov_rr(ARGS[0], CPU, true);
+        self.call(self.addrs.rotate_flags);
+        self.a.bind(unchanged);
         self.live = false;
         stored
     }
@@ -2624,8 +2718,8 @@ impl<'a> Gen<'a> {
                 store = self.cmpxchg16b(&insn, next, insn_index, rip);
             }
             // add/or/adc/sbb/and/sub/xor/cmp: r/m8,r8 (0), r/m,r (1), r8,r/m8 (2), r,r/m (3),
-            // al,imm8 (4) and eax,imm32 (5). adc and sbb below 32 bits or into memory go to the
-            // interpreter. 6 and 7 are push/pop of segment registers and prefixes.
+            // al,imm8 (4) and eax,imm32 (5). 6 and 7 are push/pop of segment registers and
+            // prefixes.
             0x00..=0x3f if insn.op & 7 < 6 && plain => {
                 let alu_op = ((insn.op >> 3) & 7) as u8;
                 let form = insn.op & 7;
@@ -2638,18 +2732,12 @@ impl<'a> Gen<'a> {
                         Src::Imm(Self::imm_for(size, insn.imm)),
                     ),
                 };
-                if matches!(alu_op, ALU_ADC | ALU_SBB) && (size < 4 || matches!(dst, Dst::Mem)) {
-                    return false;
-                }
                 store = self.alu(&insn, alu_op, dst, src, size, next, insn_index, rip);
             }
             // group 1: add/or/.../cmp r/m, imm8 (80) or imm32/sign-extended imm8 (81, 83)
             0x80 | 0x81 | 0x83 if plain => {
                 let alu_op = insn.reg & 7;
                 let size = if insn.op == 0x80 { 1 } else { osz };
-                if matches!(alu_op, ALU_ADC | ALU_SBB) && (size < 4 || is_mem) {
-                    return false;
-                }
                 store = self.alu(
                     &insn,
                     alu_op,
@@ -2822,8 +2910,30 @@ impl<'a> Gen<'a> {
                     rip,
                 );
             }
-            // shl/shr/sar r/m, imm8 | 1 | cl at 32 and 64 bits (/6 is the alias of /4). Rotates
-            // and a zero immediate count go to the interpreter.
+            // rol/ror r/m, imm8 | 1 | cl at 32 and 64 bits (a zero immediate count goes to the
+            // interpreter)
+            0xc1 | 0xd1 | 0xd3 if wide && matches!(insn.reg & 7, SHIFT_ROL | SHIFT_ROR) => {
+                let count = match insn.op {
+                    0xc1 => Some(insn.imm as u32 & (8 * osz as u32 - 1)),
+                    0xd1 => Some(1),
+                    _ => None,
+                };
+                if count == Some(0) {
+                    return false;
+                }
+                store = self.rotate(
+                    &insn,
+                    insn.reg & 7 == SHIFT_ROL,
+                    Self::rm_dst(&insn, osz),
+                    count,
+                    osz,
+                    next,
+                    insn_index,
+                    rip,
+                );
+            }
+            // shl/shr/sar r/m, imm8 | 1 | cl at 32 and 64 bits (/6 is the alias of /4). A zero
+            // immediate count goes to the interpreter.
             0xc1 | 0xd1 | 0xd3 if wide && matches!(insn.reg & 7, SHIFT_SHL..=SHIFT_SAR) => {
                 let kind = match insn.reg & 7 {
                     SHIFT_SHL | SHIFT_SAL_ALIAS => ShiftKind::Shl,
@@ -4032,6 +4142,7 @@ mod tests {
         materialize_flags: 0,
         rdtsc: 0,
         pause: 0,
+        rotate_flags: 0,
         exit_ok: 0,
         exit_fail: 0,
         chain: 0,
@@ -4155,7 +4266,8 @@ mod tests {
             assert!(PAGE_BASE_SLOT >= OUT + 8);
             assert!(JUMP_CACHE_SLOT >= PAGE_BASE_SLOT + 8);
             assert!(VALID_SLOT >= JUMP_CACHE_SLOT + 8);
-            assert!(VALID_SLOT + 8 <= FRAME);
+            assert!(CARRY_IN_SLOT >= VALID_SLOT + 8);
+            assert!(CARRY_IN_SLOT + 8 <= FRAME);
             // The eight pushes leave rsp 8 mod 16, so calls from blocks see it 16-byte aligned.
             assert!((FRAME + 8 * 8) % 16 == 8);
         }
@@ -4194,6 +4306,7 @@ mod tests {
         materialize_flags: 0,
         rdtsc: 0,
         pause: 0,
+        rotate_flags: 0,
         exit_ok: 0,
         exit_fail: 0,
         chain: 1,
