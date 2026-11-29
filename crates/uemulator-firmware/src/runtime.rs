@@ -59,11 +59,21 @@ extern "efiapi" fn get_time(time_out: *mut Time, capabilities: *mut TimeCapabili
     SUCCESS
 }
 
-/// The emulated RTC is derived from the boot timestamp and cannot be set.
-extern "efiapi" fn set_time(_: *const Time) -> Status {
-    UNSUPPORTED
+extern "efiapi" fn set_time(time: *const Time) -> Status {
+    memory::rewind_runtime_arena();
+    if time.is_null() {
+        return INVALID_PARAMETER;
+    }
+    let time = unsafe { time.read_unaligned() };
+    if !time.is_settable() {
+        return INVALID_PARAMETER;
+    }
+    time::set_time(&time);
+    SUCCESS
 }
 
+/// The library's RTC keeps its alarm registers as plain CMOS RAM and raises no IRQ 8, so there
+/// is no alarm to arm or report, and nothing would wake the machine.
 extern "efiapi" fn get_wakeup_time(_: *mut u8, _: *mut u8, _: *mut Time) -> Status {
     UNSUPPORTED
 }

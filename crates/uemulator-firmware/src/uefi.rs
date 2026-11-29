@@ -492,6 +492,39 @@ pub struct Time {
 }
 
 pub const UNSPECIFIED_TIMEZONE: i16 = 0x7ff;
+/// `EFI_TIME.TimeZone` is minutes from UTC within a day either way, or unspecified.
+const TIMEZONE_LIMIT_MINUTES: i16 = 1440;
+/// `EFI_TIME_ADJUST_DAYLIGHT` and `EFI_TIME_IN_DAYLIGHT`, the only defined `Daylight` bits.
+const DAYLIGHT_BITS: u8 = 0x03;
+const NANOSECONDS_PER_SECOND: u32 = 1_000_000_000;
+/// The CMOS clock counts seconds from 1970 and has two BCD century digits, so `SetTime` takes
+/// the years both can hold (the UEFI range starts at 1900).
+pub const SETTABLE_YEARS: core::ops::RangeInclusive<u16> = 1970..=9999;
+
+impl Time {
+    /// The checks `SetTime` makes before it touches the clock (UEFI 2.10 section 8.3.1):
+    /// every field in range, the day one that exists in that month of that year.
+    pub fn is_settable(&self) -> bool {
+        let leap = self.year.is_multiple_of(4)
+            && (!self.year.is_multiple_of(100) || self.year.is_multiple_of(400));
+        let days_in_month = match self.month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        SETTABLE_YEARS.contains(&self.year)
+            && (1..=12).contains(&self.month)
+            && (1..=days_in_month).contains(&self.day)
+            && self.hour < 24
+            && self.minute < 60
+            && self.second < 60
+            && self.nanosecond < NANOSECONDS_PER_SECOND
+            && (self.time_zone == UNSPECIFIED_TIMEZONE
+                || (-TIMEZONE_LIMIT_MINUTES..=TIMEZONE_LIMIT_MINUTES).contains(&self.time_zone))
+            && self.daylight & !DAYLIGHT_BITS == 0
+    }
+}
 
 #[repr(C)]
 pub struct TimeCapabilities {
@@ -664,6 +697,86 @@ pub const LOADED_IMAGE_REVISION: u32 = 0x1000;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn set_time_accepts_real_dates_and_refuses_the_rest() {
+        let valid = Time {
+            year: 2024,
+            month: 2,
+            day: 29,
+            hour: 23,
+            minute: 59,
+            second: 59,
+            nanosecond: 999_999_999,
+            time_zone: -480,
+            daylight: 1,
+            ..Time::default()
+        };
+        assert!(valid.is_settable());
+        assert!(
+            Time {
+                time_zone: UNSPECIFIED_TIMEZONE,
+                ..valid
+            }
+            .is_settable()
+        );
+        let refused = [
+            Time {
+                year: 2023,
+                ..valid
+            },
+            Time {
+                year: 1900,
+                month: 2,
+                day: 28,
+                ..valid
+            },
+            Time {
+                year: 1969,
+                ..valid
+            },
+            Time { month: 13, ..valid },
+            Time {
+                month: 4,
+                day: 31,
+                ..valid
+            },
+            Time { day: 0, ..valid },
+            Time { hour: 24, ..valid },
+            Time {
+                minute: 60,
+                ..valid
+            },
+            Time {
+                second: 60,
+                ..valid
+            },
+            Time {
+                nanosecond: 1_000_000_000,
+                ..valid
+            },
+            Time {
+                time_zone: 1441,
+                ..valid
+            },
+            Time {
+                daylight: 4,
+                ..valid
+            },
+        ];
+        for (index, time) in refused.iter().enumerate() {
+            assert!(!time.is_settable(), "case {index}");
+        }
+        assert!(
+            Time {
+                year: 2000,
+                month: 2,
+                day: 29,
+                ..valid
+            }
+            .is_settable()
+        );
+    }
+
     use super::*;
 
     #[test]
