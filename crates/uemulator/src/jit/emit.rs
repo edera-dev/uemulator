@@ -2351,6 +2351,8 @@ impl<'a> Gen<'a> {
 
     /// pushf: the flags with RF and VM clear, pushed as 8 bytes. The arithmetic flags are
     /// materialized first. An SVM guest goes to the interpreter (its host may intercept pushf).
+    /// pushfw (and leave with 66) stay in the interpreter: the stack slow-path thunk is 8 bytes
+    /// wide, and no 64-bit compiler emits either.
     fn pushf(&mut self, insn_index: u32, rip: u64) -> bool {
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         self.exit_to_interpreter_in_svm_guest(slow);
@@ -2597,7 +2599,7 @@ impl<'a> Gen<'a> {
         self.live = None;
     }
 
-    /// bt, bts, btr and btc (`operation` 0..3) at 32 and 64 bits: CF takes the selected bit,
+    /// bt, bts, btr and btc (`operation` 0..3) at 16, 32 and 64 bits: CF takes the selected bit,
     /// which the last three then set, clear or flip; every other flag stays (the interpreter
     /// keeps them; the architecture leaves OF/SF/AF/PF undefined and ZF alone), so the flags are
     /// materialized first and CF is replaced in `Cpu::eflags` once the store has succeeded. With
@@ -2616,7 +2618,6 @@ impl<'a> Gen<'a> {
         const BIT_SET: u8 = 1;
         const BIT_RESET: u8 = 2;
         let size = insn.opsize;
-        let is64 = size == 8;
         let bits = 8 * size as u32;
         let (value, bit, carry, flags) = (0, 1, SCRATCH_A, SCRATCH_B);
         self.materialize_flags();
@@ -2627,8 +2628,10 @@ impl<'a> Gen<'a> {
                 Some(offset) => self.asm.mov_imm(SAVED_OPERAND, offset as u64),
                 None => {
                     self.load_gpr(SAVED_OPERAND, insn.reg);
-                    if !is64 {
-                        self.asm.sxtw(SAVED_OPERAND, SAVED_OPERAND);
+                    match size {
+                        2 => self.asm.sxth(SAVED_OPERAND, SAVED_OPERAND, true),
+                        4 => self.asm.sxtw(SAVED_OPERAND, SAVED_OPERAND),
+                        _ => {}
                     }
                     self.asm
                         .asr_imm(SCRATCH_A, SAVED_OPERAND, bits.trailing_zeros());
@@ -2661,7 +2664,9 @@ impl<'a> Gen<'a> {
                 }
                 _ => self.asm.eor(value, value, SCRATCH_C, true),
             }
-            if !is64 {
+            // A 32-bit register result is zero-extended. A 16-bit one is the whole register with
+            // one bit below 16 changed, which keeps bits 63:16 as a word write must.
+            if size == 4 {
                 self.asm.uxtw(value, value);
             }
             if memory {
@@ -3079,6 +3084,8 @@ impl<'a> Gen<'a> {
         // No LOCK prefix, nor a 67 one on a memory operand, so memory operands can use the
         // inline access path.
         let plain = addressing_ok && !insn.lock;
+        // A 66 prefix alone: a 16-bit operation (REX.W would have made it 64-bit).
+        let word_operand = plain && insn.p66 && operand_size == 2;
         let mut is_store = false;
         match insn.op {
             // add/or/adc/sbb/and/sub/xor/cmp: r/m8,r8 (0), r/m,r (1), r8,r/m8 (2), r,r/m (3),
@@ -3260,15 +3267,18 @@ impl<'a> Gen<'a> {
                     rip,
                 );
             }
-            // bt/bts/btr/btc r/m, r and r/m, imm8 at 32 and 64 bits
-            0x1a3 | 0x1ab | 0x1b3 | 0x1bb if wide_operand && plain => {
+            // bt/bts/btr/btc r/m, r and r/m, imm8 at 16, 32 and 64 bits
+            0x1a3 | 0x1ab | 0x1b3 | 0x1bb if wide_operand && plain || word_operand => {
                 let operation = BIT_TEST_REGISTER_OFFSET
                     .iter()
                     .position(|&op| op == insn.op)
                     .unwrap() as u8;
                 is_store = self.bit_test(&insn, operation, None, next_rip, insn_index, rip);
             }
-            BIT_TEST_IMMEDIATE if wide_operand && plain && insn.reg & 7 >= GROUP8_FIRST_BIT_OP => {
+            BIT_TEST_IMMEDIATE
+                if (wide_operand && plain || word_operand)
+                    && insn.reg & 7 >= GROUP8_FIRST_BIT_OP =>
+            {
                 let operation = (insn.reg & 7) - GROUP8_FIRST_BIT_OP;
                 let offset = insn.imm as u32 & (8 * operand_size as u32 - 1);
                 is_store = self.bit_test(&insn, operation, Some(offset), next_rip, insn_index, rip);
@@ -3626,8 +3636,11 @@ impl<'a> Gen<'a> {
                 }
                 self.store_gpr(insn.reg, VALUE);
             }
-            // movzx/movsx r, r/m8 and r/m16 (0f b6, 0f b7, 0f be, 0f bf)
-            0x1b6 | 0x1b7 | 0x1be | 0x1bf if wide_operand && (!is_memory || memory_ok) => {
+            // movzx/movsx r, r/m8 and r/m16 (0f b6, 0f b7, 0f be, 0f bf); a 16-bit destination
+            // (66) keeps bits 63:16
+            0x1b6 | 0x1b7 | 0x1be | 0x1bf
+                if (wide_operand || word_operand) && (!is_memory || memory_ok) =>
+            {
                 let source_size: u8 = if insn.op & 1 == 0 { 1 } else { 2 };
                 let signed = insn.op >= 0x1b8;
                 if is_memory {
@@ -3648,7 +3661,7 @@ impl<'a> Gen<'a> {
                 if operand_size == 4 {
                     self.asm.uxtw(VALUE, VALUE);
                 }
-                self.store_gpr(insn.reg, VALUE);
+                self.write_reg(insn.reg, false, operand_size, VALUE);
             }
             // BMI1/BMI2 (VEX.LZ, map 0f38): shlx/shrx/sarx f7 with 66/F2/F3, bzhi f5, andn f2,
             // the blsr/blsmsk/blsi group f3 and mulx f6. bextr, pdep and pext go to the

@@ -974,3 +974,148 @@ fn ring0_system_instructions_run_without_the_interpreter() {
     let forms: Vec<&[u8]> = RING0_SYSTEM.iter().map(|(_, code)| *code).collect();
     assert_lowered(&forms);
 }
+
+/// bt/bts/btr/btc at 16 bits (66), register and memory, register and immediate offsets.
+const BIT_TESTS_16: &[(&str, &[u8])] = &[
+    ("bt ax, cx", &[0x66, 0x0f, 0xa3, 0xc8]),
+    ("bts ax, cx", &[0x66, 0x0f, 0xab, 0xc8]),
+    ("btr dx, si", &[0x66, 0x0f, 0xb3, 0xf2]),
+    ("btc r9w, di", &[0x66, 0x41, 0x0f, 0xbb, 0xf9]),
+    ("bt ax, 33", &[0x66, 0x0f, 0xba, 0xe0, 0x21]),
+    ("bts bx, 15", &[0x66, 0x0f, 0xba, 0xeb, 0x0f]),
+    ("btr word [rbx+8], 9", &[0x66, 0x0f, 0xba, 0x73, 0x08, 0x09]),
+    ("btc word [rbx], 31", &[0x66, 0x0f, 0xba, 0x3b, 0x1f]),
+    ("bt word [rbx], cx", &[0x66, 0x0f, 0xa3, 0x0b]),
+    ("bts word [rbx+16], si", &[0x66, 0x0f, 0xab, 0x73, 0x10]),
+    ("btr word [rbx+64], cx", &[0x66, 0x0f, 0xb3, 0x4b, 0x40]),
+    ("btc word [rbx], si", &[0x66, 0x0f, 0xbb, 0x33]),
+];
+
+/// Bit offsets for the 16-bit forms in cx and si: beyond the word, the extremes of a signed
+/// word (0x7fff and 0x8000 reach a page above and below, which the TLB has not seen), -1, and
+/// offset registers whose bits 63:16 are set, of which only the low word counts.
+fn bit_offsets_16() -> Vec<Vec<u8>> {
+    let mov_ecx = |value: u32| [&[0xb9][..], &value.to_le_bytes()].concat();
+    let mov_esi = |value: u32| [&[0xbe][..], &value.to_le_bytes()].concat();
+    let mov_rcx = |value: u64| [&[0x48, 0xb9][..], &value.to_le_bytes()].concat();
+    let mov_rsi = |value: u64| [&[0x48, 0xbe][..], &value.to_le_bytes()].concat();
+    vec![
+        vec![],
+        cat(&[&mov_ecx(5), &mov_esi(21)]),
+        cat(&[&mov_ecx(1000), &mov_esi(0x7fff)]),
+        cat(&[&mov_ecx(0xffff), &mov_esi(0x8000)]),
+        cat(&[&mov_rcx(0xabcd_0000_0005), &mov_rsi(0x1234_5678_8003)]),
+    ]
+}
+
+fn bit_tests_16() -> Vec<(&'static str, Vec<u8>)> {
+    let mut cases = Vec::new();
+    for offsets in bit_offsets_16() {
+        for (name, code) in BIT_TESTS_16 {
+            cases.push((*name, cat(&[&offsets, CMP_RAX_RBX, code, READ_FLAGS])));
+            cases.push((*name, cat(&[&offsets, code, code])));
+        }
+    }
+    cases
+}
+
+#[test]
+fn bit_tests_16_match_the_interpreter() {
+    run_cases(&bit_tests_16(), false);
+}
+
+/// The oracle itself: an offset of -1 (cx = 0xffff) names bit 15 of the word below the address.
+#[test]
+fn bts_word_with_offset_minus_one_sets_bit_15_of_the_word_below() {
+    const CARRY_FLAG: u64 = 1;
+    // mov ecx, 0xffff; bts word [rbx], cx; hlt
+    let code = warmed(&[0xb9, 0xff, 0xff, 0, 0, 0x66, 0x0f, 0xab, 0x0b, 0xf4]);
+    let below = SCRATCH + 0x100 - 2;
+    let result = run_checked(&code, |harness| {
+        setup(harness, 1);
+        harness.write(below, &[0, 0]);
+    });
+    assert_eq!(result.interpreter_stop, Stop::Halted);
+    assert_eq!(result.interpreter.read(below, 2), [0x00, 0x80]);
+    assert_eq!(result.interpreter.cpu.eflags_full() & CARRY_FLAG, 0);
+}
+
+/// The oracle itself: a 16-bit register bts changes one bit and keeps bits 63:16.
+#[test]
+fn bts_word_register_keeps_the_upper_bits() {
+    // mov rax, 0x1111_2222_3333_0000; mov ecx, 18; bts ax, cx; hlt
+    let code = warmed(&[
+        0x48, 0xb8, 0x00, 0x00, 0x33, 0x33, 0x22, 0x22, 0x11, 0x11, 0xb9, 18, 0, 0, 0, 0x66, 0x0f,
+        0xab, 0xc8, 0xf4,
+    ]);
+    let result = run_checked(&code, |harness| setup(harness, 1));
+    assert_eq!(result.interpreter_stop, Stop::Halted);
+    assert_eq!(result.interpreter.cpu.gpr[0], 0x1111_2222_3333_0004);
+}
+
+/// movzx and movsx into a 16-bit register (66 0f b6/b7/be/bf): bits 63:16 stay.
+const EXTENDS_16: &[(&str, &[u8])] = &[
+    ("movzx ax, cl", &[0x66, 0x0f, 0xb6, 0xc1]),
+    ("movzx dx, ah", &[0x66, 0x0f, 0xb6, 0xd4]),
+    ("movsx si, bh", &[0x66, 0x0f, 0xbe, 0xf7]),
+    ("movzx ax, sil", &[0x66, 0x40, 0x0f, 0xb6, 0xc6]),
+    (
+        "movzx r10w, byte [rbx+5]",
+        &[0x66, 0x44, 0x0f, 0xb6, 0x53, 0x05],
+    ),
+    ("movsx ax, byte [rbx+1]", &[0x66, 0x0f, 0xbe, 0x43, 0x01]),
+    ("movzx cx, word [rbx]", &[0x66, 0x0f, 0xb7, 0x0b]),
+    ("movsx dx, r9w", &[0x66, 0x41, 0x0f, 0xbf, 0xd1]),
+];
+
+#[test]
+fn extends_16_match_the_interpreter() {
+    run_table(EXTENDS_16);
+}
+
+const PUSHFW: &[u8] = &[0x66, 0x9c];
+const LEAVEW: &[u8] = &[0x66, 0xc9];
+const STD: &[u8] = &[0xfd];
+/// pop ax
+const POP_AX: &[u8] = &[0x66, 0x58];
+
+/// pushf and pushfw over flags from a lazy record (cmp), from a bit test (only CF changed, in
+/// `Cpu::eflags`) and with DF set, and leave with a 16-bit operand. pushfw and leavew run in the
+/// interpreter on every backend (see the aarch64 `pushf`); they are here so a lowering of them
+/// has its cases.
+fn flag_pushes() -> Vec<(&'static str, Vec<u8>)> {
+    let bt_rax_rcx: &[u8] = &[0x48, 0x0f, 0xa3, 0xc8];
+    let mut cases = Vec::new();
+    for (name, push) in [("pushf", PUSHF), ("pushfw", PUSHFW)] {
+        cases.push((name, cat(&[CMP_RAX_RBX, push])));
+        cases.push((name, cat(&[CMP_RAX_RBX, bt_rax_rcx, push])));
+        cases.push((name, cat(&[STD, CMP_RAX_RBX, push, POP_RAX])));
+        cases.push((name, cat(&[push, push, POP_AX])));
+    }
+    cases.push(("leavew", LEAVEW.to_vec()));
+    cases.push(("leavew after cmp", cat(&[CMP_RAX_RBX, LEAVEW, READ_FLAGS])));
+    cases
+}
+
+#[test]
+fn flag_pushes_and_leavew_match_the_interpreter() {
+    run_cases(&flag_pushes(), false);
+}
+
+/// A leavew whose load faults (rbp unmapped) changes neither rsp nor rbp.
+#[test]
+fn a_faulting_leavew_matches_the_interpreter() {
+    let result = run_checked(&warmed(&[0x66, 0xc9, 0xf4]), |harness| {
+        setup(harness, 1);
+        harness.cpu.gpr[5] = 0x7fff_ffff_f000;
+    });
+    assert!(matches!(result.interpreter_stop, Stop::Fault { .. }));
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn sixteen_bit_forms_run_without_the_interpreter() {
+    let mut forms: Vec<&[u8]> = BIT_TESTS_16.iter().map(|(_, code)| *code).collect();
+    forms.extend(EXTENDS_16.iter().map(|(_, code)| *code));
+    assert_lowered(&forms);
+}

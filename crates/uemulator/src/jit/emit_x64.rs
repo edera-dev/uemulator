@@ -1990,14 +1990,15 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
-    /// bt, bts, btr and btc (`operation`, `BIT_TEST`..`BIT_COMPLEMENT`) at 32 and 64 bits: CF
-    /// takes the selected bit, which the last three then set, clear or flip; every other flag
+    /// bt, bts, btr and btc (`operation`, `BIT_TEST`..`BIT_COMPLEMENT`) at 16, 32 and 64 bits:
+    /// CF takes the selected bit, which the last three then set, clear or flip; every other flag
     /// stays (the interpreter keeps them; the architecture leaves OF/SF/AF/PF undefined and ZF
     /// alone), so the flags are materialized first and CF is replaced in `Cpu::eflags` once the
     /// store has succeeded. With a register offset into memory the operand is the operand-size
     /// word at the address plus the sign-extended offset divided by the width, rounded down, as
     /// for a bit string. The host instruction then works on a register copy, which takes the
-    /// offset modulo the width just as the guest's register form does.
+    /// offset modulo the width just as the guest's register form does; a 16-bit operation runs at
+    /// 32 bits on the zero-extended word, so its offset is reduced modulo 16 first.
     fn bit_test(
         &mut self,
         insn: &Insn,
@@ -2020,7 +2021,7 @@ impl<'a> Gen<'a> {
                 // the rest.
                 self.read_reg(SAVED_OPERAND, insn.reg, false, size);
                 if !is64 {
-                    self.a.ext_rr(SAVED_OPERAND, SAVED_OPERAND, 4, true);
+                    self.a.ext_rr(SAVED_OPERAND, SAVED_OPERAND, size, true);
                 }
                 self.a.mov_rr(SCRATCH_A, SAVED_OPERAND, true);
                 self.a
@@ -2041,6 +2042,9 @@ impl<'a> Gen<'a> {
                 Some(offset) => self.a.mov_imm(OPERAND, offset as u64),
                 None => self.read_reg(OPERAND, insn.reg, false, size),
             }
+        }
+        if size == 2 {
+            self.a.alu_ri(AND, OPERAND, bits as i32 - 1, false);
         }
         self.a.bit_op_rr(operation, ACC, OPERAND, is64);
         self.a.setcc(B, carry);
@@ -2467,6 +2471,8 @@ impl<'a> Gen<'a> {
         // No LOCK prefix, nor a 67 one on a memory operand, so memory operands can use the
         // inline access path.
         let plain = addressing_ok && !insn.lock;
+        // A 66 prefix alone: a 16-bit operation (REX.W would have made it 64-bit).
+        let word = plain && insn.p66 && osz == 2;
         let mut store = false;
         match insn.op {
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg,
@@ -2619,15 +2625,17 @@ impl<'a> Gen<'a> {
             0xf7 if wide && plain && matches!(insn.reg & 7, GROUP3_DIV | GROUP3_IDIV) => {
                 self.divide(&insn, insn.reg & 7 == GROUP3_IDIV, next, insn_index, rip);
             }
-            // bt/bts/btr/btc r/m, r and r/m, imm8 at 32 and 64 bits
-            0x1a3 | 0x1ab | 0x1b3 | 0x1bb if wide && plain => {
+            // bt/bts/btr/btc r/m, r and r/m, imm8 at 16, 32 and 64 bits
+            0x1a3 | 0x1ab | 0x1b3 | 0x1bb if wide && plain || word => {
                 let (_, operation) = *BIT_TEST_REGISTER_OFFSET
                     .iter()
                     .find(|&&(op, _)| op == insn.op)
                     .unwrap();
                 store = self.bit_test(&insn, operation, None, next, insn_index, rip);
             }
-            BIT_TEST_IMMEDIATE if wide && plain && insn.reg & 7 >= GROUP8_FIRST_BIT_OP => {
+            BIT_TEST_IMMEDIATE
+                if (wide && plain || word) && insn.reg & 7 >= GROUP8_FIRST_BIT_OP =>
+            {
                 let operation = (insn.reg & 7) - GROUP8_FIRST_BIT_OP;
                 let offset = insn.imm as u8 & (8 * osz - 1);
                 store = self.bit_test(&insn, operation, Some(offset), next, insn_index, rip);
@@ -2944,8 +2952,9 @@ impl<'a> Gen<'a> {
                 }
                 self.st_gpr(insn.reg, VALUE);
             }
-            // movzx (0f b6, b7) / movsx (0f be, bf) from a byte (even opcode) or word source
-            0x1b6 | 0x1b7 | 0x1be | 0x1bf if wide && (!is_mem || plain) => {
+            // movzx (0f b6, b7) / movsx (0f be, bf) from a byte (even opcode) or word source; a
+            // 16-bit destination (66) keeps bits 63:16
+            0x1b6 | 0x1b7 | 0x1be | 0x1bf if (wide || word) && (!is_mem || plain) => {
                 let source_size: u8 = if insn.op & 1 == 0 { 1 } else { 2 };
                 let signed = insn.op >= 0x1b8;
                 if is_mem {
@@ -2961,7 +2970,7 @@ impl<'a> Gen<'a> {
                 if osz == 4 {
                     self.a.mov_rr(VALUE, VALUE, false);
                 }
-                self.st_gpr(insn.reg, VALUE);
+                self.write_reg(insn.reg, false, osz, VALUE);
             }
             // bsf/bsr (no prefix) and tzcnt/lzcnt (F3) at 32 and 64 bits
             0x1bc | 0x1bd if wide && plain && matches!(insn.rep, 0 | 1) => {
