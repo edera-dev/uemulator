@@ -149,6 +149,25 @@ pub(super) struct Entity {
     pub policy: Vec<u8>,
     /// `TPMA_OBJECT_userWithAuth`: a password or HMAC may stand in for the user role.
     pub user_with_auth: bool,
+    /// `TPMA_OBJECT_adminWithPolicy`: the ADMIN role needs a policy session.
+    pub admin_with_policy: bool,
+}
+
+impl Entity {
+    /// Whether a password or HMAC session (the authorization value) may act in this role.
+    fn value_allowed(&self, admin: bool) -> bool {
+        if admin {
+            !self.admin_with_policy
+        } else {
+            self.user_with_auth
+        }
+    }
+}
+
+/// Commands whose first handle is authorized in the ADMIN role (Part 3 lists them per
+/// command; of those this TPM implements, only `TPM2_ObjectChangeAuth`).
+fn admin_role(code: u32) -> bool {
+    code == CC_OBJECT_CHANGE_AUTH
 }
 
 /// What `authorize` found, for running the command and building its response.
@@ -197,6 +216,7 @@ impl Tpm {
             auth: auth.to_vec(),
             policy: Vec::new(),
             user_with_auth: true,
+            admin_with_policy: false,
         };
         match handle_type(handle) {
             HT_PCR => ((handle as usize) < super::engine::PCR_COUNT).then(|| simple(&[])),
@@ -213,6 +233,7 @@ impl Tpm {
                     auth: object.sensitive.auth.clone(),
                     policy: object.public.auth_policy.clone(),
                     user_with_auth: object.public.has(OBJECT_USER_WITH_AUTH),
+                    admin_with_policy: object.public.has(OBJECT_ADMIN_WITH_POLICY),
                 })
             }
             HT_NV_INDEX => {
@@ -222,6 +243,7 @@ impl Tpm {
                     auth: index.auth.clone(),
                     policy: index.auth_policy.clone(),
                     user_with_auth: true,
+                    admin_with_policy: false,
                 })
             }
             HT_HMAC_SESSION | HT_POLICY_SESSION => self.session(handle).map(|_| simple(&[])),
@@ -360,6 +382,7 @@ impl Tpm {
                 None
             };
             let session = self.loaded_session(entry.handle);
+            let admin = index == 0 && admin_role(command.code);
             if let Some(entity) = &entity {
                 let policy = session.is_some_and(|session| session.kind != SessionKind::Hmac);
                 if super::nv::nv_access_command(command.code) && index == 0 {
@@ -367,7 +390,7 @@ impl Tpm {
                 }
                 auths.push(entity.auth.clone());
                 let Some(session) = session else {
-                    if !entity.user_with_auth {
+                    if !entity.value_allowed(admin) {
                         return Err(session_error(RC_AUTH_UNAVAILABLE, number));
                     }
                     if trim_auth(&entry.hmac) != entity.auth {
@@ -387,6 +410,10 @@ impl Tpm {
                         .is_some_and(|code| code != command.code)
                     {
                         return Err(session_error(RC_POLICY_CC, number));
+                    }
+                    // Part 1, "ADMIN role": a policy for it must name the command.
+                    if admin && session.command_code != Some(command.code) {
+                        return Err(session_error(RC_POLICY_FAIL, number));
                     }
                     if session
                         .cp_hash
@@ -413,7 +440,7 @@ impl Tpm {
                         }
                         continue;
                     }
-                } else if !entity.user_with_auth {
+                } else if !entity.value_allowed(admin) {
                     return Err(session_error(RC_AUTH_UNAVAILABLE, number));
                 }
             }
@@ -496,6 +523,7 @@ impl Tpm {
                         auth: authorization.auths[index].clone(),
                         policy: Vec::new(),
                         user_with_auth: true,
+                        admin_with_policy: false,
                     })
                 })
             })

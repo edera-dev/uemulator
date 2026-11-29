@@ -1,6 +1,7 @@
 //! Objects (Part 1, "Object Structure Elements"; Part 3, "Object Commands"): RSA 2048 and ECC
 //! P-256 keys and sealed data, their public and sensitive areas, how a child's sensitive area is
-//! protected under its parent, and `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_Load`,
+//! protected under its parent, and `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_CreateLoaded`,
+//! `TPM2_Load`, `TPM2_ObjectChangeAuth`,
 //! `TPM2_ReadPublic`, `TPM2_Unseal`, `TPM2_EvictControl`, `TPM2_TestParms` and the two ECDH
 //! commands.
 //!
@@ -748,6 +749,10 @@ fn generate(
     Ok(Sensitive { auth, seed, secret })
 }
 
+fn is_hierarchy(handle: u32) -> bool {
+    matches!(handle, RH_OWNER | RH_ENDORSEMENT | RH_PLATFORM | RH_NULL)
+}
+
 /// Drops trailing zero bytes, as the TPM does to every authorization value it stores or
 /// compares (Part 1, "Authorization Values").
 pub(super) fn trim_auth(auth: &[u8]) -> Vec<u8> {
@@ -788,15 +793,24 @@ struct CreateInput {
 }
 
 impl Tpm {
+    /// The sensitive area and the template, then, when `with_creation` (all but
+    /// `TPM2_CreateLoaded`), `outsideInfo` and the creation PCR selection.
     fn read_create_input(
         &self,
         parameters: &mut Reader,
         parent: Option<&Public>,
+        with_creation: bool,
     ) -> Result<CreateInput, u32> {
         let sensitive_create = parameters.sized()?;
         let public = Public::read_sized(parameters, 2)?;
-        let outside_info = parameters.sized()?.to_vec();
-        let pcr_selection = self.read_pcr_selection(parameters, 4)?;
+        let (outside_info, pcr_selection) = if with_creation {
+            (
+                parameters.sized()?.to_vec(),
+                self.read_pcr_selection(parameters, 4)?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         end_of(parameters)?;
         check_template(&public, parent, 2)?;
         if outside_info.len() > hash::MAX_DIGEST_BYTES + 2 {
@@ -859,37 +873,14 @@ impl Tpm {
         hierarchy: u32,
         parameters: &mut Reader,
     ) -> Result<Response, u32> {
-        if !matches!(hierarchy, RH_OWNER | RH_ENDORSEMENT | RH_PLATFORM | RH_NULL) {
+        if !is_hierarchy(hierarchy) {
             return Err(handle_error(RC_VALUE, 1));
         }
-        let mut input = self.read_create_input(parameters, None)?;
+        let mut input = self.read_create_input(parameters, None, true)?;
         self.check_transient_room()?;
-        // The template (unique field as given) and the sensitive data pick the key: the same
-        // template under the same seed is the same key (Part 1, "Primary Objects").
-        let template_name = input.public.name();
-        let mut stream = KdfStream::new(
-            input.public.name_alg,
-            self.seed(hierarchy),
-            LABEL_PRIMARY,
-            &template_name,
-            &input.data,
-        )
-        .ok_or(parameter_error(RC_HASH, 2))?;
-        let sensitive = generate(
-            &mut input.public,
-            input.auth.clone(),
-            &input.data,
-            &mut |bytes| stream.fill(bytes),
-        )?;
-        let handle = self.allocate_transient();
+        let object = self.make_primary(hierarchy, &mut input)?;
+        let handle = object.handle;
         let hierarchy_name = hierarchy.to_be_bytes();
-        let object = Object::new(
-            handle,
-            hierarchy,
-            input.public.clone(),
-            sensitive,
-            &hierarchy_name,
-        );
         let mut writer = Writer::new();
         writer.sized(&object.public.bytes());
         self.creation_data(
@@ -908,9 +899,42 @@ impl Tpm {
         })
     }
 
-    pub(super) fn create(&mut self, parent: u32, parameters: &mut Reader) -> Result<Response, u32> {
-        let parent = self.storage_parent(parent)?;
-        let mut input = self.read_create_input(parameters, Some(&parent.public))?;
+    /// A primary object of `hierarchy` from the template, at a new transient handle (the
+    /// caller checked there is room). The template (unique field as given) and the sensitive
+    /// data pick the key: the same template under the same seed is the same key (Part 1,
+    /// "Primary Objects").
+    fn make_primary(&mut self, hierarchy: u32, input: &mut CreateInput) -> Result<Object, u32> {
+        let template_name = input.public.name();
+        let mut stream = KdfStream::new(
+            input.public.name_alg,
+            self.seed(hierarchy),
+            LABEL_PRIMARY,
+            &template_name,
+            &input.data,
+        )
+        .ok_or(parameter_error(RC_HASH, 2))?;
+        let sensitive = generate(
+            &mut input.public,
+            input.auth.clone(),
+            &input.data,
+            &mut |bytes| stream.fill(bytes),
+        )?;
+        let handle = self.allocate_transient();
+        Ok(Object::new(
+            handle,
+            hierarchy,
+            input.public.clone(),
+            sensitive,
+            &hierarchy.to_be_bytes(),
+        ))
+    }
+
+    /// A new child of `parent` (handle 0, not loaded) and its `TPM2B_PRIVATE`.
+    fn make_child(
+        &mut self,
+        parent: &Object,
+        input: &mut CreateInput,
+    ) -> Result<(Object, Vec<u8>), u32> {
         let sensitive = {
             let random = &mut self.random;
             generate(
@@ -928,6 +952,84 @@ impl Tpm {
             &parent.qualified_name,
         );
         let private = parent.wrap(&object.name, &object.sensitive_bytes());
+        Ok((object, private))
+    }
+
+    /// `TPM2_CreateLoaded`: `TPM2_CreatePrimary` when the parent is a hierarchy (then
+    /// `outPrivate` is empty, as a primary has none), otherwise `TPM2_Create` and `TPM2_Load` in
+    /// one, without creation data. `TPM2B_TEMPLATE` is a `TPMT_PUBLIC` for every kind of object
+    /// this TPM makes: only a derived object's template differs, and derivation parents are
+    /// refused as in `TPM2_Create`.
+    pub(super) fn create_loaded(
+        &mut self,
+        parent_handle: u32,
+        parameters: &mut Reader,
+    ) -> Result<Response, u32> {
+        let (object, private) = if is_hierarchy(parent_handle) {
+            let mut input = self.read_create_input(parameters, None, false)?;
+            self.check_transient_room()?;
+            (self.make_primary(parent_handle, &mut input)?, Vec::new())
+        } else {
+            let parent = self.storage_parent(parent_handle, 1)?;
+            let mut input = self.read_create_input(parameters, Some(&parent.public), false)?;
+            self.check_transient_room()?;
+            let (mut object, private) = self.make_child(&parent, &mut input)?;
+            object.handle = self.allocate_transient();
+            (object, private)
+        };
+        let mut writer = Writer::new();
+        writer.sized(&private);
+        writer.sized(&object.public.bytes());
+        writer.sized(&object.name);
+        let handle = object.handle;
+        self.objects.push(object);
+        Ok(Response {
+            handles: vec![handle],
+            parameters: writer,
+        })
+    }
+
+    /// `TPM2_ObjectChangeAuth`: the object again, under `parent`, with a new authorization
+    /// value. The loaded object keeps its old value; the caller loads the new private area to
+    /// use the new one. Authorization is the object's ADMIN role (`session.rs`).
+    pub(super) fn object_change_auth(
+        &mut self,
+        object_handle: u32,
+        parent_handle: u32,
+        parameters: &mut Reader,
+    ) -> Result<Response, u32> {
+        let new_auth = trim_auth(parameters.sized()?);
+        end_of(parameters)?;
+        let object = self
+            .object(object_handle)
+            .ok_or(handle_error(RC_HANDLE, 1))?;
+        if object.is_public_only() {
+            return Err(handle_error(RC_TYPE, 1));
+        }
+        let digest_bytes = hash::digest_len(object.public.name_alg).unwrap_or(0);
+        if new_auth.len() > digest_bytes {
+            return Err(parameter_error(RC_SIZE, 1));
+        }
+        let parent = self.storage_parent(parent_handle, 2)?;
+        // The reference implementation's check that `parent` is the object's parent: the
+        // qualified name it would give the object is the one the object has.
+        let expected = qualified_name(object.public.name_alg, &parent.qualified_name, &object.name);
+        if expected != object.qualified_name {
+            return Err(handle_error(RC_TYPE, 2));
+        }
+        let mut sensitive = object.sensitive.clone();
+        sensitive.auth = new_auth;
+        let bytes = marshal(|writer| sensitive.write(object.public.object_type, writer));
+        let private = parent.wrap(&object.name, &bytes);
+        let mut writer = Writer::new();
+        writer.sized(&private);
+        Ok(Response::with(writer))
+    }
+
+    pub(super) fn create(&mut self, parent: u32, parameters: &mut Reader) -> Result<Response, u32> {
+        let parent = self.storage_parent(parent, 1)?;
+        let mut input = self.read_create_input(parameters, Some(&parent.public), true)?;
+        let (object, private) = self.make_child(&parent, &mut input)?;
         let mut writer = Writer::new();
         writer.sized(&private);
         writer.sized(&object.public.bytes());
@@ -943,7 +1045,7 @@ impl Tpm {
     }
 
     pub(super) fn load(&mut self, parent: u32, parameters: &mut Reader) -> Result<Response, u32> {
-        let parent = self.storage_parent(parent)?;
+        let parent = self.storage_parent(parent, 1)?;
         let private = parameters.sized()?.to_vec();
         let public = Public::read_sized(parameters, 2)?;
         end_of(parameters)?;
@@ -974,11 +1076,11 @@ impl Tpm {
     }
 
     /// A loaded storage parent, cloned so the caller can go on to change `self`.
-    fn storage_parent(&self, handle: u32) -> Result<Object, u32> {
-        let parent = self.object(handle).ok_or(handle_error(RC_HANDLE, 1))?;
+    fn storage_parent(&self, handle: u32, number: u32) -> Result<Object, u32> {
+        let parent = self.object(handle).ok_or(handle_error(RC_HANDLE, number))?;
         // A public-only parent has no seed to protect children with.
         if !parent.public.is_storage_parent() || parent.is_public_only() {
-            return Err(handle_error(RC_TYPE, 1));
+            return Err(handle_error(RC_TYPE, number));
         }
         Ok(parent.clone())
     }

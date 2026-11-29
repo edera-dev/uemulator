@@ -21,6 +21,8 @@ mod key_tests;
 mod nv;
 mod object;
 #[cfg(test)]
+mod object_tests;
+#[cfg(test)]
 mod policy_tests;
 mod session;
 mod spec;

@@ -100,6 +100,7 @@ pub(super) const CC_STARTUP: u32 = 0x144;
 pub(super) const CC_SHUTDOWN: u32 = 0x145;
 pub(super) const CC_STIR_RANDOM: u32 = 0x146;
 pub(super) const CC_NV_READ: u32 = 0x14e;
+pub(super) const CC_OBJECT_CHANGE_AUTH: u32 = 0x150;
 pub(super) const CC_POLICY_SECRET: u32 = 0x151;
 pub(super) const CC_CREATE: u32 = 0x153;
 pub(super) const CC_ECDH_ZGEN: u32 = 0x154;
@@ -133,6 +134,7 @@ pub(super) const CC_HASH_SEQUENCE_START: u32 = 0x186;
 pub(super) const CC_POLICY_GET_DIGEST: u32 = 0x189;
 pub(super) const CC_TEST_PARMS: u32 = 0x18a;
 pub(super) const CC_POLICY_PASSWORD: u32 = 0x18c;
+pub(super) const CC_CREATE_LOADED: u32 = 0x191;
 pub(super) const CC_POLICY_AUTHORIZE_NV: u32 = 0x192;
 
 pub(super) const HT_PCR: u8 = 0x00;
