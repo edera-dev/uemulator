@@ -456,12 +456,21 @@ pub(crate) fn load_with_acpi<'r>(
 }
 
 /// The state for booting a disk's boot sector. The BIOS itself is host code, set up by
-/// `Cpu::bios_install` once the devices exist.
-pub(crate) fn load_bios() -> BootState {
-    BootState {
+/// `Cpu::bios_install` once the devices exist. With `acpi` the tables go where they go for the
+/// other boot paths: the RSDP at 0xE0000 is 16-byte aligned inside 0xE0000..0xFFFFF, where an
+/// OS without `acpi_rsdp_addr` scans. `DevConfig::acpi_tables` must then be set, or the BIOS's
+/// E820 reports the region as plain reserved and the ECAM window not at all.
+pub(crate) fn load_bios<'r>(
+    ram: impl Into<RamSpan<'r>>,
+    acpi: Option<&AcpiConfig>,
+) -> Result<BootState, Error> {
+    if let Some(config) = acpi {
+        acpi::install(ram, config)?;
+    }
+    Ok(BootState {
         mode: BootMode::Bios,
         ..Default::default()
-    }
+    })
 }
 
 /// Largest firmware image: it is mapped so that it ends at 1 MiB, below the video memory hole.

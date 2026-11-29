@@ -27,7 +27,7 @@ use super::exception::Exception;
 use super::flags::{CF, IF, ZF};
 use super::modes::real_mode_segment;
 use super::*;
-use crate::boot::e820_map;
+use crate::boot::{e820_map, e820_map_with_acpi};
 use crate::dev::pci::{CONFIG_ADDRESS_PORT, CONFIG_DATA_PORT};
 use crate::machine::ExitReason;
 
@@ -264,7 +264,15 @@ pub(crate) struct Bios {
     drives: usize,
     /// End of the flat RAM buffer, which is past the PCI hole when there is RAM above 4 GiB.
     ram_top: u64,
+    /// `boot::load_bios` put the ACPI tables at `acpi::REGION_BASE`: E820 reports them as ACPI
+    /// data and the ECAM window as reserved, as the direct boot's map does. Linux checks both
+    /// before it trusts the tables and MCFG.
+    acpi_tables: bool,
 }
+
+// The tables sit just below the stubs and the parameter tables `bios_install` writes into the
+// ROM segment; growing the region past 0xF0000 would overwrite them or be overwritten.
+const _: () = assert!(crate::acpi::REGION_BASE + crate::acpi::REGION_BYTES <= ROM_BASE);
 
 impl Cpu {
     fn reg16(&self, index: usize) -> u16 {
@@ -397,7 +405,8 @@ impl Cpu {
 
     /// Builds the interrupt vector table, the stubs, the BIOS data area and the timer, as a BIOS
     /// leaves them when it hands over to the boot loader. Needs the devices to exist.
-    pub(crate) fn bios_install(&mut self) {
+    /// `acpi_tables` says the ACPI tables are already in RAM, for the memory map.
+    pub(crate) fn bios_install(&mut self, acpi_tables: bool) {
         let drives = self.dev.lock().disk_count();
         let ram_top = self.ram.len() as u64;
         self.bios = Some(Box::new(Bios {
@@ -407,6 +416,7 @@ impl Cpu {
             column: 0,
             drives,
             ram_top,
+            acpi_tables,
         }));
         for vector in 0..VECTOR_COUNT {
             let offset = STUB_OFFSET + vector * STUB_STRIDE;
@@ -1253,7 +1263,14 @@ impl Cpu {
                 self.set_reg16(RDX, high as u16);
                 self.set_returned_flag(CF, false);
             }
-            (_, _) if self.gpr[RAX] as u16 == 0xe820 => self.bios_memory_map(ram_top),
+            (_, _) if self.gpr[RAX] as u16 == 0xe820 => {
+                let map = if self.bios.as_ref().is_some_and(|bios| bios.acpi_tables) {
+                    e820_map_with_acpi(ram_top)
+                } else {
+                    e820_map(ram_top)
+                };
+                self.bios_memory_map(&map)
+            }
             // Not supported: get configuration, APM, the Intel speed-step and target-mode probes,
             // device wait, keyboard intercept.
             (function, _) => {
@@ -1266,8 +1283,7 @@ impl Cpu {
     }
 
     /// `int 15h` AX=E820h: one entry of the memory map per call, EBX continuing.
-    fn bios_memory_map(&mut self, ram_top: u64) {
-        let map = e820_map(ram_top);
+    fn bios_memory_map(&mut self, map: &[(u64, u64, u32)]) {
         let index = self.gpr[RBX] as u32 as usize;
         if self.gpr[RDX] as u32 != SMAP
             || index >= map.len()
@@ -1392,7 +1408,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        harness.cpu.bios_install();
+        harness.cpu.bios_install(false);
         harness
     }
 
@@ -1680,6 +1696,78 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(last[8..16].try_into().unwrap()),
             harness.cpu.ram.len() as u64 - ONE_MIB
+        );
+    }
+
+    /// Every entry `int 15h` E820 hands out, walking EBX until it comes back zero.
+    fn walk_memory_map(harness: &mut Harness) -> Vec<(u64, u64, u32)> {
+        let mut entries = Vec::new();
+        loop {
+            run_to_halt(harness);
+            assert!(!carry(harness));
+            let entry = harness.read(BUFFER, 20);
+            entries.push((
+                u64::from_le_bytes(entry[0..8].try_into().unwrap()),
+                u64::from_le_bytes(entry[8..16].try_into().unwrap()),
+                u32::from_le_bytes(entry[16..20].try_into().unwrap()),
+            ));
+            let next = harness.cpu.gpr[RBX] as u32;
+            if next == 0 {
+                return entries;
+            }
+            harness.cpu.gpr[RAX] = 0xe820;
+            harness.cpu.gpr[RBX] = next as u64;
+            harness.cpu.gpr[RCX] = 24;
+            harness.cpu.gpr[RDX] = SMAP as u64;
+            harness.cpu.gpr[RDI] = BUFFER;
+            harness.cpu.halted = false;
+            harness.cpu.rip = 0x7c00 + MEMORY_MAP.len() as u64 - 1 - 2;
+        }
+    }
+
+    #[test]
+    fn with_acpi_tables_the_memory_map_keeps_them_and_the_ecam_out_of_usable_ram() {
+        let mut harness = Harness::real_with_devices(
+            &MEMORY_MAP,
+            DevConfig {
+                disks: vec![Disk::memory(patterned_disk())],
+                ..Default::default()
+            },
+        );
+        harness.cpu.bios_install(true);
+        let map = walk_memory_map(&mut harness);
+        let tables = (crate::acpi::REGION_BASE, crate::acpi::REGION_BYTES);
+        assert!(
+            map.contains(&(tables.0, tables.1, crate::boot::E820_ACPI)),
+            "{map:x?}"
+        );
+        let (ecam_base, ecam_bytes) = crate::acpi::ECAM_RANGE;
+        assert!(
+            map.contains(&(ecam_base, ecam_bytes, crate::boot::E820_RESERVED)),
+            "{map:x?}"
+        );
+        let overlaps = |(base, size): (u64, u64), other: (u64, u64)| {
+            base < other.0 + other.1 && other.0 < base + size
+        };
+        for &(base, size, kind) in &map {
+            if kind == crate::boot::E820_RAM {
+                assert!(!overlaps((base, size), tables), "{map:x?}");
+                assert!(
+                    !overlaps((base, size), (ROM_BASE, ONE_MIB - ROM_BASE)),
+                    "{map:x?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_acpi_tables_the_memory_map_has_no_acpi_entry() {
+        let mut harness = machine_with(patterned_disk(), &MEMORY_MAP);
+        let map = walk_memory_map(&mut harness);
+        assert!(
+            map.iter()
+                .all(|&(_, _, kind)| kind != crate::boot::E820_ACPI),
+            "{map:x?}"
         );
     }
 
@@ -1983,7 +2071,7 @@ mod tests {
             },
         );
         harness.cpu.reset_to_real_mode();
-        harness.cpu.bios_install();
+        harness.cpu.bios_install(false);
         harness.cpu.bios_boot();
         assert_eq!(harness.cpu.rip, 0x7c00);
         assert_eq!(harness.cpu.seg[SEG_CS].sel, 0);
@@ -2005,7 +2093,7 @@ mod tests {
             },
         );
         harness.cpu.reset_to_real_mode();
-        harness.cpu.bios_install();
+        harness.cpu.bios_install(false);
         harness.cpu.bios_boot();
         assert!(harness.cpu.halted);
         assert!(
