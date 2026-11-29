@@ -3184,6 +3184,99 @@ impl<'a> Gen<'a> {
         self.end();
     }
 
+    /// div and idiv r/m8 (ax by r/m8, quotient to al and remainder to ah) and r/m16 (dx:ax by
+    /// r/m16, to ax and dx), merged into the registers' other bits by narrow stores; the flags
+    /// and the fused locals stay, as in `divide`. The dividend has at most 32 bits, so the
+    /// 64-bit division of the extended operands only traps on a zero divisor: it runs with 1 in
+    /// its place, and a zero divisor or a quotient outside the operand width goes to the
+    /// interpreter, which raises #DE.
+    fn divide_narrow(
+        &mut self,
+        insn: &Insn,
+        size: u8,
+        signed: bool,
+        next: u64,
+        index: u32,
+        rip: u64,
+    ) {
+        let bits = 8 * size as i64;
+        let extend = |size: u8| match size {
+            1 => op::I64_EXTEND8_S,
+            2 => op::I64_EXTEND16_S,
+            _ => op::I64_EXTEND32_S,
+        };
+        // VALUE = divisor, SCRATCH = dividend, SLOT = whether the divisor is zero, SCRATCH_B =
+        // quotient
+        if insn.md == MODRM_MOD_REGISTER {
+            let (reg, high) = Self::named_register(insn, insn.rm, size);
+            self.read_reg(reg, high, size);
+        } else {
+            self.ea(insn, next);
+            self.mem_load(size, false, index, rip, false);
+        }
+        if signed {
+            self.c.op(extend(size));
+        }
+        self.c.local_set(VALUE);
+        if size == 1 {
+            self.read_reg(GUEST_RAX, false, 2);
+            if signed {
+                self.c.op(extend(2));
+            }
+        } else {
+            self.read_reg(GUEST_RDX, false, 2);
+            self.c.i64_const(16).op(op::I64_SHL);
+            self.read_reg(GUEST_RAX, false, 2);
+            self.c.op(op::I64_OR);
+            if signed {
+                self.c.op(extend(4));
+            }
+        }
+        self.c.local_set(SCRATCH);
+        self.c.local_get(VALUE).op(op::I64_EQZ).local_set(SLOT);
+        self.c
+            .local_get(SCRATCH)
+            .i64_const(1)
+            .local_get(VALUE)
+            .local_get(SLOT)
+            .op(op::SELECT)
+            .op(if signed { op::I64_DIV_S } else { op::I64_DIV_U })
+            .local_set(SCRATCH_B);
+        self.c.local_get(SLOT).op(op::I32_EQZ);
+        if signed {
+            self.c
+                .local_get(SCRATCH_B)
+                .op(extend(size))
+                .local_get(SCRATCH_B)
+                .op(op::I64_EQ);
+        } else {
+            self.c
+                .local_get(SCRATCH_B)
+                .i64_const(bits)
+                .op(op::I64_SHR_U)
+                .op(op::I64_EQZ);
+        }
+        self.c.op(op::I32_AND).begin_if(BLOCK_VOID);
+        // remainder = dividend - quotient * divisor
+        self.c
+            .local_get(SCRATCH)
+            .local_get(SCRATCH_B)
+            .local_get(VALUE)
+            .op(op::I64_MUL)
+            .op(op::I64_SUB)
+            .local_set(SCRATCH);
+        if size == 1 {
+            self.write_reg(GUEST_RAX, false, 1, SCRATCH_B);
+            self.write_reg(GUEST_RAX, true, 1, SCRATCH);
+        } else {
+            self.write_reg(GUEST_RAX, false, 2, SCRATCH_B);
+            self.write_reg(GUEST_RDX, false, 2, SCRATCH);
+        }
+        self.c.op(op::ELSE);
+        self.helper_in_branch(index as usize, rip);
+        self.end();
+    }
+
     /// pause: nothing with one vCPU; with more, `helper_pause`, which may ask the block to end
     /// (so the exit check follows). In an SVM guest the interpreter runs it: the intercept and
     /// its pause filter. Touches neither the flags nor the fused locals.
@@ -4199,6 +4292,15 @@ impl<'a> Gen<'a> {
             // group 3 /6 div and /7 idiv r/m at 32 and 64 bits
             0xf7 if wide && plain && matches!(insn.reg & 7, GROUP3_DIV | GROUP3_IDIV) => {
                 self.divide(&insn, insn.reg & 7 == GROUP3_IDIV, next, k, rip);
+            }
+            // group 3 /6 div and /7 idiv r/m8, and r/m16 (66, no REX.W)
+            0xf6 | 0xf7
+                if plain
+                    && (insn.op == 0xf6 || osz == 2)
+                    && matches!(insn.reg & 7, GROUP3_DIV | GROUP3_IDIV) =>
+            {
+                let size = if insn.op == 0xf6 { 1 } else { 2 };
+                self.divide_narrow(&insn, size, insn.reg & 7 == GROUP3_IDIV, next, k, rip);
             }
             // bt/bts/btr/btc r/m, r and r/m, imm8 at 16, 32 and 64 bits
             0x1a3 | 0x1ab | 0x1b3 | 0x1bb if wide && plain || word => {

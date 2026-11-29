@@ -2599,6 +2599,70 @@ impl<'a> Gen<'a> {
         self.live = None;
     }
 
+    /// div and idiv r/m8 (ax by r/m8, quotient to al and remainder to ah) and r/m16 (dx:ax by
+    /// r/m16, to ax and dx), merged into the registers' other bits; the flags stay, as in
+    /// `divide`. The dividend has at most 32 bits, so one 64-bit host division of the extended
+    /// operands is exact and cannot overflow; a zero divisor and a quotient outside the operand
+    /// width go to the interpreter, which raises #DE (aarch64's division would return 0 for the
+    /// first rather than trap).
+    fn divide_narrow(
+        &mut self,
+        insn: &Insn,
+        size: u8,
+        signed: bool,
+        next_rip: u64,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        // `write_reg` clobbers SCRATCH_C, so neither result may live there.
+        let (divisor, dividend, quotient, remainder) = (1, 0, SCRATCH_B, SCRATCH_A);
+        let extend = |asm: &mut Asm, rd: u32, rn: u32, size: u8| match (size, signed) {
+            (1, true) => asm.sxtb(rd, rn, true),
+            (1, false) => asm.uxtb(rd, rn),
+            (2, true) => asm.sxth(rd, rn, true),
+            (2, false) => asm.uxth(rd, rn),
+            (_, true) => asm.sxtw(rd, rn),
+            (_, false) => asm.uxtw(rd, rn),
+        };
+        if insn.md == MODRM_MOD_REGISTER {
+            let (reg, high) = Self::named_register(insn, insn.rm, size);
+            self.read_reg(divisor, reg, high);
+        } else {
+            self.effective_address(insn, next_rip, ADDRESS);
+            self.mem_load(divisor, size, false, insn_index, rip);
+        }
+        extend(&mut self.asm, divisor, divisor, size);
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
+        self.load_gpr(dividend, RAX);
+        if size == 1 {
+            extend(&mut self.asm, dividend, dividend, 2);
+        } else {
+            self.load_gpr(remainder, RDX);
+            self.asm.uxth(dividend, dividend);
+            self.asm.bfi(dividend, remainder, 16, 16, true);
+            extend(&mut self.asm, dividend, dividend, 4);
+        }
+        self.asm.cbz(divisor, slow, true);
+        if signed {
+            self.asm.sdiv(quotient, dividend, divisor, true);
+        } else {
+            self.asm.udiv(quotient, dividend, divisor, true);
+        }
+        extend(&mut self.asm, VALUE, quotient, size);
+        self.asm.cmp(VALUE, quotient, true);
+        self.asm.b_cond(NE, slow);
+        self.asm.msub(remainder, quotient, divisor, dividend, true);
+        if size == 1 {
+            self.asm.bfi(quotient, remainder, HIGH_BYTE_SHIFT, 8, true);
+            self.write_reg(RAX, false, 2, quotient);
+        } else {
+            self.write_reg(RAX, false, 2, quotient);
+            self.write_reg(RDX, false, 2, remainder);
+        }
+        self.asm.bind(resume);
+        self.live = None;
+    }
+
     /// bt, bts, btr and btc (`operation` 0..3) at 16, 32 and 64 bits: CF takes the selected bit,
     /// which the last three then set, clear or flip; every other flag stays (the interpreter
     /// keeps them; the architecture leaves OF/SF/AF/PF undefined and ZF alone), so the flags are
@@ -3261,6 +3325,22 @@ impl<'a> Gen<'a> {
             0xf7 if wide_operand && plain && matches!(insn.reg & 7, GROUP3_DIV | GROUP3_IDIV) => {
                 self.divide(
                     &insn,
+                    insn.reg & 7 == GROUP3_IDIV,
+                    next_rip,
+                    insn_index,
+                    rip,
+                );
+            }
+            // group 3 /6 div and /7 idiv r/m8, and r/m16 (66, no REX.W)
+            0xf6 | 0xf7
+                if plain
+                    && (insn.op == 0xf6 || operand_size == 2)
+                    && matches!(insn.reg & 7, GROUP3_DIV | GROUP3_IDIV) =>
+            {
+                let size = if insn.op == 0xf6 { 1 } else { 2 };
+                self.divide_narrow(
+                    &insn,
+                    size,
                     insn.reg & 7 == GROUP3_IDIV,
                     next_rip,
                     insn_index,
