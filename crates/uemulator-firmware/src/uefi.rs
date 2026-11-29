@@ -558,6 +558,10 @@ pub mod memory_attribute {
     pub const UNCACHEABLE: u64 = 1;
     pub const WRITE_BACK: u64 = 8;
     pub const RUNTIME: u64 = 1 << 63;
+    /// `EFI_MEMORY_XP`: not executable.
+    pub const XP: u64 = 0x4000;
+    /// `EFI_MEMORY_RO`: read-only.
+    pub const RO: u64 = 0x2_0000;
 }
 
 pub const ALLOCATE_ANY_PAGES: u32 = 0;

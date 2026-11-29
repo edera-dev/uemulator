@@ -22,6 +22,7 @@ mod hypervisor;
 mod keymap;
 mod keys;
 mod load_option;
+mod memory_attributes;
 mod memory_map;
 mod mtrr;
 mod pci_access;
