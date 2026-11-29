@@ -141,8 +141,8 @@ const DR7_FIXED_ONE: u64 = 0x400;
 /// otherwise; DR8-DR15 do not exist.
 const DR4: usize = 4;
 const DR5: usize = 5;
-const DR6: usize = 6;
-const DR7: usize = 7;
+pub(crate) const DR6: usize = 6;
+pub(crate) const DR7: usize = 7;
 const DEBUG_REGISTER_COUNT: usize = 8;
 
 pub(crate) const EFER_SCE: u64 = 1 << 0;

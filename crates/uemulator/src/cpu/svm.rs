@@ -4879,6 +4879,33 @@ mod tests {
     }
 
     #[test]
+    fn a_debugger_read_of_an_unreadable_x2apic_msr_is_refused_instead_of_exiting() {
+        // The guest runs `nop` (cpuid exits it); stop on the first guest instruction.
+        for (x2apic, msr, refused) in [
+            (true, 0x80b, true),   // EOI: write-only, a read is AVIC_NOACCEL
+            (true, 0x802, false),  // ID: the backing page answers
+            (true, 0x277, false),  // not an x2APIC MSR
+            (false, 0x80b, false), // plain AVIC: the processor's own MSR
+        ] {
+            let mut h = avic_rig(&[0x90, 0x0f, 0xa2], ASM_CPUID, &[], x2apic);
+            while h.cpu.svm.guest.is_none() {
+                match h.cpu.before_step() {
+                    BeforeStep::Execute => {}
+                    _ => panic!("not executing"),
+                }
+                h.cpu.icount += 1;
+                let result = h.cpu.dispatch_step();
+                assert!(h.cpu.after_step(result).is_none());
+            }
+            assert_eq!(
+                h.cpu.avic_x2apic_read_would_exit(msr),
+                refused,
+                "x2avic {x2apic} msr {msr:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn with_v_intr_masking_the_guests_cr8_is_its_virtual_tpr() {
         // mov eax, 7; mov cr8, rax; mov rbx, cr8; cpuid
         let code = [

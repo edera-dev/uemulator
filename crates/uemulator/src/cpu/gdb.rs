@@ -113,9 +113,7 @@ const X87_EXPONENT_MASK: u16 = 0x7fff;
 const X87_INTEGER_BIT: u64 = 1 << 63;
 const FSW_TOP_SHIFT: u32 = 11;
 const X87_REGISTERS: usize = 8;
-/// Slots of DR6 and DR7 in `Cpu::dr`.
-const DR6_INDEX: usize = 6;
-const DR7_INDEX: usize = 7;
+pub(crate) use super::sys::{DR6, DR7};
 
 /// One register of the target description.
 pub(crate) struct Register {
@@ -531,8 +529,8 @@ impl Cpu {
             REG_CR8 => (tpr >> CR8_TPR_SHIFT) as u128,
             REG_EFER => self.efer as u128,
             REG_DR0..=REG_DR3 => self.dr[register - REG_DR0] as u128,
-            REG_DR6 => self.dr[DR6_INDEX] as u128,
-            REG_DR7 => self.dr[DR7_INDEX] as u128,
+            REG_DR6 => self.dr[DR6] as u128,
+            REG_DR7 => self.dr[DR7] as u128,
             REG_YMM0H..REG_XMM16 => self.ymm_hi[register - REG_YMM0H],
             REG_XMM16..REG_YMM16H => self.zmm_extra[register - REG_XMM16][0],
             REG_YMM16H..REG_K0 => self.zmm_extra[register - REG_YMM16H][1],
@@ -573,8 +571,8 @@ impl Cpu {
                     || value & !(EFLAGS_DEFINED | flags::RESERVED_ONE) != 0
             }
             REG_MXCSR => value as u32 & !fpu::MXCSR_VALID_BITS != 0,
-            REG_DR6 => !sys::debug_register_value_is_valid(DR6_INDEX, value as u64),
-            REG_DR7 => !sys::debug_register_value_is_valid(DR7_INDEX, value as u64),
+            REG_DR6 => !sys::debug_register_value_is_valid(DR6, value as u64),
+            REG_DR7 => !sys::debug_register_value_is_valid(DR7, value as u64),
             _ => false,
         }
     }
@@ -625,8 +623,8 @@ impl Cpu {
             REG_CR2 => self.cr2 = value64,
             REG_DR0..=REG_DR3 => self.dr[register - REG_DR0] = value64,
             // Checked above, so the write cannot fault; it applies the fixed bits as MOV DR does.
-            REG_DR6 => _ = self.write_debug_register(DR6_INDEX, value64),
-            REG_DR7 => _ = self.write_debug_register(DR7_INDEX, value64),
+            REG_DR6 => _ = self.write_debug_register(DR6, value64),
+            REG_DR7 => _ = self.write_debug_register(DR7, value64),
             REG_YMM0H..REG_XMM16 => self.ymm_hi[register - REG_YMM0H] = value,
             REG_XMM16..REG_YMM16H => self.zmm_extra[register - REG_XMM16][0] = value,
             REG_YMM16H..REG_K0 => self.zmm_extra[register - REG_YMM16H][1] = value,

@@ -342,6 +342,17 @@ impl Cpu {
         Some(Ok(value))
     }
 
+    /// Whether `rdmsr` of x2APIC MSR `msr` would leave the guest for the hypervisor (x2AVIC, and
+    /// a register the backing page cannot read). A debugger's read must not do that.
+    pub(crate) fn avic_x2apic_read_would_exit(&self, msr: u32) -> bool {
+        (crate::dev::apic::X2APIC_MSR_FIRST..=crate::dev::apic::X2APIC_MSR_LAST).contains(&msr)
+            && self.avic().is_some_and(|avic| avic.x2apic)
+            && !readable(
+                ((msr - X2APIC_MSR_BASE) as u64) << X2APIC_OFFSET_SHIFT,
+                true,
+            )
+    }
+
     /// WRMSR of an x2APIC register in a guest with x2AVIC (`None` otherwise). The ICR is one
     /// 64-bit register with a 32-bit destination; EOI and SELF_IPI take only valid values
     /// without an exit (the hypervisor raises the #GP for the others).
