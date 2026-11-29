@@ -32,19 +32,25 @@ export function baseKeyOrNull(drive, page = location.href) {
 
 // What a URL drive's server says identifies its current content (ETag, else Last-Modified), ""
 // when the server answers but says nothing the page can read (no validator, a cross-origin server
-// that does not expose them, a server that does not do HEAD), and null when the check itself
-// failed (a network error, a 5xx or 429): the caller must not guess then, since a locator that
-// lost its validator would no longer match the overlay saved under it. A URL alone does not tell
-// a rebuilt image from the old one of the same size.
+// that does not expose them), and null when the check itself failed (a network error, a 4xx or
+// 5xx): the caller must not guess then, since a locator that lost its validator would no longer
+// match the overlay saved under it. It asks for the first byte with a Range GET, the request the
+// worker reads the disk with, not HEAD: a server may refuse HEAD (a URL presigned for GET, a CORS
+// rule allowing only GET) and still serve the disk. A server that ignores Range sends the whole
+// image, so the body is cancelled as soon as the headers are in. A URL alone does not tell a
+// rebuilt image from the old one of the same size.
 export async function urlValidator(url) {
+  const controller = new AbortController();
   try {
-    const response = await fetch(url, { method: "HEAD", cache: "no-cache" });
-    if (response.status === 405 || response.status === 501) return "";
+    const response = await fetch(url, { headers: { Range: "bytes=0-0" }, cache: "no-cache", signal: controller.signal });
     if (!response.ok) return null;
     const etag = response.headers.get("ETag")?.replace(/^W\//, "");
-    return etag ? `etag:${etag}` : response.headers.has("Last-Modified") ? `modified:${response.headers.get("Last-Modified")}` : "";
+    const modified = response.headers.get("Last-Modified");
+    return etag ? `etag:${etag}` : modified ? `modified:${modified}` : "";
   } catch {
     return null;
+  } finally {
+    controller.abort();
   }
 }
 
