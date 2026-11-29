@@ -158,7 +158,8 @@ fn hmac_failures_count_and_policies_without_the_value_do_not() {
 
 #[test]
 fn a_wrong_lockout_value_shuts_the_lockout_hierarchy_out_for_a_while() {
-    let mut client = Client::new(store());
+    let store = store();
+    let mut client = Client::new(store.clone());
     client
         .call(
             CC_HIERARCHY_CHANGE_AUTH,
@@ -180,4 +181,19 @@ fn a_wrong_lockout_value_shuts_the_lockout_hierarchy_out_for_a_while() {
     lock_reset(&mut client, b"lk").unwrap();
     // Shutting out the lockout hierarchy never touched the count of object failures.
     assert_eq!(property(&mut client, PT_LOCKOUT_COUNTER), 0);
+
+    // A reboot does not end it: the recovery time counts again from the reset.
+    assert!(lock_reset(&mut client, b"no").is_err());
+    let mut client = Client::new(store.clone());
+    assert_eq!(lock_reset(&mut client, b"lk").err(), Some(RC_LOCKOUT));
+    client.now_ns = 20 * SECOND;
+    lock_reset(&mut client, b"lk").unwrap();
+
+    // With no recovery time, only a reset ends it.
+    parameters(&mut client, b"lk", 3, 10, 0);
+    assert!(lock_reset(&mut client, b"no").is_err());
+    client.now_ns = 1000 * SECOND;
+    assert_eq!(lock_reset(&mut client, b"lk").err(), Some(RC_LOCKOUT));
+    let mut client = Client::new(store);
+    lock_reset(&mut client, b"lk").unwrap();
 }
