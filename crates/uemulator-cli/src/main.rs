@@ -759,11 +759,12 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
                 firmware.firmware,
                 None,
             )?;
+            // Before the download: a failed one ends the command, and `quick boot` takes no keys.
+            change_secure_boot_keys(&machine, secure_boot_change.as_ref())?;
             machines::fetch_artifacts(&machine, quick::download).map_err(|e| {
                 format!("{e}\nmachine {name} was created; `quick boot {name}` retries the download")
             })?;
             eprint!("{}", machines::describe(&machine));
-            change_secure_boot_keys(&machine, secure_boot_change.as_ref())?;
             if !boot {
                 return Ok(None);
             }
