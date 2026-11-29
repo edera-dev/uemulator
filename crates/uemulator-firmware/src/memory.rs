@@ -194,6 +194,55 @@ pub fn free_pages(address: u64, pages: u64) -> bool {
     MAP.get().free(address, pages).is_ok()
 }
 
+unsafe extern "C" {
+    /// `link.ld`'s symbols: the image, and where its writable part starts (page-aligned).
+    static __image_start: u8;
+    static __data_start: u8;
+    static __image_end: u8;
+}
+
+/// Room for the memory attributes table: far more runtime regions than a boot makes.
+const ATTRIBUTES_TABLE_ENTRIES: usize = 128;
+const ATTRIBUTES_TABLE_BYTES: usize =
+    crate::memory_attributes::HEADER_BYTES + ATTRIBUTES_TABLE_ENTRIES * MEMORY_DESCRIPTOR_STRIDE;
+#[repr(align(8))]
+struct AttributesTable([u8; ATTRIBUTES_TABLE_BYTES]);
+/// In the image (data, so the table is itself described as non-executable runtime memory) so
+/// that rewriting it at `ExitBootServices` allocates nothing.
+static ATTRIBUTES_TABLE: Global<AttributesTable> =
+    Global::new(AttributesTable([0; ATTRIBUTES_TABLE_BYTES]));
+
+/// (Re)writes `EFI_MEMORY_ATTRIBUTES_TABLE` from the map as it is now and publishes it, or
+/// withdraws it if the map has outgrown it: the table must describe every runtime region. Allocates nothing, so `ExitBootServices` can
+/// call it last, when the map is the one the OS has.
+pub fn publish_attributes_table() {
+    use crate::memory_attributes::{self, KnownCode};
+    let (image, data, end) = (
+        ptr::addr_of!(__image_start) as u64,
+        ptr::addr_of!(__data_start) as u64,
+        ptr::addr_of!(__image_end) as u64,
+    );
+    let firmware = [
+        KnownCode {
+            start: image,
+            end: data,
+            protection: crate::uefi::memory_attribute::RO,
+        },
+        KnownCode {
+            start: data,
+            end,
+            protection: crate::uefi::memory_attribute::XP,
+        },
+    ];
+    let table = &mut ATTRIBUTES_TABLE.get().0;
+    let pointer = match memory_attributes::write(table, MAP.get().regions(), &firmware) {
+        Some(_) => table.as_mut_ptr().cast::<c_void>(),
+        None => ptr::null_mut(),
+    };
+    let _ =
+        crate::tables::install_configuration(crate::uefi::guids::MEMORY_ATTRIBUTES_TABLE, pointer);
+}
+
 pub fn enter_runtime_mode() {
     RUNTIME_MODE.store(true, Ordering::SeqCst);
     RUNTIME_USED.store(0, Ordering::SeqCst);

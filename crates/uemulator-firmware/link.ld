@@ -18,7 +18,13 @@ SECTIONS
     .rodata : ALIGN(16) { *(.rodata .rodata.*) }
     /* Rust's default relocation model reaches other symbols through the GOT; with a static link
        its entries are plain addresses, filled in by the linker. */
-    .data : ALIGN(16) { *(.data .data.*) *(.got .got.*) }
+    /* Everything above is never written once the image is loaded, everything from here on may
+       be: the memory attributes table (memory_attributes.rs) has the OS map the first part
+       read-only and the rest non-executable, so the boundary must be a page boundary. */
+    .data : ALIGN(4096) {
+        __data_start = .;
+        *(.data .data.*) *(.got .got.*)
+    }
     .bss : ALIGN(4096) {
         __bss_start = .;
         *(.bss .bss.*) *(COMMON)

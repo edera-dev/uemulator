@@ -117,6 +117,8 @@ pub fn init(handoff: &Handoff) {
     crate::serial::trace!("display and keyboard done");
     crate::pci_io::install(handoff);
     crate::serial::trace!("pci i/o done");
+    // Published now so loaders see it; `ExitBootServices` rewrites it from the final map.
+    crate::memory::publish_attributes_table();
     tables::seal_all();
 }
 

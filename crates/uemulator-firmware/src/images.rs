@@ -411,6 +411,8 @@ extern "efiapi" fn exit_boot_services(_image: Handle, map_key: usize) -> Status 
     if map_key != memory::map_key() {
         return INVALID_PARAMETER;
     }
+    // The map is final now: the table must describe the runtime regions the OS was given.
+    memory::publish_attributes_table();
     disks::shutdown();
     crate::virtio_input::shutdown();
     console::detach();
