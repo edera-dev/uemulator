@@ -546,13 +546,21 @@ async function boot(message) {
   const cmdlinePtr = upload(cmdline);
   for (const source of message.disks ?? []) {
     const index = diskSources.push(source) - 1;
-    const overlay = diskMode(source) === DISK_MODE.OVERLAY ? await keptOverlay(source) : null;
+    let overlay = diskMode(source) === DISK_MODE.OVERLAY ? await keptOverlay(source) : null;
+    // Chromium 102-107 and older WebKit answer getSize, flush and close with Promises, which
+    // the library's synchronous calls cannot use: keep such a disk's writes in memory instead.
+    const overlaySize = overlay?.getSize();
+    if (overlay && typeof overlaySize !== "number") {
+      try { await overlay.close(); } catch { /* released with the worker */ }
+      postMessage({ type: "notice", text: `${source.label ?? "disk"}: this browser cannot save changes synchronously; they stay in memory` });
+      overlay = null;
+    }
     let failed;
     if (overlay) {
       const locator = new TextEncoder().encode(source.overlay.locator);
       const overlayIndex = diskSources.push({ handle: overlay }) - 1;
       failed = wasm.uw_add_persistent_disk(
-        index, diskLength(source), overlayIndex, overlay.getSize(), upload(locator), locator.length,
+        index, diskLength(source), overlayIndex, overlaySize, upload(locator), locator.length,
       );
     } else {
       failed = wasm.uw_add_disk(index, diskLength(source), diskMode(source));

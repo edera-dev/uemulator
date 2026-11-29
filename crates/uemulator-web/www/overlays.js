@@ -20,11 +20,38 @@ async function sha256Hex(text) {
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-// { name, locator } for a drive's base key: the overlay's file name in DIRECTORY and the
-// locator `uw_add_persistent_disk` records.
-export async function overlayFor(key) {
-  const hash = await sha256Hex(key);
-  return { name: `${hash}.udisk`, locator: key.length <= MAX_LOCATOR_CHARS ? key : `sha256:${hash}` };
+// The base key, or null when the drive's URL does not parse: the page lists such a drive (it
+// fails when launched, with its own message) but has no saved changes to look up for it.
+export function baseKeyOrNull(drive, page = location.href) {
+  try {
+    return baseKey(drive, page);
+  } catch {
+    return null;
+  }
+}
+
+// What a URL drive's server says identifies its current content (ETag, else Last-Modified), or
+// "" when it says nothing the page can read (a cross-origin server that does not expose them, a
+// failed request). A URL alone does not tell a rebuilt image from the old one of the same size.
+export async function urlValidator(url) {
+  try {
+    const response = await fetch(url, { method: "HEAD", cache: "no-cache" });
+    if (!response.ok) return "";
+    const etag = response.headers.get("ETag")?.replace(/^W\//, "");
+    return etag ? `etag:${etag}` : response.headers.has("Last-Modified") ? `modified:${response.headers.get("Last-Modified")}` : "";
+  } catch {
+    return "";
+  }
+}
+
+// { name, locator } for a drive's base key: the overlay's file name in DIRECTORY (from the key
+// alone, so the page finds it without asking the server) and the locator `uw_add_persistent_disk`
+// records, which also holds the base's `validator` so that the library refuses the overlay when
+// the image behind the URL changed.
+export async function overlayFor(key, validator = "") {
+  const name = `${await sha256Hex(key)}.udisk`;
+  const locator = validator ? `${key}\n${validator}` : key;
+  return { name, locator: locator.length <= MAX_LOCATOR_CHARS ? locator : `sha256:${await sha256Hex(locator)}` };
 }
 
 export const overlaysSupported = () =>

@@ -7,7 +7,7 @@ import { COMMAND_RING_BYTES, COMPLETION_RING_BYTES, createRing } from "./gpu.js"
 import { formatMac, joinSegment, randomMac, randomTab } from "./segment.js";
 import { connectWisp } from "./wisp.js";
 import { chainingWorks, compileWorkerHelps, createCompileQueue } from "./jit_host.js";
-import { baseKey, overlayFor, overlaySize, overlaysSupported, removeOverlay } from "./overlays.js";
+import { baseKey, baseKeyOrNull, overlayFor, urlValidator, overlaySize, overlaysSupported, removeOverlay } from "./overlays.js";
 
 const $ = (id) => document.getElementById(id);
 const term = window.term = new Terminal({ convertEol: false, cursorBlink: true, fontSize: 14, scrollback: 5000 });
@@ -294,9 +294,22 @@ async function addFiles(files, { kind = null, detectKernel = false } = {}) {
   render();
 }
 
+function parsesAsUrl(url) {
+  try {
+    new URL(url, location.href);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function addDriveUrl(url) {
   url = url.trim();
   if (!url) return;
+  if (!parsesAsUrl(url)) {
+    toast(`${url} is not a valid URL.`);
+    return;
+  }
   const kind = /\.iso([?#]|$)/i.test(url) ? "cdrom" : "disk";
   if (addDrive({ url, label: labelOfUrl(url) }, kind)) {
     $("drive-url").value = "";
@@ -401,7 +414,7 @@ function renderDrives() {
     row.querySelector(".name").title = drive.url ?? drive.label;
     // virtio-blk names them in PCI slot order, which is this order.
     row.querySelector(".device").textContent = driveDevice(index);
-    const saved = drive.kind === "disk" ? savedChanges.get(baseKey(drive)) : undefined;
+    const saved = drive.kind === "disk" ? savedChanges.get(baseKeyOrNull(drive)) : undefined;
     const savedText = saved === "busy" ? "changes saved, in use" : saved != null ? `${formatBytes(saved)} of changes saved` : "";
     row.querySelector(".size").textContent = [formatBytes(drive.size), drive.url ? "URL" : "file", savedText].filter(Boolean).join(" · ");
     const reset = row.querySelector("button[data-action=reset]");
@@ -442,7 +455,8 @@ async function refreshSavedChanges() {
   const found = new Map();
   for (const drive of state.drives) {
     if (drive.kind !== "disk") continue;
-    const key = baseKey(drive);
+    const key = baseKeyOrNull(drive);
+    if (key === null) continue;
     const size = await overlaySize((await overlayFor(key)).name);
     if (size != null) found.set(key, size);
   }
@@ -609,7 +623,7 @@ function restoreSettings() {
   // ?cdrom= and ?disk= (both repeat) replace the remembered drives.
   const fromUrl = [...params.getAll("cdrom").map((url) => ({ url, kind: "cdrom" })), ...params.getAll("disk").map((url) => ({ url, kind: "disk" }))];
   for (const { url, kind } of fromUrl.length ? fromUrl : saved.drives ?? []) {
-    if (url) addDrive({ url, label: labelOfUrl(url) }, kind === "cdrom" ? "cdrom" : "disk");
+    if (url && parsesAsUrl(url)) addDrive({ url, label: labelOfUrl(url) }, kind === "cdrom" ? "cdrom" : "disk");
   }
   return saved;
 }
@@ -1406,11 +1420,16 @@ async function launch() {
     // they are not downloaded here. A relative URL is resolved against the page, not the worker.
     // A disk's writes go to its overlay in the browser's storage (overlays.js), kept across loads.
     const persist = overlaysSupported();
+    // A URL drive's saved changes are tied to the image the server has now (`urlValidator`).
+    const overlayOf = async (drive) => {
+      const key = baseKey(drive);
+      return overlayFor(key, drive.url ? await urlValidator(new URL(drive.url, location.href).href) : "");
+    };
     const disks = await Promise.all(s.drives.map(async (drive) => ({
       ...(drive.file ? { file: drive.file } : { url: new URL(drive.url, location.href).href }),
       readOnly: drive.kind === "cdrom",
       label: drive.label,
-      overlay: persist && drive.kind === "disk" ? await overlayFor(baseKey(drive)) : undefined,
+      overlay: persist && drive.kind === "disk" ? await overlayOf(drive) : undefined,
     })));
     const options = (s.jit ? OPTION.JIT : 0) | (s.acpi ? OPTION.ACPI : 0) | (s.iommu ? OPTION.IOMMU : 0) |
       (s.rng ? OPTION.RNG : 0) | (s.serial ? OPTION.SERIAL_CONSOLE : 0) | (s.reboot ? OPTION.REBOOT : 0) |
