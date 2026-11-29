@@ -18,6 +18,9 @@ mod hash;
 mod hierarchy;
 #[cfg(test)]
 mod key_tests;
+mod lockout;
+#[cfg(test)]
+mod lockout_tests;
 mod nv;
 #[cfg(test)]
 mod nv_tests;

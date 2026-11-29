@@ -1,6 +1,6 @@
 //! The hierarchies (Part 1, "Hierarchies"): their seeds, proofs and authorization values, what
 //! persists of them in the machine's key-value store, `TPM2_Clear`,
-//! `TPM2_HierarchyChangeAuth` and `TPM2_DictionaryAttackLockReset`.
+//! and `TPM2_HierarchyChangeAuth`. Dictionary-attack state is `lockout.rs`'s.
 //!
 //! Everything a real TPM keeps in its NV memory goes to the store under `STORE_PREFIX`: the
 //! platform, endorsement and storage seeds and proofs, the owner, endorsement and lockout
@@ -198,6 +198,7 @@ impl Tpm {
             }
         }
         self.load_nv_counter_max();
+        self.load_dictionary_attack();
     }
 
     pub(super) fn save_state(&mut self) -> Result<(), u32> {
@@ -354,15 +355,6 @@ impl Tpm {
         // secrets in step with the durable state even when this final write fails.
         self.store_set(STATE_KEY, &fresh.encode())?;
         self.state = fresh;
-        Ok(Response::empty())
-    }
-
-    /// Nothing to reset: this TPM never locks out (`TPM_PT_LOCKOUT_COUNTER` stays 0).
-    pub(super) fn dictionary_attack_lock_reset(
-        &mut self,
-        parameters: &mut Reader,
-    ) -> Result<Response, u32> {
-        end_of(parameters)?;
         Ok(Response::empty())
     }
 }

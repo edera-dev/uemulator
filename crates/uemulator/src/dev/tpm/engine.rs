@@ -16,6 +16,7 @@ use crate::prelude::*;
 
 use super::hash::{self, ALG_NULL, ALG_SHA256, HASH_ALGORITHMS, Hash, MAX_DIGEST_BYTES};
 use super::hierarchy::{Hierarchy, PersistentState};
+use super::lockout::DictionaryAttack;
 use super::nv::NvIndex;
 use super::object::Object;
 use super::session::{AuthSession, CommandSession};
@@ -81,7 +82,7 @@ const fn flushing(command: CommandSpec) -> CommandSpec {
 }
 
 /// Sorted by code: `TPM_CAP_COMMANDS` lists them in this order.
-const COMMANDS: [CommandSpec; 56] = [
+const COMMANDS: [CommandSpec; 57] = [
     spec(CC_EVICT_CONTROL, 2, 1, 0),
     spec(CC_NV_UNDEFINE_SPACE, 2, 1, 0),
     spec(CC_CLEAR, 1, 1, 0),
@@ -93,6 +94,7 @@ const COMMANDS: [CommandSpec; 56] = [
     decrypting(spec(CC_NV_EXTEND, 2, 1, 0)),
     decrypting(spec(CC_NV_WRITE, 2, 1, 0)),
     spec(CC_DICTIONARY_ATTACK_LOCK_RESET, 1, 1, 0),
+    spec(CC_DICTIONARY_ATTACK_PARAMETERS, 1, 1, 0),
     decrypting(spec(CC_PCR_EVENT, 1, 1, 0)),
     spec(CC_PCR_RESET, 1, 1, 0),
     flushing(encrypting(decrypting(spec(CC_SEQUENCE_COMPLETE, 1, 1, 0)))),
@@ -292,6 +294,7 @@ pub(crate) struct Tpm {
     pub(super) nv: Vec<NvIndex>,
     /// The floor a new counter index starts from (`nv.rs`); mirrors the store.
     pub(super) max_nv_counter: u64,
+    pub(super) dictionary_attack: DictionaryAttack,
     next_transient: u32,
     pub(super) next_session: u32,
     pub(super) random: Random,
@@ -387,6 +390,7 @@ impl Tpm {
             sessions: Vec::new(),
             nv: Vec::new(),
             max_nv_counter: 0,
+            dictionary_attack: DictionaryAttack::new(),
             next_transient: TRANSIENT_FIRST,
             next_session: 0,
             random,
@@ -435,6 +439,7 @@ impl Tpm {
         if self.started == (code == CC_STARTUP) {
             return Err(RC_INITIALIZE);
         }
+        self.heal_dictionary_attack();
         let mut handles = Vec::new();
         for _ in 0..command.handles {
             handles.push(reader.u32().map_err(|_| RC_COMMAND_SIZE)?);
@@ -451,7 +456,19 @@ impl Tpm {
         for (index, handle) in handles.iter().enumerate() {
             self.check_handle(*handle, index)?;
         }
-        let mut authorization = self.authorize(command, &handles, sessions, reader.rest())?;
+        let mut failed_entity = None;
+        let authorized = self.authorize(
+            command,
+            &handles,
+            sessions,
+            reader.rest(),
+            &mut failed_entity,
+        );
+        let mut authorization = authorized.inspect_err(|_| {
+            if let Some(handle) = failed_entity {
+                self.record_authorization_failure(handle);
+            }
+        })?;
         let parameters = core::mem::take(&mut authorization.parameters);
         let response = self.run(
             code,
@@ -687,11 +704,15 @@ impl Tpm {
             CC_NV_EXTEND => self.nv_extend(handles[1], parameters),
             CC_CLEAR => self.clear(handles[0], parameters),
             CC_HIERARCHY_CHANGE_AUTH => self.hierarchy_change_auth(handles[0], parameters),
-            CC_DICTIONARY_ATTACK_LOCK_RESET => {
+            CC_DICTIONARY_ATTACK_LOCK_RESET | CC_DICTIONARY_ATTACK_PARAMETERS => {
                 if handles[0] != RH_LOCKOUT {
                     return Err(handle_error(RC_VALUE, 1));
                 }
-                self.dictionary_attack_lock_reset(parameters)
+                if code == CC_DICTIONARY_ATTACK_LOCK_RESET {
+                    self.dictionary_attack_lock_reset(parameters)
+                } else {
+                    self.dictionary_attack_parameters(parameters)
+                }
             }
             _ => Err(RC_COMMAND_CODE),
         }

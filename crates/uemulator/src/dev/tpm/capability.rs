@@ -154,9 +154,11 @@ const CONTEXT_GAP_MAX: u32 = 0xffff;
 /// answers the property.
 const CLOCK_UPDATE_MS: u32 = 4096;
 const ORDERLY_COUNT: u32 = 255;
-const MAX_AUTH_FAIL: u32 = 32;
-const LOCKOUT_INTERVAL_SECONDS: u32 = 7200;
-const LOCKOUT_RECOVERY_SECONDS: u32 = 86400;
+/// `TPMA_PERMANENT` bits.
+const PERMANENT_OWNER_AUTH_SET: u32 = 1 << 0;
+const PERMANENT_ENDORSEMENT_AUTH_SET: u32 = 1 << 1;
+const PERMANENT_LOCKOUT_AUTH_SET: u32 = 1 << 2;
+const PERMANENT_IN_LOCKOUT: u32 = 1 << 9;
 /// `TPMA_STARTUP_CLEAR`: the platform, storage and endorsement hierarchies and platform NV
 /// are enabled.
 const STARTUP_CLEAR_ENABLED: u32 = 0xf;
@@ -328,6 +330,22 @@ impl Tpm {
         Ok(handles)
     }
 
+    /// `TPMA_PERMANENT`: which authorizations are set, and whether DA lockout is on. tpm2-tools
+    /// and systemd read `ownerAuthSet` to decide whether to ask for a password.
+    fn permanent_attributes(&self) -> u32 {
+        let flag = |set: bool, bit: u32| if set { bit } else { 0 };
+        flag(!self.state.owner_auth.is_empty(), PERMANENT_OWNER_AUTH_SET)
+            | flag(
+                !self.state.endorsement_auth.is_empty(),
+                PERMANENT_ENDORSEMENT_AUTH_SET,
+            )
+            | flag(
+                !self.state.lockout_auth.is_empty(),
+                PERMANENT_LOCKOUT_AUTH_SET,
+            )
+            | flag(self.dictionary_attack.in_lockout(), PERMANENT_IN_LOCKOUT)
+    }
+
     fn properties(&self) -> Vec<(u32, u32)> {
         let vendor_word = |index: usize| {
             u32::from_be_bytes(VENDOR_STRING[index * 4..index * 4 + 4].try_into().unwrap())
@@ -337,6 +355,7 @@ impl Tpm {
         let loaded_sessions = self.loaded_session_count() as u32;
         let active_sessions = self.sessions.len() as u32;
         let persistent = self.persistent_count() as u32;
+        let lockout = &self.dictionary_attack;
         let counters = self
             .nv
             .iter()
@@ -390,7 +409,7 @@ impl Tpm {
             (PT_NV_BUFFER_MAX, MAX_NV_BUFFER_BYTES as u32),
             (PT_MODES, 0),
             (PT_MAX_CAP_BUFFER, (MAX_CAP_DATA_BYTES + 8) as u32),
-            (PT_PERMANENT, 0),
+            (PT_PERMANENT, self.permanent_attributes()),
             (PT_STARTUP_CLEAR, STARTUP_CLEAR_ENABLED),
             (PT_HR_NV_INDEX, self.nv.len() as u32),
             (PT_HR_LOADED, loaded_sessions),
@@ -416,10 +435,10 @@ impl Tpm {
             ),
             (PT_ALGORITHM_SET, 0),
             (PT_LOADED_CURVES, 1),
-            (PT_LOCKOUT_COUNTER, 0),
-            (PT_MAX_AUTH_FAIL, MAX_AUTH_FAIL),
-            (PT_LOCKOUT_INTERVAL, LOCKOUT_INTERVAL_SECONDS),
-            (PT_LOCKOUT_RECOVERY, LOCKOUT_RECOVERY_SECONDS),
+            (PT_LOCKOUT_COUNTER, lockout.failed_tries),
+            (PT_MAX_AUTH_FAIL, lockout.max_tries),
+            (PT_LOCKOUT_INTERVAL, lockout.recovery_seconds),
+            (PT_LOCKOUT_RECOVERY, lockout.lockout_recovery_seconds),
             (PT_NV_WRITE_RECOVERY, 0),
             (PT_AUDIT_COUNTER_0, 0),
             (PT_AUDIT_COUNTER_1, 0),
