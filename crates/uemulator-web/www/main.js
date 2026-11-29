@@ -1423,7 +1423,12 @@ async function launch() {
     // A URL drive's saved changes are tied to the image the server has now (`urlValidator`).
     const overlayOf = async (drive) => {
       const key = baseKey(drive);
-      return overlayFor(key, drive.url ? await urlValidator(new URL(drive.url, location.href).href) : "");
+      if (!drive.url) return overlayFor(key);
+      const url = new URL(drive.url, location.href).href;
+      const validator = await urlValidator(url);
+      // Never boot on a guess: a locator without the validator would not match the saved overlay.
+      if (validator === null) throw new Error(`could not check ${url} for changes; try again`);
+      return overlayFor(key, validator);
     };
     const disks = await Promise.all(s.drives.map(async (drive) => ({
       ...(drive.file ? { file: drive.file } : { url: new URL(drive.url, location.href).href }),
