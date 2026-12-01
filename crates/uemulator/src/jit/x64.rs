@@ -25,10 +25,12 @@ pub const R15: u8 = 15;
 
 /// Integer argument registers in order. Windows x64 and System V differ only here (and in the
 /// shadow space the caller must reserve on Windows, see `emit_x64::FRAME`); the generated code
-/// never passes more than four arguments, so the stack-passed tail never comes up.
-#[cfg(windows)]
+/// never passes more than four arguments, so the stack-passed tail never comes up. UEFI on x86-64
+/// uses the Windows convention too (UEFI spec 2.3.4.2) without being `cfg(windows)`: with the
+/// System V registers there the JIT's helper calls get their arguments in the wrong registers.
+#[cfg(any(windows, target_os = "uefi"))]
 pub const ARGS: [u8; 4] = [RCX, RDX, R8, R9];
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "uefi")))]
 pub const ARGS: [u8; 4] = [RDI, RSI, RDX, RCX];
 
 /// Group-1 ALU operation numbers. They are both the ModRM.reg opcode extension of the immediate
@@ -6115,13 +6117,13 @@ fn stack_calls_jumps_and_setcc_match_the_assembler() {
         assert_eq!((SHL, SHR), (4, 5));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "uefi"))]
     #[test]
     fn win64_argument_registers() {
         assert_eq!(ARGS, [RCX, RDX, R8, R9]);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "uefi")))]
     #[test]
     fn system_v_argument_registers() {
         assert_eq!(ARGS, [RDI, RSI, RDX, RCX]);
