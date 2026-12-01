@@ -671,14 +671,12 @@ impl PassthroughFunction {
         if let Some(msix) = &mut self.msix {
             msix.enabled = false;
             msix.function_masked = false;
-            for entry in &mut msix.entries {
-                *entry = MsixEntry {
-                    address: 0,
-                    data: 0,
-                    masked: true,
-                    pending: false,
-                };
-            }
+            msix.entries.fill(MsixEntry {
+                address: 0,
+                data: 0,
+                masked: true,
+                pending: false,
+            });
         }
     }
 }
