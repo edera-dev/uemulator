@@ -39,5 +39,6 @@ Index of the design plans, in reading order. Each file starts with a status line
 | 34-incremental-snapshots.md | dirty-page tracking, snapshot format 2 (deltas, LZ page compression), checkpoints of a running machine and resuming a chain (implemented) |
 | 35-quick-bootstrap.md | `quick bootstrap`: unattended Alpine, Debian and Fedora installs from a few answers (user, passwords, hostname, SSH key, locale, packages), the answer file appended to the installer's initramfs as a cpio, the Apple app's Install sheet (implemented; Alpine, Debian and Fedora installed for real through the CLI) |
 | 35-quick-bootstrap-plan.md | the task-by-task implementation plan for 35 (done) |
+| 36-arm64-metal.md | the UEFI app as a whole machine on bare-metal arm64: JIT under UEFI, firmware disks, network, screen, SMP on physical cores, PCIe passthrough through the SMMU with an MSI mailbox; what cannot work and why (proposed) |
 
 Rules for implementers: `../ext/qemu-uplink` is read-only reference. Behaviour and algorithms are studied there; code is written fresh in Rust, not transliterated. Built with `--no-default-features` the library has no third-party dependencies on hosted targets (only the workspace's `uemulator-crypto` and `uemulator-snapshot-derive`; UEFI and wasm32 builds add `libm`).
