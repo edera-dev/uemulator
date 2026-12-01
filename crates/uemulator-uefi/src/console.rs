@@ -49,33 +49,43 @@ fn emit(units: &mut Vec<u16>) {
     units.clear();
 }
 
+/// Every key the firmware has waiting, as (scan code, character): one of the two is zero.
+pub fn read_keys() -> Vec<(u16, char)> {
+    let mut keys = Vec::new();
+    uefi::system::with_stdin(|input| {
+        while let Ok(Some(key)) = input.read_key() {
+            keys.push(match key {
+                Key::Printable(c) => (0, char::from(c)),
+                Key::Special(code) => (code.0, '\0'),
+            });
+        }
+    });
+    keys
+}
+
 /// Reads every pending key and returns it as the bytes a terminal would send (xterm escape
 /// sequences for the special keys, which the guest's tty expects).
 pub fn read_input() -> Vec<u8> {
     let mut out = Vec::new();
-    uefi::system::with_stdin(|input| {
-        while let Ok(Some(key)) = input.read_key() {
-            match key {
-                Key::Printable(c) => {
-                    let c = char::from(c);
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-                }
-                Key::Special(code) => out.extend_from_slice(match code {
-                    ScanCode::UP => b"\x1b[A",
-                    ScanCode::DOWN => b"\x1b[B",
-                    ScanCode::RIGHT => b"\x1b[C",
-                    ScanCode::LEFT => b"\x1b[D",
-                    ScanCode::HOME => b"\x1b[H",
-                    ScanCode::END => b"\x1b[F",
-                    ScanCode::DELETE => b"\x1b[3~",
-                    ScanCode::PAGE_UP => b"\x1b[5~",
-                    ScanCode::PAGE_DOWN => b"\x1b[6~",
-                    ScanCode::ESCAPE => b"\x1b",
-                    _ => b"",
-                }),
-            }
+    for (scan, character) in read_keys() {
+        if character != '\0' {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(character.encode_utf8(&mut buf).as_bytes());
+            continue;
         }
-    });
+        out.extend_from_slice(match ScanCode(scan) {
+            ScanCode::UP => b"\x1b[A",
+            ScanCode::DOWN => b"\x1b[B",
+            ScanCode::RIGHT => b"\x1b[C",
+            ScanCode::LEFT => b"\x1b[D",
+            ScanCode::HOME => b"\x1b[H",
+            ScanCode::END => b"\x1b[F",
+            ScanCode::DELETE => b"\x1b[3~",
+            ScanCode::PAGE_UP => b"\x1b[5~",
+            ScanCode::PAGE_DOWN => b"\x1b[6~",
+            ScanCode::ESCAPE => b"\x1b",
+            _ => b"",
+        });
+    }
     out
 }

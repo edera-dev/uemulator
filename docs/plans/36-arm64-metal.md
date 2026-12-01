@@ -1,6 +1,6 @@
 # x86_64 on bare-metal arm64: the UEFI app as a machine
 
-**Status:** proposed. Nothing here is built yet; it extends `12-uefi.md`.
+**Status:** M0 to M2 implemented and run under QEMU (`virt`, TCG on an x86 host); M3 to M6 proposed. It extends `12-uefi.md`, which documents the configuration keys. See "Where it stands" at the end.
 
 An arm64 server or board boots its own UEFI firmware, which starts `uemulator-uefi` from the ESP. The app runs an unmodified x86_64 OS on the emulator with the JIT on every core, from a real disk, on the real network, drawn on the real screen. Selected physical PCIe devices are handed to the guest whole, so the x86 guest drives a real NVMe drive or NIC with its own x86 driver. No host OS sits underneath.
 
@@ -99,3 +99,13 @@ After `ExitBootServices` the app owns the machine: its own GICv3 and ITS (so MSI
 
 - Whether `EFI_MP_SERVICES_PROTOCOL` is present on the firmware of the boxes that matter. If not, PSCI `CPU_ON` from the app is the fallback, which is M6 work done early.
 - Whether any real firmware leaves the SMMU enabled in a state that resists being reprogrammed (some put it in bypass with a locked `SMMU_CR0`). Found out on hardware.
+
+## Where it stands
+
+Run under `qemu-system-aarch64 -M virt -cpu max -accel tcg` on an x86_64 host with Ubuntu's EDK2 (`hack/uefi/boot.sh aarch64`): an emulated arm64 running the emulator, so the times are slow and only comparable with each other.
+
+- **M0, done.** The JIT runs from `EfiLoaderCode` pages the app hands over through `MachineConfig::code_memory`; arm64 cache maintenance is `dc cvau`/`ic ivau` by `CTR_EL0` line sizes in `sys.rs`. Alpine's netboot kernel reaches `Mounting boot media` in 72 s with the JIT; the interpreter had not after 32 minutes. Not run: `verify=on` in the app.
+- **M1, done except image files.** Disks: the Alpine virt ISO as a second QEMU disk (`disk=blockio:1`), booted with `firmware=uefi kernel=none`: the embedded x86 firmware finds the ISO's EFI partition, GRUB loads Linux from it, and Alpine reaches `localhost login:` in 262 s, all through `BlockDisk` over `EFI_BLOCK_IO_PROTOCOL`. Network: QEMU's `virtio-net-pci` on user networking as `net=snp:0`; the x86 guest's `udhcpc` gets 10.0.2.15 from QEMU's DHCP server through the arm64 firmware's NIC, and a TCP connect to a closed port comes back refused. Screen: QEMU's `ramfb` as `display=on`; a QMP `screendump` shows the guest's virtio-gpu framebuffer console at the firmware's 800x600. Not run: `disk=\path` image files, and the keyboard on a screen (it needs a person at it). Found on the way: the boot manager's five-minute watchdog reset the machine under long boots (five resets before one boot fitted in; the app now disables it), and an exclusive open of a disk's device path disconnected the boot filesystem (now opened non-exclusively).
+- **M2, done on PSCI.** Ubuntu's EDK2 has no MP services, so the arm64 path that starts cores with PSCI `CPU_ON` (`psci.rs`, from the MADT and FADT) is the one that ran: `cpus=2` on a three-core QEMU VM, and Linux says `smp: Brought up 1 node, 2 CPUs`, with the second x86 vCPU on an arm64 core this app started, then reaches `Mounting boot media`. Without a way to start cores the vCPUs time-share, which also ran (`cpus=2`, 81 s to the same point). No speed claim: under TCG the QEMU threads share the host's four cores, and with threads the guest clock is real time. The MP services path (`StartupThisAP`) is written but has not run anywhere. Everything that runs off the boot processor stays out of the firmware: the heap is `talc` over pages taken up front (`heap.rs`), and virtio doorbells leave their work to the device thread (`MachineConfig::deferred_device_kicks`).
+- **Not run on real hardware.** Nothing here has booted on a physical arm64 machine yet; the EL2 half of the PSCI trampoline (what a server's firmware runs at) has only been read against the Arm ARM.
+
