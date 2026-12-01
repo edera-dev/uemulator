@@ -2,7 +2,11 @@
 //! services (`psci.rs`): which cores exist (MADT GICC entries, by MPIDR) and how to reach the
 //! PSCI firmware (FADT `ARM_BOOT_ARCH`); and its PCI, for passthrough (`passthrough.rs`): where
 //! each segment's ECAM is (MCFG) and which SMMUv3 a device sits behind, with what stream ID
-//! (IORT). Plain byte parsing, tested on the host.
+//! (IORT on arm64, DMAR on x86). Plain byte parsing, tested on the host.
+
+// Each architecture reads its own tables: MADT, FADT and IORT on arm64, DMAR on x86. The parsers
+// are all built everywhere for the host tests.
+#![cfg_attr(target_os = "uefi", allow(dead_code))]
 
 use alloc::vec::Vec;
 
@@ -67,7 +71,7 @@ pub fn table_length(header: &[u8]) -> Option<usize> {
     u32_at(header, TABLE_LENGTH_OFFSET).map(|length| length as usize)
 }
 
-pub fn signature(table: &[u8]) -> Option<&[u8]> {
+pub fn signature_of(table: &[u8]) -> Option<&[u8]> {
     table.get(..SIGNATURE_BYTES)
 }
 
@@ -259,6 +263,93 @@ pub fn smmu_route(iort: &[u8], segment: u16, rid: u16) -> Option<SmmuRoute> {
             == COHERENCY_FULLY_COHERENT,
         smmu_coherent: u32_at(iort, smmu + SMMU_FLAGS_OFFSET)? & SMMU_FLAG_COHERENT_ACCESS != 0,
     })
+}
+
+pub const DMAR_SIGNATURE: &[u8; 4] = b"DMAR";
+
+/// DMAR (Intel VT-d spec 8.1): host address width and flags after the header, 10 reserved
+/// bytes, then remapping structures, each starting with a 16-bit type and length.
+const DMAR_STRUCTURES_OFFSET: usize = HEADER_BYTES + 12;
+const DMAR_TYPE_DRHD: u16 = 0;
+/// DRHD (8.3): flags, size, segment, register base, then device scopes.
+const DRHD_FLAGS_OFFSET: usize = 4;
+const DRHD_SEGMENT_OFFSET: usize = 6;
+const DRHD_BASE_OFFSET: usize = 8;
+const DRHD_SCOPES_OFFSET: usize = 16;
+/// The unit covers every device on its segment that no other unit's scope names.
+const DRHD_INCLUDE_PCI_ALL: u8 = 1 << 0;
+/// Device scope (8.3.1): type, length, reserved, enumeration ID, start bus, then a path of
+/// (device, function) pairs from that bus.
+const SCOPE_TYPE_PCI_ENDPOINT: u8 = 1;
+const SCOPE_START_BUS_OFFSET: usize = 5;
+const SCOPE_PATH_OFFSET: usize = 6;
+const SCOPE_PATH_ENTRY_BYTES: usize = 2;
+
+/// The VT-d unit that remaps the DMA of PCI requester `bus`:`device`.`function` on `segment`:
+/// the one whose device scope names it, else the segment's catch-all one. Only endpoints named
+/// directly on their bus are matched by scope; one named through a bridge path falls to the
+/// catch-all unit, which is the usual layout anyway.
+pub fn vtd_unit(dmar: &[u8], segment: u16, bus: u8, device: u8, function: u8) -> Option<u64> {
+    let length = table_length(dmar).unwrap_or(0).min(dmar.len());
+    let mut catch_all = None;
+    let mut at = DMAR_STRUCTURES_OFFSET;
+    while at + 4 <= length {
+        let kind = u16_at(dmar, at)?;
+        let structure_length = u16_at(dmar, at + 2)? as usize;
+        if structure_length == 0 || at + structure_length > length {
+            break;
+        }
+        if kind == DMAR_TYPE_DRHD && u16_at(dmar, at + DRHD_SEGMENT_OFFSET)? == segment {
+            let base = u64_at(dmar, at + DRHD_BASE_OFFSET)?;
+            if dmar[at + DRHD_FLAGS_OFFSET] & DRHD_INCLUDE_PCI_ALL != 0 {
+                catch_all = Some(base);
+            }
+            let mut scope = at + DRHD_SCOPES_OFFSET;
+            while scope + SCOPE_PATH_OFFSET <= at + structure_length {
+                let scope_length = dmar[scope + 1] as usize;
+                if scope_length < SCOPE_PATH_OFFSET || scope + scope_length > at + structure_length
+                {
+                    break;
+                }
+                if dmar[scope] == SCOPE_TYPE_PCI_ENDPOINT
+                    && scope_length == SCOPE_PATH_OFFSET + SCOPE_PATH_ENTRY_BYTES
+                    && dmar[scope + SCOPE_START_BUS_OFFSET] == bus
+                    && dmar[scope + SCOPE_PATH_OFFSET] == device
+                    && dmar[scope + SCOPE_PATH_OFFSET + 1] == function
+                {
+                    return Some(base);
+                }
+                scope += scope_length;
+            }
+        }
+        at += structure_length;
+    }
+    catch_all
+}
+
+/// The ACPI table with `signature`, from the firmware's configuration table.
+#[cfg(target_os = "uefi")]
+pub fn find_table(signature: &[u8; 4]) -> Option<&'static [u8]> {
+    /// Enough of the RSDP and of a table header to read the XSDT address and a table's length.
+    const RSDP_BYTES: usize = 36;
+    let rsdp = uefi::system::with_config_table(|entries| {
+        entries
+            .iter()
+            .find(|entry| entry.guid == uefi::table::cfg::ConfigTableEntry::ACPI2_GUID)
+            .map(|entry| entry.address as usize)
+    })?;
+    // UEFI identity-maps memory: the tables' physical addresses can be read directly.
+    let rsdp = unsafe { core::slice::from_raw_parts(rsdp as *const u8, RSDP_BYTES) };
+    let xsdt = xsdt_address(rsdp)? as usize;
+    let table_at = |address: usize| -> Option<&'static [u8]> {
+        let header = unsafe { core::slice::from_raw_parts(address as *const u8, HEADER_BYTES) };
+        let length = table_length(header)?;
+        Some(unsafe { core::slice::from_raw_parts(address as *const u8, length) })
+    };
+    xsdt_entries(table_at(xsdt)?)
+        .into_iter()
+        .filter_map(|address| table_at(address as usize))
+        .find(|table| signature_of(table) == Some(&signature[..]))
 }
 
 #[cfg(test)]
@@ -481,5 +572,58 @@ mod tests {
         );
         assert_eq!(smmu_route(&iort(true), 2, 0x0018), None);
         assert_eq!(smmu_route(&[0u8; 20], 0, 0), None);
+    }
+
+    /// A DRHD: flags, segment 0, base, and endpoint scopes (bus, device, function).
+    fn drhd(flags: u8, base: u64, endpoints: &[(u8, u8, u8)]) -> Vec<u8> {
+        let mut structure = vec![0u8; DRHD_SCOPES_OFFSET];
+        structure[DRHD_FLAGS_OFFSET] = flags;
+        structure[DRHD_BASE_OFFSET..DRHD_BASE_OFFSET + 8].copy_from_slice(&base.to_le_bytes());
+        for &(bus, device, function) in endpoints {
+            structure.extend_from_slice(&[
+                SCOPE_TYPE_PCI_ENDPOINT,
+                8,
+                0,
+                0,
+                0,
+                bus,
+                device,
+                function,
+            ]);
+        }
+        let length = structure.len() as u16;
+        structure[2..4].copy_from_slice(&length.to_le_bytes());
+        structure
+    }
+
+    fn dmar(structures: &[Vec<u8>]) -> Vec<u8> {
+        // Host address width 39 (stored minus one), no flags, reserved.
+        let mut body = vec![0u8; 12];
+        body[0] = 38;
+        for structure in structures {
+            body.extend_from_slice(structure);
+        }
+        table(DMAR_SIGNATURE, &body)
+    }
+
+    #[test]
+    fn a_device_named_in_a_scope_belongs_to_that_unit_others_to_the_catch_all() {
+        // Like a client part: one unit for the graphics device alone, one for everything else.
+        let table = dmar(&[
+            drhd(0, 0xfed9_0000, &[(0, 2, 0)]),
+            drhd(DRHD_INCLUDE_PCI_ALL, 0xfed9_1000, &[]),
+        ]);
+        assert_eq!(vtd_unit(&table, 0, 0, 2, 0), Some(0xfed9_0000));
+        assert_eq!(vtd_unit(&table, 0, 0, 3, 0), Some(0xfed9_1000));
+        assert_eq!(vtd_unit(&table, 0, 5, 0, 0), Some(0xfed9_1000));
+    }
+
+    #[test]
+    fn a_segment_or_table_without_a_unit_has_none() {
+        let table = dmar(&[drhd(0, 0xfed9_0000, &[(0, 2, 0)])]);
+        assert_eq!(vtd_unit(&table, 0, 0, 3, 0), None, "no catch-all unit");
+        let table = dmar(&[drhd(DRHD_INCLUDE_PCI_ALL, 0xfed9_1000, &[])]);
+        assert_eq!(vtd_unit(&table, 1, 0, 3, 0), None, "another segment");
+        assert_eq!(vtd_unit(&[0u8; 20], 0, 0, 0, 0), None);
     }
 }

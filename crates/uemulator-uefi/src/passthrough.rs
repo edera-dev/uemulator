@@ -1,5 +1,5 @@
-//! The host side of PCI passthrough on arm64 (`docs/plans/36-arm64-metal.md`, M3 and M4): a
-//! physical PCI function handed to the emulated machine (`uemulator::PassthroughDevice`).
+//! The host side of PCI passthrough (`docs/plans/36-arm64-metal.md`, M3 and M4): a physical PCI
+//! function handed to the emulated machine (`uemulator::PassthroughDevice`).
 //!
 //! The library calls into this from any vCPU thread, and those run on processors that must not
 //! call the firmware (`mp.rs`), so after `open` nothing here does: config space is reached
@@ -7,11 +7,14 @@
 //! gave them, both as plain device-memory loads and stores. The firmware is used once, on the
 //! boot processor, to disconnect its own drivers from the device.
 //!
-//! DMA goes through the SMMUv3 the IORT puts the device behind (`smmu.rs`): device address =
-//! guest-physical address, mapped onto the host memory holding guest RAM. Interrupts do not go
-//! through the GIC, which the firmware owns: every vector of the device's real MSI-X table
-//! targets a slot of a doorbell page the SMMU maps for it, so an interrupt is a 4-byte DMA write
-//! into RAM, and `take_interrupts` collects them from the device thread's poll.
+//! DMA goes through the IOMMU the ACPI tables put the device behind: an SMMUv3 found in the
+//! IORT on arm64 (`smmu.rs`), an Intel VT-d unit found in the DMAR on x86 (`vtd.rs`). Device
+//! address = guest-physical address, mapped onto the host memory holding guest RAM. Interrupts
+//! do not go to the host's interrupt controller, which the firmware owns: every vector of the
+//! device's real MSI-X table targets a slot of a doorbell page the IOMMU maps for it, so an
+//! interrupt is a 4-byte DMA write into RAM, and `take_interrupts` collects them from the device
+//! thread's poll. On x86 the doorbell is kept outside 0xFEEx_xxxx, which VT-d would take for an
+//! interrupt rather than a write.
 
 use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::format;
@@ -26,7 +29,11 @@ use uemulator::{GuestRamRegion, PassthroughBar, PassthroughDevice};
 
 use crate::acpi;
 use crate::config::PciLocation;
-use crate::smmu::{PAGE_SIZE, Smmu};
+use crate::io_tables::PAGE_SIZE;
+#[cfg(target_arch = "aarch64")]
+use crate::smmu::Smmu;
+#[cfg(target_arch = "x86_64")]
+use crate::vtd::Vtd;
 
 const CFG_COMMAND: usize = 0x04;
 const CFG_STATUS: usize = 0x06;
@@ -58,14 +65,16 @@ const MSIX_ENTRY_VECTOR_CONTROL: u64 = 12;
 /// What a doorbell slot holds after the device rang it; any nonzero value would do.
 const DOORBELL_RUNG: u32 = 1;
 const DOORBELL_SLOT_BYTES: u64 = 4;
-/// Doorbell pages sit far above any guest RAM (`MAX_MEMORY_MIB` is well under this) in the
-/// devices' address space, one `DOORBELL_STRIDE` apart.
-const DOORBELL_DEVICE_ADDRESS: u64 = 1 << 46;
+/// Doorbell pages sit at the top of the devices' address space, far above guest RAM, one
+/// `DOORBELL_STRIDE` apart, for at most `MAX_DEVICES` devices behind one IOMMU.
 const DOORBELL_STRIDE: u64 = 1 << 20;
+const MAX_DEVICES: u64 = 64;
 /// ECAM: bus, device and function select 1 MiB, 32 KiB and 4 KiB of the segment's window.
 const ECAM_BUS_SHIFT: u32 = 20;
 const ECAM_DEVICE_SHIFT: u32 = 15;
 const ECAM_FUNCTION_SHIFT: u32 = 12;
+/// A requester ID is bus, device and function packed as the SMMU's stream mapping takes it.
+#[cfg(target_arch = "aarch64")]
 const RID_BUS_SHIFT: u32 = 8;
 const RID_DEVICE_SHIFT: u32 = 3;
 
@@ -87,40 +96,177 @@ struct PciIoProtocol {
 #[unsafe_protocol("4cf5b200-68b8-4ca5-9eec-b23e3f50029a")]
 struct PciIo(PciIoProtocol);
 
-/// The address space every passed-through device behind one SMMU shares: guest RAM, and each
-/// device's doorbell page.
+/// How the IOMMU knows a device: an SMMUv3 by stream ID, a VT-d unit by requester ID.
+#[derive(Clone, Copy)]
+enum DeviceId {
+    #[cfg(target_arch = "aarch64")]
+    Stream(u32),
+    #[cfg(target_arch = "x86_64")]
+    Requester { bus: u8, devfn: u8 },
+}
+
+/// Which IOMMU unit a device sits behind, and what it calls the device.
+#[derive(Clone, Copy)]
+struct Route {
+    base: u64,
+    device: DeviceId,
+    /// The unit's own table walks snoop the CPU's caches (the SMMU's IORT flag; VT-d reads it
+    /// from its ECAP itself).
+    #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+    coherent_walks: bool,
+}
+
+/// The arm64 route: the IORT maps the requester ID through the root complex to an SMMUv3, and a
+/// root complex whose DMA is not coherent is refused.
+#[cfg(target_arch = "aarch64")]
+fn route(location: PciLocation) -> Result<Route, String> {
+    let iort = acpi::find_table(acpi::IORT_SIGNATURE)
+        .ok_or("PCI passthrough needs an SMMUv3, and the ACPI tables have no IORT")?;
+    let rid = (location.bus as u16) << RID_BUS_SHIFT
+        | (location.device as u16) << RID_DEVICE_SHIFT
+        | location.function as u16;
+    let route = acpi::smmu_route(iort, location.segment, rid)
+        .ok_or_else(|| format!("{location} is behind no SMMUv3: its DMA could reach any memory"))?;
+    if !route.device_coherent {
+        return Err(format!(
+            "{location}: the root complex's DMA is not cache coherent, and x86 drivers never \
+             clean caches"
+        ));
+    }
+    Ok(Route {
+        base: route.smmu_base,
+        device: DeviceId::Stream(route.stream_id),
+        coherent_walks: route.smmu_coherent,
+    })
+}
+
+/// The x86 route: the DMAR's remapping unit for the device. PCIe DMA on x86 snoops the caches.
+#[cfg(target_arch = "x86_64")]
+fn route(location: PciLocation) -> Result<Route, String> {
+    let dmar = acpi::find_table(acpi::DMAR_SIGNATURE).ok_or(
+        "PCI passthrough on x86 needs Intel VT-d, and the ACPI tables have no DMAR (AMD-Vi is not \
+         supported yet)",
+    )?;
+    let base = acpi::vtd_unit(
+        dmar,
+        location.segment,
+        location.bus,
+        location.device,
+        location.function,
+    )
+    .ok_or_else(|| format!("{location} is behind no VT-d unit: its DMA could reach any memory"))?;
+    Ok(Route {
+        base,
+        device: DeviceId::Requester {
+            bus: location.bus,
+            devfn: location.device << RID_DEVICE_SHIFT | location.function,
+        },
+        coherent_walks: false,
+    })
+}
+
+/// The IOMMU unit itself.
+enum Unit {
+    #[cfg(target_arch = "aarch64")]
+    Smmu(Smmu),
+    #[cfg(target_arch = "x86_64")]
+    Vtd(Vtd),
+}
+
+impl Unit {
+    fn take_over(route: &Route) -> Result<Unit, String> {
+        #[cfg(target_arch = "aarch64")]
+        return Ok(Unit::Smmu(Smmu::take_over(
+            route.base,
+            route.coherent_walks,
+        )?));
+        #[cfg(target_arch = "x86_64")]
+        return Ok(Unit::Vtd(Vtd::take_over(route.base)?));
+    }
+
+    fn input_bits(&self) -> u32 {
+        match self {
+            #[cfg(target_arch = "aarch64")]
+            Unit::Smmu(_) => crate::io_tables::ARM_STAGE1_INPUT_BITS,
+            #[cfg(target_arch = "x86_64")]
+            Unit::Vtd(vtd) => vtd.input_bits(),
+        }
+    }
+
+    fn attach(&mut self, device: DeviceId) -> Result<(), String> {
+        match (self, device) {
+            #[cfg(target_arch = "aarch64")]
+            (Unit::Smmu(smmu), DeviceId::Stream(stream)) => smmu.attach(stream),
+            #[cfg(target_arch = "x86_64")]
+            (Unit::Vtd(vtd), DeviceId::Requester { bus, devfn }) => vtd.attach(bus, devfn),
+        }
+    }
+
+    fn map(&mut self, mappings: &[(u64, u64, u64)]) -> Result<(), String> {
+        match self {
+            #[cfg(target_arch = "aarch64")]
+            Unit::Smmu(smmu) => smmu.map(mappings),
+            #[cfg(target_arch = "x86_64")]
+            Unit::Vtd(vtd) => vtd.map(mappings),
+        }
+    }
+
+    fn block(&mut self) -> Result<(), String> {
+        match self {
+            #[cfg(target_arch = "aarch64")]
+            Unit::Smmu(smmu) => smmu.block(),
+            #[cfg(target_arch = "x86_64")]
+            Unit::Vtd(vtd) => vtd.block(),
+        }
+    }
+}
+
+/// The address space every passed-through device behind one IOMMU unit shares: guest RAM, and
+/// each device's doorbell page.
 struct Domain {
-    smmu: Smmu,
-    smmu_base: u64,
+    unit: Unit,
+    base: u64,
     ram: Vec<(u64, u64, u64)>,
     doorbells: Vec<(u64, u64, u64)>,
+    /// Device address of the first doorbell page.
+    doorbell_base: u64,
 }
 
 impl Domain {
     fn remap(&mut self) -> Result<(), String> {
+        if let Some((start, _, bytes)) = self
+            .ram
+            .iter()
+            .find(|(start, _, bytes)| start + bytes > self.doorbell_base)
+        {
+            return Err(format!(
+                "guest RAM up to {:#x} does not fit below the doorbells at {:#x}",
+                start + bytes,
+                self.doorbell_base
+            ));
+        }
         let mappings: Vec<_> = self.ram.iter().chain(&self.doorbells).copied().collect();
-        self.smmu.map(&mappings)
+        self.unit.map(&mappings)
     }
 }
 
-/// The SMMUs passthrough has taken over, shared by the devices behind each.
+/// The IOMMU units passthrough has taken over, shared by the devices behind each.
 #[derive(Default)]
 pub struct Domains(Vec<Arc<spin::Mutex<Domain>>>);
 
 impl Domains {
-    fn for_smmu(&mut self, route: &acpi::SmmuRoute) -> Result<Arc<spin::Mutex<Domain>>, String> {
-        if let Some(domain) = self
-            .0
-            .iter()
-            .find(|d| d.lock().smmu_base == route.smmu_base)
-        {
+    fn for_route(&mut self, route: &Route) -> Result<Arc<spin::Mutex<Domain>>, String> {
+        if let Some(domain) = self.0.iter().find(|d| d.lock().base == route.base) {
             return Ok(domain.clone());
         }
+        let unit = Unit::take_over(route)?;
+        let doorbell_base = (1u64 << unit.input_bits()) - MAX_DEVICES * DOORBELL_STRIDE;
         let domain = Arc::new(spin::Mutex::new(Domain {
-            smmu: Smmu::take_over(route.smmu_base, route.smmu_coherent)?,
-            smmu_base: route.smmu_base,
+            unit,
+            base: route.base,
             ram: Vec::new(),
             doorbells: Vec::new(),
+            doorbell_base,
         }));
         self.0.push(domain.clone());
         Ok(domain)
@@ -258,7 +404,7 @@ pub struct HostDevice {
 unsafe impl Send for HostDevice {}
 
 fn ecam_function(location: PciLocation) -> Result<ConfigSpace, String> {
-    let mcfg = crate::psci::find_table(acpi::MCFG_SIGNATURE)
+    let mcfg = acpi::find_table(acpi::MCFG_SIGNATURE)
         .ok_or("PCI passthrough needs the ACPI MCFG table")?;
     let ecam = acpi::ecam_regions(mcfg)
         .into_iter()
@@ -334,22 +480,14 @@ impl HostDevice {
         if config.read(0, 2) == NO_DEVICE {
             return Err(format!("no PCI function at {location}"));
         }
-        disconnect_firmware(location)?;
-        let iort = crate::psci::find_table(acpi::IORT_SIGNATURE)
-            .ok_or("PCI passthrough needs an SMMUv3, and the ACPI tables have no IORT")?;
-        let rid = (location.bus as u16) << RID_BUS_SHIFT
-            | (location.device as u16) << RID_DEVICE_SHIFT
-            | location.function as u16;
-        let route = acpi::smmu_route(iort, location.segment, rid).ok_or_else(|| {
-            format!("{location} is behind no SMMUv3: its DMA could reach any memory")
-        })?;
-        if !route.device_coherent {
+        if index as u64 >= MAX_DEVICES {
             return Err(format!(
-                "{location}: the root complex's DMA is not cache coherent, and x86 drivers never \
-                 clean caches"
+                "{location}: at most {MAX_DEVICES} devices can be passed through"
             ));
         }
-        // DMA and decoding off while the BARs are sized and the SMMU set up.
+        let route = route(location)?;
+        disconnect_firmware(location)?;
+        // DMA and decoding off while the BARs are sized and the IOMMU set up.
         config.write(CFG_COMMAND, 2, COMMAND_INTX_DISABLE as u32);
         let bars = config.probe_bars(location)?;
         let msix = config.find_msix();
@@ -363,15 +501,16 @@ impl HostDevice {
         if page.is_null() {
             return Err("no memory for the doorbell page".into());
         }
-        let doorbell_device_address = DOORBELL_DEVICE_ADDRESS + index as u64 * DOORBELL_STRIDE;
-        let domain = domains.for_smmu(&route)?;
-        {
+        let domain = domains.for_route(&route)?;
+        let doorbell_device_address = {
             let mut shared = domain.lock();
+            let address = shared.doorbell_base + index as u64 * DOORBELL_STRIDE;
             shared
                 .doorbells
-                .push((doorbell_device_address, page as u64, doorbell_bytes));
-            shared.smmu.attach(route.stream_id)?;
-        }
+                .push((address, page as u64, doorbell_bytes));
+            shared.unit.attach(route.device)?;
+            address
+        };
         Ok(HostDevice {
             location,
             config,
@@ -410,7 +549,12 @@ impl HostDevice {
 /// device memory without one.
 fn write_mmio(address: usize, size: u8, value: u64) {
     unsafe {
+        #[cfg(target_arch = "aarch64")]
         core::arch::asm!("dsb st", options(nostack, preserves_flags));
+        // x86 already orders a store to uncached MMIO after earlier stores; the fence covers a
+        // BAR the firmware mapped write-combining.
+        #[cfg(target_arch = "x86_64")]
+        core::arch::x86_64::_mm_sfence();
         match size {
             1 => core::ptr::write_volatile(address as *mut u8, value as u8),
             2 => core::ptr::write_volatile(address as *mut u16, value as u16),
@@ -511,7 +655,7 @@ impl PassthroughDevice for HostDevice {
         for slot in self.doorbell {
             slot.store(0, Ordering::Relaxed);
         }
-        if let Err(error) = self.domain.lock().smmu.block() {
+        if let Err(error) = self.domain.lock().unit.block() {
             crate::console::print(&format!("uemulator: {}: {error}\n", self.location));
         }
     }

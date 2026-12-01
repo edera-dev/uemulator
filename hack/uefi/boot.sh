@@ -14,7 +14,8 @@
 # ESP; writes go to a temporary overlay, never to the file), UEFI_OUT (where the ESP and the
 # firmware copy go, so two runs can share a checkout), QEMU_CPUS (the QEMU VM's processors; the
 # application's cpus=N needs N more than the one it runs on), QEMU_MACHINE (e.g.
-# virt,iommu=smmuv3 for the application's PCI passthrough), KERNEL, INITRD (default: the artifacts of the `alpine` machine, or the one UEMULATOR_MACHINE names), GUEST_MEM (MiB, the
+# virt,iommu=smmuv3 for the application's PCI passthrough), QEMU_EARLY_ARGS (before the ESP's
+# device: QEMU wants -device intel-iommu ahead of every other PCI device), KERNEL, INITRD (default: the artifacts of the `alpine` machine, or the one UEMULATOR_MACHINE names), GUEST_MEM (MiB, the
 # emulated machine's RAM), QEMU_ACCEL (kvm, hvf, tcg), QEMU_FIRMWARE, QEMU_MEMORY (MiB, the
 # QEMU VM's RAM), QEMU_EXTRA_ARGS, SKIP_BUILD=1.
 set -e
@@ -138,6 +139,7 @@ exec "${@}" \
 	-accel "${QEMU_ACCEL}" \
 	-nodefaults -nographic -serial mon:stdio \
 	-m "${QEMU_MEMORY}" -smp "${QEMU_CPUS:-1}" \
+	${QEMU_EARLY_ARGS} \
 	-drive "if=pflash,format=raw,readonly=on,file=${FIRMWARE}" \
 	-drive "if=none,id=esp,format=raw,file=fat:rw:${ESP}" \
 	-device virtio-blk-pci,drive=esp \

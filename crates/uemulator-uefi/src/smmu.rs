@@ -12,136 +12,12 @@
 //! are read by the SMMU at their (identity-mapped) addresses, so they live in boxes that never
 //! move or get freed while the SMMU can walk them.
 
-use alloc::boxed::Box;
-use alloc::vec::Vec;
+use crate::io_tables::ARM_STAGE1_INPUT_BITS;
 
-pub const PAGE_SIZE: u64 = 4096;
-const PAGE_SHIFT: u32 = 12;
-const ENTRIES_PER_TABLE: usize = 512;
-const INDEX_BITS: u32 = 9;
-/// 48-bit input addresses: T0SZ = 64 - 48, and the walk starts at level 0.
-const INPUT_ADDRESS_BITS: u32 = 48;
-const LEVELS: u32 = 4;
-
-/// Stage 1 descriptors (Arm ARM D8.3): valid and table/page are bits 0 and 1; a page sets the
-/// access flag, inner shareable, read-write at any EL (AP[2:1] = 01) and MAIR attribute 0.
-const DESCRIPTOR_VALID: u64 = 1 << 0;
-const DESCRIPTOR_TABLE_OR_PAGE: u64 = 1 << 1;
-const DESCRIPTOR_ATTR_INDEX_SHIFT: u32 = 2;
-const DESCRIPTOR_AP_READ_WRITE_ANY: u64 = 0b01 << 6;
-const DESCRIPTOR_INNER_SHAREABLE: u64 = 0b11 << 8;
-const DESCRIPTOR_ACCESS_FLAG: u64 = 1 << 10;
-const DESCRIPTOR_ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
 /// Attribute 0 of the context's MAIR: Normal memory, write-back read/write-allocate, inner and
-/// outer. Guest RAM is ordinary cacheable host memory, and the device's accesses are coherent.
+/// outer, which `Format::ArmStage1` pages use. Guest RAM is ordinary cacheable host memory, and
+/// the device's accesses are coherent.
 const MAIR_NORMAL_WRITE_BACK: u64 = 0xff;
-const MAIR_INDEX_NORMAL: u64 = 0;
-
-/// A 4 KiB translation table, aligned as the walker needs.
-#[repr(C, align(4096))]
-pub struct Table(pub [u64; ENTRIES_PER_TABLE]);
-
-impl Table {
-    fn zeroed() -> Box<Table> {
-        Box::new(Table([0; ENTRIES_PER_TABLE]))
-    }
-
-    pub fn address(&self) -> u64 {
-        self as *const Table as u64
-    }
-}
-
-/// A stage 1 address space of 4 KiB pages.
-pub struct PageTables {
-    /// `tables[0]` is the level 0 root; the others are found through it. Kept here so they are
-    /// freed only when the address space is.
-    tables: Vec<Box<Table>>,
-}
-
-impl PageTables {
-    pub fn new() -> PageTables {
-        PageTables {
-            tables: alloc::vec![Table::zeroed()],
-        }
-    }
-
-    pub fn root(&self) -> u64 {
-        self.tables[0].address()
-    }
-
-    /// Every table, for cleaning them to memory for an SMMU whose walks are not coherent.
-    pub fn table_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.tables.iter().map(|table| (table.address(), PAGE_SIZE))
-    }
-
-    fn index(address: u64, level: u32) -> usize {
-        let shift = PAGE_SHIFT + INDEX_BITS * (LEVELS - 1 - level);
-        ((address >> shift) as usize) & (ENTRIES_PER_TABLE - 1)
-    }
-
-    /// Maps `bytes` of device addresses from `device_address` onto host memory from `host`,
-    /// read-write, a page at a time; all three page aligned.
-    pub fn map(&mut self, device_address: u64, host: u64, bytes: u64) {
-        debug_assert!((device_address | host | bytes).is_multiple_of(PAGE_SIZE));
-        debug_assert!(device_address + bytes <= 1 << INPUT_ADDRESS_BITS);
-        for page in 0..bytes / PAGE_SIZE {
-            let address = device_address + page * PAGE_SIZE;
-            let leaf = self.leaf_table(address);
-            self.tables[leaf].0[Self::index(address, LEVELS - 1)] = ((host + page * PAGE_SIZE)
-                & DESCRIPTOR_ADDRESS_MASK)
-                | DESCRIPTOR_VALID
-                | DESCRIPTOR_TABLE_OR_PAGE
-                | MAIR_INDEX_NORMAL << DESCRIPTOR_ATTR_INDEX_SHIFT
-                | DESCRIPTOR_AP_READ_WRITE_ANY
-                | DESCRIPTOR_INNER_SHAREABLE
-                | DESCRIPTOR_ACCESS_FLAG;
-        }
-    }
-
-    /// The position in `tables` of the level 3 table covering `address`, made as needed.
-    fn leaf_table(&mut self, address: u64) -> usize {
-        let mut table = 0;
-        for level in 0..LEVELS - 1 {
-            let index = Self::index(address, level);
-            let entry = self.tables[table].0[index];
-            table = if entry & DESCRIPTOR_VALID != 0 {
-                let next = entry & DESCRIPTOR_ADDRESS_MASK;
-                self.tables
-                    .iter()
-                    .position(|candidate| candidate.address() == next)
-                    .expect("a table descriptor points at one of ours")
-            } else {
-                let next = Table::zeroed();
-                self.tables[table].0[index] =
-                    next.address() | DESCRIPTOR_VALID | DESCRIPTOR_TABLE_OR_PAGE;
-                self.tables.push(next);
-                self.tables.len() - 1
-            };
-        }
-        table
-    }
-
-    /// The host address `device_address` translates to, as the SMMU's walk would find it.
-    #[cfg(test)]
-    pub fn translate(&self, device_address: u64) -> Option<u64> {
-        let mut table = &self.tables[0];
-        for level in 0..LEVELS {
-            let entry = table.0[Self::index(device_address, level)];
-            if entry & DESCRIPTOR_VALID == 0 {
-                return None;
-            }
-            if level == LEVELS - 1 {
-                return Some((entry & DESCRIPTOR_ADDRESS_MASK) | (device_address % PAGE_SIZE));
-            }
-            let next = entry & DESCRIPTOR_ADDRESS_MASK;
-            table = self
-                .tables
-                .iter()
-                .find(|candidate| candidate.address() == next)?;
-        }
-        None
-    }
-}
 
 /// Stream table entry (IHI 0070, 5.2): 64 bytes; only the first two doublewords are needed for
 /// bypass and stage 1.
@@ -182,7 +58,7 @@ pub fn ste_stage1(context: u64) -> [u64; STE_WORDS] {
 
 /// Context descriptor (IHI 0070, 5.4): 64 bytes.
 pub const CD_WORDS: usize = 8;
-const CD_T0SZ: u64 = (64 - INPUT_ADDRESS_BITS) as u64;
+const CD_T0SZ: u64 = (64 - ARM_STAGE1_INPUT_BITS) as u64;
 const CD_TG0_4K: u64 = 0b00 << 6;
 const CD_IR0_WRITE_BACK: u64 = 0b01 << 8;
 const CD_OR0_WRITE_BACK: u64 = 0b01 << 10;
@@ -294,9 +170,12 @@ pub use hardware::Smmu;
 #[cfg(target_os = "uefi")]
 mod hardware {
     use super::*;
+    use crate::io_tables::{Format, PageTables};
     use alloc::alloc::{Layout, alloc_zeroed};
+    use alloc::boxed::Box;
     use alloc::format;
     use alloc::string::String;
+    use alloc::vec::Vec;
     use core::time::Duration;
 
     // Register offsets (IHI 0070, 6.2 and 6.3), all in page 0.
@@ -433,7 +312,7 @@ mod hardware {
             let queue_bytes = (1usize << command_log2) * COMMAND_BYTES;
             let queue = leak_zeroed(queue_bytes, queue_bytes.max(32))
                 .ok_or("no memory for the SMMU's command queue")?;
-            let tables = PageTables::new();
+            let tables = PageTables::new(Format::ArmStage1);
             let mut smmu = Smmu {
                 base,
                 coherent,
@@ -484,7 +363,7 @@ mod hardware {
 
         fn clean(&self, start: u64, bytes: u64) {
             if !self.coherent {
-                crate::psci::clean_to_coherency(start as usize, bytes as usize);
+                crate::cache::flush_to_memory(start as usize, bytes as usize);
             }
             barrier();
         }
@@ -556,7 +435,7 @@ mod hardware {
             for &stream_id in &self.attached.clone() {
                 self.write_ste(stream_id, ste_abort())?;
             }
-            let mut tables = PageTables::new();
+            let mut tables = PageTables::new(Format::ArmStage1);
             for &(device_address, host, bytes) in mappings {
                 tables.map(device_address, host, bytes);
             }
@@ -589,61 +468,6 @@ mod hardware {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const GIB: u64 = 1 << 30;
-
-    #[test]
-    fn mapped_pages_translate_to_their_host_pages_and_nothing_else_does() {
-        let mut tables = PageTables::new();
-        let host = 0x8_0000_0000;
-        tables.map(0, host, 4 * PAGE_SIZE);
-        tables.map(4 * GIB, host + GIB, 2 * PAGE_SIZE);
-        assert_eq!(tables.translate(0x10), Some(host + 0x10));
-        assert_eq!(
-            tables.translate(3 * PAGE_SIZE + 0xfff),
-            Some(host + 3 * PAGE_SIZE + 0xfff)
-        );
-        assert_eq!(tables.translate(4 * PAGE_SIZE), None);
-        assert_eq!(
-            tables.translate(4 * GIB + PAGE_SIZE),
-            Some(host + GIB + PAGE_SIZE)
-        );
-        assert_eq!(tables.translate(GIB), None);
-    }
-
-    #[test]
-    fn mappings_share_the_tables_above_their_pages() {
-        let mut tables = PageTables::new();
-        tables.map(0, 0x1000_0000, 512 * PAGE_SIZE);
-        // One table per level: 512 pages fit one level 3 table.
-        assert_eq!(tables.table_ranges().count(), 4);
-        tables.map(512 * PAGE_SIZE, 0x2000_0000, PAGE_SIZE);
-        assert_eq!(tables.table_ranges().count(), 5);
-    }
-
-    #[test]
-    fn tables_are_page_aligned_for_the_walker() {
-        let mut tables = PageTables::new();
-        tables.map(1 << 40, 0x4000_0000, PAGE_SIZE);
-        assert!(
-            tables
-                .table_ranges()
-                .all(|(start, _)| start % PAGE_SIZE == 0)
-        );
-    }
-
-    #[test]
-    fn pages_are_valid_accessed_shareable_read_write_normal_memory() {
-        let mut tables = PageTables::new();
-        tables.map(0, 0x1234_5000, PAGE_SIZE);
-        let leaf = tables.tables.last().unwrap().0[0];
-        assert_eq!(leaf & DESCRIPTOR_ADDRESS_MASK, 0x1234_5000);
-        assert_eq!(leaf & 0b11, 0b11, "valid page");
-        assert_eq!((leaf >> 2) & 0b111, 0, "MAIR attribute 0");
-        assert_eq!((leaf >> 6) & 0b11, 0b01, "read-write");
-        assert_eq!((leaf >> 8) & 0b11, 0b11, "inner shareable");
-        assert_ne!(leaf & DESCRIPTOR_ACCESS_FLAG, 0);
-    }
 
     #[test]
     fn stream_table_entries_bypass_abort_or_translate_through_one_context() {

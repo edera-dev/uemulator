@@ -12,12 +12,14 @@ fn main() {
 #[cfg(any(target_os = "uefi", test))]
 extern crate alloc;
 
-#[cfg(any(all(target_os = "uefi", target_arch = "aarch64"), test))]
+#[cfg(any(target_os = "uefi", test))]
 mod acpi;
 #[cfg(target_os = "uefi")]
 mod app;
 #[cfg(any(target_os = "uefi", test))]
 mod blocks;
+#[cfg(target_os = "uefi")]
+mod cache;
 #[cfg(target_os = "uefi")]
 mod code_memory;
 #[cfg(any(target_os = "uefi", test))]
@@ -31,12 +33,14 @@ mod heap;
 #[cfg(any(all(target_os = "uefi", target_arch = "x86_64"), test))]
 mod hv;
 #[cfg(any(target_os = "uefi", test))]
+mod io_tables;
+#[cfg(any(target_os = "uefi", test))]
 mod keymap;
 #[cfg(target_os = "uefi")]
 mod mp;
 #[cfg(target_os = "uefi")]
 mod net;
-#[cfg(all(target_os = "uefi", target_arch = "aarch64"))]
+#[cfg(target_os = "uefi")]
 mod passthrough;
 #[cfg(all(target_os = "uefi", target_arch = "aarch64"))]
 mod psci;
@@ -52,3 +56,5 @@ mod text;
 mod timer;
 #[cfg(any(target_os = "uefi", test))]
 mod unix_time;
+#[cfg(any(all(target_os = "uefi", target_arch = "x86_64"), test))]
+mod vtd;

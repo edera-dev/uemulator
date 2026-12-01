@@ -28,10 +28,6 @@ const PSCI_NOT_SUPPORTED: i64 = -1;
 
 const STACK_BYTES: usize = 4 << 20;
 const STACK_ALIGNMENT: usize = 16;
-/// `CTR_EL0.DminLine`: log2 of the smallest data cache line in 4-byte words.
-const CTR_DMINLINE_SHIFT: u64 = 16;
-const CTR_DMINLINE_MASK: u64 = 0xf;
-const CTR_LINE_UNIT_BYTES: usize = 4;
 const CURRENT_EL_SHIFT: u64 = 2;
 const EL2: u64 = 2;
 
@@ -182,23 +178,6 @@ fn current_exception_level() -> u64 {
     (read_register!("CurrentEL") >> CURRENT_EL_SHIFT) & 0b11
 }
 
-/// Cleans `start..start + len` to the point of coherency: a core with its caches off reads
-/// memory, not this core's caches.
-pub(crate) fn clean_to_coherency(start: usize, len: usize) {
-    let line = CTR_LINE_UNIT_BYTES
-        << ((read_register!("ctr_el0") >> CTR_DMINLINE_SHIFT) & CTR_DMINLINE_MASK);
-    let mut address = start & !(line - 1);
-    while address < start + len {
-        unsafe {
-            core::arch::asm!("dc cvac, {}", in(reg) address, options(nostack, preserves_flags));
-        }
-        address += line;
-    }
-    unsafe {
-        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-    }
-}
-
 /// This processor's registers, which every started core takes over.
 fn boot_block(stack_top: u64, argument: u64) -> ApBoot {
     let mut boot = ApBoot {
@@ -255,40 +234,17 @@ extern "C" fn core_main(core: &'static Core) -> ! {
     }
 }
 
-/// The ACPI table with `signature`, from the firmware's configuration table.
-pub(crate) fn find_table(signature: &[u8; 4]) -> Option<&'static [u8]> {
-    let rsdp = uefi::system::with_config_table(|entries| {
-        entries
-            .iter()
-            .find(|entry| entry.guid == uefi::table::cfg::ConfigTableEntry::ACPI2_GUID)
-            .map(|entry| entry.address as usize)
-    })?;
-    // UEFI identity-maps memory: the tables' physical addresses can be read directly.
-    let rsdp = unsafe { core::slice::from_raw_parts(rsdp as *const u8, 36) };
-    let xsdt = acpi::xsdt_address(rsdp)? as usize;
-    let table_at = |address: usize| -> Option<&'static [u8]> {
-        let header = unsafe { core::slice::from_raw_parts(address as *const u8, 36) };
-        let length = acpi::table_length(header)?;
-        Some(unsafe { core::slice::from_raw_parts(address as *const u8, length) })
-    };
-    let xsdt = table_at(xsdt)?;
-    acpi::xsdt_entries(xsdt)
-        .into_iter()
-        .filter_map(|address| table_at(address as usize))
-        .find(|table| acpi::signature(table) == Some(&signature[..]))
-}
-
 impl Cores {
     /// The cores other than this one, when the ACPI tables describe PSCI the way this module can
     /// use it.
     pub fn find(this_core: u64) -> Option<Cores> {
-        let conduit = acpi::psci_conduit(find_table(acpi::FADT_SIGNATURE)?)?;
+        let conduit = acpi::psci_conduit(acpi::find_table(acpi::FADT_SIGNATURE)?)?;
         if psci_call(conduit, PSCI_VERSION, 0, 0, 0) == PSCI_NOT_SUPPORTED {
             return None;
         }
         let shutting_down: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
         let mut cores = Vec::new();
-        for mpidr in acpi::core_mpidrs(find_table(acpi::MADT_SIGNATURE)?) {
+        for mpidr in acpi::core_mpidrs(acpi::find_table(acpi::MADT_SIGNATURE)?) {
             if mpidr == this_core {
                 continue;
             }
@@ -343,10 +299,10 @@ impl Cores {
     }
 
     fn start(&self, core: &'static Core) -> bool {
-        clean_to_coherency(core as *const Core as usize, core::mem::size_of::<Core>());
+        crate::cache::flush_to_memory(core as *const Core as usize, core::mem::size_of::<Core>());
         let trampoline = uemulator_ap_start as *const () as usize;
         let trampoline_end = uemulator_ap_start_end as *const () as usize;
-        clean_to_coherency(trampoline, trampoline_end - trampoline);
+        crate::cache::flush_to_memory(trampoline, trampoline_end - trampoline);
         let boot = &core.boot as *const ApBoot as u64;
         psci_call(
             self.conduit,
