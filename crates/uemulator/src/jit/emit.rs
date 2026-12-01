@@ -44,7 +44,9 @@
 //! on demand. Additionally the host NZCV flags still hold that result (`Gen::live`) until
 //! something clobbers them, which lets a following `jcc` test them directly.
 
-use std::mem::{offset_of, size_of};
+#[cfg(freestanding)]
+use crate::prelude::*;
+use core::mem::{offset_of, size_of};
 
 use super::a64::*;
 pub(super) use super::arch::Stub;
@@ -926,7 +928,7 @@ impl<'a> Gen<'a> {
     /// `tlb_probe` for an access that will not use `ldar`/`stlr`, which may then have any
     /// alignment with `ordered_memory` too (see `partial_move`).
     fn tlb_probe_any_alignment(&mut self, size: u8, tag_offset: u32, slow: Label) {
-        let ordered = std::mem::replace(&mut self.ordered_memory, false);
+        let ordered = core::mem::replace(&mut self.ordered_memory, false);
         self.tlb_probe_tagged(size, tag_offset, slow, 0);
         self.ordered_memory = ordered;
     }
@@ -1157,7 +1159,7 @@ impl<'a> Gen<'a> {
     /// Placed after the block body (and after its final exit branch) so the hot path falls
     /// through. Also resolves all labels.
     fn emit_slows(&mut self) {
-        let side_exits = std::mem::take(&mut self.side_exits);
+        let side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
         for (label, target, retired, prepaid) in side_exits {
             self.asm.bind(label);
@@ -1166,7 +1168,7 @@ impl<'a> Gen<'a> {
             self.chain_to(target, retired);
         }
         self.prepaid_insns = prepaid_at_end;
-        let smc_exits = std::mem::take(&mut self.smc_exits);
+        let smc_exits = core::mem::take(&mut self.smc_exits);
         for (exit, insn_index, next_rip) in smc_exits {
             self.asm.bind(exit);
             self.set_rip(next_rip);
@@ -1181,7 +1183,7 @@ impl<'a> Gen<'a> {
             // One instruction retired in the exit code, as in the stub's miss path.
             self.exit_ok(1);
         }
-        let slow_paths = std::mem::take(&mut self.slow_paths);
+        let slow_paths = core::mem::take(&mut self.slow_paths);
         for slow in slow_paths {
             self.asm.bind(slow.entry);
             if matches!(slow.access, SlowAccess::ExecAndLeave) {
@@ -1252,7 +1254,7 @@ impl<'a> Gen<'a> {
             self.asm.b(slow.resume);
         }
         self.asm.finish();
-        for (link, word) in std::mem::take(&mut self.cross_page_words) {
+        for (link, word) in core::mem::take(&mut self.cross_page_words) {
             self.links[link].word_offset = self.asm.label_offset(word);
         }
     }
@@ -5428,7 +5430,7 @@ mod tests {
         generator.asm.finish();
         memory.write(0, &generator.asm.code);
         let function: extern "C" fn(u64, u64) -> u64 =
-            unsafe { std::mem::transmute(memory.base() as usize) };
+            unsafe { core::mem::transmute(memory.base() as usize) };
         (function(0, input), words_for_mask)
     }
 
@@ -5465,7 +5467,7 @@ mod tests {
         generator.asm.finish();
         memory.write(0, &generator.asm.code);
         let function: extern "C" fn(u64, u64) -> u64 =
-            unsafe { std::mem::transmute(memory.base() as usize) };
+            unsafe { core::mem::transmute(memory.base() as usize) };
         assert_eq!(function(0, 0xffff), 0xffff + 0x1234);
     }
 
@@ -5486,7 +5488,7 @@ mod tests {
         generator.asm.finish();
         memory.write(0, &generator.asm.code);
         let function: extern "C" fn(u64) -> u64 =
-            unsafe { std::mem::transmute(memory.base() as usize) };
+            unsafe { core::mem::transmute(memory.base() as usize) };
         (function(page_base), words)
     }
 
@@ -5567,7 +5569,7 @@ mod tests {
             generator.asm.finish();
             memory.write(0, &generator.asm.code);
             let function: extern "C" fn(u64) -> u64 =
-                unsafe { std::mem::transmute(memory.base() as usize) };
+                unsafe { core::mem::transmute(memory.base() as usize) };
             assert_eq!(function(5), 2, "Z and C survived rip_to({offset:#x})");
         }
     }
@@ -5597,7 +5599,7 @@ mod tests {
         generator.asm.finish();
         memory.write(0, &generator.asm.code);
         let function: extern "C" fn(u64) -> u64 =
-            unsafe { std::mem::transmute(memory.base() as usize) };
+            unsafe { core::mem::transmute(memory.base() as usize) };
         let expected: u64 = [SCRATCH_A, SCRATCH_B, SCRATCH_C, VALUE, 1]
             .iter()
             .map(|&register| 0x1111_0000 + register as u64)

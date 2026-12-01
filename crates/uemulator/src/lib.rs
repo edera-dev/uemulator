@@ -52,7 +52,7 @@ pub use disk::{
 };
 pub use display::{
     BYTES_PER_PIXEL, Cursor, CursorImage, DisplayHandle, Frame, FrameUpdate, InputHandle,
-    PointerButton, Rect, ScreenMirror, linux_key_for_usb_usage,
+    MAX_DISPLAY_SIZE, MIN_DISPLAY_SIZE, PointerButton, Rect, ScreenMirror, linux_key_for_usb_usage,
 };
 pub use gateway::{
     Endpoint, Gateway, GatewayConfig, GatewayPolicy, GatewayRequest, GuestFrame, StreamId,
@@ -64,8 +64,8 @@ pub use gpu::{GpuBox, GpuCapset, GpuCommand, GpuLimits, GpuLink, GpuResource};
 pub use kv::FileKeyValueStore;
 pub use kv::{KeyValueError, KeyValueLog, KeyValueStore, LogKeyValueStore, MemoryKeyValueStore};
 pub use machine::{
-    ClockMode, ConsoleKind, DEFAULT_HYPERVISOR_CMDLINE, DisplayMode, EmulatedMachine, Error,
-    ExitReason, JitMode, MAX_MEMORY_MIB, MIN_MEMORY_MIB, MachineConfig, SmpMode, StopHandle,
+    ClockMode, CodeMemory, ConsoleKind, DEFAULT_HYPERVISOR_CMDLINE, DisplayMode, EmulatedMachine,
+    Error, ExitReason, JitMode, MAX_MEMORY_MIB, MIN_MEMORY_MIB, MachineConfig, SmpMode, StopHandle,
     read_snapshot_info,
 };
 pub use netdev::{NetHandle, NetOffloads};

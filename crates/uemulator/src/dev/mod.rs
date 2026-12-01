@@ -214,6 +214,9 @@ pub(crate) struct DevConfig {
     pub virtio_consoles: Vec<ConsoleHandle>,
     /// Adds the AMD IOMMU function (00:00.2) and translates every PCI function's DMA by it.
     pub iommu: bool,
+    /// Virtio doorbells leave the device's work to the device tick
+    /// (`MachineConfig::deferred_device_kicks`).
+    pub deferred_kicks: bool,
     /// The store behind the firmware's variable device; its ports exist only when set.
     pub key_value_store: Option<SharedKeyValueStore>,
     /// How many vCPUs, so how many local APICs; 0 is taken as 1 (the default).
@@ -398,6 +401,9 @@ impl Devices {
         }
         if let Some(source) = cfg.rng {
             virtio_devices.push(Transport::new(Box::new(VirtioRng::new(source))));
+        }
+        for transport in &mut virtio_devices {
+            transport.defer_kicks = cfg.deferred_kicks;
         }
         #[cfg(not(freestanding))]
         let boot_unix = std::time::SystemTime::now()

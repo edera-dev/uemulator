@@ -20,7 +20,9 @@
 //! writes (al, ax, ah, ...) are plain narrow stores into the little-endian register slot, which
 //! merges them without touching host flags; that is what lets flags stay live across them.
 
-use std::mem::{offset_of, size_of};
+#[cfg(freestanding)]
+use crate::prelude::*;
+use core::mem::{offset_of, size_of};
 
 use super::helpers::*;
 use super::native::{LinkSite, ResolveTarget};
@@ -193,7 +195,7 @@ const OPCODE_REG_MASK: u8 = 7;
 const MODRM_MOD_REGISTER: u8 = 3;
 /// Without a REX prefix, byte-register numbers 4..8 mean ah/ch/dh/bh (bits 8..16 of guest
 /// registers 0..4), not the low byte of rsp/rbp/rsi/rdi.
-const HIGH_BYTE_REGS: std::ops::Range<u8> = 4..8;
+const HIGH_BYTE_REGS: core::ops::Range<u8> = 4..8;
 const HIGH_BYTE_REG_BASE: u8 = 4;
 /// Byte offset of bits 15:8 inside a guest register slot (little-endian host).
 const HIGH_BYTE_OFFSET: i32 = 1;
@@ -952,7 +954,7 @@ impl<'a> Gen<'a> {
     /// on `dst`, for loads, and `ACC`/`OPERAND` for a preserving store) surviving a memory
     /// access.
     fn emit_slows(&mut self) {
-        let side_exits = std::mem::take(&mut self.side_exits);
+        let side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
         for (label, target, retired, prepaid) in side_exits {
             self.a.bind(label);
@@ -961,7 +963,7 @@ impl<'a> Gen<'a> {
             self.chain_to(target, retired);
         }
         self.prepaid_insns = prepaid_at_end;
-        let smc = std::mem::take(&mut self.smc);
+        let smc = core::mem::take(&mut self.smc);
         for (label, insn_index, next) in smc {
             self.a.bind(label);
             self.set_rip(next);
@@ -977,7 +979,7 @@ impl<'a> Gen<'a> {
             self.set_rip(self.entry_rip);
             self.exit_ok(1);
         }
-        let slows = std::mem::take(&mut self.slows);
+        let slows = core::mem::take(&mut self.slows);
         for slow in slows {
             self.a.bind(slow.slow);
             if matches!(slow.kind, SlowKind::ExecAndLeave) {
@@ -4186,7 +4188,7 @@ mod tests {
         let _guard = crate::jit::serialize_jit_tests();
         let (memory, bytes) = rip_to_function(offset, false);
         let function: extern "C" fn(u64) -> u64 =
-            unsafe { std::mem::transmute(memory.base() as usize) };
+            unsafe { core::mem::transmute(memory.base() as usize) };
         (function(page_base), bytes)
     }
 
@@ -4239,7 +4241,7 @@ mod tests {
         for offset in [0u64, 8, 0x7fff_ffff, 0x8000_0000, u64::MAX, 1 << 40] {
             let (memory, _) = rip_to_function(offset, true);
             let function: extern "C" fn(u64) -> u64 =
-                unsafe { std::mem::transmute(memory.base() as usize) };
+                unsafe { core::mem::transmute(memory.base() as usize) };
             // rax = 1 (ZF was still set) + the address.
             assert_eq!(
                 function(0x1000),

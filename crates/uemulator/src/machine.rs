@@ -190,6 +190,23 @@ pub(crate) type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) type PollFn = Arc<dyn Fn(bool) + Send + Sync>;
 /// Monotonic host nanoseconds from any fixed starting point (`MachineConfig::host_clock`).
 pub(crate) type HostClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+/// Supplies the JIT's code buffer (`MachineConfig::code_memory`), given the size it needs.
+pub(crate) type CodeMemoryFn = Arc<dyn Fn(usize) -> Option<Box<dyn CodeMemory>> + Send + Sync>;
+
+/// Memory the JIT writes host code into and runs it from, supplied by an embedder on a host where
+/// the library cannot map executable memory itself (UEFI: `AllocatePages` with `EfiLoaderCode`).
+/// Dropping the value hands the memory back.
+///
+/// # Safety
+///
+/// `base()..base() + size()` must stay readable, writable and executable from every thread that
+/// runs a vCPU, for as long as the value lives, and nothing else may use it in that time. Neither
+/// method may change its answer. The library does the instruction cache maintenance itself.
+pub unsafe trait CodeMemory: Send + Sync {
+    fn base(&self) -> *mut u8;
+    fn size(&self) -> usize;
+}
+
 /// The embedder-facing poll hook of `MachineConfig::poll`, which receives the console itself.
 type HostPollFn = Arc<dyn Fn(&ConsoleHandle, bool) + Send + Sync>;
 
@@ -231,6 +248,8 @@ pub struct MachineConfig {
     log: Option<LogFn>,
     poll: Option<HostPollFn>,
     host_clock: Option<HostClockFn>,
+    code_memory: Option<CodeMemoryFn>,
+    deferred_device_kicks: bool,
     rng: bool,
     entropy: Option<EntropyFn>,
     debug: bool,
@@ -280,6 +299,8 @@ impl Default for MachineConfig {
             log: None,
             poll: None,
             host_clock: None,
+            code_memory: None,
+            deferred_device_kicks: false,
             rng: true,
             entropy: None,
             debug: false,
@@ -680,6 +701,33 @@ impl MachineConfig {
 }
 
 impl MachineConfig {
+    /// Where the JIT's code buffer comes from, for hosts on which the library cannot map
+    /// executable memory itself (UEFI). Called with the size the JIT needs each time a machine
+    /// is built or rebooted; `None`, less memory than asked for, or memory that does not run
+    /// code leaves the JIT off and the interpreter running, even under `JitMode::On`. Takes
+    /// precedence over the library's own mapping where it has one.
+    pub fn code_memory(
+        mut self,
+        f: impl Fn(usize) -> Option<Box<dyn CodeMemory>> + Send + Sync + 'static,
+    ) -> Self {
+        self.code_memory = Some(Arc::new(f));
+        self
+    }
+}
+
+impl MachineConfig {
+    /// Whether a virtio doorbell only records the kick, leaving the device's work (reading the
+    /// disk, sending the frame) to the thread that runs the devices: the device thread with
+    /// vCPU threads (the one that called `wait`), else the next device tick. Off by default,
+    /// where the vCPU that rang does the work at once. For hosts whose disk or network backends
+    /// may only be called from one thread: UEFI firmware protocols on the boot processor.
+    pub fn deferred_device_kicks(mut self, on: bool) -> Self {
+        self.deferred_device_kicks = on;
+        self
+    }
+}
+
+impl MachineConfig {
     /// The monotonic host clock `ClockMode::Realtime` follows, in nanoseconds from any fixed
     /// starting point. Hosts with `std` need not set it; freestanding ones (WebAssembly) must,
     /// or the clock stays virtual.
@@ -843,6 +891,7 @@ struct Vcpu {
     log: Option<LogFn>,
     poll: Option<HostPollFn>,
     host_clock: Option<HostClockFn>,
+    code_memory: Option<CodeMemoryFn>,
     debug: bool,
     jit: JitMode,
     clock: ClockMode,
@@ -937,6 +986,7 @@ struct RebootImage {
     nets: Vec<([u8; 6], NetHandle)>,
     virtio_consoles: Vec<ConsoleHandle>,
     iommu: bool,
+    deferred_kicks: bool,
     cpus: usize,
     smt: bool,
     acpi: Option<AcpiConfig>,
@@ -1138,6 +1188,7 @@ fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConf
             })
             .collect(),
         iommu: main.iommu,
+        deferred_kicks: main.deferred_kicks,
         // The twin gets an empty store of its own, like its disks: it cannot share the real
         // one, and a guest that reads variables diverges legitimately.
         key_value_store: main.key_value_store.as_ref().map(|_| {
@@ -1276,6 +1327,7 @@ impl Vcpu {
                 nets: image.nets.clone(),
                 virtio_consoles: image.virtio_consoles.clone(),
                 iommu: image.iommu,
+                deferred_kicks: image.deferred_kicks,
                 key_value_store: image.key_value_store.clone(),
                 cpus: image.cpus,
                 smt: image.smt,
@@ -1475,7 +1527,9 @@ impl Vcpu {
         });
         if self.jit != JitMode::Off {
             // Lockstep compares state after every block, so blocks must not chain into each other.
-            cpu.jit = crate::jit::Jit::new(verify_twin.is_none()).map(Box::new);
+            cpu.jit =
+                crate::jit::Jit::with_code_memory(verify_twin.is_none(), self.code_memory.as_ref())
+                    .map(Box::new);
         }
         if self.debug {
             cpu.trace = Some(Default::default());
@@ -1678,7 +1732,9 @@ impl EmulatedMachine {
                 "memory_mib must be between {MIN_MEMORY_MIB} and {MAX_MEMORY_MIB}"
             )));
         }
-        if cfg.jit == JitMode::On && !crate::jit::probe() {
+        // Supplied memory is only asked for when the vCPU is built, so whether it runs code is
+        // not known here; a refusal then leaves the interpreter running (`code_memory`).
+        if cfg.jit == JitMode::On && cfg.code_memory.is_none() && !crate::jit::probe() {
             return Err(Error::JitUnavailable);
         }
         if !(MIN_CPUS..=MAX_CPUS).contains(&cfg.cpus) {
@@ -1975,6 +2031,7 @@ impl EmulatedMachine {
             nets,
             virtio_consoles,
             iommu: cfg.iommu,
+            deferred_kicks: cfg.deferred_device_kicks,
             key_value_store: cfg.key_value_store.clone(),
             cpus: cfg.cpus,
             smt: cfg.smt,
@@ -2010,6 +2067,7 @@ impl EmulatedMachine {
                     nets: devcfg.nets.clone(),
                     virtio_consoles: devcfg.virtio_consoles.clone(),
                     iommu: cfg.iommu,
+                    deferred_kicks: cfg.deferred_device_kicks,
                     cpus: cfg.cpus,
                     smt: cfg.smt,
                     acpi,
@@ -2045,6 +2103,7 @@ impl EmulatedMachine {
                 log: cfg.log,
                 poll: cfg.poll,
                 host_clock: cfg.host_clock,
+                code_memory: cfg.code_memory,
                 debug: cfg.debug,
                 jit: cfg.jit,
                 clock: cfg.clock,

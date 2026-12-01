@@ -1,7 +1,9 @@
 //! aarch64 glue for `native.rs`: the entry/exit trampoline, helper addresses and the block
 //! compiler entry point. The x86_64 host has the same three functions in `arch_x64.rs`.
 
-use std::mem::offset_of;
+#[cfg(freestanding)]
+use crate::prelude::*;
+use core::mem::offset_of;
 
 use super::a64::{self, Asm, NOP_WORD};
 use super::blocks::JUMP_CACHE_BITS;
@@ -113,7 +115,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     asm.ldr(
         TLB_BASE,
         CPU,
-        std::mem::offset_of!(Cpu, tlb_active_base) as u32,
+        core::mem::offset_of!(Cpu, tlb_active_base) as u32,
     );
     // The run loop enters at `Cpu::rip`, so that is the page the block runs from.
     asm.ldr(PAGE_BASE, CPU, offset_of!(Cpu, rip) as u32);
@@ -358,7 +360,7 @@ const CHAIN_RIP: u32 = 1;
 /// The miss path gives back the successor's pre-charge: the loop adds it again.
 fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     const TLB_SLOT_MASK: u64 = (TLB_ENTRIES_PER_MODE - 1) as u64;
-    const TLB_ENTRY_SHIFT: u32 = std::mem::size_of::<TlbEntry>().trailing_zeros();
+    const TLB_ENTRY_SHIFT: u32 = core::mem::size_of::<TlbEntry>().trailing_zeros();
     // `jump_cache_hash` in `native.rs`: rip ^ (rip >> bits), masked.
     const JUMP_HASH_FOLD_SHIFT: u32 = JUMP_CACHE_BITS as u32;
     let (entry, page, tag, phys, slot, key, miss) = (2, 3, 4, 5, 2, 4, asm.label());
@@ -426,7 +428,7 @@ fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
 /// entry, so a link made for another mapping is never taken.
 fn cross_page_check(asm: &mut Asm) -> u64 {
     const TLB_SLOT_MASK: u64 = (TLB_ENTRIES_PER_MODE - 1) as u64;
-    const TLB_ENTRY_SHIFT: u32 = std::mem::size_of::<TlbEntry>().trailing_zeros();
+    const TLB_ENTRY_SHIFT: u32 = core::mem::size_of::<TlbEntry>().trailing_zeros();
     const TARGET: u32 = 1;
     const EXPECTED_HOST_PAGE: u32 = 2;
     let (entry, page, value) = (3, 4, 5);

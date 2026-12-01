@@ -916,6 +916,24 @@ mod multiple_devices {
     }
 
     #[test]
+    fn deferred_device_kicks_reach_the_devices_and_survive_a_reboot() {
+        let machine = EmulatedMachine::new(
+            MachineConfig::new()
+                .jit(JitMode::Off)
+                .kernel(fake_bzimage(&HELLO_RESET))
+                .memory_mib(MIN_MEMORY_MIB)
+                .deferred_device_kicks(true)
+                .disk(Disk::memory(vec![0; 4096])),
+        )
+        .unwrap();
+        let vcpu = machine.vcpu.as_ref().unwrap();
+        assert!(vcpu.devcfg.deferred_kicks);
+        assert!(vcpu.reboot.as_ref().unwrap().deferred_kicks);
+        let plain = machine_with(|config| config.disk(Disk::memory(vec![0; 4096])));
+        assert!(!plain.vcpu.as_ref().unwrap().devcfg.deferred_kicks);
+    }
+
+    #[test]
     fn disks_keep_their_own_contents_in_config_order() {
         let mut machine = machine_with(|config| {
             config
@@ -3700,5 +3718,97 @@ mod tpm {
             .secure_boot(true);
         let error = EmulatedMachine::new(config).err().expect("refused");
         assert!(error.to_string().contains("uefi_firmware"), "{error}");
+    }
+}
+
+#[cfg(all(
+    feature = "jit",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    not(target_arch = "wasm32")
+))]
+mod code_memory {
+    use super::*;
+    use crate::sys::ExecMem;
+
+    /// Bytes the probe and the JIT's prologue occupy at the start of the buffer, enough to tell
+    /// the two apart.
+    const PROLOGUE_PROBE_BYTES: usize = 16;
+
+    /// An executable mapping made by the library itself, handed back to it as an embedder's
+    /// memory, the way the UEFI app hands over `EfiLoaderCode` pages.
+    struct Supplied(Arc<ExecMem>);
+
+    unsafe impl CodeMemory for Supplied {
+        fn base(&self) -> *mut u8 {
+            self.0.base() as *mut u8
+        }
+        fn size(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    fn first_bytes(memory: &ExecMem) -> Vec<u8> {
+        unsafe {
+            core::slice::from_raw_parts(memory.base() as *const u8, PROLOGUE_PROBE_BYTES).to_vec()
+        }
+    }
+
+    /// Runs `HELLO_RESET` with `JitMode::On` and the given supplier, returning how often the
+    /// supplier was asked.
+    fn run_hello_with(
+        supply: impl Fn(usize) -> Option<Box<dyn CodeMemory>> + Send + Sync + 'static,
+    ) -> usize {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let run = run_machine(
+            fake_bzimage(&HELLO_RESET),
+            JitMode::On,
+            GENEROUS_LIMIT,
+            move |config| {
+                config.code_memory(move |size| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    supply(size)
+                })
+            },
+        );
+        assert_eq!(run.exit, ExitReason::Reset);
+        assert_eq!(run.text(), "hi");
+        calls.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn the_jit_writes_its_code_into_the_supplied_memory() {
+        let _serial = crate::jit::serialize_jit_tests();
+        let mapped: Arc<Mutex<Option<Arc<ExecMem>>>> = Arc::default();
+        let keep = mapped.clone();
+        let calls = run_hello_with(move |size| {
+            let memory = Arc::new(ExecMem::new(size)?);
+            *keep.lock().unwrap() = Some(memory.clone());
+            Some(Box::new(Supplied(memory)) as Box<dyn CodeMemory>)
+        });
+        assert_eq!(calls, 1);
+        let memory = mapped
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the supplier was asked");
+        let bytes = first_bytes(&memory);
+        // Fresh anonymous pages are zero; the probe leaves one `ret`; the prologue replaces it.
+        assert!(bytes[1..].iter().any(|&byte| byte != 0), "{bytes:02x?}");
+    }
+
+    #[test]
+    fn a_supplier_that_refuses_leaves_the_interpreter_running_even_with_jit_on() {
+        assert_eq!(run_hello_with(|_| None), 1);
+    }
+
+    #[test]
+    fn memory_smaller_than_the_jit_needs_is_not_used() {
+        const TOO_SMALL: usize = 16384;
+        let _serial = crate::jit::serialize_jit_tests();
+        let calls = run_hello_with(|_| {
+            Some(Box::new(Supplied(Arc::new(ExecMem::new(TOO_SMALL)?))) as Box<dyn CodeMemory>)
+        });
+        assert_eq!(calls, 1);
     }
 }

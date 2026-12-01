@@ -1,11 +1,18 @@
 //! Executable memory for the JIT. Only built with the `jit` feature.
 
+#[cfg(freestanding)]
+use crate::prelude::*;
+
 /// One RWX mapping that generated code is written into and executed from. Writes go through
 /// `write`/`write_bytes`, which also toggle write protection and flush the instruction cache;
 /// callers use `base()` only to compute addresses.
 pub(crate) struct ExecMem {
     ptr: *mut u8,
     len: usize,
+    /// Memory the embedder supplied (`MachineConfig::code_memory`) instead of a mapping this
+    /// module made; dropping it hands the memory back, and the host `Drop` below leaves it alone.
+    #[allow(dead_code)]
+    supplied: Option<Box<dyn crate::CodeMemory>>,
 }
 
 // The mapping is owned by this value. It is shared between threads on purpose: they execute
@@ -16,6 +23,18 @@ unsafe impl Send for ExecMem {}
 unsafe impl Sync for ExecMem {}
 
 impl ExecMem {
+    /// Wraps the embedder's memory, or `None` when it is smaller than `len`.
+    pub fn from_code_memory(memory: Box<dyn crate::CodeMemory>, len: usize) -> Option<ExecMem> {
+        if memory.size() < len || memory.base().is_null() {
+            return None;
+        }
+        Some(ExecMem {
+            ptr: memory.base(),
+            len,
+            supplied: Some(memory),
+        })
+    }
+
     pub fn base(&self) -> u64 {
         self.ptr as u64
     }
@@ -29,7 +48,7 @@ impl ExecMem {
     #[cfg(target_arch = "aarch64")]
     pub fn write(&self, offset: usize, words: &[u32]) {
         let bytes = unsafe {
-            std::slice::from_raw_parts(words.as_ptr() as *const u8, std::mem::size_of_val(words))
+            core::slice::from_raw_parts(words.as_ptr() as *const u8, core::mem::size_of_val(words))
         };
         self.write_bytes(offset, bytes);
     }
@@ -39,9 +58,9 @@ impl ExecMem {
     /// never a mix. Same write protection and cache handling as `write_bytes`.
     pub fn write_word(&self, offset: usize, word: u32) {
         assert!(
-            offset.is_multiple_of(std::mem::size_of::<u32>())
+            offset.is_multiple_of(core::mem::size_of::<u32>())
                 && offset
-                    .checked_add(std::mem::size_of::<u32>())
+                    .checked_add(core::mem::size_of::<u32>())
                     .is_some_and(|end| end <= self.len),
             "word write at offset {offset:#x} is misaligned or outside the {}-byte mapping",
             self.len
@@ -49,10 +68,10 @@ impl ExecMem {
         unsafe {
             let target = self.ptr.add(offset) as *mut u32;
             imp::set_write_protect(false);
-            std::sync::atomic::AtomicU32::from_ptr(target)
-                .store(word, std::sync::atomic::Ordering::Release);
+            core::sync::atomic::AtomicU32::from_ptr(target)
+                .store(word, core::sync::atomic::Ordering::Release);
             imp::set_write_protect(true);
-            imp::flush(target as *mut u8, std::mem::size_of::<u32>());
+            imp::flush(target as *mut u8, core::mem::size_of::<u32>());
         }
     }
 
@@ -60,9 +79,9 @@ impl ExecMem {
     /// host page) with a single atomic store, as `write_word` does for an instruction.
     pub fn write_u64(&self, offset: usize, value: u64) {
         assert!(
-            offset.is_multiple_of(std::mem::size_of::<u64>())
+            offset.is_multiple_of(core::mem::size_of::<u64>())
                 && offset
-                    .checked_add(std::mem::size_of::<u64>())
+                    .checked_add(core::mem::size_of::<u64>())
                     .is_some_and(|end| end <= self.len),
             "u64 write at offset {offset:#x} is misaligned or outside the {}-byte mapping",
             self.len
@@ -70,10 +89,10 @@ impl ExecMem {
         unsafe {
             let target = self.ptr.add(offset) as *mut u64;
             imp::set_write_protect(false);
-            std::sync::atomic::AtomicU64::from_ptr(target)
-                .store(value, std::sync::atomic::Ordering::Release);
+            core::sync::atomic::AtomicU64::from_ptr(target)
+                .store(value, core::sync::atomic::Ordering::Release);
             imp::set_write_protect(true);
-            imp::flush(target as *mut u8, std::mem::size_of::<u64>());
+            imp::flush(target as *mut u8, core::mem::size_of::<u64>());
         }
     }
 
@@ -91,7 +110,7 @@ impl ExecMem {
         );
         unsafe {
             imp::set_write_protect(false);
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len());
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len());
             imp::set_write_protect(true);
             imp::flush(self.ptr.add(offset), bytes.len());
         }
@@ -105,7 +124,7 @@ impl ExecMem {
 pub(crate) fn instruction_barrier() {
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        std::arch::asm!("isb", options(nomem, nostack, preserves_flags));
+        core::arch::asm!("isb", options(nomem, nostack, preserves_flags));
     }
 }
 
@@ -148,7 +167,7 @@ mod imp {
             }
             let mapping = unsafe {
                 libc::mmap(
-                    std::ptr::null_mut(),
+                    core::ptr::null_mut(),
                     len,
                     libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
                     libc::MAP_PRIVATE | libc::MAP_ANON | PLATFORM_MMAP_FLAGS,
@@ -162,12 +181,16 @@ mod imp {
             Some(ExecMem {
                 ptr: mapping as *mut u8,
                 len,
+                supplied: None,
             })
         }
     }
 
     impl Drop for ExecMem {
         fn drop(&mut self) {
+            if self.supplied.is_some() {
+                return;
+            }
             unsafe {
                 libc::munmap(self.ptr as *mut c_void, self.len);
             }
@@ -200,6 +223,86 @@ mod imp {
     }
 }
 
+/// A freestanding host (UEFI) maps nothing itself: the only executable memory is what the
+/// embedder supplies through `MachineConfig::code_memory`, which it hands over already readable,
+/// writable and executable, so there is no write protection to toggle.
+#[cfg(freestanding)]
+mod imp {
+    use super::ExecMem;
+
+    impl ExecMem {
+        pub fn new(_len: usize) -> Option<ExecMem> {
+            None
+        }
+    }
+
+    pub unsafe fn set_write_protect(_protect: bool) {}
+
+    /// `CTR_EL0` fields (Arm ARM D23.2.34): the smallest data and instruction cache lines as log2
+    /// of 4-byte words, and IDC/DIC, which say the clean to the point of unification or the
+    /// instruction cache invalidation is not needed for instruction-to-data coherence.
+    #[cfg(target_arch = "aarch64")]
+    const CTR_IMINLINE_MASK: u64 = 0xf;
+    #[cfg(target_arch = "aarch64")]
+    const CTR_DMINLINE_SHIFT: u32 = 16;
+    #[cfg(target_arch = "aarch64")]
+    const CTR_DMINLINE_MASK: u64 = 0xf;
+    #[cfg(target_arch = "aarch64")]
+    const CTR_IDC: u64 = 1 << 28;
+    #[cfg(target_arch = "aarch64")]
+    const CTR_DIC: u64 = 1 << 29;
+    #[cfg(target_arch = "aarch64")]
+    const CTR_LINE_UNIT_BYTES: usize = 4;
+
+    /// What `__clear_cache` does on Linux, which a freestanding build has no libc for: clean the
+    /// data cache to the point of unification, then invalidate the instruction cache, by line
+    /// over `start..start + len` (Arm ARM B2.4.4, "Concurrent modification and execution of
+    /// instructions"). The trailing `isb` only covers this core; others take
+    /// `instruction_barrier` before running code they did not write.
+    #[cfg(target_arch = "aarch64")]
+    pub unsafe fn flush(start: *mut u8, len: usize) {
+        let ctr: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+        }
+        let start = start as usize;
+        let end = start + len;
+        if ctr & CTR_IDC == 0 {
+            let line = CTR_LINE_UNIT_BYTES << ((ctr >> CTR_DMINLINE_SHIFT) & CTR_DMINLINE_MASK);
+            let mut address = start & !(line - 1);
+            while address < end {
+                unsafe {
+                    core::arch::asm!("dc cvau, {}", in(reg) address, options(nostack, preserves_flags));
+                }
+                address += line;
+            }
+        }
+        unsafe {
+            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+        }
+        if ctr & CTR_DIC == 0 {
+            let line = CTR_LINE_UNIT_BYTES << (ctr & CTR_IMINLINE_MASK);
+            let mut address = start & !(line - 1);
+            while address < end {
+                unsafe {
+                    core::arch::asm!("ic ivau, {}", in(reg) address, options(nostack, preserves_flags));
+                }
+                address += line;
+            }
+            unsafe {
+                core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+            }
+        }
+        unsafe {
+            core::arch::asm!("isb", options(nostack, preserves_flags));
+        }
+    }
+
+    /// x86 instruction fetch is coherent with stores.
+    #[cfg(not(target_arch = "aarch64"))]
+    pub unsafe fn flush(_start: *mut u8, _len: usize) {}
+}
+
 #[cfg(windows)]
 mod imp {
     use super::ExecMem;
@@ -213,7 +316,7 @@ mod imp {
         pub fn new(len: usize) -> Option<ExecMem> {
             let mapping = unsafe {
                 VirtualAlloc(
-                    std::ptr::null(),
+                    core::ptr::null(),
                     len,
                     MEM_COMMIT | MEM_RESERVE,
                     PAGE_EXECUTE_READWRITE,
@@ -225,12 +328,16 @@ mod imp {
             Some(ExecMem {
                 ptr: mapping as *mut u8,
                 len,
+                supplied: None,
             })
         }
     }
 
     impl Drop for ExecMem {
         fn drop(&mut self) {
+            if self.supplied.is_some() {
+                return;
+            }
             unsafe {
                 VirtualFree(self.ptr as *mut _, 0, MEM_RELEASE);
             }
@@ -257,25 +364,26 @@ const X86_RET: u8 = 0xc3;
 
 /// Actually maps memory, writes a `ret` and calls it. Checks the whole path (the OS allows RWX
 /// or MAP_JIT mappings, the write switch and cache flush work), not just that mmap succeeded.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn jit_probe() -> bool {
-    let Some(mem) = ExecMem::new(PROBE_MAPPING_SIZE) else {
-        return false;
-    };
+    ExecMem::new(PROBE_MAPPING_SIZE).is_some_and(|mem| runs_code(&mem))
+}
+
+/// Writes a `ret` at the start of `mem` and calls it. Memory that is not executable faults here,
+/// once, rather than in the middle of a guest boot; the JIT overwrites the `ret` later.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn runs_code(mem: &ExecMem) -> bool {
     mem.write(0, &[AARCH64_RET]);
-    let entry: extern "C" fn() = unsafe { std::mem::transmute(mem.base() as usize) };
+    let entry: extern "C" fn() = unsafe { core::mem::transmute(mem.base() as usize) };
     entry();
     true
 }
 
 /// See the aarch64 variant.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn jit_probe() -> bool {
-    let Some(mem) = ExecMem::new(PROBE_MAPPING_SIZE) else {
-        return false;
-    };
+pub(crate) fn runs_code(mem: &ExecMem) -> bool {
     mem.write_bytes(0, &[X86_RET]);
-    let entry: extern "C" fn() = unsafe { std::mem::transmute(mem.base() as usize) };
+    let entry: extern "C" fn() = unsafe { core::mem::transmute(mem.base() as usize) };
     entry();
     true
 }
@@ -321,7 +429,7 @@ mod tests {
     }
 
     fn contents(mem: &ExecMem, offset: usize, len: usize) -> Vec<u8> {
-        unsafe { std::slice::from_raw_parts((mem.ptr as *const u8).add(offset), len).to_vec() }
+        unsafe { core::slice::from_raw_parts((mem.ptr as *const u8).add(offset), len).to_vec() }
     }
 
     #[cfg(target_os = "linux")]
@@ -428,7 +536,7 @@ mod tests {
         };
         let mem = mapping();
         mem.write_bytes(0, &code(RETURNED_VALUE));
-        let entry: extern "C" fn() -> u32 = unsafe { std::mem::transmute(mem.base() as usize) };
+        let entry: extern "C" fn() -> u32 = unsafe { core::mem::transmute(mem.base() as usize) };
         assert_eq!(entry(), RETURNED_VALUE);
         mem.write_bytes(0, &code(PATCHED_RETURN_VALUE));
         assert_eq!(entry(), PATCHED_RETURN_VALUE);
@@ -441,7 +549,7 @@ mod tests {
         let code = |value: u32| [0x5280_0000 | (value << 5), AARCH64_RET];
         let mem = mapping();
         mem.write(0, &code(RETURNED_VALUE));
-        let entry: extern "C" fn() -> u32 = unsafe { std::mem::transmute(mem.base() as usize) };
+        let entry: extern "C" fn() -> u32 = unsafe { core::mem::transmute(mem.base() as usize) };
         assert_eq!(entry(), RETURNED_VALUE);
         mem.write(0, &code(PATCHED_RETURN_VALUE));
         assert_eq!(entry(), PATCHED_RETURN_VALUE);
@@ -565,9 +673,10 @@ mod tests {
         let mem = mapping();
         install_patchable_function(&mem, RETURNED_VALUE);
         #[cfg(target_arch = "x86_64")]
-        let entry: extern "C" fn() -> u32 = unsafe { std::mem::transmute(mem.base() as usize + 3) };
+        let entry: extern "C" fn() -> u32 =
+            unsafe { core::mem::transmute(mem.base() as usize + 3) };
         #[cfg(target_arch = "aarch64")]
-        let entry: extern "C" fn() -> u32 = unsafe { std::mem::transmute(mem.base() as usize) };
+        let entry: extern "C" fn() -> u32 = unsafe { core::mem::transmute(mem.base() as usize) };
         assert_eq!(entry(), RETURNED_VALUE);
         mem.write_word(patch_offset(), patched_word(PATCHED_RETURN_VALUE));
         assert_eq!(entry(), PATCHED_RETURN_VALUE);
@@ -579,8 +688,8 @@ mod tests {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn a_word_patched_under_a_running_thread_is_never_seen_half_written() {
+        use core::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
         // Values whose bytes differ everywhere, so a torn immediate would show.
         const FIRST: u32 = 0x1111;
         const SECOND: u32 = 0x2222;
@@ -595,7 +704,7 @@ mod tests {
                 #[cfg(target_arch = "aarch64")]
                 let offset = 0;
                 let entry: extern "C" fn() -> u32 =
-                    unsafe { std::mem::transmute(mem.base() as usize + offset) };
+                    unsafe { core::mem::transmute(mem.base() as usize + offset) };
                 let mut seen = std::collections::BTreeSet::new();
                 while !done.load(Ordering::Relaxed) {
                     seen.insert(entry());

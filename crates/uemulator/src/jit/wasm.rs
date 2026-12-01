@@ -879,6 +879,14 @@ impl Jit {
     /// `chaining` lets blocks tail-call their successor through the chain stub instead of returning
     /// to the run loop between blocks; the lockstep verifier needs one block per `step_block`, so
     /// it passes false.
+    /// Generated code is a WebAssembly module, not host memory, so supplied memory is not used.
+    pub fn with_code_memory(
+        chaining: bool,
+        _code_memory: Option<&crate::machine::CodeMemoryFn>,
+    ) -> Option<Jit> {
+        Jit::new(chaining)
+    }
+
     pub fn new(chaining: bool) -> Option<Jit> {
         if !probe() {
             return None;

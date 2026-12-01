@@ -79,8 +79,11 @@ mod uefi_stubs {
         }
     }
 
-    /// Nothing can signal it: there is no other thread. `wait_timeout` returns at once, so callers
-    /// see "timed out" immediately and the single-threaded host polls instead (`MachineConfig::poll`).
+    /// Never blocks: `wait_timeout` returns at once and notifying does nothing. With one thread
+    /// there is nobody to wait for, and callers see "timed out" and poll instead
+    /// (`MachineConfig::poll`). With the embedder's threads (`MachineConfig::thread_spawner`) an
+    /// immediate return is a spurious wakeup, which every caller already handles by checking its
+    /// condition again, so waiting becomes spinning: correct, but it keeps a processor busy.
     #[derive(Default)]
     pub(crate) struct Condvar;
 
