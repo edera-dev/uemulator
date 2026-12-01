@@ -3812,3 +3812,86 @@ mod code_memory {
         assert_eq!(calls, 1);
     }
 }
+
+mod pci_passthrough {
+    use super::*;
+    use crate::{GuestRamRegion, PassthroughBar, PassthroughDevice};
+
+    #[derive(Default)]
+    struct Seen {
+        ram: Vec<Vec<GuestRamRegion>>,
+        resets: usize,
+    }
+
+    /// An endpoint with one BAR and nothing else; it records what the machine tells it.
+    struct Recorder(Arc<Mutex<Seen>>);
+
+    const VENDOR_DEVICE: u32 = 0x0001_1b36;
+
+    impl PassthroughDevice for Recorder {
+        fn config_read(&mut self, offset: u16, _size: u8) -> u32 {
+            if offset == 0 { VENDOR_DEVICE } else { 0 }
+        }
+        fn config_write(&mut self, _offset: u16, _size: u8, _value: u32) {}
+        fn bar(&self, index: u8) -> Option<PassthroughBar> {
+            (index == 0).then_some(PassthroughBar {
+                size: 0x4000,
+                is_64bit: false,
+                prefetchable: false,
+            })
+        }
+        fn bar_read(&mut self, _index: u8, _offset: u64, _size: u8) -> u64 {
+            0
+        }
+        fn bar_write(&mut self, _index: u8, _offset: u64, _size: u8, _value: u64) {}
+        fn set_msix_enabled(&mut self, _enabled: bool) {}
+        fn take_interrupts(&mut self, _raised: &mut dyn FnMut(u16)) {}
+        fn guest_ram(&mut self, regions: &[GuestRamRegion]) {
+            self.0.lock().unwrap().ram.push(regions.to_vec());
+        }
+        fn reset(&mut self) {
+            self.0.lock().unwrap().resets += 1;
+        }
+    }
+
+    #[test]
+    fn the_device_gets_the_guests_ram_before_it_runs_and_is_stopped_when_it_ends() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let device = Box::new(Recorder(seen.clone()));
+        let run = run_machine(
+            fake_bzimage(&HELLO_RESET),
+            JitMode::Off,
+            GENEROUS_LIMIT,
+            |config| config.pci_passthrough(device),
+        );
+        assert_eq!(run.text(), "hi");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.ram.len(), 1);
+        let region = seen.ram[0][0];
+        assert_eq!(
+            (seen.ram[0].len(), region.guest_physical, region.bytes),
+            (1, 0, 64 * MIB as u64),
+            "64 MiB of RAM, all below the PCI hole"
+        );
+        assert_ne!(region.host_address, 0);
+        assert_eq!(seen.resets, 1);
+    }
+
+    #[test]
+    fn passthrough_is_refused_with_the_emulated_iommu_and_with_verify() {
+        for configure in [
+            (|config: MachineConfig| config.iommu(true)) as fn(MachineConfig) -> MachineConfig,
+            |config: MachineConfig| config.verify_jit(true),
+        ] {
+            let config = configure(
+                MachineConfig::new()
+                    .reboot(false)
+                    .kernel(fake_bzimage(&HELLO_RESET))
+                    .memory_mib(MIN_MEMORY_MIB)
+                    .pci_passthrough(Box::new(Recorder(Arc::default()))),
+            );
+            let error = EmulatedMachine::new(config).err().expect("refused");
+            assert!(error.to_string().contains("passthrough"), "{error}");
+        }
+    }
+}

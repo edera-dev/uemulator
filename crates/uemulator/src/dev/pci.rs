@@ -2,6 +2,7 @@ use super::data_fabric::{self, RootComplex};
 use super::fch;
 use super::guestmem::GuestMem;
 use super::iommu::{self, InterruptRequest, Iommu};
+use super::passthrough::{GuestRamRegion, PassthroughDevice, PassthroughFunction};
 use super::size_mask;
 use super::virtio::{
     COMMON_CFG_OFFSET, DEVICE_CFG_OFFSET, DEVICE_TYPE_BLOCK, DEVICE_TYPE_CONSOLE, DEVICE_TYPE_GPU,
@@ -169,6 +170,44 @@ pub(crate) struct PciHost {
     iommu: Option<Iommu>,
     /// 00:00.0, which also carries the SMN index/data pair.
     root: RootComplex,
+    /// Host devices handed to the guest (`MachineConfig::pci_passthrough`), in the slots after
+    /// the virtio functions. Not saved: a machine with one cannot be snapshotted
+    /// (`snapshot_blocker`).
+    #[snapshot(skip)]
+    passthrough: Vec<PassthroughFunction>,
+}
+
+/// Where passthrough BARs go: the PCI window above the virtio BARs, which take a fixed region
+/// whatever their number, so the two never move each other.
+const PASSTHROUGH_WINDOW_START: u64 = MMIO_BASE + MAX_VIRTIO_FUNCTIONS as u64 * BAR_SIZE;
+const PASSTHROUGH_WINDOW_END: u64 = MMIO_BASE + PCI_MMIO_WINDOW_BYTES;
+/// Passthrough BARs are placed on at least page boundaries, as a firmware would.
+const PASSTHROUGH_BAR_ALIGNMENT: u64 = 4096;
+
+/// Hands out naturally aligned addresses in the passthrough window, in order.
+pub(crate) struct BarPlacer {
+    next: u64,
+}
+
+impl BarPlacer {
+    pub fn new() -> BarPlacer {
+        BarPlacer {
+            next: PASSTHROUGH_WINDOW_START,
+        }
+    }
+
+    /// The base for a BAR of `size` bytes, or `None` once the window cannot hold it.
+    pub fn place(&mut self, size: u64) -> Option<u64> {
+        let base = self
+            .next
+            .checked_next_multiple_of(size.max(PASSTHROUGH_BAR_ALIGNMENT))?;
+        let end = base.checked_add(size)?;
+        if end > PASSTHROUGH_WINDOW_END {
+            return None;
+        }
+        self.next = end;
+        Some(base)
+    }
 }
 
 /// The slot of the `index`-th virtio function: 1 and up, stepping over `RESERVED_SLOTS`
@@ -367,6 +406,9 @@ impl PciHost {
     }
 
     pub fn snapshot_blocker(&self) -> Option<&'static str> {
+        if !self.passthrough.is_empty() {
+            return Some("a passed-through PCI device, whose state lives in the host's hardware");
+        }
         self.funcs
             .iter()
             .find_map(|function| function.transport.dev.snapshot_blocker())
@@ -393,12 +435,24 @@ impl PciHost {
         )
     }
 
-    /// Tears the bus down and returns the disks behind its virtio-blk functions, in slot order.
-    pub fn into_disks(self) -> Vec<crate::disk::Disk> {
-        self.funcs
+    /// Tears the bus down and returns the disks behind its virtio-blk functions, in slot order,
+    /// and the passed-through devices, stopped (`PassthroughDevice::reset`) before the RAM they
+    /// could still be writing goes away.
+    pub fn into_parts(self) -> (Vec<crate::disk::Disk>, Vec<Box<dyn PassthroughDevice>>) {
+        let disks = self
+            .funcs
             .into_iter()
             .filter_map(|function| function.transport.dev.into_disk())
-            .collect()
+            .collect();
+        let passthrough = self
+            .passthrough
+            .into_iter()
+            .map(|mut function| {
+                function.reset();
+                function.into_device()
+            })
+            .collect();
+        (disks, passthrough)
     }
 
     /// At most `MAX_VIRTIO_FUNCTIONS` devices (the machine configuration rejects more): slot,
@@ -421,6 +475,29 @@ impl PciHost {
             funcs,
             iommu: None,
             root: RootComplex::default(),
+            passthrough: Vec::new(),
+        }
+    }
+
+    /// Adds the passed-through functions in the slots after the virtio ones. `MachineConfig`
+    /// checked them (`passthrough::check`), so none is refused here.
+    pub fn with_passthrough(mut self, devices: Vec<Box<dyn PassthroughDevice>>) -> Self {
+        let mut placer = BarPlacer::new();
+        for device in devices {
+            let devfn = virtio_slot(self.funcs.len() + self.passthrough.len()) << DEVFN_SLOT_SHIFT;
+            if let Ok(function) =
+                PassthroughFunction::new(device, devfn, &mut |size| placer.place(size))
+            {
+                self.passthrough.push(function);
+            }
+        }
+        self
+    }
+
+    /// Hands every passed-through device the guest's RAM for its DMA mappings.
+    pub fn passthrough_guest_ram(&mut self, regions: &[GuestRamRegion]) {
+        for function in &mut self.passthrough {
+            function.device().guest_ram(regions);
         }
     }
 
@@ -440,7 +517,7 @@ impl PciHost {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.funcs.is_empty() && self.iommu.is_none()
+        self.funcs.is_empty() && self.iommu.is_none() && self.passthrough.is_empty()
     }
 
     /// True once the driver of the virtio console at position `index` is up; when the UART shares
@@ -454,7 +531,7 @@ impl PciHost {
 
     /// `byte` is the byte lane within the dword (low two bits of the data port). Absent
     /// devices read all ones.
-    fn config_read(&self, addr: u32, size: usize, byte: usize) -> u32 {
+    fn config_read(&mut self, addr: u32, size: usize, byte: usize) -> u32 {
         let (bus, devfn, reg) = (
             (addr >> CONFIG_ADDRESS_BUS_SHIFT) & 0xff,
             ((addr >> CONFIG_ADDRESS_DEVFN_SHIFT) & 0xff) as u8,
@@ -474,6 +551,9 @@ impl PciHost {
             *iommu.config()
         } else if let Some(f) = self.funcs.iter().find(|f| f.devfn == devfn) {
             f.config()
+        } else if let Some(f) = self.passthrough.iter_mut().find(|f| f.devfn == devfn) {
+            let dword = f.config_read_dword(reg & !(BYTES_PER_DWORD - 1));
+            return (dword >> (8 * byte)) & ones;
         } else {
             return ones;
         };
@@ -481,7 +561,7 @@ impl PciHost {
         (dword >> (8 * byte)) & ones
     }
 
-    pub fn io_in(&self, port: u16, size: u8) -> u32 {
+    pub fn io_in(&mut self, port: u16, size: u8) -> u32 {
         let lane = (port.wrapping_sub(CONFIG_ADDRESS_PORT) & BYTE_LANE_MASK) as usize;
         if port < CONFIG_DATA_PORT {
             return (self.config_address >> (8 * lane)) & size_mask(size);
@@ -519,6 +599,8 @@ impl PciHost {
             iommu.config_write(reg, bytes, val);
         } else if let Some(f) = self.funcs.iter_mut().find(|f| f.devfn == devfn) {
             f.write_config(reg, bytes, val);
+        } else if let Some(f) = self.passthrough.iter_mut().find(|f| f.devfn == devfn) {
+            f.config_write(reg, bytes, val);
         }
     }
 
@@ -536,7 +618,7 @@ impl PciHost {
     /// An ECAM read: the function's config space for registers below 256 (extended space reads
     /// zero, there are no extended capabilities) and all ones for an absent function, like the
     /// 0xCF8 mechanism. `size` is 1, 2 or 4 and the access may not cross a dword.
-    pub fn ecam_read(&self, phys_addr: u64, size: u8) -> u32 {
+    pub fn ecam_read(&mut self, phys_addr: u64, size: u8) -> u32 {
         let offset = phys_addr - ECAM_BASE;
         let devfn = (offset / ECAM_FUNCTION_BYTES) as u32;
         let register = (offset % ECAM_FUNCTION_BYTES) as u32;
@@ -569,6 +651,7 @@ impl PciHost {
             || fch::is_fch_function(devfn)
             || (self.iommu.is_some() && devfn == iommu::PCI_DEVFN)
             || self.funcs.iter().any(|f| f.devfn == devfn)
+            || self.passthrough.iter().any(|f| f.devfn == devfn)
     }
 
     /// IRQ numbers the functions can be wired to.
@@ -642,9 +725,28 @@ impl PciHost {
             }
             collect_messages(f, messages);
         }
+        for function in &mut self.passthrough {
+            function.poll(mem, messages);
+        }
         if let Some(iommu) = iommu {
             iommu.service(mem);
         }
+    }
+
+    /// A passed-through device's BAR read, if one decodes `phys_addr`.
+    pub fn passthrough_mmio_read(&mut self, phys_addr: u64, size: u8) -> Option<u64> {
+        self.passthrough
+            .iter_mut()
+            .find(|f| f.decodes(phys_addr))?
+            .mmio_read(phys_addr, size)
+    }
+
+    /// A passed-through device's BAR write; false if none decodes `phys_addr`.
+    pub fn passthrough_mmio_write(&mut self, phys_addr: u64, size: u8, value: u64) -> bool {
+        self.passthrough
+            .iter_mut()
+            .find(|f| f.decodes(phys_addr))
+            .is_some_and(|f| f.mmio_write(phys_addr, size, value))
     }
 
     /// The IOMMU's register read, if its window decodes `phys_addr`.

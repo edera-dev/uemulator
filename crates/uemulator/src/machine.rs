@@ -13,6 +13,7 @@ use crate::cpu::vcpus::ThreadSpawner;
 use crate::cpu::{Cpu, DEFAULT_RANDOM_SEED};
 use crate::dev::host_entropy;
 use crate::dev::kv::SharedKeyValueStore;
+use crate::dev::passthrough::PassthroughDevice;
 use crate::dev::tpm::{STORE_PREFIX, TpmConfig};
 use crate::dev::{
     DISPLAY_FUNCTIONS, DevConfig, DisplayDevices, EntropyFn, INPUT_FUNCTIONS, MAX_VIRTIO_FUNCTIONS,
@@ -250,6 +251,7 @@ pub struct MachineConfig {
     host_clock: Option<HostClockFn>,
     code_memory: Option<CodeMemoryFn>,
     deferred_device_kicks: bool,
+    passthrough: Vec<Box<dyn PassthroughDevice>>,
     rng: bool,
     entropy: Option<EntropyFn>,
     debug: bool,
@@ -301,6 +303,7 @@ impl Default for MachineConfig {
             host_clock: None,
             code_memory: None,
             deferred_device_kicks: false,
+            passthrough: Vec::new(),
             rng: true,
             entropy: None,
             debug: false,
@@ -711,6 +714,18 @@ impl MachineConfig {
         f: impl Fn(usize) -> Option<Box<dyn CodeMemory>> + Send + Sync + 'static,
     ) -> Self {
         self.code_memory = Some(Arc::new(f));
+        self
+    }
+}
+
+impl MachineConfig {
+    /// Hands a host PCI function to the guest whole (`PassthroughDevice`): it appears in the
+    /// next slot after the virtio functions with its own IDs, BARs and MSI-X, and does its DMA
+    /// into guest RAM through the host's IOMMU. Call it once per device. Not with `iommu`,
+    /// `verify_jit` or snapshots: the guest's IOMMU would have to be shadowed into the host's,
+    /// and a second machine or a saved one cannot share the hardware.
+    pub fn pci_passthrough(mut self, device: Box<dyn PassthroughDevice>) -> Self {
+        self.passthrough.push(device);
         self
     }
 }
@@ -1189,6 +1204,8 @@ fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConf
             .collect(),
         iommu: main.iommu,
         deferred_kicks: main.deferred_kicks,
+        // `verify_jit` is refused with passthrough: the hardware cannot be in two machines.
+        passthrough: Vec::new(),
         // The twin gets an empty store of its own, like its disks: it cannot share the real
         // one, and a guest that reads variables diverges legitimately.
         key_value_store: main.key_value_store.as_ref().map(|_| {
@@ -1260,6 +1277,8 @@ struct Finished {
     /// memory that cannot be freed (`GuestRam::zeroed_again`).
     ram: GuestRam,
     disks: Vec<Disk>,
+    /// Stopped, for the next boot's devices.
+    passthrough: Vec<Box<dyn PassthroughDevice>>,
 }
 
 impl Vcpu {
@@ -1328,6 +1347,7 @@ impl Vcpu {
                 virtio_consoles: image.virtio_consoles.clone(),
                 iommu: image.iommu,
                 deferred_kicks: image.deferred_kicks,
+                passthrough: finished.passthrough,
                 key_value_store: image.key_value_store.clone(),
                 cpus: image.cpus,
                 smt: image.smt,
@@ -1505,6 +1525,11 @@ impl Vcpu {
             self.log.clone(),
             core::mem::take(&mut self.devcfg),
         );
+        // Before anything runs: a passed-through device must reach this run's RAM, which a
+        // reboot has moved.
+        cpu.dev
+            .lock()
+            .attach_passthrough_ram(cpu.ram.base() as usize, cpu.ram.len() as u64);
         let boot_unix = verify_twin
             .as_ref()
             .map(|(_, _, boot_unix)| *boot_unix)
@@ -1691,13 +1716,16 @@ impl Vcpu {
         if let Some(gpu) = &gpu {
             gpu.set_device_waker(None);
         }
+        // Before the RAM is released: the devices stop the passed-through hardware's DMA.
+        let (disks, passthrough) = cpu
+            .dev
+            .into_devices()
+            .map(crate::dev::Devices::into_parts)
+            .unwrap_or_default();
         let finished = Finished {
             ram: core::mem::take(&mut cpu.ram),
-            disks: cpu
-                .dev
-                .into_devices()
-                .map(crate::dev::Devices::into_disks)
-                .unwrap_or_default(),
+            disks,
+            passthrough,
         };
         (reason, finished)
     }
@@ -1726,7 +1754,7 @@ pub struct EmulatedMachine {
 impl EmulatedMachine {
     /// Validates the configuration and loads the kernel into guest RAM. Nothing executes until
     /// `start`.
-    pub fn new(cfg: MachineConfig) -> Result<Self, Error> {
+    pub fn new(mut cfg: MachineConfig) -> Result<Self, Error> {
         if !(MIN_MEMORY_MIB..=MAX_MEMORY_MIB).contains(&cfg.memory_mib) {
             return Err(Error::BadConfig(format!(
                 "memory_mib must be between {MIN_MEMORY_MIB} and {MAX_MEMORY_MIB}"
@@ -1876,6 +1904,23 @@ impl EmulatedMachine {
                 "{functions} virtio devices configured (consoles, disks, NICs, the display, \
                  input and the entropy source); the PCI bus has room for {MAX_VIRTIO_FUNCTIONS}"
             )));
+        }
+        if !cfg.passthrough.is_empty() {
+            if functions + cfg.passthrough.len() > MAX_VIRTIO_FUNCTIONS {
+                return Err(Error::BadConfig(format!(
+                    "{functions} virtio devices and {} passed through; the PCI bus has room for \
+                     {MAX_VIRTIO_FUNCTIONS}",
+                    cfg.passthrough.len()
+                )));
+            }
+            if cfg.iommu || cfg.verify || snapshots {
+                return Err(Error::BadConfig(
+                    "PCI passthrough cannot be combined with the emulated IOMMU, verify_jit or \
+                     snapshots"
+                        .into(),
+                ));
+            }
+            crate::dev::passthrough::check(&mut cfg.passthrough).map_err(Error::BadConfig)?;
         }
         let mut cmdline = cfg.cmdline.clone().unwrap_or_else(|| {
             // The first console is the guest's primary one.
@@ -2032,6 +2077,7 @@ impl EmulatedMachine {
             virtio_consoles,
             iommu: cfg.iommu,
             deferred_kicks: cfg.deferred_device_kicks,
+            passthrough: core::mem::take(&mut cfg.passthrough),
             key_value_store: cfg.key_value_store.clone(),
             cpus: cfg.cpus,
             smt: cfg.smt,

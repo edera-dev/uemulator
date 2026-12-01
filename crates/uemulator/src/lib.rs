@@ -42,6 +42,7 @@ mod wisp;
 
 pub use boot::{BootMode, BootState};
 pub use console::ConsoleHandle;
+pub use dev::passthrough::{GuestRamRegion, PassthroughBar, PassthroughDevice};
 #[cfg(not(freestanding))]
 pub use disk::ImageFile;
 pub use disk::io as disk_io;
