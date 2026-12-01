@@ -183,17 +183,28 @@ pub(crate) unsafe fn compare_exchange_u128(
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        #[target_feature(enable = "cmpxchg16b")]
+        // Inline `lock cmpxchg16b` rather than `core::arch::x86_64::cmpxchg16b`: without the
+        // target feature enabled crate-wide, rustc 1.97 lowers the intrinsic to a call to
+        // `__atomic_compare_exchange_16`, which nothing links (on Linux or UEFI). The
+        // instruction takes the new value in rcx:rbx, but rbx is LLVM's, so the low half is
+        // swapped into it around the instruction. Failure leaves the found value in rdx:rax;
+        // success leaves `expected` there, which is then what was found.
         unsafe fn exchange(host: *mut u8, expected: u128, new: u128) -> u128 {
+            let (found_low, found_high): (u64, u64);
             unsafe {
-                core::arch::x86_64::cmpxchg16b(
-                    host.cast::<u128>(),
-                    expected,
-                    new,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                )
+                core::arch::asm!(
+                    "xchg {new_low}, rbx",
+                    "lock cmpxchg16b xmmword ptr [{host}]",
+                    "mov rbx, {new_low}",
+                    host = in(reg) host,
+                    new_low = inout(reg) new as u64 => _,
+                    in("rcx") (new >> 64) as u64,
+                    inout("rax") expected as u64 => found_low,
+                    inout("rdx") (expected >> 64) as u64 => found_high,
+                    options(nostack),
+                );
             }
+            found_low as u128 | ((found_high as u128) << 64)
         }
         // CPUID.1:ECX bit 13. Every x86-64 part but the earliest Opterons has it.
         const CPUID_ECX_CMPXCHG16B: u32 = 1 << 13;
