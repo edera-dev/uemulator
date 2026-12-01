@@ -1,6 +1,8 @@
-//! What the machine's own ACPI tables say about its processors, for starting them without MP
+//! What the machine's own ACPI tables say: its processors, for starting them without MP
 //! services (`psci.rs`): which cores exist (MADT GICC entries, by MPIDR) and how to reach the
-//! PSCI firmware (FADT `ARM_BOOT_ARCH`). Plain byte parsing, tested on the host.
+//! PSCI firmware (FADT `ARM_BOOT_ARCH`); and its PCI, for passthrough (`passthrough.rs`): where
+//! each segment's ECAM is (MCFG) and which SMMUv3 a device sits behind, with what stream ID
+//! (IORT). Plain byte parsing, tested on the host.
 
 use alloc::vec::Vec;
 
@@ -128,6 +130,137 @@ pub fn core_mpidrs(madt: &[u8]) -> Vec<u64> {
     cores
 }
 
+pub const MCFG_SIGNATURE: &[u8; 4] = b"MCFG";
+pub const IORT_SIGNATURE: &[u8; 4] = b"IORT";
+
+/// MCFG (PCI Firmware Specification 3.3, 4.1.2): 8 reserved bytes after the header, then one
+/// 16-byte allocation per segment: base, segment, first and last bus.
+const MCFG_ENTRIES_OFFSET: usize = HEADER_BYTES + 8;
+const MCFG_ENTRY_BYTES: usize = 16;
+
+/// One segment's ECAM: config space of bus `b` starts at `base + ((b - first_bus) << 20)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ecam {
+    pub base: u64,
+    pub segment: u16,
+    pub first_bus: u8,
+    pub last_bus: u8,
+}
+
+pub fn ecam_regions(mcfg: &[u8]) -> Vec<Ecam> {
+    let length = table_length(mcfg).unwrap_or(0).min(mcfg.len());
+    (MCFG_ENTRIES_OFFSET..length)
+        .step_by(MCFG_ENTRY_BYTES)
+        .filter(|at| at + MCFG_ENTRY_BYTES <= length)
+        .filter_map(|at| {
+            Some(Ecam {
+                base: u64_at(mcfg, at)?,
+                segment: u16_at(mcfg, at + 8)?,
+                first_bus: *mcfg.get(at + 10)?,
+                last_bus: *mcfg.get(at + 11)?,
+            })
+        })
+        .collect()
+}
+
+/// IORT (Arm DEN0049E): node count at 36 and the offset of the first node at 40; every node has
+/// its type, length, ID mapping count and the offset of its mappings in the same places.
+const IORT_NODE_COUNT_OFFSET: usize = 36;
+const IORT_NODES_OFFSET: usize = 40;
+const NODE_TYPE_OFFSET: usize = 0;
+const NODE_LENGTH_OFFSET: usize = 1;
+const NODE_MAPPING_COUNT_OFFSET: usize = 8;
+const NODE_MAPPINGS_OFFSET: usize = 12;
+const NODE_DATA_OFFSET: usize = 16;
+const NODE_TYPE_ROOT_COMPLEX: u8 = 2;
+const NODE_TYPE_SMMU_V3: u8 = 4;
+/// Root complex node data: the memory access properties' cache coherency attribute first
+/// (1 = fully coherent), the PCI segment at +12.
+const ROOT_COMPLEX_COHERENCY_OFFSET: usize = NODE_DATA_OFFSET;
+const ROOT_COMPLEX_SEGMENT_OFFSET: usize = NODE_DATA_OFFSET + 12;
+const COHERENCY_FULLY_COHERENT: u32 = 1;
+/// SMMUv3 node data: the register base first, then flags; flag bit 0 is COHACC Override (the
+/// SMMU's own table walks are coherent).
+const SMMU_BASE_OFFSET: usize = NODE_DATA_OFFSET;
+const SMMU_FLAGS_OFFSET: usize = NODE_DATA_OFFSET + 8;
+const SMMU_FLAG_COHERENT_ACCESS: u32 = 1 << 0;
+/// An ID mapping: input base, number of IDs minus one, output base, output node (an offset
+/// into the IORT), flags (bit 0: one ID only, for the node's own ID).
+const MAPPING_BYTES: usize = 20;
+const MAPPING_FLAG_SINGLE: u32 = 1 << 0;
+/// A broken table could link nodes in a loop; real ones are a few levels deep.
+const MAX_MAPPING_HOPS: usize = 8;
+
+/// Where a PCI requester's DMA goes: through the SMMUv3 at `smmu_base`, as `stream_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmmuRoute {
+    pub smmu_base: u64,
+    pub stream_id: u32,
+    /// The root complex says its DMA is cache coherent; x86 drivers assume it is.
+    pub device_coherent: bool,
+    /// The SMMU's own table walks are coherent; when not, its tables must be cleaned to memory.
+    pub smmu_coherent: bool,
+}
+
+fn iort_nodes(iort: &[u8]) -> Vec<usize> {
+    let length = table_length(iort).unwrap_or(0).min(iort.len());
+    let count = u32_at(iort, IORT_NODE_COUNT_OFFSET).unwrap_or(0) as usize;
+    let mut at = u32_at(iort, IORT_NODES_OFFSET).unwrap_or(0) as usize;
+    let mut nodes = Vec::new();
+    for _ in 0..count {
+        let Some(node_length) = u16_at(iort, at + NODE_LENGTH_OFFSET) else {
+            break;
+        };
+        if node_length == 0 || at + node_length as usize > length {
+            break;
+        }
+        nodes.push(at);
+        at += node_length as usize;
+    }
+    nodes
+}
+
+/// Follows `id` through `node`'s mappings to an SMMUv3: (the SMMU node's offset, the ID it sees).
+fn map_id(iort: &[u8], mut node: usize, mut id: u32) -> Option<(usize, u32)> {
+    for _ in 0..MAX_MAPPING_HOPS {
+        if *iort.get(node + NODE_TYPE_OFFSET)? == NODE_TYPE_SMMU_V3 {
+            return Some((node, id));
+        }
+        let count = u32_at(iort, node + NODE_MAPPING_COUNT_OFFSET)? as usize;
+        let mappings = node + u32_at(iort, node + NODE_MAPPINGS_OFFSET)? as usize;
+        let (next, mapped) = (0..count).find_map(|index| {
+            let at = mappings + index * MAPPING_BYTES;
+            let input = u32_at(iort, at)?;
+            let last = input.checked_add(u32_at(iort, at + 4)?)?;
+            let output = u32_at(iort, at + 8)?;
+            let target = u32_at(iort, at + 12)? as usize;
+            let flags = u32_at(iort, at + 16)?;
+            (flags & MAPPING_FLAG_SINGLE == 0 && (input..=last).contains(&id))
+                .then(|| (target, output + (id - input)))
+        })?;
+        node = next;
+        id = mapped;
+    }
+    None
+}
+
+/// The SMMUv3 route of requester `rid` (bus << 8 | devfn) on PCI segment `segment`, or `None`
+/// when no IORT root complex maps it to one (no SMMU, or an ITS only).
+pub fn smmu_route(iort: &[u8], segment: u16, rid: u16) -> Option<SmmuRoute> {
+    let root = iort_nodes(iort).into_iter().find(|&node| {
+        iort.get(node + NODE_TYPE_OFFSET) == Some(&NODE_TYPE_ROOT_COMPLEX)
+            && u32_at(iort, node + ROOT_COMPLEX_SEGMENT_OFFSET) == Some(segment as u32)
+    })?;
+    let (smmu, stream_id) = map_id(iort, root, rid as u32)?;
+    Some(SmmuRoute {
+        smmu_base: u64_at(iort, smmu + SMMU_BASE_OFFSET)?,
+        stream_id,
+        device_coherent: u32_at(iort, root + ROOT_COMPLEX_COHERENCY_OFFSET)?
+            == COHERENCY_FULLY_COHERENT,
+        smmu_coherent: u32_at(iort, smmu + SMMU_FLAGS_OFFSET)? & SMMU_FLAG_COHERENT_ACCESS != 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +360,126 @@ mod tests {
         assert_eq!(xsdt_address(&rsdp), Some(0x8000));
         rsdp[RSDP_REVISION_OFFSET] = 0;
         assert_eq!(xsdt_address(&rsdp), None, "ACPI 1.0 has no XSDT");
+    }
+
+    fn mcfg(entries: &[(u64, u16, u8, u8)]) -> Vec<u8> {
+        let mut body = vec![0u8; 8];
+        for &(base, segment, first, last) in entries {
+            body.extend_from_slice(&base.to_le_bytes());
+            body.extend_from_slice(&segment.to_le_bytes());
+            body.extend_from_slice(&[first, last, 0, 0, 0, 0]);
+        }
+        table(MCFG_SIGNATURE, &body)
+    }
+
+    #[test]
+    fn the_mcfg_lists_each_segments_ecam() {
+        let table = mcfg(&[
+            (0x40_1000_0000, 0, 0, 0xff),
+            (0x80_0000_0000, 1, 0x10, 0x1f),
+        ]);
+        assert_eq!(
+            ecam_regions(&table),
+            [
+                Ecam {
+                    base: 0x40_1000_0000,
+                    segment: 0,
+                    first_bus: 0,
+                    last_bus: 0xff
+                },
+                Ecam {
+                    base: 0x80_0000_0000,
+                    segment: 1,
+                    first_bus: 0x10,
+                    last_bus: 0x1f
+                },
+            ]
+        );
+    }
+
+    /// An IORT node: type, its type-specific data from +16, and its ID mappings after that.
+    fn node(kind: u8, data: &[u8], mappings: &[(u32, u32, u32, u32, u32)]) -> Vec<u8> {
+        let mappings_at = NODE_DATA_OFFSET + data.len();
+        let length = mappings_at + mappings.len() * MAPPING_BYTES;
+        let mut node = vec![0u8; NODE_DATA_OFFSET];
+        node[0] = kind;
+        node[1..3].copy_from_slice(&(length as u16).to_le_bytes());
+        node[8..12].copy_from_slice(&(mappings.len() as u32).to_le_bytes());
+        node[12..16].copy_from_slice(&(mappings_at as u32).to_le_bytes());
+        node.extend_from_slice(data);
+        for &(input, count, output, target, flags) in mappings {
+            for value in [input, count, output, target, flags] {
+                node.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        node
+    }
+
+    const SMMU_BASE: u64 = 0x0905_0000;
+
+    /// An IORT like QEMU's `virt,iommu=smmuv3`: an ITS group, an SMMUv3 whose own interrupts go
+    /// to the ITS, and segment 0's root complex mapping every RID to the SMMU.
+    fn iort(coherent: bool) -> Vec<u8> {
+        let its = node(0, &[0u8; 8], &[]);
+        let nodes_at = HEADER_BYTES + 12;
+        let smmu_at = nodes_at + its.len();
+        let mut smmu_data = vec![0u8; 52];
+        smmu_data[0..8].copy_from_slice(&SMMU_BASE.to_le_bytes());
+        smmu_data[8] = coherent as u8;
+        let smmu = node(
+            NODE_TYPE_SMMU_V3,
+            &smmu_data,
+            &[(0, 0, 0, nodes_at as u32, MAPPING_FLAG_SINGLE)],
+        );
+        let mut root_data = vec![0u8; 20];
+        root_data[0] = coherent as u8;
+        // Segment 0 at +12; a second root complex for segment 1 has no SMMU.
+        let root = node(
+            NODE_TYPE_ROOT_COMPLEX,
+            &root_data,
+            &[(0, 0xffff, 0x1_0000, smmu_at as u32, 0)],
+        );
+        let mut other_data = vec![0u8; 20];
+        other_data[12] = 1;
+        let other = node(
+            NODE_TYPE_ROOT_COMPLEX,
+            &other_data,
+            &[(0, 0xffff, 0, nodes_at as u32, 0)],
+        );
+        let mut body = vec![0u8; 12];
+        body[0..4].copy_from_slice(&4u32.to_le_bytes());
+        body[4..8].copy_from_slice(&(nodes_at as u32).to_le_bytes());
+        for part in [its, smmu, root, other] {
+            body.extend_from_slice(&part);
+        }
+        table(IORT_SIGNATURE, &body)
+    }
+
+    #[test]
+    fn a_requester_behind_the_smmu_gets_its_stream_id_and_coherence() {
+        let route = smmu_route(&iort(true), 0, 0x0018).unwrap();
+        assert_eq!(
+            route,
+            SmmuRoute {
+                smmu_base: SMMU_BASE,
+                stream_id: 0x1_0018,
+                device_coherent: true,
+                smmu_coherent: true,
+            }
+        );
+        let route = smmu_route(&iort(false), 0, 0x0100).unwrap();
+        assert!(!route.device_coherent && !route.smmu_coherent);
+        assert_eq!(route.stream_id, 0x1_0100);
+    }
+
+    #[test]
+    fn a_segment_with_no_smmu_or_no_root_complex_has_no_route() {
+        assert_eq!(
+            smmu_route(&iort(true), 1, 0x0018),
+            None,
+            "mapped to the ITS only"
+        );
+        assert_eq!(smmu_route(&iort(true), 2, 0x0018), None);
+        assert_eq!(smmu_route(&[0u8; 20], 0, 0), None);
     }
 }

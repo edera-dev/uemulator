@@ -59,6 +59,50 @@ pub enum DiskSource {
     BlockIo(usize),
 }
 
+/// A PCI function on the machine: `SSSS:BB:DD.F`, or `BB:DD.F` on segment 0, in hex as `lspci`
+/// writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciLocation {
+    pub segment: u16,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+/// A slot number has 5 bits, a function 3.
+const MAX_PCI_DEVICE: u8 = 31;
+const MAX_PCI_FUNCTION: u8 = 7;
+
+impl PciLocation {
+    pub fn parse(text: &str) -> Option<PciLocation> {
+        let (rest, function) = text.split_once('.')?;
+        let parts: Vec<&str> = rest.split(':').collect();
+        let (segment, bus, device) = match parts.as_slice() {
+            [segment, bus, device] => (u16::from_str_radix(segment, 16).ok()?, *bus, *device),
+            [bus, device] => (0, *bus, *device),
+            _ => return None,
+        };
+        let location = PciLocation {
+            segment,
+            bus: u8::from_str_radix(bus, 16).ok()?,
+            device: u8::from_str_radix(device, 16).ok()?,
+            function: u8::from_str_radix(function, 16).ok()?,
+        };
+        (location.device <= MAX_PCI_DEVICE && location.function <= MAX_PCI_FUNCTION)
+            .then_some(location)
+    }
+}
+
+impl core::fmt::Display for PciLocation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{:04x}:{:02x}:{:02x}.{:x}",
+            self.segment, self.bus, self.device, self.function
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct Config {
     /// Path on the boot filesystem, with `\` separators; `None` boots the disks.
@@ -75,6 +119,8 @@ pub struct Config {
     /// The firmware network card the guest's virtio-net is bridged to, by index; `None` gives the
     /// guest no network card.
     pub net: Option<usize>,
+    /// Host PCI functions handed to the guest whole, in order.
+    pub passthrough: Vec<PciLocation>,
     /// vCPUs; more than one runs each on another processor of the machine.
     pub cpus: usize,
     pub heap_mib: usize,
@@ -96,6 +142,7 @@ impl Default for Config {
             firmware: Firmware::None,
             disks: Vec::new(),
             net: None,
+            passthrough: Vec::new(),
             display: false,
             cpus: 1,
             heap_mib: DEFAULT_HEAP_MIB,
@@ -108,10 +155,11 @@ impl Config {
     /// Applies whitespace-separated `key=value` words: `kernel=` (`none` boots the disks through
     /// the firmware), `initrd=` (`none` boots without one), `mem=` (MiB), `cpus=`, `heap=` (MiB),
     /// `accel=auto|hv|emu`,
-    /// `firmware=none|uefi`, `disk=PATH` or `disk=blockio:N`, `net=snp:N|none`, `display=on|off`, `jit=auto|off`
+    /// `firmware=none|uefi`, `disk=PATH` or `disk=blockio:N`, `passthrough=SSSS:BB:DD.F`,
+    /// `net=snp:N|none`, `display=on|off`, `jit=auto|off`
     /// and `verify=on|off`. Everything after a bare `--` is appended to the kernel command line.
     /// Later calls override earlier ones, so the config file can be overridden by the load
-    /// options, except `disk=`, which accumulates (one disk per word, in order). Only whole lines
+    /// options, except `disk=` and `passthrough=`, which accumulate (one disk per word, in order). Only whole lines
     /// starting with `#` are comments.
     pub fn apply(&mut self, text: &str) -> Result<(), String> {
         let mut rest = false;
@@ -135,6 +183,10 @@ impl Config {
                             _ => return Err(alloc::format!("bad firmware value {value:?}")),
                         }
                     }
+                    "passthrough" => self.passthrough.push(
+                        PciLocation::parse(value)
+                            .ok_or_else(|| alloc::format!("bad PCI location {value:?}"))?,
+                    ),
                     "net" if value == NONE => self.net = None,
                     "net" => {
                         let index = value
@@ -550,5 +602,47 @@ mod tests {
         assert_eq!((config.cpus, config.heap_mib), (4, 512));
         assert_eq!(error_of("cpus=0"), "bad cpus value \"0\"");
         assert_eq!(error_of("heap=lots"), "bad heap value \"lots\"");
+    }
+
+    #[test]
+    fn passthrough_takes_pci_locations_as_lspci_writes_them() {
+        let config = applied("passthrough=0000:01:00.0 passthrough=02:1f.7");
+        assert_eq!(
+            config.passthrough,
+            vec![
+                PciLocation {
+                    segment: 0,
+                    bus: 1,
+                    device: 0,
+                    function: 0
+                },
+                PciLocation {
+                    segment: 0,
+                    bus: 2,
+                    device: 0x1f,
+                    function: 7
+                },
+            ]
+        );
+        assert_eq!(config.passthrough[1].to_string(), "0000:02:1f.7");
+        assert_eq!(
+            PciLocation::parse("000a:ff:00.1"),
+            Some(PciLocation {
+                segment: 10,
+                bus: 0xff,
+                device: 0,
+                function: 1
+            })
+        );
+    }
+
+    #[test]
+    fn a_bad_pci_location_is_an_error() {
+        for bad in ["01:00", "01:20.0", "01:00.8", "1:2:3:4.0", "xx:00.0", ""] {
+            assert!(
+                error_of(&alloc::format!("passthrough={bad}")).contains("bad PCI location"),
+                "{bad}"
+            );
+        }
     }
 }

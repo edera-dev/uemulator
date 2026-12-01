@@ -37,9 +37,13 @@ mod mp;
 #[cfg(target_os = "uefi")]
 mod net;
 #[cfg(all(target_os = "uefi", target_arch = "aarch64"))]
+mod passthrough;
+#[cfg(all(target_os = "uefi", target_arch = "aarch64"))]
 mod psci;
 #[cfg(target_os = "uefi")]
 mod screen;
+#[cfg(any(all(target_os = "uefi", target_arch = "aarch64"), test))]
+mod smmu;
 #[cfg(target_os = "uefi")]
 mod storage;
 #[cfg(any(target_os = "uefi", test))]

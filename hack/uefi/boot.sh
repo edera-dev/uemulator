@@ -13,7 +13,8 @@
 # disk=blockio:1"), QEMU_DISKS (raw images attached as more virtio disks, in order after the
 # ESP; writes go to a temporary overlay, never to the file), UEFI_OUT (where the ESP and the
 # firmware copy go, so two runs can share a checkout), QEMU_CPUS (the QEMU VM's processors; the
-# application's cpus=N needs N more than the one it runs on), KERNEL, INITRD (default: the artifacts of the `alpine` machine, or the one UEMULATOR_MACHINE names), GUEST_MEM (MiB, the
+# application's cpus=N needs N more than the one it runs on), QEMU_MACHINE (e.g.
+# virt,iommu=smmuv3 for the application's PCI passthrough), KERNEL, INITRD (default: the artifacts of the `alpine` machine, or the one UEMULATOR_MACHINE names), GUEST_MEM (MiB, the
 # emulated machine's RAM), QEMU_ACCEL (kvm, hvf, tcg), QEMU_FIRMWARE, QEMU_MEMORY (MiB, the
 # QEMU VM's RAM), QEMU_EXTRA_ARGS, SKIP_BUILD=1.
 set -e
@@ -116,11 +117,11 @@ if [ "${TARGET_ARCH}" = "x86_64" ]; then
 	# TCG can emulate SVM (not VMX), which lets the hypervisor path run without hardware support.
 	CPU="max,svm=on"
 	[ "${QEMU_ACCEL}" != "tcg" ] && CPU="host"
-	set -- qemu-system-x86_64 -M q35 -cpu "${CPU}"
+	set -- qemu-system-x86_64 -M "${QEMU_MACHINE:-q35}" -cpu "${CPU}"
 else
 	CPU="max"
 	[ "${QEMU_ACCEL}" != "tcg" ] && CPU="host"
-	set -- qemu-system-aarch64 -M virt -cpu "${CPU}"
+	set -- qemu-system-aarch64 -M "${QEMU_MACHINE:-virt}" -cpu "${CPU}"
 fi
 
 # After the ESP on the PCI bus, so the ESP stays the first disk the firmware lists.

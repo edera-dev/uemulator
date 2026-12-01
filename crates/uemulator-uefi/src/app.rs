@@ -137,6 +137,30 @@ fn run() -> Result<ExitReason, String> {
     };
     drop(fs);
 
+    // Before the disks are listed: the firmware's own driver for a passed-through NVMe drive
+    // would list it as one of them.
+    #[cfg(target_arch = "aarch64")]
+    let passthrough = {
+        let mut domains = crate::passthrough::Domains::default();
+        let mut devices = Vec::new();
+        for (index, location) in cfg.passthrough.iter().enumerate() {
+            let device = crate::passthrough::HostDevice::open(*location, index, &mut domains)?;
+            console::print(&format!(
+                "uemulator: passing {} through\n",
+                device.location()
+            ));
+            devices.push(device);
+        }
+        devices
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    if !cfg.passthrough.is_empty() {
+        return Err(
+            "PCI passthrough needs an SMMUv3 to confine the device's DMA, so it is arm64 only"
+                .into(),
+        );
+    }
+
     let whole_disks = crate::storage::whole_disks();
     console::print(&crate::storage::describe(&whole_disks));
     let mut disks = Vec::new();
@@ -288,6 +312,10 @@ fn run() -> Result<ExitReason, String> {
     }
     if let Some(nic) = &nic {
         mc = mc.net(nic.mac());
+    }
+    #[cfg(target_arch = "aarch64")]
+    for device in passthrough {
+        mc = mc.pci_passthrough(alloc::boxed::Box::new(device));
     }
     if let Some(screen) = &screen {
         let (width, height) = screen.size();

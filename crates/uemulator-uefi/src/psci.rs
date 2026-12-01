@@ -184,7 +184,7 @@ fn current_exception_level() -> u64 {
 
 /// Cleans `start..start + len` to the point of coherency: a core with its caches off reads
 /// memory, not this core's caches.
-fn clean_to_coherency(start: usize, len: usize) {
+pub(crate) fn clean_to_coherency(start: usize, len: usize) {
     let line = CTR_LINE_UNIT_BYTES
         << ((read_register!("ctr_el0") >> CTR_DMINLINE_SHIFT) & CTR_DMINLINE_MASK);
     let mut address = start & !(line - 1);
@@ -256,7 +256,7 @@ extern "C" fn core_main(core: &'static Core) -> ! {
 }
 
 /// The ACPI table with `signature`, from the firmware's configuration table.
-fn find_table(signature: &[u8; 4]) -> Option<&'static [u8]> {
+pub(crate) fn find_table(signature: &[u8; 4]) -> Option<&'static [u8]> {
     let rsdp = uefi::system::with_config_table(|entries| {
         entries
             .iter()
