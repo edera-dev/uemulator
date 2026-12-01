@@ -187,17 +187,19 @@ pub(crate) unsafe fn compare_exchange_u128(
         // target feature enabled crate-wide, rustc 1.97 lowers the intrinsic to a call to
         // `__atomic_compare_exchange_16`, which nothing links (on Linux or UEFI). The
         // instruction takes the new value in rcx:rbx, but rbx is LLVM's, so the low half is
-        // swapped into it around the instruction. Failure leaves the found value in rdx:rax;
-        // success leaves `expected` there, which is then what was found.
+        // swapped into it around the instruction. Every operand is pinned to a named register:
+        // rustc 1.100 gives a plain `reg` operand rbx itself (1.97 never did), and the swap would
+        // then overwrite the address before the instruction used it. Failure leaves the found
+        // value in rdx:rax; success leaves `expected` there, which is then what was found.
         unsafe fn exchange(host: *mut u8, expected: u128, new: u128) -> u128 {
             let (found_low, found_high): (u64, u64);
             unsafe {
                 core::arch::asm!(
-                    "xchg {new_low}, rbx",
-                    "lock cmpxchg16b xmmword ptr [{host}]",
-                    "mov rbx, {new_low}",
-                    host = in(reg) host,
-                    new_low = inout(reg) new as u64 => _,
+                    "xchg rsi, rbx",
+                    "lock cmpxchg16b xmmword ptr [rdi]",
+                    "mov rbx, rsi",
+                    in("rdi") host,
+                    inout("rsi") new as u64 => _,
                     in("rcx") (new >> 64) as u64,
                     inout("rax") expected as u64 => found_low,
                     inout("rdx") (expected >> 64) as u64 => found_high,
