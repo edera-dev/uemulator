@@ -30,9 +30,6 @@ export function runJitCompiler(buffer) {
     env: {
       memory: new WebAssembly.Memory({ initial: 1 }),
       table: new WebAssembly.Table({ initial: 1, element: "anyfunc" }),
-      // What blocks import instead of `table` where the engine copies dispatch tables
-      // (jit_host.js `copiesDispatchTables`).
-      helpers: new WebAssembly.Table({ initial: 1, element: "anyfunc" }),
     },
   };
   const kept = new Array(KEEP_MODULES);

@@ -44,7 +44,7 @@ use super::blocks::{
 };
 use super::emit_wasm::{self, Addrs, ChainTables, LINK_CELL_SIZE, link_cells_for};
 use super::helpers;
-use super::wasm_encode::{self, Code, TableImport, op};
+use super::wasm_encode::{self, Code, op};
 use crate::cpu::Cpu;
 use crate::cpu::decode::Insn;
 use crate::cpu::exception::Exception;
@@ -70,14 +70,6 @@ unsafe extern "C" {
     fn host_jit_submit(ptr: *const u8, len: usize) -> i32;
     /// Whether the compile worker is done with `ticket` (or the host gave up waiting for it).
     fn host_jit_ready(ticket: i32) -> i32;
-    /// Nonzero if blocks must not import the function table (`TableImport::Helpers`): the
-    /// engine gives every instance that imports a table a copy of its dispatch data the size of
-    /// the whole table (V8 before 13.6, which Node 22 has), so with tens of thousands of blocks
-    /// in a table as long memory grows quadratically and runs out within a minute.
-    fn host_jit_compact_table() -> i32;
-    /// Builds the table `TableImport::Helpers` names: entry `i + 1` is the function in slot
-    /// `slots[i]` of the function table, entry 0 stays empty. Returns 0, or -1 if it could not.
-    fn host_jit_helper_table(slots: *const u32, count: usize) -> i32;
 }
 
 /// Times the first instruction of a block must run in the interpreter before the block is
@@ -105,14 +97,6 @@ const MAX_BLOCKS: usize = 1 << 17;
 /// Making room must free at least 1/`RECLAIM_MIN_FRACTION` of the cache: every way of doing it
 /// scans every block, so it must free enough of them to pay for the next scan.
 const RECLAIM_MIN_FRACTION: usize = 8;
-/// Invalidated blocks are released (`State::reclaim`) once this many have piled up, full cache
-/// or not. Each holds its engine code until its slot is released, and its whole module while any
-/// block of the module holds one; a guest that keeps rewriting code (a JIT of its own: the UEFI
-/// app's, booted inside the page) piles up tens of thousands of them, and before this they all
-/// stayed until the cache was full, about 2.6 GB of the engine's memory in 5 minutes. Small enough
-/// to bound that, large enough that the scan `reclaim` makes of every block and the jump cache it
-/// clears are paid for rarely.
-const DEAD_BLOCKS_BEFORE_RECLAIM: usize = 4096;
 /// Blocks among the last 1/`RECENT_FRACTION` of the cache's translations count as recently used
 /// when cold pages are evicted (`State::evict_cold_pages`): they were hot enough to compile just
 /// now, and most were never looked up through the jump cache (linked exits skip it).
@@ -219,87 +203,21 @@ fn probe_simd() -> bool {
     })
 }
 
-/// The helpers generated code calls, in their order in the compact helper table
-/// (`TableImport::Helpers`, entry `i + 1`; the chain stub follows them). A function pointer on
-/// wasm32 is an index into the function table, which is how code that imports that table names
-/// them.
-fn helper_slots() -> [u32; HELPER_COUNT] {
-    [
-        helpers::helper_exec as *const () as usize as u32,
-        helpers::helper_load_via_out as *const () as usize as u32,
-        helpers::helper_store_x64 as *const () as usize as u32,
-        helpers::helper_load_stack_via_out as *const () as usize as u32,
-        helpers::helper_store_stack_x64 as *const () as usize as u32,
-        helpers::helper_cond as *const () as usize as u32,
-        helpers::helper_set_rotate_flags as *const () as usize as u32,
-        helpers::helper_whole_vector as *const () as usize as u32,
-        helpers::helper_materialize_flags as *const () as usize as u32,
-        helpers::helper_rdtsc as *const () as usize as u32,
-        helpers::helper_pause as *const () as usize as u32,
-    ]
-}
-
-const HELPER_COUNT: usize = 11;
-/// The chain stub's entry in the compact helper table, after the helpers.
-const COMPACT_CHAIN_ENTRY: u32 = HELPER_COUNT as u32 + 1;
-
-/// Has the host build the compact helper table: the helpers, then the chain stub when there is
-/// one, at the entries `addrs` gives them.
-fn build_helper_table(chain_slot: u32) -> bool {
-    let mut slots = helper_slots().to_vec();
-    if chain_slot != 0 {
-        slots.push(chain_slot);
-    }
-    // SAFETY: the host only reads `slots` during the call.
-    unsafe { host_jit_helper_table(slots.as_ptr(), slots.len()) == 0 }
-}
-
-/// What generated code calls, as indices into the table its module imports: function-table
-/// slots, or with `TableImport::Helpers` entries of the compact table (which has no linking
-/// stub: link cells name blocks by function-table slot, so a block that imports the compact table
-/// never links).
-fn addrs(
-    out: *mut u64,
-    table: TableImport,
-    chain: u32,
-    chain_link: u32,
-    valid: &[AtomicU8],
-    simd: bool,
-) -> Addrs {
-    let slots = match table {
-        TableImport::Functions => helper_slots(),
-        TableImport::Helpers => core::array::from_fn(|index| index as u32 + 1),
-    };
-    let (chain, chain_link) = match table {
-        TableImport::Functions => (chain, chain_link),
-        TableImport::Helpers if chain != 0 => (COMPACT_CHAIN_ENTRY, 0),
-        TableImport::Helpers => (0, 0),
-    };
-    let [
-        exec,
-        ld,
-        st,
-        ld_stack,
-        st_stack,
-        cond,
-        rotate_flags,
-        whole_vector,
-        materialize_flags,
-        rdtsc,
-        pause,
-    ] = slots;
+/// A function pointer on wasm32 is an index into the function table, which is how generated
+/// code names the helpers.
+fn addrs(out: *mut u64, chain: u32, chain_link: u32, valid: &[AtomicU8], simd: bool) -> Addrs {
     Addrs {
-        exec,
-        ld,
-        st,
-        ld_stack,
-        st_stack,
-        cond,
-        rotate_flags,
-        whole_vector,
-        materialize_flags,
-        rdtsc,
-        pause,
+        exec: helpers::helper_exec as *const () as usize as u32,
+        ld: helpers::helper_load_via_out as *const () as usize as u32,
+        st: helpers::helper_store_x64 as *const () as usize as u32,
+        ld_stack: helpers::helper_load_stack_via_out as *const () as usize as u32,
+        st_stack: helpers::helper_store_stack_x64 as *const () as usize as u32,
+        cond: helpers::helper_cond as *const () as usize as u32,
+        rotate_flags: helpers::helper_set_rotate_flags as *const () as usize as u32,
+        whole_vector: helpers::helper_whole_vector as *const () as usize as u32,
+        materialize_flags: helpers::helper_materialize_flags as *const () as usize as u32,
+        rdtsc: helpers::helper_rdtsc as *const () as usize as u32,
+        pause: helpers::helper_pause as *const () as usize as u32,
         out: out as usize as u32,
         chain,
         chain_link,
@@ -456,8 +374,6 @@ struct SharedJit {
     chain_link_slot: u32,
     /// The host compiles fixed-width SIMD (`probe_simd`).
     simd: bool,
-    /// The table block modules import (`host_jit_compact_table`).
-    blocks_import: TableImport,
     /// Counts `invalidate_page` calls: a translation decodes outside the lock, so it compares this
     /// before and after to see a write to a page it read (see `native.rs`).
     invalidations: AtomicU64,
@@ -476,9 +392,6 @@ struct SharedJit {
     /// Overrides the number of dead blocks `State::make_room` needs to recycle, when not 0.
     #[cfg(test)]
     test_reclaim_minimum: core::sync::atomic::AtomicUsize,
-    /// Overrides `DEAD_BLOCKS_BEFORE_RECLAIM`, when not 0.
-    #[cfg(test)]
-    test_dead_reclaim_threshold: core::sync::atomic::AtomicUsize,
     #[cfg(test)]
     fake_compiler: Mutex<Option<FakeCompiler>>,
     state: Mutex<State>,
@@ -488,8 +401,6 @@ struct State {
     blocks: Vec<Block>,
     /// Indices of `blocks` that `reclaim` freed, for `register` to reuse.
     free: Vec<u32>,
-    /// Invalidated blocks that still hold their slot (`DEAD_BLOCKS_BEFORE_RECLAIM`).
-    dead: usize,
     /// Every live block by `BlockKey`.
     block_map: BTreeMap<BlockKey, u32>,
     /// Physical page number -> blocks that decoded bytes from it.
@@ -580,14 +491,6 @@ impl SharedJit {
     }
 
     /// Dead blocks a full cache must have to be recycled instead of flushed.
-    fn dead_reclaim_threshold(&self) -> usize {
-        #[cfg(test)]
-        if let threshold @ 1.. = self.test_dead_reclaim_threshold.load(Ordering::Relaxed) {
-            return threshold;
-        }
-        DEAD_BLOCKS_BEFORE_RECLAIM
-    }
-
     fn reclaim_minimum(&self) -> usize {
         #[cfg(test)]
         if let minimum @ 1.. = self.test_reclaim_minimum.load(Ordering::Relaxed) {
@@ -637,7 +540,6 @@ impl State {
             }
         }
         self.free.clear();
-        self.dead = 0;
         for flag in shared.valid.iter() {
             flag.store(0, Ordering::Release);
         }
@@ -686,7 +588,6 @@ impl State {
         if reclaimed > 0 {
             shared.jump_cache.clear();
         }
-        self.dead = 0;
         self.stats.recycled += reclaimed as u64;
         reclaimed
     }
@@ -762,10 +663,7 @@ impl State {
             if block.slot == 0 || !block_pages(block.key).any(|p| p == page) {
                 continue;
             }
-            // A straddler is listed under both of its pages: count it once.
-            if shared.valid[index as usize].swap(0, Ordering::AcqRel) != 0 {
-                self.dead += 1;
-            }
+            shared.valid[index as usize].store(0, Ordering::Release);
             let key = block.key;
             if self.block_map.get(&key) == Some(&index) {
                 self.block_map.remove(&key);
@@ -853,10 +751,7 @@ impl State {
                     .position(|block| block.serial == serial)
                     .map(|position| {
                         let block = self.queued.remove(position);
-                        let module = wasm_encode::module_of_functions(
-                            &[block.compiled.function()],
-                            shared.blocks_import,
-                        );
+                        let module = wasm_encode::module_of_functions(&[block.compiled.function()]);
                         Batch {
                             ticket: 0,
                             module,
@@ -875,7 +770,7 @@ impl State {
             let count = self.queued.len().min(MAX_BATCH_BLOCKS);
             let blocks: Vec<PendingBlock> = self.queued.drain(..count).collect();
             let functions: Vec<_> = blocks.iter().map(|b| b.compiled.function()).collect();
-            let module = wasm_encode::module_of_functions(&functions, shared.blocks_import);
+            let module = wasm_encode::module_of_functions(&functions);
             let batch = Batch {
                 ticket: 0,
                 module,
@@ -993,21 +888,6 @@ impl Jit {
     }
 
     pub fn new(chaining: bool) -> Option<Jit> {
-        // SAFETY: plain call.
-        let compact = unsafe { host_jit_compact_table() } != 0;
-        Jit::with_blocks_import(
-            chaining,
-            if compact {
-                TableImport::Helpers
-            } else {
-                TableImport::Functions
-            },
-        )
-    }
-
-    /// `new` with the table blocks import chosen here rather than by the host; the compact table
-    /// falls back to the function table if the host cannot build it.
-    fn with_blocks_import(chaining: bool, wanted: TableImport) -> Option<Jit> {
         if !probe() {
             return None;
         }
@@ -1035,17 +915,12 @@ impl Jit {
         } else {
             (0, 0)
         };
-        let blocks_import = match wanted {
-            TableImport::Helpers if build_helper_table(chain_slot) => TableImport::Helpers,
-            _ => TableImport::Functions,
-        };
         let shared = Arc::new(SharedJit {
             valid,
             jump_cache,
             chain_slot,
             chain_link_slot,
             simd: probe_simd(),
-            blocks_import,
             invalidations: AtomicU64::new(0),
             out: Box::new(AtomicU64::new(0)),
             block_calls: AtomicU64::new(0),
@@ -1061,13 +936,10 @@ impl Jit {
             #[cfg(test)]
             test_reclaim_minimum: core::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            test_dead_reclaim_threshold: core::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
             fake_compiler: Mutex::new(None),
             state: Mutex::new(State {
                 blocks: Vec::new(),
                 free: Vec::new(),
-                dead: 0,
                 block_map: BTreeMap::new(),
                 page_blocks: BTreeMap::new(),
                 heat: vec![Heat::default(); 1 << HEAT_BITS].into_boxed_slice(),
@@ -1114,13 +986,6 @@ impl Jit {
     #[cfg(test)]
     fn clear_jump_cache_for_tests(&self) {
         self.shared.jump_cache.clear();
-    }
-
-    #[cfg(test)]
-    fn set_dead_reclaim_threshold_for_tests(&self, threshold: usize) {
-        self.shared
-            .test_dead_reclaim_threshold
-            .store(threshold, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -1390,9 +1255,6 @@ impl Jit {
         rip: u64,
         phys_addr: u64,
     ) -> Result<Option<u64>, Exception> {
-        if self.shared.lock().dead >= self.shared.dead_reclaim_threshold() {
-            self.reclaim_dead(cpu);
-        }
         loop {
             // Code can only execute from RAM; reported as a not-present fetch fault.
             if !cpu.ram.contains(phys_addr, 1) {
@@ -1486,7 +1348,6 @@ impl Jit {
         let compiled = emit_wasm::compile_block(
             &addrs(
                 shared.out.as_ptr(),
-                shared.blocks_import,
                 shared.chain_slot,
                 shared.chain_link_slot,
                 &shared.valid,
@@ -1524,7 +1385,7 @@ impl Jit {
             });
             return Install::Queued;
         }
-        let module = wasm_encode::module_of_functions(&[compiled.function()], shared.blocks_import);
+        let module = wasm_encode::module_of_functions(&[compiled.function()]);
         let Some(slot) = compile_module(&module) else {
             return Install::Refused;
         };
@@ -1562,15 +1423,6 @@ impl Jit {
             }
         };
         self.shared.jump_cache.set(rip, entry);
-    }
-
-    /// Releases the dead blocks (`DEAD_BLOCKS_BEFORE_RECLAIM`). As in `make_room`, nothing runs
-    /// generated code here, on this vCPU or, inside `with_exclusive`, any other.
-    fn reclaim_dead(&mut self, cpu: &mut Cpu) {
-        let shared = self.shared.clone();
-        cpu.with_exclusive(|_| {
-            shared.lock().reclaim(&shared);
-        });
     }
 
     /// Makes room in the cache, which is full (`State::make_room`). Nothing runs generated code
@@ -1935,26 +1787,6 @@ mod tests {
     }
 
     #[test]
-    fn blocks_on_the_compact_helper_table_run_and_chain_without_linking() {
-        let mut harness = Harness::new(&COUNTDOWN_LOOP);
-        assert!(harness.enable_jit());
-        let jit = Jit::with_blocks_import(true, TableImport::Helpers).unwrap();
-        assert_eq!(jit.shared.blocks_import, TableImport::Helpers);
-        harness.cpu.jit = Some(Box::new(jit));
-        run_countdown_and_rewind(&mut harness);
-        run_countdown_and_rewind(&mut harness);
-        assert_eq!(harness.cpu.icount, 2 * COUNTDOWN_LOOP_INSNS);
-        let jit = harness.cpu.jit.as_ref().unwrap();
-        let stats = jit.stats();
-        assert!(stats.translated >= 2, "{stats:?}");
-        assert_eq!(stats.compile_failures, 0, "{stats:?}");
-        // The setup block reaches the loop body through the chain stub every time: link cells
-        // name blocks by function-table slot, which a block on the compact table cannot call.
-        let setup = jit.block_index(CODE_BASE).unwrap();
-        assert_eq!(jit.link_cells(setup)[0], (NO_BLOCK, 0));
-    }
-
-    #[test]
     fn a_same_page_exit_links_to_the_block_the_stub_entered() {
         let mut harness = Harness::new(&COUNTDOWN_LOOP);
         assert!(harness.enable_jit());
@@ -2058,27 +1890,6 @@ mod tests {
         assert_eq!(stats.resets, 0, "{stats:?}");
         assert_eq!(stats.recycled, blocks as u64, "{stats:?}");
         assert_eq!(jit.block_count(), blocks);
-        assert_eq!(harness.cpu.icount, 2 * COUNTDOWN_LOOP_INSNS);
-    }
-
-    #[test]
-    fn dead_blocks_are_released_long_before_the_cache_fills() {
-        let mut harness = Harness::new(&COUNTDOWN_LOOP);
-        assert!(harness.enable_jit());
-        run_countdown_and_rewind(&mut harness);
-        let jit = harness.cpu.jit.as_ref().unwrap();
-        let blocks = jit.block_count();
-        // A guest that keeps rewriting its code (a JIT of its own) leaves dead blocks behind
-        // every time; each holds its engine code until released. The cache is nowhere near full.
-        jit.set_dead_reclaim_threshold_for_tests(1);
-        let flags = harness.cpu.page_has_code.clone();
-        jit.invalidate_page(CODE_BASE >> PAGE_SHIFT, &flags);
-        run_countdown_and_rewind(&mut harness);
-        let jit = harness.cpu.jit.as_ref().unwrap();
-        let stats = jit.stats();
-        assert_eq!(stats.resets, 0, "{stats:?}");
-        assert_eq!(stats.recycled, blocks as u64, "{stats:?}");
-        assert_eq!(jit.block_count(), blocks, "the indices were reused");
         assert_eq!(harness.cpu.icount, 2 * COUNTDOWN_LOOP_INSNS);
     }
 

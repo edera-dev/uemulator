@@ -388,45 +388,20 @@ pub(crate) fn module_of_type(
     i32_locals: u32,
     i64_locals: u32,
 ) -> Vec<u8> {
-    module_of_functions(
-        &[Function {
-            type_index: function_type,
-            code,
-            i32_locals,
-            i64_locals,
-        }],
-        TableImport::Functions,
-    )
-}
-
-/// The table a module's `call_indirect`s go through.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TableImport {
-    /// `env.table`: the emulator's own function table, where a Rust function pointer is an index
-    /// and the blocks are put.
-    Functions,
-    /// `env.helpers`: a small, fixed table of just the helpers and the chain stub
-    /// (`host_jit_helper_table`), for engines that give every instance importing a table a copy
-    /// of its dispatch data the size of the whole table (V8 before 13.6, Node 22), which makes
-    /// memory grow as blocks times table length.
-    Helpers,
-}
-
-impl TableImport {
-    fn name(self) -> &'static str {
-        match self {
-            TableImport::Functions => "table",
-            TableImport::Helpers => "helpers",
-        }
-    }
+    module_of_functions(&[Function {
+        type_index: function_type,
+        code,
+        i32_locals,
+        i64_locals,
+    }])
 }
 
 /// A module of `functions`, each exported under its index in decimal ("0", "1", ...), which is
-/// how `www/jit_host.js` finds them. It imports `env.memory`, the emulator's linear memory, so
-/// the code reads the `Cpu` directly, and the table `table` names, through which it reaches the
-/// helpers with `call_indirect`. The functions never call each other by index, so a block's body
-/// is the same bytes whichever module it ends up in.
-pub(crate) fn module_of_functions(functions: &[Function], table: TableImport) -> Vec<u8> {
+/// how `www/jit_host.js` finds them. It imports `env.memory` and `env.table`, the emulator's
+/// linear memory and function table, so the code reads the `Cpu` directly and reaches the helpers
+/// through `call_indirect`. The functions never call each other by index, so a block's body is
+/// the same bytes whichever module it ends up in.
+pub(crate) fn module_of_functions(functions: &[Function]) -> Vec<u8> {
     let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
     let mut types = Vec::new();
@@ -446,7 +421,7 @@ pub(crate) fn module_of_functions(functions: &[Function], table: TableImport) ->
     name(&mut imports, "memory");
     imports.extend_from_slice(&[EXTERN_MEMORY, LIMITS_MIN_ONLY, 0]);
     name(&mut imports, "env");
-    name(&mut imports, table.name());
+    name(&mut imports, "table");
     imports.extend_from_slice(&[EXTERN_TABLE, REF_FUNCREF, LIMITS_MIN_ONLY, 0]);
     section(&mut module, SECTION_IMPORT, &imports);
 
@@ -615,29 +590,6 @@ mod tests {
     }
 
     #[test]
-    fn a_module_imports_the_table_it_is_asked_for() {
-        let functions = [Function {
-            type_index: BLOCK_TYPE,
-            code: &[op::END],
-            i32_locals: 0,
-            i64_locals: 0,
-        }];
-        let imports = |table| {
-            let module = module_of_functions(&functions, table);
-            sections(&module)
-                .into_iter()
-                .find(|(id, _)| *id == SECTION_IMPORT)
-                .unwrap()
-                .1
-                .to_vec()
-        };
-        let named = |imports: &[u8], name: &[u8]| imports.windows(name.len()).any(|w| w == name);
-        assert!(named(&imports(TableImport::Functions), b"\x05table"));
-        assert!(named(&imports(TableImport::Helpers), b"\x07helpers"));
-        assert!(!named(&imports(TableImport::Helpers), b"\x05table"));
-    }
-
-    #[test]
     fn a_module_of_several_functions_exports_each_under_its_index() {
         let bodies: [&[u8]; 3] = [
             &[op::END],
@@ -654,7 +606,7 @@ mod tests {
                 i64_locals: 0,
             })
             .collect();
-        let module = module_of_functions(&functions, TableImport::Functions);
+        let module = module_of_functions(&functions);
         let sections = sections(&module);
         let section = |id| sections.iter().find(|(i, _)| *i == id).unwrap().1;
         assert_eq!(
