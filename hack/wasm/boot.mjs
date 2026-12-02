@@ -7,7 +7,7 @@
 //                           [--nvram FILE] [--suspend-to FILE] [--resume-from FILE]
 //                           [--hypervisor XEN [--hypervisor-cmdline S]]
 //                           [--gpu] [--no-jit] [--no-compile-worker] [--debug] [--wasm FILE] [--until TEXT]
-//                           [--seconds N] [--mark TEXT]... [--keys TEXT [--keys-after TEXT]]
+//                           [--seconds N] [--mark TEXT]... [--keys TEXT [--keys-after TEXT]] [--report SECONDS]
 //
 // --disk is a raw or udisk image (a file, or an http(s) URL served with range requests) attached
 // the way the page attaches one: read on demand, writes kept in memory. --cdrom attaches an
@@ -46,11 +46,15 @@
 // JIT host did to stderr. --mark prints the time since the start when its text first shows up, for
 // timing the stages of a boot. --keys types TEXT on the console (JSON string escapes: "\r" is Enter)
 // once --keys-after's text has shown up, or at once: a boot loader menu that waits for a key.
+// --report prints the same numbers every SECONDS while it runs, with the length of the function
+// table the JIT's blocks occupy: whether a long run's memory stays bounded.
 import {
   closeSync, existsSync, fstatSync, fsyncSync, openSync, readFileSync, readSync, realpathSync, renameSync,
   unlinkSync, writeSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { parseArgs } from "node:util";
 import { createCompileQueue, createJitHost } from "../../crates/uemulator-web/www/jit_host.js";
@@ -91,12 +95,15 @@ const { values } = parseArgs({
     mark: { type: "string", multiple: true, default: [] },
     keys: { type: "string" },
     "keys-after": { type: "string" },
+    report: { type: "string" },
   },
 });
 if (!values.kernel && !values.disk.length && !values.cdrom.length) throw new Error("--kernel, --disk or --cdrom is required");
 
 const start = performance.now();
 const deadline = start + Number(values.seconds) * 1000;
+const reportEveryMs = values.report === undefined ? Infinity : Number(values.report) * 1000;
+let nextReport = start + reportEveryMs;
 let wasm;
 let seen = "";
 let found = false;
@@ -134,6 +141,15 @@ const gpuRenderer = new Renderer(
   gpuLog,
 );
 let gpuFences = 0;
+
+const megabytes = (bytes) => (bytes / 2 ** 20).toFixed(0);
+function report() {
+  const seconds = ((performance.now() - start) / 1000).toFixed(0);
+  console.error(
+    `report: t=${seconds}s modules=${compiled} compile=${compileMs.toFixed(0)}ms ` +
+      `rss=${megabytes(process.memoryUsage().rss)}MiB table=${wasm.__indirect_function_table.length}`,
+  );
+}
 
 const host = {
   ...jit.host,
@@ -197,7 +213,12 @@ const host = {
   host_wisp_flush() {},
   host_wisp_status() {},
   host_should_stop: () => {
-    if (!found && performance.now() <= deadline) return 0;
+    const now = performance.now();
+    if (now >= nextReport) {
+      report();
+      nextReport = now + reportEveryMs;
+    }
+    if (!found && now <= deadline) return 0;
     return values["suspend-to"] ? STOP.SUSPEND : STOP.STOP;
   },
   host_snapshot_write(ptr, len) {
@@ -382,7 +403,7 @@ if (values.nvram) {
 const firmwareKind = FIRMWARE[values.firmware.toUpperCase()];
 if (firmwareKind === undefined) throw new Error(`--firmware ${values.firmware}: none, uefi or bios`);
 const firmwareImage = firmwareKind === FIRMWARE.UEFI
-  ? readFileSync(new URL("uemulator-firmware.bin", `file://${values.wasm}`))
+  ? readFileSync(new URL("uemulator-firmware.bin", pathToFileURL(resolve(values.wasm))))
   : new Uint8Array(0);
 if (wasm.uw_set_firmware(firmwareKind, upload(firmwareImage), firmwareImage.length)) {
   console.error("firmware:", decoder.decode(bytes(wasm.uw_error_ptr(), wasm.uw_error_len())));
