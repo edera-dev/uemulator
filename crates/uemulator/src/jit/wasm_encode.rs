@@ -32,6 +32,7 @@ pub(crate) mod op {
     pub const BR_IF: u8 = 0x0d;
     pub const RETURN: u8 = 0x0f;
     pub const CALL: u8 = 0x10;
+    pub const CALL_INDIRECT: u8 = 0x11;
     /// Tail calls (WebAssembly 3.0, shipped in Chrome 112, Firefox 121 and Safari 18.2).
     pub const RETURN_CALL: u8 = 0x12;
     pub const RETURN_CALL_INDIRECT: u8 = 0x13;
@@ -305,6 +306,33 @@ impl Code {
         self
     }
 
+    pub fn call_indirect(&mut self, type_index: u32) -> &mut Self {
+        self.bytes.push(op::CALL_INDIRECT);
+        leb_u32(&mut self.bytes, type_index);
+        leb_u32(&mut self.bytes, 0);
+        self
+    }
+
+    /// Calls `import` function `import` the way `calls` says.
+    pub fn call_import(&mut self, import: u32, calls: &Calls) -> &mut Self {
+        match calls {
+            Calls::Table(slots) => self
+                .i32_const(slots[import as usize] as i32)
+                .call_indirect(IMPORT_TYPES[import as usize]),
+            Calls::Imported(_) => self.call(import),
+        }
+    }
+
+    /// `call_import`, replacing this frame.
+    pub fn return_call_import(&mut self, import: u32, calls: &Calls) -> &mut Self {
+        match calls {
+            Calls::Table(slots) => self
+                .i32_const(slots[import as usize] as i32)
+                .return_call_indirect(IMPORT_TYPES[import as usize]),
+            Calls::Imported(_) => self.return_call(import),
+        }
+    }
+
     /// Jumps to the function in the table slot on top of the stack with the arguments below it,
     /// replacing this frame, so a chain of blocks does not grow the stack.
     pub fn return_call_indirect(&mut self, type_index: u32) -> &mut Self {
@@ -342,11 +370,11 @@ pub(crate) const STORE_TYPE: u32 = 4;
 /// A tail call only needs the callee's result to match the caller's, so a block can tail-call it.
 pub(crate) const LINK_TYPE: u32 = 5;
 
-/// The functions every block module imports, in this order, which makes each one's position its
-/// function index: block code calls them with `call` and `return_call`, never through the table
-/// (`module_of_functions` says why). Each is imported under its table slot in decimal from
-/// module `slot`, and `www/jit_host.js` hands over what that slot holds (a function that throws
-/// for slot 0, which a block never calls: an `Addrs` field of 0 means the code is not generated).
+/// The functions block code calls (`Code::call_import`): the helpers, the chain stubs and the
+/// dispatcher. With `Calls::Imported` a block module imports them, in this order, which makes
+/// each one's position its function index; each under its table slot in decimal from module
+/// `slot`, and `www/jit_host.js` hands over what that slot holds (a function that throws for slot
+/// 0, which a block never calls: an `Addrs` field of 0 means the code is not generated).
 pub(crate) mod import {
     pub const EXEC: u32 = 0;
     pub const LOAD: u32 = 1;
@@ -372,8 +400,20 @@ const IMPORT_TYPES: [u32; import::COUNT] = [
     COND_TYPE, COND_TYPE, COND_TYPE, BLOCK_TYPE, LINK_TYPE, LINK_TYPE,
 ];
 
-/// The table slot of each `import`, by index: what a block module imports.
+/// The table slot of each `import`, by index.
 pub(crate) type ImportSlots = [u32; import::COUNT];
+
+/// How block code reaches the `import` functions, which decides what its module imports
+/// (`module_of_functions`).
+#[derive(Clone, Copy)]
+pub(crate) enum Calls {
+    /// Through the emulator's function table, which the module imports: `call_indirect` with
+    /// the slot as a constant.
+    Table(ImportSlots),
+    /// As functions the module imports, by `call`; it does not import the table. For engines
+    /// that never free an instance that imports a table (`module_of_functions`).
+    Imported(ImportSlots),
+}
 
 /// The module the `import` functions come from. `www/jit_host.js` and `www/jit_compiler.js`
 /// answer for it.
@@ -424,22 +464,28 @@ pub(crate) struct Function<'a> {
 
 /// A module of `functions`, each exported under its index in decimal ("0", "1", ...), which is
 /// how `www/jit_host.js` finds them. It imports `env.memory`, the emulator's linear memory, so
-/// the code reads the `Cpu` directly, and the `import` functions from the table slots in
-/// `imports`. The functions never call each other, so a block's body is the same bytes whichever
+/// the code reads the `Cpu` directly, and what `calls` needs: `env.table`, or the `import`
+/// functions. The functions never call each other, so a block's body is the same bytes whichever
 /// module it ends up in.
 ///
-/// Not the table: V8 12.4 (Node 22; 13.6 in Node 24 does not) keeps every instance that imports
-/// a table alive as long as the table, along with its own copy of the table's dispatch table,
-/// which it grows with the table. A guest that keeps generating code then took the page past
-/// 8 GB in a minute and a half. Only the chain stubs and the dispatcher, a handful of instances
-/// made once, import it (`table_module_of_type`).
-pub(crate) fn module_of_functions(functions: &[Function], imports: &ImportSlots) -> Vec<u8> {
+/// `Calls::Imported` is for V8 12.4 (Node 22; 13.6 in Node 24 does not), which keeps every
+/// instance that imports a table alive as long as the table, along with its own copy of the
+/// table's dispatch table, which it grows with the table: a guest that keeps generating code took
+/// the page past 8 GB in a minute and a half. It costs elsewhere: fourteen imports made each
+/// module slower to instantiate (6% on the Alpine boot under Node 24, with a linked exit's extra
+/// tail call through the dispatcher). The chain stubs and the dispatcher, a handful of instances
+/// made once, import the table either way (`table_module_of_type`).
+pub(crate) fn module_of_functions(functions: &[Function], calls: &Calls) -> Vec<u8> {
+    let slots = match calls {
+        Calls::Table(_) => return table_module(functions),
+        Calls::Imported(slots) => slots,
+    };
     let mut import_section = Vec::new();
     leb_u32(&mut import_section, 1 + import::COUNT as u32);
     name(&mut import_section, "env");
     name(&mut import_section, "memory");
     import_section.extend_from_slice(&[EXTERN_MEMORY, LIMITS_MIN_ONLY, 0]);
-    for (slot, type_index) in imports.iter().zip(IMPORT_TYPES) {
+    for (slot, type_index) in slots.iter().zip(IMPORT_TYPES) {
         name(&mut import_section, IMPORT_MODULE);
         name(&mut import_section, &slot.to_string());
         import_section.push(EXTERN_FUNC);
@@ -448,16 +494,8 @@ pub(crate) fn module_of_functions(functions: &[Function], imports: &ImportSlots)
     module(functions, &import_section, import::COUNT as u32)
 }
 
-/// A module of one function of type `function_type` (one of the `FUNCTION_TYPES`), exported as
-/// "0", that imports `env.memory` and `env.table`: for the code that has to call a function in a
-/// table slot it reads at run time (the chain stubs, the dispatcher). No block may be built this
-/// way (see `module_of_functions`).
-pub(crate) fn table_module_of_type(
-    function_type: u32,
-    code: &[u8],
-    i32_locals: u32,
-    i64_locals: u32,
-) -> Vec<u8> {
+/// A module of `functions` that imports `env.memory` and `env.table`.
+fn table_module(functions: &[Function]) -> Vec<u8> {
     let mut import_section = Vec::new();
     leb_u32(&mut import_section, 2);
     name(&mut import_section, "env");
@@ -466,13 +504,25 @@ pub(crate) fn table_module_of_type(
     name(&mut import_section, "env");
     name(&mut import_section, "table");
     import_section.extend_from_slice(&[EXTERN_TABLE, REF_FUNCREF, LIMITS_MIN_ONLY, 0]);
-    let function = Function {
+    module(functions, &import_section, 0)
+}
+
+/// A module of one function of type `function_type` (one of the `FUNCTION_TYPES`), exported as
+/// "0", that imports `env.memory` and `env.table`: for the code that has to call a function in a
+/// table slot it reads at run time (the chain stubs, the dispatcher). No block may be built this
+/// way where the table must not be imported (see `module_of_functions`).
+pub(crate) fn table_module_of_type(
+    function_type: u32,
+    code: &[u8],
+    i32_locals: u32,
+    i64_locals: u32,
+) -> Vec<u8> {
+    table_module(&[Function {
         type_index: function_type,
         code,
         i32_locals,
         i64_locals,
-    };
-    module(&[function], &import_section, 0)
+    }])
 }
 
 /// The module around `functions`, given its import section; `imported_functions` is how many
@@ -597,7 +647,10 @@ mod tests {
             i32_locals,
             i64_locals,
         };
-        module_of_functions(&[function], &core::array::from_fn(|i| i as u32 + 1))
+        module_of_functions(
+            &[function],
+            &Calls::Imported(core::array::from_fn(|i| i as u32 + 1)),
+        )
     }
 
     #[test]
@@ -684,7 +737,7 @@ mod tests {
                 i64_locals: 0,
             })
             .collect();
-        let module = module_of_functions(&functions, &[0; import::COUNT]);
+        let module = module_of_functions(&functions, &Calls::Imported([0; import::COUNT]));
         let sections = sections(&module);
         let section = |id| sections.iter().find(|(i, _)| *i == id).unwrap().1;
         assert_eq!(
@@ -777,6 +830,49 @@ mod tests {
             assert_eq!(*entry, expected);
         }
         assert_eq!(imports[1 + import::DISPATCH as usize].3, LINK_TYPE);
+    }
+
+    #[test]
+    fn a_block_module_that_calls_through_the_table_imports_only_the_memory_and_the_table() {
+        let function = Function {
+            type_index: BLOCK_TYPE,
+            code: &[op::END],
+            i32_locals: 0,
+            i64_locals: 0,
+        };
+        let module = module_of_functions(&[function], &Calls::Table([7; import::COUNT]));
+        let sections = sections(&module);
+        let imports = imports_of(
+            sections
+                .iter()
+                .find(|(id, _)| *id == SECTION_IMPORT)
+                .unwrap()
+                .1,
+        );
+        let kinds: Vec<_> = imports
+            .iter()
+            .map(|(_, name, kind, _)| (name.as_str(), *kind))
+            .collect();
+        assert_eq!(kinds, [("memory", EXTERN_MEMORY), ("table", EXTERN_TABLE)]);
+        let exports = sections
+            .iter()
+            .find(|(id, _)| *id == SECTION_EXPORT)
+            .unwrap()
+            .1;
+        assert_eq!(exports, [1, 1, b'0', EXTERN_FUNC, 0]);
+    }
+
+    #[test]
+    fn an_import_is_called_by_index_or_through_its_table_slot() {
+        let mut imported = Code::default();
+        imported.call_import(import::RDTSC, &Calls::Imported([42; import::COUNT]));
+        assert_eq!(imported.bytes, [op::CALL, import::RDTSC as u8]);
+        let mut through_table = Code::default();
+        through_table.call_import(import::RDTSC, &Calls::Table([42; import::COUNT]));
+        assert_eq!(
+            through_table.bytes,
+            [op::I32_CONST, 42, op::CALL_INDIRECT, COND_TYPE as u8, 0]
+        );
     }
 
     #[test]

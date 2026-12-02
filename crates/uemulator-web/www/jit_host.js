@@ -2,10 +2,10 @@
 // generates modules of one or more block functions and hands the bytes to `host_jit_compile`,
 // which instantiates them against the emulator's own memory and returns the table slots the
 // functions now occupy; Rust calls a block through its slot as a plain function pointer. A block
-// module imports the functions it calls (the library's helpers, the chain stubs) from the module
-// "slot", each under its table slot number (`slotImports`), never the table itself: an older V8
-// (Node 22) never frees an instance that imports a table (jit/wasm_encode.rs,
-// `module_of_functions`). The chain stubs and the dispatcher do import it, as `env.table`.
+// module calls the functions it needs (the library's helpers, the chain stubs) through the table,
+// which it imports as `env.table`, where the engine frees such an instance (`tableImportsFreed`);
+// an older V8 (Node 22) never does, so there it imports them instead, from the module "slot",
+// each under its table slot number (`slotImports`; jit/wasm_encode.rs, `module_of_functions`).
 //
 // With a compile worker (jit_compiler.js, sharing a compile queue with us) the library first
 // hands a module to `host_jit_submit` and keeps interpreting the block until `host_jit_ready`
@@ -86,6 +86,25 @@ export function chainingWorks() {
   return !(/\bMacintosh\b/.test(agent) && (globalThis.navigator?.maxTouchPoints ?? 0) > 1);
 }
 
+// Whether the engine frees an instance that imports a table once nothing else holds it. V8 12.4
+// (Node 22, Chrome 124) keeps every one alive with the table, and a table-sized copy of its
+// dispatch table each; V8 13.6 (Node 24, Chrome 136) shares one and frees them. Versions between
+// were not tried, so they count as old. Other engines import it, as they did before the check:
+// the other way (fourteen function imports a module, and a tail call through the dispatcher for
+// every linked exit) made the Alpine boot 6% slower under Node 24.
+const V8_SHARED_DISPATCH_TABLES = [13, 6];
+const CHROME_SHARED_DISPATCH_TABLES = 136;
+export function tableImportsFreed() {
+  const v8 = globalThis.process?.versions?.v8;
+  if (v8) {
+    const [major, minor] = v8.split(".").map(Number);
+    const [wantMajor, wantMinor] = V8_SHARED_DISPATCH_TABLES;
+    return major > wantMajor || (major === wantMajor && minor >= wantMinor);
+  }
+  const chrome = /\bChrom(?:e|ium)\/(\d+)/.exec(globalThis.navigator?.userAgent ?? "");
+  return chrome ? Number(chrome[1]) >= CHROME_SHARED_DISPATCH_TABLES : true;
+}
+
 export function createJitHost() {
   let exports = null;
   // Slots handed out so far, and the ones given back. The first slots of the table are the
@@ -138,6 +157,9 @@ export function createJitHost() {
     host_jit_release(slot) {
       exports.__indirect_function_table.set(slot, null);
       freeSlots.push(slot);
+    },
+    host_jit_table_imports_freed() {
+      return tableImportsFreed() ? 1 : 0;
     },
     // Whether blocks may tail-call each other through the chain stubs (`Jit::new`).
     host_jit_chaining() {
