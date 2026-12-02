@@ -41,11 +41,18 @@ const MAX_DEPTH: usize = 32;
 /// the two halves are one mask.
 pub fn memory_bar_size(low: u32, high: Option<u32>) -> Option<u64> {
     const FLAG_BITS: u32 = 0xf;
-    let mask = (low & !FLAG_BITS) as u64 | (high.unwrap_or(u32::MAX) as u64) << 32;
-    let size = (!mask).wrapping_add(1);
+    let low_size_bits = low & !FLAG_BITS;
+    let implemented = match high {
+        // A 32-bit BAR is all in `low`.
+        None => low_size_bits != 0,
+        // Only both halves zero is empty: a 4 GiB BAR has no size bits in `low`, and with
+        // `high` all ones its mask is the very one an empty 32-bit BAR would make.
+        Some(high) => low_size_bits != 0 || high != 0,
+    };
+    let mask = low_size_bits as u64 | (high.unwrap_or(u32::MAX) as u64) << 32;
     // A mask that is not all ones down to some bit gives a size that is no power of two, which
     // the library refuses with the BAR's number.
-    (mask != 0 && mask != 0xffff_ffff_0000_0000).then_some(size)
+    implemented.then_some((!mask).wrapping_add(1))
 }
 
 /// Reads `size` bytes at `offset` of `bus`:`device`.`function`'s config space in the device's
@@ -271,6 +278,11 @@ mod tests {
         assert_eq!(
             memory_bar_size(0x0000_000c, Some(0xffff_fffc)),
             Some(16 << 30)
+        );
+        assert_eq!(
+            memory_bar_size(0x0000_000c, Some(u32::MAX)),
+            Some(4 << 30),
+            "exactly 4 GiB: the same mask as an empty 32-bit BAR"
         );
         assert_eq!(memory_bar_size(0, None), None);
         assert_eq!(memory_bar_size(0x4, Some(0)), None);
