@@ -8,13 +8,14 @@
 //! boot processor, to disconnect its own drivers from the device.
 //!
 //! DMA goes through the IOMMU the ACPI tables put the device behind: an SMMUv3 found in the
-//! IORT on arm64 (`smmu.rs`), an Intel VT-d unit found in the DMAR on x86 (`vtd.rs`). Device
+//! IORT on arm64 (`smmu.rs`), an Intel VT-d unit found in the DMAR (`vtd.rs`) or an AMD IOMMU
+//! found in the IVRS (`amdvi.rs`) on x86. Device
 //! address = guest-physical address, mapped onto the host memory holding guest RAM. Interrupts
 //! do not go to the host's interrupt controller, which the firmware owns: every vector of the
 //! device's real MSI-X table targets a slot of a doorbell page the IOMMU maps for it, so an
 //! interrupt is a 4-byte DMA write into RAM, and `take_interrupts` collects them from the device
-//! thread's poll. On x86 the doorbell is kept outside 0xFEEx_xxxx, which VT-d would take for an
-//! interrupt rather than a write.
+//! thread's poll. On x86 the doorbell is kept outside 0xFEEx_xxxx, which VT-d and AMD-Vi would
+//! take for an interrupt rather than a write.
 
 use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::format;
@@ -28,6 +29,8 @@ use uefi::proto::unsafe_protocol;
 use uemulator::{GuestRamRegion, PassthroughBar, PassthroughDevice};
 
 use crate::acpi;
+#[cfg(target_arch = "x86_64")]
+use crate::amdvi::AmdVi;
 use crate::config::PciLocation;
 use crate::io_tables::PAGE_SIZE;
 #[cfg(target_arch = "aarch64")]
@@ -73,8 +76,8 @@ const MAX_DEVICES: u64 = 64;
 const ECAM_BUS_SHIFT: u32 = 20;
 const ECAM_DEVICE_SHIFT: u32 = 15;
 const ECAM_FUNCTION_SHIFT: u32 = 12;
-/// A requester ID is bus, device and function packed as the SMMU's stream mapping takes it.
-#[cfg(target_arch = "aarch64")]
+/// A requester ID packs bus, device and function, as the SMMU's stream mapping and the IVRS's
+/// device IDs take it.
 const RID_BUS_SHIFT: u32 = 8;
 const RID_DEVICE_SHIFT: u32 = 3;
 
@@ -96,13 +99,16 @@ struct PciIoProtocol {
 #[unsafe_protocol("4cf5b200-68b8-4ca5-9eec-b23e3f50029a")]
 struct PciIo(PciIoProtocol);
 
-/// How the IOMMU knows a device: an SMMUv3 by stream ID, a VT-d unit by requester ID.
+/// How the IOMMU knows a device: an SMMUv3 by stream ID, a VT-d unit by requester ID, an AMD
+/// IOMMU by the device ID the IVRS gives (the requester ID, or an alias of it).
 #[derive(Clone, Copy)]
 enum DeviceId {
     #[cfg(target_arch = "aarch64")]
     Stream(u32),
     #[cfg(target_arch = "x86_64")]
     Requester { bus: u8, devfn: u8 },
+    #[cfg(target_arch = "x86_64")]
+    AmdVi(u16),
 }
 
 /// Which IOMMU unit a device sits behind, and what it calls the device.
@@ -110,9 +116,8 @@ enum DeviceId {
 struct Route {
     base: u64,
     device: DeviceId,
-    /// The unit's own table walks snoop the CPU's caches (the SMMU's IORT flag; VT-d reads it
-    /// from its ECAP itself).
-    #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+    /// The unit's own table walks snoop the CPU's caches (the SMMU's IORT flag, the IVHD's
+    /// coherent flag; VT-d reads it from its ECAP itself).
     coherent_walks: bool,
 }
 
@@ -140,29 +145,48 @@ fn route(location: PciLocation) -> Result<Route, String> {
     })
 }
 
-/// The x86 route: the DMAR's remapping unit for the device. PCIe DMA on x86 snoops the caches.
+/// The x86 route: the DMAR's remapping unit for the device on Intel, the IVRS's IOMMU on AMD.
+/// PCIe DMA on x86 snoops the caches.
 #[cfg(target_arch = "x86_64")]
 fn route(location: PciLocation) -> Result<Route, String> {
-    let dmar = acpi::find_table(acpi::DMAR_SIGNATURE).ok_or(
-        "PCI passthrough on x86 needs Intel VT-d, and the ACPI tables have no DMAR (AMD-Vi is not \
-         supported yet)",
-    )?;
-    let base = acpi::vtd_unit(
-        dmar,
-        location.segment,
-        location.bus,
-        location.device,
-        location.function,
+    let requester = (location.bus as u16) << RID_BUS_SHIFT
+        | (location.device as u16) << RID_DEVICE_SHIFT
+        | location.function as u16;
+    if let Some(dmar) = acpi::find_table(acpi::DMAR_SIGNATURE) {
+        let base = acpi::vtd_unit(
+            dmar,
+            location.segment,
+            location.bus,
+            location.device,
+            location.function,
+        )
+        .ok_or_else(|| {
+            format!("{location} is behind no VT-d unit: its DMA could reach any memory")
+        })?;
+        return Ok(Route {
+            base,
+            device: DeviceId::Requester {
+                bus: location.bus,
+                devfn: location.device << RID_DEVICE_SHIFT | location.function,
+            },
+            coherent_walks: false,
+        });
+    }
+    if let Some(ivrs) = acpi::find_table(acpi::IVRS_SIGNATURE) {
+        let route = acpi::amdvi_route(ivrs, location.segment, requester).ok_or_else(|| {
+            format!("{location} is behind no AMD IOMMU: its DMA could reach any memory")
+        })?;
+        return Ok(Route {
+            base: route.base,
+            device: DeviceId::AmdVi(route.device_id),
+            coherent_walks: route.coherent,
+        });
+    }
+    Err(
+        "PCI passthrough on x86 needs an IOMMU, and the ACPI tables have neither a DMAR (Intel \
+         VT-d) nor an IVRS (AMD-Vi): turn the IOMMU on in the firmware setup"
+            .into(),
     )
-    .ok_or_else(|| format!("{location} is behind no VT-d unit: its DMA could reach any memory"))?;
-    Ok(Route {
-        base,
-        device: DeviceId::Requester {
-            bus: location.bus,
-            devfn: location.device << RID_DEVICE_SHIFT | location.function,
-        },
-        coherent_walks: false,
-    })
 }
 
 /// The IOMMU unit itself.
@@ -171,6 +195,8 @@ enum Unit {
     Smmu(Smmu),
     #[cfg(target_arch = "x86_64")]
     Vtd(Vtd),
+    #[cfg(target_arch = "x86_64")]
+    AmdVi(AmdVi),
 }
 
 impl Unit {
@@ -181,7 +207,10 @@ impl Unit {
             route.coherent_walks,
         )?));
         #[cfg(target_arch = "x86_64")]
-        return Ok(Unit::Vtd(Vtd::take_over(route.base)?));
+        return Ok(match route.device {
+            DeviceId::Requester { .. } => Unit::Vtd(Vtd::take_over(route.base)?),
+            DeviceId::AmdVi(_) => Unit::AmdVi(AmdVi::take_over(route.base, route.coherent_walks)?),
+        });
     }
 
     fn input_bits(&self) -> u32 {
@@ -190,6 +219,8 @@ impl Unit {
             Unit::Smmu(_) => crate::io_tables::ARM_STAGE1_INPUT_BITS,
             #[cfg(target_arch = "x86_64")]
             Unit::Vtd(vtd) => vtd.input_bits(),
+            #[cfg(target_arch = "x86_64")]
+            Unit::AmdVi(amdvi) => amdvi.input_bits(),
         }
     }
 
@@ -199,6 +230,10 @@ impl Unit {
             (Unit::Smmu(smmu), DeviceId::Stream(stream)) => smmu.attach(stream),
             #[cfg(target_arch = "x86_64")]
             (Unit::Vtd(vtd), DeviceId::Requester { bus, devfn }) => vtd.attach(bus, devfn),
+            #[cfg(target_arch = "x86_64")]
+            (Unit::AmdVi(amdvi), DeviceId::AmdVi(device_id)) => amdvi.attach(device_id),
+            #[cfg(target_arch = "x86_64")]
+            _ => Err("the IOMMU names its devices differently than this one is named".into()),
         }
     }
 
@@ -208,6 +243,8 @@ impl Unit {
             Unit::Smmu(smmu) => smmu.map(mappings),
             #[cfg(target_arch = "x86_64")]
             Unit::Vtd(vtd) => vtd.map(mappings),
+            #[cfg(target_arch = "x86_64")]
+            Unit::AmdVi(amdvi) => amdvi.map(mappings),
         }
     }
 
@@ -217,6 +254,8 @@ impl Unit {
             Unit::Smmu(smmu) => smmu.block(),
             #[cfg(target_arch = "x86_64")]
             Unit::Vtd(vtd) => vtd.block(),
+            #[cfg(target_arch = "x86_64")]
+            Unit::AmdVi(amdvi) => amdvi.block(),
         }
     }
 }

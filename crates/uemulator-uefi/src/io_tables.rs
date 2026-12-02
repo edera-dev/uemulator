@@ -7,6 +7,8 @@
 //! - `Format::VtdSecondLevel`: Intel VT-d second-level tables (VT-d spec 9.8, 3.6), three levels
 //!   for 39-bit and four for 48-bit device addresses, what a legacy-mode context entry points at
 //!   (`vtd.rs`).
+//! - `Format::AmdVi`: AMD IOMMU host page tables (AMD spec 48882, 2.2.3), three or four levels,
+//!   what a device table entry points at (`amdvi.rs`).
 //!
 //! The IOMMU reads the tables at their (identity-mapped) addresses, so they live in boxes that
 //! never move, freed only with the whole address space once nothing walks it.
@@ -18,7 +20,7 @@ pub const PAGE_SIZE: u64 = 4096;
 const PAGE_SHIFT: u32 = 12;
 const ENTRIES_PER_TABLE: usize = 512;
 const INDEX_BITS: u32 = 9;
-/// Bits 51:12 of a descriptor hold the next table's or the page's address in both formats.
+/// Bits 51:12 of a descriptor hold the next table's or the page's address in every format.
 const DESCRIPTOR_ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
 /// 48-bit input addresses: T0SZ = 64 - 48, and the walk starts at level 0.
@@ -38,9 +40,16 @@ const ARM_ACCESS_FLAG: u64 = 1 << 10;
 /// tables as well as the pages; an entry with neither is not present.
 const VTD_READ: u64 = 1 << 0;
 const VTD_WRITE: u64 = 1 << 1;
+/// AMD IOMMU page table entries (48882, 2.2.3): present in bit 0, the level of the table the entry
+/// points at in bits 11:9 (0 for a 4 KiB page), and read and write permission in bits 61 and 62,
+/// which every level must grant.
+const AMD_PRESENT: u64 = 1 << 0;
+const AMD_NEXT_LEVEL_SHIFT: u32 = 9;
+const AMD_READ: u64 = 1 << 61;
+const AMD_WRITE: u64 = 1 << 62;
 
-/// An arm64 build walks only `ArmStage1` tables and an x86 one only `VtdSecondLevel` ones; both
-/// are built everywhere for the host tests.
+/// An arm64 build walks only `ArmStage1` tables and an x86 one only the other two; all are built
+/// everywhere for the host tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
@@ -48,13 +57,16 @@ pub enum Format {
     /// `levels` is 3 (39-bit device addresses) or 4 (48-bit).
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     VtdSecondLevel { levels: u32 },
+    /// `levels` is 3 or 4, the device table entry's Mode.
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+    AmdVi { levels: u32 },
 }
 
 impl Format {
     fn levels(self) -> u32 {
         match self {
             Format::ArmStage1 => ARM_STAGE1_LEVELS,
-            Format::VtdSecondLevel { levels } => levels,
+            Format::VtdSecondLevel { levels } | Format::AmdVi { levels } => levels,
         }
     }
 
@@ -67,14 +79,21 @@ impl Format {
         match self {
             Format::ArmStage1 => entry & ARM_VALID != 0,
             Format::VtdSecondLevel { .. } => entry & (VTD_READ | VTD_WRITE) != 0,
+            Format::AmdVi { .. } => entry & AMD_PRESENT != 0,
         }
     }
 
-    fn table_descriptor(self, table: u64) -> u64 {
+    /// An entry pointing at `table`, made in a table `depth` levels below the root.
+    fn table_descriptor(self, table: u64, depth: u32) -> u64 {
         let address = table & DESCRIPTOR_ADDRESS_MASK;
         match self {
             Format::ArmStage1 => address | ARM_VALID | ARM_TABLE_OR_PAGE,
             Format::VtdSecondLevel { .. } => address | VTD_READ | VTD_WRITE,
+            // The root is level `levels`; what an entry at `depth` points at is one below it.
+            Format::AmdVi { levels } => {
+                let next_level = (levels - depth - 1) as u64;
+                address | AMD_PRESENT | next_level << AMD_NEXT_LEVEL_SHIFT | AMD_READ | AMD_WRITE
+            }
         }
     }
 
@@ -91,6 +110,8 @@ impl Format {
                     | ARM_ACCESS_FLAG
             }
             Format::VtdSecondLevel { .. } => address | VTD_READ | VTD_WRITE,
+            // Next level 0: a 4 KiB page.
+            Format::AmdVi { .. } => address | AMD_PRESENT | AMD_READ | AMD_WRITE,
         }
     }
 }
@@ -167,7 +188,7 @@ impl PageTables {
                     .expect("a table descriptor points at one of ours")
             } else {
                 let next = Table::zeroed();
-                self.tables[table].0[index] = self.format.table_descriptor(next.address());
+                self.tables[table].0[index] = self.format.table_descriptor(next.address(), level);
                 self.tables.push(next);
                 self.tables.len() - 1
             };
@@ -208,10 +229,12 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
-    const FORMATS: [Format; 3] = [
+    const FORMATS: [Format; 5] = [
         Format::ArmStage1,
         Format::VtdSecondLevel { levels: 3 },
         Format::VtdSecondLevel { levels: 4 },
+        Format::AmdVi { levels: 3 },
+        Format::AmdVi { levels: 4 },
     ];
 
     #[test]
@@ -292,5 +315,28 @@ mod tests {
             0b11,
             "table entry: R and W only"
         );
+    }
+
+    #[test]
+    fn amd_entries_name_the_level_below_and_grant_read_and_write_at_every_level() {
+        let mut tables = PageTables::new(Format::AmdVi { levels: 4 });
+        tables.map(0, 0x1234_5000, PAGE_SIZE);
+        let next_levels: Vec<u64> = tables
+            .tables
+            .iter()
+            .map(|table| (table.0[0] >> AMD_NEXT_LEVEL_SHIFT) & 0b111)
+            .collect();
+        assert_eq!(
+            next_levels,
+            [3, 2, 1, 0],
+            "root points at level 3, the leaf is a page"
+        );
+        for table in &tables.tables {
+            assert_eq!(
+                table.0[0] & (AMD_PRESENT | AMD_READ | AMD_WRITE),
+                AMD_PRESENT | AMD_READ | AMD_WRITE
+            );
+        }
+        assert_eq!(tables.last_entry() & DESCRIPTOR_ADDRESS_MASK, 0x1234_5000);
     }
 }

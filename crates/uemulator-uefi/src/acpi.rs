@@ -327,6 +327,126 @@ pub fn vtd_unit(dmar: &[u8], segment: u16, bus: u8, device: u8, function: u8) ->
     catch_all
 }
 
+pub const IVRS_SIGNATURE: &[u8; 4] = b"IVRS";
+
+/// IVRS (AMD IOMMU spec 48882, 5.2): IVinfo and 8 reserved bytes after the header, then IVHD
+/// blocks (and IVMD blocks, skipped), each starting with type, flags and a 16-bit length.
+const IVRS_BLOCKS_OFFSET: usize = HEADER_BYTES + 12;
+/// IVHD types 10h, 11h and 40h describe the same IOMMU in more and more detail; any one is
+/// enough for its base and the devices it covers.
+const IVHD_TYPES: [u8; 3] = [0x10, 0x11, 0x40];
+const IVHD_TYPE_LEGACY: u8 = 0x10;
+const IVHD_FLAGS_OFFSET: usize = 1;
+const IVHD_LENGTH_OFFSET: usize = 2;
+const IVHD_BASE_OFFSET: usize = 8;
+const IVHD_SEGMENT_OFFSET: usize = 16;
+const IVHD_LEGACY_ENTRIES_OFFSET: usize = 24;
+const IVHD_EXTENDED_ENTRIES_OFFSET: usize = 40;
+/// IVHD flag: the IOMMU's own table walks snoop the processor caches.
+const IVHD_FLAG_COHERENT: u8 = 1 << 5;
+/// Device entries (5.2.2.2): 4 bytes below type 64, 8 bytes up to 127, variable from 0xF0.
+const ENTRY_ALL: u8 = 1;
+const ENTRY_SELECT: u8 = 2;
+const ENTRY_RANGE_START: u8 = 3;
+const ENTRY_RANGE_END: u8 = 4;
+const ENTRY_ALIAS_SELECT: u8 = 66;
+const ENTRY_ALIAS_RANGE_START: u8 = 67;
+const ENTRY_EXTENDED_SELECT: u8 = 70;
+const ENTRY_EXTENDED_RANGE_START: u8 = 71;
+const ENTRY_EIGHT_BYTE_FIRST: u8 = 64;
+const ENTRY_VARIABLE_FIRST: u8 = 128;
+const ENTRY_ACPI_HID: u8 = 0xf0;
+/// An ACPI HID entry is 22 bytes plus its UID, whose length is byte 21.
+const ACPI_HID_ENTRY_BYTES: usize = 22;
+const ACPI_HID_UID_LENGTH_OFFSET: usize = 21;
+const ENTRY_DEVICE_ID_OFFSET: usize = 1;
+const ENTRY_ALIAS_OFFSET: usize = 5;
+
+/// Where a requester's DMA goes on an AMD host: the IOMMU at `base`, which knows it as
+/// `device_id` (its own requester ID, or the alias the IVRS gives it, as for a device behind a
+/// PCIe-to-PCI bridge).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmdViRoute {
+    pub base: u64,
+    pub device_id: u16,
+    pub coherent: bool,
+}
+
+/// The device entries of one IVHD: (device ID covered, ID the IOMMU sees) for every device it
+/// names, ranges expanded lazily through `covers`.
+fn ivhd_covers(entries: &[u8], requester: u16) -> Option<u16> {
+    let mut at = 0;
+    // An open range: its first device ID and the alias every device in it takes, if any.
+    let mut range: Option<(u16, Option<u16>)> = None;
+    while at < entries.len() {
+        let kind = entries[at];
+        let length = match kind {
+            ENTRY_ACPI_HID => {
+                ACPI_HID_ENTRY_BYTES + *entries.get(at + ACPI_HID_UID_LENGTH_OFFSET)? as usize
+            }
+            kind if kind >= ENTRY_VARIABLE_FIRST => return None,
+            kind if kind >= ENTRY_EIGHT_BYTE_FIRST => 8,
+            _ => 4,
+        };
+        let entry = entries.get(at..at + length)?;
+        let device_id = || u16_at(entry, ENTRY_DEVICE_ID_OFFSET);
+        match kind {
+            ENTRY_ALL => return Some(requester),
+            ENTRY_SELECT | ENTRY_EXTENDED_SELECT if device_id()? == requester => {
+                return Some(requester);
+            }
+            ENTRY_ALIAS_SELECT if device_id()? == requester => {
+                return u16_at(entry, ENTRY_ALIAS_OFFSET);
+            }
+            ENTRY_RANGE_START | ENTRY_EXTENDED_RANGE_START => range = Some((device_id()?, None)),
+            ENTRY_ALIAS_RANGE_START => {
+                range = Some((device_id()?, Some(u16_at(entry, ENTRY_ALIAS_OFFSET)?)));
+            }
+            ENTRY_RANGE_END => {
+                if let Some((first, alias)) = range.take()
+                    && (first..=device_id()?).contains(&requester)
+                {
+                    return Some(alias.unwrap_or(requester));
+                }
+            }
+            _ => {}
+        }
+        at += length;
+    }
+    None
+}
+
+/// The AMD IOMMU that remaps requester `requester` (bus << 8 | devfn) on `segment`, from the
+/// IVRS, or `None` when no IVHD names it.
+pub fn amdvi_route(ivrs: &[u8], segment: u16, requester: u16) -> Option<AmdViRoute> {
+    let length = table_length(ivrs).unwrap_or(0).min(ivrs.len());
+    let mut at = IVRS_BLOCKS_OFFSET;
+    while at + 4 <= length {
+        let kind = ivrs[at];
+        let block_length = u16_at(ivrs, at + IVHD_LENGTH_OFFSET)? as usize;
+        if block_length == 0 || at + block_length > length {
+            break;
+        }
+        if IVHD_TYPES.contains(&kind) && u16_at(ivrs, at + IVHD_SEGMENT_OFFSET)? == segment {
+            let entries_offset = if kind == IVHD_TYPE_LEGACY {
+                IVHD_LEGACY_ENTRIES_OFFSET
+            } else {
+                IVHD_EXTENDED_ENTRIES_OFFSET
+            };
+            let entries = ivrs.get(at + entries_offset..at + block_length)?;
+            if let Some(device_id) = ivhd_covers(entries, requester) {
+                return Some(AmdViRoute {
+                    base: u64_at(ivrs, at + IVHD_BASE_OFFSET)?,
+                    device_id,
+                    coherent: ivrs[at + IVHD_FLAGS_OFFSET] & IVHD_FLAG_COHERENT != 0,
+                });
+            }
+        }
+        at += block_length;
+    }
+    None
+}
+
 /// The ACPI table with `signature`, from the firmware's configuration table.
 #[cfg(target_os = "uefi")]
 pub fn find_table(signature: &[u8; 4]) -> Option<&'static [u8]> {
@@ -625,5 +745,88 @@ mod tests {
         let table = dmar(&[drhd(DRHD_INCLUDE_PCI_ALL, 0xfed9_1000, &[])]);
         assert_eq!(vtd_unit(&table, 1, 0, 3, 0), None, "another segment");
         assert_eq!(vtd_unit(&[0u8; 20], 0, 0, 0, 0), None);
+    }
+
+    /// An IVHD of `kind` at `base` on segment 0 with these device entries.
+    fn ivhd(kind: u8, base: u64, flags: u8, entries: &[u8]) -> Vec<u8> {
+        let header = if kind == IVHD_TYPE_LEGACY {
+            IVHD_LEGACY_ENTRIES_OFFSET
+        } else {
+            IVHD_EXTENDED_ENTRIES_OFFSET
+        };
+        let mut block = vec![0u8; header];
+        block[0] = kind;
+        block[IVHD_FLAGS_OFFSET] = flags;
+        block[IVHD_BASE_OFFSET..IVHD_BASE_OFFSET + 8].copy_from_slice(&base.to_le_bytes());
+        block.extend_from_slice(entries);
+        let length = block.len() as u16;
+        block[IVHD_LENGTH_OFFSET..IVHD_LENGTH_OFFSET + 2].copy_from_slice(&length.to_le_bytes());
+        block
+    }
+
+    fn ivrs(blocks: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = vec![0u8; 12];
+        for block in blocks {
+            body.extend_from_slice(block);
+        }
+        table(IVRS_SIGNATURE, &body)
+    }
+
+    fn select(kind: u8, device_id: u16) -> [u8; 4] {
+        let id = device_id.to_le_bytes();
+        [kind, id[0], id[1], 0]
+    }
+
+    fn alias(kind: u8, device_id: u16, alias: u16) -> [u8; 8] {
+        let (id, to) = (device_id.to_le_bytes(), alias.to_le_bytes());
+        [kind, id[0], id[1], 0, 0, to[0], to[1], 0]
+    }
+
+    const BASE: u64 = 0xfd20_0000;
+
+    #[test]
+    fn a_device_in_a_select_or_range_entry_maps_to_itself() {
+        let mut entries = Vec::new();
+        entries.extend_from_slice(&select(ENTRY_SELECT, 0x0010));
+        entries.extend_from_slice(&select(ENTRY_RANGE_START, 0x0100));
+        entries.extend_from_slice(&select(ENTRY_RANGE_END, 0x01ff));
+        let table = ivrs(&[ivhd(0x40, BASE, IVHD_FLAG_COHERENT, &entries)]);
+        let route = amdvi_route(&table, 0, 0x0010).unwrap();
+        assert_eq!(
+            route,
+            AmdViRoute {
+                base: BASE,
+                device_id: 0x0010,
+                coherent: true
+            }
+        );
+        assert_eq!(amdvi_route(&table, 0, 0x0180).unwrap().device_id, 0x0180);
+        assert_eq!(amdvi_route(&table, 0, 0x0200), None, "past the range");
+        assert_eq!(amdvi_route(&table, 1, 0x0010), None, "another segment");
+    }
+
+    #[test]
+    fn an_aliased_device_is_known_by_its_alias() {
+        // A conventional PCI device behind a PCIe-to-PCI bridge reaches the IOMMU as the bridge.
+        let mut entries = Vec::new();
+        entries.extend_from_slice(&alias(ENTRY_ALIAS_SELECT, 0x0408, 0x0300));
+        entries.extend_from_slice(&alias(ENTRY_ALIAS_RANGE_START, 0x0500, 0x0410));
+        entries.extend_from_slice(&select(ENTRY_RANGE_END, 0x05ff));
+        let table = ivrs(&[ivhd(0x11, BASE, 0, &entries)]);
+        assert_eq!(amdvi_route(&table, 0, 0x0408).unwrap().device_id, 0x0300);
+        assert_eq!(amdvi_route(&table, 0, 0x0510).unwrap().device_id, 0x0410);
+        assert!(!amdvi_route(&table, 0, 0x0408).unwrap().coherent);
+    }
+
+    #[test]
+    fn an_all_entry_covers_everything_and_hid_entries_are_stepped_over() {
+        let mut entries = vec![ENTRY_ACPI_HID];
+        entries.extend_from_slice(&[0u8; ACPI_HID_ENTRY_BYTES - 1]);
+        entries[ACPI_HID_UID_LENGTH_OFFSET] = 2;
+        entries.extend_from_slice(&[0, 0]);
+        entries.extend_from_slice(&select(ENTRY_ALL, 0));
+        let table = ivrs(&[ivhd(IVHD_TYPE_LEGACY, BASE, 0, &entries)]);
+        assert_eq!(amdvi_route(&table, 0, 0x1234).unwrap().device_id, 0x1234);
+        assert_eq!(amdvi_route(&[0u8; 30], 0, 0), None);
     }
 }

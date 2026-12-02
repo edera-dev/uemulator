@@ -14,6 +14,8 @@ extern crate alloc;
 
 #[cfg(any(target_os = "uefi", test))]
 mod acpi;
+#[cfg(any(all(target_os = "uefi", target_arch = "x86_64"), test))]
+mod amdvi;
 #[cfg(target_os = "uefi")]
 mod app;
 #[cfg(any(target_os = "uefi", test))]
