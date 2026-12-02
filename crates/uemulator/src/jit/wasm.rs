@@ -105,10 +105,15 @@ const MAX_BLOCKS: usize = 1 << 17;
 /// ISO filled `MAX_BLOCKS` with about 10 KB of V8's memory a block), but the UEFI app's JIT, run
 /// inside the page's machine, generates code whose translations average 3 KB: with only the
 /// block limit the outer cache held 3 GB of the engine's memory before it was full, and with
-/// this about 1 GB. It binds first for blocks over 512 bytes on average. Half of it is about
-/// what the Alpine demo's boot compiles by `Run /init` (28 MB of modules), and made the UEFI app
-/// compile three times as many blocks.
-const MAX_CODE_BYTES: usize = 64 << 20;
+/// this about 1 GB at 64 MiB. Sized so ordinary code still reaches `MAX_BLOCKS` first: at 1 KB a
+/// block the KDE live ISO fills the block limit before this, as it did before there was a budget,
+/// where 64 MiB would have cut it back to about 2^16 blocks, the size that made it flush six times
+/// in 145 s. Only code averaging over `ORDINARY_BLOCK_BYTES` a block, like the UEFI app's
+/// translations, is bounded by bytes. Half of 64 MiB made the UEFI app compile three times as
+/// many blocks.
+const MAX_CODE_BYTES: usize = MAX_BLOCKS * ORDINARY_BLOCK_BYTES;
+/// The size of an ordinary guest block's function body, rounded up (the KDE live ISO's average).
+const ORDINARY_BLOCK_BYTES: usize = 1 << 10;
 /// Making room must free at least 1/`RECLAIM_MIN_FRACTION` of the cache, of its indices and of its
 /// `MAX_CODE_BYTES`: every way of doing it scans every block, so it must free enough of them to
 /// pay for the next scan.
