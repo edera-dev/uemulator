@@ -32,6 +32,9 @@ pub(crate) const MIN_WIDTH: u32 = 320;
 pub(crate) const MIN_HEIGHT: u32 = 200;
 pub(crate) const MAX_WIDTH: u32 = 2560;
 pub(crate) const MAX_HEIGHT: u32 = 1600;
+/// The smallest and biggest (width, height) `MachineConfig::display_size` accepts.
+pub const MIN_DISPLAY_SIZE: (u32, u32) = (MIN_WIDTH, MIN_HEIGHT);
+pub const MAX_DISPLAY_SIZE: (u32, u32) = (MAX_WIDTH, MAX_HEIGHT);
 
 /// How many recent damage rectangles are kept for `update_since`. A frontend further behind than
 /// this gets the whole screen, which is always correct, just bigger.

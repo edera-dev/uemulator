@@ -90,6 +90,34 @@ impl<'a> GuestMem<'a> {
         }
     }
 
+    /// Lists every page with translated code as written, for DMA the emulator never saw (a
+    /// passed-through device's, `dev/passthrough.rs`). Call it after the write is known to be
+    /// done: the fence then orders it before the flag reads, as in `write_raw`. Every page is
+    /// also marked dirty for want of knowing which ones changed; passthrough rules snapshots out,
+    /// so only the shape of the log matters.
+    pub fn assume_code_pages_written(&mut self) {
+        fence(Ordering::SeqCst);
+        let was_empty = self.code_pages_written.is_empty();
+        let already = core::mem::take(&mut self.code_pages_written);
+        let mut written: Vec<usize> = self
+            .code
+            .iter()
+            .enumerate()
+            .filter(|(_, flag)| **flag != 0)
+            .map(|(page, _)| page)
+            .collect();
+        written.extend(already);
+        written.sort_unstable();
+        written.dedup();
+        if was_empty
+            && !written.is_empty()
+            && let Some(barrier) = self.code_write_barrier
+        {
+            barrier.fetch_add(1, Ordering::SeqCst);
+        }
+        self.code_pages_written = written;
+    }
+
     /// A machine's RAM with its code flags and dirty log.
     pub fn for_pages(ram: impl Into<RamSpan<'a>>, pages: &'a CodePages) -> Self {
         GuestMem {
@@ -528,6 +556,33 @@ mod tests {
         let mut mem = GuestMem::new(&mut ram, &map);
         mem.write(0x10, &[1]);
         mem.write(PAGE_BYTES, &[1]);
+        assert!(mem.code_pages_written.is_empty());
+    }
+
+    #[test]
+    fn unseen_dma_counts_every_flagged_page_once_and_keeps_earlier_ones() {
+        let mut ram = vec![0u8; RAM_BYTES];
+        let map = flags(&[1, 3]);
+        let mut mem = GuestMem::new(&mut ram, &map);
+        mem.write(3 * PAGE_BYTES, &[1]);
+        mem.assume_code_pages_written();
+        assert_eq!(mem.code_pages_written, vec![1, 3]);
+    }
+
+    #[test]
+    fn unseen_dma_raises_the_code_write_barrier_once() {
+        let mut ram = vec![0u8; RAM_BYTES];
+        let map = flags(&[2]);
+        let barrier = AtomicUsize::new(0);
+        let mut mem = GuestMem::new(&mut ram, &map).with_code_write_barrier(Some(&barrier));
+        mem.assume_code_pages_written();
+        mem.assume_code_pages_written();
+        assert_eq!(barrier.load(Ordering::SeqCst), 1);
+        let no_code = flags(&[]);
+        let quiet = AtomicUsize::new(0);
+        let mut mem = GuestMem::new(&mut ram, &no_code).with_code_write_barrier(Some(&quiet));
+        mem.assume_code_pages_written();
+        assert_eq!(quiet.load(Ordering::SeqCst), 0);
         assert!(mem.code_pages_written.is_empty());
     }
 

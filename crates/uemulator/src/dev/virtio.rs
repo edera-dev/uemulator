@@ -596,7 +596,18 @@ pub(crate) struct Transport {
     messages: Vec<(u64, u32)>,
     /// Offer `VIRTIO_F_ACCESS_PLATFORM` (the function sits behind the IOMMU).
     behind_iommu: bool,
+    /// Queues the driver kicked whose work waits for the device thread's next `poll`, one bit
+    /// per queue (`defer_kicks`). Saved: a snapshot taken between the doorbell and the tick
+    /// must not lose the kick, or the guest waits for a completion that never comes.
+    deferred_kicks: u64,
+    /// Kicks run on the device thread (`poll`) instead of on the vCPU that rang the doorbell
+    /// (`MachineConfig::device_work_on_device_thread`). Host configuration, not guest state.
+    #[snapshot(skip)]
+    pub defer_kicks: bool,
 }
+
+/// `deferred_kicks` has one bit per queue; no device has more queues than this.
+const MAX_DEFERRED_QUEUES: usize = u64::BITS as usize;
 
 /// One MSI-X table entry. Masked at reset, as the PCI spec requires.
 #[derive(Clone, Copy, Snapshot)]
@@ -641,6 +652,8 @@ impl Transport {
             queue_vectors: vec![MSI_NO_VECTOR; queue_count],
             messages: Vec::new(),
             behind_iommu: false,
+            deferred_kicks: 0,
+            defer_kicks: false,
         }
     }
 
@@ -781,6 +794,7 @@ impl Transport {
         }
         self.status = 0;
         self.isr = 0;
+        self.deferred_kicks = 0;
         self.driver_feature_select = 0;
         self.device_feature_select = 0;
         self.driver_features = 0;
@@ -856,7 +870,14 @@ impl Transport {
 
     pub fn poll(&mut self, mem: &mut GuestMem) -> bool {
         if !self.driver_ok() {
+            self.deferred_kicks = 0;
             return false;
+        }
+        let mut kicks = core::mem::take(&mut self.deferred_kicks);
+        while kicks != 0 {
+            let queue = kicks.trailing_zeros() as usize;
+            kicks &= kicks - 1;
+            self.dev.kick(queue, &mut self.queues, mem);
         }
         self.dev.poll(&mut self.queues, mem);
         let mut raise = self.finish_device_call();
@@ -901,6 +922,10 @@ impl Transport {
                 // The queue is identified by the address, the written value is ignored.
                 let queue = (in_region / NOTIFY_OFF_MULTIPLIER as u64) as usize;
                 if queue < self.queues.len() && self.driver_ok() {
+                    if self.defer_kicks && queue < MAX_DEFERRED_QUEUES {
+                        self.deferred_kicks |= 1 << queue;
+                        return false;
+                    }
                     self.dev.kick(queue, &mut self.queues, mem);
                     return self.finish_device_call();
                 }
@@ -1384,6 +1409,71 @@ mod tests {
             0,
             "FEATURES_OK must stick"
         );
+    }
+
+    fn kicks(rig: &Rig) -> Vec<usize> {
+        rig.probe.lock().unwrap().kicks.clone()
+    }
+
+    #[test]
+    fn a_deferred_doorbell_kicks_the_device_on_the_next_poll_and_only_then() {
+        let mut rig = Rig::new(2, 0);
+        rig.transport.defer_kicks = true;
+        rig.bring_up();
+        assert!(!rig.kick(1));
+        assert!(!rig.kick(0));
+        assert!(kicks(&rig).is_empty(), "the doorbell itself runs nothing");
+        rig.poll();
+        assert_eq!(kicks(&rig), [0, 1]);
+        rig.poll();
+        assert_eq!(kicks(&rig), [0, 1], "each doorbell is run once");
+    }
+
+    #[test]
+    fn deferred_doorbells_on_one_queue_run_as_one_kick() {
+        let mut rig = Rig::new(1, 0);
+        rig.transport.defer_kicks = true;
+        rig.bring_up();
+        rig.kick(0);
+        rig.kick(0);
+        rig.poll();
+        assert_eq!(kicks(&rig), [0]);
+    }
+
+    #[test]
+    fn a_deferred_kick_completes_the_guests_buffers_and_interrupts_from_the_poll() {
+        let mut rig = Rig::new(1, 0);
+        rig.transport.defer_kicks = true;
+        rig.bring_up();
+        put_desc(&mut rig.ram, DESC0, 0, BUF_A, 4, DESC_F_WRITE, 0);
+        post(&mut rig.ram, AVAIL0, QUEUE_SIZE, 0);
+        assert!(!rig.kick(0));
+        assert_eq!(rig.popped(), 0);
+        assert!(
+            rig.poll(),
+            "the completion raises the interrupt from the device thread"
+        );
+        assert_eq!(rig.popped(), 1);
+    }
+
+    #[test]
+    fn a_reset_drops_kicks_still_waiting_for_the_device_thread() {
+        let mut rig = Rig::new(1, 0);
+        rig.transport.defer_kicks = true;
+        rig.bring_up();
+        rig.kick(0);
+        rig.write(COMMON_DEVICE_STATUS, 1, 0);
+        rig.bring_up();
+        rig.poll();
+        assert!(kicks(&rig).is_empty());
+    }
+
+    #[test]
+    fn without_deferral_the_doorbell_kicks_at_once() {
+        let mut rig = Rig::new(1, 0);
+        rig.bring_up();
+        rig.kick(0);
+        assert_eq!(kicks(&rig), [0]);
     }
 
     #[test]

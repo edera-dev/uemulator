@@ -13,6 +13,7 @@ use crate::cpu::vcpus::ThreadSpawner;
 use crate::cpu::{Cpu, DEFAULT_RANDOM_SEED};
 use crate::dev::host_entropy;
 use crate::dev::kv::SharedKeyValueStore;
+use crate::dev::passthrough::PassthroughDevice;
 use crate::dev::tpm::{STORE_PREFIX, TpmConfig};
 use crate::dev::{
     DISPLAY_FUNCTIONS, DevConfig, DisplayDevices, EntropyFn, INPUT_FUNCTIONS, MAX_VIRTIO_FUNCTIONS,
@@ -190,6 +191,23 @@ pub(crate) type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) type PollFn = Arc<dyn Fn(bool) + Send + Sync>;
 /// Monotonic host nanoseconds from any fixed starting point (`MachineConfig::host_clock`).
 pub(crate) type HostClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+/// Supplies the JIT's code buffer (`MachineConfig::code_memory`), given the size it needs.
+pub(crate) type CodeMemoryFn = Arc<dyn Fn(usize) -> Option<Box<dyn CodeMemory>> + Send + Sync>;
+
+/// Memory the JIT writes host code into and runs it from, supplied by an embedder on a host where
+/// the library cannot map executable memory itself (UEFI: `AllocatePages` with `EfiLoaderCode`).
+/// Dropping the value hands the memory back.
+///
+/// # Safety
+///
+/// `base()..base() + size()` must stay readable, writable and executable from every thread that
+/// runs a vCPU, for as long as the value lives, and nothing else may use it in that time. Neither
+/// method may change its answer. The library does the instruction cache maintenance itself.
+pub unsafe trait CodeMemory: Send + Sync {
+    fn base(&self) -> *mut u8;
+    fn size(&self) -> usize;
+}
+
 /// The embedder-facing poll hook of `MachineConfig::poll`, which receives the console itself.
 type HostPollFn = Arc<dyn Fn(&ConsoleHandle, bool) + Send + Sync>;
 
@@ -231,6 +249,9 @@ pub struct MachineConfig {
     log: Option<LogFn>,
     poll: Option<HostPollFn>,
     host_clock: Option<HostClockFn>,
+    code_memory: Option<CodeMemoryFn>,
+    deferred_device_kicks: bool,
+    passthrough: Vec<Box<dyn PassthroughDevice>>,
     rng: bool,
     entropy: Option<EntropyFn>,
     debug: bool,
@@ -280,6 +301,9 @@ impl Default for MachineConfig {
             log: None,
             poll: None,
             host_clock: None,
+            code_memory: None,
+            deferred_device_kicks: false,
+            passthrough: Vec::new(),
             rng: true,
             entropy: None,
             debug: false,
@@ -680,6 +704,47 @@ impl MachineConfig {
 }
 
 impl MachineConfig {
+    /// Where the JIT's code buffer comes from, for hosts on which the library cannot map
+    /// executable memory itself (UEFI). Called with the size the JIT needs each time a machine
+    /// is built or rebooted; `None` or less memory than asked for leaves the JIT off and the
+    /// interpreter running, even under `JitMode::On`. The memory must be executable: the library
+    /// calls a `ret` written at its start before using it, so memory that is not faults the host
+    /// there, once, while the machine is built, rather than in the middle of a guest boot. Takes
+    /// precedence over the library's own mapping where it has one.
+    pub fn code_memory(
+        mut self,
+        f: impl Fn(usize) -> Option<Box<dyn CodeMemory>> + Send + Sync + 'static,
+    ) -> Self {
+        self.code_memory = Some(Arc::new(f));
+        self
+    }
+}
+
+impl MachineConfig {
+    /// Hands a host PCI function to the guest whole (`PassthroughDevice`): it appears in the
+    /// next slot after the virtio functions with its own IDs, BARs and MSI-X, and does its DMA
+    /// into guest RAM through the host's IOMMU. Call it once per device. Not with `iommu`,
+    /// `verify_jit` or snapshots: the guest's IOMMU would have to be shadowed into the host's,
+    /// and a second machine or a saved one cannot share the hardware.
+    pub fn pci_passthrough(mut self, device: Box<dyn PassthroughDevice>) -> Self {
+        self.passthrough.push(device);
+        self
+    }
+}
+
+impl MachineConfig {
+    /// Whether a virtio doorbell only records the kick, leaving the device's work (reading the
+    /// disk, sending the frame) to the thread that runs the devices: the device thread with
+    /// vCPU threads (the one that called `wait`), else the next device tick. Off by default,
+    /// where the vCPU that rang does the work at once. For hosts whose disk or network backends
+    /// may only be called from one thread: UEFI firmware protocols on the boot processor.
+    pub fn deferred_device_kicks(mut self, on: bool) -> Self {
+        self.deferred_device_kicks = on;
+        self
+    }
+}
+
+impl MachineConfig {
     /// The monotonic host clock `ClockMode::Realtime` follows, in nanoseconds from any fixed
     /// starting point. Hosts with `std` need not set it; freestanding ones (WebAssembly) must,
     /// or the clock stays virtual.
@@ -843,6 +908,7 @@ struct Vcpu {
     log: Option<LogFn>,
     poll: Option<HostPollFn>,
     host_clock: Option<HostClockFn>,
+    code_memory: Option<CodeMemoryFn>,
     debug: bool,
     jit: JitMode,
     clock: ClockMode,
@@ -937,6 +1003,7 @@ struct RebootImage {
     nets: Vec<([u8; 6], NetHandle)>,
     virtio_consoles: Vec<ConsoleHandle>,
     iommu: bool,
+    deferred_kicks: bool,
     cpus: usize,
     smt: bool,
     acpi: Option<AcpiConfig>,
@@ -1138,6 +1205,9 @@ fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConf
             })
             .collect(),
         iommu: main.iommu,
+        deferred_kicks: main.deferred_kicks,
+        // `verify_jit` is refused with passthrough: the hardware cannot be in two machines.
+        passthrough: Vec::new(),
         // The twin gets an empty store of its own, like its disks: it cannot share the real
         // one, and a guest that reads variables diverges legitimately.
         key_value_store: main.key_value_store.as_ref().map(|_| {
@@ -1209,6 +1279,8 @@ struct Finished {
     /// memory that cannot be freed (`GuestRam::zeroed_again`).
     ram: GuestRam,
     disks: Vec<Disk>,
+    /// Stopped, for the next boot's devices.
+    passthrough: Vec<Box<dyn PassthroughDevice>>,
 }
 
 impl Vcpu {
@@ -1276,6 +1348,8 @@ impl Vcpu {
                 nets: image.nets.clone(),
                 virtio_consoles: image.virtio_consoles.clone(),
                 iommu: image.iommu,
+                deferred_kicks: image.deferred_kicks,
+                passthrough: finished.passthrough,
                 key_value_store: image.key_value_store.clone(),
                 cpus: image.cpus,
                 smt: image.smt,
@@ -1453,6 +1527,11 @@ impl Vcpu {
             self.log.clone(),
             core::mem::take(&mut self.devcfg),
         );
+        // Before anything runs: a passed-through device must reach this run's RAM, which a
+        // reboot has moved.
+        cpu.dev
+            .lock()
+            .attach_passthrough_ram(cpu.ram.base() as usize, cpu.ram.len() as u64);
         let boot_unix = verify_twin
             .as_ref()
             .map(|(_, _, boot_unix)| *boot_unix)
@@ -1475,7 +1554,9 @@ impl Vcpu {
         });
         if self.jit != JitMode::Off {
             // Lockstep compares state after every block, so blocks must not chain into each other.
-            cpu.jit = crate::jit::Jit::new(verify_twin.is_none()).map(Box::new);
+            cpu.jit =
+                crate::jit::Jit::with_code_memory(verify_twin.is_none(), self.code_memory.as_ref())
+                    .map(Box::new);
         }
         if self.debug {
             cpu.trace = Some(Default::default());
@@ -1637,13 +1718,16 @@ impl Vcpu {
         if let Some(gpu) = &gpu {
             gpu.set_device_waker(None);
         }
+        // Before the RAM is released: the devices stop the passed-through hardware's DMA.
+        let (disks, passthrough) = cpu
+            .dev
+            .into_devices()
+            .map(crate::dev::Devices::into_parts)
+            .unwrap_or_default();
         let finished = Finished {
             ram: core::mem::take(&mut cpu.ram),
-            disks: cpu
-                .dev
-                .into_devices()
-                .map(crate::dev::Devices::into_disks)
-                .unwrap_or_default(),
+            disks,
+            passthrough,
         };
         (reason, finished)
     }
@@ -1672,13 +1756,15 @@ pub struct EmulatedMachine {
 impl EmulatedMachine {
     /// Validates the configuration and loads the kernel into guest RAM. Nothing executes until
     /// `start`.
-    pub fn new(cfg: MachineConfig) -> Result<Self, Error> {
+    pub fn new(mut cfg: MachineConfig) -> Result<Self, Error> {
         if !(MIN_MEMORY_MIB..=MAX_MEMORY_MIB).contains(&cfg.memory_mib) {
             return Err(Error::BadConfig(format!(
                 "memory_mib must be between {MIN_MEMORY_MIB} and {MAX_MEMORY_MIB}"
             )));
         }
-        if cfg.jit == JitMode::On && !crate::jit::probe() {
+        // Supplied memory is only asked for when the vCPU is built, so whether it runs code is
+        // not known here; a refusal then leaves the interpreter running (`code_memory`).
+        if cfg.jit == JitMode::On && cfg.code_memory.is_none() && !crate::jit::probe() {
             return Err(Error::JitUnavailable);
         }
         if !(MIN_CPUS..=MAX_CPUS).contains(&cfg.cpus) {
@@ -1821,6 +1907,32 @@ impl EmulatedMachine {
                  input and the entropy source); the PCI bus has room for {MAX_VIRTIO_FUNCTIONS}"
             )));
         }
+        if !cfg.passthrough.is_empty() {
+            if functions + cfg.passthrough.len() > MAX_VIRTIO_FUNCTIONS {
+                return Err(Error::BadConfig(format!(
+                    "{functions} virtio devices and {} passed through; the PCI bus has room for \
+                     {MAX_VIRTIO_FUNCTIONS}",
+                    cfg.passthrough.len()
+                )));
+            }
+            if cfg.iommu || cfg.verify || snapshots {
+                return Err(Error::BadConfig(
+                    "PCI passthrough cannot be combined with the emulated IOMMU, verify_jit or \
+                     snapshots"
+                        .into(),
+                ));
+            }
+            crate::dev::passthrough::check(&mut cfg.passthrough, functions)
+                .map_err(Error::BadConfig)?;
+        }
+        // The bus 0 slots mirrored passthrough paths take, which the virtio functions and the
+        // `_PRT` step around (`dev/pci_topology.rs`).
+        let passthrough_root_slots = if cfg.passthrough.is_empty() {
+            0
+        } else {
+            crate::dev::pci::PassthroughLayout::new(&mut cfg.passthrough, functions)
+                .map_or(0, |layout| layout.topology.root_slots)
+        };
         let mut cmdline = cfg.cmdline.clone().unwrap_or_else(|| {
             // The first console is the guest's primary one.
             let default = if cfg.hypervisor.is_some() {
@@ -1904,6 +2016,7 @@ impl EmulatedMachine {
         }
         let acpi = cfg.acpi.then_some(AcpiConfig {
             pci_functions: functions,
+            pci_taken_slots: passthrough_root_slots,
             iommu: cfg.iommu,
             cpus: cfg.cpus as u32,
             tpm: cfg.tpm,
@@ -1975,6 +2088,8 @@ impl EmulatedMachine {
             nets,
             virtio_consoles,
             iommu: cfg.iommu,
+            deferred_kicks: cfg.deferred_device_kicks,
+            passthrough: core::mem::take(&mut cfg.passthrough),
             key_value_store: cfg.key_value_store.clone(),
             cpus: cfg.cpus,
             smt: cfg.smt,
@@ -2010,6 +2125,7 @@ impl EmulatedMachine {
                     nets: devcfg.nets.clone(),
                     virtio_consoles: devcfg.virtio_consoles.clone(),
                     iommu: cfg.iommu,
+                    deferred_kicks: cfg.deferred_device_kicks,
                     cpus: cfg.cpus,
                     smt: cfg.smt,
                     acpi,
@@ -2045,6 +2161,7 @@ impl EmulatedMachine {
                 log: cfg.log,
                 poll: cfg.poll,
                 host_clock: cfg.host_clock,
+                code_memory: cfg.code_memory,
                 debug: cfg.debug,
                 jit: cfg.jit,
                 clock: cfg.clock,

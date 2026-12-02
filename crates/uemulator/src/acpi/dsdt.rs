@@ -10,7 +10,8 @@ use super::aml::{self, resource};
 use crate::cpu::cppc;
 use crate::dev::acpi_pm::{PM_LAST_PORT, PM1_EVENT_BASE, SLEEP_TYPE_S5};
 use crate::dev::pci::{
-    ECAM_BASE, ECAM_BYTES_PER_BUS, MMIO_BASE, PCI_MMIO_WINDOW_BYTES, virtio_slot,
+    ECAM_BASE, ECAM_BYTES, HIGH_MMIO_BASE, HIGH_MMIO_BYTES, LAST_BUS, MMIO_BASE,
+    PCI_MMIO_WINDOW_BYTES, virtio_slot,
 };
 use crate::dev::tpm::{TPM_CRB_BASE, TPM_CRB_SIZE};
 
@@ -78,12 +79,12 @@ fn legacy_device(name: &str, hid: &str, uid: u64, descriptors: &[Vec<u8>]) -> Ve
 
 /// `_PRT`: every virtio function's INTA# goes straight to the GSI of its legacy line
 /// (`pci::LEGACY_IRQS`), source 0 meaning no interrupt link device.
-fn pci_routing_table(irq_of_slot: &[u8]) -> Vec<u8> {
+fn pci_routing_table(irq_of_slot: &[u8], taken_slots: u32) -> Vec<u8> {
     let entries: Vec<Vec<u8>> = irq_of_slot
         .iter()
         .enumerate()
         .map(|(index, irq)| {
-            let slot = virtio_slot(index) as u32;
+            let slot = virtio_slot(index, taken_slots) as u32;
             aml::package(&[
                 aml::integer((slot << PCI_SLOT_SHIFT | ADDRESS_ALL_FUNCTIONS) as u64),
                 aml::integer(PIN_INTA),
@@ -159,14 +160,14 @@ fn pci_host_bridge_osc() -> Vec<u8> {
     aml::method("_OSC", OSC_ARGUMENTS, &body)
 }
 
-fn pci_root_bridge(irq_of_slot: &[u8]) -> Vec<u8> {
+fn pci_root_bridge(irq_of_slot: &[u8], taken_slots: u32) -> Vec<u8> {
     let mut body = eisa_name("_HID", "PNP0A08");
     body.extend(eisa_name("_CID", "PNP0A03"));
     body.extend(aml::named("_SEG", &aml::integer(0)));
     body.extend(aml::named("_BBN", &aml::integer(PCI_ROOT_BUS as u64)));
     body.extend(aml::named("_UID", &aml::integer(0)));
     let window = resource::template(&[
-        resource::bus_numbers(PCI_ROOT_BUS, PCI_ROOT_BUS),
+        resource::bus_numbers(PCI_ROOT_BUS, LAST_BUS),
         resource::io(CONFIG_PORT_FIRST, CONFIG_PORTS_LENGTH),
         resource::io_range(0, IO_WINDOW_LOW_LAST),
         resource::io_range(IO_WINDOW_HIGH_FIRST, IO_WINDOW_HIGH_LAST),
@@ -176,9 +177,10 @@ fn pci_root_bridge(irq_of_slot: &[u8]) -> Vec<u8> {
             (MMIO_BASE + PCI_MMIO_WINDOW_BYTES - 1) as u32,
             false,
         ),
+        resource::qword_prefetchable_range(HIGH_MMIO_BASE, HIGH_MMIO_BASE + HIGH_MMIO_BYTES - 1),
     ]);
     body.extend(aml::named("_CRS", &aml::buffer(&window)));
-    body.extend(pci_routing_table(irq_of_slot));
+    body.extend(pci_routing_table(irq_of_slot, taken_slots));
     body.extend(pci_host_bridge_osc());
     aml::device("PCI0", &body)
 }
@@ -191,7 +193,7 @@ fn system_resources() -> Vec<u8> {
     let pm_ports = (PM_LAST_PORT - PM1_EVENT_BASE + 1) as u8;
     let descriptors = [
         resource::io(PM1_EVENT_BASE, pm_ports),
-        resource::memory32_fixed(ECAM_BASE as u32, ECAM_BYTES_PER_BUS as u32),
+        resource::memory32_fixed(ECAM_BASE as u32, ECAM_BYTES as u32),
     ];
     body.extend(aml::named(
         "_CRS",
@@ -343,9 +345,9 @@ fn processors(cpus: u32) -> Vec<u8> {
     out
 }
 
-/// `irq_of_slot[i]` is the GSI of the `i`-th virtio function (`pci::virtio_slot(i)`).
-pub(super) fn dsdt(irq_of_slot: &[u8], cpus: u32, has_tpm: bool) -> Vec<u8> {
-    let mut system_bus = pci_root_bridge(irq_of_slot);
+/// `irq_of_slot[i]` is the GSI of the `i`-th virtio function (`pci::virtio_slot(i, taken_slots)`).
+pub(super) fn dsdt(irq_of_slot: &[u8], taken_slots: u32, cpus: u32, has_tpm: bool) -> Vec<u8> {
+    let mut system_bus = pci_root_bridge(irq_of_slot, taken_slots);
     system_bus.extend(legacy_device(
         "COM1",
         "PNP0501",

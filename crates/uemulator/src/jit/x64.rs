@@ -3,6 +3,9 @@
 //! Only the instruction forms `emit_x64.rs` needs are encoded. Register operands are the
 //! architectural 0..=15 numbers; the low three bits go into ModRM/SIB and bit 3 into a REX prefix.
 
+#[cfg(freestanding)]
+use crate::prelude::*;
+
 pub const RAX: u8 = 0;
 pub const RCX: u8 = 1;
 pub const RDX: u8 = 2;
@@ -22,10 +25,12 @@ pub const R15: u8 = 15;
 
 /// Integer argument registers in order. Windows x64 and System V differ only here (and in the
 /// shadow space the caller must reserve on Windows, see `emit_x64::FRAME`); the generated code
-/// never passes more than four arguments, so the stack-passed tail never comes up.
-#[cfg(windows)]
+/// never passes more than four arguments, so the stack-passed tail never comes up. UEFI on x86-64
+/// uses the Windows convention too (UEFI spec 2.3.4.2) without being `cfg(windows)`: with the
+/// System V registers there the JIT's helper calls get their arguments in the wrong registers.
+#[cfg(any(windows, target_os = "uefi"))]
 pub const ARGS: [u8; 4] = [RCX, RDX, R8, R9];
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "uefi")))]
 pub const ARGS: [u8; 4] = [RDI, RSI, RDX, RCX];
 
 /// Group-1 ALU operation numbers. They are both the ModRM.reg opcode extension of the immediate
@@ -729,7 +734,8 @@ mod tests {
         a.ret();
         a.finish();
         m.write_bytes(0, &a.code);
-        let fun: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(m.base() as usize) };
+        let fun: extern "C" fn(u64, u64) -> u64 =
+            unsafe { core::mem::transmute(m.base() as usize) };
         fun(a0, a1)
     }
 
@@ -6111,13 +6117,13 @@ fn stack_calls_jumps_and_setcc_match_the_assembler() {
         assert_eq!((SHL, SHR), (4, 5));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "uefi"))]
     #[test]
     fn win64_argument_registers() {
         assert_eq!(ARGS, [RCX, RDX, R8, R9]);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "uefi")))]
     #[test]
     fn system_v_argument_registers() {
         assert_eq!(ARGS, [RDI, RSI, RDX, RCX]);
@@ -6519,7 +6525,7 @@ fn sized_unary_and_conditional_forms_match_the_assembler() {
         a.finish();
         memory.write_bytes(0, &a.code);
         let function: extern "C" fn(u64, u64) -> u64 =
-            unsafe { std::mem::transmute(memory.base() as usize) };
+            unsafe { core::mem::transmute(memory.base() as usize) };
         function(arg0, arg1)
     }
 
@@ -6538,7 +6544,7 @@ fn sized_unary_and_conditional_forms_match_the_assembler() {
         a.ret();
         memory.write_bytes(0, &a.code);
         let function: extern "C" fn() -> u64 =
-            unsafe { std::mem::transmute(memory.base() as usize) };
+            unsafe { core::mem::transmute(memory.base() as usize) };
         assert_eq!(function(), 3);
     }
 
@@ -6622,7 +6628,7 @@ fn sized_unary_and_conditional_forms_match_the_assembler() {
 
     #[test]
     fn indexed_addressing_with_every_scale_reaches_the_right_element() {
-        let buffer: [u64; 32] = std::array::from_fn(|index| 0x100 + index as u64);
+        let buffer: [u64; 32] = core::array::from_fn(|index| 0x100 + index as u64);
         let base = buffer.as_ptr() as u64;
         for (scale, bytes_per_step) in [(0u8, 1u64), (1, 2), (2, 4), (3, 8)] {
             let value = run(
@@ -6635,7 +6641,7 @@ fn sized_unary_and_conditional_forms_match_the_assembler() {
             );
             let offset = 8 * bytes_per_step as usize;
             let expected = u64::from_le_bytes(
-                unsafe { std::slice::from_raw_parts((base as usize + offset) as *const u8, 8) }
+                unsafe { core::slice::from_raw_parts((base as usize + offset) as *const u8, 8) }
                     .try_into()
                     .unwrap(),
             );

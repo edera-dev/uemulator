@@ -9,7 +9,9 @@ use super::native::{
 use super::x64::*;
 use crate::cpu::decode::Insn;
 use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TlbEntry};
-use std::mem::{offset_of, size_of};
+#[cfg(freestanding)]
+use crate::prelude::*;
+use core::mem::{offset_of, size_of};
 
 /// Entry/exit stubs placed at the start of the code buffer, shared by all blocks.
 pub(crate) struct Prologue {

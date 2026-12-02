@@ -12,7 +12,9 @@ pub(crate) mod hpet;
 pub(crate) mod ioapic;
 pub(crate) mod iommu;
 pub(crate) mod kv;
+pub(crate) mod passthrough;
 pub(crate) mod pci;
+pub(crate) mod pci_topology;
 mod pic;
 mod pit;
 mod serial;
@@ -214,6 +216,11 @@ pub(crate) struct DevConfig {
     pub virtio_consoles: Vec<ConsoleHandle>,
     /// Adds the AMD IOMMU function (00:00.2) and translates every PCI function's DMA by it.
     pub iommu: bool,
+    /// Virtio doorbells leave the device's work to the device tick
+    /// (`MachineConfig::deferred_device_kicks`).
+    pub deferred_kicks: bool,
+    /// Host PCI functions handed to the guest, in the slots after the virtio ones.
+    pub passthrough: Vec<Box<dyn passthrough::PassthroughDevice>>,
     /// The store behind the firmware's variable device; its ports exist only when set.
     pub key_value_store: Option<SharedKeyValueStore>,
     /// How many vCPUs, so how many local APICs; 0 is taken as 1 (the default).
@@ -399,6 +406,9 @@ impl Devices {
         if let Some(source) = cfg.rng {
             virtio_devices.push(Transport::new(Box::new(VirtioRng::new(source))));
         }
+        for transport in &mut virtio_devices {
+            transport.defer_kicks = cfg.deferred_kicks;
+        }
         #[cfg(not(freestanding))]
         let boot_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -420,7 +430,9 @@ impl Devices {
             system_control_port_b: 0,
             system_control_port_a: 0,
             reset_control: 0,
-            pci: PciHost::new(virtio_devices).with_iommu(cfg.iommu),
+            pci: PciHost::new(virtio_devices)
+                .with_iommu(cfg.iommu)
+                .with_passthrough(cfg.passthrough),
             kv: cfg.key_value_store.map(KvDevice::new),
             tpm: cfg.tpm.map(|config| TpmCrb::new(config, 0)),
             lapics: (0..cfg.cpus.max(1) as u32).map(Lapic::new).collect(),
@@ -444,8 +456,38 @@ impl Devices {
     /// Consumes the devices and returns the disks in attach order, for the machine to attach to
     /// the devices it builds for the next boot. Everything else (PCI config, virtqueues, UART,
     /// PIC, PIT) is dropped on purpose: a reboot must not leak state from the previous run.
+    #[cfg(test)]
     pub fn into_disks(self) -> Vec<Disk> {
-        self.pci.into_disks()
+        self.into_parts().0
+    }
+
+    /// `into_disks`, and the passed-through devices, stopped, for the next boot's devices.
+    pub fn into_parts(self) -> (Vec<Disk>, Vec<Box<dyn passthrough::PassthroughDevice>>) {
+        self.pci.into_parts()
+    }
+
+    /// Tells the passed-through devices where guest RAM is: `host_base` is guest-physical 0 of
+    /// the flat buffer `flat_len` bytes long (`ram::flat_bytes`), RAM below the PCI hole and,
+    /// with more than fits there, above 4 GiB.
+    pub fn attach_passthrough_ram(&mut self, host_base: usize, flat_len: u64) {
+        let mut regions = Vec::new();
+        let low_end = crate::ram::low_ram_end(flat_len);
+        if low_end > 0 {
+            regions.push(passthrough::GuestRamRegion {
+                guest_physical: 0,
+                host_address: host_base,
+                bytes: low_end,
+            });
+        }
+        let high_end = crate::ram::high_ram_end(flat_len);
+        if high_end > crate::ram::PCI_HOLE_END {
+            regions.push(passthrough::GuestRamRegion {
+                guest_physical: crate::ram::PCI_HOLE_END,
+                host_address: host_base + crate::ram::PCI_HOLE_END as usize,
+                bytes: high_end - crate::ram::PCI_HOLE_END,
+            });
+        }
+        self.pci.passthrough_guest_ram(&regions);
     }
 
     pub fn flush_storage(&mut self) -> Result<(), String> {
@@ -1029,6 +1071,9 @@ impl Devices {
         if self.fch.decodes(phys_addr) {
             return Some(self.fch.mmio_read(phys_addr, size));
         }
+        if let Some(value) = self.pci.passthrough_mmio_read(phys_addr, size) {
+            return Some(value);
+        }
         let value = self.pci.mmio_read(phys_addr, size);
         // Reading the ISR register acknowledges the interrupt.
         self.update_pci_irqs();
@@ -1076,6 +1121,9 @@ impl Devices {
         }
         if self.fch.decodes(phys_addr) {
             self.fch.mmio_write(phys_addr, size, val, self.now_ns);
+            return true;
+        }
+        if self.pci.passthrough_mmio_write(phys_addr, size, val) {
             return true;
         }
         let mut messages = Vec::new();

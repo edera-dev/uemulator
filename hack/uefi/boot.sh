@@ -7,7 +7,15 @@
 # The guest is always an x86_64 Linux kernel. Only a same-architecture QEMU can use KVM or HVF,
 # so on an Apple Silicon Mac the aarch64 build is the accelerated one.
 #
-# Environment: UEFI_ACCEL (auto, hv or emu: hardware virtualization or the emulator), KERNEL, INITRD (default: the artifacts of the `alpine` machine, or the one UEMULATOR_MACHINE names), GUEST_MEM (MiB, the
+# Environment: UEFI_ACCEL (auto, hv or emu: hardware virtualization or the emulator), UEFI_JIT
+# (auto or off: the emulator's JIT or its interpreter), UEFI_VERIFY=on (the JIT in lockstep with
+# the interpreter), UEFI_CONFIG (more uemulator.cfg words, e.g. "firmware=uefi kernel=none
+# disk=blockio:1"), QEMU_DISKS (raw images attached as more virtio disks, in order after the
+# ESP; writes go to a temporary overlay, never to the file), UEFI_OUT (where the ESP and the
+# firmware copy go, so two runs can share a checkout), QEMU_CPUS (the QEMU VM's processors; the
+# application's cpus=N needs N more than the one it runs on), QEMU_MACHINE (e.g.
+# virt,iommu=smmuv3 for the application's PCI passthrough), QEMU_EARLY_ARGS (before the ESP's
+# device: QEMU wants -device intel-iommu ahead of every other PCI device), KERNEL, INITRD (default: the artifacts of the `alpine` machine, or the one UEMULATOR_MACHINE names), GUEST_MEM (MiB, the
 # emulated machine's RAM), QEMU_ACCEL (kvm, hvf, tcg), QEMU_FIRMWARE, QEMU_MEMORY (MiB, the
 # QEMU VM's RAM), QEMU_EXTRA_ARGS, SKIP_BUILD=1.
 set -e
@@ -83,7 +91,7 @@ if [ -z "${QEMU_FIRMWARE}" ]; then
 	exit 1
 fi
 
-OUT="target/uefi/${TARGET_ARCH}"
+OUT="${UEFI_OUT:-target/uefi/${TARGET_ARCH}}"
 ESP="${OUT}/esp"
 rm -rf "${ESP}"
 mkdir -p "${ESP}/EFI/BOOT"
@@ -93,6 +101,9 @@ ln "${INITRD}" "${ESP}/initramfs" 2>/dev/null || cp "${INITRD}" "${ESP}/initramf
 {
 	echo "mem=${GUEST_MEM}"
 	[ -n "${UEFI_ACCEL}" ] && echo "accel=${UEFI_ACCEL}"
+	[ -n "${UEFI_JIT}" ] && echo "jit=${UEFI_JIT}"
+	[ -n "${UEFI_VERIFY}" ] && echo "verify=${UEFI_VERIFY}"
+	[ -n "${UEFI_CONFIG}" ] && echo "${UEFI_CONFIG}"
 	[ "${#}" -gt 0 ] && echo "-- ${*}"
 } >"${ESP}/uemulator.cfg"
 
@@ -107,19 +118,30 @@ if [ "${TARGET_ARCH}" = "x86_64" ]; then
 	# TCG can emulate SVM (not VMX), which lets the hypervisor path run without hardware support.
 	CPU="max,svm=on"
 	[ "${QEMU_ACCEL}" != "tcg" ] && CPU="host"
-	set -- qemu-system-x86_64 -M q35 -cpu "${CPU}"
+	set -- qemu-system-x86_64 -M "${QEMU_MACHINE:-q35}" -cpu "${CPU}"
 else
 	CPU="max"
 	[ "${QEMU_ACCEL}" != "tcg" ] && CPU="host"
-	set -- qemu-system-aarch64 -M virt -cpu "${CPU}"
+	set -- qemu-system-aarch64 -M "${QEMU_MACHINE:-virt}" -cpu "${CPU}"
 fi
+
+# After the ESP on the PCI bus, so the ESP stays the first disk the firmware lists.
+DISK_INDEX=0
+DISK_ARGS=""
+for image in ${QEMU_DISKS}; do
+	DISK_ARGS="${DISK_ARGS} -drive if=none,id=disk${DISK_INDEX},format=raw,snapshot=on,file=${image}"
+	DISK_ARGS="${DISK_ARGS} -device virtio-blk-pci,drive=disk${DISK_INDEX}"
+	DISK_INDEX=$((DISK_INDEX + 1))
+done
 
 # shellcheck disable=SC2086
 exec "${@}" \
 	-accel "${QEMU_ACCEL}" \
 	-nodefaults -nographic -serial mon:stdio \
-	-m "${QEMU_MEMORY}" -smp 1 \
+	-m "${QEMU_MEMORY}" -smp "${QEMU_CPUS:-1}" \
+	${QEMU_EARLY_ARGS} \
 	-drive "if=pflash,format=raw,readonly=on,file=${FIRMWARE}" \
 	-drive "if=none,id=esp,format=raw,file=fat:rw:${ESP}" \
 	-device virtio-blk-pci,drive=esp \
+	${DISK_ARGS} \
 	${QEMU_EXTRA_ARGS}

@@ -9,7 +9,8 @@
 # WEB_DEMO=1 also builds the demo machines (hack/web/demo.py: Alpine's kernel and minirootfs, and
 # Edera's Xen from the image hack/web/demo-xen.ref pins, downloaded once into
 # target/web-demo-cache) into demo/, which puts the page in demo mode: buttons that boot Alpine,
-# and Xen with Alpine as dom0. The Pages workflow sets it.
+# Xen with Alpine as dom0, and the UEFI app (crates/uemulator-uefi, which needs the
+# x86_64-unknown-uefi target) booting Alpine inside the page's machine. The Pages workflow sets it.
 #
 # Kernel and initramfs: pick files on the page, or run `uemulator quick create alpine --install alpine`
 # once; that machine's netboot files are linked under assets/ and prefilled (UEMULATOR_MACHINE names
@@ -41,7 +42,10 @@ if [ -f "$cache/vmlinuz-virt" ] && [ -f "$cache/initramfs-virt" ]; then
 fi
 
 if [ -n "$WEB_DEMO" ]; then
-    python3 hack/web/demo.py "$out/demo"
+    # The UEFI app demo (needs `rustup target add x86_64-unknown-uefi`): the bare-metal build of
+    # the emulator, booted by the page's firmware from a disk.
+    cargo build --release -p uemulator-uefi --target x86_64-unknown-uefi
+    python3 hack/web/demo.py "$out/demo" --uefi-app target/x86_64-unknown-uefi/release/uemulator-uefi.efi
 fi
 
 # hack/gpu/image.py's guest, for ?gpu (docs/plans/25-gpu-3d.md), when it has been built.

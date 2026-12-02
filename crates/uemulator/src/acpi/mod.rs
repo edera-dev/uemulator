@@ -18,7 +18,7 @@ mod tests;
 
 use crate::dev::fch;
 use crate::dev::iommu::{self, IvrsTopology, SpecialDevice};
-use crate::dev::pci::{ECAM_BASE, ECAM_BYTES_PER_BUS, LEGACY_IRQS, virtio_slot};
+use crate::dev::pci::{ECAM_BASE, ECAM_BYTES, LAST_BUS, LEGACY_IRQS, virtio_slot};
 use crate::dev::{HPET_REQUESTER, IOAPIC_REQUESTER, ioapic::IOAPIC_ID};
 use crate::machine::Error;
 use crate::ram::RamSpan;
@@ -27,8 +27,8 @@ use crate::ram::RamSpan;
 /// reports as reserved. Tables, RSDP first.
 pub(crate) const REGION_BASE: u64 = 0xe_0000;
 pub(crate) const REGION_BYTES: u64 = 0x1_0000;
-/// The ECAM window of bus 0, which `boot` reports as reserved in e820 as well.
-pub(crate) const ECAM_RANGE: (u64, u64) = (ECAM_BASE, ECAM_BYTES_PER_BUS);
+/// The ECAM window, which `boot` reports as reserved in e820 as well.
+pub(crate) const ECAM_RANGE: (u64, u64) = (ECAM_BASE, ECAM_BYTES);
 const TABLE_ALIGNMENT: usize = 16;
 /// ACPI 6 5.2.10: the FACS must sit on a 64-byte boundary.
 const FACS_ALIGNMENT: usize = 64;
@@ -47,6 +47,9 @@ pub(crate) struct AcpiConfig {
     pub cpus: u32,
     /// Virtio functions on the PCI bus, in slots 1 and up.
     pub pci_functions: usize,
+    /// Bus 0 slots the virtio functions step over besides the chipset's: those of mirrored
+    /// passthrough paths, a bit per slot (`pci::virtio_slot`).
+    pub pci_taken_slots: u32,
     /// Publish the IVRS table for the AMD IOMMU.
     pub iommu: bool,
     /// Publish the TPM2 table and the TPM's device.
@@ -58,6 +61,7 @@ impl Default for AcpiConfig {
         AcpiConfig {
             cpus: 1,
             pci_functions: 0,
+            pci_taken_slots: 0,
             iommu: false,
             tpm: false,
         }
@@ -94,7 +98,8 @@ fn pci_interrupt_gsis(functions: usize) -> Vec<u8> {
 fn ivrs(config: &AcpiConfig) -> Vec<u8> {
     let mut pci_devices = vec![PCI_HOST_BRIDGE_DEVFN, iommu::REQUESTER_ID];
     pci_devices.extend(
-        (0..config.pci_functions).map(|index| (virtio_slot(index) as u16) << PCI_SLOT_SHIFT),
+        (0..config.pci_functions)
+            .map(|index| (virtio_slot(index, config.pci_taken_slots) as u16) << PCI_SLOT_SHIFT),
     );
     // Linux sizes the IOMMU's device table from the highest device id in the select and range
     // entries only, not the special ones: without these two the table would end below the
@@ -135,6 +140,7 @@ pub(crate) fn build(config: &AcpiConfig, flat_len: u64) -> Result<Vec<u8>, Error
     let facs = region.place_aligned(&tables::facs(), FACS_ALIGNMENT);
     let dsdt = region.place(&dsdt::dsdt(
         &pci_interrupt_gsis(config.pci_functions),
+        config.pci_taken_slots,
         config.cpus,
         config.tpm,
     ));
@@ -144,7 +150,7 @@ pub(crate) fn build(config: &AcpiConfig, flat_len: u64) -> Result<Vec<u8>, Error
     level_irqs.push(crate::dev::acpi_pm::SCI_IRQ);
     let mut entries = vec![fadt];
     entries.push(region.place(&tables::madt(config.cpus, &level_irqs)));
-    entries.push(region.place(&tables::mcfg(ECAM_BASE, 0, 0)));
+    entries.push(region.place(&tables::mcfg(ECAM_BASE, 0, LAST_BUS)));
     entries.push(region.place(&tables::hpet()));
     entries.push(region.place(&tables::srat(
         config.cpus,

@@ -52,6 +52,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 - [35-quick-bootstrap.md](plans/35-quick-bootstrap.md): `quick bootstrap`, unattended distro installs from a few answers, in the CLI and the Apple app (implemented).
 - [35-quick-bootstrap-plan.md](plans/35-quick-bootstrap-plan.md): its implementation plan, task by task (done).
 - [12-uefi.md](plans/12-uefi.md): uemulator as a UEFI application, including the hardware-virtualization path.
+- [36-arm64-metal.md](plans/36-arm64-metal.md): running a real x86_64 OS on bare-metal arm64 from the UEFI app: JIT, firmware disks, NIC and screen, SMP on physical cores, and physical PCIe devices passed through the SMMU or, on x86 hosts, VT-d or AMD-Vi, at their host addresses behind mirrored root and switch ports (M0 to M4 implemented, run under QEMU).
 - [29-snapshots.md](plans/29-snapshots.md): suspending a machine to a snapshot and resuming it, on any host, keeping its disks consistent: how the app survives iOS ending it and moves a machine between engines.
 - [34-incremental-snapshots.md](plans/34-incremental-snapshots.md): dirty-page tracking, delta snapshots with page compression, and checkpoints of a running machine to go back to.
 

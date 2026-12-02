@@ -4,14 +4,18 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 
+use alloc::sync::Arc;
 use uefi::fs::FileSystem;
 use uefi::prelude::*;
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::rng::Rng;
 use uefi::runtime::{Daylight, ResetType};
-use uemulator::{EmulatedMachine, ExitReason, JitMode, MachineConfig};
+use uemulator::{
+    DisplayHandle, DisplayMode, EmulatedMachine, ExitReason, InputHandle, JitMode,
+    MAX_DISPLAY_SIZE, MIN_DISPLAY_SIZE, MachineConfig, NetHandle,
+};
 
-use crate::config::{Accel, CONFIG_FILE, Config};
+use crate::config::{Accel, CONFIG_FILE, Config, Firmware, Jit};
 use crate::console;
 use crate::unix_time::FirmwareTime;
 
@@ -20,12 +24,33 @@ use crate::unix_time::FirmwareTime;
 const INPUT_EVERY: u32 = 32;
 /// How long the guest being halted waits in the firmware per idle poll.
 const IDLE_STALL: Duration = Duration::from_micros(200);
+/// The machine's own devices the guest's are connected to, moved along from the poll hook. The
+/// library's handles exist only once the machine does, after the poll hook was configured, so
+/// this starts empty and is filled in then.
+#[derive(Default)]
+struct Frontend {
+    nic: Option<(crate::net::FirmwareNic, NetHandle)>,
+    screen: Option<(crate::screen::FirmwareScreen, DisplayHandle)>,
+    /// With a screen, the keyboard types into the guest's virtio keyboard, not its console.
+    keyboard: Option<InputHandle>,
+}
+
+const MIB_SHIFT: u32 = 20;
+/// Any code above 0xFFFF; it only matters for a watchdog that fires, which a zero timeout
+/// never does.
+const WATCHDOG_CODE: u64 = 0x1_0000;
+
 /// How long an error message stays up before returning to the firmware, so it can be read.
 const ERROR_MESSAGE_DELAY: Duration = Duration::from_secs(10);
 
 #[entry]
 fn efi_main() -> Status {
+    crate::heap::init();
     uefi::helpers::init().expect("uefi helpers");
+    // The boot manager arms a five-minute watchdog before starting a boot option (UEFI spec,
+    // EFI_BOOT_SERVICES.SetWatchdogTimer), meant for loaders that hang. A guest runs far longer:
+    // left armed, it resets the machine under the guest five minutes in.
+    let _ = uefi::boot::set_watchdog_timer(0, WATCHDOG_CODE, None);
     match run() {
         Ok(_) => uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None),
         Err(msg) => {
@@ -70,15 +95,120 @@ fn run() -> Result<ExitReason, String> {
     cfg.apply(&load_options())
         .map_err(|e| format!("load options: {e}"))?;
 
-    let kernel = read_file(&mut fs, &cfg.kernel)?;
+    crate::heap::extend(cfg.heap_mib << MIB_SHIFT)?;
+    let processors = if cfg.cpus > 1 {
+        match crate::mp::Processors::find() {
+            Some(found) if found.count() >= cfg.cpus => {
+                console::print(&format!(
+                    "uemulator: {} vCPUs on processors started through {}\n",
+                    cfg.cpus,
+                    found.describe()
+                ));
+                Some(found)
+            }
+            Some(found) => {
+                return Err(format!(
+                    "cpus={} needs that many processors besides this one; the firmware has {}",
+                    cfg.cpus,
+                    found.count()
+                ));
+            }
+            None => {
+                console::print(
+                    "uemulator: no way to start the other processors: the vCPUs take turns on this one\n",
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if cfg.kernel.is_none() && cfg.firmware != Firmware::Uefi {
+        return Err("kernel=none boots the disks, which needs firmware=uefi".into());
+    }
+    let kernel = match &cfg.kernel {
+        Some(path) => read_file(&mut fs, path)?,
+        None => Vec::new(),
+    };
     let initrd = match &cfg.initrd {
-        Some(p) => Some(read_file(&mut fs, p)?),
-        None => None,
+        Some(p) if cfg.kernel.is_some() => Some(read_file(&mut fs, p)?),
+        _ => None,
     };
     drop(fs);
 
+    // Before the disks are listed: the firmware's own driver for a passed-through NVMe drive
+    // would list it as one of them.
+    let passthrough = {
+        let mut domains = crate::passthrough::Domains::default();
+        let mut devices = Vec::new();
+        for (index, location) in cfg.passthrough.iter().enumerate() {
+            let device = crate::passthrough::HostDevice::open(*location, index, &mut domains)?;
+            let bridges = device.bridges();
+            let behind = if bridges.is_empty() {
+                String::new()
+            } else {
+                format!(" behind {bridges}")
+            };
+            console::print(&format!(
+                "uemulator: passing {}{behind} through\n",
+                device.pci_location()
+            ));
+            devices.push(device);
+        }
+        devices
+    };
+
+    let whole_disks = crate::storage::whole_disks();
+    console::print(&crate::storage::describe(&whole_disks));
+    let mut disks = Vec::new();
+    if !cfg.disks.is_empty() {
+        let mut volume = uefi::boot::get_image_file_system(image)
+            .map_err(|e| format!("no filesystem on the boot device: {e}"))?;
+        let mut root = volume
+            .open_volume()
+            .map_err(|e| format!("cannot open the boot filesystem: {e}"))?;
+        for source in &cfg.disks {
+            disks.push(crate::storage::open(source, &whole_disks, &mut root)?);
+        }
+    }
+
+    let nic = match cfg.net {
+        Some(index) => {
+            let handle = *crate::net::nics()
+                .get(index)
+                .ok_or_else(|| format!("no network card snp:{index}"))?;
+            Some(crate::net::FirmwareNic::open(handle)?)
+        }
+        None => None,
+    };
+
+    let screen = if cfg.display {
+        Some(
+            crate::screen::FirmwareScreen::open()
+                .ok_or("display=on, but the machine has no display")?,
+        )
+    } else {
+        None
+    };
+
+    // The hardware path has no virtio devices, no firmware to boot through, one vCPU and no
+    // lockstep check: anything else asked for picks the emulator (or is refused with accel=hv)
+    // rather than being dropped without a word.
     #[cfg(target_arch = "x86_64")]
-    if cfg.accel != Accel::Emulator {
+    let needs_emulator = !disks.is_empty()
+        || !passthrough.is_empty()
+        || nic.is_some()
+        || screen.is_some()
+        || cfg.firmware == Firmware::Uefi
+        || cfg.cpus > 1
+        || cfg.verify;
+    #[cfg(target_arch = "x86_64")]
+    if cfg.accel == Accel::Hardware && needs_emulator {
+        return Err("accel=hv has no disks, network, screen, passthrough, firmware=uefi, cpus above 1 or verify=on; use accel=auto or emu".into());
+    }
+    #[cfg(target_arch = "x86_64")]
+    if cfg.accel != Accel::Emulator && !needs_emulator {
         match crate::hv::detect() {
             // The hardware path runs the whole guest itself and returns its exit reason.
             Some(kind) => {
@@ -114,12 +244,19 @@ fn run() -> Result<ExitReason, String> {
 
     // The emulator path uses the library's default virtio console (`hvc0`); its device is plain
     // PCI MMIO and DMA, which the no_std build supports like the hosted one.
+    let frontend: Arc<spin::Mutex<Frontend>> = Arc::default();
+    let polled_frontend = frontend.clone();
     let mut mc = MachineConfig::new()
         .kernel(kernel)
         .memory_mib(cfg.memory_mib)
-        // The library's JIT needs executable memory, which the UEFI build does not provide.
-        .jit(JitMode::Off)
-        .poll(|con, idle| {
+        .cpus(cfg.cpus)
+        .jit(match cfg.jit {
+            Jit::Auto => JitMode::Auto,
+            Jit::Off => JitMode::Off,
+        })
+        .code_memory(crate::code_memory::allocate)
+        .verify_jit(cfg.verify)
+        .poll(move |con, idle| {
             // Idle polls (guest halted) always run; the others are thinned out to `INPUT_EVERY`.
             static TICKS: AtomicU32 = AtomicU32::new(0);
             if idle {
@@ -131,11 +268,40 @@ fn run() -> Result<ExitReason, String> {
                 return;
             }
             console::flush();
-            let input = console::read_input();
-            if !input.is_empty() {
-                con.write(&input);
+            let Some(mut frontend) = polled_frontend.try_lock() else {
+                return;
+            };
+            if let Some((nic, guest)) = frontend.nic.as_mut() {
+                nic.poll(guest);
+            }
+            if let Some((screen, display)) = frontend.screen.as_mut() {
+                screen.draw(display);
+            }
+            match &frontend.keyboard {
+                Some(keyboard) => {
+                    for (scan, character) in console::read_keys() {
+                        for (key, pressed) in crate::keymap::events(scan, character) {
+                            keyboard.key(key, pressed);
+                        }
+                    }
+                }
+                None => {
+                    let input = console::read_input();
+                    if !input.is_empty() {
+                        con.write(&input);
+                    }
+                }
             }
         });
+    let processors = processors.map(|found| Arc::new(spin::Mutex::new(found)));
+    if let Some(processors) = &processors {
+        // The vCPUs run on the other processors and the firmware may only be called from this
+        // one, which runs the devices: a doorbell must leave the disk and network work to it.
+        mc = mc
+            .thread_spawner(crate::mp::spawner(processors.clone()))
+            .host_clock(crate::mp::host_clock())
+            .deferred_device_kicks(true);
+    }
     if let Some(t) = unix_time() {
         mc = mc.unix_time(t);
     }
@@ -143,15 +309,50 @@ fn run() -> Result<ExitReason, String> {
     if let Some(i) = initrd {
         mc = mc.initrd(i);
     }
+    if cfg.firmware == Firmware::Uefi {
+        mc = mc.uefi_firmware(crate::firmware::IMAGE);
+    }
+    for disk in disks {
+        mc = mc.disk(disk);
+    }
+    if let Some(nic) = &nic {
+        mc = mc.net(nic.mac());
+    }
+    for device in passthrough {
+        mc = mc.pci_passthrough(alloc::boxed::Box::new(device));
+    }
+    if let Some(screen) = &screen {
+        let (width, height) = screen.size();
+        mc = mc
+            .display(DisplayMode::Framebuffer)
+            .display_size(
+                width.clamp(MIN_DISPLAY_SIZE.0, MAX_DISPLAY_SIZE.0),
+                height.clamp(MIN_DISPLAY_SIZE.1, MAX_DISPLAY_SIZE.1),
+            )
+            .input(true);
+    }
     for extra in &cfg.cmdline_extra {
         mc = mc.cmdline_append(extra.as_str());
     }
 
     let mut machine = EmulatedMachine::new(mc).map_err(|e| format!("{e}"))?;
     machine.console().on_output(console::queue);
+    {
+        let mut frontend = frontend.lock();
+        if let (Some(nic), Some(guest)) = (nic, machine.net()) {
+            frontend.nic = Some((nic, guest));
+        }
+        if let (Some(screen), Some(display)) = (screen, machine.display()) {
+            frontend.screen = Some((screen, display));
+            frontend.keyboard = machine.input();
+        }
+    }
     machine.start().map_err(|e| format!("{e}"))?;
     let reason = machine.wait();
     console::flush();
+    if let Some(processors) = &processors {
+        processors.lock().shutdown();
+    }
     Ok(reason)
 }
 

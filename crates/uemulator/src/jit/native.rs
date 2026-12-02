@@ -1,6 +1,14 @@
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+// The block maps are looked up only when a block is translated or invalidated, never on the
+// jump-cache hit path, so an ordered map costs little where `std`'s hash map does not exist.
+#[cfg(freestanding)]
+use alloc::collections::BTreeMap as HashMap;
+#[cfg(not(freestanding))]
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+
+#[cfg(freestanding)]
+use crate::prelude::*;
+use crate::sync::{Arc, Mutex, MutexGuard};
 
 use super::arch;
 use super::blocks::{
@@ -56,11 +64,11 @@ pub(crate) struct JumpEntry {
 }
 
 // Read by the chain stubs in `arch_a64.rs` and `arch_x64.rs`.
-pub(crate) const JUMP_ENTRY_SHIFT: u32 = std::mem::size_of::<JumpEntry>().trailing_zeros();
-const _: () = assert!(std::mem::size_of::<JumpEntry>().is_power_of_two());
-pub(crate) const JUMP_ENTRY_PHYS_OFFSET: u32 = std::mem::offset_of!(JumpEntry, phys_addr) as u32;
-pub(crate) const JUMP_ENTRY_CODE_OFFSET: u32 = std::mem::offset_of!(JumpEntry, code_addr) as u32;
-pub(crate) const JUMP_ENTRY_BLOCK_OFFSET: u32 = std::mem::offset_of!(JumpEntry, block) as u32;
+pub(crate) const JUMP_ENTRY_SHIFT: u32 = core::mem::size_of::<JumpEntry>().trailing_zeros();
+const _: () = assert!(core::mem::size_of::<JumpEntry>().is_power_of_two());
+pub(crate) const JUMP_ENTRY_PHYS_OFFSET: u32 = core::mem::offset_of!(JumpEntry, phys_addr) as u32;
+pub(crate) const JUMP_ENTRY_CODE_OFFSET: u32 = core::mem::offset_of!(JumpEntry, code_addr) as u32;
+pub(crate) const JUMP_ENTRY_BLOCK_OFFSET: u32 = core::mem::offset_of!(JumpEntry, block) as u32;
 
 /// A patchable slot in a compiled block: the exit to the fixed guest address `target_rip` (an
 /// offset from the block's page, see `Gen::rip_to`) is preceded by a nop of `arch::link_bytes`
@@ -190,7 +198,7 @@ struct SharedJit {
     /// every vCPU hit a flush over and over without translating hundreds of thousands of blocks.
     /// Per cache and not global, so tests running side by side do not flush each other's.
     #[cfg(test)]
-    test_block_limit: std::sync::atomic::AtomicUsize,
+    test_block_limit: core::sync::atomic::AtomicUsize,
     /// Test knob: how long `translate` waits between reading the guest's bytes and taking the
     /// lock, so a test can make another vCPU's write land in the window `Jit::install` closes.
     #[cfg(test)]
@@ -302,9 +310,16 @@ impl SharedJit {
     fn lock(&self) -> MutexGuard<'_, State> {
         // A panic while the lock was held left a consistent table (every step either completes or
         // is not visible), and the vCPU that panicked is gone: carry on.
-        self.state
+        #[cfg(not(freestanding))]
+        return self
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The freestanding spinlock cannot be poisoned.
+        #[cfg(freestanding)]
+        match self.state.lock() {
+            Ok(guard) => guard,
+        }
     }
 }
 
@@ -371,11 +386,31 @@ impl Jit {
     /// `chaining` lets blocks jump straight to their successor through the jump cache instead of
     /// returning to the run loop between blocks; the lockstep verifier needs one block per
     /// `step_block`, so it passes false.
+    #[cfg(test)]
     pub fn new(chaining: bool) -> Option<Jit> {
-        if !crate::jit::probe() {
-            return None;
-        }
-        let exec_mem = ExecMem::new(CODE_SIZE)?;
+        Jit::with_code_memory(chaining, None)
+    }
+
+    /// `new`, with the code buffer from the embedder's `code_memory` when it gave one.
+    pub fn with_code_memory(
+        chaining: bool,
+        code_memory: Option<&crate::machine::CodeMemoryFn>,
+    ) -> Option<Jit> {
+        let exec_mem = match code_memory {
+            Some(supply) => {
+                let exec_mem = ExecMem::from_code_memory(supply(CODE_SIZE)?, CODE_SIZE)?;
+                if !crate::sys::runs_code(&exec_mem) {
+                    return None;
+                }
+                exec_mem
+            }
+            None => {
+                if !crate::jit::probe() {
+                    return None;
+                }
+                ExecMem::new(CODE_SIZE)?
+            }
+        };
         let base = exec_mem.base();
         // Zeroed pages the allocator hands over untouched, so the table costs address space until
         // blocks are made. `AtomicU8` has the layout of `u8`.
@@ -402,7 +437,7 @@ impl Jit {
             invalidations: AtomicU64::new(0),
             ordered_memory: AtomicBool::new(false),
             #[cfg(test)]
-            test_block_limit: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            test_block_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
             #[cfg(test)]
             test_install_pause_micros: AtomicU64::new(0),
             state: Mutex::new(State {
@@ -957,13 +992,13 @@ impl Cpu {
         let code = code?;
         self.shadow_stack_on = self.shadow_stack_active();
         let run_block: extern "C" fn(*mut Cpu, u64, u64, u64) -> u64 =
-            unsafe { std::mem::transmute(enter as usize) };
+            unsafe { core::mem::transmute(enter as usize) };
         let exit_code = run_block(self as *mut Cpu, code, jump_cache, valid);
         let done = exit_code >> helpers::EXIT_COUNT_SHIFT;
         self.last_block_insns = done;
         // Set by the emitted code before rdtsc / port I/O at block index k > 0: it already added
         // k to `icount` so the instruction reads the exact time, and it must not be added twice.
-        let prepaid_icount = std::mem::take(&mut self.prepaid_icount);
+        let prepaid_icount = core::mem::take(&mut self.prepaid_icount);
         self.block_exit_requested = false;
         match exit_code & helpers::EXIT_STATUS_MASK {
             helpers::STATUS_EXCEPTION => {
@@ -1464,7 +1499,7 @@ mod tests {
             &|_| None,
         );
         let written =
-            unsafe { std::slice::from_raw_parts(code_addr as *const u8, expected.code.len()) };
+            unsafe { core::slice::from_raw_parts(code_addr as *const u8, expected.code.len()) };
         assert_eq!(written, expected.code.as_slice());
         assert_eq!(body_addr, code_addr + expected.body_offset as u64);
         assert_eq!(
@@ -1480,14 +1515,14 @@ mod tests {
         let mut jit = new_jit();
         let prologue_len = jit.shared.blocks_start;
         let before = unsafe {
-            std::slice::from_raw_parts(jit.shared.exec_mem.base() as *const u8, prologue_len)
+            core::slice::from_raw_parts(jit.shared.exec_mem.base() as *const u8, prologue_len)
         }
         .to_vec();
         translate_at_code_base(&mut jit, &mut cpu);
         jit.translate(&mut cpu, CODE_BASE + 3, CODE_BASE + 3)
             .unwrap();
         let after = unsafe {
-            std::slice::from_raw_parts(jit.shared.exec_mem.base() as *const u8, prologue_len)
+            core::slice::from_raw_parts(jit.shared.exec_mem.base() as *const u8, prologue_len)
         };
         assert_eq!(after, before.as_slice());
     }

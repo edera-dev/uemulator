@@ -46,10 +46,17 @@ pub(super) const FASTEST_PSTATE_MHZ: u64 = PSTATE_MHZ[0];
 pub(super) const SLOWEST_PSTATE_MHZ: u64 = PSTATE_MHZ[PSTATE_MHZ.len() - 1];
 
 /// MMIO_CONF_BASE, the ECAM window: base address (47:20), bus range as log2 of the bus count
-/// (5:2), enable (0). It must agree with the MCFG table, which describes one bus at `ECAM_BASE`.
+/// (5:2), enable (0). It must agree with the MCFG table and the root bridge's bus range, which
+/// describe every bus from 0 to `LAST_BUS` at `ECAM_BASE`: a guest that sizes ECAM from this
+/// MSR would otherwise never reach the buses behind mirrored passthrough bridges.
 const MSR_MMIO_CONFIGURATION_BASE: u32 = 0xc001_0058;
 const MMIO_CONFIGURATION_ENABLE: u64 = 1;
-const MMIO_CONFIGURATION_VALUE: u64 = crate::dev::pci::ECAM_BASE | MMIO_CONFIGURATION_ENABLE;
+const MMIO_CONFIGURATION_BUS_RANGE_SHIFT: u32 = 2;
+const MMIO_CONFIGURATION_BUS_RANGE: u64 =
+    (crate::dev::pci::LAST_BUS as u64 + 1).trailing_zeros() as u64;
+const MMIO_CONFIGURATION_VALUE: u64 = crate::dev::pci::ECAM_BASE
+    | MMIO_CONFIGURATION_BUS_RANGE << MMIO_CONFIGURATION_BUS_RANGE_SHIFT
+    | MMIO_CONFIGURATION_ENABLE;
 
 /// RAPL (leaf 0x8000_0007 EDX bit 14): the unit register and the core and package energy
 /// counters, all read-only. Units: power 1/2^3 W (3:0), energy 1/2^16 J (12:8), time 1/2^10 s

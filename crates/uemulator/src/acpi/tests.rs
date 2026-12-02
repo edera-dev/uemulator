@@ -7,6 +7,7 @@ fn config(cpus: u32, pci_functions: usize, iommu: bool) -> AcpiConfig {
     AcpiConfig {
         cpus,
         pci_functions,
+        pci_taken_slots: 0,
         iommu,
         tpm: false,
     }
@@ -289,14 +290,14 @@ fn madt_switches_to_x2apic_entries_for_ids_that_do_not_fit_in_a_byte() {
 }
 
 #[test]
-fn mcfg_maps_the_ecam_window_of_bus_zero() {
+fn mcfg_maps_the_ecam_window_of_every_bus() {
     let ram = ram_with_tables(&config(1, 0, false));
     let mcfg = find(&ram, "MCFG");
     assert_eq!(mcfg.len(), HEADER_LENGTH + 8 + 16);
     let entry = &mcfg[HEADER_LENGTH + 8..];
     assert_eq!(u64_at(entry, 0), ECAM_BASE);
     assert_eq!(u16_at(entry, 8), 0, "segment");
-    assert_eq!(&entry[10..12], [0, 0], "bus range");
+    assert_eq!(&entry[10..12], [0, 255], "bus range");
 }
 
 #[test]

@@ -310,6 +310,8 @@ pub(crate) mod resource {
     const LARGE_MEMORY32_FIXED: u8 = 0x86;
     const LARGE_DWORD_ADDRESS: u8 = 0x87;
     const LARGE_WORD_ADDRESS: u8 = 0x88;
+    const LARGE_QWORD_ADDRESS: u8 = 0x8a;
+    const LARGE_QWORD_ADDRESS_LENGTH: u16 = 43;
     const LARGE_MEMORY32_FIXED_LENGTH: u16 = 9;
     const LARGE_DWORD_ADDRESS_LENGTH: u16 = 23;
     const LARGE_WORD_ADDRESS_LENGTH: u16 = 13;
@@ -324,6 +326,8 @@ pub(crate) mod resource {
     /// Memory type-specific flags: read/write, and cacheable (memory attribute 01) or not.
     const MEMORY_READ_WRITE: u8 = 0b001;
     const MEMORY_CACHEABLE: u8 = 0b010;
+    /// Memory attribute 11: prefetchable, what Linux takes a 64-bit prefetchable BAR window to be.
+    const MEMORY_PREFETCHABLE: u8 = 0b110;
     const DECODE_16: u8 = 1;
     const MEMORY32_FIXED_READ_WRITE: u8 = 1;
 
@@ -376,6 +380,21 @@ pub(crate) mod resource {
         out.extend_from_slice(&[SPACE_MEMORY, FIXED_RANGE, flags]);
         for dword in [0, first, last, 0, last - first + 1] {
             out.extend_from_slice(&dword.to_le_bytes());
+        }
+        out
+    }
+
+    /// `QWordMemory`: a read/write, prefetchable range that may lie above 4 GiB.
+    pub fn qword_prefetchable_range(first: u64, last: u64) -> Vec<u8> {
+        let mut out = vec![LARGE_QWORD_ADDRESS];
+        out.extend_from_slice(&LARGE_QWORD_ADDRESS_LENGTH.to_le_bytes());
+        out.extend_from_slice(&[
+            SPACE_MEMORY,
+            FIXED_RANGE,
+            MEMORY_READ_WRITE | MEMORY_PREFETCHABLE,
+        ]);
+        for qword in [0, first, last, 0, last - first + 1] {
+            out.extend_from_slice(&qword.to_le_bytes());
         }
         out
     }
@@ -504,6 +523,10 @@ mod tests {
         assert_eq!(resource::bus_numbers(0, 0).len(), 16);
         assert_eq!(resource::io_range(0, 0xcf7).len(), 16);
         assert_eq!(resource::memory_range(0xa0000, 0xbffff, false).len(), 26);
+        assert_eq!(
+            resource::qword_prefetchable_range(1 << 40, (2 << 40) - 1).len(),
+            46
+        );
         assert_eq!(resource::template(&[]), [0x79, 0x00]);
     }
 

@@ -8,6 +8,9 @@
 
 #![allow(dead_code)]
 
+#[cfg(freestanding)]
+use crate::prelude::*;
+
 pub(crate) const NOP_WORD: u32 = 0xd503_201f;
 
 pub(crate) const XZR: u32 = 31;
@@ -129,7 +132,7 @@ pub(crate) struct Asm {
     pinned_write_allowed: bool,
     /// Memory no load or store may address through `[base, #offset]`: the `Cpu::gpr` slots of
     /// the pinned registers, which are stale while generated code runs (`reserve_slots`).
-    reserved_slots: Option<(u32, std::ops::Range<u32>)>,
+    reserved_slots: Option<(u32, core::ops::Range<u32>)>,
 }
 
 /// The general registers an encoded instruction writes, which every encoder must declare when it
@@ -222,7 +225,7 @@ impl Asm {
 
     /// Makes a load or store at `[base, #offset]` with `offset` in `bytes` a bug: in block code the
     /// pinned registers' slots in `Cpu::gpr` are only right at the trampoline and in the stubs.
-    pub fn reserve_slots(&mut self, base: u32, bytes: std::ops::Range<u32>) {
+    pub fn reserve_slots(&mut self, base: u32, bytes: core::ops::Range<u32>) {
         self.reserved_slots = Some((base, bytes));
     }
 
@@ -339,7 +342,7 @@ impl Asm {
         if self.code.len() % 2 == 1 {
             self.put(NOP_WORD, Writes::Nothing);
         }
-        for (label, value) in std::mem::take(&mut self.pool) {
+        for (label, value) in core::mem::take(&mut self.pool) {
             if let Some(label) = label {
                 self.bind(label);
             }
@@ -1141,7 +1144,8 @@ mod tests {
         a.ret();
         a.finish();
         m.write(0, &a.code);
-        let fun: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(m.base() as usize) };
+        let fun: extern "C" fn(u64, u64) -> u64 =
+            unsafe { core::mem::transmute(m.base() as usize) };
         fun(a0, a1)
     }
 
@@ -1470,7 +1474,8 @@ mod encoding_tests {
         a.ret();
         a.finish();
         m.write(0, &a.code);
-        let fun: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(m.base() as usize) };
+        let fun: extern "C" fn(u64, u64) -> u64 =
+            unsafe { core::mem::transmute(m.base() as usize) };
         fun(a0, a1)
     }
 

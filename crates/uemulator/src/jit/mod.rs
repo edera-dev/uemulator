@@ -202,6 +202,12 @@ mod stub {
         pub fn new(_chaining: bool) -> Option<Jit> {
             None
         }
+        pub fn with_code_memory(
+            chaining: bool,
+            _code_memory: Option<&crate::machine::CodeMemoryFn>,
+        ) -> Option<Jit> {
+            Jit::new(chaining)
+        }
         pub fn sibling(&self) -> Jit {
             Jit
         }
