@@ -679,11 +679,13 @@ function applyPreset(name) {
 // Loads demo.json's machine into the settings, so what runs is what the sidebar shows.
 function applyDemo(d) {
   const at = (name) => ({ url: new URL(name, DEMO_URL).href, label: name });
-  state.kernel = at(d.kernel);
-  state.initrd = at(d.initrd);
+  // A demo boots either a kernel or, with `disk`, that disk's boot loader through the firmware.
+  state.kernel = d.kernel ? at(d.kernel) : null;
+  state.initrd = d.initrd ? at(d.initrd) : null;
   state.hypervisor = d.hypervisor ? at(d.hypervisor) : null;
   $("hypervisor-cmdline").value = d.hypervisorArgs ?? "";
   state.drives = [];
+  if (d.disk) addDrive(at(d.disk), "disk");
   setRadio("firmware", d.firmware);
   setRadio("console", d.console === "serial" ? "serial" : "virtio");
   setRadio("display", d.display ?? "none");

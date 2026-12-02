@@ -37,7 +37,7 @@ jobs:
 
     - name: install targets
       # The page's module, and the UEFI firmware it boots through.
-      run: rustup target add wasm32-unknown-unknown x86_64-unknown-none
+      run: rustup target add wasm32-unknown-unknown x86_64-unknown-none x86_64-unknown-uefi
 
     - name: build the web UI
       # With the demo machines (hack/web/demo.py), so the published page opens on buttons that

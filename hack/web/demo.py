@@ -2,10 +2,13 @@
 """Builds the web page's demo machines into OUT (target/web/demo): Alpine's virt kernel, an
 initramfs made from Alpine's minirootfs with an /init that brings up the network the page's tabs
 share and starts a shell on the console, Edera's Xen (xen.gz), and demo.json, which puts the page in demo mode: a button per machine, "Alpine
-Linux" (the kernel and initramfs) and "Edera Xen" (the same pair as Xen's dom0). `WEB_DEMO=1
+Linux" (the kernel and initramfs) and "Edera Xen" (the same pair as Xen's dom0). With --uefi-app
+(the x86_64 build of crates/uemulator-uefi) a third, "UEFI app": a disk whose EFI system
+partition holds the app as its boot loader with the same Alpine pair, so the page's firmware boots
+the bare-metal emulator, which boots Alpine (docs/plans/36-arm64-metal.md). `WEB_DEMO=1
 hack/web.sh` runs it, and the Pages workflow sets that.
 
-    hack/web/demo.py OUT [--cache DIR]
+    hack/web/demo.py OUT [--cache DIR] [--uefi-app uemulator-uefi.efi]
 
 The downloads are pinned; a mismatch stops the build. Alpine by version and SHA-256: to move to
 a new release, change ALPINE_VERSION and both hashes (latest-releases.yaml next to the
@@ -51,6 +54,20 @@ DEMO_MODULES = ["kernel/net/core/failover.ko", "kernel/drivers/net/net_failover.
 MODULE_DIR = "lib/modules/demo"
 
 XEN_REF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo-xen.ref")
+# The FAT32 writer the UEFI app's own QEMU runs use for their disks.
+MAKE_DISK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "uefi", "make-disk.py")
+# The app inside the page's machine: its guest gets UEFI_APP_GUEST_MIB of the outer machine's
+# UEFI_APP_MEMORY_MIB, the rest is the outer firmware's, the app's heap and its JIT's code.
+# `accel=emu`: the outer CPU offers SVM, which `auto` would pick, and that path has no virtio
+# console; the JIT inside the outer JIT is the point of the demo anyway.
+UEFI_APP_MEMORY_MIB = 1024
+UEFI_APP_GUEST_MIB = 256
+UEFI_APP_CONFIG = (f"kernel=\\vmlinuz initrd=\\initramfs mem={UEFI_APP_GUEST_MIB} accel=emu\n"
+                   "-- console=ttyS0\n")
+SECTOR = 512
+MIB = 1 << 20
+# FAT32 needs at least 65525 clusters, and make-disk.py's are one sector.
+FAT32_MIN_MIB = 40
 # Where Edera's image keeps them.
 XEN_IMAGE_PATH = "boot/xen.gz"
 XEN_CONFIG_PATH = "boot/xen.config"
@@ -357,10 +374,33 @@ def initramfs(rootfs_tar_gz, modules, init=INIT, module_dir=MODULE_DIR):
     return gzip.compress(archive.finish(), compresslevel=9, mtime=0)
 
 
+def uefi_app_disk(app, kernel, initramfs_image):
+    """A GPT disk whose ESP boots `app` with the demo's kernel and initramfs and its config."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("make_disk", MAKE_DISK)
+    make_disk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(make_disk)
+    files = {
+        "EFI/BOOT/BOOTX64.EFI": app,
+        "uemulator.cfg": UEFI_APP_CONFIG.encode(),
+        "vmlinuz": kernel,
+        "initramfs": initramfs_image,
+    }
+    # Room for the files, their FAT entries and the GPT, rounded up to whole MiB.
+    needed = sum(len(data) for data in files.values()) * 9 // 8 + 4 * MIB
+    size_mib = max(FAT32_MIN_MIB, -(-needed // MIB))
+    total_sectors = size_mib * MIB // SECTOR
+    fat = make_disk.Fat32(total_sectors - make_disk.FIRST_PARTITION_LBA - 34)
+    for name, data in files.items():
+        fat.add(name, data)
+    return make_disk.gpt_disk(fat.build(), total_sectors)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("out")
     parser.add_argument("--cache", default=os.path.join("target", "web-demo-cache"))
+    parser.add_argument("--uefi-app", help="the x86_64 UEFI app, for the UEFI app demo")
     args = parser.parse_args()
     os.makedirs(args.cache, exist_ok=True)
     os.makedirs(args.out, exist_ok=True)
@@ -404,6 +444,21 @@ def main():
             "bytes": alpine_bytes + len(files["xen.gz"]),
         },
     ]
+    if args.uefi_app:
+        with open(args.uefi_app, "rb") as handle:
+            disk = uefi_app_disk(handle.read(), kernel, files["initramfs.gz"])
+        with open(os.path.join(args.out, "uefi-app.img"), "wb") as out:
+            out.write(disk)
+        machines.append({
+            "id": "uefi-app",
+            "label": "UEFI app",
+            "name": "the bare-metal uemulator UEFI app, running Alpine Linux inside",
+            "disk": "uefi-app.img",
+            "firmware": "uefi",
+            "console": "serial",
+            "memoryMib": UEFI_APP_MEMORY_MIB,
+            "bytes": len(disk),
+        })
     with open(os.path.join(args.out, "demo.json"), "w") as out:
         json.dump({"machines": machines}, out, indent=2)
         out.write("\n")
