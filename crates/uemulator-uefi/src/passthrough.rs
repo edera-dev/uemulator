@@ -126,7 +126,7 @@ struct Route {
 /// The arm64 route: the IORT maps the requester ID through the root complex to an SMMUv3, and a
 /// root complex whose DMA is not coherent is refused.
 #[cfg(target_arch = "aarch64")]
-fn route(location: PciLocation) -> Result<Route, String> {
+fn route(location: PciLocation, _: &PassthroughLocation) -> Result<Route, String> {
     let iort = acpi::find_table(acpi::IORT_SIGNATURE)
         .ok_or("PCI passthrough needs an SMMUv3, and the ACPI tables have no IORT")?;
     let rid = (location.bus as u16) << RID_BUS_SHIFT
@@ -150,17 +150,21 @@ fn route(location: PciLocation) -> Result<Route, String> {
 /// The x86 route: the DMAR's remapping unit for the device on Intel, the IVRS's IOMMU on AMD.
 /// PCIe DMA on x86 snoops the caches.
 #[cfg(target_arch = "x86_64")]
-fn route(location: PciLocation) -> Result<Route, String> {
+fn route(location: PciLocation, path: &PassthroughLocation) -> Result<Route, String> {
     let requester = (location.bus as u16) << RID_BUS_SHIFT
         | (location.device as u16) << RID_DEVICE_SHIFT
         | location.function as u16;
     if let Some(dmar) = acpi::find_table(acpi::DMAR_SIGNATURE) {
+        let bridges: Vec<_> = path
+            .bridges
+            .iter()
+            .map(|bridge| (bridge.bus, bridge.device, bridge.function))
+            .collect();
         let base = acpi::vtd_unit(
             dmar,
             location.segment,
-            location.bus,
-            location.device,
-            location.function,
+            (location.bus, location.device, location.function),
+            &bridges,
         )
         .ok_or_else(|| {
             format!("{location} is behind no VT-d unit: its DMA could reach any memory")
@@ -547,7 +551,6 @@ impl HostDevice {
                 "{location}: at most {MAX_DEVICES} devices can be passed through"
             ));
         }
-        let route = route(location)?;
         let host_location = crate::pci_path::host_location(
             &ecam,
             ecam.first_bus..=ecam.last_bus,
@@ -555,6 +558,7 @@ impl HostDevice {
             location.device,
             location.function,
         );
+        let route = route(location, &host_location)?;
         disconnect_firmware(location)?;
         // The firmware turns bus mastering off on the bridges above a device when its driver lets
         // go (EDK2 does): the device's DMA would then stop at its switch, with no IOMMU fault and

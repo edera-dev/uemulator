@@ -281,17 +281,29 @@ const DRHD_INCLUDE_PCI_ALL: u8 = 1 << 0;
 /// Device scope (8.3.1): type, length, reserved, enumeration ID, start bus, then a path of
 /// (device, function) pairs from that bus.
 const SCOPE_TYPE_PCI_ENDPOINT: u8 = 1;
+/// A bridge and everything below it (QEMU's DMAR names its root ports this way, with no
+/// catch-all unit).
+const SCOPE_TYPE_PCI_SUB_HIERARCHY: u8 = 2;
 const SCOPE_START_BUS_OFFSET: usize = 5;
 const SCOPE_PATH_OFFSET: usize = 6;
 const SCOPE_PATH_ENTRY_BYTES: usize = 2;
 
-/// The VT-d unit that remaps the DMA of PCI requester `bus`:`device`.`function` on `segment`:
-/// the one whose device scope names it, else the segment's catch-all one. Only endpoints named
-/// directly on their bus are matched by scope; one named through a bridge path falls to the
-/// catch-all unit, which is the usual layout anyway.
-pub fn vtd_unit(dmar: &[u8], segment: u16, bus: u8, device: u8, function: u8) -> Option<u64> {
+/// The VT-d unit that remaps the DMA of the PCI function `requester` (bus, device, function) on
+/// `segment`, below the bridges `bridges` (root port first): the one whose device scope names
+/// it, else the one whose sub-hierarchy scope names the nearest of its bridges, else the
+/// segment's catch-all one. Scopes are matched by a single (device, function) on their start
+/// bus; one named through a longer bridge path is not followed (the paths name bridges by
+/// position, which needs their bus numbers read back).
+pub fn vtd_unit(
+    dmar: &[u8],
+    segment: u16,
+    requester: (u8, u8, u8),
+    bridges: &[(u8, u8, u8)],
+) -> Option<u64> {
     let length = table_length(dmar).unwrap_or(0).min(dmar.len());
     let mut catch_all = None;
+    // (depth of the bridge, unit): the deepest one wins.
+    let mut below_bridge: Option<(usize, u64)> = None;
     let mut at = DMAR_STRUCTURES_OFFSET;
     while at + 4 <= length {
         let kind = u16_at(dmar, at)?;
@@ -311,20 +323,30 @@ pub fn vtd_unit(dmar: &[u8], segment: u16, bus: u8, device: u8, function: u8) ->
                 {
                     break;
                 }
-                if dmar[scope] == SCOPE_TYPE_PCI_ENDPOINT
-                    && scope_length == SCOPE_PATH_OFFSET + SCOPE_PATH_ENTRY_BYTES
-                    && dmar[scope + SCOPE_START_BUS_OFFSET] == bus
-                    && dmar[scope + SCOPE_PATH_OFFSET] == device
-                    && dmar[scope + SCOPE_PATH_OFFSET + 1] == function
-                {
-                    return Some(base);
+                if scope_length == SCOPE_PATH_OFFSET + SCOPE_PATH_ENTRY_BYTES {
+                    let named = (
+                        dmar[scope + SCOPE_START_BUS_OFFSET],
+                        dmar[scope + SCOPE_PATH_OFFSET],
+                        dmar[scope + SCOPE_PATH_OFFSET + 1],
+                    );
+                    match dmar[scope] {
+                        SCOPE_TYPE_PCI_ENDPOINT if named == requester => return Some(base),
+                        SCOPE_TYPE_PCI_SUB_HIERARCHY => {
+                            if let Some(depth) = bridges.iter().position(|&b| b == named)
+                                && below_bridge.is_none_or(|(known, _)| depth > known)
+                            {
+                                below_bridge = Some((depth, base));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 scope += scope_length;
             }
         }
         at += structure_length;
     }
-    catch_all
+    below_bridge.map(|(_, base)| base).or(catch_all)
 }
 
 pub const IVRS_SIGNATURE: &[u8; 4] = b"IVRS";
@@ -695,21 +717,13 @@ mod tests {
     }
 
     /// A DRHD: flags, segment 0, base, and endpoint scopes (bus, device, function).
-    fn drhd(flags: u8, base: u64, endpoints: &[(u8, u8, u8)]) -> Vec<u8> {
+    /// Scopes as (type, start bus, device, function).
+    fn drhd(flags: u8, base: u64, scopes: &[(u8, u8, u8, u8)]) -> Vec<u8> {
         let mut structure = vec![0u8; DRHD_SCOPES_OFFSET];
         structure[DRHD_FLAGS_OFFSET] = flags;
         structure[DRHD_BASE_OFFSET..DRHD_BASE_OFFSET + 8].copy_from_slice(&base.to_le_bytes());
-        for &(bus, device, function) in endpoints {
-            structure.extend_from_slice(&[
-                SCOPE_TYPE_PCI_ENDPOINT,
-                8,
-                0,
-                0,
-                0,
-                bus,
-                device,
-                function,
-            ]);
+        for &(kind, bus, device, function) in scopes {
+            structure.extend_from_slice(&[kind, 8, 0, 0, 0, bus, device, function]);
         }
         let length = structure.len() as u16;
         structure[2..4].copy_from_slice(&length.to_le_bytes());
@@ -730,21 +744,44 @@ mod tests {
     fn a_device_named_in_a_scope_belongs_to_that_unit_others_to_the_catch_all() {
         // Like a client part: one unit for the graphics device alone, one for everything else.
         let table = dmar(&[
-            drhd(0, 0xfed9_0000, &[(0, 2, 0)]),
+            drhd(0, 0xfed9_0000, &[(SCOPE_TYPE_PCI_ENDPOINT, 0, 2, 0)]),
             drhd(DRHD_INCLUDE_PCI_ALL, 0xfed9_1000, &[]),
         ]);
-        assert_eq!(vtd_unit(&table, 0, 0, 2, 0), Some(0xfed9_0000));
-        assert_eq!(vtd_unit(&table, 0, 0, 3, 0), Some(0xfed9_1000));
-        assert_eq!(vtd_unit(&table, 0, 5, 0, 0), Some(0xfed9_1000));
+        assert_eq!(vtd_unit(&table, 0, (0, 2, 0), &[]), Some(0xfed9_0000));
+        assert_eq!(vtd_unit(&table, 0, (0, 3, 0), &[]), Some(0xfed9_1000));
+        assert_eq!(
+            vtd_unit(&table, 0, (5, 0, 0), &[(0, 1, 0)]),
+            Some(0xfed9_1000)
+        );
+    }
+
+    #[test]
+    fn a_device_below_a_bridge_scope_belongs_to_that_unit() {
+        // QEMU's layout: no catch-all, every root-bus device named, root ports as sub-hierarchies.
+        let table = dmar(&[drhd(
+            0,
+            0xfed9_0000,
+            &[
+                (SCOPE_TYPE_PCI_ENDPOINT, 0, 2, 0),
+                (SCOPE_TYPE_PCI_SUB_HIERARCHY, 0, 5, 0),
+            ],
+        )]);
+        let path = [(0, 5, 0), (1, 0, 0), (2, 0, 0)];
+        assert_eq!(vtd_unit(&table, 0, (3, 0, 0), &path), Some(0xfed9_0000));
+        assert_eq!(vtd_unit(&table, 0, (3, 0, 0), &path[1..]), None);
     }
 
     #[test]
     fn a_segment_or_table_without_a_unit_has_none() {
-        let table = dmar(&[drhd(0, 0xfed9_0000, &[(0, 2, 0)])]);
-        assert_eq!(vtd_unit(&table, 0, 0, 3, 0), None, "no catch-all unit");
+        let table = dmar(&[drhd(0, 0xfed9_0000, &[(SCOPE_TYPE_PCI_ENDPOINT, 0, 2, 0)])]);
+        assert_eq!(
+            vtd_unit(&table, 0, (0, 3, 0), &[]),
+            None,
+            "no catch-all unit"
+        );
         let table = dmar(&[drhd(DRHD_INCLUDE_PCI_ALL, 0xfed9_1000, &[])]);
-        assert_eq!(vtd_unit(&table, 1, 0, 3, 0), None, "another segment");
-        assert_eq!(vtd_unit(&[0u8; 20], 0, 0, 0, 0), None);
+        assert_eq!(vtd_unit(&table, 1, (0, 3, 0), &[]), None, "another segment");
+        assert_eq!(vtd_unit(&[0u8; 20], 0, (0, 0, 0), &[]), None);
     }
 
     /// An IVHD of `kind` at `base` on segment 0 with these device entries.
