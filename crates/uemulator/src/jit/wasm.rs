@@ -687,16 +687,27 @@ impl State {
     /// bytes, which a block gives back when it dies), evicts the pages not used lately and
     /// recycles their blocks; and when even that frees too little (the cache is all hot),
     /// flushes everything.
+    ///
+    /// Whether recycling alone is enough is decided before anything is recycled: `reclaim` clears
+    /// the jump cache, which is what tells `evict_cold_pages` the pages used lately, and a guest
+    /// that keeps rewriting code always has dead blocks, so evicting after it would take hot pages
+    /// for cold ones and recompile them.
     fn make_room(&mut self, shared: &SharedJit) {
-        self.reclaim(shared);
-        if self.roomy(shared) {
-            return;
+        if !self.roomy_after_reclaim(shared) {
+            self.evict_cold_pages(shared);
         }
-        self.evict_cold_pages(shared);
         self.reclaim(shared);
         if !self.roomy(shared) {
             self.flush(shared);
         }
+    }
+
+    /// `roomy` as it will be once `reclaim` has run: dead blocks give back their indices then, and
+    /// gave back their code bytes when they died.
+    fn roomy_after_reclaim(&self, shared: &SharedJit) -> bool {
+        let budget = shared.code_budget();
+        self.free_indices(shared) + self.dead.len() >= shared.reclaim_minimum()
+            && budget.saturating_sub(self.code_bytes) >= budget.div_ceil(RECLAIM_MIN_FRACTION)
     }
 
     /// Invalidates the blocks of every page nothing suggests was used lately, as a guest write to
@@ -2190,6 +2201,45 @@ mod tests {
         assert_eq!(jit.block_index(COLD), None);
         assert_eq!(jit.block_index(CODE_BASE), Some(loop_block));
         assert!(jit.block_index(NEW).is_some(), "{stats:?}");
+    }
+
+    #[test]
+    fn dead_blocks_do_not_blind_eviction_to_the_pages_used_lately() {
+        // The loop is hot only through the jump cache: other blocks were translated after it.
+        // A dead block makes `reclaim` clear the jump cache, which must not happen before
+        // eviction has read it, or the loop would be evicted as cold.
+        const DEAD: u64 = CODE_BASE + 2 * PAGE_SIZE;
+        const COLD: u64 = CODE_BASE + 4 * PAGE_SIZE;
+        const RECENT: u64 = CODE_BASE + 6 * PAGE_SIZE;
+        const NEW: u64 = CODE_BASE + 8 * PAGE_SIZE;
+        const MOV_EAX_7: [u8; 5] = [0xb8, 0x07, 0x00, 0x00, 0x00];
+        let mut cold: Vec<u8> = MOV_EAX_7.iter().copied().cycle().take(30 * 5).collect();
+        cold.push(0xf4);
+        let mut harness = Harness::new(&COUNTDOWN_LOOP);
+        harness.write(DEAD, &[0xb8, 0x09, 0x00, 0x00, 0x00, 0xf4]);
+        harness.write(COLD, &cold);
+        harness.write(RECENT, &[0xb8, 0x0b, 0x00, 0x00, 0x00, 0xf4]);
+        harness.write(NEW, &[0xf4]);
+        assert!(harness.enable_jit());
+        run_from(&mut harness, CODE_BASE);
+        run_from(&mut harness, DEAD);
+        run_from(&mut harness, COLD);
+        run_from(&mut harness, RECENT);
+        let jit = harness.cpu.jit.as_ref().unwrap();
+        jit.clear_jump_cache_for_tests();
+        run_from(&mut harness, CODE_BASE);
+        let jit = harness.cpu.jit.as_ref().unwrap();
+        let loop_block = jit.block_index(CODE_BASE).unwrap();
+        let flags = harness.cpu.page_has_code.clone();
+        jit.invalidate_page(DEAD >> PAGE_SHIFT, &flags);
+        jit.set_code_budget_for_tests(jit.code_bytes());
+        run_from(&mut harness, NEW);
+        run_from(&mut harness, NEW);
+        let jit = harness.cpu.jit.as_ref().unwrap();
+        let stats = jit.stats();
+        assert_eq!((stats.resets, stats.evicted_pages), (0, 1), "{stats:?}");
+        assert_eq!(jit.block_index(COLD), None, "{stats:?}");
+        assert_eq!(jit.block_index(CODE_BASE), Some(loop_block), "{stats:?}");
     }
 
     #[test]
