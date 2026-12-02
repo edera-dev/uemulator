@@ -57,13 +57,19 @@ XEN_REF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo-xen.ref
 # The FAT32 writer the UEFI app's own QEMU runs use for their disks.
 MAKE_DISK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "uefi", "make-disk.py")
 # The app inside the page's machine: its guest gets UEFI_APP_GUEST_MIB of the outer machine's
-# UEFI_APP_MEMORY_MIB, the rest is the outer firmware's, the app's heap and its JIT's code.
+# UEFI_APP_MEMORY_MIB, the rest is the outer firmware's and the app's heap.
 # `accel=emu`: the outer CPU offers SVM, which `auto` would pick, and that path has no virtio
-# console; the JIT inside the outer JIT is the point of the demo anyway.
+# console. `jit=off`: the app's JIT keeps writing code the page's JIT must translate again, and
+# the page's JIT frees a module only once all its blocks are gone, so the tab grows by GiBs a
+# minute (Node ran out of heap in 50 s); its interpreter is code the page's JIT translates once
+# and stays at 1.3 GiB. `firmware=uefi`: the app's own copy of the firmware prints its banner
+# and "Booting the supplied kernel" about 3.5 s in (Node), a visible sign it works long before
+# Alpine, which is billions of instructions through two emulators away (the better part of an
+# hour).
 UEFI_APP_MEMORY_MIB = 1024
 UEFI_APP_GUEST_MIB = 256
-UEFI_APP_CONFIG = (f"kernel=\\vmlinuz initrd=\\initramfs mem={UEFI_APP_GUEST_MIB} accel=emu\n"
-                   "-- console=ttyS0\n")
+UEFI_APP_CONFIG = (f"kernel=\\vmlinuz initrd=\\initramfs mem={UEFI_APP_GUEST_MIB} "
+                   "accel=emu jit=off firmware=uefi\n-- console=ttyS0\n")
 SECTOR = 512
 MIB = 1 << 20
 # FAT32 needs at least 65525 clusters, and make-disk.py's are one sector.
