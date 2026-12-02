@@ -97,6 +97,14 @@ const MAX_BLOCKS: usize = 1 << 17;
 /// Making room must free at least 1/`RECLAIM_MIN_FRACTION` of the cache: every way of doing it
 /// scans every block, so it must free enough of them to pay for the next scan.
 const RECLAIM_MIN_FRACTION: usize = 8;
+/// Invalidated blocks are released (`State::reclaim`) once this many have piled up, full cache
+/// or not. Each holds its engine code until its slot is released, and its whole module while any
+/// block of the module holds one; a guest that keeps rewriting code (a JIT of its own: the UEFI
+/// app's, booted inside the page) piles up tens of thousands of them, and before this they all
+/// stayed until the cache was full, about 2.6 GB of the engine's memory in 5 minutes. Small enough
+/// to bound that, large enough that the scan `reclaim` makes of every block and the jump cache it
+/// clears are paid for rarely.
+const DEAD_BLOCKS_BEFORE_RECLAIM: usize = 4096;
 /// Blocks among the last 1/`RECENT_FRACTION` of the cache's translations count as recently used
 /// when cold pages are evicted (`State::evict_cold_pages`): they were hot enough to compile just
 /// now, and most were never looked up through the jump cache (linked exits skip it).
@@ -392,6 +400,9 @@ struct SharedJit {
     /// Overrides the number of dead blocks `State::make_room` needs to recycle, when not 0.
     #[cfg(test)]
     test_reclaim_minimum: core::sync::atomic::AtomicUsize,
+    /// Overrides `DEAD_BLOCKS_BEFORE_RECLAIM`, when not 0.
+    #[cfg(test)]
+    test_dead_reclaim_threshold: core::sync::atomic::AtomicUsize,
     #[cfg(test)]
     fake_compiler: Mutex<Option<FakeCompiler>>,
     state: Mutex<State>,
@@ -401,6 +412,8 @@ struct State {
     blocks: Vec<Block>,
     /// Indices of `blocks` that `reclaim` freed, for `register` to reuse.
     free: Vec<u32>,
+    /// Invalidated blocks that still hold their slot (`DEAD_BLOCKS_BEFORE_RECLAIM`).
+    dead: usize,
     /// Every live block by `BlockKey`.
     block_map: BTreeMap<BlockKey, u32>,
     /// Physical page number -> blocks that decoded bytes from it.
@@ -491,6 +504,14 @@ impl SharedJit {
     }
 
     /// Dead blocks a full cache must have to be recycled instead of flushed.
+    fn dead_reclaim_threshold(&self) -> usize {
+        #[cfg(test)]
+        if let threshold @ 1.. = self.test_dead_reclaim_threshold.load(Ordering::Relaxed) {
+            return threshold;
+        }
+        DEAD_BLOCKS_BEFORE_RECLAIM
+    }
+
     fn reclaim_minimum(&self) -> usize {
         #[cfg(test)]
         if let minimum @ 1.. = self.test_reclaim_minimum.load(Ordering::Relaxed) {
@@ -540,6 +561,7 @@ impl State {
             }
         }
         self.free.clear();
+        self.dead = 0;
         for flag in shared.valid.iter() {
             flag.store(0, Ordering::Release);
         }
@@ -588,6 +610,7 @@ impl State {
         if reclaimed > 0 {
             shared.jump_cache.clear();
         }
+        self.dead = 0;
         self.stats.recycled += reclaimed as u64;
         reclaimed
     }
@@ -663,7 +686,10 @@ impl State {
             if block.slot == 0 || !block_pages(block.key).any(|p| p == page) {
                 continue;
             }
-            shared.valid[index as usize].store(0, Ordering::Release);
+            // A straddler is listed under both of its pages: count it once.
+            if shared.valid[index as usize].swap(0, Ordering::AcqRel) != 0 {
+                self.dead += 1;
+            }
             let key = block.key;
             if self.block_map.get(&key) == Some(&index) {
                 self.block_map.remove(&key);
@@ -936,10 +962,13 @@ impl Jit {
             #[cfg(test)]
             test_reclaim_minimum: core::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            test_dead_reclaim_threshold: core::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
             fake_compiler: Mutex::new(None),
             state: Mutex::new(State {
                 blocks: Vec::new(),
                 free: Vec::new(),
+                dead: 0,
                 block_map: BTreeMap::new(),
                 page_blocks: BTreeMap::new(),
                 heat: vec![Heat::default(); 1 << HEAT_BITS].into_boxed_slice(),
@@ -986,6 +1015,13 @@ impl Jit {
     #[cfg(test)]
     fn clear_jump_cache_for_tests(&self) {
         self.shared.jump_cache.clear();
+    }
+
+    #[cfg(test)]
+    fn set_dead_reclaim_threshold_for_tests(&self, threshold: usize) {
+        self.shared
+            .test_dead_reclaim_threshold
+            .store(threshold, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -1255,6 +1291,9 @@ impl Jit {
         rip: u64,
         phys_addr: u64,
     ) -> Result<Option<u64>, Exception> {
+        if self.shared.lock().dead >= self.shared.dead_reclaim_threshold() {
+            self.reclaim_dead(cpu);
+        }
         loop {
             // Code can only execute from RAM; reported as a not-present fetch fault.
             if !cpu.ram.contains(phys_addr, 1) {
@@ -1423,6 +1462,15 @@ impl Jit {
             }
         };
         self.shared.jump_cache.set(rip, entry);
+    }
+
+    /// Releases the dead blocks (`DEAD_BLOCKS_BEFORE_RECLAIM`). As in `make_room`, nothing runs
+    /// generated code here, on this vCPU or, inside `with_exclusive`, any other.
+    fn reclaim_dead(&mut self, cpu: &mut Cpu) {
+        let shared = self.shared.clone();
+        cpu.with_exclusive(|_| {
+            shared.lock().reclaim(&shared);
+        });
     }
 
     /// Makes room in the cache, which is full (`State::make_room`). Nothing runs generated code
@@ -1890,6 +1938,27 @@ mod tests {
         assert_eq!(stats.resets, 0, "{stats:?}");
         assert_eq!(stats.recycled, blocks as u64, "{stats:?}");
         assert_eq!(jit.block_count(), blocks);
+        assert_eq!(harness.cpu.icount, 2 * COUNTDOWN_LOOP_INSNS);
+    }
+
+    #[test]
+    fn dead_blocks_are_released_long_before_the_cache_fills() {
+        let mut harness = Harness::new(&COUNTDOWN_LOOP);
+        assert!(harness.enable_jit());
+        run_countdown_and_rewind(&mut harness);
+        let jit = harness.cpu.jit.as_ref().unwrap();
+        let blocks = jit.block_count();
+        // A guest that keeps rewriting its code (a JIT of its own) leaves dead blocks behind
+        // every time; each holds its engine code until released. The cache is nowhere near full.
+        jit.set_dead_reclaim_threshold_for_tests(1);
+        let flags = harness.cpu.page_has_code.clone();
+        jit.invalidate_page(CODE_BASE >> PAGE_SHIFT, &flags);
+        run_countdown_and_rewind(&mut harness);
+        let jit = harness.cpu.jit.as_ref().unwrap();
+        let stats = jit.stats();
+        assert_eq!(stats.resets, 0, "{stats:?}");
+        assert_eq!(stats.recycled, blocks as u64, "{stats:?}");
+        assert_eq!(jit.block_count(), blocks, "the indices were reused");
         assert_eq!(harness.cpu.icount, 2 * COUNTDOWN_LOOP_INSNS);
     }
 
