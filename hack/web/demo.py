@@ -60,7 +60,7 @@ MAKE_DISK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "uefi
 # UEFI_APP_MEMORY_MIB, the rest is the outer firmware's and the app's heap.
 # `accel=emu`: the outer CPU offers SVM, which `auto` would pick, and that path has no virtio
 # console. The app's JIT runs inside the page's: Alpine's shell in about 3 minutes under Node 22 or
-# 26 (3 to 4 GB at most), where the app's interpreter would take the better part of an hour.
+# 26 (2.6 GB at most), where the app's interpreter would take the better part of an hour.
 UEFI_APP_MEMORY_MIB = 1024
 UEFI_APP_GUEST_MIB = 256
 UEFI_APP_CONFIG = (f"kernel=\\vmlinuz initrd=\\initramfs mem={UEFI_APP_GUEST_MIB} accel=emu\n"
