@@ -44,7 +44,7 @@ use super::blocks::{
 };
 use super::emit_wasm::{self, Addrs, ChainTables, LINK_CELL_SIZE, link_cells_for};
 use super::helpers;
-use super::wasm_encode::{self, Code, ImportSlots, op};
+use super::wasm_encode::{self, Calls, Code, ImportSlots, op};
 use crate::cpu::Cpu;
 use crate::cpu::decode::Insn;
 use crate::cpu::exception::Exception;
@@ -65,6 +65,10 @@ unsafe extern "C" {
     /// dies running them cannot be probed for: the page has to know (JavaScriptCore on an iPad,
     /// docs/plans/28-apple.md, "WebKitEngine on devices").
     fn host_jit_chaining() -> i32;
+    /// Nonzero if the engine frees an instance that imports the function table once nothing else
+    /// holds it: block modules then import it, for direct linked exits
+    /// (`wasm_encode::module_of_functions`).
+    fn host_jit_table_imports_freed() -> i32;
     /// Hands a copy of the module to the host's compile worker and returns a ticket, or -1 when
     /// there is no compile worker or it has no room: the module is then compiled at once.
     fn host_jit_submit(ptr: *const u8, len: usize) -> i32;
@@ -204,7 +208,10 @@ fn probe_module(code: &[u8]) -> Vec<u8> {
         i32_locals: 0,
         i64_locals: 0,
     };
-    wasm_encode::module_of_functions(&[function], &[0; wasm_encode::import::COUNT])
+    wasm_encode::module_of_functions(
+        &[function],
+        &Calls::Imported([0; wasm_encode::import::COUNT]),
+    )
 }
 
 /// Whether the host compiles fixed-width SIMD (`v128`): a block function that does a 16-byte
@@ -229,33 +236,39 @@ fn probe_simd() -> bool {
 
 /// A function pointer on wasm32 is an index into the function table, which is how generated
 /// code names the helpers.
-fn addrs(
-    out: *mut u64,
-    chain: u32,
-    chain_link: u32,
-    dispatch: u32,
-    valid: &[AtomicU8],
-    simd: bool,
-) -> Addrs {
+fn addrs(shared: &SharedJit) -> Addrs {
     Addrs {
-        exec: helpers::helper_exec as *const () as usize as u32,
-        ld: helpers::helper_load_via_out as *const () as usize as u32,
-        st: helpers::helper_store_x64 as *const () as usize as u32,
-        ld_stack: helpers::helper_load_stack_via_out as *const () as usize as u32,
-        st_stack: helpers::helper_store_stack_x64 as *const () as usize as u32,
-        cond: helpers::helper_cond as *const () as usize as u32,
-        rotate_flags: helpers::helper_set_rotate_flags as *const () as usize as u32,
-        whole_vector: helpers::helper_whole_vector as *const () as usize as u32,
-        materialize_flags: helpers::helper_materialize_flags as *const () as usize as u32,
-        rdtsc: helpers::helper_rdtsc as *const () as usize as u32,
-        pause: helpers::helper_pause as *const () as usize as u32,
-        out: out as usize as u32,
-        chain,
-        chain_link,
-        dispatch,
-        valid: valid.as_ptr() as usize as u32,
-        simd,
+        calls: shared.calls,
+        out: shared.out.as_ptr() as usize as u32,
+        chain: shared.chain_slot,
+        chain_link: shared.chain_link_slot,
+        valid: shared.valid.as_ptr() as usize as u32,
+        simd: shared.simd,
     }
+}
+
+/// The table slots of the `wasm_encode::import` functions, in that order: the helpers, and the
+/// stubs `Jit::new` made (0 for those it did not).
+fn import_slots(chain: u32, chain_link: u32, dispatch: u32) -> ImportSlots {
+    use wasm_encode::import;
+    let slot = |function: *const ()| function as usize as u32;
+    let mut slots = [0; import::COUNT];
+    slots[import::EXEC as usize] = slot(helpers::helper_exec as *const ());
+    slots[import::LOAD as usize] = slot(helpers::helper_load_via_out as *const ());
+    slots[import::STORE as usize] = slot(helpers::helper_store_x64 as *const ());
+    slots[import::LOAD_STACK as usize] = slot(helpers::helper_load_stack_via_out as *const ());
+    slots[import::STORE_STACK as usize] = slot(helpers::helper_store_stack_x64 as *const ());
+    slots[import::COND as usize] = slot(helpers::helper_cond as *const ());
+    slots[import::ROTATE_FLAGS as usize] = slot(helpers::helper_set_rotate_flags as *const ());
+    slots[import::WHOLE_VECTOR as usize] = slot(helpers::helper_whole_vector as *const ());
+    slots[import::MATERIALIZE_FLAGS as usize] =
+        slot(helpers::helper_materialize_flags as *const ());
+    slots[import::RDTSC as usize] = slot(helpers::helper_rdtsc as *const ());
+    slots[import::PAUSE as usize] = slot(helpers::helper_pause as *const ());
+    slots[import::CHAIN as usize] = chain;
+    slots[import::CHAIN_LINK as usize] = chain_link;
+    slots[import::DISPATCH as usize] = dispatch;
+    slots
 }
 
 /// One slot of the direct-mapped jump cache. `#[repr(C)]` with a power-of-two size because the
@@ -407,10 +420,12 @@ struct SharedJit {
     chain_slot: u32,
     /// Table slot of the linking chain stub, or 0 when exits are not linked.
     chain_link_slot: u32,
-    /// Table slot of the dispatcher (`emit_wasm::compile_dispatch`), 0 when exits are not linked.
+    /// Table slot of the dispatcher (`emit_wasm::compile_dispatch`), 0 when exits are not linked
+    /// or block modules import the table.
     dispatch_slot: u32,
-    /// What every block module imports (`Addrs::imports`).
-    imports: ImportSlots,
+    /// How block code calls the helpers and stubs, through the table or as imports
+    /// (`host_jit_table_imports_freed`), which decides what a block module imports.
+    calls: Calls,
     /// The host compiles fixed-width SIMD (`probe_simd`).
     simd: bool,
     /// Counts `invalidate_page` calls: a translation decodes outside the lock, so it compares this
@@ -846,7 +861,7 @@ impl State {
                         let block = self.queued.remove(position);
                         let module = wasm_encode::module_of_functions(
                             &[block.compiled.function()],
-                            &shared.imports,
+                            &shared.calls,
                         );
                         Batch {
                             ticket: 0,
@@ -866,7 +881,7 @@ impl State {
             let count = self.queued.len().min(MAX_BATCH_BLOCKS);
             let blocks: Vec<PendingBlock> = self.queued.drain(..count).collect();
             let functions: Vec<_> = blocks.iter().map(|b| b.compiled.function()).collect();
-            let module = wasm_encode::module_of_functions(&functions, &shared.imports);
+            let module = wasm_encode::module_of_functions(&functions, &shared.calls);
             let batch = Batch {
                 ticket: 0,
                 module,
@@ -990,6 +1005,13 @@ impl Jit {
     /// to the run loop between blocks; the lockstep verifier needs one block per `step_block`, so
     /// it passes false.
     pub fn new(chaining: bool) -> Option<Jit> {
+        // SAFETY: returns a plain integer.
+        Jit::with_table_import(chaining, unsafe { host_jit_table_imports_freed() } != 0)
+    }
+
+    /// `new`, with block modules importing the function table (`import_table`) or not, whatever
+    /// the host says.
+    fn with_table_import(chaining: bool, import_table: bool) -> Option<Jit> {
         if !probe() {
             return None;
         }
@@ -1017,9 +1039,10 @@ impl Jit {
         } else {
             (0, 0)
         };
-        // Linked exits need both the linking stub and the dispatcher.
+        // Linked exits need the linking stub, and the dispatcher unless blocks import the table.
         let (chain_link_slot, dispatch_slot) = match chain_link_slot {
             0 => (0, 0),
+            link if import_table => (link, 0),
             link => match compile_module(&emit_wasm::compile_dispatch()) {
                 Some(dispatch) => (link, dispatch),
                 None => {
@@ -1028,27 +1051,22 @@ impl Jit {
                 }
             },
         };
-        let simd = probe_simd();
-        let out = Box::new(AtomicU64::new(0));
-        let imports = addrs(
-            out.as_ptr(),
-            chain_slot,
-            chain_link_slot,
-            dispatch_slot,
-            &valid,
-            simd,
-        )
-        .imports();
+        let slots = import_slots(chain_slot, chain_link_slot, dispatch_slot);
+        let calls = if import_table {
+            Calls::Table(slots)
+        } else {
+            Calls::Imported(slots)
+        };
         let shared = Arc::new(SharedJit {
             valid,
             jump_cache,
             chain_slot,
             chain_link_slot,
             dispatch_slot,
-            imports,
-            simd,
+            calls,
+            simd: probe_simd(),
             invalidations: AtomicU64::new(0),
-            out,
+            out: Box::new(AtomicU64::new(0)),
             block_calls: AtomicU64::new(0),
             block_insns: AtomicU64::new(0),
             cold_steps: AtomicU64::new(0),
@@ -1488,14 +1506,7 @@ impl Jit {
             Box::new([])
         };
         let compiled = emit_wasm::compile_block(
-            &addrs(
-                shared.out.as_ptr(),
-                shared.chain_slot,
-                shared.chain_link_slot,
-                shared.dispatch_slot,
-                &shared.valid,
-                shared.simd,
-            ),
+            &addrs(&shared),
             &insns,
             &insn_rips,
             end_rip,
@@ -1528,7 +1539,7 @@ impl Jit {
             });
             return Install::Queued;
         }
-        let module = wasm_encode::module_of_functions(&[compiled.function()], &shared.imports);
+        let module = wasm_encode::module_of_functions(&[compiled.function()], &shared.calls);
         let Some(slot) = compile_module(&module) else {
             return Install::Refused;
         };
@@ -1993,6 +2004,31 @@ mod tests {
         assert!(linked.halted);
         assert_eq!(linked.icount, reference.icount);
         assert_eq!(linked.icount, COUNTDOWN_LOOP_INSNS);
+    }
+
+    #[test]
+    fn linked_exits_run_the_same_with_and_without_the_table_imported() {
+        let _ = Harness::new(&[0xf4]);
+        let (_, reference) = step_block_calls_for(Jit::new(false).unwrap(), u64::MAX);
+        let mut runs = Vec::new();
+        for import_table in [false, true] {
+            let jit = Jit::with_table_import(true, import_table).unwrap();
+            assert_eq!(jit.shared.dispatch_slot == 0, import_table);
+            // The first run translates, the second fills the setup block's cell, the third goes
+            // through it, directly or by the dispatcher.
+            step_block_calls_for(jit.sibling(), u64::MAX);
+            step_block_calls_for(jit.sibling(), u64::MAX);
+            let (setup, body) = (
+                jit.block_index(CODE_BASE).unwrap(),
+                jit.block_index(LOOP_BODY).unwrap(),
+            );
+            assert_eq!(jit.link_cells(setup)[0].0, body, "the setup is linked");
+            let (calls, linked) = step_block_calls_for(jit.sibling(), u64::MAX);
+            assert!(linked.halted);
+            assert_eq!(linked.icount, reference.icount);
+            runs.push(calls);
+        }
+        assert_eq!(runs[0], runs[1], "both chain the same way");
     }
 
     #[test]
