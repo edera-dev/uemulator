@@ -1,8 +1,11 @@
 // The host half of the library's WebAssembly JIT (crates/uemulator/src/jit/wasm.rs). The library
 // generates modules of one or more block functions and hands the bytes to `host_jit_compile`,
-// which instantiates them against the emulator's own memory and function table and returns the
-// table slots the functions now occupy; Rust calls a block through its slot as a plain function
-// pointer.
+// which instantiates them against the emulator's own memory and returns the table slots the
+// functions now occupy; Rust calls a block through its slot as a plain function pointer. A block
+// module imports the functions it calls (the library's helpers, the chain stubs) from the module
+// "slot", each under its table slot number (`slotImports`), never the table itself: an older V8
+// (Node 22) never frees an instance that imports a table (jit/wasm_encode.rs,
+// `module_of_functions`). The chain stubs and the dispatcher do import it, as `env.table`.
 //
 // With a compile worker (jit_compiler.js, sharing a compile queue with us) the library first
 // hands a module to `host_jit_submit` and keeps interpreting the block until `host_jit_ready`
@@ -19,6 +22,19 @@ const TABLE_GROW_STEP = 4096;
 const COMPILE_OK = 0;
 const COMPILE_FAILED = -1;
 const NO_TICKET = -1;
+
+// What a block module's import of slot 0 gets. The library names slot 0 for a function it does
+// not generate calls to (no chaining, or the probe modules), so this is never called.
+function unboundImport() {
+  throw new WebAssembly.RuntimeError("uemulator: a JIT block called an import it does not have");
+}
+
+// The "slot" import module: import "N" is what table slot N holds. Read when a module is
+// instantiated, not cached: a slot given back (a dropped machine's stubs) holds another function
+// later.
+function slotImports(table) {
+  return new Proxy({}, { get: (_, name) => (name === "0" ? unboundImport : table.get(Number(name))) });
+}
 
 // The compile queue: a SharedArrayBuffer of `QUEUE_HEADER_WORDS` Int32 words, then a byte ring
 // of modules the worker reads in order. Each record is its length (an Int32) and its bytes,
@@ -78,6 +94,7 @@ export function createJitHost() {
   const freeSlots = [];
   let queue = null;
   let chaining = true;
+  let imports = null;
 
   function allocateSlot(table) {
     if (nextSlot === 0) nextSlot = table.length;
@@ -101,9 +118,8 @@ export function createJitHost() {
         // and a view on shared memory is not accepted everywhere.
         // `>>> 0`: a pointer past 2 GiB of module memory arrives as a negative i32.
         const bytes = new Uint8Array(memory.buffer, ptr >>> 0, len).slice();
-        const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
-          env: { memory, table },
-        });
+        imports ??= { env: { memory, table }, slot: slotImports(table) };
+        const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), imports);
         const slots = new Uint32Array(memory.buffer, slotsPtr >>> 0, count);
         for (let index = 0; index < count; index++) {
           const slot = allocateSlot(table);
@@ -116,8 +132,9 @@ export function createJitHost() {
         return COMPILE_FAILED;
       }
     },
-    // The library dropped a block: empty its slot so the engine can free the instance (once
-    // every block of its module is gone), and hand the slot out again.
+    // The library dropped a block (its page was written, or the cache made room): empty its slot
+    // so the engine can free the instance once every block of its module is gone, and hand the
+    // slot out again.
     host_jit_release(slot) {
       exports.__indirect_function_table.set(slot, null);
       freeSlots.push(slot);

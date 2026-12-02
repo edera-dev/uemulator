@@ -3,8 +3,11 @@
 //!
 //! - A block is one function `(cpu: i32) -> i64` in a module of its own (`wasm_encode`). It reads
 //!   and writes the `Cpu` and guest RAM directly, because both live in the emulator's linear
-//!   memory, and reaches the helpers with `call_indirect` through the emulator's function table:
-//!   a Rust function pointer on wasm32 is such a table index (`Addrs`).
+//!   memory, and calls the helpers as functions it imports, by their slots in the emulator's
+//!   function table: a Rust function pointer on wasm32 is such a table index (`Addrs`). It never
+//!   imports the table itself (`wasm_encode::module_of_functions` says why), so the one call
+//!   through a slot read at run time, a linked exit's, goes through the dispatcher
+//!   (`compile_dispatch`).
 //! - There is no host flags register, so nothing mirrors guest flags except the lazy record in
 //!   `Cpu` (`store_lazy`). To still make `cmp; jcc` cheap, the operands and result of the last
 //!   flag-writing instruction stay in the locals `LHS`, `RHS` and `RES`, and a condition is
@@ -34,8 +37,8 @@ use core::mem::{offset_of, size_of};
 use super::blocks::{SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::helpers::*;
 use super::wasm_encode::{
-    BLOCK_I64, BLOCK_TYPE, BLOCK_VOID, COND_TYPE, Code, EXEC_TYPE, Function, LINK_TYPE, LOAD_TYPE,
-    STORE_TYPE, module_of_type, op, simd,
+    BLOCK_I64, BLOCK_TYPE, BLOCK_VOID, Code, Function, ImportSlots, LINK_TYPE, import, op, simd,
+    table_module_of_type,
 };
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{Insn, NO_REG, VEX_OP_FLAG};
@@ -280,8 +283,9 @@ const ALTERNATE_WORDS_64: i64 = 0x0000_ffff_0000_ffff;
 const ALTERNATE_BYTES_32: i64 = 0x00ff_00ff;
 
 /// Helper and scratch addresses the generated code bakes in: table indices of the Rust helpers
-/// (a function pointer on wasm32 is its index in the function table) and the address of the
-/// 8-byte slot slow-path loads write their value to. Built once per `Jit` by `wasm::addrs`.
+/// (a function pointer on wasm32 is its index in the function table), which a block module
+/// imports (`imports`), and the address of the 8-byte slot slow-path loads write their value to.
+/// Built once per `Jit` by `wasm::addrs`.
 pub(crate) struct Addrs {
     pub exec: u32,
     pub ld: u32,
@@ -305,10 +309,35 @@ pub(crate) struct Addrs {
     /// Table slot of the chain stub that also fills a link cell (`compile_chain_stub`), or 0
     /// when exits are not linked.
     pub chain_link: u32,
+    /// Table slot of `compile_dispatch`'s function, which a linked exit tail-calls; set whenever
+    /// `chain_link` is.
+    pub dispatch: u32,
     /// Address of `SharedJit::valid`, the per-block validity bytes a linked exit checks.
     pub valid: u32,
     /// The host compiles fixed-width SIMD, which the vector lowerings other than moves need.
     pub simd: bool,
+}
+
+impl Addrs {
+    /// What a block module imports, in `wasm_encode::import` order.
+    pub fn imports(&self) -> ImportSlots {
+        let mut slots = [0; import::COUNT];
+        slots[import::EXEC as usize] = self.exec;
+        slots[import::LOAD as usize] = self.ld;
+        slots[import::STORE as usize] = self.st;
+        slots[import::LOAD_STACK as usize] = self.ld_stack;
+        slots[import::STORE_STACK as usize] = self.st_stack;
+        slots[import::COND as usize] = self.cond;
+        slots[import::ROTATE_FLAGS as usize] = self.rotate_flags;
+        slots[import::WHOLE_VECTOR as usize] = self.whole_vector;
+        slots[import::MATERIALIZE_FLAGS as usize] = self.materialize_flags;
+        slots[import::RDTSC as usize] = self.rdtsc;
+        slots[import::PAUSE as usize] = self.pause;
+        slots[import::CHAIN as usize] = self.chain;
+        slots[import::CHAIN_LINK as usize] = self.chain_link;
+        slots[import::DISPATCH as usize] = self.dispatch;
+        slots
+    }
 }
 
 /// A link cell: where a block's exit to a fixed address in its own page remembers the block it
@@ -653,13 +682,12 @@ impl<'a> Gen<'a> {
             .local_get(CPU)
             .i32_const(cell as i32)
             .mem(op::I32_LOAD, LINK_CELL_SLOT)
-            .return_call_indirect(BLOCK_TYPE);
+            .return_call(import::DISPATCH);
         self.end();
         self.c
             .local_get(CPU)
             .i32_const(cell as i32)
-            .i32_const(self.addrs.chain_link as i32)
-            .return_call_indirect(LINK_TYPE);
+            .return_call(import::CHAIN_LINK);
     }
 
     /// Goes round a block that jumps back to its own start again without leaving it: the exit
@@ -698,10 +726,7 @@ impl<'a> Gen<'a> {
         self.c.br(label);
         self.end();
         self.store_rip(self.entry_rip);
-        self.c
-            .local_get(CPU)
-            .i32_const(self.addrs.chain as i32)
-            .return_call_indirect(BLOCK_TYPE);
+        self.c.local_get(CPU).return_call(import::CHAIN);
     }
 
     /// Ends the block at the guest address in local `target`.
@@ -737,10 +762,7 @@ impl<'a> Gen<'a> {
             // The next block's own accounting must not subtract this block's prepayment.
             self.store_cpu_u64(PREPAID_ICOUNT, 0);
         }
-        self.c
-            .local_get(CPU)
-            .i32_const(self.addrs.chain as i32)
-            .return_call_indirect(BLOCK_TYPE);
+        self.c.local_get(CPU).return_call(import::CHAIN);
     }
 
     /// With the helper status in `STATUS` non-zero, leaves the block reporting `insn_index`
@@ -780,9 +802,7 @@ impl<'a> Gen<'a> {
         self.prepay(insn_index);
         self.c.local_get(CPU).i32_const(insn);
         self.rip_to(rip);
-        self.c
-            .i32_const(self.addrs.exec as i32)
-            .call_indirect(EXEC_TYPE);
+        self.c.call(import::EXEC);
         self.check_status(insn_index as u32, true);
         if terminal {
             self.exit_ok(insn_index as u32 + 1);
@@ -825,9 +845,7 @@ impl<'a> Gen<'a> {
         }
         self.c.local_get(CPU).i32_const(insn);
         self.rip_to(rip);
-        self.c
-            .i32_const(self.addrs.exec as i32)
-            .call_indirect(EXEC_TYPE);
+        self.c.call(import::EXEC);
         self.check_status(insn_index as u32, true);
         if owed > 0 {
             self.add_to_icount(-(owed as i64));
@@ -1680,14 +1698,11 @@ impl<'a> Gen<'a> {
             .local_get(ADDR)
             .i64_const(size as i64)
             .i32_const(self.addrs.out as i32)
-            .i32_const(
-                (if stack {
-                    self.addrs.ld_stack
-                } else {
-                    self.addrs.ld
-                }) as i32,
-            )
-            .call_indirect(LOAD_TYPE);
+            .call(if stack {
+                import::LOAD_STACK
+            } else {
+                import::LOAD
+            });
         self.check_status(insn_index, false);
         self.c.i32_const(self.addrs.out as i32).mem(op::I64_LOAD, 0);
         if signed && let Some(extend) = sign_extend_opcode(size) {
@@ -1712,14 +1727,11 @@ impl<'a> Gen<'a> {
             .local_get(ADDR)
             .i64_const(size as i64)
             .local_get(value)
-            .i32_const(
-                (if stack {
-                    self.addrs.st_stack
-                } else {
-                    self.addrs.st
-                }) as i32,
-            )
-            .call_indirect(STORE_TYPE);
+            .call(if stack {
+                import::STORE_STACK
+            } else {
+                import::STORE
+            });
         self.check_status(insn_index, false);
         self.end();
     }
@@ -2019,8 +2031,7 @@ impl<'a> Gen<'a> {
             self.c
                 .local_get(CPU)
                 .i64_const(cc as i64)
-                .i32_const(self.addrs.cond as i32)
-                .call_indirect(COND_TYPE)
+                .call(import::COND)
                 .op(op::I32_WRAP_I64);
             return;
         };
@@ -2759,8 +2770,7 @@ impl<'a> Gen<'a> {
         self.c
             .local_get(CPU)
             .i64_const(0)
-            .i32_const(self.addrs.materialize_flags as i32)
-            .call_indirect(COND_TYPE)
+            .call(import::MATERIALIZE_FLAGS)
             .op(op::DROP);
         self.end();
     }
@@ -3292,8 +3302,7 @@ impl<'a> Gen<'a> {
         self.c
             .local_get(CPU)
             .i64_const(0)
-            .i32_const(self.addrs.pause as i32)
-            .call_indirect(COND_TYPE)
+            .call(import::PAUSE)
             .op(op::DROP);
         self.end();
         self.end();
@@ -3320,8 +3329,7 @@ impl<'a> Gen<'a> {
         self.c
             .local_get(CPU)
             .i64_const(0)
-            .i32_const(self.addrs.rdtsc as i32)
-            .call_indirect(COND_TYPE)
+            .call(import::RDTSC)
             .local_tee(SCRATCH)
             .i64_const(LOW_DWORD)
             .op(op::I64_AND)
@@ -4074,8 +4082,7 @@ impl<'a> Gen<'a> {
             self.c
                 .local_get(CPU)
                 .local_get(SCRATCH)
-                .i32_const(self.addrs.rotate_flags as i32)
-                .call_indirect(COND_TYPE)
+                .call(import::ROTATE_FLAGS)
                 .op(op::DROP);
             if count.is_none() {
                 self.end();
@@ -4221,9 +4228,7 @@ impl<'a> Gen<'a> {
         let insn = &self.insns[index as usize] as *const Insn as usize as i32;
         self.c.local_get(CPU).i32_const(insn);
         self.rip_to(rip);
-        self.c
-            .i32_const(self.addrs.exec as i32)
-            .call_indirect(EXEC_TYPE);
+        self.c.call(import::EXEC);
         self.check_status(index, true);
         self.exit_ok(index + 1);
     }
@@ -5060,10 +5065,7 @@ impl<'a> Gen<'a> {
                 self.c.mem(op::I64_LOAD, half);
             }
         }
-        self.c
-            .i32_const(self.addrs.whole_vector as i32)
-            .call_indirect(STORE_TYPE)
-            .op(op::DROP);
+        self.c.call(import::WHOLE_VECTOR).op(op::DROP);
         if conditions > 0 {
             // Not `helper`: that pays for the instructions before this one at translation time,
             // which a path that is only sometimes taken cannot do (the native generators' slow
@@ -5073,9 +5075,7 @@ impl<'a> Gen<'a> {
                 .local_get(CPU)
                 .i32_const(&self.insns[k as usize] as *const Insn as usize as i32);
             self.rip_to(rip);
-            self.c
-                .i32_const(self.addrs.exec as i32)
-                .call_indirect(EXEC_TYPE);
+            self.c.call(import::EXEC);
             self.check_status(k, true);
             self.end();
         }
@@ -5484,5 +5484,19 @@ pub(crate) fn compile_chain_stub(tables: &ChainTables, link: bool) -> Vec<u8> {
     c.i64_const(1 << EXIT_COUNT_SHIFT)
         .op(op::RETURN)
         .op(op::END);
-    module_of_type(if link { LINK_TYPE } else { BLOCK_TYPE }, &c.bytes, 3, 2)
+    table_module_of_type(if link { LINK_TYPE } else { BLOCK_TYPE }, &c.bytes, 3, 2)
+}
+
+/// The dispatcher: a `LINK_TYPE` function `(cpu, slot)` that tail-calls the block in table slot
+/// `slot`. A linked exit calls it with the slot from its link cell (`Gen::linked_exit`), because
+/// block modules do not import the table (`wasm_encode::module_of_functions`); it costs that
+/// exit one more tail call.
+pub(crate) fn compile_dispatch() -> Vec<u8> {
+    const SLOT: u32 = 1;
+    let mut c = Code::default();
+    c.local_get(CPU)
+        .local_get(SLOT)
+        .return_call_indirect(BLOCK_TYPE)
+        .op(op::END);
+    table_module_of_type(LINK_TYPE, &c.bytes, 0, 0)
 }

@@ -31,8 +31,9 @@ pub(crate) mod op {
     pub const BR: u8 = 0x0c;
     pub const BR_IF: u8 = 0x0d;
     pub const RETURN: u8 = 0x0f;
-    pub const CALL_INDIRECT: u8 = 0x11;
-    /// Tail call (WebAssembly 3.0, shipped in Chrome 112, Firefox 121 and Safari 18.2).
+    pub const CALL: u8 = 0x10;
+    /// Tail calls (WebAssembly 3.0, shipped in Chrome 112, Firefox 121 and Safari 18.2).
+    pub const RETURN_CALL: u8 = 0x12;
     pub const RETURN_CALL_INDIRECT: u8 = 0x13;
     pub const DROP: u8 = 0x1a;
     pub const SELECT: u8 = 0x1b;
@@ -290,10 +291,17 @@ impl Code {
         self
     }
 
-    pub fn call_indirect(&mut self, type_index: u32) -> &mut Self {
-        self.bytes.push(op::CALL_INDIRECT);
-        leb_u32(&mut self.bytes, type_index);
-        leb_u32(&mut self.bytes, 0);
+    /// Calls function `index`; in a block module that is one of the `import` functions.
+    pub fn call(&mut self, index: u32) -> &mut Self {
+        self.bytes.push(op::CALL);
+        leb_u32(&mut self.bytes, index);
+        self
+    }
+
+    /// `call`, replacing this frame (see `return_call_indirect`).
+    pub fn return_call(&mut self, index: u32) -> &mut Self {
+        self.bytes.push(op::RETURN_CALL);
+        leb_u32(&mut self.bytes, index);
         self
     }
 
@@ -321,9 +329,10 @@ impl Code {
     }
 }
 
-/// The function types every block module declares, in this order; `emit_wasm.rs` names them by
-/// index. A helper's type must match the Rust `extern "C"` signature exactly (a pointer is i32,
-/// a `u64` is i64) or `call_indirect` traps, which would take the whole emulator down.
+/// The function types every module declares, in this order; `emit_wasm.rs` names them by index.
+/// A helper's type must match the Rust `extern "C"` signature exactly (a pointer is i32, a `u64`
+/// is i64) or the module fails to instantiate (an import) or traps (`call_indirect`), which
+/// would take the whole emulator down.
 pub(crate) const BLOCK_TYPE: u32 = 0;
 pub(crate) const EXEC_TYPE: u32 = 1;
 pub(crate) const COND_TYPE: u32 = 2;
@@ -332,6 +341,44 @@ pub(crate) const STORE_TYPE: u32 = 4;
 /// The linking chain stub: `(cpu: i32, link_cell: i32) -> i64` (`emit_wasm::compile_chain_stub`).
 /// A tail call only needs the callee's result to match the caller's, so a block can tail-call it.
 pub(crate) const LINK_TYPE: u32 = 5;
+
+/// The functions every block module imports, in this order, which makes each one's position its
+/// function index: block code calls them with `call` and `return_call`, never through the table
+/// (`module_of_functions` says why). Each is imported under its table slot in decimal from
+/// module `slot`, and `www/jit_host.js` hands over what that slot holds (a function that throws
+/// for slot 0, which a block never calls: an `Addrs` field of 0 means the code is not generated).
+pub(crate) mod import {
+    pub const EXEC: u32 = 0;
+    pub const LOAD: u32 = 1;
+    pub const STORE: u32 = 2;
+    pub const LOAD_STACK: u32 = 3;
+    pub const STORE_STACK: u32 = 4;
+    pub const COND: u32 = 5;
+    pub const ROTATE_FLAGS: u32 = 6;
+    pub const WHOLE_VECTOR: u32 = 7;
+    pub const MATERIALIZE_FLAGS: u32 = 8;
+    pub const RDTSC: u32 = 9;
+    pub const PAUSE: u32 = 10;
+    pub const CHAIN: u32 = 11;
+    pub const CHAIN_LINK: u32 = 12;
+    /// `emit_wasm::compile_dispatch`: tail-calls the block in a table slot, for link cells.
+    pub const DISPATCH: u32 = 13;
+    pub const COUNT: usize = 14;
+}
+
+/// The type of each `import`, by index.
+const IMPORT_TYPES: [u32; import::COUNT] = [
+    EXEC_TYPE, LOAD_TYPE, STORE_TYPE, LOAD_TYPE, STORE_TYPE, COND_TYPE, COND_TYPE, STORE_TYPE,
+    COND_TYPE, COND_TYPE, COND_TYPE, BLOCK_TYPE, LINK_TYPE, LINK_TYPE,
+];
+
+/// The table slot of each `import`, by index: what a block module imports.
+pub(crate) type ImportSlots = [u32; import::COUNT];
+
+/// The module the `import` functions come from. `www/jit_host.js` and `www/jit_compiler.js`
+/// answer for it.
+const IMPORT_MODULE: &str = "slot";
+
 const FUNCTION_TYPES: [(&[u8], &[u8]); 6] = [
     (&[I32], &[I64]),
     (&[I32, I32, I64], &[I64]),
@@ -375,33 +422,62 @@ pub(crate) struct Function<'a> {
     pub i64_locals: u32,
 }
 
-/// A module that exports `block`'s function as "0": a `(cpu: i32) -> i64` function whose body is
-/// `code`. See `module_of_functions`.
-pub(crate) fn block_module(code: &[u8], i32_locals: u32, i64_locals: u32) -> Vec<u8> {
-    module_of_type(BLOCK_TYPE, code, i32_locals, i64_locals)
+/// A module of `functions`, each exported under its index in decimal ("0", "1", ...), which is
+/// how `www/jit_host.js` finds them. It imports `env.memory`, the emulator's linear memory, so
+/// the code reads the `Cpu` directly, and the `import` functions from the table slots in
+/// `imports`. The functions never call each other, so a block's body is the same bytes whichever
+/// module it ends up in.
+///
+/// Not the table: V8 12.4 (Node 22; 13.6 in Node 24 does not) keeps every instance that imports
+/// a table alive as long as the table, along with its own copy of the table's dispatch table,
+/// which it grows with the table. A guest that keeps generating code then took the page past
+/// 8 GB in a minute and a half. Only the chain stubs and the dispatcher, a handful of instances
+/// made once, import it (`table_module_of_type`).
+pub(crate) fn module_of_functions(functions: &[Function], imports: &ImportSlots) -> Vec<u8> {
+    let mut import_section = Vec::new();
+    leb_u32(&mut import_section, 1 + import::COUNT as u32);
+    name(&mut import_section, "env");
+    name(&mut import_section, "memory");
+    import_section.extend_from_slice(&[EXTERN_MEMORY, LIMITS_MIN_ONLY, 0]);
+    for (slot, type_index) in imports.iter().zip(IMPORT_TYPES) {
+        name(&mut import_section, IMPORT_MODULE);
+        name(&mut import_section, &slot.to_string());
+        import_section.push(EXTERN_FUNC);
+        leb_u32(&mut import_section, type_index);
+    }
+    module(functions, &import_section, import::COUNT as u32)
 }
 
-/// `block_module` for a function of another of the `FUNCTION_TYPES`.
-pub(crate) fn module_of_type(
+/// A module of one function of type `function_type` (one of the `FUNCTION_TYPES`), exported as
+/// "0", that imports `env.memory` and `env.table`: for the code that has to call a function in a
+/// table slot it reads at run time (the chain stubs, the dispatcher). No block may be built this
+/// way (see `module_of_functions`).
+pub(crate) fn table_module_of_type(
     function_type: u32,
     code: &[u8],
     i32_locals: u32,
     i64_locals: u32,
 ) -> Vec<u8> {
-    module_of_functions(&[Function {
+    let mut import_section = Vec::new();
+    leb_u32(&mut import_section, 2);
+    name(&mut import_section, "env");
+    name(&mut import_section, "memory");
+    import_section.extend_from_slice(&[EXTERN_MEMORY, LIMITS_MIN_ONLY, 0]);
+    name(&mut import_section, "env");
+    name(&mut import_section, "table");
+    import_section.extend_from_slice(&[EXTERN_TABLE, REF_FUNCREF, LIMITS_MIN_ONLY, 0]);
+    let function = Function {
         type_index: function_type,
         code,
         i32_locals,
         i64_locals,
-    }])
+    };
+    module(&[function], &import_section, 0)
 }
 
-/// A module of `functions`, each exported under its index in decimal ("0", "1", ...), which is
-/// how `www/jit_host.js` finds them. It imports `env.memory` and `env.table`, the emulator's
-/// linear memory and function table, so the code reads the `Cpu` directly and reaches the helpers
-/// through `call_indirect`. The functions never call each other by index, so a block's body is
-/// the same bytes whichever module it ends up in.
-pub(crate) fn module_of_functions(functions: &[Function]) -> Vec<u8> {
+/// The module around `functions`, given its import section; `imported_functions` is how many
+/// functions that imports, which come first in the function index space.
+fn module(functions: &[Function], import_section: &[u8], imported_functions: u32) -> Vec<u8> {
     let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
     let mut types = Vec::new();
@@ -414,16 +490,7 @@ pub(crate) fn module_of_functions(functions: &[Function]) -> Vec<u8> {
         types.extend_from_slice(results);
     }
     section(&mut module, SECTION_TYPE, &types);
-
-    let mut imports = Vec::new();
-    leb_u32(&mut imports, 2);
-    name(&mut imports, "env");
-    name(&mut imports, "memory");
-    imports.extend_from_slice(&[EXTERN_MEMORY, LIMITS_MIN_ONLY, 0]);
-    name(&mut imports, "env");
-    name(&mut imports, "table");
-    imports.extend_from_slice(&[EXTERN_TABLE, REF_FUNCREF, LIMITS_MIN_ONLY, 0]);
-    section(&mut module, SECTION_IMPORT, &imports);
+    section(&mut module, SECTION_IMPORT, import_section);
 
     let mut declarations = Vec::new();
     leb_u32(&mut declarations, functions.len() as u32);
@@ -437,7 +504,7 @@ pub(crate) fn module_of_functions(functions: &[Function]) -> Vec<u8> {
     for index in 0..functions.len() as u32 {
         name(&mut exports, &index.to_string());
         exports.push(EXTERN_FUNC);
-        leb_u32(&mut exports, index);
+        leb_u32(&mut exports, imported_functions + index);
     }
     section(&mut module, SECTION_EXPORT, &exports);
 
@@ -520,6 +587,17 @@ mod tests {
                 0x41, 0x7f, 0x42, 0xac, 0x02, 0x20, 0x02, 0x29, 0x00, 0xc8, 0x01
             ]
         );
+    }
+
+    /// A module of one `BLOCK_TYPE` function with these locals, importing slots 1, 2, 3...
+    fn block_module(code: &[u8], i32_locals: u32, i64_locals: u32) -> Vec<u8> {
+        let function = Function {
+            type_index: BLOCK_TYPE,
+            code,
+            i32_locals,
+            i64_locals,
+        };
+        module_of_functions(&[function], &core::array::from_fn(|i| i as u32 + 1))
     }
 
     #[test]
@@ -606,14 +684,15 @@ mod tests {
                 i64_locals: 0,
             })
             .collect();
-        let module = module_of_functions(&functions);
+        let module = module_of_functions(&functions, &[0; import::COUNT]);
         let sections = sections(&module);
         let section = |id| sections.iter().find(|(i, _)| *i == id).unwrap().1;
         assert_eq!(
             section(SECTION_FUNCTION),
             [3, BLOCK_TYPE as u8, LINK_TYPE as u8, BLOCK_TYPE as u8]
         );
-        // three exports: the name "0" for function 0, and so on
+        // three exports: the name "0" for the first function after the imported ones, and so on
+        let first = import::COUNT as u8;
         assert_eq!(
             section(SECTION_EXPORT),
             [
@@ -621,21 +700,108 @@ mod tests {
                 1,
                 b'0',
                 EXTERN_FUNC,
-                0,
+                first,
                 1,
                 b'1',
                 EXTERN_FUNC,
-                1,
+                first + 1,
                 1,
                 b'2',
                 EXTERN_FUNC,
-                2
+                first + 2
             ]
         );
         let code = section(SECTION_CODE);
         assert_eq!(code[0], 3);
         // function 2: 2 x i32, two nops
         assert!(code.ends_with(&[6, 1, 2, I32, op::NOP, op::NOP, op::END]));
+    }
+
+    /// The (module, name, kind, rest) of each import in an import section.
+    fn imports_of(section: &[u8]) -> Vec<(String, String, u8, u32)> {
+        let (count, mut at) = read_leb(section, 0);
+        let text = |at: &mut usize| {
+            let (length, start) = read_leb(section, *at);
+            *at = start + length as usize;
+            String::from_utf8(section[start..*at].to_vec()).unwrap()
+        };
+        (0..count)
+            .map(|_| {
+                let module = text(&mut at);
+                let name = text(&mut at);
+                let kind = section[at];
+                let detail = match kind {
+                    EXTERN_FUNC => {
+                        let (type_index, next) = read_leb(section, at + 1);
+                        at = next;
+                        type_index
+                    }
+                    EXTERN_MEMORY => {
+                        at += 3;
+                        0
+                    }
+                    _ => {
+                        at += 4;
+                        0
+                    }
+                };
+                (module, name, kind, detail)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_block_module_imports_the_memory_and_its_functions_by_slot_but_never_the_table() {
+        let module = block_module(&[op::END], 0, 0);
+        let sections = sections(&module);
+        let imports = imports_of(
+            sections
+                .iter()
+                .find(|(id, _)| *id == SECTION_IMPORT)
+                .unwrap()
+                .1,
+        );
+        assert_eq!(imports.len(), 1 + import::COUNT);
+        assert_eq!(
+            imports[0],
+            ("env".into(), "memory".into(), EXTERN_MEMORY, 0)
+        );
+        for (index, entry) in imports[1..].iter().enumerate() {
+            let slot = index as u32 + 1;
+            let expected = (
+                IMPORT_MODULE.into(),
+                slot.to_string(),
+                EXTERN_FUNC,
+                IMPORT_TYPES[index],
+            );
+            assert_eq!(*entry, expected);
+        }
+        assert_eq!(imports[1 + import::DISPATCH as usize].3, LINK_TYPE);
+    }
+
+    #[test]
+    fn a_table_module_imports_the_memory_and_the_table() {
+        let module = table_module_of_type(LINK_TYPE, &[op::END], 0, 0);
+        let sections = sections(&module);
+        let imports = imports_of(
+            sections
+                .iter()
+                .find(|(id, _)| *id == SECTION_IMPORT)
+                .unwrap()
+                .1,
+        );
+        let kinds: Vec<_> = imports
+            .iter()
+            .map(|(_, name, kind, _)| (name.as_str(), *kind))
+            .collect();
+        assert_eq!(kinds, [("memory", EXTERN_MEMORY), ("table", EXTERN_TABLE)]);
+        // exported as "0", function 0
+        let exports = sections
+            .iter()
+            .find(|(id, _)| *id == SECTION_EXPORT)
+            .unwrap()
+            .1;
+        assert_eq!(exports, [1, 1, b'0', EXTERN_FUNC, 0]);
     }
 
     #[test]

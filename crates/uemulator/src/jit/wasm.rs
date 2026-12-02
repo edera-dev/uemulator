@@ -44,7 +44,7 @@ use super::blocks::{
 };
 use super::emit_wasm::{self, Addrs, ChainTables, LINK_CELL_SIZE, link_cells_for};
 use super::helpers;
-use super::wasm_encode::{self, Code, op};
+use super::wasm_encode::{self, Code, ImportSlots, op};
 use crate::cpu::Cpu;
 use crate::cpu::decode::Insn;
 use crate::cpu::exception::Exception;
@@ -94,12 +94,24 @@ const HEAT_BITS: usize = 16;
 /// A boot's code outgrows 2^16 blocks: the KDE live ISO's early userspace flushed a cache of that
 /// size six times in 145 s and spent the time recompiling the same code.
 const MAX_BLOCKS: usize = 1 << 17;
-/// Making room must free at least 1/`RECLAIM_MIN_FRACTION` of the cache: every way of doing it
-/// scans every block, so it must free enough of them to pay for the next scan.
+/// Most bytes of generated function bodies the valid blocks may hold together; past it the cache
+/// makes room as when it has no index left. What a block costs the engine follows its code: V8
+/// keeps about 8 bytes of code and metadata per byte of a body while the cache fills, and up to
+/// 15 under constant churn. Blocks of ordinary guest code are small (about 1 KB: the KDE live
+/// ISO filled `MAX_BLOCKS` with about 10 KB of V8's memory a block), but the UEFI app's JIT, run
+/// inside the page's machine, generates code whose translations average 3 KB: with only the
+/// block limit the outer cache held 3 GB of the engine's memory before it was full, and with
+/// this about 1 GB. It binds first for blocks over 512 bytes on average. Half of it is about
+/// what the Alpine demo's boot compiles by `Run /init` (28 MB of modules), and made the UEFI app
+/// compile three times as many blocks.
+const MAX_CODE_BYTES: usize = 64 << 20;
+/// Making room must free at least 1/`RECLAIM_MIN_FRACTION` of the cache, of its indices and of its
+/// `MAX_CODE_BYTES`: every way of doing it scans every block, so it must free enough of them to
+/// pay for the next scan.
 const RECLAIM_MIN_FRACTION: usize = 8;
-/// Blocks among the last 1/`RECENT_FRACTION` of the cache's translations count as recently used
-/// when cold pages are evicted (`State::evict_cold_pages`): they were hot enough to compile just
-/// now, and most were never looked up through the jump cache (linked exits skip it).
+/// Blocks among the last 1/`RECENT_FRACTION` of the live blocks' translations count as recently
+/// used when cold pages are evicted (`State::evict_cold_pages`): they were hot enough to compile
+/// just now, and most were never looked up through the jump cache (linked exits skip it).
 const RECENT_FRACTION: u64 = 4;
 const _: () = assert!(MAX_BLOCKS as u64 <= 1 << SLOT_BLOCK_BITS);
 /// The block an empty link cell names (`emit_wasm::LINK_CELL_BLOCK`): one past the last real
@@ -170,7 +182,7 @@ pub(crate) fn probe() -> bool {
     }
     let mut code = Code::default();
     code.i64_const(PROBE_RESULT).op(op::END);
-    let works = compile_module(&wasm_encode::block_module(&code.bytes, 0, 0)).is_some_and(|slot| {
+    let works = compile_module(&probe_module(&code.bytes)).is_some_and(|slot| {
         let block: extern "C" fn(*mut Cpu) -> u64 = unsafe { core::mem::transmute(slot as usize) };
         let result = block(core::ptr::null_mut());
         release_slot(slot);
@@ -181,6 +193,18 @@ pub(crate) fn probe() -> bool {
         Ordering::Relaxed,
     );
     works
+}
+
+/// A block module of one `(cpu) -> i64` function with no locals whose body is `code`. Its
+/// imports name slot 0, which the host binds to a function that throws: the code must call none.
+fn probe_module(code: &[u8]) -> Vec<u8> {
+    let function = wasm_encode::Function {
+        type_index: wasm_encode::BLOCK_TYPE,
+        code,
+        i32_locals: 0,
+        i64_locals: 0,
+    };
+    wasm_encode::module_of_functions(&[function], &[0; wasm_encode::import::COUNT])
 }
 
 /// Whether the host compiles fixed-width SIMD (`v128`): a block function that does a 16-byte
@@ -197,7 +221,7 @@ fn probe_simd() -> bool {
         .simd(simd::I8X16_BITMASK)
         .op(op::I64_EXTEND_I32_U)
         .op(op::END);
-    compile_module(&wasm_encode::block_module(&code.bytes, 0, 0)).is_some_and(|slot| {
+    compile_module(&probe_module(&code.bytes)).is_some_and(|slot| {
         release_slot(slot);
         true
     })
@@ -205,7 +229,14 @@ fn probe_simd() -> bool {
 
 /// A function pointer on wasm32 is an index into the function table, which is how generated
 /// code names the helpers.
-fn addrs(out: *mut u64, chain: u32, chain_link: u32, valid: &[AtomicU8], simd: bool) -> Addrs {
+fn addrs(
+    out: *mut u64,
+    chain: u32,
+    chain_link: u32,
+    dispatch: u32,
+    valid: &[AtomicU8],
+    simd: bool,
+) -> Addrs {
     Addrs {
         exec: helpers::helper_exec as *const () as usize as u32,
         ld: helpers::helper_load_via_out as *const () as usize as u32,
@@ -221,6 +252,7 @@ fn addrs(out: *mut u64, chain: u32, chain_link: u32, valid: &[AtomicU8], simd: b
         out: out as usize as u32,
         chain,
         chain_link,
+        dispatch,
         valid: valid.as_ptr() as usize as u32,
         simd,
     }
@@ -287,15 +319,18 @@ struct Heat {
     count: u32,
 }
 
-/// One translated block. An invalidated one keeps its index and its table slot (cleared in
-/// `SharedJit::valid`) until the cache fills up; then `State::reclaim` releases its slot, frees
-/// what its code pointed into and hands the index to a new block (`slot` 0 marks it free).
+/// One translated block. An invalidated one gives its table slot back at once
+/// (`State::invalidate_blocks_of`) but keeps its index (cleared in `SharedJit::valid`) until the
+/// cache fills up; then `State::reclaim` frees what its code pointed into and hands the index to a
+/// new block. `slot` is 0 from the invalidation on.
 struct Block {
     key: BlockKey,
     /// `JitStats::translated` when the block was registered: its age, for eviction.
     born: u64,
-    /// The function table slot the block's function occupies.
+    /// The function table slot the block's function occupies, or 0 once it is invalid.
     slot: u32,
+    /// The size of its function body, counted in `State::code_bytes` while it is valid.
+    code_bytes: u32,
     /// Generated code calls `helper_exec` with the address of one of these, so they must outlive
     /// the code. Heap storage keeps the addresses stable when `blocks` reallocates.
     _insns: Box<[Insn]>,
@@ -372,6 +407,10 @@ struct SharedJit {
     chain_slot: u32,
     /// Table slot of the linking chain stub, or 0 when exits are not linked.
     chain_link_slot: u32,
+    /// Table slot of the dispatcher (`emit_wasm::compile_dispatch`), 0 when exits are not linked.
+    dispatch_slot: u32,
+    /// What every block module imports (`Addrs::imports`).
+    imports: ImportSlots,
     /// The host compiles fixed-width SIMD (`probe_simd`).
     simd: bool,
     /// Counts `invalidate_page` calls: a translation decodes outside the lock, so it compares this
@@ -393,6 +432,8 @@ struct SharedJit {
     #[cfg(test)]
     test_reclaim_minimum: core::sync::atomic::AtomicUsize,
     #[cfg(test)]
+    test_code_budget: core::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     fake_compiler: Mutex<Option<FakeCompiler>>,
     state: Mutex<State>,
 }
@@ -401,8 +442,13 @@ struct State {
     blocks: Vec<Block>,
     /// Indices of `blocks` that `reclaim` freed, for `register` to reuse.
     free: Vec<u32>,
+    /// Indices of invalidated blocks not freed yet: their slots are gone, but generated code that
+    /// is still running may point into their `Block::_insns` and `Block::_links`.
+    dead: Vec<u32>,
     /// Every live block by `BlockKey`.
     block_map: BTreeMap<BlockKey, u32>,
+    /// What the function bodies of the valid blocks add up to (`MAX_CODE_BYTES`).
+    code_bytes: usize,
     /// Physical page number -> blocks that decoded bytes from it.
     page_blocks: BTreeMap<u64, Vec<u32>>,
     heat: Box<[Heat]>,
@@ -490,6 +536,16 @@ impl SharedJit {
         MAX_BLOCKS
     }
 
+    fn code_budget(&self) -> usize {
+        #[cfg(test)]
+        return self
+            .test_code_budget
+            .load(Ordering::Relaxed)
+            .min(MAX_CODE_BYTES);
+        #[cfg(not(test))]
+        MAX_CODE_BYTES
+    }
+
     /// Dead blocks a full cache must have to be recycled instead of flushed.
     fn reclaim_minimum(&self) -> usize {
         #[cfg(test)]
@@ -540,6 +596,7 @@ impl State {
             }
         }
         self.free.clear();
+        self.dead.clear();
         for flag in shared.valid.iter() {
             flag.store(0, Ordering::Release);
         }
@@ -547,6 +604,7 @@ impl State {
         shared.jump_cache.clear();
         self.block_map.clear();
         self.page_blocks.clear();
+        self.code_bytes = 0;
         // The worker finishes the modules it has, and nothing will ask for them.
         let dropped =
             self.queued.len() + self.in_flight.iter().map(|b| b.blocks.len()).sum::<usize>();
@@ -557,14 +615,26 @@ impl State {
         self.stats.resets += 1;
     }
 
-    /// Whether `count` more blocks fit: in unused indices below `limit` or freed ones.
-    fn has_room(&self, count: usize, limit: usize) -> bool {
-        limit.saturating_sub(self.blocks.len()) + self.free.len() >= count
+    /// Whether `count` more blocks with `code_bytes` of code between them fit: in unused indices
+    /// below the block limit or freed ones, and in the code budget.
+    fn has_room(&self, shared: &SharedJit, count: usize, code_bytes: usize) -> bool {
+        self.free_indices(shared) >= count
+            && self.code_bytes.saturating_add(code_bytes) <= shared.code_budget()
     }
 
-    /// Frees every invalidated block for reuse: releases its table slot, drops what its code
-    /// points into and puts its index on `free`. Returns how many. No generated code may be
-    /// running.
+    fn free_indices(&self, shared: &SharedJit) -> usize {
+        shared.block_limit().saturating_sub(self.blocks.len()) + self.free.len()
+    }
+
+    /// Whether making room has freed enough (`RECLAIM_MIN_FRACTION`).
+    fn roomy(&self, shared: &SharedJit) -> bool {
+        let budget = shared.code_budget();
+        self.free_indices(shared) >= shared.reclaim_minimum()
+            && budget.saturating_sub(self.code_bytes) >= budget.div_ceil(RECLAIM_MIN_FRACTION)
+    }
+
+    /// Frees every invalidated block for reuse: drops what its code points into and puts its
+    /// index on `free`. Returns how many. No generated code may be running.
     ///
     /// What still names a dead index after this: the jump cache, which is cleared here (an entry
     /// would pass its validity check once the index is reused, and call the old, released slot);
@@ -573,17 +643,17 @@ impl State {
     /// page invalidates every block that decoded from it, so a cell naming a dead index belongs
     /// to a dead block itself, which is never entered again and is freed here too.
     fn reclaim(&mut self, shared: &SharedJit) -> usize {
-        let mut reclaimed = 0;
-        for (index, block) in self.blocks.iter_mut().enumerate() {
-            if block.slot == 0 || shared.valid[index].load(Ordering::Acquire) != 0 {
-                continue;
-            }
-            release_slot(block.slot);
-            block.slot = 0;
+        // An index dies once: its slot is 0 from then on, which `invalidate_blocks_of` skips, and
+        // it is only reused after this has moved it to `free`.
+        let reclaimed = self.dead.len();
+        for index in self.dead.drain(..) {
+            let block = &mut self.blocks[index as usize];
+            debug_assert!(
+                block.slot == 0 && shared.valid[index as usize].load(Ordering::Acquire) == 0
+            );
             block._insns = Box::new([]);
             block._links = Box::new([]);
-            self.free.push(index as u32);
-            reclaimed += 1;
+            self.free.push(index);
         }
         if reclaimed > 0 {
             shared.jump_cache.clear();
@@ -592,16 +662,19 @@ impl State {
         reclaimed
     }
 
-    /// Makes room in a full cache: recycles the dead blocks; when too few are dead for that to
-    /// last, evicts the pages not used lately and recycles their blocks; and when even that frees
-    /// too little (the cache is all hot), flushes everything.
+    /// Makes room in a full cache (out of indices or over the code budget): recycles the dead
+    /// blocks; when that leaves too little room to last (dead blocks free indices, not code
+    /// bytes, which a block gives back when it dies), evicts the pages not used lately and
+    /// recycles their blocks; and when even that frees too little (the cache is all hot),
+    /// flushes everything.
     fn make_room(&mut self, shared: &SharedJit) {
-        let minimum = shared.reclaim_minimum();
-        if self.reclaim(shared) >= minimum {
+        self.reclaim(shared);
+        if self.roomy(shared) {
             return;
         }
         self.evict_cold_pages(shared);
-        if self.reclaim(shared) < minimum {
+        self.reclaim(shared);
+        if !self.roomy(shared) {
             self.flush(shared);
         }
     }
@@ -610,7 +683,9 @@ impl State {
     /// it would (so the link-cell rule `reclaim` relies on still holds: a page goes as a whole).
     /// Used lately: a block of the page is in the jump cache (the stub and the run loop find
     /// their targets there, so it holds the most recent of them), or was compiled among the last
-    /// 1/`RECENT_FRACTION` of the translations. The code flags stay set; a later store to an
+    /// 1/`RECENT_FRACTION` of the live blocks' worth of translations (the cache's, when it is
+    /// full of indices; fewer when the code budget binds first, which would otherwise make every
+    /// block recent and every eviction a flush). The code flags stay set; a later store to an
     /// evicted page just finds nothing to invalidate.
     fn evict_cold_pages(&mut self, shared: &SharedJit) {
         let mut used = BTreeSet::new();
@@ -630,7 +705,7 @@ impl State {
         let recent = self
             .stats
             .translated
-            .saturating_sub(shared.block_limit() as u64 / RECENT_FRACTION);
+            .saturating_sub(self.block_map.len() as u64 / RECENT_FRACTION);
         for (index, block) in self.blocks.iter().enumerate() {
             if block.slot != 0
                 && block.born >= recent
@@ -651,9 +726,19 @@ impl State {
         self.stats.evicted_pages += 1;
     }
 
-    /// Marks every block that decoded bytes from physical page `page` invalid and forgets it.
-    /// `page_blocks` can still list an index whose block died through its other page and was
-    /// recycled since (a straddler is listed under both); such an entry is skipped.
+    /// Marks every block that decoded bytes from physical page `page` invalid, forgets it and
+    /// gives its table slot back. `page_blocks` can still list an index whose block died through
+    /// its other page (a straddler is listed under both), and maybe was recycled since; such an
+    /// entry is skipped.
+    ///
+    /// The slot goes back now, not when the cache fills up, because it is all that keeps the
+    /// engine's instance of the block's module alive: a guest that keeps rewriting code (a JIT of
+    /// its own) otherwise piles up dead instances and their compiled code, gigabytes of it before
+    /// the cache is full, and a table as long as the most blocks ever held. Nothing calls the
+    /// slot again: every path to a block's slot (the block map, the jump cache, link cells, the
+    /// chain stubs) goes through the block map or checks `SharedJit::valid` first, and the index,
+    /// which those checks name, is not reused before `reclaim`. The block that made the write may
+    /// still be running; an emptied table slot does not affect a call already made through it.
     fn invalidate_blocks_of(&mut self, shared: &SharedJit, page: u64) {
         let Some(indices) = self.page_blocks.remove(&page) else {
             return;
@@ -668,6 +753,11 @@ impl State {
             if self.block_map.get(&key) == Some(&index) {
                 self.block_map.remove(&key);
             }
+            let block = &mut self.blocks[index as usize];
+            release_slot(block.slot);
+            block.slot = 0;
+            self.code_bytes -= block.code_bytes as usize;
+            self.dead.push(index);
         }
     }
 
@@ -700,10 +790,13 @@ impl State {
         self.stats.inlined += compiled.inlined as u64;
         self.stats.flag_records_skipped += compiled.flag_records_skipped as u64;
         self.stats.total += insns.len() as u64;
+        let code_bytes = compiled.code.len();
+        self.code_bytes += code_bytes;
         let block = Block {
             key,
             born: self.stats.translated,
             slot,
+            code_bytes: code_bytes as u32,
             _insns: insns,
             _links: links,
         };
@@ -751,7 +844,10 @@ impl State {
                     .position(|block| block.serial == serial)
                     .map(|position| {
                         let block = self.queued.remove(position);
-                        let module = wasm_encode::module_of_functions(&[block.compiled.function()]);
+                        let module = wasm_encode::module_of_functions(
+                            &[block.compiled.function()],
+                            &shared.imports,
+                        );
                         Batch {
                             ticket: 0,
                             module,
@@ -770,7 +866,7 @@ impl State {
             let count = self.queued.len().min(MAX_BATCH_BLOCKS);
             let blocks: Vec<PendingBlock> = self.queued.drain(..count).collect();
             let functions: Vec<_> = blocks.iter().map(|b| b.compiled.function()).collect();
-            let module = wasm_encode::module_of_functions(&functions);
+            let module = wasm_encode::module_of_functions(&functions, &shared.imports);
             let batch = Batch {
                 ticket: 0,
                 module,
@@ -795,15 +891,27 @@ impl State {
     }
 
     /// Instantiates `batch`'s module and installs the blocks in it that are still pending.
-    /// Returns false, installing nothing, if they would not fit in the cache.
+    /// Returns false, installing nothing, if they would not fit in the cache. They are then no
+    /// longer pending, so they are translated again once they get hot: the caller makes room,
+    /// which need not flush (and so forget them) any more than the module comes back.
     fn install_batch(&mut self, shared: &SharedJit, batch: Batch) -> bool {
         let Batch { module, blocks, .. } = batch;
-        let live = blocks.iter().filter(|b| self.is_pending(b)).count();
+        let (live, live_bytes) = blocks
+            .iter()
+            .filter(|b| self.is_pending(b))
+            .fold((0, 0), |(count, bytes), b| {
+                (count + 1, bytes + b.compiled.code.len())
+            });
         if live == 0 {
             self.stats.abandoned += blocks.len() as u64;
             return true;
         }
-        if !self.has_room(live, shared.block_limit()) {
+        if !self.has_room(shared, live, live_bytes) {
+            for block in &blocks {
+                if self.is_pending(block) {
+                    self.pending.remove(&block.phys_addr);
+                }
+            }
             self.stats.abandoned += blocks.len() as u64;
             return false;
         }
@@ -860,10 +968,12 @@ impl Drop for SharedJit {
         #[allow(irrefutable_let_patterns)]
         if let Ok(mut state) = self.state.lock() {
             for block in state.blocks.drain(..) {
-                release_slot(block.slot);
+                if block.slot != 0 {
+                    release_slot(block.slot);
+                }
             }
         }
-        for slot in [self.chain_slot, self.chain_link_slot] {
+        for slot in [self.chain_slot, self.chain_link_slot, self.dispatch_slot] {
             if slot != 0 {
                 release_slot(slot);
             }
@@ -907,14 +1017,38 @@ impl Jit {
         } else {
             (0, 0)
         };
+        // Linked exits need both the linking stub and the dispatcher.
+        let (chain_link_slot, dispatch_slot) = match chain_link_slot {
+            0 => (0, 0),
+            link => match compile_module(&emit_wasm::compile_dispatch()) {
+                Some(dispatch) => (link, dispatch),
+                None => {
+                    release_slot(link);
+                    (0, 0)
+                }
+            },
+        };
+        let simd = probe_simd();
+        let out = Box::new(AtomicU64::new(0));
+        let imports = addrs(
+            out.as_ptr(),
+            chain_slot,
+            chain_link_slot,
+            dispatch_slot,
+            &valid,
+            simd,
+        )
+        .imports();
         let shared = Arc::new(SharedJit {
             valid,
             jump_cache,
             chain_slot,
             chain_link_slot,
-            simd: probe_simd(),
+            dispatch_slot,
+            imports,
+            simd,
             invalidations: AtomicU64::new(0),
-            out: Box::new(AtomicU64::new(0)),
+            out,
             block_calls: AtomicU64::new(0),
             block_insns: AtomicU64::new(0),
             cold_steps: AtomicU64::new(0),
@@ -928,11 +1062,15 @@ impl Jit {
             #[cfg(test)]
             test_reclaim_minimum: core::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            test_code_budget: core::sync::atomic::AtomicUsize::new(usize::MAX),
+            #[cfg(test)]
             fake_compiler: Mutex::new(None),
             state: Mutex::new(State {
                 blocks: Vec::new(),
                 free: Vec::new(),
+                dead: Vec::new(),
                 block_map: BTreeMap::new(),
+                code_bytes: 0,
                 page_blocks: BTreeMap::new(),
                 heat: vec![Heat::default(); 1 << HEAT_BITS].into_boxed_slice(),
                 pending: BTreeMap::new(),
@@ -973,6 +1111,16 @@ impl Jit {
     #[cfg(test)]
     pub fn set_block_limit(&self, limit: usize) {
         self.shared.test_block_limit.store(limit, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn set_code_budget_for_tests(&self, bytes: usize) {
+        self.shared.test_code_budget.store(bytes, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn code_bytes(&self) -> usize {
+        self.shared.lock().code_bytes
     }
 
     #[cfg(test)]
@@ -1318,7 +1466,9 @@ impl Jit {
             self.fill_jump_cache(rip, phys_addr, decoded.second_page, slot, index);
             return Install::Ready(slot);
         }
-        if !state.has_room(1, shared.block_limit()) {
+        // The block's own size is not known yet; a straddler's module then goes over the budget
+        // by its one block at most.
+        if !state.has_room(&shared, 1, 0) {
             return Install::Full;
         }
         let Decoded {
@@ -1342,6 +1492,7 @@ impl Jit {
                 shared.out.as_ptr(),
                 shared.chain_slot,
                 shared.chain_link_slot,
+                shared.dispatch_slot,
                 &shared.valid,
                 shared.simd,
             ),
@@ -1377,7 +1528,7 @@ impl Jit {
             });
             return Install::Queued;
         }
-        let module = wasm_encode::module_of_functions(&[compiled.function()]);
+        let module = wasm_encode::module_of_functions(&[compiled.function()], &shared.imports);
         let Some(slot) = compile_module(&module) else {
             return Install::Refused;
         };
@@ -1702,6 +1853,28 @@ mod tests {
     }
 
     #[test]
+    fn an_invalidated_block_gives_its_table_slot_back_at_once() {
+        let mut harness = Harness::new(&ADD_THEN_HLT);
+        assert!(harness.enable_jit());
+        let mut jit = harness.cpu.jit.take().unwrap();
+        let slot = jit
+            .translate(&mut harness.cpu, CODE_BASE, CODE_BASE)
+            .unwrap();
+        jit.invalidate_page(CODE_BASE >> PAGE_SHIFT, &harness.cpu.page_has_code);
+        assert_eq!(jit.slot_of(0), 0);
+        // The host hands the freed slot out again (jit_host.js keeps a free list), so a guest that
+        // keeps rewriting its code does not keep growing the table.
+        let again = jit
+            .translate(&mut harness.cpu, CODE_BASE, CODE_BASE)
+            .unwrap();
+        assert_eq!(again, slot);
+        // The dead block's index is not reused until the cache is full.
+        assert_eq!(jit.block_index(CODE_BASE), Some(1));
+        let stats = jit.stats();
+        assert_eq!((stats.recycled, stats.resets), (0, 0), "{stats:?}");
+    }
+
+    #[test]
     fn a_full_cache_is_flushed_and_translation_carries_on() {
         let mut harness = Harness::new(&COUNTDOWN_LOOP);
         assert!(harness.enable_jit());
@@ -1928,6 +2101,54 @@ mod tests {
             harness.cpu.jit.as_ref().unwrap().stats().translated,
             translated
         );
+    }
+
+    #[test]
+    fn only_valid_blocks_count_against_the_code_budget() {
+        let mut harness = Harness::new(&ADD_THEN_HLT);
+        assert!(harness.enable_jit());
+        let mut jit = harness.cpu.jit.take().unwrap();
+        jit.translate(&mut harness.cpu, CODE_BASE, CODE_BASE)
+            .unwrap();
+        assert!(jit.code_bytes() > 0);
+        jit.invalidate_page(CODE_BASE >> PAGE_SHIFT, &harness.cpu.page_has_code);
+        assert_eq!(jit.code_bytes(), 0);
+    }
+
+    #[test]
+    fn a_cache_over_its_code_budget_evicts_the_pages_not_used_lately() {
+        // As `a_full_cache_of_live_blocks_evicts_the_pages_not_used_lately`, with indices to
+        // spare and the code budget used up instead.
+        const COLD: u64 = CODE_BASE + 2 * PAGE_SIZE;
+        const NEW: u64 = CODE_BASE + 4 * PAGE_SIZE;
+        // mov eax, 7, many times, then hlt: evicting it frees more than the eighth of the budget
+        // making room must free. The new block is a lone hlt, so interpreting it once leaves no
+        // other block behind.
+        const MOV_EAX_7: [u8; 5] = [0xb8, 0x07, 0x00, 0x00, 0x00];
+        let mut cold: Vec<u8> = MOV_EAX_7.iter().copied().cycle().take(30 * 5).collect();
+        cold.push(0xf4);
+        let mut harness = Harness::new(&COUNTDOWN_LOOP);
+        harness.write(COLD, &cold);
+        harness.write(NEW, &[0xf4]);
+        assert!(harness.enable_jit());
+        run_from(&mut harness, COLD);
+        run_from(&mut harness, CODE_BASE);
+        let jit = harness.cpu.jit.as_ref().unwrap();
+        jit.clear_jump_cache_for_tests();
+        run_from(&mut harness, CODE_BASE);
+        let jit = harness.cpu.jit.as_ref().unwrap();
+        let loop_block = jit.block_index(CODE_BASE).unwrap();
+        jit.set_code_budget_for_tests(jit.code_bytes());
+        // The new block's module does not fit: the cache makes room, and the block runs in the
+        // interpreter this time and compiled the next.
+        run_from(&mut harness, NEW);
+        run_from(&mut harness, NEW);
+        let jit = harness.cpu.jit.as_ref().unwrap();
+        let stats = jit.stats();
+        assert_eq!((stats.resets, stats.evicted_pages), (0, 1), "{stats:?}");
+        assert_eq!(jit.block_index(COLD), None);
+        assert_eq!(jit.block_index(CODE_BASE), Some(loop_block));
+        assert!(jit.block_index(NEW).is_some(), "{stats:?}");
     }
 
     #[test]
@@ -2210,6 +2431,50 @@ mod tests {
         let stats = harness.cpu.jit.as_ref().unwrap().stats();
         assert_eq!(stats.translated, 4, "{stats:?}");
         assert_eq!(stats.modules, 2, "{stats:?}");
+    }
+
+    #[test]
+    fn a_module_that_comes_back_to_a_full_cache_is_compiled_again_later() {
+        // hlt, on pages of their own: one-instruction blocks, so interpreting one while it waits
+        // leaves no other block behind to share the one-block cache below
+        const DEAD: u64 = CODE_BASE + 2 * PAGE_SIZE;
+        const LATER: u64 = CODE_BASE + 4 * PAGE_SIZE;
+        let mut harness = harness_with_a_compile_worker(&[0xf4], None);
+        harness.write(DEAD, &[0xf4]);
+        harness.write(LATER, &[0xf4]);
+        let finish_and_run = |harness: &mut Harness, address| {
+            harness.cpu.jit.as_ref().unwrap().finish_compiles();
+            run_from(harness, address);
+        };
+        run_from(&mut harness, DEAD);
+        finish_and_run(&mut harness, DEAD);
+        assert!(
+            harness
+                .cpu
+                .jit
+                .as_ref()
+                .unwrap()
+                .block_index(DEAD)
+                .is_some()
+        );
+        run_from(&mut harness, LATER);
+        // While the next block's module is out, the cache shrinks to room for the one block it
+        // has, which dies: the module that comes back does not fit, and making room recycles
+        // the dead block, no flush.
+        let jit = harness.cpu.jit.as_ref().unwrap();
+        jit.set_block_limit(1);
+        jit.set_reclaim_minimum_for_tests(1);
+        let flags = harness.cpu.page_has_code.clone();
+        jit.invalidate_page(DEAD >> PAGE_SHIFT, &flags);
+        finish_and_run(&mut harness, LATER);
+        let stats = harness.cpu.jit.as_ref().unwrap().stats();
+        assert_eq!((stats.resets, stats.recycled), (0, 1), "{stats:?}");
+        // The block whose module was dropped is translated again, not left waiting for it.
+        for _ in 0..3 {
+            finish_and_run(&mut harness, LATER);
+        }
+        let jit = harness.cpu.jit.as_ref().unwrap();
+        assert!(jit.block_index(LATER).is_some(), "{:?}", jit.stats());
     }
 
     #[test]
