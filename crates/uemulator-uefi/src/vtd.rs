@@ -73,10 +73,11 @@ pub fn supported_levels(capability: u64) -> Option<u32> {
 /// SIRTP; the spec's 0x96FFFFFF) gives the persistent state to keep.
 pub const GCMD_TE: u32 = 1 << 31;
 pub const GCMD_SRTP: u32 = 1 << 30;
-/// Queued invalidation enable, and its status bit (the same bit of GSTS). Firmware with
-/// pre-boot DMA protection (EDK2's IntelVTdDxe) leaves it on; register-based invalidation is
-/// undefined while it is (VT-d 6.5), so `Vtd::take_over` turns it off first.
-pub const GCMD_QIE: u32 = 1 << 26;
+/// Queued invalidation enabled (GSTS). Firmware with pre-boot DMA protection (EDK2's
+/// IntelVTdDxe) leaves it on and keeps queuing its own invalidations through boot services, so
+/// the app can neither use the registers (undefined while it is on, VT-d 6.5) nor turn it off
+/// (the firmware's driver would then wait forever on a queue nothing reads, and hang the boot
+/// processor on its next DMA mapping): `Vtd::take_over` refuses such a unit.
 pub const GSTS_QIES: u32 = 1 << 26;
 const GSTS_PERSISTENT_MASK: u32 = 0x96ff_ffff;
 
@@ -114,9 +115,6 @@ mod hardware {
     const GSTS: usize = 0x1c;
     const RTADDR: usize = 0x20;
     const CCMD: usize = 0x28;
-    /// Invalidation queue head and tail (VT-d 10.4.22, 10.4.23), in bytes into the queue.
-    const IQH: usize = 0x80;
-    const IQT: usize = 0x88;
     /// ECAP.IRO (bits 17:8) places the IOTLB registers, in 16-byte units; the invalidate
     /// register is the second quadword there.
     const ECAP_IRO_SHIFT: u32 = 8;
@@ -246,18 +244,13 @@ mod hardware {
                 vtd.flush(context.0.as_ptr() as u64, TABLE_BYTES as u64);
             }
             vtd.flush(vtd.root.0.as_ptr() as u64, TABLE_BYTES as u64);
-            // Queued invalidation off if the firmware left it on: every invalidation here goes
-            // through the registers, which is undefined while it is on (VT-d 6.5; QEMU ignores
-            // them, real units may keep stale entries). It may only go off once the unit has
-            // fetched every descriptor (head == tail, 10.4.22).
             if vtd.read32(GSTS) & GSTS_QIES != 0 {
-                vtd.wait_for("the firmware's invalidation queue to drain", |unit| {
-                    unit.read64(IQH) == unit.read64(IQT)
-                })?;
-                vtd.write32(GCMD, global_command_off(vtd.read32(GSTS), GCMD_QIE));
-                vtd.wait_for("queued invalidation off", |unit| {
-                    unit.read32(GSTS) & GSTS_QIES == 0
-                })?;
+                return Err(
+                    "the firmware keeps this VT-d unit under queued invalidation (pre-boot DMA \
+                     protection): turn DMA protection off in the firmware setup to pass devices \
+                     through"
+                        .into(),
+                );
             }
             // Off first if the firmware left it on: the root table is only switched while
             // translation is off.
@@ -352,15 +345,6 @@ mod hardware {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn turning_queued_invalidation_off_keeps_translation_and_interrupt_remapping() {
-        const GSTS_IRES: u32 = 1 << 25;
-        // Translation, queued invalidation and interrupt remapping on, as firmware with DMA
-        // protection leaves them, plus a one-shot status bit (RTPS) that must not be echoed.
-        let status = GCMD_TE | GSTS_QIES | GSTS_IRES | GCMD_SRTP;
-        assert_eq!(global_command_off(status, GCMD_QIE), GCMD_TE | GSTS_IRES);
-    }
 
     #[test]
     fn a_root_entry_points_at_its_bus_context_table() {
