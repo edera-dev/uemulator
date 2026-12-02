@@ -1920,8 +1920,17 @@ impl EmulatedMachine {
                         .into(),
                 ));
             }
-            crate::dev::passthrough::check(&mut cfg.passthrough).map_err(Error::BadConfig)?;
+            crate::dev::passthrough::check(&mut cfg.passthrough, functions)
+                .map_err(Error::BadConfig)?;
         }
+        // The bus 0 slots mirrored passthrough paths take, which the virtio functions and the
+        // `_PRT` step around (`dev/pci_topology.rs`).
+        let passthrough_root_slots = if cfg.passthrough.is_empty() {
+            0
+        } else {
+            crate::dev::pci::PassthroughLayout::new(&mut cfg.passthrough, functions)
+                .map_or(0, |layout| layout.topology.root_slots)
+        };
         let mut cmdline = cfg.cmdline.clone().unwrap_or_else(|| {
             // The first console is the guest's primary one.
             let default = if cfg.hypervisor.is_some() {
@@ -2005,6 +2014,7 @@ impl EmulatedMachine {
         }
         let acpi = cfg.acpi.then_some(AcpiConfig {
             pci_functions: functions,
+            pci_taken_slots: passthrough_root_slots,
             iommu: cfg.iommu,
             cpus: cfg.cpus as u32,
             tpm: cfg.tpm,

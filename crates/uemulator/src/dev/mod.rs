@@ -14,6 +14,7 @@ pub(crate) mod iommu;
 pub(crate) mod kv;
 pub(crate) mod passthrough;
 pub(crate) mod pci;
+pub(crate) mod pci_topology;
 mod pic;
 mod pit;
 mod serial;

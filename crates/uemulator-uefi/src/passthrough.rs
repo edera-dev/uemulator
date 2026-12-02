@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use uefi::boot;
 use uefi::proto::unsafe_protocol;
-use uemulator::{GuestRamRegion, PassthroughBar, PassthroughDevice};
+use uemulator::{GuestRamRegion, PassthroughBar, PassthroughDevice, PassthroughLocation};
 
 use crate::acpi;
 #[cfg(target_arch = "x86_64")]
@@ -49,6 +49,8 @@ const BAR_TYPE_64_BIT: u32 = 0b100;
 const BAR_PREFETCHABLE: u32 = 1 << 3;
 const BAR_FLAG_BITS: u32 = 0xf;
 const COMMAND_INTX_DISABLE: u16 = 1 << 10;
+const COMMAND_MEMORY_SPACE: u16 = 1 << 1;
+const COMMAND_BUS_MASTER: u16 = 1 << 2;
 const STATUS_CAPABILITIES_LIST: u16 = 1 << 4;
 const CAP_ID_MSIX: u8 = 0x11;
 const MAX_CAPABILITIES: usize = 48;
@@ -429,6 +431,8 @@ impl ConfigSpace {
 
 pub struct HostDevice {
     location: PciLocation,
+    /// The bridges above it, for the guest to see the same tree.
+    host_location: PassthroughLocation,
     config: ConfigSpace,
     bars: [Option<HostBar>; BAR_COUNT],
     msix: Option<HostMsix>,
@@ -442,23 +446,40 @@ pub struct HostDevice {
 // plain memory any processor may touch.
 unsafe impl Send for HostDevice {}
 
-fn ecam_function(location: PciLocation) -> Result<ConfigSpace, String> {
+fn ecam_region(location: PciLocation) -> Result<acpi::Ecam, String> {
     let mcfg = acpi::find_table(acpi::MCFG_SIGNATURE)
         .ok_or("PCI passthrough needs the ACPI MCFG table")?;
-    let ecam = acpi::ecam_regions(mcfg)
+    acpi::ecam_regions(mcfg)
         .into_iter()
         .find(|ecam| {
             ecam.segment == location.segment
                 && (ecam.first_bus..=ecam.last_bus).contains(&location.bus)
         })
-        .ok_or_else(|| format!("no ECAM covers {location}"))?;
-    Ok(ConfigSpace(
-        (ecam.base
-            + (((location.bus - ecam.first_bus) as u64) << ECAM_BUS_SHIFT)
-            + ((location.device as u64) << ECAM_DEVICE_SHIFT)
-            + ((location.function as u64) << ECAM_FUNCTION_SHIFT)) as usize,
-    ))
+        .ok_or_else(|| format!("no ECAM covers {location}"))
 }
+
+/// The config space of `bus`:`device`.`function` in `ecam`'s segment, or `None` for a bus it
+/// does not cover.
+fn ecam_function(ecam: &acpi::Ecam, bus: u8, device: u8, function: u8) -> Option<ConfigSpace> {
+    (ecam.first_bus..=ecam.last_bus).contains(&bus).then(|| {
+        ConfigSpace(
+            (ecam.base
+                + (((bus - ecam.first_bus) as u64) << ECAM_BUS_SHIFT)
+                + ((device as u64) << ECAM_DEVICE_SHIFT)
+                + ((function as u64) << ECAM_FUNCTION_SHIFT)) as usize,
+        )
+    })
+}
+
+impl crate::pci_path::ConfigReader for acpi::Ecam {
+    fn read(&self, bus: u8, device: u8, function: u8, offset: u16, size: u8) -> u32 {
+        match ecam_function(self, bus, device, function) {
+            Some(config) => config.read(offset as usize, size),
+            None => u32::MAX >> (32 - 8 * size as u32),
+        }
+    }
+}
+
 /// Disconnects every firmware driver from the device at `location`, so nothing but the guest
 /// drives it from here on. A device the firmware has no handle for (no driver bound, or a
 /// firmware that enumerates lazily) needs nothing.
@@ -515,7 +536,9 @@ impl HostDevice {
     ) -> Result<HostDevice, String> {
         /// What an absent function's vendor ID reads as.
         const NO_DEVICE: u32 = 0xffff;
-        let config = ecam_function(location)?;
+        let ecam = ecam_region(location)?;
+        let config = ecam_function(&ecam, location.bus, location.device, location.function)
+            .ok_or_else(|| format!("no ECAM covers {location}"))?;
         if config.read(0, 2) == NO_DEVICE {
             return Err(format!("no PCI function at {location}"));
         }
@@ -525,7 +548,28 @@ impl HostDevice {
             ));
         }
         let route = route(location)?;
+        let host_location = crate::pci_path::host_location(
+            &ecam,
+            ecam.first_bus..=ecam.last_bus,
+            location.bus,
+            location.device,
+            location.function,
+        );
         disconnect_firmware(location)?;
+        // The firmware turns bus mastering off on the bridges above a device when its driver lets
+        // go (EDK2 does): the device's DMA would then stop at its switch, with no IOMMU fault and
+        // no error anywhere, only commands that never complete. The guest's emulated bridges do
+        // not reach these, so they stay on, decoding too, from here.
+        for bridge in &host_location.bridges {
+            if let Some(config) = ecam_function(&ecam, bridge.bus, bridge.device, bridge.function) {
+                let command = config.read(CFG_COMMAND, 2) as u16;
+                config.write(
+                    CFG_COMMAND,
+                    2,
+                    (command | COMMAND_MEMORY_SPACE | COMMAND_BUS_MASTER) as u32,
+                );
+            }
+        }
         // DMA and decoding off while the BARs are sized and the IOMMU set up.
         config.write(CFG_COMMAND, 2, COMMAND_INTX_DISABLE as u32);
         let bars = config.probe_bars(location)?;
@@ -552,6 +596,7 @@ impl HostDevice {
         };
         Ok(HostDevice {
             location,
+            host_location,
             config,
             bars,
             msix,
@@ -561,8 +606,24 @@ impl HostDevice {
         })
     }
 
-    pub fn location(&self) -> PciLocation {
+    pub fn pci_location(&self) -> PciLocation {
         self.location
+    }
+
+    /// The bridges above the device, root port first, as `bus:device.function` text.
+    pub fn bridges(&self) -> String {
+        let names: Vec<String> = self
+            .host_location
+            .bridges
+            .iter()
+            .map(|bridge| {
+                format!(
+                    "{:02x}:{:02x}.{}",
+                    bridge.bus, bridge.device, bridge.function
+                )
+            })
+            .collect();
+        names.join(" -> ")
     }
 
     fn bar_address(&self, index: u8, offset: u64, size: u8) -> Option<usize> {
@@ -697,5 +758,9 @@ impl PassthroughDevice for HostDevice {
         if let Err(error) = self.domain.lock().unit.block() {
             crate::console::print(&format!("uemulator: {}: {error}\n", self.location));
         }
+    }
+
+    fn location(&mut self) -> Option<PassthroughLocation> {
+        Some(self.host_location.clone())
     }
 }

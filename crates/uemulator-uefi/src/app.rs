@@ -144,9 +144,15 @@ fn run() -> Result<ExitReason, String> {
         let mut devices = Vec::new();
         for (index, location) in cfg.passthrough.iter().enumerate() {
             let device = crate::passthrough::HostDevice::open(*location, index, &mut domains)?;
+            let bridges = device.bridges();
+            let behind = if bridges.is_empty() {
+                String::new()
+            } else {
+                format!(" behind {bridges}")
+            };
             console::print(&format!(
-                "uemulator: passing {} through\n",
-                device.location()
+                "uemulator: passing {}{behind} through\n",
+                device.pci_location()
             ));
             devices.push(device);
         }

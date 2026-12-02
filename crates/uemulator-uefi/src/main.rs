@@ -44,6 +44,8 @@ mod mp;
 mod net;
 #[cfg(target_os = "uefi")]
 mod passthrough;
+#[cfg(any(target_os = "uefi", test))]
+mod pci_path;
 #[cfg(all(target_os = "uefi", target_arch = "aarch64"))]
 mod psci;
 #[cfg(target_os = "uefi")]

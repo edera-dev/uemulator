@@ -48,6 +48,50 @@ pub struct GuestRamRegion {
     pub bytes: u64,
 }
 
+/// What a bridge on the way to a passed-through device is on the host. The guest gets an
+/// emulated bridge of the same kind in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassthroughBridgeKind {
+    /// A PCI Express root port.
+    RootPort,
+    /// The upstream port of a PCI Express switch.
+    SwitchUpstreamPort,
+    /// A downstream port of a PCI Express switch.
+    SwitchDownstreamPort,
+    /// A conventional PCI-to-PCI bridge (no PCI Express capability).
+    PciBridge,
+}
+
+/// One bridge on the host's path from the root complex to a passed-through device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassthroughBridge {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub secondary_bus: u8,
+    pub subordinate_bus: u8,
+    pub kind: PassthroughBridgeKind,
+    /// The host bridge's PCI Express Link Capabilities and Link Status registers, which the
+    /// emulated bridge shows (speed, width and port number; ASPM and the rest read as absent).
+    /// Zero for a conventional bridge.
+    pub link_capabilities: u32,
+    pub link_status: u16,
+}
+
+/// Where a passed-through device is on the host: its own bus, device and function, and the
+/// bridges above it, root port first. The guest sees the device at the same address behind
+/// emulated copies of the bridges, with the same bus numbers. The top of the path goes on the
+/// guest's bus 0 at the host's device and function, even when the host's root bus has another
+/// number (hosts with several root complexes), unless the emulated chipset owns that slot
+/// (00:00, 00:14, 00:18), which moves it to a free one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassthroughLocation {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub bridges: Vec<PassthroughBridge>,
+}
+
 /// The host side of a passed-through PCI function. Every method may be called from any vCPU
 /// thread (under the machine's device lock), except `guest_ram` and `reset`, which come from the
 /// thread that builds and rebuilds the machine.
@@ -76,6 +120,13 @@ pub trait PassthroughDevice: Send {
     /// The machine reset or ended: stop the device's DMA and interrupts (bus mastering and MSI-X
     /// off) before its RAM goes away.
     fn reset(&mut self);
+    /// Where the device sits on the host, for the guest to see it there too. `None`, the
+    /// default, puts it on bus 0 in a slot after the virtio devices. A path that does not hold
+    /// together (bus numbers that do not chain), or that collides with another device's, gets
+    /// that default too.
+    fn location(&mut self) -> Option<PassthroughLocation> {
+        None
+    }
 }
 
 const CONFIG_SPACE_SIZE: usize = 256;
@@ -103,12 +154,15 @@ const COMMAND_INTX_DISABLE: u16 = 1 << 10;
 /// What a guest may set in the virtual command register.
 const COMMAND_WRITABLE: u16 = COMMAND_MEMORY_SPACE | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE;
 const STATUS_CAPABILITIES_LIST: u16 = 1 << 4;
-/// Header type 0 (an endpoint) with the multi-function bit clear: only that is passed through,
-/// since the other functions of a device would share its slot and its IOMMU stream.
+/// Header type 0: only endpoints are passed through. The multi-function bit is the guest's
+/// slot's, not the host's (`PassthroughFunction::multi_function`).
 const HEADER_TYPE_ENDPOINT: u8 = 0;
+const HEADER_MULTI_FUNCTION: u8 = 0x80;
+const HEADER_TYPE_SHIFT: u32 = 16;
 /// Cache line size, latency timer, header type and BIST.
 const CFG_CACHE_LINE_SIZE: usize = 0x0c;
-/// The cache line size and latency timer bytes of that dword; header type and BIST read zero.
+/// The cache line size and latency timer bytes of that dword; the header type is built here and
+/// BIST reads zero.
 const CACHE_LINE_AND_LATENCY_MASK: u32 = 0xffff;
 
 const BAR_MEMORY_64_BIT: u32 = 0b100;
@@ -250,7 +304,10 @@ struct VirtualBar {
 
 pub(crate) struct PassthroughFunction {
     device: Box<dyn PassthroughDevice>,
+    pub bus: u8,
     pub devfn: u8,
+    /// Other functions share the guest slot (`pci_topology`), which the header type says.
+    pub multi_function: bool,
     bars: [Option<VirtualBar>; BAR_COUNT],
     command: u16,
     interrupt_line: u8,
@@ -276,7 +333,7 @@ impl core::fmt::Display for Refusal {
             Refusal::NotAnEndpoint => {
                 write!(
                     f,
-                    "only single-function endpoints (header type 0) can be passed through"
+                    "only endpoints (header type 0) can be passed through, not bridges"
                 )
             }
             Refusal::BarSize(index) => write!(f, "BAR {index} is not a power of two in size"),
@@ -293,14 +350,14 @@ impl PassthroughFunction {
     /// `None` when the window is full, which leaves the BAR unassigned).
     pub fn new(
         mut device: Box<dyn PassthroughDevice>,
-        devfn: u8,
+        (bus, devfn): (u8, u8),
         place: &mut dyn FnMut(u64) -> Option<u64>,
     ) -> Result<PassthroughFunction, Refusal> {
         let mut header = [0u8; HEADER_BYTES];
         for at in (0..HEADER_BYTES).step_by(4) {
             header[at..at + 4].copy_from_slice(&device.config_read(at as u16, 4).to_le_bytes());
         }
-        if header[CFG_HEADER_TYPE] != HEADER_TYPE_ENDPOINT {
+        if header[CFG_HEADER_TYPE] & !HEADER_MULTI_FUNCTION != HEADER_TYPE_ENDPOINT {
             return Err(Refusal::NotAnEndpoint);
         }
         let mut bars = [None; BAR_COUNT];
@@ -348,7 +405,9 @@ impl PassthroughFunction {
             });
         Ok(PassthroughFunction {
             device,
+            bus,
             devfn,
+            multi_function: false,
             bars,
             command: 0,
             interrupt_line: 0,
@@ -450,7 +509,15 @@ impl PassthroughFunction {
             CFG_INTERRUPT_LINE => self.interrupt_line as u32,
             // The expansion ROM (0x30) and the reserved dwords read as absent.
             CFG_VENDOR_ID | CFG_REVISION | CFG_SUBSYSTEM_VENDOR_ID => dword(&self.header, reg),
-            CFG_CACHE_LINE_SIZE => dword(&self.header, reg) & CACHE_LINE_AND_LATENCY_MASK,
+            CFG_CACHE_LINE_SIZE => {
+                let header_type = if self.multi_function {
+                    HEADER_MULTI_FUNCTION
+                } else {
+                    HEADER_TYPE_ENDPOINT
+                };
+                dword(&self.header, reg) & CACHE_LINE_AND_LATENCY_MASK
+                    | (header_type as u32) << HEADER_TYPE_SHIFT
+            }
             _ => 0,
         }
     }
@@ -656,7 +723,7 @@ impl PassthroughFunction {
         for vector in 0..msix.entries.len() {
             if let Some((address, data)) = msix.deliverable(vector) {
                 messages.push(InterruptRequest {
-                    requester: self.devfn as u16,
+                    requester: (self.bus as u16) << 8 | self.devfn as u16,
                     address,
                     data,
                 });
@@ -681,35 +748,25 @@ impl PassthroughFunction {
     }
 }
 
-/// Whether `devices` can go on the bus: endpoints with power-of-two BARs that all fit in the
-/// passthrough window, together.
-pub(crate) fn check(devices: &mut [Box<dyn PassthroughDevice>]) -> Result<(), String> {
-    let mut placer = super::pci::BarPlacer::new();
-    for (number, device) in devices.iter_mut().enumerate() {
-        let mut full = false;
-        PassthroughFunction::check(&mut **device, &mut |size| {
-            let base = placer.place(size);
-            full |= base.is_none();
-            base
-        })
-        .map_err(|refusal| format!("passthrough device {number}: {refusal}"))?;
-        if full {
-            return Err(format!(
-                "passthrough device {number}: its BARs do not fit in the PCI window left after \
-                 the virtio devices"
-            ));
-        }
-    }
-    Ok(())
+/// Whether `devices` can go on the bus beside `virtio_functions` virtio devices: endpoints with
+/// power-of-two BARs that all fit in the passthrough window, together.
+pub(crate) fn check(
+    devices: &mut [Box<dyn PassthroughDevice>],
+    virtio_functions: usize,
+) -> Result<(), String> {
+    super::pci::PassthroughLayout::new(devices, virtio_functions).map(|_| ())
 }
 
 impl PassthroughFunction {
-    /// What `new` reads, without taking the device.
-    fn check(
+    /// What `new` reads, without taking the device: `place` is called for each BAR as `new`
+    /// would.
+    pub fn check(
         device: &mut dyn PassthroughDevice,
         place: &mut dyn FnMut(u64) -> Option<u64>,
     ) -> Result<(), Refusal> {
-        if device.config_read(CFG_HEADER_TYPE as u16, 1) as u8 != HEADER_TYPE_ENDPOINT {
+        if device.config_read(CFG_HEADER_TYPE as u16, 1) as u8 & !HEADER_MULTI_FUNCTION
+            != HEADER_TYPE_ENDPOINT
+        {
             return Err(Refusal::NotAnEndpoint);
         }
         let mut index = 0;
@@ -875,7 +932,7 @@ mod tests {
         let (device, seen) = FakeDevice::new();
         let mut placer = crate::dev::pci::BarPlacer::new();
         let function =
-            PassthroughFunction::new(Box::new(device), DEVFN, &mut |size| placer.place(size))
+            PassthroughFunction::new(Box::new(device), (0, DEVFN), &mut |size| placer.place(size))
                 .unwrap();
         (function, seen)
     }
@@ -1192,11 +1249,15 @@ mod tests {
     }
 
     #[test]
-    fn bridges_multi_function_devices_and_odd_bars_are_refused() {
+    fn bridges_and_odd_bars_are_refused_and_multi_function_devices_taken() {
+        let (mut device, _) = FakeDevice::new();
+        device.config[CFG_HEADER_TYPE] = 0x81;
+        let mut devices: Vec<Box<dyn PassthroughDevice>> = vec![Box::new(device)];
+        assert!(check(&mut devices, 0).unwrap_err().contains("endpoints"));
         let (mut device, _) = FakeDevice::new();
         device.config[CFG_HEADER_TYPE] = 0x80;
         let mut devices: Vec<Box<dyn PassthroughDevice>> = vec![Box::new(device)];
-        assert!(check(&mut devices).unwrap_err().contains("endpoints"));
+        assert!(check(&mut devices, 0).is_ok());
         let (mut device, _) = FakeDevice::new();
         device.bars[2] = Some(PassthroughBar {
             size: 0x3000,
@@ -1204,7 +1265,7 @@ mod tests {
             prefetchable: false,
         });
         let mut devices: Vec<Box<dyn PassthroughDevice>> = vec![Box::new(device)];
-        assert!(check(&mut devices).unwrap_err().contains("BAR 2"));
+        assert!(check(&mut devices, 0).unwrap_err().contains("BAR 2"));
     }
 
     #[test]
@@ -1216,9 +1277,9 @@ mod tests {
             prefetchable: true,
         });
         let mut devices: Vec<Box<dyn PassthroughDevice>> = vec![Box::new(device)];
-        assert!(check(&mut devices).unwrap_err().contains("do not fit"));
+        assert!(check(&mut devices, 0).unwrap_err().contains("do not fit"));
         let (device, _) = FakeDevice::new();
         let mut devices: Vec<Box<dyn PassthroughDevice>> = vec![Box::new(device)];
-        assert!(check(&mut devices).is_ok());
+        assert!(check(&mut devices, 0).is_ok());
     }
 }
