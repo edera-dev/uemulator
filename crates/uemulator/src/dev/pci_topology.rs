@@ -16,6 +16,7 @@
 use crate::prelude::*;
 
 use super::passthrough::{PassthroughBridgeKind, PassthroughLocation};
+use super::pci::BridgeWindows;
 
 /// Bus 0 slots the emulated chipset owns, never given to a mirrored path: the root complex and
 /// its IOMMU function (00:00), the FCH (00:14), the data fabric (00:18).
@@ -261,6 +262,12 @@ const CFG_BUS_NUMBERS: usize = 0x18;
 #[cfg(test)]
 const CFG_IO_BASE_AND_SECONDARY_STATUS: usize = 0x1c;
 const CFG_MEMORY_WINDOW: usize = 0x20;
+/// Prefetchable base and limit (low 16 bits each), then the upper 32 bits of each.
+const CFG_PREFETCHABLE_WINDOW: usize = 0x24;
+const CFG_PREFETCHABLE_BASE_UPPER: usize = 0x28;
+const CFG_PREFETCHABLE_LIMIT_UPPER: usize = 0x2c;
+/// The low nibble of the prefetchable base and limit: 1 says the window decodes 64 bits.
+const PREFETCHABLE_64_BIT: u32 = 0x1;
 const CFG_CAPABILITIES_POINTER: usize = 0x34;
 const CFG_INTERRUPT_AND_BRIDGE_CONTROL: usize = 0x3c;
 const CONFIG_SPACE_SIZE: usize = 256;
@@ -334,13 +341,8 @@ pub(crate) struct EmulatedBridge {
 }
 
 impl EmulatedBridge {
-    /// `window` is the memory range the BARs below the bridge were placed in, first and last
-    /// byte; `None` closes the window.
-    pub fn new(
-        placement: BridgePlacement,
-        window: Option<(u64, u64)>,
-        multi_function: bool,
-    ) -> Self {
+    /// `windows` are where the BARs below the bridge were placed; a `None` window is closed.
+    pub fn new(placement: BridgePlacement, windows: BridgeWindows, multi_function: bool) -> Self {
         let mut config = [0u8; CONFIG_SPACE_SIZE];
         let mut writable = [0u32; CONFIG_SPACE_SIZE / 4];
         let device = match placement.kind {
@@ -394,9 +396,10 @@ impl EmulatedBridge {
                 0,
             ]),
         );
-        // I/O and prefetchable windows read zero and ignore writes, which tells the guest the
-        // bridge has neither: all passthrough BARs are memory, below 4 GiB, in the one window.
-        let memory_window = match window {
+        // The I/O window reads zero and ignores writes, which tells the guest the bridge has
+        // none: passthrough offers no I/O BARs. 64-bit prefetchable BARs are above RAM, in the
+        // prefetchable window; every other BAR is below 4 GiB, in the memory window.
+        let memory_window = match windows.memory {
             Some((first, last)) => {
                 ((first >> WINDOW_GRANULE_SHIFT) as u32) << WINDOW_REGISTER_SHIFT
                     | ((last >> WINDOW_GRANULE_SHIFT) as u32) << (16 + WINDOW_REGISTER_SHIFT)
@@ -405,6 +408,32 @@ impl EmulatedBridge {
         };
         put(&mut config, CFG_MEMORY_WINDOW, memory_window);
         writable[CFG_MEMORY_WINDOW / 4] = WINDOW_REGISTER_MASK | WINDOW_REGISTER_MASK << 16;
+        let (prefetchable_first, prefetchable_last) = windows
+            .prefetchable
+            // Closed: base above limit.
+            .unwrap_or((WINDOW_ALIGNMENT, 0));
+        let granule = |address: u64| {
+            ((address >> WINDOW_GRANULE_SHIFT) as u32 & 0xfff) << WINDOW_REGISTER_SHIFT
+        };
+        put(
+            &mut config,
+            CFG_PREFETCHABLE_WINDOW,
+            (granule(prefetchable_first) | PREFETCHABLE_64_BIT)
+                | (granule(prefetchable_last) | PREFETCHABLE_64_BIT) << 16,
+        );
+        put(
+            &mut config,
+            CFG_PREFETCHABLE_BASE_UPPER,
+            (prefetchable_first >> 32) as u32,
+        );
+        put(
+            &mut config,
+            CFG_PREFETCHABLE_LIMIT_UPPER,
+            (prefetchable_last >> 32) as u32,
+        );
+        writable[CFG_PREFETCHABLE_WINDOW / 4] = WINDOW_REGISTER_MASK | WINDOW_REGISTER_MASK << 16;
+        writable[CFG_PREFETCHABLE_BASE_UPPER / 4] = u32::MAX;
+        writable[CFG_PREFETCHABLE_LIMIT_UPPER / 4] = u32::MAX;
         writable[CFG_INTERRUPT_AND_BRIDGE_CONTROL / 4] = LINE_AND_BRIDGE_CONTROL_WRITABLE;
         if let Some(port_type) = port_type {
             put(
@@ -472,6 +501,18 @@ impl EmulatedBridge {
         let limit = (((register >> 16) & WINDOW_REGISTER_MASK) as u64)
             << (WINDOW_GRANULE_SHIFT - 4)
             | (WINDOW_ALIGNMENT - 1);
+        (base <= limit).then_some((base, limit))
+    }
+
+    #[cfg(test)]
+    fn prefetchable_window(&self) -> Option<(u64, u64)> {
+        let register = dword_at(&self.config, CFG_PREFETCHABLE_WINDOW);
+        let base = ((register & WINDOW_REGISTER_MASK) as u64) << (WINDOW_GRANULE_SHIFT - 4)
+            | (dword_at(&self.config, CFG_PREFETCHABLE_BASE_UPPER) as u64) << 32;
+        let limit = (((register >> 16) & WINDOW_REGISTER_MASK) as u64)
+            << (WINDOW_GRANULE_SHIFT - 4)
+            | (WINDOW_ALIGNMENT - 1)
+            | (dword_at(&self.config, CFG_PREFETCHABLE_LIMIT_UPPER) as u64) << 32;
         (base <= limit).then_some((base, limit))
     }
 }
@@ -666,8 +707,14 @@ mod tests {
     #[test]
     fn a_root_port_reads_as_a_pcie_bridge_with_the_host_bus_numbers_and_its_window() {
         let topology = Topology::plan(&[at(1, 0, 0, vec![root_port(1, 1, 1, 1)])]);
-        let mut port =
-            EmulatedBridge::new(topology.bridges[0], Some((0xd000_0000, 0xd01f_ffff)), true);
+        let mut port = EmulatedBridge::new(
+            topology.bridges[0],
+            BridgeWindows {
+                memory: Some((0xd000_0000, 0xd01f_ffff)),
+                prefetchable: Some((1 << 40, (1 << 40) + (16 << 30) - 1)),
+            },
+            true,
+        );
         assert_eq!(port.config_read_dword(CFG_VENDOR_ID), 0x000c_1b36);
         assert_eq!(
             port.config_read_dword(CFG_REVISION_AND_CLASS) >> 8,
@@ -691,16 +738,22 @@ mod tests {
             0x0073_3c43 & LINK_CAPABILITIES_SHOWN,
             "no ASPM"
         );
-        // Bus numbers do not move; I/O and prefetchable windows stay absent; the memory window
-        // and the command register take writes.
+        assert_eq!(
+            port.prefetchable_window(),
+            Some((1 << 40, (1 << 40) + (16 << 30) - 1))
+        );
+        assert_eq!(
+            port.config_read_dword(CFG_PREFETCHABLE_WINDOW) & 0xf,
+            PREFETCHABLE_64_BIT
+        );
+        // Bus numbers do not move; the I/O window stays absent; the memory windows and the
+        // command register take writes.
         port.config_write(CFG_BUS_NUMBERS, 4, 0x00ff_0500);
         port.config_write(CFG_IO_BASE_AND_SECONDARY_STATUS, 2, 0xe0f0);
-        port.config_write(CFG_MEMORY_WINDOW + 4, 4, 0xfff0_fff0);
         port.config_write(CFG_MEMORY_WINDOW, 4, 0xd030_d020);
         port.config_write(CFG_COMMAND, 2, 0xffff);
         assert_eq!(port.config_read_dword(CFG_BUS_NUMBERS), 0x0001_0100);
         assert_eq!(port.config_read_dword(CFG_IO_BASE_AND_SECONDARY_STATUS), 0);
-        assert_eq!(port.config_read_dword(CFG_MEMORY_WINDOW + 4), 0);
         assert_eq!(port.window(), Some((0xd020_0000, 0xd03f_ffff)));
         assert_eq!(
             port.config_read_dword(CFG_COMMAND) & 0xffff,
@@ -719,8 +772,9 @@ mod tests {
             link_capabilities: 0,
             link_status: 0,
         };
-        let bridge = EmulatedBridge::new(placement, None, false);
+        let bridge = EmulatedBridge::new(placement, BridgeWindows::default(), false);
         assert_eq!(bridge.window(), None);
+        assert_eq!(bridge.prefetchable_window(), None);
         assert_eq!(bridge.config_read_dword(CFG_CAPABILITIES_POINTER), 0);
         assert_eq!(
             bridge.config_read_dword(CFG_COMMAND) >> 16 & STATUS_CAPABILITIES_LIST,

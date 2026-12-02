@@ -2,7 +2,7 @@ use super::data_fabric::{self, RootComplex};
 use super::fch;
 use super::guestmem::GuestMem;
 use super::iommu::{self, InterruptRequest, Iommu};
-use super::passthrough::{GuestRamRegion, PassthroughDevice, PassthroughFunction};
+use super::passthrough::{GuestRamRegion, PassthroughBar, PassthroughDevice, PassthroughFunction};
 use super::pci_topology::{self, EmulatedBridge, Topology, WINDOW_ALIGNMENT};
 use super::size_mask;
 use super::virtio::{
@@ -195,41 +195,87 @@ const PASSTHROUGH_WINDOW_END: u64 = MMIO_BASE + PCI_MMIO_WINDOW_BYTES;
 /// Passthrough BARs are placed on at least page boundaries, as a firmware would.
 const PASSTHROUGH_BAR_ALIGNMENT: u64 = 4096;
 
-/// Hands out naturally aligned addresses in the passthrough window, in order.
-pub(crate) struct BarPlacer {
+/// The window above guest RAM for 64-bit prefetchable passthrough BARs (a GPU's framebuffer
+/// is many GiB and fits nowhere below 4 GiB): from 1 TiB, where the most RAM a machine can have
+/// ends (`MAX_MEMORY_MIB`), for another TiB, well inside the 52 physical address bits CPUID
+/// reports. The DSDT's root bridge offers it to the guest as a prefetchable range on every
+/// machine; only passthrough puts anything there.
+pub(crate) const HIGH_MMIO_BASE: u64 = 1 << 40;
+pub(crate) const HIGH_MMIO_BYTES: u64 = 1 << 40;
+
+/// One window BARs are handed out from, in order, naturally aligned.
+struct WindowCursor {
     next: u64,
+    end: u64,
 }
 
-impl BarPlacer {
-    pub fn new() -> BarPlacer {
-        BarPlacer {
-            next: PASSTHROUGH_WINDOW_START,
-        }
-    }
-
-    /// The base for a BAR of `size` bytes, or `None` once the window cannot hold it.
-    pub fn place(&mut self, size: u64) -> Option<u64> {
+impl WindowCursor {
+    fn place(&mut self, size: u64) -> Option<u64> {
         let base = self
             .next
             .checked_next_multiple_of(size.max(PASSTHROUGH_BAR_ALIGNMENT))?;
         let end = base.checked_add(size)?;
-        if end > PASSTHROUGH_WINDOW_END {
+        if end > self.end {
             return None;
         }
         self.next = end;
         Some(base)
     }
 
-    /// Moves on to the next multiple of `alignment`; false once that is past the window.
     fn align(&mut self, alignment: u64) -> bool {
         match self.next.checked_next_multiple_of(alignment) {
-            Some(next) if next <= PASSTHROUGH_WINDOW_END => {
+            Some(next) if next <= self.end => {
                 self.next = next;
                 true
             }
             _ => false,
         }
     }
+}
+
+/// Hands out passthrough BAR addresses: 64-bit prefetchable BARs above RAM
+/// (`HIGH_MMIO_BASE`), the rest in the PCI hole above the virtio BARs.
+pub(crate) struct BarPlacer {
+    low: WindowCursor,
+    high: WindowCursor,
+}
+
+impl BarPlacer {
+    pub fn new() -> BarPlacer {
+        BarPlacer {
+            low: WindowCursor {
+                next: PASSTHROUGH_WINDOW_START,
+                end: PASSTHROUGH_WINDOW_END,
+            },
+            high: WindowCursor {
+                next: HIGH_MMIO_BASE,
+                end: HIGH_MMIO_BASE + HIGH_MMIO_BYTES,
+            },
+        }
+    }
+
+    /// The base for `bar`, or `None` once its window cannot hold it.
+    pub fn place(&mut self, bar: PassthroughBar) -> Option<u64> {
+        if bar.is_64bit && bar.prefetchable {
+            self.high.place(bar.size)
+        } else {
+            self.low.place(bar.size)
+        }
+    }
+
+    /// Both windows move on to the next multiple of `alignment`; false once either is past its
+    /// end.
+    fn align(&mut self, alignment: u64) -> bool {
+        self.low.align(alignment) && self.high.align(alignment)
+    }
+}
+
+/// What an emulated bridge forwards: the first and last byte of its memory window (below 4 GiB)
+/// and of its 64-bit prefetchable one, each `None` when nothing below it uses it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BridgeWindows {
+    pub memory: Option<(u64, u64)>,
+    pub prefetchable: Option<(u64, u64)>,
 }
 
 /// Where the passed-through devices, their BARs and the emulated bridges' windows go. Computed
@@ -241,8 +287,8 @@ pub(crate) struct PassthroughLayout {
     pub addresses: Vec<(u8, u8)>,
     /// Per device, the BAR bases in the order `PassthroughFunction::new` asks for them.
     pub bar_bases: Vec<Vec<u64>>,
-    /// Per `topology.bridges` entry: the first and last byte of its memory window.
-    pub windows: Vec<Option<(u64, u64)>>,
+    /// Per `topology.bridges` entry.
+    pub windows: Vec<BridgeWindows>,
 }
 
 impl PassthroughLayout {
@@ -271,7 +317,7 @@ impl PassthroughLayout {
             })
             .collect();
         let mut layout = PassthroughLayout {
-            windows: vec![None; topology.bridges.len()],
+            windows: vec![BridgeWindows::default(); topology.bridges.len()],
             bar_bases: vec![Vec::new(); devices.len()],
             topology,
             addresses,
@@ -293,8 +339,8 @@ impl PassthroughLayout {
             }
             let mut full = false;
             let mut bases = Vec::new();
-            PassthroughFunction::check(&mut **device, &mut |size| {
-                let base = placer.place(size);
+            PassthroughFunction::check(&mut **device, &mut |bar| {
+                let base = placer.place(bar);
                 full |= base.is_none();
                 bases.push(base.unwrap_or(0));
                 base
@@ -302,8 +348,9 @@ impl PassthroughLayout {
             .map_err(|refusal| format!("passthrough device {number}: {refusal}"))?;
             if full {
                 return Err(format!(
-                    "passthrough device {number}: its BARs do not fit in the PCI window left \
-                     after the virtio devices"
+                    "passthrough device {number}: its BARs do not fit in the PCI windows (below \
+                     4 GiB after the virtio devices, and 1 TiB above RAM for 64-bit prefetchable \
+                     ones)"
                 ));
             }
             self.bar_bases[number] = bases;
@@ -325,12 +372,16 @@ impl PassthroughLayout {
             if !placer.align(WINDOW_ALIGNMENT) {
                 return Err(too_full());
             }
-            let start = placer.next;
+            let (low_start, high_start) = (placer.low.next, placer.high.next);
             self.place_bus(bridge.secondary_bus, devices, placer)?;
             if !placer.align(WINDOW_ALIGNMENT) {
                 return Err(too_full());
             }
-            self.windows[index] = (placer.next > start).then(|| (start, placer.next - 1));
+            let used = |start: u64, end: u64| (end > start).then(|| (start, end - 1));
+            self.windows[index] = BridgeWindows {
+                memory: used(low_start, placer.low.next),
+                prefetchable: used(high_start, placer.high.next),
+            };
         }
         Ok(())
     }
@@ -642,9 +693,9 @@ impl PciHost {
             .bridges
             .iter()
             .zip(&layout.windows)
-            .map(|(&placement, &window)| {
+            .map(|(&placement, &windows)| {
                 let multi_function = topology.multi_function(placement.bus, placement.devfn);
-                EmulatedBridge::new(placement, window, multi_function)
+                EmulatedBridge::new(placement, windows, multi_function)
             })
             .collect();
         self.placeholders = topology.placeholders();
@@ -2420,6 +2471,7 @@ mod tests {
     /// An NVMe-like endpoint with one 64-bit BAR and nothing else, somewhere on the host.
     struct HostEndpoint {
         bar_size: u64,
+        prefetchable: bool,
         location: Option<crate::dev::passthrough::PassthroughLocation>,
     }
 
@@ -2436,7 +2488,7 @@ mod tests {
             (index == 0).then_some(crate::dev::passthrough::PassthroughBar {
                 size: self.bar_size,
                 is_64bit: true,
-                prefetchable: false,
+                prefetchable: self.prefetchable,
             })
         }
         fn bar_read(&mut self, _: u8, _: u64, _: u8) -> u64 {
@@ -2488,10 +2540,12 @@ mod tests {
         let devices: Vec<Box<dyn PassthroughDevice>> = vec![
             Box::new(HostEndpoint {
                 bar_size: BAR_SIZE_16K,
+                prefetchable: false,
                 location: behind_root_port(1, 1, 4),
             }),
             Box::new(HostEndpoint {
                 bar_size: BAR_SIZE_16K,
+                prefetchable: false,
                 location: None,
             }),
         ];
@@ -2526,5 +2580,43 @@ mod tests {
         assert!(!(first..=last).contains(&other), "outside the window");
         // Extended config space exists for the mirrored functions.
         assert_eq!(ecam_read32(&mut h, 4, 0, 0, 0x100), 0);
+    }
+
+    #[test]
+    fn a_gpu_sized_prefetchable_bar_goes_above_ram_inside_its_ports_prefetchable_window() {
+        const FRAMEBUFFER: u64 = 16 << 30;
+        let devices: Vec<Box<dyn PassthroughDevice>> = vec![Box::new(HostEndpoint {
+            bar_size: FRAMEBUFFER,
+            prefetchable: true,
+            location: behind_root_port(1, 1, 4),
+        })];
+        let mut h = host().with_passthrough(devices);
+        let bar = ecam_read32(&mut h, 4, 0, 0, 0x10) as u64 & !0xf
+            | (ecam_read32(&mut h, 4, 0, 0, 0x14) as u64) << 32;
+        assert_eq!(
+            bar, HIGH_MMIO_BASE,
+            "naturally aligned, above the most RAM there can be"
+        );
+        let low = ecam_read32(&mut h, 0, 1, 1, 0x24);
+        let first =
+            ((low & 0xfff0) as u64) << 16 | (ecam_read32(&mut h, 0, 1, 1, 0x28) as u64) << 32;
+        let last = (((low >> 16) & 0xfff0) as u64) << 16
+            | 0xf_ffff
+            | (ecam_read32(&mut h, 0, 1, 1, 0x2c) as u64) << 32;
+        assert_eq!((first, last), (bar, bar + FRAMEBUFFER - 1));
+        // The memory window below 4 GiB has nothing to hold: closed.
+        let memory = ecam_read32(&mut h, 0, 1, 1, 0x20);
+        assert!(memory & 0xfff0 > (memory >> 16) & 0xfff0);
+        const COMMAND_MEMORY_SPACE: u32 = 1 << 1;
+        h.ecam_write(
+            ECAM_BASE + (4 << 20) + CFG_COMMAND as u64,
+            2,
+            COMMAND_MEMORY_SPACE,
+        );
+        assert_eq!(
+            h.passthrough_mmio_read(bar + FRAMEBUFFER - 4, 4),
+            Some(0),
+            "decoded at the top of the BAR"
+        );
     }
 }

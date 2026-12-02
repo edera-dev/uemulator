@@ -351,7 +351,7 @@ impl PassthroughFunction {
     pub fn new(
         mut device: Box<dyn PassthroughDevice>,
         (bus, devfn): (u8, u8),
-        place: &mut dyn FnMut(u64) -> Option<u64>,
+        place: &mut dyn FnMut(PassthroughBar) -> Option<u64>,
     ) -> Result<PassthroughFunction, Refusal> {
         let mut header = [0u8; HEADER_BYTES];
         for at in (0..HEADER_BYTES).step_by(4) {
@@ -367,7 +367,7 @@ impl PassthroughFunction {
                 if !host.size.is_power_of_two() {
                     return Err(Refusal::BarSize(index as u8));
                 }
-                let base = place(host.size).unwrap_or(0);
+                let base = place(host).unwrap_or(0);
                 bars[index] = Some(VirtualBar { host, base });
                 if host.is_64bit {
                     index += 1;
@@ -762,7 +762,7 @@ impl PassthroughFunction {
     /// would.
     pub fn check(
         device: &mut dyn PassthroughDevice,
-        place: &mut dyn FnMut(u64) -> Option<u64>,
+        place: &mut dyn FnMut(PassthroughBar) -> Option<u64>,
     ) -> Result<(), Refusal> {
         if device.config_read(CFG_HEADER_TYPE as u16, 1) as u8 & !HEADER_MULTI_FUNCTION
             != HEADER_TYPE_ENDPOINT
@@ -775,7 +775,7 @@ impl PassthroughFunction {
                 if !bar.size.is_power_of_two() {
                     return Err(Refusal::BarSize(index as u8));
                 }
-                place(bar.size);
+                place(bar);
                 if bar.is_64bit {
                     index += 1;
                 }
@@ -932,7 +932,7 @@ mod tests {
         let (device, seen) = FakeDevice::new();
         let mut placer = crate::dev::pci::BarPlacer::new();
         let function =
-            PassthroughFunction::new(Box::new(device), (0, DEVFN), &mut |size| placer.place(size))
+            PassthroughFunction::new(Box::new(device), (0, DEVFN), &mut |bar| placer.place(bar))
                 .unwrap();
         (function, seen)
     }

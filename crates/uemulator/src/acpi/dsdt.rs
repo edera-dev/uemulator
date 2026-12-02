@@ -10,7 +10,8 @@ use super::aml::{self, resource};
 use crate::cpu::cppc;
 use crate::dev::acpi_pm::{PM_LAST_PORT, PM1_EVENT_BASE, SLEEP_TYPE_S5};
 use crate::dev::pci::{
-    ECAM_BASE, ECAM_BYTES, LAST_BUS, MMIO_BASE, PCI_MMIO_WINDOW_BYTES, virtio_slot,
+    ECAM_BASE, ECAM_BYTES, HIGH_MMIO_BASE, HIGH_MMIO_BYTES, LAST_BUS, MMIO_BASE,
+    PCI_MMIO_WINDOW_BYTES, virtio_slot,
 };
 use crate::dev::tpm::{TPM_CRB_BASE, TPM_CRB_SIZE};
 
@@ -176,6 +177,7 @@ fn pci_root_bridge(irq_of_slot: &[u8], taken_slots: u32) -> Vec<u8> {
             (MMIO_BASE + PCI_MMIO_WINDOW_BYTES - 1) as u32,
             false,
         ),
+        resource::qword_prefetchable_range(HIGH_MMIO_BASE, HIGH_MMIO_BASE + HIGH_MMIO_BYTES - 1),
     ]);
     body.extend(aml::named("_CRS", &aml::buffer(&window)));
     body.extend(pci_routing_table(irq_of_slot, taken_slots));
