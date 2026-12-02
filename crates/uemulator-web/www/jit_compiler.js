@@ -13,11 +13,17 @@ const RECORD_HEADER_BYTES = 4;
 // the emulator's thread has at most `MAX_IN_FLIGHT` (jit/wasm.rs, 1) of ours out at a time, and
 // past this many behind it would just compile them itself. More would only keep dead code alive.
 const KEEP_MODULES = 16;
-// Every way through a block reads or writes its `Cpu` argument, or calls a helper through the
-// table, before it can return. This pointer lies past the end of the one-page memory the modules
-// are instantiated against here, and the table is empty, so a call traps early, after V8 has
-// compiled the function (it compiles lazily, on the first call). Block code has no loops.
+// Every way through a block reads or writes its `Cpu` argument, or calls an imported helper,
+// before it can return. This pointer lies past the end of the one-page memory the modules are
+// instantiated against here, and every import is a JS function that throws, so a call ends early,
+// after V8 has compiled the function (it compiles lazily, on the first call). The engine compiles
+// the code the same whatever the imports are bound to, so the emulator's thread still finds it
+// in the cache. Block code has no loops.
 const UNMAPPED_CPU = 0x7fff0000;
+
+function stop() {
+  throw new WebAssembly.RuntimeError("compiled");
+}
 
 export function runJitCompiler(buffer) {
   // Every compile ends in a trap, and an error's stack trace was a third of what a module cost
@@ -31,6 +37,8 @@ export function runJitCompiler(buffer) {
       memory: new WebAssembly.Memory({ initial: 1 }),
       table: new WebAssembly.Table({ initial: 1, element: "anyfunc" }),
     },
+    // Whatever a block imports (jit_host.js, `slotImports`).
+    slot: new Proxy({}, { get: () => stop }),
   };
   const kept = new Array(KEEP_MODULES);
   let compiled = 0;
