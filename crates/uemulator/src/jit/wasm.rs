@@ -44,7 +44,7 @@ use super::blocks::{
 };
 use super::emit_wasm::{self, Addrs, ChainTables, LINK_CELL_SIZE, link_cells_for};
 use super::helpers;
-use super::wasm_encode::{self, Code, op};
+use super::wasm_encode::{self, Code, TableImport, op};
 use crate::cpu::Cpu;
 use crate::cpu::decode::Insn;
 use crate::cpu::exception::Exception;
@@ -70,6 +70,14 @@ unsafe extern "C" {
     fn host_jit_submit(ptr: *const u8, len: usize) -> i32;
     /// Whether the compile worker is done with `ticket` (or the host gave up waiting for it).
     fn host_jit_ready(ticket: i32) -> i32;
+    /// Nonzero if blocks must not import the function table (`TableImport::Helpers`): the
+    /// engine gives every instance that imports a table a copy of its dispatch data the size of
+    /// the whole table (V8 before 13.6, which Node 22 has), so with tens of thousands of blocks
+    /// in a table as long memory grows quadratically and runs out within a minute.
+    fn host_jit_compact_table() -> i32;
+    /// Builds the table `TableImport::Helpers` names: entry `i + 1` is the function in slot
+    /// `slots[i]` of the function table, entry 0 stays empty. Returns 0, or -1 if it could not.
+    fn host_jit_helper_table(slots: *const u32, count: usize) -> i32;
 }
 
 /// Times the first instruction of a block must run in the interpreter before the block is
@@ -211,21 +219,87 @@ fn probe_simd() -> bool {
     })
 }
 
-/// A function pointer on wasm32 is an index into the function table, which is how generated
-/// code names the helpers.
-fn addrs(out: *mut u64, chain: u32, chain_link: u32, valid: &[AtomicU8], simd: bool) -> Addrs {
+/// The helpers generated code calls, in their order in the compact helper table
+/// (`TableImport::Helpers`, entry `i + 1`; the chain stub follows them). A function pointer on
+/// wasm32 is an index into the function table, which is how code that imports that table names
+/// them.
+fn helper_slots() -> [u32; HELPER_COUNT] {
+    [
+        helpers::helper_exec as *const () as usize as u32,
+        helpers::helper_load_via_out as *const () as usize as u32,
+        helpers::helper_store_x64 as *const () as usize as u32,
+        helpers::helper_load_stack_via_out as *const () as usize as u32,
+        helpers::helper_store_stack_x64 as *const () as usize as u32,
+        helpers::helper_cond as *const () as usize as u32,
+        helpers::helper_set_rotate_flags as *const () as usize as u32,
+        helpers::helper_whole_vector as *const () as usize as u32,
+        helpers::helper_materialize_flags as *const () as usize as u32,
+        helpers::helper_rdtsc as *const () as usize as u32,
+        helpers::helper_pause as *const () as usize as u32,
+    ]
+}
+
+const HELPER_COUNT: usize = 11;
+/// The chain stub's entry in the compact helper table, after the helpers.
+const COMPACT_CHAIN_ENTRY: u32 = HELPER_COUNT as u32 + 1;
+
+/// Has the host build the compact helper table: the helpers, then the chain stub when there is
+/// one, at the entries `addrs` gives them.
+fn build_helper_table(chain_slot: u32) -> bool {
+    let mut slots = helper_slots().to_vec();
+    if chain_slot != 0 {
+        slots.push(chain_slot);
+    }
+    // SAFETY: the host only reads `slots` during the call.
+    unsafe { host_jit_helper_table(slots.as_ptr(), slots.len()) == 0 }
+}
+
+/// What generated code calls, as indices into the table its module imports: function-table
+/// slots, or with `TableImport::Helpers` entries of the compact table (which has no linking
+/// stub: link cells name blocks by function-table slot, so a block that imports the compact table
+/// never links).
+fn addrs(
+    out: *mut u64,
+    table: TableImport,
+    chain: u32,
+    chain_link: u32,
+    valid: &[AtomicU8],
+    simd: bool,
+) -> Addrs {
+    let slots = match table {
+        TableImport::Functions => helper_slots(),
+        TableImport::Helpers => core::array::from_fn(|index| index as u32 + 1),
+    };
+    let (chain, chain_link) = match table {
+        TableImport::Functions => (chain, chain_link),
+        TableImport::Helpers if chain != 0 => (COMPACT_CHAIN_ENTRY, 0),
+        TableImport::Helpers => (0, 0),
+    };
+    let [
+        exec,
+        ld,
+        st,
+        ld_stack,
+        st_stack,
+        cond,
+        rotate_flags,
+        whole_vector,
+        materialize_flags,
+        rdtsc,
+        pause,
+    ] = slots;
     Addrs {
-        exec: helpers::helper_exec as *const () as usize as u32,
-        ld: helpers::helper_load_via_out as *const () as usize as u32,
-        st: helpers::helper_store_x64 as *const () as usize as u32,
-        ld_stack: helpers::helper_load_stack_via_out as *const () as usize as u32,
-        st_stack: helpers::helper_store_stack_x64 as *const () as usize as u32,
-        cond: helpers::helper_cond as *const () as usize as u32,
-        rotate_flags: helpers::helper_set_rotate_flags as *const () as usize as u32,
-        whole_vector: helpers::helper_whole_vector as *const () as usize as u32,
-        materialize_flags: helpers::helper_materialize_flags as *const () as usize as u32,
-        rdtsc: helpers::helper_rdtsc as *const () as usize as u32,
-        pause: helpers::helper_pause as *const () as usize as u32,
+        exec,
+        ld,
+        st,
+        ld_stack,
+        st_stack,
+        cond,
+        rotate_flags,
+        whole_vector,
+        materialize_flags,
+        rdtsc,
+        pause,
         out: out as usize as u32,
         chain,
         chain_link,
@@ -382,6 +456,8 @@ struct SharedJit {
     chain_link_slot: u32,
     /// The host compiles fixed-width SIMD (`probe_simd`).
     simd: bool,
+    /// The table block modules import (`host_jit_compact_table`).
+    blocks_import: TableImport,
     /// Counts `invalidate_page` calls: a translation decodes outside the lock, so it compares this
     /// before and after to see a write to a page it read (see `native.rs`).
     invalidations: AtomicU64,
@@ -777,7 +853,10 @@ impl State {
                     .position(|block| block.serial == serial)
                     .map(|position| {
                         let block = self.queued.remove(position);
-                        let module = wasm_encode::module_of_functions(&[block.compiled.function()]);
+                        let module = wasm_encode::module_of_functions(
+                            &[block.compiled.function()],
+                            shared.blocks_import,
+                        );
                         Batch {
                             ticket: 0,
                             module,
@@ -796,7 +875,7 @@ impl State {
             let count = self.queued.len().min(MAX_BATCH_BLOCKS);
             let blocks: Vec<PendingBlock> = self.queued.drain(..count).collect();
             let functions: Vec<_> = blocks.iter().map(|b| b.compiled.function()).collect();
-            let module = wasm_encode::module_of_functions(&functions);
+            let module = wasm_encode::module_of_functions(&functions, shared.blocks_import);
             let batch = Batch {
                 ticket: 0,
                 module,
@@ -914,6 +993,21 @@ impl Jit {
     }
 
     pub fn new(chaining: bool) -> Option<Jit> {
+        // SAFETY: plain call.
+        let compact = unsafe { host_jit_compact_table() } != 0;
+        Jit::with_blocks_import(
+            chaining,
+            if compact {
+                TableImport::Helpers
+            } else {
+                TableImport::Functions
+            },
+        )
+    }
+
+    /// `new` with the table blocks import chosen here rather than by the host; the compact table
+    /// falls back to the function table if the host cannot build it.
+    fn with_blocks_import(chaining: bool, wanted: TableImport) -> Option<Jit> {
         if !probe() {
             return None;
         }
@@ -941,12 +1035,17 @@ impl Jit {
         } else {
             (0, 0)
         };
+        let blocks_import = match wanted {
+            TableImport::Helpers if build_helper_table(chain_slot) => TableImport::Helpers,
+            _ => TableImport::Functions,
+        };
         let shared = Arc::new(SharedJit {
             valid,
             jump_cache,
             chain_slot,
             chain_link_slot,
             simd: probe_simd(),
+            blocks_import,
             invalidations: AtomicU64::new(0),
             out: Box::new(AtomicU64::new(0)),
             block_calls: AtomicU64::new(0),
@@ -1387,6 +1486,7 @@ impl Jit {
         let compiled = emit_wasm::compile_block(
             &addrs(
                 shared.out.as_ptr(),
+                shared.blocks_import,
                 shared.chain_slot,
                 shared.chain_link_slot,
                 &shared.valid,
@@ -1424,7 +1524,7 @@ impl Jit {
             });
             return Install::Queued;
         }
-        let module = wasm_encode::module_of_functions(&[compiled.function()]);
+        let module = wasm_encode::module_of_functions(&[compiled.function()], shared.blocks_import);
         let Some(slot) = compile_module(&module) else {
             return Install::Refused;
         };
@@ -1832,6 +1932,26 @@ mod tests {
         assert_eq!(harness.cpu.gpr[1], 0);
         harness.cpu.halted = false;
         harness.cpu.rip = CODE_BASE;
+    }
+
+    #[test]
+    fn blocks_on_the_compact_helper_table_run_and_chain_without_linking() {
+        let mut harness = Harness::new(&COUNTDOWN_LOOP);
+        assert!(harness.enable_jit());
+        let jit = Jit::with_blocks_import(true, TableImport::Helpers).unwrap();
+        assert_eq!(jit.shared.blocks_import, TableImport::Helpers);
+        harness.cpu.jit = Some(Box::new(jit));
+        run_countdown_and_rewind(&mut harness);
+        run_countdown_and_rewind(&mut harness);
+        assert_eq!(harness.cpu.icount, 2 * COUNTDOWN_LOOP_INSNS);
+        let jit = harness.cpu.jit.as_ref().unwrap();
+        let stats = jit.stats();
+        assert!(stats.translated >= 2, "{stats:?}");
+        assert_eq!(stats.compile_failures, 0, "{stats:?}");
+        // The setup block reaches the loop body through the chain stub every time: link cells
+        // name blocks by function-table slot, which a block on the compact table cannot call.
+        let setup = jit.block_index(CODE_BASE).unwrap();
+        assert_eq!(jit.link_cells(setup)[0], (NO_BLOCK, 0));
     }
 
     #[test]

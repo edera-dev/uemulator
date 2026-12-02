@@ -70,8 +70,45 @@ export function chainingWorks() {
   return !(/\bMacintosh\b/.test(agent) && (globalThis.navigator?.maxTouchPoints ?? 0) > 1);
 }
 
-export function createJitHost() {
+// Whether this engine gives every instance that imports a table its own copy of the table's
+// dispatch data, the size of the whole table (V8 before 13.6: Node 22, Chrome before 136; 13.6
+// shares one). Blocks are instances and the function table holds them all, so memory grows as
+// blocks times table length: a guest that keeps generating code (the UEFI app demo) ran Node 22 out
+// of heap within a minute, at 5 GB. With this the library has blocks import a small table of just
+// the helpers instead (`host_jit_compact_table`), at the cost of linked exits. 13.6 is the oldest
+// V8 measured sharing; versions between 12.4 (measured copying) and it are taken as copying.
+// Other engines share tables (an imported table is one object to them).
+const SHARED_DISPATCH_V8 = [13, 6];
+
+export function copiesDispatchTables() {
+  const v8 = globalThis.process?.versions?.v8;
+  const chrome = /\bChrom(?:e|ium)\/(\d+)\./.exec(globalThis.navigator?.userAgent ?? "");
+  let version;
+  if (v8) {
+    version = v8.split(".").slice(0, 2).map(Number);
+  } else if (chrome) {
+    // Chrome N ships V8 N/10 . N%10 (Chrome 136, V8 13.6).
+    const major = Number(chrome[1]);
+    version = [Math.floor(major / 10), major % 10];
+  } else {
+    return false;
+  }
+  const [major, minor] = SHARED_DISPATCH_V8;
+  return version[0] < major || (version[0] === major && version[1] < minor);
+}
+
+// Under Node, UEMULATOR_JIT_COMPACT_TABLE=1 or 0 forces the compact helper table on or off instead
+// of going by the engine's version, so both are tested on any Node (the JIT corpus,
+// hack/wasm/boot.mjs).
+function compactTableWanted() {
+  const forced = globalThis.process?.env?.UEMULATOR_JIT_COMPACT_TABLE;
+  return forced === undefined ? copiesDispatchTables() : forced === "1";
+}
+
+export function createJitHost({ compactTable = compactTableWanted() } = {}) {
   let exports = null;
+  // The compact table blocks import instead of the function table (`host_jit_helper_table`).
+  let helpers = null;
   // Slots handed out so far, and the ones given back. The first slots of the table are the
   // function pointers the Rust module put there itself; blocks start after them.
   let nextSlot = 0;
@@ -101,8 +138,10 @@ export function createJitHost() {
         // and a view on shared memory is not accepted everywhere.
         // `>>> 0`: a pointer past 2 GiB of module memory arrives as a negative i32.
         const bytes = new Uint8Array(memory.buffer, ptr >>> 0, len).slice();
+        // A module imports either `table` (the chain stubs, and blocks on engines that share
+        // dispatch tables) or `helpers`; extra imports are ignored.
         const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
-          env: { memory, table },
+          env: { memory, table, helpers: helpers ?? table },
         });
         const slots = new Uint32Array(memory.buffer, slotsPtr >>> 0, count);
         for (let index = 0; index < count; index++) {
@@ -125,6 +164,24 @@ export function createJitHost() {
     // Whether blocks may tail-call each other through the chain stubs (`Jit::new`).
     host_jit_chaining() {
       return chaining ? 1 : 0;
+    },
+    // Whether blocks import the compact helper table instead of the function table.
+    host_jit_compact_table() {
+      return compactTable ? 1 : 0;
+    },
+    // Entry `i + 1` of the compact table is the function in function-table slot `slots[i]`.
+    host_jit_helper_table(slotsPtr, count) {
+      try {
+        const table = exports.__indirect_function_table;
+        const slots = new Uint32Array(exports.memory.buffer, slotsPtr >>> 0, count);
+        const built = new WebAssembly.Table({ initial: count + 1, element: "anyfunc" });
+        for (let index = 0; index < count; index++) built.set(index + 1, table.get(slots[index]));
+        helpers = built;
+        return COMPILE_OK;
+      } catch (error) {
+        host.lastError = error;
+        return COMPILE_FAILED;
+      }
     },
     // Copies the module into the compile queue. Returns its ticket, or -1 when there is no
     // worker (yet) or no room: the library then compiles it at once.
