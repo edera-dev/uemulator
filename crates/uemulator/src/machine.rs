@@ -706,8 +706,10 @@ impl MachineConfig {
 impl MachineConfig {
     /// Where the JIT's code buffer comes from, for hosts on which the library cannot map
     /// executable memory itself (UEFI). Called with the size the JIT needs each time a machine
-    /// is built or rebooted; `None`, less memory than asked for, or memory that does not run
-    /// code leaves the JIT off and the interpreter running, even under `JitMode::On`. Takes
+    /// is built or rebooted; `None` or less memory than asked for leaves the JIT off and the
+    /// interpreter running, even under `JitMode::On`. The memory must be executable: the library
+    /// calls a `ret` written at its start before using it, so memory that is not faults the host
+    /// there, once, while the machine is built, rather than in the middle of a guest boot. Takes
     /// precedence over the library's own mapping where it has one.
     pub fn code_memory(
         mut self,

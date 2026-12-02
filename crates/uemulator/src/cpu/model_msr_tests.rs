@@ -250,10 +250,12 @@ mod identity {
     #[test]
     fn the_mmio_configuration_base_is_the_mcfg_window() {
         let mut h = blank();
-        // base 0xE000_0000, one bus (range field 0), enabled
-        assert_eq!(h.cpu.rdmsr(MSR_MMIO_CONF_BASE).unwrap(), 0xe000_0001);
-        h.cpu.wrmsr(MSR_MMIO_CONF_BASE, 0xe000_0001).unwrap();
-        assert!(is_gp(h.cpu.wrmsr(MSR_MMIO_CONF_BASE, 0xf000_0001)));
+        // base 0xE000_0000, 256 buses (range field 8, log2 of the count), enabled: what the MCFG
+        // and the root bridge's bus range say
+        assert_eq!(h.cpu.rdmsr(MSR_MMIO_CONF_BASE).unwrap(), 0xe000_0021);
+        h.cpu.wrmsr(MSR_MMIO_CONF_BASE, 0xe000_0021).unwrap();
+        assert!(is_gp(h.cpu.wrmsr(MSR_MMIO_CONF_BASE, 0xe000_0001)));
+        assert!(is_gp(h.cpu.wrmsr(MSR_MMIO_CONF_BASE, 0xf000_0021)));
     }
 
     #[test]

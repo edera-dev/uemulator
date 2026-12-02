@@ -74,11 +74,22 @@ pub fn processor_id() -> u64 {
     mpidr & AFFINITY_MASK
 }
 
+/// The processor's x2APIC ID (CPUID leaf 0xB, EDX) where the CPU reports one, else its 8-bit
+/// initial APIC ID (CPUID.1:EBX bits 31:24). The 8-bit ID alone repeats every 256 processors:
+/// on a two-socket server an AP would pass for the boot processor and call the firmware.
 #[cfg(target_arch = "x86_64")]
 pub fn processor_id() -> u64 {
-    /// CPUID.1:EBX bits 31:24.
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    const EXTENDED_TOPOLOGY_LEAF: u32 = 0xb;
     const INITIAL_APIC_ID_SHIFT: u32 = 24;
-    (core::arch::x86_64::__cpuid(1).ebx >> INITIAL_APIC_ID_SHIFT) as u64
+    if __cpuid(0).eax >= EXTENDED_TOPOLOGY_LEAF {
+        let topology = __cpuid_count(EXTENDED_TOPOLOGY_LEAF, 0);
+        // EBX 0 means the leaf is not implemented (SDM vol. 2A, CPUID leaf 0BH).
+        if topology.ebx != 0 {
+            return topology.edx as u64;
+        }
+    }
+    (__cpuid(1).ebx >> INITIAL_APIC_ID_SHIFT) as u64
 }
 
 /// Records the calling processor as the one that may call the firmware. Call it first thing.

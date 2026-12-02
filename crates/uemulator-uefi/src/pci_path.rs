@@ -35,6 +35,19 @@ const FUNCTIONS_PER_DEVICE: u8 = 8;
 /// A path deeper than this is a loop in broken bus numbers (PCIe allows at most 255 buses).
 const MAX_DEPTH: usize = 32;
 
+/// The size of a memory BAR from what its register (`low`) and, for a 64-bit BAR, the next one
+/// (`high`) read back after all ones were written: `None` for an unimplemented BAR. A 64-bit BAR
+/// of 4 GiB or more (a GPU's framebuffer) has no size bits in `low` at all, only its flags, so
+/// the two halves are one mask.
+pub fn memory_bar_size(low: u32, high: Option<u32>) -> Option<u64> {
+    const FLAG_BITS: u32 = 0xf;
+    let mask = (low & !FLAG_BITS) as u64 | (high.unwrap_or(u32::MAX) as u64) << 32;
+    let size = (!mask).wrapping_add(1);
+    // A mask that is not all ones down to some bit gives a size that is no power of two, which
+    // the library refuses with the BAR's number.
+    (mask != 0 && mask != 0xffff_ffff_0000_0000).then_some(size)
+}
+
 /// Reads `size` bytes at `offset` of `bus`:`device`.`function`'s config space in the device's
 /// segment, all ones for an absent function or a bus the segment has no ECAM for.
 pub trait ConfigReader {
@@ -248,6 +261,19 @@ mod tests {
         assert_eq!((root_port.secondary_bus, root_port.subordinate_bus), (2, 5));
         assert_eq!(root_port.link_capabilities, 0x0100_0c44);
         assert_eq!(root_port.link_status, 0x1044);
+    }
+
+    #[test]
+    fn bar_sizes_come_from_both_halves_of_a_64_bit_bar() {
+        // A 16 KiB 32-bit BAR, a 1 GiB and a 16 GiB 64-bit prefetchable one, and nothing there.
+        assert_eq!(memory_bar_size(0xffff_c000, None), Some(0x4000));
+        assert_eq!(memory_bar_size(0xc000_000c, Some(u32::MAX)), Some(1 << 30));
+        assert_eq!(
+            memory_bar_size(0x0000_000c, Some(0xffff_fffc)),
+            Some(16 << 30)
+        );
+        assert_eq!(memory_bar_size(0, None), None);
+        assert_eq!(memory_bar_size(0x4, Some(0)), None);
     }
 
     #[test]

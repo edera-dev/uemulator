@@ -192,16 +192,20 @@ fn run() -> Result<ExitReason, String> {
         None
     };
 
-    // The hardware path has no virtio devices and no firmware to boot through.
+    // The hardware path has no virtio devices, no firmware to boot through, one vCPU and no
+    // lockstep check: anything else asked for picks the emulator (or is refused with accel=hv)
+    // rather than being dropped without a word.
     #[cfg(target_arch = "x86_64")]
     let needs_emulator = !disks.is_empty()
         || !passthrough.is_empty()
         || nic.is_some()
         || screen.is_some()
-        || cfg.firmware == Firmware::Uefi;
+        || cfg.firmware == Firmware::Uefi
+        || cfg.cpus > 1
+        || cfg.verify;
     #[cfg(target_arch = "x86_64")]
     if cfg.accel == Accel::Hardware && needs_emulator {
-        return Err("accel=hv has no disks, network, screen, passthrough or firmware=uefi; use accel=auto or emu".into());
+        return Err("accel=hv has no disks, network, screen, passthrough, firmware=uefi, cpus above 1 or verify=on; use accel=auto or emu".into());
     }
     #[cfg(target_arch = "x86_64")]
     if cfg.accel != Accel::Emulator && !needs_emulator {

@@ -142,13 +142,32 @@ pub const IORT_SIGNATURE: &[u8; 4] = b"IORT";
 const MCFG_ENTRIES_OFFSET: usize = HEADER_BYTES + 8;
 const MCFG_ENTRY_BYTES: usize = 16;
 
-/// One segment's ECAM: config space of bus `b` starts at `base + ((b - first_bus) << 20)`.
+/// One segment's ECAM: config space of bus `b` starts at `base + (b << 20)`, for the buses
+/// `first_bus..=last_bus`. `base` is where bus 0 would be even when the entry starts at a later
+/// bus (PCI Firmware Specification 3.3, 4.1.2; Linux and EDK2 read it so): a host with an entry
+/// for buses 0x80 to 0x9f has bus 0x81 at `base + 0x81 << 20`, not one bus past `base`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ecam {
     pub base: u64,
     pub segment: u16,
     pub first_bus: u8,
     pub last_bus: u8,
+}
+
+impl Ecam {
+    /// Where `bus`:`device`.`function`'s 4 KiB of config space are, or `None` for a bus this
+    /// entry does not cover.
+    pub fn function_address(&self, bus: u8, device: u8, function: u8) -> Option<u64> {
+        const BUS_SHIFT: u32 = 20;
+        const DEVICE_SHIFT: u32 = 15;
+        const FUNCTION_SHIFT: u32 = 12;
+        (self.first_bus..=self.last_bus).contains(&bus).then(|| {
+            self.base
+                + ((bus as u64) << BUS_SHIFT)
+                + ((device as u64) << DEVICE_SHIFT)
+                + ((function as u64) << FUNCTION_SHIFT)
+        })
+    }
 }
 
 pub fn ecam_regions(mcfg: &[u8]) -> Vec<Ecam> {
@@ -603,6 +622,22 @@ mod tests {
             body.extend_from_slice(&[first, last, 0, 0, 0, 0]);
         }
         table(MCFG_SIGNATURE, &body)
+    }
+
+    #[test]
+    fn an_entry_that_starts_above_bus_0_still_counts_from_bus_0() {
+        let ecam = Ecam {
+            base: 0xe000_0000,
+            segment: 0,
+            first_bus: 0x80,
+            last_bus: 0x9f,
+        };
+        assert_eq!(
+            ecam.function_address(0x81, 2, 3),
+            Some(0xe000_0000 + (0x81 << 20) + (2 << 15) + (3 << 12))
+        );
+        assert_eq!(ecam.function_address(0x7f, 0, 0), None);
+        assert_eq!(ecam.function_address(0xa0, 0, 0), None);
     }
 
     #[test]

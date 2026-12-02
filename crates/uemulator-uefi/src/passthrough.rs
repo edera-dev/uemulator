@@ -74,10 +74,6 @@ const DOORBELL_SLOT_BYTES: u64 = 4;
 /// `DOORBELL_STRIDE` apart, for at most `MAX_DEVICES` devices behind one IOMMU.
 const DOORBELL_STRIDE: u64 = 1 << 20;
 const MAX_DEVICES: u64 = 64;
-/// ECAM: bus, device and function select 1 MiB, 32 KiB and 4 KiB of the segment's window.
-const ECAM_BUS_SHIFT: u32 = 20;
-const ECAM_DEVICE_SHIFT: u32 = 15;
-const ECAM_FUNCTION_SHIFT: u32 = 12;
 /// A requester ID packs bus, device and function, as the SMMU's stream mapping and the IVRS's
 /// device IDs take it.
 const RID_BUS_SHIFT: u32 = 8;
@@ -275,6 +271,9 @@ struct Domain {
     doorbells: Vec<(u64, u64, u64)>,
     /// Device address of the first doorbell page.
     doorbell_base: u64,
+    /// The unit translates `ram` and the doorbells now: every device of the domain reports the
+    /// same RAM after a boot, and only the first needs to rebuild the tables.
+    mapped: bool,
 }
 
 impl Domain {
@@ -291,7 +290,9 @@ impl Domain {
             ));
         }
         let mappings: Vec<_> = self.ram.iter().chain(&self.doorbells).copied().collect();
-        self.unit.map(&mappings)
+        self.unit.map(&mappings)?;
+        self.mapped = true;
+        Ok(())
     }
 }
 
@@ -310,6 +311,7 @@ impl Domains {
             unit,
             base: route.base,
             ram: Vec::new(),
+            mapped: false,
             doorbells: Vec::new(),
             doorbell_base,
         }));
@@ -377,16 +379,15 @@ impl ConfigSpace {
                 0
             };
             self.write(register, 4, u32::MAX);
-            let mut mask = (self.read(register, 4) & !BAR_FLAG_BITS) as u64;
+            let low = self.read(register, 4);
             self.write(register, 4, original);
-            if is_64bit {
+            let high = is_64bit.then(|| {
                 self.write(register + BAR_BYTES, 4, u32::MAX);
-                mask |= (self.read(register + BAR_BYTES, 4) as u64) << 32;
+                let high = self.read(register + BAR_BYTES, 4);
                 self.write(register + BAR_BYTES, 4, original_high);
-            } else {
-                mask |= 0xffff_ffff_0000_0000;
-            }
-            if mask & 0xffff_ffff != 0 {
+                high
+            });
+            if let Some(size) = crate::pci_path::memory_bar_size(low, high) {
                 let address = (original & !BAR_FLAG_BITS) as u64 | (original_high as u64) << 32;
                 if address == 0 {
                     return Err(format!(
@@ -396,7 +397,7 @@ impl ConfigSpace {
                 bars[index] = Some(HostBar {
                     address,
                     bar: PassthroughBar {
-                        size: (!mask).wrapping_add(1),
+                        size,
                         is_64bit,
                         prefetchable: original & BAR_PREFETCHABLE != 0,
                     },
@@ -465,14 +466,8 @@ fn ecam_region(location: PciLocation) -> Result<acpi::Ecam, String> {
 /// The config space of `bus`:`device`.`function` in `ecam`'s segment, or `None` for a bus it
 /// does not cover.
 fn ecam_function(ecam: &acpi::Ecam, bus: u8, device: u8, function: u8) -> Option<ConfigSpace> {
-    (ecam.first_bus..=ecam.last_bus).contains(&bus).then(|| {
-        ConfigSpace(
-            (ecam.base
-                + (((bus - ecam.first_bus) as u64) << ECAM_BUS_SHIFT)
-                + ((device as u64) << ECAM_DEVICE_SHIFT)
-                + ((function as u64) << ECAM_FUNCTION_SHIFT)) as usize,
-        )
-    })
+    ecam.function_address(bus, device, function)
+        .map(|address| ConfigSpace(address as usize))
 }
 
 impl crate::pci_path::ConfigReader for acpi::Ecam {
@@ -735,7 +730,7 @@ impl PassthroughDevice for HostDevice {
 
     fn guest_ram(&mut self, regions: &[GuestRamRegion]) {
         let mut domain = self.domain.lock();
-        domain.ram = regions
+        let ram: Vec<_> = regions
             .iter()
             .map(|region| {
                 (
@@ -745,6 +740,10 @@ impl PassthroughDevice for HostDevice {
                 )
             })
             .collect();
+        if domain.mapped && domain.ram == ram {
+            return;
+        }
+        domain.ram = ram;
         if let Err(error) = domain.remap() {
             crate::console::print(&format!("uemulator: {}: {error}\n", self.location));
         }
@@ -759,7 +758,9 @@ impl PassthroughDevice for HostDevice {
         for slot in self.doorbell {
             slot.store(0, Ordering::Relaxed);
         }
-        if let Err(error) = self.domain.lock().unit.block() {
+        let mut domain = self.domain.lock();
+        domain.mapped = false;
+        if let Err(error) = domain.unit.block() {
             crate::console::print(&format!("uemulator: {}: {error}\n", self.location));
         }
     }

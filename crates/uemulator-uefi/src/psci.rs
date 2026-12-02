@@ -13,6 +13,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::acpi::{self, Conduit};
@@ -127,8 +128,15 @@ struct Core {
     /// returns: only an idle core may be given another.
     busy: AtomicBool,
     started: AtomicBool,
-    boot: ApBoot,
+    /// What the trampoline reads. Its stack is allocated when the core is first started
+    /// (`Cores::start`), not when it is found: a server lists 80 or 128 cores, and a 4 MiB stack
+    /// for each of them would fill the shared heap the vCPUs allocate from.
+    boot: UnsafeCell<ApBoot>,
 }
+
+// `boot` is written only by the spawner, before `CPU_ON` hands it to the core, which only reads
+// it; everything else is atomic.
+unsafe impl Sync for Core {}
 
 pub struct Cores {
     conduit: Conduit,
@@ -248,8 +256,6 @@ impl Cores {
             if mpidr == this_core {
                 continue;
             }
-            let stack = alloc::vec![0u8; STACK_BYTES].leak();
-            let stack_top = (stack.as_mut_ptr() as usize + STACK_BYTES) & !(STACK_ALIGNMENT - 1);
             let core: &'static mut Core = Box::leak(Box::new(Core {
                 mpidr,
                 conduit,
@@ -257,10 +263,10 @@ impl Cores {
                 mailbox: AtomicUsize::new(0),
                 busy: AtomicBool::new(false),
                 started: AtomicBool::new(false),
-                boot: boot_block(stack_top as u64, 0),
+                boot: UnsafeCell::new(boot_block(0, 0)),
             }));
             // The trampoline hands `argument` to `core_main` in x0.
-            core.boot.argument = core as *const Core as u64;
+            core.boot.get_mut().argument = core as *const Core as u64;
             cores.push(&*core);
         }
         Some(Cores {
@@ -299,11 +305,15 @@ impl Cores {
     }
 
     fn start(&self, core: &'static Core) -> bool {
+        let stack = alloc::vec![0u8; STACK_BYTES].leak();
+        let stack_top = (stack.as_mut_ptr() as usize + STACK_BYTES) & !(STACK_ALIGNMENT - 1);
+        // SAFETY: the core has not been started, so nothing else reads `boot` yet.
+        unsafe { (*core.boot.get()).stack_top = stack_top as u64 };
         crate::cache::flush_to_memory(core as *const Core as usize, core::mem::size_of::<Core>());
         let trampoline = uemulator_ap_start as *const () as usize;
         let trampoline_end = uemulator_ap_start_end as *const () as usize;
         crate::cache::flush_to_memory(trampoline, trampoline_end - trampoline);
-        let boot = &core.boot as *const ApBoot as u64;
+        let boot = core.boot.get() as u64;
         psci_call(
             self.conduit,
             PSCI_CPU_ON_64,

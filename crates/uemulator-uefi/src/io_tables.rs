@@ -14,6 +14,7 @@
 //! never move, freed only with the whole address space once nothing walks it.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 pub const PAGE_SIZE: u64 = 4096;
@@ -136,13 +137,21 @@ pub struct PageTables {
     /// `tables[0]` is the root; the others are found through it. Kept here so they are freed only
     /// when the address space is.
     tables: Vec<Box<Table>>,
+    /// The position in `tables` of the table at each address, for following a descriptor down.
+    /// Guest RAM of tens of GiB is millions of pages and thousands of tables: a search through
+    /// `tables` per step made mapping it quadratic, minutes before a guest's first instruction.
+    by_address: BTreeMap<u64, usize>,
 }
 
 impl PageTables {
     pub fn new(format: Format) -> PageTables {
+        let root = Table::zeroed();
+        let mut by_address = BTreeMap::new();
+        by_address.insert(root.address(), 0);
         PageTables {
             format,
-            tables: alloc::vec![Table::zeroed()],
+            tables: alloc::vec![root],
+            by_address,
         }
     }
 
@@ -166,11 +175,17 @@ impl PageTables {
         debug_assert!((device_address | host | bytes).is_multiple_of(PAGE_SIZE));
         debug_assert!(device_address + bytes <= 1 << self.format.input_bits());
         let last_level = self.format.levels() - 1;
+        let mut leaf = None;
         for page in 0..bytes / PAGE_SIZE {
             let address = device_address + page * PAGE_SIZE;
-            let leaf = self.leaf_table(address);
             let index = self.index(address, last_level);
-            self.tables[leaf].0[index] = self.format.page_descriptor(host + page * PAGE_SIZE);
+            // A new leaf table only every `ENTRIES_PER_TABLE` pages.
+            let table = match leaf {
+                Some(table) if index != 0 => table,
+                _ => self.leaf_table(address),
+            };
+            leaf = Some(table);
+            self.tables[table].0[index] = self.format.page_descriptor(host + page * PAGE_SIZE);
         }
     }
 
@@ -182,13 +197,14 @@ impl PageTables {
             let entry = self.tables[table].0[index];
             table = if self.format.present(entry) {
                 let next = entry & DESCRIPTOR_ADDRESS_MASK;
-                self.tables
-                    .iter()
-                    .position(|candidate| candidate.address() == next)
+                *self
+                    .by_address
+                    .get(&next)
                     .expect("a table descriptor points at one of ours")
             } else {
                 let next = Table::zeroed();
                 self.tables[table].0[index] = self.format.table_descriptor(next.address(), level);
+                self.by_address.insert(next.address(), self.tables.len());
                 self.tables.push(next);
                 self.tables.len() - 1
             };
@@ -271,6 +287,32 @@ mod tests {
             tables.map(512 * PAGE_SIZE, 0x2000_0000, PAGE_SIZE);
             assert_eq!(tables.table_ranges().count(), levels + 1);
         }
+    }
+
+    #[test]
+    fn a_large_mapping_from_the_middle_of_a_table_translates_across_table_boundaries() {
+        // 4 GiB of guest RAM, starting 3 pages into a leaf table: a million pages and two
+        // thousand leaf tables, each found once.
+        const START: u64 = 3 * PAGE_SIZE;
+        const BYTES: u64 = 4 << 30;
+        const HOST: u64 = 0x10_0000_0000;
+        let mut tables = PageTables::new(Format::VtdSecondLevel { levels: 4 });
+        tables.map(START, HOST, BYTES);
+        let leaf_span = PAGE_SIZE * ENTRIES_PER_TABLE as u64;
+        for address in [
+            START,
+            leaf_span - PAGE_SIZE,
+            leaf_span,
+            START + BYTES - PAGE_SIZE,
+        ] {
+            assert_eq!(
+                tables.translate(address),
+                Some(HOST + address - START),
+                "{address:#x}"
+            );
+        }
+        assert_eq!(tables.translate(START + BYTES), None);
+        assert_eq!(tables.translate(0), None);
     }
 
     #[test]
