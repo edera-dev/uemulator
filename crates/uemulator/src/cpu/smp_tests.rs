@@ -119,8 +119,15 @@ const STORE_TO_CODE_PAGE_DATA_FIRST: [u8; 8] = [0xc6, 0x04, 0x25, 0x00, 0x38, 0x
 const STORE_TO_CODE_PAGE_DATA_AGAIN: [u8; 8] = [0xc6, 0x04, 0x25, 0x00, 0x38, 0x00, 0x00, 0x02];
 // ljmp 0:CODE_PAGE
 const AP_JUMP_TO_CODE_PAGE: [u8; 5] = [0xea, 0x00, 0x30, 0x00, 0x00];
-// mov byte [FLAG], 0x42; hlt (run by the AP from the code page)
-const CODE_PAGE_FLAG_AND_HALT: [u8; 6] = [0xc6, 0x06, 0x00, 0x10, 0x42, 0xf4];
+// ljmp 0:AP_FLAG_AND_HALT_AT (run by the AP from the code page). The AP raises the flag only
+// after leaving the page: once the BSP sees the flag its store clears the page's code flag, and
+// an instruction the AP fetched from the page after that (the `hlt` that used to follow the flag
+// store here) would flag it again and fail the check a few runs in a hundred.
+const CODE_PAGE_LEAVE: [u8; 5] = [0xea, 0x00, 0x81, 0x00, 0x00];
+/// On the trampoline's page, away from the code page.
+const AP_FLAG_AND_HALT_AT: u64 = TRAMPOLINE + 0x100;
+// mov byte [FLAG], 0x42; hlt
+const AP_FLAG_AND_HALT: [u8; 6] = [0xc6, 0x06, 0x00, 0x10, 0x42, 0xf4];
 // mov eax, 1; cpuid; shr ebx, 24; and ebx, 0xff; mov esi, ebx; mov byte [si+0x1040], 0x7f;
 // mov eax, 0xb; mov ecx, 1; cpuid; mov [si+0x1050], dl; hlt
 const AP_REPORT_IDS: [u8; 46] = [
@@ -347,7 +354,8 @@ fn a_vcpu_cannot_store_past_a_page_another_vcpu_made_code() {
         ]);
         let run = run_smp(&bsp, 2, jit, |cpu| {
             place(cpu, TRAMPOLINE, &AP_JUMP_TO_CODE_PAGE);
-            place(cpu, CODE_PAGE, &CODE_PAGE_FLAG_AND_HALT);
+            place(cpu, CODE_PAGE, &CODE_PAGE_LEAVE);
+            place(cpu, AP_FLAG_AND_HALT_AT, &AP_FLAG_AND_HALT);
         });
         assert_shut_down(&run);
         assert_eq!(run.read(CODE_PAGE_DATA, 1), [2]);
@@ -697,7 +705,8 @@ fn a_thread_cannot_store_past_a_page_another_thread_made_code() {
         ]);
         let run = run_threads(&bsp, 2, jit, |cpu| {
             place(cpu, TRAMPOLINE, &AP_JUMP_TO_CODE_PAGE);
-            place(cpu, CODE_PAGE, &CODE_PAGE_FLAG_AND_HALT);
+            place(cpu, CODE_PAGE, &CODE_PAGE_LEAVE);
+            place(cpu, AP_FLAG_AND_HALT_AT, &AP_FLAG_AND_HALT);
         });
         assert_thread_shutdown(&run);
         assert_eq!(run.read(CODE_PAGE_DATA, 1), [2]);
