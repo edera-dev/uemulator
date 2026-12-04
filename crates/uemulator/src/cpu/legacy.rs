@@ -10,7 +10,7 @@
 
 use super::decode::{CodeMode, Insn, NO_SEG};
 use super::exception::Exception;
-use super::exec::Loc;
+use super::exec::{Loc, address_mask};
 use super::flags::*;
 use super::modes::real_mode_segment;
 use super::*;
@@ -55,16 +55,6 @@ fn stack_size(i: &Insn) -> u8 {
         (CodeMode::Long64, true) => 2,
         (CodeMode::Bits32, false) | (CodeMode::Bits16, true) => 4,
         (CodeMode::Bits32, true) | (CodeMode::Bits16, false) => 2,
-    }
-}
-
-fn address_mask(i: &Insn) -> u64 {
-    if i.addr16 {
-        WORD_MASK
-    } else if i.addr32 {
-        DWORD_MASK
-    } else {
-        u64::MAX
     }
 }
 

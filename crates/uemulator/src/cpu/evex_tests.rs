@@ -1206,6 +1206,40 @@ mod rounding {
         assert!(matches!(stop, Stop::Fault { vector: 19, .. }));
     }
 
+    // SDM vol. 1, 11.5.1: an unmasked pre-computation exception in any element stops the whole
+    // instruction before a post-computation flag is recorded, even one from another element. The
+    // wide forms run the 128-bit kernel once per lane (or per element when partly masked), and
+    // must still record only the invalid flag: an earlier lane's inexact may not leak into MXCSR.
+    #[test]
+    fn an_unmasked_invalid_in_any_lane_records_no_other_lanes_precision() {
+        const VCVTTPS2DQ_YMM: &[u8] = &[0xc5, 0xfe, 0x5b, 0xc1, 0xf4]; // vcvttps2dq ymm0, ymm1
+        const VCVTTPS2DQ_ZMM: &[u8] = &[0x62, 0xf1, 0x7e, 0x48, 0x5b, 0xc1, 0xf4]; // vcvttps2dq zmm0, zmm1
+        const VCVTTPS2DQ_XMM_K1: &[u8] = &[0x62, 0xf1, 0x7e, 0x09, 0x5b, 0xc1, 0xf4]; // vcvttps2dq xmm0{k1}, xmm1
+        const MXCSR_INVALID_UNMASKED: u32 = 0x1f80 & !(1 << 7);
+        const MXCSR_FLAGS: u32 = 0x3f;
+        const MXCSR_INVALID: u32 = 1;
+        let inexact = 1.5f32.to_bits() as u128;
+        let nan = f32::NAN.to_bits() as u128;
+        let cases: [(&[u8], Vector); 3] = [
+            (VCVTTPS2DQ_YMM, [inexact, nan, 0, 0]),
+            (VCVTTPS2DQ_ZMM, [inexact, 0, 0, nan]),
+            (VCVTTPS2DQ_XMM_K1, [inexact | nan << 32, 0, 0, 0]),
+        ];
+        for (code, source) in cases {
+            let mut h = rig(code);
+            h.cpu.mxcsr = MXCSR_INVALID_UNMASKED;
+            h.cpu.cr4 |= crate::cpu::sys::CR4_OSXMMEXCPT;
+            h.cpu.opmask[1] = 0b11;
+            h.cpu.set_zmm(1, source);
+            assert!(
+                matches!(h.run(10), Stop::Fault { vector: 19, .. }),
+                "{code:02x?}"
+            );
+            assert_eq!(h.cpu.mxcsr & MXCSR_FLAGS, MXCSR_INVALID, "{code:02x?}");
+            assert_eq!(h.cpu.zmm(0), [0; 4], "{code:02x?} wrote its destination");
+        }
+    }
+
     #[test]
     fn sae_only_instructions_keep_the_mxcsr_rounding() {
         let h = run(VMAXPS_SAE, |h| {
@@ -1366,6 +1400,28 @@ mod moves {
         assert_eq!(&stored[..4], &bytes[..4]);
         assert_eq!(&stored[4..60], &[0xee; 56][..]);
         assert_eq!(&stored[60..], &bytes[60..]);
+    }
+
+    // EVEX.128 vmovddup reads an m64 (tuple type DUP): disp8 scales by 8, not 16, and only
+    // those 8 bytes are touched, so an m64 that ends a mapped page does not fault.
+    #[test]
+    fn evex_128_movddup_reads_eight_bytes_with_a_disp8_of_eight() {
+        const VMOVDDUP_X16_M64: &[u8] = &[0x62, 0xe1, 0xff, 0x08, 0x12, 0x46, 0x01, 0xf4]; // vmovddup xmm16, [rsi+8]
+        const DUPLICATED: u64 = 0x1122_3344_5566_7788;
+        let h = run(VMOVDDUP_X16_M64, |h| {
+            h.write(DATA, &[0xee; 32]);
+            h.write(DATA + 8, &DUPLICATED.to_le_bytes());
+            h.cpu.set_zmm(16, [u128::MAX; 4]);
+        });
+        let duplicated = DUPLICATED as u128 | (DUPLICATED as u128) << 64;
+        assert_eq!(h.cpu.zmm(16), [duplicated, 0, 0, 0]);
+
+        let h = run(VMOVDDUP_X16_M64, |h| {
+            h.write(EDGE + 24, &DUPLICATED.to_le_bytes());
+            unmap_boot_identity_2m(h, UNMAPPED);
+            h.cpu.gpr[RSI] = EDGE + 16;
+        });
+        assert_eq!(h.cpu.zmm(16)[0], duplicated);
     }
 
     #[test]

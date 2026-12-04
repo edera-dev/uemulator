@@ -302,7 +302,7 @@ impl Cpu {
             return Err(Exception::invalid_opcode());
         }
         let snapshot = (self.xmm, self.ymm_hi, self.zmm_hi);
-        let result = self.run_vex_passes(i, next, form);
+        let result = self.gathering_fp_flags(|cpu| cpu.run_vex_passes(i, next, form));
         self.vex_active = false;
         if let Err(error) = result {
             // A fault in the second lane must not leave the first one written.

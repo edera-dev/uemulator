@@ -199,6 +199,9 @@ struct LaneSpec {
     /// Bits of imm8 each 128-bit lane consumes, the next lane taking the next ones (vshufpd: two,
     /// one per double); 0 when every lane sees the whole immediate.
     immediate_bits_per_lane: u32,
+    /// vmovddup: tuple type DUP, so the 128-bit form reads an m64 (disp8 scaled by 8, the other
+    /// 8 bytes never touched) and no form takes an embedded broadcast.
+    duplicates_qwords: bool,
 }
 
 const fn lane(element: usize, rounding: Rounding) -> LaneSpec {
@@ -210,6 +213,7 @@ const fn lane(element: usize, rounding: Rounding) -> LaneSpec {
         count_operand: false,
         crossing: false,
         immediate_bits_per_lane: 0,
+        duplicates_qwords: false,
     }
 }
 
@@ -237,9 +241,12 @@ fn lane_spec(map: u16, opcode: u8, prefix: Prefix, wide: bool) -> Option<LaneSpe
     } else {
         0
     };
+    const MOVDDUP: u8 = 0x12;
+    let duplicates_qwords = (map, opcode, prefix) == (1, MOVDDUP, Prefix::F2);
     lane_spec_of(map, opcode, prefix, wide).map(|spec| LaneSpec {
         crossing,
         immediate_bits_per_lane,
+        duplicates_qwords,
         ..spec
     })
 }
@@ -696,6 +703,20 @@ impl Cpu {
                     broadcast: false,
                     suppress: None,
                 }
+            } else if spec.duplicates_qwords {
+                // The legacy kernel duplicates the low qword of each lane, so an m64 loaded into
+                // the low lane is all the 128-bit form needs.
+                const QWORD_BYTES: usize = 8;
+                RmShape {
+                    bytes: if bytes == LANE_BYTES {
+                        QWORD_BYTES
+                    } else {
+                        bytes
+                    },
+                    element: QWORD_BYTES,
+                    broadcast: false,
+                    suppress: None,
+                }
             } else {
                 RmShape {
                     suppress: (i.evex_mask != 0 && !spec.crossing).then_some(mask),
@@ -718,45 +739,9 @@ impl Cpu {
                 };
                 return Ok(result);
             }
-            // Only the floating-point forms (the ones with a rounding or SAE spec) can raise
-            // flags, so only they pay for computing a partly masked lane element by element.
-            let raises_flags = rounding != Rounding::None;
-            let lane_elements = LANE_BYTES / spec.element;
-            let full_lane = (1u64 << lane_elements) - 1;
-            for k in 0..bytes / LANE_BYTES {
-                // Nothing observable, not even an exception flag, may come from a masked element.
-                let lane_mask = (mask >> (k * lane_elements)) & full_lane;
-                if lane_mask == 0 {
-                    continue;
-                }
-                let old = if spec.unary { 0 } else { first[k] };
-                let lane_insn = Insn {
-                    imm: i.imm >> (spec.immediate_bits_per_lane as usize * k),
-                    ..*i
-                };
-                let i = &lane_insn;
-                if !raises_flags || lane_mask == full_lane || i.evex_mask == 0 {
-                    result[k] = cpu.legacy_lane(i, old, source[k])?;
-                    continue;
-                }
-                // Run the lane once per enabled element with that element copied into every
-                // slot, so the masked slots compute exactly what the enabled one does and add no
-                // flag or fault of their own. Fine because every FP form here is element-wise
-                // and position-independent (no addsub or horizontal op is lane-wise in EVEX).
-                for element in 0..lane_elements {
-                    if lane_mask >> element & 1 == 0 {
-                        continue;
-                    }
-                    let computed = cpu.legacy_lane(
-                        i,
-                        replicate(old, spec.element, element),
-                        replicate(source[k], spec.element, element),
-                    )?;
-                    let field = (size_mask(spec.element) as u128) << (element * spec.element * 8);
-                    result[k] = result[k] & !field | computed & field;
-                }
-            }
-            Ok(result)
+            // The lanes' flags are committed together, inside the static rounding (which, with
+            // SAE, discards them), so `gathering_fp_flags` wraps only the loop.
+            cpu.gathering_fp_flags(|cpu| cpu.lane_wise_lanes(i, spec, bytes, mask, &first, &source))
         })?;
         if spec.scalar {
             self.commit_scalar(i, dest, spec.element, result[0]);
@@ -764,6 +749,59 @@ impl Cpu {
             self.commit_masked(i, dest, spec.element, bytes, &result);
         }
         Ok(())
+    }
+
+    /// The packed part of `exec_lane_wise`: every 128-bit lane through the legacy kernel, the
+    /// partly masked ones of a floating-point form element by element.
+    fn lane_wise_lanes(
+        &mut self,
+        i: &Insn,
+        spec: LaneSpec,
+        bytes: usize,
+        mask: u64,
+        first: &Vector,
+        source: &Vector,
+    ) -> ExecResult<Vector> {
+        let mut result = [0u128; LANES];
+        // Only the floating-point forms (the ones with a rounding or SAE spec) can raise
+        // flags, so only they pay for computing a partly masked lane element by element.
+        let raises_flags = spec.rounding != Rounding::None;
+        let lane_elements = LANE_BYTES / spec.element;
+        let full_lane = (1u64 << lane_elements) - 1;
+        for k in 0..bytes / LANE_BYTES {
+            // Nothing observable, not even an exception flag, may come from a masked element.
+            let lane_mask = (mask >> (k * lane_elements)) & full_lane;
+            if lane_mask == 0 {
+                continue;
+            }
+            let old = if spec.unary { 0 } else { first[k] };
+            let lane_insn = Insn {
+                imm: i.imm >> (spec.immediate_bits_per_lane as usize * k),
+                ..*i
+            };
+            let i = &lane_insn;
+            if !raises_flags || lane_mask == full_lane || i.evex_mask == 0 {
+                result[k] = self.legacy_lane(i, old, source[k])?;
+                continue;
+            }
+            // Run the lane once per enabled element with that element copied into every
+            // slot, so the masked slots compute exactly what the enabled one does and add no
+            // flag or fault of their own. Fine because every FP form here is element-wise
+            // and position-independent (no addsub or horizontal op is lane-wise in EVEX).
+            for element in 0..lane_elements {
+                if lane_mask >> element & 1 == 0 {
+                    continue;
+                }
+                let computed = self.legacy_lane(
+                    i,
+                    replicate(old, spec.element, element),
+                    replicate(source[k], spec.element, element),
+                )?;
+                let field = (size_mask(spec.element) as u128) << (element * spec.element * 8);
+                result[k] = result[k] & !field | computed & field;
+            }
+        }
+        Ok(result)
     }
 }
 

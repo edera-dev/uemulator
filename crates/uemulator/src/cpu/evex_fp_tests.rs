@@ -677,6 +677,18 @@ mod rounding_instructions {
         assert_eq!(f64_at(&h.cpu.zmm(0), 0), 0.75);
         assert_eq!(f64_at(&h.cpu.zmm(0), 1), 8.0);
     }
+
+    // SDM VREDUCE special cases: an infinity reduces to +0 with no exception, where the naive
+    // inf - round(inf) would be the default NaN and invalid.
+    #[test]
+    fn reduce_of_an_infinity_is_positive_zero_without_invalid() {
+        const MXCSR_FLAGS: u32 = 0x3f;
+        for infinity in [f64::INFINITY, f64::NEG_INFINITY] {
+            let h = run(VREDUCESD, |h| h.cpu.set_zmm(2, doubles(&[infinity])));
+            assert_eq!(element(&h.cpu.zmm(0), 8, 0), 0, "reduce({infinity})");
+            assert_eq!(h.cpu.mxcsr & MXCSR_FLAGS, 0, "reduce({infinity})");
+        }
+    }
 }
 
 mod range_and_class {

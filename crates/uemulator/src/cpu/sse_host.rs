@@ -713,9 +713,8 @@ impl Cpu {
 
     /// The 128-bit kernel of packed sqrt/add/mul/sub/min/div/max (`0F 51`, `58`-`5F` with no
     /// prefix or 66) for the EVEX lane loop, without re-entering the legacy decoder through
-    /// `run_legacy_registers`. `None` for any other instruction. Flags are committed per call, as
-    /// the legacy kernel does, so an unmasked exception in a later lane leaves the earlier lanes'
-    /// flags in MXCSR exactly as before.
+    /// `run_legacy_registers`. `None` for any other instruction. Flags go through `fp_commit` as
+    /// the legacy kernel's do, so the lane loop's `gathering_fp_flags` sees them.
     pub(in crate::cpu) fn packed_float_lane(
         &mut self,
         i: &Insn,

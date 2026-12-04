@@ -297,7 +297,11 @@ fn round_scaled(env: &mut FpEnv, format: Format, bits: u64, immediate: u8) -> u6
 /// immediate suppresses it) precision come out, never denormal or underflow, and precision only
 /// when the difference itself is inexact: the rounding is an intermediate step. The subtraction
 /// rounds in the immediate's mode too, so an exact zero is -0 when rounding down, as on hardware.
+/// An infinity is the SDM's special case: +0 with no flag, not inf - inf's invalid NaN.
 fn reduce_element(env: &mut FpEnv, format: Format, bits: u64, immediate: u8) -> u64 {
+    if bits & !format.sign_bit() == format.infinity(false) {
+        return format.zero(false);
+    }
     let before = env.flags;
     let rounded = round_scaled(env, format, bits, immediate | RNDSCALE_SUPPRESS_PRECISION);
     let mxcsr_rounding = env.rounding;

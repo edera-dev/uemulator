@@ -604,6 +604,12 @@ pub(crate) struct Cpu {
     /// skip the CR4.OSFXSR gate and the 16-byte alignment rule.
     #[snapshot(skip)]
     pub vex_active: bool,
+    /// Some while a wide VEX or EVEX instruction runs its 128-bit kernels lane by lane (see
+    /// `Cpu::gathering_fp_flags`): `fp_commit` then only collects the flags here, and they are
+    /// checked against the masks once, for the whole instruction. Always None between
+    /// instructions.
+    #[snapshot(skip)]
+    pub fp_lane_flags: Option<u32>,
     /// Segment register and offset of the memory operand `linear_address` last formed outside 64-bit
     /// mode, so `load_operand`/`store_operand` can check its whole extent (see `modes.rs`). Reset at
     /// the start of every instruction there.
@@ -1068,6 +1074,7 @@ impl Cpu {
             zmm_extra: [[0; 4]; 16],
             opmask: [0; 8],
             vex_active: false,
+            fp_lane_flags: None,
             pending_operand: core::cell::Cell::new(None),
             mxcsr: MXCSR_RESET,
             fcw: FCW_RESET,

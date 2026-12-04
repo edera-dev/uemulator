@@ -19,6 +19,7 @@
 
 use super::decode::*;
 use super::exception::Exception;
+use super::exec::address_mask;
 use super::flags::*;
 use super::fpu::MXCSR_MISALIGNED_MASK;
 use super::sys::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXMMEXCPT};
@@ -1019,17 +1020,48 @@ impl Cpu {
 
     /// Merges the exception flags an instruction raised into MXCSR. An unmasked one is a fault
     /// (#XM, or #UD when the OS has not set CR4.OSXMMEXCPT) and the caller must not have written
-    /// its destination yet. The flags stay set in MXCSR either way, as on hardware.
+    /// its destination yet. The flags stay set in MXCSR either way, as on hardware. Inside
+    /// `gathering_fp_flags` the flags are only collected, and this never faults.
     fn fp_commit(&mut self, env: &FpEnv) -> ExecResult<()> {
+        if let Some(gathered) = &mut self.fp_lane_flags {
+            *gathered |= env.flags;
+            return Ok(());
+        }
+        self.commit_fp_flags(env.flags)
+    }
+
+    /// Runs `body`, an instruction's 128-bit kernels one lane (or element) at a time, and commits
+    /// the flags of all of them as one instruction's: the pre/post-computation rule in
+    /// `commit_fp_flags` must see every element, or an earlier lane's precision flag would reach
+    /// MXCSR before a later lane's unmasked invalid faults. The kernels may write registers that
+    /// a fault here must leave alone, so the caller writes its destination only after this
+    /// returns, or rolls it back. A fault inside `body` (a #PF, say) records no flag at all.
+    pub(in crate::cpu) fn gathering_fp_flags<T>(
+        &mut self,
+        body: impl FnOnce(&mut Cpu) -> ExecResult<T>,
+    ) -> ExecResult<T> {
+        let outer = self.fp_lane_flags.replace(0);
+        let outcome = body(self);
+        let gathered = core::mem::replace(&mut self.fp_lane_flags, outer).unwrap_or(0);
+        let value = outcome?;
+        if let Some(outer) = &mut self.fp_lane_flags {
+            *outer |= gathered;
+        } else {
+            self.commit_fp_flags(gathered)?;
+        }
+        Ok(value)
+    }
+
+    fn commit_fp_flags(&mut self, raised: u32) -> ExecResult<()> {
         let enabled = !(self.mxcsr >> MXCSR_MASK_SHIFT) & MXCSR_EXCEPTION_FLAGS;
         // An unmasked pre-computation exception (invalid, denormal, divide-by-zero) stops the
         // instruction before any result is rounded, so no post-computation flag (overflow,
         // underflow, precision) is recorded for it, even from other elements (SDM vol. 1,
         // 11.5.1). Hardware: cvttps2dq with IM clear and one invalid lane leaves PE clear.
-        let flags = if env.flags & enabled & PRE_COMPUTATION_FLAGS != 0 {
-            env.flags & PRE_COMPUTATION_FLAGS
+        let flags = if raised & enabled & PRE_COMPUTATION_FLAGS != 0 {
+            raised & PRE_COMPUTATION_FLAGS
         } else {
-            env.flags
+            raised
         };
         self.mxcsr |= flags;
         let unmasked = flags & enabled;
@@ -1182,13 +1214,16 @@ impl Cpu {
                 self.mmx_enter();
             }
             // maskmovq mm1, mm2: stores the bytes of mm1 whose mm2 byte has its top bit set at
-            // DS:rdi. Bytes that are not selected are not accessed.
+            // DS:rdi (DS:edi or DS:di under a smaller address size, each byte's offset wrapping
+            // within it as a string instruction's does). Bytes that are not selected are not
+            // accessed.
             0xf7 => {
                 let data = self.mm_get(reg);
                 let selector = self.mm_get(rm);
                 for k in 0..MMX_QWORD_BYTES as u64 {
                     if (selector >> (8 * k + 7)) & 1 != 0 {
-                        let addr = self.linear_address(i, self.gpr[GPR_RDI].wrapping_add(k))?;
+                        let offset = self.gpr[GPR_RDI].wrapping_add(k) & address_mask(i);
+                        let addr = self.linear_address(i, offset)?;
                         self.write(addr, 1, (data >> (8 * k)) & 0xff)?;
                     }
                 }
@@ -1762,7 +1797,8 @@ impl Cpu {
                 let selector = self.xmm[rm_reg];
                 for k in 0..16u64 {
                     if (selector >> (8 * k + 7)) & 1 != 0 {
-                        let addr = self.linear_address(i, self.gpr[GPR_RDI].wrapping_add(k))?;
+                        let offset = self.gpr[GPR_RDI].wrapping_add(k) & address_mask(i);
+                        let addr = self.linear_address(i, offset)?;
                         self.write(addr, 1, ((data >> (8 * k)) & 0xff) as u64)?;
                     }
                 }
@@ -3035,7 +3071,12 @@ mod tests {
         ),
         ("lfence", &[0x0f, 0xae, 0xe8, 0xf4]),
         ("maskmovq mm0, mm1", &[0x0f, 0xf7, 0xc1, 0xf4]),
+        ("addr32 maskmovq mm0, mm1", &[0x67, 0x0f, 0xf7, 0xc1, 0xf4]),
         ("maskmovdqu xmm0, xmm1", &[0x66, 0x0f, 0xf7, 0xc1, 0xf4]),
+        (
+            "addr32 maskmovdqu xmm0, xmm1",
+            &[0x66, 0x67, 0x0f, 0xf7, 0xc1, 0xf4],
+        ),
         ("maxpd xmm0, xmm1", &[0x66, 0x0f, 0x5f, 0xc1, 0xf4]),
         (
             "maxpd xmm0, xmmword ptr [rsi]",
@@ -10984,6 +11025,29 @@ mod tests {
             changed_bytes(&rig, DATA).len(),
             selector.count_ones() as usize
         );
+    }
+
+    // With 67h the implicit destination is DS:EDI: the high half of RDI must not reach the
+    // address, and the byte offsets wrap within 32 bits like the string instructions' do.
+    #[test]
+    fn maskmov_with_a_32_bit_address_size_uses_edi() {
+        const STALE_HIGH_BITS: u64 = 0xdead_beef_0000_0000;
+        let mut rig = Rig::new();
+        set_mm(&mut rig, 0, 0x8877_6655_4433_2211);
+        set_mm(&mut rig, 1, 0x80);
+        fill_sentinel(&mut rig, DATA);
+        rig.reset();
+        rig.h.cpu.gpr[RDI] = STALE_HIGH_BITS | DATA;
+        assert_eq!(rig.exec("addr32 maskmovq mm0, mm1"), Stop::Halted);
+        assert_eq!(rig.h.read(DATA, 1), [0x11]);
+
+        rig.reset();
+        rig.h.cpu.xmm[0] = 0xff00;
+        rig.h.cpu.xmm[1] = 0x8000;
+        rig.h.cpu.gpr[RDI] = STALE_HIGH_BITS | (DATA + 7);
+        assert_eq!(rig.exec("addr32 maskmovdqu xmm0, xmm1"), Stop::Halted);
+        assert_eq!(rig.h.read(DATA + 8, 1), [0xff]);
+        assert_eq!(changed_bytes(&rig, DATA), [16, 24]);
     }
 
     #[test]

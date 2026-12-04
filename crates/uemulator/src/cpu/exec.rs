@@ -172,7 +172,7 @@ fn opcode_register(i: &Insn) -> u8 {
     (i.op as u8 & 7) | ((i.rex & REX_B) << 3)
 }
 
-fn address_mask(i: &Insn) -> u64 {
+pub(super) fn address_mask(i: &Insn) -> u64 {
     if i.addr16 {
         WORD_MASK
     } else if i.addr32 {
