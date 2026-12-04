@@ -1,6 +1,6 @@
 # Wisp Internet for Web Guests Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+**Status:** done (the task-by-task plan for `27-wisp.md`, where the results are recorded). Its checkboxes were not ticked as the work landed.
 
 **Goal:** Web guests reach TCP and UDP hosts (so `apk update` and `apk add` work) through a Wisp server, using one user-mode gateway in the library that the CLI shares.
 

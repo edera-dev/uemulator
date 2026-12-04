@@ -35,6 +35,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 
 - [02-boot.md](plans/02-boot.md): direct 64-bit Linux boot, `boot_params` and e820.
 - [19-uefi-firmware.md](plans/19-uefi-firmware.md): the built-in UEFI firmware, its handoff page and key-value store.
+- [19-uefi-default-kernel-boot-plan.md](plans/19-uefi-default-kernel-boot-plan.md): its implementation plan for making UEFI the default firmware and booting `--kernel` through it, task by task (done).
 - [17-bios.md](plans/17-bios.md): BIOS services as host code, and booting a disk's boot sector.
 - [18-xen-dom0.md](plans/18-xen-dom0.md): bringing up a Xen dom0 on the emulated AMD machine, step by step.
 - [26-tpm-secure-boot.md](plans/26-tpm-secure-boot.md): the TPM 2.0 (keys, sessions, NV, persistence), measured boot and the event log, Secure Boot with Microsoft's keys.
@@ -43,6 +44,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 
 - [11-storage-net-console.md](plans/11-storage-net-console.md): virtio-blk, virtio-net and user-mode NAT.
 - [27-wisp.md](plans/27-wisp.md): internet for web guests through a Wisp relay, and the user-mode gateway shared with the CLI.
+- [27-wisp-plan.md](plans/27-wisp-plan.md): its implementation plan, task by task (done).
 - [spec/uemulator-disk-format.md](spec/uemulator-disk-format.md): the udisk image format (sparse, copy-on-write, servable over HTTP).
 
 ## Other hosts
@@ -71,10 +73,3 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 ## Specifications
 
 - [spec/uemulator-disk-format.md](spec/uemulator-disk-format.md): udisk, version 1.
-
-## Implementation plans
-
-Step-by-step task plans for single changes, kept for the decisions they record.
-
-- [superpowers/plans/2026-10-28-uefi-default-kernel-boot.md](superpowers/plans/2026-10-28-uefi-default-kernel-boot.md): making UEFI the default firmware, and booting `--kernel` through it.
-- [superpowers/plans/2026-11-05-wisp.md](superpowers/plans/2026-11-05-wisp.md): internet for web guests through a Wisp server, with the user-mode gateway moved into the library (27).
