@@ -385,13 +385,13 @@ impl State {
         let mut rflags = rng.next() & ARITH;
         let mut zmm = [[0u8; 64]; 32];
         for register in &mut zmm {
-            for lane in register.chunks_exact_mut(8) {
+            for lane in register.as_chunks_mut::<8>().0 {
                 lane.copy_from_slice(&rng.vector_lane().to_le_bytes());
             }
         }
         let opmask = std::array::from_fn(|_| rng.next());
         let mut scratch = vec![0u8; SCRATCH_BYTES as usize];
-        for qword in scratch[..SEEDED_BYTES].chunks_exact_mut(8) {
+        for qword in scratch[..SEEDED_BYTES].as_chunks_mut::<8>().0 {
             qword.copy_from_slice(&rng.vector_lane().to_le_bytes());
         }
         gpr[crate::testkit::RSP] = STACK_TOP;
@@ -444,7 +444,7 @@ fn zmm_of(h: &Harness, register: usize) -> [u8; 64] {
         cpu.zmm_extra[register - 16]
     };
     let mut bytes = [0u8; 64];
-    for (chunk, lane) in bytes.chunks_exact_mut(16).zip(lanes) {
+    for (chunk, lane) in bytes.as_chunks_mut::<16>().0.iter_mut().zip(lanes) {
         chunk.copy_from_slice(&lane.to_le_bytes());
     }
     bytes
