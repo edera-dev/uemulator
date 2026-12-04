@@ -1,6 +1,6 @@
 # UEFI by default, kernels booted through the firmware Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+**Status:** done (the task-by-task plan that made UEFI the default firmware and boots `--kernel` through it; the design is `19-uefi-firmware.md`). Its checkboxes were not ticked as the work landed.
 
 **Goal:** A machine's firmware defaults to UEFI, and a kernel (and initramfs) given to a UEFI machine is booted by the firmware the way QEMU's `-kernel` works under OVMF.
 

@@ -24,6 +24,7 @@ Index of the design plans, in reading order. Each file starts with a status line
 | 17-bios.md | BIOS services as host code, booting a disk's boot sector |
 | 18-xen-dom0.md | Xen dom0 on a modern AMD machine through UEFI: ACPI, IOMMU wiring, SMP, firmware, Xen itself; status per step |
 | 19-uefi-firmware.md | the UEFI firmware, key-value store, handoff page |
+| 19-uefi-default-kernel-boot-plan.md | the task-by-task plan that made UEFI the default and boots `--kernel` through it (done) |
 | 20-jit-perf.md | JIT performance: direct chaining, inline integer ops, SIMD fast paths, measured against the initramfs unpack |
 | 21-ryzen-7000-parity.md | the Zen 5 Turin CPU model and its speculation posture, and the parity work from public documentation: the small Zen extensions, LA57, PKU, CET, the SVM additions, PerfMonV2, LBR v2 and IBS (done); a selectable CPU profile with a Ryzen 7000 identity (proposal) |
 | 22-smp-threads.md | one host thread per vCPU: shared RAM and devices, the exclusive section, code invalidation across threads, atomics and x86 ordering, the thread-spawn provider |
@@ -32,6 +33,7 @@ Index of the design plans, in reading order. Each file starts with a status line
 | 25-gpu-3d.md | guest 3D through virtio-gpu (partially implemented: the device side and `GpuLink`, and the web spike that clears through Mesa's virgl driver): virgl on WebGL2 against Venus on WebGPU, the render worker, fences, milestones |
 | 26-tpm-secure-boot.md | TPM 2.0 (CRB device, measured-boot command set), the firmware's TCG2 protocol and event log, Secure Boot with Microsoft's keys and authenticated variables, `uemulator-crypto` |
 | 27-wisp.md | internet for web guests through a Wisp relay over WebSocket; the user-mode gateway moved into the library and shared with the CLI (implemented) |
+| 27-wisp-plan.md | the task-by-task implementation plan for 27 (done) |
 | 28-apple.md | SwiftUI app for macOS, iOS and iPadOS (M0-M5 built: `apple/uemulator.xcodeproj`; the in-app network segment between machines is not): a native engine (JIT on macOS, interpreter on iOS) and a WebKit engine that runs the WebAssembly build and its JIT in a hidden `WKWebView`, the Xcode project, the bridge, milestones |
 | 29-snapshots.md | machine snapshots: suspend and resume through a host sink, the same on every host, so a machine moves between the native and WebAssembly builds; `#[derive(Snapshot)]`, I/O consistency, the iOS background flow (implemented) |
 | 30-gdb-stub.md | GDB remote stub: the RSP engine in the library (sans-I/O), breakpoints, watchpoints and single-step through the interpreter's debug path, a thread per vCPU, `--gdb` on the CLI (implemented) |

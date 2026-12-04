@@ -1,6 +1,6 @@
 # Internet for web guests through Wisp
 
-**Status:** implemented and checked under Node and in a browser against `serve.py`'s own Wisp endpoint. Not yet checked against a third-party Wisp server ("Results", "Open").
+**Status:** implemented (plan: `27-wisp-plan.md`) and checked under Node and in a browser against `serve.py`'s own Wisp endpoint. Not yet checked against a third-party Wisp server ("Results", "Open").
 
 ## Why
 
