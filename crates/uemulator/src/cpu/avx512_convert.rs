@@ -116,15 +116,22 @@ impl Cpu {
                 self.convert_scalar_to_integer(i, next, opcode, prefix == F3, wide)?;
             }
             (0x5a, F3) => {
-                self.fp_scalar(i, next, SINGLE, Rounding::Sae, false, |env, _, b, _| {
-                    convert_float(env, SINGLE, DOUBLE, b)
-                })?;
+                self.fp_scalar_resized(
+                    i,
+                    next,
+                    SINGLE,
+                    DOUBLE,
+                    Rounding::Sae,
+                    false,
+                    |env, _, b, _| convert_float(env, SINGLE, DOUBLE, b),
+                )?;
             }
             (0x5a, F2) => {
-                self.fp_scalar(
+                self.fp_scalar_resized(
                     i,
                     next,
                     DOUBLE,
+                    SINGLE,
                     Rounding::Embedded,
                     false,
                     |env, _, b, _| convert_float(env, DOUBLE, SINGLE, b),

@@ -20,6 +20,10 @@ Optional oracle: build `../ext/qemu-uplink` out of tree (never write inside it) 
 
 `testkit::run_both`/`assert_jit_matches_interpreter`, which pass trivially on a host without a JIT. For each snippet (`jit/diff_*.rs`) and a fixed-seed random corpus (`jit/diff_random.rs`: straight-line programs from instruction templates over seeded registers and memory): run it in the interpreter and JIT from identical starting states and compare GPRs, rflags (materialized), vector and x87 state, instruction count, all of RAM, and the stop reason (exception vector/error code/CR2). The same corpus runs on the WebAssembly backend under Node (CLAUDE.md). Also run chained-TB loops and SMC (write to code page between runs) in both modes.
 
+## Hardware corpus
+
+`cpu/hwcorpus/`: 11,726 snippets and compiled C programs whose expected state was recorded on a real x86 CPU (`hack/hwcorpus/`), each replayed on the interpreter and the JIT. See 37.
+
 ## Boot tests (`tests/boot.rs`, `#[ignore]` unless cached assets exist or `UEMULATOR_BOOT=1`)
 
 Use the same download cache as the example. Collect console output, stop at a match or timeout:

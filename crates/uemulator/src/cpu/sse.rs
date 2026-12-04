@@ -11,9 +11,9 @@
 //!   returns an approximation with ~12 bits, so low mantissa bits differ.
 //! - Tininess is detected after rounding to the subnormal grid (see `round_pack`), which differs
 //!   from x86 only for values within half a subnormal ulp of the smallest normal number.
-//! - A subnormal operand raises the denormal flag even when the other operand is a NaN, as in
-//!   QEMU.
-//! - SSE3 and later live in `sse_ext.rs` (a child module). No maskmovdqu.
+//! - A NaN operand hides a subnormal one's denormal flag, and conversions to integer never raise
+//!   it, as on hardware (QEMU differs).
+//! - SSE3 and later live in `sse_ext.rs` (a child module).
 //! - MMX: mmN is the low 64 bits of physical x87 register N (`Cpu::st`); see `Cpu::mmx`. Pending
 //!   x87 exceptions (#MF) are not modelled.
 
@@ -111,6 +111,8 @@ const FLAG_OVERFLOW: u32 = 1 << 3;
 const FLAG_UNDERFLOW: u32 = 1 << 4;
 const FLAG_PRECISION: u32 = 1 << 5;
 const MXCSR_EXCEPTION_FLAGS: u32 = 0x3f;
+/// Exceptions detected on the operands, before the result is computed.
+const PRE_COMPUTATION_FLAGS: u32 = FLAG_INVALID | FLAG_DENORMAL | FLAG_DIVIDE_BY_ZERO;
 const MXCSR_MASK_SHIFT: u32 = 7;
 const MXCSR_DAZ: u32 = 1 << 6;
 const MXCSR_UNDERFLOW_MASK: u32 = 1 << 11;
@@ -293,6 +295,14 @@ fn unpack(env: &mut FpEnv, format: Format, bits: u64) -> Unpacked {
     value
 }
 
+/// Drops a denormal-operand flag raised since `before`: a NaN operand takes priority over the
+/// denormal one (SDM vol. 1, table 4-11; APM vol. 1, 6.4.3), and conversions to integer never
+/// raise it. Hardware agrees: cvttss2si of a subnormal, or addps of a subnormal and a NaN,
+/// leaves DE clear.
+fn forget_denormal(env: &mut FpEnv, before: u32) {
+    env.flags = env.flags & !FLAG_DENORMAL | before & FLAG_DENORMAL;
+}
+
 /// Width of the intermediate significand every operation hands to `round_pack`.
 const WIDE_BITS: u32 = 128;
 /// Leading-one position of that intermediate: one below the top so that adding two aligned
@@ -471,15 +481,21 @@ fn soft_arithmetic(
     dest: u64,
     source: u64,
 ) -> u64 {
+    let before = env.flags;
     let b = unpack(env, format, source);
     if operation == Arithmetic::SquareRoot {
         if b.is_nan() {
             return propagate_nan(env, format, &b, &b).unwrap();
         }
+        if b.sign && !b.is_zero() {
+            // Invalid outranks the denormal operand: sqrt of a negative subnormal is IE alone.
+            forget_denormal(env, before);
+        }
         return square_root(env, format, &b);
     }
     let a = unpack(env, format, dest);
     if let Some(nan) = propagate_nan(env, format, &a, &b) {
+        forget_denormal(env, before);
         return nan;
     }
     match operation {
@@ -698,11 +714,14 @@ fn soft_minimum_maximum(
     dest: u64,
     source: u64,
 ) -> u64 {
+    let before = env.flags;
     let a = unpack(env, format, dest);
     let b = unpack(env, format, source);
     if a.is_nan() || b.is_nan() {
+        forget_denormal(env, before);
         env.flags |= FLAG_INVALID;
-        return source;
+        // b.bits, not source: under DAZ a subnormal second operand comes back as zero.
+        return b.bits;
     }
     if a.is_zero() && b.is_zero() {
         return b.bits;
@@ -738,9 +757,11 @@ fn soft_compare(
     source: u64,
     signal_quiet_nan: bool,
 ) -> Option<core::cmp::Ordering> {
+    let before = env.flags;
     let a = unpack(env, format, dest);
     let b = unpack(env, format, source);
     if a.is_nan() || b.is_nan() {
+        forget_denormal(env, before);
         let signaling = a.kind == Kind::SignalingNan || b.kind == Kind::SignalingNan;
         if signaling || signal_quiet_nan {
             env.flags |= FLAG_INVALID;
@@ -828,7 +849,9 @@ fn soft_float_to_int(
     truncate: bool,
 ) -> u64 {
     let indefinite = 1u64 << (width - 1);
+    let before = env.flags;
     let value = unpack(env, format, bits);
+    forget_denormal(env, before);
     match value.kind {
         Kind::Zero => return 0,
         Kind::Finite => {}
@@ -998,8 +1021,18 @@ impl Cpu {
     /// (#XM, or #UD when the OS has not set CR4.OSXMMEXCPT) and the caller must not have written
     /// its destination yet. The flags stay set in MXCSR either way, as on hardware.
     fn fp_commit(&mut self, env: &FpEnv) -> ExecResult<()> {
-        self.mxcsr |= env.flags;
-        let unmasked = env.flags & !(self.mxcsr >> MXCSR_MASK_SHIFT) & MXCSR_EXCEPTION_FLAGS;
+        let enabled = !(self.mxcsr >> MXCSR_MASK_SHIFT) & MXCSR_EXCEPTION_FLAGS;
+        // An unmasked pre-computation exception (invalid, denormal, divide-by-zero) stops the
+        // instruction before any result is rounded, so no post-computation flag (overflow,
+        // underflow, precision) is recorded for it, even from other elements (SDM vol. 1,
+        // 11.5.1). Hardware: cvttps2dq with IM clear and one invalid lane leaves PE clear.
+        let flags = if env.flags & enabled & PRE_COMPUTATION_FLAGS != 0 {
+            env.flags & PRE_COMPUTATION_FLAGS
+        } else {
+            env.flags
+        };
+        self.mxcsr |= flags;
+        let unmasked = flags & enabled;
         if unmasked == 0 {
             Ok(())
         } else if self.cr4 & CR4_OSXMMEXCPT != 0 {
@@ -1721,6 +1754,20 @@ impl Cpu {
                 }
                 None
             }
+            // maskmovdqu xmm1, xmm2: stores the bytes of xmm1 whose xmm2 byte has its top bit set
+            // at DS:rdi, like maskmovq. Bytes that are not selected are not accessed, so a fault
+            // can only come from a selected one.
+            0xf7 => {
+                let data = dst;
+                let selector = self.xmm[rm_reg];
+                for k in 0..16u64 {
+                    if (selector >> (8 * k + 7)) & 1 != 0 {
+                        let addr = self.linear_address(i, self.gpr[GPR_RDI].wrapping_add(k))?;
+                        self.write(addr, 1, ((data >> (8 * k)) & 0xff) as u64)?;
+                    }
+                }
+                None
+            }
             // pmovmskb
             0xd7 => {
                 if mem_addr.is_some() {
@@ -2016,7 +2063,7 @@ fn allowed(opcode: u8, prefix: Prefix) -> bool {
         | 0xd7..=0xdf
         | 0xe0..=0xe5
         | 0xe7..=0xef
-        | 0xf1..=0xf6
+        | 0xf1..=0xf7
         | 0xf8..=0xfe => prefix == P66,
         _ => false,
     }
@@ -2988,6 +3035,7 @@ mod tests {
         ),
         ("lfence", &[0x0f, 0xae, 0xe8, 0xf4]),
         ("maskmovq mm0, mm1", &[0x0f, 0xf7, 0xc1, 0xf4]),
+        ("maskmovdqu xmm0, xmm1", &[0x66, 0x0f, 0xf7, 0xc1, 0xf4]),
         ("maxpd xmm0, xmm1", &[0x66, 0x0f, 0x5f, 0xc1, 0xf4]),
         (
             "maxpd xmm0, xmmword ptr [rsi]",
@@ -5196,11 +5244,11 @@ mod tests {
     }
 
     #[test]
-    fn nan_with_a_subnormal_operand_still_reports_the_denormal() {
-        // Matches QEMU, which records the denormal operand whatever the other operand is.
+    fn nan_with_a_subnormal_operand_hides_the_denormal() {
+        // QEMU records the denormal operand whatever the other operand is; hardware does not.
         let mut env = default_env();
         single(&mut env, Arithmetic::Add, MIN_SUBNORMAL_SINGLE, QNAN_SINGLE);
-        assert_eq!(env.flags, FLAG_DENORMAL);
+        assert_eq!(env.flags, 0);
     }
 
     #[test]
@@ -5855,7 +5903,7 @@ mod tests {
     fn float_to_integer_subnormal_is_inexact_zero_or_one() {
         let mut env = default_env();
         assert_eq!(float_to_int(&mut env, SINGLE, 1, 32, false), 0);
-        assert_eq!(env.flags, FLAG_DENORMAL | FLAG_PRECISION);
+        assert_eq!(env.flags, FLAG_PRECISION);
         let mut env = env_rc(RC_UP);
         assert_eq!(float_to_int(&mut env, SINGLE, 1, 32, false), 1);
         let mut env = env_rc(RC_DOWN);
@@ -7673,7 +7721,7 @@ mod tests {
         (0xf4, "n6"),
         (0xf5, "n6"),
         (0xf6, "n6"),
-        (0xf7, "n"),
+        (0xf7, "n6"),
         (0xf8, "n6"),
         (0xf9, "n6"),
         (0xfa, "n6"),
@@ -7774,7 +7822,6 @@ mod tests {
             ".byte 0xf2, 0x0f, 0x7f, 0xc1",
             ".byte 0x0f, 0xd6, 0xc1",
             ".byte 0xf3, 0x0f, 0xc6, 0xc1, 0x00",
-            ".byte 0x66, 0x0f, 0xf7, 0xc1",
             // 66 and F2 0F 78 are SSE4A extrq/insertq; F3 is nothing
             ".byte 0xf3, 0x0f, 0x78, 0xc1",
         ];
@@ -10137,7 +10184,7 @@ mod tests {
     fn unassigned_opcodes_are_reported_as_not_handled() {
         let mut rig = Rig::new();
         rig.reset();
-        for opcode in [0x00u16, 0x0b, 0x38, 0x3a, 0xf0, 0xf7, 0xff] {
+        for opcode in [0x00u16, 0x0b, 0x38, 0x3a, 0xf0, 0xff] {
             let result = rig
                 .h
                 .cpu
@@ -10911,6 +10958,32 @@ mod tests {
             fault(PAGE_FAULT_VECTOR, Some(PAGE_FAULT_WRITE))
         );
         assert_eq!(rig.h.cpu.cr2, UNMAPPED);
+    }
+
+    #[test]
+    fn maskmovdqu_stores_only_the_selected_bytes_at_rdi() {
+        let mut rig = Rig::new();
+        let data = 0xffee_ddcc_bbaa_9988_7766_5544_3322_1100u128;
+        let selector = 0x8000_0080_0000_8080_0080_0000_8000_0080u128;
+        fill_sentinel(&mut rig, DATA);
+        rig.reset();
+        rig.h.cpu.xmm[0] = data;
+        rig.h.cpu.xmm[1] = selector;
+        rig.h.cpu.gpr[RDI] = DATA + 5;
+        assert_eq!(rig.exec("maskmovdqu xmm0, xmm1"), Stop::Halted);
+        let written = rig.h.read(DATA - 16, GUARD_BYTES);
+        for k in 0..16usize {
+            let expected = if (selector >> (8 * k + 7)) & 1 != 0 {
+                (data >> (8 * k)) as u8
+            } else {
+                SENTINEL
+            };
+            assert_eq!(written[16 + 5 + k], expected, "byte {k}");
+        }
+        assert_eq!(
+            changed_bytes(&rig, DATA).len(),
+            selector.count_ones() as usize
+        );
     }
 
     #[test]

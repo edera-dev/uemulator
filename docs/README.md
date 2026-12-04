@@ -67,6 +67,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 ## Testing
 
 - [08-testing.md](plans/08-testing.md): unit, instruction and differential (JIT against interpreter) tests.
+- [37-hardware-corpus.md](plans/37-hardware-corpus.md): 11,726 instruction and compiled-program cases recorded on real hardware and replayed on the interpreter and the JIT, with the emulator bugs they found (implemented).
 - [30-gdb-stub.md](plans/30-gdb-stub.md): the GDB remote stub, a sans-I/O protocol engine in the library that gdb and lldb attach to.
 - [`CLAUDE.md`](../CLAUDE.md): the project's test rules and the real-guest checks to run after touching particular subsystems.
 

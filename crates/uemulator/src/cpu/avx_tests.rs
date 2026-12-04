@@ -188,6 +188,22 @@ fn vex_128_forms_match_the_legacy_instruction_with_vvvv_as_the_first_source() {
     }
 }
 
+/// The legacy form that computes a VEX.256 instruction's upper lane: the same bytes, except where
+/// the upper lane takes its own imm8 bits (blendps/blendpd/shufpd/mpsadbw, see
+/// `upper_lane_immediate`). The imm8 is the byte before the trailing hlt.
+fn upper_lane_code(name: &str, code: &[u8]) -> Vec<u8> {
+    let shift = match name.split(' ').next() {
+        Some("blendps") => 4,
+        Some("mpsadbw") => 3,
+        Some("blendpd" | "shufpd") => 2,
+        _ => 0,
+    };
+    let mut code = code.to_vec();
+    let immediate = code.len() - 2;
+    code[immediate] >>= shift;
+    code
+}
+
 #[test]
 fn vex_256_forms_run_the_legacy_instruction_on_each_lane() {
     let mut rng = Rng(0x0fed_cba9_8765_4321);
@@ -206,7 +222,8 @@ fn vex_256_forms_run_the_legacy_instruction_on_each_lane() {
                 lo.cpu.xmm[2] = data.second;
                 put_memory(&mut lo, data.second, 0);
                 let lo_stop = lo.run(100);
-                let mut hi = harness(legacy_code, false);
+                let upper_code = upper_lane_code(case.name, legacy_code);
+                let mut hi = harness(&upper_code, false);
                 hi.cpu.xmm[1] = data.first_hi;
                 hi.cpu.xmm[2] = data.second_hi;
                 put_memory(&mut hi, data.second_hi, 0);

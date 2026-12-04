@@ -192,6 +192,13 @@ struct LaneSpec {
     rounding: Rounding,
     /// The r/m operand supplies a 128-bit shift count for every lane, not a vector.
     count_operand: bool,
+    /// Source element `k` can feed a result element other than `k` (unpacks, packs, shuffles),
+    /// so a masked-out result element says nothing about which memory elements are read: the
+    /// whole operand is (no fault suppression, SDM vol. 2, 2.8 exception class E4NF).
+    crossing: bool,
+    /// Bits of imm8 each 128-bit lane consumes, the next lane taking the next ones (vshufpd: two,
+    /// one per double); 0 when every lane sees the whole immediate.
+    immediate_bits_per_lane: u32,
 }
 
 const fn lane(element: usize, rounding: Rounding) -> LaneSpec {
@@ -201,12 +208,43 @@ const fn lane(element: usize, rounding: Rounding) -> LaneSpec {
         unary: false,
         rounding,
         count_operand: false,
+        crossing: false,
+        immediate_bits_per_lane: 0,
+    }
+}
+
+/// The lane-wise instructions whose result elements mix source elements within a lane.
+fn crosses_elements(map: u16, opcode: u8, prefix: Prefix) -> bool {
+    use Prefix::*;
+    match (map, opcode, prefix) {
+        // unpcklps/unpckhps/pd, shufps/pd, movsldup/movshdup/movddup, pshufd/hw/lw
+        (1, 0x14 | 0x15 | 0xc6, _) | (1, 0x12 | 0x16, F3 | F2) | (1, 0x70, _) => true,
+        // punpck*, packsswb/packuswb/packssdw
+        (1, 0x60..=0x63 | 0x67..=0x6d, P66) => true,
+        // pshufb, packusdw, palignr
+        (2, 0x00 | 0x2b, P66) | (3, 0x0f, P66) => true,
+        _ => false,
     }
 }
 
 /// The instructions that run unchanged, 128 bits at a time, through the legacy SSE kernels. The
 /// element size is only for masking and broadcast: the kernels know their own.
 fn lane_spec(map: u16, opcode: u8, prefix: Prefix, wide: bool) -> Option<LaneSpec> {
+    let crossing = crosses_elements(map, opcode, prefix);
+    const SHUFPD: u8 = 0xc6;
+    let immediate_bits_per_lane = if (map, opcode, prefix) == (1, SHUFPD, Prefix::P66) {
+        2
+    } else {
+        0
+    };
+    lane_spec_of(map, opcode, prefix, wide).map(|spec| LaneSpec {
+        crossing,
+        immediate_bits_per_lane,
+        ..spec
+    })
+}
+
+fn lane_spec_of(map: u16, opcode: u8, prefix: Prefix, wide: bool) -> Option<LaneSpec> {
     use Prefix::*;
     let packed = |p: Prefix| if p == Np { 4 } else { 8 };
     let wide_size = if wide { 8 } else { 4 };
@@ -443,7 +481,15 @@ impl Cpu {
                     *slot = if remaining >= LANE_BYTES {
                         self.read128(at)?
                     } else {
-                        self.read(at, remaining as u8)? as u128
+                        // A partial lane can be longer than the 8 bytes one read moves (vpexpandw
+                        // with seven elements enabled reads 14), so go an element at a time.
+                        let mut value = 0u128;
+                        for offset in (0..remaining).step_by(element_bytes) {
+                            let element =
+                                self.read(at.wrapping_add(offset as u64), element_bytes as u8)?;
+                            value |= (element as u128) << (offset * 8);
+                        }
+                        value
                     };
                 }
             }
@@ -652,7 +698,7 @@ impl Cpu {
                 }
             } else {
                 RmShape {
-                    suppress: (i.evex_mask != 0).then_some(mask),
+                    suppress: (i.evex_mask != 0 && !spec.crossing).then_some(mask),
                     ..RmShape::full(bytes, spec.element)
                 }
             };
@@ -662,16 +708,53 @@ impl Cpu {
         let rounding = spec.rounding;
         let result = self.with_static_rounding(i, rounding, |cpu| {
             let mut result = [0u128; LANES];
+            if spec.scalar {
+                // A masked scalar raises nothing; the bits above the element still come from the
+                // first source, and commit_scalar merges or zeroes the element itself.
+                result[0] = if i.evex_mask != 0 && mask & 1 == 0 {
+                    first[0]
+                } else {
+                    cpu.legacy_lane(i, first[0], source[0])?
+                };
+                return Ok(result);
+            }
+            // Only the floating-point forms (the ones with a rounding or SAE spec) can raise
+            // flags, so only they pay for computing a partly masked lane element by element.
+            let raises_flags = rounding != Rounding::None;
+            let lane_elements = LANE_BYTES / spec.element;
+            let full_lane = (1u64 << lane_elements) - 1;
             for k in 0..bytes / LANE_BYTES {
-                // Skip lanes whose elements are all masked: nothing observable (not even an
-                // exception flag) may come from them.
-                let lane_elements = LANE_BYTES / spec.element;
-                let lane_mask = (mask >> (k * lane_elements)) & ((1 << lane_elements) - 1);
-                if lane_mask == 0 && !spec.scalar {
+                // Nothing observable, not even an exception flag, may come from a masked element.
+                let lane_mask = (mask >> (k * lane_elements)) & full_lane;
+                if lane_mask == 0 {
                     continue;
                 }
                 let old = if spec.unary { 0 } else { first[k] };
-                result[k] = cpu.legacy_lane(i, old, source[k])?;
+                let lane_insn = Insn {
+                    imm: i.imm >> (spec.immediate_bits_per_lane as usize * k),
+                    ..*i
+                };
+                let i = &lane_insn;
+                if !raises_flags || lane_mask == full_lane || i.evex_mask == 0 {
+                    result[k] = cpu.legacy_lane(i, old, source[k])?;
+                    continue;
+                }
+                // Run the lane once per enabled element with that element copied into every
+                // slot, so the masked slots compute exactly what the enabled one does and add no
+                // flag or fault of their own. Fine because every FP form here is element-wise
+                // and position-independent (no addsub or horizontal op is lane-wise in EVEX).
+                for element in 0..lane_elements {
+                    if lane_mask >> element & 1 == 0 {
+                        continue;
+                    }
+                    let computed = cpu.legacy_lane(
+                        i,
+                        replicate(old, spec.element, element),
+                        replicate(source[k], spec.element, element),
+                    )?;
+                    let field = (size_mask(spec.element) as u128) << (element * spec.element * 8);
+                    result[k] = result[k] & !field | computed & field;
+                }
             }
             Ok(result)
         })?;
@@ -682,6 +765,13 @@ impl Cpu {
         }
         Ok(())
     }
+}
+
+/// `lane` with its `index`th `element_bytes`-wide element copied into every slot.
+fn replicate(lane: u128, element_bytes: usize, index: usize) -> u128 {
+    let bits = element_bytes * 8;
+    let value = (lane >> (index * bits)) & size_mask(element_bytes) as u128;
+    (0..LANE_BYTES / element_bytes).fold(0, |all, slot| all | value << (slot * bits))
 }
 
 #[cfg(test)]

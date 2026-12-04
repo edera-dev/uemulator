@@ -210,6 +210,26 @@ fn form_for_extension(op: Op, map: u16, opcode: u8) -> Option<Form> {
     })
 }
 
+/// The immediate the upper 128-bit lane of a VEX.256 instruction sees. Most instructions apply
+/// the same imm8 to both lanes, but a few spend separate bits on the upper lane's elements, and
+/// running them through the 128-bit kernel twice would reuse the low lane's bits (SDM vol. 2,
+/// VBLENDPS/VBLENDPD, VSHUFPD, VMPSADBW).
+fn upper_lane_immediate(map: u16, opcode: u8, p66: bool, imm: i64) -> i64 {
+    const BLENDPS: u8 = 0x0c;
+    const BLENDPD: u8 = 0x0d;
+    const MPSADBW: u8 = 0x42;
+    const SHUFPS_PD: u8 = 0xc6;
+    // imm8 bits per lane: four singles, two doubles, three offset/block bits, two doubles
+    let shift = match (map, opcode, p66) {
+        (OPCODE_MAP_0F3A, BLENDPS, true) => 4,
+        (OPCODE_MAP_0F3A, BLENDPD, true) => 2,
+        (OPCODE_MAP_0F3A, MPSADBW, true) => 3,
+        (OPCODE_MAP_0F, SHUFPS_PD, true) => 2,
+        _ => 0,
+    };
+    imm >> shift
+}
+
 /// Instructions whose register r/m operand names a general register (the integer source of
 /// cvtsi2ss/sd and of pinsrb/w/d/q), which can share a number with the destination vector register
 /// without being the same operand.
@@ -332,6 +352,7 @@ impl Cpu {
                 // memory operand is the next 16 bytes.
                 core::mem::swap(&mut self.xmm, &mut self.ymm_hi);
                 legacy.disp = legacy.disp.wrapping_add(16);
+                legacy.imm = upper_lane_immediate(map, opcode, i.p66, i.imm);
             }
             let outcome = self.run_vex_lane(&mut legacy, next, form, destination, merges, vvvv);
             if lane == 1 {

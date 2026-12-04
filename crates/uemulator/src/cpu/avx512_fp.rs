@@ -38,6 +38,8 @@ const INTERVAL_ONE_TO_TWO: u8 = 0;
 const INTERVAL_HALF_TO_TWO: u8 = 1;
 const INTERVAL_HALF_TO_ONE: u8 = 2;
 const SIGN_FROM_SOURCE: u8 = 0;
+/// Sign controls 10 and 11 both make a negative input invalid.
+const SIGN_NEGATIVE_INVALID: u8 = 2;
 
 /// vfixupimm: 3-bit token classes and the 4-bit responses stored in the table operand.
 const TOKEN_QNAN: u32 = 0;
@@ -81,7 +83,9 @@ fn float_to_uint(env: &mut FpEnv, format: Format, bits: u64, width: u32, truncat
     } else {
         (1 << width) - 1
     };
+    let before = env.flags;
     let value = unpack(env, format, bits);
+    forget_denormal(env, before);
     match value.kind {
         Kind::Zero => return 0,
         Kind::Finite => {}
@@ -144,17 +148,16 @@ fn get_mantissa(env: &mut FpEnv, format: Format, bits: u64, control: u8) -> u64 
         Kind::QuietNan => return value.bits,
         _ => {}
     }
-    // Sign control 2 turns a negative input (other than -0) into the indefinite.
-    if sign_control == 2 && value.sign && value.kind != Kind::Zero {
+    // Sign controls 1x turn a negative input (other than -0) into the indefinite.
+    if sign_control & SIGN_NEGATIVE_INVALID != 0 && value.sign && value.kind != Kind::Zero {
         return invalid(env, format);
     }
     let sign = sign_control == SIGN_FROM_SOURCE && value.sign;
     let sign_bit = if sign { format.sign_bit() } else { 0 };
-    if value.kind == Kind::Zero {
-        return format.zero(sign);
-    }
     let one = (format.bias() as u64) << format.fraction_bits;
-    if value.kind == Kind::Infinity {
+    // Zero has no mantissa to normalise: like infinity it gives 1.0 (SDM "VGETMANTPS special
+    // cases"; hardware agrees).
+    if matches!(value.kind, Kind::Zero | Kind::Infinity) {
         return sign_bit | one;
     }
     // Normalised fraction of the significand with exponent 0 is in [1, 2).
@@ -165,12 +168,9 @@ fn get_mantissa(env: &mut FpEnv, format: Format, bits: u64, control: u8) -> u64 
     let exponent = match interval {
         INTERVAL_ONE_TO_TWO => 0,
         INTERVAL_HALF_TO_TWO => {
-            // [0.5, 2): values in [1, 2) with the leading fraction bit set map to [0.5, 1)
-            if fraction >> (format.fraction_bits - 1) != 0 {
-                -1
-            } else {
-                0
-            }
+            // [0.5, 2): the exponent's parity picks the half, not the fraction. An odd unbiased
+            // exponent maps to [0.5, 1), an even one stays in [1, 2): -1.5 gives 1.5.
+            -(value.exponent & 1)
         }
         INTERVAL_HALF_TO_ONE => -1,
         _ => {
@@ -185,7 +185,10 @@ fn get_mantissa(env: &mut FpEnv, format: Format, bits: u64, control: u8) -> u64 
 /// x * 2^floor(y), the semantics of vscalef including the special-value table.
 fn scale_float(env: &mut FpEnv, format: Format, a: u64, b: u64) -> u64 {
     let x = unpack(env, format, a);
+    // The denormal operand is checked on src1 only (SDM, VSCALEFPS).
+    let before = env.flags;
     let y = unpack(env, format, b);
+    forget_denormal(env, before);
     if x.is_nan() || y.is_nan() {
         if x.kind == Kind::SignalingNan || y.kind == Kind::SignalingNan {
             env.flags |= FLAG_INVALID;
@@ -219,6 +222,11 @@ fn scale_float(env: &mut FpEnv, format: Format, a: u64, b: u64) -> u64 {
     } else if y.exponent < 0 {
         // |y| < 1: floor is 0 for positive values and -1 for negative ones
         if y.sign { -1 } else { 0 }
+    } else if y.exponent >= format.fraction_bits as i32 {
+        // Already an integer: the significand's bits all lie above the binary point. Below the
+        // clamp above, so the shift stays small (at most 39 - 23 for a single).
+        let integer = (y.significand << (y.exponent - format.fraction_bits as i32)) as i64;
+        if y.sign { -integer } else { integer }
     } else {
         let shift = format.fraction_bits as i32 - y.exponent;
         let integer = (y.significand >> shift) as i64;
@@ -285,6 +293,28 @@ fn round_scaled(env: &mut FpEnv, format: Format, bits: u64, immediate: u8) -> u6
     sign_bits | (exponent_field << format.fraction_bits) | fraction
 }
 
+/// vreduce: `bits` minus itself rounded as vrndscale would. Only invalid and (unless the
+/// immediate suppresses it) precision come out, never denormal or underflow, and precision only
+/// when the difference itself is inexact: the rounding is an intermediate step. The subtraction
+/// rounds in the immediate's mode too, so an exact zero is -0 when rounding down, as on hardware.
+fn reduce_element(env: &mut FpEnv, format: Format, bits: u64, immediate: u8) -> u64 {
+    let before = env.flags;
+    let rounded = round_scaled(env, format, bits, immediate | RNDSCALE_SUPPRESS_PRECISION);
+    let mxcsr_rounding = env.rounding;
+    if immediate & RNDSCALE_USE_MXCSR == 0 {
+        env.rounding = (immediate & RNDSCALE_MODE_MASK) as u32;
+    }
+    let difference = arithmetic(env, format, Arithmetic::Subtract, bits, rounded);
+    env.rounding = mxcsr_rounding;
+    let reported = if immediate & RNDSCALE_SUPPRESS_PRECISION != 0 {
+        FLAG_INVALID
+    } else {
+        FLAG_INVALID | FLAG_PRECISION
+    };
+    env.flags = before | env.flags & reported;
+    difference
+}
+
 /// vfpclass: whether the value falls into any class `selector` names.
 fn classify(format: Format, bits: u64, selector: u8) -> bool {
     // Classification looks at the raw encoding: DAZ does not apply.
@@ -332,7 +362,10 @@ fn fixup_element(
     table: u64,
     immediate: u8,
 ) -> u64 {
+    // vfixupimm raises only invalid and divide-by-zero, and only as the immediate asks.
+    let before = env.flags;
     let value = unpack(env, format, source);
+    forget_denormal(env, before);
     let one = (format.bias() as u64) << format.fraction_bits;
     let token = match value.kind {
         Kind::QuietNan => TOKEN_QNAN,
@@ -380,7 +413,9 @@ fn fixup_element(
     match response {
         0 => old,
         1 => value.bits,
-        2 => value.bits | format.quiet_bit(),
+        // QNaN(src): a NaN keeps its payload; any other value has its exponent forced to all
+        // ones, so 0x1d53550a gives 0x7fd3550a on hardware.
+        2 => value.bits | format.exponent_mask() << format.fraction_bits | format.quiet_bit(),
         3 => format.indefinite(),
         4 => format.infinity(true),
         5 => format.infinity(false),
@@ -552,12 +587,13 @@ impl Cpu {
             }
             (OPCODE_MAP_0F3A, 0x55, P66) => {
                 let immediate = i.imm as u8;
+                // The bits above the element come from src1 (vvvv), as for any other scalar.
                 self.fp_scalar(
                     i,
                     next,
                     format,
                     Rounding::Sae,
-                    true,
+                    false,
                     move |env, source, table, old| {
                         fixup_element(env, format, old, source, table, immediate)
                     },
@@ -589,8 +625,7 @@ impl Cpu {
                 let mut shape = OpShape::elementwise(element).unary();
                 shape.rounding = Rounding::Sae;
                 self.fp_packed(i, next, shape, format, move |env, _, b, _| {
-                    let rounded = round_scaled(env, format, b, immediate);
-                    arithmetic(env, format, Arithmetic::Subtract, b, rounded)
+                    reduce_element(env, format, b, immediate)
                 })?;
             }
             (OPCODE_MAP_0F3A, 0x57, P66) => {
@@ -601,10 +636,7 @@ impl Cpu {
                     format,
                     Rounding::Sae,
                     false,
-                    move |env, _, b, _| {
-                        let rounded = round_scaled(env, format, b, immediate);
-                        arithmetic(env, format, Arithmetic::Subtract, b, rounded)
-                    },
+                    move |env, _, b, _| reduce_element(env, format, b, immediate),
                 )?;
             }
             (OPCODE_MAP_0F3A, 0x50, P66) => {
@@ -680,17 +712,35 @@ impl Cpu {
         upper_from_destination: bool,
         f: impl Fn(&mut FpEnv, u64, u64, u64) -> u64,
     ) -> ExecResult<()> {
+        self.fp_scalar_resized(i, next, format, format, rounding, upper_from_destination, f)
+    }
+
+    /// `fp_scalar` for an r/m operand of a different size than the result (vcvtss2sd and
+    /// vcvtsd2ss): only the result's own bytes of the low element are replaced, the rest of the
+    /// low lane still comes from vvvv.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fp_scalar_resized(
+        &mut self,
+        i: &Insn,
+        next: u64,
+        source: Format,
+        format: Format,
+        rounding: Rounding,
+        upper_from_destination: bool,
+        f: impl Fn(&mut FpEnv, u64, u64, u64) -> u64,
+    ) -> ExecResult<()> {
         let element = format.bytes() as usize;
+        let source_element = source.bytes() as usize;
         if i.evex_b && i.md == 3 && rounding == Rounding::None {
             return Err(Exception::invalid_opcode());
         }
         let shape = RmShape {
-            bytes: element,
-            element,
+            bytes: source_element,
+            element: source_element,
             broadcast: false,
             suppress: None,
         };
-        let b = self.fetch_rm(i, next, shape)?[0] as u64 & size_mask(element);
+        let b = self.fetch_rm(i, next, shape)?[0] as u64 & size_mask(source_element);
         let first = self.zmm(i.vex_v as usize)[0];
         let old = self.zmm(i.reg as usize)[0];
         let base = if upper_from_destination { old } else { first };

@@ -154,7 +154,8 @@ impl Cpu {
                 self.exec_vector_op(
                     i,
                     next,
-                    OpShape::elementwise(size).unary(),
+                    // the r/m operand is the data being shuffled, so masked elements still load
+                    OpShape::elementwise(size).unary().crossing(),
                     |_, _, _, source, bytes| {
                         let per_lane = LANE_BYTES / size;
                         Ok(build(bytes, size, |k| {

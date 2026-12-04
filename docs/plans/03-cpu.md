@@ -23,7 +23,7 @@ Coverage priority (what Linux + Debian userspace uses):
 3. x87: fninit, fld/fst/fstp (m32/m64/m80, st(i)), fild/fistp, fadd/fsub/fmul/fdiv family, fxch, fchs/fabs, fcom/fucom(i)(p), fnstcw/fldcw/fnstsw, fxsave/fxrstor, fwait; transcendentals later via host libm with documented precision loss.
 4. Unimplemented opcode → #UD, with a one-shot log through the log hook (opcode bytes + rip).
 
-This list is the v1 plan. Since then: `lock` is atomic (a compare-exchange with threads, 22), `xgetbv` and the XSAVE family exist ("XSAVE and RDRAND"), rdtscp is in ("RDTSCP"), sysenter/sysexit and call gates run outside long mode (15), and the x87 transcendentals are in (f64, see "State").
+This list is the v1 plan. Since then: `lock` is atomic (a compare-exchange with threads, 22), `xgetbv` and the XSAVE family exist ("XSAVE and RDRAND"), rdtscp is in ("RDTSCP"), sysenter/sysexit and call gates run outside long mode (15), the x87 transcendentals are in (f64, see "State"), and fxtract, fbld and fbstp are in, exact on the 80-bit values (37).
 
 0F 18–1F: NOP hint space (prefetch, ENDBR64 `F3 0F 1E FA`, multi-byte nops).
 

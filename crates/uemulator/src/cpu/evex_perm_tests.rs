@@ -936,32 +936,33 @@ mod extensions {
             ((y << 16 | x) >> 3) & 0xffff
         });
         assert_eq!(h.cpu.zmm(0), want, "vpshrdw");
-        // variable forms: vvvv is the count, the destination the first operand
-        let (old, counts, b, h) = run3(VPSHLDVD, 0x9d);
+        // variable forms: the destination is one half of the concatenation, vvvv the other, and
+        // r/m holds the counts (checked against hardware by the hwcorpus avx512 cases)
+        let (old, a, counts, h) = run3(VPSHLDVD, 0x9d);
         let want = build(64, 4, |k| {
             let n = element(&counts, 4, k) & 31;
-            let wide = element(&old, 4, k) << 32 | element(&b, 4, k);
+            let wide = element(&old, 4, k) << 32 | element(&a, 4, k);
             ((wide << n) >> 32) & 0xffff_ffff
         });
         assert_eq!(h.cpu.zmm(0), want, "vpshldvd");
-        let (old, counts, b, h) = run3(VPSHRDVQ, 0x9e);
+        let (old, a, counts, h) = run3(VPSHRDVQ, 0x9e);
         let want = build(64, 8, |k| {
             let n = element(&counts, 8, k) & 63;
-            let wide = (element(&b, 8, k) as u128) << 64 | element(&old, 8, k) as u128;
+            let wide = (element(&a, 8, k) as u128) << 64 | element(&old, 8, k) as u128;
             (wide >> n) as u64
         });
         assert_eq!(h.cpu.zmm(0), want, "vpshrdvq");
-        let (old, counts, b, h) = run3(VPSHLDVW, 0x9f);
+        let (old, a, counts, h) = run3(VPSHLDVW, 0x9f);
         let want = build(64, 2, |k| {
             let n = element(&counts, 2, k) & 15;
-            let wide = element(&old, 2, k) << 16 | element(&b, 2, k);
+            let wide = element(&old, 2, k) << 16 | element(&a, 2, k);
             ((wide << n) >> 16) & 0xffff
         });
         assert_eq!(h.cpu.zmm(0), want, "vpshldvw");
-        let (old, counts, b, h) = run3(VPSHRDVD, 0xa0);
+        let (old, a, counts, h) = run3(VPSHRDVD, 0xa0);
         let want = build(64, 4, |k| {
             let n = element(&counts, 4, k) & 31;
-            let wide = element(&b, 4, k) << 32 | element(&old, 4, k);
+            let wide = element(&a, 4, k) << 32 | element(&old, 4, k);
             (wide >> n) & 0xffff_ffff
         });
         assert_eq!(h.cpu.zmm(0), want, "vpshrdvd");

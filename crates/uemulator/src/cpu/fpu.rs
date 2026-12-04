@@ -27,6 +27,10 @@ const EXT_SIGN_BYTE: usize = 9;
 const EXT_SIGN_BYTE_BIT: u8 = 0x80;
 /// Bit 63 of the significand: the explicit integer bit, set in every normalised value.
 const EXT_INTEGER_BIT: u64 = 1 << 63;
+/// The top fraction bit: set in a quiet NaN.
+const EXT_QUIET_BIT: u64 = 1 << 62;
+/// The "real indefinite": the quiet NaN the x87 produces for an invalid operation.
+const EXT_INDEFINITE: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff];
 /// Distance from the f64 fraction (52 bits) up to the extended fraction (63 bits).
 const F64_FRACTION_TO_EXT_SHIFT: u32 = 11;
 const F64_EXPONENT_BIAS: i32 = 1023;
@@ -182,6 +186,37 @@ fn classify(raw: [u8; 10]) -> ExtClass {
     }
 }
 
+/// fxtract's two results, the unbiased exponent as a value and the significand with the source's
+/// sign scaled into [1, 2). Done on the raw bits so the significand keeps all 64 bits. A zero
+/// gives -infinity and the zero (divide-by-zero, which is not signalled here), an infinity gives
+/// +infinity and itself, and a NaN is quieted into both (SDM, FXTRACT).
+fn extract(raw: [u8; 10]) -> ([u8; 10], [u8; 10]) {
+    let mut significand = u64::from_le_bytes(raw[..8].try_into().unwrap());
+    let sign = u16::from_le_bytes([raw[8], raw[9]]) & EXT_SIGN;
+    let biased = (u16::from_le_bytes([raw[8], raw[9]]) & !EXT_SIGN) as i32;
+    let exponent = match classify(raw) {
+        ExtClass::Zero => return (f64_to_ext(f64::NEG_INFINITY), raw),
+        ExtClass::Infinity => return (f64_to_ext(f64::INFINITY), raw),
+        ExtClass::Nan => {
+            let mut quiet = raw;
+            quiet[..8].copy_from_slice(&(significand | EXT_QUIET_BIT).to_le_bytes());
+            return (quiet, quiet);
+        }
+        ExtClass::Unsupported => return (EXT_INDEFINITE, EXT_INDEFINITE),
+        ExtClass::Normal => biased - EXT_EXPONENT_BIAS,
+        ExtClass::Denormal => {
+            // Exponent field 0 means 2^(1 - bias); normalise the significand below it.
+            let shift = significand.leading_zeros();
+            significand <<= shift;
+            1 - EXT_EXPONENT_BIAS - shift as i32
+        }
+    };
+    let mut mantissa = [0u8; 10];
+    mantissa[..8].copy_from_slice(&significand.to_le_bytes());
+    mantissa[8..].copy_from_slice(&(sign | EXT_EXPONENT_BIAS as u16).to_le_bytes());
+    (f64_to_ext(exponent as f64), mantissa)
+}
+
 /// Rounds to an integral value according to an FCW.RC field value (bits above 1:0 are ignored).
 fn round_to_integral(v: f64, rounding_control: u16) -> f64 {
     match rounding_control & ROUNDING_CONTROL_MASK {
@@ -190,6 +225,61 @@ fn round_to_integral(v: f64, rounding_control: u16) -> f64 {
         ROUND_UP => v.ceil(),
         _ => v.trunc(),
     }
+}
+
+/// Packed BCD as fbld and fbstp see it: 18 digits, two per byte from the least significant, then
+/// a byte whose top bit is the sign.
+const BCD_BYTES: usize = 10;
+const BCD_DIGIT_BYTES: usize = 9;
+const BCD_SIGN_BIT: u8 = 0x80;
+/// One past the largest 18-digit value. Exact as an f64, unlike 10^18 - 1, which rounds up to it.
+const BCD_LIMIT: f64 = 1e18;
+/// What fbstp stores for a NaN, an infinity or a value of more than 18 digits, with invalid
+/// masked: the same bit pattern as the extended-precision indefinite.
+const BCD_INDEFINITE: [u8; BCD_BYTES] = EXT_INDEFINITE;
+
+/// fbld: the integer is exact in 80 bits (at most 60 significant bits), so it is built directly
+/// rather than through f64. A nibble above 9 is undefined; it is weighted like a digit here.
+fn bcd_to_ext(bcd: [u8; BCD_BYTES]) -> [u8; 10] {
+    let magnitude = bcd[..BCD_DIGIT_BYTES]
+        .iter()
+        .rev()
+        .fold(0u64, |value, byte| {
+            value * 100 + (byte >> 4) as u64 * 10 + (byte & 0xf) as u64
+        });
+    let sign = if bcd[BCD_DIGIT_BYTES] & BCD_SIGN_BIT != 0 {
+        EXT_SIGN
+    } else {
+        0
+    };
+    let mut raw = [0u8; 10];
+    let sign_and_exponent = if magnitude == 0 {
+        sign
+    } else {
+        let shift = magnitude.leading_zeros();
+        raw[..8].copy_from_slice(&(magnitude << shift).to_le_bytes());
+        sign | (EXT_EXPONENT_BIAS + 63 - shift as i32) as u16
+    };
+    raw[8..].copy_from_slice(&sign_and_exponent.to_le_bytes());
+    raw
+}
+
+/// fbstp: `value` rounded under `rounding_control` to at most 18 decimal digits.
+fn ext_to_bcd(value: f64, rounding_control: u16) -> [u8; BCD_BYTES] {
+    let rounded = round_to_integral(value, rounding_control);
+    if !rounded.is_finite() || rounded.abs() >= BCD_LIMIT {
+        return BCD_INDEFINITE;
+    }
+    let mut magnitude = rounded.abs() as u64;
+    let mut bcd = [0u8; BCD_BYTES];
+    for byte in bcd[..BCD_DIGIT_BYTES].iter_mut() {
+        *byte = (magnitude % 10) as u8 | ((magnitude / 10 % 10) as u8) << 4;
+        magnitude /= 100;
+    }
+    if rounded.is_sign_negative() {
+        bcd[BCD_DIGIT_BYTES] = BCD_SIGN_BIT;
+    }
+    bcd
 }
 
 /// Width in bytes of the words of the fnstenv/fnsave image: 2 with a 16-bit operand size.
@@ -284,8 +374,9 @@ impl Cpu {
         } else {
             ZF
         };
+        // OF, SF and AF are cleared, not left alone (SDM, FCOMI).
         let current = self.eflags_full();
-        self.set_eflags_arith((current & !(ZF | PF | CF)) | flags);
+        self.set_eflags_arith((current & !(ZF | PF | CF | OF | SF | AF)) | flags);
     }
 
     /// Arithmetic selected by ModRM.reg of the D8/DC/DE/DA groups: 0 add, 1 mul, 4 sub, 5 subr,
@@ -428,6 +519,12 @@ impl Cpu {
                     }
                     // fprem1 (quotient rounded to nearest) and fprem (truncated). The remainder is
                     // always computed in one step, so C2 stays clear; C0,C3,C1 = quotient bits 2,1,0.
+                    // fxtract: ST(0) becomes its exponent, then its significand is pushed
+                    0xf4 => {
+                        let (exponent, significand) = extract(self.st_raw(0));
+                        self.set_st_raw(0, exponent);
+                        self.fpush_raw(significand);
+                    }
                     0xf5 | 0xf8 => {
                         let (a, b) = (self.st_val(0), self.st_val(1));
                         let q = if i.modrm == 0xf8 {
@@ -728,8 +825,22 @@ impl Cpu {
                 7 => self.write(a, 2, self.fsw as u64)?,
                 _ => return Err(self.unimplemented_opcode(i)),
             },
-            // df: fild/fist/fistp/fisttp m16, fild/fistp m64 (bcd forms are not implemented)
+            // df: fild/fist/fistp/fisttp m16, fbld, fild m64, fbstp, fistp m64
             _ => match r {
+                4 => {
+                    let mut bcd = [0u8; BCD_BYTES];
+                    for (offset, byte) in bcd.iter_mut().enumerate() {
+                        *byte = self.read(a + offset as u64, 1)? as u8;
+                    }
+                    self.fpush_raw(bcd_to_ext(bcd));
+                }
+                6 => {
+                    let bcd = ext_to_bcd(self.st_val(0), self.fcw >> FCW_ROUNDING_CONTROL_SHIFT);
+                    for (offset, byte) in bcd.iter().enumerate() {
+                        self.write(a + offset as u64, 1, *byte as u64)?;
+                    }
+                    self.fpop();
+                }
                 0 => {
                     let v = self.read(a, 2)? as u16 as i16 as f64;
                     self.fpush(v);
@@ -2152,16 +2263,72 @@ mod fpu_tests {
         }
 
         #[test]
-        fn bcd_loads_and_stores_are_not_implemented_documented_limitation() {
-            // fbld [rsi]
-            // fld1
-            // fbstp [rdi]
-            for code in [
-                program(&[&[0xdf, 0x26]]),
-                program(&[&[0xd9, 0xe8], &[0xdf, 0x37]]),
+        fn fxtract_splits_exponent_and_significand_exactly() {
+            // fld tbyte ptr [rsi]; fxtract; fstp tbyte ptr [rdi]; fstp tbyte ptr [rdi + 10]
+            let code = program(&[
+                &[0xdb, 0x2e],
+                &[0xd9, 0xf4],
+                &[0xdb, 0x3f],
+                &[0xdb, 0x7f, 0x0a],
+            ]);
+            // -(1 + 2^-63) * 2^5: the low significand bit would not survive an f64
+            let value = [1, 0, 0, 0, 0, 0, 0, 0x80, 0x04, 0xc0];
+            let h = run_ok(&code, |h| {
+                init(h);
+                h.write(DATA, &value);
+            });
+            assert_eq!(h.read(OUT, 10), [1, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0xbf]);
+            assert_eq!(h.read(OUT + 10, 10), f64_to_ext(5.0));
+            // a denormal is normalised first: 2^-16445 has exponent -16445
+            let h = run_ok(&code, |h| {
+                init(h);
+                h.write(DATA, &EXT_DENORMAL);
+            });
+            assert_eq!(h.read(OUT, 10), EXT_ONE);
+            assert_eq!(h.read(OUT + 10, 10), f64_to_ext(-16445.0));
+            let h = run_ok(&code, |h| {
+                init(h);
+                h.write(DATA, &EXT_NEG_ZERO);
+            });
+            assert_eq!(h.read(OUT, 10), EXT_NEG_ZERO);
+            assert_eq!(h.read(OUT + 10, 10), EXT_NEG_INFINITY);
+        }
+
+        #[test]
+        fn fbld_loads_eighteen_digits_exactly() {
+            // fbld [rsi]; fstp tbyte ptr [rdi]
+            let code = program(&[&[0xdf, 0x26], &[0xdb, 0x3f]]);
+            // -987654321098765432: 60 significant bits, more than an f64 holds
+            let bcd = [0x32, 0x54, 0x76, 0x98, 0x10, 0x32, 0x54, 0x76, 0x98, 0x80];
+            let h = run_ok(&code, |h| {
+                init(h);
+                h.write(DATA, &bcd);
+            });
+            let magnitude = 987_654_321_098_765_432u64;
+            let shift = magnitude.leading_zeros();
+            let mut expected = (magnitude << shift).to_le_bytes().to_vec();
+            expected.extend_from_slice(&(0x8000u16 | (16383 + 63 - shift) as u16).to_le_bytes());
+            assert_eq!(h.read(OUT, 10), expected);
+        }
+
+        #[test]
+        fn fbstp_rounds_per_fcw_and_pops() {
+            // fld qword ptr [rsi]; fbstp [rdi]
+            let code = program(&[&[0xdd, 0x06], &[0xdf, 0x37]]);
+            for (value, control, digits) in [
+                (-1234.5, RC_NEAREST, [0x34, 0x12, 0, 0, 0, 0, 0, 0, 0, 0x80]),
+                (1234.5, RC_UP, [0x35, 0x12, 0, 0, 0, 0, 0, 0, 0, 0]),
+                (-0.0, RC_NEAREST, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80]),
+                (1e18, RC_NEAREST, BCD_INDEFINITE),
+                (f64::NAN, RC_NEAREST, BCD_INDEFINITE),
             ] {
-                let (_, stop) = run_with(&code, |_| {});
-                assert_eq!(stop, invalid_opcode());
+                let h = run_ok(&code, |h| {
+                    init(h);
+                    put_f64s(h, &[value]);
+                    set_control_word(h, control);
+                });
+                assert_eq!(h.read(OUT, 10), digits, "{value}");
+                assert_eq!(h.cpu.ftw, 0, "popped");
             }
         }
     }
@@ -3013,14 +3180,6 @@ mod fpu_tests {
             let h = run_binary(&[0xd9, 0xf8], 2.0, 5.5);
             assert_eq!(st(&h, 1), 2.0);
             assert_eq!(top(&h), 6);
-        }
-
-        #[test]
-        fn fxtract_is_not_implemented_documented_limitation() {
-            // fld1
-            // fxtract
-            let (_, stop) = run_with(&program(&[&[0xd9, 0xe8], &[0xd9, 0xf4]]), |_| {});
-            assert_eq!(stop, invalid_opcode());
         }
 
         #[test]

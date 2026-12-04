@@ -152,7 +152,10 @@ impl Cpu {
                     }))
                 })?;
             }
-            // vpshldv/vpshrdv: concatenate-and-shift by per-element counts (VBMI2)
+            // vpshldv/vpshrdv: concatenate-and-shift by per-element counts (VBMI2). The
+            // destination is one half of the concatenation and vvvv the other; the counts come
+            // from r/m (SDM vol. 2, VPSHLDV: "concatenate xmm1 and xmm2, ... shifted left by
+            // value in xmm3/m128").
             (OPCODE_MAP_0F38, 0x70..=0x73) => {
                 let element_bytes = if opcode & 1 == 0 { 2 } else { size };
                 if opcode & 1 == 0 && !wide {
@@ -163,7 +166,7 @@ impl Cpu {
                     i,
                     next,
                     OpShape::elementwise(element_bytes),
-                    |_, old, counts, other, bytes| {
+                    |_, old, other, counts, bytes| {
                         Ok(build(bytes, element_bytes, |k| {
                             let bits = element_bytes as u32 * 8;
                             let n = element(counts, element_bytes, k) as u32 % bits;

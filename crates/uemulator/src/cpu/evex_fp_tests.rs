@@ -858,9 +858,10 @@ mod range_and_class {
             h.cpu.set_zmm(1, singles(&[0.0, 6.0]));
             h.cpu.set_zmm(2, singles(&[f32::from_bits(0x0000_0a00)]));
         });
-        // token 2 (zero) -> response 0xa = +1.0; the upper element is the destination's
+        // token 2 (zero) -> response 0xa = +1.0; the upper element is src1's (vvvv), as for
+        // every scalar form, not the destination's
         assert_eq!(f32_at(&h.cpu.zmm(0), 0), 1.0);
-        assert_eq!(f32_at(&h.cpu.zmm(0), 1), 4.0);
+        assert_eq!(f32_at(&h.cpu.zmm(0), 1), 6.0);
     }
 }
 

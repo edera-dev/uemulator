@@ -791,6 +791,7 @@ fn the_256_bit_only_instructions_fault_with_vex_l_clear() {
 // ---- FMA, F16C and the VEX compare predicates ----
 
 const MXCSR_INVALID: u32 = 1;
+const MXCSR_DENORMAL: u32 = 1 << 1;
 const MXCSR_PRECISION: u32 = 1 << 5;
 const MXCSR_UNDERFLOW: u32 = 1 << 4;
 const MXCSR_OVERFLOW: u32 = 1 << 3;
@@ -1357,8 +1358,19 @@ fn vcvtph2ps_converts_every_half_exactly() {
     assert_eq!(h.cpu.mxcsr & MXCSR_INVALID, MXCSR_INVALID);
 }
 
-/// Independent reference for single -> half: search the table of all half values.
+/// Independent reference for single -> half. A subnormal single raises the denormal-operand flag
+/// (hardware does, though DAZ does not apply), whatever the rounding does.
 fn reference_single_to_half(x: f32, rounding: u32) -> (u16, u32) {
+    let (half, flags) = reference_rounded_half(x, rounding);
+    if x.is_subnormal() {
+        (half, flags | MXCSR_DENORMAL)
+    } else {
+        (half, flags)
+    }
+}
+
+/// The rounding half of `reference_single_to_half`: search the table of all half values.
+fn reference_rounded_half(x: f32, rounding: u32) -> (u16, u32) {
     let sign = if x.is_sign_negative() { 0x8000u16 } else { 0 };
     if x.is_nan() {
         let payload = ((x.to_bits() >> 13) & 0x3ff) as u16;

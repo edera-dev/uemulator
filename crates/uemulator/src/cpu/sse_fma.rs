@@ -68,20 +68,25 @@ pub(super) fn soft_fused_lane(
     negate_product: bool,
     sign: FmaSign,
 ) -> u64 {
-    let unpacked = sources.map(|bits| unpack(env, format, bits));
-    if unpacked.iter().any(Unpacked::is_nan) {
-        if unpacked.iter().any(|u| u.kind == Kind::SignalingNan) {
-            env.flags |= FLAG_INVALID;
-        }
-        let first = unpacked.iter().find(|u| u.is_nan()).unwrap();
-        return first.bits | format.quiet_bit();
-    }
-    let [op1, op2, op3] = unpacked;
+    let before = env.flags;
+    let [op1, op2, op3] = sources.map(|bits| unpack(env, format, bits));
     let (x, y, z) = match form {
         FmaForm::Form132 => (op1, op3, op2),
         FmaForm::Form213 => (op2, op1, op3),
         FmaForm::Form231 => (op2, op3, op1),
     };
+    // The NaN returned is the first one among the multiplicands then the addend, in the order
+    // the form names them, not in encoding order: hardware gives vfmsub213ps with NaNs in both
+    // the destination and src2 the src2 one.
+    let ordered = [x, y, z];
+    if ordered.iter().any(Unpacked::is_nan) {
+        forget_denormal(env, before);
+        if ordered.iter().any(|u| u.kind == Kind::SignalingNan) {
+            env.flags |= FLAG_INVALID;
+        }
+        let first = ordered.iter().find(|u| u.is_nan()).unwrap();
+        return first.bits | format.quiet_bit();
+    }
     let product_sign = (x.sign != y.sign) != negate_product;
     let addend_sign = z.sign != (sign == FmaSign::Subtract);
     let product_is_infinite = x.kind == Kind::Infinity || y.kind == Kind::Infinity;
@@ -173,7 +178,8 @@ pub(super) fn half_to_single(half: u16) -> (u32, bool) {
 }
 
 /// Single to half under `rounding` (an MXCSR.RC value). Returns the half and the exception flags.
-/// Denormal inputs are not flushed (DAZ and FTZ do not apply to F16C).
+/// Denormal inputs are not flushed (DAZ and FTZ do not apply to F16C), but they do raise the
+/// denormal-operand flag, as on hardware.
 pub(super) fn single_to_half(single: u32, rounding: u32) -> (u16, u32) {
     let sign = ((single >> 31) as u16) << 15;
     let negative = single >> 31 != 0;
@@ -229,6 +235,9 @@ pub(super) fn single_to_half(single: u32, rounding: u32) -> (u16, u32) {
     };
     let kept = kept + round_up as u64;
     let mut flags = if inexact { FLAG_PRECISION } else { 0 };
+    if exponent_field == 0 {
+        flags |= FLAG_DENORMAL;
+    }
     let bits = if tiny {
         if inexact {
             flags |= FLAG_UNDERFLOW;
