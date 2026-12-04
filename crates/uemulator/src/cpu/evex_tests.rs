@@ -1240,6 +1240,31 @@ mod rounding {
         }
     }
 
+    // Only the two-lane passes gather flags: a single-lane VEX form whose destination is
+    // outside the vector file (RFLAGS for vcomiss, a GPR for vcvttss2si) must fault before
+    // writing it, exactly as its legacy kernel does.
+    #[test]
+    fn an_unmasked_vex_scalar_exception_writes_neither_rflags_nor_a_gpr() {
+        const VCOMISS: &[u8] = &[0xc5, 0xf8, 0x2f, 0xc1, 0xf4]; // vcomiss xmm0, xmm1
+        const VCVTTSS2SI: &[u8] = &[0xc5, 0xfa, 0x2c, 0xc1, 0xf4]; // vcvttss2si eax, xmm1
+        const MXCSR_INVALID_UNMASKED: u32 = 0x1f80 & !(1 << 7);
+        const UNTOUCHED: u64 = 0x1234_5678;
+        for code in [VCOMISS, VCVTTSS2SI] {
+            let mut h = rig(code);
+            h.cpu.mxcsr = MXCSR_INVALID_UNMASKED;
+            h.cpu.cr4 |= crate::cpu::sys::CR4_OSXMMEXCPT;
+            h.cpu.set_zmm(1, [f32::NAN.to_bits() as u128, 0, 0, 0]);
+            h.cpu.gpr[crate::testkit::RAX] = UNTOUCHED;
+            let rflags = h.cpu.eflags_full();
+            assert!(
+                matches!(h.run(10), Stop::Fault { vector: 19, .. }),
+                "{code:02x?}"
+            );
+            assert_eq!(h.cpu.eflags_full(), rflags, "{code:02x?}");
+            assert_eq!(h.cpu.gpr[crate::testkit::RAX], UNTOUCHED, "{code:02x?}");
+        }
+    }
+
     #[test]
     fn sae_only_instructions_keep_the_mxcsr_rounding() {
         let h = run(VMAXPS_SAE, |h| {

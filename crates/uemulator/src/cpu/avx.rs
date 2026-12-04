@@ -302,7 +302,16 @@ impl Cpu {
             return Err(Exception::invalid_opcode());
         }
         let snapshot = (self.xmm, self.ymm_hi, self.zmm_hi);
-        let result = self.gathering_fp_flags(|cpu| cpu.run_vex_passes(i, next, form));
+        // Two lanes commit their flags together, so a later lane's unmasked exception cannot
+        // leave an earlier lane's flag behind. One lane must not gather: a form whose
+        // destination is outside the vector file (vcomiss writes RFLAGS, vcvtss2si a GPR) has
+        // to fault in its kernel before writing it, and the rollback below covers only the
+        // vector registers.
+        let result = if i.vex_l && form.width == Width::Pair {
+            self.gathering_fp_flags(|cpu| cpu.run_vex_passes(i, next, form))
+        } else {
+            self.run_vex_passes(i, next, form)
+        };
         self.vex_active = false;
         if let Err(error) = result {
             // A fault in the second lane must not leave the first one written.
