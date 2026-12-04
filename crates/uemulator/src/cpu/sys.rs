@@ -46,6 +46,8 @@ const PRED_CMD_WRITABLE: u64 = PRED_CMD_IBPB | PRED_CMD_SBPB;
 // CR0_PE/MP/ET/PG, CR4_PAE and EFER_LME/LMA/NXE live in cpu/mod.rs.
 pub(crate) const CR0_EM: u64 = 1 << 2;
 pub(crate) const CR0_TS: u64 = 1 << 3;
+/// Native x87 error reporting: #MF instead of the PC's FERR# interrupt.
+pub(crate) const CR0_NE: u64 = 1 << 5;
 const CR0_NW: u64 = 1 << 29;
 const CR0_CD: u64 = 1 << 30;
 

@@ -1590,11 +1590,13 @@ impl Cpu {
                     self.write_gpr(2, 2, true, v)
                 }
             },
-            // fwait: #NM when both CR0.MP and CR0.TS are set
+            // fwait: #NM when both CR0.MP and CR0.TS are set, else #MF for a pending unmasked
+            // x87 exception
             0x9b => {
                 if self.cr0 & (CR0_MP | CR0_TS) == (CR0_MP | CR0_TS) {
                     return Err(Exception::device_not_available());
                 }
+                self.x87_pending_check()?;
             }
             // pushf: the pushed image has RF and VM clear
             0x9c => {

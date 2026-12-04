@@ -9,7 +9,6 @@ use super::Corpus;
 static CORPUS: Corpus = Corpus::new("x87", include_bytes!("data/x87.bin"));
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_0() {
     CORPUS.check(0);
 }
@@ -20,19 +19,16 @@ fn x87_1() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_2() {
     CORPUS.check(2);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_3() {
     CORPUS.check(3);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_4() {
     CORPUS.check(4);
 }
@@ -48,55 +44,46 @@ fn x87_6() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_7() {
     CORPUS.check(7);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_8() {
     CORPUS.check(8);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_9() {
     CORPUS.check(9);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_10() {
     CORPUS.check(10);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_11() {
     CORPUS.check(11);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_12() {
     CORPUS.check(12);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_13() {
     CORPUS.check(13);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_14() {
     CORPUS.check(14);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_15() {
     CORPUS.check(15);
 }
@@ -107,103 +94,86 @@ fn x87_16() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_17() {
     CORPUS.check(17);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_18() {
     CORPUS.check(18);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_19() {
     CORPUS.check(19);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_20() {
     CORPUS.check(20);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_21() {
     CORPUS.check(21);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_22() {
     CORPUS.check(22);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_23() {
     CORPUS.check(23);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_24() {
     CORPUS.check(24);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_25() {
     CORPUS.check(25);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_26() {
     CORPUS.check(26);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_27() {
     CORPUS.check(27);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_28() {
     CORPUS.check(28);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_29() {
     CORPUS.check(29);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_30() {
     CORPUS.check(30);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_31() {
     CORPUS.check(31);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_32() {
     CORPUS.check(32);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_33() {
     CORPUS.check(33);
 }
@@ -214,115 +184,96 @@ fn x87_34() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_35() {
     CORPUS.check(35);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_36() {
     CORPUS.check(36);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_37() {
     CORPUS.check(37);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_38() {
     CORPUS.check(38);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_39() {
     CORPUS.check(39);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_40() {
     CORPUS.check(40);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_41() {
     CORPUS.check(41);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_42() {
     CORPUS.check(42);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_43() {
     CORPUS.check(43);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_44() {
     CORPUS.check(44);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_45() {
     CORPUS.check(45);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_46() {
     CORPUS.check(46);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_47() {
     CORPUS.check(47);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_48() {
     CORPUS.check(48);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_49() {
     CORPUS.check(49);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_50() {
     CORPUS.check(50);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_51() {
     CORPUS.check(51);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_52() {
     CORPUS.check(52);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_53() {
     CORPUS.check(53);
 }
@@ -338,85 +289,71 @@ fn x87_55() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_56() {
     CORPUS.check(56);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_57() {
     CORPUS.check(57);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_58() {
     CORPUS.check(58);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_59() {
     CORPUS.check(59);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_60() {
     CORPUS.check(60);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_61() {
     CORPUS.check(61);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_62() {
     CORPUS.check(62);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_63() {
     CORPUS.check(63);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_64() {
     CORPUS.check(64);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_65() {
     CORPUS.check(65);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_66() {
     CORPUS.check(66);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_67() {
     CORPUS.check(67);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_68() {
     CORPUS.check(68);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_69() {
     CORPUS.check(69);
 }
@@ -427,7 +364,6 @@ fn x87_70() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_71() {
     CORPUS.check(71);
 }
@@ -438,7 +374,6 @@ fn x87_72() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_73() {
     CORPUS.check(73);
 }
@@ -449,43 +384,36 @@ fn x87_74() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_75() {
     CORPUS.check(75);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_76() {
     CORPUS.check(76);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_77() {
     CORPUS.check(77);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_78() {
     CORPUS.check(78);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_79() {
     CORPUS.check(79);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_80() {
     CORPUS.check(80);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_81() {
     CORPUS.check(81);
 }
@@ -496,43 +424,36 @@ fn x87_82() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_83() {
     CORPUS.check(83);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_84() {
     CORPUS.check(84);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_85() {
     CORPUS.check(85);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_86() {
     CORPUS.check(86);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_87() {
     CORPUS.check(87);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_88() {
     CORPUS.check(88);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_89() {
     CORPUS.check(89);
 }
@@ -543,55 +464,46 @@ fn x87_90() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_91() {
     CORPUS.check(91);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_92() {
     CORPUS.check(92);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_93() {
     CORPUS.check(93);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_94() {
     CORPUS.check(94);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_95() {
     CORPUS.check(95);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_96() {
     CORPUS.check(96);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_97() {
     CORPUS.check(97);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_98() {
     CORPUS.check(98);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_99() {
     CORPUS.check(99);
 }
@@ -602,7 +514,6 @@ fn x87_100() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_101() {
     CORPUS.check(101);
 }
@@ -618,7 +529,6 @@ fn x87_103() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_104() {
     CORPUS.check(104);
 }
@@ -629,7 +539,6 @@ fn x87_105() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_106() {
     CORPUS.check(106);
 }
@@ -640,7 +549,6 @@ fn x87_107() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_108() {
     CORPUS.check(108);
 }
@@ -651,13 +559,11 @@ fn x87_109() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_110() {
     CORPUS.check(110);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_111() {
     CORPUS.check(111);
 }
@@ -668,73 +574,61 @@ fn x87_112() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_113() {
     CORPUS.check(113);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_114() {
     CORPUS.check(114);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_115() {
     CORPUS.check(115);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_116() {
     CORPUS.check(116);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_117() {
     CORPUS.check(117);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_118() {
     CORPUS.check(118);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_119() {
     CORPUS.check(119);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_120() {
     CORPUS.check(120);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_121() {
     CORPUS.check(121);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_122() {
     CORPUS.check(122);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_123() {
     CORPUS.check(123);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_124() {
     CORPUS.check(124);
 }
@@ -745,55 +639,46 @@ fn x87_125() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_126() {
     CORPUS.check(126);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_127() {
     CORPUS.check(127);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_128() {
     CORPUS.check(128);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_129() {
     CORPUS.check(129);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_130() {
     CORPUS.check(130);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_131() {
     CORPUS.check(131);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_132() {
     CORPUS.check(132);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_133() {
     CORPUS.check(133);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_134() {
     CORPUS.check(134);
 }
@@ -804,115 +689,96 @@ fn x87_135() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_136() {
     CORPUS.check(136);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_137() {
     CORPUS.check(137);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_138() {
     CORPUS.check(138);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_139() {
     CORPUS.check(139);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_140() {
     CORPUS.check(140);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_141() {
     CORPUS.check(141);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_142() {
     CORPUS.check(142);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_143() {
     CORPUS.check(143);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_144() {
     CORPUS.check(144);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_145() {
     CORPUS.check(145);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_146() {
     CORPUS.check(146);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_147() {
     CORPUS.check(147);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_148() {
     CORPUS.check(148);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_149() {
     CORPUS.check(149);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_150() {
     CORPUS.check(150);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_151() {
     CORPUS.check(151);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_152() {
     CORPUS.check(152);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_153() {
     CORPUS.check(153);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_154() {
     CORPUS.check(154);
 }
@@ -923,91 +789,76 @@ fn x87_155() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_156() {
     CORPUS.check(156);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_157() {
     CORPUS.check(157);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_158() {
     CORPUS.check(158);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_159() {
     CORPUS.check(159);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_160() {
     CORPUS.check(160);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_161() {
     CORPUS.check(161);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_162() {
     CORPUS.check(162);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_163() {
     CORPUS.check(163);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_164() {
     CORPUS.check(164);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_165() {
     CORPUS.check(165);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_166() {
     CORPUS.check(166);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_167() {
     CORPUS.check(167);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_168() {
     CORPUS.check(168);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_169() {
     CORPUS.check(169);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_170() {
     CORPUS.check(170);
 }
@@ -1023,31 +874,26 @@ fn x87_172() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_173() {
     CORPUS.check(173);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_174() {
     CORPUS.check(174);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_175() {
     CORPUS.check(175);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_176() {
     CORPUS.check(176);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_177() {
     CORPUS.check(177);
 }
@@ -1058,13 +904,11 @@ fn x87_178() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_179() {
     CORPUS.check(179);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_180() {
     CORPUS.check(180);
 }
@@ -1080,13 +924,11 @@ fn x87_182() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_183() {
     CORPUS.check(183);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_184() {
     CORPUS.check(184);
 }
@@ -1097,7 +939,6 @@ fn x87_185() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_186() {
     CORPUS.check(186);
 }
@@ -1108,13 +949,11 @@ fn x87_187() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_188() {
     CORPUS.check(188);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_189() {
     CORPUS.check(189);
 }
@@ -1125,7 +964,6 @@ fn x87_190() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_191() {
     CORPUS.check(191);
 }
@@ -1136,13 +974,11 @@ fn x87_192() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_193() {
     CORPUS.check(193);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_194() {
     CORPUS.check(194);
 }
@@ -1153,55 +989,46 @@ fn x87_195() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_196() {
     CORPUS.check(196);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_197() {
     CORPUS.check(197);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_198() {
     CORPUS.check(198);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_199() {
     CORPUS.check(199);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_200() {
     CORPUS.check(200);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_201() {
     CORPUS.check(201);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_202() {
     CORPUS.check(202);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_203() {
     CORPUS.check(203);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_204() {
     CORPUS.check(204);
 }
@@ -1212,43 +1039,36 @@ fn x87_205() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_206() {
     CORPUS.check(206);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_207() {
     CORPUS.check(207);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_208() {
     CORPUS.check(208);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_209() {
     CORPUS.check(209);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_210() {
     CORPUS.check(210);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_211() {
     CORPUS.check(211);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_212() {
     CORPUS.check(212);
 }
@@ -1259,61 +1079,51 @@ fn x87_213() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_214() {
     CORPUS.check(214);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_215() {
     CORPUS.check(215);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_216() {
     CORPUS.check(216);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_217() {
     CORPUS.check(217);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_218() {
     CORPUS.check(218);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_219() {
     CORPUS.check(219);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_220() {
     CORPUS.check(220);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_221() {
     CORPUS.check(221);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_222() {
     CORPUS.check(222);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_223() {
     CORPUS.check(223);
 }
@@ -1324,19 +1134,16 @@ fn x87_224() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_225() {
     CORPUS.check(225);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_226() {
     CORPUS.check(226);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_227() {
     CORPUS.check(227);
 }
@@ -1347,13 +1154,11 @@ fn x87_228() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_229() {
     CORPUS.check(229);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_230() {
     CORPUS.check(230);
 }
@@ -1369,31 +1174,26 @@ fn x87_232() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_233() {
     CORPUS.check(233);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_234() {
     CORPUS.check(234);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_235() {
     CORPUS.check(235);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_236() {
     CORPUS.check(236);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_237() {
     CORPUS.check(237);
 }
@@ -1404,19 +1204,16 @@ fn x87_238() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_239() {
     CORPUS.check(239);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_240() {
     CORPUS.check(240);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_241() {
     CORPUS.check(241);
 }
@@ -1427,19 +1224,16 @@ fn x87_242() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_243() {
     CORPUS.check(243);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_244() {
     CORPUS.check(244);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_245() {
     CORPUS.check(245);
 }
@@ -1450,25 +1244,21 @@ fn x87_246() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_247() {
     CORPUS.check(247);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_248() {
     CORPUS.check(248);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_249() {
     CORPUS.check(249);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_250() {
     CORPUS.check(250);
 }
@@ -1479,7 +1269,6 @@ fn x87_251() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_252() {
     CORPUS.check(252);
 }
@@ -1490,13 +1279,11 @@ fn x87_253() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_254() {
     CORPUS.check(254);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_255() {
     CORPUS.check(255);
 }
@@ -1517,139 +1304,116 @@ fn x87_258() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_259() {
     CORPUS.check(259);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_260() {
     CORPUS.check(260);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_261() {
     CORPUS.check(261);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_262() {
     CORPUS.check(262);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_263() {
     CORPUS.check(263);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_264() {
     CORPUS.check(264);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_265() {
     CORPUS.check(265);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_266() {
     CORPUS.check(266);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_267() {
     CORPUS.check(267);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_268() {
     CORPUS.check(268);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_269() {
     CORPUS.check(269);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_270() {
     CORPUS.check(270);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_271() {
     CORPUS.check(271);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_272() {
     CORPUS.check(272);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_273() {
     CORPUS.check(273);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_274() {
     CORPUS.check(274);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_275() {
     CORPUS.check(275);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_276() {
     CORPUS.check(276);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_277() {
     CORPUS.check(277);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_278() {
     CORPUS.check(278);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_279() {
     CORPUS.check(279);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_280() {
     CORPUS.check(280);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_281() {
     CORPUS.check(281);
 }
@@ -1660,43 +1424,36 @@ fn x87_282() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_283() {
     CORPUS.check(283);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_284() {
     CORPUS.check(284);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_285() {
     CORPUS.check(285);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_286() {
     CORPUS.check(286);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_287() {
     CORPUS.check(287);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_288() {
     CORPUS.check(288);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_289() {
     CORPUS.check(289);
 }
@@ -1707,13 +1464,11 @@ fn x87_290() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_291() {
     CORPUS.check(291);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_292() {
     CORPUS.check(292);
 }
@@ -1724,55 +1479,46 @@ fn x87_293() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_294() {
     CORPUS.check(294);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_295() {
     CORPUS.check(295);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_296() {
     CORPUS.check(296);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_297() {
     CORPUS.check(297);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_298() {
     CORPUS.check(298);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_299() {
     CORPUS.check(299);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_300() {
     CORPUS.check(300);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_301() {
     CORPUS.check(301);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_302() {
     CORPUS.check(302);
 }
@@ -1783,55 +1529,46 @@ fn x87_303() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_304() {
     CORPUS.check(304);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_305() {
     CORPUS.check(305);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_306() {
     CORPUS.check(306);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_307() {
     CORPUS.check(307);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_308() {
     CORPUS.check(308);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_309() {
     CORPUS.check(309);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_310() {
     CORPUS.check(310);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_311() {
     CORPUS.check(311);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_312() {
     CORPUS.check(312);
 }
@@ -1842,31 +1579,26 @@ fn x87_313() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_314() {
     CORPUS.check(314);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_315() {
     CORPUS.check(315);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_316() {
     CORPUS.check(316);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_317() {
     CORPUS.check(317);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_318() {
     CORPUS.check(318);
 }
@@ -1877,31 +1609,26 @@ fn x87_319() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_320() {
     CORPUS.check(320);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_321() {
     CORPUS.check(321);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_322() {
     CORPUS.check(322);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_323() {
     CORPUS.check(323);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_324() {
     CORPUS.check(324);
 }
@@ -1912,13 +1639,11 @@ fn x87_325() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_326() {
     CORPUS.check(326);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_327() {
     CORPUS.check(327);
 }
@@ -1929,7 +1654,6 @@ fn x87_328() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_329() {
     CORPUS.check(329);
 }
@@ -1940,55 +1664,46 @@ fn x87_330() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_331() {
     CORPUS.check(331);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_332() {
     CORPUS.check(332);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_333() {
     CORPUS.check(333);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_334() {
     CORPUS.check(334);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_335() {
     CORPUS.check(335);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_336() {
     CORPUS.check(336);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_337() {
     CORPUS.check(337);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_338() {
     CORPUS.check(338);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_339() {
     CORPUS.check(339);
 }
@@ -1999,7 +1714,6 @@ fn x87_340() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_341() {
     CORPUS.check(341);
 }
@@ -2010,31 +1724,26 @@ fn x87_342() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_343() {
     CORPUS.check(343);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_344() {
     CORPUS.check(344);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_345() {
     CORPUS.check(345);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_346() {
     CORPUS.check(346);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_347() {
     CORPUS.check(347);
 }
@@ -2045,37 +1754,31 @@ fn x87_348() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_349() {
     CORPUS.check(349);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_350() {
     CORPUS.check(350);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_351() {
     CORPUS.check(351);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_352() {
     CORPUS.check(352);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_353() {
     CORPUS.check(353);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_354() {
     CORPUS.check(354);
 }
@@ -2086,7 +1789,6 @@ fn x87_355() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_356() {
     CORPUS.check(356);
 }
@@ -2097,31 +1799,26 @@ fn x87_357() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_358() {
     CORPUS.check(358);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_359() {
     CORPUS.check(359);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_360() {
     CORPUS.check(360);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_361() {
     CORPUS.check(361);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_362() {
     CORPUS.check(362);
 }
@@ -2132,13 +1829,11 @@ fn x87_363() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_364() {
     CORPUS.check(364);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_365() {
     CORPUS.check(365);
 }
@@ -2149,37 +1844,31 @@ fn x87_366() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_367() {
     CORPUS.check(367);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_368() {
     CORPUS.check(368);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_369() {
     CORPUS.check(369);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_370() {
     CORPUS.check(370);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_371() {
     CORPUS.check(371);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_372() {
     CORPUS.check(372);
 }
@@ -2190,13 +1879,11 @@ fn x87_373() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_374() {
     CORPUS.check(374);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_375() {
     CORPUS.check(375);
 }
@@ -2207,31 +1894,26 @@ fn x87_376() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_377() {
     CORPUS.check(377);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_378() {
     CORPUS.check(378);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_379() {
     CORPUS.check(379);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_380() {
     CORPUS.check(380);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_381() {
     CORPUS.check(381);
 }
@@ -2242,37 +1924,31 @@ fn x87_382() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_383() {
     CORPUS.check(383);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_384() {
     CORPUS.check(384);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_385() {
     CORPUS.check(385);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_386() {
     CORPUS.check(386);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_387() {
     CORPUS.check(387);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_388() {
     CORPUS.check(388);
 }
@@ -2283,49 +1959,41 @@ fn x87_389() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_390() {
     CORPUS.check(390);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_391() {
     CORPUS.check(391);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_392() {
     CORPUS.check(392);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_393() {
     CORPUS.check(393);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_394() {
     CORPUS.check(394);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_395() {
     CORPUS.check(395);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_396() {
     CORPUS.check(396);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_397() {
     CORPUS.check(397);
 }
@@ -2336,43 +2004,36 @@ fn x87_398() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_399() {
     CORPUS.check(399);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_400() {
     CORPUS.check(400);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_401() {
     CORPUS.check(401);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_402() {
     CORPUS.check(402);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_403() {
     CORPUS.check(403);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_404() {
     CORPUS.check(404);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_405() {
     CORPUS.check(405);
 }
@@ -2383,13 +2044,11 @@ fn x87_406() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_407() {
     CORPUS.check(407);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_408() {
     CORPUS.check(408);
 }
@@ -2400,13 +2059,11 @@ fn x87_409() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_410() {
     CORPUS.check(410);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_411() {
     CORPUS.check(411);
 }
@@ -2417,19 +2074,16 @@ fn x87_412() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_413() {
     CORPUS.check(413);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_414() {
     CORPUS.check(414);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_415() {
     CORPUS.check(415);
 }
@@ -2440,37 +2094,31 @@ fn x87_416() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_417() {
     CORPUS.check(417);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_418() {
     CORPUS.check(418);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_419() {
     CORPUS.check(419);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_420() {
     CORPUS.check(420);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_421() {
     CORPUS.check(421);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_422() {
     CORPUS.check(422);
 }
@@ -2481,13 +2129,11 @@ fn x87_423() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_424() {
     CORPUS.check(424);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_425() {
     CORPUS.check(425);
 }
@@ -2498,31 +2144,26 @@ fn x87_426() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_427() {
     CORPUS.check(427);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_428() {
     CORPUS.check(428);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_429() {
     CORPUS.check(429);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_430() {
     CORPUS.check(430);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_431() {
     CORPUS.check(431);
 }
@@ -2533,91 +2174,76 @@ fn x87_432() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_433() {
     CORPUS.check(433);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_434() {
     CORPUS.check(434);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_435() {
     CORPUS.check(435);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_436() {
     CORPUS.check(436);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_437() {
     CORPUS.check(437);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_438() {
     CORPUS.check(438);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_439() {
     CORPUS.check(439);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_440() {
     CORPUS.check(440);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_441() {
     CORPUS.check(441);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_442() {
     CORPUS.check(442);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_443() {
     CORPUS.check(443);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_444() {
     CORPUS.check(444);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_445() {
     CORPUS.check(445);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_446() {
     CORPUS.check(446);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_447() {
     CORPUS.check(447);
 }
@@ -2628,31 +2254,26 @@ fn x87_448() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_449() {
     CORPUS.check(449);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_450() {
     CORPUS.check(450);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_451() {
     CORPUS.check(451);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_452() {
     CORPUS.check(452);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_453() {
     CORPUS.check(453);
 }
@@ -2668,13 +2289,11 @@ fn x87_455() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_456() {
     CORPUS.check(456);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_457() {
     CORPUS.check(457);
 }
@@ -2685,55 +2304,46 @@ fn x87_458() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_459() {
     CORPUS.check(459);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_460() {
     CORPUS.check(460);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_461() {
     CORPUS.check(461);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_462() {
     CORPUS.check(462);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_463() {
     CORPUS.check(463);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_464() {
     CORPUS.check(464);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_465() {
     CORPUS.check(465);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_466() {
     CORPUS.check(466);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_467() {
     CORPUS.check(467);
 }
@@ -2744,31 +2354,26 @@ fn x87_468() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_469() {
     CORPUS.check(469);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_470() {
     CORPUS.check(470);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_471() {
     CORPUS.check(471);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_472() {
     CORPUS.check(472);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_473() {
     CORPUS.check(473);
 }
@@ -2779,37 +2384,31 @@ fn x87_474() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_475() {
     CORPUS.check(475);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_476() {
     CORPUS.check(476);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_477() {
     CORPUS.check(477);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_478() {
     CORPUS.check(478);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_479() {
     CORPUS.check(479);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_480() {
     CORPUS.check(480);
 }
@@ -2820,109 +2419,91 @@ fn x87_481() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_482() {
     CORPUS.check(482);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_483() {
     CORPUS.check(483);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_484() {
     CORPUS.check(484);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_485() {
     CORPUS.check(485);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_486() {
     CORPUS.check(486);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_487() {
     CORPUS.check(487);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_488() {
     CORPUS.check(488);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_489() {
     CORPUS.check(489);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_490() {
     CORPUS.check(490);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_491() {
     CORPUS.check(491);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_492() {
     CORPUS.check(492);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_493() {
     CORPUS.check(493);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_494() {
     CORPUS.check(494);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_495() {
     CORPUS.check(495);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_496() {
     CORPUS.check(496);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_497() {
     CORPUS.check(497);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_498() {
     CORPUS.check(498);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_499() {
     CORPUS.check(499);
 }
@@ -2933,43 +2514,36 @@ fn x87_500() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_501() {
     CORPUS.check(501);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_502() {
     CORPUS.check(502);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_503() {
     CORPUS.check(503);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_504() {
     CORPUS.check(504);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_505() {
     CORPUS.check(505);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_506() {
     CORPUS.check(506);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_507() {
     CORPUS.check(507);
 }
@@ -2980,61 +2554,51 @@ fn x87_508() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_509() {
     CORPUS.check(509);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_510() {
     CORPUS.check(510);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_511() {
     CORPUS.check(511);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_512() {
     CORPUS.check(512);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_513() {
     CORPUS.check(513);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_514() {
     CORPUS.check(514);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_515() {
     CORPUS.check(515);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_516() {
     CORPUS.check(516);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_517() {
     CORPUS.check(517);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_518() {
     CORPUS.check(518);
 }
@@ -3045,25 +2609,21 @@ fn x87_519() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_520() {
     CORPUS.check(520);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_521() {
     CORPUS.check(521);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_522() {
     CORPUS.check(522);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_523() {
     CORPUS.check(523);
 }
@@ -3074,25 +2634,21 @@ fn x87_524() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_525() {
     CORPUS.check(525);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_526() {
     CORPUS.check(526);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_527() {
     CORPUS.check(527);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_528() {
     CORPUS.check(528);
 }
@@ -3108,25 +2664,21 @@ fn x87_530() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_531() {
     CORPUS.check(531);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_532() {
     CORPUS.check(532);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_533() {
     CORPUS.check(533);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_534() {
     CORPUS.check(534);
 }
@@ -3142,73 +2694,61 @@ fn x87_536() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_537() {
     CORPUS.check(537);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_538() {
     CORPUS.check(538);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_539() {
     CORPUS.check(539);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_540() {
     CORPUS.check(540);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_541() {
     CORPUS.check(541);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_542() {
     CORPUS.check(542);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_543() {
     CORPUS.check(543);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_544() {
     CORPUS.check(544);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_545() {
     CORPUS.check(545);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_546() {
     CORPUS.check(546);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_547() {
     CORPUS.check(547);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_548() {
     CORPUS.check(548);
 }
@@ -3219,7 +2759,6 @@ fn x87_549() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_550() {
     CORPUS.check(550);
 }
@@ -3230,19 +2769,16 @@ fn x87_551() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_552() {
     CORPUS.check(552);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_553() {
     CORPUS.check(553);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_554() {
     CORPUS.check(554);
 }
@@ -3253,7 +2789,6 @@ fn x87_555() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_556() {
     CORPUS.check(556);
 }
@@ -3264,13 +2799,11 @@ fn x87_557() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_558() {
     CORPUS.check(558);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_559() {
     CORPUS.check(559);
 }
@@ -3281,85 +2814,71 @@ fn x87_560() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_561() {
     CORPUS.check(561);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_562() {
     CORPUS.check(562);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_563() {
     CORPUS.check(563);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_564() {
     CORPUS.check(564);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_565() {
     CORPUS.check(565);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_566() {
     CORPUS.check(566);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_567() {
     CORPUS.check(567);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_568() {
     CORPUS.check(568);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_569() {
     CORPUS.check(569);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_570() {
     CORPUS.check(570);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_571() {
     CORPUS.check(571);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_572() {
     CORPUS.check(572);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_573() {
     CORPUS.check(573);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_574() {
     CORPUS.check(574);
 }
@@ -3370,13 +2889,11 @@ fn x87_575() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_576() {
     CORPUS.check(576);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_577() {
     CORPUS.check(577);
 }
@@ -3387,61 +2904,51 @@ fn x87_578() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_579() {
     CORPUS.check(579);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_580() {
     CORPUS.check(580);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_581() {
     CORPUS.check(581);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_582() {
     CORPUS.check(582);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_583() {
     CORPUS.check(583);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_584() {
     CORPUS.check(584);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_585() {
     CORPUS.check(585);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_586() {
     CORPUS.check(586);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_587() {
     CORPUS.check(587);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_588() {
     CORPUS.check(588);
 }
@@ -3452,7 +2959,6 @@ fn x87_589() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_590() {
     CORPUS.check(590);
 }
@@ -3463,7 +2969,6 @@ fn x87_591() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_592() {
     CORPUS.check(592);
 }
@@ -3474,55 +2979,46 @@ fn x87_593() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_594() {
     CORPUS.check(594);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_595() {
     CORPUS.check(595);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_596() {
     CORPUS.check(596);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_597() {
     CORPUS.check(597);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_598() {
     CORPUS.check(598);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_599() {
     CORPUS.check(599);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_600() {
     CORPUS.check(600);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_601() {
     CORPUS.check(601);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_602() {
     CORPUS.check(602);
 }
@@ -3533,49 +3029,41 @@ fn x87_603() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_604() {
     CORPUS.check(604);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_605() {
     CORPUS.check(605);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_606() {
     CORPUS.check(606);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_607() {
     CORPUS.check(607);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_608() {
     CORPUS.check(608);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_609() {
     CORPUS.check(609);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_610() {
     CORPUS.check(610);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_611() {
     CORPUS.check(611);
 }
@@ -3586,19 +3074,16 @@ fn x87_612() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_613() {
     CORPUS.check(613);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_614() {
     CORPUS.check(614);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_615() {
     CORPUS.check(615);
 }
@@ -3609,19 +3094,16 @@ fn x87_616() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_617() {
     CORPUS.check(617);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_618() {
     CORPUS.check(618);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_619() {
     CORPUS.check(619);
 }
@@ -3632,7 +3114,6 @@ fn x87_620() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_621() {
     CORPUS.check(621);
 }
@@ -3648,25 +3129,21 @@ fn x87_623() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_624() {
     CORPUS.check(624);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_625() {
     CORPUS.check(625);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_626() {
     CORPUS.check(626);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_627() {
     CORPUS.check(627);
 }
@@ -3677,85 +3154,71 @@ fn x87_628() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_629() {
     CORPUS.check(629);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_630() {
     CORPUS.check(630);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_631() {
     CORPUS.check(631);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_632() {
     CORPUS.check(632);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_633() {
     CORPUS.check(633);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_634() {
     CORPUS.check(634);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_635() {
     CORPUS.check(635);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_636() {
     CORPUS.check(636);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_637() {
     CORPUS.check(637);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_638() {
     CORPUS.check(638);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_639() {
     CORPUS.check(639);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_640() {
     CORPUS.check(640);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_641() {
     CORPUS.check(641);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_642() {
     CORPUS.check(642);
 }
@@ -3766,7 +3229,6 @@ fn x87_643() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_644() {
     CORPUS.check(644);
 }
@@ -3782,19 +3244,16 @@ fn x87_646() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_647() {
     CORPUS.check(647);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_648() {
     CORPUS.check(648);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_649() {
     CORPUS.check(649);
 }
@@ -3805,19 +3264,16 @@ fn x87_650() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_651() {
     CORPUS.check(651);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_652() {
     CORPUS.check(652);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_653() {
     CORPUS.check(653);
 }
@@ -3828,13 +3284,11 @@ fn x87_654() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_655() {
     CORPUS.check(655);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_656() {
     CORPUS.check(656);
 }
@@ -3845,19 +3299,16 @@ fn x87_657() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_658() {
     CORPUS.check(658);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_659() {
     CORPUS.check(659);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_660() {
     CORPUS.check(660);
 }
@@ -3868,13 +3319,11 @@ fn x87_661() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_662() {
     CORPUS.check(662);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_663() {
     CORPUS.check(663);
 }
@@ -3885,43 +3334,36 @@ fn x87_664() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_665() {
     CORPUS.check(665);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_666() {
     CORPUS.check(666);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_667() {
     CORPUS.check(667);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_668() {
     CORPUS.check(668);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_669() {
     CORPUS.check(669);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_670() {
     CORPUS.check(670);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_671() {
     CORPUS.check(671);
 }
@@ -3932,61 +3374,51 @@ fn x87_672() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_673() {
     CORPUS.check(673);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_674() {
     CORPUS.check(674);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_675() {
     CORPUS.check(675);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_676() {
     CORPUS.check(676);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_677() {
     CORPUS.check(677);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_678() {
     CORPUS.check(678);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_679() {
     CORPUS.check(679);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_680() {
     CORPUS.check(680);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_681() {
     CORPUS.check(681);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_682() {
     CORPUS.check(682);
 }
@@ -3997,67 +3429,56 @@ fn x87_683() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_684() {
     CORPUS.check(684);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_685() {
     CORPUS.check(685);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_686() {
     CORPUS.check(686);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_687() {
     CORPUS.check(687);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_688() {
     CORPUS.check(688);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_689() {
     CORPUS.check(689);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_690() {
     CORPUS.check(690);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_691() {
     CORPUS.check(691);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_692() {
     CORPUS.check(692);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_693() {
     CORPUS.check(693);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_694() {
     CORPUS.check(694);
 }
@@ -4068,19 +3489,16 @@ fn x87_695() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_696() {
     CORPUS.check(696);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_697() {
     CORPUS.check(697);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn x87_698() {
     CORPUS.check(698);
 }
@@ -4116,7 +3534,6 @@ fn fcmp_fcomi_4() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fcomi_5() {
     CORPUS.check(705);
 }
@@ -4137,7 +3554,6 @@ fn fcmp_fcomi_8() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fcomi_9() {
     CORPUS.check(709);
 }
@@ -4183,7 +3599,6 @@ fn fcmp_fucomi_5() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fucomi_6() {
     CORPUS.check(718);
 }
@@ -4199,7 +3614,6 @@ fn fcmp_fucomi_8() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fucomi_9() {
     CORPUS.check(721);
 }
@@ -4220,7 +3634,6 @@ fn fcmp_fcomip_0() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fcomip_1() {
     CORPUS.check(725);
 }
@@ -4236,7 +3649,6 @@ fn fcmp_fcomip_3() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fcomip_4() {
     CORPUS.check(728);
 }
@@ -4267,7 +3679,6 @@ fn fcmp_fcomip_9() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fcomip_10() {
     CORPUS.check(734);
 }
@@ -4303,7 +3714,6 @@ fn fcmp_fucomip_4() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fucomip_5() {
     CORPUS.check(741);
 }
@@ -4329,7 +3739,6 @@ fn fcmp_fucomip_9() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fucomip_10() {
     CORPUS.check(746);
 }
@@ -4350,7 +3759,6 @@ fn fcmp_fcom_1() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fcom_2() {
     CORPUS.check(750);
 }
@@ -4381,7 +3789,6 @@ fn fcmp_fcom_7() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fcom_8() {
     CORPUS.check(756);
 }
@@ -4412,13 +3819,11 @@ fn fcmp_fucom_1() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fucom_2() {
     CORPUS.check(762);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fucom_3() {
     CORPUS.check(763);
 }
@@ -4439,13 +3844,11 @@ fn fcmp_fucom_6() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fucom_7() {
     CORPUS.check(767);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fucom_8() {
     CORPUS.check(768);
 }
@@ -4526,13 +3929,11 @@ fn fcmp_fcompp_11() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fucompp_0() {
     CORPUS.check(784);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fucompp_1() {
     CORPUS.check(785);
 }
@@ -4543,13 +3944,11 @@ fn fcmp_fucompp_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fucompp_3() {
     CORPUS.check(787);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fucompp_4() {
     CORPUS.check(788);
 }
@@ -4595,7 +3994,6 @@ fn fcmp_ficom_0() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_ficom_1() {
     CORPUS.check(797);
 }
@@ -4621,7 +4019,6 @@ fn fcmp_ficom_5() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_ficom_6() {
     CORPUS.check(802);
 }
@@ -4632,19 +4029,16 @@ fn fcmp_ficom_7() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_ficom_8() {
     CORPUS.check(804);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_ficom_9() {
     CORPUS.check(805);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_ficom_10() {
     CORPUS.check(806);
 }
@@ -4660,13 +4054,11 @@ fn fcmp_fcom_12() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fcom_13() {
     CORPUS.check(809);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fcom_14() {
     CORPUS.check(810);
 }
@@ -4697,13 +4089,11 @@ fn fcmp_fcom_19() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fcom_20() {
     CORPUS.check(816);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmp_fcom_21() {
     CORPUS.check(817);
 }
@@ -4734,13 +4124,11 @@ fn fcmovb_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmovb_3() {
     CORPUS.check(823);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmove_0() {
     CORPUS.check(824);
 }
@@ -4761,7 +4149,6 @@ fn fcmove_3() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmovbe_0() {
     CORPUS.check(828);
 }
@@ -4827,13 +4214,11 @@ fn fcmovne_0() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmovne_1() {
     CORPUS.check(841);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmovne_2() {
     CORPUS.check(842);
 }
@@ -4879,79 +4264,66 @@ fn fcmovnu_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn fcmovnu_3() {
     CORPUS.check(851);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_overflow_0() {
     CORPUS.check(852);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_underflow_0() {
     CORPUS.check(853);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_overflow_1() {
     CORPUS.check(854);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_underflow_1() {
     CORPUS.check(855);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_overflow_2() {
     CORPUS.check(856);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_underflow_2() {
     CORPUS.check(857);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_overflow_3() {
     CORPUS.check(858);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_underflow_3() {
     CORPUS.check(859);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_overflow_4() {
     CORPUS.check(860);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_underflow_4() {
     CORPUS.check(861);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_overflow_5() {
     CORPUS.check(862);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_underflow_5() {
     CORPUS.check(863);
 }
@@ -4962,19 +4334,16 @@ fn stack_overflow_6() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_underflow_6() {
     CORPUS.check(865);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_overflow_7() {
     CORPUS.check(866);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_underflow_7() {
     CORPUS.check(867);
 }
@@ -4985,79 +4354,66 @@ fn stack_overflow_8() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_underflow_8() {
     CORPUS.check(869);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_overflow_9() {
     CORPUS.check(870);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn stack_underflow_9() {
     CORPUS.check(871);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn bcd_0() {
     CORPUS.check(872);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn bcd_1() {
     CORPUS.check(873);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn bcd_2() {
     CORPUS.check(874);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn bcd_3() {
     CORPUS.check(875);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn bcd_4() {
     CORPUS.check(876);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn bcd_5() {
     CORPUS.check(877);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn bcd_6() {
     CORPUS.check(878);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn bcd_7() {
     CORPUS.check(879);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn bcd_8() {
     CORPUS.check(880);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn bcd_9() {
     CORPUS.check(881);
 }

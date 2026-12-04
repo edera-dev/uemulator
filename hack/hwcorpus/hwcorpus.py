@@ -225,9 +225,7 @@ def write_corpus(category, cases, blobs, doc):
 
 
 # Why a case is expected to fail, by the key known_failures.txt uses.
-KNOWN_REASONS = {
-    "x87-f64": "x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)",
-}
+KNOWN_REASONS = {}
 KNOWN_FAILURES = os.path.join(HERE, "known_failures.txt")
 
 

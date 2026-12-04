@@ -1,6 +1,6 @@
 # Hardware corpus: instruction and program tests recorded on real silicon
 
-**Status:** implemented. 11,726 cases in 17 categories (`crates/uemulator/src/cpu/hwcorpus/`), each run on the interpreter and on the JIT. 667 x87 and long-double cases are `#[ignore]`d as known failures of the f64 x87 (below); every other case matches the hardware.
+**Status:** implemented. 11,726 cases in 17 categories (`crates/uemulator/src/cpu/hwcorpus/`), each run on the interpreter and on the JIT, and every one matches the hardware. The 667 x87 and long-double cases that once failed against the f64 x87 pass on the exact 80-bit one (below).
 
 The other instruction tests take their expected values from scalar models written next to them, and the differential tests (08) compare the JIT with the interpreter. Neither catches a misreading of the manual that the model's author shares. The corpus takes its expectations from an x86 CPU instead: snippets and compiled C programs run natively, the full architectural state afterwards is recorded, and each case becomes a unit test that replays the same start on the emulator and compares everything.
 
@@ -64,17 +64,11 @@ The recording host was an Intel Xeon; the emulator models an AMD Turin. Every fi
 - `vpexpandw/b` from memory with more than eight bytes enabled in a partial lane panicked the library (a 14-byte read). A partial lane is now read an element at a time.
 - `fcomi`/`fucomi` left OF, SF and AF alone instead of clearing them.
 - `fxtract`, `fbld` and `fbstp` raised #UD (now exact on the 80-bit values).
+- The x87 computed in host f64 and raised no exceptions: results lost the 64-bit significand and ignored precision control, FSW never showed IE, DE, ZE, OE, UE, PE or SF, stack overflow and underflow did not push the indefinite, constants were rounded to f64, and `fld` of a denormal did not set DE. 667 cases failed for this, the 23 `long_double` programs among them. The x87 is now exact on the 80-bit values with every exception (`cpu/x87_float.rs`, 03 "State"). Two orderings came from the hardware rather than the manuals' text: a denormal memory operand's DE gives way to a NaN in the other operand, and a denormal divided by zero is ZE alone.
 
 ## Known failures
 
-`hack/hwcorpus/known_failures.txt` lists the cases the emulator fails by design. `gen.py --tests-only` writes each one as `#[ignore = "known: <reason>"]`, and `cargo test --release -p uemulator --lib hwcorpus -- --ignored` runs them. All 667 come from one cause. The x87 computes in host f64 and raises no exceptions (03, "State"), so:
-
-- results lose the 64-bit significand;
-- FSW never shows IE, DE, ZE, OE, UE, PE or SF;
-- stack overflow and underflow do not push the indefinite;
-- `fld` of a denormal does not set DE.
-
-The 23 `long_double` program cases fail for the same reason. A soft-float x87 would turn these into passing tests; when it lands, emptying `known_failures.txt` and regenerating the test modules is the check.
+`hack/hwcorpus/known_failures.txt` lists the cases the emulator fails by design. `gen.py --tests-only` writes each one as `#[ignore = "known: <reason>"]`, and `cargo test --release -p uemulator --lib hwcorpus -- --ignored` runs them. It is empty: its 667 entries, all from the f64 x87, were removed when the x87 became exact. A new entry needs a reason key in `KNOWN_REASONS` (`hwcorpus.py`).
 
 ## Regenerating
 

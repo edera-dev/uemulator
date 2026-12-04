@@ -444,7 +444,6 @@ fn float_conv_gcc_o0_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_gcc_o0_0() {
     CORPUS.check(87);
 }
@@ -455,7 +454,6 @@ fn long_double_gcc_o0_1() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_gcc_o0_2() {
     CORPUS.check(89);
 }
@@ -1376,7 +1374,6 @@ fn float_conv_gcc_o2_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_gcc_o2_0() {
     CORPUS.check(273);
 }
@@ -1842,7 +1839,6 @@ fn float_conv_gcc_o3_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_gcc_o3_0() {
     CORPUS.check(366);
 }
@@ -1853,7 +1849,6 @@ fn long_double_gcc_o3_1() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_gcc_o3_2() {
     CORPUS.check(368);
 }
@@ -2779,13 +2774,11 @@ fn long_double_gcc_o3_march_x86_64_v2_0() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_gcc_o3_march_x86_64_v2_1() {
     CORPUS.check(553);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_gcc_o3_march_x86_64_v2_2() {
     CORPUS.check(554);
 }
@@ -3246,13 +3239,11 @@ fn long_double_gcc_o3_march_x86_64_v3_0() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_gcc_o3_march_x86_64_v3_1() {
     CORPUS.check(646);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_gcc_o3_march_x86_64_v3_2() {
     CORPUS.check(647);
 }
@@ -3713,7 +3704,6 @@ fn long_double_gcc_o3_march_x86_64_v4_0() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_gcc_o3_march_x86_64_v4_1() {
     CORPUS.check(739);
 }
@@ -4174,7 +4164,6 @@ fn float_conv_gcc_o3_march_znver4_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_gcc_o3_march_znver4_0() {
     CORPUS.check(831);
 }
@@ -4185,7 +4174,6 @@ fn long_double_gcc_o3_march_znver4_1() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_gcc_o3_march_znver4_2() {
     CORPUS.check(833);
 }
@@ -4641,13 +4629,11 @@ fn float_conv_clang_o0_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_clang_o0_0() {
     CORPUS.check(924);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_clang_o0_1() {
     CORPUS.check(925);
 }
@@ -5108,19 +5094,16 @@ fn float_conv_clang_o2_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_clang_o2_0() {
     CORPUS.check(1017);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_clang_o2_1() {
     CORPUS.check(1018);
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_clang_o2_2() {
     CORPUS.check(1019);
 }
@@ -5576,7 +5559,6 @@ fn float_conv_clang_o3_march_x86_64_v3_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_clang_o3_march_x86_64_v3_0() {
     CORPUS.check(1110);
 }
@@ -6042,7 +6024,6 @@ fn float_conv_clang_o3_march_x86_64_v4_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_clang_o3_march_x86_64_v4_0() {
     CORPUS.check(1203);
 }
@@ -6053,7 +6034,6 @@ fn long_double_clang_o3_march_x86_64_v4_1() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_clang_o3_march_x86_64_v4_2() {
     CORPUS.check(1205);
 }
@@ -6509,7 +6489,6 @@ fn float_conv_clang_o3_march_znver4_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_clang_o3_march_znver4_0() {
     CORPUS.check(1296);
 }
@@ -6520,7 +6499,6 @@ fn long_double_clang_o3_march_znver4_1() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_clang_o3_march_znver4_2() {
     CORPUS.check(1298);
 }
@@ -6976,7 +6954,6 @@ fn float_conv_clang_os_march_x86_64_v2_2() {
 }
 
 #[test]
-#[ignore = "known: x87 arithmetic runs in f64 and raises no exceptions (docs/plans/03-cpu.md)"]
 fn long_double_clang_os_march_x86_64_v2_0() {
     CORPUS.check(1389);
 }

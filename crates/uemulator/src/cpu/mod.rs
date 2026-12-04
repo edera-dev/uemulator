@@ -56,6 +56,7 @@ pub(crate) mod test_support;
 pub(crate) mod vcpus;
 mod vme;
 mod wall_clock;
+mod x87_float;
 pub(crate) mod xsave;
 
 use crate::snapshot::Snapshot;

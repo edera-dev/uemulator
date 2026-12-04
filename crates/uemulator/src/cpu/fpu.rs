@@ -2,17 +2,24 @@ use super::decode::*;
 use super::exception::Exception;
 use super::exec::Loc;
 use super::flags::*;
-use super::sys::{CR0_EM, CR0_TS};
+use super::sys::{CR0_EM, CR0_NE, CR0_TS};
+use super::x87_float::{
+    self as soft, Arithmetic, Class, DOUBLE, EXCEPTION_FLAGS, Env, Extended, Format,
+    ROUND_TOWARD_ZERO, SINGLE,
+};
 use super::*;
 #[cfg(freestanding)]
-use crate::math::{Float64Ext, FloatExt};
+use crate::math::Float64Ext;
+use core::cmp::Ordering;
 
 // x87 registers are kept as raw 80-bit values (`Cpu::st`, 10 bytes little-endian: 64-bit
-// significand with an explicit integer bit, then 15-bit exponent and sign), but every
-// arithmetic operation converts to f64, computes there and converts back. Results therefore
-// have 53-bit precision regardless of FCW.PC, and rounding control only affects frndint and
-// the fist family. Only moves (fld/fst m80, fxch, fld st(i), fxsave) preserve all 64 bits.
-// No x87 exception is ever raised: FSW exception flags are never set and FCW masks are ignored.
+// significand with an explicit integer bit, then 15-bit exponent and sign). The arithmetic,
+// conversions and compares are exact on those values (`x87_float.rs`): rounded once under FCW's
+// rounding and precision control, with the six exception flags, stack faults and C1 as hardware
+// reports them, and with the masked responses or, unmasked, the destination left alone and FSW.ES
+// set so the next waiting instruction raises #MF. The transcendentals (fsin, fcos, fsincos,
+// fptan, fpatan, f2xm1, fyl2x, fyl2xp1) are the exception: they still compute in host f64 and
+// raise nothing but stack faults, since Intel and AMD approximate them differently anyway.
 
 /// Number of x87 registers, and the mask that wraps a stack position into them.
 const STACK_DEPTH: usize = 8;
@@ -22,15 +29,8 @@ const EXT_EXPONENT_BIAS: i32 = 16383;
 /// Exponent field value for infinity and NaN.
 const EXT_EXPONENT_SPECIAL: u16 = 0x7fff;
 const EXT_SIGN: u16 = 0x8000;
-/// Index of the byte holding the sign and the high exponent bits, and the sign bit within it.
-const EXT_SIGN_BYTE: usize = 9;
-const EXT_SIGN_BYTE_BIT: u8 = 0x80;
 /// Bit 63 of the significand: the explicit integer bit, set in every normalised value.
 const EXT_INTEGER_BIT: u64 = 1 << 63;
-/// The top fraction bit: set in a quiet NaN.
-const EXT_QUIET_BIT: u64 = 1 << 62;
-/// The "real indefinite": the quiet NaN the x87 produces for an invalid operation.
-const EXT_INDEFINITE: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff];
 /// Distance from the f64 fraction (52 bits) up to the extended fraction (63 bits).
 const F64_FRACTION_TO_EXT_SHIFT: u32 = 11;
 const F64_EXPONENT_BIAS: i32 = 1023;
@@ -40,24 +40,25 @@ const F64_FRACTION_BITS: u32 = 52;
 /// FCW layout: exception masks in bits 0-5, precision control in 8-9, rounding control in 10-11.
 /// The power-on/FINIT value is `FCW_RESET` in cpu/mod.rs.
 const FCW_EXCEPTION_MASKS: u16 = 0x3f;
-const FCW_ROUNDING_CONTROL_SHIFT: u32 = 10;
-const ROUNDING_CONTROL_MASK: u16 = 3;
-const ROUND_NEAREST_EVEN: u16 = 0;
-const ROUND_DOWN: u16 = 1;
-const ROUND_UP: u16 = 2;
-const ROUND_TOWARD_ZERO: u16 = 3;
 
-/// FSW: TOP in bits 11-13, condition codes C0 (8), C1 (9), C2 (10), C3 (14).
+/// FSW: exception flags in bits 0-5, stack fault 6, error summary 7, TOP in bits 11-13,
+/// condition codes C0 (8), C1 (9), C2 (10), C3 (14), busy 15.
+const FSW_ERROR_SUMMARY: u16 = 1 << 7;
+/// The 8087's busy bit; since the 387 a copy of ES.
+const FSW_BUSY: u16 = 1 << 15;
 const FSW_TOP_SHIFT: u32 = 11;
 const FSW_TOP_MASK: u16 = 7 << FSW_TOP_SHIFT;
 const FSW_C0: u16 = 1 << 8;
 const FSW_C1: u16 = 1 << 9;
 const FSW_C2: u16 = 1 << 10;
 const FSW_C3: u16 = 1 << 14;
-/// C1 is excluded: fxam and fprem set it themselves and other compares leave it alone.
+/// C1 is excluded: `Env::condition_1` carries it.
 const FSW_CONDITION_MASK: u16 = FSW_C0 | FSW_C2 | FSW_C3;
 /// fnclex keeps TOP and C0-C3; it clears the exception flags (0-7) and the busy bit (15).
 const FSW_KEPT_BY_FNCLEX: u16 = 0x7f00;
+
+/// #MF: an unmasked x87 exception is pending when a waiting instruction starts.
+const VECTOR_X87_FLOATING_POINT: u8 = 16;
 
 /// Two-bit tag word values, as stored by fnstenv.
 const TAG_VALID: u16 = 0;
@@ -75,7 +76,6 @@ const ENV_FTW_INDEX: u64 = 2;
 const ENV_POINTER_FIRST_INDEX: u64 = 3;
 const ENV_WORDS: u64 = 7;
 const EXT_REG_SIZE: u64 = 10;
-
 /// FXSAVE image (SDM layout, 512 bytes). FOP/FIP/FDP at 6..24 are not written.
 pub(super) const FXSAVE_AREA_SIZE: u64 = 512;
 /// The area must be 16-byte aligned or the instruction is #GP(0).
@@ -156,90 +156,19 @@ pub(crate) fn f64_to_ext(v: f64) -> [u8; 10] {
     out
 }
 
-/// What an 80-bit register holds, as FXAM reports it and as the tag word records it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ExtClass {
-    /// Unnormals, pseudo-infinities and pseudo-NaNs: formats the 387 and later reject.
-    Unsupported,
-    Nan,
-    Normal,
-    Infinity,
-    Zero,
-    /// Exponent 0 with a nonzero significand. A pseudo-denormal (integer bit set) is included.
-    Denormal,
-}
-
-/// Classifies the raw bits, not an f64 conversion: an extended denormal underflows f64 to zero
-/// and would otherwise look like one.
-fn classify(raw: [u8; 10]) -> ExtClass {
-    let significand = u64::from_le_bytes(raw[..8].try_into().unwrap());
-    let exponent = u16::from_le_bytes([raw[8], raw[9]]) & !EXT_SIGN;
-    let integer_bit_set = significand & EXT_INTEGER_BIT != 0;
-    match exponent {
-        0 if significand == 0 => ExtClass::Zero,
-        0 => ExtClass::Denormal,
-        EXT_EXPONENT_SPECIAL if !integer_bit_set => ExtClass::Unsupported,
-        EXT_EXPONENT_SPECIAL if significand << 1 == 0 => ExtClass::Infinity,
-        EXT_EXPONENT_SPECIAL => ExtClass::Nan,
-        _ if integer_bit_set => ExtClass::Normal,
-        _ => ExtClass::Unsupported,
-    }
-}
-
-/// fxtract's two results, the unbiased exponent as a value and the significand with the source's
-/// sign scaled into [1, 2). Done on the raw bits so the significand keeps all 64 bits. A zero
-/// gives -infinity and the zero (divide-by-zero, which is not signalled here), an infinity gives
-/// +infinity and itself, and a NaN is quieted into both (SDM, FXTRACT).
-fn extract(raw: [u8; 10]) -> ([u8; 10], [u8; 10]) {
-    let mut significand = u64::from_le_bytes(raw[..8].try_into().unwrap());
-    let sign = u16::from_le_bytes([raw[8], raw[9]]) & EXT_SIGN;
-    let biased = (u16::from_le_bytes([raw[8], raw[9]]) & !EXT_SIGN) as i32;
-    let exponent = match classify(raw) {
-        ExtClass::Zero => return (f64_to_ext(f64::NEG_INFINITY), raw),
-        ExtClass::Infinity => return (f64_to_ext(f64::INFINITY), raw),
-        ExtClass::Nan => {
-            let mut quiet = raw;
-            quiet[..8].copy_from_slice(&(significand | EXT_QUIET_BIT).to_le_bytes());
-            return (quiet, quiet);
-        }
-        ExtClass::Unsupported => return (EXT_INDEFINITE, EXT_INDEFINITE),
-        ExtClass::Normal => biased - EXT_EXPONENT_BIAS,
-        ExtClass::Denormal => {
-            // Exponent field 0 means 2^(1 - bias); normalise the significand below it.
-            let shift = significand.leading_zeros();
-            significand <<= shift;
-            1 - EXT_EXPONENT_BIAS - shift as i32
-        }
-    };
-    let mut mantissa = [0u8; 10];
-    mantissa[..8].copy_from_slice(&significand.to_le_bytes());
-    mantissa[8..].copy_from_slice(&(sign | EXT_EXPONENT_BIAS as u16).to_le_bytes());
-    (f64_to_ext(exponent as f64), mantissa)
-}
-
-/// Rounds to an integral value according to an FCW.RC field value (bits above 1:0 are ignored).
-fn round_to_integral(v: f64, rounding_control: u16) -> f64 {
-    match rounding_control & ROUNDING_CONTROL_MASK {
-        ROUND_NEAREST_EVEN => v.round_ties_even(),
-        ROUND_DOWN => v.floor(),
-        ROUND_UP => v.ceil(),
-        _ => v.trunc(),
-    }
-}
-
 /// Packed BCD as fbld and fbstp see it: 18 digits, two per byte from the least significant, then
 /// a byte whose top bit is the sign.
 const BCD_BYTES: usize = 10;
 const BCD_DIGIT_BYTES: usize = 9;
 const BCD_SIGN_BIT: u8 = 0x80;
-/// One past the largest 18-digit value. Exact as an f64, unlike 10^18 - 1, which rounds up to it.
-const BCD_LIMIT: f64 = 1e18;
+/// One past the largest 18-digit value.
+const BCD_LIMIT: u64 = 1_000_000_000_000_000_000;
 /// What fbstp stores for a NaN, an infinity or a value of more than 18 digits, with invalid
 /// masked: the same bit pattern as the extended-precision indefinite.
-const BCD_INDEFINITE: [u8; BCD_BYTES] = EXT_INDEFINITE;
+const BCD_INDEFINITE: [u8; BCD_BYTES] = [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff];
 
-/// fbld: the integer is exact in 80 bits (at most 60 significant bits), so it is built directly
-/// rather than through f64. A nibble above 9 is undefined; it is weighted like a digit here.
+/// fbld: the integer is exact in 80 bits (at most 60 significant bits), so it is built directly.
+/// A nibble above 9 is undefined; it is weighted like a digit here.
 fn bcd_to_ext(bcd: [u8; BCD_BYTES]) -> [u8; 10] {
     let magnitude = bcd[..BCD_DIGIT_BYTES]
         .iter()
@@ -264,27 +193,66 @@ fn bcd_to_ext(bcd: [u8; BCD_BYTES]) -> [u8; 10] {
     raw
 }
 
-/// fbstp: `value` rounded under `rounding_control` to at most 18 decimal digits.
-fn ext_to_bcd(value: f64, rounding_control: u16) -> [u8; BCD_BYTES] {
-    let rounded = round_to_integral(value, rounding_control);
-    if !rounded.is_finite() || rounded.abs() >= BCD_LIMIT {
+/// fbstp: `value` rounded under the rounding control to at most 18 decimal digits.
+fn ext_to_bcd(env: &mut Env, value: Extended) -> [u8; BCD_BYTES] {
+    let Some((negative, mut magnitude)) = soft::to_decimal_integer(env, value, BCD_LIMIT) else {
         return BCD_INDEFINITE;
-    }
-    let mut magnitude = rounded.abs() as u64;
+    };
     let mut bcd = [0u8; BCD_BYTES];
     for byte in bcd[..BCD_DIGIT_BYTES].iter_mut() {
         *byte = (magnitude % 10) as u8 | ((magnitude / 10 % 10) as u8) << 4;
         magnitude /= 100;
     }
-    if rounded.is_sign_negative() {
+    if negative {
         bcd[BCD_DIGIT_BYTES] = BCD_SIGN_BIT;
     }
     bcd
 }
 
+/// The constants fld1, fldl2t, fldl2e, fldpi, fldlg2, fldln2 and fldz push, by the low three bits
+/// of their ModRM (d9 e8-ee): the unbiased exponent of the leading bit and the leading 128 bits
+/// of the significand, rounded to 64 under the rounding control when loaded. `None` is zero.
+const CONSTANTS: [Option<(i32, u128)>; 7] = [
+    Some((0, 1 << 127)),
+    Some((1, 0xd49a_784b_cd1b_8afe_492b_f6ff_4daf_db4c)),
+    Some((0, 0xb8aa_3b29_5c17_f0bb_be87_fed0_691d_3e88)),
+    Some((1, 0xc90f_daa2_2168_c234_c4c6_628b_80dc_1cd1)),
+    Some((-2, 0x9a20_9a84_fbcf_f798_8f89_59ac_0b7c_9178)),
+    Some((-1, 0xb172_17f7_d1cf_79ab_c9e3_b398_03f2_f6af)),
+    None,
+];
+
 /// Width in bytes of the words of the fnstenv/fnsave image: 2 with a 16-bit operand size.
 fn env_word(i: &Insn) -> u8 {
     if i.opsize == 2 { 2 } else { 4 }
+}
+
+/// The arithmetic ModRM.reg selects in the d8/da/dc/de groups (2 and 3 are the compares), and
+/// whether its operands are reversed: 0 add, 1 mul, 4 sub, 5 subr, 6 div, 7 divr.
+fn arithmetic_for(reg: u8) -> (Arithmetic, bool) {
+    match reg & 7 {
+        0 => (Arithmetic::Add, false),
+        1 => (Arithmetic::Multiply, false),
+        4 => (Arithmetic::Subtract, false),
+        5 => (Arithmetic::Subtract, true),
+        6 => (Arithmetic::Divide, false),
+        _ => (Arithmetic::Divide, true),
+    }
+}
+
+/// What fnstsw's compares report: C3, C2, C0 = 111 unordered, 000 greater, 001 less, 100 equal.
+fn compare_codes(ordering: Option<Ordering>) -> (bool, bool, bool) {
+    match ordering {
+        None => (true, true, true),
+        Some(Ordering::Greater) => (false, false, false),
+        Some(Ordering::Less) => (true, false, false),
+        Some(Ordering::Equal) => (false, false, true),
+    }
+}
+
+/// The integer indefinite of a `bits`-wide integer: only the sign bit set.
+fn integer_indefinite(bits: u32) -> u64 {
+    1 << (bits - 1)
 }
 
 impl Cpu {
@@ -292,6 +260,16 @@ impl Cpu {
     pub fn fpu_check(&self) -> ExecResult<()> {
         if self.cr0 & (CR0_EM | CR0_TS) != 0 {
             return Err(Exception::device_not_available());
+        }
+        Ok(())
+    }
+
+    /// #MF before a waiting x87 instruction (and fwait) when an unmasked exception is pending,
+    /// i.e. FSW.ES is set. With CR0.NE clear the PC-compatible FERR#/IGNNE# route would take
+    /// over; it is not modelled, so the instruction just runs.
+    pub(super) fn x87_pending_check(&self) -> ExecResult<()> {
+        if self.fsw & FSW_ERROR_SUMMARY != 0 && self.cr0 & CR0_NE != 0 {
+            return Err(Exception::fault(VECTOR_X87_FLOATING_POINT, None));
         }
         Ok(())
     }
@@ -309,8 +287,18 @@ impl Cpu {
         self.st[(self.top() + i) & STACK_MASK]
     }
 
-    fn st_val(&self, i: usize) -> f64 {
-        ext_to_f64(self.st_raw(i))
+    fn st_is_empty(&self, i: usize) -> bool {
+        self.ftw & (1 << ((self.top() + i) & STACK_MASK)) == 0
+    }
+
+    /// ST(i) as an operand. An empty register is a stack underflow: IE and SF with C1 clear, and
+    /// `None`, for which the masked response is the indefinite.
+    fn st_operand(&self, env: &mut Env, i: usize) -> Option<Extended> {
+        if self.st_is_empty(i) {
+            env.stack_underflow();
+            return None;
+        }
+        Some(Extended::from_bytes(self.st_raw(i)))
     }
 
     /// Writes ST(i) and marks the physical register non-empty. `ftw` is indexed by physical
@@ -321,8 +309,8 @@ impl Cpu {
         self.ftw |= 1 << physical;
     }
 
-    fn set_st(&mut self, i: usize, v: f64) {
-        self.set_st_raw(i, f64_to_ext(v));
+    fn set_st(&mut self, i: usize, value: Extended) {
+        self.set_st_raw(i, value.to_bytes());
     }
 
     fn fpush_raw(&mut self, v: [u8; 10]) {
@@ -332,14 +320,54 @@ impl Cpu {
         self.ftw |= 1 << new_top;
     }
 
-    fn fpush(&mut self, v: f64) {
-        self.fpush_raw(f64_to_ext(v));
-    }
-
     fn fpop(&mut self) {
         let top = self.top();
         self.ftw &= !(1 << top);
         self.set_top((top + 1) & STACK_MASK);
+    }
+
+    /// Whether a push would land on a register in use: a stack overflow, recorded in `env`.
+    fn push_overflows(&self, env: &mut Env) -> bool {
+        let target = self.top().wrapping_sub(1) & STACK_MASK;
+        let overflows = self.ftw & (1 << target) != 0;
+        if overflows {
+            env.stack_overflow();
+        }
+        overflows
+    }
+
+    /// Pushes what `produce` computes, or after a stack overflow the indefinite (the masked
+    /// response; unmasked, nothing is pushed).
+    fn x87_load(&mut self, env: &mut Env, produce: impl FnOnce(&mut Env) -> Extended) {
+        let value = if self.push_overflows(env) {
+            Extended::INDEFINITE
+        } else {
+            produce(env)
+        };
+        if env.proceeds() {
+            self.fpush_raw(value.to_bytes());
+        }
+    }
+
+    /// Merges what one instruction raised into FSW: the exception flags and SF (sticky), C1, and
+    /// ES and B when any of them is unmasked.
+    fn x87_finish(&mut self, env: &Env) {
+        self.fsw |= env.flags;
+        if let Some(condition_1) = env.condition_1 {
+            self.fsw = (self.fsw & !FSW_C1) | (condition_1 as u16 * FSW_C1);
+        }
+        if env.unmasked() != 0 {
+            self.fsw |= FSW_ERROR_SUMMARY | FSW_BUSY;
+        }
+    }
+
+    /// ES and B after FCW changes: set exactly when a flag is raised that FCW does not mask.
+    fn update_error_summary(&mut self) {
+        if self.fsw & !self.fcw & EXCEPTION_FLAGS != 0 {
+            self.fsw |= FSW_ERROR_SUMMARY | FSW_BUSY;
+        } else {
+            self.fsw &= !(FSW_ERROR_SUMMARY | FSW_BUSY);
+        }
     }
 
     fn set_condition_codes(&mut self, c0: bool, c2: bool, c3: bool) {
@@ -349,64 +377,191 @@ impl Cpu {
             | (c3 as u16 * FSW_C3);
     }
 
-    /// fcom/fucom: C3,C2,C0 = 111 unordered, 000 greater, 001 less, 100 equal. fucom is not
-    /// distinguished from fcom (no invalid-operation signalling either way).
-    fn fcom_val(&mut self, a: f64, b: f64) {
-        if a.is_nan() || b.is_nan() {
-            self.set_condition_codes(true, true, true);
-        } else if a > b {
-            self.set_condition_codes(false, false, false);
-        } else if a < b {
-            self.set_condition_codes(true, false, false);
-        } else {
-            self.set_condition_codes(false, false, true);
-        }
-    }
-
-    /// fcomi/fucomi: same outcomes as fcom but reported in ZF, PF, CF.
-    fn fcomi_val(&mut self, a: f64, b: f64) {
-        let flags = if a.is_nan() || b.is_nan() {
-            ZF | PF | CF
-        } else if a > b {
-            0
-        } else if a < b {
-            CF
-        } else {
-            ZF
+    /// `a op b` into ST(`destination`), the indefinite if either operand is missing.
+    fn x87_arithmetic(
+        &mut self,
+        env: &mut Env,
+        reg: u8,
+        destination: usize,
+        a: Option<Extended>,
+        b: Option<Extended>,
+    ) {
+        let result = match (a, b) {
+            (Some(a), Some(b)) => {
+                let (operation, reversed) = arithmetic_for(reg);
+                if reversed {
+                    soft::arithmetic(env, operation, b, a)
+                } else {
+                    soft::arithmetic(env, operation, a, b)
+                }
+            }
+            _ => Extended::INDEFINITE,
         };
-        // OF, SF and AF are cleared, not left alone (SDM, FCOMI).
-        let current = self.eflags_full();
-        self.set_eflags_arith((current & !(ZF | PF | CF | OF | SF | AF)) | flags);
-    }
-
-    /// Arithmetic selected by ModRM.reg of the D8/DC/DE/DA groups: 0 add, 1 mul, 4 sub, 5 subr,
-    /// 6 div, 7 divr (2 and 3 are the compares, handled by callers).
-    fn arith(reg: u8, a: f64, b: f64) -> f64 {
-        match reg & 7 {
-            0 => a + b,
-            1 => a * b,
-            4 => a - b,
-            5 => b - a,
-            6 => a / b,
-            _ => b / a,
+        if env.proceeds() {
+            self.set_st(destination, result);
         }
     }
 
-    /// Converts to a signed integer of `bits` width using FCW.RC. Out-of-range and NaN give the
-    /// "integer indefinite" value (only the sign bit set) without signalling #IA.
-    fn to_int(&self, v: f64, bits: u32) -> i64 {
-        self.to_int_rounded(v, bits, self.fcw >> FCW_ROUNDING_CONTROL_SHIFT)
+    /// fcom/fucom/ficom/ftst into C3, C2, C0, then `pops` pops. A missing operand compares
+    /// unordered.
+    fn x87_compare(
+        &mut self,
+        env: &mut Env,
+        a: Option<Extended>,
+        b: Option<Extended>,
+        quiet: bool,
+        pops: usize,
+    ) {
+        let ordering = match (a, b) {
+            (Some(a), Some(b)) => soft::compare(env, a, b, quiet),
+            _ => None,
+        };
+        if env.proceeds() {
+            let (c0, c2, c3) = compare_codes(ordering);
+            self.set_condition_codes(c0, c2, c3);
+            for _ in 0..pops {
+                self.fpop();
+            }
+        }
     }
 
-    /// `to_int` with an explicit rounding control instead of FCW.RC (fisttp always truncates).
-    fn to_int_rounded(&self, v: f64, bits: u32, rounding_control: u16) -> i64 {
-        let rounded = round_to_integral(v, rounding_control);
-        let limit = (1u128 << (bits - 1)) as f64;
-        if rounded.is_nan() || rounded >= limit || rounded < -limit {
-            i64::MIN >> (64 - bits)
+    /// fcomi/fucomi(p): the compare reported in ZF, PF, CF, then `pops` pops.
+    fn x87_compare_eflags(&mut self, env: &mut Env, sti: usize, quiet: bool, pops: usize) {
+        let a = self.st_operand(env, 0);
+        let b = self.st_operand(env, sti);
+        let ordering = match (a, b) {
+            (Some(a), Some(b)) => soft::compare(env, a, b, quiet),
+            _ => None,
+        };
+        if env.proceeds() {
+            let flags = match ordering {
+                None => ZF | PF | CF,
+                Some(Ordering::Greater) => 0,
+                Some(Ordering::Less) => CF,
+                Some(Ordering::Equal) => ZF,
+            };
+            // OF, SF and AF are cleared, not left alone (SDM, FCOMI).
+            let current = self.eflags_full();
+            self.set_eflags_arith((current & !(ZF | PF | CF | OF | SF | AF)) | flags);
+            for _ in 0..pops {
+                self.fpop();
+            }
+        }
+    }
+
+    /// An operation on ST(0) alone that replaces it.
+    fn x87_unary(&mut self, env: &mut Env, operation: impl FnOnce(&mut Env, Extended) -> Extended) {
+        let result = match self.st_operand(env, 0) {
+            Some(value) => operation(env, value),
+            None => Extended::INDEFINITE,
+        };
+        if env.proceeds() {
+            self.set_st(0, result);
+        }
+    }
+
+    /// ST(0) and ST(1) as host f64 values for the transcendentals, or `None` after a stack
+    /// underflow.
+    fn transcendental_operands(&self, env: &mut Env, count: usize) -> Option<(f64, f64)> {
+        let first = self.st_operand(env, 0);
+        let second = if count > 1 {
+            self.st_operand(env, 1)
         } else {
-            rounded as i64
+            first
+        };
+        let to_f64 = |value: Extended| ext_to_f64(value.to_bytes());
+        Some((to_f64(first?), to_f64(second?)))
+    }
+
+    /// fyl2x, fpatan, fyl2xp1: ST(1) = f(ST(0), ST(1)), then pop.
+    fn transcendental_binary(&mut self, env: &mut Env, function: impl FnOnce(f64, f64) -> f64) {
+        let result = match self.transcendental_operands(env, 2) {
+            Some((x, y)) => Extended::from_bytes(f64_to_ext(function(x, y))),
+            None => Extended::INDEFINITE,
+        };
+        if env.proceeds() {
+            self.set_st(1, result);
+            self.fpop();
         }
+    }
+
+    /// f2xm1, fsin, fcos: ST(0) = f(ST(0)). C2 = 0 reports the operand as in range.
+    fn transcendental_unary(&mut self, env: &mut Env, function: impl FnOnce(f64) -> f64) {
+        let result = match self.transcendental_operands(env, 1) {
+            Some((x, _)) => Extended::from_bytes(f64_to_ext(function(x))),
+            None => Extended::INDEFINITE,
+        };
+        if env.proceeds() {
+            self.set_st(0, result);
+            self.fsw &= !FSW_C2;
+        }
+    }
+
+    /// fptan, fsincos, fxtract: ST(0) is replaced by the first value and the second is pushed. A
+    /// stack fault makes both the indefinite.
+    fn replace_and_push(
+        &mut self,
+        env: &mut Env,
+        operation: impl FnOnce(&mut Env, Extended) -> (Extended, Extended),
+    ) {
+        let operand = self.st_operand(env, 0);
+        let overflows = self.push_overflows(env);
+        let (replacement, pushed) = match operand {
+            Some(value) if !overflows => operation(env, value),
+            _ => (Extended::INDEFINITE, Extended::INDEFINITE),
+        };
+        if env.proceeds() {
+            self.set_st(0, replacement);
+            self.fpush_raw(pushed.to_bytes());
+        }
+    }
+
+    /// fst/fstp to an m32 or m64 operand. Nothing is stored (or popped) after an unmasked
+    /// exception other than precision.
+    fn x87_store_format(
+        &mut self,
+        address: u64,
+        format: Format,
+        bytes: u8,
+        pops: bool,
+    ) -> ExecResult<()> {
+        let mut env = Env::new(self.fcw);
+        let bits = match self.st_operand(&mut env, 0) {
+            Some(value) => soft::to_format(&mut env, format, value),
+            None => soft::format_indefinite(format),
+        };
+        if env.stores() {
+            self.write(address, bytes, bits)?;
+            if pops {
+                self.fpop();
+            }
+        }
+        self.x87_finish(&env);
+        Ok(())
+    }
+
+    /// fist/fistp/fisttp of `bits` bits under `rounding` (`None` for FCW's).
+    fn x87_store_integer(
+        &mut self,
+        address: u64,
+        bits: u32,
+        rounding: Option<u32>,
+        pops: bool,
+    ) -> ExecResult<()> {
+        let mut env = Env::new(self.fcw);
+        let rounding = rounding.unwrap_or(env.rounding());
+        let value = self
+            .st_operand(&mut env, 0)
+            .and_then(|value| soft::to_integer(&mut env, value, bits, rounding))
+            .map_or(integer_indefinite(bits), |integer| integer as u64);
+        if env.stores() {
+            self.write(address, (bits / 8) as u8, value)?;
+            if pops {
+                self.fpop();
+            }
+        }
+        self.x87_finish(&env);
+        Ok(())
     }
 
     /// Opcodes d8-df. Register forms (mod == 3) are selected by opcode and the whole ModRM
@@ -416,476 +571,477 @@ impl Cpu {
         let op = (i.op & 0xff) as u8;
         let r = i.reg & 7;
         let sti = (i.rm & 7) as usize;
-        if i.md == 3 {
-            match op {
-                0xd8 => {
-                    // st0 = st0 op st(i); /2 fcom, /3 fcomp
-                    if r == 2 || r == 3 {
-                        let (a, b) = (self.st_val(0), self.st_val(sti));
-                        self.fcom_val(a, b);
-                        if r == 3 {
-                            self.fpop();
-                        }
-                    } else {
-                        let v = Self::arith(r, self.st_val(0), self.st_val(sti));
-                        self.set_st(0, v);
-                    }
-                }
-                0xd9 => match i.modrm {
-                    // fld st(i)
-                    0xc0..=0xc7 => {
-                        let v = self.st_raw(sti);
-                        self.fpush_raw(v);
-                    }
-                    // fxch
-                    0xc8..=0xcf => {
-                        let (a, b) = (self.st_raw(0), self.st_raw(sti));
-                        self.set_st_raw(0, b);
-                        self.set_st_raw(sti, a);
-                    }
-                    // fnop
-                    0xd0 => {}
-                    // fchs
-                    0xe0 => {
-                        let mut v = self.st_raw(0);
-                        v[EXT_SIGN_BYTE] ^= EXT_SIGN_BYTE_BIT;
-                        self.set_st_raw(0, v);
-                    }
-                    // fabs
-                    0xe1 => {
-                        let mut v = self.st_raw(0);
-                        v[EXT_SIGN_BYTE] &= !EXT_SIGN_BYTE_BIT;
-                        self.set_st_raw(0, v);
-                    }
-                    // ftst
-                    0xe4 => {
-                        let a = self.st_val(0);
-                        self.fcom_val(a, 0.0);
-                    }
-                    // fxam: C3,C2,C0 = 101 empty, 001 NaN, 010 normal, 011 infinity, 100 zero,
-                    // 110 denormal, 000 unsupported format. C1 is the sign of ST(0), even when
-                    // the register is empty.
-                    0xe5 => {
-                        let raw = self.st_raw(0);
-                        let neg = raw[EXT_SIGN_BYTE] & EXT_SIGN_BYTE_BIT != 0;
-                        let empty = self.ftw & (1 << self.top()) == 0;
-                        let (c3, c2, c0) = if empty {
-                            (true, false, true)
-                        } else {
-                            match classify(raw) {
-                                ExtClass::Unsupported => (false, false, false),
-                                ExtClass::Nan => (false, false, true),
-                                ExtClass::Normal => (false, true, false),
-                                ExtClass::Infinity => (false, true, true),
-                                ExtClass::Zero => (true, false, false),
-                                ExtClass::Denormal => (true, true, false),
-                            }
-                        };
-                        self.set_condition_codes(c0, c2, c3);
-                        self.fsw = (self.fsw & !FSW_C1) | (neg as u16 * FSW_C1);
-                    }
-                    // Constants are rounded to f64, not to 64 significand bits.
-                    // fld1, fldl2t, fldl2e, fldpi, fldlg2, fldln2, fldz
-                    0xe8 => self.fpush(1.0),
-                    0xe9 => self.fpush(core::f64::consts::LOG2_10),
-                    0xea => self.fpush(core::f64::consts::LOG2_E),
-                    0xeb => self.fpush(core::f64::consts::PI),
-                    0xec => self.fpush(core::f64::consts::LOG10_2),
-                    0xed => self.fpush(core::f64::consts::LN_2),
-                    0xee => self.fpush(0.0),
-                    // f2xm1
-                    0xf0 => {
-                        let x = self.st_val(0);
-                        self.set_st(0, (x * core::f64::consts::LN_2).exp_m1());
-                    }
-                    // fyl2x
-                    0xf1 => {
-                        let v = self.st_val(1) * self.st_val(0).log2();
-                        self.set_st(1, v);
-                        self.fpop();
-                    }
-                    // fptan: C2 = 0 reports the operand as in range
-                    0xf2 => {
-                        let x = self.st_val(0).tan();
-                        self.set_st(0, x);
-                        self.fpush(1.0);
-                        self.set_condition_codes(false, false, false);
-                    }
-                    // fpatan
-                    0xf3 => {
-                        let v = self.st_val(1).atan2(self.st_val(0));
-                        self.set_st(1, v);
-                        self.fpop();
-                    }
-                    // fprem1 (quotient rounded to nearest) and fprem (truncated). The remainder is
-                    // always computed in one step, so C2 stays clear; C0,C3,C1 = quotient bits 2,1,0.
-                    // fxtract: ST(0) becomes its exponent, then its significand is pushed
-                    0xf4 => {
-                        let (exponent, significand) = extract(self.st_raw(0));
-                        self.set_st_raw(0, exponent);
-                        self.fpush_raw(significand);
-                    }
-                    0xf5 | 0xf8 => {
-                        let (a, b) = (self.st_val(0), self.st_val(1));
-                        let q = if i.modrm == 0xf8 {
-                            (a / b).trunc()
-                        } else {
-                            (a / b).round_ties_even()
-                        };
-                        self.set_st(0, a - q * b);
-                        let qi = q.abs() as u64;
-                        self.set_condition_codes(qi & 4 != 0, false, qi & 2 != 0);
-                        self.fsw = (self.fsw & !FSW_C1) | ((qi & 1) as u16 * FSW_C1);
-                    }
-                    // fdecstp, fincstp: move TOP only, tags are left alone
-                    0xf6 => {
-                        let top = self.top();
-                        self.set_top(top.wrapping_sub(1) & STACK_MASK);
-                    }
-                    0xf7 => {
-                        let top = self.top();
-                        self.set_top((top + 1) & STACK_MASK);
-                    }
-                    // fyl2xp1
-                    0xf9 => {
-                        let v = self.st_val(1) * (1.0 + self.st_val(0)).log2();
-                        self.set_st(1, v);
-                        self.fpop();
-                    }
-                    // fsqrt
-                    0xfa => {
-                        let v = self.st_val(0).sqrt();
-                        self.set_st(0, v);
-                    }
-                    // fsincos
-                    0xfb => {
-                        let x = self.st_val(0);
-                        self.set_st(0, x.sin());
-                        self.fpush(x.cos());
-                        self.set_condition_codes(false, false, false);
-                    }
-                    // frndint
-                    0xfc => {
-                        let v = round_to_integral(
-                            self.st_val(0),
-                            self.fcw >> FCW_ROUNDING_CONTROL_SHIFT,
-                        );
-                        self.set_st(0, v);
-                    }
-                    // fscale
-                    0xfd => {
-                        let v = self.st_val(0) * 2f64.powf(self.st_val(1).trunc());
-                        self.set_st(0, v);
-                    }
-                    // fsin, fcos
-                    0xfe => {
-                        let v = self.st_val(0).sin();
-                        self.set_st(0, v);
-                        self.set_condition_codes(false, false, false);
-                    }
-                    0xff => {
-                        let v = self.st_val(0).cos();
-                        self.set_st(0, v);
-                        self.set_condition_codes(false, false, false);
-                    }
-                    _ => return Err(self.unimplemented_opcode(i)),
-                },
-                0xda => match i.modrm {
-                    // fcmovb, fcmove, fcmovbe, fcmovu
-                    0xc0..=0xdf => {
-                        let flags = self.eflags_full();
-                        let condition = match r {
-                            0 => flags & CF != 0,
-                            1 => flags & ZF != 0,
-                            2 => flags & (CF | ZF) != 0,
-                            _ => flags & PF != 0,
-                        };
-                        if condition {
-                            let v = self.st_raw(sti);
-                            self.set_st_raw(0, v);
-                        }
-                    }
-                    // fucompp
-                    0xe9 => {
-                        let (a, b) = (self.st_val(0), self.st_val(1));
-                        self.fcom_val(a, b);
-                        self.fpop();
-                        self.fpop();
-                    }
-                    _ => return Err(self.unimplemented_opcode(i)),
-                },
-                0xdb => match i.modrm {
-                    // fcmovnb, fcmovne, fcmovnbe, fcmovnu
-                    0xc0..=0xdf => {
-                        let flags = self.eflags_full();
-                        let condition = match r {
-                            0 => flags & CF == 0,
-                            1 => flags & ZF == 0,
-                            2 => flags & (CF | ZF) == 0,
-                            _ => flags & PF == 0,
-                        };
-                        if condition {
-                            let v = self.st_raw(sti);
-                            self.set_st_raw(0, v);
-                        }
-                    }
-                    // fnclex
-                    0xe2 => self.fsw &= FSW_KEPT_BY_FNCLEX,
-                    // fninit
-                    0xe3 => {
-                        self.fcw = FCW_RESET;
-                        self.fsw = 0;
-                        self.ftw = 0;
-                    }
-                    // fucomi (e8-ef), fcomi (f0-f7)
-                    0xe8..=0xf7 => {
-                        let (a, b) = (self.st_val(0), self.st_val(sti));
-                        self.fcomi_val(a, b);
-                    }
-                    _ => return Err(self.unimplemented_opcode(i)),
-                },
-                // st(i) = st(i) op st0. The sub/subr and div/divr encodings are swapped relative
-                // to d8, which is why /4 computes b - a and /5 computes a - b below.
-                0xdc => {
-                    if r == 2 || r == 3 {
-                        return Err(self.unimplemented_opcode(i));
-                    }
-                    let (a, b) = (self.st_val(sti), self.st_val(0));
-                    let v = match r {
-                        4 => b - a,
-                        5 => a - b,
-                        6 => b / a,
-                        7 => a / b,
-                        _ => Self::arith(r, a, b),
-                    };
-                    self.set_st(sti, v);
-                }
-                0xdd => match r {
-                    // ffree st(i)
-                    0 => self.ftw &= !(1 << ((self.top() + sti) & STACK_MASK)),
-                    // fst/fstp st(i)
-                    2 | 3 => {
-                        let v = self.st_raw(0);
-                        self.set_st_raw(sti, v);
-                        if r == 3 {
-                            self.fpop();
-                        }
-                    }
-                    // fucom/fucomp
-                    4 | 5 => {
-                        let (a, b) = (self.st_val(0), self.st_val(sti));
-                        self.fcom_val(a, b);
-                        if r == 5 {
-                            self.fpop();
-                        }
-                    }
-                    _ => return Err(self.unimplemented_opcode(i)),
-                },
-                // faddp/fmulp/fsubrp/fsubp/fdivrp/fdivp (same swapped encodings as dc), fcompp
-                0xde => {
-                    if i.modrm == 0xd9 {
-                        let (a, b) = (self.st_val(0), self.st_val(1));
-                        self.fcom_val(a, b);
-                        self.fpop();
-                    } else if r == 2 || r == 3 {
-                        return Err(self.unimplemented_opcode(i));
-                    } else {
-                        let (a, b) = (self.st_val(sti), self.st_val(0));
-                        let v = match r {
-                            4 => b - a,
-                            5 => a - b,
-                            6 => b / a,
-                            7 => a / b,
-                            _ => Self::arith(r, a, b),
-                        };
-                        self.set_st(sti, v);
-                    }
-                    self.fpop();
-                }
-                // df
-                _ => match i.modrm {
-                    // fnstsw ax
-                    0xe0 => {
-                        let v = self.fsw as u64;
-                        self.write_gpr(0, 2, true, v);
-                    }
-                    // fucomip (e8-ef), fcomip (f0-f7)
-                    0xe8..=0xf7 => {
-                        let (a, b) = (self.st_val(0), self.st_val(sti));
-                        self.fcomi_val(a, b);
-                        self.fpop();
-                    }
-                    // ffreep
-                    0xc0..=0xc7 => {
-                        self.ftw &= !(1 << ((self.top() + sti) & STACK_MASK));
-                        self.fpop();
-                    }
-                    _ => return Err(self.unimplemented_opcode(i)),
-                },
-            }
-            self.rip = next;
-            return Ok(());
-        }
-        let a = match self.modrm_location(i, next)? {
-            Loc::Mem(a) => a,
-            _ => unreachable!(),
+        // fnclex, fninit, fnstsw ax, fnstenv, fnstcw, fnsave and fnstsw m16 do not wait.
+        let waits = if i.md == 3 {
+            !matches!((op, i.modrm), (0xdb, 0xe2 | 0xe3) | (0xdf, 0xe0))
+        } else {
+            !matches!((op, r), (0xd9, 6 | 7) | (0xdd, 6 | 7))
         };
+        if waits {
+            self.x87_pending_check()?;
+        }
+        let mut env = Env::new(self.fcw);
+        if i.md == 3 {
+            self.x87_register_form(&mut env, i, op, r, sti)?;
+        } else {
+            let a = match self.modrm_location(i, next)? {
+                Loc::Mem(a) => a,
+                _ => unreachable!(),
+            };
+            self.x87_memory_form(&mut env, i, op, r, a)?;
+        }
+        self.rip = next;
+        Ok(())
+    }
+
+    fn x87_register_form(
+        &mut self,
+        env: &mut Env,
+        i: &Insn,
+        op: u8,
+        r: u8,
+        sti: usize,
+    ) -> ExecResult<()> {
         match op {
-            0xd8 | 0xdc => {
-                let v = if op == 0xd8 {
-                    f32::from_bits(self.read(a, 4)? as u32) as f64
+            // st0 = st0 op st(i); /2 fcom, /3 fcomp
+            0xd8 => {
+                let a = self.st_operand(env, 0);
+                let b = self.st_operand(env, sti);
+                if r == 2 || r == 3 {
+                    self.x87_compare(env, a, b, false, (r == 3) as usize);
                 } else {
-                    f64::from_bits(self.read(a, 8)?)
-                };
-                self.arith_mem(r, v);
+                    self.x87_arithmetic(env, r, 0, a, b);
+                }
             }
-            0xda | 0xde => {
-                let v = if op == 0xda {
-                    self.read(a, 4)? as u32 as i32 as f64
+            0xd9 => match i.modrm {
+                // fld st(i): the source is read before the push moves TOP
+                0xc0..=0xc7 => {
+                    let source = self.st_operand(env, sti);
+                    self.x87_load(env, |_| source.unwrap_or(Extended::INDEFINITE));
+                }
+                // fxch: an empty side is read as the indefinite (the masked response)
+                0xc8..=0xcf => {
+                    let a = self.st_operand(env, 0).unwrap_or(Extended::INDEFINITE);
+                    let b = self.st_operand(env, sti).unwrap_or(Extended::INDEFINITE);
+                    if env.proceeds() {
+                        self.set_st(0, b);
+                        self.set_st(sti, a);
+                    }
+                }
+                // fnop
+                0xd0 => env.condition_1 = None,
+                // fchs, fabs: sign-bit operations, valid on any encoding
+                0xe0 => self.x87_unary(env, |_, value| value.negated()),
+                0xe1 => self.x87_unary(env, |_, value| value.absolute()),
+                // ftst
+                0xe4 => {
+                    let a = self.st_operand(env, 0);
+                    self.x87_compare(env, a, Some(Extended::zero(false)), false, 0);
+                }
+                // fxam: C3,C2,C0 = 101 empty, 001 NaN, 010 normal, 011 infinity, 100 zero,
+                // 110 denormal, 000 unsupported format. C1 is the sign of ST(0), even when
+                // the register is empty.
+                0xe5 => {
+                    let value = Extended::from_bytes(self.st_raw(0));
+                    let (c3, c2, c0) = if self.st_is_empty(0) {
+                        (true, false, true)
+                    } else {
+                        match value.class() {
+                            Class::Unsupported => (false, false, false),
+                            Class::Nan => (false, false, true),
+                            Class::Normal => (false, true, false),
+                            Class::Infinity => (false, true, true),
+                            Class::Zero => (true, false, false),
+                            Class::Denormal => (true, true, false),
+                        }
+                    };
+                    self.set_condition_codes(c0, c2, c3);
+                    env.condition_1 = Some(value.sign());
+                }
+                // fld1, fldl2t, fldl2e, fldpi, fldlg2, fldln2, fldz
+                0xe8..=0xee => {
+                    let constant = CONSTANTS[(i.modrm - 0xe8) as usize];
+                    self.x87_load(env, |env| match constant {
+                        Some((exponent, significand)) => {
+                            soft::constant(env.rounding(), exponent, significand)
+                        }
+                        None => Extended::zero(false),
+                    });
+                }
+                // f2xm1
+                0xf0 => self.transcendental_unary(env, |x| (x * core::f64::consts::LN_2).exp_m1()),
+                // fyl2x
+                0xf1 => self.transcendental_binary(env, |x, y| y * x.log2()),
+                // fptan: C2 = 0 reports the operand as in range
+                0xf2 => {
+                    self.replace_and_push(env, |_, value| {
+                        let tangent = ext_to_f64(value.to_bytes()).tan();
+                        (
+                            Extended::from_bytes(f64_to_ext(tangent)),
+                            Extended::from_integer(1),
+                        )
+                    });
+                    self.fsw &= !FSW_C2;
+                }
+                // fpatan
+                0xf3 => self.transcendental_binary(env, |x, y| y.atan2(x)),
+                // fxtract: ST(0) becomes its exponent, then its significand is pushed
+                0xf4 => self.replace_and_push(env, soft::extract),
+                // fprem1 (quotient rounded to nearest) and fprem (truncated): C2 set for a partial
+                // remainder, else C0, C3, C1 = quotient bits 2, 1, 0.
+                0xf5 | 0xf8 => {
+                    let a = self.st_operand(env, 0);
+                    let b = self.st_operand(env, 1);
+                    let result = match (a, b) {
+                        (Some(a), Some(b)) => soft::remainder(env, a, b, i.modrm == 0xf5),
+                        _ => soft::Remainder {
+                            value: Extended::INDEFINITE,
+                            quotient: 0,
+                            partial: false,
+                        },
+                    };
+                    if env.proceeds() {
+                        self.set_st(0, result.value);
+                        let quotient = result.quotient;
+                        self.set_condition_codes(
+                            quotient & 4 != 0,
+                            result.partial,
+                            quotient & 2 != 0,
+                        );
+                        env.condition_1 = Some(quotient & 1 != 0);
+                    }
+                }
+                // fdecstp, fincstp: move TOP only, tags are left alone
+                0xf6 => {
+                    let top = self.top();
+                    self.set_top(top.wrapping_sub(1) & STACK_MASK);
+                }
+                0xf7 => {
+                    let top = self.top();
+                    self.set_top((top + 1) & STACK_MASK);
+                }
+                // fyl2xp1
+                0xf9 => self.transcendental_binary(env, |x, y| y * (1.0 + x).log2()),
+                0xfa => self.x87_unary(env, soft::square_root),
+                // fsincos
+                0xfb => {
+                    self.replace_and_push(env, |_, value| {
+                        let x = ext_to_f64(value.to_bytes());
+                        (
+                            Extended::from_bytes(f64_to_ext(x.sin())),
+                            Extended::from_bytes(f64_to_ext(x.cos())),
+                        )
+                    });
+                    self.fsw &= !FSW_C2;
+                }
+                0xfc => self.x87_unary(env, soft::round_to_integral),
+                // fscale
+                0xfd => {
+                    let a = self.st_operand(env, 0);
+                    let b = self.st_operand(env, 1);
+                    let result = match (a, b) {
+                        (Some(a), Some(b)) => soft::scale(env, a, b),
+                        _ => Extended::INDEFINITE,
+                    };
+                    if env.proceeds() {
+                        self.set_st(0, result);
+                    }
+                }
+                // fsin, fcos
+                0xfe => self.transcendental_unary(env, |x| x.sin()),
+                0xff => self.transcendental_unary(env, |x| x.cos()),
+                _ => return Err(self.unimplemented_opcode(i)),
+            },
+            0xda => match i.modrm {
+                // fcmovb, fcmove, fcmovbe, fcmovu: C1 is only touched by a stack underflow
+                0xc0..=0xdf => {
+                    env.condition_1 = None;
+                    let flags = self.eflags_full();
+                    let condition = match r {
+                        0 => flags & CF != 0,
+                        1 => flags & ZF != 0,
+                        2 => flags & (CF | ZF) != 0,
+                        _ => flags & PF != 0,
+                    };
+                    self.x87_conditional_move(env, sti, condition);
+                }
+                // fucompp
+                0xe9 => {
+                    let a = self.st_operand(env, 0);
+                    let b = self.st_operand(env, 1);
+                    self.x87_compare(env, a, b, true, 2);
+                }
+                _ => return Err(self.unimplemented_opcode(i)),
+            },
+            0xdb => match i.modrm {
+                // fcmovnb, fcmovne, fcmovnbe, fcmovnu
+                0xc0..=0xdf => {
+                    env.condition_1 = None;
+                    let flags = self.eflags_full();
+                    let condition = match r {
+                        0 => flags & CF == 0,
+                        1 => flags & ZF == 0,
+                        2 => flags & (CF | ZF) == 0,
+                        _ => flags & PF == 0,
+                    };
+                    self.x87_conditional_move(env, sti, condition);
+                }
+                // fnclex
+                0xe2 => {
+                    self.fsw &= FSW_KEPT_BY_FNCLEX;
+                    return Ok(());
+                }
+                // fninit
+                0xe3 => {
+                    self.fcw = FCW_RESET;
+                    self.fsw = 0;
+                    self.ftw = 0;
+                    return Ok(());
+                }
+                // fucomi (e8-ef), fcomi (f0-f7)
+                0xe8..=0xf7 => self.x87_compare_eflags(env, sti, i.modrm < 0xf0, 0),
+                _ => return Err(self.unimplemented_opcode(i)),
+            },
+            // st(i) = st(i) op st0. The sub/subr and div/divr encodings are swapped relative
+            // to d8, which is what flipping bit 0 of reg 4-7 undoes.
+            0xdc => {
+                if r == 2 || r == 3 {
+                    return Err(self.unimplemented_opcode(i));
+                }
+                let a = self.st_operand(env, sti);
+                let b = self.st_operand(env, 0);
+                let reg = if r >= 4 { r ^ 1 } else { r };
+                self.x87_arithmetic(env, reg, sti, a, b);
+            }
+            0xdd => match r {
+                // ffree st(i)
+                0 => {
+                    self.ftw &= !(1 << ((self.top() + sti) & STACK_MASK));
+                    return Ok(());
+                }
+                // fst/fstp st(i)
+                2 | 3 => {
+                    let value = self.st_operand(env, 0).unwrap_or(Extended::INDEFINITE);
+                    if env.proceeds() {
+                        self.set_st(sti, value);
+                        if r == 3 {
+                            self.fpop();
+                        }
+                    }
+                }
+                // fucom/fucomp
+                4 | 5 => {
+                    let a = self.st_operand(env, 0);
+                    let b = self.st_operand(env, sti);
+                    self.x87_compare(env, a, b, true, (r == 5) as usize);
+                }
+                _ => return Err(self.unimplemented_opcode(i)),
+            },
+            // faddp/fmulp/fsubrp/fsubp/fdivrp/fdivp (same swapped encodings as dc), fcompp
+            0xde => {
+                if i.modrm == 0xd9 {
+                    let a = self.st_operand(env, 0);
+                    let b = self.st_operand(env, 1);
+                    self.x87_compare(env, a, b, false, 2);
+                } else if r == 2 || r == 3 {
+                    return Err(self.unimplemented_opcode(i));
                 } else {
-                    self.read(a, 2)? as u16 as i16 as f64
+                    let a = self.st_operand(env, sti);
+                    let b = self.st_operand(env, 0);
+                    let reg = if r >= 4 { r ^ 1 } else { r };
+                    self.x87_arithmetic(env, reg, sti, a, b);
+                    if env.proceeds() {
+                        self.fpop();
+                    }
+                }
+            }
+            // df
+            _ => match i.modrm {
+                // fnstsw ax
+                0xe0 => {
+                    let v = self.fsw as u64;
+                    self.write_gpr(0, 2, true, v);
+                    return Ok(());
+                }
+                // fucomip (e8-ef), fcomip (f0-f7)
+                0xe8..=0xf7 => self.x87_compare_eflags(env, sti, i.modrm < 0xf0, 1),
+                // ffreep
+                0xc0..=0xc7 => {
+                    self.ftw &= !(1 << ((self.top() + sti) & STACK_MASK));
+                    self.fpop();
+                    return Ok(());
+                }
+                _ => return Err(self.unimplemented_opcode(i)),
+            },
+        }
+        self.x87_finish(env);
+        Ok(())
+    }
+
+    /// fcmovcc: ST(0) = ST(i) when `condition` holds. Both registers are checked for underflow
+    /// whatever the condition, and an underflow loads the indefinite.
+    fn x87_conditional_move(&mut self, env: &mut Env, sti: usize, condition: bool) {
+        let destination = self.st_operand(env, 0);
+        let source = self.st_operand(env, sti);
+        let value = match (destination, source) {
+            (Some(_), Some(source)) if condition => Some(source),
+            (Some(_), Some(_)) => None,
+            _ => Some(Extended::INDEFINITE),
+        };
+        if let Some(value) = value
+            && env.proceeds()
+        {
+            self.set_st(0, value);
+        }
+    }
+
+    fn x87_memory_form(
+        &mut self,
+        env: &mut Env,
+        i: &Insn,
+        op: u8,
+        r: u8,
+        a: u64,
+    ) -> ExecResult<()> {
+        match op {
+            // m32fp / m64fp / m32int / m16int operand of the arithmetic and compare groups. The
+            // memory operand is only converted (and its DE raised) when ST(0) is present.
+            0xd8 | 0xdc | 0xda | 0xde => {
+                let bits = match op {
+                    0xd8 | 0xda => self.read(a, 4)?,
+                    0xdc => self.read(a, 8)?,
+                    _ => self.read(a, 2)?,
                 };
-                self.arith_mem(r, v);
+                let first = self.st_operand(env, 0);
+                let second = first.map(|_| match op {
+                    0xd8 => soft::from_format(env, SINGLE, bits),
+                    0xdc => soft::from_format(env, DOUBLE, bits),
+                    0xda => Extended::from_integer(bits as u32 as i32 as i64),
+                    _ => Extended::from_integer(bits as u16 as i16 as i64),
+                });
+                if r == 2 || r == 3 {
+                    self.x87_compare(env, first, second, false, (r == 3) as usize);
+                } else {
+                    self.x87_arithmetic(env, r, 0, first, second);
+                }
             }
             0xd9 => match r {
                 0 => {
-                    let v = f32::from_bits(self.read(a, 4)? as u32) as f64;
-                    self.fpush(v);
+                    let bits = self.read(a, 4)?;
+                    self.x87_load(env, |env| soft::load_format(env, SINGLE, bits));
                 }
-                2 | 3 => {
-                    let v = self.st_val(0) as f32;
-                    self.write(a, 4, v.to_bits() as u64)?;
-                    if r == 3 {
-                        self.fpop();
-                    }
+                2 | 3 => return self.x87_store_format(a, SINGLE, 4, r == 3),
+                4 => {
+                    self.fldenv(a, env_word(i))?;
+                    return Ok(());
                 }
-                4 => self.fldenv(a, env_word(i))?,
-                // fldcw: no exception unmasking is modelled
-                5 => self.fcw = self.read(a, 2)? as u16,
-                6 => self.fnstenv(a, env_word(i))?,
-                7 => self.write(a, 2, self.fcw as u64)?,
+                // fldcw: a newly unmasked pending exception sets ES, and #MF comes at the next
+                // waiting instruction
+                5 => {
+                    self.fcw = self.read(a, 2)? as u16;
+                    self.update_error_summary();
+                    return Ok(());
+                }
+                6 => {
+                    self.fnstenv(a, env_word(i))?;
+                    return Ok(());
+                }
+                7 => {
+                    self.write(a, 2, self.fcw as u64)?;
+                    return Ok(());
+                }
                 // /1 is not an instruction
                 _ => return Err(Exception::invalid_opcode()),
             },
             0xdb => match r {
                 0 => {
-                    let v = self.read(a, 4)? as u32 as i32 as f64;
-                    self.fpush(v);
+                    let value = self.read(a, 4)? as u32 as i32 as i64;
+                    self.x87_load(env, |_| Extended::from_integer(value));
                 }
                 // fisttp m32int (SSE3): truncates whatever FCW.RC says, and always pops
-                1 => {
-                    let v = self.to_int_rounded(self.st_val(0), 32, ROUND_TOWARD_ZERO) as u32;
-                    self.write(a, 4, v as u64)?;
-                    self.fpop();
-                }
-                2 | 3 => {
-                    let v = self.to_int(self.st_val(0), 32) as u32;
-                    self.write(a, 4, v as u64)?;
-                    if r == 3 {
-                        self.fpop();
-                    }
-                }
-                // fld m80 / fstp m80
+                1 => return self.x87_store_integer(a, 32, Some(ROUND_TOWARD_ZERO), true),
+                2 | 3 => return self.x87_store_integer(a, 32, None, r == 3),
+                // fld m80 / fstp m80: no conversion, so no DE or SNaN check
                 5 => {
                     let mut raw = [0u8; 10];
                     for (offset, byte) in raw.iter_mut().enumerate() {
                         *byte = self.read(a + offset as u64, 1)? as u8;
                     }
-                    self.fpush_raw(raw);
+                    self.x87_load(env, |_| Extended::from_bytes(raw));
                 }
                 7 => {
-                    let raw = self.st_raw(0);
-                    for (offset, byte) in raw.iter().enumerate() {
-                        self.write(a + offset as u64, 1, *byte as u64)?;
+                    let raw = self
+                        .st_operand(env, 0)
+                        .unwrap_or(Extended::INDEFINITE)
+                        .to_bytes();
+                    if env.proceeds() {
+                        for (offset, byte) in raw.iter().enumerate() {
+                            self.write(a + offset as u64, 1, *byte as u64)?;
+                        }
+                        self.fpop();
                     }
-                    self.fpop();
                 }
                 _ => return Err(self.unimplemented_opcode(i)),
             },
             0xdd => match r {
                 0 => {
-                    let v = f64::from_bits(self.read(a, 8)?);
-                    self.fpush(v);
+                    let bits = self.read(a, 8)?;
+                    self.x87_load(env, |env| soft::load_format(env, DOUBLE, bits));
                 }
-                2 | 3 => {
-                    let v = self.st_val(0);
-                    self.write(a, 8, v.to_bits())?;
-                    if r == 3 {
-                        self.fpop();
-                    }
-                }
+                2 | 3 => return self.x87_store_format(a, DOUBLE, 8, r == 3),
                 // fisttp m64int
-                1 => {
-                    let v = self.to_int_rounded(self.st_val(0), 64, ROUND_TOWARD_ZERO);
-                    self.write(a, 8, v as u64)?;
-                    self.fpop();
+                1 => return self.x87_store_integer(a, 64, Some(ROUND_TOWARD_ZERO), true),
+                4 => {
+                    self.frstor(a, env_word(i))?;
+                    return Ok(());
                 }
-                4 => self.frstor(a, env_word(i))?,
-                6 => self.fnsave(a, env_word(i))?,
-                7 => self.write(a, 2, self.fsw as u64)?,
+                6 => {
+                    self.fnsave(a, env_word(i))?;
+                    return Ok(());
+                }
+                7 => {
+                    self.write(a, 2, self.fsw as u64)?;
+                    return Ok(());
+                }
                 _ => return Err(self.unimplemented_opcode(i)),
             },
-            // df: fild/fist/fistp/fisttp m16, fbld, fild m64, fbstp, fistp m64
+            // df: fild/fisttp/fist/fistp m16, fbld, fild m64, fbstp, fistp m64
             _ => match r {
                 4 => {
                     let mut bcd = [0u8; BCD_BYTES];
                     for (offset, byte) in bcd.iter_mut().enumerate() {
                         *byte = self.read(a + offset as u64, 1)? as u8;
                     }
-                    self.fpush_raw(bcd_to_ext(bcd));
+                    self.x87_load(env, |_| Extended::from_bytes(bcd_to_ext(bcd)));
                 }
                 6 => {
-                    let bcd = ext_to_bcd(self.st_val(0), self.fcw >> FCW_ROUNDING_CONTROL_SHIFT);
-                    for (offset, byte) in bcd.iter().enumerate() {
-                        self.write(a + offset as u64, 1, *byte as u64)?;
-                    }
-                    self.fpop();
-                }
-                0 => {
-                    let v = self.read(a, 2)? as u16 as i16 as f64;
-                    self.fpush(v);
-                }
-                // fisttp m16int
-                1 => {
-                    let v = self.to_int_rounded(self.st_val(0), 16, ROUND_TOWARD_ZERO) as u16;
-                    self.write(a, 2, v as u64)?;
-                    self.fpop();
-                }
-                2 | 3 => {
-                    let v = self.to_int(self.st_val(0), 16) as u16;
-                    self.write(a, 2, v as u64)?;
-                    if r == 3 {
+                    let bcd = match self.st_operand(env, 0) {
+                        Some(value) => ext_to_bcd(env, value),
+                        None => BCD_INDEFINITE,
+                    };
+                    if env.proceeds() {
+                        for (offset, byte) in bcd.iter().enumerate() {
+                            self.write(a + offset as u64, 1, *byte as u64)?;
+                        }
                         self.fpop();
                     }
                 }
+                0 => {
+                    let value = self.read(a, 2)? as u16 as i16 as i64;
+                    self.x87_load(env, |_| Extended::from_integer(value));
+                }
+                1 => return self.x87_store_integer(a, 16, Some(ROUND_TOWARD_ZERO), true),
+                2 | 3 => return self.x87_store_integer(a, 16, None, r == 3),
                 5 => {
-                    let v = self.read(a, 8)? as i64 as f64;
-                    self.fpush(v);
+                    let value = self.read(a, 8)? as i64;
+                    self.x87_load(env, |_| Extended::from_integer(value));
                 }
-                7 => {
-                    let v = self.to_int(self.st_val(0), 64);
-                    self.write(a, 8, v as u64)?;
-                    self.fpop();
-                }
+                7 => return self.x87_store_integer(a, 64, None, true),
                 _ => return Err(self.unimplemented_opcode(i)),
             },
         }
-        self.rip = next;
+        self.x87_finish(env);
         Ok(())
-    }
-
-    /// Memory-operand forms of the d8/da/dc/de groups: st0 = st0 op v, or compare with v.
-    fn arith_mem(&mut self, reg: u8, v: f64) {
-        let a = self.st_val(0);
-        if reg == 2 || reg == 3 {
-            self.fcom_val(a, v);
-            if reg == 3 {
-                self.fpop();
-            }
-        } else {
-            let res = Self::arith(reg, a, v);
-            self.set_st(0, res);
-        }
     }
 
     /// Builds the two-bit-per-register tag word for fnstenv from `ftw` and the register
@@ -896,13 +1052,12 @@ impl Cpu {
             let tag = if self.ftw & (1 << physical) == 0 {
                 TAG_EMPTY
             } else {
-                match classify(self.st[physical]) {
-                    ExtClass::Normal => TAG_VALID,
-                    ExtClass::Zero => TAG_ZERO,
-                    ExtClass::Nan
-                    | ExtClass::Infinity
-                    | ExtClass::Denormal
-                    | ExtClass::Unsupported => TAG_SPECIAL,
+                match Extended::from_bytes(self.st[physical]).class() {
+                    Class::Normal => TAG_VALID,
+                    Class::Zero => TAG_ZERO,
+                    Class::Nan | Class::Infinity | Class::Denormal | Class::Unsupported => {
+                        TAG_SPECIAL
+                    }
                 }
             };
             tag_word |= tag << (2 * physical);
@@ -1138,6 +1293,19 @@ pub(super) enum LegacyRestore {
 #[cfg(test)]
 mod fpu_tests {
     use super::*;
+
+    fn classify(raw: [u8; 10]) -> Class {
+        Extended::from_bytes(raw).class()
+    }
+
+    /// frndint's rounding of `value` with FCW.RC taken from `rounding_control` (bits above the
+    /// two-bit field land outside it and are ignored).
+    fn round_to_integral(value: f64, rounding_control: u16) -> f64 {
+        let fcw = FCW_RESET & !(3 << 10) | rounding_control.wrapping_shl(10);
+        let mut env = Env::new(fcw);
+        let rounded = soft::round_to_integral(&mut env, Extended::from_bytes(f64_to_ext(value)));
+        ext_to_f64(rounded.to_bytes())
+    }
     use crate::cpu::exception::{
         VECTOR_DEVICE_NOT_AVAILABLE, VECTOR_GENERAL_PROTECTION, VECTOR_INVALID_OPCODE,
         VECTOR_PAGE_FAULT,
@@ -1481,24 +1649,24 @@ mod fpu_tests {
 
         #[test]
         fn classify_recognises_every_class() {
-            let cases: [([u8; 10], ExtClass); 17] = [
-                (EXT_ZERO, ExtClass::Zero),
-                (EXT_NEG_ZERO, ExtClass::Zero),
-                (EXT_ONE, ExtClass::Normal),
-                (EXT_NEG_TWO, ExtClass::Normal),
-                (EXT_PI_FULL, ExtClass::Normal),
-                (EXT_ONE_PLUS_ULP, ExtClass::Normal),
-                (EXT_INFINITY, ExtClass::Infinity),
-                (EXT_NEG_INFINITY, ExtClass::Infinity),
-                (EXT_QUIET_NAN, ExtClass::Nan),
-                (EXT_QUIET_NAN_PAYLOAD, ExtClass::Nan),
-                (EXT_SIGNALING_NAN, ExtClass::Nan),
-                (EXT_DENORMAL, ExtClass::Denormal),
-                (EXT_NEG_DENORMAL, ExtClass::Denormal),
-                (EXT_PSEUDO_DENORMAL, ExtClass::Denormal),
-                (EXT_UNNORMAL, ExtClass::Unsupported),
-                (EXT_PSEUDO_INFINITY, ExtClass::Unsupported),
-                (EXT_PSEUDO_NAN, ExtClass::Unsupported),
+            let cases: [([u8; 10], Class); 17] = [
+                (EXT_ZERO, Class::Zero),
+                (EXT_NEG_ZERO, Class::Zero),
+                (EXT_ONE, Class::Normal),
+                (EXT_NEG_TWO, Class::Normal),
+                (EXT_PI_FULL, Class::Normal),
+                (EXT_ONE_PLUS_ULP, Class::Normal),
+                (EXT_INFINITY, Class::Infinity),
+                (EXT_NEG_INFINITY, Class::Infinity),
+                (EXT_QUIET_NAN, Class::Nan),
+                (EXT_QUIET_NAN_PAYLOAD, Class::Nan),
+                (EXT_SIGNALING_NAN, Class::Nan),
+                (EXT_DENORMAL, Class::Denormal),
+                (EXT_NEG_DENORMAL, Class::Denormal),
+                (EXT_PSEUDO_DENORMAL, Class::Denormal),
+                (EXT_UNNORMAL, Class::Unsupported),
+                (EXT_PSEUDO_INFINITY, Class::Unsupported),
+                (EXT_PSEUDO_NAN, Class::Unsupported),
             ];
             for (raw, expected) in cases {
                 assert_eq!(classify(raw), expected, "{raw:02x?}");
@@ -1509,11 +1677,11 @@ mod fpu_tests {
         fn the_largest_denormal_and_smallest_normal_are_told_apart() {
             // exponent 0 with all significand bits but the integer bit: still a denormal
             let largest_denormal = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0, 0];
-            assert_eq!(classify(largest_denormal), ExtClass::Denormal);
+            assert_eq!(classify(largest_denormal), Class::Denormal);
             let smallest_normal = [0, 0, 0, 0, 0, 0, 0, 0x80, 1, 0];
-            assert_eq!(classify(smallest_normal), ExtClass::Normal);
+            assert_eq!(classify(smallest_normal), Class::Normal);
             let largest_normal = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x7f];
-            assert_eq!(classify(largest_normal), ExtClass::Normal);
+            assert_eq!(classify(largest_normal), Class::Normal);
         }
     }
 
@@ -1545,13 +1713,13 @@ mod fpu_tests {
             let h = run_ok(&program(&[&[0xd9, 0x06]]), |h| {
                 h.write(DATA, &1u32.to_le_bytes());
             });
-            assert_eq!(classify(st_raw(&h, 0)), ExtClass::Normal);
+            assert_eq!(classify(st_raw(&h, 0)), Class::Normal);
             assert_eq!(st(&h, 0), f32::from_bits(1) as f64);
             // fld qword ptr [rsi]
             let h = run_ok(&program(&[&[0xdd, 0x06]]), |h| {
                 put_f64s(h, &[f64::from_bits(1)])
             });
-            assert_eq!(classify(st_raw(&h, 0)), ExtClass::Normal);
+            assert_eq!(classify(st_raw(&h, 0)), Class::Normal);
         }
 
         #[test]
@@ -1856,8 +2024,8 @@ mod fpu_tests {
         }
 
         #[test]
-        fn ninth_push_wraps_without_a_stack_fault_documented_limitation() {
-            // Hardware would flag stack overflow (IE and SF, C1) and push the indefinite NaN.
+        fn ninth_push_is_a_stack_overflow_that_pushes_the_indefinite() {
+            // With IE masked the push still happens, of the indefinite, and C1 reports overflow.
             let h = run_ok(
                 // fld1; fld1; fld1; fld1; fld1; fld1; fld1; fld1; fldz
                 &program(&[&[
@@ -1867,17 +2035,24 @@ mod fpu_tests {
                 |_| {},
             );
             assert_eq!(top(&h), 7);
-            assert_eq!(st(&h, 0), 0.0);
+            assert_eq!(st_raw(&h, 0), Extended::INDEFINITE.to_bytes());
             assert_eq!(h.cpu.ftw, 0xff);
-            assert_eq!(h.cpu.fsw & FSW_EXCEPTION_FLAGS, 0);
+            assert_eq!(
+                h.cpu.fsw & (FSW_EXCEPTION_FLAGS | C1),
+                soft::EXCEPTION_INVALID | soft::EXCEPTION_STACK_FAULT | C1
+            );
         }
 
         #[test]
-        fn popping_an_empty_stack_just_moves_top_documented_limitation() {
-            // fstp st(0)
+        fn storing_from_an_empty_register_is_a_stack_underflow() {
+            // fstp st(0): the masked response stores the indefinite, then pops; C1 is clear.
             let h = run_ok(&program(&[&[0xdd, 0xd8]]), |_| {});
             assert_eq!(top(&h), 1);
-            assert_eq!(h.cpu.fsw & FSW_EXCEPTION_FLAGS, 0);
+            assert_eq!(h.cpu.st[0], Extended::INDEFINITE.to_bytes());
+            assert_eq!(
+                h.cpu.fsw & (FSW_EXCEPTION_FLAGS | C1),
+                soft::EXCEPTION_INVALID | soft::EXCEPTION_STACK_FAULT
+            );
         }
 
         #[test]
@@ -2581,12 +2756,11 @@ mod fpu_tests {
         }
 
         #[test]
-        fn division_by_zero_gives_infinity_without_signalling_documented_limitation() {
-            // Hardware also sets FSW.ZE (bit 2) even when the exception is masked.
+        fn division_by_zero_gives_infinity_and_sets_ze() {
             // fdiv st, st(1)
             let h = run_binary(&[0xd8, 0xf1], 0.0, 1.0);
             assert_eq!(st(&h, 0), f64::INFINITY);
-            assert_eq!(h.cpu.fsw & FSW_EXCEPTION_FLAGS, 0);
+            assert_eq!(h.cpu.fsw & FSW_EXCEPTION_FLAGS, soft::EXCEPTION_ZERO_DIVIDE);
             // fdiv st, st(1)
             let h = run_binary(&[0xd8, 0xf1], 0.0, -1.0);
             assert_eq!(st(&h, 0), f64::NEG_INFINITY);
@@ -2613,9 +2787,8 @@ mod fpu_tests {
         }
 
         #[test]
-        fn results_are_rounded_to_double_precision_documented_limitation() {
-            // 1 + 2^-60 fits the 64-bit extended significand, so hardware keeps it; the f64 detour
-            // rounds it back to exactly 1.
+        fn results_keep_the_full_extended_precision() {
+            // 1 + 2^-60 fits the 64-bit extended significand, so it is kept exactly.
             let two_to_the_minus_60 = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xc3, 0x3f];
             // fld1
             // fadd st, st(1)
@@ -2625,7 +2798,11 @@ mod fpu_tests {
                     h.write(DATA, &two_to_the_minus_60);
                 },
             );
-            assert_eq!(st_raw(&h, 0), EXT_ONE);
+            assert_eq!(
+                st_raw(&h, 0),
+                [0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0x3f]
+            );
+            assert_eq!(h.cpu.fsw & FSW_EXCEPTION_FLAGS, 0);
         }
 
         #[test]
@@ -2708,13 +2885,13 @@ mod fpu_tests {
         }
 
         #[test]
-        fn fcom_leaves_c1_alone() {
+        fn fcom_clears_c1() {
             let mut h = Harness::new(&program(&[LOAD_A_THEN_B, FCOM_ST1]));
             init(&mut h);
             put_f64s(&mut h, &[1.0, 2.0]);
             h.cpu.fsw |= C1;
             h.run_to_halt();
-            assert_ne!(h.cpu.fsw & C1, 0);
+            assert_eq!(h.cpu.fsw & C1, 0);
         }
 
         #[test]
@@ -3310,14 +3487,187 @@ mod fpu_tests {
         }
 
         #[test]
-        fn constants_are_rounded_to_double_precision_documented_limitation() {
-            // The architectural fldpi significand is 0xc90fdaa22168c235; here the low 11 bits are
-            // zero because the value went through an f64.
+        fn constants_are_rounded_to_extended_precision_under_rounding_control() {
             // fldpi
             let h = run_ok(&program(&[&[0xd9, 0xeb]]), |_| {});
             let significand = u64::from_le_bytes(st_raw(&h, 0)[..8].try_into().unwrap());
-            assert_eq!(significand, 0xc90f_daa2_2168_c000);
-            assert_ne!(significand, 0xc90f_daa2_2168_c235);
+            assert_eq!(significand, 0xc90f_daa2_2168_c235);
+            assert_eq!(h.cpu.fsw & FSW_EXCEPTION_FLAGS, 0, "no PE for a constant");
+            // fldpi with RC = down
+            let h = run_ok(&program(&[&[0xd9, 0xeb]]), |h| set_control_word(h, 0x77f));
+            let significand = u64::from_le_bytes(st_raw(&h, 0)[..8].try_into().unwrap());
+            assert_eq!(significand, 0xc90f_daa2_2168_c234);
+        }
+    }
+
+    mod exceptions {
+        use super::*;
+
+        const FLD1: &[u8] = &[0xd9, 0xe8];
+        const FLDZ: &[u8] = &[0xd9, 0xee];
+        // fdiv st, st(1)
+        const FDIV_ST_ST1: &[u8] = &[0xd8, 0xf1];
+        // fadd st, st(0)
+        const FADD_ST_ST0: &[u8] = &[0xd8, 0xc0];
+        const FNCLEX: &[u8] = &[0xdb, 0xe2];
+        const FNSTSW_AX: &[u8] = &[0xdf, 0xe0];
+        const FWAIT: &[u8] = &[0x9b];
+        // fldcw word ptr [rsi]
+        const FLDCW_DATA: &[u8] = &[0xd9, 0x2e];
+        /// Every exception masked except the one named.
+        const ZE_UNMASKED: u16 = 0x037b;
+        const OE_UNMASKED: u16 = 0x0377;
+        const IE_UNMASKED: u16 = 0x037e;
+        const ES_AND_BUSY: u16 = FSW_ERROR_SUMMARY | FSW_BUSY;
+        /// One divided by zero: fldz, fld1, then ST(0) / ST(1).
+        const ONE_OVER_ZERO: &[&[u8]] = &[FLDZ, FLD1, FDIV_ST_ST1];
+        const LARGEST_NORMAL: [u8; 10] =
+            [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x7f];
+
+        fn native_errors(h: &mut Harness, fcw: u16) {
+            h.cpu.cr0 |= CR0_NE;
+            h.cpu.fcw = fcw;
+        }
+
+        fn after_one_over_zero(rest: &[&[u8]]) -> Vec<u8> {
+            program(&[ONE_OVER_ZERO, rest].concat())
+        }
+
+        #[test]
+        fn masked_exceptions_set_their_flags_without_es() {
+            let h = run_ok(&after_one_over_zero(&[]), |h| native_errors(h, FCW_RESET));
+            assert_eq!(st(&h, 0), f64::INFINITY);
+            assert_eq!(
+                h.cpu.fsw & (FSW_EXCEPTION_FLAGS | FSW_BUSY),
+                soft::EXCEPTION_ZERO_DIVIDE
+            );
+        }
+
+        #[test]
+        fn an_unmasked_exception_leaves_the_destination_and_sets_es() {
+            let h = run_ok(&after_one_over_zero(&[]), |h| native_errors(h, ZE_UNMASKED));
+            assert_eq!(st_raw(&h, 0), EXT_ONE);
+            assert_eq!(
+                h.cpu.fsw & (FSW_EXCEPTION_FLAGS | FSW_BUSY),
+                soft::EXCEPTION_ZERO_DIVIDE | ES_AND_BUSY
+            );
+        }
+
+        #[test]
+        fn the_next_waiting_instruction_raises_mf_before_it_runs() {
+            let (h, stop) = run_with(&after_one_over_zero(&[FLD1]), |h| {
+                native_errors(h, ZE_UNMASKED)
+            });
+            assert_eq!(stop, fault(VECTOR_X87_FLOATING_POINT, None));
+            assert_eq!(h.cpu.rip, CODE_BASE + 6, "on the fld1 after the fdiv");
+            assert_eq!(top(&h), 6, "the faulting fld1 pushed nothing");
+            let (_, stop) = run_with(&after_one_over_zero(&[FWAIT]), |h| {
+                native_errors(h, ZE_UNMASKED)
+            });
+            assert_eq!(
+                stop,
+                fault(VECTOR_X87_FLOATING_POINT, None),
+                "fwait waits too"
+            );
+        }
+
+        #[test]
+        fn fnstsw_and_fnclex_do_not_wait() {
+            let code = after_one_over_zero(&[FNSTSW_AX, FNCLEX, FLD1]);
+            let h = run_ok(&code, |h| native_errors(h, ZE_UNMASKED));
+            assert_eq!(h.cpu.gpr[RAX] as u16 & ES_AND_BUSY, ES_AND_BUSY);
+            assert_eq!(h.cpu.fsw & (FSW_EXCEPTION_FLAGS | FSW_BUSY), 0);
+            assert_eq!(top(&h), 5, "fld1 ran once fnclex cleared ES");
+        }
+
+        #[test]
+        fn without_cr0_ne_a_pending_exception_does_not_fault() {
+            let h = run_ok(&after_one_over_zero(&[FLD1]), |h| {
+                h.cpu.cr0 &= !CR0_NE;
+                h.cpu.fcw = ZE_UNMASKED;
+            });
+            assert_eq!(top(&h), 5);
+        }
+
+        #[test]
+        fn fldcw_unmasking_a_raised_flag_sets_es() {
+            let code = after_one_over_zero(&[FLDCW_DATA]);
+            let h = run_ok(&code, |h| {
+                h.cpu.cr0 |= CR0_NE;
+                h.write(DATA, &ZE_UNMASKED.to_le_bytes());
+            });
+            assert_eq!(h.cpu.fsw & ES_AND_BUSY, ES_AND_BUSY);
+            let (_, stop) = run_with(&after_one_over_zero(&[FLDCW_DATA, FLD1]), |h| {
+                h.cpu.cr0 |= CR0_NE;
+                h.write(DATA, &ZE_UNMASKED.to_le_bytes());
+            });
+            assert_eq!(stop, fault(VECTOR_X87_FLOATING_POINT, None));
+        }
+
+        #[test]
+        fn unmasked_overflow_delivers_the_result_with_a_wrapped_exponent() {
+            // The largest normal doubled is 2^16384 x (1 - 2^-64); the exponent comes back down
+            // by 24576.
+            let h = run_ok(&program(&[LOAD_RAW_FROM_DATA, FADD_ST_ST0]), |h| {
+                h.write(DATA, &LARGEST_NORMAL);
+                native_errors(h, OE_UNMASKED);
+            });
+            assert_eq!(
+                st_raw(&h, 0),
+                [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f]
+            );
+            assert_eq!(
+                h.cpu.fsw & (FSW_EXCEPTION_FLAGS | FSW_BUSY),
+                soft::EXCEPTION_OVERFLOW | ES_AND_BUSY
+            );
+        }
+
+        #[test]
+        fn masked_overflow_gives_infinity_with_precision_and_c1() {
+            let h = run_ok(&program(&[LOAD_RAW_FROM_DATA, FADD_ST_ST0]), |h| {
+                h.write(DATA, &LARGEST_NORMAL);
+            });
+            assert_eq!(st_raw(&h, 0), EXT_INFINITY);
+            assert_eq!(
+                h.cpu.fsw & (FSW_EXCEPTION_FLAGS | C1),
+                soft::EXCEPTION_OVERFLOW | soft::EXCEPTION_PRECISION | C1
+            );
+        }
+
+        #[test]
+        fn an_unmasked_stack_overflow_pushes_nothing() {
+            let code = program(&[FLD1; 9]);
+            let h = run_ok(&code, |h| native_errors(h, IE_UNMASKED));
+            assert_eq!(top(&h), 0);
+            assert_eq!(st_raw(&h, 0), EXT_ONE);
+            assert_eq!(
+                h.cpu.fsw & (FSW_EXCEPTION_FLAGS | FSW_BUSY | C1),
+                soft::EXCEPTION_INVALID | soft::EXCEPTION_STACK_FAULT | ES_AND_BUSY | C1
+            );
+        }
+
+        #[test]
+        fn loading_a_double_denormal_raises_de() {
+            // fld qword ptr [rsi]
+            let h = run_ok(&program(&[&[0xdd, 0x06]]), |h| {
+                put_f64s(h, &[f64::from_bits(1)])
+            });
+            assert_eq!(h.cpu.fsw & FSW_EXCEPTION_FLAGS, soft::EXCEPTION_DENORMAL);
+            // fld tbyte ptr [rsi] of an extended denormal is a move: nothing raised
+            let h = run_with_raw(EXT_DENORMAL, &[]);
+            assert_eq!(h.cpu.fsw & FSW_EXCEPTION_FLAGS, 0);
+        }
+
+        #[test]
+        fn inexact_results_set_pe_and_c1_when_rounded_up() {
+            // fld1; fld qword [rsi] (3.0); fdivp: 1/3 rounds up in the last place
+            let h = run_ok(&program(&[FLD1, &[0xdd, 0x06], &[0xde, 0xf9]]), |h| {
+                put_f64s(h, &[3.0])
+            });
+            assert_eq!(
+                h.cpu.fsw & (FSW_EXCEPTION_FLAGS | C1),
+                soft::EXCEPTION_PRECISION | C1
+            );
         }
     }
 

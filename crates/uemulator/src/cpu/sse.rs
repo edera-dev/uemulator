@@ -305,16 +305,16 @@ fn forget_denormal(env: &mut FpEnv, before: u32) {
 }
 
 /// Width of the intermediate significand every operation hands to `round_pack`.
-const WIDE_BITS: u32 = 128;
+pub(super) const WIDE_BITS: u32 = 128;
 /// Leading-one position of that intermediate: one below the top so that adding two aligned
 /// significands cannot overflow.
-const WIDE_LEADING_BIT: u32 = WIDE_BITS - 2;
+pub(super) const WIDE_LEADING_BIT: u32 = WIDE_BITS - 2;
 /// Where the leading one of the integer square root's radicand is placed: high enough that the
 /// root has well over the 55 bits the widest format needs for round and sticky.
 const RADICAND_LEADING_BIT: u32 = 120;
 
 /// Position of the highest set bit of a nonzero value.
-fn leading_bit(value: u128) -> u32 {
+pub(super) fn leading_bit(value: u128) -> u32 {
     WIDE_BITS - 1 - value.leading_zeros()
 }
 
@@ -327,7 +327,7 @@ fn widen(format: Format, value: &Unpacked) -> u128 {
 }
 
 /// Right shift that ORs everything shifted out into bit 0, so later rounding still sees it.
-fn shift_right_sticky(value: u128, count: u32) -> u128 {
+pub(super) fn shift_right_sticky(value: u128, count: u32) -> u128 {
     if count == 0 {
         value
     } else if count >= WIDE_BITS {
@@ -338,7 +338,13 @@ fn shift_right_sticky(value: u128, count: u32) -> u128 {
 }
 
 /// Whether magnitude `kept` (with `remainder` of `half * 2` dropped below it) rounds up.
-fn rounds_up(rounding: u32, sign: bool, kept: u128, remainder: u128, half: u128) -> bool {
+pub(super) fn rounds_up(
+    rounding: u32,
+    sign: bool,
+    kept: u128,
+    remainder: u128,
+    half: u128,
+) -> bool {
     match rounding {
         ROUND_NEAREST_EVEN => remainder > half || (remainder == half && kept & 1 == 1),
         ROUND_DOWN => sign && remainder != 0,
@@ -349,7 +355,7 @@ fn rounds_up(rounding: u32, sign: bool, kept: u128, remainder: u128, half: u128)
 
 /// Splits `significand` (a value in [2^126, 2^127)) at `shift` bits, giving the kept part, the
 /// dropped part and half of one kept-part unit.
-fn split_significand(significand: u128, shift: u32) -> (u128, u128, u128) {
+pub(super) fn split_significand(significand: u128, shift: u32) -> (u128, u128, u128) {
     if shift >= WIDE_BITS {
         (0, significand, 1 << (WIDE_BITS - 1))
     } else {
