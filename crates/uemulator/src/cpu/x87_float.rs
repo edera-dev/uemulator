@@ -402,7 +402,10 @@ fn round(env: &mut Env, range: Range, sign: bool, exponent: i32, significand: u1
         let tiny = !carries_to_normal;
         if tiny && !env.masked(EXCEPTION_UNDERFLOW) {
             env.flags |= EXCEPTION_UNDERFLOW;
-            if range.wraps {
+            // Past the reach of one wrap (only fscale gets there) the masked response follows,
+            // as for an overflow too large to wrap: the biased exponent would go negative and
+            // its top bit land in the sign.
+            if range.wraps && exponent + WRAP_BIAS >= range.min_exponent {
                 return round_normal(env, range, sign, exponent + WRAP_BIAS, significand);
             }
         }
@@ -1170,6 +1173,21 @@ mod tests {
             assert_eq!(back(ext(value)), value);
         }
         assert!(back(ext(-0.0)).is_sign_negative());
+    }
+
+    // The unmasked-underflow wrap adds 24576 once; a value so tiny that the wrapped exponent is
+    // still out of range (only fscale gets there) takes the masked response instead, as an
+    // overflow too large to wrap does, rather than packing a negative biased exponent whose
+    // top bit lands in the sign.
+    #[test]
+    fn an_underflow_too_deep_to_wrap_takes_the_masked_response() {
+        let mut env = Env::new(ALL_MASKED & !EXCEPTION_UNDERFLOW);
+        let tiny = scale(&mut env, ext(1.0), ext(-100_000.0));
+        assert_eq!(tiny, raw(0, 0));
+        assert_eq!(
+            env.flags & (EXCEPTION_UNDERFLOW | EXCEPTION_PRECISION),
+            EXCEPTION_UNDERFLOW | EXCEPTION_PRECISION
+        );
     }
 
     #[test]

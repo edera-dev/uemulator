@@ -1077,8 +1077,10 @@ impl Cpu {
         for index in ENV_POINTER_FIRST_INDEX..ENV_WORDS {
             self.write(a + index * step, word, 0)?;
         }
-        // fnstenv masks all exceptions after saving the environment
+        // fnstenv masks all exceptions after saving the environment, so nothing is pending any
+        // more (the image keeps ES; loading it back makes the exception pending again).
         self.fcw |= FCW_EXCEPTION_MASKS;
+        self.update_error_summary();
         Ok(())
     }
 
@@ -1091,6 +1093,9 @@ impl Cpu {
         self.ftw = (0..STACK_DEPTH)
             .filter(|physical| (tag_word >> (2 * physical)) & 3 != TAG_EMPTY)
             .fold(0, |mask, physical| mask | (1 << physical));
+        // ES follows the loaded flags and masks, not the image's ES bit (SDM FLDENV: the
+        // unmasked flags of the new status word are what fault at the next instruction).
+        self.update_error_summary();
         Ok(())
     }
 
@@ -1276,6 +1281,8 @@ impl Cpu {
         self.fsw = fsw;
         self.ftw = ftw;
         self.mxcsr = mxcsr;
+        // As for fldenv: ES comes from the restored flags and masks.
+        self.update_error_summary();
         Ok(())
     }
 }
@@ -3587,6 +3594,54 @@ mod fpu_tests {
                 h.cpu.fcw = ZE_UNMASKED;
             });
             assert_eq!(top(&h), 5);
+        }
+
+        // fnstenv masks everything, so ES must go with it: glibc's fegetenv is fnstenv then
+        // fldenv, and the fldenv (a waiting instruction) must not take #MF. The stored image
+        // keeps ES, so loading it back makes the exception pending again.
+        #[test]
+        fn fnstenv_clears_es_once_everything_is_masked() {
+            const FNSTENV_DATA: &[u8] = &[0xd9, 0x36]; // fnstenv [rsi]
+            let code = after_one_over_zero(&[FNSTENV_DATA, FLD1]);
+            let h = run_ok(&code, |h| native_errors(h, ZE_UNMASKED));
+            assert_eq!(h.cpu.fsw & ES_AND_BUSY, 0);
+            assert_eq!(top(&h), 5, "the fld1 after fnstenv ran");
+            let stored_fsw = u16::from_le_bytes(h.read(DATA + 4, 2).try_into().unwrap());
+            assert_eq!(stored_fsw & ES_AND_BUSY, ES_AND_BUSY);
+        }
+
+        // ES is derived on fldenv, frstor and fxrstor, as on fldcw: a flag the new FCW leaves
+        // unmasked is pending whatever the image's ES says, and a stale ES with no unmasked
+        // flag is dropped (a SIGFPE handler that clears only the flags of the saved image).
+        #[test]
+        fn restoring_an_environment_recomputes_es() {
+            const FLDENV_DATA: &[u8] = &[0xd9, 0x26]; // fldenv [rsi]
+            const FXRSTOR_DATA: &[u8] = &[0x0f, 0xae, 0x0e]; // fxrstor [rsi]
+            const ENV_FSW_OFFSET: u64 = 4;
+            const FXSAVE_FSW_OFFSET: u64 = 2;
+            const FXSAVE_MXCSR_OFFSET: u64 = 24;
+            const MXCSR_RESET: u32 = 0x1f80;
+            let zero_divide = soft::EXCEPTION_ZERO_DIVIDE;
+            let (_, stop) = run_with(&program(&[FLDENV_DATA, FLD1]), |h| {
+                h.cpu.cr0 |= CR0_NE;
+                h.write(DATA, &(ZE_UNMASKED as u32).to_le_bytes());
+                h.write(DATA + ENV_FSW_OFFSET, &(zero_divide as u32).to_le_bytes());
+            });
+            assert_eq!(stop, fault(VECTOR_X87_FLOATING_POINT, None));
+            let h = run_ok(&program(&[FLDENV_DATA, FLD1]), |h| {
+                h.cpu.cr0 |= CR0_NE;
+                h.write(DATA, &(FCW_RESET as u32).to_le_bytes());
+                h.write(DATA + ENV_FSW_OFFSET, &(ES_AND_BUSY as u32).to_le_bytes());
+            });
+            assert_eq!(h.cpu.fsw & ES_AND_BUSY, 0);
+            let h = run_ok(&program(&[FXRSTOR_DATA, FLD1]), |h| {
+                h.cpu.cr0 |= CR0_NE;
+                h.write(DATA, &[0; 512]);
+                h.write(DATA, &FCW_RESET.to_le_bytes());
+                h.write(DATA + FXSAVE_FSW_OFFSET, &ES_AND_BUSY.to_le_bytes());
+                h.write(DATA + FXSAVE_MXCSR_OFFSET, &MXCSR_RESET.to_le_bytes());
+            });
+            assert_eq!(h.cpu.fsw & ES_AND_BUSY, 0);
         }
 
         #[test]
