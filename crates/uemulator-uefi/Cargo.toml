@@ -16,7 +16,7 @@ uemulator = { path = "../uemulator", default-features = false, features = ["jit"
 # Not `global_allocator`: the heap is `src/heap.rs`, which other processors can allocate from.
 uefi = { version = "0.41.0", default-features = false, features = ["alloc", "panic_handler"] }
 talc = "5.1.1"
-spinning_top = "0.3"
+spinning_top = "0.4"
 spin = "0.12.3"
 
 # The hardware-independent modules use the library's types; their host tests need it too.
