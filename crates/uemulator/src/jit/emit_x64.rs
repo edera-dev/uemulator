@@ -2380,14 +2380,29 @@ impl<'a> Gen<'a> {
         let bits = 8 * size;
         let host_op = if left { ROL } else { ROR };
         let (carry, overflow) = (SCRATCH_C, SCRATCH_D);
+        // A byte or word is copied into every byte or word of the doubleword, which the host
+        // then rotates as 32 bits: by any count up to 31 (the masked narrow count) that leaves
+        // the narrow rotation by count modulo the width in the low bits, all that the store and
+        // the flag bits read.
+        let rotation_bits = bits.max(u32::BITS as u8);
         self.load_dst(insn, dst, ACC, size, next, insn_index, rip);
+        if size < 4 {
+            self.a.ext_rr(ACC, ACC, size, false);
+            let mut copied = bits;
+            while copied < rotation_bits {
+                self.a.mov_rr(carry, ACC, false);
+                self.a.shift_ri(SHL, carry, copied, false);
+                self.a.alu_rr(OR, ACC, carry, false);
+                copied *= 2;
+            }
+        }
         let zero_count = self.a.label();
         let merge = self.a.label();
         match count {
             Some(count) => self.a.shift_ri(host_op, ACC, count as u8, is64),
             None => {
                 self.ld_gpr(OPERAND, GUEST_RCX);
-                self.a.test_ri(OPERAND, bits as i32 - 1, false);
+                self.a.test_ri(OPERAND, rotation_bits as i32 - 1, false);
                 self.a.jcc(E, zero_count);
                 self.a.shift_cl(host_op, ACC, is64);
             }
@@ -3791,6 +3806,33 @@ impl<'a> Gen<'a> {
                 store = self.shift(
                     &insn,
                     kind,
+                    Self::rm_dst(&insn, size),
+                    count,
+                    size,
+                    next,
+                    insn_index,
+                    rip,
+                );
+            }
+            // rol/ror r/m8 and r/m16 by imm8 | 1 | cl (a zero immediate count, after the 5-bit
+            // mask x86 applies at every narrow width, goes to the interpreter)
+            0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3
+                if plain
+                    && matches!(insn.reg & 7, SHIFT_ROL | SHIFT_ROR)
+                    && (insn.op & 1 == 0 || word) =>
+            {
+                let size = if insn.op & 1 == 0 { 1 } else { 2 };
+                let count = match insn.op {
+                    0xc0 | 0xc1 => Some(insn.imm as u32 & NARROW_ROTATE_COUNT_MASK),
+                    0xd0 | 0xd1 => Some(1),
+                    _ => None,
+                };
+                if count == Some(0) {
+                    return false;
+                }
+                store = self.rotate(
+                    &insn,
+                    insn.reg & 7 == SHIFT_ROL,
                     Self::rm_dst(&insn, size),
                     count,
                     size,

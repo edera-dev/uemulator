@@ -1318,6 +1318,71 @@ fn double_shift_by_immediate_matches_over_edge_operands() {
     }
 }
 
+/// rol/ror of a byte (al, ah, r9b, memory) or word (ax, r9w, memory) by an immediate, by 1 and by
+/// CL, over counts around both widths and past the 5-bit mask: a count that is a multiple of the
+/// width changes no bit but still sets CF and OF, and a masked count of zero changes nothing.
+/// The flags are read back with pushfq.
+#[test]
+fn narrow_rotates_match_over_counts_and_values() {
+    const PUSHFQ_POP_R8_HLT: [u8; 4] = [0x9c, 0x41, 0x58, 0xf4];
+    #[rustfmt::skip]
+    let immediate_forms: &[&[u8]] = &[
+        &[0xc0, 0xc0],             // rol al, imm8
+        &[0xc0, 0xcc],             // ror ah, imm8
+        &[0x41, 0xc0, 0xc1],       // rol r9b, imm8
+        &[0xc0, 0x0b],             // ror byte ptr [rbx], imm8
+        &[0x66, 0xc1, 0xc0],       // rol ax, imm8
+        &[0x66, 0x41, 0xc1, 0xc9], // ror r9w, imm8
+        &[0x66, 0xc1, 0x03],       // rol word ptr [rbx], imm8
+    ];
+    #[rustfmt::skip]
+    let other_forms: &[&[u8]] = &[
+        &[0xd0, 0xc0],       // rol al, 1
+        &[0x66, 0xd1, 0xc8], // ror ax, 1
+        &[0xd0, 0x0b],       // ror byte ptr [rbx], 1
+        &[0xd2, 0xc4],       // rol ah, cl
+        &[0xd2, 0xcb],       // ror bl, cl
+        &[0x66, 0xd3, 0xc8], // ror ax, cl
+        &[0x66, 0xd3, 0x03], // rol word ptr [rbx], cl
+    ];
+    let counts = [0u8, 1, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 255];
+    let values = [
+        0u64,
+        0x01,
+        0x80,
+        0x8001,
+        0x7ffe,
+        0xa55a,
+        0xdead_beef_cafe_8001,
+    ];
+    let mut programs = Vec::new();
+    for form in immediate_forms {
+        for count in counts {
+            programs.push(([*form, &[count], &PUSHFQ_POP_R8_HLT].concat(), 0u8));
+        }
+    }
+    for form in other_forms {
+        for count in counts {
+            programs.push(([*form, &PUSHFQ_POP_R8_HLT].concat(), count));
+        }
+    }
+    for (code, count) in &programs {
+        for &value in &values {
+            for flags in [0u64, crate::cpu::flags::ARITH] {
+                check_hot_with(code, |harness| {
+                    seed_registers_and_memory(harness);
+                    harness.cpu.gpr[0] = value;
+                    harness.cpu.gpr[1] = 0xff00 | *count as u64;
+                    harness.cpu.gpr[9] = value.rotate_left(8);
+                    let address = harness.cpu.gpr[3];
+                    harness.write(address, &value.to_le_bytes());
+                    harness.cpu.set_eflags_arith(flags);
+                });
+            }
+        }
+    }
+}
+
 #[test]
 fn cmpxchg_success_and_failure() {
     // mov rax, [rbx]; mov rcx, 0x77; cmpxchg [rbx], rcx; mov rax, 1

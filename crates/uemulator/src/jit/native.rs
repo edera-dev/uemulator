@@ -2631,7 +2631,7 @@ mod tests {
     }
 
     #[test]
-    fn rol_and_ror_are_lowered_inline_at_32_and_64_bits() {
+    fn rol_and_ror_are_lowered_inline_at_every_width() {
         let _guard = serialize_jit_tests();
         for (code, inlined) in [
             // rol eax, 1 | ror rdx, 25 | rol rcx, cl | ror dword ptr [rbx], 3
@@ -2639,8 +2639,10 @@ mod tests {
             (&[0x48, 0xc1, 0xca, 0x19], 1),
             (&[0x48, 0xd3, 0xc1], 1),
             (&[0xc1, 0x0b, 0x03], 1),
-            // rol ax, 1 | rcl eax, 1: the interpreter's
-            (&[0x66, 0xd1, 0xc0], 0),
+            // rol ax, 1 | ror bl, cl
+            (&[0x66, 0xd1, 0xc0], 1),
+            (&[0xd2, 0xcb], 1),
+            // rcl eax, 1: the interpreter's
             (&[0xd1, 0xd0], 0),
         ] {
             assert_eq!(inlined_in(&[code, &[0xf4]].concat()), inlined, "{code:x?}");

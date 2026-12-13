@@ -1218,6 +1218,22 @@ fn cmpxchg16b_matches_the_interpreter_with_ordered_memory() {
     }
 }
 
+/// rol/ror of bytes and words by an immediate, by 1 and by CL
+/// (`narrow_rotates_match_over_counts_and_values` in `diff_alu.rs` has the differential cases).
+#[test]
+#[cfg(feature = "jit")]
+fn narrow_rotates_run_without_the_interpreter() {
+    assert_lowered(&[
+        &[0xc0, 0xc0, 0x03],
+        &[0xc0, 0xcc, 0x11],
+        &[0x66, 0xc1, 0xc0, 0x05],
+        &[0x66, 0xc1, 0x03, 0x10],
+        &[0xd0, 0x0b],
+        &[0x66, 0xd3, 0xc8],
+        &[0xd2, 0xc4],
+    ]);
+}
+
 /// jrcxz and jecxz (`jrcxz_and_jecxz_match_over_counts` in `diff_flow.rs` has the differential
 /// cases). A zero displacement makes both outcomes the next instruction.
 #[test]
