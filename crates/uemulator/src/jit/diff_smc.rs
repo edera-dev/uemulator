@@ -98,6 +98,17 @@ const WRITE_CODE_PAGE_ONLY_ONCE_AND_RUN_SAME_BLOCK_AGAIN: [u8; 25] = [
     0xf4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
+// xor ebx, ebx; lea r8, [rip + f + 10]; mov r9, rsp; mov ecx, 2
+// 1: call f; add rbx, rax; mov rsp, r8; dec ecx; jnz 1b; mov rsp, r9; hlt
+// f: movabs rax, 0x1122334455667788; ret
+// The second call's push lands on f's immediate: the return address is the new immediate.
+const CALL_PUSHES_ONTO_ITS_TARGET: [u8; 47] = [
+    0x31, 0xdb, 0x4c, 0x8d, 0x05, 0x25, 0x00, 0x00, 0x00, 0x49, 0x89, 0xe1, 0xb9, 0x02, 0x00, 0x00,
+    0x00, 0xe8, 0x0e, 0x00, 0x00, 0x00, 0x48, 0x01, 0xc3, 0x4c, 0x89, 0xc4, 0xff, 0xc9, 0x75, 0xf1,
+    0x4c, 0x89, 0xcc, 0xf4, 0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xc3,
+];
+const CALL_RETURN_OFFSET: u64 = 22;
+
 // mov ebx, 0x11111111; hlt
 const SECOND_RUN_TARGET: [u8; 6] = [0xbb, 0x11, 0x11, 0x11, 0x11, 0xf4];
 
@@ -248,6 +259,17 @@ fn patching_a_function_between_two_calls_runs_the_new_body_the_second_time() {
 fn patching_a_function_with_an_inline_store_runs_the_new_body_the_second_time() {
     let result = check(&PATCH_FUNCTION_BETWEEN_CALLS_INLINE_STORE);
     assert_eq!(result.interpreter.cpu.gpr[RBX], 0x11 + 0x22);
+}
+
+/// The call's link to f is a forward one within the page, which skips f's entry checks
+/// (`LinkSite::unchecked`): the push that rewrites f must still keep the stale f from running.
+#[test]
+fn a_call_whose_push_rewrites_its_linked_target_runs_the_new_bytes() {
+    let result = check(&CALL_PUSHES_ONTO_ITS_TARGET);
+    assert_eq!(
+        result.interpreter.cpu.gpr[RBX],
+        0x1122_3344_5566_7788u64.wrapping_add(CODE_BASE + CALL_RETURN_OFFSET)
+    );
 }
 
 #[test]

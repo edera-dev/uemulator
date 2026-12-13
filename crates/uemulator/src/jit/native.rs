@@ -131,6 +131,14 @@ pub(crate) struct LinkSite {
     /// (`CrossPageTarget`): its physical page, which the word already names. Otherwise the word
     /// is 0, which never matches, until `Jit::link_unresolved` fills it in.
     pub phys_page: Option<u64>,
+    /// A forward edge within the block's page (the target past the block's first
+    /// instruction): linked to the target's body, past the entry checks (`Gen::link_entry`).
+    /// Every cycle of blocks has an edge that is not one, since within a page the offset only
+    /// grows along them, so the guest still meets the `next_event` and `block_exit_requested`
+    /// checks at least once a page's worth of blocks. Code staleness does not need them on these
+    /// edges: a store to a code page unlinks every slot into its blocks (`invalidate_page`), and
+    /// a helper that asks for an exit ends its block itself (`STATUS_EXIT_REQUESTED`).
+    pub unchecked: bool,
 }
 
 /// Where the page of a cross-page exit's target was mapped when the block was translated, from the
@@ -170,6 +178,8 @@ struct LinkedSite {
     destination: u64,
     /// Behind a cross-page mapping check (`LinkSite::phys_page`), for the statistics.
     cross_page: bool,
+    /// Linked to the destination's body, not its checked entry (`LinkSite::unchecked`).
+    unchecked: bool,
 }
 
 /// A cross-page exit waiting in `State::unresolved`: offsets into `ExecMem` of its slot and of
@@ -395,7 +405,12 @@ impl State {
     /// Points the slot at `destination`'s block, if the jump reaches. Returns whether it did.
     fn patch_link(&mut self, shared: &SharedJit, site: &LinkedSite, destination: u32) -> bool {
         let slot_addr = shared.exec_mem.base() + site.exec_offset as u64;
-        let link_addr = self.blocks[destination as usize].link_addr;
+        let block = &self.blocks[destination as usize];
+        let link_addr = if site.unchecked {
+            block.code_addr
+        } else {
+            block.link_addr
+        };
         let Some(word) = arch::link_word(slot_addr, link_addr) else {
             return false;
         };
@@ -673,7 +688,6 @@ impl Jit {
         self.jump_cache.fill(JumpEntry::default());
     }
 
-
     /// Drops every block of the whole cache, for tests that need a known state. Nothing may be
     /// running generated code.
     #[cfg(test)]
@@ -726,6 +740,7 @@ impl Jit {
                 exec_offset: site.slot_offset,
                 destination: phys_addr,
                 cross_page: true,
+                unchecked: false,
             };
             state.patch_link(&self.shared, &linked, index);
         }
@@ -961,6 +976,7 @@ impl Jit {
                     exec_offset: block_offset + link.code_offset as usize,
                     destination,
                     cross_page: link.word_offset.is_some(),
+                    unchecked: link.unchecked,
                 };
                 match state.block_map.get(&(destination, NO_SECOND_PAGE)).copied() {
                     Some(target) => {
@@ -1792,6 +1808,41 @@ mod tests {
             cpu.pending.is_none(),
             "the exception was taken out of `pending`"
         );
+    }
+
+    /// A forward link within a page enters the successor past its event check, so with the
+    /// deadline already passed a chain of them still runs to the end; the loop's backward link
+    /// keeps the check and returns to the run loop on every pass but the last, which falls
+    /// through forward to the `hlt` (`LinkSite::unchecked`). A return landing is checked even
+    /// when it continues forward.
+    #[test]
+    fn only_links_that_can_close_a_cycle_check_the_deadline() {
+        // jmp 1f; 1: jmp 2f; 2: hlt
+        const FORWARD_ONLY: [u8; 5] = [0xeb, 0x00, 0xeb, 0x00, 0xf4];
+        // mov ecx, 3; 1: dec ecx; jnz 1b; hlt
+        const LOOP: [u8; 10] = [0xb9, 0x03, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xf4];
+        // call f; hlt; f: ret (the landing's link to the hlt keeps the check, as the ring's pop
+        // and jump have none of their own)
+        const CALL_AND_RETURN: [u8; 7] = [0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0xc3];
+        let _guard = serialize_jit_tests();
+        let mut cases = vec![(&FORWARD_ONLY[..], 1), (&LOOP[..], 2)];
+        if cfg!(target_arch = "aarch64") {
+            cases.push((&CALL_AND_RETURN[..], 2));
+        }
+        for (code, steps_past_the_deadline) in cases {
+            let mut cpu = cpu_running(code);
+            cpu.jit = Some(Box::new(new_jit()));
+            cpu.next_event = u64::MAX;
+            steps_to_halt(&mut cpu);
+            cpu.halted = false;
+            cpu.rip = CODE_BASE;
+            cpu.next_event = 0;
+            assert_eq!(
+                steps_to_halt(&mut cpu),
+                steps_past_the_deadline,
+                "{code:x?}"
+            );
+        }
     }
 
     #[test]
