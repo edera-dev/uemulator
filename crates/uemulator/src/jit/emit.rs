@@ -1594,8 +1594,15 @@ impl<'a> Gen<'a> {
             }
             _ => {
                 debug_assert_eq!(alu_op, ALU_XOR);
-                self.asm.eor(a, a, b, is64);
-                self.asm.ands(XZR, a, a, is64);
+                if matches!((dst, src), (Dst::Reg(d, dh), Src::Reg(s, sh)) if d == s && dh == sh) {
+                    // The zeroing idiom: an `eor` of a register with itself still waits for
+                    // the old value on Apple and Oryon cores (the QEMU fork's F-735), so the
+                    // zero and its flags come from xzr.
+                    self.asm.ands(a, XZR, XZR, is64);
+                } else {
+                    self.asm.eor(a, a, b, is64);
+                    self.asm.ands(XZR, a, a, is64);
+                }
                 FlagKind::Logic
             }
         };
