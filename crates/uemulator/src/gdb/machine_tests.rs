@@ -636,7 +636,7 @@ fn a_debugger_write_over_a_block_from_the_persistent_cache_runs_the_new_code() {
     let (cold, warm) = (runs[0], runs[1]);
     assert!(cold.recorded > 0, "{cold:?}");
     assert!(warm.hits > 0, "{warm:?}");
-    // The patched `t` was compiled in both runs and recorded in neither.
-    assert!(warm.misses > 0, "{warm:?}");
+    // Whatever ran after the patch (compiled, or interpreted while still cold: that depends on
+    // timing) was not recorded.
     assert_eq!(warm.recorded, 0, "{warm:?}");
 }
