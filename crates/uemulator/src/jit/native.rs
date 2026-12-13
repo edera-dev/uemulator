@@ -1602,6 +1602,46 @@ mod tests {
 
     /// With threads a guest load is an RCpc `ldapr` where the host has one: `ldar` would also
     /// order it after earlier `stlr` stores, which x86 does not ask for (`Gen::load_acquire`).
+    /// A guest prefetch is unobservable, so only the code shows it: a `prfm` behind the probe.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn guest_prefetches_compile_to_a_host_prefetch() {
+        // prefetcht0 [rbx]; prefetchw [rbx]; hlt
+        const PREFETCHES_THEN_HLT: [u8; 7] = [0x0f, 0x18, 0x0b, 0x0f, 0x0d, 0x0b, 0xf4];
+        const PRFM_IMMEDIATE_MASK: u32 = 0xffc0_0000;
+        const PRFM_IMMEDIATE: u32 = 0xf980_0000;
+        const PRFOP_MASK: u32 = 0x1f;
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&PREFETCHES_THEN_HLT);
+        let mut jit = new_jit();
+        translate_at_code_base(&mut jit, &mut cpu);
+        let block = &jit.state().blocks[0];
+        let start = CODE_BASE & PAGE_MASK;
+        let compiled = arch::compile_block(
+            block.link_addr,
+            &jit.shared.segment_addrs[0],
+            &block._insns,
+            &[start, start + 3, start + 6],
+            start + 7,
+            false,
+            &|_| None,
+        );
+        let (words, _) = compiled.code.as_chunks::<4>();
+        let operations: Vec<u32> = words
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .filter(|word| word & PRFM_IMMEDIATE_MASK == PRFM_IMMEDIATE)
+            .map(|word| word & PRFOP_MASK)
+            .collect();
+        assert_eq!(
+            operations,
+            [
+                super::super::a64::PRFM_LOAD_L1_KEEP,
+                super::super::a64::PRFM_STORE_L1_KEEP
+            ]
+        );
+    }
+
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn ordered_guest_loads_are_rcpc_acquires_where_the_host_has_them() {
