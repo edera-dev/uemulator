@@ -69,7 +69,7 @@ impl<G: Gl> Renderer<G> {
         let Some(resource) = self.resources.get_mut(&id) else {
             return;
         };
-        if let Storage::Buffer { shadow, buffer, .. } = &mut resource.storage {
+        if let Storage::Buffer { shadow, .. } = &mut resource.storage {
             let start = region.x as usize;
             let length = (region.width as usize).min(data.len());
             let Some(end) = start.checked_add(length).filter(|&end| end <= shadow.len()) else {
@@ -77,13 +77,11 @@ impl<G: Gl> Renderer<G> {
                 return;
             };
             shadow[start..end].copy_from_slice(&data[..length]);
-            if *buffer != 0 {
-                self.gl.bind_buffer(gl::COPY_WRITE_BUFFER, *buffer);
-                self.gl
-                    .buffer_sub_data(gl::COPY_WRITE_BUFFER, start as u32, &data[..length]);
-                self.gl.bind_buffer(gl::COPY_WRITE_BUFFER, 0);
-            }
             resource.buffer_changed(start, end);
+            // GL gets it when something next reads the buffer (`upload_buffers`).
+            if resource.buffer_awaits_upload(start, end) {
+                self.buffers_to_upload.push(id);
+            }
             return;
         }
         let Some(packing) = self.texture_packing(id, level, &region) else {

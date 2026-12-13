@@ -544,6 +544,36 @@ fn x8_formats_read_back_with_the_bytes_written() {
     assert_eq!(back[..3], [9, 8, 7]);
 }
 
+/// Mesa sends a `TRANSFER_TO_HOST_3D` per `glBufferSubData` range, dozens a frame. Each one
+/// that reached GL at once cost a command buffer flush on macOS's GL; they reach it as one
+/// upload when something next draws.
+#[test]
+fn buffer_writes_reach_gl_once_when_something_next_draws() {
+    let mut setup = triangle_setup(CONSTANT_FRAGMENT_SHADER);
+    let uploads = |setup: &mut Setup| setup.gl().count("buffer_sub_data(");
+    let before = uploads(&mut setup);
+    for (offset, byte) in [(0u32, 1u8), (32, 2), (64, 3)] {
+        let region = Region {
+            x: offset,
+            width: 4,
+            height: 1,
+            depth: 1,
+            ..Region::default()
+        };
+        setup.write(20, region, &[byte; 4]);
+    }
+    assert_eq!(uploads(&mut setup), before, "nothing drew yet");
+    setup.submit(Stream::default().draw(PIPE_PRIM_TRIANGLES, 0, 3, false, 1, 0));
+    assert_eq!(uploads(&mut setup), before + 1);
+    let name = setup.renderer.resources[&20].buffer().unwrap();
+    let contents = setup.gl().buffer_contents(name).unwrap();
+    assert_eq!(contents[..4], [1; 4]);
+    assert_eq!(contents[32..36], [2; 4]);
+    assert_eq!(contents[64..68], [3; 4]);
+    setup.submit(Stream::default().draw(PIPE_PRIM_TRIANGLES, 0, 3, false, 1, 0));
+    assert_eq!(uploads(&mut setup), before + 1, "nothing changed since");
+}
+
 #[test]
 fn buffers_read_back_from_their_copy() {
     let mut setup = Setup::new();

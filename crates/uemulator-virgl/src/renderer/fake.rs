@@ -69,6 +69,11 @@ impl FakeGl {
         name
     }
 
+    /// What GL holds in buffer `name`.
+    pub fn buffer_contents(&self, name: u32) -> Option<&[u8]> {
+        self.buffers.get(&name).map(Vec::as_slice)
+    }
+
     fn record(&mut self, call: String) {
         self.calls.push(call);
     }

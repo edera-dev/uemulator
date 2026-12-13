@@ -453,6 +453,7 @@ impl<G: Gl> Renderer<G> {
     }
 
     pub(crate) fn draw(&mut self, sub: &mut SubContext, draw: &DrawInfo) {
+        self.upload_buffers();
         if draw.indirect.is_some() || draw.count_from_stream_output != 0 {
             self.log_once(
                 "indirect-draw",

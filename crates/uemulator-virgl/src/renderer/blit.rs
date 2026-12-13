@@ -254,6 +254,7 @@ impl<G: Gl> Renderer<G> {
     }
 
     fn copy_buffer(&mut self, copy: &CopyRegion) {
+        self.upload_buffers();
         let source_offset = copy.source_region.x as usize;
         let destination_offset = copy.destination_x as usize;
         let length = copy.source_region.width as usize;

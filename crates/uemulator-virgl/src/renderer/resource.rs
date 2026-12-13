@@ -39,6 +39,8 @@ pub(crate) enum Storage {
         index_buffer: u32,
         /// Bytes changed since the twin was last brought up to date.
         index_dirty: Option<(usize, usize)>,
+        /// Bytes of `shadow` GL does not have yet (`Resource::upload`).
+        gl_dirty: Option<(usize, usize)>,
     },
     Texture {
         texture: u32,
@@ -198,10 +200,12 @@ impl Resource {
                 buffer,
                 index_buffer,
                 index_dirty,
+                gl_dirty,
             } => {
                 *buffer = gl.create_buffer();
                 *index_buffer = 0;
                 *index_dirty = None;
+                *gl_dirty = None;
                 if *buffer != 0 {
                     gl.bind_buffer(gl::COPY_WRITE_BUFFER, *buffer);
                     gl.buffer_data_size(gl::COPY_WRITE_BUFFER, description.width, gl::DYNAMIC_DRAW);
@@ -285,11 +289,13 @@ impl Resource {
                 buffer,
                 index_buffer,
                 index_dirty,
+                gl_dirty,
                 ..
             } => {
                 *buffer = 0;
                 *index_buffer = 0;
                 *index_dirty = None;
+                *gl_dirty = None;
             }
             Storage::Texture { texture, .. } => *texture = 0,
             Storage::Renderbuffer { renderbuffer } => *renderbuffer = 0,
@@ -300,11 +306,50 @@ impl Resource {
     /// Records that `range` of a buffer changed, for the index twin.
     pub fn buffer_changed(&mut self, start: usize, end: usize) {
         if let Storage::Buffer { index_dirty, .. } = &mut self.storage {
-            *index_dirty = Some(match *index_dirty {
-                Some((low, high)) => (low.min(start), high.max(end)),
-                None => (start, end),
-            });
+            *index_dirty = Some(union(*index_dirty, start, end));
         }
+    }
+
+    /// Records that `range` of a buffer's copy changed and GL has not been told; true if it
+    /// had nothing pending before.
+    pub fn buffer_awaits_upload(&mut self, start: usize, end: usize) -> bool {
+        let Storage::Buffer { gl_dirty, .. } = &mut self.storage else {
+            return false;
+        };
+        let was_clean = gl_dirty.is_none();
+        *gl_dirty = Some(union(*gl_dirty, start, end));
+        was_clean
+    }
+
+    /// Hands GL what changed in the copy since the last upload, in one call. A range of at
+    /// least half the buffer replaces its storage first (orphaning): macOS's GL flushes its
+    /// command buffer on every write to a buffer a pending draw uses, and waits for the GPU
+    /// once too many are in flight, which fresh storage avoids.
+    pub fn upload(&mut self, gl: &mut impl Gl) {
+        let Storage::Buffer {
+            shadow,
+            buffer,
+            gl_dirty,
+            ..
+        } = &mut self.storage
+        else {
+            return;
+        };
+        let Some((start, end)) = gl_dirty.take() else {
+            return;
+        };
+        let end = end.min(shadow.len());
+        if *buffer == 0 || start >= end {
+            return;
+        }
+        gl.bind_buffer(gl::COPY_WRITE_BUFFER, *buffer);
+        if (end - start) * 2 >= shadow.len() {
+            gl.buffer_data_size(gl::COPY_WRITE_BUFFER, shadow.len() as u32, gl::DYNAMIC_DRAW);
+            gl.buffer_sub_data(gl::COPY_WRITE_BUFFER, 0, shadow);
+        } else {
+            gl.buffer_sub_data(gl::COPY_WRITE_BUFFER, start as u32, &shadow[start..end]);
+        }
+        gl.bind_buffer(gl::COPY_WRITE_BUFFER, 0);
     }
 
     /// The `ELEMENT_ARRAY_BUFFER` twin, brought up to date.
@@ -342,6 +387,14 @@ impl Resource {
             }
         }
         Some(*index_buffer)
+    }
+}
+
+/// The smallest range holding `range` (if any) and `start..end`.
+fn union(range: Option<(usize, usize)>, start: usize, end: usize) -> (usize, usize) {
+    match range {
+        Some((low, high)) => (low.min(start), high.max(end)),
+        None => (start, end),
     }
 }
 
@@ -405,6 +458,7 @@ impl<G: Gl> Renderer<G> {
                     buffer: 0,
                     index_buffer: 0,
                     index_dirty: None,
+                    gl_dirty: None,
                 }
             }
         } else {

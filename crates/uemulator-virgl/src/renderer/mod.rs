@@ -321,6 +321,10 @@ pub struct Renderer<G: Gl> {
     log: Option<LogSink>,
     logged_once: BTreeSet<&'static str>,
     next_serial: u64,
+    /// Buffers whose copy has changes GL has not been given, which every use of a GL buffer
+    /// uploads first (`upload_buffers`). Mesa writes a buffer in many small transfers between
+    /// draws; one upload each is what made macOS's GL flush per write.
+    buffers_to_upload: Vec<u32>,
 }
 
 impl<G: Gl> Renderer<G> {
@@ -347,6 +351,7 @@ impl<G: Gl> Renderer<G> {
             log: None,
             logged_once: BTreeSet::new(),
             next_serial: 1,
+            buffers_to_upload: Vec::new(),
         }
     }
 
@@ -657,6 +662,16 @@ impl<G: Gl> Renderer<G> {
         };
         context.execute(self, stream);
         self.contexts.insert(id, context);
+    }
+
+    /// Gives GL every buffer write it has not had. Anything that has GL read a buffer (draws,
+    /// buffer copies) calls this first; the copy stays the truth either way.
+    pub(crate) fn upload_buffers(&mut self) {
+        for id in core::mem::take(&mut self.buffers_to_upload) {
+            if let Some(resource) = self.resources.get_mut(&id) {
+                resource.upload(&mut self.gl);
+            }
+        }
     }
 
     pub(crate) fn serial(&mut self) -> u64 {
