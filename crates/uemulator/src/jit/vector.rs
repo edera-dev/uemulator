@@ -119,8 +119,8 @@ fn in_lane(table: impl Fn(usize) -> [u8; XMM_BYTES]) -> Shuffle {
 /// forms): both sources are that lane, so the table only uses indices 16..32.
 fn unary_in_lane(table: impl Fn(usize) -> [u8; XMM_BYTES]) -> Shuffle {
     let mut shuffle = in_lane(|lane| table(lane).map(|index| index.saturating_add(SHUFFLE_SECOND)));
-    for lane in 0..MAX_LANES {
-        shuffle.sources[lane][0] = source(ShuffleOperand::Second, lane as u8);
+    for (lane, sources) in shuffle.sources.iter_mut().enumerate() {
+        sources[0] = source(ShuffleOperand::Second, lane as u8);
     }
     shuffle
 }
@@ -292,9 +292,7 @@ pub(crate) fn broadcast(element_log2: u32) -> Shuffle {
         let size = 1usize << element_log2;
         core::array::from_fn(|byte| (byte % size) as u8)
     });
-    for lane in 0..MAX_LANES {
-        shuffle.sources[lane] = [source(ShuffleOperand::Second, 0); 2];
-    }
+    shuffle.sources = [[source(ShuffleOperand::Second, 0); 2]; MAX_LANES];
     shuffle
 }
 
