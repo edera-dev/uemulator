@@ -18,7 +18,8 @@ Then, under Node (fences, the decoded clears and the scanout on stderr):
 
 or on the page with ?gpu=1, the same three files and the Screen view: red, green, blue, red.
 `eglclear.hold=N` on the command line holds each colour N seconds (3 by default);
-`gpu.run=PROGRAM` runs PROGRAM (`kmscube`, say: page flips with a fence each frame) instead.
+`gpu.run=PROGRAM` runs PROGRAM instead (`kmscube`: page flips with a fence each frame;
+`glmark2-es2-drm`; `weston-drm`, a compositor with a terminal), commas standing for spaces.
 
 Needs mksquashfs 4.6 or later (it reads the tree as a tar on stdin, so nothing is unpacked onto
 this machine's file system but the headers eglclear compiles against) and x86_64-linux-musl-gcc
@@ -38,14 +39,19 @@ import urllib.request
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web"))
 import demo  # noqa: E402
 
-REPOSITORIES = ["main", "community"]
+# glmark2 is only in testing.
+REPOSITORIES = ["main", "community", "testing"]
 # Edge, not demo.py's release: Alpine's stable branches up to 3.24 build Mesa without virgl
 # (`_gallium_drivers` in aports' main/mesa/APKBUILD), so Mesa's loader prints "virtio_gpu: driver
 # missing" and falls back to llvmpipe. Edge's packages over the release's minirootfs and kernel.
 PACKAGE_BRANCH = "edge"
 MIRROR = f"https://dl-cdn.alpinelinux.org/alpine/{PACKAGE_BRANCH}"
 # Mesa's virgl driver is in libgallium (the `mesa` package, which these pull in).
-PACKAGES = ["mesa-dri-gallium", "mesa-egl", "mesa-gbm", "mesa-gles", "kmscube"]
+# glmark2 and weston are the M4 exit checks: glmark2-es2-drm draws straight to KMS, weston is a
+# compositor (`gpu.run=weston-drm`, WESTON_DRM below).
+PACKAGES = ["mesa-dri-gallium", "mesa-egl", "mesa-gbm", "mesa-gles", "kmscube", "glmark2",
+            "weston", "weston-backend-drm", "weston-shell-desktop", "weston-clients",
+            "weston-terminal", "seatd", "xkeyboard-config", "font-dejavu"]
 # Only their headers and link names, for compiling eglclear.
 DEVELOPMENT_PACKAGES = ["mesa-dev", "libdrm-dev"]
 # What /init loads; their dependencies come from the kernel's modules.dep.
@@ -76,7 +82,8 @@ run=
 for argument in $(cat /proc/cmdline); do
     case "$argument" in
         eglclear.hold=*) hold=${{argument#eglclear.hold=}} ;;
-        gpu.run=*) run=${{argument#gpu.run=}} ;;
+        # Commas stand for spaces, which the kernel's command line cannot carry in one argument.
+        gpu.run=*) run=$(echo "${{argument#gpu.run=}}" | tr , " ") ;;
     esac
 done
 echo "eglclear clears the screen red, green, blue and red through virgl; 'kmscube' draws a cube."
@@ -84,6 +91,16 @@ echo "eglclear clears the screen red, green, blue and red through virgl; 'kmscub
 sleep 2147483647 | chroot /disk ${{run:-/usr/bin/eglclear $hold}} &
 export HOME=/root
 exec chroot /disk setsid -c /bin/sh -l
+"""
+
+# Weston on KMS as root, with no logind: libseat's builtin backend opens the devices itself
+# (LIBSEAT_BACKEND), and Wayland needs a runtime directory. weston-terminal shows that a client
+# draws through virgl too.
+WESTON_DRM = """#!/bin/sh
+export XDG_RUNTIME_DIR=/run/weston LIBSEAT_BACKEND=builtin
+mkdir -p -m 0700 "$XDG_RUNTIME_DIR"
+(sleep 5; WAYLAND_DISPLAY=wayland-1 weston-terminal) &
+exec weston --backend=drm --renderer=gl --log=/tmp/weston.log "$@"
 """
 
 
@@ -242,6 +259,9 @@ def rootfs(rootfs_tar_gz, packages, eglclear, out_path):
     eglclear_info = tarfile.TarInfo("usr/bin/eglclear")
     eglclear_info.mode = 0o755
     entries["usr/bin/eglclear"] = (eglclear_info, eglclear)
+    weston_info = tarfile.TarInfo("usr/bin/weston-drm")
+    weston_info.mode = 0o755
+    entries["usr/bin/weston-drm"] = (weston_info, WESTON_DRM.encode())
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w", format=tarfile.GNU_FORMAT) as tar:
         for name, (member, content) in entries.items():
