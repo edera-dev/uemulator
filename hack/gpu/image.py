@@ -79,6 +79,9 @@ mount -t squashfs -o ro /dev/vda /disk || {{ echo "no rootfs.squashfs on vda"; e
 mount -t proc proc /disk/proc
 mount -t sysfs sys /disk/sys
 mount -o bind /dev /disk/dev
+# weston-terminal and anything else that opens a pty.
+mkdir -p /disk/dev/pts
+mount -t devpts devpts /disk/dev/pts
 mount -t tmpfs tmpfs /disk/tmp
 mount -t tmpfs tmpfs /disk/run
 hold=3
@@ -106,7 +109,8 @@ export XDG_RUNTIME_DIR=/run/weston LIBSEAT_BACKEND=seatd
 mkdir -p -m 0700 "$XDG_RUNTIME_DIR"
 SEATD_VTBOUND=0 seatd -g root &
 sleep 1
-(sleep 5; WAYLAND_DISPLAY=wayland-1 weston-terminal) &
+# The terminal once weston's socket is there; under emulation that can take a while.
+(while [ ! -S "$XDG_RUNTIME_DIR/wayland-1" ]; do sleep 1; done; WAYLAND_DISPLAY=wayland-1 weston-terminal) &
 weston --backend=drm --renderer=gl --continue-without-input --log=/tmp/weston.log "$@"
 echo "weston exited with $?"
 cat /tmp/weston.log
