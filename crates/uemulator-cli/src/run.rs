@@ -337,7 +337,10 @@ fn build_config(
 
 /// What `--gpu` cannot run with. Checked before the GL context is made, so a refused run says
 /// why instead of starting a render thread first.
-fn refuse_gpu_conflicts(display: DisplayArg, runtime: &RuntimeArgs) -> Result<(), String> {
+pub(crate) fn refuse_gpu_conflicts(
+    display: DisplayArg,
+    runtime: &RuntimeArgs,
+) -> Result<(), String> {
     if !display.has_screen() {
         return Err("--gpu needs a screen: add --display framebuffer or --display both".into());
     }

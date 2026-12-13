@@ -512,6 +512,30 @@ impl<G: Gl> Renderer<G> {
         core::mem::take(&mut self.completions)
     }
 
+    /// For a host whose renderer failed and will draw no more: every completion the guest still
+    /// waits on, oldest first, without calling GL (its state may be what failed). Finished
+    /// completions come as they are, fences complete, and reads in flight answer with zeros.
+    /// The renderer holds none of them afterwards.
+    pub fn abandon(&mut self) -> Vec<Completion> {
+        let mut all = core::mem::take(&mut self.completions);
+        self.pending_queries.clear();
+        for pending in core::mem::take(&mut self.pending) {
+            all.push(match pending {
+                Pending::Fence(sequence) => Completion::Fence(sequence),
+                Pending::Ready { token, data } => Completion::Read { token, data },
+                Pending::TextureRead(read) => Completion::Read {
+                    token: read.token,
+                    data: vec![0; read.bytes],
+                },
+                Pending::BufferRead { token, bytes, .. } => Completion::Read {
+                    token,
+                    data: vec![0; bytes],
+                },
+            });
+        }
+        all
+    }
+
     pub fn take_display_events(&mut self) -> Vec<DisplayEvent> {
         core::mem::take(&mut self.display_events)
     }

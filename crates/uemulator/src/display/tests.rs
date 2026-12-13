@@ -464,6 +464,11 @@ fn published_scanout_pixels_land_on_the_screen_and_settle_the_damage_they_cover(
         rect(1, 1, 2, 1)
     );
     // Too few bytes, another resource, or a scanout that moved on: refused, nothing changes.
+    display.gpu_flush(3, rect(0, 0, 1, 1));
+    let flushed = gpu_scanout(&display);
+    assert_ne!(flushed.damage, Rect::default());
+    assert!(!display.publish_scanout(&flushed, rect(0, 0, 2, 2), &[7; 15]));
+    assert_eq!(gpu_scanout(&display).damage, flushed.damage);
     assert!(!display.publish_scanout(&read, rect(0, 0, 2, 2), &[7; 15]));
     let other = GpuScanout {
         resource: 4,

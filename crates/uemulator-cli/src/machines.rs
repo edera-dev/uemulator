@@ -578,6 +578,20 @@ fn boot_hypervisor(
     Ok(Some((image, cmdline)))
 }
 
+/// The machine's saved settings with this command line's overrides applied, which are not saved:
+/// what a boot of it runs with.
+pub fn boot_settings(
+    machine: &Machine,
+    hardware: &HardwareArgs,
+    linux: &LinuxArgs,
+    remove: &RemoveArgs,
+) -> Result<Settings, String> {
+    let mut settings = machine.settings.clone();
+    settings.remove_devices(remove)?;
+    settings.add(hardware, linux, attach_only(&hardware.disk_steps)?);
+    Ok(settings)
+}
+
 /// A boot of a saved machine with this command line's overrides, which are not saved. Missing
 /// installer artifacts (never fetched, or thrown away by `reinstall`) are fetched first.
 ///
@@ -595,15 +609,13 @@ pub fn prepare_boot(
     resume_from: Option<&Path>,
     fetch: impl FnMut(&str, &Path) -> Result<(), String>,
 ) -> Result<Launch, String> {
-    let mut settings = machine.settings.clone();
-    settings.remove_devices(remove)?;
-    settings.add(hardware, linux, attach_only(&hardware.disk_steps)?);
+    let mut settings = boot_settings(machine, hardware, linux, remove)?;
     settings.jit_cache_file = Some(machine.jit_cache_path());
     let nvram = (machine.firmware == Firmware::Uefi).then(|| machine.nvram_path());
     // Every refusal that does not need the restored disk comes before the restore, which
     // replaces the live disks: a resume that fails after it has thrown away their writes since
-    // the checkpoint for nothing. The run's own refusals (`run::refuse_runtime_conflicts`) the
-    // caller has made already; `run::build_config` opens the chain again for the resume itself.
+    // the checkpoint for nothing. The run's own refusals (`run::refuse_runtime_conflicts`, and
+    // `run::refuse_gpu_conflicts` on `boot_settings`) the caller has made already; `run::build_config` opens the chain again for the resume itself.
     let hypervisor = boot_hypervisor(machine, &linux.hypervisor, remove.remove_hypervisor)?;
     if let Some(checkpoint) = resume_from.filter(|path| checkpoints::is_checkpoint(path)) {
         checkpoints::sources(checkpoint)?;

@@ -701,6 +701,11 @@ impl DisplayHandle {
     /// to another resource or rectangle since (the pixels would be of the wrong picture), or
     /// when `pixels` is short.
     pub fn publish_scanout(&self, scanout: &GpuScanout, rect: Rect, pixels: &[u8]) -> bool {
+        // Before anything is touched: a refusal must leave the damage as it was.
+        let row_bytes = rect.width as usize * BYTES_PER_PIXEL;
+        if pixels.len() < row_bytes * rect.height as usize {
+            return false;
+        }
         let generation = {
             let mut screen = self.shared.screen.lock().unwrap();
             let ScanoutSource::Gpu(current) = &mut screen.source else {
@@ -714,10 +719,6 @@ impl DisplayHandle {
             }
             let (width, height) = (screen.width, screen.height);
             let clipped = rect.clipped(width, height);
-            let row_bytes = rect.width as usize * BYTES_PER_PIXEL;
-            if pixels.len() < row_bytes * rect.height as usize {
-                return false;
-            }
             screen.paint(width, height, |screen, stride| {
                 let copied = clipped.width as usize * BYTES_PER_PIXEL;
                 for row in 0..clipped.height as usize {

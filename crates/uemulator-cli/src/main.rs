@@ -535,6 +535,11 @@ fn refuse_bootstrap(
     bootstrap::refuse_attached_first_disk(&hardware.disk_steps)?;
     bootstrap::refuse_framebuffer_display(hardware.display)?;
     run::refuse_runtime_conflicts(runtime)?;
+    // The machine is made from the command line alone: its --gpu is refused before it exists.
+    let settings = settings_of(hardware, linux)?;
+    if settings.gpu {
+        run::refuse_gpu_conflicts(settings.display.unwrap_or_default(), runtime)?;
+    }
     if runtime.resume_from.is_some() {
         return Err(format!(
             "--resume-from: bootstrap makes a new machine; resume one with `uemulator quick boot \
@@ -872,6 +877,10 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
             let machine = machines::load(&home, &name)?;
             // Before `prepare_boot` copies a checkpoint's disks back.
             run::refuse_runtime_conflicts(&runtime)?;
+            let boot = machines::boot_settings(&machine, &hardware, &linux, &remove)?;
+            if boot.gpu {
+                run::refuse_gpu_conflicts(boot.display.unwrap_or_default(), &runtime)?;
+            }
             let launch = machines::prepare_boot(
                 &machine,
                 &hardware,

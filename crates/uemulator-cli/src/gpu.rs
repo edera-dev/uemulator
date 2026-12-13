@@ -225,14 +225,23 @@ fn render(gl: GlowGl, link: &GpuLink, display: DisplayHandle, stop: &AtomicBool)
         }
     };
     // A panic in the renderer or in a GL binding (an entry point the driver lacks) must not
-    // leave the guest waiting on fences nobody completes: from then on they complete unrendered.
+    // leave the guest waiting on fences nobody completes: from then on they complete unrendered,
+    // those the render thread had already taken included. `batch[handled..]` is what it had not
+    // finished (the command that panicked first), and the renderer holds what it had queued.
+    let mut batch: Vec<GpuCommand> = Vec::new();
+    let mut handled = 0;
     let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         while !stop.load(Ordering::Acquire) {
-            for command in link.take_commands() {
-                if let Some(command) = renderer_command(&command) {
+            batch = link.take_commands();
+            handled = 0;
+            while let Some(command) = batch.get(handled) {
+                if let Some(command) = renderer_command(command) {
                     renderer.handle(command);
                 }
+                handled += 1;
             }
+            batch.clear();
+            handled = 0;
             for completion in renderer.take_completions() {
                 match completion {
                     Completion::Fence(sequence) => link.complete_fence(sequence),
@@ -257,6 +266,13 @@ fn render(gl: GlowGl, link: &GpuLink, display: DisplayHandle, stop: &AtomicBool)
     }));
     if rendered.is_err() {
         eprint!("\r\ngpu: the renderer failed; the guest's 3D draws nothing from here on\r\n");
+        let rest = batch.get(handled..).unwrap_or_default();
+        for completion in unanswered(renderer.abandon(), rest) {
+            match completion {
+                Completion::Fence(sequence) => link.complete_fence(sequence),
+                Completion::Read { token, data } => link.complete_read(token, data),
+            }
+        }
         drain_without_gl(link, stop);
     }
 }
@@ -366,6 +382,36 @@ fn renderer_command(command: &GpuCommand) -> Option<Command<'_>> {
     })
 }
 
+/// What the guest still waits on after the renderer failed: the completions the renderer gave up
+/// (`Renderer::abandon`), then a fence or a read among the commands it never finished that is
+/// not among them already (the command it failed on may have queued its own answer first). Reads
+/// answer with `bytes` zeros.
+fn unanswered(abandoned: Vec<Completion>, rest: &[GpuCommand]) -> Vec<Completion> {
+    let mut all = abandoned;
+    let known = all.len();
+    for command in rest {
+        match command {
+            GpuCommand::Fence { sequence }
+                if !all[..known].contains(&Completion::Fence(*sequence)) =>
+            {
+                all.push(Completion::Fence(*sequence));
+            }
+            GpuCommand::ReadResource { token, bytes, .. }
+                if !all[..known].iter().any(
+                    |done| matches!(done, Completion::Read { token: t, .. } if t == token),
+                ) =>
+            {
+                all.push(Completion::Read {
+                    token: *token,
+                    data: vec![0; *bytes as usize],
+                });
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
 /// Keeps the guest from waiting forever when GL objects could not even be made: every fence
 /// completes and every readback is zeros.
 fn drain_without_gl(link: &GpuLink, stop: &AtomicBool) {
@@ -380,5 +426,56 @@ fn drain_without_gl(link: &GpuLink, stop: &AtomicBool) {
             }
         }
         std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(token: u64, bytes: u64) -> GpuCommand {
+        GpuCommand::ReadResource {
+            context: 1,
+            resource: 2,
+            level: 0,
+            region: uemulator::GpuBox::default(),
+            token,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn a_failed_renderer_answers_what_it_held_then_what_it_never_reached() {
+        let held = vec![
+            Completion::Fence(1),
+            Completion::Read {
+                token: 7,
+                data: vec![9; 2],
+            },
+        ];
+        // Fence 2 and read 7 were queued by the command that failed, which is first in `rest`.
+        let rest = [
+            read(7, 2),
+            GpuCommand::Fence { sequence: 2 },
+            read(8, 3),
+            GpuCommand::Fence { sequence: 1 },
+            GpuCommand::Fence { sequence: 3 },
+        ];
+        assert_eq!(
+            unanswered(held, &rest),
+            [
+                Completion::Fence(1),
+                Completion::Read {
+                    token: 7,
+                    data: vec![9; 2]
+                },
+                Completion::Fence(2),
+                Completion::Read {
+                    token: 8,
+                    data: vec![0; 3]
+                },
+                Completion::Fence(3),
+            ]
+        );
     }
 }

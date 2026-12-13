@@ -1117,6 +1117,38 @@ fn a_lost_context_answers_pending_reads_with_zeros() {
 }
 
 #[test]
+fn an_abandoned_renderer_answers_every_pending_fence_and_read_without_gl() {
+    let mut gl = FakeGl::new();
+    gl.sync_delay = 1000;
+    let mut setup = Setup::with(gl);
+    setup.resource(texture(10, formats::R8G8B8A8_UNORM, 1, 1));
+    setup.renderer.handle(Command::ReadResource {
+        context: CONTEXT,
+        resource: 10,
+        level: 0,
+        region: rect(1, 1),
+        token: 1,
+        bytes: 4,
+    });
+    setup.renderer.handle(Command::Fence { sequence: 1 });
+    assert_eq!(setup.renderer.take_completions(), []);
+    let calls = setup.gl().calls.len();
+    assert_eq!(
+        setup.renderer.abandon(),
+        [
+            Completion::Read {
+                token: 1,
+                data: vec![0; 4]
+            },
+            Completion::Fence(1)
+        ]
+    );
+    assert_eq!(setup.gl().calls.len(), calls, "abandon calls no GL");
+    assert!(setup.renderer.is_idle());
+    assert_eq!(setup.renderer.abandon(), []);
+}
+
+#[test]
 fn a_reset_destroys_everything_and_answers_what_is_pending() {
     let mut setup = triangle_setup(CONSTANT_FRAGMENT_SHADER);
     setup.renderer.handle(Command::Fence { sequence: 4 });

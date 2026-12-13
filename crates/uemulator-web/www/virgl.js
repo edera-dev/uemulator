@@ -72,11 +72,14 @@ export class VirglRenderer {
 
   // Handles the first `length` bytes of what input() returned: whole records.
   handle(input, length) {
+    // Copied first: a call that grows the module's memory detaches the buffer `input` views, and
+    // when that call then traps, the records are still needed to answer their fences and reads.
+    const records = input.slice(0, length);
     if (!this.broken) {
       this.call(() => this.exports.ur_handle_records(length));
       if (!this.broken) return;
     }
-    this.answerWithoutDrawing(input.subarray(0, length));
+    this.answerWithoutDrawing(records);
   }
 
   answerWithoutDrawing(records) {
