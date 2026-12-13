@@ -5979,10 +5979,11 @@ impl<'a> Gen<'a> {
         let xmm = XMM_OFFSET + XMM_SIZE * insn.rm as u32;
         let count = count as u32;
         if shift.clears(count as u8) {
-            self.asm.str(XZR, CPU, xmm);
-            self.asm.str(XZR, CPU, xmm + XMM_HALF);
+            self.asm.vec_zero(VECTOR_DST);
+            self.store_lane(VECTOR_DST, xmm);
         } else if count != 0 {
-            self.asm.ldr_q(VECTOR_SRC, CPU, xmm);
+            let source = self.lane_source(xmm);
+            self.asm.vec_op(VEC_ORR, 0, VECTOR_SRC, source, source);
             match shift {
                 VectorShift::RightQuadwords => {
                     self.asm
@@ -6004,7 +6005,7 @@ impl<'a> Gen<'a> {
                         .ext_16b(VECTOR_DST, VECTOR_DST, VECTOR_SRC, XMM_SIZE - count);
                 }
             }
-            self.asm.str_q(VECTOR_DST, CPU, xmm);
+            self.store_lane(VECTOR_DST, xmm);
         }
         self.asm.bind(resume);
         self.live = None;
@@ -6176,9 +6177,10 @@ impl<'a> Gen<'a> {
             self.live = None;
             return false;
         }
-        self.asm.ldr_q(VECTOR_DST, CPU, xmm(insn.reg));
+        // Copies out of the cache: the forms below write both.
+        self.load_lane(VECTOR_DST, xmm(insn.reg));
         if is_register {
-            self.asm.ldr_q(VECTOR_SRC, CPU, xmm(insn.rm));
+            self.load_lane(VECTOR_SRC, xmm(insn.rm));
         } else {
             self.asm.ldr_q(VECTOR_SRC, SCRATCH_B, 0);
             if self.ordered_memory {
@@ -6234,7 +6236,7 @@ impl<'a> Gen<'a> {
             }
             _ => unreachable!("only the native forms get here"),
         }
-        self.asm.str_q(VECTOR_DST, CPU, xmm(insn.reg));
+        self.store_lane(VECTOR_DST, xmm(insn.reg));
         self.asm.bind(resume);
         self.live = None;
         false
