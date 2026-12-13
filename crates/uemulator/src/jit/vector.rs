@@ -2216,3 +2216,103 @@ mod tests {
         assert_eq!(&odd[..8], &[0x84, 0x85, 0x86, 0x87, 0x84, 0x85, 0x86, 0x87]);
     }
 }
+
+/// The AES-NI opcodes in map 0F38 (`CryptoOp::Round` carries one of the first four, which the
+/// x86-64 backend emits as the host's own) and aeskeygenassist and pclmulqdq in 0F3A.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) const AESIMC_OPCODE: u8 = 0xdb;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) const AESENC_OPCODE: u8 = 0xdc;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) const AESENCLAST_OPCODE: u8 = 0xdd;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) const AESDEC_OPCODE: u8 = 0xde;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) const AESDECLAST_OPCODE: u8 = 0xdf;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+const AESKEYGENASSIST_OPCODE: u8 = 0xdf;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+const PCLMULQDQ_OPCODE: u8 = 0x44;
+
+/// An AES-NI or PCLMULQDQ instruction (`crypto_form`), each 128-bit lane of the result computed
+/// from the same lane of the operands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) enum CryptoOp {
+    /// aesenc, aesenclast, aesdec or aesdeclast (`AES*_OPCODE`): the state is the first
+    /// operand, the round key the second.
+    Round(u8),
+    /// aesimc of the second operand.
+    InverseMixColumns,
+    /// aeskeygenassist of the second operand, with the round constant.
+    KeyGenerationAssist(u8),
+    /// pclmulqdq, with the quadword selector (bit 0 for the first operand, bit 4 the second).
+    CarrylessMultiply(u8),
+}
+
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+impl CryptoOp {
+    /// aesimc and aeskeygenassist do not read the first operand (and have no vvvv).
+    pub fn unary(self) -> bool {
+        matches!(
+            self,
+            CryptoOp::InverseMixColumns | CryptoOp::KeyGenerationAssist(_)
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) struct CryptoForm {
+    pub op: CryptoOp,
+    /// 128-bit lanes: 1, or 2 and 4 for the VAES and VPCLMULQDQ forms.
+    pub lanes: u32,
+    /// `Sse` for the legacy forms, whose first operand is ModRM.reg, which keep the upper lanes
+    /// and whose memory operand must be aligned.
+    pub gate: VectorGate,
+}
+
+/// The AES-NI and PCLMULQDQ forms `Gen::crypto` lowers: legacy, VEX.128 and VEX.256, and the
+/// EVEX forms without a mask or broadcast (which these never take). Anything else of the
+/// opcodes, a #UD included (VEX.L or a vvvv on aesimc, a mask on VAES), is left to the
+/// interpreter.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) fn crypto_form(insn: &Insn) -> Option<CryptoForm> {
+    const MAP_SHIFT: u32 = 8;
+    // The EVEX vector length past 512 bits is reserved.
+    const EVEX_LONGEST: u8 = 2;
+    if !insn.p66 || insn.rep != 0 {
+        return None;
+    }
+    let map = (insn.op & !(VEX_OP_FLAG | EVEX_OP_FLAG)) >> MAP_SHIFT;
+    let imm = insn.imm as u8;
+    let op = match (map, insn.op as u8) {
+        (
+            MAP_0F38,
+            opcode @ (AESENC_OPCODE | AESENCLAST_OPCODE | AESDEC_OPCODE | AESDECLAST_OPCODE),
+        ) => CryptoOp::Round(opcode),
+        (MAP_0F38, AESIMC_OPCODE) => CryptoOp::InverseMixColumns,
+        (MAP_0F3A, AESKEYGENASSIST_OPCODE) => CryptoOp::KeyGenerationAssist(imm),
+        (MAP_0F3A, PCLMULQDQ_OPCODE) => CryptoOp::CarrylessMultiply(imm),
+        _ => return None,
+    };
+    let (lanes, gate) = if insn.evex {
+        if op.unary()
+            || insn.evex_mask != 0
+            || insn.evex_zeroing
+            || insn.evex_b
+            || insn.evex_ll > EVEX_LONGEST
+        {
+            return None;
+        }
+        (1 << insn.evex_ll, VectorGate::Avx512)
+    } else if insn.vex {
+        if op.unary() && (insn.vex_l || insn.vex_v != 0) {
+            return None;
+        }
+        (if insn.vex_l { 2 } else { 1 }, VectorGate::Avx)
+    } else {
+        (1, VectorGate::Sse)
+    };
+    Some(CryptoForm { op, lanes, gate })
+}

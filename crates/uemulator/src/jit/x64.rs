@@ -148,13 +148,9 @@ pub const OPCODE38_PMAXUD: u8 = 0x3f;
 pub const OPCODE38_PMULLD: u8 = 0x40;
 const THREE_BYTE_OPCODE_38: u8 = 0x38;
 const THREE_BYTE_OPCODE_3A: u8 = 0x3a;
-/// AES-NI, `66 0f 38 xx`: one round on the state (ModRM.reg) with the round key (ModRM.rm),
-/// and aesimc.
+/// AES-NI aesimc, `66 0f 38 db`. The round opcodes are the guest's own (`CryptoOp::Round`
+/// carries one of `vector::AES*_OPCODE`), emitted as they are.
 pub const OPCODE38_AESIMC: u8 = 0xdb;
-pub const OPCODE38_AESENC: u8 = 0xdc;
-pub const OPCODE38_AESENCLAST: u8 = 0xdd;
-pub const OPCODE38_AESDEC: u8 = 0xde;
-pub const OPCODE38_AESDECLAST: u8 = 0xdf;
 /// `66 0f 3a xx ib`: aeskeygenassist (the round constant in the imm8) and pclmulqdq (the
 /// quadword selector).
 pub const OPCODE3A_AESKEYGENASSIST: u8 = 0xdf;
@@ -4843,18 +4839,21 @@ fn float_forms_match_the_assembler() {
 #[rustfmt::skip]
 #[test]
 fn crypto_forms_match_the_assembler() {
+    use crate::jit::vector::{
+        AESDEC_OPCODE, AESDECLAST_OPCODE, AESENC_OPCODE, AESENCLAST_OPCODE,
+    };
     let cases: &[EncodeCase] = &[
-        ("aesenc xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_AESENC, 0, 1); }, &[0x66, 0x0f, 0x38, 0xdc, 0xc1]),
-        ("aesenclast xmm0, xmm9", |a| { a.xmm_op38(OPCODE38_AESENCLAST, 0, 9); }, &[0x66, 0x41, 0x0f, 0x38, 0xdd, 0xc1]),
-        ("aesdec xmm10, xmm1", |a| { a.xmm_op38(OPCODE38_AESDEC, 10, 1); }, &[0x66, 0x44, 0x0f, 0x38, 0xde, 0xd1]),
-        ("aesdeclast xmm0, xmm15", |a| { a.xmm_op38(OPCODE38_AESDECLAST, 0, 15); }, &[0x66, 0x41, 0x0f, 0x38, 0xdf, 0xc7]),
+        ("aesenc xmm0, xmm1", |a| { a.xmm_op38(AESENC_OPCODE, 0, 1); }, &[0x66, 0x0f, 0x38, 0xdc, 0xc1]),
+        ("aesenclast xmm0, xmm9", |a| { a.xmm_op38(AESENCLAST_OPCODE, 0, 9); }, &[0x66, 0x41, 0x0f, 0x38, 0xdd, 0xc1]),
+        ("aesdec xmm10, xmm1", |a| { a.xmm_op38(AESDEC_OPCODE, 10, 1); }, &[0x66, 0x44, 0x0f, 0x38, 0xde, 0xd1]),
+        ("aesdeclast xmm0, xmm15", |a| { a.xmm_op38(AESDECLAST_OPCODE, 0, 15); }, &[0x66, 0x41, 0x0f, 0x38, 0xdf, 0xc7]),
         ("aesimc xmm0, xmm6", |a| { a.xmm_op38(OPCODE38_AESIMC, 0, 6); }, &[0x66, 0x0f, 0x38, 0xdb, 0xc6]),
         ("aeskeygenassist xmm0, xmm1, 0x36", |a| { a.xmm_op3a(OPCODE3A_AESKEYGENASSIST, 0, 1, 0x36); }, &[0x66, 0x0f, 0x3a, 0xdf, 0xc1, 0x36]),
         ("aeskeygenassist xmm0, xmm12, 0", |a| { a.xmm_op3a(OPCODE3A_AESKEYGENASSIST, 0, 12, 0); }, &[0x66, 0x41, 0x0f, 0x3a, 0xdf, 0xc4, 0x00]),
         ("pclmulqdq xmm0, xmm1, 0x11", |a| { a.xmm_op3a(OPCODE3A_PCLMULQDQ, 0, 1, 0x11); }, &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x11]),
         ("pclmulqdq xmm0, xmm11, 0x10", |a| { a.xmm_op3a(OPCODE3A_PCLMULQDQ, 0, 11, 0x10); }, &[0x66, 0x41, 0x0f, 0x3a, 0x44, 0xc3, 0x10]),
-        ("vaesenc ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(OPCODE38_AESENC), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdc, 0xc1]),
-        ("vaesdeclast ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(OPCODE38_AESDECLAST), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdf, 0xc1]),
+        ("vaesenc ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(AESENC_OPCODE), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdc, 0xc1]),
+        ("vaesdeclast ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(AESDECLAST_OPCODE), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdf, 0xc1]),
         ("vpclmulqdq ymm0, ymm0, ymm1, 0x01", |a| { a.vex_rri(VexOp::map3a(OPCODE3A_PCLMULQDQ), true, 0, 0, 1, 0x01); }, &[0xc4, 0xe3, 0x7d, 0x44, 0xc1, 0x01]),
     ];
     check_encodings(cases);

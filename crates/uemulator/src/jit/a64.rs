@@ -1328,6 +1328,33 @@ impl Asm {
             Writes::Nothing,
         );
     }
+    /// `aese vd.16b, vn.16b`: AddRoundKey with `vn`, then SubBytes and ShiftRows, and no
+    /// MixColumns (`aesmc`). x86's aesenc adds its key last, so `Gen::crypto` passes a zero key.
+    pub fn aese(&mut self, vd: u32, vn: u32) {
+        self.put(0x4e28_4800 | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// `aesd vd.16b, vn.16b`: AddRoundKey with `vn`, then InvSubBytes and InvShiftRows.
+    pub fn aesd(&mut self, vd: u32, vn: u32) {
+        self.put(0x4e28_5800 | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// `aesmc vd.16b, vn.16b`: MixColumns.
+    pub fn aesmc(&mut self, vd: u32, vn: u32) {
+        self.put(0x4e28_6800 | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// `aesimc vd.16b, vn.16b`: InvMixColumns, which is x86's aesimc.
+    pub fn aesimc(&mut self, vd: u32, vn: u32) {
+        self.put(0x4e28_7800 | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// `pmull vd.1q, vn.1d, vm.1d`, or with `high` `pmull2 vd.1q, vn.2d, vm.2d`: the 128-bit
+    /// carry-less product of the low (high) quadwords of `vn` and `vm`.
+    pub fn pmull_quadword(&mut self, high: bool, vd: u32, vn: u32, vm: u32) {
+        const UPPER_HALVES: u32 = 1 << 30;
+        let upper = if high { UPPER_HALVES } else { 0 };
+        self.put(
+            0x0ee0_e000 | upper | vm << RM_SHIFT | vn << RN_SHIFT | vd,
+            Writes::Nothing,
+        );
+    }
     /// `ext vd.16b, vn.16b, vm.16b, #index`: bytes `index..16` of `vn` followed by bytes
     /// `0..index` of `vm`, the 32-byte `vm:vn` shifted right by `index` bytes.
     pub fn ext_16b(&mut self, vd: u32, vn: u32, vm: u32, index: u32) {
@@ -1859,6 +1886,12 @@ mod encoding_tests {
             a.umov_general(6, 1, 3, 1); // umov x6, v1.d[1]
             a.vec_op(VEC_CMHI, 3, 0, 1, 2); // cmhi v0.2d, v1.2d, v2.2d
             a.vec_op(VEC_CMTST, 1, 0, 1, 2); // cmtst v0.8h, v1.8h, v2.8h
+            a.aese(4, 3); // aese v4.16b, v3.16b
+            a.aesd(5, 3); // aesd v5.16b, v3.16b
+            a.aesmc(4, 4); // aesmc v4.16b, v4.16b
+            a.aesimc(6, 1); // aesimc v6.16b, v1.16b
+            a.pmull_quadword(false, 4, 1, 2); // pmull v4.1q, v1.1d, v2.1d
+            a.pmull_quadword(true, 7, 1, 2); // pmull2 v7.1q, v1.2d, v2.2d
         });
         assert_eq!(
             code,
@@ -1976,6 +2009,12 @@ mod encoding_tests {
                 0x4e18_3c26,
                 0x6ee2_3420,
                 0x4e62_8c20,
+                0x4e28_4864,
+                0x4e28_5865,
+                0x4e28_6884,
+                0x4e28_7826,
+                0x0ee2_e024,
+                0x4ee2_e027,
             ]
         );
     }

@@ -156,6 +156,8 @@ mod diff_coverage;
 ))]
 mod diff_cross_page;
 #[cfg(test)]
+mod diff_crypto;
+#[cfg(test)]
 mod diff_evex;
 #[cfg(test)]
 mod diff_flags;
