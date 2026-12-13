@@ -1222,6 +1222,13 @@ impl Asm {
         self.code.push(count);
     }
 
+    /// `shld d, s, cl` (`left`) or `shrd d, s, cl`; the host masks CL as the guest does. A masked
+    /// count of zero changes neither `d` nor the flags.
+    pub fn double_shift_cl(&mut self, left: bool, d: u8, s: u8, w: bool) {
+        let opcode = if left { 0xa5 } else { 0xad };
+        self.op_rr(false, w, false, &[0x0f, opcode], s, d);
+    }
+
     /// One-operand `mul r`: rDX:rAX = rAX * r (unsigned; EDX:EAX without `w`, both zero-extended).
     /// CF = OF = the high half is not zero; the other flags are undefined.
     pub fn mul_r(&mut self, r: u8, w: bool) {
@@ -7318,6 +7325,9 @@ fn sized_unary_and_conditional_forms_match_the_assembler() {
         ("shrd rax, rcx, 5", |a| a.double_shift_ri(false, RAX, RCX, 5, true), &[0x48, 0x0f, 0xac, 0xc8, 0x05]),
         ("shld eax, ecx, 5", |a| a.double_shift_ri(true, RAX, RCX, 5, false), &[0x0f, 0xa4, 0xc8, 0x05]),
         ("shld r9, r10, 5", |a| a.double_shift_ri(true, R9, R10, 5, true), &[0x4d, 0x0f, 0xa4, 0xd1, 0x05]),
+        ("shld rax, rsi, cl", |a| a.double_shift_cl(true, RAX, RSI, true), &[0x48, 0x0f, 0xa5, 0xf0]),
+        ("shrd eax, esi, cl", |a| a.double_shift_cl(false, RAX, RSI, false), &[0x0f, 0xad, 0xf0]),
+        ("shrd r9, r10, cl", |a| a.double_shift_cl(false, R9, R10, true), &[0x4d, 0x0f, 0xad, 0xd1]),
         ("movq xmm2, r9", |a| a.movq_xmm_gpr(2, R9), &[0x66, 0x49, 0x0f, 0x6e, 0xd1]),
         ("movq xmm0, rax", |a| a.movq_xmm_gpr(0, RAX), &[0x66, 0x48, 0x0f, 0x6e, 0xc0]),
         ("punpcklqdq xmm0, xmm2", |a| a.xmm_op(OPCODE_PUNPCKLQDQ, 0, 2), &[0x66, 0x0f, 0x6c, 0xc2]),

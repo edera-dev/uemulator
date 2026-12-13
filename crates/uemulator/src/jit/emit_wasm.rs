@@ -5861,50 +5861,76 @@ impl<'a> Gen<'a> {
     }
 
     /// `shld`/`shrd r/m, r, imm8` at 32 and 64 bits with a count of 1 to the width minus 1 (a
-    /// masked count of zero changes nothing and stays in the interpreter). CF is the last bit
-    /// shifted out of r/m, OF is set when the sign changed.
+    /// masked immediate of zero changes nothing and stays in the interpreter), or by CL. CF is
+    /// the last bit shifted out of r/m, OF is set when the sign changed.
     #[allow(clippy::too_many_arguments)]
     fn double_shift(
         &mut self,
         insn: &Insn,
         left: bool,
         dst: Dst,
-        count: u32,
+        count: Option<u32>,
         next: u64,
         index: u32,
         rip: u64,
     ) -> bool {
         let size = insn.opsize;
         let bits = 8 * size as i64;
-        let count = count as i64;
         self.load_dst(insn, dst, LHS, size, next, index, rip);
         self.read_reg(insn.reg, false, size);
         self.c.local_set(RHS);
-        let (dst_shift, dst_op, src_shift, src_op, carry_bit) = if left {
-            (
-                count,
-                op::I64_SHL,
-                bits - count,
-                op::I64_SHR_U,
-                bits - count,
-            )
-        } else {
-            (count, op::I64_SHR_U, bits - count, op::I64_SHL, count - 1)
+        // A CL count goes in `CARRY`, masked as x86 masks it, as `rotate` keeps its count (the
+        // pending inc/dec record that uses it was flushed: this is no `keeps_pending_record`
+        // instruction). A masked CL count of zero writes the destination back unchanged and
+        // records no flags.
+        if count.is_none() {
+            self.read_reg(GUEST_RCX, false, 8);
+            self.c.i64_const(bits - 1).op(op::I64_AND).local_set(CARRY);
+        }
+        let push_count = |generator: &mut Self| match count {
+            Some(count) => {
+                generator.c.i64_const(count as i64);
+            }
+            None => {
+                generator.c.local_get(CARRY);
+            }
         };
-        self.c
-            .local_get(LHS)
-            .i64_const(dst_shift)
-            .op(dst_op)
-            .local_get(RHS)
-            .i64_const(src_shift)
-            .op(src_op)
-            .op(op::I64_OR);
+        // RES = left: LHS << n | RHS >> (bits - n); right: LHS >> n | RHS << (bits - n). For a
+        // zero count the second shift is by `bits`, which wasm takes modulo 64: a 64-bit operand
+        // would OR in RHS itself, so it is selected away below.
+        let (dst_op, src_op) = if left {
+            (op::I64_SHL, op::I64_SHR_U)
+        } else {
+            (op::I64_SHR_U, op::I64_SHL)
+        };
+        self.c.local_get(LHS);
+        push_count(self);
+        self.c.op(dst_op).local_get(RHS).i64_const(bits);
+        push_count(self);
+        self.c.op(op::I64_SUB).op(src_op).op(op::I64_OR);
         self.mask_to(size);
+        if count.is_none() {
+            // `select` keeps the shifted value when the count is not zero, else the original.
+            self.c
+                .local_get(LHS)
+                .local_get(CARRY)
+                .op(op::I64_EQZ)
+                .op(op::I32_EQZ)
+                .op(op::SELECT);
+        }
         self.c.local_set(RES);
-        // SCRATCH_B = CF | OF << 1, OF = MSB(result ^ original)
+        // SCRATCH_B = CF | OF << 1, OF = MSB(result ^ original); CF is bit bits - n (left) or
+        // n - 1 (right) of the original.
+        self.c.local_get(LHS);
+        if left {
+            self.c.i64_const(bits);
+            push_count(self);
+            self.c.op(op::I64_SUB);
+        } else {
+            push_count(self);
+            self.c.i64_const(1).op(op::I64_SUB);
+        }
         self.c
-            .local_get(LHS)
-            .i64_const(carry_bit)
             .op(op::I64_SHR_U)
             .i64_const(1)
             .op(op::I64_AND)
@@ -5920,7 +5946,17 @@ impl<'a> Gen<'a> {
             .op(op::I64_OR)
             .local_set(SCRATCH_B);
         let stored = self.store_dst(dst, size, RES, index, rip);
+        if count.is_none() {
+            self.c
+                .local_get(CARRY)
+                .op(op::I64_EQZ)
+                .op(op::I32_EQZ)
+                .begin_if(BLOCK_VOID);
+        }
         self.store_lazy(LazyFlagsOp::SzpCfOf, size, SCRATCH_B);
+        if count.is_none() {
+            self.end();
+        }
         self.flags = None;
         stored
     }
@@ -6696,15 +6732,19 @@ impl<'a> Gen<'a> {
             0xf7 if wide && matches!(insn.reg & 7, 4 | 5) => {
                 self.mul_wide(&insn, insn.reg & 7 == 5, next, k, rip);
             }
-            // shld/shrd r/m, r, imm8 at 32 and 64 bits
-            0x1a4 | 0x1ac if wide => {
-                let count = insn.imm as u32 & (8 * osz as u32 - 1);
-                if count == 0 {
+            // shld/shrd r/m, r, imm8 or cl at 32 and 64 bits
+            0x1a4 | 0x1ac | 0x1a5 | 0x1ad if wide => {
+                let count = if insn.op & 1 == 0 {
+                    Some(insn.imm as u32 & (8 * osz as u32 - 1))
+                } else {
+                    None
+                };
+                if count == Some(0) {
                     return false;
                 }
                 store = self.double_shift(
                     &insn,
-                    insn.op == 0x1a4,
+                    matches!(insn.op, 0x1a4 | 0x1a5),
                     Self::rm_dst(&insn, osz),
                     count,
                     next,

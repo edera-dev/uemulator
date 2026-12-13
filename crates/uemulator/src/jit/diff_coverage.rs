@@ -1246,6 +1246,19 @@ fn rotate_word_by_eight_runs_without_the_interpreter() {
     ]);
 }
 
+/// shld/shrd by CL (`double_shift_by_cl_matches_over_edge_operands` in `diff_alu.rs` has the
+/// differential cases).
+#[test]
+#[cfg(feature = "jit")]
+fn double_shift_by_cl_runs_without_the_interpreter() {
+    assert_lowered(&[
+        &[0x48, 0x0f, 0xa5, 0xd0],
+        &[0x0f, 0xad, 0xd0],
+        &[0x48, 0x0f, 0xa5, 0x13],
+        &[0x0f, 0xad, 0x13],
+    ]);
+}
+
 /// rol/ror of bytes and words by an immediate, by 1 and by CL
 /// (`narrow_rotates_match_over_counts_and_values` in `diff_alu.rs` has the differential cases).
 #[test]

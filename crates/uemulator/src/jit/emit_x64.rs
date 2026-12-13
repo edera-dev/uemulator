@@ -3382,16 +3382,16 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
-    /// `shld`/`shrd r/m, r, imm8` at 32 and 64 bits with a count of 1 to the width minus 1, as on
-    /// aarch64. The host instruction gives the value and CF; OF (defined by the host for a count
-    /// of 1 only) is the sign change, worked out from the original operand.
+    /// `shld`/`shrd r/m, r, imm8` at 32 and 64 bits with a count of 1 to the width minus 1, or by
+    /// CL, as on aarch64. The host instruction gives the value and CF; OF (defined by the host for
+    /// a count of 1 only) is the sign change, worked out from the original operand.
     #[allow(clippy::too_many_arguments)]
     fn double_shift(
         &mut self,
         insn: &Insn,
         left: bool,
         dst: Dst,
-        count: u32,
+        count: Option<u32>,
         next: u64,
         insn_index: u32,
         rip: u64,
@@ -3402,7 +3402,20 @@ impl<'a> Gen<'a> {
         self.load_dst(insn, dst, ACC, size, next, insn_index, rip);
         self.read_reg(source, insn.reg, false, size);
         self.a.mov_rr(original, ACC, true);
-        self.a.double_shift_ri(left, ACC, source, count as u8, is64);
+        let (zero_count, merge) = (self.a.label(), self.a.label());
+        match count {
+            Some(count) => self.a.double_shift_ri(left, ACC, source, count as u8, is64),
+            None => {
+                // `OPERAND` is the host rcx, so the guest count lands in CL. The flags word
+                // below rides in it through the store, with `SHIFT_APPLIED` set unless the
+                // masked count was zero (no flag changes then; the destination is still
+                // written: a 32-bit register zero-extends).
+                self.ld_gpr(OPERAND, GUEST_RCX);
+                self.a.test_ri(OPERAND, 8 * size as i32 - 1, false);
+                self.a.jcc(E, zero_count);
+                self.a.double_shift_cl(left, ACC, source, is64);
+            }
+        }
         self.a.setcc(B, OPERAND);
         self.a.ext_rr(OPERAND, OPERAND, 1, false);
         self.a.alu_rr(XOR, original, ACC, true);
@@ -3411,8 +3424,22 @@ impl<'a> Gen<'a> {
         self.a
             .shift_ri(SHL, original, SZP_CF_OF_SRC_OF_BIT as u8, false);
         self.a.alu_rr(OR, OPERAND, original, false);
+        if count.is_none() {
+            self.a.alu_ri(OR, OPERAND, SHIFT_APPLIED, false);
+            self.a.jmp(merge);
+            self.a.bind(zero_count);
+            self.a.alu_rr(XOR, OPERAND, OPERAND, false);
+            self.a.bind(merge);
+        }
         let stored = self.store_dst(dst, size, true, insn_index, rip);
+        let unchanged = self.a.label();
+        if count.is_none() {
+            self.a.test_ri(OPERAND, SHIFT_APPLIED, false);
+            self.a.jcc(E, unchanged);
+            self.a.alu_ri(AND, OPERAND, CF_OF_MASK, false);
+        }
         self.store_lazy(LazyFlagsOp::SzpCfOf, size);
+        self.a.bind(unchanged);
         self.live = false;
         stored
     }
@@ -3709,15 +3736,19 @@ impl<'a> Gen<'a> {
                 store = self.alu(&insn, ALU_TEST, dst, src, size, next, insn_index, rip);
             }
             // group 3: /0 test r/m, imm; /2 not; /3 neg
-            // shld/shrd r/m, r, imm8 at 32 and 64 bits
-            0x1a4 | 0x1ac if wide && plain => {
-                let count = insn.imm as u32 & (8 * osz as u32 - 1);
-                if count == 0 {
+            // shld/shrd r/m, r, imm8 or cl at 32 and 64 bits
+            0x1a4 | 0x1ac | 0x1a5 | 0x1ad if wide && plain => {
+                let count = if insn.op & 1 == 0 {
+                    Some(insn.imm as u32 & (8 * osz as u32 - 1))
+                } else {
+                    None
+                };
+                if count == Some(0) {
                     return false;
                 }
                 store = self.double_shift(
                     &insn,
-                    insn.op == 0x1a4,
+                    matches!(insn.op, 0x1a4 | 0x1a5),
                     Self::rm_dst(&insn, osz),
                     count,
                     next,
