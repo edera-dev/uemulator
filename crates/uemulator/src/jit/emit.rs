@@ -539,6 +539,22 @@ fn cond_map(kind: FlagKind, condition: u8) -> Option<CondMap> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum StackPair {
+    Push,
+    Pop,
+}
+
+/// Whether `insn` is a `push r64` or `pop r64` that `Gen::try_stack_pair` can pair: the forms
+/// `try_inline` lowers, with no 66 prefix (a 16-bit push).
+fn stack_pair_kind(insn: &Insn) -> Option<StackPair> {
+    match insn.op {
+        0x50..=0x57 if !insn.p66 => Some(StackPair::Push),
+        0x58..=0x5f if !insn.p66 => Some(StackPair::Pop),
+        _ => None,
+    }
+}
+
 /// The register embedded in the low three opcode bits (push/pop/mov r, imm), extended by REX.B.
 fn opcode_register(insn: &Insn) -> u8 {
     (insn.op as u8 & OPCODE_REG_MASK) | ((insn.rex & REX_B) << REX_B_REG_SHIFT)
@@ -4216,6 +4232,75 @@ impl<'a> Gen<'a> {
         true
     }
 
+    /// Two adjacent `push r64` (or `pop r64`) as one 16-byte `stp` (`ldp`) behind one TLB probe:
+    /// compilers save and restore callee-saved registers in runs of these (F-716 in the QEMU fork:
+    /// 2-5% on compiled code). Only without `ordered_memory`: an `stp` orders neither its two
+    /// stores nor them after earlier ones, which x86 TSO needs once another vCPU can look.
+    ///
+    /// A miss (another page, a page that crosses, MMIO, a fault, a code page) runs the two
+    /// instructions as they lower alone, so a fault on either is reported at that instruction
+    /// with the first one's effects as the interpreter would leave them. The fast path never
+    /// writes a page holding code (those miss the write tag), so it needs no `smc_check`.
+    /// rsp itself is left out: `push rsp` pushes the old rsp and `pop rsp` loads it.
+    fn try_stack_pair(&mut self, index: usize, rip: u64, second_rip: u64, next_rip: u64) -> bool {
+        const PAIR_BYTES: u8 = 16;
+        if self.ordered_memory {
+            return false;
+        }
+        let (first, second) = (self.insns[index], self.insns[index + 1]);
+        let push = match (stack_pair_kind(&first), stack_pair_kind(&second)) {
+            (Some(a), Some(b)) if a == b => a == StackPair::Push,
+            _ => return false,
+        };
+        let (first_reg, second_reg) = (opcode_register(&first), opcode_register(&second));
+        if first_reg == RSP || second_reg == RSP {
+            return false;
+        }
+        let fallback = self.asm.label();
+        let done = self.asm.label();
+        self.load_gpr(ADDRESS, RSP);
+        if push {
+            self.asm.sub_imm(ADDRESS, ADDRESS, 2 * PUSH_POP_SIZE, true);
+            self.tlb_probe(PAIR_BYTES, TLB_TAG_WRITE_OFFSET, fallback);
+            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
+            self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
+            // The second push is the lower address. Pinned registers are stored straight from
+            // their host register.
+            let low = pinned_host(second_reg).unwrap_or_else(|| {
+                self.load_gpr(VALUE, second_reg);
+                VALUE
+            });
+            let high = pinned_host(first_reg).unwrap_or_else(|| {
+                self.load_gpr(SCRATCH_C, first_reg);
+                SCRATCH_C
+            });
+            self.asm.stp_off(low, high, SCRATCH_B, 0);
+            self.store_gpr(RSP, ADDRESS);
+        } else {
+            self.tlb_probe(PAIR_BYTES, TLB_TAG_READ_OFFSET, fallback);
+            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
+            self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
+            // Into scratch registers, not the destinations: `pop rax; pop rax` would make an
+            // `ldp` with both registers the same, which is UNPREDICTABLE. The second write wins,
+            // as it does on x86.
+            self.asm.ldp_off(VALUE, SCRATCH_C, SCRATCH_B, 0);
+            self.asm.add_imm(ADDRESS, ADDRESS, 2 * PUSH_POP_SIZE, true);
+            self.store_gpr(RSP, ADDRESS);
+            self.store_gpr(first_reg, VALUE);
+            self.store_gpr(second_reg, SCRATCH_C);
+        }
+        self.asm.b(done);
+        self.asm.bind(fallback);
+        let first_inlined = self.try_inline(index, rip, second_rip);
+        let second_inlined = self.try_inline(index + 1, second_rip, next_rip);
+        debug_assert!(
+            first_inlined && second_inlined,
+            "push and pop r64 always lower"
+        );
+        self.asm.bind(done);
+        true
+    }
+
     /// swapgs, clac, stac or cli, inline at CPL 0. At any other CPL (or, for cli, CPL > IOPL,
     /// which CPL 0 never is) the out-of-line interpreter fallback raises #GP or #UD. None of the
     /// four can be intercepted by an SVM guest's host, so a nested guest runs them here too.
@@ -5082,7 +5167,11 @@ impl<'a> Gen<'a> {
             self.link_entry();
         }
         self.body_offset = (self.asm.here() - self.asm.base()) as u32;
+        let mut paired_with_previous = false;
         for index in 0..count {
+            if core::mem::take(&mut paired_with_previous) {
+                continue;
+            }
             let rip = rips[index];
             let next_rip = if index + 1 < count {
                 rips[index + 1]
@@ -5090,6 +5179,13 @@ impl<'a> Gen<'a> {
                 end_rip
             };
             let terminal = ends_block(&self.insns[index]);
+            if index + 1 < count {
+                let after_pair = rips.get(index + 2).copied().unwrap_or(end_rip);
+                if self.try_stack_pair(index, rip, next_rip, after_pair) {
+                    paired_with_previous = true;
+                    continue;
+                }
+            }
             if self.try_inline(index, rip, next_rip) {
                 if is_inline_terminator(&self.insns[index])
                     && !(is_conditional_branch(&self.insns[index]) && index + 1 < count)
