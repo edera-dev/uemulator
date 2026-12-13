@@ -1479,6 +1479,9 @@ pub(crate) fn evex_form(insn: &Insn) -> Option<EvexForm> {
                 0xef => alu(VectorOp::Xor, 0).map(|(kind, _)| (kind, logic_element)),
                 0xda => alu(VectorOp::MinUnsigned, 0),
                 0xde => alu(VectorOp::MaxUnsigned, 0),
+                // vpaddd and vpsubd are W0, vpaddq and vpsubq W1; the other W is #UD
+                0xfe | 0xfa if wide => None,
+                0xd4 | 0xfb if !wide => None,
                 0xfc..=0xfe => alu(VectorOp::Add, (opcode - 0xfc) as u32),
                 0xd4 => alu(VectorOp::Add, 3),
                 0xf8..=0xfa => alu(VectorOp::Subtract, (opcode - 0xf8) as u32),
@@ -1572,6 +1575,13 @@ pub(crate) static OPMASK_EXPANSION: [[u64; OPMASK_EXPANSION_ENTRIES]; 4] = {
 };
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) const OPMASK_EXPANSION_ENTRIES: usize = 256;
+
+/// The statics generated code addresses directly, for the persistent cache's relocations
+/// (`arch::relocation_symbols`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) fn relocation_statics() -> impl Iterator<Item = u64> {
+    OPMASK_EXPANSION.iter().map(|row| row.as_ptr() as u64)
+}
 
 /// Offset in `Cpu` of 128-bit lane `lane` (0 least significant) of vector register `register`
 /// (0..=31). zmm0-15 are split across `xmm`, `ymm_hi` and `zmm_hi`, zmm16-31 sit in `zmm_extra`

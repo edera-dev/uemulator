@@ -3,9 +3,9 @@
 //! see: random runs of lane-engine and floating-point forms mixed with the moves, shifts,
 //! shuffles and scalar forms that write a lane with general registers or zero upper lanes
 //! (movd, movq, the partial moves, pinsrw, cvtsi2sd, vzeroupper, VEX scalar forms), the forms
-//! with classifiers of their own (movmskps, pinsr/pextr, pmovzx/sx, variable shifts,
-//! vpternlog, compares into an opmask, broadcasts), loads and
-//! stores of the vector registers through memory, general-register instructions, interpreted
+//! with classifiers of their own (movmskps, pinsr/pextr in every encoding, insertps,
+//! extractps, pmovzx/sx, variable shifts, vpternlog, compares into an opmask, broadcasts), loads
+//! and stores of the vector registers through memory, general-register instructions, interpreted
 //! ones whose call clobbers the cache, and operands that send some instructions to the
 //! interpreter mid-block (a slow path, which must reload the cache). Every sequence must leave
 //! the JIT's state equal to the interpreter's.
@@ -160,7 +160,7 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
     // 16-byte aligned operands inside the memory `fill` writes.
     let memory = Rm::Memory(16 * rng.below(15) as u8);
     let either = if rng.below(4) == 0 { memory } else { register };
-    match rng.below(70) {
+    match rng.below(75) {
         // the lane engine
         0 => legacy(Some(0x66), &[0xfe], reg, either, None), // paddd
         1 => legacy(Some(0x66), &[0xef], reg, either, None), // pxor
@@ -331,6 +331,64 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
             memory,
             Some(rng.below(16) as u8),
         ), // pextrb m8
+        70 => legacy(
+            Some(0x66),
+            &[0x3a, 0x21],
+            reg,
+            either,
+            Some(rng.next() as u8),
+        ), // insertps xmm, xmm/m32
+        71 => legacy(
+            Some(0x66),
+            &[0x3a, 0x17],
+            reg,
+            if rng.below(2) == 0 {
+                Rm::Register(low)
+            } else {
+                memory
+            },
+            Some(rng.below(8) as u8),
+        ), // extractps r/m32, xmm
+        72 => {
+            let wide = rng.below(2) == 0;
+            evex(Evex {
+                rm: if rng.below(2) == 0 {
+                    Rm::Register(low)
+                } else {
+                    Rm::Memory(rng.below(16) as u8)
+                },
+                mask: 0,
+                zeroing: false,
+                imm: Some(rng.below(4) as u8),
+                ..evex_operands(rng, 3, wide, 0, 0x22)
+            })
+        } // vpinsrd/q xmm, xmm, r/m32/64
+        73 => evex(Evex {
+            rm: if rng.below(3) == 0 {
+                Rm::Memory(rng.below(32) as u8)
+            } else {
+                Rm::Register(rng.below(16) as u8)
+            },
+            mask: 0,
+            zeroing: false,
+            imm: Some(rng.next() as u8),
+            ..evex_operands(rng, 3, false, 0, 0x21)
+        }), // vinsertps xmm, xmm, xmm/m32
+        74 => {
+            let wide = rng.below(2) == 0;
+            evex(Evex {
+                vvvv: 0,
+                rm: if rng.below(2) == 0 {
+                    Rm::Register(low)
+                } else {
+                    Rm::Memory(rng.below(16) as u8)
+                },
+                mask: 0,
+                zeroing: false,
+                imm: Some(rng.below(4) as u8),
+                ..evex_operands(rng, 3, wide, 0, 0x16)
+            })
+        } // vpextrd/q r/m32/64, xmm
         // general-register instructions the interpreter runs, whose call clobbers the cache
         29 if rng.below(2) == 0 => vec![0x0f, 0xa2], // cpuid
         29 => vec![0xd9, 0xe8],                      // fld1

@@ -22,6 +22,7 @@ mod gateway;
 mod gdb;
 mod gpu;
 mod jit;
+mod jit_cache;
 mod kv;
 mod machine;
 #[cfg(freestanding)]
@@ -65,6 +66,11 @@ pub use gateway::{
 };
 pub use gdb::GdbStub;
 pub use gpu::{GpuBox, GpuCapset, GpuCommand, GpuLimits, GpuLink, GpuResource};
+#[cfg(not(freestanding))]
+pub use jit_cache::FileJitCacheStore;
+pub use jit_cache::{
+    DEFAULT_JIT_CACHE_MIB, JitCacheHandle, JitCacheStats, JitCacheStore, MemoryJitCacheStore,
+};
 #[cfg(not(freestanding))]
 pub use kv::FileKeyValueStore;
 pub use kv::{KeyValueError, KeyValueLog, KeyValueStore, LogKeyValueStore, MemoryKeyValueStore};

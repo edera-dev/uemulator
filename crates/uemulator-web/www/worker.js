@@ -26,6 +26,10 @@ let control;
 // changes are a source too, { handle }: an OPFS sync access handle on its overlay (overlays.js),
 // held until the machine ends.
 const diskSources = [];
+// Where the JIT cache's image goes (`uw_set_jit_cache`): { url, retryUnreachable } from the
+// Apple app's page, written with `replace=1` like the NVRAM; null hands it to the page, which
+// keeps it in IndexedDB (main.js `storeJitCache`).
+let jitCacheSource = null;
 // The NVRAM log's source (`uw_set_nvram`): { url, retryUnreachable }, from the Apple app's page
 // only. The web page keeps no NVRAM across loads.
 let nvramSource = null;
@@ -259,6 +263,17 @@ const host = {
       return 0;
     } catch (error) {
       postMessage({ type: "log", text: `NVRAM write at ${offset} failed: ${error}` });
+      return 1;
+    }
+  },
+  host_jit_cache_save(ptr, len) {
+    const bytes = memoryBytes(ptr, len).slice();
+    try {
+      if (jitCacheSource) postToDisk(jitCacheSource, "replace=1", bytes);
+      else postMessage({ type: "jit-cache", bytes: bytes.buffer }, [bytes.buffer]);
+      return 0;
+    } catch (error) {
+      postMessage({ type: "log", text: `JIT cache save failed: ${error}` });
       return 1;
     }
   },
@@ -535,6 +550,11 @@ async function boot(message) {
     snapshotSink = message.snapshot.suspend ? { ...message.snapshot.suspend, offset: 0 } : null;
     snapshotSource = message.snapshot.resume ? { ...message.snapshot.resume, offset: 0 } : null;
     wasm.uw_set_snapshots(snapshotSink ? 1 : 0, snapshotSource ? 1 : 0);
+  }
+  if (message.jitCache) {
+    jitCacheSource = message.jitCache.url ?? null;
+    const image = jitCacheSource ? loadNvram(jitCacheSource) : new Uint8Array(message.jitCache.image ?? 0);
+    wasm.uw_set_jit_cache(upload(image), image.length, message.jitCache.mib);
   }
   if (message.nvram) {
     nvramSource = message.nvram;

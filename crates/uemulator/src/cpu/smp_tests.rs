@@ -636,6 +636,45 @@ fn a_halted_ap_on_its_own_thread_takes_an_ipi_through_its_ivt() {
     });
 }
 
+// Points IVT[0x40] at the handler, turns on its x2APIC, then 50 times arms its timer one-shot
+// (10000 bus clocks, 100 us) and halts until it fires; then notes it is done.
+//   jmp start; handler: inc word [COUNTER]; (EOI: mov ecx, 0x80b; xor eax, eax; xor edx, edx;
+//   wrmsr); iret
+//   start: xor ax, ax; mov ds, ax; mov word [0x100], 2; mov word [0x102], 0x800
+//   (x2APIC on: MSR 0x1b; SVR 0x80f = 0x1ff; LVT timer 0x832 = 0x40; divide 0x83e = 0xb by 1)
+//   again: (initial count 0x838 = 10000); sti; hlt; cli; cmp word [COUNTER], 50; jb again
+//   mov byte [FLAG], 0x42; hlt
+const AP_TIMER_HALT_LOOP: [u8; 129] = [
+    0xeb, 0x13, 0xff, 0x06, 0x10, 0x10, 0x66, 0xb9, 0x0b, 0x08, 0x00, 0x00, 0x66, 0x31, 0xc0, 0x66,
+    0x31, 0xd2, 0x0f, 0x30, 0xcf, 0x31, 0xc0, 0x8e, 0xd8, 0xc7, 0x06, 0x00, 0x01, 0x02, 0x00, 0xc7,
+    0x06, 0x02, 0x01, 0x00, 0x08, 0x66, 0xb9, 0x1b, 0x00, 0x00, 0x00, 0x66, 0xb8, 0x00, 0x0d, 0xe0,
+    0xfe, 0x66, 0x31, 0xd2, 0x0f, 0x30, 0x66, 0xb9, 0x0f, 0x08, 0x00, 0x00, 0x66, 0xb8, 0xff, 0x01,
+    0x00, 0x00, 0x0f, 0x30, 0x66, 0xb9, 0x32, 0x08, 0x00, 0x00, 0x66, 0xb8, 0x40, 0x00, 0x00, 0x00,
+    0x0f, 0x30, 0x66, 0xb9, 0x3e, 0x08, 0x00, 0x00, 0x66, 0xb8, 0x0b, 0x00, 0x00, 0x00, 0x0f, 0x30,
+    0x66, 0xb9, 0x38, 0x08, 0x00, 0x00, 0x66, 0xb8, 0x10, 0x27, 0x00, 0x00, 0x66, 0x31, 0xd2, 0x0f,
+    0x30, 0xfb, 0xf4, 0xfa, 0x83, 0x3e, 0x10, 0x10, 0x32, 0x72, 0xe5, 0xc6, 0x06, 0x00, 0x10, 0x42,
+    0xf4,
+];
+const AP_TIMER_HALTS: u8 = 50;
+
+#[test]
+fn a_halted_vcpu_on_its_own_thread_wakes_for_each_of_its_lapic_timer_interrupts() {
+    both_engines(|jit| {
+        let bsp = program(&[
+            &ENABLE_X2APIC,
+            &send_icr(1, ICR_INIT),
+            &send_icr(1, ICR_STARTUP),
+            &WAIT_FLAG_PAUSE,
+            &CLI_HLT,
+        ]);
+        let run = run_threads(&bsp, 2, jit, |cpu| {
+            place(cpu, TRAMPOLINE, &AP_TIMER_HALT_LOOP)
+        });
+        assert_thread_shutdown(&run);
+        assert_eq!(run.read(COUNTER, 2), [AP_TIMER_HALTS, 0]);
+    });
+}
+
 #[test]
 fn each_threaded_vcpu_sees_its_own_apic_id_in_cpuid() {
     both_engines(|jit| {
@@ -1732,4 +1771,57 @@ fn each_threads_stores_after_arming_reach_the_shared_dirty_log() {
             );
         }
     });
+}
+
+/// A persistent translation cache shared by threaded vCPUs (`jit/persist.rs`): one run records
+/// while several vCPUs translate and one rewrites code under the others, the next starts warm
+/// from what it saved. Every reuse must be of the exact bytes, so the workers still never see
+/// an older version than was published, and the warm run must take blocks from the cache.
+#[test]
+fn threaded_vcpus_record_and_reuse_a_persistent_cache_while_code_is_rewritten() {
+    use crate::jit_cache::{JitCacheStore, MemoryJitCacheStore, PersistentCache};
+    if !crate::jit::probe() {
+        return;
+    }
+    let store = MemoryJitCacheStore::new();
+    for pass in ["cold", "warm"] {
+        let cache = Arc::new(PersistentCache::new(
+            Box::new(store.clone()) as Box<dyn JitCacheStore>,
+            16 << 20,
+        ));
+        let attached = cache.clone();
+        let run = run_threads_with(
+            &STALE_WRITER,
+            1 + STALE_WORKERS,
+            true,
+            move |cpu| {
+                place(cpu, STALE_SITE + 3, &STALE_SITE_CODE);
+                place(cpu, STALE_WORKER_CODE, &STALE_WORKER);
+                if let Some(jit) = &cpu.jit {
+                    jit.set_persistent_cache(Some(attached));
+                }
+            },
+            |cpus| {
+                let (bsp, others) = cpus.split_first_mut().unwrap();
+                for (index, worker) in others.iter_mut().enumerate() {
+                    let stack = STALE_WORKER_STACKS + (index as u64 + 1) * STALE_WORKER_STACK_BYTES;
+                    start_in_long_mode(worker, bsp, STALE_WORKER_CODE, stack);
+                }
+            },
+        );
+        assert_thread_shutdown(&run);
+        assert_eq!(run.read_u32(STALE_VERSION), 1000, "{pass}");
+        assert_eq!(
+            run.read(STALE_FAILURES, 8),
+            [0; 8],
+            "{pass}: a stale version ran"
+        );
+        assert!(cache.save());
+        let stats = cache.stats();
+        if pass == "warm" {
+            assert!(stats.hits > 0, "{stats:?}");
+        } else {
+            assert!(stats.recorded > 0, "{stats:?}");
+        }
+    }
 }

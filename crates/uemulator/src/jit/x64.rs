@@ -6,6 +6,8 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+use super::reloc::{Reloc, RelocEncoding, RelocTarget};
+
 pub const RAX: u8 = 0;
 pub const RCX: u8 = 1;
 pub const RDX: u8 = 2;
@@ -155,6 +157,7 @@ pub const OPCODE38_AESIMC: u8 = 0xdb;
 /// quadword selector).
 pub const OPCODE3A_AESKEYGENASSIST: u8 = 0xdf;
 pub const OPCODE3A_PCLMULQDQ: u8 = 0x44;
+pub const OPCODE3A_INSERTPS: u8 = 0x21;
 /// The SSE floating-point arithmetic, `0f xx` with the prefix of the shape (`FloatShape`): the
 /// guest's own opcodes, which `float_op` reuses.
 pub const OPCODE_FLOAT_SQRT: u8 = 0x51;
@@ -484,6 +487,9 @@ pub struct Asm {
     literals: Vec<(Label, [u8; LITERAL_BYTES])>,
     /// 32-byte constants for the VEX.256 forms (`literal32`), placed the same way, first.
     wide_literals: Vec<(Label, [u8; WIDE_LITERAL_BYTES])>,
+    /// Places that depend on where the code or host data is (`jit/reloc.rs`), for the persistent
+    /// translation cache: `jmp_abs` displacements and `mov_imm64_relocated` immediates.
+    pub relocs: Vec<Reloc>,
 }
 
 impl Asm {
@@ -495,6 +501,7 @@ impl Asm {
             fixups: Vec::new(),
             literals: Vec::new(),
             wide_literals: Vec::new(),
+            relocs: Vec::new(),
         }
     }
 
@@ -668,6 +675,20 @@ impl Asm {
 
     /// Picks the shortest encoding. Deliberately a `mov` even for zero (never `xor`): emitted
     /// blocks load constants while host flags are still live for a following `jcc`.
+    /// `movabs r64, imm64` whatever the value, with the immediate recorded as a relocation
+    /// (`jit/reloc.rs`): a host address or a decoded instruction's, which another process has
+    /// elsewhere, so the encoding must not depend on the value.
+    pub fn mov_imm64_relocated(&mut self, r: u8, v: u64, target: RelocTarget) {
+        self.rex(true, 0, 0, r, false);
+        self.code.push(0xb8 | (r & 7));
+        self.relocs.push(Reloc {
+            offset: self.code.len() as u32,
+            encoding: RelocEncoding::Abs64,
+            target,
+        });
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
     pub fn mov_imm(&mut self, r: u8, v: u64) {
         if v <= u32::MAX as u64 {
             // mov r32, imm32 zero-extends.
@@ -794,6 +815,16 @@ impl Asm {
             .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_3A, opcode]);
         self.code
             .extend_from_slice(&[MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7), imm]);
+    }
+
+    /// `xmm_op3a` with a memory source (insertps, which reads an m32).
+    pub fn xmm_op3a_mem(&mut self, opcode: u8, d: u8, m: Mem, imm: u8) {
+        self.code.push(OPERAND_SIZE_PREFIX);
+        self.rex(false, d, m.index.map_or(0, |i| i.0), m.base, false);
+        self.code
+            .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_3A, opcode]);
+        self.modrm_mem(d, m);
+        self.code.push(imm);
     }
 
     /// `xmm_op38` with a memory source (pmovzx/pmovsx, which read only what they widen).
@@ -1380,6 +1411,11 @@ impl Asm {
     pub fn jmp_abs(&mut self, target: u64) {
         let rel = target as i64 - (self.here() as i64 + 5);
         self.code.push(0xe9);
+        self.relocs.push(Reloc {
+            offset: self.code.len() as u32,
+            encoding: RelocEncoding::Rel32,
+            target: RelocTarget::Address(target),
+        });
         self.code
             .extend_from_slice(&i32::try_from(rel).expect("jump out of range").to_le_bytes());
     }
@@ -4930,6 +4966,8 @@ fn element_forms_match_the_assembler() {
         ("pmovsxdq xmm10, xmm1", |a| { a.xmm_op38(0x25, 10, 1); }, &[0x66, 0x44, 0x0f, 0x38, 0x25, 0xd1]),
         ("pmovzxbq xmm0, word ptr [rdx+rdi]", |a| { a.xmm_op38_mem(0x32, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0x66, 0x0f, 0x38, 0x32, 0x04, 0x3a]),
         ("pmovsxwd xmm0, qword ptr [rdx+rdi+8]", |a| { a.xmm_op38_mem(0x23, 0, mem_idx(RDX, RDI, 0, 8)); }, &[0x66, 0x0f, 0x38, 0x23, 0x44, 0x3a, 0x08]),
+        ("insertps xmm9, dword ptr [rax+rcx], 0x5a", |a| { a.xmm_op3a_mem(OPCODE3A_INSERTPS, 9, mem_idx(RAX, RCX, 0, 0), 0x5a); }, &[0x66, 0x44, 0x0f, 0x3a, 0x21, 0x0c, 0x08, 0x5a]),
+        ("insertps xmm0, xmm9, 0x9d", |a| { a.xmm_op3a(OPCODE3A_INSERTPS, 0, 9, 0x9d); }, &[0x66, 0x41, 0x0f, 0x3a, 0x21, 0xc1, 0x9d]),
         ("vpternlogd xmm0, xmm9, xmm1, 0x96", |a| { a.ternary_logic(0, 9, 1, 0x96); }, &[0x62, 0xf3, 0x35, 0x08, 0x25, 0xc1, 0x96]),
         ("vpternlogd xmm10, xmm1, xmm15, 0xe8", |a| { a.ternary_logic(10, 1, 15, 0xe8); }, &[0x62, 0x53, 0x75, 0x08, 0x25, 0xd7, 0xe8]),
         ("vpbroadcastd ymm1, dword ptr [rdx+rdi]", |a| { a.vex_rm(VEX_PBROADCASTD, true, 1, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0xc4, 0xe2, 0x7d, 0x58, 0x0c, 0x3a]),

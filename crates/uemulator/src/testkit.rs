@@ -408,6 +408,8 @@ pub(crate) fn assert_jit_matches_interpreter(code: &[u8], setup: impl Fn(&mut Ha
 pub(crate) struct MachineRun {
     pub console_output: Vec<u8>,
     pub exit: ExitReason,
+    /// The persistent translation cache's counters, with `MachineConfig::jit_cache`.
+    pub jit_cache: Option<crate::JitCacheStats>,
 }
 
 impl MachineRun {
@@ -465,6 +467,7 @@ pub(crate) fn run_machine(
     MachineRun {
         console_output,
         exit,
+        jit_cache: machine.jit_cache().map(|cache| cache.stats()),
     }
 }
 

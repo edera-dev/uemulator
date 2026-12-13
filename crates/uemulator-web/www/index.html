@@ -348,6 +348,11 @@
             <summary>Advanced</summary>
             <div class="options">
               <label class="switch"><strong>JIT</strong><span>Compile hot code to WebAssembly, about 9x faster than interpreting.</span><input id="jit" type="checkbox" checked></label>
+              <label class="field" id="jit-cache-group">JIT cache
+                <select id="jit-cache">
+                  <option value="0" selected>Off</option><option value="1">1 MiB</option><option value="8">8 MiB</option>
+                </select>
+                <span class="hint">Remembers which code was hot (in this browser's IndexedDB), so the next boot compiles it at once. Off by default: it made the Alpine demo and the Debian installer no faster.</span></label>
               <label class="switch"><strong>ACPI</strong><span>I/O APIC, HPET and power-off. Needed for several vCPUs and the IOMMU.</span><input id="acpi" type="checkbox" checked></label>
               <label class="switch"><strong>SMT</strong><span>An even vCPU count shows as cores of two threads, as on an EPYC 9005.</span><input id="smt" type="checkbox" checked></label>
               <label class="switch"><strong>AMD IOMMU</strong><span>DMA and interrupt remapping (IVRS); the guest kernel needs <code>AMD_IOMMU</code>.</span><input id="iommu" type="checkbox"></label>

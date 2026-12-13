@@ -305,6 +305,53 @@ fn rdtsc_after_rdmsr_tsc_in_one_block_reads_exact_clock() {
     ]);
 }
 
+/// Arms the local APIC timer at divide-by-1 (`mov eax, 0xfee00000; mov dword ptr [rax+0x3e0],
+/// 0xb; mov dword ptr [rax+0x380], 0x10000000`): its current count falls every 10 ns of guest
+/// time, so a read a few instructions late or early shows in the value.
+const ARM_APIC_TIMER: &[u8] = &[
+    0xb8, 0x00, 0x00, 0xe0, 0xfe, 0xc7, 0x80, 0xe0, 0x03, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0xc7,
+    0x80, 0x80, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+];
+/// Enough instructions between arming and reading that the unpaid ones span several timer ticks
+/// (and stay inside one block of `blocks::MAX_INSNS`).
+const NOPS_BEFORE_TIMER_READ: usize = 40;
+const CR4_OSFXSR: u64 = 1 << 9;
+
+#[test]
+fn rep_movs_from_mmio_through_the_interpreter_fallback_reads_exact_clock() {
+    // ARM_APIC_TIMER; 40 x nop; lea rsi, [rax+0x390]; mov edi, SCRATCH; mov ecx, 1; rep movsd
+    // rdtsc; hlt. The inline rep movs finds no RAM behind the APIC page and runs the whole
+    // instruction in the interpreter, which reads the timer's current count. The rdtsc after it
+    // pays the block's instructions again: the fallback must have handed its payment back.
+    check(&parts(&[
+        Part::Bytes(ARM_APIC_TIMER),
+        Part::Fill(0x90, NOPS_BEFORE_TIMER_READ),
+        Part::Bytes(&[
+            0x48, 0x8d, 0xb0, 0x90, 0x03, 0x00, 0x00, 0xbf, 0x00, 0x00, 0x40, 0x00, 0xb9, 0x01,
+            0x00, 0x00, 0x00, 0xf3, 0xa5, 0x0f, 0x31, 0xf4,
+        ]),
+    ]));
+}
+
+#[test]
+fn movdqu_from_mmio_through_the_interpreter_fallback_reads_exact_clock() {
+    // ARM_APIC_TIMER; 40 x nop; movdqu xmm0, [rax+0x390]; movq rbx, xmm0; hlt. The inline
+    // vector load's probe misses the same way.
+    check_with(
+        &parts(&[
+            Part::Bytes(ARM_APIC_TIMER),
+            Part::Fill(0x90, NOPS_BEFORE_TIMER_READ),
+            Part::Bytes(&[
+                0xf3, 0x0f, 0x6f, 0x80, 0x90, 0x03, 0x00, 0x00, 0x66, 0x48, 0x0f, 0x7e, 0xc3, 0xf4,
+            ]),
+        ]),
+        |harness| {
+            seed_registers_and_memory(harness);
+            harness.cpu.cr4 |= CR4_OSFXSR;
+        },
+    );
+}
+
 #[test]
 fn enter_level0_then_leave_restores_rsp_and_rbp() {
     // mov rbp, 0x1234; enter 32, 0; mov rax, rbp; mov rcx, rsp; leave; hlt

@@ -33,6 +33,7 @@ const MACHINES_DIR: &str = "machines";
 const MACHINE_FILE: &str = "machine.toml";
 const ARTIFACTS_DIR: &str = "artifacts";
 const NVRAM_FILE: &str = "nvram.kv";
+const JIT_CACHE_FILE: &str = "jit-cache.bin";
 const HYPERVISOR_FILE: &str = "hypervisor";
 /// Where `update-artifacts` downloads to, so a failed update leaves the old kernel and initramfs
 /// together: the Alpine initramfs and its modloop must come from the release of the kernel.
@@ -123,6 +124,12 @@ impl Machine {
 
     pub fn nvram_path(&self) -> PathBuf {
         self.dir.join(NVRAM_FILE)
+    }
+
+    /// The persistent JIT cache (`docs/plans/40-jit-persistence.md`); a missing or stale one is
+    /// only a cold start.
+    pub fn jit_cache_path(&self) -> PathBuf {
+        self.dir.join(JIT_CACHE_FILE)
     }
 
     pub fn artifacts_dir(&self) -> PathBuf {
@@ -591,6 +598,7 @@ pub fn prepare_boot(
     let mut settings = machine.settings.clone();
     settings.remove_devices(remove)?;
     settings.add(hardware, linux, attach_only(&hardware.disk_steps)?);
+    settings.jit_cache_file = Some(machine.jit_cache_path());
     let nvram = (machine.firmware == Firmware::Uefi).then(|| machine.nvram_path());
     // Every refusal that does not need the restored disk comes before the restore, which
     // replaces the live disks: a resume that fails after it has thrown away their writes since

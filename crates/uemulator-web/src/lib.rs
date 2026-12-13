@@ -27,10 +27,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use uemulator::{
     BYTES_PER_PIXEL, BlockBackend, ClockMode, ConsoleKind, Cursor, Disk, DisplayHandle,
     DisplayMode, EmulatedMachine, Endpoint, ExitReason, Gateway, GatewayConfig, GatewayPolicy,
-    GpuLink, ImageStorage, InputHandle, JitMode, KeyValueError, KeyValueLog, LogKeyValueStore,
-    MachineConfig, MemoryKeyValueStore, NetHandle, PointerButton, RawImage, RemoteImage,
-    ScreenMirror, SegmentAgent, SegmentDestination, SegmentStatus, SnapshotError, SnapshotSink,
-    SnapshotSource, StopHandle, Udisk, UdiskOptions, WispClient, WispState, WispStatus, disk_io,
+    GpuLink, ImageStorage, InputHandle, JitCacheHandle, JitCacheStore, JitMode, KeyValueError,
+    KeyValueLog, LogKeyValueStore, MachineConfig, MemoryKeyValueStore, NetHandle, PointerButton,
+    RawImage, RemoteImage, ScreenMirror, SegmentAgent, SegmentDestination, SegmentStatus,
+    SnapshotError, SnapshotSink, SnapshotSource, StopHandle, Udisk, UdiskOptions, WispClient,
+    WispState, WispStatus, disk_io,
 };
 
 const NS_PER_MS: f64 = 1_000_000.0;
@@ -216,6 +217,9 @@ unsafe extern "C" {
     /// Replaces the whole NVRAM log with `ptr..ptr+len`, atomically and durably. Returns 0, or
     /// non-zero on failure.
     fn host_nvram_replace(ptr: *const u8, len: usize) -> i32;
+    /// Replaces the stored JIT cache (`uw_set_jit_cache`) with `ptr..ptr+len`. Returns 0, or
+    /// non-zero when the host could not keep it (the cache is then saved again later).
+    fn host_jit_cache_save(ptr: *const u8, len: usize) -> i32;
     /// Copies up to `capacity` input event records (`EVENT_WORDS` `i32` each) to `ptr` and
     /// returns how many; never blocks.
     fn host_input_events(ptr: *mut i32, capacity: usize) -> usize;
@@ -290,6 +294,10 @@ thread_local! {
     static PENDING_SNAPSHOTS: Cell<(bool, bool)> = const { Cell::new((false, false)) };
     /// The NVRAM log `uw_set_nvram` loaded, for the next `uw_create`'s store.
     static PENDING_NVRAM: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    /// What `uw_set_jit_cache` gave the next `uw_create`: the stored image and the size cap.
+    static PENDING_JIT_CACHE: RefCell<Option<(Vec<u8>, usize)>> = const { RefCell::new(None) };
+    /// The running machine's JIT cache and when the poll hook saves it next (`JIT_CACHE_SAVE_MS`).
+    static JIT_CACHE: RefCell<Option<(JitCacheHandle, u64)>> = const { RefCell::new(None) };
     /// The machine's screen and input handles, for the poll hook (like `STOP`).
     static SCREEN: RefCell<Option<ScreenLink>> = const { RefCell::new(None) };
     /// What `uw_set_network` (and `uw_set_wisp`) set up for the next `uw_create`.
@@ -593,6 +601,40 @@ pub unsafe extern "C" fn uw_set_nvram(log: *mut u8, len: usize) {
     PENDING_NVRAM.with(|nvram| *nvram.borrow_mut() = Some(log));
 }
 
+/// Gives the next `uw_create` a persistent JIT cache (`docs/plans/40-jit-persistence.md`):
+/// `image` is what the host stored last time (empty for none), `max_mib` the most it may hold,
+/// and the machine hands the new image back through `host_jit_cache_save` when it ends, before
+/// a suspend, and every `JIT_CACHE_SAVE_MS` while it runs (a page is mostly closed, not shut
+/// down). The WebAssembly backend keeps which code was hot, not code (`jit/wasm_persist.rs`).
+///
+/// # Safety
+/// `image` must come from `uw_alloc` with the matching length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn uw_set_jit_cache(image: *mut u8, len: usize, max_mib: u32) {
+    let image = unsafe { take_buffer(image, len) };
+    let max_bytes = max_mib as usize * MIB;
+    PENDING_JIT_CACHE.with(|pending| *pending.borrow_mut() = Some((image, max_bytes)));
+}
+
+/// How often a running machine's JIT cache is saved. The image is small (12 bytes a compiled
+/// block) and only written when it changed.
+const JIT_CACHE_SAVE_MS: u64 = 30_000;
+const MIB: usize = 1 << 20;
+
+struct HostJitCacheStore {
+    initial: Option<Vec<u8>>,
+}
+
+impl JitCacheStore for HostJitCacheStore {
+    fn load(&mut self) -> Option<Vec<u8>> {
+        self.initial.take()
+    }
+
+    fn save(&mut self, image: &[u8]) -> bool {
+        unsafe { host_jit_cache_save(image.as_ptr(), image.len()) == 0 }
+    }
+}
+
 /// What `host_should_stop` returns for a suspend; any other non-zero value stops (`STOP` in
 /// `www/protocol.js`).
 const SUSPEND_REQUESTED: i32 = 2;
@@ -878,6 +920,14 @@ pub unsafe extern "C" fn uw_create(
     if resume {
         config = config.resume_from(HostSnapshotSource);
     }
+    if let Some((image, max_bytes)) = PENDING_JIT_CACHE.with(|pending| pending.take())
+        && max_bytes > 0
+    {
+        let store = HostJitCacheStore {
+            initial: Some(image),
+        };
+        config = config.jit_cache(store, max_bytes);
+    }
     let nvram = PENDING_NVRAM.with(|nvram| nvram.take());
     let (firmware, image) = PENDING_FIRMWARE.with(|firmware| firmware.take());
     if let Some(log) = nvram {
@@ -955,6 +1005,11 @@ pub unsafe extern "C" fn uw_create(
         });
     });
     GPU.with(|slot| *slot.borrow_mut() = gpu.map(gpu::GpuPump::new));
+    JIT_CACHE.with(|slot| {
+        *slot.borrow_mut() = machine
+            .jit_cache()
+            .map(|cache| (cache, now_ms() + JIT_CACHE_SAVE_MS))
+    });
     MACHINE.with(|slot| *slot.borrow_mut() = Some(machine));
     0
 }
@@ -996,6 +1051,15 @@ fn poll(console: &uemulator::ConsoleHandle, idle: bool) {
     GPU.with(|gpu| {
         if let Some(pump) = gpu.borrow_mut().as_mut() {
             pump.pump();
+        }
+    });
+    JIT_CACHE.with(|cache| {
+        if let Some((cache, next_save)) = cache.borrow_mut().as_mut() {
+            let now = now_ms();
+            if now >= *next_save {
+                cache.save();
+                *next_save = now + JIT_CACHE_SAVE_MS;
+            }
         }
     });
     let request = unsafe { host_should_stop() };
@@ -1278,6 +1342,7 @@ pub extern "C" fn uw_run() -> i32 {
     SCREEN.with(|slot| *slot.borrow_mut() = None);
     NETWORK.with(|slot| *slot.borrow_mut() = None);
     GPU.with(|slot| *slot.borrow_mut() = None);
+    JIT_CACHE.with(|slot| *slot.borrow_mut() = None);
     match reason {
         ExitReason::Shutdown => EXIT_SHUTDOWN,
         ExitReason::Reset => EXIT_RESET,

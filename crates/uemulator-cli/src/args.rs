@@ -204,6 +204,16 @@ pub struct HardwareArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub disable_jit: Option<bool>,
+    /// Keep no compiled code between runs; `--disable-jit-persist=false` turns it back on. A
+    /// named machine keeps its JIT's translations in `jit-cache.bin` in its directory, so the next
+    /// boot of the same code reuses them instead of compiling them again; `advanced boot` only
+    /// with --jit-cache FILE
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
+        value_name = "BOOL")]
+    pub disable_jit_persist: Option<bool>,
+    /// The most compiled code the persistent JIT cache keeps, in MiB (0 keeps none) [default: 128]
+    #[arg(long, value_name = "MIB")]
+    pub jit_cache_size: Option<usize>,
     /// Leave out the virtio-rng device that feeds the guest's entropy pool from the host;
     /// `--disable-rng=false` turns it back on
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
@@ -530,6 +540,12 @@ pub struct RuntimeArgs {
     /// instead of stopping it, for --resume-from
     #[arg(long, value_name = "FILE")]
     pub suspend_to: Option<std::path::PathBuf>,
+    /// Keep the JIT's compiled code in FILE between runs (read at the start, written at the end
+    /// and before a suspend), so the next boot of the same code reuses it; a FILE from another
+    /// build or host, or a damaged one, is ignored and replaced. Named machines have one in their
+    /// directory already; this replaces it for the run
+    #[arg(long, value_name = "FILE")]
+    pub jit_cache: Option<std::path::PathBuf>,
     /// Resume the machine suspended to FILE instead of booting. Give the options and disks it
     /// was suspended with, untouched since; FILE is deleted once the machine resumes, since the
     /// guest then writes its disks and the file no longer matches them
@@ -612,6 +628,11 @@ pub struct Settings {
     pub append: Option<String>,
     pub no_reboot: bool,
     pub disable_jit: bool,
+    /// Absent (false) in a `machine.toml` means the persistent JIT cache is on.
+    pub disable_jit_persist: bool,
+    /// MiB; `None` is `uemulator::DEFAULT_JIT_CACHE_MIB`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jit_cache_size: Option<usize>,
     pub disable_rng: bool,
     pub iommu: bool,
     pub tpm: bool,
@@ -623,6 +644,10 @@ pub struct Settings {
     /// keyboard with its screen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<bool>,
+    /// Where this run keeps its persistent JIT cache: a named machine's `jit-cache.bin`, set by
+    /// `machines::prepare_boot`, never saved. `RuntimeArgs::jit_cache` takes precedence.
+    #[serde(skip)]
+    pub jit_cache_file: Option<std::path::PathBuf>,
     // The arrays come last: TOML wants every plain value before the first table.
     pub consoles: Vec<ConsoleArg>,
     pub disks: Vec<DiskSpec>,
@@ -718,6 +743,12 @@ impl Settings {
         }
         if let Some(disable_jit) = hardware.disable_jit {
             self.disable_jit = disable_jit;
+        }
+        if let Some(disable_jit_persist) = hardware.disable_jit_persist {
+            self.disable_jit_persist = disable_jit_persist;
+        }
+        if hardware.jit_cache_size.is_some() {
+            self.jit_cache_size = hardware.jit_cache_size;
         }
         if let Some(disable_rng) = hardware.disable_rng {
             self.disable_rng = disable_rng;
@@ -1045,6 +1076,8 @@ mod tests {
             append: None,
             no_reboot: true,
             disable_jit: false,
+            disable_jit_persist: true,
+            jit_cache_size: Some(256),
             disable_rng: true,
             iommu: true,
             tpm: true,
@@ -1052,6 +1085,7 @@ mod tests {
             gpu: true,
             display: Some(DisplayArg::Both),
             input: Some(false),
+            jit_cache_file: None,
             consoles: vec![ConsoleArg::Virtio, ConsoleArg::Serial],
             disks: vec![disk("/x/disk-0.img", false), disk("/y.iso", true)],
             networks: vec![
@@ -1129,5 +1163,45 @@ mod tests {
     #[test]
     fn an_empty_settings_file_means_every_default() {
         assert_eq!(toml::from_str::<Settings>("").unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn the_persistent_jit_cache_settings_survive_machine_toml_and_default_to_on() {
+        let old: Settings = toml::from_str("memory = 1024\n").unwrap();
+        assert!(
+            !old.disable_jit_persist,
+            "a machine.toml without the key keeps it on"
+        );
+        assert_eq!(old.jit_cache_size, None, "and the default size");
+        let mut settings = Settings::default();
+        let chosen = HardwareArgs {
+            disable_jit_persist: Some(true),
+            jit_cache_size: Some(64),
+            ..HardwareArgs::default()
+        };
+        settings.add(&chosen, &LinuxArgs::default(), Vec::new());
+        settings.jit_cache_file = Some("/machines/m/jit-cache.bin".into());
+        let text = toml::to_string(&settings).unwrap();
+        assert!(text.contains("disable_jit_persist = true"), "{text}");
+        assert!(text.contains("jit_cache_size = 64"), "{text}");
+        assert!(
+            !text.contains("jit-cache.bin"),
+            "the run's file is not saved: {text}"
+        );
+        let read: Settings = toml::from_str(&text).unwrap();
+        assert!(read.disable_jit_persist);
+        assert_eq!(read.jit_cache_size, Some(64));
+        assert_eq!(read.jit_cache_file, None);
+        // Not given: kept.
+        let mut kept = read.clone();
+        kept.add(&HardwareArgs::default(), &LinuxArgs::default(), Vec::new());
+        assert_eq!(kept, read);
+        let back_on = HardwareArgs {
+            disable_jit_persist: Some(false),
+            ..HardwareArgs::default()
+        };
+        kept.add(&back_on, &LinuxArgs::default(), Vec::new());
+        assert!(!kept.disable_jit_persist);
+        assert_eq!(kept.jit_cache_size, Some(64));
     }
 }

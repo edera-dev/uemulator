@@ -856,3 +856,52 @@ fn random_page_writes_survive_a_long_delta_chain() {
         );
     }
 }
+
+/// The persistent translation cache across a suspend: the suspend writes it to its store before
+/// the snapshot (as the disks are flushed), the snapshot carries none of it, and the resumed
+/// machine starts warm from the store and finishes with the uninterrupted result. Resuming
+/// onto an empty store or one holding garbage is only colder.
+#[cfg(feature = "jit")]
+#[test]
+fn a_suspend_saves_the_persistent_cache_and_the_resumed_machine_reuses_it() {
+    use crate::jit_cache::MemoryJitCacheStore;
+    let _turn = crate::jit::serialize_jit_tests();
+    if !crate::jit::probe() {
+        return;
+    }
+    const CACHE_BYTES: usize = 16 << 20;
+    let store = MemoryJitCacheStore::new();
+    let (snapshot, before) = suspend_mid_checksum(
+        config(&CHECKSUM_GUEST, JitMode::On).jit_cache(store.clone(), CACHE_BYTES),
+    );
+    assert!(
+        store.image().is_some(),
+        "the suspend did not save the cache"
+    );
+    let resumed_stores = [
+        store.clone(),
+        MemoryJitCacheStore::new(),
+        MemoryJitCacheStore::with_image(vec![0x5a; 100]),
+    ];
+    for (case, resumed_store) in resumed_stores.into_iter().enumerate() {
+        let mut machine = EmulatedMachine::new(
+            config(&CHECKSUM_GUEST, JitMode::On)
+                .jit_cache(resumed_store, CACHE_BYTES)
+                .resume_from(MemorySnapshot::new(snapshot.clone())),
+        )
+        .expect("valid config");
+        let output = Arc::new(StdMutex::new(Vec::new()));
+        let sink = output.clone();
+        machine
+            .console()
+            .on_output(move |bytes| sink.lock().unwrap().extend_from_slice(bytes));
+        let cache = machine.jit_cache().expect("a cache");
+        machine.start().expect("starts");
+        assert_eq!(machine.wait(), ExitReason::Shutdown, "case {case}");
+        let mut whole = before.clone();
+        whole.extend_from_slice(&output.lock().unwrap());
+        assert_eq!(whole, EXPECTED_CHECKSUM_OUTPUT, "case {case}");
+        let stats = cache.stats();
+        assert_eq!(stats.hits > 0, case == 0, "case {case}: {stats:?}");
+    }
+}

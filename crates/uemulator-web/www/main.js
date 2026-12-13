@@ -50,7 +50,7 @@ const POPOVER_GUTTER_PX = 16;
 const POPOVER_GAP_PX = 6;
 const RADIOS = ["firmware", "console", "display"];
 const CHECKBOXES = ["shell", "replace-cmdline", "jit", "acpi", "iommu", "tpm", "secure-boot", "rng", "reboot", "input", "network", "smt"];
-const SELECTS = ["memory", "cpus"];
+const SELECTS = ["memory", "cpus", "jit-cache"];
 // The guest's RAM is byte for byte its physical address space, and the PCI hole starts at
 // 3 GiB: more would put RAM above 4 GiB, past the end of a 32-bit module's memory.
 const MAX_MEMORY_MIB = 3072;
@@ -207,6 +207,49 @@ const setRadio = (name, value) => {
   if (input) input.checked = true;
 };
 // A select only takes values it has an option for; anything else would read back as "".
+// The JIT cache's image (worker.js `host_jit_cache_save`) in IndexedDB: a few hundred KB, written
+// whole. Tabs share it; the last to save wins, which only loses hints.
+const JIT_CACHE_DATABASE = "uemulator-jit-cache";
+const JIT_CACHE_STORE = "images";
+const JIT_CACHE_KEY = "wasm";
+
+function openJitCacheDatabase() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(JIT_CACHE_DATABASE, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore(JIT_CACHE_STORE);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+// The stored image, or null when there is none or the browser keeps no IndexedDB (private modes).
+async function loadJitCache() {
+  try {
+    const database = await openJitCacheDatabase();
+    return await new Promise((resolve) => {
+      const request = database.transaction(JIT_CACHE_STORE).objectStore(JIT_CACHE_STORE).get(JIT_CACHE_KEY);
+      request.onsuccess = () => resolve(request.result instanceof ArrayBuffer ? request.result : null);
+      request.onerror = () => resolve(null);
+    }).finally(() => database.close());
+  } catch {
+    return null;
+  }
+}
+
+async function storeJitCache(bytes) {
+  const database = await openJitCacheDatabase();
+  try {
+    await new Promise((resolve, reject) => {
+      const transaction = database.transaction(JIT_CACHE_STORE, "readwrite");
+      transaction.objectStore(JIT_CACHE_STORE).put(bytes, JIT_CACHE_KEY);
+      transaction.oncomplete = resolve;
+      transaction.onerror = () => reject(transaction.error);
+    });
+  } finally {
+    database.close();
+  }
+}
+
 function setSelect(id, value) {
   const select = $(id);
   if ([...select.options].some((option) => option.value === String(value))) select.value = String(value);
@@ -344,6 +387,7 @@ function readSettings() {
     cpus: Number($("cpus").value),
     smt: $("smt").checked,
     jit: $("jit").checked,
+    jitCacheMib: $("jit").checked ? Number($("jit-cache").value) : 0,
     acpi,
     iommu: $("iommu").checked,
     tpm: $("tpm").checked,
@@ -542,6 +586,7 @@ function render() {
   $("tpm").disabled = !$("acpi").checked;
   if ($("tpm").disabled) $("tpm").checked = false;
   $("secure-boot").disabled = firmware !== "uefi";
+  $("jit-cache").disabled = !$("jit").checked;
   if ($("secure-boot").disabled) $("secure-boot").checked = false;
 
   const s = readSettings();
@@ -613,6 +658,12 @@ function restoreSettings() {
   if (params.has("iommu")) $("iommu").checked = $("acpi").checked = true;
   if (params.has("tpm")) $("tpm").checked = $("acpi").checked = true;
   if (params.has("secure-boot")) $("secure-boot").checked = true;
+  // ?jit-cache=MIB (0 off): a size the menu does not have gets an entry of its own.
+  if (params.has("jit-cache")) {
+    const mib = String(Math.max(0, Math.floor(Number(params.get("jit-cache")) || 0)));
+    if (![...$("jit-cache").options].some((option) => option.value === mib)) $("jit-cache").add(new Option(`${mib} MiB`, mib));
+    setSelect("jit-cache", mib);
+  }
   if (params.has("network")) $("network").checked = !["0", "off", "false"].includes(params.get("network"));
   $("wisp").value = params.get("wisp") ?? saved.wisp ?? "";
   $("hypervisor-cmdline").value = params.get("hypervisor-args") ?? saved.hypervisorCmdline ?? "";
@@ -1419,6 +1470,8 @@ async function launch() {
         if (lastNetwork) showNetwork(lastNetwork);
       } else if (data.type === "log") {
         console.log("[uemulator]", data.text);
+      } else if (data.type === "jit-cache") {
+        storeJitCache(data.bytes).catch((error) => console.warn("[uemulator] JIT cache not kept:", error));
       } else if (data.type === "notice") {
         console.warn("[uemulator]", data.text);
         toast(data.text);
@@ -1480,6 +1533,9 @@ async function launch() {
       gpu,
       compileQueue,
       jitChaining: chainingWorks(),
+      // The WebAssembly backend's persistent cache (docs/plans/40-jit-persistence.md): which
+      // code was hot, one image for the whole page, since its entries are keyed by guest bytes.
+      jitCache: s.jitCacheMib > 0 ? { mib: s.jitCacheMib, image: await loadJitCache() } : null,
     };
     setStatus("Starting…", "busy");
     worker.postMessage(message, [kernel, initrd, hypervisor, firmware.image].filter(Boolean));

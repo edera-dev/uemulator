@@ -11,6 +11,10 @@ import UIKit
 //   disk-<n>.udisk the machine's disks, sparse udisk images; imported ISOs and images beside them
 //   nvram.kv       UEFI variables, Secure Boot keys and TPM state, on both engines (the WebKit
 //                  engine's store writes it back through the loopback server)
+//   jit-cache.bin  the native JIT's compiled code, kept between runs (docs/plans/40-jit-persistence.md);
+//                  the CLI's file, so either can boot the machine warm
+//   jit-cache-wasm.bin  the WebKit engine's: which code its wasm JIT compiled (`jit/wasm_persist.rs`),
+//                  under the same size setting; a format of its own, hence a file of its own
 //   artifacts/     an installer's kernel and initramfs under the CLI's names (`Distro`), or a
 //                  kernel and initramfs to boot directly ("kernel", "initrd")
 //   hypervisor     the image `hypervisor` names, as the CLI keeps it
@@ -61,6 +65,10 @@ struct MachineDefinition {
     var timeshare = false
     var rng = true
     var jit = true
+    // machine.toml's `disable_jit_persist` and `jit_cache_size`: the native JIT keeps its code in
+    // jit-cache.bin for the next run, up to this many MiB. 0 is off (the toml's disable key; the
+    // size stays nil, the CLI's default, unless the user picks one).
+    var jitCacheMib = MachineDefinition.defaultJitCacheMib
     // A guest reset boots the machine again; off, it stops.
     var reboot = true
     var cmdline = ""
@@ -90,6 +98,18 @@ struct MachineDefinition {
     var cdrom: CDROM?
     // artifacts/kernel is there: a directly booted kernel (not an installer's).
     var bootsKernel = false
+
+    // The library's DEFAULT_JIT_CACHE_MIB, through the header.
+    static let defaultJitCacheMib = Int(UA_DEFAULT_JIT_CACHE_MIB)
+    // The JIT cache sizes the settings offer, 0 for off; a size the CLI saved that is not among
+    // them is added to the picker (`jitCacheChoices(including:)`).
+    static let jitCacheChoices = [0, 32, 64, 128, 256, 512]
+
+    static func jitCacheChoices(including current: Int) -> [Int] {
+        jitCacheChoices.contains(current) ? jitCacheChoices : (jitCacheChoices + [current]).sorted()
+    }
+
+    static func jitCacheTitle(_ mib: Int) -> String { mib == 0 ? "Off" : memoryTitle(mib) }
 
     // How the UI writes a memory size: "512 MiB", "2 GiB".
     static func memoryTitle(_ mib: Int) -> String {
@@ -122,6 +142,8 @@ final class MachineStore: ObservableObject {
     private static let machineFile = "machine.toml"
     private static let sidecarFile = "app.json"
     private static let nvramFile = "nvram.kv"
+    private static let jitCacheFile = "jit-cache.bin"
+    private static let webJitCacheFile = "jit-cache-wasm.bin"
     private static let artifacts = "artifacts"
     private static let hypervisorFile = "hypervisor"
     private static let snapshotFile = "suspended.snapshot"
@@ -153,6 +175,8 @@ final class MachineStore: ObservableObject {
 
     func directory(_ name: String) -> URL { root.appendingPathComponent(name) }
     func nvram(_ name: String) -> URL { directory(name).appendingPathComponent(Self.nvramFile) }
+    func jitCache(_ name: String) -> URL { directory(name).appendingPathComponent(Self.jitCacheFile) }
+    func webJitCache(_ name: String) -> URL { directory(name).appendingPathComponent(Self.webJitCacheFile) }
     func hypervisor(_ name: String) -> URL { directory(name).appendingPathComponent(Self.hypervisorFile) }
     func snapshot(_ name: String) -> URL { directory(name).appendingPathComponent(Self.snapshotFile) }
     private func snapshotRecord(_ name: String) -> URL { directory(name).appendingPathComponent(Self.snapshotRecordFile) }
@@ -291,6 +315,11 @@ final class MachineStore: ObservableObject {
         definition.timeshare = table["smp"] as? String == "timeshare"
         definition.rng = !(table["disable_rng"] as? Bool ?? false)
         definition.jit = !(table["disable_jit"] as? Bool ?? false)
+        if table["disable_jit_persist"] as? Bool ?? false {
+            definition.jitCacheMib = 0
+        } else if let size = table["jit_cache_size"] as? Int {
+            definition.jitCacheMib = size
+        }
         definition.reboot = !(table["no_reboot"] as? Bool ?? false)
         if let cmdline = table["cmdline"] as? String {
             definition.cmdline = cmdline
@@ -325,6 +354,23 @@ final class MachineStore: ObservableObject {
         return definition
     }
 
+    // What `save` writes for `jit_cache_size`.
+    private func jitCacheSizeValue(_ mib: Int, _ name: String) -> Any {
+        if mib == 0 { return savedJitCacheSize(name) ?? NSNull() }
+        return mib == MachineDefinition.defaultJitCacheMib ? NSNull() : mib
+    }
+
+    // `jit_cache_size` as machine.toml has it now, kept when the cache is turned off.
+    private func savedJitCacheSize(_ name: String) -> Int? {
+        var error = [CChar](repeating: 0, count: Self.errorCapacity)
+        guard let json = ua_machine_load(directory(name).appendingPathComponent(Self.machineFile).path, &error, error.count) else {
+            return nil
+        }
+        defer { ua_string_free(json) }
+        let table = (try? JSONSerialization.jsonObject(with: Data(String(cString: json).utf8))) as? [String: Any]
+        return table?["jit_cache_size"] as? Int
+    }
+
     func save(_ definition: MachineDefinition, as name: String) throws {
         let folder = directory(name)
         let optional: (String) -> Any = { $0.isEmpty ? NSNull() : $0 }
@@ -341,6 +387,10 @@ final class MachineStore: ObservableObject {
             "smp": definition.timeshare ? "timeshare" : NSNull(),
             "disable_rng": !definition.rng,
             "disable_jit": !definition.jit,
+            // Off keeps the size the CLI may have saved; the default size is no key, as the CLI
+            // writes it, so a later change of the default reaches the machine.
+            "disable_jit_persist": definition.jitCacheMib == 0 ? true : NSNull(),
+            "jit_cache_size": jitCacheSizeValue(definition.jitCacheMib, name),
             "no_reboot": !definition.reboot,
             "cmdline": definition.replaceCmdline ? definition.cmdline : NSNull(),
             "append": definition.replaceCmdline ? NSNull() : optional(definition.cmdline),

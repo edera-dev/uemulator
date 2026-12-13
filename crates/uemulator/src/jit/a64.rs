@@ -11,6 +11,8 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+use super::reloc::{Reloc, RelocEncoding, RelocTarget};
+
 pub(crate) const NOP_WORD: u32 = 0xd503_201f;
 
 pub(crate) const XZR: u32 = 31;
@@ -209,7 +211,10 @@ pub(crate) struct Asm {
     fixes: Vec<(usize, Label, Fixup)>,
     /// 64-bit constants to place after the code (see `literal`): the label bound to the first of
     /// a run (if any) and the value.
-    pool: Vec<(Option<Label>, u64)>,
+    pool: Vec<(Option<Label>, u64, Option<RelocTarget>)>,
+    /// Places that depend on where the code or host data is (`jit/reloc.rs`), for the persistent
+    /// translation cache: absolute branches and relocated literals, by byte offset.
+    pub relocs: Vec<Reloc>,
     /// General registers no instruction of this code may write: the host registers that hold
     /// guest registers in block code (`emit::PINNED_HOST_MASK`, set by `Gen::new`). Zero for the
     /// prologue, which is where they are loaded and spilled. See `put`.
@@ -312,6 +317,7 @@ impl Asm {
             labels: Vec::new(),
             fixes: Vec::new(),
             pool: Vec::new(),
+            relocs: Vec::new(),
             reserved: 0,
             calls: 0,
             pinned_write_allowed: false,
@@ -443,9 +449,16 @@ impl Asm {
         if self.code.len() % 2 == 1 {
             self.put(NOP_WORD, Writes::Nothing);
         }
-        for (label, value) in core::mem::take(&mut self.pool) {
+        for (label, value, target) in core::mem::take(&mut self.pool) {
             if let Some(label) = label {
                 self.bind(label);
+            }
+            if let Some(target) = target {
+                self.relocs.push(Reloc {
+                    offset: self.code.len() as u32 * 4,
+                    encoding: RelocEncoding::Abs64,
+                    target,
+                });
             }
             self.put(value as u32, Writes::Nothing);
             self.put((value >> 32) as u32, Writes::Nothing);
@@ -456,15 +469,33 @@ impl Asm {
     /// `ldr_literal`. Both reach +-1 MiB, far more than one block.
     pub fn literal(&mut self, value: u64) -> Label {
         let label = self.label();
-        self.pool.push((Some(label), value));
+        self.pool.push((Some(label), value, None));
+        label
+    }
+
+    /// A literal holding an address that depends on the process (`jit/reloc.rs`): a host
+    /// address, or with `RelocTarget::Insn` the address `value` of a decoded instruction.
+    pub fn literal_relocated(&mut self, value: u64, target: RelocTarget) -> Label {
+        let label = self.label();
+        self.pool.push((Some(label), value, Some(target)));
         label
     }
 
     /// Two consecutive 64-bit constants; the label addresses the first.
     pub fn literal_pair(&mut self, first: u64, second: u64) -> Label {
         let label = self.label();
-        self.pool.push((Some(label), first));
-        self.pool.push((None, second));
+        self.pool.push((Some(label), first, None));
+        self.pool.push((None, second, None));
+        label
+    }
+
+    /// `literal_pair` whose first constant is the address of the block's `index`th decoded
+    /// instruction.
+    pub fn literal_pair_insn(&mut self, insn: u64, index: u32, second: u64) -> Label {
+        let label = self.label();
+        self.pool
+            .push((Some(label), insn, Some(RelocTarget::Insn(index))));
+        self.pool.push((None, second, None));
         label
     }
 
@@ -512,7 +543,16 @@ impl Asm {
     pub fn b_abs(&mut self, target: u64) {
         let offset = (target as i64 - self.here() as i64) / 4;
         assert!(offset.abs() < IMM26_SIGNED_LIMIT, "branch out of range");
+        self.record_branch(target);
         self.put(0x1400_0000 | (offset as u32 & IMM26_MASK), Writes::Nothing);
+    }
+
+    fn record_branch(&mut self, target: u64) {
+        self.relocs.push(Reloc {
+            offset: self.code.len() as u32 * 4,
+            encoding: RelocEncoding::Branch26,
+            target: RelocTarget::Address(target),
+        });
     }
 
     pub fn ret(&mut self) {
@@ -536,6 +576,7 @@ impl Asm {
     pub fn bl_stub(&mut self, target: u64) {
         let offset = (target as i64 - self.here() as i64) / 4;
         assert!(offset.abs() < IMM26_SIGNED_LIMIT, "branch out of range");
+        self.record_branch(target);
         self.calls += 1;
         self.put(0x9400_0000 | (offset as u32 & IMM26_MASK), Writes::Nothing);
     }

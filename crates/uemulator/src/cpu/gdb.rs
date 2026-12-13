@@ -818,6 +818,12 @@ pub(crate) fn write_memory(vcpus: &mut dyn Vcpus, index: usize, address: u64, da
         pieces.push((physical as usize, done, chunk));
         done += chunk;
     }
+    // Code the debugger wrote (a patch, a breakpoint planted by hand) is not the guest's own: no
+    // block compiled from now on goes into the persistent cache. Its blocks already in the cache
+    // stay, since a block is reused only for the exact bytes it came from.
+    if let Some(jit) = &machine.jit {
+        jit.stop_recording();
+    }
     for (physical, offset, chunk) in pieces {
         // No `translate` on this path, so nothing else tells a delta snapshot about the page.
         machine

@@ -311,6 +311,9 @@ fn build_config(
     if settings.disable_jit {
         cfg = cfg.jit(JitMode::Off);
     }
+    if let Some((path, bytes)) = jit_cache(settings, runtime) {
+        cfg = cfg.jit_cache(uemulator::FileJitCacheStore::new(path), bytes);
+    }
     cfg = cfg
         .reboot(!settings.no_reboot)
         .iommu(settings.iommu)
@@ -354,6 +357,23 @@ fn refuse_gpu_conflicts(display: DisplayArg, runtime: &RuntimeArgs) -> Result<()
         );
     }
     Ok(())
+}
+
+/// Where this run keeps its persistent JIT cache and how big it may grow, if it has one: the
+/// `--jit-cache` file, else the named machine's; none with the JIT, the persistence or the size
+/// turned off.
+pub(crate) fn jit_cache(
+    settings: &Settings,
+    runtime: &RuntimeArgs,
+) -> Option<(std::path::PathBuf, usize)> {
+    let path = runtime
+        .jit_cache
+        .clone()
+        .or_else(|| settings.jit_cache_file.clone())?;
+    let mib = settings
+        .jit_cache_size
+        .unwrap_or(uemulator::DEFAULT_JIT_CACHE_MIB);
+    (!settings.disable_jit && !settings.disable_jit_persist && mib > 0).then_some((path, mib << 20))
 }
 
 /// The line printed when the machine ends: a guest power-off and a guest reset (only seen with
@@ -766,6 +786,59 @@ fn after_unless_ended(delay: Duration, ended: &AtomicBool, action: impl FnOnce()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_persistent_jit_cache_is_the_machines_unless_turned_off_or_replaced() {
+        use crate::args::{RuntimeArgs, Settings};
+        let machine = Settings {
+            jit_cache_file: Some("/m/jit-cache.bin".into()),
+            ..Settings::default()
+        };
+        let runtime = RuntimeArgs::default();
+        let default_bytes = uemulator::DEFAULT_JIT_CACHE_MIB << 20;
+        assert_eq!(
+            super::jit_cache(&machine, &runtime),
+            Some(("/m/jit-cache.bin".into(), default_bytes))
+        );
+        assert_eq!(
+            super::jit_cache(&Settings::default(), &runtime),
+            None,
+            "advanced boot without --jit-cache keeps nothing"
+        );
+        let explicit = RuntimeArgs {
+            jit_cache: Some("/tmp/cache".into()),
+            ..RuntimeArgs::default()
+        };
+        assert_eq!(
+            super::jit_cache(&Settings::default(), &explicit),
+            Some(("/tmp/cache".into(), default_bytes))
+        );
+        assert_eq!(
+            super::jit_cache(&machine, &explicit).unwrap().0,
+            std::path::PathBuf::from("/tmp/cache")
+        );
+        for off in [
+            Settings {
+                disable_jit_persist: true,
+                ..machine.clone()
+            },
+            Settings {
+                disable_jit: true,
+                ..machine.clone()
+            },
+            Settings {
+                jit_cache_size: Some(0),
+                ..machine.clone()
+            },
+        ] {
+            assert_eq!(super::jit_cache(&off, &runtime), None);
+        }
+        let small = Settings {
+            jit_cache_size: Some(16),
+            ..machine.clone()
+        };
+        assert_eq!(super::jit_cache(&small, &runtime).unwrap().1, 16 << 20);
+    }
+
     #[test]
     fn the_timers_stop_when_their_run_ends() {
         use std::sync::atomic::AtomicUsize;
