@@ -112,6 +112,7 @@ const host = {
   // No --nvram here: `uw_set_nvram` is never called, so these are never reached.
   host_nvram_write: () => 1,
   host_nvram_replace: () => 1,
+  host_jit_cache_save: () => 1,
   host_snapshot_write: () => 1,
   host_snapshot_finish: () => 1,
   host_snapshot_read: () => -1,
