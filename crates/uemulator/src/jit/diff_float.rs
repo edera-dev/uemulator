@@ -299,6 +299,7 @@ fn fma_forms_match_the_interpreter() {
 
 /// With ordinary positive operands and the precision flag sticky every form stays out of the
 /// interpreter: a fast path which is classified but never taken shows up here.
+#[cfg(feature = "jit")] // `histogram_key`
 #[test]
 fn the_float_forms_run_without_the_interpreter() {
     // The FMAs need the host's own fused multiply-add with one rounding (never a multiply and
@@ -328,6 +329,7 @@ fn the_float_forms_run_without_the_interpreter() {
 
 /// min and max round nothing, so they stay inline whatever MXCSR says; the rounding forms go to
 /// the interpreter under directed rounding and before the precision flag is set.
+#[cfg(feature = "jit")] // `histogram_key`
 #[test]
 fn only_min_and_max_ignore_mxcsr() {
     for (name, code) in LEGACY {
@@ -337,6 +339,7 @@ fn only_min_and_max_ignore_mxcsr() {
     }
 }
 
+#[cfg(feature = "jit")] // `histogram_key`
 fn assert_inline(name: &str, code: &[u8], mxcsr: u32, inline: bool) {
     // Once: repeating `vmulps xmm1, xmm1, xmm1` would overflow and rightly leave the domain.
     let instruction = &code[..code.len() - 1];

@@ -47,6 +47,7 @@ fn misaligned_legacy_memory_operands_fault_like_the_interpreter() {
     }
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn the_lane_forms_run_without_the_interpreter() {
     assert_inline(LEGACY, &["movddup xmm1, [rbx+8]"]);
@@ -58,6 +59,7 @@ fn the_lane_forms_run_without_the_interpreter() {
 /// instruction: a lowering that is classified but whose fast path is never taken. Cases whose
 /// name contains one of `fallbacks` are expected to go to the interpreter (misaligned legacy
 /// memory) and must.
+#[cfg(feature = "jit")] // `histogram_key`
 pub(super) fn assert_inline(table: &[(&str, &[u8])], fallbacks: &[&str]) {
     use crate::testkit::Harness;
     const REPEATS: usize = 3;
