@@ -2425,15 +2425,16 @@ impl<'a> Gen<'a> {
     }
 
     /// `shld`/`shrd r/m, r, imm8` at 32 and 64 bits with a count of 1 to the width minus 1 (a
-    /// masked count of zero changes nothing and stays in the interpreter): one `extr` of the two
-    /// operands. CF is the last bit shifted out of r/m, OF is set when the sign changed.
+    /// masked immediate of zero changes nothing and stays in the interpreter): one `extr` of the
+    /// two operands. With a CL count (`count` None), two variable shifts and an `orr`. CF is the
+    /// last bit shifted out of r/m, OF is set when the sign changed.
     #[allow(clippy::too_many_arguments)]
     fn double_shift(
         &mut self,
         insn: &Insn,
         left: bool,
         dst: Dst,
-        count: u32,
+        count: Option<u32>,
         next_rip: u64,
         insn_index: u32,
         rip: u64,
@@ -2448,21 +2449,63 @@ impl<'a> Gen<'a> {
             self.asm.uxtw(0, 0);
         }
         self.load_gpr(source, insn.reg);
-        if left {
-            // (r/m:reg) >> (bits - count)
-            self.asm.extr(result, 0, source, bits - count, is64);
-            self.asm.ubfx(flags, 0, bits - count, 1, is64);
-        } else {
-            // (reg:r/m) >> count
-            self.asm.extr(result, source, 0, count, is64);
-            self.asm.ubfx(flags, 0, count - 1, 1, is64);
+        let skip = self.asm.label();
+        match count {
+            Some(count) => {
+                if left {
+                    // (r/m:reg) >> (bits - count)
+                    self.asm.extr(result, 0, source, bits - count, is64);
+                    self.asm.ubfx(flags, 0, bits - count, 1, is64);
+                } else {
+                    // (reg:r/m) >> count
+                    self.asm.extr(result, source, 0, count, is64);
+                    self.asm.ubfx(flags, 0, count - 1, 1, is64);
+                }
+            }
+            None => {
+                // The count, masked as x86 masks it, waits in `SAVED_EXTRA` (callee-saved) so
+                // that after the store's slow path it still says whether to record flags: a
+                // masked count of zero changes no flag, but still writes the destination (a
+                // 32-bit register is zero-extended, memory must be writable).
+                let complement = VALUE;
+                self.load_gpr(SAVED_EXTRA, RCX_INDEX);
+                assert!(
+                    self.asm
+                        .and_imm(SAVED_EXTRA, SAVED_EXTRA, bits as u64 - 1, true)
+                );
+                self.asm.mov(result, 0);
+                self.asm.cbz(SAVED_EXTRA, skip, true);
+                self.asm.mov_imm(complement, bits as u64);
+                self.asm.sub(complement, complement, SAVED_EXTRA, false);
+                if left {
+                    // a << count | b >> (bits - count); CF = a >> (bits - count)
+                    self.asm.lslv(result, 0, SAVED_EXTRA, is64);
+                    self.asm.lsrv(scratch, source, complement, is64);
+                    self.asm.orr(result, result, scratch, is64);
+                    self.asm.lsrv(flags, 0, complement, is64);
+                } else {
+                    // a >> count | b << (bits - count); CF = a >> (count - 1)
+                    self.asm.lsrv(result, 0, SAVED_EXTRA, is64);
+                    self.asm.lslv(scratch, source, complement, is64);
+                    self.asm.orr(result, result, scratch, is64);
+                    self.asm.sub_imm(complement, SAVED_EXTRA, 1, false);
+                    self.asm.lsrv(flags, 0, complement, is64);
+                }
+                assert!(self.asm.and_imm(flags, flags, 1, false));
+            }
         }
         self.asm.eor(scratch, result, 0, is64);
         self.asm.ubfx(scratch, scratch, bits - 1, 1, is64);
         self.asm.bfi(flags, scratch, CF_OF_OF_BIT, 1, false);
+        self.asm.bind(skip);
         self.asm.mov(0, result);
         let stored = self.store_dst(dst, size, true, insn_index, rip);
+        let no_flags = self.asm.label();
+        if count.is_none() {
+            self.asm.cbz(SAVED_EXTRA, no_flags, true);
+        }
         self.store_lazy(LazyFlagsOp::SzpCfOf, size);
+        self.asm.bind(no_flags);
         self.live = None;
         stored
     }
@@ -4027,15 +4070,19 @@ impl<'a> Gen<'a> {
                 is_store = self.alu(&insn, ALU_TEST, dst, src, size, next_rip, insn_index, rip);
             }
             // group 3 /0: test r/m, imm; /2 not; /3 neg
-            // shld/shrd r/m, r, imm8 at 32 and 64 bits
-            0x1a4 | 0x1ac if wide_operand && plain => {
-                let count = insn.imm as u32 & (8 * operand_size as u32 - 1);
-                if count == 0 {
+            // shld/shrd r/m, r, imm8 or cl at 32 and 64 bits
+            0x1a4 | 0x1ac | 0x1a5 | 0x1ad if wide_operand && plain => {
+                let count = if insn.op & 1 == 0 {
+                    Some(insn.imm as u32 & (8 * operand_size as u32 - 1))
+                } else {
+                    None
+                };
+                if count == Some(0) {
                     return false;
                 }
                 is_store = self.double_shift(
                     &insn,
-                    insn.op == 0x1a4,
+                    matches!(insn.op, 0x1a4 | 0x1a5),
                     Self::rm_dst(&insn, operand_size),
                     count,
                     next_rip,

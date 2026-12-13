@@ -1318,6 +1318,58 @@ fn double_shift_by_immediate_matches_over_edge_operands() {
     }
 }
 
+/// shld/shrd by CL at 32 and 64 bits into a register or memory, over counts that mask to zero
+/// (the destination is still written, the flags kept), the width's edges and beyond, with rcx as
+/// the destination or the source too.
+#[test]
+fn double_shift_by_cl_matches_over_edge_operands() {
+    #[rustfmt::skip]
+    let forms: &[&[u8]] = &[
+        &[0x48, 0x0f, 0xa5, 0xd0], // shld rax, rdx, cl
+        &[0x48, 0x0f, 0xad, 0xd0], // shrd rax, rdx, cl
+        &[0x0f, 0xa5, 0xd0],       // shld eax, edx, cl
+        &[0x0f, 0xad, 0xd0],       // shrd eax, edx, cl
+        &[0x48, 0x0f, 0xa5, 0x13], // shld qword ptr [rbx], rdx, cl
+        &[0x0f, 0xad, 0x13],       // shrd dword ptr [rbx], edx, cl
+        &[0x48, 0x0f, 0xa5, 0xd1], // shld rcx, rdx, cl
+        &[0x0f, 0xad, 0xca],       // shrd edx, ecx, cl
+        &[0x4d, 0x0f, 0xa5, 0xd1], // shld r9, r10, cl
+        &[0x48, 0x0f, 0xad, 0xc0], // shrd rax, rax, cl
+    ];
+    let operands = [
+        0u64,
+        1,
+        0x8000_0000,
+        0xffff_ffff,
+        0x8000_0000_0000_0000,
+        u64::MAX,
+        0xdead_beef_0bad_f00d,
+    ];
+    for form in forms {
+        let mut code = form.to_vec();
+        code.push(0xf4);
+        for count in [0u64, 1, 5, 31, 32, 33, 63, 64, 65, 0x100, 0xffff_ff21] {
+            for &first in &operands {
+                for &second in &operands {
+                    for flags in [0u64, crate::cpu::flags::ARITH] {
+                        check_hot_with(&code, |harness| {
+                            seed_registers_and_memory(harness);
+                            harness.cpu.gpr[0] = first;
+                            harness.cpu.gpr[1] = count;
+                            harness.cpu.gpr[2] = second;
+                            harness.cpu.gpr[9] = first;
+                            harness.cpu.gpr[10] = second;
+                            let address = harness.cpu.gpr[3];
+                            harness.write(address, &first.to_le_bytes());
+                            harness.cpu.set_eflags_arith(flags);
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// rol/ror of a byte (al, ah, r9b, memory) or word (ax, r9w, memory) by an immediate, by 1 and by
 /// CL, over counts around both widths and past the 5-bit mask: a count that is a multiple of the
 /// width changes no bit but still sets CF and OF, and a masked count of zero changes nothing.

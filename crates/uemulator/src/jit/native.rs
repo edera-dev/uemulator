@@ -2483,17 +2483,19 @@ mod tests {
     }
 
     #[test]
-    fn double_shifts_by_a_nonzero_immediate_are_lowered_inline_at_32_and_64_bits_only() {
+    fn double_shifts_by_cl_or_a_nonzero_immediate_are_lowered_inline_at_32_and_64_bits_only() {
         let _guard = serialize_jit_tests();
         for (code, inlined) in [
-            // shld rax, rcx, 5 | shrd dword ptr [rsi], ecx, 31 | shld rax, rcx, 1
+            // shld rax, rcx, 5 | shrd dword ptr [rsi], ecx, 31 | shld rax, rcx, 1 |
+            // shld rax, rcx, cl
             (&[0x48, 0x0f, 0xa4, 0xc8, 0x05][..], 1),
             (&[0x0f, 0xac, 0x0e, 0x1f], 1),
             (&[0x48, 0x0f, 0xa4, 0xc8, 0x01], 1),
-            // a count that masks to zero | the cl form | shld ax, cx, 5
+            (&[0x48, 0x0f, 0xa5, 0xc8], 1),
+            // an immediate that masks to zero | shld ax, cx, 5 | shld ax, cx, cl
             (&[0x48, 0x0f, 0xa4, 0xc8, 0x40], 0),
-            (&[0x48, 0x0f, 0xa5, 0xc8], 0),
             (&[0x66, 0x0f, 0xa4, 0xc8, 0x05], 0),
+            (&[0x66, 0x0f, 0xa5, 0xc8], 0),
         ] {
             assert_eq!(inlined_in(&[code, &[0xf4]].concat()), inlined, "{code:x?}");
         }
