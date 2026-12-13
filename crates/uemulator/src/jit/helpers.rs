@@ -380,6 +380,16 @@ pub(crate) fn is_conditional_branch(insn: &Insn) -> bool {
     matches!(insn.op, 0x70..=0x7f | 0x180..=0x18f)
 }
 
+/// The operand size of a memory read-modify-write the generators lower (`memory_rmw_op`): the
+/// byte opcodes (add/or/and/sub/xor r/m8 with a register or imm8, inc/dec r/m8, xchg, cmpxchg
+/// and xadd r/m8) work on one byte whatever the operand-size prefixes say.
+pub(crate) fn rmw_operand_size(insn: &Insn) -> u8 {
+    match insn.op {
+        0x00 | 0x08 | 0x20 | 0x28 | 0x30 | 0x80 | 0x86 | 0xfe | 0x1b0 | 0x1c0 => 1,
+        _ => insn.opsize,
+    }
+}
+
 pub(crate) fn is_inline_terminator(insn: &Insn) -> bool {
     matches!(
         insn.op,

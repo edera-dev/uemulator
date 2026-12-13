@@ -1556,6 +1556,14 @@ mod tests {
         a.swpal(1, 0, 4, 8);
         a.casal(0, 1, 4, 4);
         a.casal(0, 1, 4, 8);
+        // ldaddalb, ldaddalh w1, w0, [x4]; swpalb, swpalh w1, w0, [x4]; casalb, casalh w0, w1,
+        // [x4]
+        a.ld_atomic(AtomicOp::Add, 1, 0, 4, 1);
+        a.ld_atomic(AtomicOp::Add, 1, 0, 4, 2);
+        a.swpal(1, 0, 4, 1);
+        a.swpal(1, 0, 4, 2);
+        a.casal(0, 1, 4, 1);
+        a.casal(0, 1, 4, 2);
         // caspal x0, x1, x6, x7, [x4]; caspal x2, x3, x6, x7, [x4]
         a.caspal(0, 6, 4);
         a.caspal(2, 6, 4);
@@ -1595,6 +1603,12 @@ mod tests {
                 0xf8e1_8080,
                 0x88e0_fc81,
                 0xc8e0_fc81,
+                0x38e1_0080,
+                0x78e1_0080,
+                0x38e1_8080,
+                0x78e1_8080,
+                0x08e0_fc81,
+                0x48e0_fc81,
                 0x4860_fc86,
                 0x4862_fc86,
             ]

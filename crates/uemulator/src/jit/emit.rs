@@ -1224,6 +1224,16 @@ impl<'a> Gen<'a> {
     /// `rd = rn & constant` (64-bit). A constant that is not an encodable bitmask immediate is
     /// materialised in `CALL_TARGET`, which nothing else uses while a probe runs; `and_imm`
     /// emits nothing in that case, so ignoring its result would silently drop the mask.
+    /// Zero-extends the low `size` bytes of `register` in place (nothing at 8 bytes).
+    fn zero_extend(&mut self, register: u32, size: u8) {
+        match size {
+            1 => self.asm.uxtb(register, register),
+            2 => self.asm.uxth(register, register),
+            4 => self.asm.uxtw(register, register),
+            _ => {}
+        }
+    }
+
     fn and_constant(&mut self, rd: u32, rn: u32, constant: u64) {
         if !self.asm.and_imm(rd, rn, constant, true) {
             self.asm.mov_imm(CALL_TARGET, constant);
@@ -2562,23 +2572,26 @@ impl<'a> Gen<'a> {
     /// What `memory_rmw` does for `insn`, if it is one of the read-modify-writes it handles (at
     /// any prefix: the caller checks LOCK and the operand size).
     fn memory_rmw_op(insn: &Insn) -> Option<RmwOp> {
+        let size = rmw_operand_size(insn);
         let register = || {
-            let (reg, high) = Self::named_register(insn, insn.reg, insn.opsize);
+            let (reg, high) = Self::named_register(insn, insn.reg, size);
             Src::Reg(reg, high)
         };
         let alu = |alu_op: u8| matches!(alu_op, ALU_ADD | ALU_OR | ALU_AND | ALU_SUB | ALU_XOR);
         match insn.op {
-            // add/or/and/sub/xor r/m, r
-            0x01 | 0x09 | 0x21 | 0x29 | 0x31 => Some(RmwOp::Alu((insn.op >> 3) as u8, register())),
-            0x81 | 0x83 if alu(insn.reg & 7) => Some(RmwOp::Alu(
+            // add/or/and/sub/xor r/m8, r8 and r/m, r
+            0x00 | 0x08 | 0x20 | 0x28 | 0x30 | 0x01 | 0x09 | 0x21 | 0x29 | 0x31 => {
+                Some(RmwOp::Alu((insn.op >> 3) as u8, register()))
+            }
+            0x80 | 0x81 | 0x83 if alu(insn.reg & 7) => Some(RmwOp::Alu(
                 insn.reg & 7,
-                Src::Imm(Self::immediate_for(insn.opsize, insn.imm)),
+                Src::Imm(Self::immediate_for(size, insn.imm)),
             )),
-            0xff if insn.reg & 7 == 0 => Some(RmwOp::Inc),
-            0xff if insn.reg & 7 == 1 => Some(RmwOp::Dec),
-            0x1c1 => Some(RmwOp::Xadd),
-            0x87 => Some(RmwOp::Xchg),
-            0x1b1 => Some(RmwOp::Cmpxchg),
+            0xfe | 0xff if insn.reg & 7 == 0 => Some(RmwOp::Inc),
+            0xfe | 0xff if insn.reg & 7 == 1 => Some(RmwOp::Dec),
+            0x1c0 | 0x1c1 => Some(RmwOp::Xadd),
+            0x86 | 0x87 => Some(RmwOp::Xchg),
+            0x1b0 | 0x1b1 => Some(RmwOp::Cmpxchg),
             BIT_TEST_IMMEDIATE if insn.reg & 7 > GROUP8_FIRST_BIT_OP => Some(RmwOp::BitTest(
                 (insn.reg & 7) - GROUP8_FIRST_BIT_OP,
                 insn.imm as u32 & (8 * insn.opsize as u32 - 1),
@@ -2606,7 +2619,7 @@ impl<'a> Gen<'a> {
     /// host address, `ADDRESS` rax for cmpxchg. Unlike the loop this never retries on contention,
     /// which is what makes it faster with several vCPUs on one cache line.
     fn lse_rmw(&mut self, insn: &Insn, op: RmwOp) -> Option<FlagKind> {
-        let size = insn.opsize;
+        let size = rmw_operand_size(insn);
         let is64 = size == 8;
         let (old, operand, host, accumulator) = (0, 1, SCRATCH_B, ADDRESS);
         let combined = SCRATCH_C;
@@ -2709,7 +2722,7 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// A read-modify-write of the 4- or 8-byte memory operand of `insn`, atomic when it has to
+    /// A read-modify-write of the memory operand of `insn`, at any size, atomic when it has to
     /// be. With threads (`ordered_memory`) it is one LSE atomic where the host has them (`lse`),
     /// else the old value is loaded exclusively and the new one stored only if nothing wrote the
     /// location in between, else it starts over, and a `dmb ish` follows
@@ -2725,9 +2738,14 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) -> bool {
-        let size = insn.opsize;
+        // Byte and word operands use the narrow exclusive and LSE forms, with every input
+        // zero-extended to the width and every recorded value masked to it; their flags are
+        // the lazy record's, never the host's (`live` ends up None).
+        let size = rmw_operand_size(insn);
         let is64 = size == 8;
+        let narrow = size < 4;
         let (old, operand, host, status, accumulator) = (0, 1, SCRATCH_B, SCRATCH_A, ADDRESS);
+        let (named, named_high) = Self::named_register(insn, insn.reg, size);
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         if matches!(op, RmwOp::BitTest(..)) {
             // Only CF changes, in `Cpu::eflags` (see `bit_test`).
@@ -2741,19 +2759,25 @@ impl<'a> Gen<'a> {
             }
         }
         self.effective_address(insn, next_rip, ADDRESS);
-        self.and_constant(SCRATCH_A, ADDRESS, size as u64 - 1);
-        self.asm.cbnz(SCRATCH_A, slow, true);
+        if size > 1 {
+            self.and_constant(SCRATCH_A, ADDRESS, size as u64 - 1);
+            self.asm.cbnz(SCRATCH_A, slow, true);
+        }
         self.tlb_probe(size, TLB_TAG_WRITE_OFFSET, slow);
         self.asm.ldr(host, SCRATCH_A, TLB_ADDEND_OFFSET);
         self.asm.add(host, ADDRESS, host, true);
         match op {
             RmwOp::Alu(_, Src::Imm(immediate)) => self.asm.mov_imm(operand, immediate),
             RmwOp::Alu(_, Src::Reg(reg, high)) => self.read_reg(operand, reg, high),
-            RmwOp::Xadd | RmwOp::Xchg | RmwOp::Cmpxchg => self.load_gpr(operand, insn.reg),
+            RmwOp::Xadd | RmwOp::Xchg | RmwOp::Cmpxchg => self.read_reg(operand, named, named_high),
             _ => {}
         }
         if matches!(op, RmwOp::Cmpxchg) {
             self.load_gpr(accumulator, RAX);
+        }
+        if narrow {
+            self.zero_extend(operand, size);
+            self.zero_extend(accumulator, size);
         }
         let kind = if self.ordered_memory && self.lse {
             self.lse_rmw(insn, op)
@@ -2882,10 +2906,10 @@ impl<'a> Gen<'a> {
                 self.asm.mov(1, SAVED_EXTRA);
             }
             RmwOp::Xadd => {
-                self.store_gpr(insn.reg, old);
+                self.write_reg(named, named_high, size, old);
                 self.asm.mov(0, VALUE);
             }
-            RmwOp::Xchg => self.store_gpr(insn.reg, old),
+            RmwOp::Xchg => self.write_reg(named, named_high, size, old),
             RmwOp::BitTest(_, bit) => {
                 self.asm.ubfx(SCRATCH_C, old, bit, 1, true);
                 self.asm.ldr(SCRATCH_A, CPU, EFLAGS_OFFSET);
@@ -2896,11 +2920,15 @@ impl<'a> Gen<'a> {
             RmwOp::Cmpxchg => {
                 let equal = self.asm.label();
                 self.asm.b_cond(EQ, equal);
-                self.store_gpr(RAX, old);
+                self.write_reg(RAX, false, size, old);
                 self.asm.bind(equal);
                 self.asm.mov(1, old);
                 self.asm.mov(0, SCRATCH_C);
             }
+        }
+        if narrow && kind.is_some() {
+            // The 32-bit arithmetic carried past the width; the record holds the narrow result.
+            self.zero_extend(0, size);
         }
         if let Some(kind) = kind {
             self.store_lazy_op(kind, size);
@@ -3894,12 +3922,10 @@ impl<'a> Gen<'a> {
                 );
             }
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg),
-            // xchg with memory (always locked), and cmpxchg/xadd with memory without one, at 32
-            // and 64 bits
+            // xchg with memory (always locked), and cmpxchg/xadd with memory without one, at
+            // every operand size
             _ if is_memory
                 && !insn.addr32
-                && !insn.p66
-                && matches!(operand_size, 4 | 8)
                 && Self::memory_rmw_op(&insn).is_some_and(|op| {
                     insn.lock || matches!(op, RmwOp::Xadd | RmwOp::Xchg | RmwOp::Cmpxchg)
                 }) =>

@@ -1121,6 +1121,88 @@ fn a_sixteen_byte_counter_shared_through_cmpxchg16b_loses_no_update() {
     });
 }
 
+/// Four counters in one 8-byte word, each updated by a locked byte or word instruction: a byte at
+/// +0 (`lock inc`), a byte at +1 (`lock add`), a word at +2 (`lock xadd`) and a word at +4 (a
+/// `lock cmpxchg` loop).
+const NARROW_COUNTERS: u64 = STALE_DATA + 0x60;
+const NARROW_INCREMENTS_PER_CPU: u64 = 20000;
+const NARROW_BYTE_ADDEND: u64 = 3;
+// Every worker:
+//   mov r8d, 20000
+//   top: lock inc byte [COUNTERS]; lock add byte [COUNTERS + 1], 3
+//   mov ecx, 1; lock xadd word [COUNTERS + 2], cx
+//   mov ax, [COUNTERS + 4]
+//   retry: lea edx, [rax + 1]; lock cmpxchg word [COUNTERS + 4], dx; jnz retry
+//   dec r8d; jnz top
+//   lock inc dword [EXITED]; cli; hlt
+const NARROW_WORKER: [u8; 76] = [
+    0x41, 0xb8, 0x20, 0x4e, 0x00, 0x00, 0xf0, 0xfe, 0x04, 0x25, 0x60, 0x00, 0x40, 0x00, 0xf0, 0x80,
+    0x04, 0x25, 0x61, 0x00, 0x40, 0x00, 0x03, 0xb9, 0x01, 0x00, 0x00, 0x00, 0x66, 0xf0, 0x0f, 0xc1,
+    0x0c, 0x25, 0x62, 0x00, 0x40, 0x00, 0x66, 0x8b, 0x04, 0x25, 0x64, 0x00, 0x40, 0x00, 0x8d, 0x50,
+    0x01, 0x66, 0xf0, 0x0f, 0xb1, 0x14, 0x25, 0x64, 0x00, 0x40, 0x00, 0x75, 0xf1, 0x41, 0xff, 0xc8,
+    0x75, 0xc4, 0xf0, 0xff, 0x04, 0x25, 0x18, 0x00, 0x40, 0x00, 0xfa, 0xf4,
+];
+// and the bootstrap processor runs the same loop, then waits for them:
+//   wait: pause; cmp dword [EXITED], 2; jne wait; cli; hlt
+const NARROW_BSP: [u8; 80] = [
+    0x41, 0xb8, 0x20, 0x4e, 0x00, 0x00, 0xf0, 0xfe, 0x04, 0x25, 0x60, 0x00, 0x40, 0x00, 0xf0, 0x80,
+    0x04, 0x25, 0x61, 0x00, 0x40, 0x00, 0x03, 0xb9, 0x01, 0x00, 0x00, 0x00, 0x66, 0xf0, 0x0f, 0xc1,
+    0x0c, 0x25, 0x62, 0x00, 0x40, 0x00, 0x66, 0x8b, 0x04, 0x25, 0x64, 0x00, 0x40, 0x00, 0x8d, 0x50,
+    0x01, 0x66, 0xf0, 0x0f, 0xb1, 0x14, 0x25, 0x64, 0x00, 0x40, 0x00, 0x75, 0xf1, 0x41, 0xff, 0xc8,
+    0x75, 0xc4, 0xf3, 0x90, 0x83, 0x3c, 0x25, 0x18, 0x00, 0x40, 0x00, 0x02, 0x75, 0xf4, 0xfa, 0xf4,
+];
+
+/// Locked byte and word read-modify-writes from three threads at once lose no update, and none
+/// disturbs its neighbors in the same word: a narrow operation done as a wider plain
+/// read-modify-write, or a non-atomic one, shows up as a wrong count in some counter. On aarch64
+/// it covers both lowerings, the byte and halfword LSE atomics and the `ldaxrb`/`ldaxrh` loops.
+#[test]
+fn byte_and_word_counters_shared_through_locked_instructions_lose_no_update() {
+    both_engines(|jit| {
+        for exclusive_loops in [false, true] {
+            let run = run_threads_with(
+                &NARROW_BSP,
+                1 + STALE_WORKERS,
+                jit,
+                |cpu| {
+                    place(cpu, STALE_WORKER_CODE, &NARROW_WORKER);
+                    if let Some(jit) = &cpu.jit {
+                        jit.set_exclusive_loops(exclusive_loops);
+                    }
+                },
+                |cpus| {
+                    let (bsp, others) = cpus.split_first_mut().unwrap();
+                    for (index, worker) in others.iter_mut().enumerate() {
+                        let stack =
+                            STALE_WORKER_STACKS + (index as u64 + 1) * STALE_WORKER_STACK_BYTES;
+                        start_in_long_mode(worker, bsp, STALE_WORKER_CODE, stack);
+                    }
+                },
+            );
+            assert_thread_shutdown(&run);
+            let total = (1 + STALE_WORKERS as u64) * NARROW_INCREMENTS_PER_CPU;
+            let counters = run.read_u64(NARROW_COUNTERS);
+            assert_eq!(
+                (
+                    counters as u8,
+                    (counters >> 8) as u8,
+                    (counters >> 16) as u16,
+                    (counters >> 32) as u16,
+                    counters >> 48,
+                ),
+                (
+                    total as u8,
+                    (total * NARROW_BYTE_ADDEND) as u8,
+                    total as u16,
+                    total as u16,
+                    0,
+                ),
+                "jit {jit}, exclusive loops {exclusive_loops}"
+            );
+        }
+    });
+}
+
 /// Two virtual addresses of the same physical pages. They differ in the page number's low bits as
 /// well as high ones, so they do not evict each other from the soft TLB.
 const ALIAS_ONE: u64 = 0x0000_2000_0000_0000;

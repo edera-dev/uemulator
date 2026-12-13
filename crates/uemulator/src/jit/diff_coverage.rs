@@ -727,6 +727,68 @@ const MEMORY_RMW: &[(&str, &[u8])] = &[
     ),
 ];
 
+/// The byte and word forms of `MEMORY_RMW`: narrow flags, merged register results (ah..dh, and
+/// sil and r9w with a REX), and the 66 prefix ahead of or behind LOCK.
+const NARROW_MEMORY_RMW: &[(&str, &[u8])] = &[
+    ("lock add byte [rbx+88], cl", &[0xf0, 0x00, 0x4b, 0x58]),
+    ("lock or byte [rbx+89], ah", &[0xf0, 0x08, 0x63, 0x59]),
+    (
+        "lock and word [rbx+90], si",
+        &[0x66, 0xf0, 0x21, 0x73, 0x5a],
+    ),
+    (
+        "lock sub byte [rbx+92], sil",
+        &[0xf0, 0x40, 0x28, 0x73, 0x5c],
+    ),
+    (
+        "lock xor word [rbx+94], 0x8001",
+        &[0x66, 0xf0, 0x81, 0x73, 0x5e, 0x01, 0x80],
+    ),
+    (
+        "lock add byte [rbx+96], 0x80",
+        &[0xf0, 0x80, 0x43, 0x60, 0x80],
+    ),
+    (
+        "lock sub word [rbx+98], -3",
+        &[0x66, 0xf0, 0x83, 0x6b, 0x62, 0xfd],
+    ),
+    ("lock inc byte [rbx+100]", &[0xf0, 0xfe, 0x43, 0x64]),
+    ("lock dec word [rbx+102]", &[0x66, 0xf0, 0xff, 0x4b, 0x66]),
+    (
+        "lock xadd byte [rbx+104], dh",
+        &[0xf0, 0x0f, 0xc0, 0x73, 0x68],
+    ),
+    (
+        "lock xadd word [rbx+106], r9w",
+        &[0x66, 0xf0, 0x44, 0x0f, 0xc1, 0x4b, 0x6a],
+    ),
+    (
+        "lock cmpxchg byte [rbx+108], cl",
+        &[0xf0, 0x0f, 0xb0, 0x4b, 0x6c],
+    ),
+    (
+        "lock cmpxchg word [rbx+110], si",
+        &[0x66, 0xf0, 0x0f, 0xb1, 0x73, 0x6e],
+    ),
+    ("xchg byte [rbx+112], ch", &[0x86, 0x6b, 0x70]),
+    ("xchg word [rbx+114], r10w", &[0x66, 0x44, 0x87, 0x53, 0x72]),
+    ("cmpxchg byte [rbx+116], dl", &[0x0f, 0xb0, 0x53, 0x74]),
+    ("xadd word [rbx+118], cx", &[0x66, 0x0f, 0xc1, 0x4b, 0x76]),
+    (
+        "lock bts word [rbx+120], 15",
+        &[0x66, 0xf0, 0x0f, 0xba, 0x6b, 0x78, 0x0f],
+    ),
+    (
+        "lock btc word [rbx+122], 3",
+        &[0x66, 0xf0, 0x0f, 0xba, 0x7b, 0x7a, 0x03],
+    ),
+    // misaligned: the interpreter's path
+    (
+        "lock add word [rbx+125], cx",
+        &[0x66, 0xf0, 0x01, 0x4b, 0x7d],
+    ),
+];
+
 fn memory_rmw_cases() -> Vec<(&'static str, Vec<u8>)> {
     // mov rax, [rbx+56]; mov eax, [rbx+4] and mov rax, [rbx]: cmpxchg that succeed
     let mut cases: Vec<(&str, Vec<u8>)> = vec![
@@ -743,7 +805,20 @@ fn memory_rmw_cases() -> Vec<(&'static str, Vec<u8>)> {
             cat(&[&[0x48, 0x8b, 0x03], MEMORY_RMW[13].1, READ_FLAGS]),
         ),
     ];
-    for (name, code) in MEMORY_RMW {
+    // mov al, [rbx+108] and mov ax, [rbx+110]: narrow cmpxchg that succeed
+    cases.push((
+        "lock cmpxchg byte [rbx+108], cl, equal",
+        cat(&[&[0x8a, 0x43, 0x6c], NARROW_MEMORY_RMW[11].1, READ_FLAGS]),
+    ));
+    cases.push((
+        "lock cmpxchg word [rbx+110], si, equal",
+        cat(&[
+            &[0x66, 0x8b, 0x43, 0x6e],
+            NARROW_MEMORY_RMW[12].1,
+            READ_FLAGS,
+        ]),
+    ));
+    for (name, code) in MEMORY_RMW.iter().chain(NARROW_MEMORY_RMW) {
         cases.push((name, cat(&[CMP_RAX_RBX, code, READ_FLAGS])));
         cases.push((name, cat(&[code, code])));
     }
@@ -792,7 +867,7 @@ fn memory_read_modify_writes_match_the_interpreter_with_ordered_memory() {
         let hlt = crate::cpu::decode::decode(&[0xf4]).unwrap().histogram_key();
         let mut interpreted = jitted.cpu.helper_histogram.take().unwrap();
         interpreted.remove(&hlt);
-        let inline = !["+3]", "+5]", "+5000]"]
+        let inline = !["+3]", "+5]", "+5000]", "+125]"]
             .iter()
             .any(|far| name.contains(far));
         assert!(
@@ -809,7 +884,11 @@ fn memory_read_modify_writes_match_the_interpreter_with_ordered_memory() {
 #[test]
 #[cfg(feature = "jit")]
 fn memory_read_modify_writes_run_without_the_interpreter() {
-    let aligned: Vec<&[u8]> = MEMORY_RMW[..19].iter().map(|(_, code)| *code).collect();
+    let aligned: Vec<&[u8]> = MEMORY_RMW[..19]
+        .iter()
+        .chain(&NARROW_MEMORY_RMW[..NARROW_MEMORY_RMW.len() - 1])
+        .map(|(_, code)| *code)
+        .collect();
     assert_lowered(&aligned);
 }
 
