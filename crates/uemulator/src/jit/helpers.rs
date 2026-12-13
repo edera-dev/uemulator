@@ -390,6 +390,10 @@ pub(crate) fn rmw_operand_size(insn: &Insn) -> u8 {
     }
 }
 
+/// x86 masks the count of a byte or word rotation to 5 bits, as for a doubleword, and then
+/// rotates by it modulo the width: `rol ax, 16` changes no bit but still sets CF and OF.
+pub(crate) const NARROW_ROTATE_COUNT_MASK: u32 = 0x1f;
+
 /// `jrcxz rel8` (`jecxz` with a 67 prefix): branches when rcx (ecx) is zero, without reading or
 /// writing flags. The generators lower it as a jcc on the count register, so it is a
 /// conditional branch to the block decoder too: blocks run on past it.

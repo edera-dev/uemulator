@@ -3724,25 +3724,43 @@ impl<'a> Gen<'a> {
     ) -> bool {
         let is64 = size == 8;
         let bits = 8 * size as u32;
+        // A byte or word operand is copied into every byte or word of a W register: a 32-bit
+        // rotation of that by any count up to 31 (the masked narrow count) leaves the narrow
+        // rotation by count modulo the width in the low bits, which is all the store and the
+        // flag bits read. So the rotation itself is always 32 or 64 bits wide.
+        let rotation_bits = bits.max(u32::BITS);
         self.load_dst(insn, dst, 0, size, next_rip, insn_index, rip);
-        if size == 4 {
-            self.asm.uxtw(0, 0);
+        match size {
+            1 => {
+                self.asm.uxtb(0, 0);
+                self.asm.add_lsl(0, 0, 0, u8::BITS);
+                self.asm.add_lsl(0, 0, 0, u16::BITS);
+            }
+            2 => {
+                self.asm.uxth(0, 0);
+                self.asm.add_lsl(0, 0, 0, u16::BITS);
+            }
+            4 => self.asm.uxtw(0, 0),
+            _ => {}
         }
         let skip = self.asm.label();
         let (result, flags, scratch) = (SCRATCH_A, 1, SCRATCH_C);
         match count {
             // A left rotation is a right rotation by the complement.
             Some(count) => {
-                let amount = if left { bits - count } else { count };
+                let amount = if left { rotation_bits - count } else { count };
                 self.asm.ror_imm(result, 0, amount, is64);
             }
             None => {
                 self.load_gpr(flags, RCX_INDEX);
-                assert!(self.asm.and_imm(flags, flags, bits as u64 - 1, true));
+                assert!(
+                    self.asm
+                        .and_imm(flags, flags, rotation_bits as u64 - 1, true)
+                );
                 self.asm.mov(SAVED_EXTRA, flags);
                 self.asm.cbz(SAVED_EXTRA, skip, true);
                 if left {
-                    self.asm.mov_imm(scratch, bits as u64);
+                    self.asm.mov_imm(scratch, rotation_bits as u64);
                     self.asm.sub(scratch, scratch, flags, false);
                     self.asm.rorv(result, 0, scratch, is64);
                 } else {
@@ -4196,6 +4214,31 @@ impl<'a> Gen<'a> {
                     &insn,
                     insn.reg & 7 == 1,
                     Self::rm_dst(&insn, size),
+                    size,
+                    next_rip,
+                    insn_index,
+                    rip,
+                );
+            }
+            // rol/ror r/m8 and r/m16 by imm8 | 1 | cl (a zero immediate count, after the 5-bit
+            // mask x86 applies at every narrow width, goes to the interpreter)
+            0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3
+                if plain && insn.reg & 7 <= 1 && (insn.op & 1 == 0 || word_operand) =>
+            {
+                let size = if insn.op & 1 == 0 { 1 } else { 2 };
+                let count = match insn.op {
+                    0xc0 | 0xc1 => Some(insn.imm as u32 & NARROW_ROTATE_COUNT_MASK),
+                    0xd0 | 0xd1 => Some(1),
+                    _ => None,
+                };
+                if count == Some(0) {
+                    return false;
+                }
+                is_store = self.rotate(
+                    &insn,
+                    insn.reg & 7 == 0,
+                    Self::rm_dst(&insn, size),
+                    count,
                     size,
                     next_rip,
                     insn_index,

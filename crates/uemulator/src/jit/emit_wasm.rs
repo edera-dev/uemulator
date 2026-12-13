@@ -279,6 +279,10 @@ const SHIFT_OF_BIT: i64 = 1;
 /// Shift counts of 8-, 16- and 32-bit operands are masked to five bits, not to the width (SDM,
 /// SHL), so a narrow shift can move every bit out.
 const NARROW_SHIFT_COUNT_MASK: i64 = 0x1f;
+/// Multiplying a zero-extended 16-bit value by this copies it into both halves of an i32.
+const WORD_REPLICATE: i32 = 0x1_0001;
+/// A byte times this is that byte in all four bytes of an i32.
+const BYTE_REPLICATE: i32 = 0x0101_0101;
 const WIDE_SHIFT_COUNT_MASK: i64 = 0x3f;
 
 /// `Insn::op` of the VEX map-2 (0f38) BMI opcodes: bextr/shlx/sarx/shrx, bzhi/pdep/pext, andn,
@@ -5923,6 +5927,19 @@ impl<'a> Gen<'a> {
             self.c.op(if left { op::I64_ROTL } else { op::I64_ROTR });
         } else {
             self.c.op(op::I32_WRAP_I64);
+            // A byte or word copied into every byte or word of an i32 rotates as 32 bits, by any
+            // count (wasm takes it modulo 32, which is the 5-bit narrow mask), into the narrow
+            // rotation by count modulo the width in the low bits; the rest is dropped by the
+            // narrow store and unread by the flag bits.
+            match size {
+                1 => {
+                    self.c.i32_const(BYTE_REPLICATE).op(op::I32_MUL);
+                }
+                2 => {
+                    self.c.i32_const(WORD_REPLICATE).op(op::I32_MUL);
+                }
+                _ => {}
+            }
             match count {
                 Some(count) => {
                     self.c.i32_const(count as i32);
@@ -5955,10 +5972,11 @@ impl<'a> Gen<'a> {
                 .op(op::I64_OR)
                 .local_set(SCRATCH);
             if count.is_none() {
-                // The masked count, read before the store: `rol rcx, cl` overwrites it.
+                // The masked count, read before the store: `rol rcx, cl` overwrites it. Narrow
+                // counts are masked to 5 bits too.
                 self.read_reg(GUEST_RCX, false, 1);
                 self.c
-                    .i64_const(8 * size as i64 - 1)
+                    .i64_const(8 * size.max(4) as i64 - 1)
                     .op(op::I64_AND)
                     .local_set(CARRY);
             }
@@ -6387,6 +6405,34 @@ impl<'a> Gen<'a> {
                     next,
                     k,
                     rip,
+                );
+            }
+            // rol/ror r/m8 and r/m16 by imm8 | 1 | cl (a zero immediate count, after the 5-bit
+            // mask x86 applies at every narrow width, goes to the interpreter)
+            0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3
+                if plain
+                    && matches!(insn.reg & 7, SHIFT_ROL | SHIFT_ROR)
+                    && (insn.op & 1 == 0 || word) =>
+            {
+                let size = if insn.op & 1 == 0 { 1 } else { 2 };
+                let count = match insn.op {
+                    0xc0 | 0xc1 => Some(insn.imm as u32 & NARROW_ROTATE_COUNT_MASK),
+                    0xd0 | 0xd1 => Some(1),
+                    _ => None,
+                };
+                if count == Some(0) {
+                    return false;
+                }
+                store = self.rotate(
+                    &insn,
+                    insn.reg & 7 == SHIFT_ROL,
+                    Self::rm_dst(&insn, size),
+                    count,
+                    size,
+                    next,
+                    k,
+                    rip,
+                    !flags_dead_after(self.insns, index),
                 );
             }
             // rol/ror at 32 and 64 bits; CF and OF are merged into the flags by a helper unless
