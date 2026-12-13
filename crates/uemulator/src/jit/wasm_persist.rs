@@ -30,13 +30,13 @@ pub(crate) const KEY_BYTES: usize = 64;
 fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
     const MULTIPLIER: u64 = 0x517c_c1b7_2722_0a95;
     let mut hash = seed;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
         hash = (hash.rotate_left(5) ^ word).wrapping_mul(MULTIPLIER);
     }
     let mut tail = [0u8; 8];
-    tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+    tail[..remainder.len()].copy_from_slice(remainder);
     hash = (hash.rotate_left(5) ^ u64::from_le_bytes(tail) ^ bytes.len() as u64)
         .wrapping_mul(MULTIPLIER);
     hash ^= hash >> 33;
@@ -218,7 +218,9 @@ fn parse(image: &[u8]) -> Option<(u32, BTreeMap<u64, u32>)> {
         return None;
     }
     let entries = payload
-        .chunks_exact(ENTRY_BYTES)
+        .as_chunks::<ENTRY_BYTES>()
+        .0
+        .iter()
         .map(|entry| {
             (
                 u64::from_le_bytes(entry[..8].try_into().unwrap()),
