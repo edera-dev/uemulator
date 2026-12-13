@@ -55,9 +55,10 @@ jobs:
         - name: no default features
           id: no-default-features
           args: -p uemulator --no-default-features
-        # The x86-64 JIT lowers vector code with AVX-512, AVX2 or SSE2 by what the host has
-        # (`emit_x64::HostVectorFeatures`); the workspace run takes the widest, these cap it so
-        # the same runner checks the narrower lowerings against the interpreter too.
+        # The x86-64 JIT lowers vector code with AVX-512, AVX2 or SSE2, and AES and CLMUL
+        # inline, by what the host has (`emit_x64::HostVectorFeatures`); the workspace run takes
+        # everything, these cap it so the same runner checks the narrower lowerings and the
+        # interpreter fallback for AES and CLMUL against the interpreter too.
         - name: jit capped at avx2
           id: jit-avx2
           args: -p uemulator --lib -E 'test(/^jit::/)'
@@ -66,6 +67,10 @@ jobs:
           id: jit-sse
           args: -p uemulator --lib -E 'test(/^jit::/)'
           host_vector: sse
+        - name: jit without aes
+          id: jit-noaes
+          args: -p uemulator --lib -E 'test(/^jit::/)'
+          host_vector: noaes
     steps:
     - name: harden runner
       uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
