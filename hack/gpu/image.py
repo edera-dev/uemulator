@@ -19,7 +19,7 @@ Then, under Node (fences, the decoded clears and the scanout on stderr):
 or on the page with ?gpu=1, the same three files and the Screen view: red, green, blue, red.
 `eglclear.hold=N` on the command line holds each colour N seconds (3 by default);
 `gpu.run=PROGRAM` runs PROGRAM instead (`kmscube`: page flips with a fence each frame;
-`glmark2-es2-drm`; `weston-drm`, a compositor with a terminal), commas standing for spaces.
+`glmark2-es2-drm,--visual-config,a=0` (virtio-gpu's plane takes no alpha); `weston-drm`, a compositor with a terminal), commas standing for spaces.
 
 Needs mksquashfs 4.6 or later (it reads the tree as a tar on stdin, so nothing is unpacked onto
 this machine's file system but the headers eglclear compiles against) and x86_64-linux-musl-gcc
