@@ -692,6 +692,69 @@ fn rep_stosq_backward() {
     ]);
 }
 
+/// `rep movs` and `rep stos` at every element size, the F2 form, counts from none to past the
+/// per-slice budget, and destinations and sources at page ends (elements that straddle), in
+/// separate pages, and overlapping either way. Each runs twice, so the second runs with the
+/// TLB warm: the inline loop (`inline_rep_string`) with its hand-off to the interpreter for
+/// what does not fit in the pages.
+#[test]
+fn rep_movs_and_stos_match_over_sizes_counts_and_placements() {
+    const FORMS: &[(&str, &[u8])] = &[
+        ("rep movsb", &[0xf3, 0xa4]),
+        ("rep movsw", &[0x66, 0xf3, 0xa5]),
+        ("rep movsd", &[0xf3, 0xa5]),
+        ("rep movsq", &[0xf3, 0x48, 0xa5]),
+        ("repne movsb", &[0xf2, 0xa4]),
+        ("rep stosb", &[0xf3, 0xaa]),
+        ("rep stosw", &[0x66, 0xf3, 0xab]),
+        ("rep stosd", &[0xf3, 0xab]),
+        ("rep stosq", &[0xf3, 0x48, 0xab]),
+    ];
+    // 64 quadwords fill `INLINE_REP_MAX_BYTES` exactly, 65 go past it.
+    const COUNTS: [u32; 8] = [0, 1, 3, 17, 64, 65, 600, 5000];
+    // (destination, source) offsets from rbx; the copies 0, 7 and 8 bytes apart sit on either
+    // side of the inline loops' 8-byte steps.
+    const PLACEMENTS: [(i32, i32); 10] = [
+        (0x1000, 0),
+        (0x1000, 0x1000),
+        (0x1007, 0x1000),
+        (0x1008, 0x1000),
+        (0x1001, 0x2003),
+        (0x1ff8, 0x10),
+        (0x1ffd, 0x20),
+        (0x1001, 0x1000),
+        (0x1000, 0x1001),
+        (0x3000, 0x2ff9),
+    ];
+    for (name, form) in FORMS {
+        for count in COUNTS {
+            for (destination, source) in PLACEMENTS {
+                let setup = [
+                    &[0x48, 0x8d, 0xbb][..],
+                    &destination.to_le_bytes(),
+                    &[0x48, 0x8d, 0xb3],
+                    &source.to_le_bytes(),
+                    &[0xb9],
+                    &count.to_le_bytes(),
+                    // mov rax, 0x1122334455667788
+                    &[0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
+                ]
+                .concat();
+                let code = [&setup[..], form, &setup, form, &[0xf4]].concat();
+                let result = std::panic::catch_unwind(|| {
+                    check_hot_with(&code, seed_registers_and_memory);
+                });
+                if let Err(panic) = result {
+                    eprintln!(
+                        "{name}, count {count}, destination {destination:#x}, source {source:#x}"
+                    );
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn overlapping_forward_copy_replicates_bytes() {
     // mov rsi, rbx; lea rdi, [rbx + 1]; mov ecx, 32; rep movsb; hlt

@@ -7,9 +7,9 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
-use crate::cpu::Cpu;
 use crate::cpu::decode::{CodeMode, Insn};
 use crate::cpu::exception::{Exception, VECTOR_PAGE_FAULT};
+use crate::cpu::{Cpu, SEG_FS, SEG_GS};
 
 /// Helper return value / low byte of the block exit code: nothing special happened.
 pub(crate) const STATUS_OK: u64 = 0;
@@ -431,6 +431,44 @@ fn needs_full_barrier(insn: &Insn) -> bool {
     insn.lock
         || (matches!(insn.op, 0x86 | 0x87) && insn.md != 3)
         || (insn.op == 0x1ae && insn.md == 3 && insn.reg & 7 == 6)
+}
+
+/// `rep movs` and `rep stos` (F3 or F2: both repeat them) the generators run inline: 64-bit code
+/// with 64-bit addressing and a source with no segment base. The generated code runs the whole
+/// instruction when it fits in the current source and destination pages, forward only (DF = 0)
+/// and through TLB hits, and otherwise hands all of it to `helper_exec` (the interpreter's
+/// `string_op`). Its condition on the source excludes FS and GS: the other bases are zero in
+/// 64-bit mode.
+pub(crate) fn inline_rep_string(insn: &Insn) -> bool {
+    let copies = matches!(insn.op, 0xa4 | 0xa5);
+    (copies || matches!(insn.op, 0xaa | 0xab))
+        && insn.rep != 0
+        && insn.mode == CodeMode::Long64
+        && !insn.addr32
+        && !insn.addr16
+        && !insn.lock
+        && !(copies && (insn.seg == SEG_FS as u8 || insn.seg == SEG_GS as u8))
+}
+
+/// The most bytes an inline `rep movs`/`rep stos` writes (`inline_rep_string`); a longer one goes
+/// to `Cpu::rep_bulk`. Its host memmove or memset costs about 20 ns plus 0.011 ns a byte on an
+/// M-series core against the aarch64 loop's 0.04 ns a byte, so they cross near 600 bytes
+/// (`jit::bench` `rep-movs-4k`; `docs/plans/20-jit-perf.md` round 10). On x86-64 the host's own
+/// `rep movsb` would do at any size on real hardware, but under Rosetta it runs a byte at a time
+/// (4 KiB in 1.1 us against `rep_bulk`'s 0.12), so the cap applies there too. A multiple of 8,
+/// so the loops' 8-byte steps stay whole elements.
+pub(crate) const INLINE_REP_MAX_BYTES: u64 = 512;
+
+/// What a `size`-byte value is multiplied by to repeat it across 8 bytes (`rep stos` in 8-byte
+/// steps): the value must be zero-extended first.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+pub(crate) fn replicate_multiplier(size: u8) -> u64 {
+    u64::MAX / ((1u128 << (size as u32 * 8)) - 1) as u64
+}
+
+/// The element size of a string instruction: a byte for the even opcodes, else the operand size.
+pub(crate) fn string_element_size(insn: &Insn) -> u8 {
+    if insn.op & 1 == 0 { 1 } else { insn.opsize }
 }
 
 pub(crate) fn is_memory_string(insn: &Insn) -> bool {

@@ -82,6 +82,10 @@ const GPR_OFFSET: u32 = offset_of!(Cpu, gpr) as u32;
 const GPR_SIZE: u32 = size_of::<u64>() as u32;
 const RIP_OFFSET: u32 = offset_of!(Cpu, rip) as u32;
 const ICOUNT_OFFSET: u32 = offset_of!(Cpu, icount) as u32;
+/// `Cpu::pmu.unretired`: the iterations of a repeated string instruction count in `icount`
+/// without retiring an instruction each.
+const PMU_UNRETIRED_OFFSET: u32 =
+    (offset_of!(Cpu, pmu) + offset_of!(crate::cpu::pmu::Pmu, unretired)) as u32;
 const BLOCK_EXIT_REQUESTED_OFFSET: u32 = offset_of!(Cpu, block_exit_requested) as u32;
 const NEXT_EVENT_OFFSET: u32 = offset_of!(Cpu, next_event) as u32;
 const PREPAID_ICOUNT_OFFSET: u32 = offset_of!(Cpu, prepaid_icount) as u32;
@@ -237,6 +241,8 @@ const RDX: u8 = 2;
 const RSP: u8 = 4;
 const RBP: u8 = 5;
 const RBX: u8 = 3;
+const RSI: u8 = 6;
+const RDI: u8 = 7;
 /// Without a REX prefix, byte-register numbers 4..=7 mean ah/ch/dh/bh (bits 15:8 of registers
 /// 0..=3); with one they mean spl/bpl/sil/dil.
 const FIRST_HIGH_BYTE_REG: u8 = 4;
@@ -2660,6 +2666,121 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `rep movs` and `rep stos` (`helpers::inline_rep_string`) whose rcx elements all lie in
+    /// the current destination page (and source page): through TLB hits, element by element so
+    /// that an overlapping copy repeats what it just wrote, as x86's does. A write-tag hit means
+    /// a RAM page with no translated code that the dirty log has seen (`Cpu::translate`), so the
+    /// stores need no more checks. rcx = 0 does nothing; DF set, a TLB miss, or more elements
+    /// than the page holds go whole to `helper_exec` (`Cpu::rep_bulk`). All or nothing keeps
+    /// the interpreter's `REP_BYTES_PER_SLICE` slices where they would be without the JIT, which
+    /// `--verify` compares block by block. Each element is one iteration in `icount` and
+    /// `pmu.unretired`, as `Cpu::string_op` counts them. With threads the loop is plain
+    /// loads and stores after a `dmb ish`, like a vector store: x86 orders the string's stores
+    /// after earlier ones but not among themselves.
+    fn rep_string(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
+        let size = string_element_size(insn);
+        let shift = size.trailing_zeros();
+        let copies = matches!(insn.op, 0xa4 | 0xa5);
+        const WIDE_STEP: u32 = 8;
+        let (count, destination, source, bytes, offset, element) =
+            (0, 1, SAVED_RESULT, SAVED_OPERAND, VALUE, SAVED_EXTRA);
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
+        let (done, wide, tail, end) = (
+            self.asm.label(),
+            self.asm.label(),
+            self.asm.label(),
+            self.asm.label(),
+        );
+        self.load_gpr(count, RCX_INDEX);
+        self.asm.cbz(count, done, true);
+        self.asm.ldr(SCRATCH_A, CPU, EFLAGS_OFFSET);
+        self.and_constant(SCRATCH_A, SCRATCH_A, DF);
+        self.asm.cbnz(SCRATCH_A, slow, true);
+        // The room left in each page, in bytes, then in whole elements: rcx must fit.
+        self.load_gpr(ADDRESS, RDI);
+        self.tlb_probe(1, TLB_TAG_WRITE_OFFSET, slow);
+        self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
+        self.asm.add(destination, ADDRESS, SCRATCH_B, true);
+        self.and_constant(SCRATCH_C, ADDRESS, PAGE_MASK);
+        self.asm.mov_imm(bytes, PAGE_MASK + 1);
+        self.asm.sub(bytes, bytes, SCRATCH_C, true);
+        if copies {
+            self.load_gpr(ADDRESS, RSI);
+            self.tlb_probe(1, TLB_TAG_READ_OFFSET, slow);
+            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
+            self.asm.add(source, ADDRESS, SCRATCH_B, true);
+            self.and_constant(SCRATCH_C, ADDRESS, PAGE_MASK);
+            self.asm.mov_imm(SCRATCH_A, PAGE_MASK + 1);
+            self.asm.sub(SCRATCH_C, SCRATCH_A, SCRATCH_C, true);
+            self.asm.cmp(bytes, SCRATCH_C, true);
+            self.asm.csel(bytes, bytes, SCRATCH_C, CC);
+        }
+        self.asm.mov_imm(SCRATCH_C, INLINE_REP_MAX_BYTES);
+        self.asm.cmp(bytes, SCRATCH_C, true);
+        self.asm.csel(bytes, bytes, SCRATCH_C, CC);
+        self.asm.lsr_imm(bytes, bytes, shift);
+        self.asm.cmp(count, bytes, true);
+        self.asm.b_cond(HI, slow);
+        for counter in [ICOUNT_OFFSET, PMU_UNRETIRED_OFFSET] {
+            self.asm.ldr(SCRATCH_A, CPU, counter);
+            self.asm.add(SCRATCH_A, SCRATCH_A, count, true);
+            self.asm.str(SCRATCH_A, CPU, counter);
+        }
+        self.asm.lsl_imm(bytes, count, shift);
+        self.store_gpr(RCX_INDEX, XZR);
+        if self.ordered_memory {
+            self.asm.dmb_ish();
+        }
+        // 8 bytes a step while 8 are left, then an element a step. A copy whose destination
+        // starts less than 8 bytes above its source would read bytes the same step writes, so it
+        // goes an element at a time; one below its source, or 8 or more above, cannot.
+        self.asm.mov_imm(offset, 0);
+        if copies {
+            self.asm.sub(SCRATCH_A, destination, source, true);
+            self.asm.cmp_imm(SCRATCH_A, WIDE_STEP, true);
+            self.asm.b_cond(CC, tail);
+        } else {
+            self.load_gpr(element, RAX);
+            if size < 8 {
+                self.zero_extend(element, size);
+                self.asm.mov_imm(SCRATCH_C, replicate_multiplier(size));
+                self.asm.mul(element, element, SCRATCH_C, true);
+            }
+        }
+        self.asm.bind(wide);
+        self.asm.add_imm(SCRATCH_A, offset, WIDE_STEP, true);
+        self.asm.cmp(SCRATCH_A, bytes, true);
+        self.asm.b_cond(HI, tail);
+        let wide_value = if copies { SCRATCH_B } else { element };
+        if copies {
+            self.asm.ldr_r(wide_value, source, offset, 8, false);
+        }
+        self.asm.str_r(wide_value, destination, offset, 8);
+        self.asm.mov(offset, SCRATCH_A);
+        self.asm.b(wide);
+        self.asm.bind(tail);
+        self.asm.cmp(offset, bytes, true);
+        self.asm.b_cond(CS, end);
+        if copies {
+            self.asm.ldr_r(element, source, offset, size, false);
+        }
+        self.asm.str_r(element, destination, offset, size);
+        self.asm.add_imm(offset, offset, size as u32, true);
+        self.asm.b(tail);
+        self.asm.bind(end);
+        self.load_gpr(SCRATCH_A, RDI);
+        self.asm.add(SCRATCH_A, SCRATCH_A, bytes, true);
+        self.store_gpr(RDI, SCRATCH_A);
+        if copies {
+            self.load_gpr(SCRATCH_A, RSI);
+            self.asm.add(SCRATCH_A, SCRATCH_A, bytes, true);
+            self.store_gpr(RSI, SCRATCH_A);
+        }
+        self.asm.bind(done);
+        self.asm.bind(resume);
+        self.live = None;
+    }
+
     /// What a locked x86 instruction is on top of its atomic access: a full barrier, so no later
     /// load is satisfied before its store is visible. `ldaxr`/`stlxr` are only an acquire and a
     /// release, and the vector and partial loads that follow are plain `ldr` plus `dmb ishld`
@@ -4123,6 +4244,11 @@ impl<'a> Gen<'a> {
                     insn_index,
                     rip,
                 );
+            }
+            // rep movs and rep stos, forward and within a page
+            0xa4 | 0xa5 | 0xaa | 0xab if inline_rep_string(&insn) => {
+                self.rep_string(&insn, insn_index, rip);
+                is_store = true;
             }
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg),
             // xchg with memory (always locked), and cmpxchg/xadd with memory without one, at

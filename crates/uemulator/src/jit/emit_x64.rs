@@ -58,6 +58,10 @@ const GPR: i32 = offset_of!(Cpu, gpr) as i32;
 const GPR_SIZE: i32 = size_of::<u64>() as i32;
 const RIP: i32 = offset_of!(Cpu, rip) as i32;
 const ICOUNT: i32 = offset_of!(Cpu, icount) as i32;
+/// `Cpu::pmu.unretired`: the iterations of a repeated string instruction count in `icount`
+/// without retiring an instruction each.
+const PMU_UNRETIRED: i32 =
+    (offset_of!(Cpu, pmu) + offset_of!(crate::cpu::pmu::Pmu, unretired)) as i32;
 const BLOCK_EXIT_REQUESTED: i32 = offset_of!(Cpu, block_exit_requested) as i32;
 const NEXT_EVENT: i32 = offset_of!(Cpu, next_event) as i32;
 /// A link slot: `jmp rel32` to the very next instruction, until `Jit` points it at a successor
@@ -576,6 +580,8 @@ const GUEST_RDX: u8 = 2;
 const GUEST_RBX: u8 = 3;
 const GUEST_RSP: u8 = 4;
 const GUEST_RBP: u8 = 5;
+const GUEST_RSI: u8 = 6;
+const GUEST_RDI: u8 = 7;
 /// `Insn::rex` bit B, which extends the register number encoded in the opcode.
 const GUEST_REX_B: u8 = 1;
 const REX_B_REG_SHIFT: u8 = 3;
@@ -2517,6 +2523,94 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `rep movs` and `rep stos` (`helpers::inline_rep_string`) whose rcx elements all lie in
+    /// the current destination page (and source page): through TLB hits, by the host's own
+    /// `rep movs`/`rep stos`, which copies an overlap the way the guest's does. A write-tag hit
+    /// means a RAM page with no translated code that the dirty log has seen (`Cpu::translate`).
+    /// rcx = 0 does nothing; DF set, a TLB miss, or more elements than the page holds or
+    /// `INLINE_REP_MAX_BYTES` allows go whole to `helper_exec`, so the interpreter's slices stay
+    /// where they would be (`Gen::rep_string` on aarch64 says why).
+    /// Each element is one iteration in `icount` and `pmu.unretired`, as `Cpu::string_op` counts.
+    /// The host string instruction uses rsi, rdi, rcx and rax, all scratch here
+    /// (`SCRATCH_A`, `SCRATCH_B`, `OPERAND`, `ACC`), and generated code runs with DF clear.
+    fn rep_string(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
+        let size = string_element_size(insn);
+        let shift = size.trailing_zeros() as u8;
+        let copies = matches!(insn.op, 0xa4 | 0xa5);
+        let (destination, room, source, elements) =
+            (SAVED_ADDR, SCRATCH_D, SAVED_RESULT, SAVED_VALUE);
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
+        let done = self.a.label();
+        self.read_reg(OPERAND, GUEST_RCX, false, 8);
+        self.a.test_rr(OPERAND, OPERAND, true);
+        self.a.jcc(E, done);
+        self.a.ld(SCRATCH_C, mem(CPU, EFLAGS));
+        self.a.test_ri(SCRATCH_C, DF as i32, true);
+        self.a.jcc(NE, slow);
+        // The room left in each page, in bytes, then in whole elements: rcx must fit.
+        self.read_reg(ADDR, GUEST_RDI, false, 8);
+        self.tlb_probe(1, TLB_TAG_WRITE, slow);
+        self.a.ld(destination, mem(SCRATCH_A, TLB_ADDEND));
+        self.a.lea(destination, mem_idx(ADDR, destination, 0, 0));
+        self.page_room(room);
+        if copies {
+            self.read_reg(ADDR, GUEST_RSI, false, 8);
+            self.tlb_probe(1, TLB_TAG_READ, slow);
+            self.a.ld(source, mem(SCRATCH_A, TLB_ADDEND));
+            self.a.lea(source, mem_idx(ADDR, source, 0, 0));
+            self.page_room(elements);
+            self.a.alu_rr(CMP, elements, room, true);
+            self.a.cmov_rr(B, room, elements, true);
+        }
+        self.a.mov_imm(SCRATCH_C, INLINE_REP_MAX_BYTES);
+        self.a.alu_rr(CMP, SCRATCH_C, room, true);
+        self.a.cmov_rr(B, room, SCRATCH_C, true);
+        if shift > 0 {
+            self.a.shift_ri(SHR, room, shift, true);
+        }
+        self.a.alu_rr(CMP, room, OPERAND, true);
+        self.a.jcc(B, slow);
+        for counter in [ICOUNT, PMU_UNRETIRED] {
+            self.a.ld(SCRATCH_C, mem(CPU, counter));
+            self.a.alu_rr(ADD, SCRATCH_C, OPERAND, true);
+            self.a.st(mem(CPU, counter), SCRATCH_C, 8);
+        }
+        self.a.mov_rr(elements, OPERAND, true);
+        self.a.mov_rr(SCRATCH_B, destination, true);
+        if copies {
+            self.a.mov_rr(SCRATCH_A, source, true);
+        } else {
+            self.read_reg(ACC, GUEST_RAX, false, 8);
+        }
+        self.a.rep_string(if copies { 0xa4 } else { 0xaa }, size);
+        if shift > 0 {
+            self.a.shift_ri(SHL, elements, shift, true);
+        }
+        let advance = |generator: &mut Self, reg: u8| {
+            generator.read_reg(SCRATCH_C, reg, false, 8);
+            generator.a.alu_rr(ADD, SCRATCH_C, elements, true);
+            generator.write_reg(reg, false, 8, SCRATCH_C);
+        };
+        advance(self, GUEST_RDI);
+        if copies {
+            advance(self, GUEST_RSI);
+        }
+        // The host's rep left rcx at zero.
+        self.write_reg(GUEST_RCX, false, 8, OPERAND);
+        self.a.bind(done);
+        self.a.bind(resume);
+        self.live = false;
+    }
+
+    /// The bytes from `ADDR` to the end of its page, into `dst`.
+    fn page_room(&mut self, dst: u8) {
+        const PAGE_BYTES: u64 = 1 << PAGE_SHIFT;
+        self.a.mov_rr(SCRATCH_C, ADDR, true);
+        self.a.alu_ri(AND, SCRATCH_C, !PAGE_MASK, true);
+        self.a.mov_imm(dst, PAGE_BYTES);
+        self.a.alu_rr(SUB, dst, SCRATCH_C, true);
+    }
+
     /// A read-modify-write of the 4- or 8-byte memory operand of `insn`, atomic: the host's own
     /// locked instruction on the host address the TLB gives (`lock xadd`, `lock cmpxchg`,
     /// `xchg`), or for the rest a `lock cmpxchg` loop that recomputes the new value until no
@@ -3648,6 +3742,11 @@ impl<'a> Gen<'a> {
         let word = plain && insn.p66 && osz == 2;
         let mut store = false;
         match insn.op {
+            // rep movs and rep stos, forward and within a page
+            0xa4 | 0xa5 | 0xaa | 0xab if inline_rep_string(&insn) => {
+                self.rep_string(&insn, insn_index, rip);
+                store = true;
+            }
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg,
             // bts/btr/btc imm8), xchg with memory (always locked), and cmpxchg/xadd with memory
             // without one, at every operand size

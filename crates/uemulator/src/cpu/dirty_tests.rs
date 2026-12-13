@@ -126,6 +126,51 @@ fn rep_stos_marks_every_page_it_fills() {
     }
 }
 
+/// The JIT's inline `rep movs`/`rep stos` store through the TLB's write tag only, which arming
+/// revokes: run warm, armed, they must still mark the pages they write, and a run after that
+/// is inline again. Gated like `Insn::histogram_key`, which tells what reached the interpreter.
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
+#[test]
+fn inline_rep_movs_and_stos_mark_their_pages() {
+    /// mov ecx, 64; rep movsb; mov ecx, 64; rep stosb; hlt: within one page each, which the JIT
+    /// runs inline (`Gen::rep_string`) once the TLB holds the pages' tags.
+    const COPY_AND_FILL_IN_PAGE: [u8; 15] = [
+        0xb9, 0x40, 0x00, 0x00, 0x00, 0xf3, 0xa4, 0xb9, 0x40, 0x00, 0x00, 0x00, 0xf3, 0xaa, 0xf4,
+    ];
+    let mut h = Harness::new(&COPY_AND_FILL_IN_PAGE);
+    if !h.enable_jit() {
+        return;
+    }
+    let start = |h: &mut Harness| {
+        h.cpu.gpr[RSI] = SECOND;
+        h.cpu.gpr[RDI] = FIRST;
+    };
+    start(&mut h);
+    h.run_to_halt();
+    arm(&mut h.cpu);
+    start(&mut h);
+    rerun(&mut h);
+    assert!(dirty(&h.cpu, FIRST), "the copy's and the fill's page");
+    assert!(!dirty(&h.cpu, SECOND), "the copy's source");
+    h.cpu.helper_histogram = Some(Default::default());
+    start(&mut h);
+    rerun(&mut h);
+    let mut interpreted = h.cpu.helper_histogram.take().unwrap();
+    interpreted.remove(
+        &decode::decode(&[crate::testkit::HLT])
+            .unwrap()
+            .histogram_key(),
+    );
+    assert!(interpreted.is_empty(), "{} interpreted", interpreted.len());
+}
+
 /// Backward (DF = 1) `rep stosb` and `rep movsb` over two pages, which `Cpu::rep_bulk` writes a
 /// page at a time downward from `rdi`: both pages and only them are marked.
 #[test]
