@@ -6,7 +6,7 @@ docs/plans/25-gpu-3d.md, into OUT (target/gpu):
 - initramfs.gz: Alpine's minirootfs, the virtio-gpu, virtio-blk and squashfs modules, and an
   /init that mounts the disk, runs eglclear in the background and starts a shell in the disk;
 - rootfs.squashfs, the disk: the minirootfs with Mesa's virgl driver, EGL, GBM and GLES,
-  kmscube, and eglclear (hack/gpu/eglclear.c). It is a disk and not part of the initramfs
+  kmscube, eglclear (hack/gpu/eglclear.c) and orient (hack/gpu/orient.c). It is a disk and not part of the initramfs
   because Mesa needs LLVM, a quarter of a gigabyte the guest then reads only as it touches it.
 
     hack/gpu/image.py [OUT] [--cache DIR]
@@ -19,7 +19,9 @@ Then, under Node (fences, the decoded clears and the scanout on stderr):
 or on the page with ?gpu=1, the same three files and the Screen view: red, green, blue, red.
 `eglclear.hold=N` on the command line holds each colour N seconds (3 by default);
 `gpu.run=PROGRAM` runs PROGRAM instead (`kmscube`: page flips with a fence each frame;
-`glmark2-es2-drm,--visual-config,a=0` (virtio-gpu's plane takes no alpha); `weston-drm`, a compositor with a terminal), commas standing for spaces.
+`glmark2-es2-drm,--visual-config,a=0` (virtio-gpu's plane takes no alpha); `weston-drm`, a compositor with a terminal;
+`orient`: a frame whose way up shows at a glance, red over blue, checked from the guest with
+glReadPixels, then "ORIENT done"), commas standing for spaces.
 
 Needs mksquashfs 4.6 or later (it reads the tree as a tar on stdin, so nothing is unpacked onto
 this machine's file system but the headers eglclear compiles against) and x86_64-linux-musl-gcc
@@ -52,8 +54,10 @@ MIRROR = f"https://dl-cdn.alpinelinux.org/alpine/{PACKAGE_BRANCH}"
 PACKAGES = ["mesa-dri-gallium", "mesa-egl", "mesa-gbm", "mesa-gles", "kmscube", "glmark2",
             "weston", "weston-backend-drm", "weston-shell-desktop", "weston-clients",
             "weston-terminal", "seatd", "xkeyboard-config", "font-dejavu"]
-# Only their headers and link names, for compiling eglclear.
+# Only their headers and link names, for compiling the programs below.
 DEVELOPMENT_PACKAGES = ["mesa-dev", "libdrm-dev"]
+# hack/gpu/NAME.c, built against the guest's libraries and installed as /usr/bin/NAME.
+PROGRAMS = ["eglclear", "orient"]
 # What /init loads; their dependencies come from the kernel's modules.dep.
 MODULES = ["kernel/drivers/gpu/drm/virtio/virtio-gpu.ko", "kernel/drivers/block/virtio_blk.ko",
            "kernel/fs/squashfs/squashfs.ko"]
@@ -209,8 +213,8 @@ def safe_name(name):
     return name
 
 
-def compile_eglclear(development, runtime, cache):
-    """eglclear, linked against the guest's own libraries. The headers and libraries are
+def compile_programs(development, runtime, cache):
+    """PROGRAMS, linked against the guest's own libraries, by name. The headers and libraries are
     unpacked under the cache, every path checked to stay inside it."""
     sysroot = os.path.realpath(os.path.join(cache, "sysroot"))
     for data in development + runtime:
@@ -231,21 +235,24 @@ def compile_eglclear(development, runtime, cache):
             elif member.isfile():
                 with open(path, "wb") as out:
                     out.write(content)
-    out = os.path.join(cache, "eglclear")
-    source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eglclear.c")
     compiler = os.environ.get("CC", "x86_64-linux-musl-gcc")
-    subprocess.run([compiler, "-O2", "-Wall", "-DEGL_NO_X11", "-DMESA_EGL_NO_X11_HEADERS",
-                    "-I", f"{sysroot}/usr/include", "-I", f"{sysroot}/usr/include/libdrm",
-                    "-L", f"{sysroot}/usr/lib", f"-Wl,-rpath-link,{sysroot}/usr/lib",
-                    f"-Wl,-rpath-link,{sysroot}/lib", "-o", out, source,
-                    "-lEGL", "-lGLESv2", "-lgbm", "-ldrm"], check=True)
-    with open(out, "rb") as f:
-        return f.read()
+    programs = {}
+    for name in PROGRAMS:
+        out = os.path.join(cache, name)
+        source = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{name}.c")
+        subprocess.run([compiler, "-O2", "-Wall", "-DEGL_NO_X11", "-DMESA_EGL_NO_X11_HEADERS",
+                        "-I", f"{sysroot}/usr/include", "-I", f"{sysroot}/usr/include/libdrm",
+                        "-L", f"{sysroot}/usr/lib", f"-Wl,-rpath-link,{sysroot}/usr/lib",
+                        f"-Wl,-rpath-link,{sysroot}/lib", "-o", out, source,
+                        "-lEGL", "-lGLESv2", "-lgbm", "-ldrm"], check=True)
+        with open(out, "rb") as f:
+            programs[name] = f.read()
+    return programs
 
 
-def rootfs(rootfs_tar_gz, packages, eglclear, out_path):
+def rootfs(rootfs_tar_gz, packages, programs, out_path):
     """The squashfs: the minirootfs, then every package over it (a later file replaces an
-    earlier one, as apk would), then eglclear."""
+    earlier one, as apk would), then our programs."""
     entries = {}
     with tarfile.open(fileobj=io.BytesIO(rootfs_tar_gz), mode="r:gz") as tar:
         for member in tar:
@@ -261,9 +268,10 @@ def rootfs(rootfs_tar_gz, packages, eglclear, out_path):
                     sys.exit(f"gpu: {name} is a hard link to {member.linkname}, which is not a file")
                 member, content = target[0], target[1]
             entries[name] = (member, content)
-    eglclear_info = tarfile.TarInfo("usr/bin/eglclear")
-    eglclear_info.mode = 0o755
-    entries["usr/bin/eglclear"] = (eglclear_info, eglclear)
+    for name, program in programs.items():
+        info = tarfile.TarInfo(f"usr/bin/{name}")
+        info.mode = 0o755
+        entries[f"usr/bin/{name}"] = (info, program)
     weston_info = tarfile.TarInfo("usr/bin/weston-drm")
     weston_info.mode = 0o755
     entries["usr/bin/weston-drm"] = (weston_info, WESTON_DRM.encode())
@@ -309,13 +317,13 @@ def main():
     print(f"gpu: {len(runtime_names)} packages: {' '.join(runtime_names)}", file=sys.stderr)
     runtime = [apk(name, packages, args.cache) for name in runtime_names]
     development = [apk(name, packages, args.cache) for name in DEVELOPMENT_PACKAGES]
-    eglclear = compile_eglclear(development, runtime, args.cache)
+    programs = compile_programs(development, runtime, args.cache)
 
     with open(os.path.join(args.out, "vmlinuz-virt"), "wb") as out:
         out.write(kernel)
     with open(os.path.join(args.out, "initramfs.gz"), "wb") as out:
         out.write(initramfs)
-    rootfs(minirootfs, runtime, eglclear, os.path.join(args.out, "rootfs.squashfs"))
+    rootfs(minirootfs, runtime, programs, os.path.join(args.out, "rootfs.squashfs"))
     for name in ("vmlinuz-virt", "initramfs.gz", "rootfs.squashfs"):
         size = os.path.getsize(os.path.join(args.out, name))
         print(f"gpu: {args.out}/{name}, {size / 1e6:.1f} MB", file=sys.stderr)
