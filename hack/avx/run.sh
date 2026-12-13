@@ -58,4 +58,11 @@ cat "$initramfs" extra.cpio.gz >initramfs-avx
 # shellcheck disable=SC2086 # $verify is a flag or nothing
 timeout "$seconds" "$root/target/release/uemulator" advanced boot --firmware none --kernel "$kernel" \
     --initramfs initramfs-avx --console serial -m 512 --cmdline "console=ttyS0 rdinit=/init2 quiet" \
-    $verify </dev/null 2>&1 | tee console.log | grep -a -E "AVXTEST|avx|verify|panic"
+    $verify </dev/null 2>&1 | tee console.log | grep -a -E "AVXTEST|avx|verify|panic" || true
+# The pipeline's status is grep's, so judge the run by its log: a divergence, a guest failure, a
+# panic or a timeout (fewer than two finished binaries) all fail the script.
+done_ok=$(grep -a -c -E "AVXTEST done.* failures=0([^0-9]|$)" console.log || true)
+if grep -a -q -E "verify: divergence|panic" console.log || [ "$done_ok" -ne 2 ]; then
+    echo "FAIL: expected two 'AVXTEST done ... failures=0' lines and no divergence; see $work/console.log" >&2
+    exit 1
+fi
