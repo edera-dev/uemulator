@@ -67,11 +67,18 @@ const MAX_TEXTURE_SAMPLERS: usize = 764;
 const MAX_UNIFORM_BLOCK_SIZE: usize = 1372;
 
 // `struct virgl_caps_bool_set1` bits, in declaration order.
+const BSET_INDEPENDENT_BLEND_ENABLE: u32 = 1 << 0;
+const BSET_INDEPENDENT_BLEND_FUNC: u32 = 1 << 1;
+/// Emulated without waiting: see `renderer/draw.rs`.
+const BSET_CONDITIONAL_RENDER: u32 = 1 << 4;
 const BSET_PRIMITIVE_RESTART: u32 = 1 << 6;
 const BSET_BLEND_EQUATION_SEPARATE: u32 = 1 << 7;
 const BSET_INSTANCE_ID: u32 = 1 << 8;
 const BSET_INSTANCE_DIVISOR: u32 = 1 << 9;
 const BSET_SEAMLESS_CUBE_MAP: u32 = 1 << 10;
+/// Boolean on GLES: counters answer 0 or 1, as virglrenderer's GLES path does.
+const BSET_OCCLUSION_QUERY: u32 = 1 << 11;
+const BSET_TIMER_QUERY: u32 = 1 << 12;
 const BSET_UNIFORM_BUFFERS: u32 = 1 << 18;
 
 const CAP_HOST_IS_GLES: u32 = 1 << 19;
@@ -80,56 +87,12 @@ const CAP_HOST_IS_GLES: u32 = 1 << 19;
 /// which to lower).
 const PRIMITIVES_POINTS_TO_TRIANGLE_FANS: u32 = (1 << 7) - 1;
 
-// virgl_formats numbers (virgl_hw.h).
-const B8G8R8A8_UNORM: u32 = 1;
-const B8G8R8X8_UNORM: u32 = 2;
-const B5G6R5_UNORM: u32 = 7;
-const Z16_UNORM: u32 = 16;
-const Z32_FLOAT: u32 = 18;
-const Z24_UNORM_S8_UINT: u32 = 19;
-const Z24X8_UNORM: u32 = 21;
-const R32_FLOAT: u32 = 28;
-const R32G32_FLOAT: u32 = 29;
-const R32G32B32_FLOAT: u32 = 30;
-const R32G32B32A32_FLOAT: u32 = 31;
-const R8_UNORM: u32 = 64;
-const R8G8_UNORM: u32 = 65;
-const R8G8B8A8_UNORM: u32 = 67;
-const R16_FLOAT: u32 = 91;
-const R16G16_FLOAT: u32 = 92;
-const R16G16B16A16_FLOAT: u32 = 94;
-const R8G8B8A8_SRGB: u32 = 104;
-const R8G8B8X8_UNORM: u32 = 134;
+use crate::formats::{
+    B8G8R8A8_UNORM, B8G8R8X8_UNORM, FORMAT_COUNT, R8G8B8A8_UNORM, R8G8B8X8_UNORM,
+};
+use crate::gl::Gl;
+use crate::renderer::{FormatUse, format_use};
 
-/// Sampled and rendered to. Only the formats WebGL2 has a colour-renderable internal format for
-/// (the BGR orders are swizzled by the renderer, as virglrenderer does on GLES).
-const COLOR_FORMATS: &[u32] = &[
-    B8G8R8A8_UNORM,
-    B8G8R8X8_UNORM,
-    B5G6R5_UNORM,
-    R8_UNORM,
-    R8G8_UNORM,
-    R8G8B8A8_UNORM,
-    R8G8B8X8_UNORM,
-    R8G8B8A8_SRGB,
-];
-const DEPTH_FORMATS: &[u32] = &[Z16_UNORM, Z32_FLOAT, Z24_UNORM_S8_UINT, Z24X8_UNORM];
-/// Sampled but not rendered to without `EXT_color_buffer_float`.
-const FLOAT_FORMATS: &[u32] = &[
-    R16_FLOAT,
-    R16G16_FLOAT,
-    R16G16B16A16_FLOAT,
-    R32_FLOAT,
-    R32G32_FLOAT,
-    R32G32B32A32_FLOAT,
-];
-const VERTEX_FORMATS: &[u32] = &[
-    R32_FLOAT,
-    R32G32_FLOAT,
-    R32G32B32_FLOAT,
-    R32G32B32A32_FLOAT,
-    R8G8B8A8_UNORM,
-];
 /// What the scanout (a page canvas, a viewer frame) can show.
 const SCANOUT: &[u32] = &[
     B8G8R8A8_UNORM,
@@ -137,6 +100,35 @@ const SCANOUT: &[u32] = &[
     R8G8B8A8_UNORM,
     R8G8B8X8_UNORM,
 ];
+
+/// Optional GLES and WebGL2 extensions that change what the renderer can do, and so what the
+/// capset may claim. The renderer probes them at start (`Renderer::features`); build the capset
+/// from the same answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostFeatures {
+    /// `EXT_color_buffer_float`: float and R11G11B10 render targets. Mesa needs them for GLES
+    /// 3.0 (`EXT_packed_float`'s R11G11B10 must render) and desktop GL 3.0.
+    pub color_buffer_float: bool,
+    /// `OES_draw_buffers_indexed`: per-target blend state and masks (`EXT_draw_buffers2`, which
+    /// desktop GL 3.0 needs).
+    pub draw_buffers_indexed: bool,
+    /// `EXT_disjoint_timer_query_webgl2` (or `EXT_disjoint_timer_query` on GLES).
+    pub timer_query: bool,
+    /// `OES_texture_float_linear`: 32-bit float textures may be filtered.
+    pub float_linear: bool,
+}
+
+impl HostFeatures {
+    pub fn probe(gl: &mut impl Gl) -> HostFeatures {
+        HostFeatures {
+            color_buffer_float: gl.has_extension("EXT_color_buffer_float"),
+            draw_buffers_indexed: gl.has_extension("OES_draw_buffers_indexed"),
+            timer_query: gl.has_extension("EXT_disjoint_timer_query_webgl2")
+                || gl.has_extension("EXT_disjoint_timer_query"),
+            float_linear: gl.has_extension("OES_texture_float_linear"),
+        }
+    }
+}
 
 /// What the host's GL reports, for the capsets. On the web, the WebGL2 context's `getParameter`
 /// answers; `Default` is the minimum GLES 3.0 guarantees.
@@ -191,10 +183,15 @@ impl Default for HostLimits {
     }
 }
 
-/// Capset 1 (`VIRGL`): `struct virgl_caps_v1`.
+/// Capset 1 (`VIRGL`): `struct virgl_caps_v1`, for a host without any optional extension.
 pub fn capset_v1(limits: &HostLimits) -> Vec<u8> {
+    capset_v1_with(limits, &HostFeatures::default())
+}
+
+/// Capset 1 for a host with `features`.
+pub fn capset_v1_with(limits: &HostLimits, features: &HostFeatures) -> Vec<u8> {
     let mut caps = Caps(alloc::vec![0; VIRGL_BYTES]);
-    caps.fill_v1(limits, VIRGL_VERSION);
+    caps.fill_v1(limits, features, VIRGL_VERSION);
     caps.0
 }
 
@@ -203,8 +200,15 @@ pub fn capset_v1(limits: &HostLimits) -> Vec<u8> {
 /// `host_feature_check_version` 5 on, which this capset does not claim, so the guest sees plain
 /// "virgl" for now.
 pub fn capset_v2(limits: &HostLimits, renderer: &str) -> Vec<u8> {
+    capset_v2_with(limits, renderer, &HostFeatures::default())
+}
+
+/// Capset 2 for a host with `features`. With `color_buffer_float` the guest's Mesa reaches
+/// GLES 3.0; with `draw_buffers_indexed` as well, desktop GL 3.0 (Mesa's `compute_version`).
+/// Without them it stops at GLES 2.0 and GL 2.1.
+pub fn capset_v2_with(limits: &HostLimits, renderer: &str, features: &HostFeatures) -> Vec<u8> {
     let mut caps = Caps(alloc::vec![0; VIRGL2_BYTES]);
-    caps.fill_v1(limits, VIRGL2_VERSION);
+    caps.fill_v1(limits, features, VIRGL2_VERSION);
     // Mesa's defaults where nothing better is known; a zeroed capset would make them all 0.
     let point_and_line = [1.0f32, 255.0, 1.0, 190.0, 1.0, 10.0, 0.0, 10.0, 15.0];
     for (index, value) in point_and_line.iter().enumerate() {
@@ -226,7 +230,7 @@ pub fn capset_v2(limits: &HostLimits, renderer: &str) -> Vec<u8> {
     caps.word(MAX_TEXTURE_2D_SIZE, limits.max_texture_size);
     caps.word(MAX_TEXTURE_3D_SIZE, limits.max_3d_texture_size);
     caps.word(MAX_TEXTURE_CUBE_SIZE, limits.max_cube_map_size);
-    caps.formats(READBACK_FORMATS, COLOR_FORMATS);
+    caps.formats_where(READBACK_FORMATS, |usage| usage.readback);
     caps.formats(SCANOUT_FORMATS, SCANOUT);
     let name = renderer.as_bytes();
     let kept = name.len().min(RENDERER_NAME_BYTES - 1);
@@ -239,29 +243,41 @@ pub fn capset_v2(limits: &HostLimits, renderer: &str) -> Vec<u8> {
 struct Caps(Vec<u8>);
 
 impl Caps {
-    fn fill_v1(&mut self, limits: &HostLimits, version: u32) {
+    fn fill_v1(&mut self, limits: &HostLimits, features: &HostFeatures, version: u32) {
         self.word(MAX_VERSION, version);
-        self.formats(SAMPLER_FORMATS, COLOR_FORMATS);
-        self.formats(SAMPLER_FORMATS, FLOAT_FORMATS);
-        self.formats(SAMPLER_FORMATS, DEPTH_FORMATS);
-        self.formats(RENDER_FORMATS, COLOR_FORMATS);
-        self.formats(DEPTH_STENCIL_FORMATS, DEPTH_FORMATS);
-        self.formats(VERTEX_BUFFER_FORMATS, VERTEX_FORMATS);
-        self.word(
-            BOOL_SET1,
-            BSET_PRIMITIVE_RESTART
-                | BSET_BLEND_EQUATION_SEPARATE
-                | BSET_INSTANCE_ID
-                | BSET_INSTANCE_DIVISOR
-                | BSET_SEAMLESS_CUBE_MAP
-                | BSET_UNIFORM_BUFFERS,
-        );
+        // The formats are the renderer's own table: what it can hold, render, attach as depth
+        // and fetch as vertices. RGTC is decompressed on upload, so sampling it is honest.
+        let float = features.color_buffer_float;
+        self.formats_where(SAMPLER_FORMATS, |usage| usage.sample);
+        self.formats_where(RENDER_FORMATS, |usage| usage.render(float));
+        self.formats_where(DEPTH_STENCIL_FORMATS, |usage| usage.depth_stencil);
+        self.formats_where(VERTEX_BUFFER_FORMATS, |usage| usage.vertex);
+        let mut bool_set = BSET_PRIMITIVE_RESTART
+            | BSET_BLEND_EQUATION_SEPARATE
+            | BSET_INSTANCE_ID
+            | BSET_INSTANCE_DIVISOR
+            | BSET_SEAMLESS_CUBE_MAP
+            | BSET_UNIFORM_BUFFERS
+            | BSET_OCCLUSION_QUERY
+            | BSET_CONDITIONAL_RENDER;
+        if features.draw_buffers_indexed {
+            bool_set |= BSET_INDEPENDENT_BLEND_ENABLE | BSET_INDEPENDENT_BLEND_FUNC;
+        }
+        if features.timer_query {
+            bool_set |= BSET_TIMER_QUERY;
+        }
+        self.word(BOOL_SET1, bool_set);
         self.word(GLSL_LEVEL_AT, GLSL_LEVEL);
         self.word(MAX_TEXTURE_ARRAY_LAYERS, limits.max_array_layers);
-        // Transform feedback: GLES 3.0 guarantees four separate buffers.
+        // Transform feedback: claimed but not implemented (stream output is dropped, with a
+        // log line). Mesa offers GLES 3.0 and GL 3.0 only with it, and few programs use it.
         self.word(MAX_STREAMOUT_BUFFERS, 4);
         self.word(MAX_RENDER_TARGETS, limits.max_draw_buffers);
-        self.word(MAX_SAMPLES, limits.max_samples);
+        // One sample: Mesa then fakes multisampling (`PIPE_CAP_FAKE_SW_MSAA`), which is what
+        // the renderer does with every multisampled resource; more would need
+        // `texture_multisample` for GL 3.0 and real MSAA (M6). `limits.max_samples` waits for it.
+        let _ = limits.max_samples;
+        self.word(MAX_SAMPLES, 1);
         self.word(PRIMITIVE_MASK, PRIMITIVES_POINTS_TO_TRIANGLE_FANS);
         self.word(MAX_UNIFORM_BLOCKS, limits.max_uniform_blocks);
         self.word(MAX_VIEWPORTS, 1);
@@ -275,6 +291,14 @@ impl Caps {
 
     fn float(&mut self, at: usize, value: f32) {
         self.word(at, value.to_bits());
+    }
+
+    fn formats_where(&mut self, mask: usize, wanted: impl Fn(&FormatUse) -> bool) {
+        for format in 0..FORMAT_COUNT.min(FORMAT_MASK_BYTES as u32 * 8) {
+            if wanted(&format_use(format)) {
+                self.formats(mask, &[format]);
+            }
+        }
     }
 
     fn formats(&mut self, mask: usize, formats: &[u32]) {

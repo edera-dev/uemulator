@@ -17,7 +17,7 @@ use core::fmt::Write;
 
 use super::info::{
     ALPHA_REFERENCE_UNIFORM, Attribute, AttributeKind, FLIP_Y_UNIFORM, FRAMEBUFFER_HEIGHT_UNIFORM,
-    Sampler, ShaderInfo, UniformBlock,
+    POINT_SIZE_UNIFORM, Sampler, ShaderInfo, UniformBlock,
 };
 use super::key::{CompareFunction, MAX_COLOR_BUFFERS, MAX_SAMPLER_VIEWS, ShaderKey, Varying};
 use super::names::{
@@ -372,6 +372,7 @@ impl<'a> Translator<'a> {
                 uses_flip_y: false,
                 uses_framebuffer_height: false,
                 uses_alpha_reference: false,
+                uses_point_size: false,
                 reads_frag_coord: false,
                 reads_front_facing: false,
                 reads_point_coord: false,
@@ -557,6 +558,10 @@ impl<'a> Translator<'a> {
             Stage::Vertex => {
                 for (register, output) in outputs {
                     self.vertex_output(&mut lines, register, output)?;
+                }
+                if self.key.fixed_point_size && !self.info.writes_point_size {
+                    lines.push(format!("gl_PointSize = {POINT_SIZE_UNIFORM};"));
+                    self.info.uses_point_size = true;
                 }
             }
             Stage::Fragment => {
@@ -1198,6 +1203,9 @@ impl<'a> Translator<'a> {
         }
         if self.info.uses_alpha_reference {
             let _ = writeln!(text, "uniform float {ALPHA_REFERENCE_UNIFORM};");
+        }
+        if self.info.uses_point_size {
+            let _ = writeln!(text, "uniform float {POINT_SIZE_UNIFORM};");
         }
         for (&buffer, &vectors) in &self.constant_buffers {
             if buffer == 0 {
