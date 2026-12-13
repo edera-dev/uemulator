@@ -1,6 +1,6 @@
 # Guest 3D through virtio-gpu
 
-**Status:** partially implemented. M1, the device side (`dev/vgpu/virgl.rs`, `gpu.rs`), and M0, the web spike, are in ("What M1 built" and "What M0 built" below): on the page with `?gpu`, Mesa's virgl driver in an Alpine guest clears the screen through EGL and KMS, and the colours reach the render worker's canvas. Only clears are drawn. M2 and everything after it are still proposals.
+**Status:** implemented through M5, M6 still a proposal. Mesa's virgl driver in an Alpine guest gets GLES 3.0 and desktop GL 3.0, rendered by `crates/uemulator-virgl` on WebGL2 in the page's render worker (`?gpu`) and on the host's OpenGL in the CLI (`--gpu`): kmscube, every glmark2-es2 scene and weston draw on both ("What M4 on the page and M5 built" has the numbers, "Open" what is left).
 
 The aim is to give a Linux guest hardware-accelerated OpenGL (and perhaps Vulkan) through virtio-gpu, primarily on the web build, with the CLI as a second host. The web page can reach the host GPU only through WebGL2 (OpenGL ES 3.0) and WebGPU, so whatever the guest sends has to land on one of those.
 
@@ -238,10 +238,22 @@ Measured with `hack/gpu/image.py`'s guest (Alpine edge, Mesa 26.3.2) on an Apple
 |---|---|---|
 | guest's version | GL 3.0, GLES 3.0 | GL 3.0, GLES 3.0 |
 | kmscube (frames the guest submits) | about 5,400 a second | about 270 a second |
-| glmark2-es2-drm score (`--visual-config a=0`) | 8028 | 578 |
-| weston | desktop and panel | desktop and panel |
+| glmark2-es2-drm score (`--visual-config a=0`) | 8,000 to 8,500 | 578 |
+| weston (`gpu.run=weston-drm`) | desktop, panel and weston-terminal | desktop, panel and weston-terminal |
 
 The frame rates count what the guest submits, not frames on screen: virtio-gpu has no vblank, and the guest does not wait on the GPU. The page is slower by its WebGL validation and one JS call per GL call, and by the emulator sharing the page with the render worker.
+
+## Open
+
+What M4 and M5 left, in rough order of what guests will hit:
+
+- Transform feedback (streamout) is claimed in the capset, because Mesa will not report GLES 3.0 without it, but not drawn: a guest that uses it gets nothing written. MSAA resources are single-sampled (`max_samples` 1).
+- Rows: the renderer keeps the guest's row 0 in texture row 0 for every resource, and `present()` always reports `y_0_top`, meaning row 0 is the top of the picture (Mesa's GBM scanouts carry no `Y_0_TOP` flag yet are stored top row first; virglrenderer instead stores flagged resources upside down, which is why QEMU flips unflagged ones). A flipped viewport flips in the shader (`virgl_flip_y`), and GL's front face is always the opposite of Gallium's `front_ccw`, as in `vrend_update_frontface_state`. `hack/gpu/orient.c` (`gpu.run=orient`) checks all of it from inside a guest with `glReadPixels`; the renderer's tests pin it.
+- glmark2's buffer scenes run 400 to 600 a second against thousands for the rest: the guest's own CPU work (its vertex maths in the JIT), not the GPU path. Mesa makes about 42 fenced `TRANSFER_TO_HOST_3D` per frame there; advertising `VIRGL_CAP_COPY_TRANSFER` would batch them into the stream, but the device would then have to read guest memory for transfers inside a stream.
+- Mesa shows the host's name only from `host_feature_check_version` 5, so `GL_RENDERER` stays "virgl".
+- The CLI's Linux (EGL) and Windows (WGL) contexts have only been compiled. The page was checked in Chromium only (ANGLE on Metal); context loss, Firefox and Safari not tried.
+- A GPU machine cannot be suspended or checkpointed: GL textures are not in a snapshot.
+- M6 below, and Venus for the CLI.
 
 ## Milestones
 
