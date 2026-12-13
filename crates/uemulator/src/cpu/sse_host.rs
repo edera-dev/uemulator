@@ -106,7 +106,7 @@ macro_rules! sum_error {
 }
 
 #[inline]
-fn add_single(a: u64, b: u64) -> Option<(u64, bool)> {
+fn add_single<const EXACT: bool>(a: u64, b: u64) -> Option<(u64, bool)> {
     let (x, y) = (single(a), single(b));
     let sum = x + y;
     let bits = single_bits(sum);
@@ -118,11 +118,11 @@ fn add_single(a: u64, b: u64) -> Option<(u64, bool)> {
     if !safe_result(SINGLE, bits) {
         return None;
     }
-    Some((bits, sum_error!(x, y, sum) != 0.0))
+    Some((bits, EXACT && sum_error!(x, y, sum) != 0.0))
 }
 
 #[inline]
-fn add_double(a: u64, b: u64) -> Option<(u64, bool)> {
+fn add_double<const EXACT: bool>(a: u64, b: u64) -> Option<(u64, bool)> {
     let (x, y) = (double(a), double(b));
     let sum = x + y;
     let bits = sum.to_bits();
@@ -132,24 +132,24 @@ fn add_double(a: u64, b: u64) -> Option<(u64, bool)> {
     if !safe_result(DOUBLE, bits) {
         return None;
     }
-    Some((bits, sum_error!(x, y, sum) != 0.0))
+    Some((bits, EXACT && sum_error!(x, y, sum) != 0.0))
 }
 
 /// Negating the subtrahend does not round, so subtraction is addition.
 #[inline]
-fn subtract_single(a: u64, b: u64) -> Option<(u64, bool)> {
-    add_single(a, b ^ SINGLE.sign_bit())
+fn subtract_single<const EXACT: bool>(a: u64, b: u64) -> Option<(u64, bool)> {
+    add_single::<EXACT>(a, b ^ SINGLE.sign_bit())
 }
 
 #[inline]
-fn subtract_double(a: u64, b: u64) -> Option<(u64, bool)> {
-    add_double(a, b ^ DOUBLE.sign_bit())
+fn subtract_double<const EXACT: bool>(a: u64, b: u64) -> Option<(u64, bool)> {
+    add_double::<EXACT>(a, b ^ DOUBLE.sign_bit())
 }
 
 /// The product of two singles has at most 48 significant bits and fits a double exactly, so the
 /// narrowing is the only rounding and comparing it back tells whether it was exact.
 #[inline]
-fn multiply_single(a: u64, b: u64) -> Option<(u64, bool)> {
+fn multiply_single<const EXACT: bool>(a: u64, b: u64) -> Option<(u64, bool)> {
     let product = single(a) as f64 * single(b) as f64;
     let rounded = product as f32;
     let bits = single_bits(rounded);
@@ -159,19 +159,22 @@ fn multiply_single(a: u64, b: u64) -> Option<(u64, bool)> {
     if !safe_result(SINGLE, bits) {
         return None;
     }
-    Some((bits, rounded as f64 != product))
+    Some((bits, EXACT && rounded as f64 != product))
 }
 
 /// The exact product's significand is the product of the odd significands times a power of two,
 /// so it fits a double exactly when that integer product has at most 53 bits.
 #[inline]
-fn multiply_double(a: u64, b: u64) -> Option<(u64, bool)> {
+fn multiply_double<const EXACT: bool>(a: u64, b: u64) -> Option<(u64, bool)> {
     let bits = (double(a) * double(b)).to_bits();
     if is_zero(DOUBLE, a) || is_zero(DOUBLE, b) {
         return Some((bits, false));
     }
     if !safe_result(DOUBLE, bits) {
         return None;
+    }
+    if !EXACT {
+        return Some((bits, false));
     }
     let product = odd_significand(DOUBLE, a) as u128 * odd_significand(DOUBLE, b) as u128;
     Some((
@@ -183,7 +186,7 @@ fn multiply_double(a: u64, b: u64) -> Option<(u64, bool)> {
 /// Exact when quotient times divisor gives the dividend back; for singles that product is exact
 /// in a double.
 #[inline]
-fn divide_single(a: u64, b: u64) -> Option<(u64, bool)> {
+fn divide_single<const EXACT: bool>(a: u64, b: u64) -> Option<(u64, bool)> {
     if is_zero(SINGLE, b) {
         return None;
     }
@@ -196,13 +199,13 @@ fn divide_single(a: u64, b: u64) -> Option<(u64, bool)> {
         return None;
     }
     let back = quotient as f64 * single(b) as f64;
-    Some((bits, back != single(a) as f64))
+    Some((bits, EXACT && back != single(a) as f64))
 }
 
 /// Exact when odd(quotient) * odd(divisor) == odd(dividend). The converse needs the powers of two
 /// to agree too, which they must: the rounded quotient is within half an ulp of the real one.
 #[inline]
-fn divide_double(a: u64, b: u64) -> Option<(u64, bool)> {
+fn divide_double<const EXACT: bool>(a: u64, b: u64) -> Option<(u64, bool)> {
     if is_zero(DOUBLE, b) {
         return None;
     }
@@ -213,6 +216,9 @@ fn divide_double(a: u64, b: u64) -> Option<(u64, bool)> {
     if !safe_result(DOUBLE, bits) {
         return None;
     }
+    if !EXACT {
+        return Some((bits, false));
+    }
     let back = odd_significand(DOUBLE, bits) as u128 * odd_significand(DOUBLE, b) as u128;
     Some((bits, back != odd_significand(DOUBLE, a) as u128))
 }
@@ -220,7 +226,7 @@ fn divide_double(a: u64, b: u64) -> Option<(u64, bool)> {
 /// sqrt(+-0) is the zero itself, as in the soft engine; a negative nonzero operand is invalid and
 /// left to it.
 #[inline]
-fn square_root_single(b: u64) -> Option<(u64, bool)> {
+fn square_root_single<const EXACT: bool>(b: u64) -> Option<(u64, bool)> {
     if is_zero(SINGLE, b) {
         return Some((b, false));
     }
@@ -233,11 +239,11 @@ fn square_root_single(b: u64) -> Option<(u64, bool)> {
         return None;
     }
     let wide = root as f64;
-    Some((bits, wide * wide != single(b) as f64))
+    Some((bits, EXACT && wide * wide != single(b) as f64))
 }
 
 #[inline]
-fn square_root_double(b: u64) -> Option<(u64, bool)> {
+fn square_root_double<const EXACT: bool>(b: u64) -> Option<(u64, bool)> {
     if is_zero(DOUBLE, b) {
         return Some((b, false));
     }
@@ -248,23 +254,31 @@ fn square_root_double(b: u64) -> Option<(u64, bool)> {
     if !safe_result(DOUBLE, bits) {
         return None;
     }
+    if !EXACT {
+        return Some((bits, false));
+    }
     let root = odd_significand(DOUBLE, bits) as u128;
     Some((bits, root * root != odd_significand(DOUBLE, b) as u128))
 }
 
-fn binary(format: Format, operation: Arithmetic, a: u64, b: u64) -> Option<(u64, bool)> {
+fn binary<const EXACT: bool>(
+    format: Format,
+    operation: Arithmetic,
+    a: u64,
+    b: u64,
+) -> Option<(u64, bool)> {
     let is_single = format.fraction_bits == SINGLE.fraction_bits;
     match (operation, is_single) {
-        (Arithmetic::Add, true) => add_single(a, b),
-        (Arithmetic::Add, false) => add_double(a, b),
-        (Arithmetic::Subtract, true) => subtract_single(a, b),
-        (Arithmetic::Subtract, false) => subtract_double(a, b),
-        (Arithmetic::Multiply, true) => multiply_single(a, b),
-        (Arithmetic::Multiply, false) => multiply_double(a, b),
-        (Arithmetic::Divide, true) => divide_single(a, b),
-        (Arithmetic::Divide, false) => divide_double(a, b),
-        (Arithmetic::SquareRoot, true) => square_root_single(b),
-        (Arithmetic::SquareRoot, false) => square_root_double(b),
+        (Arithmetic::Add, true) => add_single::<EXACT>(a, b),
+        (Arithmetic::Add, false) => add_double::<EXACT>(a, b),
+        (Arithmetic::Subtract, true) => subtract_single::<EXACT>(a, b),
+        (Arithmetic::Subtract, false) => subtract_double::<EXACT>(a, b),
+        (Arithmetic::Multiply, true) => multiply_single::<EXACT>(a, b),
+        (Arithmetic::Multiply, false) => multiply_double::<EXACT>(a, b),
+        (Arithmetic::Divide, true) => divide_single::<EXACT>(a, b),
+        (Arithmetic::Divide, false) => divide_double::<EXACT>(a, b),
+        (Arithmetic::SquareRoot, true) => square_root_single::<EXACT>(b),
+        (Arithmetic::SquareRoot, false) => square_root_double::<EXACT>(b),
     }
 }
 
@@ -282,7 +296,11 @@ pub(super) fn arithmetic(
     {
         return None;
     }
-    let (bits, inexact) = binary(format, operation, dest, source)?;
+    let (bits, inexact) = if env.precision_sticky {
+        binary::<false>(format, operation, dest, source)?
+    } else {
+        binary::<true>(format, operation, dest, source)?
+    };
     Some(flag_inexact(env, bits, inexact))
 }
 
@@ -331,17 +349,10 @@ pub(super) fn packed_binary(
         source,
     };
     let is_single = format.fraction_bits == SINGLE.fraction_bits;
-    match (operation, is_single) {
-        (Arithmetic::Add, true) => lanes.run(env, SINGLE, add_single),
-        (Arithmetic::Add, false) => lanes.run(env, DOUBLE, add_double),
-        (Arithmetic::Subtract, true) => lanes.run(env, SINGLE, subtract_single),
-        (Arithmetic::Subtract, false) => lanes.run(env, DOUBLE, subtract_double),
-        (Arithmetic::Multiply, true) => lanes.run(env, SINGLE, multiply_single),
-        (Arithmetic::Multiply, false) => lanes.run(env, DOUBLE, multiply_double),
-        (Arithmetic::Divide, true) => lanes.run(env, SINGLE, divide_single),
-        (Arithmetic::Divide, false) => lanes.run(env, DOUBLE, divide_double),
-        (Arithmetic::SquareRoot, true) => lanes.run(env, SINGLE, |_, b| square_root_single(b)),
-        (Arithmetic::SquareRoot, false) => lanes.run(env, DOUBLE, |_, b| square_root_double(b)),
+    if env.precision_sticky {
+        lanes.dispatch::<false>(env, operation, is_single)
+    } else {
+        lanes.dispatch::<true>(env, operation, is_single)
     }
 }
 
@@ -352,6 +363,33 @@ struct Lanes {
 }
 
 impl Lanes {
+    /// One loop per lane function, so the lane function and the format fold into it; `EXACT`
+    /// false (`FpEnv::precision_sticky`) leaves the exactness work out of every one.
+    #[inline(always)]
+    fn dispatch<const EXACT: bool>(
+        &self,
+        env: &mut FpEnv,
+        operation: Arithmetic,
+        is_single: bool,
+    ) -> u128 {
+        match (operation, is_single) {
+            (Arithmetic::Add, true) => self.run(env, SINGLE, add_single::<EXACT>),
+            (Arithmetic::Add, false) => self.run(env, DOUBLE, add_double::<EXACT>),
+            (Arithmetic::Subtract, true) => self.run(env, SINGLE, subtract_single::<EXACT>),
+            (Arithmetic::Subtract, false) => self.run(env, DOUBLE, subtract_double::<EXACT>),
+            (Arithmetic::Multiply, true) => self.run(env, SINGLE, multiply_single::<EXACT>),
+            (Arithmetic::Multiply, false) => self.run(env, DOUBLE, multiply_double::<EXACT>),
+            (Arithmetic::Divide, true) => self.run(env, SINGLE, divide_single::<EXACT>),
+            (Arithmetic::Divide, false) => self.run(env, DOUBLE, divide_double::<EXACT>),
+            (Arithmetic::SquareRoot, true) => {
+                self.run(env, SINGLE, |_, b| square_root_single::<EXACT>(b))
+            }
+            (Arithmetic::SquareRoot, false) => {
+                self.run(env, DOUBLE, |_, b| square_root_double::<EXACT>(b))
+            }
+        }
+    }
+
     #[inline(always)]
     fn run(
         &self,
@@ -526,10 +564,14 @@ pub(super) fn fused(env: &mut FpEnv, format: Format, x: u64, y: u64, z: u64) -> 
     {
         return None;
     }
+    // The single path needs its error term for the result itself (rounding to odd); the double
+    // one only for the flag.
     let (bits, inexact) = if format.fraction_bits == SINGLE.fraction_bits {
         fused_single(x, y, z)?
+    } else if env.precision_sticky {
+        fused_double::<false>(x, y, z)?
     } else {
-        fused_double(x, y, z)?
+        fused_double::<true>(x, y, z)?
     };
     Some(flag_inexact(env, bits, inexact))
 }
@@ -622,7 +664,7 @@ fn host_fused_double(_: f64, _: f64, _: f64) -> Option<f64> {
 /// Inexact detection is Boldo and Muller's ErrFma ("Exact and Approximated Error of the FMA",
 /// IEEE TC 2011) up to its gamma: x*y + z - result is exactly gamma + alpha2 when nothing
 /// underflows, which the exponent band guarantees.
-fn fused_double(x: u64, y: u64, z: u64) -> Option<(u64, bool)> {
+fn fused_double<const EXACT: bool>(x: u64, y: u64, z: u64) -> Option<(u64, bool)> {
     let (a, b, c) = (double(x), double(y), double(z));
     let product_is_zero = is_zero(DOUBLE, x) || is_zero(DOUBLE, y);
     if !product_is_zero && !in_fused_band(unbiased_exponent(x) + unbiased_exponent(y)) {
@@ -646,6 +688,9 @@ fn fused_double(x: u64, y: u64, z: u64) -> Option<(u64, bool)> {
     }
     if !safe_result(DOUBLE, bits) || !in_fused_band(unbiased_exponent(bits)) {
         return None;
+    }
+    if !EXACT {
+        return Some((bits, false));
     }
     let product_high = a * b;
     let product_low = host_fused_double(a, b, -product_high)?;
