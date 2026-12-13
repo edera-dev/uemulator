@@ -17,6 +17,7 @@ use uemulator::{
 
 use crate::config::{Accel, CONFIG_FILE, Config, Firmware, Jit};
 use crate::console;
+use crate::jit_cache::JitCacheFile;
 use crate::unix_time::FirmwareTime;
 
 /// The vCPU calls the poll hook every few thousand instructions; the firmware is only asked
@@ -80,6 +81,22 @@ fn read_file(fs: &mut FileSystem, path: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("cannot read {path}: {e}"))
 }
 
+impl crate::jit_cache::Volume for FileSystem {
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        read_file(self, path)
+    }
+
+    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        let path = uefi::fs::PathBuf::from(
+            uefi::CString16::try_from(path).map_err(|_| format!("bad path {path:?}"))?,
+        );
+        // `write` opens the file without truncating it: a shorter image would keep the old
+        // tail, which makes the file one the library refuses.
+        let _ = self.remove_file(&path);
+        uefi::fs::FileSystem::write(self, &path, bytes).map_err(|e| format!("{e}"))
+    }
+}
+
 fn run() -> Result<ExitReason, String> {
     let mut cfg = Config::default();
     let image = uefi::boot::image_handle();
@@ -134,6 +151,10 @@ fn run() -> Result<ExitReason, String> {
     let initrd = match &cfg.initrd {
         Some(p) if cfg.kernel.is_some() => Some(read_file(&mut fs, p)?),
         _ => None,
+    };
+    let jit_cache = match cfg.jit {
+        Jit::Auto => JitCacheFile::open(&mut fs, &cfg.jit_cache_file, cfg.jit_cache_mib),
+        Jit::Off => None,
     };
     drop(fs);
 
@@ -334,6 +355,10 @@ fn run() -> Result<ExitReason, String> {
     for extra in &cfg.cmdline_extra {
         mc = mc.cmdline_append(extra.as_str());
     }
+    if let Some(file) = &jit_cache {
+        let (store, max_bytes) = file.store();
+        mc = mc.jit_cache(store, max_bytes);
+    }
 
     let mut machine = EmulatedMachine::new(mc).map_err(|e| format!("{e}"))?;
     machine.console().on_output(console::queue);
@@ -352,6 +377,31 @@ fn run() -> Result<ExitReason, String> {
     console::flush();
     if let Some(processors) = &processors {
         processors.lock().shutdown();
+    }
+    // The library saved into the store as the run ended; the file is written from here, the
+    // processor the firmware takes calls on.
+    if let (Some(file), Some(cache)) = (&jit_cache, machine.jit_cache()) {
+        let stats = cache.stats();
+        console::print(&format!(
+            "uemulator: JIT cache: {} blocks loaded{}, {} hits, {} compiled\n",
+            stats.loaded,
+            if stats.ignored_file {
+                " (the file was not usable)"
+            } else {
+                ""
+            },
+            stats.hits,
+            stats.misses
+        ));
+        let written = uefi::boot::get_image_file_system(image)
+            .map_err(|e| format!("{e}"))
+            .and_then(|sfs| file.write_back(&mut FileSystem::new(sfs)));
+        if let Err(error) = written {
+            console::print(&format!(
+                "uemulator: the JIT cache was not saved to {}: {error}\n",
+                cfg.jit_cache_file
+            ));
+        }
     }
     Ok(reason)
 }

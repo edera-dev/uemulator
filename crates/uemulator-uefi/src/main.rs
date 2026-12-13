@@ -37,6 +37,8 @@ mod hv;
 #[cfg(any(target_os = "uefi", test))]
 mod io_tables;
 #[cfg(any(target_os = "uefi", test))]
+mod jit_cache;
+#[cfg(any(target_os = "uefi", test))]
 mod keymap;
 #[cfg(target_os = "uefi")]
 mod mp;
