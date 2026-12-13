@@ -16,6 +16,8 @@ use super::blocks::{
     SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG, decode_block, jump_cache_hash,
 };
 use super::helpers;
+use super::persist::{self, PersistentCache};
+use super::reloc::Reloc;
 use crate::cpu::Cpu;
 use crate::cpu::decode::Insn;
 use crate::cpu::exception::Exception;
@@ -168,6 +170,8 @@ pub(crate) struct CompiledBlock {
     pub links: Vec<LinkSite>,
     /// Flag records the block leaves out because a later instruction overwrites them.
     pub flag_records_skipped: u32,
+    /// Where the code depends on its own address or the host's (`jit/reloc.rs`).
+    pub relocs: Vec<Reloc>,
 }
 
 /// A slot in the code buffer and the block it should jump to: the physical address of the
@@ -226,6 +230,9 @@ pub(crate) struct Jit {
     /// `State::code_writes` as of this handle's last instruction barrier or its own last write,
     /// so anything past it was written by another handle (`barrier_if_foreign`).
     synced_writes: u64,
+    /// The guest bytes of the block being translated, for the persistent cache's key; kept to
+    /// spare an allocation per translation.
+    guest_bytes: Vec<u8>,
 }
 
 /// What every handle shares. Blocks and links are added and patched under `state`; the chain
@@ -236,6 +243,8 @@ struct SharedJit {
     enter_trampoline: u64,
     /// The addresses each segment's blocks are compiled against (its own prologue copy).
     segment_addrs: Vec<arch::Addrs>,
+    /// Per segment, the addresses a block's relocations may name (`arch::relocation_symbols`).
+    segment_symbols: Vec<Vec<u64>>,
     /// Offset of the first block, just past the prologue. A flush rewinds to here.
     blocks_start: usize,
     /// Per block index: 1 while the block may run, 0 once its page was written (or after a
@@ -306,6 +315,8 @@ struct State {
     /// cache maintenance its own core needs) never pays one: an `isb` costs about 8 ns on an M3,
     /// and every jump cache miss that hits the block map paid it.
     code_writes: u64,
+    /// Where compiled blocks are kept between runs (`jit/persist.rs`), if the machine has one.
+    persistent: Option<Arc<PersistentCache>>,
     stats: JitStats,
 }
 
@@ -358,6 +369,9 @@ struct InstallContext<'a> {
     flags: &'a CodePages,
     resolve: ResolveTarget<'a>,
     ram_base: u64,
+    /// The guest bytes the block decoded, read before the generation the install checks; empty
+    /// for a block that straddles a page, which is never persisted.
+    guest: &'a [u8],
 }
 
 /// What `Jit::install` found.
@@ -498,18 +512,22 @@ impl Jit {
             Box::from_raw(Box::into_raw(bytes) as *mut [AtomicU8])
         };
         let mut segment_addrs = Vec::with_capacity(SEGMENT_COUNT);
+        let mut segment_symbols = Vec::with_capacity(SEGMENT_COUNT);
         let mut blocks_start = 0;
         for segment in 0..SEGMENT_COUNT {
             let segment_offset = segment * SEGMENT_SIZE;
             let prologue = arch::prologue(base + segment_offset as u64);
             exec_mem.write_bytes(segment_offset, &prologue.code);
             blocks_start = (prologue.code.len() + HEADER_ALIGN - 1) & !(HEADER_ALIGN - 1);
-            segment_addrs.push(arch::addrs(&prologue, chaining));
+            let addrs = arch::addrs(&prologue, chaining);
+            segment_symbols.push(arch::relocation_symbols(&addrs));
+            segment_addrs.push(addrs);
         }
         let shared = Arc::new(SharedJit {
             exec_mem,
             enter_trampoline: base,
             segment_addrs,
+            segment_symbols,
             blocks_start,
             valid,
             epoch: AtomicU64::new(0),
@@ -531,6 +549,7 @@ impl Jit {
                 unresolved: HashMap::new(),
                 ram_base: 0,
                 code_writes: 0,
+                persistent: None,
                 stats: JitStats::default(),
             }),
         });
@@ -543,6 +562,7 @@ impl Jit {
             // Never equal to `code_writes`: a new handle's first block from the map takes a
             // barrier, whatever its thread's core ran before.
             synced_writes: u64::MAX,
+            guest_bytes: Vec::new(),
             shared,
             jump_cache: vec![JumpEntry::default(); 1 << JUMP_CACHE_BITS].into_boxed_slice(),
             return_stack: Box::new(ReturnStack {
@@ -586,6 +606,21 @@ impl Jit {
             }
             drop(state);
             self.sync();
+        }
+    }
+
+    /// Gives the cache a store to reuse compiled blocks from and record them in (`jit/persist.rs`).
+    /// Set before the first block: blocks compiled earlier are not recorded.
+    pub fn set_persistent_cache(&self, cache: Option<Arc<PersistentCache>>) {
+        self.shared.lock().persistent = cache;
+    }
+
+    /// Records no more blocks in the persistent cache for the rest of the run: the guest's code
+    /// was changed by something other than the guest (a debugger), and that is not code a later
+    /// boot should start from.
+    pub fn stop_recording(&self) {
+        if let Some(cache) = &self.shared.lock().persistent {
+            cache.stop_recording();
         }
     }
 
@@ -837,6 +872,16 @@ impl Jit {
             }
             let generation = self.shared.invalidations.load(Ordering::Acquire);
             let decoded = decode_block(cpu, rip, phys_addr)?;
+            // The persistent cache's key: the bytes just decoded, copied before the generation
+            // check in `install`, which throws the decode away if any of them was written since.
+            self.guest_bytes.clear();
+            if !decoded.crosses_page {
+                let length = decoded.end_rip - (rip & PAGE_MASK);
+                let start = phys_addr as usize;
+                self.guest_bytes
+                    .extend_from_slice(&cpu.ram[start..start + length as usize]);
+            }
+            let guest_bytes = core::mem::take(&mut self.guest_bytes);
             #[cfg(test)]
             if let Some(hook) = BEFORE_INSTALL.with(|hook| hook.borrow_mut().take()) {
                 hook(cpu);
@@ -865,7 +910,7 @@ impl Jit {
                         phys_page,
                     })
             };
-            match self.install(
+            let installed = self.install(
                 decoded,
                 rip,
                 phys_addr,
@@ -874,8 +919,11 @@ impl Jit {
                     flags: &cpu.page_has_code,
                     resolve: &resolve,
                     ram_base: cpu.ram_base,
+                    guest: &guest_bytes,
                 },
-            ) {
+            );
+            self.guest_bytes = guest_bytes;
+            match installed {
                 Install::Ready(code_addr) => return Ok(code_addr),
                 Install::Stale => {}
                 Install::Full => self.flush(cpu),
@@ -897,6 +945,7 @@ impl Jit {
             flags,
             resolve,
             ram_base,
+            guest,
         } = machine;
         let shared = self.shared.clone();
         let mut state = shared.lock();
@@ -947,17 +996,78 @@ impl Jit {
         let insns: Box<[Insn]> = insns.into_boxed_slice();
         let segment = state.used_bytes / SEGMENT_SIZE;
         state.used_bytes = (state.used_bytes + BLOCK_ALIGN - 1) & !(BLOCK_ALIGN - 1);
-        let code_addr = shared.exec_mem.base() + state.used_bytes as u64;
-        let compiled = arch::compile_block(
-            code_addr,
-            &shared.segment_addrs[segment],
-            &insns,
-            &insn_rips,
-            end_rip,
-            shared.ordered_memory.load(Ordering::Acquire),
-            shared.exclusive_loops(),
-            resolve,
-        );
+        let ordered = shared.ordered_memory.load(Ordering::Acquire);
+        let exclusive_loops = shared.exclusive_loops();
+        let persist_key = persist::BlockKey {
+            flags: (ordered as u8 * persist::FLAG_ORDERED)
+                | ((shared.segment_addrs[0].chain != 0) as u8 * persist::FLAG_CHAINING)
+                | (exclusive_loops as u8 * persist::FLAG_EXCLUSIVE_LOOPS),
+            page_offset: (rip & PAGE_MASK) as u16,
+            guest,
+        };
+        let persistent = state.persistent.clone().filter(|_| !crosses_page);
+        let base = shared.exec_mem.base();
+        let reused = persistent.as_ref().and_then(|cache| {
+            // The entry's code was compiled at an address with this remainder (`PLACEMENT_ALIGN`).
+            let used_bytes = &mut state.used_bytes;
+            let mut place = |placement: u8| {
+                while (base + *used_bytes as u64) % persist::PLACEMENT_ALIGN != placement as u64 {
+                    *used_bytes += BLOCK_ALIGN;
+                }
+                base + *used_bytes as u64
+            };
+            cache.lookup(
+                &persist_key,
+                &mut place,
+                &shared.segment_symbols[segment],
+                &insns,
+                resolve,
+            )
+        });
+        let code_addr = base + state.used_bytes as u64;
+        let compiled = match reused {
+            Some(compiled) => compiled,
+            None => {
+                let compiled = arch::compile_block(
+                    code_addr,
+                    &shared.segment_addrs[segment],
+                    &insns,
+                    &insn_rips,
+                    end_rip,
+                    ordered,
+                    exclusive_loops,
+                    resolve,
+                );
+                let record = || {
+                    persist::Record::from_compiled(
+                        &persist_key,
+                        insns.len(),
+                        code_addr,
+                        &compiled,
+                        &shared.segment_symbols[segment],
+                    )
+                };
+                #[cfg(test)]
+                if !crosses_page {
+                    check_relocations(
+                        &shared,
+                        segment,
+                        code_addr,
+                        &insns,
+                        &insn_rips,
+                        end_rip,
+                        (ordered, exclusive_loops),
+                        resolve,
+                        &compiled,
+                        record(),
+                    );
+                }
+                if let Some(cache) = &persistent {
+                    cache.record(record());
+                }
+                compiled
+            }
+        };
         state.stats.inlined += compiled.inlined as u64;
         state.stats.flag_records_skipped += compiled.flag_records_skipped as u64;
         state.stats.total += insns.len() as u64;
@@ -1072,6 +1182,71 @@ impl Jit {
         });
         self.sync();
     }
+}
+
+/// Test builds check every translation's relocations (`jit/reloc.rs`): the block is compiled
+/// again in another segment with another copy of its instructions, and must come out exactly as
+/// its persistent record put there. A lowering that bakes in an address without recording it
+/// fails here, in whatever test first compiles it, instead of running a stale address in the
+/// next process.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn check_relocations(
+    shared: &SharedJit,
+    segment: usize,
+    code_addr: u64,
+    insns: &[Insn],
+    insn_rips: &[u64],
+    end_rip: u64,
+    (ordered, exclusive_loops): (bool, bool),
+    resolve: ResolveTarget,
+    compiled: &CompiledBlock,
+    record: Option<persist::Record>,
+) {
+    let record = record.unwrap_or_else(|| {
+        panic!(
+            "a block has a relocation to an address `arch::relocation_symbols` does not list: {:?}",
+            compiled.relocs
+        )
+    });
+    let other_segment = (segment + 1) % SEGMENT_COUNT;
+    let other_addr =
+        code_addr - (segment * SEGMENT_SIZE) as u64 + (other_segment * SEGMENT_SIZE) as u64;
+    let other_insns: Vec<Insn> = insns.to_vec();
+    let expected = arch::compile_block(
+        other_addr,
+        &shared.segment_addrs[other_segment],
+        &other_insns,
+        insn_rips,
+        end_rip,
+        ordered,
+        exclusive_loops,
+        resolve,
+    );
+    let relocated = record
+        .instantiate(
+            other_addr,
+            &shared.segment_symbols[other_segment],
+            &other_insns,
+            resolve,
+        )
+        .expect("a record that cannot be placed in another segment");
+    if relocated.code != expected.code {
+        let first = relocated
+            .code
+            .iter()
+            .zip(&expected.code)
+            .position(|(a, b)| a != b)
+            .unwrap_or(relocated.code.len().min(expected.code.len()));
+        panic!(
+            "a block's code depends on an address it does not record as a relocation: first \
+             difference at byte {first} of {} (relocations {:?})",
+            expected.code.len(),
+            compiled.relocs
+        );
+    }
+    assert_eq!(relocated.body_offset, expected.body_offset);
+    assert_eq!(relocated.links.len(), expected.links.len());
 }
 
 impl Cpu {

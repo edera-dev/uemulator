@@ -141,6 +141,15 @@ The Add menu's Install items open `BootstrapSheet` (`docs/plans/35-quick-bootstr
 - `-debug-suspend-after SECONDS` suspends each run that long after it starts, for scripted checks with `-autostart`.
 - Not yet checked in the app itself (`29-snapshots.md`, "Checked"); the library, the CLI and the WebAssembly build were.
 
+## Persistent JIT cache (2026-12-13)
+
+A machine keeps its native JIT's compiled code in `jit-cache.bin` in its folder, the CLI's file (`40-jit-persistence.md`), so a machine booted by either starts warm in the other.
+
+- C ABI: `ua_config.jit_cache_path` and `jit_cache_mib` (0 keeps none), appended to the struct (the layout assertions in `lib.rs` pin it), and `UA_DEFAULT_JIT_CACHE_MIB`. The library leaves the cache out of an interpreter machine, so `create`'s fallback and iOS need nothing special.
+- `machine.toml`: the CLI's `disable_jit_persist` and `jit_cache_size`. `MachineDefinition.jitCacheMib` is 0 when the first is true, else the second or the default. Saving writes the size only when it is not the default, and turning the cache off keeps a size the CLI saved.
+- UI: Settings, Advanced, "JIT Cache" (Off, 32 MiB to 512 MiB, plus a size the CLI saved), shown while the JIT is on; the New Machine sheet has the same picker. On iOS the native engine interprets, so the setting does nothing there. The WebKit engine keeps the web build's cache (which code got hot, `jit/wasm_persist.rs`) in `jit-cache-wasm.bin` under the same size: `WebKitEngine` registers the file with `registerKeyValueLog` and names it in the boot message's `jitCache: { url, mib }`, `engine.js` passes it to `worker.js`, which reads it whole and saves it with `replace=1`. It measured no faster on the web build; the footer says so.
+- Checked: `cargo test -p uemulator-apple` (`a_machine_keeps_its_jit_code_in_the_cache_file`: size 0 writes nothing, 16 MiB writes the file when the JIT runs), the macOS build and the iOS simulator build (`ARCHS=arm64`) with zero Swift warnings. Not checked: the app run by hand, either engine.
+
 ## NVRAM on both engines (2026-11-16)
 
 A machine keeps its UEFI variables (boot entries, Secure Boot keys) and TPM state in its `nvram.kv` on either engine, so moving it between them (Settings, while stopped) loses nothing: before, a machine moved to the WebKit engine lost its boot entries and, worse, its TPM seeds, so a LUKS key sealed with `systemd-cryptenroll` would no longer unseal.

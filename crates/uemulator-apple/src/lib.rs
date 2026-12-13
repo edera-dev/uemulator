@@ -18,9 +18,9 @@ use std::thread::JoinHandle;
 
 use uemulator::{
     BlockBackend, ConsoleHandle, ConsoleKind, Cursor, Disk, DisplayHandle, DisplayMode,
-    EmulatedMachine, Error, ExitReason, FileKeyValueStore, FileSnapshotSink, FileSnapshotSource,
-    ImageFile, InputHandle, JitMode, MachineConfig, PointerButton, RawImage, ScreenMirror, SmpMode,
-    StopHandle, Udisk,
+    EmulatedMachine, Error, ExitReason, FileJitCacheStore, FileKeyValueStore, FileSnapshotSink,
+    FileSnapshotSource, ImageFile, InputHandle, JitMode, MachineConfig, PointerButton, RawImage,
+    ScreenMirror, SmpMode, StopHandle, Udisk,
 };
 
 // `ua_config.options`: the web build's OPTION_* bits (crates/uemulator-web/src/lib.rs), so one set
@@ -120,6 +120,8 @@ pub struct Config {
     log: Option<LogFn>,
     suspend_path: *const c_char,
     resume_path: *const c_char,
+    jit_cache_path: *const c_char,
+    jit_cache_mib: u32,
 }
 
 // The header's layout on the 64-bit Apple targets: a field moved or resized here and not there
@@ -135,7 +137,11 @@ const _: () = {
     assert!(std::mem::offset_of!(Config, log) == 144);
     assert!(std::mem::offset_of!(Config, suspend_path) == 152);
     assert!(std::mem::offset_of!(Config, resume_path) == 160);
-    assert!(size_of::<Config>() == 168);
+    assert!(std::mem::offset_of!(Config, jit_cache_path) == 168);
+    assert!(std::mem::offset_of!(Config, jit_cache_mib) == 176);
+    assert!(size_of::<Config>() == 184);
+    // The header's UA_DEFAULT_JIT_CACHE_MIB.
+    assert!(uemulator::DEFAULT_JIT_CACHE_MIB == 128);
 };
 
 /// `ua_log_fn`: the library's diagnostics, on whichever machine thread logs. `text` is UTF-8 and
@@ -211,6 +217,8 @@ struct Settings {
     /// Where `ua_suspend` writes the machine's snapshot, and the snapshot to resume from.
     suspend_path: Option<String>,
     resume_path: Option<String>,
+    /// The persistent JIT cache file and its cap in bytes; `None` keeps none.
+    jit_cache: Option<(String, usize)>,
     memory_mib: usize,
     cpus: usize,
     options: u32,
@@ -269,6 +277,9 @@ impl Settings {
             nvram_path: path(config.nvram_path),
             suspend_path: path(config.suspend_path),
             resume_path: path(config.resume_path),
+            jit_cache: path(config.jit_cache_path)
+                .filter(|_| config.jit_cache_mib > 0)
+                .map(|path| (path, (config.jit_cache_mib as usize) << 20)),
             kernel: bytes(config.kernel, config.kernel_len),
             initrd: bytes(config.initrd, config.initrd_len),
             firmware: (!firmware.is_empty()).then_some(firmware),
@@ -361,6 +372,10 @@ impl Settings {
         }
         if let Some(path) = &self.suspend_path {
             config = config.suspend_to(FileSnapshotSink::new(path));
+        }
+        if let Some((path, bytes)) = &self.jit_cache {
+            // The library leaves it out of an interpreter machine (`create`'s fallback).
+            config = config.jit_cache(FileJitCacheStore::new(path), *bytes);
         }
         if let Some(path) = &self.resume_path {
             // Opened per build like the store: the first build of `create`'s JIT fallback is
@@ -912,6 +927,8 @@ mod tests {
             log: None,
             suspend_path: std::ptr::null(),
             resume_path: std::ptr::null(),
+            jit_cache_path: std::ptr::null(),
+            jit_cache_mib: 0,
         }
     }
 
@@ -1088,6 +1105,31 @@ mod tests {
                 .unwrap_err()
                 .contains("machine.snapshot")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The JIT's code goes to `jit_cache_path` when the machine ends and comes back from it at
+    // the next start; size 0 keeps none.
+    #[test]
+    fn a_machine_keeps_its_jit_code_in_the_cache_file() {
+        let dir = std::env::temp_dir().join(format!("ua-jit-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("jit-cache.bin");
+        let path = CString::new(file.to_str().unwrap()).unwrap();
+        let kernel = waiting_kernel();
+        let mut off = config(&kernel);
+        off.options |= OPTION_JIT;
+        off.jit_cache_path = path.as_ptr();
+        assert_eq!(run_until(&off, ua_stop), EXIT_STOPPED);
+        assert!(!file.exists(), "size 0 wrote a cache");
+        let mut on = off;
+        on.jit_cache_mib = 16;
+        let machine = try_create(&on).unwrap();
+        let jit = unsafe { ua_jit_active(machine) } == 1;
+        unsafe { ua_destroy(machine) };
+        assert_eq!(run_until(&on, ua_stop), EXIT_STOPPED);
+        assert_eq!(file.exists(), jit, "the JIT's code was not saved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

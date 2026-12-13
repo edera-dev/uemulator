@@ -38,6 +38,10 @@
 // The vCPUs take turns on one thread instead of a thread each. The app's own bit.
 #define UA_OPTION_TIMESHARE (1u << 17)
 
+// `ua_config.jit_cache_mib` for a machine.toml without `jit_cache_size`: the library's
+// DEFAULT_JIT_CACHE_MIB.
+#define UA_DEFAULT_JIT_CACHE_MIB 128u
+
 // `ua_config.firmware_kind`: the web build's FIRMWARE_* values.
 // The kernel is entered directly.
 #define UA_FIRMWARE_NONE 0u
@@ -154,6 +158,14 @@ typedef struct {
     // A snapshot to resume instead of booting; the rest of the config must describe the machine it
     // was taken from. Deleted once the machine resumes (its disks then move on). NULL to boot.
     const char *resume_path;
+    // The machine's persistent JIT cache (`jit-cache.bin` in its directory, as the CLI's): read
+    // when the machine starts, written when it ends or suspends, so the next boot reuses the
+    // code this one compiled. NULL, or `jit_cache_mib` 0, keeps none; only the JIT uses it (not
+    // the interpreter iOS runs). docs/plans/40-jit-persistence.md.
+    const char *jit_cache_path;
+    // The most compiled code the cache keeps, in MiB: machine.toml's `jit_cache_size`, or
+    // UA_DEFAULT_JIT_CACHE_MIB when the machine has none.
+    uint32_t jit_cache_mib;
 } ua_config;
 
 // Builds a machine; it does not run until ua_start. The buffers are copied. On failure returns

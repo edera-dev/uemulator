@@ -224,6 +224,9 @@ final class WebKitEngine: NSObject, MachineEngine {
         // UEFI variables, Secure Boot keys and TPM state, in the same nvram.kv the native engine
         // uses, so a machine keeps them when it moves between the engines.
         if let nvram = settings.nvram { files.registerKeyValueLog(prefix + "nvram", file: nvram) }
+        // Replaced whole (`replace=1`) through the same temporary-and-rename as the NVRAM.
+        let jitCache = settings.jitCacheMib > 0 ? settings.webJitCache : nil
+        if let jitCache { files.registerKeyValueLog(prefix + "jit-cache", file: jitCache) }
         if settings.display.hasScreen { screen?.reset() }
         let boot: [String: Any] = [
             "type": "boot",
@@ -236,6 +239,7 @@ final class WebKitEngine: NSObject, MachineEngine {
             "hypervisor": settings.hypervisor == nil ? NSNull() : prefix + "hypervisor",
             "hypervisorCmdline": settings.hypervisorCmdline,
             "nvram": settings.nvram == nil ? NSNull() : prefix + "nvram",
+            "jitCache": jitCache == nil ? NSNull() : ["url": prefix + "jit-cache", "mib": settings.jitCacheMib] as [String: Any],
             "snapshot": snapshot,
             "cmdline": settings.cmdlineAppend,
             "memoryMib": settings.memoryMib,

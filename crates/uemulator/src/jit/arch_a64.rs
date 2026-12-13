@@ -505,7 +505,43 @@ pub(crate) fn compile_block(
         body_offset: generator.body_offset,
         links: generator.links,
         flag_records_skipped: generator.flag_records_skipped,
+        relocs: generator.asm.relocs,
     }
+}
+
+/// Every host address a block compiled against `addrs` may name in a relocation
+/// (`jit/reloc.rs`), in an order fixed by this build: the persistent cache stores a relocation as
+/// an index into this list and finds the address again in the next process, where the prologue
+/// copies and the binary are elsewhere. Only append to it, and keep it in step with `Addrs`.
+pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
+    let stubs = [
+        addrs.exec,
+        addrs.cond,
+        addrs.rotate_flags,
+        addrs.whole_vector,
+        addrs.materialize_flags,
+        addrs.rdtsc,
+        addrs.pause,
+        addrs.load_stack,
+        addrs.store_stack,
+    ];
+    let mut symbols: Vec<u64> = stubs.iter().map(|stub| stub.address()).collect();
+    symbols.extend([
+        addrs.exit_ok,
+        addrs.exit_fail,
+        addrs.chain,
+        addrs.cross_page_check,
+    ]);
+    for table in [
+        &addrs.load[..],
+        &addrs.load_signed[..],
+        &addrs.store[..],
+        &addrs.store_keep[..],
+    ] {
+        symbols.extend(table.iter().map(|stub| stub.address()));
+    }
+    symbols.extend(super::helpers::relocation_statics());
+    symbols
 }
 
 /// A link slot is one instruction, patched whole.

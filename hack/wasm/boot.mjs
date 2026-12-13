@@ -5,6 +5,7 @@
 //   node hack/wasm/boot.mjs [--kernel K] [--initrd I] [--disk D [--overlay O]]... [--cdrom ISO]... [--cmdline S] [--memory MiB]
 //                           [--firmware none|uefi|bios] [--cpus N] [--iommu] [--tpm] [--secure-boot] [--no-acpi] [--serial]
 //                           [--nvram FILE] [--suspend-to FILE] [--resume-from FILE]
+//                           [--jit-cache FILE [--jit-cache-size MIB]]
 //                           [--hypervisor XEN [--hypervisor-cmdline S]]
 //                           [--gpu] [--no-jit] [--no-compile-worker] [--debug] [--wasm FILE] [--until TEXT]
 //                           [--seconds N] [--mark TEXT]... [--keys TEXT [--keys-after TEXT]] [--report SECONDS]
@@ -30,6 +31,11 @@
 // FILE, the format of a named machine's nvram.kv, the way the Apple app's WebKit engine keeps one
 // (uw_set_nvram): read whole at the start, written back at an offset, and replaced through
 // FILE.tmp and a rename. Without it the store lasts one run.
+//
+// --jit-cache keeps the JIT's persistent cache in FILE (uw_set_jit_cache,
+// docs/plans/40-jit-persistence.md): read at the start, replaced through FILE.tmp and a rename
+// when the run ends and every 30 s while it runs. --jit-cache-size caps it (default 128 MiB, 0
+// turns it off). The library logs its counters at the end of the run ("log: jit cache: ...").
 //
 // --suspend-to makes the end of the run (--until's text, or --seconds) a suspend to FILE instead
 // of a stop; --resume-from resumes the machine suspended to FILE instead of booting it, and
@@ -80,6 +86,8 @@ const { values } = parseArgs({
     "no-acpi": { type: "boolean", default: false },
     serial: { type: "boolean", default: false },
     nvram: { type: "string" },
+    "jit-cache": { type: "string" },
+    "jit-cache-size": { type: "string", default: "128" },
     "suspend-to": { type: "string" },
     "resume-from": { type: "string" },
     hypervisor: { type: "string" },
@@ -281,6 +289,22 @@ const host = {
       closeSync(fd);
     }
   },
+  host_jit_cache_save(ptr, len) {
+    const temporary = `${values["jit-cache"]}.tmp`;
+    try {
+      const fd = openSync(temporary, "w");
+      try {
+        writeSync(fd, bytes(ptr, len), 0, len);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(temporary, values["jit-cache"]);
+      return 0;
+    } catch (error) {
+      console.error("jit cache:", error.message);
+      return 1;
+    }
+  },
   host_nvram_replace(ptr, len) {
     const temporary = `${values.nvram}.tmp`;
     try {
@@ -395,6 +419,10 @@ for (const [name, readOnly, overlay] of [
 }
 if (values["suspend-to"] || values["resume-from"]) {
   wasm.uw_set_snapshots(values["suspend-to"] ? 1 : 0, values["resume-from"] ? 1 : 0);
+}
+if (values["jit-cache"] && !values["no-jit"]) {
+  const image = existsSync(values["jit-cache"]) ? readFileSync(values["jit-cache"]) : new Uint8Array(0);
+  wasm.uw_set_jit_cache(upload(image), image.length, Number(values["jit-cache-size"]));
 }
 if (values.nvram) {
   const log = existsSync(values.nvram) ? readFileSync(values.nvram) : new Uint8Array(0);

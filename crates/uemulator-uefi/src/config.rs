@@ -8,6 +8,8 @@ pub const DEFAULT_MEMORY_MIB: usize = 1024;
 pub const DEFAULT_HEAP_MIB: usize = 256;
 /// Read from the filesystem the application was loaded from.
 pub const CONFIG_FILE: &str = "\\uemulator.cfg";
+/// Where `jit_cache_size=` keeps the JIT's compiled code between boots, on the same filesystem.
+pub const DEFAULT_JIT_CACHE_FILE: &str = "\\uemulator-jit.cache";
 
 /// `initrd=none` boots without an initramfs, `kernel=none` boots the disks through the firmware.
 const NONE: &str = "none";
@@ -128,6 +130,11 @@ pub struct Config {
     pub display: bool,
     /// Words appended to the library's default kernel command line.
     pub cmdline_extra: Vec<String>,
+    /// The persistent JIT cache's cap in MiB; 0, the default, keeps none. Off by default unlike
+    /// the CLI's machines: an ESP is often a few hundred MiB, and a boot writes tens of MiB.
+    pub jit_cache_mib: usize,
+    /// Its file on the filesystem the application was loaded from.
+    pub jit_cache_file: String,
 }
 
 impl Default for Config {
@@ -147,6 +154,8 @@ impl Default for Config {
             cpus: 1,
             heap_mib: DEFAULT_HEAP_MIB,
             cmdline_extra: Vec::new(),
+            jit_cache_mib: 0,
+            jit_cache_file: DEFAULT_JIT_CACHE_FILE.to_string(),
         }
     }
 }
@@ -156,8 +165,8 @@ impl Config {
     /// the firmware), `initrd=` (`none` boots without one), `mem=` (MiB), `cpus=`, `heap=` (MiB),
     /// `accel=auto|hv|emu`,
     /// `firmware=none|uefi`, `disk=PATH` or `disk=blockio:N`, `passthrough=SSSS:BB:DD.F`,
-    /// `net=snp:N|none`, `display=on|off`, `jit=auto|off`
-    /// and `verify=on|off`. Everything after a bare `--` is appended to the kernel command line.
+    /// `net=snp:N|none`, `display=on|off`, `jit=auto|off`, `jit_cache_size=` (MiB, 0 off),
+    /// `jit_cache=PATH` and `verify=on|off`. Everything after a bare `--` is appended to the kernel command line.
     /// Later calls override earlier ones, so the config file can be overridden by the load
     /// options, except `disk=` and `passthrough=`, which accumulate (one disk per word, in order). Only whole lines
     /// starting with `#` are comments.
@@ -224,6 +233,13 @@ impl Config {
                             _ => return Err(alloc::format!("bad jit value {value:?}")),
                         }
                     }
+                    "jit_cache_size" => {
+                        self.jit_cache_mib = value
+                            .parse()
+                            .map_err(|_| alloc::format!("bad jit_cache_size value {value:?}"))?
+                    }
+                    "jit_cache" if value.is_empty() => return Err("empty jit_cache path".into()),
+                    "jit_cache" => self.jit_cache_file = value.to_string(),
                     "display" => {
                         self.display = match value {
                             "on" => true,
@@ -522,6 +538,25 @@ mod tests {
     #[test]
     fn jit_takes_auto_and_off() {
         assert_eq!(applied("jit=off").jit, Jit::Off);
+        assert_eq!(Config::default().jit_cache_mib, 0, "off unless asked for");
+        assert_eq!(applied("jit_cache_size=64").jit_cache_mib, 64);
+        assert_eq!(
+            applied("jit_cache_size=64 jit_cache_size=0").jit_cache_mib,
+            0
+        );
+        assert_eq!(
+            error_of("jit_cache_size=lots"),
+            "bad jit_cache_size value \"lots\""
+        );
+        assert_eq!(
+            Config::default().jit_cache_file,
+            DEFAULT_JIT_CACHE_FILE.to_string()
+        );
+        assert_eq!(
+            applied("jit_cache=\\efi\\jit.bin").jit_cache_file,
+            "\\efi\\jit.bin"
+        );
+        assert_eq!(error_of("jit_cache="), "empty jit_cache path");
         assert_eq!(error_of("jit=on"), "bad jit value \"on\"");
         assert_eq!(applied("jit=off jit=auto").jit, Jit::Auto);
         assert_eq!(error_of("jit=yes"), "bad jit value \"yes\"");

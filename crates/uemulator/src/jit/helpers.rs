@@ -1576,6 +1576,13 @@ pub(crate) static OPMASK_EXPANSION: [[u64; OPMASK_EXPANSION_ENTRIES]; 4] = {
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) const OPMASK_EXPANSION_ENTRIES: usize = 256;
 
+/// The statics generated code addresses directly, for the persistent cache's relocations
+/// (`arch::relocation_symbols`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) fn relocation_statics() -> impl Iterator<Item = u64> {
+    OPMASK_EXPANSION.iter().map(|row| row.as_ptr() as u64)
+}
+
 /// Offset in `Cpu` of 128-bit lane `lane` (0 least significant) of vector register `register`
 /// (0..=31). zmm0-15 are split across `xmm`, `ymm_hi` and `zmm_hi`, zmm16-31 sit in `zmm_extra`
 /// (`cpu/evex.rs`).

@@ -361,6 +361,7 @@ struct NewMachineSheet: View {
     @State private var diskGib = Distro.easyDiskGib
     @State private var display = DisplayChoice.screen
     @State private var network = true
+    @State private var jitCacheMib = MachineDefinition.defaultJitCacheMib
     @State private var importing = false
     @State private var problem: String?
 
@@ -401,6 +402,11 @@ struct NewMachineSheet: View {
                         ForEach(DisplayChoice.allCases) { Text($0.title).tag($0) }
                     }
                     Toggle("Network", isOn: $network)
+                    Picker("JIT Cache", selection: $jitCacheMib) {
+                        ForEach(MachineDefinition.jitCacheChoices, id: \.self) {
+                            Text(MachineDefinition.jitCacheTitle($0)).tag($0)
+                        }
+                    }
                 }
                 if let problem {
                     Section {
@@ -463,6 +469,11 @@ struct NewMachineSheet: View {
         let created: String
         do {
             created = try store.create(name, preset: .custom(memoryMib: memoryMib, diskGib: diskGib, display: display, network: network))
+            if jitCacheMib != MachineDefinition.defaultJitCacheMib {
+                var definition = try store.load(created)
+                definition.jitCacheMib = jitCacheMib
+                try store.save(definition, as: created)
+            }
         } catch {
             problem = error.localizedDescription
             return
