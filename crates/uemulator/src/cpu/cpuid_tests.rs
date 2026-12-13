@@ -590,13 +590,14 @@ fn leaf_0x80000021_has_turins_bits_and_no_srso_no() {
     // NO_NESTED_DATA_BP WRMSR_XX_BASE_NS LFENCE_ALWAYS_SERIALIZING NULL_SEL_CLR_BASE AUTOIBRS
     // NO_SMM_CTL_MSR FSRS FSRC PREFETCH_CTL_MSR GP_ON_USER_CPUID PREFETCHI SBPB IBPB_BRTYPE
     // SRSO_USER_KERNEL_NO SRSO_BP_SPEC_REDUCE; no SRSO_NO (bit 29), UPPER_ADDRESS_IGNORE, ERAPS,
-    // VERW_CLEAR; ECX: TSA_SQ_NO, TSA_L1_NO
+    // VERW_CLEAR; ECX: TSA_SQ_NO, TSA_L1_NO, TSA_FILL_NO (Linux reports TSA on Zen 5 without
+    // the last)
     assert_eq!(
         cpuid(&mut h, 0x8000_0021, 0),
         [
             bits(&[0, 1, 2, 6, 8, 9, 10, 11, 13, 17, 20, 27, 28, 30, 31]),
             0,
-            bits(&[1, 2]),
+            bits(&[1, 2, 7]),
             0
         ]
     );

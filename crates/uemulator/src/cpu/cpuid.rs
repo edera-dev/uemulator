@@ -13,7 +13,8 @@
 //!
 //! Deliberate departures from the hardware, each so a guest does not run code the emulator would
 //! only slow down:
-//! - TSA_SQ_NO and TSA_L1_NO in leaf 0x8000_0021 ECX, true of a CPU that never speculates.
+//! - TSA_SQ_NO, TSA_L1_NO and TSA_FILL_NO in leaf 0x8000_0021 ECX, true of a CPU that never
+//!   speculates.
 //!
 //! The speculation-control interface is Turin's, in the AMD spelling only (leaf 0x8000_0008 EBX,
 //! 0x8000_0021 EAX): automatic IBRS, so Spectre v2 costs one EFER write per CPU at boot, and no
@@ -806,11 +807,13 @@ const PERFMON_EBX: u32 = super::pmu::CORE_COUNTERS as u32
     | (super::pmu::LBR_ENTRIES as u32) << PERFMON_LBR_ENTRIES_SHIFT
     | (super::pmu::NORTHBRIDGE_COUNTERS as u32) << PERFMON_NORTHBRIDGE_COUNTERS_SHIFT;
 
-/// Leaf 0x8000_0021 ECX: the "not affected" bits for Transient Scheduler Attacks (store-queue and
-/// L1 variants). Linux's list of affected families stops at 19h and on bare metal it sets these
-/// itself for anything newer; they matter to a consumer that sees the CPU as virtualised.
+/// Leaf 0x8000_0021 ECX: the "not affected" bits for Transient Scheduler Attacks (store-queue, L1
+/// and fill-buffer variants). Linux lists family 1Ah as affected and, on Zen 5, sets none of the
+/// three itself: without all of them it reports "Transient Scheduler Attacks: Vulnerable: No
+/// microcode" (`cpu_set_bug_bits`, `tsa_init`). A real Turin has no TSA_FILL_NO.
 const EXT_FEATURES_2_TSA_SQ_NO: u32 = 1 << 1;
 const EXT_FEATURES_2_TSA_L1_NO: u32 = 1 << 2;
+const EXT_FEATURES_2_TSA_FILL_NO: u32 = 1 << 7;
 
 impl Cpu {
     /// The subleaf (ECX) matters for leaves 7, 0xB, 0xD, 0xF, 0x10, 0x8000_001D and 0x8000_0020;
@@ -1058,7 +1061,7 @@ impl Cpu {
             LEAF_EXT_FEATURES_2 => (
                 EXT_FEATURES_2_EAX,
                 0,
-                EXT_FEATURES_2_TSA_SQ_NO | EXT_FEATURES_2_TSA_L1_NO,
+                EXT_FEATURES_2_TSA_SQ_NO | EXT_FEATURES_2_TSA_L1_NO | EXT_FEATURES_2_TSA_FILL_NO,
                 0,
             ),
             LEAF_PERFMON_DEBUG => (PERFMON_V2 | PERFMON_LBR_STACK, PERFMON_EBX, 0, 0),
