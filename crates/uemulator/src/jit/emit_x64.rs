@@ -1008,6 +1008,21 @@ fn host_has_popcnt() -> bool {
     }
 }
 
+/// Whether this host has SSE4.2's `crc32`; as `host_has_popcnt`.
+fn host_has_crc32() -> bool {
+    if cfg!(target_feature = "sse4.2") {
+        return true;
+    }
+    #[cfg(not(freestanding))]
+    {
+        std::arch::is_x86_feature_detected!("sse4.2")
+    }
+    #[cfg(freestanding)]
+    {
+        false
+    }
+}
+
 fn opcode_register(insn: &Insn) -> u8 {
     (insn.op as u8 & OPCODE_REG_MASK) | ((insn.rex & GUEST_REX_B) << REX_B_REG_SHIFT)
 }
@@ -3319,6 +3334,27 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
+    /// crc32 on the host's own instruction: the source (a byte for f0, else the operand size)
+    /// into `OPERAND`, the guest's CRC into `ACC`. The host `crc32` leaves the flags alone, so
+    /// `live` stays as it is.
+    fn crc32(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
+        let size = if insn.op == CRC32_BYTE {
+            1
+        } else {
+            insn.opsize
+        };
+        if insn.md == MODRM_MOD_REGISTER {
+            let (reg, high) = Self::named_register(insn, insn.rm, size);
+            self.read_reg(OPERAND, reg, high, size);
+        } else {
+            self.ea(insn, next);
+            self.mem_load(OPERAND, size, false, insn_index, rip);
+        }
+        self.ld_gpr(ACC, insn.reg);
+        self.a.crc32_rr(ACC, OPERAND, size);
+        self.st_gpr(insn.reg, ACC);
+    }
+
     /// popcnt of a 32- or 64-bit operand on the host's POPCNT. As on aarch64 the flags (all clear
     /// but ZF, for a zero source) go straight into `Cpu::eflags`: no lazy record has them.
     fn popcnt(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
@@ -4153,6 +4189,16 @@ impl<'a> Gen<'a> {
             }
             // adcx (66) and adox (F3) r, r/m at 32 and 64 bits. The 66 is part of the opcode, so
             // the operand size is 64 with REX.W and 32 otherwise.
+            // crc32 r, r/m8 and r, r/m16/32/64 (F2), on the host's own
+            CRC32_BYTE | CRC32
+                if !insn.vex
+                    && !insn.evex
+                    && plain
+                    && insn.rep == PREFIX_F2
+                    && host_has_crc32() =>
+            {
+                self.crc32(&insn, next, insn_index, rip);
+            }
             ADCX_ADOX
                 if !insn.vex
                     && !insn.evex

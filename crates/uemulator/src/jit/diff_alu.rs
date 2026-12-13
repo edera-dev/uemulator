@@ -1765,3 +1765,43 @@ fn rotate_word_by_eight_matches_over_values() {
     }
 }
 
+/// crc32 at every source size, register (ah..bh and sil..dil too) and memory, 32- and 64-bit
+/// destinations, and a cmp's flags read after it (crc32 changes none).
+#[test]
+fn crc32_forms_match_over_values() {
+    #[rustfmt::skip]
+    let forms: &[(&str, &[u8])] = &[
+        ("crc32 eax, bl", &[0xf2, 0x0f, 0x38, 0xf0, 0xc3, 0xf4]),
+        ("crc32 eax, ah", &[0xf2, 0x0f, 0x38, 0xf0, 0xc4, 0xf4]),
+        ("crc32 eax, sil", &[0xf2, 0x40, 0x0f, 0x38, 0xf0, 0xc6, 0xf4]),
+        ("crc32 eax, cx", &[0x66, 0xf2, 0x0f, 0x38, 0xf1, 0xc1, 0xf4]),
+        ("crc32 r10d, edx", &[0xf2, 0x44, 0x0f, 0x38, 0xf1, 0xd2, 0xf4]),
+        ("crc32 rax, r9", &[0xf2, 0x49, 0x0f, 0x38, 0xf1, 0xc1, 0xf4]),
+        ("crc32 r9, [rbx]", &[0xf2, 0x4c, 0x0f, 0x38, 0xf1, 0x0b, 0xf4]),
+        ("crc32 eax, byte [rbx]", &[0xf2, 0x0f, 0x38, 0xf0, 0x03, 0xf4]),
+        ("crc32 eax, word [rbx]", &[0x66, 0xf2, 0x0f, 0x38, 0xf1, 0x03, 0xf4]),
+        // cmp rsi, rdi; crc32 eax, ecx; setb dl; setz dh; hlt
+        ("flags kept", &[0x48, 0x39, 0xfe, 0xf2, 0x0f, 0x38, 0xf1, 0xc1,
+            0x0f, 0x92, 0xc2, 0x0f, 0x94, 0xc6, 0xf4]),
+    ];
+    let values = [0u64, 1, 0xff, 0x8000_0000, u64::MAX, 0xdead_beef_0bad_f00d];
+    for (name, code) in forms {
+        for &value in &values {
+            let result = std::panic::catch_unwind(|| {
+                check_hot_with(code, |harness| {
+                    seed_registers_and_memory(harness);
+                    harness.cpu.gpr[0] = value.rotate_left(7) ^ 0xffff_ffff_0000_0000;
+                    harness.cpu.gpr[1] = value;
+                    harness.cpu.gpr[9] = !value;
+                    harness.cpu.gpr[10] = value << 3;
+                    let address = harness.cpu.gpr[3];
+                    harness.write(address, &value.to_le_bytes());
+                });
+            });
+            if let Err(panic) = result {
+                eprintln!("case `{name}`, value {value:#x}");
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+}

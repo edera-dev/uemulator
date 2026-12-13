@@ -581,6 +581,22 @@ pub(crate) fn host_has_lse() -> bool {
     }
 }
 
+/// Whether this host has FEAT_CRC32 (`crc32c*`), as every Apple chip and every Armv8.1 core
+/// does. Same detection as `host_has_rcpc`.
+pub(crate) fn host_has_crc32() -> bool {
+    if cfg!(target_feature = "crc") {
+        return true;
+    }
+    #[cfg(all(target_arch = "aarch64", not(freestanding)))]
+    {
+        std::arch::is_aarch64_feature_detected!("crc")
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(freestanding))))]
+    {
+        false
+    }
+}
+
 /// Maps an x86 condition code (low nibble of the Jcc opcode: O, NO, B, AE, E, NE, BE, A, S, NS,
 /// P, NP, L, GE, LE, G) to a test of the host NZCV flags, valid when they were set by the
 /// aarch64 instruction that corresponds to `kind`. `None` means the host flags cannot express it
@@ -3669,6 +3685,27 @@ impl<'a> Gen<'a> {
         self.live = None;
     }
 
+    /// crc32: the CRC-32C of the source (a byte for f0, else the operand size) accumulated into
+    /// the low 32 bits of ModRM.reg, which gets the result zero-extended (to 64 bits too under
+    /// REX.W). `crc32c*` is the same function. No flags change, so `live` stays as it is.
+    fn crc32(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
+        let size = if insn.op == CRC32_BYTE {
+            1
+        } else {
+            insn.opsize
+        };
+        if insn.md == MODRM_MOD_REGISTER {
+            let (reg, high) = Self::named_register(insn, insn.rm, size);
+            self.read_reg(0, reg, high);
+        } else {
+            self.effective_address(insn, next_rip, ADDRESS);
+            self.mem_load(0, size, false, insn_index, rip);
+        }
+        self.load_gpr(1, insn.reg);
+        self.asm.crc32c(1, 1, 0, size);
+        self.store_gpr(insn.reg, 1);
+    }
+
     /// popcnt of a 32- or 64-bit operand. aarch64 has no general-register popcount before
     /// FEAT_CSSC, so the count goes through v0: per-byte `cnt`, then `addv` sums the bytes. Every
     /// arithmetic flag is cleared but ZF, which reports a zero source. No lazy record has that
@@ -4598,6 +4635,17 @@ impl<'a> Gen<'a> {
                     }
                     _ => return false,
                 }
+            }
+            // crc32 r, r/m8 and r, r/m16/32/64 (F2), on the host's own crc32c
+            CRC32_BYTE | CRC32
+                if !insn.vex
+                    && !insn.evex
+                    && !insn.lock
+                    && memory_ok
+                    && insn.rep == PREFIX_F2
+                    && host_has_crc32() =>
+            {
+                self.crc32(&insn, next_rip, insn_index, rip);
             }
             // adcx (66) and adox (F3) r, r/m at 32 and 64 bits. The 66 is part of the opcode, so
             // the operand size is 64 with REX.W and 32 otherwise.
