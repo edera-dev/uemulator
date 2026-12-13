@@ -97,5 +97,5 @@ Each item names where the work goes and how to know it is right. The method thro
 ### Checks not yet done
 
 - The x86-64 FMA path (`fma231` encodings, used only with host FMA3) has never run on this machine: Rosetta lacks FMA3. CI's Linux runner, when its CPU has FMA3 (GitHub's normally do), runs `diff_float` with it; read that job's log for the FMA tables after changing it.
-- Mutation checks of the packed conversions on aarch64 that were not finished: DoubleToInt limit at 2^31, SingleToDouble NaN bound, swapping FCVTZS and FCVTNS, the truncating guard removed, SINGLE_TWO_POW_31 off by one ulp, the denormal `bic` removed, Compare Less lowered as FCMGE, Always lowered as zero, and the `!rounds` NaN check disabled. Each must make `packed_conversions_match_the_interpreter` or `compares_match_the_interpreter` fail.
+- Done: the packed conversion and compare mutations on aarch64 all fail a test now; `the_dword_conversions_refuse_two_to_the_31` and the extra edge operands (the smallest-payload signaling NaN, exactly 2^31 and 2^63) were what two of them needed.
 - `node hack/wasm/boot.mjs` on a real kernel with the wasm build (`hack/web.sh` first), to time the cache and float forms on a whole boot, and a `--verify` boot through a real userland that uses AVX2 (the Debian installer boots in lockstep without a divergence, but uses little vector code).
