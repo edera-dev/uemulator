@@ -991,6 +991,23 @@ pub(crate) struct Gen<'a> {
 }
 
 /// The register embedded in the low three opcode bits (push/pop/mov r, imm), extended by REX.B.
+/// Whether this host has POPCNT (every x86-64 CPU since 2008 does, but the x86-64 baseline does
+/// not promise it). A freestanding build (the UEFI app) without the target feature asks nothing
+/// and leaves guest popcnt to the interpreter.
+fn host_has_popcnt() -> bool {
+    if cfg!(target_feature = "popcnt") {
+        return true;
+    }
+    #[cfg(not(freestanding))]
+    {
+        std::arch::is_x86_feature_detected!("popcnt")
+    }
+    #[cfg(freestanding)]
+    {
+        false
+    }
+}
+
 fn opcode_register(insn: &Insn) -> u8 {
     (insn.op as u8 & OPCODE_REG_MASK) | ((insn.rex & GUEST_REX_B) << REX_B_REG_SHIFT)
 }
@@ -3281,6 +3298,33 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
+    /// popcnt of a 32- or 64-bit operand on the host's POPCNT. As on aarch64 the flags (all clear
+    /// but ZF, for a zero source) go straight into `Cpu::eflags`: no lazy record has them.
+    fn popcnt(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
+        let (count, flags) = (SCRATCH_C, SCRATCH_D);
+        self.bmi_source(insn, next, insn_index, rip);
+        // A 16-bit source arrives zero-extended, so the 32-bit count is the 16-bit one.
+        self.a.popcnt_rr(count, ACC, insn.opsize == 8);
+        self.a.setcc(E, ACC);
+        self.write_reg(insn.reg, false, insn.opsize, count);
+        self.only_zero_flag(ACC, flags);
+    }
+
+    /// The flags of popcnt, with the host ZF of the result already in the low byte
+    /// of `zero` (`setcc`): ZF from it, every other arithmetic flag clear. No lazy record makes a
+    /// zero result with PF clear, so they go straight into `Cpu::eflags`.
+    fn only_zero_flag(&mut self, zero: u8, flags: u8) {
+        self.a.ext_rr(zero, zero, 1, false);
+        self.a.shift_ri(SHL, zero, ZF.trailing_zeros() as u8, false);
+        self.a.ld(flags, mem(CPU, EFLAGS));
+        self.a.alu_ri(AND, flags, !(ARITH as i32), true);
+        self.a.alu_rr(OR, flags, zero, true);
+        self.a.st(mem(CPU, EFLAGS), flags, 8);
+        self.a.mov_imm(VALUE, LazyFlagsOp::Eflags as u64);
+        self.a.st(mem(CPU, LAZY_OP), VALUE, 1);
+        self.live = false;
+    }
+
     /// `shld`/`shrd r/m, r, imm8` at 32 and 64 bits with a count of 1 to the width minus 1, as on
     /// aarch64. The host instruction gives the value and CF; OF (defined by the host for a count
     /// of 1 only) is the sign change, worked out from the original operand.
@@ -3998,6 +4042,10 @@ impl<'a> Gen<'a> {
                     _ => BitScan::Lzcnt,
                 };
                 self.bit_scan(&insn, scan, next, insn_index, rip);
+            }
+            // popcnt r, r/m at 32 and 64 bits (F3), on the host's own where it has one
+            0x1b8 if (wide || word) && insn.rep == PREFIX_F3 && host_has_popcnt() => {
+                self.popcnt(&insn, next, insn_index, rip);
             }
             // BMI1/BMI2 (VEX.LZ, map 0f38): shlx/shrx/sarx f7 with 66/F2/F3, bzhi f5, andn f2,
             // the blsr/blsmsk/blsi group f3 and mulx f6. bextr, pdep and pext go to the

@@ -1265,6 +1265,12 @@ impl Asm {
         self.op_rr(false, w, false, &[0x0f, 0xbc], d, s);
     }
 
+    /// `d = number of set bits of s` (the host's POPCNT); ZF is set when `s` is zero.
+    pub fn popcnt_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.code.push(MANDATORY_PREFIX_F3);
+        self.op_rr(false, w, false, &[0x0f, 0xb8], d, s);
+    }
+
     /// `d = index of the highest set bit of s`; ZF is set (and `d` undefined) when `s` is zero.
     pub fn bsr_rr(&mut self, d: u8, s: u8, w: bool) {
         self.op_rr(false, w, false, &[0x0f, 0xbd], d, s);
@@ -7337,6 +7343,8 @@ fn sized_unary_and_conditional_forms_match_the_assembler() {
         ("bsf r10d, edx", |a| a.bsf_rr(R10, RDX, false), &[0x44, 0x0f, 0xbc, 0xd2]),
         ("bsr rax, r9", |a| a.bsr_rr(RAX, R9, true), &[0x49, 0x0f, 0xbd, 0xc1]),
         ("bsr r10d, edx", |a| a.bsr_rr(R10, RDX, false), &[0x44, 0x0f, 0xbd, 0xd2]),
+        ("popcnt rax, r9", |a| a.popcnt_rr(RAX, R9, true), &[0xf3, 0x49, 0x0f, 0xb8, 0xc1]),
+        ("popcnt r10d, edx", |a| a.popcnt_rr(R10, RDX, false), &[0xf3, 0x44, 0x0f, 0xb8, 0xd2]),
         ("cmove eax, ecx", |a| a.cmov_rr(E, RAX, RCX, false), &[0x0f, 0x44, 0xc1]),
         ("cmovne rax, r9", |a| a.cmov_rr(NE, RAX, R9, true), &[0x49, 0x0f, 0x45, 0xc1]),
         ("cmovl r10d, edx", |a| a.cmov_rr(CONDITION_L, R10, RDX, false), &[0x44, 0x0f, 0x4c, 0xd2]),
