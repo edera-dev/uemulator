@@ -789,3 +789,84 @@ fn strlen_style_scan_loop() {
         harness.cpu.gpr[7] = SCRATCH + 0x1000;
     });
 }
+
+/// The register forms of the float arithmetic run through `helper_exec`'s shortcut past
+/// `Cpu::exec` (`Cpu::exec_sse_float_register`), which has to keep every exception `exec`
+/// raises for them: #NM under CR0.TS, #UD without OSFXSR, #XM or #UD for an unmasked flag.
+#[test]
+fn sse_float_register_forms_match_the_interpreter_with_every_exception() {
+    use crate::cpu::CR0_TS;
+    // addps xmm0, xmm1; mulpd xmm2, xmm3; subss xmm4, xmm5; divsd xmm6, xmm7; minps xmm0, xmm2
+    // maxsd xmm1, xmm3; sqrtpd xmm5, xmm6; addsd xmm8, xmm9; hlt
+    const FLOAT_OPS: [u8; 32] = [
+        0x0f, 0x58, 0xc1, 0x66, 0x0f, 0x59, 0xd3, 0xf3, 0x0f, 0x5c, 0xe5, 0xf2, 0x0f, 0x5e, 0xf7,
+        0x0f, 0x5d, 0xc2, 0xf2, 0x0f, 0x5f, 0xcb, 0x66, 0x0f, 0x51, 0xee, 0xf2, 0x45, 0x0f, 0x58,
+        0xc1, 0xf4,
+    ];
+    const MXCSR_DEFAULT: u32 = 0x1f80;
+    const MXCSR_PRECISION_MASK: u32 = 1 << 12;
+    const VECTOR_UD: u8 = 6;
+    const VECTOR_NM: u8 = 7;
+    const VECTOR_XM: u8 = 19;
+    const ONE_POINT_ONE_SINGLE: u32 = 0x3f8c_cccd;
+    const POINT_THREE_DOUBLE: u64 = 0x3fd3_3333_3333_3333;
+    // A quiet NaN, a denormal, +0, -infinity in single lanes; a signaling NaN and the smallest
+    // denormal in double lanes.
+    const SPECIAL_SINGLES: u128 = 0xff80_0000_0000_0000_0000_0001_7fc0_0001;
+    const SPECIAL_DOUBLES: u128 = 0x7ff0_0000_0000_0001_0000_0000_0000_0001;
+    let ordinary = |harness: &mut Harness| {
+        sse_setup(harness);
+        for (index, xmm) in harness.cpu.xmm.iter_mut().enumerate() {
+            *xmm = if index % 2 == 0 {
+                (ONE_POINT_ONE_SINGLE as u128) * 0x0000_0001_0000_0001_0000_0001_0000_0001
+            } else {
+                (POINT_THREE_DOUBLE as u128) * (1 | 1 << 64)
+            };
+        }
+    };
+    let fault = |vector| Stop::Fault {
+        vector,
+        error_code: None,
+        software: false,
+    };
+    check_with(&FLOAT_OPS, ordinary);
+    check_with(&FLOAT_OPS, |harness| {
+        ordinary(harness);
+        for (index, xmm) in harness.cpu.xmm.iter_mut().enumerate() {
+            *xmm ^= if index % 3 == 0 {
+                SPECIAL_SINGLES
+            } else {
+                SPECIAL_DOUBLES
+            };
+        }
+    });
+    let unmasked = |harness: &mut Harness| {
+        ordinary(harness);
+        harness.cpu.mxcsr = MXCSR_DEFAULT & !MXCSR_PRECISION_MASK;
+    };
+    check_stop_with(&FLOAT_OPS, unmasked, fault(VECTOR_XM));
+    check_stop_with(
+        &FLOAT_OPS,
+        |harness| {
+            unmasked(harness);
+            harness.cpu.cr4 &= !CR4_OSXMMEXCPT;
+        },
+        fault(VECTOR_UD),
+    );
+    check_stop_with(
+        &FLOAT_OPS,
+        |harness| {
+            ordinary(harness);
+            harness.cpu.cr4 &= !CR4_OSFXSR;
+        },
+        fault(VECTOR_UD),
+    );
+    check_stop_with(
+        &FLOAT_OPS,
+        |harness| {
+            ordinary(harness);
+            harness.cpu.cr0 |= CR0_TS;
+        },
+        fault(VECTOR_NM),
+    );
+}

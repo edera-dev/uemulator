@@ -8,7 +8,7 @@
 use crate::prelude::*;
 
 use crate::cpu::Cpu;
-use crate::cpu::decode::Insn;
+use crate::cpu::decode::{CodeMode, Insn};
 use crate::cpu::exception::{Exception, VECTOR_PAGE_FAULT};
 
 /// Helper return value / low byte of the block exit code: nothing special happened.
@@ -48,6 +48,23 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
     cpu.rip = rip;
     if let Some(histogram) = cpu.helper_histogram.as_mut() {
         *histogram.entry(insn.histogram_key()).or_default() += 1;
+    }
+    // The register forms of the float arithmetic skip `Cpu::exec`'s prologue, which is most of
+    // their cost once the lanes run on the host (`docs/plans/31-host-fpu.md`). What the prologue
+    // does that they need is the SVM intercept check and the legacy-mode decode, hence the two
+    // conditions; they never lock, store or change a debug register, so none of the checks
+    // after `exec` below can fire for them either.
+    if insn.mode == CodeMode::Long64
+        && cpu.svm.guest.is_none()
+        && let Some(outcome) = cpu.exec_sse_float_register(insn)
+    {
+        return match outcome {
+            Ok(()) => STATUS_OK,
+            Err(exception) => {
+                cpu.pending = Some(exception);
+                STATUS_EXCEPTION
+            }
+        };
     }
     match cpu.exec(insn) {
         Ok(()) => {
