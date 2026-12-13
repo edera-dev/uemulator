@@ -656,6 +656,7 @@ impl Jit {
         let Some(indices) = state.page_blocks.remove(&ppn) else {
             return;
         };
+        let _writable = shared.exec_mem.writable();
         for index in indices {
             shared.valid[index as usize].store(0, Ordering::Release);
             let key = state.blocks[index as usize].key;
@@ -931,6 +932,8 @@ impl Jit {
         state.stats.flag_records_skipped += compiled.flag_records_skipped as u64;
         state.stats.total += insns.len() as u64;
         let block_offset = state.used_bytes;
+        // One lift of write protection for the block and every link patch below.
+        let _writable = shared.exec_mem.writable();
         shared.exec_mem.write_bytes(block_offset, &compiled.code);
         state.code_writes += 1;
         state.used_bytes += compiled.code.len();
