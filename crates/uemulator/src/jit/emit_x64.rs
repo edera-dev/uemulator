@@ -35,7 +35,7 @@ use super::vector::{
 };
 use super::x64::*;
 use crate::cpu::cet::Cet;
-use crate::cpu::decode::{EVEX_OP_FLAG, Insn, NO_REG, VEX_OP_FLAG};
+use crate::cpu::decode::{Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::flags::{
     AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, RF, SZP_CF_OF_SRC_CF_BIT, SZP_CF_OF_SRC_OF_BIT, VM, ZF,
 };
@@ -529,37 +529,6 @@ impl VectorCache {
     }
 }
 
-/// Whether an instruction leaves every vector register alone, so the cache may stay across it:
-/// the one-byte opcodes and the 0F general-register ones compilers put inside vector loops (the
-/// same list as `emit.rs`'s). Anything else the cache does not see (fxrstor, xrstor, movd, the
-/// vector forms compiled without the cache) empties it.
-fn leaves_vector_registers_alone(insn: &Insn) -> bool {
-    const MAP_SHIFT: u32 = 8;
-    const MAP_ONE_BYTE: u16 = 0;
-    const MAP_0F: u16 = 1;
-    if insn.op & (VEX_OP_FLAG | EVEX_OP_FLAG) != 0 {
-        return false;
-    }
-    let opcode = insn.op & 0xff;
-    match insn.op >> MAP_SHIFT {
-        MAP_ONE_BYTE => true,
-        // cmov, jcc, setcc, cpuid, bt/bts/btr/btc, shld/shrd, imul, cmpxchg, movzx, popcnt,
-        // bsf/bsr, movsx, xadd, bswap, nop r/m
-        MAP_0F => matches!(
-            opcode,
-            0x1f | 0x40..=0x4f
-                | 0x80..=0x9f
-                | 0xa2..=0xa5
-                | 0xab..=0xad
-                | 0xaf..=0xb3
-                | 0xb6..=0xbf
-                | 0xc0
-                | 0xc1
-                | 0xc8..=0xcf
-        ),
-        _ => false,
-    }
-}
 const _: () = assert!(
     PAGE_BASE_SLOT >= OUT + 8
         && VALID_SLOT + 8 <= CARRY_IN_SLOT
@@ -954,7 +923,7 @@ impl<'a> Gen<'a> {
     fn after_instruction(&mut self, index: usize, calls_before: u32) {
         let uses_cache = core::mem::take(&mut self.uses_vector_cache);
         if self.calls != calls_before
-            || !(uses_cache || leaves_vector_registers_alone(&self.insns[index]))
+            || !(uses_cache || super::vector::leaves_vector_registers_alone(&self.insns[index]))
         {
             self.vector_cache.clear();
         }
