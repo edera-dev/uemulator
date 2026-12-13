@@ -190,6 +190,14 @@ fn xor_32_bit_self_zeroes_the_whole_register() {
 }
 
 #[test]
+fn narrow_xor_with_itself_keeps_the_rest_of_the_register_and_feeds_a_branch() {
+    // xor al, al; xor ah, ah; xor cx, cx; xor ah, al; jz +1; hlt; hlt
+    check(&[
+        0x30, 0xc0, 0x30, 0xe4, 0x66, 0x31, 0xc9, 0x30, 0xc4, 0x74, 0x01, 0xf4, 0xf4,
+    ]);
+}
+
+#[test]
 fn test_register_and_memory_forms() {
     // test rax, rcx; test eax, 0x80000000; test al, 0x80; test [rbx], rax
     // test dword ptr [rbx], 0x1; test byte ptr [rbx], 0xff; test ax, 0x8000; hlt
