@@ -251,8 +251,8 @@ const VEX_BMI_MULX: u16 = VEX_OP_FLAG | 0x2f6;
 const ADCX_ADOX: u16 = 0x2f6;
 /// `Insn::rep` for an F3 and an F2 prefix (also the mandatory prefixes of SSE and VEX forms).
 const PREFIX_F3: u8 = 1;
-/// The widest access `ldar`/`stlr` make, so the widest that must be aligned with
-/// `Gen::ordered_memory`.
+/// The widest access `ldar`/`stlr` make, so the widest that can stay inline with
+/// `Gen::ordered_memory` (aligned, or with `Gen::lse2` inside one granule).
 const MAX_ORDERED_ACCESS_BYTES: u8 = 8;
 /// The granule FEAT_LSE2 keeps a misaligned acquire or release inside (`Gen::lse2`); as a mask
 /// it is the bit an access's first and last byte differ in when it crosses one.
@@ -646,8 +646,8 @@ pub(crate) struct Gen<'a> {
     skip_flag_record: bool,
     /// Flag records left out, for `JitStats`.
     pub flag_records_skipped: u32,
-    /// Guest loads are acquires and stores are releases, and only naturally aligned accesses stay
-    /// inline: x86 is TSO, and plain aarch64 loads and stores are not, which breaks a guest spin
+    /// Guest loads are acquires and stores are releases, and only naturally aligned accesses (or,
+    /// with `lse2`, ones inside a 16-byte granule) stay inline, the rest fault: x86 is TSO, and plain aarch64 loads and stores are not, which breaks a guest spin
     /// lock (a plain store releases it) once another vCPU runs on another host core.
     pub ordered_memory: bool,
     /// Ordered loads are `ldapr` instead of `ldar` (`host_has_rcpc`).

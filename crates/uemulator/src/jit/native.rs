@@ -162,7 +162,8 @@ pub(crate) struct CompiledBlock {
     pub inlined: u32,
     /// Offset of the entry the run loop and the chain stub use. Everything before it is the
     /// `link_addr` entry's checks (`icount` against `next_event`, `block_exit_requested`), which
-    /// those two callers have already done; a direct link skips the stub and so must do them.
+    /// those two callers have already done. A direct link enters at `link_addr` and so makes
+    /// them, unless it cannot close a cycle (`LinkSite::unchecked`), which enters here too.
     pub body_offset: u32,
     pub links: Vec<LinkSite>,
     /// Flag records the block leaves out because a later instruction overwrites them.
@@ -656,6 +657,9 @@ impl Jit {
         let Some(indices) = state.page_blocks.remove(&ppn) else {
             return;
         };
+        // Declared after `state` so it drops first: the scope's flag is shared, but write
+        // protection is per thread, and a scope still open when the lock passes to another thread
+        // would let that thread's writes skip lifting it (SIGBUS on macOS).
         let _writable = shared.exec_mem.writable();
         for index in indices {
             shared.valid[index as usize].store(0, Ordering::Release);
@@ -932,7 +936,8 @@ impl Jit {
         state.stats.flag_records_skipped += compiled.flag_records_skipped as u64;
         state.stats.total += insns.len() as u64;
         let block_offset = state.used_bytes;
-        // One lift of write protection for the block and every link patch below.
+        // One lift of write protection for the block and every link patch below; it must drop
+        // before `state` releases the lock (see `invalidate_page`).
         let _writable = shared.exec_mem.writable();
         shared.exec_mem.write_bytes(block_offset, &compiled.code);
         state.code_writes += 1;

@@ -126,6 +126,38 @@ fn rep_stos_marks_every_page_it_fills() {
     }
 }
 
+/// Backward (DF = 1) `rep stosb` and `rep movsb` over two pages, which `Cpu::rep_bulk` writes a
+/// page at a time downward from `rdi`: both pages and only them are marked.
+#[test]
+fn backward_rep_stos_and_movs_mark_every_page_they_write() {
+    // std; mov ecx, 0x2000; rep stosb; cld; hlt
+    const FILL_BACKWARD: [u8; 10] = [0xfd, 0xb9, 0x00, 0x20, 0x00, 0x00, 0xf3, 0xaa, 0xfc, 0xf4];
+    // std; mov ecx, 0x2000; rep movsb; cld; hlt
+    const COPY_BACKWARD: [u8; 10] = [0xfd, 0xb9, 0x00, 0x20, 0x00, 0x00, 0xf3, 0xa4, 0xfc, 0xf4];
+    const LAST_BYTE: u64 = FIRST + 0x2fff;
+    for (code, name) in [(FILL_BACKWARD, "stos"), (COPY_BACKWARD, "movs")] {
+        for jit in [false, true] {
+            let mut h = Harness::new(&code);
+            if jit && !h.enable_jit() {
+                continue;
+            }
+            h.cpu.gpr[RDI] = LAST_BYTE;
+            h.cpu.gpr[RSI] = UNTOUCHED + 0x1fff;
+            h.cpu.gpr[RAX] = 0x5a;
+            arm(&mut h.cpu);
+            h.run_to_halt();
+            assert!(
+                dirty(&h.cpu, FIRST + 0x1000) && dirty(&h.cpu, FIRST + 0x2000),
+                "{name} jit {jit}"
+            );
+            assert!(
+                !dirty(&h.cpu, FIRST) && !dirty(&h.cpu, FIRST + 0x3000),
+                "{name} jit {jit}"
+            );
+        }
+    }
+}
+
 /// The walker's Accessed and Dirty updates write the page tables.
 #[test]
 fn page_table_accessed_and_dirty_updates_mark_the_table() {
