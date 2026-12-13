@@ -83,6 +83,7 @@ pub(crate) mod op {
     pub const I32_OR: u8 = 0x72;
     pub const I32_XOR: u8 = 0x73;
     pub const I32_SHL: u8 = 0x74;
+    pub const I32_SHR_U: u8 = 0x76;
     pub const I32_ROTL: u8 = 0x77;
     pub const I32_ROTR: u8 = 0x78;
     pub const I64_CLZ: u8 = 0x79;

@@ -382,10 +382,8 @@ pub(crate) fn is_conditional_branch(insn: &Insn) -> bool {
 
 /// `crc32 r, r/m8` and `crc32 r, r/m16/32/64` (F2 0f38 f0/f1; without F2 the opcodes are movbe).
 /// The native generators lower them to the host's own CRC-32C instruction; WebAssembly has none,
-/// so there they stay in the interpreter.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+/// so its generator looks the bytes up in the interpreter's tables (`cpu::crc32c_tables`).
 pub(crate) const CRC32_BYTE: u16 = 0x2f0;
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const CRC32: u16 = 0x2f1;
 
 /// The operand size of a memory read-modify-write the generators lower (`memory_rmw_op`): the

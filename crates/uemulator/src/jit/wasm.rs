@@ -250,6 +250,7 @@ fn addrs(shared: &SharedJit) -> Addrs {
         chain_link: shared.chain_link_slot,
         valid: shared.valid.as_ptr() as usize as u32,
         simd: shared.simd,
+        crc32c_tables: crate::cpu::crc32c_tables().as_ptr() as usize as u32,
     }
 }
 

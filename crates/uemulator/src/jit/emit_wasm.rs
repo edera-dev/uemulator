@@ -348,6 +348,9 @@ pub(crate) struct Addrs {
     pub valid: u32,
     /// The host compiles fixed-width SIMD, which the vector lowerings other than moves need.
     pub simd: bool,
+    /// Address of the CRC-32C slicing-by-4 tables (`cpu::crc32c_tables`, 1 KiB each, the byte
+    /// table first) that crc32 looks bytes up in.
+    pub crc32c_tables: u32,
 }
 
 /// A link cell: where a block's exit to a fixed address in its own page remembers the block it
@@ -5741,6 +5744,98 @@ impl<'a> Gen<'a> {
         self.only_zero_flag(VALUE);
     }
 
+    /// crc32 r, r/m: wasm has no CRC instruction, so the source goes through the reflected
+    /// CRC-32C tables (`Addrs::crc32c_tables`): a byte or word a byte at a time,
+    /// `crc = table0[(crc ^ byte) & 0xff] ^ crc >> 8`, and each 32-bit half of a wider source in
+    /// one step, `w = crc ^ half; crc = table3[w & 0xff] ^ table2[w >> 8 & 0xff] ^ ...`, four
+    /// lookups that do not wait on each other. The CRC runs in the i32 local `SLOT` (free once
+    /// the load is done): i64 arithmetic with a wrap per byte made the chain slower than the
+    /// interpreter's. The 32-bit result zero-extends into the destination; no flags change.
+    fn crc32(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
+        const TABLE_ENTRY_SHIFT: i32 = 2;
+        const TABLE_BYTES: u32 = 256 * 4;
+        const WORD_BYTES: u8 = 4;
+        let size = if insn.op == CRC32_BYTE {
+            1
+        } else {
+            insn.opsize
+        };
+        if insn.md == MODRM_MOD_REGISTER {
+            let (reg, high) = Self::named_register(insn, insn.rm, size);
+            self.read_reg(reg, high, size);
+        } else {
+            self.ea(insn, next);
+            self.mem_load(size, false, index, rip, false);
+        }
+        self.c.local_set(VALUE);
+        self.read_reg(insn.reg, false, 4);
+        self.c.op(op::I32_WRAP_I64).local_set(SLOT);
+        // The source bits from `shift` up, as an i32.
+        let source_from = |generator: &mut Self, shift: i64| {
+            generator.c.local_get(VALUE);
+            if shift > 0 {
+                generator.c.i64_const(shift).op(op::I64_SHR_U);
+            }
+            generator.c.op(op::I32_WRAP_I64);
+        };
+        // Entry `(w >> shift) & 0xff` of table `table`, with `w` in `SLOT`.
+        let lookup = |generator: &mut Self, table: u32, shift: i32| {
+            generator.c.local_get(SLOT);
+            if shift > 0 {
+                generator.c.i32_const(shift).op(op::I32_SHR_U);
+            }
+            generator
+                .c
+                .i32_const(u8::MAX as i32)
+                .op(op::I32_AND)
+                .i32_const(TABLE_ENTRY_SHIFT)
+                .op(op::I32_SHL)
+                .mem(
+                    op::I32_LOAD,
+                    generator.addrs.crc32c_tables + table * TABLE_BYTES,
+                );
+        };
+        if size >= WORD_BYTES {
+            for word in 0..(size / WORD_BYTES) as i64 {
+                self.c.local_get(SLOT);
+                source_from(self, 32 * word);
+                self.c.op(op::I32_XOR).local_set(SLOT);
+                // The lowest byte has the most bytes after it, so the highest table.
+                for byte in 0..WORD_BYTES as u32 {
+                    lookup(self, WORD_BYTES as u32 - 1 - byte, 8 * byte as i32);
+                    if byte > 0 {
+                        self.c.op(op::I32_XOR);
+                    }
+                }
+                self.c.local_set(SLOT);
+            }
+        } else {
+            for byte in 0..size as i64 {
+                // Only this byte goes in: the bits above it are still to come and would
+                // otherwise spoil `crc >> 8`.
+                self.c.local_get(SLOT);
+                source_from(self, 8 * byte);
+                self.c
+                    .i32_const(u8::MAX as i32)
+                    .op(op::I32_AND)
+                    .op(op::I32_XOR)
+                    .local_set(SLOT);
+                lookup(self, 0, 0);
+                self.c
+                    .local_get(SLOT)
+                    .i32_const(8)
+                    .op(op::I32_SHR_U)
+                    .op(op::I32_XOR)
+                    .local_set(SLOT);
+            }
+        }
+        self.c
+            .local_get(SLOT)
+            .op(op::I64_EXTEND_I32_U)
+            .local_set(SCRATCH);
+        self.write_reg(insn.reg, false, 8, SCRATCH);
+    }
+
     /// The flags of popcnt: ZF from the local `result`, every other arithmetic flag
     /// clear. No lazy record makes a zero result with PF clear, so they go straight into
     /// `Cpu::eflags`.
@@ -6649,6 +6744,10 @@ impl<'a> Gen<'a> {
                     }
                     _ => return false,
                 }
+            }
+            // crc32 r, r/m8 and r, r/m16/32/64 (F2), through the CRC-32C tables
+            CRC32_BYTE | CRC32 if !insn.vex && !insn.evex && plain && insn.rep == PREFIX_F2 => {
+                self.crc32(&insn, next, k, rip);
             }
             // adcx (66) and adox (F3) r, r/m at 32 and 64 bits
             ADCX_ADOX

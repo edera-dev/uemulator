@@ -25,7 +25,31 @@ const fn crc32c_byte_table() -> [u32; 256] {
     table
 }
 
-static CRC32C_TABLE: [u32; 256] = crc32c_byte_table();
+/// Slicing-by-4 tables: table `n` at byte `k` is the CRC of `k` followed by `n` zero bytes, so
+/// a 32-bit word xored into the CRC folds in as four independent lookups, one per table, instead
+/// of a chain of four. Table 0 is the plain byte table.
+const fn crc32c_sliced_tables() -> [[u32; 256]; 4] {
+    let mut tables = [crc32c_byte_table(); 4];
+    let mut table = 1;
+    while table < 4 {
+        let mut byte = 0;
+        while byte < 256 {
+            let previous = tables[table - 1][byte];
+            tables[table][byte] = (previous >> 8) ^ tables[0][(previous & 0xff) as usize];
+            byte += 1;
+        }
+        table += 1;
+    }
+    tables
+}
+
+const SLICED_TABLES: [[u32; 256]; 4] = crc32c_sliced_tables();
+
+pub(in crate::cpu) static CRC32C_TABLE: [u32; 256] = SLICED_TABLES[0];
+
+/// For the WebAssembly JIT's crc32, which has no CRC instruction (`cpu::crc32c_tables`).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(in crate::cpu) static CRC32C_SLICED_TABLES: [[u32; 256]; 4] = SLICED_TABLES;
 
 /// Accumulates the low `bytes` bytes of `data` (least significant byte first) into `crc`: one
 /// host instruction where there is one (aarch64's `crc32c*` is the same reflected CRC-32C with no
