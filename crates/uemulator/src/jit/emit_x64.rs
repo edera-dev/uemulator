@@ -26,6 +26,13 @@ use core::mem::{offset_of, size_of};
 
 use super::helpers::*;
 use super::native::{LinkSite, ResolveTarget};
+use super::vector::{
+    CompareRelation, ConvertForm, ConvertOp, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED,
+    ElementShift, FloatForm, FloatOp, FusedOrder, MXCSR_HOST_EXACT, MXCSR_HOST_EXACT_BITS,
+    MXCSR_PRECISION_FLAG, MXCSR_PRECISION_MASK, SHUFFLE_SECOND, SHUFFLE_ZERO,
+    SINGLE_INFINITY_DOUBLED, SINGLE_MIN_NORMAL_DOUBLED, ScalarFloatForm, ScalarFloatOp, Shuffle,
+    ShuffleOperand, ShuffleSource, convert_form, float_form, legacy_form, scalar_float_form,
+};
 use super::x64::*;
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{Insn, NO_REG, VEX_OP_FLAG};
@@ -69,6 +76,7 @@ const XMM: i32 = offset_of!(Cpu, xmm) as i32;
 const OPMASK: i32 = offset_of!(Cpu, opmask) as i32;
 const OPMASK_SIZE: i32 = size_of::<u64>() as i32;
 const XCR0: i32 = offset_of!(Cpu, xcr0) as i32;
+const MXCSR: i32 = offset_of!(Cpu, mxcsr) as i32;
 /// What `Cpu::evex_gate` requires of XCR0: the SSE, AVX and AVX-512 state components.
 const XCR0_EVEX_STATE: u64 = XCR0_SSE | XCR0_AVX | XCR0_AVX512;
 const XCR0_VEX_STATE: u64 = XCR0_SSE | XCR0_AVX;
@@ -107,6 +115,214 @@ const HOST_XMM_DST: u8 = 0;
 const HOST_XMM_SRC: u8 = 1;
 /// Holds zero while a vector is compared against it (`vptestmb`) or stored over upper lanes.
 const HOST_XMM_ZERO: u8 = 2;
+/// Where `Gen::float_vector` gathers the elements its domain checks refuse (all ones).
+const FLOAT_REFUSED: u8 = 5;
+/// pabsb, pabsw, pabsd by element size.
+const PABS_OPCODES: [u8; 3] = [OPCODE38_PABSB, OPCODE38_PABSW, OPCODE38_PABSD];
+
+/// The SSE extensions past SSE2 (which every x86-64 has) that the lane engine's lowerings use,
+/// read once per `Jit` with cpuid (`arch_x64::addrs`; executing cpuid per block would be a VM
+/// exit each time under a hypervisor). A form whose host instruction is missing is not lowered
+/// (`Gen::lane_form_supported`) and runs in the interpreter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HostVectorFeatures {
+    pub ssse3: bool,
+    pub sse41: bool,
+    pub sse42: bool,
+    /// FMA3 with the OS keeping the AVX state (its VEX encoding is #UD otherwise).
+    pub fma: bool,
+}
+
+impl HostVectorFeatures {
+    #[cfg(test)]
+    pub const SSE2_ONLY: Self = HostVectorFeatures {
+        ssse3: false,
+        sse41: false,
+        sse42: false,
+        fma: false,
+    };
+
+    pub fn detect() -> Self {
+        // CPUID.01H:ECX (SDM Vol. 2A, CPUID, "Feature Information Returned in the ECX Register").
+        const CPUID_FEATURES: u32 = 1;
+        const ECX_SSSE3: u32 = 1 << 9;
+        const ECX_SSE41: u32 = 1 << 19;
+        const ECX_SSE42: u32 = 1 << 20;
+        const ECX_FMA: u32 = 1 << 12;
+        const ECX_OSXSAVE: u32 = 1 << 27;
+        let ecx = core::arch::x86_64::__cpuid(CPUID_FEATURES).ecx;
+        let avx_state = ecx & ECX_OSXSAVE != 0 && {
+            const AVX_STATE: u64 = XCR0_SSE | XCR0_AVX;
+            // SAFETY: CR4.OSXSAVE is set (CPUID.01H:ECX.OSXSAVE), so xgetbv exists and XCR0 is
+            // readable at any privilege.
+            let xcr0 = unsafe { core::arch::x86_64::_xgetbv(0) };
+            xcr0 & AVX_STATE == AVX_STATE
+        };
+        HostVectorFeatures {
+            ssse3: ecx & ECX_SSSE3 != 0,
+            sse41: ecx & ECX_SSE41 != 0,
+            sse42: ecx & ECX_SSE42 != 0,
+            fma: ecx & ECX_FMA != 0 && avx_state,
+        }
+    }
+
+    fn has(self, isa: VectorIsa) -> bool {
+        match isa {
+            VectorIsa::Sse2 => true,
+            VectorIsa::Ssse3 => self.ssse3,
+            VectorIsa::Sse41 => self.sse41,
+            VectorIsa::Sse42 => self.sse42,
+            VectorIsa::Fma => self.fma,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VectorIsa {
+    Sse2,
+    Ssse3,
+    Sse41,
+    Sse42,
+    Fma,
+}
+
+/// A host instruction `d = d op s` on two xmm registers: `66 0f xx` (SSE2) or `66 0f 38 xx`
+/// (the later extensions).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HostVectorInstruction {
+    Sse2(u8),
+    Map38(VectorIsa, u8),
+}
+
+impl HostVectorInstruction {
+    fn isa(self) -> VectorIsa {
+        match self {
+            HostVectorInstruction::Sse2(_) => VectorIsa::Sse2,
+            HostVectorInstruction::Map38(isa, _) => isa,
+        }
+    }
+}
+
+/// The host instruction of a lane operation (`EvexKind::Alu`) on lanes of `1 << lane_log2`
+/// bytes, or `None` where SSE has none (the quadword min/max and multiplies, the arithmetic
+/// quadword shift of AVX-512), which then stays with the interpreter. Every one computes
+/// `first op second` into the first, as the guest names them: pandn is `!first & second` on both.
+fn lane_alu_instruction(op: VectorOp, lane_log2: u32) -> Option<HostVectorInstruction> {
+    use HostVectorInstruction::{Map38, Sse2};
+    use VectorIsa::{Sse41, Sse42};
+    let by_lane = |instructions: [Option<HostVectorInstruction>; 4]| {
+        instructions.get(lane_log2 as usize).copied().flatten()
+    };
+    match op {
+        VectorOp::And => Some(Sse2(OPCODE_PAND)),
+        VectorOp::AndNot => Some(Sse2(OPCODE_PANDN)),
+        VectorOp::Or => Some(Sse2(OPCODE_POR)),
+        VectorOp::Xor => Some(Sse2(OPCODE_PXOR)),
+        VectorOp::CompareEqual => by_lane([
+            Some(Sse2(OPCODE_PCMPEQB)),
+            Some(Sse2(OPCODE_PCMPEQW)),
+            Some(Sse2(OPCODE_PCMPEQD)),
+            Some(Map38(Sse41, OPCODE38_PCMPEQQ)),
+        ]),
+        VectorOp::CompareGreater => by_lane([
+            Some(Sse2(OPCODE_PCMPGTB)),
+            Some(Sse2(OPCODE_PCMPGTW)),
+            Some(Sse2(OPCODE_PCMPGTD)),
+            Some(Map38(Sse42, OPCODE38_PCMPGTQ)),
+        ]),
+        VectorOp::MinUnsigned => by_lane([
+            Some(Sse2(OPCODE_PMINUB)),
+            Some(Map38(Sse41, OPCODE38_PMINUW)),
+            Some(Map38(Sse41, OPCODE38_PMINUD)),
+            None,
+        ]),
+        VectorOp::MaxUnsigned => by_lane([
+            Some(Sse2(OPCODE_PMAXUB)),
+            Some(Map38(Sse41, OPCODE38_PMAXUW)),
+            Some(Map38(Sse41, OPCODE38_PMAXUD)),
+            None,
+        ]),
+        VectorOp::MinSigned => by_lane([
+            Some(Map38(Sse41, OPCODE38_PMINSB)),
+            Some(Sse2(OPCODE_PMINSW)),
+            Some(Map38(Sse41, OPCODE38_PMINSD)),
+            None,
+        ]),
+        VectorOp::MaxSigned => by_lane([
+            Some(Map38(Sse41, OPCODE38_PMAXSB)),
+            Some(Sse2(OPCODE_PMAXSW)),
+            Some(Map38(Sse41, OPCODE38_PMAXSD)),
+            None,
+        ]),
+        VectorOp::Add => by_lane([
+            Some(Sse2(OPCODE_PADDB)),
+            Some(Sse2(OPCODE_PADDW)),
+            Some(Sse2(OPCODE_PADDD)),
+            Some(Sse2(OPCODE_PADDQ)),
+        ]),
+        VectorOp::Subtract => by_lane([
+            Some(Sse2(OPCODE_PSUBB)),
+            Some(Sse2(OPCODE_PSUBW)),
+            Some(Sse2(OPCODE_PSUBD)),
+            Some(Sse2(OPCODE_PSUBQ)),
+        ]),
+        VectorOp::AddSaturateSigned => by_lane([
+            Some(Sse2(OPCODE_PADDSB)),
+            Some(Sse2(OPCODE_PADDSW)),
+            None,
+            None,
+        ]),
+        VectorOp::AddSaturateUnsigned => by_lane([
+            Some(Sse2(OPCODE_PADDUSB)),
+            Some(Sse2(OPCODE_PADDUSW)),
+            None,
+            None,
+        ]),
+        VectorOp::SubtractSaturateSigned => by_lane([
+            Some(Sse2(OPCODE_PSUBSB)),
+            Some(Sse2(OPCODE_PSUBSW)),
+            None,
+            None,
+        ]),
+        VectorOp::SubtractSaturateUnsigned => by_lane([
+            Some(Sse2(OPCODE_PSUBUSB)),
+            Some(Sse2(OPCODE_PSUBUSW)),
+            None,
+            None,
+        ]),
+        VectorOp::Average => by_lane([
+            Some(Sse2(OPCODE_PAVGB)),
+            Some(Sse2(OPCODE_PAVGW)),
+            None,
+            None,
+        ]),
+        VectorOp::MultiplyLow => by_lane([
+            None,
+            Some(Sse2(OPCODE_PMULLW)),
+            Some(Map38(Sse41, OPCODE38_PMULLD)),
+            None,
+        ]),
+        VectorOp::MultiplyHighSigned => Some(Sse2(OPCODE_PMULHW)),
+        VectorOp::MultiplyHighUnsigned => Some(Sse2(OPCODE_PMULHUW)),
+        VectorOp::MultiplyEvenUnsigned => Some(Sse2(OPCODE_PMULUDQ)),
+        VectorOp::MultiplyEvenSigned => Some(Map38(Sse41, OPCODE38_PMULDQ)),
+        VectorOp::MultiplyAddWords => Some(Sse2(OPCODE_PMADDWD)),
+        // The lane width is the source element's: words to bytes, dwords to words.
+        VectorOp::PackSigned => by_lane([
+            None,
+            Some(Sse2(OPCODE_PACKSSWB)),
+            Some(Sse2(OPCODE_PACKSSDW)),
+            None,
+        ]),
+        VectorOp::PackUnsigned => by_lane([
+            None,
+            Some(Sse2(OPCODE_PACKUSWB)),
+            Some(Map38(Sse41, OPCODE38_PACKUSDW)),
+            None,
+        ]),
+        VectorOp::MoveMask => None,
+    }
+}
 // `Seg` is not `repr(C)`; `offset_of!` and `size_of` still report the real layout.
 const SEG_BASE: i32 = (offset_of!(Cpu, seg) + offset_of!(Seg, base)) as i32;
 const SEG_SIZE: i32 = size_of::<Seg>() as i32;
@@ -214,7 +430,7 @@ const CROSS_PAGE_WORD_ALIGN: u64 = 8;
 /// 8 mod 16, so the frame must be 8 mod 16 for calls from blocks to see rsp 16-byte aligned (both
 /// ABIs require it). It also has to hold the 32 bytes of Win64 shadow space at the bottom, with
 /// the slow-path load result slot (`OUT`) above it. Shared with `arch_x64`.
-pub(crate) const FRAME: i32 = 72;
+pub(crate) const FRAME: i32 = LANE_STAGING_SLOT + LANE_STAGING_BYTES;
 /// Offset from rsp of the 8-byte slot holding the guest address of the page the running block
 /// belongs to (`rip & !0xfff`), where aarch64 keeps it in a register (`PAGE_BASE` in `emit.rs`;
 /// every host register here has a role). The trampoline sets it from `Cpu::rip`, the chain stub
@@ -231,8 +447,15 @@ pub(crate) const VALID_SLOT: i32 = 56;
 /// path of a preserving store parks the result in `SAVED_RESULT`, which is also
 /// `SAVED_CONDITION`, and the carry-in is only recorded (`LAZY_SRC2`) once the store succeeded.
 const CARRY_IN_SLOT: i32 = 64;
+/// Where `Gen::lane_rearrange` keeps the 128-bit lanes of a result while it still reads lanes of
+/// the destination (vpermq ymm1, ymm1): one per lane of a zmm. Only the host xmm registers below
+/// xmm6 are free to clobber on every ABI (Win64 and UEFI preserve xmm6-15), too few to hold them.
+const LANE_STAGING_SLOT: i32 = 72;
+const LANE_STAGING_BYTES: i32 = XMM_SIZE * VECTOR_LANES as i32;
 const _: () = assert!(
-    PAGE_BASE_SLOT >= OUT + 8 && VALID_SLOT + 8 <= CARRY_IN_SLOT && CARRY_IN_SLOT + 8 <= FRAME
+    PAGE_BASE_SLOT >= OUT + 8
+        && VALID_SLOT + 8 <= CARRY_IN_SLOT
+        && CARRY_IN_SLOT + 8 <= LANE_STAGING_SLOT
 );
 /// Offset from rsp of the 8-byte slot `helper_load_via_out` writes its result to. Above the shadow space so the
 /// callee cannot spill its register arguments over it.
@@ -426,6 +649,8 @@ pub(crate) struct Addrs {
     pub pause: u64,
     /// `helper_set_rotate_flags(cpu, packed CF/OF)`.
     pub rotate_flags: u64,
+    /// What the host has beyond SSE2, for the lane engine.
+    pub vector_features: HostVectorFeatures,
     pub exit_ok: u64,
     pub exit_fail: u64,
     /// The block-to-block transfer stub (see `arch_x64::chain_stub`), or 0 when chaining is off
@@ -3368,6 +3593,36 @@ impl<'a> Gen<'a> {
                 let form = partial_move(&insn).unwrap();
                 store = self.partial_move(&insn, form, next, insn_index, rip);
             }
+            // ucomis/comis and the scalar conversions in every encoding (`scalar_float`)
+            _ if plain && scalar_float_form(&insn).is_some() => {
+                let form = scalar_float_form(&insn).unwrap();
+                self.scalar_float(&insn, form, next, insn_index, rip);
+            }
+            // Packed conversions between dwords, singles and doubles (`float_convert`), where
+            // the host can check their operands
+            _ if plain
+                && convert_form(&insn).is_some_and(|form| self.convert_form_supported(&form)) =>
+            {
+                let form = convert_form(&insn).unwrap();
+                self.float_convert(&insn, form, next, insn_index, rip);
+            }
+            // Floating-point sqrt/add/mul/sub/min/div/max in every encoding and the FMAs
+            // (`float_vector`), where the host has the instructions
+            _ if plain
+                && float_form(&insn).is_some_and(|form| self.float_form_supported(&form)) =>
+            {
+                let form = float_form(&insn).unwrap();
+                self.float_vector(&insn, form, next, insn_index, rip);
+            }
+            // The legacy SSE forms of the lane engine (`vector::legacy_form`): arithmetic, packs,
+            // unpacks, shuffles, blends and shifts the paths above do not take, where the host
+            // has the instructions (a pshufd without SSSE3 still finds `whole_vector`)
+            _ if plain
+                && legacy_form(&insn).is_some_and(|form| self.lane_form_supported(&form)) =>
+            {
+                let form = legacy_form(&insn).unwrap();
+                store = self.evex(&insn, form, next, insn_index, rip);
+            }
             // The SHA extensions, pshufd, palignr, pshufb, the SSE2 integer instructions that
             // `vector_alu` leaves, pshuflw/pshufhw, pblendw, movhlps/movlhps: see `whole_vector`
             _ if plain && whole_vector(&insn).is_some() => {
@@ -3381,7 +3636,7 @@ impl<'a> Gen<'a> {
                 let Some(form) = evex_form(&insn) else {
                     return false;
                 };
-                if is_mem && !plain {
+                if is_mem && !plain || !self.lane_form_supported(&form) {
                     return false;
                 }
                 store = self.evex(&insn, form, next, insn_index, rip);
@@ -3463,8 +3718,11 @@ impl<'a> Gen<'a> {
     /// `Cpu::evex_gate` (`Avx512`): #UD without CR4.OSXSAVE or the state in XCR0, #NM under
     /// CR0.TS, jumping to the fallback so the interpreter raises the exception. A passed AVX-512
     /// check covers later AVX ones, not the reverse. Like the SSE gate it holds for the whole
-    /// block.
+    /// block. Legacy SSE forms of the lane engine (`VectorGate::Sse`) take the SSE gate instead.
     fn evex_entry(&mut self, gate: VectorGate, insn_index: u32, rip: u64) -> (Label, Label) {
+        if gate == VectorGate::Sse {
+            return self.sse_entry(insn_index, rip);
+        }
         let slow = self.a.label();
         let resume = self.a.label();
         self.slows.push(Slow {
@@ -3476,7 +3734,9 @@ impl<'a> Gen<'a> {
         });
         let (gated, state) = match gate {
             VectorGate::Avx512 => (self.evex_gated, XCR0_EVEX_STATE),
-            VectorGate::Avx => (self.vex_gated || self.evex_gated, XCR0_VEX_STATE),
+            VectorGate::Avx | VectorGate::Sse => {
+                (self.vex_gated || self.evex_gated, XCR0_VEX_STATE)
+            }
         };
         if !gated {
             self.vex_gated = true;
@@ -3605,9 +3865,23 @@ impl<'a> Gen<'a> {
     /// clear keep the old value, or become zero with EVEX.z. The mask bits of the lane become an
     /// all-ones-or-zero vector half by half through `OPMASK_EXPANSION`.
     fn commit_vector_lane(&mut self, insn: &Insn, element_log2: u32, register: u8, lane: u32) {
+        self.commit_vector_lane_from(HOST_XMM_DST, insn, element_log2, register, lane);
+    }
+
+    /// `commit_vector_lane` of host xmm register `value` (any but `HOST_XMM_SELECT` and
+    /// `HOST_XMM_OLD`, which the masked path uses), which a masked commit changes.
+    fn commit_vector_lane_from(
+        &mut self,
+        value: u8,
+        insn: &Insn,
+        element_log2: u32,
+        register: u8,
+        lane: u32,
+    ) {
+        debug_assert!(value != HOST_XMM_SELECT && value != HOST_XMM_OLD);
         let offset = vector_lane_offset(register, lane) as i32;
         if insn.evex_mask == 0 {
-            self.a.xmm_st(mem(CPU, offset), HOST_XMM_DST);
+            self.a.xmm_st(mem(CPU, offset), value);
             return;
         }
         let bits_per_half = 8 >> element_log2;
@@ -3630,19 +3904,918 @@ impl<'a> Gen<'a> {
         }
         self.a
             .xmm_op(OPCODE_PUNPCKLQDQ, HOST_XMM_SELECT, HOST_XMM_OLD);
-        // xmm0 = new & select, then merged with the old & !select unless zeroing
-        self.a.xmm_op(OPCODE_PAND, HOST_XMM_DST, HOST_XMM_SELECT);
+        // value = new & select, then merged with the old & !select unless zeroing
+        self.a.xmm_op(OPCODE_PAND, value, HOST_XMM_SELECT);
         if !insn.evex_zeroing {
             self.a.xmm_ld(HOST_XMM_OLD, mem(CPU, offset));
             self.a.xmm_op(OPCODE_PANDN, HOST_XMM_SELECT, HOST_XMM_OLD);
-            self.a.xmm_op(OPCODE_POR, HOST_XMM_DST, HOST_XMM_SELECT);
+            self.a.xmm_op(OPCODE_POR, value, HOST_XMM_SELECT);
         }
-        self.a.xmm_st(mem(CPU, offset), HOST_XMM_DST);
+        self.a.xmm_st(mem(CPU, offset), value);
     }
 
-    /// An inline AVX or AVX-512 instruction (`EvexForm`), as on aarch64: one 128-bit lane at a time
-    /// through host xmm0 and xmm1, loaded from and stored to `Cpu` per lane. Anything but the
-    /// plain forms and a clean fast path runs in the interpreter. A masked load reads the whole
+    /// Whether this backend lowers `form`: the host has the instructions it needs (SSSE3 for
+    /// the shuffles and pabs*, SSE4.1 or SSE4.2 for some lane operations) and SSE has the
+    /// operation at all. Checked before anything is emitted, so a `false` leaves the instruction
+    /// to the interpreter.
+    fn lane_form_supported(&self, form: &EvexForm) -> bool {
+        let features = self.addrs.vector_features;
+        match form.kind {
+            EvexKind::Alu { op, lane_log2 } => lane_alu_instruction(op, lane_log2)
+                .is_some_and(|instruction| features.has(instruction.isa())),
+            EvexKind::Shuffle(_) => features.has(VectorIsa::Ssse3),
+            EvexKind::Absolute { lane_log2 } => {
+                lane_log2 < PABS_OPCODES.len() as u32 && features.has(VectorIsa::Ssse3)
+            }
+            EvexKind::Shift {
+                shift,
+                element_log2,
+                ..
+            } => {
+                // No byte shifts, and no arithmetic quadword one before AVX-512.
+                matches!(element_log2, 1..=3)
+                    && !(shift == ElementShift::RightArithmetic && element_log2 == 3)
+            }
+            _ => true,
+        }
+    }
+
+    /// `xmm0 = xmm0 op xmm1` lane by lane (`lane_alu_instruction`, which `lane_form_supported`
+    /// vouched for).
+    fn lane_alu(&mut self, op: VectorOp, lane_log2: u32) {
+        match lane_alu_instruction(op, lane_log2) {
+            Some(HostVectorInstruction::Sse2(opcode)) => {
+                self.a.xmm_op(opcode, HOST_XMM_DST, HOST_XMM_SRC)
+            }
+            Some(HostVectorInstruction::Map38(_, opcode)) => {
+                self.a.xmm_op38(opcode, HOST_XMM_DST, HOST_XMM_SRC)
+            }
+            None => unreachable!("{op:?} on lanes of log2 {lane_log2} is not lowered"),
+        }
+    }
+
+    /// Loads 128-bit lane `source.lane` of an operand of a lane-engine instruction into host xmm
+    /// register `x`: a register (`EvexForm::first`, or ModRM.rm) or the memory operand
+    /// `evex_memory` set up, whose `memory_bytes` below 16 are read alone and zero-extended.
+    fn load_operand_lane(&mut self, x: u8, insn: &Insn, form: &EvexForm, source: ShuffleSource) {
+        let lane = source.lane as u32;
+        let memory = mem_idx(ADDR, SCRATCH_B, 0, 0);
+        match source.operand {
+            ShuffleOperand::First => {
+                let offset = vector_lane_offset(form.first(insn), lane) as i32;
+                self.a.xmm_ld(x, mem(CPU, offset));
+            }
+            ShuffleOperand::Second if insn.md == MODRM_MOD_REGISTER => {
+                let offset = vector_lane_offset(insn.rm, lane) as i32;
+                self.a.xmm_ld(x, mem(CPU, offset));
+            }
+            ShuffleOperand::Second => match form.memory_bytes {
+                1 | 2 => {
+                    self.a.ld_ext(VALUE, memory, form.memory_bytes as u8, false);
+                    self.a.movd_xmm_gpr(x, VALUE);
+                }
+                4 => self.a.movd_xmm_mem(x, memory),
+                8 => self.a.movq_xmm_mem(x, memory),
+                _ => self.a.xmm_ld(x, memory.plus(lane as i32 * XMM_SIZE)),
+            },
+        }
+    }
+
+    /// pshufb of host xmm register `x` by a constant table, left out when the table is the
+    /// identity.
+    fn shuffle_bytes(&mut self, x: u8, table: [u8; XMM_SIZE as usize]) {
+        if table != core::array::from_fn(|byte| byte as u8) {
+            let literal = self.a.literal16(table);
+            self.a.xmm_op38_literal(OPCODE38_PSHUFB, x, literal);
+        }
+    }
+
+    /// Destination lane `lane` of a `Shuffle` into xmm0: each source lane through pshufb with the
+    /// table's bytes from it kept (renumbered from 0) and the rest made zero (`SHUFFLE_ZERO`,
+    /// bit 7, is pshufb's zero too), then the two ORed. xmm1 holds the second source.
+    fn shuffle_lane(&mut self, insn: &Insn, form: &EvexForm, shuffle: &Shuffle, lane: usize) {
+        const SOURCE_BYTES: u8 = 2 * SHUFFLE_SECOND;
+        let table = shuffle.tables[lane];
+        let [first, second] = shuffle.sources[lane];
+        let only = |range: core::ops::Range<u8>| {
+            table.map(|index| {
+                if range.contains(&index) {
+                    index - range.start
+                } else {
+                    SHUFFLE_ZERO
+                }
+            })
+        };
+        if first == second {
+            // One source lane read twice: one pshufb, the second half's indices folded onto it.
+            let folded = table.map(|index| {
+                if index < SOURCE_BYTES {
+                    index % SHUFFLE_SECOND
+                } else {
+                    SHUFFLE_ZERO
+                }
+            });
+            self.load_operand_lane(HOST_XMM_DST, insn, form, first);
+            self.shuffle_bytes(HOST_XMM_DST, folded);
+            return;
+        }
+        match (!shuffle.second_only(lane), !shuffle.first_only(lane)) {
+            (false, false) => self.a.xmm_op(OPCODE_PXOR, HOST_XMM_DST, HOST_XMM_DST),
+            (true, false) => {
+                self.load_operand_lane(HOST_XMM_DST, insn, form, first);
+                self.shuffle_bytes(HOST_XMM_DST, only(0..SHUFFLE_SECOND));
+            }
+            (false, true) => {
+                self.load_operand_lane(HOST_XMM_DST, insn, form, second);
+                self.shuffle_bytes(HOST_XMM_DST, only(SHUFFLE_SECOND..SOURCE_BYTES));
+            }
+            (true, true) => {
+                self.load_operand_lane(HOST_XMM_DST, insn, form, first);
+                self.load_operand_lane(HOST_XMM_SRC, insn, form, second);
+                self.shuffle_bytes(HOST_XMM_DST, only(0..SHUFFLE_SECOND));
+                self.shuffle_bytes(HOST_XMM_SRC, only(SHUFFLE_SECOND..SOURCE_BYTES));
+                self.a.xmm_op(OPCODE_POR, HOST_XMM_DST, HOST_XMM_SRC);
+            }
+        }
+    }
+
+    /// Whether some lane of `shuffle` reads a lane of the destination register that an earlier
+    /// lane's commit would already have overwritten (vpermq ymm1, ymm1; vinserti128 ymm1, ymm2,
+    /// xmm1), so the results must all be computed before any is written.
+    fn reads_written_lane(
+        &self,
+        insn: &Insn,
+        form: &EvexForm,
+        shuffle: &Shuffle,
+        lanes: u32,
+    ) -> bool {
+        let destination = form.destination(insn);
+        let register = |source: ShuffleSource| match source.operand {
+            ShuffleOperand::First => Some(form.first(insn)),
+            ShuffleOperand::Second if insn.md == MODRM_MOD_REGISTER => Some(insn.rm),
+            ShuffleOperand::Second => None,
+        };
+        (1..lanes as usize).any(|later| {
+            shuffle.sources[later].iter().any(|&source| {
+                register(source) == Some(destination) && (source.lane as usize) < later
+            })
+        })
+    }
+
+    /// The shuffles, shifts by an immediate and absolute values of the lane engine, lane by lane
+    /// through xmm0 and committed as they go, unless a later lane reads a lane of the destination
+    /// an earlier one wrote (`reads_written_lane`): then every lane goes to `LANE_STAGING_SLOT`
+    /// first.
+    fn lane_rearrange(&mut self, insn: &Insn, form: &EvexForm, lanes: u32) {
+        let second = |lane: u32| ShuffleSource {
+            operand: ShuffleOperand::Second,
+            lane: lane as u8,
+        };
+        let staged = match form.kind {
+            EvexKind::Shuffle(shuffle) => self.reads_written_lane(insn, form, &shuffle, lanes),
+            _ => false,
+        };
+        let staging = |lane: u32| mem(RSP, LANE_STAGING_SLOT + lane as i32 * XMM_SIZE);
+        let destination = form.destination(insn);
+        for lane in 0..lanes {
+            match form.kind {
+                EvexKind::Shuffle(shuffle) => {
+                    self.shuffle_lane(insn, form, &shuffle, lane as usize)
+                }
+                EvexKind::Shift {
+                    shift,
+                    element_log2,
+                    count,
+                } => {
+                    self.load_operand_lane(HOST_XMM_DST, insn, form, second(lane));
+                    let opcode = match element_log2 {
+                        1 => OPCODE_SHIFT_WORDS_IMMEDIATE,
+                        2 => OPCODE_SHIFT_DWORDS_IMMEDIATE,
+                        _ => OPCODE_SHIFT_QUADWORDS_IMMEDIATE,
+                    };
+                    let group = match shift {
+                        ElementShift::Left => SHIFT_GROUP_LEFT,
+                        ElementShift::RightLogical => SHIFT_GROUP_RIGHT_LOGICAL,
+                        ElementShift::RightArithmetic => SHIFT_GROUP_RIGHT_ARITHMETIC,
+                    };
+                    self.a.xmm_shift(opcode, group, HOST_XMM_DST, count);
+                }
+                EvexKind::Absolute { lane_log2 } => {
+                    self.load_operand_lane(HOST_XMM_SRC, insn, form, second(lane));
+                    self.a
+                        .xmm_op38(PABS_OPCODES[lane_log2 as usize], HOST_XMM_DST, HOST_XMM_SRC);
+                }
+                _ => unreachable!("not a rearranging lane form"),
+            }
+            if staged {
+                self.a.xmm_st(staging(lane), HOST_XMM_DST);
+            } else {
+                self.commit_vector_lane(insn, form.element_log2, destination, lane);
+            }
+        }
+        if staged {
+            for lane in 0..lanes {
+                self.a.xmm_ld(HOST_XMM_DST, staging(lane));
+                self.commit_vector_lane(insn, form.element_log2, destination, lane);
+            }
+        }
+    }
+
+    /// Jumps to `slow` unless the single (`double` false, zero-extended) or double in general
+    /// register `value` is a zero or a normal number, or also an infinity with `infinity`.
+    /// Clobbers `SCRATCH_A` and `SCRATCH_D`. Shifted so its sign falls off the top, the value
+    /// orders the classes as unsigned integers: zero, denormals, normals, infinity, NaNs.
+    fn refuse_unless_ordinary(&mut self, value: u8, double: bool, infinity: bool, slow: Label) {
+        let (shift, min_normal, infinite) = if double {
+            (1, DOUBLE_MIN_NORMAL_DOUBLED, DOUBLE_INFINITY_DOUBLED)
+        } else {
+            // 33: the single's sign goes past bit 63 too, and the constants move up with it.
+            (
+                33,
+                (SINGLE_MIN_NORMAL_DOUBLED as u64) << u32::BITS,
+                (SINGLE_INFINITY_DOUBLED as u64) << u32::BITS,
+            )
+        };
+        self.a.mov_rr(SCRATCH_A, value, true);
+        self.a.shift_ri(SHL, SCRATCH_A, shift, true);
+        self.a.mov_imm(SCRATCH_D, infinite);
+        self.a.alu_rr(CMP, SCRATCH_A, SCRATCH_D, true);
+        self.a
+            .jcc(if infinity { CONDITION_ABOVE } else { AE }, slow);
+        // A denormal is 1 ..= min_normal - 1 apart from zero; minus one wraps zero to the top.
+        self.a.alu_ri(SUB, SCRATCH_A, 1, true);
+        self.a.mov_imm(SCRATCH_D, min_normal - 1);
+        self.a.alu_rr(CMP, SCRATCH_A, SCRATCH_D, true);
+        self.a.jcc(B, slow);
+    }
+
+    /// Jumps to `slow` unless MXCSR has every bit of `bits` as in `MXCSR_HOST_EXACT`.
+    fn require_mxcsr(&mut self, bits: u32, slow: Label) {
+        self.a.ld_ext(SCRATCH_A, mem(CPU, MXCSR), 4, false);
+        self.a.alu_ri(AND, SCRATCH_A, bits as i32, false);
+        self.a
+            .alu_ri(CMP, SCRATCH_A, (MXCSR_HOST_EXACT & bits) as i32, false);
+        self.a.jcc(NE, slow);
+    }
+
+    /// ucomis/comis, cvtsi2ss/sd, cvt(t)ss2si/sd2si, cvtss2sd and cvtsd2ss (`ScalarFloatForm`)
+    /// on the host's own SSE2, inside the domain documented on `emit.rs`'s `scalar_float`, where
+    /// they raise no MXCSR flag the guest could see and give the soft engine's bits: ordinary
+    /// operands (cvtss2sd also infinite), integers the format holds exactly, conversions to
+    /// integers that stay in range (with the precision flag sticky and masked; nearest-even
+    /// too when rounding), and a cvtsd2ss result that is normal and above the smallest normal.
+    /// Anything else runs in the interpreter, before anything is written. The host's scalar
+    /// conversions into an xmm register keep the rest of it, which is loaded from the first
+    /// operand beforehand, as the guest's keep (legacy) or copy (VEX, EVEX) it.
+    fn scalar_float(
+        &mut self,
+        insn: &Insn,
+        form: ScalarFloatForm,
+        next: u64,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        const RESULT: u8 = HOST_XMM_DST;
+        const SOURCE: u8 = HOST_XMM_SRC;
+        const BELOW_OR_EQUAL: u8 = 6;
+        let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        let double = form.double;
+        let wide = form.integer_bytes == 8;
+        match form.op {
+            ScalarFloatOp::ToInteger { truncate: true } => {
+                self.require_mxcsr(MXCSR_PRECISION_MASK | MXCSR_PRECISION_FLAG, slow)
+            }
+            ScalarFloatOp::ToInteger { truncate: false } | ScalarFloatOp::Narrow => {
+                self.require_mxcsr(MXCSR_HOST_EXACT_BITS, slow)
+            }
+            _ => {}
+        }
+        if memory {
+            self.evex_memory(insn, form.memory_bytes(), false, false, next, slow);
+        }
+        // The source operand's bits into `VALUE`, zero-extended: a general register for
+        // cvtsi2ss/sd, element 0 of a vector register, or memory.
+        let source_bytes = form.memory_bytes() as u8;
+        if memory {
+            self.a
+                .ld_ext(VALUE, mem_idx(ADDR, SCRATCH_B, 0, 0), source_bytes, false);
+        } else if form.op == ScalarFloatOp::FromInteger {
+            self.read_reg(VALUE, insn.rm & GENERAL_REGISTER_MASK, false, source_bytes);
+        } else {
+            let offset = vector_lane_offset(insn.rm, 0) as i32;
+            self.a.ld_ext(VALUE, mem(CPU, offset), source_bytes, false);
+        }
+        let move_to_xmm = |this: &mut Self, x: u8, r: u8, double: bool| {
+            if double {
+                this.a.movq_xmm_gpr(x, r);
+            } else {
+                this.a.movd_xmm_gpr(x, r);
+            }
+        };
+        match form.op {
+            ScalarFloatOp::Compare { .. } => {
+                // Both ordinary, so ordered: only ZF (equal) and CF (less) can be set, and
+                // comis and ucomis differ only on NaNs.
+                let first = vector_lane_offset(insn.reg, 0) as i32;
+                self.a
+                    .ld_ext(SCRATCH_C, mem(CPU, first), source_bytes, false);
+                self.refuse_unless_ordinary(VALUE, double, false, slow);
+                self.refuse_unless_ordinary(SCRATCH_C, double, false, slow);
+                move_to_xmm(self, RESULT, SCRATCH_C, double);
+                move_to_xmm(self, SOURCE, VALUE, double);
+                // mov leaves the compare's flags alone; setcc writes only the low byte.
+                self.a.mov_imm(SCRATCH_C, 0);
+                self.a.mov_imm(VALUE, 0);
+                self.a.float_op(
+                    FloatShape::new(double, false),
+                    OPCODE_FLOAT_COMPARE_UNORDERED,
+                    RESULT,
+                    SOURCE,
+                );
+                self.a.setcc(E, SCRATCH_C);
+                self.a.setcc(B, VALUE);
+                self.a
+                    .shift_ri(SHL, SCRATCH_C, ZF.trailing_zeros() as u8, true);
+                self.a.alu_rr(OR, VALUE, SCRATCH_C, true);
+                self.a.ld(SCRATCH_C, mem(CPU, EFLAGS));
+                self.a.alu_ri(AND, SCRATCH_C, !ARITH as i32, true);
+                self.a.alu_rr(OR, SCRATCH_C, VALUE, true);
+                self.a.st(mem(CPU, EFLAGS), SCRATCH_C, 8);
+                // `LazyFlagsOp::Eflags` with no size: the flags are the ones in `Cpu::eflags`.
+                const _: () = assert!(LazyFlagsOp::Eflags as u8 == 0);
+                self.a.st_imm16(mem(CPU, LAZY_OP), 0);
+            }
+            ScalarFloatOp::ToInteger { truncate } => {
+                self.refuse_unless_ordinary(VALUE, double, false, slow);
+                // |x| below 2^(bits - 1), or 2^(bits - 2) when rounding can carry it up a unit.
+                let limit_exponent = 8 * form.integer_bytes as u64 - if truncate { 1 } else { 2 };
+                let limit = if double {
+                    (1023 + limit_exponent) << 52 << 1
+                } else {
+                    (127 + limit_exponent) << 23 << 33
+                };
+                self.a.mov_rr(SCRATCH_A, VALUE, true);
+                self.a
+                    .shift_ri(SHL, SCRATCH_A, if double { 1 } else { 33 }, true);
+                self.a.mov_imm(SCRATCH_D, limit);
+                self.a.alu_rr(CMP, SCRATCH_A, SCRATCH_D, true);
+                self.a.jcc(AE, slow);
+                move_to_xmm(self, SOURCE, VALUE, double);
+                let opcode = if truncate {
+                    OPCODE_CONVERT_TRUNCATE
+                } else {
+                    OPCODE_CONVERT_ROUND
+                };
+                // The 32-bit form zero-extends, as `write_reg` needs.
+                self.a
+                    .float_convert(FloatShape::new(double, true), opcode, wide, VALUE, SOURCE);
+                self.write_reg(
+                    insn.reg & GENERAL_REGISTER_MASK,
+                    false,
+                    form.integer_bytes as u8,
+                    VALUE,
+                );
+            }
+            ScalarFloatOp::FromInteger | ScalarFloatOp::Widen | ScalarFloatOp::Narrow => {
+                // Element 0 is the result; the rest of the lane is vvvv's (legacy: the
+                // destination's own), which the host's scalar conversions keep.
+                let first = if form.legacy() { insn.reg } else { insn.vex_v };
+                let result_shape =
+                    FloatShape::new(form.op != ScalarFloatOp::Narrow && double, true);
+                match form.op {
+                    ScalarFloatOp::FromInteger => {
+                        // Exact: |x| <= 2^24 (single) or 2^53 (double), sign-extended first.
+                        let exact_bits = if double { 53 } else { 24 };
+                        if !wide {
+                            self.a.ext_rr(VALUE, VALUE, 4, true);
+                        }
+                        if wide || !double {
+                            self.a.mov_imm(SCRATCH_D, 1 << exact_bits);
+                            self.a.mov_rr(SCRATCH_A, VALUE, true);
+                            self.a.alu_rr(ADD, SCRATCH_A, SCRATCH_D, true);
+                            self.a.shift_ri(SHL, SCRATCH_D, 1, true);
+                            self.a.alu_rr(CMP, SCRATCH_A, SCRATCH_D, true);
+                            self.a.jcc(CONDITION_ABOVE, slow);
+                        }
+                        self.a
+                            .xmm_ld(RESULT, mem(CPU, vector_lane_offset(first, 0) as i32));
+                        self.a.float_convert(
+                            result_shape,
+                            OPCODE_CONVERT_FROM_INTEGER,
+                            true,
+                            RESULT,
+                            VALUE,
+                        );
+                    }
+                    ScalarFloatOp::Widen => {
+                        self.refuse_unless_ordinary(VALUE, false, true, slow);
+                        self.a.movd_xmm_gpr(SOURCE, VALUE);
+                        self.a
+                            .xmm_ld(RESULT, mem(CPU, vector_lane_offset(first, 0) as i32));
+                        self.a.float_op(
+                            FloatShape::ScalarSingle,
+                            OPCODE_FLOAT_CONVERT_PRECISION,
+                            RESULT,
+                            SOURCE,
+                        );
+                    }
+                    _ => {
+                        self.refuse_unless_ordinary(VALUE, true, false, slow);
+                        self.a.movq_xmm_gpr(SOURCE, VALUE);
+                        self.a
+                            .xmm_ld(RESULT, mem(CPU, vector_lane_offset(first, 0) as i32));
+                        self.a.float_op(
+                            FloatShape::ScalarDouble,
+                            OPCODE_FLOAT_CONVERT_PRECISION,
+                            RESULT,
+                            SOURCE,
+                        );
+                        // The single must be normal, above the smallest normal and finite.
+                        self.a.movd_gpr_xmm(VALUE, RESULT);
+                        self.a.shift_ri(SHL, VALUE, 33, true);
+                        self.a
+                            .mov_imm(SCRATCH_D, (SINGLE_MIN_NORMAL_DOUBLED as u64) << u32::BITS);
+                        self.a.alu_rr(CMP, VALUE, SCRATCH_D, true);
+                        self.a.jcc(BELOW_OR_EQUAL, slow);
+                        self.a
+                            .mov_imm(SCRATCH_D, (SINGLE_INFINITY_DOUBLED as u64) << u32::BITS);
+                        self.a.alu_rr(CMP, VALUE, SCRATCH_D, true);
+                        self.a.jcc(AE, slow);
+                    }
+                }
+                self.a
+                    .xmm_st(mem(CPU, vector_lane_offset(insn.reg, 0) as i32), RESULT);
+                if !form.legacy() {
+                    self.zero_vector_lanes(insn.reg, 1);
+                }
+            }
+        }
+        self.a.bind(resume);
+        self.live = false;
+    }
+
+    /// Whether this backend lowers `form` (`float_convert`): a double source's checks compare
+    /// quadwords (pcmpgtq, SSE4.2).
+    fn convert_form_supported(&self, form: &ConvertForm) -> bool {
+        !matches!(
+            form.op,
+            ConvertOp::DoubleToSingle | ConvertOp::DoubleToInt { .. }
+        ) || self.addrs.vector_features.has(VectorIsa::Sse42)
+    }
+
+    /// cvtdq2ps, cvt(t)ps2dq, cvtdq2pd, cvtps2pd, cvtpd2ps and cvt(t)pd2dq (`ConvertForm`) on the
+    /// host's own SSE2, one 128-bit piece at a time, inside the domain documented on `emit.rs`'s
+    /// `float_convert` (the MXCSR each needs, and per element: cvtdq2ps exact up to 2^24 and
+    /// otherwise under `MXCSR_HOST_EXACT`, cvtps2pd neither denormal nor NaN, the conversions to
+    /// dwords zero or normal and below 2^31, 2^30 for cvtpd2dq, which can round up past
+    /// 2^31 - 1, and cvtpd2ps zero or in [2^-125, 2^127)). The narrowing forms convert two
+    /// source lanes into the halves of one result lane (the host's conversion clears the high
+    /// quadword, punpcklqdq joins them); the widening ones convert a quadword per result lane.
+    /// Every result lane goes to `LANE_STAGING_SLOT` and every check is made before the first
+    /// one is written, so a refusal runs the whole instruction in the interpreter.
+    fn float_convert(
+        &mut self,
+        insn: &Insn,
+        form: ConvertForm,
+        next: u64,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        const SOURCE: u8 = HOST_XMM_DST;
+        const SECOND_HALF: u8 = HOST_XMM_SRC;
+        const RESULT: u8 = 2;
+        const DWORD_ELEMENTS_LOG2: u32 = 2;
+        const QWORD_BYTES: u32 = 8;
+        const DOUBLE_EXPONENT_BIAS: u64 = 1023;
+        const DOUBLE_FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
+        const fn double_power_of_two(exponent: i32) -> u64 {
+            ((DOUBLE_EXPONENT_BIAS as i64 + exponent as i64) as u64) << DOUBLE_FRACTION_BITS
+        }
+        /// cvtdq2ps converts dwords up to this magnitude exactly.
+        const SINGLE_EXACT_INTEGER: u64 = 1 << f32::MANTISSA_DIGITS;
+        let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
+        match form.op {
+            ConvertOp::SingleToInt { truncate } | ConvertOp::DoubleToInt { truncate } => {
+                let bits = if truncate {
+                    MXCSR_PRECISION_FLAG | MXCSR_PRECISION_MASK
+                } else {
+                    MXCSR_HOST_EXACT_BITS
+                };
+                self.require_mxcsr(bits, slow);
+            }
+            ConvertOp::DoubleToSingle => self.require_mxcsr(MXCSR_HOST_EXACT_BITS, slow),
+            ConvertOp::IntToSingle | ConvertOp::IntToDouble | ConvertOp::SingleToDouble => {}
+        }
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        if memory {
+            let aligned = form.legacy() && form.source_bytes == XMM_SIZE as u32;
+            self.evex_memory(insn, form.source_bytes, aligned, false, next, slow);
+        }
+        let source_is_double = matches!(
+            form.op,
+            ConvertOp::DoubleToSingle | ConvertOp::DoubleToInt { .. }
+        );
+        // Each source element without its sign is refused when nonzero and below `low`, or at or
+        // above `high`; cvtdq2ps instead checks the signed dword's range.
+        let bounds = match form.op {
+            ConvertOp::IntToDouble | ConvertOp::IntToSingle => None,
+            // Infinity converts exactly: only NaNs are above it.
+            ConvertOp::SingleToDouble => Some((
+                f32::MIN_POSITIVE.to_bits() as u64,
+                f32::INFINITY.to_bits() as u64 + 1,
+            )),
+            ConvertOp::SingleToInt { .. } => Some((
+                f32::MIN_POSITIVE.to_bits() as u64,
+                ((1u64 << 31) as f32).to_bits() as u64,
+            )),
+            ConvertOp::DoubleToInt { truncate } => Some((
+                f64::MIN_POSITIVE.to_bits(),
+                double_power_of_two(if truncate { 31 } else { 30 }),
+            )),
+            ConvertOp::DoubleToSingle => {
+                Some((double_power_of_two(-125), double_power_of_two(127)))
+            }
+        };
+        let width = if source_is_double {
+            u64::MAX
+        } else {
+            u32::MAX as u64
+        };
+        let check = |this: &mut Self| match (form.op, bounds) {
+            // Refused (rounded, so needing `MXCSR_HOST_EXACT`) outside -2^24 ..= 2^24: plus
+            // 2^24, that is anything from 2^25 + 1 up as an unsigned dword.
+            (ConvertOp::IntToSingle, _) => this.refuse_at_least_of(
+                false,
+                SOURCE,
+                false,
+                SINGLE_EXACT_INTEGER,
+                2 * SINGLE_EXACT_INTEGER + 1,
+            ),
+            (_, Some((low, high))) => {
+                // 1 ..= low - 1, which the offset moves to the top of the range.
+                let below = low.wrapping_neg() & width;
+                this.refuse_at_least(source_is_double, SOURCE, below, below + 1);
+                this.refuse_at_least(source_is_double, SOURCE, 0, high);
+            }
+            _ => {}
+        };
+        let source_piece = |index: u32, bytes: u32| {
+            if memory {
+                mem_idx(ADDR, SCRATCH_B, 0, (index * bytes) as i32)
+            } else {
+                let byte = index * bytes;
+                let lane = byte / XMM_SIZE as u32;
+                mem(
+                    CPU,
+                    vector_lane_offset(insn.rm, lane) as i32 + (byte % XMM_SIZE as u32) as i32,
+                )
+            }
+        };
+        // The host instruction of each conversion: the shape only picks its prefix.
+        let (shape, opcode) = match form.op {
+            ConvertOp::IntToSingle => (FloatShape::PackedSingle, OPCODE_CONVERT_DWORDS_SINGLES),
+            ConvertOp::SingleToInt { truncate: false } => {
+                (FloatShape::PackedDouble, OPCODE_CONVERT_DWORDS_SINGLES)
+            }
+            ConvertOp::SingleToInt { truncate: true } => {
+                (FloatShape::ScalarSingle, OPCODE_CONVERT_DWORDS_SINGLES)
+            }
+            ConvertOp::IntToDouble => (FloatShape::ScalarSingle, OPCODE_CONVERT_DWORDS_DOUBLES),
+            ConvertOp::SingleToDouble => (FloatShape::PackedSingle, OPCODE_FLOAT_CONVERT_PRECISION),
+            ConvertOp::DoubleToSingle => (FloatShape::PackedDouble, OPCODE_FLOAT_CONVERT_PRECISION),
+            ConvertOp::DoubleToInt { truncate: true } => {
+                (FloatShape::PackedDouble, OPCODE_CONVERT_DWORDS_DOUBLES)
+            }
+            ConvertOp::DoubleToInt { truncate: false } => {
+                (FloatShape::ScalarDouble, OPCODE_CONVERT_DWORDS_DOUBLES)
+            }
+        };
+        let staging = |lane: u32| mem(RSP, LANE_STAGING_SLOT + lane as i32 * XMM_SIZE);
+        self.a.xmm_op(OPCODE_PXOR, FLOAT_REFUSED, FLOAT_REFUSED);
+        let result_lanes = form.destination_bytes.div_ceil(XMM_SIZE as u32);
+        for lane in 0..result_lanes {
+            if form.op.widens() {
+                self.a.movq_xmm_mem(SOURCE, source_piece(lane, QWORD_BYTES));
+                check(self);
+                self.a.float_op(shape, opcode, RESULT, SOURCE);
+            } else if form.op.narrows() {
+                for half in 0..2 {
+                    let index = lane * 2 + half;
+                    if index * XMM_SIZE as u32 >= form.source_bytes {
+                        break;
+                    }
+                    self.a.xmm_ld(SOURCE, source_piece(index, XMM_SIZE as u32));
+                    check(self);
+                    if half == 0 {
+                        self.a.float_op(shape, opcode, RESULT, SOURCE);
+                    } else {
+                        self.a.float_op(shape, opcode, SECOND_HALF, SOURCE);
+                        self.a.xmm_op(OPCODE_PUNPCKLQDQ, RESULT, SECOND_HALF);
+                    }
+                }
+            } else {
+                self.a.xmm_ld(SOURCE, source_piece(lane, XMM_SIZE as u32));
+                check(self);
+                self.a.float_op(shape, opcode, RESULT, SOURCE);
+            }
+            self.a.xmm_st(staging(lane), RESULT);
+        }
+        self.a.pmovmskb(VALUE, FLOAT_REFUSED);
+        self.a.test_rr(VALUE, VALUE, false);
+        if form.op == ConvertOp::IntToSingle {
+            // Large integers round: allowed under `MXCSR_HOST_EXACT` only.
+            let exact = self.a.label();
+            self.a.jcc(E, exact);
+            self.require_mxcsr(MXCSR_HOST_EXACT_BITS, slow);
+            self.a.bind(exact);
+        } else {
+            self.a.jcc(NE, slow);
+        }
+        for lane in 0..result_lanes {
+            self.a.xmm_ld(HOST_XMM_DST, staging(lane));
+            self.commit_vector_lane(insn, DWORD_ELEMENTS_LOG2, insn.reg, lane);
+        }
+        if !form.legacy() {
+            self.zero_vector_lanes(insn.reg, result_lanes);
+        }
+        self.a.bind(resume);
+        self.live = false;
+    }
+
+    /// Whether this backend lowers `form` (`float_vector`): the doubles' domain checks compare
+    /// quadwords (pcmpgtq, SSE4.2), and the FMAs need the host's FMA3. Never emulated with a
+    /// multiply and an add, which rounds twice.
+    fn float_form_supported(&self, form: &FloatForm) -> bool {
+        let features = self.addrs.vector_features;
+        (!form.double || features.has(VectorIsa::Sse42))
+            && (!matches!(form.op, FloatOp::Fused { .. }) || features.has(VectorIsa::Fma))
+    }
+
+    /// Sets the elements of `REFUSED` (xmm5) where element `source` without its sign, plus
+    /// `offset` (wrapping), is at least `bound` as an unsigned integer of the element's width,
+    /// with xmm3 as scratch. SSE has only signed compares, so the sum is biased by the sign bit
+    /// first, which maps unsigned order onto signed order; a check without an offset whose bound
+    /// is within the positive range compares directly. Every constant is a `literal16`.
+    fn refuse_at_least(&mut self, double: bool, source: u8, offset: u64, bound: u64) {
+        self.refuse_at_least_of(double, source, true, offset, bound);
+    }
+
+    /// `refuse_at_least` of the element itself, sign included, when not `magnitude`: an integer
+    /// plus `offset` compared as unsigned, which checks a signed range in one compare.
+    fn refuse_at_least_of(
+        &mut self,
+        double: bool,
+        source: u8,
+        magnitude: bool,
+        offset: u64,
+        bound: u64,
+    ) {
+        const TEMPORARY: u8 = 3;
+        let bits = if double { u64::BITS } else { u32::BITS };
+        let width = u64::MAX >> (u64::BITS - bits);
+        let sign = 1u64 << (bits - 1);
+        let splat = |value: u64| -> [u8; XMM_SIZE as usize] {
+            if double {
+                let half = value.to_le_bytes();
+                core::array::from_fn(|byte| half[byte % half.len()])
+            } else {
+                let word = (value as u32).to_le_bytes();
+                core::array::from_fn(|byte| word[byte % word.len()])
+            }
+        };
+        let (add, compare_greater) = if double {
+            (OPCODE_PADDQ, None)
+        } else {
+            (OPCODE_PADDD, Some(OPCODE_PCMPGTD))
+        };
+        self.a.xmm_op(OPCODE_MOVDQA, TEMPORARY, source);
+        if magnitude {
+            let without_sign = self.a.literal16(splat(sign - 1));
+            self.a.xmm_op_literal(OPCODE_PAND, TEMPORARY, without_sign);
+        }
+        let threshold = if magnitude && offset == 0 && bound <= sign {
+            bound - 1
+        } else {
+            let offset = self.a.literal16(splat(offset & width));
+            self.a.xmm_op_literal(add, TEMPORARY, offset);
+            let bias = self.a.literal16(splat(sign));
+            self.a.xmm_op_literal(OPCODE_PXOR, TEMPORARY, bias);
+            // `bound` is never zero, so this does not wrap past the most negative value.
+            ((bound ^ sign) & width).wrapping_sub(1) & width
+        };
+        let threshold = self.a.literal16(splat(threshold));
+        match compare_greater {
+            Some(opcode) => self.a.xmm_op_literal(opcode, TEMPORARY, threshold),
+            None => self
+                .a
+                .xmm_op38_literal(OPCODE38_PCMPGTQ, TEMPORARY, threshold),
+        }
+        self.a.xmm_op(OPCODE_POR, FLOAT_REFUSED, TEMPORARY);
+    }
+
+    /// sqrt/add/mul/sub/min/div/max ps/pd/ss/sd and the FMAs (`FloatForm`) on the host's own
+    /// SSE and FMA3, inside the host-exact domain of `docs/plans/31-host-fpu.md`, as in
+    /// `emit.rs`'s `float_vector`: operands zero or normal (min and max also refuse NaNs), and
+    /// for the rounding operations results normal and above the smallest normal, under the
+    /// MXCSR of `MXCSR_HOST_EXACT`. The host's MXCSR is Rust's (nearest, all masked, no DAZ or
+    /// FTZ) and stays untouched: inside the domain it gives the guest's bits. min and max are
+    /// the host's own, whose `first < second ? first : second` is the guest's.
+    ///
+    /// Every lane is computed into `LANE_STAGING_SLOT` and checked before any is written, so a
+    /// refusal leaves nothing done and the interpreter runs the whole instruction. A scalar
+    /// form checks element 0 alone, and the host's scalar instruction keeps the rest of the
+    /// first operand as the guest's does (an FMA's rest is the destination's, merged with
+    /// movss/movsd).
+    fn float_vector(&mut self, insn: &Insn, form: FloatForm, next: u64, insn_index: u32, rip: u64) {
+        const FIRST: u8 = HOST_XMM_DST;
+        const SECOND: u8 = HOST_XMM_SRC;
+        const RESULT: u8 = 2;
+        const DESTINATION: u8 = 4;
+        let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
+        let rounds = form.op.rounds();
+        if rounds {
+            self.a.ld_ext(SCRATCH_A, mem(CPU, MXCSR), 4, false);
+            self.a
+                .alu_ri(AND, SCRATCH_A, MXCSR_HOST_EXACT_BITS as i32, false);
+            self.a
+                .alu_ri(CMP, SCRATCH_A, MXCSR_HOST_EXACT as i32, false);
+            self.a.jcc(NE, slow);
+        }
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        if memory {
+            self.evex_memory(
+                insn,
+                form.memory_bytes(),
+                form.aligned_memory(),
+                false,
+                next,
+                slow,
+            );
+        }
+        let double = form.double;
+        let bits = if double { u64::BITS } else { u32::BITS };
+        let width = u64::MAX >> (u64::BITS - bits);
+        // Without the sign: the smallest normal and infinity (see the `*_DOUBLED` constants).
+        let (min_normal, infinity) = if double {
+            (DOUBLE_MIN_NORMAL_DOUBLED >> 1, DOUBLE_INFINITY_DOUBLED >> 1)
+        } else {
+            (
+                (SINGLE_MIN_NORMAL_DOUBLED >> 1) as u64,
+                (SINGLE_INFINITY_DOUBLED >> 1) as u64,
+            )
+        };
+        let negative = |value: u64| value.wrapping_neg() & width;
+        // Denormal: 1 to `min_normal - 1`, which the offset moves to the top of the range.
+        let check_operand = |this: &mut Self, operand: u8| {
+            this.refuse_at_least(
+                double,
+                operand,
+                negative(min_normal),
+                negative(min_normal) + 1,
+            );
+            if !rounds {
+                this.refuse_at_least(double, operand, 0, infinity + 1);
+            }
+        };
+        self.a.xmm_op(OPCODE_PXOR, FLOAT_REFUSED, FLOAT_REFUSED);
+        let lanes = form.bytes / XMM_SIZE as u32;
+        let shape = FloatShape::new(double, form.scalar);
+        let unary = form.op == FloatOp::SquareRoot;
+        let fused = matches!(form.op, FloatOp::Fused { .. });
+        let lane_of = |register: u8, lane: u32| mem(CPU, vector_lane_offset(register, lane) as i32);
+        let staging = |lane: u32| mem(RSP, LANE_STAGING_SLOT + lane as i32 * XMM_SIZE);
+        let operand_memory = mem_idx(ADDR, SCRATCH_B, 0, 0);
+        for lane in 0..lanes {
+            if !unary || form.scalar {
+                self.a.xmm_ld(FIRST, lane_of(form.first(insn), lane));
+            }
+            if fused {
+                self.a.xmm_ld(DESTINATION, lane_of(insn.reg, lane));
+                check_operand(self, DESTINATION);
+            }
+            if !memory {
+                self.a.xmm_ld(SECOND, lane_of(insn.rm, lane));
+            } else if form.scalar && double {
+                self.a.movq_xmm_mem(SECOND, operand_memory);
+            } else if form.scalar {
+                self.a.movd_xmm_mem(SECOND, operand_memory);
+            } else {
+                self.a
+                    .xmm_ld(SECOND, operand_memory.plus(lane as i32 * XMM_SIZE));
+            }
+            if !unary {
+                check_operand(self, FIRST);
+            }
+            check_operand(self, SECOND);
+            let opcode = match form.op {
+                FloatOp::Add => OPCODE_FLOAT_ADD,
+                FloatOp::Subtract => OPCODE_FLOAT_SUBTRACT,
+                FloatOp::Multiply => OPCODE_FLOAT_MULTIPLY,
+                FloatOp::Divide => OPCODE_FLOAT_DIVIDE,
+                FloatOp::SquareRoot => OPCODE_FLOAT_SQRT,
+                FloatOp::Minimum => OPCODE_FLOAT_MINIMUM,
+                FloatOp::Maximum => OPCODE_FLOAT_MAXIMUM,
+                FloatOp::Compare(relation) => {
+                    // The legacy predicate of each relation (`CompareRelation::from_predicate`);
+                    // with NaNs refused the unordered and signaling variants agree with these.
+                    let predicate = match relation {
+                        CompareRelation::Equal => 0,
+                        CompareRelation::Less => 1,
+                        CompareRelation::LessOrEqual => 2,
+                        CompareRelation::Never => 3,
+                        CompareRelation::NotEqual => 4,
+                        CompareRelation::GreaterOrEqual => 5,
+                        CompareRelation::Greater => 6,
+                        CompareRelation::Always => 7,
+                    };
+                    self.a.xmm_op(OPCODE_MOVDQA, RESULT, FIRST);
+                    self.a.float_compare(shape, RESULT, SECOND, predicate);
+                    0
+                }
+                FloatOp::Fused {
+                    order,
+                    negate_product,
+                    negate_addend,
+                } => {
+                    // The host's 231 form, `result = ±(multiplicand * multiplier) ± result`,
+                    // with the addend copied into the result first.
+                    let (multiplicand, multiplier, addend) = match order {
+                        FusedOrder::First => (DESTINATION, SECOND, FIRST),
+                        FusedOrder::Second => (FIRST, DESTINATION, SECOND),
+                        FusedOrder::Third => (FIRST, SECOND, DESTINATION),
+                    };
+                    let mut opcode = OPCODE38_FMADD231_PACKED;
+                    if negate_product {
+                        opcode |= FMA_NEGATE_PRODUCT;
+                    }
+                    if negate_addend {
+                        opcode |= FMA_NEGATE_ADDEND;
+                    }
+                    if form.scalar {
+                        opcode |= FMA_SCALAR;
+                    }
+                    self.a.xmm_op(OPCODE_MOVDQA, RESULT, addend);
+                    self.a
+                        .fma231(opcode, double, RESULT, multiplicand, multiplier);
+                    0
+                }
+            };
+            if !fused && !matches!(form.op, FloatOp::Compare(_)) {
+                // A packed square root writes all of the result; the rest compute on the
+                // first operand, which a scalar one keeps above element 0.
+                if !unary || form.scalar {
+                    self.a.xmm_op(OPCODE_MOVDQA, RESULT, FIRST);
+                }
+                self.a.float_op(shape, opcode, RESULT, SECOND);
+            }
+            if rounds {
+                // Refused: zero, denormal or the smallest normal (at most `min_normal`, moved to
+                // the top by the offset), infinite or NaN (at least `infinity`).
+                let low = negative(min_normal + 1);
+                self.refuse_at_least(double, RESULT, low, low);
+                self.refuse_at_least(double, RESULT, 0, infinity);
+            }
+            let result = if fused && form.scalar {
+                self.a.float_op(
+                    FloatShape::new(double, true),
+                    OPCODE_FLOAT_MOVE_LOW,
+                    DESTINATION,
+                    RESULT,
+                );
+                DESTINATION
+            } else {
+                RESULT
+            };
+            self.a.xmm_st(staging(lane), result);
+        }
+        self.a.pmovmskb(VALUE, FLOAT_REFUSED);
+        if form.scalar {
+            let element_bytes = 1 << form.element_log2();
+            self.a.test_ri(VALUE, (1 << element_bytes) - 1, false);
+        } else {
+            self.a.test_rr(VALUE, VALUE, false);
+        }
+        self.a.jcc(NE, slow);
+        if insn.evex_mask != 0 {
+            self.begin_masked_write(insn, form.element_log2());
+        }
+        for lane in 0..lanes {
+            self.a.xmm_ld(HOST_XMM_DST, staging(lane));
+            self.commit_vector_lane(insn, form.element_log2(), insn.reg, lane);
+        }
+        if !form.legacy() {
+            self.zero_vector_lanes(insn.reg, lanes);
+        }
+        self.a.bind(resume);
+        self.live = false;
+    }
+
+    /// An inline AVX or AVX-512 instruction, or a legacy SSE one of the lane engine (`EvexForm`),
+    /// as on aarch64: one 128-bit lane at a time through host xmm0 and xmm1, loaded from and
+    /// stored to `Cpu` per lane. Anything but the plain forms and a clean fast path (a legacy
+    /// memory operand off a 16-byte boundary included) runs in the interpreter, and so does a
+    /// form `lane_form_supported` refuses, which the caller checks first. A masked load reads the whole
     /// vector inside the page the TLB vouches for, which cannot fault, so the elements the mask
     /// drops are read and discarded. Returns whether the instruction stores to memory.
     fn evex(&mut self, insn: &Insn, form: EvexForm, next: u64, insn_index: u32, rip: u64) -> bool {
@@ -3654,7 +4827,12 @@ impl<'a> Gen<'a> {
         let mut store = false;
         let writes_vector = matches!(
             form.kind,
-            EvexKind::Alu { .. } | EvexKind::Move { .. } | EvexKind::BroadcastGeneral
+            EvexKind::Alu { .. }
+                | EvexKind::Move { .. }
+                | EvexKind::BroadcastGeneral
+                | EvexKind::Shuffle(_)
+                | EvexKind::Shift { .. }
+                | EvexKind::Absolute { .. }
         );
         let memory_store = matches!(form.kind, EvexKind::Move { load: false, .. })
             && insn.md != MODRM_MOD_REGISTER;
@@ -3662,6 +4840,22 @@ impl<'a> Gen<'a> {
             self.begin_masked_write(insn, form.element_log2);
         }
         match form.kind {
+            EvexKind::Shuffle(_) | EvexKind::Shift { .. } | EvexKind::Absolute { .. } => {
+                if insn.md != MODRM_MOD_REGISTER {
+                    self.evex_memory(
+                        insn,
+                        form.memory_bytes,
+                        form.aligned_memory(),
+                        false,
+                        next,
+                        slow,
+                    );
+                }
+                self.lane_rearrange(insn, &form, lanes);
+                if !form.keeps_upper_lanes() {
+                    self.zero_vector_lanes(form.destination(insn), lanes);
+                }
+            }
             EvexKind::MaskToGeneral { bits } => {
                 // A zero-extending load of the width's bytes is the masking.
                 self.a.ld_ext(
@@ -3765,26 +4959,30 @@ impl<'a> Gen<'a> {
             | EvexKind::CompareBytes { .. } => {
                 let memory = insn.md != MODRM_MOD_REGISTER;
                 if memory {
-                    self.evex_memory(insn, form.bytes, false, false, next, slow);
+                    self.evex_memory(
+                        insn,
+                        form.memory_bytes,
+                        form.aligned_memory(),
+                        false,
+                        next,
+                        slow,
+                    );
                 }
                 if matches!(form.kind, EvexKind::TestBytes | EvexKind::TestNotBytes) {
                     self.a.xmm_op(OPCODE_PXOR, HOST_XMM_ZERO, HOST_XMM_ZERO);
                 }
                 for lane in 0..lanes {
-                    // xmm0 = vvvv, xmm1 = r/m, as the guest names them
+                    // xmm0 = vvvv (ModRM.reg for legacy SSE), xmm1 = r/m, as the guest names them
                     self.a
-                        .xmm_ld(HOST_XMM_DST, mem(CPU, lane_offset(insn.vex_v, lane)));
+                        .xmm_ld(HOST_XMM_DST, mem(CPU, lane_offset(form.first(insn), lane)));
                     if memory {
                         self.a.xmm_ld(HOST_XMM_SRC, lane_in_memory(lane));
                     } else {
                         self.a
                             .xmm_ld(HOST_XMM_SRC, mem(CPU, lane_offset(insn.rm, lane)));
                     }
-                    if let EvexKind::Alu { .. } = form.kind {
-                        // The guest and host are the same `66 0f xx` instruction, so the opcode
-                        // byte carries over (pandn included: both compute `!dst & src`).
-                        self.a
-                            .xmm_op((insn.op & 0xff) as u8, HOST_XMM_DST, HOST_XMM_SRC);
+                    if let EvexKind::Alu { op, lane_log2 } = form.kind {
+                        self.lane_alu(op, lane_log2);
                         self.commit_vector_lane(insn, form.element_log2, insn.reg, lane);
                         continue;
                     }
@@ -3815,7 +5013,9 @@ impl<'a> Gen<'a> {
                     }
                 }
                 if matches!(form.kind, EvexKind::Alu { .. }) {
-                    self.zero_vector_lanes(insn.reg, lanes);
+                    if !form.keeps_upper_lanes() {
+                        self.zero_vector_lanes(insn.reg, lanes);
+                    }
                 } else {
                     if insn.evex_mask != 0 {
                         self.a.ld(
@@ -4154,6 +5354,7 @@ mod tests {
         rdtsc: 0,
         pause: 0,
         rotate_flags: 0,
+        vector_features: HostVectorFeatures::SSE2_ONLY,
         exit_ok: 0,
         exit_fail: 0,
         chain: 0,
@@ -4318,6 +5519,7 @@ mod tests {
         rdtsc: 0,
         pause: 0,
         rotate_flags: 0,
+        vector_features: HostVectorFeatures::SSE2_ONLY,
         exit_ok: 0,
         exit_fail: 0,
         chain: 1,

@@ -56,6 +56,13 @@ use super::native::{
     LinkSite, RETURN_ENTRY_BYTES, RETURN_STACK_ENTRIES_OFFSET, RETURN_STACK_TOP_OFFSET,
     RETURN_STACK_WRAP_MASK, ResolveTarget,
 };
+use super::vector::{
+    CompareRelation, ConvertForm, ConvertOp, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED,
+    ElementShift, FloatForm, FloatOp, FusedOrder, MXCSR_HOST_EXACT, MXCSR_HOST_EXACT_BITS,
+    MXCSR_PRECISION_FLAG, MXCSR_PRECISION_MASK, SINGLE_INFINITY_DOUBLED, SINGLE_MIN_NORMAL_DOUBLED,
+    ScalarFloatForm, ScalarFloatOp, Shuffle, ShuffleOperand, ShuffleSource, convert_form,
+    float_form, legacy_form, scalar_float_form,
+};
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::flags::{AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, SZP_CF_OF_SRC_CF_BIT, ZF};
@@ -105,6 +112,7 @@ const VPCMP_NOT_EQUAL: u8 = 4;
 const VPCMP_NOT_LESS: u8 = 5;
 const VPCMP_NOT_LESS_EQUAL: u8 = 6;
 const XCR0_OFFSET: u32 = offset_of!(Cpu, xcr0) as u32;
+const MXCSR_OFFSET: u32 = offset_of!(Cpu, mxcsr) as u32;
 /// What `Cpu::evex_gate` requires of XCR0: the SSE, AVX and AVX-512 state components.
 const XCR0_EVEX_STATE: u64 = XCR0_SSE | XCR0_AVX | XCR0_AVX512;
 const XCR0_VEX_STATE: u64 = XCR0_SSE | XCR0_AVX;
@@ -4210,6 +4218,27 @@ impl<'a> Gen<'a> {
                 let form = partial_move(&insn).unwrap();
                 is_store = self.partial_move(&insn, form, next_rip, insn_index, rip);
             }
+            // ucomis/comis and the scalar conversions in every encoding (`scalar_float`)
+            _ if plain && scalar_float_form(&insn).is_some() => {
+                let form = scalar_float_form(&insn).unwrap();
+                self.scalar_float(&insn, form, next_rip, insn_index, rip);
+            }
+            // Packed conversions between dwords, singles and doubles (`float_convert`)
+            _ if plain && convert_form(&insn).is_some() => {
+                let form = convert_form(&insn).unwrap();
+                self.float_convert(&insn, form, next_rip, insn_index, rip);
+            }
+            // Floating-point sqrt/add/mul/sub/min/div/max/cmp in every encoding (`float_vector`)
+            _ if plain && float_form(&insn).is_some() => {
+                let form = float_form(&insn).unwrap();
+                self.float_vector(&insn, form, next_rip, insn_index, rip);
+            }
+            // The legacy SSE forms of the lane engine (`vector::legacy_form`): arithmetic, packs,
+            // unpacks, shuffles, blends and shifts the paths above do not take
+            _ if plain && legacy_form(&insn).is_some() => {
+                let form = legacy_form(&insn).unwrap();
+                is_store = self.evex(&insn, form, next_rip, insn_index, rip);
+            }
             // The SHA extensions, pshufd, palignr, pshufb, the SSE2 integer instructions that
             // `vector_alu` leaves, pshuflw/pshufhw, pblendw, movhlps/movlhps: see `whole_vector`
             _ if plain && whole_vector(&insn).is_some() => {
@@ -4377,6 +4406,9 @@ impl<'a> Gen<'a> {
     /// check covers later AVX ones, not the reverse. Like the SSE gate it holds for the whole
     /// block: whatever changes CR0, CR4 or XCR0 ends it.
     fn evex_entry(&mut self, gate: VectorGate, insn_index: u32, rip: u64) -> (Label, Label) {
+        if gate == VectorGate::Sse {
+            return self.sse_entry(insn_index, rip);
+        }
         let entry = self.asm.label();
         let resume = self.asm.label();
         self.slow_paths.push(SlowPath {
@@ -4388,7 +4420,9 @@ impl<'a> Gen<'a> {
         });
         let (gated, state) = match gate {
             VectorGate::Avx512 => (self.evex_gated, XCR0_EVEX_STATE),
-            VectorGate::Avx => (self.vex_gated || self.evex_gated, XCR0_VEX_STATE),
+            VectorGate::Avx | VectorGate::Sse => {
+                (self.vex_gated || self.evex_gated, XCR0_VEX_STATE)
+            }
         };
         if !gated {
             self.vex_gated = true;
@@ -4488,9 +4522,22 @@ impl<'a> Gen<'a> {
     /// clear keep the old value, or become zero with EVEX.z. The mask bits of the lane are turned
     /// into an all-ones-or-zero vector half by half through `OPMASK_EXPANSION`.
     fn commit_vector_lane(&mut self, insn: &Insn, element_log2: u32, register: u8, lane: u32) {
+        self.commit_vector_lane_from(VECTOR_DST, insn, element_log2, register, lane);
+    }
+
+    /// `commit_vector_lane` of host vector register `value` (any but v2 and v3, which the masked
+    /// path uses).
+    fn commit_vector_lane_from(
+        &mut self,
+        value: u32,
+        insn: &Insn,
+        element_log2: u32,
+        register: u8,
+        lane: u32,
+    ) {
         let offset = vector_lane_offset(register, lane) as u32;
         if insn.evex_mask == 0 {
-            self.asm.str_q(VECTOR_DST, CPU, offset);
+            self.asm.str_q(value, CPU, offset);
             return;
         }
         let (select, old) = (2, 3);
@@ -4507,12 +4554,181 @@ impl<'a> Gen<'a> {
         self.asm.fmov_d_x(select, VALUE);
         self.asm.ins_d1(select, SCRATCH_C);
         if insn.evex_zeroing {
-            self.asm.vec_op(VEC_AND, 0, VECTOR_DST, VECTOR_DST, select);
-            self.asm.str_q(VECTOR_DST, CPU, offset);
+            self.asm.vec_op(VEC_AND, 0, value, value, select);
+            self.asm.str_q(value, CPU, offset);
         } else {
             self.asm.ldr_q(old, CPU, offset);
-            self.asm.vec_op(VEC_BSL, 0, select, VECTOR_DST, old);
+            self.asm.vec_op(VEC_BSL, 0, select, value, old);
             self.asm.str_q(select, CPU, offset);
+        }
+    }
+
+    /// `v0 = v0 op v1` lane by lane (`VectorOp`, lanes of `1 << lane_log2` bytes); v2 and v3 are
+    /// scratch.
+    fn lane_alu(&mut self, op: VectorOp, lane_log2: u32) {
+        let (a, b) = (VECTOR_DST, VECTOR_SRC);
+        let (low, high) = (2, 3);
+        let simple = |base| Some((base, lane_log2));
+        let three_same = match op {
+            VectorOp::And => Some((VEC_AND, 0)),
+            VectorOp::Or => Some((VEC_ORR, 0)),
+            VectorOp::Xor => Some((VEC_EOR, 0)),
+            VectorOp::CompareEqual => simple(VEC_CMEQ),
+            VectorOp::CompareGreater => simple(VEC_CMGT),
+            VectorOp::MinUnsigned => simple(VEC_UMIN),
+            VectorOp::MaxUnsigned => simple(VEC_UMAX),
+            VectorOp::MinSigned => simple(VEC_SMIN),
+            VectorOp::MaxSigned => simple(VEC_SMAX),
+            VectorOp::Add => simple(VEC_ADD),
+            VectorOp::Subtract => simple(VEC_SUB),
+            VectorOp::AddSaturateSigned => simple(VEC_SQADD),
+            VectorOp::AddSaturateUnsigned => simple(VEC_UQADD),
+            VectorOp::SubtractSaturateSigned => simple(VEC_SQSUB),
+            VectorOp::SubtractSaturateUnsigned => simple(VEC_UQSUB),
+            VectorOp::Average => simple(VEC_URHADD),
+            VectorOp::MultiplyLow => simple(VEC_MUL),
+            _ => None,
+        };
+        if let Some((base, size)) = three_same {
+            self.asm.vec_op(base, size, a, a, b);
+            return;
+        }
+        match op {
+            // bic computes its first operand & !second: second & !first
+            VectorOp::AndNot => self.asm.vec_op(VEC_BIC, 0, a, b, a),
+            VectorOp::MultiplyHighSigned | VectorOp::MultiplyHighUnsigned => {
+                // 32-bit products of the low and high four words, then their high halves
+                let multiply = if op == VectorOp::MultiplyHighSigned {
+                    VEC_SMULL
+                } else {
+                    VEC_UMULL
+                };
+                self.asm.vec_op(multiply, 1, low, a, b);
+                self.asm.vec_op(multiply | VEC_HIGH_HALF, 1, high, a, b);
+                self.asm.vec_op(VEC_UZP2, 1, a, low, high);
+            }
+            VectorOp::MultiplyEvenUnsigned | VectorOp::MultiplyEvenSigned => {
+                // the low dword of each quadword, multiplied into the quadword
+                let multiply = if op == VectorOp::MultiplyEvenSigned {
+                    VEC_SMULL
+                } else {
+                    VEC_UMULL
+                };
+                self.asm.vec_unary(VEC_XTN, 2, low, a);
+                self.asm.vec_unary(VEC_XTN, 2, high, b);
+                self.asm.vec_op(multiply, 2, a, low, high);
+            }
+            VectorOp::MultiplyAddWords => {
+                self.asm.vec_op(VEC_SMULL, 1, low, a, b);
+                self.asm.vec_op(VEC_SMULL | VEC_HIGH_HALF, 1, high, a, b);
+                self.asm.vec_op(VEC_ADDP, 2, a, low, high);
+            }
+            VectorOp::PackSigned | VectorOp::PackUnsigned => {
+                let narrow = if op == VectorOp::PackSigned {
+                    VEC_SQXTN
+                } else {
+                    VEC_SQXTUN
+                };
+                // the size is the narrowed lane's
+                self.asm.vec_unary(narrow, lane_log2 - 1, low, a);
+                self.asm
+                    .vec_unary(narrow | VEC_HIGH_HALF, lane_log2 - 1, low, b);
+                self.asm.vec_op(VEC_ORR, 0, a, low, low);
+            }
+            _ => unreachable!("{op:?} is not a lane operation"),
+        }
+    }
+
+    /// Loads 128-bit lane `source.lane` of an operand of a lane-engine instruction into host
+    /// vector register `v`: a register (`EvexForm::first`, or ModRM.rm) or the memory operand
+    /// `evex_memory` put in `SCRATCH_B`, whose `memory_bytes` below 16 are read alone and
+    /// zero-extended.
+    fn load_operand_lane(&mut self, v: u32, insn: &Insn, form: &EvexForm, source: ShuffleSource) {
+        let lane = source.lane as u32;
+        match source.operand {
+            ShuffleOperand::First => {
+                self.asm
+                    .ldr_q(v, CPU, vector_lane_offset(form.first(insn), lane) as u32);
+            }
+            ShuffleOperand::Second if insn.md == MODRM_MOD_REGISTER => {
+                self.asm
+                    .ldr_q(v, CPU, vector_lane_offset(insn.rm, lane) as u32);
+            }
+            ShuffleOperand::Second if form.memory_bytes < XMM_SIZE => {
+                self.asm
+                    .ldr_vector_scalar(form.memory_bytes.trailing_zeros(), v, SCRATCH_B, 0);
+            }
+            ShuffleOperand::Second => self.asm.ldr_q(v, SCRATCH_B, lane * XMM_SIZE),
+        }
+    }
+
+    /// The shuffles, shifts by an immediate and absolute values of the lane engine: every lane
+    /// is computed into v4..v7 before any is written, because the cross-lane shuffles
+    /// (vpermq, vperm2i128, vinserti128) may read a lane of the destination after another lane
+    /// of it would have been written.
+    fn lane_rearrange(&mut self, insn: &Insn, form: &EvexForm, lanes: u32) {
+        const RESULT_FIRST: u32 = 4;
+        let second = |lane: u32| ShuffleSource {
+            operand: ShuffleOperand::Second,
+            lane: lane as u8,
+        };
+        for lane in 0..lanes {
+            let result = RESULT_FIRST + lane;
+            match form.kind {
+                EvexKind::Shuffle(Shuffle { sources, tables }) => {
+                    let [first, other] = sources[lane as usize];
+                    self.load_operand_lane(VECTOR_DST, insn, form, first);
+                    if other != first {
+                        self.load_operand_lane(VECTOR_SRC, insn, form, other);
+                    } else {
+                        self.asm
+                            .vec_op(VEC_ORR, 0, VECTOR_SRC, VECTOR_DST, VECTOR_DST);
+                    }
+                    let table = tables[lane as usize];
+                    let low = u64::from_le_bytes(table[..8].try_into().unwrap());
+                    let high = u64::from_le_bytes(table[8..].try_into().unwrap());
+                    let literal = self.asm.literal_pair(low, high);
+                    self.asm.ldr_q_literal(2, literal);
+                    self.asm.tbl2(result, VECTOR_DST, 2);
+                }
+                EvexKind::Shift {
+                    shift,
+                    element_log2,
+                    count,
+                } => {
+                    self.load_operand_lane(VECTOR_SRC, insn, form, second(lane));
+                    let bits = 8 << element_log2;
+                    let count = count as u32;
+                    match shift {
+                        ElementShift::Left => self.asm.vec_shl(result, VECTOR_SRC, bits, count),
+                        ElementShift::RightLogical => {
+                            self.asm.vec_ushr(result, VECTOR_SRC, bits, count)
+                        }
+                        ElementShift::RightArithmetic => {
+                            self.asm.vec_sshr(result, VECTOR_SRC, bits, count)
+                        }
+                    }
+                }
+                EvexKind::Absolute { lane_log2 } => {
+                    self.load_operand_lane(VECTOR_SRC, insn, form, second(lane));
+                    self.asm.vec_unary(VEC_ABS, lane_log2, result, VECTOR_SRC);
+                }
+                _ => unreachable!("not a rearranging lane form"),
+            }
+        }
+        if insn.md != MODRM_MOD_REGISTER && self.ordered_memory {
+            // Loads are acquires (see `ordered_memory`); `ldar` has no 128-bit form.
+            self.asm.dmb_ishld();
+        }
+        let destination = form.destination(insn);
+        for lane in 0..lanes {
+            self.commit_vector_lane_from(
+                RESULT_FIRST + lane,
+                insn,
+                form.element_log2,
+                destination,
+                lane,
+            );
         }
     }
 
@@ -4538,7 +4754,12 @@ impl<'a> Gen<'a> {
         let mut is_store = false;
         let writes_vector = matches!(
             form.kind,
-            EvexKind::Alu { .. } | EvexKind::Move { .. } | EvexKind::BroadcastGeneral
+            EvexKind::Alu { .. }
+                | EvexKind::Move { .. }
+                | EvexKind::BroadcastGeneral
+                | EvexKind::Shuffle(_)
+                | EvexKind::Shift { .. }
+                | EvexKind::Absolute { .. }
         );
         let memory_store = matches!(form.kind, EvexKind::Move { load: false, .. })
             && insn.md != MODRM_MOD_REGISTER;
@@ -4546,6 +4767,22 @@ impl<'a> Gen<'a> {
             self.begin_masked_write(insn, form.element_log2);
         }
         match form.kind {
+            EvexKind::Shuffle(_) | EvexKind::Shift { .. } | EvexKind::Absolute { .. } => {
+                if insn.md != MODRM_MOD_REGISTER {
+                    self.evex_memory(
+                        insn,
+                        form.memory_bytes,
+                        form.aligned_memory(),
+                        false,
+                        next_rip,
+                        slow,
+                    );
+                }
+                self.lane_rearrange(insn, &form, lanes);
+                if !form.keeps_upper_lanes() {
+                    self.zero_vector_lanes(form.destination(insn), lanes);
+                }
+            }
             EvexKind::MaskToGeneral { bits } => {
                 self.asm.ldr(
                     VALUE,
@@ -4652,12 +4889,19 @@ impl<'a> Gen<'a> {
             | EvexKind::CompareBytes { .. } => {
                 let memory = insn.md != MODRM_MOD_REGISTER;
                 if memory {
-                    self.evex_memory(insn, form.bytes, false, false, next_rip, slow);
+                    self.evex_memory(
+                        insn,
+                        form.memory_bytes,
+                        form.aligned_memory(),
+                        false,
+                        next_rip,
+                        slow,
+                    );
                 }
                 for lane in 0..lanes {
-                    // v0 = vvvv, v1 = r/m, as the guest names them
+                    // v0 = vvvv (ModRM.reg for legacy SSE), v1 = r/m, as the guest names them
                     self.asm
-                        .ldr_q(VECTOR_DST, CPU, lane_offset(insn.vex_v, lane));
+                        .ldr_q(VECTOR_DST, CPU, lane_offset(form.first(insn), lane));
                     if memory {
                         self.asm.ldr_q(VECTOR_SRC, SCRATCH_B, lane * XMM_SIZE);
                     } else {
@@ -4665,24 +4909,7 @@ impl<'a> Gen<'a> {
                     }
                     match form.kind {
                         EvexKind::Alu { op, lane_log2 } => {
-                            let (base, size, first, second) = match op {
-                                VectorOp::And => (VEC_AND, 0, VECTOR_DST, VECTOR_SRC),
-                                // bic computes its first operand & !second: rm & !vvvv
-                                VectorOp::AndNot => (VEC_BIC, 0, VECTOR_SRC, VECTOR_DST),
-                                VectorOp::Or => (VEC_ORR, 0, VECTOR_DST, VECTOR_SRC),
-                                VectorOp::Xor => (VEC_EOR, 0, VECTOR_DST, VECTOR_SRC),
-                                VectorOp::MinUnsigned8 => (VEC_UMIN, 0, VECTOR_DST, VECTOR_SRC),
-                                VectorOp::MaxUnsigned8 => (VEC_UMAX, 0, VECTOR_DST, VECTOR_SRC),
-                                VectorOp::Add => (VEC_ADD, lane_log2, VECTOR_DST, VECTOR_SRC),
-                                VectorOp::Subtract => (VEC_SUB, lane_log2, VECTOR_DST, VECTOR_SRC),
-                                VectorOp::CompareEqual => {
-                                    (VEC_CMEQ, lane_log2, VECTOR_DST, VECTOR_SRC)
-                                }
-                                VectorOp::MoveMask => {
-                                    unreachable!("not an EvexKind::Alu operation")
-                                }
-                            };
-                            self.asm.vec_op(base, size, VECTOR_DST, first, second);
+                            self.lane_alu(op, lane_log2);
                             self.commit_vector_lane(insn, form.element_log2, insn.reg, lane);
                         }
                         _ => {
@@ -4723,7 +4950,9 @@ impl<'a> Gen<'a> {
                     self.asm.dmb_ishld();
                 }
                 if matches!(form.kind, EvexKind::Alu { .. }) {
-                    self.zero_vector_lanes(insn.reg, lanes);
+                    if !form.keeps_upper_lanes() {
+                        self.zero_vector_lanes(insn.reg, lanes);
+                    }
                 } else {
                     if insn.evex_mask != 0 {
                         self.asm.ldr(
@@ -4745,6 +4974,673 @@ impl<'a> Gen<'a> {
         // The slow path's call clobbered host NZCV.
         self.live = None;
         is_store
+    }
+
+    /// Branches to `slow` unless the single (`double` false, in the low 32 bits) or double in
+    /// `value` is a zero or a normal number, or also an infinity with `infinity`. Clobbers
+    /// `SCRATCH_A` and `CALL_TARGET`. The value shifted so its sign falls off the top orders the
+    /// classes as unsigned integers: zero, denormals, normals, infinity, NaNs.
+    fn refuse_unless_ordinary(&mut self, value: u32, double: bool, infinity: bool, slow: Label) {
+        let (shift, min_normal, infinite) = if double {
+            (1, DOUBLE_MIN_NORMAL_DOUBLED, DOUBLE_INFINITY_DOUBLED)
+        } else {
+            // 33: the single's sign goes past bit 63 as well, and the constants move up with it.
+            (
+                33,
+                (SINGLE_MIN_NORMAL_DOUBLED as u64) << u32::BITS,
+                (SINGLE_INFINITY_DOUBLED as u64) << u32::BITS,
+            )
+        };
+        self.asm.lsl_imm(SCRATCH_A, value, shift);
+        self.asm.mov_imm(CALL_TARGET, infinite);
+        self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
+        self.asm.b_cond(if infinity { HI } else { CS }, slow);
+        // A denormal is 1 ..= min_normal - 1 apart from zero; minus one wraps zero to the top.
+        self.asm.sub_imm(SCRATCH_A, SCRATCH_A, 1, true);
+        self.asm.mov_imm(CALL_TARGET, min_normal - 1);
+        self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
+        self.asm.b_cond(CC, slow);
+    }
+
+    /// Branches to `slow` unless MXCSR has every bit of `bits` as in `MXCSR_HOST_EXACT`.
+    fn require_mxcsr(&mut self, bits: u32, slow: Label) {
+        self.asm.ldr_w(SCRATCH_A, CPU, MXCSR_OFFSET);
+        self.and_constant(SCRATCH_A, SCRATCH_A, bits as u64);
+        self.asm
+            .mov_imm(CALL_TARGET, (MXCSR_HOST_EXACT & bits) as u64);
+        self.asm.eor(SCRATCH_A, SCRATCH_A, CALL_TARGET, false);
+        self.asm.cbnz(SCRATCH_A, slow, false);
+    }
+
+    /// ucomis/comis, cvtsi2ss/sd, cvt(t)ss2si/sd2si, cvtss2sd and cvtsd2ss (`ScalarFloatForm`)
+    /// on the host, inside the domain where they raise no MXCSR flag the guest could see and the
+    /// host gives the soft engine's bits (see `float_vector`):
+    /// - compares and cvtss2sd: operands that are zero or normal (cvtss2sd also infinite), so
+    ///   no invalid or denormal flag and nothing to round, under any MXCSR;
+    /// - cvtsi2ss/sd: integers the format holds exactly (below 2^24 or 2^53 in magnitude), so
+    ///   nothing rounds, under any MXCSR;
+    /// - cvttss2si/sd2si: ordinary operands below 2^31 (2^63) in magnitude, which truncate to an
+    ///   integer in range; inexact ones raise only the precision flag, so MXCSR must have it
+    ///   sticky and masked (RC does not matter);
+    /// - cvtss2si/sd2si: the same below 2^30 (2^62), so that rounding up stays in range, with
+    ///   the full `MXCSR_HOST_EXACT` (nearest-even);
+    /// - cvtsd2ss: an ordinary operand whose rounded result is normal and above the smallest
+    ///   normal (no overflow or underflow), with the full `MXCSR_HOST_EXACT`.
+    ///
+    /// Anything else runs in the interpreter, before anything is written.
+    fn scalar_float(
+        &mut self,
+        insn: &Insn,
+        form: ScalarFloatForm,
+        next_rip: u64,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        const RESULT: u32 = 4;
+        let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        let double = form.double;
+        let wide = form.integer_bytes == 8;
+        match form.op {
+            ScalarFloatOp::ToInteger { truncate: true } => {
+                self.require_mxcsr(MXCSR_PRECISION_MASK | MXCSR_PRECISION_FLAG, slow)
+            }
+            ScalarFloatOp::ToInteger { truncate: false } | ScalarFloatOp::Narrow => {
+                self.require_mxcsr(MXCSR_HOST_EXACT_BITS, slow)
+            }
+            _ => {}
+        }
+        if memory {
+            self.evex_memory(insn, form.memory_bytes(), false, false, next_rip, slow);
+        }
+        // The source operand's bits into `VALUE`: a general register for cvtsi2ss/sd, element 0
+        // of a vector register, or memory.
+        let source_bytes = form.memory_bytes();
+        if memory {
+            if source_bytes == 8 {
+                self.asm.ldr(VALUE, SCRATCH_B, 0);
+            } else {
+                self.asm.ldr_w(VALUE, SCRATCH_B, 0);
+            }
+            if self.ordered_memory {
+                // An acquire (see `ordered_memory`).
+                self.asm.dmb_ishld();
+            }
+        } else if form.op == ScalarFloatOp::FromInteger {
+            self.read_reg(VALUE, insn.rm & GENERAL_REGISTER_MASK, false);
+        } else {
+            let offset = vector_lane_offset(insn.rm, 0) as u32;
+            if source_bytes == 8 {
+                self.asm.ldr(VALUE, CPU, offset);
+            } else {
+                self.asm.ldr_w(VALUE, CPU, offset);
+            }
+        }
+        match form.op {
+            ScalarFloatOp::Compare { .. } => {
+                // ModRM.reg's element 0 into SCRATCH_C; both ordinary, so ordered, and only ZF
+                // (equal) and CF (less) can be set: comis and ucomis differ only on NaNs.
+                let first = vector_lane_offset(insn.reg, 0) as u32;
+                if double {
+                    self.asm.ldr(SCRATCH_C, CPU, first);
+                } else {
+                    self.asm.ldr_w(SCRATCH_C, CPU, first);
+                }
+                self.refuse_unless_ordinary(VALUE, double, false, slow);
+                self.refuse_unless_ordinary(SCRATCH_C, double, false, slow);
+                if double {
+                    self.asm.fmov_d_x(VECTOR_DST, SCRATCH_C);
+                    self.asm.fmov_d_x(VECTOR_SRC, VALUE);
+                } else {
+                    self.asm.fmov_s_w(VECTOR_DST, SCRATCH_C);
+                    self.asm.fmov_s_w(VECTOR_SRC, VALUE);
+                }
+                self.asm.fcmp_scalar(VECTOR_DST, VECTOR_SRC, double);
+                // fcmp: equal is Z, less is N.
+                self.asm.cset(SCRATCH_C, EQ);
+                self.asm.cset(VALUE, MI);
+                self.asm
+                    .add_lsl(VALUE, VALUE, SCRATCH_C, ZF.trailing_zeros());
+                self.asm.ldr(SCRATCH_C, CPU, EFLAGS_OFFSET);
+                self.and_constant(SCRATCH_C, SCRATCH_C, !ARITH);
+                self.asm.orr(SCRATCH_C, SCRATCH_C, VALUE, true);
+                self.asm.str(SCRATCH_C, CPU, EFLAGS_OFFSET);
+                // `LazyFlagsOp::Eflags` (0): the flags are the ones in `Cpu::eflags`.
+                self.asm.strh(XZR, CPU, LAZY_OP_OFFSET);
+            }
+            ScalarFloatOp::ToInteger { truncate } => {
+                self.refuse_unless_ordinary(VALUE, double, false, slow);
+                // |x| below 2^(bits - 1), or 2^(bits - 2) when rounding can carry it up a unit.
+                let limit_exponent = 8 * form.integer_bytes as u64 - if truncate { 1 } else { 2 };
+                let limit = if double {
+                    (1023 + limit_exponent) << 52 << 1
+                } else {
+                    (127 + limit_exponent) << 23 << 33
+                };
+                self.asm
+                    .lsl_imm(SCRATCH_A, VALUE, if double { 1 } else { 33 });
+                self.asm.mov_imm(CALL_TARGET, limit);
+                self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
+                self.asm.b_cond(CS, slow);
+                if double {
+                    self.asm.fmov_d_x(RESULT, VALUE);
+                } else {
+                    self.asm.fmov_s_w(RESULT, VALUE);
+                }
+                self.asm
+                    .float_to_signed(VALUE, RESULT, double, wide, truncate);
+                self.write_reg(
+                    insn.reg & GENERAL_REGISTER_MASK,
+                    false,
+                    form.integer_bytes as u8,
+                    VALUE,
+                );
+            }
+            ScalarFloatOp::FromInteger | ScalarFloatOp::Widen | ScalarFloatOp::Narrow => {
+                match form.op {
+                    ScalarFloatOp::FromInteger => {
+                        // Exact: |x| <= 2^24 (single) or 2^53 (double), sign-extended first.
+                        let exact_bits = if double { 53 } else { 24 };
+                        if !wide {
+                            self.asm.sxtw(VALUE, VALUE);
+                        }
+                        if wide || !double {
+                            self.asm.mov_imm(CALL_TARGET, 1 << exact_bits);
+                            self.asm.add(SCRATCH_A, VALUE, CALL_TARGET, true);
+                            self.asm.lsl_imm(CALL_TARGET, CALL_TARGET, 1);
+                            self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
+                            self.asm.b_cond(HI, slow);
+                        }
+                        self.asm.scvtf(RESULT, VALUE, double, true);
+                    }
+                    ScalarFloatOp::Widen => {
+                        self.refuse_unless_ordinary(VALUE, false, true, slow);
+                        self.asm.fmov_s_w(RESULT, VALUE);
+                        self.asm.fcvt_scalar(RESULT, RESULT, true);
+                    }
+                    _ => {
+                        self.refuse_unless_ordinary(VALUE, true, false, slow);
+                        self.asm.fmov_d_x(RESULT, VALUE);
+                        self.asm.fcvt_scalar(RESULT, RESULT, false);
+                        // The single must be normal, above the smallest normal and finite.
+                        self.asm.fmov_general_from_vector(VALUE, RESULT, false);
+                        self.asm.lsl_imm(SCRATCH_A, VALUE, 33);
+                        self.asm
+                            .mov_imm(CALL_TARGET, (SINGLE_MIN_NORMAL_DOUBLED as u64) << u32::BITS);
+                        self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
+                        self.asm.b_cond(LS, slow);
+                        self.asm
+                            .mov_imm(CALL_TARGET, (SINGLE_INFINITY_DOUBLED as u64) << u32::BITS);
+                        self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
+                        self.asm.b_cond(CS, slow);
+                    }
+                }
+                // Element 0 is the result; the rest of the lane is vvvv's (legacy: the
+                // destination's own).
+                let first = if form.legacy() { insn.reg } else { insn.vex_v };
+                let written_double = form.op != ScalarFloatOp::Narrow && double;
+                self.asm
+                    .ldr_q(VECTOR_DST, CPU, vector_lane_offset(first, 0) as u32);
+                self.asm
+                    .insert_low_element(VECTOR_DST, RESULT, written_double);
+                self.asm
+                    .str_q(VECTOR_DST, CPU, vector_lane_offset(insn.reg, 0) as u32);
+                if !form.legacy() {
+                    self.zero_vector_lanes(insn.reg, 1);
+                }
+            }
+        }
+        self.asm.bind(resume);
+        self.live = None;
+    }
+
+    /// sqrt/add/mul/sub/min/div/max ps/pd/ss/sd and the FMAs (`FloatForm`) on the host's own
+    /// floating point,
+    /// inside the host-exact domain of `docs/plans/31-host-fpu.md`, where every host computes the
+    /// soft engine's bits: operands that are zero or normal (or, for the rounding operations,
+    /// anything whose result is then refused: a NaN or infinite operand always gives a NaN,
+    /// infinite or zero result) and, for the rounding ones, results that are normal and above
+    /// the smallest normal, under the MXCSR of `MXCSR_HOST_EXACT`. min and max are `fcmgt` and a
+    /// select, which is exactly x86's "first < second ? first : second" (a NaN or two zeros give
+    /// the second) and raises nothing without NaN or denormal operands, under any MXCSR.
+    ///
+    /// Every lane is computed and checked before any is written: outside the domain nothing has
+    /// happened yet, and the interpreter runs the whole instruction. A scalar form checks
+    /// element 0 alone; the other elements of its lanes are whatever the operands held.
+    fn float_vector(
+        &mut self,
+        insn: &Insn,
+        form: FloatForm,
+        next_rip: u64,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        // Host vector registers past the operands (v0, v1), the masked commit's v2 and v3 and
+        // the results in v4..v7.
+        const RESULT_FIRST: u32 = 4;
+        const MIN_NORMAL: u32 = 16;
+        const INFINITY: u32 = 17;
+        const REFUSED: u32 = 18;
+        const DOUBLED: u32 = 19;
+        const BELOW: u32 = 20;
+        const ABOVE: u32 = 21;
+        let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
+        let rounds = form.op.rounds();
+        if rounds {
+            self.asm.ldr_w(SCRATCH_A, CPU, MXCSR_OFFSET);
+            self.and_constant(SCRATCH_A, SCRATCH_A, MXCSR_HOST_EXACT_BITS as u64);
+            self.asm.mov_imm(CALL_TARGET, MXCSR_HOST_EXACT as u64);
+            self.asm.eor(SCRATCH_A, SCRATCH_A, CALL_TARGET, false);
+            self.asm.cbnz(SCRATCH_A, slow, false);
+        }
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        if memory {
+            self.evex_memory(
+                insn,
+                form.memory_bytes(),
+                form.aligned_memory(),
+                false,
+                next_rip,
+                slow,
+            );
+        }
+        let double = form.double;
+        let (size, lane_bits) = if double { (1, 64) } else { (0, 32) };
+        let integer_size = form.element_log2();
+        let (min_normal, infinity) = if double {
+            (DOUBLE_MIN_NORMAL_DOUBLED, DOUBLE_INFINITY_DOUBLED)
+        } else {
+            let splat = |value: u32| value as u64 * 0x1_0000_0001;
+            (
+                splat(SINGLE_MIN_NORMAL_DOUBLED),
+                splat(SINGLE_INFINITY_DOUBLED),
+            )
+        };
+        let literal = self.asm.literal_pair(min_normal, min_normal);
+        self.asm.ldr_q_literal(MIN_NORMAL, literal);
+        let literal = self.asm.literal_pair(infinity, infinity);
+        self.asm.ldr_q_literal(INFINITY, literal);
+        self.asm.vec_zero(REFUSED);
+        // An operand that is denormal (or, for min and max, NaN) is refused.
+        let check_operand = |this: &mut Self, operand: u32| {
+            this.asm.vec_shl(DOUBLED, operand, lane_bits, 1);
+            this.asm
+                .vec_op(VEC_CMHI, integer_size, BELOW, MIN_NORMAL, DOUBLED);
+            if !rounds {
+                this.asm
+                    .vec_op(VEC_CMHI, integer_size, ABOVE, DOUBLED, INFINITY);
+                this.asm.vec_op(VEC_ORR, 0, REFUSED, REFUSED, ABOVE);
+            }
+            this.asm
+                .vec_unary(VEC_CMEQ_ZERO, integer_size, DOUBLED, DOUBLED);
+            this.asm.vec_op(VEC_BIC, 0, BELOW, BELOW, DOUBLED);
+            this.asm.vec_op(VEC_ORR, 0, REFUSED, REFUSED, BELOW);
+        };
+        let lanes = form.bytes / XMM_SIZE;
+        let first = form.first(insn);
+        let unary = form.op == FloatOp::SquareRoot;
+        let fused = matches!(form.op, FloatOp::Fused { .. });
+        // The FMA destination is also an operand, and the rest of a scalar FMA's destination is
+        // its own; for the others the first operand's.
+        const DESTINATION: u32 = VECTOR_TEMPORARY;
+        let rest = if fused { DESTINATION } else { VECTOR_DST };
+        for lane in 0..lanes {
+            let result = RESULT_FIRST + lane;
+            if !unary || form.scalar {
+                self.asm
+                    .ldr_q(VECTOR_DST, CPU, vector_lane_offset(first, lane) as u32);
+            }
+            if fused {
+                self.asm
+                    .ldr_q(DESTINATION, CPU, vector_lane_offset(insn.reg, lane) as u32);
+                check_operand(self, DESTINATION);
+            }
+            if !memory {
+                self.asm
+                    .ldr_q(VECTOR_SRC, CPU, vector_lane_offset(insn.rm, lane) as u32);
+            } else if form.scalar {
+                self.asm
+                    .ldr_vector_scalar(integer_size, VECTOR_SRC, SCRATCH_B, 0);
+            } else {
+                self.asm.ldr_q(VECTOR_SRC, SCRATCH_B, lane * XMM_SIZE);
+            }
+            if !unary {
+                check_operand(self, VECTOR_DST);
+            }
+            check_operand(self, VECTOR_SRC);
+            let (a, b) = (VECTOR_DST, VECTOR_SRC);
+            match form.op {
+                FloatOp::Add => self.asm.vec_op(VEC_FADD, size, result, a, b),
+                FloatOp::Subtract => self.asm.vec_op(VEC_FSUB, size, result, a, b),
+                FloatOp::Multiply => self.asm.vec_op(VEC_FMUL, size, result, a, b),
+                FloatOp::Divide => self.asm.vec_op(VEC_FDIV, size, result, a, b),
+                FloatOp::SquareRoot => self.asm.vec_unary(VEC_FSQRT, size, result, b),
+                // min: a < b ? a : b, the mask b > a; max: a > b ? a : b
+                FloatOp::Minimum | FloatOp::Maximum => {
+                    let (left, right) = if form.op == FloatOp::Minimum {
+                        (b, a)
+                    } else {
+                        (a, b)
+                    };
+                    self.asm.vec_op(VEC_FCMGT, size, result, left, right);
+                    self.asm.vec_op(VEC_BSL, 0, result, a, b);
+                }
+                // NaNs and denormals were refused, so the relation is ordered and signals
+                // nothing. Integer cmeq of a register with itself is all ones.
+                FloatOp::Compare(relation) => match relation {
+                    CompareRelation::Equal => self.asm.vec_op(VEC_FCMEQ, size, result, a, b),
+                    CompareRelation::Less => self.asm.vec_op(VEC_FCMGT, size, result, b, a),
+                    CompareRelation::LessOrEqual => self.asm.vec_op(VEC_FCMGE, size, result, b, a),
+                    CompareRelation::Never => self.asm.vec_zero(result),
+                    CompareRelation::NotEqual => {
+                        self.asm.vec_op(VEC_FCMEQ, size, result, a, b);
+                        self.asm.vec_unary(VEC_NOT, 0, result, result);
+                    }
+                    CompareRelation::GreaterOrEqual => {
+                        self.asm.vec_op(VEC_FCMGE, size, result, a, b)
+                    }
+                    CompareRelation::Greater => self.asm.vec_op(VEC_FCMGT, size, result, a, b),
+                    CompareRelation::Always => self.asm.vec_op(VEC_CMEQ, 0, result, a, a),
+                },
+                // The addend into the result, then `fmla` (+ product) or `fmls` (- product): the
+                // exact value of x86's, so the same single rounding. Negating the addend is exact.
+                FloatOp::Fused {
+                    order,
+                    negate_product,
+                    negate_addend,
+                } => {
+                    let (multiplicand, multiplier, addend) = match order {
+                        FusedOrder::First => (DESTINATION, VECTOR_SRC, VECTOR_DST),
+                        FusedOrder::Second => (VECTOR_DST, DESTINATION, VECTOR_SRC),
+                        FusedOrder::Third => (VECTOR_DST, VECTOR_SRC, DESTINATION),
+                    };
+                    if negate_addend {
+                        self.asm.vec_unary(VEC_FNEG, size, result, addend);
+                    } else {
+                        self.asm.vec_op(VEC_ORR, 0, result, addend, addend);
+                    }
+                    let accumulate = if negate_product { VEC_FMLS } else { VEC_FMLA };
+                    self.asm
+                        .vec_op(accumulate, size, result, multiplicand, multiplier);
+                }
+            }
+            if rounds {
+                // Refused: zero, denormal or the smallest normal (below or at `MIN_NORMAL`),
+                // infinite or NaN (at or above `INFINITY`).
+                self.asm.vec_shl(DOUBLED, result, lane_bits, 1);
+                self.asm
+                    .vec_op(VEC_CMHS, integer_size, BELOW, MIN_NORMAL, DOUBLED);
+                self.asm
+                    .vec_op(VEC_CMHS, integer_size, ABOVE, DOUBLED, INFINITY);
+                self.asm.vec_op(VEC_ORR, 0, BELOW, BELOW, ABOVE);
+                self.asm.vec_op(VEC_ORR, 0, REFUSED, REFUSED, BELOW);
+            }
+            if form.scalar {
+                // The rest of the destination is the first operand's.
+                self.asm.insert_low_element(rest, result, double);
+                self.asm.vec_op(VEC_ORR, 0, result, rest, rest);
+            }
+        }
+        if form.scalar {
+            self.asm
+                .fmov_general_from_vector(SCRATCH_A, REFUSED, double);
+        } else {
+            self.asm.umaxv_bytes(REFUSED, REFUSED);
+            self.asm.fmov_general_from_vector(SCRATCH_A, REFUSED, false);
+        }
+        self.asm.cbnz(SCRATCH_A, slow, true);
+        if memory && self.ordered_memory {
+            // An acquire, as for the other vector loads (see `ordered_memory`).
+            self.asm.dmb_ishld();
+        }
+        if insn.evex_mask != 0 {
+            self.begin_masked_write(insn, form.element_log2());
+        }
+        for lane in 0..lanes {
+            self.commit_vector_lane_from(
+                RESULT_FIRST + lane,
+                insn,
+                form.element_log2(),
+                insn.reg,
+                lane,
+            );
+        }
+        if !form.legacy() {
+            self.zero_vector_lanes(insn.reg, lanes);
+        }
+        self.asm.bind(resume);
+        self.live = None;
+    }
+
+    /// cvtdq2ps, cvt(t)ps2dq, cvtdq2pd, cvtps2pd, cvtpd2ps and cvt(t)pd2dq (`ConvertForm`) on
+    /// the host, inside the domain where the host's bits and flags are the soft engine's (see
+    /// `float_vector` and `scalar_float`):
+    /// - cvtdq2pd: always exact, nothing to check;
+    /// - cvtps2pd: exact unless an operand is denormal (DE) or NaN (IE for a signaling one, and
+    ///   the payload rules), which are refused; infinities convert exactly;
+    /// - cvtdq2ps: exact for integers of at most 2^24 in magnitude; a larger one rounds, so it
+    ///   needs `MXCSR_HOST_EXACT` (nearest, precision flag sticky and masked);
+    /// - cvt(t)ps2dq, cvt(t)pd2dq: operands zero or normal and below 2^31 in magnitude (2^30
+    ///   for the rounding double form, which can round up past 2^31 - 1), so no invalid
+    ///   result; the result may be inexact, so the precision flag must be sticky and masked,
+    ///   and for the rounding forms the rounding nearest;
+    /// - cvtpd2ps: operands zero or in [2^-125, 2^127), so the single is normal (strictly above
+    ///   the smallest normal, see `float_vector`) and finite, under `MXCSR_HOST_EXACT`.
+    ///
+    /// Each 128-bit lane of the result is built in v4..v7 and every check is made before the
+    /// first one is written; anything refused runs the whole instruction in the interpreter.
+    fn float_convert(
+        &mut self,
+        insn: &Insn,
+        form: ConvertForm,
+        next_rip: u64,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        const RESULT_FIRST: u32 = 4;
+        const LOW_BOUND: u32 = 16;
+        const HIGH_BOUND: u32 = 17;
+        const REFUSED: u32 = 18;
+        const DOUBLED: u32 = 19;
+        const BELOW: u32 = 20;
+        const CONVERTED: u32 = 21;
+        /// Doubled (sign dropped) bit patterns of the bounds above.
+        const SINGLE_TWO_POW_31_DOUBLED: u32 = 0x4f00_0000 << 1;
+        const DOUBLE_TWO_POW_31_DOUBLED: u64 = (1023 + 31) << 53;
+        const DOUBLE_TWO_POW_30_DOUBLED: u64 = (1023 + 30) << 53;
+        const DOUBLE_TWO_POW_MINUS_125_DOUBLED: u64 = (1023 - 125) << 53;
+        const DOUBLE_TWO_POW_127_DOUBLED: u64 = (1023 + 127) << 53;
+        /// cvtdq2ps converts dwords up to this magnitude exactly.
+        const SINGLE_EXACT_INTEGER: u32 = 1 << f32::MANTISSA_DIGITS;
+        const SINGLE_LANES: u32 = 0;
+        const DOUBLE_LANES: u32 = 1;
+        const DWORD_ELEMENTS: u32 = 2;
+        const QWORD_ELEMENTS: u32 = 3;
+        let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
+        match form.op {
+            ConvertOp::SingleToInt { truncate } | ConvertOp::DoubleToInt { truncate } => {
+                let bits = if truncate {
+                    MXCSR_PRECISION_FLAG | MXCSR_PRECISION_MASK
+                } else {
+                    MXCSR_HOST_EXACT_BITS
+                };
+                self.require_mxcsr(bits, slow);
+            }
+            ConvertOp::DoubleToSingle => self.require_mxcsr(MXCSR_HOST_EXACT_BITS, slow),
+            ConvertOp::IntToSingle | ConvertOp::IntToDouble | ConvertOp::SingleToDouble => {}
+        }
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        if memory {
+            let aligned = form.legacy() && form.source_bytes == XMM_SIZE;
+            self.evex_memory(insn, form.source_bytes, aligned, false, next_rip, slow);
+        }
+        let splat_singles = |value: u32| value as u64 * 0x1_0000_0001;
+        // The bounds each operand is checked against, as doubled bit patterns of its own
+        // width: refused when nonzero and below `LOW_BOUND`, or at or above `HIGH_BOUND`.
+        let bounds = match form.op {
+            ConvertOp::IntToDouble => None,
+            // Signed integer bounds, not bit patterns: refused below -2^24 or above 2^24.
+            ConvertOp::IntToSingle => Some((
+                splat_singles(SINGLE_EXACT_INTEGER.wrapping_neg()),
+                splat_singles(SINGLE_EXACT_INTEGER),
+            )),
+            ConvertOp::SingleToDouble => Some((
+                splat_singles(SINGLE_MIN_NORMAL_DOUBLED),
+                // Infinity converts exactly: only NaNs are above it.
+                splat_singles(SINGLE_INFINITY_DOUBLED + 1),
+            )),
+            ConvertOp::SingleToInt { .. } => Some((
+                splat_singles(SINGLE_MIN_NORMAL_DOUBLED),
+                splat_singles(SINGLE_TWO_POW_31_DOUBLED),
+            )),
+            ConvertOp::DoubleToInt { truncate } => Some((
+                DOUBLE_MIN_NORMAL_DOUBLED,
+                if truncate {
+                    DOUBLE_TWO_POW_31_DOUBLED
+                } else {
+                    DOUBLE_TWO_POW_30_DOUBLED
+                },
+            )),
+            ConvertOp::DoubleToSingle => {
+                Some((DOUBLE_TWO_POW_MINUS_125_DOUBLED, DOUBLE_TWO_POW_127_DOUBLED))
+            }
+        };
+        if let Some((low, high)) = bounds {
+            let literal = self.asm.literal_pair(low, low);
+            self.asm.ldr_q_literal(LOW_BOUND, literal);
+            let literal = self.asm.literal_pair(high, high);
+            self.asm.ldr_q_literal(HIGH_BOUND, literal);
+        }
+        self.asm.vec_zero(REFUSED);
+        let source_is_double = matches!(
+            form.op,
+            ConvertOp::DoubleToSingle | ConvertOp::DoubleToInt { .. }
+        );
+        let (source_elements, source_bits) = if source_is_double {
+            (QWORD_ELEMENTS, 64)
+        } else {
+            (DWORD_ELEMENTS, 32)
+        };
+        // Loads the `index`th `bytes`-long piece of the source into `VECTOR_SRC` (a piece of 8
+        // bytes into its low half, the rest zeroed) and checks it.
+        let load = |this: &mut Self, index: u32, bytes: u32| {
+            if bytes == XMM_SIZE {
+                if memory {
+                    this.asm.ldr_q(VECTOR_SRC, SCRATCH_B, index * XMM_SIZE);
+                } else {
+                    let offset = vector_lane_offset(insn.rm, index) as u32;
+                    this.asm.ldr_q(VECTOR_SRC, CPU, offset);
+                }
+            } else if memory {
+                this.asm
+                    .ldr_vector_scalar(QWORD_ELEMENTS, VECTOR_SRC, SCRATCH_B, index * bytes);
+            } else {
+                let lane = index * bytes / XMM_SIZE;
+                let offset = vector_lane_offset(insn.rm, lane) as u32 + index * bytes % XMM_SIZE;
+                this.asm
+                    .ldr_vector_scalar(QWORD_ELEMENTS, VECTOR_SRC, CPU, offset);
+            }
+            match form.op {
+                ConvertOp::IntToDouble => {}
+                ConvertOp::IntToSingle => {
+                    this.asm
+                        .vec_op(VEC_CMGT, source_elements, BELOW, VECTOR_SRC, HIGH_BOUND);
+                    this.asm.vec_op(VEC_ORR, 0, REFUSED, REFUSED, BELOW);
+                    this.asm
+                        .vec_op(VEC_CMGT, source_elements, BELOW, LOW_BOUND, VECTOR_SRC);
+                    this.asm.vec_op(VEC_ORR, 0, REFUSED, REFUSED, BELOW);
+                }
+                _ => {
+                    this.asm.vec_shl(DOUBLED, VECTOR_SRC, source_bits, 1);
+                    this.asm
+                        .vec_op(VEC_CMHS, source_elements, BELOW, DOUBLED, HIGH_BOUND);
+                    this.asm.vec_op(VEC_ORR, 0, REFUSED, REFUSED, BELOW);
+                    this.asm
+                        .vec_op(VEC_CMHI, source_elements, BELOW, LOW_BOUND, DOUBLED);
+                    this.asm
+                        .vec_unary(VEC_CMEQ_ZERO, source_elements, DOUBLED, DOUBLED);
+                    this.asm.vec_op(VEC_BIC, 0, BELOW, BELOW, DOUBLED);
+                    this.asm.vec_op(VEC_ORR, 0, REFUSED, REFUSED, BELOW);
+                }
+            }
+        };
+        let result_lanes = form.destination_bytes.div_ceil(XMM_SIZE);
+        for lane in 0..result_lanes {
+            let result = RESULT_FIRST + lane;
+            match form.op {
+                ConvertOp::IntToSingle => {
+                    load(self, lane, XMM_SIZE);
+                    self.asm
+                        .vec_unary(VEC_SCVTF, SINGLE_LANES, result, VECTOR_SRC);
+                }
+                ConvertOp::SingleToInt { truncate } => {
+                    load(self, lane, XMM_SIZE);
+                    let convert = if truncate { VEC_FCVTZS } else { VEC_FCVTNS };
+                    self.asm
+                        .vec_unary(convert, SINGLE_LANES, result, VECTOR_SRC);
+                }
+                ConvertOp::IntToDouble => {
+                    load(self, lane, XMM_SIZE / 2);
+                    self.asm
+                        .vec_unary(VEC_SXTL_DWORDS, 0, CONVERTED, VECTOR_SRC);
+                    self.asm
+                        .vec_unary(VEC_SCVTF, DOUBLE_LANES, result, CONVERTED);
+                }
+                ConvertOp::SingleToDouble => {
+                    load(self, lane, XMM_SIZE / 2);
+                    self.asm.vec_unary(VEC_FCVTL, 0, result, VECTOR_SRC);
+                }
+                ConvertOp::DoubleToSingle | ConvertOp::DoubleToInt { .. } => {
+                    // Two source lanes make one result lane: the first into its low half (the
+                    // high half zeroed), the second, if the source has one, into its high half.
+                    for half in 0..2 {
+                        let index = lane * 2 + half;
+                        if index * XMM_SIZE >= form.source_bytes {
+                            break;
+                        }
+                        load(self, index, XMM_SIZE);
+                        let upper = if half == 1 { VEC_UPPER_HALF } else { 0 };
+                        match form.op {
+                            ConvertOp::DoubleToInt { truncate } => {
+                                let convert = if truncate { VEC_FCVTZS } else { VEC_FCVTNS };
+                                self.asm
+                                    .vec_unary(convert, DOUBLE_LANES, CONVERTED, VECTOR_SRC);
+                                self.asm.vec_unary(
+                                    VEC_XTN | upper,
+                                    DWORD_ELEMENTS,
+                                    result,
+                                    CONVERTED,
+                                );
+                            }
+                            _ => self.asm.vec_unary(VEC_FCVTN | upper, 0, result, VECTOR_SRC),
+                        }
+                    }
+                }
+            }
+        }
+        self.asm.umaxv_bytes(REFUSED, REFUSED);
+        self.asm.fmov_general_from_vector(SCRATCH_A, REFUSED, false);
+        if form.op == ConvertOp::IntToSingle {
+            // Large integers round: allowed under `MXCSR_HOST_EXACT` only.
+            let exact = self.asm.label();
+            self.asm.cbz(SCRATCH_A, exact, false);
+            self.require_mxcsr(MXCSR_HOST_EXACT_BITS, slow);
+            self.asm.bind(exact);
+        } else {
+            self.asm.cbnz(SCRATCH_A, slow, true);
+        }
+        if memory && self.ordered_memory {
+            // An acquire, as for the other vector loads (see `ordered_memory`).
+            self.asm.dmb_ishld();
+        }
+        for lane in 0..result_lanes {
+            self.commit_vector_lane_from(RESULT_FIRST + lane, insn, DWORD_ELEMENTS, insn.reg, lane);
+        }
+        if !form.legacy() {
+            self.zero_vector_lanes(insn.reg, result_lanes);
+        }
+        self.asm.bind(resume);
+        self.live = None;
     }
 
     /// A 128-bit whole-register move (`VectorMove`). The fast path needs the memory operand
@@ -4871,11 +5767,12 @@ impl<'a> Gen<'a> {
             VectorOp::Or => (VEC_ORR, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
             VectorOp::Xor => (VEC_EOR, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
             VectorOp::CompareEqual => (VEC_CMEQ, lane, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
-            VectorOp::MinUnsigned8 => (VEC_UMIN, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
-            VectorOp::MaxUnsigned8 => (VEC_UMAX, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
+            VectorOp::MinUnsigned => (VEC_UMIN, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
+            VectorOp::MaxUnsigned => (VEC_UMAX, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
             VectorOp::Add => (VEC_ADD, lane, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
             VectorOp::Subtract => (VEC_SUB, lane, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
             VectorOp::MoveMask => unreachable!("handled above"),
+            _ => unreachable!("not a `vector_alu` operation"),
         };
         self.asm.vec_op(base, size, destination, first, second);
         self.asm.str_q(VECTOR_DST, CPU, xmm(insn.reg));

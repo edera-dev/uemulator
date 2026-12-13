@@ -88,7 +88,146 @@ pub const OPCODE_PMAXUB: u8 = 0xde;
 /// `66 0f 6f` between two registers is `movdqa`.
 pub const OPCODE_MOVDQA: u8 = 0x6f;
 pub const OPCODE_PUNPCKLQDQ: u8 = 0x6c;
+pub const OPCODE_PCMPGTW: u8 = 0x65;
+pub const OPCODE_PCMPGTD: u8 = 0x66;
+pub const OPCODE_PCMPEQW: u8 = 0x75;
+pub const OPCODE_PCMPEQD: u8 = 0x76;
+pub const OPCODE_PADDB: u8 = 0xfc;
+pub const OPCODE_PADDW: u8 = 0xfd;
+pub const OPCODE_PADDD: u8 = 0xfe;
+pub const OPCODE_PADDQ: u8 = 0xd4;
+pub const OPCODE_PSUBB: u8 = 0xf8;
+pub const OPCODE_PSUBW: u8 = 0xf9;
+pub const OPCODE_PSUBD: u8 = 0xfa;
+pub const OPCODE_PSUBQ: u8 = 0xfb;
+pub const OPCODE_PADDSB: u8 = 0xec;
+pub const OPCODE_PADDSW: u8 = 0xed;
+pub const OPCODE_PADDUSB: u8 = 0xdc;
+pub const OPCODE_PADDUSW: u8 = 0xdd;
+pub const OPCODE_PSUBSB: u8 = 0xe8;
+pub const OPCODE_PSUBSW: u8 = 0xe9;
+pub const OPCODE_PSUBUSB: u8 = 0xd8;
+pub const OPCODE_PSUBUSW: u8 = 0xd9;
+pub const OPCODE_PAVGB: u8 = 0xe0;
+pub const OPCODE_PAVGW: u8 = 0xe3;
+pub const OPCODE_PMINSW: u8 = 0xea;
+pub const OPCODE_PMAXSW: u8 = 0xee;
+pub const OPCODE_PMULLW: u8 = 0xd5;
+pub const OPCODE_PMULHW: u8 = 0xe5;
+pub const OPCODE_PMULHUW: u8 = 0xe4;
+pub const OPCODE_PMULUDQ: u8 = 0xf4;
+pub const OPCODE_PMADDWD: u8 = 0xf5;
+pub const OPCODE_PACKSSWB: u8 = 0x63;
+pub const OPCODE_PACKSSDW: u8 = 0x6b;
+pub const OPCODE_PACKUSWB: u8 = 0x67;
+/// The SSE2 shifts of every element by an immediate (`xmm_shift`): word, dword and quadword
+/// groups, whose ModRM.reg picks the shift.
+pub const OPCODE_SHIFT_WORDS_IMMEDIATE: u8 = 0x71;
+pub const OPCODE_SHIFT_DWORDS_IMMEDIATE: u8 = 0x72;
+pub const OPCODE_SHIFT_QUADWORDS_IMMEDIATE: u8 = 0x73;
+pub const SHIFT_GROUP_RIGHT_LOGICAL: u8 = 2;
+pub const SHIFT_GROUP_RIGHT_ARITHMETIC: u8 = 4;
+pub const SHIFT_GROUP_LEFT: u8 = 6;
+/// `66 0f 38 xx` opcodes for `xmm_op38`: SSSE3 (pshufb, pabs*), SSE4.1 and SSE4.2 (pcmpgtq).
+pub const OPCODE38_PSHUFB: u8 = 0x00;
+pub const OPCODE38_PABSB: u8 = 0x1c;
+pub const OPCODE38_PABSW: u8 = 0x1d;
+pub const OPCODE38_PABSD: u8 = 0x1e;
+pub const OPCODE38_PMULDQ: u8 = 0x28;
+pub const OPCODE38_PCMPEQQ: u8 = 0x29;
+pub const OPCODE38_PACKUSDW: u8 = 0x2b;
+pub const OPCODE38_PCMPGTQ: u8 = 0x37;
+pub const OPCODE38_PMINSB: u8 = 0x38;
+pub const OPCODE38_PMINSD: u8 = 0x39;
+pub const OPCODE38_PMINUW: u8 = 0x3a;
+pub const OPCODE38_PMINUD: u8 = 0x3b;
+pub const OPCODE38_PMAXSB: u8 = 0x3c;
+pub const OPCODE38_PMAXSD: u8 = 0x3d;
+pub const OPCODE38_PMAXUW: u8 = 0x3e;
+pub const OPCODE38_PMAXUD: u8 = 0x3f;
+pub const OPCODE38_PMULLD: u8 = 0x40;
+const THREE_BYTE_OPCODE_38: u8 = 0x38;
+/// The SSE floating-point arithmetic, `0f xx` with the prefix of the shape (`FloatShape`): the
+/// guest's own opcodes, which `float_op` reuses.
+pub const OPCODE_FLOAT_SQRT: u8 = 0x51;
+pub const OPCODE_FLOAT_ADD: u8 = 0x58;
+pub const OPCODE_FLOAT_MULTIPLY: u8 = 0x59;
+pub const OPCODE_FLOAT_SUBTRACT: u8 = 0x5c;
+pub const OPCODE_FLOAT_MINIMUM: u8 = 0x5d;
+pub const OPCODE_FLOAT_DIVIDE: u8 = 0x5e;
+pub const OPCODE_FLOAT_MAXIMUM: u8 = 0x5f;
+/// cmpps/cmppd/cmpss/cmpsd with an imm8 predicate (`float_compare`).
+const OPCODE_FLOAT_COMPARE: u8 = 0xc2;
+/// movss/movsd between registers: the low element only, the rest of the destination kept.
+pub const OPCODE_FLOAT_MOVE_LOW: u8 = 0x10;
+/// ucomiss (no prefix) and ucomisd (66): ZF, PF and CF from comparing the low elements.
+pub const OPCODE_FLOAT_COMPARE_UNORDERED: u8 = 0x2e;
+/// cvtss2sd (f3) and cvtsd2ss (f2), which keep the rest of the destination; cvtps2pd (no prefix)
+/// and cvtpd2ps (66, the high quadword cleared).
+pub const OPCODE_FLOAT_CONVERT_PRECISION: u8 = 0x5a;
+/// cvtdq2ps (no prefix), cvtps2dq (66) and cvttps2dq (f3).
+pub const OPCODE_CONVERT_DWORDS_SINGLES: u8 = 0x5b;
+/// cvtdq2pd (f3, from the low quadword), cvttpd2dq (66) and cvtpd2dq (f2, both clearing the
+/// high quadword).
+pub const OPCODE_CONVERT_DWORDS_DOUBLES: u8 = 0xe6;
+/// cvtsi2ss/sd (f3/f2) from a general register; cvttss2si/sd2si and cvtss2si/sd2si into one.
+pub const OPCODE_CONVERT_FROM_INTEGER: u8 = 0x2a;
+pub const OPCODE_CONVERT_TRUNCATE: u8 = 0x2c;
+pub const OPCODE_CONVERT_ROUND: u8 = 0x2d;
+const OPCODE_MOVD_FROM_XMM: u8 = 0x7e;
+/// vfmadd231ps (VEX 0f38 b8): `fma231` adds these bits for the other forms of the 231 family
+/// (vfmsub b(a), vfnmadd b(c), vfnmsub b(e); the scalar ones one more).
+pub const OPCODE38_FMADD231_PACKED: u8 = 0xb8;
+pub const FMA_NEGATE_ADDEND: u8 = 0x2;
+pub const FMA_NEGATE_PRODUCT: u8 = 0x4;
+pub const FMA_SCALAR: u8 = 0x1;
+/// The three-byte VEX escape, its 0f38 map number and the 66 implied prefix (`pp` = 01).
+const VEX3: u8 = 0xc4;
+const VEX_MAP_0F38: u8 = 0b00010;
+const VEX_PREFIX_66: u8 = 0b01;
+const VEX_W: u8 = 1 << 7;
+const MANDATORY_PREFIX_F2: u8 = 0xf2;
+const OPCODE_MOVD_XMM: u8 = 0x6e;
+/// `f3 0f 7e`: movq xmm, xmm/m64 (the high quadword cleared).
+const OPCODE_MOVQ_XMM_LOAD: u8 = 0x7e;
 const OPERAND_SIZE_PREFIX: u8 = 0x66;
+/// Bytes of a `literal16` constant, which is placed at a multiple of its size: a legacy-SSE
+/// memory operand such as pshufb's faults unless 16-byte aligned.
+pub const LITERAL_BYTES: usize = 16;
+/// What pads the code up to the constants: never executed (the code before them ends in a jump),
+/// and a trap if it ever were.
+const INT3: u8 = 0xcc;
+/// ModRM.rm value 5 with mod 00 is `[rip + disp32]` in 64-bit mode.
+const RM_RIP_RELATIVE: u8 = 5;
+
+/// ps, pd, ss or sd: which prefix an SSE floating-point instruction has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FloatShape {
+    PackedSingle,
+    PackedDouble,
+    ScalarSingle,
+    ScalarDouble,
+}
+
+impl FloatShape {
+    pub fn new(double: bool, scalar: bool) -> Self {
+        match (double, scalar) {
+            (false, false) => FloatShape::PackedSingle,
+            (true, false) => FloatShape::PackedDouble,
+            (false, true) => FloatShape::ScalarSingle,
+            (true, true) => FloatShape::ScalarDouble,
+        }
+    }
+
+    fn prefix(self) -> Option<u8> {
+        match self {
+            FloatShape::PackedSingle => None,
+            FloatShape::PackedDouble => Some(OPERAND_SIZE_PREFIX),
+            FloatShape::ScalarSingle => Some(MANDATORY_PREFIX_F3),
+            FloatShape::ScalarDouble => Some(MANDATORY_PREFIX_F2),
+        }
+    }
+}
 
 /// ModRM.mod values.
 const MOD_NO_DISPLACEMENT: u8 = 0;
@@ -191,6 +330,9 @@ pub struct Asm {
     labels: Vec<Option<usize>>,
     /// `(offset of a rel32 field, label)`; resolved by `finish`.
     fixups: Vec<(usize, usize)>,
+    /// 16-byte constants the code reads rip-relative (`literal16`), each with the label `finish`
+    /// binds where it places them, after the code.
+    literals: Vec<(Label, [u8; LITERAL_BYTES])>,
 }
 
 impl Asm {
@@ -200,6 +342,7 @@ impl Asm {
             code: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
+            literals: Vec::new(),
         }
     }
 
@@ -221,8 +364,27 @@ impl Asm {
         self.labels[label.0] = Some(self.code.len());
     }
 
-    /// Patches every label reference. All labels that were jumped to must be bound by now.
+    /// Places the constants not yet placed (`literal16`) after the code, then patches every label
+    /// reference. All labels that were jumped to must be bound by now. Whatever is emitted after
+    /// a `finish` must not fall through into the constants.
     pub fn finish(&mut self) {
+        let unplaced = self
+            .literals
+            .iter()
+            .any(|(label, _)| self.labels[label.0].is_none());
+        if unplaced {
+            // Aligned in the final address space, which `base` is.
+            while !self.here().is_multiple_of(LITERAL_BYTES as u64) {
+                self.code.push(INT3);
+            }
+            for index in 0..self.literals.len() {
+                let (label, data) = self.literals[index];
+                if self.labels[label.0].is_none() {
+                    self.bind(label);
+                    self.code.extend_from_slice(&data);
+                }
+            }
+        }
         for &(pos, label) in &self.fixups {
             let target = self.labels[label].expect("unbound label");
             // rel32 is relative to the end of the instruction, and the field is always last.
@@ -423,20 +585,134 @@ impl Asm {
     /// `66 0f 73 /group ib` on xmm `x`: psrlq (2), psrldq (3), psllq (6) or pslldq (7) by
     /// `count`, the guest instruction's own encoding.
     pub fn xmm_shift_immediate(&mut self, group: u8, x: u8, count: u8) {
-        const OPCODE_SHIFT_QUADWORD_IMMEDIATE: u8 = 0x73;
-        self.sse_rr(
-            OPERAND_SIZE_PREFIX,
-            OPCODE_SHIFT_QUADWORD_IMMEDIATE,
-            group,
-            x,
-        );
-        self.code.push(count);
+        self.xmm_shift(OPCODE_SHIFT_QUADWORDS_IMMEDIATE, group, x, count);
     }
 
     /// `pshufd d, s, order`: result dword `k` is dword `order[2k+1:2k]` of `s`.
     pub fn pshufd(&mut self, d: u8, s: u8, order: u8) {
         self.sse_rr(OPERAND_SIZE_PREFIX, OPCODE_PSHUFD, d, s);
         self.code.push(order);
+    }
+
+    /// A `66 0f 38 xx` instruction `d = d op s` on two xmm registers (`OPCODE38_*`): SSSE3,
+    /// SSE4.1 or SSE4.2, which the caller must know the host has.
+    pub fn xmm_op38(&mut self, opcode: u8, d: u8, s: u8) {
+        self.code.push(OPERAND_SIZE_PREFIX);
+        self.rex(false, d, 0, s, false);
+        self.code
+            .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_38, opcode]);
+        self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
+    }
+
+    /// `xmm_op38` with a `literal16` constant as the source, `[rip + disp32]`.
+    pub fn xmm_op38_literal(&mut self, opcode: u8, d: u8, literal: Label) {
+        self.code.push(OPERAND_SIZE_PREFIX);
+        self.rex(false, d, 0, 0, false);
+        self.code
+            .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_38, opcode]);
+        self.rip_relative(d, literal);
+    }
+
+    /// `xmm_op` with a `literal16` constant as the source, `[rip + disp32]`.
+    pub fn xmm_op_literal(&mut self, opcode: u8, d: u8, literal: Label) {
+        self.code.push(OPERAND_SIZE_PREFIX);
+        self.rex(false, d, 0, 0, false);
+        self.code.extend_from_slice(&[TWO_BYTE_OPCODE, opcode]);
+        self.rip_relative(d, literal);
+    }
+
+    /// `[rip + disp32]` to `literal` as the ModRM of an instruction whose last field it is.
+    fn rip_relative(&mut self, reg: u8, literal: Label) {
+        self.code
+            .push(MOD_NO_DISPLACEMENT << 6 | (reg & 7) << 3 | RM_RIP_RELATIVE);
+        self.fixups.push((self.code.len(), literal.0));
+        self.code.extend_from_slice(&[0; 4]);
+    }
+
+    /// An SSE floating-point instruction `d = d op s` (`OPCODE_FLOAT_*`) of shape `shape`; the
+    /// scalar ones keep the rest of `d`.
+    pub fn float_op(&mut self, shape: FloatShape, opcode: u8, d: u8, s: u8) {
+        if let Some(prefix) = shape.prefix() {
+            self.code.push(prefix);
+        }
+        self.rex(false, d, 0, s, false);
+        self.code.extend_from_slice(&[TWO_BYTE_OPCODE, opcode]);
+        self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
+    }
+
+    /// cmpps/cmppd/cmpss/cmpsd `d, s, predicate`: each element of `d` becomes all ones where
+    /// the relation numbered `predicate` (0 to 7, SDM Table 3-1's legacy predicates) holds.
+    pub fn float_compare(&mut self, shape: FloatShape, d: u8, s: u8, predicate: u8) {
+        self.float_op(shape, OPCODE_FLOAT_COMPARE, d, s);
+        self.code.push(predicate);
+    }
+
+    /// A conversion between a general register and an xmm register (`OPCODE_CONVERT_*`) with
+    /// the prefix of `shape` and REX.W for a 64-bit general register: `reg` is the ModRM.reg
+    /// operand (the destination), `rm` the source, whichever of the two is the general one.
+    pub fn float_convert(&mut self, shape: FloatShape, opcode: u8, wide: bool, reg: u8, rm: u8) {
+        if let Some(prefix) = shape.prefix() {
+            self.code.push(prefix);
+        }
+        self.rex(wide, reg, 0, rm, false);
+        self.code.extend_from_slice(&[TWO_BYTE_OPCODE, opcode]);
+        self.code
+            .push(MOD_REGISTER << 6 | (reg & 7) << 3 | (rm & 7));
+    }
+
+    /// `movd r32, xmm`: the low dword of `x`, zero-extended into `r`.
+    pub fn movd_gpr_xmm(&mut self, r: u8, x: u8) {
+        self.sse_rr(OPERAND_SIZE_PREFIX, OPCODE_MOVD_FROM_XMM, x, r);
+    }
+
+    /// A VEX.128 FMA of the 231 family: `d = ±(v * s) ± d`, `opcode` from
+    /// `OPCODE38_FMADD231_PACKED` and the `FMA_*` bits, `double` its VEX.W. Needs FMA3 and the
+    /// OS's AVX state, which the caller must know the host has.
+    pub fn fma231(&mut self, opcode: u8, double: bool, d: u8, v: u8, s: u8) {
+        debug_assert!(d < REGISTER_COUNT && v < REGISTER_COUNT && s < REGISTER_COUNT);
+        // R, X and B are stored inverted, as is vvvv.
+        let extension = |register: u8| u8::from(register & 8 == 0);
+        self.code.push(VEX3);
+        self.code
+            .push(extension(d) << 7 | 1 << 6 | extension(s) << 5 | VEX_MAP_0F38);
+        self.code
+            .push(if double { VEX_W } else { 0 } | (!v & 0xf) << 3 | VEX_PREFIX_66);
+        self.code.push(opcode);
+        self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
+    }
+
+    /// A 16-byte constant placed after the code by `finish`, for `xmm_op38_literal`; the same
+    /// bytes asked for twice are placed once.
+    pub fn literal16(&mut self, data: [u8; LITERAL_BYTES]) -> Label {
+        if let Some(&(label, _)) = self.literals.iter().find(|(_, bytes)| *bytes == data) {
+            return label;
+        }
+        let label = self.label();
+        self.literals.push((label, data));
+        label
+    }
+
+    /// `66 0f 71/72/73 /group ib`: every word, dword or quadword element of `x` (`opcode`, one of
+    /// `OPCODE_SHIFT_*_IMMEDIATE`) shifted by `count` (`group`, one of `SHIFT_GROUP_*`, or 3
+    /// and 7 under 73 for the byte shifts).
+    pub fn xmm_shift(&mut self, opcode: u8, group: u8, x: u8, count: u8) {
+        self.sse_rr(OPERAND_SIZE_PREFIX, opcode, group, x);
+        self.code.push(count);
+    }
+
+    /// `movd xmm, m32`: the dword zero-extended to the whole register.
+    pub fn movd_xmm_mem(&mut self, x: u8, m: Mem) {
+        self.sse_rm(OPERAND_SIZE_PREFIX, OPCODE_MOVD_XMM, x, m);
+    }
+
+    /// `movd xmm, r32`: the low dword of a general register zero-extended to the whole register.
+    pub fn movd_xmm_gpr(&mut self, x: u8, r: u8) {
+        self.sse_rr(OPERAND_SIZE_PREFIX, OPCODE_MOVD_XMM, x, r);
+    }
+
+    /// `movq xmm, m64`: the quadword zero-extended to the whole register.
+    pub fn movq_xmm_mem(&mut self, x: u8, m: Mem) {
+        self.sse_rm(MANDATORY_PREFIX_F3, OPCODE_MOVQ_XMM_LOAD, x, m);
     }
 
     /// The mandatory prefix comes before REX.
@@ -4052,6 +4328,183 @@ fn sse_forms_match_the_assembler() {
     ];
     check_encodings(cases);
 }
+
+    /// The SSE floating-point arithmetic of every shape, movss/movsd between registers, the VEX
+/// FMA3 231 family (`emit_x64::float_vector`), and the compares and conversions of
+/// `emit_x64::scalar_float`.
+#[rustfmt::skip]
+#[test]
+fn float_forms_match_the_assembler() {
+    let cases: &[EncodeCase] = &[
+        ("addps xmm2, xmm1", |a| { a.float_op(FloatShape::PackedSingle, OPCODE_FLOAT_ADD, 2, 1); }, &[0x0f, 0x58, 0xd1]),
+        ("addpd xmm2, xmm1", |a| { a.float_op(FloatShape::PackedDouble, OPCODE_FLOAT_ADD, 2, 1); }, &[0x66, 0x0f, 0x58, 0xd1]),
+        ("addss xmm2, xmm1", |a| { a.float_op(FloatShape::ScalarSingle, OPCODE_FLOAT_ADD, 2, 1); }, &[0xf3, 0x0f, 0x58, 0xd1]),
+        ("addsd xmm2, xmm1", |a| { a.float_op(FloatShape::ScalarDouble, OPCODE_FLOAT_ADD, 2, 1); }, &[0xf2, 0x0f, 0x58, 0xd1]),
+        ("sqrtps xmm2, xmm1", |a| { a.float_op(FloatShape::PackedSingle, OPCODE_FLOAT_SQRT, 2, 1); }, &[0x0f, 0x51, 0xd1]),
+        ("mulpd xmm9, xmm12", |a| { a.float_op(FloatShape::PackedDouble, OPCODE_FLOAT_MULTIPLY, 9, 12); }, &[0x66, 0x45, 0x0f, 0x59, 0xcc]),
+        ("subss xmm2, xmm1", |a| { a.float_op(FloatShape::ScalarSingle, OPCODE_FLOAT_SUBTRACT, 2, 1); }, &[0xf3, 0x0f, 0x5c, 0xd1]),
+        ("divsd xmm2, xmm1", |a| { a.float_op(FloatShape::ScalarDouble, OPCODE_FLOAT_DIVIDE, 2, 1); }, &[0xf2, 0x0f, 0x5e, 0xd1]),
+        ("minps xmm2, xmm1", |a| { a.float_op(FloatShape::PackedSingle, OPCODE_FLOAT_MINIMUM, 2, 1); }, &[0x0f, 0x5d, 0xd1]),
+        ("maxpd xmm2, xmm1", |a| { a.float_op(FloatShape::PackedDouble, OPCODE_FLOAT_MAXIMUM, 2, 1); }, &[0x66, 0x0f, 0x5f, 0xd1]),
+        ("movss xmm4, xmm2", |a| { a.float_op(FloatShape::ScalarSingle, OPCODE_FLOAT_MOVE_LOW, 4, 2); }, &[0xf3, 0x0f, 0x10, 0xe2]),
+        ("movsd xmm4, xmm2", |a| { a.float_op(FloatShape::ScalarDouble, OPCODE_FLOAT_MOVE_LOW, 4, 2); }, &[0xf2, 0x0f, 0x10, 0xe2]),
+        ("vfmadd231ps xmm2, xmm4, xmm1", |a| { a.fma231(OPCODE38_FMADD231_PACKED, false, 2, 4, 1); }, &[0xc4, 0xe2, 0x59, 0xb8, 0xd1]),
+        ("vfmadd231pd xmm2, xmm0, xmm4", |a| { a.fma231(OPCODE38_FMADD231_PACKED, true, 2, 0, 4); }, &[0xc4, 0xe2, 0xf9, 0xb8, 0xd4]),
+        ("vfmsub231ss xmm2, xmm0, xmm1", |a| { a.fma231(OPCODE38_FMADD231_PACKED | FMA_NEGATE_ADDEND | FMA_SCALAR, false, 2, 0, 1); }, &[0xc4, 0xe2, 0x79, 0xbb, 0xd1]),
+        ("vfnmadd231sd xmm2, xmm4, xmm1", |a| { a.fma231(OPCODE38_FMADD231_PACKED | FMA_NEGATE_PRODUCT | FMA_SCALAR, true, 2, 4, 1); }, &[0xc4, 0xe2, 0xd9, 0xbd, 0xd1]),
+        ("vfnmsub231ps xmm10, xmm12, xmm9", |a| { a.fma231(OPCODE38_FMADD231_PACKED | FMA_NEGATE_PRODUCT | FMA_NEGATE_ADDEND, false, 10, 12, 9); }, &[0xc4, 0x42, 0x19, 0xbe, 0xd1]),
+        ("ucomiss xmm0, xmm1", |a| { a.float_op(FloatShape::PackedSingle, OPCODE_FLOAT_COMPARE_UNORDERED, 0, 1); }, &[0x0f, 0x2e, 0xc1]),
+        ("ucomisd xmm0, xmm1", |a| { a.float_op(FloatShape::PackedDouble, OPCODE_FLOAT_COMPARE_UNORDERED, 0, 1); }, &[0x66, 0x0f, 0x2e, 0xc1]),
+        ("cvtss2sd xmm0, xmm1", |a| { a.float_op(FloatShape::ScalarSingle, OPCODE_FLOAT_CONVERT_PRECISION, 0, 1); }, &[0xf3, 0x0f, 0x5a, 0xc1]),
+        ("cvtsd2ss xmm0, xmm1", |a| { a.float_op(FloatShape::ScalarDouble, OPCODE_FLOAT_CONVERT_PRECISION, 0, 1); }, &[0xf2, 0x0f, 0x5a, 0xc1]),
+        ("cvtsi2ss xmm0, r9", |a| { a.float_convert(FloatShape::ScalarSingle, OPCODE_CONVERT_FROM_INTEGER, true, 0, R9); }, &[0xf3, 0x49, 0x0f, 0x2a, 0xc1]),
+        ("cvtsi2sd xmm0, r9", |a| { a.float_convert(FloatShape::ScalarDouble, OPCODE_CONVERT_FROM_INTEGER, true, 0, R9); }, &[0xf2, 0x49, 0x0f, 0x2a, 0xc1]),
+        ("cvttss2si r9d, xmm1", |a| { a.float_convert(FloatShape::ScalarSingle, OPCODE_CONVERT_TRUNCATE, false, R9, 1); }, &[0xf3, 0x44, 0x0f, 0x2c, 0xc9]),
+        ("cvttsd2si r9, xmm1", |a| { a.float_convert(FloatShape::ScalarDouble, OPCODE_CONVERT_TRUNCATE, true, R9, 1); }, &[0xf2, 0x4c, 0x0f, 0x2c, 0xc9]),
+        ("cvtss2si r9, xmm1", |a| { a.float_convert(FloatShape::ScalarSingle, OPCODE_CONVERT_ROUND, true, R9, 1); }, &[0xf3, 0x4c, 0x0f, 0x2d, 0xc9]),
+        ("cvtsd2si eax, xmm1", |a| { a.float_convert(FloatShape::ScalarDouble, OPCODE_CONVERT_ROUND, false, RAX, 1); }, &[0xf2, 0x0f, 0x2d, 0xc1]),
+        ("movd r9d, xmm0", |a| { a.movd_gpr_xmm(R9, 0); }, &[0x66, 0x41, 0x0f, 0x7e, 0xc1]),
+        ("movd eax, xmm10", |a| { a.movd_gpr_xmm(RAX, 10); }, &[0x66, 0x44, 0x0f, 0x7e, 0xd0]),
+        ("cmpltps xmm2, xmm1", |a| { a.float_compare(FloatShape::PackedSingle, 2, 1, 1); }, &[0x0f, 0xc2, 0xd1, 0x01]),
+        ("cmpneqpd xmm10, xmm1", |a| { a.float_compare(FloatShape::PackedDouble, 10, 1, 4); }, &[0x66, 0x44, 0x0f, 0xc2, 0xd1, 0x04]),
+        ("cmpordss xmm2, xmm1", |a| { a.float_compare(FloatShape::ScalarSingle, 2, 1, 7); }, &[0xf3, 0x0f, 0xc2, 0xd1, 0x07]),
+        ("cmpnlesd xmm2, xmm9", |a| { a.float_compare(FloatShape::ScalarDouble, 2, 9, 6); }, &[0xf2, 0x41, 0x0f, 0xc2, 0xd1, 0x06]),
+        ("cvtdq2ps xmm2, xmm0", |a| { a.float_op(FloatShape::PackedSingle, OPCODE_CONVERT_DWORDS_SINGLES, 2, 0); }, &[0x0f, 0x5b, 0xd0]),
+        ("cvtps2dq xmm2, xmm0", |a| { a.float_op(FloatShape::PackedDouble, OPCODE_CONVERT_DWORDS_SINGLES, 2, 0); }, &[0x66, 0x0f, 0x5b, 0xd0]),
+        ("cvttps2dq xmm2, xmm0", |a| { a.float_op(FloatShape::ScalarSingle, OPCODE_CONVERT_DWORDS_SINGLES, 2, 0); }, &[0xf3, 0x0f, 0x5b, 0xd0]),
+        ("cvtps2pd xmm2, xmm0", |a| { a.float_op(FloatShape::PackedSingle, OPCODE_FLOAT_CONVERT_PRECISION, 2, 0); }, &[0x0f, 0x5a, 0xd0]),
+        ("cvtpd2ps xmm1, xmm0", |a| { a.float_op(FloatShape::PackedDouble, OPCODE_FLOAT_CONVERT_PRECISION, 1, 0); }, &[0x66, 0x0f, 0x5a, 0xc8]),
+        ("cvtdq2pd xmm2, xmm0", |a| { a.float_op(FloatShape::ScalarSingle, OPCODE_CONVERT_DWORDS_DOUBLES, 2, 0); }, &[0xf3, 0x0f, 0xe6, 0xd0]),
+        ("cvttpd2dq xmm2, xmm0", |a| { a.float_op(FloatShape::PackedDouble, OPCODE_CONVERT_DWORDS_DOUBLES, 2, 0); }, &[0x66, 0x0f, 0xe6, 0xd0]),
+        ("cvtpd2dq xmm1, xmm0", |a| { a.float_op(FloatShape::ScalarDouble, OPCODE_CONVERT_DWORDS_DOUBLES, 1, 0); }, &[0xf2, 0x0f, 0xe6, 0xc8]),
+    ];
+    check_encodings(cases);
+}
+
+    /// `pand xmm3, [rip + 8]` and `paddq xmm11, [rip + 7]`: the `66 0f` forms with a constant,
+    /// each followed by its padding and constant.
+    #[test]
+    fn sse2_forms_with_a_literal_match_the_assembler() {
+        let constant: [u8; LITERAL_BYTES] = core::array::from_fn(|byte| byte as u8);
+        let code = assemble(|a| {
+            let literal = a.literal16(constant);
+            a.xmm_op_literal(OPCODE_PAND, 3, literal);
+        });
+        let mut expected = vec![0x66, 0x0f, 0xdb, 0x1d, 0x08, 0x00, 0x00, 0x00];
+        expected.extend_from_slice(&[0xcc; 8]);
+        expected.extend_from_slice(&constant);
+        assert_eq!(code, expected);
+        let code = assemble(|a| {
+            let literal = a.literal16(constant);
+            a.xmm_op_literal(OPCODE_PADDQ, 11, literal);
+        });
+        let mut expected = vec![0x66, 0x44, 0x0f, 0xd4, 0x1d, 0x07, 0x00, 0x00, 0x00];
+        expected.extend_from_slice(&[0xcc; 7]);
+        expected.extend_from_slice(&constant);
+        assert_eq!(code, expected);
+    }
+
+    /// The SSE2 lane operations, the SSSE3/SSE4.1/SSE4.2 `66 0f 38` ones, the shifts by an immediate
+/// and the zero-extending loads of the lane engine (`emit_x64::lane_alu_instruction`).
+#[rustfmt::skip]
+#[test]
+fn lane_engine_forms_match_the_assembler() {
+    let cases: &[EncodeCase] = &[
+        ("pshufb xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PSHUFB, 0, 1); }, &[0x66, 0x0f, 0x38, 0x00, 0xc1]),
+        ("pshufb xmm9, xmm12", |a| { a.xmm_op38(OPCODE38_PSHUFB, 9, 12); }, &[0x66, 0x45, 0x0f, 0x38, 0x00, 0xcc]),
+        ("pabsb xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PABSB, 0, 1); }, &[0x66, 0x0f, 0x38, 0x1c, 0xc1]),
+        ("pabsw xmm2, xmm9", |a| { a.xmm_op38(OPCODE38_PABSW, 2, 9); }, &[0x66, 0x41, 0x0f, 0x38, 0x1d, 0xd1]),
+        ("pabsd xmm10, xmm3", |a| { a.xmm_op38(OPCODE38_PABSD, 10, 3); }, &[0x66, 0x44, 0x0f, 0x38, 0x1e, 0xd3]),
+        ("pmuldq xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PMULDQ, 0, 1); }, &[0x66, 0x0f, 0x38, 0x28, 0xc1]),
+        ("pcmpeqq xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PCMPEQQ, 0, 1); }, &[0x66, 0x0f, 0x38, 0x29, 0xc1]),
+        ("packusdw xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PACKUSDW, 0, 1); }, &[0x66, 0x0f, 0x38, 0x2b, 0xc1]),
+        ("pcmpgtq xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PCMPGTQ, 0, 1); }, &[0x66, 0x0f, 0x38, 0x37, 0xc1]),
+        ("pminsb xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PMINSB, 0, 1); }, &[0x66, 0x0f, 0x38, 0x38, 0xc1]),
+        ("pminsd xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PMINSD, 0, 1); }, &[0x66, 0x0f, 0x38, 0x39, 0xc1]),
+        ("pminuw xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PMINUW, 0, 1); }, &[0x66, 0x0f, 0x38, 0x3a, 0xc1]),
+        ("pminud xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PMINUD, 0, 1); }, &[0x66, 0x0f, 0x38, 0x3b, 0xc1]),
+        ("pmaxsb xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PMAXSB, 0, 1); }, &[0x66, 0x0f, 0x38, 0x3c, 0xc1]),
+        ("pmaxsd xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PMAXSD, 0, 1); }, &[0x66, 0x0f, 0x38, 0x3d, 0xc1]),
+        ("pmaxuw xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PMAXUW, 0, 1); }, &[0x66, 0x0f, 0x38, 0x3e, 0xc1]),
+        ("pmaxud xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PMAXUD, 0, 1); }, &[0x66, 0x0f, 0x38, 0x3f, 0xc1]),
+        ("pmulld xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_PMULLD, 0, 1); }, &[0x66, 0x0f, 0x38, 0x40, 0xc1]),
+        ("pcmpgtw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PCMPGTW, 0, 1); }, &[0x66, 0x0f, 0x65, 0xc1]),
+        ("pcmpgtd xmm0, xmm1", |a| { a.xmm_op(OPCODE_PCMPGTD, 0, 1); }, &[0x66, 0x0f, 0x66, 0xc1]),
+        ("pcmpeqw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PCMPEQW, 0, 1); }, &[0x66, 0x0f, 0x75, 0xc1]),
+        ("pcmpeqd xmm0, xmm1", |a| { a.xmm_op(OPCODE_PCMPEQD, 0, 1); }, &[0x66, 0x0f, 0x76, 0xc1]),
+        ("paddb xmm0, xmm1", |a| { a.xmm_op(OPCODE_PADDB, 0, 1); }, &[0x66, 0x0f, 0xfc, 0xc1]),
+        ("paddw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PADDW, 0, 1); }, &[0x66, 0x0f, 0xfd, 0xc1]),
+        ("paddd xmm0, xmm1", |a| { a.xmm_op(OPCODE_PADDD, 0, 1); }, &[0x66, 0x0f, 0xfe, 0xc1]),
+        ("paddq xmm0, xmm1", |a| { a.xmm_op(OPCODE_PADDQ, 0, 1); }, &[0x66, 0x0f, 0xd4, 0xc1]),
+        ("psubb xmm0, xmm1", |a| { a.xmm_op(OPCODE_PSUBB, 0, 1); }, &[0x66, 0x0f, 0xf8, 0xc1]),
+        ("psubw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PSUBW, 0, 1); }, &[0x66, 0x0f, 0xf9, 0xc1]),
+        ("psubd xmm0, xmm1", |a| { a.xmm_op(OPCODE_PSUBD, 0, 1); }, &[0x66, 0x0f, 0xfa, 0xc1]),
+        ("psubq xmm0, xmm1", |a| { a.xmm_op(OPCODE_PSUBQ, 0, 1); }, &[0x66, 0x0f, 0xfb, 0xc1]),
+        ("paddsb xmm0, xmm1", |a| { a.xmm_op(OPCODE_PADDSB, 0, 1); }, &[0x66, 0x0f, 0xec, 0xc1]),
+        ("paddsw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PADDSW, 0, 1); }, &[0x66, 0x0f, 0xed, 0xc1]),
+        ("paddusb xmm0, xmm1", |a| { a.xmm_op(OPCODE_PADDUSB, 0, 1); }, &[0x66, 0x0f, 0xdc, 0xc1]),
+        ("paddusw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PADDUSW, 0, 1); }, &[0x66, 0x0f, 0xdd, 0xc1]),
+        ("psubsb xmm0, xmm1", |a| { a.xmm_op(OPCODE_PSUBSB, 0, 1); }, &[0x66, 0x0f, 0xe8, 0xc1]),
+        ("psubsw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PSUBSW, 0, 1); }, &[0x66, 0x0f, 0xe9, 0xc1]),
+        ("psubusb xmm0, xmm1", |a| { a.xmm_op(OPCODE_PSUBUSB, 0, 1); }, &[0x66, 0x0f, 0xd8, 0xc1]),
+        ("psubusw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PSUBUSW, 0, 1); }, &[0x66, 0x0f, 0xd9, 0xc1]),
+        ("pavgb xmm0, xmm1", |a| { a.xmm_op(OPCODE_PAVGB, 0, 1); }, &[0x66, 0x0f, 0xe0, 0xc1]),
+        ("pavgw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PAVGW, 0, 1); }, &[0x66, 0x0f, 0xe3, 0xc1]),
+        ("pminsw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PMINSW, 0, 1); }, &[0x66, 0x0f, 0xea, 0xc1]),
+        ("pmaxsw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PMAXSW, 0, 1); }, &[0x66, 0x0f, 0xee, 0xc1]),
+        ("pmullw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PMULLW, 0, 1); }, &[0x66, 0x0f, 0xd5, 0xc1]),
+        ("pmulhw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PMULHW, 0, 1); }, &[0x66, 0x0f, 0xe5, 0xc1]),
+        ("pmulhuw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PMULHUW, 0, 1); }, &[0x66, 0x0f, 0xe4, 0xc1]),
+        ("pmuludq xmm0, xmm1", |a| { a.xmm_op(OPCODE_PMULUDQ, 0, 1); }, &[0x66, 0x0f, 0xf4, 0xc1]),
+        ("pmaddwd xmm0, xmm1", |a| { a.xmm_op(OPCODE_PMADDWD, 0, 1); }, &[0x66, 0x0f, 0xf5, 0xc1]),
+        ("packsswb xmm0, xmm1", |a| { a.xmm_op(OPCODE_PACKSSWB, 0, 1); }, &[0x66, 0x0f, 0x63, 0xc1]),
+        ("packssdw xmm0, xmm1", |a| { a.xmm_op(OPCODE_PACKSSDW, 0, 1); }, &[0x66, 0x0f, 0x6b, 0xc1]),
+        ("packuswb xmm0, xmm1", |a| { a.xmm_op(OPCODE_PACKUSWB, 0, 1); }, &[0x66, 0x0f, 0x67, 0xc1]),
+        ("psrlw xmm0, 3", |a| { a.xmm_shift(OPCODE_SHIFT_WORDS_IMMEDIATE, SHIFT_GROUP_RIGHT_LOGICAL, 0, 3); }, &[0x66, 0x0f, 0x71, 0xd0, 0x03]),
+        ("psraw xmm9, 15", |a| { a.xmm_shift(OPCODE_SHIFT_WORDS_IMMEDIATE, SHIFT_GROUP_RIGHT_ARITHMETIC, 9, 15); }, &[0x66, 0x41, 0x0f, 0x71, 0xe1, 0x0f]),
+        ("psllw xmm0, 9", |a| { a.xmm_shift(OPCODE_SHIFT_WORDS_IMMEDIATE, SHIFT_GROUP_LEFT, 0, 9); }, &[0x66, 0x0f, 0x71, 0xf0, 0x09]),
+        ("psrld xmm0, 31", |a| { a.xmm_shift(OPCODE_SHIFT_DWORDS_IMMEDIATE, SHIFT_GROUP_RIGHT_LOGICAL, 0, 31); }, &[0x66, 0x0f, 0x72, 0xd0, 0x1f]),
+        ("psrad xmm0, 7", |a| { a.xmm_shift(OPCODE_SHIFT_DWORDS_IMMEDIATE, SHIFT_GROUP_RIGHT_ARITHMETIC, 0, 7); }, &[0x66, 0x0f, 0x72, 0xe0, 0x07]),
+        ("pslld xmm0, 1", |a| { a.xmm_shift(OPCODE_SHIFT_DWORDS_IMMEDIATE, SHIFT_GROUP_LEFT, 0, 1); }, &[0x66, 0x0f, 0x72, 0xf0, 0x01]),
+        ("psrlq xmm0, 63", |a| { a.xmm_shift(OPCODE_SHIFT_QUADWORDS_IMMEDIATE, SHIFT_GROUP_RIGHT_LOGICAL, 0, 63); }, &[0x66, 0x0f, 0x73, 0xd0, 0x3f]),
+        ("psllq xmm11, 13", |a| { a.xmm_shift(OPCODE_SHIFT_QUADWORDS_IMMEDIATE, SHIFT_GROUP_LEFT, 11, 13); }, &[0x66, 0x41, 0x0f, 0x73, 0xf3, 0x0d]),
+        ("movd xmm0, dword ptr [rdx + rdi]", |a| { a.movd_xmm_mem(0, mem_idx(RDX, RDI, 0, 0)); }, &[0x66, 0x0f, 0x6e, 0x04, 0x3a]),
+        ("movd xmm9, dword ptr [rdx + rdi]", |a| { a.movd_xmm_mem(9, mem_idx(RDX, RDI, 0, 0)); }, &[0x66, 0x44, 0x0f, 0x6e, 0x0c, 0x3a]),
+        ("movd xmm1, r9d", |a| { a.movd_xmm_gpr(1, R9); }, &[0x66, 0x41, 0x0f, 0x6e, 0xc9]),
+        ("movd xmm0, eax", |a| { a.movd_xmm_gpr(0, RAX); }, &[0x66, 0x0f, 0x6e, 0xc0]),
+        ("movq xmm0, qword ptr [rdx + rdi]", |a| { a.movq_xmm_mem(0, mem_idx(RDX, RDI, 0, 0)); }, &[0xf3, 0x0f, 0x7e, 0x04, 0x3a]),
+        ("movq xmm10, qword ptr [rdx + rdi + 16]", |a| { a.movq_xmm_mem(10, mem_idx(RDX, RDI, 0, 16)); }, &[0xf3, 0x44, 0x0f, 0x7e, 0x54, 0x3a, 0x10]),
+        ("movdqu xmmword ptr [rsp + 72], xmm0", |a| { a.xmm_st(mem(RSP, 72), 0); }, &[0xf3, 0x0f, 0x7f, 0x44, 0x24, 0x48]),
+        ("movdqu xmm0, xmmword ptr [rsp + 120]", |a| { a.xmm_ld(0, mem(RSP, 120)); }, &[0xf3, 0x0f, 0x6f, 0x44, 0x24, 0x78]),
+    ];
+    check_encodings(cases);
+}
+
+    /// `pshufb xmm0, [rip + 23]` and `pshufb xmm9, [rip + 13]`: one constant, asked for twice, placed
+    /// once at the next 16-byte boundary after the code (the padding is int3), both references
+    /// patched to it.
+    #[test]
+    fn literals_are_placed_once_on_a_sixteen_byte_boundary_after_the_code() {
+        let table: [u8; LITERAL_BYTES] = core::array::from_fn(|byte| 15 - byte as u8);
+        let code = assemble(|a| {
+            let first = a.literal16(table);
+            a.xmm_op38_literal(OPCODE38_PSHUFB, 0, first);
+            let again = a.literal16(table);
+            a.xmm_op38_literal(OPCODE38_PSHUFB, 9, again);
+        });
+        let mut expected = vec![0x66, 0x0f, 0x38, 0x00, 0x05, 0x17, 0x00, 0x00, 0x00];
+        expected.extend_from_slice(&[0x66, 0x44, 0x0f, 0x38, 0x00, 0x0d, 0x0d, 0x00, 0x00, 0x00]);
+        expected.extend_from_slice(&[0xcc; 13]);
+        expected.extend_from_slice(&table);
+        assert_eq!(code, expected);
+        assert_eq!(
+            assemble(|a| {
+                a.code.push(NOP_BYTE);
+            }),
+            [NOP_BYTE],
+            "no constants, no padding"
+        );
+    }
 
     #[rustfmt::skip]
 #[test]

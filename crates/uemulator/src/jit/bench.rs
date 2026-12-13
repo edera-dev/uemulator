@@ -224,7 +224,10 @@ fn setup_floating_point(harness: &mut Harness) {
     cpu.xmm[5] = doubles(0.7f64.to_bits());
     cpu.xmm[6] = singles(1.1f32.to_bits());
     cpu.xmm[7] = doubles(1.1f64.to_bits());
+    // Every 128-bit lane of zmm0-zmm2, which the 512-bit loop reads: a zero lane would make
+    // exact zeros, which the inline float path leaves to the interpreter.
     for register in 0..3 {
+        cpu.ymm_hi[register] = cpu.xmm[register];
         cpu.zmm_hi[register] = [cpu.xmm[register]; 2];
     }
 }

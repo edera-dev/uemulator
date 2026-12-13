@@ -11,6 +11,8 @@ use crate::prelude::*;
 
 pub(crate) const I32: u8 = 0x7f;
 pub(crate) const I64: u8 = 0x7e;
+/// Only in functions that use SIMD: an engine without it refuses a module that declares one.
+pub(crate) const V128: u8 = 0x7b;
 
 /// Block types of `if`: no result, or one i64.
 pub(crate) const BLOCK_VOID: u8 = 0x40;
@@ -68,6 +70,11 @@ pub(crate) mod op {
     pub const I64_LT_U: u8 = 0x54;
     pub const I64_GE_S: u8 = 0x59;
     pub const I64_LE_U: u8 = 0x58;
+    /// The float compares are ordered: false with a NaN operand.
+    pub const F32_EQ: u8 = 0x5b;
+    pub const F32_LT: u8 = 0x5d;
+    pub const F64_EQ: u8 = 0x61;
+    pub const F64_LT: u8 = 0x63;
     pub const I32_CLZ: u8 = 0x67;
     pub const I32_CTZ: u8 = 0x68;
     pub const I32_ADD: u8 = 0x6a;
@@ -93,7 +100,23 @@ pub(crate) mod op {
     pub const I64_SHR_U: u8 = 0x88;
     pub const I64_ROTL: u8 = 0x89;
     pub const I64_ROTR: u8 = 0x8a;
+    /// Round to the nearest integer, ties to even.
+    pub const F32_NEAREST: u8 = 0x90;
+    pub const F64_NEAREST: u8 = 0x9e;
     pub const I32_WRAP_I64: u8 = 0xa7;
+    /// The truncations trap on a NaN or an out-of-range value: only reach them in range.
+    pub const I32_TRUNC_F32_S: u8 = 0xa8;
+    pub const I32_TRUNC_F64_S: u8 = 0xaa;
+    pub const I64_TRUNC_F32_S: u8 = 0xae;
+    pub const I64_TRUNC_F64_S: u8 = 0xb0;
+    pub const F32_CONVERT_I64_S: u8 = 0xb4;
+    pub const F32_DEMOTE_F64: u8 = 0xb6;
+    pub const F64_CONVERT_I64_S: u8 = 0xb9;
+    pub const F64_PROMOTE_F32: u8 = 0xbb;
+    pub const I32_REINTERPRET_F32: u8 = 0xbc;
+    pub const I64_REINTERPRET_F64: u8 = 0xbd;
+    pub const F32_REINTERPRET_I32: u8 = 0xbe;
+    pub const F64_REINTERPRET_I64: u8 = 0xbf;
     pub const I64_EXTEND_I32_U: u8 = 0xad;
     pub const I64_EXTEND8_S: u8 = 0xc2;
     pub const I64_EXTEND16_S: u8 = 0xc3;
@@ -106,6 +129,9 @@ pub(crate) mod op {
 /// Fixed-width SIMD opcodes (after `op::SIMD_PREFIX`).
 pub(crate) mod simd {
     pub const V128_LOAD: u32 = 0x00;
+    /// One byte (word) from memory in every byte (word) of the vector.
+    pub const V128_LOAD8_SPLAT: u32 = 0x07;
+    pub const V128_LOAD16_SPLAT: u32 = 0x08;
     pub const V128_STORE: u32 = 0x0b;
     /// Followed by the 16 bytes of the constant (`Code::v128_const`).
     pub const V128_CONST: u32 = 0x0c;
@@ -127,27 +153,127 @@ pub(crate) mod simd {
     pub const I8X16_GE_S: u32 = 0x2b;
     pub const I8X16_GE_U: u32 = 0x2c;
     pub const I16X8_EQ: u32 = 0x2d;
+    pub const I16X8_GT_S: u32 = 0x31;
     pub const I32X4_EQ: u32 = 0x37;
+    pub const I32X4_LT_S: u32 = 0x39;
+    pub const I32X4_LT_U: u32 = 0x3a;
+    pub const I32X4_GT_S: u32 = 0x3b;
+    pub const I32X4_GT_U: u32 = 0x3c;
+    /// Ordered compares: false where either operand is NaN.
+    /// The float compares are ordered (false with a NaN operand) except `ne` (true).
+    pub const F32X4_EQ: u32 = 0x41;
+    pub const F32X4_NE: u32 = 0x42;
+    pub const F32X4_LT: u32 = 0x43;
+    pub const F32X4_GT: u32 = 0x44;
+    pub const F32X4_LE: u32 = 0x45;
+    pub const F32X4_GE: u32 = 0x46;
+    pub const F64X2_EQ: u32 = 0x47;
+    pub const F64X2_NE: u32 = 0x48;
+    pub const F64X2_LT: u32 = 0x49;
+    pub const F64X2_GT: u32 = 0x4a;
+    pub const F64X2_LE: u32 = 0x4b;
+    pub const F64X2_GE: u32 = 0x4c;
     pub const V128_AND: u32 = 0x4e;
     pub const V128_ANDNOT: u32 = 0x4f;
     pub const V128_OR: u32 = 0x50;
     pub const V128_XOR: u32 = 0x51;
     /// `v128.bitselect(a, b, c)`: the bits of `a` where `c` is set, of `b` elsewhere.
     pub const V128_BITSELECT: u32 = 0x52;
+    /// 1 when any bit of the vector is set.
+    pub const V128_ANY_TRUE: u32 = 0x53;
+    /// Four (eight) bytes from memory into the low lane, the rest zero.
+    pub const V128_LOAD32_ZERO: u32 = 0x5c;
+    pub const V128_LOAD64_ZERO: u32 = 0x5d;
+    /// The two doubles rounded to singles in the low half, the high half zero.
+    pub const F32X4_DEMOTE_F64X2_ZERO: u32 = 0x5e;
+    /// The low two singles widened to doubles.
+    pub const F64X2_PROMOTE_LOW_F32X4: u32 = 0x5f;
+    pub const I8X16_ABS: u32 = 0x60;
     pub const I8X16_BITMASK: u32 = 0x64;
+    /// The narrows read both operands as signed and saturate to the narrower signed (`_s`) or
+    /// unsigned (`_u`) range, the first operand's elements first: packsswb/packuswb exactly.
+    pub const I8X16_NARROW_I16X8_S: u32 = 0x65;
+    pub const I8X16_NARROW_I16X8_U: u32 = 0x66;
+    /// Round to the nearest integer, ties to even.
+    pub const F32X4_NEAREST: u32 = 0x6a;
     pub const I8X16_ADD: u32 = 0x6e;
+    pub const I8X16_ADD_SAT_S: u32 = 0x6f;
+    pub const I8X16_ADD_SAT_U: u32 = 0x70;
     pub const I8X16_SUB: u32 = 0x71;
+    pub const I8X16_SUB_SAT_S: u32 = 0x72;
+    pub const I8X16_SUB_SAT_U: u32 = 0x73;
+    pub const I8X16_MIN_S: u32 = 0x76;
     pub const I8X16_MIN_U: u32 = 0x77;
+    pub const I8X16_MAX_S: u32 = 0x78;
     pub const I8X16_MAX_U: u32 = 0x79;
+    pub const I8X16_AVGR_U: u32 = 0x7b;
+    pub const I16X8_ABS: u32 = 0x80;
+    pub const I16X8_NARROW_I32X4_S: u32 = 0x85;
+    pub const I16X8_NARROW_I32X4_U: u32 = 0x86;
+    pub const I16X8_SHL: u32 = 0x8b;
+    pub const I16X8_SHR_S: u32 = 0x8c;
+    pub const I16X8_SHR_U: u32 = 0x8d;
     pub const I16X8_ADD: u32 = 0x8e;
+    pub const I16X8_ADD_SAT_S: u32 = 0x8f;
+    pub const I16X8_ADD_SAT_U: u32 = 0x90;
     pub const I16X8_SUB: u32 = 0x91;
+    pub const I16X8_SUB_SAT_S: u32 = 0x92;
+    pub const I16X8_SUB_SAT_U: u32 = 0x93;
+    pub const F64X2_NEAREST: u32 = 0x94;
+    pub const I16X8_MUL: u32 = 0x95;
+    pub const I16X8_MIN_S: u32 = 0x96;
+    pub const I16X8_MIN_U: u32 = 0x97;
+    pub const I16X8_MAX_S: u32 = 0x98;
+    pub const I16X8_MAX_U: u32 = 0x99;
+    pub const I16X8_AVGR_U: u32 = 0x9b;
+    pub const I32X4_ABS: u32 = 0xa0;
+    pub const I32X4_SHL: u32 = 0xab;
+    pub const I32X4_SHR_S: u32 = 0xac;
+    pub const I32X4_SHR_U: u32 = 0xad;
     pub const I32X4_ADD: u32 = 0xae;
     pub const I32X4_SUB: u32 = 0xb1;
-    pub const I64X2_ADD: u32 = 0xce;
+    pub const I32X4_MUL: u32 = 0xb5;
+    pub const I32X4_MIN_S: u32 = 0xb6;
+    pub const I32X4_MIN_U: u32 = 0xb7;
+    pub const I32X4_MAX_S: u32 = 0xb8;
+    pub const I32X4_MAX_U: u32 = 0xb9;
+    /// Signed word products, adjacent pairs added into dwords, wrapping: pmaddwd exactly.
+    pub const I32X4_DOT_I16X8_S: u32 = 0xba;
+    /// The 32-bit products of the low (high) four words of both operands.
+    pub const I32X4_EXTMUL_LOW_I16X8_S: u32 = 0xbc;
+    pub const I32X4_EXTMUL_HIGH_I16X8_S: u32 = 0xbd;
+    pub const I32X4_EXTMUL_LOW_I16X8_U: u32 = 0xbe;
+    pub const I32X4_EXTMUL_HIGH_I16X8_U: u32 = 0xbf;
     pub const I64X2_SHL: u32 = 0xcb;
+    pub const I64X2_SHR_S: u32 = 0xcc;
     pub const I64X2_SHR_U: u32 = 0xcd;
+    pub const I64X2_ADD: u32 = 0xce;
     pub const I64X2_SUB: u32 = 0xd1;
     pub const I64X2_EQ: u32 = 0xd6;
+    pub const I64X2_LT_S: u32 = 0xd8;
+    pub const I64X2_GT_S: u32 = 0xd9;
+    /// The 64-bit products of the low two dwords of both operands.
+    pub const I64X2_EXTMUL_LOW_I32X4_S: u32 = 0xdc;
+    pub const I64X2_EXTMUL_LOW_I32X4_U: u32 = 0xde;
+    /// The float arithmetic rounds to nearest-even, as IEEE 754 defines it; a NaN result's bits
+    /// are not deterministic.
+    pub const F32X4_SQRT: u32 = 0xe3;
+    pub const F32X4_ADD: u32 = 0xe4;
+    pub const F32X4_SUB: u32 = 0xe5;
+    pub const F32X4_MUL: u32 = 0xe6;
+    pub const F32X4_DIV: u32 = 0xe7;
+    pub const F64X2_SQRT: u32 = 0xef;
+    pub const F64X2_ADD: u32 = 0xf0;
+    pub const F64X2_SUB: u32 = 0xf1;
+    pub const F64X2_MUL: u32 = 0xf2;
+    pub const F64X2_DIV: u32 = 0xf3;
+    /// Saturating truncations toward zero (a NaN gives 0), and the signed conversions.
+    pub const I32X4_TRUNC_SAT_F32X4_S: u32 = 0xf8;
+    pub const F32X4_CONVERT_I32X4_S: u32 = 0xfa;
+    /// The two dwords in the low half, the high half zero.
+    pub const I32X4_TRUNC_SAT_F64X2_S_ZERO: u32 = 0xfc;
+    /// The low two dwords.
+    pub const F64X2_CONVERT_LOW_I32X4_S: u32 = 0xfe;
 }
 
 /// Appends `value` as unsigned LEB128.
@@ -454,12 +580,14 @@ fn section(module: &mut Vec<u8>, id: u8, contents: &[u8]) {
 }
 
 /// One function of a module: its type (one of the `FUNCTION_TYPES`), its body (which must end
-/// with its own `end`) and the locals declared after the type's parameters, i32 then i64.
+/// with its own `end`) and the locals declared after the type's parameters, i32, then i64, then
+/// v128.
 pub(crate) struct Function<'a> {
     pub type_index: u32,
     pub code: &'a [u8],
     pub i32_locals: u32,
     pub i64_locals: u32,
+    pub v128_locals: u32,
 }
 
 /// A module of `functions`, each exported under its index in decimal ("0", "1", ...), which is
@@ -522,6 +650,7 @@ pub(crate) fn table_module_of_type(
         code,
         i32_locals,
         i64_locals,
+        v128_locals: 0,
     }])
 }
 
@@ -562,7 +691,11 @@ fn module(functions: &[Function], import_section: &[u8], imported_functions: u32
     leb_u32(&mut code_section, functions.len() as u32);
     for function in functions {
         let mut body = Vec::new();
-        let local_groups = [(function.i32_locals, I32), (function.i64_locals, I64)];
+        let local_groups = [
+            (function.i32_locals, I32),
+            (function.i64_locals, I64),
+            (function.v128_locals, V128),
+        ];
         let declared: Vec<_> = local_groups
             .iter()
             .filter(|(count, _)| *count > 0)
@@ -646,6 +779,7 @@ mod tests {
             code,
             i32_locals,
             i64_locals,
+            v128_locals: 0,
         };
         module_of_functions(
             &[function],
@@ -735,6 +869,7 @@ mod tests {
                 code,
                 i32_locals: i as u32,
                 i64_locals: 0,
+                v128_locals: 0,
             })
             .collect();
         let module = module_of_functions(&functions, &Calls::Imported([0; import::COUNT]));
@@ -839,6 +974,7 @@ mod tests {
             code: &[op::END],
             i32_locals: 0,
             i64_locals: 0,
+            v128_locals: 0,
         };
         let module = module_of_functions(&[function], &Calls::Table([7; import::COUNT]));
         let sections = sections(&module);
@@ -906,5 +1042,53 @@ mod tests {
         assert!(module.ends_with(&[0x01, 0x01, I64, op::END]));
         let module = block_module(&[op::END], 0, 0);
         assert!(module.ends_with(&[0x00, op::END]));
+    }
+
+    #[test]
+    fn v128_locals_are_declared_after_the_i64_ones() {
+        let function = Function {
+            type_index: BLOCK_TYPE,
+            code: &[op::END],
+            i32_locals: 0,
+            i64_locals: 1,
+            v128_locals: 3,
+        };
+        let module = module_of_functions(&[function], &Calls::Imported([0; import::COUNT]));
+        assert!(module.ends_with(&[0x02, 0x01, I64, 0x03, V128, op::END]));
+    }
+
+    /// The SIMD opcodes past 0x7f take two LEB128 bytes after the prefix (the spec's binary
+    /// format lists each as `0xFD` then its number as u32).
+    #[test]
+    fn simd_opcodes_are_prefixed_and_leb128_encoded() {
+        let mut code = Code::default();
+        code.simd(simd::I8X16_ADD_SAT_S)
+            .simd(simd::I8X16_AVGR_U)
+            .simd(simd::I16X8_MUL)
+            .simd(simd::I32X4_DOT_I16X8_S)
+            .simd(simd::I64X2_EXTMUL_LOW_I32X4_U)
+            .simd(simd::I8X16_NARROW_I16X8_U)
+            .simd(simd::F32X4_LT)
+            .simd(simd::V128_ANY_TRUE)
+            .simd(simd::F64X2_DIV)
+            .simd(simd::F64X2_CONVERT_LOW_I32X4_S);
+        assert_eq!(
+            code.bytes,
+            [
+                0xfd, 0x6f, 0xfd, 0x7b, 0xfd, 0x95, 0x01, 0xfd, 0xba, 0x01, 0xfd, 0xde, 0x01, 0xfd,
+                0x66, 0xfd, 0x43, 0xfd, 0x53, 0xfd, 0xf3, 0x01, 0xfd, 0xfe, 0x01
+            ]
+        );
+        let mut code = Code::default();
+        code.local_get(1)
+            .simd_mem(simd::V128_LOAD32_ZERO, 4)
+            .local_get(1)
+            .simd_mem(simd::V128_LOAD8_SPLAT, 0);
+        assert_eq!(
+            code.bytes,
+            [
+                0x20, 0x01, 0xfd, 0x5c, 0x00, 0x04, 0x20, 0x01, 0xfd, 0x07, 0x00, 0x00
+            ]
+        );
     }
 }

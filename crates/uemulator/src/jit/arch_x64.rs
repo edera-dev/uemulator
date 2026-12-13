@@ -179,6 +179,7 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
         rdtsc: helpers::helper_rdtsc as *const () as usize as u64,
         pause: helpers::helper_pause as *const () as usize as u64,
         rotate_flags: helpers::helper_set_rotate_flags as *const () as usize as u64,
+        vector_features: super::emit_x64::HostVectorFeatures::detect(),
         exit_ok: prologue.exit_ok,
         exit_fail: prologue.exit_fail,
         chain: if chaining { prologue.chain } else { 0 },

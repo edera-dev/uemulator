@@ -624,10 +624,37 @@ pub(crate) enum VectorOp {
     Xor,
     /// Lanes become all ones where equal, zero elsewhere.
     CompareEqual,
-    MinUnsigned8,
-    MaxUnsigned8,
+    /// Signed `first > second`, lanes all ones where it holds (pcmpgtb/w/d/q).
+    CompareGreater,
+    MinUnsigned,
+    MaxUnsigned,
+    MinSigned,
+    MaxSigned,
     Add,
     Subtract,
+    AddSaturateSigned,
+    AddSaturateUnsigned,
+    SubtractSaturateSigned,
+    SubtractSaturateUnsigned,
+    /// pavgb/pavgw: `(first + second + 1) >> 1`, unsigned, without overflow.
+    Average,
+    /// pmullw/pmulld: the low half of each product.
+    MultiplyLow,
+    /// pmulhw/pmulhuw: the high 16 bits of each 32-bit word product.
+    MultiplyHighSigned,
+    MultiplyHighUnsigned,
+    /// pmuludq/pmuldq: the low dword of each quadword of both sources, multiplied into the full
+    /// quadword (lane width 3).
+    MultiplyEvenUnsigned,
+    MultiplyEvenSigned,
+    /// pmaddwd: signed word products, adjacent pairs added into dwords (lane width 2; the sum of
+    /// two `-0x8000 * -0x8000` wraps to `0x8000_0000`, as on x86).
+    MultiplyAddWords,
+    /// packsswb (lane width 1: words to bytes) and packssdw (2: dwords to words): each element of
+    /// the first source, then each of the second, narrowed with signed saturation.
+    PackSigned,
+    /// packuswb (1) and packusdw (2): the same with unsigned saturation of the signed elements.
+    PackUnsigned,
     /// pmovmskb: the sign bit of each byte of an xmm register into the low 16 bits of a general
     /// register. Register source only; it is the one form whose destination is not an xmm register.
     MoveMask,
@@ -669,8 +696,8 @@ pub(crate) fn vector_alu(insn: &Insn) -> Option<VectorAlu> {
         0xef => (VectorOp::Xor, 0),
         // pcmpeqb, pcmpeqw, pcmpeqd
         0x74..=0x76 => (VectorOp::CompareEqual, (opcode - 0x74) as u32),
-        0xda => (VectorOp::MinUnsigned8, 0),
-        0xde => (VectorOp::MaxUnsigned8, 0),
+        0xda => (VectorOp::MinUnsigned, 0),
+        0xde => (VectorOp::MaxUnsigned, 0),
         // paddb, paddw, paddd; paddq
         0xfc..=0xfe => (VectorOp::Add, (opcode - 0xfc) as u32),
         0xd4 => (VectorOp::Add, 3),
@@ -1081,6 +1108,20 @@ pub(crate) enum EvexKind {
     /// VEX vpmovmskb r32, xmm/ymm: the sign bit of every byte of vector register `rm` into
     /// general register `reg`, zero-extended.
     MoveMaskBytes,
+    /// Bytes rearranged (`vector::Shuffle`): unpacks, pshufd and the word shuffles, palignr,
+    /// shufps/shufpd, the immediate blends, movddup/movsldup/movshdup, byte shifts, broadcasts
+    /// from a vector or memory, vpermq, vperm2i128 and vinserti128.
+    Shuffle(super::vector::Shuffle),
+    /// Every element of the second operand (`rm`) shifted by `count`, 1 to the element width
+    /// minus one (`vector::shift_form` turns the other counts into a copy or a zero), into
+    /// `EvexForm::destination`.
+    Shift {
+        shift: super::vector::ElementShift,
+        element_log2: u32,
+        count: u8,
+    },
+    /// pabsb/w/d: the absolute value of every element of the second operand (`-0x80` stays).
+    Absolute { lane_log2: u32 },
 }
 
 /// EVEX.X extends ModRM.rm to five bits for vector registers; an instruction whose r/m names a
@@ -1103,6 +1144,10 @@ pub(crate) const GENERAL_REGISTER_MASK: u8 = 0xf;
 ))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum VectorGate {
+    /// Legacy SSE (`Gen::sse_entry`): CR0.EM, CR0.TS and CR4.OSFXSR. A form with this gate is
+    /// legacy encoded: `EvexForm::first` is ModRM.reg, the destination's upper lanes are kept,
+    /// and a memory operand must be 16-byte aligned.
+    Sse,
     Avx,
     Avx512,
 }
@@ -1117,9 +1162,55 @@ pub(crate) struct EvexForm {
     pub kind: EvexKind,
     /// Vector length in bytes: 16, 32 or 64.
     pub bytes: u32,
+    /// Bytes a memory operand has: `bytes`, except for the forms whose memory operand is only
+    /// the low part of what they read (the broadcasts: 1 to 16; vinserti128: 16). A backend
+    /// reads exactly these bytes, zero-extended to a lane, and reads them once.
+    pub memory_bytes: u32,
     /// log2 of the element size the write mask applies to (0 = bytes .. 3 = quadwords).
     pub element_log2: u32,
     pub gate: VectorGate,
+    /// One of the shift groups 0F 71-73, whose ModRM.reg is the group: the destination is vvvv
+    /// (ModRM.rm for legacy SSE) and the source ModRM.rm. Whatever kind the count made it.
+    pub shift_group: bool,
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32"
+))]
+impl EvexForm {
+    /// Legacy SSE encoding (see `VectorGate::Sse`).
+    pub fn legacy(&self) -> bool {
+        self.gate == VectorGate::Sse
+    }
+
+    /// The register of the first source operand of a two-source form: vvvv, or ModRM.reg (the
+    /// destination too) for legacy SSE.
+    pub fn first(&self, insn: &Insn) -> u8 {
+        if self.legacy() { insn.reg } else { insn.vex_v }
+    }
+
+    /// The vector register written: ModRM.reg, except for the shift groups (`shift_group`).
+    pub fn destination(&self, insn: &Insn) -> u8 {
+        match (self.shift_group, self.legacy()) {
+            (true, true) => insn.rm,
+            (true, false) => insn.vex_v,
+            _ => insn.reg,
+        }
+    }
+
+    /// Whether a memory operand must be aligned to `memory_bytes` (legacy SSE, except movddup's
+    /// 8-byte one, which the classifier keeps to registers).
+    pub fn aligned_memory(&self) -> bool {
+        self.legacy()
+    }
+
+    /// Whether the write leaves the destination's lanes past `bytes` alone (legacy SSE) rather
+    /// than zeroing them (VEX and EVEX).
+    pub fn keeps_upper_lanes(&self) -> bool {
+        self.legacy()
+    }
 }
 
 /// The width in bits of a `kmov` between an opmask and a general register (0f 92/93), which the
@@ -1154,7 +1245,7 @@ fn vex_form(insn: &Insn) -> Option<EvexForm> {
     let op = insn.op & !VEX_OP_FLAG;
     let (map, opcode) = (op >> 8, (op & 0xff) as u8);
     if map != MAP_0F {
-        return None;
+        return super::vector::vex_lane_form(insn);
     }
     // The implied prefix, as `Cpu::exec_vex_vector` reads it: F3 and F2 win over 66.
     let (no_prefix, p66, f3) = (
@@ -1176,26 +1267,28 @@ fn vex_form(insn: &Insn) -> Option<EvexForm> {
             aligned: opcode >= 0x28,
         },
         0xd7 if no_vvvv && p66 && insn.md == 3 => EvexKind::MoveMaskBytes,
-        _ if !p66 => return None,
+        _ if !p66 => return super::vector::vex_lane_form(insn),
         0xdb => alu(VectorOp::And, 0),
         0xdf => alu(VectorOp::AndNot, 0),
         0xeb => alu(VectorOp::Or, 0),
         0xef => alu(VectorOp::Xor, 0),
-        0xda => alu(VectorOp::MinUnsigned8, 0),
-        0xde => alu(VectorOp::MaxUnsigned8, 0),
+        0xda => alu(VectorOp::MinUnsigned, 0),
+        0xde => alu(VectorOp::MaxUnsigned, 0),
         // vpcmpeqb/w/d (vpcmpeqq is 0f38 29)
         0x74..=0x76 => alu(VectorOp::CompareEqual, (opcode - 0x74) as u32),
         0xfc..=0xfe => alu(VectorOp::Add, (opcode - 0xfc) as u32),
         0xd4 => alu(VectorOp::Add, 3),
         0xf8..=0xfa => alu(VectorOp::Subtract, (opcode - 0xf8) as u32),
         0xfb => alu(VectorOp::Subtract, 3),
-        _ => return None,
+        _ => return super::vector::vex_lane_form(insn),
     };
     Some(EvexForm {
         kind,
         bytes,
+        memory_bytes: bytes,
         element_log2: 0,
         gate: VectorGate::Avx,
+        shift_group: false,
     })
 }
 
@@ -1231,8 +1324,10 @@ pub(crate) fn evex_form(insn: &Insn) -> Option<EvexForm> {
                 EvexKind::GeneralToMask { bits }
             },
             bytes: 0,
+            memory_bytes: 0,
             element_log2: 0,
             gate: VectorGate::Avx512,
+            shift_group: false,
         })
     };
     if insn.vex && insn.op == VEX_OP_FLAG | (MAP_0F << 8) | OPCODE_KMOV_TO_GENERAL {
@@ -1308,8 +1403,8 @@ pub(crate) fn evex_form(insn: &Insn) -> Option<EvexForm> {
                 0xdf => alu(VectorOp::AndNot, 0).map(|(kind, _)| (kind, logic_element)),
                 0xeb => alu(VectorOp::Or, 0).map(|(kind, _)| (kind, logic_element)),
                 0xef => alu(VectorOp::Xor, 0).map(|(kind, _)| (kind, logic_element)),
-                0xda => alu(VectorOp::MinUnsigned8, 0),
-                0xde => alu(VectorOp::MaxUnsigned8, 0),
+                0xda => alu(VectorOp::MinUnsigned, 0),
+                0xde => alu(VectorOp::MaxUnsigned, 0),
                 0xfc..=0xfe => alu(VectorOp::Add, (opcode - 0xfc) as u32),
                 0xd4 => alu(VectorOp::Add, 3),
                 0xf8..=0xfa => alu(VectorOp::Subtract, (opcode - 0xf8) as u32),
@@ -1357,13 +1452,15 @@ pub(crate) fn evex_form(insn: &Insn) -> Option<EvexForm> {
             };
             (EvexKind::BroadcastGeneral, element_log2)
         }
-        _ => return None,
+        _ => return super::vector::evex_lane_form(insn, bytes),
     };
     Some(EvexForm {
         kind,
         bytes,
+        memory_bytes: bytes,
         element_log2,
         gate: VectorGate::Avx512,
+        shift_group: false,
     })
 }
 
@@ -1471,8 +1568,8 @@ mod tests {
             (0x74, (CompareEqual, 0)),
             (0x75, (CompareEqual, 1)),
             (0x76, (CompareEqual, 2)),
-            (0xda, (MinUnsigned8, 0)),
-            (0xde, (MaxUnsigned8, 0)),
+            (0xda, (MinUnsigned, 0)),
+            (0xde, (MaxUnsigned, 0)),
             (0xfc, (Add, 0)),
             (0xfd, (Add, 1)),
             (0xfe, (Add, 2)),

@@ -1,6 +1,6 @@
 # 31 — SSE/AVX/AVX-512 floating point on the host FPU (`x-ssefp`)
 
-**Status:** implemented in the interpreter's lane functions, which every backend and every vector width reaches (legacy SSE, VEX and EVEX all run the same lane code; the JITs call it through `helper_exec`), with two dispatch shortcuts for the commonest forms. No inline JIT lowering: see "JIT lowering" for why not yet.
+**Status:** implemented in the interpreter's lane functions, which every backend and every vector width reaches (legacy SSE, VEX and EVEX all run the same lane code; the JITs call it through `helper_exec`), with two dispatch shortcuts for the commonest forms. The JITs now also compute the commonest forms inline under the guard of step 3 below (`39-vector-jit.md`).
 
 ## Why
 
@@ -65,11 +65,11 @@ No guest-level measurement was made: the machines under `~/.uemulator` have no f
 
 ## JIT lowering
 
-Not done. After the dispatch shortcuts the lane math is about 1-3 ns of a 7-10 ns instruction; the rest is the block's call through `helper_exec` and `Cpu::exec`. Inline NEON or wasm `f32x4` code would need, besides the vector operation, a vectorised "every lane ordinary, every result safe" check and a vectorised exactness check for PE, or a guard that PE is already set and masked in MXCSR (the steady state of a float-heavy guest, where the precision flag cannot change anything) with a bail-out to the helper. Ranked by expected yield for the effort:
+Before `39-vector-jit.md`, after the dispatch shortcuts the lane math is about 1-3 ns of a 7-10 ns instruction; the rest is the block's call through `helper_exec` and `Cpu::exec`. Inline NEON or wasm `f32x4` code would need, besides the vector operation, a vectorised "every lane ordinary, every result safe" check and a vectorised exactness check for PE, or a guard that PE is already set and masked in MXCSR (the steady state of a float-heavy guest, where the precision flag cannot change anything) with a bail-out to the helper. Ranked by expected yield for the effort:
 
 1. Done, without touching the emitters: `helper_exec` itself hands the register forms to `Cpu::exec_sse_float_register` before `Cpu::exec`, for 64-bit code outside an SVM guest (the only parts of `exec`'s prologue they need), so every backend gains. `jit::bench`, interleaved medians: packed-fp 60.8 to 48.7 ns per iteration, min-max 57.5 to 45.7, sqrt-div 62.7 to 51.6. `jit::diff_misc::sse_float_register_forms_match_the_interpreter_with_every_exception` holds it to the interpreter with special operands, #XM, #UD and #NM. A dedicated call per backend would also skip the stub's register spill, if a profile ever shows that mattering.
 2. Done: a sticky-precision shortcut in the lanes. With PE already set and masked (`FpEnv::precision_sticky`) the lane functions, monomorphised on `EXACT`, skip the exactness work (TwoSum, the u128 products, ErrFma); with PE unmasked it still decides #XM and is computed. `jit::bench` packed-fp 49.6 to 47.3 ns, sqrt-div 49.3 to 47.8; min-max has no exactness work and fma's 16-lane `vfmadd231ps` goes through `fused_single`, whose error term is part of the result. Test: `a_sticky_masked_precision_flag_changes_only_the_precision_flag`.
-3. Inline lowering under that same guard, only if a profile still shows the helper call dominating.
+3. Done: inline lowering under that same guard on all three backends, with a vectorised check that every operand is ordinary and every result safe, and a bail-out to the interpreter (`39-vector-jit.md`, "Floating point"): packed-fp 40.5 to 5.7 ns per iteration on aarch64, fma 258 to 15.
 
 AVX (VEX) float instructions still go through `Cpu::sse` once per 128-bit lane with register staging (`run_vex_passes`); they get the host lanes but not a dispatch shortcut.
 
