@@ -186,6 +186,8 @@ mod diff_tests;
 #[cfg(test)]
 mod diff_vector_cache;
 #[cfg(test)]
+mod diff_vector_forms;
+#[cfg(test)]
 mod diff_vex;
 #[cfg(test)]
 mod diff_whole_vector;

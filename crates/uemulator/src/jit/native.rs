@@ -2388,9 +2388,19 @@ mod tests {
             (&[0x62, 0xf3, 0x75, 0x48, 0x3e, 0xca, 0x04], 1),
             // vmovdqu8 [rbx]{k1}, zmm2: a masked store to memory
             (&[0x62, 0xf1, 0x7f, 0x49, 0x7f, 0x13], 0),
-            // a memory broadcast, other element sizes
-            (&[0x62, 0xf1, 0x6d, 0x58, 0xef, 0x0b], 0),
-            (&[0x62, 0xf1, 0x75, 0x48, 0x75, 0xca], 0),
+            // vpxord zmm1, zmm2, [rbx]{1to16} | vpcmpeqw k1, zmm1, zmm2: a memory broadcast and
+            // a word compare, which only the aarch64 backend lowers so far
+            // (`vector::evex_broadcast_form`, `vector::mask_compare_form`)
+            (
+                &[0x62, 0xf1, 0x6d, 0x58, 0xef, 0x0b],
+                u64::from(cfg!(target_arch = "aarch64")),
+            ),
+            (
+                &[0x62, 0xf1, 0x75, 0x48, 0x75, 0xca],
+                u64::from(cfg!(target_arch = "aarch64")),
+            ),
+            // vpaddw zmm1, zmm2, [rbx] with EVEX.b: words have no broadcast (#UD on hardware)
+            (&[0x62, 0xf1, 0x6d, 0x58, 0xfd, 0x0b], 0),
             // kmovw eax, k1 | kmov eax, k1 with F3 (#UD)
             (&[0xc5, 0xf8, 0x93, 0xc1], 1),
             (&[0xc5, 0xfa, 0x93, 0xc1], 0),

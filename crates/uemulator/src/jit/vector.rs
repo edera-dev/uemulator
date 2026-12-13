@@ -1383,6 +1383,521 @@ pub(crate) fn evex_lane_form(insn: &Insn, bytes: u32) -> Option<EvexForm> {
     build(one.kind, one.element_log2)
 }
 
+// The aarch64 backend lowers the forms below (`Gen::mask_compare` and its neighbors in
+// `emit.rs`); the x86-64 and WebAssembly backends do not yet, so for them they are unused.
+/// EVEX.L'L 3 is reserved (#UD).
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const VECTOR_LENGTH_RESERVED: u8 = 3;
+/// The opmask registers a compare can write: ModRM.reg names one, and with EVEX.R or R' set it
+/// names none, which these classifiers leave to the interpreter.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const OPMASK_REGISTERS: u8 = 8;
+/// ModRM.mod of a register operand.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const MODRM_MOD_REGISTER: u8 = 3;
+
+/// The EVEX length of `insn` in bytes, `None` for the reserved L'L, EVEX.z without a write mask
+/// (accepted and ignored by the interpreter, not worth a lowering) or EVEX.b on a register
+/// operand (embedded rounding or SAE).
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn evex_bytes(insn: &Insn) -> Option<u32> {
+    let rounding = insn.evex_b && insn.md == MODRM_MOD_REGISTER;
+    if insn.op & EVEX_OP_FLAG == 0
+        || insn.evex_ll == VECTOR_LENGTH_RESERVED
+        || (insn.evex_zeroing && insn.evex_mask == 0)
+        || rounding
+    {
+        return None;
+    }
+    Some(16 << insn.evex_ll)
+}
+
+/// The lane-engine forms that take an EVEX.b embedded broadcast (`evex_broadcast_form`): the
+/// form for the instruction without it, whose memory operand is instead the one element of
+/// `1 << element_log2` bytes (`form.memory_bytes`) at the operand's address, in every element of
+/// every lane. Its compressed disp8 is scaled by the element, not the vector.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BroadcastForm {
+    pub form: EvexForm,
+    pub element_log2: u32,
+}
+
+/// The element a lane-engine instruction broadcasts with EVEX.b, by the SDM's `m32bcst` and
+/// `m64bcst` operands and the EVEX.W each needs. Only dword and quadword instructions have one;
+/// the byte and word ones (AVX512BW), the packs and movsldup/movshdup/movddup do not, and are
+/// left out here even though `Cpu::exec_evex`'s generic path would broadcast for them.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn broadcast_element(map: u16, opcode: u8, prefix: Prefix, wide: bool, group: u8) -> Option<u32> {
+    let dwords = (!wide).then_some(2);
+    let quadwords = wide.then_some(3);
+    match (map, opcode, prefix) {
+        // vpandd/q, vpandnd/q, vpord/q, vpxord/q
+        (MAP_0F, 0xdb | 0xdf | 0xeb | 0xef, Prefix::P66) => Some(if wide { 3 } else { 2 }),
+        // vpaddd, vpsubd, vpunpckldq, vpunpckhdq, vpshufd
+        (MAP_0F, 0xfe | 0xfa | 0x62 | 0x6a | 0x70, Prefix::P66) => dwords,
+        // vpaddq, vpsubq, vpmuludq, vpunpcklqdq, vpunpckhqdq
+        (MAP_0F, 0xd4 | 0xfb | 0xf4 | 0x6c | 0x6d, Prefix::P66) => quadwords,
+        // vpsrld, vpsrad, vpslld by an immediate; vpsrlq, vpsllq
+        (MAP_0F, 0x72, Prefix::P66) if matches!(group, 2 | 4 | 6) => dwords,
+        (MAP_0F, 0x73, Prefix::P66) if matches!(group, 2 | 6) => quadwords,
+        // vunpcklps, vunpckhps, vshufps; the pd forms
+        (MAP_0F, 0x14 | 0x15 | 0xc6, Prefix::None) => dwords,
+        (MAP_0F, 0x14 | 0x15 | 0xc6, Prefix::P66) => quadwords,
+        // vpmulld, vpminsd, vpminud, vpmaxsd, vpmaxud, vpabsd
+        (MAP_0F38, 0x40 | 0x39 | 0x3b | 0x3d | 0x3f | 0x1e, Prefix::P66) => dwords,
+        // vpmuldq
+        (MAP_0F38, 0x28, Prefix::P66) => quadwords,
+        _ => None,
+    }
+}
+
+/// `Some` for an EVEX lane-engine instruction with an embedded broadcast memory operand (EVEX.b
+/// with memory), which `evex_form` and `evex_lane_form` refuse. Kept apart so that a backend sees
+/// broadcasts only once it asks for them.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn evex_broadcast_form(insn: &Insn) -> Option<BroadcastForm> {
+    if !insn.evex || !insn.evex_b || insn.md == MODRM_MOD_REGISTER {
+        return None;
+    }
+    let op = insn.op & !EVEX_OP_FLAG;
+    let (map, opcode) = (op >> 8, (op & 0xff) as u8);
+    let element_log2 =
+        broadcast_element(map, opcode, prefix_of(insn), insn.opsize == 8, insn.reg & 7)?;
+    let mut whole = *insn;
+    whole.evex_b = false;
+    let mut form = super::helpers::evex_form(&whole)?;
+    let lane_wise = matches!(
+        form.kind,
+        EvexKind::Alu { .. }
+            | EvexKind::Shuffle(_)
+            | EvexKind::Shift { .. }
+            | EvexKind::Absolute { .. }
+    );
+    // The mask applies to the broadcast element in all of these; anything else is a
+    // classification this table did not mean.
+    if !lane_wise || form.element_log2 != element_log2 {
+        return None;
+    }
+    form.memory_bytes = 1 << element_log2;
+    Some(BroadcastForm { form, element_log2 })
+}
+
+/// `Some` for a packed floating-point instruction of `float_form` with an EVEX.b broadcast
+/// memory operand: one element (`FloatForm::element_log2`) read at the operand's address, its
+/// disp8 scaled by the element, in every element. `float_form` refuses EVEX.b, so a backend only
+/// gets these by asking.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn float_broadcast_form(insn: &Insn) -> Option<FloatForm> {
+    if !insn.evex || !insn.evex_b || insn.md == MODRM_MOD_REGISTER {
+        return None;
+    }
+    let mut whole = *insn;
+    whole.evex_b = false;
+    let form = float_form(&whole)?;
+    if form.scalar {
+        return None;
+    }
+    Some(form)
+}
+
+/// The predicate of a compare into an opmask register (`MaskCompareForm`).
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MaskPredicate {
+    /// vpcmpeq*, vpcmpgt*, vpcmp* and vpcmpu*: the vpcmp immediate's relation (`PREDICATE_*`:
+    /// eq, lt, le, false, ne, nlt, nle, true) of the first operand to the second, signed or not.
+    Integer { signed: bool, predicate: u8 },
+    /// vptestm* (`negate` false): `first & second` is not zero; vptestnm*: it is.
+    Test { negate: bool },
+    /// vcmpps/vcmppd: as `FloatOp::Compare`, on operands that are neither NaN nor denormal.
+    Float(CompareRelation),
+}
+
+/// vpcmp's predicates that vpcmpeq and vpcmpgt are (`Cpu::exec_evex_int` gives vpcmpgt as "b is
+/// less than a", which is "a is not less than or equal to b").
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const PREDICATE_EQUAL: u8 = 0;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const PREDICATE_NOT_LESS_EQUAL: u8 = 6;
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+const PREDICATE_MASK: i64 = 7;
+
+/// An EVEX compare of every element of vvvv with ModRM.rm or memory into the opmask register
+/// ModRM.reg: one bit per element, ANDed with the write mask, zero above the vector length.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MaskCompareForm {
+    pub predicate: MaskPredicate,
+    pub element_log2: u32,
+    pub bytes: u32,
+    /// The memory operand is one element broadcast (EVEX.b; dwords and quadwords only).
+    pub broadcast: bool,
+}
+
+/// vpcmpeqb/w/d/q, vpcmpgtb/w/d/q, vpcmp[u]b/w/d/q, vptestm/vptestnm b/w/d/q and vcmpps/pd into
+/// an opmask, with the EVEX.W each needs (`Cpu::compare_to_mask`, `Cpu::fp_compare`). EVEX.z
+/// (reserved for an opmask destination), embedded rounding or SAE, a broadcast of bytes or words
+/// and an opmask register past k7 go to the interpreter.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn mask_compare_form(insn: &Insn) -> Option<MaskCompareForm> {
+    const FLOAT_PREDICATE_MASK: i64 = 0x1f;
+    if !insn.evex || insn.evex_zeroing || insn.reg >= OPMASK_REGISTERS {
+        return None;
+    }
+    let bytes = evex_bytes(insn)?;
+    let op = insn.op & !EVEX_OP_FLAG;
+    let (map, opcode) = (op >> 8, (op & 0xff) as u8);
+    let wide = insn.opsize == 8;
+    let prefix = prefix_of(insn);
+    let integer = |signed, predicate| MaskPredicate::Integer { signed, predicate };
+    let (predicate, element_log2) = match (map, opcode, prefix) {
+        (MAP_0F, 0x74..=0x76 | 0x64..=0x66, Prefix::P66) => {
+            let element_log2 = (opcode & 3) as u32;
+            // vpcmpeqd and vpcmpgtd are W0; the byte and word forms ignore W
+            if element_log2 == 2 && wide {
+                return None;
+            }
+            let predicate = if opcode >= 0x74 {
+                PREDICATE_EQUAL
+            } else {
+                PREDICATE_NOT_LESS_EQUAL
+            };
+            (integer(true, predicate), element_log2)
+        }
+        (MAP_0F38, 0x29, Prefix::P66) if wide => (integer(true, PREDICATE_EQUAL), 3),
+        (MAP_0F38, 0x37, Prefix::P66) if wide => (integer(true, PREDICATE_NOT_LESS_EQUAL), 3),
+        (MAP_0F3A, 0x3e | 0x3f | 0x1e | 0x1f, Prefix::P66) => {
+            let bytes_or_words = opcode & 0x20 != 0;
+            let element_log2 = match (bytes_or_words, wide) {
+                (true, false) => 0,
+                (true, true) => 1,
+                (false, false) => 2,
+                (false, true) => 3,
+            };
+            let predicate = (insn.imm & PREDICATE_MASK) as u8;
+            (integer(opcode & 1 == 1, predicate), element_log2)
+        }
+        (MAP_0F38, 0x26 | 0x27, Prefix::P66 | Prefix::F3) => {
+            let element_log2 = match (opcode, wide) {
+                (0x26, false) => 0,
+                (0x26, true) => 1,
+                (_, false) => 2,
+                (_, true) => 3,
+            };
+            let negate = prefix == Prefix::F3;
+            (MaskPredicate::Test { negate }, element_log2)
+        }
+        (MAP_0F, 0xc2, Prefix::None | Prefix::P66) => {
+            let double = prefix == Prefix::P66;
+            if wide != double {
+                return None;
+            }
+            let relation = CompareRelation::from_predicate((insn.imm & FLOAT_PREDICATE_MASK) as u8);
+            (MaskPredicate::Float(relation), if double { 3 } else { 2 })
+        }
+        _ => return None,
+    };
+    if insn.evex_b && element_log2 < 2 {
+        return None;
+    }
+    Some(MaskCompareForm {
+        predicate,
+        element_log2,
+        bytes,
+        broadcast: insn.evex_b,
+    })
+}
+
+/// vpternlogd/vpternlogq (EVEX 66 0F3A 25): every bit of the destination becomes bit
+/// `(destination << 2) | (vvvv << 1) | rm` of `table`, the immediate.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TernaryLogicForm {
+    pub table: u8,
+    /// The write mask's element: W0 dwords, W1 quadwords.
+    pub element_log2: u32,
+    pub bytes: u32,
+    /// The memory operand is one element broadcast (EVEX.b).
+    pub broadcast: bool,
+}
+
+/// `Some` for vpternlogd/q with any immediate, write mask and length.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn ternary_logic_form(insn: &Insn) -> Option<TernaryLogicForm> {
+    if !insn.evex || insn.op & !EVEX_OP_FLAG != MAP_0F3A << 8 | 0x25 {
+        return None;
+    }
+    if prefix_of(insn) != Prefix::P66 {
+        return None;
+    }
+    Some(TernaryLogicForm {
+        table: insn.imm as u8,
+        element_log2: if insn.opsize == 8 { 3 } else { 2 },
+        bytes: evex_bytes(insn)?,
+        broadcast: insn.evex_b,
+    })
+}
+
+/// vpsllv/vpsrlv/vpsrav: every element of vvvv shifted by the same element of ModRM.rm or
+/// memory, the whole element being the count. A logical shift by at least the width gives zero,
+/// an arithmetic one the sign (`Cpu::exec_vex_special`, `elementwise` in `avx512_int.rs`).
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct VariableShiftForm {
+    pub shift: ElementShift,
+    /// 1 (EVEX only), 2 or 3; also the write mask's element.
+    pub element_log2: u32,
+    pub bytes: u32,
+    pub gate: VectorGate,
+    /// The memory operand is one element broadcast (EVEX.b; dwords and quadwords only).
+    pub broadcast: bool,
+}
+
+/// VEX vpsrlvd/q, vpsravd, vpsllvd/q (0F38 45-47, W the element) and their EVEX forms, which
+/// add vpsravq (W1 46) and the word forms vpsrlvw, vpsravw and vpsllvw (W1 10, 11, 12).
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn variable_shift_form(insn: &Insn) -> Option<VariableShiftForm> {
+    let flags = insn.op & (VEX_OP_FLAG | EVEX_OP_FLAG);
+    let op = insn.op & !(VEX_OP_FLAG | EVEX_OP_FLAG);
+    let (map, opcode) = (op >> 8, (op & 0xff) as u8);
+    let wide = insn.opsize == 8;
+    if map != MAP_0F38 || prefix_of(insn) != Prefix::P66 {
+        return None;
+    }
+    let (shift, element_log2) = match opcode {
+        0x45 => (ElementShift::RightLogical, if wide { 3 } else { 2 }),
+        0x46 => (ElementShift::RightArithmetic, if wide { 3 } else { 2 }),
+        0x47 => (ElementShift::Left, if wide { 3 } else { 2 }),
+        0x10 if wide && insn.evex => (ElementShift::RightLogical, 1),
+        0x11 if wide && insn.evex => (ElementShift::RightArithmetic, 1),
+        0x12 if wide && insn.evex => (ElementShift::Left, 1),
+        _ => return None,
+    };
+    let (bytes, gate) = if insn.evex {
+        (evex_bytes(insn)?, VectorGate::Avx512)
+    } else if insn.vex && flags == VEX_OP_FLAG {
+        // vpsravq exists only in EVEX
+        if opcode == 0x46 && wide {
+            return None;
+        }
+        (if insn.vex_l { 32 } else { 16 }, VectorGate::Avx)
+    } else {
+        return None;
+    };
+    if insn.evex_b && element_log2 < 2 {
+        return None;
+    }
+    Some(VariableShiftForm {
+        shift,
+        element_log2,
+        bytes,
+        gate,
+        broadcast: insn.evex && insn.evex_b,
+    })
+}
+
+/// pmovsx*/pmovzx*: the low elements of ModRM.rm or memory, of `1 << from_log2` bytes, sign-
+/// or zero-extended to `1 << to_log2` bytes, filling the destination ModRM.reg.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ExtendForm {
+    pub signed: bool,
+    pub from_log2: u32,
+    pub to_log2: u32,
+    /// Bytes written (the rest of the register zeroed, except past 16 bytes for legacy SSE).
+    pub bytes: u32,
+    pub gate: VectorGate,
+}
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+impl ExtendForm {
+    pub fn legacy(&self) -> bool {
+        self.gate == VectorGate::Sse
+    }
+
+    /// log2 of how many times wider the result elements are.
+    pub fn ratio_log2(&self) -> u32 {
+        self.to_log2 - self.from_log2
+    }
+
+    /// Bytes of the source read: those of the memory operand, which needs no alignment.
+    pub fn source_bytes(&self) -> u32 {
+        self.bytes >> self.ratio_log2()
+    }
+}
+
+/// pmovsxbw/bd/bq/wd/wq/dq and the pmovzx ones (66 0F38 20-25, 30-35) in their legacy, VEX and
+/// EVEX encodings. EVEX takes a write mask of the result element and no broadcast; vpmovsxdq and
+/// vpmovzxdq are W0 there, and W1 goes to the interpreter (which ignores W).
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn extend_form(insn: &Insn) -> Option<ExtendForm> {
+    /// (source, result) element log2 of the six pairs, in opcode order.
+    const PAIRS: [(u32, u32); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+    const DWORDS_TO_QUADWORDS: u8 = 5;
+    let flags = insn.op & (VEX_OP_FLAG | EVEX_OP_FLAG);
+    let op = insn.op & !(VEX_OP_FLAG | EVEX_OP_FLAG);
+    let (map, opcode) = (op >> 8, (op & 0xff) as u8);
+    if map != MAP_0F38 || prefix_of(insn) != Prefix::P66 {
+        return None;
+    }
+    let signed = match opcode {
+        0x20..=0x25 => true,
+        0x30..=0x35 => false,
+        _ => return None,
+    };
+    let pair = opcode & 0xf;
+    let (from_log2, to_log2) = PAIRS[pair as usize];
+    let (bytes, gate) = if insn.evex {
+        if insn.evex_b || insn.vex_v != 0 || (pair == DWORDS_TO_QUADWORDS && insn.opsize == 8) {
+            return None;
+        }
+        (evex_bytes(insn)?, VectorGate::Avx512)
+    } else if insn.vex {
+        if flags != VEX_OP_FLAG || insn.vex_v != 0 {
+            return None;
+        }
+        (if insn.vex_l { 32 } else { 16 }, VectorGate::Avx)
+    } else {
+        if flags != 0 {
+            return None;
+        }
+        (XMM_BYTES as u32, VectorGate::Sse)
+    };
+    Some(ExtendForm {
+        signed,
+        from_log2,
+        to_log2,
+        bytes,
+        gate,
+    })
+}
+
+/// pinsrb/w/d/q (`insert`) and pextrb/w/d/q: one element of the low 128 bits of a vector
+/// register to or from a general register or memory.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct InsertExtractForm {
+    pub insert: bool,
+    /// 0 bytes, 1 words, 2 dwords, 3 quadwords (pinsrq/pextrq, W1).
+    pub element_log2: u32,
+    /// The element, the immediate already taken modulo the element count.
+    pub index: u32,
+    /// pextrw 0F C5: the general register is ModRM.reg and the vector ModRM.rm (a register
+    /// only). Every other form has the vector in ModRM.reg and the general register or memory
+    /// in ModRM.rm.
+    pub general_in_reg: bool,
+    pub gate: VectorGate,
+}
+
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+impl InsertExtractForm {
+    pub fn legacy(&self) -> bool {
+        self.gate == VectorGate::Sse
+    }
+
+    /// The vector register read: for an insert the one whose other elements are kept (vvvv,
+    /// or the destination for legacy SSE), for an extract the source.
+    pub fn vector_source(&self, insn: &Insn) -> u8 {
+        match (self.insert, self.legacy(), self.general_in_reg) {
+            (true, false, _) => insn.vex_v,
+            (_, _, true) => insn.rm,
+            _ => insn.reg,
+        }
+    }
+}
+
+/// pinsrw/pextrw (66 0F C4, C5), pextrb/w/d/q (66 0F3A 14-16) and pinsrb/d/q (66 0F3A 20, 22),
+/// legacy and VEX (VEX.128 only; the extracts with vvvv 1111). extractps and insertps are left
+/// out, and so is pextrw C5 with memory, which is #UD.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn insert_extract_form(insn: &Insn) -> Option<InsertExtractForm> {
+    let flags = insn.op & (VEX_OP_FLAG | EVEX_OP_FLAG);
+    let op = insn.op & !(VEX_OP_FLAG | EVEX_OP_FLAG);
+    let (map, opcode) = (op >> 8, (op & 0xff) as u8);
+    if insn.evex || prefix_of(insn) != Prefix::P66 {
+        return None;
+    }
+    let gate = if insn.vex {
+        if flags != VEX_OP_FLAG || insn.vex_l {
+            return None;
+        }
+        VectorGate::Avx
+    } else {
+        if flags != 0 {
+            return None;
+        }
+        VectorGate::Sse
+    };
+    let dword_or_quadword = if insn.opsize == 8 { 3 } else { 2 };
+    let register = insn.md == MODRM_MOD_REGISTER;
+    let (insert, element_log2, general_in_reg) = match (map, opcode) {
+        (MAP_0F, 0xc4) => (true, 1, false),
+        (MAP_0F, 0xc5) if register => (false, 1, true),
+        (MAP_0F3A, 0x14) => (false, 0, false),
+        (MAP_0F3A, 0x15) => (false, 1, false),
+        (MAP_0F3A, 0x16) => (false, dword_or_quadword, false),
+        (MAP_0F3A, 0x20) => (true, 0, false),
+        (MAP_0F3A, 0x22) => (true, dword_or_quadword, false),
+        _ => return None,
+    };
+    // An extract names no second vector: VEX.vvvv must be 1111
+    if !insert && gate == VectorGate::Avx && insn.vex_v != 0 {
+        return None;
+    }
+    let elements = XMM_BYTES as u32 >> element_log2;
+    Some(InsertExtractForm {
+        insert,
+        element_log2,
+        index: insn.imm as u32 % elements,
+        general_in_reg,
+        gate,
+    })
+}
+
+/// movmskps/movmskpd: the sign bit of every single or double of ModRM.rm (a register) into the
+/// general register ModRM.reg, zero-extended.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FloatMoveMaskForm {
+    pub double: bool,
+    /// 16, or 32 for VEX.256.
+    pub bytes: u32,
+    pub gate: VectorGate,
+}
+
+/// movmskps/movmskpd (0F 50, none or 66) legacy and VEX; the memory forms are #UD, and so is a
+/// VEX one with vvvv in use.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn float_move_mask_form(insn: &Insn) -> Option<FloatMoveMaskForm> {
+    let flags = insn.op & (VEX_OP_FLAG | EVEX_OP_FLAG);
+    let op = insn.op & !(VEX_OP_FLAG | EVEX_OP_FLAG);
+    if op != MAP_0F << 8 | 0x50 || insn.evex || insn.md != MODRM_MOD_REGISTER {
+        return None;
+    }
+    let double = match prefix_of(insn) {
+        Prefix::None => false,
+        Prefix::P66 => true,
+        _ => return None,
+    };
+    let (bytes, gate) = if insn.vex {
+        if flags != VEX_OP_FLAG || insn.vex_v != 0 {
+            return None;
+        }
+        (if insn.vex_l { 32 } else { 16 }, VectorGate::Avx)
+    } else {
+        if flags != 0 {
+            return None;
+        }
+        (XMM_BYTES as u32, VectorGate::Sse)
+    };
+    Some(FloatMoveMaskForm {
+        double,
+        bytes,
+        gate,
+    })
+}
+
 /// Whether an instruction leaves every vector register alone, so a backend's vector register
 /// cache (`emit::VectorCache` and the x86-64 and wasm ones) may stay across it: the one-byte opcodes and the 0F general-register ones compilers put inside vector
 /// loops. Anything else that the cache does not see (fxrstor, xrstor, ldmxcsr-free helpers,
