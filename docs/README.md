@@ -68,6 +68,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 
 - [08-testing.md](plans/08-testing.md): unit, instruction and differential (JIT against interpreter) tests.
 - [37-hardware-corpus.md](plans/37-hardware-corpus.md): 11,726 instruction and compiled-program cases recorded on real hardware and replayed on the interpreter and the JIT, with the emulator bugs they found (implemented).
+- [38-qemu-fork-lessons.md](plans/38-qemu-fork-lessons.md): lessons from the QEMU TCG fork in `../ext/qemu-workspace`, triaged against this JIT: ported, already here, measured and deferred, or not applicable, with the fork's numbers and the hazards checked.
 - [30-gdb-stub.md](plans/30-gdb-stub.md): the GDB remote stub, a sans-I/O protocol engine in the library that gdb and lldb attach to.
 - [`CLAUDE.md`](../CLAUDE.md): the project's test rules and the real-guest checks to run after touching particular subsystems.
 
