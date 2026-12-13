@@ -60,7 +60,7 @@ import { parseArgs } from "node:util";
 import { createCompileQueue, createJitHost } from "../../crates/uemulator-web/www/jit_host.js";
 import { EXIT_NAMES, FIRMWARE, OPTION, STOP } from "../../crates/uemulator-web/www/protocol.js";
 import {
-  COMPLETION, LIMIT_PARAMETERS, MINIMUM_LIMITS, Renderer, encodeRecord, splitRecords,
+  COMPLETION, LIMIT_PARAMETERS, MINIMUM_LIMITS, Renderer, encodeCompletion, splitRecords,
 } from "../../crates/uemulator-web/www/gpu.js";
 
 const { values } = parseArgs({
@@ -129,13 +129,15 @@ const gpuRenderer = new Renderer(
   {
     resource: () => {},
     destroyResource: () => {},
+    // Uploads are dropped and reads get the Renderer's zeros of the right length.
+    write: () => {},
     clear: (resource, rgba) => gpuLog(`clear ${describe(resource)} to ${rgba.map((c) => c.toFixed(3)).join(",")}`),
     scanout: (resource, rect) => gpuLog(`scanout ${resource ? describe(resource) : "off"} ${rect.width}x${rect.height}`),
     flush: (resource) => gpuLog(`flush resource ${resource.id}`),
     reset: () => gpuLog("reset"),
   },
   (kind, words, data) => {
-    gpuCompletions.push(encodeRecord(kind, words, data));
+    gpuCompletions.push(...encodeCompletion(kind, words, data));
     if (kind === COMPLETION.FENCE) gpuFences++;
   },
   gpuLog,

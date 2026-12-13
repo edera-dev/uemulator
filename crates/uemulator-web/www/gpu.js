@@ -6,7 +6,9 @@
 // This is M0's renderer: it decodes only what clearing a surface takes (surfaces,
 // SET_FRAMEBUFFER_STATE, CLEAR) and skips every other virgl command by its length, so the guest
 // runs, fences complete and the scanout shows its clear colour. Draws, shaders, transfers and
-// readbacks are M2 to M4, in Rust (crates/uemulator-virgl).
+// readbacks are M2 to M4, in Rust (crates/uemulator-virgl). What stays here is the plumbing a
+// real backend plugs into: the rings, completions answered in order (reads and fences may be
+// asynchronous), chunked readbacks, and context loss.
 
 // Record kinds, the RECORD_* and COMPLETION_* constants in src/gpu.rs. A record is a Uint32 kind,
 // a Uint32 payload length in bytes, then the payload padded to four bytes.
@@ -26,7 +28,11 @@ export const RECORD = {
   FENCE: 13,
 };
 export const RECORD_NAMES = Object.fromEntries(Object.entries(RECORD).map(([name, kind]) => [kind, name]));
-export const COMPLETION = { FENCE: 1, READ: 2 };
+// READ is token (two words) then the bytes. A readback bigger than READ_CHUNK_BYTES goes as
+// READ_PART records with the same token and a piece each, then a READ with the last piece;
+// src/gpu.rs joins them (encodeCompletion).
+export const COMPLETION = { FENCE: 1, READ: 2, READ_PART: 3 };
+export const READ_CHUNK_BYTES = 4 << 20;
 const HEADER_BYTES = 8;
 const padded = (length) => (length + 3) & ~3;
 
@@ -49,8 +55,9 @@ const RING_DATA_OFFSET = 64;
 // Above the 32 MiB the library queues before it stops the guest (gpu.rs's QUEUE_BYTES), so the
 // emulator's side never holds back more than one batch.
 export const COMMAND_RING_BYTES = 48 << 20;
-// Readbacks come back here; M0 answers them empty.
-export const COMPLETION_RING_BYTES = 1 << 20;
+// Readbacks come back here: room for four 1920x1080 RGBA frames. A readback goes in pieces
+// (READ_CHUNK_BYTES), so one bigger than the ring still fits as the emulator drains it.
+export const COMPLETION_RING_BYTES = 32 << 20;
 
 export function createRing(bytes) {
   return new SharedArrayBuffer(RING_DATA_OFFSET + bytes);
@@ -127,7 +134,21 @@ export function readRecords(ring, out) {
     copied += total;
   }
   Atomics.store(ring.words, RING_TAIL, tail);
+  // The writer may be waiting for room (render.js waits on TAIL while completions are held).
+  if (copied) Atomics.notify(ring.words, RING_TAIL);
   return copied;
+}
+
+// One completion's records: a READ bigger than READ_CHUNK_BYTES split as COMPLETION describes,
+// anything else one record. Never a record larger than the completion ring.
+export function encodeCompletion(kind, words, data = new Uint8Array(0)) {
+  if (kind !== COMPLETION.READ || data.length <= READ_CHUNK_BYTES) return [encodeRecord(kind, words, data)];
+  const records = [];
+  for (let at = 0; at < data.length; at += READ_CHUNK_BYTES) {
+    const last = at + READ_CHUNK_BYTES >= data.length;
+    records.push(encodeRecord(last ? COMPLETION.READ : COMPLETION.READ_PART, words, data.subarray(at, at + READ_CHUNK_BYTES)));
+  }
+  return records;
 }
 
 // The next record as { kind, payload } (a copy), or null when the ring is empty.
@@ -192,21 +213,41 @@ const CLEAR_COLOR0 = 1 << 2;
 // VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP: row 0 of the resource is the top of the picture.
 export const RESOURCE_Y_0_TOP = 1;
 
-// Acts on records. `backend` draws: resource(r), destroyResource(id), clear(id, rgba),
-// scanout(resource or null, rect), flush(resource, rect), reset(). `respond(kind, words, data)`
-// queues a completion. `log(text)` hears what is decoded and what is skipped, once per kind.
+// Acts on records. `backend` is what a real renderer implements (M0's draws only clears):
+//   resource(r)                    a resource was created (r: id, target, format, bind, width,
+//                                  height, depth, arraySize, lastLevel, samples, flags), or GL
+//                                  came back after a loss and every known one must be made again
+//   destroyResource(id)
+//   write(r, level, box, bytes)    packed guest bytes for box { x, y, z, width, height, depth }
+//   read(r, level, box, byteLength) -> Uint8Array | Promise<Uint8Array>
+//                                  the box read back, packed; byteLength is what the guest gets
+//                                  (shorter answers are padded with zeros, longer cut)
+//   fence() -> undefined | Promise  optional: resolves once everything handed to GL before it
+//                                  is done (a fenceSync polled); without it a fence is done as
+//                                  soon as it is reached
+//   clear(r, rgba), scanout(r or null, rect), flush(r, rect), reset()
+// Row 0 of every resource is row 0 of its GL texture (the bottom, to GL), whatever its flags:
+// RESOURCE_Y_0_TOP matters only when it is shown, and the backend flips it then.
+// `respond(kind, words, data)` gets the completions, strictly in the order of the records that
+// asked for them: a fence after a pending read waits for it. `log(text)` hears what is decoded
+// and what is skipped, once per kind.
 export class Renderer {
   constructor(backend, respond, log = () => {}) {
     this.backend = backend;
     this.respond = respond;
     this.log = log;
     this.resources = new Map();
-    // Per context: surfaces by handle (each { resource, format, level }) and the colour buffers
-    // SET_FRAMEBUFFER_STATE bound. Sub-contexts share them here (M0).
+    // Per context: surfaces by handle (each { resource, format, level }), the colour buffers
+    // SET_FRAMEBUFFER_STATE bound, and whether GL was lost under it. Sub-contexts share them
+    // here (M0).
     this.contexts = new Map();
     this.scanoutResource = 0;
     this.counts = new Map();
     this.clears = 0;
+    // Completions in record order: { done, kind, words, data, fallback } until sent.
+    this.outbox = [];
+    // GL is gone (webglcontextlost) until restoreContext.
+    this.lost = false;
   }
 
   count(name) {
@@ -215,11 +256,61 @@ export class Renderer {
     this.counts.set(name, seen + 1);
   }
 
+  // Queues a completion; `pending` (a promise of the data, or of nothing for a fence) holds it
+  // and everything after it back until it settles. `fallback` is the data if it fails or GL is
+  // lost first, so the guest never waits forever.
+  complete(kind, words, pending, fallback) {
+    const entry = { done: !(pending instanceof Promise), kind, words, data: pending, fallback };
+    this.outbox.push(entry);
+    if (!entry.done) {
+      pending.then(
+        (data) => this.settle(entry, data),
+        (error) => {
+          this.log(`completion failed: ${error?.message ?? error}`);
+          this.settle(entry, fallback);
+        },
+      );
+    }
+    this.drain();
+  }
+
+  settle(entry, data) {
+    if (entry.done) return;
+    entry.done = true;
+    entry.data = data;
+    this.drain();
+  }
+
+  drain() {
+    while (this.outbox.length && this.outbox[0].done) {
+      const { kind, words, data, fallback } = this.outbox.shift();
+      this.respond(kind, words, kind === COMPLETION.READ ? exactly(data ?? fallback, fallback.length) : undefined);
+    }
+  }
+
+  // webglcontextlost: every GL object is gone. Contexts that exist now stay lost for good
+  // (their later submits are dropped, as virglrenderer has no way to tell the guest); anything
+  // waiting on GL is answered without it (zeros for reads), and fences keep completing, so the
+  // guest never hangs. Contexts the guest creates after restoreContext draw again.
+  loseContext() {
+    this.lost = true;
+    for (const context of this.contexts.values()) context.lost = true;
+    for (const entry of this.outbox) this.settle(entry, entry.fallback);
+    this.log("GL context lost: every guest context is lost");
+  }
+
+  restoreContext() {
+    this.lost = false;
+    for (const resource of this.resources.values()) this.backend.resource(resource);
+    this.log("GL context restored");
+  }
+
   handle(kind, payload) {
     // A view on the module's memory (Node) may sit at any byte; Uint32Array needs four.
     if (payload.byteOffset % 4) payload = payload.slice();
     const words = new Uint32Array(payload.buffer, payload.byteOffset, payload.length >>> 2);
     this.count(RECORD_NAMES[kind] ?? `record ${kind}`);
+    const box = (at) => ({ x: words[at], y: words[at + 1], z: words[at + 2], width: words[at + 3], height: words[at + 4], depth: words[at + 5] });
     switch (kind) {
       case RECORD.RESET:
         this.resources.clear();
@@ -228,7 +319,7 @@ export class Renderer {
         this.backend.reset();
         break;
       case RECORD.CREATE_CONTEXT:
-        this.contexts.set(words[0], { surfaces: new Map(), colorBuffers: [] });
+        this.contexts.set(words[0], { surfaces: new Map(), colorBuffers: [], lost: false });
         this.log(`context ${words[0]}: ${new TextDecoder().decode(payload.subarray(4))}`);
         break;
       case RECORD.DESTROY_CONTEXT:
@@ -238,36 +329,63 @@ export class Renderer {
         const [id, target, format, bind, width, height, depth, arraySize, lastLevel, samples, flags] = words;
         const resource = { id, target, format, bind, width, height, depth, arraySize, lastLevel, samples, flags };
         this.resources.set(id, resource);
-        this.backend.resource(resource);
+        if (!this.lost) this.backend.resource(resource);
         break;
       }
       case RECORD.DESTROY_RESOURCE:
         this.resources.delete(words[0]);
-        this.backend.destroyResource(words[0]);
+        if (!this.lost) this.backend.destroyResource(words[0]);
         break;
-      case RECORD.READ_RESOURCE:
-        // M0 has no pixels to give back: the device leaves the guest's backing as it was.
-        this.respond(COMPLETION.READ, [words[9], words[10]]);
+      case RECORD.WRITE_RESOURCE: {
+        // Context 0 is the device's own upload of a 2D resource a context attached.
+        const resource = this.resources.get(words[1]);
+        if (resource && !this.lost) this.backend.write?.(resource, words[2], box(3), payload.subarray(36));
         break;
+      }
+      case RECORD.READ_RESOURCE: {
+        const resource = this.resources.get(words[1]);
+        const byteLength = words[11] + words[12] * 2 ** 32;
+        const zeros = new Uint8Array(byteLength);
+        let data = zeros;
+        if (resource && !this.lost && this.backend.read) {
+          try {
+            data = this.backend.read(resource, words[2], box(3), byteLength) ?? zeros;
+          } catch (error) {
+            this.log(`read failed: ${error?.message ?? error}`);
+          }
+        }
+        this.complete(COMPLETION.READ, [words[9], words[10]], data, zeros);
+        break;
+      }
       case RECORD.SUBMIT:
-        this.submit(words[0], words.subarray(1));
+        if (!this.lost && !this.contexts.get(words[0])?.lost) this.submit(words[0], words.subarray(1));
         break;
       case RECORD.SET_SCANOUT: {
         const [, resource, x, y, width, height] = words;
         this.scanoutResource = resource;
-        this.backend.scanout(this.resources.get(resource) ?? null, { x, y, width, height });
+        if (!this.lost) this.backend.scanout(this.resources.get(resource) ?? null, { x, y, width, height });
         break;
       }
       case RECORD.FLUSH: {
         const [resource, x, y, width, height] = words;
         const flushed = this.resources.get(resource);
-        if (flushed && resource === this.scanoutResource) this.backend.flush(flushed, { x, y, width, height });
+        if (flushed && resource === this.scanoutResource && !this.lost) this.backend.flush(flushed, { x, y, width, height });
         break;
       }
-      case RECORD.FENCE:
-        // Everything before it has been handed to GL, in order, which is all M0 promises.
-        this.respond(COMPLETION.FENCE, [words[0], words[1]]);
+      case RECORD.FENCE: {
+        // Without a backend hook, everything before it has been handed to GL, in order, which
+        // is all M0 promises.
+        let done;
+        if (!this.lost && this.backend.fence) {
+          try {
+            done = this.backend.fence();
+          } catch (error) {
+            this.log(`fence failed: ${error?.message ?? error}`);
+          }
+        }
+        this.complete(COMPLETION.FENCE, [words[0], words[1]], done, undefined);
         break;
+      }
       default:
         break;
     }
@@ -303,4 +421,13 @@ export class Renderer {
       }
     }
   }
+}
+
+// `data` as exactly `length` bytes: what the device expects for the box.
+function exactly(data, length) {
+  if (!(data instanceof Uint8Array)) data = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+  if (data.length === length) return data;
+  const out = new Uint8Array(length);
+  out.set(data.subarray(0, length));
+  return out;
 }
