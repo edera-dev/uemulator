@@ -288,7 +288,12 @@ impl Cpu {
         if self.rmw == Rmw::Armed {
             return self.locked_cmpxchg16b(address, next);
         }
-        let current = self.read128(address)?;
+        // It writes either way, so a fault on the read is reported as the write's (W=1).
+        const OPERAND_BYTES: u8 = 16;
+        let current = match self.read128(address) {
+            Ok(value) => value,
+            Err(fault) => return Err(self.write_intent_fault(address, OPERAND_BYTES, fault)),
+        };
         let expected = ((self.gpr[GPR_RDX] as u128) << 64) | self.gpr[GPR_RAX] as u128;
         let f = self.eflags_full();
         if current == expected {
@@ -418,8 +423,12 @@ impl Cpu {
                 if self.rmw == Rmw::Armed {
                     return self.locked_load(a, size);
                 }
-                self.check_operand_extent(size, false)?;
-                self.read(a, size)
+                let read_modify_write = Self::is_memory_read_modify_write(i);
+                self.check_operand_extent(size, read_modify_write)?;
+                match self.read(a, size) {
+                    Err(fault) if read_modify_write => Err(self.write_intent_fault(a, size, fault)),
+                    result => result,
+                }
             }
         }
     }
@@ -463,6 +472,46 @@ impl Cpu {
     /// vol. 2, XCHG).
     pub(super) fn is_locked(i: &Insn) -> bool {
         i.lock || (matches!(i.op, 0x86 | 0x87) && i.md != 3)
+    }
+
+    /// Whether `i` reads and then writes its memory operand, so a page fault on that read is
+    /// reported as a write (`Cpu::write_intent_fault`): the ALU group except cmp, inc/dec,
+    /// not/neg, shifts and rotates, xchg, xadd, cmpxchg and cmpxchg8b/16b (which always write),
+    /// bts/btr/btc and shld/shrd. Anything that only reads its operand (cmp, test, bt, x87 and vector sources)
+    /// is not one: reporting those as writes is a different bug.
+    pub(crate) fn is_memory_read_modify_write(i: &Insn) -> bool {
+        // Opcode classes, `Insn::op` with 0x0f-prefixed opcodes as 0x1xx.
+        const ALU_REGISTER_TO_MEMORY_LAST: u16 = 0x3f;
+        const ALU_OPERATION_MASK: u16 = 0x38;
+        const ALU_CMP: u16 = 0x38;
+        const ALU_FORM_MASK: u16 = 0x07;
+        const GROUP1_CMP: u8 = 7;
+        const GROUP3_NOT: u8 = 2;
+        const GROUP3_NEG: u8 = 3;
+        const GROUP8_BTS: u8 = 5;
+        const GROUP9_CMPXCHG8B: u8 = 1;
+        const MODRM_MOD_REGISTER: u8 = 3;
+        if i.md == MODRM_MOD_REGISTER || i.vex || i.evex {
+            return false;
+        }
+        let reg = i.reg & 7;
+        match i.op {
+            // add/or/adc/sbb/and/sub/xor r/m, r (forms 0 and 1 of each eight)
+            op if op <= ALU_REGISTER_TO_MEMORY_LAST => {
+                op & ALU_FORM_MASK <= 1 && op & ALU_OPERATION_MASK != ALU_CMP
+            }
+            0x80..=0x83 => reg != GROUP1_CMP,
+            0x86 | 0x87 | 0xc0 | 0xc1 | 0xd0..=0xd3 => true,
+            0xf6 | 0xf7 => reg == GROUP3_NOT || reg == GROUP3_NEG,
+            0xfe | 0xff => reg <= 1,
+            // shld/shrd, bts/btr/btc, cmpxchg, xadd
+            0x1a4 | 0x1a5 | 0x1ac | 0x1ad | 0x1ab | 0x1b3 | 0x1bb | 0x1b0 | 0x1b1 | 0x1c0
+            | 0x1c1 => true,
+            0x1ba => reg >= GROUP8_BTS,
+            // cmpxchg8b/cmpxchg16b (group 9 /1)
+            0x1c7 => reg == GROUP9_CMPXCHG8B,
+            _ => false,
+        }
     }
 
     /// The load half of a locked instruction: translates for writing (a locked access faults as a
@@ -8831,18 +8880,79 @@ mod exec_tests {
         let stop = pair.run(unmapped);
         assert_eq!(stop, fault(VECTOR_PAGE_FAULT, Some(PF_WRITE_NOT_PRESENT)));
         assert_eq!(pair.cpu().cr2, HOLE + 0x123);
-        // A read-modify-write faults at its load, which reports a read (hardware may report a
-        // write here; left unasserted).
+        // A read-modify-write is a write as far as paging is concerned: see
+        // `read_modify_writes_of_a_missing_page_fault_as_writes`.
         let mut pair = Pair::new(code::ADD_MEM_RBX);
         let stop = pair.run(unmapped);
-        assert!(matches!(
-            stop,
-            Stop::Fault {
-                vector: VECTOR_PAGE_FAULT,
-                ..
-            }
-        ));
+        assert_eq!(stop, fault(VECTOR_PAGE_FAULT, Some(PF_WRITE_NOT_PRESENT)));
         assert_eq!(pair.cpu().cr2, HOLE + 0x123);
+    }
+
+    /// Hardware reports a read-modify-write of a not-present page as a write (W=1), not as the
+    /// read it starts with. Linux maps the shared zero page on a read fault, so a read here makes
+    /// the first `add [mem]` of every fresh anonymous page take a second fault for the copy on
+    /// write (the QEMU fork measured 2.00 guest faults per page against hardware's 1.00).
+    /// Instructions that only read their memory operand stay reads; marking x87 reads as writes
+    /// broke Windows XP's logon there.
+    #[test]
+    fn read_modify_writes_of_a_missing_page_fault_as_writes() {
+        let writes: [(&str, &[u8]); 21] = [
+            ("add [rbx], eax", &[0x01, 0x03]),
+            ("adc [rbx], eax", &[0x11, 0x03]),
+            ("sbb [rbx], eax", &[0x19, 0x03]),
+            ("add byte [rbx], 1", &[0x80, 0x03, 0x01]),
+            ("inc dword [rbx]", &[0xff, 0x03]),
+            ("neg qword [rbx]", &[0x48, 0xf7, 0x1b]),
+            ("not dword [rbx]", &[0xf7, 0x13]),
+            ("shl dword [rbx], 1", &[0xd1, 0x23]),
+            ("rol dword [rbx], cl", &[0xd3, 0x03]),
+            ("xchg [rbx], eax", &[0x87, 0x03]),
+            ("xadd [rbx], eax", &[0x0f, 0xc1, 0x03]),
+            ("cmpxchg [rbx], ecx", &[0x0f, 0xb1, 0x0b]),
+            ("bts dword [rbx], 3", &[0x0f, 0xba, 0x2b, 0x03]),
+            ("btr [rbx], eax", &[0x0f, 0xb3, 0x03]),
+            ("shld [rbx], eax, 3", &[0x0f, 0xa4, 0x03, 0x03]),
+            ("lock add [rbx], eax", &[0xf0, 0x01, 0x03]),
+            ("lock cmpxchg [rbx], ecx", &[0xf0, 0x0f, 0xb1, 0x0b]),
+            ("add word [rbx], 1", &[0x66, 0x83, 0x03, 0x01]),
+            ("or byte [rbx], al", &[0x08, 0x03]),
+            ("cmpxchg8b [rbx]", &[0x0f, 0xc7, 0x0b]),
+            ("lock cmpxchg16b [rbx]", &[0xf0, 0x48, 0x0f, 0xc7, 0x0b]),
+        ];
+        let reads: [(&str, &[u8]); 5] = [
+            ("cmp [rbx], eax", &[0x39, 0x03]),
+            ("test [rbx], eax", &[0x85, 0x03]),
+            ("bt [rbx], eax", &[0x0f, 0xa3, 0x03]),
+            ("mov eax, [rbx]", &[0x8b, 0x03]),
+            ("fld dword [rbx]", &[0xd9, 0x03]),
+        ];
+        let unmapped = |h: &mut Harness| {
+            unmap_huge_page(h, HOLE);
+            h.cpu.gpr[RBX] = HOLE + 0x40;
+            h.cpu.gpr[RAX] = 1;
+            h.cpu.gpr[RCX] = 2;
+        };
+        for (expected, cases) in [
+            (PF_WRITE_NOT_PRESENT, &writes[..]),
+            (PF_READ_NOT_PRESENT, &reads),
+        ] {
+            for (name, bytes) in cases {
+                let snippet = [*bytes, &[HLT]].concat();
+                let mut pair = Pair::new(&snippet);
+                let stop = pair.run(unmapped);
+                assert_eq!(stop, fault(VECTOR_PAGE_FAULT, Some(expected)), "{name}");
+                assert_eq!(pair.cpu().cr2, HOLE + 0x40, "{name}");
+                assert_eq!(pair.cpu().rip, CODE_BASE, "{name}");
+            }
+        }
+        // Straddling into the missing page: the fault is the second page's, still a write.
+        let mut pair = Pair::new(&[0x01, 0x03, HLT]);
+        let stop = pair.run(|h| {
+            unmap_huge_page(h, HOLE);
+            h.cpu.gpr[RBX] = HOLE - 2;
+        });
+        assert_eq!(stop, fault(VECTOR_PAGE_FAULT, Some(PF_WRITE_NOT_PRESENT)));
+        assert_eq!(pair.cpu().cr2, HOLE);
     }
 
     #[test]

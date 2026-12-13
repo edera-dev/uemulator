@@ -9,6 +9,7 @@ use crate::prelude::*;
 
 use crate::cpu::Cpu;
 use crate::cpu::decode::Insn;
+use crate::cpu::exception::{Exception, VECTOR_PAGE_FAULT};
 
 /// Helper return value / low byte of the block exit code: nothing special happened.
 pub(crate) const STATUS_OK: u64 = 0;
@@ -148,6 +149,29 @@ fn slow_access<T>(cpu: &mut Cpu, access: impl FnOnce(&mut Cpu) -> T) -> T {
     result
 }
 
+/// The exception a failed slow-path load reports. Every generator loads the memory operand of a
+/// read-modify-write through the ordinary load helper, so a page fault there is re-asked as the
+/// write the instruction is about to make (`Cpu::write_intent_fault`): hardware reports W=1. The
+/// instruction is decoded again only on that path, from `cpu.rip`, which every caller has set to
+/// the instruction's address; page faults cost far more than the decode-cache lookup.
+fn load_fault(cpu: &mut Cpu, linear_addr: u64, size: u8, exception: Exception) -> Exception {
+    if !matches!(
+        exception,
+        Exception::Fault {
+            vector: VECTOR_PAGE_FAULT,
+            ..
+        }
+    ) {
+        return exception;
+    }
+    match cpu.fetch_decode() {
+        Ok(insn) if Cpu::is_memory_read_modify_write(&insn) => {
+            cpu.write_intent_fault(linear_addr, size, exception)
+        }
+        _ => exception,
+    }
+}
+
 /// Slow-path load, called when the inline TLB probe misses. Generated code does not keep
 /// `cpu.rip` current, so the faulting instruction's `rip` is passed in and stored here.
 #[cfg(target_arch = "aarch64")]
@@ -164,7 +188,7 @@ pub(crate) extern "C" fn helper_load(
             status: STATUS_OK,
         },
         Err(exception) => {
-            cpu.pending = Some(exception);
+            cpu.pending = Some(load_fault(cpu, linear_addr, size as u8, exception));
             LoadResult {
                 val: 0,
                 status: STATUS_EXCEPTION,
@@ -256,7 +280,7 @@ pub(crate) extern "C" fn helper_load_via_out(
             STATUS_OK
         }
         Err(exception) => {
-            cpu.pending = Some(exception);
+            cpu.pending = Some(load_fault(cpu, linear_addr, size as u8, exception));
             STATUS_EXCEPTION
         }
     }
