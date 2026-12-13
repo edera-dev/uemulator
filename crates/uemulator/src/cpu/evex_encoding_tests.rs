@@ -1,7 +1,8 @@
 //! EVEX encodings the SDM's opcode tables leave out, which once ran anyway: EVEX.b (embedded
 //! broadcast) with a memory operand on instructions that have no m32bcst/m64bcst operand
 //! (exception types E4.nb and E4NF.nb, "#UD if EVEX.b is set with a memory operand"), and EVEX.W1
-//! on instructions defined only as W0. Also the broadcast element of vpackssdw/vpackusdw, which is
+//! on instructions defined only as W0 or W0 on those defined only as W1 (the SDM's EVEX.W0/W1
+//! rows; WIG ones take either, and W is part of the opcode for the rest). Also the broadcast element of vpackssdw/vpackusdw, which is
 //! their m32bcst source dword although the write mask counts words.
 
 use super::*;
@@ -19,6 +20,13 @@ fn with_bit(code: &[u8], (index, bit): (usize, u8)) -> Vec<u8> {
     assert_eq!(code[0], 0x62, "not EVEX: {code:02x?}");
     let mut code = code.to_vec();
     code[index] |= bit;
+    code
+}
+
+fn without_bit(code: &[u8], (index, bit): (usize, u8)) -> Vec<u8> {
+    assert_eq!(code[0], 0x62, "not EVEX: {code:02x?}");
+    let mut code = code.to_vec();
+    code[index] &= !bit;
     code
 }
 
@@ -96,6 +104,18 @@ fn evex_w1_on_an_instruction_defined_only_as_w0_is_ud() {
             stop_of(&with_bit(code, EVEX_W), |_| {}),
             UD,
             "{name} with EVEX.W1"
+        );
+    }
+}
+
+#[test]
+fn evex_w0_on_an_instruction_defined_only_as_w1_is_ud() {
+    for (name, code) in W1_ONLY {
+        run(code, |_| {});
+        assert_eq!(
+            stop_of(&without_bit(code, EVEX_W), |_| {}),
+            UD,
+            "{name} with EVEX.W0"
         );
     }
 }
@@ -269,5 +289,148 @@ const W0_ONLY: &[(&str, &[u8])] = &[
     (
         "vpackusdw ymm16, ymm1, ymmword ptr [rsi]",
         &[0x62, 0xe2, 0x75, 0x28, 0x2b, 0x06, 0xf4],
+    ),
+    (
+        "vpunpckldq zmm0, zmm1, zmm2",
+        &[0x62, 0xf1, 0x75, 0x48, 0x62, 0xc2, 0xf4],
+    ),
+    (
+        "vpunpckhdq ymm16, ymm1, ymmword ptr [rsi]",
+        &[0x62, 0xe1, 0x75, 0x28, 0x6a, 0x06, 0xf4],
+    ),
+    (
+        "vpaddd xmm16, xmm1, xmm2",
+        &[0x62, 0xe1, 0x75, 0x08, 0xfe, 0xc2, 0xf4],
+    ),
+    (
+        "vpsubd zmm0, zmm1, zmmword ptr [rsi]",
+        &[0x62, 0xf1, 0x75, 0x48, 0xfa, 0x06, 0xf4],
+    ),
+    (
+        "vpshufd zmm0, zmm1, 0x1b",
+        &[0x62, 0xf1, 0x7d, 0x48, 0x70, 0xc1, 0x1b, 0xf4],
+    ),
+    (
+        "vpshufd xmm0 {k1}, xmmword ptr [rsi], 0xb1",
+        &[0x62, 0xf1, 0x7d, 0x09, 0x70, 0x06, 0xb1, 0xf4],
+    ),
+    (
+        "vpabsd ymm16, ymm1",
+        &[0x62, 0xe2, 0x7d, 0x28, 0x1e, 0xc1, 0xf4],
+    ),
+    (
+        "vpsrld zmm0, zmm1, xmm2",
+        &[0x62, 0xf1, 0x75, 0x48, 0xd2, 0xc2, 0xf4],
+    ),
+    (
+        "vpslld xmm16, xmm1, xmmword ptr [rsi]",
+        &[0x62, 0xe1, 0x75, 0x08, 0xf2, 0x06, 0xf4],
+    ),
+    (
+        "vaddps zmm0, zmm1, zmm2",
+        &[0x62, 0xf1, 0x74, 0x48, 0x58, 0xc2, 0xf4],
+    ),
+    (
+        "vmulss xmm16, xmm1, dword ptr [rsi]",
+        &[0x62, 0xe1, 0x76, 0x08, 0x59, 0x06, 0xf4],
+    ),
+    (
+        "vsqrtps ymm16, ymmword ptr [rsi]",
+        &[0x62, 0xe1, 0x7c, 0x28, 0x51, 0x06, 0xf4],
+    ),
+    (
+        "vmaxss xmm16, xmm1, xmm2",
+        &[0x62, 0xe1, 0x76, 0x08, 0x5f, 0xc2, 0xf4],
+    ),
+    (
+        "vandps zmm0, zmm1, zmmword ptr [rsi]",
+        &[0x62, 0xf1, 0x74, 0x48, 0x54, 0x06, 0xf4],
+    ),
+    (
+        "vunpcklps ymm16, ymm1, ymm2",
+        &[0x62, 0xe1, 0x74, 0x28, 0x14, 0xc2, 0xf4],
+    ),
+    (
+        "vshufps zmm0, zmm1, zmm2, 0x4e",
+        &[0x62, 0xf1, 0x74, 0x48, 0xc6, 0xc2, 0x4e, 0xf4],
+    ),
+    (
+        "vmovsldup zmm0, zmmword ptr [rsi]",
+        &[0x62, 0xf1, 0x7e, 0x48, 0x12, 0x06, 0xf4],
+    ),
+    (
+        "vmovshdup xmm16, xmm1",
+        &[0x62, 0xe1, 0x7e, 0x08, 0x16, 0xc1, 0xf4],
+    ),
+];
+
+const W1_ONLY: &[(&str, &[u8])] = &[
+    (
+        "vpunpcklqdq zmm0, zmm1, zmm2",
+        &[0x62, 0xf1, 0xf5, 0x48, 0x6c, 0xc2, 0xf4],
+    ),
+    (
+        "vpunpckhqdq ymm16, ymm1, ymmword ptr [rsi]",
+        &[0x62, 0xe1, 0xf5, 0x28, 0x6d, 0x06, 0xf4],
+    ),
+    (
+        "vpaddq xmm16, xmm1, xmm2",
+        &[0x62, 0xe1, 0xf5, 0x08, 0xd4, 0xc2, 0xf4],
+    ),
+    (
+        "vpsubq zmm0, zmm1, zmmword ptr [rsi]",
+        &[0x62, 0xf1, 0xf5, 0x48, 0xfb, 0x06, 0xf4],
+    ),
+    (
+        "vpmuludq zmm0, zmm1, zmm2",
+        &[0x62, 0xf1, 0xf5, 0x48, 0xf4, 0xc2, 0xf4],
+    ),
+    (
+        "vpmuludq xmm0 {k1} {z}, xmm1, xmmword ptr [rsi]",
+        &[0x62, 0xf1, 0xf5, 0x89, 0xf4, 0x06, 0xf4],
+    ),
+    (
+        "vpmuldq ymm16, ymm1, ymmword ptr [rsi]",
+        &[0x62, 0xe2, 0xf5, 0x28, 0x28, 0x06, 0xf4],
+    ),
+    (
+        "vpsrlq zmm0, zmm1, xmm2",
+        &[0x62, 0xf1, 0xf5, 0x48, 0xd3, 0xc2, 0xf4],
+    ),
+    (
+        "vpsllq xmm16, xmm1, xmmword ptr [rsi]",
+        &[0x62, 0xe1, 0xf5, 0x08, 0xf3, 0x06, 0xf4],
+    ),
+    (
+        "vsubpd zmm0, zmm1, zmmword ptr [rsi]",
+        &[0x62, 0xf1, 0xf5, 0x48, 0x5c, 0x06, 0xf4],
+    ),
+    (
+        "vdivsd xmm16, xmm1, xmm2",
+        &[0x62, 0xe1, 0xf7, 0x08, 0x5e, 0xc2, 0xf4],
+    ),
+    (
+        "vsqrtsd xmm16, xmm1, qword ptr [rsi]",
+        &[0x62, 0xe1, 0xf7, 0x08, 0x51, 0x06, 0xf4],
+    ),
+    (
+        "vminpd ymm16, ymm1, ymm2",
+        &[0x62, 0xe1, 0xf5, 0x28, 0x5d, 0xc2, 0xf4],
+    ),
+    (
+        "vxorpd zmm0, zmm1, zmm2",
+        &[0x62, 0xf1, 0xf5, 0x48, 0x57, 0xc2, 0xf4],
+    ),
+    (
+        "vunpckhpd ymm16, ymm1, ymmword ptr [rsi]",
+        &[0x62, 0xe1, 0xf5, 0x28, 0x15, 0x06, 0xf4],
+    ),
+    (
+        "vshufpd zmm0, zmm1, zmmword ptr [rsi], 0x55",
+        &[0x62, 0xf1, 0xf5, 0x48, 0xc6, 0x06, 0x55, 0xf4],
+    ),
+    (
+        "vmovddup zmm0, zmm1",
+        &[0x62, 0xf1, 0xff, 0x48, 0x12, 0xc1, 0xf4],
     ),
 ];

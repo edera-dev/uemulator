@@ -1479,6 +1479,9 @@ pub(crate) fn evex_form(insn: &Insn) -> Option<EvexForm> {
                 0xef => alu(VectorOp::Xor, 0).map(|(kind, _)| (kind, logic_element)),
                 0xda => alu(VectorOp::MinUnsigned, 0),
                 0xde => alu(VectorOp::MaxUnsigned, 0),
+                // vpaddd and vpsubd are W0, vpaddq and vpsubq W1; the other W is #UD
+                0xfe | 0xfa if wide => None,
+                0xd4 | 0xfb if !wide => None,
                 0xfc..=0xfe => alu(VectorOp::Add, (opcode - 0xfc) as u32),
                 0xd4 => alu(VectorOp::Add, 3),
                 0xf8..=0xfa => alu(VectorOp::Subtract, (opcode - 0xf8) as u32),
