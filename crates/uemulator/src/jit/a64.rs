@@ -42,6 +42,10 @@ pub(crate) const LE: u32 = 13;
 /// Instruction-word field positions.
 const RN_SHIFT: u32 = 5;
 const RM_SHIFT: u32 = 16;
+/// Bits 14:12 of the LSE `ld<op>` atomics: which operation (`AtomicOp`).
+const LSE_OPCODE_SHIFT: u32 = 12;
+/// Bits 31:30 of a load/store: log2 of the access size in bytes.
+const LSE_SIZE_SHIFT: u32 = 30;
 /// Bit 31: 64-bit (X register) form.
 const SF: u32 = 1 << 31;
 const COND_SHIFT: u32 = 12;
@@ -219,6 +223,16 @@ pub(crate) struct Asm {
     /// Memory no load or store may address through `[base, #offset]`: the `Cpu::gpr` slots of
     /// the pinned registers, which are stale while generated code runs (`reserve_slots`).
     reserved_slots: Option<(u32, core::ops::Range<u32>)>,
+}
+
+/// The operation of an LSE `ld<op>al` atomic (`Asm::ld_atomic`), as its opc field. `Clear` is
+/// and-not: memory gets `old & !rs`.
+#[derive(Clone, Copy)]
+pub(crate) enum AtomicOp {
+    Add = 0,
+    Clear = 1,
+    Xor = 2,
+    Set = 3,
 }
 
 /// The general registers an encoded instruction writes, which every encoder must declare when it
@@ -1018,6 +1032,59 @@ impl Asm {
         );
     }
 
+    /// A FEAT_LSE atomic with acquire and release semantics (`ldaddal`, `ldclral`, `ldeoral`,
+    /// `ldsetal` by `operation`): `rt` gets the old `size` bytes at `[rn]` (zero-extended) and
+    /// memory gets the old value combined with `rs`. Naturally aligned addresses only.
+    /// `rt` must not be XZR: that encoding is the `st*` alias, which drops the acquire.
+    pub fn ld_atomic(&mut self, operation: AtomicOp, rs: u32, rt: u32, rn: u32, size: u8) {
+        assert_ne!(rt, XZR);
+        self.put(
+            Self::lse_size(size)
+                | 0x38e0_0000
+                | (operation as u32) << LSE_OPCODE_SHIFT
+                | rs << RM_SHIFT
+                | rn << RN_SHIFT
+                | rt,
+            Writes::Gp(rt),
+        );
+    }
+
+    /// `swpal rs, rt, [rn]`: `rt` gets the old value, memory gets `rs`, acquire and release.
+    pub fn swpal(&mut self, rs: u32, rt: u32, rn: u32, size: u8) {
+        self.put(
+            Self::lse_size(size) | 0x38e0_8000 | rs << RM_SHIFT | rn << RN_SHIFT | rt,
+            Writes::Gp(rt),
+        );
+    }
+
+    /// `casal rs, rt, [rn]`: if memory equals `rs`, it becomes `rt`; either way `rs` gets the old
+    /// value. The read is an acquire; the write, which a failed compare does not make, a release.
+    pub fn casal(&mut self, rs: u32, rt: u32, rn: u32, size: u8) {
+        self.put(
+            Self::lse_size(size) | 0x08e0_fc00 | rs << RM_SHIFT | rn << RN_SHIFT | rt,
+            Writes::Gp(rs),
+        );
+    }
+
+    /// `caspal xs, xs+1, xt, xt+1, [rn]`: if the 16 aligned bytes at `[rn]` equal `rs` (low) and
+    /// `rs + 1`, they become `rt` (low) and `rt + 1`; either way the `rs` pair gets the old value,
+    /// read as one 16-byte single-copy-atomic access. Both pairs must start at an even register.
+    pub fn caspal(&mut self, rs: u32, rt: u32, rn: u32) {
+        assert!(
+            rs.is_multiple_of(2) && rt.is_multiple_of(2),
+            "caspal takes even register pairs"
+        );
+        self.put(
+            0x4860_fc00 | rs << RM_SHIFT | rn << RN_SHIFT | rt,
+            Writes::GpPair(rs, rs + 1),
+        );
+    }
+
+    /// Bits 31:30 of the LSE atomics and exclusives: log2 of the access size.
+    fn lse_size(size: u8) -> u32 {
+        (size.trailing_zeros().min(3)) << LSE_SIZE_SHIFT
+    }
+
     /// `clrex`: drops an open exclusive monitor (a compare-exchange that found another value).
     pub fn clrex(&mut self) {
         self.put(0xd503_3f5f, Writes::Nothing);
@@ -1478,6 +1545,20 @@ mod tests {
         // prfm pldl1keep, [x5]; prfm pstl1keep, [x5]
         a.prfm(PRFM_LOAD_L1_KEEP, 5);
         a.prfm(PRFM_STORE_L1_KEEP, 5);
+        // llvm-mc -mattr=+lse: ldaddal w1, w0, [x4]; ldaddal x1, x0, [x4]; ldclral w5, w0, [x4];
+        // ldeoral x5, x0, [x4]; ldsetal w5, w0, [x4]; swpal x1, x0, [x4]; casal w0, w1, [x4];
+        // casal x0, x1, [x4]
+        a.ld_atomic(AtomicOp::Add, 1, 0, 4, 4);
+        a.ld_atomic(AtomicOp::Add, 1, 0, 4, 8);
+        a.ld_atomic(AtomicOp::Clear, 5, 0, 4, 4);
+        a.ld_atomic(AtomicOp::Xor, 5, 0, 4, 8);
+        a.ld_atomic(AtomicOp::Set, 5, 0, 4, 4);
+        a.swpal(1, 0, 4, 8);
+        a.casal(0, 1, 4, 4);
+        a.casal(0, 1, 4, 8);
+        // caspal x0, x1, x6, x7, [x4]; caspal x2, x3, x6, x7, [x4]
+        a.caspal(0, 6, 4);
+        a.caspal(2, 6, 4);
         assert_eq!(
             a.code,
             [
@@ -1506,6 +1587,16 @@ mod tests {
                 0xf8bf_c0a3,
                 0xf980_00a0,
                 0xf980_00b0,
+                0xb8e1_0080,
+                0xf8e1_0080,
+                0xb8e5_1080,
+                0xf8e5_2080,
+                0xb8e5_3080,
+                0xf8e1_8080,
+                0x88e0_fc81,
+                0xc8e0_fc81,
+                0x4860_fc86,
+                0x4862_fc86,
             ]
         );
     }

@@ -568,6 +568,10 @@ impl ThreadRun {
     pub fn read_u32(&self, addr: u64) -> u32 {
         u32::from_le_bytes(self.read(addr, 4).try_into().unwrap())
     }
+
+    pub fn read_u64(&self, addr: u64) -> u64 {
+        u64::from_le_bytes(self.read(addr, 8).try_into().unwrap())
+    }
 }
 
 /// `run_smp` with a host thread per vCPU (`vcpus::run_threaded`) on the host clock.

@@ -253,6 +253,10 @@ struct SharedJit {
     /// Generate guest loads and stores with x86 ordering (acquire/release), for vCPUs that run
     /// beside others on their own threads. Only blocks compiled after it is set have it.
     ordered_memory: AtomicBool,
+    /// Test knob: lower locked instructions with exclusive load/store loops even where the host
+    /// has LSE atomics (`arch::compile_block`), so the loops stay tested on such a host.
+    #[cfg(test)]
+    test_exclusive_loops: AtomicBool,
     /// Test knob: the number of blocks after which the buffer counts as full, so a test can make
     /// every vCPU hit a flush over and over without translating hundreds of thousands of blocks.
     /// Per cache and not global, so tests running side by side do not flush each other's.
@@ -366,6 +370,17 @@ enum Install {
 }
 
 impl SharedJit {
+    fn exclusive_loops(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.test_exclusive_loops.load(Ordering::Acquire)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // A panic while the lock was held left a consistent table (every step either completes or
         // is not visible), and the vCPU that panicked is gone: carry on.
@@ -501,6 +516,8 @@ impl Jit {
             invalidations: AtomicU64::new(0),
             ordered_memory: AtomicBool::new(false),
             #[cfg(test)]
+            test_exclusive_loops: AtomicBool::new(false),
+            #[cfg(test)]
             test_block_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
             #[cfg(test)]
             test_install_pause_micros: AtomicU64::new(0),
@@ -570,6 +587,14 @@ impl Jit {
             drop(state);
             self.sync();
         }
+    }
+
+    /// Test knob (`SharedJit::test_exclusive_loops`); set it before the first block.
+    #[cfg(test)]
+    pub fn set_exclusive_loops(&self, on: bool) {
+        self.shared
+            .test_exclusive_loops
+            .store(on, Ordering::Release);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -930,6 +955,7 @@ impl Jit {
             &insn_rips,
             end_rip,
             shared.ordered_memory.load(Ordering::Acquire),
+            shared.exclusive_loops(),
             resolve,
         );
         state.stats.inlined += compiled.inlined as u64;
@@ -1593,6 +1619,7 @@ mod tests {
             &rips,
             start + 4,
             false,
+            false,
             &|_| None,
         );
         let written =
@@ -1628,6 +1655,7 @@ mod tests {
             &block._insns,
             &[start, start + 3, start + 6],
             start + 7,
+            false,
             false,
             &|_| None,
         );
@@ -1672,6 +1700,7 @@ mod tests {
                 &rips,
                 start + 5,
                 ordered,
+                false,
                 &|_| None,
             );
             let (words, _) = compiled.code.as_chunks::<4>();
@@ -1710,6 +1739,7 @@ mod tests {
                 &[start, start + 3],
                 start + 4,
                 ordered,
+                false,
                 &|_| None,
             );
             let (words, _) = compiled.code.as_chunks::<4>();
@@ -1730,9 +1760,9 @@ mod tests {
         assert!(!ordered.contains(&(LDAPR ^ LDAR ^ expected)));
     }
 
-    /// A locked cmpxchg whose compare fails writes nothing, so its exclusive read is not ordered
+    /// A locked cmpxchg whose compare fails writes nothing, so its acquire read is not ordered
     /// after an earlier plain (vector) store; with threads the failure path redoes the compare
-    /// after a full barrier (`Gen::memory_rmw`).
+    /// after a full barrier (`Gen::memory_rmw`), in the exclusive loop and after an LSE `casal`.
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn a_failed_locked_cmpxchg_compares_again_after_a_full_barrier() {
@@ -1740,32 +1770,132 @@ mod tests {
         const CLREX: u32 = 0xd503_3f5f;
         const DMB_ISH: u32 = 0xd503_3bbf;
         const LDAR_ANY_SIZE_AND_REGISTERS: u32 = 0x08df_fc00;
+        const CASAL_ANY_SIZE_AND_REGISTERS: u32 = 0x08e0_fc00;
         const SIZE_AND_REGISTERS: u32 = 0xc000_03ff;
+        // casal also has its compare register in bits 20:16, which ldar fixes at ones.
+        const SIZE_AND_THREE_REGISTERS: u32 = 0xc01f_03ff;
         let _guard = serialize_jit_tests();
         let mut cpu = cpu_running(&LOCK_CMPXCHG_RBX_ECX_THEN_HLT);
         let mut jit = new_jit();
         translate_at_code_base(&mut jit, &mut cpu);
         let block = &jit.state().blocks[0];
         let start = CODE_BASE & PAGE_MASK;
-        let compiled = arch::compile_block(
-            block.link_addr,
-            &jit.shared.segment_addrs[0],
-            &block._insns,
-            &[start, start + 4],
-            start + 5,
-            true,
-            &|_| None,
-        );
-        let (words, _) = compiled.code.as_chunks::<4>();
-        let words: Vec<u32> = words.iter().map(|word| u32::from_le_bytes(*word)).collect();
-        let clrex = words
+        let words = |exclusive_loops: bool| {
+            let compiled = arch::compile_block(
+                block.link_addr,
+                &jit.shared.segment_addrs[0],
+                &block._insns,
+                &[start, start + 4],
+                start + 5,
+                true,
+                exclusive_loops,
+                &|_| None,
+            );
+            let (words, _) = compiled.code.as_chunks::<4>();
+            words
+                .iter()
+                .map(|word| u32::from_le_bytes(*word))
+                .collect::<Vec<u32>>()
+        };
+        let is_ldar = |word: u32| word & !SIZE_AND_REGISTERS == LDAR_ANY_SIZE_AND_REGISTERS;
+        let looped = words(true);
+        let clrex = looped
             .iter()
             .position(|&word| word == CLREX)
             .expect("the failed compare drops the monitor");
-        assert_eq!(words[clrex + 1], DMB_ISH);
+        assert_eq!(looped[clrex + 1], DMB_ISH);
+        assert!(is_ldar(looped[clrex + 2]));
+        let single = words(false);
+        let casal = single
+            .iter()
+            .position(|&word| word & !SIZE_AND_THREE_REGISTERS == CASAL_ANY_SIZE_AND_REGISTERS);
+        if !crate::jit::emit::host_has_lse() {
+            assert_eq!(casal, None);
+            return;
+        }
+        let casal = casal.expect("an LSE host compares and swaps in one instruction");
+        let barrier = casal
+            + single[casal..]
+                .iter()
+                .position(|&word| word == DMB_ISH)
+                .expect("a full barrier after a failed compare");
+        assert!(is_ldar(single[barrier + 1]));
+        assert!(!single.contains(&CLREX));
+    }
+
+    /// With threads, locked read-modify-writes are single LSE atomics where the host has them
+    /// and exclusive loops otherwise or with the test knob.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn locked_read_modify_writes_are_lse_atomics_where_the_host_has_them() {
+        // lock add [rbx], ecx; lock xadd [rbx], rcx; xchg [rbx], rdx; lock bts dword [rbx], 3;
+        // lock and [rbx], esi; lock cmpxchg16b [rsi]; hlt
+        const LOCKED_THEN_HLT: [u8; 25] = [
+            0xf0, 0x01, 0x0b, 0xf0, 0x48, 0x0f, 0xc1, 0x0b, 0x48, 0x87, 0x13, 0xf0, 0x0f, 0xba,
+            0x2b, 0x03, 0xf0, 0x21, 0x33, 0xf0, 0x48, 0x0f, 0xc7, 0x0e, 0xf4,
+        ];
+        const CASPAL_MASK: u32 = 0xffe0_fc00;
+        const CASPAL: u32 = 0x4860_fc00;
+        const LDAXP_MASK: u32 = 0xffff_8000;
+        const LDAXP: u32 = 0xc87f_8000;
+        const LSE_ATOMIC_MASK: u32 = 0x3f20_0c00;
+        const LSE_ATOMIC: u32 = 0x3820_0000;
+        const LDAXR_MASK: u32 = 0x3fff_fc00;
+        const LDAXR: u32 = 0x085f_fc00;
+        const DMB_ISH: u32 = 0xd503_3bbf;
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&LOCKED_THEN_HLT);
+        let mut jit = new_jit();
+        translate_at_code_base(&mut jit, &mut cpu);
+        let block = &jit.state().blocks[0];
+        let start = CODE_BASE & PAGE_MASK;
+        let count = |exclusive_loops: bool, mask: u32, pattern: u32| {
+            let compiled = arch::compile_block(
+                block.link_addr,
+                &jit.shared.segment_addrs[0],
+                &block._insns,
+                &[
+                    start,
+                    start + 3,
+                    start + 8,
+                    start + 11,
+                    start + 16,
+                    start + 19,
+                    start + 24,
+                ],
+                start + 25,
+                true,
+                exclusive_loops,
+                &|_| None,
+            );
+            let (words, _) = compiled.code.as_chunks::<4>();
+            words
+                .iter()
+                .filter(|word| u32::from_le_bytes(**word) & mask == pattern)
+                .count()
+        };
+        assert_eq!(count(true, LSE_ATOMIC_MASK, LSE_ATOMIC), 0);
+        assert_eq!(count(true, LDAXR_MASK, LDAXR), 5);
+        assert_eq!(count(true, CASPAL_MASK, CASPAL), 0);
+        assert_eq!(count(true, LDAXP_MASK, LDAXP), 1);
+        // A full barrier after each exclusive loop.
+        assert_eq!(count(true, u32::MAX, DMB_ISH), 6);
+        // cmpxchg16b is two `caspal`s: the exchange and the write-back of a failed compare. Every
+        // atomic is followed by a full barrier.
+        let expected = if crate::jit::emit::host_has_lse() {
+            (5, 0, 2, 0, 6)
+        } else {
+            (0, 5, 0, 1, 6)
+        };
         assert_eq!(
-            words[clrex + 2] & !SIZE_AND_REGISTERS,
-            LDAR_ANY_SIZE_AND_REGISTERS
+            (
+                count(false, LSE_ATOMIC_MASK, LSE_ATOMIC),
+                count(false, LDAXR_MASK, LDAXR),
+                count(false, CASPAL_MASK, CASPAL),
+                count(false, LDAXP_MASK, LDAXP),
+                count(false, u32::MAX, DMB_ISH),
+            ),
+            expected
         );
     }
 
@@ -1790,6 +1920,7 @@ mod tests {
                 &[start, start + 3],
                 start + 4,
                 ordered,
+                false,
                 &|_| None,
             );
             let (words, _) = compiled.code.as_chunks::<4>();

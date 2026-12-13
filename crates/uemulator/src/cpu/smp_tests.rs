@@ -1059,6 +1059,68 @@ fn a_full_code_cache_is_flushed_under_vcpus_that_keep_running() {
     });
 }
 
+/// A 16-byte counter whose two halves every vCPU increments together with `lock cmpxchg16b`.
+const WIDE_COUNTER: u64 = STALE_DATA + 0x40;
+const WIDE_INCREMENTS_PER_CPU: u64 = 20000;
+// Every worker:
+//   mov r8d, 20000
+//   top: mov rax, [COUNTER]; mov rdx, [COUNTER + 8]
+//   retry: lea rbx, [rax + 1]; lea rcx, [rdx + 1]; lock cmpxchg16b [COUNTER]; jnz retry
+//   dec r8d; jnz top
+//   lock inc dword [EXITED]; cli; hlt
+const WIDE_WORKER: [u8; 57] = [
+    0x41, 0xb8, 0x20, 0x4e, 0x00, 0x00, 0x48, 0x8b, 0x04, 0x25, 0x40, 0x00, 0x40, 0x00, 0x48, 0x8b,
+    0x14, 0x25, 0x48, 0x00, 0x40, 0x00, 0x48, 0x8d, 0x58, 0x01, 0x48, 0x8d, 0x4a, 0x01, 0xf0, 0x48,
+    0x0f, 0xc7, 0x0c, 0x25, 0x40, 0x00, 0x40, 0x00, 0x75, 0xec, 0x41, 0xff, 0xc8, 0x75, 0xd7, 0xf0,
+    0xff, 0x04, 0x25, 0x18, 0x00, 0x40, 0x00, 0xfa, 0xf4,
+];
+// and the bootstrap processor runs the same loop, then waits for them:
+//   wait: pause; cmp dword [EXITED], 2; jne wait; cli; hlt
+const WIDE_BSP: [u8; 61] = [
+    0x41, 0xb8, 0x20, 0x4e, 0x00, 0x00, 0x48, 0x8b, 0x04, 0x25, 0x40, 0x00, 0x40, 0x00, 0x48, 0x8b,
+    0x14, 0x25, 0x48, 0x00, 0x40, 0x00, 0x48, 0x8d, 0x58, 0x01, 0x48, 0x8d, 0x4a, 0x01, 0xf0, 0x48,
+    0x0f, 0xc7, 0x0c, 0x25, 0x40, 0x00, 0x40, 0x00, 0x75, 0xec, 0x41, 0xff, 0xc8, 0x75, 0xd7, 0xf3,
+    0x90, 0x83, 0x3c, 0x25, 0x18, 0x00, 0x40, 0x00, 0x02, 0x75, 0xf4, 0xfa, 0xf4,
+];
+
+/// cmpxchg16b from three threads at once loses no increment and never tears the pair: a
+/// compare-and-swap that is not atomic across all 16 bytes (or a failed compare that reads two
+/// halves of different writes) shows up as a lost count or as halves that differ. On aarch64 it
+/// covers both lowerings: `caspal` where the host has LSE and the `ldaxp`/`stlxp` loop.
+#[test]
+fn a_sixteen_byte_counter_shared_through_cmpxchg16b_loses_no_update() {
+    both_engines(|jit| {
+        for exclusive_loops in [false, true] {
+            let run = run_threads_with(
+                &WIDE_BSP,
+                1 + STALE_WORKERS,
+                jit,
+                |cpu| {
+                    place(cpu, STALE_WORKER_CODE, &WIDE_WORKER);
+                    if let Some(jit) = &cpu.jit {
+                        jit.set_exclusive_loops(exclusive_loops);
+                    }
+                },
+                |cpus| {
+                    let (bsp, others) = cpus.split_first_mut().unwrap();
+                    for (index, worker) in others.iter_mut().enumerate() {
+                        let stack =
+                            STALE_WORKER_STACKS + (index as u64 + 1) * STALE_WORKER_STACK_BYTES;
+                        start_in_long_mode(worker, bsp, STALE_WORKER_CODE, stack);
+                    }
+                },
+            );
+            assert_thread_shutdown(&run);
+            let expected = (1 + STALE_WORKERS as u64) * WIDE_INCREMENTS_PER_CPU;
+            assert_eq!(
+                (run.read_u64(WIDE_COUNTER), run.read_u64(WIDE_COUNTER + 8)),
+                (expected, expected),
+                "jit {jit}, exclusive loops {exclusive_loops}"
+            );
+        }
+    });
+}
+
 /// Two virtual addresses of the same physical pages. They differ in the page number's low bits as
 /// well as high ones, so they do not evict each other from the soft TLB.
 const ALIAS_ONE: u64 = 0x0000_2000_0000_0000;

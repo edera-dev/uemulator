@@ -1151,6 +1151,11 @@ impl Jit {
         self.shared.compile_threshold.store(runs, Ordering::Relaxed);
     }
 
+    /// The native knob that keeps aarch64 on exclusive loops instead of LSE atomics; the
+    /// WebAssembly backend has neither, so the threaded tests that set it change nothing here.
+    #[cfg(test)]
+    pub fn set_exclusive_loops(&self, _on: bool) {}
+
     #[cfg(test)]
     pub fn set_block_limit(&self, limit: usize) {
         self.shared.test_block_limit.store(limit, Ordering::Relaxed);

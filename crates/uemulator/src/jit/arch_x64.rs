@@ -210,6 +210,8 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
 /// Generates host code for one block placed at `addr`, which must be its final address
 /// (`jmp_abs` encodes displacements relative to it). Returns the code and the number of
 /// instructions lowered inline. `insns` must outlive the code, which points into it.
+/// `exclusive_loops` is the aarch64 generator's; locked instructions here are the host's own.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_block(
     addr: u64,
     addrs: &Addrs,
@@ -217,6 +219,7 @@ pub(crate) fn compile_block(
     rips: &[u64],
     end_rip: u64,
     ordered: bool,
+    _exclusive_loops: bool,
     resolve: ResolveTarget,
 ) -> CompiledBlock {
     let mut generator = Gen::new(addr, addrs, insns);

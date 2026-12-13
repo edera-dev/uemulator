@@ -565,6 +565,22 @@ pub(crate) fn host_has_lse2() -> bool {
     }
 }
 
+/// Whether this host has the FEAT_LSE atomics (`ldaddal`, `swpal`, `casal`, ...), as every Apple
+/// chip and every Armv8.1 core does. Same detection as `host_has_rcpc`.
+pub(crate) fn host_has_lse() -> bool {
+    if cfg!(target_feature = "lse") {
+        return true;
+    }
+    #[cfg(all(target_arch = "aarch64", not(freestanding)))]
+    {
+        std::arch::is_aarch64_feature_detected!("lse")
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(freestanding))))]
+    {
+        false
+    }
+}
+
 /// Maps an x86 condition code (low nibble of the Jcc opcode: O, NO, B, AE, E, NE, BE, A, S, NS,
 /// P, NP, L, GE, LE, G) to a test of the host NZCV flags, valid when they were set by the
 /// aarch64 instruction that corresponds to `kind`. `None` means the host flags cannot express it
@@ -800,6 +816,9 @@ pub(crate) struct Gen<'a> {
     pub rcpc: bool,
     /// Misaligned ordered accesses within a 16-byte granule stay inline (`host_has_lse2`).
     pub lse2: bool,
+    /// Ordered read-modify-writes are single LSE atomics instead of exclusive load/store loops
+    /// (`host_has_lse`, `Gen::memory_rmw`).
+    pub lse: bool,
 }
 
 impl<'a> Gen<'a> {
@@ -839,6 +858,7 @@ impl<'a> Gen<'a> {
             ordered_memory: false,
             rcpc: false,
             lse2: false,
+            lse: false,
         }
     }
 
@@ -2578,10 +2598,122 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// The atomic access of `memory_rmw` as one FEAT_LSE instruction (`Gen::lse`): x0 gets the old
+    /// value, and the new value and the host flags are worked out from it afterwards exactly as
+    /// the exclusive loop does, so everything after the access is shared. Sub, and, inc and dec
+    /// have no atomic of their own: they add the negated operand, clear its complement, add one
+    /// or add minus one. Registers on entry are `memory_rmw`'s: x1 the operand, `SCRATCH_B` the
+    /// host address, `ADDRESS` rax for cmpxchg. Unlike the loop this never retries on contention,
+    /// which is what makes it faster with several vCPUs on one cache line.
+    fn lse_rmw(&mut self, insn: &Insn, op: RmwOp) -> Option<FlagKind> {
+        let size = insn.opsize;
+        let is64 = size == 8;
+        let (old, operand, host, accumulator) = (0, 1, SCRATCH_B, ADDRESS);
+        let combined = SCRATCH_C;
+        match op {
+            RmwOp::Alu(alu_op, _) => {
+                let (atomic, value) = match alu_op {
+                    ALU_ADD => (AtomicOp::Add, operand),
+                    ALU_SUB => {
+                        self.asm.sub(combined, XZR, operand, is64);
+                        (AtomicOp::Add, combined)
+                    }
+                    ALU_AND => {
+                        self.asm.mov_imm(combined, u64::MAX);
+                        self.asm.eor(combined, combined, operand, is64);
+                        (AtomicOp::Clear, combined)
+                    }
+                    ALU_OR => (AtomicOp::Set, operand),
+                    _ => (AtomicOp::Xor, operand),
+                };
+                self.asm.ld_atomic(atomic, value, old, host, size);
+                Some(match alu_op {
+                    ALU_ADD => {
+                        self.asm.adds(VALUE, old, operand, is64);
+                        FlagKind::Add
+                    }
+                    ALU_SUB => {
+                        self.asm.subs(VALUE, old, operand, is64);
+                        FlagKind::Sub
+                    }
+                    ALU_AND => {
+                        self.asm.ands(VALUE, old, operand, is64);
+                        FlagKind::Logic
+                    }
+                    _ => {
+                        if alu_op == ALU_OR {
+                            self.asm.orr(VALUE, old, operand, is64);
+                        } else {
+                            self.asm.eor(VALUE, old, operand, is64);
+                        }
+                        self.asm.ands(XZR, VALUE, VALUE, is64);
+                        FlagKind::Logic
+                    }
+                })
+            }
+            RmwOp::Inc | RmwOp::Dec => {
+                let increment = if matches!(op, RmwOp::Inc) {
+                    1
+                } else {
+                    u64::MAX
+                };
+                self.asm.mov_imm(combined, increment);
+                self.asm.ld_atomic(AtomicOp::Add, combined, old, host, size);
+                if matches!(op, RmwOp::Inc) {
+                    self.asm.adds_imm(VALUE, old, 1, is64);
+                    Some(FlagKind::Inc)
+                } else {
+                    self.asm.subs_imm(VALUE, old, 1, is64);
+                    Some(FlagKind::Dec)
+                }
+            }
+            RmwOp::Xadd => {
+                self.asm.ld_atomic(AtomicOp::Add, operand, old, host, size);
+                self.asm.adds(VALUE, old, operand, is64);
+                Some(FlagKind::Add)
+            }
+            RmwOp::Xchg => {
+                self.asm.swpal(operand, old, host, size);
+                None
+            }
+            RmwOp::BitTest(operation, bit) => {
+                self.asm.mov_imm(combined, 1 << bit);
+                let atomic = match operation {
+                    1 => AtomicOp::Set,
+                    2 => AtomicOp::Clear,
+                    _ => AtomicOp::Xor,
+                };
+                self.asm.ld_atomic(atomic, combined, old, host, size);
+                None
+            }
+            RmwOp::Cmpxchg => {
+                let (retry, done) = (self.asm.label(), self.asm.label());
+                self.asm.bind(retry);
+                self.asm.mov(old, accumulator);
+                self.asm.casal(old, operand, host, size);
+                self.asm.subs(combined, accumulator, old, is64);
+                if insn.lock {
+                    // As in the exclusive loop: a failed compare writes nothing, so its acquire
+                    // read is not ordered after an earlier plain (vector) store, which x86's
+                    // locked compare is. Compare again after a full barrier; a value that matches
+                    // now starts the exchange over.
+                    self.asm.b_cond(EQ, done);
+                    self.asm.dmb_ish();
+                    self.asm.ldar(old, host, size);
+                    self.asm.subs(combined, accumulator, old, is64);
+                    self.asm.b_cond(EQ, retry);
+                }
+                self.asm.bind(done);
+                Some(FlagKind::Sub)
+            }
+        }
+    }
+
     /// A read-modify-write of the 4- or 8-byte memory operand of `insn`, atomic when it has to
-    /// be. With threads (`ordered_memory`) the old value is loaded exclusively and the new one
-    /// stored only if nothing wrote the location in between, else it starts over; a `dmb ish`
-    /// follows (`full_barrier_after_locked_access`). With one vCPU running at a time a plain
+    /// be. With threads (`ordered_memory`) it is one LSE atomic where the host has them (`lse`),
+    /// else the old value is loaded exclusively and the new one stored only if nothing wrote the
+    /// location in between, else it starts over, and a `dmb ish` follows
+    /// (`full_barrier_after_locked_access`). With one vCPU running at a time a plain
     /// load and store are atomic already. A misaligned operand (a split lock, which raises #DB
     /// under DEBUGCTL.BLD, as Linux sets it, and cannot be exclusive on the host) and a TLB
     /// miss go to the interpreter, which does the locked access its own way.
@@ -2623,108 +2755,120 @@ impl<'a> Gen<'a> {
         if matches!(op, RmwOp::Cmpxchg) {
             self.load_gpr(accumulator, RAX);
         }
-        let (retry, mismatch, done) = (self.asm.label(), self.asm.label(), self.asm.label());
-        self.asm.bind(retry);
-        if self.ordered_memory {
-            self.asm.ldaxr(old, host, size);
-        } else if is64 {
-            self.asm.ldr(old, host, 0);
+        let kind = if self.ordered_memory && self.lse {
+            self.lse_rmw(insn, op)
         } else {
-            self.asm.ldr_w(old, host, 0);
-        }
-        // The new value into `VALUE`, the host flags as the instruction's (none for xchg).
-        let kind = match op {
-            RmwOp::Alu(alu_op, _) => match alu_op {
-                ALU_ADD => {
+            let (retry, mismatch, done) = (self.asm.label(), self.asm.label(), self.asm.label());
+            self.asm.bind(retry);
+            if self.ordered_memory {
+                self.asm.ldaxr(old, host, size);
+            } else {
+                match size {
+                    1 => self.asm.ldrb(old, host, 0),
+                    2 => self.asm.ldrh(old, host, 0),
+                    4 => self.asm.ldr_w(old, host, 0),
+                    _ => self.asm.ldr(old, host, 0),
+                }
+            }
+            // The new value into `VALUE`, the host flags as the instruction's (none for xchg).
+            let kind = match op {
+                RmwOp::Alu(alu_op, _) => match alu_op {
+                    ALU_ADD => {
+                        self.asm.adds(VALUE, old, operand, is64);
+                        Some(FlagKind::Add)
+                    }
+                    ALU_SUB => {
+                        self.asm.subs(VALUE, old, operand, is64);
+                        Some(FlagKind::Sub)
+                    }
+                    ALU_AND => {
+                        self.asm.ands(VALUE, old, operand, is64);
+                        Some(FlagKind::Logic)
+                    }
+                    _ => {
+                        if alu_op == ALU_OR {
+                            self.asm.orr(VALUE, old, operand, is64);
+                        } else {
+                            self.asm.eor(VALUE, old, operand, is64);
+                        }
+                        self.asm.ands(XZR, VALUE, VALUE, is64);
+                        Some(FlagKind::Logic)
+                    }
+                },
+                RmwOp::Inc => {
+                    self.asm.adds_imm(VALUE, old, 1, is64);
+                    Some(FlagKind::Inc)
+                }
+                RmwOp::Dec => {
+                    self.asm.subs_imm(VALUE, old, 1, is64);
+                    Some(FlagKind::Dec)
+                }
+                RmwOp::Xadd => {
                     self.asm.adds(VALUE, old, operand, is64);
                     Some(FlagKind::Add)
                 }
-                ALU_SUB => {
-                    self.asm.subs(VALUE, old, operand, is64);
+                RmwOp::Xchg => {
+                    self.asm.mov(VALUE, operand);
+                    None
+                }
+                RmwOp::BitTest(operation, bit) => {
+                    self.asm.mov_imm(SCRATCH_C, 1 << bit);
+                    match operation {
+                        1 => self.asm.orr(VALUE, old, SCRATCH_C, true),
+                        2 => {
+                            self.asm.orr(VALUE, old, SCRATCH_C, true);
+                            self.asm.eor(VALUE, VALUE, SCRATCH_C, true);
+                        }
+                        _ => self.asm.eor(VALUE, old, SCRATCH_C, true),
+                    }
+                    None
+                }
+                RmwOp::Cmpxchg => {
+                    self.asm.subs(SCRATCH_C, accumulator, old, is64);
+                    self.asm.b_cond(NE, mismatch);
+                    self.asm.mov(VALUE, operand);
                     Some(FlagKind::Sub)
                 }
-                ALU_AND => {
-                    self.asm.ands(VALUE, old, operand, is64);
-                    Some(FlagKind::Logic)
-                }
-                _ => {
-                    if alu_op == ALU_OR {
-                        self.asm.orr(VALUE, old, operand, is64);
-                    } else {
-                        self.asm.eor(VALUE, old, operand, is64);
-                    }
-                    self.asm.ands(XZR, VALUE, VALUE, is64);
-                    Some(FlagKind::Logic)
-                }
-            },
-            RmwOp::Inc => {
-                self.asm.adds_imm(VALUE, old, 1, is64);
-                Some(FlagKind::Inc)
-            }
-            RmwOp::Dec => {
-                self.asm.subs_imm(VALUE, old, 1, is64);
-                Some(FlagKind::Dec)
-            }
-            RmwOp::Xadd => {
-                self.asm.adds(VALUE, old, operand, is64);
-                Some(FlagKind::Add)
-            }
-            RmwOp::Xchg => {
-                self.asm.mov(VALUE, operand);
-                None
-            }
-            RmwOp::BitTest(operation, bit) => {
-                self.asm.mov_imm(SCRATCH_C, 1 << bit);
-                match operation {
-                    1 => self.asm.orr(VALUE, old, SCRATCH_C, true),
-                    2 => {
-                        self.asm.orr(VALUE, old, SCRATCH_C, true);
-                        self.asm.eor(VALUE, VALUE, SCRATCH_C, true);
-                    }
-                    _ => self.asm.eor(VALUE, old, SCRATCH_C, true),
-                }
-                None
-            }
-            RmwOp::Cmpxchg => {
-                self.asm.subs(SCRATCH_C, accumulator, old, is64);
-                self.asm.b_cond(NE, mismatch);
-                self.asm.mov(VALUE, operand);
-                Some(FlagKind::Sub)
-            }
-        };
-        if self.ordered_memory {
-            self.asm.stlxr(status, VALUE, host, size);
-            self.asm.cbnz(status, retry, false);
-        } else if is64 {
-            self.asm.str(VALUE, host, 0);
-        } else {
-            self.asm.str_w(VALUE, host, 0);
-        }
-        if matches!(op, RmwOp::Cmpxchg) {
-            self.asm.b(done);
-            // A failed compare stores nothing: the old value written back (what x86 does) would
-            // change nothing a reader could see. (cmpxchg16b differs: its 16-byte read is atomic
-            // only with a completed `stlxp`.)
-            self.asm.bind(mismatch);
+            };
             if self.ordered_memory {
-                self.asm.clrex();
-                if insn.lock {
-                    // x86 orders a locked compare after every earlier store, even one that
-                    // fails. `ldaxr` only waits for earlier `stlr`s, and a vector or pair store
-                    // is `dmb ish` plus a plain store, so the failed read may have been
-                    // satisfied before such a store was visible (store buffering with the
-                    // compare as the read: the QEMU fork's F-298 and CH-109). So the compare
-                    // is redone after a full barrier; that result is the instruction's, and a
-                    // value that matches now starts the exchange over. A compare that succeeds
-                    // the first time is ordered by `stlxr` and pays nothing.
-                    self.asm.dmb_ish();
-                    self.asm.ldar(old, host, size);
-                    self.asm.subs(SCRATCH_C, accumulator, old, is64);
-                    self.asm.b_cond(EQ, retry);
+                self.asm.stlxr(status, VALUE, host, size);
+                self.asm.cbnz(status, retry, false);
+            } else {
+                match size {
+                    1 => self.asm.strb(VALUE, host, 0),
+                    2 => self.asm.strh(VALUE, host, 0),
+                    4 => self.asm.str_w(VALUE, host, 0),
+                    _ => self.asm.str(VALUE, host, 0),
                 }
             }
-            self.asm.bind(done);
-        }
+            if matches!(op, RmwOp::Cmpxchg) {
+                self.asm.b(done);
+                // A failed compare stores nothing: the old value written back (what x86 does)
+                // would change nothing a reader could see. (cmpxchg16b differs: its 16-byte
+                // read is atomic only with a completed `stlxp`.)
+                self.asm.bind(mismatch);
+                if self.ordered_memory {
+                    self.asm.clrex();
+                    if insn.lock {
+                        // x86 orders a locked compare after every earlier store, even one that
+                        // fails. `ldaxr` only waits for earlier `stlr`s, and a vector or pair
+                        // store is `dmb ish` plus a plain store, so the failed read may have
+                        // been satisfied before such a store was visible (store buffering with
+                        // the compare as the read: the QEMU fork's F-298 and CH-109). So the
+                        // compare is redone after a full barrier; that result is the
+                        // instruction's, and a value that matches now starts the exchange over.
+                        // A compare that succeeds the first time is ordered by `stlxr` and pays
+                        // nothing.
+                        self.asm.dmb_ish();
+                        self.asm.ldar(old, host, size);
+                        self.asm.subs(SCRATCH_C, accumulator, old, is64);
+                        self.asm.b_cond(EQ, retry);
+                    }
+                }
+                self.asm.bind(done);
+            }
+            kind
+        };
         if insn.lock || matches!(op, RmwOp::Xchg) {
             self.full_barrier_after_locked_access();
         }
@@ -2927,6 +3071,58 @@ impl<'a> Gen<'a> {
         self.live = None;
     }
 
+    /// The atomic part of `cmpxchg16b` with threads on an LSE host: `caspal` compares rdx:rax and
+    /// writes rcx:rbx. When the compare fails the value found is written back with a second
+    /// `caspal`, as the exclusive loop writes it back with `stlxp`: hardware writes it too, and a
+    /// succeeding write-back makes the failed read part of an atomic read-modify-write whose
+    /// release write follows every earlier store, which is the order x86's locked compare has
+    /// (a bare failed `caspal` is only an acquire read). A write-back that finds yet another value
+    /// starts over, since that value may now equal rdx:rax. `host` is the operand's host address;
+    /// x0..x3, x5..x7 are free. Leaves ZF in `Cpu::eflags` (the flags were materialized) and the
+    /// lazy op as `Eflags`.
+    fn cmpxchg16b_lse(&mut self, host: u32) {
+        let (rax, rcx, rdx, rbx) = (
+            pinned_host(RAX).unwrap(),
+            pinned_host(RCX_INDEX).unwrap(),
+            pinned_host(RDX).unwrap(),
+            pinned_host(RBX).unwrap(),
+        );
+        // `caspal` takes even register pairs: the compare/old pairs x0:x1 and x2:x3, the new
+        // pair x6:x7.
+        let (found, again, new, difference, zero) = (0, ADDRESS, VALUE, SCRATCH_C, SCRATCH_C);
+        let (retry, mismatch, done) = (self.asm.label(), self.asm.label(), self.asm.label());
+        self.asm.bind(retry);
+        self.asm.mov(found, rax);
+        self.asm.mov(found + 1, rdx);
+        self.asm.mov(new, rbx);
+        self.asm.mov(new + 1, rcx);
+        self.asm.caspal(found, new, host);
+        self.asm.eor(difference, found, rax, true);
+        self.asm.eor(new, found + 1, rdx, true);
+        self.asm.orr(difference, difference, new, true);
+        self.asm.cbnz(difference, mismatch, true);
+        self.asm.mov_imm(zero, 1);
+        self.asm.b(done);
+        self.asm.bind(mismatch);
+        self.asm.mov(again, found);
+        self.asm.mov(again + 1, found + 1);
+        self.asm.mov(new, found);
+        self.asm.mov(new + 1, found + 1);
+        self.asm.caspal(again, new, host);
+        self.asm.eor(difference, again, found, true);
+        self.asm.eor(new, again + 1, found + 1, true);
+        self.asm.orr(difference, difference, new, true);
+        self.asm.cbnz(difference, retry, true);
+        self.store_gpr(RAX, found);
+        self.store_gpr(RDX, found + 1);
+        self.asm.mov_imm(zero, 0);
+        self.asm.bind(done);
+        self.full_barrier_after_locked_access();
+        self.asm.ldr(SCRATCH_A, CPU, EFLAGS_OFFSET);
+        self.asm.bfi(SCRATCH_A, zero, ZF.trailing_zeros(), 1, true);
+        self.asm.str(SCRATCH_A, CPU, EFLAGS_OFFSET);
+    }
+
     /// cmpxchg16b: rdx:rax against the 16 aligned bytes; equal, they become rcx:rbx and ZF is
     /// set, else rdx:rax takes them and ZF is clear (the only flag that changes, so the flags
     /// are materialized first). Exclusive pair accesses with threads, as `memory_rmw`; a
@@ -2949,6 +3145,12 @@ impl<'a> Gen<'a> {
         self.tlb_probe(OPERAND_BYTES, TLB_TAG_WRITE_OFFSET, slow);
         self.asm.ldr(host, SCRATCH_A, TLB_ADDEND_OFFSET);
         self.asm.add(host, ADDRESS, host, true);
+        if self.ordered_memory && self.lse {
+            self.cmpxchg16b_lse(host);
+            self.asm.bind(resume);
+            self.live = None;
+            return true;
+        }
         let (retry, mismatch, done) = (self.asm.label(), self.asm.label(), self.asm.label());
         self.asm.bind(retry);
         if self.ordered_memory {
