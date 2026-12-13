@@ -74,7 +74,7 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
     // 16-byte aligned operands inside the memory `fill` writes.
     let memory = Rm::Memory(16 * rng.below(15) as u8);
     let either = if rng.below(4) == 0 { memory } else { register };
-    match rng.below(38) {
+    match rng.below(43) {
         // the lane engine
         0 => legacy(Some(0x66), &[0xfe], reg, either, None), // paddd
         1 => legacy(Some(0x66), &[0xef], reg, either, None), // pxor
@@ -140,6 +140,23 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
         34 => legacy(Some(0xf3), &[0x5a], reg, register, None), // cvtss2sd
         35 => legacy(Some(0x66), &[0x2e], reg, register, None), // ucomisd
         36 => legacy(Some(0xf2), &[0x2c], low, register, None), // cvttsd2si
+        37 => legacy(Some(0x66), &[0x7e], low, Rm::Register(reg), None), // movd r32, xmm
+        38 => legacy(Some(0x66), &[0xd6], reg, register, None), // movq xmm, xmm
+        39 => legacy(
+            Some(0x66),
+            &[0x13],
+            reg,
+            Rm::Memory(16 * rng.below(15) as u8),
+            None,
+        ), // movlpd store
+        40 => legacy(
+            Some(0x66),
+            &[0x16],
+            reg,
+            Rm::Memory(16 * rng.below(15) as u8),
+            None,
+        ), // movhpd load
+        41 => legacy(Some(0xf3), &[0x7e], reg, either, None), // movq xmm, xmm/m64
         // general-register instructions the interpreter runs, whose call clobbers the cache
         29 if rng.below(2) == 0 => vec![0x0f, 0xa2], // cpuid
         29 => vec![0xd9, 0xe8],                      // fld1

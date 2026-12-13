@@ -1548,6 +1548,14 @@ impl<'a> Gen<'a> {
         self.vector_cache.forget(offset);
     }
 
+    /// For an instruction that writes the guest lane at `offset` in `Cpu` with general
+    /// registers: drops that lane's slot and keeps the rest of the cache, which an instruction
+    /// that does not say what it writes would empty (`after_instruction`).
+    fn lane_written_in_memory(&mut self, offset: u32) {
+        self.uses_vector_cache = true;
+        self.forget_lane(offset);
+    }
+
     /// Keeps the vector cache right after instruction `index`, whose code began when the
     /// assembler had made `calls_before` calls, and gives the slow paths it added the slots to
     /// reload.
@@ -3307,6 +3315,7 @@ impl<'a> Gen<'a> {
             }
             self.asm.str(VALUE, CPU, xmm);
             self.asm.str(XZR, CPU, xmm + XMM_HALF);
+            self.lane_written_in_memory(xmm);
         } else {
             self.asm.ldr(VALUE, CPU, xmm);
             if size == 4 {
@@ -3323,6 +3332,8 @@ impl<'a> Gen<'a> {
             } else {
                 self.store_gpr(insn.rm, VALUE);
             }
+            // Reads the xmm register from memory, which the cache keeps current.
+            self.uses_vector_cache = true;
         }
         self.asm.bind(resume);
         self.live = None;
@@ -6032,7 +6043,10 @@ impl<'a> Gen<'a> {
             self.asm.ldr(VALUE, CPU, xmm(insn.reg));
             self.asm.str(VALUE, CPU, xmm(insn.rm));
             self.asm.str(XZR, CPU, xmm(insn.rm) + XMM_HALF);
+            self.lane_written_in_memory(xmm(insn.rm));
         }
+        // The memory form only reads xmm `reg`, from memory, which the cache keeps current.
+        self.uses_vector_cache = true;
         self.asm.bind(resume);
         self.live = None;
         memory
@@ -6091,7 +6105,10 @@ impl<'a> Gen<'a> {
                 store(self, VALUE, SCRATCH_B, 0);
             } else {
                 store(self, VALUE, CPU, xmm(insn.rm));
+                self.lane_written_in_memory(xmm(insn.rm));
             }
+            // Otherwise it only reads xmm `reg`, from memory, which the cache keeps current.
+            self.uses_vector_cache = true;
         } else {
             if memory {
                 load(self, VALUE, SCRATCH_B, 0);
@@ -6109,6 +6126,7 @@ impl<'a> Gen<'a> {
                 }
                 self.asm.str(XZR, CPU, xmm(insn.reg) + XMM_HALF);
             }
+            self.lane_written_in_memory(xmm(insn.reg));
         }
         self.asm.bind(resume);
         self.live = None;
