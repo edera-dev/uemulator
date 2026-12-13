@@ -3669,6 +3669,41 @@ impl<'a> Gen<'a> {
         self.live = None;
     }
 
+    /// popcnt of a 32- or 64-bit operand. aarch64 has no general-register popcount before
+    /// FEAT_CSSC, so the count goes through v0: per-byte `cnt`, then `addv` sums the bytes. Every
+    /// arithmetic flag is cleared but ZF, which reports a zero source. No lazy record has that
+    /// (a zero result always has PF set), so the flags go straight into `Cpu::eflags`, as for
+    /// kortest; nothing needs materializing first, since all of them are replaced.
+    fn popcnt(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
+        let (count, zero, flags) = (ADDRESS, SCRATCH_A, SCRATCH_B);
+        self.bmi_source(insn, next_rip, insn_index, rip);
+        match insn.opsize {
+            2 => self.asm.uxth(0, 0),
+            4 => self.asm.uxtw(0, 0),
+            _ => {}
+        }
+        self.asm.fmov_d_x(0, 0);
+        self.asm.cnt_8b(0, 0);
+        self.asm.addv_8b(0, 0);
+        self.asm.umov_byte(count, 0, 0);
+        self.write_reg(insn.reg, false, insn.opsize, count);
+        self.only_zero_flag(count, zero, flags);
+    }
+
+    /// The flags of popcnt: ZF from `result` (64 bits), every other arithmetic flag
+    /// clear. No lazy record makes a zero result with PF clear, so they go straight into
+    /// `Cpu::eflags` and the lazy op becomes `Eflags`. `zero` and `flags` are scratch.
+    fn only_zero_flag(&mut self, result: u32, zero: u32, flags: u32) {
+        self.asm.cmp_imm(result, 0, true);
+        self.asm.cset(zero, EQ);
+        self.asm.ldr(flags, CPU, EFLAGS_OFFSET);
+        self.and_constant(flags, flags, !ARITH);
+        self.asm.add_lsl(flags, flags, zero, ZF.trailing_zeros());
+        self.asm.str(flags, CPU, EFLAGS_OFFSET);
+        self.asm.strb(XZR, CPU, LAZY_OP_OFFSET);
+        self.live = None;
+    }
+
     /// `rol`/`ror` of a 32- or 64-bit operand by an immediate or CL. The rotation is inline; CF
     /// and OF are packed (CF in bit 0, OF in bit 1) for `helper_set_rotate_flags`, which merges
     /// them into the guest flags because rotates keep SF/ZF/PF/AF, so the host flags stop
@@ -4523,6 +4558,10 @@ impl<'a> Gen<'a> {
                     _ => BitScan::Lzcnt,
                 };
                 self.bit_scan(&insn, scan, next_rip, insn_index, rip);
+            }
+            // popcnt r, r/m at 32 and 64 bits (F3; the opcode does not exist without it)
+            0x1b8 if (wide_operand || word_operand) && insn.rep == PREFIX_F3 => {
+                self.popcnt(&insn, next_rip, insn_index, rip);
             }
             // push r64. rsp is written back only after the store, so a faulting push leaves it
             // unchanged; the value is read from the register file, so `push rsp` pushes the old rsp.

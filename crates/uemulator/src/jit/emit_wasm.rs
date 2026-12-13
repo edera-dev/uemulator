@@ -5727,6 +5727,40 @@ impl<'a> Gen<'a> {
         self.flags = None;
     }
 
+    /// popcnt of a 32- or 64-bit operand (`bmi_source` leaves it zero-extended, so `i64.popcnt`
+    /// counts the operand alone). As on the native backends the flags (all clear but ZF, for a
+    /// zero source) go straight into `Cpu::eflags`: no lazy record has them.
+    fn popcnt(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
+        self.bmi_source(insn, next, index, rip);
+        self.c.op(op::I64_POPCNT).local_set(VALUE);
+        self.write_reg(insn.reg, false, insn.opsize, VALUE);
+        self.only_zero_flag(VALUE);
+    }
+
+    /// The flags of popcnt: ZF from the local `result`, every other arithmetic flag
+    /// clear. No lazy record makes a zero result with PF clear, so they go straight into
+    /// `Cpu::eflags`.
+    fn only_zero_flag(&mut self, result: u32) {
+        self.c
+            .local_get(CPU)
+            .local_get(CPU)
+            .mem(op::I64_LOAD, EFLAGS)
+            .i64_const(!ARITH as i64)
+            .op(op::I64_AND)
+            .local_get(result)
+            .op(op::I64_EQZ)
+            .op(op::I64_EXTEND_I32_U)
+            .i64_const(ZF.trailing_zeros() as i64)
+            .op(op::I64_SHL)
+            .op(op::I64_OR)
+            .mem(op::I64_STORE, EFLAGS);
+        self.c
+            .local_get(CPU)
+            .i64_const(LazyFlagsOp::Eflags as i64)
+            .mem(op::I64_STORE8, LAZY_OP);
+        self.flags = None;
+    }
+
     /// `shld`/`shrd r/m, r, imm8` at 32 and 64 bits with a count of 1 to the width minus 1 (a
     /// masked count of zero changes nothing and stays in the interpreter). CF is the last bit
     /// shifted out of r/m, OF is set when the sign changed.
@@ -6589,6 +6623,8 @@ impl<'a> Gen<'a> {
                 };
                 self.bit_scan(&insn, scan, next, k, rip);
             }
+            // popcnt r, r/m at 32 and 64 bits (F3)
+            0x1b8 if (wide || word) && insn.rep == PREFIX_F3 => self.popcnt(&insn, next, k, rip),
             // movups/movupd, movaps/movapd, movdqu/movdqa
             0x110 | 0x111 | 0x128 | 0x129 | 0x16f | 0x17f
                 if plain && vector_move(&insn).is_some() =>

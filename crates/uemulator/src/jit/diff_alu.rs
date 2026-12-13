@@ -1147,8 +1147,9 @@ fn bsf_bsr_16_bit_and_memory_forms() {
     ]);
 }
 
-/// Every 32/64-bit bit-scan form, register and memory source, over sources around zero, the
-/// width's edges and single bits, with noise in the destination and the arithmetic flags.
+/// Every 32/64-bit bit-scan and popcnt form, register and memory source, over sources around
+/// zero, the width's edges and single bits, with noise in the destination and the arithmetic
+/// flags.
 #[test]
 fn bit_scan_forms_match_over_edge_sources() {
     #[rustfmt::skip]
@@ -1172,6 +1173,15 @@ fn bit_scan_forms_match_over_edge_sources() {
         // the destination is also the source
         ("bsf rcx, rcx", &[0x48, 0x0f, 0xbc, 0xc9, 0xf4]),
         ("tzcnt ecx, ecx", &[0xf3, 0x0f, 0xbc, 0xc9, 0xf4]),
+        ("popcnt rax, rcx", &[0xf3, 0x48, 0x0f, 0xb8, 0xc1, 0xf4]),
+        ("popcnt eax, ecx", &[0xf3, 0x0f, 0xb8, 0xc1, 0xf4]),
+        ("popcnt r9, [rbx]", &[0xf3, 0x4c, 0x0f, 0xb8, 0x0b, 0xf4]),
+        ("popcnt r9d, [rbx]", &[0xf3, 0x44, 0x0f, 0xb8, 0x0b, 0xf4]),
+        ("popcnt ecx, ecx", &[0xf3, 0x0f, 0xb8, 0xc9, 0xf4]),
+        // 16 bits: the rest of the destination register stays
+        ("popcnt ax, cx", &[0x66, 0xf3, 0x0f, 0xb8, 0xc1, 0xf4]),
+        ("popcnt r9w, [rbx]", &[0x66, 0xf3, 0x44, 0x0f, 0xb8, 0x0b, 0xf4]),
+        ("popcnt cx, cx", &[0x66, 0xf3, 0x0f, 0xb8, 0xc9, 0xf4]),
     ];
     let mut sources = vec![
         0u64,

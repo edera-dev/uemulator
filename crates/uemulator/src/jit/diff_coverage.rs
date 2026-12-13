@@ -1218,6 +1218,21 @@ fn cmpxchg16b_matches_the_interpreter_with_ordered_memory() {
     }
 }
 
+/// popcnt r64, r/m64 and r32, r/m32 (`bit_scan_forms_match_over_edge_sources` in `diff_alu.rs`
+/// has the differential cases).
+#[test]
+#[cfg(feature = "jit")]
+fn popcnt_runs_without_the_interpreter() {
+    assert_lowered(&[
+        &[0xf3, 0x48, 0x0f, 0xb8, 0xc1],
+        &[0xf3, 0x0f, 0xb8, 0xc1],
+        &[0xf3, 0x4c, 0x0f, 0xb8, 0x0b],
+        &[0xf3, 0x44, 0x0f, 0xb8, 0x0b],
+        &[0x66, 0xf3, 0x0f, 0xb8, 0xc1],
+        &[0x66, 0xf3, 0x44, 0x0f, 0xb8, 0x0b],
+    ]);
+}
+
 #[test]
 #[cfg(feature = "jit")]
 fn cmpxchg16b_runs_without_the_interpreter() {

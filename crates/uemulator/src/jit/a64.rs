@@ -1364,7 +1364,6 @@ impl Asm {
         );
     }
 
-    /// `umov wd, vn.b[index]`.
     /// `fmov dd, xn`: the low 64 bits of vector register `vd` from a general register, the rest
     /// zeroed.
     pub fn fmov_d_x(&mut self, vd: u32, xn: u32) {
@@ -1374,6 +1373,15 @@ impl Asm {
     pub fn ins_d1(&mut self, vd: u32, xn: u32) {
         self.put(0x4e18_1c00 | xn << RN_SHIFT | vd, Writes::Nothing);
     }
+    /// `cnt vd.8b, vn.8b`: the number of set bits in each of the low 8 bytes.
+    pub fn cnt_8b(&mut self, vd: u32, vn: u32) {
+        self.put(0x0e20_5800 | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// `addv bd, vn.8b`: the sum of the low 8 bytes, into byte 0 (the rest of `vd` zeroed).
+    pub fn addv_8b(&mut self, vd: u32, vn: u32) {
+        self.put(0x0e31_b800 | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// `umov wd, vn.b[index]`.
     pub fn umov_byte(&mut self, rd: u32, vn: u32, index: u32) {
         assert!(index < VECTOR_BYTES);
         self.put(
@@ -1547,7 +1555,7 @@ mod tests {
         a.prfm(PRFM_STORE_L1_KEEP, 5);
         // llvm-mc -mattr=+lse: ldaddal w1, w0, [x4]; ldaddal x1, x0, [x4]; ldclral w5, w0, [x4];
         // ldeoral x5, x0, [x4]; ldsetal w5, w0, [x4]; swpal x1, x0, [x4]; casal w0, w1, [x4];
-        // casal x0, x1, [x4]
+        // casal x0, x1, [x4]; cnt v0.8b, v0.8b; addv b0, v0.8b
         a.ld_atomic(AtomicOp::Add, 1, 0, 4, 4);
         a.ld_atomic(AtomicOp::Add, 1, 0, 4, 8);
         a.ld_atomic(AtomicOp::Clear, 5, 0, 4, 4);
@@ -1556,6 +1564,8 @@ mod tests {
         a.swpal(1, 0, 4, 8);
         a.casal(0, 1, 4, 4);
         a.casal(0, 1, 4, 8);
+        a.cnt_8b(0, 0);
+        a.addv_8b(0, 0);
         // ldaddalb, ldaddalh w1, w0, [x4]; swpalb, swpalh w1, w0, [x4]; casalb, casalh w0, w1,
         // [x4]
         a.ld_atomic(AtomicOp::Add, 1, 0, 4, 1);
@@ -1603,6 +1613,8 @@ mod tests {
                 0xf8e1_8080,
                 0x88e0_fc81,
                 0xc8e0_fc81,
+                0x0e20_5800,
+                0x0e31_b800,
                 0x38e1_0080,
                 0x78e1_0080,
                 0x38e1_8080,
