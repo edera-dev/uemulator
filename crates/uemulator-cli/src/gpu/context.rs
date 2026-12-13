@@ -22,7 +22,7 @@ pub(super) struct GlContext {
     /// What the context was asked for, for the startup line ("OpenGL 4.1 core").
     pub kind: &'static str,
     /// Destroys the native context after `gl`; declared last so it drops last.
-    _native: platform::Native,
+    native: platform::Native,
 }
 
 impl GlContext {
@@ -37,8 +37,13 @@ impl GlContext {
             gl,
             dialect,
             kind,
-            _native: native,
+            native,
         })
+    }
+
+    /// An entry point `glow` has no wrapper for; null when the context lacks it.
+    pub fn proc_address(&self, name: &std::ffi::CStr) -> *const std::ffi::c_void {
+        self.native.proc_address(name)
     }
 }
 
