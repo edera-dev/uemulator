@@ -254,6 +254,9 @@ const PREFIX_F3: u8 = 1;
 /// The widest access `ldar`/`stlr` make, so the widest that must be aligned with
 /// `Gen::ordered_memory`.
 const MAX_ORDERED_ACCESS_BYTES: u8 = 8;
+/// The granule FEAT_LSE2 keeps a misaligned acquire or release inside (`Gen::lse2`); as a mask
+/// it is the bit an access's first and last byte differ in when it crosses one.
+const LSE2_GRANULE_BYTES: u64 = 16;
 const PREFIX_F2: u8 = 2;
 /// movd/movq xmm, r/m (66 0f 6e) and r/m, xmm (66 0f 7e).
 const MOVD_TO_VECTOR: u16 = 0x16e;
@@ -420,6 +423,20 @@ pub(crate) fn host_has_rcpc() -> bool {
         std::arch::is_aarch64_feature_detected!("rcpc")
     }
     #[cfg(not(all(target_arch = "aarch64", not(freestanding))))]
+    {
+        false
+    }
+}
+
+/// FEAT_LSE2 with misaligned load-acquires and store-releases allowed inside a 16-byte granule,
+/// which needs SCTLR_EL1.nAA as well: macOS sets it (checked on M-series: a misaligned `ldapr`,
+/// `ldar` and `stlr` work, one crossing a granule raises SIGBUS). Linux is not assumed to.
+pub(crate) fn host_has_lse2() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        std::arch::is_aarch64_feature_detected!("lse2")
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
     {
         false
     }
@@ -635,6 +652,8 @@ pub(crate) struct Gen<'a> {
     pub ordered_memory: bool,
     /// Ordered loads are `ldapr` instead of `ldar` (`host_has_rcpc`).
     pub rcpc: bool,
+    /// Misaligned ordered accesses within a 16-byte granule stay inline (`host_has_lse2`).
+    pub lse2: bool,
 }
 
 impl<'a> Gen<'a> {
@@ -670,6 +689,7 @@ impl<'a> Gen<'a> {
             flag_records_skipped: 0,
             ordered_memory: false,
             rcpc: false,
+            lse2: false,
         }
     }
 
@@ -1096,7 +1116,20 @@ impl<'a> Gen<'a> {
             // them atomic either, and glibc's string functions load unaligned vectors all the
             // time (with threads every one of them went to the interpreter).
             self.and_constant(page, ADDRESS, size as u64 - 1);
-            self.asm.cbnz(page, slow, true);
+            if self.lse2 {
+                // FEAT_LSE2 takes a misaligned `ldapr`/`stlr` that stays inside one 16-byte
+                // granule, single-copy atomic, and faults across one: only those go out of line.
+                // Aligned accesses, nearly all of them, still pass on the first test.
+                let aligned = self.asm.label();
+                self.asm.cbz(page, aligned, true);
+                self.asm.add_imm(page, ADDRESS, size as u32 - 1, true);
+                self.asm.eor(page, page, ADDRESS, true);
+                self.and_constant(page, page, LSE2_GRANULE_BYTES);
+                self.asm.cbnz(page, slow, true);
+                self.asm.bind(aligned);
+            } else {
+                self.asm.cbnz(page, slow, true);
+            }
         }
     }
 
