@@ -68,6 +68,14 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
     }
     match cpu.exec(insn) {
         Ok(()) => {
+            // x86 makes a locked instruction and `mfence` full barriers, but generated guest loads
+            // are `ldapr`, which an earlier release store or atomic does not order. Blocks add no
+            // barrier after a helper call, so the interpreter's own locked access and mfence end
+            // here in a `dmb ish` (see `Gen::load_acquire`). Not on the failure path: it leaves the block.
+            #[cfg(target_arch = "aarch64")]
+            if needs_full_barrier(insn) {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            }
             // An instruction that set TF, RF, DR7 or DEBUGCTL hands the rest to `step_debug`:
             // generated code never checks for breakpoints. A rep string instruction that stopped
             // after a slice of its iterations (`Cpu::string_op`) left `rip` on itself for the run
@@ -380,6 +388,15 @@ pub(crate) fn is_inline_terminator(insn: &Insn) -> bool {
 }
 
 /// movs, cmps, stos, lods and scas: with a rep prefix they may stop part way (`helper_exec`).
+/// A locked instruction, `xchg` with memory (always locked) or `mfence`: the x86 instructions
+/// after which no later load may be satisfied before their stores are visible.
+#[cfg(target_arch = "aarch64")]
+fn needs_full_barrier(insn: &Insn) -> bool {
+    insn.lock
+        || (matches!(insn.op, 0x86 | 0x87) && insn.md != 3)
+        || (insn.op == 0x1ae && insn.md == 3 && insn.reg & 7 == 6)
+}
+
 pub(crate) fn is_memory_string(insn: &Insn) -> bool {
     matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf)
 }

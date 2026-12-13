@@ -3917,11 +3917,17 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
-            // lfence, mfence, sfence: one CPU, so ordering is free
+            // lfence, mfence, sfence: one CPU, so ordering is free. With threads, mfence is the
+            // store-to-load barrier that `ldapr` loads (unlike `ldar`) do not give after an `stlr`.
             0x1ae
                 if insn.md == MODRM_MOD_REGISTER
                     && insn.rep == 0
-                    && matches!(insn.reg & 7, 5..=7) => {}
+                    && matches!(insn.reg & 7, 5..=7) =>
+            {
+                if insn.reg & 7 == 6 && self.ordered_memory {
+                    self.asm.dmb_ish();
+                }
+            }
             // cdqe / cwde
             0x98 if wide_operand => {
                 self.load_gpr(VALUE, 0);
