@@ -870,3 +870,35 @@ fn sse_float_register_forms_match_the_interpreter_with_every_exception() {
         fault(VECTOR_NM),
     );
 }
+
+/// Prefetches compile to the host's (`prfm`) where the page is in the soft TLB and to nothing
+/// otherwise: a non-canonical, unmapped or segment-relative address changes nothing and
+/// raises nothing, as in the interpreter, and none of them goes through `helper_exec`.
+#[test]
+fn prefetches_change_nothing_and_stay_inline() {
+    // prefetcht0 [rbx]; prefetchnta [rbx+0x40]; prefetcht1 [rip+0x100]; prefetcht2 [rbx+rcx*8]
+    // prefetchw [rbx]; prefetch [rbx+8]; movabs rax, 1 << 63; prefetcht0 [rax]
+    // prefetchnta fs:[rax+16]; movabs rdx, 0xfffff000; prefetcht0 [rdx]; hlt
+    const PREFETCHES: [u8; 57] = [
+        0x0f, 0x18, 0x0b, 0x0f, 0x18, 0x43, 0x40, 0x0f, 0x18, 0x15, 0x00, 0x01, 0x00, 0x00, 0x0f,
+        0x18, 0x1c, 0xcb, 0x0f, 0x0d, 0x0b, 0x0f, 0x0d, 0x43, 0x08, 0x48, 0xb8, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x80, 0x0f, 0x18, 0x08, 0x64, 0x0f, 0x18, 0x40, 0x10, 0x48, 0xba,
+        0x00, 0xf0, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x18, 0x0a, 0xf4,
+    ];
+    check(&PREFETCHES);
+    let _guard = super::serialize_jit_tests();
+    let mut jitted = Harness::new(&PREFETCHES);
+    if !jitted.enable_jit() {
+        return;
+    }
+    seed_registers_and_memory(&mut jitted);
+    jitted.cpu.helper_histogram = Some(Default::default());
+    assert_eq!(jitted.run(1000), Stop::Halted);
+    if cfg!(target_arch = "aarch64") {
+        for bytes in [&[0x0f, 0x18, 0x0b][..], &[0x0f, 0x0d, 0x0b]] {
+            let key = crate::cpu::decode::decode(bytes).unwrap().histogram_key();
+            let interpreted = jitted.cpu.helper_histogram.as_ref().unwrap().get(&key);
+            assert_eq!(interpreted, None, "{bytes:x?}");
+        }
+    }
+}

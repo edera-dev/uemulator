@@ -1133,6 +1133,31 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// A guest prefetch as the host's: `prfm` on the host address when the read side of the soft
+    /// TLB has the page, nothing otherwise. A prefetch never faults and
+    /// changes no architectural state, so a miss (an unmapped page, MMIO, a non-canonical
+    /// address) just skips it, without a page walk. The hint maps to the nearest host level:
+    /// NTA to a streaming L1 prefetch, T0/T1/T2 to L1/L2/L3, prefetchw to a store prefetch.
+    fn prefetch(&mut self, insn: &Insn, next_rip: u64) {
+        const PREFETCH_GROUP: u16 = 0x118;
+        const PREFETCHW_REG: u8 = 1;
+        let operation = match (insn.op, insn.reg) {
+            (PREFETCH_GROUP, 0) => PRFM_LOAD_L1_STREAM,
+            (PREFETCH_GROUP, 1) => PRFM_LOAD_L1_KEEP,
+            (PREFETCH_GROUP, 2) => PRFM_LOAD_L2_KEEP,
+            (PREFETCH_GROUP, 3) => PRFM_LOAD_L3_KEEP,
+            (_, PREFETCHW_REG) => PRFM_STORE_L1_KEEP,
+            _ => PRFM_LOAD_L1_KEEP,
+        };
+        let skip = self.asm.label();
+        self.effective_address(insn, next_rip, ADDRESS);
+        self.tlb_probe_any_alignment(1, TLB_TAG_READ_OFFSET, skip);
+        self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
+        self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
+        self.asm.prfm(operation, SCRATCH_B);
+        self.asm.bind(skip);
+    }
+
     /// The ordered (`ordered_memory`) load of a guest load: `ldapr` where the host has it, else
     /// `ldar`. Every guest store is an `stlr`, so `ldar`'s extra RCsc order (an earlier `stlr`
     /// visible before the load) is store-to-load order, the one thing x86 TSO does not promise.
@@ -4057,7 +4082,11 @@ impl<'a> Gen<'a> {
                 self.store_gpr(RSP, ADDRESS);
                 self.store_gpr(reg, VALUE);
             }
-            // nop, prefetchw, prefetch/hint-nop group (`xchg r8, rax` with REX.B is not a nop)
+            // prefetchnta/t0/t1/t2 (0f 18 /0-3), prefetch and prefetchw (0f 0d /0-1)
+            0x118 | 0x10d if insn.md != MODRM_MOD_REGISTER && insn.reg < 4 => {
+                self.prefetch(&insn, next_rip);
+            }
+            // nop, the other hint-nops (`xchg r8, rax` with REX.B is not a nop)
             0x90 | 0x10d | 0x118..=0x11f => {
                 // `f3 90` is pause: an SVM guest can intercept it, so it goes through `exec`
                 if insn.op == 0x90 && (insn.rex & REX_B != 0 || insn.rep != 0) || is_rdssp(&insn) {

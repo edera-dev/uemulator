@@ -14,6 +14,13 @@ use crate::prelude::*;
 pub(crate) const NOP_WORD: u32 = 0xd503_201f;
 
 pub(crate) const XZR: u32 = 31;
+/// `prfm` operations (Arm ARM C6.2.248): type (load 0, store 2) << 3 | cache level - 1 << 1 |
+/// policy (keep 0, streaming 1).
+pub(crate) const PRFM_LOAD_L1_KEEP: u32 = 0b00000;
+pub(crate) const PRFM_LOAD_L1_STREAM: u32 = 0b00001;
+pub(crate) const PRFM_LOAD_L2_KEEP: u32 = 0b00010;
+pub(crate) const PRFM_LOAD_L3_KEEP: u32 = 0b00100;
+pub(crate) const PRFM_STORE_L1_KEEP: u32 = 0b10000;
 pub(crate) const SP: u32 = 31;
 
 /// A64 condition field values. Flipping bit 0 inverts a condition (`cset` relies on this).
@@ -1146,6 +1153,12 @@ impl Asm {
 
     /// `dmb ish`: every access before it completes before any after it. This plus a plain pair
     /// or vector store is a release, at any alignment (`stlr` needs a natural one).
+    /// `prfm <operation>, [rn]`: a prefetch hint, which never faults and changes no state.
+    /// `operation` is the 5-bit prfop (`PRFM_*`).
+    pub fn prfm(&mut self, operation: u32, rn: u32) {
+        self.put(0xf980_0000 | rn << RN_SHIFT | operation, Writes::Nothing);
+    }
+
     pub fn dmb_ish(&mut self) {
         self.put(0xd503_3bbf, Writes::Nothing);
     }
@@ -1198,6 +1211,9 @@ mod tests {
         a.ldapr(3, 5, 2);
         a.ldapr(3, 5, 4);
         a.ldapr(3, 5, 8);
+        // prfm pldl1keep, [x5]; prfm pstl1keep, [x5]
+        a.prfm(PRFM_LOAD_L1_KEEP, 5);
+        a.prfm(PRFM_STORE_L1_KEEP, 5);
         assert_eq!(
             a.code,
             [
@@ -1224,6 +1240,8 @@ mod tests {
                 0x78bf_c0a3,
                 0xb8bf_c0a3,
                 0xf8bf_c0a3,
+                0xf980_00a0,
+                0xf980_00b0,
             ]
         );
     }
