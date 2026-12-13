@@ -315,6 +315,7 @@ const ARM_APIC_TIMER: &[u8] = &[
 /// Enough instructions between arming and reading that the unpaid ones span several timer ticks
 /// (and stay inside one block of `blocks::MAX_INSNS`).
 const NOPS_BEFORE_TIMER_READ: usize = 40;
+const CR4_OSFXSR: u64 = 1 << 9;
 
 #[test]
 fn rep_movs_from_mmio_through_the_interpreter_fallback_reads_exact_clock() {
@@ -346,7 +347,7 @@ fn movdqu_from_mmio_through_the_interpreter_fallback_reads_exact_clock() {
         ]),
         |harness| {
             seed_registers_and_memory(harness);
-            harness.cpu.cr4 |= crate::cpu::CR4_OSFXSR;
+            harness.cpu.cr4 |= CR4_OSFXSR;
         },
     );
 }
