@@ -388,7 +388,7 @@ fn a_lone_handle_runs_its_own_blocks_without_instruction_barriers() {
     warm_up_loop(&mut cpu);
     // Forget the jump cache, so every block comes from the block map again.
     let jit = cpu.jit.as_mut().unwrap();
-    jit.jump_cache.fill(JumpEntry::default());
+    jit.jump_cache.fill(JumpEntry::EMPTY);
     let before = jit.stats().barriers;
     run_to_halt(&mut cpu);
     assert_eq!(cpu.gpr[1], 0);
@@ -676,6 +676,44 @@ fn a_chain_does_not_enter_a_block_another_handle_invalidated() {
     assert!(
         cpu.jit.as_ref().unwrap().stats().translated > translated,
         "the loop was translated again, not chained into"
+    );
+}
+
+/// lea rdx, [rip + target]; mov ecx, 100; loop: jmp rdx; target: add ebx, 1; dec ecx; jnz loop;
+/// hlt. The `jmp rdx` goes through the chain stub, which finds `target` in the jump cache.
+const INDIRECT_COUNTDOWN: [u8; 22] = [
+    0x48, 0x8d, 0x15, 0x07, 0x00, 0x00, 0x00, 0xb9, 0x64, 0x00, 0x00, 0x00, 0xff, 0xe2, 0x83, 0xc3,
+    0x01, 0xff, 0xc9, 0x75, 0xf7, 0xf4,
+];
+/// The immediate of `add ebx, 1` in `INDIRECT_COUNTDOWN`.
+const INDIRECT_COUNTDOWN_ADDEND: u64 = 16;
+
+#[test]
+fn a_jump_cache_slot_naming_a_block_another_handle_invalidated_leads_back_to_the_run_loop() {
+    let _guard = serialize_jit_tests();
+    let mut cpu = cpu_running(&INDIRECT_COUNTDOWN);
+    let jit = new_jit();
+    let writer = jit.sibling();
+    cpu.jit = Some(Box::new(jit));
+    warm_up_loop(&mut cpu);
+    let (added, left) = (cpu.gpr[RBX], cpu.gpr[RCX]);
+    assert!(left > 0 && added > 0, "stopped inside the loop");
+    // Another vCPU rewrites `add ebx, 1` to `add ebx, 2`. This vCPU's jump cache still has the
+    // old block for `target` (only this vCPU fills it), and nothing on this vCPU looks the block
+    // up again before the chain stub does: the run loop retranslates `loop` (its own lookup
+    // checks the validity table), whose `jmp rdx` then reaches the stub.
+    let addend = cpu.translate(
+        CODE_BASE + INDIRECT_COUNTDOWN_ADDEND,
+        AccessKind::Write,
+        false,
+    );
+    cpu.ram[addend.unwrap() as usize] = 2;
+    writer.invalidate_page(CODE_BASE >> PAGE_SHIFT, &cpu.page_has_code);
+    run_to_halt(&mut cpu);
+    assert_eq!(
+        cpu.gpr[RBX],
+        added + 2 * left,
+        "every iteration after the write ran the new code"
     );
 }
 

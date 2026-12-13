@@ -48,9 +48,9 @@ const _: () = assert!(MAX_BLOCKS as u64 <= 1 << SLOT_BLOCK_BITS);
 
 /// One slot of the direct-mapped jump cache. `#[repr(C)]` with a power-of-two size because the
 /// chain stub in `arch_*.rs` indexes the table and reads `rip`, `phys_addr` and `code_addr` at
-/// these offsets (`JUMP_ENTRY_*`). An empty slot has `code_addr == 0`, which the stub treats as
-/// a miss.
-#[derive(Clone, Copy, Default)]
+/// these offsets (`JUMP_ENTRY_*`). An empty slot (`JumpEntry::EMPTY`) has `code_addr == 0` and a
+/// `phys_addr` no block has, so the aarch64 stub, which reads no `code_addr` check, misses it.
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct JumpEntry {
     pub rip: u64,
@@ -63,11 +63,22 @@ pub(crate) struct JumpEntry {
     block: u64,
 }
 
+impl JumpEntry {
+    /// All ones is no physical address (RAM is far smaller), with or without `STRADDLER_TAG`.
+    pub(crate) const EMPTY: JumpEntry = JumpEntry {
+        rip: 0,
+        phys_addr: u64::MAX,
+        code_addr: 0,
+        block: 0,
+    };
+}
+
 // Read by the chain stubs in `arch_a64.rs` and `arch_x64.rs`.
 pub(crate) const JUMP_ENTRY_SHIFT: u32 = core::mem::size_of::<JumpEntry>().trailing_zeros();
 const _: () = assert!(core::mem::size_of::<JumpEntry>().is_power_of_two());
 pub(crate) const JUMP_ENTRY_PHYS_OFFSET: u32 = core::mem::offset_of!(JumpEntry, phys_addr) as u32;
 pub(crate) const JUMP_ENTRY_CODE_OFFSET: u32 = core::mem::offset_of!(JumpEntry, code_addr) as u32;
+#[cfg(target_arch = "x86_64")]
 pub(crate) const JUMP_ENTRY_BLOCK_OFFSET: u32 = core::mem::offset_of!(JumpEntry, block) as u32;
 
 /// Entries in a handle's return stack; a power of two, so the top wraps with a mask. Deeper
@@ -165,6 +176,16 @@ pub(crate) struct CompiledBlock {
     /// those two callers have already done. A direct link enters at `link_addr` and so makes
     /// them, unless it cannot close a cycle (`LinkSite::unchecked`), which enters here too.
     pub body_offset: u32,
+    /// The body's first instruction when it is an entry gate (aarch64 with chaining): the offset
+    /// of a `nop`, and the word that makes it a branch to the link entry's miss exit, which gives
+    /// back the pre-charge and leaves for the run loop at the block's first instruction. The run
+    /// loop, the chain stub and checked links pass it (an unchecked link enters past it, see
+    /// `Block::past_gate_addr`), all with `icount` pre-charged and `PAGE_BASE` set, which is all
+    /// that exit needs. `Jit::invalidate_page` writes the word, so
+    /// a jump cache slot of any vCPU that still names the block leads back to the run loop, and
+    /// the chain stub need not look the block up in the validity table (CH-98 of
+    /// `docs/plans/38-qemu-fork-lessons.md`).
+    pub entry_gate: Option<(u32, u32)>,
     pub links: Vec<LinkSite>,
     /// Flag records the block leaves out because a later instruction overwrites them.
     pub flag_records_skipped: u32,
@@ -199,6 +220,12 @@ pub(crate) struct Block {
     code_addr: u64,
     /// The first byte of the block: the entry direct links jump to.
     link_addr: u64,
+    /// `CompiledBlock::entry_gate`, as an offset into `ExecMem` and the word that closes it.
+    entry_gate: Option<(usize, u32)>,
+    /// Just past the entry gate (`code_addr` without one), where a link that cannot close a cycle
+    /// enters (`LinkSite::unchecked`): it is unlinked before its destination could run stale, so
+    /// it need not pay for the gate.
+    past_gate_addr: u64,
     /// Generated code calls `helper_exec` with raw pointers into this slice, so it must outlive the
     /// code. Heap storage keeps the addresses stable when `blocks` reallocates.
     _insns: Box<[Insn]>,
@@ -423,7 +450,7 @@ impl State {
         let slot_addr = shared.exec_mem.base() + site.exec_offset as u64;
         let block = &self.blocks[destination as usize];
         let link_addr = if site.unchecked {
-            block.code_addr
+            block.past_gate_addr
         } else {
             block.link_addr
         };
@@ -544,7 +571,7 @@ impl Jit {
             // barrier, whatever its thread's core ran before.
             synced_writes: u64::MAX,
             shared,
-            jump_cache: vec![JumpEntry::default(); 1 << JUMP_CACHE_BITS].into_boxed_slice(),
+            jump_cache: vec![JumpEntry::EMPTY; 1 << JUMP_CACHE_BITS].into_boxed_slice(),
             return_stack: Box::new(ReturnStack {
                 top: 0,
                 _padding: 0,
@@ -623,7 +650,7 @@ impl Jit {
         // Relaxed: the flush that bumps it ran with this vCPU parked, which already ordered it.
         let epoch = self.shared.epoch.load(Ordering::Relaxed);
         if epoch != self.seen_epoch {
-            self.jump_cache.fill(JumpEntry::default());
+            self.jump_cache.fill(JumpEntry::EMPTY);
             self.reset_return_stack();
             self.seen_epoch = epoch;
             // The flush rewrote addresses this core may still have fetched the old code of.
@@ -688,6 +715,12 @@ impl Jit {
         let _writable = shared.exec_mem.writable();
         for index in indices {
             shared.valid[index as usize].store(0, Ordering::Release);
+            // Closed after the validity byte: the run loop's `lookup` is then already refusing the
+            // block, and from here on so is every jump cache slot that names it.
+            if let Some((offset, word)) = state.blocks[index as usize].entry_gate {
+                shared.exec_mem.write_word(offset, word);
+                state.code_writes += 1;
+            }
             let key = state.blocks[index as usize].key;
             state.block_map.remove(&key);
             // A direct jump into the block would skip every lookup, so it goes back to
@@ -715,7 +748,7 @@ impl Jit {
     /// chain stub (which then misses and returns to the run loop).
     #[cfg(test)]
     pub fn clear_jump_cache(&mut self) {
-        self.jump_cache.fill(JumpEntry::default());
+        self.jump_cache.fill(JumpEntry::EMPTY);
     }
 
     /// Drops every block of the whole cache, for tests that need a known state. Nothing may be
@@ -976,6 +1009,11 @@ impl Jit {
             key,
             code_addr,
             link_addr,
+            entry_gate: compiled
+                .entry_gate
+                .map(|(offset, word)| (block_offset + offset as usize, word)),
+            past_gate_addr: code_addr
+                + arch::ENTRY_GATE_BYTES * compiled.entry_gate.is_some() as u64,
             _insns: insns,
         });
         shared.valid[index as usize].store(1, Ordering::Release);

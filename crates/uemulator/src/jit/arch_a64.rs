@@ -14,8 +14,8 @@ use super::emit::{
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
-    CompiledBlock, JUMP_ENTRY_BLOCK_OFFSET, JUMP_ENTRY_CODE_OFFSET, JUMP_ENTRY_PHYS_OFFSET,
-    JUMP_ENTRY_SHIFT, ResolveTarget, jump_cache_mask,
+    CompiledBlock, JUMP_ENTRY_CODE_OFFSET, JUMP_ENTRY_PHYS_OFFSET, JUMP_ENTRY_SHIFT, ResolveTarget,
+    jump_cache_mask,
 };
 use crate::cpu::decode::Insn;
 use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TlbEntry};
@@ -84,7 +84,6 @@ fn bytes(words: &[u32]) -> Vec<u8> {
 }
 
 const JUMP_CACHE_ARGUMENT: u32 = 2;
-const VALID_ARGUMENT: u32 = 3;
 const RETURN_STACK_ARGUMENT: u32 = 4;
 const PAGE_SHIFT: u32 = 12;
 const PAGE_OFFSET_MASK: u64 = (1 << PAGE_SHIFT) - 1;
@@ -99,8 +98,6 @@ const SAVE_X21: u32 = 88;
 /// The jump cache of the vCPU running the block, which the run loop passes to the trampoline: the
 /// code (and so the chain stub) is shared by every vCPU, the cache is not.
 const JUMP_CACHE_SLOT: u32 = 96;
-/// The validity table (`Jit::valid`), passed the same way.
-const VALID_SLOT: u32 = 104;
 /// This vCPU's return stack (`native::ReturnStack`), read by generated calls and rets.
 pub(crate) const RETURN_STACK_SLOT: u32 = 112;
 const SAVE_X19_X20: i32 = 16;
@@ -109,8 +106,9 @@ const SAVE_X24_X25: i32 = 48;
 const SAVE_X26_X27: i32 = 64;
 const SAVE_X28: i32 = 80;
 
-/// Builds `extern "C" fn(cpu: *mut Cpu, block: u64, jump_cache: u64, valid: u64,
-/// return_stack: u64) -> u64` (the call in `Cpu::step_block`).
+/// Builds `extern "C" fn(cpu: *mut Cpu, block: u64, jump_cache: u64, _valid: u64,
+/// return_stack: u64) -> u64` (the call in `Cpu::step_block`; the validity table is for the x86-64
+/// chain stub, blocks here close their entry gate instead).
 /// It saves the callee-saved registers the blocks use, latches `CPU` and `TLB_BASE`, and jumps
 /// into the block. Blocks call helpers with `blr`, which overwrites x30, so the return address
 /// is saved in the frame and the stubs return through the restored x30.
@@ -124,7 +122,6 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     asm.str(28, a64::SP, SAVE_X28 as u32);
     asm.str(PAGE_BASE, a64::SP, SAVE_X21);
     asm.str(JUMP_CACHE_ARGUMENT, a64::SP, JUMP_CACHE_SLOT);
-    asm.str(VALID_ARGUMENT, a64::SP, VALID_SLOT);
     asm.str(RETURN_STACK_ARGUMENT, a64::SP, RETURN_STACK_SLOT);
     asm.mov(CPU, 0);
     asm.ldr(
@@ -370,7 +367,8 @@ const CHAIN_RIP: u32 = 1;
 /// - the exec TLB (the half `TLB_BASE` selects, which a block never leaves) has the page, so the
 ///   physical address is known without a walk and permissions were already checked;
 /// - the jump cache has a block for exactly this rip and physical address, the same key as
-///   `Jit::lookup`, and the block was not invalidated since (`Jit::valid`).
+///   `Jit::lookup`. Whether the block was invalidated since is its own entry gate's business
+///   (`CompiledBlock::entry_gate`), not the stub's.
 ///
 /// The miss path gives back the successor's pre-charge: the loop adds it again.
 fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
@@ -409,13 +407,11 @@ fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     asm.ldr(key, slot, JUMP_ENTRY_PHYS_OFFSET);
     asm.cmp(key, phys, true);
     asm.b_cond(a64::NE, miss);
+    // No validity check and no empty-slot check: an empty slot's `phys_addr` never matches
+    // (`JumpEntry::EMPTY`), and a block invalidated since the slot was filled has its entry gate
+    // patched to leave for the run loop (`CompiledBlock::entry_gate`), which every vCPU's slots
+    // reach because they all point at the one block.
     asm.ldr(key, slot, JUMP_ENTRY_CODE_OFFSET);
-    asm.cbz(key, miss, true);
-    // The slot may name a block whose page was written since (`Jit::valid`).
-    asm.ldr(phys, slot, JUMP_ENTRY_BLOCK_OFFSET);
-    asm.ldr(slot, a64::SP, VALID_SLOT);
-    asm.ldr_r(slot, slot, phys, 1, false);
-    asm.cbz(slot, miss, false);
     // The successor is entered with its own page as `PAGE_BASE`; `page` still holds it.
     asm.mov(PAGE_BASE, page);
     asm.br(key);
@@ -499,14 +495,27 @@ pub(crate) fn compile_block(
     generator.lse = ordered && host_has_lse() && !exclusive_loops;
     generator.resolve = resolve;
     generator.compile(rips, end_rip);
+    let entry_gate = generator.entry_gate_target.map(|miss| {
+        let target = generator
+            .asm
+            .label_offset(miss)
+            .expect("emit_slows binds the link entry's miss exit");
+        let word = link_word(addr + generator.body_offset as u64, addr + target as u64)
+            .expect("a block is far smaller than a branch's reach");
+        (generator.body_offset, word)
+    });
     CompiledBlock {
         code: bytes(&generator.asm.code),
         inlined: generator.inlined,
         body_offset: generator.body_offset,
+        entry_gate,
         links: generator.links,
         flag_records_skipped: generator.flag_records_skipped,
     }
 }
+
+/// The entry gate (`CompiledBlock::entry_gate`) is one instruction.
+pub(crate) const ENTRY_GATE_BYTES: u64 = 4;
 
 /// A link slot is one instruction, patched whole.
 pub(crate) const LINK_WORD_OFFSET: usize = 0;

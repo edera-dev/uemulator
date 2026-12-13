@@ -230,10 +230,16 @@ pub(crate) fn compile_block(
         code: generator.a.code,
         inlined: generator.inlined,
         body_offset: generator.body_offset,
+        // The chain stub checks the validity table instead: an entry gate would be a 5-byte
+        // `jmp` whose displacement is patched, a taken branch on every block entry.
+        entry_gate: None,
         links: generator.links,
         flag_records_skipped: generator.flag_records_skipped,
     }
 }
+
+/// No entry gate on this backend (`compile_block`).
+pub(crate) const ENTRY_GATE_BYTES: u64 = 0;
 
 const JMP_REL32_BYTES: i64 = 5;
 /// A link slot is `jmp rel32` (`emit_x64::LINK_JMP`); only the displacement after the opcode is
