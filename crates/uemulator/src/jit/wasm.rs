@@ -474,6 +474,9 @@ struct State {
     /// Physical page number -> blocks that decoded bytes from it.
     page_blocks: BTreeMap<u64, Vec<u32>>,
     heat: Box<[Heat]>,
+    /// `MachineConfig::jit_cache`: the code earlier runs compiled, which compiles here the first
+    /// time it runs instead of after `COMPILE_THRESHOLD` runs (`wasm_persist`).
+    persistent: Option<Arc<super::wasm_persist::PersistentCache>>,
     /// Blocks generated but not installed, by physical address. A block is installed only while
     /// its entry is here with its serial: a write to its page (`Jit::invalidate_page`) or a flush
     /// removes the entry, and its function, compiled from the old bytes, is then thrown away when
@@ -1014,6 +1017,16 @@ impl Drop for SharedJit {
     }
 }
 
+/// The `wasm_persist` key of the code at `phys_addr`: its page offset and first bytes, up to the
+/// end of its page (a block that goes on into the next page keys by its first page only, which
+/// can only make it compile early).
+fn persistent_key(cpu: &Cpu, phys_addr: u64) -> Option<u64> {
+    let offset = phys_addr & PAGE_MASK;
+    let len = (PAGE_SIZE - offset).min(super::wasm_persist::KEY_BYTES as u64) as usize;
+    let bytes = cpu.ram.slice(phys_addr, len)?;
+    Some(super::wasm_persist::key(offset as u16, bytes))
+}
+
 fn heat_index(phys_addr: u64) -> usize {
     ((phys_addr ^ (phys_addr >> HEAT_BITS)) as usize) & ((1 << HEAT_BITS) - 1)
 }
@@ -1117,6 +1130,7 @@ impl Jit {
                 code_bytes: 0,
                 page_blocks: BTreeMap::new(),
                 heat: vec![Heat::default(); 1 << HEAT_BITS].into_boxed_slice(),
+                persistent: None,
                 pending: BTreeMap::new(),
                 queued: Vec::new(),
                 in_flight: VecDeque::new(),
@@ -1137,14 +1151,18 @@ impl Jit {
     /// Nothing to do: the vCPUs share one thread, so guest accesses need no ordering.
     pub fn set_ordered_memory(&mut self, _on: bool) {}
 
-    /// The persistent cache keeps native code only (`docs/plans/40-jit-persistence.md`).
-    pub fn set_persistent_cache(
-        &self,
-        _cache: Option<crate::sync::Arc<crate::jit_cache::PersistentCache>>,
-    ) {
+    /// Which code earlier runs compiled (`wasm_persist`, `docs/plans/40-jit-persistence.md`).
+    pub fn set_persistent_cache(&self, cache: Option<Arc<crate::jit_cache::PersistentCache>>) {
+        self.shared.lock().persistent = cache;
     }
 
-    pub fn stop_recording(&self) {}
+    /// A debugger wrote guest memory: what compiles from now on may be its breakpoints, not the
+    /// guest's code, so it is not recorded.
+    pub fn stop_recording(&self) {
+        if let Some(cache) = &self.shared.lock().persistent {
+            cache.stop_recording();
+        }
+    }
 
     pub fn stats(&self) -> JitStats {
         JitStats {
@@ -1362,20 +1380,26 @@ impl Jit {
     }
 
     /// Whether the block at `phys_addr` has run often enough in the interpreter to be worth
-    /// compiling. Counts this run.
-    fn is_hot(&self, phys_addr: u64) -> bool {
+    /// compiling, or an earlier run compiled the same code (`wasm_persist`). Counts this run.
+    fn is_hot(&self, cpu: &Cpu, phys_addr: u64) -> bool {
         let threshold = self.shared.compile_threshold.load(Ordering::Relaxed);
         if threshold == 0 {
             return true;
         }
         let mut state = self.shared.lock();
-        let heat = &mut state.heat[heat_index(phys_addr)];
-        if heat.phys != phys_addr {
-            *heat = Heat {
+        let index = heat_index(phys_addr);
+        if state.heat[index].phys != phys_addr {
+            let known = state
+                .persistent
+                .as_ref()
+                .and_then(|cache| Some(cache.known(persistent_key(cpu, phys_addr)?)))
+                .unwrap_or(false);
+            state.heat[index] = Heat {
                 phys: phys_addr,
-                count: 0,
+                count: if known { threshold } else { 0 },
             };
         }
+        let heat = &mut state.heat[index];
         if heat.count == NEVER_COMPILE {
             return false;
         }
@@ -1432,7 +1456,7 @@ impl Jit {
             }
             PendingAt::Outside => {}
         }
-        if !self.is_hot(phys_addr) {
+        if !self.is_hot(cpu, phys_addr) {
             return Ok(Miss::Cold);
         }
         Ok(match self.try_translate(cpu, rip, phys_addr)? {
@@ -1463,9 +1487,15 @@ impl Jit {
             cpu.mark_code(phys_addr);
             let generation = self.shared.invalidations.load(Ordering::Acquire);
             let decoded = decode_block(cpu, rip, phys_addr)?;
+            // Read before `install`, which may run a module whose code writes this page.
+            let key = persistent_key(cpu, phys_addr);
             match self.install(decoded, rip, phys_addr, generation, &cpu.page_has_code) {
-                Install::Ready(slot) => return Ok(Some(slot as u64)),
+                Install::Ready(slot) => {
+                    self.record_persistent(key);
+                    return Ok(Some(slot as u64));
+                }
                 Install::Queued => {
+                    self.record_persistent(key);
                     // Without a compile worker this installs it at once.
                     self.pump(cpu, None);
                     return Ok(self.lookup(rip, phys_addr));
@@ -1482,6 +1512,12 @@ impl Jit {
                     return Ok(None);
                 }
             }
+        }
+    }
+
+    fn record_persistent(&self, key: Option<u64>) {
+        if let (Some(cache), Some(key)) = (&self.shared.lock().persistent, key) {
+            cache.record(key);
         }
     }
 
@@ -1831,6 +1867,45 @@ mod tests {
         let stats = harness.cpu.jit.as_ref().unwrap().stats();
         assert!(stats.cold_steps >= 18, "{stats:?}");
         assert_eq!(stats.translated, 1, "only the loop head got hot: {stats:?}");
+    }
+
+    /// The persistent cache records what got hot, and the next run compiles that code the first
+    /// time it runs; a debugger's writes stop the recording.
+    #[test]
+    fn code_hot_in_an_earlier_run_compiles_at_once() {
+        let store = crate::jit_cache::MemoryJitCacheStore::new();
+        let run = |stop_recording: bool| {
+            let cache = Arc::new(crate::jit_cache::PersistentCache::new(
+                Box::new(store.clone()),
+                1 << 20,
+            ));
+            let mut harness = Harness::new(&COUNTDOWN_LOOP);
+            assert!(harness.enable_jit());
+            let jit = harness.cpu.jit.as_ref().unwrap();
+            jit.set_compile_threshold(10);
+            jit.set_persistent_cache(Some(cache.clone()));
+            if stop_recording {
+                jit.stop_recording();
+            }
+            assert_eq!(harness.run(10_000), Stop::Halted);
+            assert_eq!(harness.cpu.gpr[1], 0);
+            let stats = harness.cpu.jit.as_ref().unwrap().stats();
+            assert!(cache.save());
+            (stats, cache.stats())
+        };
+        let (cold, cold_cache) = run(false);
+        assert!(cold.cold_steps >= 18, "{cold:?}");
+        assert_eq!(cold_cache.recorded, 1, "{cold_cache:?}");
+        let (warm, warm_cache) = run(true);
+        assert_eq!(warm_cache.hits, 1, "{warm_cache:?}");
+        assert_eq!(warm_cache.recorded, 0, "{warm_cache:?}");
+        // Only the entry instructions before the loop head (mov, then the first pass) and none of
+        // its ten runs while it got hot.
+        assert!(
+            warm.cold_steps < cold.cold_steps,
+            "{warm:?} against {cold:?}"
+        );
+        assert_eq!(warm.translated, cold.translated);
     }
 
     /// A cold block is interpreted to its end in one `step_block` (`Cpu::step_cold_block`), but

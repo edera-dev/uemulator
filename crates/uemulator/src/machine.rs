@@ -729,8 +729,8 @@ impl MachineConfig {
     /// and written whole at the end of the run, before a suspend writes its snapshot, and on
     /// `JitCacheHandle::save`. A block is reused only for the exact guest bytes it was compiled
     /// from, by the same build on the same kind of host; an image that does not fit is ignored.
-    /// Nothing of it goes into snapshots. Without a native JIT (the interpreter, WebAssembly) it
-    /// does nothing.
+    /// Nothing of it goes into snapshots. The WebAssembly backend keeps only which code was hot
+    /// (`jit/wasm_persist.rs`), and the interpreter nothing.
     pub fn jit_cache(
         mut self,
         store: impl crate::jit_cache::JitCacheStore + 'static,

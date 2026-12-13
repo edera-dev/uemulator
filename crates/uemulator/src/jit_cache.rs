@@ -111,14 +111,37 @@ pub struct JitCacheStats {
     pub ignored_file: bool,
 }
 
-#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+/// The native backends keep code (`jit/persist.rs`), the WebAssembly one which code was hot
+/// (`jit/wasm_persist.rs`).
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
 pub(crate) use crate::jit::PersistentCache;
 
-/// Builds without a native JIT have nothing to persist.
-#[cfg(not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+/// Builds without a JIT have nothing to persist.
+#[cfg(not(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+)))]
 pub(crate) struct PersistentCache;
 
-#[cfg(not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+#[cfg(not(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+)))]
 impl PersistentCache {
     pub(crate) fn new(_store: Box<dyn JitCacheStore>, _max_bytes: usize) -> PersistentCache {
         PersistentCache

@@ -29,6 +29,8 @@ mod emit_wasm;
 mod wasm;
 #[cfg(any(all(feature = "jit", target_arch = "wasm32"), test))]
 mod wasm_encode;
+#[cfg(all(feature = "jit", target_arch = "wasm32"))]
+mod wasm_persist;
 
 #[cfg(all(
     feature = "jit",
@@ -79,6 +81,8 @@ pub(crate) use persist::PersistentCache;
 pub(crate) use wasm::Jit;
 #[cfg(all(test, feature = "jit", target_arch = "wasm32"))]
 pub(crate) use wasm::JitStats;
+#[cfg(all(feature = "jit", target_arch = "wasm32"))]
+pub(crate) use wasm_persist::PersistentCache;
 
 /// Whether a writable+executable mapping can be created and run on this host.
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
