@@ -3,6 +3,7 @@ mod bootstrap;
 mod checkpoints;
 mod firmware;
 mod frontend;
+mod gpu;
 mod images;
 mod input;
 mod machines;
@@ -2139,6 +2140,9 @@ mod tests {
         assert_eq!(hardware(&[]).secure_boot, None);
         assert_eq!(hardware(&["--secure-boot"]).secure_boot, Some(true));
         assert_eq!(hardware(&["--secure-boot=false"]).secure_boot, Some(false));
+        assert_eq!(hardware(&[]).gpu, None);
+        assert_eq!(hardware(&["--gpu"]).gpu, Some(true));
+        assert_eq!(hardware(&["--gpu=false"]).gpu, Some(false));
         assert_eq!(
             error_kind(&["advanced", "boot", "--kernel", "k", "--disable-jit=maybe"]),
             ErrorKind::InvalidValue
