@@ -1,8 +1,8 @@
 //! virtio-gpu (virtio 1.2 section 5.7): the guest creates resources (host-side images), backs
 //! them with its own pages, copies pages into them (`TRANSFER_TO_HOST_2D`), points the one
 //! scanout at a resource and says which part changed (`RESOURCE_FLUSH`), which is when the
-//! `DisplayHandle` gets the pixels. No EDID, no blobs: Linux's `virtio_gpu` DRM driver runs its
-//! fbdev console and KMS desktops on what is left. Behaviour follows QEMU's
+//! `DisplayHandle` gets the pixels. An EDID (`edid.rs`) and no blobs: Linux's `virtio_gpu` DRM
+//! driver runs its fbdev console and KMS desktops on that. Behaviour follows QEMU's
 //! `hw/display/virtio-gpu.c`. With a `GpuLink` from the embedder the device also offers
 //! `VIRGL`, and the 3D commands go to the renderer behind it (`virgl.rs`).
 //!
@@ -419,8 +419,7 @@ impl VirtioGpu {
                 let accel = self.accel.as_mut().unwrap();
                 accel.execute(&header, body, chain, mem, resources)
             }
-            // 3D without a renderer, EDID and blobs are not offered; a driver that asks anyway
-            // is told.
+            // 3D without a renderer and blobs are not offered; a driver that asks anyway is told.
             _ => RESP_ERR_UNSPEC,
         };
         header.response(status)
