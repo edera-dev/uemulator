@@ -5849,10 +5849,8 @@ impl<'a> Gen<'a> {
             } else {
                 (insn.reg, insn.rm)
             };
-            self.asm.ldr(VALUE, CPU, xmm(from));
-            self.asm.ldr(SCRATCH_A, CPU, xmm(from) + XMM_HALF);
-            self.asm.str(VALUE, CPU, xmm(to));
-            self.asm.str(SCRATCH_A, CPU, xmm(to) + XMM_HALF);
+            self.load_lane(VECTOR_DST, xmm(from));
+            self.store_lane(VECTOR_DST, xmm(to));
             self.asm.bind(resume);
             self.live = None;
             return false;
@@ -5880,13 +5878,12 @@ impl<'a> Gen<'a> {
             }
             self.asm.stp_off(VALUE, SCRATCH_A, SCRATCH_B, 0);
         } else {
-            self.asm.ldp_off(VALUE, SCRATCH_A, SCRATCH_B, 0);
+            self.asm.ldr_q(VECTOR_DST, SCRATCH_B, 0);
             if self.ordered_memory {
                 // An acquire at any alignment (see `ordered_memory`).
                 self.asm.dmb_ishld();
             }
-            self.asm.str(VALUE, CPU, register);
-            self.asm.str(SCRATCH_A, CPU, register + XMM_HALF);
+            self.store_lane(VECTOR_DST, register);
         }
         self.asm.bind(resume);
         // The slow path's call clobbered host NZCV.
@@ -5896,8 +5893,8 @@ impl<'a> Gen<'a> {
 
     /// A lane-wise integer vector instruction (`VectorAlu`) on xmm registers, the source being a
     /// register or a 16-byte aligned memory operand (misaligned, page-crossing and gate failures
-    /// run in the interpreter, as for `vector_move`). The registers are loaded into v0 and v1
-    /// from `Cpu::xmm`, so nothing is live in host vector registers across instructions.
+    /// run in the interpreter, as for `vector_move`). Register operands come from the vector
+    /// cache (`VectorCache`).
     fn vector_alu(
         &mut self,
         insn: &Insn,
@@ -5912,8 +5909,8 @@ impl<'a> Gen<'a> {
             // The sign bit of every byte, gathered by the `sse2neon` sequence: shift each bit 7
             // down to bit 0 of its byte, then fold neighbouring bytes, words and dwords together
             // so each byte of the low and of the high half ends up holding its half's eight bits.
-            self.asm.ldr_q(VECTOR_SRC, CPU, xmm(insn.rm));
-            self.asm.vec_ushr(VECTOR_SRC, VECTOR_SRC, 8, 7);
+            let source = self.lane_source(xmm(insn.rm));
+            self.asm.vec_ushr(VECTOR_SRC, source, 8, 7);
             self.asm.vec_usra(VECTOR_SRC, VECTOR_SRC, 16, 7);
             self.asm.vec_usra(VECTOR_SRC, VECTOR_SRC, 32, 14);
             self.asm.vec_usra(VECTOR_SRC, VECTOR_SRC, 64, 28);
@@ -5925,9 +5922,10 @@ impl<'a> Gen<'a> {
             self.live = None;
             return false;
         }
-        self.asm.ldr_q(VECTOR_DST, CPU, xmm(insn.reg));
+        // Operands straight from their cache slots, read before the result is stored.
+        let mut operands = (self.lane_source(xmm(insn.reg)), VECTOR_SRC);
         if insn.md == MODRM_MOD_REGISTER {
-            self.asm.ldr_q(VECTOR_SRC, CPU, xmm(insn.rm));
+            operands.1 = self.lane_source(xmm(insn.rm));
         } else {
             self.effective_address(insn, next_rip, ADDRESS);
             // Every legacy-SSE form of these instructions needs a 16-byte aligned memory operand.
@@ -5943,22 +5941,23 @@ impl<'a> Gen<'a> {
             }
         }
         let lane = form.lane_log2;
-        let (base, size, destination, first, second) = match form.op {
-            VectorOp::And => (VEC_AND, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
+        let (destination, source) = operands;
+        let (base, size, first, second) = match form.op {
+            VectorOp::And => (VEC_AND, 0, destination, source),
             // bic computes its first operand & !second: src & !dst
-            VectorOp::AndNot => (VEC_BIC, 0, VECTOR_DST, VECTOR_SRC, VECTOR_DST),
-            VectorOp::Or => (VEC_ORR, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
-            VectorOp::Xor => (VEC_EOR, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
-            VectorOp::CompareEqual => (VEC_CMEQ, lane, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
-            VectorOp::MinUnsigned => (VEC_UMIN, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
-            VectorOp::MaxUnsigned => (VEC_UMAX, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
-            VectorOp::Add => (VEC_ADD, lane, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
-            VectorOp::Subtract => (VEC_SUB, lane, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
+            VectorOp::AndNot => (VEC_BIC, 0, source, destination),
+            VectorOp::Or => (VEC_ORR, 0, destination, source),
+            VectorOp::Xor => (VEC_EOR, 0, destination, source),
+            VectorOp::CompareEqual => (VEC_CMEQ, lane, destination, source),
+            VectorOp::MinUnsigned => (VEC_UMIN, 0, destination, source),
+            VectorOp::MaxUnsigned => (VEC_UMAX, 0, destination, source),
+            VectorOp::Add => (VEC_ADD, lane, destination, source),
+            VectorOp::Subtract => (VEC_SUB, lane, destination, source),
             VectorOp::MoveMask => unreachable!("handled above"),
             _ => unreachable!("not a `vector_alu` operation"),
         };
-        self.asm.vec_op(base, size, destination, first, second);
-        self.asm.str_q(VECTOR_DST, CPU, xmm(insn.reg));
+        self.asm.vec_op(base, size, VECTOR_DST, first, second);
+        self.store_lane(VECTOR_DST, xmm(insn.reg));
         self.asm.bind(resume);
         self.live = None;
         false

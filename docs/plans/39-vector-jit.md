@@ -59,17 +59,17 @@ The slots are caller-saved, so the cache is empty at every block entry and needs
 
 | Loop | Before | After |
 |---|---|---|
-| packed-fp | 40.5 | 4.9 |
+| packed-fp | 40.5 | 4.3 |
 | min-max | 36.9 | 4.2 |
 | sqrt-div | 38.9 | 4.2 |
 | convert (`cvtdq2ps`, `cvtps2dq`, `cvtsi2sd`, `cvttsd2si`, `cvtss2sd`, `cvtsd2ss`) | 116.8 | 4.1 |
 | fma (zmm, `vfmadd231ps`, `vmulps`, `vaddps`, `vfmadd231sd`) | 258 | 14.0 |
 
-The register cache's share of that: packed-fp 5.7 to 4.9, min-max 5.7 to 4.2, sqrt-div 4.6 to 4.2. What is left per instruction is mostly the domain checks (two compares per operand, one per result, the reduction and the branch), which the host-exact rule needs.
+The register cache's share of that: packed-fp 5.7 to 4.3, min-max 5.7 to 4.2, sqrt-div 4.6 to 4.2. What is left per instruction is mostly the domain checks (two compares per operand, one per result, the reduction and the branch), which the host-exact rule needs.
 
 ## Next
 
 - The register cache on x86-64 (xmm6-15 are callee-saved on Win64 and UEFI hosts and caller-saved on System V, so it would have to follow the same reload rule) and on wasm (v128 locals, which survive calls).
-- Through the cache on aarch64 too: `vector_alu`, `vector_move`, `whole_vector` and `scalar_float`, which still empty it.
+- Through the cache on aarch64 too: `whole_vector`, `vector_shift` and `scalar_float`, which still empty it.
 - x86-64 hosts: VEX/EVEX host encodings for 256- and 512-bit lanes when the host has AVX2/AVX-512 (detected like FMA), instead of 128-bit pieces.
 - EVEX compares into opmasks, vptestm, vpternlog, broadcasts (EVEX.b), variable shifts, pmovzx/sx, pinsr/pextr, movmskps/pd.
