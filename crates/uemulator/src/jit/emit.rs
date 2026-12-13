@@ -812,9 +812,6 @@ pub(crate) struct Gen<'a> {
     pub body_offset: u32,
     /// Label of the link entry's out-of-line exit, bound by `emit_slows`.
     link_entry_miss: Option<Label>,
-    /// The same label, kept after `emit_slows` takes the other: what the entry gate is patched
-    /// to jump to when the block is invalidated (`CompiledBlock::entry_gate`).
-    pub entry_gate_target: Option<Label>,
     /// Patchable slots of exits to fixed addresses in the block's own page, and of cross-page
     /// ones `resolve` found a page for.
     pub links: Vec<LinkSite>,
@@ -873,7 +870,6 @@ impl<'a> Gen<'a> {
             entry_rip: 0,
             body_offset: 0,
             link_entry_miss: None,
-            entry_gate_target: None,
             links: Vec::new(),
             resolve: &|_| None,
             cross_page_words: Vec::new(),
@@ -1149,7 +1145,6 @@ impl<'a> Gen<'a> {
         self.asm.ldrb(SCRATCH_A, CPU, BLOCK_EXIT_REQUESTED_OFFSET);
         self.asm.cbnz(SCRATCH_A, miss, false);
         self.link_entry_miss = Some(miss);
-        self.entry_gate_target = Some(miss);
     }
 
     /// Leaves the block because of a non-zero helper status already in x0; `insn_index` is the
@@ -7622,15 +7617,6 @@ impl<'a> Gen<'a> {
             self.link_entry();
         }
         self.body_offset = (self.asm.here() - self.asm.base()) as u32;
-        if self.addrs.chain != 0 {
-            // The entry gate (`CompiledBlock::entry_gate`): every way into the block runs it, and
-            // `Jit::invalidate_page` turns it into a branch to the link entry's miss exit. That is
-            // what lets the chain stub skip the validity table. A `nop` because aarch64 only
-            // promises a concurrently patched instruction is seen whole when both the old and the
-            // new one are `nop`/`b`/`bl` and a few others (ARM ARM B2.2.5, "concurrent
-            // modification and execution of instructions").
-            self.asm.nop();
-        }
         let mut paired_with_previous = false;
         for index in 0..count {
             if core::mem::take(&mut paired_with_previous) {
