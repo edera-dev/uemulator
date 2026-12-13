@@ -137,6 +137,10 @@ struct FpEnv {
     flush_to_zero: bool,
     underflow_masked: bool,
     flags: u32,
+    /// MXCSR already holds the precision flag and masks it, the steady state of float-heavy code:
+    /// whether this instruction is inexact cannot change MXCSR or raise anything, so the host
+    /// lanes skip working it out (`sse_host`). Every other flag is still computed exactly.
+    precision_sticky: bool,
 }
 
 impl FpEnv {
@@ -147,6 +151,8 @@ impl FpEnv {
             flush_to_zero: mxcsr & MXCSR_FTZ != 0,
             underflow_masked: mxcsr & MXCSR_UNDERFLOW_MASK != 0,
             flags: 0,
+            precision_sticky: mxcsr & FLAG_PRECISION != 0
+                && mxcsr & FLAG_PRECISION << MXCSR_MASK_SHIFT != 0,
         }
     }
 }
@@ -948,6 +954,7 @@ fn reciprocal(format: Format, bits: u64, square_root: bool) -> u64 {
         flush_to_zero: true,
         underflow_masked: true,
         flags: 0,
+        precision_sticky: false,
     };
     let one = (format.bias() as u64) << format.fraction_bits;
     let operand = if square_root {

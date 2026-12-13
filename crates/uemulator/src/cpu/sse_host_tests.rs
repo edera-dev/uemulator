@@ -779,3 +779,72 @@ fn integer_conversion_edges_match_the_soft_engine() {
         }
     }
 }
+
+/// With the precision flag already in MXCSR and masked (`FpEnv::precision_sticky`) the host lanes
+/// skip the exactness work: the result and every other flag still match the soft engine, and the
+/// precision flag they leave out is already set. With it set but unmasked, an inexact result is
+/// #XM, so it is still worked out exactly.
+#[test]
+fn a_sticky_masked_precision_flag_changes_only_the_precision_flag() {
+    const FMA_FORM: FmaForm = FmaForm::Form213;
+    let mut rng = XorShift(0x5851_f42d_4c95_7f2d);
+    let sticky_environments = environments().flat_map(|mxcsr| {
+        [
+            mxcsr | FLAG_PRECISION,
+            (mxcsr | FLAG_PRECISION) & !(FLAG_PRECISION << MXCSR_MASK_SHIFT),
+        ]
+    });
+    for mxcsr in sticky_environments {
+        let masked = mxcsr & FLAG_PRECISION << MXCSR_MASK_SHIFT != 0;
+        let compared_flags = if masked { !FLAG_PRECISION } else { !0 };
+        let check_sticky = |what: &dyn Fn() -> String,
+                            fast: &dyn Fn(&mut FpEnv) -> u128,
+                            soft: &dyn Fn(&mut FpEnv) -> u128| {
+            let (mut fast_env, mut soft_env) = (FpEnv::new(mxcsr), FpEnv::new(mxcsr));
+            let (fast_result, soft_result) = (fast(&mut fast_env), soft(&mut soft_env));
+            assert_eq!(
+                (fast_result, fast_env.flags & compared_flags),
+                (soft_result, soft_env.flags & compared_flags),
+                "{} under MXCSR {mxcsr:#x} (left: host path, right: soft engine)",
+                what()
+            );
+        };
+        for format in FORMATS {
+            let edges = edge_values(format);
+            for _ in 0..CASES / 16 {
+                let (mut dest, mut source) = (0u128, 0u128);
+                for k in 0..format.lanes() {
+                    let a = random_value(format, &mut rng, &edges);
+                    lane_put(&mut dest, format, k, a);
+                    lane_put(&mut source, format, k, partner(format, &mut rng, a, &edges));
+                }
+                for opcode in [0x51, 0x58, 0x59, 0x5c, 0x5e] {
+                    check_sticky(
+                        &|| format!("{} {opcode:#x} {dest:#x} {source:#x}", format_name(format)),
+                        &|env| host::packed_binary(env, format, opcode, dest, source),
+                        &|env| soft_packed_binary(env, format, opcode, dest, source),
+                    );
+                }
+                let (a, b) = (lane_get(dest, format, 0), lane_get(source, format, 0));
+                let c = random_value(format, &mut rng, &edges);
+                for operation in OPERATIONS {
+                    check_sticky(
+                        &|| format!("{} {operation:?} {a:#x} {b:#x}", format_name(format)),
+                        &|env| arithmetic(env, format, operation, a, b) as u128,
+                        &|env| soft_arithmetic(env, format, operation, a, b) as u128,
+                    );
+                }
+                check_sticky(
+                    &|| format!("{} fused {a:#x} {b:#x} {c:#x}", format_name(format)),
+                    &|env| {
+                        fused_lane(env, format, [a, b, c], FMA_FORM, false, FmaSign::Add) as u128
+                    },
+                    &|env| {
+                        soft_fused_lane(env, format, [a, b, c], FMA_FORM, false, FmaSign::Add)
+                            as u128
+                    },
+                );
+            }
+        }
+    }
+}
