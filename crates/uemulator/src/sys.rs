@@ -13,6 +13,28 @@ pub(crate) struct ExecMem {
     /// module made; dropping it hands the memory back, and the host `Drop` below leaves it alone.
     #[allow(dead_code)]
     supplied: Option<Box<dyn crate::CodeMemory>>,
+    /// A `Writable` scope is open: the thread holding the JIT's lock already lifted write
+    /// protection, so the writes below leave it alone. Only the lock holder writes, so only it
+    /// ever sees this set; a write made without the lock while another thread had a scope open
+    /// would skip lifting the protection for its own thread and fault.
+    writable: core::sync::atomic::AtomicBool,
+}
+
+/// Write protection lifted for the calling thread until dropped (`ExecMem::writable`).
+pub(crate) struct Writable<'a> {
+    memory: &'a ExecMem,
+    opened: bool,
+}
+
+impl Drop for Writable<'_> {
+    fn drop(&mut self) {
+        if self.opened {
+            self.memory
+                .writable
+                .store(false, core::sync::atomic::Ordering::Relaxed);
+            unsafe { imp::set_write_protect(true) };
+        }
+    }
 }
 
 // The mapping is owned by this value. It is shared between threads on purpose: they execute
@@ -32,11 +54,29 @@ impl ExecMem {
             ptr: memory.base(),
             len,
             supplied: Some(memory),
+            writable: core::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub fn base(&self) -> u64 {
         self.ptr as u64
+    }
+
+    /// Lifts write protection once for a run of writes (a translation and its link patches, an
+    /// invalidation's unlinks) instead of once per write: on macOS each lift and restore is a
+    /// `pthread_jit_write_protect_np`, about 25 ns a pair, and a boot makes over a million of
+    /// them. Only while holding the JIT's lock. Nested scopes are free.
+    pub fn writable(&self) -> Writable<'_> {
+        let opened = !self.writable.load(core::sync::atomic::Ordering::Relaxed);
+        if opened {
+            unsafe { imp::set_write_protect(false) };
+            self.writable
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+        Writable {
+            memory: self,
+            opened,
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -67,10 +107,9 @@ impl ExecMem {
         );
         unsafe {
             let target = self.ptr.add(offset) as *mut u32;
-            imp::set_write_protect(false);
+            let _writable = self.writable();
             core::sync::atomic::AtomicU32::from_ptr(target)
                 .store(word, core::sync::atomic::Ordering::Release);
-            imp::set_write_protect(true);
             imp::flush(target as *mut u8, core::mem::size_of::<u32>());
         }
     }
@@ -88,10 +127,9 @@ impl ExecMem {
         );
         unsafe {
             let target = self.ptr.add(offset) as *mut u64;
-            imp::set_write_protect(false);
+            let _writable = self.writable();
             core::sync::atomic::AtomicU64::from_ptr(target)
                 .store(value, core::sync::atomic::Ordering::Release);
-            imp::set_write_protect(true);
             imp::flush(target as *mut u8, core::mem::size_of::<u64>());
         }
     }
@@ -109,9 +147,9 @@ impl ExecMem {
             self.len
         );
         unsafe {
-            imp::set_write_protect(false);
+            let writable = self.writable();
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len());
-            imp::set_write_protect(true);
+            drop(writable);
             imp::flush(self.ptr.add(offset), bytes.len());
         }
     }
@@ -182,6 +220,7 @@ mod imp {
                 ptr: mapping as *mut u8,
                 len,
                 supplied: None,
+                writable: core::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -329,6 +368,7 @@ mod imp {
                 ptr: mapping as *mut u8,
                 len,
                 supplied: None,
+                writable: core::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -590,6 +630,30 @@ mod tests {
         assert_eq!(&all[8..12], 0x1122_3344u32.to_le_bytes());
         assert!(all[..8].iter().all(|&byte| byte == 0xff));
         assert!(all[12..].iter().all(|&byte| byte == 0xff));
+    }
+
+    /// Writes inside a scope, nested or not, land; closing the outer scope puts protection back
+    /// so a later write lifts it again on its own.
+    #[test]
+    fn writes_inside_nested_writable_scopes_land_and_the_scope_closes() {
+        let mem = mapping();
+        {
+            let _outer = mem.writable();
+            mem.write_word(0, 0x1111_1111);
+            {
+                let _inner = mem.writable();
+                mem.write_bytes(4, &[0x22; 4]);
+            }
+            assert!(mem.writable.load(core::sync::atomic::Ordering::Relaxed));
+            mem.write_u64(8, 0x3333_3333_3333_3333);
+        }
+        assert!(!mem.writable.load(core::sync::atomic::Ordering::Relaxed));
+        mem.write_word(16, 0x4444_4444);
+        let all = contents(&mem, 0, 20);
+        assert_eq!(&all[..4], 0x1111_1111u32.to_le_bytes());
+        assert_eq!(&all[4..8], [0x22; 4]);
+        assert_eq!(&all[8..16], 0x3333_3333_3333_3333u64.to_le_bytes());
+        assert_eq!(&all[16..20], 0x4444_4444u32.to_le_bytes());
     }
 
     #[test]
