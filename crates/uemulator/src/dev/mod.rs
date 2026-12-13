@@ -780,6 +780,8 @@ impl Devices {
         }
         let Some(mem) = mem else {
             self.deferred.push(source);
+            // Only the device thread drains `deferred`: wake it on release.
+            self.device_work = true;
             return;
         };
         let (request, pin) = match source {

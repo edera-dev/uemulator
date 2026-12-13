@@ -792,9 +792,13 @@ impl Cpu {
             let until_timer = timer_deadline.map(|at| at.saturating_sub(self.now_ns()));
             match until_timer {
                 Some(until) if until < TIMER_SPIN_NS => core::hint::spin_loop(),
-                Some(until) => Waker::wait(
-                    Duration::from_nanos(until * TIMER_PARK_PART.0 / TIMER_PARK_PART.1).min(sleep),
-                ),
+                Some(until) => {
+                    // The deadline is the guest's raw value: widen so it cannot overflow.
+                    let park = u128::from(until) * u128::from(TIMER_PARK_PART.0)
+                        / u128::from(TIMER_PARK_PART.1);
+                    let park = Duration::from_nanos(u64::try_from(park).unwrap_or(u64::MAX));
+                    Waker::wait(park.min(sleep))
+                }
                 None => Waker::wait(sleep),
             }
         };
@@ -1201,6 +1205,37 @@ mod tests {
         mover.join().unwrap();
         assert!(exit.is_none(), "never woke for its timer");
         assert_ne!(harness.cpu.attention() & ATTENTION_IRQ, 0);
+    }
+
+    #[test]
+    fn a_halt_with_a_far_future_tsc_deadline_does_not_overflow_the_park_time() {
+        const MSR_LVT_TIMER: u32 = 0x832;
+        const MSR_TSC_DEADLINE: u32 = 0x6e0;
+        const LVT_TSC_DEADLINE: u64 = 2 << 17;
+        let (mut harness, links, _now) = threaded_vcpu_with_a_timer();
+        harness
+            .cpu
+            .wrmsr(MSR_LVT_TIMER, TIMER_VECTOR as u64 | LVT_TSC_DEADLINE)
+            .unwrap();
+        harness
+            .cpu
+            .wrmsr(MSR_TSC_DEADLINE, 0x7fff_ffff_ffff_fffe)
+            .unwrap();
+        assert_eq!(links.timer_deadline(0), Some(0x7fff_ffff_ffff_fffe));
+        harness.cpu.eflags |= flags::IF;
+        harness.cpu.halted = true;
+        let stopper = std::thread::spawn({
+            let links = links.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(50));
+                links.request_exit(ExitReason::Stopped);
+            }
+        });
+        let began = std::time::Instant::now();
+        // Panics in a build with overflow checks when the park time is computed in a u64.
+        harness.cpu.wait_for_wake();
+        stopper.join().unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(40), "woke early");
     }
 
     #[test]
