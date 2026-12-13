@@ -795,7 +795,6 @@ fn strlen_style_scan_loop() {
 /// raises for them: #NM under CR0.TS, #UD without OSFXSR, #XM or #UD for an unmasked flag.
 #[test]
 fn sse_float_register_forms_match_the_interpreter_with_every_exception() {
-    use crate::cpu::CR0_TS;
     // addps xmm0, xmm1; mulpd xmm2, xmm3; subss xmm4, xmm5; divsd xmm6, xmm7; minps xmm0, xmm2
     // maxsd xmm1, xmm3; sqrtpd xmm5, xmm6; addsd xmm8, xmm9; hlt
     const FLOAT_OPS: [u8; 32] = [
@@ -894,7 +893,8 @@ fn prefetches_change_nothing_and_stay_inline() {
     seed_registers_and_memory(&mut jitted);
     jitted.cpu.helper_histogram = Some(Default::default());
     assert_eq!(jitted.run(1000), Stop::Halted);
-    if cfg!(target_arch = "aarch64") {
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    {
         for bytes in [&[0x0f, 0x18, 0x0b][..], &[0x0f, 0x0d, 0x0b]] {
             let key = crate::cpu::decode::decode(bytes).unwrap().histogram_key();
             let interpreted = jitted.cpu.helper_histogram.as_ref().unwrap().get(&key);
