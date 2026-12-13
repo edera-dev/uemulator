@@ -484,6 +484,8 @@ final class MachineModel: ObservableObject, ScreenInput {
         var settings = MachineSettings(kernel: Data(), initrd: Data())
         settings.disks = definition.disks
         settings.nvram = store.nvram(name)
+        settings.jitCache = store.jitCache(name)
+        settings.jitCacheMib = UInt32(clamping: definition.jitCacheMib)
         settings.memoryMib = UInt32(clamping: definition.memoryMib)
         settings.cpus = UInt32(clamping: definition.cpus)
         settings.serialConsole = definition.serialConsole

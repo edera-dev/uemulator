@@ -274,6 +274,9 @@ struct MachineSettingsView: View {
                 Text("Virtio (hvc0)").tag(false)
             }
             Toggle("JIT", isOn: $draft.jit)
+            if draft.jit {
+                jitCachePicker
+            }
             Toggle("IOMMU", isOn: $draft.iommu)
             Toggle("SMT", isOn: $draft.smt)
             if engine == .native {
@@ -282,6 +285,30 @@ struct MachineSettingsView: View {
             Toggle("Hardware RNG", isOn: $draft.rng)
             Toggle("Restart on Reboot", isOn: $draft.reboot)
         }
+    }
+
+    // docs/plans/40-jit-persistence.md. Only the native engine's JIT keeps a cache; the iOS
+    // interpreter and the WebKit engine leave it alone, so the setting stays for the CLI and macOS.
+    private var jitCachePicker: some View {
+        LabeledContent {
+            Picker("JIT Cache", selection: $draft.jitCacheMib) {
+                ForEach(MachineDefinition.jitCacheChoices(including: draft.jitCacheMib), id: \.self) {
+                    Text(MachineDefinition.jitCacheTitle($0)).tag($0)
+                }
+            }
+            .labelsHidden()
+        } label: {
+            Text("JIT Cache")
+            Text(jitCacheFooter)
+        }
+    }
+
+    private var jitCacheFooter: String {
+        #if os(iOS)
+        return "Kept for the Mac: iOS runs the interpreter."
+        #else
+        return engine == .native ? "Compiled code kept for the next boot." : "Used by the native engine only."
+        #endif
     }
 
     private func fileRow(_ title: String, systemImage: String, current: String?, picked: Binding<URL?>,

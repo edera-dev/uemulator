@@ -146,7 +146,9 @@ final class NativeEngine: MachineEngine, @unchecked Sendable {
         let nvram = settings.nvram.map { strdup($0.path) } ?? nil
         let suspendTo = settings.suspendTo.map { strdup($0.path) } ?? nil
         let resumeFrom = settings.resumeFrom.map { strdup($0.path) } ?? nil
+        let jitCache = settings.jitCache.map { strdup($0.path) } ?? nil
         defer {
+            free(jitCache)
             paths.forEach { free($0) }
             free(nvram)
             free(suspendTo)
@@ -176,7 +178,9 @@ final class NativeEngine: MachineEngine, @unchecked Sendable {
                                     display_width: 0, display_height: 0,
                                     log: NativeEngine.logCallback,
                                     suspend_path: suspendTo,
-                                    resume_path: resumeFrom)
+                                    resume_path: resumeFrom,
+                                    jit_cache_path: jitCache,
+                                    jit_cache_mib: settings.jitCacheMib)
                                 return ua_create(&config, NativeEngine.outputCallback, NativeEngine.exitCallback, context,
                                                  &error, error.count)
                             }

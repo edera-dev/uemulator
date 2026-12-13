@@ -130,6 +130,10 @@ struct MachineSettings {
     var disks: [DiskImage] = []
     // The machine's nvram.kv: UEFI variables and TPM state. Nil keeps them in memory.
     var nvram: URL?
+    // The machine's jit-cache.bin and its cap; nil or 0 keeps no compiled code between runs.
+    // Native engine only.
+    var jitCache: URL?
+    var jitCacheMib: UInt32 = 0
     // Where `suspend` writes the machine's snapshot, and one to resume from instead of booting
     // (deleted by the engine once the machine runs again: its disks then move on).
     var suspendTo: URL?
