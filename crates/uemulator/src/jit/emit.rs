@@ -3863,12 +3863,31 @@ impl<'a> Gen<'a> {
                 self.live = None;
             }
         }
+        self.branch_exits(taken, target, next_rip, retired, last);
+    }
+
+    /// `jrcxz`/`jecxz`: a jcc whose condition is the count register being zero, which `cbz` on
+    /// the pinned rcx tests without touching NZCV, so `live` still holds for what follows.
+    fn jrcxz(&mut self, insn: &Insn, target: u64, next_rip: u64, retired: u32, last: bool) {
+        if self.addrs.chain != 0 && last {
+            self.pay_icount(retired);
+        }
+        let taken = self.asm.label();
+        let rcx = pinned_host(RCX_INDEX).expect("rcx is pinned");
+        self.asm.cbz(rcx, taken, !insn.addr32);
+        self.branch_exits(taken, target, next_rip, retired, last);
+    }
+
+    /// The two ways out of a conditional branch whose taken side jumps to `taken`: a side exit
+    /// when the block goes on past it, else exits to both successors (icount already paid when
+    /// chaining, see `jcc`).
+    fn branch_exits(&mut self, taken: Label, target: u64, next_rip: u64, retired: u32, last: bool) {
         if !last {
             self.side_exits
                 .push((taken, target, retired, self.prepaid_insns));
             return;
         }
-        if chaining {
+        if self.addrs.chain != 0 {
             self.fixed_exit(next_rip);
             self.asm.bind(taken);
             self.fixed_exit(target);
@@ -4616,6 +4635,14 @@ impl<'a> Gen<'a> {
                 let target = next_rip.wrapping_add(insn.imm as u64);
                 let last = index + 1 == self.insns.len();
                 self.jcc((insn.op & 15) as u8, target, next_rip, retired, last);
+                self.inlined += 1;
+                return true;
+            }
+            // jrcxz rel8, or jecxz with 67
+            JRCXZ => {
+                let target = next_rip.wrapping_add(insn.imm as u64);
+                let last = index + 1 == self.insns.len();
+                self.jrcxz(&insn, target, next_rip, retired, last);
                 self.inlined += 1;
                 return true;
             }

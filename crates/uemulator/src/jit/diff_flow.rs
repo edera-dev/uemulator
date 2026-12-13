@@ -1150,3 +1150,45 @@ fn a_call_whose_return_address_is_on_the_next_page() {
     );
     check(&code);
 }
+
+/// jrcxz and jecxz (67), taken and not, at the end of a block and in its middle (blocks run on
+/// past it, as past a jcc), with live flags from a cmp before it read after it on both paths, and
+/// counts whose low 32 bits alone are zero, which jrcxz must not take and jecxz must.
+#[test]
+fn jrcxz_and_jecxz_match_over_counts() {
+    #[rustfmt::skip]
+    let forms: &[(&str, &[u8])] = &[
+        // cmp rax, rbx; jrcxz +2; inc eax; setz dl; setc dh; hlt
+        ("jrcxz", &[0x48, 0x39, 0xd8, 0xe3, 0x02, 0xff, 0xc0, 0x0f, 0x94, 0xc2, 0x0f, 0x92, 0xc6, 0xf4]),
+        // cmp rax, rbx; jecxz +2; inc eax; setz dl; setc dh; hlt
+        ("jecxz", &[0x48, 0x39, 0xd8, 0x67, 0xe3, 0x02, 0xff, 0xc0, 0x0f, 0x94, 0xc2, 0x0f, 0x92, 0xc6, 0xf4]),
+        // jrcxz +1; hlt; inc eax; hlt: the branch is the block's only instruction but the hlt
+        ("jrcxz, then hlt", &[0xe3, 0x01, 0xf4, 0xff, 0xc0, 0xf4]),
+        // top: jrcxz +8; dec rcx; add rax, rcx; jmp top; hlt: a loop that counts rcx down
+        ("jrcxz loop", &[0xe3, 0x08, 0x48, 0xff, 0xc9, 0x48, 0x01, 0xc8, 0xeb, 0xf6, 0xf4]),
+    ];
+    for (name, code) in forms {
+        for count in [
+            0u64,
+            1,
+            5,
+            0xffff_ffff,
+            0x1_0000_0000,
+            0x8000_0000_0000_0000,
+        ] {
+            if *name == "jrcxz loop" && count > 5 {
+                continue;
+            }
+            let result = std::panic::catch_unwind(|| {
+                check_hot_with(code, |harness| {
+                    seed_registers_and_memory(harness);
+                    harness.cpu.gpr[1] = count;
+                })
+            });
+            if let Err(panic) = result {
+                eprintln!("case `{name}`, rcx {count:#x}");
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+}

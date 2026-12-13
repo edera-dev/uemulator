@@ -3475,6 +3475,24 @@ impl<'a> Gen<'a> {
             self.a.jcc(NE, taken);
             self.a.bind(resume);
         }
+        self.branch_exits(taken, target, next, retired, last);
+    }
+
+    /// `jrcxz`/`jecxz`: a jcc whose condition is the count register being zero. The test
+    /// clobbers the host flags, so they stop mirroring the guest's (its lazy record is stored:
+    /// `flag_record_needed` counts the branch as a reader).
+    fn jrcxz(&mut self, insn: &Insn, target: u64, next: u64, retired: u32, last: bool) {
+        let taken = self.a.label();
+        self.ld_gpr(SCRATCH_C, GUEST_RCX);
+        self.a.test_rr(SCRATCH_C, SCRATCH_C, !insn.addr32);
+        self.a.jcc(E, taken);
+        self.live = false;
+        self.branch_exits(taken, target, next, retired, last);
+    }
+
+    /// The two ways out of a conditional branch whose taken side jumps to `taken`: a side exit
+    /// when the block goes on past it, else exits to both successors.
+    fn branch_exits(&mut self, taken: Label, target: u64, next: u64, retired: u32, last: bool) {
         if !last {
             self.side_exits
                 .push((taken, target, retired, self.prepaid_insns));
@@ -4153,6 +4171,14 @@ impl<'a> Gen<'a> {
                 let target = next.wrapping_add(insn.imm as u64);
                 let last = index + 1 == self.insns.len();
                 self.jcc((insn.op & 15) as u8, target, next, retired, last);
+                self.inlined += 1;
+                return true;
+            }
+            // jrcxz rel8, or jecxz with 67
+            JRCXZ => {
+                let target = next.wrapping_add(insn.imm as u64);
+                let last = index + 1 == self.insns.len();
+                self.jrcxz(&insn, target, next, retired, last);
                 self.inlined += 1;
                 return true;
             }
