@@ -3629,3 +3629,10 @@ mod tests {
         assert_eq!(core::mem::size_of::<TlbEntry>(), 32);
     }
 }
+
+/// The slicing-by-4 tables of the reflected CRC-32C (`crc32`), table 0 the byte table, for the
+/// WebAssembly JIT, which has no CRC instruction and looks bytes up in them by address.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn crc32c_tables() -> &'static [[u32; 256]; 4] {
+    &sse::ext::crypto::CRC32C_SLICED_TABLES
+}

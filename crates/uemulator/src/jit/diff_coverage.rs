@@ -1218,6 +1218,21 @@ fn cmpxchg16b_matches_the_interpreter_with_ordered_memory() {
     }
 }
 
+/// crc32 (`crc32_forms_match_over_values` in `diff_alu.rs` has the differential cases): the
+/// host's CRC-32C instruction on the native backends, a byte table on WebAssembly.
+#[test]
+#[cfg(feature = "jit")]
+fn crc32_runs_without_the_interpreter() {
+    assert_lowered(&[
+        &[0xf2, 0x0f, 0x38, 0xf0, 0xc3],
+        &[0xf2, 0x0f, 0x38, 0xf0, 0xc4],
+        &[0x66, 0xf2, 0x0f, 0x38, 0xf1, 0xc1],
+        &[0xf2, 0x44, 0x0f, 0x38, 0xf1, 0xd2],
+        &[0xf2, 0x49, 0x0f, 0x38, 0xf1, 0xc1],
+        &[0xf2, 0x4c, 0x0f, 0x38, 0xf1, 0x0b],
+    ]);
+}
+
 /// rol/ror r/m16, 8 (`rotate_word_by_eight_matches_over_values` in `diff_alu.rs` has the
 /// differential cases).
 #[test]
