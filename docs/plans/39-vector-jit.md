@@ -84,10 +84,7 @@ Each item names where the work goes and how to know it is right. The method thro
 
 ### Forms still interpreted or on the old paths
 
-- EVEX compares into opmasks (`vcmpps k`, `vpcmp*`), vptestm/vptestnm: the lane engine's `EvexKind` has no opmask destination. Add one (the result is a lane-wise mask packed into a `k` register, `Cpu::opmask`), then lower `fcmeq`-and-pack on aarch64 (`shrn`/`umov`), `movmskps` or `vpmovmskb` on x86-64, `bitmask` on wasm.
-- vpternlog: one `Shuffle`-like table per immediate (256 truth tables); aarch64 can do any of them as at most three of `and/orr/eor/bic/bsl`, x86-64 the same on SSE2, wasm with `v128.bitselect`. Generate the sequence from the immediate at compile time.
-- EVEX.b broadcasts and embedded rounding: `evex_lane_form` returns `None`. Broadcasts are a load of one element duplicated (`ld1r`, `movddup`/`pshufd`, `v128.load32_splat`); embedded rounding needs the MXCSR guard replaced by the instruction's own rounding mode, so only `{rn-sae}` can be host-exact.
-- Variable shifts (vpsllv/vpsrlv/vpsrav), pmovzx/pmovsx, pinsr/pextr (pinsrw today empties the cache and runs through its own path), movmskps/pd.
+- Lowered on aarch64 so far (each a classifier of its own in `vector.rs`, so a backend opts in by calling it; tests in `diff_vector_forms.rs`): movmskps/pd (`float_move_mask_form`), pinsr/pextr b/w/d/q legacy and VEX (`insert_extract_form`), pmovzx/sx (`extend_form`), vpsllv/vpsrlv/vpsrav d/q/w (`variable_shift_form`), EVEX compares and tests into opmasks for every element size and vcmpps/pd into k (`mask_compare_form`), vpternlogd/q (`ternary_logic_form`), and EVEX.b memory broadcasts on the d/q lane forms and the packed float forms (`evex_broadcast_form`, `float_broadcast_form`). Still to do: the same on x86-64 and wasm; EVEX pinsr/pextr, insertps/extractps, scalar vcmpss/sd into k, broadcasts on the packs and movddup-style forms.
 - FMA on wasm is interpreted by design: wasm has no fused multiply-add with one rounding outside relaxed SIMD, whose results may differ between engines. Leave it unless a deterministic `f64x2.fma` lands.
 - AES, CLMUL and the non-native `whole_vector` forms call a helper per instruction. aarch64 has `aese`/`aesmc` and `pmull`; x86-64 has AES-NI and PCLMULQDQ when the host has them (detect like FMA, `HostVectorFeatures`).
 

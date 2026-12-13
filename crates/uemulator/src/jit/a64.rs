@@ -139,6 +139,17 @@ pub const VEC_FNEG: u32 = 0x6ea0_f800;
 pub const VEC_FSQRT: u32 = 0x6ea1_f800;
 /// `cmeq vd, vn, #0` for `Asm::vec_unary`: integer lanes of `size` (2 = 4 x 32-bit, 3 = 2 x 64-bit).
 pub const VEC_CMEQ_ZERO: u32 = 0x4e20_9800;
+/// `orn vd.16b, vn.16b, vm.16b`: `vn | !vm`.
+pub const VEC_ORN: u32 = 0x4ee0_1c00;
+/// `bit vd.16b, vn.16b, vm.16b`: the bits of `vn` where `vm` is set, `vd`'s own elsewhere
+/// (`vm ? vn : vd`, unlike `VEC_BSL` the mask is not the destination).
+pub const VEC_BIT: u32 = 0x6ea0_1c00;
+/// Shifts of each lane of `vn` by the signed low byte of the same lane of `vm`: left when it is
+/// positive, right (logical for `USHL`, arithmetic for `SSHL`) when negative.
+pub const VEC_USHL: u32 = 0x6e20_4400;
+pub const VEC_SSHL: u32 = 0x4e20_4400;
+/// `neg` for `Asm::vec_unary`: two's complement negation per integer lane of `size`.
+pub const VEC_NEG: u32 = 0x6e20_b800;
 /// Shift amount of the shifted-register add.
 const IMM6_SHIFT: u32 = 10;
 /// MOVZ/MOVK/MOVN: 16-bit immediate, and which halfword it replaces (`hw` * 16 bits).
@@ -1128,6 +1139,75 @@ impl Asm {
         );
     }
 
+    /// `ushll vd, vn, #0` (`uxtl`) or `sshll` (`sxtl`, `signed`): the low half of `vn` (the high
+    /// half with `upper`, `ushll2`), lanes of `1 << source_size` bytes (0..=2), zero- or
+    /// sign-extended into lanes twice as wide filling `vd`.
+    pub fn vec_extend_long(
+        &mut self,
+        signed: bool,
+        source_size: u32,
+        upper: bool,
+        vd: u32,
+        vn: u32,
+    ) {
+        const SHIFT_LONG_UNSIGNED: u32 = 0x2f00_a400;
+        const SHIFT_LONG_SIGNED: u32 = 0x0f00_a400;
+        // immh is the source lane size in bits / 8 (immb, the shift, 0).
+        const IMMH_SHIFT: u32 = 19;
+        assert!(source_size <= 2);
+        let base = if signed {
+            SHIFT_LONG_SIGNED
+        } else {
+            SHIFT_LONG_UNSIGNED
+        };
+        self.put(
+            base | if upper { VEC_HIGH_HALF } else { 0 }
+                | (1 << source_size) << IMMH_SHIFT
+                | vn << RN_SHIFT
+                | vd,
+            Writes::Nothing,
+        );
+    }
+
+    /// `ld1r {vt.4s or .2d}, [rn]`: the `1 << size`-byte element at `rn` (`size` 2 or 3) in
+    /// every lane of `vt`.
+    pub fn ld1r(&mut self, size: u32, vt: u32, rn: u32) {
+        const SIZE_SHIFT: u32 = 10;
+        assert!(size <= 3);
+        self.put(
+            0x4d40_c000 | size << SIZE_SHIFT | rn << RN_SHIFT | vt,
+            Writes::Nothing,
+        );
+    }
+
+    /// `mov vd.<T>[index], wn/xn` (`ins`): the low `1 << size` bytes of general register `rn`
+    /// into element `index` of `vd`, the rest of `vd` kept.
+    pub fn ins_general(&mut self, vd: u32, rn: u32, size: u32, index: u32) {
+        assert!(size <= 3 && index < VECTOR_BYTES >> size);
+        self.put(
+            0x4e00_1c00 | Self::element_imm5(size, index) | rn << RN_SHIFT | vd,
+            Writes::Nothing,
+        );
+    }
+
+    /// `umov wd, vn.<T>[index]` (`xd` for 8-byte elements): element `index` of `vn`,
+    /// zero-extended, into general register `rd`.
+    pub fn umov_general(&mut self, rd: u32, vn: u32, size: u32, index: u32) {
+        const QUADWORD_FORM: u32 = 1 << 30;
+        assert!(size <= 3 && index < VECTOR_BYTES >> size);
+        let quadword = if size == 3 { QUADWORD_FORM } else { 0 };
+        self.put(
+            0x0e00_3c00 | quadword | Self::element_imm5(size, index) | vn << RN_SHIFT | rd,
+            Writes::Gp(rd),
+        );
+    }
+
+    /// imm5 of `ins`/`umov`: the lowest set bit gives the element size, the bits above it the
+    /// index.
+    fn element_imm5(size: u32, index: u32) -> u32 {
+        ((index << 1 | 1) << size) << VEC_SHIFT_IMMEDIATE_SHIFT
+    }
+
     /// `umaxv bd, vn.16b`: the largest byte of `vn` in the low byte of `vd`, the rest zeroed.
     pub fn umaxv_bytes(&mut self, vd: u32, vn: u32) {
         self.put(0x6e30_a800 | vn << RN_SHIFT | vd, Writes::Nothing);
@@ -1748,6 +1828,37 @@ mod encoding_tests {
             a.vec_unary(VEC_XTN, 2, 0, 1); // xtn v0.2s, v1.2d
             a.vec_unary(VEC_FCVTN | VEC_UPPER_HALF, 0, 0, 1); // fcvtn2 v0.4s, v1.2d
             a.vec_unary(VEC_XTN | VEC_UPPER_HALF, 2, 0, 1); // xtn2 v0.4s, v1.2d
+            a.vec_op(VEC_ORN, 0, 0, 1, 2); // orn v0.16b, v1.16b, v2.16b
+            a.vec_op(VEC_BIT, 0, 0, 1, 2); // bit v0.16b, v1.16b, v2.16b
+            a.vec_op(VEC_USHL, 0, 0, 1, 2); // ushl v0.16b, v1.16b, v2.16b
+            a.vec_op(VEC_USHL, 1, 0, 1, 2); // ushl v0.8h
+            a.vec_op(VEC_USHL, 3, 0, 1, 2); // ushl v0.2d
+            a.vec_op(VEC_SSHL, 2, 0, 1, 2); // sshl v0.4s
+            a.vec_op(VEC_SSHL, 3, 0, 1, 2); // sshl v0.2d
+            a.vec_unary(VEC_NEG, 2, 0, 1); // neg v0.4s, v1.4s
+            a.vec_unary(VEC_NEG, 3, 0, 1); // neg v0.2d
+            a.vec_unary(VEC_NEG, 1, 0, 1); // neg v0.8h
+            a.vec_extend_long(false, 0, false, 0, 1); // ushll v0.8h, v1.8b, #0
+            a.vec_extend_long(false, 1, false, 0, 1); // ushll v0.4s, v1.4h, #0
+            a.vec_extend_long(false, 2, false, 0, 1); // ushll v0.2d, v1.2s, #0
+            a.vec_extend_long(true, 0, false, 0, 1); // sshll v0.8h, v1.8b, #0
+            a.vec_extend_long(true, 1, false, 0, 1); // sshll v0.4s, v1.4h, #0
+            a.vec_extend_long(true, 2, false, 0, 1); // sshll v0.2d, v1.2s, #0
+            a.vec_extend_long(false, 0, true, 0, 1); // ushll2 v0.8h, v1.16b, #0
+            a.vec_extend_long(true, 2, true, 0, 1); // sshll2 v0.2d, v1.4s, #0
+            a.ld1r(2, 16, 4); // ld1r {v16.4s}, [x4]
+            a.ld1r(3, 16, 4); // ld1r {v16.2d}, [x4]
+            a.ld1r(2, 1, 4); // ld1r {v1.4s}, [x4]
+            a.ins_general(0, 6, 0, 5); // mov v0.b[5], w6
+            a.ins_general(0, 6, 1, 3); // mov v0.h[3], w6
+            a.ins_general(0, 6, 2, 2); // mov v0.s[2], w6
+            a.ins_general(0, 6, 3, 1); // mov v0.d[1], x6
+            a.umov_general(6, 1, 0, 7); // umov w6, v1.b[7]
+            a.umov_general(6, 1, 1, 5); // umov w6, v1.h[5]
+            a.umov_general(6, 1, 2, 3); // umov w6, v1.s[3]
+            a.umov_general(6, 1, 3, 1); // umov x6, v1.d[1]
+            a.vec_op(VEC_CMHI, 3, 0, 1, 2); // cmhi v0.2d, v1.2d, v2.2d
+            a.vec_op(VEC_CMTST, 1, 0, 1, 2); // cmtst v0.8h, v1.8h, v2.8h
         });
         assert_eq!(
             code,
@@ -1834,6 +1945,37 @@ mod encoding_tests {
                 0x0ea1_2820,
                 0x4e61_6820,
                 0x4ea1_2820,
+                0x4ee2_1c20,
+                0x6ea2_1c20,
+                0x6e22_4420,
+                0x6e62_4420,
+                0x6ee2_4420,
+                0x4ea2_4420,
+                0x4ee2_4420,
+                0x6ea0_b820,
+                0x6ee0_b820,
+                0x6e60_b820,
+                0x2f08_a420,
+                0x2f10_a420,
+                0x2f20_a420,
+                0x0f08_a420,
+                0x0f10_a420,
+                0x0f20_a420,
+                0x6f08_a420,
+                0x4f20_a420,
+                0x4d40_c890,
+                0x4d40_cc90,
+                0x4d40_c881,
+                0x4e0b_1cc0,
+                0x4e0e_1cc0,
+                0x4e14_1cc0,
+                0x4e18_1cc0,
+                0x0e0f_3c26,
+                0x0e16_3c26,
+                0x0e1c_3c26,
+                0x4e18_3c26,
+                0x6ee2_3420,
+                0x4e62_8c20,
             ]
         );
     }
