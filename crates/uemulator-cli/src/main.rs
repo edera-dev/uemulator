@@ -2136,6 +2136,19 @@ mod tests {
         assert_eq!(hardware(&[]).tpm, None);
         assert_eq!(hardware(&["--tpm"]).tpm, Some(true));
         assert_eq!(hardware(&["--tpm=false"]).tpm, Some(false));
+        assert_eq!(hardware(&[]).disable_jit_persist, None);
+        assert_eq!(
+            hardware(&["--disable-jit-persist"]).disable_jit_persist,
+            Some(true)
+        );
+        assert_eq!(
+            hardware(&["--disable-jit-persist=false"]).disable_jit_persist,
+            Some(false)
+        );
+        assert_eq!(
+            hardware(&["--jit-cache-size", "64"]).jit_cache_size,
+            Some(64)
+        );
         assert_eq!(hardware(&[]).secure_boot, None);
         assert_eq!(hardware(&["--secure-boot"]).secure_boot, Some(true));
         assert_eq!(hardware(&["--secure-boot=false"]).secure_boot, Some(false));
