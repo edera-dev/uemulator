@@ -1,7 +1,7 @@
 // The render module (crates/uemulator-render-web: uemulator-virgl's renderer in WebAssembly) and
 // its WebGL2 binding (gl.js), behind one object. render.js drives it on the page, and
 // hack/wasm/boot.mjs under Node on gl.js's null context. No DOM here.
-import { createGlBinding } from "./gl.js";
+import { ERRORS_LOGGED_PER_CALL, createGlBinding } from "./gl.js";
 import { COMPLETION, RECORD, encodeCompletion } from "./gpu.js";
 
 // The module's display event records (records.rs's EVENT_*).
@@ -13,10 +13,17 @@ const padded = (length) => (length + 3) & ~3;
 
 export class VirglRenderer {
   // `source` is what WebAssembly.instantiate takes (bytes or a compiled module), or a Response
-  // for instantiateStreaming. `log(text)` hears the renderer's warnings.
-  static async load(source, gl, log) {
+  // for instantiateStreaming. `log(text)` hears the renderer's warnings, and with `debug` the GL
+  // calls WebGL refused (gl.js's checkErrors), a few of each.
+  static async load(source, gl, log, debug = false) {
     let instance = null;
-    const binding = createGlBinding(gl, () => instance.exports.memory);
+    const logged = new Map();
+    const checkErrors = (name, args, error) => {
+      const count = (logged.get(name) ?? 0) + 1;
+      logged.set(name, count);
+      if (count <= ERRORS_LOGGED_PER_CALL) log(`GL error 0x${error.toString(16)} from ${name}(${args.join(", ")})`);
+    };
+    const binding = createGlBinding(gl, () => instance.exports.memory, debug ? checkErrors : null);
     const imports = {
       gl: binding.imports,
       host: {

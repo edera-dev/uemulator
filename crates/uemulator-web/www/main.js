@@ -773,6 +773,9 @@ const canvas = $("screen");
 // ?gpu gives the guest a 3D GPU (virgl, docs/plans/25-gpu-3d.md) drawn by a render worker of its
 // own onto the canvas over the screen (render.js: uemulator-virgl's renderer over WebGL2).
 const GPU_REQUESTED = new URLSearchParams(location.search).has("gpu");
+// ?gpu=debug has the render worker check WebGL's error after every call and log the calls that
+// failed (gl.js's checkErrors), at a cost in speed.
+const GPU_DEBUG = new URLSearchParams(location.search).get("gpu") === "debug";
 let renderWorker = null;
 // Screenshots asked of the render worker, by id, until it answers.
 const screenshotsAsked = new Map();
@@ -805,7 +808,7 @@ function startRenderer(shared) {
         screenshotsAsked.delete(data.id);
       }
     };
-    renderWorker.postMessage({ type: "start", canvas: offscreen, commands, completions, control: shared }, [offscreen]);
+    renderWorker.postMessage({ type: "start", canvas: offscreen, commands, completions, control: shared, debug: GPU_DEBUG }, [offscreen]);
   });
 }
 

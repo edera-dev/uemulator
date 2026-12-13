@@ -5,7 +5,7 @@
 // returns to its event loop, and a WebGL canvas in a worker shows its frame only when that
 // worker does.
 //
-// The page sends { type: "start", canvas, commands, completions, control } and gets back
+// The page sends { type: "start", canvas, commands, completions, control, debug } and gets back
 // { type: "ready", limits, renderer } (what uw_set_gpu takes: the limits end with the renderer's
 // feature bits) or { type: "failed", message }; then { type: "scanout", active, width, height }
 // whenever the guest's scanout moves to a 3D resource or away from one (or GL is lost, which
@@ -193,7 +193,7 @@ async function start(data) {
   try {
     const module = await fetch(new URL("./uemulator_render_web.wasm", import.meta.url));
     if (!module.ok) throw new Error(`${module.url}: ${module.status}`);
-    renderer = await VirglRenderer.load(module, gl, log);
+    renderer = await VirglRenderer.load(module, gl, log, data.debug);
   } catch (error) {
     postMessage({ type: "failed", message: `the renderer module did not load: ${error?.message ?? error}` });
     return;

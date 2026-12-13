@@ -49,11 +49,17 @@ const PIXEL_ARRAYS = new Map([
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
+// How many failures of one import checkErrors' caller should log before it goes quiet.
+export const ERRORS_LOGGED_PER_CALL = 5;
+
 // The imports for `gl` (a WebGL2RenderingContext or createNullContext()). `memory()` returns the
 // module's WebAssembly.Memory, which exists only once the module is instantiated with these.
 // Returns { imports, object(name), forget() }: `object` is the WebGL object behind a name (for
 // the blit render.js does), `forget` drops every name after webglcontextlost.
-export function createGlBinding(gl, memory) {
+// With `checkErrors(name, args, error)`, every import asks getError after its call and reports a
+// failure there: for finding the call a renderer bug makes WebGL refuse, as WebGL itself only
+// logs to a worker's console, which the page does not show.
+export function createGlBinding(gl, memory, checkErrors = null) {
   // Name -> WebGL object; freed names are reused, so the table stays as small as what is alive.
   let objects = [null];
   let free = [];
@@ -273,6 +279,18 @@ export function createGlBinding(gl, memory) {
       pendingString = new Uint8Array(0);
     },
   };
+
+  if (checkErrors) {
+    for (const [name, call] of Object.entries(imports)) {
+      if (name === "gl_get_error") continue;
+      imports[name] = (...args) => {
+        const result = call(...args);
+        const error = gl.getError();
+        if (error !== NO_ERROR) checkErrors(name, args, error);
+        return result;
+      };
+    }
+  }
 
   return {
     imports,
