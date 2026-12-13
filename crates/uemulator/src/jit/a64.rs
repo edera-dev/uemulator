@@ -75,6 +75,70 @@ pub const VEC_CMHI: u32 = 0x6e20_3400;
 pub const VEC_CMHS: u32 = 0x6e20_3c00;
 pub const VEC_CMGT: u32 = 0x4e20_3400;
 pub const VEC_CMGE: u32 = 0x4e20_3c00;
+/// Signed and unsigned lane minimum and maximum (`VEC_UMIN`, `VEC_UMAX` above).
+pub const VEC_SMIN: u32 = 0x4e20_6c00;
+pub const VEC_SMAX: u32 = 0x4e20_6400;
+/// Saturating add and subtract, signed (`SQ*`) and unsigned (`UQ*`).
+pub const VEC_SQADD: u32 = 0x4e20_0c00;
+pub const VEC_UQADD: u32 = 0x6e20_0c00;
+pub const VEC_SQSUB: u32 = 0x4e20_2c00;
+pub const VEC_UQSUB: u32 = 0x6e20_2c00;
+/// `(vn + vm + 1) >> 1` per unsigned lane, without overflow: pavgb/pavgw.
+pub const VEC_URHADD: u32 = 0x6e20_1400;
+/// The low half of each lane product (no 64-bit lanes).
+pub const VEC_MUL: u32 = 0x4e20_9c00;
+/// Adjacent pairs of the 32 bytes `vm:vn` added (lanes of `vn` first).
+pub const VEC_ADDP: u32 = 0x4e20_bc00;
+/// The odd-numbered lanes of `vn` then of `vm` (the high halves of products of double width).
+pub const VEC_UZP2: u32 = 0x4e00_5800;
+/// Widening multiplies of the low half of `vn` and `vm` into lanes twice as wide (`size` the
+/// source lane), and the `2` forms of the high half: `VEC_SMULL | VEC_HIGH_HALF`.
+pub const VEC_SMULL: u32 = 0x0e20_c000;
+pub const VEC_UMULL: u32 = 0x2e20_c000;
+/// Q = 1: the `2` (upper half) form of a widening or narrowing instruction.
+pub const VEC_HIGH_HALF: u32 = 0x4000_0000;
+/// Two-register miscellaneous forms for `Asm::vec_unary` (`size` the lane, or for the narrowing
+/// ones the destination lane): absolute value, extract-narrow (truncating), signed saturating
+/// narrow and signed-to-unsigned saturating narrow. The narrowing ones write the low half of
+/// `vd` (the rest cleared) or, with `VEC_HIGH_HALF`, the high half (the low kept).
+pub const VEC_ABS: u32 = 0x4e20_b800;
+pub const VEC_XTN: u32 = 0x0e21_2800;
+pub const VEC_SQXTN: u32 = 0x0e21_4800;
+pub const VEC_SQXTUN: u32 = 0x2e21_2800;
+/// Floating-point three-register forms for `Asm::vec_op`, whose `size` is 0 for 4 singles and
+/// 1 for 2 doubles (bit 22 alone; bit 23 belongs to the opcode). `VEC_FCMGT` is vn > vm, all
+/// ones where true and false for a NaN.
+pub const VEC_FADD: u32 = 0x4e20_d400;
+pub const VEC_FSUB: u32 = 0x4ea0_d400;
+pub const VEC_FMUL: u32 = 0x6e20_dc00;
+pub const VEC_FDIV: u32 = 0x6e20_fc00;
+pub const VEC_FCMGT: u32 = 0x6ea0_e400;
+pub const VEC_FCMEQ: u32 = 0x4e20_e400;
+pub const VEC_FCMGE: u32 = 0x6e20_e400;
+/// Fused multiply-accumulate: `vd += vn * vm` (`FMLA`) and `vd -= vn * vm` (`FMLS`), one rounding.
+pub const VEC_FMLA: u32 = 0x4e20_cc00;
+pub const VEC_FMLS: u32 = 0x4ea0_cc00;
+/// Conversions for `Asm::vec_unary`, `size` 0 for 32-bit lanes and 1 for 64-bit ones: signed
+/// integers to floats (`SCVTF`, nearest-even), floats to signed integers toward zero (`FCVTZS`)
+/// or nearest-even (`FCVTNS`), both saturating out of range.
+pub const VEC_SCVTF: u32 = 0x4e21_d800;
+pub const VEC_FCVTZS: u32 = 0x4ea1_b800;
+pub const VEC_FCVTNS: u32 = 0x4e21_a800;
+/// Widening and narrowing forms for `Asm::vec_unary` with `size` 0: `sxtl vd.2d, vn.2s` (the
+/// low two signed dwords to quadwords), `fcvtl vd.2d, vn.2s` (the low two singles to doubles)
+/// and `fcvtn vd.2s, vn.2d` (two doubles to singles in the low half, the high half cleared).
+pub const VEC_SXTL_DWORDS: u32 = 0x0f20_a400;
+/// The Q bit of `VEC_FCVTN` and `VEC_XTN`: `fcvtn2` and `xtn2` write the high half of `vd`,
+/// keeping the low one.
+pub const VEC_UPPER_HALF: u32 = 1 << 30;
+pub const VEC_FCVTL: u32 = 0x0e61_7800;
+pub const VEC_FCVTN: u32 = 0x0e61_6800;
+/// `fneg` for `Asm::vec_unary` (only the sign bit changes, NaNs included).
+pub const VEC_FNEG: u32 = 0x6ea0_f800;
+/// `fsqrt` for `Asm::vec_unary`, `size` as for the floating-point `vec_op` forms.
+pub const VEC_FSQRT: u32 = 0x6ea1_f800;
+/// `cmeq vd, vn, #0` for `Asm::vec_unary`: integer lanes of `size` (2 = 4 x 32-bit, 3 = 2 x 64-bit).
+pub const VEC_CMEQ_ZERO: u32 = 0x4e20_9800;
 /// Shift amount of the shifted-register add.
 const IMM6_SHIFT: u32 = 10;
 /// MOVZ/MOVK/MOVN: 16-bit immediate, and which halfword it replaces (`hw` * 16 bits).
@@ -1032,6 +1096,92 @@ impl Asm {
         );
     }
 
+    /// A two-register vector operation (`VEC_ABS`, `VEC_XTN`, `VEC_SQXTN`, `VEC_SQXTUN`, which
+    /// may carry `VEC_HIGH_HALF`), lane `size` as for `vec_op`.
+    pub fn vec_unary(&mut self, base: u32, size: u32, vd: u32, vn: u32) {
+        self.put(
+            base | size << VEC_SIZE_SHIFT | vn << RN_SHIFT | vd,
+            Writes::Nothing,
+        );
+    }
+
+    /// `sshr vd.<T>, vn.<T>, #shift`: arithmetic right shift per lane, shift 1..=lane_bits.
+    pub fn vec_sshr(&mut self, vd: u32, vn: u32, lane_bits: u32, shift: u32) {
+        self.vec_shift_right(0x4f00_0400, vd, vn, lane_bits, shift);
+    }
+
+    /// `ldr bt/ht/st/dt, [rn, #off]`: `1 << log2` bytes (0..=3) into the low end of vector
+    /// register `vt`, the rest zeroed; `off` a multiple of the size.
+    pub fn ldr_vector_scalar(&mut self, log2: u32, vt: u32, rn: u32, off: u32) {
+        const SIZE_SHIFT: u32 = 30;
+        assert!(log2 <= 3 && off.is_multiple_of(1 << log2) && off >> log2 <= IMM12_MASK);
+        self.put(
+            0x3d40_0000 | log2 << SIZE_SHIFT | (off >> log2) << IMM12_SHIFT | rn << RN_SHIFT | vt,
+            Writes::Nothing,
+        );
+    }
+
+    /// `umaxv bd, vn.16b`: the largest byte of `vn` in the low byte of `vd`, the rest zeroed.
+    pub fn umaxv_bytes(&mut self, vd: u32, vn: u32) {
+        self.put(0x6e30_a800 | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// `fmov wd, sn` (`double` false) or `fmov xd, dn`: the low 32 or 64 bits of vector register
+    /// `vn` into a general register.
+    pub fn fmov_general_from_vector(&mut self, rd: u32, vn: u32, double: bool) {
+        let base = if double { 0x9e66_0000 } else { 0x1e26_0000 };
+        self.put(base | vn << RN_SHIFT | rd, Writes::Gp(rd));
+    }
+    /// `mov vd.s[0], vn.s[0]` (`double` false) or `mov vd.d[0], vn.d[0]`: the low element of
+    /// `vn` into the low element of `vd`, the rest of `vd` kept.
+    pub fn insert_low_element(&mut self, vd: u32, vn: u32, double: bool) {
+        let base = if double { 0x6e08_0400 } else { 0x6e04_0400 };
+        self.put(base | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+
+    /// `fcmp sn, sm` (`double` false) or `fcmp dn, dm`: NZCV from comparing the low elements.
+    pub fn fcmp_scalar(&mut self, vn: u32, vm: u32, double: bool) {
+        let base = if double { 0x1e60_2000 } else { 0x1e20_2000 };
+        self.put(base | vm << RM_SHIFT | vn << RN_SHIFT, Writes::Nothing);
+    }
+    /// `scvtf sd/dd, wn/xn`: the signed integer in `rn` (`wide`: all 64 bits, else the low 32)
+    /// to a single or `double`, rounded by FPCR (nearest-even).
+    pub fn scvtf(&mut self, vd: u32, rn: u32, double: bool, wide: bool) {
+        let base = 0x1e22_0000 | (double as u32) << 22 | (wide as u32) << 31;
+        self.put(base | rn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// `fcvtzs` (`truncate`, toward zero) or `fcvtns` (nearest-even) of the single or `double`
+    /// in `vn` into general register `rd` (`wide`: 64 bits, else 32 zero-extended); out of range
+    /// saturates, unlike x86.
+    pub fn float_to_signed(&mut self, rd: u32, vn: u32, double: bool, wide: bool, truncate: bool) {
+        let base = if truncate { 0x1e38_0000 } else { 0x1e20_0000 };
+        let base = base | (double as u32) << 22 | (wide as u32) << 31;
+        self.put(base | vn << RN_SHIFT | rd, Writes::Gp(rd));
+    }
+    /// `fcvt dd, sn` (`widen`) or `fcvt sd, dn`.
+    pub fn fcvt_scalar(&mut self, vd: u32, vn: u32, widen: bool) {
+        let base = if widen { 0x1e22_c000 } else { 0x1e62_4000 };
+        self.put(base | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// `fmov sd, wn`: the low 32 bits of `rn` into vector register `vd`, the rest zeroed.
+    pub fn fmov_s_w(&mut self, vd: u32, rn: u32) {
+        self.put(0x1e27_0000 | rn << RN_SHIFT | vd, Writes::Nothing);
+    }
+
+    /// `ldr qt, label`: the 16 bytes at an 8-byte aligned label (a `literal_pair`).
+    pub fn ldr_q_literal(&mut self, vt: u32, label: Label) {
+        self.fixes.push((self.code.len(), label, Fixup::Imm19));
+        self.put(0x9c00_0000 | vt, Writes::Nothing);
+    }
+
+    /// `tbl vd.16b, {vn.16b, vn+1.16b}, vm.16b`: byte `k` of `vd` is byte `vm[k]` of the 32
+    /// bytes `vn+1:vn` (0 past 31).
+    pub fn tbl2(&mut self, vd: u32, vn: u32, vm: u32) {
+        self.put(
+            0x4e00_2000 | vm << RM_SHIFT | vn << RN_SHIFT | vd,
+            Writes::Nothing,
+        );
+    }
+
     /// `ushr vd.16b, vn.16b, #shift` and the accumulating `usra`, per lane of `lane_bits` (8, 16,
     /// 32 or 64) bits, shift 1..=lane_bits.
     pub fn vec_ushr(&mut self, vd: u32, vn: u32, lane_bits: u32, shift: u32) {
@@ -1503,6 +1653,182 @@ mod encoding_tests {
         build(&mut a);
         a.finish();
         a.code
+    }
+
+    #[test]
+    fn lane_engine_vector_forms_match_the_assembler() {
+        // The words are clang's (`clang -target aarch64-apple-macos`) for the comments.
+        let code = assemble(|a| {
+            a.vec_op(VEC_SMIN, 0, 0, 1, 2); // smin v0.16b, v1.16b, v2.16b
+            a.vec_op(VEC_SMAX, 1, 0, 1, 2); // smax v0.8h, v1.8h, v2.8h
+            a.vec_op(VEC_SQADD, 0, 0, 1, 2);
+            a.vec_op(VEC_UQADD, 1, 0, 1, 2);
+            a.vec_op(VEC_SQSUB, 0, 0, 1, 2);
+            a.vec_op(VEC_UQSUB, 1, 0, 1, 2);
+            a.vec_op(VEC_URHADD, 0, 0, 1, 2);
+            a.vec_op(VEC_MUL, 2, 0, 1, 2); // mul v0.4s, v1.4s, v2.4s
+            a.vec_op(VEC_ADDP, 2, 0, 2, 3); // addp v0.4s, v2.4s, v3.4s
+            a.vec_op(VEC_UZP2, 1, 0, 2, 3); // uzp2 v0.8h, v2.8h, v3.8h
+            a.vec_op(VEC_SMULL, 1, 2, 0, 1); // smull v2.4s, v0.4h, v1.4h
+            a.vec_op(VEC_SMULL | VEC_HIGH_HALF, 1, 3, 0, 1); // smull2 v3.4s, v0.8h, v1.8h
+            a.vec_op(VEC_UMULL, 2, 0, 2, 3); // umull v0.2d, v2.2s, v3.2s
+            a.vec_unary(VEC_ABS, 1, 0, 1); // abs v0.8h, v1.8h
+            a.vec_unary(VEC_XTN, 2, 2, 0); // xtn v2.2s, v0.2d
+            a.vec_unary(VEC_SQXTN, 0, 2, 0); // sqxtn v2.8b, v0.8h
+            a.vec_unary(VEC_SQXTN | VEC_HIGH_HALF, 0, 2, 1); // sqxtn2 v2.16b, v1.8h
+            a.vec_unary(VEC_SQXTUN, 1, 2, 0); // sqxtun v2.4h, v0.4s
+            a.vec_unary(VEC_SQXTUN | VEC_HIGH_HALF, 1, 2, 1); // sqxtun2 v2.8h, v1.4s
+            a.vec_sshr(0, 1, 32, 3); // sshr v0.4s, v1.4s, #3
+            a.ldr_vector_scalar(0, 3, 1, 5); // ldr b3, [x1, #5]
+            a.ldr_vector_scalar(1, 3, 1, 6);
+            a.ldr_vector_scalar(2, 3, 1, 8);
+            a.ldr_vector_scalar(3, 3, 1, 16);
+            a.tbl2(0, 0, 2); // tbl v0.16b, {v0.16b, v1.16b}, v2.16b
+            a.vec_op(VEC_FADD, 0, 0, 1, 2); // fadd v0.4s, v1.4s, v2.4s
+            a.vec_op(VEC_FADD, 1, 0, 1, 2); // fadd v0.2d, v1.2d, v2.2d
+            a.vec_op(VEC_FSUB, 0, 0, 1, 2);
+            a.vec_op(VEC_FSUB, 1, 0, 1, 2);
+            a.vec_op(VEC_FMUL, 0, 0, 1, 2);
+            a.vec_op(VEC_FMUL, 1, 0, 1, 2);
+            a.vec_op(VEC_FDIV, 0, 0, 1, 2);
+            a.vec_op(VEC_FDIV, 1, 0, 1, 2);
+            a.vec_op(VEC_FCMGT, 0, 0, 1, 2);
+            a.vec_op(VEC_FCMGT, 1, 0, 1, 2);
+            a.vec_unary(VEC_FSQRT, 0, 0, 1); // fsqrt v0.4s, v1.4s
+            a.vec_unary(VEC_FSQRT, 1, 0, 1);
+            a.vec_unary(VEC_CMEQ_ZERO, 2, 0, 1); // cmeq v0.4s, v1.4s, #0
+            a.vec_unary(VEC_CMEQ_ZERO, 3, 0, 1);
+            a.umaxv_bytes(0, 1); // umaxv b0, v1.16b
+            a.fmov_general_from_vector(0, 1, false); // fmov w0, s1
+            a.fmov_general_from_vector(0, 1, true); // fmov x0, d1
+            a.insert_low_element(0, 1, false); // mov v0.s[0], v1.s[0]
+            a.insert_low_element(0, 1, true); // mov v0.d[0], v1.d[0]
+            a.vec_op(VEC_FMLA, 0, 0, 1, 2); // fmla v0.4s, v1.4s, v2.4s
+            a.vec_op(VEC_FMLA, 1, 0, 1, 2);
+            a.vec_op(VEC_FMLS, 0, 0, 1, 2);
+            a.vec_op(VEC_FMLS, 1, 0, 1, 2);
+            a.vec_unary(VEC_FNEG, 0, 0, 1); // fneg v0.4s, v1.4s
+            a.vec_unary(VEC_FNEG, 1, 0, 1);
+            a.fcmp_scalar(0, 1, false); // fcmp s0, s1
+            a.fcmp_scalar(0, 1, true);
+            a.scvtf(4, 5, true, true); // scvtf d4, x5
+            a.scvtf(4, 5, true, false);
+            a.scvtf(4, 5, false, true);
+            a.scvtf(4, 5, false, false);
+            a.float_to_signed(5, 4, true, true, true); // fcvtzs x5, d4
+            a.float_to_signed(5, 4, true, false, true);
+            a.float_to_signed(5, 4, false, true, true);
+            a.float_to_signed(5, 4, false, false, true);
+            a.float_to_signed(5, 4, true, true, false); // fcvtns x5, d4
+            a.float_to_signed(5, 4, true, false, false);
+            a.float_to_signed(5, 4, false, true, false);
+            a.float_to_signed(5, 4, false, false, false);
+            a.fcvt_scalar(4, 4, true); // fcvt d4, s4
+            a.fcvt_scalar(4, 4, false);
+            a.fmov_s_w(4, 5); // fmov s4, w5
+            a.vec_op(VEC_FCMEQ, 0, 0, 1, 2); // fcmeq v0.4s, v1.4s, v2.4s
+            a.vec_op(VEC_FCMGE, 0, 0, 1, 2);
+            a.vec_op(VEC_FCMEQ, 1, 0, 1, 2); // fcmeq v0.2d
+            a.vec_unary(VEC_SCVTF, 0, 0, 1); // scvtf v0.4s, v1.4s
+            a.vec_unary(VEC_SCVTF, 1, 0, 1);
+            a.vec_unary(VEC_FCVTZS, 0, 0, 1);
+            a.vec_unary(VEC_FCVTZS, 1, 0, 1);
+            a.vec_unary(VEC_FCVTNS, 0, 0, 1);
+            a.vec_unary(VEC_FCVTNS, 1, 0, 1);
+            a.vec_unary(VEC_SXTL_DWORDS, 0, 0, 1); // sxtl v0.2d, v1.2s
+            a.vec_unary(VEC_FCVTL, 0, 0, 1); // fcvtl v0.2d, v1.2s
+            a.vec_unary(VEC_FCVTN, 0, 0, 1); // fcvtn v0.2s, v1.2d
+            a.vec_unary(VEC_XTN, 2, 0, 1); // xtn v0.2s, v1.2d
+            a.vec_unary(VEC_FCVTN | VEC_UPPER_HALF, 0, 0, 1); // fcvtn2 v0.4s, v1.2d
+            a.vec_unary(VEC_XTN | VEC_UPPER_HALF, 2, 0, 1); // xtn2 v0.4s, v1.2d
+        });
+        assert_eq!(
+            code,
+            [
+                0x4e22_6c20,
+                0x4e62_6420,
+                0x4e22_0c20,
+                0x6e62_0c20,
+                0x4e22_2c20,
+                0x6e62_2c20,
+                0x6e22_1420,
+                0x4ea2_9c20,
+                0x4ea3_bc40,
+                0x4e43_5840,
+                0x0e61_c002,
+                0x4e61_c003,
+                0x2ea3_c040,
+                0x4e60_b820,
+                0x0ea1_2802,
+                0x0e21_4802,
+                0x4e21_4822,
+                0x2e61_2802,
+                0x6e61_2822,
+                0x4f3d_0420,
+                0x3d40_1423,
+                0x7d40_0c23,
+                0xbd40_0823,
+                0xfd40_0823,
+                0x4e02_2000,
+                0x4e22_d420,
+                0x4e62_d420,
+                0x4ea2_d420,
+                0x4ee2_d420,
+                0x6e22_dc20,
+                0x6e62_dc20,
+                0x6e22_fc20,
+                0x6e62_fc20,
+                0x6ea2_e420,
+                0x6ee2_e420,
+                0x6ea1_f820,
+                0x6ee1_f820,
+                0x4ea0_9820,
+                0x4ee0_9820,
+                0x6e30_a820,
+                0x1e26_0020,
+                0x9e66_0020,
+                0x6e04_0420,
+                0x6e08_0420,
+                0x4e22_cc20,
+                0x4e62_cc20,
+                0x4ea2_cc20,
+                0x4ee2_cc20,
+                0x6ea0_f820,
+                0x6ee0_f820,
+                0x1e21_2000,
+                0x1e61_2000,
+                0x9e62_00a4,
+                0x1e62_00a4,
+                0x9e22_00a4,
+                0x1e22_00a4,
+                0x9e78_0085,
+                0x1e78_0085,
+                0x9e38_0085,
+                0x1e38_0085,
+                0x9e60_0085,
+                0x1e60_0085,
+                0x9e20_0085,
+                0x1e20_0085,
+                0x1e22_c084,
+                0x1e62_4084,
+                0x1e27_00a4,
+                0x4e22_e420,
+                0x6e22_e420,
+                0x4e62_e420,
+                0x4e21_d820,
+                0x4e61_d820,
+                0x4ea1_b820,
+                0x4ee1_b820,
+                0x4e21_a820,
+                0x4e61_a820,
+                0x0f20_a420,
+                0x0e61_7820,
+                0x0e61_6820,
+                0x0ea1_2820,
+                0x4e61_6820,
+                0x4ea1_2820,
+            ]
+        );
     }
 
     #[track_caller]

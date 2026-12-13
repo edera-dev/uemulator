@@ -36,6 +36,11 @@ use core::mem::{offset_of, size_of};
 
 use super::blocks::{SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::helpers::*;
+use super::vector::{
+    CompareRelation, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED, ElementShift, FloatForm,
+    FloatOp, MXCSR_HOST_EXACT, MXCSR_HOST_EXACT_BITS, SINGLE_INFINITY_DOUBLED,
+    SINGLE_MIN_NORMAL_DOUBLED, Shuffle, ShuffleOperand, ShuffleSource, float_form, legacy_form,
+};
 use super::wasm_encode::{
     BLOCK_I64, BLOCK_TYPE, BLOCK_VOID, Calls, Code, Function, LINK_TYPE, import, op, simd,
     table_module_of_type,
@@ -97,6 +102,7 @@ const XMM_HALF: u32 = XMM_SIZE / 2;
 /// Legacy-SSE 128-bit memory operands must be aligned to this.
 const VECTOR_ALIGNMENT: i64 = XMM_SIZE as i64;
 const XCR0: u32 = offset_of!(Cpu, xcr0) as u32;
+const MXCSR: u32 = offset_of!(Cpu, mxcsr) as u32;
 /// What `Cpu::evex_gate` requires of XCR0: the SSE, AVX and AVX-512 state components.
 const XCR0_EVEX_STATE: u64 = XCR0_SSE | XCR0_AVX | XCR0_AVX512;
 /// What `Cpu::vex_gate` requires of XCR0.
@@ -130,6 +136,15 @@ const VPCMP_FALSE: u8 = 3;
 const VPCMP_TRUE: u8 = 7;
 /// The bits of an i8x16.bitmask: one per byte of a 128-bit lane.
 const LANE_MASK_BITS: i64 = 16;
+/// i8x16.shuffle indices that take bytes 2-3 of every dword of both operands: the high words of
+/// two i32x4 products (pmulhw).
+const HIGH_WORDS_OF_DWORDS: [u8; 16] = [2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31];
+/// i8x16.shuffle indices that put dwords 0 and 2 of the first operand in dwords 0 and 1
+/// (pmuludq multiplies those); the upper half is a don't-care.
+const EVEN_DWORDS_DOWN: [u8; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11];
+/// A `vector::Shuffle` index past this picks a zero byte; i8x16.shuffle has no such index, so
+/// those bytes are cleared with a v128.and after it.
+const SHUFFLE_INDICES: u8 = 32;
 /// `66 0f 6e` (movd/movq xmm, r/m) and `66 0f 7e` (movd/movq r/m, xmm).
 const MOVD_TO_VECTOR: u16 = 0x16e;
 const MOVD_FROM_VECTOR: u16 = 0x17e;
@@ -184,6 +199,19 @@ const SCRATCH_B: u32 = 11;
 /// The carry-in of an inc/dec, which keep CF and record it in `lazy_src`.
 const CARRY: u32 = 12;
 const I64_LOCALS: u32 = 10;
+/// v128 locals, which only a block that uses them declares (`Gen::vector_locals`): a module
+/// with one does not validate on an engine without SIMD. They hold a lane-engine instruction's
+/// operand lanes (`Gen::lane_alu`, `Gen::shuffle_lane`), a memory operand of at most one
+/// lane, read once (`Gen::lane_rearrange`), and the floating-point forms' refused elements and
+/// per-lane results (`Gen::float_vector`); nothing lives in them across instructions.
+const VECTOR_FIRST: u32 = 13;
+const VECTOR_SECOND: u32 = 14;
+const VECTOR_MEMORY: u32 = 15;
+const VECTOR_REFUSED: u32 = 16;
+/// `VECTOR_RESULTS + lane` for the four 128-bit lanes of a zmm register.
+const VECTOR_RESULTS: u32 = 17;
+const V128_LOCALS: u32 = VECTOR_RESULTS + VECTOR_LANES - VECTOR_FIRST;
+const _: () = assert!(VECTOR_FIRST == 1 + I32_LOCALS + I64_LOCALS);
 
 const GUEST_RAX: u8 = 0;
 const GUEST_RCX: u8 = 1;
@@ -334,6 +362,8 @@ pub(crate) struct CompiledBlock {
     pub inlined: u32,
     /// Flag records the block leaves out because a later instruction overwrites them.
     pub flag_records_skipped: u32,
+    /// `V128_LOCALS` when the body uses them, else 0 (see `VECTOR_FIRST`).
+    pub v128_locals: u32,
 }
 
 /// A register operand is its number plus whether it is the high byte of a legacy register.
@@ -499,6 +529,8 @@ pub(crate) struct Gen<'a> {
     evex_gated: bool,
     /// The same for `Cpu::vex_gate`, which the AVX-512 gate implies and the SSE one does not.
     vex_gated: bool,
+    /// The block uses the v128 locals (`VECTOR_FIRST`...), so its function declares them.
+    vector_locals: bool,
 }
 
 impl<'a> Gen<'a> {
@@ -521,6 +553,7 @@ impl<'a> Gen<'a> {
             sse_gated: false,
             evex_gated: false,
             vex_gated: false,
+            vector_locals: false,
         }
     }
 
@@ -829,14 +862,15 @@ impl<'a> Gen<'a> {
             .mem(op::I64_STORE, ICOUNT);
     }
 
-    /// Pushes an i32 that is 1 when `Cpu::sse` (with `gate`, `Cpu::vex_gate` or `Cpu::evex_gate`)
-    /// would let a vector instruction run, and returns true; returns false, pushing nothing, when
-    /// an earlier instruction of the block checked it already.
+    /// Pushes an i32 that is 1 when `Cpu::sse` (`None` or `VectorGate::Sse`; with `Avx`,
+    /// `Cpu::vex_gate`, with `Avx512`, `Cpu::evex_gate`) would let a vector instruction run, and
+    /// returns true; returns false, pushing nothing, when an earlier instruction of the block
+    /// checked it already.
     fn vector_gate(&mut self, gate: Option<VectorGate>) -> bool {
-        if let Some(gate) = gate {
+        if let Some(gate) = gate.filter(|&gate| gate != VectorGate::Sse) {
             let (gated, state) = match gate {
                 VectorGate::Avx512 => (self.evex_gated, XCR0_EVEX_STATE),
-                VectorGate::Avx => (self.vex_gated || self.evex_gated, XCR0_VEX_STATE),
+                _ => (self.vex_gated || self.evex_gated, XCR0_VEX_STATE),
             };
             if gated {
                 return false;
@@ -909,7 +943,7 @@ impl<'a> Gen<'a> {
         let lanes = bytes / LANE_BYTES;
         let lane = |register: u8, lane: u32| vector_lane_offset(register, lane) as u32;
         let zero_upper = |generator: &mut Self, register: u8| {
-            if gate.is_none() {
+            if matches!(gate, None | Some(VectorGate::Sse)) {
                 return;
             }
             for upper in lanes..VECTOR_LANES {
@@ -1120,35 +1154,63 @@ impl<'a> Gen<'a> {
             .simd_mem(simd::V128_LOAD, vector_lane_offset(register, lane) as u32);
     }
 
-    /// Applies a lane-wise `VectorOp` to the two v128 on the stack (first, second).
-    fn vector_op(&mut self, operation: VectorOp, lane_log2: u32) {
-        let opcode = match operation {
-            VectorOp::And => simd::V128_AND,
-            // v128.andnot is first & !second and the x86 forms want !first & second: the callers
-            // push the operands the other way round and emit it themselves
-            VectorOp::AndNot => unreachable!("emitted by the caller"),
-            VectorOp::Or => simd::V128_OR,
-            VectorOp::Xor => simd::V128_XOR,
-            VectorOp::CompareEqual => {
-                [simd::I8X16_EQ, simd::I16X8_EQ, simd::I32X4_EQ][lane_log2 as usize]
+    /// Pushes `VECTOR_FIRST op VECTOR_SECOND` (`VectorOp`, lanes of `1 << lane_log2` bytes),
+    /// for one of the forms `lane_form_inline` accepts.
+    fn lane_alu(&mut self, operation: VectorOp, lane_log2: u32) {
+        if let Some(opcode) = single_lane_op(operation, lane_log2) {
+            self.c
+                .local_get(VECTOR_FIRST)
+                .local_get(VECTOR_SECOND)
+                .simd(opcode);
+            return;
+        }
+        match operation {
+            // v128.andnot is first & !second and the x86 forms want !first & second
+            VectorOp::AndNot => {
+                self.c
+                    .local_get(VECTOR_SECOND)
+                    .local_get(VECTOR_FIRST)
+                    .simd(simd::V128_ANDNOT);
             }
-            VectorOp::MinUnsigned8 => simd::I8X16_MIN_U,
-            VectorOp::MaxUnsigned8 => simd::I8X16_MAX_U,
-            VectorOp::Add => [
-                simd::I8X16_ADD,
-                simd::I16X8_ADD,
-                simd::I32X4_ADD,
-                simd::I64X2_ADD,
-            ][lane_log2 as usize],
-            VectorOp::Subtract => [
-                simd::I8X16_SUB,
-                simd::I16X8_SUB,
-                simd::I32X4_SUB,
-                simd::I64X2_SUB,
-            ][lane_log2 as usize],
-            VectorOp::MoveMask => unreachable!("pmovmskb is not lane-wise"),
-        };
-        self.c.simd(opcode);
+            VectorOp::MultiplyHighSigned | VectorOp::MultiplyHighUnsigned => {
+                // The 32-bit products of the low and of the high four words, then the high word
+                // of each
+                let (low, high) = if operation == VectorOp::MultiplyHighSigned {
+                    (
+                        simd::I32X4_EXTMUL_LOW_I16X8_S,
+                        simd::I32X4_EXTMUL_HIGH_I16X8_S,
+                    )
+                } else {
+                    (
+                        simd::I32X4_EXTMUL_LOW_I16X8_U,
+                        simd::I32X4_EXTMUL_HIGH_I16X8_U,
+                    )
+                };
+                for half in [low, high] {
+                    self.c
+                        .local_get(VECTOR_FIRST)
+                        .local_get(VECTOR_SECOND)
+                        .simd(half);
+                }
+                self.c.shuffle(HIGH_WORDS_OF_DWORDS);
+            }
+            VectorOp::MultiplyEvenUnsigned | VectorOp::MultiplyEvenSigned => {
+                // The even dwords (the low one of each quadword) of each operand moved down to
+                // the low two, multiplied into quadwords
+                for operand in [VECTOR_FIRST, VECTOR_SECOND] {
+                    self.c
+                        .local_get(operand)
+                        .local_get(operand)
+                        .shuffle(EVEN_DWORDS_DOWN);
+                }
+                self.c.simd(if operation == VectorOp::MultiplyEvenSigned {
+                    simd::I64X2_EXTMUL_LOW_I32X4_S
+                } else {
+                    simd::I64X2_EXTMUL_LOW_I32X4_U
+                });
+            }
+            _ => unreachable!("{operation:?} at {lane_log2} is not lowered (`lane_form_inline`)"),
+        }
     }
 
     /// Pushes the vector mask of write-mask bits for 128-bit lane `lane` of an instruction with
@@ -1221,16 +1283,410 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// The instructions of `evex_form` that need wasm SIMD: masked moves into a register,
-    /// lane-wise logic, arithmetic and compares into a vector (`reg = vvvv op rm`) with or
-    /// without a write mask, the byte compares and tests into an opmask register (ANDed with the
-    /// write mask), broadcasts from a general register and vpmovmskb, from a register or a memory
-    /// operand inside one page. Each 128-bit lane's byte comparison becomes 16 mask bits through
-    /// i8x16.bitmask. A masked load reads the whole vector inside the page the TLB vouches for,
-    /// which cannot fault, so the elements the mask drops are read and discarded; anything else
-    /// (a page crossing, a TLB miss, a misaligned aligned move, a failing gate) runs in the
-    /// interpreter. Every source lane is read before its destination lane is written, so a
-    /// destination that is also a source is fine. Returns true for a store to memory.
+    /// Pushes 128-bit lane `source.lane` of an operand of a lane-engine instruction: a register
+    /// (`EvexForm::first`, or ModRM.rm) or the memory operand at `SLOT`. A memory operand of at
+    /// most one lane was read into `VECTOR_MEMORY` (`lane_rearrange`) and is always lane 0.
+    fn push_operand_lane(&mut self, insn: &Insn, form: &EvexForm, source: ShuffleSource) {
+        let lane = source.lane as u32;
+        match source.operand {
+            ShuffleOperand::First => self.push_register_lane(form.first(insn), lane),
+            ShuffleOperand::Second if insn.md == MODRM_MOD_REGISTER => {
+                self.push_register_lane(insn.rm, lane);
+            }
+            ShuffleOperand::Second if form.memory_bytes <= LANE_BYTES => {
+                self.c.local_get(VECTOR_MEMORY);
+            }
+            ShuffleOperand::Second => {
+                self.c
+                    .local_get(SLOT)
+                    .simd_mem(simd::V128_LOAD, lane * LANE_BYTES);
+            }
+        }
+    }
+
+    /// Pushes destination lane `lane` of `shuffle`: i8x16.shuffle of its two source lanes, with
+    /// the table's zero entries pointed at byte 0 and cleared by a v128.and. A table that reads
+    /// one source (or two the same) loads it once and shuffles it with itself.
+    fn shuffle_lane(&mut self, insn: &Insn, form: &EvexForm, shuffle: &Shuffle, lane: usize) {
+        let table = shuffle.tables[lane];
+        let kept: [bool; LANE_BYTES as usize] = table.map(|index| index < SHUFFLE_INDICES);
+        if !kept.contains(&true) {
+            self.c.v128_const(0);
+            return;
+        }
+        let [first, other] = shuffle.sources[lane];
+        if first == other || shuffle.first_only(lane) || shuffle.second_only(lane) {
+            let only = if shuffle.second_only(lane) {
+                other
+            } else {
+                first
+            };
+            self.push_operand_lane(insn, form, only);
+            self.c.local_tee(VECTOR_FIRST).local_get(VECTOR_FIRST);
+        } else {
+            self.push_operand_lane(insn, form, first);
+            self.push_operand_lane(insn, form, other);
+        }
+        self.c
+            .shuffle(table.map(|index| if index < SHUFFLE_INDICES { index } else { 0 }));
+        if shuffle.zeroes(lane) {
+            let mask = kept
+                .iter()
+                .enumerate()
+                .filter(|&(_, &kept)| kept)
+                .fold(0u128, |mask, (byte, _)| {
+                    mask | (u8::MAX as u128) << (u8::BITS * byte as u32)
+                });
+            self.c.v128_const(mask).simd(simd::V128_AND);
+        }
+    }
+
+    /// The shuffles, shifts by an immediate and absolute values (`EvexKind::Shuffle`, `Shift`,
+    /// `Absolute`), inside the branch `begin_vector_access` opened. Every destination lane is
+    /// computed onto the stack (each above a `CPU` for its store) before any is written, because
+    /// the cross-lane shuffles (vpermq, vperm2i128, vinserti128) may read a lane of the
+    /// destination after another lane of it would have been written; the stores then go from the
+    /// top lane down, so a masked commit still reads its own lane's old value. A memory operand of
+    /// at most one lane (the broadcasts, vinserti128) is read once into `VECTOR_MEMORY`,
+    /// exactly `memory_bytes` of it, zero-extended.
+    fn lane_rearrange(&mut self, insn: &Insn, form: &EvexForm, lanes: u32) {
+        /// The byte and word broadcasts read one element by splatting it, then keep the low one.
+        const LOW_BYTE: u128 = u8::MAX as u128;
+        const LOW_WORD: u128 = u16::MAX as u128;
+        if insn.md != MODRM_MOD_REGISTER && form.memory_bytes <= LANE_BYTES {
+            self.c.local_get(SLOT);
+            match form.memory_bytes {
+                1 => {
+                    self.c
+                        .simd_mem(simd::V128_LOAD8_SPLAT, 0)
+                        .v128_const(LOW_BYTE)
+                        .simd(simd::V128_AND);
+                }
+                2 => {
+                    self.c
+                        .simd_mem(simd::V128_LOAD16_SPLAT, 0)
+                        .v128_const(LOW_WORD)
+                        .simd(simd::V128_AND);
+                }
+                4 => {
+                    self.c.simd_mem(simd::V128_LOAD32_ZERO, 0);
+                }
+                8 => {
+                    self.c.simd_mem(simd::V128_LOAD64_ZERO, 0);
+                }
+                _ => {
+                    self.c.simd_mem(simd::V128_LOAD, 0);
+                }
+            }
+            self.c.local_set(VECTOR_MEMORY);
+        }
+        for lane in 0..lanes {
+            let second = ShuffleSource {
+                operand: ShuffleOperand::Second,
+                lane: lane as u8,
+            };
+            self.c.local_get(CPU);
+            match form.kind {
+                EvexKind::Shuffle(shuffle) => {
+                    self.shuffle_lane(insn, form, &shuffle, lane as usize);
+                }
+                EvexKind::Shift {
+                    shift,
+                    element_log2,
+                    count,
+                } => {
+                    // The classifier keeps `count` inside the element, where wasm's shift
+                    // (which takes it modulo the width) agrees with x86's.
+                    let opcode = shift_opcode(shift, element_log2)
+                        .expect("`lane_form_inline` accepted the width");
+                    self.push_operand_lane(insn, form, second);
+                    self.c.i32_const(count as i32).simd(opcode);
+                }
+                EvexKind::Absolute { lane_log2 } => {
+                    let opcode =
+                        absolute_opcode(lane_log2).expect("`lane_form_inline` accepted the width");
+                    self.push_operand_lane(insn, form, second);
+                    self.c.simd(opcode);
+                }
+                _ => unreachable!("not a rearranging lane form: {:?}", form.kind),
+            }
+        }
+        let destination = form.destination(insn);
+        for lane in (0..lanes).rev() {
+            self.commit_lane(insn, form.element_log2, destination, lane);
+        }
+        if !form.keeps_upper_lanes() {
+            self.zero_vector_lanes(destination, lanes);
+        }
+    }
+
+    /// Pushes a mask of the elements of the v128 on the stack (i32x4 for singles, i64x2 for
+    /// doubles) where `element - bias`, wrapping, is unsigned above `bound` (or below it, with
+    /// `below`). i64x2 compares only signed, so for doubles both sides have their sign bit
+    /// flipped first, which turns the signed order into the unsigned one.
+    fn unsigned_compare(&mut self, double: bool, bias: u64, bound: u64, below: bool) {
+        const DOUBLE_SIGN: u64 = 1 << 63;
+        let splat = |value: u64| {
+            if double {
+                value as u128 * (1 | 1 << u64::BITS)
+            } else {
+                (value as u32) as u128 * 0x0000_0001_0000_0001_0000_0001_0000_0001
+            }
+        };
+        if bias != 0 {
+            self.c.v128_const(splat(bias)).simd(if double {
+                simd::I64X2_SUB
+            } else {
+                simd::I32X4_SUB
+            });
+        }
+        if double {
+            self.c
+                .v128_const(splat(DOUBLE_SIGN))
+                .simd(simd::V128_XOR)
+                .v128_const(splat(bound ^ DOUBLE_SIGN))
+                .simd(if below {
+                    simd::I64X2_LT_S
+                } else {
+                    simd::I64X2_GT_S
+                });
+        } else {
+            self.c.v128_const(splat(bound)).simd(if below {
+                simd::I32X4_LT_U
+            } else {
+                simd::I32X4_GT_U
+            });
+        }
+    }
+
+    /// ORs into `VECTOR_REFUSED` the elements of v128 local `local` outside the host-exact
+    /// domain (see `float_vector`), on its bits shifted left by one, which drops the sign: an
+    /// operand (`result` false) that is denormal, or for min and max (`rounds` false) a NaN; a
+    /// result that is zero, denormal, the smallest normal, infinite or NaN.
+    fn refuse_outside_domain(&mut self, local: u32, double: bool, rounds: bool, result: bool) {
+        let (min_normal, infinity) = if double {
+            (DOUBLE_MIN_NORMAL_DOUBLED, DOUBLE_INFINITY_DOUBLED)
+        } else {
+            (
+                SINGLE_MIN_NORMAL_DOUBLED as u64,
+                SINGLE_INFINITY_DOUBLED as u64,
+            )
+        };
+        let shift_left = if double {
+            simd::I64X2_SHL
+        } else {
+            simd::I32X4_SHL
+        };
+        let doubled = |generator: &mut Self| {
+            generator
+                .c
+                .local_get(VECTOR_REFUSED)
+                .local_get(local)
+                .i32_const(1)
+                .simd(shift_left);
+        };
+        if result {
+            // inside: min_normal < d < infinity, i.e. d - (min_normal + 1) <= infinity -
+            // min_normal - 2, which wraps for anything at or below min_normal
+            doubled(self);
+            self.unsigned_compare(double, min_normal + 1, infinity - min_normal - 2, false);
+            self.c.simd(simd::V128_OR).local_set(VECTOR_REFUSED);
+            return;
+        }
+        // denormal: 0 < d < min_normal, i.e. d - 1 < min_normal - 1, where zero wraps
+        doubled(self);
+        self.unsigned_compare(double, 1, min_normal - 1, true);
+        self.c.simd(simd::V128_OR).local_set(VECTOR_REFUSED);
+        if !rounds {
+            doubled(self);
+            self.unsigned_compare(double, 0, infinity, false);
+            self.c.simd(simd::V128_OR).local_set(VECTOR_REFUSED);
+        }
+    }
+
+    /// sqrt/add/mul/sub/min/div/max ps/pd/ss/sd (`FloatForm`) on wasm's own floating point,
+    /// inside the host-exact domain of `docs/plans/31-host-fpu.md`, where every host computes the
+    /// soft engine's bits (the aarch64 `Gen::float_vector` says why): zero or normal operands
+    /// (for min and max, not NaN either), and for the rounding operations, under the MXCSR of
+    /// `MXCSR_HOST_EXACT`, results that are normal and above the smallest normal. Outside it
+    /// the interpreter runs the whole instruction: every lane is computed into `VECTOR_RESULTS`
+    /// and checked before any is written. min and max are an ordered compare and a bitselect,
+    /// x86's "first < second ? first : second" (a NaN or two zeros give the second), never
+    /// wasm's min/max, whose NaN and signed-zero rules differ. A scalar form checks element 0
+    /// alone; the rest of its lane is the first operand's.
+    fn float_vector(&mut self, insn: &Insn, form: FloatForm, next: u64, index: usize, rip: u64) {
+        let double = form.double;
+        let rounds = form.op.rounds();
+        let unary = form.op == FloatOp::SquareRoot;
+        let lanes = form.bytes / LANE_BYTES;
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        self.vector_locals = true;
+        let opened = self.begin_vector_access(
+            insn,
+            form.memory_bytes(),
+            form.aligned_memory(),
+            false,
+            Some(form.gate),
+            next,
+        );
+        self.c.v128_const(0).local_set(VECTOR_REFUSED);
+        let first = form.first(insn);
+        for lane in 0..lanes {
+            if !unary || form.scalar {
+                self.push_register_lane(first, lane);
+                self.c.local_set(VECTOR_FIRST);
+            }
+            if !memory {
+                self.push_register_lane(insn.rm, lane);
+            } else if form.scalar {
+                self.c.local_get(SLOT).simd_mem(
+                    if double {
+                        simd::V128_LOAD64_ZERO
+                    } else {
+                        simd::V128_LOAD32_ZERO
+                    },
+                    0,
+                );
+            } else {
+                self.c
+                    .local_get(SLOT)
+                    .simd_mem(simd::V128_LOAD, lane * LANE_BYTES);
+            }
+            self.c.local_set(VECTOR_SECOND);
+            if !unary {
+                self.refuse_outside_domain(VECTOR_FIRST, double, rounds, false);
+            }
+            self.refuse_outside_domain(VECTOR_SECOND, double, rounds, false);
+            let arithmetic = |single, double_op| if double { double_op } else { single };
+            match form.op {
+                FloatOp::SquareRoot => {
+                    self.c
+                        .local_get(VECTOR_SECOND)
+                        .simd(arithmetic(simd::F32X4_SQRT, simd::F64X2_SQRT));
+                }
+                FloatOp::Minimum | FloatOp::Maximum => {
+                    let compare = match (form.op, double) {
+                        (FloatOp::Minimum, false) => simd::F32X4_LT,
+                        (FloatOp::Minimum, true) => simd::F64X2_LT,
+                        (_, false) => simd::F32X4_GT,
+                        (_, true) => simd::F64X2_GT,
+                    };
+                    self.c
+                        .local_get(VECTOR_FIRST)
+                        .local_get(VECTOR_SECOND)
+                        .local_get(VECTOR_FIRST)
+                        .local_get(VECTOR_SECOND)
+                        .simd(compare)
+                        .simd(simd::V128_BITSELECT);
+                }
+                // NaN operands were refused, so the ordered compares are x86's predicates
+                FloatOp::Compare(relation) => {
+                    let opcode = match relation {
+                        CompareRelation::Never => {
+                            self.c.v128_const(0);
+                            None
+                        }
+                        CompareRelation::Always => {
+                            self.c.v128_const(u128::MAX);
+                            None
+                        }
+                        CompareRelation::Equal => Some((simd::F32X4_EQ, simd::F64X2_EQ)),
+                        CompareRelation::NotEqual => Some((simd::F32X4_NE, simd::F64X2_NE)),
+                        CompareRelation::Less => Some((simd::F32X4_LT, simd::F64X2_LT)),
+                        CompareRelation::LessOrEqual => Some((simd::F32X4_LE, simd::F64X2_LE)),
+                        CompareRelation::Greater => Some((simd::F32X4_GT, simd::F64X2_GT)),
+                        CompareRelation::GreaterOrEqual => Some((simd::F32X4_GE, simd::F64X2_GE)),
+                    };
+                    if let Some((single, double_op)) = opcode {
+                        self.c
+                            .local_get(VECTOR_FIRST)
+                            .local_get(VECTOR_SECOND)
+                            .simd(arithmetic(single, double_op));
+                    }
+                }
+                _ => {
+                    let opcode = match form.op {
+                        FloatOp::Add => arithmetic(simd::F32X4_ADD, simd::F64X2_ADD),
+                        FloatOp::Subtract => arithmetic(simd::F32X4_SUB, simd::F64X2_SUB),
+                        FloatOp::Multiply => arithmetic(simd::F32X4_MUL, simd::F64X2_MUL),
+                        FloatOp::Divide => arithmetic(simd::F32X4_DIV, simd::F64X2_DIV),
+                        _ => unreachable!("{:?} is not lowered (`float_form_inline`)", form.op),
+                    };
+                    self.c
+                        .local_get(VECTOR_FIRST)
+                        .local_get(VECTOR_SECOND)
+                        .simd(opcode);
+                }
+            }
+            let result = VECTOR_RESULTS + lane;
+            self.c.local_set(result);
+            if rounds {
+                self.refuse_outside_domain(result, double, rounds, true);
+            }
+            if form.scalar {
+                // element 0 of the result, the rest of the first operand
+                let element = 1u8 << form.element_log2();
+                self.c
+                    .local_get(result)
+                    .local_get(VECTOR_FIRST)
+                    .shuffle(core::array::from_fn(|byte| {
+                        let byte = byte as u8;
+                        if byte < element {
+                            byte
+                        } else {
+                            LANE_BYTES as u8 + byte
+                        }
+                    }))
+                    .local_set(result);
+            }
+        }
+        // the inline result stands when nothing was refused (in element 0 alone for a scalar
+        // form) and, for the rounding operations, MXCSR is the host-exact one
+        self.c.local_get(VECTOR_REFUSED);
+        if form.scalar {
+            let element_bits = 8u32 << form.element_log2();
+            self.c
+                .v128_const(u128::MAX >> (u128::BITS - element_bits))
+                .simd(simd::V128_AND);
+        }
+        self.c.simd(simd::V128_ANY_TRUE).op(op::I32_EQZ);
+        if rounds {
+            self.c
+                .local_get(CPU)
+                .mem(op::I32_LOAD, MXCSR)
+                .i32_const(MXCSR_HOST_EXACT_BITS as i32)
+                .op(op::I32_AND)
+                .i32_const(MXCSR_HOST_EXACT as i32)
+                .op(op::I32_XOR)
+                .op(op::I32_EQZ)
+                .op(op::I32_AND);
+        }
+        self.c.begin_if(BLOCK_VOID);
+        for lane in 0..lanes {
+            self.c.local_get(CPU).local_get(VECTOR_RESULTS + lane);
+            self.commit_lane(insn, form.element_log2(), insn.reg, lane);
+        }
+        if !form.legacy() {
+            self.zero_vector_lanes(insn.reg, lanes);
+        }
+        self.c.op(op::ELSE);
+        self.helper_in_branch(index, rip);
+        self.end();
+        self.end_vector_access(opened, index, rip);
+    }
+
+    /// The instructions of `evex_form` and `vector::legacy_form` that need wasm SIMD: masked moves
+    /// into a register, lane-wise logic, arithmetic, multiplies, packs and compares into a vector
+    /// (`destination = first op rm`), shuffles, shifts by an immediate and absolute values
+    /// (`lane_rearrange`), with or without a write mask, the byte compares and tests into an
+    /// opmask register (ANDed with the write mask), broadcasts from a general register and
+    /// vpmovmskb, from a register or a memory operand inside one page. Each 128-bit lane's byte
+    /// comparison becomes 16 mask bits through i8x16.bitmask. A masked load reads the whole vector
+    /// inside the page the TLB vouches for, which cannot fault, so the elements the mask drops are
+    /// read and discarded; anything else (a page crossing, a TLB miss, a misaligned aligned move
+    /// or legacy SSE operand, a failing gate) runs in the interpreter. Every source lane is read
+    /// before its destination lane is written, so a destination that is also a source is fine.
+    /// Returns true for a store to memory.
     fn evex_vector(
         &mut self,
         insn: &Insn,
@@ -1240,14 +1696,18 @@ impl<'a> Gen<'a> {
         rip: u64,
     ) -> bool {
         let lanes = form.bytes / LANE_BYTES;
-        let (aligned, write) = match form.kind {
-            EvexKind::Move { load, aligned } => (aligned, !load),
-            _ => (false, false),
+        let (access_bytes, aligned, write) = match form.kind {
+            EvexKind::Move { load, aligned } => (form.bytes, aligned, !load),
+            _ => (form.memory_bytes, form.aligned_memory(), false),
         };
+        self.vector_locals = true;
         let opened =
-            self.begin_vector_access(insn, form.bytes, aligned, write, Some(form.gate), next);
+            self.begin_vector_access(insn, access_bytes, aligned, write, Some(form.gate), next);
         let memory = insn.md != MODRM_MOD_REGISTER;
         match form.kind {
+            EvexKind::Shuffle(_) | EvexKind::Shift { .. } | EvexKind::Absolute { .. } => {
+                self.lane_rearrange(insn, &form, lanes);
+            }
             EvexKind::Move { load, .. } => {
                 // A masked store to memory is not classified (see `evex_form`): with memory this
                 // is a load, else a move between registers whose destination is `reg` for the
@@ -1272,21 +1732,22 @@ impl<'a> Gen<'a> {
                 op: operation,
                 lane_log2,
             } => {
+                // Every operation works within 128-bit lanes (the packs too), so lane `i` of the
+                // destination reads only lane `i` of the sources and may be written before the
+                // next is read.
+                let destination = form.destination(insn);
                 for lane in 0..lanes {
                     self.c.local_get(CPU);
-                    if operation == VectorOp::AndNot {
-                        // !vvvv & rm = v128.andnot(rm, vvvv)
-                        self.push_rm_lane(insn, lane);
-                        self.push_register_lane(insn.vex_v, lane);
-                        self.c.simd(simd::V128_ANDNOT);
-                    } else {
-                        self.push_register_lane(insn.vex_v, lane);
-                        self.push_rm_lane(insn, lane);
-                        self.vector_op(operation, lane_log2);
-                    }
-                    self.commit_lane(insn, form.element_log2, insn.reg, lane);
+                    self.push_register_lane(form.first(insn), lane);
+                    self.c.local_set(VECTOR_FIRST);
+                    self.push_rm_lane(insn, lane);
+                    self.c.local_set(VECTOR_SECOND);
+                    self.lane_alu(operation, lane_log2);
+                    self.commit_lane(insn, form.element_log2, destination, lane);
                 }
-                self.zero_vector_lanes(insn.reg, lanes);
+                if !form.keeps_upper_lanes() {
+                    self.zero_vector_lanes(destination, lanes);
+                }
             }
             EvexKind::BroadcastGeneral => {
                 let (size, splat) = match form.element_log2 {
@@ -1432,7 +1893,9 @@ impl<'a> Gen<'a> {
             } else {
                 self.push_register_lane(insn.reg, 0);
                 self.push_rm_lane(insn, 0);
-                self.vector_op(form.op, form.lane_log2);
+                let opcode = single_lane_op(form.op, form.lane_log2)
+                    .expect("`vector_alu`'s operations are single wasm instructions");
+                self.c.simd(opcode);
             }
             self.c
                 .simd_mem(simd::V128_STORE, vector_lane_offset(insn.reg, 0) as u32);
@@ -4748,6 +5211,14 @@ impl<'a> Gen<'a> {
             MOVD_TO_VECTOR | MOVD_FROM_VECTOR if plain && insn.p66 && insn.rep == 0 => {
                 store = self.movd(&insn, insn.op == MOVD_TO_VECTOR, next, index, rip);
             }
+            // Floating-point sqrt/add/mul/sub/min/div/max in every encoding (`float_vector`)
+            _ if plain
+                && self.addrs.simd
+                && float_form(&insn).is_some_and(|form| float_form_inline(&form)) =>
+            {
+                let form = float_form(&insn).unwrap();
+                self.float_vector(&insn, form, next, index, rip);
+            }
             // AVX and AVX-512 moves, integer logic, arithmetic and compares, byte compares and
             // tests into an opmask register, broadcasts from a general register, vpmovmskb and
             // kmov (see `evex_form`). Unmasked moves are i64 copies; the rest need wasm SIMD.
@@ -4771,7 +5242,7 @@ impl<'a> Gen<'a> {
                     EvexKind::MaskToGeneral { .. } | EvexKind::GeneralToMask { .. } => {
                         self.kmov(&insn, form.kind, index, rip);
                     }
-                    _ if self.addrs.simd => {
+                    _ if self.addrs.simd && lane_form_inline(&form) => {
                         store = self.evex_vector(&insn, form, next, index, rip);
                     }
                     _ => return false,
@@ -4963,6 +5434,15 @@ impl<'a> Gen<'a> {
             _ if plain && partial_move(&insn).is_some() => {
                 let form = partial_move(&insn).unwrap();
                 store = self.partial_move(&insn, form, next, index, rip);
+            }
+            // The legacy SSE forms of the lane engine (`vector::legacy_form`): arithmetic, packs,
+            // unpacks, shuffles, blends and shifts the paths above do not take
+            _ if plain
+                && self.addrs.simd
+                && legacy_form(&insn).is_some_and(|form| lane_form_inline(&form)) =>
+            {
+                let form = legacy_form(&insn).unwrap();
+                store = self.evex_vector(&insn, form, next, index, rip);
             }
             // The SHA extensions, pshufd, palignr, pshufb, the SSE2 integer instructions that
             // `vector_alu` leaves, pshuflw/pshufhw, pblendw, movhlps/movlhps: see `whole_vector`
@@ -5191,7 +5671,162 @@ fn keeps_pending_record(insn: &Insn) -> bool {
         PSHIFT_QUADWORD_IMMEDIATE | MOVQ_STORE => true,
         0x1d4 | 0x1d7 | 0x1da | 0x1db | 0x1de | 0x1df | 0x1eb | 0x1ef | 0x174..=0x176 => true,
         0x1f8..=0x1fe => true,
-        _ => insn.evex || (insn.vex && evex_form(insn).is_some()),
+        // the lane engine's legacy SSE forms and the floating-point ones, which leave the flags
+        // alone like the rest
+        _ => {
+            insn.evex
+                || (insn.vex && evex_form(insn).is_some())
+                || legacy_form(insn).is_some()
+                || float_form(insn).is_some()
+        }
+    }
+}
+
+/// The wasm SIMD instruction that is `operation` on lanes of `1 << lane_log2` bytes by itself,
+/// `first op second`, where there is one (`Gen::lane_alu` builds the others).
+fn single_lane_op(operation: VectorOp, lane_log2: u32) -> Option<u32> {
+    use simd::*;
+    let by_width = match operation {
+        VectorOp::And => return Some(V128_AND),
+        VectorOp::Or => return Some(V128_OR),
+        VectorOp::Xor => return Some(V128_XOR),
+        VectorOp::CompareEqual => [
+            Some(I8X16_EQ),
+            Some(I16X8_EQ),
+            Some(I32X4_EQ),
+            Some(I64X2_EQ),
+        ],
+        VectorOp::CompareGreater => [
+            Some(I8X16_GT_S),
+            Some(I16X8_GT_S),
+            Some(I32X4_GT_S),
+            Some(I64X2_GT_S),
+        ],
+        VectorOp::MinUnsigned => [
+            Some(I8X16_MIN_U),
+            Some(I16X8_MIN_U),
+            Some(I32X4_MIN_U),
+            None,
+        ],
+        VectorOp::MaxUnsigned => [
+            Some(I8X16_MAX_U),
+            Some(I16X8_MAX_U),
+            Some(I32X4_MAX_U),
+            None,
+        ],
+        VectorOp::MinSigned => [
+            Some(I8X16_MIN_S),
+            Some(I16X8_MIN_S),
+            Some(I32X4_MIN_S),
+            None,
+        ],
+        VectorOp::MaxSigned => [
+            Some(I8X16_MAX_S),
+            Some(I16X8_MAX_S),
+            Some(I32X4_MAX_S),
+            None,
+        ],
+        VectorOp::Add => [
+            Some(I8X16_ADD),
+            Some(I16X8_ADD),
+            Some(I32X4_ADD),
+            Some(I64X2_ADD),
+        ],
+        VectorOp::Subtract => [
+            Some(I8X16_SUB),
+            Some(I16X8_SUB),
+            Some(I32X4_SUB),
+            Some(I64X2_SUB),
+        ],
+        VectorOp::AddSaturateSigned => [Some(I8X16_ADD_SAT_S), Some(I16X8_ADD_SAT_S), None, None],
+        VectorOp::AddSaturateUnsigned => [Some(I8X16_ADD_SAT_U), Some(I16X8_ADD_SAT_U), None, None],
+        VectorOp::SubtractSaturateSigned => {
+            [Some(I8X16_SUB_SAT_S), Some(I16X8_SUB_SAT_S), None, None]
+        }
+        VectorOp::SubtractSaturateUnsigned => {
+            [Some(I8X16_SUB_SAT_U), Some(I16X8_SUB_SAT_U), None, None]
+        }
+        VectorOp::Average => [Some(I8X16_AVGR_U), Some(I16X8_AVGR_U), None, None],
+        VectorOp::MultiplyLow => [None, Some(I16X8_MUL), Some(I32X4_MUL), None],
+        VectorOp::MultiplyAddWords => [None, None, Some(I32X4_DOT_I16X8_S), None],
+        // the lane width is the source's: words to bytes, dwords to words
+        VectorOp::PackSigned => [
+            None,
+            Some(I8X16_NARROW_I16X8_S),
+            Some(I16X8_NARROW_I32X4_S),
+            None,
+        ],
+        VectorOp::PackUnsigned => [
+            None,
+            Some(I8X16_NARROW_I16X8_U),
+            Some(I16X8_NARROW_I32X4_U),
+            None,
+        ],
+        _ => return None,
+    };
+    by_width.get(lane_log2 as usize).copied().flatten()
+}
+
+/// The i16x8/i32x4/i64x2 shift by an immediate for `vector::ElementShift` on elements of
+/// `1 << element_log2` bytes.
+fn shift_opcode(shift: ElementShift, element_log2: u32) -> Option<u32> {
+    use simd::*;
+    let by_width = match shift {
+        ElementShift::Left => [None, Some(I16X8_SHL), Some(I32X4_SHL), Some(I64X2_SHL)],
+        ElementShift::RightLogical => [
+            None,
+            Some(I16X8_SHR_U),
+            Some(I32X4_SHR_U),
+            Some(I64X2_SHR_U),
+        ],
+        ElementShift::RightArithmetic => [
+            None,
+            Some(I16X8_SHR_S),
+            Some(I32X4_SHR_S),
+            Some(I64X2_SHR_S),
+        ],
+    };
+    by_width.get(element_log2 as usize).copied().flatten()
+}
+
+/// pabsb/w/d: wasm's abs wraps, so `-0x80` stays as it does on x86.
+fn absolute_opcode(lane_log2: u32) -> Option<u32> {
+    [simd::I8X16_ABS, simd::I16X8_ABS, simd::I32X4_ABS]
+        .get(lane_log2 as usize)
+        .copied()
+}
+
+/// Whether `Gen::float_vector` lowers `form`: everything but the FMAs, which need one rounding of
+/// the exact product and sum. Wasm has no fused multiply-add but relaxed SIMD's, whose result
+/// the engine may round once or twice, so they stay in the interpreter.
+fn float_form_inline(form: &FloatForm) -> bool {
+    !matches!(form.op, FloatOp::Fused { .. })
+}
+
+/// Whether `Gen::evex_vector` lowers `form` (with wasm SIMD): every lane-wise operation, shift and
+/// absolute value at a width wasm has an instruction (or a short sequence) for, which is every one
+/// the classifiers produce; anything else is left to the interpreter rather than miscompiled.
+fn lane_form_inline(form: &EvexForm) -> bool {
+    match form.kind {
+        EvexKind::Alu { op, lane_log2 } => {
+            single_lane_op(op, lane_log2).is_some()
+                || op == VectorOp::AndNot
+                || (matches!(
+                    op,
+                    VectorOp::MultiplyHighSigned | VectorOp::MultiplyHighUnsigned
+                ) && lane_log2 == 1)
+                || (matches!(
+                    op,
+                    VectorOp::MultiplyEvenSigned | VectorOp::MultiplyEvenUnsigned
+                ) && lane_log2 == 3)
+        }
+        EvexKind::Shift {
+            shift,
+            element_log2,
+            ..
+        } => shift_opcode(shift, element_log2).is_some(),
+        EvexKind::Absolute { lane_log2 } => absolute_opcode(lane_log2).is_some(),
+        _ => true,
     }
 }
 
@@ -5212,6 +5847,7 @@ impl CompiledBlock {
             code: &self.code,
             i32_locals: I32_LOCALS,
             i64_locals: I64_LOCALS,
+            v128_locals: self.v128_locals,
         }
     }
 }
@@ -5231,6 +5867,11 @@ pub(crate) fn compile_block(
         code: generator.c.bytes,
         inlined: generator.inlined,
         flag_records_skipped: generator.flag_records_skipped,
+        v128_locals: if generator.vector_locals {
+            V128_LOCALS
+        } else {
+            0
+        },
     }
 }
 

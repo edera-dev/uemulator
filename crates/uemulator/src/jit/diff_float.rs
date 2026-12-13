@@ -1,0 +1,2229 @@
+//! The floating-point forms the JIT computes on the host (`vector::float_form`,
+//! `scalar_float_form`, `convert_form`): sqrt, add, mul, sub, min, div, max and the FMAs in
+//! their ps, pd, ss and sd variants, the compares, the scalar conversions, and the packed
+//! conversions, legacy SSE, VEX and EVEX (with write masks), each against the interpreter. The operands come in classes (`Operands`): plain
+//! inexact arithmetic, which must stay inline, and everything at the edges of the host-exact
+//! domain (zeros, denormals, the smallest normal, infinities, NaNs, cancellations, overflow and
+//! underflow, exact results), which must reach the interpreter or agree with it exactly. Every
+//! case runs under several MXCSR values: precision not yet raised, raised and masked (the
+//! inline steady state), unmasked (#XM), directed rounding, and DAZ with FTZ. The assembly is
+//! the string in each table entry (`hack/asm.sh`).
+
+use super::diff_evex::{setup, warmed};
+use super::diff_tests::{HOT_RAM, Rng, difference_in, run_serialized};
+use crate::testkit::{Harness, Stop};
+
+/// MXCSR values each case runs under: reset (PE clear), PE set and masked (the inline steady
+/// state), PE set but unmasked, PE set with rounding down, and PE set with DAZ and FTZ.
+const MXCSR_RESET: u32 = 0x1f80;
+const MXCSR_PRECISION_STICKY: u32 = 0x1fa0;
+const MXCSR_PRECISION_UNMASKED: u32 = 0x0fa0;
+const MXCSR_ROUND_DOWN_STICKY: u32 = 0x3fa0;
+const MXCSR_DAZ_FTZ_STICKY: u32 = 0x9fe0;
+const MXCSRS: [u32; 5] = [
+    MXCSR_RESET,
+    MXCSR_PRECISION_STICKY,
+    MXCSR_PRECISION_UNMASKED,
+    MXCSR_ROUND_DOWN_STICKY,
+    MXCSR_DAZ_FTZ_STICKY,
+];
+/// CR4.OSXMMEXCPT: an unmasked SIMD exception is #XM rather than #UD.
+const CR4_OSXMMEXCPT: u64 = 1 << 10;
+const VECTOR_REGISTERS: usize = 32;
+/// Bytes of operand memory from `rbx` the cases may read.
+const MEMORY_BYTES: usize = 384;
+const REGISTER_BYTES: usize = 64;
+/// Seeds per operand class and MXCSR value.
+const SEEDS: u64 = 3;
+
+/// What the vector registers and the operand memory hold, element by element.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Operands {
+    /// Normal numbers of moderate exponent and random significands: inexact, inside the domain.
+    Ordinary,
+    /// Ordinary ones made positive, which square roots need to stay inline.
+    Positive,
+    /// Ordinary ones with one in four replaced by an edge value (`edge`).
+    Edges,
+    /// The same value in every register and in memory, negated now and then: sums and
+    /// differences that cancel exactly, quotients of one, min and max of equal operands.
+    Equal,
+    /// Exponents near both ends of the range: products and quotients that overflow, underflow
+    /// or land on the smallest normal.
+    Extreme,
+    /// Small integers: exact results that raise no precision flag.
+    Exact,
+    /// Values around the powers of two where integer conversions stop being exact or in
+    /// range: 2^23, 2^24, 2^30, 2^31, 2^52, 2^53, 2^62 and 2^63, a little above or below.
+    Integers,
+    /// Dwords for the integer sources (cvtdq2ps, cvtdq2pd): small, around ±2^24 where
+    /// singles stop holding them exactly, or anything.
+    Dwords,
+}
+
+const OPERANDS: [Operands; 8] = [
+    Operands::Ordinary,
+    Operands::Positive,
+    Operands::Edges,
+    Operands::Equal,
+    Operands::Extreme,
+    Operands::Exact,
+    Operands::Integers,
+    Operands::Dwords,
+];
+
+/// Significand bits and exponent bias of an element.
+fn layout(double: bool) -> (u32, i64) {
+    if double { (52, 1023) } else { (23, 127) }
+}
+
+fn sign_bit(double: bool) -> u64 {
+    if double { 1 << 63 } else { 1 << 31 }
+}
+
+fn compose(double: bool, negative: bool, exponent: i64, significand: u64) -> u64 {
+    let (bits, bias) = layout(double);
+    let sign = if negative { sign_bit(double) } else { 0 };
+    sign | ((exponent + bias) as u64) << bits | (significand & ((1 << bits) - 1))
+}
+
+fn edge(rng: &mut Rng, double: bool) -> u64 {
+    let (bits, bias) = layout(double);
+    let exponent_all_ones = (2 * bias + 1) as u64;
+    let sign = if rng.below(2) == 1 {
+        sign_bit(double)
+    } else {
+        0
+    };
+    let random_significand = rng.next() & ((1 << bits) - 1);
+    sign | match rng.below(9) {
+        0 => 0,
+        // a denormal
+        1 => random_significand | 1,
+        // the smallest normal, and its neighbour above
+        2 => 1 << bits,
+        3 => (1 << bits) + 1,
+        // the largest finite
+        4 => ((exponent_all_ones - 1) << bits) | ((1 << bits) - 1),
+        5 => exponent_all_ones << bits,
+        // a quiet and a signaling NaN with a payload
+        6 => exponent_all_ones << bits | 1 << (bits - 1) | random_significand >> 1,
+        7 => exponent_all_ones << bits | (random_significand >> 1 | 1),
+        // the largest denormal
+        _ => (1 << bits) - 1,
+    }
+}
+
+fn element(rng: &mut Rng, operands: Operands, double: bool, equal: u64) -> u64 {
+    let (_, bias) = layout(double);
+    let negative = rng.below(2) == 1;
+    let ordinary = |rng: &mut Rng| compose(double, negative, rng.below(40) as i64 - 20, rng.next());
+    match operands {
+        Operands::Ordinary => ordinary(rng),
+        Operands::Positive => ordinary(rng) & !sign_bit(double),
+        Operands::Edges if rng.below(4) == 0 => edge(rng, double),
+        Operands::Edges => ordinary(rng),
+        Operands::Equal if rng.below(4) == 0 => equal ^ sign_bit(double),
+        Operands::Equal => equal,
+        Operands::Extreme => {
+            let exponent = if rng.below(2) == 0 {
+                bias - rng.below(4) as i64
+            } else {
+                rng.below(4) as i64 - bias + 1
+            };
+            compose(double, negative, exponent, rng.next())
+        }
+        Operands::Integers => {
+            const POWERS: [i32; 8] = [23, 24, 30, 31, 52, 53, 62, 63];
+            let power = POWERS[rng.below(POWERS.len() as u64) as usize];
+            let offset = [-1.5, -1.0, -0.5, 0.0, 0.5, 1.0][rng.below(6) as usize];
+            let value = 2f64.powi(power) + offset * 2f64.powi(power - if double { 52 } else { 23 });
+            let value = if negative { -value } else { value };
+            if double {
+                value.to_bits()
+            } else {
+                (value as f32).to_bits() as u64
+            }
+        }
+        Operands::Dwords => {
+            const SINGLE_EXACT: i64 = 1 << 24;
+            let value = match rng.below(3) {
+                0 => rng.below(2000) as i64 - 1000,
+                1 => SINGLE_EXACT + rng.below(5) as i64 - 2,
+                _ => rng.next() as i32 as i64,
+            };
+            let value = if negative { -value } else { value };
+            // Each dword in a double's place twice over, so either element width sees dwords.
+            let dword = value as u32 as u64;
+            if double { dword | dword << 32 } else { dword }
+        }
+        Operands::Exact => {
+            let value = rng.below(64) as f64 - 32.0;
+            if double {
+                value.to_bits()
+            } else {
+                (value as f32).to_bits() as u64
+            }
+        }
+    }
+}
+
+fn fill(harness: &mut Harness, operands: Operands, double: bool, seed: u64, mxcsr: u32) {
+    setup(harness, 0);
+    harness.cpu.cr4 |= CR4_OSXMMEXCPT;
+    harness.cpu.mxcsr = mxcsr;
+    // The MXCSR is mixed in so that each run of a case sees different operands.
+    let mut rng =
+        Rng(0x5eed_f10a_7000_0001
+            ^ (seed ^ (mxcsr as u64) << 8).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let element_bytes = if double { 8 } else { 4 };
+    let equal = compose(double, false, rng.below(20) as i64 - 10, rng.next());
+    let mut make = |bytes: &mut [u8]| {
+        for chunk in bytes.chunks_mut(element_bytes) {
+            let value = element(&mut rng, operands, double, equal);
+            chunk.copy_from_slice(&value.to_le_bytes()[..element_bytes]);
+        }
+    };
+    let mut memory = [0u8; MEMORY_BYTES];
+    make(&mut memory);
+    let address = harness.cpu.gpr[3];
+    harness.write(address, &memory);
+    for register in 0..VECTOR_REGISTERS {
+        let mut bytes = [0u8; REGISTER_BYTES];
+        make(&mut bytes);
+        let lane = |index: usize| {
+            u128::from_le_bytes(bytes[16 * index..16 * index + 16].try_into().unwrap())
+        };
+        if register < 16 {
+            harness.cpu.xmm[register] = lane(0);
+            harness.cpu.ymm_hi[register] = lane(1);
+            harness.cpu.zmm_hi[register] = [lane(2), lane(3)];
+        } else {
+            harness.cpu.zmm_extra[register - 16] = [lane(0), lane(1), lane(2), lane(3)];
+        }
+    }
+    // rcx and r9 for cvtsi2ss/sd (rax too, though `warmed`'s TLB warm-up reloads it from
+    // memory): small, anything, or around the exactness limits.
+    let mut rng = Rng(0x6e4e_02a1_0000_0001 ^ (seed ^ (mxcsr as u64) << 8));
+    for register in [0, 1, 9] {
+        harness.cpu.gpr[register] = match seed {
+            0 => (rng.below(2000) as i64 - 1000) as u64,
+            1 => rng.next(),
+            _ => {
+                let power = [24, 31, 53, 63][rng.below(4) as usize];
+                let value = (1u64 << power).wrapping_add(rng.below(3)).wrapping_sub(1);
+                if rng.below(2) == 0 {
+                    value
+                } else {
+                    value.wrapping_neg()
+                }
+            }
+        };
+    }
+}
+
+/// Whether the case's floating-point source is a double: the pd and sd forms, and the
+/// conversions from a double (cvt(t)sd2si, cvtsd2ss, cvtpd2ps, cvt(t)pd2dq), but not the ones
+/// to a double (cvtss2sd, cvtsi2sd, cvtps2pd, cvtdq2pd).
+fn is_double(name: &str) -> bool {
+    let mnemonic = name.split(' ').next().unwrap();
+    if mnemonic.starts_with("cvt") || mnemonic.starts_with("vcvt") {
+        return mnemonic.contains("sd2") || mnemonic.contains("pd2");
+    }
+    mnemonic.ends_with("pd") || mnemonic.ends_with("sd")
+}
+
+fn run_table(table: &[(&str, &[u8])]) {
+    for (name, code) in table {
+        let code = warmed(code);
+        let double = is_double(name);
+        for operands in OPERANDS {
+            for mxcsr in MXCSRS {
+                for seed in 0..SEEDS {
+                    let result = run_serialized(&code, |harness| {
+                        fill(harness, operands, double, seed, mxcsr)
+                    });
+                    if let Some(difference) = difference_in(&result, HOT_RAM) {
+                        panic!(
+                            "`{name}`, {operands:?}, mxcsr {mxcsr:#x}, seed {seed}: jit differs \
+                             from the interpreter, {difference}"
+                        );
+                    }
+                    assert!(
+                        mxcsr == MXCSR_PRECISION_UNMASKED
+                            || result.interpreter_stop == Stop::Halted,
+                        "`{name}`, {operands:?}, mxcsr {mxcsr:#x}: {:?}",
+                        result.interpreter_stop
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_float_forms_match_the_interpreter() {
+    run_table(LEGACY);
+}
+
+#[test]
+fn vex_float_forms_match_the_interpreter() {
+    run_table(VEX);
+}
+
+#[test]
+fn evex_float_forms_match_the_interpreter() {
+    run_table(EVEX);
+}
+
+#[test]
+fn scalar_compares_and_conversions_match_the_interpreter() {
+    run_table(SCALAR);
+}
+
+#[test]
+fn compares_match_the_interpreter() {
+    run_table(COMPARE);
+}
+
+#[test]
+fn packed_conversions_match_the_interpreter() {
+    run_table(CONVERT);
+}
+
+#[test]
+fn fma_forms_match_the_interpreter() {
+    run_table(FMA_VEX);
+    run_table(FMA_EVEX);
+}
+
+/// With ordinary positive operands and the precision flag sticky every form stays out of the
+/// interpreter: a fast path which is classified but never taken shows up here.
+#[test]
+fn the_float_forms_run_without_the_interpreter() {
+    // The FMAs need the host's own fused multiply-add with one rounding (never a multiply and
+    // an add): every aarch64, an x86-64 with FMA3 (not Rosetta), never WebAssembly, whose
+    // relaxed `madd` may round twice. Without it they rightly stay interpreted.
+    #[cfg(target_arch = "x86_64")]
+    let host_fma = std::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let host_fma = cfg!(target_arch = "aarch64");
+    let tables: &[&[(&str, &[u8])]] = if host_fma {
+        &[
+            LEGACY, VEX, EVEX, SCALAR, CONVERT, COMPARE, FMA_VEX, FMA_EVEX,
+        ]
+    } else {
+        &[LEGACY, VEX, EVEX, SCALAR, CONVERT, COMPARE]
+    };
+    for &table in tables {
+        for (name, code) in table {
+            // x - x is an exact zero, which the domain refuses; and the operand memory holds
+            // floats, which as integers are too large for cvtsi2ss/sd to convert exactly.
+            let cancels = name.starts_with("vsub") && name.contains("xmm1, xmm1, xmm1");
+            let inexact = name.contains("cvtsi2") && name.contains("ptr");
+            assert_inline(name, code, MXCSR_PRECISION_STICKY, !cancels && !inexact);
+        }
+    }
+}
+
+/// min and max round nothing, so they stay inline whatever MXCSR says; the rounding forms go to
+/// the interpreter under directed rounding and before the precision flag is set.
+#[test]
+fn only_min_and_max_ignore_mxcsr() {
+    for (name, code) in LEGACY {
+        let selects = name.starts_with("min") || name.starts_with("max");
+        assert_inline(name, code, MXCSR_ROUND_DOWN_STICKY, selects);
+        assert_inline(name, code, MXCSR_RESET, selects);
+    }
+}
+
+fn assert_inline(name: &str, code: &[u8], mxcsr: u32, inline: bool) {
+    // Once: repeating `vmulps xmm1, xmm1, xmm1` would overflow and rightly leave the domain.
+    let instruction = &code[..code.len() - 1];
+    let code = warmed(code);
+    let mut harness = Harness::new(&code);
+    if !harness.enable_jit() {
+        return;
+    }
+    fill(&mut harness, Operands::Positive, is_double(name), 0, mxcsr);
+    harness.cpu.helper_histogram = Some(Default::default());
+    let _ = harness.run(1000);
+    let key = crate::cpu::decode::decode(instruction)
+        .unwrap()
+        .histogram_key();
+    let interpreted = harness
+        .cpu
+        .helper_histogram
+        .as_ref()
+        .unwrap()
+        .get(&key)
+        .copied();
+    assert_eq!(
+        interpreted.is_none(),
+        inline,
+        "{name} under mxcsr {mxcsr:#x}: interpreted {interpreted:?}"
+    );
+}
+
+const LEGACY: &[(&str, &[u8])] = &[
+    ("sqrtps xmm1, xmm2", &[0x0f, 0x51, 0xca, 0xf4]),
+    ("sqrtps xmm1, [rbx+16]", &[0x0f, 0x51, 0x4b, 0x10, 0xf4]),
+    ("sqrtps xmm9, xmm1", &[0x44, 0x0f, 0x51, 0xc9, 0xf4]),
+    ("sqrtpd xmm1, xmm2", &[0x66, 0x0f, 0x51, 0xca, 0xf4]),
+    (
+        "sqrtpd xmm1, [rbx+16]",
+        &[0x66, 0x0f, 0x51, 0x4b, 0x10, 0xf4],
+    ),
+    ("sqrtpd xmm9, xmm1", &[0x66, 0x44, 0x0f, 0x51, 0xc9, 0xf4]),
+    ("sqrtss xmm1, xmm2", &[0xf3, 0x0f, 0x51, 0xca, 0xf4]),
+    (
+        "sqrtss xmm1, dword ptr [rbx+4]",
+        &[0xf3, 0x0f, 0x51, 0x4b, 0x04, 0xf4],
+    ),
+    ("sqrtss xmm9, xmm1", &[0xf3, 0x44, 0x0f, 0x51, 0xc9, 0xf4]),
+    ("sqrtsd xmm1, xmm2", &[0xf2, 0x0f, 0x51, 0xca, 0xf4]),
+    (
+        "sqrtsd xmm1, qword ptr [rbx+8]",
+        &[0xf2, 0x0f, 0x51, 0x4b, 0x08, 0xf4],
+    ),
+    ("sqrtsd xmm9, xmm1", &[0xf2, 0x44, 0x0f, 0x51, 0xc9, 0xf4]),
+    ("addps xmm1, xmm2", &[0x0f, 0x58, 0xca, 0xf4]),
+    ("addps xmm1, [rbx+16]", &[0x0f, 0x58, 0x4b, 0x10, 0xf4]),
+    ("addps xmm9, xmm1", &[0x44, 0x0f, 0x58, 0xc9, 0xf4]),
+    ("addpd xmm1, xmm2", &[0x66, 0x0f, 0x58, 0xca, 0xf4]),
+    (
+        "addpd xmm1, [rbx+16]",
+        &[0x66, 0x0f, 0x58, 0x4b, 0x10, 0xf4],
+    ),
+    ("addpd xmm9, xmm1", &[0x66, 0x44, 0x0f, 0x58, 0xc9, 0xf4]),
+    ("addss xmm1, xmm2", &[0xf3, 0x0f, 0x58, 0xca, 0xf4]),
+    (
+        "addss xmm1, dword ptr [rbx+4]",
+        &[0xf3, 0x0f, 0x58, 0x4b, 0x04, 0xf4],
+    ),
+    ("addss xmm9, xmm1", &[0xf3, 0x44, 0x0f, 0x58, 0xc9, 0xf4]),
+    ("addsd xmm1, xmm2", &[0xf2, 0x0f, 0x58, 0xca, 0xf4]),
+    (
+        "addsd xmm1, qword ptr [rbx+8]",
+        &[0xf2, 0x0f, 0x58, 0x4b, 0x08, 0xf4],
+    ),
+    ("addsd xmm9, xmm1", &[0xf2, 0x44, 0x0f, 0x58, 0xc9, 0xf4]),
+    ("mulps xmm1, xmm2", &[0x0f, 0x59, 0xca, 0xf4]),
+    ("mulps xmm1, [rbx+16]", &[0x0f, 0x59, 0x4b, 0x10, 0xf4]),
+    ("mulps xmm9, xmm1", &[0x44, 0x0f, 0x59, 0xc9, 0xf4]),
+    ("mulpd xmm1, xmm2", &[0x66, 0x0f, 0x59, 0xca, 0xf4]),
+    (
+        "mulpd xmm1, [rbx+16]",
+        &[0x66, 0x0f, 0x59, 0x4b, 0x10, 0xf4],
+    ),
+    ("mulpd xmm9, xmm1", &[0x66, 0x44, 0x0f, 0x59, 0xc9, 0xf4]),
+    ("mulss xmm1, xmm2", &[0xf3, 0x0f, 0x59, 0xca, 0xf4]),
+    (
+        "mulss xmm1, dword ptr [rbx+4]",
+        &[0xf3, 0x0f, 0x59, 0x4b, 0x04, 0xf4],
+    ),
+    ("mulss xmm9, xmm1", &[0xf3, 0x44, 0x0f, 0x59, 0xc9, 0xf4]),
+    ("mulsd xmm1, xmm2", &[0xf2, 0x0f, 0x59, 0xca, 0xf4]),
+    (
+        "mulsd xmm1, qword ptr [rbx+8]",
+        &[0xf2, 0x0f, 0x59, 0x4b, 0x08, 0xf4],
+    ),
+    ("mulsd xmm9, xmm1", &[0xf2, 0x44, 0x0f, 0x59, 0xc9, 0xf4]),
+    ("subps xmm1, xmm2", &[0x0f, 0x5c, 0xca, 0xf4]),
+    ("subps xmm1, [rbx+16]", &[0x0f, 0x5c, 0x4b, 0x10, 0xf4]),
+    ("subps xmm9, xmm1", &[0x44, 0x0f, 0x5c, 0xc9, 0xf4]),
+    ("subpd xmm1, xmm2", &[0x66, 0x0f, 0x5c, 0xca, 0xf4]),
+    (
+        "subpd xmm1, [rbx+16]",
+        &[0x66, 0x0f, 0x5c, 0x4b, 0x10, 0xf4],
+    ),
+    ("subpd xmm9, xmm1", &[0x66, 0x44, 0x0f, 0x5c, 0xc9, 0xf4]),
+    ("subss xmm1, xmm2", &[0xf3, 0x0f, 0x5c, 0xca, 0xf4]),
+    (
+        "subss xmm1, dword ptr [rbx+4]",
+        &[0xf3, 0x0f, 0x5c, 0x4b, 0x04, 0xf4],
+    ),
+    ("subss xmm9, xmm1", &[0xf3, 0x44, 0x0f, 0x5c, 0xc9, 0xf4]),
+    ("subsd xmm1, xmm2", &[0xf2, 0x0f, 0x5c, 0xca, 0xf4]),
+    (
+        "subsd xmm1, qword ptr [rbx+8]",
+        &[0xf2, 0x0f, 0x5c, 0x4b, 0x08, 0xf4],
+    ),
+    ("subsd xmm9, xmm1", &[0xf2, 0x44, 0x0f, 0x5c, 0xc9, 0xf4]),
+    ("minps xmm1, xmm2", &[0x0f, 0x5d, 0xca, 0xf4]),
+    ("minps xmm1, [rbx+16]", &[0x0f, 0x5d, 0x4b, 0x10, 0xf4]),
+    ("minps xmm9, xmm1", &[0x44, 0x0f, 0x5d, 0xc9, 0xf4]),
+    ("minpd xmm1, xmm2", &[0x66, 0x0f, 0x5d, 0xca, 0xf4]),
+    (
+        "minpd xmm1, [rbx+16]",
+        &[0x66, 0x0f, 0x5d, 0x4b, 0x10, 0xf4],
+    ),
+    ("minpd xmm9, xmm1", &[0x66, 0x44, 0x0f, 0x5d, 0xc9, 0xf4]),
+    ("minss xmm1, xmm2", &[0xf3, 0x0f, 0x5d, 0xca, 0xf4]),
+    (
+        "minss xmm1, dword ptr [rbx+4]",
+        &[0xf3, 0x0f, 0x5d, 0x4b, 0x04, 0xf4],
+    ),
+    ("minss xmm9, xmm1", &[0xf3, 0x44, 0x0f, 0x5d, 0xc9, 0xf4]),
+    ("minsd xmm1, xmm2", &[0xf2, 0x0f, 0x5d, 0xca, 0xf4]),
+    (
+        "minsd xmm1, qword ptr [rbx+8]",
+        &[0xf2, 0x0f, 0x5d, 0x4b, 0x08, 0xf4],
+    ),
+    ("minsd xmm9, xmm1", &[0xf2, 0x44, 0x0f, 0x5d, 0xc9, 0xf4]),
+    ("divps xmm1, xmm2", &[0x0f, 0x5e, 0xca, 0xf4]),
+    ("divps xmm1, [rbx+16]", &[0x0f, 0x5e, 0x4b, 0x10, 0xf4]),
+    ("divps xmm9, xmm1", &[0x44, 0x0f, 0x5e, 0xc9, 0xf4]),
+    ("divpd xmm1, xmm2", &[0x66, 0x0f, 0x5e, 0xca, 0xf4]),
+    (
+        "divpd xmm1, [rbx+16]",
+        &[0x66, 0x0f, 0x5e, 0x4b, 0x10, 0xf4],
+    ),
+    ("divpd xmm9, xmm1", &[0x66, 0x44, 0x0f, 0x5e, 0xc9, 0xf4]),
+    ("divss xmm1, xmm2", &[0xf3, 0x0f, 0x5e, 0xca, 0xf4]),
+    (
+        "divss xmm1, dword ptr [rbx+4]",
+        &[0xf3, 0x0f, 0x5e, 0x4b, 0x04, 0xf4],
+    ),
+    ("divss xmm9, xmm1", &[0xf3, 0x44, 0x0f, 0x5e, 0xc9, 0xf4]),
+    ("divsd xmm1, xmm2", &[0xf2, 0x0f, 0x5e, 0xca, 0xf4]),
+    (
+        "divsd xmm1, qword ptr [rbx+8]",
+        &[0xf2, 0x0f, 0x5e, 0x4b, 0x08, 0xf4],
+    ),
+    ("divsd xmm9, xmm1", &[0xf2, 0x44, 0x0f, 0x5e, 0xc9, 0xf4]),
+    ("maxps xmm1, xmm2", &[0x0f, 0x5f, 0xca, 0xf4]),
+    ("maxps xmm1, [rbx+16]", &[0x0f, 0x5f, 0x4b, 0x10, 0xf4]),
+    ("maxps xmm9, xmm1", &[0x44, 0x0f, 0x5f, 0xc9, 0xf4]),
+    ("maxpd xmm1, xmm2", &[0x66, 0x0f, 0x5f, 0xca, 0xf4]),
+    (
+        "maxpd xmm1, [rbx+16]",
+        &[0x66, 0x0f, 0x5f, 0x4b, 0x10, 0xf4],
+    ),
+    ("maxpd xmm9, xmm1", &[0x66, 0x44, 0x0f, 0x5f, 0xc9, 0xf4]),
+    ("maxss xmm1, xmm2", &[0xf3, 0x0f, 0x5f, 0xca, 0xf4]),
+    (
+        "maxss xmm1, dword ptr [rbx+4]",
+        &[0xf3, 0x0f, 0x5f, 0x4b, 0x04, 0xf4],
+    ),
+    ("maxss xmm9, xmm1", &[0xf3, 0x44, 0x0f, 0x5f, 0xc9, 0xf4]),
+    ("maxsd xmm1, xmm2", &[0xf2, 0x0f, 0x5f, 0xca, 0xf4]),
+    (
+        "maxsd xmm1, qword ptr [rbx+8]",
+        &[0xf2, 0x0f, 0x5f, 0x4b, 0x08, 0xf4],
+    ),
+    ("maxsd xmm9, xmm1", &[0xf2, 0x44, 0x0f, 0x5f, 0xc9, 0xf4]),
+];
+
+const VEX: &[(&str, &[u8])] = &[
+    ("vsqrtps xmm1, xmm2", &[0xc5, 0xf8, 0x51, 0xca, 0xf4]),
+    (
+        "vsqrtps ymm1, ymmword ptr [rbx+32]",
+        &[0xc5, 0xfc, 0x51, 0x4b, 0x20, 0xf4],
+    ),
+    ("vsqrtpd xmm1, xmm2", &[0xc5, 0xf9, 0x51, 0xca, 0xf4]),
+    (
+        "vsqrtpd ymm1, ymmword ptr [rbx+32]",
+        &[0xc5, 0xfd, 0x51, 0x4b, 0x20, 0xf4],
+    ),
+    ("vsqrtss xmm1, xmm2, xmm3", &[0xc5, 0xea, 0x51, 0xcb, 0xf4]),
+    (
+        "vsqrtss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x51, 0x4b, 0x04, 0xf4],
+    ),
+    ("vsqrtsd xmm1, xmm2, xmm3", &[0xc5, 0xeb, 0x51, 0xcb, 0xf4]),
+    (
+        "vsqrtsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x51, 0x4b, 0x08, 0xf4],
+    ),
+    ("vaddps xmm1, xmm2, xmm3", &[0xc5, 0xe8, 0x58, 0xcb, 0xf4]),
+    ("vaddps ymm1, ymm2, ymm3", &[0xc5, 0xec, 0x58, 0xcb, 0xf4]),
+    (
+        "vaddps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc5, 0xec, 0x58, 0x4b, 0x20, 0xf4],
+    ),
+    ("vaddps xmm1, xmm1, xmm1", &[0xc5, 0xf0, 0x58, 0xc9, 0xf4]),
+    ("vaddpd xmm1, xmm2, xmm3", &[0xc5, 0xe9, 0x58, 0xcb, 0xf4]),
+    ("vaddpd ymm1, ymm2, ymm3", &[0xc5, 0xed, 0x58, 0xcb, 0xf4]),
+    (
+        "vaddpd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc5, 0xed, 0x58, 0x4b, 0x20, 0xf4],
+    ),
+    ("vaddpd xmm1, xmm1, xmm1", &[0xc5, 0xf1, 0x58, 0xc9, 0xf4]),
+    ("vaddss xmm1, xmm2, xmm3", &[0xc5, 0xea, 0x58, 0xcb, 0xf4]),
+    (
+        "vaddss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x58, 0x4b, 0x04, 0xf4],
+    ),
+    ("vaddsd xmm1, xmm2, xmm3", &[0xc5, 0xeb, 0x58, 0xcb, 0xf4]),
+    (
+        "vaddsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x58, 0x4b, 0x08, 0xf4],
+    ),
+    ("vmulps xmm1, xmm2, xmm3", &[0xc5, 0xe8, 0x59, 0xcb, 0xf4]),
+    ("vmulps ymm1, ymm2, ymm3", &[0xc5, 0xec, 0x59, 0xcb, 0xf4]),
+    (
+        "vmulps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc5, 0xec, 0x59, 0x4b, 0x20, 0xf4],
+    ),
+    ("vmulps xmm1, xmm1, xmm1", &[0xc5, 0xf0, 0x59, 0xc9, 0xf4]),
+    ("vmulpd xmm1, xmm2, xmm3", &[0xc5, 0xe9, 0x59, 0xcb, 0xf4]),
+    ("vmulpd ymm1, ymm2, ymm3", &[0xc5, 0xed, 0x59, 0xcb, 0xf4]),
+    (
+        "vmulpd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc5, 0xed, 0x59, 0x4b, 0x20, 0xf4],
+    ),
+    ("vmulpd xmm1, xmm1, xmm1", &[0xc5, 0xf1, 0x59, 0xc9, 0xf4]),
+    ("vmulss xmm1, xmm2, xmm3", &[0xc5, 0xea, 0x59, 0xcb, 0xf4]),
+    (
+        "vmulss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x59, 0x4b, 0x04, 0xf4],
+    ),
+    ("vmulsd xmm1, xmm2, xmm3", &[0xc5, 0xeb, 0x59, 0xcb, 0xf4]),
+    (
+        "vmulsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x59, 0x4b, 0x08, 0xf4],
+    ),
+    ("vsubps xmm1, xmm2, xmm3", &[0xc5, 0xe8, 0x5c, 0xcb, 0xf4]),
+    ("vsubps ymm1, ymm2, ymm3", &[0xc5, 0xec, 0x5c, 0xcb, 0xf4]),
+    (
+        "vsubps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc5, 0xec, 0x5c, 0x4b, 0x20, 0xf4],
+    ),
+    ("vsubps xmm1, xmm1, xmm1", &[0xc5, 0xf0, 0x5c, 0xc9, 0xf4]),
+    ("vsubpd xmm1, xmm2, xmm3", &[0xc5, 0xe9, 0x5c, 0xcb, 0xf4]),
+    ("vsubpd ymm1, ymm2, ymm3", &[0xc5, 0xed, 0x5c, 0xcb, 0xf4]),
+    (
+        "vsubpd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc5, 0xed, 0x5c, 0x4b, 0x20, 0xf4],
+    ),
+    ("vsubpd xmm1, xmm1, xmm1", &[0xc5, 0xf1, 0x5c, 0xc9, 0xf4]),
+    ("vsubss xmm1, xmm2, xmm3", &[0xc5, 0xea, 0x5c, 0xcb, 0xf4]),
+    (
+        "vsubss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x5c, 0x4b, 0x04, 0xf4],
+    ),
+    ("vsubsd xmm1, xmm2, xmm3", &[0xc5, 0xeb, 0x5c, 0xcb, 0xf4]),
+    (
+        "vsubsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x5c, 0x4b, 0x08, 0xf4],
+    ),
+    ("vminps xmm1, xmm2, xmm3", &[0xc5, 0xe8, 0x5d, 0xcb, 0xf4]),
+    ("vminps ymm1, ymm2, ymm3", &[0xc5, 0xec, 0x5d, 0xcb, 0xf4]),
+    (
+        "vminps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc5, 0xec, 0x5d, 0x4b, 0x20, 0xf4],
+    ),
+    ("vminps xmm1, xmm1, xmm1", &[0xc5, 0xf0, 0x5d, 0xc9, 0xf4]),
+    ("vminpd xmm1, xmm2, xmm3", &[0xc5, 0xe9, 0x5d, 0xcb, 0xf4]),
+    ("vminpd ymm1, ymm2, ymm3", &[0xc5, 0xed, 0x5d, 0xcb, 0xf4]),
+    (
+        "vminpd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc5, 0xed, 0x5d, 0x4b, 0x20, 0xf4],
+    ),
+    ("vminpd xmm1, xmm1, xmm1", &[0xc5, 0xf1, 0x5d, 0xc9, 0xf4]),
+    ("vminss xmm1, xmm2, xmm3", &[0xc5, 0xea, 0x5d, 0xcb, 0xf4]),
+    (
+        "vminss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x5d, 0x4b, 0x04, 0xf4],
+    ),
+    ("vminsd xmm1, xmm2, xmm3", &[0xc5, 0xeb, 0x5d, 0xcb, 0xf4]),
+    (
+        "vminsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x5d, 0x4b, 0x08, 0xf4],
+    ),
+    ("vdivps xmm1, xmm2, xmm3", &[0xc5, 0xe8, 0x5e, 0xcb, 0xf4]),
+    ("vdivps ymm1, ymm2, ymm3", &[0xc5, 0xec, 0x5e, 0xcb, 0xf4]),
+    (
+        "vdivps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc5, 0xec, 0x5e, 0x4b, 0x20, 0xf4],
+    ),
+    ("vdivps xmm1, xmm1, xmm1", &[0xc5, 0xf0, 0x5e, 0xc9, 0xf4]),
+    ("vdivpd xmm1, xmm2, xmm3", &[0xc5, 0xe9, 0x5e, 0xcb, 0xf4]),
+    ("vdivpd ymm1, ymm2, ymm3", &[0xc5, 0xed, 0x5e, 0xcb, 0xf4]),
+    (
+        "vdivpd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc5, 0xed, 0x5e, 0x4b, 0x20, 0xf4],
+    ),
+    ("vdivpd xmm1, xmm1, xmm1", &[0xc5, 0xf1, 0x5e, 0xc9, 0xf4]),
+    ("vdivss xmm1, xmm2, xmm3", &[0xc5, 0xea, 0x5e, 0xcb, 0xf4]),
+    (
+        "vdivss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x5e, 0x4b, 0x04, 0xf4],
+    ),
+    ("vdivsd xmm1, xmm2, xmm3", &[0xc5, 0xeb, 0x5e, 0xcb, 0xf4]),
+    (
+        "vdivsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x5e, 0x4b, 0x08, 0xf4],
+    ),
+    ("vmaxps xmm1, xmm2, xmm3", &[0xc5, 0xe8, 0x5f, 0xcb, 0xf4]),
+    ("vmaxps ymm1, ymm2, ymm3", &[0xc5, 0xec, 0x5f, 0xcb, 0xf4]),
+    (
+        "vmaxps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc5, 0xec, 0x5f, 0x4b, 0x20, 0xf4],
+    ),
+    ("vmaxps xmm1, xmm1, xmm1", &[0xc5, 0xf0, 0x5f, 0xc9, 0xf4]),
+    ("vmaxpd xmm1, xmm2, xmm3", &[0xc5, 0xe9, 0x5f, 0xcb, 0xf4]),
+    ("vmaxpd ymm1, ymm2, ymm3", &[0xc5, 0xed, 0x5f, 0xcb, 0xf4]),
+    (
+        "vmaxpd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc5, 0xed, 0x5f, 0x4b, 0x20, 0xf4],
+    ),
+    ("vmaxpd xmm1, xmm1, xmm1", &[0xc5, 0xf1, 0x5f, 0xc9, 0xf4]),
+    ("vmaxss xmm1, xmm2, xmm3", &[0xc5, 0xea, 0x5f, 0xcb, 0xf4]),
+    (
+        "vmaxss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x5f, 0x4b, 0x04, 0xf4],
+    ),
+    ("vmaxsd xmm1, xmm2, xmm3", &[0xc5, 0xeb, 0x5f, 0xcb, 0xf4]),
+    (
+        "vmaxsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x5f, 0x4b, 0x08, 0xf4],
+    ),
+];
+
+const EVEX: &[(&str, &[u8])] = &[
+    (
+        "vsqrtps zmm1, zmm2",
+        &[0x62, 0xf1, 0x7c, 0x48, 0x51, 0xca, 0xf4],
+    ),
+    (
+        "vsqrtps zmm1 {k1}, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0x7c, 0x49, 0x51, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vsqrtps ymm17 {k2} {z}, ymm18",
+        &[0x62, 0xa1, 0x7c, 0xaa, 0x51, 0xca, 0xf4],
+    ),
+    (
+        "vsqrtpd zmm1, zmm2",
+        &[0x62, 0xf1, 0xfd, 0x48, 0x51, 0xca, 0xf4],
+    ),
+    (
+        "vsqrtpd zmm1 {k1}, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0xfd, 0x49, 0x51, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vsqrtpd ymm17 {k2} {z}, ymm18",
+        &[0x62, 0xa1, 0xfd, 0xaa, 0x51, 0xca, 0xf4],
+    ),
+    (
+        "vsqrtss xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0x6e, 0x00, 0x51, 0xcb, 0xf4],
+    ),
+    (
+        "vsqrtss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x51, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vsqrtsd xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0xef, 0x00, 0x51, 0xcb, 0xf4],
+    ),
+    (
+        "vsqrtsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x51, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vaddps zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0x6c, 0x48, 0x58, 0xcb, 0xf4],
+    ),
+    (
+        "vaddps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0x6c, 0x49, 0x58, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vaddps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa1, 0x6c, 0xa2, 0x58, 0xcb, 0xf4],
+    ),
+    (
+        "vaddps xmm1, xmm2, xmmword ptr [rbx+16]",
+        &[0xc5, 0xe8, 0x58, 0x4b, 0x10, 0xf4],
+    ),
+    (
+        "vaddpd zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0xed, 0x48, 0x58, 0xcb, 0xf4],
+    ),
+    (
+        "vaddpd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0xed, 0x49, 0x58, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vaddpd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa1, 0xed, 0xa2, 0x58, 0xcb, 0xf4],
+    ),
+    (
+        "vaddpd xmm1, xmm2, xmmword ptr [rbx+16]",
+        &[0xc5, 0xe9, 0x58, 0x4b, 0x10, 0xf4],
+    ),
+    (
+        "vaddss xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0x6e, 0x00, 0x58, 0xcb, 0xf4],
+    ),
+    (
+        "vaddss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x58, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vaddsd xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0xef, 0x00, 0x58, 0xcb, 0xf4],
+    ),
+    (
+        "vaddsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x58, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vmulps zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0x6c, 0x48, 0x59, 0xcb, 0xf4],
+    ),
+    (
+        "vmulps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0x6c, 0x49, 0x59, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vmulps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa1, 0x6c, 0xa2, 0x59, 0xcb, 0xf4],
+    ),
+    (
+        "vmulps xmm1, xmm2, xmmword ptr [rbx+16]",
+        &[0xc5, 0xe8, 0x59, 0x4b, 0x10, 0xf4],
+    ),
+    (
+        "vmulpd zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0xed, 0x48, 0x59, 0xcb, 0xf4],
+    ),
+    (
+        "vmulpd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0xed, 0x49, 0x59, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vmulpd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa1, 0xed, 0xa2, 0x59, 0xcb, 0xf4],
+    ),
+    (
+        "vmulpd xmm1, xmm2, xmmword ptr [rbx+16]",
+        &[0xc5, 0xe9, 0x59, 0x4b, 0x10, 0xf4],
+    ),
+    (
+        "vmulss xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0x6e, 0x00, 0x59, 0xcb, 0xf4],
+    ),
+    (
+        "vmulss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x59, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vmulsd xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0xef, 0x00, 0x59, 0xcb, 0xf4],
+    ),
+    (
+        "vmulsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x59, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vsubps zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0x6c, 0x48, 0x5c, 0xcb, 0xf4],
+    ),
+    (
+        "vsubps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0x6c, 0x49, 0x5c, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vsubps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa1, 0x6c, 0xa2, 0x5c, 0xcb, 0xf4],
+    ),
+    (
+        "vsubps xmm1, xmm2, xmmword ptr [rbx+16]",
+        &[0xc5, 0xe8, 0x5c, 0x4b, 0x10, 0xf4],
+    ),
+    (
+        "vsubpd zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0xed, 0x48, 0x5c, 0xcb, 0xf4],
+    ),
+    (
+        "vsubpd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0xed, 0x49, 0x5c, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vsubpd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa1, 0xed, 0xa2, 0x5c, 0xcb, 0xf4],
+    ),
+    (
+        "vsubpd xmm1, xmm2, xmmword ptr [rbx+16]",
+        &[0xc5, 0xe9, 0x5c, 0x4b, 0x10, 0xf4],
+    ),
+    (
+        "vsubss xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0x6e, 0x00, 0x5c, 0xcb, 0xf4],
+    ),
+    (
+        "vsubss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x5c, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vsubsd xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0xef, 0x00, 0x5c, 0xcb, 0xf4],
+    ),
+    (
+        "vsubsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x5c, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vminps zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0x6c, 0x48, 0x5d, 0xcb, 0xf4],
+    ),
+    (
+        "vminps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0x6c, 0x49, 0x5d, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vminps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa1, 0x6c, 0xa2, 0x5d, 0xcb, 0xf4],
+    ),
+    (
+        "vminps xmm1, xmm2, xmmword ptr [rbx+16]",
+        &[0xc5, 0xe8, 0x5d, 0x4b, 0x10, 0xf4],
+    ),
+    (
+        "vminpd zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0xed, 0x48, 0x5d, 0xcb, 0xf4],
+    ),
+    (
+        "vminpd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0xed, 0x49, 0x5d, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vminpd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa1, 0xed, 0xa2, 0x5d, 0xcb, 0xf4],
+    ),
+    (
+        "vminpd xmm1, xmm2, xmmword ptr [rbx+16]",
+        &[0xc5, 0xe9, 0x5d, 0x4b, 0x10, 0xf4],
+    ),
+    (
+        "vminss xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0x6e, 0x00, 0x5d, 0xcb, 0xf4],
+    ),
+    (
+        "vminss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x5d, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vminsd xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0xef, 0x00, 0x5d, 0xcb, 0xf4],
+    ),
+    (
+        "vminsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x5d, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vdivps zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0x6c, 0x48, 0x5e, 0xcb, 0xf4],
+    ),
+    (
+        "vdivps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0x6c, 0x49, 0x5e, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vdivps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa1, 0x6c, 0xa2, 0x5e, 0xcb, 0xf4],
+    ),
+    (
+        "vdivps xmm1, xmm2, xmmword ptr [rbx+16]",
+        &[0xc5, 0xe8, 0x5e, 0x4b, 0x10, 0xf4],
+    ),
+    (
+        "vdivpd zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0xed, 0x48, 0x5e, 0xcb, 0xf4],
+    ),
+    (
+        "vdivpd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0xed, 0x49, 0x5e, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vdivpd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa1, 0xed, 0xa2, 0x5e, 0xcb, 0xf4],
+    ),
+    (
+        "vdivpd xmm1, xmm2, xmmword ptr [rbx+16]",
+        &[0xc5, 0xe9, 0x5e, 0x4b, 0x10, 0xf4],
+    ),
+    (
+        "vdivss xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0x6e, 0x00, 0x5e, 0xcb, 0xf4],
+    ),
+    (
+        "vdivss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x5e, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vdivsd xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0xef, 0x00, 0x5e, 0xcb, 0xf4],
+    ),
+    (
+        "vdivsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x5e, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vmaxps zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0x6c, 0x48, 0x5f, 0xcb, 0xf4],
+    ),
+    (
+        "vmaxps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0x6c, 0x49, 0x5f, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vmaxps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa1, 0x6c, 0xa2, 0x5f, 0xcb, 0xf4],
+    ),
+    (
+        "vmaxps xmm1, xmm2, xmmword ptr [rbx+16]",
+        &[0xc5, 0xe8, 0x5f, 0x4b, 0x10, 0xf4],
+    ),
+    (
+        "vmaxpd zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0xed, 0x48, 0x5f, 0xcb, 0xf4],
+    ),
+    (
+        "vmaxpd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0xed, 0x49, 0x5f, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vmaxpd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa1, 0xed, 0xa2, 0x5f, 0xcb, 0xf4],
+    ),
+    (
+        "vmaxpd xmm1, xmm2, xmmword ptr [rbx+16]",
+        &[0xc5, 0xe9, 0x5f, 0x4b, 0x10, 0xf4],
+    ),
+    (
+        "vmaxss xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0x6e, 0x00, 0x5f, 0xcb, 0xf4],
+    ),
+    (
+        "vmaxss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc5, 0xea, 0x5f, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vmaxsd xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0xef, 0x00, 0x5f, 0xcb, 0xf4],
+    ),
+    (
+        "vmaxsd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x5f, 0x4b, 0x08, 0xf4],
+    ),
+];
+
+/// Products that round up to the smallest normal: `mulss xmm1, xmm2` and `mulsd xmm1, xmm2`
+/// with (1 - ulp/2) times the smallest normal, a tie that rounds to even. Hardware calls the
+/// result tiny (UE, and a zero under FTZ); the soft engine does not, so accepting it inline would
+/// still match the interpreter and this case cannot catch that. The domain refuses it anyway to
+/// stay inside `docs/plans/31-host-fpu.md`'s argument; this pins that both paths agree on it.
+#[test]
+fn a_product_rounding_up_to_the_smallest_normal_matches_the_interpreter() {
+    const MULSS: &[u8] = &[0xf3, 0x0f, 0x59, 0xca, 0xf4];
+    const MULSD: &[u8] = &[0xf2, 0x0f, 0x59, 0xca, 0xf4];
+    let cases: [(&[u8], u128, u128); 2] = [
+        (MULSS, 0x3f7f_ffff, 0x0080_0000),
+        (MULSD, 0x3fef_ffff_ffff_ffff, 0x0010_0000_0000_0000),
+    ];
+    for (code, first, second) in cases {
+        for mxcsr in MXCSRS {
+            let result = run_serialized(&warmed(code), |harness| {
+                fill(harness, Operands::Ordinary, false, 0, mxcsr);
+                harness.cpu.xmm[1] = first;
+                harness.cpu.xmm[2] = second;
+            });
+            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                panic!("mxcsr {mxcsr:#x}: jit differs from the interpreter, {difference}");
+            }
+        }
+    }
+}
+
+const FMA_VEX: &[(&str, &[u8])] = &[
+    (
+        "vfmadd132ps xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0x98, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd132ps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0x6d, 0x98, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfmadd132pd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0x98, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd132pd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0xed, 0x98, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfmadd132ss xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0x99, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd132ss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc4, 0xe2, 0x69, 0x99, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vfmadd132sd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0x99, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd132sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe2, 0xe9, 0x99, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vfmadd213ps xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xa8, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd213ps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0x6d, 0xa8, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfmadd213pd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xa8, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd213pd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0xed, 0xa8, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfmadd213ss xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xa9, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd213ss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc4, 0xe2, 0x69, 0xa9, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vfmadd213sd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xa9, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd213sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe2, 0xe9, 0xa9, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vfmadd231ps xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xb8, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd231ps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0x6d, 0xb8, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfmadd231pd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xb8, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd231pd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0xed, 0xb8, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfmadd231ss xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xb9, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd231ss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc4, 0xe2, 0x69, 0xb9, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vfmadd231sd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xb9, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd231sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe2, 0xe9, 0xb9, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vfmsub132ps xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0x9a, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub132ps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0x6d, 0x9a, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfmsub132pd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0x9a, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub132pd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0xed, 0x9a, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfmsub132ss xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0x9b, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub132ss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc4, 0xe2, 0x69, 0x9b, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vfmsub132sd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0x9b, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub132sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe2, 0xe9, 0x9b, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vfmsub213ps xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xaa, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub213ps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0x6d, 0xaa, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfmsub213pd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xaa, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub213pd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0xed, 0xaa, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfmsub213ss xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xab, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub213ss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc4, 0xe2, 0x69, 0xab, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vfmsub213sd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xab, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub213sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe2, 0xe9, 0xab, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vfmsub231ps xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xba, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub231ps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0x6d, 0xba, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfmsub231pd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xba, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub231pd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0xed, 0xba, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfmsub231ss xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xbb, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub231ss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc4, 0xe2, 0x69, 0xbb, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vfmsub231sd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xbb, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub231sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe2, 0xe9, 0xbb, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vfnmadd132ps xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0x9c, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd132ps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0x6d, 0x9c, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfnmadd132pd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0x9c, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd132pd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0xed, 0x9c, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfnmadd132ss xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0x9d, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd132ss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc4, 0xe2, 0x69, 0x9d, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vfnmadd132sd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0x9d, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd132sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe2, 0xe9, 0x9d, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vfnmadd213ps xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xac, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd213ps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0x6d, 0xac, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfnmadd213pd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xac, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd213pd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0xed, 0xac, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfnmadd213ss xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xad, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd213ss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc4, 0xe2, 0x69, 0xad, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vfnmadd213sd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xad, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd213sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe2, 0xe9, 0xad, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vfnmadd231ps xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xbc, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd231ps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0x6d, 0xbc, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfnmadd231pd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xbc, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd231pd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0xed, 0xbc, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfnmadd231ss xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xbd, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd231ss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc4, 0xe2, 0x69, 0xbd, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vfnmadd231sd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xbd, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd231sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe2, 0xe9, 0xbd, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vfnmsub132ps xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0x9e, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub132ps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0x6d, 0x9e, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfnmsub132pd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0x9e, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub132pd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0xed, 0x9e, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfnmsub132ss xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0x9f, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub132ss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc4, 0xe2, 0x69, 0x9f, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vfnmsub132sd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0x9f, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub132sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe2, 0xe9, 0x9f, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vfnmsub213ps xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xae, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub213ps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0x6d, 0xae, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfnmsub213pd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xae, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub213pd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0xed, 0xae, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfnmsub213ss xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xaf, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub213ss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc4, 0xe2, 0x69, 0xaf, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vfnmsub213sd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xaf, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub213sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe2, 0xe9, 0xaf, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vfnmsub231ps xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xbe, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub231ps ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0x6d, 0xbe, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfnmsub231pd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xbe, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub231pd ymm1, ymm2, ymmword ptr [rbx+32]",
+        &[0xc4, 0xe2, 0xed, 0xbe, 0x4b, 0x20, 0xf4],
+    ),
+    (
+        "vfnmsub231ss xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0x69, 0xbf, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub231ss xmm1, xmm2, dword ptr [rbx+4]",
+        &[0xc4, 0xe2, 0x69, 0xbf, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vfnmsub231sd xmm1, xmm2, xmm3",
+        &[0xc4, 0xe2, 0xe9, 0xbf, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub231sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe2, 0xe9, 0xbf, 0x4b, 0x08, 0xf4],
+    ),
+];
+
+const FMA_EVEX: &[(&str, &[u8])] = &[
+    (
+        "vfmadd132ps zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0x6d, 0x48, 0x98, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd132ps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0x6d, 0x49, 0x98, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfmadd132ps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0x6d, 0xa2, 0x98, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd132pd zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0xed, 0x48, 0x98, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd132pd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0xed, 0x49, 0x98, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfmadd132pd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0xed, 0xa2, 0x98, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd132ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0x6d, 0x00, 0x99, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd132sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0xed, 0x00, 0x99, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd213ps zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0x6d, 0x48, 0xa8, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd213ps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0x6d, 0x49, 0xa8, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfmadd213ps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0x6d, 0xa2, 0xa8, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd213pd zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0xed, 0x48, 0xa8, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd213pd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0xed, 0x49, 0xa8, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfmadd213pd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0xed, 0xa2, 0xa8, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd213ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0x6d, 0x00, 0xa9, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd213sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0xed, 0x00, 0xa9, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd231ps zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0x6d, 0x48, 0xb8, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd231ps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0x6d, 0x49, 0xb8, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfmadd231ps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0x6d, 0xa2, 0xb8, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd231pd zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0xed, 0x48, 0xb8, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd231pd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0xed, 0x49, 0xb8, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfmadd231pd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0xed, 0xa2, 0xb8, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd231ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0x6d, 0x00, 0xb9, 0xcb, 0xf4],
+    ),
+    (
+        "vfmadd231sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0xed, 0x00, 0xb9, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub132ps zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0x6d, 0x48, 0x9a, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub132ps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0x6d, 0x49, 0x9a, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfmsub132ps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0x6d, 0xa2, 0x9a, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub132pd zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0xed, 0x48, 0x9a, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub132pd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0xed, 0x49, 0x9a, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfmsub132pd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0xed, 0xa2, 0x9a, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub132ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0x6d, 0x00, 0x9b, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub132sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0xed, 0x00, 0x9b, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub213ps zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0x6d, 0x48, 0xaa, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub213ps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0x6d, 0x49, 0xaa, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfmsub213ps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0x6d, 0xa2, 0xaa, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub213pd zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0xed, 0x48, 0xaa, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub213pd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0xed, 0x49, 0xaa, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfmsub213pd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0xed, 0xa2, 0xaa, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub213ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0x6d, 0x00, 0xab, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub213sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0xed, 0x00, 0xab, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub231ps zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0x6d, 0x48, 0xba, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub231ps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0x6d, 0x49, 0xba, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfmsub231ps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0x6d, 0xa2, 0xba, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub231pd zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0xed, 0x48, 0xba, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub231pd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0xed, 0x49, 0xba, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfmsub231pd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0xed, 0xa2, 0xba, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub231ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0x6d, 0x00, 0xbb, 0xcb, 0xf4],
+    ),
+    (
+        "vfmsub231sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0xed, 0x00, 0xbb, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd132ps zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0x6d, 0x48, 0x9c, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd132ps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0x6d, 0x49, 0x9c, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfnmadd132ps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0x6d, 0xa2, 0x9c, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd132pd zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0xed, 0x48, 0x9c, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd132pd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0xed, 0x49, 0x9c, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfnmadd132pd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0xed, 0xa2, 0x9c, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd132ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0x6d, 0x00, 0x9d, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd132sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0xed, 0x00, 0x9d, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd213ps zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0x6d, 0x48, 0xac, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd213ps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0x6d, 0x49, 0xac, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfnmadd213ps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0x6d, 0xa2, 0xac, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd213pd zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0xed, 0x48, 0xac, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd213pd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0xed, 0x49, 0xac, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfnmadd213pd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0xed, 0xa2, 0xac, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd213ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0x6d, 0x00, 0xad, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd213sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0xed, 0x00, 0xad, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd231ps zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0x6d, 0x48, 0xbc, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd231ps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0x6d, 0x49, 0xbc, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfnmadd231ps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0x6d, 0xa2, 0xbc, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd231pd zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0xed, 0x48, 0xbc, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd231pd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0xed, 0x49, 0xbc, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfnmadd231pd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0xed, 0xa2, 0xbc, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd231ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0x6d, 0x00, 0xbd, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmadd231sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0xed, 0x00, 0xbd, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub132ps zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0x6d, 0x48, 0x9e, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub132ps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0x6d, 0x49, 0x9e, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfnmsub132ps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0x6d, 0xa2, 0x9e, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub132pd zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0xed, 0x48, 0x9e, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub132pd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0xed, 0x49, 0x9e, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfnmsub132pd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0xed, 0xa2, 0x9e, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub132ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0x6d, 0x00, 0x9f, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub132sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0xed, 0x00, 0x9f, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub213ps zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0x6d, 0x48, 0xae, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub213ps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0x6d, 0x49, 0xae, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfnmsub213ps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0x6d, 0xa2, 0xae, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub213pd zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0xed, 0x48, 0xae, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub213pd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0xed, 0x49, 0xae, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfnmsub213pd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0xed, 0xa2, 0xae, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub213ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0x6d, 0x00, 0xaf, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub213sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0xed, 0x00, 0xaf, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub231ps zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0x6d, 0x48, 0xbe, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub231ps zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0x6d, 0x49, 0xbe, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfnmsub231ps ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0x6d, 0xa2, 0xbe, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub231pd zmm1, zmm2, zmm3",
+        &[0x62, 0xf2, 0xed, 0x48, 0xbe, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub231pd zmm1 {k1}, zmm2, zmmword ptr [rbx+64]",
+        &[0x62, 0xf2, 0xed, 0x49, 0xbe, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vfnmsub231pd ymm17 {k2} {z}, ymm18, ymm19",
+        &[0x62, 0xa2, 0xed, 0xa2, 0xbe, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub231ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0x6d, 0x00, 0xbf, 0xcb, 0xf4],
+    ),
+    (
+        "vfnmsub231sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa2, 0xed, 0x00, 0xbf, 0xcb, 0xf4],
+    ),
+];
+
+/// A denormal destination is an FMA operand too: under DAZ the interpreter reads it as zero, so
+/// `4 * MIN + MIN / 2` (231) and `4 * (MIN / 2) + MIN` (213) differ from the host's sum and must
+/// reach the interpreter. MIN is the smallest single normal.
+#[test]
+fn an_fma_with_a_denormal_destination_matches_the_interpreter() {
+    const CASES: &[(&str, &[u8])] = &[
+        (
+            "vfmadd231ss xmm1, xmm2, xmm3",
+            &[0xc4, 0xe2, 0x69, 0xb9, 0xcb, 0xf4],
+        ),
+        (
+            "vfmadd213ss xmm1, xmm2, xmm3",
+            &[0xc4, 0xe2, 0x69, 0xa9, 0xcb, 0xf4],
+        ),
+        (
+            "vfmadd132ss xmm1, xmm2, xmm3",
+            &[0xc4, 0xe2, 0x69, 0x99, 0xcb, 0xf4],
+        ),
+    ];
+    const HALF_MIN: u128 = 0x0040_0000;
+    const FOUR: u128 = 0x4080_0000;
+    const MIN: u128 = 0x0080_0000;
+    for (name, code) in CASES {
+        for mxcsr in MXCSRS {
+            let result = run_serialized(&warmed(code), |harness| {
+                fill(harness, Operands::Ordinary, false, 0, mxcsr);
+                harness.cpu.xmm[1] = HALF_MIN;
+                harness.cpu.xmm[2] = FOUR;
+                harness.cpu.xmm[3] = MIN;
+            });
+            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                panic!(
+                    "`{name}`, mxcsr {mxcsr:#x}: jit differs from the interpreter, {difference}"
+                );
+            }
+        }
+    }
+}
+
+const SCALAR: &[(&str, &[u8])] = &[
+    ("ucomiss xmm1, xmm2", &[0x0f, 0x2e, 0xca, 0xf4]),
+    (
+        "ucomisd xmm1, qword ptr [rbx+8]",
+        &[0x66, 0x0f, 0x2e, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "comiss xmm1, dword ptr [rbx+4]",
+        &[0x0f, 0x2f, 0x4b, 0x04, 0xf4],
+    ),
+    ("comisd xmm9, xmm1", &[0x66, 0x44, 0x0f, 0x2f, 0xc9, 0xf4]),
+    ("cvtsi2sd xmm1, r9", &[0xf2, 0x49, 0x0f, 0x2a, 0xc9, 0xf4]),
+    ("cvtsi2sd xmm1, ecx", &[0xf2, 0x0f, 0x2a, 0xc9, 0xf4]),
+    ("cvtsi2ss xmm1, r9", &[0xf3, 0x49, 0x0f, 0x2a, 0xc9, 0xf4]),
+    ("cvtsi2ss xmm1, ecx", &[0xf3, 0x0f, 0x2a, 0xc9, 0xf4]),
+    (
+        "cvtsi2ss xmm1, dword ptr [rbx]",
+        &[0xf3, 0x0f, 0x2a, 0x0b, 0xf4],
+    ),
+    (
+        "cvtsi2sd xmm1, qword ptr [rbx+8]",
+        &[0xf2, 0x48, 0x0f, 0x2a, 0x4b, 0x08, 0xf4],
+    ),
+    ("cvttsd2si rax, xmm1", &[0xf2, 0x48, 0x0f, 0x2c, 0xc1, 0xf4]),
+    ("cvttsd2si ecx, xmm2", &[0xf2, 0x0f, 0x2c, 0xca, 0xf4]),
+    ("cvttss2si rax, xmm1", &[0xf3, 0x48, 0x0f, 0x2c, 0xc1, 0xf4]),
+    (
+        "cvttss2si ecx, dword ptr [rbx+4]",
+        &[0xf3, 0x0f, 0x2c, 0x4b, 0x04, 0xf4],
+    ),
+    ("cvtsd2si rax, xmm1", &[0xf2, 0x48, 0x0f, 0x2d, 0xc1, 0xf4]),
+    (
+        "cvtsd2si ecx, qword ptr [rbx+8]",
+        &[0xf2, 0x0f, 0x2d, 0x4b, 0x08, 0xf4],
+    ),
+    ("cvtss2si eax, xmm2", &[0xf3, 0x0f, 0x2d, 0xc2, 0xf4]),
+    ("cvtss2si r9, xmm9", &[0xf3, 0x4d, 0x0f, 0x2d, 0xc9, 0xf4]),
+    ("cvtss2sd xmm1, xmm2", &[0xf3, 0x0f, 0x5a, 0xca, 0xf4]),
+    (
+        "cvtss2sd xmm1, dword ptr [rbx+4]",
+        &[0xf3, 0x0f, 0x5a, 0x4b, 0x04, 0xf4],
+    ),
+    ("cvtsd2ss xmm1, xmm2", &[0xf2, 0x0f, 0x5a, 0xca, 0xf4]),
+    (
+        "cvtsd2ss xmm9, qword ptr [rbx+8]",
+        &[0xf2, 0x44, 0x0f, 0x5a, 0x4b, 0x08, 0xf4],
+    ),
+    ("vucomisd xmm1, xmm2", &[0xc5, 0xf9, 0x2e, 0xca, 0xf4]),
+    (
+        "vcomiss xmm1, dword ptr [rbx+4]",
+        &[0xc5, 0xf8, 0x2f, 0x4b, 0x04, 0xf4],
+    ),
+    (
+        "vcvtsi2sd xmm1, xmm2, r9",
+        &[0xc4, 0xc1, 0xeb, 0x2a, 0xc9, 0xf4],
+    ),
+    ("vcvtsi2ss xmm1, xmm2, ecx", &[0xc5, 0xea, 0x2a, 0xc9, 0xf4]),
+    (
+        "vcvtsi2sd xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc4, 0xe1, 0xeb, 0x2a, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vcvttsd2si rax, xmm1",
+        &[0xc4, 0xe1, 0xfb, 0x2c, 0xc1, 0xf4],
+    ),
+    ("vcvtsd2si ecx, xmm2", &[0xc5, 0xfb, 0x2d, 0xca, 0xf4]),
+    (
+        "vcvttss2si rax, dword ptr [rbx+4]",
+        &[0xc4, 0xe1, 0xfa, 0x2c, 0x43, 0x04, 0xf4],
+    ),
+    (
+        "vcvtss2sd xmm1, xmm2, xmm3",
+        &[0xc5, 0xea, 0x5a, 0xcb, 0xf4],
+    ),
+    (
+        "vcvtsd2ss xmm1, xmm2, qword ptr [rbx+8]",
+        &[0xc5, 0xeb, 0x5a, 0x4b, 0x08, 0xf4],
+    ),
+    (
+        "vucomisd xmm17, xmm18",
+        &[0x62, 0xa1, 0xfd, 0x08, 0x2e, 0xca, 0xf4],
+    ),
+    (
+        "vcomiss xmm20, xmm1",
+        &[0x62, 0xe1, 0x7c, 0x08, 0x2f, 0xe1, 0xf4],
+    ),
+    (
+        "vcvtsi2sd xmm17, xmm18, r9",
+        &[0x62, 0xc1, 0xef, 0x00, 0x2a, 0xc9, 0xf4],
+    ),
+    (
+        "vcvtsi2ss xmm17, xmm18, ecx",
+        &[0x62, 0xe1, 0x6e, 0x00, 0x2a, 0xc9, 0xf4],
+    ),
+    (
+        "vcvttsd2si rax, xmm17",
+        &[0x62, 0xb1, 0xff, 0x08, 0x2c, 0xc1, 0xf4],
+    ),
+    (
+        "vcvtss2si ecx, xmm18",
+        &[0x62, 0xb1, 0x7e, 0x08, 0x2d, 0xca, 0xf4],
+    ),
+    (
+        "vcvtss2sd xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0x6e, 0x00, 0x5a, 0xcb, 0xf4],
+    ),
+    (
+        "vcvtsd2ss xmm17, xmm18, xmm19",
+        &[0x62, 0xa1, 0xef, 0x00, 0x5a, 0xcb, 0xf4],
+    ),
+];
+
+/// cvtsi2sd and cvtsi2ss (from rcx: the TLB warm-up loads rax) at the edge of exactness: 2^53
+/// and 2^24 convert exactly, one more does not (and raises the precision flag), whatever the
+/// sign. And ucomisd and comiss with a NaN, denormal or infinite first operand.
+#[test]
+fn integer_conversions_and_compares_at_the_edges_match_the_interpreter() {
+    const CVTSI2SD_RCX: &[u8] = &[0xf2, 0x48, 0x0f, 0x2a, 0xc9, 0xf4];
+    const CVTSI2SS_RCX: &[u8] = &[0xf3, 0x48, 0x0f, 0x2a, 0xc9, 0xf4];
+    const UCOMISD: &[u8] = &[0x66, 0x0f, 0x2e, 0xca, 0xf4];
+    const COMISS: &[u8] = &[0x0f, 0x2f, 0xca, 0xf4];
+    let integers = [
+        1u64 << 53,
+        (1 << 53) + 1,
+        (1 << 53) + 2,
+        1 << 24,
+        (1 << 24) + 1,
+        (1 << 24) + 3,
+    ];
+    for code in [CVTSI2SD_RCX, CVTSI2SS_RCX] {
+        for value in integers {
+            for value in [value, value.wrapping_neg()] {
+                for mxcsr in MXCSRS {
+                    let result = run_serialized(&warmed(code), |harness| {
+                        fill(harness, Operands::Ordinary, false, 0, mxcsr);
+                        harness.cpu.gpr[1] = value;
+                    });
+                    if let Some(difference) = difference_in(&result, HOT_RAM) {
+                        panic!("{code:02x?} of {value:#x}, mxcsr {mxcsr:#x}: {difference}");
+                    }
+                }
+            }
+        }
+    }
+    let doubles = [
+        f64::NAN.to_bits(),
+        1,
+        f64::INFINITY.to_bits(),
+        0x7ff0_0000_0000_0001,
+    ];
+    let singles = [f32::NAN.to_bits(), 1, f32::INFINITY.to_bits(), 0x7f80_0001];
+    for (code, firsts) in [
+        (UCOMISD, doubles.to_vec()),
+        (COMISS, singles.iter().map(|&bits| bits as u64).collect()),
+    ] {
+        for first in firsts {
+            for mxcsr in MXCSRS {
+                let result = run_serialized(&warmed(code), |harness| {
+                    fill(harness, Operands::Ordinary, false, 0, mxcsr);
+                    harness.cpu.xmm[1] = first as u128;
+                    harness.cpu.xmm[2] = 0x3ff0_0000_0000_0000;
+                });
+                if let Some(difference) = difference_in(&result, HOT_RAM) {
+                    panic!("{code:02x?} of {first:#x}, mxcsr {mxcsr:#x}: {difference}");
+                }
+            }
+        }
+    }
+}
+
+const CONVERT: &[(&str, &[u8])] = &[
+    ("cvtdq2ps xmm1, xmm2", &[0x0f, 0x5b, 0xca, 0xf4]),
+    (
+        "cvtdq2ps xmm1, xmmword ptr [rbx]",
+        &[0x0f, 0x5b, 0x0b, 0xf4],
+    ),
+    ("cvtps2dq xmm1, xmm2", &[0x66, 0x0f, 0x5b, 0xca, 0xf4]),
+    (
+        "cvtps2dq xmm1, xmmword ptr [rbx]",
+        &[0x66, 0x0f, 0x5b, 0x0b, 0xf4],
+    ),
+    ("cvttps2dq xmm1, xmm2", &[0xf3, 0x0f, 0x5b, 0xca, 0xf4]),
+    ("cvtps2pd xmm1, xmm2", &[0x0f, 0x5a, 0xca, 0xf4]),
+    ("cvtps2pd xmm1, qword ptr [rbx]", &[0x0f, 0x5a, 0x0b, 0xf4]),
+    ("cvtpd2ps xmm1, xmm2", &[0x66, 0x0f, 0x5a, 0xca, 0xf4]),
+    (
+        "cvtpd2ps xmm1, xmmword ptr [rbx]",
+        &[0x66, 0x0f, 0x5a, 0x0b, 0xf4],
+    ),
+    ("cvtdq2pd xmm1, xmm2", &[0xf3, 0x0f, 0xe6, 0xca, 0xf4]),
+    (
+        "cvtdq2pd xmm1, qword ptr [rbx]",
+        &[0xf3, 0x0f, 0xe6, 0x0b, 0xf4],
+    ),
+    ("cvtpd2dq xmm1, xmm2", &[0xf2, 0x0f, 0xe6, 0xca, 0xf4]),
+    ("cvttpd2dq xmm1, xmm2", &[0x66, 0x0f, 0xe6, 0xca, 0xf4]),
+    (
+        "cvttpd2dq xmm1, xmmword ptr [rbx]",
+        &[0x66, 0x0f, 0xe6, 0x0b, 0xf4],
+    ),
+    ("vcvtdq2ps ymm1, ymm2", &[0xc5, 0xfc, 0x5b, 0xca, 0xf4]),
+    (
+        "vcvtdq2ps xmm1, xmmword ptr [rbx]",
+        &[0xc5, 0xf8, 0x5b, 0x0b, 0xf4],
+    ),
+    (
+        "vcvtps2dq ymm1, ymmword ptr [rbx]",
+        &[0xc5, 0xfd, 0x5b, 0x0b, 0xf4],
+    ),
+    ("vcvttps2dq xmm1, xmm2", &[0xc5, 0xfa, 0x5b, 0xca, 0xf4]),
+    ("vcvtps2pd ymm1, xmm2", &[0xc5, 0xfc, 0x5a, 0xca, 0xf4]),
+    (
+        "vcvtps2pd xmm1, qword ptr [rbx]",
+        &[0xc5, 0xf8, 0x5a, 0x0b, 0xf4],
+    ),
+    ("vcvtpd2ps xmm1, ymm2", &[0xc5, 0xfd, 0x5a, 0xca, 0xf4]),
+    ("vcvtpd2ps xmm1, xmm2", &[0xc5, 0xf9, 0x5a, 0xca, 0xf4]),
+    (
+        "vcvtpd2ps xmm1, ymmword ptr [rbx]",
+        &[0xc5, 0xfd, 0x5a, 0x0b, 0xf4],
+    ),
+    ("vcvtdq2pd ymm1, xmm2", &[0xc5, 0xfe, 0xe6, 0xca, 0xf4]),
+    (
+        "vcvtdq2pd ymm1, xmmword ptr [rbx]",
+        &[0xc5, 0xfe, 0xe6, 0x0b, 0xf4],
+    ),
+    ("vcvtpd2dq xmm1, ymm2", &[0xc5, 0xff, 0xe6, 0xca, 0xf4]),
+    (
+        "vcvttpd2dq xmm1, xmmword ptr [rbx]",
+        &[0xc5, 0xf9, 0xe6, 0x0b, 0xf4],
+    ),
+    (
+        "vcvtdq2ps zmm17, zmm18",
+        &[0x62, 0xa1, 0x7c, 0x48, 0x5b, 0xca, 0xf4],
+    ),
+    (
+        "vcvtps2dq zmm17, zmmword ptr [rbx+64]",
+        &[0x62, 0xe1, 0x7d, 0x48, 0x5b, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vcvttps2dq ymm17, ymm18",
+        &[0x62, 0xa1, 0x7e, 0x28, 0x5b, 0xca, 0xf4],
+    ),
+    (
+        "vcvtps2pd zmm17, ymm18",
+        &[0x62, 0xa1, 0x7c, 0x48, 0x5a, 0xca, 0xf4],
+    ),
+    (
+        "vcvtps2pd zmm1, ymmword ptr [rbx+32]",
+        &[0x62, 0xf1, 0x7c, 0x48, 0x5a, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vcvtpd2ps ymm17, zmm18",
+        &[0x62, 0xa1, 0xfd, 0x48, 0x5a, 0xca, 0xf4],
+    ),
+    (
+        "vcvtpd2ps ymm1, zmmword ptr [rbx+64]",
+        &[0x62, 0xf1, 0xfd, 0x48, 0x5a, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vcvtpd2ps xmm17, xmm18",
+        &[0x62, 0xa1, 0xfd, 0x08, 0x5a, 0xca, 0xf4],
+    ),
+    (
+        "vcvtdq2pd zmm17, ymm18",
+        &[0x62, 0xa1, 0x7e, 0x48, 0xe6, 0xca, 0xf4],
+    ),
+    (
+        "vcvtdq2pd xmm17, qword ptr [rbx+8]",
+        &[0x62, 0xe1, 0x7e, 0x08, 0xe6, 0x4b, 0x01, 0xf4],
+    ),
+    (
+        "vcvtpd2dq ymm17, zmm18",
+        &[0x62, 0xa1, 0xff, 0x48, 0xe6, 0xca, 0xf4],
+    ),
+    (
+        "vcvttpd2dq xmm17, xmm18",
+        &[0x62, 0xa1, 0xfd, 0x08, 0xe6, 0xca, 0xf4],
+    ),
+    (
+        "vcvtpd2dq xmm17, ymm18",
+        &[0x62, 0xa1, 0xff, 0x28, 0xe6, 0xca, 0xf4],
+    ),
+];
+
+const COMPARE: &[(&str, &[u8])] = &[
+    ("cmpps xmm1, xmm2, 0", &[0x0f, 0xc2, 0xca, 0x00, 0xf4]),
+    ("cmpps xmm1, xmm2, 1", &[0x0f, 0xc2, 0xca, 0x01, 0xf4]),
+    ("cmpps xmm1, xmm2, 2", &[0x0f, 0xc2, 0xca, 0x02, 0xf4]),
+    ("cmpps xmm1, xmm2, 3", &[0x0f, 0xc2, 0xca, 0x03, 0xf4]),
+    ("cmpps xmm1, xmm2, 4", &[0x0f, 0xc2, 0xca, 0x04, 0xf4]),
+    ("cmpps xmm1, xmm2, 5", &[0x0f, 0xc2, 0xca, 0x05, 0xf4]),
+    ("cmpps xmm1, xmm2, 6", &[0x0f, 0xc2, 0xca, 0x06, 0xf4]),
+    ("cmpps xmm1, xmm2, 7", &[0x0f, 0xc2, 0xca, 0x07, 0xf4]),
+    ("cmppd xmm1, xmm2, 1", &[0x66, 0x0f, 0xc2, 0xca, 0x01, 0xf4]),
+    ("cmpss xmm1, xmm2, 2", &[0xf3, 0x0f, 0xc2, 0xca, 0x02, 0xf4]),
+    ("cmpsd xmm1, xmm2, 5", &[0xf2, 0x0f, 0xc2, 0xca, 0x05, 0xf4]),
+    (
+        "cmpps xmm1, xmmword ptr [rbx], 6",
+        &[0x0f, 0xc2, 0x0b, 0x06, 0xf4],
+    ),
+    (
+        "cmpsd xmm1, qword ptr [rbx], 0",
+        &[0xf2, 0x0f, 0xc2, 0x0b, 0x00, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 8",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x08, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 9",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x09, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 10",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x0a, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 11",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x0b, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 12",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x0c, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 13",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x0d, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 14",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x0e, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 15",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x0f, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 16",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x10, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 17",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x11, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 29",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x1d, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 30",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x1e, 0xf4],
+    ),
+    (
+        "vcmpps ymm1, ymm2, ymm3, 31",
+        &[0xc5, 0xec, 0xc2, 0xcb, 0x1f, 0xf4],
+    ),
+    (
+        "vcmppd xmm1, xmm2, xmmword ptr [rbx], 13",
+        &[0xc5, 0xe9, 0xc2, 0x0b, 0x0d, 0xf4],
+    ),
+    (
+        "vcmpss xmm1, xmm2, dword ptr [rbx], 18",
+        &[0xc5, 0xea, 0xc2, 0x0b, 0x12, 0xf4],
+    ),
+    (
+        "vcmpsd xmm1, xmm2, xmm3, 4",
+        &[0xc5, 0xeb, 0xc2, 0xcb, 0x04, 0xf4],
+    ),
+    (
+        "vcmppd ymm1, ymm2, ymmword ptr [rbx], 2",
+        &[0xc5, 0xed, 0xc2, 0x0b, 0x02, 0xf4],
+    ),
+];

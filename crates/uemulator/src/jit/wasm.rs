@@ -212,6 +212,7 @@ fn probe_module(code: &[u8]) -> Vec<u8> {
         code,
         i32_locals: 0,
         i64_locals: 0,
+        v128_locals: 0,
     };
     wasm_encode::module_of_functions(
         &[function],
