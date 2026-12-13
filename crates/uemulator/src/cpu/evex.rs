@@ -205,8 +205,9 @@ struct LaneSpec {
     /// The element an EVEX.b memory operand broadcasts (`broadcast_element`); `None` makes
     /// EVEX.b with memory #UD.
     broadcast: Option<usize>,
-    /// Defined only with EVEX.W0: W1 is #UD.
-    w0_only: bool,
+    /// The EVEX.W the instruction is defined with (`required_w`); the other value is #UD.
+    /// `None` for WIG and for the forms where W picks the element.
+    required_w: Option<bool>,
 }
 
 const fn lane(element: usize, rounding: Rounding) -> LaneSpec {
@@ -220,7 +221,7 @@ const fn lane(element: usize, rounding: Rounding) -> LaneSpec {
         immediate_bits_per_lane: 0,
         duplicates_qwords: false,
         broadcast: None,
-        w0_only: false,
+        required_w: None,
     }
 }
 
@@ -250,6 +251,35 @@ fn broadcast_element(map: u16, opcode: u8, prefix: Prefix, spec: &LaneSpec) -> O
     }
 }
 
+/// The EVEX.W a lane-wise instruction is defined with, from the SDM's opcode tables: W0 for the
+/// dword and single-precision forms, W1 for the qword and double-precision ones, `None` for the
+/// WIG byte and word forms and for vpand/vpandn/vpor/vpxor, whose W picks d or q. The other W
+/// is #UD on hardware (XED has no row for it), where the kernels here would run the instruction
+/// with the wrong element size or as its W0 twin. Arms of `lane_spec_of` guarded by `!wide`
+/// (vcvtdq2ps, vpminsd, vpmulld, vpsrad...) leave W1 to another instruction and need no entry.
+fn required_w(map: u16, opcode: u8, prefix: Prefix) -> Option<bool> {
+    use Prefix::*;
+    const W0: Option<bool> = Some(false);
+    const W1: Option<bool> = Some(true);
+    match (map, opcode, prefix) {
+        // unpck, sqrt, and/andn/or/xor, add, mul, sub, min, div, max, shuf: ps and ss W0, pd and
+        // sd W1
+        (1, 0x14 | 0x15 | 0x51 | 0x54..=0x59 | 0x5c..=0x5f | 0xc6, Np | F3) => W0,
+        (1, 0x14 | 0x15 | 0x51 | 0x54..=0x59 | 0x5c..=0x5f | 0xc6, P66 | F2) => W1,
+        // vmovsldup, vmovshdup; vmovddup
+        (1, 0x12 | 0x16, F3) => W0,
+        (1, 0x12, F2) => W1,
+        // vpunpckldq/hdq, vpackssdw, vpshufd, vpsrld/vpsrad/vpslld by a count, vpsubd, vpaddd
+        (1, 0x62 | 0x6a | 0x6b | 0x70 | 0xd2 | 0xe2 | 0xf2 | 0xfa | 0xfe, P66) => W0,
+        // vpunpcklqdq/hqdq, vpsrlq/vpsllq by a count, vpaddq, vpmuludq, vpsubq
+        (1, 0x6c | 0x6d | 0xd3 | 0xd4 | 0xf3 | 0xf4 | 0xfb, P66) => W1,
+        // vpabsd, vpackusdw; vpmuldq
+        (2, 0x1e | 0x2b, P66) => W0,
+        (2, 0x28, P66) => W1,
+        _ => None,
+    }
+}
+
 /// The lane-wise instructions whose result elements mix source elements within a lane.
 fn crosses_elements(map: u16, opcode: u8, prefix: Prefix) -> bool {
     use Prefix::*;
@@ -276,15 +306,13 @@ fn lane_spec(map: u16, opcode: u8, prefix: Prefix, wide: bool) -> Option<LaneSpe
     };
     const MOVDDUP: u8 = 0x12;
     let duplicates_qwords = (map, opcode, prefix) == (1, MOVDDUP, Prefix::F2);
-    // vpackssdw and vpackusdw are EVEX.W0 (the other lane forms' W is checked, or ignored as
-    // WIG, in `lane_spec_of`).
-    let w0_only = prefix == Prefix::P66 && ((map, opcode) == PACKSSDW || (map, opcode) == PACKUSDW);
+    let required_w = required_w(map, opcode, prefix);
     lane_spec_of(map, opcode, prefix, wide).map(|spec| {
         let spec = LaneSpec {
             crossing,
             immediate_bits_per_lane,
             duplicates_qwords,
-            w0_only,
+            required_w,
             ..spec
         };
         LaneSpec {
@@ -715,7 +743,7 @@ impl Cpu {
     }
 
     fn exec_lane_wise(&mut self, i: &Insn, next: u64, spec: LaneSpec) -> ExecResult<()> {
-        if (spec.unary && i.vex_v != 0) || (spec.w0_only && i.opsize == 8) {
+        if (spec.unary && i.vex_v != 0) || spec.required_w.is_some_and(|w| w != (i.opsize == 8)) {
             return Err(Exception::invalid_opcode());
         }
         let bytes = if spec.scalar {

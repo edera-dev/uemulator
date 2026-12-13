@@ -1920,8 +1920,9 @@ pub(crate) fn extend_form(insn: &Insn) -> Option<ExtendForm> {
     })
 }
 
-/// pinsrb/w/d/q (`insert`) and pextrb/w/d/q: one element of the low 128 bits of a vector
-/// register to or from a general register or memory.
+/// pinsrb/w/d/q (`insert`), pextrb/w/d/q, insertps and extractps: one element of the low 128
+/// bits of a vector register to or from a general register, memory, or (insertps) another
+/// vector register.
 #[cfg_attr(
     not(any(
         target_arch = "aarch64",
@@ -1941,6 +1942,14 @@ pub(crate) struct InsertExtractForm {
     /// only). Every other form has the vector in ModRM.reg and the general register or memory
     /// in ModRM.rm.
     pub general_in_reg: bool,
+    /// insertps: a dword from a vector register or an m32, never a general register.
+    pub insertps: bool,
+    /// insertps with a register source: the dword comes from this element of vector ModRM.rm,
+    /// not from a general register (imm8 bits 7:6; the m32 form ignores them).
+    pub vector_element: Option<u32>,
+    /// insertps: the result dwords cleared after the insert (imm8 bits 3:0, which may include
+    /// the one just inserted); 0 for every other form.
+    pub zero_mask: u8,
     pub gate: VectorGate,
 }
 
@@ -1968,9 +1977,13 @@ impl InsertExtractForm {
     }
 }
 
-/// pinsrw/pextrw (66 0F C4, C5), pextrb/w/d/q (66 0F3A 14-16) and pinsrb/d/q (66 0F3A 20, 22),
-/// legacy and VEX (VEX.128 only; the extracts with vvvv 1111). extractps and insertps are left
-/// out, and so is pextrw C5 with memory, which is #UD.
+/// pinsrw/pextrw (66 0F C4, C5), pextrb/w/d/q (66 0F3A 14-16), extractps (17), pinsrb/d/q (20,
+/// 22) and insertps (21), legacy, VEX and EVEX. VEX and EVEX are 128-bit only (L'L above 0 is
+/// #UD for EVEX) and EVEX takes no mask, zeroing or EVEX.b (#UD too, `Cpu::insert_general`,
+/// `check_general_move`): those, and vinsertps and vextractps with EVEX.W1, which the
+/// interpreter refuses, stay with it. The extracts need vvvv 1111. pextrw C5 with memory is
+/// #UD. An EVEX memory operand is a T1S tuple, so its disp8 scales by the element, which is the
+/// size every backend hands `evex_memory`.
 #[cfg_attr(
     not(any(
         target_arch = "aarch64",
@@ -1980,13 +1993,28 @@ impl InsertExtractForm {
     allow(dead_code)
 )]
 pub(crate) fn insert_extract_form(insn: &Insn) -> Option<InsertExtractForm> {
+    const INSERTPS_SOURCE_SHIFT: u8 = 6;
+    const INSERTPS_DESTINATION_SHIFT: u8 = 4;
+    const INSERTPS_ELEMENT_MASK: u8 = 3;
+    const INSERTPS_ZERO_MASK: u8 = 0xf;
     let flags = insn.op & (VEX_OP_FLAG | EVEX_OP_FLAG);
     let op = insn.op & !(VEX_OP_FLAG | EVEX_OP_FLAG);
     let (map, opcode) = (op >> 8, (op & 0xff) as u8);
-    if insn.evex || prefix_of(insn) != Prefix::P66 {
+    if prefix_of(insn) != Prefix::P66 {
         return None;
     }
-    let gate = if insn.vex {
+    let wide = insn.opsize == 8;
+    let gate = if insn.evex {
+        if flags != EVEX_OP_FLAG
+            || insn.evex_ll != 0
+            || insn.evex_mask != 0
+            || insn.evex_zeroing
+            || insn.evex_b
+        {
+            return None;
+        }
+        VectorGate::Avx512
+    } else if insn.vex {
         if flags != VEX_OP_FLAG || insn.vex_l {
             return None;
         }
@@ -1997,28 +2025,47 @@ pub(crate) fn insert_extract_form(insn: &Insn) -> Option<InsertExtractForm> {
         }
         VectorGate::Sse
     };
-    let dword_or_quadword = if insn.opsize == 8 { 3 } else { 2 };
+    let dword_or_quadword = if wide { 3 } else { 2 };
     let register = insn.md == MODRM_MOD_REGISTER;
+    let single_w_ok = !(gate == VectorGate::Avx512 && wide);
     let (insert, element_log2, general_in_reg) = match (map, opcode) {
         (MAP_0F, 0xc4) => (true, 1, false),
         (MAP_0F, 0xc5) if register => (false, 1, true),
         (MAP_0F3A, 0x14) => (false, 0, false),
         (MAP_0F3A, 0x15) => (false, 1, false),
         (MAP_0F3A, 0x16) => (false, dword_or_quadword, false),
+        (MAP_0F3A, 0x17) if single_w_ok => (false, 2, false),
         (MAP_0F3A, 0x20) => (true, 0, false),
+        (MAP_0F3A, 0x21) if single_w_ok => (true, 2, false),
         (MAP_0F3A, 0x22) => (true, dword_or_quadword, false),
         _ => return None,
     };
-    // An extract names no second vector: VEX.vvvv must be 1111
-    if !insert && gate == VectorGate::Avx && insn.vex_v != 0 {
+    // An extract names no second vector: VEX.vvvv (and EVEX.V') must be 1111
+    if !insert && gate != VectorGate::Sse && insn.vex_v != 0 {
         return None;
     }
     let elements = XMM_BYTES as u32 >> element_log2;
+    let insertps = (map, opcode) == (MAP_0F3A, 0x21);
+    let (index, vector_element, zero_mask) = if insertps {
+        let imm = insn.imm as u8;
+        let destination = imm >> INSERTPS_DESTINATION_SHIFT & INSERTPS_ELEMENT_MASK;
+        let source = imm >> INSERTPS_SOURCE_SHIFT & INSERTPS_ELEMENT_MASK;
+        (
+            destination as u32,
+            register.then_some(source as u32),
+            imm & INSERTPS_ZERO_MASK,
+        )
+    } else {
+        (insn.imm as u32 % elements, None, 0)
+    };
     Some(InsertExtractForm {
         insert,
         element_log2,
-        index: insn.imm as u32 % elements,
+        index,
         general_in_reg,
+        insertps,
+        vector_element,
+        zero_mask,
         gate,
     })
 }

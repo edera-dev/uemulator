@@ -356,13 +356,15 @@ struct LiveFlags {
 }
 
 enum SlowAccess {
-    /// A whole-instruction fallback (`vector_move`): the inline probe, an alignment or SSE gate
+    /// A whole-instruction fallback (`exec_fallback`): the inline probe, an alignment or SSE gate
     /// check failed, so run the instruction in the interpreter, which raises the right fault.
-    Exec,
+    /// `prepaid_insns` is the generator's `prepaid_insns` where the fallback was registered:
+    /// what `icount` already holds of this block on every path that reaches it.
+    Exec { prepaid_insns: u32 },
     /// `Exec` for a control transfer (`shadow_stack_push`/`shadow_stack_pop`): the interpreter
     /// runs the whole instruction, leaving `Cpu::rip` at its target, and the block ends there.
     /// `resume` is unused.
-    ExecAndLeave,
+    ExecAndLeave { prepaid_insns: u32 },
     Load {
         dst: u32,
         size: u8,
@@ -1198,6 +1200,22 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `prepay` for an out-of-line path entered with `prepaid_insns` already paid: charges the
+    /// instructions before `index` at run time without changing the generator's
+    /// `prepaid_insns`, which the inline code after the path still goes by. Returns what it
+    /// charged, for the caller to hand back if the path rejoins the block.
+    fn prepay_on_slow_path(&mut self, index: u32, prepaid_insns: u32) -> u32 {
+        let owed = index - prepaid_insns;
+        if owed > 0 {
+            self.asm.ldr(SCRATCH_B, CPU, ICOUNT_OFFSET);
+            self.asm.add_imm(SCRATCH_B, SCRATCH_B, owed, true);
+            self.asm.str(SCRATCH_B, CPU, ICOUNT_OFFSET);
+            self.asm.mov_imm(SCRATCH_B, index as u64);
+            self.asm.str(SCRATCH_B, CPU, PREPAID_ICOUNT_OFFSET);
+        }
+        owed
+    }
+
     /// Computes the guest linear address of the memory operand into `dest` (the effective
     /// address plus the FS/GS base). Clobbers `SCRATCH_A`. Only valid for 64-bit address size
     /// (see `memory_inlinable`).
@@ -1548,7 +1566,9 @@ impl<'a> Gen<'a> {
         self.slow_paths.push(SlowPath {
             entry,
             resume,
-            access: SlowAccess::ExecAndLeave,
+            access: SlowAccess::ExecAndLeave {
+                prepaid_insns: self.prepaid_insns,
+            },
             insn_index,
             rip,
         });
@@ -1679,7 +1699,10 @@ impl<'a> Gen<'a> {
         for (index, slow) in slow_paths.into_iter().enumerate() {
             let reload = reloads.get(index).copied().unwrap_or_default();
             self.asm.bind(slow.entry);
-            if matches!(slow.access, SlowAccess::ExecAndLeave) {
+            if let SlowAccess::ExecAndLeave { prepaid_insns } = slow.access {
+                // The block ends here and the exit reads `prepaid_icount` at run time, so the
+                // prepayment can stay.
+                self.prepay_on_slow_path(slow.insn_index, prepaid_insns);
                 let insn = &self.insns[slow.insn_index as usize] as *const Insn as u64;
                 let pair = self.asm.literal_pair(insn, slow.rip);
                 self.asm.mov(0, CPU);
@@ -1692,17 +1715,35 @@ impl<'a> Gen<'a> {
                 self.exit_ok(slow.insn_index + 1);
                 continue;
             }
-            if matches!(slow.access, SlowAccess::Exec) {
-                // Not `helper`: that pays for the instructions before this one at translation time,
-                // which a path that is only sometimes taken cannot do. The exit stub works out the
-                // retired count from the index, as for a faulting memory access.
+            if let SlowAccess::Exec { prepaid_insns } = slow.access {
+                // Not `helper`: that pays for the instructions before this one for the rest of
+                // the block, which a path that is only sometimes taken cannot do. The interpreter
+                // may still read the clock (a device behind the operand, rdtsc in an SVM guest),
+                // so the earlier instructions are paid for the call and handed back after it:
+                // the code after `resume` must find `icount` and `prepaid_icount` as the fast
+                // path leaves them. A failure leaves them paid; the exit stub reads
+                // `prepaid_icount` and works out the retired count from the index, as for a
+                // faulting memory access.
+                let owed = self.prepay_on_slow_path(slow.insn_index, prepaid_insns);
                 let insn = &self.insns[slow.insn_index as usize] as *const Insn as u64;
                 let pair = self.asm.literal_pair(insn, slow.rip);
                 self.asm.mov(0, CPU);
                 self.asm.adr(1, pair);
                 self.call(self.addrs.exec);
                 self.reload_vector_cache(reload);
-                self.asm.cbz(0, slow.resume, true);
+                if owed == 0 {
+                    self.asm.cbz(0, slow.resume, true);
+                } else {
+                    let failed = self.asm.label();
+                    self.asm.cbnz(0, failed, true);
+                    self.asm.ldr(SCRATCH_B, CPU, ICOUNT_OFFSET);
+                    self.asm.sub_imm(SCRATCH_B, SCRATCH_B, owed, true);
+                    self.asm.str(SCRATCH_B, CPU, ICOUNT_OFFSET);
+                    self.asm.mov_imm(SCRATCH_B, prepaid_insns as u64);
+                    self.asm.str(SCRATCH_B, CPU, PREPAID_ICOUNT_OFFSET);
+                    self.asm.b(slow.resume);
+                    self.asm.bind(failed);
+                }
                 self.fail_exit(slow.insn_index);
                 continue;
             }
@@ -1711,7 +1752,9 @@ impl<'a> Gen<'a> {
             let info = self.asm.literal_pair(slow.rip, slow.insn_index as u64);
             self.asm.adr(SLOW_INFO, info);
             match slow.access {
-                SlowAccess::Exec | SlowAccess::ExecAndLeave => unreachable!("handled above"),
+                SlowAccess::Exec { .. } | SlowAccess::ExecAndLeave { .. } => {
+                    unreachable!("handled above")
+                }
                 SlowAccess::Load {
                     dst,
                     size,
@@ -3420,7 +3463,9 @@ impl<'a> Gen<'a> {
         self.slow_paths.push(SlowPath {
             entry,
             resume,
-            access: SlowAccess::Exec,
+            access: SlowAccess::Exec {
+                prepaid_insns: self.prepaid_insns,
+            },
             insn_index,
             rip,
         });
@@ -5041,7 +5086,7 @@ impl<'a> Gen<'a> {
                 let form = float_move_mask_form(&insn).unwrap();
                 self.float_move_mask(&insn, form, insn_index, rip);
             }
-            // pinsrb/w/d/q and pextrb/w/d/q, legacy and VEX (`insert_extract`)
+            // pinsrb/w/d/q, pextrb/w/d/q, insertps and extractps (`insert_extract`)
             _ if plain && insert_extract_form(&insn).is_some() => {
                 let form = insert_extract_form(&insn).unwrap();
                 is_store = self.insert_extract(&insn, form, next_rip, insn_index, rip);
@@ -5209,15 +5254,7 @@ impl<'a> Gen<'a> {
     /// which CPL 0 never is) the out-of-line interpreter fallback raises #GP or #UD. None of the
     /// four can be intercepted by an SVM guest's host, so a nested guest runs them here too.
     fn ring0_system(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
-        let entry = self.asm.label();
-        let resume = self.asm.label();
-        self.slow_paths.push(SlowPath {
-            entry,
-            resume,
-            access: SlowAccess::Exec,
-            insn_index,
-            rip,
-        });
+        let (entry, resume) = self.exec_fallback(insn_index, rip);
         self.asm.ldrb(SCRATCH_A, CPU, CPL_OFFSET);
         self.asm.cbnz(SCRATCH_A, entry, false);
         if insn.op == 0x101 && insn.modrm == MODRM_SWAPGS {
@@ -5247,15 +5284,7 @@ impl<'a> Gen<'a> {
     /// CR0.TS), jumping to the fallback so the interpreter raises the exception. Returns the
     /// fallback's entry and the label to bind where the inline code ends.
     fn sse_entry(&mut self, insn_index: u32, rip: u64) -> (Label, Label) {
-        let entry = self.asm.label();
-        let resume = self.asm.label();
-        self.slow_paths.push(SlowPath {
-            entry,
-            resume,
-            access: SlowAccess::Exec,
-            insn_index,
-            rip,
-        });
+        let (entry, resume) = self.exec_fallback(insn_index, rip);
         if !self.sse_gated {
             self.sse_gated = true;
             self.asm.ldr(SCRATCH_A, CPU, CR0_OFFSET);
@@ -5278,15 +5307,7 @@ impl<'a> Gen<'a> {
         if gate == VectorGate::Sse {
             return self.sse_entry(insn_index, rip);
         }
-        let entry = self.asm.label();
-        let resume = self.asm.label();
-        self.slow_paths.push(SlowPath {
-            entry,
-            resume,
-            access: SlowAccess::Exec,
-            insn_index,
-            rip,
-        });
+        let (entry, resume) = self.exec_fallback(insn_index, rip);
         let (gated, state) = match gate {
             VectorGate::Avx512 => (self.evex_gated, XCR0_EVEX_STATE),
             VectorGate::Avx | VectorGate::Sse => {
@@ -6374,9 +6395,10 @@ impl<'a> Gen<'a> {
         self.live = None;
     }
 
-    /// pinsrb/w/d/q and pextrb/w/d/q (`InsertExtractForm`): one element of the low 128 bits
-    /// with `ins`/`umov`. An extract to a general register writes 32 bits, zero-extended (64
-    /// for pextrq); one to memory stores just the element. Returns whether it stored.
+    /// pinsrb/w/d/q, pextrb/w/d/q, insertps and extractps (`InsertExtractForm`): one element of
+    /// the low 128 bits with `ins`/`umov` (insertps's zero mask as `ins` from `xzr`). An
+    /// extract to a general register writes 32 bits, zero-extended (64 for pextrq); one to
+    /// memory stores just the element. Returns whether it stored.
     fn insert_extract(
         &mut self,
         insn: &Insn,
@@ -6385,6 +6407,7 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) -> bool {
+        const DWORDS: u32 = 2;
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         let element_bytes = 1u8 << form.element_log2;
         let memory = insn.md != MODRM_MOD_REGISTER;
@@ -6400,7 +6423,12 @@ impl<'a> Gen<'a> {
             );
         }
         if form.insert {
-            if !memory {
+            if let (false, Some(element)) = (memory, form.vector_element) {
+                // insertps from a register: before the destination lane is loaded, since
+                // ModRM.rm may be the destination
+                let source = self.lane_source(vector_lane_offset(insn.rm, 0) as u32);
+                self.asm.umov_general(VALUE, source, DWORDS, element);
+            } else if !memory {
                 self.load_gpr(VALUE, insn.rm & GENERAL_REGISTER_MASK);
             } else if self.ordered_memory {
                 self.load_acquire(VALUE, SCRATCH_B, element_bytes);
@@ -6415,6 +6443,9 @@ impl<'a> Gen<'a> {
             self.load_lane(VECTOR_DST, vector);
             self.asm
                 .ins_general(VECTOR_DST, VALUE, form.element_log2, form.index);
+            for element in (0..4).filter(|element| form.zero_mask >> element & 1 != 0) {
+                self.asm.ins_general(VECTOR_DST, XZR, DWORDS, element);
+            }
             self.store_lane(VECTOR_DST, vector_lane_offset(insn.reg, 0) as u32);
             if !form.legacy() {
                 self.zero_vector_lanes(insn.reg, 1);
