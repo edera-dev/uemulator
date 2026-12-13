@@ -483,5 +483,13 @@ Wall time: the installed Alpine disk with 4 vCPUs, UEFI to the login prompt, 7.2
 | Alpine web demo to its shell banner | 1.07 | 1.08 | 1.02 | 84% (99.9% with `nokaslr`) |
 | Debian netboot installer to its first dialog | 4.51 | 4.74 | 4.76 | 85% (runs spread 3.6 to 5.3 s) |
 
-Xen's demo: 99.8% hits and no gain (bound by Xen's waiting). Recording costs nothing measurable; a warm hit saves 1 to 2 us over compiling, so translation is a few percent of a native boot here, and what is left of a warm boot is running the code. On the WebAssembly build our generation is 4% of a boot and V8's compile, which a page cannot persist, 10%: not done there.
+Xen's demo: 99.8% hits and no gain (bound by Xen's waiting). Recording costs nothing measurable; a warm hit saves 1 to 2 us over compiling, so translation is a few percent of a native boot here, and what is left of a warm boot is running the code. On the WebAssembly build our generation is 4% of a boot and V8's compile, which a page cannot persist, 10%; what a warm run can skip there is the interpreted warm-up before a block compiles, so its cache keeps which code got hot (`jit/wasm_persist.rs`). `hack/wasm/boot.mjs`, medians of interleaved runs:
+
+| boot (wasm) | no cache | cold | warm | hits |
+|---|---|---|---|---|
+| Alpine demo, compile worker | 2.80 | 2.73 | 2.82 | 17,264 of 21,374 loaded |
+| Alpine demo, no compile worker | 4.01 | 3.82 | 3.81 | 11,496 of 14,143 |
+| Debian installer to its first dialog | 13.35 | 14.11 | 14.25 | 37,443 of 44,434 |
+
+No difference beyond the runs' spread, so the page keeps it off by default (`?jit-cache=MIB` turns it on).
 
