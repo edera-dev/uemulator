@@ -27,8 +27,51 @@ const fn crc32c_byte_table() -> [u32; 256] {
 
 static CRC32C_TABLE: [u32; 256] = crc32c_byte_table();
 
-/// Accumulates the low `bytes` bytes of `data` (least significant byte first) into `crc`.
-pub(super) fn crc32c(mut crc: u32, data: u64, bytes: u8) -> u32 {
+/// Accumulates the low `bytes` bytes of `data` (least significant byte first) into `crc`: one
+/// host instruction where there is one (aarch64's `crc32c*` is the same reflected CRC-32C with no
+/// inversions, as is x86's SSE4.2 `crc32`), else the table.
+pub(super) fn crc32c(crc: u32, data: u64, bytes: u8) -> u32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    {
+        use core::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
+        // SAFETY: the `crc` feature the intrinsics need is enabled for the whole build (it is on
+        // every Apple Silicon target and part of Armv8.1).
+        return unsafe {
+            match bytes {
+                1 => __crc32cb(crc, data as u8),
+                2 => __crc32ch(crc, data as u16),
+                4 => __crc32cw(crc, data as u32),
+                8 => __crc32cd(crc, data),
+                _ => crc32c_table(crc, data, bytes),
+            }
+        };
+    }
+    #[cfg(all(target_arch = "x86_64", not(freestanding)))]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: the CPU has the instruction, just checked.
+            return unsafe { crc32c_sse42(crc, data, bytes) };
+        }
+    }
+    #[allow(unreachable_code)]
+    crc32c_table(crc, data, bytes)
+}
+
+#[cfg(all(target_arch = "x86_64", not(freestanding)))]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_sse42(crc: u32, data: u64, bytes: u8) -> u32 {
+    use core::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u16, _mm_crc32_u32, _mm_crc32_u64};
+    match bytes {
+        1 => _mm_crc32_u8(crc, data as u8),
+        2 => _mm_crc32_u16(crc, data as u16),
+        4 => _mm_crc32_u32(crc, data as u32),
+        8 => _mm_crc32_u64(crc as u64, data) as u32,
+        _ => crc32c_table(crc, data, bytes),
+    }
+}
+
+/// `crc32c` a byte at a time through the table, for hosts without the instruction.
+pub(super) fn crc32c_table(mut crc: u32, data: u64, bytes: u8) -> u32 {
     for index in 0..bytes {
         let byte = (data >> (8 * index)) as u8;
         crc = (crc >> 8) ^ CRC32C_TABLE[((crc as u8) ^ byte) as usize];
@@ -478,6 +521,22 @@ mod tests {
         for &a in &operands() {
             for &b in &operands() {
                 assert_eq!(carry_less_multiply(a, b), reference(a, b), "{a:#x} {b:#x}");
+            }
+        }
+    }
+
+    /// The host instruction and the table agree on every width, for chains of accumulations.
+    #[test]
+    fn the_crc32c_the_cpu_uses_is_the_table() {
+        for &crc in &operands() {
+            for &data in &operands() {
+                for bytes in [1, 2, 4, 8] {
+                    assert_eq!(
+                        crc32c(crc as u32, data, bytes),
+                        crc32c_table(crc as u32, data, bytes),
+                        "{crc:#x} {data:#x} {bytes}"
+                    );
+                }
             }
         }
     }
