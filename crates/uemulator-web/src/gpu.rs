@@ -10,8 +10,14 @@
 //!
 //! Backpressure: while the ring has no room for what is already encoded, the pump takes nothing
 //! more from the link, so the device's own limit (32 MiB queued) stops the guest. The ring is
-//! larger than that, so only a single record bigger than the ring is ever refused outright, and
-//! that one is dropped (the guest then draws without it).
+//! larger than that, and the device splits transfers into pieces of at most 4 MiB, so no record
+//! is ever too big for it; one that were would be dropped with a log line in `worker.js`.
+//!
+//! Readbacks: a `READ_RESOURCE` record carries the packed size of the answer. The answer comes
+//! back as `COMPLETION_READ` (token, bytes); one bigger than `www/gpu.js`'s `READ_CHUNK_BYTES`
+//! comes as `COMPLETION_READ_PART` records (token, a piece) followed by a `COMPLETION_READ` with
+//! the last piece, so no completion record outgrows the completion ring. `complete_read` takes
+//! the bytes only whole, so the pieces are joined here.
 
 use uemulator::{GpuBox, GpuCapset, GpuCommand, GpuLimits, GpuLink, GpuResource, Rect};
 use uemulator_virgl::caps::{self, HostLimits};
@@ -34,6 +40,7 @@ const RECORD_FENCE: u32 = 13;
 // Completion record kinds.
 const COMPLETION_FENCE: u32 = 1;
 const COMPLETION_READ: u32 = 2;
+const COMPLETION_READ_PART: u32 = 3;
 
 const RECORD_HEADER_BYTES: usize = 8;
 const WORD_BYTES: usize = 4;
@@ -108,6 +115,8 @@ pub(crate) struct GpuPump {
     encoded: Vec<u8>,
     sent: usize,
     completions: Vec<u8>,
+    /// The pieces of a readback whose `COMPLETION_READ` has not come yet: its token and bytes.
+    partial_read: Option<(u64, Vec<u8>)>,
 }
 
 impl GpuPump {
@@ -117,6 +126,7 @@ impl GpuPump {
             encoded: Vec::new(),
             sent: 0,
             completions: vec![0; COMPLETION_BUFFER_BYTES],
+            partial_read: None,
         }
     }
 
@@ -160,9 +170,21 @@ impl GpuPump {
                 };
                 match kind {
                     COMPLETION_FENCE if length >= 8 => self.link.complete_fence(long(payload, 0)),
-                    COMPLETION_READ if length >= 8 => {
-                        self.link
-                            .complete_read(long(payload, 0), payload[8..].to_vec());
+                    COMPLETION_READ_PART | COMPLETION_READ if length >= 8 => {
+                        let token = long(payload, 0);
+                        // Pieces of one readback arrive together, in order; pieces of another
+                        // token mean the earlier one was cut short, and the device then just
+                        // never gets those bytes (it ignores a token it no longer waits for).
+                        let mut bytes = match self.partial_read.take() {
+                            Some((pending, bytes)) if pending == token => bytes,
+                            _ => Vec::new(),
+                        };
+                        bytes.extend_from_slice(&payload[8..]);
+                        if kind == COMPLETION_READ {
+                            self.link.complete_read(token, bytes);
+                        } else {
+                            self.partial_read = Some((token, bytes));
+                        }
                     }
                     _ => {}
                 }
@@ -246,10 +268,12 @@ fn encode(out: &mut Vec<u8>, command: &GpuCommand) {
             level,
             region,
             token,
+            bytes,
         } => {
             words.extend([*context, *resource, *level]);
             push_box(&mut words, region);
             words.extend([*token as u32, (*token >> 32) as u32]);
+            words.extend([*bytes as u32, (*bytes >> 32) as u32]);
             RECORD_READ_RESOURCE
         }
         GpuCommand::Submit { context, commands } => {

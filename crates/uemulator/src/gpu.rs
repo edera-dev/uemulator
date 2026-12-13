@@ -143,7 +143,12 @@ pub enum GpuCommand {
     DestroyResource {
         resource: u32,
     },
-    /// Guest bytes for `region` of `level` (`TRANSFER_TO_HOST_3D`), packed.
+    /// Guest bytes for `region` of `level` (`TRANSFER_TO_HOST_3D`), packed. A large transfer
+    /// comes as several, each a box of whole blocks. `context` 0 is the device's own upload to
+    /// a 2D resource a context has attached (`CreateResource` with a 2D texture of the same id
+    /// and format, `VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP` set): its first pixels, then every
+    /// `TRANSFER_TO_HOST_2D` while it stays attached. Its `DestroyResource` follows the last
+    /// detach.
     WriteResource {
         context: u32,
         resource: u32,
@@ -159,6 +164,9 @@ pub enum GpuCommand {
         level: u32,
         region: GpuBox,
         token: u64,
+        /// The packed size of the answer, so a renderer that cannot read yet still answers
+        /// with the right length.
+        bytes: u64,
     },
     /// A virgl command stream (`SUBMIT_3D`), whole dwords, unparsed.
     Submit {

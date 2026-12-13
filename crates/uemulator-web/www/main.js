@@ -774,6 +774,9 @@ const canvas = $("screen");
 // own onto the canvas over the screen. M0: only clears are drawn.
 const GPU_REQUESTED = new URLSearchParams(location.search).has("gpu");
 let renderWorker = null;
+// Screenshots asked of the render worker, by id, until it answers.
+const screenshotsAsked = new Map();
+let nextScreenshot = 1;
 
 // Starts the render worker on a fresh canvas (one can hand its control to a worker only once)
 // and resolves to what the emulator's worker needs for uw_set_gpu, once its WebGL2 context is up.
@@ -797,6 +800,9 @@ function startRenderer(shared) {
         screen3d.hidden = !data.active;
       } else if (data.type === "log") {
         console.log("[gpu]", data.text);
+      } else if (data.type === "screenshot") {
+        screenshotsAsked.get(data.id)?.(data.blob);
+        screenshotsAsked.delete(data.id);
       }
     };
     renderWorker.postMessage({ type: "start", canvas: offscreen, commands, completions, control: shared }, [offscreen]);
@@ -1189,17 +1195,26 @@ $("ctrl-alt-del").onclick = () => {
   for (const key of keys.reverse()) pushEvent(EVENT.KEY, key, 0);
   focusView();
 };
+function saveScreenshot(blob) {
+  if (!blob) return;
+  const link = Object.assign(document.createElement("a"), {
+    href: URL.createObjectURL(blob),
+    download: `uemulator-${new Date().toISOString().replace(/[:.]/g, "-")}.png`,
+  });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
 $("screenshot").onclick = () => {
+  // The 3D canvas belongs to the render worker (transferControlToOffscreen): only it can read
+  // what it shows.
+  if (renderWorker && !$("screen-3d").hidden) {
+    const id = nextScreenshot++;
+    screenshotsAsked.set(id, saveScreenshot);
+    renderWorker.postMessage({ type: "screenshot", id });
+    return;
+  }
   renderer.present();
-  canvas.toBlob((blob) => {
-    if (!blob) return;
-    const link = Object.assign(document.createElement("a"), {
-      href: URL.createObjectURL(blob),
-      download: `uemulator-${new Date().toISOString().replace(/[:.]/g, "-")}.png`,
-    });
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-  }, "image/png");
+  canvas.toBlob(saveScreenshot, "image/png");
 };
 $("fullscreen").onclick = () => {
   if (document.fullscreenElement) document.exitFullscreen();

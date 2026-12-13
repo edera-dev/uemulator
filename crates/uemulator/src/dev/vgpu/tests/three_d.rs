@@ -2,6 +2,7 @@
 //! queued on the `GpuLink` and completes fences and readbacks by hand.
 
 use super::*;
+use crate::dev::vgpu::formats::Layout;
 use crate::dev::vgpu::virgl::{
     CMD_CTX_ATTACH_RESOURCE, CMD_CTX_CREATE, CMD_CTX_DESTROY, CMD_CTX_DETACH_RESOURCE,
     CMD_GET_CAPSET, CMD_GET_CAPSET_INFO, CMD_RESOURCE_CREATE_3D, CMD_SUBMIT_3D,
@@ -13,6 +14,9 @@ const CONTEXT: u32 = 5;
 const TEXTURE: u32 = 40;
 const VIRGL_FORMAT_R8G8B8A8_UNORM: u32 = 67;
 const PIPE_TEXTURE_2D: u32 = 2;
+const VIRGL_BIND_RENDER_TARGET: u32 = 1 << 1;
+const VIRGL_BIND_SAMPLER_VIEW: u32 = 1 << 3;
+const VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP: u32 = 1 << 0;
 /// A texture of the Rig's size, so `Rig::attach` backs it with the same two runs.
 const TEXTURE_BYTES: u32 = WIDTH * HEIGHT * 4;
 const TEXTURE_STRIDE: u32 = WIDTH * 4;
@@ -312,7 +316,7 @@ impl Rig {
 #[test]
 fn a_renderer_brings_virgl_and_its_capsets() {
     let (mut rig, _link) = renderer();
-    assert_eq!(rig.gpu.features(), FEATURE_VIRGL);
+    assert_eq!(rig.gpu.features(), FEATURE_EDID | FEATURE_VIRGL);
     assert_eq!(rig.gpu.config_read(CONFIG_NUM_CAPSETS), 2);
     for (index, (id, version, size)) in [(1, 1, 4), (2, 2, 12), (0, 0, 0)].into_iter().enumerate() {
         let mut ask = header(CMD_GET_CAPSET_INFO);
@@ -499,7 +503,7 @@ fn a_3d_resource_is_checked_and_forwarded() {
 }
 
 #[test]
-fn attaching_forwards_3d_resources_and_accepts_2d_ones_quietly() {
+fn attaching_forwards_3d_resources() {
     let (mut rig, link) = renderer();
     let attach = CMD_CTX_ATTACH_RESOURCE;
     let detach = CMD_CTX_DETACH_RESOURCE;
@@ -510,25 +514,19 @@ fn attaching_forwards_3d_resources_and_accepts_2d_ones_quietly() {
     );
     rig.status(&create_context_request(CONTEXT, b"t"));
     rig.status(&create_3d_request(&texture(TEXTURE)));
-    // The fbdev console's dumb buffer is attached to its context too.
-    rig.create(RESOURCE, FORMAT_B8G8R8X8, WIDTH, HEIGHT);
     link.take_commands();
-    for id in [TEXTURE, RESOURCE] {
-        assert_eq!(
-            rig.status(&context_resource_request(attach, id)),
-            RESP_OK_NODATA
-        );
-    }
+    assert_eq!(
+        rig.status(&context_resource_request(attach, TEXTURE)),
+        RESP_OK_NODATA
+    );
     assert_eq!(
         rig.status(&context_resource_request(attach, 77)),
         RESP_ERR_INVALID_RESOURCE_ID
     );
-    for id in [TEXTURE, RESOURCE] {
-        assert_eq!(
-            rig.status(&context_resource_request(detach, id)),
-            RESP_OK_NODATA
-        );
-    }
+    assert_eq!(
+        rig.status(&context_resource_request(detach, TEXTURE)),
+        RESP_OK_NODATA
+    );
     assert_eq!(
         link.take_commands(),
         [
@@ -540,6 +538,294 @@ fn attaching_forwards_3d_resources_and_accepts_2d_ones_quietly() {
                 context: CONTEXT,
                 resource: TEXTURE
             },
+        ]
+    );
+}
+
+/// What the renderer is told a 2D resource of the Rig's size in `format` is.
+fn mirrored_2d(id: u32, format: u32) -> GpuResource {
+    GpuResource {
+        id,
+        target: PIPE_TEXTURE_2D,
+        format,
+        bind: VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
+        width: WIDTH,
+        height: HEIGHT,
+        depth: 1,
+        array_size: 1,
+        last_level: 0,
+        samples: 0,
+        flags: VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP,
+    }
+}
+
+/// The guest's image of the Rig's resource, packed, as `Rig::paint` leaves it.
+fn guest_image(rig: &Rig) -> Vec<u8> {
+    let length = WIDTH * HEIGHT * 4;
+    (0..length)
+        .map(|index| rig.ram[rig.backing_byte_address(index, length)])
+        .collect()
+}
+
+impl Rig {
+    /// A context and a 2D resource of the Rig's size, backed and holding one painted pixel.
+    fn context_and_dumb_buffer(&mut self, link: &GpuLink) {
+        assert_eq!(
+            self.status(&create_context_request(CONTEXT, b"t")),
+            RESP_OK_NODATA
+        );
+        link.take_commands();
+        assert_eq!(
+            self.create(RESOURCE, FORMAT_B8G8R8X8, WIDTH, HEIGHT),
+            RESP_OK_NODATA
+        );
+        assert_eq!(self.attach(RESOURCE, WIDTH * HEIGHT * 4), RESP_OK_NODATA);
+        self.paint(3, 2, [1, 2, 3, 4]);
+        assert_eq!(self.transfer(RESOURCE, full(), 0), RESP_OK_NODATA);
+        assert!(link.take_commands().is_empty(), "not attached yet");
+    }
+}
+
+#[test]
+fn attaching_a_2d_resource_hands_the_renderer_a_texture_with_its_pixels() {
+    let (mut rig, link) = renderer();
+    rig.context_and_dumb_buffer(&link);
+    let attach = context_resource_request(CMD_CTX_ATTACH_RESOURCE, RESOURCE);
+    assert_eq!(rig.status(&attach), RESP_OK_NODATA);
+    assert_eq!(
+        link.take_commands(),
+        [
+            GpuCommand::CreateResource(mirrored_2d(RESOURCE, FORMAT_B8G8R8X8)),
+            GpuCommand::WriteResource {
+                context: 0,
+                resource: RESOURCE,
+                level: 0,
+                region: region(0, 0, WIDTH, HEIGHT),
+                data: guest_image(&rig),
+            },
+            GpuCommand::AttachResource {
+                context: CONTEXT,
+                resource: RESOURCE
+            },
+        ]
+    );
+    assert_eq!(rig.status(&attach), RESP_OK_NODATA);
+    assert!(link.take_commands().is_empty(), "attached once");
+}
+
+#[test]
+fn transfers_to_an_attached_2d_resource_reach_the_renderer_until_it_is_detached() {
+    let (mut rig, link) = renderer();
+    rig.context_and_dumb_buffer(&link);
+    rig.status(&context_resource_request(CMD_CTX_ATTACH_RESOURCE, RESOURCE));
+    link.take_commands();
+    rig.paint(1, 1, [9, 8, 7, 6]);
+    rig.paint(2, 1, [5, 4, 3, 2]);
+    let changed = Rect {
+        x: 1,
+        y: 1,
+        width: 2,
+        height: 1,
+    };
+    let offset = (WIDTH + 1) as u64 * 4;
+    assert_eq!(rig.transfer(RESOURCE, changed, offset), RESP_OK_NODATA);
+    assert_eq!(
+        link.take_commands(),
+        [GpuCommand::WriteResource {
+            context: 0,
+            resource: RESOURCE,
+            level: 0,
+            region: region(1, 1, 2, 1),
+            data: vec![9, 8, 7, 6, 5, 4, 3, 2],
+        }]
+    );
+    let detach = context_resource_request(CMD_CTX_DETACH_RESOURCE, RESOURCE);
+    assert_eq!(rig.status(&detach), RESP_OK_NODATA);
+    assert_eq!(
+        link.take_commands(),
+        [
+            GpuCommand::DetachResource {
+                context: CONTEXT,
+                resource: RESOURCE
+            },
+            GpuCommand::DestroyResource { resource: RESOURCE },
+        ]
+    );
+    assert_eq!(rig.transfer(RESOURCE, changed, offset), RESP_OK_NODATA);
+    assert!(link.take_commands().is_empty(), "no context sees it now");
+}
+
+#[test]
+fn a_2d_resource_stays_with_the_renderer_while_any_context_has_it() {
+    const OTHER: u32 = CONTEXT + 1;
+    let (mut rig, link) = renderer();
+    rig.context_and_dumb_buffer(&link);
+    rig.status(&create_context_request(OTHER, b"u"));
+    rig.status(&context_resource_request(CMD_CTX_ATTACH_RESOURCE, RESOURCE));
+    let mut attach_other = request(CMD_CTX_ATTACH_RESOURCE, OTHER);
+    attach_other.extend(words(&[RESOURCE, 0]));
+    assert_eq!(rig.status(&attach_other), RESP_OK_NODATA);
+    let commands = link.take_commands();
+    assert_eq!(
+        commands.last(),
+        Some(&GpuCommand::AttachResource {
+            context: OTHER,
+            resource: RESOURCE
+        }),
+        "uploaded once: {commands:?}"
+    );
+    assert_eq!(commands.len(), 5);
+    rig.status(&context_resource_request(CMD_CTX_DETACH_RESOURCE, RESOURCE));
+    assert_eq!(
+        link.take_commands(),
+        [GpuCommand::DetachResource {
+            context: CONTEXT,
+            resource: RESOURCE
+        }]
+    );
+    // The last context that has it goes away: so does the renderer's copy.
+    assert_eq!(rig.status(&request(CMD_CTX_DESTROY, OTHER)), RESP_OK_NODATA);
+    assert_eq!(
+        link.take_commands(),
+        [
+            GpuCommand::DestroyContext { context: OTHER },
+            GpuCommand::DestroyResource { resource: RESOURCE },
+        ]
+    );
+}
+
+#[test]
+fn freeing_an_attached_2d_resource_frees_the_renderer_copy() {
+    let (mut rig, link) = renderer();
+    rig.context_and_dumb_buffer(&link);
+    rig.status(&context_resource_request(CMD_CTX_ATTACH_RESOURCE, RESOURCE));
+    link.take_commands();
+    let mut unref = header(CMD_RESOURCE_UNREF);
+    unref.extend(words(&[RESOURCE, 0]));
+    assert_eq!(rig.status(&unref), RESP_OK_NODATA);
+    assert_eq!(
+        link.take_commands(),
+        [GpuCommand::DestroyResource { resource: RESOURCE }]
+    );
+    // The id is free again, and a new resource under it starts unmirrored.
+    rig.create(RESOURCE, FORMAT_R8G8B8A8, WIDTH, HEIGHT);
+    rig.attach(RESOURCE, WIDTH * HEIGHT * 4);
+    rig.transfer(RESOURCE, full(), 0);
+    assert!(link.take_commands().is_empty());
+    rig.status(&context_resource_request(CMD_CTX_ATTACH_RESOURCE, RESOURCE));
+    assert_eq!(
+        link.take_commands()[0],
+        GpuCommand::CreateResource(mirrored_2d(RESOURCE, FORMAT_R8G8B8A8))
+    );
+}
+
+#[test]
+fn large_writes_go_to_the_renderer_in_pieces_of_whole_block_rows_layers_or_blocks() {
+    let pieces = |region: GpuBox, layout: Layout, max_bytes: usize| {
+        let rows = layout.rows(region.height.max(1)) as usize;
+        let length =
+            layout.row_bytes(region.width.max(1)) as usize * rows * region.depth.max(1) as usize;
+        let data: Vec<u8> = (0..length).map(|index| index as u8).collect();
+        let mut out = Vec::new();
+        virgl::push_write(&mut out, 1, 2, 3, region, data.clone(), layout, max_bytes);
+        let mut joined = Vec::new();
+        let boxes: Vec<GpuBox> = out
+            .into_iter()
+            .map(|command| match command {
+                GpuCommand::WriteResource {
+                    context: 1,
+                    resource: 2,
+                    level: 3,
+                    region,
+                    data,
+                } => {
+                    assert!(data.len() <= max_bytes);
+                    joined.extend(data);
+                    region
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(joined, data, "the pieces add up to the whole, in order");
+        boxes
+    };
+    let pixels = Layout {
+        bytes: 4,
+        width: 1,
+        height: 1,
+    };
+    let compressed = Layout {
+        bytes: 8,
+        width: 4,
+        height: 4,
+    };
+    let at = |x, y, z, width, height, depth| GpuBox {
+        x,
+        y,
+        z,
+        width,
+        height,
+        depth,
+    };
+    // Small enough: one piece, as it was.
+    assert_eq!(
+        pieces(at(1, 2, 0, 4, 3, 1), pixels, 48),
+        [at(1, 2, 0, 4, 3, 1)]
+    );
+    // Rows of 16 bytes, three to a piece of at most 50.
+    assert_eq!(
+        pieces(at(1, 2, 0, 4, 7, 1), pixels, 50),
+        [
+            at(1, 2, 0, 4, 3, 1),
+            at(1, 5, 0, 4, 3, 1),
+            at(1, 8, 0, 4, 1, 1)
+        ]
+    );
+    // Whole layers when they fit.
+    assert_eq!(
+        pieces(at(0, 0, 2, 2, 2, 3), pixels, 40),
+        [at(0, 0, 2, 2, 2, 2), at(0, 0, 4, 2, 2, 1)]
+    );
+    // Block rows of a compressed format: a 10-pixel-high box is three rows of blocks.
+    assert_eq!(
+        pieces(at(0, 4, 0, 8, 10, 1), compressed, 16),
+        [
+            at(0, 4, 0, 8, 4, 1),
+            at(0, 8, 0, 8, 4, 1),
+            at(0, 12, 0, 8, 2, 1)
+        ]
+    );
+    // One row past the limit, a buffer for instance: runs of whole blocks.
+    assert_eq!(
+        pieces(at(3, 0, 0, 10, 1, 1), pixels, 16),
+        [
+            at(3, 0, 0, 4, 1, 1),
+            at(7, 0, 0, 4, 1, 1),
+            at(11, 0, 0, 2, 1, 1)
+        ]
+    );
+}
+
+#[test]
+fn a_large_2d_upload_is_split_for_the_renderer() {
+    let (mut rig, link) = renderer();
+    rig.context_and_dumb_buffer(&link);
+    rig.gpu.accel.as_mut().unwrap().max_write_bytes = (WIDTH * 4 * 3) as usize;
+    rig.status(&context_resource_request(CMD_CTX_ATTACH_RESOURCE, RESOURCE));
+    let writes: Vec<GpuBox> = link
+        .take_commands()
+        .into_iter()
+        .filter_map(|command| match command {
+            GpuCommand::WriteResource { region, .. } => Some(region),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            region(0, 0, WIDTH, 3),
+            region(0, 3, WIDTH, 3),
+            region(0, 6, WIDTH, 2)
         ]
     );
 }
@@ -998,4 +1284,82 @@ fn the_2d_path_is_unchanged_with_a_renderer() {
         link.take_commands().is_empty(),
         "nothing reaches the renderer"
     );
+}
+
+#[test]
+fn the_display_knows_when_the_renderer_draws_the_screen() {
+    use crate::display::{GpuScanout, ScanoutSource};
+    let (mut rig, link) = renderer();
+    rig.paint(0, 0, [10, 20, 30, 0]);
+    rig.show(FORMAT_B8G8R8X8);
+    assert_eq!(rig.display.scanout_source(), ScanoutSource::Pixels);
+    rig.status(&create_context_request(CONTEXT, b"t"));
+    rig.status(&create_3d_request(&texture(TEXTURE)));
+    let shown = Rect {
+        x: 2,
+        y: 1,
+        width: WIDTH - 2,
+        height: HEIGHT - 1,
+    };
+    assert_eq!(rig.set_scanout(0, TEXTURE, shown), RESP_OK_NODATA);
+    let ScanoutSource::Gpu(scanout) = rig.display.scanout_source() else {
+        panic!("a GPU scanout");
+    };
+    assert_eq!((scanout.resource, scanout.rect), (TEXTURE, shown));
+    // The console's last frame is not shown as if it were the 3D picture.
+    assert_eq!(rig.display.size(), (WIDTH - 2, HEIGHT - 1));
+    assert_eq!(screen_pixel(&rig.display, 0, 0), [0; 4]);
+    assert_eq!(rig.flush(TEXTURE, full()), RESP_OK_NODATA);
+    let ScanoutSource::Gpu(flushed) = rig.display.scanout_source() else {
+        panic!("still a GPU scanout");
+    };
+    assert!(flushed.generation > scanout.generation);
+    let pixels = vec![7; shown.width as usize * shown.height as usize * 4];
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        ..shown
+    };
+    assert!(rig.display.publish_scanout(&flushed, whole, &pixels));
+    assert_eq!(screen_pixel(&rig.display, 0, 0), [7; 4]);
+    // Freeing it turns the scanout off: black, and the pixels are the picture again.
+    let mut unref = header(CMD_RESOURCE_UNREF);
+    unref.extend(words(&[TEXTURE, 0]));
+    assert_eq!(rig.status(&unref), RESP_OK_NODATA);
+    assert_eq!(rig.display.scanout_source(), ScanoutSource::Pixels);
+    assert_eq!(screen_pixel(&rig.display, 0, 0), [0; 4]);
+    let stale = GpuScanout { ..flushed };
+    assert!(!rig.display.publish_scanout(&stale, whole, &pixels));
+    link.take_commands();
+}
+
+#[test]
+fn a_reset_gives_the_screen_back_to_the_pixels() {
+    use crate::display::ScanoutSource;
+    let (mut rig, link) = renderer();
+    rig.backed_texture(&link);
+    rig.set_scanout(0, TEXTURE, full());
+    assert_ne!(rig.display.scanout_source(), ScanoutSource::Pixels);
+    rig.gpu.reset();
+    assert_eq!(rig.display.scanout_source(), ScanoutSource::Pixels);
+}
+
+#[test]
+fn a_readback_says_how_many_bytes_it_wants() {
+    let (mut rig, link) = renderer();
+    rig.backed_texture(&link);
+    let read = transfer_3d_request(
+        CMD_TRANSFER_FROM_HOST_3D,
+        TEXTURE,
+        region(1, 2, 3, 4),
+        0,
+        TEXTURE_STRIDE,
+        0,
+    );
+    assert_eq!(rig.status(&read), RESP_OK_NODATA);
+    let commands = link.take_commands();
+    let [GpuCommand::ReadResource { bytes, .. }] = commands[..] else {
+        panic!("one read: {commands:?}");
+    };
+    assert_eq!(bytes, 3 * 4 * 4);
 }
