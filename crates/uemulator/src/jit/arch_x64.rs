@@ -1,6 +1,9 @@
 use super::blocks::JUMP_CACHE_BITS;
 pub(crate) use super::emit_x64::Addrs;
-use super::emit_x64::{CPU, FRAME, Gen, JUMP_CACHE_SLOT, PAGE_BASE_SLOT, TLB_BASE, VALID_SLOT};
+use super::emit_x64::{
+    CPU, FRAME, Gen, JUMP_CACHE_SLOT, PAGE_BASE_SLOT, PRESERVES_VECTOR_CACHE, TLB_BASE, VALID_SLOT,
+    VECTOR_CACHE_FIRST, VECTOR_CACHE_SAVE_SLOT, VECTOR_CACHE_SLOTS, XMM_SIZE,
+};
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
     CompiledBlock, JUMP_ENTRY_BLOCK_OFFSET, JUMP_ENTRY_CODE_OFFSET, JUMP_ENTRY_PHYS_OFFSET,
@@ -38,6 +41,18 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         a.push(r);
     }
     a.alu_ri(SUB, RSP, FRAME, true);
+    let vector_cache_save = |slot: usize| {
+        (
+            VECTOR_CACHE_FIRST + slot as u8,
+            mem(RSP, VECTOR_CACHE_SAVE_SLOT + XMM_SIZE * slot as i32),
+        )
+    };
+    if PRESERVES_VECTOR_CACHE {
+        for slot in 0..VECTOR_CACHE_SLOTS {
+            let (register, save) = vector_cache_save(slot);
+            a.xmm_st(save, register);
+        }
+    }
     a.mov_rr(CPU, ARGS[0], true);
     a.st(mem(RSP, JUMP_CACHE_SLOT), ARGS[2], 8);
     a.st(mem(RSP, VALID_SLOT), ARGS[3], 8);
@@ -60,6 +75,12 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     a.shift_ri(SHL, RCX, EXIT_COUNT_SHIFT as u8, true);
     a.alu_rr(OR, RAX, RCX, true);
     let exit_ok = a.here();
+    if PRESERVES_VECTOR_CACHE {
+        for slot in 0..VECTOR_CACHE_SLOTS {
+            let (register, save) = vector_cache_save(slot);
+            a.xmm_ld(register, save);
+        }
+    }
     a.alu_ri(ADD, RSP, FRAME, true);
     for r in SAVED_REGS.iter().rev() {
         a.pop(*r);

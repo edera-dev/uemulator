@@ -200,3 +200,38 @@ fn vector_sequences_match_the_interpreter() {
         }
     }
 }
+
+/// A ymm lane in the cache, then a VEX.128 write that zeroes that register's upper lanes,
+/// then a read of the zeroed lane: the zeroing must drop the slot (`zero_vector_lanes`). The
+/// random sequences rarely line these up with nothing in between that empties the cache.
+#[test]
+fn a_zeroed_upper_lane_is_not_read_from_the_cache() {
+    assert_short_sequence(&[
+        vex(1, true, 0xfe, 1, 2, 3),  // vpaddd ymm1, ymm2, ymm3
+        vex(1, false, 0xef, 1, 2, 3), // vpxor xmm1, xmm2, xmm3
+        vex(1, true, 0xfe, 4, 1, 1),  // vpaddd ymm4, ymm1, ymm1
+    ]);
+}
+
+/// psrldq by 16 or more clears the register (`vector_shift`), which must drop the slot a
+/// cached paddd left.
+#[test]
+fn a_clearing_byte_shift_is_not_read_from_the_cache() {
+    assert_short_sequence(&[
+        legacy(Some(0x66), &[0xfe], 1, Rm::Register(2), None), // paddd xmm1, xmm2
+        legacy(Some(0x66), &[0x73], 3, Rm::Register(1), Some(16)), // psrldq xmm1, 16
+        legacy(Some(0x66), &[0xfe], 3, Rm::Register(1), None), // paddd xmm3, xmm1
+    ]);
+}
+
+fn assert_short_sequence(instructions: &[Vec<u8>]) {
+    let code = [instructions.concat(), vec![HLT]].concat();
+    for seed in 0..4 {
+        let result = run_serialized(&warmed(&code), |harness| {
+            fill(harness, Operands::Ordinary, false, seed, MXCSR_RESET)
+        });
+        if let Some(difference) = difference_in(&result, HOT_RAM) {
+            panic!("seed {seed}: {difference}");
+        }
+    }
+}
