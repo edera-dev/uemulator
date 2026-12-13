@@ -132,6 +132,19 @@ function sendCompletions() {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// A new task right away, so the frame drawn so far reaches the screen. Not `sleep(0)`: timers
+// nested past five deep wait at least 4 ms, which capped a guest that never stops sending at
+// about 210 turns a second, and with them its fences and frames.
+const yielder = new MessageChannel();
+const yielded = [];
+yielder.port1.onmessage = () => yielded.shift()?.();
+function nextTask() {
+  return new Promise((resolve) => {
+    yielded.push(resolve);
+    yielder.port2.postMessage(null);
+  });
+}
+
 // Resolves when there may be something to do: commands past `head`, room in the completion
 // ring while completions wait for it (so a guest blocked on a held fence is never left behind
 // because it sends no more commands), or soon when the renderer waits on GL.
@@ -165,7 +178,7 @@ async function run() {
     const head = Atomics.load(commands.words, RING_HEAD);
     if (head !== Atomics.load(commands.words, RING_TAIL)) {
       // More to do: yield so the frame drawn so far reaches the screen, then go on.
-      await sleep(0);
+      await nextTask();
       continue;
     }
     await waitForWork(head);
