@@ -60,8 +60,10 @@ impl Stream {
         let mut payload = vec![handle, shader_type as u32, total, 0, 0];
         payload.extend(
             bytes
-                .chunks_exact(4)
-                .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])),
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| u32::from_le_bytes(*word)),
         );
         self.create(ObjectType::Shader, &payload).command(
             Opcode::BindShader,
@@ -742,8 +744,10 @@ fn a_long_shader_arrives_across_two_submits() {
             padded.push(0);
         }
         padded
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
             .collect()
     };
     let mut first = vec![7, ShaderType::Fragment as u32, total, 0, 0];

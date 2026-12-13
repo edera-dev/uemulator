@@ -309,7 +309,12 @@ pub(crate) fn repack(from: &Layout, to: &Layout, pixels: &[u8]) -> Vec<u8> {
     let count = pixels.len() / from_bytes.max(1);
     let mut out = vec![0u8; count * to_bytes];
     if let Some(map) = byte_permutation(from, to) {
-        for (source, destination) in pixels.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        for (source, destination) in pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0)
+        {
             for (index, byte) in destination.iter_mut().enumerate() {
                 *byte = match map[index] {
                     Some(at) => source[at],
@@ -449,10 +454,10 @@ pub(crate) fn depth24_high_to_gl(words: &[u8]) -> Vec<u8> {
 
 fn map_words(bytes: &[u8], function: impl Fn(u32) -> u32) -> Vec<u8> {
     bytes
-        .chunks_exact(4)
-        .flat_map(|chunk| {
-            function(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])).to_le_bytes()
-        })
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|chunk| function(u32::from_le_bytes(*chunk)).to_le_bytes())
         .collect()
 }
 

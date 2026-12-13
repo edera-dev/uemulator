@@ -242,8 +242,10 @@ fn convert(source: &[u8], target: &mut [u8], row_bytes: usize, flip: bool) {
         let source_row = if flip { rows - 1 - index } else { index };
         let source_row = &source[source_row * row_bytes..][..row_bytes];
         for (to, from) in target_row
-            .chunks_exact_mut(BYTES_PER_PIXEL)
-            .zip(source_row.chunks_exact(BYTES_PER_PIXEL))
+            .as_chunks_mut::<BYTES_PER_PIXEL>()
+            .0
+            .iter_mut()
+            .zip(source_row.as_chunks::<BYTES_PER_PIXEL>().0)
         {
             to.copy_from_slice(&[from[2], from[1], from[0], u8::MAX]);
         }

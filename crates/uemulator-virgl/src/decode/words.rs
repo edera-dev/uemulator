@@ -41,8 +41,10 @@ impl<'a> Words<'a> {
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = u32> + 'a {
         self.bytes
-            .chunks_exact(WORD_BYTES)
-            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            .as_chunks::<WORD_BYTES>()
+            .0
+            .iter()
+            .map(|bytes| u32::from_le_bytes(*bytes))
     }
 
     pub fn to_vec(&self) -> Vec<u32> {

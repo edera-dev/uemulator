@@ -820,7 +820,7 @@ impl<G: Gl> Renderer<G> {
         self.state
             .set_capability(&mut self.gl, gl::STENCIL_TEST, stencil_test);
         if stencil_test {
-            for face in 0..2 {
+            for (face, &reference) in sub.stencil_reference.iter().enumerate() {
                 // A back face without its own state uses the front's (Gallium's one-sided stencil).
                 let state = if face == 1 && dsa.stencil[1].enabled {
                     dsa.stencil[1]
@@ -832,7 +832,7 @@ impl<G: Gl> Renderer<G> {
                     face,
                     (
                         compare(state.func),
-                        i32::from(sub.stencil_reference[face]),
+                        i32::from(reference),
                         u32::from(state.valuemask),
                     ),
                     [
@@ -899,8 +899,12 @@ impl<G: Gl> Renderer<G> {
             // The cache tracks only the non-indexed state; indexed calls make it stale.
             self.state.forget_blend();
             self.state.forget_color_mask();
-            for slot in 0..usize::from(bound.color_buffer_count()) {
-                let target = &blend.render_targets[slot];
+            for (slot, target) in blend
+                .render_targets
+                .iter()
+                .enumerate()
+                .take(usize::from(bound.color_buffer_count()))
+            {
                 let buffer = slot as u32;
                 if target.blend_enable {
                     self.gl.enable_indexed(gl::BLEND, buffer);
