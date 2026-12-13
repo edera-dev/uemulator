@@ -55,6 +55,17 @@ jobs:
         - name: no default features
           id: no-default-features
           args: -p uemulator --no-default-features
+        # The x86-64 JIT lowers vector code with AVX-512, AVX2 or SSE2 by what the host has
+        # (`emit_x64::HostVectorFeatures`); the workspace run takes the widest, these cap it so
+        # the same runner checks the narrower lowerings against the interpreter too.
+        - name: jit capped at avx2
+          id: jit-avx2
+          args: -p uemulator --lib -E 'test(/^jit::/)'
+          host_vector: avx2
+        - name: jit capped at sse
+          id: jit-sse
+          args: -p uemulator --lib -E 'test(/^jit::/)'
+          host_vector: sse
     steps:
     - name: harden runner
       uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -94,7 +105,13 @@ jobs:
         test -n "${version}"
         cargo install --locked --force cargo-nextest --version "${version}"
 
+    - name: host vector features
+      # Which of the x86-64 JIT's vector lowerings this runner exercises.
+      run: grep -o -w -E 'fma|avx2|avx512f|avx512bw|avx512vl' /proc/cpuinfo | sort -u | tr '\n' ' '
+
     - name: cargo nextest
+      env:
+        UEMULATOR_TEST_HOST_VECTOR: ${{ matrix.host_vector }}
       run: cargo nextest run --release ${{ matrix.args }}
 
   clippy:

@@ -117,6 +117,10 @@ const HOST_XMM_SRC: u8 = 1;
 const HOST_XMM_ZERO: u8 = 2;
 /// Where `Gen::float_vector` gathers the elements its domain checks refuse (all ones).
 const FLOAT_REFUSED: u8 = 5;
+/// Where `Gen::commit_lanes` puts the upper lane of a wide result for a masked commit.
+const HOST_XMM_HIGH_LANE: u8 = 4;
+/// The imm8 of vinserti128 and vextracti128 that picks bits 255:128.
+const UPPER_LANE: u8 = 1;
 /// pabsb, pabsw, pabsd by element size.
 const PABS_OPCODES: [u8; 3] = [OPCODE38_PABSB, OPCODE38_PABSW, OPCODE38_PABSD];
 
@@ -131,6 +135,12 @@ pub(crate) struct HostVectorFeatures {
     pub sse42: bool,
     /// FMA3 with the OS keeping the AVX state (its VEX encoding is #UD otherwise).
     pub fma: bool,
+    /// AVX2 with the OS keeping the AVX state: guest ymm and zmm registers run through VEX.256
+    /// host instructions two 128-bit lanes at a time (`Gen::wide`).
+    pub avx2: bool,
+    /// AVX-512F, BW and VL with the OS keeping the opmask and zmm state: masked commits use a
+    /// host opmask register (`Gen::commit_vector_lane_from`).
+    pub avx512: bool,
 }
 
 impl HostVectorFeatures {
@@ -140,6 +150,8 @@ impl HostVectorFeatures {
         sse41: false,
         sse42: false,
         fma: false,
+        avx2: false,
+        avx512: false,
     };
 
     pub fn detect() -> Self {
@@ -150,19 +162,61 @@ impl HostVectorFeatures {
         const ECX_SSE42: u32 = 1 << 20;
         const ECX_FMA: u32 = 1 << 12;
         const ECX_OSXSAVE: u32 = 1 << 27;
+        // CPUID.00H:EAX, the highest basic leaf.
+        const CPUID_HIGHEST_LEAF: u32 = 0;
+        // CPUID.(EAX=07H, ECX=0):EBX, the structured extended features.
+        const CPUID_EXTENDED_FEATURES: u32 = 7;
+        const EBX_AVX2: u32 = 1 << 5;
+        const EBX_AVX512F: u32 = 1 << 16;
+        const EBX_AVX512BW: u32 = 1 << 30;
+        const EBX_AVX512VL: u32 = 1 << 31;
+        const EBX_AVX512: u32 = EBX_AVX512F | EBX_AVX512BW | EBX_AVX512VL;
         let ecx = core::arch::x86_64::__cpuid(CPUID_FEATURES).ecx;
-        let avx_state = ecx & ECX_OSXSAVE != 0 && {
-            const AVX_STATE: u64 = XCR0_SSE | XCR0_AVX;
-            // SAFETY: CR4.OSXSAVE is set (CPUID.01H:ECX.OSXSAVE), so xgetbv exists and XCR0 is
-            // readable at any privilege.
-            let xcr0 = unsafe { core::arch::x86_64::_xgetbv(0) };
-            xcr0 & AVX_STATE == AVX_STATE
-        };
-        HostVectorFeatures {
+        // SAFETY: CR4.OSXSAVE is set (CPUID.01H:ECX.OSXSAVE), so xgetbv exists and XCR0 is
+        // readable at any privilege.
+        let xcr0 = (ecx & ECX_OSXSAVE != 0).then(|| unsafe { core::arch::x86_64::_xgetbv(0) });
+        let enabled = |state: u64| xcr0.is_some_and(|xcr0| xcr0 & state == state);
+        let avx_state = enabled(XCR0_SSE | XCR0_AVX);
+        // Leaf 7 exists on every CPU with AVX2 or AVX-512, but not on every x86-64: check the
+        // highest leaf first.
+        let extended =
+            if core::arch::x86_64::__cpuid(CPUID_HIGHEST_LEAF).eax >= CPUID_EXTENDED_FEATURES {
+                core::arch::x86_64::__cpuid_count(CPUID_EXTENDED_FEATURES, 0).ebx
+            } else {
+                0
+            };
+        let detected = HostVectorFeatures {
             ssse3: ecx & ECX_SSSE3 != 0,
             sse41: ecx & ECX_SSE41 != 0,
             sse42: ecx & ECX_SSE42 != 0,
             fma: ecx & ECX_FMA != 0 && avx_state,
+            avx2: extended & EBX_AVX2 != 0 && avx_state,
+            avx512: extended & EBX_AVX512 == EBX_AVX512
+                && enabled(XCR0_SSE | XCR0_AVX | XCR0_AVX512),
+        };
+        #[cfg(test)]
+        let detected = detected.capped_for_tests();
+        detected
+    }
+
+    /// In tests, `UEMULATOR_TEST_HOST_VECTOR` caps what the generator may use, so one host runs
+    /// the differential corpus through each lowering: `sse` (no VEX at all: the 128-bit SSE
+    /// paths, no FMA), `avx2` (no AVX-512), or unset for everything the host has. Running the
+    /// `jit::` tests once per level on an x86-64 host with AVX-512 covers every lowering.
+    #[cfg(test)]
+    fn capped_for_tests(self) -> Self {
+        match std::env::var("UEMULATOR_TEST_HOST_VECTOR").as_deref() {
+            Ok("sse") => HostVectorFeatures {
+                fma: false,
+                avx2: false,
+                avx512: false,
+                ..self
+            },
+            Ok("avx2") => HostVectorFeatures {
+                avx512: false,
+                ..self
+            },
+            _ => self,
         }
     }
 
@@ -201,6 +255,50 @@ impl HostVectorInstruction {
             HostVectorInstruction::Map38(isa, _) => isa,
         }
     }
+}
+
+/// Bytes of the two source lanes a `Shuffle` table indexes.
+const SHUFFLE_SOURCE_BYTES: u8 = 2 * SHUFFLE_SECOND;
+
+/// A `Shuffle` lane's pshufb table for the bytes it takes from the source lane `range` covers
+/// (renumbered from 0); the rest become zero (`SHUFFLE_ZERO`, bit 7, is pshufb's zero too).
+fn shuffle_table_only(
+    table: [u8; XMM_SIZE as usize],
+    range: core::ops::Range<u8>,
+) -> [u8; XMM_SIZE as usize] {
+    table.map(|index| {
+        if range.contains(&index) {
+            index - range.start
+        } else {
+            SHUFFLE_ZERO
+        }
+    })
+}
+
+/// A `Shuffle` lane's pshufb table when both its sources are the same lane: the second half's
+/// indices folded onto the first.
+fn shuffle_table_folded(table: [u8; XMM_SIZE as usize]) -> [u8; XMM_SIZE as usize] {
+    table.map(|index| {
+        if index < SHUFFLE_SOURCE_BYTES {
+            index % SHUFFLE_SECOND
+        } else {
+            SHUFFLE_ZERO
+        }
+    })
+}
+
+/// Whether destination lanes `lane` and `lane + 1` of `shuffle` each read the same two
+/// operands, and only at their own lane (vpshufd, vpunpck*, vpshufb, vpalignr...), so one
+/// vpshufb per operand computes both (`Gen::shuffle_lane_pair`).
+fn shuffle_pair_is_lane_local(shuffle: &Shuffle, lane: usize) -> bool {
+    let [first_low, second_low] = shuffle.sources[lane];
+    let [first_high, second_high] = shuffle.sources[lane + 1];
+    first_low.lane as usize == lane
+        && second_low.lane as usize == lane
+        && first_high.lane as usize == lane + 1
+        && second_high.lane as usize == lane + 1
+        && first_low.operand == first_high.operand
+        && second_low.operand == second_high.operand
 }
 
 /// The host instruction of a lane operation (`EvexKind::Alu`) on lanes of `1 << lane_log2`
@@ -483,6 +581,15 @@ pub(crate) const VECTOR_CACHE_SLOTS: usize = 10;
 /// - a slow path reloads every slot after its call, from `Cpu`, before it resumes.
 ///
 /// The cache lives only within one block and is empty at its start.
+///
+/// Slots stay 128 bits on AVX2 and AVX-512 hosts too, and the wide lowerings (`Gen::wide`)
+/// assemble a ymm from two of them, or from a slot and `Cpu`, with vinserti128. Guest ymm and
+/// zmm registers 0-15 are not contiguous in `Cpu` (`xmm`, `ymm_hi` and `zmm_hi` are separate
+/// arrays), so a slot keyed by whole register would need its own write-through and forget
+/// rules per width, and every 128-bit instruction, still the bulk of guest vector code, would
+/// have to split it again. Keeping slots to xmm6-15's low halves also keeps Win64 and UEFI
+/// simple: only those halves are callee-saved, which the trampoline saves already, and the
+/// upper halves the wide code dirties are all volatile.
 #[derive(Clone, Copy, Default)]
 struct VectorCache {
     offsets: [Option<i32>; VECTOR_CACHE_SLOTS],
@@ -794,6 +901,14 @@ pub(crate) struct Gen<'a> {
     /// Set by an instruction compiled through the cache (`load_lane`, `lane_source`,
     /// `store_lane`), which keeps it consistent itself.
     uses_vector_cache: bool,
+    /// The instruction being lowered runs two 128-bit lanes at a time through VEX.256 host
+    /// instructions (`Gen::begin_wide`): every vector instruction it emits must be VEX or
+    /// EVEX, since a legacy SSE one with dirty upper halves costs a state transition (or a
+    /// merge dependency) on Intel hosts.
+    wide: bool,
+    /// Some ymm upper half may be nonzero: `Gen::end_wide`, and every call out, emits a
+    /// vzeroupper first, so Rust code using SSE never runs with dirty upper halves.
+    uppers_dirty: bool,
 }
 
 /// The register embedded in the low three opcode bits (push/pop/mov r, imm), extended by REX.B.
@@ -840,6 +955,8 @@ impl<'a> Gen<'a> {
             slow_reloads: Vec::new(),
             vector_cache: VectorCache::default(),
             uses_vector_cache: false,
+            wide: false,
+            uppers_dirty: false,
         }
     }
 
@@ -852,6 +969,10 @@ impl<'a> Gen<'a> {
     }
 
     fn call(&mut self, addr: u64) {
+        if self.uppers_dirty {
+            self.a.vzeroupper();
+            self.uppers_dirty = false;
+        }
         self.a.mov_imm(CALL_TARGET, addr);
         self.a.call_reg(CALL_TARGET);
         self.calls += 1;
@@ -882,13 +1003,12 @@ impl<'a> Gen<'a> {
         self.uses_vector_cache = true;
         if let Some(slot) = self.vector_cache.slot_of(offset) {
             self.vector_cache.touch(slot);
-            self.a
-                .xmm_op(OPCODE_MOVDQA, x, VECTOR_CACHE_FIRST + slot as u8);
+            self.lane_copy(x, VECTOR_CACHE_FIRST + slot as u8);
             return;
         }
         let held = VECTOR_CACHE_FIRST + self.vector_cache.claim(offset) as u8;
-        self.a.xmm_ld(held, mem(CPU, offset));
-        self.a.xmm_op(OPCODE_MOVDQA, x, held);
+        self.lane_load(held, mem(CPU, offset));
+        self.lane_copy(x, held);
     }
 
     /// The host xmm register that holds the guest lane at `Cpu` offset `offset`, its cache slot
@@ -900,7 +1020,7 @@ impl<'a> Gen<'a> {
         let missing = self.vector_cache.slot_of(offset).is_none();
         let held = VECTOR_CACHE_FIRST + self.vector_cache.claim(offset) as u8;
         if missing {
-            self.a.xmm_ld(held, mem(CPU, offset));
+            self.lane_load(held, mem(CPU, offset));
         }
         held
     }
@@ -908,9 +1028,9 @@ impl<'a> Gen<'a> {
     /// The guest lane at `Cpu` offset `offset` = host xmm register `x`, in memory and in a slot.
     fn store_lane(&mut self, x: u8, offset: i32) {
         self.uses_vector_cache = true;
-        self.a.xmm_st(mem(CPU, offset), x);
+        self.lane_store(mem(CPU, offset), x);
         let held = VECTOR_CACHE_FIRST + self.vector_cache.claim(offset) as u8;
-        self.a.xmm_op(OPCODE_MOVDQA, held, x);
+        self.lane_copy(held, x);
     }
 
     /// For a lane written to `Cpu` without `store_lane`.
@@ -926,9 +1046,217 @@ impl<'a> Gen<'a> {
         self.forget_lane(offset);
     }
 
+    /// `x = s` for a 128-bit lane: movdqa, or VEX.128 vmovdqu inside a wide instruction (which
+    /// also clears the upper half of `x`'s ymm: nothing keeps anything there).
+    fn lane_copy(&mut self, x: u8, s: u8) {
+        if self.wide {
+            self.a.vex_rr(VEX_MOVDQU_LOAD, false, x, 0, s);
+        } else {
+            self.a.xmm_op(OPCODE_MOVDQA, x, s);
+        }
+    }
+
+    /// `lane_copy` from memory.
+    fn lane_load(&mut self, x: u8, m: Mem) {
+        if self.wide {
+            self.a.vex_rm(VEX_MOVDQU_LOAD, false, x, 0, m);
+        } else {
+            self.a.xmm_ld(x, m);
+        }
+    }
+
+    /// `lane_copy` to memory.
+    fn lane_store(&mut self, m: Mem, x: u8) {
+        if self.wide {
+            self.a.vex_rm(VEX_MOVDQU_STORE, false, x, 0, m);
+        } else {
+            self.a.xmm_st(m, x);
+        }
+    }
+
+    /// Whether an instruction over `lanes` 128-bit lanes may run a pair of them at a time
+    /// (`begin_wide`): an AVX2 host, at least a ymm, and a mask only where the host has
+    /// AVX-512's opmask registers to commit it with (`commit_vector_lane_from`).
+    fn widens(&self, insn: &Insn, lanes: u32) -> bool {
+        let features = self.addrs.vector_features;
+        features.avx2 && lanes >= 2 && (insn.evex_mask == 0 || features.avx512)
+    }
+
+    /// Starts lowering an instruction two lanes at a time through VEX.256 (`wide`). Only after
+    /// anything that may jump to a slow path: `end_wide` must come before any jump out.
+    fn begin_wide(&mut self) {
+        debug_assert!(!self.wide);
+        self.wide = true;
+        self.uppers_dirty = true;
+    }
+
+    /// Ends `begin_wide` with a vzeroupper, before the legacy SSE code that follows.
+    fn end_wide(&mut self) {
+        debug_assert!(self.wide);
+        self.wide = false;
+        self.a.vzeroupper();
+        self.uppers_dirty = false;
+    }
+
+    /// `d = d op s` for the `66 0f` SSE2 instruction `opcode` on a whole host register: legacy,
+    /// or its VEX.256 form inside a wide instruction.
+    fn vector_op(&mut self, opcode: u8, d: u8, s: u8) {
+        if self.wide {
+            self.a.vex_rr(VexOp::sse2(opcode), true, d, d, s);
+        } else {
+            self.a.xmm_op(opcode, d, s);
+        }
+    }
+
+    /// `vector_op` for a `66 0f 38` instruction.
+    fn vector_op38(&mut self, opcode: u8, d: u8, s: u8) {
+        if self.wide {
+            self.a.vex_rr(VexOp::map38(opcode), true, d, d, s);
+        } else {
+            self.a.xmm_op38(opcode, d, s);
+        }
+    }
+
+    /// `d = s` on a whole host register.
+    fn vector_copy(&mut self, d: u8, s: u8) {
+        if self.wide {
+            self.a.vex_rr(VEX_MOVDQU_LOAD, true, d, 0, s);
+        } else {
+            self.a.xmm_op(OPCODE_MOVDQA, d, s);
+        }
+    }
+
+    /// `vector_op` with a constant, `data` in each 128-bit lane, as the source.
+    fn vector_op_literal(&mut self, opcode: u8, d: u8, data: [u8; XMM_SIZE as usize]) {
+        if self.wide {
+            let literal = self
+                .a
+                .literal32(core::array::from_fn(|byte| data[byte % data.len()]));
+            self.a.vex_literal(VexOp::sse2(opcode), true, d, d, literal);
+        } else {
+            let literal = self.a.literal16(data);
+            self.a.xmm_op_literal(opcode, d, literal);
+        }
+    }
+
+    /// `vector_op38` with a constant, `data` in each 128-bit lane, as the source.
+    fn vector_op38_literal(&mut self, opcode: u8, d: u8, data: [u8; XMM_SIZE as usize]) {
+        if self.wide {
+            let literal = self
+                .a
+                .literal32(core::array::from_fn(|byte| data[byte % data.len()]));
+            self.a
+                .vex_literal(VexOp::map38(opcode), true, d, d, literal);
+        } else {
+            let literal = self.a.literal16(data);
+            self.a.xmm_op38_literal(opcode, d, literal);
+        }
+    }
+
+    /// pmovmskb of a whole host register: 16 bits, or 32 inside a wide instruction.
+    fn vector_move_mask(&mut self, r: u8, x: u8) {
+        if self.wide {
+            self.a.vex_rr(VEX_PMOVMSKB, true, r, 0, x);
+        } else {
+            self.a.pmovmskb(r, x);
+        }
+    }
+
+    /// ymm `y` = the guest lanes at `Cpu` offsets `low` and `high` (`wide` only), from their
+    /// cache slots where they have one. A miss does not fill a slot: nothing claims one, so the
+    /// slots another operand of the instruction is still reading stay put.
+    fn load_lane_pair(&mut self, y: u8, low: i32, high: i32) {
+        debug_assert!(self.wide);
+        self.uses_vector_cache = true;
+        let low_register = match self.vector_cache.slot_of(low) {
+            Some(slot) => {
+                self.vector_cache.touch(slot);
+                VECTOR_CACHE_FIRST + slot as u8
+            }
+            None => {
+                self.lane_load(y, mem(CPU, low));
+                y
+            }
+        };
+        match self.vector_cache.slot_of(high) {
+            Some(slot) => {
+                self.vector_cache.touch(slot);
+                let held = VECTOR_CACHE_FIRST + slot as u8;
+                self.a
+                    .vex_rri(VEX_INSERTI128, true, y, low_register, held, UPPER_LANE);
+            }
+            None => self.a.vex_rmi(
+                VEX_INSERTI128,
+                true,
+                y,
+                low_register,
+                mem(CPU, high),
+                UPPER_LANE,
+            ),
+        }
+    }
+
+    /// The guest lanes at `Cpu` offsets `low` and `high` = the halves of ymm `y` (`wide`
+    /// only), in memory and in slots, as `store_lane`.
+    fn store_lane_pair(&mut self, y: u8, low: i32, high: i32) {
+        debug_assert!(self.wide);
+        self.store_lane(y, low);
+        self.a
+            .vex_rmi(VEX_EXTRACTI128, true, y, 0, mem(CPU, high), UPPER_LANE);
+        let held = VECTOR_CACHE_FIRST + self.vector_cache.claim(high) as u8;
+        self.a
+            .vex_rri(VEX_EXTRACTI128, true, y, 0, held, UPPER_LANE);
+    }
+
+    /// Host xmm (or, `wide`, ymm) `x` = lane `lane` (and the next) of guest vector register
+    /// `register`.
+    fn load_lanes(&mut self, x: u8, register: u8, lane: u32) {
+        let offset = |lane: u32| vector_lane_offset(register, lane) as i32;
+        if self.wide {
+            self.load_lane_pair(x, offset(lane), offset(lane + 1));
+        } else {
+            self.load_lane(x, offset(lane));
+        }
+    }
+
+    /// `load_lanes` from memory, where the lanes are contiguous.
+    fn load_memory_lanes(&mut self, x: u8, m: Mem) {
+        if self.wide {
+            self.a.vex_rm(VEX_MOVDQU_LOAD, true, x, 0, m);
+        } else {
+            self.a.xmm_ld(x, m);
+        }
+    }
+
+    /// `commit_vector_lane` of xmm0 to lane `lane`, or, `wide`, of ymm0 to `lane` and the next.
+    /// A masked pair commits lane by lane through `HOST_XMM_HIGH_LANE`, extracted first since a
+    /// masked commit rewrites xmm0 (and clears ymm0's upper half with it).
+    fn commit_lanes(&mut self, insn: &Insn, element_log2: u32, register: u8, lane: u32) {
+        if !self.wide {
+            self.commit_vector_lane(insn, element_log2, register, lane);
+            return;
+        }
+        if insn.evex_mask == 0 {
+            let offset = |lane: u32| vector_lane_offset(register, lane) as i32;
+            self.store_lane_pair(HOST_XMM_DST, offset(lane), offset(lane + 1));
+            return;
+        }
+        self.a.vex_rri(
+            VEX_EXTRACTI128,
+            true,
+            HOST_XMM_DST,
+            0,
+            HOST_XMM_HIGH_LANE,
+            UPPER_LANE,
+        );
+        self.commit_vector_lane(insn, element_log2, register, lane);
+        self.commit_vector_lane_from(HOST_XMM_HIGH_LANE, insn, element_log2, register, lane + 1);
+    }
+
     /// Keeps the vector cache right after instruction `index`, whose code began when the block
     /// had made `calls_before` calls, and gives the slow paths it added the slots to reload.
     fn after_instruction(&mut self, index: usize, calls_before: u32) {
+        debug_assert!(!self.wide && !self.uppers_dirty);
         let uses_cache = core::mem::take(&mut self.uses_vector_cache);
         if self.calls != calls_before
             || !(uses_cache || super::vector::leaves_vector_registers_alone(&self.insns[index]))
@@ -3987,28 +4315,28 @@ impl<'a> Gen<'a> {
         let (a, b, temporary) = (HOST_XMM_DST, HOST_XMM_SRC, HOST_XMM_OLD);
         // a >= b / a <= b unsigned: min or max of the pair equals a
         let bounded = |this: &mut Self, opcode: u8| {
-            this.a.xmm_op(OPCODE_MOVDQA, temporary, a);
-            this.a.xmm_op(opcode, temporary, b);
-            this.a.xmm_op(OPCODE_PCMPEQB, temporary, a);
-            this.a.xmm_op(OPCODE_MOVDQA, a, temporary);
+            this.vector_copy(temporary, a);
+            this.vector_op(opcode, temporary, b);
+            this.vector_op(OPCODE_PCMPEQB, temporary, a);
+            this.vector_copy(a, temporary);
         };
-        let greater_signed = |this: &mut Self| this.a.xmm_op(OPCODE_PCMPGTB, a, b);
+        let greater_signed = |this: &mut Self| this.vector_op(OPCODE_PCMPGTB, a, b);
         let less_signed = |this: &mut Self| {
-            this.a.xmm_op(OPCODE_MOVDQA, temporary, b);
-            this.a.xmm_op(OPCODE_PCMPGTB, temporary, a);
-            this.a.xmm_op(OPCODE_MOVDQA, a, temporary);
+            this.vector_copy(temporary, b);
+            this.vector_op(OPCODE_PCMPGTB, temporary, a);
+            this.vector_copy(a, temporary);
         };
         let invert = |this: &mut Self| {
-            this.a.xmm_op(OPCODE_PCMPEQB, temporary, temporary);
-            this.a.xmm_op(OPCODE_PXOR, a, temporary);
+            this.vector_op(OPCODE_PCMPEQB, temporary, temporary);
+            this.vector_op(OPCODE_PXOR, a, temporary);
         };
         match (predicate, signed) {
-            (VPCMP_EQUAL, _) => self.a.xmm_op(OPCODE_PCMPEQB, a, b),
+            (VPCMP_EQUAL, _) => self.vector_op(OPCODE_PCMPEQB, a, b),
             (VPCMP_NOT_EQUAL, _) => {
-                self.a.xmm_op(OPCODE_PCMPEQB, a, b);
+                self.vector_op(OPCODE_PCMPEQB, a, b);
                 invert(self);
             }
-            (VPCMP_FALSE, _) => self.a.xmm_op(OPCODE_PXOR, a, a),
+            (VPCMP_FALSE, _) => self.vector_op(OPCODE_PXOR, a, a),
             (VPCMP_LESS, false) => {
                 bounded(self, OPCODE_PMAXUB);
                 invert(self);
@@ -4029,17 +4357,20 @@ impl<'a> Gen<'a> {
                 invert(self);
             }
             (VPCMP_NOT_LESS_EQUAL, true) => greater_signed(self),
-            _ => self.a.xmm_op(OPCODE_PCMPEQB, a, a),
+            _ => self.vector_op(OPCODE_PCMPEQB, a, a),
         }
     }
 
     /// Loads the write mask register of `insn` into `ACC` and the address of the expansion table
-    /// for `element_log2` into `OPERAND`, for `commit_vector_lane`.
+    /// for `element_log2` into `OPERAND` (not needed with AVX-512's opmask registers), for
+    /// `commit_vector_lane`.
     fn begin_masked_write(&mut self, insn: &Insn, element_log2: u32) {
         self.a
             .ld(ACC, mem(CPU, OPMASK + OPMASK_SIZE * insn.evex_mask as i32));
-        let table = OPMASK_EXPANSION[element_log2 as usize].as_ptr() as u64;
-        self.a.mov_imm(OPERAND, table);
+        if !self.addrs.vector_features.avx512 {
+            let table = OPMASK_EXPANSION[element_log2 as usize].as_ptr() as u64;
+            self.a.mov_imm(OPERAND, table);
+        }
     }
 
     /// Stores the lane in xmm0 to lane `lane` of vector register `register`, under the write mask
@@ -4068,6 +4399,29 @@ impl<'a> Gen<'a> {
         }
         let bits_per_half = 8 >> element_log2;
         let elements_per_lane = 16 >> element_log2;
+        if self.addrs.vector_features.avx512 {
+            // The lane's mask bits straight into a host opmask register, and one masked move:
+            // vmovdqu8/16/32/64 reads only the low bits it has elements for. k1 is volatile on
+            // every ABI and loaded right before its use, so nothing needs saving.
+            const HOST_OPMASK: u8 = 1;
+            let shift = lane * elements_per_lane;
+            self.a.mov_rr(SCRATCH_A, ACC, true);
+            if shift != 0 {
+                self.a.shift_ri(SHR, SCRATCH_A, shift as u8, true);
+            }
+            self.a.kmovq_from_gpr(HOST_OPMASK, SCRATCH_A);
+            if insn.evex_zeroing {
+                self.a
+                    .masked_move(element_log2, value, value, HOST_OPMASK, true);
+                self.store_lane(value, offset);
+            } else {
+                self.load_lane(HOST_XMM_OLD, offset);
+                self.a
+                    .masked_move(element_log2, HOST_XMM_OLD, value, HOST_OPMASK, false);
+                self.store_lane(HOST_XMM_OLD, offset);
+            }
+            return;
+        }
         for half in 0..2u32 {
             let shift = lane * elements_per_lane + half * bits_per_half;
             self.a.mov_rr(SCRATCH_A, ACC, true);
@@ -4124,13 +4478,14 @@ impl<'a> Gen<'a> {
 
     /// `xmm0 = xmm0 op xmm1` lane by lane (`lane_alu_instruction`, which `lane_form_supported`
     /// vouched for).
+    /// Inside a wide instruction the same opcode's VEX.256 form, which AVX2 has for every one.
     fn lane_alu(&mut self, op: VectorOp, lane_log2: u32) {
         match lane_alu_instruction(op, lane_log2) {
             Some(HostVectorInstruction::Sse2(opcode)) => {
-                self.a.xmm_op(opcode, HOST_XMM_DST, HOST_XMM_SRC)
+                self.vector_op(opcode, HOST_XMM_DST, HOST_XMM_SRC)
             }
             Some(HostVectorInstruction::Map38(_, opcode)) => {
-                self.a.xmm_op38(opcode, HOST_XMM_DST, HOST_XMM_SRC)
+                self.vector_op38(opcode, HOST_XMM_DST, HOST_XMM_SRC)
             }
             None => unreachable!("{op:?} on lanes of log2 {lane_log2} is not lowered"),
         }
@@ -4174,29 +4529,13 @@ impl<'a> Gen<'a> {
     /// table's bytes from it kept (renumbered from 0) and the rest made zero (`SHUFFLE_ZERO`,
     /// bit 7, is pshufb's zero too), then the two ORed. xmm1 holds the second source.
     fn shuffle_lane(&mut self, insn: &Insn, form: &EvexForm, shuffle: &Shuffle, lane: usize) {
-        const SOURCE_BYTES: u8 = 2 * SHUFFLE_SECOND;
         let table = shuffle.tables[lane];
         let [first, second] = shuffle.sources[lane];
-        let only = |range: core::ops::Range<u8>| {
-            table.map(|index| {
-                if range.contains(&index) {
-                    index - range.start
-                } else {
-                    SHUFFLE_ZERO
-                }
-            })
-        };
+        let only = |range: core::ops::Range<u8>| shuffle_table_only(table, range);
         if first == second {
             // One source lane read twice: one pshufb, the second half's indices folded onto it.
-            let folded = table.map(|index| {
-                if index < SOURCE_BYTES {
-                    index % SHUFFLE_SECOND
-                } else {
-                    SHUFFLE_ZERO
-                }
-            });
             self.load_operand_lane(HOST_XMM_DST, insn, form, first);
-            self.shuffle_bytes(HOST_XMM_DST, folded);
+            self.shuffle_bytes(HOST_XMM_DST, shuffle_table_folded(table));
             return;
         }
         match (!shuffle.second_only(lane), !shuffle.first_only(lane)) {
@@ -4207,16 +4546,103 @@ impl<'a> Gen<'a> {
             }
             (false, true) => {
                 self.load_operand_lane(HOST_XMM_DST, insn, form, second);
-                self.shuffle_bytes(HOST_XMM_DST, only(SHUFFLE_SECOND..SOURCE_BYTES));
+                self.shuffle_bytes(HOST_XMM_DST, only(SHUFFLE_SECOND..SHUFFLE_SOURCE_BYTES));
             }
             (true, true) => {
                 self.load_operand_lane(HOST_XMM_DST, insn, form, first);
                 self.load_operand_lane(HOST_XMM_SRC, insn, form, second);
                 self.shuffle_bytes(HOST_XMM_DST, only(0..SHUFFLE_SECOND));
-                self.shuffle_bytes(HOST_XMM_SRC, only(SHUFFLE_SECOND..SOURCE_BYTES));
+                self.shuffle_bytes(HOST_XMM_SRC, only(SHUFFLE_SECOND..SHUFFLE_SOURCE_BYTES));
                 self.a.xmm_op(OPCODE_POR, HOST_XMM_DST, HOST_XMM_SRC);
             }
         }
+    }
+
+    /// `shuffle_lane` for destination lanes `lane` and `lane + 1` at once (`wide`), which
+    /// `shuffle_pair_is_lane_local` vouched for: each reads the same operands at its own lane,
+    /// so vpshufb, which shuffles within each 128-bit half, does both with the two tables side
+    /// by side.
+    fn shuffle_lane_pair(&mut self, insn: &Insn, form: &EvexForm, shuffle: &Shuffle, lane: usize) {
+        let [first, second] = shuffle.sources[lane];
+        let pair = |table: fn([u8; XMM_SIZE as usize]) -> [u8; XMM_SIZE as usize]| {
+            let (low, high) = (table(shuffle.tables[lane]), table(shuffle.tables[lane + 1]));
+            core::array::from_fn::<u8, WIDE_LITERAL_BYTES, _>(|byte| {
+                if byte < XMM_SIZE as usize {
+                    low[byte]
+                } else {
+                    high[byte - XMM_SIZE as usize]
+                }
+            })
+        };
+        if first == second {
+            self.load_operand_lanes(HOST_XMM_DST, insn, form, first);
+            self.shuffle_bytes_wide(HOST_XMM_DST, pair(shuffle_table_folded));
+            return;
+        }
+        let first_table = pair(|table| shuffle_table_only(table, 0..SHUFFLE_SECOND));
+        let second_table =
+            pair(|table| shuffle_table_only(table, SHUFFLE_SECOND..SHUFFLE_SOURCE_BYTES));
+        let reads_first = !(shuffle.second_only(lane) && shuffle.second_only(lane + 1));
+        let reads_second = !(shuffle.first_only(lane) && shuffle.first_only(lane + 1));
+        match (reads_first, reads_second) {
+            (false, false) => self.vector_op(OPCODE_PXOR, HOST_XMM_DST, HOST_XMM_DST),
+            (true, false) => {
+                self.load_operand_lanes(HOST_XMM_DST, insn, form, first);
+                self.shuffle_bytes_wide(HOST_XMM_DST, first_table);
+            }
+            (false, true) => {
+                self.load_operand_lanes(HOST_XMM_DST, insn, form, second);
+                self.shuffle_bytes_wide(HOST_XMM_DST, second_table);
+            }
+            (true, true) => {
+                self.load_operand_lanes(HOST_XMM_DST, insn, form, first);
+                self.load_operand_lanes(HOST_XMM_SRC, insn, form, second);
+                self.shuffle_bytes_wide(HOST_XMM_DST, first_table);
+                self.shuffle_bytes_wide(HOST_XMM_SRC, second_table);
+                self.vector_op(OPCODE_POR, HOST_XMM_DST, HOST_XMM_SRC);
+            }
+        }
+    }
+
+    /// vpshufb of ymm `y` by a constant pair of tables, left out when both are the identity.
+    fn shuffle_bytes_wide(&mut self, y: u8, table: [u8; WIDE_LITERAL_BYTES]) {
+        if table != core::array::from_fn(|byte| (byte % XMM_SIZE as usize) as u8) {
+            let literal = self.a.literal32(table);
+            self.a
+                .vex_literal(VexOp::map38(OPCODE38_PSHUFB), true, y, y, literal);
+        }
+    }
+
+    /// `load_operand_lane` of `source.lane` and the next (`wide`), or of the one lane.
+    fn load_operand_lanes(&mut self, x: u8, insn: &Insn, form: &EvexForm, source: ShuffleSource) {
+        if !self.wide {
+            self.load_operand_lane(x, insn, form, source);
+            return;
+        }
+        let lane = source.lane as u32;
+        match source.operand {
+            ShuffleOperand::First => self.load_lanes(x, form.first(insn), lane),
+            ShuffleOperand::Second if insn.md == MODRM_MOD_REGISTER => {
+                self.load_lanes(x, insn.rm, lane);
+            }
+            ShuffleOperand::Second => {
+                self.load_memory_lanes(x, mem_idx(ADDR, SCRATCH_B, 0, lane as i32 * XMM_SIZE))
+            }
+        }
+    }
+
+    /// Whether `lane_rearrange` may run `insn` two lanes at a time: `widens`, a whole vector in
+    /// memory if any (a narrower operand is read whole by each lane), and for a shuffle, lanes
+    /// that each read only their own lane of the sources (`shuffle_pair_is_lane_local`).
+    fn rearranges_wide(&self, insn: &Insn, form: &EvexForm, lanes: u32) -> bool {
+        self.widens(insn, lanes)
+            && (insn.md == MODRM_MOD_REGISTER || form.memory_bytes >= form.bytes)
+            && match form.kind {
+                EvexKind::Shuffle(shuffle) => (0..lanes as usize)
+                    .step_by(2)
+                    .all(|lane| shuffle_pair_is_lane_local(&shuffle, lane)),
+                _ => true,
+            }
     }
 
     /// Whether some lane of `shuffle` reads a lane of the destination register that an earlier
@@ -4257,8 +4683,17 @@ impl<'a> Gen<'a> {
         };
         let staging = |lane: u32| mem(RSP, LANE_STAGING_SLOT + lane as i32 * XMM_SIZE);
         let destination = form.destination(insn);
-        for lane in 0..lanes {
+        // Two lanes at a time through ymm0 and ymm1 on an AVX2 host, never staged: a pair
+        // reads both its source lanes before it writes either.
+        let wide = !staged && self.rearranges_wide(insn, form, lanes);
+        if wide {
+            self.begin_wide();
+        }
+        for lane in (0..lanes).step_by(if wide { 2 } else { 1 }) {
             match form.kind {
+                EvexKind::Shuffle(shuffle) if wide => {
+                    self.shuffle_lane_pair(insn, form, &shuffle, lane as usize)
+                }
                 EvexKind::Shuffle(shuffle) => {
                     self.shuffle_lane(insn, form, &shuffle, lane as usize)
                 }
@@ -4267,7 +4702,7 @@ impl<'a> Gen<'a> {
                     element_log2,
                     count,
                 } => {
-                    self.load_operand_lane(HOST_XMM_DST, insn, form, second(lane));
+                    self.load_operand_lanes(HOST_XMM_DST, insn, form, second(lane));
                     let opcode = match element_log2 {
                         1 => OPCODE_SHIFT_WORDS_IMMEDIATE,
                         2 => OPCODE_SHIFT_DWORDS_IMMEDIATE,
@@ -4278,20 +4713,40 @@ impl<'a> Gen<'a> {
                         ElementShift::RightLogical => SHIFT_GROUP_RIGHT_LOGICAL,
                         ElementShift::RightArithmetic => SHIFT_GROUP_RIGHT_ARITHMETIC,
                     };
-                    self.a.xmm_shift(opcode, group, HOST_XMM_DST, count);
+                    if wide {
+                        // VEX: the destination is vvvv, ModRM.reg the group.
+                        self.a.vex_rri(
+                            VexOp::sse2(opcode),
+                            true,
+                            group,
+                            HOST_XMM_DST,
+                            HOST_XMM_DST,
+                            count,
+                        );
+                    } else {
+                        self.a.xmm_shift(opcode, group, HOST_XMM_DST, count);
+                    }
                 }
                 EvexKind::Absolute { lane_log2 } => {
-                    self.load_operand_lane(HOST_XMM_SRC, insn, form, second(lane));
-                    self.a
-                        .xmm_op38(PABS_OPCODES[lane_log2 as usize], HOST_XMM_DST, HOST_XMM_SRC);
+                    self.load_operand_lanes(HOST_XMM_SRC, insn, form, second(lane));
+                    let opcode = PABS_OPCODES[lane_log2 as usize];
+                    if wide {
+                        self.a
+                            .vex_rr(VexOp::map38(opcode), true, HOST_XMM_DST, 0, HOST_XMM_SRC);
+                    } else {
+                        self.a.xmm_op38(opcode, HOST_XMM_DST, HOST_XMM_SRC);
+                    }
                 }
                 _ => unreachable!("not a rearranging lane form"),
             }
             if staged {
                 self.a.xmm_st(staging(lane), HOST_XMM_DST);
             } else {
-                self.commit_vector_lane(insn, form.element_log2, destination, lane);
+                self.commit_lanes(insn, form.element_log2, destination, lane);
             }
+        }
+        if wide {
+            self.end_wide();
         }
         if staged {
             for lane in 0..lanes {
@@ -4684,9 +5139,31 @@ impl<'a> Gen<'a> {
             }
         };
         let staging = |lane: u32| mem(RSP, LANE_STAGING_SLOT + lane as i32 * XMM_SIZE);
-        self.a.xmm_op(OPCODE_PXOR, FLOAT_REFUSED, FLOAT_REFUSED);
         let result_lanes = form.destination_bytes.div_ceil(XMM_SIZE as u32);
-        for lane in 0..result_lanes {
+        // The conversions between dwords and singles keep each element in its lane, so an AVX2
+        // host runs a ymm or zmm of them two lanes at a time; the ones that change the width
+        // move elements between lanes and stay 128-bit.
+        let wide = !form.op.widens()
+            && !form.op.narrows()
+            && self.widens(insn, result_lanes)
+            && form.source_bytes >= form.destination_bytes;
+        if wide {
+            self.begin_wide();
+        }
+        self.vector_op(OPCODE_PXOR, FLOAT_REFUSED, FLOAT_REFUSED);
+        for lane in (0..result_lanes).step_by(if wide { 2 } else { 1 }) {
+            if wide {
+                if memory {
+                    self.load_memory_lanes(SOURCE, source_piece(lane, XMM_SIZE as u32));
+                } else {
+                    self.load_lanes(SOURCE, insn.rm, lane);
+                }
+                check(self);
+                self.a.vex_rr(shape.vex(opcode), true, RESULT, 0, SOURCE);
+                self.a
+                    .vex_rm(VEX_MOVDQU_STORE, true, RESULT, 0, staging(lane));
+                continue;
+            }
             if form.op.widens() {
                 self.a.movq_xmm_mem(SOURCE, source_piece(lane, QWORD_BYTES));
                 check(self);
@@ -4721,7 +5198,10 @@ impl<'a> Gen<'a> {
             }
             self.a.xmm_st(staging(lane), RESULT);
         }
-        self.a.pmovmskb(VALUE, FLOAT_REFUSED);
+        self.vector_move_mask(VALUE, FLOAT_REFUSED);
+        if wide {
+            self.end_wide();
+        }
         self.a.test_rr(VALUE, VALUE, false);
         if form.op == ConvertOp::IntToSingle {
             // Large integers round: allowed under `MXCSR_HOST_EXACT` only.
@@ -4789,29 +5269,23 @@ impl<'a> Gen<'a> {
         } else {
             (OPCODE_PADDD, Some(OPCODE_PCMPGTD))
         };
-        self.a.xmm_op(OPCODE_MOVDQA, TEMPORARY, source);
+        self.vector_copy(TEMPORARY, source);
         if magnitude {
-            let without_sign = self.a.literal16(splat(sign - 1));
-            self.a.xmm_op_literal(OPCODE_PAND, TEMPORARY, without_sign);
+            self.vector_op_literal(OPCODE_PAND, TEMPORARY, splat(sign - 1));
         }
         let threshold = if magnitude && offset == 0 && bound <= sign {
             bound - 1
         } else {
-            let offset = self.a.literal16(splat(offset & width));
-            self.a.xmm_op_literal(add, TEMPORARY, offset);
-            let bias = self.a.literal16(splat(sign));
-            self.a.xmm_op_literal(OPCODE_PXOR, TEMPORARY, bias);
+            self.vector_op_literal(add, TEMPORARY, splat(offset & width));
+            self.vector_op_literal(OPCODE_PXOR, TEMPORARY, splat(sign));
             // `bound` is never zero, so this does not wrap past the most negative value.
             ((bound ^ sign) & width).wrapping_sub(1) & width
         };
-        let threshold = self.a.literal16(splat(threshold));
         match compare_greater {
-            Some(opcode) => self.a.xmm_op_literal(opcode, TEMPORARY, threshold),
-            None => self
-                .a
-                .xmm_op38_literal(OPCODE38_PCMPGTQ, TEMPORARY, threshold),
+            Some(opcode) => self.vector_op_literal(opcode, TEMPORARY, splat(threshold)),
+            None => self.vector_op38_literal(OPCODE38_PCMPGTQ, TEMPORARY, splat(threshold)),
         }
-        self.a.xmm_op(OPCODE_POR, FLOAT_REFUSED, TEMPORARY);
+        self.vector_op(OPCODE_POR, FLOAT_REFUSED, TEMPORARY);
     }
 
     /// sqrt/add/mul/sub/min/div/max ps/pd/ss/sd and the FMAs (`FloatForm`) on the host's own
@@ -4878,30 +5352,53 @@ impl<'a> Gen<'a> {
                 this.refuse_at_least(double, operand, 0, infinity + 1);
             }
         };
-        self.a.xmm_op(OPCODE_PXOR, FLOAT_REFUSED, FLOAT_REFUSED);
         let lanes = form.bytes / XMM_SIZE as u32;
+        // Packed forms of a ymm or zmm run two lanes at a time through VEX.256 on an AVX2
+        // host, with every operand in ymm0, ymm1 or ymm4 and the checks on whole ymm registers.
+        let wide = !form.scalar
+            && self.widens(insn, lanes)
+            && (!memory || form.memory_bytes() >= form.bytes);
+        if wide {
+            self.begin_wide();
+        }
+        self.vector_op(OPCODE_PXOR, FLOAT_REFUSED, FLOAT_REFUSED);
         let shape = FloatShape::new(double, form.scalar);
         let unary = form.op == FloatOp::SquareRoot;
         let fused = matches!(form.op, FloatOp::Fused { .. });
         let lane_of = |register: u8, lane: u32| vector_lane_offset(register, lane) as i32;
         let staging = |lane: u32| mem(RSP, LANE_STAGING_SLOT + lane as i32 * XMM_SIZE);
         let operand_memory = mem_idx(ADDR, SCRATCH_B, 0, 0);
-        for lane in 0..lanes {
+        for lane in (0..lanes).step_by(if wide { 2 } else { 1 }) {
             // Register operands are read where they are, in their cache slots, and never
             // written; the three of a lane stay in their slots (`lane_source`).
-            let first = if !unary || form.scalar {
+            let first = if wide && !unary {
+                self.load_lanes(FIRST, form.first(insn), lane);
+                FIRST
+            } else if !unary || form.scalar {
                 self.lane_source(lane_of(form.first(insn), lane))
             } else {
                 FIRST
             };
             let destination = if fused {
-                let held = self.lane_source(lane_of(insn.reg, lane));
+                let held = if wide {
+                    self.load_lanes(DESTINATION, insn.reg, lane);
+                    DESTINATION
+                } else {
+                    self.lane_source(lane_of(insn.reg, lane))
+                };
                 check_operand(self, held);
                 held
             } else {
                 DESTINATION
             };
-            let second = if !memory {
+            let second = if wide {
+                if memory {
+                    self.load_memory_lanes(SECOND, operand_memory.plus(lane as i32 * XMM_SIZE));
+                } else {
+                    self.load_lanes(SECOND, insn.rm, lane);
+                }
+                SECOND
+            } else if !memory {
                 self.lane_source(lane_of(insn.rm, lane))
             } else {
                 if form.scalar && double {
@@ -4939,8 +5436,19 @@ impl<'a> Gen<'a> {
                         CompareRelation::Greater => 6,
                         CompareRelation::Always => 7,
                     };
-                    self.a.xmm_op(OPCODE_MOVDQA, RESULT, first);
-                    self.a.float_compare(shape, RESULT, second, predicate);
+                    if wide {
+                        self.a.vex_rri(
+                            shape.vex(OPCODE_FLOAT_COMPARE),
+                            true,
+                            RESULT,
+                            first,
+                            second,
+                            predicate,
+                        );
+                    } else {
+                        self.a.xmm_op(OPCODE_MOVDQA, RESULT, first);
+                        self.a.float_compare(shape, RESULT, second, predicate);
+                    }
                     0
                 }
                 FloatOp::Fused {
@@ -4965,13 +5473,18 @@ impl<'a> Gen<'a> {
                     if form.scalar {
                         opcode |= FMA_SCALAR;
                     }
-                    self.a.xmm_op(OPCODE_MOVDQA, RESULT, addend);
+                    self.vector_copy(RESULT, addend);
                     self.a
-                        .fma231(opcode, double, RESULT, multiplicand, multiplier);
+                        .fma231(opcode, double, wide, RESULT, multiplicand, multiplier);
                     0
                 }
             };
-            if !fused && !matches!(form.op, FloatOp::Compare(_)) {
+            if !fused && !matches!(form.op, FloatOp::Compare(_)) && wide {
+                // vvvv is the first operand, unused (zero, encoded 1111) by the square root.
+                let first = if unary { 0 } else { first };
+                self.a
+                    .vex_rr(shape.vex(opcode), true, RESULT, first, second);
+            } else if !fused && !matches!(form.op, FloatOp::Compare(_)) {
                 // A packed square root writes all of the result; the rest compute on the
                 // first operand, which a scalar one keeps above element 0.
                 if !unary || form.scalar {
@@ -4999,9 +5512,17 @@ impl<'a> Gen<'a> {
             } else {
                 RESULT
             };
-            self.a.xmm_st(staging(lane), result);
+            if wide {
+                self.a
+                    .vex_rm(VEX_MOVDQU_STORE, true, result, 0, staging(lane));
+            } else {
+                self.a.xmm_st(staging(lane), result);
+            }
         }
-        self.a.pmovmskb(VALUE, FLOAT_REFUSED);
+        self.vector_move_mask(VALUE, FLOAT_REFUSED);
+        if wide {
+            self.end_wide();
+        }
         if form.scalar {
             let element_bytes = 1 << form.element_log2();
             self.a.test_ri(VALUE, (1 << element_bytes) - 1, false);
@@ -5177,39 +5698,48 @@ impl<'a> Gen<'a> {
                         slow,
                     );
                 }
-                if matches!(form.kind, EvexKind::TestBytes | EvexKind::TestNotBytes) {
-                    self.a.xmm_op(OPCODE_PXOR, HOST_XMM_ZERO, HOST_XMM_ZERO);
+                // Two lanes at a time on an AVX2 host, through ymm0 and ymm1, where a memory
+                // operand is a whole vector.
+                let wide = self.widens(insn, lanes) && (!memory || form.memory_bytes >= form.bytes);
+                if wide {
+                    self.begin_wide();
                 }
-                for lane in 0..lanes {
+                let step = if wide { 2 } else { 1 };
+                if matches!(form.kind, EvexKind::TestBytes | EvexKind::TestNotBytes) {
+                    self.vector_op(OPCODE_PXOR, HOST_XMM_ZERO, HOST_XMM_ZERO);
+                }
+                for lane in (0..lanes).step_by(step) {
                     // xmm0 = vvvv (ModRM.reg for legacy SSE), xmm1 = r/m, as the guest names them
-                    self.load_lane(HOST_XMM_DST, lane_offset(form.first(insn), lane));
+                    self.load_lanes(HOST_XMM_DST, form.first(insn), lane);
                     if memory {
-                        self.a.xmm_ld(HOST_XMM_SRC, lane_in_memory(lane));
+                        self.load_memory_lanes(HOST_XMM_SRC, lane_in_memory(lane));
                     } else {
-                        self.load_lane(HOST_XMM_SRC, lane_offset(insn.rm, lane));
+                        self.load_lanes(HOST_XMM_SRC, insn.rm, lane);
                     }
                     if let EvexKind::Alu { op, lane_log2 } = form.kind {
                         self.lane_alu(op, lane_log2);
-                        self.commit_vector_lane(insn, form.element_log2, insn.reg, lane);
+                        self.commit_lanes(insn, form.element_log2, insn.reg, lane);
                         continue;
                     }
                     match form.kind {
                         EvexKind::CompareEqualBytes => {
-                            self.a.xmm_op(OPCODE_PCMPEQB, HOST_XMM_DST, HOST_XMM_SRC);
+                            self.vector_op(OPCODE_PCMPEQB, HOST_XMM_DST, HOST_XMM_SRC);
                         }
                         EvexKind::CompareBytes { signed, predicate } => {
                             self.compare_bytes(signed, predicate);
                         }
                         _ => {
                             // (a & b) == 0 per byte
-                            self.a.xmm_op(OPCODE_PAND, HOST_XMM_DST, HOST_XMM_SRC);
-                            self.a.xmm_op(OPCODE_PCMPEQB, HOST_XMM_DST, HOST_XMM_ZERO);
+                            self.vector_op(OPCODE_PAND, HOST_XMM_DST, HOST_XMM_SRC);
+                            self.vector_op(OPCODE_PCMPEQB, HOST_XMM_DST, HOST_XMM_ZERO);
                         }
                     }
-                    self.a.pmovmskb(VALUE, HOST_XMM_DST);
+                    self.vector_move_mask(VALUE, HOST_XMM_DST);
                     if form.kind == EvexKind::TestBytes {
-                        // vptestmb wants the non-zero bytes
-                        self.a.alu_ri(XOR, VALUE, 0xffff, false);
+                        // vptestmb wants the non-zero bytes: 16 or, wide, 32 mask bits (the
+                        // sign-extended -1 is all of a 32-bit register)
+                        let bytes = if wide { -1 } else { 0xffff };
+                        self.a.alu_ri(XOR, VALUE, bytes, false);
                     }
                     if lane == 0 {
                         self.a.mov_rr(ACC, VALUE, false);
@@ -5218,6 +5748,9 @@ impl<'a> Gen<'a> {
                             .shift_ri(SHL, VALUE, (LANE_BYTE_MASK_BITS * lane) as u8, true);
                         self.a.alu_rr(OR, ACC, VALUE, true);
                     }
+                }
+                if wide {
+                    self.end_wide();
                 }
                 if matches!(form.kind, EvexKind::Alu { .. }) {
                     if !form.keeps_upper_lanes() {
@@ -5737,4 +6270,106 @@ mod tests {
         exit_fail: 0,
         chain: 1,
     };
+
+    /// SSE4.2, the oldest host that compiles every lane form, plus whatever `extra` turns on.
+    fn host_with(extra: impl FnOnce(&mut HostVectorFeatures)) -> Addrs {
+        let mut features = HostVectorFeatures {
+            ssse3: true,
+            sse41: true,
+            sse42: true,
+            ..HostVectorFeatures::SSE2_ONLY
+        };
+        extra(&mut features);
+        Addrs {
+            vector_features: features,
+            ..DUMMY_ADDRESSES
+        }
+    }
+
+    /// Generated code for the one instruction `bytes` on `addrs`'s host (compiled, not run).
+    fn compiled(addrs: &Addrs, bytes: &[u8]) -> Vec<u8> {
+        let insn = crate::cpu::decode::decode(bytes).unwrap();
+        let insns = [insn];
+        let mut generator = Gen::new(0, addrs, &insns);
+        generator.compile(&[0], insn.len as u64);
+        generator.a.finish();
+        generator.a.code
+    }
+
+    fn contains(code: &[u8], bytes: &[u8]) -> bool {
+        code.windows(bytes.len()).any(|window| window == bytes)
+    }
+
+    const VPADDD_YMM: [u8; 4] = [0xc5, 0xf5, 0xfe, 0xc2]; // vpaddd ymm0, ymm1, ymm2
+    const VPADDD_YMM_MASKED: [u8; 6] = [0x62, 0xf1, 0x75, 0x29, 0xfe, 0xc2]; // ... {k1}
+    const VADDPS_YMM: [u8; 4] = [0xc5, 0xf4, 0x58, 0xc2]; // vaddps ymm0, ymm1, ymm2
+    const VPUNPCKLBW_YMM: [u8; 4] = [0xc5, 0xf5, 0x60, 0xc2]; // vpunpcklbw ymm0, ymm1, ymm2
+    const VPADDD_XMM: [u8; 4] = [0xc5, 0xf1, 0xfe, 0xc2]; // vpaddd xmm0, xmm1, xmm2
+    /// vpaddd ymm0, ymm0, ymm1, the host's form of each of them.
+    const HOST_VPADDD_YMM: [u8; 4] = [0xc5, 0xfd, 0xfe, 0xc1];
+    const HOST_VADDPS_YMM: [u8; 4] = [0xc5, 0xfc, 0x58, 0xd1]; // vaddps ymm2, ymm0, ymm1
+    const HOST_VZEROUPPER: [u8; 3] = [0xc5, 0xf8, 0x77];
+    /// The VEX.256 escape of vinserti128 with ymm0 as the destination (c4 /r 3a map, 66, L=1).
+    const HOST_VINSERTI128_PREFIX: [u8; 2] = [0xe3, 0x7d];
+    const HOST_KMOVQ_K1_RSI: [u8; 5] = [0xc4, 0xe1, 0xfb, 0x92, 0xce];
+
+    /// The wide lowerings are picked from the features the host reports, so this host, which
+    /// may have no AVX at all (Rosetta), still checks which code each feature level gets: the
+    /// encodings themselves are checked against the assembler in `x64.rs`, and running them is
+    /// left to CI on hosts that have them (`HostVectorFeatures::capped_for_tests`).
+    #[test]
+    fn an_avx2_host_runs_ymm_instructions_two_lanes_at_a_time_and_cleans_the_upper_halves() {
+        let avx2 = host_with(|features| features.avx2 = true);
+        for (guest, host) in [
+            (&VPADDD_YMM[..], &HOST_VPADDD_YMM[..]),
+            (&VADDPS_YMM, &HOST_VADDPS_YMM),
+        ] {
+            let code = compiled(&avx2, guest);
+            assert!(contains(&code, host), "{guest:02x?}");
+            assert!(contains(&code, &HOST_VZEROUPPER), "{guest:02x?}");
+        }
+        let code = compiled(&avx2, &VPUNPCKLBW_YMM);
+        assert!(contains(&code, &HOST_VZEROUPPER));
+        // vpshufb ymm0, ymm0, [rip + ...] and ymm1 likewise, then vpor ymm0, ymm0, ymm1
+        assert!(contains(&code, &[0xc4, 0xe2, 0x7d, 0x00, 0x05]));
+        assert!(contains(&code, &[0xc4, 0xe2, 0x75, 0x00, 0x0d]));
+        assert!(contains(&code, &[0xc5, 0xfd, 0xeb, 0xc1]));
+        // A masked one needs AVX-512's opmask registers to commit, else it stays 128-bit.
+        assert!(!contains(
+            &compiled(&avx2, &VPADDD_YMM_MASKED),
+            &HOST_VZEROUPPER
+        ));
+        // An xmm instruction has one lane: nothing to pair.
+        assert!(!contains(&compiled(&avx2, &VPADDD_XMM), &HOST_VZEROUPPER));
+    }
+
+    #[test]
+    fn a_host_without_avx2_keeps_every_lane_on_sse() {
+        let sse = host_with(|_| {});
+        for guest in [
+            &VPADDD_YMM[..],
+            &VPADDD_YMM_MASKED,
+            &VADDPS_YMM,
+            &VPUNPCKLBW_YMM,
+        ] {
+            let code = compiled(&sse, guest);
+            assert!(!contains(&code, &HOST_VZEROUPPER), "{guest:02x?}");
+            assert!(!contains(&code, &HOST_VINSERTI128_PREFIX), "{guest:02x?}");
+            assert!(!contains(&code, &HOST_KMOVQ_K1_RSI), "{guest:02x?}");
+        }
+    }
+
+    #[test]
+    fn an_avx512_host_commits_a_write_mask_from_an_opmask_register() {
+        let avx512 = host_with(|features| {
+            features.avx2 = true;
+            features.avx512 = true;
+        });
+        let code = compiled(&avx512, &VPADDD_YMM_MASKED);
+        assert!(contains(&code, &HOST_VPADDD_YMM));
+        assert!(contains(&code, &HOST_KMOVQ_K1_RSI));
+        assert!(contains(&code, &HOST_VZEROUPPER));
+        // No pass through `OPMASK_EXPANSION`: no punpcklqdq to put its halves together.
+        assert!(!contains(&code, &[0x66, 0x0f, 0x6c]));
+    }
 }
