@@ -406,6 +406,11 @@ pub(crate) const BYTE_SWAP_ROTATE_COUNT: u32 = 8;
 /// rotates by it modulo the width: `rol ax, 16` changes no bit but still sets CF and OF.
 pub(crate) const NARROW_ROTATE_COUNT_MASK: u32 = 0x1f;
 
+/// bextr's control operand: start in bits 7:0, length in the `BEXTR_FIELD_MASK` bits above
+/// `BEXTR_LENGTH_SHIFT`.
+pub(crate) const BEXTR_LENGTH_SHIFT: u32 = 8;
+pub(crate) const BEXTR_FIELD_MASK: u64 = 0xff;
+
 /// `jrcxz rel8` (`jecxz` with a 67 prefix): branches when rcx (ecx) is zero, without reading or
 /// writing flags. The generators lower it as a jcc on the count register, so it is a
 /// conditional branch to the block decoder too: blocks run on past it.
