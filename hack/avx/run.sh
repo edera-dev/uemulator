@@ -54,8 +54,8 @@ fi
 cat "$initramfs" extra.cpio.gz >initramfs-avx
 
 (cd "$root" && cargo build --release -p uemulator-cli)
+# stdin is /dev/null so the run ends when the guest powers off.
 # shellcheck disable=SC2086 # $verify is a flag or nothing
-(sleep "$seconds") | timeout "$seconds" \
-    "$root/target/release/uemulator" advanced boot --firmware none --kernel "$kernel" --initramfs initramfs-avx \
-    --console serial -m 512 --cmdline "console=ttyS0 rdinit=/init2 quiet" $verify 2>&1 | tee console.log |
-    grep -a -E "AVXTEST|avx|verify|panic"
+timeout "$seconds" "$root/target/release/uemulator" advanced boot --firmware none --kernel "$kernel" \
+    --initramfs initramfs-avx --console serial -m 512 --cmdline "console=ttyS0 rdinit=/init2 quiet" \
+    $verify </dev/null 2>&1 | tee console.log | grep -a -E "AVXTEST|avx|verify|panic"
