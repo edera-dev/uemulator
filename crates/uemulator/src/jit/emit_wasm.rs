@@ -4658,21 +4658,23 @@ impl<'a> Gen<'a> {
     /// What `memory_rmw` does for `insn`, if it is one of the read-modify-writes it handles (at
     /// any prefix: the caller checks LOCK, the operand size and that the operand is memory).
     fn memory_rmw_op(insn: &Insn) -> Option<RmwOp> {
+        let size = rmw_operand_size(insn);
         let alu = |alu_op: u8| matches!(alu_op, ALU_ADD | ALU_OR | ALU_AND | ALU_SUB | ALU_XOR);
         match insn.op {
-            // add/or/and/sub/xor r/m, r
-            0x01 | 0x09 | 0x21 | 0x29 | 0x31 => {
-                Some(RmwOp::Alu((insn.op >> 3) as u8, Src::Reg(insn.reg, false)))
+            // add/or/and/sub/xor r/m8, r8 and r/m, r
+            0x00 | 0x08 | 0x20 | 0x28 | 0x30 | 0x01 | 0x09 | 0x21 | 0x29 | 0x31 => {
+                let (reg, high) = Self::named_register(insn, insn.reg, size);
+                Some(RmwOp::Alu((insn.op >> 3) as u8, Src::Reg(reg, high)))
             }
-            0x81 | 0x83 if alu(insn.reg & 7) => Some(RmwOp::Alu(
+            0x80 | 0x81 | 0x83 if alu(insn.reg & 7) => Some(RmwOp::Alu(
                 insn.reg & 7,
-                Src::Imm(Self::imm_for(insn.opsize, insn.imm)),
+                Src::Imm(Self::imm_for(size, insn.imm)),
             )),
-            0xff if insn.reg & 7 == 0 => Some(RmwOp::Inc),
-            0xff if insn.reg & 7 == 1 => Some(RmwOp::Dec),
-            0x1c1 => Some(RmwOp::Xadd),
-            0x87 => Some(RmwOp::Xchg),
-            0x1b1 => Some(RmwOp::Cmpxchg),
+            0xfe | 0xff if insn.reg & 7 == 0 => Some(RmwOp::Inc),
+            0xfe | 0xff if insn.reg & 7 == 1 => Some(RmwOp::Dec),
+            0x1c0 | 0x1c1 => Some(RmwOp::Xadd),
+            0x86 | 0x87 => Some(RmwOp::Xchg),
+            0x1b0 | 0x1b1 => Some(RmwOp::Cmpxchg),
             BIT_TEST_IMMEDIATE if insn.reg & 7 > GROUP8_FIRST_BIT_OP => Some(RmwOp::BitTest(
                 (insn.reg & 7) - GROUP8_FIRST_BIT_OP,
                 insn.imm as u32 & (8 * insn.opsize as u32 - 1),
@@ -4690,7 +4692,10 @@ impl<'a> Gen<'a> {
     /// locked access its own way. The fast path stores its flag record at once: the interpreter
     /// path writes its own, so none can stay pending across the merge.
     fn memory_rmw(&mut self, insn: &Insn, operation: RmwOp, next: u64, index: u32, rip: u64) {
-        let size = insn.opsize;
+        let size = rmw_operand_size(insn);
+        let (named, named_high) = Self::named_register(insn, insn.reg, size);
+        // A register write of the old value: zero-extended at 32 bits, merged below that.
+        let register_write_size = if size == 4 { 8 } else { size };
         if matches!(operation, RmwOp::BitTest(..)) {
             // Only CF changes, in `Cpu::eflags` (see `bit_test`).
             self.materialize_eflags();
@@ -4771,20 +4776,19 @@ impl<'a> Gen<'a> {
                 self.store_lazy(lazy, size, CARRY);
             }
             RmwOp::Xadd => {
-                self.read_reg(insn.reg, false, size);
+                self.read_reg(named, named_high, size);
                 self.c.local_tee(RHS).local_get(LHS).op(op::I64_ADD);
                 self.mask_to(size);
                 self.c.local_set(RES);
                 self.store_to_slot(size, RES);
-                // The old value is zero-extended, as a 32-bit register write is.
-                self.write_reg(insn.reg, false, 8, LHS);
+                self.write_reg(named, named_high, register_write_size, LHS);
                 self.store_lazy(LazyFlagsOp::Add, size, RHS);
             }
             RmwOp::Xchg => {
-                self.read_reg(insn.reg, false, size);
+                self.read_reg(named, named_high, size);
                 self.c.local_set(RHS);
                 self.store_to_slot(size, RHS);
-                self.write_reg(insn.reg, false, 8, LHS);
+                self.write_reg(named, named_high, register_write_size, LHS);
             }
             RmwOp::Cmpxchg => {
                 // The flags of `cmp accumulator, old`.
@@ -4797,11 +4801,11 @@ impl<'a> Gen<'a> {
                 // nothing is stored (writing the old value back, as hardware does, would only
                 // matter for a write fault, which the write-tag probe already ruled out).
                 self.c.local_get(RES).op(op::I64_EQZ).begin_if(BLOCK_VOID);
-                self.read_reg(insn.reg, false, size);
+                self.read_reg(named, named_high, size);
                 self.c.local_set(RHS);
                 self.store_to_slot(size, RHS);
                 self.c.op(op::ELSE);
-                self.write_reg(GUEST_RAX, false, 8, LHS);
+                self.write_reg(GUEST_RAX, false, register_write_size, LHS);
                 self.end();
             }
             RmwOp::BitTest(operation, bit) => {
@@ -6131,11 +6135,9 @@ impl<'a> Gen<'a> {
         match insn.op {
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg,
             // bts/btr/btc with an immediate), xchg with memory (always locked), and cmpxchg/xadd
-            // with memory without one, at 32 and 64 bits
+            // with memory without one, at every operand size
             _ if is_mem
                 && !insn.addr32
-                && !insn.p66
-                && matches!(osz, 4 | 8)
                 && Self::memory_rmw_op(&insn).is_some_and(|operation| {
                     insn.lock || matches!(operation, RmwOp::Xadd | RmwOp::Xchg | RmwOp::Cmpxchg)
                 }) =>

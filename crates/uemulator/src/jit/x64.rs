@@ -629,6 +629,19 @@ impl Asm {
         self.modrm_mem(reg, m);
     }
 
+    /// `op_rm` for an instruction whose byte form is its opcode's last byte minus one (`xchg`,
+    /// `cmpxchg`, `xadd`): 66 for a word, REX.W for a quadword, and a REX for a byte so that
+    /// registers 4 to 7 mean spl..dil, never ah..bh.
+    fn op_rm_sized(&mut self, size: u8, opcode: &[u8], reg: u8, m: Mem) {
+        if size == 1 {
+            let mut byte_opcode = opcode.to_vec();
+            *byte_opcode.last_mut().unwrap() -= 1;
+            self.op_rm(false, false, true, &byte_opcode, reg, m);
+        } else {
+            self.op_rm(size == 2, size == 8, false, opcode, reg, m);
+        }
+    }
+
     fn op_rr(
         &mut self,
         operand_size_prefix: bool,
@@ -1164,20 +1177,20 @@ impl Asm {
 
     /// `lock cmpxchg [m], r` at 32 bits or, with `w`, 64: if rAX equals the memory operand it
     /// becomes `r` and ZF is set, else rAX takes it (32-bit: zero-extended) and ZF is clear.
-    pub fn lock_cmpxchg_mr(&mut self, m: Mem, r: u8, w: bool) {
+    pub fn lock_cmpxchg_mr(&mut self, m: Mem, r: u8, size: u8) {
         self.code.push(LOCK_PREFIX);
-        self.op_rm(false, w, false, &[TWO_BYTE_OPCODE, OPCODE_CMPXCHG], r, m);
+        self.op_rm_sized(size, &[TWO_BYTE_OPCODE, OPCODE_CMPXCHG], r, m);
     }
 
     /// `lock xadd [m], r`: the memory operand becomes the sum and `r` its old value.
-    pub fn lock_xadd_mr(&mut self, m: Mem, r: u8, w: bool) {
+    pub fn lock_xadd_mr(&mut self, m: Mem, r: u8, size: u8) {
         self.code.push(LOCK_PREFIX);
-        self.op_rm(false, w, false, &[TWO_BYTE_OPCODE, OPCODE_XADD], r, m);
+        self.op_rm_sized(size, &[TWO_BYTE_OPCODE, OPCODE_XADD], r, m);
     }
 
     /// `xchg [m], r`, atomic without a LOCK prefix. No flags.
-    pub fn xchg_mr(&mut self, m: Mem, r: u8, w: bool) {
-        self.op_rm(false, w, false, &[OPCODE_XCHG], r, m);
+    pub fn xchg_mr(&mut self, m: Mem, r: u8, size: u8) {
+        self.op_rm_sized(size, &[OPCODE_XCHG], r, m);
     }
 
     /// `lock cmpxchg16b [m]`: rdx:rax against the 16 bytes at `m` (which must be 16-byte
@@ -7300,10 +7313,15 @@ fn sized_unary_and_conditional_forms_match_the_assembler() {
         ("bts r9, 5", |a| a.bit_op_ri(BIT_SET, R9, 5, true), &[0x49, 0x0f, 0xba, 0xe9, 0x05]),
         ("btr eax, 31", |a| a.bit_op_ri(BIT_RESET, RAX, 31, false), &[0x0f, 0xba, 0xf0, 0x1f]),
         ("btc rdx, 63", |a| a.bit_op_ri(BIT_COMPLEMENT, RDX, 63, true), &[0x48, 0x0f, 0xba, 0xfa, 0x3f]),
-        ("lock cmpxchg [rdi], r9", |a| a.lock_cmpxchg_mr(mem(RDI, 0), R9, true), &[0xf0, 0x4c, 0x0f, 0xb1, 0x0f]),
-        ("lock cmpxchg [rdi], ecx", |a| a.lock_cmpxchg_mr(mem(RDI, 0), RCX, false), &[0xf0, 0x0f, 0xb1, 0x0f]),
-        ("lock xadd [rdi], rcx", |a| a.lock_xadd_mr(mem(RDI, 0), RCX, true), &[0xf0, 0x48, 0x0f, 0xc1, 0x0f]),
-        ("xchg [rdi], ecx", |a| a.xchg_mr(mem(RDI, 0), RCX, false), &[0x87, 0x0f]),
+        ("lock cmpxchg [rdi], r9", |a| a.lock_cmpxchg_mr(mem(RDI, 0), R9, 8), &[0xf0, 0x4c, 0x0f, 0xb1, 0x0f]),
+        ("lock cmpxchg [rdi], ecx", |a| a.lock_cmpxchg_mr(mem(RDI, 0), RCX, 4), &[0xf0, 0x0f, 0xb1, 0x0f]),
+        ("lock cmpxchg byte ptr [rdi], r9b", |a| a.lock_cmpxchg_mr(mem(RDI, 0), R9, 1), &[0xf0, 0x44, 0x0f, 0xb0, 0x0f]),
+        ("lock cmpxchg word ptr [rdi], cx", |a| a.lock_cmpxchg_mr(mem(RDI, 0), RCX, 2), &[0xf0, 0x66, 0x0f, 0xb1, 0x0f]),
+        ("lock xadd [rdi], rcx", |a| a.lock_xadd_mr(mem(RDI, 0), RCX, 8), &[0xf0, 0x48, 0x0f, 0xc1, 0x0f]),
+        ("lock xadd byte ptr [rdi], sil", |a| a.lock_xadd_mr(mem(RDI, 0), RSI, 1), &[0xf0, 0x40, 0x0f, 0xc0, 0x37]),
+        ("xchg [rdi], ecx", |a| a.xchg_mr(mem(RDI, 0), RCX, 4), &[0x87, 0x0f]),
+        ("xchg byte ptr [rdi], cl", |a| a.xchg_mr(mem(RDI, 0), RCX, 1), &[0x40, 0x86, 0x0f]),
+        ("xchg word ptr [rdi], r9w", |a| a.xchg_mr(mem(RDI, 0), R9, 2), &[0x66, 0x44, 0x87, 0x0f]),
         ("lock cmpxchg16b [rdi]", |a| a.lock_cmpxchg16b(mem(RDI, 0)), &[0xf0, 0x48, 0x0f, 0xc7, 0x0f]),
         ("div ecx", |a| a.div_r(RCX, false), &[0xf7, 0xf1]),
         ("idiv r9d", |a| a.idiv_r(R9, false), &[0x41, 0xf7, 0xf9]),

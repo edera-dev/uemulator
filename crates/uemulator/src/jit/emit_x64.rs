@@ -2440,22 +2440,22 @@ impl<'a> Gen<'a> {
     /// What `memory_rmw` does for `insn`, if it is one of the read-modify-writes it handles (at
     /// any prefix: the caller checks LOCK and the operand size).
     fn memory_rmw_op(insn: &Insn) -> Option<RmwOp> {
+        let size = rmw_operand_size(insn);
         let alu = |alu_op: u8| matches!(alu_op, ALU_ADD | ALU_OR | ALU_AND | ALU_SUB | ALU_XOR);
         match insn.op {
-            // add/or/and/sub/xor r/m, r
-            0x01 | 0x09 | 0x21 | 0x29 | 0x31 => Some(RmwOp::Alu(
-                (insn.op >> 3) as u8,
-                Self::reg_src(insn, insn.opsize),
-            )),
-            0x81 | 0x83 if alu(insn.reg & 7) => Some(RmwOp::Alu(
+            // add/or/and/sub/xor r/m8, r8 and r/m, r
+            0x00 | 0x08 | 0x20 | 0x28 | 0x30 | 0x01 | 0x09 | 0x21 | 0x29 | 0x31 => {
+                Some(RmwOp::Alu((insn.op >> 3) as u8, Self::reg_src(insn, size)))
+            }
+            0x80 | 0x81 | 0x83 if alu(insn.reg & 7) => Some(RmwOp::Alu(
                 insn.reg & 7,
-                Src::Imm(Self::imm_for(insn.opsize, insn.imm)),
+                Src::Imm(Self::imm_for(size, insn.imm)),
             )),
-            0xff if insn.reg & 7 == 0 => Some(RmwOp::Inc),
-            0xff if insn.reg & 7 == 1 => Some(RmwOp::Dec),
-            0x1c1 => Some(RmwOp::Xadd),
-            0x87 => Some(RmwOp::Xchg),
-            0x1b1 => Some(RmwOp::Cmpxchg),
+            0xfe | 0xff if insn.reg & 7 == 0 => Some(RmwOp::Inc),
+            0xfe | 0xff if insn.reg & 7 == 1 => Some(RmwOp::Dec),
+            0x1c0 | 0x1c1 => Some(RmwOp::Xadd),
+            0x86 | 0x87 => Some(RmwOp::Xchg),
+            0x1b0 | 0x1b1 => Some(RmwOp::Cmpxchg),
             BIT_TEST_IMMEDIATE if insn.reg & 7 > GROUP8_FIRST_BIT_OP => Some(RmwOp::BitTest(
                 (insn.reg & 7) - GROUP8_FIRST_BIT_OP,
                 insn.imm as u8 & (8 * insn.opsize - 1),
@@ -2473,8 +2473,9 @@ impl<'a> Gen<'a> {
     /// and a TLB miss go to the interpreter, which does the locked access its own way. Returns
     /// true: it always stores.
     fn memory_rmw(&mut self, insn: &Insn, op: RmwOp, next: u64, insn_index: u32, rip: u64) -> bool {
-        let size = insn.opsize;
+        let size = rmw_operand_size(insn);
         let is64 = size == 8;
+        let (named, named_high) = Self::named_register(insn, insn.reg, size);
         let host = mem(SCRATCH_B, 0);
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         if matches!(op, RmwOp::BitTest(..)) {
@@ -2486,8 +2487,10 @@ impl<'a> Gen<'a> {
             self.condition_to_register(CONDITION_BELOW as u8, SAVED_CONDITION);
         }
         self.ea(insn, next);
-        self.a.test_ri(ADDR, size as i32 - 1, true);
-        self.a.jcc(NE, slow);
+        if size > 1 {
+            self.a.test_ri(ADDR, size as i32 - 1, true);
+            self.a.jcc(NE, slow);
+        }
         self.tlb_probe(size, TLB_TAG_WRITE, slow);
         self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
         self.a.lea(SCRATCH_B, mem_idx(ADDR, SCRATCH_B, 0, 0));
@@ -2495,21 +2498,21 @@ impl<'a> Gen<'a> {
             RmwOp::Alu(_, Src::Imm(immediate)) => self.a.mov_imm(OPERAND, immediate),
             RmwOp::Alu(_, Src::Reg(reg, high)) => self.read_reg(OPERAND, reg, high, size),
             RmwOp::Xadd | RmwOp::Xchg | RmwOp::Cmpxchg => {
-                self.read_reg(OPERAND, insn.reg, false, size)
+                self.read_reg(OPERAND, named, named_high, size)
             }
             _ => {}
         }
         match op {
             RmwOp::Xchg => {
-                self.a.xchg_mr(host, OPERAND, is64);
-                self.write_reg(insn.reg, false, size, OPERAND);
+                self.a.xchg_mr(host, OPERAND, size);
+                self.write_reg(named, named_high, size, OPERAND);
             }
             RmwOp::Xadd => {
                 // OPERAND becomes the old value; the sum is recomputed for the flag record,
                 // whose second operand is the register's value.
                 self.a.mov_rr(VALUE, OPERAND, true);
-                self.a.lock_xadd_mr(host, OPERAND, is64);
-                self.write_reg(insn.reg, false, size, OPERAND);
+                self.a.lock_xadd_mr(host, OPERAND, size);
+                self.write_reg(named, named_high, size, OPERAND);
                 self.a.mov_rr(ACC, OPERAND, true);
                 self.a.alu_rr_sized(ADD, ACC, VALUE, size);
                 self.a.mov_rr(OPERAND, VALUE, true);
@@ -2521,7 +2524,7 @@ impl<'a> Gen<'a> {
                 let accumulator = VALUE;
                 self.read_reg(ACC, GUEST_RAX, false, size);
                 self.a.mov_rr(accumulator, ACC, true);
-                self.a.lock_cmpxchg_mr(host, OPERAND, is64);
+                self.a.lock_cmpxchg_mr(host, OPERAND, size);
                 let equal = self.a.label();
                 self.a.jcc(E, equal);
                 self.write_reg(GUEST_RAX, false, size, ACC);
@@ -2545,7 +2548,7 @@ impl<'a> Gen<'a> {
                     RmwOp::BitTest(operation, bit) => self.a.bit_op_ri(operation, VALUE, bit, is64),
                     _ => unreachable!(),
                 }
-                self.a.lock_cmpxchg_mr(host, VALUE, is64);
+                self.a.lock_cmpxchg_mr(host, VALUE, size);
                 self.a.jcc(NE, retry);
                 match op {
                     RmwOp::Alu(alu_op, _) => {
@@ -2559,6 +2562,10 @@ impl<'a> Gen<'a> {
                     }
                     RmwOp::Inc | RmwOp::Dec => {
                         self.a.mov_rr(ACC, VALUE, true);
+                        if size < 4 {
+                            // The 32-bit increment carried past a byte or word.
+                            self.a.ext_rr(ACC, ACC, size, false);
+                        }
                         self.a.mov_rr(OPERAND, SAVED_CONDITION, true);
                         let lazy = if matches!(op, RmwOp::Inc) {
                             LazyFlagsOp::Inc
@@ -3461,12 +3468,10 @@ impl<'a> Gen<'a> {
         match insn.op {
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg,
             // bts/btr/btc imm8), xchg with memory (always locked), and cmpxchg/xadd with memory
-            // without one, at 32 and 64 bits
+            // without one, at every operand size
             _ if insn.has_modrm
                 && is_mem
                 && !insn.addr32
-                && !insn.p66
-                && matches!(osz, 4 | 8)
                 && Self::memory_rmw_op(&insn).is_some_and(|op| {
                     insn.lock || matches!(op, RmwOp::Xadd | RmwOp::Xchg | RmwOp::Cmpxchg)
                 }) =>
