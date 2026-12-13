@@ -57,14 +57,15 @@ use super::native::{
     RETURN_STACK_WRAP_MASK, ResolveTarget,
 };
 use super::vector::{
-    CompareRelation, ConvertForm, ConvertOp, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED,
-    ElementShift, ExtendForm, FloatForm, FloatMoveMaskForm, FloatOp, FusedOrder, InsertExtractForm,
+    AESDEC_OPCODE, AESENC_OPCODE, AESENCLAST_OPCODE, CompareRelation, ConvertForm, ConvertOp,
+    CryptoForm, CryptoOp, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED, ElementShift,
+    ExtendForm, FloatForm, FloatMoveMaskForm, FloatOp, FusedOrder, InsertExtractForm,
     MXCSR_HOST_EXACT, MXCSR_HOST_EXACT_BITS, MXCSR_PRECISION_FLAG, MXCSR_PRECISION_MASK,
     MaskCompareForm, MaskPredicate, SINGLE_INFINITY_DOUBLED, SINGLE_MIN_NORMAL_DOUBLED,
     ScalarFloatForm, ScalarFloatOp, Shuffle, ShuffleOperand, ShuffleSource, TernaryLogicForm,
-    VariableShiftForm, convert_form, evex_broadcast_form, extend_form, float_broadcast_form,
-    float_form, float_move_mask_form, insert_extract_form, legacy_form, mask_compare_form,
-    scalar_float_form, ternary_logic_form, variable_shift_form,
+    VariableShiftForm, convert_form, crypto_form, evex_broadcast_form, extend_form,
+    float_broadcast_form, float_form, float_move_mask_form, insert_extract_form, legacy_form,
+    mask_compare_form, scalar_float_form, ternary_logic_form, variable_shift_form,
 };
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{Insn, NO_REG, VEX_OP_FLAG};
@@ -512,6 +513,43 @@ pub(crate) fn host_has_rcpc() -> bool {
         false
     }
 }
+
+/// Whether this host has FEAT_AES and FEAT_PMULL (Rust's `aes` covers both), which
+/// `Gen::crypto` runs AES-NI and PCLMULQDQ on. Every Apple chip has them, and builds for one
+/// assume them; a hosted Linux build asks the OS; a freestanding build without the target
+/// feature leaves the instructions to the interpreter.
+pub(crate) fn host_has_aes() -> bool {
+    if cfg!(target_feature = "aes") {
+        return true;
+    }
+    #[cfg(all(target_arch = "aarch64", not(freestanding)))]
+    {
+        std::arch::is_aarch64_feature_detected!("aes")
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(freestanding))))]
+    {
+        false
+    }
+}
+
+/// aeskeygenassist's result bytes as indices into `aese(x, 0)`, which is ShiftRows(SubBytes(x)):
+/// SubWord of dword 1, RotWord(SubWord) of dword 1, the same of dword 3. ShiftRows moves the byte
+/// at row `r`, column `c` (byte `r + 4c`) to column `c - r`, so the index of source byte `s` is
+/// its row plus 4 times that column.
+const KEY_ASSIST_INDICES: u128 = {
+    const SOURCE_BYTES: [u32; 16] = [4, 5, 6, 7, 5, 6, 7, 4, 12, 13, 14, 15, 13, 14, 15, 12];
+    const ROWS: u32 = 4;
+    let mut indices = 0u128;
+    let mut byte = 0;
+    while byte < SOURCE_BYTES.len() {
+        let source = SOURCE_BYTES[byte];
+        let (row, column) = (source % ROWS, source / ROWS);
+        let shifted = row + ROWS * ((column + ROWS - row) % ROWS);
+        indices |= (shifted as u128) << (8 * byte);
+        byte += 1;
+    }
+    indices
+};
 
 /// FEAT_LSE2 with misaligned load-acquires and store-releases allowed inside a 16-byte granule,
 /// which needs SCTLR_EL1.nAA as well: macOS sets it (checked on M-series: a misaligned `ldapr`,
@@ -4415,6 +4453,11 @@ impl<'a> Gen<'a> {
                 let form = mask_compare_form(&insn).unwrap();
                 self.mask_compare(&insn, form, next_rip, insn_index, rip);
             }
+            // AES-NI and PCLMULQDQ (`crypto`)
+            _ if plain && crypto_form(&insn).is_some() && host_has_aes() => {
+                let form = crypto_form(&insn).unwrap();
+                self.crypto(&insn, form, next_rip, insn_index, rip);
+            }
             // vpternlogd/q (`ternary_logic`)
             _ if plain && ternary_logic_form(&insn).is_some() => {
                 let form = ternary_logic_form(&insn).unwrap();
@@ -5480,6 +5523,104 @@ impl<'a> Gen<'a> {
             }
         }
         self.commit_results(insn, memory, form.element_log2, lanes, false);
+        self.asm.bind(resume);
+        self.live = None;
+    }
+
+    /// AES-NI and PCLMULQDQ (`CryptoForm`) on the host's FEAT_AES and FEAT_PMULL
+    /// (`host_has_aes`), every 128-bit lane computed into v4.. before any is written. aarch64
+    /// cuts the AES round elsewhere than x86: `aese` adds the key first and then does SubBytes
+    /// and ShiftRows, MixColumns being a separate `aesmc`, where aesenc does ShiftRows, SubBytes
+    /// and MixColumns and adds the key last. So every round runs `aese`/`aesd` on a zero key and
+    /// XORs the guest's key afterwards; feeding it the key directly is right only for a zero key.
+    /// aeskeygenassist is `aese` on a zero key, a `tbl` that undoes ShiftRows and picks the
+    /// words (`KEY_ASSIST_INDICES`), and the round constant XORed into dwords 1 and 3.
+    /// pclmulqdq is `pmull` of the low quadwords or `pmull2` of the high ones, with `ext`
+    /// bringing one operand's high quadword down when the selector mixes them.
+    fn crypto(&mut self, insn: &Insn, form: CryptoForm, next_rip: u64, insn_index: u32, rip: u64) {
+        const RESULT_FIRST: u32 = 4;
+        // Free without a write mask (which only the masked commit uses v3 for).
+        const ZERO_KEY: u32 = 3;
+        const ROUND_CONSTANT: u32 = VECTOR_DST;
+        const KEY_ASSIST_TABLE: u32 = VECTOR_TEMPORARY;
+        const FIRST_HIGH_QUADWORD: u8 = 1 << 0;
+        const SECOND_HIGH_QUADWORD: u8 = 1 << 4;
+        const QUADWORD_BYTES: u32 = 8;
+        const QUADWORD_LOG2: u32 = 3;
+        // aeskeygenassist XORs its constant into the low byte of dwords 1 and 3: bit 32 of each
+        // quadword.
+        const ROUND_CONSTANT_SHIFT: u32 = 32;
+        let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
+        let legacy = form.gate == VectorGate::Sse;
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        if memory {
+            self.evex_memory(insn, form.lanes * XMM_SIZE, legacy, false, next_rip, slow);
+        }
+        let first = if legacy { insn.reg } else { insn.vex_v };
+        match form.op {
+            CryptoOp::Round(_) => self.asm.vec_zero(ZERO_KEY),
+            CryptoOp::KeyGenerationAssist(constant) => {
+                self.asm.vec_zero(ZERO_KEY);
+                self.asm.mov_imm(VALUE, KEY_ASSIST_INDICES as u64);
+                self.asm.fmov_d_x(KEY_ASSIST_TABLE, VALUE);
+                self.asm
+                    .mov_imm(VALUE, (KEY_ASSIST_INDICES >> u64::BITS) as u64);
+                self.asm.ins_d1(KEY_ASSIST_TABLE, VALUE);
+                self.asm
+                    .mov_imm(VALUE, u64::from(constant) << ROUND_CONSTANT_SHIFT);
+                self.asm
+                    .vec_dup_general(ROUND_CONSTANT, VALUE, QUADWORD_LOG2);
+            }
+            CryptoOp::InverseMixColumns | CryptoOp::CarrylessMultiply(_) => {}
+        }
+        for lane in 0..form.lanes {
+            let result = RESULT_FIRST + lane;
+            let second = self.second_operand_lane(insn, false, lane);
+            match form.op {
+                CryptoOp::Round(opcode) => {
+                    let state = self.lane_source(vector_lane_offset(first, lane) as u32);
+                    self.asm.vec_op(VEC_ORR, 0, result, state, state);
+                    if matches!(opcode, AESENC_OPCODE | AESENCLAST_OPCODE) {
+                        self.asm.aese(result, ZERO_KEY);
+                    } else {
+                        self.asm.aesd(result, ZERO_KEY);
+                    }
+                    match opcode {
+                        AESENC_OPCODE => self.asm.aesmc(result, result),
+                        AESDEC_OPCODE => self.asm.aesimc(result, result),
+                        _ => {}
+                    }
+                    self.asm.vec_op(VEC_EOR, 0, result, result, second);
+                }
+                CryptoOp::InverseMixColumns => self.asm.aesimc(result, second),
+                CryptoOp::KeyGenerationAssist(_) => {
+                    self.asm.vec_op(VEC_ORR, 0, result, second, second);
+                    self.asm.aese(result, ZERO_KEY);
+                    self.asm.tbl(result, result, KEY_ASSIST_TABLE);
+                    self.asm.vec_op(VEC_EOR, 0, result, result, ROUND_CONSTANT);
+                }
+                CryptoOp::CarrylessMultiply(selector) => {
+                    let state = self.lane_source(vector_lane_offset(first, lane) as u32);
+                    let first_high = selector & FIRST_HIGH_QUADWORD != 0;
+                    let second_high = selector & SECOND_HIGH_QUADWORD != 0;
+                    if first_high == second_high {
+                        self.asm.pmull_quadword(first_high, result, state, second);
+                    } else if first_high {
+                        self.asm
+                            .ext_16b(VECTOR_TEMPORARY, state, state, QUADWORD_BYTES);
+                        self.asm
+                            .pmull_quadword(false, result, VECTOR_TEMPORARY, second);
+                    } else {
+                        self.asm
+                            .ext_16b(VECTOR_TEMPORARY, second, second, QUADWORD_BYTES);
+                        self.asm
+                            .pmull_quadword(false, result, state, VECTOR_TEMPORARY);
+                    }
+                }
+            }
+        }
+        // No write mask (`crypto_form`), so the element size does not matter.
+        self.commit_results(insn, memory, 0, form.lanes, legacy);
         self.asm.bind(resume);
         self.live = None;
     }

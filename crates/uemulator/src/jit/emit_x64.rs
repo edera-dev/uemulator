@@ -27,18 +27,19 @@ use core::mem::{offset_of, size_of};
 use super::helpers::*;
 use super::native::{LinkSite, ResolveTarget};
 use super::vector::{
-    CompareRelation, ConvertForm, ConvertOp, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED,
-    ElementShift, ExtendForm, FloatForm, FloatMoveMaskForm, FloatOp, FusedOrder, InsertExtractForm,
-    MXCSR_HOST_EXACT, MXCSR_HOST_EXACT_BITS, MXCSR_PRECISION_FLAG, MXCSR_PRECISION_MASK,
-    MaskCompareForm, MaskPredicate, SHUFFLE_SECOND, SHUFFLE_ZERO, SINGLE_INFINITY_DOUBLED,
-    SINGLE_MIN_NORMAL_DOUBLED, ScalarFloatForm, ScalarFloatOp, Shuffle, ShuffleOperand,
-    ShuffleSource, TernaryLogicForm, VariableShiftForm, convert_form, evex_broadcast_form,
-    extend_form, float_broadcast_form, float_form, float_move_mask_form, insert_extract_form,
-    legacy_form, mask_compare_form, scalar_float_form, ternary_logic_form, variable_shift_form,
+    CompareRelation, ConvertForm, ConvertOp, CryptoForm, CryptoOp, DOUBLE_INFINITY_DOUBLED,
+    DOUBLE_MIN_NORMAL_DOUBLED, ElementShift, ExtendForm, FloatForm, FloatMoveMaskForm, FloatOp,
+    FusedOrder, InsertExtractForm, MXCSR_HOST_EXACT, MXCSR_HOST_EXACT_BITS, MXCSR_PRECISION_FLAG,
+    MXCSR_PRECISION_MASK, MaskCompareForm, MaskPredicate, SHUFFLE_SECOND, SHUFFLE_ZERO,
+    SINGLE_INFINITY_DOUBLED, SINGLE_MIN_NORMAL_DOUBLED, ScalarFloatForm, ScalarFloatOp, Shuffle,
+    ShuffleOperand, ShuffleSource, TernaryLogicForm, VariableShiftForm, convert_form, crypto_form,
+    evex_broadcast_form, extend_form, float_broadcast_form, float_form, float_move_mask_form,
+    insert_extract_form, legacy_form, mask_compare_form, scalar_float_form, ternary_logic_form,
+    variable_shift_form,
 };
 use super::x64::*;
 use crate::cpu::cet::Cet;
-use crate::cpu::decode::{EVEX_OP_FLAG, Insn, NO_REG, VEX_OP_FLAG};
+use crate::cpu::decode::{Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::flags::{
     AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, RF, SZP_CF_OF_SRC_CF_BIT, SZP_CF_OF_SRC_OF_BIT, VM, ZF,
 };
@@ -328,88 +329,6 @@ fn float_bounds(double: bool) -> (u64, u64, u64) {
             width,
         )
     }
-}
-
-/// An AES-NI or PCLMULQDQ instruction (`crypto_form`), each 128-bit lane of the result computed
-/// from the same lane of the operands.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum CryptoOp {
-    /// aesenc, aesenclast, aesdec or aesdeclast (`OPCODE38_AES*`): the state is the first
-    /// operand, the round key the second.
-    Round(u8),
-    /// aesimc of the second operand.
-    InverseMixColumns,
-    /// aeskeygenassist of the second operand, with the round constant.
-    KeyGenerationAssist(u8),
-    /// pclmulqdq, with the quadword selector (bit 0 for the first operand, bit 4 the second).
-    CarrylessMultiply(u8),
-}
-
-impl CryptoOp {
-    /// aesimc and aeskeygenassist do not read the first operand (and have no vvvv).
-    fn unary(self) -> bool {
-        matches!(
-            self,
-            CryptoOp::InverseMixColumns | CryptoOp::KeyGenerationAssist(_)
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct CryptoForm {
-    op: CryptoOp,
-    /// 128-bit lanes: 1, or 2 and 4 for the VAES and VPCLMULQDQ forms.
-    lanes: u32,
-    /// `Sse` for the legacy forms, whose first operand is ModRM.reg, which keep the upper lanes
-    /// and whose memory operand must be aligned.
-    gate: VectorGate,
-}
-
-/// The AES-NI and PCLMULQDQ forms `Gen::crypto` lowers: legacy, VEX.128 and VEX.256, and the
-/// EVEX forms without a mask or broadcast (which these never take). Anything else of the
-/// opcodes, a #UD included (VEX.L or a vvvv on aesimc, a mask on VAES), is left to the
-/// interpreter.
-fn crypto_form(insn: &Insn) -> Option<CryptoForm> {
-    const MAP_SHIFT: u32 = 8;
-    const MAP_0F38: u16 = 2;
-    const MAP_0F3A: u16 = 3;
-    // The EVEX vector length past 512 bits is reserved.
-    const EVEX_LONGEST: u8 = 2;
-    if !insn.p66 || insn.rep != 0 {
-        return None;
-    }
-    let map = (insn.op & !(VEX_OP_FLAG | EVEX_OP_FLAG)) >> MAP_SHIFT;
-    let imm = insn.imm as u8;
-    let op = match (map, insn.op as u8) {
-        (
-            MAP_0F38,
-            opcode
-            @ (OPCODE38_AESENC | OPCODE38_AESENCLAST | OPCODE38_AESDEC | OPCODE38_AESDECLAST),
-        ) => CryptoOp::Round(opcode),
-        (MAP_0F38, OPCODE38_AESIMC) => CryptoOp::InverseMixColumns,
-        (MAP_0F3A, OPCODE3A_AESKEYGENASSIST) => CryptoOp::KeyGenerationAssist(imm),
-        (MAP_0F3A, OPCODE3A_PCLMULQDQ) => CryptoOp::CarrylessMultiply(imm),
-        _ => return None,
-    };
-    let (lanes, gate) = if insn.evex {
-        if op.unary()
-            || insn.evex_mask != 0
-            || insn.evex_zeroing
-            || insn.evex_b
-            || insn.evex_ll > EVEX_LONGEST
-        {
-            return None;
-        }
-        (1 << insn.evex_ll, VectorGate::Avx512)
-    } else if insn.vex {
-        if op.unary() && (insn.vex_l || insn.vex_v != 0) {
-            return None;
-        }
-        (if insn.vex_l { 2 } else { 1 }, VectorGate::Avx)
-    } else {
-        (1, VectorGate::Sse)
-    };
-    Some(CryptoForm { op, lanes, gate })
 }
 
 /// Bytes of the two source lanes a `Shuffle` table indexes.
@@ -7444,88 +7363,5 @@ mod tests {
         let lanes = compiled(&with, &vaesenc_ymm);
         assert!(!contains(&lanes, &host_vaesenc_ymm));
         assert!(contains(&lanes, &[0x66, 0x0f, 0x38, 0xdc]));
-    }
-
-    /// AES-NI and PCLMULQDQ (`Gen::crypto`) against the interpreter: every encoding, register
-    /// and memory operands (unaligned for the VEX and EVEX forms), every class of
-    /// the pclmulqdq and aeskeygenassist immediates, and short runs that read the result back
-    /// through the vector cache. Runs on each host's own AES-NI, Rosetta's included.
-    mod crypto {
-        use crate::jit::diff_evex::run_table;
-
-        #[test]
-        fn aes_and_carryless_multiply_forms_match_the_interpreter() {
-            run_table(FORMS);
-        }
-
-        #[test]
-        fn aes_results_are_read_back_through_the_vector_cache() {
-            run_table(SEQUENCES);
-        }
-
-        #[rustfmt::skip]
-        const FORMS: &[(&str, &[u8])] = &[
-        ("aesenc xmm0, xmm1", &[0x66, 0x0f, 0x38, 0xdc, 0xc1, 0xf4]),
-        ("aesenclast xmm9, xmm2", &[0x66, 0x44, 0x0f, 0x38, 0xdd, 0xca, 0xf4]),
-        ("aesdec xmm3, xmm12", &[0x66, 0x41, 0x0f, 0x38, 0xde, 0xdc, 0xf4]),
-        ("aesdeclast xmm15, xmm15", &[0x66, 0x45, 0x0f, 0x38, 0xdf, 0xff, 0xf4]),
-        ("aesimc xmm4, xmm5", &[0x66, 0x0f, 0x38, 0xdb, 0xe5, 0xf4]),
-        ("aesimc xmm11, xmm11", &[0x66, 0x45, 0x0f, 0x38, 0xdb, 0xdb, 0xf4]),
-        ("aeskeygenassist xmm6, xmm7, 0x00", &[0x66, 0x0f, 0x3a, 0xdf, 0xf7, 0x00, 0xf4]),
-        ("aeskeygenassist xmm6, xmm7, 0x01", &[0x66, 0x0f, 0x3a, 0xdf, 0xf7, 0x01, 0xf4]),
-        ("aeskeygenassist xmm13, xmm7, 0x36", &[0x66, 0x44, 0x0f, 0x3a, 0xdf, 0xef, 0x36, 0xf4]),
-        ("aeskeygenassist xmm6, xmm14, 0xff", &[0x66, 0x41, 0x0f, 0x3a, 0xdf, 0xf6, 0xff, 0xf4]),
-        ("pclmulqdq xmm8, xmm1, 0x00", &[0x66, 0x44, 0x0f, 0x3a, 0x44, 0xc1, 0x00, 0xf4]),
-        ("pclmulqdq xmm8, xmm1, 0x01", &[0x66, 0x44, 0x0f, 0x3a, 0x44, 0xc1, 0x01, 0xf4]),
-        ("pclmulqdq xmm8, xmm1, 0x10", &[0x66, 0x44, 0x0f, 0x3a, 0x44, 0xc1, 0x10, 0xf4]),
-        ("pclmulqdq xmm8, xmm1, 0x11", &[0x66, 0x44, 0x0f, 0x3a, 0x44, 0xc1, 0x11, 0xf4]),
-        ("pclmulqdq xmm2, xmm10, 0xee", &[0x66, 0x41, 0x0f, 0x3a, 0x44, 0xd2, 0xee, 0xf4]),
-        ("pclmulqdq xmm2, xmm2, 0xff", &[0x66, 0x0f, 0x3a, 0x44, 0xd2, 0xff, 0xf4]),
-        ("aesenc xmm0, xmmword ptr [rbx + 0x40]", &[0x66, 0x0f, 0x38, 0xdc, 0x43, 0x40, 0xf4]),
-        ("aesdeclast xmm10, xmmword ptr [rbx]", &[0x66, 0x44, 0x0f, 0x38, 0xdf, 0x13, 0xf4]),
-        ("aesimc xmm1, xmmword ptr [rbx]", &[0x66, 0x0f, 0x38, 0xdb, 0x0b, 0xf4]),
-        ("aeskeygenassist xmm2, xmmword ptr [rbx + 0x10], 0x1b", &[0x66, 0x0f, 0x3a, 0xdf, 0x53, 0x10, 0x1b, 0xf4]),
-        ("pclmulqdq xmm3, xmmword ptr [rbx + 0x20], 0x10", &[0x66, 0x0f, 0x3a, 0x44, 0x5b, 0x20, 0x10, 0xf4]),
-        ("pclmulqdq xmm12, xmmword ptr [rbx + 0x30], 0x01", &[0x66, 0x44, 0x0f, 0x3a, 0x44, 0x63, 0x30, 0x01, 0xf4]),
-        ("vaesenc xmm0, xmm1, xmm2", &[0xc4, 0xe2, 0x71, 0xdc, 0xc2, 0xf4]),
-        ("vaesenclast xmm10, xmm11, xmm12", &[0xc4, 0x42, 0x21, 0xdd, 0xd4, 0xf4]),
-        ("vaesdec xmm0, xmm0, xmmword ptr [rbx + 0x40]", &[0xc4, 0xe2, 0x79, 0xde, 0x43, 0x40, 0xf4]),
-        ("vaesdeclast xmm1, xmm2, xmmword ptr [rbx + 8]", &[0xc4, 0xe2, 0x69, 0xdf, 0x4b, 0x08, 0xf4]),
-        ("vaesimc xmm3, xmm4", &[0xc4, 0xe2, 0x79, 0xdb, 0xdc, 0xf4]),
-        ("vaesimc xmm3, xmmword ptr [rbx]", &[0xc4, 0xe2, 0x79, 0xdb, 0x1b, 0xf4]),
-        ("vaeskeygenassist xmm5, xmm6, 0x80", &[0xc4, 0xe3, 0x79, 0xdf, 0xee, 0x80, 0xf4]),
-        ("vaeskeygenassist xmm5, xmmword ptr [rbx + 0x50], 0x02", &[0xc4, 0xe3, 0x79, 0xdf, 0x6b, 0x50, 0x02, 0xf4]),
-        ("vpclmulqdq xmm7, xmm8, xmm9, 0x01", &[0xc4, 0xc3, 0x39, 0x44, 0xf9, 0x01, 0xf4]),
-        ("vpclmulqdq xmm7, xmm8, xmm9, 0x10", &[0xc4, 0xc3, 0x39, 0x44, 0xf9, 0x10, 0xf4]),
-        ("vpclmulqdq xmm7, xmm8, xmmword ptr [rbx + 0x30], 0x11", &[0xc4, 0xe3, 0x39, 0x44, 0x7b, 0x30, 0x11, 0xf4]),
-        ("vaesenc ymm0, ymm1, ymm2", &[0xc4, 0xe2, 0x75, 0xdc, 0xc2, 0xf4]),
-        ("vaesdec ymm9, ymm9, ymm9", &[0xc4, 0x42, 0x35, 0xde, 0xc9, 0xf4]),
-        ("vaesdeclast ymm3, ymm3, ymmword ptr [rbx + 0x20]", &[0xc4, 0xe2, 0x65, 0xdf, 0x5b, 0x20, 0xf4]),
-        ("vaesenclast ymm3, ymm4, ymmword ptr [rbx + 0x8]", &[0xc4, 0xe2, 0x5d, 0xdd, 0x5b, 0x08, 0xf4]),
-        ("vpclmulqdq ymm4, ymm5, ymm6, 0x11", &[0xc4, 0xe3, 0x55, 0x44, 0xe6, 0x11, 0xf4]),
-        ("vpclmulqdq ymm4, ymm5, ymm6, 0x00", &[0xc4, 0xe3, 0x55, 0x44, 0xe6, 0x00, 0xf4]),
-        ("vpclmulqdq ymm4, ymm5, ymmword ptr [rbx], 0x10", &[0xc4, 0xe3, 0x55, 0x44, 0x23, 0x10, 0xf4]),
-        ("vaesenc zmm0, zmm1, zmm2", &[0x62, 0xf2, 0x75, 0x48, 0xdc, 0xc2, 0xf4]),
-        ("vaesenc xmm16, xmm17, xmm18", &[0x62, 0xa2, 0x75, 0x00, 0xdc, 0xc2, 0xf4]),
-        ("vaesdec ymm20, ymm21, ymm5", &[0x62, 0xe2, 0x55, 0x20, 0xde, 0xe5, 0xf4]),
-        ("vaesenclast ymm20, ymm21, ymmword ptr [rbx + 0x40]", &[0x62, 0xe2, 0x55, 0x20, 0xdd, 0x63, 0x02, 0xf4]),
-        ("vaesdeclast zmm1, zmm1, zmmword ptr [rbx + 0x40]", &[0x62, 0xf2, 0x75, 0x48, 0xdf, 0x4b, 0x01, 0xf4]),
-        ("vpclmulqdq zmm3, zmm24, zmm25, 0x10", &[0x62, 0x93, 0x3d, 0x40, 0x44, 0xd9, 0x10, 0xf4]),
-        ("vpclmulqdq zmm3, zmm4, zmmword ptr [rbx + 0x40], 0x01", &[0x62, 0xf3, 0x5d, 0x48, 0x44, 0x5b, 0x01, 0x01, 0xf4]),
-        ("vpclmulqdq xmm30, xmm4, xmm31, 0x11", &[0x62, 0x03, 0x5d, 0x08, 0x44, 0xf7, 0x11, 0xf4]),
-        ];
-
-        #[rustfmt::skip]
-        const SEQUENCES: &[(&str, &[u8])] = &[
-        ("pxor xmm0, xmm3; aesenc xmm0, xmm1; paddd xmm2, xmm0", &[0x66, 0x0f, 0xef, 0xc3, 0x66, 0x0f, 0x38, 0xdc, 0xc1, 0x66, 0x0f, 0xfe, 0xd0, 0xf4]),
-        ("paddd xmm1, xmm1; aesenc xmm0, xmm1; aesenclast xmm0, xmm1; movdqa xmmword ptr [rbx + 0x100], xmm0", &[0x66, 0x0f, 0xfe, 0xc9, 0x66, 0x0f, 0x38, 0xdc, 0xc1, 0x66, 0x0f, 0x38, 0xdd, 0xc1, 0x66, 0x0f, 0x7f, 0x83, 0x00, 0x01, 0x00, 0x00, 0xf4]),
-        ("paddd xmm4, xmm4; aesimc xmm4, xmm4; paddd xmm5, xmm4", &[0x66, 0x0f, 0xfe, 0xe4, 0x66, 0x0f, 0x38, 0xdb, 0xe4, 0x66, 0x0f, 0xfe, 0xec, 0xf4]),
-        ("pclmulqdq xmm0, xmm1, 0x11; pxor xmm0, xmm1; aesimc xmm2, xmm0; paddq xmm2, xmm0", &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x11, 0x66, 0x0f, 0xef, 0xc1, 0x66, 0x0f, 0x38, 0xdb, 0xd0, 0x66, 0x0f, 0xd4, 0xd0, 0xf4]),
-        ("aeskeygenassist xmm2, xmm1, 1; pshufd xmm2, xmm2, 0xff; pxor xmm1, xmm2; aesenc xmm3, xmm1", &[0x66, 0x0f, 0x3a, 0xdf, 0xd1, 0x01, 0x66, 0x0f, 0x70, 0xd2, 0xff, 0x66, 0x0f, 0xef, 0xca, 0x66, 0x0f, 0x38, 0xdc, 0xd9, 0xf4]),
-        ("pxor xmm0, xmm1; aesenc xmm0, xmm2; aesenc xmm0, xmm3; aesenc xmm0, xmm4; aesenc xmm0, xmm5; aesenclast xmm0, xmm6; pxor xmm7, xmm0", &[0x66, 0x0f, 0xef, 0xc1, 0x66, 0x0f, 0x38, 0xdc, 0xc2, 0x66, 0x0f, 0x38, 0xdc, 0xc3, 0x66, 0x0f, 0x38, 0xdc, 0xc4, 0x66, 0x0f, 0x38, 0xdc, 0xc5, 0x66, 0x0f, 0x38, 0xdd, 0xc6, 0x66, 0x0f, 0xef, 0xf8, 0xf4]),
-        ("vpaddd ymm0, ymm0, ymm1; vaesenc ymm0, ymm0, ymm2; vpaddd ymm3, ymm0, ymm0", &[0xc5, 0xfd, 0xfe, 0xc1, 0xc4, 0xe2, 0x7d, 0xdc, 0xc2, 0xc5, 0xfd, 0xfe, 0xd8, 0xf4]),
-        ("vpxor xmm6, xmm6, xmm7; vpclmulqdq xmm6, xmm6, xmm7, 0x01; vpaddq xmm8, xmm6, xmm7", &[0xc5, 0xc9, 0xef, 0xf7, 0xc4, 0xe3, 0x49, 0x44, 0xf7, 0x01, 0xc5, 0x49, 0xd4, 0xc7, 0xf4]),
-        ("vpxor ymm1, ymm1, ymm2; vpclmulqdq ymm1, ymm1, ymm2, 0x10; vpaddq ymm8, ymm1, ymm1", &[0xc5, 0xf5, 0xef, 0xca, 0xc4, 0xe3, 0x75, 0x44, 0xca, 0x10, 0xc5, 0x75, 0xd4, 0xc1, 0xf4]),
-        ];
     }
 }
