@@ -3747,6 +3747,8 @@ impl<'a> Gen<'a> {
         let (result, flags, scratch) = (SCRATCH_A, 1, SCRATCH_C);
         match count {
             // A left rotation is a right rotation by the complement.
+            // A 16-bit rotation by 8 either way swaps the two bytes (`htons`).
+            Some(BYTE_SWAP_ROTATE_COUNT) if size == 2 => self.asm.rev16(result, 0),
             Some(count) => {
                 let amount = if left { rotation_bits - count } else { count };
                 self.asm.ror_imm(result, 0, amount, is64);

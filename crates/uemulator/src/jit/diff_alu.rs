@@ -1708,3 +1708,60 @@ fn hpet_counter_read_after_other_instructions_sees_the_same_tick() {
         crate::testkit::assert_jit_matches_interpreter(&through_the_slow_path, |_| {});
     }
 }
+
+/// rol/ror r/m16, 8 (a byte swap, inline on every backend) over values whose CF and OF results
+/// differ, with ZF/SF/PF from a cmp before it that the rotation must keep, and with the flags
+/// overwritten right after (the record may then be skipped). rol dx, 24 masks to 24, which
+/// stays in the interpreter.
+#[test]
+fn rotate_word_by_eight_matches_over_values() {
+    #[rustfmt::skip]
+    let forms: &[(&str, &[u8])] = &[
+        // cmp rsi, rdi; rol ax, 8; setc bl; seto bh; setz cl; sets ch; setp dl; hlt
+        ("rol ax, 8", &[0x48, 0x39, 0xfe, 0x66, 0xc1, 0xc0, 0x08,
+            0x0f, 0x92, 0xc3, 0x0f, 0x90, 0xc7, 0x0f, 0x94, 0xc1, 0x0f, 0x98, 0xc5, 0x0f, 0x9a, 0xc2, 0xf4]),
+        // cmp rsi, rdi; ror ax, 8; setc bl; seto bh; setz cl; sets ch; setp dl; hlt
+        ("ror ax, 8", &[0x48, 0x39, 0xfe, 0x66, 0xc1, 0xc8, 0x08,
+            0x0f, 0x92, 0xc3, 0x0f, 0x90, 0xc7, 0x0f, 0x94, 0xc1, 0x0f, 0x98, 0xc5, 0x0f, 0x9a, 0xc2, 0xf4]),
+        // rol r9w, 8; ror word [rbx], 8; rol word [rbx + 2], 8; pushf; pop rdx; hlt
+        ("r9w and memory", &[0x66, 0x41, 0xc1, 0xc1, 0x08, 0x66, 0xc1, 0x0b, 0x08,
+            0x66, 0xc1, 0x43, 0x02, 0x08, 0x9c, 0x5a, 0xf4]),
+        // rol ax, 8; add eax, 1; ror cx, 8; jnz +0; hlt
+        ("flags overwritten", &[0x66, 0xc1, 0xc0, 0x08, 0x83, 0xc0, 0x01, 0x66, 0xc1, 0xc9, 0x08,
+            0x75, 0x00, 0xf4]),
+        // rol dx, 24: a rotation by 8 modulo 16, but not by `rev16`
+        ("rol dx, 24", &[0x66, 0xc1, 0xc2, 0x18, 0xf4]),
+    ];
+    let values = [
+        0u64,
+        0x0001,
+        0x0080,
+        0x0100,
+        0x8000,
+        0x00ff,
+        0xff00,
+        0x1234,
+        0x80_8001,
+        0xdead_beef_cafe_8001,
+    ];
+    for (name, code) in forms {
+        for &value in &values {
+            let result = std::panic::catch_unwind(|| {
+                check_hot_with(code, |harness| {
+                    seed_registers_and_memory(harness);
+                    harness.cpu.gpr[0] = value;
+                    harness.cpu.gpr[1] = value.rotate_left(16);
+                    harness.cpu.gpr[2] = value ^ 0x5a5a;
+                    harness.cpu.gpr[9] = !value;
+                    let address = harness.cpu.gpr[3];
+                    harness.write(address, &value.to_le_bytes());
+                });
+            });
+            if let Err(panic) = result {
+                eprintln!("case `{name}`, value {value:#x}");
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+}
+

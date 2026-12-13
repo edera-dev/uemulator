@@ -390,6 +390,12 @@ pub(crate) fn rmw_operand_size(insn: &Insn) -> u8 {
     }
 }
 
+/// A count of `rol/ror r/m16, imm8` that, either way, swaps the two bytes: how compilers write
+/// `htons`/`ntohs`, lowered to one byte swap where the host has one.
+/// The wasm generator needs no special case: its replicated 32-bit rotate is already one step.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const BYTE_SWAP_ROTATE_COUNT: u32 = 8;
+
 /// x86 masks the count of a byte or word rotation to 5 bits, as for a doubleword, and then
 /// rotates by it modulo the width: `rol ax, 16` changes no bit but still sets CF and OF.
 pub(crate) const NARROW_ROTATE_COUNT_MASK: u32 = 0x1f;
