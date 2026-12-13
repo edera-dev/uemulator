@@ -50,6 +50,10 @@ mod blocks;
 mod helpers;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod native;
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod persist;
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod reloc;
 #[cfg(all(
     feature = "jit",
     any(
@@ -69,6 +73,8 @@ pub(crate) use native::Jit;
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 pub(crate) use native::JitStats;
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) use persist::PersistentCache;
 #[cfg(all(feature = "jit", target_arch = "wasm32"))]
 pub(crate) use wasm::Jit;
 #[cfg(all(test, feature = "jit", target_arch = "wasm32"))]
@@ -232,6 +238,12 @@ mod stub {
         }
         pub fn invalidate_page(&self, _ppn: u64, _flags: &crate::ram::CodePages) {}
         pub fn set_ordered_memory(&mut self, _on: bool) {}
+        pub fn set_persistent_cache(
+            &self,
+            _cache: Option<crate::sync::Arc<crate::jit_cache::PersistentCache>>,
+        ) {
+        }
+        pub fn stop_recording(&self) {}
         #[cfg(test)]
         pub fn stats(&self) -> JitStats {
             JitStats::default()

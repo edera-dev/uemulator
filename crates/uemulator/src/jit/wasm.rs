@@ -1137,6 +1137,15 @@ impl Jit {
     /// Nothing to do: the vCPUs share one thread, so guest accesses need no ordering.
     pub fn set_ordered_memory(&mut self, _on: bool) {}
 
+    /// The persistent cache keeps native code only (`docs/plans/40-jit-persistence.md`).
+    pub fn set_persistent_cache(
+        &self,
+        _cache: Option<crate::sync::Arc<crate::jit_cache::PersistentCache>>,
+    ) {
+    }
+
+    pub fn stop_recording(&self) {}
+
     pub fn stats(&self) -> JitStats {
         JitStats {
             block_calls: self.shared.block_calls.load(Ordering::Relaxed),

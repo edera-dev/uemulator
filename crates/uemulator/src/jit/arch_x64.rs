@@ -207,6 +207,31 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
     }
 }
 
+/// Every host address a block compiled against `addrs` may name in a relocation
+/// (`jit/reloc.rs`), in an order fixed by this build: the persistent cache stores a relocation as
+/// an index into this list and finds the address again in the next process, where the prologue
+/// copies and the binary are elsewhere. Only append to it, and keep it in step with `Addrs`.
+pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
+    let mut symbols = vec![
+        addrs.exec,
+        addrs.ld,
+        addrs.st,
+        addrs.ld_stack,
+        addrs.st_stack,
+        addrs.cond,
+        addrs.whole_vector,
+        addrs.materialize_flags,
+        addrs.rdtsc,
+        addrs.pause,
+        addrs.rotate_flags,
+        addrs.exit_ok,
+        addrs.exit_fail,
+        addrs.chain,
+    ];
+    symbols.extend(helpers::relocation_statics());
+    symbols
+}
+
 /// Generates host code for one block placed at `addr`, which must be its final address
 /// (`jmp_abs` encodes displacements relative to it). Returns the code and the number of
 /// instructions lowered inline. `insns` must outlive the code, which points into it.
@@ -232,6 +257,7 @@ pub(crate) fn compile_block(
         body_offset: generator.body_offset,
         links: generator.links,
         flag_records_skipped: generator.flag_records_skipped,
+        relocs: generator.a.relocs,
     }
 }
 

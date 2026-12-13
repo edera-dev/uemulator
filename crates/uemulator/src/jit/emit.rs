@@ -56,6 +56,7 @@ use super::native::{
     LinkSite, RETURN_ENTRY_BYTES, RETURN_STACK_ENTRIES_OFFSET, RETURN_STACK_TOP_OFFSET,
     RETURN_STACK_WRAP_MASK, ResolveTarget,
 };
+use super::reloc::RelocTarget;
 use super::vector::{
     AESDEC_OPCODE, AESENC_OPCODE, AESENCLAST_OPCODE, CompareRelation, ConvertForm, ConvertOp,
     CryptoForm, CryptoOp, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED, ElementShift,
@@ -1164,7 +1165,7 @@ impl<'a> Gen<'a> {
         let insn = &self.insns[index] as *const Insn as u64;
         self.prepay(index);
         // helper_exec_pair(cpu, [insn, rip]) -> status
-        let pair = self.asm.literal_pair(insn, rip);
+        let pair = self.asm.literal_pair_insn(insn, index as u32, rip);
         self.asm.mov(0, CPU);
         self.asm.adr(1, pair);
         self.call(self.addrs.exec);
@@ -1704,7 +1705,7 @@ impl<'a> Gen<'a> {
                 // prepayment can stay.
                 self.prepay_on_slow_path(slow.insn_index, prepaid_insns);
                 let insn = &self.insns[slow.insn_index as usize] as *const Insn as u64;
-                let pair = self.asm.literal_pair(insn, slow.rip);
+                let pair = self.asm.literal_pair_insn(insn, slow.insn_index, slow.rip);
                 self.asm.mov(0, CPU);
                 self.asm.adr(1, pair);
                 self.call(self.addrs.exec);
@@ -1726,7 +1727,7 @@ impl<'a> Gen<'a> {
                 // faulting memory access.
                 let owed = self.prepay_on_slow_path(slow.insn_index, prepaid_insns);
                 let insn = &self.insns[slow.insn_index as usize] as *const Insn as u64;
-                let pair = self.asm.literal_pair(insn, slow.rip);
+                let pair = self.asm.literal_pair_insn(insn, slow.insn_index, slow.rip);
                 self.asm.mov(0, CPU);
                 self.asm.adr(1, pair);
                 self.call(self.addrs.exec);
@@ -5446,8 +5447,12 @@ impl<'a> Gen<'a> {
     fn begin_masked_write(&mut self, insn: &Insn, element_log2: u32) {
         self.asm
             .ldr(0, CPU, OPMASK_OFFSET + OPMASK_SIZE * insn.evex_mask as u32);
+        // A host address, so a literal the persistent cache can relocate (`jit/reloc.rs`).
         let table = OPMASK_EXPANSION[element_log2 as usize].as_ptr() as u64;
-        self.asm.mov_imm(1, table);
+        let literal = self
+            .asm
+            .literal_relocated(table, RelocTarget::Address(table));
+        self.asm.ldr_literal(1, literal);
     }
 
     /// Stores the lane in v0 to lane `lane` of vector register `register`, under the write mask

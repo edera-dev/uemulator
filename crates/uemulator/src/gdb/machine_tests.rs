@@ -574,3 +574,69 @@ fn a_snapshot_resumes_under_a_stub_that_stops_and_breaks_in_it() {
         finish(machine);
     }
 }
+
+/// Code the debugger writes over a block that came from the persistent translation cache: the
+/// block is dropped like any other written code (the guest runs the new bytes), and nothing
+/// compiled after a debugger write goes into the cache (`Jit::stop_recording`), since it is not
+/// code the guest would boot into.
+#[test]
+fn a_debugger_write_over_a_block_from_the_persistent_cache_runs_the_new_code() {
+    use crate::jit_cache::MemoryJitCacheStore;
+    // mov esp, 0x500000; mov dx, 0x3f8; lea rbx, [rip + t]; call rbx; out dx, al
+    // w: pause; cmp byte [rip + flag], 0; je w; call rbx; out dx, al
+    // mov al, 0xfe; out 0x64, al; hlt; t: mov al, 'A'; ret; flag: db 0
+    const PATCHED: [u8; 42] = [
+        0xbc, 0x00, 0x00, 0x50, 0x00, 0x66, 0xba, 0xf8, 0x03, 0x48, 0x8d, 0x1d, 0x16, 0x00, 0x00,
+        0x00, 0xff, 0xd3, 0xee, 0xf3, 0x90, 0x80, 0x3d, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x74, 0xf5,
+        0xff, 0xd3, 0xee, 0xb0, 0xfe, 0xe6, 0x64, 0xf4, 0xb0, 0x41, 0xc3, 0x00,
+    ];
+    const IMMEDIATE: u64 = 39;
+    const FLAG: u64 = 41;
+    if !crate::jit::probe() {
+        return;
+    }
+    let store = MemoryJitCacheStore::new();
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let output = Arc::new(StdMutex::new(Vec::new()));
+        let config = MachineConfig::new()
+            .kernel(fake_bzimage(&PATCHED))
+            .memory_mib(64)
+            .jit(JitMode::On)
+            .clock(ClockMode::Virtual)
+            .rng(false)
+            .reboot(false)
+            .gdb_stub(true)
+            .jit_cache(store.clone(), 16 << 20);
+        let mut machine = EmulatedMachine::new(config).expect("a valid config");
+        let sink = output.clone();
+        machine
+            .console()
+            .on_output(move |bytes| sink.lock().unwrap().extend_from_slice(bytes));
+        machine.start().expect("the machine starts");
+        let mut client = Client::connect(machine.gdb_stub().expect("a stub"));
+        assert_eq!(client.ask("?"), "T05thread:1;");
+        let entry = client.rip();
+        client.send("c");
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        while output.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the guest never printed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        client.interrupt();
+        assert!(client.recv().starts_with('T'));
+        assert_eq!(client.ask(&format!("M{:x},1:42", entry + IMMEDIATE)), "OK");
+        assert_eq!(client.ask(&format!("M{:x},1:01", entry + FLAG)), "OK");
+        client.send("c");
+        let exit = machine.wait();
+        assert_eq!(exit, crate::machine::ExitReason::Reset);
+        assert_eq!(*output.lock().unwrap(), b"AB");
+        runs.push(machine.jit_cache().unwrap().stats());
+    }
+    let (cold, warm) = (runs[0], runs[1]);
+    assert!(cold.recorded > 0, "{cold:?}");
+    assert!(warm.hits > 0, "{warm:?}");
+    // The patched `t` was compiled in both runs and recorded in neither.
+    assert!(warm.misses > 0, "{warm:?}");
+    assert_eq!(warm.recorded, 0, "{warm:?}");
+}

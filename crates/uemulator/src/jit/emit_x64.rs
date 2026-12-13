@@ -26,6 +26,7 @@ use core::mem::{offset_of, size_of};
 
 use super::helpers::*;
 use super::native::{LinkSite, ResolveTarget};
+use super::reloc::RelocTarget;
 use super::vector::{
     CompareRelation, ConvertForm, ConvertOp, CryptoForm, CryptoOp, DOUBLE_INFINITY_DOUBLED,
     DOUBLE_MIN_NORMAL_DOUBLED, ElementShift, ExtendForm, FloatForm, FloatMoveMaskForm, FloatOp,
@@ -1002,7 +1003,7 @@ pub(crate) struct Gen<'a> {
 /// Whether this host has POPCNT (every x86-64 CPU since 2008 does, but the x86-64 baseline does
 /// not promise it). A freestanding build (the UEFI app) without the target feature asks nothing
 /// and leaves guest popcnt to the interpreter.
-fn host_has_popcnt() -> bool {
+pub(crate) fn host_has_popcnt() -> bool {
     if cfg!(target_feature = "popcnt") {
         return true;
     }
@@ -1017,7 +1018,7 @@ fn host_has_popcnt() -> bool {
 }
 
 /// Whether this host has SSE4.2's `crc32`; as `host_has_popcnt`.
-fn host_has_crc32() -> bool {
+pub(crate) fn host_has_crc32() -> bool {
     if cfg!(target_feature = "sse4.2") {
         return true;
     }
@@ -1092,7 +1093,8 @@ impl<'a> Gen<'a> {
             self.a.vzeroupper();
             self.uppers_dirty = false;
         }
-        self.a.mov_imm(CALL_TARGET, addr);
+        self.a
+            .mov_imm64_relocated(CALL_TARGET, addr, RelocTarget::Address(addr));
         self.a.call_reg(CALL_TARGET);
         self.calls += 1;
         // In tests every call wipes the `VectorCache` registers, as System V allows, so code
@@ -1552,7 +1554,8 @@ impl<'a> Gen<'a> {
         let insn = &self.insns[insn_index] as *const Insn as u64;
         self.prepay(insn_index);
         self.a.mov_rr(ARGS[0], CPU, true);
-        self.a.mov_imm(ARGS[1], insn);
+        self.a
+            .mov_imm64_relocated(ARGS[1], insn, RelocTarget::Insn(insn_index as u32));
         self.rip_to(ARGS[2], rip);
         self.call(self.addrs.exec);
         let ok = self.a.label();
@@ -1859,7 +1862,8 @@ impl<'a> Gen<'a> {
                 self.prepay_on_slow_path(slow.insn_index, prepaid_insns);
                 let insn = &self.insns[slow.insn_index as usize] as *const Insn as u64;
                 self.a.mov_rr(ARGS[0], CPU, true);
-                self.a.mov_imm(ARGS[1], insn);
+                self.a
+                    .mov_imm64_relocated(ARGS[1], insn, RelocTarget::Insn(slow.insn_index));
                 self.rip_to(ARGS[2], slow.rip);
                 self.call(self.addrs.exec);
                 let done = self.a.label();
@@ -1882,7 +1886,8 @@ impl<'a> Gen<'a> {
                 let owed = self.prepay_on_slow_path(slow.insn_index, prepaid_insns);
                 let insn = &self.insns[slow.insn_index as usize] as *const Insn as u64;
                 self.a.mov_rr(ARGS[0], CPU, true);
-                self.a.mov_imm(ARGS[1], insn);
+                self.a
+                    .mov_imm64_relocated(ARGS[1], insn, RelocTarget::Insn(slow.insn_index));
                 self.rip_to(ARGS[2], slow.rip);
                 self.call(self.addrs.exec);
                 self.reload_vector_cache(reload);
@@ -4881,7 +4886,8 @@ impl<'a> Gen<'a> {
             .ld(ACC, mem(CPU, OPMASK + OPMASK_SIZE * insn.evex_mask as i32));
         if !self.addrs.vector_features.avx512 {
             let table = OPMASK_EXPANSION[element_log2 as usize].as_ptr() as u64;
-            self.a.mov_imm(OPERAND, table);
+            self.a
+                .mov_imm64_relocated(OPERAND, table, RelocTarget::Address(table));
         }
     }
 

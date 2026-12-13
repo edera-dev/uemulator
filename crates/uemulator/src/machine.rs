@@ -250,6 +250,7 @@ pub struct MachineConfig {
     poll: Option<HostPollFn>,
     host_clock: Option<HostClockFn>,
     code_memory: Option<CodeMemoryFn>,
+    jit_cache: Option<(Box<dyn crate::jit_cache::JitCacheStore>, usize)>,
     deferred_device_kicks: bool,
     passthrough: Vec<Box<dyn PassthroughDevice>>,
     rng: bool,
@@ -302,6 +303,7 @@ impl Default for MachineConfig {
             poll: None,
             host_clock: None,
             code_memory: None,
+            jit_cache: None,
             deferred_device_kicks: false,
             passthrough: Vec::new(),
             rng: true,
@@ -721,6 +723,25 @@ impl MachineConfig {
 }
 
 impl MachineConfig {
+    /// Keeps the JIT's compiled blocks in `store` between runs, at most `max_bytes` of them, so
+    /// the next boot of the same code reuses them instead of compiling them again
+    /// (`docs/plans/40-jit-persistence.md`). The store is read once, here in `EmulatedMachine::new`,
+    /// and written whole at the end of the run, before a suspend writes its snapshot, and on
+    /// `JitCacheHandle::save`. A block is reused only for the exact guest bytes it was compiled
+    /// from, by the same build on the same kind of host; an image that does not fit is ignored.
+    /// Nothing of it goes into snapshots. Without a native JIT (the interpreter, WebAssembly) it
+    /// does nothing.
+    pub fn jit_cache(
+        mut self,
+        store: impl crate::jit_cache::JitCacheStore + 'static,
+        max_bytes: usize,
+    ) -> Self {
+        self.jit_cache = Some((Box::new(store), max_bytes));
+        self
+    }
+}
+
+impl MachineConfig {
     /// Hands a host PCI function to the guest whole (`PassthroughDevice`): it appears in the
     /// next slot after the virtio functions with its own IDs, BARs and MSI-X, and does its DMA
     /// into guest RAM through the host's IOMMU. Call it once per device. Not with `iommu`,
@@ -909,6 +930,8 @@ struct Vcpu {
     poll: Option<HostPollFn>,
     host_clock: Option<HostClockFn>,
     code_memory: Option<CodeMemoryFn>,
+    /// `MachineConfig::jit_cache`, loaded; every boot's code cache uses it.
+    jit_cache: Option<Arc<crate::jit_cache::PersistentCache>>,
     debug: bool,
     jit: JitMode,
     clock: ClockMode,
@@ -1283,12 +1306,41 @@ struct Finished {
     passthrough: Vec<Box<dyn PassthroughDevice>>,
 }
 
+/// Writes the persistent translation cache and logs what it did this run.
+fn save_jit_cache(cache: &crate::jit_cache::PersistentCache, log: Option<&LogFn>) {
+    let saved = cache.save();
+    if let Some(log) = log {
+        let stats = cache.stats();
+        log(&format!(
+            "jit cache: {} loaded, {} hits, {} reuses, {} compiled, {} recorded; {} ({} entries, {} KiB){}",
+            stats.loaded,
+            stats.hits,
+            stats.reuses,
+            stats.misses,
+            stats.recorded,
+            if saved { "saved" } else { "not saved" },
+            stats.saved_entries,
+            stats.saved_bytes >> 10,
+            if stats.ignored_file {
+                "; the old file was from another build or damaged"
+            } else {
+                ""
+            },
+        ));
+    }
+}
+
 impl Vcpu {
     /// Boots, and boots again after every guest reset while `reboot` is set.
     fn run(self) -> ExitReason {
         let requests = self.requests.clone();
         let debugger = self.debugger.clone();
+        let jit_cache = self.jit_cache.clone();
+        let log = self.log.clone();
         let reason = self.run_boots();
+        if let Some(cache) = &jit_cache {
+            save_jit_cache(cache, log.as_ref());
+        }
         if let Some(debugger) = &debugger {
             debugger.machine_ended();
         }
@@ -1557,6 +1609,9 @@ impl Vcpu {
             cpu.jit =
                 crate::jit::Jit::with_code_memory(verify_twin.is_none(), self.code_memory.as_ref())
                     .map(Box::new);
+            if let Some(jit) = &cpu.jit {
+                jit.set_persistent_cache(self.jit_cache.clone());
+            }
         }
         if self.debug {
             cpu.trace = Some(Default::default());
@@ -1676,6 +1731,10 @@ impl Vcpu {
                     (ExitReason::Stopped, Some(sink))
                         if self.requests.suspend.load(Ordering::SeqCst) =>
                     {
+                        // Like the disks, before the snapshot: the resumed machine starts warm.
+                        if let Some(cache) = &self.jit_cache {
+                            save_jit_cache(cache, self.log.as_ref());
+                        }
                         match suspend::save(&mut cpus, active, threaded, sink, SaveKind::Full) {
                             Ok(_) => ExitReason::Suspended,
                             Err(error) => ExitReason::SuspendFailed(error.to_string()),
@@ -1751,6 +1810,7 @@ pub struct EmulatedMachine {
     stop: Arc<AtomicBool>,
     requests: Arc<HostRequests>,
     debugger: Option<Arc<crate::gdb::DebugLink>>,
+    jit_cache: Option<Arc<crate::jit_cache::PersistentCache>>,
 }
 
 impl EmulatedMachine {
@@ -1777,6 +1837,14 @@ impl EmulatedMachine {
                 "a GDB stub cannot be combined with verify_jit".into(),
             ));
         }
+        // Read once, before anything runs; kept across reboots.
+        let jit_cache = cfg
+            .jit_cache
+            .take()
+            .filter(|_| cfg.jit != JitMode::Off)
+            .map(|(store, max_bytes)| {
+                Arc::new(crate::jit_cache::PersistentCache::new(store, max_bytes))
+            });
         let snapshots = cfg.suspend_to.is_some() || !cfg.resume_from.is_empty();
         if snapshots && (cfg.verify || cfg.boot_disk) {
             return Err(Error::BadConfig(
@@ -2162,6 +2230,7 @@ impl EmulatedMachine {
                 poll: cfg.poll,
                 host_clock: cfg.host_clock,
                 code_memory: cfg.code_memory,
+                jit_cache: jit_cache.clone(),
                 debug: cfg.debug,
                 jit: cfg.jit,
                 clock: cfg.clock,
@@ -2190,7 +2259,15 @@ impl EmulatedMachine {
             stop,
             requests,
             debugger,
+            jit_cache,
         })
+    }
+
+    /// The persistent translation cache, with `MachineConfig::jit_cache`.
+    pub fn jit_cache(&self) -> Option<crate::jit_cache::JitCacheHandle> {
+        self.jit_cache
+            .clone()
+            .map(|cache| crate::jit_cache::JitCacheHandle { cache })
     }
 
     /// The GDB stub, with `MachineConfig::gdb_stub`.

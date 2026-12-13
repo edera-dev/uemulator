@@ -6,6 +6,8 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+use super::reloc::{Reloc, RelocEncoding, RelocTarget};
+
 pub const RAX: u8 = 0;
 pub const RCX: u8 = 1;
 pub const RDX: u8 = 2;
@@ -485,6 +487,9 @@ pub struct Asm {
     literals: Vec<(Label, [u8; LITERAL_BYTES])>,
     /// 32-byte constants for the VEX.256 forms (`literal32`), placed the same way, first.
     wide_literals: Vec<(Label, [u8; WIDE_LITERAL_BYTES])>,
+    /// Places that depend on where the code or host data is (`jit/reloc.rs`), for the persistent
+    /// translation cache: `jmp_abs` displacements and `mov_imm64_relocated` immediates.
+    pub relocs: Vec<Reloc>,
 }
 
 impl Asm {
@@ -496,6 +501,7 @@ impl Asm {
             fixups: Vec::new(),
             literals: Vec::new(),
             wide_literals: Vec::new(),
+            relocs: Vec::new(),
         }
     }
 
@@ -669,6 +675,20 @@ impl Asm {
 
     /// Picks the shortest encoding. Deliberately a `mov` even for zero (never `xor`): emitted
     /// blocks load constants while host flags are still live for a following `jcc`.
+    /// `movabs r64, imm64` whatever the value, with the immediate recorded as a relocation
+    /// (`jit/reloc.rs`): a host address or a decoded instruction's, which another process has
+    /// elsewhere, so the encoding must not depend on the value.
+    pub fn mov_imm64_relocated(&mut self, r: u8, v: u64, target: RelocTarget) {
+        self.rex(true, 0, 0, r, false);
+        self.code.push(0xb8 | (r & 7));
+        self.relocs.push(Reloc {
+            offset: self.code.len() as u32,
+            encoding: RelocEncoding::Abs64,
+            target,
+        });
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
     pub fn mov_imm(&mut self, r: u8, v: u64) {
         if v <= u32::MAX as u64 {
             // mov r32, imm32 zero-extends.
@@ -1391,6 +1411,11 @@ impl Asm {
     pub fn jmp_abs(&mut self, target: u64) {
         let rel = target as i64 - (self.here() as i64 + 5);
         self.code.push(0xe9);
+        self.relocs.push(Reloc {
+            offset: self.code.len() as u32,
+            encoding: RelocEncoding::Rel32,
+            target: RelocTarget::Address(target),
+        });
         self.code
             .extend_from_slice(&i32::try_from(rel).expect("jump out of range").to_le_bytes());
     }

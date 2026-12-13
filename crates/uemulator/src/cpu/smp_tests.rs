@@ -1733,3 +1733,56 @@ fn each_threads_stores_after_arming_reach_the_shared_dirty_log() {
         }
     });
 }
+
+/// A persistent translation cache shared by threaded vCPUs (`jit/persist.rs`): one run records
+/// while several vCPUs translate and one rewrites code under the others, the next starts warm
+/// from what it saved. Every reuse must be of the exact bytes, so the workers still never see
+/// an older version than was published, and the warm run must take blocks from the cache.
+#[test]
+fn threaded_vcpus_record_and_reuse_a_persistent_cache_while_code_is_rewritten() {
+    use crate::jit_cache::{JitCacheStore, MemoryJitCacheStore, PersistentCache};
+    if !crate::jit::probe() {
+        return;
+    }
+    let store = MemoryJitCacheStore::new();
+    for pass in ["cold", "warm"] {
+        let cache = Arc::new(PersistentCache::new(
+            Box::new(store.clone()) as Box<dyn JitCacheStore>,
+            16 << 20,
+        ));
+        let attached = cache.clone();
+        let run = run_threads_with(
+            &STALE_WRITER,
+            1 + STALE_WORKERS,
+            true,
+            move |cpu| {
+                place(cpu, STALE_SITE + 3, &STALE_SITE_CODE);
+                place(cpu, STALE_WORKER_CODE, &STALE_WORKER);
+                if let Some(jit) = &cpu.jit {
+                    jit.set_persistent_cache(Some(attached));
+                }
+            },
+            |cpus| {
+                let (bsp, others) = cpus.split_first_mut().unwrap();
+                for (index, worker) in others.iter_mut().enumerate() {
+                    let stack = STALE_WORKER_STACKS + (index as u64 + 1) * STALE_WORKER_STACK_BYTES;
+                    start_in_long_mode(worker, bsp, STALE_WORKER_CODE, stack);
+                }
+            },
+        );
+        assert_thread_shutdown(&run);
+        assert_eq!(run.read_u32(STALE_VERSION), 1000, "{pass}");
+        assert_eq!(
+            run.read(STALE_FAILURES, 8),
+            [0; 8],
+            "{pass}: a stale version ran"
+        );
+        assert!(cache.save());
+        let stats = cache.stats();
+        if pass == "warm" {
+            assert!(stats.hits > 0, "{stats:?}");
+        } else {
+            assert!(stats.recorded > 0, "{stats:?}");
+        }
+    }
+}
