@@ -1,6 +1,6 @@
 # Vector instructions on the host's vector unit
 
-**Status:** in progress. The lane engine (integer SSE/AVX/AVX-512 on 128-bit host lanes) and the host-exact floating point (arithmetic, FMA, compares, scalar and packed conversions) run inline on the aarch64 and x86-64 backends, each against the interpreter; the WebAssembly backend has the lane engine, arithmetic, min/max and compares, with the scalar and packed conversions still to come. Host register pinning of guest vector registers is not done yet (see "Next").
+**Status:** in progress. The lane engine (integer SSE/AVX/AVX-512 on 128-bit host lanes) and the host-exact floating point (arithmetic, FMA, compares, scalar and packed conversions) run inline on the aarch64, x86-64 and WebAssembly backends, each against the interpreter (FMA only where the host has a fused multiply-add with one rounding: not on wasm). On aarch64 guest vector lanes stay in host registers across a block (`VectorCache`); the other backends still load and store `Cpu` per instruction (see "Next").
 
 Before this, the JIT compiled a fixed list of SSE2 integer forms, sent all floating point through `helper_exec` (`31-host-fpu.md`'s first step only took `Cpu::exec`'s prologue off it) and every AVX and AVX-512 form through the interpreter. A guest built with `-O2 -mavx2` (glibc's string functions alone) spent most of its vector time there.
 
@@ -40,20 +40,36 @@ Forms (`vector::float_form`, `scalar_float_form`, `convert_form`):
 
 Tests: `diff_float.rs` runs each form over operand classes (ordinary, positive, edge values, equal operands that cancel, exponent extremes, exact small integers, values around 2^23..2^63, dwords around 2^24) under five MXCSR values (reset, precision sticky, unmasked, round down, DAZ+FTZ), and checks that the steady-state cases actually stay inline (`the_float_forms_run_without_the_interpreter`, `only_min_and_max_ignore_mxcsr`). Each check in the aarch64 lowering was removed once to see a test fail; the one that survives is accepting a result equal to the smallest normal, which the soft engine does not treat as tiny for these operands either (kept for safety).
 
+## The vector register cache (aarch64)
+
+`emit::VectorCache` keeps up to ten guest 128-bit lanes in v22-v31 within a block, keyed by their `Cpu` offset (`vector_lane_offset`), so xmm, ymm and zmm lanes alike. The lane engine, `float_vector` and `float_convert` read and write lanes through it (`Gen::load_lane`, `lane_source`, `store_lane`); `float_vector` reads its operands straight out of the slots.
+
+It is write-through: every lane stored also goes to `Cpu`. A dirty cache would need writing back at every block exit, fault, slow path and helper call, and one forgotten path would lose a guest write; write-through costs one store per committed lane (off the critical path) and leaves only one way to go wrong, reading a stale slot. The rules that prevent that:
+
+- A lane written to `Cpu` other than through `store_lane` is forgotten (`zero_vector_lanes`).
+- After an instruction that did not use the cache and may write vector state, the cache is emptied (`Gen::after_instruction`); the one-byte opcodes and the 0F general-register ones compilers put in vector loops (`leaves_vector_registers_alone`) keep it.
+- Any call out of block code clobbers v16-v31 (the AAPCS64 caller-saved vectors), so an instruction that emitted a call (`Asm::calls`) empties it.
+- A slow path reloads every slot that is live at its resume point from `Cpu` after its call (`reload_vector_cache`), so the fast and slow paths agree where they join.
+
+The slots are caller-saved, so the cache is empty at every block entry and needs nothing at exits. In test builds every helper stub zeroes v16-v31 after its call (`arch_a64::reload_pinned`), so anything that relies on them across a call fails at once rather than when Rust happens to use them. `diff_vector_cache.rs` runs 400 random sequences of cached, uncached and general-register instructions, memory loads and stores, interpreted instructions (cpuid, x87) and operands that take slow paths, against the interpreter; dropping any of the four rules above makes it fail.
+
 ## Results
 
 `jit::bench` on an Apple M5 Max, aarch64, ns per loop iteration (before → after):
 
 | Loop | Before | After |
 |---|---|---|
-| packed-fp | 40.5 | 5.7 |
-| min-max | 36.9 | 5.7 |
-| sqrt-div | 38.9 | 4.6 |
-| convert | 116.8 | 47.4 (before the packed conversions) |
-| fma (zmm, `vfmadd231ps`, `vmulps`, `vaddps`, `vfmadd231sd`) | 258 | 15.1 |
+| packed-fp | 40.5 | 4.9 |
+| min-max | 36.9 | 4.2 |
+| sqrt-div | 38.9 | 4.2 |
+| convert (`cvtdq2ps`, `cvtps2dq`, `cvtsi2sd`, `cvttsd2si`, `cvtss2sd`, `cvtsd2ss`) | 116.8 | 4.1 |
+| fma (zmm, `vfmadd231ps`, `vmulps`, `vaddps`, `vfmadd231sd`) | 258 | 14.0 |
+
+The register cache's share of that: packed-fp 5.7 to 4.9, min-max 5.7 to 4.2, sqrt-div 4.6 to 4.2. What is left per instruction is mostly the domain checks (two compares per operand, one per result, the reduction and the branch), which the host-exact rule needs.
 
 ## Next
 
-- Keep guest vector registers in host registers across instructions within a block (v22-v31 on aarch64; xmm6-15 are callee-saved on Win64 and UEFI hosts, so the x86-64 backend would save them in the prologue), written back at block exits and before any helper call. The FP and lane code loads and stores `Cpu::xmm` for every instruction today.
+- The register cache on x86-64 (xmm6-15 are callee-saved on Win64 and UEFI hosts and caller-saved on System V, so it would have to follow the same reload rule) and on wasm (v128 locals, which survive calls).
+- Through the cache on aarch64 too: `vector_alu`, `vector_move`, `whole_vector` and `scalar_float`, which still empty it.
 - x86-64 hosts: VEX/EVEX host encodings for 256- and 512-bit lanes when the host has AVX2/AVX-512 (detected like FMA), instead of 128-bit pieces.
 - EVEX compares into opmasks, vptestm, vpternlog, broadcasts (EVEX.b), variable shifts, pmovzx/sx, pinsr/pextr, movmskps/pd.

@@ -27,9 +27,6 @@ mod x64;
 mod emit_wasm;
 #[cfg(all(feature = "jit", target_arch = "wasm32"))]
 mod wasm;
-// The scalar float and packed conversion classifiers and opcodes the wasm backend does not
-// lower yet (`docs/plans/39-vector-jit.md`); drop this once it does.
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 #[cfg(any(all(feature = "jit", target_arch = "wasm32"), test))]
 mod wasm_encode;
 
@@ -61,9 +58,6 @@ mod native;
         target_arch = "wasm32"
     )
 ))]
-// The scalar float and packed conversion classifiers and opcodes the wasm backend does not
-// lower yet (`docs/plans/39-vector-jit.md`); drop this once it does.
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 mod vector;
 
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -189,6 +183,8 @@ mod diff_registers;
 mod diff_smc;
 #[cfg(test)]
 mod diff_tests;
+#[cfg(test)]
+mod diff_vector_cache;
 #[cfg(test)]
 mod diff_vex;
 #[cfg(test)]

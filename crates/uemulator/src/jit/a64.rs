@@ -199,6 +199,10 @@ pub(crate) struct Asm {
     /// guest registers in block code (`emit::PINNED_HOST_MASK`, set by `Gen::new`). Zero for the
     /// prologue, which is where they are loaded and spilled. See `put`.
     reserved: u32,
+    /// Calls this code makes (`bl_stub`, `blr`), counted so the block compiler can tell an
+    /// instruction that called out: a call clobbers v16-v31, where `emit::VectorCache` keeps
+    /// guest vector lanes.
+    pub calls: u32,
     /// The one instruction `write_pinned` lets through.
     pinned_write_allowed: bool,
     /// Memory no load or store may address through `[base, #offset]`: the `Cpu::gpr` slots of
@@ -284,6 +288,7 @@ impl Asm {
             fixes: Vec::new(),
             pool: Vec::new(),
             reserved: 0,
+            calls: 0,
             pinned_write_allowed: false,
             reserved_slots: None,
         }
@@ -506,11 +511,13 @@ impl Asm {
     pub fn bl_stub(&mut self, target: u64) {
         let offset = (target as i64 - self.here() as i64) / 4;
         assert!(offset.abs() < IMM26_SIGNED_LIMIT, "branch out of range");
+        self.calls += 1;
         self.put(0x9400_0000 | (offset as u32 & IMM26_MASK), Writes::Nothing);
     }
 
     pub fn blr(&mut self, rn: u32) {
         self.check_leaves_through_stub();
+        self.calls += 1;
         self.put(0xd63f_0000 | rn << RN_SHIFT, Writes::Nothing);
     }
 

@@ -41,6 +41,10 @@ use super::vector::{
     FloatOp, MXCSR_HOST_EXACT, MXCSR_HOST_EXACT_BITS, SINGLE_INFINITY_DOUBLED,
     SINGLE_MIN_NORMAL_DOUBLED, Shuffle, ShuffleOperand, ShuffleSource, float_form, legacy_form,
 };
+use super::vector::{
+    ConvertForm, ConvertOp, MXCSR_PRECISION_FLAG, MXCSR_PRECISION_MASK, ScalarFloatForm,
+    ScalarFloatOp, convert_form, scalar_float_form,
+};
 use super::wasm_encode::{
     BLOCK_I64, BLOCK_TYPE, BLOCK_VOID, Calls, Code, Function, LINK_TYPE, import, op, simd,
     table_module_of_type,
@@ -109,6 +113,11 @@ const XCR0_EVEX_STATE: u64 = XCR0_SSE | XCR0_AVX | XCR0_AVX512;
 const XCR0_VEX_STATE: u64 = XCR0_SSE | XCR0_AVX;
 /// A vector register is four 128-bit lanes (`helpers::vector_lane_offset`), each two i64 halves.
 const VECTOR_LANES: u32 = 4;
+/// IEEE 754 exponent biases and stored mantissa widths, for bounds built as bit patterns.
+const SINGLE_EXPONENT_BIAS: u64 = 127;
+const SINGLE_MANTISSA_BITS: u64 = f32::MANTISSA_DIGITS as u64 - 1;
+const DOUBLE_EXPONENT_BIAS: u64 = 1023;
+const DOUBLE_MANTISSA_BITS: u64 = f64::MANTISSA_DIGITS as u64 - 1;
 const LANE_BYTES: u32 = 16;
 const HALF_LANE_BYTES: u32 = 8;
 const OPMASK: u32 = offset_of!(Cpu, opmask) as u32;
@@ -1668,6 +1677,539 @@ impl<'a> Gen<'a> {
         }
         if !form.legacy() {
             self.zero_vector_lanes(insn.reg, lanes);
+        }
+        self.c.op(op::ELSE);
+        self.helper_in_branch(index, rip);
+        self.end();
+        self.end_vector_access(opened, index, rip);
+    }
+
+    /// Pushes an i32 that is 1 when MXCSR has every bit of `bits` as in `MXCSR_HOST_EXACT`.
+    fn push_mxcsr_is(&mut self, bits: u32) {
+        self.c
+            .local_get(CPU)
+            .mem(op::I32_LOAD, MXCSR)
+            .i32_const(bits as i32)
+            .op(op::I32_AND)
+            .i32_const((MXCSR_HOST_EXACT & bits) as i32)
+            .op(op::I32_XOR)
+            .op(op::I32_EQZ);
+    }
+
+    /// Pushes an i32 that is 1 when the single (`double` false, zero-extended) or double in i64
+    /// local `local` is zero or normal, or also infinite with `infinity`. Shifted so its sign
+    /// falls off the top, the value orders the classes as unsigned integers: zero, denormals,
+    /// normals, infinity, NaNs (a single goes up 33 bits and the constants 32 with it). Clobbers
+    /// `SCRATCH`.
+    fn push_ordinary(&mut self, local: u32, double: bool, infinity: bool) {
+        let (shift, min_normal, infinite) = if double {
+            (1, DOUBLE_MIN_NORMAL_DOUBLED, DOUBLE_INFINITY_DOUBLED)
+        } else {
+            (
+                u32::BITS + 1,
+                (SINGLE_MIN_NORMAL_DOUBLED as u64) << u32::BITS,
+                (SINGLE_INFINITY_DOUBLED as u64) << u32::BITS,
+            )
+        };
+        self.c
+            .local_get(local)
+            .i64_const(shift as i64)
+            .op(op::I64_SHL)
+            .local_tee(SCRATCH)
+            .i64_const(infinite as i64)
+            .op(if infinity { op::I64_LE_U } else { op::I64_LT_U });
+        // a denormal is 1 ..= min_normal - 1; minus one wraps zero to the top
+        self.c
+            .local_get(SCRATCH)
+            .i64_const(1)
+            .op(op::I64_SUB)
+            .i64_const((min_normal - 1) as i64)
+            .op(op::I64_GE_U)
+            .op(op::I32_AND);
+    }
+
+    /// Pushes the float in the low bits of i64 local `local` as an f32 or f64.
+    fn push_float(&mut self, local: u32, double: bool) {
+        self.c.local_get(local);
+        if double {
+            self.c.op(op::F64_REINTERPRET_I64);
+        } else {
+            self.c.op(op::I32_WRAP_I64).op(op::F32_REINTERPRET_I32);
+        }
+    }
+
+    /// ucomis/comis, cvtsi2ss/sd, cvt(t)ss2si/sd2si, cvtss2sd and cvtsd2ss (`ScalarFloatForm`)
+    /// on wasm's scalar floating point, inside the domain the aarch64 `Gen::scalar_float` lists,
+    /// where no MXCSR flag the guest could see is raised and every host gives the soft engine's
+    /// bits; outside it the interpreter runs the instruction before anything is written. Needs no
+    /// SIMD. The wasm truncations trap out of range, so they run only inside the checked branch.
+    fn scalar_float(
+        &mut self,
+        insn: &Insn,
+        form: ScalarFloatForm,
+        next: u64,
+        index: usize,
+        rip: u64,
+    ) {
+        let double = form.double;
+        let wide = form.integer_bytes == 8;
+        let source_bytes = form.memory_bytes();
+        let opened =
+            self.begin_vector_access(insn, source_bytes, false, false, Some(form.gate), next);
+        // the source's bits into VALUE: an integer sign-extended, a single zero-extended
+        let integer = form.op == ScalarFloatOp::FromInteger;
+        let narrow_load = if integer {
+            op::I64_LOAD32_S
+        } else {
+            op::I64_LOAD32_U
+        };
+        let load = if source_bytes == 8 {
+            op::I64_LOAD
+        } else {
+            narrow_load
+        };
+        if insn.md != MODRM_MOD_REGISTER {
+            self.c.local_get(SLOT).mem(load, 0);
+        } else if integer {
+            self.read_reg(insn.rm & GENERAL_REGISTER_MASK, false, source_bytes as u8);
+            if !wide {
+                self.c.op(op::I64_EXTEND32_S);
+            }
+        } else {
+            self.c
+                .local_get(CPU)
+                .mem(load, vector_lane_offset(insn.rm, 0) as u32);
+        }
+        self.c.local_set(VALUE);
+        // the condition for the inline path
+        match form.op {
+            ScalarFloatOp::Compare { .. } => {
+                self.c
+                    .local_get(CPU)
+                    .mem(
+                        if double {
+                            op::I64_LOAD
+                        } else {
+                            op::I64_LOAD32_U
+                        },
+                        vector_lane_offset(insn.reg, 0) as u32,
+                    )
+                    .local_set(LHS);
+                self.push_ordinary(VALUE, double, false);
+                self.push_ordinary(LHS, double, false);
+                self.c.op(op::I32_AND);
+            }
+            ScalarFloatOp::ToInteger { truncate } => {
+                // inexact results raise only the precision flag, which must be sticky and
+                // masked; rounding must also be nearest-even
+                self.push_mxcsr_is(if truncate {
+                    MXCSR_PRECISION_MASK | MXCSR_PRECISION_FLAG
+                } else {
+                    MXCSR_HOST_EXACT_BITS
+                });
+                self.push_ordinary(VALUE, double, false);
+                self.c.op(op::I32_AND);
+                // |x| below 2^(bits - 1), or 2^(bits - 2) when rounding can carry it up a unit
+                let limit_exponent = 8 * form.integer_bytes as u64 - if truncate { 1 } else { 2 };
+                let (shift, limit) = if double {
+                    (
+                        1,
+                        (DOUBLE_EXPONENT_BIAS + limit_exponent) << DOUBLE_MANTISSA_BITS << 1,
+                    )
+                } else {
+                    (
+                        u32::BITS + 1,
+                        (SINGLE_EXPONENT_BIAS + limit_exponent)
+                            << SINGLE_MANTISSA_BITS
+                            << (u32::BITS + 1),
+                    )
+                };
+                self.c
+                    .local_get(VALUE)
+                    .i64_const(shift as i64)
+                    .op(op::I64_SHL)
+                    .i64_const(limit as i64)
+                    .op(op::I64_LT_U)
+                    .op(op::I32_AND);
+            }
+            ScalarFloatOp::FromInteger => {
+                // exact: |x| <= 2^24 (single) or 2^53 (double); a dword always fits a double
+                if wide || !double {
+                    let exact = 1i64
+                        << if double {
+                            f64::MANTISSA_DIGITS
+                        } else {
+                            f32::MANTISSA_DIGITS
+                        };
+                    self.c
+                        .local_get(VALUE)
+                        .i64_const(exact)
+                        .op(op::I64_ADD)
+                        .i64_const(exact << 1)
+                        .op(op::I64_LE_U);
+                } else {
+                    self.c.i32_const(1);
+                }
+            }
+            ScalarFloatOp::Widen => self.push_ordinary(VALUE, false, true),
+            ScalarFloatOp::Narrow => {
+                // the single into RES first: it must be normal, above the smallest normal and
+                // finite (no underflow or overflow)
+                self.push_float(VALUE, true);
+                self.c
+                    .op(op::F32_DEMOTE_F64)
+                    .op(op::I32_REINTERPRET_F32)
+                    .op(op::I64_EXTEND_I32_U)
+                    .local_set(RES);
+                self.push_mxcsr_is(MXCSR_HOST_EXACT_BITS);
+                self.push_ordinary(VALUE, true, false);
+                self.c
+                    .op(op::I32_AND)
+                    .i64_const(((SINGLE_MIN_NORMAL_DOUBLED as u64) << u32::BITS) as i64)
+                    .local_get(RES)
+                    .i64_const(u32::BITS as i64 + 1)
+                    .op(op::I64_SHL)
+                    .local_tee(SCRATCH)
+                    .op(op::I64_LT_U)
+                    .op(op::I32_AND)
+                    .local_get(SCRATCH)
+                    .i64_const(((SINGLE_INFINITY_DOUBLED as u64) << u32::BITS) as i64)
+                    .op(op::I64_LT_U)
+                    .op(op::I32_AND);
+            }
+        }
+        self.c.begin_if(BLOCK_VOID);
+        match form.op {
+            ScalarFloatOp::Compare { .. } => {
+                // both ordinary, so ordered: only ZF (equal) and CF (less) can be set, and comis
+                // and ucomis differ only on NaNs
+                let (equal, less) = if double {
+                    (op::F64_EQ, op::F64_LT)
+                } else {
+                    (op::F32_EQ, op::F32_LT)
+                };
+                self.c
+                    .local_get(CPU)
+                    .local_get(CPU)
+                    .mem(op::I64_LOAD, EFLAGS)
+                    .i64_const(!ARITH as i64)
+                    .op(op::I64_AND);
+                self.push_float(LHS, double);
+                self.push_float(VALUE, double);
+                self.c
+                    .op(equal)
+                    .op(op::I64_EXTEND_I32_U)
+                    .i64_const(ZF.trailing_zeros() as i64)
+                    .op(op::I64_SHL)
+                    .op(op::I64_OR);
+                self.push_float(LHS, double);
+                self.push_float(VALUE, double);
+                self.c
+                    .op(less)
+                    .op(op::I64_EXTEND_I32_U)
+                    .i64_const(CF.trailing_zeros() as i64)
+                    .op(op::I64_SHL)
+                    .op(op::I64_OR)
+                    .mem(op::I64_STORE, EFLAGS);
+                // `lazy_op` `Eflags` and `lazy_size` zero: the flags are the ones in eflags
+                self.c
+                    .local_get(CPU)
+                    .i32_const(LazyFlagsOp::Eflags as i32)
+                    .mem(op::I32_STORE16, LAZY_OP);
+            }
+            ScalarFloatOp::ToInteger { truncate } => {
+                self.push_float(VALUE, double);
+                if !truncate {
+                    self.c.op(if double {
+                        op::F64_NEAREST
+                    } else {
+                        op::F32_NEAREST
+                    });
+                }
+                self.c.op(match (double, wide) {
+                    (false, false) => op::I32_TRUNC_F32_S,
+                    (false, true) => op::I64_TRUNC_F32_S,
+                    (true, false) => op::I32_TRUNC_F64_S,
+                    (true, true) => op::I64_TRUNC_F64_S,
+                });
+                // a dword destination is zero-extended into the whole register
+                if !wide {
+                    self.c.op(op::I64_EXTEND_I32_U);
+                }
+                self.c.local_set(RES);
+                self.write_reg(
+                    insn.reg & GENERAL_REGISTER_MASK,
+                    false,
+                    form.integer_bytes as u8,
+                    RES,
+                );
+            }
+            ScalarFloatOp::FromInteger | ScalarFloatOp::Widen | ScalarFloatOp::Narrow => {
+                // element 0 is the result, the rest of the lane vvvv's (legacy: the
+                // destination's own)
+                let first = if form.legacy() { insn.reg } else { insn.vex_v };
+                let destination = vector_lane_offset(insn.reg, 0) as u32;
+                if first != insn.reg {
+                    let source = vector_lane_offset(first, 0) as u32;
+                    for half in [0, HALF_LANE_BYTES] {
+                        self.c
+                            .local_get(CPU)
+                            .local_get(CPU)
+                            .mem(op::I64_LOAD, source + half)
+                            .mem(op::I64_STORE, destination + half);
+                    }
+                }
+                self.c.local_get(CPU);
+                let written_double = match form.op {
+                    ScalarFloatOp::FromInteger => {
+                        self.c.local_get(VALUE);
+                        if double {
+                            self.c.op(op::F64_CONVERT_I64_S).op(op::I64_REINTERPRET_F64);
+                        } else {
+                            self.c
+                                .op(op::F32_CONVERT_I64_S)
+                                .op(op::I32_REINTERPRET_F32)
+                                .op(op::I64_EXTEND_I32_U);
+                        }
+                        double
+                    }
+                    ScalarFloatOp::Widen => {
+                        self.push_float(VALUE, false);
+                        self.c.op(op::F64_PROMOTE_F32).op(op::I64_REINTERPRET_F64);
+                        true
+                    }
+                    _ => {
+                        self.c.local_get(RES);
+                        false
+                    }
+                };
+                self.c.mem(
+                    if written_double {
+                        op::I64_STORE
+                    } else {
+                        op::I64_STORE32
+                    },
+                    destination,
+                );
+                if !form.legacy() {
+                    self.zero_vector_lanes(insn.reg, 1);
+                }
+            }
+        }
+        self.c.op(op::ELSE);
+        self.helper_in_branch(index, rip);
+        self.end();
+        self.end_vector_access(opened, index, rip);
+        if matches!(form.op, ScalarFloatOp::Compare { .. }) {
+            self.flags = None;
+        }
+    }
+
+    /// cvtdq2ps, cvt(t)ps2dq, cvtdq2pd, cvtps2pd, cvtpd2ps and cvt(t)pd2dq (`ConvertForm`) on
+    /// wasm SIMD, inside the domain the aarch64 `Gen::float_convert` lists (per operation there).
+    /// Every result lane is built in `VECTOR_RESULTS` and every check made before the first is
+    /// written; anything refused runs the whole instruction in the interpreter. The trunc_sat
+    /// conversions saturate rather than trap, but the bounds keep them in range anyway, and
+    /// nearest before them is MXCSR's round-to-nearest-even, which the rounding forms require.
+    fn float_convert(&mut self, insn: &Insn, form: ConvertForm, next: u64, index: usize, rip: u64) {
+        // doubled (sign dropped) bit patterns of the bounds
+        const SINGLE_TWO_POW_31_DOUBLED: u64 = (SINGLE_EXPONENT_BIAS + 31) << 24;
+        const DOUBLE_TWO_POW_31_DOUBLED: u64 = (DOUBLE_EXPONENT_BIAS + 31) << 53;
+        const DOUBLE_TWO_POW_30_DOUBLED: u64 = (DOUBLE_EXPONENT_BIAS + 30) << 53;
+        const DOUBLE_TWO_POW_MINUS_125_DOUBLED: u64 = (DOUBLE_EXPONENT_BIAS - 125) << 53;
+        const DOUBLE_TWO_POW_127_DOUBLED: u64 = (DOUBLE_EXPONENT_BIAS + 127) << 53;
+        /// cvtdq2ps converts dwords up to this magnitude exactly.
+        const SINGLE_EXACT_INTEGER: u32 = 1 << f32::MANTISSA_DIGITS;
+        const DWORD_ELEMENTS: u32 = 2;
+        /// The low 8 bytes of the first operand, then the low 8 of the second.
+        const LOW_HALVES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23];
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        self.vector_locals = true;
+        let aligned = form.legacy() && form.source_bytes == LANE_BYTES;
+        let opened = self.begin_vector_access(
+            insn,
+            form.source_bytes,
+            aligned,
+            false,
+            Some(form.gate),
+            next,
+        );
+        self.c.v128_const(0).local_set(VECTOR_REFUSED);
+        let source_is_double = matches!(
+            form.op,
+            ConvertOp::DoubleToSingle | ConvertOp::DoubleToInt { .. }
+        );
+        // operands outside [low, high) other than zero are refused, on doubled bit patterns
+        let bounds = match form.op {
+            ConvertOp::IntToDouble | ConvertOp::IntToSingle => None,
+            // infinity converts exactly: only NaNs are above it
+            ConvertOp::SingleToDouble => Some((
+                SINGLE_MIN_NORMAL_DOUBLED as u64,
+                SINGLE_INFINITY_DOUBLED as u64 + 1,
+            )),
+            ConvertOp::SingleToInt { .. } => {
+                Some((SINGLE_MIN_NORMAL_DOUBLED as u64, SINGLE_TWO_POW_31_DOUBLED))
+            }
+            ConvertOp::DoubleToInt { truncate } => Some((
+                DOUBLE_MIN_NORMAL_DOUBLED,
+                if truncate {
+                    DOUBLE_TWO_POW_31_DOUBLED
+                } else {
+                    DOUBLE_TWO_POW_30_DOUBLED
+                },
+            )),
+            ConvertOp::DoubleToSingle => {
+                Some((DOUBLE_TWO_POW_MINUS_125_DOUBLED, DOUBLE_TWO_POW_127_DOUBLED))
+            }
+        };
+        // the `index`th `bytes`-long piece of the source into VECTOR_SECOND (a piece of 8 bytes
+        // into its low half, the rest zeroed), checked into VECTOR_REFUSED
+        let load = |this: &mut Self, index: u32, bytes: u32| {
+            let opcode = if bytes == LANE_BYTES {
+                simd::V128_LOAD
+            } else {
+                simd::V128_LOAD64_ZERO
+            };
+            if memory {
+                this.c.local_get(SLOT).simd_mem(opcode, index * bytes);
+            } else {
+                let lane = index * bytes / LANE_BYTES;
+                let offset = vector_lane_offset(insn.rm, lane) as u32 + index * bytes % LANE_BYTES;
+                this.c.local_get(CPU).simd_mem(opcode, offset);
+            }
+            this.c.local_set(VECTOR_SECOND);
+            if form.op == ConvertOp::IntToSingle {
+                // beyond ±2^24 the single rounds; collected apart, see below
+                let splat = |value: u32| value as u128 * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+                this.c
+                    .local_get(VECTOR_REFUSED)
+                    .local_get(VECTOR_SECOND)
+                    .v128_const(splat(SINGLE_EXACT_INTEGER))
+                    .simd(simd::I32X4_GT_S)
+                    .simd(simd::V128_OR)
+                    .local_get(VECTOR_SECOND)
+                    .v128_const(splat(SINGLE_EXACT_INTEGER.wrapping_neg()))
+                    .simd(simd::I32X4_LT_S)
+                    .simd(simd::V128_OR)
+                    .local_set(VECTOR_REFUSED);
+            }
+            if let Some((low, high)) = bounds {
+                let shift_left = if source_is_double {
+                    simd::I64X2_SHL
+                } else {
+                    simd::I32X4_SHL
+                };
+                for (bias, bound, below) in [(1, low - 1, true), (0, high - 1, false)] {
+                    this.c
+                        .local_get(VECTOR_REFUSED)
+                        .local_get(VECTOR_SECOND)
+                        .i32_const(1)
+                        .simd(shift_left);
+                    this.unsigned_compare(source_is_double, bias, bound, below);
+                    this.c.simd(simd::V128_OR).local_set(VECTOR_REFUSED);
+                }
+            }
+        };
+        let result_lanes = form.destination_bytes.div_ceil(LANE_BYTES);
+        for lane in 0..result_lanes {
+            match form.op {
+                ConvertOp::IntToSingle => {
+                    load(self, lane, LANE_BYTES);
+                    self.c
+                        .local_get(VECTOR_SECOND)
+                        .simd(simd::F32X4_CONVERT_I32X4_S);
+                }
+                ConvertOp::SingleToInt { truncate } => {
+                    load(self, lane, LANE_BYTES);
+                    self.c.local_get(VECTOR_SECOND);
+                    if !truncate {
+                        self.c.simd(simd::F32X4_NEAREST);
+                    }
+                    self.c.simd(simd::I32X4_TRUNC_SAT_F32X4_S);
+                }
+                ConvertOp::IntToDouble => {
+                    load(self, lane, HALF_LANE_BYTES);
+                    self.c
+                        .local_get(VECTOR_SECOND)
+                        .simd(simd::F64X2_CONVERT_LOW_I32X4_S);
+                }
+                ConvertOp::SingleToDouble => {
+                    load(self, lane, HALF_LANE_BYTES);
+                    self.c
+                        .local_get(VECTOR_SECOND)
+                        .simd(simd::F64X2_PROMOTE_LOW_F32X4);
+                }
+                ConvertOp::DoubleToSingle | ConvertOp::DoubleToInt { .. } => {
+                    // two source lanes make one result lane: the first its low half, the second,
+                    // if the source has one, its high half (else zero)
+                    let mut halves = 0;
+                    for half in 0..2 {
+                        let source_lane = lane * 2 + half;
+                        if source_lane * LANE_BYTES >= form.source_bytes {
+                            break;
+                        }
+                        load(self, source_lane, LANE_BYTES);
+                        self.c.local_get(VECTOR_SECOND);
+                        match form.op {
+                            ConvertOp::DoubleToInt { truncate } => {
+                                if !truncate {
+                                    self.c.simd(simd::F64X2_NEAREST);
+                                }
+                                self.c.simd(simd::I32X4_TRUNC_SAT_F64X2_S_ZERO);
+                            }
+                            _ => {
+                                self.c.simd(simd::F32X4_DEMOTE_F64X2_ZERO);
+                            }
+                        }
+                        if half == 0 {
+                            self.c.local_set(VECTOR_FIRST);
+                        }
+                        halves += 1;
+                    }
+                    if halves == 2 {
+                        self.c
+                            .local_set(VECTOR_MEMORY)
+                            .local_get(VECTOR_FIRST)
+                            .local_get(VECTOR_MEMORY)
+                            .shuffle(LOW_HALVES);
+                    } else {
+                        self.c.local_get(VECTOR_FIRST);
+                    }
+                }
+            }
+            self.c.local_set(VECTOR_RESULTS + lane);
+        }
+        self.c
+            .local_get(VECTOR_REFUSED)
+            .simd(simd::V128_ANY_TRUE)
+            .op(op::I32_EQZ);
+        match form.op {
+            // large integers round: allowed under `MXCSR_HOST_EXACT` only
+            ConvertOp::IntToSingle => {
+                self.push_mxcsr_is(MXCSR_HOST_EXACT_BITS);
+                self.c.op(op::I32_OR);
+            }
+            ConvertOp::SingleToInt { truncate } | ConvertOp::DoubleToInt { truncate } => {
+                self.push_mxcsr_is(if truncate {
+                    MXCSR_PRECISION_MASK | MXCSR_PRECISION_FLAG
+                } else {
+                    MXCSR_HOST_EXACT_BITS
+                });
+                self.c.op(op::I32_AND);
+            }
+            ConvertOp::DoubleToSingle => {
+                self.push_mxcsr_is(MXCSR_HOST_EXACT_BITS);
+                self.c.op(op::I32_AND);
+            }
+            ConvertOp::IntToDouble | ConvertOp::SingleToDouble => {}
+        }
+        self.c.begin_if(BLOCK_VOID);
+        for lane in 0..result_lanes {
+            self.c.local_get(CPU).local_get(VECTOR_RESULTS + lane);
+            self.commit_lane(insn, DWORD_ELEMENTS, insn.reg, lane);
+        }
+        if !form.legacy() {
+            self.zero_vector_lanes(insn.reg, result_lanes);
         }
         self.c.op(op::ELSE);
         self.helper_in_branch(index, rip);
@@ -5211,6 +5753,16 @@ impl<'a> Gen<'a> {
             MOVD_TO_VECTOR | MOVD_FROM_VECTOR if plain && insn.p66 && insn.rep == 0 => {
                 store = self.movd(&insn, insn.op == MOVD_TO_VECTOR, next, index, rip);
             }
+            // ucomis/comis and the scalar conversions in every encoding (`scalar_float`)
+            _ if plain && scalar_float_form(&insn).is_some() => {
+                let form = scalar_float_form(&insn).unwrap();
+                self.scalar_float(&insn, form, next, index, rip);
+            }
+            // Packed conversions between dwords, singles and doubles (`float_convert`)
+            _ if plain && self.addrs.simd && convert_form(&insn).is_some() => {
+                let form = convert_form(&insn).unwrap();
+                self.float_convert(&insn, form, next, index, rip);
+            }
             // Floating-point sqrt/add/mul/sub/min/div/max in every encoding (`float_vector`)
             _ if plain
                 && self.addrs.simd
@@ -5666,6 +6218,9 @@ fn keeps_pending_record(insn: &Insn) -> bool {
         VEX_BMI_MULX => insn.rep == PREFIX_F2,
         // they write `Cpu::eflags` and set `lazy_op` to `Eflags` directly
         KORTEST | KTEST => false,
+        // ucomis/comis (EVEX ones too) do as well, and the scalar conversions use the integer
+        // locals a pending record may refer to
+        _ if scalar_float_form(insn).is_some() => false,
         // the vector moves and integer instructions, legacy, VEX and EVEX, movd/movq and kmov
         0x110 | 0x111 | 0x128 | 0x129 | 0x16f | 0x17f | MOVD_TO_VECTOR | MOVD_FROM_VECTOR => true,
         PSHIFT_QUADWORD_IMMEDIATE | MOVQ_STORE => true,
