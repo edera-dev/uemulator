@@ -45,6 +45,12 @@ use super::vector::{
     ConvertForm, ConvertOp, MXCSR_PRECISION_FLAG, MXCSR_PRECISION_MASK, ScalarFloatForm,
     ScalarFloatOp, convert_form, scalar_float_form,
 };
+use super::vector::{
+    ExtendForm, FloatMoveMaskForm, InsertExtractForm, MaskCompareForm, MaskPredicate,
+    TernaryLogicForm, VariableShiftForm, evex_broadcast_form, extend_form, float_broadcast_form,
+    float_move_mask_form, insert_extract_form, mask_compare_form, ternary_logic_form,
+    variable_shift_form,
+};
 use super::wasm_encode::{
     BLOCK_I64, BLOCK_TYPE, BLOCK_VOID, Calls, Code, Function, LINK_TYPE, import, op, simd,
     table_module_of_type,
@@ -1552,11 +1558,12 @@ impl<'a> Gen<'a> {
     /// top lane down, so a masked commit still reads its own lane's old value. A memory operand of
     /// at most one lane (the broadcasts, vinserti128) is read once into `VECTOR_MEMORY`,
     /// exactly `memory_bytes` of it, zero-extended.
-    fn lane_rearrange(&mut self, insn: &Insn, form: &EvexForm, lanes: u32) {
+    fn lane_rearrange(&mut self, insn: &Insn, form: &EvexForm, lanes: u32, broadcast: bool) {
         /// The byte and word broadcasts read one element by splatting it, then keep the low one.
         const LOW_BYTE: u128 = u8::MAX as u128;
         const LOW_WORD: u128 = u16::MAX as u128;
-        if insn.md != MODRM_MOD_REGISTER && form.memory_bytes <= LANE_BYTES {
+        // a broadcast's element is already in every element of `VECTOR_MEMORY` (`load_broadcast`)
+        if insn.md != MODRM_MOD_REGISTER && form.memory_bytes <= LANE_BYTES && !broadcast {
             self.c.local_get(SLOT);
             match form.memory_bytes {
                 1 => {
@@ -1717,7 +1724,15 @@ impl<'a> Gen<'a> {
     /// x86's "first < second ? first : second" (a NaN or two zeros give the second), never
     /// wasm's min/max, whose NaN and signed-zero rules differ. A scalar form checks element 0
     /// alone; the rest of its lane is the first operand's.
-    fn float_vector(&mut self, insn: &Insn, form: FloatForm, next: u64, index: usize, rip: u64) {
+    fn float_vector(
+        &mut self,
+        insn: &Insn,
+        form: FloatForm,
+        broadcast: bool,
+        next: u64,
+        index: usize,
+        rip: u64,
+    ) {
         let double = form.double;
         let rounds = form.op.rounds();
         let unary = form.op == FloatOp::SquareRoot;
@@ -1725,14 +1740,20 @@ impl<'a> Gen<'a> {
         let memory = insn.md != MODRM_MOD_REGISTER;
         self.vector_locals = true;
         self.uses_vector_cache = true;
+        // a broadcast reads one element, which EVEX never needs aligned
         let opened = self.begin_vector_access(
             insn,
-            form.memory_bytes(),
-            form.aligned_memory(),
+            if broadcast {
+                1 << form.element_log2()
+            } else {
+                form.memory_bytes()
+            },
+            form.aligned_memory() && !broadcast,
             false,
             Some(form.gate),
             next,
         );
+        self.load_broadcast(insn, broadcast, form.element_log2());
         self.c.v128_const(0).local_set(VECTOR_REFUSED);
         let first = form.first(insn);
         for lane in 0..lanes {
@@ -1740,8 +1761,8 @@ impl<'a> Gen<'a> {
                 self.push_register_lane(first, lane);
                 self.c.local_set(VECTOR_FIRST);
             }
-            if !memory {
-                self.push_register_lane(insn.rm, lane);
+            if !memory || broadcast {
+                self.push_second_lane(insn, broadcast, lane);
             } else if form.scalar {
                 self.c.local_get(SLOT).simd_mem(
                     if double {
@@ -1784,30 +1805,7 @@ impl<'a> Gen<'a> {
                         .simd(simd::V128_BITSELECT);
                 }
                 // NaN operands were refused, so the ordered compares are x86's predicates
-                FloatOp::Compare(relation) => {
-                    let opcode = match relation {
-                        CompareRelation::Never => {
-                            self.c.v128_const(0);
-                            None
-                        }
-                        CompareRelation::Always => {
-                            self.c.v128_const(u128::MAX);
-                            None
-                        }
-                        CompareRelation::Equal => Some((simd::F32X4_EQ, simd::F64X2_EQ)),
-                        CompareRelation::NotEqual => Some((simd::F32X4_NE, simd::F64X2_NE)),
-                        CompareRelation::Less => Some((simd::F32X4_LT, simd::F64X2_LT)),
-                        CompareRelation::LessOrEqual => Some((simd::F32X4_LE, simd::F64X2_LE)),
-                        CompareRelation::Greater => Some((simd::F32X4_GT, simd::F64X2_GT)),
-                        CompareRelation::GreaterOrEqual => Some((simd::F32X4_GE, simd::F64X2_GE)),
-                    };
-                    if let Some((single, double_op)) = opcode {
-                        self.c
-                            .local_get(VECTOR_FIRST)
-                            .local_get(VECTOR_SECOND)
-                            .simd(arithmetic(single, double_op));
-                    }
-                }
+                FloatOp::Compare(relation) => self.float_compare(relation, double),
                 _ => {
                     let opcode = match form.op {
                         FloatOp::Add => arithmetic(simd::F32X4_ADD, simd::F64X2_ADD),
@@ -1876,6 +1874,650 @@ impl<'a> Gen<'a> {
         self.c.op(op::ELSE);
         self.helper_in_branch(index, rip);
         self.end();
+        self.end_vector_access(opened, index, rip);
+    }
+
+    /// Pushes 128-bit lane `lane` of the second source of an instruction that may broadcast:
+    /// for an EVEX.b memory operand the element `load_broadcast` put in every element of
+    /// `VECTOR_MEMORY`, else ModRM.rm's lane or the memory's (`push_rm_lane`).
+    fn push_second_lane(&mut self, insn: &Insn, broadcast: bool, lane: u32) {
+        if broadcast && insn.md != MODRM_MOD_REGISTER {
+            self.c.local_get(VECTOR_MEMORY);
+        } else {
+            self.push_rm_lane(insn, lane);
+        }
+    }
+
+    /// For an EVEX.b broadcast memory operand at `SLOT` (`begin_vector_access` checked just the
+    /// element), its one element of `1 << element_log2` bytes, a dword or a quadword (the
+    /// classifiers broadcast nothing narrower), splatted into `VECTOR_MEMORY`. Nothing for a
+    /// register operand or without `broadcast`.
+    fn load_broadcast(&mut self, insn: &Insn, broadcast: bool, element_log2: u32) {
+        const DWORDS: u32 = 2;
+        if !broadcast || insn.md == MODRM_MOD_REGISTER {
+            return;
+        }
+        let splat = if element_log2 == DWORDS {
+            simd::V128_LOAD32_SPLAT
+        } else {
+            simd::V128_LOAD64_SPLAT
+        };
+        self.c
+            .local_get(SLOT)
+            .simd_mem(splat, 0)
+            .local_set(VECTOR_MEMORY);
+    }
+
+    /// Writes `VECTOR_RESULTS` lanes `0..lanes` to vector register ModRM.reg under the write
+    /// mask (elements of `1 << element_log2` bytes), then clears the rest of the register
+    /// unless `keeps_upper_lanes` (legacy SSE). For the forms that compute every lane before
+    /// writing any, because a source may be the destination.
+    fn commit_results(
+        &mut self,
+        insn: &Insn,
+        element_log2: u32,
+        lanes: u32,
+        keeps_upper_lanes: bool,
+    ) {
+        for lane in 0..lanes {
+            self.c.local_get(CPU).local_get(VECTOR_RESULTS + lane);
+            self.commit_lane(insn, element_log2, insn.reg, lane);
+        }
+        if !keeps_upper_lanes {
+            self.zero_vector_lanes(insn.reg, lanes);
+        }
+    }
+
+    /// movmskps/movmskpd (`FloatMoveMaskForm`): the sign bits of ModRM.rm's singles or doubles,
+    /// a 128-bit lane at a time through i32x4/i64x2.bitmask, into general register ModRM.reg,
+    /// zero-extended.
+    fn float_move_mask(
+        &mut self,
+        insn: &Insn,
+        form: FloatMoveMaskForm,
+        next: u64,
+        index: usize,
+        rip: u64,
+    ) {
+        let (bitmask, per_lane) = if form.double {
+            (simd::I64X2_BITMASK, 2)
+        } else {
+            (simd::I32X4_BITMASK, 4)
+        };
+        self.vector_locals = true;
+        self.uses_vector_cache = true;
+        let opened = self.begin_vector_access(insn, 0, false, false, Some(form.gate), next);
+        for lane in 0..form.bytes / LANE_BYTES {
+            self.push_register_lane(insn.rm, lane);
+            self.c.simd(bitmask).op(op::I64_EXTEND_I32_U);
+            if lane > 0 {
+                self.c
+                    .i64_const((per_lane * lane) as i64)
+                    .op(op::I64_SHL)
+                    .op(op::I64_OR);
+            }
+        }
+        self.c.local_set(VALUE);
+        self.write_reg(insn.reg, false, 8, VALUE);
+        self.end_vector_access(opened, index, rip);
+    }
+
+    /// pinsrb/w/d/q and pextrb/w/d/q (`InsertExtractForm`): one element of the low 128 bits
+    /// through replace_lane and extract_lane. An insert keeps the rest of its vector source's
+    /// lane (legacy SSE: the destination's, whose upper lanes it leaves; VEX: vvvv's, the upper
+    /// lanes cleared). An extract to a general register writes it whole, zero-extended (the
+    /// 32-bit write of pextrb/w/d does too); one to memory stores just the element. Returns
+    /// whether it stored.
+    fn insert_extract(
+        &mut self,
+        insn: &Insn,
+        form: InsertExtractForm,
+        next: u64,
+        index: usize,
+        rip: u64,
+    ) -> bool {
+        const QUADWORDS: u32 = 3;
+        let element_bytes = 1u8 << form.element_log2;
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        let element = form.index as u8;
+        self.vector_locals = true;
+        self.uses_vector_cache = true;
+        let opened = self.begin_vector_access(
+            insn,
+            element_bytes as u32,
+            false,
+            !form.insert,
+            Some(form.gate),
+            next,
+        );
+        if form.insert {
+            self.c.local_get(CPU);
+            self.push_register_lane(form.vector_source(insn), 0);
+            if memory {
+                self.c
+                    .local_get(SLOT)
+                    .mem(load_opcode(element_bytes, false), 0);
+            } else {
+                self.read_reg(insn.rm & GENERAL_REGISTER_MASK, false, 8);
+            }
+            if form.element_log2 != QUADWORDS {
+                self.c.op(op::I32_WRAP_I64);
+            }
+            let replace = [
+                simd::I8X16_REPLACE_LANE,
+                simd::I16X8_REPLACE_LANE,
+                simd::I32X4_REPLACE_LANE,
+                simd::I64X2_REPLACE_LANE,
+            ][form.element_log2 as usize];
+            self.c.extract_lane(replace, element);
+            self.commit_lane(insn, form.element_log2, insn.reg, 0);
+            if !form.legacy() {
+                self.zero_vector_lanes(insn.reg, 1);
+            }
+        } else {
+            if memory {
+                self.c.local_get(SLOT);
+            }
+            self.push_register_lane(form.vector_source(insn), 0);
+            let extract = [
+                simd::I8X16_EXTRACT_LANE_U,
+                simd::I16X8_EXTRACT_LANE_U,
+                simd::I32X4_EXTRACT_LANE,
+                simd::I64X2_EXTRACT_LANE,
+            ][form.element_log2 as usize];
+            self.c.extract_lane(extract, element);
+            if form.element_log2 != QUADWORDS {
+                self.c.op(op::I64_EXTEND_I32_U);
+            }
+            if memory {
+                self.c.mem(memory_store_opcode(element_bytes), 0);
+            } else {
+                let general = if form.general_in_reg {
+                    insn.reg
+                } else {
+                    insn.rm
+                };
+                self.c.local_set(VALUE);
+                self.write_reg(general & GENERAL_REGISTER_MASK, false, 8, VALUE);
+            }
+        }
+        self.end_vector_access(opened, index, rip);
+        memory && !form.insert
+    }
+
+    /// pmovzx/pmovsx (`ExtendForm`): result lane `n` widens the source bytes from
+    /// `n * 16 / ratio`, moved to the bottom by a shuffle and widened by extend_low once per
+    /// doubling. The source is ModRM.rm's low lanes or `ExtendForm::source_bytes` of memory
+    /// (32 bytes, two pieces, for a 512-bit doubling), and every result lane is computed before
+    /// any is written, since the source may be the destination.
+    fn extend(&mut self, insn: &Insn, form: ExtendForm, next: u64, index: usize, rip: u64) {
+        const MEMORY_PIECES: [u32; 2] = [VECTOR_MEMORY, VECTOR_SECOND];
+        let lanes = form.bytes / LANE_BYTES;
+        let source_bytes = form.source_bytes();
+        let per_lane = LANE_BYTES >> form.ratio_log2();
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        self.vector_locals = true;
+        self.uses_vector_cache = true;
+        let opened =
+            self.begin_vector_access(insn, source_bytes, false, false, Some(form.gate), next);
+        if memory {
+            for piece in 0..source_bytes.div_ceil(LANE_BYTES) {
+                // the narrow loads read exactly the source; the bytes above it are never used
+                let load = match source_bytes {
+                    2 => simd::V128_LOAD16_SPLAT,
+                    4 => simd::V128_LOAD32_ZERO,
+                    8 => simd::V128_LOAD64_ZERO,
+                    _ => simd::V128_LOAD,
+                };
+                self.c
+                    .local_get(SLOT)
+                    .simd_mem(load, piece * LANE_BYTES)
+                    .local_set(MEMORY_PIECES[piece as usize]);
+            }
+        }
+        for lane in 0..lanes {
+            let start = lane * per_lane;
+            let (piece, offset) = (start / LANE_BYTES, start % LANE_BYTES);
+            if memory {
+                self.c.local_get(MEMORY_PIECES[piece as usize]);
+            } else {
+                self.push_register_lane(insn.rm, piece);
+            }
+            if offset != 0 {
+                self.c
+                    .v128_const(0)
+                    .shuffle(core::array::from_fn(|byte| (offset as usize + byte) as u8));
+            }
+            for step in 0..form.ratio_log2() {
+                self.c.simd(match (form.from_log2 + step, form.signed) {
+                    (0, true) => simd::I16X8_EXTEND_LOW_I8X16_S,
+                    (0, false) => simd::I16X8_EXTEND_LOW_I8X16_U,
+                    (1, true) => simd::I32X4_EXTEND_LOW_I16X8_S,
+                    (1, false) => simd::I32X4_EXTEND_LOW_I16X8_U,
+                    (_, true) => simd::I64X2_EXTEND_LOW_I32X4_S,
+                    (_, false) => simd::I64X2_EXTEND_LOW_I32X4_U,
+                });
+            }
+            self.c.local_set(VECTOR_RESULTS + lane);
+        }
+        self.commit_results(insn, form.to_log2, lanes, form.legacy());
+        self.end_vector_access(opened, index, rip);
+    }
+
+    /// vpsllv/vpsrlv/vpsrav (`VariableShiftForm`): every element of vvvv shifted by the same
+    /// element of ModRM.rm (memory, a broadcast element), the whole element the count. Wasm's
+    /// vector shifts take one count for all lanes, so each element goes through i64: extracted
+    /// (sign-extended for the arithmetic shift), shifted, and replaced. A logical shift by at
+    /// least the width gives zero and an arithmetic one shifts by `width - 1`, the sign; i64's
+    /// shift takes its count modulo 64, which the `select` throws away.
+    fn variable_shift(
+        &mut self,
+        insn: &Insn,
+        form: VariableShiftForm,
+        next: u64,
+        index: usize,
+        rip: u64,
+    ) {
+        const QUADWORDS: u32 = 3;
+        let size = form.element_log2;
+        let lanes = form.bytes / LANE_BYTES;
+        let width = (u8::BITS << size) as i64;
+        let arithmetic = form.shift == ElementShift::RightArithmetic;
+        let quadwords = size == QUADWORDS;
+        let (extract_value, extract_count, replace) = match size {
+            1 => (
+                if arithmetic {
+                    simd::I16X8_EXTRACT_LANE_S
+                } else {
+                    simd::I16X8_EXTRACT_LANE_U
+                },
+                simd::I16X8_EXTRACT_LANE_U,
+                simd::I16X8_REPLACE_LANE,
+            ),
+            2 => (
+                simd::I32X4_EXTRACT_LANE,
+                simd::I32X4_EXTRACT_LANE,
+                simd::I32X4_REPLACE_LANE,
+            ),
+            _ => (
+                simd::I64X2_EXTRACT_LANE,
+                simd::I64X2_EXTRACT_LANE,
+                simd::I64X2_REPLACE_LANE,
+            ),
+        };
+        self.vector_locals = true;
+        self.uses_vector_cache = true;
+        let memory_bytes = if form.broadcast {
+            1 << size
+        } else {
+            form.bytes
+        };
+        let opened =
+            self.begin_vector_access(insn, memory_bytes, false, false, Some(form.gate), next);
+        self.load_broadcast(insn, form.broadcast, size);
+        for lane in 0..lanes {
+            let result = VECTOR_RESULTS + lane;
+            self.push_register_lane(insn.vex_v, lane);
+            self.c.local_tee(VECTOR_FIRST).local_set(result);
+            self.push_second_lane(insn, form.broadcast, lane);
+            self.c.local_set(VECTOR_SECOND);
+            for element in 0..(LANE_BYTES >> size) as u8 {
+                self.c.local_get(result);
+                self.c
+                    .local_get(VECTOR_FIRST)
+                    .extract_lane(extract_value, element);
+                if !quadwords {
+                    self.c.op(if arithmetic {
+                        op::I64_EXTEND_I32_S
+                    } else {
+                        op::I64_EXTEND_I32_U
+                    });
+                }
+                self.c
+                    .local_get(VECTOR_SECOND)
+                    .extract_lane(extract_count, element);
+                if !quadwords {
+                    self.c.op(op::I64_EXTEND_I32_U);
+                }
+                self.c.local_set(SCRATCH_B);
+                if arithmetic {
+                    // by min(count, width - 1)
+                    self.c
+                        .local_get(SCRATCH_B)
+                        .i64_const(width - 1)
+                        .local_get(SCRATCH_B)
+                        .i64_const(width - 1)
+                        .op(op::I64_LT_U)
+                        .op(op::SELECT)
+                        .op(op::I64_SHR_S);
+                } else {
+                    self.c
+                        .local_get(SCRATCH_B)
+                        .op(if form.shift == ElementShift::Left {
+                            op::I64_SHL
+                        } else {
+                            op::I64_SHR_U
+                        })
+                        .i64_const(0)
+                        .local_get(SCRATCH_B)
+                        .i64_const(width)
+                        .op(op::I64_LT_U)
+                        .op(op::SELECT);
+                }
+                if !quadwords {
+                    self.c.op(op::I32_WRAP_I64);
+                }
+                self.c.extract_lane(replace, element).local_set(result);
+            }
+        }
+        self.commit_results(insn, size, lanes, false);
+        self.end_vector_access(opened, index, rip);
+    }
+
+    /// Pushes the vpcmp relation `predicate` (`MaskPredicate::Integer`) of `VECTOR_FIRST` to
+    /// `VECTOR_SECOND`, elements of `1 << element_log2` bytes, as a vector of all-ones elements
+    /// where it holds. i64x2 has no unsigned orderings, so unsigned quadwords have their sign
+    /// bits flipped first, which turns the unsigned order into the signed one.
+    fn compare_elements(&mut self, element_log2: u32, signed: bool, predicate: u8) {
+        const QUADWORD_SIGNS: u128 = (1 << 63) | (1 << 127);
+        use simd::*;
+        // eq, lt, le, ne, ge (vpcmp's nlt), gt (nle)
+        let opcodes = match (element_log2, signed) {
+            (0, true) => [
+                I8X16_EQ, I8X16_LT_S, I8X16_LE_S, I8X16_NE, I8X16_GE_S, I8X16_GT_S,
+            ],
+            (0, false) => [
+                I8X16_EQ, I8X16_LT_U, I8X16_LE_U, I8X16_NE, I8X16_GE_U, I8X16_GT_U,
+            ],
+            (1, true) => [
+                I16X8_EQ, I16X8_LT_S, I16X8_LE_S, I16X8_NE, I16X8_GE_S, I16X8_GT_S,
+            ],
+            (1, false) => [
+                I16X8_EQ, I16X8_LT_U, I16X8_LE_U, I16X8_NE, I16X8_GE_U, I16X8_GT_U,
+            ],
+            (2, true) => [
+                I32X4_EQ, I32X4_LT_S, I32X4_LE_S, I32X4_NE, I32X4_GE_S, I32X4_GT_S,
+            ],
+            (2, false) => [
+                I32X4_EQ, I32X4_LT_U, I32X4_LE_U, I32X4_NE, I32X4_GE_U, I32X4_GT_U,
+            ],
+            _ => [
+                I64X2_EQ, I64X2_LT_S, I64X2_LE_S, I64X2_NE, I64X2_GE_S, I64X2_GT_S,
+            ],
+        };
+        let opcode = match predicate {
+            VPCMP_FALSE => {
+                self.c.v128_const(0);
+                return;
+            }
+            VPCMP_TRUE => {
+                self.c.v128_const(u128::MAX);
+                return;
+            }
+            0 => opcodes[0],
+            1 => opcodes[1],
+            2 => opcodes[2],
+            4 => opcodes[3],
+            5 => opcodes[4],
+            _ => opcodes[5],
+        };
+        let flip = element_log2 == 3 && !signed;
+        for operand in [VECTOR_FIRST, VECTOR_SECOND] {
+            self.c.local_get(operand);
+            if flip {
+                self.c.v128_const(QUADWORD_SIGNS).simd(V128_XOR);
+            }
+        }
+        self.c.simd(opcode);
+    }
+
+    /// Pushes `VECTOR_FIRST relation VECTOR_SECOND` on singles or doubles, all ones where it
+    /// holds. The compares are wasm's ordered ones, x86's predicates only once NaN operands are
+    /// refused, which the callers do.
+    fn float_compare(&mut self, relation: CompareRelation, double: bool) {
+        let opcode = match relation {
+            CompareRelation::Never => {
+                self.c.v128_const(0);
+                return;
+            }
+            CompareRelation::Always => {
+                self.c.v128_const(u128::MAX);
+                return;
+            }
+            CompareRelation::Equal => (simd::F32X4_EQ, simd::F64X2_EQ),
+            CompareRelation::NotEqual => (simd::F32X4_NE, simd::F64X2_NE),
+            CompareRelation::Less => (simd::F32X4_LT, simd::F64X2_LT),
+            CompareRelation::LessOrEqual => (simd::F32X4_LE, simd::F64X2_LE),
+            CompareRelation::Greater => (simd::F32X4_GT, simd::F64X2_GT),
+            CompareRelation::GreaterOrEqual => (simd::F32X4_GE, simd::F64X2_GE),
+        };
+        self.c
+            .local_get(VECTOR_FIRST)
+            .local_get(VECTOR_SECOND)
+            .simd(if double { opcode.1 } else { opcode.0 });
+    }
+
+    /// EVEX compares into an opmask (`MaskCompareForm`): every element of vvvv against ModRM.rm,
+    /// memory or a broadcast element, one bit per element gathered a 128-bit lane at a time by
+    /// the bitmask of its element width, ANDed with the write mask (masked-off elements give 0,
+    /// not the old bit) and stored to opmask ModRM.reg; bits past the vector length are zero.
+    /// The floating-point compares refuse NaN and denormal operands in every element, masked
+    /// or not, as `float_vector` does, so the relation is ordered and raises nothing under any
+    /// MXCSR; the interpreter runs the instruction before the opmask is written if any is.
+    fn mask_compare(
+        &mut self,
+        insn: &Insn,
+        form: MaskCompareForm,
+        next: u64,
+        index: usize,
+        rip: u64,
+    ) {
+        let size = form.element_log2;
+        let lanes = form.bytes / LANE_BYTES;
+        let per_lane = (LANE_BYTES >> size) as i64;
+        let float = matches!(form.predicate, MaskPredicate::Float(_));
+        let double = size == 3;
+        self.vector_locals = true;
+        self.uses_vector_cache = true;
+        let memory_bytes = if form.broadcast {
+            1 << size
+        } else {
+            form.bytes
+        };
+        let opened = self.begin_vector_access(
+            insn,
+            memory_bytes,
+            false,
+            false,
+            Some(VectorGate::Avx512),
+            next,
+        );
+        self.load_broadcast(insn, form.broadcast, size);
+        if float {
+            self.c.v128_const(0).local_set(VECTOR_REFUSED);
+        }
+        for lane in 0..lanes {
+            self.push_register_lane(insn.vex_v, lane);
+            self.c.local_set(VECTOR_FIRST);
+            self.push_second_lane(insn, form.broadcast, lane);
+            self.c.local_set(VECTOR_SECOND);
+            match form.predicate {
+                MaskPredicate::Integer { signed, predicate } => {
+                    self.compare_elements(size, signed, predicate);
+                }
+                MaskPredicate::Test { negate } => {
+                    let (equal, not_equal) = [
+                        (simd::I8X16_EQ, simd::I8X16_NE),
+                        (simd::I16X8_EQ, simd::I16X8_NE),
+                        (simd::I32X4_EQ, simd::I32X4_NE),
+                        (simd::I64X2_EQ, simd::I64X2_NE),
+                    ][size as usize];
+                    self.c
+                        .local_get(VECTOR_FIRST)
+                        .local_get(VECTOR_SECOND)
+                        .simd(simd::V128_AND)
+                        .v128_const(0)
+                        .simd(if negate { equal } else { not_equal });
+                }
+                MaskPredicate::Float(relation) => {
+                    self.refuse_outside_domain(VECTOR_FIRST, double, false, false);
+                    self.refuse_outside_domain(VECTOR_SECOND, double, false, false);
+                    self.float_compare(relation, double);
+                }
+            }
+            let bitmask = [
+                simd::I8X16_BITMASK,
+                simd::I16X8_BITMASK,
+                simd::I32X4_BITMASK,
+                simd::I64X2_BITMASK,
+            ][size as usize];
+            self.c.simd(bitmask).op(op::I64_EXTEND_I32_U);
+            if lane > 0 {
+                self.c
+                    .i64_const(per_lane * lane as i64)
+                    .op(op::I64_SHL)
+                    .op(op::I64_OR);
+            }
+        }
+        self.c.local_set(VALUE);
+        if float {
+            self.c
+                .local_get(VECTOR_REFUSED)
+                .simd(simd::V128_ANY_TRUE)
+                .op(op::I32_EQZ)
+                .begin_if(BLOCK_VOID);
+        }
+        self.c.local_get(CPU).local_get(VALUE);
+        if insn.evex_mask != 0 {
+            self.c
+                .local_get(CPU)
+                .mem(op::I64_LOAD, OPMASK + OPMASK_SIZE * insn.evex_mask as u32)
+                .op(op::I64_AND);
+        }
+        self.c.mem(
+            op::I64_STORE,
+            OPMASK + OPMASK_SIZE * (insn.reg & OPMASK_REGISTER_MASK) as u32,
+        );
+        if float {
+            self.c.op(op::ELSE);
+            self.helper_in_branch(index, rip);
+            self.end();
+        }
+        self.end_vector_access(opened, index, rip);
+    }
+
+    /// Pushes the bitwise function of `VECTOR_FIRST` (b) and `VECTOR_SECOND` (c) whose truth
+    /// table is the low four bits of `table`, bit `(b << 1) | c` (a quarter of a vpternlog
+    /// immediate), in one or two instructions.
+    fn two_input_logic(&mut self, table: u8) {
+        const NONE: u8 = 0x0;
+        const NOR: u8 = 0x1;
+        const C_AND_NOT_B: u8 = 0x2;
+        const NOT_B: u8 = 0x3;
+        const B_AND_NOT_C: u8 = 0x4;
+        const NOT_C: u8 = 0x5;
+        const XOR: u8 = 0x6;
+        const NAND: u8 = 0x7;
+        const AND: u8 = 0x8;
+        const XNOR: u8 = 0x9;
+        const C: u8 = 0xa;
+        const C_OR_NOT_B: u8 = 0xb;
+        const B: u8 = 0xc;
+        const B_OR_NOT_C: u8 = 0xd;
+        const OR: u8 = 0xe;
+        const TABLE_MASK: u8 = 0xf;
+        let (b, c) = (VECTOR_FIRST, VECTOR_SECOND);
+        let code = &mut self.c;
+        match table & TABLE_MASK {
+            NONE => code.v128_const(0),
+            NOR => code
+                .local_get(b)
+                .local_get(c)
+                .simd(simd::V128_OR)
+                .simd(simd::V128_NOT),
+            // v128.andnot is first & !second
+            C_AND_NOT_B => code.local_get(c).local_get(b).simd(simd::V128_ANDNOT),
+            NOT_B => code.local_get(b).simd(simd::V128_NOT),
+            B_AND_NOT_C => code.local_get(b).local_get(c).simd(simd::V128_ANDNOT),
+            NOT_C => code.local_get(c).simd(simd::V128_NOT),
+            XOR => code.local_get(b).local_get(c).simd(simd::V128_XOR),
+            NAND => code
+                .local_get(b)
+                .local_get(c)
+                .simd(simd::V128_AND)
+                .simd(simd::V128_NOT),
+            AND => code.local_get(b).local_get(c).simd(simd::V128_AND),
+            XNOR => code
+                .local_get(b)
+                .local_get(c)
+                .simd(simd::V128_XOR)
+                .simd(simd::V128_NOT),
+            C => code.local_get(c),
+            C_OR_NOT_B => code
+                .local_get(c)
+                .local_get(b)
+                .simd(simd::V128_NOT)
+                .simd(simd::V128_OR),
+            B => code.local_get(b),
+            B_OR_NOT_C => code
+                .local_get(b)
+                .local_get(c)
+                .simd(simd::V128_NOT)
+                .simd(simd::V128_OR),
+            OR => code.local_get(b).local_get(c).simd(simd::V128_OR),
+            _ => code.v128_const(u128::MAX),
+        };
+    }
+
+    /// vpternlogd/q (`TernaryLogicForm`): the immediate is a truth table indexed by
+    /// `(A << 2) | (B << 1) | C`, A the destination's old bit, B vvvv's, C ModRM.rm's (or
+    /// memory's, or the broadcast element's). Split on A: the high nibble is a function of B and
+    /// C where A is set, the low nibble where it is clear (`two_input_logic`), and a bitselect
+    /// by A picks between them. Every lane is computed before the first is written, since the
+    /// destination is an operand.
+    fn ternary_logic(
+        &mut self,
+        insn: &Insn,
+        form: TernaryLogicForm,
+        next: u64,
+        index: usize,
+        rip: u64,
+    ) {
+        const NIBBLE_BITS: u8 = 4;
+        const LOW_NIBBLE: u8 = (1 << NIBBLE_BITS) - 1;
+        let lanes = form.bytes / LANE_BYTES;
+        let where_set = form.table >> NIBBLE_BITS;
+        let where_clear = form.table & LOW_NIBBLE;
+        self.vector_locals = true;
+        self.uses_vector_cache = true;
+        let memory_bytes = if form.broadcast {
+            1 << form.element_log2
+        } else {
+            form.bytes
+        };
+        let opened = self.begin_vector_access(
+            insn,
+            memory_bytes,
+            false,
+            false,
+            Some(VectorGate::Avx512),
+            next,
+        );
+        self.load_broadcast(insn, form.broadcast, form.element_log2);
+        for lane in 0..lanes {
+            self.push_register_lane(insn.vex_v, lane);
+            self.c.local_set(VECTOR_FIRST);
+            self.push_second_lane(insn, form.broadcast, lane);
+            self.c.local_set(VECTOR_SECOND);
+            self.two_input_logic(where_set);
+            if where_set != where_clear {
+                self.two_input_logic(where_clear);
+                self.push_register_lane(insn.reg, lane);
+                self.c.simd(simd::V128_BITSELECT);
+            }
+            self.c.local_set(VECTOR_RESULTS + lane);
+        }
+        self.commit_results(insn, form.element_log2, lanes, false);
         self.end_vector_access(opened, index, rip);
     }
 
@@ -2433,6 +3075,7 @@ impl<'a> Gen<'a> {
         &mut self,
         insn: &Insn,
         form: EvexForm,
+        broadcast: bool,
         next: u64,
         index: usize,
         rip: u64,
@@ -2447,9 +3090,11 @@ impl<'a> Gen<'a> {
         let opened =
             self.begin_vector_access(insn, access_bytes, aligned, write, Some(form.gate), next);
         let memory = insn.md != MODRM_MOD_REGISTER;
+        // `evex_broadcast_form` made `memory_bytes` the element
+        self.load_broadcast(insn, broadcast, form.memory_bytes.trailing_zeros());
         match form.kind {
             EvexKind::Shuffle(_) | EvexKind::Shift { .. } | EvexKind::Absolute { .. } => {
-                self.lane_rearrange(insn, &form, lanes);
+                self.lane_rearrange(insn, &form, lanes, broadcast);
             }
             EvexKind::Move { load, .. } => {
                 // A masked store to memory is not classified (see `evex_form`): with memory this
@@ -2483,7 +3128,7 @@ impl<'a> Gen<'a> {
                     self.c.local_get(CPU);
                     self.push_register_lane(form.first(insn), lane);
                     self.c.local_set(VECTOR_FIRST);
-                    self.push_rm_lane(insn, lane);
+                    self.push_second_lane(insn, broadcast, lane);
                     self.c.local_set(VECTOR_SECOND);
                     self.lane_alu(operation, lane_log2);
                     self.commit_lane(insn, form.element_log2, destination, lane);
@@ -5982,6 +6627,51 @@ impl<'a> Gen<'a> {
             MOVD_TO_VECTOR | MOVD_FROM_VECTOR if plain && insn.p66 && insn.rep == 0 => {
                 store = self.movd(&insn, insn.op == MOVD_TO_VECTOR, next, index, rip);
             }
+            // movmskps/movmskpd (`float_move_mask`)
+            _ if plain && self.addrs.simd && float_move_mask_form(&insn).is_some() => {
+                let form = float_move_mask_form(&insn).unwrap();
+                self.float_move_mask(&insn, form, next, index, rip);
+            }
+            // pinsrb/w/d/q and pextrb/w/d/q, legacy and VEX (`insert_extract`)
+            _ if plain && self.addrs.simd && insert_extract_form(&insn).is_some() => {
+                let form = insert_extract_form(&insn).unwrap();
+                store = self.insert_extract(&insn, form, next, index, rip);
+            }
+            // pmovzx/pmovsx in every encoding (`extend`)
+            _ if plain && self.addrs.simd && extend_form(&insn).is_some() => {
+                let form = extend_form(&insn).unwrap();
+                self.extend(&insn, form, next, index, rip);
+            }
+            // vpsllv/vpsrlv/vpsrav (`variable_shift`)
+            _ if plain && self.addrs.simd && variable_shift_form(&insn).is_some() => {
+                let form = variable_shift_form(&insn).unwrap();
+                self.variable_shift(&insn, form, next, index, rip);
+            }
+            // EVEX integer and floating-point compares into an opmask (`mask_compare`)
+            _ if plain && self.addrs.simd && mask_compare_form(&insn).is_some() => {
+                let form = mask_compare_form(&insn).unwrap();
+                self.mask_compare(&insn, form, next, index, rip);
+            }
+            // vpternlogd/q (`ternary_logic`)
+            _ if plain && self.addrs.simd && ternary_logic_form(&insn).is_some() => {
+                let form = ternary_logic_form(&insn).unwrap();
+                self.ternary_logic(&insn, form, next, index, rip);
+            }
+            // Lane-engine and floating-point forms with an EVEX.b broadcast memory operand
+            _ if plain
+                && self.addrs.simd
+                && evex_broadcast_form(&insn).is_some_and(|form| lane_form_inline(&form.form)) =>
+            {
+                let form = evex_broadcast_form(&insn).unwrap();
+                store = self.evex_vector(&insn, form.form, true, next, index, rip);
+            }
+            _ if plain
+                && self.addrs.simd
+                && float_broadcast_form(&insn).is_some_and(|form| float_form_inline(&form)) =>
+            {
+                let form = float_broadcast_form(&insn).unwrap();
+                self.float_vector(&insn, form, true, next, index, rip);
+            }
             // ucomis/comis and the scalar conversions in every encoding (`scalar_float`)
             _ if plain && scalar_float_form(&insn).is_some() => {
                 let form = scalar_float_form(&insn).unwrap();
@@ -5998,7 +6688,7 @@ impl<'a> Gen<'a> {
                 && float_form(&insn).is_some_and(|form| float_form_inline(&form)) =>
             {
                 let form = float_form(&insn).unwrap();
-                self.float_vector(&insn, form, next, index, rip);
+                self.float_vector(&insn, form, false, next, index, rip);
             }
             // AVX and AVX-512 moves, integer logic, arithmetic and compares, byte compares and
             // tests into an opmask register, broadcasts from a general register, vpmovmskb and
@@ -6024,7 +6714,7 @@ impl<'a> Gen<'a> {
                         self.kmov(&insn, form.kind, index, rip);
                     }
                     _ if self.addrs.simd && lane_form_inline(&form) => {
-                        store = self.evex_vector(&insn, form, next, index, rip);
+                        store = self.evex_vector(&insn, form, false, next, index, rip);
                     }
                     _ => return false,
                 }
@@ -6223,7 +6913,7 @@ impl<'a> Gen<'a> {
                 && legacy_form(&insn).is_some_and(|form| lane_form_inline(&form)) =>
             {
                 let form = legacy_form(&insn).unwrap();
-                store = self.evex_vector(&insn, form, next, index, rip);
+                store = self.evex_vector(&insn, form, false, next, index, rip);
             }
             // The SHA extensions, pshufd, palignr, pshufb, the SSE2 integer instructions that
             // `vector_alu` leaves, pshuflw/pshufhw, pblendw, movhlps/movlhps: see `whole_vector`

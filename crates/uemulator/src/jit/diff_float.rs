@@ -317,9 +317,10 @@ fn fma_forms_match_the_interpreter() {
 fn the_float_forms_run_without_the_interpreter() {
     // The FMAs need the host's own fused multiply-add with one rounding (never a multiply and
     // an add): every aarch64, an x86-64 with FMA3 (not Rosetta), never WebAssembly, whose
-    // relaxed `madd` may round twice. Without it they rightly stay interpreted.
+    // relaxed `madd` may round twice. Without it they rightly stay interpreted. On x86-64 ask
+    // the generator, not the CPU: `UEMULATOR_TEST_HOST_VECTOR=sse` takes FMA3 away from it.
     #[cfg(target_arch = "x86_64")]
-    let host_fma = std::is_x86_feature_detected!("fma");
+    let host_fma = super::emit_x64::HostVectorFeatures::detect().fma;
     #[cfg(not(target_arch = "x86_64"))]
     let host_fma = cfg!(target_arch = "aarch64");
     let tables: &[&[(&str, &[u8])]] = if host_fma {

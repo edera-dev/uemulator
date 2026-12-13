@@ -117,6 +117,7 @@ pub(crate) mod op {
     pub const I64_REINTERPRET_F64: u8 = 0xbd;
     pub const F32_REINTERPRET_I32: u8 = 0xbe;
     pub const F64_REINTERPRET_I64: u8 = 0xbf;
+    pub const I64_EXTEND_I32_S: u8 = 0xac;
     pub const I64_EXTEND_I32_U: u8 = 0xad;
     pub const I64_EXTEND8_S: u8 = 0xc2;
     pub const I64_EXTEND16_S: u8 = 0xc3;
@@ -132,6 +133,8 @@ pub(crate) mod simd {
     /// One byte (word) from memory in every byte (word) of the vector.
     pub const V128_LOAD8_SPLAT: u32 = 0x07;
     pub const V128_LOAD16_SPLAT: u32 = 0x08;
+    pub const V128_LOAD32_SPLAT: u32 = 0x09;
+    pub const V128_LOAD64_SPLAT: u32 = 0x0a;
     pub const V128_STORE: u32 = 0x0b;
     /// Followed by the 16 bytes of the constant (`Code::v128_const`).
     pub const V128_CONST: u32 = 0x0c;
@@ -142,9 +145,18 @@ pub(crate) mod simd {
     pub const I16X8_SPLAT: u32 = 0x10;
     pub const I32X4_SPLAT: u32 = 0x11;
     pub const I64X2_SPLAT: u32 = 0x12;
-    /// The extract_lane opcodes take the lane as an immediate byte (`Code::extract_lane`).
+    /// The extract_lane and replace_lane opcodes take the lane as an immediate byte
+    /// (`Code::extract_lane`). The byte and word extracts give an i32, sign- (`_s`) or
+    /// zero-extended (`_u`); a replace takes an i32 (i64 for i64x2) and keeps its low bits.
+    pub const I8X16_EXTRACT_LANE_U: u32 = 0x16;
+    pub const I8X16_REPLACE_LANE: u32 = 0x17;
+    pub const I16X8_EXTRACT_LANE_S: u32 = 0x18;
+    pub const I16X8_EXTRACT_LANE_U: u32 = 0x19;
+    pub const I16X8_REPLACE_LANE: u32 = 0x1a;
     pub const I32X4_EXTRACT_LANE: u32 = 0x1b;
+    pub const I32X4_REPLACE_LANE: u32 = 0x1c;
     pub const I64X2_EXTRACT_LANE: u32 = 0x1d;
+    pub const I64X2_REPLACE_LANE: u32 = 0x1e;
     pub const I8X16_EQ: u32 = 0x23;
     pub const I8X16_NE: u32 = 0x24;
     pub const I8X16_LT_S: u32 = 0x25;
@@ -156,12 +168,25 @@ pub(crate) mod simd {
     pub const I8X16_GE_S: u32 = 0x2b;
     pub const I8X16_GE_U: u32 = 0x2c;
     pub const I16X8_EQ: u32 = 0x2d;
+    pub const I16X8_NE: u32 = 0x2e;
+    pub const I16X8_LT_S: u32 = 0x2f;
+    pub const I16X8_LT_U: u32 = 0x30;
     pub const I16X8_GT_S: u32 = 0x31;
+    pub const I16X8_GT_U: u32 = 0x32;
+    pub const I16X8_LE_S: u32 = 0x33;
+    pub const I16X8_LE_U: u32 = 0x34;
+    pub const I16X8_GE_S: u32 = 0x35;
+    pub const I16X8_GE_U: u32 = 0x36;
     pub const I32X4_EQ: u32 = 0x37;
+    pub const I32X4_NE: u32 = 0x38;
     pub const I32X4_LT_S: u32 = 0x39;
     pub const I32X4_LT_U: u32 = 0x3a;
     pub const I32X4_GT_S: u32 = 0x3b;
     pub const I32X4_GT_U: u32 = 0x3c;
+    pub const I32X4_LE_S: u32 = 0x3d;
+    pub const I32X4_LE_U: u32 = 0x3e;
+    pub const I32X4_GE_S: u32 = 0x3f;
+    pub const I32X4_GE_U: u32 = 0x40;
     /// Ordered compares: false where either operand is NaN.
     /// The float compares are ordered (false with a NaN operand) except `ne` (true).
     pub const F32X4_EQ: u32 = 0x41;
@@ -176,6 +201,7 @@ pub(crate) mod simd {
     pub const F64X2_GT: u32 = 0x4a;
     pub const F64X2_LE: u32 = 0x4b;
     pub const F64X2_GE: u32 = 0x4c;
+    pub const V128_NOT: u32 = 0x4d;
     pub const V128_AND: u32 = 0x4e;
     pub const V128_ANDNOT: u32 = 0x4f;
     pub const V128_OR: u32 = 0x50;
@@ -211,8 +237,13 @@ pub(crate) mod simd {
     pub const I8X16_MAX_U: u32 = 0x79;
     pub const I8X16_AVGR_U: u32 = 0x7b;
     pub const I16X8_ABS: u32 = 0x80;
+    /// The sign bit of every element, element `n` in bit `n` of the i32 (`i8x16.bitmask` too).
+    pub const I16X8_BITMASK: u32 = 0x84;
     pub const I16X8_NARROW_I32X4_S: u32 = 0x85;
     pub const I16X8_NARROW_I32X4_U: u32 = 0x86;
+    /// The low half's elements sign- (`_s`) or zero-extended (`_u`) to twice the width.
+    pub const I16X8_EXTEND_LOW_I8X16_S: u32 = 0x87;
+    pub const I16X8_EXTEND_LOW_I8X16_U: u32 = 0x89;
     pub const I16X8_SHL: u32 = 0x8b;
     pub const I16X8_SHR_S: u32 = 0x8c;
     pub const I16X8_SHR_U: u32 = 0x8d;
@@ -230,6 +261,9 @@ pub(crate) mod simd {
     pub const I16X8_MAX_U: u32 = 0x99;
     pub const I16X8_AVGR_U: u32 = 0x9b;
     pub const I32X4_ABS: u32 = 0xa0;
+    pub const I32X4_BITMASK: u32 = 0xa4;
+    pub const I32X4_EXTEND_LOW_I16X8_S: u32 = 0xa7;
+    pub const I32X4_EXTEND_LOW_I16X8_U: u32 = 0xa9;
     pub const I32X4_SHL: u32 = 0xab;
     pub const I32X4_SHR_S: u32 = 0xac;
     pub const I32X4_SHR_U: u32 = 0xad;
@@ -247,14 +281,21 @@ pub(crate) mod simd {
     pub const I32X4_EXTMUL_HIGH_I16X8_S: u32 = 0xbd;
     pub const I32X4_EXTMUL_LOW_I16X8_U: u32 = 0xbe;
     pub const I32X4_EXTMUL_HIGH_I16X8_U: u32 = 0xbf;
+    pub const I64X2_BITMASK: u32 = 0xc4;
+    pub const I64X2_EXTEND_LOW_I32X4_S: u32 = 0xc7;
+    pub const I64X2_EXTEND_LOW_I32X4_U: u32 = 0xc9;
     pub const I64X2_SHL: u32 = 0xcb;
     pub const I64X2_SHR_S: u32 = 0xcc;
     pub const I64X2_SHR_U: u32 = 0xcd;
     pub const I64X2_ADD: u32 = 0xce;
     pub const I64X2_SUB: u32 = 0xd1;
     pub const I64X2_EQ: u32 = 0xd6;
+    /// i64x2 has only the signed orderings.
+    pub const I64X2_NE: u32 = 0xd7;
     pub const I64X2_LT_S: u32 = 0xd8;
     pub const I64X2_GT_S: u32 = 0xd9;
+    pub const I64X2_LE_S: u32 = 0xda;
+    pub const I64X2_GE_S: u32 = 0xdb;
     /// The 64-bit products of the low two dwords of both operands.
     pub const I64X2_EXTMUL_LOW_I32X4_S: u32 = 0xdc;
     pub const I64X2_EXTMUL_LOW_I32X4_U: u32 = 0xde;
@@ -407,7 +448,7 @@ impl Code {
         self
     }
 
-    /// An `extract_lane` opcode with its lane immediate.
+    /// An `extract_lane` or `replace_lane` opcode with its lane immediate.
     pub fn extract_lane(&mut self, opcode: u32, lane: u8) -> &mut Self {
         self.simd(opcode);
         self.bytes.push(lane);

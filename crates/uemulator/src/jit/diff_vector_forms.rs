@@ -5,8 +5,8 @@
 //! on the lane engine and float forms (`evex_broadcast_form`, `float_broadcast_form`). Each runs
 //! against the interpreter over `diff_evex`'s register fillings (the float ones over
 //! `diff_float`'s operand classes), with write masks, merging and zeroing, at every length.
-//! The aarch64 and WebAssembly backends lower them; x86-64 interprets them so far, which the
-//! same cases check. The assembly is the string in each entry (`hack/asm.sh`).
+//! The aarch64, x86-64 and WebAssembly backends lower them. The assembly is the string in each
+//! entry (`hack/asm.sh`).
 
 use super::diff_evex::{FILLINGS, run_table, setup, warmed};
 use super::diff_float::{Operands, fill};
@@ -255,9 +255,8 @@ fn is_double(name: &str) -> bool {
 }
 
 /// Every case runs without the interpreter on the backends that lower them: a form that is
-/// classified but whose fast path is never taken shows up here. Remove the `target_arch` once
-/// x86-64 lowers the same classifiers too.
-#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "wasm32")))]
+/// classified but whose fast path is never taken shows up here.
+#[cfg(feature = "jit")]
 #[test]
 fn the_new_vector_forms_run_without_the_interpreter() {
     use super::diff_lanes::assert_inline;
@@ -278,9 +277,14 @@ fn the_new_vector_forms_run_without_the_interpreter() {
     for table in [FLOAT_MASK_COMPARES, FLOAT_BROADCASTS] {
         for (name, code) in table {
             // wasm has no fused multiply-add it can trust to round once, so it leaves the FMAs
-            // to the interpreter (`emit_wasm::float_form_inline`)
+            // to the interpreter (`emit_wasm::float_form_inline`), and so does an x86-64 host
+            // without FMA3 (Rosetta, or `UEMULATOR_TEST_HOST_VECTOR=sse`)
+            #[cfg(target_arch = "x86_64")]
+            let host_fma = super::emit_x64::HostVectorFeatures::detect().fma;
+            #[cfg(not(target_arch = "x86_64"))]
+            let host_fma = !cfg!(target_arch = "wasm32");
             let fused = name.starts_with("vfm") || name.starts_with("vfnm");
-            if cfg!(target_arch = "wasm32") && fused {
+            if fused && !host_fma {
                 continue;
             }
             assert_float_inline(name, code);
@@ -290,7 +294,7 @@ fn the_new_vector_forms_run_without_the_interpreter() {
 
 /// `diff_lanes::assert_inline` for a float case: once, on ordinary positive operands with the
 /// precision flag sticky, where every float form stays inline.
-#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "wasm32")))]
+#[cfg(feature = "jit")]
 fn assert_float_inline(name: &str, code: &[u8]) {
     let instruction = &code[..code.len() - 1];
     let code = warmed(code);

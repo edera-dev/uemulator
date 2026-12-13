@@ -187,6 +187,20 @@ pub const OPCODE_CONVERT_FROM_INTEGER: u8 = 0x2a;
 pub const OPCODE_CONVERT_TRUNCATE: u8 = 0x2c;
 pub const OPCODE_CONVERT_ROUND: u8 = 0x2d;
 const OPCODE_MOVD_FROM_XMM: u8 = 0x7e;
+/// movmskps (no prefix) and movmskpd (66): the sign bit of every element into a general register.
+const OPCODE_FLOAT_MOVE_MASK: u8 = 0x50;
+/// pinsrw (`66 0f c4`, SSE2), with the general register in ModRM.rm; pextrw (`66 0f c5`), with
+/// it in ModRM.reg.
+const OPCODE_PINSRW: u8 = 0xc4;
+const OPCODE_PEXTRW: u8 = 0xc5;
+/// SSE4.1's `66 0f 3a` element moves: pextrb, pextrd/q (REX.W) and pinsrb, pinsrd/q, all with
+/// the vector in ModRM.reg.
+const OPCODE3A_PEXTRB: u8 = 0x14;
+const OPCODE3A_PEXTRD: u8 = 0x16;
+const OPCODE3A_PINSRB: u8 = 0x20;
+const OPCODE3A_PINSRD: u8 = 0x22;
+/// vpternlogd (EVEX.66.0F3A.W0 25 /r ib).
+const OPCODE3A_PTERNLOGD: u8 = 0x25;
 /// vfmadd231ps (VEX 0f38 b8): `fma231` adds these bits for the other forms of the 231 family
 /// (vfmsub b(a), vfnmadd b(c), vfnmsub b(e); the scalar ones one more).
 pub const OPCODE38_FMADD231_PACKED: u8 = 0xb8;
@@ -306,6 +320,15 @@ pub const VEX_EXTRACTI128: VexOp = VexOp {
 };
 /// `vpmovmskb r32, ymm` (AVX2): the sign bit of each of the 32 bytes.
 pub const VEX_PMOVMSKB: VexOp = VexOp::sse2(0xd7);
+/// `vpbroadcastd ymm, m32` and `vpbroadcastq ymm, m64` (AVX2): the element in every element.
+pub const VEX_PBROADCASTD: VexOp = VexOp::map38(0x58);
+pub const VEX_PBROADCASTQ: VexOp = VexOp::map38(0x59);
+/// vpsrlvd, vpsravd and vpsllvd (AVX2, `VEX.66.0F38.W0 45-47`): every dword of vvvv shifted by
+/// the same dword of ModRM.rm, a count past 31 giving zero (or the sign). With VEX.W1 the
+/// logical ones take quadwords; there is no VEX vpsravq.
+pub const VEX_PSRLVD: VexOp = VexOp::map38(0x45);
+pub const VEX_PSRAVD: VexOp = VexOp::map38(0x46);
+pub const VEX_PSLLVD: VexOp = VexOp::map38(0x47);
 /// `kmovq k1, r64` (AVX512BW).
 const VEX_KMOVQ_FROM_GPR: VexOp = VexOp {
     map: VexMap::Map0F,
@@ -764,6 +787,60 @@ impl Asm {
             .extend_from_slice(&[MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7), imm]);
     }
 
+    /// `xmm_op38` with a memory source (pmovzx/pmovsx, which read only what they widen).
+    pub fn xmm_op38_mem(&mut self, opcode: u8, d: u8, m: Mem) {
+        self.code.push(OPERAND_SIZE_PREFIX);
+        self.rex(false, d, m.index.map_or(0, |i| i.0), m.base, false);
+        self.code
+            .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_38, opcode]);
+        self.modrm_mem(d, m);
+    }
+
+    /// `66 [REX.W] 0f 3a opcode /r ib` between ModRM.reg `reg` and ModRM.rm `rm`, either of
+    /// which may be the general register (pinsr/pextr).
+    fn sse3a_rri(&mut self, w: bool, opcode: u8, reg: u8, rm: u8, imm: u8) {
+        self.code.push(OPERAND_SIZE_PREFIX);
+        self.rex(w, reg, 0, rm, false);
+        self.code
+            .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_3A, opcode]);
+        self.code
+            .extend_from_slice(&[MOD_REGISTER << 6 | (reg & 7) << 3 | (rm & 7), imm]);
+    }
+
+    /// pinsrb/w/d/q: element `index` of `x` (bytes, words, dwords or quadwords by
+    /// `element_log2`) = the low bits of general register `r`, the rest of `x` kept. Only the
+    /// word form is SSE2; the rest need SSE4.1, which the caller must know the host has.
+    pub fn insert_element(&mut self, element_log2: u32, x: u8, r: u8, index: u8) {
+        match element_log2 {
+            0 => self.sse3a_rri(false, OPCODE3A_PINSRB, x, r, index),
+            1 => {
+                self.sse_rr(OPERAND_SIZE_PREFIX, OPCODE_PINSRW, x, r);
+                self.code.push(index);
+            }
+            _ => self.sse3a_rri(element_log2 == 3, OPCODE3A_PINSRD, x, r, index),
+        }
+    }
+
+    /// pextrb/w/d/q: general register `r` = element `index` of `x`, zero-extended (to 32 bits,
+    /// which clears the upper half too, or 64 for pextrq). SSE4.1 but for words, as
+    /// `insert_element`.
+    pub fn extract_element(&mut self, element_log2: u32, r: u8, x: u8, index: u8) {
+        match element_log2 {
+            0 => self.sse3a_rri(false, OPCODE3A_PEXTRB, x, r, index),
+            1 => {
+                self.sse_rr(OPERAND_SIZE_PREFIX, OPCODE_PEXTRW, r, x);
+                self.code.push(index);
+            }
+            _ => self.sse3a_rri(element_log2 == 3, OPCODE3A_PEXTRD, x, r, index),
+        }
+    }
+
+    /// movmskps/movmskpd: the sign bits of the singles (`double` false) or doubles of `x` into
+    /// the low bits of general register `r`, zero-extended.
+    pub fn float_move_mask(&mut self, double: bool, r: u8, x: u8) {
+        self.float_op(FloatShape::new(double, false), OPCODE_FLOAT_MOVE_MASK, r, x);
+    }
+
     /// `xmm_op38` with a `literal16` constant as the source, `[rip + disp32]`.
     pub fn xmm_op38_literal(&mut self, opcode: u8, d: u8, literal: Label) {
         self.code.push(OPERAND_SIZE_PREFIX);
@@ -955,6 +1032,29 @@ impl Asm {
             if zeroing { EVEX_ZEROING } else { 0 } | EVEX_V_PRIME_INVERTED | k,
             MOVDQU_LOAD,
             MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7),
+        ]);
+    }
+
+    /// `vpternlogd xmm d, xmm v, xmm s, table` (EVEX.128, AVX512F and VL, unmasked): every bit
+    /// of `d` = bit `(d << 2) | (v << 1) | s` of `table`.
+    pub fn ternary_logic(&mut self, d: u8, v: u8, s: u8, table: u8) {
+        const MAP_0F3A: u8 = 3;
+        const PREFIX_66: u8 = 0b01;
+        const EVEX_FIXED_BIT: u8 = 1 << 2;
+        const EVEX_V_PRIME_INVERTED: u8 = 1 << 3;
+        debug_assert!(d < REGISTER_COUNT && v < REGISTER_COUNT && s < REGISTER_COUNT);
+        let inverted = |register: u8| u8::from(register & 8 == 0);
+        self.code.extend_from_slice(&[
+            EVEX,
+            // R X B R' 0 0 m m, as `masked_move`
+            inverted(d) << 7 | 1 << 6 | inverted(s) << 5 | 1 << 4 | MAP_0F3A,
+            // W0, vvvv inverted, 1, pp
+            (!v & 0xf) << 3 | EVEX_FIXED_BIT | PREFIX_66,
+            // no zeroing, 128 bits, no broadcast, V' (bit 4 of vvvv) 0 stored 1, no mask
+            EVEX_V_PRIME_INVERTED,
+            OPCODE3A_PTERNLOGD,
+            MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7),
+            table,
         ]);
     }
 
@@ -4756,6 +4856,40 @@ fn crypto_forms_match_the_assembler() {
         ("vaesenc ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(OPCODE38_AESENC), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdc, 0xc1]),
         ("vaesdeclast ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(OPCODE38_AESDECLAST), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdf, 0xc1]),
         ("vpclmulqdq ymm0, ymm0, ymm1, 0x01", |a| { a.vex_rri(VexOp::map3a(OPCODE3A_PCLMULQDQ), true, 0, 0, 1, 0x01); }, &[0xc4, 0xe3, 0x7d, 0x44, 0xc1, 0x01]),
+    ];
+    check_encodings(cases);
+}
+
+    /// The host instructions of movmsk, pinsr/pextr, pmovzx/sx, the variable shifts, vpternlog and
+/// the broadcast loads (`emit_x64::float_move_mask` and its neighbors).
+#[rustfmt::skip]
+#[test]
+fn element_forms_match_the_assembler() {
+    let cases: &[EncodeCase] = &[
+        ("movmskps esi, xmm9", |a| { a.float_move_mask(false, RSI, 9); }, &[0x41, 0x0f, 0x50, 0xf1]),
+        ("movmskpd r9d, xmm1", |a| { a.float_move_mask(true, R9, 1); }, &[0x66, 0x44, 0x0f, 0x50, 0xc9]),
+        ("pinsrb xmm0, esi, 5", |a| { a.insert_element(0, 0, RSI, 5); }, &[0x66, 0x0f, 0x3a, 0x20, 0xc6, 0x05]),
+        ("pinsrw xmm9, r9d, 7", |a| { a.insert_element(1, 9, R9, 7); }, &[0x66, 0x45, 0x0f, 0xc4, 0xc9, 0x07]),
+        ("pinsrd xmm0, r9d, 3", |a| { a.insert_element(2, 0, R9, 3); }, &[0x66, 0x41, 0x0f, 0x3a, 0x22, 0xc1, 0x03]),
+        ("pinsrq xmm10, rsi, 1", |a| { a.insert_element(3, 10, RSI, 1); }, &[0x66, 0x4c, 0x0f, 0x3a, 0x22, 0xd6, 0x01]),
+        ("pextrb esi, xmm0, 15", |a| { a.extract_element(0, RSI, 0, 15); }, &[0x66, 0x0f, 0x3a, 0x14, 0xc6, 0x0f]),
+        ("pextrw r9d, xmm10, 3", |a| { a.extract_element(1, R9, 10, 3); }, &[0x66, 0x45, 0x0f, 0xc5, 0xca, 0x03]),
+        ("pextrd r9d, xmm0, 2", |a| { a.extract_element(2, R9, 0, 2); }, &[0x66, 0x41, 0x0f, 0x3a, 0x16, 0xc1, 0x02]),
+        ("pextrq rsi, xmm11, 1", |a| { a.extract_element(3, RSI, 11, 1); }, &[0x66, 0x4c, 0x0f, 0x3a, 0x16, 0xde, 0x01]),
+        ("pmovzxbw xmm0, xmm9", |a| { a.xmm_op38(0x30, 0, 9); }, &[0x66, 0x41, 0x0f, 0x38, 0x30, 0xc1]),
+        ("pmovsxdq xmm10, xmm1", |a| { a.xmm_op38(0x25, 10, 1); }, &[0x66, 0x44, 0x0f, 0x38, 0x25, 0xd1]),
+        ("pmovzxbq xmm0, word ptr [rdx+rdi]", |a| { a.xmm_op38_mem(0x32, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0x66, 0x0f, 0x38, 0x32, 0x04, 0x3a]),
+        ("pmovsxwd xmm0, qword ptr [rdx+rdi+8]", |a| { a.xmm_op38_mem(0x23, 0, mem_idx(RDX, RDI, 0, 8)); }, &[0x66, 0x0f, 0x38, 0x23, 0x44, 0x3a, 0x08]),
+        ("vpternlogd xmm0, xmm9, xmm1, 0x96", |a| { a.ternary_logic(0, 9, 1, 0x96); }, &[0x62, 0xf3, 0x35, 0x08, 0x25, 0xc1, 0x96]),
+        ("vpternlogd xmm10, xmm1, xmm15, 0xe8", |a| { a.ternary_logic(10, 1, 15, 0xe8); }, &[0x62, 0x53, 0x75, 0x08, 0x25, 0xd7, 0xe8]),
+        ("vpbroadcastd ymm1, dword ptr [rdx+rdi]", |a| { a.vex_rm(VEX_PBROADCASTD, true, 1, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0xc4, 0xe2, 0x7d, 0x58, 0x0c, 0x3a]),
+        ("vpbroadcastq ymm1, qword ptr [rdx+rdi]", |a| { a.vex_rm(VEX_PBROADCASTQ, true, 1, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0xc4, 0xe2, 0x7d, 0x59, 0x0c, 0x3a]),
+        ("vpsllvd xmm0, xmm9, xmm1", |a| { a.vex_rr(VEX_PSLLVD, false, 0, 9, 1); }, &[0xc4, 0xe2, 0x31, 0x47, 0xc1]),
+        ("vpsllvq xmm0, xmm1, xmm12", |a| { a.vex_rr(VexOp { w: true, ..VEX_PSLLVD }, false, 0, 1, 12); }, &[0xc4, 0xc2, 0xf1, 0x47, 0xc4]),
+        ("vpsrlvd xmm0, xmm1, xmm2", |a| { a.vex_rr(VEX_PSRLVD, false, 0, 1, 2); }, &[0xc4, 0xe2, 0x71, 0x45, 0xc2]),
+        ("vpsrlvq xmm8, xmm1, xmm2", |a| { a.vex_rr(VexOp { w: true, ..VEX_PSRLVD }, false, 8, 1, 2); }, &[0xc4, 0x62, 0xf1, 0x45, 0xc2]),
+        ("vpsravd xmm0, xmm1, xmm2", |a| { a.vex_rr(VEX_PSRAVD, false, 0, 1, 2); }, &[0xc4, 0xe2, 0x71, 0x46, 0xc2]),
+        ("packsswb xmm0, xmm0", |a| { a.xmm_op(OPCODE_PACKSSWB, 0, 0); }, &[0x66, 0x0f, 0x63, 0xc0]),
     ];
     check_encodings(cases);
 }
