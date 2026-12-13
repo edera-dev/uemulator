@@ -443,6 +443,12 @@ impl Asm {
         self.put(0xd63f_0000 | rn << RN_SHIFT, Writes::Nothing);
     }
 
+    /// `br` to generated code only (a return landing, `Gen::return_exit`), which keeps the
+    /// pinned guest registers live, so it skips the check `br` makes.
+    pub fn br_to_generated(&mut self, rn: u32) {
+        self.put(0xd61f_0000 | rn << RN_SHIFT, Writes::Nothing);
+    }
+
     pub fn br(&mut self, rn: u32) {
         self.check_leaves_through_stub();
         self.put(0xd61f_0000 | rn << RN_SHIFT, Writes::Nothing);
