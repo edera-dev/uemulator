@@ -5355,12 +5355,10 @@ impl<'a> Gen<'a> {
                 // destination's own).
                 let first = if form.legacy() { insn.reg } else { insn.vex_v };
                 let written_double = form.op != ScalarFloatOp::Narrow && double;
-                self.asm
-                    .ldr_q(VECTOR_DST, CPU, vector_lane_offset(first, 0) as u32);
+                self.load_lane(VECTOR_DST, vector_lane_offset(first, 0) as u32);
                 self.asm
                     .insert_low_element(VECTOR_DST, RESULT, written_double);
-                self.asm
-                    .str_q(VECTOR_DST, CPU, vector_lane_offset(insn.reg, 0) as u32);
+                self.store_lane(VECTOR_DST, vector_lane_offset(insn.reg, 0) as u32);
                 if !form.legacy() {
                     self.zero_vector_lanes(insn.reg, 1);
                 }
