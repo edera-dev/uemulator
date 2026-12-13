@@ -300,6 +300,13 @@ pub(crate) struct Devices {
     /// Scanned on every tick while the guest's GPU driver does not own the screen.
     #[snapshot(skip)]
     boot_framebuffer: Option<BootFramebuffer>,
+    /// A port or MMIO access other than the local APIC's since the last release of the device
+    /// lock: the guest may have handed the device thread work (a virtio notify, a PIT or HPET
+    /// deadline), so the release wakes it. Local APIC accesses do not: each vCPU fires its own
+    /// timer (`Cpu::fire_own_timer`), and waking the device thread for every timer write of a
+    /// timer-heavy guest cost a host wake-up each.
+    #[snapshot(skip)]
+    device_work: bool,
 }
 
 /// Mask of the low `size` bytes of a port value; sizes of 4 or more cover the whole dword.
@@ -449,6 +456,7 @@ impl Devices {
             uart_peer_console,
             reset_requested: false,
             links: None,
+            device_work: false,
             boot_framebuffer,
         }
     }
@@ -545,6 +553,27 @@ impl Devices {
         self.boot_unix = unix;
     }
 
+    /// The earliest deadline except the local APIC timers', which the vCPUs fire themselves when
+    /// they run on threads (`Cpu::fire_own_timer`): what the device thread sleeps until.
+    pub fn next_device_deadline(&self, now: u64) -> Option<u64> {
+        [
+            self.pit.next_deadline(),
+            self.uart.next_deadline(),
+            self.hpet.next_deadline(),
+            self.pm.next_deadline(now),
+            self.fch.next_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Fires vCPU `cpu`'s local APIC timer if it is due at `now`, from that vCPU's own thread.
+    pub fn tick_lapic_timer(&mut self, cpu: usize, now: u64) {
+        let now = self.clamp_time(now);
+        self.lapics[cpu].tick(now);
+    }
+
     /// Only the PIT schedules deadlines. The UART and virtio devices are polled from `tick`
     /// instead, which the CPU calls every `EVENT_INTERVAL` instructions and while idle, so
     /// host input and received frames wait at most one such interval.
@@ -623,8 +652,11 @@ impl Devices {
         self.route_line_events();
         for cpu in 0..self.lapics.len() {
             links.publish_device_bits(cpu, self.wake_bits(cpu));
+            links.publish_timer_deadline(cpu, self.lapics[cpu].next_deadline());
         }
-        links.poke_device_thread();
+        if core::mem::take(&mut self.device_work) {
+            links.poke_device_thread();
+        }
     }
 
     /// A vCPU's local APIC, for the scheduler's INIT and start-up handling.
@@ -1048,6 +1080,7 @@ impl Devices {
     /// None means no device decodes `phys_addr` and the caller treats it as unmapped.
     pub fn mmio_read(&mut self, phys_addr: u64, size: u8) -> Option<u64> {
         if let Some(value) = self.pci.iommu_mmio_read(phys_addr, size) {
+            self.device_work = true;
             return Some(value);
         }
         if self.lapic().mmio_decodes(phys_addr) {
@@ -1055,6 +1088,7 @@ impl Devices {
             let now = self.now_ns;
             return Some(self.lapic_mut().read_register(offset, now).unwrap_or(0) as u64);
         }
+        self.device_work = true;
         if self.ioapic.decodes(phys_addr) {
             self.route_line_events();
             return Some(self.ioapic.mmio_read(phys_addr, size));
@@ -1083,6 +1117,7 @@ impl Devices {
     /// Returns false if no device decodes `phys_addr`.
     pub fn mmio_write(&mut self, phys_addr: u64, size: u8, val: u64, mem: &mut GuestMem) -> bool {
         if self.pci.iommu_mmio_write(phys_addr, size, val, mem) {
+            self.device_work = true;
             self.route_iommu_msi(mem);
             self.drain_deferred(mem);
             return true;
@@ -1097,6 +1132,7 @@ impl Devices {
             }
             return true;
         }
+        self.device_work = true;
         if self.ioapic.decodes(phys_addr) {
             self.route_line_events_with(Some(mem));
             let mut messages = Vec::new();
@@ -1264,6 +1300,7 @@ impl Devices {
     }
 
     pub fn io_in(&mut self, port: u16, size: u8, now: u64) -> u32 {
+        self.device_work = true;
         let now = self.clamp_time(now);
         self.now_ns = now;
         self.uart.set_time(now);
@@ -1304,6 +1341,7 @@ impl Devices {
 
     /// Port devices are byte-wide: only the low byte of `value` is used except for PCI config.
     pub fn io_out(&mut self, port: u16, size: u8, value: u32, now: u64) {
+        self.device_work = true;
         let now = self.clamp_time(now);
         self.now_ns = now;
         self.uart.set_time(now);

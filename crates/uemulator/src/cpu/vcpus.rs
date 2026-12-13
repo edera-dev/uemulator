@@ -17,7 +17,7 @@
 use super::*;
 use crate::sync::{Arc, Mutex};
 use alloc::collections::VecDeque;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize};
 use core::time::Duration;
 #[cfg(not(freestanding))]
 use std::thread::Thread;
@@ -114,7 +114,21 @@ pub(crate) struct VcpuLink {
     /// A freestanding host has no clock to poll by, and its waits spin anyway.
     #[cfg(not(freestanding))]
     halt_poll_ns: AtomicU32,
+    /// When this vCPU's local APIC timer fires next, in device nanoseconds (`NO_TIMER_DEADLINE`
+    /// for none), as of the last release of the device lock (`Devices::publish_wake_hints`). The
+    /// vCPU fires its own timer by it (`Cpu::fire_own_timer`) instead of waiting for the device
+    /// thread to tick and wake it; only the owner reads it.
+    timer_deadline_ns: AtomicU64,
 }
+
+/// A halted vCPU whose own timer is due within this spins for it instead of parking.
+const TIMER_SPIN_NS: u64 = 20_000;
+/// The part of the time left until its timer a halted vCPU parks for (numerator, denominator):
+/// short enough that a park woken a quarter late still wakes before the deadline.
+const TIMER_PARK_PART: (u64, u64) = (3, 4);
+
+/// `VcpuLink::timer_deadline_ns` when the timer is not armed.
+const NO_TIMER_DEADLINE: u64 = u64::MAX;
 
 /// The next halt-polling window after a halt of `halted_ns` that polled for `window_ns`: kept when
 /// the poll caught the wake-up, doubled when the halt ended within `HALT_POLL_MAX_NS` (a longer
@@ -185,6 +199,7 @@ impl VcpuLinks {
                     waker: Waker::default(),
                     #[cfg(not(freestanding))]
                     halt_poll_ns: AtomicU32::new(0),
+                    timer_deadline_ns: AtomicU64::new(NO_TIMER_DEADLINE),
                 })
                 .collect(),
             exclusive_requested: AtomicBool::new(false),
@@ -231,8 +246,23 @@ impl VcpuLinks {
         }
     }
 
+    /// Records when vCPU `index`'s local APIC timer fires next. Called from the device model
+    /// under the device lock; relaxed, because only that vCPU reads it and it does so after
+    /// taking and releasing the lock itself (or late, and then the device thread's tick covers it).
+    pub fn publish_timer_deadline(&self, index: usize, deadline: Option<u64>) {
+        self.links[index]
+            .timer_deadline_ns
+            .store(deadline.unwrap_or(NO_TIMER_DEADLINE), Ordering::Relaxed);
+    }
+
+    /// When vCPU `index`'s local APIC timer fires next, as last published.
+    pub fn timer_deadline(&self, index: usize) -> Option<u64> {
+        let deadline = self.links[index].timer_deadline_ns.load(Ordering::Relaxed);
+        (deadline != NO_TIMER_DEADLINE).then_some(deadline)
+    }
+
     /// Wakes the device thread if it is asleep: a vCPU just did something that may need the
-    /// devices' attention (a notify, a timer write).
+    /// devices' attention (a notify, a write to the PIT or HPET).
     pub fn poke_device_thread(&self) {
         if self.device_sleeping.load(Ordering::Relaxed)
             && self.device_sleeping.swap(false, Ordering::AcqRel)
@@ -736,6 +766,7 @@ impl Cpu {
                     break None;
                 }
             }
+            let timer_deadline = self.fire_own_timer();
             let attention = link.attention.load(Ordering::SeqCst);
             if self.wake_condition(attention) {
                 break None;
@@ -748,15 +779,24 @@ impl Cpu {
             // Everything that can end the wait comes with a wake-up, except a store to the line
             // `mwait` watches, which has to be polled for.
             // Nothing wakes a halted vCPU for a debugger pause: poll for it.
-            Waker::wait(
-                if self.mwait_watch.is_some()
-                    || debugger.as_ref().is_some_and(|d| d.wants_polling())
-                {
-                    MAX_SLEEP
-                } else {
-                    HALTED_SLEEP
-                },
-            );
+            let sleep = if self.mwait_watch.is_some()
+                || debugger.as_ref().is_some_and(|d| d.wants_polling())
+            {
+                MAX_SLEEP
+            } else {
+                HALTED_SLEEP
+            };
+            // Up to this vCPU's own timer, which the next pass fires. macOS wakes a timed park
+            // late by about a quarter of the timeout (timer leeway: 1 ms parks take 1.25 ms on an
+            // M-series Mac), so park for part of the time left and spin the last stretch.
+            let until_timer = timer_deadline.map(|at| at.saturating_sub(self.now_ns()));
+            match until_timer {
+                Some(until) if until < TIMER_SPIN_NS => core::hint::spin_loop(),
+                Some(until) => Waker::wait(
+                    Duration::from_nanos(until * TIMER_PARK_PART.0 / TIMER_PARK_PART.1).min(sleep),
+                ),
+                None => Waker::wait(sleep),
+            }
         };
         #[cfg(not(freestanding))]
         if debugger.is_none() {
@@ -772,6 +812,26 @@ impl Cpu {
             self.halted = false;
         }
         exit
+    }
+
+    /// Fires this vCPU's local APIC timer if it is due, and returns when it is due next (`None`:
+    /// not armed, or not on threads). On threads each vCPU fires its own timer, from the run loop
+    /// (`service_events`, every `EVENT_INTERVAL` instructions) and while halted (`wait_for_wake`
+    /// sleeps until the deadline), so a timer interrupt costs no wake-up of the device thread and
+    /// no second one of the vCPU (CH-43 of `docs/plans/38-qemu-fork-lessons.md`). The device
+    /// thread's tick still fires every timer it finds due, which covers a vCPU that is parked
+    /// for an exclusive section or busy in a long helper; whichever comes first fires it, under
+    /// the device lock, and the other finds it no longer due.
+    pub(super) fn fire_own_timer(&mut self) -> Option<u64> {
+        let index = self.cpu_index as usize;
+        let deadline = self.threads.as_ref()?.links.timer_deadline(index)?;
+        let now = self.now_ns();
+        if now < deadline {
+            return Some(deadline);
+        }
+        // Releasing the lock publishes the interrupt (this vCPU's IRQ bit) and the next deadline.
+        self.dev.lock().tick_lapic_timer(index, now);
+        self.threads.as_ref()?.links.timer_deadline(index)
     }
 
     /// Acts on INIT and start-up IPIs other vCPUs sent this one (time-sharing runs it when the
@@ -985,7 +1045,7 @@ pub(crate) fn run_threaded(
             (
                 devices.reset_requested,
                 devices.shutdown_requested(),
-                devices.next_deadline(now),
+                devices.next_device_deadline(now),
             )
         };
         if reset {
@@ -1057,6 +1117,106 @@ mod tests {
     }
 
     use super::*;
+
+    /// A vCPU on threads whose clock the test moves, with its x2APIC timer one-shot at
+    /// `TIMER_VECTOR`, due `TIMER_TICKS` bus clocks after time 0.
+    fn threaded_vcpu_with_a_timer() -> (crate::testkit::Harness, Arc<VcpuLinks>, Arc<AtomicU64>) {
+        const MSR_APIC_BASE: u32 = 0x1b;
+        const APIC_BASE_ENABLED_X2APIC: u64 = 0xfee0_0000 | 1 << 11 | 1 << 10;
+        const MSR_SVR: u32 = 0x80f;
+        const SVR_ENABLED: u64 = 0x1ff;
+        const MSR_LVT_TIMER: u32 = 0x832;
+        const MSR_TIMER_DIVIDE: u32 = 0x83e;
+        const DIVIDE_BY_ONE: u64 = 0b1011;
+        const MSR_TIMER_INITIAL: u32 = 0x838;
+        let mut harness = crate::testkit::Harness::new(&[0xf4]);
+        let now = Arc::new(AtomicU64::new(0));
+        let clock = now.clone();
+        harness.cpu.wall_clock = Some(WallClock::new(Arc::new(move || {
+            clock.load(Ordering::SeqCst)
+        })));
+        let links = VcpuLinks::new(1);
+        harness.cpu.dev.lock().attach_links(links.clone());
+        harness.cpu.dev.set_locking(true);
+        harness.cpu.attach_threads(links.clone());
+        for (msr, value) in [
+            (MSR_APIC_BASE, APIC_BASE_ENABLED_X2APIC),
+            (MSR_SVR, SVR_ENABLED),
+            (MSR_LVT_TIMER, TIMER_VECTOR as u64),
+            (MSR_TIMER_DIVIDE, DIVIDE_BY_ONE),
+            (MSR_TIMER_INITIAL, TIMER_TICKS),
+        ] {
+            harness.cpu.wrmsr(msr, value).unwrap();
+        }
+        (harness, links, now)
+    }
+    const TIMER_VECTOR: u8 = 0x40;
+    const TIMER_TICKS: u64 = 1000;
+    /// `apic.rs`'s bus clock: 100 MHz.
+    const TIMER_DUE_NS: u64 = TIMER_TICKS * 10;
+
+    #[test]
+    fn a_threaded_vcpu_fires_its_own_lapic_timer_once_it_is_due() {
+        let (mut harness, links, now) = threaded_vcpu_with_a_timer();
+        // Published by the release of the device lock after the write that armed it.
+        assert_eq!(links.timer_deadline(0), Some(TIMER_DUE_NS));
+        assert_eq!(harness.cpu.fire_own_timer(), Some(TIMER_DUE_NS));
+        assert_eq!(harness.cpu.attention() & ATTENTION_IRQ, 0);
+        now.store(TIMER_DUE_NS, Ordering::SeqCst);
+        assert_eq!(
+            harness.cpu.fire_own_timer(),
+            None,
+            "one-shot: nothing more armed"
+        );
+        assert_eq!(links.timer_deadline(0), None);
+        assert_ne!(
+            harness.cpu.attention() & ATTENTION_IRQ,
+            0,
+            "the interrupt is published without a device thread"
+        );
+        assert_eq!(
+            harness.cpu.dev.lock().lapic_of(0).pending_vector(),
+            Some(TIMER_VECTOR)
+        );
+    }
+
+    #[test]
+    fn a_halted_vcpu_wakes_for_its_own_lapic_timer_without_a_device_thread() {
+        const GIVE_UP: Duration = Duration::from_secs(10);
+        let (mut harness, links, now) = threaded_vcpu_with_a_timer();
+        harness.cpu.eflags |= flags::IF;
+        harness.cpu.halted = true;
+        let (woken, wait_for_wake) = std::sync::mpsc::channel::<()>();
+        // Nothing else ticks the devices or wakes the vCPU: only its own deadline ends the wait,
+        // or, when that is broken, the exit this thread asks for instead of hanging the test.
+        let mover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            now.store(TIMER_DUE_NS, Ordering::SeqCst);
+            if wait_for_wake.recv_timeout(GIVE_UP).is_err() {
+                links.request_exit(ExitReason::Stopped);
+            }
+        });
+        let exit = harness.cpu.wait_for_wake();
+        woken.send(()).unwrap();
+        mover.join().unwrap();
+        assert!(exit.is_none(), "never woke for its timer");
+        assert_ne!(harness.cpu.attention() & ATTENTION_IRQ, 0);
+    }
+
+    #[test]
+    fn local_apic_accesses_leave_the_device_thread_asleep_and_port_accesses_wake_it() {
+        let (mut harness, links, _now) = threaded_vcpu_with_a_timer();
+        const MSR_TIMER_INITIAL: u32 = 0x838;
+        const POST_CODE_PORT: u16 = 0x80;
+        links.device_sleeping.store(true, Ordering::SeqCst);
+        harness
+            .cpu
+            .wrmsr(MSR_TIMER_INITIAL, TIMER_TICKS * 2)
+            .unwrap();
+        assert!(links.device_sleeping.load(Ordering::SeqCst));
+        harness.cpu.dev.lock().io_out(POST_CODE_PORT, 1, 0, 0);
+        assert!(!links.device_sleeping.load(Ordering::SeqCst));
+    }
 
     fn all_halted(links: &VcpuLinks) {
         for link in &links.links {

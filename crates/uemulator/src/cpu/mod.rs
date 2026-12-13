@@ -1247,8 +1247,9 @@ impl Cpu {
             return Some(ExitReason::Stopped);
         }
         if self.threads.is_some() {
-            // The device thread ticks the devices; this vCPU only has to notice the machine
-            // ending, which `thread_attention` does at every block boundary.
+            // The device thread ticks the devices, all but this vCPU's local APIC timer, and
+            // `thread_attention` notices the machine ending at every block boundary.
+            self.fire_own_timer();
             self.next_event = self.icount + EVENT_INTERVAL;
             return None;
         }
