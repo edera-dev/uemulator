@@ -4695,6 +4695,13 @@ impl<'a> Gen<'a> {
             // Only CF changes, in `Cpu::eflags` (see `bit_test`).
             self.materialize_eflags();
         }
+        if matches!(operation, RmwOp::Inc | RmwOp::Dec) {
+            // The CF they keep goes into the record as its second operand, as in `inc_dec`. It
+            // is read first: fused flags compute it from LHS and RHS, which the load below
+            // overwrites.
+            self.condition(CONDITION_BELOW);
+            self.c.op(op::I64_EXTEND_I32_U).local_set(CARRY);
+        }
         self.ea(insn, next);
         self.c
             .local_get(ADDR)
@@ -4747,9 +4754,6 @@ impl<'a> Gen<'a> {
                 self.store_lazy(lazy, size, RHS);
             }
             RmwOp::Inc | RmwOp::Dec => {
-                // The CF they keep goes into the record as its second operand, as in `inc_dec`.
-                self.condition(CONDITION_BELOW);
-                self.c.op(op::I64_EXTEND_I32_U).local_set(CARRY);
                 let decrement = matches!(operation, RmwOp::Dec);
                 self.c.local_get(LHS).i64_const(1).op(if decrement {
                     op::I64_SUB
