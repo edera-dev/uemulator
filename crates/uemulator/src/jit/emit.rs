@@ -2293,6 +2293,20 @@ impl<'a> Gen<'a> {
             self.asm.bind(mismatch);
             if self.ordered_memory {
                 self.asm.clrex();
+                if insn.lock {
+                    // x86 orders a locked compare after every earlier store, even one that
+                    // fails. `ldaxr` only waits for earlier `stlr`s, and a vector or pair store
+                    // is `dmb ish` plus a plain store, so the failed read may have been
+                    // satisfied before such a store was visible (store buffering with the
+                    // compare as the read: the QEMU fork's F-298 and CH-109). So the compare
+                    // is redone after a full barrier; that result is the instruction's, and a
+                    // value that matches now starts the exchange over. A compare that succeeds
+                    // the first time is ordered by `stlxr` and pays nothing.
+                    self.asm.dmb_ish();
+                    self.asm.ldar(old, host, size);
+                    self.asm.subs(SCRATCH_C, accumulator, old, is64);
+                    self.asm.b_cond(EQ, retry);
+                }
             }
             self.asm.bind(done);
         }

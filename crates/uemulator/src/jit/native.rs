@@ -1552,6 +1552,45 @@ mod tests {
         assert!(!ordered.contains(&(LDAPR ^ LDAR ^ expected)));
     }
 
+    /// A locked cmpxchg whose compare fails writes nothing, so its exclusive read is not ordered
+    /// after an earlier plain (vector) store; with threads the failure path redoes the compare
+    /// after a full barrier (`Gen::memory_rmw`).
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_failed_locked_cmpxchg_compares_again_after_a_full_barrier() {
+        const LOCK_CMPXCHG_RBX_ECX_THEN_HLT: [u8; 5] = [0xf0, 0x0f, 0xb1, 0x0b, 0xf4];
+        const CLREX: u32 = 0xd503_3f5f;
+        const DMB_ISH: u32 = 0xd503_3bbf;
+        const LDAR_ANY_SIZE_AND_REGISTERS: u32 = 0x08df_fc00;
+        const SIZE_AND_REGISTERS: u32 = 0xc000_03ff;
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&LOCK_CMPXCHG_RBX_ECX_THEN_HLT);
+        let mut jit = new_jit();
+        translate_at_code_base(&mut jit, &mut cpu);
+        let block = &jit.state().blocks[0];
+        let start = CODE_BASE & PAGE_MASK;
+        let compiled = arch::compile_block(
+            block.link_addr,
+            &jit.shared.segment_addrs[0],
+            &block._insns,
+            &[start, start + 4],
+            start + 5,
+            true,
+            &|_| None,
+        );
+        let (words, _) = compiled.code.as_chunks::<4>();
+        let words: Vec<u32> = words.iter().map(|word| u32::from_le_bytes(*word)).collect();
+        let clrex = words
+            .iter()
+            .position(|&word| word == CLREX)
+            .expect("the failed compare drops the monitor");
+        assert_eq!(words[clrex + 1], DMB_ISH);
+        assert_eq!(
+            words[clrex + 2] & !SIZE_AND_REGISTERS,
+            LDAR_ANY_SIZE_AND_REGISTERS
+        );
+    }
+
     #[test]
     fn the_exec_memory_write_path_leaves_the_prologue_untouched_by_blocks() {
         let _guard = serialize_jit_tests();
