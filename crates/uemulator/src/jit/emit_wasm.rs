@@ -6253,6 +6253,9 @@ impl<'a> Gen<'a> {
             // which a path that is only sometimes taken cannot do (the native generators' slow
             // paths are the same).
             self.c.op(op::ELSE);
+            // A record `keeps_pending_record` left pending reaches `Cpu` here, so a fault the
+            // interpreter raises (and the flags it reads) see it, as on `helper_in_branch`'s paths
+            self.materialize_flags();
             self.c
                 .local_get(CPU)
                 .i32_const(&self.insns[k as usize] as *const Insn as usize as i32);
