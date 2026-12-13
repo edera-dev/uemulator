@@ -8,7 +8,7 @@ use crate::prelude::*;
 use crate::sync::{Arc, Mutex};
 
 /// The cache size `quick create` gives a machine, in MiB. An Alpine boot to its shell records
-/// about 30 MiB of blocks and an installer or desktop boot several times that (plan 40).
+/// about 57 MB of blocks and a Debian installer to its first dialog about 95 (plan 40).
 pub const DEFAULT_JIT_CACHE_MIB: usize = 128;
 
 /// Where a machine's persistent translation cache is kept between runs. The library calls
