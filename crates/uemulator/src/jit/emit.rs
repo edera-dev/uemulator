@@ -3770,7 +3770,7 @@ impl<'a> Gen<'a> {
         self.only_zero_flag(count, zero, flags);
     }
 
-    /// The flags of popcnt: ZF from `result` (64 bits), every other arithmetic flag
+    /// The flags of popcnt and bextr: ZF from `result` (64 bits), every other arithmetic flag
     /// clear. No lazy record makes a zero result with PF clear, so they go straight into
     /// `Cpu::eflags` and the lazy op becomes `Eflags`. `zero` and `flags` are scratch.
     fn only_zero_flag(&mut self, result: u32, zero: u32, flags: u32) {
@@ -3782,6 +3782,40 @@ impl<'a> Gen<'a> {
         self.asm.str(flags, CPU, EFLAGS_OFFSET);
         self.asm.strb(XZR, CPU, LAZY_OP_OFFSET);
         self.live = None;
+    }
+
+    /// bextr: ModRM.reg = r/m shifted right by start (vvvv bits 7:0) with only its low length
+    /// (vvvv bits 15:8) bits kept. A start at or above the width gives zero and a length of 64 or
+    /// more keeps everything; the host shifts modulo 64, so both are selected in after. Only ZF
+    /// can be set.
+    fn bextr(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
+        let (control, start, length, mask, all_ones) =
+            (1, ADDRESS, SCRATCH_A, SCRATCH_B, SCRATCH_C);
+        self.bmi_source(insn, next_rip, insn_index, rip);
+        if insn.opsize != 8 {
+            self.asm.uxtw(0, 0);
+        }
+        self.load_gpr(control, insn.vex_v);
+        self.asm.uxtb(start, control);
+        self.asm.ubfx(
+            length,
+            control,
+            BEXTR_LENGTH_SHIFT,
+            BEXTR_FIELD_MASK.count_ones(),
+            false,
+        );
+        self.asm.lsrv(0, 0, start, true);
+        self.asm.cmp_imm(start, 8 * insn.opsize as u32, false);
+        self.asm.csel(0, XZR, 0, CS);
+        self.asm.mov_imm(mask, 1);
+        self.asm.lslv(mask, mask, length, true);
+        self.asm.sub_imm(mask, mask, 1, true);
+        self.asm.cmp_imm(length, u64::BITS, false);
+        self.asm.mov_imm(all_ones, u64::MAX);
+        self.asm.csel(mask, all_ones, mask, CS);
+        self.asm.and(0, 0, mask, true);
+        self.store_gpr(insn.reg, 0);
+        self.only_zero_flag(0, start, length);
     }
 
     /// `rol`/`ror` of a 32- or 64-bit operand by an immediate or CL. The rotation is inline; CF
@@ -4644,7 +4678,7 @@ impl<'a> Gen<'a> {
                 self.write_reg(insn.reg, false, operand_size, VALUE);
             }
             // BMI1/BMI2 (VEX.LZ, map 0f38): shlx/shrx/sarx f7 with 66/F2/F3, bzhi f5, andn f2,
-            // the blsr/blsmsk/blsi group f3 and mulx f6. bextr, pdep and pext go to the
+            // the blsr/blsmsk/blsi group f3, mulx f6 and bextr f7. pdep and pext go to the
             // interpreter.
             VEX_BMI_SHIFT_OR_BEXTR
             | VEX_BMI_BZHI_PEXT_PDEP
@@ -4669,6 +4703,9 @@ impl<'a> Gen<'a> {
                     }
                     (VEX_BMI_BZHI_PEXT_PDEP, 0, false) => {
                         self.bzhi(&insn, next_rip, insn_index, rip)
+                    }
+                    (VEX_BMI_SHIFT_OR_BEXTR, 0, false) => {
+                        self.bextr(&insn, next_rip, insn_index, rip)
                     }
                     (VEX_BMI_ANDN, 0, false) => self.andn(&insn, next_rip, insn_index, rip),
                     (VEX_BMI_MULX, PREFIX_F2, false) => self.mulx(&insn, next_rip, insn_index, rip),

@@ -1,6 +1,6 @@
-//! BMI1/BMI2 instructions the JIT lowers: shlx, shrx, sarx, bzhi, andn and the blsr/blsmsk/blsi
-//! group, at both operand sizes, from registers and from memory, over the count and index values
-//! around the operand width. Flags are read back with `pushfq` after each one.
+//! BMI1/BMI2 instructions the JIT lowers: shlx, shrx, sarx, bzhi, bextr, andn and the
+//! blsr/blsmsk/blsi group, at both operand sizes, from registers and from memory, over the count
+//! and index values around the operand width. Flags are read back with `pushfq` after each one.
 
 use super::diff_tests::{check_with, seed_registers_and_memory};
 use crate::testkit::*;
@@ -104,6 +104,34 @@ fn bzhi_clears_from_the_index_and_reports_a_too_large_index_in_cf() {
         for source in SOURCES {
             for index in COUNTS {
                 run(encodings, source, index);
+            }
+        }
+    }
+}
+
+/// bextr over starts and lengths below, at and above both widths, with garbage above bit 15 of
+/// the control (ignored). Only ZF can be set; the rest of the arithmetic flags clear.
+#[test]
+fn bextr_extracts_length_bits_from_start() {
+    const FORMS: [Encodings; 2] = [
+        // bextr rax, rcx, rbx / bextr rax, [rsi], rbx; 64-bit then 32-bit
+        Encodings {
+            register: &[0xc4, 0xe2, 0xe0, 0xf7, 0xc1],
+            memory: &[0xc4, 0xe2, 0xe0, 0xf7, 0x06],
+        },
+        Encodings {
+            register: &[0xc4, 0xe2, 0x60, 0xf7, 0xc1],
+            memory: &[0xc4, 0xe2, 0x60, 0xf7, 0x06],
+        },
+    ];
+    const FIELDS: [u64; 9] = [0, 1, 8, 31, 32, 33, 63, 64, 255];
+    const IGNORED_HIGH_BITS: u64 = 0xdead_0000;
+    for encodings in &FORMS {
+        for source in SOURCES {
+            for start in FIELDS {
+                for length in FIELDS {
+                    run(encodings, source, IGNORED_HIGH_BITS | length << 8 | start);
+                }
             }
         }
     }

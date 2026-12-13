@@ -5836,7 +5836,7 @@ impl<'a> Gen<'a> {
         self.write_reg(insn.reg, false, 8, SCRATCH);
     }
 
-    /// The flags of popcnt: ZF from the local `result`, every other arithmetic flag
+    /// The flags of popcnt and bextr: ZF from the local `result`, every other arithmetic flag
     /// clear. No lazy record makes a zero result with PF clear, so they go straight into
     /// `Cpu::eflags`.
     fn only_zero_flag(&mut self, result: u32) {
@@ -5858,6 +5858,55 @@ impl<'a> Gen<'a> {
             .i64_const(LazyFlagsOp::Eflags as i64)
             .mem(op::I64_STORE8, LAZY_OP);
         self.flags = None;
+    }
+
+    /// bextr: ModRM.reg = r/m shifted right by start (vvvv bits 7:0) with only its low length
+    /// (vvvv bits 15:8) bits kept. wasm shifts modulo 64, so a start of 64 or more (zero) and a
+    /// length of 64 or more (everything) are selected in. Only ZF can be set.
+    fn bextr(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
+        self.bmi_source(insn, next, index, rip);
+        self.c.local_set(VALUE);
+        self.read_reg(insn.vex_v, false, 8);
+        self.c
+            .local_tee(SCRATCH_B)
+            .i64_const(BEXTR_FIELD_MASK as i64)
+            .op(op::I64_AND)
+            .local_set(SCRATCH);
+        // VALUE = start < 64 ? VALUE >> start : 0
+        self.c
+            .local_get(VALUE)
+            .local_get(SCRATCH)
+            .op(op::I64_SHR_U)
+            .i64_const(0)
+            .local_get(SCRATCH)
+            .i64_const(u64::BITS as i64)
+            .op(op::I64_LT_U)
+            .op(op::SELECT)
+            .local_set(VALUE);
+        // SCRATCH = length; RES = length < 64 ? VALUE & ((1 << length) - 1) : VALUE
+        self.c
+            .local_get(SCRATCH_B)
+            .i64_const(BEXTR_LENGTH_SHIFT as i64)
+            .op(op::I64_SHR_U)
+            .i64_const(BEXTR_FIELD_MASK as i64)
+            .op(op::I64_AND)
+            .local_set(SCRATCH);
+        self.c
+            .local_get(VALUE)
+            .i64_const(1)
+            .local_get(SCRATCH)
+            .op(op::I64_SHL)
+            .i64_const(1)
+            .op(op::I64_SUB)
+            .op(op::I64_AND)
+            .local_get(VALUE)
+            .local_get(SCRATCH)
+            .i64_const(u64::BITS as i64)
+            .op(op::I64_LT_U)
+            .op(op::SELECT)
+            .local_set(RES);
+        self.write_reg(insn.reg, false, 8, RES);
+        self.only_zero_flag(RES);
     }
 
     /// `shld`/`shrd r/m, r, imm8` at 32 and 64 bits with a count of 1 to the width minus 1 (a
@@ -6752,8 +6801,8 @@ impl<'a> Gen<'a> {
                     rip,
                 );
             }
-            // BMI1/BMI2 (VEX.LZ, map 0f38): shlx/shrx/sarx f7 with 66/F2/F3, bzhi f5, andn f2 and
-            // the blsr/blsmsk/blsi group f3. bextr, pdep and pext go to the interpreter.
+            // BMI1/BMI2 (VEX.LZ, map 0f38): shlx/shrx/sarx f7 with 66/F2/F3, bzhi f5, andn f2,
+            // the blsr/blsmsk/blsi group f3 and bextr f7. pdep and pext go to the interpreter.
             VEX_BMI_SHIFT_OR_BEXTR
             | VEX_BMI_BZHI_PEXT_PDEP
             | VEX_BMI_ANDN
@@ -6772,6 +6821,7 @@ impl<'a> Gen<'a> {
                         self.bmi_shift(&insn, ShiftKind::Sar, next, k, rip)
                     }
                     (VEX_BMI_BZHI_PEXT_PDEP, 0, false) => self.bzhi(&insn, next, k, rip),
+                    (VEX_BMI_SHIFT_OR_BEXTR, 0, false) => self.bextr(&insn, next, k, rip),
                     (VEX_BMI_ANDN, 0, false) => self.andn(&insn, next, k, rip),
                     (VEX_BMI_MULX, PREFIX_F2, false) => self.mulx(&insn, next, k, rip),
                     (VEX_BMI_GROUP17, 0, false)

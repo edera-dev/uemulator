@@ -1246,6 +1246,18 @@ fn rotate_word_by_eight_runs_without_the_interpreter() {
     ]);
 }
 
+/// bextr r, r/m, r at 32 and 64 bits (`bextr_extracts_length_bits_from_start` in `diff_bmi.rs`
+/// has the differential cases).
+#[test]
+#[cfg(feature = "jit")]
+fn bextr_runs_without_the_interpreter() {
+    assert_lowered(&[
+        &[0xc4, 0xe2, 0xe0, 0xf7, 0xc1],
+        &[0xc4, 0xe2, 0x60, 0xf7, 0xc1],
+        &[0xc4, 0xe2, 0xe0, 0xf7, 0x06],
+    ]);
+}
+
 /// shld/shrd by CL (`double_shift_by_cl_matches_over_edge_operands` in `diff_alu.rs` has the
 /// differential cases).
 #[test]

@@ -3367,7 +3367,7 @@ impl<'a> Gen<'a> {
         self.only_zero_flag(ACC, flags);
     }
 
-    /// The flags of popcnt, with the host ZF of the result already in the low byte
+    /// The flags of popcnt and bextr, with the host ZF of the result already in the low byte
     /// of `zero` (`setcc`): ZF from it, every other arithmetic flag clear. No lazy record makes a
     /// zero result with PF clear, so they go straight into `Cpu::eflags`.
     fn only_zero_flag(&mut self, zero: u8, flags: u8) {
@@ -3380,6 +3380,42 @@ impl<'a> Gen<'a> {
         self.a.mov_imm(VALUE, LazyFlagsOp::Eflags as u64);
         self.a.st(mem(CPU, LAZY_OP), VALUE, 1);
         self.live = false;
+    }
+
+    /// bextr: ModRM.reg = r/m shifted right by start (vvvv bits 7:0) with only its low length
+    /// (vvvv bits 15:8) bits kept; a start at or above 64 gives zero (a 32-bit source is
+    /// zero-extended, so 32..=63 shifts it out anyway) and a length of 64 or more keeps
+    /// everything. Host shifts by CL (`OPERAND` is rcx) rather than the host's own bextr, which
+    /// not every x86-64 host has. Only ZF can be set.
+    fn bextr(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
+        let (control, mask) = (SCRATCH_C, SCRATCH_D);
+        let (cleared, masked) = (self.a.label(), self.a.label());
+        self.bmi_source(insn, next, insn_index, rip);
+        self.ld_gpr(control, insn.vex_v);
+        // Each control field is a byte: `ext_rr` of one byte takes it whole.
+        self.a.ext_rr(OPERAND, control, 1, false);
+        self.a.alu_ri(CMP, OPERAND, u64::BITS as i32, false);
+        self.a.jcc(AE, cleared);
+        self.a.shift_cl(SHR, ACC, true);
+        self.a.mov_rr(OPERAND, control, false);
+        self.a
+            .shift_ri(SHR, OPERAND, BEXTR_LENGTH_SHIFT as u8, false);
+        const _: () = assert!(BEXTR_FIELD_MASK == u8::MAX as u64);
+        self.a.ext_rr(OPERAND, OPERAND, 1, false);
+        self.a.alu_ri(CMP, OPERAND, u64::BITS as i32, false);
+        self.a.jcc(AE, masked);
+        self.a.mov_imm(mask, 1);
+        self.a.shift_cl(SHL, mask, true);
+        self.a.alu_ri(SUB, mask, 1, true);
+        self.a.alu_rr(AND, ACC, mask, true);
+        self.a.jmp(masked);
+        self.a.bind(cleared);
+        self.a.alu_rr(XOR, ACC, ACC, false);
+        self.a.bind(masked);
+        self.st_gpr(insn.reg, ACC);
+        self.a.test_rr(ACC, ACC, true);
+        self.a.setcc(E, ACC);
+        self.only_zero_flag(ACC, mask);
     }
 
     /// `shld`/`shrd r/m, r, imm8` at 32 and 64 bits with a count of 1 to the width minus 1, or by
@@ -4181,7 +4217,7 @@ impl<'a> Gen<'a> {
                 self.popcnt(&insn, next, insn_index, rip);
             }
             // BMI1/BMI2 (VEX.LZ, map 0f38): shlx/shrx/sarx f7 with 66/F2/F3, bzhi f5, andn f2,
-            // the blsr/blsmsk/blsi group f3 and mulx f6. bextr, pdep and pext go to the
+            // the blsr/blsmsk/blsi group f3, mulx f6 and bextr f7. pdep and pext go to the
             // interpreter.
             VEX_BMI_SHIFT_OR_BEXTR
             | VEX_BMI_BZHI_PEXT_PDEP
@@ -4205,6 +4241,9 @@ impl<'a> Gen<'a> {
                         self.bmi_shift(&insn, SAR, next, insn_index, rip)
                     }
                     (VEX_BMI_BZHI_PEXT_PDEP, 0, false) => self.bzhi(&insn, next, insn_index, rip),
+                    (VEX_BMI_SHIFT_OR_BEXTR, 0, false) => {
+                        self.bextr(&insn, next, insn_index, rip)
+                    }
                     (VEX_BMI_ANDN, 0, false) => self.andn(&insn, next, insn_index, rip),
                     (VEX_BMI_MULX, PREFIX_F2, false) => self.mulx(&insn, next, insn_index, rip),
                     (VEX_BMI_GROUP17, 0, false)
