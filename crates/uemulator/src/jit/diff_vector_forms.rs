@@ -1,7 +1,7 @@
 //! The vector forms with a classifier of their own in `vector.rs` beyond the lane engine's:
-//! movmskps/pd (`float_move_mask_form`), pinsr/pextr (`insert_extract_form`), pmovzx/pmovsx
-//! (`extend_form`), the variable shifts (`variable_shift_form`), the EVEX compares into an
-//! opmask (`mask_compare_form`), vpternlog (`ternary_logic_form`) and EVEX.b memory broadcasts
+//! movmskps/pd (`float_move_mask_form`), pinsr/pextr, insertps and extractps
+//! (`insert_extract_form`), pmovzx/pmovsx (`extend_form`), the variable shifts
+//! (`variable_shift_form`), the EVEX compares into an opmask (`mask_compare_form`), vpternlog (`ternary_logic_form`) and EVEX.b memory broadcasts
 //! on the lane engine and float forms (`evex_broadcast_form`, `float_broadcast_form`). Each runs
 //! against the interpreter over `diff_evex`'s register fillings (the float ones over
 //! `diff_float`'s operand classes), with write masks, merging and zeroing, at every length.
@@ -39,6 +39,88 @@ fn float_move_masks_match_the_interpreter() {
 #[test]
 fn inserts_and_extracts_match_the_interpreter() {
     run_table(INSERTS_AND_EXTRACTS);
+}
+
+/// Every immediate of insertps (the source element, the destination element and the zero mask,
+/// the m32 form ignoring the source bits) and extractps (taken modulo 4), in every encoding.
+#[test]
+fn inserts_and_extracts_match_the_interpreter_for_every_immediate() {
+    for (name, code) in IMMEDIATE_INSERTS_AND_EXTRACTS {
+        // The immediate is the last byte before the `hlt`.
+        let immediate = code.len() - 2;
+        for value in 0..=u8::MAX {
+            let mut code = code.to_vec();
+            code[immediate] = value;
+            let code = warmed(&code);
+            let result = std::panic::catch_unwind(|| {
+                check_with(&code, |harness| setup(harness, (value % 3) as u64))
+            });
+            if let Err(panic) = result {
+                eprintln!("case `{name}` with immediate {value:#04x}");
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+}
+
+/// The EVEX inserts and extracts are 128-bit only and take no write mask, zeroing or EVEX.b,
+/// the extracts name no vvvv (V' included), and vinsertps and vextractps are W0 here: each of
+/// those encodings is #UD in the interpreter, which the classifier leaves them to.
+#[test]
+fn evex_inserts_and_extracts_with_masks_or_lengths_stay_in_the_interpreter_and_agree() {
+    const PAYLOAD_1: usize = 2;
+    const PAYLOAD_2: usize = 3;
+    const EVEX_W: u8 = 0x80;
+    /// vvvv and V' are stored inverted: flipping a bit names register 1 or 16.
+    const VVVV_LOW_BIT: u8 = 1 << 3;
+    const V_PRIME: u8 = 1 << 3;
+    const MASK_K1: u8 = 1;
+    const ZEROING: u8 = 0x80;
+    const LENGTH_256: u8 = 1 << 5;
+    const LENGTH_512: u8 = 2 << 5;
+    let changes: [(&str, usize, u8); 9] = [
+        ("{k1}", PAYLOAD_2, MASK_K1),
+        ("{z}", PAYLOAD_2, ZEROING),
+        ("{k1}{z}", PAYLOAD_2, MASK_K1 | ZEROING),
+        ("L'L 256", PAYLOAD_2, LENGTH_256),
+        ("L'L 512", PAYLOAD_2, LENGTH_512),
+        ("EVEX.b", PAYLOAD_2, EVEX_B),
+        ("W1", PAYLOAD_1, EVEX_W),
+        ("vvvv 1", PAYLOAD_1, VVVV_LOW_BIT),
+        ("V'", PAYLOAD_2, V_PRIME),
+    ];
+    for (name, code) in EVEX_INSERTS_AND_EXTRACTS {
+        let insert = name.contains("ins");
+        for (change, index, bits) in changes {
+            // W picks pinsrd or pinsrq, pextrd or pextrq; only the singles are W0 only. vvvv is
+            // an insert's kept vector.
+            let single = name.contains("insertps") || name.contains("extractps");
+            if (change == "W1" && !single)
+                || (change.starts_with('V') || change.starts_with('v')) && insert
+            {
+                continue;
+            }
+            let mut code = code.to_vec();
+            assert_eq!(code[0], 0x62, "{name} is not EVEX");
+            code[index] ^= bits;
+            let result = std::panic::catch_unwind(|| {
+                run_checked(&warmed(&code), |harness| setup(harness, 1))
+            });
+            let result = result.unwrap_or_else(|panic| {
+                eprintln!("case `{name}` with {change}");
+                std::panic::resume_unwind(panic)
+            });
+            assert_eq!(
+                result.interpreter_stop,
+                Stop::Fault {
+                    vector: 6,
+                    error_code: None,
+                    software: false
+                },
+                "{name} with {change}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -210,8 +292,8 @@ fn with_broadcast_bit(table: &[(&'static str, &[u8])]) -> Vec<(&'static str, Vec
         .collect()
 }
 
-/// Memory operands narrower than a vector (a broadcast element, a pmovzx source, a pinsr or
-/// pextr element) at every offset around the end of a page: inline inside it, the interpreter
+/// Memory operands narrower than a vector (a broadcast element, a pmovzx source, a pinsr,
+/// pextr, insertps or extractps element) at every offset around the end of a page: inline inside it, the interpreter
 /// across it.
 #[test]
 fn narrow_memory_operands_at_the_end_of_a_page_match() {
@@ -466,6 +548,154 @@ const INSERTS_AND_EXTRACTS: &[(&str, &[u8])] = &[
     (
         "vpextrq qword ptr [rbx+16], xmm12, 0",
         &[0xc4, 0x63, 0xf9, 0x16, 0x63, 0x10, 0x00, 0xf4],
+    ),
+    (
+        "insertps xmm1, xmm2, 0x00",
+        &[0x66, 0x0f, 0x3a, 0x21, 0xca, 0x00, 0xf4],
+    ),
+    (
+        "insertps xmm1, xmm2, 0xd9",
+        &[0x66, 0x0f, 0x3a, 0x21, 0xca, 0xd9, 0xf4],
+    ),
+    (
+        "insertps xmm3, xmm3, 0x4e",
+        &[0x66, 0x0f, 0x3a, 0x21, 0xdb, 0x4e, 0xf4],
+    ),
+    (
+        "insertps xmm9, xmm14, 0xb0",
+        &[0x66, 0x45, 0x0f, 0x3a, 0x21, 0xce, 0xb0, 0xf4],
+    ),
+    (
+        "insertps xmm1, dword ptr [rbx+4], 0xe6",
+        &[0x66, 0x0f, 0x3a, 0x21, 0x4b, 0x04, 0xe6, 0xf4],
+    ),
+    (
+        "insertps xmm12, dword ptr [rbx+12], 0x3f",
+        &[0x66, 0x44, 0x0f, 0x3a, 0x21, 0x63, 0x0c, 0x3f, 0xf4],
+    ),
+    (
+        "extractps eax, xmm2, 3",
+        &[0x66, 0x0f, 0x3a, 0x17, 0xd0, 0x03, 0xf4],
+    ),
+    (
+        "extractps r9d, xmm11, 6",
+        &[0x66, 0x45, 0x0f, 0x3a, 0x17, 0xd9, 0x06, 0xf4],
+    ),
+    (
+        "extractps dword ptr [rbx+8], xmm5, 1",
+        &[0x66, 0x0f, 0x3a, 0x17, 0x6b, 0x08, 0x01, 0xf4],
+    ),
+    (
+        "rex.w extractps eax, xmm3, 2",
+        &[0x66, 0x48, 0x0f, 0x3a, 0x17, 0xd8, 0x02, 0xf4],
+    ),
+    (
+        "vinsertps xmm1, xmm2, xmm3, 0x9d",
+        &[0xc4, 0xe3, 0x69, 0x21, 0xcb, 0x9d, 0xf4],
+    ),
+    (
+        "vinsertps xmm10, xmm10, dword ptr [rbx+8], 0x20",
+        &[0xc4, 0x63, 0x29, 0x21, 0x53, 0x08, 0x20, 0xf4],
+    ),
+    (
+        "vinsertps xmm0, xmm5, xmm0, 0x4f",
+        &[0xc4, 0xe3, 0x51, 0x21, 0xc0, 0x4f, 0xf4],
+    ),
+    (
+        "vextractps ecx, xmm7, 2",
+        &[0xc4, 0xe3, 0x79, 0x17, 0xf9, 0x02, 0xf4],
+    ),
+    (
+        "vextractps dword ptr [rbx+4], xmm12, 3",
+        &[0xc4, 0x63, 0x79, 0x17, 0x63, 0x04, 0x03, 0xf4],
+    ),
+    (
+        "vinsertps xmm16, xmm17, xmm3, 0x9d",
+        &[0x62, 0xe3, 0x75, 0x00, 0x21, 0xc3, 0x9d, 0xf4],
+    ),
+    (
+        "vinsertps xmm0, xmm20, dword ptr [rbx+8], 0x30",
+        &[0x62, 0xf3, 0x5d, 0x00, 0x21, 0x43, 0x02, 0x30, 0xf4],
+    ),
+    (
+        "{evex} vinsertps xmm1, xmm2, xmm1, 0x5a",
+        &[0x62, 0xf3, 0x6d, 0x08, 0x21, 0xc9, 0x5a, 0xf4],
+    ),
+    (
+        "vextractps eax, xmm18, 1",
+        &[0x62, 0xe3, 0x7d, 0x08, 0x17, 0xd0, 0x01, 0xf4],
+    ),
+    (
+        "vextractps dword ptr [rbx+12], xmm25, 2",
+        &[0x62, 0x63, 0x7d, 0x08, 0x17, 0x4b, 0x03, 0x02, 0xf4],
+    ),
+    (
+        "vpinsrb xmm16, xmm2, eax, 9",
+        &[0x62, 0xe3, 0x6d, 0x08, 0x20, 0xc0, 0x09, 0xf4],
+    ),
+    (
+        "vpinsrb xmm17, xmm17, byte ptr [rbx+3], 15",
+        &[0x62, 0xe3, 0x75, 0x00, 0x20, 0x4b, 0x03, 0x0f, 0xf4],
+    ),
+    (
+        "vpinsrw xmm20, xmm1, ecx, 7",
+        &[0x62, 0xe1, 0x75, 0x08, 0xc4, 0xe1, 0x07, 0xf4],
+    ),
+    (
+        "vpinsrw xmm2, xmm21, word ptr [rbx+6], 2",
+        &[0x62, 0xf1, 0x55, 0x00, 0xc4, 0x53, 0x03, 0x02, 0xf4],
+    ),
+    (
+        "vpinsrd xmm16, xmm30, r10d, 3",
+        &[0x62, 0xc3, 0x0d, 0x00, 0x22, 0xc2, 0x03, 0xf4],
+    ),
+    (
+        "vpinsrd xmm31, xmm3, dword ptr [rbx+8], 1",
+        &[0x62, 0x63, 0x65, 0x08, 0x22, 0x7b, 0x02, 0x01, 0xf4],
+    ),
+    (
+        "vpinsrq xmm19, xmm4, rdx, 1",
+        &[0x62, 0xe3, 0xdd, 0x08, 0x22, 0xda, 0x01, 0xf4],
+    ),
+    (
+        "vpinsrq xmm5, xmm22, qword ptr [rbx+16], 0",
+        &[0x62, 0xf3, 0xcd, 0x00, 0x22, 0x6b, 0x02, 0x00, 0xf4],
+    ),
+    (
+        "vpextrb eax, xmm16, 13",
+        &[0x62, 0xe3, 0x7d, 0x08, 0x14, 0xc0, 0x0d, 0xf4],
+    ),
+    (
+        "vpextrb byte ptr [rbx+5], xmm19, 2",
+        &[0x62, 0xe3, 0x7d, 0x08, 0x14, 0x5b, 0x05, 0x02, 0xf4],
+    ),
+    (
+        "vpextrw ecx, xmm23, 5",
+        &[0x62, 0xb1, 0x7d, 0x08, 0xc5, 0xcf, 0x05, 0xf4],
+    ),
+    (
+        "{evex} vpextrw eax, xmm1, 3",
+        &[0x62, 0xf1, 0x7d, 0x08, 0xc5, 0xc1, 0x03, 0xf4],
+    ),
+    (
+        "vpextrw word ptr [rbx+4], xmm17, 6",
+        &[0x62, 0xe3, 0x7d, 0x08, 0x15, 0x4b, 0x02, 0x06, 0xf4],
+    ),
+    (
+        "vpextrd r11d, xmm24, 3",
+        &[0x62, 0x43, 0x7d, 0x08, 0x16, 0xc3, 0x03, 0xf4],
+    ),
+    (
+        "vpextrd dword ptr [rbx+12], xmm16, 0",
+        &[0x62, 0xe3, 0x7d, 0x08, 0x16, 0x43, 0x03, 0x00, 0xf4],
+    ),
+    (
+        "vpextrq rax, xmm29, 1",
+        &[0x62, 0x63, 0xfd, 0x08, 0x16, 0xe8, 0x01, 0xf4],
+    ),
+    (
+        "vpextrq qword ptr [rbx+8], xmm18, 1",
+        &[0x62, 0xe3, 0xfd, 0x08, 0x16, 0x53, 0x01, 0x01, 0xf4],
     ),
 ];
 
@@ -1719,6 +1949,32 @@ const PAGE_END: &[(&str, &[u8])] = &[
         "vpternlogd zmm1, zmm2, dword ptr [rbx+4]{1to16}, 0x96",
         &[0x62, 0xf3, 0x6d, 0x58, 0x25, 0x4b, 0x01, 0x96, 0xf4],
     ),
+    (
+        "insertps xmm1, dword ptr [rbx+4], 0x10",
+        &[0x66, 0x0f, 0x3a, 0x21, 0x4b, 0x04, 0x10, 0xf4],
+    ),
+    (
+        "vinsertps xmm1, xmm2, dword ptr [rbx+4], 0x31",
+        &[0xc4, 0xe3, 0x69, 0x21, 0x4b, 0x04, 0x31, 0xf4],
+    ),
+    (
+        "vpinsrd xmm16, xmm2, dword ptr [rbx+4], 1",
+        &[0x62, 0xe3, 0x6d, 0x08, 0x22, 0x43, 0x01, 0x01, 0xf4],
+    ),
+    (
+        "vextractps dword ptr [rbx+4], xmm17, 3",
+        &[0x62, 0xe3, 0x7d, 0x08, 0x17, 0x4b, 0x01, 0x03, 0xf4],
+    ),
+    (
+        "vpextrq qword ptr [rbx+4], xmm18, 1",
+        &[
+            0x62, 0xe3, 0xfd, 0x08, 0x16, 0x93, 0x04, 0x00, 0x00, 0x00, 0x01, 0xf4,
+        ],
+    ),
+    (
+        "vpextrw word ptr [rbx+4], xmm20, 7",
+        &[0x62, 0xe3, 0x7d, 0x08, 0x15, 0x63, 0x02, 0x07, 0xf4],
+    ),
 ];
 
 const W0_ONLY: &[(&str, &[u8])] = &[
@@ -1888,5 +2144,86 @@ const W1_ONLY: &[(&str, &[u8])] = &[
     (
         "vmovddup zmm0, zmm1",
         &[0x62, 0xf1, 0xff, 0x48, 0x12, 0xc1, 0xf4],
+    ),
+];
+
+/// insertps and extractps with an immediate of 0, which the tests replace with every one.
+const IMMEDIATE_INSERTS_AND_EXTRACTS: &[(&str, &[u8])] = &[
+    (
+        "insertps xmm1, xmm2, 0",
+        &[0x66, 0x0f, 0x3a, 0x21, 0xca, 0x00, 0xf4],
+    ),
+    (
+        "insertps xmm2, xmm2, 0",
+        &[0x66, 0x0f, 0x3a, 0x21, 0xd2, 0x00, 0xf4],
+    ),
+    (
+        "insertps xmm1, dword ptr [rbx+4], 0",
+        &[0x66, 0x0f, 0x3a, 0x21, 0x4b, 0x04, 0x00, 0xf4],
+    ),
+    (
+        "vinsertps xmm1, xmm2, xmm3, 0",
+        &[0xc4, 0xe3, 0x69, 0x21, 0xcb, 0x00, 0xf4],
+    ),
+    (
+        "vinsertps xmm16, xmm17, dword ptr [rbx+8], 0",
+        &[0x62, 0xe3, 0x75, 0x00, 0x21, 0x43, 0x02, 0x00, 0xf4],
+    ),
+    (
+        "{evex} vinsertps xmm3, xmm4, xmm3, 0",
+        &[0x62, 0xf3, 0x5d, 0x08, 0x21, 0xdb, 0x00, 0xf4],
+    ),
+    (
+        "extractps eax, xmm2, 0",
+        &[0x66, 0x0f, 0x3a, 0x17, 0xd0, 0x00, 0xf4],
+    ),
+    (
+        "vextractps dword ptr [rbx+12], xmm25, 0",
+        &[0x62, 0x63, 0x7d, 0x08, 0x17, 0x4b, 0x03, 0x00, 0xf4],
+    ),
+];
+
+/// EVEX pinsr/pextr, vinsertps and vextractps, which the tests make #UD with a mask, zeroing, a
+/// vector length or EVEX.b (and for the last two, W1).
+const EVEX_INSERTS_AND_EXTRACTS: &[(&str, &[u8])] = &[
+    (
+        "vinsertps xmm16, xmm17, xmm3, 0x9d",
+        &[0x62, 0xe3, 0x75, 0x00, 0x21, 0xc3, 0x9d, 0xf4],
+    ),
+    (
+        "vinsertps xmm0, xmm20, dword ptr [rbx+8], 0x30",
+        &[0x62, 0xf3, 0x5d, 0x00, 0x21, 0x43, 0x02, 0x30, 0xf4],
+    ),
+    (
+        "vextractps eax, xmm18, 1",
+        &[0x62, 0xe3, 0x7d, 0x08, 0x17, 0xd0, 0x01, 0xf4],
+    ),
+    (
+        "vextractps dword ptr [rbx+12], xmm25, 2",
+        &[0x62, 0x63, 0x7d, 0x08, 0x17, 0x4b, 0x03, 0x02, 0xf4],
+    ),
+    (
+        "vpinsrb xmm16, xmm2, eax, 9",
+        &[0x62, 0xe3, 0x6d, 0x08, 0x20, 0xc0, 0x09, 0xf4],
+    ),
+    (
+        "vpinsrw xmm2, xmm21, word ptr [rbx+6], 2",
+        &[0x62, 0xf1, 0x55, 0x00, 0xc4, 0x53, 0x03, 0x02, 0xf4],
+    ),
+    (
+        "vpinsrq xmm19, xmm4, rdx, 1",
+        &[0x62, 0xe3, 0xdd, 0x08, 0x22, 0xda, 0x01, 0xf4],
+    ),
+    (
+        "vpextrw ecx, xmm23, 5",
+        &[0x62, 0xb1, 0x7d, 0x08, 0xc5, 0xcf, 0x05, 0xf4],
+    ),
+    (
+        "vpextrd dword ptr [rbx+12], xmm16, 0",
+        &[0x62, 0xe3, 0x7d, 0x08, 0x16, 0x43, 0x03, 0x00, 0xf4],
+    ),
+    (
+        "vpextrq rax, xmm29, 1",
+        &[0x62, 0x63, 0xfd, 0x08, 0x16, 0xe8, 0x01, 0xf4],
     ),
 ];

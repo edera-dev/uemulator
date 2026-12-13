@@ -4530,8 +4530,8 @@ impl<'a> Gen<'a> {
                 let form = float_move_mask_form(&insn).unwrap();
                 self.float_move_mask(&insn, form, insn_index, rip);
             }
-            // pinsrb/w/d/q and pextrb/w/d/q, legacy and VEX (`insert_extract`), where the host
-            // has them (SSE4.1 but for words)
+            // pinsrb/w/d/q, pextrb/w/d/q, insertps and extractps (`insert_extract`), where the
+            // host has them (SSE4.1 but for words)
             _ if plain
                 && insert_extract_form(&insn).is_some_and(|form| {
                     form.element_log2 == 1 || self.addrs.vector_features.sse41
@@ -6609,10 +6609,11 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
-    /// pinsrb/w/d/q and pextrb/w/d/q (`InsertExtractForm`) on the host's own, which the caller
-    /// checked it has (SSE4.1 but for words). A general register is read or written whole: the
-    /// extracts zero-extend to 32 bits, a write that clears the upper half too, or to 64 for
-    /// pextrq; one to memory stores just the element. Returns whether it stored.
+    /// pinsrb/w/d/q, pextrb/w/d/q, insertps and extractps (`InsertExtractForm`) on the host's
+    /// own, which the caller checked it has (SSE4.1 but for words; extractps is pextrd). A
+    /// general register is read or written whole: the extracts zero-extend to 32 bits, a write
+    /// that clears the upper half too, or to 64 for pextrq; one to memory stores just the
+    /// element. Returns whether it stored.
     fn insert_extract(
         &mut self,
         insn: &Insn,
@@ -6630,7 +6631,26 @@ impl<'a> Gen<'a> {
         let operand = mem_idx(ADDR, SCRATCH_B, 0, 0);
         let vector = vector_lane_offset(form.vector_source(insn), 0) as i32;
         let index = form.index as u8;
-        if form.insert {
+        if form.insertps {
+            // The host's insertps takes the guest's immediate as it is, the zero mask and the
+            // m32 form's ignored source bits included.
+            let immediate = insn.imm as u8;
+            if memory {
+                self.load_lane(HOST_XMM_DST, vector);
+                self.a
+                    .xmm_op3a_mem(OPCODE3A_INSERTPS, HOST_XMM_DST, operand, immediate);
+            } else {
+                // ModRM.rm may be the destination: read it before the destination is loaded
+                self.load_lane(HOST_XMM_SRC, vector_lane_offset(insn.rm, 0) as i32);
+                self.load_lane(HOST_XMM_DST, vector);
+                self.a
+                    .xmm_op3a(OPCODE3A_INSERTPS, HOST_XMM_DST, HOST_XMM_SRC, immediate);
+            }
+            self.store_lane(HOST_XMM_DST, vector_lane_offset(insn.reg, 0) as i32);
+            if !form.legacy() {
+                self.zero_vector_lanes(insn.reg, 1);
+            }
+        } else if form.insert {
             if memory {
                 self.a.ld_ext(VALUE, operand, element_bytes, false);
             } else {
