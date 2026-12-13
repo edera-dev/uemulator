@@ -1769,6 +1769,39 @@ mod tests {
         );
     }
 
+    /// `ldapr` loads are not ordered after an earlier `stlr`, so with threads `mfence` is a
+    /// `dmb ish` (`ldar` gave that order for free); without threads it stays nothing.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn mfence_is_a_full_barrier_with_threads_and_nothing_without() {
+        const MFENCE_THEN_HLT: [u8; 4] = [0x0f, 0xae, 0xf0, 0xf4];
+        const DMB_ISH: u32 = 0xd503_3bbf;
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&MFENCE_THEN_HLT);
+        let mut jit = new_jit();
+        translate_at_code_base(&mut jit, &mut cpu);
+        let block = &jit.state().blocks[0];
+        let start = CODE_BASE & PAGE_MASK;
+        let barriers = |ordered: bool| {
+            let compiled = arch::compile_block(
+                block.link_addr,
+                &jit.shared.segment_addrs[0],
+                &block._insns,
+                &[start, start + 3],
+                start + 4,
+                ordered,
+                &|_| None,
+            );
+            let (words, _) = compiled.code.as_chunks::<4>();
+            words
+                .iter()
+                .filter(|word| u32::from_le_bytes(**word) == DMB_ISH)
+                .count()
+        };
+        assert_eq!(barriers(true), 1);
+        assert_eq!(barriers(false), 0);
+    }
+
     #[test]
     fn the_exec_memory_write_path_leaves_the_prologue_untouched_by_blocks() {
         let _guard = serialize_jit_tests();
