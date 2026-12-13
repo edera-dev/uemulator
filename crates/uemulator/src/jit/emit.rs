@@ -1341,7 +1341,8 @@ impl<'a> Gen<'a> {
     /// `ldar`. Every guest store is an `stlr`, so `ldar`'s extra RCsc order (an earlier `stlr`
     /// visible before the load) is store-to-load order, the one thing x86 TSO does not promise.
     /// Locked instructions, fences and a failed cmpxchg get that order from their own `dmb ish`
-    /// (`full_barrier_after_locked_access`), not from this load. Cost: the QEMU fork measured
+    /// (`full_barrier_after_locked_access`) or, as LSE atomics, from their acquire-release, not
+    /// from this load. Cost: the QEMU fork measured
     /// `ldar` at about 9x `ldapr` in load streams on Oryon and the same on Apple cores.
     fn load_acquire(&mut self, dst: u32, base: u32, size: u8) {
         if self.rcpc {
@@ -2605,6 +2606,15 @@ impl<'a> Gen<'a> {
     /// release, and the vector and partial loads that follow are plain `ldr` plus `dmb ishld`
     /// (`ordered_memory`), which a release store does not order; Linux's fully ordered LL/SC
     /// atomics end in the same `dmb ish`. Emitted on a failed compare too: x86 fences then as well.
+    ///
+    /// Not after an LSE `ld<op>al`, `swpal` or `casal` (`lse_rmw`): an acquire-release atomic that
+    /// writes orders every access around it, as Linux's fully ordered LSE atomics rely on, and a
+    /// locked `casal` that fails, which writes nothing, is redone after its own `dmb ish`. The
+    /// QEMU fork dropped the same barrier (its F-794 and F-797, checked with herd7). `caspal`
+    /// keeps it: herd7 has no model of it. Hardware does not show the hole either way, so
+    /// `locked_instructions_order_an_earlier_store_before_a_later_load` (in `cpu/smp_tests.rs`)
+    /// catches, about one run in three, an atomic that lost its acquire and release; never a missing
+    /// barrier here.
     fn full_barrier_after_locked_access(&mut self) {
         if self.ordered_memory {
             self.asm.dmb_ish();
@@ -2893,7 +2903,8 @@ impl<'a> Gen<'a> {
             }
             kind
         };
-        if insn.lock || matches!(op, RmwOp::Xchg) {
+        if (insn.lock || matches!(op, RmwOp::Xchg)) && !self.lse {
+            // An LSE atomic needs no barrier after it (`full_barrier_after_locked_access`).
             self.full_barrier_after_locked_access();
         }
         // Flags and registers, all from the host flags and x0, VALUE and the operand.

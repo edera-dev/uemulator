@@ -1880,10 +1880,10 @@ mod tests {
         assert_eq!(count(true, LDAXP_MASK, LDAXP), 1);
         // A full barrier after each exclusive loop.
         assert_eq!(count(true, u32::MAX, DMB_ISH), 6);
-        // cmpxchg16b is two `caspal`s: the exchange and the write-back of a failed compare. Every
-        // atomic is followed by a full barrier.
+        // cmpxchg16b is two `caspal`s: the exchange and the write-back of a failed compare. The
+        // LSE atomics need no barrier after them; `caspal` keeps its own.
         let expected = if crate::jit::emit::host_has_lse() {
-            (5, 0, 2, 0, 6)
+            (5, 0, 2, 0, 1)
         } else {
             (0, 5, 0, 1, 6)
         };
