@@ -128,6 +128,41 @@ impl HostFeatures {
             float_linear: gl.has_extension("OES_texture_float_linear"),
         }
     }
+
+    /// One bit per field, for a host that probes in one place (the web page's render worker)
+    /// and builds the capset in another (the emulator's module): `uw_set_gpu` takes this word.
+    /// Bits are append-only; an unknown bit is ignored.
+    pub fn to_bits(self) -> u32 {
+        let mut bits = 0;
+        for (bit, set) in [
+            (HostFeatures::COLOR_BUFFER_FLOAT, self.color_buffer_float),
+            (
+                HostFeatures::DRAW_BUFFERS_INDEXED,
+                self.draw_buffers_indexed,
+            ),
+            (HostFeatures::TIMER_QUERY, self.timer_query),
+            (HostFeatures::FLOAT_LINEAR, self.float_linear),
+        ] {
+            if set {
+                bits |= bit;
+            }
+        }
+        bits
+    }
+
+    pub fn from_bits(bits: u32) -> HostFeatures {
+        HostFeatures {
+            color_buffer_float: bits & HostFeatures::COLOR_BUFFER_FLOAT != 0,
+            draw_buffers_indexed: bits & HostFeatures::DRAW_BUFFERS_INDEXED != 0,
+            timer_query: bits & HostFeatures::TIMER_QUERY != 0,
+            float_linear: bits & HostFeatures::FLOAT_LINEAR != 0,
+        }
+    }
+
+    const COLOR_BUFFER_FLOAT: u32 = 1 << 0;
+    const DRAW_BUFFERS_INDEXED: u32 = 1 << 1;
+    const TIMER_QUERY: u32 = 1 << 2;
+    const FLOAT_LINEAR: u32 = 1 << 3;
 }
 
 /// What the host's GL reports, for the capsets. On the web, the WebGL2 context's `getParameter`

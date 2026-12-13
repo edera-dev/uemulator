@@ -112,3 +112,36 @@ fn render_formats_follow_the_host_features() {
     // Fake multisampling.
     assert_eq!(word(&plain, MAX_SAMPLES), 1);
 }
+
+#[test]
+fn host_features_survive_their_bits() {
+    let fields = [
+        HostFeatures {
+            color_buffer_float: true,
+            ..HostFeatures::default()
+        },
+        HostFeatures {
+            draw_buffers_indexed: true,
+            ..HostFeatures::default()
+        },
+        HostFeatures {
+            timer_query: true,
+            ..HostFeatures::default()
+        },
+        HostFeatures {
+            float_linear: true,
+            ..HostFeatures::default()
+        },
+    ];
+    let mut seen = 0;
+    for features in fields {
+        let bits = features.to_bits();
+        assert_eq!(bits.count_ones(), 1, "{features:?}");
+        assert_eq!(seen & bits, 0, "two fields share a bit");
+        seen |= bits;
+        assert_eq!(HostFeatures::from_bits(bits), features);
+    }
+    assert_eq!(HostFeatures::from_bits(0), HostFeatures::default());
+    // A bit a newer page sets is ignored, not misread.
+    assert_eq!(HostFeatures::from_bits(1 << 31), HostFeatures::default());
+}
