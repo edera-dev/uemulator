@@ -40,6 +40,7 @@ mod tests;
 
 use crate::caps::HostFeatures;
 use crate::gl::{Gl, SyncStatus, constants as gl};
+use crate::tgsi::Dialect;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
@@ -278,6 +279,8 @@ pub struct Renderer<G: Gl> {
     gl: G,
     features: HostFeatures,
     limits: GlLimits,
+    /// What shaders are translated to; the host's choice (`Gl::dialect`), fixed at start.
+    dialect: Dialect,
     resources: BTreeMap<u32, Resource>,
     contexts: BTreeMap<u32, Context>,
     framebuffers: BTreeMap<FramebufferKey, u32>,
@@ -298,10 +301,12 @@ impl<G: Gl> Renderer<G> {
     pub fn new(mut gl: G) -> Renderer<G> {
         let features = HostFeatures::probe(&mut gl);
         let limits = probe_limits(&mut gl);
+        let dialect = gl.dialect();
         Renderer {
             gl,
             features,
             limits,
+            dialect,
             resources: BTreeMap::new(),
             contexts: BTreeMap::new(),
             framebuffers: BTreeMap::new(),
@@ -460,6 +465,12 @@ impl<G: Gl> Renderer<G> {
                 None => break,
             }
         }
+    }
+
+    /// Whether nothing waits on the host GPU (reads, query results): a host that sleeps until
+    /// the next command may do so only then, or a fence behind a read never completes.
+    pub fn is_idle(&self) -> bool {
+        self.pending.is_empty() && self.pending_queries.is_empty()
     }
 
     /// Everything completed since the last call, oldest first. Polls first.

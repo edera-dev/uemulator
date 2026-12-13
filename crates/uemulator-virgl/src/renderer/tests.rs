@@ -270,7 +270,11 @@ fn rect(width: u32, height: u32) -> Region {
 /// A sub-context with a 4x4 RGBA8 render target (resource 10, surface 1), shaders and a
 /// vertex buffer (resource 20) of position and texture coordinate.
 fn triangle_setup(fragment: &str) -> Setup {
-    let mut setup = Setup::new();
+    triangle_setup_on(FakeGl::new(), fragment)
+}
+
+fn triangle_setup_on(gl: FakeGl, fragment: &str) -> Setup {
+    let mut setup = Setup::with(gl);
     setup.resource(texture(10, formats::R8G8B8A8_UNORM, 4, 4));
     setup.resource(buffer(20, 256));
     let stream = Stream::default()
@@ -344,6 +348,30 @@ fn a_clear_clears_the_bound_colour_and_depth_buffers() {
     // Gallium clears ignore the scissor.
     assert!(gl.count("disable(0xc11)") <= 1);
     setup.fence_completes(1);
+}
+
+#[test]
+fn shaders_are_written_in_the_hosts_dialect() {
+    let draw = || Stream::default().draw(PIPE_PRIM_TRIANGLES, 0, 3, false, 1, 0);
+    let mut setup = triangle_setup(CONSTANT_FRAGMENT_SHADER);
+    setup.submit(draw());
+    let sources = &setup.gl().shader_sources;
+    assert!(
+        sources
+            .iter()
+            .all(|source| source.starts_with("#version 300 es"))
+    );
+    let mut desktop = FakeGl::new();
+    desktop.dialect = crate::tgsi::Dialect::Glsl330;
+    let mut setup = triangle_setup_on(desktop, CONSTANT_FRAGMENT_SHADER);
+    setup.submit(draw());
+    let sources = &setup.gl().shader_sources;
+    assert_eq!(sources.len(), 2);
+    assert!(
+        sources
+            .iter()
+            .all(|source| source.starts_with("#version 330 core"))
+    );
 }
 
 #[test]
@@ -559,6 +587,7 @@ fn reads_wait_for_their_sync_and_fences_wait_for_reads() {
     });
     setup.renderer.handle(Command::Fence { sequence: 2 });
     assert_eq!(setup.renderer.take_completions(), [Completion::Fence(1)]);
+    assert!(!setup.renderer.is_idle(), "a host must keep polling");
     assert_eq!(setup.renderer.take_completions(), []);
     assert_eq!(
         setup.renderer.take_completions(),
@@ -570,6 +599,7 @@ fn reads_wait_for_their_sync_and_fences_wait_for_reads() {
             Completion::Fence(2)
         ]
     );
+    assert!(setup.renderer.is_idle());
 }
 
 #[test]
