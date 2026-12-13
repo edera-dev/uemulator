@@ -2,10 +2,8 @@
 //! virglrenderer's `vrend_draw_vbo` and the `vrend_*_state` functions are the reference for
 //! the mapping; what GLES 3.0 cannot do is emulated or skipped as each comment says.
 //!
-//! Rows: the renderer keeps Gallium's row 0 as GL's row 0 in every texture, so viewports and
-//! scissors pass through unflipped. Mesa draws window-system buffers upside down (a negative
-//! viewport y scale); GL viewports cannot be negative, so the vertex shader negates
-//! `gl_Position.y` instead (`virgl_flip_y`), which also swaps which winding is front.
+//! Which way up: see "Rows" in the module doc of `renderer`. Viewports and scissors pass
+//! through unflipped; a negative viewport y scale becomes `virgl_flip_y` in the vertex shader.
 
 use super::Renderer;
 use super::context::{FRAGMENT, IndexBuffer, STAGES, StateObject, SubContext, VERTEX};
@@ -616,7 +614,7 @@ impl<G: Gl> Renderer<G> {
         self.state.use_program(&mut self.gl, program.program);
         let flip_y = sub.viewport.scale[1] < 0.0;
         self.apply_viewport(sub, rasterizer);
-        self.apply_rasterizer(sub, rasterizer, flip_y, bound);
+        self.apply_rasterizer(sub, rasterizer, bound);
         self.apply_depth_stencil(sub, dsa, bound);
         self.apply_blend(sub, bound);
         self.upload_uniforms(sub, program, rasterizer, dsa, bound, flip_y);
@@ -735,7 +733,6 @@ impl<G: Gl> Renderer<G> {
         &mut self,
         sub: &SubContext,
         rasterizer: &Rasterizer,
-        flip_y: bool,
         bound: &BoundFramebuffer,
     ) {
         let _ = bound;
@@ -755,15 +752,13 @@ impl<G: Gl> Renderer<G> {
         if let Some(mode) = cull {
             self.state.cull_face(&mut self.gl, mode);
         }
-        // Gallium measures `front_ccw` in its window space, where y grows downwards, so a
-        // triangle laid out with the guest's viewport has the opposite winding in GL's y-up
-        // window space. Negating y in the shader mirrors it once more, but only when the
-        // viewport's y scale is negative does that mirror match Gallium's: then the host draws
-        // what Gallium would and the front face is the opposite of `front_ccw`. Mesa's FBO
-        // passes have a positive scale and flip `front_ccw` themselves; taking it unchanged
-        // culls every front face there (glmark2's terrain drew only its clear colour).
-        let viewport_negative = sub.viewport.scale[1] < 0.0;
-        let counter_clockwise = rasterizer.front_ccw == (flip_y != viewport_negative);
+        // Gallium's `front_ccw` is judged in window coordinates with y down (Mesa's st turns it
+        // over for FBOs, whose viewport is not negated, `st_update_rasterizer`); GL judges
+        // with y up. The draw reproduces Gallium's window coordinates exactly, flipped viewport
+        // or not ("Rows" in the module doc), so GL's front is always the other winding, as in
+        // virglrenderer's `vrend_update_frontface_state` for resources without Y_0_TOP. Tying
+        // this to `virgl_flip_y` culled the front faces of every FBO draw.
+        let counter_clockwise = !rasterizer.front_ccw;
         self.state.front_face(
             &mut self.gl,
             if counter_clockwise { gl::CCW } else { gl::CW },

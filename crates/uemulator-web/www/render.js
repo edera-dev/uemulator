@@ -49,9 +49,10 @@ let showing = false;
 const log = (text) => postMessage({ type: "log", text });
 
 // Draws what the scanout shows onto the canvas. GL's row 0 is the bottom, of the canvas's
-// drawing buffer as of a texture. A resource whose row 0 is the top of the picture (y0Top: what
-// Mesa's window-system buffers are) is flipped on the way; one without it is already the right
-// way up for GL. The guest's rect is in picture rows, from the top.
+// drawing buffer as of a texture. A resource whose row 0 is the top of the picture (y0Top) is
+// flipped on the way; the renderer reports that for every scanout, GBM buffers and 2D mirrors
+// alike ("Rows" in uemulator-virgl's renderer/mod.rs); the other branch is for a picture stored
+// bottom row first. The guest's rect counts the texture's rows from row 0.
 function blitToCanvas() {
   const shown = renderer.present(SCANOUT);
   if (!shown?.framebuffer) return false;

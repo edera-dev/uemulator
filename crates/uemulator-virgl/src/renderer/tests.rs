@@ -807,31 +807,105 @@ fn destroying_bound_resources_leaves_draws_harmless() {
     setup.fence_completes(3);
 }
 
+/// A viewport of `scale_y` (negative for a window-system buffer, as Mesa's st sends it) over
+/// the 4x4 target, centred.
+fn viewport_words(scale_y: f32) -> [u32; 7] {
+    [
+        0,
+        float(2.0),
+        float(scale_y),
+        float(0.5),
+        float(2.0),
+        float(2.0),
+        float(0.5),
+    ]
+}
+
+/// `PIPE_FACE_BACK` culled (bits 8-9 of the rasterizer's first word) and `front_ccw` (bit 15) as given.
+fn culling_rasterizer(handle: u32, front_ccw: bool) -> [u32; 9] {
+    const CULL_BACK: u32 = 2 << 8;
+    const FRONT_CCW: u32 = 1 << 15;
+    let s0 = CULL_BACK | if front_ccw { FRONT_CCW } else { 0 };
+    [handle, s0, float(1.0), 0, 0, float(1.0), 0, 0, 0]
+}
+
 #[test]
-fn a_flipped_viewport_flips_in_the_shader_and_swaps_the_front_face() {
+fn a_flipped_viewport_flips_in_the_shader_only() {
     let mut setup = triangle_setup(CONSTANT_FRAGMENT_SHADER);
     setup.submit(
         Stream::default()
-            .command(
-                Opcode::SetViewportState,
-                0,
-                &[
-                    0,
-                    float(2.0),
-                    float(-2.0),
-                    float(0.5),
-                    float(2.0),
-                    float(2.0),
-                    float(0.5),
-                ],
-            )
+            .command(Opcode::SetViewportState, 0, &viewport_words(-2.0))
             .draw(PIPE_PRIM_TRIANGLES, 0, 3, false, 1, 0),
     );
     let gl = setup.gl();
     assert_eq!(gl.count("uniform_1i(virgl_flip_y, 1)"), 1);
+    // The same rectangle either way up: the shader's negated y and this viewport land each
+    // vertex on the row Gallium's negative-scale viewport would.
     assert_eq!(gl.count("viewport(0, 0, 4, 4)"), 1);
-    // Gallium's default is clockwise front faces; the flip makes them counter-clockwise.
-    assert_eq!(gl.count("front_face(0x901)"), 1);
+}
+
+#[test]
+fn the_front_face_is_gallium_s_turned_over_either_way_up() {
+    // Gallium judges winding in window coordinates with y down, GL with y up, and the renderer
+    // reproduces Gallium's window coordinates exactly (flipped viewport or not), so GL's front
+    // is always the other winding (virglrenderer's `vrend_update_frontface_state` for a
+    // resource without Y_0_TOP; Mesa's st already folded the FBO/window difference into
+    // `front_ccw`). A draw into an FBO, the unflipped case, used to cull its front faces.
+    const GL_CW: &str = "front_face(0x900)";
+    const GL_CCW: &str = "front_face(0x901)";
+    for (front_ccw, expected) in [(false, GL_CCW), (true, GL_CW)] {
+        for scale_y in [2.0, -2.0] {
+            let mut setup = triangle_setup(CONSTANT_FRAGMENT_SHADER);
+            setup.submit(
+                Stream::default()
+                    .create(ObjectType::Rasterizer, &culling_rasterizer(9, front_ccw))
+                    .command(Opcode::BindObject, ObjectType::Rasterizer as u8, &[9])
+                    .command(Opcode::SetViewportState, 0, &viewport_words(scale_y))
+                    .draw(PIPE_PRIM_TRIANGLES, 0, 3, false, 1, 0),
+            );
+            let gl = setup.gl();
+            assert_eq!(
+                gl.count(expected),
+                1,
+                "front_ccw {front_ccw}, viewport scale {scale_y}: {:#?}",
+                gl.find("front_face")
+            );
+            assert_eq!(gl.count("cull_face(0x405)"), 1);
+        }
+    }
+}
+
+#[test]
+fn transfers_keep_the_guest_s_row_0_in_texture_row_0_whatever_the_flags() {
+    // A 1x2 texture: row 0 green, row 1 white, in memory order. Gallium's row 0 is GL's row 0
+    // (t = 0 when sampled) for every resource, Y_0_TOP or not, so no transfer reorders rows.
+    let green = [0, 0xff, 0, 0xff];
+    let white = [0xff; 4];
+    for flags in [0, RESOURCE_FLAG_Y_0_TOP] {
+        let mut setup = Setup::new();
+        let mut description = texture(10, formats::R8G8B8A8_UNORM, 1, 2);
+        description.flags = flags;
+        setup.resource(description);
+        setup.write(10, rect(1, 2), &[green, white].concat());
+        assert_eq!(
+            setup.gl().count(
+                "tex_sub_image_2d(0xde1, 0, 0, 0, 1, 2, 0x1908, 0x1401, [0, 255, 0, 255, 255"
+            ),
+            1,
+            "flags {flags}"
+        );
+        // A box's y counts rows from row 0 both ways.
+        let row_1 = Region { y: 1, ..rect(1, 1) };
+        assert_eq!(setup.read(10, row_1, 4), white, "flags {flags}");
+        setup.write(10, row_1, &green);
+        assert_eq!(
+            setup
+                .gl()
+                .count("tex_sub_image_2d(0xde1, 0, 0, 1, 1, 1, 0x1908, 0x1401, [0, 255, 0, 255])"),
+            1,
+            "flags {flags}"
+        );
+    }
 }
 
 /// Mesa renders into a texture (an FBO) with a positive viewport scale and flips `front_ccw`
@@ -924,10 +998,19 @@ fn glsl_that_does_not_compile_is_logged_and_skipped() {
 }
 
 #[test]
-fn present_says_which_way_up_the_scanout_is() {
+fn present_s_row_0_is_the_top_of_the_picture_with_or_without_y_0_top() {
+    // Mesa's GBM scanout buffers have no flags and the device's 2D mirrors have Y_0_TOP; both
+    // keep the guest's row 0, the scanout's top line, in texture row 0. QEMU shows the
+    // flagless ones flipped only because virglrenderer stores Y_0_TOP resources upside down.
+    for flags in [0, RESOURCE_FLAG_Y_0_TOP] {
+        present_of(flags);
+    }
+}
+
+fn present_of(flags: u32) {
     let mut setup = Setup::new();
     let mut description = texture(10, formats::B8G8R8X8_UNORM, 64, 32);
-    description.flags = RESOURCE_FLAG_Y_0_TOP;
+    description.flags = flags;
     setup.resource(description);
     let full = Rect {
         x: 0,
@@ -959,7 +1042,7 @@ fn present_says_which_way_up_the_scanout_is() {
         ]
     );
     let present = setup.renderer.present(0).unwrap();
-    assert!(present.y_0_top);
+    assert!(present.y_0_top, "flags {flags}");
     assert_eq!((present.width, present.height), (64, 32));
     setup
         .renderer

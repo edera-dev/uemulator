@@ -124,13 +124,7 @@ impl Presenter {
             return;
         }
         let bytes = rect.width as usize * rect.height as usize * BYTES_PER_PIXEL;
-        // GL's rows go up from the bottom; the scanout's rectangle counts from the top. With
-        // `y_0_top` the resource's row 0 (GL's bottom row) is the picture's top.
-        let y = if present.y_0_top {
-            rect.y
-        } else {
-            present.height - rect.y - rect.height
-        };
+        let (y, flip) = readback_rows(&present);
         let Some(framebuffer) = std::num::NonZeroU32::new(present.framebuffer) else {
             return;
         };
@@ -175,7 +169,7 @@ impl Presenter {
                 scanout,
                 width: rect.width,
                 height: rect.height,
-                flip: !present.y_0_top,
+                flip,
                 fence,
             });
         }
@@ -225,6 +219,20 @@ impl Presenter {
     }
 }
 
+/// Where `glReadPixels` starts in GL's rows for the scanout's rectangle, and whether the rows it
+/// returns (GL's row 0 first) must be turned over to come out top row first. The renderer
+/// keeps the guest's row 0, the scanout's top line, in texture row 0 for every resource
+/// (`y_0_top`, "Rows" in `uemulator_virgl::renderer`), so the rectangle's y is GL's and
+/// nothing is turned over; the other branch is for a picture stored bottom row first.
+fn readback_rows(present: &Present) -> (u32, bool) {
+    let rect = present.rect;
+    if present.y_0_top {
+        (rect.y, false)
+    } else {
+        (present.height - rect.y - rect.height, true)
+    }
+}
+
 /// RGBA rows as `glReadPixels` packs them into `Frame`'s blue, green, red, unused order, top row
 /// first. The unused byte is set opaque, though nothing reads it, so a screenshot that keeps it
 /// does not come out transparent.
@@ -253,6 +261,26 @@ fn native_framebuffer(name: i32) -> Option<glow::NativeFramebuffer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_renderer_s_scanouts_read_back_unflipped_from_the_rectangle_s_own_rows() {
+        // What the renderer gives for a GBM scanout (no Y_0_TOP flag) as for a 2D mirror: a
+        // flip here turned weston upside down, its panel at the bottom.
+        let present = Present {
+            texture: 1,
+            framebuffer: 2,
+            width: 64,
+            height: 100,
+            rect: uemulator_virgl::renderer::Rect {
+                x: 0,
+                y: 10,
+                width: 64,
+                height: 20,
+            },
+            y_0_top: true,
+        };
+        assert_eq!(readback_rows(&present), (10, false));
+    }
 
     #[test]
     fn readback_rows_come_out_top_first_in_frame_order() {

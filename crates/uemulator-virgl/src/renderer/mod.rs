@@ -17,6 +17,29 @@
 //!    resource and when it was flushed; then [`Renderer::present`] gives the texture and a
 //!    framebuffer to blit onto the canvas.
 //!
+//! Rows: texture row r of every resource is the guest's row r, Gallium's window y = r, which
+//! for a box, a surface, a scissor or a blit is the y the guest sends, used as it comes. Nothing
+//! ever reorders rows, whatever the resource's flags:
+//!
+//! - Transfers (`WriteResource`, `ReadResource`, inline writes) copy the guest's first row in
+//!   memory to and from GL's row 0. Mesa keeps `glTexImage2D`'s first row (t = 0) in Gallium's
+//!   row 0, so sampling at t = 0 reads it, as GL says, and the guest's `glReadPixels` comes out
+//!   right because Mesa turns window-system rows over itself.
+//! - Draws: Gallium's viewport maps NDC to window y with `translate + scale * y`, y counting
+//!   from row 0; Mesa's st negates the scale for window-system buffers (`st_update_viewport`),
+//!   whose row 0 is the top of the picture, and leaves it positive for FBOs, whose row 0 is
+//!   GL's bottom. GL viewports cannot be negative, so for a negative scale the vertex shader
+//!   negates `gl_Position.y` (`virgl_flip_y`) and `glViewport` gets the same rows: every vertex
+//!   lands on the row Gallium would put it, as in virglrenderer's `winsys_adjust_y`. Front
+//!   faces and `gl_FragCoord` follow from that (`draw.rs`, `tgsi`).
+//! - Scanouts: a KMS scanout shows the buffer's row 0 as its top line, for Mesa's GBM buffers
+//!   (no flags) and the device's 2D mirrors (Y_0_TOP) alike, so [`Present`]'s texture row 0
+//!   is the top of the picture.
+//!
+//! virglrenderer differs in one place: it stores Y_0_TOP resources upside down (their row 0 at
+//! GL's top), which is why QEMU, given `y_0_top` false, shows a GBM buffer with a flipped
+//! blit and a 2D resource unflipped. Here no resource is stored upside down.
+//!
 //! Nothing the guest sends can panic or wedge it: unsupported features are logged through
 //! [`Renderer::set_log`] (most only once) and skipped, malformed streams stop at the bad
 //! command as in virglrenderer, and every fence and read completes, with zeros for a read
@@ -51,7 +74,8 @@ use core::fmt;
 use resource::{Attachment, FramebufferKey, Resource};
 use state::StateCache;
 
-/// `VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP`: row 0 of the resource is the top of the picture.
+/// `VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP`: row 0 of the resource is the top of the picture. The
+/// device sets it on its 2D mirrors; it changes nothing here ("Rows" in the module doc).
 pub const RESOURCE_FLAG_Y_0_TOP: u32 = 1 << 0;
 
 /// A resource as `RESOURCE_CREATE_3D` describes it (the library's `GpuResource`).
@@ -177,9 +201,13 @@ pub enum DisplayEvent {
 
 /// What [`Renderer::present`] gives the host to draw a scanout: blit `rect` of `framebuffer`
 /// (a read framebuffer with the resource's level 0 in colour attachment 0) or sample
-/// `texture` (a `TEXTURE_2D`). `y_0_top`: row 0 is the top of the picture, so it goes to the
-/// top of the canvas, which in GL terms is a flipped blit (GL's row 0 is the bottom); M0's
-/// `render.js` does exactly this. Mesa's window-system buffers are drawn that way up.
+/// `texture` (a `TEXTURE_2D`). `rect.y` counts texture rows from row 0.
+///
+/// `y_0_top`: texture row 0 is the top of the picture. It is always true ("Rows" in the module
+/// doc), for every resource whatever its flags, and kept so a presenter states the one thing it
+/// must get right: row 0 goes to the top of the canvas, which in GL terms is a flipped blit
+/// (`blitFramebuffer` with the source's y0 and y1 swapped, GL's row 0 being the bottom), and
+/// a `glReadPixels` of the rectangle, which returns row 0 first, is already top row first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Present {
     pub texture: u32,
@@ -492,7 +520,6 @@ impl<G: Gl> Renderer<G> {
         let resource = self.resources.get(&shown.resource)?;
         let texture = resource.texture()?;
         let (width, height) = (resource.description.width, resource.description.height);
-        let y_0_top = resource.description.flags & RESOURCE_FLAG_Y_0_TOP != 0;
         let framebuffer = self.framebuffer(&FramebufferKey::color(Attachment {
             resource: shown.resource,
             level: 0,
@@ -506,7 +533,7 @@ impl<G: Gl> Renderer<G> {
             width,
             height,
             rect: shown.rect,
-            y_0_top,
+            y_0_top: true,
         })
     }
 
