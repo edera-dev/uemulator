@@ -62,7 +62,7 @@ All done ("Performance monitoring" and IBS below; MPERF/APERF and RAPL with the 
 
 ### E. Security and system bits that are cheap and honest
 
-Done: NULL_SEL_CLR_BASE, NO_NESTED_DATA_BP and AUTOIBRS are advertised (the speculation-control table below). The departures the last bullet kept are gone too: the speculation bits are in the AMD spelling only and `TSA_*_NO` are Turin's own bits; there are still no hypervisor leaves. The plan as written:
+Done: NULL_SEL_CLR_BASE, NO_NESTED_DATA_BP and AUTOIBRS are advertised (the speculation-control table below). The departures the last bullet kept are gone too: the speculation bits are in the AMD spelling only and `TSA_*_NO` remain a departure (Turin has TSA_SQ_NO and TSA_L1_NO but not TSA_FILL_NO, without which Linux reports TSA on Zen 5); there are still no hypervisor leaves. The plan as written:
 
 Add only where the behaviour is real in this implementation and testable:
 - `NullSelectorClearsBase` (`8000_0021 EAX 6`): loading a null selector into a data segment register clears the base in 64-bit mode; confirm the current behaviour and set the bit.
@@ -106,7 +106,7 @@ Speculation-control bits (all in the AMD spelling; the Intel leaf 7 EDX bits and
 | SBPB, IBPB_BRTYPE | EAX 27/28 | PRED_CMD bit 7 accepted | SBPB instead of IBPB (an unchecked wrmsr: the MSR bit must stay) |
 | SRSO_USER_KERNEL_NO | EAX 30 | never speculates | what real Turin says; SRSO_NO (bit 29) is clear, as on Turin |
 | SRSO_BP_SPEC_REDUCE | EAX 31 | BP_CFG (0xC001102E) bit 4 stored | KVM sets the bit while it has guests instead of an IBPB on every #VMEXIT |
-| TSA_SQ_NO, TSA_L1_NO | ECX 1/2 | never speculates | TSA not affected (Linux would set them itself for family 1Ah) |
+| TSA_SQ_NO, TSA_L1_NO, TSA_FILL_NO | ECX 1/2/7 | never speculates | TSA not affected (Linux sets none of them itself on Zen 5) |
 
 Vulnerability files of the Alpine 6.18 guest (`grep -r . /sys/devices/system/cpu/vulnerabilities/`):
 
