@@ -819,13 +819,15 @@ const IMUL_OVERFLOW_FLAGS: u8 = 3;
 
 /// A TLB-miss path, emitted out of line after the block body.
 enum SlowKind {
-    /// A whole-instruction fallback (`vector_move`): the probe or a gate check failed, so the
-    /// interpreter runs the instruction and raises the right fault.
-    Exec,
+    /// A whole-instruction fallback (`exec_fallback`): the probe or a gate check failed, so the
+    /// interpreter runs the instruction and raises the right fault. `prepaid_insns` is the
+    /// generator's `prepaid_insns` where the fallback was registered: what `icount` already
+    /// holds of this block on every path that reaches it.
+    Exec { prepaid_insns: u32 },
     /// `Exec` for a near call or ret whose shadow-stack access missed the TLB or found another
     /// return address (`shadow_stack_push`/`shadow_stack_pop`): the interpreter runs the whole
     /// instruction, leaving `Cpu::rip` at its target, and the block ends. `resume` is unused.
-    ExecAndLeave,
+    ExecAndLeave { prepaid_insns: u32 },
     Ld {
         dst: u8,
         size: u8,
@@ -1584,6 +1586,22 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `prepay` for an out-of-line path entered with `prepaid_insns` already paid: charges the
+    /// instructions before `insn_index` at run time without changing the generator's
+    /// `prepaid_insns`, which the inline code after the path still goes by. Returns what it
+    /// charged, for the caller to hand back if the path rejoins the block.
+    fn prepay_on_slow_path(&mut self, insn_index: u32, prepaid_insns: u32) -> u32 {
+        let owed = insn_index - prepaid_insns;
+        if owed > 0 {
+            self.a.ld(SCRATCH_D, mem(CPU, ICOUNT));
+            self.a.alu_ri(ADD, SCRATCH_D, owed as i32, true);
+            self.a.st(mem(CPU, ICOUNT), SCRATCH_D, 8);
+            self.a.mov_imm(SCRATCH_D, insn_index as u64);
+            self.a.st(mem(CPU, PREPAID_ICOUNT), SCRATCH_D, 8);
+        }
+        owed
+    }
+
     /// Guest linear address of `insn`'s memory operand into `ADDR`. Only lea and moves here: the
     /// effective address must not disturb live host flags.
     fn ea(&mut self, insn: &Insn, next: u64) {
@@ -1777,7 +1795,9 @@ impl<'a> Gen<'a> {
         self.slows.push(Slow {
             slow,
             resume,
-            kind: SlowKind::ExecAndLeave,
+            kind: SlowKind::ExecAndLeave {
+                prepaid_insns: self.prepaid_insns,
+            },
             insn_index,
             rip,
         });
@@ -1833,7 +1853,10 @@ impl<'a> Gen<'a> {
         for (index, slow) in slows.into_iter().enumerate() {
             let reload = reloads.get(index).copied().unwrap_or_default();
             self.a.bind(slow.slow);
-            if matches!(slow.kind, SlowKind::ExecAndLeave) {
+            if let SlowKind::ExecAndLeave { prepaid_insns } = slow.kind {
+                // The block ends here and the exit reads `prepaid_icount` at run time, so the
+                // prepayment can stay.
+                self.prepay_on_slow_path(slow.insn_index, prepaid_insns);
                 let insn = &self.insns[slow.insn_index as usize] as *const Insn as u64;
                 self.a.mov_rr(ARGS[0], CPU, true);
                 self.a.mov_imm(ARGS[1], insn);
@@ -1847,10 +1870,16 @@ impl<'a> Gen<'a> {
                 self.exit_ok(slow.insn_index + 1);
                 continue;
             }
-            if matches!(slow.kind, SlowKind::Exec) {
-                // Not `helper`: that pays for the instructions before this one at translation time,
-                // which a path that is only sometimes taken cannot do. `exit_fail` works out the
-                // retired count from the index, as for a faulting memory access.
+            if let SlowKind::Exec { prepaid_insns } = slow.kind {
+                // Not `helper`: that pays for the instructions before this one for the rest of
+                // the block, which a path that is only sometimes taken cannot do. The interpreter
+                // may still read the clock (a device behind the operand, rdtsc in an SVM guest),
+                // so the earlier instructions are paid for the call and handed back after it:
+                // the code after `resume` must find `icount` and `prepaid_icount` as the fast
+                // path leaves them. A failure leaves them paid; `exit_fail` reads
+                // `prepaid_icount` and works out the retired count from the index, as for a
+                // faulting memory access.
+                let owed = self.prepay_on_slow_path(slow.insn_index, prepaid_insns);
                 let insn = &self.insns[slow.insn_index as usize] as *const Insn as u64;
                 self.a.mov_rr(ARGS[0], CPU, true);
                 self.a.mov_imm(ARGS[1], insn);
@@ -1858,7 +1887,19 @@ impl<'a> Gen<'a> {
                 self.call(self.addrs.exec);
                 self.reload_vector_cache(reload);
                 self.a.test_rr(ACC, ACC, true);
-                self.a.jcc(E, slow.resume);
+                if owed == 0 {
+                    self.a.jcc(E, slow.resume);
+                } else {
+                    let failed = self.a.label();
+                    self.a.jcc(NE, failed);
+                    self.a.ld(SCRATCH_D, mem(CPU, ICOUNT));
+                    self.a.alu_ri(SUB, SCRATCH_D, owed as i32, true);
+                    self.a.st(mem(CPU, ICOUNT), SCRATCH_D, 8);
+                    self.a.mov_imm(SCRATCH_D, prepaid_insns as u64);
+                    self.a.st(mem(CPU, PREPAID_ICOUNT), SCRATCH_D, 8);
+                    self.a.jmp(slow.resume);
+                    self.a.bind(failed);
+                }
                 self.fail_exit(slow.insn_index);
                 continue;
             }
@@ -1878,7 +1919,9 @@ impl<'a> Gen<'a> {
             self.a.mov_rr(ARGS[1], SAVED_ADDR, true);
             let fail = self.a.label();
             match slow.kind {
-                SlowKind::Exec | SlowKind::ExecAndLeave => unreachable!("handled above"),
+                SlowKind::Exec { .. } | SlowKind::ExecAndLeave { .. } => {
+                    unreachable!("handled above")
+                }
                 SlowKind::Ld {
                     dst,
                     size,
@@ -2969,7 +3012,9 @@ impl<'a> Gen<'a> {
         self.slows.push(Slow {
             slow,
             resume,
-            kind: SlowKind::Exec,
+            kind: SlowKind::Exec {
+                prepaid_insns: self.prepaid_insns,
+            },
             insn_index,
             rip,
         });
@@ -4656,15 +4701,7 @@ impl<'a> Gen<'a> {
     /// which CPL 0 never is) the out-of-line interpreter fallback raises #GP or #UD. None of the
     /// four can be intercepted by an SVM guest's host, so a nested guest runs them here too.
     fn ring0_system(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
-        let slow = self.a.label();
-        let resume = self.a.label();
-        self.slows.push(Slow {
-            slow,
-            resume,
-            kind: SlowKind::Exec,
-            insn_index,
-            rip,
-        });
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
         self.a.cmp_m8_imm(mem(CPU, CPL), 0);
         self.a.jcc(NE, slow);
         if insn.op == 0x101 && insn.modrm == MODRM_SWAPGS {
@@ -4693,15 +4730,7 @@ impl<'a> Gen<'a> {
     /// CR0.TS), jumping to the fallback so the interpreter raises the exception. Returns the
     /// fallback's entry and the label to bind where the inline code ends.
     fn sse_entry(&mut self, insn_index: u32, rip: u64) -> (Label, Label) {
-        let slow = self.a.label();
-        let resume = self.a.label();
-        self.slows.push(Slow {
-            slow,
-            resume,
-            kind: SlowKind::Exec,
-            insn_index,
-            rip,
-        });
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
         if !self.sse_gated {
             self.sse_gated = true;
             self.a.ld(SCRATCH_A, mem(CPU, CR0));
@@ -4725,15 +4754,7 @@ impl<'a> Gen<'a> {
         if gate == VectorGate::Sse {
             return self.sse_entry(insn_index, rip);
         }
-        let slow = self.a.label();
-        let resume = self.a.label();
-        self.slows.push(Slow {
-            slow,
-            resume,
-            kind: SlowKind::Exec,
-            insn_index,
-            rip,
-        });
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
         let (gated, state) = match gate {
             VectorGate::Avx512 => (self.evex_gated, XCR0_EVEX_STATE),
             VectorGate::Avx | VectorGate::Sse => {
