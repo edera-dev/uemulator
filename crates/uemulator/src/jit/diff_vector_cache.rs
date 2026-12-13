@@ -2,7 +2,9 @@
 //! wasm one) across whole sequences of instructions, which the one-instruction tables cannot
 //! see: random runs of lane-engine and floating-point forms mixed with the moves, shifts,
 //! shuffles and scalar forms that write a lane with general registers or zero upper lanes
-//! (movd, movq, the partial moves, pinsrw, cvtsi2sd, vzeroupper, VEX scalar forms), loads and
+//! (movd, movq, the partial moves, pinsrw, cvtsi2sd, vzeroupper, VEX scalar forms), the forms
+//! with classifiers of their own (movmskps, pinsr/pextr, pmovzx/sx, variable shifts,
+//! vpternlog, compares into an opmask, broadcasts), loads and
 //! stores of the vector registers through memory, general-register instructions, interpreted
 //! ones whose call clobbers the cache, and operands that send some instructions to the
 //! interpreter mid-block (a slow path, which must reload the cache). Every sequence must leave
@@ -60,6 +62,90 @@ fn vex(pp: u8, long: bool, opcode: u8, reg: u8, vvvv: u8, rm: u8) -> Vec<u8> {
     ]
 }
 
+/// The parts of an EVEX instruction `evex` encodes: registers 0-15 only, so EVEX.R', X and V'
+/// stay clear (their inverted bits set).
+#[derive(Clone, Copy)]
+struct Evex {
+    /// 1, 2, 3: the 0F, 0F38 and 0F3A maps.
+    map: u8,
+    /// 0 none, 1 66, 2 F3, 3 F2.
+    pp: u8,
+    wide: bool,
+    /// 0, 1, 2: 128, 256 or 512 bits.
+    length: u8,
+    opcode: u8,
+    reg: u8,
+    vvvv: u8,
+    /// A memory operand's disp8 is the compressed one, scaled by the instruction's N.
+    rm: Rm,
+    mask: u8,
+    zeroing: bool,
+    broadcast: bool,
+    imm: Option<u8>,
+}
+
+fn evex(e: Evex) -> Vec<u8> {
+    const EVEX: u8 = 0x62;
+    const INVERTED_X: u8 = 1 << 6;
+    const INVERTED_R_PRIME: u8 = 1 << 4;
+    const PAYLOAD_1_FIXED: u8 = 1 << 2;
+    const INVERTED_V_PRIME: u8 = 1 << 3;
+    let rm_number = match e.rm {
+        Rm::Register(number) => number,
+        Rm::Memory(_) => 0,
+    };
+    let payload_0 = u8::from(e.reg < 8) << 7
+        | INVERTED_X
+        | u8::from(rm_number < 8) << 5
+        | INVERTED_R_PRIME
+        | e.map;
+    let payload_1 = u8::from(e.wide) << 7 | (!e.vvvv & 0xf) << 3 | PAYLOAD_1_FIXED | e.pp;
+    let payload_2 = u8::from(e.zeroing) << 7
+        | e.length << 5
+        | u8::from(e.broadcast) << 4
+        | INVERTED_V_PRIME
+        | e.mask;
+    let mut bytes = vec![EVEX, payload_0, payload_1, payload_2, e.opcode];
+    match e.rm {
+        Rm::Register(number) => bytes.push(MODRM_REGISTER | (e.reg & 7) << 3 | number & 7),
+        Rm::Memory(displacement) => {
+            bytes.push(MODRM_RBX_DISP8 | (e.reg & 7) << 3);
+            bytes.push(displacement);
+        }
+    }
+    bytes.extend(e.imm);
+    bytes
+}
+
+/// A random EVEX instruction's operands: registers below 16, a write mask (with zeroing now
+/// and then) or none, and a register or a memory operand whose compressed disp8 stays inside
+/// the operand memory for an N of up to 64.
+fn evex_operands(rng: &mut Rng, map: u8, wide: bool, length: u8, opcode: u8) -> Evex {
+    let mask = if rng.below(2) == 0 {
+        0
+    } else {
+        1 + rng.below(7) as u8
+    };
+    Evex {
+        map,
+        pp: 1,
+        wide,
+        length,
+        opcode,
+        reg: rng.below(16) as u8,
+        vvvv: rng.below(16) as u8,
+        rm: if rng.below(3) == 0 {
+            Rm::Memory(rng.below(5) as u8)
+        } else {
+            Rm::Register(rng.below(16) as u8)
+        },
+        mask,
+        zeroing: mask != 0 && rng.below(2) == 0,
+        broadcast: false,
+        imm: None,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Rm {
     Register(u8),
@@ -74,7 +160,7 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
     // 16-byte aligned operands inside the memory `fill` writes.
     let memory = Rm::Memory(16 * rng.below(15) as u8);
     let either = if rng.below(4) == 0 { memory } else { register };
-    match rng.below(56) {
+    match rng.below(70) {
         // the lane engine
         0 => legacy(Some(0x66), &[0xfe], reg, either, None), // paddd
         1 => legacy(Some(0x66), &[0xef], reg, either, None), // pxor
@@ -176,6 +262,75 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
         52 => vex(2, false, 0x5a, low, rng.below(16) as u8, rng.below(8) as u8), // vcvtss2sd
         54 => legacy(Some(0xf3), &[0x11], reg, register, None), // movss xmm, xmm (store form)
         53 => legacy(None, &[0x2f], reg, register, None),     // comiss
+        // forms with classifiers of their own (`vector::float_move_mask_form` and the rest)
+        56 => legacy(None, &[0x50], low, Rm::Register(reg), None), // movmskps r32, xmm
+        57 => {
+            let target = if rng.below(2) == 0 {
+                Rm::Register(low)
+            } else {
+                memory
+            };
+            legacy(
+                Some(0x66),
+                &[0x3a, 0x16],
+                reg,
+                target,
+                Some(rng.below(8) as u8),
+            )
+        } // pextrd r/m32, xmm
+        58 => legacy(
+            Some(0x66),
+            &[0x3a, 0x20],
+            reg,
+            if rng.below(2) == 0 {
+                Rm::Register(low)
+            } else {
+                memory
+            },
+            Some(rng.below(32) as u8),
+        ), // pinsrb xmm, r32/m8
+        59 => legacy(Some(0x66), &[0xc5], low, register, Some(rng.below(8) as u8)), // pextrw
+        60 => legacy(Some(0x66), &[0x38, 0x30], reg, either, None), // pmovzxbw
+        61 => legacy(Some(0x66), &[0x38, 0x23], reg, either, None), // pmovsxwd
+        62 => evex(evex_operands(rng, 2, false, 2, 0x47)),         // vpsllvd zmm
+        63 => evex(evex_operands(rng, 2, true, 1, 0x46)),          // vpsravq ymm
+        64 => {
+            let length = rng.below(3) as u8;
+            let wide = rng.below(2) == 0;
+            evex(Evex {
+                imm: Some(rng.next() as u8),
+                ..evex_operands(rng, 3, wide, length, 0x25)
+            })
+        } // vpternlogd/q
+        65 => evex(Evex {
+            reg: low,
+            zeroing: false,
+            imm: Some(rng.below(8) as u8),
+            ..evex_operands(rng, 3, false, 2, 0x1e)
+        }), // vpcmpud k, zmm, zmm/m512
+        66 => evex(Evex {
+            pp: 0,
+            reg: low,
+            zeroing: false,
+            imm: Some(rng.below(32) as u8),
+            ..evex_operands(rng, 1, false, 2, 0xc2)
+        }), // vcmpps k, zmm, zmm/m512
+        67 => evex(Evex {
+            rm: Rm::Memory(rng.below(64) as u8),
+            broadcast: true,
+            ..evex_operands(rng, 1, false, 2, 0xfe)
+        }), // vpaddd zmm, zmm, m32bcst
+        68 => evex(Evex {
+            vvvv: 0,
+            ..evex_operands(rng, 2, false, 2, 0x21)
+        }), // vpmovsxbd zmm, xmm/m128
+        69 => legacy(
+            Some(0x66),
+            &[0x3a, 0x14],
+            reg,
+            memory,
+            Some(rng.below(16) as u8),
+        ), // pextrb m8
         // general-register instructions the interpreter runs, whose call clobbers the cache
         29 if rng.below(2) == 0 => vec![0x0f, 0xa2], // cpuid
         29 => vec![0xd9, 0xe8],                      // fld1

@@ -33,6 +33,8 @@ const ROTATE_RIGHT: u8 = 0;
 const ROTATE_LEFT: u8 = 1;
 
 type Binary = fn(u64, u64) -> u64;
+/// The narrowest element with an EVEX broadcast form (m32bcst).
+const DWORD_BYTES: usize = 4;
 
 /// The element-wise integer operations: (element bytes, unary, function). `a` is the vvvv
 /// element, `b` the r/m element (the only one for unary operations).
@@ -140,6 +142,9 @@ impl Cpu {
         if let Some((element, unary, f)) = elementwise(map, opcode, prefix, wide) {
             let mut shape = OpShape::elementwise(element);
             shape.unary = unary;
+            // Only the dword and qword forms have an m32bcst/m64bcst operand; the word and byte
+            // ones (vpsllvw, vpsrlvw, vpsravw, vpopcntb/w) are E4.nb: #UD with EVEX.b.
+            shape.broadcast = element >= DWORD_BYTES;
             self.exec_vector_op(i, next, shape, |_, _, a, b, bytes| {
                 Ok(build(bytes, element, |k| {
                     f(super::element(a, element, k), super::element(b, element, k))
@@ -164,6 +169,10 @@ impl Cpu {
             (OPCODE_MAP_0F, 0x74..=0x76 | 0x64..=0x66, P66) => {
                 // b, w, d in opcode order; 74-76 compare for equality, 64-66 for signed greater
                 let element = 1 << (opcode & 3);
+                // vpcmpeqd and vpcmpgtd are EVEX.W0 (the byte and word forms are WIG)
+                if element == DWORD_BYTES && wide {
+                    return Err(Exception::invalid_opcode());
+                }
                 let equal = opcode >= 0x74;
                 self.compare_to_mask(i, next, element, move |a, b| {
                     if equal {
