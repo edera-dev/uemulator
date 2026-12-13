@@ -33,7 +33,7 @@ use core::fmt;
 
 pub use info::{
     ALPHA_REFERENCE_UNIFORM, Attribute, AttributeKind, FLIP_Y_UNIFORM, FRAMEBUFFER_HEIGHT_UNIFORM,
-    Sampler, ShaderInfo, UniformBlock,
+    POINT_SIZE_UNIFORM, Sampler, ShaderInfo, UniformBlock,
 };
 pub use key::{
     CompareFunction, MAX_COLOR_BUFFERS, MAX_SAMPLER_VIEWS, SamplerSwizzle, ShaderKey,

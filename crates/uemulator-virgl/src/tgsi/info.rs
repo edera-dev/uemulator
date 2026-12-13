@@ -19,6 +19,10 @@ pub const FLIP_Y_UNIFORM: &str = "virgl_flip_y";
 pub const FRAMEBUFFER_HEIGHT_UNIFORM: &str = "virgl_framebuffer_height";
 /// The alpha test's reference value, `float` (`ShaderKey::alpha_test`).
 pub const ALPHA_REFERENCE_UNIFORM: &str = "virgl_alpha_reference";
+/// The rasterizer's point size, `float`, for a vertex shader that writes none
+/// (`ShaderKey::fixed_point_size`): GLES has no `glPointSize`, so points without a
+/// `gl_PointSize` write are of undefined size.
+pub const POINT_SIZE_UNIFORM: &str = "virgl_point_size";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderInfo {
@@ -49,6 +53,8 @@ pub struct ShaderInfo {
     pub uses_framebuffer_height: bool,
     /// `ALPHA_REFERENCE_UNIFORM` is declared.
     pub uses_alpha_reference: bool,
+    /// `POINT_SIZE_UNIFORM` is declared.
+    pub uses_point_size: bool,
     pub reads_frag_coord: bool,
     pub reads_front_facing: bool,
     pub reads_point_coord: bool,

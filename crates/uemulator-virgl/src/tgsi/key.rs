@@ -37,6 +37,9 @@ pub struct ShaderKey {
     /// varying to agree between the stages, and the fragment shader decides them; without this
     /// every output is smooth, and colours flat when `flatshade` is set.
     pub fragment_inputs: Option<Vec<Varying>>,
+    /// Points are drawn with the rasterizer's size, not one the shader writes: a vertex shader
+    /// without a `PSIZE` output writes `POINT_SIZE_UNIFORM` to `gl_PointSize`.
+    pub fixed_point_size: bool,
 
     // Fragment shaders.
     /// The varyings the linked vertex shader writes, as its `Shader::varyings` gives them. An
