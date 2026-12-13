@@ -755,12 +755,16 @@ fn memory_read_modify_writes_match_the_interpreter() {
     run_cases(&memory_rmw_cases(), false);
 }
 
-/// The same with threads' ordering (`ordered_memory`), where the locked forms are exclusive
-/// load/store loops on aarch64.
+/// The same with threads' ordering (`ordered_memory`), where the locked forms are single LSE
+/// atomics on aarch64 where the host has them, and exclusive load/store loops otherwise; both
+/// lowerings run (`Jit::set_exclusive_loops`).
 #[test]
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn memory_read_modify_writes_match_the_interpreter_with_ordered_memory() {
-    for (name, code) in memory_rmw_cases() {
+    for ((name, code), exclusive_loops) in memory_rmw_cases()
+        .into_iter()
+        .flat_map(|case| [(case.clone(), false), (case, true)])
+    {
         let code = warmed(&[&code[..], &[0xf4]].concat());
         let mut interpreter = Harness::new(&code);
         setup(&mut interpreter, 1);
@@ -772,7 +776,9 @@ fn memory_read_modify_writes_match_the_interpreter_with_ordered_memory() {
         }
         setup(&mut jitted, 1);
         jitted.cpu.ordered_memory = true;
-        jitted.cpu.jit.as_mut().unwrap().set_ordered_memory(true);
+        let jit = jitted.cpu.jit.as_mut().unwrap();
+        jit.set_exclusive_loops(exclusive_loops);
+        jit.set_ordered_memory(true);
         jitted.cpu.helper_histogram = Some(Default::default());
         assert_eq!(jitted.run(1000), Stop::Halted, "{name}");
         assert_eq!(jitted.snapshot(), interpreter.snapshot(), "{name}");
@@ -1104,7 +1110,11 @@ fn cmpxchg16b_matches_the_interpreter() {
 #[test]
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn cmpxchg16b_matches_the_interpreter_with_ordered_memory() {
-    for (name, code) in cmpxchg16b_cases() {
+    // `caspal` on an LSE host, and the exclusive pair loop (`Jit::set_exclusive_loops`).
+    for ((name, code), exclusive_loops) in cmpxchg16b_cases()
+        .into_iter()
+        .flat_map(|case| [(case.clone(), false), (case, true)])
+    {
         let code = warmed(&[&code[..], &[0xf4]].concat());
         let mut interpreter = Harness::new(&code);
         setup(&mut interpreter, 1);
@@ -1116,7 +1126,9 @@ fn cmpxchg16b_matches_the_interpreter_with_ordered_memory() {
         }
         setup(&mut jitted, 1);
         jitted.cpu.ordered_memory = true;
-        jitted.cpu.jit.as_mut().unwrap().set_ordered_memory(true);
+        let jit = jitted.cpu.jit.as_mut().unwrap();
+        jit.set_exclusive_loops(exclusive_loops);
+        jit.set_ordered_memory(true);
         assert_eq!(jitted.run(1000), stop, "{name}");
         assert_eq!(jitted.snapshot(), interpreter.snapshot(), "{name}");
         assert_eq!(

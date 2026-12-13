@@ -9,8 +9,8 @@ use super::a64::{self, Asm, NOP_WORD};
 use super::blocks::JUMP_CACHE_BITS;
 use super::emit::{
     CALL_TARGET, CPU, Gen, PAGE_BASE, PINNED_GUEST_COUNT, PINNED_HOST_FIRST, SAVED_ADDRESS,
-    SAVED_INFO, SAVED_LR, SAVED_NZCV, SAVED_OPERAND, SAVED_RESULT, TLB_BASE, VALUE, host_has_lse2,
-    host_has_rcpc,
+    SAVED_INFO, SAVED_LR, SAVED_NZCV, SAVED_OPERAND, SAVED_RESULT, TLB_BASE, VALUE, host_has_lse,
+    host_has_lse2, host_has_rcpc,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -478,7 +478,10 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
 }
 
 /// Compiles one block to machine code meant to run at `addr` (the encoder bakes in pc-relative
-/// branches to the exit stubs).
+/// branches to the exit stubs). `exclusive_loops` keeps locked read-modify-writes as exclusive
+/// load/store loops on a host with LSE atomics: a test knob, so both lowerings run against the
+/// interpreter on such a host.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_block(
     addr: u64,
     addrs: &Addrs,
@@ -486,12 +489,14 @@ pub(crate) fn compile_block(
     rips: &[u64],
     end_rip: u64,
     ordered: bool,
+    exclusive_loops: bool,
     resolve: ResolveTarget,
 ) -> CompiledBlock {
     let mut generator = Gen::new(addr, addrs, insns);
     generator.ordered_memory = ordered;
     generator.rcpc = ordered && host_has_rcpc();
     generator.lse2 = ordered && host_has_lse2();
+    generator.lse = ordered && host_has_lse() && !exclusive_loops;
     generator.resolve = resolve;
     generator.compile(rips, end_rip);
     CompiledBlock {
