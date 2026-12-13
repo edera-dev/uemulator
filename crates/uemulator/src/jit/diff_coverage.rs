@@ -1218,6 +1218,46 @@ fn cmpxchg16b_matches_the_interpreter_with_ordered_memory() {
     }
 }
 
+/// `rep movs` and `rep stos` within a page (`rep_movs_and_stos_match_over_sizes_counts_and_placements`
+/// in `diff_flow.rs` has the differential cases): only the first, TLB-cold, run of each goes to
+/// the interpreter.
+#[test]
+#[cfg(feature = "jit")]
+fn rep_movs_and_stos_within_a_page_run_inline() {
+    const RUNS: usize = 3;
+    for form in [
+        &[0xf3, 0xa4][..],
+        &[0x66, 0xf3, 0xa5],
+        &[0xf3, 0x48, 0xa5],
+        &[0xf3, 0xaa],
+        &[0xf3, 0xab],
+        &[0xf3, 0x48, 0xab],
+    ] {
+        // lea rdi, [rbx + 0x1000]; lea rsi, [rbx + 0x2000]; mov ecx, 16
+        let setup: &[u8] = &[
+            0x48, 0x8d, 0xbb, 0x00, 0x10, 0x00, 0x00, 0x48, 0x8d, 0xb3, 0x00, 0x20, 0x00, 0x00,
+            0xb9, 0x10, 0x00, 0x00, 0x00,
+        ];
+        let code = [[setup, form].concat().repeat(RUNS), vec![0xf4]].concat();
+        let mut harness = Harness::new(&code);
+        if !harness.enable_jit() {
+            return;
+        }
+        seed_registers_and_memory(&mut harness);
+        harness.cpu.helper_histogram = Some(Default::default());
+        assert_eq!(harness.run(1000), Stop::Halted, "{form:x?}");
+        let key = crate::cpu::decode::decode(form).unwrap().histogram_key();
+        let interpreted = harness
+            .cpu
+            .helper_histogram
+            .as_ref()
+            .unwrap()
+            .get(&key)
+            .copied();
+        assert_eq!(interpreted, Some(1), "{form:x?}");
+    }
+}
+
 /// crc32 (`crc32_forms_match_over_values` in `diff_alu.rs` has the differential cases): the
 /// host's CRC-32C instruction on the native backends, a byte table on WebAssembly.
 #[test]

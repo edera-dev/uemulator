@@ -71,6 +71,10 @@ const GPR_SIZE: u32 = size_of::<u64>() as u32;
 const RIP: u32 = offset_of!(Cpu, rip) as u32;
 const ICOUNT: u32 = offset_of!(Cpu, icount) as u32;
 const PREPAID_ICOUNT: u32 = offset_of!(Cpu, prepaid_icount) as u32;
+/// `Cpu::pmu.unretired`: the iterations of a repeated string instruction count in `icount`
+/// without retiring an instruction each.
+const PMU_UNRETIRED: u32 =
+    (offset_of!(Cpu, pmu) + offset_of!(crate::cpu::pmu::Pmu, unretired)) as u32;
 const NEXT_EVENT: u32 = offset_of!(Cpu, next_event) as u32;
 const RAM_BASE: u32 = offset_of!(Cpu, ram_base) as u32;
 const BLOCK_EXIT_REQUESTED: u32 = offset_of!(Cpu, block_exit_requested) as u32;
@@ -236,6 +240,8 @@ const GUEST_RAX: u8 = 0;
 const GUEST_RCX: u8 = 1;
 const GUEST_RDX: u8 = 2;
 const GUEST_RSP: u8 = 4;
+const GUEST_RSI: u8 = 6;
+const GUEST_RDI: u8 = 7;
 const GUEST_REX_B: u8 = 1;
 const REX_B_REG_SHIFT: u8 = 3;
 const OPCODE_REG_MASK: u8 = 7;
@@ -4662,6 +4668,212 @@ impl<'a> Gen<'a> {
             .mem(memory_store_opcode(size), 0);
     }
 
+    /// `rep movs` and `rep stos` (`helpers::inline_rep_string`) whose rcx elements all lie in
+    /// the current destination page (and source page): through TLB hits, element by element so
+    /// that an overlapping copy repeats what it just wrote, as x86's does (`memory.copy` is a
+    /// memmove). A write-tag hit means a RAM page with no translated code that the dirty log has
+    /// seen (`Cpu::translate`). DF set, a TLB miss, or more elements than the page holds go whole
+    /// to `helper_exec`, so the interpreter's slices stay where they would be (the aarch64
+    /// `Gen::rep_string` says why). Each element is one iteration in `icount` and `pmu.unretired`,
+    /// as `Cpu::string_op` counts them. Uses the fused-flag locals, so the flags are flushed.
+    fn rep_string(&mut self, insn: &Insn, index: u32, rip: u64) {
+        let size = string_element_size(insn);
+        let shift = size.trailing_zeros() as i64;
+        let copies = matches!(insn.op, 0xa4 | 0xa5);
+        const WIDE_STEP: i64 = 8;
+        let (destination, source, bytes, elements, offset, element) =
+            (VALUE, LHS, RHS, RES, SCRATCH, SCRATCH_B);
+        self.flush_flags();
+        self.flags = None;
+        let room = |generator: &mut Self, dst: u32| {
+            generator
+                .c
+                .i64_const(1 << PAGE_SHIFT)
+                .local_get(ADDR)
+                .i64_const(!PAGE_MASK_NEG)
+                .op(op::I64_AND)
+                .op(op::I64_SUB)
+                .local_set(dst);
+        };
+        // min(a, b) into `a`
+        let minimum = |generator: &mut Self, a: u32, b: u32| {
+            generator
+                .c
+                .local_get(a)
+                .local_get(b)
+                .local_get(a)
+                .local_get(b)
+                .op(op::I64_LT_U)
+                .op(op::SELECT)
+                .local_set(a);
+        };
+        self.read_reg(GUEST_RCX, false, 8);
+        self.c.op(op::I64_EQZ).op(op::I32_EQZ).begin_if(BLOCK_VOID);
+        self.c
+            .local_get(CPU)
+            .mem(op::I64_LOAD, EFLAGS)
+            .i64_const(DF as i64)
+            .op(op::I64_AND)
+            .op(op::I64_EQZ)
+            .begin_if(BLOCK_VOID);
+        self.read_reg(GUEST_RDI, false, 8);
+        self.c.local_set(ADDR);
+        self.tlb_probe(1, TLB_TAG_WRITE);
+        self.c.begin_if(BLOCK_VOID);
+        self.host_address();
+        self.c.op(op::I64_EXTEND_I32_U).local_set(destination);
+        room(self, bytes);
+        if copies {
+            self.read_reg(GUEST_RSI, false, 8);
+            self.c.local_set(ADDR);
+            self.tlb_probe(1, TLB_TAG_READ);
+            self.c.begin_if(BLOCK_VOID);
+            self.host_address();
+            self.c.op(op::I64_EXTEND_I32_U).local_set(source);
+            room(self, elements);
+            minimum(self, bytes, elements);
+        }
+        self.c
+            .i64_const(INLINE_REP_MAX_BYTES as i64)
+            .local_set(elements);
+        minimum(self, bytes, elements);
+        // Whole elements: rcx must fit.
+        self.read_reg(GUEST_RCX, false, 8);
+        self.c.local_set(elements);
+        self.c
+            .local_get(elements)
+            .local_get(bytes)
+            .i64_const(shift)
+            .op(op::I64_SHR_U)
+            .op(op::I64_LE_U)
+            .begin_if(BLOCK_VOID);
+        self.c.i64_const(0).local_set(offset);
+        self.write_reg(GUEST_RCX, false, 8, offset);
+        for counter in [ICOUNT, PMU_UNRETIRED] {
+            self.c
+                .local_get(CPU)
+                .local_get(CPU)
+                .mem(op::I64_LOAD, counter)
+                .local_get(elements)
+                .op(op::I64_ADD)
+                .mem(op::I64_STORE, counter);
+        }
+        self.c
+            .local_get(elements)
+            .i64_const(shift)
+            .op(op::I64_SHL)
+            .local_set(bytes);
+        if !copies {
+            self.read_reg(GUEST_RAX, false, 8);
+            if size < 8 {
+                self.c
+                    .i64_const(((1u128 << (size as u32 * 8)) - 1) as i64)
+                    .op(op::I64_AND)
+                    .i64_const(replicate_multiplier(size) as i64)
+                    .op(op::I64_MUL);
+            }
+            self.c.local_set(element);
+        }
+        self.c.i64_const(0).local_set(offset);
+        // 8 bytes a step while 8 are left, then an element a step. A copy whose destination
+        // starts less than 8 bytes above its source would read bytes the same step writes, so it
+        // goes an element at a time; one below its source, or 8 or more above, cannot.
+        if copies {
+            self.c
+                .local_get(destination)
+                .local_get(source)
+                .op(op::I64_SUB)
+                .i64_const(WIDE_STEP)
+                .op(op::I64_GE_U)
+                .begin_if(BLOCK_VOID);
+        }
+        self.c.begin_block().begin_loop(BLOCK_VOID);
+        self.c
+            .local_get(offset)
+            .i64_const(WIDE_STEP)
+            .op(op::I64_ADD)
+            .local_get(bytes)
+            .op(op::I64_GT_U)
+            .br_if(1);
+        self.step(destination, copies.then_some(source), offset, element, 8);
+        self.c
+            .local_get(offset)
+            .i64_const(WIDE_STEP)
+            .op(op::I64_ADD)
+            .local_set(offset)
+            .br(0);
+        self.end();
+        self.end();
+        if copies {
+            self.end();
+        }
+        self.c.begin_block().begin_loop(BLOCK_VOID);
+        self.c
+            .local_get(offset)
+            .local_get(bytes)
+            .op(op::I64_GE_U)
+            .br_if(1);
+        self.step(destination, copies.then_some(source), offset, element, size);
+        self.c
+            .local_get(offset)
+            .i64_const(size as i64)
+            .op(op::I64_ADD)
+            .local_set(offset)
+            .br(0);
+        self.end();
+        self.end();
+        let advance = |generator: &mut Self, reg: u8| {
+            generator.read_reg(reg, false, 8);
+            generator
+                .c
+                .local_get(bytes)
+                .op(op::I64_ADD)
+                .local_set(offset);
+            generator.write_reg(reg, false, 8, offset);
+        };
+        advance(self, GUEST_RDI);
+        if copies {
+            advance(self, GUEST_RSI);
+        }
+        self.end();
+        if copies {
+            self.end();
+        }
+        self.end();
+        self.end();
+        // Not run inline: the interpreter does all of it.
+        self.read_reg(GUEST_RCX, false, 8);
+        self.c.op(op::I64_EQZ).op(op::I32_EQZ).begin_if(BLOCK_VOID);
+        self.helper_in_branch(index as usize, rip);
+        self.end();
+        self.end();
+        self.flags = None;
+    }
+
+    /// One step of `rep_string`'s loops: `size` bytes from `source + offset` (or of `value`) to
+    /// `destination + offset`, host addresses in i64 locals.
+    fn step(&mut self, destination: u32, source: Option<u32>, offset: u32, value: u32, size: u8) {
+        self.c
+            .local_get(destination)
+            .local_get(offset)
+            .op(op::I64_ADD)
+            .op(op::I32_WRAP_I64);
+        match source {
+            Some(source) => {
+                self.c
+                    .local_get(source)
+                    .local_get(offset)
+                    .op(op::I64_ADD)
+                    .op(op::I32_WRAP_I64)
+                    .mem(load_opcode(size, false), 0);
+            }
+            None => {
+                self.c.local_get(value);
+            }
+        }
+        self.c.mem(memory_store_opcode(size), 0);
+    }
+
     /// What `memory_rmw` does for `insn`, if it is one of the read-modify-writes it handles (at
     /// any prefix: the caller checks LOCK, the operand size and that the operand is memory).
     fn memory_rmw_op(insn: &Insn) -> Option<RmwOp> {
@@ -6365,6 +6577,11 @@ impl<'a> Gen<'a> {
         let word = plain && insn.p66 && osz == 2;
         let mut store = false;
         match insn.op {
+            // rep movs and rep stos, forward and within a page
+            0xa4 | 0xa5 | 0xaa | 0xab if inline_rep_string(&insn) => {
+                self.rep_string(&insn, k, rip);
+                store = true;
+            }
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg,
             // bts/btr/btc with an immediate), xchg with memory (always locked), and cmpxchg/xadd
             // with memory without one, at every operand size

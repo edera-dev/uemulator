@@ -1296,6 +1296,19 @@ impl Asm {
     }
 
     /// `if cc { d = s }`. With a 32-bit operand `d` is zero-extended whether or not it moved.
+    /// `rep movs` or `rep stos` (`opcode` 0xa4 or 0xaa) on `size`-byte elements: rcx elements
+    /// from [rsi] to [rdi], or of rax to [rdi], in the direction of DF (clear in generated code).
+    pub fn rep_string(&mut self, opcode: u8, size: u8) {
+        if size == 2 {
+            self.code.push(OPERAND_SIZE_PREFIX);
+        }
+        self.code.push(MANDATORY_PREFIX_F3);
+        if size == 8 {
+            self.code.push(REX_BASE | REX_W);
+        }
+        self.code.push(if size == 1 { opcode } else { opcode + 1 });
+    }
+
     pub fn cmov_rr(&mut self, cc: u8, d: u8, s: u8, w: bool) {
         self.op_rr(false, w, false, &[0x0f, 0x40 | cc], d, s);
     }
@@ -7348,6 +7361,10 @@ fn sized_unary_and_conditional_forms_match_the_assembler() {
         ("lock xadd [rdi], rcx", |a| a.lock_xadd_mr(mem(RDI, 0), RCX, 8), &[0xf0, 0x48, 0x0f, 0xc1, 0x0f]),
         ("lock xadd byte ptr [rdi], sil", |a| a.lock_xadd_mr(mem(RDI, 0), RSI, 1), &[0xf0, 0x40, 0x0f, 0xc0, 0x37]),
         ("xchg [rdi], ecx", |a| a.xchg_mr(mem(RDI, 0), RCX, 4), &[0x87, 0x0f]),
+        ("rep movsb", |a| a.rep_string(0xa4, 1), &[0xf3, 0xa4]),
+        ("rep movsw", |a| a.rep_string(0xa4, 2), &[0x66, 0xf3, 0xa5]),
+        ("rep stosd", |a| a.rep_string(0xaa, 4), &[0xf3, 0xab]),
+        ("rep stosq", |a| a.rep_string(0xaa, 8), &[0xf3, 0x48, 0xab]),
         ("xchg byte ptr [rdi], cl", |a| a.xchg_mr(mem(RDI, 0), RCX, 1), &[0x40, 0x86, 0x0f]),
         ("xchg word ptr [rdi], r9w", |a| a.xchg_mr(mem(RDI, 0), R9, 2), &[0x66, 0x44, 0x87, 0x0f]),
         ("lock cmpxchg16b [rdi]", |a| a.lock_cmpxchg16b(mem(RDI, 0)), &[0xf0, 0x48, 0x0f, 0xc7, 0x0f]),
