@@ -9,7 +9,7 @@ use super::a64::{self, Asm, NOP_WORD};
 use super::blocks::JUMP_CACHE_BITS;
 use super::emit::{
     CALL_TARGET, CPU, Gen, PAGE_BASE, PINNED_GUEST_COUNT, PINNED_HOST_FIRST, SAVED_ADDRESS,
-    SAVED_INFO, SAVED_LR, SAVED_NZCV, SAVED_OPERAND, SAVED_RESULT, TLB_BASE, VALUE,
+    SAVED_INFO, SAVED_LR, SAVED_NZCV, SAVED_OPERAND, SAVED_RESULT, TLB_BASE, VALUE, host_has_rcpc,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -475,6 +475,7 @@ pub(crate) fn compile_block(
 ) -> CompiledBlock {
     let mut generator = Gen::new(addr, addrs, insns);
     generator.ordered_memory = ordered;
+    generator.rcpc = ordered && host_has_rcpc();
     generator.resolve = resolve;
     generator.compile(rips, end_rip);
     CompiledBlock {

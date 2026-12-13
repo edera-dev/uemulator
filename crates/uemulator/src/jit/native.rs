@@ -1508,6 +1508,50 @@ mod tests {
         );
     }
 
+    /// With threads a guest load is an RCpc `ldapr` where the host has one: `ldar` would also
+    /// order it after earlier `stlr` stores, which x86 does not ask for (`Gen::load_acquire`).
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn ordered_guest_loads_are_rcpc_acquires_where_the_host_has_them() {
+        const MOV_RAX_FROM_RBX_THEN_HLT: [u8; 4] = [0x48, 0x8b, 0x03, 0xf4];
+        // ldaprb/h/w/x and ldarb/h/w/x with any registers: size in bits 30..31, the rest fixed.
+        const SIZE_AND_REGISTERS: u32 = 0xc000_03ff;
+        const LDAPR: u32 = 0x38bf_c000;
+        const LDAR: u32 = 0x08df_fc00;
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&MOV_RAX_FROM_RBX_THEN_HLT);
+        let mut jit = new_jit();
+        translate_at_code_base(&mut jit, &mut cpu);
+        let block = &jit.state().blocks[0];
+        let start = CODE_BASE & PAGE_MASK;
+        let words = |ordered| {
+            let compiled = arch::compile_block(
+                block.link_addr,
+                &jit.shared.segment_addrs[0],
+                &block._insns,
+                &[start, start + 3],
+                start + 4,
+                ordered,
+                &|_| None,
+            );
+            let (words, _) = compiled.code.as_chunks::<4>();
+            words
+                .iter()
+                .map(|word| u32::from_le_bytes(*word) & !SIZE_AND_REGISTERS)
+                .collect::<Vec<_>>()
+        };
+        let plain = words(false);
+        assert!(!plain.contains(&LDAPR) && !plain.contains(&LDAR));
+        let ordered = words(true);
+        let expected = if crate::jit::emit::host_has_rcpc() {
+            LDAPR
+        } else {
+            LDAR
+        };
+        assert!(ordered.contains(&expected));
+        assert!(!ordered.contains(&(LDAPR ^ LDAR ^ expected)));
+    }
+
     #[test]
     fn the_exec_memory_write_path_leaves_the_prologue_untouched_by_blocks() {
         let _guard = serialize_jit_tests();
