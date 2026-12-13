@@ -1,12 +1,12 @@
-//! The aarch64 backend's vector register cache (`emit::VectorCache`) across whole sequences of
-//! instructions, which the one-instruction tables cannot see: random runs of lane-engine and
-//! floating-point forms (which use the cache) mixed with vector forms that do not (movd,
-//! pinsrw, cvtsi2sd, vzeroupper), loads and stores of the vector registers through memory,
-//! general-register instructions, and operands that send some instructions to the interpreter
-//! mid-block (a slow path, which must reload the cache). Every sequence must leave the JIT's
-//! state equal to the interpreter's. On the other backends, which have no cache, it is one
-//! more differential test of multi-instruction blocks.
-
+//! The backends' vector register caches (`VectorCache` in `emit.rs` and `emit_x64.rs`, and the
+//! wasm one) across whole sequences of instructions, which the one-instruction tables cannot
+//! see: random runs of lane-engine and floating-point forms mixed with the moves, shifts,
+//! shuffles and scalar forms that write a lane with general registers or zero upper lanes
+//! (movd, movq, the partial moves, pinsrw, cvtsi2sd, vzeroupper, VEX scalar forms), loads and
+//! stores of the vector registers through memory, general-register instructions, interpreted
+//! ones whose call clobbers the cache, and operands that send some instructions to the
+//! interpreter mid-block (a slow path, which must reload the cache). Every sequence must leave
+//! the JIT's state equal to the interpreter's.
 use super::diff_evex::warmed;
 use super::diff_float::{Operands, fill};
 use super::diff_tests::{HOT_RAM, Rng, difference_in, run_serialized};
@@ -74,7 +74,7 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
     // 16-byte aligned operands inside the memory `fill` writes.
     let memory = Rm::Memory(16 * rng.below(15) as u8);
     let either = if rng.below(4) == 0 { memory } else { register };
-    match rng.below(43) {
+    match rng.below(56) {
         // the lane engine
         0 => legacy(Some(0x66), &[0xfe], reg, either, None), // paddd
         1 => legacy(Some(0x66), &[0xef], reg, either, None), // pxor
@@ -157,6 +157,25 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
             None,
         ), // movhpd load
         41 => legacy(Some(0xf3), &[0x7e], reg, either, None), // movq xmm, xmm/m64
+        42 => vec![VEX_TWO_BYTE, 0xfc, 0x77],                 // vzeroall
+        43 => legacy(Some(0xf3), &[0x10], reg, register, None), // movss xmm, xmm
+        44 => legacy(Some(0xf2), &[0x10], reg, memory, None), // movsd xmm, m64
+        45 => legacy(Some(0x66), &[0xd6], reg, memory, None), // movq m64, xmm
+        46 => legacy(Some(0x66), &[0x7e], reg, memory, None), // movd m32, xmm
+        47 => legacy(Some(0x66), &[0x6e], reg, memory, None), // movd xmm, m32
+        48 => legacy(Some(0xf2), &[0x5a], reg, register, None), // cvtsd2ss
+        49 => legacy(Some(0xf3), &[0x2a], reg, Rm::Register(low), None), // cvtsi2ss xmm, r32
+        50 => legacy(Some(0x66), &[0x70], reg, memory, Some(rng.next() as u8)), // pshufd m128
+        51 => legacy(
+            Some(0x66),
+            &[0x71],
+            2,
+            Rm::Register(reg),
+            Some(rng.below(20) as u8),
+        ), // psrlw
+        52 => vex(2, false, 0x5a, low, rng.below(16) as u8, rng.below(8) as u8), // vcvtss2sd
+        54 => legacy(Some(0xf3), &[0x11], reg, register, None), // movss xmm, xmm (store form)
+        53 => legacy(None, &[0x2f], reg, register, None),     // comiss
         // general-register instructions the interpreter runs, whose call clobbers the cache
         29 if rng.below(2) == 0 => vec![0x0f, 0xa2], // cpuid
         29 => vec![0xd9, 0xe8],                      // fld1

@@ -918,6 +918,14 @@ impl<'a> Gen<'a> {
         self.vector_cache.forget(offset);
     }
 
+    /// For an instruction that writes the guest lane at `offset` in `Cpu` with general
+    /// registers: drops that lane's slot and keeps the rest of the cache, which an instruction
+    /// that does not say what it writes would empty (`after_instruction`).
+    fn lane_written_in_memory(&mut self, offset: i32) {
+        self.uses_vector_cache = true;
+        self.forget_lane(offset);
+    }
+
     /// Keeps the vector cache right after instruction `index`, whose code began when the block
     /// had made `calls_before` calls, and gives the slow paths it added the slots to reload.
     fn after_instruction(&mut self, index: usize, calls_before: u32) {
@@ -2725,6 +2733,7 @@ impl<'a> Gen<'a> {
             self.a.st(mem(CPU, xmm), VALUE, 8);
             self.a.mov_imm(VALUE, 0);
             self.a.st(mem(CPU, xmm + XMM_HALF), VALUE, 8);
+            self.lane_written_in_memory(xmm);
         } else {
             self.a.ld_ext(VALUE, mem(CPU, xmm), size, false);
             if memory {
@@ -2732,6 +2741,8 @@ impl<'a> Gen<'a> {
             } else {
                 self.write_reg(insn.rm, false, size, VALUE);
             }
+            // Reads the xmm register from memory, which the cache keeps current.
+            self.uses_vector_cache = true;
         }
         self.a.bind(resume);
         self.live = false;
@@ -3108,6 +3119,8 @@ impl<'a> Gen<'a> {
                 for register in 0..VZERO_REGISTERS {
                     self.zero_vector_lanes(register, from);
                 }
+                // `zero_vector_lanes` forgot every lane it zeroed; the rest stay.
+                self.uses_vector_cache = true;
                 self.a.bind(resume);
                 self.live = false;
             }
@@ -4346,6 +4359,9 @@ impl<'a> Gen<'a> {
         const SOURCE: u8 = HOST_XMM_SRC;
         const BELOW_OR_EQUAL: u8 = 6;
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
+        // Operands are read from `Cpu`, which the cache keeps current, and the one lane written
+        // goes through `store_lane` (the rest through `zero_vector_lanes`).
+        self.uses_vector_cache = true;
         let memory = insn.md != MODRM_MOD_REGISTER;
         let double = form.double;
         let wide = form.integer_bytes == 8;
@@ -4478,8 +4494,7 @@ impl<'a> Gen<'a> {
                             self.a.alu_rr(CMP, SCRATCH_A, SCRATCH_D, true);
                             self.a.jcc(CONDITION_ABOVE, slow);
                         }
-                        self.a
-                            .xmm_ld(RESULT, mem(CPU, vector_lane_offset(first, 0) as i32));
+                        self.load_lane(RESULT, vector_lane_offset(first, 0) as i32);
                         self.a.float_convert(
                             result_shape,
                             OPCODE_CONVERT_FROM_INTEGER,
@@ -4491,8 +4506,7 @@ impl<'a> Gen<'a> {
                     ScalarFloatOp::Widen => {
                         self.refuse_unless_ordinary(VALUE, false, true, slow);
                         self.a.movd_xmm_gpr(SOURCE, VALUE);
-                        self.a
-                            .xmm_ld(RESULT, mem(CPU, vector_lane_offset(first, 0) as i32));
+                        self.load_lane(RESULT, vector_lane_offset(first, 0) as i32);
                         self.a.float_op(
                             FloatShape::ScalarSingle,
                             OPCODE_FLOAT_CONVERT_PRECISION,
@@ -4503,8 +4517,7 @@ impl<'a> Gen<'a> {
                     _ => {
                         self.refuse_unless_ordinary(VALUE, true, false, slow);
                         self.a.movq_xmm_gpr(SOURCE, VALUE);
-                        self.a
-                            .xmm_ld(RESULT, mem(CPU, vector_lane_offset(first, 0) as i32));
+                        self.load_lane(RESULT, vector_lane_offset(first, 0) as i32);
                         self.a.float_op(
                             FloatShape::ScalarDouble,
                             OPCODE_FLOAT_CONVERT_PRECISION,
@@ -4524,8 +4537,7 @@ impl<'a> Gen<'a> {
                         self.a.jcc(AE, slow);
                     }
                 }
-                self.a
-                    .xmm_st(mem(CPU, vector_lane_offset(insn.reg, 0) as i32), RESULT);
+                self.store_lane(RESULT, vector_lane_offset(insn.reg, 0) as i32);
                 if !form.legacy() {
                     self.zero_vector_lanes(insn.reg, 1);
                 }
@@ -5335,10 +5347,10 @@ impl<'a> Gen<'a> {
     fn vector_shift(&mut self, insn: &Insn, count: u8, insn_index: u32, rip: u64) {
         let (_, resume) = self.sse_entry(insn_index, rip);
         let xmm = XMM + XMM_SIZE * insn.rm as i32;
-        self.a.xmm_ld(HOST_XMM_DST, mem(CPU, xmm));
+        self.load_lane(HOST_XMM_DST, xmm);
         self.a
             .xmm_shift_immediate(insn.reg & OPCODE_REG_MASK, HOST_XMM_DST, count);
-        self.a.xmm_st(mem(CPU, xmm), HOST_XMM_DST);
+        self.store_lane(HOST_XMM_DST, xmm);
         self.a.bind(resume);
         self.live = false;
     }
@@ -5364,7 +5376,10 @@ impl<'a> Gen<'a> {
             self.a.mov_imm(VALUE, 0);
             self.a
                 .st(mem(CPU, xmm(insn.rm) + XMM_HALF), VALUE, QUADWORD_BYTES);
+            self.lane_written_in_memory(xmm(insn.rm));
         }
+        // The memory form only reads xmm `reg`, from memory, which the cache keeps current.
+        self.uses_vector_cache = true;
         self.a.bind(resume);
         self.live = false;
         memory
@@ -5404,6 +5419,9 @@ impl<'a> Gen<'a> {
         if form.from_register {
             self.a.ld_ext(VALUE, part, bytes, false);
             self.a.st(other, VALUE, bytes);
+            if !memory {
+                self.lane_written_in_memory(xmm(insn.rm));
+            }
         } else {
             self.a.ld_ext(VALUE, other, bytes, false);
             if form.zero_rest {
@@ -5415,7 +5433,10 @@ impl<'a> Gen<'a> {
             } else {
                 self.a.st(part, VALUE, bytes);
             }
+            self.lane_written_in_memory(xmm(insn.reg));
         }
+        // Reads of xmm registers come from memory, which the cache keeps current.
+        self.uses_vector_cache = true;
         self.a.bind(resume);
         self.live = false;
         memory && form.from_register
@@ -5452,6 +5473,8 @@ impl<'a> Gen<'a> {
         };
         let source_high = source.plus(half);
         if form.op == WholeVectorOp::ShuffleDwords {
+            // Only hosts without SSSE3 get here (the lane engine takes pshufd otherwise), so it
+            // stays out of the vector cache, which this instruction then empties.
             self.a.xmm_ld(HOST_XMM_SRC, source);
             self.a.pshufd(HOST_XMM_DST, HOST_XMM_SRC, form.imm);
             self.a.xmm_st(mem(CPU, xmm(insn.reg)), HOST_XMM_DST);
