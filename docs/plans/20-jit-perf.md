@@ -439,9 +439,38 @@ Wall time (interleaved, medians): Debian installer to its first frame natively 4
 
 What is left, in order of size (the KDE boot after, natively):
 
-- rep stos/movs (17M): the interpreter does each one in bulk (`Cpu::rep_bulk`), so a helper call per instruction is cheap next to the copy; a lowering would duplicate the page-splitting rules.
+- rep stos/movs (17M): since round 10 inline up to 512 bytes within a page; longer ones stay in the interpreter's bulk path (`Cpu::rep_bulk`), which is faster for them.
 - EVEX vpcmpeqd and vptestmd into an opmask (12M): only the byte forms are inline; the dword ones need the element mask gathered per backend (`EvexKind` grows a variant every generator must handle). VEX vpcmpgtb (3M) needs a signed compare in `VectorOp`.
 - Scalar SSE floating point (cvtsi2sd, comisd, addsd/mulsd/subsd, andpd: about 15M): exact MXCSR flags and #XM delivery; `31-host-fpu.md` has the host-FPU plan.
 - syscall/sysret and iretq (about 5M): privilege and segment changes; they end blocks anyway.
-- LOCK on byte operands (lock or/xor byte, 1M with 4 vCPUs) and lock bt* with a register offset: rare, left to the interpreter.
-- jrcxz (0.4M), masked EVEX stores and broadcasts from memory, VEX/EVEX shifts by an immediate (vpsrld, under 1M each).
+- lock bt* with a register offset: rare, left to the interpreter (LOCK on byte and word operands is inline since round 10).
+- jrcxz (0.4M; since lowered on every backend, with popcnt, `rol/ror r/m16, 8`, shld/shrd by CL and bextr, and crc32, on WebAssembly since round 10), masked EVEX stores and broadcasts from memory, VEX/EVEX shifts by an immediate (vpsrld, under 1M each).
+
+## Round 10: the rest of the non-vector gaps (2026-12-13)
+
+Inline now on all three backends (`jit/diff_coverage.rs` has a differential case and a "reaches no interpreter" check for each, and the hardware corpus runs on all three):
+
+- LOCK forms and xchg/xadd/cmpxchg with memory at byte and word size (`helpers::rmw_operand_size`): the `b`/`h` LSE atomics or `ldxrb`/`ldxrh` loops on aarch64, the host's byte and word locked instructions on x86-64. `cpu/smp_tests.rs` `byte_and_word_counters_shared_through_locked_instructions_lose_no_update` fails when either aarch64 form is made non-atomic (checked).
+- No `dmb ish` after the acquire-release LSE atomics on aarch64 (the QEMU fork's F-794/F-797 herd7 result; `caspal` keeps its barrier). `cpu/smp_tests.rs` `locked_instructions_order_an_earlier_store_before_a_later_load` is a store-buffering canary: it catches a relaxed atomic in about one run in three, and an Apple core never showed the outcome with every barrier dropped.
+- 16-bit popcnt, rol/ror by imm/1/cl at 8 and 16 bits, and crc32 on WebAssembly (slicing-by-4 tables; i64 arithmetic with a wrap per byte was slower than the interpreter's loop).
+- Forward `rep movs`/`rep stos` with 64-bit addressing, all or nothing: when all rcx elements fit in the destination (and source) page and in `helpers::INLINE_REP_MAX_BYTES` (512), else the whole instruction goes to `Cpu::rep_bulk` as before, so the interpreter's slices fall where they did. aarch64 and WebAssembly loop 8 bytes a step (element by element for a copy less than 8 bytes below its destination), x86-64 runs the host's own string instruction. The cap comes from the 4 KiB benches: an element loop took 1.1 us a page against `rep_bulk`'s 67 ns, 8-byte steps 160 ns, and under Rosetta the host `rep movsb` 1.1 us against 0.12.
+- Found on the way: the WebAssembly inc/dec memory RMW computed the carry it keeps from the fused flags after its load had overwritten their operands.
+
+`jit::bench`, medians of three interleaved runs against the base (7492bd7, which had none of this or the earlier rounds' popcnt, crc32 and LSE work), ns per iteration:
+
+| bench | aarch64 base / new | x86-64 (Rosetta) | WebAssembly (Node) |
+|---|---|---|---|
+| crc32 (4 crc32 r64) | 73.4 / 4.6 | 98.4 / 9.3 | 99.7 / 31.5 |
+| lock-narrow (lock inc byte, lock xadd word, lock or byte) | 78.7 / 4.0 | 100.3 / 24.1 | 103.6 / 10.8 |
+| lock-ordered (lock xadd dword, lock inc qword, threads' ordering) | 6.8 / 3.5 | 22.0 / 22.5 | 11.1 / 10.4 |
+| popcnt-word (2 popcnt r16) | 37.4 / 5.1 | 45.7 / 11.6 | 42.3 / 7.8 |
+| rotate-narrow (2 word, 2 byte rotates) | 81.1 / 13.8 | 118.8 / 48.3 | 105.3 / 20.5 |
+| rep-movs (64 bytes) | 23.7 / 5.4 | 34.4 / 20.4 | 31.1 / 6.5 |
+| rep-stos (64 bytes) | 21.2 / 5.0 | 28.7 / 19.8 | 26.6 / 4.9 |
+| rep-movs-4k | 77.5 / 77.1 | 122.5 / 123.5 | 100.3 / 103.4 |
+| rep-stos-4k | 67.4 / 66.5 | 113.5 / 110.0 | 82.8 / 83.7 |
+
+lock-ordered on aarch64 is the exclusive loop with its `dmb` against one LSE atomic without one, both changes at once; x86-64 and WebAssembly run it as before. The x86-64 rep-4k and WebAssembly crc32 numbers are after the cap and the slicing (first measured at 1127 ns and 113.6 ns).
+
+Wall time: the installed Alpine disk with 4 vCPUs, UEFI to the login prompt, 7.29 -> 6.75 s (3 interleaved pairs, medians, 1.08x). A `--verify` lockstep run of the Alpine netboot kernel and initramfs to its init exiting (no boot media) found no divergence.
+
