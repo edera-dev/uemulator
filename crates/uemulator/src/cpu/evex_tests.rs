@@ -222,6 +222,8 @@ pub(in crate::cpu) fn unary_spec(element: usize, broadcast: usize) -> Spec {
     }
 }
 
+#[path = "evex_encoding_tests.rs"]
+mod encoding;
 #[path = "evex_fp_tests.rs"]
 mod floating;
 #[path = "evex_int_tests.rs"]

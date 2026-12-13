@@ -202,6 +202,11 @@ struct LaneSpec {
     /// vmovddup: tuple type DUP, so the 128-bit form reads an m64 (disp8 scaled by 8, the other
     /// 8 bytes never touched) and no form takes an embedded broadcast.
     duplicates_qwords: bool,
+    /// The element an EVEX.b memory operand broadcasts (`broadcast_element`); `None` makes
+    /// EVEX.b with memory #UD.
+    broadcast: Option<usize>,
+    /// Defined only with EVEX.W0: W1 is #UD.
+    w0_only: bool,
 }
 
 const fn lane(element: usize, rounding: Rounding) -> LaneSpec {
@@ -214,6 +219,34 @@ const fn lane(element: usize, rounding: Rounding) -> LaneSpec {
         crossing: false,
         immediate_bits_per_lane: 0,
         duplicates_qwords: false,
+        broadcast: None,
+        w0_only: false,
+    }
+}
+
+const PACKSSDW: (u16, u8) = (1, 0x6b);
+const PACKUSDW: (u16, u8) = (2, 0x2b);
+
+/// The element an EVEX.b memory operand broadcasts, from the SDM's opcode tables: the
+/// instruction's m32bcst or m64bcst operand, which is its element except for vpackssdw and
+/// vpackusdw (dword sources, word results). The instructions without one (exception types
+/// E4.nb and E4NF.nb: "#UD if EVEX.b is set with a memory operand") get `None`: every byte and
+/// word form, vpmaddwd and vpsadbw, vmovsldup/vmovshdup, the AES rounds and vpclmulqdq, and the
+/// scalar forms and shifts by a count.
+fn broadcast_element(map: u16, opcode: u8, prefix: Prefix, spec: &LaneSpec) -> Option<usize> {
+    use Prefix::*;
+    const DWORD_BYTES: usize = 4;
+    match (map, opcode, prefix) {
+        (map, opcode, P66) if (map, opcode) == PACKSSDW || (map, opcode) == PACKUSDW => {
+            Some(DWORD_BYTES)
+        }
+        // vpmaddwd, vpsadbw, vaesenc..vaesdeclast, vpclmulqdq
+        (1, 0xf5 | 0xf6, P66) | (2, 0xdc..=0xdf, P66) | (3, 0x44, P66) => None,
+        // vmovsldup, vmovshdup
+        (1, 0x12 | 0x16, F3) => None,
+        _ if spec.scalar || spec.count_operand || spec.duplicates_qwords => None,
+        _ if spec.element < DWORD_BYTES => None,
+        _ => Some(spec.element),
     }
 }
 
@@ -243,11 +276,21 @@ fn lane_spec(map: u16, opcode: u8, prefix: Prefix, wide: bool) -> Option<LaneSpe
     };
     const MOVDDUP: u8 = 0x12;
     let duplicates_qwords = (map, opcode, prefix) == (1, MOVDDUP, Prefix::F2);
-    lane_spec_of(map, opcode, prefix, wide).map(|spec| LaneSpec {
-        crossing,
-        immediate_bits_per_lane,
-        duplicates_qwords,
-        ..spec
+    // vpackssdw and vpackusdw are EVEX.W0 (the other lane forms' W is checked, or ignored as
+    // WIG, in `lane_spec_of`).
+    let w0_only = prefix == Prefix::P66 && ((map, opcode) == PACKSSDW || (map, opcode) == PACKUSDW);
+    lane_spec_of(map, opcode, prefix, wide).map(|spec| {
+        let spec = LaneSpec {
+            crossing,
+            immediate_bits_per_lane,
+            duplicates_qwords,
+            w0_only,
+            ..spec
+        };
+        LaneSpec {
+            broadcast: broadcast_element(map, opcode, prefix, &spec),
+            ..spec
+        }
     })
 }
 
@@ -672,7 +715,7 @@ impl Cpu {
     }
 
     fn exec_lane_wise(&mut self, i: &Insn, next: u64, spec: LaneSpec) -> ExecResult<()> {
-        if spec.unary && i.vex_v != 0 {
+        if (spec.unary && i.vex_v != 0) || (spec.w0_only && i.opsize == 8) {
             return Err(Exception::invalid_opcode());
         }
         let bytes = if spec.scalar {
@@ -720,7 +763,8 @@ impl Cpu {
             } else {
                 RmShape {
                     suppress: (i.evex_mask != 0 && !spec.crossing).then_some(mask),
-                    ..RmShape::full(bytes, spec.element)
+                    broadcast: spec.broadcast.is_some(),
+                    ..RmShape::full(bytes, spec.broadcast.unwrap_or(spec.element))
                 }
             };
             self.fetch_rm(i, next, shape)?

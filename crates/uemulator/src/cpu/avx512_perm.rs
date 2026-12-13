@@ -181,6 +181,11 @@ impl Cpu {
             }
             (OPCODE_MAP_0F38, 0x20..=0x25 | 0x30..=0x35, P66) => {
                 let (source, destination) = WIDEN_PAIRS[(opcode & 7) as usize];
+                // vpmovsxdq and vpmovzxdq are EVEX.W0; the other widths are WIG
+                const DWORDS_TO_QWORDS: (usize, usize) = (4, 8);
+                if (source, destination) == DWORDS_TO_QWORDS && wide {
+                    return Err(Exception::invalid_opcode());
+                }
                 let sign_extend = opcode & 0x10 == 0;
                 let mut shape = OpShape::elementwise(destination).unary();
                 shape.rm_element = Some(source);

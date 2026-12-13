@@ -5,8 +5,8 @@
 //! on the lane engine and float forms (`evex_broadcast_form`, `float_broadcast_form`). Each runs
 //! against the interpreter over `diff_evex`'s register fillings (the float ones over
 //! `diff_float`'s operand classes), with write masks, merging and zeroing, at every length.
-//! Only the aarch64 backend lowers them so far; the others interpret them, which the same cases
-//! check. The assembly is the string in each entry (`hack/asm.sh`).
+//! The aarch64 and WebAssembly backends lower them; x86-64 interprets them so far, which the
+//! same cases check. The assembly is the string in each entry (`hack/asm.sh`).
 
 use super::diff_evex::{FILLINGS, run_table, setup, warmed};
 use super::diff_float::{Operands, fill};
@@ -148,9 +148,9 @@ fn float_broadcasts_match_the_interpreter() {
     );
 }
 
-/// Byte and word instructions, and pmovzx, have no broadcast form (#UD on hardware); the
-/// interpreter takes EVEX.b on some of them as a broadcast of the element anyway, and the JIT
-/// leaves all of them to it, so the two agree on whatever happens, halt or #UD.
+/// Byte and word instructions and pmovzx have no broadcast form, so EVEX.b with memory is #UD
+/// (vpackssdw broadcasts a dword, which only the interpreter does); the JIT leaves all of these
+/// to the interpreter and the two agree.
 #[test]
 fn broadcasts_of_bytes_and_words_stay_in_the_interpreter_and_agree() {
     for (name, code) in with_broadcast_bit(BROADCAST_REFUSED) {
@@ -164,6 +164,28 @@ fn broadcasts_of_bytes_and_words_stay_in_the_interpreter_and_agree() {
                 std::panic::resume_unwind(panic);
             }
         }
+    }
+}
+
+/// EVEX.W1 on instructions defined only as W0 (vpcmpeqd/gtd, vpmovzxdq/sxdq, vpackssdw/usdw) is
+/// #UD; the classifiers refuse them and the two engines agree.
+#[test]
+fn w1_forms_of_w0_only_instructions_stay_in_the_interpreter_and_agree() {
+    const EVEX_W: u8 = 0x80;
+    const EVEX_PAYLOAD_1: usize = 2;
+    for (name, code) in W0_ONLY {
+        let mut code = code.to_vec();
+        code[EVEX_PAYLOAD_1] |= EVEX_W;
+        let result = run_checked(&warmed(&code), |harness| setup(harness, 1));
+        assert_eq!(
+            result.interpreter_stop,
+            Stop::Fault {
+                vector: 6,
+                error_code: None,
+                software: false
+            },
+            "{name} with EVEX.W1"
+        );
     }
 }
 
@@ -232,10 +254,10 @@ fn is_double(name: &str) -> bool {
     name.split(' ').next().unwrap().ends_with("pd")
 }
 
-/// Every case runs without the interpreter on the backend that lowers them: a form that is
+/// Every case runs without the interpreter on the backends that lower them: a form that is
 /// classified but whose fast path is never taken shows up here. Remove the `target_arch` once
-/// another backend lowers the same classifiers.
-#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+/// x86-64 lowers the same classifiers too.
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "wasm32")))]
 #[test]
 fn the_new_vector_forms_run_without_the_interpreter() {
     use super::diff_lanes::assert_inline;
@@ -255,6 +277,12 @@ fn the_new_vector_forms_run_without_the_interpreter() {
     assert_inline(&refused, &[""]);
     for table in [FLOAT_MASK_COMPARES, FLOAT_BROADCASTS] {
         for (name, code) in table {
+            // wasm has no fused multiply-add it can trust to round once, so it leaves the FMAs
+            // to the interpreter (`emit_wasm::float_form_inline`)
+            let fused = name.starts_with("vfm") || name.starts_with("vfnm");
+            if cfg!(target_arch = "wasm32") && fused {
+                continue;
+            }
             assert_float_inline(name, code);
         }
     }
@@ -262,7 +290,7 @@ fn the_new_vector_forms_run_without_the_interpreter() {
 
 /// `diff_lanes::assert_inline` for a float case: once, on ordinary positive operands with the
 /// precision flag sticky, where every float form stays inline.
-#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "wasm32")))]
 fn assert_float_inline(name: &str, code: &[u8]) {
     let instruction = &code[..code.len() - 1];
     let code = warmed(code);
@@ -1677,5 +1705,32 @@ const PAGE_END: &[(&str, &[u8])] = &[
     (
         "vpternlogd zmm1, zmm2, dword ptr [rbx+4]{1to16}, 0x96",
         &[0x62, 0xf3, 0x6d, 0x58, 0x25, 0x4b, 0x01, 0x96, 0xf4],
+    ),
+];
+
+const W0_ONLY: &[(&str, &[u8])] = &[
+    (
+        "vpcmpeqd k1, zmm2, zmm3",
+        &[0x62, 0xf1, 0x6d, 0x48, 0x76, 0xcb, 0xf4],
+    ),
+    (
+        "vpcmpgtd k1, ymm2, ymmword ptr [rbx]",
+        &[0x62, 0xf1, 0x6d, 0x28, 0x66, 0x0b, 0xf4],
+    ),
+    (
+        "vpmovzxdq zmm1, ymm2",
+        &[0x62, 0xf2, 0x7d, 0x48, 0x35, 0xca, 0xf4],
+    ),
+    (
+        "vpmovsxdq xmm17, qword ptr [rbx]",
+        &[0x62, 0xe2, 0x7d, 0x08, 0x25, 0x0b, 0xf4],
+    ),
+    (
+        "vpackssdw zmm1, zmm2, zmm3",
+        &[0x62, 0xf1, 0x6d, 0x48, 0x6b, 0xcb, 0xf4],
+    ),
+    (
+        "vpackusdw ymm17, ymm2, ymmword ptr [rbx]",
+        &[0x62, 0xe2, 0x6d, 0x28, 0x2b, 0x0b, 0xf4],
     ),
 ];
