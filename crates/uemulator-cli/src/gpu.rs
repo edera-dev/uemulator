@@ -8,10 +8,11 @@
 //! display, and renders until the host is dropped. A host without GL gets an error back from
 //! `GpuHost::start`, and the caller builds the machine without a renderer (a 2D screen).
 //!
-//! The renderer itself is a placeholder for now (`placeholder.rs`): clears only.
+//! The renderer is `uemulator_virgl`'s, on `glow` (`gl_glow.rs`, which also hides what a desktop
+//! core profile does differently from the GLES 3.0 it was written for).
 
 mod context;
-mod placeholder;
+mod gl_glow;
 mod present;
 
 use std::sync::Arc;
@@ -21,16 +22,19 @@ use std::thread::JoinHandle;
 
 use glow::HasContext;
 use uemulator::{DisplayHandle, GpuCapset, GpuCommand, GpuLimits, GpuLink};
-use uemulator_virgl::caps::{self, HostLimits};
+use uemulator_virgl::caps::{self, HostFeatures, HostLimits};
+use uemulator_virgl::renderer::{self, Command, Completion, Renderer};
 
 use context::GlContext;
-use placeholder::Placeholder;
+use gl_glow::GlowGl;
 use present::Presenter;
 
 /// What the device holds one buffer resource and all 3D resources together to. GL has no
 /// portable way to ask how much video memory there is; the web page uses the same numbers.
 const MAX_BUFFER_BYTES: u32 = 256 << 20;
 const MAX_RESOURCE_BYTES: u64 = 1 << 30;
+/// How often the renderer is polled while a guest read or query waits on the GPU.
+const RENDERER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// The render thread, from its GL context to its last frame.
 pub struct GpuHost {
@@ -63,19 +67,21 @@ impl GpuHost {
                 };
                 let limits = host_limits(&context.gl);
                 // Safety: the context is current on this thread.
-                let renderer = unsafe { context.gl.get_parameter_string(glow::RENDERER) };
-                let link = link(&limits, &renderer);
+                let renderer_name = unsafe { context.gl.get_parameter_string(glow::RENDERER) };
                 let description = format!(
-                    "{renderer}, {} ({:?} shaders)",
+                    "{renderer_name}, {} ({:?} shaders)",
                     context.kind, context.dialect
                 );
+                let mut gl = GlowGl::new(context);
+                let features = HostFeatures::probe(&mut gl);
+                let link = link(&limits, &renderer_name, &features);
                 if ready_sender.send(Ok((link.clone(), description))).is_err() {
                     return;
                 }
                 let Ok(display) = display_receiver.recv() else {
                     return;
                 };
-                render(&context.gl, &link, display, &limits, &stopping);
+                render(gl, &link, display, &stopping);
             })
             .map_err(|error| format!("cannot start the render thread: {error}"))?;
         let (link, description) = match ready.recv() {
@@ -127,18 +133,20 @@ impl Drop for GpuHost {
     }
 }
 
-/// The capsets and the device's limits from the host's.
-fn link(limits: &HostLimits, renderer: &str) -> GpuLink {
+/// The capsets and the device's limits from the host's. The features are what the renderer
+/// will find too (`Renderer::new` probes the same way), so the guest is promised only what it
+/// gets.
+fn link(limits: &HostLimits, renderer: &str, features: &HostFeatures) -> GpuLink {
     let capsets = vec![
         GpuCapset {
             id: GpuCapset::VIRGL,
             max_version: caps::VIRGL_VERSION,
-            data: caps::capset_v1(limits),
+            data: caps::capset_v1_with(limits, features),
         },
         GpuCapset {
             id: GpuCapset::VIRGL2,
             max_version: caps::VIRGL2_VERSION,
-            data: caps::capset_v2(limits, renderer),
+            data: caps::capset_v2_with(limits, renderer, features),
         },
     ];
     GpuLink::new(
@@ -201,43 +209,161 @@ fn host_limits(gl: &glow::Context) -> HostLimits {
     limits
 }
 
-/// The render thread's loop: execute what the device queued, in order, then present. Sleeps
-/// until the device queues more (`on_commands`) or a readback needs polling.
-fn render(
-    gl: &glow::Context,
-    link: &GpuLink,
-    display: DisplayHandle,
-    limits: &HostLimits,
-    stop: &AtomicBool,
-) {
-    let (mut renderer, mut presenter) = match (
-        Placeholder::new(gl, limits.max_texture_size),
-        Presenter::new(gl, display),
-    ) {
-        (Ok(renderer), Ok(presenter)) => (renderer, presenter),
-        (Err(message), _) | (_, Err(message)) => {
+/// The render thread's loop: execute what the device queued, in order, hand back what the
+/// renderer finished, then present. Sleeps until the device queues more (`on_commands`), or
+/// briefly while a guest read or a readback waits on the GPU.
+fn render(gl: GlowGl, link: &GpuLink, display: DisplayHandle, stop: &AtomicBool) {
+    let presenter = Presenter::new(gl.context(), display);
+    let mut renderer = Renderer::new(gl);
+    renderer.set_log(Box::new(|message| eprint!("\r\ngpu: {message}\r\n")));
+    let mut presenter = match presenter {
+        Ok(presenter) => presenter,
+        Err(message) => {
             eprint!("\r\ngpu: {message}; the guest's 3D draws nothing\r\n");
             drain_without_gl(link, stop);
             return;
         }
     };
-    while !stop.load(Ordering::Acquire) {
-        for command in link.take_commands() {
-            if matches!(
-                command,
-                GpuCommand::SetScanout { .. } | GpuCommand::Flush { .. }
-            ) {
+    // A panic in the renderer or in a GL binding (an entry point the driver lacks) must not
+    // leave the guest waiting on fences nobody completes: from then on they complete unrendered.
+    let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        while !stop.load(Ordering::Acquire) {
+            for command in link.take_commands() {
+                if let Some(command) = renderer_command(&command) {
+                    renderer.handle(command);
+                }
+            }
+            for completion in renderer.take_completions() {
+                match completion {
+                    Completion::Fence(sequence) => link.complete_fence(sequence),
+                    Completion::Read { token, data } => link.complete_read(token, data),
+                }
+            }
+            if !renderer.take_display_events().is_empty() {
                 presenter.mark_dirty();
             }
-            renderer.execute(gl, command, link);
+            let mut wait = presenter.poll(&mut renderer);
+            if !renderer.is_idle() {
+                wait = Some(wait.map_or(RENDERER_POLL_INTERVAL, |wait| {
+                    wait.min(RENDERER_POLL_INTERVAL)
+                }));
+            }
+            match wait {
+                Some(timeout) => std::thread::park_timeout(timeout),
+                None => std::thread::park(),
+            }
         }
-        match presenter.poll(gl, |resource| renderer.scanout_texture(resource)) {
-            Some(timeout) => std::thread::park_timeout(timeout),
-            None => std::thread::park(),
-        }
+        presenter.destroy(renderer.gl().context());
+    }));
+    if rendered.is_err() {
+        eprint!("\r\ngpu: the renderer failed; the guest's 3D draws nothing from here on\r\n");
+        drain_without_gl(link, stop);
     }
-    presenter.destroy(gl);
-    renderer.destroy(gl);
+}
+
+/// The renderer's borrowed mirror of a device command. `None` for a kind this renderer does not
+/// know yet (`GpuCommand` may grow).
+fn renderer_command(command: &GpuCommand) -> Option<Command<'_>> {
+    let rect = |rect: &uemulator::Rect| renderer::Rect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+    };
+    let region = |region: &uemulator::GpuBox| renderer::Region {
+        x: region.x,
+        y: region.y,
+        z: region.z,
+        width: region.width,
+        height: region.height,
+        depth: region.depth,
+    };
+    Some(match command {
+        GpuCommand::Reset => Command::Reset,
+        GpuCommand::CreateContext { context, name } => Command::CreateContext {
+            context: *context,
+            name,
+        },
+        GpuCommand::DestroyContext { context } => Command::DestroyContext { context: *context },
+        GpuCommand::AttachResource { context, resource } => Command::AttachResource {
+            context: *context,
+            resource: *resource,
+        },
+        GpuCommand::DetachResource { context, resource } => Command::DetachResource {
+            context: *context,
+            resource: *resource,
+        },
+        GpuCommand::CreateResource(resource) => {
+            Command::CreateResource(renderer::ResourceDescription {
+                id: resource.id,
+                target: resource.target,
+                format: resource.format,
+                bind: resource.bind,
+                width: resource.width,
+                height: resource.height,
+                depth: resource.depth,
+                array_size: resource.array_size,
+                last_level: resource.last_level,
+                samples: resource.samples,
+                flags: resource.flags,
+            })
+        }
+        GpuCommand::DestroyResource { resource } => Command::DestroyResource {
+            resource: *resource,
+        },
+        GpuCommand::WriteResource {
+            context,
+            resource,
+            level,
+            region: area,
+            data,
+        } => Command::WriteResource {
+            context: *context,
+            resource: *resource,
+            level: *level,
+            region: region(area),
+            data,
+        },
+        GpuCommand::ReadResource {
+            context,
+            resource,
+            level,
+            region: area,
+            token,
+            bytes,
+        } => Command::ReadResource {
+            context: *context,
+            resource: *resource,
+            level: *level,
+            region: region(area),
+            token: *token,
+            bytes: *bytes,
+        },
+        GpuCommand::Submit { context, commands } => Command::Submit {
+            context: *context,
+            commands,
+        },
+        GpuCommand::SetScanout {
+            scanout,
+            resource,
+            rect: area,
+        } => Command::SetScanout {
+            scanout: *scanout,
+            resource: *resource,
+            rect: rect(area),
+        },
+        GpuCommand::Flush {
+            resource,
+            rect: area,
+        } => Command::Flush {
+            resource: *resource,
+            rect: rect(area),
+        },
+        GpuCommand::Fence { sequence } => Command::Fence {
+            sequence: *sequence,
+        },
+        _ => return None,
+    })
 }
 
 /// Keeps the guest from waiting forever when GL objects could not even be made: every fence

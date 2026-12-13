@@ -11,7 +11,7 @@
 use super::Renderer;
 use super::context::{FRAGMENT, STAGES, VERTEX};
 use crate::gl::{Gl, constants as gl};
-use crate::tgsi::{self, Dialect, ShaderKey, TextureTarget, Varying};
+use crate::tgsi::{self, ShaderKey, TextureTarget, Varying};
 use alloc::vec::Vec;
 
 pub(crate) struct ShaderObject {
@@ -156,7 +156,7 @@ impl<G: Gl> Renderer<G> {
             let Some(shader) = &shaders[stage].shader else {
                 return;
             };
-            match shader.translate(keys[stage], Dialect::Gles300) {
+            match shader.translate(keys[stage], self.dialect) {
                 Ok(translation) => translations.push(translation),
                 Err(error) => {
                     self.log(format_args!("shader does not translate: {error}"));

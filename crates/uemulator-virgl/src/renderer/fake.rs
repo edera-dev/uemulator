@@ -41,6 +41,7 @@ pub(crate) struct FakeGl {
     pub shader_sources: Vec<String>,
     /// Calls `compile_shader` fails on, by source substring.
     pub fail_compile: Option<&'static str>,
+    pub dialect: crate::tgsi::Dialect,
 }
 
 /// Bytes per texel of the internal formats the tests store.
@@ -115,6 +116,10 @@ impl FakeGl {
 }
 
 impl Gl for FakeGl {
+    fn dialect(&self) -> crate::tgsi::Dialect {
+        self.dialect
+    }
+
     fn has_extension(&mut self, name: &str) -> bool {
         self.extensions.contains(name)
     }

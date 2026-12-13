@@ -23,6 +23,7 @@
 //! - Errors are GL's: a call the host refuses sets the GL error and does nothing. The renderer
 //!   never depends on `get_error` for correctness.
 
+use crate::tgsi::Dialect;
 use alloc::string::String;
 
 /// What `client_wait_sync` found.
@@ -40,6 +41,13 @@ pub enum SyncStatus {
 /// the `gl` prefix; where GL has overloads (WebGL's `readPixels` with an offset, `uniform4uiv`
 /// with a slice) the method says which one.
 pub trait Gl {
+    /// The GLSL the host compiles. GLSL ES 3.00 on WebGL2 and GLES; a desktop core profile
+    /// without `ARB_ES3_compatibility` (macOS's 4.1) needs `Glsl330`, which the translator
+    /// writes with the same semantics.
+    fn dialect(&self) -> Dialect {
+        Dialect::Gles300
+    }
+
     // Extensions and limits.
     /// Whether the extension is available (and, on WebGL, enabled from now on). Names are the
     /// WebGL ones (`EXT_color_buffer_float`, `OES_draw_buffers_indexed`,

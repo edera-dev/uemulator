@@ -93,14 +93,19 @@ export HOME=/root
 exec chroot /disk setsid -c /bin/sh -l
 """
 
-# Weston on KMS as root, with no logind: libseat's builtin backend opens the devices itself
-# (LIBSEAT_BACKEND), and Wayland needs a runtime directory. weston-terminal shows that a client
+# Weston on KMS as root, with no logind: seatd hands it the devices (Alpine's libseat has no
+# builtin backend), not tied to a VT since /init runs no getty; Wayland needs a runtime directory.
+# /init loads no input drivers, so weston starts without input. weston-terminal shows that a client
 # draws through virgl too.
 WESTON_DRM = """#!/bin/sh
-export XDG_RUNTIME_DIR=/run/weston LIBSEAT_BACKEND=builtin
+export XDG_RUNTIME_DIR=/run/weston LIBSEAT_BACKEND=seatd
 mkdir -p -m 0700 "$XDG_RUNTIME_DIR"
+SEATD_VTBOUND=0 seatd -g root &
+sleep 1
 (sleep 5; WAYLAND_DISPLAY=wayland-1 weston-terminal) &
-exec weston --backend=drm --renderer=gl --log=/tmp/weston.log "$@"
+weston --backend=drm --renderer=gl --continue-without-input --log=/tmp/weston.log "$@"
+echo "weston exited with $?"
+cat /tmp/weston.log
 """
 
 

@@ -51,7 +51,7 @@ From Linux's `drivers/gpu/drm/virtio` (`virtgpu_kms.c`, `virtgpu_gem.c`, `virtgp
 
 What it consumes (virglrenderer's `src/virgl_protocol.h`, `src/virgl_hw.h`):
 
-- 64 context commands (`VIRGL_CCMD_*`, including 9 video-codec ones that are not offered): object create/bind/destroy, framebuffer, viewport, scissor, vertex and index buffers, constant and uniform buffers, sampler views and states, `DRAW_VBO`, `CLEAR`, `BLIT`, `RESOURCE_COPY_REGION`, `RESOURCE_INLINE_WRITE` (small uploads inside the stream), queries, streamout, sub-contexts, `TRANSFER3D`/`COPY_TRANSFER3D`, `SET_TWEAKS`.
+- 65 context commands (`VIRGL_CCMD_*`, including 9 video-codec ones that are not offered): object create/bind/destroy, framebuffer, viewport, scissor, vertex and index buffers, constant and uniform buffers, sampler views and states, `DRAW_VBO`, `CLEAR`, `BLIT`, `RESOURCE_COPY_REGION`, `RESOURCE_INLINE_WRITE` (small uploads inside the stream), queries, streamout, sub-contexts, `TRANSFER3D`/`COPY_TRANSFER3D`, `SET_TWEAKS`.
 - 11 object types: blend, rasterizer, depth-stencil-alpha, shader, vertex elements, sampler view, sampler state, surface, query, streamout target, MSAA surface.
 - Shaders arrive as TGSI text (Gallium's intermediate language, dumped to a string by the guest) and must be translated to GLSL ES 3.00. virglrenderer does the same in `vrend_shader.c`, which emits desktop GLSL or GLSL ES depending on the host.
 - Capsets: `virgl_caps_v2` with a set of booleans, `glsl_level`, limits (`max_texture_2d_size` and others), format bitmaps, and 30 `VIRGL_CAP_*` bits. `VIRGL_CAP_HOST_IS_GLES` (bit 19) tells the guest driver that the host is GLES and to avoid what GLES lacks.
@@ -170,11 +170,7 @@ The interface as it landed, which differs from the sketch under "Architecture" i
 - A transfer's context must have the resource attached.
 - A DMA fault on the guest's backing (transfers, `SUBMIT_3D`) fails the command with `ERR_UNSPEC` instead of reading zeros; changing a resource's backing drops its pending readbacks, so a late `complete_read` cannot land in the new pages; `complete_fence` releases held responses only for a sequence one of them waits on.
 
-Left for later:
-
-- A 2D resource attached to a context is accepted but never reaches the renderer, so a context that samples a dumb buffer sees nothing. No guest path known to need it yet (Mesa's virgl driver uses 3D resources throughout).
-- `DisplayHandle` has no notion of a GPU scanout: while one is shown the 2D screen keeps its last frame, and the frontend has to learn from `SetScanout` that the renderer draws the screen.
-- Linux CLI hosts linking virglrenderer (A2) would be the quickest check of the device against a known-good renderer.
+Left for later then, and done since ("After M1" below): 2D resources attached to a context reaching the renderer, and a `DisplayHandle` that knows about GPU scanouts. Still open: Linux CLI hosts linking virglrenderer (A2), the quickest check of the device against a known-good renderer.
 
 ## What M0 built
 
@@ -204,12 +200,39 @@ Left for later:
 - A screenshot while the 3D canvas is in front still saves the 2D screen.
 - The capset is minimal: GL 2.1 and GLES 2.0 (above). M4 advertises what it implements.
 
+## After M1: the device and host plumbing
+
+What the renderers needed from the library and the rings, from M0's and M1's "Left for later":
+
+- 2D resources attached to a context are mirrored: `CreateResource` (texture 2D, the same virgl format, bind `RENDER_TARGET | SAMPLER_VIEW`, flag `Y_0_TOP`), their pixels as a `WriteResource` with context 0 (the device's own upload), then `AttachResource`. Every later `TRANSFER_TO_HOST_2D` of an attached resource is forwarded the same way.
+- Every `WriteResource` is split into pieces of at most 4 MiB of whole layers, block rows or blocks, so one upload is several commands.
+- `ReadResource` carries `bytes`, the packed size of the answer.
+- `DisplayHandle::scanout_source()` is `ScanoutSource::Pixels` or `ScanoutSource::Gpu(GpuScanout { resource, rect, generation, damage })`; a host that renders publishes the GPU scanout's pixels with `DisplayHandle::publish_scanout`, which refuses a stale scanout or a short buffer. A GPU scanout blanks the 2D pixels at its size until something is published, so no stale frame passes for current.
+- The device offers `VIRTIO_GPU_F_EDID` on every machine, 2D ones too (`dev/vgpu/edid.rs`): modes up to the screen's size, the screen's size preferred, following `request_size`. Without it Linux lists modes up to 8192 x 8192 and glmark2-es2-drm took 4096 x 2160, past what `SET_SCANOUT` accepts.
+- Web rings: the completion ring is 32 MiB; a read longer than 4 MiB comes back as `READ_PART` completions and a final `READ`, joined in `src/gpu.rs`; the render worker waits on the command ring's head or the completion ring's tail, which removes M0's deadlock; completions go back in record order; a `screenshot` message to the render worker answers with its canvas; `webglcontextlost` marks every guest context lost and later fences complete without drawing.
+- glmark2-es2-drm's default config has alpha, and Linux's virtio-gpu primary plane takes only XRGB8888, so `drmModeSetCrtc` fails every frame: run it with `--visual-config a=0`.
+
+## What M2 and M3 built
+
+`crates/uemulator-virgl`, `no_std` with no dependencies:
+
+- `decode/`, `protocol.rs`, `formats.rs`: `Decoder::new(&[u8])` iterates `Result<Command, DecodeError>` over a `SUBMIT_3D` stream, one variant per opcode (65 now, with `CLEAR_SURFACE`, `GET_PIPE_RESOURCE_LAYOUT` and `QUERY_GBM_FORMAT_MODIFIER`), the 11 object kinds with their packed words unpacked, and `ShaderAssembler` for shaders that Mesa splits across submits. A length past the end stops decoding; any other bad command is an error and decoding goes on at the next header (virglrenderer drops the rest of the submit; the renderer does too). Video commands come out as `Command::Video`.
+- `tgsi/`: `Shader::parse` takes Mesa's TGSI text and `translate(&ShaderKey, Dialect::{Gles300, Glsl330})` gives GLSL and a `ShaderInfo` (samplers, constants, uniform blocks, outputs, which fixed uniforms it uses). `CONST[0]` becomes `uniform uvec4 vs_const[N]` (raw bits), `CONST[n]` a std140 block, samplers `vs_samp{slot}`/`fs_samp{slot}`, colour outputs `fsout_c{n}`. What GLES lacks is in the key and fixed uniforms: alpha test, flat and two-sided colour, point sprites and a fixed point size, the Y flip of `gl_Position` and `gl_FragCoord`. 1D and rectangle textures are drawn as 2D. Refused: geometry, tessellation and compute shaders, fp64, images, buffers and atomics, cube arrays, MSAA textures, texture buffers, `TG4`, `LODQ`, bit-field ops, indirect samplers.
+
+## What the M4 core built
+
+- `gl.rs`: the `Gl` trait, about 110 WebGL2 entry points with snake-case names, `u32` object names (0 is a failure), slices for data, uniform lookups as `Option<u32>`. Readbacks go through a pixel pack buffer, `fence_sync` and `client_wait_sync` with a zero timeout, as WebGL2 allows. One JS import per method on the web, `glow` in the CLI.
+- `renderer/`: `Renderer::new(gl)`, `handle(Command)` for each device command in order, `poll()`, `take_completions()` (fences and reads in command order), `take_display_events()`, `present(scanout)` (the texture, a read framebuffer, the rectangle and `y_0_top`), `lose_context()`/`context_restored()`. It keeps sub-contexts and their object tables, turns state objects into GL state at draw time, caches programs per sub-context by both shaders and both keys, converts BGRA and packed formats (565, 5551, 4444, 1010102, X8 variants) on upload and readback so the key's BGRA masks stay empty, folds the index bias into attribute offsets (GLES 3.0 has no base vertex), keeps a CPU copy of index buffers (WebGL2 forbids an index buffer bound elsewhere), and writes occlusion and timer query results into the query buffer.
+- Skipped with a log line: transform feedback, MSAA (resources are single-sampled and the capset says `max_samples` 1, so Mesa resolves itself), logic ops, polygon modes, start instance, indirect draws, buffer textures, readback of depth, snorm and R11G11B10, blits GLES cannot do.
+- The capset now takes its format masks from the renderer's format table and claims occlusion queries, conditional rendering, and independent blend and timer queries where the host has them (`HostFeatures::probe`, `capset_v2_with`). Transform feedback is claimed but not implemented: GLES 3.0 requires it, and without it Mesa stays at GLES 2.0. With `EXT_color_buffer_float` the guest should reach GLES 3.0, and desktop GL 3.0 with `OES_draw_buffers_indexed` too.
+- Tested against a recording `Gl` (clears, draws, transfers, readbacks, blits, queries, split shaders, sub-contexts, malformed and random streams).
+
 ## Milestones
 
 - **M0, spike (web only, throwaway allowed; done, above, with Alpine edge's Mesa because 3.24's has no virgl):** the render worker with a transferred `OffscreenCanvas`, the two rings, `uw_set_gpu` with hand-written capset bytes, the device offering `VIRGL` and answering capsets, contexts, `RESOURCE_CREATE_3D`, fenced `SUBMIT_3D` with only `VIRGL_CCMD_CLEAR` and `SET_FRAMEBUFFER_STATE` decoded, and `SET_SCANOUT`/`RESOURCE_FLUSH` of the cleared resource. Exit: an Alpine guest with `mesa-dri-gallium` runs a program that clears to a colour through EGL on the `virtio_gpu` render node (kmscube is the next step up), the colour appears on the page, and the guest does not hang on the fence. Settles the "Verify in M0" list.
 - **M1, device (done, above):** the full route A device side in `vgpu.rs` with the `GpuLink` interface (`MachineConfig::gpu`, in place of the sketch's `GpuRenderer`/`gpu_renderer`) and a fake renderer in the tests (below). No renderer in the library; every machine without `gpu` is unchanged.
-- **M2, decoder:** `crates/uemulator-virgl` decodes every non-video command into typed state changes, with golden tests from captured streams. Optional A2 on Linux CLI hosts here to see real guests through the M1 device.
-- **M3, shaders:** TGSI text parser and the GLSL ES 3.00 translator for vertex and fragment shaders: arithmetic, texturing, control flow, the shader keys. Golden tests; the outputs pass a GLSL ES validator at test time if one is vendored (no network).
+- **M2, decoder (done, above):** `crates/uemulator-virgl` decodes every non-video command into typed state changes, with golden tests from captured streams. Optional A2 on Linux CLI hosts here to see real guests through the M1 device.
+- **M3, shaders (done, above):** TGSI text parser and the GLSL ES 3.00 translator for vertex and fragment shaders: arithmetic, texturing, control flow, the shader keys. Golden tests; the outputs pass a GLSL ES validator at test time if one is vendored (no network).
 - **M4, web renderer:** the `Gl` binding in the render worker, formats, transfers both ways, queries, blits, the stacked canvas. Exit: kmscube, glmark2-es2 and a compositor (weston or sway) on the page; numbers recorded in this plan.
 - **M5, CLI renderer:** ANGLE plus `glow` on a render thread, readback into the `DisplayHandle`. Exit: the same guests in the CLI viewer.
 - **M6, breadth:** streamout, MSAA surfaces, the extensions WebGL2 offers (clip distances, polygon mode, depth clamp), a desktop GL backend for the CLI if wanted. Venus reconsidered for the CLI only.
