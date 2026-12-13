@@ -22,6 +22,7 @@ use crate::display::{
 use crate::gpu::GpuLink;
 use virgl::Accel;
 
+mod edid;
 mod formats;
 mod virgl;
 #[cfg(freestanding)]
@@ -40,6 +41,11 @@ const CMD_RESOURCE_FLUSH: u32 = 0x0104;
 const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 const CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 const CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
+/// `scanout`, padding; answered with `struct virtio_gpu_resp_edid`: size u32, padding u32, then
+/// 1024 bytes of EDID.
+const CMD_GET_EDID: u32 = 0x010a;
+const RESP_OK_EDID: u32 = 0x1104;
+const EDID_RESPONSE_BYTES: usize = 1024;
 /// Cursor queue commands. Both carry `struct virtio_gpu_update_cursor`; `MOVE_CURSOR` only
 /// moves the pointer, which the tablet already put under the host's, so it is ignored.
 const CMD_UPDATE_CURSOR: u32 = 0x0300;
@@ -58,6 +64,8 @@ const RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 const RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 /// `VIRTIO_GPU_F_VIRGL`: the 3D commands and capsets.
 const FEATURE_VIRGL: u64 = 1 << 0;
+/// `VIRTIO_GPU_F_EDID`: `GET_EDID`. Offered on every machine (`edid.rs` says why).
+const FEATURE_EDID: u64 = 1 << 1;
 
 /// `struct virtio_gpu_ctrl_hdr`: type u32, flags u32, fence_id u64, ctx_id u32, ring_idx u8,
 /// padding. Every request starts with one and every response is one plus a payload.
@@ -357,16 +365,18 @@ impl VirtioGpu {
     pub fn new(display: DisplayHandle, gpu: Option<GpuLink>) -> Self {
         display.set_virtio_owns_screen(false);
         display.set_cursor(Cursor::Host);
+        display.set_pixel_source();
         let preferred = display.size();
+        let accel = gpu.map(|link| Accel::new(link, display.clone()));
         VirtioGpu {
-            display,
             preferred,
+            display,
             resources: BTreeMap::new(),
             resource_bytes: 0,
             scanout: None,
             events_read: 0,
             event_pending: false,
-            accel: gpu.map(Accel::new),
+            accel,
         }
     }
 
@@ -381,6 +391,7 @@ impl VirtioGpu {
         let body = &fixed[HEADER_BYTES..length];
         let status = match header.command {
             CMD_GET_DISPLAY_INFO => return self.display_info(&header),
+            CMD_GET_EDID => return self.edid(&header, u32_at(body, 0)),
             CMD_RESOURCE_CREATE_2D => self.create_2d(body),
             CMD_RESOURCE_UNREF => self.unref(u32_at(body, 0)),
             CMD_SET_SCANOUT => self.set_scanout(body),
@@ -406,7 +417,7 @@ impl VirtioGpu {
             command if virgl::CONTEXT_COMMANDS.contains(&command) && self.accel.is_some() => {
                 let resources = &self.resources;
                 let accel = self.accel.as_mut().unwrap();
-                accel.execute(&header, body, chain, mem, |id| resources.contains_key(&id))
+                accel.execute(&header, body, chain, mem, resources)
             }
             // 3D without a renderer, EDID and blobs are not offered; a driver that asks anyway
             // is told.
@@ -424,6 +435,23 @@ impl VirtioGpu {
         modes[12..16].copy_from_slice(&height.to_le_bytes());
         modes[RECT_BYTES..RECT_BYTES + 4].copy_from_slice(&1u32.to_le_bytes());
         response.extend_from_slice(&modes);
+        response
+    }
+
+    /// The monitor's EDID: its largest mode is the preferred one, the size `GET_DISPLAY_INFO`
+    /// offers.
+    fn edid(&self, header: &Header, scanout: u32) -> Vec<u8> {
+        if scanout >= SCANOUT_COUNT {
+            return header.response(RESP_ERR_INVALID_SCANOUT_ID);
+        }
+        let mut response = header.response(RESP_OK_EDID);
+        let (width, height) = self.preferred;
+        let edid = edid::edid(width, height);
+        response.extend_from_slice(&(edid.len() as u32).to_le_bytes());
+        response.extend_from_slice(&[0; 4]);
+        let start = response.len();
+        response.extend_from_slice(&edid);
+        response.resize(start + EDID_RESPONSE_BYTES, 0);
         response
     }
 
@@ -478,7 +506,13 @@ impl VirtioGpu {
     fn unref(&mut self, id: u32) -> u32 {
         if let Some(accel) = &mut self.accel {
             if accel.has_resource(id) {
-                return accel.unref(id);
+                let was_shown = accel.is_scanout(id);
+                let status = accel.unref(id);
+                // Nothing shows the screen now; the renderer's last picture is gone with it.
+                if was_shown {
+                    self.blank();
+                }
+                return status;
             }
             accel.forget(id);
         }
@@ -707,6 +741,10 @@ impl VirtioGpu {
             resource.pixels[target..target + row_bytes]
                 .copy_from_slice(&staged[line * row_bytes..(line + 1) * row_bytes]);
         }
+        let format = resource.format;
+        if let Some(accel) = &mut self.accel {
+            accel.write_2d(id, format, rect, staged);
+        }
         RESP_OK_NODATA
     }
 
@@ -815,14 +853,14 @@ impl VirtioDev for VirtioGpu {
             .then_some("3D acceleration keeps its state in the renderer")
     }
 
-    /// `VIRGL` with a renderer, nothing otherwise: the driver then sticks to the 2D commands.
-    /// Never EDID or blobs (`RESOURCE_BLOB` alone would turn the driver's dumb buffers into
+    /// `EDID` always, `VIRGL` with a renderer (without it the driver sticks to the 2D
+    /// commands). Never blobs (`RESOURCE_BLOB` alone would turn the driver's dumb buffers into
     /// blobs).
     fn features(&self) -> u64 {
         if self.accel.is_some() {
-            FEATURE_VIRGL
+            FEATURE_EDID | FEATURE_VIRGL
         } else {
-            0
+            FEATURE_EDID
         }
     }
 
@@ -902,6 +940,7 @@ impl VirtioDev for VirtioGpu {
         self.event_pending = false;
         self.display.set_virtio_owns_screen(false);
         self.display.set_cursor(Cursor::Host);
+        self.display.set_pixel_source();
         if let Some(accel) = &mut self.accel {
             accel.reset();
         }

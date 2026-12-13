@@ -55,8 +55,9 @@ pub use disk::{
     UdiskUsage,
 };
 pub use display::{
-    BYTES_PER_PIXEL, Cursor, CursorImage, DisplayHandle, Frame, FrameUpdate, InputHandle,
-    MAX_DISPLAY_SIZE, MIN_DISPLAY_SIZE, PointerButton, Rect, ScreenMirror, linux_key_for_usb_usage,
+    BYTES_PER_PIXEL, Cursor, CursorImage, DisplayHandle, Frame, FrameUpdate, GpuScanout,
+    InputHandle, MAX_DISPLAY_SIZE, MIN_DISPLAY_SIZE, PointerButton, Rect, ScanoutSource,
+    ScreenMirror, linux_key_for_usb_usage,
 };
 pub use gateway::{
     Endpoint, Gateway, GatewayConfig, GatewayPolicy, GatewayRequest, GuestFrame, StreamId,
@@ -216,6 +217,16 @@ mod api_tests {
             DisplayHandle::update_since;
         let _: fn(&DisplayHandle, &mut ScreenMirror) -> Option<Vec<Rect>> =
             DisplayHandle::sync_mirror;
+        let _: fn(&DisplayHandle) -> ScanoutSource = DisplayHandle::scanout_source;
+        let _: fn(&DisplayHandle, &GpuScanout, Rect, &[u8]) -> bool =
+            DisplayHandle::publish_scanout;
+        let scanout = GpuScanout {
+            resource: 1,
+            rect: Rect::default(),
+            generation: 1,
+            damage: Rect::default(),
+        };
+        let _ = [ScanoutSource::Pixels, ScanoutSource::Gpu(scanout)];
         let _: fn() -> ScreenMirror = ScreenMirror::new;
         let _: fn(&ScreenMirror) -> (u32, u32) = ScreenMirror::size;
         let _: fn(&ScreenMirror) -> Option<u64> = ScreenMirror::generation;
@@ -336,6 +347,7 @@ mod api_tests {
                 level: 0,
                 region,
                 token: 1,
+                bytes: 4,
             },
             GpuCommand::Submit {
                 context: 1,

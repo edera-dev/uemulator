@@ -12,8 +12,17 @@
 //! would signal a 3D fence the renderer has not reached.
 //!
 //! 2D resources keep their CPU path. A context may attach one (Linux attaches every GEM object
-//! of a file to its context, the fbdev console's dumb buffer included), but the renderer never
-//! hears of it: nothing yet copies a 2D image to the renderer.
+//! of a file to its context, the fbdev console's dumb buffer included) and then name it in its
+//! stream, to sample it or draw into it, so while any context has it attached the renderer holds
+//! a copy: a 2D texture created at the first attach with the pixels the device has, and every
+//! `TRANSFER_TO_HOST_2D` after that forwarded too (`mirrored`). The last detach, the context's
+//! destruction or `RESOURCE_UNREF` destroys the copy. QEMU sidesteps this by creating every 2D
+//! resource inside virglrenderer as well. The copy only goes one way: what a context draws into
+//! a dumb buffer does not come back to the device's pixels, as with QEMU, whose 2D scanout reads
+//! virglrenderer's copy instead.
+//!
+//! The scanout: a 3D resource on it is the renderer's to show, and the `DisplayHandle` is told
+//! (`ScanoutSource::Gpu`), with every flush of it.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 
@@ -21,9 +30,9 @@ use super::formats::{self, Layout};
 use super::{
     BackingCursor, BackingEntry, Chain, GuestMem, HEADER_BYTES, Header, Queue,
     RESP_ERR_INVALID_PARAMETER, RESP_ERR_INVALID_RESOURCE_ID, RESP_ERR_OUT_OF_MEMORY,
-    RESP_ERR_UNSPEC, RESP_OK_NODATA, u32_at, u64_at,
+    RESP_ERR_UNSPEC, RESP_OK_NODATA, Resource, u32_at, u64_at,
 };
-use crate::display::{MAX_HEIGHT, MAX_WIDTH, Rect};
+use crate::display::{DisplayHandle, MAX_HEIGHT, MAX_WIDTH, Rect};
 use crate::gpu::{GpuBox, GpuCommand, GpuCompletion, GpuLink, GpuResource};
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -73,6 +82,20 @@ const TARGET_TEXTURE_3D: u32 = 3;
 const TARGET_CUBE_ARRAY: u32 = 8;
 /// Most samples per pixel of a multisampled resource.
 const MAX_SAMPLES: u32 = 32;
+const TARGET_TEXTURE_2D: u32 = 2;
+/// `VIRGL_BIND_*` (virglrenderer's `src/virgl_hw.h`) a 2D resource's copy is created with: QEMU
+/// gives its 2D resources only `RENDER_TARGET`; a context may sample a dumb buffer as well.
+const VIRGL_BIND_RENDER_TARGET: u32 = 1 << 1;
+const VIRGL_BIND_SAMPLER_VIEW: u32 = 1 << 3;
+/// `VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP`: row 0 of the resource is the top of the picture. True of
+/// every 2D resource (a dumb buffer is a framebuffer in memory order); a GL renderer's own row 0
+/// is the bottom, so it flips such a resource when it shows it, not when it samples it.
+const RESOURCE_FLAG_Y_0_TOP: u32 = 1 << 0;
+/// Largest `WriteResource` payload queued in one piece; a bigger transfer goes as several
+/// (`push_write`). A host forwards each command as one record, and one larger than its ring
+/// could never be sent (the web build's is 48 MiB); smaller pieces also let the ring drain while
+/// the rest is copied in.
+const MAX_WRITE_BYTES: usize = 4 << 20;
 
 /// Where a transfer's box lies in a resource's backing, as virglrenderer resolves it
 /// (`check_iov_bounds`): block row `r` of layer `z` starts at `offset + z * layer_stride +
@@ -168,12 +191,17 @@ pub(super) struct Accel {
     outgoing: Vec<GpuCommand>,
     /// The control queue was left unpopped because the renderer was behind.
     stalled: bool,
+    /// 2D resources some context has attached, of which the renderer holds a copy.
+    mirrored: BTreeSet<u32>,
+    /// `MAX_WRITE_BYTES`, smaller in tests.
+    pub(super) max_write_bytes: usize,
+    display: DisplayHandle,
 }
 
 impl Accel {
     /// Tells the renderer to start over: a new device (the link may have served one before a
     /// reboot) or a reset one.
-    pub fn new(link: GpuLink) -> Accel {
+    pub fn new(link: GpuLink, display: DisplayHandle) -> Accel {
         link.push(vec![GpuCommand::Reset]);
         Accel {
             link,
@@ -185,6 +213,9 @@ impl Accel {
             scanout: None,
             outgoing: Vec::new(),
             stalled: false,
+            mirrored: BTreeSet::new(),
+            max_write_bytes: MAX_WRITE_BYTES,
+            display,
         }
     }
 
@@ -252,14 +283,17 @@ impl Accel {
         body: &[u8],
         chain: &Chain,
         mem: &GuestMem,
-        is_2d_resource: impl Fn(u32) -> bool,
+        resources_2d: &BTreeMap<u32, Resource>,
     ) -> u32 {
         let context = header.context_id;
         match header.command {
             CMD_CTX_CREATE => self.create_context(context, body),
             CMD_CTX_DESTROY => match self.contexts.remove(&context) {
-                Some(_) => {
+                Some(attached) => {
                     self.outgoing.push(GpuCommand::DestroyContext { context });
+                    for resource in attached {
+                        self.drop_unattached_mirror(resource);
+                    }
                     RESP_OK_NODATA
                 }
                 None => RESP_ERR_INVALID_CONTEXT_ID,
@@ -270,13 +304,20 @@ impl Accel {
                 let Some(attached) = self.contexts.get_mut(&context) else {
                     return RESP_ERR_INVALID_CONTEXT_ID;
                 };
-                if !is_3d && !is_2d_resource(resource) {
+                let resource_2d = resources_2d.get(&resource);
+                if !is_3d && resource_2d.is_none() {
                     return RESP_ERR_INVALID_RESOURCE_ID;
                 }
-                if attached.insert(resource) && is_3d {
-                    self.outgoing
-                        .push(GpuCommand::AttachResource { context, resource });
+                if !attached.insert(resource) {
+                    return RESP_OK_NODATA;
                 }
+                if let Some(image) = resource_2d
+                    && self.mirrored.insert(resource)
+                {
+                    self.mirror(resource, image);
+                }
+                self.outgoing
+                    .push(GpuCommand::AttachResource { context, resource });
                 RESP_OK_NODATA
             }
             CMD_CTX_DETACH_RESOURCE => {
@@ -284,17 +325,95 @@ impl Accel {
                 let Some(attached) = self.contexts.get_mut(&context) else {
                     return RESP_ERR_INVALID_CONTEXT_ID;
                 };
-                if attached.remove(&resource) && self.resources.contains_key(&resource) {
+                if attached.remove(&resource)
+                    && (self.resources.contains_key(&resource) || self.mirrored.contains(&resource))
+                {
                     self.outgoing
                         .push(GpuCommand::DetachResource { context, resource });
+                    self.drop_unattached_mirror(resource);
                 }
                 RESP_OK_NODATA
             }
-            CMD_RESOURCE_CREATE_3D => self.create_resource(body, is_2d_resource),
+            CMD_RESOURCE_CREATE_3D => {
+                self.create_resource(body, |id| resources_2d.contains_key(&id))
+            }
             CMD_TRANSFER_TO_HOST_3D => self.transfer_to_host(context, body, mem),
             CMD_TRANSFER_FROM_HOST_3D => self.transfer_from_host(context, body),
             CMD_SUBMIT_3D => self.submit(context, body, chain, mem),
             _ => RESP_ERR_UNSPEC,
+        }
+    }
+
+    /// Hands the renderer a copy of 2D resource `id`: a 2D texture in the same format (the
+    /// eight 2D formats have the same numbers as virgl's) and the pixels the device holds.
+    fn mirror(&mut self, id: u32, image: &Resource) {
+        self.outgoing.push(GpuCommand::CreateResource(GpuResource {
+            id,
+            target: TARGET_TEXTURE_2D,
+            format: image.format,
+            bind: VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
+            width: image.width,
+            height: image.height,
+            depth: 1,
+            array_size: 1,
+            last_level: 0,
+            samples: 0,
+            flags: RESOURCE_FLAG_Y_0_TOP,
+        }));
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width: image.width,
+            height: image.height,
+        };
+        self.write_mirror(id, image.format, whole, image.pixels.clone());
+    }
+
+    fn write_mirror(&mut self, id: u32, format: u32, rect: Rect, data: Vec<u8>) {
+        // Every 2D format is in the table (`formats.rs`); `create_2d` accepts no other.
+        let Some(layout) = formats::layout(format) else {
+            return;
+        };
+        let region = GpuBox {
+            x: rect.x,
+            y: rect.y,
+            z: 0,
+            width: rect.width,
+            height: rect.height,
+            depth: 1,
+        };
+        // Context 0: the device's own upload, not one a guest context asked for.
+        push_write(
+            &mut self.outgoing,
+            0,
+            id,
+            0,
+            region,
+            data,
+            layout,
+            self.max_write_bytes,
+        );
+    }
+
+    /// `TRANSFER_TO_HOST_2D` wrote `data` (the rectangle's packed rows) into a 2D resource: the
+    /// renderer's copy, if it has one, gets them too.
+    pub fn write_2d(&mut self, id: u32, format: u32, rect: Rect, data: Vec<u8>) {
+        if self.mirrored.contains(&id) {
+            self.write_mirror(id, format, rect, data);
+        }
+    }
+
+    /// Destroys the renderer's copy of 2D resource `id` once no context has it attached.
+    fn drop_unattached_mirror(&mut self, id: u32) {
+        if self.mirrored.contains(&id)
+            && !self
+                .contexts
+                .values()
+                .any(|attached| attached.contains(&id))
+        {
+            self.mirrored.remove(&id);
+            self.outgoing
+                .push(GpuCommand::DestroyResource { resource: id });
         }
     }
 
@@ -546,13 +665,17 @@ impl Accel {
         if !read_ok {
             return RESP_ERR_UNSPEC;
         }
-        self.outgoing.push(GpuCommand::WriteResource {
+        let layout = resource.layout;
+        push_write(
+            &mut self.outgoing,
             context,
-            resource: id,
-            level: u32_at(body, TRANSFER_LEVEL),
+            id,
+            u32_at(body, TRANSFER_LEVEL),
             region,
             data,
-        });
+            layout,
+            self.max_write_bytes,
+        );
         RESP_OK_NODATA
     }
 
@@ -569,6 +692,7 @@ impl Accel {
             return RESP_ERR_INVALID_PARAMETER;
         };
         let token = self.link.next_sequence();
+        let bytes = placement.packed_bytes();
         self.reads.insert(
             token,
             PendingRead {
@@ -582,6 +706,7 @@ impl Accel {
             level: u32_at(body, TRANSFER_LEVEL),
             region,
             token,
+            bytes,
         });
         RESP_OK_NODATA
     }
@@ -616,6 +741,7 @@ impl Accel {
             return RESP_ERR_INVALID_PARAMETER;
         }
         self.scanout = Some(id);
+        self.display.set_gpu_scanout(id, rect);
         self.outgoing.push(GpuCommand::SetScanout {
             scanout: 0,
             resource: id,
@@ -624,9 +750,11 @@ impl Accel {
         RESP_OK_NODATA
     }
 
-    /// The scanout went to a 2D resource or off: the renderer stops showing its resource.
+    /// The scanout went to a 2D resource or off: the renderer stops showing its resource. The
+    /// caller presents or blanks the screen.
     pub fn leave_scanout(&mut self) {
         if self.scanout.take().is_some() {
+            self.display.set_pixel_source();
             self.outgoing.push(GpuCommand::SetScanout {
                 scanout: 0,
                 resource: 0,
@@ -644,6 +772,7 @@ impl Accel {
             return RESP_ERR_INVALID_PARAMETER;
         }
         if self.scanout == Some(id) {
+            self.display.gpu_flush(id, rect);
             self.outgoing.push(GpuCommand::Flush { resource: id, rect });
         }
         RESP_OK_NODATA
@@ -666,10 +795,20 @@ impl Accel {
         RESP_OK_NODATA
     }
 
-    /// A resource of either kind is gone: no context has it attached any more.
+    pub fn is_scanout(&self, id: u32) -> bool {
+        self.scanout == Some(id)
+    }
+
+    /// A resource of either kind is gone: no context has it attached any more, and the
+    /// renderer's copy of a 2D one goes with it (virglrenderer detaches a resource it destroys
+    /// from every context itself).
     pub fn forget(&mut self, id: u32) {
         for attached in self.contexts.values_mut() {
             attached.remove(&id);
+        }
+        if self.mirrored.remove(&id) {
+            self.outgoing
+                .push(GpuCommand::DestroyResource { resource: id });
         }
     }
 
@@ -756,7 +895,109 @@ impl Accel {
     /// The driver reset the device. Held responses are dropped without touching guest memory
     /// (the driver no longer owns those buffers); the renderer starts over.
     pub fn reset(&mut self) {
-        *self = Accel::new(self.link.clone());
+        let max_write_bytes = self.max_write_bytes;
+        *self = Accel::new(self.link.clone(), self.display.clone());
+        self.max_write_bytes = max_write_bytes;
+    }
+}
+
+/// Queues the packed bytes of `region` as `WriteResource`s of at most `max_bytes` each, in
+/// packed order: whole layers when one fits, else bands of whole block rows, else (a single
+/// block row past the limit, a large buffer) runs of whole blocks. Every piece's box starts on
+/// a block boundary of the original, so a renderer can upload each as it is.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_write(
+    outgoing: &mut Vec<GpuCommand>,
+    context: u32,
+    resource: u32,
+    level: u32,
+    region: GpuBox,
+    data: Vec<u8>,
+    layout: Layout,
+    max_bytes: usize,
+) {
+    let row_bytes = layout.row_bytes(region.width.max(1)) as usize;
+    let rows = layout.rows(region.height.max(1)) as usize;
+    let layer_bytes = row_bytes * rows;
+    // Empty extents count as one (`placement`); such a box is never split.
+    let empty = region.width == 0 || region.height == 0 || region.depth == 0;
+    if data.len() <= max_bytes || empty || layer_bytes * region.depth as usize != data.len() {
+        outgoing.push(GpuCommand::WriteResource {
+            context,
+            resource,
+            level,
+            region,
+            data,
+        });
+        return;
+    }
+    let mut piece = |region: GpuBox, bytes: &[u8]| {
+        outgoing.push(GpuCommand::WriteResource {
+            context,
+            resource,
+            level,
+            region,
+            data: bytes.to_vec(),
+        });
+    };
+    // Extent of `count` blocks of `block` pixels from block `first`, within `total` pixels.
+    let span = |first: usize, count: usize, block: u32, total: u32| {
+        let start = first as u32 * block;
+        (start, (count as u32 * block).min(total - start))
+    };
+    if layer_bytes <= max_bytes {
+        let per_piece = max_bytes / layer_bytes;
+        for first in (0..region.depth as usize).step_by(per_piece) {
+            let count = per_piece.min(region.depth as usize - first);
+            let at = first * layer_bytes;
+            let sub = GpuBox {
+                z: region.z + first as u32,
+                depth: count as u32,
+                ..region
+            };
+            piece(sub, &data[at..at + count * layer_bytes]);
+        }
+        return;
+    }
+    for layer in 0..region.depth as usize {
+        let layer_start = layer * layer_bytes;
+        let z = region.z + layer as u32;
+        if row_bytes <= max_bytes {
+            let per_piece = max_bytes / row_bytes;
+            for first in (0..rows).step_by(per_piece) {
+                let count = per_piece.min(rows - first);
+                let (y, height) = span(first, count, layout.height, region.height);
+                let at = layer_start + first * row_bytes;
+                let sub = GpuBox {
+                    y: region.y + y,
+                    height,
+                    z,
+                    depth: 1,
+                    ..region
+                };
+                piece(sub, &data[at..at + count * row_bytes]);
+            }
+            continue;
+        }
+        let blocks = row_bytes / layout.bytes as usize;
+        let per_piece = (max_bytes / layout.bytes as usize).max(1);
+        for row in 0..rows {
+            let (y, height) = span(row, 1, layout.height, region.height);
+            for first in (0..blocks).step_by(per_piece) {
+                let count = per_piece.min(blocks - first);
+                let (x, width) = span(first, count, layout.width, region.width);
+                let at = layer_start + row * row_bytes + first * layout.bytes as usize;
+                let sub = GpuBox {
+                    x: region.x + x,
+                    width,
+                    y: region.y + y,
+                    height,
+                    z,
+                    depth: 1,
+                };
+                piece(sub, &data[at..at + count * layout.bytes as usize]);
+            }
+        }
     }
 }
 
