@@ -902,3 +902,90 @@ fn prefetches_change_nothing_and_stay_inline() {
         }
     }
 }
+
+/// Adjacent pushes and pops, which the aarch64 generator pairs into `stp`/`ldp`
+/// (`Gen::try_stack_pair`): pinned and unpinned registers, `pop rdx; pop rdx` (the second write
+/// wins), runs of three, rsp next to a pair (never paired), at every stack alignment and with
+/// the pair straddling a page. The first `push rax; pop rax` fills the TLB so later pairs take
+/// the fast path.
+#[test]
+fn paired_pushes_and_pops_match_the_interpreter() {
+    // push rax; pop rax; push rbx; push r12; push rax; push r15; pop r13; pop rcx; pop rdx;
+    // pop rdx; push rsi; push rsi; pop r8; pop r9; push rbx; push rsp; pop rax; pop r10;
+    // push r14; push rdi; pop rbp; pop r11; hlt
+    const PUSHES_AND_POPS: [u8; 31] = [
+        0x50, 0x58, 0x53, 0x41, 0x54, 0x50, 0x41, 0x57, 0x41, 0x5d, 0x59, 0x5a, 0x5a, 0x56, 0x56,
+        0x41, 0x58, 0x41, 0x59, 0x53, 0x54, 0x58, 0x41, 0x5a, 0x41, 0x56, 0x57, 0x5d, 0x41, 0x5b,
+        0xf4,
+    ];
+    const PAGE_BYTES: u64 = 4096;
+    let page = (STACK_TOP - PAGE_BYTES) & !(PAGE_BYTES - 1);
+    // Aligned, 8 off, odd, a pair across the page boundary, pops across it.
+    for rsp in [
+        STACK_TOP - 0x100,
+        STACK_TOP - 0x108,
+        STACK_TOP - 0x103,
+        page + 0x18,
+        page + 0x8,
+        page - 0x10,
+    ] {
+        check_with(&PUSHES_AND_POPS, |harness| {
+            seed_registers_and_memory(harness);
+            harness.cpu.gpr[RSP] = rsp;
+        });
+    }
+}
+
+/// A pair whose second slot faults (the page below the first slot, or above for pops, is not
+/// mapped) leaves the first instruction done and reports the fault at the second, rsp included.
+#[test]
+fn a_pair_that_faults_on_its_second_slot_matches_the_interpreter() {
+    use crate::cpu::test_support::{PAGE, PTE_PRESENT_WRITABLE_USER, PageTables};
+    // push rbx; push rcx; hlt and pop rbx; pop rcx; hlt
+    const PUSH_PAIR: [u8; 3] = [0x53, 0x51, 0xf4];
+    const POP_PAIR: [u8; 3] = [0x5b, 0x59, 0xf4];
+    const MAPPED: u64 = 0x7000_0000_1000;
+    for (code, rsp) in [(PUSH_PAIR, MAPPED + 8), (POP_PAIR, MAPPED + PAGE - 8)] {
+        let result = run_checked(&code, |harness| {
+            seed_registers_and_memory(harness);
+            let mut tables = PageTables::new(&mut harness.cpu);
+            let code_page = CODE_BASE & !(PAGE - 1);
+            tables.map_4k(
+                &mut harness.cpu,
+                code_page,
+                code_page,
+                PTE_PRESENT_WRITABLE_USER,
+            );
+            tables.map_4k(&mut harness.cpu, MAPPED, SCRATCH, PTE_PRESENT_WRITABLE_USER);
+            harness.cpu.gpr[RSP] = rsp;
+        });
+        assert!(
+            matches!(result.interpreter_stop, Stop::Fault { .. }),
+            "{:?}",
+            result.interpreter_stop
+        );
+    }
+}
+
+/// A push pair that writes the instructions right after it: code pages miss the write tag, so
+/// the pushes run one at a time, each followed by its self-modification check, and the new
+/// bytes run (`mov al, 7; hlt` over `mov al, 1; hlt`).
+#[test]
+fn a_push_pair_over_the_following_code_runs_the_new_code() {
+    // push rbx; push rcx; mov al, 1; hlt; 12 x nop
+    const PAIR_THEN_CODE: [u8; 18] = [
+        0x53, 0x51, 0xb0, 0x01, 0xf4, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90,
+    ];
+    // mov al, 7; hlt; nops, as the bytes the second push (rcx) stores lowest.
+    const NEW_CODE: u64 = 0x9090_9090_90f4_07b0;
+    const NOPS: u64 = 0x9090_9090_9090_9090;
+    const PAIR_BYTES: u64 = 2;
+    let result = check_with(&PAIR_THEN_CODE, |harness| {
+        seed_registers_and_memory(harness);
+        harness.cpu.gpr[RSP] = CODE_BASE + PAIR_BYTES + 16;
+        harness.cpu.gpr[RCX] = NEW_CODE;
+        harness.cpu.gpr[RBX] = NOPS;
+    });
+    assert_eq!(result.interpreter.cpu.gpr[RAX] & 0xff, 7);
+}

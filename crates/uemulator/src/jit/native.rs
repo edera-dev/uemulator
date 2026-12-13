@@ -1647,6 +1647,47 @@ mod tests {
         );
     }
 
+    /// Two pushes and two pops become one `stp` and one `ldp`, but not with ordered memory, where
+    /// a pair would give up x86's store order.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn push_and_pop_pairs_are_one_access_only_without_ordered_memory() {
+        // push rbx; push rcx; pop rdx; pop rsi; hlt
+        const PAIRS_THEN_HLT: [u8; 5] = [0x53, 0x51, 0x5a, 0x5e, 0xf4];
+        const PAIR_OFFSET_MASK: u32 = 0xffc0_0000;
+        const STP_OFFSET_64: u32 = 0xa900_0000;
+        const LDP_OFFSET_64: u32 = 0xa940_0000;
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&PAIRS_THEN_HLT);
+        let mut jit = new_jit();
+        translate_at_code_base(&mut jit, &mut cpu);
+        let block = &jit.state().blocks[0];
+        let start = CODE_BASE & PAGE_MASK;
+        let rips: Vec<u64> = (0..5).map(|offset| start + offset).collect();
+        let pairs = |ordered: bool| {
+            let compiled = arch::compile_block(
+                block.link_addr,
+                &jit.shared.segment_addrs[0],
+                &block._insns,
+                &rips,
+                start + 5,
+                ordered,
+                &|_| None,
+            );
+            let (words, _) = compiled.code.as_chunks::<4>();
+            let count = |pattern: u32| {
+                words
+                    .iter()
+                    .filter(|word| u32::from_le_bytes(**word) & PAIR_OFFSET_MASK == pattern)
+                    .count()
+            };
+            (count(STP_OFFSET_64), count(LDP_OFFSET_64))
+        };
+        // Exactly one of each: the prologue and the other stubs are not in a block's code.
+        assert_eq!(pairs(false), (1, 1));
+        assert_eq!(pairs(true), (0, 0));
+    }
+
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn ordered_guest_loads_are_rcpc_acquires_where_the_host_has_them() {
