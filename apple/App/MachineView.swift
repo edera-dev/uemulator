@@ -485,6 +485,7 @@ final class MachineModel: ObservableObject, ScreenInput {
         settings.disks = definition.disks
         settings.nvram = store.nvram(name)
         settings.jitCache = store.jitCache(name)
+        settings.webJitCache = store.webJitCache(name)
         settings.jitCacheMib = UInt32(clamping: definition.jitCacheMib)
         settings.memoryMib = UInt32(clamping: definition.memoryMib)
         settings.cpus = UInt32(clamping: definition.cpus)

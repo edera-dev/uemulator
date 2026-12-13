@@ -239,6 +239,11 @@ async function boot(settings) {
     })),
     // The machine's nvram.kv: read whole at the start, written back with synchronous POSTs.
     nvram: settings.nvram ? { url: new URL(settings.nvram, location.href).href, retryUnreachable: true } : null,
+    // The machine's jit-cache-wasm.bin (docs/plans/40-jit-persistence.md): read whole at the
+    // start, replaced with `replace=1` posts like the NVRAM's.
+    jitCache: settings.jitCache
+      ? { mib: settings.jitCache.mib, url: { url: new URL(settings.jitCache.url, location.href).href, retryUnreachable: true } }
+      : null,
     // Written by offset into a temporary the app renames on `finish=1`, and read by range; the
     // resume's is deleted on `consumed=1` (worker.js `host_snapshot_*`).
     snapshot: {

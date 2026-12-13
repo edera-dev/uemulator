@@ -13,6 +13,8 @@ import UIKit
 //                  engine's store writes it back through the loopback server)
 //   jit-cache.bin  the native JIT's compiled code, kept between runs (docs/plans/40-jit-persistence.md);
 //                  the CLI's file, so either can boot the machine warm
+//   jit-cache-wasm.bin  the WebKit engine's: which code its wasm JIT compiled (`jit/wasm_persist.rs`),
+//                  under the same size setting; a format of its own, hence a file of its own
 //   artifacts/     an installer's kernel and initramfs under the CLI's names (`Distro`), or a
 //                  kernel and initramfs to boot directly ("kernel", "initrd")
 //   hypervisor     the image `hypervisor` names, as the CLI keeps it
@@ -141,6 +143,7 @@ final class MachineStore: ObservableObject {
     private static let sidecarFile = "app.json"
     private static let nvramFile = "nvram.kv"
     private static let jitCacheFile = "jit-cache.bin"
+    private static let webJitCacheFile = "jit-cache-wasm.bin"
     private static let artifacts = "artifacts"
     private static let hypervisorFile = "hypervisor"
     private static let snapshotFile = "suspended.snapshot"
@@ -173,6 +176,7 @@ final class MachineStore: ObservableObject {
     func directory(_ name: String) -> URL { root.appendingPathComponent(name) }
     func nvram(_ name: String) -> URL { directory(name).appendingPathComponent(Self.nvramFile) }
     func jitCache(_ name: String) -> URL { directory(name).appendingPathComponent(Self.jitCacheFile) }
+    func webJitCache(_ name: String) -> URL { directory(name).appendingPathComponent(Self.webJitCacheFile) }
     func hypervisor(_ name: String) -> URL { directory(name).appendingPathComponent(Self.hypervisorFile) }
     func snapshot(_ name: String) -> URL { directory(name).appendingPathComponent(Self.snapshotFile) }
     private func snapshotRecord(_ name: String) -> URL { directory(name).appendingPathComponent(Self.snapshotRecordFile) }

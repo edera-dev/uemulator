@@ -134,6 +134,8 @@ struct MachineSettings {
     // Native engine only.
     var jitCache: URL?
     var jitCacheMib: UInt32 = 0
+    // The WebKit engine's (`jit-cache-wasm.bin`), under the same size.
+    var webJitCache: URL?
     // Where `suspend` writes the machine's snapshot, and one to resume from instead of booting
     // (deleted by the engine once the machine runs again: its disks then move on).
     var suspendTo: URL?

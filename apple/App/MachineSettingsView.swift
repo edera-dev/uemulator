@@ -307,7 +307,9 @@ struct MachineSettingsView: View {
         #if os(iOS)
         return "Kept for the Mac: iOS runs the interpreter."
         #else
-        return engine == .native ? "Compiled code kept for the next boot." : "Used by the native engine only."
+        return engine == .native
+            ? "Compiled code kept for the next boot."
+            : "Which code was hot, kept for the next boot; measured no faster on this engine."
         #endif
     }
 
