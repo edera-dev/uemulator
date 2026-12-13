@@ -834,6 +834,50 @@ fn a_flipped_viewport_flips_in_the_shader_and_swaps_the_front_face() {
     assert_eq!(gl.count("front_face(0x901)"), 1);
 }
 
+/// Mesa renders into a texture (an FBO) with a positive viewport scale and flips `front_ccw`
+/// for it, so the same counter-clockwise triangles that face front on the window still face
+/// front here. glmark2's terrain draws every pass this way with back faces culled; taking
+/// `front_ccw` as is culled every triangle and left only the clear colour.
+#[test]
+fn an_unflipped_viewport_keeps_gallium_front_faces_in_y_down_space() {
+    const CULL_BACK: u32 = 2 << 8;
+    const FRONT_CCW: u32 = 1 << 15;
+    let mut setup = triangle_setup(CONSTANT_FRAGMENT_SHADER);
+    let rasterizer = |handle: u32, s0: u32| [handle, s0, float(1.0), 0, 0, float(1.0), 0, 0, 0];
+    setup.submit(
+        Stream::default()
+            .create(ObjectType::Rasterizer, &rasterizer(6, CULL_BACK))
+            .command(Opcode::BindObject, ObjectType::Rasterizer as u8, &[6])
+            .draw(PIPE_PRIM_TRIANGLES, 0, 3, false, 1, 0),
+    );
+    assert_eq!(setup.gl().count("uniform_1i(virgl_flip_y, 0)"), 1);
+    assert_eq!(
+        setup
+            .gl()
+            .find("front_face(")
+            .last()
+            .map(|call| call.as_str()),
+        Some("front_face(0x901)")
+    );
+    setup.submit(
+        Stream::default()
+            .create(
+                ObjectType::Rasterizer,
+                &rasterizer(7, CULL_BACK | FRONT_CCW),
+            )
+            .command(Opcode::BindObject, ObjectType::Rasterizer as u8, &[7])
+            .draw(PIPE_PRIM_TRIANGLES, 0, 3, false, 1, 0),
+    );
+    assert_eq!(
+        setup
+            .gl()
+            .find("front_face(")
+            .last()
+            .map(|call| call.as_str()),
+        Some("front_face(0x900)")
+    );
+}
+
 #[test]
 fn malformed_streams_stop_the_submit_and_fences_still_complete() {
     let mut setup = triangle_setup(CONSTANT_FRAGMENT_SHADER);
