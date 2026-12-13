@@ -1506,6 +1506,37 @@ impl Cpu {
         Ok(())
     }
 
+    /// The fault to report when the read half of a read-modify-write (`is_memory_read_modify_write`)
+    /// faulted with `read_fault`: a page fault is translated again as the write the instruction
+    /// is about to do, page by page in the order `write` takes them, so the error code says W=1
+    /// (and a write-protection or a protection-key reason) as on hardware. Anything else is
+    /// returned unchanged.
+    pub(crate) fn write_intent_fault(
+        &mut self,
+        linear: u64,
+        size: u8,
+        read_fault: Exception,
+    ) -> Exception {
+        if !matches!(
+            read_fault,
+            Exception::Fault {
+                vector: VECTOR_PAGE_FAULT,
+                ..
+            }
+        ) {
+            return read_fault;
+        }
+        let next_page = (linear & !PAGE_OFFSET_MASK).wrapping_add(PAGE_SIZE);
+        let straddles = (linear & PAGE_OFFSET_MASK) + size as u64 > PAGE_SIZE;
+        if let Err(fault) = self.translate(linear, AccessKind::Write, false) {
+            return fault;
+        }
+        if straddles && let Err(fault) = self.translate(next_page, AccessKind::Write, false) {
+            return fault;
+        }
+        read_fault
+    }
+
     pub fn read(&mut self, linear: u64, size: u8) -> ExecResult<u64> {
         self.mem_read(linear, size, false)
     }
