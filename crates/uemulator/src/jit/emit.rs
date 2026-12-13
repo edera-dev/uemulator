@@ -5041,7 +5041,7 @@ impl<'a> Gen<'a> {
                 let form = float_move_mask_form(&insn).unwrap();
                 self.float_move_mask(&insn, form, insn_index, rip);
             }
-            // pinsrb/w/d/q and pextrb/w/d/q, legacy and VEX (`insert_extract`)
+            // pinsrb/w/d/q, pextrb/w/d/q, insertps and extractps (`insert_extract`)
             _ if plain && insert_extract_form(&insn).is_some() => {
                 let form = insert_extract_form(&insn).unwrap();
                 is_store = self.insert_extract(&insn, form, next_rip, insn_index, rip);
@@ -6374,9 +6374,10 @@ impl<'a> Gen<'a> {
         self.live = None;
     }
 
-    /// pinsrb/w/d/q and pextrb/w/d/q (`InsertExtractForm`): one element of the low 128 bits
-    /// with `ins`/`umov`. An extract to a general register writes 32 bits, zero-extended (64
-    /// for pextrq); one to memory stores just the element. Returns whether it stored.
+    /// pinsrb/w/d/q, pextrb/w/d/q, insertps and extractps (`InsertExtractForm`): one element of
+    /// the low 128 bits with `ins`/`umov` (insertps's zero mask as `ins` from `xzr`). An
+    /// extract to a general register writes 32 bits, zero-extended (64 for pextrq); one to
+    /// memory stores just the element. Returns whether it stored.
     fn insert_extract(
         &mut self,
         insn: &Insn,
@@ -6385,6 +6386,7 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) -> bool {
+        const DWORDS: u32 = 2;
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         let element_bytes = 1u8 << form.element_log2;
         let memory = insn.md != MODRM_MOD_REGISTER;
@@ -6400,7 +6402,12 @@ impl<'a> Gen<'a> {
             );
         }
         if form.insert {
-            if !memory {
+            if let (false, Some(element)) = (memory, form.vector_element) {
+                // insertps from a register: before the destination lane is loaded, since
+                // ModRM.rm may be the destination
+                let source = self.lane_source(vector_lane_offset(insn.rm, 0) as u32);
+                self.asm.umov_general(VALUE, source, DWORDS, element);
+            } else if !memory {
                 self.load_gpr(VALUE, insn.rm & GENERAL_REGISTER_MASK);
             } else if self.ordered_memory {
                 self.load_acquire(VALUE, SCRATCH_B, element_bytes);
@@ -6415,6 +6422,9 @@ impl<'a> Gen<'a> {
             self.load_lane(VECTOR_DST, vector);
             self.asm
                 .ins_general(VECTOR_DST, VALUE, form.element_log2, form.index);
+            for element in (0..4).filter(|element| form.zero_mask >> element & 1 != 0) {
+                self.asm.ins_general(VECTOR_DST, XZR, DWORDS, element);
+            }
             self.store_lane(VECTOR_DST, vector_lane_offset(insn.reg, 0) as u32);
             if !form.legacy() {
                 self.zero_vector_lanes(insn.reg, 1);

@@ -1975,8 +1975,9 @@ impl<'a> Gen<'a> {
         self.end_vector_access(opened, index, rip);
     }
 
-    /// pinsrb/w/d/q and pextrb/w/d/q (`InsertExtractForm`): one element of the low 128 bits
-    /// through replace_lane and extract_lane. An insert keeps the rest of its vector source's
+    /// pinsrb/w/d/q, pextrb/w/d/q, insertps and extractps (`InsertExtractForm`): one element
+    /// of the low 128 bits through replace_lane and extract_lane (insertps's zero mask as
+    /// replace_lane with 0). An insert keeps the rest of its vector source's
     /// lane (legacy SSE: the destination's, whose upper lanes it leaves; VEX: vvvv's, the upper
     /// lanes cleared). An extract to a general register writes it whole, zero-extended (the
     /// 32-bit write of pextrb/w/d does too); one to memory stores just the element. Returns
@@ -2006,15 +2007,21 @@ impl<'a> Gen<'a> {
         if form.insert {
             self.c.local_get(CPU);
             self.push_register_lane(form.vector_source(insn), 0);
-            if memory {
-                self.c
-                    .local_get(SLOT)
-                    .mem(load_opcode(element_bytes, false), 0);
+            if let (false, Some(source)) = (memory, form.vector_element) {
+                // insertps from a register: already an i32
+                self.push_register_lane(insn.rm, 0);
+                self.c.extract_lane(simd::I32X4_EXTRACT_LANE, source as u8);
             } else {
-                self.read_reg(insn.rm & GENERAL_REGISTER_MASK, false, 8);
-            }
-            if form.element_log2 != QUADWORDS {
-                self.c.op(op::I32_WRAP_I64);
+                if memory {
+                    self.c
+                        .local_get(SLOT)
+                        .mem(load_opcode(element_bytes, false), 0);
+                } else {
+                    self.read_reg(insn.rm & GENERAL_REGISTER_MASK, false, 8);
+                }
+                if form.element_log2 != QUADWORDS {
+                    self.c.op(op::I32_WRAP_I64);
+                }
             }
             let replace = [
                 simd::I8X16_REPLACE_LANE,
@@ -2023,6 +2030,11 @@ impl<'a> Gen<'a> {
                 simd::I64X2_REPLACE_LANE,
             ][form.element_log2 as usize];
             self.c.extract_lane(replace, element);
+            for zeroed in (0..4).filter(|dword| form.zero_mask >> dword & 1 != 0) {
+                self.c
+                    .i32_const(0)
+                    .extract_lane(simd::I32X4_REPLACE_LANE, zeroed);
+            }
             self.commit_lane(insn, form.element_log2, insn.reg, 0);
             if !form.legacy() {
                 self.zero_vector_lanes(insn.reg, 1);
@@ -7126,7 +7138,7 @@ impl<'a> Gen<'a> {
                 let form = float_move_mask_form(&insn).unwrap();
                 self.float_move_mask(&insn, form, next, index, rip);
             }
-            // pinsrb/w/d/q and pextrb/w/d/q, legacy and VEX (`insert_extract`)
+            // pinsrb/w/d/q, pextrb/w/d/q, insertps and extractps (`insert_extract`)
             _ if plain && self.addrs.simd && insert_extract_form(&insn).is_some() => {
                 let form = insert_extract_form(&insn).unwrap();
                 store = self.insert_extract(&insn, form, next, index, rip);
