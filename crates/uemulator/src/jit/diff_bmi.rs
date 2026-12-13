@@ -137,6 +137,39 @@ fn bextr_extracts_length_bits_from_start() {
     }
 }
 
+/// A flag-writing instruction before bextr in the same block: its deferred flags must not
+/// overwrite what bextr leaves (ZF only, the rest clear).
+#[test]
+fn bextr_after_a_flag_writer_leaves_its_own_flags() {
+    const WRITERS: [&[u8]; 3] = [
+        // sub rdx, rdi / add rdx, rdi / cmp rdx, rdi
+        &[0x48, 0x29, 0xfa],
+        &[0x48, 0x01, 0xfa],
+        &[0x48, 0x39, 0xfa],
+    ];
+    // bextr rax, rcx, rbx; 64-bit then 32-bit
+    const BEXTRS: [&[u8]; 2] = [
+        &[0xc4, 0xe2, 0xe0, 0xf7, 0xc1],
+        &[0xc4, 0xe2, 0x60, 0xf7, 0xc1],
+    ];
+    for writer in WRITERS {
+        for bextr in BEXTRS {
+            for (source, control) in [(u64::MAX, 0x0804), (0x1234_5678_9abc_def0, 0), (0, 0x0804)] {
+                let code = [writer, bextr, &PUSHFQ_POP_R8, &[HLT]].concat();
+                check_with(&code, |harness| {
+                    seed_registers_and_memory(harness);
+                    harness.cpu.gpr[RCX] = source;
+                    harness.cpu.gpr[RBX] = control;
+                    harness.cpu.gpr[RAX] = 0xdead_beef_dead_beef;
+                    // 1 - 2 borrows, and sets SF, CF and AF; the adds overflow and carry
+                    harness.cpu.gpr[RDX] = 1 << 63 | 1;
+                    harness.cpu.gpr[RDI] = 1 << 63 | 2;
+                });
+            }
+        }
+    }
+}
+
 #[test]
 fn andn_and_the_blsr_group_set_flags_from_the_result() {
     const FORMS: [Encodings; 8] = [

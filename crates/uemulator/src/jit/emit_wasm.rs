@@ -7663,8 +7663,10 @@ fn keeps_pending_record(insn: &Insn) -> bool {
         | 0xe9
         | 0xeb
         | 0xc3
-        | 0x1c8..=0x1cf
-        | VEX_BMI_SHIFT_OR_BEXTR => true,
+        | 0x1c8..=0x1cf => true,
+        // shlx, shrx and sarx leave the flags alone; bextr writes `Cpu::eflags` and `RES` itself,
+        // so a record pending before it must be flushed first
+        VEX_BMI_SHIFT_OR_BEXTR => insn.p66 || insn.rep != 0,
         VEX_BMI_MULX => insn.rep == PREFIX_F2,
         // they write `Cpu::eflags` and set `lazy_op` to `Eflags` directly
         KORTEST | KTEST => false,
