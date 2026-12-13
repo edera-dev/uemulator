@@ -73,8 +73,30 @@ The register cache's share of that: packed-fp 5.7 to 4.3, min-max 5.7 to 4.2, sq
 
 ## Next
 
-- Through the cache on x86-64 and wasm too: x86-64's `scalar_float`, `partial_move`, `whole_vector`, movd/movq, vzeroupper and `vector_shift`, and wasm's moves, `partial_move` and `whole_vector`, still empty it.
-- Keep the cache across blocks a loop chains to itself, which is where min-max loses (a slot set that the loop head expects, reloaded at entry).
-- The aarch64 instructions that write a lane with general registers (movd, movq, movlpd and friends) drop only that lane's slot (`lane_written_in_memory`); the remaining vector forms the cache does not know (pinsrw, the AES and CLMUL helpers) still empty it.
-- x86-64 hosts: VEX/EVEX host encodings for 256- and 512-bit lanes when the host has AVX2/AVX-512 (detected like FMA), instead of 128-bit pieces.
-- EVEX compares into opmasks, vptestm, vpternlog, broadcasts (EVEX.b), variable shifts, pmovzx/sx, pinsr/pextr, movmskps/pd.
+Each item names where the work goes and how to know it is right. The method throughout: the interpreter is the oracle, so a new form gets cases in `diff_lanes.rs` or `diff_float.rs` (and the inline assertion in `the_lane_forms_run_without_the_interpreter` or `the_float_forms_run_without_the_interpreter`), and a new cache path gets an instruction in `diff_vector_cache.rs`'s generator; then remove each new check once and watch a test fail. Run the corpus on all three backends: natively on aarch64, `--target x86_64-apple-darwin` (Rosetta, no FMA3 or AVX), and `--target wasm32-wasip1` (CLAUDE.md).
+
+### Coverage of the register cache
+
+- x86-64 (`emit_x64.rs`): `scalar_float`, `partial_move`, `whole_vector`, movd/movq, vzeroupper and `vector_shift` still empty the cache. Port what aarch64 did in 028e4d0, a488193, 72176f4 and 616a2e8: register sources through `lane_source`/`load_lane`, results through `store_lane`, and an instruction that writes a lane with general registers calls the equivalent of `lane_written_in_memory` (drop that slot, set `uses_vector_cache`). A path that only reads xmm from `Cpu` is already safe (write-through) and just sets `uses_vector_cache`. `diff_vector_cache.rs` already generates all of these.
+- wasm (`emit_wasm.rs`): `vector_move`, `movq`, `partial_move`, `vzero`, `whole_vector` and the i64 copy moves. Same pattern. Gains there are small (V8 forwards the store), so do this after x86-64.
+- `leaves_vector_registers_alone` has three copies (emit.rs, emit_x64.rs, emit_wasm.rs) because `emit.rs` builds only on aarch64; move one copy to `vector.rs` (built everywhere) and delete the others.
+- Across blocks. Today every block starts with an empty cache, so a loop whose body is one block (the min-max bench, most string functions) reloads its lanes every iteration, and on x86-64 the min-max bench got slightly slower (13.3 to 14.3 ns under Rosetta) from the extra slot copies. Option: when a block ends in a jump back to its own start (`chain_exit` to the block's own entry), emit a second entry point after the reloads of the slots live at the jump, and patch the self-link to it; the cache state at the jump must equal the one the entry assumes, so compute the set at the end of compilation and emit the reload block then. A self-loop that goes through a slow path's reload is fine (slow paths reload). Measure with min-max and avx2-strlen before keeping it.
+
+### Forms still interpreted or on the old paths
+
+- EVEX compares into opmasks (`vcmpps k`, `vpcmp*`), vptestm/vptestnm: the lane engine's `EvexKind` has no opmask destination. Add one (the result is a lane-wise mask packed into a `k` register, `Cpu::opmask`), then lower `fcmeq`-and-pack on aarch64 (`shrn`/`umov`), `movmskps` or `vpmovmskb` on x86-64, `bitmask` on wasm.
+- vpternlog: one `Shuffle`-like table per immediate (256 truth tables); aarch64 can do any of them as at most three of `and/orr/eor/bic/bsl`, x86-64 the same on SSE2, wasm with `v128.bitselect`. Generate the sequence from the immediate at compile time.
+- EVEX.b broadcasts and embedded rounding: `evex_lane_form` returns `None`. Broadcasts are a load of one element duplicated (`ld1r`, `movddup`/`pshufd`, `v128.load32_splat`); embedded rounding needs the MXCSR guard replaced by the instruction's own rounding mode, so only `{rn-sae}` can be host-exact.
+- Variable shifts (vpsllv/vpsrlv/vpsrav), pmovzx/pmovsx, pinsr/pextr (pinsrw today empties the cache and runs through its own path), movmskps/pd.
+- FMA on wasm is interpreted by design: wasm has no fused multiply-add with one rounding outside relaxed SIMD, whose results may differ between engines. Leave it unless a deterministic `f64x2.fma` lands.
+- AES, CLMUL and the non-native `whole_vector` forms call a helper per instruction. aarch64 has `aese`/`aesmc` and `pmull`; x86-64 has AES-NI and PCLMULQDQ when the host has them (detect like FMA, `HostVectorFeatures`).
+
+### Wider host vectors
+
+- x86-64 hosts with AVX2 or AVX-512: the backend runs every guest 256/512-bit lane as 128-bit pieces through SSE2 encodings. Detect AVX2 and AVX-512 in `HostVectorFeatures` (as `fma` is), add the VEX and EVEX host encodings to `x64.rs` (check the bytes against an assembler, as `lane_engine_vector_forms_match_the_assembler` does on aarch64), and widen the cache slots to ymm/zmm. Rosetta runs none of this, so only CI (GitHub's Linux x86-64 runners, which normally have FMA3 and AVX2) and a real x86 machine test it; say so in the PR.
+
+### Checks not yet done
+
+- The x86-64 FMA path (`fma231` encodings, used only with host FMA3) has never run on this machine: Rosetta lacks FMA3. CI's Linux runner, when its CPU has FMA3 (GitHub's normally do), runs `diff_float` with it; read that job's log for the FMA tables after changing it.
+- Mutation checks of the packed conversions on aarch64 that were not finished: DoubleToInt limit at 2^31, SingleToDouble NaN bound, swapping FCVTZS and FCVTNS, the truncating guard removed, SINGLE_TWO_POW_31 off by one ulp, the denormal `bic` removed, Compare Less lowered as FCMGE, Always lowered as zero, and the `!rounds` NaN check disabled. Each must make `packed_conversions_match_the_interpreter` or `compares_match_the_interpreter` fail.
+- `node hack/wasm/boot.mjs` on a real kernel with the wasm build (`hack/web.sh` first), to time the cache and float forms on a whole boot, and a `--verify` boot through a real userland that uses AVX2 (the Debian installer boots in lockstep without a divergence, but uses little vector code).
