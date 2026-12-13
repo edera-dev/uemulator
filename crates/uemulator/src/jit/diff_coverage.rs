@@ -252,6 +252,47 @@ fn unaligned_vectors_stay_inline_with_ordered_memory() {
     }
 }
 
+/// Misaligned general-register accesses with threads' ordering: inside one 16-byte granule they
+/// may stay inline where the host's `ldapr`/`stlr` take them (FEAT_LSE2, `host_has_lse2`), and
+/// across one they must go to the interpreter (the host faults). Both agree with it either way,
+/// for every base alignment.
+#[test]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn misaligned_scalar_accesses_match_the_interpreter_with_ordered_memory() {
+    // mov rax, [rbx+3]; mov [rbx+5], rcx; mov edx, [rbx+13]; mov [rbx+15], si
+    // add [rbx+9], edi; mov r8w, [rbx+17]; mov [rbx+30], rax; mov r9, [rbx+33]; hlt
+    const MISALIGNED: [u8; 32] = [
+        0x48, 0x8b, 0x43, 0x03, 0x48, 0x89, 0x4b, 0x05, 0x8b, 0x53, 0x0d, 0x66, 0x89, 0x73, 0x0f,
+        0x01, 0x7b, 0x09, 0x66, 0x44, 0x8b, 0x43, 0x11, 0x48, 0x89, 0x43, 0x1e, 0x4c, 0x8b, 0x4b,
+        0x21, 0xf4,
+    ];
+    const BASE_SHIFTS: u64 = 16;
+    let code = warmed(&MISALIGNED);
+    for shift in 0..BASE_SHIFTS {
+        let prepare = |harness: &mut Harness| {
+            setup(harness, 1);
+            harness.cpu.gpr[3] += shift;
+            harness.cpu.ordered_memory = true;
+        };
+        let mut interpreter = Harness::new(&code);
+        prepare(&mut interpreter);
+        assert_eq!(interpreter.run(1000), Stop::Halted, "shift {shift}");
+        let mut jitted = Harness::new(&code);
+        if !jitted.enable_jit() {
+            return;
+        }
+        prepare(&mut jitted);
+        jitted.cpu.jit.as_mut().unwrap().set_ordered_memory(true);
+        assert_eq!(jitted.run(1000), Stop::Halted, "shift {shift}");
+        assert_eq!(jitted.snapshot(), interpreter.snapshot(), "shift {shift}");
+        assert_eq!(
+            jitted.read(SCRATCH, 0x1000),
+            interpreter.read(SCRATCH, 0x1000),
+            "shift {shift}"
+        );
+    }
+}
+
 /// Like `run_table` for snippets put together from pieces; with `may_fault` a snippet may also
 /// end in an exception (a #DE), as long as both engines raise the same one at the same place.
 fn run_cases(cases: &[(&str, Vec<u8>)], may_fault: bool) {
