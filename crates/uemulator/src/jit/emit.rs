@@ -5299,13 +5299,20 @@ impl<'a> Gen<'a> {
                 self.refuse_unless_ordinary(VALUE, double, false, slow);
                 // |x| below 2^(bits - 1), or 2^(bits - 2) when rounding can carry it up a unit.
                 let limit_exponent = 8 * form.integer_bytes as u64 - if truncate { 1 } else { 2 };
+                // The biased exponent and the fraction width of each format; the value's sign bit
+                // is shifted out first (by 1 for a double, by 33 for a single in the low word).
+                const DOUBLE_EXPONENT_BIAS: u64 = 1023;
+                const DOUBLE_FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
+                const SINGLE_EXPONENT_BIAS: u64 = 127;
+                const SINGLE_FRACTION_BITS: u32 = f32::MANTISSA_DIGITS - 1;
+                const SINGLE_SHIFT: u32 = u64::BITS - 31;
                 let limit = if double {
-                    (1023 + limit_exponent) << 52 << 1
+                    (DOUBLE_EXPONENT_BIAS + limit_exponent) << DOUBLE_FRACTION_BITS << 1
                 } else {
-                    (127 + limit_exponent) << 23 << 33
+                    (SINGLE_EXPONENT_BIAS + limit_exponent) << SINGLE_FRACTION_BITS << SINGLE_SHIFT
                 };
                 self.asm
-                    .lsl_imm(SCRATCH_A, VALUE, if double { 1 } else { 33 });
+                    .lsl_imm(SCRATCH_A, VALUE, if double { 1 } else { SINGLE_SHIFT });
                 self.asm.mov_imm(CALL_TARGET, limit);
                 self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
                 self.asm.b_cond(CS, slow);
@@ -5327,7 +5334,11 @@ impl<'a> Gen<'a> {
                 match form.op {
                     ScalarFloatOp::FromInteger => {
                         // Exact: |x| <= 2^24 (single) or 2^53 (double), sign-extended first.
-                        let exact_bits = if double { 53 } else { 24 };
+                        let exact_bits = if double {
+                            f64::MANTISSA_DIGITS
+                        } else {
+                            f32::MANTISSA_DIGITS
+                        };
                         if !wide {
                             self.asm.sxtw(VALUE, VALUE);
                         }

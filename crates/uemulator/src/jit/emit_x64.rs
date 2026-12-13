@@ -4448,14 +4448,23 @@ impl<'a> Gen<'a> {
                 self.refuse_unless_ordinary(VALUE, double, false, slow);
                 // |x| below 2^(bits - 1), or 2^(bits - 2) when rounding can carry it up a unit.
                 let limit_exponent = 8 * form.integer_bytes as u64 - if truncate { 1 } else { 2 };
+                // The biased exponent and the fraction width of each format; the value's sign bit
+                // is shifted out first (by 1 for a double, by 33 for a single in the low word).
+                const DOUBLE_EXPONENT_BIAS: u64 = 1023;
+                const DOUBLE_FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
+                const SINGLE_EXPONENT_BIAS: u64 = 127;
+                const SINGLE_FRACTION_BITS: u32 = f32::MANTISSA_DIGITS - 1;
+                const SINGLE_SHIFT: u8 = (u64::BITS - 31) as u8;
                 let limit = if double {
-                    (1023 + limit_exponent) << 52 << 1
+                    (DOUBLE_EXPONENT_BIAS + limit_exponent) << DOUBLE_FRACTION_BITS << 1
                 } else {
-                    (127 + limit_exponent) << 23 << 33
+                    (SINGLE_EXPONENT_BIAS + limit_exponent)
+                        << SINGLE_FRACTION_BITS
+                        << SINGLE_SHIFT as u32
                 };
                 self.a.mov_rr(SCRATCH_A, VALUE, true);
                 self.a
-                    .shift_ri(SHL, SCRATCH_A, if double { 1 } else { 33 }, true);
+                    .shift_ri(SHL, SCRATCH_A, if double { 1 } else { SINGLE_SHIFT }, true);
                 self.a.mov_imm(SCRATCH_D, limit);
                 self.a.alu_rr(CMP, SCRATCH_A, SCRATCH_D, true);
                 self.a.jcc(AE, slow);
@@ -4484,7 +4493,11 @@ impl<'a> Gen<'a> {
                 match form.op {
                     ScalarFloatOp::FromInteger => {
                         // Exact: |x| <= 2^24 (single) or 2^53 (double), sign-extended first.
-                        let exact_bits = if double { 53 } else { 24 };
+                        let exact_bits = if double {
+                            f64::MANTISSA_DIGITS
+                        } else {
+                            f32::MANTISSA_DIGITS
+                        };
                         if !wide {
                             self.a.ext_rr(VALUE, VALUE, 4, true);
                         }
