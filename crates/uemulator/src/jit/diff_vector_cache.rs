@@ -74,7 +74,7 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
     // 16-byte aligned operands inside the memory `fill` writes.
     let memory = Rm::Memory(16 * rng.below(15) as u8);
     let either = if rng.below(4) == 0 { memory } else { register };
-    match rng.below(31) {
+    match rng.below(35) {
         // the lane engine
         0 => legacy(Some(0x66), &[0xfe], reg, either, None), // paddd
         1 => legacy(Some(0x66), &[0xef], reg, either, None), // pxor
@@ -115,6 +115,28 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
         26 => vec![0x01, 0xc8],                               // add eax, ecx
         27 => vec![0x0f, 0xaf, 0xc1],                         // imul eax, ecx
         28 => vec![0x89, 0x43, 16 * rng.below(15) as u8],     // mov [rbx+d], eax
+        30 => legacy(
+            Some(0x66),
+            &[0x73],
+            3,
+            Rm::Register(reg),
+            Some(rng.below(20) as u8),
+        ), // psrldq
+        31 => legacy(Some(0x66), &[0x38, 0x00], reg, either, None), // pshufb
+        32 => legacy(
+            Some(0x66),
+            &[0x3a, 0x0f],
+            reg,
+            register,
+            Some(rng.below(40) as u8),
+        ), // palignr
+        33 => legacy(
+            Some(0x66),
+            &[0x73],
+            6,
+            Rm::Register(reg),
+            Some(rng.below(70) as u8),
+        ), // psllq
         // general-register instructions the interpreter runs, whose call clobbers the cache
         29 if rng.below(2) == 0 => vec![0x0f, 0xa2], // cpuid
         29 => vec![0xd9, 0xe8],                      // fld1
