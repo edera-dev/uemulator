@@ -38,7 +38,7 @@ const SEEDS: u64 = 3;
 
 /// What the vector registers and the operand memory hold, element by element.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Operands {
+pub(super) enum Operands {
     /// Normal numbers of moderate exponent and random significands: inexact, inside the domain.
     Ordinary,
     /// Ordinary ones made positive, which square roots need to stay inline.
@@ -168,7 +168,7 @@ fn element(rng: &mut Rng, operands: Operands, double: bool, equal: u64) -> u64 {
     }
 }
 
-fn fill(harness: &mut Harness, operands: Operands, double: bool, seed: u64, mxcsr: u32) {
+pub(super) fn fill(harness: &mut Harness, operands: Operands, double: bool, seed: u64, mxcsr: u32) {
     setup(harness, 0);
     harness.cpu.cr4 |= CR4_OSXMMEXCPT;
     harness.cpu.mxcsr = mxcsr;

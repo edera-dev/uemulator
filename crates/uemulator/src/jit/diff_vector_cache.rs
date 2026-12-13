@@ -1,0 +1,160 @@
+//! The aarch64 backend's vector register cache (`emit::VectorCache`) across whole sequences of
+//! instructions, which the one-instruction tables cannot see: random runs of lane-engine and
+//! floating-point forms (which use the cache) mixed with vector forms that do not (movd,
+//! pinsrw, cvtsi2sd, vzeroupper), loads and stores of the vector registers through memory,
+//! general-register instructions, and operands that send some instructions to the interpreter
+//! mid-block (a slow path, which must reload the cache). Every sequence must leave the JIT's
+//! state equal to the interpreter's. On the other backends, which have no cache, it is one
+//! more differential test of multi-instruction blocks.
+
+use super::diff_evex::warmed;
+use super::diff_float::{Operands, fill};
+use super::diff_tests::{HOT_RAM, Rng, difference_in, run_serialized};
+
+const SEQUENCES: u64 = 400;
+const LONGEST: u64 = 40;
+const MXCSR_RESET: u32 = 0x1f80;
+const MXCSR_PRECISION_STICKY: u32 = 0x1fa0;
+const HLT: u8 = 0xf4;
+/// ModRM: a register operand, and [rbx + disp8].
+const MODRM_REGISTER: u8 = 0xc0;
+const MODRM_RBX_DISP8: u8 = 0x43;
+const REX: u8 = 0x40;
+const REX_R: u8 = 1 << 2;
+const REX_B: u8 = 1;
+const VEX_TWO_BYTE: u8 = 0xc5;
+
+/// A legacy SSE instruction `prefix 0F opcode /r [imm8]` between vector registers (or a
+/// general register as `rm` for the conversions and inserts) or with [rbx + disp].
+fn legacy(prefix: Option<u8>, opcode: &[u8], reg: u8, rm: Rm, imm: Option<u8>) -> Vec<u8> {
+    let mut bytes: Vec<u8> = prefix.into_iter().collect();
+    let rm_number = match rm {
+        Rm::Register(number) => number,
+        Rm::Memory(_) => 0,
+    };
+    if reg >= 8 || rm_number >= 8 {
+        bytes.push(REX | ((reg >> 3) * REX_R) | ((rm_number >> 3) * REX_B));
+    }
+    bytes.push(0x0f);
+    bytes.extend_from_slice(opcode);
+    match rm {
+        Rm::Register(number) => bytes.push(MODRM_REGISTER | (reg & 7) << 3 | number & 7),
+        Rm::Memory(displacement) => {
+            bytes.push(MODRM_RBX_DISP8 | (reg & 7) << 3);
+            bytes.push(displacement);
+        }
+    }
+    bytes.extend(imm);
+    bytes
+}
+
+/// A two-byte VEX instruction between registers (`rm` below 8): `pp` 0 none, 1 66, 2 F3, 3 F2.
+fn vex(pp: u8, long: bool, opcode: u8, reg: u8, vvvv: u8, rm: u8) -> Vec<u8> {
+    let inverted_r = u8::from(reg < 8) << 7;
+    let byte = inverted_r | (!vvvv & 0xf) << 3 | u8::from(long) << 2 | pp;
+    vec![
+        VEX_TWO_BYTE,
+        byte,
+        opcode,
+        MODRM_REGISTER | (reg & 7) << 3 | rm & 7,
+    ]
+}
+
+#[derive(Clone, Copy)]
+enum Rm {
+    Register(u8),
+    Memory(u8),
+}
+
+fn instruction(rng: &mut Rng) -> Vec<u8> {
+    let reg = rng.below(16) as u8;
+    let other = rng.below(16) as u8;
+    let low = rng.below(8) as u8;
+    let register = Rm::Register(other);
+    // 16-byte aligned operands inside the memory `fill` writes.
+    let memory = Rm::Memory(16 * rng.below(15) as u8);
+    let either = if rng.below(4) == 0 { memory } else { register };
+    match rng.below(31) {
+        // the lane engine
+        0 => legacy(Some(0x66), &[0xfe], reg, either, None), // paddd
+        1 => legacy(Some(0x66), &[0xef], reg, either, None), // pxor
+        2 => legacy(Some(0x66), &[0x70], reg, register, Some(rng.next() as u8)), // pshufd
+        3 => legacy(Some(0x66), &[0x60], reg, either, None), // punpcklbw
+        4 => legacy(Some(0x66), &[0xee], reg, register, None), // pmaxsw
+        5 => legacy(Some(0x66), &[0x6f], reg, either, None), // movdqa load
+        6 => legacy(None, &[0x28], reg, register, None),     // movaps
+        7 => legacy(Some(0x66), &[0x72], 2, Rm::Register(reg), Some(3)), // psrld reg, 3
+        8 => legacy(Some(0x66), &[0xd7], low, Rm::Register(reg), None), // pmovmskb
+        // floating point
+        9 => legacy(None, &[0x58], reg, either, None), // addps
+        10 => legacy(Some(0x66), &[0x59], reg, register, None), // mulpd
+        11 => legacy(Some(0xf3), &[0x5c], reg, register, None), // subss
+        12 => legacy(Some(0xf2), &[0x5f], reg, register, None), // maxsd
+        13 => legacy(None, &[0x51], reg, register, None), // sqrtps
+        14 => legacy(None, &[0xc2], reg, register, Some(rng.below(8) as u8)), // cmpps
+        15 => legacy(None, &[0x5b], reg, register, None), // cvtdq2ps
+        16 => legacy(None, &[0x5a], reg, register, None), // cvtps2pd
+        17 => legacy(Some(0xf3), &[0x5b], reg, register, None), // cvttps2dq
+        // vector forms compiled without the cache
+        18 => legacy(Some(0x66), &[0x6e], reg, Rm::Register(low), None), // movd xmm, r32
+        19 => legacy(
+            Some(0x66),
+            &[0xc4],
+            reg,
+            Rm::Register(low),
+            Some(rng.below(8) as u8),
+        ), // pinsrw
+        20 => legacy(Some(0xf2), &[0x2a], reg, Rm::Register(low), None), // cvtsi2sd
+        21 => vec![VEX_TWO_BYTE, 0xf8, 0x77],                            // vzeroupper
+        // AVX
+        22 => vex(1, true, 0xfe, low, rng.below(16) as u8, rng.below(8) as u8), // vpaddd ymm
+        23 => vex(0, true, 0x58, low, rng.below(16) as u8, rng.below(8) as u8), // vaddps ymm
+        24 => vex(1, false, 0xef, low, rng.below(16) as u8, rng.below(8) as u8), // vpxor xmm
+        // stores of vector registers, and general registers
+        25 => legacy(Some(0x66), &[0x7f], reg, memory, None), // movdqa [rbx+d], xmm
+        26 => vec![0x01, 0xc8],                               // add eax, ecx
+        27 => vec![0x0f, 0xaf, 0xc1],                         // imul eax, ecx
+        28 => vec![0x89, 0x43, 16 * rng.below(15) as u8],     // mov [rbx+d], eax
+        // general-register instructions the interpreter runs, whose call clobbers the cache
+        29 if rng.below(2) == 0 => vec![0x0f, 0xa2], // cpuid
+        29 => vec![0xd9, 0xe8],                      // fld1
+        _ => legacy(
+            Some(0xf3),
+            &[0x6f],
+            reg,
+            Rm::Memory(1 + 16 * rng.below(14) as u8),
+            None,
+        ), // movdqu, unaligned
+    }
+}
+
+/// Random instruction sequences agree with the interpreter on every register and the operand
+/// memory, under MXCSR values that keep the float forms inline and ones that send them to the
+/// interpreter.
+#[test]
+fn vector_sequences_match_the_interpreter() {
+    for sequence in 0..SEQUENCES {
+        let mut rng = Rng(0xcac4_e000_0000_0001 ^ sequence.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let length = 1 + rng.below(LONGEST);
+        let mut code = Vec::new();
+        let mut text = Vec::new();
+        for _ in 0..length {
+            let bytes = instruction(&mut rng);
+            text.push(format!("{bytes:02x?}"));
+            code.extend(bytes);
+        }
+        code.push(HLT);
+        let operands = *rng.pick(&[Operands::Positive, Operands::Ordinary, Operands::Edges]);
+        let mxcsr = *rng.pick(&[MXCSR_PRECISION_STICKY, MXCSR_PRECISION_STICKY, MXCSR_RESET]);
+        let double = rng.below(2) == 1;
+        let result = run_serialized(&warmed(&code), |harness| {
+            fill(harness, operands, double, sequence, mxcsr)
+        });
+        if let Some(difference) = difference_in(&result, HOT_RAM) {
+            panic!(
+                "sequence {sequence} ({operands:?}, mxcsr {mxcsr:#x}): {}\n{difference}",
+                text.join("\n")
+            );
+        }
+    }
+}

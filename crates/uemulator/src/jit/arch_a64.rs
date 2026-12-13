@@ -66,6 +66,16 @@ fn reload_pinned(asm: &mut Asm) {
         let host = PINNED_HOST_FIRST + 2 * pair;
         let offset = offset_of!(Cpu, gpr) as i32 + GPR_PAIR_BYTES * pair as i32;
         asm.ldp_off(host, host + 1, CPU, offset);
+    } // In tests, every call out of block code wipes the vector registers the calling convention
+    // lets Rust clobber, so code that keeps something there across a call (the block's vector
+    // cache, `emit::VectorCache`) fails at once instead of only when the helper happens to use
+    // them.
+    #[cfg(test)]
+    {
+        const CALLER_SAVED_VECTORS: core::ops::RangeInclusive<u32> = 16..=31;
+        for register in CALLER_SAVED_VECTORS {
+            asm.vec_zero(register);
+        }
     }
 }
 
