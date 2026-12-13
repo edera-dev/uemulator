@@ -1203,6 +1203,131 @@ fn byte_and_word_counters_shared_through_locked_instructions_lose_no_update() {
     });
 }
 
+/// A store-buffering litmus test through locked instructions: each vCPU stores the round number
+/// to its own flag, does a locked add on its own word, then reads the other's flag. x86 makes the
+/// locked add a full barrier, so in no round may both read the other's flag from an earlier round.
+/// Rounds are separated by two `lock inc` barriers on `SB_BARRIER`, and the bootstrap processor
+/// counts the rounds in which both vCPUs saw an old flag.
+const SB_BARRIER: u64 = STALE_DATA + 0x80;
+/// The flags, 16 bytes each so that a vector store can write one.
+const SB_FLAGS: u64 = STALE_DATA + 0x90;
+const SB_FLAG_BYTES: u64 = 16;
+const SB_LOCKED_WORDS: u64 = STALE_DATA + 0xb0;
+const SB_BOTH_SAW_OLD: u64 = STALE_DATA + 0xc8;
+/// Two spin barriers a round need both threads on a host core at once: under the full test suite's
+/// load a round can cost a scheduler slice, and 50000 rounds ran past `SMP_WATCHDOG`. The count
+/// is also the `cmp r8d, 10001` in the code.
+const SB_ROUNDS: u32 = 10000;
+/// Where `SB_BSP` and `SB_WORKER` leave room for the flag store (14 bytes of nop) and for the
+/// locked add (9 bytes of nop), which `store_buffering_code` fills in.
+const SB_STORE_SLOT: usize = 33;
+const SB_STORE_SLOT_BYTES: usize = 14;
+const SB_LOCKED_SLOT: usize = 47;
+// The bootstrap processor (vCPU 0; the worker is the same with 0 and 1 swapped and without
+// the counting, then `lock inc dword [EXITED]; cli; hlt`):
+//   mov r8d, 1; xor r9d, r9d
+//   top: add r9d, 2; lock inc dword [BARRIER]
+//   s1: pause; cmp [BARRIER], r9d; jb s1
+//   (the flag store); (the locked add)
+//   mov eax, [FLAGS + 16]; xor ecx, ecx; cmp eax, r8d; setb cl; mov [0x4000c0], ecx
+//   add r9d, 2; lock inc dword [BARRIER]
+//   s2: pause; cmp [BARRIER], r9d; jb s2
+//   mov eax, [0x4000c0]; and eax, [0x4000c4]; add [BOTH_SAW_OLD], eax
+//   inc r8d; cmp r8d, 10001; jne top
+//   wait: pause; cmp dword [EXITED], 1; jne wait; cli; hlt
+const SB_BSP: [u8; 149] = [
+    0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x45, 0x31, 0xc9, 0x41, 0x83, 0xc1, 0x02, 0xf0, 0xff, 0x04,
+    0x25, 0x80, 0x00, 0x40, 0x00, 0xf3, 0x90, 0x44, 0x39, 0x0c, 0x25, 0x80, 0x00, 0x40, 0x00, 0x72,
+    0xf4, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x8b, 0x04, 0x25, 0xa0, 0x00, 0x40, 0x00, 0x31,
+    0xc9, 0x44, 0x39, 0xc0, 0x0f, 0x92, 0xc1, 0x89, 0x0c, 0x25, 0xc0, 0x00, 0x40, 0x00, 0x41, 0x83,
+    0xc1, 0x02, 0xf0, 0xff, 0x04, 0x25, 0x80, 0x00, 0x40, 0x00, 0xf3, 0x90, 0x44, 0x39, 0x0c, 0x25,
+    0x80, 0x00, 0x40, 0x00, 0x72, 0xf4, 0x8b, 0x04, 0x25, 0xc0, 0x00, 0x40, 0x00, 0x23, 0x04, 0x25,
+    0xc4, 0x00, 0x40, 0x00, 0x01, 0x04, 0x25, 0xc8, 0x00, 0x40, 0x00, 0x41, 0xff, 0xc0, 0x41, 0x81,
+    0xf8, 0x11, 0x27, 0x00, 0x00, 0x75, 0x82, 0xf3, 0x90, 0x83, 0x3c, 0x25, 0x18, 0x00, 0x40, 0x00,
+    0x01, 0x75, 0xf4, 0xfa, 0xf4,
+];
+const SB_WORKER: [u8; 124] = [
+    0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x45, 0x31, 0xc9, 0x41, 0x83, 0xc1, 0x02, 0xf0, 0xff, 0x04,
+    0x25, 0x80, 0x00, 0x40, 0x00, 0xf3, 0x90, 0x44, 0x39, 0x0c, 0x25, 0x80, 0x00, 0x40, 0x00, 0x72,
+    0xf4, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x8b, 0x04, 0x25, 0x90, 0x00, 0x40, 0x00, 0x31,
+    0xc9, 0x44, 0x39, 0xc0, 0x0f, 0x92, 0xc1, 0x89, 0x0c, 0x25, 0xc4, 0x00, 0x40, 0x00, 0x41, 0x83,
+    0xc1, 0x02, 0xf0, 0xff, 0x04, 0x25, 0x80, 0x00, 0x40, 0x00, 0xf3, 0x90, 0x44, 0x39, 0x0c, 0x25,
+    0x80, 0x00, 0x40, 0x00, 0x72, 0xf4, 0x41, 0xff, 0xc0, 0x41, 0x81, 0xf8, 0x11, 0x27, 0x00, 0x00,
+    0x75, 0x97, 0xf0, 0xff, 0x04, 0x25, 0x18, 0x00, 0x40, 0x00, 0xfa, 0xf4,
+];
+
+/// `SB_BSP` or `SB_WORKER` with the slots filled for vCPU `me`: the flag stored with
+/// `mov [flag], r8d`, or with `movd xmm0, r8d; movdqu [flag], xmm0` (`vector`, which the native
+/// generators lower as a barrier and a plain store, not a store-release), then
+/// `lock add dword [own word], 1`.
+fn store_buffering_code(template: &[u8], me: u64, vector: bool) -> Vec<u8> {
+    const NOP: u8 = 0x90;
+    let address = |base: u64| (base as u32).to_le_bytes();
+    let flag = address(SB_FLAGS + me * SB_FLAG_BYTES);
+    let word = address(SB_LOCKED_WORDS + me * 8);
+    let mut store = if vector {
+        [
+            &[0x66, 0x41, 0x0f, 0x6e, 0xc0, 0xf3, 0x0f, 0x7f, 0x04, 0x25][..],
+            &flag,
+        ]
+        .concat()
+    } else {
+        [&[0x44, 0x89, 0x04, 0x25][..], &flag].concat()
+    };
+    store.resize(SB_STORE_SLOT_BYTES, NOP);
+    let locked = [&[0xf0, 0x83, 0x04, 0x25][..], &word, &[0x01]].concat();
+    let mut code = template.to_vec();
+    code[SB_STORE_SLOT..SB_STORE_SLOT + store.len()].copy_from_slice(&store);
+    code[SB_LOCKED_SLOT..SB_LOCKED_SLOT + locked.len()].copy_from_slice(&locked);
+    code
+}
+
+/// A locked instruction is a full barrier: a store before it is visible before any load after
+/// it, so the store-buffering outcome never shows up, after a store-release or a vector store,
+/// with LSE atomics (no `dmb` after them, `Gen::full_barrier_after_locked_access`) or with the
+/// exclusive loops (which need it). A canary, not a proof: it can fail only on a native aarch64
+/// host (Rosetta runs x86 with hardware TSO), an Apple core has never shown the outcome with the
+/// barriers dropped, and a relaxed LSE atomic (A and R clear) shows it in about one run in three
+/// at `SB_ROUNDS`. The argument for dropping the `dmb` is the model check that
+/// `Gen::full_barrier_after_locked_access` cites. A plain `add` in place of the locked one shows
+/// the outcome in most rounds, which is what says the harness can see it at all.
+#[test]
+fn locked_instructions_order_an_earlier_store_before_a_later_load() {
+    for (vector, exclusive_loops) in [(false, false), (true, false), (false, true), (true, true)] {
+        let run = run_threads_with(
+            &store_buffering_code(&SB_BSP, 0, vector),
+            2,
+            true,
+            |cpu| {
+                cpu.cr4 |= super::sys::CR4_OSFXSR;
+                place(
+                    cpu,
+                    STALE_WORKER_CODE,
+                    &store_buffering_code(&SB_WORKER, 1, vector),
+                );
+                if let Some(jit) = &cpu.jit {
+                    jit.set_exclusive_loops(exclusive_loops);
+                }
+            },
+            |cpus| {
+                let (bsp, others) = cpus.split_first_mut().unwrap();
+                let stack = STALE_WORKER_STACKS + STALE_WORKER_STACK_BYTES;
+                start_in_long_mode(&mut others[0], bsp, STALE_WORKER_CODE, stack);
+            },
+        );
+        assert_thread_shutdown(&run);
+        // Two vCPUs pass two barriers a round.
+        assert_eq!(run.read_u32(SB_BARRIER), 4 * SB_ROUNDS, "rounds run");
+        assert_eq!(
+            run.read_u32(SB_BOTH_SAW_OLD),
+            0,
+            "vector store {vector}, exclusive loops {exclusive_loops}: of {SB_ROUNDS} rounds"
+        );
+    }
+}
+
 /// Two virtual addresses of the same physical pages. They differ in the page number's low bits as
 /// well as high ones, so they do not evict each other from the soft TLB.
 const ALIAS_ONE: u64 = 0x0000_2000_0000_0000;
