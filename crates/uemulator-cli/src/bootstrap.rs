@@ -224,8 +224,7 @@ fn read_password(
 /// SHA-512 crypt with a fresh salt from the OS's random source.
 fn hash_password(password: &str) -> Result<String, String> {
     let mut random = [0u8; SALT_LEN];
-    getrandom::getrandom(&mut random)
-        .map_err(|e| format!("random salt for a password hash: {e}"))?;
+    getrandom::fill(&mut random).map_err(|e| format!("random salt for a password hash: {e}"))?;
     Ok(sha512_crypt(password, &salt_from_bytes(&random)))
 }
 
