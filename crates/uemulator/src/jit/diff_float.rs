@@ -96,7 +96,7 @@ fn edge(rng: &mut Rng, double: bool) -> u64 {
         0
     };
     let random_significand = rng.next() & ((1 << bits) - 1);
-    sign | match rng.below(9) {
+    sign | match rng.below(13) {
         0 => 0,
         // a denormal
         1 => random_significand | 1,
@@ -109,6 +109,13 @@ fn edge(rng: &mut Rng, double: bool) -> u64 {
         // a quiet and a signaling NaN with a payload
         6 => exponent_all_ones << bits | 1 << (bits - 1) | random_significand >> 1,
         7 => exponent_all_ones << bits | (random_significand >> 1 | 1),
+        // the signaling NaN with the smallest payload, one above infinity
+        8 => exponent_all_ones << bits | 1,
+        // exactly 2^31 and 2^63, the first magnitudes the dword and qword conversions cannot
+        // hold, and the float just below 2^31
+        9 => ((bias + 31) as u64) << bits,
+        10 => ((bias + 63) as u64) << bits,
+        11 => (((bias + 31) as u64) << bits) - 1,
         // the largest denormal
         _ => (1 << bits) - 1,
     }
@@ -136,7 +143,13 @@ fn element(rng: &mut Rng, operands: Operands, double: bool, equal: u64) -> u64 {
         Operands::Integers => {
             const POWERS: [i32; 8] = [23, 24, 30, 31, 52, 53, 62, 63];
             let power = POWERS[rng.below(POWERS.len() as u64) as usize];
-            let offset = [-1.5, -1.0, -0.5, 0.0, 0.5, 1.0][rng.below(6) as usize];
+            // Exact powers a quarter of the time: 2^31 and 2^63 are the first magnitudes the
+            // conversions cannot hold, and a bound one ulp off misses only them.
+            let offset = if rng.below(4) == 0 {
+                0.0
+            } else {
+                [-1.5, -1.0, -0.5, 0.0, 0.5, 1.0][rng.below(6) as usize]
+            };
             let value = 2f64.powi(power) + offset * 2f64.powi(power - if double { 52 } else { 23 });
             let value = if negative { -value } else { value };
             if double {
@@ -2230,3 +2243,43 @@ const COMPARE: &[(&str, &[u8])] = &[
         &[0xc5, 0xed, 0xc2, 0x0b, 0x02, 0xf4],
     ),
 ];
+
+/// Exactly 2^31, -2^31 and their neighbours through the dword conversions: 2^31 is the first
+/// magnitude a dword cannot hold, so a bound one ulp too high lets it reach the host, which
+/// saturates where x86 gives the integer indefinite and IE.
+#[test]
+fn the_dword_conversions_refuse_two_to_the_31() {
+    const CVTTPS2DQ: &[u8] = &[0xf3, 0x0f, 0x5b, 0xca, 0xf4];
+    const CVTPS2DQ: &[u8] = &[0x66, 0x0f, 0x5b, 0xca, 0xf4];
+    const TWO_POW_31: u32 = 0x4f00_0000;
+    const NEGATIVE_TWO_POW_31: u32 = 0xcf00_0000;
+    let lanes = |elements: [u32; 4]| {
+        elements
+            .iter()
+            .rev()
+            .fold(0u128, |lanes, &element| lanes << 32 | element as u128)
+    };
+    let operands = [
+        lanes([TWO_POW_31; 4]),
+        lanes([NEGATIVE_TWO_POW_31; 4]),
+        lanes([
+            TWO_POW_31 - 1,
+            TWO_POW_31 + 1,
+            NEGATIVE_TWO_POW_31 - 1,
+            NEGATIVE_TWO_POW_31 + 1,
+        ]),
+    ];
+    for code in [CVTTPS2DQ, CVTPS2DQ] {
+        for operand in operands {
+            for mxcsr in MXCSRS {
+                let result = run_serialized(&warmed(code), |harness| {
+                    fill(harness, Operands::Ordinary, false, 0, mxcsr);
+                    harness.cpu.xmm[2] = operand;
+                });
+                if let Some(difference) = difference_in(&result, HOT_RAM) {
+                    panic!("{code:02x?} {operand:#x}, mxcsr {mxcsr:#x}: {difference}");
+                }
+            }
+        }
+    }
+}
