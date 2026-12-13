@@ -552,13 +552,6 @@ pub(crate) struct Gen<'a> {
     /// vector registers behind the cache (the interpreter, `helper_whole_vector`, pause), which
     /// empty it (`after_instruction`). `helper_in_branch` reloads the cache instead.
     vector_clobbering_calls: u32,
-    /// The vector cache the self-loop's head assumes (`compile`): every back edge loads the
-    /// slots that differ from it before it jumps (`reconcile_loop_cache`).
-    loop_head_cache: Option<VectorCache>,
-    /// Set on the throwaway pass `compile` makes to learn the cache at the back edge, which it
-    /// records in `back_edge_cache` (the last back edge's).
-    probing: bool,
-    back_edge_cache: Option<VectorCache>,
 }
 
 /// Guest vector lanes kept in v128 locals across the instructions of a block, the wasm
@@ -650,31 +643,6 @@ impl<'a> Gen<'a> {
             vector_cache: VectorCache::default(),
             uses_vector_cache: false,
             vector_clobbering_calls: 0,
-            loop_head_cache: None,
-            probing: false,
-            back_edge_cache: None,
-        }
-    }
-
-    /// On a back edge of the self-loop, makes the slots what the loop head assumes: a slot
-    /// holding another lane, or none, is loaded from `Cpu` (current: the cache is write-through).
-    /// What the slots held before does not matter, since the jump leaves this path.
-    fn reconcile_loop_cache(&mut self) {
-        if self.probing {
-            self.back_edge_cache = Some(self.vector_cache);
-        }
-        let Some(head) = self.loop_head_cache else {
-            return;
-        };
-        for (slot, expected) in head.offsets.into_iter().enumerate() {
-            if let Some(offset) = expected
-                && self.vector_cache.offsets[slot] != Some(offset)
-            {
-                self.c
-                    .local_get(CPU)
-                    .simd_mem(simd::V128_LOAD, offset)
-                    .local_set(VECTOR_CACHE_FIRST + slot as u32);
-            }
         }
     }
 
@@ -923,7 +891,6 @@ impl<'a> Gen<'a> {
             .local_get(CPU)
             .mem(op::I32_LOAD8_U, BLOCK_EXIT_REQUESTED)
             .br_if(0);
-        self.reconcile_loop_cache();
         let label = self.c.depth() - loop_depth;
         self.c.br(label);
         self.end();
@@ -6386,30 +6353,10 @@ impl<'a> Gen<'a> {
             && self.link_cells != 0
             && jumps_to(self.insns, rips, end_rip, self.entry_rip)
         {
-            // The vector cache stays across iterations: a throwaway pass of the block learns
-            // the slots at its back edge, this one loads them ahead of the loop and assumes
-            // them at its head, and every back edge reloads the slots that differ from them
-            // (`reconcile_loop_cache`), so any assumed state is correct, and a good guess
-            // only saves loads. One pass is enough: this pass's back-edge state may differ
-            // from the probe's where eviction or a slow path changed it, which the reconcile
-            // covers at the cost of a load or two per iteration.
-            if self.addrs.simd && !self.probing {
-                let mut probe = Gen::new(self.addrs, self.insns, self.link_cells, self.link_count);
-                probe.probing = true;
-                probe.compile(rips, end_rip);
-                if let Some(state) = probe.back_edge_cache
-                    && state.offsets.iter().any(Option::is_some)
-                {
-                    self.vector_locals = true;
-                    self.vector_cache = state;
-                    self.reload_vector_cache();
-                }
-            }
             // Of type i64 like the function: every way out of the loop leaves the block, so
             // its end is never reached, and the function's result type checks after it.
             self.c.begin_loop(BLOCK_I64);
             self.self_loop = Some(self.c.depth());
-            self.loop_head_cache = Some(self.vector_cache);
         }
         for index in 0..count {
             let rip = rips[index];
@@ -6978,7 +6925,6 @@ mod tests {
     use crate::jit::diff_evex::warmed;
     use crate::jit::diff_float::{Operands, fill};
     use crate::jit::diff_tests::{HOT_RAM, difference_in, run_serialized};
-    use crate::testkit::Differential;
 
     const HLT: u8 = 0xf4;
     const MXCSR_PRECISION_STICKY: u32 = 0x1fa0;
@@ -6991,23 +6937,6 @@ mod tests {
     }
 
     fn assert_matches(code: &[u8]) {
-        assert_matches_then(code, |_| {});
-    }
-
-    /// `assert_matches` for a loop counted down in ecx, which must have run to the end rather
-    /// than stopped early (at a fault both sides would agree on).
-    fn assert_loop_matches(code: &[u8]) {
-        const RCX: usize = 1;
-        assert_matches_then(code, |result| {
-            assert_eq!(
-                result.interpreter.cpu.gpr[RCX] as u32, 0,
-                "the loop stopped early: {:?}",
-                result.interpreter_stop
-            );
-        });
-    }
-
-    fn assert_matches_then(code: &[u8], check: impl Fn(&Differential)) {
         for seed in 0..SEEDS {
             let result = run_serialized(code, |harness| {
                 fill(
@@ -7021,7 +6950,6 @@ mod tests {
             if let Some(difference) = difference_in(&result, HOT_RAM) {
                 panic!("seed {seed}: {difference}");
             }
-            check(&result);
         }
     }
 
@@ -7068,67 +6996,6 @@ mod tests {
             0x66, 0x0f, 0xfe, 0xd9, // paddd xmm3, xmm1
             HLT,
         ]);
-    }
-
-    /// `mov ecx, ITERATIONS`, then `body` with `dec ecx; jnz` back to its start, then hlt: a
-    /// block that chains to itself (`Gen::compile`'s self-loop).
-    fn counted_loop(body: &[u8]) -> Vec<u8> {
-        const ITERATIONS: u8 = 50;
-        const MOV_ECX: u8 = 0xb9;
-        const DEC_ECX: [u8; 2] = [0xff, 0xc9];
-        const JNZ_REL8: u8 = 0x75;
-        const JNZ_LENGTH: usize = 2;
-        let back = -((body.len() + DEC_ECX.len() + JNZ_LENGTH) as i8);
-        let mut code = vec![MOV_ECX, ITERATIONS, 0, 0, 0];
-        code.extend_from_slice(body);
-        code.extend_from_slice(&DEC_ECX);
-        code.extend_from_slice(&[JNZ_REL8, back as u8, HLT]);
-        code
-    }
-
-    /// A lane the loop keeps in the cache across iterations while it changes in every one: the
-    /// slots are loaded ahead of the loop, which assumes them at its head.
-    #[test]
-    fn a_self_loop_keeps_its_lanes_cached_across_iterations() {
-        assert_loop_matches(&counted_loop(&[
-            0x66, 0x0f, 0xfe, 0xca, // paddd xmm1, xmm2
-            0x66, 0x0f, 0xfe, 0xd9, // paddd xmm3, xmm1
-        ]));
-    }
-
-    /// The loop head assumes xmm1 and xmm2 cached, and the first thing the body does is write
-    /// xmm2 through the interpreter: that must empty the cache, or the paddd reads the slot.
-    #[test]
-    fn an_interpreted_write_in_a_self_loop_empties_the_cache_the_head_assumes() {
-        assert_loop_matches(&counted_loop(&[
-            0x66, 0x0f, 0xc4, 0xd1, 0x00, // pinsrw xmm2, ecx, 0 (interpreted)
-            0x66, 0x0f, 0xfe, 0xca, // paddd xmm1, xmm2
-        ]));
-    }
-
-    /// Two back edges with different caches: the last one (which the loop head assumes) has
-    /// xmm3 cached, the side exit before it follows an interpreted write of xmm3 that emptied
-    /// the cache, so it must reload xmm3's slot before it jumps (`reconcile_loop_cache`), or
-    /// the next paddd into the accumulator xmm4 reads the xmm3 from before the pinsrw.
-    #[test]
-    fn a_side_exit_back_to_the_loop_head_reconciles_the_cache() {
-        const JZ_REL8: u8 = 0x74;
-        const JNZ_REL8: u8 = 0x75;
-        const JMP_REL8: u8 = 0xeb;
-        let mut code = vec![0xb9, 50, 0, 0, 0]; // mov ecx, 50
-        let body: &[&[u8]] = &[
-            &[0x66, 0x0f, 0xfe, 0xe3],       // loop: paddd xmm4, xmm3
-            &[0x66, 0x0f, 0xc4, 0xd9, 0x00], // pinsrw xmm3, ecx, 0 (interpreted)
-            &[0xff, 0xc9],                   // dec ecx
-            &[JZ_REL8, 11],                  // jz out
-            &[0xf6, 0xc1, 0x01],             // test cl, 1
-            &[JNZ_REL8, (-18i8) as u8],      // jnz loop
-            &[0x66, 0x0f, 0xfe, 0xdb],       // paddd xmm3, xmm3
-            &[JMP_REL8, (-24i8) as u8],      // jmp loop
-            &[HLT],                          // out: hlt
-        ];
-        code.extend(body.concat());
-        assert_loop_matches(&code);
     }
 
     /// psrldq by 16 or more clears the register with plain stores (`vector_shift`), which must
