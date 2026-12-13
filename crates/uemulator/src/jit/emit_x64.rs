@@ -666,6 +666,11 @@ impl<'a> Gen<'a> {
             target_rip,
             word_offset: None,
             phys_page,
+            // Only a same-page target the slot names by offset (a landing passes its page,
+            // and an unresolved cross-page target has none yet but another page).
+            unchecked: phys_page.is_none()
+                && target_rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT
+                && target_rip > self.entry_rip,
         });
         self.a.code.extend_from_slice(&LINK_JMP);
     }
@@ -3301,7 +3306,11 @@ impl<'a> Gen<'a> {
                     self.shadow_stack_push(next, insn_index, rip);
                 }
                 self.st_gpr(GUEST_RSP, ADDR);
-                self.chain_to(next.wrapping_add(insn.imm as u64), retired);
+                let target = next.wrapping_add(insn.imm as u64);
+                // The link to a forward target in this page skips its entry checks
+                // (`LinkSite::unchecked`), so a push that rewrote the target ends the block here.
+                self.smc_check(insn_index, target);
+                self.chain_to(target, retired);
                 self.inlined += 1;
                 return true;
             }

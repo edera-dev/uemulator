@@ -912,6 +912,11 @@ impl<'a> Gen<'a> {
             target_rip,
             word_offset: None,
             phys_page,
+            // Only a same-page target the slot names by offset (a landing passes its page,
+            // and an unresolved cross-page target has none yet but another page).
+            unchecked: phys_page.is_none()
+                && target_rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT
+                && target_rip > self.entry_rip,
         });
         self.asm.nop();
     }
@@ -4055,7 +4060,12 @@ impl<'a> Gen<'a> {
                 if insn.imm != 0 {
                     self.push_return(next_rip);
                 }
-                self.chain_to(next_rip.wrapping_add(insn.imm as u64), retired);
+                let target = next_rip.wrapping_add(insn.imm as u64);
+                // The link to a forward target in this page skips its entry checks
+                // (`LinkSite::unchecked`), and the slot that a push into the target's page just
+                // unlinked may still be fetched as it was: nothing ran an `isb` on this core.
+                self.smc_check(insn_index, target);
+                self.chain_to(target, retired);
                 self.inlined += 1;
                 return true;
             }
