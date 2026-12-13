@@ -755,8 +755,15 @@ impl<G: Gl> Renderer<G> {
         if let Some(mode) = cull {
             self.state.cull_face(&mut self.gl, mode);
         }
-        // Negating y mirrors the picture, which swaps the winding of every triangle.
-        let counter_clockwise = rasterizer.front_ccw != flip_y;
+        // Gallium measures `front_ccw` in its window space, where y grows downwards, so a
+        // triangle laid out with the guest's viewport has the opposite winding in GL's y-up
+        // window space. Negating y in the shader mirrors it once more, but only when the
+        // viewport's y scale is negative does that mirror match Gallium's: then the host draws
+        // what Gallium would and the front face is the opposite of `front_ccw`. Mesa's FBO
+        // passes have a positive scale and flip `front_ccw` themselves; taking it unchanged
+        // culls every front face there (glmark2's terrain drew only its clear colour).
+        let viewport_negative = sub.viewport.scale[1] < 0.0;
+        let counter_clockwise = rasterizer.front_ccw == (flip_y != viewport_negative);
         self.state.front_face(
             &mut self.gl,
             if counter_clockwise { gl::CCW } else { gl::CW },
