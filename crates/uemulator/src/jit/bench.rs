@@ -541,3 +541,22 @@ fn fma_loop() {
         setup_floating_point,
     );
 }
+
+/// One AES-128-shaped block per iteration, then a GHASH-shaped carry-less multiply:
+/// 1: pxor xmm0, xmm1; aesenc xmm0, xmm2..xmm5; aesenclast xmm0, xmm6;
+/// pclmulqdq xmm7, xmm0, 0x11; pxor xmm7, xmm0; dec rcx; jnz 1b; hlt
+#[test]
+#[ignore]
+fn aes_loop() {
+    const AES_LOOP: &[u8] = &[
+        0x66, 0x0f, 0xef, 0xc1, 0x66, 0x0f, 0x38, 0xdc, 0xc2, 0x66, 0x0f, 0x38, 0xdc, 0xc3, 0x66,
+        0x0f, 0x38, 0xdc, 0xc4, 0x66, 0x0f, 0x38, 0xdc, 0xc5, 0x66, 0x0f, 0x38, 0xdd, 0xc6, 0x66,
+        0x0f, 0x3a, 0x44, 0xf8, 0x11, 0x66, 0x0f, 0xef, 0xf8, 0x48, 0xff, 0xc9, 0x75, 0xd4, 0xf4,
+    ];
+    bench_with_setup("aes", AES_LOOP, TIMED_ITERATIONS / 4, DATA, |harness| {
+        harness.cpu.cr4 |= CR4_OSFXSR;
+        for (register, value) in harness.cpu.xmm.iter_mut().enumerate() {
+            *value = (register as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+        }
+    });
+}

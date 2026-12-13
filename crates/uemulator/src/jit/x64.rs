@@ -147,6 +147,18 @@ pub const OPCODE38_PMAXUW: u8 = 0x3e;
 pub const OPCODE38_PMAXUD: u8 = 0x3f;
 pub const OPCODE38_PMULLD: u8 = 0x40;
 const THREE_BYTE_OPCODE_38: u8 = 0x38;
+const THREE_BYTE_OPCODE_3A: u8 = 0x3a;
+/// AES-NI, `66 0f 38 xx`: one round on the state (ModRM.reg) with the round key (ModRM.rm),
+/// and aesimc.
+pub const OPCODE38_AESIMC: u8 = 0xdb;
+pub const OPCODE38_AESENC: u8 = 0xdc;
+pub const OPCODE38_AESENCLAST: u8 = 0xdd;
+pub const OPCODE38_AESDEC: u8 = 0xde;
+pub const OPCODE38_AESDECLAST: u8 = 0xdf;
+/// `66 0f 3a xx ib`: aeskeygenassist (the round constant in the imm8) and pclmulqdq (the
+/// quadword selector).
+pub const OPCODE3A_AESKEYGENASSIST: u8 = 0xdf;
+pub const OPCODE3A_PCLMULQDQ: u8 = 0x44;
 /// The SSE floating-point arithmetic, `0f xx` with the prefix of the shape (`FloatShape`): the
 /// guest's own opcodes, which `float_op` reuses.
 pub const OPCODE_FLOAT_SQRT: u8 = 0x51;
@@ -251,6 +263,16 @@ impl VexOp {
     pub const fn map38(opcode: u8) -> VexOp {
         VexOp {
             map: VexMap::Map0F38,
+            prefix: VexPrefix::Operand,
+            w: false,
+            opcode,
+        }
+    }
+
+    /// The VEX form of a `66 0f 3a xx ib` instruction.
+    pub const fn map3a(opcode: u8) -> VexOp {
+        VexOp {
+            map: VexMap::Map0F3A,
             prefix: VexPrefix::Operand,
             w: false,
             opcode,
@@ -730,6 +752,16 @@ impl Asm {
         self.code
             .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_38, opcode]);
         self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
+    }
+
+    /// `66 0f 3a opcode /r ib` between xmm registers (pclmulqdq, aeskeygenassist).
+    pub fn xmm_op3a(&mut self, opcode: u8, d: u8, s: u8, imm: u8) {
+        self.code.push(OPERAND_SIZE_PREFIX);
+        self.rex(false, d, 0, s, false);
+        self.code
+            .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_3A, opcode]);
+        self.code
+            .extend_from_slice(&[MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7), imm]);
     }
 
     /// `xmm_op38` with a `literal16` constant as the source, `[rip + disp32]`.
@@ -4706,7 +4738,29 @@ fn float_forms_match_the_assembler() {
 
     /// The SSE2 lane operations, the SSSE3/SSE4.1/SSE4.2 `66 0f 38` ones, the shifts by an immediate
 /// and the zero-extending loads of the lane engine (`emit_x64::lane_alu_instruction`).
+/// AES-NI and PCLMULQDQ on 128-bit lanes, and the VAES and VPCLMULQDQ VEX.256 forms
+/// (`emit_x64::crypto`).
 #[rustfmt::skip]
+#[test]
+fn crypto_forms_match_the_assembler() {
+    let cases: &[EncodeCase] = &[
+        ("aesenc xmm0, xmm1", |a| { a.xmm_op38(OPCODE38_AESENC, 0, 1); }, &[0x66, 0x0f, 0x38, 0xdc, 0xc1]),
+        ("aesenclast xmm0, xmm9", |a| { a.xmm_op38(OPCODE38_AESENCLAST, 0, 9); }, &[0x66, 0x41, 0x0f, 0x38, 0xdd, 0xc1]),
+        ("aesdec xmm10, xmm1", |a| { a.xmm_op38(OPCODE38_AESDEC, 10, 1); }, &[0x66, 0x44, 0x0f, 0x38, 0xde, 0xd1]),
+        ("aesdeclast xmm0, xmm15", |a| { a.xmm_op38(OPCODE38_AESDECLAST, 0, 15); }, &[0x66, 0x41, 0x0f, 0x38, 0xdf, 0xc7]),
+        ("aesimc xmm0, xmm6", |a| { a.xmm_op38(OPCODE38_AESIMC, 0, 6); }, &[0x66, 0x0f, 0x38, 0xdb, 0xc6]),
+        ("aeskeygenassist xmm0, xmm1, 0x36", |a| { a.xmm_op3a(OPCODE3A_AESKEYGENASSIST, 0, 1, 0x36); }, &[0x66, 0x0f, 0x3a, 0xdf, 0xc1, 0x36]),
+        ("aeskeygenassist xmm0, xmm12, 0", |a| { a.xmm_op3a(OPCODE3A_AESKEYGENASSIST, 0, 12, 0); }, &[0x66, 0x41, 0x0f, 0x3a, 0xdf, 0xc4, 0x00]),
+        ("pclmulqdq xmm0, xmm1, 0x11", |a| { a.xmm_op3a(OPCODE3A_PCLMULQDQ, 0, 1, 0x11); }, &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x11]),
+        ("pclmulqdq xmm0, xmm11, 0x10", |a| { a.xmm_op3a(OPCODE3A_PCLMULQDQ, 0, 11, 0x10); }, &[0x66, 0x41, 0x0f, 0x3a, 0x44, 0xc3, 0x10]),
+        ("vaesenc ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(OPCODE38_AESENC), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdc, 0xc1]),
+        ("vaesdeclast ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(OPCODE38_AESDECLAST), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdf, 0xc1]),
+        ("vpclmulqdq ymm0, ymm0, ymm1, 0x01", |a| { a.vex_rri(VexOp::map3a(OPCODE3A_PCLMULQDQ), true, 0, 0, 1, 0x01); }, &[0xc4, 0xe3, 0x7d, 0x44, 0xc1, 0x01]),
+    ];
+    check_encodings(cases);
+}
+
+    #[rustfmt::skip]
 #[test]
 fn lane_engine_forms_match_the_assembler() {
     let cases: &[EncodeCase] = &[

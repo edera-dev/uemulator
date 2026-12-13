@@ -35,7 +35,7 @@ use super::vector::{
 };
 use super::x64::*;
 use crate::cpu::cet::Cet;
-use crate::cpu::decode::{Insn, NO_REG, VEX_OP_FLAG};
+use crate::cpu::decode::{EVEX_OP_FLAG, Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::flags::{
     AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, RF, SZP_CF_OF_SRC_CF_BIT, SZP_CF_OF_SRC_OF_BIT, VM, ZF,
 };
@@ -141,6 +141,14 @@ pub(crate) struct HostVectorFeatures {
     /// AVX-512F, BW and VL with the OS keeping the opmask and zmm state: masked commits use a
     /// host opmask register (`Gen::commit_vector_lane_from`).
     pub avx512: bool,
+    /// AES-NI and PCLMULQDQ: `Gen::crypto` runs the guest's on 128-bit lanes with the host's
+    /// legacy encodings, whatever the guest's encoding.
+    pub aes: bool,
+    pub pclmulqdq: bool,
+    /// VAES and VPCLMULQDQ (with AVX2): `Gen::crypto` runs a guest ymm or zmm two lanes at a
+    /// time.
+    pub vaes: bool,
+    pub vpclmulqdq: bool,
 }
 
 impl HostVectorFeatures {
@@ -152,6 +160,10 @@ impl HostVectorFeatures {
         fma: false,
         avx2: false,
         avx512: false,
+        aes: false,
+        pclmulqdq: false,
+        vaes: false,
+        vpclmulqdq: false,
     };
 
     pub fn detect() -> Self {
@@ -162,6 +174,8 @@ impl HostVectorFeatures {
         const ECX_SSE42: u32 = 1 << 20;
         const ECX_FMA: u32 = 1 << 12;
         const ECX_OSXSAVE: u32 = 1 << 27;
+        const ECX_PCLMULQDQ: u32 = 1 << 1;
+        const ECX_AES: u32 = 1 << 25;
         // CPUID.00H:EAX, the highest basic leaf.
         const CPUID_HIGHEST_LEAF: u32 = 0;
         // CPUID.(EAX=07H, ECX=0):EBX, the structured extended features.
@@ -171,6 +185,9 @@ impl HostVectorFeatures {
         const EBX_AVX512BW: u32 = 1 << 30;
         const EBX_AVX512VL: u32 = 1 << 31;
         const EBX_AVX512: u32 = EBX_AVX512F | EBX_AVX512BW | EBX_AVX512VL;
+        // CPUID.(EAX=07H, ECX=0):ECX
+        const ECX_VAES: u32 = 1 << 9;
+        const ECX_VPCLMULQDQ: u32 = 1 << 10;
         let ecx = core::arch::x86_64::__cpuid(CPUID_FEATURES).ecx;
         // SAFETY: CR4.OSXSAVE is set (CPUID.01H:ECX.OSXSAVE), so xgetbv exists and XCR0 is
         // readable at any privilege.
@@ -179,11 +196,12 @@ impl HostVectorFeatures {
         let avx_state = enabled(XCR0_SSE | XCR0_AVX);
         // Leaf 7 exists on every CPU with AVX2 or AVX-512, but not on every x86-64: check the
         // highest leaf first.
-        let extended =
+        let (extended, extended_ecx) =
             if core::arch::x86_64::__cpuid(CPUID_HIGHEST_LEAF).eax >= CPUID_EXTENDED_FEATURES {
-                core::arch::x86_64::__cpuid_count(CPUID_EXTENDED_FEATURES, 0).ebx
+                let leaf = core::arch::x86_64::__cpuid_count(CPUID_EXTENDED_FEATURES, 0);
+                (leaf.ebx, leaf.ecx)
             } else {
-                0
+                (0, 0)
             };
         let detected = HostVectorFeatures {
             ssse3: ecx & ECX_SSSE3 != 0,
@@ -193,6 +211,10 @@ impl HostVectorFeatures {
             avx2: extended & EBX_AVX2 != 0 && avx_state,
             avx512: extended & EBX_AVX512 == EBX_AVX512
                 && enabled(XCR0_SSE | XCR0_AVX | XCR0_AVX512),
+            aes: ecx & ECX_AES != 0,
+            pclmulqdq: ecx & ECX_PCLMULQDQ != 0,
+            vaes: extended_ecx & ECX_VAES != 0 && avx_state,
+            vpclmulqdq: extended_ecx & ECX_VPCLMULQDQ != 0 && avx_state,
         };
         #[cfg(test)]
         let detected = detected.capped_for_tests();
@@ -201,8 +223,10 @@ impl HostVectorFeatures {
 
     /// In tests, `UEMULATOR_TEST_HOST_VECTOR` caps what the generator may use, so one host runs
     /// the differential corpus through each lowering: `sse` (no VEX at all: the 128-bit SSE
-    /// paths, no FMA), `avx2` (no AVX-512), or unset for everything the host has. Running the
-    /// `jit::` tests once per level on an x86-64 host with AVX-512 covers every lowering.
+    /// paths, no FMA; AES-NI and PCLMULQDQ stay, being legacy SSE), `avx2` (no AVX-512),
+    /// `noaes` (no AES-NI or PCLMULQDQ in any form: the interpreter runs them), or unset for
+    /// everything the host has. Running the `jit::` tests once per level on an x86-64 host with
+    /// AVX-512 covers every lowering.
     #[cfg(test)]
     fn capped_for_tests(self) -> Self {
         match std::env::var("UEMULATOR_TEST_HOST_VECTOR").as_deref() {
@@ -210,6 +234,15 @@ impl HostVectorFeatures {
                 fma: false,
                 avx2: false,
                 avx512: false,
+                vaes: false,
+                vpclmulqdq: false,
+                ..self
+            },
+            Ok("noaes") => HostVectorFeatures {
+                aes: false,
+                pclmulqdq: false,
+                vaes: false,
+                vpclmulqdq: false,
                 ..self
             },
             Ok("avx2") => HostVectorFeatures {
@@ -255,6 +288,88 @@ impl HostVectorInstruction {
             HostVectorInstruction::Map38(isa, _) => isa,
         }
     }
+}
+
+/// An AES-NI or PCLMULQDQ instruction (`crypto_form`), each 128-bit lane of the result computed
+/// from the same lane of the operands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CryptoOp {
+    /// aesenc, aesenclast, aesdec or aesdeclast (`OPCODE38_AES*`): the state is the first
+    /// operand, the round key the second.
+    Round(u8),
+    /// aesimc of the second operand.
+    InverseMixColumns,
+    /// aeskeygenassist of the second operand, with the round constant.
+    KeyGenerationAssist(u8),
+    /// pclmulqdq, with the quadword selector (bit 0 for the first operand, bit 4 the second).
+    CarrylessMultiply(u8),
+}
+
+impl CryptoOp {
+    /// aesimc and aeskeygenassist do not read the first operand (and have no vvvv).
+    fn unary(self) -> bool {
+        matches!(
+            self,
+            CryptoOp::InverseMixColumns | CryptoOp::KeyGenerationAssist(_)
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CryptoForm {
+    op: CryptoOp,
+    /// 128-bit lanes: 1, or 2 and 4 for the VAES and VPCLMULQDQ forms.
+    lanes: u32,
+    /// `Sse` for the legacy forms, whose first operand is ModRM.reg, which keep the upper lanes
+    /// and whose memory operand must be aligned.
+    gate: VectorGate,
+}
+
+/// The AES-NI and PCLMULQDQ forms `Gen::crypto` lowers: legacy, VEX.128 and VEX.256, and the
+/// EVEX forms without a mask or broadcast (which these never take). Anything else of the
+/// opcodes, a #UD included (VEX.L or a vvvv on aesimc, a mask on VAES), is left to the
+/// interpreter.
+fn crypto_form(insn: &Insn) -> Option<CryptoForm> {
+    const MAP_SHIFT: u32 = 8;
+    const MAP_0F38: u16 = 2;
+    const MAP_0F3A: u16 = 3;
+    // The EVEX vector length past 512 bits is reserved.
+    const EVEX_LONGEST: u8 = 2;
+    if !insn.p66 || insn.rep != 0 {
+        return None;
+    }
+    let map = (insn.op & !(VEX_OP_FLAG | EVEX_OP_FLAG)) >> MAP_SHIFT;
+    let imm = insn.imm as u8;
+    let op = match (map, insn.op as u8) {
+        (
+            MAP_0F38,
+            opcode
+            @ (OPCODE38_AESENC | OPCODE38_AESENCLAST | OPCODE38_AESDEC | OPCODE38_AESDECLAST),
+        ) => CryptoOp::Round(opcode),
+        (MAP_0F38, OPCODE38_AESIMC) => CryptoOp::InverseMixColumns,
+        (MAP_0F3A, OPCODE3A_AESKEYGENASSIST) => CryptoOp::KeyGenerationAssist(imm),
+        (MAP_0F3A, OPCODE3A_PCLMULQDQ) => CryptoOp::CarrylessMultiply(imm),
+        _ => return None,
+    };
+    let (lanes, gate) = if insn.evex {
+        if op.unary()
+            || insn.evex_mask != 0
+            || insn.evex_zeroing
+            || insn.evex_b
+            || insn.evex_ll > EVEX_LONGEST
+        {
+            return None;
+        }
+        (1 << insn.evex_ll, VectorGate::Avx512)
+    } else if insn.vex {
+        if op.unary() && (insn.vex_l || insn.vex_v != 0) {
+            return None;
+        }
+        (if insn.vex_l { 2 } else { 1 }, VectorGate::Avx)
+    } else {
+        (1, VectorGate::Sse)
+    };
+    Some(CryptoForm { op, lanes, gate })
 }
 
 /// Bytes of the two source lanes a `Shuffle` table indexes.
@@ -4134,6 +4249,10 @@ impl<'a> Gen<'a> {
                 let form = legacy_form(&insn).unwrap();
                 store = self.evex(&insn, form, next, insn_index, rip);
             }
+            // AES-NI and PCLMULQDQ in every encoding, where the host has them (`crypto`)
+            _ if plain && crypto_form(&insn).is_some_and(|form| self.crypto_supported(form)) => {
+                self.crypto(&insn, crypto_form(&insn).unwrap(), next, insn_index, rip);
+            }
             // The SHA extensions, pshufd, palignr, pshufb, the SSE2 integer instructions that
             // `vector_alu` leaves, pshuflw/pshufhw, pblendw, movhlps/movlhps: see `whole_vector`
             _ if plain && whole_vector(&insn).is_some() => {
@@ -6032,6 +6151,103 @@ impl<'a> Gen<'a> {
         false
     }
 
+    /// Whether the host has the instruction `form` lowers to (`crypto`).
+    fn crypto_supported(&self, form: CryptoForm) -> bool {
+        let features = self.addrs.vector_features;
+        match form.op {
+            CryptoOp::CarrylessMultiply(_) => features.pclmulqdq,
+            _ => features.aes,
+        }
+    }
+
+    /// An AES-NI or PCLMULQDQ instruction (`CryptoForm`) on the host's own, lane by lane through
+    /// xmm0 (the first operand, then the result) and the second operand's cache slot or xmm1,
+    /// committed through the vector cache. Every encoding of the guest's runs on the host's
+    /// legacy one, which needs nothing but AES-NI or PCLMULQDQ; with VAES or VPCLMULQDQ and AVX2
+    /// a ymm or zmm goes two lanes at a time instead (`begin_wide`). The memory operand, read
+    /// whole, must be inside one page (and aligned for the legacy forms), else the interpreter
+    /// runs the instruction.
+    fn crypto(&mut self, insn: &Insn, form: CryptoForm, next: u64, insn_index: u32, rip: u64) {
+        let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
+        let legacy = form.gate == VectorGate::Sse;
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        if memory {
+            let bytes = form.lanes * XMM_SIZE as u32;
+            self.evex_memory(insn, bytes, legacy, false, next, slow);
+        }
+        let first = if legacy { insn.reg } else { insn.vex_v };
+        let features = self.addrs.vector_features;
+        let wide = form.lanes >= 2
+            && features.avx2
+            && match form.op {
+                CryptoOp::CarrylessMultiply(_) => features.vpclmulqdq,
+                _ => features.vaes,
+            };
+        if wide {
+            self.begin_wide();
+        }
+        for lane in (0..form.lanes).step_by(if wide { 2 } else { 1 }) {
+            let operand_memory = mem_idx(ADDR, SCRATCH_B, 0, lane as i32 * XMM_SIZE);
+            if !form.op.unary() {
+                self.load_lanes(HOST_XMM_DST, first, lane);
+            }
+            // Read only, so straight from its cache slot when it is in a register.
+            let second = if wide {
+                if memory {
+                    self.load_memory_lanes(HOST_XMM_SRC, operand_memory);
+                } else {
+                    self.load_lanes(HOST_XMM_SRC, insn.rm, lane);
+                }
+                HOST_XMM_SRC
+            } else if memory {
+                self.a.xmm_ld(HOST_XMM_SRC, operand_memory);
+                HOST_XMM_SRC
+            } else {
+                self.lane_source(vector_lane_offset(insn.rm, lane) as i32)
+            };
+            match (form.op, wide) {
+                (CryptoOp::Round(opcode), false) => self.a.xmm_op38(opcode, HOST_XMM_DST, second),
+                (CryptoOp::Round(opcode), true) => self.a.vex_rr(
+                    VexOp::map38(opcode),
+                    true,
+                    HOST_XMM_DST,
+                    HOST_XMM_DST,
+                    second,
+                ),
+                (CryptoOp::InverseMixColumns, _) => {
+                    self.a.xmm_op38(OPCODE38_AESIMC, HOST_XMM_DST, second)
+                }
+                (CryptoOp::KeyGenerationAssist(constant), _) => {
+                    self.a
+                        .xmm_op3a(OPCODE3A_AESKEYGENASSIST, HOST_XMM_DST, second, constant)
+                }
+                (CryptoOp::CarrylessMultiply(selector), false) => {
+                    self.a
+                        .xmm_op3a(OPCODE3A_PCLMULQDQ, HOST_XMM_DST, second, selector)
+                }
+                (CryptoOp::CarrylessMultiply(selector), true) => self.a.vex_rri(
+                    VexOp::map3a(OPCODE3A_PCLMULQDQ),
+                    true,
+                    HOST_XMM_DST,
+                    HOST_XMM_DST,
+                    second,
+                    selector,
+                ),
+            }
+            // No mask (`crypto_form`), so the element size does not matter.
+            self.commit_lanes(insn, 0, insn.reg, lane);
+        }
+        if wide {
+            self.end_wide();
+        }
+        if !legacy {
+            self.zero_vector_lanes(insn.reg, form.lanes);
+        }
+        self.a.bind(resume);
+        // The TLB probe clobbered the host flags.
+        self.live = false;
+    }
+
     /// `rips[k]` is the guest rip of instruction `k`; `end_rip` is the rip after the last one.
     pub fn compile(&mut self, rips: &[u64], end_rip: u64) {
         let count = self.insns.len();
@@ -6371,5 +6587,121 @@ mod tests {
         assert!(contains(&code, &HOST_VZEROUPPER));
         // No pass through `OPMASK_EXPANSION`: no punpcklqdq to put its halves together.
         assert!(!contains(&code, &[0x66, 0x0f, 0x6c]));
+    }
+
+    #[test]
+    fn a_host_with_aes_ni_and_pclmulqdq_runs_them_inline_and_one_without_does_not() {
+        // aesenc xmm0, xmm1 and pclmulqdq xmm0, xmm1, 0x11
+        let cases: [(&[u8], &[u8]); 2] = [
+            (&[0x66, 0x0f, 0x38, 0xdc, 0xc1], &[0x66, 0x0f, 0x38, 0xdc]),
+            (
+                &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x11],
+                &[0x66, 0x0f, 0x3a, 0x44],
+            ),
+        ];
+        let with = host_with(|features| {
+            features.aes = true;
+            features.pclmulqdq = true;
+        });
+        let without = host_with(|_| {});
+        for (guest, host) in cases {
+            assert!(contains(&compiled(&with, guest), host), "{guest:02x?}");
+            assert!(!contains(&compiled(&without, guest), host), "{guest:02x?}");
+        }
+        // vaesenc ymm0, ymm1, ymm2: two lanes at once with VAES, else lane by lane.
+        let vaesenc_ymm = [0xc4, 0xe2, 0x75, 0xdc, 0xc2];
+        let host_vaesenc_ymm = [0xc4, 0xe2, 0x7d, 0xdc, 0xc1];
+        let vaes = host_with(|features| {
+            features.aes = true;
+            features.avx2 = true;
+            features.vaes = true;
+        });
+        assert!(contains(&compiled(&vaes, &vaesenc_ymm), &host_vaesenc_ymm));
+        let lanes = compiled(&with, &vaesenc_ymm);
+        assert!(!contains(&lanes, &host_vaesenc_ymm));
+        assert!(contains(&lanes, &[0x66, 0x0f, 0x38, 0xdc]));
+    }
+
+    /// AES-NI and PCLMULQDQ (`Gen::crypto`) against the interpreter: every encoding, register
+    /// and memory operands (unaligned for the VEX and EVEX forms), every class of
+    /// the pclmulqdq and aeskeygenassist immediates, and short runs that read the result back
+    /// through the vector cache. Runs on each host's own AES-NI, Rosetta's included.
+    mod crypto {
+        use crate::jit::diff_evex::run_table;
+
+        #[test]
+        fn aes_and_carryless_multiply_forms_match_the_interpreter() {
+            run_table(FORMS);
+        }
+
+        #[test]
+        fn aes_results_are_read_back_through_the_vector_cache() {
+            run_table(SEQUENCES);
+        }
+
+        #[rustfmt::skip]
+        const FORMS: &[(&str, &[u8])] = &[
+        ("aesenc xmm0, xmm1", &[0x66, 0x0f, 0x38, 0xdc, 0xc1, 0xf4]),
+        ("aesenclast xmm9, xmm2", &[0x66, 0x44, 0x0f, 0x38, 0xdd, 0xca, 0xf4]),
+        ("aesdec xmm3, xmm12", &[0x66, 0x41, 0x0f, 0x38, 0xde, 0xdc, 0xf4]),
+        ("aesdeclast xmm15, xmm15", &[0x66, 0x45, 0x0f, 0x38, 0xdf, 0xff, 0xf4]),
+        ("aesimc xmm4, xmm5", &[0x66, 0x0f, 0x38, 0xdb, 0xe5, 0xf4]),
+        ("aesimc xmm11, xmm11", &[0x66, 0x45, 0x0f, 0x38, 0xdb, 0xdb, 0xf4]),
+        ("aeskeygenassist xmm6, xmm7, 0x00", &[0x66, 0x0f, 0x3a, 0xdf, 0xf7, 0x00, 0xf4]),
+        ("aeskeygenassist xmm6, xmm7, 0x01", &[0x66, 0x0f, 0x3a, 0xdf, 0xf7, 0x01, 0xf4]),
+        ("aeskeygenassist xmm13, xmm7, 0x36", &[0x66, 0x44, 0x0f, 0x3a, 0xdf, 0xef, 0x36, 0xf4]),
+        ("aeskeygenassist xmm6, xmm14, 0xff", &[0x66, 0x41, 0x0f, 0x3a, 0xdf, 0xf6, 0xff, 0xf4]),
+        ("pclmulqdq xmm8, xmm1, 0x00", &[0x66, 0x44, 0x0f, 0x3a, 0x44, 0xc1, 0x00, 0xf4]),
+        ("pclmulqdq xmm8, xmm1, 0x01", &[0x66, 0x44, 0x0f, 0x3a, 0x44, 0xc1, 0x01, 0xf4]),
+        ("pclmulqdq xmm8, xmm1, 0x10", &[0x66, 0x44, 0x0f, 0x3a, 0x44, 0xc1, 0x10, 0xf4]),
+        ("pclmulqdq xmm8, xmm1, 0x11", &[0x66, 0x44, 0x0f, 0x3a, 0x44, 0xc1, 0x11, 0xf4]),
+        ("pclmulqdq xmm2, xmm10, 0xee", &[0x66, 0x41, 0x0f, 0x3a, 0x44, 0xd2, 0xee, 0xf4]),
+        ("pclmulqdq xmm2, xmm2, 0xff", &[0x66, 0x0f, 0x3a, 0x44, 0xd2, 0xff, 0xf4]),
+        ("aesenc xmm0, xmmword ptr [rbx + 0x40]", &[0x66, 0x0f, 0x38, 0xdc, 0x43, 0x40, 0xf4]),
+        ("aesdeclast xmm10, xmmword ptr [rbx]", &[0x66, 0x44, 0x0f, 0x38, 0xdf, 0x13, 0xf4]),
+        ("aesimc xmm1, xmmword ptr [rbx]", &[0x66, 0x0f, 0x38, 0xdb, 0x0b, 0xf4]),
+        ("aeskeygenassist xmm2, xmmword ptr [rbx + 0x10], 0x1b", &[0x66, 0x0f, 0x3a, 0xdf, 0x53, 0x10, 0x1b, 0xf4]),
+        ("pclmulqdq xmm3, xmmword ptr [rbx + 0x20], 0x10", &[0x66, 0x0f, 0x3a, 0x44, 0x5b, 0x20, 0x10, 0xf4]),
+        ("pclmulqdq xmm12, xmmword ptr [rbx + 0x30], 0x01", &[0x66, 0x44, 0x0f, 0x3a, 0x44, 0x63, 0x30, 0x01, 0xf4]),
+        ("vaesenc xmm0, xmm1, xmm2", &[0xc4, 0xe2, 0x71, 0xdc, 0xc2, 0xf4]),
+        ("vaesenclast xmm10, xmm11, xmm12", &[0xc4, 0x42, 0x21, 0xdd, 0xd4, 0xf4]),
+        ("vaesdec xmm0, xmm0, xmmword ptr [rbx + 0x40]", &[0xc4, 0xe2, 0x79, 0xde, 0x43, 0x40, 0xf4]),
+        ("vaesdeclast xmm1, xmm2, xmmword ptr [rbx + 8]", &[0xc4, 0xe2, 0x69, 0xdf, 0x4b, 0x08, 0xf4]),
+        ("vaesimc xmm3, xmm4", &[0xc4, 0xe2, 0x79, 0xdb, 0xdc, 0xf4]),
+        ("vaesimc xmm3, xmmword ptr [rbx]", &[0xc4, 0xe2, 0x79, 0xdb, 0x1b, 0xf4]),
+        ("vaeskeygenassist xmm5, xmm6, 0x80", &[0xc4, 0xe3, 0x79, 0xdf, 0xee, 0x80, 0xf4]),
+        ("vaeskeygenassist xmm5, xmmword ptr [rbx + 0x50], 0x02", &[0xc4, 0xe3, 0x79, 0xdf, 0x6b, 0x50, 0x02, 0xf4]),
+        ("vpclmulqdq xmm7, xmm8, xmm9, 0x01", &[0xc4, 0xc3, 0x39, 0x44, 0xf9, 0x01, 0xf4]),
+        ("vpclmulqdq xmm7, xmm8, xmm9, 0x10", &[0xc4, 0xc3, 0x39, 0x44, 0xf9, 0x10, 0xf4]),
+        ("vpclmulqdq xmm7, xmm8, xmmword ptr [rbx + 0x30], 0x11", &[0xc4, 0xe3, 0x39, 0x44, 0x7b, 0x30, 0x11, 0xf4]),
+        ("vaesenc ymm0, ymm1, ymm2", &[0xc4, 0xe2, 0x75, 0xdc, 0xc2, 0xf4]),
+        ("vaesdec ymm9, ymm9, ymm9", &[0xc4, 0x42, 0x35, 0xde, 0xc9, 0xf4]),
+        ("vaesdeclast ymm3, ymm3, ymmword ptr [rbx + 0x20]", &[0xc4, 0xe2, 0x65, 0xdf, 0x5b, 0x20, 0xf4]),
+        ("vaesenclast ymm3, ymm4, ymmword ptr [rbx + 0x8]", &[0xc4, 0xe2, 0x5d, 0xdd, 0x5b, 0x08, 0xf4]),
+        ("vpclmulqdq ymm4, ymm5, ymm6, 0x11", &[0xc4, 0xe3, 0x55, 0x44, 0xe6, 0x11, 0xf4]),
+        ("vpclmulqdq ymm4, ymm5, ymm6, 0x00", &[0xc4, 0xe3, 0x55, 0x44, 0xe6, 0x00, 0xf4]),
+        ("vpclmulqdq ymm4, ymm5, ymmword ptr [rbx], 0x10", &[0xc4, 0xe3, 0x55, 0x44, 0x23, 0x10, 0xf4]),
+        ("vaesenc zmm0, zmm1, zmm2", &[0x62, 0xf2, 0x75, 0x48, 0xdc, 0xc2, 0xf4]),
+        ("vaesenc xmm16, xmm17, xmm18", &[0x62, 0xa2, 0x75, 0x00, 0xdc, 0xc2, 0xf4]),
+        ("vaesdec ymm20, ymm21, ymm5", &[0x62, 0xe2, 0x55, 0x20, 0xde, 0xe5, 0xf4]),
+        ("vaesenclast ymm20, ymm21, ymmword ptr [rbx + 0x40]", &[0x62, 0xe2, 0x55, 0x20, 0xdd, 0x63, 0x02, 0xf4]),
+        ("vaesdeclast zmm1, zmm1, zmmword ptr [rbx + 0x40]", &[0x62, 0xf2, 0x75, 0x48, 0xdf, 0x4b, 0x01, 0xf4]),
+        ("vpclmulqdq zmm3, zmm24, zmm25, 0x10", &[0x62, 0x93, 0x3d, 0x40, 0x44, 0xd9, 0x10, 0xf4]),
+        ("vpclmulqdq zmm3, zmm4, zmmword ptr [rbx + 0x40], 0x01", &[0x62, 0xf3, 0x5d, 0x48, 0x44, 0x5b, 0x01, 0x01, 0xf4]),
+        ("vpclmulqdq xmm30, xmm4, xmm31, 0x11", &[0x62, 0x03, 0x5d, 0x08, 0x44, 0xf7, 0x11, 0xf4]),
+        ];
+
+        #[rustfmt::skip]
+        const SEQUENCES: &[(&str, &[u8])] = &[
+        ("pxor xmm0, xmm3; aesenc xmm0, xmm1; paddd xmm2, xmm0", &[0x66, 0x0f, 0xef, 0xc3, 0x66, 0x0f, 0x38, 0xdc, 0xc1, 0x66, 0x0f, 0xfe, 0xd0, 0xf4]),
+        ("paddd xmm1, xmm1; aesenc xmm0, xmm1; aesenclast xmm0, xmm1; movdqa xmmword ptr [rbx + 0x100], xmm0", &[0x66, 0x0f, 0xfe, 0xc9, 0x66, 0x0f, 0x38, 0xdc, 0xc1, 0x66, 0x0f, 0x38, 0xdd, 0xc1, 0x66, 0x0f, 0x7f, 0x83, 0x00, 0x01, 0x00, 0x00, 0xf4]),
+        ("paddd xmm4, xmm4; aesimc xmm4, xmm4; paddd xmm5, xmm4", &[0x66, 0x0f, 0xfe, 0xe4, 0x66, 0x0f, 0x38, 0xdb, 0xe4, 0x66, 0x0f, 0xfe, 0xec, 0xf4]),
+        ("pclmulqdq xmm0, xmm1, 0x11; pxor xmm0, xmm1; aesimc xmm2, xmm0; paddq xmm2, xmm0", &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x11, 0x66, 0x0f, 0xef, 0xc1, 0x66, 0x0f, 0x38, 0xdb, 0xd0, 0x66, 0x0f, 0xd4, 0xd0, 0xf4]),
+        ("aeskeygenassist xmm2, xmm1, 1; pshufd xmm2, xmm2, 0xff; pxor xmm1, xmm2; aesenc xmm3, xmm1", &[0x66, 0x0f, 0x3a, 0xdf, 0xd1, 0x01, 0x66, 0x0f, 0x70, 0xd2, 0xff, 0x66, 0x0f, 0xef, 0xca, 0x66, 0x0f, 0x38, 0xdc, 0xd9, 0xf4]),
+        ("pxor xmm0, xmm1; aesenc xmm0, xmm2; aesenc xmm0, xmm3; aesenc xmm0, xmm4; aesenc xmm0, xmm5; aesenclast xmm0, xmm6; pxor xmm7, xmm0", &[0x66, 0x0f, 0xef, 0xc1, 0x66, 0x0f, 0x38, 0xdc, 0xc2, 0x66, 0x0f, 0x38, 0xdc, 0xc3, 0x66, 0x0f, 0x38, 0xdc, 0xc4, 0x66, 0x0f, 0x38, 0xdc, 0xc5, 0x66, 0x0f, 0x38, 0xdd, 0xc6, 0x66, 0x0f, 0xef, 0xf8, 0xf4]),
+        ("vpaddd ymm0, ymm0, ymm1; vaesenc ymm0, ymm0, ymm2; vpaddd ymm3, ymm0, ymm0", &[0xc5, 0xfd, 0xfe, 0xc1, 0xc4, 0xe2, 0x7d, 0xdc, 0xc2, 0xc5, 0xfd, 0xfe, 0xd8, 0xf4]),
+        ("vpxor xmm6, xmm6, xmm7; vpclmulqdq xmm6, xmm6, xmm7, 0x01; vpaddq xmm8, xmm6, xmm7", &[0xc5, 0xc9, 0xef, 0xf7, 0xc4, 0xe3, 0x49, 0x44, 0xf7, 0x01, 0xc5, 0x49, 0xd4, 0xc7, 0xf4]),
+        ("vpxor ymm1, ymm1, ymm2; vpclmulqdq ymm1, ymm1, ymm2, 0x10; vpaddq ymm8, ymm1, ymm1", &[0xc5, 0xf5, 0xef, 0xca, 0xc4, 0xe3, 0x75, 0x44, 0xca, 0x10, 0xc5, 0x75, 0xd4, 0xc1, 0xf4]),
+        ];
     }
 }
