@@ -227,14 +227,30 @@ What the renderers needed from the library and the rings, from M0's and M1's "Le
 - The capset now takes its format masks from the renderer's format table and claims occlusion queries, conditional rendering, and independent blend and timer queries where the host has them (`HostFeatures::probe`, `capset_v2_with`). Transform feedback is claimed but not implemented: GLES 3.0 requires it, and without it Mesa stays at GLES 2.0. With `EXT_color_buffer_float` the guest should reach GLES 3.0, and desktop GL 3.0 with `OES_draw_buffers_indexed` too.
 - Tested against a recording `Gl` (clears, draws, transfers, readbacks, blits, queries, split shaders, sub-contexts, malformed and random streams).
 
+## What M4 on the page and M5 built
+
+- Web: `crates/uemulator-render-web`, a second wasm module (a cdylib, empty off wasm32) that the render worker runs: `uemulator-virgl`'s `Renderer` over `www/gl.js`, one JS import per `Gl` method on the WebGL2 context of `#screen-3d`. `www/virgl.js` wraps it and answers fences and reads itself if the module ever traps, so the guest never hangs. `render.js` copies up to 4 MiB of whole ring records into it per turn and blits `present()`'s texture to the canvas once per turn. The worker's `ready` message carries the 14 WebGL2 limits and the `HostFeatures` bits as a fifteenth word, and `uw_set_gpu` builds the capsets from them. `?gpu=debug` logs every WebGL call that failed. Under Node (`hack/wasm/boot.mjs --gpu`) the same module runs on a null context that hands out names, so fences still complete. M0's JS decoder is gone.
+- CLI: `--gpu` on `advanced boot` and `quick create`/`edit`/`boot` (kept in `machine.toml`; needs a screen; refused with `--verify`, `--suspend-to`, `--resume-from` and checkpoints, since GL textures are not in a snapshot). A render thread owns a headless context: CGL with OpenGL 4.1 core on macOS, EGL surfaceless (GLES 3.0, else 3.3 core) on Linux, WGL 3.3 core on Windows; without one the screen stays 2D. `gpu/gl_glow.rs` implements `Gl` over `glow` and hides what a desktop core profile lacks against GLES 3.0 (primitive restart index, `PROGRAM_POINT_SIZE`, `glTexStorage*` before 4.2); `Gl::dialect()` makes the translator write GLSL 3.30 there. The scanout is read back through a pixel pack buffer and a fence, at most every 16 ms, and published with `DisplayHandle::publish_scanout`, so the viewer and `/screenshot.png` work unchanged. A panic in the renderer leaves a thread that completes fences without drawing. The Linux and Windows contexts have only been compiled.
+
+Measured with `hack/gpu/image.py`'s guest (Alpine edge, Mesa 26.3.2) on an Apple M5 Max:
+
+| | CLI (OpenGL 4.1 core) | page (Chromium, WebGL2 on ANGLE Metal) |
+|---|---|---|
+| guest's version | GL 3.0, GLES 3.0 | GL 3.0, GLES 3.0 |
+| kmscube (frames the guest submits) | about 5,400 a second | about 270 a second |
+| glmark2-es2-drm score (`--visual-config a=0`) | 8028 | 578 |
+| weston | desktop and panel | desktop and panel |
+
+The frame rates count what the guest submits, not frames on screen: virtio-gpu has no vblank, and the guest does not wait on the GPU. The page is slower by its WebGL validation and one JS call per GL call, and by the emulator sharing the page with the render worker.
+
 ## Milestones
 
 - **M0, spike (web only, throwaway allowed; done, above, with Alpine edge's Mesa because 3.24's has no virgl):** the render worker with a transferred `OffscreenCanvas`, the two rings, `uw_set_gpu` with hand-written capset bytes, the device offering `VIRGL` and answering capsets, contexts, `RESOURCE_CREATE_3D`, fenced `SUBMIT_3D` with only `VIRGL_CCMD_CLEAR` and `SET_FRAMEBUFFER_STATE` decoded, and `SET_SCANOUT`/`RESOURCE_FLUSH` of the cleared resource. Exit: an Alpine guest with `mesa-dri-gallium` runs a program that clears to a colour through EGL on the `virtio_gpu` render node (kmscube is the next step up), the colour appears on the page, and the guest does not hang on the fence. Settles the "Verify in M0" list.
 - **M1, device (done, above):** the full route A device side in `vgpu.rs` with the `GpuLink` interface (`MachineConfig::gpu`, in place of the sketch's `GpuRenderer`/`gpu_renderer`) and a fake renderer in the tests (below). No renderer in the library; every machine without `gpu` is unchanged.
 - **M2, decoder (done, above):** `crates/uemulator-virgl` decodes every non-video command into typed state changes, with golden tests from captured streams. Optional A2 on Linux CLI hosts here to see real guests through the M1 device.
 - **M3, shaders (done, above):** TGSI text parser and the GLSL ES 3.00 translator for vertex and fragment shaders: arithmetic, texturing, control flow, the shader keys. Golden tests; the outputs pass a GLSL ES validator at test time if one is vendored (no network).
-- **M4, web renderer:** the `Gl` binding in the render worker, formats, transfers both ways, queries, blits, the stacked canvas. Exit: kmscube, glmark2-es2 and a compositor (weston or sway) on the page; numbers recorded in this plan.
-- **M5, CLI renderer:** ANGLE plus `glow` on a render thread, readback into the `DisplayHandle`. Exit: the same guests in the CLI viewer.
+- **M4, web renderer (done, above, but for the issues under "Open"):** the `Gl` binding in the render worker, formats, transfers both ways, queries, blits, the stacked canvas. Exit: kmscube, glmark2-es2 and a compositor (weston or sway) on the page; numbers recorded in this plan.
+- **M5, CLI renderer (done, above, with the host's own OpenGL in place of ANGLE):** ANGLE plus `glow` on a render thread, readback into the `DisplayHandle`. Exit: the same guests in the CLI viewer.
 - **M6, breadth:** streamout, MSAA surfaces, the extensions WebGL2 offers (clip distances, polygon mode, depth clamp), a desktop GL backend for the CLI if wanted. Venus reconsidered for the CLI only.
 
 ## Testing
