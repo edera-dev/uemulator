@@ -1383,6 +1383,38 @@ pub(crate) fn evex_lane_form(insn: &Insn, bytes: u32) -> Option<EvexForm> {
     build(one.kind, one.element_log2)
 }
 
+/// Whether an instruction leaves every vector register alone, so a backend's vector register
+/// cache (`emit::VectorCache` and the x86-64 and wasm ones) may stay across it: the one-byte opcodes and the 0F general-register ones compilers put inside vector
+/// loops. Anything else that the cache does not see (fxrstor, xrstor, ldmxcsr-free helpers,
+/// the vector forms compiled without the cache) empties it.
+pub(crate) fn leaves_vector_registers_alone(insn: &Insn) -> bool {
+    const MAP_SHIFT: u32 = 8;
+    const MAP_ONE_BYTE: u16 = 0;
+    const MAP_0F: u16 = 1;
+    if insn.op & (VEX_OP_FLAG | EVEX_OP_FLAG) != 0 {
+        return false;
+    }
+    let opcode = insn.op & 0xff;
+    match insn.op >> MAP_SHIFT {
+        MAP_ONE_BYTE => true,
+        // cmov, jcc, setcc, cpuid, bt/bts/btr/btc, shld/shrd, imul, cmpxchg, movzx, popcnt,
+        // bsf/bsr, movsx, xadd, bswap, nop r/m
+        MAP_0F => matches!(
+            opcode,
+            0x1f | 0x40..=0x4f
+                | 0x80..=0x9f
+                | 0xa2..=0xa5
+                | 0xab..=0xad
+                | 0xaf..=0xb3
+                | 0xb6..=0xbf
+                | 0xc0
+                | 0xc1
+                | 0xc8..=0xcf
+        ),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
