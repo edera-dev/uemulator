@@ -377,7 +377,7 @@ pub(crate) extern "C" fn helper_cond(cpu: &mut Cpu, cc: u64) -> u64 {
 /// jcc rel8 and rel32: the one kind of block end the block compilers decode past
 /// (`blocks::decode_block`), making the taken branch a side exit.
 pub(crate) fn is_conditional_branch(insn: &Insn) -> bool {
-    matches!(insn.op, 0x70..=0x7f | 0x180..=0x18f)
+    matches!(insn.op, 0x70..=0x7f | 0x180..=0x18f | JRCXZ)
 }
 
 /// The operand size of a memory read-modify-write the generators lower (`memory_rmw_op`): the
@@ -390,10 +390,15 @@ pub(crate) fn rmw_operand_size(insn: &Insn) -> u8 {
     }
 }
 
+/// `jrcxz rel8` (`jecxz` with a 67 prefix): branches when rcx (ecx) is zero, without reading or
+/// writing flags. The generators lower it as a jcc on the count register, so it is a
+/// conditional branch to the block decoder too: blocks run on past it.
+pub(crate) const JRCXZ: u16 = 0xe3;
+
 pub(crate) fn is_inline_terminator(insn: &Insn) -> bool {
     matches!(
         insn.op,
-        0x70..=0x7f | 0x180..=0x18f | 0xe9 | 0xeb | 0xe8 | 0xc3
+        0x70..=0x7f | 0x180..=0x18f | JRCXZ | 0xe9 | 0xeb | 0xe8 | 0xc3
     ) || (insn.op == 0xff && matches!(insn.reg & 7, 2 | 4))
 }
 
@@ -1787,14 +1792,14 @@ mod tests {
     }
 
     #[test]
-    fn the_inline_terminators_are_jcc_jmp_call_and_ret() {
+    fn the_inline_terminators_are_jcc_jrcxz_jmp_call_and_ret() {
         for op in (0x70..=0x7f)
             .chain(0x180..=0x18f)
-            .chain([0xe9, 0xeb, 0xe8, 0xc3])
+            .chain([JRCXZ, 0xe9, 0xeb, 0xe8, 0xc3])
         {
             assert!(is_inline_terminator(&insn_with_op(op)), "opcode {op:#x}");
         }
-        for op in [0xe0, 0xe3, 0xc2, 0xcb, 0xf4, 0xff, 0xcc, 0xcd, OP_INVALID] {
+        for op in [0xe0, 0xe2, 0xc2, 0xcb, 0xf4, 0xff, 0xcc, 0xcd, OP_INVALID] {
             assert!(!is_inline_terminator(&insn_with_op(op)), "opcode {op:#x}");
         }
     }

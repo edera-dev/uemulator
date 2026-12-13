@@ -1218,6 +1218,14 @@ fn cmpxchg16b_matches_the_interpreter_with_ordered_memory() {
     }
 }
 
+/// jrcxz and jecxz (`jrcxz_and_jecxz_match_over_counts` in `diff_flow.rs` has the differential
+/// cases). A zero displacement makes both outcomes the next instruction.
+#[test]
+#[cfg(feature = "jit")]
+fn jrcxz_runs_without_the_interpreter() {
+    assert_lowered(&[&[0xe3, 0x00], &[0x67, 0xe3, 0x00]]);
+}
+
 /// popcnt r64, r/m64 and r32, r/m32 (`bit_scan_forms_match_over_edge_sources` in `diff_alu.rs`
 /// has the differential cases).
 #[test]

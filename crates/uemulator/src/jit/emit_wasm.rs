@@ -6922,6 +6922,23 @@ impl<'a> Gen<'a> {
                 self.inlined += 1;
                 return true;
             }
+            // jrcxz rel8, or jecxz with 67: the jcc shape on rcx (ecx) being zero. It is not in
+            // `keeps_pending_record`, so a deferred flag record was flushed above and both exits
+            // find it in `Cpu`.
+            JRCXZ => {
+                let target = next.wrapping_add(insn.imm as u64);
+                let count_size = if insn.addr32 { 4 } else { 8 };
+                self.read_reg(GUEST_RCX, false, count_size);
+                self.c.op(op::I64_EQZ);
+                self.c.begin_if(BLOCK_VOID);
+                self.chain_to(target, retired);
+                self.end();
+                if self.last {
+                    self.chain_to(next, retired);
+                }
+                self.inlined += 1;
+                return true;
+            }
             0xe9 | 0xeb => {
                 self.chain_to(next.wrapping_add(insn.imm as u64), retired);
                 self.inlined += 1;
