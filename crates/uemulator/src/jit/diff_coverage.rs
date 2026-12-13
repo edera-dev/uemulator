@@ -1218,6 +1218,19 @@ fn cmpxchg16b_matches_the_interpreter_with_ordered_memory() {
     }
 }
 
+/// rol/ror r/m16, 8 (`rotate_word_by_eight_matches_over_values` in `diff_alu.rs` has the
+/// differential cases).
+#[test]
+#[cfg(feature = "jit")]
+fn rotate_word_by_eight_runs_without_the_interpreter() {
+    assert_lowered(&[
+        &[0x66, 0xc1, 0xc0, 0x08],
+        &[0x66, 0xc1, 0xc8, 0x08],
+        &[0x66, 0x41, 0xc1, 0xc1, 0x08],
+        &[0x66, 0xc1, 0x0b, 0x08],
+    ]);
+}
+
 /// rol/ror of bytes and words by an immediate, by 1 and by CL
 /// (`narrow_rotates_match_over_counts_and_values` in `diff_alu.rs` has the differential cases).
 #[test]

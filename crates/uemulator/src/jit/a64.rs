@@ -701,6 +701,10 @@ impl Asm {
         let word = if is64 { 0xdac0_0c00 } else { 0x5ac0_0800 };
         self.put(word | rn << RN_SHIFT | rd, Writes::Gp(rd));
     }
+    /// `rev16 wd, wn`: swaps the two bytes of each halfword of the 32-bit operand.
+    pub fn rev16(&mut self, rd: u32, rn: u32) {
+        self.put(0x5ac0_0400 | rn << RN_SHIFT | rd, Writes::Gp(rd));
+    }
     /// Unsigned and signed division, rounding toward zero; a zero divisor gives 0 and
     /// `MIN / -1` gives `MIN`, without a trap.
     pub fn udiv(&mut self, rd: u32, rn: u32, rm: u32, is64: bool) {
@@ -1555,7 +1559,7 @@ mod tests {
         a.prfm(PRFM_STORE_L1_KEEP, 5);
         // llvm-mc -mattr=+lse: ldaddal w1, w0, [x4]; ldaddal x1, x0, [x4]; ldclral w5, w0, [x4];
         // ldeoral x5, x0, [x4]; ldsetal w5, w0, [x4]; swpal x1, x0, [x4]; casal w0, w1, [x4];
-        // casal x0, x1, [x4]; cnt v0.8b, v0.8b; addv b0, v0.8b
+        // casal x0, x1, [x4]; rev16 w0, w1; cnt v0.8b, v0.8b; addv b0, v0.8b
         a.ld_atomic(AtomicOp::Add, 1, 0, 4, 4);
         a.ld_atomic(AtomicOp::Add, 1, 0, 4, 8);
         a.ld_atomic(AtomicOp::Clear, 5, 0, 4, 4);
@@ -1564,6 +1568,7 @@ mod tests {
         a.swpal(1, 0, 4, 8);
         a.casal(0, 1, 4, 4);
         a.casal(0, 1, 4, 8);
+        a.rev16(0, 1);
         a.cnt_8b(0, 0);
         a.addv_8b(0, 0);
         // ldaddalb, ldaddalh w1, w0, [x4]; swpalb, swpalh w1, w0, [x4]; casalb, casalh w0, w1,
@@ -1613,6 +1618,7 @@ mod tests {
                 0xf8e1_8080,
                 0x88e0_fc81,
                 0xc8e0_fc81,
+                0x5ac0_0420,
                 0x0e20_5800,
                 0x0e31_b800,
                 0x38e1_0080,

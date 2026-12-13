@@ -2399,6 +2399,12 @@ impl<'a> Gen<'a> {
         let zero_count = self.a.label();
         let merge = self.a.label();
         match count {
+            // A 16-bit rotation by 8 either way swaps the two bytes: bswap swaps them in both
+            // copies of the word, and the shift brings the upper copy down.
+            Some(BYTE_SWAP_ROTATE_COUNT) if size == 2 => {
+                self.a.bswap_r(ACC, false);
+                self.a.shift_ri(SHR, ACC, 16, false);
+            }
             Some(count) => self.a.shift_ri(host_op, ACC, count as u8, is64),
             None => {
                 self.ld_gpr(OPERAND, GUEST_RCX);
