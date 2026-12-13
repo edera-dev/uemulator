@@ -771,7 +771,7 @@ window.addEventListener("resize", relayout);
 let view = "terminal";
 const canvas = $("screen");
 // ?gpu gives the guest a 3D GPU (virgl, docs/plans/25-gpu-3d.md) drawn by a render worker of its
-// own onto the canvas over the screen. M0: only clears are drawn.
+// own onto the canvas over the screen (render.js: uemulator-virgl's renderer over WebGL2).
 const GPU_REQUESTED = new URLSearchParams(location.search).has("gpu");
 let renderWorker = null;
 // Screenshots asked of the render worker, by id, until it answers.

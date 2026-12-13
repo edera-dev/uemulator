@@ -20,7 +20,7 @@
 //! the bytes only whole, so the pieces are joined here.
 
 use uemulator::{GpuBox, GpuCapset, GpuCommand, GpuLimits, GpuLink, GpuResource, Rect};
-use uemulator_virgl::caps::{self, HostLimits};
+use uemulator_virgl::caps::{self, HostFeatures, HostLimits};
 
 // Command record kinds.
 const RECORD_RESET: u32 = 1;
@@ -48,8 +48,10 @@ const WORD_BYTES: usize = 4;
 const COMPLETION_BUFFER_BYTES: usize = 64 << 10;
 
 /// The `HostLimits` fields `uw_set_gpu` takes, in declaration order, as `u32`; the two texel
-/// offsets last, as `i32`.
-pub(crate) const LIMIT_WORDS: usize = 14;
+/// offsets after them, as `i32`; then `HostFeatures::to_bits` of the render worker's renderer,
+/// which probed the extensions the capset may claim.
+pub(crate) const LIMIT_WORDS: usize = 15;
+const FEATURES_WORD: usize = 14;
 /// What the device holds a buffer resource and all resources together to; the page has no way
 /// to ask WebGL how much memory there is.
 const MAX_BUFFER_BYTES: u32 = 256 << 20;
@@ -66,8 +68,8 @@ unsafe extern "C" {
     fn host_gpu_receive(ptr: *mut u8, capacity: usize) -> isize;
 }
 
-/// The link and its capsets from the page's WebGL2 limits, for `MachineConfig::gpu`. `renderer`
-/// is the capset's host name (`capset_v2`).
+/// The link and its capsets from the page's WebGL2 limits and features, for
+/// `MachineConfig::gpu`. `renderer` is the capset's host name (`capset_v2`).
 pub(crate) fn link(words: &[u32; LIMIT_WORDS], renderer: &str) -> GpuLink {
     let limits = HostLimits {
         max_texture_size: words[0],
@@ -84,16 +86,17 @@ pub(crate) fn link(words: &[u32; LIMIT_WORDS], renderer: &str) -> GpuLink {
         max_texture_units: words[11],
         texel_offsets: (words[12] as i32, words[13] as i32),
     };
+    let features = HostFeatures::from_bits(words[FEATURES_WORD]);
     let capsets = vec![
         GpuCapset {
             id: GpuCapset::VIRGL,
             max_version: caps::VIRGL_VERSION,
-            data: caps::capset_v1(&limits),
+            data: caps::capset_v1_with(&limits, &features),
         },
         GpuCapset {
             id: GpuCapset::VIRGL2,
             max_version: caps::VIRGL2_VERSION,
-            data: caps::capset_v2(&limits, renderer),
+            data: caps::capset_v2_with(&limits, renderer, &features),
         },
     ];
     GpuLink::new(

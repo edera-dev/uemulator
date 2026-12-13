@@ -1,0 +1,14 @@
+[package]
+name = "uemulator-render-web"
+description = "The web page's render worker module: uemulator-virgl's renderer over WebGL2, for guest 3D"
+version.workspace = true
+edition.workspace = true
+
+# A module only on wasm32 (www/render.js instantiates it); elsewhere the C ABI and the WebGL2
+# imports are left out, so the workspace's host builds link nothing that only a page provides,
+# and the record decoder still builds and is tested there.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+uemulator-virgl = { path = "../uemulator-virgl" }

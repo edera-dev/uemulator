@@ -754,6 +754,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "uemulator-render-web"
+version = "0.1.0"
+dependencies = [
+ "uemulator-virgl",
+]
+
+[[package]]
 name = "uemulator-snapshot-derive"
 version = "0.1.0"
 
