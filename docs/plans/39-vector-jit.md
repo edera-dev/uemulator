@@ -70,6 +70,6 @@ The register cache's share of that: packed-fp 5.7 to 4.3, min-max 5.7 to 4.2, sq
 ## Next
 
 - The register cache on x86-64 (xmm6-15 are callee-saved on Win64 and UEFI hosts and caller-saved on System V, so it would have to follow the same reload rule) and on wasm (v128 locals, which survive calls).
-- Through the cache on aarch64 too: `scalar_float`, `movq_store` and the inserts and extracts, which still empty it.
+- Through the cache on aarch64 too: `movq_store` and the inserts and extracts, which still empty it.
 - x86-64 hosts: VEX/EVEX host encodings for 256- and 512-bit lanes when the host has AVX2/AVX-512 (detected like FMA), instead of 128-bit pieces.
 - EVEX compares into opmasks, vptestm, vpternlog, broadcasts (EVEX.b), variable shifts, pmovzx/sx, pinsr/pextr, movmskps/pd.
