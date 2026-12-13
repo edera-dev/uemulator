@@ -70,6 +70,52 @@ pub(crate) const JUMP_ENTRY_PHYS_OFFSET: u32 = core::mem::offset_of!(JumpEntry, 
 pub(crate) const JUMP_ENTRY_CODE_OFFSET: u32 = core::mem::offset_of!(JumpEntry, code_addr) as u32;
 pub(crate) const JUMP_ENTRY_BLOCK_OFFSET: u32 = core::mem::offset_of!(JumpEntry, block) as u32;
 
+/// Entries in a handle's return stack; a power of two, so the top wraps with a mask. Deeper
+/// recursion only overwrites the oldest entries, whose returns then take the chain stub.
+const RETURN_STACK_ENTRIES: usize = 256;
+
+/// One near call's guess at its return: the guest rip the call pushed, and where its block
+/// continues for it (`Gen::return_landing`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ReturnEntry {
+    rip: u64,
+    landing: u64,
+}
+
+/// A handle's return stack, a ring read and written only by generated code (`Gen::push_return`,
+/// `Gen::pop_return`) and reset here. Generated near calls push, near rets pop and jump to the
+/// landing when the popped address is the entry's rip.
+///
+/// Every entry's `landing` is code that is correct to enter with x1 = the entry's rip (or any
+/// rip, for the chain stub that fills empty entries): the guest can return to anything, a
+/// value it made up included, and a match must never reach an address that is not code. That
+/// is also why nothing needs an epoch: a landing checks the exec TLB before it links on, and
+/// the code it lives in stays until a flush, which `Jit::sync` sees and resets the ring for.
+/// No guest state is kept here, so a wrong guess costs only the chain stub.
+#[repr(C)]
+pub(crate) struct ReturnStack {
+    /// Byte offset of the newest entry in `entries`, a multiple of `RETURN_ENTRY_BYTES`.
+    top: u64,
+    _padding: u64,
+    entries: [ReturnEntry; RETURN_STACK_ENTRIES],
+}
+
+// The ring is only pushed and popped by the aarch64 generator; elsewhere it stays as reset.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const RETURN_STACK_TOP_OFFSET: u32 = core::mem::offset_of!(ReturnStack, top) as u32;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const RETURN_STACK_ENTRIES_OFFSET: u32 =
+    core::mem::offset_of!(ReturnStack, entries) as u32;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const RETURN_ENTRY_BYTES: u32 = core::mem::size_of::<ReturnEntry>() as u32;
+/// `top & RETURN_STACK_WRAP_MASK` stays inside `entries`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const RETURN_STACK_WRAP_MASK: u64 =
+    (RETURN_STACK_ENTRIES * core::mem::size_of::<ReturnEntry>() - 1) as u64;
+const _: () = assert!(RETURN_STACK_ENTRIES.is_power_of_two());
+const _: () = assert!(core::mem::offset_of!(ReturnEntry, landing) == 8);
+
 /// A patchable slot in a compiled block: the exit to the fixed guest address `target_rip` (an
 /// offset from the block's page, see `Gen::rip_to`) is preceded by a nop of `arch::link_bytes`
 /// size that becomes a direct jump to the successor's `link_addr` once it exists.
@@ -162,6 +208,8 @@ pub(crate) struct Jit {
     /// read it; the stub gets its address from `jump_cache_base` through the trampoline, so it is
     /// allocated once and never resized.
     jump_cache: Box<[JumpEntry]>,
+    /// Reset with the jump cache, wherever that is cleared: its landings live in blocks.
+    return_stack: Box<ReturnStack>,
     /// `SharedJit::epoch` when this handle last cleared its jump cache.
     seen_epoch: u64,
     /// `State::code_writes` as of this handle's last instruction barrier or its own last write,
@@ -457,14 +505,36 @@ impl Jit {
     }
 
     fn with_shared(shared: Arc<SharedJit>) -> Jit {
-        Jit {
+        let mut jit = Jit {
             seen_epoch: shared.epoch.load(Ordering::Acquire),
             // Never equal to `code_writes`: a new handle's first block from the map takes a
             // barrier, whatever its thread's core ran before.
             synced_writes: u64::MAX,
             shared,
             jump_cache: vec![JumpEntry::default(); 1 << JUMP_CACHE_BITS].into_boxed_slice(),
-        }
+            return_stack: Box::new(ReturnStack {
+                top: 0,
+                _padding: 0,
+                entries: [ReturnEntry { rip: 0, landing: 0 }; RETURN_STACK_ENTRIES],
+            }),
+        };
+        jit.reset_return_stack();
+        jit
+    }
+
+    /// Points every entry at the chain stub, which is right for whatever rip a ret brings.
+    fn reset_return_stack(&mut self) {
+        let chain_stub = self.shared.segment_addrs[0].chain;
+        self.return_stack.top = 0;
+        self.return_stack.entries.fill(ReturnEntry {
+            rip: 0,
+            landing: chain_stub,
+        });
+    }
+
+    /// What the trampoline is given so generated calls and rets find this handle's ring.
+    pub fn return_stack_base(&mut self) -> u64 {
+        &mut *self.return_stack as *mut ReturnStack as u64
     }
 
     /// Another vCPU's handle on the same cache: its blocks, its links, its invalidations; a jump
@@ -513,6 +583,7 @@ impl Jit {
         let epoch = self.shared.epoch.load(Ordering::Relaxed);
         if epoch != self.seen_epoch {
             self.jump_cache.fill(JumpEntry::default());
+            self.reset_return_stack();
             self.seen_epoch = epoch;
             // The flush rewrote addresses this core may still have fetched the old code of.
             crate::sys::instruction_barrier();
@@ -601,6 +672,7 @@ impl Jit {
     pub fn clear_jump_cache(&mut self) {
         self.jump_cache.fill(JumpEntry::default());
     }
+
 
     /// Drops every block of the whole cache, for tests that need a known state. Nothing may be
     /// running generated code.
@@ -988,12 +1060,13 @@ impl Cpu {
         };
         let enter = jit.enter_trampoline();
         let (jump_cache, valid) = (jit.jump_cache_base(), jit.valid_base());
+        let return_stack = jit.return_stack_base();
         self.jit = Some(jit);
         let code = code?;
         self.shadow_stack_on = self.shadow_stack_active();
-        let run_block: extern "C" fn(*mut Cpu, u64, u64, u64) -> u64 =
+        let run_block: extern "C" fn(*mut Cpu, u64, u64, u64, u64) -> u64 =
             unsafe { core::mem::transmute(enter as usize) };
-        let exit_code = run_block(self as *mut Cpu, code, jump_cache, valid);
+        let exit_code = run_block(self as *mut Cpu, code, jump_cache, valid, return_stack);
         let done = exit_code >> helpers::EXIT_COUNT_SHIFT;
         self.last_block_insns = done;
         // Set by the emitted code before rdtsc / port I/O at block index k > 0: it already added
@@ -1878,6 +1951,74 @@ mod tests {
         assert_eq!(steps_to_halt(&mut cpu), 1);
         assert_eq!(cpu.gpr[0], 15);
         assert_eq!(cpu.jit.as_ref().unwrap().stats().translated, 3);
+    }
+
+    /// The return goes through the call's landing, which needs no jump cache: without it the
+    /// ret would take the chain stub, miss, and come back to the run loop.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_return_lands_through_the_return_stack_without_the_jump_cache() {
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&CALL_AND_RETURN);
+        cpu.jit = Some(Box::new(new_jit()));
+        cpu.next_event = u64::MAX;
+        steps_to_halt(&mut cpu);
+        cpu.halted = false;
+        cpu.rip = CODE_BASE;
+        cpu.gpr[RSP_INDEX] = STACK_TOP;
+        cpu.gpr[0] = 0;
+        cpu.jit.as_mut().unwrap().clear_jump_cache();
+        assert_eq!(steps_to_halt(&mut cpu), 1);
+        assert_eq!(cpu.gpr[0], 15);
+    }
+
+    /// Flushes in the middle of a recursion take the blocks the ring's landings are in with
+    /// them, so `Jit::sync` empties the ring too: every return still ends where it should.
+    #[test]
+    fn returns_across_flushes_in_the_middle_of_a_recursion() {
+        // mov ecx, 300; xor eax, eax; call f; hlt
+        // f: dec ecx; jz 1f; call f; add eax, 1; 1: ret
+        const RECURSION: [u8; 26] = [
+            0xb9, 0x2c, 0x01, 0x00, 0x00, 0x31, 0xc0, 0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0xff,
+            0xc9, 0x74, 0x08, 0xe8, 0xf7, 0xff, 0xff, 0xff, 0x83, 0xc0, 0x01, 0xc3,
+        ];
+        const BLOCKS_BETWEEN_FLUSHES: usize = 2;
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&RECURSION);
+        let jit = new_jit();
+        jit.set_block_limit(BLOCKS_BETWEEN_FLUSHES);
+        cpu.jit = Some(Box::new(jit));
+        cpu.next_event = u64::MAX;
+        steps_to_halt(&mut cpu);
+        assert_eq!(cpu.gpr[0], 299);
+        assert!(cpu.jit.as_ref().unwrap().stats().resets > 1);
+    }
+
+    /// The ring's landings are in blocks a flush throws away, and the code that replaces them
+    /// is not the same: a flush by any handle empties every handle's ring the next time it
+    /// syncs, back to entries that all lead to the chain stub.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_flush_by_another_handle_resets_the_return_stack() {
+        const STALE_LANDING: u64 = 0xdead_0000;
+        let _guard = serialize_jit_tests();
+        let mut jit = new_jit();
+        let mut sibling = jit.sibling();
+        jit.return_stack.entries[1] = ReturnEntry {
+            rip: CODE_BASE,
+            landing: STALE_LANDING,
+        };
+        jit.return_stack.top = RETURN_ENTRY_BYTES as u64;
+        sibling.reset();
+        jit.sync();
+        let chain_stub = jit.shared.segment_addrs[0].chain;
+        assert_eq!(jit.return_stack.top, 0);
+        assert!(
+            jit.return_stack
+                .entries
+                .iter()
+                .all(|entry| entry.landing == chain_stub)
+        );
     }
 
     #[test]

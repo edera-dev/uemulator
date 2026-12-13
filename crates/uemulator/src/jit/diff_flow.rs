@@ -1074,3 +1074,79 @@ fn a_rep_movs_that_faults_inside_a_block_counts_what_ran() {
         result.interpreter_stop
     );
 }
+
+/// Three hundred nested calls, deeper than the return stack's ring (`native::ReturnStack`):
+/// the innermost returns land through it, the outer ones find their entries overwritten and
+/// take the chain stub.
+#[test]
+fn three_hundred_nested_calls_return_in_order() {
+    // mov ecx, 300; xor eax, eax; call f; hlt
+    // f: dec ecx; jz 1f; call f; add eax, 1; 1: ret
+    let result = check(&[
+        0xb9, 0x2c, 0x01, 0x00, 0x00, 0x31, 0xc0, 0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0xff, 0xc9,
+        0x74, 0x08, 0xe8, 0xf7, 0xff, 0xff, 0xff, 0x83, 0xc0, 0x01, 0xc3,
+    ]);
+    assert_eq!(result.interpreter.cpu.gpr[0], 299);
+}
+
+/// Returns to addresses no call pushed, some matching an empty return-stack entry (rip 0) and
+/// some not canonical: whatever the ring holds, the ret must fault as the interpreter's does.
+#[test]
+fn returns_to_made_up_addresses_fault_like_the_interpreter() {
+    let cases: [&[u8]; 5] = [
+        // push 0; ret (the ring is empty)
+        &[0x6a, 0x00, 0xc3],
+        // call f; hlt; f: add rsp, 8; push 0; ret
+        &[
+            0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0x48, 0x83, 0xc4, 0x08, 0x6a, 0x00, 0xc3,
+        ],
+        // call f; hlt; f: add rsp, 8; push -1; ret
+        &[
+            0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0x48, 0x83, 0xc4, 0x08, 0x6a, 0xff, 0xc3,
+        ],
+        // call f; hlt; f: add rsp, 8; mov rax, 0x8000_0000_0000_0000; push rax; ret
+        &[
+            0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0x48, 0x83, 0xc4, 0x08, 0x48, 0xb8, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x50, 0xc3,
+        ],
+        // call f; hlt; f: add rsp, 8; mov rax, 0x0000_8000_0000_0000; push rax; ret
+        &[
+            0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0x48, 0x83, 0xc4, 0x08, 0x48, 0xb8, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x50, 0xc3,
+        ],
+    ];
+    for code in cases {
+        let result = run_checked(code, seed_registers_and_memory);
+        assert_ne!(
+            result.interpreter_stop,
+            crate::testkit::Stop::Halted,
+            "{code:x?}"
+        );
+    }
+}
+
+/// A call that ends on a page boundary: its return-stack landing links to a continuation on
+/// the next page. Twice round, so the second return finds the landing linked.
+#[test]
+fn a_call_whose_return_address_is_on_the_next_page() {
+    // `CODE_BASE` is 0x200 into its page; the call starts 0xdfb past it and ends on the page
+    // boundary.
+    const PADDING: usize = 0xdf6;
+    let code = parts(&[
+        // mov ecx, 2
+        Part::Bytes(&[0xb9, 0x02, 0x00, 0x00, 0x00]),
+        Part::Fill(0x90, PADDING),
+        // again: call f
+        Part::Bytes(&[0xe8, 0x0c, 0x00, 0x00, 0x00]),
+        // add eax, 1; dec ecx; jnz again; hlt; f: add eax, 10; ret
+        Part::Bytes(&[
+            0x83, 0xc0, 0x01, 0xff, 0xc9, 0x0f, 0x85, 0xf0, 0xff, 0xff, 0xff, 0xf4, 0x83, 0xc0,
+            0x0a, 0xc3,
+        ]),
+    ]);
+    assert_eq!(
+        (crate::testkit::CODE_BASE + 5 + PADDING as u64 + 5) % 0x1000,
+        0
+    );
+    check(&code);
+}

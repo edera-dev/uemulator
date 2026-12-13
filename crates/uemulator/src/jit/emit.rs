@@ -49,9 +49,13 @@ use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
 use super::a64::*;
+use super::arch::RETURN_STACK_SLOT;
 pub(super) use super::arch::Stub;
 use super::helpers::*;
-use super::native::{LinkSite, ResolveTarget};
+use super::native::{
+    LinkSite, RETURN_ENTRY_BYTES, RETURN_STACK_ENTRIES_OFFSET, RETURN_STACK_TOP_OFFSET,
+    RETURN_STACK_WRAP_MASK, ResolveTarget,
+};
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::flags::{AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, SZP_CF_OF_SRC_CF_BIT, ZF};
@@ -616,6 +620,9 @@ pub(crate) struct Gen<'a> {
     /// Cross-page links (index into `links`) and the literal holding their expected host page,
     /// whose offset is known once the literal pool is placed (`emit_slows`).
     cross_page_words: Vec<(usize, Label)>,
+    /// The landings of the near calls this block pushed on the return stack, and the return
+    /// address each continues at (`return_landing`).
+    return_landings: Vec<(Label, u64)>,
     /// Per instruction: must the lazy flags it sets be recorded (`helpers::flag_record_needed`).
     flag_record_needed: Vec<bool>,
     /// The instruction being lowered has a dead flag record, which `store_lazy_op` leaves out.
@@ -657,6 +664,7 @@ impl<'a> Gen<'a> {
             links: Vec::new(),
             resolve: &|_| None,
             cross_page_words: Vec::new(),
+            return_landings: Vec::new(),
             flag_record_needed: flag_record_needed(insns),
             skip_flag_record: false,
             flag_records_skipped: 0,
@@ -772,19 +780,121 @@ impl<'a> Gen<'a> {
         }
         self.rip_to(1, target);
         if self.addrs.chain != 0 {
-            const EXPECTED_HOST_PAGE: u32 = 2;
-            let resolved = (self.resolve)(target);
-            let word = self
-                .asm
-                .literal(resolved.map_or(0, |resolved| resolved.host_page));
-            self.asm.ldr_literal(EXPECTED_HOST_PAGE, word);
-            self.asm.bl_stub(self.addrs.cross_page_check);
-            let elsewhere = self.asm.label();
-            self.asm.b_cond(NE, elsewhere);
-            self.link_slot(target, resolved.map(|resolved| resolved.phys_page));
-            self.cross_page_words.push((self.links.len() - 1, word));
-            self.asm.bind(elsewhere);
+            self.checked_link(target);
         }
+        self.asm.b_abs(self.addrs.chain);
+    }
+
+    /// With x1 = `target`: a link slot to it behind `arch_a64::cross_page_check`, which takes it
+    /// only while the exec TLB maps `target`'s page to the host page `resolve` finds now. Falls
+    /// through to whatever follows when it does not.
+    fn checked_link(&mut self, target: u64) {
+        const EXPECTED_HOST_PAGE: u32 = 2;
+        let resolved = (self.resolve)(target);
+        let word = self
+            .asm
+            .literal(resolved.map_or(0, |resolved| resolved.host_page));
+        self.asm.ldr_literal(EXPECTED_HOST_PAGE, word);
+        self.asm.bl_stub(self.addrs.cross_page_check);
+        let elsewhere = self.asm.label();
+        self.asm.b_cond(NE, elsewhere);
+        self.link_slot(target, resolved.map(|resolved| resolved.phys_page));
+        self.cross_page_words.push((self.links.len() - 1, word));
+        self.asm.bind(elsewhere);
+    }
+
+    /// Pushes (`next_rip` as the guest pushed it, a landing that continues there) on the
+    /// return stack (`native::ReturnStack`) for the near call just lowered, after its stack
+    /// and shadow-stack pushes, so a call that faulted never gets here. Uses x2..x5.
+    fn push_return(&mut self, next_rip: u64) {
+        if self.addrs.chain == 0 {
+            return;
+        }
+        let (ring, top, return_rip, landing_address) = (ADDRESS, SCRATCH_A, SCRATCH_B, SCRATCH_C);
+        let landing = self.asm.label();
+        self.return_landings.push((landing, next_rip));
+        self.asm.ldr(ring, SP, RETURN_STACK_SLOT);
+        self.asm.ldr(top, ring, RETURN_STACK_TOP_OFFSET);
+        self.asm.add_imm(top, top, RETURN_ENTRY_BYTES, true);
+        assert!(self.asm.and_imm(top, top, RETURN_STACK_WRAP_MASK, true));
+        self.asm.str(top, ring, RETURN_STACK_TOP_OFFSET);
+        self.asm.add(ring, ring, top, true);
+        self.rip_to(return_rip, next_rip);
+        self.asm.adr(landing_address, landing);
+        self.asm.stp_off(
+            return_rip,
+            landing_address,
+            ring,
+            RETURN_STACK_ENTRIES_OFFSET as i32,
+        );
+    }
+
+    /// Ends the block at a near ret, x1 = the popped rip: pops the return stack and enters the
+    /// entry's landing if it was pushed for this rip, else the chain stub. `icount` is paid
+    /// first, as for any chained exit: the landing and the stub both expect it.
+    fn return_exit(&mut self, retired: u32) {
+        if self.addrs.chain == 0 {
+            self.chain_exit(retired);
+            return;
+        }
+        self.pay_icount(retired);
+        let (ring, top, entry, return_rip, landing_address) =
+            (ADDRESS, SCRATCH_A, SCRATCH_B, SCRATCH_C, VALUE);
+        let miss = self.asm.label();
+        self.asm.ldr(ring, SP, RETURN_STACK_SLOT);
+        self.asm.ldr(top, ring, RETURN_STACK_TOP_OFFSET);
+        self.asm.add(entry, ring, top, true);
+        self.asm.ldp_off(
+            return_rip,
+            landing_address,
+            entry,
+            RETURN_STACK_ENTRIES_OFFSET as i32,
+        );
+        self.asm.sub_imm(top, top, RETURN_ENTRY_BYTES, true);
+        assert!(self.asm.and_imm(top, top, RETURN_STACK_WRAP_MASK, true));
+        self.asm.str(top, ring, RETURN_STACK_TOP_OFFSET);
+        self.asm.cmp(return_rip, 1, true);
+        self.asm.b_cond(NE, miss);
+        self.asm.br_to_generated(landing_address);
+        self.asm.bind(miss);
+        self.asm.b_abs(self.addrs.chain);
+    }
+
+    /// Where a ret that matched this block's call lands, x1 = `next_rip` as the ret popped it
+    /// and `PAGE_BASE` still the ret's block's. The page may not map where it did when the call
+    /// ran (another address space, a remap, a ret at another privilege; the ring has no epoch),
+    /// so the link to the continuation is taken only while the exec TLB half in use maps it to
+    /// the host page `resolve` found now, whatever page it is on. That is
+    /// `arch_a64::cross_page_check` inline: through `bl` it cost call-ret 5% in `jit::bench`.
+    /// Both ways go through the successor's entry checks (`link_entry`, `chain_stub`), so an
+    /// exit request or a due event still stops the guest at the continuation.
+    fn return_landing(&mut self, next_rip: u64) {
+        const TLB_SLOT_MASK: u64 = (TLB_ENTRIES_PER_MODE - 1) as u64;
+        let (entry, page, value, expected) = (2, 3, 4, 5);
+        let resolved = (self.resolve)(next_rip);
+        let Some(target) = resolved else {
+            self.asm.b_abs(self.addrs.chain);
+            return;
+        };
+        let elsewhere = self.asm.label();
+        let word = self.asm.literal(target.host_page);
+        self.asm.ldr_literal(expected, word);
+        self.asm.lsr_imm(entry, 1, PAGE_SHIFT);
+        assert!(self.asm.and_imm(entry, entry, TLB_SLOT_MASK, true));
+        self.asm.add_lsl(entry, TLB_BASE, entry, TLB_ENTRY_SHIFT);
+        assert!(self.asm.and_imm(page, 1, !PAGE_MASK, true));
+        self.asm
+            .ldr(value, entry, offset_of!(TlbEntry, tag_x) as u32);
+        self.asm.cmp(page, value, true);
+        self.asm.b_cond(NE, elsewhere);
+        self.asm.ldr(value, entry, TLB_ADDEND_OFFSET);
+        self.asm.add(value, value, page, true);
+        self.asm.cmp(value, expected, true);
+        self.asm.b_cond(NE, elsewhere);
+        self.asm.mov(PAGE_BASE, page);
+        self.link_slot(next_rip, Some(target.phys_page));
+        self.cross_page_words.push((self.links.len() - 1, word));
+        self.asm.bind(elsewhere);
         self.asm.b_abs(self.addrs.chain);
     }
 
@@ -1193,6 +1303,10 @@ impl<'a> Gen<'a> {
     /// Placed after the block body (and after its final exit branch) so the hot path falls
     /// through. Also resolves all labels.
     fn emit_slows(&mut self) {
+        for (landing, next_rip) in core::mem::take(&mut self.return_landings) {
+            self.asm.bind(landing);
+            self.return_landing(next_rip);
+        }
         let side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
         for (label, target, retired, prepaid) in side_exits {
@@ -3703,6 +3817,7 @@ impl<'a> Gen<'a> {
                         self.stack_store(insn_index, rip);
                         self.shadow_stack_push(next_rip, insn_index, rip);
                         self.store_gpr(RSP, ADDRESS);
+                        self.push_return(next_rip);
                         self.asm.mov(1, SAVED_OPERAND);
                         self.chain_exit(retired);
                         self.inlined += 1;
@@ -3937,6 +4052,9 @@ impl<'a> Gen<'a> {
                     self.shadow_stack_push(next_rip, insn_index, rip);
                 }
                 self.store_gpr(RSP, ADDRESS);
+                if insn.imm != 0 {
+                    self.push_return(next_rip);
+                }
                 self.chain_to(next_rip.wrapping_add(insn.imm as u64), retired);
                 self.inlined += 1;
                 return true;
@@ -3949,7 +4067,7 @@ impl<'a> Gen<'a> {
                 self.asm.add_imm(ADDRESS, ADDRESS, PUSH_POP_SIZE, true);
                 self.store_gpr(RSP, ADDRESS);
                 self.asm.mov(1, VALUE);
-                self.chain_exit(retired);
+                self.return_exit(retired);
                 self.inlined += 1;
                 return true;
             }

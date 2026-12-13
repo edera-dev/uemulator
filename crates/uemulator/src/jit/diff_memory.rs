@@ -1034,3 +1034,61 @@ non_canonical_stack_tests! {
     pushfq_with_a_non_canonical_stack_raises_stack_fault => PUSHFQ,
     popfq_with_a_non_canonical_stack_raises_stack_fault => POPFQ,
 }
+
+/// A return after its page was remapped between the call and the ret. The page at `CALLER`
+/// calls `CALLEE` twice; the second time the callee points `CALLER`'s entry at
+/// `REMAPPED_CALLER`, a copy whose continuation adds `REMAPPED_STEP` to r8 instead of 1, and
+/// flushes. The first round linked the call's return-stack landing (`Gen::return_landing`) to
+/// the old continuation and put it in the jump cache; the ret must take neither.
+fn return_after_remap(callee: &[u8]) {
+    const CALLER: u64 = SCRATCH + 0x1000;
+    const CALLEE: u64 = SCRATCH + 0x2000;
+    const REMAPPED_CALLER: u64 = SCRATCH + 0x3000;
+    const REMAPPED_STEP: u8 = 0x40;
+    // mov ecx, 2; mov eax, CALLER; jmp rax
+    const START: [u8; 12] = [
+        0xb9, 0x02, 0x00, 0x00, 0x00, 0xb8, 0x00, 0x10, 0x40, 0x00, 0xff, 0xe0,
+    ];
+    // again: mov ebx, CALLEE; call rbx; add r8, 1; dec ecx; jnz again; hlt
+    const CALLER_CODE: [u8; 16] = [
+        0xbb, 0x00, 0x20, 0x40, 0x00, 0xff, 0xd3, 0x49, 0x83, 0xc0, 0x01, 0xff, 0xc9, 0x75, 0xf1,
+        0xf4,
+    ];
+    const STEP_OFFSET: usize = 10;
+    let mut remapped = CALLER_CODE;
+    remapped[STEP_OFFSET] = REMAPPED_STEP;
+    let caller_entry = PAGE_TABLE + ((CALLER - SCRATCH) / PAGE_BYTES) * 8;
+    let result = check_with(&START, |harness| {
+        seed_registers_and_memory(harness);
+        map_scratch_with_small_pages(harness);
+        harness.write(CALLER, &CALLER_CODE);
+        harness.write(CALLEE, callee);
+        harness.write(REMAPPED_CALLER, &remapped);
+        harness.cpu.gpr[RDI] = caller_entry;
+        harness.cpu.gpr[RDX] = REMAPPED_CALLER | PTE_PRESENT | PTE_WRITABLE;
+        harness.cpu.gpr[RSI] = CALLER;
+        harness.cpu.gpr[R8] = 0;
+        harness.cpu.flush_tlb();
+    });
+    assert_eq!(
+        result.interpreter.cpu.gpr[R8],
+        1 + REMAPPED_STEP as u64,
+        "the second return continues in the new frame"
+    );
+}
+
+#[test]
+fn a_return_after_invlpg_of_a_remapped_return_page_runs_the_new_frame() {
+    // cmp ecx, 1; jne 1f; mov [rdi], rdx; invlpg [rsi]; 1: ret
+    return_after_remap(&[
+        0x83, 0xf9, 0x01, 0x75, 0x06, 0x48, 0x89, 0x17, 0x0f, 0x01, 0x3e, 0xc3,
+    ]);
+}
+
+#[test]
+fn a_return_after_a_cr3_reload_of_a_remapped_return_page_runs_the_new_frame() {
+    // cmp ecx, 1; jne 1f; mov [rdi], rdx; mov rax, cr3; mov cr3, rax; 1: ret
+    return_after_remap(&[
+        0x83, 0xf9, 0x01, 0x75, 0x09, 0x48, 0x89, 0x17, 0x0f, 0x20, 0xd8, 0x0f, 0x22, 0xd8, 0xc3,
+    ]);
+}
