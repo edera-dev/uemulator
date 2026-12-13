@@ -42,6 +42,16 @@ const MAX_SLEEP: Duration = Duration::from_millis(1);
 /// How long a halted vCPU sleeps before looking again when nothing it waits for needs polling;
 /// every real wake-up comes with an explicit one, so this is only a safety net.
 const HALTED_SLEEP: Duration = Duration::from_millis(100);
+/// Halt polling, as KVM's `halt_poll_ns`: a halted vCPU spins this long at most before it parks,
+/// because a park and unpark costs microseconds (a wake-up round trip 3.2 us on an M-series Mac
+/// against 0.08 us spinning) and an IPI ping-pong pays it twice. The window adapts per vCPU
+/// (`next_halt_poll_ns`): it grows while halts end soon after the window and drops to nothing
+/// after a long one, so an idle guest, whose halts last milliseconds, does not spin.
+#[cfg(not(freestanding))]
+const HALT_POLL_MAX_NS: u32 = 50_000;
+/// The first window after a halt that polling would have caught.
+#[cfg(not(freestanding))]
+const HALT_POLL_START_NS: u32 = 10_000;
 /// Invalidations kept for vCPUs that have not looked yet; one that falls further behind throws
 /// all its translations away instead.
 const INVALIDATION_LOG_CAPACITY: usize = 4096;
@@ -100,6 +110,24 @@ pub(crate) struct VcpuLink {
     /// interrupts enabled. A machine whose vCPUs are all halted and none could wake ends.
     wakeable: AtomicBool,
     waker: Waker,
+    /// The halt-polling window in nanoseconds (`HALT_POLL_MAX_NS`); only the owner touches it.
+    /// A freestanding host has no clock to poll by, and its waits spin anyway.
+    #[cfg(not(freestanding))]
+    halt_poll_ns: AtomicU32,
+}
+
+/// The next halt-polling window after a halt of `halted_ns` that polled for `window_ns`: kept when
+/// the poll caught the wake-up, doubled when the halt ended within `HALT_POLL_MAX_NS` (a longer
+/// poll would have caught it), and cleared when it did not.
+#[cfg(not(freestanding))]
+fn next_halt_poll_ns(window_ns: u32, halted_ns: u64) -> u32 {
+    if halted_ns <= window_ns as u64 {
+        window_ns
+    } else if halted_ns <= HALT_POLL_MAX_NS as u64 {
+        (window_ns * 2).clamp(HALT_POLL_START_NS, HALT_POLL_MAX_NS)
+    } else {
+        0
+    }
 }
 
 struct InvalidationLog {
@@ -155,6 +183,8 @@ impl VcpuLinks {
                     halted: AtomicBool::new(false),
                     wakeable: AtomicBool::new(false),
                     waker: Waker::default(),
+                    #[cfg(not(freestanding))]
+                    halt_poll_ns: AtomicU32::new(0),
                 })
                 .collect(),
             exclusive_requested: AtomicBool::new(false),
@@ -680,6 +710,15 @@ impl Cpu {
         links.leave_running();
         let debugger = self.debugger.clone();
         let mut debugger_pause = false;
+        // No polling under a debugger: a stop can last minutes and is polled for anyway.
+        #[cfg(not(freestanding))]
+        let halt_began = std::time::Instant::now();
+        #[cfg(not(freestanding))]
+        let poll_window_ns = if debugger.is_none() {
+            link.halt_poll_ns.load(Ordering::Relaxed)
+        } else {
+            0
+        };
         let exit = loop {
             if self.stop.load(Ordering::Relaxed) {
                 break Some(ExitReason::Stopped);
@@ -701,6 +740,11 @@ impl Cpu {
             if self.wake_condition(attention) {
                 break None;
             }
+            #[cfg(not(freestanding))]
+            if poll_window_ns != 0 && halt_began.elapsed().as_nanos() < poll_window_ns as u128 {
+                core::hint::spin_loop();
+                continue;
+            }
             // Everything that can end the wait comes with a wake-up, except a store to the line
             // `mwait` watches, which has to be polled for.
             // Nothing wakes a halted vCPU for a debugger pause: poll for it.
@@ -714,6 +758,14 @@ impl Cpu {
                 },
             );
         };
+        #[cfg(not(freestanding))]
+        if debugger.is_none() {
+            let halted_ns = u64::try_from(halt_began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            link.halt_poll_ns.store(
+                next_halt_poll_ns(poll_window_ns, halted_ns),
+                Ordering::Relaxed,
+            );
+        }
         links.enter_running();
         link.halted.store(false, Ordering::SeqCst);
         if exit.is_none() && !debugger_pause && self.mwait_watch.take().is_some() {
@@ -987,6 +1039,23 @@ pub(crate) fn run_threaded(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_halt_poll_window_grows_on_short_halts_and_clears_on_long_ones() {
+        use super::{HALT_POLL_MAX_NS, HALT_POLL_START_NS, next_halt_poll_ns};
+        // A short halt with no window starts one; more short halts double it up to the cap.
+        assert_eq!(next_halt_poll_ns(0, 3_000), HALT_POLL_START_NS);
+        assert_eq!(
+            next_halt_poll_ns(HALT_POLL_START_NS, 15_000),
+            2 * HALT_POLL_START_NS
+        );
+        assert_eq!(next_halt_poll_ns(40_000, 45_000), HALT_POLL_MAX_NS);
+        // Caught by the poll: kept.
+        assert_eq!(next_halt_poll_ns(20_000, 5_000), 20_000);
+        // An idle halt: no more spinning.
+        assert_eq!(next_halt_poll_ns(HALT_POLL_MAX_NS, 1_000_000), 0);
+        assert_eq!(next_halt_poll_ns(0, 1_000_000), 0);
+    }
+
     use super::*;
 
     fn all_halted(links: &VcpuLinks) {
