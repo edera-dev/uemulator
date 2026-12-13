@@ -14,7 +14,10 @@ fn main() {
 
 /// `UEMULATOR_BUILD_ID`: a hash of the library's sources, so the persistent translation cache
 /// (`src/jit/persist.rs`) never runs code another build's generators made. Any source change
-/// makes a new id, which is more than the generators need but never less.
+/// makes a new id, which is more than the generators need but never less. The compiler's version
+/// and flags are in it too: the generators bake `Cpu` field offsets into code, and rustc lays out
+/// a struct without `repr(C)` as it pleases, so the same sources under another toolchain, or with
+/// other `RUSTFLAGS` (`-Zrandomize-layout`), can lay `Cpu` out differently.
 fn build_id() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=build.rs");
@@ -32,6 +35,17 @@ fn build_id() {
     feed(std::env::var("TARGET").unwrap_or_default().as_bytes());
     feed(
         std::env::var("CARGO_CFG_TARGET_FEATURE")
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    println!("cargo:rerun-if-env-changed=RUSTC");
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    if let Ok(output) = std::process::Command::new(rustc).arg("-vV").output() {
+        feed(&output.stdout);
+    }
+    feed(
+        std::env::var("CARGO_ENCODED_RUSTFLAGS")
             .unwrap_or_default()
             .as_bytes(),
     );
