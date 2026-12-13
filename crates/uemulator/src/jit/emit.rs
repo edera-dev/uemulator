@@ -404,6 +404,23 @@ enum CondMap {
     Never,
 }
 
+/// Whether this host has FEAT_LRCPC (`ldapr`). Builds for Apple's chips assume it (every one
+/// has it); a hosted Linux build asks the OS, which caches the answer; a freestanding build
+/// (the UEFI app) without the target feature keeps `ldar`, which is correct everywhere.
+pub(crate) fn host_has_rcpc() -> bool {
+    if cfg!(target_feature = "rcpc") {
+        return true;
+    }
+    #[cfg(all(target_arch = "aarch64", not(freestanding)))]
+    {
+        std::arch::is_aarch64_feature_detected!("rcpc")
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(freestanding))))]
+    {
+        false
+    }
+}
+
 /// Maps an x86 condition code (low nibble of the Jcc opcode: O, NO, B, AE, E, NE, BE, A, S, NS,
 /// P, NP, L, GE, LE, G) to a test of the host NZCV flags, valid when they were set by the
 /// aarch64 instruction that corresponds to `kind`. `None` means the host flags cannot express it
@@ -609,6 +626,8 @@ pub(crate) struct Gen<'a> {
     /// inline: x86 is TSO, and plain aarch64 loads and stores are not, which breaks a guest spin
     /// lock (a plain store releases it) once another vCPU runs on another host core.
     pub ordered_memory: bool,
+    /// Ordered loads are `ldapr` instead of `ldar` (`host_has_rcpc`).
+    pub rcpc: bool,
 }
 
 impl<'a> Gen<'a> {
@@ -642,6 +661,7 @@ impl<'a> Gen<'a> {
             skip_flag_record: false,
             flag_records_skipped: 0,
             ordered_memory: false,
+            rcpc: false,
         }
     }
 
@@ -965,6 +985,20 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// The ordered (`ordered_memory`) load of a guest load: `ldapr` where the host has it, else
+    /// `ldar`. Every guest store is an `stlr`, so `ldar`'s extra RCsc order (an earlier `stlr`
+    /// visible before the load) is store-to-load order, the one thing x86 TSO does not promise.
+    /// Locked instructions, fences and a failed cmpxchg get that order from their own `dmb ish`
+    /// (`full_barrier_after_locked_access`), not from this load. Cost: the QEMU fork measured
+    /// `ldar` at about 9x `ldapr` in load streams on Oryon and the same on Apple cores.
+    fn load_acquire(&mut self, dst: u32, base: u32, size: u8) {
+        if self.rcpc {
+            self.asm.ldapr(dst, base, size);
+        } else {
+            self.asm.ldar(dst, base, size);
+        }
+    }
+
     /// Loads `size` bytes at `ADDRESS` into `dst` (zero- or sign-extended to 64 bits). The slow
     /// path preserves `ADDRESS` and the host flags but, being a call, nothing else.
     fn mem_load(&mut self, dst: u32, size: u8, signed: bool, insn_index: u32, rip: u64) {
@@ -992,7 +1026,7 @@ impl<'a> Gen<'a> {
         self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
         if self.ordered_memory {
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
-            self.asm.ldar(dst, SCRATCH_B, size);
+            self.load_acquire(dst, SCRATCH_B, size);
             if signed {
                 match size {
                     1 => self.asm.sxtb(dst, dst, true),
@@ -1121,7 +1155,7 @@ impl<'a> Gen<'a> {
         self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
         if self.ordered_memory {
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
-            self.asm.ldar(1, SCRATCH_B, 8);
+            self.load_acquire(1, SCRATCH_B, 8);
         } else {
             self.asm.ldr_r(1, ADDRESS, SCRATCH_B, 8, false);
         }
@@ -2859,7 +2893,7 @@ impl<'a> Gen<'a> {
         if to_vector {
             if memory {
                 if self.ordered_memory {
-                    self.asm.ldar(VALUE, SCRATCH_B, size);
+                    self.load_acquire(VALUE, SCRATCH_B, size);
                 } else if size == 8 {
                     self.asm.ldr(VALUE, SCRATCH_B, 0);
                 } else {

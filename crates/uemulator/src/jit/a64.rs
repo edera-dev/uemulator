@@ -864,6 +864,20 @@ impl Asm {
         self.put(base | rn << RN_SHIFT | rt, Writes::Gp(rt));
     }
 
+    /// `ldar` with RCpc ordering (`ldaprb`/`ldaprh`/`ldapr`, FEAT_LRCPC; `host_has_rcpc`): it may
+    /// be satisfied before an earlier `stlr` to another address is visible, which is the one
+    /// reordering x86 TSO allows, so it is the cheaper exact mapping of a guest load. Same
+    /// alignment rule and sizes as `ldar`.
+    pub fn ldapr(&mut self, rt: u32, rn: u32, size: u8) {
+        let base = match size {
+            1 => 0x38bf_c000,
+            2 => 0x78bf_c000,
+            4 => 0xb8bf_c000,
+            _ => 0xf8bf_c000,
+        };
+        self.put(base | rn << RN_SHIFT | rt, Writes::Gp(rt));
+    }
+
     /// Load-acquire exclusive of `size` bytes from `[rn]`, zero-extended (`ldaxrb`/`ldaxrh`/
     /// `ldaxr`): opens the exclusive monitor for a `stlxr` to the same address. Naturally aligned
     /// addresses only. Any size other than 1, 2 or 4 loads 8.
@@ -1149,7 +1163,8 @@ mod tests {
         fun(a0, a1)
     }
 
-    /// The words clang produces for the division, byte-reverse and exclusive-access encodings.
+    /// The words clang produces for the division, byte-reverse, exclusive-access and RCpc
+    /// load-acquire encodings.
     #[test]
     fn division_reverse_and_exclusives_encode_like_the_assembler() {
         let mut a = Asm::new(0);
@@ -1172,6 +1187,11 @@ mod tests {
         a.dmb_ish();
         a.ldaxp(2, 3, 4);
         a.stlxp(7, 11, 9, 4);
+        // llvm-mc -mattr=+rcpc: ldaprb, ldaprh, ldapr w, ldapr x (w3/x3, [x5])
+        a.ldapr(3, 5, 1);
+        a.ldapr(3, 5, 2);
+        a.ldapr(3, 5, 4);
+        a.ldapr(3, 5, 8);
         assert_eq!(
             a.code,
             [
@@ -1194,6 +1214,10 @@ mod tests {
                 0xd503_3bbf,
                 0xc87f_8c82,
                 0xc827_a48b,
+                0x38bf_c0a3,
+                0x78bf_c0a3,
+                0xb8bf_c0a3,
+                0xf8bf_c0a3,
             ]
         );
     }
@@ -3204,6 +3228,13 @@ const BITMASK_CASES: &[(u64, bool, Option<u32>)] = &[
                 expected,
                 "size {size}"
             );
+            if crate::jit::emit::host_has_rcpc() {
+                assert_eq!(
+                    run(|a| a.ldapr(0, 0, size), base, 0),
+                    expected,
+                    "ldapr size {size}"
+                );
+            }
         }
     }
 
