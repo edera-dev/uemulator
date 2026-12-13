@@ -1,0 +1,42 @@
+FRAG
+DCL IN[0], GENERIC[0], CONSTANT
+DCL OUT[0], COLOR
+DCL CONST[0][0..3]
+DCL ADDR[0]
+DCL TEMP[0..2], LOCAL
+DCL TEMP[3..6], ARRAY(1), LOCAL
+IMM[0] UINT32 {0, 1, 4, 4294967295}
+IMM[1] INT32 {-1, 2, 3, 0}
+IMM[2] FLT32 {0x3f800000, 0x00000000, 0x3f000000, 0x40000000}
+  0: MOV TEMP[0].x, IMM[0].xxxx
+  1: MOV TEMP[1], IMM[2].yyyy
+  2: BGNLOOP
+  3:   USGE TEMP[2].x, TEMP[0].xxxx, IMM[0].zzzz
+  4:   UIF TEMP[2].xxxx
+  5:     BRK
+  6:   ENDIF
+  7:   UARL ADDR[0].x, TEMP[0].xxxx
+  8:   MOV TEMP[ADDR[0].x+3](1), CONST[0][ADDR[0].x]
+  9:   ADD TEMP[1], TEMP[1], TEMP[ADDR[0].x+3](1)
+ 10:   UADD TEMP[0].x, TEMP[0].xxxx, IMM[0].yyyy
+ 11: ENDLOOP
+ 12: F2I TEMP[2].x, IN[0].xxxx
+ 13: SWITCH TEMP[2].xxxx
+ 14: CASE IMM[1].xxxx
+ 15:   MOV TEMP[1].x, IMM[2].xxxx
+ 16:   BRK
+ 17: CASE IMM[1].yyyy
+ 18: CASE IMM[1].zzzz
+ 19:   MOV TEMP[1].y, IMM[2].zzzz
+ 20:   BRK
+ 21: DEFAULT
+ 22: ENDSWITCH
+ 23: FSLT TEMP[2].xy, TEMP[1].xyyy, IMM[2].zzzz
+ 24: UCMP TEMP[1].xy, TEMP[2].xyyy, IMM[2].xxxx, TEMP[1].xyyy
+ 25: IF TEMP[1].wwww
+ 26:   MOV TEMP[1].z, IMM[2].wwww
+ 27: ELSE
+ 28:   I2F TEMP[1].z, IMM[1].xxxx
+ 29: ENDIF
+ 30: MOV OUT[0], TEMP[1]
+ 31: END
