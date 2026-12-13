@@ -142,6 +142,9 @@ pub(crate) mod simd {
     pub const I16X8_SPLAT: u32 = 0x10;
     pub const I32X4_SPLAT: u32 = 0x11;
     pub const I64X2_SPLAT: u32 = 0x12;
+    /// The extract_lane opcodes take the lane as an immediate byte (`Code::extract_lane`).
+    pub const I32X4_EXTRACT_LANE: u32 = 0x1b;
+    pub const I64X2_EXTRACT_LANE: u32 = 0x1d;
     pub const I8X16_EQ: u32 = 0x23;
     pub const I8X16_NE: u32 = 0x24;
     pub const I8X16_LT_S: u32 = 0x25;
@@ -401,6 +404,13 @@ impl Code {
     pub fn shuffle(&mut self, lanes: [u8; 16]) -> &mut Self {
         self.simd(simd::I8X16_SHUFFLE);
         self.bytes.extend_from_slice(&lanes);
+        self
+    }
+
+    /// An `extract_lane` opcode with its lane immediate.
+    pub fn extract_lane(&mut self, opcode: u32, lane: u8) -> &mut Self {
+        self.simd(opcode);
+        self.bytes.push(lane);
         self
     }
 
@@ -1055,6 +1065,14 @@ mod tests {
         };
         let module = module_of_functions(&[function], &Calls::Imported([0; import::COUNT]));
         assert!(module.ends_with(&[0x02, 0x01, I64, 0x03, V128, op::END]));
+    }
+
+    #[test]
+    fn extract_lane_takes_its_lane_as_a_byte() {
+        let mut code = Code::default();
+        code.extract_lane(simd::I64X2_EXTRACT_LANE, 1)
+            .extract_lane(simd::I32X4_EXTRACT_LANE, 3);
+        assert_eq!(code.bytes, [0xfd, 0x1d, 0x01, 0xfd, 0x1b, 0x03]);
     }
 
     /// The SIMD opcodes past 0x7f take two LEB128 bytes after the prefix (the spec's binary

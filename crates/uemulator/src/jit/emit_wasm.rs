@@ -700,6 +700,37 @@ impl<'a> Gen<'a> {
         self.vector_cache.forget(offset);
     }
 
+    /// Pushes, as an i64, the `bytes` (4 or 8) at byte `offset` of 128-bit lane 0 of vector
+    /// register `register`, zero-extended: from the cache with SIMD, else from `Cpu`.
+    fn push_register_part(&mut self, register: u8, offset: u32, bytes: u8) {
+        let lane_offset = vector_lane_offset(register, 0) as u32;
+        if !self.addrs.simd || !offset.is_multiple_of(bytes as u32) {
+            self.c
+                .local_get(CPU)
+                .mem(load_opcode(bytes, false), lane_offset + offset);
+            return;
+        }
+        self.load_lane(lane_offset);
+        if bytes == 8 {
+            self.c
+                .extract_lane(simd::I64X2_EXTRACT_LANE, (offset / 8) as u8);
+        } else {
+            self.c
+                .extract_lane(simd::I32X4_EXTRACT_LANE, (offset / 4) as u8)
+                .op(op::I64_EXTEND_I32_U);
+        }
+    }
+
+    /// Turns the i64 on the stack into a v128 with it as the low quadword and zero above, the
+    /// lane a zero-extending move (movd, movq, movss and movsd from memory) leaves.
+    fn low_quadword_lane(&mut self) {
+        const LOW_QUADWORD: u128 = u64::MAX as u128;
+        self.c
+            .simd(simd::I64X2_SPLAT)
+            .v128_const(LOW_QUADWORD)
+            .simd(simd::V128_AND);
+    }
+
     fn end(&mut self) {
         self.c.op(op::END);
     }
@@ -1087,11 +1118,16 @@ impl<'a> Gen<'a> {
     ) -> bool {
         let lanes = bytes / LANE_BYTES;
         let lane = |register: u8, lane: u32| vector_lane_offset(register, lane) as u32;
+        // without SIMD the lanes move as i64 pairs and the written ones are forgotten (the cache
+        // is empty then anyway: only SIMD code fills it)
+        let simd = self.addrs.simd;
+        self.uses_vector_cache = true;
         let zero_upper = |generator: &mut Self, register: u8| {
             if matches!(gate, None | Some(VectorGate::Sse)) {
                 return;
             }
             for upper in lanes..VECTOR_LANES {
+                generator.forget_lane(lane(register, upper));
                 for half in [0, HALF_LANE_BYTES] {
                     generator
                         .c
@@ -1112,6 +1148,13 @@ impl<'a> Gen<'a> {
                 self.c.begin_if(BLOCK_VOID);
             }
             for source_lane in 0..lanes {
+                if simd {
+                    self.c.local_get(CPU);
+                    self.push_register_lane(from, source_lane);
+                    self.store_lane(lane(to, source_lane));
+                    continue;
+                }
+                self.forget_lane(lane(to, source_lane));
                 for half in [0, HALF_LANE_BYTES] {
                     self.c
                         .local_get(CPU)
@@ -1154,8 +1197,26 @@ impl<'a> Gen<'a> {
         self.host_address();
         self.c.local_set(SLOT);
         for memory_lane in 0..lanes {
+            let at = memory_lane * LANE_BYTES;
+            if simd {
+                if load {
+                    self.c
+                        .local_get(CPU)
+                        .local_get(SLOT)
+                        .simd_mem(simd::V128_LOAD, at);
+                    self.store_lane(lane(insn.reg, memory_lane));
+                } else {
+                    self.c.local_get(SLOT);
+                    self.push_register_lane(insn.reg, memory_lane);
+                    self.c.simd_mem(simd::V128_STORE, at);
+                }
+                continue;
+            }
+            if load {
+                self.forget_lane(lane(insn.reg, memory_lane));
+            }
             for half in [0, HALF_LANE_BYTES] {
-                let at = memory_lane * LANE_BYTES + half;
+                let at = at + half;
                 let register = lane(insn.reg, memory_lane) + half;
                 if load {
                     self.c
@@ -2645,14 +2706,19 @@ impl<'a> Gen<'a> {
         let source = vector_lane_offset(insn.reg, 0) as u32;
         let memory = insn.md != MODRM_MOD_REGISTER;
         let opened = self.begin_vector_access(insn, QUADWORD_BYTES, false, true, None, next);
+        self.uses_vector_cache = true;
         if memory {
-            self.c
-                .local_get(SLOT)
-                .local_get(CPU)
-                .mem(op::I64_LOAD, source)
-                .mem(op::I64_STORE, 0);
+            self.c.local_get(SLOT);
+            self.push_register_part(insn.reg, 0, QUADWORD_BYTES as u8);
+            self.c.mem(op::I64_STORE, 0);
+        } else if self.addrs.simd {
+            self.c.local_get(CPU);
+            self.push_register_part(insn.reg, 0, QUADWORD_BYTES as u8);
+            self.low_quadword_lane();
+            self.store_lane(vector_lane_offset(insn.rm, 0) as u32);
         } else {
             let destination = vector_lane_offset(insn.rm, 0) as u32;
+            self.forget_lane(destination);
             self.c
                 .local_get(CPU)
                 .local_get(CPU)
@@ -2674,6 +2740,7 @@ impl<'a> Gen<'a> {
         let xmm = vector_lane_offset(insn.reg, 0) as u32;
         let memory = insn.md != MODRM_MOD_REGISTER;
         let opened = self.begin_vector_access(insn, size as u32, false, !to_vector, None, next);
+        self.uses_vector_cache = true;
         if to_vector {
             self.c.local_get(CPU);
             if memory {
@@ -2681,13 +2748,19 @@ impl<'a> Gen<'a> {
             } else {
                 self.read_reg(insn.rm, false, size);
             }
-            self.c.mem(op::I64_STORE, xmm);
-            self.c
-                .local_get(CPU)
-                .i64_const(0)
-                .mem(op::I64_STORE, xmm + HALF_LANE_BYTES);
+            if self.addrs.simd {
+                self.low_quadword_lane();
+                self.store_lane(xmm);
+            } else {
+                self.forget_lane(xmm);
+                self.c.mem(op::I64_STORE, xmm);
+                self.c
+                    .local_get(CPU)
+                    .i64_const(0)
+                    .mem(op::I64_STORE, xmm + HALF_LANE_BYTES);
+            }
         } else {
-            self.c.local_get(CPU).mem(load_opcode(size, false), xmm);
+            self.push_register_part(insn.reg, 0, size);
             self.c.local_set(VALUE);
             if memory {
                 self.c
@@ -4696,8 +4769,10 @@ impl<'a> Gen<'a> {
             self.c.begin_if(BLOCK_VOID);
         }
         let first_lane = if all { 0 } else { 1 };
+        self.uses_vector_cache = true;
         for register in 0..VZERO_REGISTERS {
             for lane in first_lane..VECTOR_LANES {
+                self.forget_lane(vector_lane_offset(register, lane) as u32);
                 for half in [0, HALF_LANE_BYTES] {
                     self.c.local_get(CPU).i64_const(0).mem(
                         op::I64_STORE,
@@ -4780,13 +4855,18 @@ impl<'a> Gen<'a> {
         let part = xmm(insn.reg) + form.offset as u32;
         let opened =
             self.begin_vector_access(insn, bytes as u32, false, form.from_register, None, next);
+        self.uses_vector_cache = true;
         if form.from_register {
             if memory {
                 self.c.local_get(SLOT);
             } else {
                 self.c.local_get(CPU);
             }
-            self.c.local_get(CPU).mem(load_opcode(bytes, false), part);
+            self.push_register_part(insn.reg, form.offset as u32, bytes);
+            // after the read, which may have cached the same lane (`rm` = `reg`)
+            if !memory {
+                self.forget_lane(xmm(insn.rm));
+            }
             let at = if memory { 0 } else { xmm(insn.rm) };
             self.c.mem(memory_store_opcode(bytes), at);
         } else {
@@ -4794,10 +4874,16 @@ impl<'a> Gen<'a> {
             if memory {
                 self.c.local_get(SLOT).mem(load_opcode(bytes, false), 0);
             } else {
-                self.c
-                    .local_get(CPU)
-                    .mem(load_opcode(bytes, false), xmm(insn.rm));
+                self.push_register_part(insn.rm, 0, bytes);
             }
+            // a zero-extending move of the low part makes the whole lane: written through
+            if form.zero_rest && form.offset == 0 && self.addrs.simd {
+                self.low_quadword_lane();
+                self.store_lane(xmm(insn.reg));
+                self.end_vector_access(opened, index, rip);
+                return memory && form.from_register;
+            }
+            self.forget_lane(xmm(insn.reg));
             self.c.mem(memory_store_opcode(bytes), part);
             if form.zero_rest {
                 if bytes == 4 {
@@ -6199,23 +6285,35 @@ impl<'a> Gen<'a> {
         if conditions > 0 {
             self.c.begin_if(BLOCK_VOID);
         }
+        // `helper_whole_vector` writes only xmm `reg` and reads `Cpu` (current, the cache being
+        // write-through), so the instruction keeps the cache by forgetting that lane
+        self.uses_vector_cache = true;
         self.c
             .local_get(CPU)
             .i64_const(form.packed(insn.reg) as i64);
-        for half in [0, XMM_HALF] {
-            if is_register {
-                self.c
-                    .local_get(CPU)
-                    .mem(op::I64_LOAD, XMM + XMM_SIZE * insn.rm as u32 + half);
-            } else {
-                self.host_address();
-                self.c.mem(op::I64_LOAD, half);
+        if is_register && self.addrs.simd {
+            self.push_register_lane(insn.rm, 0);
+            self.c
+                .local_tee(VECTOR_FIRST)
+                .extract_lane(simd::I64X2_EXTRACT_LANE, 0)
+                .local_get(VECTOR_FIRST)
+                .extract_lane(simd::I64X2_EXTRACT_LANE, 1);
+        } else {
+            for half in [0, XMM_HALF] {
+                if is_register {
+                    self.c
+                        .local_get(CPU)
+                        .mem(op::I64_LOAD, XMM + XMM_SIZE * insn.rm as u32 + half);
+                } else {
+                    self.host_address();
+                    self.c.mem(op::I64_LOAD, half);
+                }
             }
         }
         self.c
             .call_import(import::WHOLE_VECTOR, &self.addrs.calls)
             .op(op::DROP);
-        self.vector_clobbering_calls += 1;
+        self.forget_lane(vector_lane_offset(insn.reg, 0) as u32);
         if conditions > 0 {
             // Not `helper`: that pays for the instructions before this one at translation time,
             // which a path that is only sometimes taken cannot do (the native generators' slow
@@ -6230,6 +6328,7 @@ impl<'a> Gen<'a> {
             self.rip_to(rip);
             self.c.call_import(import::EXEC, &self.addrs.calls);
             self.check_status(k, true);
+            self.reload_vector_cache();
             self.end();
         }
     }
@@ -6831,12 +6930,15 @@ mod tests {
     const MXCSR_PRECISION_STICKY: u32 = 0x1fa0;
     const SEEDS: u64 = 4;
 
-    /// Runs `code` (then hlt) on every seed's operands and fails on any difference from the
-    /// interpreter.
+    /// Runs `code` (then hlt), after a load and a store that fill the TLB for `rbx`'s page, on
+    /// every seed's operands and fails on any difference from the interpreter.
     fn assert_sequence_matches(code: &[u8]) {
-        let code = [code, &[HLT]].concat();
+        assert_matches(&warmed(&[code, &[HLT]].concat()));
+    }
+
+    fn assert_matches(code: &[u8]) {
         for seed in 0..SEEDS {
-            let result = run_serialized(&warmed(&code), |harness| {
+            let result = run_serialized(code, |harness| {
                 fill(
                     harness,
                     Operands::Ordinary,
@@ -6859,6 +6961,40 @@ mod tests {
             0xc5, 0xf5, 0xfe, 0xc2, // vpaddd ymm0, ymm1, ymm2
             0xc5, 0xf1, 0xfe, 0xc2, // vpaddd xmm0, xmm1, xmm2
             0xc5, 0xfd, 0xfe, 0xd8, // vpaddd ymm3, ymm0, ymm0
+        ]);
+    }
+
+    /// A VEX.128 register move zeroes the upper lanes behind the cache (`vector_move`).
+    #[test]
+    fn a_vex_128_move_forgets_the_upper_lanes_it_zeroes() {
+        assert_sequence_matches(&[
+            0xc5, 0xf5, 0xfe, 0xc2, // vpaddd ymm0, ymm1, ymm2
+            0xc5, 0xf9, 0x6f, 0xc1, // vmovdqa xmm0, xmm1
+            0xc5, 0xfd, 0xfe, 0xd8, // vpaddd ymm3, ymm0, ymm0
+        ]);
+    }
+
+    /// movss between registers writes the low dword of the destination with a plain store
+    /// (`partial_move`), which must forget the lane a cached paddd left.
+    #[test]
+    fn a_register_movss_forgets_its_destination() {
+        assert_sequence_matches(&[
+            0x66, 0x0f, 0xfe, 0xd3, // paddd xmm2, xmm3
+            0xf3, 0x0f, 0x11, 0xca, // movss xmm2, xmm1
+            0x66, 0x0f, 0xfe, 0xe2, // paddd xmm4, xmm2
+        ]);
+    }
+
+    /// A whole-vector instruction whose operand misses the TLB (the block's first memory
+    /// access, with nothing warming it) runs in the interpreter, which writes its destination;
+    /// the cache must be reloaded on that path (`whole_vector`).
+    #[test]
+    fn a_whole_vector_instruction_through_the_interpreter_reloads_the_cache() {
+        assert_matches(&[
+            0x66, 0x0f, 0xfe, 0xca, // paddd xmm1, xmm2
+            0x0f, 0x38, 0xc8, 0x0b, // sha1nexte xmm1, [rbx]
+            0x66, 0x0f, 0xfe, 0xd9, // paddd xmm3, xmm1
+            HLT,
         ]);
     }
 
