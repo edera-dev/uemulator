@@ -664,8 +664,9 @@ impl Cpu {
     /// `form_valid`, MMX forms, the memory operand). `None` for anything else, which takes the
     /// usual path; `Cpu::sse` still handles these opcodes for the memory forms and for VEX/EVEX
     /// through the legacy kernels. Called after the lock, SVM-intercept and legacy-mode
-    /// handling in `exec`, which these instructions need nothing from.
-    pub(in crate::cpu) fn exec_sse_float_register(&mut self, i: &Insn) -> Option<ExecResult<()>> {
+    /// handling in `exec`, which these instructions need nothing from. `jit::helpers::helper_exec`
+    /// calls it before `exec` for 64-bit code outside an SVM guest.
+    pub(crate) fn exec_sse_float_register(&mut self, i: &Insn) -> Option<ExecResult<()>> {
         let opcode = (i.op & 0xff) as u8;
         if i.op >> 8 != OPCODE_MAP_0F
             || i.vex
