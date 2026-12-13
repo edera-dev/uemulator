@@ -97,6 +97,13 @@ const REP_STOS_LOOP: &[u8] = &[
     0x48, 0x83, 0xc3, 0x01, 0x48, 0xff, 0xc9, 0x75, 0xe7, 0xf4,
 ];
 
+// The same 64-byte fills, backward: std; 1: lea rdi, [rsi + 63]; mov r8, rcx; mov ecx, 64
+// rep stosb; mov rcx, r8; add rbx, 1; dec rcx; jnz 1b; cld; hlt
+const REP_STOS_BACKWARD_LOOP: &[u8] = &[
+    0xfd, 0x48, 0x8d, 0x7e, 0x3f, 0x49, 0x89, 0xc8, 0xb9, 0x40, 0x00, 0x00, 0x00, 0xf3, 0xaa, 0x4c,
+    0x89, 0xc1, 0x48, 0x83, 0xc3, 0x01, 0x48, 0xff, 0xc9, 0x75, 0xe6, 0xfc, 0xf4,
+];
+
 // glibc's strlen-avx2 core: 32 bytes a step through vpcmpeqb against zero and vpmovmskb, over
 // 4 KiB without a zero. vpxor xmm0, xmm0, xmm0; 2: mov rdx, rsi; mov r8d, 128;
 // 1: vpcmpeqb ymm1, ymm0, [rdx]; vpmovmskb eax, ymm1; test eax, eax; jnz 3f; add rdx, 32;
@@ -399,6 +406,16 @@ fn indirect_loop() {
 #[ignore]
 fn rep_stos_loop() {
     bench("rep-stos", REP_STOS_LOOP, TIMED_ITERATIONS / 4);
+}
+
+#[test]
+#[ignore]
+fn rep_stos_backward_loop() {
+    bench(
+        "rep-stos-back",
+        REP_STOS_BACKWARD_LOOP,
+        TIMED_ITERATIONS / 4,
+    );
 }
 
 /// The indirect loop with its jump table on a page that shares the code page's soft-TLB slot.

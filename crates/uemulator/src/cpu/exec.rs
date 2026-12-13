@@ -986,21 +986,34 @@ impl Cpu {
         Ok(())
     }
 
-    /// Bulk path of a forward `rep movs`/`rep stos` with 64-bit addressing: moves as many whole
-    /// elements as fit in the current source and destination pages (and `budget`) with one page
-    /// translation and one host copy or fill, then returns the count. Returns 0, having touched
-    /// nothing, when the plain per-element loop must do it: an element straddling a page, a
-    /// destination or source outside RAM (MMIO), a destination page holding translated code
-    /// (`phys_write` invalidates it), or a forward overlap where the copy has to re-read what it
-    /// just wrote (`rep movsb` as a memset idiom). A fault is raised exactly as the first
-    /// element would raise it: the source is translated before the destination, and a fault on a
-    /// later page comes from the next call with the registers advanced by what was done.
+    /// Bulk path of a `rep movs`/`rep stos` with 64-bit addressing: moves as many whole elements
+    /// as fit in the current source and destination pages (and `budget`) with one page
+    /// translation and one host copy or fill, then returns the count. Backward (DF = 1) the
+    /// elements run down from the current ones, so the pages are the ones `rsi` and `rdi` are on
+    /// and the group ends at their page bases. Returns 0, having touched nothing, when the plain
+    /// per-element loop must do it: an element straddling a page, a destination or source
+    /// outside RAM (MMIO), a destination page holding translated code (`phys_write` invalidates
+    /// it), or an overlap where the copy has to re-read what it just wrote (forward with the
+    /// destination just above the source, the `rep movsb` memset idiom; backward with it just
+    /// below). A fault is raised exactly as the first element would raise it: the source is
+    /// translated before the destination, and a fault on a later page comes from the next call
+    /// with the registers advanced by what was done.
     fn rep_bulk(&mut self, i: &Insn, op: u8, size: u8, budget: u64) -> ExecResult<u64> {
         let element = size as u64;
         let copies = matches!(op, 0xa4 | 0xa5);
+        let backward = self.eflags & DF != 0;
         let dst_linear = self.gpr[GPR_RDI];
         let src_linear = self.linear_address(i, self.gpr[GPR_RSI])?;
-        let room = |linear: u64| (PAGE_SIZE - (linear & PAGE_OFFSET_MASK)) / element;
+        let room = |linear: u64| {
+            let offset = linear & PAGE_OFFSET_MASK;
+            if !backward {
+                (PAGE_SIZE - offset) / element
+            } else if offset + element > PAGE_SIZE {
+                0
+            } else {
+                offset / element + 1
+            }
+        };
         let mut elements = self.gpr[GPR_RCX].min(budget).min(room(dst_linear));
         if copies {
             elements = elements.min(room(src_linear));
@@ -1010,12 +1023,15 @@ impl Cpu {
             return Ok(0);
         }
         let bytes = elements * element;
+        // Backward, the group's lowest element is `elements - 1` below the current one, on the
+        // same page (`room`).
+        let below = if backward { bytes - element } else { 0 };
         let src_pa = if copies {
-            Some(self.translate(src_linear, AccessKind::Read, false)?)
+            Some(self.translate(src_linear, AccessKind::Read, false)? - below)
         } else {
             None
         };
-        let dst_pa = self.translate(dst_linear, AccessKind::Write, false)?;
+        let dst_pa = self.translate(dst_linear, AccessKind::Write, false)? - below;
         if !self.ram.contains(dst_pa, bytes)
             || self.page_has_code[(dst_pa >> PAGE_SHIFT) as usize] != 0
         {
@@ -1023,11 +1039,16 @@ impl Cpu {
         }
         let ram = self.ram.base();
         if let Some(src_pa) = src_pa {
-            if !self.ram.contains(src_pa, bytes) || (dst_pa > src_pa && dst_pa < src_pa + bytes) {
+            let rereads = if backward {
+                src_pa > dst_pa && src_pa < dst_pa + bytes
+            } else {
+                dst_pa > src_pa && dst_pa < src_pa + bytes
+            };
+            if !self.ram.contains(src_pa, bytes) || rereads {
                 return Ok(0);
             }
-            // SAFETY: both ranges lie inside `ram` (checked above); a copy that moves memory
-            // down (dst below src) may overlap, which `copy` allows.
+            // SAFETY: both ranges lie inside `ram` (checked above); the overlaps left (forward
+            // moving memory down, backward moving it up) are what `copy`'s memmove does.
             unsafe {
                 core::ptr::copy(
                     ram.add(src_pa as usize),
@@ -1035,7 +1056,11 @@ impl Cpu {
                     bytes as usize,
                 );
             }
-            self.gpr[GPR_RSI] = self.gpr[GPR_RSI].wrapping_add(bytes);
+            self.gpr[GPR_RSI] = if backward {
+                self.gpr[GPR_RSI].wrapping_sub(bytes)
+            } else {
+                self.gpr[GPR_RSI].wrapping_add(bytes)
+            };
         } else {
             let pattern = self.read_gpr(0, size, true).to_le_bytes();
             let element = &pattern[..size as usize];
@@ -1058,7 +1083,11 @@ impl Cpu {
                 }
             }
         }
-        self.gpr[GPR_RDI] = self.gpr[GPR_RDI].wrapping_add(bytes);
+        self.gpr[GPR_RDI] = if backward {
+            self.gpr[GPR_RDI].wrapping_sub(bytes)
+        } else {
+            self.gpr[GPR_RDI].wrapping_add(bytes)
+        };
         self.gpr[GPR_RCX] -= elements;
         Ok(elements)
     }
@@ -1088,8 +1117,7 @@ impl Cpu {
             if rep && self.gpr[GPR_RCX] & amask == 0 {
                 break;
             }
-            if rep && matches!(op, 0xa4 | 0xa5 | 0xaa | 0xab) && !i.addr32 && self.eflags & DF == 0
-            {
+            if rep && matches!(op, 0xa4 | 0xa5 | 0xaa | 0xab) && !i.addr32 {
                 let done = self.rep_bulk(i, op, size, slice - iterations)?;
                 if done > 0 {
                     iterations += done;
@@ -9103,6 +9131,26 @@ mod exec_tests {
                 fault(VECTOR_PAGE_FAULT, Some(PF_READ_NOT_PRESENT)),
             );
         }
+        // Backward rep stosb down into a missing page: the elements on the mapped page above are
+        // stored, the first one below faults (the bulk path must stop at the page base).
+        let mut pair = Pair::new(code::REP_STOSB_PLAIN);
+        let stop = pair.run(|h| {
+            unmap_huge_page(h, HOLE);
+            h.write(HOLE + HUGE_PAGE_BYTES, &[0; 8]);
+            h.cpu.gpr[RDI] = HOLE + HUGE_PAGE_BYTES + 2;
+            h.cpu.gpr[RCX] = 10;
+            h.cpu.gpr[RAX] = 0x5a;
+            h.cpu.eflags |= DF;
+        });
+        assert_eq!(stop, fault(VECTOR_PAGE_FAULT, Some(PF_WRITE_NOT_PRESENT)));
+        assert_eq!(
+            (pair.reg(RDI), pair.reg(RCX)),
+            (HOLE + HUGE_PAGE_BYTES - 1, 7)
+        );
+        assert_eq!(
+            pair.interp.read(HOLE + HUGE_PAGE_BYTES, 4),
+            [0x5a, 0x5a, 0x5a, 0]
+        );
         // rep movsb reading from a missing page after two elements.
         let mut pair = Pair::new(code::REP_MOVSB_PLAIN);
         let stop = pair.run(|h| {
@@ -9200,6 +9248,76 @@ mod exec_tests {
         assert_eq!(pair.reg(RSI), DATA + 0x100 + 0x2800);
         assert_eq!(pair.reg(RDI), DATA + 0x3ff8 + 0x2800);
         assert_eq!(pair.reg(RCX), 0);
+    }
+
+    /// Backward (DF = 1) `rep movs` and `rep stos` of every size against a byte-level model of
+    /// the per-element loop: overlaps in both directions (one copies, the other replicates),
+    /// starts that cross several pages, and elements that straddle a page boundary.
+    #[test]
+    fn backward_rep_movs_and_stos_match_the_element_by_element_definition() {
+        const REGION: usize = 0x5000;
+        const COUNT_BYTES: u64 = 0x2400;
+        let initial: Vec<u8> = (0..REGION as u32).map(|k| (k * 13 + 5) as u8).collect();
+        let movs = [
+            (code::REP_MOVS_1, 1u64),
+            (code::REP_MOVS_2, 2),
+            (code::REP_MOVS_4, 4),
+            (code::REP_MOVS_8, 8),
+        ];
+        let stos = [
+            (code::REP_STOS_1, 1u64),
+            (code::REP_STOS_2, 2),
+            (code::REP_STOS_4, 4),
+            (code::REP_STOS_8, 8),
+        ];
+        // Offsets of the last element (where rdi and rsi start) inside the region.
+        let destinations = [0x3ffd, 0x3800, 0x4ffa];
+        // Source minus destination: far below, overlapping below and above, equal, far above.
+        let distances: [i64; 7] = [-0x2c00, -5, -1, 0, 1, 7, 0x0c00 - 0x3800];
+        for (snippet, size) in movs.iter().chain(stos.iter()) {
+            let copies = movs.iter().any(|(movs_snippet, _)| movs_snippet == snippet);
+            for &destination in &destinations {
+                for &distance in if copies {
+                    &distances[..]
+                } else {
+                    &distances[..1]
+                } {
+                    let source = (destination as i64 + distance) as u64;
+                    let count = (COUNT_BYTES / size).min(destination.min(source) / size);
+                    if source.max(destination) as usize + *size as usize > REGION {
+                        continue;
+                    }
+                    let mut model = initial.clone();
+                    let fill = 0x1122_3344_5566_7788u64.to_le_bytes();
+                    for element in 0..count {
+                        let to = (destination - element * size) as usize;
+                        let bytes = if copies {
+                            let from = (source - element * size) as usize;
+                            model[from..from + *size as usize].to_vec()
+                        } else {
+                            fill[..*size as usize].to_vec()
+                        };
+                        model[to..to + *size as usize].copy_from_slice(&bytes);
+                    }
+                    let mut h = Harness::new(snippet);
+                    h.write(DATA, &initial);
+                    h.cpu.gpr[RDI] = DATA + destination;
+                    h.cpu.gpr[RSI] = DATA + source;
+                    h.cpu.gpr[RCX] = count;
+                    h.cpu.gpr[RAX] = u64::from_le_bytes(fill);
+                    h.cpu.eflags |= DF;
+                    h.run_to_halt();
+                    let case = format!("size {size} dst {destination:#x} src {source:#x}");
+                    assert!(h.read(DATA, REGION) == model, "{case}");
+                    let moved = count * size;
+                    assert_eq!(h.cpu.gpr[RDI], DATA + destination - moved, "{case}");
+                    if copies {
+                        assert_eq!(h.cpu.gpr[RSI], DATA + source - moved, "{case}");
+                    }
+                    assert_eq!(h.cpu.gpr[RCX], 0, "{case}");
+                }
+            }
+        }
     }
 
     #[test]
