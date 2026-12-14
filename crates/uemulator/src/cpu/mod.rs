@@ -109,6 +109,13 @@ pub(crate) const DEFAULT_RANDOM_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
 pub(crate) type ExecResult<T> = Result<T, Exception>;
 
+/// What the devices have waiting for a vCPU (`Cpu::devices_waiting`).
+#[derive(Clone, Copy)]
+struct DevicesWaiting {
+    nmi: bool,
+    interrupt: bool,
+}
+
 /// Outcome of `Cpu::before_step`.
 enum BeforeStep {
     /// Leave the run loop with this reason.
@@ -637,6 +644,10 @@ pub(crate) struct Cpu {
     /// within one instruction, so not saved.
     #[snapshot(skip)]
     pub software_interrupt_start: Option<u64>,
+    /// `devices_waiting`'s last answer, with the `DevHandle::unlocked_acquisitions` it holds
+    /// for: until some code takes the devices again it is still true.
+    #[snapshot(skip)]
+    devices_waiting_as_of: Option<(u64, DevicesWaiting)>,
     /// Guest physical RAM starting at address 0. It must never be resized or moved after
     /// `Cpu::new`, because `ram_base` and the TLB addends point into it.
     #[snapshot(skip)]
@@ -1092,6 +1103,7 @@ impl Cpu {
             halted: false,
             interrupt_shadow: false,
             software_interrupt_start: None,
+            devices_waiting_as_of: None,
             ram,
             tlb: vec![TLB_EMPTY; 2 * TLB_ENTRIES_PER_MODE],
             tlb_filled: vec![0; TLB_FILLED_WORDS],
@@ -1311,7 +1323,29 @@ impl Cpu {
         // waiting for it (`vcpus::ATTENTION_NMI`).
         !(self.interrupt_shadow
             || (self.threads.is_some() && self.attention() & vcpus::ATTENTION_NMI == 0)
-            || !self.dev.lock().nmi_pending())
+            || !self.devices_waiting().nmi)
+    }
+
+    /// Whether the devices have an NMI or an interrupt for this vCPU. `before_step` asks before
+    /// every instruction; with one host thread the answer is kept until something takes the
+    /// devices again, which spares the interpreter two trips into them per instruction. Both
+    /// are read together: one lock for one of them would make a kept answer for the other stale.
+    fn devices_waiting(&mut self) -> DevicesWaiting {
+        if let (Some(now), Some((then, waiting))) =
+            (self.dev.unlocked_acquisitions(), self.devices_waiting_as_of)
+            && now == then
+        {
+            return waiting;
+        }
+        let waiting = {
+            let mut devices = self.dev.lock();
+            DevicesWaiting {
+                nmi: devices.nmi_pending(),
+                interrupt: devices.interrupt_pending(),
+            }
+        };
+        self.devices_waiting_as_of = self.dev.unlocked_acquisitions().map(|now| (now, waiting));
+        waiting
     }
 
     /// Runs the per-step housekeeping: device/stop polling, interrupt delivery, halt handling.
@@ -1369,7 +1403,7 @@ impl Cpu {
             && !self.interrupt_shadow
             && !self.gdb_holds_interrupts()
             && (self.threads.is_none() || self.attention() & vcpus::ATTENTION_IRQ != 0)
-            && self.dev.lock().interrupt_pending()
+            && self.devices_waiting().interrupt
             && let Some(vector) = self.pending_interrupt()
         {
             self.halted = false;

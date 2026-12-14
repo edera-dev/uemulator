@@ -24,6 +24,9 @@ struct DevShared {
     locking: AtomicBool,
     held: AtomicBool,
     devices: UnsafeCell<Devices>,
+    /// Outermost guards taken while `locking` is off (`unlocked_acquisitions`). Only touched
+    /// with locking off, when this is the only host thread.
+    acquisitions: Cell<u64>,
 }
 
 // `devices` is only reached through a `DevGuard`, which holds `held` when `locking` is on and is
@@ -48,6 +51,7 @@ impl DevHandle {
                 locking: AtomicBool::new(false),
                 held: AtomicBool::new(false),
                 devices: UnsafeCell::new(devices),
+                acquisitions: Cell::new(0),
             }),
             depth: Cell::new(0),
             cpu_index: Cell::new(0),
@@ -66,6 +70,21 @@ impl DevHandle {
     /// Turns real locking on or off. Only while no other thread can hold a guard.
     pub fn set_locking(&self, on: bool) {
         self.shared.locking.store(on, Ordering::SeqCst);
+        // What a vCPU saw before is stale once other threads could have changed the devices.
+        self.bump_acquisitions();
+    }
+
+    fn bump_acquisitions(&self) {
+        let count = &self.shared.acquisitions;
+        count.set(count.get().wrapping_add(1));
+    }
+
+    /// With one host thread, how many times any handle has taken the devices: they cannot have
+    /// changed while it stays the same, so a vCPU may keep an answer it got from them instead
+    /// of asking again. `None` with locking on, when other threads change them without this
+    /// count moving.
+    pub fn unlocked_acquisitions(&self) -> Option<u64> {
+        (!self.locking()).then(|| self.shared.acquisitions.get())
     }
 
     pub fn locking(&self) -> bool {
@@ -91,6 +110,8 @@ impl DevHandle {
                         crate::sync::yield_now();
                     }
                 }
+            } else {
+                self.bump_acquisitions();
             }
             unsafe { &mut *self.shared.devices.get() }.set_current_cpu(self.cpu_index.get());
         }
@@ -137,11 +158,13 @@ impl Drop for DevGuard<'_> {
     }
 }
 
-// Tests reach into the devices directly (`cpu.dev.pic.raise(1)`); they run on one thread.
+// Tests reach into the devices directly (`cpu.dev.pic.raise(1)`); they run on one thread. Each
+// reach counts as taking them, or a vCPU would keep an answer the test just made stale.
 #[cfg(test)]
 impl Deref for DevHandle {
     type Target = Devices;
     fn deref(&self) -> &Devices {
+        self.bump_acquisitions();
         unsafe { &*self.shared.devices.get() }
     }
 }
@@ -149,6 +172,7 @@ impl Deref for DevHandle {
 #[cfg(test)]
 impl DerefMut for DevHandle {
     fn deref_mut(&mut self) -> &mut Devices {
+        self.bump_acquisitions();
         unsafe { &mut *self.shared.devices.get() }
     }
 }
