@@ -674,13 +674,11 @@ impl<G: Gl> Renderer<G> {
                 ),
             );
         }
-        let Some(offset) = draw
-            .start
-            .checked_mul(index.index_size)
-            .and_then(|start| start.checked_add(index.offset))
-        else {
-            return false;
-        };
+        // Mesa has already moved the offset to the draw's first index (`virgl_draw_vbo` sets
+        // `ib.offset = start * index_size`, or the upload's offset for user indices) and sends
+        // `start` only alongside; virglrenderer hands GL the offset alone. Adding `start` again
+        // reads every draw but the first of a stream buffer from the wrong place.
+        let offset = index.offset;
         let Some(resource) = self.resources.get_mut(&index.resource) else {
             return false;
         };
