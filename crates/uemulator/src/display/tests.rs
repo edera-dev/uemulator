@@ -376,3 +376,132 @@ fn a_cursor_change_bumps_its_own_counter_wakes_waiters_and_calls_back() {
     assert_eq!(display.cursor().0, 1, "the same cursor is no change");
     assert_eq!(*calls.lock().unwrap(), vec![0]);
 }
+
+fn gpu_scanout(display: &DisplayHandle) -> GpuScanout {
+    match display.scanout_source() {
+        ScanoutSource::Gpu(scanout) => scanout,
+        ScanoutSource::Pixels => panic!("the scanout is not a GPU resource"),
+    }
+}
+
+#[test]
+fn a_gpu_scanout_blanks_the_pixels_at_its_size_and_says_so() {
+    let display = DisplayHandle::with_size(WIDTH, HEIGHT);
+    paint(&display, rect(0, 0, WIDTH, HEIGHT), 9);
+    assert_eq!(display.scanout_source(), ScanoutSource::Pixels);
+    let calls = Arc::new(AtomicU64::new(0));
+    let counter = calls.clone();
+    display.on_update(move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    let shown = rect(2, 1, WIDTH * 2, HEIGHT);
+    display.set_gpu_scanout(3, shown);
+    let scanout = gpu_scanout(&display);
+    assert_eq!((scanout.resource, scanout.rect), (3, shown));
+    assert_eq!(
+        scanout.damage,
+        rect(0, 0, WIDTH * 2, HEIGHT),
+        "nothing published yet"
+    );
+    // The old picture is not left on the screen as if it were current.
+    let frame = display.frame();
+    assert_eq!((frame.width, frame.height), (WIDTH * 2, HEIGHT));
+    assert!(frame.pixels.iter().all(|byte| *byte == 0));
+    assert!(calls.load(Ordering::Relaxed) >= 1);
+    display.set_pixel_source();
+    assert_eq!(display.scanout_source(), ScanoutSource::Pixels);
+}
+
+#[test]
+fn flushes_bump_the_gpu_generation_and_add_up_their_damage_on_the_screen() {
+    let display = DisplayHandle::with_size(WIDTH, HEIGHT);
+    // The scanout shows the resource from (4, 2) on.
+    display.set_gpu_scanout(3, rect(4, 2, WIDTH, HEIGHT));
+    let first = gpu_scanout(&display);
+    assert!(display.publish_scanout(&first, rect(0, 0, WIDTH, HEIGHT), &[0; 128]));
+    assert_eq!(gpu_scanout(&display).damage, Rect::default());
+    let screen_generation = display.generation();
+    let calls = Arc::new(AtomicU64::new(0));
+    let counter = calls.clone();
+    display.on_update(move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    display.gpu_flush(3, rect(5, 3, 1, 1));
+    display.gpu_flush(3, rect(0, 0, 6, 3));
+    // Another resource's flush and one outside the part shown change nothing.
+    display.gpu_flush(4, rect(4, 2, 1, 1));
+    display.gpu_flush(3, rect(0, 0, 4, 2));
+    let scanout = gpu_scanout(&display);
+    assert!(scanout.generation > first.generation);
+    assert_eq!(scanout.damage, rect(0, 0, 2, 2));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        display.generation(),
+        screen_generation,
+        "the pixels did not change"
+    );
+}
+
+#[test]
+fn published_scanout_pixels_land_on_the_screen_and_settle_the_damage_they_cover() {
+    let display = DisplayHandle::with_size(WIDTH, HEIGHT);
+    display.set_gpu_scanout(3, rect(0, 0, WIDTH, HEIGHT));
+    let before = gpu_scanout(&display);
+    display.gpu_flush(3, rect(1, 1, 2, 1));
+    let read = gpu_scanout(&display);
+    // Pixels read back before the latest flush are shown but leave its damage standing.
+    assert!(display.publish_scanout(&before, rect(1, 1, 2, 1), &[5; 8]));
+    assert_eq!(screen_pixel(&display, 2, 1), [5; 4]);
+    assert_eq!(gpu_scanout(&display).damage, rect(0, 0, WIDTH, HEIGHT));
+    let generation = display.generation();
+    assert!(display.publish_scanout(&read, rect(1, 1, 2, 1), &[6; 8]));
+    assert_eq!(gpu_scanout(&display).damage, Rect::default());
+    assert_eq!(
+        display
+            .update_since(generation, &mut Vec::new())
+            .unwrap()
+            .rect,
+        rect(1, 1, 2, 1)
+    );
+    // Too few bytes, another resource, or a scanout that moved on: refused, nothing changes.
+    display.gpu_flush(3, rect(0, 0, 1, 1));
+    let flushed = gpu_scanout(&display);
+    assert_ne!(flushed.damage, Rect::default());
+    assert!(!display.publish_scanout(&flushed, rect(0, 0, 2, 2), &[7; 15]));
+    assert_eq!(gpu_scanout(&display).damage, flushed.damage);
+    assert!(!display.publish_scanout(&read, rect(0, 0, 2, 2), &[7; 15]));
+    let other = GpuScanout {
+        resource: 4,
+        ..read
+    };
+    assert!(!display.publish_scanout(&other, rect(0, 0, 1, 1), &[7; 4]));
+    display.set_pixel_source();
+    assert!(!display.publish_scanout(&read, rect(0, 0, 1, 1), &[7; 4]));
+    assert_eq!(screen_pixel(&display, 0, 0), [0; 4]);
+}
+
+#[test]
+fn switching_between_gpu_resources_of_the_same_size_keeps_the_last_picture() {
+    let display = DisplayHandle::with_size(WIDTH, HEIGHT);
+    display.set_gpu_scanout(3, rect(0, 0, WIDTH, HEIGHT));
+    let first = gpu_scanout(&display);
+    assert!(display.publish_scanout(&first, rect(0, 0, 1, 1), &[8; 4]));
+    let generation = display.generation();
+    display.set_gpu_scanout(4, rect(0, 0, WIDTH, HEIGHT));
+    let second = gpu_scanout(&display);
+    assert_eq!(second.resource, 4);
+    assert!(second.generation > first.generation);
+    assert_eq!(second.damage, rect(0, 0, WIDTH, HEIGHT));
+    assert_eq!(
+        display.generation(),
+        generation,
+        "page flips cost no blank frame"
+    );
+    assert_eq!(screen_pixel(&display, 0, 0), [8; 4]);
+}
+
+fn screen_pixel(display: &DisplayHandle, x: u32, y: u32) -> [u8; 4] {
+    let frame = display.frame();
+    let at = ((y * frame.width + x) as usize) * BYTES_PER_PIXEL;
+    frame.pixels[at..at + BYTES_PER_PIXEL].try_into().unwrap()
+}

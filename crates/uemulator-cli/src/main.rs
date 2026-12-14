@@ -3,6 +3,7 @@ mod bootstrap;
 mod checkpoints;
 mod firmware;
 mod frontend;
+mod gpu;
 mod images;
 mod input;
 mod machines;
@@ -534,6 +535,11 @@ fn refuse_bootstrap(
     bootstrap::refuse_attached_first_disk(&hardware.disk_steps)?;
     bootstrap::refuse_framebuffer_display(hardware.display)?;
     run::refuse_runtime_conflicts(runtime)?;
+    // The machine is made from the command line alone: its --gpu is refused before it exists.
+    let settings = settings_of(hardware, linux)?;
+    if settings.gpu {
+        run::refuse_gpu_conflicts(settings.display.unwrap_or_default(), runtime)?;
+    }
     if runtime.resume_from.is_some() {
         return Err(format!(
             "--resume-from: bootstrap makes a new machine; resume one with `uemulator quick boot \
@@ -871,6 +877,10 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
             let machine = machines::load(&home, &name)?;
             // Before `prepare_boot` copies a checkpoint's disks back.
             run::refuse_runtime_conflicts(&runtime)?;
+            let boot = machines::boot_settings(&machine, &hardware, &linux, &remove)?;
+            if boot.gpu {
+                run::refuse_gpu_conflicts(boot.display.unwrap_or_default(), &runtime)?;
+            }
             let launch = machines::prepare_boot(
                 &machine,
                 &hardware,
@@ -2152,6 +2162,9 @@ mod tests {
         assert_eq!(hardware(&[]).secure_boot, None);
         assert_eq!(hardware(&["--secure-boot"]).secure_boot, Some(true));
         assert_eq!(hardware(&["--secure-boot=false"]).secure_boot, Some(false));
+        assert_eq!(hardware(&[]).gpu, None);
+        assert_eq!(hardware(&["--gpu"]).gpu, Some(true));
+        assert_eq!(hardware(&["--gpu=false"]).gpu, Some(false));
         assert_eq!(
             error_kind(&["advanced", "boot", "--kernel", "k", "--disable-jit=maybe"]),
             ErrorKind::InvalidValue

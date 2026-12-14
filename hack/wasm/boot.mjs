@@ -44,9 +44,10 @@
 // build and this one.
 //
 // --gpu gives the machine a screen and a 3D GPU (uw_set_gpu, with GLES 3.0's minimum limits)
-// whose commands go to www/gpu.js's renderer here, with a backend that draws nothing and logs
-// each clear, scanout and flush to stderr: a guest's virgl traffic and its fences without a
-// browser (docs/plans/25-gpu-3d.md).
+// whose commands go to the page's renderer, uemulator_render_web.wasm from next to the module
+// (www/virgl.js), here on www/gl.js's null context: it decodes, translates and makes every GL
+// call, draws nothing, and logs its warnings and each scanout to stderr. A guest's virgl traffic
+// and its fences without a browser (docs/plans/25-gpu-3d.md).
 //
 // Stops when TEXT shows up on the console or after N seconds, and prints the wall time and what the
 // JIT host did to stderr. --mark prints the time since the start when its text first shows up, for
@@ -66,8 +67,10 @@ import { parseArgs } from "node:util";
 import { createCompileQueue, createJitHost } from "../../crates/uemulator-web/www/jit_host.js";
 import { EXIT_NAMES, FIRMWARE, OPTION, STOP } from "../../crates/uemulator-web/www/protocol.js";
 import {
-  COMPLETION, LIMIT_PARAMETERS, MINIMUM_LIMITS, Renderer, encodeRecord, splitRecords,
+  COMPLETION, LIMIT_PARAMETERS, MINIMUM_LIMITS, RECORD_NAMES, encodeRecord, splitRecords,
 } from "../../crates/uemulator-web/www/gpu.js";
+import { createNullContext } from "../../crates/uemulator-web/www/gl.js";
+import { EVENT, VirglRenderer } from "../../crates/uemulator-web/www/virgl.js";
 
 const { values } = parseArgs({
   options: {
@@ -129,26 +132,31 @@ const marks = values.mark.map((text) => ({ text, at: undefined }));
 let pendingKeys = values.keys === undefined ? undefined : new TextEncoder().encode(JSON.parse(`"${values.keys}"`));
 let keysArmed = values["keys-after"] === undefined;
 
-// Completions the renderer queued, as records, until the module asks for them.
+// Completion records the renderer produced, until the module asks for them.
 let gpuCompletions = [];
 const gpuLog = (text) => console.error(`gpu: ${text}`);
-const describe = (resource) => `resource ${resource.id} ${resource.width}x${resource.height} format ${resource.format} bind 0x${resource.bind.toString(16)}`;
-const gpuRenderer = new Renderer(
-  {
-    resource: () => {},
-    destroyResource: () => {},
-    clear: (resource, rgba) => gpuLog(`clear ${describe(resource)} to ${rgba.map((c) => c.toFixed(3)).join(",")}`),
-    scanout: (resource, rect) => gpuLog(`scanout ${resource ? describe(resource) : "off"} ${rect.width}x${rect.height}`),
-    flush: (resource) => gpuLog(`flush resource ${resource.id}`),
-    reset: () => gpuLog("reset"),
-  },
-  (kind, words, data) => {
-    gpuCompletions.push(encodeRecord(kind, words, data));
-    if (kind === COMPLETION.FENCE) gpuFences++;
-  },
-  gpuLog,
-);
 let gpuFences = 0;
+let gpuReads = 0;
+// Records handed to the renderer, by kind (gpu.js's RECORD).
+const gpuRecords = new Map();
+// Loaded below, once the arguments are known.
+let gpuRenderer = null;
+
+function gpuHandle(records) {
+  for (const { kind } of splitRecords(records)) gpuRecords.set(kind, (gpuRecords.get(kind) ?? 0) + 1);
+  const input = gpuRenderer.input(records.length);
+  input.set(records);
+  gpuRenderer.handle(input, records.length);
+  for (const { kind, words } of gpuRenderer.takeDisplayEvents()) {
+    if (kind === EVENT.SCANOUT) gpuLog(`scanout ${words[0]} ${words[1] ? "on" : "off"} ${words[4]}x${words[5]}`);
+  }
+  const completions = gpuRenderer.takeCompletions();
+  for (const { kind } of splitRecords(completions)) {
+    if (kind === COMPLETION.FENCE) gpuFences++;
+    else if (kind === COMPLETION.READ) gpuReads++;
+  }
+  if (completions.length) gpuCompletions.push(...[...splitRecords(completions)].map(({ kind, payload }) => encodeRecord(kind, [], payload)));
+}
 
 const megabytes = (bytes) => (bytes / 2 ** 20).toFixed(0);
 function report() {
@@ -196,7 +204,7 @@ const host = {
   host_frame() {},
   host_cursor() {},
   host_gpu_send(ptr, len) {
-    for (const { kind, payload } of splitRecords(bytes(ptr, len))) gpuRenderer.handle(kind, payload);
+    gpuHandle(bytes(ptr, len));
     return len;
   },
   host_gpu_receive(ptr, capacity) {
@@ -443,8 +451,10 @@ if (values.hypervisor) {
   wasm.uw_set_hypervisor(upload(hypervisor), hypervisor.length, upload(hypervisorCmdline), hypervisorCmdline.length);
 }
 if (values.gpu) {
-  const limits = new Uint8Array(new Int32Array(MINIMUM_LIMITS).buffer);
-  if (limits.length !== LIMIT_PARAMETERS.length * 4) throw new Error("gpu.js: one limit per parameter");
+  if (MINIMUM_LIMITS.length !== LIMIT_PARAMETERS.length) throw new Error("gpu.js: one limit per parameter");
+  const module = readFileSync(new URL("uemulator_render_web.wasm", pathToFileURL(resolve(values.wasm))));
+  gpuRenderer = await VirglRenderer.load(module, createNullContext(), gpuLog);
+  const limits = new Uint8Array(new Int32Array([...MINIMUM_LIMITS, gpuRenderer.features]).buffer);
   const name = new TextEncoder().encode("uemulator boot.mjs");
   if (wasm.uw_set_gpu(upload(limits), limits.length, upload(name), name.length)) {
     console.error("gpu:", decoder.decode(bytes(wasm.uw_error_ptr(), wasm.uw_error_len())));
@@ -472,8 +482,8 @@ console.error(
     (diskSources.length ? ` disk-reads=${diskReads} disk-bytes=${diskBytes}` : ""),
 );
 if (values.gpu) {
-  console.error(`gpu: ${gpuFences} fences completed, ${gpuRenderer.clears} clears; ` +
-    [...gpuRenderer.counts].map(([name, count]) => `${name} ${count}`).join(", "));
+  console.error(`gpu: ${gpuFences} fences and ${gpuReads} reads completed; ` +
+    [...gpuRecords].map(([kind, count]) => `${RECORD_NAMES[kind] ?? kind} ${count}`).join(", "));
 }
 console.error(`exit: ${EXIT_NAMES[code] ?? code}`);
 // Internal error, failed suspend or resume: the library's message.

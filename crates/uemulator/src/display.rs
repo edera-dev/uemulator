@@ -324,6 +324,35 @@ pub enum Cursor {
     Image(CursorImage),
 }
 
+/// Where the picture on the screen comes from (`DisplayHandle::scanout_source`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScanoutSource {
+    /// The handle's pixels are the picture: the firmware's framebuffer or a 2D resource of the
+    /// guest's GPU driver. Everything a machine without `MachineConfig::gpu` ever shows.
+    #[default]
+    Pixels,
+    /// A 3D resource the GPU renderer holds is the picture (`GpuCommand::SetScanout`). The
+    /// handle's pixels are black at the scanout's size unless the host reads the resource back
+    /// and publishes it (`DisplayHandle::publish_scanout`); a frontend that shows the renderer's
+    /// output itself (the web page's render worker) shows that instead.
+    Gpu(GpuScanout),
+}
+
+/// A GPU scanout as `ScanoutSource::Gpu` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuScanout {
+    /// The resource shown, the id `GpuCommand::SetScanout` and `Flush` carry.
+    pub resource: u32,
+    /// The part of the resource shown, in its pixels; the screen is this size.
+    pub rect: Rect,
+    /// Goes up with every flush of the resource and every change of what is shown, and never
+    /// repeats for the handle's lifetime, so it tells whether a readback is up to date.
+    pub generation: u64,
+    /// What the guest flushed, in screen coordinates, since pixels were last published for an
+    /// up-to-date `generation`; the whole screen when the scanout starts.
+    pub damage: Rect,
+}
+
 struct Screen {
     width: u32,
     height: u32,
@@ -338,6 +367,10 @@ struct Screen {
     cursor: Cursor,
     /// Goes up with every change of `cursor`, independent of `generation`.
     cursor_generation: u64,
+    source: ScanoutSource,
+    /// Last `GpuScanout::generation` handed out; independent of `generation`, which counts
+    /// changes of the pixels.
+    scanout_generation: u64,
 }
 
 impl Screen {
@@ -352,7 +385,53 @@ impl Screen {
             requested_size: None,
             cursor: Cursor::Host,
             cursor_generation: 0,
+            source: ScanoutSource::Pixels,
+            scanout_generation: 0,
         }
+    }
+
+    fn full(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    /// Changes the pixels as `DisplayHandle::publish` describes and returns the new generation,
+    /// or None when nothing changed.
+    fn paint(
+        &mut self,
+        width: u32,
+        height: u32,
+        paint: impl FnOnce(&mut [u8], usize) -> Option<Rect>,
+    ) -> Option<u64> {
+        let resized = (self.width, self.height) != (width, height);
+        if resized {
+            self.width = width;
+            self.height = height;
+            self.pixels.clear();
+            self.pixels
+                .resize(width as usize * height as usize * BYTES_PER_PIXEL, 0);
+        }
+        let stride = self.stride();
+        let painted = paint(&mut self.pixels, stride).map(|rect| rect.clipped(width, height));
+        let rect = match painted {
+            _ if resized => self.full(),
+            Some(rect) if !rect.is_empty() => rect,
+            _ => return None,
+        };
+        self.generation += 1;
+        let generation = self.generation;
+        if resized {
+            self.resized_at = generation;
+        }
+        if self.damage.len() == DAMAGE_HISTORY {
+            self.damage.pop_front();
+        }
+        self.damage.push_back((generation, rect));
+        Some(generation)
     }
 
     fn stride(&self) -> usize {
@@ -585,45 +664,166 @@ impl DisplayHandle {
         height: u32,
         paint: impl FnOnce(&mut [u8], usize) -> Option<Rect>,
     ) {
-        let generation = {
-            let mut screen = self.shared.screen.lock().unwrap();
-            let resized = (screen.width, screen.height) != (width, height);
-            if resized {
-                screen.width = width;
-                screen.height = height;
-                screen.pixels.clear();
-                screen
-                    .pixels
-                    .resize(width as usize * height as usize * BYTES_PER_PIXEL, 0);
-            }
-            let stride = screen.stride();
-            let painted = paint(&mut screen.pixels, stride).map(|rect| rect.clipped(width, height));
-            let rect = match painted {
-                _ if resized => Rect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                },
-                Some(rect) if !rect.is_empty() => rect,
-                _ => return,
-            };
-            screen.generation += 1;
-            let generation = screen.generation;
-            if resized {
-                screen.resized_at = generation;
-            }
-            if screen.damage.len() == DAMAGE_HISTORY {
-                screen.damage.pop_front();
-            }
-            screen.damage.push_back((generation, rect));
-            self.shared.changed.notify_all();
-            generation
-        };
+        let generation = self
+            .shared
+            .screen
+            .lock()
+            .unwrap()
+            .paint(width, height, paint);
+        if let Some(generation) = generation {
+            self.notify(generation);
+        }
+    }
+
+    /// Wakes the frontends: `wait_for_update` and the `on_update` callbacks. Never with the
+    /// screen locked; the callbacks may read the handle.
+    fn notify(&self, generation: u64) {
+        self.shared.changed.notify_all();
         let callbacks = self.shared.callbacks.lock().unwrap().clone();
         for notify in callbacks {
             notify(generation);
         }
+    }
+
+    /// Where the picture comes from. While it is `Gpu` the pixels are only what a host
+    /// published for it (`publish_scanout`), black until then: never the 2D picture from
+    /// before, shown as if it were current.
+    pub fn scanout_source(&self) -> ScanoutSource {
+        self.shared.screen.lock().unwrap().source
+    }
+
+    /// For a host whose renderer reads the scanout back (a native window, the CLI's viewer):
+    /// `pixels` are `rect` of the screen (screen coordinates; `rect.height` packed rows of
+    /// `rect.width` pixels in `Frame`'s format, top row first whatever the resource's Y
+    /// orientation), as the resource stood at `scanout.generation`, from an earlier
+    /// `scanout_source`. They are published as a 2D flush would be, and settle the damage when
+    /// that generation is still the latest. Refused, changing nothing, when the scanout moved
+    /// to another resource or rectangle since (the pixels would be of the wrong picture), or
+    /// when `pixels` is short.
+    pub fn publish_scanout(&self, scanout: &GpuScanout, rect: Rect, pixels: &[u8]) -> bool {
+        // Before anything is touched: a refusal must leave the damage as it was.
+        let row_bytes = rect.width as usize * BYTES_PER_PIXEL;
+        if pixels.len() < row_bytes * rect.height as usize {
+            return false;
+        }
+        let generation = {
+            let mut screen = self.shared.screen.lock().unwrap();
+            let ScanoutSource::Gpu(current) = &mut screen.source else {
+                return false;
+            };
+            if (current.resource, current.rect) != (scanout.resource, scanout.rect) {
+                return false;
+            }
+            if current.generation == scanout.generation {
+                current.damage = Rect::default();
+            }
+            let (width, height) = (screen.width, screen.height);
+            let clipped = rect.clipped(width, height);
+            screen.paint(width, height, |screen, stride| {
+                let copied = clipped.width as usize * BYTES_PER_PIXEL;
+                for row in 0..clipped.height as usize {
+                    let source = row * row_bytes;
+                    let target =
+                        (clipped.y as usize + row) * stride + clipped.x as usize * BYTES_PER_PIXEL;
+                    screen[target..target + copied]
+                        .copy_from_slice(&pixels[source..source + copied]);
+                }
+                Some(clipped)
+            })
+        };
+        if let Some(generation) = generation {
+            self.notify(generation);
+        }
+        true
+    }
+
+    /// The scanout shows `rect` of GPU resource `resource`. Coming from the pixels, or from a
+    /// GPU scanout of another size, the screen turns black at the new size; a flip between two
+    /// resources of the same size (every frame of a KMS program) keeps the last published
+    /// picture, which the next one replaces.
+    pub(crate) fn set_gpu_scanout(&self, resource: u32, rect: Rect) {
+        let (generation, blank) = {
+            let mut screen = self.shared.screen.lock().unwrap();
+            let same_size = matches!(
+                screen.source,
+                ScanoutSource::Gpu(shown) if (shown.rect.width, shown.rect.height) == (rect.width, rect.height)
+            );
+            screen.scanout_generation += 1;
+            screen.source = ScanoutSource::Gpu(GpuScanout {
+                resource,
+                rect,
+                generation: screen.scanout_generation,
+                damage: Rect {
+                    x: 0,
+                    y: 0,
+                    width: rect.width,
+                    height: rect.height,
+                },
+            });
+            (screen.generation, !same_size)
+        };
+        if blank {
+            self.publish(rect.width, rect.height, |pixels, _| {
+                pixels.fill(0);
+                Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: rect.width,
+                    height: rect.height,
+                })
+            });
+        } else {
+            self.notify(generation);
+        }
+    }
+
+    /// `flushed` (in the resource's pixels) of `resource` changed. Nothing when it is not the
+    /// one shown, or the part shown is not touched.
+    pub(crate) fn gpu_flush(&self, resource: u32, flushed: Rect) {
+        let generation = {
+            let mut screen = self.shared.screen.lock().unwrap();
+            let next = screen.scanout_generation + 1;
+            let ScanoutSource::Gpu(shown) = &mut screen.source else {
+                return;
+            };
+            let left = flushed.x.max(shown.rect.x);
+            let top = flushed.y.max(shown.rect.y);
+            let right = flushed
+                .x
+                .saturating_add(flushed.width)
+                .min(shown.rect.x + shown.rect.width);
+            let bottom = flushed
+                .y
+                .saturating_add(flushed.height)
+                .min(shown.rect.y + shown.rect.height);
+            if shown.resource != resource || left >= right || top >= bottom {
+                return;
+            }
+            shown.generation = next;
+            shown.damage = shown.damage.union(&Rect {
+                x: left - shown.rect.x,
+                y: top - shown.rect.y,
+                width: right - left,
+                height: bottom - top,
+            });
+            screen.scanout_generation = next;
+            screen.generation
+        };
+        self.notify(generation);
+    }
+
+    /// The pixels are the picture again (a 2D scanout, the scanout turned off, a reset). They
+    /// keep whatever they hold; the caller presents or blanks next.
+    pub(crate) fn set_pixel_source(&self) {
+        let generation = {
+            let mut screen = self.shared.screen.lock().unwrap();
+            if screen.source == ScanoutSource::Pixels {
+                return;
+            }
+            screen.source = ScanoutSource::Pixels;
+            screen.generation
+        };
+        self.notify(generation);
     }
 }
 

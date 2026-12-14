@@ -15,6 +15,7 @@ use crate::args::{
 use crate::checkpoints::{self, MachineFiles};
 use crate::frontend::web::WebViewer;
 use crate::frontend::{Frontend, Screen};
+use crate::gpu::GpuHost;
 use crate::input::TerminalInput;
 use crate::netgw;
 use crate::term::{stty, term_size};
@@ -291,6 +292,9 @@ fn build_config(
         cfg = cfg.console(console_kind(console));
     }
     let display = settings.display.unwrap_or_default();
+    if settings.gpu {
+        refuse_gpu_conflicts(display, runtime)?;
+    }
     if display.has_screen() {
         cfg = cfg
             .display(DisplayMode::Framebuffer)
@@ -329,6 +333,33 @@ fn build_config(
         });
     }
     Ok(cfg)
+}
+
+/// What `--gpu` cannot run with. Checked before the GL context is made, so a refused run says
+/// why instead of starting a render thread first.
+pub(crate) fn refuse_gpu_conflicts(
+    display: DisplayArg,
+    runtime: &RuntimeArgs,
+) -> Result<(), String> {
+    if !display.has_screen() {
+        return Err("--gpu needs a screen: add --display framebuffer or --display both".into());
+    }
+    if runtime.verify {
+        return Err("--gpu cannot run with --verify (its twin would need a renderer too)".into());
+    }
+    // The device's 3D resources live in the renderer's GL context, which no snapshot holds: a
+    // resumed guest would find its textures and contexts gone under it.
+    if runtime.suspend_to.is_some()
+        || runtime.resume_from.is_some()
+        || checkpoint_directory(runtime).is_some()
+    {
+        return Err(
+            "--gpu cannot be combined with --suspend-to, --resume-from or checkpoints: the \
+             host GPU's textures are not part of a snapshot"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Where this run keeps its persistent JIT cache and how big it may grow, if it has one: the
@@ -516,7 +547,29 @@ fn run_config(
     tty: bool,
     files: &MachineFiles,
 ) -> Result<ExitReason, String> {
+    // Before the machine: the guest's driver reads the capsets, made from the host's GL limits,
+    // when it probes the GPU.
+    let mut gpu = None;
+    let cfg = if settings.gpu {
+        match GpuHost::start() {
+            Ok(host) => {
+                eprintln!("gpu: {}", host.description);
+                let cfg = cfg.gpu(host.link());
+                gpu = Some(host);
+                cfg
+            }
+            Err(message) => {
+                eprintln!("gpu: {message}; the screen stays 2D");
+                cfg
+            }
+        }
+    } else {
+        cfg
+    };
     let mut machine = EmulatedMachine::new(cfg).map_err(|e| e.to_string())?;
+    if let (Some(host), Some(display)) = (&mut gpu, machine.display()) {
+        host.present_to(display);
+    }
     let screen = Screen {
         display: machine.display(),
         input: machine.input(),
@@ -1179,6 +1232,25 @@ mod tests {
         assert!(build(&["--gdb"], None).is_ok());
         let refused = EmulatedMachine::new(build(&["--gdb", "--verify"], None).unwrap());
         assert!(refused.err().unwrap().to_string().contains("GDB"));
+    }
+
+    #[test]
+    fn gpu_needs_a_screen_and_refuses_verification_and_snapshots() {
+        let refused = |extra: &[&str]| build(extra, None).err().unwrap();
+        assert!(refused(&["--gpu"]).contains("--display framebuffer"));
+        assert!(refused(&["--gpu", "--display", "serial"]).contains("needs a screen"));
+        for extra in [
+            &["--verify"][..],
+            &["--suspend-to", "machine.snapshot"],
+            &["--checkpoint-dir", "checkpoints"],
+        ] {
+            let mut argv = vec!["--gpu", "--display", "framebuffer"];
+            argv.extend_from_slice(extra);
+            assert!(refused(&argv).contains("--gpu cannot"), "{extra:?}");
+        }
+        // Only the checks: the render thread starts in `run_config`, not here.
+        assert!(build(&["--gpu", "--display", "both"], None).is_ok());
+        assert!(build(&["--gpu=false"], None).is_ok());
     }
 
     #[test]

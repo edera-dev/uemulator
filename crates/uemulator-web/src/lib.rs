@@ -778,7 +778,8 @@ pub extern "C" fn uw_set_wisp(resolver: u32, port: u32) -> i32 {
 
 /// Gives the next `uw_create` a 3D-capable GPU (`VIRTIO_GPU_F_VIRGL`) whose commands go to the
 /// page's render worker. `limits` is `gpu::LIMIT_WORDS` little-endian `u32`, what the render
-/// worker's WebGL2 context reported (`www/render.js` lists them); `renderer` names it in the
+/// worker's WebGL2 context and renderer reported (`www/gpu.js`'s `LIMIT_PARAMETERS`, then the
+/// renderer's feature bits); `renderer` names it in the
 /// capset (`uemulator_virgl::caps::capset_v2`). Needs `OPTION_DISPLAY`. Takes ownership of both buffers. Returns 0, or 1
 /// with the message in `uw_error_*`.
 ///

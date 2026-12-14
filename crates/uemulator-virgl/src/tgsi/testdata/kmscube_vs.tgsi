@@ -1,0 +1,32 @@
+VERT
+PROPERTY NEXT_SHADER FRAG
+DCL IN[0]
+DCL IN[1]
+DCL IN[2]
+DCL OUT[0], POSITION
+DCL OUT[1], GENERIC[9]
+DCL CONST[0][0..10]
+DCL TEMP[0..3], LOCAL
+IMM[0] FLT32 {0x40000000, 0x41a00000, 0x00000000, 0x3f800000}
+  0: MUL TEMP[0], CONST[0][4], IN[0].xxxx
+  1: MAD TEMP[0], CONST[0][5], IN[0].yyyy, TEMP[0]
+  2: MAD TEMP[0], CONST[0][6], IN[0].zzzz, TEMP[0]
+  3: MAD OUT[0], CONST[0][7], IN[0].wwww, TEMP[0]
+  4: MUL TEMP[1].xyz, CONST[0][8].xyzz, IN[1].xxxx
+  5: MAD TEMP[1].xyz, CONST[0][9].xyzz, IN[1].yyyy, TEMP[1].xyzz
+  6: MAD TEMP[1].xyz, CONST[0][10].xyzz, IN[1].zzzz, TEMP[1].xyzz
+  7: MUL TEMP[2], CONST[0][0], IN[0].xxxx
+  8: MAD TEMP[2], CONST[0][1], IN[0].yyyy, TEMP[2]
+  9: MAD TEMP[2], CONST[0][2], IN[0].zzzz, TEMP[2]
+ 10: MAD TEMP[2], CONST[0][3], IN[0].wwww, TEMP[2]
+ 11: RCP TEMP[3].x, TEMP[2].wwww
+ 12: MAD TEMP[2].xyz, -TEMP[2].xyzz, TEMP[3].xxxx, IMM[0].xxyy
+ 13: DP3 TEMP[3].x, TEMP[2].xyzz, TEMP[2].xyzz
+ 14: RSQ TEMP[3].x, TEMP[3].xxxx
+ 15: MUL TEMP[2].xyz, TEMP[2].xyzz, TEMP[3].xxxx
+ 16: DP3 TEMP[1].x, TEMP[1].xyzz, TEMP[2].xyzz
+ 17: MAX TEMP[1].x, IMM[0].zzzz, TEMP[1].xxxx
+ 18: MUL TEMP[1].xyz, TEMP[1].xxxx, IN[2].xyzz
+ 19: MOV TEMP[1].w, IMM[0].wwww
+ 20: MOV OUT[1], TEMP[1]
+ 21: END

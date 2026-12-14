@@ -1,0 +1,42 @@
+VERT
+DCL IN[0]
+DCL IN[1]
+DCL SV[0], INSTANCEID
+DCL SV[1], VERTEXID
+DCL OUT[0], POSITION
+DCL OUT[1], GENERIC[0]
+DCL OUT[2], GENERIC[1]
+DCL OUT[3], PSIZE
+DCL OUT[4], COLOR
+DCL OUT[5], BCOLOR
+DCL OUT[6], CLIPDIST
+DCL CONST[0][0..1]
+DCL CONST[1][0..15]
+DCL ADDR[0]
+DCL TEMP[0..2], LOCAL
+IMM[0] UINT32 {2, 31, 4294967295, 16}
+IMM[1] FLT32 {0x3f800000, 0x00000000, 0x7f800000, 0x00000001}
+  0: UMUL TEMP[0].x, SV[0].xxxx, IMM[0].xxxx
+  1: UADD TEMP[0].x, TEMP[0].xxxx, SV[1].xxxx
+  2: AND TEMP[0].y, TEMP[0].xxxx, IMM[0].yyyy
+  3: SHL TEMP[0].z, IN[1].xxxx, IMM[0].xxxx
+  4: ISHR TEMP[0].w, IN[1].yyyy, IMM[0].yyyy
+  5: NOT TEMP[1].x, TEMP[0].xxxx
+  6: INEG TEMP[1].y, TEMP[0].xxxx
+  7: IMAX TEMP[1].z, TEMP[0].yyyy, -TEMP[0].zzzz
+  8: UMIN TEMP[1].w, TEMP[0].wwww, IMM[0].wwww
+  9: U2F TEMP[2], TEMP[1]
+ 10: UARL ADDR[0].x, TEMP[0].yyyy
+ 11: MOV TEMP[2].xy, CONST[1][ADDR[0].x+2].zwww
+ 12: USNE TEMP[1].x, TEMP[0].xxxx, IMM[0].zzzz
+ 13: XOR TEMP[1].y, TEMP[1].xxxx, IMM[0].zzzz
+ 14: UMAD TEMP[1].z, TEMP[1].xxxx, TEMP[1].yyyy, IMM[0].wwww
+ 15: ISSG TEMP[1].w, TEMP[0].zzzz
+ 16: MOV OUT[1], TEMP[1]
+ 17: MOV OUT[2], TEMP[2]
+ 18: MAD OUT[0], IN[0], CONST[0][0], CONST[0][1]
+ 19: MOV OUT[3].x, IMM[1].xxxx
+ 20: MOV OUT[4], IMM[1].xyyx
+ 21: MOV OUT[5], IMM[1].yxyx
+ 22: MOV OUT[6], IMM[1].zwyy
+ 23: END

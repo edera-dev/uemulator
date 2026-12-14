@@ -13,7 +13,8 @@ const CURSOR_USED: u64 = 0x6000;
 const REQUEST: u64 = 0x8000;
 const ENTRIES: u64 = 0x9000;
 const RESPONSE: u64 = 0xa000;
-const RESPONSE_BYTES: u32 = 0x400;
+/// Room for the largest response, `GET_EDID`'s.
+const RESPONSE_BYTES: u32 = 0x800;
 /// Guest pages the resources are backed by: two runs, so a transfer crosses an entry.
 const BACKING_A: u64 = 0x2_0000;
 const BACKING_B: u64 = 0x8_0000;
@@ -122,6 +123,12 @@ impl Rig {
         );
         assert_eq!(id, 0);
         self.ram[RESPONSE as usize..RESPONSE as usize + length as usize].to_vec()
+    }
+
+    /// Lets the device pick up a size the frontend asked for.
+    fn poll_display(&mut self) {
+        let mut mem = test_mem(&mut self.ram);
+        self.gpu.poll(&mut self.queues, &mut mem);
     }
 
     fn command(&mut self, request: &[u8]) -> Vec<u8> {
@@ -295,7 +302,7 @@ fn identity_is_a_gpu_with_a_control_and_a_cursor_queue_and_one_scanout() {
     let rig = Rig::new();
     assert_eq!(rig.gpu.device_type(), 16);
     assert_eq!(rig.gpu.num_queues(), 2);
-    assert_eq!(rig.gpu.features(), 0, "no virgl, no EDID, no blobs");
+    assert_eq!(rig.gpu.features(), FEATURE_EDID, "no virgl, no blobs");
     let config = |offset: usize| -> u32 {
         (0..4).fold(0, |word, byte| {
             word | (rig.gpu.config_read(offset + byte) as u32) << (8 * byte)
@@ -304,6 +311,29 @@ fn identity_is_a_gpu_with_a_control_and_a_cursor_queue_and_one_scanout() {
     assert_eq!(config(CONFIG_NUM_SCANOUTS), 1);
     assert_eq!(config(CONFIG_NUM_CAPSETS), 0);
     assert_eq!(config(CONFIG_EVENTS_READ), 0);
+}
+
+#[test]
+fn the_edid_offers_no_mode_larger_than_the_display_and_follows_a_requested_size() {
+    let mut rig = Rig::new();
+    let mut ask = header(CMD_GET_EDID);
+    ask.extend(words(&[0, 0]));
+    let response = rig.command(&ask);
+    assert_eq!(response_type(&response), RESP_OK_EDID);
+    assert_eq!(response.len(), HEADER_BYTES + 8 + EDID_RESPONSE_BYTES);
+    assert_eq!(u32_at(&response, HEADER_BYTES), 128);
+    let block = &response[HEADER_BYTES + 8..HEADER_BYTES + 8 + 128];
+    assert_eq!(block, edid::edid(WIDTH * 2, HEIGHT * 2));
+    rig.display.request_size(1024, 768);
+    rig.poll_display();
+    let response = rig.command(&ask);
+    assert_eq!(
+        &response[HEADER_BYTES + 8..HEADER_BYTES + 8 + 128],
+        edid::edid(1024, 768)
+    );
+    let mut wrong = header(CMD_GET_EDID);
+    wrong.extend(words(&[1, 0]));
+    assert_eq!(rig.status(&wrong), RESP_ERR_INVALID_SCANOUT_ID);
 }
 
 #[test]

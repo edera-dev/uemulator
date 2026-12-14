@@ -193,6 +193,13 @@ pub struct HardwareArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub input: Option<bool>,
+    /// Give the screen's virtio-gpu 3D (virgl): the guest's Mesa draws through OpenGL on the
+    /// host's GPU, and its frames are read back into the screen. Needs --display framebuffer or
+    /// both, and a host OpenGL (macOS, EGL on Linux, WGL on Windows); without one the screen
+    /// stays 2D. Not with --suspend-to, --resume-from or checkpoints. `--gpu=false` takes it out
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
+        value_name = "BOOL")]
+    pub gpu: Option<bool>,
     /// Run the interpreter only; `--disable-jit=false` turns it back on
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
@@ -630,6 +637,7 @@ pub struct Settings {
     pub iommu: bool,
     pub tpm: bool,
     pub secure_boot: bool,
+    pub gpu: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display: Option<DisplayArg>,
     /// `None` follows the display, so a machine saved before input could be chosen keeps its
@@ -753,6 +761,9 @@ impl Settings {
         }
         if let Some(secure_boot) = hardware.secure_boot {
             self.secure_boot = secure_boot;
+        }
+        if let Some(gpu) = hardware.gpu {
+            self.gpu = gpu;
         }
         if hardware.display.is_some() {
             self.display = hardware.display;
@@ -1071,6 +1082,7 @@ mod tests {
             iommu: true,
             tpm: true,
             secure_boot: true,
+            gpu: true,
             display: Some(DisplayArg::Both),
             input: Some(false),
             jit_cache_file: None,
