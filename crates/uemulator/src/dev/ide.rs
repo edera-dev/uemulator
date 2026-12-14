@@ -1343,6 +1343,7 @@ impl Ide {
     }
 
     /// The `index`-th disk or CD-ROM in the order they were given to `new`.
+    #[cfg(not(freestanding))]
     pub fn backend(
         &mut self,
         cdrom: bool,

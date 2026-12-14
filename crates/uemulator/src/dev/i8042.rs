@@ -676,6 +676,11 @@ impl I8042 {
 
     /// A key pressed or released on the host, by Linux key code. Dropped while the keyboard is
     /// not scanning, or when the guest has stopped reading and the queue is full.
+    /// Keyboard bytes waiting behind the output buffer.
+    pub fn keyboard_backlog(&self) -> usize {
+        self.keyboard_queue.len()
+    }
+
     pub fn key(&mut self, code: u16, pressed: bool) {
         if !self.keyboard_scanning {
             return;

@@ -171,6 +171,55 @@ impl KeyDecoder {
     }
 }
 
+/// US layout: each row of keys with its unshifted and shifted characters, from the set 1 scan
+/// code (also the Linux key code) of its first key.
+const LAYOUT_ROWS: [(u16, &[u8], &[u8]); 4] = [
+    (0x02, b"1234567890-=", b"!@#$%^&*()_+"),
+    (0x10, b"qwertyuiop[]", b"QWERTYUIOP{}"),
+    (0x1e, b"asdfghjkl;'`", b"ASDFGHJKL:\"~"),
+    (0x2b, b"\\zxcvbnm,./", b"|ZXCVBNM<>?"),
+];
+const SCAN_SPACE: u16 = 0x39;
+
+/// The key (set 1 scan code) that types `character` on a US keyboard, and whether Shift is down
+/// for it.
+pub(crate) fn key_for_character(character: u8) -> Option<(u16, bool)> {
+    if character == b' ' {
+        return Some((SCAN_SPACE, false));
+    }
+    LAYOUT_ROWS.iter().find_map(|(first, plain, shifted)| {
+        let find = |row: &[u8]| row.iter().position(|c| *c == character);
+        find(plain)
+            .map(|at| (first + at as u16, false))
+            .or_else(|| find(shifted).map(|at| (first + at as u16, true)))
+    })
+}
+
+/// What a US keyboard types for the key with set 1 scan code `scan`: the character, or 0 for a
+/// key without one (function and cursor keys). Ctrl makes letters the control characters 1-26.
+#[cfg(not(freestanding))]
+pub(crate) fn character_for_key(scan: u16, shift: bool, ctrl: bool) -> u8 {
+    match scan {
+        SCAN_ESCAPE => return ESCAPE,
+        SCAN_BACKSPACE => return BACKSPACE,
+        SCAN_TAB => return TAB,
+        SCAN_ENTER => return CARRIAGE_RETURN,
+        SCAN_SPACE => return b' ',
+        _ => {}
+    }
+    let Some(character) = LAYOUT_ROWS.iter().find_map(|(first, plain, shifted)| {
+        let at = scan.checked_sub(*first)? as usize;
+        let row = if shift { shifted } else { plain };
+        row.get(at).copied()
+    }) else {
+        return 0;
+    };
+    if ctrl && character.is_ascii_alphabetic() {
+        return character.to_ascii_lowercase() - b'a' + 1;
+    }
+    character
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

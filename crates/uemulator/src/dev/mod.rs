@@ -20,9 +20,11 @@ pub(crate) mod pci_topology;
 mod pic;
 mod pit;
 mod serial;
+mod terminal_keyboard;
 pub(crate) mod tpm;
 mod vblk;
 mod vcons;
+pub(crate) mod vga;
 mod vgpu;
 mod vinput;
 mod virtio;
@@ -275,6 +277,8 @@ pub(crate) struct DevConfig {
     /// Adds the i8042 keyboard controller with a PS/2 keyboard and mouse (ports 60h and 64h, IRQ
     /// 1 and 12). `input`, when given, then feeds them and no virtio-input functions are added.
     pub i8042: bool,
+    /// Adds a VGA (`vga.rs`): its registers, and text mode shown on the UART's console.
+    pub vga: bool,
     /// The ACPI tables are in RAM (`acpi::REGION_BASE`). No device reads it: the BIOS shim
     /// (`cpu::bios`) does, to mark them in its E820 map, and it is here only because this is
     /// what reaches `Cpu::new`.
@@ -310,9 +314,16 @@ pub(crate) struct Devices {
     pci: PciHost,
     /// `DevConfig::i8042`.
     ps2: Option<i8042::Ps2>,
+    /// `DevConfig::vga`.
+    vga: Option<vga::Vga>,
+    /// With both a VGA and an i8042 the terminal is the machine's screen and keyboard: what is
+    /// typed there goes to the PS/2 keyboard, and the UART takes no host input.
+    #[snapshot(skip)]
+    terminal_keyboard: Option<terminal_keyboard::TerminalKeyboard>,
     /// `DevConfig::cdroms` without `DevConfig::ide`. Host handles: a snapshot cannot carry them
     /// (BIOS boots, the only reader, refuse snapshots anyway).
     #[snapshot(skip)]
+    #[cfg_attr(freestanding, allow(dead_code))]
     cdroms: Vec<Disk>,
     /// `DevConfig::ide`. Not saved: it holds the disks, and `snapshot_blocker` refuses.
     #[snapshot(skip)]
@@ -483,6 +494,9 @@ impl Devices {
             .unwrap_or(0);
         #[cfg(freestanding)]
         let boot_unix = 0;
+        let vga = cfg.vga.then(|| vga::Vga::new(Some(console.clone())));
+        let terminal_keyboard = (cfg.vga && cfg.i8042)
+            .then(|| terminal_keyboard::TerminalKeyboard::new(console.clone()));
         Devices {
             pic: Pics::default(),
             pit: Pit::new(),
@@ -511,6 +525,8 @@ impl Devices {
                 .with_ide(ide.is_some()),
             cdroms,
             ide,
+            vga,
+            terminal_keyboard,
             ps2,
             kv: cfg.key_value_store.map(KvDevice::new),
             tpm: cfg.tpm.map(|config| TpmCrb::new(config, 0)),
@@ -609,6 +625,7 @@ impl Devices {
             // Only machines with one say so, so snapshots taken before it existed still match.
             if self.ps2.is_some() { " i8042" } else { "" },
         ) + if self.ide.is_some() { " ide" } else { "" }
+            + if self.vga.is_some() { " vga" } else { "" }
     }
 
     /// Whether host input is still on its way to the 16550, for the BIOS keyboard.
@@ -635,6 +652,18 @@ impl Devices {
             return ide.backend(false, index);
         }
         self.pci.disk_backend(index)
+    }
+
+    /// Whether there is an i8042, whose keyboard the BIOS then reads.
+    #[cfg(not(freestanding))]
+    pub fn has_i8042(&self) -> bool {
+        self.ps2.is_some()
+    }
+
+    /// Whether there is a VGA, whose text memory the BIOS then writes to.
+    #[cfg(not(freestanding))]
+    pub fn has_vga(&self) -> bool {
+        self.vga.is_some()
     }
 
     /// How many CD-ROMs; the BIOS numbers them from E0h.
@@ -1135,6 +1164,24 @@ impl Devices {
         }
     }
 
+    /// Moves keys typed on the terminal into the PS/2 keyboard, a few at a time so its queue
+    /// never overflows.
+    fn feed_terminal_keys(&mut self, now: u64) {
+        /// Make and break bytes of a handful of keys, modifiers included.
+        const KEYBOARD_BACKLOG_LIMIT: usize = 16;
+        const KEYS_PER_TICK: usize = 2;
+        let (Some(keyboard), Some(ps2)) = (&mut self.terminal_keyboard, &mut self.ps2) else {
+            return;
+        };
+        if ps2.controller.keyboard_backlog() > KEYBOARD_BACKLOG_LIMIT {
+            return;
+        }
+        for (code, pressed) in keyboard.poll(now, KEYS_PER_TICK) {
+            ps2.controller.key(code, pressed);
+        }
+        self.update_ps2_irqs();
+    }
+
     fn update_ide_irqs(&mut self) {
         let Some(ide) = &mut self.ide else {
             return;
@@ -1193,6 +1240,9 @@ impl Devices {
         if let Some(framebuffer) = &mut self.boot_framebuffer {
             framebuffer.tick(now, mem);
         }
+        if let Some(vga) = &mut self.vga {
+            vga.mirror(now, mem);
+        }
         for irq in raise {
             self.pic.raise(irq);
         }
@@ -1204,7 +1254,9 @@ impl Devices {
         let yielded = self
             .uart_peer_console
             .is_some_and(|position| self.pci.console_active(position));
-        self.uart.set_rx_enabled(!yielded);
+        self.uart
+            .set_rx_enabled(!yielded && self.terminal_keyboard.is_none());
+        self.feed_terminal_keys(now);
         self.uart.set_time(now);
         self.uart.poll();
         self.update_uart_irq();
@@ -1533,6 +1585,9 @@ impl Devices {
                 }
                 value
             }
+            port if self.vga.is_some() && vga::Vga::decodes(port) => {
+                self.vga.as_mut().unwrap().read(port, now)
+            }
             i8042::DATA_PORT | i8042::STATUS_COMMAND_PORT if self.ps2.is_some() => {
                 let value = self.ps2.as_mut().unwrap().controller.read(port);
                 self.update_ps2_irqs();
@@ -1579,6 +1634,9 @@ impl Devices {
             }
             CMOS_INDEX_PORT => self.cmos_index = byte,
             CMOS_DATA_PORT => self.cmos_write(byte, now),
+            port if self.vga.is_some() && vga::Vga::decodes(port) => {
+                self.vga.as_mut().unwrap().write(port, byte)
+            }
             i8042::DATA_PORT | i8042::STATUS_COMMAND_PORT if self.ps2.is_some() => {
                 let effects = self.ps2.as_mut().unwrap().controller.write(port, byte);
                 self.reset_requested |= effects.reset;

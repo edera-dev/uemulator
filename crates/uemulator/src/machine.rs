@@ -233,6 +233,7 @@ pub struct MachineConfig {
     cdroms: Vec<Disk>,
     ide: bool,
     i8042: bool,
+    vga: bool,
     net_macs: Vec<[u8; 6]>,
     consoles: Vec<ConsoleKind>,
     display: DisplayMode,
@@ -290,6 +291,7 @@ impl Default for MachineConfig {
             cdroms: Vec::new(),
             ide: false,
             i8042: false,
+            vga: false,
             net_macs: Vec::new(),
             consoles: Vec::new(),
             display: DisplayMode::None,
@@ -441,6 +443,13 @@ impl MachineConfig {
     /// CD-ROM secondary master. At most four devices between them.
     pub fn ide(mut self, on: bool) -> Self {
         self.ide = on;
+        self
+    }
+
+    /// Adds a VGA: its registers, and its text mode (B8000h) repainted on the first console's
+    /// terminal. With it the BIOS's `int 10h` writes into text memory, as a VGA BIOS does.
+    pub fn vga(mut self, on: bool) -> Self {
+        self.vga = on;
         self
     }
 
@@ -1068,6 +1077,7 @@ struct RebootImage {
     input: Option<InputHandle>,
     i8042: bool,
     ide: bool,
+    vga: bool,
     gpu: Option<GpuLink>,
     /// Set when the machine boots UEFI firmware: that image and handoff replace the kernel.
     uefi: Option<(Vec<u8>, boot::FirmwareParams)>,
@@ -1224,6 +1234,7 @@ fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConf
         cdroms: Vec::new(),
         ide: main.ide,
         i8042: main.i8042,
+        vga: main.vga,
         disks: main
             .disks
             .iter_mut()
@@ -1450,6 +1461,7 @@ impl Vcpu {
                 input: image.input.clone(),
                 i8042: image.i8042,
                 ide: image.ide,
+                vga: image.vga,
                 // Only a kernel boot restarts; a BIOS disk boot ends at a reset.
                 acpi_tables: false,
             };
@@ -2224,6 +2236,7 @@ impl EmulatedMachine {
             ),
             input: input.clone(),
             i8042: cfg.i8042,
+            vga: cfg.vga,
             acpi_tables: cfg.boot_disk && acpi.is_some(),
         };
         // A copy, not a clone: a clone of a `GuestRam` shares the memory.
@@ -2258,6 +2271,7 @@ impl EmulatedMachine {
                     input: input.clone(),
                     i8042: cfg.i8042,
                     ide: cfg.ide,
+                    vga: cfg.vga,
                     gpu: cfg.gpu.clone(),
                     uefi,
                 }

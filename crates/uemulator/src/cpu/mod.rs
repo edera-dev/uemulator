@@ -6,8 +6,7 @@ mod avx_special;
 // The BIOS disk boot is for hosted machines only (`docs/plans/17-bios.md`).
 #[cfg(not(freestanding))]
 mod bios;
-#[cfg(not(freestanding))]
-mod bios_keys;
+pub(crate) mod bios_keys;
 mod bmi;
 pub(crate) mod cet;
 #[cfg(test)]

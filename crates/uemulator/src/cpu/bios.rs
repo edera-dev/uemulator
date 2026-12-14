@@ -18,7 +18,8 @@
 //!   18.2 Hz tick that advances the counter in the data area) are set up as POST leaves them.
 //!
 //! Text goes to the 16550 and keys come from it, so the host console is the screen and keyboard.
-//! There is no VGA: a boot loader that writes to B8000 draws into plain RAM.
+//! Without a VGA a boot loader that writes to B8000 draws into plain RAM; with one
+//! (`MachineConfig::vga`) `int 10h` writes there too (`bios_vga.rs`) and the VGA shows it.
 
 use alloc::collections::VecDeque;
 
@@ -63,6 +64,8 @@ const FLOPPY_TABLE: [u8; 11] = [
 const VECTOR_FLOPPY_PARAMETERS: u64 = 0x1e;
 const VECTOR_FIXED_DISK_PARAMETERS: u64 = 0x41;
 const VECTOR_TIMER_IRQ: u64 = 0x08;
+/// IRQ 1, the i8042's keyboard interrupt.
+const VECTOR_KEYBOARD_IRQ: u64 = 0x09;
 /// The timer tick hook: the BIOS's INT 08h ends by calling it on every tick, and boot loaders
 /// (syslinux keeps its clock there) install their own handler.
 const VECTOR_USER_TIMER_TICK: u8 = 0x1c;
@@ -83,6 +86,7 @@ const BDA: u64 = 0x400;
 const BDA_COM1_BASE: u64 = BDA;
 const BDA_EBDA_SEGMENT: u64 = BDA + 0x0e;
 const BDA_EQUIPMENT: u64 = BDA + 0x10;
+const BDA_SHIFT_FLAGS: u64 = BDA + 0x17;
 const BDA_MEMORY_KIB: u64 = BDA + 0x13;
 const BDA_KEY_BUFFER_HEAD: u64 = BDA + 0x1a;
 const BDA_KEY_BUFFER_TAIL: u64 = BDA + 0x1c;
@@ -137,6 +141,21 @@ const PIC_MASTER_ICW3: u32 = 1 << 2;
 const PIC_SLAVE_ICW3: u32 = 2;
 /// Only the timer and the cascade are unmasked: no device here raises the others for a BIOS.
 const PIC_MASTER_MASK: u32 = !((1 << 0) | (1 << 2)) & 0xff;
+/// IRQ 1 as well, when there is an i8042 for `int 09h` to read.
+const PIC_MASTER_KEYBOARD_UNMASK: u32 = 1 << 1;
+const I8042_DATA_PORT: u16 = 0x60;
+/// Set 1: the extended-key prefix, the release bit, and the modifiers `int 09h` tracks.
+const SCAN_EXTENDED_PREFIX: u8 = 0xe0;
+const SCAN_BREAK: u8 = 0x80;
+const SCAN_LEFT_SHIFT: u8 = 0x2a;
+const SCAN_RIGHT_SHIFT: u8 = 0x36;
+const SCAN_CTRL: u8 = 0x1d;
+const SCAN_ALT: u8 = 0x38;
+/// The BDA's shift flags (what `int 16h` AH=02h returns).
+const SHIFT_FLAG_RIGHT_SHIFT: u8 = 0x01;
+const SHIFT_FLAG_LEFT_SHIFT: u8 = 0x02;
+const SHIFT_FLAG_CTRL: u8 = 0x04;
+const SHIFT_FLAG_ALT: u8 = 0x08;
 const PIC_SLAVE_MASK: u32 = 0xff;
 const PIT_COMMAND_PORT: u16 = 0x43;
 const PIT_CHANNEL0_PORT: u16 = 0x40;
@@ -254,6 +273,8 @@ fn pci_config_address(bus_devfn: u16, register: u16) -> u32 {
 
 #[path = "bios_cdrom.rs"]
 mod cdrom;
+#[path = "bios_vga.rs"]
+mod vga;
 
 /// A BIOS drive: a disk (80h and up) or a CD-ROM (`cdrom::FIRST_CDROM_DRIVE` and up), by its
 /// index among its kind.
@@ -292,6 +313,12 @@ pub(crate) struct Bios {
     drives: usize,
     /// CD-ROMs, numbered from `cdrom::FIRST_CDROM_DRIVE`. They are not in the BDA's disk count.
     cdroms: usize,
+    /// `int 10h` writes into the VGA's text memory rather than to the 16550.
+    vga: bool,
+    /// There is an i8042: `int 09h` reads its keys into `keys`.
+    i8042: bool,
+    /// The last keyboard byte was the E0h prefix.
+    extended_scan: bool,
     /// What `bios_boot` started from a CD, for `int 13h` AH=4Bh.
     cdrom_boot: Option<cdrom::BootImage>,
     /// End of the flat RAM buffer, which is past the PCI hole when there is RAM above 4 GiB.
@@ -439,9 +466,14 @@ impl Cpu {
     /// leaves them when it hands over to the boot loader. Needs the devices to exist.
     /// `acpi_tables` says the ACPI tables are already in RAM, for the memory map.
     pub(crate) fn bios_install(&mut self, acpi_tables: bool) {
-        let (drives, cdroms) = {
+        let (drives, cdroms, vga, i8042) = {
             let mut devices = self.dev.lock();
-            (devices.disk_count(), devices.cdrom_count())
+            (
+                devices.disk_count(),
+                devices.cdrom_count(),
+                devices.has_vga(),
+                devices.has_i8042(),
+            )
         };
         let ram_top = self.ram.len() as u64;
         self.bios = Some(Box::new(Bios {
@@ -451,6 +483,9 @@ impl Cpu {
             column: 0,
             drives,
             cdroms,
+            vga,
+            i8042,
+            extended_scan: false,
             cdrom_boot: None,
             ram_top,
             acpi_tables,
@@ -516,6 +551,9 @@ impl Cpu {
         self.store(BDA_DISK_COUNT, &[drives as u8]);
         self.store(BDA_ROWS, &[TEXT_ROWS - 1]);
         self.store(BDA_CHARACTER_HEIGHT, &[CHARACTER_HEIGHT]);
+        if vga {
+            self.bios_vga_install();
+        }
 
         self.port_write(PIC_MASTER_COMMAND, PIC_ICW1_INIT_WITH_ICW4);
         self.port_write(PIC_MASTER_DATA, PIC_MASTER_VECTORS);
@@ -525,7 +563,8 @@ impl Cpu {
         self.port_write(PIC_SLAVE_DATA, PIC_SLAVE_VECTORS);
         self.port_write(PIC_SLAVE_DATA, PIC_SLAVE_ICW3);
         self.port_write(PIC_SLAVE_DATA, PIC_ICW4_8086);
-        self.port_write(PIC_MASTER_DATA, PIC_MASTER_MASK);
+        let keyboard = if i8042 { PIC_MASTER_KEYBOARD_UNMASK } else { 0 };
+        self.port_write(PIC_MASTER_DATA, PIC_MASTER_MASK & !keyboard);
         self.port_write(PIC_SLAVE_DATA, PIC_SLAVE_MASK);
         self.port_write(PIT_COMMAND_PORT, PIT_CHANNEL0_MODE3);
         self.port_write(PIT_CHANNEL0_PORT, 0);
@@ -625,6 +664,9 @@ impl Cpu {
                 return Err(Exception::Exit(ExitReason::TripleFault));
             }
             VECTOR_TIMER_IRQ => self.bios_timer_tick(),
+            VECTOR_KEYBOARD_IRQ if self.bios.as_ref().is_some_and(|bios| bios.i8042) => {
+                self.bios_keyboard_irq()
+            }
             v if VECTOR_MASTER_IRQS.contains(&v) => self.port_write(PIC_MASTER_COMMAND, PIC_EOI),
             v if VECTOR_SLAVE_IRQS.contains(&v) => {
                 self.port_write(PIC_SLAVE_COMMAND, PIC_EOI);
@@ -725,6 +767,9 @@ impl Cpu {
     }
 
     fn bios_video(&mut self) {
+        if self.bios.as_ref().is_some_and(|bios| bios.vga) {
+            return self.bios_vga_video();
+        }
         match self.ah() {
             // Set video mode: the display is a terminal, so there is nothing to switch.
             0x00 => {
@@ -825,6 +870,53 @@ impl Cpu {
         }
     }
 
+    /// `int 09h`: one byte from the i8042. Modifiers update the shift flags, other presses
+    /// become key words in the queue `int 16h` serves (released keys and the E0h prefix only
+    /// change state), then the PIC gets its EOI.
+    fn bios_keyboard_irq(&mut self) {
+        let byte = self.port_read(I8042_DATA_PORT) as u8;
+        self.port_write(PIC_MASTER_COMMAND, PIC_EOI);
+        let flags = self.peek(BDA_SHIFT_FLAGS, 1).map_or(0, |b| b[0]);
+        let Some(bios) = self.bios.as_mut() else {
+            return;
+        };
+        if byte == SCAN_EXTENDED_PREFIX {
+            bios.extended_scan = true;
+            return;
+        }
+        let extended = core::mem::take(&mut bios.extended_scan);
+        let (scan, released) = (byte & !SCAN_BREAK, byte & SCAN_BREAK != 0);
+        let modifier = match scan {
+            SCAN_LEFT_SHIFT if !extended => SHIFT_FLAG_LEFT_SHIFT,
+            SCAN_RIGHT_SHIFT if !extended => SHIFT_FLAG_RIGHT_SHIFT,
+            SCAN_CTRL => SHIFT_FLAG_CTRL,
+            SCAN_ALT => SHIFT_FLAG_ALT,
+            _ => 0,
+        };
+        if modifier != 0 {
+            let flags = if released {
+                flags & !modifier
+            } else {
+                flags | modifier
+            };
+            self.store(BDA_SHIFT_FLAGS, &[flags]);
+            return;
+        }
+        if released {
+            return;
+        }
+        let shift = flags & (SHIFT_FLAG_LEFT_SHIFT | SHIFT_FLAG_RIGHT_SHIFT) != 0;
+        // The cursor block's keys behind E0h type nothing, like the keypad's with Num Lock off.
+        let character = if extended {
+            0
+        } else {
+            super::bios_keys::character_for_key(scan as u16, shift, flags & SHIFT_FLAG_CTRL != 0)
+        };
+        if bios.keys.len() < KEY_QUEUE_LIMIT {
+            bios.keys.push_back((scan as u16) << 8 | character as u16);
+        }
+    }
+
     fn bios_keyboard(&mut self) {
         self.bios_collect_keys();
         let pending = self.bios.as_ref().and_then(|b| b.keys.front().copied());
@@ -855,7 +947,10 @@ impl Cpu {
                 None => self.set_returned_flag(ZF, true),
             },
             // Shift state.
-            0x02 | 0x12 => self.set_reg16(RAX, 0),
+            0x02 | 0x12 => {
+                let flags = self.peek(BDA_SHIFT_FLAGS, 1).map_or(0, |b| b[0]);
+                self.set_reg16(RAX, flags as u16);
+            }
             _ => {}
         }
     }
@@ -1503,6 +1598,56 @@ mod tests {
             }
         }
         Stop::Limit
+    }
+
+    #[test]
+    fn with_an_i8042_and_a_vga_keys_typed_on_the_terminal_come_through_int_09h() {
+        let mut code = POLL_TWO_KEYS.to_vec();
+        code.push(0xf4);
+        let mut harness = Harness::real_with_devices(
+            &code,
+            DevConfig {
+                i8042: true,
+                vga: true,
+                ..Default::default()
+            },
+        );
+        harness.cpu.bios_install(false);
+        harness.console.write(b"A\r");
+        // The keys come by IRQ 1, which `run_polling` does not deliver: take it at every
+        // instruction boundary, as `Cpu::run` does, or it only ever looks right after an `int`,
+        // where IF is clear.
+        let mut stop = Stop::Limit;
+        for step in 0..1_000_000 {
+            if step % 100 == 0 {
+                let now = harness.cpu.now_ns();
+                harness.cpu.tick_devices(now);
+            }
+            if let Some(vector) = harness.cpu.pending_interrupt() {
+                harness.cpu.deliver_hardware_interrupt(vector);
+            }
+            stop = harness.run(1);
+            if let Stop::Fault {
+                vector,
+                error_code,
+                software,
+            } = stop
+            {
+                harness.cpu.deliver_event(vector, error_code, software);
+                stop = Stop::Limit;
+            }
+            if stop != Stop::Limit {
+                break;
+            }
+        }
+        assert_eq!(stop, Stop::Halted);
+        assert_eq!(harness.cpu.gpr[RBX] as u16, 0x1e41, "Shift+A");
+        assert_eq!(harness.cpu.gpr[RAX] as u16, 0x1c0d, "Enter");
+        assert_eq!(
+            harness.cpu.peek(BDA_SHIFT_FLAGS, 1),
+            Some(&[0][..]),
+            "Shift was released"
+        );
     }
 
     fn carry(harness: &Harness) -> bool {

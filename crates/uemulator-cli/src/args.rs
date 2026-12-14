@@ -251,6 +251,11 @@ pub struct HardwareArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub i8042: Option<bool>,
+    /// Add a VGA, as a legacy PC has: its text mode (what NTLDR, Windows setup and DOS draw) is
+    /// repainted on the terminal, and the BIOS writes its text there [default: false]
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
+        value_name = "BOOL")]
+    pub vga: Option<bool>,
     /// What the disks and CD-ROMs are attached to: virtio or ide [default: virtio]
     #[arg(long, value_enum, value_name = "BUS")]
     pub disk_bus: Option<DiskBus>,
@@ -672,6 +677,8 @@ pub struct Settings {
     pub i8042: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_bus: Option<DiskBus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vga: Option<bool>,
     pub tpm: bool,
     pub secure_boot: bool,
     pub gpu: bool,
@@ -804,6 +811,9 @@ impl Settings {
         }
         if hardware.disk_bus.is_some() {
             self.disk_bus = hardware.disk_bus;
+        }
+        if hardware.vga.is_some() {
+            self.vga = hardware.vga;
         }
         if let Some(tpm) = hardware.tpm {
             self.tpm = tpm;
@@ -1138,6 +1148,7 @@ mod tests {
             acpi: Some(false),
             i8042: Some(true),
             disk_bus: Some(DiskBus::Ide),
+            vga: Some(true),
             tpm: true,
             secure_boot: true,
             gpu: true,

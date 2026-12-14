@@ -325,6 +325,7 @@ fn build_config(
         .acpi(settings.acpi.unwrap_or(true))
         .i8042(settings.i8042.unwrap_or(false))
         .ide(settings.disk_bus == Some(crate::args::DiskBus::Ide))
+        .vga(settings.vga.unwrap_or(false))
         .tpm(settings.tpm)
         .secure_boot(settings.secure_boot);
     if let Some(cpus) = settings.cpus {
