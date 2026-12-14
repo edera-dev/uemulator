@@ -28,6 +28,15 @@ pub(crate) const DATA_PORT: u16 = 0x60;
 pub(crate) const STATUS_COMMAND_PORT: u16 = 0x64;
 pub(crate) const IRQ_KEYBOARD: u8 = 1;
 pub(crate) const IRQ_MOUSE: u8 = 12;
+/// How long a byte from the keyboard or mouse takes to reach the output buffer, after the
+/// command that asked for it or after the guest read the byte before it. A real device clocks
+/// 11 bits at 10-17 kHz, about a millisecond. Software depends on there being some delay:
+/// NTDETECT sends Identify (F2h), turns interrupts back on, and then polls for each reply byte
+/// with them off; an instant reply raises IRQ 1 in that gap, the BIOS's `int 09h` eats the
+/// bytes, NTDETECT reports UNKNOWN_KEYBOARD and Windows never creates a keyboard device. It
+/// must stay well under NTDETECT's poll budget (2 x 65536 reads of port 64h, about 0.5 ms of
+/// virtual time at one instruction per nanosecond), so it is shorter than a real device's.
+const DEVICE_BYTE_NS: u64 = 100_000;
 
 /// Status register (port 64h reads).
 const STATUS_OUTPUT_FULL: u8 = 1 << 0;
@@ -335,6 +344,10 @@ pub(crate) struct I8042 {
     raised: Vec<u8>,
     keyboard_line: bool,
     mouse_line: bool,
+    /// The machine's time as of the last access or `set_time`, in nanoseconds.
+    now: u64,
+    /// No keyboard or mouse byte enters the output buffer before this time (`DEVICE_BYTE_NS`).
+    device_byte_at: u64,
 }
 
 #[derive(Snapshot)]
@@ -436,7 +449,28 @@ impl I8042 {
             raised: Vec::new(),
             keyboard_line: false,
             mouse_line: false,
+            now: 0,
+            device_byte_at: 0,
         }
+    }
+
+    /// Advances the controller's clock and moves a keyboard or mouse byte whose transfer time
+    /// has passed into the output buffer. The caller passes the IRQ it may raise on.
+    pub fn set_time(&mut self, now: u64) {
+        self.now = self.now.max(now);
+        self.refill();
+    }
+
+    /// When a waiting keyboard or mouse byte can enter the empty output buffer.
+    pub fn next_deadline(&self) -> Option<u64> {
+        let waiting = !self.keyboard_queue.is_empty() || !self.mouse_queue.is_empty();
+        (self.output.is_none() && waiting && self.device_byte_at > self.now)
+            .then_some(self.device_byte_at)
+    }
+
+    /// The device is now busy sending: its next byte arrives `DEVICE_BYTE_NS` from now.
+    fn device_busy(&mut self) {
+        self.device_byte_at = self.now + DEVICE_BYTE_NS;
     }
 
     fn command_byte(&self) -> u8 {
@@ -450,8 +484,11 @@ impl I8042 {
     pub fn read(&mut self, port: u16) -> u8 {
         match port {
             DATA_PORT => {
-                if let Some((byte, _)) = self.output.take() {
+                if let Some((byte, source)) = self.output.take() {
                     self.last_read = byte;
+                    if source != Source::Controller {
+                        self.device_busy();
+                    }
                 }
                 self.update_lines();
                 self.refill();
@@ -493,12 +530,21 @@ impl I8042 {
                 Pending::WriteOutputPort => effects.reset = byte & OUTPUT_PORT_RESET_HIGH == 0,
                 Pending::WriteKeyboardOutput => self.push(Source::Keyboard, &[byte]),
                 Pending::WriteAuxOutput => self.push(Source::Mouse, &[byte]),
-                Pending::WriteToAux => match self.mouse_pending.take() {
-                    Some(command) => self.mouse_argument(command, byte),
-                    None => self.mouse_command(byte),
-                },
-                Pending::KeyboardArgument(command) => self.keyboard_argument(command, byte),
-                Pending::None => self.keyboard_command(byte),
+                Pending::WriteToAux => {
+                    self.device_busy();
+                    match self.mouse_pending.take() {
+                        Some(command) => self.mouse_argument(command, byte),
+                        None => self.mouse_command(byte),
+                    }
+                }
+                Pending::KeyboardArgument(command) => {
+                    self.device_busy();
+                    self.keyboard_argument(command, byte)
+                }
+                Pending::None => {
+                    self.device_busy();
+                    self.keyboard_command(byte)
+                }
             }
         }
         self.refill();
@@ -741,6 +787,8 @@ impl I8042 {
             let command = self.command_byte();
             self.output = if let Some(byte) = self.controller_queue.pop_front() {
                 Some((byte, Source::Controller))
+            } else if self.now < self.device_byte_at {
+                None
             } else if command & COMMAND_KEYBOARD_DISABLED == 0
                 && let Some(byte) = self.keyboard_queue.pop_front()
             {
@@ -792,10 +840,17 @@ impl I8042 {
 mod tests {
     use super::*;
 
+    /// Lets one device byte's transfer time pass.
+    fn wait_a_byte(controller: &mut I8042) {
+        controller.set_time(controller.now + DEVICE_BYTE_NS);
+    }
+
     fn read_all(controller: &mut I8042) -> Vec<u8> {
         let mut bytes = Vec::new();
+        wait_a_byte(controller);
         while controller.read(STATUS_COMMAND_PORT) & STATUS_OUTPUT_FULL != 0 {
             bytes.push(controller.read(DATA_PORT));
+            wait_a_byte(controller);
         }
         bytes
     }
@@ -918,11 +973,11 @@ mod tests {
         assert_eq!(lines[0], (IRQ_KEYBOARD, true));
         assert_eq!(controller.read(DATA_PORT), 0x1e);
         let (raised, lines) = controller.take_irqs();
-        assert_eq!(
-            raised,
-            [IRQ_KEYBOARD],
-            "the read lowered it and the next byte raised it"
-        );
+        assert!(raised.is_empty());
+        assert_eq!(lines[0], (IRQ_KEYBOARD, false), "the read lowered it");
+        wait_a_byte(&mut controller);
+        let (raised, lines) = controller.take_irqs();
+        assert_eq!(raised, [IRQ_KEYBOARD], "the next byte raised it");
         assert_eq!(lines[0], (IRQ_KEYBOARD, true));
         assert_eq!(controller.read(DATA_PORT), 0x9e);
         let (raised, lines) = controller.take_irqs();
@@ -933,6 +988,39 @@ mod tests {
             0x9e,
             "an empty buffer reads the last byte"
         );
+    }
+
+    /// What NTDETECT relies on: after a command the reply is not there at once, so it is
+    /// still in the buffer when the guest polls for it with interrupts off.
+    #[test]
+    fn a_keyboard_reply_arrives_a_byte_time_after_the_command_and_each_read() {
+        let mut controller = I8042::new();
+        controller.set_time(1_000);
+        controller.write(DATA_PORT, KEYBOARD_IDENTIFY);
+        assert_eq!(controller.read(STATUS_COMMAND_PORT) & STATUS_OUTPUT_FULL, 0);
+        assert_eq!(controller.next_deadline(), Some(1_000 + DEVICE_BYTE_NS));
+        controller.set_time(1_000 + DEVICE_BYTE_NS - 1);
+        assert_eq!(controller.read(STATUS_COMMAND_PORT) & STATUS_OUTPUT_FULL, 0);
+        controller.set_time(1_000 + DEVICE_BYTE_NS);
+        assert_eq!(controller.take_irqs().0, [IRQ_KEYBOARD]);
+        assert_eq!(controller.read(DATA_PORT), ACK);
+        assert_eq!(
+            controller.read(STATUS_COMMAND_PORT) & STATUS_OUTPUT_FULL,
+            0,
+            "the second byte is still on its way"
+        );
+        wait_a_byte(&mut controller);
+        assert_eq!(controller.read(DATA_PORT), KEYBOARD_ID_FIRST);
+        wait_a_byte(&mut controller);
+        assert_eq!(controller.read(DATA_PORT), KEYBOARD_ID_SECOND_TRANSLATED);
+        assert_eq!(controller.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_controller_reply_is_there_at_once() {
+        let mut controller = I8042::new();
+        controller.write(STATUS_COMMAND_PORT, CMD_SELF_TEST);
+        assert_eq!(controller.read(DATA_PORT), SELF_TEST_PASSED);
     }
 
     #[test]

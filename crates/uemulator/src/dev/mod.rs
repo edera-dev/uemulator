@@ -711,6 +711,9 @@ impl Devices {
             self.hpet.next_deadline(),
             self.pm.next_deadline(now),
             self.fch.next_deadline(),
+            self.ps2
+                .as_ref()
+                .and_then(|ps2| ps2.controller.next_deadline()),
         ]
         .into_iter()
         .flatten()
@@ -723,7 +726,8 @@ impl Devices {
         self.lapics[cpu].tick(now);
     }
 
-    /// Only the PIT schedules deadlines. The UART and virtio devices are polled from `tick`
+    /// The timers and the i8042's keyboard and mouse bytes schedule deadlines. The UART and
+    /// virtio devices are polled from `tick`
     /// instead, which the CPU calls every `EVENT_INTERVAL` instructions and while idle, so
     /// host input and received frames wait at most one such interval.
     pub fn next_deadline(&self, now: u64) -> Option<u64> {
@@ -1233,6 +1237,7 @@ impl Devices {
         self.tick_rtc(now);
         if let Some(ps2) = &mut self.ps2 {
             ps2.poll_input();
+            ps2.controller.set_time(now);
             self.update_ps2_irqs();
         }
         match self.fch.tick(now) {
@@ -1611,7 +1616,9 @@ impl Devices {
                 self.vga.as_mut().unwrap().read(port, now)
             }
             i8042::DATA_PORT | i8042::STATUS_COMMAND_PORT if self.ps2.is_some() => {
-                let value = self.ps2.as_mut().unwrap().controller.read(port);
+                let controller = &mut self.ps2.as_mut().unwrap().controller;
+                controller.set_time(now);
+                let value = controller.read(port);
                 self.update_ps2_irqs();
                 value
             }
@@ -1660,7 +1667,9 @@ impl Devices {
                 self.vga.as_mut().unwrap().write(port, byte)
             }
             i8042::DATA_PORT | i8042::STATUS_COMMAND_PORT if self.ps2.is_some() => {
-                let effects = self.ps2.as_mut().unwrap().controller.write(port, byte);
+                let controller = &mut self.ps2.as_mut().unwrap().controller;
+                controller.set_time(now);
+                let effects = controller.write(port, byte);
                 self.reset_requested |= effects.reset;
                 self.update_ps2_irqs();
             }
