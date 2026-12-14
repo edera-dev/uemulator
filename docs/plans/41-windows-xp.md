@@ -1,6 +1,6 @@
 # Machine bases: legacy, modern, virtio (Windows XP and Windows 11)
 
-**Status:** in progress (M1 done: CD-ROM and El Torito boot; M2 under way).
+**Status:** in progress (M1 done: CD-ROM and El Torito boot; the i8042 and the RTC's interrupts of M2 done; M3 next).
 
 Goal: a machine can be built as one of three bases, each a coherent PC, with the disk, network, console and display backends also chosen one by one:
 
@@ -29,6 +29,7 @@ Windows XP Professional SP3 (x86, the install ISO) is the target for `legacy`, a
 
 ## Findings
 
+- The i8042 (`dev/i8042.rs`, `MachineConfig::i8042`, `--i8042`) is in: with it and `--acpi=false`, NTDETECT finishes, the Standard PC HAL starts, and its stall calibration waits for the RTC's periodic interrupt (status A rate, status B PIE, IRQ 8, status C read to acknowledge), which the CMOS now raises along with the update-ended one. The kernel then stops with bugcheck 7Bh (INACCESSIBLE_BOOT_DEVICE, `c0000034` beside it): it cannot reach its boot device, the CD, without an IDE controller, which is M3. `--debug` now ends its dump with the top of the guest stack, which is where the bugcheck code showed up.
 - With ACPI on, XP's setup picks an ACPI HAL and its kernel runs into `KiIdleLoop` with the PIC fully masked and nothing waking it (seen at 60 s, `rip` in the idle loop, IF toggling). With `--acpi=false` NTDETECT spins in real mode with IF clear before the kernel, most likely polling the i8042 (port 64h reads all ones). The legacy base turns ACPI off until its tables are checked against XP.
 - `int 15h` C0h (system configuration), C1h (EBDA segment), 53h (APM) and E9h, and `int 1Ah` B10Eh (PCI IRQ routing) are asked for and answered "unsupported"; setup goes on.
 

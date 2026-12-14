@@ -9,6 +9,7 @@ pub(crate) mod fch;
 pub(crate) mod guestmem;
 pub(crate) mod handle;
 pub(crate) mod hpet;
+pub(crate) mod i8042;
 pub(crate) mod ioapic;
 pub(crate) mod iommu;
 pub(crate) mod kv;
@@ -58,6 +59,7 @@ pub(crate) use vrng::{EntropyFn, RngSource, host_entropy};
 /// PIC wiring: IRQ lines used by the legacy devices we model.
 const IRQ_PIT: u8 = 0;
 const IRQ_UART: u8 = 4;
+const IRQ_RTC: u8 = 8;
 /// One 8N1 character (start, eight data, stop) at 115200 baud, in nanoseconds: how fast host
 /// input reaches the UART.
 const UART_BYTE_INTERVAL_NS: u64 = 10 * 1_000_000_000 / 115_200;
@@ -145,8 +147,34 @@ const CMOS_STATUS_A_UPDATE_IN_PROGRESS: u8 = 0x80;
 /// rise and then fall, for up to a second each way, and an RTC that never raised it cost every
 /// Xen boot that second. It must also fall again quickly (Xen gives up after 3 ms).
 const CMOS_UPDATE_IN_PROGRESS_NS: u64 = 8 * NS_PER_SECOND / 32_768;
-/// Status B: 24-hour mode, BCD, no interrupts enabled.
+/// Status A bits 3:0 select the periodic interrupt rate; 0 is off.
+const CMOS_STATUS_A_RATE_MASK: u8 = 0x0f;
+/// Status A bits 6:4 (divider) and 3:0 (rate) are writable; bit 7 is UIP.
+const CMOS_STATUS_A_WRITABLE: u8 = 0x7f;
+/// The time base the rate divides: period = 2^(rate - 1) / 32768 s. Rates 1 and 2 are not 16
+/// and 8 kHz on the MC146818 but repeat rates 8 and 9 (256 and 128 Hz).
+const RTC_TIME_BASE_HZ: u64 = 32_768;
+const RTC_FASTEST_REAL_RATE: u8 = 3;
+const RTC_RATE_ALIAS_OFFSET: u8 = 7;
+/// Status B: 24-hour mode, BCD. Only the interrupt enables and SET are kept from writes: the
+/// clock registers are always BCD and 24-hour here.
 const CMOS_STATUS_B_VALUE: u8 = 0x02;
+const CMOS_STATUS_B_PERIODIC_INTERRUPT: u8 = 0x40;
+const CMOS_STATUS_B_ALARM_INTERRUPT: u8 = 0x20;
+const CMOS_STATUS_B_UPDATE_INTERRUPT: u8 = 0x10;
+const CMOS_STATUS_B_SQUARE_WAVE: u8 = 0x08;
+const CMOS_STATUS_B_WRITABLE: u8 = CMOS_STATUS_B_SET
+    | CMOS_STATUS_B_PERIODIC_INTERRUPT
+    | CMOS_STATUS_B_ALARM_INTERRUPT
+    | CMOS_STATUS_B_UPDATE_INTERRUPT
+    | CMOS_STATUS_B_SQUARE_WAVE;
+/// Status C: which events happened since it was last read (the read clears them and IRQ 8).
+const CMOS_STATUS_C_INTERRUPT: u8 = 0x80;
+const CMOS_STATUS_C_PERIODIC: u8 = 0x40;
+const CMOS_STATUS_C_UPDATE: u8 = 0x10;
+/// Periodic interrupts more than this far behind are dropped rather than replayed, so a guest
+/// that was not running for a while does not get a storm of them.
+const RTC_MAX_CATCH_UP_PERIODS: u64 = 8;
 /// Status B bit 7 (SET): the guest is setting the clock. While it is held the time registers
 /// stop and read back what was written; clearing it starts the clock from them (MC146818). It is
 /// the only writable bit of status B, kept in `cmos[CMOS_STATUS_B]`.
@@ -237,8 +265,12 @@ pub(crate) struct DevConfig {
     pub display: Option<DisplayDevices>,
     /// Adds the TPM (not a PCI function: CRB MMIO at `tpm::TPM_CRB_BASE`).
     pub tpm: Option<tpm::TpmConfig>,
-    /// Adds the keyboard and tablet (`INPUT_FUNCTIONS` functions) after the GPU.
+    /// Adds the keyboard and tablet (`INPUT_FUNCTIONS` functions) after the GPU, unless `i8042`
+    /// takes the input instead.
     pub input: Option<InputHandle>,
+    /// Adds the i8042 keyboard controller with a PS/2 keyboard and mouse (ports 60h and 64h, IRQ
+    /// 1 and 12). `input`, when given, then feeds them and no virtio-input functions are added.
+    pub i8042: bool,
     /// The ACPI tables are in RAM (`acpi::REGION_BASE`). No device reads it: the BIOS shim
     /// (`cpu::bios`) does, to mark them in its E820 map, and it is here only because this is
     /// what reaches `Cpu::new`.
@@ -261,11 +293,19 @@ pub(crate) struct Devices {
     uart: Uart,
     cmos_index: u8,
     cmos: [u8; CMOS_SIZE],
+    /// Status C's event flags.
+    rtc_flags: u8,
+    /// When the next periodic interrupt (status A's rate) is due, while one is selected.
+    rtc_next_periodic: Option<u64>,
+    /// The whole second of virtual time the update-ended flag was last raised for.
+    rtc_updated_second: u64,
     boot_unix: u64,
     system_control_port_b: u8,
     system_control_port_a: u8,
     reset_control: u8,
     pci: PciHost,
+    /// `DevConfig::i8042`.
+    ps2: Option<i8042::Ps2>,
     /// `DevConfig::cdroms`. Host handles: a snapshot cannot carry them (BIOS boots, the only
     /// reader, refuse snapshots anyway).
     #[snapshot(skip)]
@@ -409,7 +449,8 @@ impl Devices {
                 .boot_framebuffer
                 .map(|region| BootFramebuffer::new(region, display.display));
         }
-        if let Some(input) = cfg.input {
+        let ps2 = cfg.i8042.then(|| i8042::Ps2::new(cfg.input.clone()));
+        if let Some(input) = cfg.input.filter(|_| !cfg.i8042) {
             for kind in [InputDevice::Keyboard, InputDevice::Tablet] {
                 virtio_devices.push(Transport::new(Box::new(VirtioInput::new(
                     kind,
@@ -439,7 +480,15 @@ impl Devices {
                 uart
             },
             cmos_index: 0,
-            cmos: [0; CMOS_SIZE],
+            rtc_flags: 0,
+            // Status A's power-on rate (1024 Hz) runs from the start, interrupt off.
+            rtc_next_periodic: Some(NS_PER_SECOND / 1024),
+            rtc_updated_second: 0,
+            cmos: {
+                let mut cmos = [0; CMOS_SIZE];
+                cmos[CMOS_STATUS_A] = CMOS_STATUS_A_VALUE;
+                cmos
+            },
             boot_unix,
             system_control_port_b: 0,
             system_control_port_a: 0,
@@ -448,6 +497,7 @@ impl Devices {
                 .with_iommu(cfg.iommu)
                 .with_passthrough(cfg.passthrough),
             cdroms: cfg.cdroms,
+            ps2,
             kv: cfg.key_value_store.map(KvDevice::new),
             tpm: cfg.tpm.map(|config| TpmCrb::new(config, 0)),
             lapics: (0..cfg.cpus.max(1) as u32).map(Lapic::new).collect(),
@@ -523,12 +573,14 @@ impl Devices {
     /// misread everything.
     pub fn snapshot_shape(&self) -> String {
         format!(
-            "lapics={} {} kv={} tpm={} display={}",
+            "lapics={} {} kv={} tpm={} display={}{}",
             self.lapics.len(),
             self.pci.snapshot_shape(),
             self.kv.is_some(),
             self.tpm.is_some(),
             self.boot_framebuffer.is_some(),
+            // Only machines with one say so, so snapshots taken before it existed still match.
+            if self.ps2.is_some() { " i8042" } else { "" },
         )
     }
 
@@ -578,6 +630,8 @@ impl Devices {
     pub fn next_device_deadline(&self, now: u64) -> Option<u64> {
         [
             self.pit.next_deadline(),
+            self.rtc_next_periodic
+                .filter(|_| self.cmos[CMOS_STATUS_B] & CMOS_STATUS_B_PERIODIC_INTERRUPT != 0),
             self.uart.next_deadline(),
             self.hpet.next_deadline(),
             self.pm.next_deadline(now),
@@ -1026,6 +1080,22 @@ impl Devices {
     /// The devices pulse `Pics::raise` on an interrupt event; a line the guest configured as
     /// level triggered (ELCR) also has to be released when the device stops asserting it, or it
     /// would re-request forever. Edge-triggered lines ignore `lower`.
+    /// Passes the i8042's IRQ edges to the PIC and drops the lines it has let go of.
+    fn update_ps2_irqs(&mut self) {
+        let Some(ps2) = &mut self.ps2 else {
+            return;
+        };
+        let (raised, lines) = ps2.controller.take_irqs();
+        for irq in raised {
+            self.pic.raise(irq);
+        }
+        for (irq, high) in lines {
+            if !high {
+                self.pic.lower(irq);
+            }
+        }
+    }
+
     fn update_uart_irq(&mut self) {
         if self.uart.irq_edge() {
             self.pic.raise(IRQ_UART);
@@ -1053,6 +1123,11 @@ impl Devices {
         }
         if self.pit.tick(now) {
             self.pic.raise(IRQ_PIT);
+        }
+        self.tick_rtc(now);
+        if let Some(ps2) = &mut self.ps2 {
+            ps2.poll_input();
+            self.update_ps2_irqs();
         }
         match self.fch.tick(now) {
             Some(fch::WatchdogAction::Reset) => self.reset_requested = true,
@@ -1240,11 +1315,11 @@ impl Devices {
             _ if CMOS_CLOCK_REGISTERS.contains(&index) => self.clock_register(index, now),
             // The time registers change at whole seconds of `now`, so the update is due then.
             CMOS_STATUS_A if now % NS_PER_SECOND >= NS_PER_SECOND - CMOS_UPDATE_IN_PROGRESS_NS => {
-                CMOS_STATUS_A_VALUE | CMOS_STATUS_A_UPDATE_IN_PROGRESS
+                self.cmos[index] | CMOS_STATUS_A_UPDATE_IN_PROGRESS
             }
-            CMOS_STATUS_A => CMOS_STATUS_A_VALUE,
-            CMOS_STATUS_B => CMOS_STATUS_B_VALUE | (self.cmos[index] & CMOS_STATUS_B_SET),
-            CMOS_STATUS_C => 0,
+            CMOS_STATUS_A => self.cmos[index],
+            CMOS_STATUS_B => CMOS_STATUS_B_VALUE | (self.cmos[index] & CMOS_STATUS_B_WRITABLE),
+            CMOS_STATUS_C => self.rtc_flags,
             CMOS_STATUS_D => CMOS_STATUS_D_VALUE,
             _ => self.cmos[index],
         }
@@ -1262,6 +1337,14 @@ impl Devices {
             self.start_clock_from_registers(now);
             return;
         }
+        if index == CMOS_STATUS_A {
+            self.cmos[index] = byte & CMOS_STATUS_A_WRITABLE;
+            self.rtc_next_periodic = self.rtc_periodic_ns().map(|period| now + period);
+            return;
+        }
+        if index == CMOS_STATUS_C || index == CMOS_STATUS_D {
+            return;
+        }
         if index == CMOS_STATUS_B {
             let setting = byte & CMOS_STATUS_B_SET != 0;
             if setting && !was_setting {
@@ -1274,6 +1357,50 @@ impl Devices {
             return;
         }
         self.cmos[index] = byte;
+    }
+
+    /// The periodic interrupt's period from status A's rate, or `None` when it is off.
+    fn rtc_periodic_ns(&self) -> Option<u64> {
+        let rate = self.cmos[CMOS_STATUS_A] & CMOS_STATUS_A_RATE_MASK;
+        let rate = match rate {
+            0 => return None,
+            r if r < RTC_FASTEST_REAL_RATE => r + RTC_RATE_ALIAS_OFFSET,
+            r => r,
+        };
+        Some((1u64 << (rate - 1)) * NS_PER_SECOND / RTC_TIME_BASE_HZ)
+    }
+
+    /// Raises the RTC's periodic and update-ended flags that came due by `now`, with IRQ 8 when
+    /// status B enables them. The periodic flag is set whether or not its interrupt is on: the
+    /// MC146818 counts regardless, and guests poll it.
+    fn tick_rtc(&mut self, now: u64) {
+        let mut events = 0;
+        if let (Some(due), Some(period)) = (self.rtc_next_periodic, self.rtc_periodic_ns())
+            && now >= due
+        {
+            events |= CMOS_STATUS_C_PERIODIC;
+            let missed = (now - due) / period;
+            let next = due + (missed.min(RTC_MAX_CATCH_UP_PERIODS) + 1) * period;
+            self.rtc_next_periodic = Some(next.max(now + 1));
+        }
+        let second = now / NS_PER_SECOND;
+        if second != self.rtc_updated_second {
+            self.rtc_updated_second = second;
+            events |= CMOS_STATUS_C_UPDATE;
+        }
+        if events == 0 {
+            return;
+        }
+        self.rtc_flags |= events;
+        let status_b = self.cmos[CMOS_STATUS_B];
+        let enabled = (events & CMOS_STATUS_C_PERIODIC != 0
+            && status_b & CMOS_STATUS_B_PERIODIC_INTERRUPT != 0)
+            || (events & CMOS_STATUS_C_UPDATE != 0
+                && status_b & CMOS_STATUS_B_UPDATE_INTERRUPT != 0);
+        if enabled && self.rtc_flags & CMOS_STATUS_C_INTERRUPT == 0 {
+            self.rtc_flags |= CMOS_STATUS_C_INTERRUPT;
+            self.pic.raise(IRQ_RTC);
+        }
     }
 
     /// Copies the running clock into `cmos`, so the fields a SET cycle leaves alone keep it.
@@ -1341,7 +1468,19 @@ impl Devices {
                 }
                 value
             }
-            CMOS_DATA_PORT => self.cmos_read(now),
+            CMOS_DATA_PORT => {
+                let value = self.cmos_read(now);
+                if self.cmos_index & CMOS_INDEX_MASK == CMOS_STATUS_C as u8 {
+                    self.rtc_flags = 0;
+                    self.pic.lower(IRQ_RTC);
+                }
+                value
+            }
+            i8042::DATA_PORT | i8042::STATUS_COMMAND_PORT if self.ps2.is_some() => {
+                let value = self.ps2.as_mut().unwrap().controller.read(port);
+                self.update_ps2_irqs();
+                value
+            }
             FAST_A20_PORT => self.system_control_port_a,
             RESET_CONTROL_PORT => self.reset_control,
             port if AcpiPm::decodes(port) => return self.pm.read(port, size, now),
@@ -1378,6 +1517,11 @@ impl Devices {
             }
             CMOS_INDEX_PORT => self.cmos_index = byte,
             CMOS_DATA_PORT => self.cmos_write(byte, now),
+            i8042::DATA_PORT | i8042::STATUS_COMMAND_PORT if self.ps2.is_some() => {
+                let effects = self.ps2.as_mut().unwrap().controller.write(port, byte);
+                self.reset_requested |= effects.reset;
+                self.update_ps2_irqs();
+            }
             KBC_COMMAND_PORT if byte == KBC_COMMAND_PULSE_RESET => self.reset_requested = true,
             FAST_A20_PORT => {
                 self.system_control_port_a = byte & FAST_A20_GATE;
@@ -1689,6 +1833,75 @@ mod tests {
             cmos_read(&mut dev, CMOS_HOURS as u8, 0),
             0x12,
             "hours are still BCD"
+        );
+    }
+
+    /// What the Standard PC HAL's stall calibration does: rate 13 (2^12 / 32768 s, 8 Hz),
+    /// periodic interrupt on, then wait for IRQ 8 and read status C to
+    /// acknowledge it.
+    #[test]
+    fn the_rtc_periodic_interrupt_raises_irq_8_until_status_c_is_read() {
+        const RATE_13: u8 = 0x2d;
+        let mut dev = bus();
+        init_pics(&mut dev);
+        out(&mut dev, PIC_MASTER_DATA, 1, 0xfb);
+        out(&mut dev, PIC_SLAVE_DATA, 1, 0xfe);
+        cmos_write(&mut dev, CMOS_STATUS_A as u8, RATE_13);
+        cmos_write(&mut dev, CMOS_STATUS_B as u8, 0x42);
+        let period = NS_PER_SECOND / 8;
+        assert_eq!(dev.next_device_deadline(0), Some(period));
+        let mut ram = vec![0u8; 4096];
+        let mut mem = test_mem(&mut ram);
+        dev.tick(period - 1, &mut mem);
+        assert!(!dev.pic.has_pending());
+        dev.tick(period, &mut mem);
+        assert!(dev.pic.has_pending(), "IRQ 8 through the cascade");
+        assert_eq!(dev.pic.ack(), Some(PIC_VECTOR_BASE_SLAVE as u8));
+        let flags = cmos_read(&mut dev, CMOS_STATUS_C as u8, period);
+        assert_eq!(flags & 0xc0, 0xc0, "IRQF and PF");
+        assert_eq!(
+            cmos_read(&mut dev, CMOS_STATUS_C as u8, period) & 0x40,
+            0,
+            "the read cleared them"
+        );
+        assert_eq!(dev.next_device_deadline(period), Some(2 * period));
+    }
+
+    #[test]
+    fn rtc_periodic_flag_counts_without_its_interrupt_and_rate_zero_stops_it() {
+        let mut dev = bus();
+        let mut ram = vec![0u8; 4096];
+        let mut mem = test_mem(&mut ram);
+        dev.tick(NS_PER_SECOND / 1024, &mut mem);
+        assert_eq!(
+            cmos_read(&mut dev, CMOS_STATUS_C as u8, 0) & 0xc0,
+            0x40,
+            "PF, no IRQF"
+        );
+        assert_eq!(
+            dev.next_device_deadline(0),
+            None,
+            "no interrupt, no deadline"
+        );
+        cmos_write(&mut dev, CMOS_STATUS_A as u8, 0x20);
+        dev.tick(NS_PER_SECOND / 2, &mut mem);
+        assert_eq!(cmos_read(&mut dev, CMOS_STATUS_C as u8, 0) & 0x40, 0);
+    }
+
+    #[test]
+    fn rtc_update_ended_interrupt_comes_each_second() {
+        let mut dev = bus();
+        init_pics(&mut dev);
+        out(&mut dev, PIC_MASTER_DATA, 1, 0xfb);
+        out(&mut dev, PIC_SLAVE_DATA, 1, 0xfe);
+        cmos_write(&mut dev, CMOS_STATUS_B as u8, 0x12);
+        let mut ram = vec![0u8; 4096];
+        let mut mem = test_mem(&mut ram);
+        dev.tick(NS_PER_SECOND, &mut mem);
+        assert!(dev.pic.has_pending());
+        assert_eq!(
+            cmos_read(&mut dev, CMOS_STATUS_C as u8, NS_PER_SECOND) & 0x90,
+            0x90
         );
     }
 

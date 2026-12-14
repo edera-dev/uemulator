@@ -323,6 +323,7 @@ fn build_config(
         .reboot(!settings.no_reboot)
         .iommu(settings.iommu)
         .acpi(settings.acpi.unwrap_or(true))
+        .i8042(settings.i8042.unwrap_or(false))
         .tpm(settings.tpm)
         .secure_boot(settings.secure_boot);
     if let Some(cpus) = settings.cpus {

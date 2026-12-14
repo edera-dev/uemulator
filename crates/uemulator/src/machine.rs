@@ -231,6 +231,7 @@ pub struct MachineConfig {
     smt: bool,
     disks: Vec<Disk>,
     cdroms: Vec<Disk>,
+    i8042: bool,
     net_macs: Vec<[u8; 6]>,
     consoles: Vec<ConsoleKind>,
     display: DisplayMode,
@@ -286,6 +287,7 @@ impl Default for MachineConfig {
             smt: true,
             disks: Vec::new(),
             cdroms: Vec::new(),
+            i8042: false,
             net_macs: Vec::new(),
             consoles: Vec::new(),
             display: DisplayMode::None,
@@ -429,6 +431,14 @@ impl MachineConfig {
     /// serves it to `int 13h` as drive E0h (`docs/plans/41-windows-xp.md`).
     pub fn cdrom(mut self, disk: Disk) -> Self {
         self.cdroms.push(disk);
+        self
+    }
+
+    /// Adds the i8042 keyboard controller with a PS/2 keyboard and mouse, as on a legacy PC
+    /// (ports 60h and 64h, IRQ 1 and 12). The `input` handle then feeds them instead of virtio
+    /// keyboard and tablet devices; pointer positions reach the guest as relative movement.
+    pub fn i8042(mut self, on: bool) -> Self {
+        self.i8042 = on;
         self
     }
 
@@ -1046,6 +1056,7 @@ struct RebootImage {
     /// The embedder holds these; the new devices must be built around them, like the NICs.
     display: Option<DisplayHandle>,
     input: Option<InputHandle>,
+    i8042: bool,
     gpu: Option<GpuLink>,
     /// Set when the machine boots UEFI firmware: that image and handoff replace the kernel.
     uefi: Option<(Vec<u8>, boot::FirmwareParams)>,
@@ -1200,6 +1211,7 @@ fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConf
     let devices = DevConfig {
         // Only the BIOS reads CD-ROMs, and verify refuses BIOS boots.
         cdroms: Vec::new(),
+        i8042: main.i8042,
         disks: main
             .disks
             .iter_mut()
@@ -1424,6 +1436,7 @@ impl Vcpu {
                 tpm: image.tpm.clone(),
                 display,
                 input: image.input.clone(),
+                i8042: image.i8042,
                 // Only a kernel boot restarts; a BIOS disk boot ends at a reset.
                 acpi_tables: false,
             };
@@ -2188,6 +2201,7 @@ impl EmulatedMachine {
                 ram.len() as u64,
             ),
             input: input.clone(),
+            i8042: cfg.i8042,
             acpi_tables: cfg.boot_disk && acpi.is_some(),
         };
         // A copy, not a clone: a clone of a `GuestRam` shares the memory.
@@ -2220,6 +2234,7 @@ impl EmulatedMachine {
                     tpm,
                     display: display.clone(),
                     input: input.clone(),
+                    i8042: cfg.i8042,
                     gpu: cfg.gpu.clone(),
                     uefi,
                 }

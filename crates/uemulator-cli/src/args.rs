@@ -233,6 +233,12 @@ pub struct HardwareArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub acpi: Option<bool>,
+    /// Add an i8042 keyboard controller with a PS/2 keyboard and mouse, as a legacy PC has
+    /// (Windows and DOS drive it); the viewer's keyboard and pointer then feed it instead of
+    /// virtio input devices [default: false]
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
+        value_name = "BOOL")]
+    pub i8042: Option<bool>,
     /// Add a TPM 2.0 (CRB interface, ACPI TPM2 table). The UEFI firmware measures the boot into
     /// it and hands the event log to the OS; it does PCRs, hashing and random numbers, not keys
     /// or sealing. `--tpm=false` takes it out again
@@ -647,6 +653,8 @@ pub struct Settings {
     /// `None` is the library's default (on).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acpi: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub i8042: Option<bool>,
     pub tpm: bool,
     pub secure_boot: bool,
     pub gpu: bool,
@@ -773,6 +781,9 @@ impl Settings {
         }
         if hardware.acpi.is_some() {
             self.acpi = hardware.acpi;
+        }
+        if hardware.i8042.is_some() {
+            self.i8042 = hardware.i8042;
         }
         if let Some(tpm) = hardware.tpm {
             self.tpm = tpm;
@@ -1105,6 +1116,7 @@ mod tests {
             disable_rng: true,
             iommu: true,
             acpi: Some(false),
+            i8042: Some(true),
             tpm: true,
             secure_boot: true,
             gpu: true,

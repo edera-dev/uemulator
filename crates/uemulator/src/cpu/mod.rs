@@ -1796,6 +1796,7 @@ impl Cpu {
             self.interrupt_shadow,
             self.dev.lock().state(self.now_ns())
         );
+        s += &self.stack_dump();
         s += &self.kernel_log_matches();
         #[cfg(all(feature = "jit", target_arch = "wasm32"))]
         if let Some(jit) = &self.jit {
@@ -1832,6 +1833,36 @@ impl Cpu {
             s += "\n";
         }
         s
+    }
+
+    /// The top of the stack as words of the current mode's width, read through the page tables
+    /// without side effects: where a guest that stopped (a Windows bugcheck halts with
+    /// interrupts off) left its call frames and arguments.
+    fn stack_dump(&self) -> String {
+        const STACK_DUMP_WORDS: u64 = 32;
+        const WORDS_PER_LINE: u64 = 8;
+        let width: u64 = if self.is_long64() { 8 } else { 4 };
+        let paging = self.debug_paging();
+        let top = self.seg[SEG_SS].base.wrapping_add(self.stack_pointer());
+        let mut s = format!("stack at {top:x}:");
+        for index in 0..STACK_DUMP_WORDS {
+            if index % WORDS_PER_LINE == 0 {
+                s += "\n ";
+            }
+            let linear = top.wrapping_add(index * width);
+            let word = self.debug_translate(&paging, linear).and_then(|physical| {
+                let bytes = self.ram.slice(physical, width as usize)?;
+                let mut wide = [0u8; 8];
+                wide[..bytes.len()].copy_from_slice(bytes);
+                Some(u64::from_le_bytes(wide))
+            });
+            match word {
+                Some(word) if width == 4 => s += &format!(" {word:08x}"),
+                Some(word) => s += &format!(" {word:016x}"),
+                None => s += " ????????",
+            }
+        }
+        s + "\n"
     }
 
     /// Scans guest RAM for the kernel's `Linux version` banner: the printk ring buffer starts
