@@ -2166,11 +2166,13 @@ mod exits {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("icount="), "{}", lines[0]);
         assert!(lines[0].contains("rip="), "{}", lines[0]);
-        // INT3 is a trap: the state is left after it, at the end of the 9-byte program.
+        // Delivering the INT3 itself faults (there is no IDT), and a fault while delivering a
+        // software interrupt is reported at the instruction: the state is left on the INT3, the
+        // last byte of the program.
         assert!(
             lines[0].contains(&format!(
                 "rip={:016x}",
-                CODE_BASE + NULL_IDT_THEN_INT3.len() as u64
+                CODE_BASE + NULL_IDT_THEN_INT3.len() as u64 - 1
             )),
             "{}",
             lines[0]

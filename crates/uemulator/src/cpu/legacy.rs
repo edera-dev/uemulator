@@ -313,6 +313,7 @@ impl Cpu {
             }
             0xce => {
                 if self.eflags_full() & OF != 0 {
+                    self.software_interrupt_start = Some(self.rip);
                     self.rip = next;
                     return Err(Exception::Fault {
                         vector: VECTOR_OVERFLOW,

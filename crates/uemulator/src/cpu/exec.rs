@@ -1814,6 +1814,7 @@ impl Cpu {
             }
             // int3
             0xcc => {
+                self.software_interrupt_start = Some(self.rip);
                 self.rip = next;
                 return Err(Exception::Fault {
                     vector: VECTOR_BREAKPOINT,
@@ -1826,6 +1827,7 @@ impl Cpu {
                 if self.redirect_software_interrupt(i.imm as u8, next)? {
                     return Ok(());
                 }
+                self.software_interrupt_start = Some(self.rip);
                 self.rip = next;
                 return Err(Exception::Fault {
                     vector: i.imm as u8,

@@ -629,6 +629,14 @@ pub(crate) struct Cpu {
     /// One-instruction interrupt inhibit after `mov ss` and after an `sti` that turned IF on.
     /// `run` clears it right after `before_step` has consulted it.
     pub interrupt_shadow: bool,
+    /// Where the `int n`, `int3` or `into` being delivered starts. Those advance `rip` past
+    /// themselves before delivery, since that is the return address the handler gets; a fault
+    /// while delivering one is reported at the instruction instead (SDM 3A 6.12.1.1), which
+    /// `deliver_chain` puts back from here. Windows' HAL depends on it: its #GP handler emulates
+    /// `int n` in virtual-8086 mode by reading the opcode at the saved EIP. Set and consumed
+    /// within one instruction, so not saved.
+    #[snapshot(skip)]
+    pub software_interrupt_start: Option<u64>,
     /// Guest physical RAM starting at address 0. It must never be resized or moved after
     /// `Cpu::new`, because `ram_base` and the TLB addends point into it.
     #[snapshot(skip)]
@@ -1083,6 +1091,7 @@ impl Cpu {
             st: [[0; 10]; 8],
             halted: false,
             interrupt_shadow: false,
+            software_interrupt_start: None,
             ram,
             tlb: vec![TLB_EMPTY; 2 * TLB_ENTRIES_PER_MODE],
             tlb_filled: vec![0; TLB_FILLED_WORDS],

@@ -195,6 +195,9 @@ impl Cpu {
         first_is_exception: bool,
     ) -> Option<ExitReason> {
         let (mut vector, mut error_code, mut software) = (vector, error_code, software);
+        // Taken unconditionally so a value left by an instruction whose fault was never
+        // delivered cannot rewind a later delivery.
+        let software_interrupt_start = self.software_interrupt_start.take();
         let mut class = if first_is_exception {
             fault_class(vector)
         } else {
@@ -228,6 +231,9 @@ impl Cpu {
                 }) => {
                     if vector == VECTOR_DOUBLE_FAULT {
                         return Some(ExitReason::TripleFault);
+                    }
+                    if software && let Some(start) = software_interrupt_start {
+                        self.rip = start;
                     }
                     software = false;
                     let nested_class = fault_class(nested_vector);
