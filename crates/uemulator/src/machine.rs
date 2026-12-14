@@ -231,6 +231,7 @@ pub struct MachineConfig {
     smt: bool,
     disks: Vec<Disk>,
     cdroms: Vec<Disk>,
+    ide: bool,
     i8042: bool,
     net_macs: Vec<[u8; 6]>,
     consoles: Vec<ConsoleKind>,
@@ -287,6 +288,7 @@ impl Default for MachineConfig {
             smt: true,
             disks: Vec::new(),
             cdroms: Vec::new(),
+            ide: false,
             i8042: false,
             net_macs: Vec::new(),
             consoles: Vec::new(),
@@ -431,6 +433,14 @@ impl MachineConfig {
     /// serves it to `int 13h` as drive E0h (`docs/plans/41-windows-xp.md`).
     pub fn cdrom(mut self, disk: Disk) -> Self {
         self.cdroms.push(disk);
+        self
+    }
+
+    /// Attaches the disks and CD-ROMs to a PIIX IDE controller (legacy ports 1F0h and 170h, IRQ
+    /// 14 and 15; PCI 00:14.1) instead of virtio-blk: the first disk primary master, the first
+    /// CD-ROM secondary master. At most four devices between them.
+    pub fn ide(mut self, on: bool) -> Self {
+        self.ide = on;
         self
     }
 
@@ -1057,6 +1067,7 @@ struct RebootImage {
     display: Option<DisplayHandle>,
     input: Option<InputHandle>,
     i8042: bool,
+    ide: bool,
     gpu: Option<GpuLink>,
     /// Set when the machine boots UEFI firmware: that image and handoff replace the kernel.
     uefi: Option<(Vec<u8>, boot::FirmwareParams)>,
@@ -1211,6 +1222,7 @@ fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConf
     let devices = DevConfig {
         // Only the BIOS reads CD-ROMs, and verify refuses BIOS boots.
         cdroms: Vec::new(),
+        ide: main.ide,
         i8042: main.i8042,
         disks: main
             .disks
@@ -1437,6 +1449,7 @@ impl Vcpu {
                 display,
                 input: image.input.clone(),
                 i8042: image.i8042,
+                ide: image.ide,
                 // Only a kernel boot restarts; a BIOS disk boot ends at a reset.
                 acpi_tables: false,
             };
@@ -1991,8 +2004,16 @@ impl EmulatedMachine {
         if let Some(link) = &cfg.gpu {
             validate_gpu(link, has_display, cfg.verify)?;
         }
+        /// Two channels of two devices each.
+        const IDE_DEVICES: usize = 4;
+        if cfg.ide && disk_count + cfg.cdroms.len() > IDE_DEVICES {
+            return Err(Error::BadConfig(format!(
+                "{} disks and CD-ROMs configured; the IDE controller has room for {IDE_DEVICES}",
+                disk_count + cfg.cdroms.len()
+            )));
+        }
         let functions = virtio_console_count
-            + disk_count
+            + if cfg.ide { 0 } else { disk_count }
             + cfg.net_macs.len()
             + rng.is_some() as usize
             + if has_display { DISPLAY_FUNCTIONS } else { 0 }
@@ -2184,6 +2205,7 @@ impl EmulatedMachine {
         let devcfg = DevConfig {
             disks: cfg.disks,
             cdroms: core::mem::take(&mut cfg.cdroms),
+            ide: cfg.ide,
             nets,
             virtio_consoles,
             iommu: cfg.iommu,
@@ -2235,6 +2257,7 @@ impl EmulatedMachine {
                     display: display.clone(),
                     input: input.clone(),
                     i8042: cfg.i8042,
+                    ide: cfg.ide,
                     gpu: cfg.gpu.clone(),
                     uefi,
                 }

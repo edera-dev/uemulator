@@ -63,6 +63,18 @@ pub enum ConsoleArg {
     Virtio,
 }
 
+/// `--disk-bus BUS`: what the guest's disks and CD-ROMs hang off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskBus {
+    /// A virtio-blk function per disk; CD-ROMs reach only the BIOS
+    #[default]
+    Virtio,
+    /// A PIIX IDE controller: ATA disks and ATAPI CD-ROMs, at most four, the first disk primary
+    /// master and the first CD-ROM secondary master (what Windows XP and DOS drive)
+    Ide,
+}
+
 /// `--display KIND`: whether the machine has a screen, and which console the guest's shell is on.
 /// Keyboard and mouse follow the screen unless `--input` says otherwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
@@ -239,6 +251,9 @@ pub struct HardwareArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub i8042: Option<bool>,
+    /// What the disks and CD-ROMs are attached to: virtio or ide [default: virtio]
+    #[arg(long, value_enum, value_name = "BUS")]
+    pub disk_bus: Option<DiskBus>,
     /// Add a TPM 2.0 (CRB interface, ACPI TPM2 table). The UEFI firmware measures the boot into
     /// it and hands the event log to the OS; it does PCRs, hashing and random numbers, not keys
     /// or sealing. `--tpm=false` takes it out again
@@ -655,6 +670,8 @@ pub struct Settings {
     pub acpi: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub i8042: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_bus: Option<DiskBus>,
     pub tpm: bool,
     pub secure_boot: bool,
     pub gpu: bool,
@@ -784,6 +801,9 @@ impl Settings {
         }
         if hardware.i8042.is_some() {
             self.i8042 = hardware.i8042;
+        }
+        if hardware.disk_bus.is_some() {
+            self.disk_bus = hardware.disk_bus;
         }
         if let Some(tpm) = hardware.tpm {
             self.tpm = tpm;
@@ -1117,6 +1137,7 @@ mod tests {
             iommu: true,
             acpi: Some(false),
             i8042: Some(true),
+            disk_bus: Some(DiskBus::Ide),
             tpm: true,
             secure_boot: true,
             gpu: true,

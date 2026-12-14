@@ -1,6 +1,7 @@
 use super::data_fabric::{self, RootComplex};
 use super::fch;
 use super::guestmem::GuestMem;
+use super::ide;
 use super::iommu::{self, InterruptRequest, Iommu};
 use super::passthrough::{GuestRamRegion, PassthroughBar, PassthroughDevice, PassthroughFunction};
 use super::pci_topology::{self, EmulatedBridge, Topology, WINDOW_ALIGNMENT};
@@ -186,6 +187,10 @@ pub(crate) struct PciHost {
     bridges: Vec<EmulatedBridge>,
     #[snapshot(skip)]
     placeholders: Vec<(u8, u8)>,
+    /// The IDE controller's function, 00:14.1 (`DevConfig::ide`; the controller is in `Devices`).
+    /// Not saved, so snapshots keep their layout: a machine with one cannot be snapshotted.
+    #[snapshot(skip)]
+    ide: Option<super::ide::PciConfig>,
 }
 
 /// Where passthrough BARs go: the PCI window above the virtio BARs, which take a fixed region
@@ -662,7 +667,14 @@ impl PciHost {
             passthrough: Vec::new(),
             bridges: Vec::new(),
             placeholders: Vec::new(),
+            ide: None,
         }
+    }
+
+    /// Adds the IDE controller's function.
+    pub fn with_ide(mut self, enabled: bool) -> Self {
+        self.ide = enabled.then(super::ide::PciConfig::new);
+        self
     }
 
     /// Adds the passed-through functions where `PassthroughLayout` puts them, with the bridges
@@ -725,7 +737,10 @@ impl PciHost {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.funcs.is_empty() && self.iommu.is_none() && self.passthrough.is_empty()
+        self.funcs.is_empty()
+            && self.iommu.is_none()
+            && self.passthrough.is_empty()
+            && self.ide.is_none()
     }
 
     /// True once the driver of the virtio console at position `index` is up; when the UART shares
@@ -758,6 +773,8 @@ impl PciHost {
             data_fabric::data_fabric_config(devfn)
         } else if fch::is_fch_function(devfn) {
             fch::fch_config(devfn)
+        } else if let (Some(ide), ide::PCI_DEVFN) = (&self.ide, devfn) {
+            ide.config()
         } else if let (Some(iommu), iommu::PCI_DEVFN) = (&self.iommu, devfn) {
             *iommu.config()
         } else if let Some(f) = self.funcs.iter().find(|f| f.devfn == devfn) {
@@ -847,6 +864,8 @@ impl PciHost {
             self.root.config_write(reg, bytes, val);
         } else if let (Some(iommu), iommu::PCI_DEVFN) = (&mut self.iommu, devfn) {
             iommu.config_write(reg, bytes, val);
+        } else if let (Some(ide), ide::PCI_DEVFN) = (&mut self.ide, devfn) {
+            ide.write(reg, bytes, val);
         } else if let Some(f) = self.funcs.iter_mut().find(|f| f.devfn == devfn) {
             f.write_config(reg, bytes, val);
         }
@@ -912,6 +931,7 @@ impl PciHost {
                     || data_fabric::is_data_fabric(devfn)
                     || fch::is_fch_function(devfn)
                     || (self.iommu.is_some() && devfn == iommu::PCI_DEVFN)
+                    || (self.ide.is_some() && devfn == ide::PCI_DEVFN)
                     || self.funcs.iter().any(|f| f.devfn == devfn))
     }
 

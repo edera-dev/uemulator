@@ -10,6 +10,7 @@ pub(crate) mod guestmem;
 pub(crate) mod handle;
 pub(crate) mod hpet;
 pub(crate) mod i8042;
+pub(crate) mod ide;
 pub(crate) mod ioapic;
 pub(crate) mod iommu;
 pub(crate) mod kv;
@@ -237,9 +238,12 @@ pub(crate) const INPUT_FUNCTIONS: usize = 2;
 #[derive(Default)]
 pub(crate) struct DevConfig {
     pub disks: Vec<Disk>,
-    /// CD-ROM images. Only the BIOS reads them so far (`cpu::bios`, El Torito and `int 13h`
-    /// drive E0h); the guest's own drivers do not see them yet.
+    /// CD-ROM images. The BIOS reads them (`cpu::bios`, El Torito and `int 13h` drive E0h);
+    /// the guest sees them only with `ide`, as ATAPI drives.
     pub cdroms: Vec<Disk>,
+    /// Puts `disks` and `cdroms` on a PIIX IDE controller (`ide.rs`, at most four between
+    /// them) instead of virtio-blk functions.
+    pub ide: bool,
     /// MAC address and the host side of the frame channel, one entry per NIC.
     pub nets: Vec<([u8; 6], NetHandle)>,
     /// One virtio-console function per handle. The UART stays on the `Devices::new` console
@@ -306,10 +310,13 @@ pub(crate) struct Devices {
     pci: PciHost,
     /// `DevConfig::i8042`.
     ps2: Option<i8042::Ps2>,
-    /// `DevConfig::cdroms`. Host handles: a snapshot cannot carry them (BIOS boots, the only
-    /// reader, refuse snapshots anyway).
+    /// `DevConfig::cdroms` without `DevConfig::ide`. Host handles: a snapshot cannot carry them
+    /// (BIOS boots, the only reader, refuse snapshots anyway).
     #[snapshot(skip)]
     cdroms: Vec<Disk>,
+    /// `DevConfig::ide`. Not saved: it holds the disks, and `snapshot_blocker` refuses.
+    #[snapshot(skip)]
+    ide: Option<ide::Ide>,
     kv: Option<KvDevice>,
     tpm: Option<TpmCrb>,
     /// One local APIC per vCPU, indexed by vCPU number (which is also the APIC id it starts with).
@@ -433,9 +440,14 @@ impl Devices {
             }
             virtio_devices.push(Transport::new(Box::new(VirtioConsole::new(handle))));
         }
-        for disk in cfg.disks {
-            virtio_devices.push(Transport::new(Box::new(VirtioBlk::new(disk))));
-        }
+        let (ide, cdroms) = if cfg.ide {
+            (Some(ide::Ide::new(cfg.disks, cfg.cdroms)), Vec::new())
+        } else {
+            for disk in cfg.disks {
+                virtio_devices.push(Transport::new(Box::new(VirtioBlk::new(disk))));
+            }
+            (None, cfg.cdroms)
+        };
         for (mac, handle) in cfg.nets {
             virtio_devices.push(Transport::new(Box::new(VirtioNet::new(mac, handle))));
         }
@@ -495,8 +507,10 @@ impl Devices {
             reset_control: 0,
             pci: PciHost::new(virtio_devices)
                 .with_iommu(cfg.iommu)
-                .with_passthrough(cfg.passthrough),
-            cdroms: cfg.cdroms,
+                .with_passthrough(cfg.passthrough)
+                .with_ide(ide.is_some()),
+            cdroms,
+            ide,
             ps2,
             kv: cfg.key_value_store.map(KvDevice::new),
             tpm: cfg.tpm.map(|config| TpmCrb::new(config, 0)),
@@ -528,8 +542,13 @@ impl Devices {
     }
 
     /// `into_disks`, and the passed-through devices, stopped, for the next boot's devices.
+    /// The disks of an IDE controller come after any virtio ones (there are none with one).
     pub fn into_parts(self) -> (Vec<Disk>, Vec<Box<dyn passthrough::PassthroughDevice>>) {
-        self.pci.into_parts()
+        let (mut disks, passthrough) = self.pci.into_parts();
+        if let Some(ide) = self.ide {
+            disks.extend(ide.into_disks().0);
+        }
+        (disks, passthrough)
     }
 
     /// Tells the passed-through devices where guest RAM is: `host_base` is guest-physical 0 of
@@ -557,10 +576,18 @@ impl Devices {
     }
 
     pub fn flush_storage(&mut self) -> Result<(), String> {
+        if let Some(ide) = &mut self.ide {
+            ide.flush_storage()?;
+        }
         self.pci.flush_storage()
     }
 
     pub fn snapshot_blocker(&self) -> Option<&'static str> {
+        if self.ide.is_some() {
+            return Some(
+                "the IDE controller, whose transfers in flight a snapshot cannot hold yet",
+            );
+        }
         self.pci.snapshot_blocker()
     }
 
@@ -581,7 +608,7 @@ impl Devices {
             self.boot_framebuffer.is_some(),
             // Only machines with one say so, so snapshots taken before it existed still match.
             if self.ps2.is_some() { " i8042" } else { "" },
-        )
+        ) + if self.ide.is_some() { " ide" } else { "" }
     }
 
     /// Whether host input is still on its way to the 16550, for the BIOS keyboard.
@@ -593,6 +620,9 @@ impl Devices {
     /// How many disks the guest can see; the BIOS numbers them 0x80, 0x81, ... in this order.
     #[cfg(not(freestanding))]
     pub fn disk_count(&mut self) -> usize {
+        if let Some(ide) = &self.ide {
+            return ide.disk_count();
+        }
         (0..)
             .take_while(|index| self.pci.disk_backend(*index).is_some())
             .count()
@@ -601,18 +631,27 @@ impl Devices {
     /// The storage of the `index`-th disk.
     #[cfg(not(freestanding))]
     pub fn disk_backend(&mut self, index: usize) -> Option<&mut dyn crate::disk::BlockBackend> {
+        if let Some(ide) = &mut self.ide {
+            return ide.backend(false, index);
+        }
         self.pci.disk_backend(index)
     }
 
     /// How many CD-ROMs; the BIOS numbers them from E0h.
     #[cfg(not(freestanding))]
     pub fn cdrom_count(&self) -> usize {
-        self.cdroms.len()
+        match &self.ide {
+            Some(ide) => ide.cdrom_count(),
+            None => self.cdroms.len(),
+        }
     }
 
     /// The storage of the `index`-th CD-ROM.
     #[cfg(not(freestanding))]
     pub fn cdrom_backend(&mut self, index: usize) -> Option<&mut dyn crate::disk::BlockBackend> {
+        if let Some(ide) = &mut self.ide {
+            return ide.backend(true, index);
+        }
         Some(self.cdroms.get_mut(index)?.backend.as_mut())
     }
 
@@ -1096,6 +1135,19 @@ impl Devices {
         }
     }
 
+    fn update_ide_irqs(&mut self) {
+        let Some(ide) = &mut self.ide else {
+            return;
+        };
+        for (irq, high) in ide.take_irqs() {
+            if high {
+                self.pic.raise(irq);
+            } else {
+                self.pic.lower(irq);
+            }
+        }
+    }
+
     fn update_uart_irq(&mut self) {
         if self.uart.irq_edge() {
             self.pic.raise(IRQ_UART);
@@ -1454,6 +1506,11 @@ impl Devices {
         self.now_ns = now;
         self.uart.set_time(now);
         let ones = size_mask(size);
+        if let Some(ide) = self.ide.as_mut().filter(|ide| ide.decodes(port)) {
+            let value = ide.read(port, size);
+            self.update_ide_irqs();
+            return value & ones;
+        }
         let value: u8 = match port {
             PIC_MASTER_COMMAND | PIC_MASTER_DATA | PIC_SLAVE_COMMAND | PIC_SLAVE_DATA
             | PIC_ELCR_MASTER | PIC_ELCR_SLAVE => self.pic.io_read(port),
@@ -1507,6 +1564,11 @@ impl Devices {
         self.now_ns = now;
         self.uart.set_time(now);
         let byte = value as u8;
+        if let Some(ide) = self.ide.as_mut().filter(|ide| ide.decodes(port)) {
+            ide.write(port, size, value);
+            self.update_ide_irqs();
+            return;
+        }
         match port {
             PIC_MASTER_COMMAND | PIC_MASTER_DATA | PIC_SLAVE_COMMAND | PIC_SLAVE_DATA
             | PIC_ELCR_MASTER | PIC_ELCR_SLAVE => self.pic.io_write(port, byte),
