@@ -440,6 +440,14 @@ fn civil(days_since_unix_epoch: i64) -> (i64, u64, u64) {
     (year, month, day)
 }
 
+/// What outlives a run of the devices: the host's storage and hardware (`Devices::into_parts`).
+#[derive(Default)]
+pub(crate) struct DeviceParts {
+    pub disks: Vec<Disk>,
+    pub cdroms: Vec<Disk>,
+    pub passthrough: Vec<Box<dyn passthrough::PassthroughDevice>>,
+}
+
 impl Devices {
     pub fn new(console: ConsoleHandle, cfg: DevConfig) -> Self {
         // Order decides PCI slot and legacy IRQ: consoles, disks, nets, GPU, input, rng.
@@ -561,17 +569,25 @@ impl Devices {
     /// PIC, PIT) is dropped on purpose: a reboot must not leak state from the previous run.
     #[cfg(test)]
     pub fn into_disks(self) -> Vec<Disk> {
-        self.into_parts().0
+        self.into_parts().disks
     }
 
-    /// `into_disks`, and the passed-through devices, stopped, for the next boot's devices.
-    /// The disks of an IDE controller come after any virtio ones (there are none with one).
-    pub fn into_parts(self) -> (Vec<Disk>, Vec<Box<dyn passthrough::PassthroughDevice>>) {
+    /// `into_disks`, the CD-ROMs and the passed-through devices, stopped, for the next boot's
+    /// devices. The disks of an IDE controller come after any virtio ones (there are none with
+    /// one).
+    pub fn into_parts(self) -> DeviceParts {
         let (mut disks, passthrough) = self.pci.into_parts();
+        let mut cdroms = self.cdroms;
         if let Some(ide) = self.ide {
-            disks.extend(ide.into_disks().0);
+            let (ide_disks, ide_cdroms) = ide.into_disks();
+            disks.extend(ide_disks);
+            cdroms = ide_cdroms;
         }
-        (disks, passthrough)
+        DeviceParts {
+            disks,
+            cdroms,
+            passthrough,
+        }
     }
 
     /// Tells the passed-through devices where guest RAM is: `host_base` is guest-physical 0 of

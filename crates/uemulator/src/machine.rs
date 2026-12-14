@@ -690,11 +690,12 @@ impl MachineConfig {
     /// Whether a guest reset request (keyboard controller, port 0x92, port 0xCF9) restarts the
     /// machine in place (the default) or ends the run with `ExitReason::Reset`.
     ///
-    /// A restart looks like a cold boot to the guest: the kernel, initrd and command line are
-    /// loaded again into freshly zeroed RAM, the CPU and every device start from power-on state,
+    /// A restart looks like a cold boot to the guest: the kernel, initrd and command line (or the
+    /// UEFI firmware, or under `boot_disk` the BIOS) are loaded again into freshly zeroed RAM, the CPU and every device start from power-on state,
     /// virtual time starts at 0 and the JIT starts with an empty code cache. What survives is
     /// what the embedder holds or what a real machine keeps: the `ConsoleHandle` and `NetHandle`
-    /// (with whatever is queued in them), the stop flag, the disk image and its contents, and the
+    /// (with whatever is queued in them), the stop flag, the disk and CD-ROM images and their
+    /// contents, and the
     /// RTC (re-read from the host clock, or re-applied from `unix_time`). A guest that panics
     /// with `panic=-1` therefore reboots forever; end such a run with `stop()`.
     ///
@@ -1081,6 +1082,10 @@ struct RebootImage {
     gpu: Option<GpuLink>,
     /// Set when the machine boots UEFI firmware: that image and handoff replace the kernel.
     uefi: Option<(Vec<u8>, boot::FirmwareParams)>,
+    /// Set when the machine boots its disk through the BIOS (`MachineConfig::boot_disk`),
+    /// which then replaces the kernel; its CD-ROMs stay in their drives, as they would on a PC
+    /// (Windows setup reboots from the disk with the CD still in).
+    bios: bool,
 }
 
 /// The kernel (and hypervisor) the UEFI firmware is to boot, if the machine was given one.
@@ -1349,6 +1354,7 @@ struct Finished {
     /// memory that cannot be freed (`GuestRam::zeroed_again`).
     ram: GuestRam,
     disks: Vec<Disk>,
+    cdroms: Vec<Disk>,
     /// Stopped, for the next boot's devices.
     passthrough: Vec<Box<dyn PassthroughDevice>>,
 }
@@ -1410,6 +1416,7 @@ impl Vcpu {
             };
             back_with_huge_pages(&mut ram);
             let loaded = match &image.uefi {
+                _ if image.bios => boot::load_bios(&mut ram, image.acpi.as_ref()),
                 Some((firmware, params)) => boot::load_uefi_firmware(
                     &mut ram,
                     firmware,
@@ -1444,9 +1451,7 @@ impl Vcpu {
             self.ram = ram;
             self.devcfg = DevConfig {
                 disks: finished.disks,
-                // A reboot is only taken through firmware that does not read CD-ROMs: under the
-                // BIOS, a guest reset ends the run.
-                cdroms: Vec::new(),
+                cdroms: finished.cdroms,
                 nets: image.nets.clone(),
                 virtio_consoles: image.virtio_consoles.clone(),
                 iommu: image.iommu,
@@ -1462,8 +1467,7 @@ impl Vcpu {
                 i8042: image.i8042,
                 ide: image.ide,
                 vga: image.vga,
-                // Only a kernel boot restarts; a BIOS disk boot ends at a reset.
-                acpi_tables: false,
+                acpi_tables: image.bios && image.acpi.is_some(),
             };
         }
     }
@@ -1831,15 +1835,16 @@ impl Vcpu {
             gpu.set_device_waker(None);
         }
         // Before the RAM is released: the devices stop the passed-through hardware's DMA.
-        let (disks, passthrough) = cpu
+        let parts = cpu
             .dev
             .into_devices()
             .map(crate::dev::Devices::into_parts)
             .unwrap_or_default();
         let finished = Finished {
             ram: core::mem::take(&mut cpu.ram),
-            disks,
-            passthrough,
+            disks: parts.disks,
+            cdroms: parts.cdroms,
+            passthrough: parts.passthrough,
         };
         (reason, finished)
     }
@@ -2251,32 +2256,30 @@ impl EmulatedMachine {
         };
         // Verification cannot restart (the twin's devices cannot be rebuilt in step), so it keeps
         // no image and a reset ends the run.
-        let reboot =
-            (cfg.reboot && !cfg.verify && cfg.firmware.is_none() && !cfg.boot_disk).then(|| {
-                RebootImage {
-                    kernel: cfg.kernel,
-                    initrd: cfg.initrd,
-                    cmdline,
-                    hypervisor,
-                    nets: devcfg.nets.clone(),
-                    virtio_consoles: devcfg.virtio_consoles.clone(),
-                    iommu: cfg.iommu,
-                    deferred_kicks: cfg.deferred_device_kicks,
-                    cpus: cfg.cpus,
-                    smt: cfg.smt,
-                    acpi,
-                    key_value_store: cfg.key_value_store,
-                    rng: devcfg.rng.clone(),
-                    tpm,
-                    display: display.clone(),
-                    input: input.clone(),
-                    i8042: cfg.i8042,
-                    ide: cfg.ide,
-                    vga: cfg.vga,
-                    gpu: cfg.gpu.clone(),
-                    uefi,
-                }
-            });
+        let reboot = (cfg.reboot && !cfg.verify && cfg.firmware.is_none()).then(|| RebootImage {
+            kernel: cfg.kernel,
+            initrd: cfg.initrd,
+            cmdline,
+            hypervisor,
+            nets: devcfg.nets.clone(),
+            virtio_consoles: devcfg.virtio_consoles.clone(),
+            iommu: cfg.iommu,
+            deferred_kicks: cfg.deferred_device_kicks,
+            cpus: cfg.cpus,
+            smt: cfg.smt,
+            acpi,
+            key_value_store: cfg.key_value_store,
+            rng: devcfg.rng.clone(),
+            tpm,
+            display: display.clone(),
+            input: input.clone(),
+            i8042: cfg.i8042,
+            ide: cfg.ide,
+            vga: cfg.vga,
+            gpu: cfg.gpu.clone(),
+            uefi,
+            bios: cfg.boot_disk,
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(HostRequests::default());
         if cfg.verify || cfg.boot_disk {
