@@ -7,9 +7,9 @@
 //! modifiers around it.
 
 use crate::console::ConsoleHandle;
+use crate::cpu::bios_keys::{KeyDecoder, key_for_character};
 #[cfg(freestanding)]
 use crate::prelude::*;
-use crate::cpu::bios_keys::{KeyDecoder, key_for_character};
 
 /// Linux key codes, which the i8042 turns into scan codes (`i8042::set1_bytes`).
 const KEY_LEFT_CTRL: u16 = 29;

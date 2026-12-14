@@ -1,15 +1,16 @@
-//! A VGA's registers and its text mode, shown on the terminal.
+//! A VGA: its registers, its text mode shown on the terminal, and its graphics modes (the planar
+//! 16-colour ones and mode 13h, `graphics.rs`) drawn on the machine's screen when it has one.
 //!
 //! Only machines that ask for one have it (`DevConfig::vga`): Windows' VGA and boot video
 //! drivers, NTLDR's and DOS's text screens program these registers and write characters into
-//! B8000h. Text memory is plain guest RAM (nothing below 1 MiB is decoded as MMIO), so the
-//! device only has to hold the registers and look at the RAM: every `MIRROR_INTERVAL_NS` of
+//! B8000h. Text memory is plain guest RAM (only the graphics window, A0000h-AFFFFh, is decoded
+//! as MMIO), so text mode only has to look at the RAM: every `MIRROR_INTERVAL_NS` of
 //! virtual time `mirror` reads the screen the CRTC describes (start address, rows from the
 //! vertical display end and character height, columns from the horizontal display end) and
 //! repaints the rows that changed on the console with ANSI escapes, colours from the attribute
 //! bytes and the characters through code page 437, then puts the terminal's cursor where the
-//! CRTC's is. The planar graphics modes (mode 12h) and the 64 KiB window at A0000h are M5 of
-//! `docs/plans/41-windows-xp.md`; until then a graphics mode shows nothing.
+//! CRTC's is. A graphics mode is drawn on the screen at the same pace, when video memory or a
+//! register changed; the terminal only says that the picture is on the screen now.
 //!
 //! The registers start as the BIOS leaves them for mode 3 (80x25 colour text), from the IBM
 //! VGA technical reference's mode tables, since this BIOS does not program them itself. Input
@@ -18,11 +19,15 @@
 //! waiting for either edge ends.
 
 use crate::console::ConsoleHandle;
+use crate::display::DisplayHandle;
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::snapshot::Snapshot;
 
 use super::guestmem::GuestMem;
+pub(crate) use crate::ram::{VGA_WINDOW_END, VGA_WINDOW_START};
+
+mod graphics;
 
 const ATTRIBUTE_PORT: u16 = 0x3c0;
 const ATTRIBUTE_READ_PORT: u16 = 0x3c1;
@@ -147,6 +152,12 @@ pub(crate) struct Vga {
     dac: [[u8; DAC_COMPONENTS]; DAC_ENTRIES],
     feature_control: u8,
     display_disabled_toggle: bool,
+    memory: graphics::VideoMemory,
+    /// Video memory or a register changed since the screen was last drawn.
+    #[snapshot(skip)]
+    graphics_dirty: bool,
+    #[snapshot(skip)]
+    display: Option<DisplayHandle>,
     #[snapshot(skip)]
     mirror: TextMirror,
 }
@@ -160,11 +171,14 @@ struct TextMirror {
     rows: usize,
     shown: Vec<u8>,
     cursor: Option<(usize, usize)>,
+    /// The terminal was last told that a graphics mode is on.
+    in_graphics: bool,
 }
 
 impl Vga {
-    /// `console` is where text mode is shown; `None` keeps the registers only.
-    pub fn new(console: Option<ConsoleHandle>) -> Self {
+    /// `console` is where text mode is shown and `display` where graphics modes are; without
+    /// either that mode is kept but not shown.
+    pub fn new(console: Option<ConsoleHandle>, display: Option<DisplayHandle>) -> Self {
         Vga {
             misc_output: MODE3_MISC,
             sequencer_index: 0,
@@ -181,9 +195,12 @@ impl Vga {
             dac_write_index: 0,
             dac_component: 0,
             dac_reading: false,
-            dac: [[0; DAC_COMPONENTS]; DAC_ENTRIES],
+            dac: default_dac(),
             feature_control: 0,
             display_disabled_toggle: false,
+            memory: graphics::VideoMemory::new(),
+            graphics_dirty: true,
+            display,
             mirror: TextMirror {
                 console,
                 ..TextMirror::default()
@@ -264,6 +281,8 @@ impl Vga {
     }
 
     pub fn write(&mut self, port: u16, value: u8) {
+        // Any register can change the picture (the palette, the start address, the mode).
+        self.graphics_dirty = true;
         match port {
             ATTRIBUTE_PORT => {
                 if self.attribute_expects_data {
@@ -340,9 +359,27 @@ impl Vga {
         (MEMORY_MAP_BASES[map], MEMORY_MAP_BYTES[map])
     }
 
-    /// Columns and rows of the text screen the CRTC is programmed for.
-    pub fn text_geometry(&self) -> (usize, usize) {
-        let columns = self.crtc[CRTC_HORIZONTAL_DISPLAY_END] as usize + 1;
+    /// Whether `address` is in the graphics window, which is this device's MMIO.
+    pub fn mmio_decodes(address: u64) -> bool {
+        (VGA_WINDOW_START..VGA_WINDOW_END).contains(&address)
+    }
+
+    /// `size` bytes, little-endian, the lowest address first (each byte reloads the latches).
+    pub fn mmio_read(&mut self, address: u64, size: u8) -> u64 {
+        (0..size as u64).fold(0, |value, byte| {
+            value | (self.memory_read(address + byte) as u64) << (8 * byte)
+        })
+    }
+
+    pub fn mmio_write(&mut self, address: u64, size: u8, value: u64) {
+        for byte in 0..size as u64 {
+            self.memory_write(address + byte, (value >> (8 * byte)) as u8);
+        }
+    }
+
+    /// Scan lines the CRTC displays (vertical display end plus one), and how many times each
+    /// row of pixels or characters repeats from double scanning.
+    fn scan_lines(&self) -> (usize, usize) {
         let overflow = self.crtc[CRTC_OVERFLOW];
         let mut lines = self.crtc[CRTC_VERTICAL_DISPLAY_END] as usize + 1;
         if overflow & OVERFLOW_VDE_BIT8 != 0 {
@@ -352,10 +389,24 @@ impl Vga {
             lines += 0x200;
         }
         let max_scan_line = self.crtc[CRTC_MAX_SCAN_LINE];
+        let mut repeat = 1;
         if max_scan_line & MAX_SCAN_LINE_DOUBLE_SCAN != 0 {
-            lines /= 2;
+            repeat = 2;
         }
-        let cell_height = (max_scan_line & MAX_SCAN_LINE_MASK) as usize + 1;
+        // In a graphics mode the maximum scan line repeats pixel rows (mode 13h's 200 lines
+        // are 400 scan lines); in text mode it is the character cell's height instead.
+        if !self.text_mode() {
+            repeat *= (max_scan_line & MAX_SCAN_LINE_MASK) as usize + 1;
+        }
+        (lines, repeat)
+    }
+
+    /// Columns and rows of the text screen the CRTC is programmed for.
+    pub fn text_geometry(&self) -> (usize, usize) {
+        let columns = self.crtc[CRTC_HORIZONTAL_DISPLAY_END] as usize + 1;
+        let (scan_lines, repeat) = self.scan_lines();
+        let lines = scan_lines / repeat;
+        let cell_height = (self.crtc[CRTC_MAX_SCAN_LINE] & MAX_SCAN_LINE_MASK) as usize + 1;
         (
             columns.clamp(1, MAX_COLUMNS),
             (lines / cell_height).clamp(1, MAX_ROWS),
@@ -390,12 +441,40 @@ impl Vga {
         }
     }
 
-    /// Brings the terminal up to date with text memory, at most every `MIRROR_INTERVAL_NS`.
+    /// Brings the terminal up to date with text memory, or the screen with a graphics mode, at
+    /// most every `MIRROR_INTERVAL_NS`.
     pub fn mirror(&mut self, now: u64, mem: &GuestMem) {
-        if self.mirror.console.is_none() || now < self.mirror.next_due || !self.text_mode() {
+        if now < self.mirror.next_due {
             return;
         }
         self.mirror.next_due = now + MIRROR_INTERVAL_NS;
+        if !self.text_mode() {
+            self.show_graphics();
+            if !self.mirror.in_graphics {
+                self.mirror.in_graphics = true;
+                let (width, height, _) = self.graphics_geometry();
+                let shown = if self.display.is_some() {
+                    "on the screen"
+                } else {
+                    "not shown: the machine has no screen"
+                };
+                // Forget the text screen, so it is drawn in full when text mode comes back.
+                self.mirror.columns = 0;
+                if let Some(console) = &self.mirror.console {
+                    console.guest_tx_bytes(
+                        format!(
+                            "\x1b[0m\x1b[2J\x1b[H[VGA graphics mode {width}x{height}, {shown}]\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                }
+            }
+            return;
+        }
+        self.mirror.in_graphics = false;
+        if self.mirror.console.is_none() {
+            return;
+        }
         let (columns, rows) = self.text_geometry();
         let stride = self.row_stride(columns);
         let (window_base, window_bytes) = self.memory_window();
@@ -468,6 +547,24 @@ impl TextMirror {
         self.cursor = cursor;
         out
     }
+}
+
+/// The DAC as the BIOS loads it for the 16-colour modes: entry `i` of the first 64 is the EGA
+/// colour whose bits are, high to low, secondary red, green, blue, then primary red, green,
+/// blue; a primary bit is two thirds of full scale and a secondary one a third.
+fn default_dac() -> [[u8; DAC_COMPONENTS]; DAC_ENTRIES] {
+    const EGA_COLORS: usize = 64;
+    const PRIMARY: u8 = 0x2a;
+    const SECONDARY: u8 = 0x15;
+    let mut dac = [[0; DAC_COMPONENTS]; DAC_ENTRIES];
+    for (index, entry) in dac.iter_mut().enumerate().take(EGA_COLORS) {
+        let component = |primary_bit: usize, secondary_bit: usize| {
+            (index >> primary_bit & 1) as u8 * PRIMARY
+                + (index >> secondary_bit & 1) as u8 * SECONDARY
+        };
+        *entry = [component(2, 5), component(1, 4), component(0, 3)];
+    }
+    dac
 }
 
 /// The SGR sequence for a VGA attribute byte with the default attribute controller set-up:

@@ -1934,6 +1934,7 @@ impl EmulatedMachine {
             }
         }
         let mut ram = allocate_ram(cfg.memory_mib)?;
+        ram.set_vga_window(cfg.vga);
         // Xen keeps the 16550 for itself and hands dom0 its console as `hvc0`; a virtio console
         // would be a second `hvc` that never sees Xen's output.
         let kinds = if cfg.consoles.is_empty() && cfg.hypervisor.is_some() {

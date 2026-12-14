@@ -463,6 +463,11 @@ impl Devices {
             virtio_devices.push(Transport::new(Box::new(VirtioNet::new(mac, handle))));
         }
         let mut boot_framebuffer = None;
+        let vga_display = cfg
+            .display
+            .as_ref()
+            .filter(|_| cfg.vga)
+            .map(|display| display.display.clone());
         if let Some(display) = cfg.display {
             virtio_devices.push(Transport::new(Box::new(VirtioGpu::new(
                 display.display.clone(),
@@ -494,7 +499,9 @@ impl Devices {
             .unwrap_or(0);
         #[cfg(freestanding)]
         let boot_unix = 0;
-        let vga = cfg.vga.then(|| vga::Vga::new(Some(console.clone())));
+        let vga = cfg
+            .vga
+            .then(|| vga::Vga::new(Some(console.clone()), vga_display));
         let terminal_keyboard = (cfg.vga && cfg.i8042)
             .then(|| terminal_keyboard::TerminalKeyboard::new(console.clone()));
         Devices {
@@ -1280,6 +1287,13 @@ impl Devices {
 
     /// None means no device decodes `phys_addr` and the caller treats it as unmapped.
     pub fn mmio_read(&mut self, phys_addr: u64, size: u8) -> Option<u64> {
+        if let Some(vga) = self
+            .vga
+            .as_mut()
+            .filter(|_| vga::Vga::mmio_decodes(phys_addr))
+        {
+            return Some(vga.mmio_read(phys_addr, size));
+        }
         if let Some(value) = self.pci.iommu_mmio_read(phys_addr, size) {
             self.device_work = true;
             return Some(value);
@@ -1317,6 +1331,14 @@ impl Devices {
 
     /// Returns false if no device decodes `phys_addr`.
     pub fn mmio_write(&mut self, phys_addr: u64, size: u8, val: u64, mem: &mut GuestMem) -> bool {
+        if let Some(vga) = self
+            .vga
+            .as_mut()
+            .filter(|_| vga::Vga::mmio_decodes(phys_addr))
+        {
+            vga.mmio_write(phys_addr, size, val);
+            return true;
+        }
         if self.pci.iommu_mmio_write(phys_addr, size, val, mem) {
             self.device_work = true;
             self.route_iommu_msi(mem);

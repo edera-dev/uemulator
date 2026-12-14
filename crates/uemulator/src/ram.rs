@@ -52,6 +52,11 @@ pub(crate) fn high_ram_end(flat_len: u64) -> u64 {
     if flat_len > PCI_HOLE_END { flat_len } else { 0 }
 }
 
+/// The VGA's graphics window, A0000h to AFFFFh. With a VGA (`GuestRam::set_vga_window`) it is
+/// the VGA's planar memory, decoded as MMIO; the text window above it (B0000h-BFFFFh) stays RAM.
+pub(crate) const VGA_WINDOW_START: u64 = 0xa_0000;
+pub(crate) const VGA_WINDOW_END: u64 = 0xb_0000;
+
 /// Whether all of `start..start + len` is RAM, for a buffer of `flat_len` bytes.
 pub(crate) fn is_ram_range(flat_len: u64, start: u64, len: u64) -> bool {
     let Some(end) = start.checked_add(len) else {
@@ -93,6 +98,10 @@ enum Backing {
 struct RamBlock {
     pointer: *mut u8,
     length: usize,
+    /// A0000h-AFFFFh is the VGA's, not RAM. Set once while the machine is built, before any vCPU
+    /// runs, and read on every `contains`: the soft TLB only caches pages `contains` accepts, so
+    /// a window set later would leave stale entries pointing at RAM.
+    vga_window: AtomicBool,
     // Read only on wasm32, the one host with `Backing::Grown`; elsewhere it only frees the RAM.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     backing: Backing,
@@ -116,6 +125,7 @@ impl GuestRam {
             block: Arc::new(RamBlock {
                 pointer,
                 length,
+                vga_window: AtomicBool::new(false),
                 backing: Backing::Allocated(bytes),
             }),
         }
@@ -133,6 +143,7 @@ impl GuestRam {
                 block: Arc::new(RamBlock {
                     pointer,
                     length,
+                    vga_window: AtomicBool::new(false),
                     backing: Backing::Grown,
                 }),
             })
@@ -146,6 +157,13 @@ impl GuestRam {
     /// grown pages cannot be given back, so those are zeroed in place, which needs this to be the
     /// last handle.
     pub fn zeroed_again(self) -> Option<Self> {
+        let vga = self.has_vga_window();
+        let ram = self.zeroed_again_without_window()?;
+        ram.set_vga_window(vga);
+        Some(ram)
+    }
+
+    fn zeroed_again_without_window(self) -> Option<Self> {
         let length = self.len();
         #[cfg(target_arch = "wasm32")]
         if let Backing::Grown = self.block.backing {
@@ -165,6 +183,7 @@ impl GuestRam {
     /// A copy that shares nothing with this RAM, for `verify`'s interpreter twin.
     pub fn duplicate(&self) -> Option<Self> {
         let mut copy = GuestRam::zeroed(self.len())?;
+        copy.set_vga_window(self.has_vga_window());
         for range in views_covering(self.len()) {
             copy[range.clone()].copy_from_slice(&self[range]);
         }
@@ -183,6 +202,18 @@ impl GuestRam {
     /// Whether all of `start..start + len` is RAM (not past the end, not in the PCI hole).
     pub fn contains(&self, start: u64, len: u64) -> bool {
         is_ram_range(self.block.length as u64, start, len)
+            && !(self.block.vga_window.load(Ordering::Relaxed)
+                && start < VGA_WINDOW_END
+                && start + len > VGA_WINDOW_START)
+    }
+
+    /// Leaves A0000h-AFFFFh to the VGA (`VGA_WINDOW_START`); before the machine runs.
+    pub fn set_vga_window(&self, vga: bool) {
+        self.block.vga_window.store(vga, Ordering::Relaxed);
+    }
+
+    fn has_vga_window(&self) -> bool {
+        self.block.vga_window.load(Ordering::Relaxed)
     }
 
     /// `len` bytes at `start`, or `None` where `contains` is false.
@@ -652,6 +683,26 @@ mod tests {
         assert_eq!((low_ram_end(GIB), high_ram_end(GIB)), (GIB, 0));
         // Exactly 3 GiB has no high RAM: the buffer ends where the hole starts.
         assert_eq!(high_ram_end(3 * GIB), 0);
+    }
+
+    #[test]
+    fn the_vga_window_is_not_ram_once_set_and_the_text_window_still_is() {
+        let ram = GuestRam::zeroed(0x20_0000).unwrap();
+        assert!(ram.contains(VGA_WINDOW_START, 1));
+        ram.set_vga_window(true);
+        assert!(!ram.contains(VGA_WINDOW_START, 1));
+        assert!(
+            !ram.contains(VGA_WINDOW_START - 1, 2),
+            "straddling its start"
+        );
+        assert!(!ram.contains(VGA_WINDOW_END - 1, 1));
+        assert!(ram.contains(VGA_WINDOW_END, 0x1000));
+        assert!(ram.contains(VGA_WINDOW_START - 0x1000, 0x1000));
+        let rebooted = ram.zeroed_again().unwrap();
+        assert!(
+            !rebooted.contains(VGA_WINDOW_START, 1),
+            "a reboot keeps the window"
+        );
     }
 
     #[test]
