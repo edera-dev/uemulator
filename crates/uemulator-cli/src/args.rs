@@ -159,6 +159,10 @@ pub struct HardwareArgs {
     /// disks: the guest sees them in order (vda, vdb, ...)
     #[arg(long, value_name = "PATH[,ro]")]
     disk: Vec<String>,
+    /// Attach an ISO image as a CD-ROM drive (read-only). With --firmware bios the first one is
+    /// booted first when it is bootable (El Torito, no emulation). Repeat for more drives
+    #[arg(long, value_name = "PATH")]
+    pub cdrom: Vec<std::path::PathBuf>,
     /// Add a NIC. Repeat for more. Give it a host side with the `--network-link-*` option that
     /// follows it
     #[arg(long, value_enum, value_name = "MODEL")]
@@ -224,6 +228,11 @@ pub struct HardwareArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub iommu: Option<bool>,
+    /// Give the guest ACPI tables (RSDP, FADT, MADT, DSDT...); `--acpi=false` leaves them out, so
+    /// the guest finds a legacy PC: the PIC and PIT, no I/O APIC [default: true]
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
+        value_name = "BOOL")]
+    pub acpi: Option<bool>,
     /// Add a TPM 2.0 (CRB interface, ACPI TPM2 table). The UEFI firmware measures the boot into
     /// it and hands the event log to the OS; it does PCRs, hashing and random numbers, not keys
     /// or sealing. `--tpm=false` takes it out again
@@ -635,6 +644,9 @@ pub struct Settings {
     pub jit_cache_size: Option<usize>,
     pub disable_rng: bool,
     pub iommu: bool,
+    /// `None` is the library's default (on).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acpi: Option<bool>,
     pub tpm: bool,
     pub secure_boot: bool,
     pub gpu: bool,
@@ -651,6 +663,9 @@ pub struct Settings {
     // The arrays come last: TOML wants every plain value before the first table.
     pub consoles: Vec<ConsoleArg>,
     pub disks: Vec<DiskSpec>,
+    /// ISO images, absolute paths.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cdroms: Vec<std::path::PathBuf>,
     pub networks: Vec<Nic>,
 }
 
@@ -756,6 +771,9 @@ impl Settings {
         if let Some(iommu) = hardware.iommu {
             self.iommu = iommu;
         }
+        if hardware.acpi.is_some() {
+            self.acpi = hardware.acpi;
+        }
         if let Some(tpm) = hardware.tpm {
             self.tpm = tpm;
         }
@@ -777,6 +795,12 @@ impl Settings {
             self.no_reboot = no_reboot;
         }
         self.disks.extend(new_disks);
+        self.cdroms.extend(
+            hardware
+                .cdrom
+                .iter()
+                .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone())),
+        );
         self.networks.extend(hardware.nics.iter().cloned());
         self.consoles.extend(hardware.console.iter().copied());
     }
@@ -1080,6 +1104,7 @@ mod tests {
             jit_cache_size: Some(256),
             disable_rng: true,
             iommu: true,
+            acpi: Some(false),
             tpm: true,
             secure_boot: true,
             gpu: true,
@@ -1088,6 +1113,7 @@ mod tests {
             jit_cache_file: None,
             consoles: vec![ConsoleArg::Virtio, ConsoleArg::Serial],
             disks: vec![disk("/x/disk-0.img", false), disk("/y.iso", true)],
+            cdroms: vec!["/z/install.iso".into()],
             networks: vec![
                 Nic {
                     model: NetModel::Virtio,

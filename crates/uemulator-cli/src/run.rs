@@ -285,6 +285,11 @@ fn build_config(
             .map_err(|e| format!("open disk {path}: {e}"))?;
         cfg = cfg.disk(Disk::from_backend(backend));
     }
+    for path in &settings.cdroms {
+        let iso = Disk::open(path, true)
+            .map_err(|e| format!("open CD-ROM image {}: {e}", path.display()))?;
+        cfg = cfg.cdrom(iso);
+    }
     for index in 0..settings.networks.len() {
         cfg = cfg.net(guest_mac(index));
     }
@@ -317,6 +322,7 @@ fn build_config(
     cfg = cfg
         .reboot(!settings.no_reboot)
         .iommu(settings.iommu)
+        .acpi(settings.acpi.unwrap_or(true))
         .tpm(settings.tpm)
         .secure_boot(settings.secure_boot);
     if let Some(cpus) = settings.cpus {

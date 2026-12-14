@@ -37,6 +37,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 - [19-uefi-firmware.md](plans/19-uefi-firmware.md): the built-in UEFI firmware, its handoff page and key-value store.
 - [19-uefi-default-kernel-boot-plan.md](plans/19-uefi-default-kernel-boot-plan.md): its implementation plan for making UEFI the default firmware and booting `--kernel` through it, task by task (done).
 - [17-bios.md](plans/17-bios.md): BIOS services as host code, and booting a disk's boot sector.
+- [41-windows-xp.md](plans/41-windows-xp.md): machine bases (`--base legacy|modern|virtio`) and per-backend device choices; installing Windows XP from its CD on the legacy base and Windows 11 on the modern one, milestone by milestone (in progress).
 - [18-xen-dom0.md](plans/18-xen-dom0.md): bringing up a Xen dom0 on the emulated AMD machine, step by step.
 - [26-tpm-secure-boot.md](plans/26-tpm-secure-boot.md): the TPM 2.0 (keys, sessions, NV, persistence), measured boot and the event log, Secure Boot with Microsoft's keys.
 

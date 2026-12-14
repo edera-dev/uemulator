@@ -209,6 +209,9 @@ pub(crate) const INPUT_FUNCTIONS: usize = 2;
 #[derive(Default)]
 pub(crate) struct DevConfig {
     pub disks: Vec<Disk>,
+    /// CD-ROM images. Only the BIOS reads them so far (`cpu::bios`, El Torito and `int 13h`
+    /// drive E0h); the guest's own drivers do not see them yet.
+    pub cdroms: Vec<Disk>,
     /// MAC address and the host side of the frame channel, one entry per NIC.
     pub nets: Vec<([u8; 6], NetHandle)>,
     /// One virtio-console function per handle. The UART stays on the `Devices::new` console
@@ -263,6 +266,10 @@ pub(crate) struct Devices {
     system_control_port_a: u8,
     reset_control: u8,
     pci: PciHost,
+    /// `DevConfig::cdroms`. Host handles: a snapshot cannot carry them (BIOS boots, the only
+    /// reader, refuse snapshots anyway).
+    #[snapshot(skip)]
+    cdroms: Vec<Disk>,
     kv: Option<KvDevice>,
     tpm: Option<TpmCrb>,
     /// One local APIC per vCPU, indexed by vCPU number (which is also the APIC id it starts with).
@@ -440,6 +447,7 @@ impl Devices {
             pci: PciHost::new(virtio_devices)
                 .with_iommu(cfg.iommu)
                 .with_passthrough(cfg.passthrough),
+            cdroms: cfg.cdroms,
             kv: cfg.key_value_store.map(KvDevice::new),
             tpm: cfg.tpm.map(|config| TpmCrb::new(config, 0)),
             lapics: (0..cfg.cpus.max(1) as u32).map(Lapic::new).collect(),
@@ -542,6 +550,18 @@ impl Devices {
     #[cfg(not(freestanding))]
     pub fn disk_backend(&mut self, index: usize) -> Option<&mut dyn crate::disk::BlockBackend> {
         self.pci.disk_backend(index)
+    }
+
+    /// How many CD-ROMs; the BIOS numbers them from E0h.
+    #[cfg(not(freestanding))]
+    pub fn cdrom_count(&self) -> usize {
+        self.cdroms.len()
+    }
+
+    /// The storage of the `index`-th CD-ROM.
+    #[cfg(not(freestanding))]
+    pub fn cdrom_backend(&mut self, index: usize) -> Option<&mut dyn crate::disk::BlockBackend> {
+        Some(self.cdroms.get_mut(index)?.backend.as_mut())
     }
 
     pub fn state(&self, now: u64) -> String {

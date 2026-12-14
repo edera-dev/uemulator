@@ -295,9 +295,10 @@ enum AdvancedCmd {
     /// enters any bzImage directly. With `--hypervisor` the firmware boots Xen and the kernel
     /// becomes its dom0.
     Boot {
-        /// Linux bzImage
+        /// Linux bzImage. Without one, `--firmware bios` or `uefi` boots the machine's CD-ROM or
+        /// disks
         #[arg(long)]
-        kernel: PathBuf,
+        kernel: Option<PathBuf>,
         /// Initial ramdisk
         #[arg(long)]
         initramfs: Option<PathBuf>,
@@ -1025,9 +1026,32 @@ fn advanced_command(cmd: AdvancedCmd) -> Result<ExitReason, String> {
                     cmdline: hypervisor_cmdline.clone(),
                 }),
             };
+            let settings = settings_of(&hardware, &linux)?;
+            let Some(kernel) = kernel else {
+                return match firmware {
+                    _ if initramfs.is_some() || hypervisor.is_some() => {
+                        Err("--initramfs and --hypervisor need a --kernel".into())
+                    }
+                    args::Firmware::Bios => run::run_disk(&settings, &runtime),
+                    args::Firmware::Uefi => run::run_uefi(
+                        Vec::new(),
+                        None,
+                        None,
+                        &settings,
+                        &runtime,
+                        None,
+                        &firmware::NvramSetup {
+                            secure_boot: secure_boot_change,
+                            ..firmware::NvramSetup::default()
+                        },
+                    ),
+                    args::Firmware::None => {
+                        Err("--firmware none boots a --kernel; give one".into())
+                    }
+                };
+            };
             let kernel_image = read(&kernel)?;
             let initramfs_image = initramfs.as_ref().map(read).transpose()?;
-            let settings = settings_of(&hardware, &linux)?;
             match firmware {
                 args::Firmware::Uefi => run::run_uefi(
                     kernel_image,
@@ -1226,7 +1250,7 @@ mod tests {
     }
 
     struct Advanced {
-        kernel: PathBuf,
+        kernel: Option<PathBuf>,
         initramfs: Option<PathBuf>,
         hardware: HardwareArgs,
         linux: LinuxArgs,
@@ -1344,7 +1368,7 @@ mod tests {
     #[test]
     fn usage_errors_exit_one_not_clap_default_two() {
         for args in [
-            &["advanced", "boot"][..],
+            &["advanced", "boot", "--memory", "x"][..],
             &["quick", "create", "m"],
             &["quick", "create", "m", "--install", "ubuntu"],
             &["nope"],
@@ -1434,25 +1458,28 @@ mod tests {
     }
 
     #[test]
-    fn advanced_boot_requires_a_kernel() {
-        assert_eq!(
-            error_kind(&["advanced", "boot"]),
-            ErrorKind::MissingRequiredArgument
-        );
-        assert_eq!(
-            error_kind(&["advanced", "boot", "--initramfs", "i"]),
-            ErrorKind::MissingRequiredArgument
-        );
+    fn advanced_boot_without_a_kernel_boots_the_disks_except_under_none() {
+        let boot = advanced_boot(&["advanced", "boot", "--firmware", "bios"]);
+        assert_eq!(boot.kernel, None);
         assert_eq!(
             error_kind(&["advanced", "boot", "--kernel"]),
             ErrorKind::InvalidValue
         );
+        for args in [
+            &["advanced", "boot", "--firmware", "none"][..],
+            &["advanced", "boot", "--firmware", "bios", "--initramfs", "i"],
+        ] {
+            let Cmd::Advanced { cmd } = parse(args).unwrap().cmd else {
+                panic!("expected advanced boot");
+            };
+            assert!(advanced_command(cmd).is_err(), "{args:?}");
+        }
     }
 
     #[test]
     fn advanced_boot_with_only_a_kernel_chooses_nothing() {
         let boot = advanced_boot(&["advanced", "boot", "--kernel", "bz"]);
-        assert_eq!(boot.kernel, PathBuf::from("bz"));
+        assert_eq!(boot.kernel, Some(PathBuf::from("bz")));
         assert_eq!(boot.initramfs, None);
         let hardware = &boot.hardware;
         assert_eq!(hardware.memory, None);

@@ -28,6 +28,7 @@ use super::flags::{CF, IF, ZF};
 use super::modes::real_mode_segment;
 use super::*;
 use crate::boot::{e820_map, e820_map_with_acpi};
+use crate::dev::Devices;
 use crate::dev::pci::{CONFIG_ADDRESS_PORT, CONFIG_DATA_PORT};
 use crate::machine::ExitReason;
 
@@ -251,6 +252,33 @@ fn pci_config_address(bus_devfn: u16, register: u16) -> u32 {
     ENABLE | (bus_devfn as u32) << BUS_DEVFN_SHIFT | (register & 0xfc) as u32
 }
 
+#[path = "bios_cdrom.rs"]
+mod cdrom;
+
+/// A BIOS drive: a disk (80h and up) or a CD-ROM (`cdrom::FIRST_CDROM_DRIVE` and up), by its
+/// index among its kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drive {
+    Fixed(usize),
+    Cdrom(usize),
+}
+
+impl Drive {
+    fn sector_bytes(self) -> usize {
+        match self {
+            Drive::Fixed(_) => SECTOR_BYTES,
+            Drive::Cdrom(_) => cdrom::CD_SECTOR_BYTES,
+        }
+    }
+
+    fn backend(self, devices: &mut Devices) -> Option<&mut dyn crate::disk::BlockBackend> {
+        match self {
+            Drive::Fixed(index) => devices.disk_backend(index),
+            Drive::Cdrom(index) => devices.cdrom_backend(index),
+        }
+    }
+}
+
 /// What the BIOS remembers between calls.
 pub(crate) struct Bios {
     /// Keys read from the console that no `int 16h` has taken yet, as key words (scan code in
@@ -262,6 +290,10 @@ pub(crate) struct Bios {
     row: u8,
     column: u8,
     drives: usize,
+    /// CD-ROMs, numbered from `cdrom::FIRST_CDROM_DRIVE`. They are not in the BDA's disk count.
+    cdroms: usize,
+    /// What `bios_boot` started from a CD, for `int 13h` AH=4Bh.
+    cdrom_boot: Option<cdrom::BootImage>,
     /// End of the flat RAM buffer, which is past the PCI hole when there is RAM above 4 GiB.
     ram_top: u64,
     /// `boot::load_bios` put the ACPI tables at `acpi::REGION_BASE`: E820 reports them as ACPI
@@ -407,7 +439,10 @@ impl Cpu {
     /// leaves them when it hands over to the boot loader. Needs the devices to exist.
     /// `acpi_tables` says the ACPI tables are already in RAM, for the memory map.
     pub(crate) fn bios_install(&mut self, acpi_tables: bool) {
-        let drives = self.dev.lock().disk_count();
+        let (drives, cdroms) = {
+            let mut devices = self.dev.lock();
+            (devices.disk_count(), devices.cdrom_count())
+        };
         let ram_top = self.ram.len() as u64;
         self.bios = Some(Box::new(Bios {
             keys: VecDeque::new(),
@@ -415,6 +450,8 @@ impl Cpu {
             row: 0,
             column: 0,
             drives,
+            cdroms,
+            cdrom_boot: None,
             ram_top,
             acpi_tables,
         }));
@@ -511,9 +548,13 @@ impl Cpu {
         );
     }
 
-    /// Loads the first sector of the first disk at 0000:7C00 and starts it with DL = 0x80, the
-    /// way `int 19h` does. A disk without the boot signature is "no bootable device".
+    /// Starts the first CD-ROM's El Torito boot image if it has one; otherwise loads the first
+    /// sector of the first disk at 0000:7C00 and starts it with DL = 0x80, the way `int 19h`
+    /// does. A disk without the boot signature is "no bootable device".
     pub(crate) fn bios_boot(&mut self) {
+        if self.bios_boot_cdrom() {
+            return;
+        }
         let mut sector = [0u8; SECTOR_BYTES];
         let loaded = self
             .dev
@@ -525,19 +566,26 @@ impl Cpu {
             return;
         }
         self.store(BOOT_SECTOR_ADDRESS, &sector);
+        self.bios_start_boot_code(0, BOOT_SECTOR_ADDRESS as u16, FIRST_FIXED_DRIVE);
+    }
+
+    /// Enters boot code at `segment:offset` in real mode the way a BIOS hands over: `drive` in
+    /// DL, every other register and data segment zero, the stack just under 0000:7C00,
+    /// interrupts on.
+    fn bios_start_boot_code(&mut self, segment: u16, offset: u16, drive: u8) {
         self.gpr = [0; 16];
-        self.gpr[RDX] = FIRST_FIXED_DRIVE as u64;
+        self.gpr[RDX] = drive as u64;
         self.set_stack_pointer(BOOT_SECTOR_ADDRESS);
         let code = self.seg[SEG_CS];
         self.seg[SEG_CS] = Seg {
-            sel: 0,
-            base: 0,
+            sel: segment,
+            base: (segment as u64) << 4,
             ..code
         };
         for index in [SEG_ES, SEG_SS, SEG_DS, SEG_FS, SEG_GS] {
             self.seg[index] = real_mode_segment(0, 0);
         }
-        self.rip = BOOT_SECTOR_ADDRESS;
+        self.rip = offset as u64;
         self.materialize_lazy_flags();
         self.eflags |= IF;
     }
@@ -1015,25 +1063,33 @@ impl Cpu {
         Some((cylinders, GEOMETRY_HEADS, GEOMETRY_SECTORS))
     }
 
-    /// The disk index of a BIOS drive number, if there is such a disk.
-    fn bios_drive(&self, drive: u8) -> Option<usize> {
+    /// The disk or CD-ROM a BIOS drive number names, if there is one.
+    fn bios_drive(&self, drive: u8) -> Option<Drive> {
+        let bios = self.bios.as_ref()?;
+        if let Some(index) = drive.checked_sub(cdrom::FIRST_CDROM_DRIVE) {
+            return (usize::from(index) < bios.cdroms).then_some(Drive::Cdrom(index.into()));
+        }
         let index = drive.checked_sub(FIRST_FIXED_DRIVE)? as usize;
-        (index < self.bios.as_ref()?.drives).then_some(index)
+        (index < bios.drives).then_some(Drive::Fixed(index))
     }
 
-    /// Reads or writes `count` sectors from `lba` of disk `index` to or from guest memory at
+    /// Reads or writes `count` sectors from `lba` of `drive` to or from guest memory at
     /// `linear`. Returns the BIOS status.
     fn disk_transfer(
         &mut self,
-        index: usize,
+        drive: Drive,
         lba: u64,
         count: u64,
         linear: u64,
         write: bool,
     ) -> u8 {
-        let bytes = count as usize * SECTOR_BYTES;
+        if write && matches!(drive, Drive::Cdrom(_)) {
+            return STATUS_WRITE_PROTECTED;
+        }
+        let sector_bytes = drive.sector_bytes();
+        let bytes = count as usize * sector_bytes;
         let range = lba
-            .checked_mul(SECTOR_BYTES as u64)
+            .checked_mul(sector_bytes as u64)
             .and_then(|start| Some((start, start.checked_add(bytes as u64)?)));
         let outgoing = match write {
             true => match self.peek(linear, bytes) {
@@ -1044,7 +1100,7 @@ impl Cpu {
         };
         let buffer = {
             let mut devices = self.dev.lock();
-            let Some(disk) = devices.disk_backend(index) else {
+            let Some(disk) = drive.backend(&mut devices) else {
                 return STATUS_BAD_COMMAND;
             };
             let Some((start, end)) = range.filter(|(_, end)| *end <= disk.len()) else {
@@ -1081,8 +1137,12 @@ impl Cpu {
         if function == 0x00 {
             return self.succeed();
         }
-        let Some(index) = self.bios_drive(self.dl()) else {
+        let Some(drive) = self.bios_drive(self.dl()) else {
             return self.fail(STATUS_BAD_COMMAND);
+        };
+        let index = match drive {
+            Drive::Fixed(index) => index,
+            Drive::Cdrom(index) => return self.bios_cdrom_disk(function, index),
         };
         match function {
             // Status of the last operation.
@@ -1100,7 +1160,7 @@ impl Cpu {
                 }
                 let lba = (cylinder * GEOMETRY_HEADS + head) * GEOMETRY_SECTORS + (sector - 1);
                 let linear = self.real_address(SEG_ES, self.reg16(RBX));
-                match self.disk_transfer(index, lba, count, linear, function == 0x03) {
+                match self.disk_transfer(drive, lba, count, linear, function == 0x03) {
                     STATUS_OK => self.succeed(),
                     status => {
                         self.set_al(0);
@@ -1139,14 +1199,14 @@ impl Cpu {
                 self.succeed();
                 self.set_ah(EDD_VERSION_3);
             }
-            0x42 | 0x43 => self.bios_extended_transfer(index, function == 0x43),
+            0x42 | 0x43 => self.bios_extended_transfer(drive, function == 0x43),
             0x48 => self.bios_drive_parameters(index),
             _ => self.fail(STATUS_BAD_COMMAND),
         }
     }
 
     /// `int 13h` AH=42h/43h: the disk address packet at DS:SI says what to move.
-    fn bios_extended_transfer(&mut self, index: usize, write: bool) {
+    fn bios_extended_transfer(&mut self, drive: Drive, write: bool) {
         let packet = self.real_address(SEG_DS, self.reg16(RSI));
         let Some(header) = self.peek(packet, EDD_PACKET_BYTES) else {
             return self.fail(STATUS_BAD_COMMAND);
@@ -1167,7 +1227,7 @@ impl Cpu {
         } else {
             ((segment as u64) << 4) + offset as u64
         };
-        match self.disk_transfer(index, lba, count, linear, write) {
+        match self.disk_transfer(drive, lba, count, linear, write) {
             STATUS_OK => {
                 self.succeed();
             }

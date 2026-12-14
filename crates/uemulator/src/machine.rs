@@ -230,6 +230,7 @@ pub struct MachineConfig {
     cpus: usize,
     smt: bool,
     disks: Vec<Disk>,
+    cdroms: Vec<Disk>,
     net_macs: Vec<[u8; 6]>,
     consoles: Vec<ConsoleKind>,
     display: DisplayMode,
@@ -284,6 +285,7 @@ impl Default for MachineConfig {
             cpus: MIN_CPUS,
             smt: true,
             disks: Vec::new(),
+            cdroms: Vec::new(),
             net_macs: Vec::new(),
             consoles: Vec::new(),
             display: DisplayMode::None,
@@ -419,6 +421,14 @@ impl MachineConfig {
     /// (`vda`, `vdb`, ...).
     pub fn disk(mut self, disk: Disk) -> Self {
         self.disks.push(disk);
+        self
+    }
+
+    /// Adds a CD-ROM drive holding this ISO 9660 image (2048-byte sectors). With `boot_disk` the
+    /// BIOS boots the first one first when it carries an El Torito no-emulation boot image, and
+    /// serves it to `int 13h` as drive E0h (`docs/plans/41-windows-xp.md`).
+    pub fn cdrom(mut self, disk: Disk) -> Self {
+        self.cdroms.push(disk);
         self
     }
 
@@ -1188,6 +1198,8 @@ impl crate::disk::BlockBackend for ShadowDisk {
 fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConfig, ConsoleHandle) {
     let twin_uart = ConsoleHandle::default();
     let devices = DevConfig {
+        // Only the BIOS reads CD-ROMs, and verify refuses BIOS boots.
+        cdroms: Vec::new(),
         disks: main
             .disks
             .iter_mut()
@@ -1397,6 +1409,9 @@ impl Vcpu {
             self.ram = ram;
             self.devcfg = DevConfig {
                 disks: finished.disks,
+                // A reboot is only taken through firmware that does not read CD-ROMs: under the
+                // BIOS, a guest reset ends the run.
+                cdroms: Vec::new(),
                 nets: image.nets.clone(),
                 virtio_consoles: image.virtio_consoles.clone(),
                 iommu: image.iommu,
@@ -2073,8 +2088,10 @@ impl EmulatedMachine {
                         .into(),
                 ));
             }
-            if disk_count == 0 {
-                return Err(Error::BadConfig("boot_disk needs a disk".into()));
+            if disk_count == 0 && cfg.cdroms.is_empty() {
+                return Err(Error::BadConfig(
+                    "boot_disk needs a disk or a CD-ROM".into(),
+                ));
             }
             if cfg.verify {
                 return Err(Error::BadConfig(
@@ -2153,6 +2170,7 @@ impl EmulatedMachine {
         });
         let devcfg = DevConfig {
             disks: cfg.disks,
+            cdroms: core::mem::take(&mut cfg.cdroms),
             nets,
             virtio_consoles,
             iommu: cfg.iommu,
