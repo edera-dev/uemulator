@@ -71,6 +71,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 - [38-qemu-fork-lessons.md](plans/38-qemu-fork-lessons.md): lessons from the QEMU TCG fork in `../ext/qemu-workspace`, triaged against this JIT: ported, already here, measured and deferred, or not applicable, with the fork's numbers and the hazards checked.
 - [39-vector-jit.md](plans/39-vector-jit.md): vector instructions on the host's vector unit on every backend: the lane engine, host-exact floating point and its domain, AES/CLMUL, the vector register cache, benchmarks, what was measured and dropped, what is open.
 - [40-jit-persistence.md](plans/40-jit-persistence.md): the persistent JIT translation cache: content-keyed blocks relocated on load, the file per machine and its size, the CLI, UEFI and Apple settings, warm against cold boots, and why the WebAssembly build has none.
+- [42-legacy-jit.md](plans/42-legacy-jit.md): compiling 16- and 32-bit guest code: JIT modes keyed into the block cache, block ends, addressing, stack and EIP outside 64-bit mode, staged from flat 32-bit protected mode (Windows NT, 32-bit Linux, compatibility mode) to segmented, real and virtual-8086 code.
 - [30-gdb-stub.md](plans/30-gdb-stub.md): the GDB remote stub, a sans-I/O protocol engine in the library that gdb and lldb attach to.
 - [`CLAUDE.md`](../CLAUDE.md): the project's test rules and the real-guest checks to run after touching particular subsystems.
 
