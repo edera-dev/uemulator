@@ -109,6 +109,17 @@ Coverage after stage 1, from the helper histogram of a boot plus a busybox workl
 
 What is left is mostly rep string instructions, port I/O, pushf, cli/sti, invlpg, iret and cmpxchg8b. Before the lowerings the helper histogram (`--debug`) was dominated by 32-bit-addressed mov, lea and movzx, register ALU and jcc; FS operands were negligible on Linux (Windows uses FS far more: measure on XP before stage 2).
 
+The WebAssembly build under Node 26 (`node hack/wasm/boot.mjs --firmware none --memory 512 --serial --cmdline "console=ttyS0 rdinit=/bin/sh" --until "Run /bin/sh"`, the same kernel): 189.0 s with 32-bit code interpreted, 5.3 s with `Flat32` blocks (35x).
+
+Windows XP Professional SP3's text-mode setup (the IDE, ATAPI, VGA and i8042 devices of `41`, `--firmware bios --disk-bus ide --i8042 --vga --acpi=false -m 512`, keys typed through to a quick NTFS format of a new 4 GiB partition), 300 s each from start, on an Apple Silicon host:
+
+| lowered | instructions retired | interpreted per million | format at 300 s |
+|---|---|---|---|
+| + FS/GS, strings without rep | 9.94e9 | 15514 | 9% |
+| + cli/sti, pushf, jecxz, xchg r8, SSE moves and movntps | 15.87e9 | 399 | 16% |
+
+cli and sti were 130 of the 154 million interpreted instructions, movntps 16 million. What is left is far `retf`, `repe cmpsb`/`repne scasb`, popf, `lock cmpxchg8b`, rep movs/stos, port I/O and `mov sreg`.
+
 ## Open
 
 - Whether `Flat32` should require DS/ES flatness, or check them per access as stage 3 will: a null DS in ring 3 is legal until used.
