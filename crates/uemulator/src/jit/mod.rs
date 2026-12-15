@@ -244,6 +244,9 @@ mod stub {
             Jit
         }
         pub fn invalidate_page(&self, _ppn: u64, _flags: &crate::ram::CodePages) {}
+        pub fn write_misses_code(&self, _pa: u64, _len: usize) -> bool {
+            false
+        }
         pub fn set_ordered_memory(&mut self, _on: bool) {}
         pub fn set_persistent_cache(
             &self,
