@@ -465,8 +465,8 @@ fn invalid_in_long_mode(opcode: u8) -> bool {
     )
 }
 
-/// Decodes in 64-bit mode, which is the only mode the JIT compiles and the one most tests use.
-#[cfg(any(test, feature = "jit"))]
+/// Decodes in 64-bit mode, the one most tests use.
+#[cfg(test)]
 pub(crate) fn decode(bytes: &[u8]) -> Result<Insn, DecodeErr> {
     decode_in_mode(bytes, CodeMode::Long64)
 }

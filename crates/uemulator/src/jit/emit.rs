@@ -4204,6 +4204,10 @@ impl<'a> Gen<'a> {
     /// `helper`. 8- and 16-bit forms need partial-register merging (`write_reg`) and are lowered
     /// only where an arm says so; the rest go to the interpreter.
     fn try_inline(&mut self, index: usize, rip: u64, next_rip: u64) -> bool {
+        // Outside 64-bit mode only the forms checked for it (docs/plans/42-legacy-jit.md).
+        if !inlinable_in_mode(&self.insns[index]) {
+            return false;
+        }
         let insn: Insn = self.insns[index];
         self.skip_flag_record = !self.flag_record_needed[index];
         let insn_index = index as u32;
@@ -5198,6 +5202,9 @@ impl<'a> Gen<'a> {
             return false;
         }
         let (first, second) = (self.insns[index], self.insns[index + 1]);
+        if !inlinable_in_mode(&first) || !inlinable_in_mode(&second) {
+            return false;
+        }
         let push = match (stack_pair_kind(&first), stack_pair_kind(&second)) {
             (Some(a), Some(b)) if a == b => a == StackPair::Push,
             _ => return false,

@@ -83,6 +83,7 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
             if cpu.block_exit_requested
                 || cpu.debug_slow_path()
                 || (is_memory_string(insn) && cpu.rip == rip)
+                || left_jit_mode(cpu, insn)
             {
                 STATUS_EXIT_REQUESTED
             } else {
@@ -94,6 +95,24 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
             STATUS_EXCEPTION
         }
     }
+}
+
+/// Whether `insn`, just run by the interpreter from a block compiled outside 64-bit mode, left the
+/// JIT mode the block was compiled for (a segment load, a far transfer, a mode switch). Every
+/// instruction that can do that ends the block (`ends_block`) and returns to the run loop, which
+/// looks the next block up under the new mode; this is the safety net for one that was missed,
+/// and tests panic on it so the list gets fixed. 64-bit blocks need no net: the instructions
+/// that leave 64-bit mode have always ended blocks.
+fn left_jit_mode(cpu: &Cpu, insn: &Insn) -> bool {
+    if insn.mode == CodeMode::Long64 {
+        return false;
+    }
+    let left = cpu.jit_mode().map(|mode| mode.code_tag()) != Some(cpu.jit_code_tag);
+    #[cfg(test)]
+    if left && !ends_block(insn) {
+        panic!("{insn:?} left the JIT mode without ending its block");
+    }
+    left
 }
 
 /// `helper_exec` as the aarch64 blocks call it: `pair` is the `[*const Insn, page offset]`
@@ -546,8 +565,55 @@ pub(crate) fn ends_block(insn: &Insn) -> bool {
         | 0x100
         | 0x101
         | OP_INVALID => true,
+        _ => insn.mode != CodeMode::Long64 && ends_legacy_block(insn),
+    }
+}
+
+/// `pop es`, `pop ss`, `pop ds`: one-byte opcodes that do not exist in 64-bit mode.
+const POP_ES: u16 = 0x07;
+const POP_SS: u16 = 0x17;
+const POP_DS: u16 = 0x1f;
+/// Far `call ptr16:32` and far `jmp ptr16:32`, `into`, and `les`/`lds` (VEX prefixes when they
+/// would have a register operand, which `Insn::vex` then says).
+const CALL_FAR_DIRECT: u16 = 0x9a;
+const JMP_FAR_DIRECT: u16 = 0xea;
+const INTO: u16 = 0xce;
+const LES: u16 = 0xc4;
+const LDS: u16 = 0xc5;
+/// `lss`, `lfs`, `lgs`.
+const LSS: u16 = 0x1b2;
+const LFS: u16 = 0x1b4;
+const LGS: u16 = 0x1b5;
+const SYSENTER: u16 = 0x134;
+const SYSEXIT: u16 = 0x135;
+
+/// What else ends a block outside 64-bit mode: everything that can change a segment register,
+/// the mode or the privilege level there and is not already in `ends_block`'s 64-bit list
+/// (`mov sreg`, `pop fs/gs`, `iret`, `retf`, far `call`/`jmp` through memory, `int`, the control
+/// registers). The run loop must look the next block up under the new mode
+/// (`docs/plans/42-legacy-jit.md`).
+fn ends_legacy_block(insn: &Insn) -> bool {
+    match insn.op {
+        POP_ES | POP_SS | POP_DS | CALL_FAR_DIRECT | JMP_FAR_DIRECT | INTO | LSS | LFS | LGS
+        | SYSENTER | SYSEXIT => true,
+        LES | LDS => !insn.vex,
         _ => false,
     }
+}
+
+/// Whether the generators may lower `insn` at all: always in 64-bit mode, by `legacy_inlinable`
+/// outside it.
+pub(crate) fn inlinable_in_mode(insn: &Insn) -> bool {
+    insn.mode == CodeMode::Long64 || legacy_inlinable(insn)
+}
+
+/// Whether the generators may lower `insn`, decoded outside 64-bit mode, with their 64-bit
+/// lowering adjusted for its mode; everything else runs through `helper_exec`. An allow-list,
+/// so a form is compiled only once a differential case in a 32-bit harness covers it
+/// (`jit/diff_legacy.rs`).
+pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
+    let _ = insn;
+    false
 }
 
 /// For each instruction of a block, whether the lazy flags it records must really be stored.
@@ -633,8 +699,9 @@ fn leaves_flags_alone(insn: &Insn) -> bool {
         0xc6 | 0xc7 => insn.md == 3 && insn.reg & 7 == 0,
         // lea only computes an address (its register form is #UD)
         0x8d => insn.md != 3,
-        // movsxd, movzx and movsx from a register
-        0x63 | 0x1b6 | 0x1b7 | 0x1be | 0x1bf => insn.md == 3,
+        // movsxd (arpl outside 64-bit mode, which writes ZF), movzx and movsx from a register
+        0x63 => insn.md == 3 && insn.mode == CodeMode::Long64,
+        0x1b6 | 0x1b7 | 0x1be | 0x1bf => insn.md == 3,
         // cwde/cdqe and cdq/cqo
         0x98 | 0x99 => true,
         _ => false,

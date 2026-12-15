@@ -1,9 +1,9 @@
 //! What differs outside 64-bit mode: how CS selects the decoding mode, segmentation (bases,
 //! limits, real-mode selectors) and the instruction and stack pointer widths.
 //!
-//! 64-bit mode ignores the ES/CS/SS/DS bases and every limit, and the JIT relies on that, so the
-//! JIT only compiles code in `CodeMode::Long64` (`Cpu::run`) and everything here is the
-//! interpreter's business.
+//! 64-bit mode ignores the ES/CS/SS/DS bases and every limit. The JIT compiles 64-bit code and
+//! flat 32-bit code, where those bases are 0 and the limits 4 GiB (`JitMode`,
+//! `docs/plans/42-legacy-jit.md`); everything else here is the interpreter's business.
 
 use super::decode::CodeMode;
 use super::exception::Exception;
@@ -23,6 +23,54 @@ const STACK_MASK_32: u64 = 0xffff_ffff;
 /// Largest offset of a segment whose D/B bit is clear or set, for the expand-down limit check.
 const OFFSET_MAX_16: u64 = 0xffff;
 const OFFSET_MAX_32: u64 = 0xffff_ffff;
+
+/// The modes the JIT compiles code in. A block is compiled for one of them and only runs in it:
+/// `code_tag` goes into its key (`jit/blocks.rs`, `BlockKey`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JitMode {
+    /// 64-bit mode.
+    Long64,
+    /// 32-bit code (protected mode or compatibility mode, not virtual-8086) whose CS, DS, ES and
+    /// SS are flat: base 0, limit 4 GiB, so a linear address is the 32-bit effective address and
+    /// only FS and GS can have a base. Windows NT, 32-bit Linux and 32-bit processes under a
+    /// 64-bit kernel all run like this.
+    Flat32,
+}
+
+/// Far above any physical address and below `jit::blocks::STRADDLER_TAG` (bit 63).
+const FLAT32_CODE_TAG: u64 = 1 << 62;
+/// The limit of a flat segment (4 GiB with the granularity bit).
+const FLAT_LIMIT: u32 = 0xffff_ffff;
+
+impl JitMode {
+    /// What the mode ORs into a block's physical address in its key. 0 for 64-bit mode, so the
+    /// keys of 64-bit code are plain physical addresses as they always were.
+    pub(crate) fn code_tag(self) -> u64 {
+        match self {
+            JitMode::Long64 => 0,
+            JitMode::Flat32 => FLAT32_CODE_TAG,
+        }
+    }
+
+    /// The mode whose `code_tag` is `tag`.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn from_code_tag(tag: u64) -> JitMode {
+        if tag == FLAT32_CODE_TAG {
+            JitMode::Flat32
+        } else {
+            JitMode::Long64
+        }
+    }
+
+    /// The decoding mode of the mode's code.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn code_mode(self) -> CodeMode {
+        match self {
+            JitMode::Long64 => CodeMode::Long64,
+            JitMode::Flat32 => CodeMode::Bits32,
+        }
+    }
+}
 
 /// A data segment as real mode and virtual-8086 mode load it: present, writable, 64 KiB, with the
 /// descriptor-privilege-level the caller passes (3 in virtual-8086 mode).
@@ -50,6 +98,39 @@ impl Cpu {
         } else {
             CodeMode::Bits16
         }
+    }
+
+    /// The mode the JIT can compile the code at CS:rip in, or `None` for the interpreter. Asked
+    /// before every block (`uses_jit`), so it must stay cheap. The WebAssembly backend compiles
+    /// only 64-bit code so far.
+    pub(crate) fn jit_mode(&self) -> Option<JitMode> {
+        if self.is_long64() {
+            return Some(JitMode::Long64);
+        }
+        if cfg!(target_arch = "wasm32") {
+            return None;
+        }
+        let cs = &self.seg[SEG_CS];
+        let flat_code = cs.flags & SEG_DEFAULT_BIG != 0
+            && cs.is_code()
+            && cs.present()
+            && cs.base == 0
+            && cs.limit == FLAT_LIMIT;
+        let flat_data = |seg: &Seg| {
+            seg.present()
+                && seg.flags & SEG_NON_SYSTEM != 0
+                && !seg.is_code()
+                && seg.flags & (SEG_TYPE_READ_WRITE | SEG_TYPE_EXPAND_DOWN) == SEG_TYPE_READ_WRITE
+                && seg.base == 0
+                && seg.limit == FLAT_LIMIT
+        };
+        let flat = self.segments_are_protected()
+            && flat_code
+            && self.seg[SEG_SS].flags & SEG_DEFAULT_BIG != 0
+            && flat_data(&self.seg[SEG_SS])
+            && flat_data(&self.seg[SEG_DS])
+            && flat_data(&self.seg[SEG_ES]);
+        flat.then_some(JitMode::Flat32)
     }
 
     /// Protected mode, virtual-8086 mode excluded: the segment checks of the SDM apply only here.
