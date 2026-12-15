@@ -1187,6 +1187,15 @@ mod config {
     }
 
     #[test]
+    fn a_default_machine_has_none_of_the_legacy_pc_devices() {
+        let config = MachineConfig::new();
+        assert!(!config.i8042, "the i8042");
+        assert!(!config.vga, "the VGA");
+        assert!(!config.ide, "the IDE controller");
+        assert!(config.cdroms.is_empty());
+    }
+
+    #[test]
     fn default_and_new_agree() {
         let (a, b) = (MachineConfig::new().reboot(false), MachineConfig::default());
         assert_eq!(

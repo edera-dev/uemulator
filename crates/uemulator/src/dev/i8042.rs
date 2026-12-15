@@ -94,7 +94,7 @@ const OUTPUT_PORT_KEYBOARD_FULL: u8 = 1 << 4;
 const OUTPUT_PORT_AUX_FULL: u8 = 1 << 5;
 
 /// Device replies, keyboard and mouse alike.
-const ACK: u8 = 0xfa;
+pub(crate) const ACK: u8 = 0xfa;
 const RESEND: u8 = 0xfe;
 const BASIC_ASSURANCE_PASSED: u8 = 0xaa;
 const ECHO: u8 = 0xee;
@@ -122,22 +122,22 @@ const KEYBOARD_ID_SECOND_TRANSLATED: u8 = 0x41;
 const SCAN_CODE_SET: u8 = 2;
 
 /// Mouse commands (bytes sent with controller command D4h).
-const MOUSE_SCALING_1_TO_1: u8 = 0xe6;
-const MOUSE_SCALING_2_TO_1: u8 = 0xe7;
-const MOUSE_SET_RESOLUTION: u8 = 0xe8;
-const MOUSE_STATUS: u8 = 0xe9;
+pub(crate) const MOUSE_SCALING_1_TO_1: u8 = 0xe6;
+pub(crate) const MOUSE_SCALING_2_TO_1: u8 = 0xe7;
+pub(crate) const MOUSE_SET_RESOLUTION: u8 = 0xe8;
+pub(crate) const MOUSE_STATUS: u8 = 0xe9;
 const MOUSE_STREAM_MODE: u8 = 0xea;
 const MOUSE_READ_DATA: u8 = 0xeb;
 const MOUSE_RESET_WRAP: u8 = 0xec;
 const MOUSE_WRAP: u8 = 0xee;
 const MOUSE_REMOTE_MODE: u8 = 0xf0;
-const MOUSE_IDENTIFY: u8 = 0xf2;
-const MOUSE_SAMPLE_RATE: u8 = 0xf3;
-const MOUSE_ENABLE: u8 = 0xf4;
-const MOUSE_DISABLE: u8 = 0xf5;
-const MOUSE_DEFAULTS: u8 = 0xf6;
+pub(crate) const MOUSE_IDENTIFY: u8 = 0xf2;
+pub(crate) const MOUSE_SAMPLE_RATE: u8 = 0xf3;
+pub(crate) const MOUSE_ENABLE: u8 = 0xf4;
+pub(crate) const MOUSE_DISABLE: u8 = 0xf5;
+pub(crate) const MOUSE_DEFAULTS: u8 = 0xf6;
 const MOUSE_RESEND: u8 = 0xfe;
-const MOUSE_RESET: u8 = 0xff;
+pub(crate) const MOUSE_RESET: u8 = 0xff;
 const MOUSE_ID_STANDARD: u8 = 0x00;
 /// An IntelliMouse (3 buttons and a wheel, 4-byte packets), which a driver unlocks by setting
 /// the sample rate to 200, 100 and 80 in a row.
@@ -147,7 +147,7 @@ const MOUSE_DEFAULT_SAMPLE_RATE: u8 = 100;
 const MOUSE_DEFAULT_RESOLUTION: u8 = 2;
 /// Status byte 0 bits (`MOUSE_STATUS`), and the first byte of a movement packet.
 const MOUSE_STATUS_SCALING_2_TO_1: u8 = 1 << 4;
-const MOUSE_STATUS_ENABLED: u8 = 1 << 5;
+pub(crate) const MOUSE_STATUS_ENABLED: u8 = 1 << 5;
 const MOUSE_STATUS_REMOTE: u8 = 1 << 6;
 const PACKET_ALWAYS_ONE: u8 = 1 << 3;
 const PACKET_X_NEGATIVE: u8 = 1 << 4;
@@ -704,6 +704,25 @@ impl I8042 {
             _ => vec![RESEND],
         };
         self.push(Source::Mouse, &reply);
+    }
+
+    /// A mouse command, and its argument for the two that take one, from the BIOS's
+    /// pointing-device service (`int 15h` C2h). The reply comes straight back instead of through
+    /// the output buffer, where each byte takes `DEVICE_BYTE_NS` that a BIOS call does not wait
+    /// for. Bytes the guest has not read yet stay queued, except across a reset, which drops
+    /// them as it does for the guest's own.
+    #[cfg(not(freestanding))]
+    pub fn bios_mouse_command(&mut self, command: u8, argument: Option<u8>) -> Vec<u8> {
+        let waiting = core::mem::take(&mut self.mouse_queue);
+        self.mouse_command(command);
+        if let (Some(argument), Some(pending)) = (argument, self.mouse_pending.take()) {
+            self.mouse_argument(pending, argument);
+        }
+        let reply = core::mem::replace(&mut self.mouse_queue, waiting);
+        if command == MOUSE_RESET {
+            self.mouse_queue.clear();
+        }
+        reply.into()
     }
 
     fn mouse_argument(&mut self, command: u8, argument: u8) {

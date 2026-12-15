@@ -677,6 +677,14 @@ impl Devices {
         self.pci.disk_backend(index)
     }
 
+    /// A PS/2 mouse command from the BIOS (`I8042::bios_mouse_command`); `None` without an
+    /// i8042.
+    #[cfg(not(freestanding))]
+    pub fn bios_mouse_command(&mut self, command: u8, argument: Option<u8>) -> Option<Vec<u8>> {
+        let ps2 = self.ps2.as_mut()?;
+        Some(ps2.controller.bios_mouse_command(command, argument))
+    }
+
     /// Whether there is an i8042, whose keyboard the BIOS then reads.
     #[cfg(not(freestanding))]
     pub fn has_i8042(&self) -> bool {

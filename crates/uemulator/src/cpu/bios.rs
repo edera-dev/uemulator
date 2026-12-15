@@ -107,6 +107,9 @@ const KEY_BUFFER_START: u16 = 0x1e;
 const KEY_BUFFER_END: u16 = 0x3e;
 /// One serial port, a math coprocessor and an 80x25 colour display, no floppy drive.
 const EQUIPMENT_WORD: u16 = (1 << 9) | (0b10 << 4) | (1 << 1);
+/// Added with an i8042: its PS/2 mouse. NTDETECT looks for a mouse only when this is set, and
+/// without one in its hardware tree Windows XP never starts a mouse driver.
+const EQUIPMENT_POINTING_DEVICE: u16 = 1 << 2;
 const VIDEO_MODE_TEXT_80X25: u8 = 3;
 const TEXT_COLUMNS: u8 = 80;
 const TEXT_ROWS: u8 = 25;
@@ -202,6 +205,30 @@ const STATUS_SECTOR_NOT_FOUND: u8 = 0x04;
 const STATUS_WRITE_FAULT: u8 = 0xcc;
 const STATUS_CONTROLLER_FAILURE: u8 = 0x20;
 const STATUS_NOT_SUPPORTED: u8 = 0x86;
+
+/// `int 15h` AH=C2h, the PS/2 pointing-device service: subfunctions in AL, statuses in AH.
+const FUNCTION_POINTING_DEVICE: u8 = 0xc2;
+const POINTING_ENABLE: u8 = 0x00;
+const POINTING_RESET: u8 = 0x01;
+const POINTING_SAMPLE_RATE: u8 = 0x02;
+const POINTING_RESOLUTION: u8 = 0x03;
+const POINTING_TYPE: u8 = 0x04;
+const POINTING_INITIALIZE: u8 = 0x05;
+const POINTING_EXTENDED: u8 = 0x06;
+const POINTING_HANDLER: u8 = 0x07;
+const POINTING_INVALID_FUNCTION: u8 = 0x01;
+const POINTING_INVALID_INPUT: u8 = 0x02;
+const POINTING_INTERFACE_ERROR: u8 = 0x03;
+/// Sample rates C202h selects by BH.
+const POINTING_SAMPLE_RATES: [u8; 7] = [10, 20, 40, 60, 80, 100, 200];
+/// C203h's resolutions run from 1 to 8 counts per millimetre, BH 0 to 3.
+const POINTING_RESOLUTION_COUNT: u8 = 4;
+/// C205h's packet sizes, in bytes.
+const POINTING_PACKET_SIZES: core::ops::RangeInclusive<u8> = 1..=8;
+/// C206h's BH.
+const POINTING_EXTENDED_STATUS: u8 = 0;
+const POINTING_EXTENDED_SCALING_1_TO_1: u8 = 1;
+const POINTING_EXTENDED_SCALING_2_TO_1: u8 = 2;
 
 // PCI BIOS 2.1 (`int 1ah` AH=B1h), which BIOS-era network boot ROMs such as iPXE use to find
 // their NIC. Status codes in AH; the signature is "PCI " in EDX.
@@ -532,7 +559,8 @@ impl Cpu {
         self.store_u16(BDA_COM1_BASE, UART_DATA_PORT);
         self.store_u16(BDA_EBDA_SEGMENT, EBDA_SEGMENT);
         self.store(EBDA_SEGMENT as u64 * 16, &[EBDA_KIB as u8]);
-        self.store_u16(BDA_EQUIPMENT, EQUIPMENT_WORD);
+        let pointing = if i8042 { EQUIPMENT_POINTING_DEVICE } else { 0 };
+        self.store_u16(BDA_EQUIPMENT, EQUIPMENT_WORD | pointing);
         self.store_u16(BDA_MEMORY_KIB, BASE_MEMORY_KIB);
         for at in [
             BDA_KEY_BUFFER_HEAD,
@@ -1426,6 +1454,7 @@ impl Cpu {
                 };
                 self.bios_memory_map(&map)
             }
+            (FUNCTION_POINTING_DEVICE, _) => self.bios_pointing_device(),
             // Not supported: get configuration, APM, the Intel speed-step and target-mode probes,
             // device wait, keyboard intercept.
             (function, _) => {
@@ -1435,6 +1464,64 @@ impl Cpu {
                 self.fail(STATUS_NOT_SUPPORTED);
             }
         }
+    }
+
+    /// `int 15h` AH=C2h on the i8042's PS/2 mouse. NTDETECT finds the mouse through it.
+    /// Packets are never delivered to a C207h handler (that needs an `int 74h` that calls it),
+    /// which only DOS mouse drivers want; Windows drives the mouse itself once it runs.
+    fn bios_pointing_device(&mut self) {
+        use crate::dev::i8042::{
+            ACK, MOUSE_DEFAULTS, MOUSE_DISABLE, MOUSE_ENABLE, MOUSE_IDENTIFY, MOUSE_RESET,
+            MOUSE_SAMPLE_RATE, MOUSE_SCALING_1_TO_1, MOUSE_SCALING_2_TO_1, MOUSE_SET_RESOLUTION,
+            MOUSE_STATUS,
+        };
+        if !self.bios.as_ref().is_some_and(|bios| bios.i8042) {
+            return self.fail(STATUS_NOT_SUPPORTED);
+        }
+        let function = self.al();
+        let argument = (self.reg16(RBX) >> 8) as u8;
+        let (command, command_argument) = match (function, argument) {
+            (POINTING_ENABLE, 0) => (MOUSE_DISABLE, None),
+            (POINTING_ENABLE, 1) => (MOUSE_ENABLE, None),
+            (POINTING_RESET, _) => (MOUSE_RESET, None),
+            (POINTING_SAMPLE_RATE, index) if (index as usize) < POINTING_SAMPLE_RATES.len() => (
+                MOUSE_SAMPLE_RATE,
+                Some(POINTING_SAMPLE_RATES[index as usize]),
+            ),
+            (POINTING_RESOLUTION, resolution) if resolution < POINTING_RESOLUTION_COUNT => {
+                (MOUSE_SET_RESOLUTION, Some(resolution))
+            }
+            (POINTING_TYPE, _) => (MOUSE_IDENTIFY, None),
+            (POINTING_INITIALIZE, size) if POINTING_PACKET_SIZES.contains(&size) => {
+                (MOUSE_DEFAULTS, None)
+            }
+            (POINTING_EXTENDED, POINTING_EXTENDED_STATUS) => (MOUSE_STATUS, None),
+            (POINTING_EXTENDED, POINTING_EXTENDED_SCALING_1_TO_1) => (MOUSE_SCALING_1_TO_1, None),
+            (POINTING_EXTENDED, POINTING_EXTENDED_SCALING_2_TO_1) => (MOUSE_SCALING_2_TO_1, None),
+            (POINTING_HANDLER, _) => return self.succeed(),
+            (POINTING_ENABLE..=POINTING_EXTENDED, _) => return self.fail(POINTING_INVALID_INPUT),
+            _ => return self.fail(POINTING_INVALID_FUNCTION),
+        };
+        let reply = self
+            .dev
+            .lock()
+            .bios_mouse_command(command, command_argument);
+        let Some(reply) = reply.filter(|reply| reply.first() == Some(&ACK)) else {
+            return self.fail(POINTING_INTERFACE_ERROR);
+        };
+        let byte = |index: usize| reply.get(index).copied().unwrap_or(0);
+        match function {
+            // BH the id, BL the self-test result.
+            POINTING_RESET => self.set_reg16(RBX, (byte(2) as u16) << 8 | byte(1) as u16),
+            POINTING_TYPE => self.set_reg16(RBX, (byte(1) as u16) << 8),
+            POINTING_EXTENDED if command == MOUSE_STATUS => {
+                self.set_reg16(RBX, (self.reg16(RBX) & 0xff00) | byte(1) as u16);
+                self.set_reg16(RCX, (self.reg16(RCX) & 0xff00) | byte(2) as u16);
+                self.set_reg16(RDX, (self.reg16(RDX) & 0xff00) | byte(3) as u16);
+            }
+            _ => {}
+        }
+        self.succeed();
     }
 
     /// `int 15h` AX=E820h: one entry of the memory map per call, EBX continuing.
@@ -1648,6 +1735,91 @@ mod tests {
             Some(&[0][..]),
             "Shift was released"
         );
+    }
+
+    // int 11h; mov bx, ax; hlt
+    const EQUIPMENT: [u8; 5] = [0xcd, 0x11, 0x89, 0xc3, 0xf4];
+    // mov ax, C201h; int 15h; mov dx, ax; mov ax, C204h; int 15h; hlt
+    const MOUSE_RESET_THEN_TYPE: [u8; 13] = [
+        0xb8, 0x01, 0xc2, 0xcd, 0x15, 0x89, 0xc2, 0xb8, 0x04, 0xc2, 0xcd, 0x15, 0xf4,
+    ];
+    // C203h BH=3 (8 counts/mm), C202h BH=6 (200 samples/s), C200h BH=1 (enable), then C206h
+    // BH=0 (status into BL, CL, DL); hlt
+    const MOUSE_CONFIGURE_THEN_STATUS: [u8; 29] = [
+        0xb8, 0x03, 0xc2, 0xb7, 0x03, 0xcd, 0x15, 0xb8, 0x02, 0xc2, 0xb7, 0x06, 0xcd, 0x15, 0xb8,
+        0x00, 0xc2, 0xb7, 0x01, 0xcd, 0x15, 0xb8, 0x06, 0xc2, 0xb7, 0x00, 0xcd, 0x15, 0xf4,
+    ];
+    // mov ax, C201h; int 15h; hlt
+    const MOUSE_RESET: [u8; 6] = [0xb8, 0x01, 0xc2, 0xcd, 0x15, 0xf4];
+    // mov ax, C202h; mov bh, 7; int 15h; hlt
+    const MOUSE_BAD_SAMPLE_RATE: [u8; 8] = [0xb8, 0x02, 0xc2, 0xb7, 0x07, 0xcd, 0x15, 0xf4];
+
+    fn machine_with_i8042(code: &[u8], i8042: bool) -> Harness {
+        let mut harness = Harness::real_with_devices(
+            code,
+            DevConfig {
+                i8042,
+                ..Default::default()
+            },
+        );
+        harness.cpu.bios_install(false);
+        harness
+    }
+
+    #[test]
+    fn the_equipment_word_lists_a_pointing_device_only_with_an_i8042() {
+        for i8042 in [false, true] {
+            let mut harness = machine_with_i8042(&EQUIPMENT, i8042);
+            run_to_halt(&mut harness);
+            let word = harness.cpu.reg16(RBX);
+            assert_eq!(word & EQUIPMENT_POINTING_DEVICE != 0, i8042, "{word:#06x}");
+            assert_eq!(word & !EQUIPMENT_POINTING_DEVICE, EQUIPMENT_WORD);
+        }
+    }
+
+    #[test]
+    fn the_pointing_device_service_resets_and_identifies_the_ps2_mouse() {
+        let mut harness = machine_with_i8042(&MOUSE_RESET_THEN_TYPE, true);
+        run_to_halt(&mut harness);
+        assert!(!carry(&harness), "{}", harness.cpu.dump_regs());
+        assert_eq!(harness.cpu.reg16(RDX) >> 8, 0, "the reset's AH");
+        assert_eq!(
+            harness.cpu.reg16(RBX),
+            0x0000,
+            "a standard mouse's id in BH"
+        );
+        let mut harness = machine_with_i8042(&MOUSE_RESET, true);
+        run_to_halt(&mut harness);
+        assert_eq!(
+            harness.cpu.reg16(RBX),
+            0x00aa,
+            "the reset's id and its self-test byte"
+        );
+    }
+
+    #[test]
+    fn the_pointing_device_service_sets_rate_resolution_and_reporting() {
+        let mut harness = machine_with_i8042(&MOUSE_CONFIGURE_THEN_STATUS, true);
+        run_to_halt(&mut harness);
+        assert!(!carry(&harness), "{}", harness.cpu.dump_regs());
+        assert_ne!(
+            harness.cpu.reg16(RBX) as u8 & crate::dev::i8042::MOUSE_STATUS_ENABLED,
+            0
+        );
+        assert_eq!(harness.cpu.reg16(RCX) as u8, 3, "resolution");
+        assert_eq!(harness.cpu.reg16(RDX) as u8, 200, "sample rate");
+    }
+
+    #[test]
+    fn the_pointing_device_service_refuses_bad_input_and_a_machine_without_a_mouse() {
+        let mut harness = machine_with_i8042(&MOUSE_BAD_SAMPLE_RATE, true);
+        run_to_halt(&mut harness);
+        assert!(carry(&harness));
+        assert_eq!(ah(&harness), POINTING_INVALID_INPUT);
+        let mut harness = machine_with_i8042(&MOUSE_RESET_THEN_TYPE, false);
+        run_to_halt(&mut harness);
+        assert!(carry(&harness));
+        assert_eq!(ah(&harness), STATUS_NOT_SUPPORTED);
     }
 
     fn carry(harness: &Harness) -> bool {
