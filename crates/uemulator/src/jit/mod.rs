@@ -179,6 +179,9 @@ mod diff_flow;
 mod diff_hazards;
 #[cfg(test)]
 mod diff_lanes;
+// The coverage check and the per-mode keying test need a real JIT.
+#[cfg(all(test, feature = "jit"))]
+mod diff_legacy;
 #[cfg(test)]
 mod diff_memory;
 #[cfg(test)]

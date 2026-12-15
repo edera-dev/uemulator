@@ -6,11 +6,49 @@
 use crate::prelude::*;
 
 use crate::cpu::Cpu;
-use crate::cpu::decode::{self, DecodeErr, Insn};
+use crate::cpu::decode::{self, CodeMode, DecodeErr, Insn};
 use crate::cpu::exception::Exception;
 use crate::cpu::mem::AccessKind;
 
 use super::helpers;
+
+/// Linear addresses wrap at 4 GiB outside 64-bit mode.
+const LINEAR_MASK_32: u64 = 0xffff_ffff;
+/// `inc r32` / `dec r32`, one byte each (`40+r`, `48+r`): REX prefixes in 64-bit mode.
+const INC_REG32_FIRST: u16 = 0x40;
+const DEC_REG32_FIRST: u16 = 0x48;
+const DEC_REG32_LAST: u16 = 0x4f;
+/// Group 5 (`ff`): /0 inc, /1 dec.
+const GROUP5: u16 = 0xff;
+const MODRM_MOD_REGISTER: u8 = 3;
+
+/// Rewrites a 32-bit instruction that has an equivalent 64-bit-mode encoding into that encoding,
+/// so the generators' lowering of it applies: the one-byte `inc r32`/`dec r32` become the
+/// `ff /0`/`ff /1` register forms. The interpreter runs both encodings the same way (same
+/// operation, same flags, same length kept in `len`), so `helper_exec` and `--verify` see no
+/// difference.
+fn canonicalize_legacy(insn: &mut Insn) {
+    if insn.mode == CodeMode::Long64 || insn.vex || insn.evex {
+        return;
+    }
+    if (INC_REG32_FIRST..=DEC_REG32_LAST).contains(&insn.op) {
+        let register = (insn.op & 7) as u8;
+        let extension = (insn.op >= DEC_REG32_FIRST) as u8;
+        insn.op = GROUP5;
+        insn.has_modrm = true;
+        insn.md = MODRM_MOD_REGISTER;
+        insn.reg = extension;
+        insn.rm = register;
+        insn.modrm = (MODRM_MOD_REGISTER << 6) | (extension << 3) | register;
+    }
+}
+
+/// Whether decoding goes on past a block-ending instruction: a conditional branch the generators
+/// lower (its taken path is a side exit). One the interpreter runs ends the block (and a 32-bit
+/// branch is lowered only when `helpers::legacy_inlinable` says so).
+fn continues_past_branch(insn: &Insn) -> bool {
+    helpers::is_conditional_branch(insn) && helpers::inlinable_in_mode(insn)
+}
 
 /// Longest block, in guest instructions.
 pub(super) const MAX_INSNS: usize = 48;
@@ -31,10 +69,17 @@ pub(super) const STRADDLER_TAG: u64 = 1 << 63;
 pub(super) const SLOT_BLOCK_BITS: u32 = 24;
 pub(super) const SLOT_BLOCK_MASK: u64 = (1 << SLOT_BLOCK_BITS) - 1;
 
+/// Where `JitMode::code_tag` puts a mode in a physical address: the bits between the largest
+/// physical address and `STRADDLER_TAG`.
+pub(super) const CODE_TAG_MASK: u64 = 0x7f00_0000_0000_0000;
+const _: () = assert!(CODE_TAG_MASK & STRADDLER_TAG == 0);
+
 /// The second-page part of a block's key when its instructions all lie in the first page.
 pub(super) const NO_SECOND_PAGE: u64 = u64::MAX;
 
-/// What identifies a translated block: the physical address of its first instruction, and for a
+/// What identifies a translated block: the physical address of its first instruction (with the
+/// code tag of the JIT mode it was compiled for ORed in, `JitMode::code_tag`: the same bytes are
+/// other instructions in another mode), and for a
 /// block that is one instruction straddling a page boundary the physical page it continues in.
 /// There is deliberately no virtual address: blocks are position independent (`PAGE_BASE` in
 /// `emit.rs`), so every mapping of the same physical code, in any address space, runs the one
@@ -73,7 +118,15 @@ pub(super) struct Decoded {
 /// entry's deadline check. The side exits are what the generators must get right: flags they
 /// clobber deciding one branch are not live for the next (`emit::Gen::jcc`), and an exit pays
 /// icount with the prepayment as of its branch, not the block's end.
-pub(super) fn decode_block(cpu: &mut Cpu, rip: u64, phys_addr: u64) -> Result<Decoded, Exception> {
+///
+/// `mode` is the decoding mode of the block's JIT mode (`JitMode::code_mode`): the same bytes
+/// decode to different instructions in 32-bit code.
+pub(super) fn decode_block(
+    cpu: &mut Cpu,
+    rip: u64,
+    phys_addr: u64,
+    mode: CodeMode,
+) -> Result<Decoded, Exception> {
     let bytes_left_in_page = (PAGE_SIZE - (phys_addr & PAGE_MASK)) as usize;
     let mut insns: Vec<Insn> = Vec::new();
     let mut insn_rips: Vec<u64> = Vec::new();
@@ -87,14 +140,15 @@ pub(super) fn decode_block(cpu: &mut Cpu, rip: u64, phys_addr: u64) -> Result<De
             break;
         }
         let ram_offset = phys_addr as usize + offset;
-        match decode::decode(&cpu.ram[ram_offset..ram_offset + window]) {
-            Ok(insn) => {
+        match decode::decode_in_mode(&cpu.ram[ram_offset..ram_offset + window], mode) {
+            Ok(mut insn) => {
+                canonicalize_legacy(&mut insn);
                 insn_rips.push(entry_rip + offset as u64);
                 offset += insn.len as usize;
                 end_rip = entry_rip + offset as u64;
                 insns.push(insn);
                 let last = insns.last().unwrap();
-                if helpers::ends_block(last) && !helpers::is_conditional_branch(last) {
+                if helpers::ends_block(last) && !continues_past_branch(last) {
                     break;
                 }
             }
@@ -133,11 +187,12 @@ pub(super) fn decode_block(cpu: &mut Cpu, rip: u64, phys_addr: u64) -> Result<De
     let mut pages = vec![phys_addr >> PAGE_SHIFT];
     let mut second_page = NO_SECOND_PAGE;
     if crosses_page {
-        let next_page_phys = cpu.translate(
-            (rip & !PAGE_MASK).wrapping_add(PAGE_SIZE),
-            AccessKind::Exec,
-            false,
-        )?;
+        let mut next_page = (rip & !PAGE_MASK).wrapping_add(PAGE_SIZE);
+        if mode != CodeMode::Long64 {
+            // Linear addresses wrap at 4 GiB outside 64-bit mode.
+            next_page &= LINEAR_MASK_32;
+        }
+        let next_page_phys = cpu.translate(next_page, AccessKind::Exec, false)?;
         pages.push(next_page_phys >> PAGE_SHIFT);
         second_page = next_page_phys & !PAGE_MASK;
     }

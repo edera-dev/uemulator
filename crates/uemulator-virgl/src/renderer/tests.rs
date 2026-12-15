@@ -457,6 +457,29 @@ fn constants_reach_the_fragment_uniform_array() {
     );
 }
 
+/// Mesa sends an indexed draw's first index twice: as `start` and already folded into the index
+/// buffer's offset (`ib.offset = start * index_size` in `virgl_draw_vbo`), so the offset alone
+/// says where the indices are, as virglrenderer reads it. Adding `start` again sent every draw
+/// after the first in a stream buffer to the wrong indices: Mesa's own quads (converted to
+/// indexed triangles), and with them glxgears and Xorg's glamor, lost all but their first quad.
+#[test]
+fn an_indexed_draw_finds_its_indices_at_the_index_buffer_offset_alone() {
+    let mut setup = triangle_setup(CONSTANT_FRAGMENT_SHADER);
+    setup.resource(buffer(21, 64));
+    setup.submit(
+        Stream::default()
+            .command(Opcode::SetIndexBuffer, 0, &[21, 2, 24])
+            .draw(PIPE_PRIM_TRIANGLES, 12, 12, true, 1, 0),
+    );
+    let gl = setup.gl();
+    assert_eq!(
+        gl.count("draw_elements_instanced(4, 12, 0x1403, 24, 1)"),
+        1,
+        "{:#?}",
+        gl.calls
+    );
+}
+
 #[test]
 fn an_indexed_instanced_draw_moves_vertices_by_the_index_bias() {
     let mut setup = triangle_setup(CONSTANT_FRAGMENT_SHADER);

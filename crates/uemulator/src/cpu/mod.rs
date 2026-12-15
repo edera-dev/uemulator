@@ -76,6 +76,8 @@ use decode::Insn;
 use flags::LazyFlagsOp;
 
 pub(crate) use exception::Exception;
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "wasm32")))]
+pub(crate) use exec::EFLAGS_ALWAYS_LOADABLE;
 /// The interpreter's own semantics for the instructions the JIT computes through
 /// `jit::helpers::helper_whole_vector`.
 #[cfg(all(
@@ -524,6 +526,17 @@ pub(crate) struct Cpu {
     /// emitted slow path, cleared by the helper (`jit/helpers.rs`).
     #[snapshot(skip)]
     pub slow_access_insn: u64,
+    /// `JitMode::code_tag` of the mode the running chain of JIT blocks was compiled for, set by
+    /// `step_block`. Blocks of different modes at the same physical address are different blocks
+    /// (`jit/blocks.rs`, `BlockKey`); within a chain the mode cannot change, because everything
+    /// that changes it ends the block through the run loop (`docs/plans/42-legacy-jit.md`).
+    #[snapshot(skip)]
+    pub jit_code_tag: u64,
+    /// `ram_base - jit_code_tag`, wrapping: what the chain stubs subtract from a host address to
+    /// get the tagged physical address their jump cache entries hold. The tag sits far above any
+    /// physical address, so subtracting it is ORing it in, and the stub pays nothing for modes.
+    #[snapshot(skip)]
+    pub chain_phys_bias: u64,
     /// Indexed by `SEG_*`.
     pub seg: [Seg; 6],
     pub gdtr: DescriptorTable,
@@ -1158,6 +1171,8 @@ impl Cpu {
             pause_count: 0,
             in_exclusive: false,
             block_exit_requested: false,
+            jit_code_tag: 0,
+            chain_phys_bias: 0,
             shadow_stack_on: false,
             prepaid_icount: 0,
             slow_access_insn: 0,
@@ -1200,13 +1215,17 @@ impl Cpu {
         self.pmu_mode_changed();
     }
 
-    /// Whether the next step runs a JIT block: 64-bit code with a JIT, unless a performance
+    /// Whether the next step runs a JIT block: code in a mode the JIT compiles (`jit_mode`) with a
+    /// JIT, unless a performance
     /// counter or the branch record has to see every instruction (`pmu.rs`) or something may
     /// raise a #DB (`debug.rs`). Shadow stacks do not matter: generated near calls and returns
     /// use them when `shadow_stack_on` says so. The one predicate for interpreter or JIT:
     /// `dispatch_step` and `--verify` decide by it.
     pub(crate) fn uses_jit(&self) -> bool {
-        self.jit.is_some() && self.is_long64() && !self.pmu.precise && !self.debug_slow_path()
+        self.jit.is_some()
+            && self.jit_mode().is_some()
+            && !self.pmu.precise
+            && !self.debug_slow_path()
     }
 
     pub fn now_ns(&self) -> u64 {

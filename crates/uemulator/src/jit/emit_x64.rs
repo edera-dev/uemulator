@@ -3772,6 +3772,10 @@ impl<'a> Gen<'a> {
     /// before the first emit for that arm. Which forms are lowered mirrors `emit.rs`, which the
     /// translation statistics tests rely on.
     fn try_inline(&mut self, index: usize, rip: u64, next: u64) -> bool {
+        // Outside 64-bit mode only the forms checked for it (docs/plans/42-legacy-jit.md).
+        if !inlinable_in_mode(&self.insns[index]) {
+            return false;
+        }
         let insn: Insn = self.insns[index];
         self.skip_flag_record = !self.flag_record_needed[index];
         let insn_index = index as u32;
@@ -4534,7 +4538,7 @@ impl<'a> Gen<'a> {
                 return true;
             }
             // movups/movupd, movaps/movapd, movdqa/movdqu
-            0x110 | 0x111 | 0x128 | 0x129 | 0x16f | 0x17f
+            0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | 0x16f | 0x17f
                 if plain && vector_move(&insn).is_some() =>
             {
                 let form = vector_move(&insn).unwrap();

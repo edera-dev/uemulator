@@ -39,8 +39,9 @@ use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use super::blocks::{
-    BlockKey, Decoded, JUMP_CACHE_BITS, MAX_INSNS, NO_SECOND_PAGE, PAGE_MASK, PAGE_SHIFT,
-    PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG, decode_block, jump_cache_hash,
+    BlockKey, CODE_TAG_MASK, Decoded, JUMP_CACHE_BITS, MAX_INSNS, NO_SECOND_PAGE, PAGE_MASK,
+    PAGE_SHIFT, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG, decode_block,
+    jump_cache_hash,
 };
 use super::emit_wasm::{self, Addrs, ChainTables, LINK_CELL_SIZE, link_cells_for};
 use super::helpers;
@@ -49,6 +50,7 @@ use crate::cpu::Cpu;
 use crate::cpu::decode::Insn;
 use crate::cpu::exception::Exception;
 use crate::cpu::mem::AccessKind;
+use crate::cpu::modes::JitMode;
 use crate::ram::CodePages;
 use crate::sync::{Arc, Mutex};
 
@@ -154,7 +156,7 @@ const PATIENCE: u32 = 8;
 /// The physical page numbers a block with this key decoded bytes from.
 fn block_pages(key: BlockKey) -> impl Iterator<Item = u64> {
     let (phys_addr, second_page) = key;
-    core::iter::once(phys_addr >> PAGE_SHIFT)
+    core::iter::once((phys_addr & !CODE_TAG_MASK) >> PAGE_SHIFT)
         .chain((second_page != NO_SECOND_PAGE).then_some(second_page >> PAGE_SHIFT))
 }
 
@@ -733,7 +735,7 @@ impl State {
             if entry.slot == 0 || shared.valid[index].load(Ordering::Acquire) == 0 {
                 continue;
             }
-            used.insert((entry.phys_addr & !STRADDLER_TAG) >> PAGE_SHIFT);
+            used.insert((entry.phys_addr & !STRADDLER_TAG & !CODE_TAG_MASK) >> PAGE_SHIFT);
             if entry.phys_addr & STRADDLER_TAG != 0 {
                 used.insert(entry.block >> SLOT_BLOCK_BITS);
             }
@@ -1021,6 +1023,10 @@ impl Drop for SharedJit {
 /// end of its page (a block that goes on into the next page keys by its first page only, which
 /// can only make it compile early).
 fn persistent_key(cpu: &Cpu, phys_addr: u64) -> Option<u64> {
+    // The same bytes are other instructions in another mode: only 64-bit code is remembered.
+    if phys_addr & CODE_TAG_MASK != 0 {
+        return None;
+    }
     let offset = phys_addr & PAGE_MASK;
     let len = (PAGE_SIZE - offset).min(super::wasm_persist::KEY_BYTES as u64) as usize;
     let bytes = cpu.ram.slice(phys_addr, len)?;
@@ -1291,9 +1297,12 @@ impl Jit {
         // Pending blocks of the page lose their entry, so their modules are thrown away when they
         // come back (`State::install_batch`). They have no index yet, hence before the return.
         let page_start = ppn << PAGE_SHIFT;
-        let stale: Vec<u64> = state
-            .pending
-            .range(page_start..page_start + PAGE_SIZE)
+        let stale: Vec<u64> = JitMode::ALL
+            .iter()
+            .flat_map(|mode| {
+                let start = page_start | mode.code_tag();
+                state.pending.range(start..start + PAGE_SIZE)
+            })
             .map(|(&phys_addr, _)| phys_addr)
             .collect();
         for phys_addr in stale {
@@ -1477,16 +1486,21 @@ impl Jit {
         rip: u64,
         phys_addr: u64,
     ) -> Result<Option<u64>, Exception> {
+        // `phys_addr` is the block's key, with its mode's code tag (`JitMode::code_tag`).
+        let (code_addr, mode) = (
+            phys_addr & !CODE_TAG_MASK,
+            JitMode::from_code_tag(phys_addr & CODE_TAG_MASK).code_mode(),
+        );
         loop {
             // Code can only execute from RAM; reported as a not-present fetch fault.
-            if !cpu.ram.contains(phys_addr, 1) {
+            if !cpu.ram.contains(code_addr, 1) {
                 return Err(cpu.page_fault(rip, AccessKind::Exec, cpu.cpl == 3, false, false));
             }
             // Makes guest stores to this page take the slow path so `code_written` sees them,
             // before the bytes are read.
-            cpu.mark_code(phys_addr);
+            cpu.mark_code(code_addr);
             let generation = self.shared.invalidations.load(Ordering::Acquire);
-            let decoded = decode_block(cpu, rip, phys_addr)?;
+            let decoded = decode_block(cpu, rip, code_addr, mode)?;
             // Read before `install`, which may run a module whose code writes this page.
             let key = persistent_key(cpu, phys_addr);
             match self.install(decoded, rip, phys_addr, generation, &cpu.page_has_code) {
@@ -1732,7 +1746,14 @@ impl Cpu {
     /// (see `native.rs`, whose accounting of `icount` this repeats).
     pub fn step_block(&mut self) -> Result<(), Exception> {
         let rip = self.rip;
-        let phys_addr = self.translate(rip, AccessKind::Exec, false)?;
+        // Blocks are keyed by their JIT mode too (`JitMode::code_tag`), and the chain stub
+        // forms the same keys through `chain_phys_bias`. Linear and physical addresses are the
+        // same thing as `rip` only in flat code, which is all the JIT compiles.
+        let tag = self.jit_mode().map_or(0, JitMode::code_tag);
+        let phys_addr = self.translate(rip, AccessKind::Exec, false)? | tag;
+        self.chain_phys_bias = self.ram_base.wrapping_sub(tag);
+        // What `helpers::left_jit_mode` compares the mode after a helper with.
+        self.jit_code_tag = tag;
         // `translate` needs `&mut Cpu`, hence the take. The Jit is put back before the block runs
         // because stores inside it reach `Cpu::code_written`, which needs `self.jit` to invalidate.
         let mut jit = self.jit.take().unwrap();
