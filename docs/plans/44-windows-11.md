@@ -1,6 +1,6 @@
 # Windows 11 on the modern base: NVMe, SATA, e1000e and a bootable install disc
 
-**Status:** in progress (W1 done; W2 NVMe in the firmware next).
+**Status:** in progress (W1 and W2 done; W3 AHCI next).
 
 Goal: `quick create win11 --base modern --cdrom Win11.iso` boots the Windows 11 installer through the UEFI firmware with Secure Boot and the TPM, setup lists an NVMe disk at its disk selection, installs to it, and the installed system boots from it and gets an address over the NAT. This is M8 of `41-windows-xp.md`: the modern base's disks are NVMe, its install disc is a SATA DVD drive on an AHCI controller, and its NIC is an e1000e.
 
@@ -18,7 +18,7 @@ Goal: `quick create win11 --base modern --cdrom Win11.iso` boots the Windows 11 
 | # | what | exit check |
 |---|---|---|
 | W1 | NVMe controller and MSI-X module, `--disk-bus nvme` (done) | Linux's `nvme` driver binds, writes the disk and reads it back after a reboot |
-| W2 | NVMe in the UEFI firmware | a Linux installed on an NVMe disk boots through the firmware |
+| W2 | NVMe in the UEFI firmware (done) | a Linux installed on an NVMe disk boots through the firmware |
 | W3 | AHCI controller, `--disk-bus sata`, CD-ROMs on SATA beside NVMe | Linux's `ahci` binds a SATA disk and the DVD drive and mounts the ISO |
 | W3b | AHCI in the UEFI firmware, CD boot | a Linux install ISO on the SATA drive boots through the firmware, and a Linux on a SATA disk boots |
 | W4 | e1000e, `--network e1000e` | Linux's `e1000e` gets a DHCP address over the NAT and fetches a page |
@@ -30,3 +30,5 @@ Goal: `quick create win11 --base modern --cdrom Win11.iso` boots the Windows 11 
 ## As built
 
 W1: `MachineConfig::disk_bus(DiskBus::Nvme)` (the library's `DiskBus` replaced `ide(bool)`) and `--disk-bus nvme` give each disk an NVMe controller (1b36:0010, QEMU's ID; class 010802) in the position after the virtio functions, so its slot, 32 KiB-aligned BAR (16 KiB, 64-bit) and legacy line are the ones a virtio function there would have, and passthrough moves it like one. The controller is `dev/nvme.rs` with `nvme/identify.rs` (the Identify and log page structures) and `nvme/function.rs` (config space with MSI-X and PCI Express capabilities), 16 unit tests in `nvme/tests.rs` driving it as a driver would. The Alpine installer's kernel (7.3, from its modloop) binds it with two I/O queues on two vCPUs, all three on MSI-X, sees the 2 GiB namespace, and a direct write is read back after a reboot. CD-ROMs on an NVMe machine reach only the BIOS until W3 puts them on AHCI.
+
+W2: the firmware's `nvme.rs` finds controllers by class code, disables, sets up a 16-entry admin queue, enables, reads Identify (MDTS, namespace 1's size and block size: anything but 512-byte blocks is skipped) and creates one I/O queue pair without interrupts; every transfer goes through a 64 KiB bounce buffer because BlockIO callers' buffers have no alignment and PRP entries after the first must be page aligned. `disks.rs` now holds its drivers behind a `Drive` trait, publishes NVMe namespaces under `PciRoot/Pci/NVMe(nsid,eui)` and orders all disks by slot. Exit boot services disables each controller. Alpine's `setup-disk -m sys /dev/nvme0n1`, run in the installer booted through the firmware, installs grub to the NVMe ESP; the firmware then boots it (entry "UEFI NVMe disk 4, partition 1") to a root on `nvme0n1p3`. The controller reports no EUI-64 (one starts with an IEEE OUI); the NGUID identifies the namespace. The unattended answer files still name `/dev/vda` (W5).

@@ -21,6 +21,7 @@ pub const SUBTYPE_VENDOR_MEDIA: u8 = 3;
 pub const SUBTYPE_FILE_PATH: u8 = 4;
 const SUBTYPE_VENDOR_HARDWARE: u8 = 4;
 const SUBTYPE_VENDOR_MESSAGING: u8 = 10;
+const SUBTYPE_NVME_NAMESPACE: u8 = 23;
 const NODE_HEADER_BYTES: usize = 4;
 /// ACPI `_HID` of a PCI root bridge, EISA-encoded `PNP0A03`.
 pub const PCI_ROOT_HID: u32 = 0x0a03_41d0;
@@ -114,6 +115,14 @@ impl DevicePath {
         self.push_node(TYPE_MEDIA, SUBTYPE_HARD_DRIVE, &payload)
     }
 
+    /// An NVMe namespace (UEFI 2.9 10.3.4.21): its ID and IEEE EUI-64, 0 when it has none.
+    pub fn nvme_namespace(self, namespace_id: u32, eui64: u64) -> Self {
+        let mut payload = [0u8; 12];
+        payload[..4].copy_from_slice(&namespace_id.to_le_bytes());
+        payload[4..].copy_from_slice(&eui64.to_be_bytes());
+        self.push_node(TYPE_MESSAGING, SUBTYPE_NVME_NAMESPACE, &payload)
+    }
+
     /// An El Torito boot image (UEFI 2.9 10.3.5.2): its catalog entry, the CD sector it starts
     /// at and its size in the disk's blocks.
     pub fn cd_rom(self, boot_entry: u32, cd_sector: u64, block_count: u64) -> Self {
@@ -122,6 +131,12 @@ impl DevicePath {
         payload.extend_from_slice(&cd_sector.to_le_bytes());
         payload.extend_from_slice(&block_count.to_le_bytes());
         self.push_node(TYPE_MEDIA, SUBTYPE_CD_ROM, &payload)
+    }
+
+    /// Whether the path goes through an NVMe namespace.
+    pub fn is_nvme(&self) -> bool {
+        self.nodes()
+            .any(|node| (node.kind, node.subtype) == (TYPE_MESSAGING, SUBTYPE_NVME_NAMESPACE))
     }
 
     /// Whether the path goes through an El Torito boot image.
@@ -306,6 +321,17 @@ pub fn to_text(path: &[u8]) -> String {
             }
             (TYPE_HARDWARE, SUBTYPE_PCI) if p.len() >= 2 => {
                 let _ = write!(text, "Pci({:#x},{:#x})", p[1], p[0]);
+            }
+            // EDK2's form, which prints the EUI-64's bytes last to first (it holds them as a
+            // little-endian UINT64 copied from Identify Namespace).
+            (TYPE_MESSAGING, SUBTYPE_NVME_NAMESPACE) if p.len() >= 12 => {
+                let namespace = u32::from_le_bytes(p[..4].try_into().unwrap());
+                let _ = write!(text, "NVMe({namespace:#x},");
+                for (index, byte) in p[4..12].iter().rev().enumerate() {
+                    let separator = if index == 0 { "" } else { "-" };
+                    let _ = write!(text, "{separator}{byte:02x}");
+                }
+                text.push(')');
             }
             (TYPE_MEDIA, SUBTYPE_HARD_DRIVE) if p.len() >= 38 => {
                 let number = u32::from_le_bytes(p[0..4].try_into().unwrap());
@@ -650,5 +676,17 @@ mod tests {
         linux.extend_from_slice(&[TYPE_END, SUBTYPE_END_ENTIRE, 4, 0]);
         let ours = DevicePath::new().vendor_media(crate::uefi::guids::LINUX_EFI_INITRD_MEDIA);
         assert_eq!(ours.as_bytes(), linux.as_slice());
+    }
+
+    #[test]
+    fn an_nvme_namespace_node_prints_as_edk2_does() {
+        let path = DevicePath::new()
+            .acpi_pci_root()
+            .pci(3, 0)
+            .nvme_namespace(1, 0x0102_0304_0506_0708);
+        assert_eq!(
+            path.text(),
+            "PciRoot(0x0)/Pci(0x3,0x0)/NVMe(0x1,08-07-06-05-04-03-02-01)"
+        );
     }
 }

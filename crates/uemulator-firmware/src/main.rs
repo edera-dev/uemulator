@@ -63,6 +63,8 @@ mod media;
 #[cfg(target_os = "none")]
 mod memory;
 #[cfg(target_os = "none")]
+mod nvme;
+#[cfg(target_os = "none")]
 mod pci;
 #[cfg(target_os = "none")]
 mod pci_io;

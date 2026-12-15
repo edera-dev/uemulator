@@ -46,7 +46,8 @@ fn volumes() -> Vec<Volume> {
 }
 
 /// "UEFI VirtIO disk 3, partition 1" from `PciRoot(0x0)/Pci(0x3,0x0)/HD(1,...)`, "UEFI VirtIO
-/// disk 3, CD boot image" from `.../CDROM(...)`.
+/// disk 3, CD boot image" from `.../CDROM(...)`, "UEFI NVMe disk 4, partition 1" from
+/// `.../Pci(0x4,0x0)/NVMe(...)/HD(1,...)`. The number is the PCI slot.
 fn describe(volume: &DevicePath) -> String {
     let device = volume
         .nodes()
@@ -54,12 +55,13 @@ fn describe(volume: &DevicePath) -> String {
         .last()
         .and_then(|node| node.payload.get(1).copied())
         .unwrap_or(0);
+    let bus = if volume.is_nvme() { "NVMe" } else { "VirtIO" };
     if volume.is_cd_rom() {
-        return alloc::format!("UEFI VirtIO disk {device}, CD boot image");
+        return alloc::format!("UEFI {bus} disk {device}, CD boot image");
     }
     match volume.partition() {
-        Some((number, ..)) => alloc::format!("UEFI VirtIO disk {device}, partition {number}"),
-        None => alloc::format!("UEFI VirtIO disk {device}"),
+        Some((number, ..)) => alloc::format!("UEFI {bus} disk {device}, partition {number}"),
+        None => alloc::format!("UEFI {bus} disk {device}"),
     }
 }
 

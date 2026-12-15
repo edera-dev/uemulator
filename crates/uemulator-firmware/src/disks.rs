@@ -1,5 +1,5 @@
-//! Disks as UEFI sees them: a handle per virtio disk, per partition and per El Torito EFI boot
-//! image, each with a device path, `BlockIO` and `DiskIO`, and a `SimpleFileSystem` where the
+//! Disks as UEFI sees them: a handle per virtio or NVMe disk, per partition and per El Torito
+//! EFI boot image, each with a device path, `BlockIO` and `DiskIO`, and a `SimpleFileSystem` where the
 //! contents are FAT.
 
 use alloc::boxed::Box;
@@ -12,6 +12,7 @@ use crate::eltorito;
 use crate::fat::{self, FatError};
 use crate::files;
 use crate::gpt::{self, Blocks, Partition, Scheme};
+use crate::nvme::{self, Nvme};
 use crate::protocols;
 use crate::sync::Global;
 use crate::uefi::*;
@@ -20,6 +21,59 @@ use crate::virtio_blk::{self, SECTOR_BYTES, VirtioBlk};
 const BLOCK_IO_REVISION: u64 = 0x0002_0001;
 const DISK_IO_REVISION: u64 = 0x0001_0000;
 const MEDIA_ID: u32 = 0;
+
+/// A disk driver: whole 512-byte sectors, one request at a time.
+pub trait Drive {
+    fn sector_count(&self) -> u64;
+    fn read_only(&self) -> bool;
+    fn read(&mut self, first_sector: u64, buffer: &mut [u8]) -> bool;
+    fn write(&mut self, first_sector: u64, buffer: &[u8]) -> bool;
+    fn flush(&mut self) -> bool;
+    /// Stops the device before the OS takes it over.
+    fn reset(&mut self);
+}
+
+impl Drive for VirtioBlk {
+    fn sector_count(&self) -> u64 {
+        self.sector_count
+    }
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+    fn read(&mut self, first_sector: u64, buffer: &mut [u8]) -> bool {
+        VirtioBlk::read(self, first_sector, buffer)
+    }
+    fn write(&mut self, first_sector: u64, buffer: &[u8]) -> bool {
+        VirtioBlk::write(self, first_sector, buffer)
+    }
+    fn flush(&mut self) -> bool {
+        VirtioBlk::flush(self)
+    }
+    fn reset(&mut self) {
+        VirtioBlk::reset(self)
+    }
+}
+
+impl Drive for Nvme {
+    fn sector_count(&self) -> u64 {
+        self.sector_count
+    }
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+    fn read(&mut self, first_sector: u64, buffer: &mut [u8]) -> bool {
+        Nvme::read(self, first_sector, buffer)
+    }
+    fn write(&mut self, first_sector: u64, buffer: &[u8]) -> bool {
+        Nvme::write(self, first_sector, buffer)
+    }
+    fn flush(&mut self) -> bool {
+        Nvme::flush(self)
+    }
+    fn reset(&mut self) {
+        Nvme::reset(self)
+    }
+}
 
 #[repr(C)]
 struct BlockMedia {
@@ -46,7 +100,7 @@ struct BlockDevice {
     write_blocks: extern "efiapi" fn(*mut BlockDevice, u32, u64, usize, *const c_void) -> Status,
     flush_blocks: extern "efiapi" fn(*mut BlockDevice) -> Status,
     media_data: BlockMedia,
-    disk: *mut VirtioBlk,
+    disk: *mut dyn Drive,
     first_block: u64,
     block_count: u64,
 }
@@ -59,7 +113,7 @@ struct DiskIo {
     device: *mut BlockDevice,
 }
 
-static DISKS: Global<Vec<*mut VirtioBlk>> = Global::new(Vec::new());
+static DISKS: Global<Vec<*mut dyn Drive>> = Global::new(Vec::new());
 /// Each GPT partition's handle with its disk's whole-disk device: measured boot logs the GPT of
 /// the disk an image is loaded from.
 static GPT_PARTITIONS: Global<Vec<(Handle, *mut BlockDevice)>> = Global::new(Vec::new());
@@ -268,12 +322,12 @@ extern "efiapi" fn write_disk(
 }
 
 fn new_device(
-    disk: *mut VirtioBlk,
+    disk: *mut dyn Drive,
     first_block: u64,
     block_count: u64,
     logical_partition: bool,
 ) -> *mut BlockDevice {
-    let read_only = unsafe { (*disk).read_only } as u8;
+    let read_only = unsafe { (*disk).read_only() } as u8;
     let device = Box::into_raw(Box::new(BlockDevice {
         revision: BLOCK_IO_REVISION,
         media: ptr::null_mut(),
@@ -360,19 +414,40 @@ fn partition_path(disk_path: &DevicePath, partition: &Partition) -> DevicePath {
     )
 }
 
-pub fn init() {
-    for mut disk in virtio_blk::probe_all() {
-        if disk.sector_count == 0 {
-            continue;
-        }
+/// Every disk the drivers found, with its device path, in slot order (as the BIOS and Linux
+/// number them).
+fn probe_all() -> Vec<(DevicePath, Box<dyn Drive>)> {
+    let mut found: Vec<(u8, DevicePath, Box<dyn Drive>)> = Vec::new();
+    for disk in virtio_blk::probe_all() {
         let function = disk.function;
-        let raw = &mut *disk as *mut VirtioBlk;
-        DISKS.get().push(raw);
-        core::mem::forget(disk);
-        let disk_path = DevicePath::new()
+        let path = DevicePath::new()
             .acpi_pci_root()
             .pci(function.device, function.function);
-        let whole = new_device(raw, 0, unsafe { (*raw).sector_count }, false);
+        found.push((function.device, path, disk));
+    }
+    for disk in nvme::probe_all() {
+        let function = disk.function;
+        let path = DevicePath::new()
+            .acpi_pci_root()
+            .pci(function.device, function.function)
+            .nvme_namespace(nvme::NAMESPACE_ID, disk.eui64);
+        found.push((function.device, path, disk));
+    }
+    found.sort_by_key(|(device, _, _)| *device);
+    found
+        .into_iter()
+        .map(|(_, path, disk)| (path, disk))
+        .collect()
+}
+
+pub fn init() {
+    for (disk_path, disk) in probe_all() {
+        if disk.sector_count() == 0 {
+            continue;
+        }
+        let raw: *mut dyn Drive = Box::into_raw(disk);
+        DISKS.get().push(raw);
+        let whole = new_device(raw, 0, unsafe { (*raw).sector_count() }, false);
         if cfg!(feature = "trace") {
             let mut sector = [0u8; 512];
             let ok = unsafe { (*raw).read(1, &mut sector) };
@@ -381,8 +456,8 @@ pub fn init() {
         let partitions = gpt::partitions(&mut BlockStorage { device: whole });
         crate::serial::trace!(
             "disk {}: {} sectors, {} partitions",
-            function.device,
-            unsafe { (*raw).sector_count },
+            disk_path.text(),
+            unsafe { (*raw).sector_count() },
             partitions.as_ref().map_or(0, |found| found.len())
         );
         // An ISO image without a hybrid partition table: its EFI boot image is found the way a

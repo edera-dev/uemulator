@@ -65,7 +65,6 @@ const NAMESPACE_SIZE: usize = 0;
 const NAMESPACE_CAPACITY: usize = 8;
 const NAMESPACE_UTILIZATION: usize = 16;
 const NAMESPACE_GUID: usize = 104;
-const NAMESPACE_EUI64: usize = 120;
 const NAMESPACE_LBA_FORMAT_0: usize = 128;
 /// LBA format: LBADS (log2 of the data size) in bits 23:16.
 const LBA_FORMAT_DATA_SIZE_SHIFT: u32 = 16;
@@ -177,7 +176,8 @@ pub(super) fn namespace(serial: u32, blocks: u64) -> Vec<u8> {
     put_u64(&mut data, NAMESPACE_CAPACITY, blocks);
     put_u64(&mut data, NAMESPACE_UTILIZATION, blocks);
     data[NAMESPACE_GUID..NAMESPACE_GUID + 16].copy_from_slice(&namespace_guid(serial));
-    data[NAMESPACE_EUI64..NAMESPACE_EUI64 + 8].copy_from_slice(&namespace_guid(serial)[8..]);
+    // The EUI-64 at 120 stays zero ("not supported"): a real one starts with an IEEE OUI, which nothing here
+    // owns. The NGUID alone identifies the namespace.
     // One LBA format (NLBAF 0, FLBAS 0): 512-byte blocks, no metadata.
     put_u32(
         &mut data,
