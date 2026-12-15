@@ -1351,6 +1351,84 @@ impl<'a> Gen<'a> {
         self.asm.uxtw(dest, dest);
     }
 
+    /// One iteration of a string instruction in `Flat32` code with 32-bit addressing (no rep
+    /// prefix): the source is DS:ESI or its override (FS and GS through `legacy_segment`), the
+    /// destination ES:EDI, flat. Both accesses happen before anything is written back, then
+    /// ESI/EDI move by the element size, backwards with EFLAGS.DF set (read at run time: `cld`
+    /// and `std` do not end a block, and a block runs under either), and wrap at 4 GiB. cmps and
+    /// scas record `Sub` flags of the source (or the accumulator) minus the destination, as
+    /// the interpreter's `string_op_legacy` does. One difference: a destination straddling 4 GiB
+    /// is #GP in the interpreter before the source is read; here a source #PF can come first.
+    /// Returns whether it stored.
+    fn legacy_string(&mut self, insn: &Insn, insn_index: u32, rip: u64) -> bool {
+        let op = insn.op;
+        let size = if op & 1 == 0 { 1 } else { insn.opsize };
+        let (moves, compares, stores, loads) = (0xa4..=0xa5, 0xa6..=0xa7, 0xaa..=0xab, 0xac..=0xad);
+        let reads_source = moves.contains(&op) || compares.contains(&op) || loads.contains(&op);
+        let uses_destination = !loads.contains(&op);
+        if reads_source {
+            self.load_gpr(ADDRESS, RSI);
+            self.asm.uxtw(ADDRESS, ADDRESS);
+            self.legacy_segment(insn, ADDRESS);
+            self.mem_load(VALUE, size, false, insn_index, rip);
+        }
+        let mut stored = false;
+        if moves.contains(&op) || stores.contains(&op) {
+            if stores.contains(&op) {
+                self.read_reg(VALUE, 0, false);
+            }
+            self.load_gpr(ADDRESS, RDI);
+            self.asm.uxtw(ADDRESS, ADDRESS);
+            self.mem_store(size, insn_index, rip);
+            stored = true;
+        } else if loads.contains(&op) {
+            self.write_reg(0, false, size, VALUE);
+        } else {
+            // cmps: [esi] - [edi]; scas: accumulator - [edi]. The first operand waits in a
+            // callee-saved register across the second load's slow path.
+            if compares.contains(&op) {
+                self.asm.mov(SAVED_OPERAND, VALUE);
+            } else {
+                self.read_reg(SAVED_OPERAND, 0, false);
+            }
+            self.load_gpr(ADDRESS, RDI);
+            self.asm.uxtw(ADDRESS, ADDRESS);
+            self.mem_load(1, size, false, insn_index, rip);
+            self.asm.mov(0, SAVED_OPERAND);
+            self.compare_x0_x1(size);
+        }
+        // step = size - 2 * size * DF; flags-neutral, so a cmps/scas result stays live.
+        self.asm.ldr(SCRATCH_A, CPU, EFLAGS_OFFSET);
+        self.asm
+            .ubfx(SCRATCH_A, SCRATCH_A, DF.trailing_zeros(), 1, true);
+        self.asm
+            .lsl_imm(SCRATCH_A, SCRATCH_A, size.trailing_zeros() + 1);
+        for (register, used) in [(RSI, reads_source), (RDI, uses_destination)] {
+            if used {
+                self.load_gpr(SCRATCH_B, register);
+                self.asm.add_imm(SCRATCH_B, SCRATCH_B, size as u32, true);
+                self.asm.sub(SCRATCH_B, SCRATCH_B, SCRATCH_A, true);
+                self.asm.uxtw(SCRATCH_B, SCRATCH_B);
+                self.store_gpr(register, SCRATCH_B);
+            }
+        }
+        stored
+    }
+
+    /// `cmp` of x0 with x1 at `size`, recording `Sub` flags as `alu` does for `ALU_CMP`.
+    fn compare_x0_x1(&mut self, size: u8) {
+        if size < 4 {
+            let shift = WORD_BITS - 8 * size as u32;
+            self.asm.lsl_imm_sized(SCRATCH_A, 0, shift, false);
+            self.asm.lsl_imm_sized(SCRATCH_B, 1, shift, false);
+            self.asm.subs(SCRATCH_A, SCRATCH_A, SCRATCH_B, false);
+            self.asm.lsr_imm_sized(0, SCRATCH_A, shift, false);
+        } else {
+            self.asm.subs(0, 0, 1, size == 8);
+        }
+        self.store_lazy_op(FlagKind::Sub, size);
+    }
+
     /// `rd = rn & constant` (64-bit). A constant that is not an encodable bitmask immediate is
     /// materialised in `CALL_TARGET`, which nothing else uses while a probe runs; `and_imm`
     /// emits nothing in that case, so ignoring its result would silently drop the mask.
@@ -4948,6 +5026,12 @@ impl<'a> Gen<'a> {
                     operand_size == 8,
                 );
                 self.store_gpr(2, VALUE);
+            }
+            // movs, cmps, stos, lods and scas without a rep prefix in 32-bit code
+            0xa4..=0xa7 | 0xaa..=0xaf
+                if self.legacy32 && insn.rep == 0 && !insn.lock && insn.addr32 =>
+            {
+                is_store = self.legacy_string(&insn, insn_index, rip);
             }
             // mov al/eax, [moffs] and mov [moffs], al/eax in 32-bit code: an absolute offset in
             // the immediate (the decoder's moffs is 8 bytes in 64-bit code, left to the
