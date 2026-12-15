@@ -5,7 +5,7 @@
 //! or end the block. Snippets are `BITS=32 hack/asm.sh`.
 
 use super::diff_tests::*;
-use crate::cpu::legacy_support::{enter_protected32, set_descriptor};
+use crate::cpu::legacy_support::{enter_protected32, enter_ring3, set_descriptor};
 use crate::cpu::test_support::{FOUR_MIB, LegacyTables, PTE_P, PTE_W, descriptor};
 use crate::cpu::{CR4_OSFXSR, SEG_FS, SEG_GS, SEG_PRESENT, SEG_TYPE_READ_WRITE};
 use crate::testkit::*;
@@ -836,6 +836,53 @@ fn a_rep_scan_of_an_unmapped_page_faults() {
     ));
 }
 
+/// IOPL 3 in EFLAGS, for a ring 3 popf that may load IF.
+const IOPL_THREE: u64 = 3 << 12;
+
+fn flat_ring3(h: &mut Harness) {
+    flat(h);
+    enter_ring3(h, STACK_TOP);
+}
+
+fn flat_ring3_iopl3(h: &mut Harness) {
+    flat_ring3(h);
+    h.cpu.eflags |= IOPL_THREE;
+}
+
+/// popfd loads every flag the privilege allows (IF at CPL <= IOPL, IOPL at CPL 0, never RF or
+/// VM) and ends its block; the flags are read back by pushfd, setcc and a jcc.
+#[test]
+fn popf_loads_the_flags_the_privilege_allows() {
+    // pushfd; pop eax; push 0x277ed5; popfd; pushfd; pop ebx; setc dl; seto dh; push 0; popfd;
+    // pushfd; pop ecx; push 0x277ed5; popfd; jnz 1f; inc esi; 1: push eax; popfd; pushfd;
+    // pop edi; hlt
+    let code = [
+        0x9c, 0x58, 0x68, 0xd5, 0x7e, 0x27, 0x00, 0x9d, 0x9c, 0x5b, 0x0f, 0x92, 0xc2, 0x0f, 0x90,
+        0xc6, 0x6a, 0x00, 0x9d, 0x9c, 0x59, 0x68, 0xd5, 0x7e, 0x27, 0x00, 0x9d, 0x75, 0x01, 0x46,
+        0x50, 0x9d, 0x9c, 0x5f, 0xf4,
+    ];
+    check_with(&code, flat);
+    check_with(&code, paged_stack_at_zero);
+    check_with(&code, flat_high_rsp);
+    // hlt at CPL 3 is #GP(0).
+    check_stop_with(&code, flat_ring3, fault(13, Some(0)));
+    check_stop_with(&code, flat_ring3_iopl3, fault(13, Some(0)));
+}
+
+/// cmpxchg8b, with and without LOCK, matching and not, on garbage-topped edx:eax and ecx:ebx
+/// (the seeded registers); a misaligned one goes to the interpreter.
+#[test]
+fn cmpxchg8b_compares_and_exchanges_8_bytes() {
+    // cmpxchg8b [esi]; jz 1f; inc ebp; 1: lock cmpxchg8b [esi]; jnz 2f; inc ebp;
+    // 2: cmpxchg8b [esi+8]; lock cmpxchg8b [esi+4]; cmpxchg8b [esi+0x10]; hlt
+    let code = [
+        0x0f, 0xc7, 0x0e, 0x74, 0x01, 0x45, 0xf0, 0x0f, 0xc7, 0x0e, 0x75, 0x01, 0x45, 0x0f, 0xc7,
+        0x4e, 0x08, 0xf0, 0x0f, 0xc7, 0x4e, 0x04, 0x0f, 0xc7, 0x4e, 0x10, 0xf4,
+    ];
+    check_with(&code, flat);
+    check_with(&code, paged);
+}
+
 /// Forms `legacy_inlinable` allows, each with its encoding: the aarch64 and WebAssembly
 /// generators must lower them all.
 #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
@@ -891,6 +938,9 @@ const LOWERED: &[(&str, &[u8])] = &[
     ("jecxz 1f; 1:", &[0xe3, 0x00]),
     ("movntps [ebx], xmm0", &[0x0f, 0x2b, 0x03]),
     ("movdqu xmm1, [ebx+3]", &[0xf3, 0x0f, 0x6f, 0x4b, 0x03]),
+    ("pushfd; popfd", &[0x9c, 0x9d]),
+    ("cmpxchg8b [ebx]", &[0x0f, 0xc7, 0x0b]),
+    ("lock cmpxchg8b [ebx]", &[0xf0, 0x0f, 0xc7, 0x0b]),
     // mov ecx, 4; mov esi, 0x400100; mov edi, 0x400200; rep movsd
     (
         "rep movsd",

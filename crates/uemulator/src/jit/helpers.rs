@@ -767,7 +767,8 @@ pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
         0xff => group <= 1 || matches!(group, 2 | 4 | 6) && !insn.p66,
         // push and pop of a register or an immediate, leave, and the near branches: the stack
         // slot is 4 bytes and EIP wraps at 4 GiB; with a 66 prefix they are 16-bit
-        // pushf, and jecxz (with a 67 prefix it is jcx, which `addr32` already turned away)
+        // pushf and popf, and jecxz (with a 67 prefix it is jcx, which `addr32` already turned
+        // away)
         0x50..=0x5f
         | 0x68
         | 0x6a
@@ -779,7 +780,11 @@ pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
         | 0xc2
         | 0xc3
         | 0x9c
+        | 0x9d
         | 0xe3 => !insn.p66,
+        // cmpxchg8b through a flat segment: the inline FS/GS check covers `LEGACY_MAX_OPERAND`
+        // bytes, not 8
+        0x1c7 => memory && group == 1 && insn.rep == 0 && !fs_or_gs,
         0x180..=0x18f => !insn.p66,
         // cmovcc, setcc, bt/bts/btr/btc, shld/shrd, imul r, r/m, cmpxchg, xadd, movzx/movsx,
         // bsf/bsr (tzcnt/lzcnt with f3), bswap, rdtsc

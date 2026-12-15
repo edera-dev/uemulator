@@ -589,6 +589,19 @@ fn unaligned_movdqu_works_and_unaligned_movaps_faults() {
     );
 }
 
+/// cmpxchg8b in 64-bit code (its edx:eax and ecx:ebx are the low halves; a mismatch
+/// zero-extends them), and a popfq.
+#[test]
+fn cmpxchg8b_and_popfq_in_64_bit_code() {
+    // cmpxchg8b [rsi]; jz 1f; inc ebp; 1: lock cmpxchg8b [rsi]; jnz 2f; inc ebp;
+    // 2: cmpxchg8b fs:[rsi+8]; lock cmpxchg8b [rsi+4]; push 0x2c0ed5; popfq; pushfq; pop rbx; hlt
+    check(&[
+        0x0f, 0xc7, 0x0e, 0x74, 0x02, 0xff, 0xc5, 0xf0, 0x0f, 0xc7, 0x0e, 0x75, 0x02, 0xff, 0xc5,
+        0x64, 0x0f, 0xc7, 0x4e, 0x08, 0xf0, 0x0f, 0xc7, 0x4e, 0x04, 0x68, 0xd5, 0x0e, 0x2c, 0x00,
+        0x9d, 0x9c, 0x5b, 0xf4,
+    ]);
+}
+
 #[test]
 fn movntps_and_movntpd_store_like_movaps() {
     // movntps [rbx+0x40], xmm1; movntpd [rbx+0x80], xmm9; movaps xmm2, [rbx+0x40]; hlt
