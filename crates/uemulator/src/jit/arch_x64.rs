@@ -152,10 +152,10 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     a.st(mem(RSP, PAGE_BASE_SLOT), page, 8);
     a.cmp_mr(mem(entry, offset_of!(TlbEntry, tag_x) as i32), page);
     a.jcc(NE, miss);
-    // phys = rip + addend - ram_base
+    // phys = rip + addend - ram_base, with the vCPU's code tag ORed in (`Cpu::chain_phys_bias`)
     a.ld(phys, mem(entry, offset_of!(TlbEntry, addend) as i32));
     a.alu_rr(ADD, phys, CHAIN_RIP, true);
-    a.ld(key, mem(CPU, offset_of!(Cpu, ram_base) as i32));
+    a.ld(key, mem(CPU, offset_of!(Cpu, chain_phys_bias) as i32));
     a.alu_rr(SUB, phys, key, true);
     a.mov_rr(slot, CHAIN_RIP, true);
     a.shift_ri(SHR, slot, JUMP_HASH_FOLD_SHIFT, true);

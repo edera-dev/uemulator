@@ -46,7 +46,7 @@ use super::emit_wasm::{self, Addrs, ChainTables, LINK_CELL_SIZE, link_cells_for}
 use super::helpers;
 use super::wasm_encode::{self, Calls, Code, ImportSlots, op};
 use crate::cpu::Cpu;
-use crate::cpu::decode::Insn;
+use crate::cpu::decode::{CodeMode, Insn};
 use crate::cpu::exception::Exception;
 use crate::cpu::mem::AccessKind;
 use crate::ram::CodePages;
@@ -1486,7 +1486,7 @@ impl Jit {
             // before the bytes are read.
             cpu.mark_code(phys_addr);
             let generation = self.shared.invalidations.load(Ordering::Acquire);
-            let decoded = decode_block(cpu, rip, phys_addr)?;
+            let decoded = decode_block(cpu, rip, phys_addr, CodeMode::Long64)?;
             // Read before `install`, which may run a module whose code writes this page.
             let key = persistent_key(cpu, phys_addr);
             match self.install(decoded, rip, phys_addr, generation, &cpu.page_has_code) {

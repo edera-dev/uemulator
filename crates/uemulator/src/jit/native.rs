@@ -12,8 +12,8 @@ use crate::sync::{Arc, Mutex, MutexGuard};
 
 use super::arch;
 use super::blocks::{
-    BlockKey, Decoded, JUMP_CACHE_BITS, NO_SECOND_PAGE, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE,
-    SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG, decode_block, jump_cache_hash,
+    BlockKey, CODE_TAG_MASK, Decoded, JUMP_CACHE_BITS, NO_SECOND_PAGE, PAGE_MASK, PAGE_SHIFT,
+    PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG, decode_block, jump_cache_hash,
 };
 use super::helpers;
 use super::persist::{self, PersistentCache};
@@ -22,6 +22,7 @@ use crate::cpu::Cpu;
 use crate::cpu::decode::Insn;
 use crate::cpu::exception::Exception;
 use crate::cpu::mem::AccessKind;
+use crate::cpu::modes::JitMode;
 use crate::ram::CodePages;
 use crate::sys::ExecMem;
 
@@ -293,16 +294,17 @@ struct State {
     /// Slots patched to jump into a block (by its index), so invalidating the block can put them
     /// back to falling through to the chain stub.
     incoming: HashMap<u32, Vec<LinkedSite>>,
-    /// Unpatched slots by the physical address of the block they want: the destination was not
-    /// translated yet, or was invalidated since.
+    /// Unpatched slots by the physical address of the block they want, with its code tag (as in
+    /// `BlockKey`): the destination was not translated yet, or was invalidated since.
     pending: HashMap<u64, Vec<LinkedSite>>,
     /// Cross-page exits whose target page was not in the exec TLB when their block was
     /// translated, by the guest virtual address of the target as the translating vCPU saw it.
     /// The first time a block is found or made for that address (`Jit::link_unresolved`), the
     /// exit is linked to it: its word gets the block's host page and its slot the jump. Another
     /// address space may map the address elsewhere; the exit's check then fails and it takes the
-    /// chain stub, as it would have anyway.
-    unresolved: HashMap<u64, Vec<UnresolvedSite>>,
+    /// chain stub, as it would have anyway. Keyed with the code tag of the waiting block's mode,
+    /// which is the mode of the block it may link to.
+    unresolved: HashMap<(u64, u64), Vec<UnresolvedSite>>,
     /// `Cpu::ram_base` (the same for every vCPU of the machine), set by `install` before it adds
     /// to `unresolved`: a block's physical address plus this is the host page a cross-page exit
     /// checks for. Kept here and not per handle, because a vCPU's first act may be a block-map
@@ -762,7 +764,8 @@ impl Jit {
         self.sync();
     }
 
-    /// The block translated for the code at this physical address, if any; `rip` only picks the
+    /// The block translated for the code at this physical address (with the code tag of the
+    /// vCPU's JIT mode ORed in, as everywhere a block is keyed), if any; `rip` only picks the
     /// jump cache slot. A jump cache miss falls back to the block map and refills the slot.
     pub fn lookup(&mut self, rip: u64, phys_addr: u64) -> Option<u64> {
         let slot = &self.jump_cache[jump_cache_hash(rip)];
@@ -794,10 +797,11 @@ impl Jit {
     /// slot, so a vCPU running past them sees the slot taken only with the word that goes with it
     /// (the word is written once, and a `0` word never matches). Not for straddling blocks.
     fn link_unresolved(&self, state: &mut State, rip: u64, phys_addr: u64, index: u32) {
-        let Some(sites) = state.unresolved.remove(&rip) else {
+        let tag = phys_addr & CODE_TAG_MASK;
+        let Some(sites) = state.unresolved.remove(&(rip, tag)) else {
             return;
         };
-        let host_page = state.ram_base + (phys_addr & !PAGE_MASK);
+        let host_page = state.ram_base + (phys_addr & !PAGE_MASK & !CODE_TAG_MASK);
         for site in sites {
             self.shared.exec_mem.write_u64(site.word_offset, host_page);
             state.code_writes += 1;
@@ -856,7 +860,12 @@ impl Jit {
     /// exclusive section, the page walk reads guest tables) happens before the lock is taken, and
     /// the lock is never held into `Cpu::with_exclusive`: the vCPUs that section waits for may be
     /// waiting for the lock.
-    pub fn translate(&mut self, cpu: &mut Cpu, rip: u64, phys_addr: u64) -> Result<u64, Exception> {
+    ///
+    /// `key_addr` is the physical address with the code tag of the JIT mode to compile for ORed in
+    /// (`JitMode::code_tag`, 0 for 64-bit code).
+    pub fn translate(&mut self, cpu: &mut Cpu, rip: u64, key_addr: u64) -> Result<u64, Exception> {
+        let phys_addr = key_addr & !CODE_TAG_MASK;
+        let mode = JitMode::from_code_tag(key_addr & CODE_TAG_MASK).code_mode();
         loop {
             // Code can only execute from RAM; reported as a not-present fetch fault.
             if !cpu.ram.contains(phys_addr, 1) {
@@ -871,7 +880,7 @@ impl Jit {
                 hook(cpu);
             }
             let generation = self.shared.invalidations.load(Ordering::Acquire);
-            let decoded = decode_block(cpu, rip, phys_addr)?;
+            let decoded = decode_block(cpu, rip, phys_addr, mode)?;
             // The persistent cache's key: the bytes just decoded, copied before the generation
             // check in `install`, which throws the decode away if any of them was written since.
             self.guest_bytes.clear();
@@ -913,7 +922,7 @@ impl Jit {
             let installed = self.install(
                 decoded,
                 rip,
-                phys_addr,
+                key_addr,
                 generation,
                 InstallContext {
                     flags: &cpu.page_has_code,
@@ -1005,7 +1014,13 @@ impl Jit {
             page_offset: (rip & PAGE_MASK) as u16,
             guest,
         };
-        let persistent = state.persistent.clone().filter(|_| !crosses_page);
+        // The persistent cache finds blocks by their bytes alone, which mean something else in
+        // another mode: only 64-bit blocks go through it (`docs/plans/42-legacy-jit.md`).
+        let tag = phys_addr & CODE_TAG_MASK;
+        let persistent = state
+            .persistent
+            .clone()
+            .filter(|_| !crosses_page && tag == 0);
         let base = shared.exec_mem.base();
         let reused = persistent.as_ref().and_then(|cache| {
             // The entry's code was compiled at an address with this remainder (`PLACEMENT_ALIGN`).
@@ -1100,13 +1115,13 @@ impl Jit {
                 state.patch_link(&shared, &site, index);
             }
             self.link_unresolved(&mut state, rip, phys_addr, index);
-            let page_base = phys_addr & !PAGE_MASK;
+            let page_base = phys_addr & !PAGE_MASK & !CODE_TAG_MASK;
             for link in compiled.links {
                 if let (Some(word_offset), None) = (link.word_offset, link.phys_page) {
                     let target = (rip & !PAGE_MASK).wrapping_add(link.target_rip);
                     state
                         .unresolved
-                        .entry(target)
+                        .entry((target, tag))
                         .or_default()
                         .push(UnresolvedSite {
                             slot_offset: block_offset + link.code_offset as usize,
@@ -1115,7 +1130,7 @@ impl Jit {
                     continue;
                 }
                 let target_page = link.phys_page.unwrap_or(page_base);
-                let destination = target_page | (link.target_rip & PAGE_MASK);
+                let destination = target_page | (link.target_rip & PAGE_MASK) | tag;
                 let site = LinkedSite {
                     exec_offset: block_offset + link.code_offset as usize,
                     destination,
@@ -1269,12 +1284,21 @@ impl Cpu {
     /// same number of instructions in the interpreter.
     pub fn step_block(&mut self) -> Result<(), Exception> {
         let rip = self.rip;
-        let phys_addr = self.translate(rip, AccessKind::Exec, false)?;
+        // Linear and physical addresses are the same thing as `rip` only in flat code, which is
+        // all the JIT compiles (`Cpu::jit_mode`; the run loop asked `uses_jit`).
+        let tag = self.jit_mode().map_or(0, JitMode::code_tag);
+        let phys_addr = self.translate(rip, AccessKind::Exec, false)? | tag;
         // `translate` needs `&mut Cpu`, hence the take. The Jit is put back before the block runs
         // because stores inside it reach `Cpu::code_written`, which needs `self.jit` to invalidate.
         let mut jit = self.jit.take().unwrap();
         // Another vCPU may have flushed the buffer since this one last ran a block.
         jit.sync();
+        if tag != self.jit_code_tag {
+            // The return stack's landings belong to blocks of the mode that pushed them.
+            jit.reset_return_stack();
+            self.jit_code_tag = tag;
+        }
+        self.chain_phys_bias = self.ram_base.wrapping_sub(tag);
         let cached = match jit.lookup_straddler(self, rip, phys_addr) {
             Some(code) => Some(code),
             None => jit.lookup(rip, phys_addr),

@@ -6568,6 +6568,10 @@ impl<'a> Gen<'a> {
     /// backend (`emit.rs`), plus bswap; a 64-bit imul whose flags are dead (`flags_dead_after`)
     /// skips the high half of the product.
     fn try_inline(&mut self, index: usize, rip: u64, next: u64) -> bool {
+        // Outside 64-bit mode only the forms checked for it (docs/plans/42-legacy-jit.md).
+        if !inlinable_in_mode(&self.insns[index]) {
+            return false;
+        }
         let insn: Insn = self.insns[index];
         if !keeps_pending_record(&insn) {
             self.flush_flags();

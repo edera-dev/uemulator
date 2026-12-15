@@ -393,10 +393,10 @@ fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     asm.ldr(tag, entry, offset_of!(TlbEntry, tag_x) as u32);
     asm.cmp(page, tag, true);
     asm.b_cond(a64::NE, miss);
-    // phys = rip + addend - ram_base
+    // phys = rip + addend - ram_base, with the vCPU's code tag ORed in (`Cpu::chain_phys_bias`)
     asm.ldr(phys, entry, offset_of!(TlbEntry, addend) as u32);
     asm.add(phys, phys, CHAIN_RIP, true);
-    asm.ldr(tag, CPU, offset_of!(Cpu, ram_base) as u32);
+    asm.ldr(tag, CPU, offset_of!(Cpu, chain_phys_bias) as u32);
     asm.sub(phys, phys, tag, true);
     asm.lsr_imm(slot, CHAIN_RIP, JUMP_HASH_FOLD_SHIFT);
     asm.eor(slot, slot, CHAIN_RIP, true);
