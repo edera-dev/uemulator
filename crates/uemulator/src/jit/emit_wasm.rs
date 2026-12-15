@@ -4879,6 +4879,9 @@ impl<'a> Gen<'a> {
         const WIDE_STEP: i64 = 8;
         let (destination, source, bytes, elements, offset, element) =
             (VALUE, LHS, RHS, RES, SCRATCH, SCRATCH_B);
+        // In 32-bit code ECX, ESI and EDI are what count: the interpreter masks the upper
+        // halves off (compatibility mode keeps them).
+        let index_size = if self.legacy32 { 4 } else { 8 };
         self.flush_flags();
         self.flags = None;
         let room = |generator: &mut Self, dst: u32| {
@@ -4903,7 +4906,7 @@ impl<'a> Gen<'a> {
                 .op(op::SELECT)
                 .local_set(a);
         };
-        self.read_reg(GUEST_RCX, false, 8);
+        self.read_reg(GUEST_RCX, false, index_size);
         self.c.op(op::I64_EQZ).op(op::I32_EQZ).begin_if(BLOCK_VOID);
         self.c
             .local_get(CPU)
@@ -4912,7 +4915,7 @@ impl<'a> Gen<'a> {
             .op(op::I64_AND)
             .op(op::I64_EQZ)
             .begin_if(BLOCK_VOID);
-        self.read_reg(GUEST_RDI, false, 8);
+        self.read_reg(GUEST_RDI, false, index_size);
         self.c.local_set(ADDR);
         self.tlb_probe(1, TLB_TAG_WRITE);
         self.c.begin_if(BLOCK_VOID);
@@ -4920,7 +4923,7 @@ impl<'a> Gen<'a> {
         self.c.op(op::I64_EXTEND_I32_U).local_set(destination);
         room(self, bytes);
         if copies {
-            self.read_reg(GUEST_RSI, false, 8);
+            self.read_reg(GUEST_RSI, false, index_size);
             self.c.local_set(ADDR);
             self.tlb_probe(1, TLB_TAG_READ);
             self.c.begin_if(BLOCK_VOID);
@@ -4934,7 +4937,7 @@ impl<'a> Gen<'a> {
             .local_set(elements);
         minimum(self, bytes, elements);
         // Whole elements: rcx must fit.
-        self.read_reg(GUEST_RCX, false, 8);
+        self.read_reg(GUEST_RCX, false, index_size);
         self.c.local_set(elements);
         self.c
             .local_get(elements)
@@ -5018,13 +5021,14 @@ impl<'a> Gen<'a> {
             .br(0);
         self.end();
         self.end();
+        // A 32-bit run ending at the top of the address space leaves the index at 0.
         let advance = |generator: &mut Self, reg: u8| {
-            generator.read_reg(reg, false, 8);
-            generator
-                .c
-                .local_get(bytes)
-                .op(op::I64_ADD)
-                .local_set(offset);
+            generator.read_reg(reg, false, index_size);
+            generator.c.local_get(bytes).op(op::I64_ADD);
+            if generator.legacy32 {
+                generator.c.i64_const(LOW_DWORD).op(op::I64_AND);
+            }
+            generator.c.local_set(offset);
             generator.write_reg(reg, false, 8, offset);
         };
         advance(self, GUEST_RDI);
@@ -5038,10 +5042,194 @@ impl<'a> Gen<'a> {
         self.end();
         self.end();
         // Not run inline: the interpreter does all of it.
-        self.read_reg(GUEST_RCX, false, 8);
+        self.read_reg(GUEST_RCX, false, index_size);
         self.c.op(op::I64_EQZ).op(op::I32_EQZ).begin_if(BLOCK_VOID);
         self.helper_in_branch(index as usize, rip);
         self.end();
+        self.end();
+        self.flags = None;
+    }
+
+    /// `repe`/`repne` cmps and scas in 32-bit code (`helpers::inline_rep_compare`), scanned
+    /// without committing anything while the elements lie in the current destination (and
+    /// source) page, and committed only when the scan stops on its own: the aarch64
+    /// `Gen::rep_compare` says why. `STATUS` is 1 once the instruction is done (or ECX was 0,
+    /// which changes nothing); otherwise the interpreter runs it whole. Flushes the fused flags.
+    fn rep_compare(&mut self, insn: &Insn, index: u32, rip: u64) {
+        let size = string_element_size(insn);
+        let shift = size.trailing_zeros() as i64;
+        let compares = matches!(insn.op, 0xa6 | 0xa7);
+        let (destination, source, limit, offset, count_bytes, first, second) =
+            (VALUE, LHS, CARRY, SCRATCH, SCRATCH_B, ADDR, RHS);
+        self.flush_flags();
+        self.flags = None;
+        let room = |generator: &mut Self, dst: u32| {
+            generator
+                .c
+                .i64_const(1 << PAGE_SHIFT)
+                .local_get(ADDR)
+                .i64_const(!PAGE_MASK_NEG)
+                .op(op::I64_AND)
+                .op(op::I64_SUB)
+                .local_set(dst);
+        };
+        self.c.i64_const(0).local_set(STATUS);
+        self.c.begin_block();
+        self.read_reg(GUEST_RCX, false, 4);
+        self.c.local_set(count_bytes);
+        self.c
+            .local_get(count_bytes)
+            .op(op::I64_EQZ)
+            .begin_if(BLOCK_VOID);
+        self.c.i64_const(1).local_set(STATUS).br(1);
+        self.end();
+        self.c
+            .local_get(CPU)
+            .mem(op::I64_LOAD, EFLAGS)
+            .i64_const(DF as i64)
+            .op(op::I64_AND)
+            .op(op::I64_EQZ)
+            .op(op::I32_EQZ)
+            .br_if(0);
+        self.read_reg(GUEST_RDI, false, 4);
+        self.c.local_set(ADDR);
+        self.tlb_probe(1, TLB_TAG_READ);
+        self.c.op(op::I32_EQZ).br_if(0);
+        self.host_address();
+        self.c.op(op::I64_EXTEND_I32_U).local_set(destination);
+        room(self, limit);
+        if compares {
+            self.read_reg(GUEST_RSI, false, 4);
+            self.c.local_set(ADDR);
+            self.tlb_probe(1, TLB_TAG_READ);
+            self.c.op(op::I32_EQZ).br_if(0);
+            self.host_address();
+            self.c.op(op::I64_EXTEND_I32_U).local_set(source);
+            room(self, offset);
+            self.c
+                .local_get(limit)
+                .local_get(offset)
+                .local_get(limit)
+                .local_get(offset)
+                .op(op::I64_LT_U)
+                .op(op::SELECT)
+                .local_set(limit);
+        }
+        // Whole elements only: an element straddling the page end is not in the page.
+        self.c
+            .local_get(limit)
+            .i64_const(shift)
+            .op(op::I64_SHR_U)
+            .i64_const(shift)
+            .op(op::I64_SHL)
+            .local_set(limit);
+        self.c
+            .local_get(count_bytes)
+            .i64_const(shift)
+            .op(op::I64_SHL)
+            .local_set(count_bytes);
+        self.c.i64_const(0).local_set(offset);
+        self.c.begin_loop(BLOCK_VOID);
+        self.c
+            .local_get(offset)
+            .local_get(limit)
+            .op(op::I64_GE_U)
+            .br_if(1);
+        if compares {
+            self.c
+                .local_get(source)
+                .local_get(offset)
+                .op(op::I64_ADD)
+                .op(op::I32_WRAP_I64)
+                .mem(load_opcode(size, false), 0)
+                .local_set(first);
+        } else {
+            self.read_reg(GUEST_RAX, false, size);
+            self.c.local_set(first);
+        }
+        self.c
+            .local_get(destination)
+            .local_get(offset)
+            .op(op::I64_ADD)
+            .op(op::I32_WRAP_I64)
+            .mem(load_opcode(size, false), 0)
+            .local_set(second);
+        self.c
+            .local_get(offset)
+            .i64_const(size as i64)
+            .op(op::I64_ADD)
+            .local_set(offset);
+        // Equal elements stop repne, different ones repe; ECX running out stops both.
+        self.c
+            .local_get(first)
+            .local_get(second)
+            .op(op::I64_XOR)
+            .i64_const(width_mask(size))
+            .op(op::I64_AND)
+            .op(op::I64_EQZ);
+        if insn.rep == PREFIX_F3 {
+            self.c.op(op::I32_EQZ);
+        }
+        self.c
+            .local_get(offset)
+            .local_get(count_bytes)
+            .op(op::I64_EQ)
+            .op(op::I32_OR)
+            .begin_if(BLOCK_VOID);
+        self.c
+            .local_get(first)
+            .local_get(second)
+            .op(op::I64_SUB)
+            .i64_const(width_mask(size))
+            .op(op::I64_AND)
+            .local_set(RES);
+        self.store_lazy(LazyFlagsOp::Sub, size, second);
+        // `limit` is free now: the elements compared.
+        self.c
+            .local_get(offset)
+            .i64_const(shift)
+            .op(op::I64_SHR_U)
+            .local_set(limit);
+        for counter in [ICOUNT, PMU_UNRETIRED] {
+            self.c
+                .local_get(CPU)
+                .local_get(CPU)
+                .mem(op::I64_LOAD, counter)
+                .local_get(limit)
+                .op(op::I64_ADD)
+                .mem(op::I64_STORE, counter);
+        }
+        self.read_reg(GUEST_RCX, false, 4);
+        self.c
+            .local_get(limit)
+            .op(op::I64_SUB)
+            .i64_const(LOW_DWORD)
+            .op(op::I64_AND)
+            .local_set(first);
+        self.write_reg(GUEST_RCX, false, 8, first);
+        for (register, used) in [(GUEST_RDI, true), (GUEST_RSI, compares)] {
+            if used {
+                self.read_reg(register, false, 4);
+                self.c
+                    .local_get(offset)
+                    .op(op::I64_ADD)
+                    .i64_const(LOW_DWORD)
+                    .op(op::I64_AND)
+                    .local_set(first);
+                self.write_reg(register, false, 8, first);
+            }
+        }
+        self.c.i64_const(1).local_set(STATUS).br(2);
+        self.end();
+        self.c.br(0);
+        self.end();
+        self.end();
+        // Not finished inline: the interpreter does all of it.
+        self.c
+            .local_get(STATUS)
+            .op(op::I64_EQZ)
+            .begin_if(BLOCK_VOID);
+        self.helper_in_branch(index as usize, rip);
         self.end();
         self.flags = None;
     }
@@ -6850,6 +7038,9 @@ impl<'a> Gen<'a> {
         let mut store = false;
         match insn.op {
             // rep movs and rep stos, forward and within a page
+            0xa6 | 0xa7 | 0xae | 0xaf if inline_rep_compare(&insn) => {
+                self.rep_compare(&insn, k, rip);
+            }
             0xa4 | 0xa5 | 0xaa | 0xab if inline_rep_string(&insn) => {
                 self.rep_string(&insn, k, rip);
                 store = true;

@@ -493,20 +493,37 @@ fn needs_full_barrier(insn: &Insn) -> bool {
 }
 
 /// `rep movs` and `rep stos` (F3 or F2: both repeat them) the generators run inline: 64-bit code
-/// with 64-bit addressing and a source with no segment base. The generated code runs the whole
+/// with 64-bit addressing, or 32-bit code with 32-bit addressing (`Flat32`'s DS and ES are flat
+/// and writable), and a source with no segment base. The generated code runs the whole
 /// instruction when it fits in the current source and destination pages, forward only (DF = 0)
 /// and through TLB hits, and otherwise hands all of it to `helper_exec` (the interpreter's
-/// `string_op`). Its condition on the source excludes FS and GS: the other bases are zero in
-/// 64-bit mode.
+/// `string_op` or `string_op_legacy`). Its condition on the source excludes FS and GS (and CS,
+/// which may be execute-only outside 64-bit mode); the other bases are zero.
 pub(crate) fn inline_rep_string(insn: &Insn) -> bool {
     let copies = matches!(insn.op, 0xa4 | 0xa5);
+    let address_size = match insn.mode {
+        CodeMode::Long64 => !insn.addr32,
+        CodeMode::Bits32 => insn.addr32,
+        CodeMode::Bits16 => false,
+    };
     (copies || matches!(insn.op, 0xaa | 0xab))
         && insn.rep != 0
-        && insn.mode == CodeMode::Long64
-        && !insn.addr32
+        && address_size
         && !insn.addr16
         && !insn.lock
-        && !(copies && (insn.seg == SEG_FS as u8 || insn.seg == SEG_GS as u8))
+        && !(copies && matches!(insn.seg as usize, SEG_FS | SEG_GS))
+        && !(copies && insn.mode != CodeMode::Long64 && insn.seg as usize == SEG_CS)
+}
+
+/// `repe`/`repne` cmps and scas the aarch64 and WebAssembly generators scan inline: 32-bit code
+/// with 32-bit addressing and a flat source (no FS, GS or CS override). See `Gen::rep_compare`.
+pub(crate) fn inline_rep_compare(insn: &Insn) -> bool {
+    matches!(insn.op, 0xa6 | 0xa7 | 0xae | 0xaf)
+        && insn.rep != 0
+        && insn.mode == CodeMode::Bits32
+        && insn.addr32
+        && !insn.lock
+        && !matches!(insn.seg as usize, SEG_FS | SEG_GS | SEG_CS)
 }
 
 /// The most bytes an inline `rep movs`/`rep stos` writes (`inline_rep_string`); a longer one goes
@@ -725,7 +742,10 @@ pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
         0xa0..=0xa3 => true,
         // movs, cmps, stos, lods, scas without rep, through DS (or FS/GS) and ES; a CS source
         // may be execute-only
-        0xa4..=0xa7 | 0xaa..=0xaf => insn.rep == 0 && insn.seg as usize != SEG_CS,
+        0xa4..=0xa7 | 0xaa..=0xaf if insn.rep == 0 => insn.seg as usize != SEG_CS,
+        // rep movs and rep stos within a page, repe/repne cmps and scas that end within one
+        0xa4 | 0xa5 | 0xaa | 0xab => inline_rep_string(insn),
+        0xa6 | 0xa7 | 0xae | 0xaf => inline_rep_compare(insn),
         // add/or/adc/sbb/and/sub/xor/cmp in their six forms
         0x00..=0x3f => insn.op & 7 < 6,
         // group 1 (82 is an alias the decoder leaves to the interpreter), test, xchg, mov,
