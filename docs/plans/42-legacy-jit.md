@@ -1,6 +1,6 @@
 # JIT for real mode, virtual-8086 mode and 32-bit protected mode
 
-**Status:** stage 1 (flat 32-bit protected mode and compatibility mode, with or without paging) in progress; stages 2 to 4 are proposals.
+**Status:** stage 1 (flat 32-bit protected mode and compatibility mode, with or without paging) done on the aarch64 generator; the x86-64 generator runs `Flat32` blocks with every instruction through `helper_exec`, and the WebAssembly backend leaves legacy code to the interpreter. Stages 2 to 4 are proposals.
 
 ## Why
 
@@ -24,11 +24,11 @@ A block is decoded and compiled for one *JIT mode*, and only runs while the CPU 
 
 ### Keying and the code tag
 
-Blocks stay keyed by physical address (`06-jit.md`, "Position independence"), but the same physical bytes mean different instructions in different modes, so the key carries the mode: `BlockKey`'s physical address is ORed with the mode's *code tag* (`blocks::code_tag`: 0 for `Long64`, so nothing about 64-bit keys changes, and a bit far above any physical address for each other mode; bit 63 stays `STRADDLER_TAG`). `Cpu::jit_code_tag` holds the tag of the mode the vCPU is running blocks in; `step_block` sets it before the lookup. The chain stub ORs it into the physical address it computes from the exec TLB before comparing with the jump cache entry, so a jump cache slot filled in one mode never matches in another, and the jump cache needs no flush on a mode change (compatibility-mode processes under a 64-bit kernel switch on every system call). Invalidation, the page-to-block index and the dirty log keep using untagged physical pages: a write to a page kills its blocks in every mode. Direct and cross-page links connect blocks found by tagged key, so a link never crosses modes. The aarch64 return stack is reset when `jit_code_tag` changes, since its landings belong to blocks of one mode. The persistent JIT cache (`40-jit-persistence.md`) finds blocks by their bytes: the record carries the tag, and a lookup only matches its own mode.
+Blocks stay keyed by physical address (`06-jit.md`, "Position independence"), but the same physical bytes mean different instructions in different modes, so the key carries the mode: `BlockKey`'s physical address is ORed with the mode's *code tag* (`blocks::code_tag`: 0 for `Long64`, so nothing about 64-bit keys changes, and a bit far above any physical address for each other mode; bit 63 stays `STRADDLER_TAG`). `Cpu::jit_code_tag` holds the tag of the mode the vCPU is running blocks in; `step_block` sets it before the lookup. The chain stub subtracts `Cpu::chain_phys_bias` (`ram_base` minus the tag, set with the tag) from the host address it gets from the exec TLB instead of `ram_base`, so the physical address it compares with the jump cache entry carries the tag at no extra instruction, so a jump cache slot filled in one mode never matches in another, and the jump cache needs no flush on a mode change (compatibility-mode processes under a 64-bit kernel switch on every system call). Invalidation, the page-to-block index and the dirty log keep using untagged physical pages: a write to a page kills its blocks in every mode. Direct and cross-page links connect blocks found by tagged key, so a link never crosses modes. The aarch64 return stack is reset when `jit_code_tag` changes, since its landings belong to blocks of one mode. The persistent JIT cache (`40-jit-persistence.md`) keeps only 64-bit blocks (tag 0) in stage 1; legacy blocks are recompiled each run.
 
 ### What ends a block
 
-`helpers::ends_block` keeps its 64-bit list and, for an instruction decoded outside `Long64`, adds everything that can change the mode, a segment, or the stack width, so that the change is seen by the run loop before the next block runs: pop of a segment register (`07 17 1f`, and `0f a1/a9` already), `les`/`lds`/`lss`/`lfs`/`lgs`, far `call`/`jmp` (`9a`, `ea`, `ff /3 /5` already), `into`, `sysenter`/`sysexit`, and the existing `mov sreg`, `iret`, `retf`, `int`, `mov cr`, `lmsw`, `clts`, task-register and descriptor-table loads. A terminal instruction that the block compiler does not inline runs in the interpreter (`helper_exec`) and then returns to the run loop (`exit_ok`), never to the chain stub, so the next block is looked up with the new mode's tag. As a safety net `helper_exec` checks, for an instruction decoded outside `Long64`, whether the instruction left the JIT mode it was compiled for, and if so asks the block to exit (`STATUS_EXIT_REQUESTED`); the debug build asserts it never fires for a non-terminal instruction.
+`helpers::ends_block` keeps its 64-bit list and, for an instruction decoded outside `Long64`, adds everything that can change the mode, a segment, or the stack width, so that the change is seen by the run loop before the next block runs: pop of a segment register (`07 17 1f`, and `0f a1/a9` already), `les`/`lds`/`lss`/`lfs`/`lgs`, far `call`/`jmp` (`9a`, `ea`, `ff /3 /5` already), `into`, `sysenter`/`sysexit`, and the existing `mov sreg`, `iret`, `retf`, `int`, `mov cr`, `lmsw`, `clts`, task-register and descriptor-table loads. A terminal instruction that the block compiler does not inline runs in the interpreter (`helper_exec`) and then returns to the run loop (`exit_ok`), never to the chain stub, so the next block is looked up with the new mode's tag. As a safety net `helper_exec` checks, for an instruction decoded outside `Long64`, whether the instruction left the JIT mode it was compiled for, and if so asks the block to exit (`STATUS_EXIT_REQUESTED`); the test build panics if it fires.
 
 Interrupts and exceptions are delivered only by the run loop, so a mode change there is seen at the next `step_block`.
 
@@ -40,16 +40,16 @@ The linear address of the block's second page (one instruction straddling a page
 
 ## Code generation (`jit/emit.rs`, `emit_x64.rs`, `emit_wasm.rs`)
 
-Each generator's `try_inline`/`try_stack_pair` is the one gate. For an instruction decoded outside `Long64` it first asks `helpers::legacy_inlinable(insn)`, an allow-list shared by the three backends of the forms whose lowering is correct in the block's mode; everything else runs through `helper_exec` exactly as an unlowered 64-bit instruction does. So a form is either proven (a differential case in 32-bit mode) or interpreted, never silently compiled with 64-bit semantics.
+Each generator's `try_inline` is the one gate. For an instruction decoded outside `Long64` it first asks `helpers::inlinable_in_mode(insn)`, which is `helpers::legacy_inlinable(insn)`, an allow-list shared by the backends, of the forms whose lowering is correct in the block's mode; everything else runs through `helper_exec` exactly as an unlowered 64-bit instruction does. So a form is either proven (a differential case in 32-bit mode) or interpreted, never silently compiled with 64-bit semantics. In stage 1 only the aarch64 generator has the 32-bit lowerings, so `inlinable_in_mode` answers no for every legacy instruction on other hosts (`helpers::LOWERS_LEGACY`); the x86-64 generator gets its own in stage 2. `try_stack_pair` (the paired push/pop fusion) declines in a 32-bit block.
 
 What differs, and how each generator handles it:
 
 - **Operand size.** 16- and 32-bit operand sizes are what 64-bit code gets with `66` or without REX.W; the lowerings already handle them, including the zero-extension of a 32-bit register write. `opsize` is never 8.
 - **Byte registers.** Without REX, register numbers 4..7 are ah..bh, which the lowerings already do for 64-bit code without a REX prefix.
-- **Address size.** In 32-bit code the default address size is 32 bits (`Insn::addr32`). The generators' effective-address code truncates the sum of base, scaled index and displacement to 32 bits when `addr32` is set (aarch64 `mov w, w`, x86-64 a 32-bit `mov`, WebAssembly `i64.and`). This also lets 64-bit memory forms with a `67` prefix be inlined, which they were not.
+- **Address size.** In 32-bit code the default address size is 32 bits (`Insn::addr32`). `effective_address` truncates the sum of base, scaled index and displacement to 32 bits for an instruction decoded outside `Long64` (aarch64 `uxtw`); `helpers::plain_address_size` is the address-size test the memory lowerings use in place of `!addr32`. A `67` prefix (16-bit addressing in 32-bit code, 32-bit in 64-bit code) stays in the interpreter.
 - **Segments.** In `Flat32`, CS, DS, ES and SS have base 0 and limit 4 GiB, so the linear address is the 32-bit effective address and the limit check passes for every access that does not wrap past 4 GiB (below). A memory operand with an FS or GS override in `Flat32` has a base and a real limit (Windows' TEB and KPCR are 4 KiB): stage 1 sends it to the interpreter (`legacy_inlinable` says no); stage 3 adds the base and an inline limit check.
 - **Instruction pointer.** A `rip` the generators materialise (`Gen::rip_to`) is EIP: page base plus offset, truncated to 32 bits in a 32-bit block, so a branch past 4 GiB wraps as the interpreter's `branch_near` does. Same-page links never wrap. Branches with a 16-bit operand size (`66 e9`, `66 c3`) truncate to 16 bits: stage 1 leaves them to the interpreter.
-- **Stack.** `push`/`pop`/`call`/`ret` move 4 bytes with SS.B set (`Flat32` requires it), and ESP wraps at 32 bits with the upper half of RSP cleared (`Cpu::set_stack_pointer`). The 64-bit stack lowerings are parameterised by a slot size of 4 and a 32-bit stack pointer update. With a shadow stack active (`shadow_stack_on`, checked at run time as the 64-bit call does) a 32-bit call or ret goes out of line to the interpreter. `pusha`/`popa`, `enter`, `pushf`/`popf` and 16-bit pushes stay in the interpreter in stage 1.
+- **Stack.** `push`/`pop`/`call`/`ret` move 4 bytes with SS.B set (`Flat32` requires it), and ESP wraps at 32 bits with the upper half of RSP cleared (`Cpu::set_stack_pointer`). The aarch64 stack lowerings take the slot size and the stack pointer wrap from the block's mode (`Gen::stack_slot`, `wrap_stack`) and move 4-byte slots through the ordinary memory access paths (the stack thunks are 8 bytes wide); `ret imm16` (`c2`) is lowered for 32-bit blocks only and is an inline terminator. With a shadow stack active (`shadow_stack_on`, checked at run time as the 64-bit call does) a 32-bit call or ret goes out of line to the interpreter. `pusha`/`popa`, `enter`, `pushf`/`popf` and 16-bit pushes stay in the interpreter in stage 1.
 - **Opcodes that differ.** `63` is `arpl` (not `movsxd`), `c4`/`c5` may be `les`/`lds`, `62` is `bound`; swapgs, syscall and sysret do not exist. None is on the allow-list.
 
 ### The 4 GiB wrap
@@ -72,9 +72,9 @@ Three levels, from finest to coarsest:
 
 ## Tests
 
-- Differential cases in a flat 32-bit protected-mode harness (`testkit::Harness::flat32`, built on `legacy_support::protected32`'s descriptors, with and without paging): every form on `legacy_inlinable` gets a `testkit::assert_jit_matches_interpreter` case (`jit/diff_legacy.rs`), including 32-bit addressing and its wrap, byte registers, the stack forms and their ESP wrap, jcc/jmp/call/ret and their 4 GiB wrap, and a block that stops at each new block-ending instruction.
+- Differential cases in a flat 32-bit protected-mode harness (`legacy_support::enter_protected32`, with and without paging, code mapped high, ESP at the top and bottom of the address space): every form on `legacy_inlinable` gets a `testkit::assert_jit_matches_interpreter` case (`jit/diff_legacy.rs`), including 32-bit addressing and its wrap, byte registers, the stack forms and their ESP wrap, jcc/jmp/call/ret, an FS operand, a segment load that leaves `Flat32` inside a block, a page fault, an access straddling 4 GiB, and #DE. `the_allowed_forms_never_reach_the_interpreter` checks the allowed forms are actually lowered, not silently sent to `helper_exec`.
 - Mode keying: the same physical bytes run as 64-bit and as 32-bit code produce two blocks, a chain from one mode never enters the other's block, and a segment load inside a block returns to the run loop.
-- The wasm32-wasip1 differential corpus runs the same cases on the WebAssembly backend.
+- The wasm32-wasip1 differential corpus still passes; it does not exercise `Flat32`, which the WebAssembly backend does not compile in stage 1 (`Cpu::jit_mode` answers none there): its generator would need the same address, EIP and stack changes, and its module-per-hot-region compiler its own keying by mode.
 - A real guest: Alpine's x86 `vmlinuz-lts` to a shell under `--verify`, and its boot timed with and without the JIT.
 
 ## Stages
@@ -86,7 +86,15 @@ Three levels, from finest to coarsest:
 
 ## Measurements
 
-(Filled in as stage 1 lands.)
+Alpine's x86 `vmlinuz-lts` (Linux 7.3.7, 32-bit, paging on) with its `initramfs-lts`, `--firmware none -m 512 --time 1700000000 --cmdline "console=ttyS0 rdinit=/bin/sh"`, release build on an Apple Silicon host, wall time from start to `Run /bin/sh`:
+
+| | time | |
+|---|---|---|
+| interpreter only (before this plan) | 102.5 s | |
+| `Flat32` blocks, every instruction through `helper_exec` | 62.9 s | 1.6x |
+| stage 1 aarch64 lowerings | 2.96 s | 35x |
+
+`--verify` reaches `Run /bin/sh` with no divergence (87 s). Before the lowerings the helper histogram (`--debug`) was dominated by 32-bit-addressed mov, lea and movzx, register ALU and jcc; FS operands were negligible on Linux (Windows uses FS far more: measure on XP before stage 2).
 
 ## Open
 
