@@ -654,6 +654,16 @@ pub(crate) fn plain_address_size(insn: &Insn) -> bool {
 
 /// Whether the generators may lower `insn` at all: always in 64-bit mode, by `legacy_inlinable`
 /// outside it.
+/// ModRM `mod` of a register operand.
+const MODRM_MOD_REGISTER: u8 = 3;
+
+/// A memory operand whose address is changed after `effective_address` forms it, or that is
+/// not a data access: a segment check on the formed address would not cover it.
+fn moves_its_address(insn: &Insn) -> bool {
+    matches!(insn.op, 0x1a3 | 0x1ab | 0x1b3 | 0x1bb)
+        || (insn.op == 0xff && matches!(insn.reg & 7, 2..=5))
+}
+
 pub(crate) fn inlinable_in_mode(insn: &Insn) -> bool {
     insn.mode == CodeMode::Long64 || (LOWERS_LEGACY && legacy_inlinable(insn))
 }
@@ -670,18 +680,29 @@ pub(crate) const LOWERS_LEGACY: bool = cfg!(target_arch = "aarch64");
 /// so a form is compiled only once a differential case in a 32-bit harness covers it
 /// (`jit/diff_legacy.rs`).
 pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
-    // 32-bit code with 32-bit addressing only; FS and GS have a base and a limit, and a CS
-    // override reads through a segment that may be execute-only.
-    if insn.mode != CodeMode::Bits32
-        || !insn.addr32
-        || insn.vex
-        || insn.evex
-        || matches!(insn.seg as usize, SEG_FS | SEG_GS | SEG_CS)
-    {
+    // 32-bit code with 32-bit addressing only.
+    if insn.mode != CodeMode::Bits32 || !insn.addr32 || insn.vex || insn.evex {
         return false;
+    }
+    let memory =
+        insn.has_modrm && insn.md != MODRM_MOD_REGISTER || (0xa0..=0xa3).contains(&insn.op);
+    // An override means nothing to lea or to a form without a memory operand (gcc pads with
+    // `2e`-prefixed lea and nop). A CS operand reads through a segment that may be
+    // execute-only: the interpreter's. FS and GS have a base and a limit, which the aarch64
+    // generator checks inline for a plain data operand (`Gen::legacy_segment`), not for the
+    // forms that move the address after forming it (bt with a register offset) or use it as
+    // a branch target.
+    if memory && insn.op != 0x8d {
+        match insn.seg as usize {
+            SEG_CS => return false,
+            SEG_FS | SEG_GS if moves_its_address(insn) => return false,
+            _ => {}
+        }
     }
     let group = insn.reg & 7;
     match insn.op {
+        // mov al/eax with an absolute offset
+        0xa0..=0xa3 => true,
         // add/or/adc/sbb/and/sub/xor/cmp in their six forms
         0x00..=0x3f => insn.op & 7 < 6,
         // group 1 (82 is an alias the decoder leaves to the interpreter), test, xchg, mov,
@@ -694,9 +715,9 @@ pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
         0xc0 | 0xc1 | 0xd0..=0xd3 | 0xc6 | 0xc7 | 0x69 | 0x6b => true,
         // group 3, inc/dec r/m8, cld/std
         0xf6 | 0xf7 | 0xfe | 0xfc | 0xfd => true,
-        // inc/dec r/m (and the one-byte inc/dec r32 `decode_block` turns into them); the
-        // indirect calls and jumps load 4-byte targets the generators do not handle yet
-        0xff => group <= 1,
+        // inc/dec r/m (and the one-byte inc/dec r32 `decode_block` turns into them); call,
+        // jmp and push r/m with a 4-byte slot (far call and jmp end the block)
+        0xff => group <= 1 || matches!(group, 2 | 4 | 6) && !insn.p66,
         // push and pop of a register or an immediate, leave, and the near branches: the stack
         // slot is 4 bytes and EIP wraps at 4 GiB; with a 66 prefix they are 16-bit
         0x50..=0x5f | 0x68 | 0x6a | 0xc9 | 0x70..=0x7f | 0xe8 | 0xe9 | 0xeb | 0xc2 | 0xc3 => {

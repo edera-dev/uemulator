@@ -5,9 +5,9 @@
 //! or end the block. Snippets are `BITS=32 hack/asm.sh`.
 
 use super::diff_tests::*;
-use crate::cpu::SEG_FS;
 use crate::cpu::legacy_support::{enter_protected32, set_descriptor};
 use crate::cpu::test_support::{FOUR_MIB, LegacyTables, PTE_P, PTE_W, descriptor};
+use crate::cpu::{SEG_FS, SEG_GS, SEG_PRESENT, SEG_TYPE_READ_WRITE};
 use crate::testkit::*;
 
 /// A 4 MiB page above 2 GiB mapping the seeded scratch data, as a kernel's direct map would.
@@ -26,6 +26,11 @@ const BASED_DS_BASE: u32 = 0x1000;
 const ACCESS_DATA: u8 = 0x92;
 const FLAGS_BIG_PAGE: u8 = 0xc;
 const FS_BASE: u64 = SCRATCH + 0x2000;
+const GS_BASE: u64 = SCRATCH + 0x3000;
+/// A Windows TEB-sized FS: one page.
+const SMALL_LIMIT: u32 = 0xfff;
+/// An FS base near the top of the address space, so offsets past 0x1000 wrap to low memory.
+const WRAPPING_BASE: u64 = 0xffff_f000;
 
 fn flat(h: &mut Harness) {
     seed_registers_and_memory(h);
@@ -82,6 +87,31 @@ fn paged_high_code(h: &mut Harness) {
 fn flat_fs_base(h: &mut Harness) {
     flat(h);
     h.cpu.seg[SEG_FS].base = FS_BASE;
+}
+
+fn flat_fs_gs_bases(h: &mut Harness) {
+    flat_fs_base(h);
+    h.cpu.seg[SEG_GS].base = GS_BASE;
+}
+
+fn flat_small_fs(h: &mut Harness) {
+    flat_fs_base(h);
+    h.cpu.seg[SEG_FS].limit = SMALL_LIMIT;
+}
+
+fn flat_read_only_fs(h: &mut Harness) {
+    flat_small_fs(h);
+    h.cpu.seg[SEG_FS].flags &= !SEG_TYPE_READ_WRITE;
+}
+
+fn flat_null_fs(h: &mut Harness) {
+    flat_fs_base(h);
+    h.cpu.seg[SEG_FS].flags &= !SEG_PRESENT;
+}
+
+fn flat_wrapping_fs(h: &mut Harness) {
+    flat(h);
+    h.cpu.seg[SEG_FS].base = WRAPPING_BASE;
 }
 
 fn flat_based_ds(h: &mut Harness) {
@@ -302,15 +332,139 @@ fn shifts_multiplies_bit_operations_and_extensions() {
     check_with(&code, flat);
 }
 
-/// FS has a base; its operands stay in the interpreter between inline instructions.
+/// FS has a base: an operand through it next to flat ones.
 #[test]
-fn an_fs_operand_runs_in_the_interpreter_inside_the_block() {
+fn an_fs_operand_adds_its_base_between_flat_ones() {
     // mov ebx, 0x400100; mov eax, fs:[0x10]; add eax, [ebx]; mov fs:[0x20], eax; inc eax; hlt
     let code = [
         0xbb, 0x00, 0x01, 0x40, 0x00, 0x64, 0xa1, 0x10, 0x00, 0x00, 0x00, 0x03, 0x03, 0x64, 0xa3,
         0x20, 0x00, 0x00, 0x00, 0x40, 0xf4,
     ];
     check_with(&code, flat_fs_base);
+}
+
+/// FS and GS operands in every allowed shape: loads, stores, read-modify-writes, a locked one,
+/// moffs, a scaled index, a byte store and a push from memory.
+#[test]
+fn fs_and_gs_operands_add_their_bases() {
+    // mov eax, fs:[0x10]; add eax, fs:[0x14]; mov fs:[0x20], eax; add dword ptr fs:[0x24], 7;
+    // lock add fs:[0x28], eax; inc dword ptr gs:[0x2c]; movzx ecx, byte ptr fs:[0x31];
+    // mov edx, fs:[ecx*4+0x40]; mov eax, gs:[0x8]; mov fs:[0x40], dl; push dword ptr fs:[0x10];
+    // pop esi; hlt
+    let code = [
+        0x64, 0xa1, 0x10, 0x00, 0x00, 0x00, 0x64, 0x03, 0x05, 0x14, 0x00, 0x00, 0x00, 0x64, 0xa3,
+        0x20, 0x00, 0x00, 0x00, 0x64, 0x83, 0x05, 0x24, 0x00, 0x00, 0x00, 0x07, 0x64, 0xf0, 0x01,
+        0x05, 0x28, 0x00, 0x00, 0x00, 0x65, 0xff, 0x05, 0x2c, 0x00, 0x00, 0x00, 0x64, 0x0f, 0xb6,
+        0x0d, 0x31, 0x00, 0x00, 0x00, 0x64, 0x8b, 0x14, 0x8d, 0x40, 0x00, 0x00, 0x00, 0x65, 0xa1,
+        0x08, 0x00, 0x00, 0x00, 0x64, 0x88, 0x15, 0x40, 0x00, 0x00, 0x00, 0x64, 0xff, 0x35, 0x10,
+        0x00, 0x00, 0x00, 0x5e, 0xf4,
+    ];
+    check_with(&code, flat_fs_gs_bases);
+    check_with(&code, flat_small_fs);
+}
+
+/// The last whole dword of a one-page FS is inline, a byte after it takes the interpreter (the
+/// inline check covers 4 bytes), with a compare's flags waiting across both for the jcc.
+#[test]
+fn an_fs_operand_near_its_limit_keeps_the_flags_for_the_jcc() {
+    // cmp eax, ebx; mov ecx, fs:[0xffc]; jz 1f; mov edx, 1; 1: cmp eax, eax;
+    // movzx ecx, byte ptr fs:[0xffd]; jz 2f; mov esi, 1; 2: hlt
+    let code = [
+        0x39, 0xd8, 0x64, 0x8b, 0x0d, 0xfc, 0x0f, 0x00, 0x00, 0x74, 0x05, 0xba, 0x01, 0x00, 0x00,
+        0x00, 0x39, 0xc0, 0x64, 0x0f, 0xb6, 0x0d, 0xfd, 0x0f, 0x00, 0x00, 0x74, 0x05, 0xbe, 0x01,
+        0x00, 0x00, 0x00, 0xf4,
+    ];
+    check_with(&code, flat_small_fs);
+}
+
+/// A dword straddling FS's limit is #GP; a byte in the last 3 bytes is fine (through the
+/// interpreter); a read-only FS takes loads and refuses stores; a null FS refuses both.
+#[test]
+fn fs_limit_type_and_presence_faults_match_the_interpreter() {
+    // mov eax, fs:[0xffe]; hlt
+    let straddle = [0x64, 0xa1, 0xfe, 0x0f, 0x00, 0x00, 0xf4];
+    // mov al, fs:[0xfff]; mov fs:[0], eax; hlt
+    let byte_then_store = [
+        0x64, 0xa0, 0xff, 0x0f, 0x00, 0x00, 0x64, 0xa3, 0x00, 0x00, 0x00, 0x00, 0xf4,
+    ];
+    let faults = |code: &[u8], setup: fn(&mut Harness)| {
+        let result = run_checked(code, setup);
+        assert!(
+            matches!(result.interpreter_stop, Stop::Fault { .. }),
+            "{:?}",
+            result.interpreter_stop
+        );
+    };
+    faults(&straddle, flat_small_fs);
+    check_with(&byte_then_store, flat_small_fs);
+    faults(&byte_then_store, flat_read_only_fs);
+    faults(&byte_then_store, flat_null_fs);
+}
+
+/// The base plus the offset wraps at 4 GiB.
+#[test]
+fn an_fs_linear_address_wraps_at_4_gib() {
+    // mov eax, fs:[0x1010]; mov fs:[0x1014], eax; hlt
+    let code = [
+        0x64, 0xa1, 0x10, 0x10, 0x00, 0x00, 0x64, 0xa3, 0x14, 0x10, 0x00, 0x00, 0xf4,
+    ];
+    check_with(&code, flat_wrapping_fs);
+}
+
+/// mov al/eax/ax with an absolute offset, with explicit DS and FS/GS overrides.
+#[test]
+fn moffs_moves_use_the_absolute_offset() {
+    // mov eax, ds:[0x400100]; mov ds:[0x400108], eax; mov al, ds:[0x400111];
+    // mov ds:[0x400109], al; mov eax, fs:[0x10]; mov gs:[0x20], eax; mov ax, ds:[0x400104]; hlt
+    let code = [
+        0x3e, 0xa1, 0x00, 0x01, 0x40, 0x00, 0x3e, 0xa3, 0x08, 0x01, 0x40, 0x00, 0x3e, 0xa0, 0x11,
+        0x01, 0x40, 0x00, 0x3e, 0xa2, 0x09, 0x01, 0x40, 0x00, 0x64, 0xa1, 0x10, 0x00, 0x00, 0x00,
+        0x65, 0xa3, 0x20, 0x00, 0x00, 0x00, 0x3e, 0x66, 0xa1, 0x04, 0x01, 0x40, 0x00, 0xf4,
+    ];
+    check_with(&code, flat_fs_gs_bases);
+    check_with(&code, paged);
+}
+
+/// lea ignores its segment override, FS and GS included (gcc pads with `2e` lea).
+#[test]
+fn lea_ignores_segment_overrides() {
+    // lea esi, cs:[esi]; lea eax, fs:[ebx+8]; lea ecx, gs:[0x10]; hlt
+    let code = [
+        0x2e, 0x8d, 0x36, 0x64, 0x8d, 0x43, 0x08, 0x65, 0x8d, 0x0d, 0x10, 0x00, 0x00, 0x00, 0xf4,
+    ];
+    check_with(&code, flat_fs_gs_bases);
+}
+
+/// bt with a register offset moves the address by the offset's dwords, and the sum wraps at
+/// 4 GiB like any 32-bit offset: a negative offset from a low address lands in the top page.
+#[test]
+fn a_bit_test_register_offset_wraps_at_4_gib() {
+    // mov ebx, 0x10; mov eax, -0x100; bt [ebx], eax; bts [ebx], eax; mov eax, 0x7f;
+    // btc [ebx], eax; hlt
+    let code = [
+        0xbb, 0x10, 0x00, 0x00, 0x00, 0xb8, 0x00, 0xff, 0xff, 0xff, 0x0f, 0xa3, 0x03, 0x0f, 0xab,
+        0x03, 0xb8, 0x7f, 0x00, 0x00, 0x00, 0x0f, 0xbb, 0x03, 0xf4,
+    ];
+    check_with(&code, paged);
+}
+
+/// call, jmp and push through a register and through memory (FS included) move 4-byte targets
+/// and slots; at a high EIP too.
+#[test]
+fn indirect_calls_jumps_and_pushes_move_four_bytes() {
+    // call L; L: pop ebx; lea eax, [ebx+t1-L]; call eax; lea ecx, [ebx+t2-L]; push ecx;
+    // call dword ptr [esp]; pop ecx; lea edx, [ebx+t3-L]; push edx; push dword ptr [esp];
+    // pop esi; mov fs:[0x10], edx; push dword ptr fs:[0x10]; pop eax; jmp dword ptr [esp];
+    // t1: inc edi; ret; t2: add edi, 2; ret; t3: lea eax, [ebx+t4-L]; jmp eax; t4: hlt
+    let code = [
+        0xe8, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x8d, 0x83, 0x31, 0x00, 0x00, 0x00, 0xff, 0xd0, 0x8d,
+        0x8b, 0x33, 0x00, 0x00, 0x00, 0x51, 0xff, 0x14, 0x24, 0x59, 0x8d, 0x93, 0x37, 0x00, 0x00,
+        0x00, 0x52, 0xff, 0x34, 0x24, 0x5e, 0x64, 0x89, 0x15, 0x10, 0x00, 0x00, 0x00, 0x64, 0xff,
+        0x35, 0x10, 0x00, 0x00, 0x00, 0x58, 0xff, 0x24, 0x24, 0x47, 0xc3, 0x83, 0xc7, 0x02, 0xc3,
+        0x8d, 0x83, 0x3f, 0x00, 0x00, 0x00, 0xff, 0xe0, 0xf4,
+    ];
+    check_with(&code, flat_fs_base);
+    check_with(&code, paged_high_code);
 }
 
 /// mov ds to a segment with a base, an access through it (interpreted), then back to the flat one.
@@ -409,6 +563,12 @@ const LOWERED: &[(&str, &[u8])] = &[
     ("call 1f; 1:", &[0xe8, 0x00, 0x00, 0x00, 0x00]),
     ("jmp 1f; 1:", &[0xeb, 0x00]),
     ("bt eax, 5", &[0x0f, 0xba, 0xe0, 0x05]),
+    ("mov eax, fs:[ebx]", &[0x64, 0x8b, 0x03]),
+    ("add gs:[ebx], eax", &[0x65, 0x01, 0x03]),
+    ("mov eax, ds:[moffs]", &[0xa1, 0x00, 0x01, 0x40, 0x00]),
+    ("mov ds:[moffs], al", &[0xa2, 0x00, 0x01, 0x40, 0x00]),
+    ("lea esi, cs:[esi]", &[0x2e, 0x8d, 0x36]),
+    ("push dword ptr [ebx]", &[0xff, 0x33]),
 ];
 
 /// Every form of `LOWERED`, run three times in flat 32-bit code, never reaches the interpreter:
