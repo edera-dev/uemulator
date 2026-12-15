@@ -48,7 +48,8 @@ const IOPL_SHIFT: u32 = 12;
 
 /// EFLAGS bits popf/iretq load at any CPL. IF is added when CPL <= IOPL and IOPL when CPL is 0
 /// (see `Cpu::loadable_eflags`). RF and VM are never loaded by either.
-const EFLAGS_ALWAYS_LOADABLE: u64 = CF | PF | AF | ZF | SF | TF | DF | OF | NT | AC | EFLAGS_ID;
+pub(crate) const EFLAGS_ALWAYS_LOADABLE: u64 =
+    CF | PF | AF | ZF | SF | TF | DF | OF | NT | AC | EFLAGS_ID;
 
 /// sahf/lahf transfer these flags (SF, ZF, AF, PF, CF) to and from AH.
 const LAHF_SAHF_FLAGS: u64 = SF | ZF | AF | PF | CF;

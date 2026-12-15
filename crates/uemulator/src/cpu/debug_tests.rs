@@ -371,6 +371,25 @@ fn popf_that_sets_tf_traps_only_after_the_next_instruction() {
     );
 }
 
+/// The same in flat 32-bit code, where the JIT lowers popfd: an image with TF set goes to the
+/// interpreter, which owns the trap.
+#[test]
+fn a_32_bit_popf_that_sets_tf_traps_only_after_the_next_instruction() {
+    // pushfd; or dword ptr [esp], 0x100; popfd; nop; nop; hlt
+    const SET_TF_WITH_POPFD: [u8; 12] = [
+        0x9c, 0x81, 0x0c, 0x24, 0x00, 0x01, 0x00, 0x00, 0x9d, 0x90, 0x90, 0xf4,
+    ];
+    on_both_engines(
+        &SET_TF_WITH_POPFD,
+        crate::cpu::legacy_support::enter_protected32,
+        |h, engine| {
+            assert_eq!(h.run(100), DEBUG_TRAP, "{engine}");
+            assert_eq!(h.cpu.rip, CODE_BASE + 10, "{engine}: after the first nop");
+            assert_eq!(h.cpu.icount, 4, "{engine}");
+        },
+    );
+}
+
 #[test]
 fn mov_ss_holds_its_single_step_trap_over_the_next_instruction() {
     on_both_engines(

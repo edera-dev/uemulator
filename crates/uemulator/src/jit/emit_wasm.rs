@@ -57,11 +57,13 @@ use super::wasm_encode::{
 };
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{CodeMode, Insn, NO_REG, VEX_OP_FLAG};
-use crate::cpu::flags::{AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, RF, VM, ZF};
+use crate::cpu::flags::{
+    AC, ARITH, CF, DF, IF, IOPL, LazyFlagsOp, OF, RESERVED_ONE, RF, TF, VM, ZF,
+};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{
-    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, SEG_FS, SEG_GS, SEG_PRESENT, Seg,
-    TLB_ENTRIES_PER_MODE, TLB_TAG_SHADOW_STACK, TlbEntry,
+    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_FS, SEG_GS,
+    SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
 // Offsets into `Cpu` baked into generated code; see the same list in `emit_x64.rs`. They come from
@@ -5845,6 +5847,142 @@ impl<'a> Gen<'a> {
         self.flags = None;
     }
 
+    /// popf (64-bit, or 32-bit in 32-bit code): the popped image replaces the flags this
+    /// privilege may load (IF only at CPL <= IOPL, IOPL only at CPL 0, never RF or VM), as the
+    /// interpreter's popf does; it ends the block. An image with TF set, which single-steps the
+    /// next instruction, and an SVM guest go to the interpreter (the aarch64 `Gen::popf`).
+    fn popf(&mut self, index: u32, rip: u64) {
+        let (image, flags, loadable) = (VALUE, SCRATCH, SCRATCH_B);
+        self.flush_flags();
+        self.flags = None;
+        self.svm_guest_running();
+        self.c.begin_if(BLOCK_VOID);
+        self.helper_in_branch(index as usize, rip);
+        self.c.op(op::ELSE);
+        self.materialize_eflags();
+        self.stack_address(0);
+        self.stack_load(index, rip);
+        self.c.local_set(image);
+        self.c
+            .local_get(CPU)
+            .mem(op::I64_LOAD, EFLAGS)
+            .local_set(flags);
+        // EFLAGS_ALWAYS_LOADABLE, IF when CPL <= IOPL, IOPL at CPL 0
+        self.c
+            .i64_const(EFLAGS_ALWAYS_LOADABLE as i64)
+            .i64_const(IF as i64)
+            .i64_const(0);
+        self.c.local_get(CPU).mem(op::I32_LOAD8_U, CPL);
+        self.c
+            .local_get(flags)
+            .i64_const(IOPL_SHIFT)
+            .op(op::I64_SHR_U)
+            .i64_const(IOPL_MASK)
+            .op(op::I64_AND)
+            .op(op::I32_WRAP_I64)
+            .op(op::I32_LE_U)
+            .op(op::SELECT)
+            .op(op::I64_OR)
+            .i64_const(IOPL as i64)
+            .i64_const(0);
+        self.c
+            .local_get(CPU)
+            .mem(op::I32_LOAD8_U, CPL)
+            .op(op::I32_EQZ)
+            .op(op::SELECT)
+            .op(op::I64_OR)
+            .local_set(loadable);
+        // (flags & !loadable) | (image & loadable) | RESERVED_ONE
+        self.c
+            .local_get(flags)
+            .local_get(flags)
+            .local_get(loadable)
+            .op(op::I64_AND)
+            .op(op::I64_XOR)
+            .local_get(image)
+            .local_get(loadable)
+            .op(op::I64_AND)
+            .op(op::I64_OR)
+            .i64_const(RESERVED_ONE as i64)
+            .op(op::I64_OR)
+            .local_set(flags);
+        self.c
+            .local_get(flags)
+            .i64_const(TF as i64)
+            .op(op::I64_AND)
+            .op(op::I64_EQZ)
+            .begin_if(BLOCK_VOID);
+        self.c
+            .local_get(CPU)
+            .local_get(flags)
+            .mem(op::I64_STORE, EFLAGS);
+        self.set_rsp_from_address(self.stack_slot());
+        self.c.op(op::ELSE);
+        self.helper_in_branch(index as usize, rip);
+        self.end();
+        self.end();
+    }
+
+    /// cmpxchg8b m64 (`0f c7 /1` without REX.W): edx:eax against the 8 aligned bytes; equal,
+    /// they become ecx:ebx and ZF is set, else edx:eax take them (zero-extended) and ZF is
+    /// clear, the only flag that changes, so the flags are materialized first. A misaligned
+    /// operand and a write-TLB miss go to the interpreter (the aarch64 `Gen::cmpxchg8b`).
+    fn cmpxchg8b(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
+        const OPERAND_BYTES: u8 = 8;
+        let (found, expected, half) = (LHS, RHS, SCRATCH);
+        self.flush_flags();
+        self.flags = None;
+        self.materialize_eflags();
+        self.ea(insn, next);
+        self.c
+            .local_get(ADDR)
+            .i64_const(OPERAND_BYTES as i64 - 1)
+            .op(op::I64_AND)
+            .op(op::I64_EQZ);
+        // An aligned 8-byte access never crosses a page.
+        self.tlb_probe(OPERAND_BYTES, TLB_TAG_WRITE);
+        self.c.op(op::I32_AND).begin_if(BLOCK_VOID);
+        self.host_address();
+        self.c.local_set(SLOT);
+        self.c.local_get(SLOT).mem(op::I64_LOAD, 0).local_set(found);
+        self.read_reg(GUEST_RDX, false, 4);
+        self.c.i64_const(32).op(op::I64_SHL);
+        self.read_reg(GUEST_RAX, false, 4);
+        self.c.op(op::I64_OR).local_set(expected);
+        self.c
+            .local_get(found)
+            .local_get(expected)
+            .op(op::I64_EQ)
+            .op(op::I64_EXTEND_I32_U)
+            .local_tee(CARRY)
+            .op(op::I32_WRAP_I64)
+            .begin_if(BLOCK_VOID);
+        self.c.local_get(SLOT);
+        self.read_reg(GUEST_RCX, false, 4);
+        self.c.i64_const(32).op(op::I64_SHL);
+        self.read_reg(GUEST_RBX, false, 4);
+        self.c.op(op::I64_OR).mem(op::I64_STORE, 0);
+        self.c.op(op::ELSE);
+        self.c
+            .local_get(found)
+            .i64_const(LOW_DWORD)
+            .op(op::I64_AND)
+            .local_set(half);
+        self.write_reg(GUEST_RAX, false, 8, half);
+        self.c
+            .local_get(found)
+            .i64_const(32)
+            .op(op::I64_SHR_U)
+            .local_set(half);
+        self.write_reg(GUEST_RDX, false, 8, half);
+        self.end();
+        self.set_eflags_bit(ZF, CARRY);
+        self.c.op(op::ELSE);
+        self.helper_in_branch(index as usize, rip);
+        self.end();
+        self.flags = None;
+    }
+
     /// sti at CPL <= IOPL: IF set, and the one-instruction interrupt shadow opened when IF was
     /// clear. Above IOPL (#GP, or VME/PVI's virtual flag) the interpreter runs it. sti ends its
     /// block (`ends_block`), which `compile` does with an exit to the run loop, where a pending
@@ -7063,6 +7201,17 @@ impl<'a> Gen<'a> {
                 self.cmpxchg16b(&insn, next, k, rip);
                 store = true;
             }
+            // cmpxchg8b m64 (0f c7 /1), with or without LOCK
+            0x1c7
+                if is_mem
+                    && insn.reg & 7 == 1
+                    && osz != 8
+                    && insn.rep == 0
+                    && plain_address_size(&insn) =>
+            {
+                self.cmpxchg8b(&insn, next, k, rip);
+                store = true;
+            }
             // group 3 /6 div and /7 idiv r/m at 32 and 64 bits
             0xf7 if wide && plain && matches!(insn.reg & 7, GROUP3_DIV | GROUP3_IDIV) => {
                 self.divide(&insn, insn.reg & 7 == GROUP3_IDIV, next, k, rip);
@@ -7155,6 +7304,8 @@ impl<'a> Gen<'a> {
                 store = true;
             }
             0xfb if !insn.lock => self.sti(k, rip),
+            // popf; it ends the block like sti
+            0x9d if !insn.p66 && !insn.lock => self.popf(k, rip),
             // cld / std: only DF changes; the string instructions read it from `Cpu::eflags`
             0xfc | 0xfd if !insn.lock => {
                 self.c

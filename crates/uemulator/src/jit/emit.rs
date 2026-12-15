@@ -70,11 +70,14 @@ use super::vector::{
 };
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{CodeMode, Insn, NO_REG, VEX_OP_FLAG};
-use crate::cpu::flags::{AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, SZP_CF_OF_SRC_CF_BIT, ZF};
+use crate::cpu::flags::{
+    AC, ARITH, CF, DF, IF, IOPL, LazyFlagsOp, OF, RESERVED_ONE, SZP_CF_OF_SRC_CF_BIT, TF, ZF,
+};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE};
 use crate::cpu::{
-    Cpu, SEG_FS, SEG_GS, SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE, TLB_TAG_SHADOW_STACK, TlbEntry,
+    Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_FS, SEG_GS, SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE,
+    TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
 // Byte offsets into the `#[repr(C)]` `Cpu` and `TlbEntry`, burned into the generated code.
@@ -3569,6 +3572,120 @@ impl<'a> Gen<'a> {
         true
     }
 
+    /// popf (64-bit, or 32-bit in 32-bit code): the popped image replaces the flags this
+    /// privilege may load (`Cpu::loadable_eflags`: IF only at CPL <= IOPL, IOPL only at CPL 0;
+    /// RF and VM never), the rest stay, as the interpreter's popf does. It ends the block, so a
+    /// pending interrupt that IF lets through is taken next. An image with TF set goes to the
+    /// interpreter, which owns the single-step trap after the next instruction, and so does an
+    /// SVM guest (its host may intercept popf). popfw stays there too.
+    fn popf(&mut self, insn_index: u32, rip: u64) {
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
+        self.exit_to_interpreter_in_svm_guest(slow);
+        self.materialize_flags();
+        let slot = self.stack_slot();
+        self.load_gpr(ADDRESS, RSP);
+        self.wrap_to_32_bits(ADDRESS);
+        self.stack_load_slot(VALUE, insn_index, rip);
+        let (flags, loadable, scratch) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
+        self.asm.ldr(flags, CPU, EFLAGS_OFFSET);
+        self.asm.mov_imm(loadable, EFLAGS_ALWAYS_LOADABLE);
+        // IF when CPL <= IOPL
+        let (above_iopl, not_ring0) = (self.asm.label(), self.asm.label());
+        self.asm.ubfx(scratch, flags, IOPL_SHIFT, IOPL_BITS, true);
+        self.asm.ldrb(1, CPU, CPL_OFFSET);
+        self.asm.cmp(1, scratch, true);
+        self.asm.b_cond(HI, above_iopl);
+        self.asm.mov_imm(scratch, IF);
+        self.asm.orr(loadable, loadable, scratch, true);
+        self.asm.bind(above_iopl);
+        // IOPL at CPL 0
+        self.asm.cbnz(1, not_ring0, false);
+        self.asm.mov_imm(scratch, IOPL);
+        self.asm.orr(loadable, loadable, scratch, true);
+        self.asm.bind(not_ring0);
+        // (flags & !loadable) | (image & loadable) | RESERVED_ONE
+        self.asm.and(VALUE, VALUE, loadable, true);
+        self.asm.and(scratch, flags, loadable, true);
+        self.asm.eor(flags, flags, scratch, true);
+        self.asm.orr(flags, flags, VALUE, true);
+        self.asm.mov_imm(scratch, RESERVED_ONE);
+        self.asm.orr(flags, flags, scratch, true);
+        self.and_constant(scratch, flags, TF);
+        self.asm.cbnz(scratch, slow, true);
+        self.asm.str(flags, CPU, EFLAGS_OFFSET);
+        self.asm.strb(XZR, CPU, LAZY_OP_OFFSET);
+        self.asm.add_imm(ADDRESS, ADDRESS, slot, true);
+        self.wrap_to_32_bits(ADDRESS);
+        self.store_gpr(RSP, ADDRESS);
+        self.asm.bind(resume);
+        self.live = None;
+    }
+
+    /// cmpxchg8b m64 (`0f c7 /1` without REX.W): edx:eax against the 8 aligned bytes; equal,
+    /// they become ecx:ebx and ZF is set, else edx:eax take them (zero-extended, as
+    /// `Cpu::set_edx_eax` writes them) and ZF is clear, the only flag that changes, so the
+    /// flags are materialized first. As in `cmpxchg16b`, a mismatch writes the value back (x86
+    /// does a write cycle either way, which the write-tag probe accounts for) and with threads
+    /// the access is an exclusive pair. A misaligned operand, which hardware splits under a bus
+    /// lock, and a TLB miss go to the interpreter.
+    fn cmpxchg8b(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
+        const OPERAND_BYTES: u8 = 8;
+        let (rax, rcx, rdx, rbx) = (
+            pinned_host(RAX).unwrap(),
+            pinned_host(RCX_INDEX).unwrap(),
+            pinned_host(RDX).unwrap(),
+            pinned_host(RBX).unwrap(),
+        );
+        let (expected, replacement, found, host, status, zero) =
+            (0, 1, ADDRESS, SCRATCH_B, SLOW_INFO, VALUE);
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
+        self.materialize_flags();
+        self.effective_address(insn, next_rip, ADDRESS);
+        self.and_constant(SCRATCH_A, ADDRESS, OPERAND_BYTES as u64 - 1);
+        self.asm.cbnz(SCRATCH_A, slow, true);
+        self.tlb_probe(OPERAND_BYTES, TLB_TAG_WRITE_OFFSET, slow);
+        self.asm.ldr(host, SCRATCH_A, TLB_ADDEND_OFFSET);
+        self.asm.add(host, ADDRESS, host, true);
+        self.asm.uxtw(expected, rax);
+        self.asm.add_lsl(expected, expected, rdx, 32);
+        self.asm.uxtw(replacement, rbx);
+        self.asm.add_lsl(replacement, replacement, rcx, 32);
+        let (retry, mismatch, done) = (self.asm.label(), self.asm.label(), self.asm.label());
+        self.asm.bind(retry);
+        if self.ordered_memory {
+            self.asm.ldaxr(found, host, OPERAND_BYTES);
+        } else {
+            self.asm.ldr(found, host, 0);
+        }
+        self.asm.cmp(found, expected, true);
+        self.asm.b_cond(NE, mismatch);
+        if self.ordered_memory {
+            self.asm.stlxr(status, replacement, host, OPERAND_BYTES);
+            self.asm.cbnz(status, retry, false);
+        } else {
+            self.asm.str(replacement, host, 0);
+        }
+        self.asm.mov_imm(zero, 1);
+        self.asm.b(done);
+        self.asm.bind(mismatch);
+        if self.ordered_memory {
+            self.asm.stlxr(status, found, host, OPERAND_BYTES);
+            self.asm.cbnz(status, retry, false);
+        }
+        self.asm.uxtw(SCRATCH_A, found);
+        self.store_gpr(RAX, SCRATCH_A);
+        self.asm.lsr_imm(SCRATCH_A, found, 32);
+        self.store_gpr(RDX, SCRATCH_A);
+        self.asm.mov_imm(zero, 0);
+        self.asm.bind(done);
+        self.full_barrier_after_locked_access();
+        self.asm.ldr(SCRATCH_A, CPU, EFLAGS_OFFSET);
+        self.asm.bfi(SCRATCH_A, zero, ZF.trailing_zeros(), 1, true);
+        self.asm.str(SCRATCH_A, CPU, EFLAGS_OFFSET);
+        self.asm.bind(resume);
+        self.live = None;
+    }
+
     /// sti at CPL <= IOPL: IF set, and the one-instruction interrupt shadow opened when IF was
     /// clear. Above IOPL (#GP, or VME/PVI's virtual flag) the interpreter runs it.
     fn sti(&mut self, insn_index: u32, rip: u64) {
@@ -4694,6 +4811,8 @@ impl<'a> Gen<'a> {
             // sti; it ends the block (`ends_block`), which `compile` does with an exit to the run
             // loop, where a pending interrupt is taken once the shadow has passed
             0xfb if !insn.lock => self.sti(insn_index, rip),
+            // popf; it ends the block like sti
+            0x9d if !insn.p66 && !insn.lock => self.popf(insn_index, rip),
             // vzeroupper / vzeroall: bits 511:128 (vzeroall: all) of zmm0-15 cleared
             VZERO if insn.vex && insn.rep == 0 && !insn.p66 && insn.vex_v == 0 => {
                 let (_, resume) = self.evex_entry(VectorGate::Avx, insn_index, rip);
@@ -4725,6 +4844,17 @@ impl<'a> Gen<'a> {
             // cmpxchg16b m128 (REX.W 0f c7 /1), with or without LOCK
             0x1c7 if is_memory && insn.reg & 7 == 1 && operand_size == 8 && !insn.addr32 => {
                 is_store = self.cmpxchg16b(&insn, next_rip, insn_index, rip);
+            }
+            // cmpxchg8b m64 (0f c7 /1), with or without LOCK
+            0x1c7
+                if is_memory
+                    && insn.reg & 7 == 1
+                    && operand_size != 8
+                    && insn.rep == 0
+                    && plain_address_size(&insn) =>
+            {
+                self.cmpxchg8b(&insn, next_rip, insn_index, rip);
+                is_store = true;
             }
             // group 3 /6 div and /7 idiv r/m at 32 and 64 bits
             0xf7 if wide_operand && plain && matches!(insn.reg & 7, GROUP3_DIV | GROUP3_IDIV) => {
