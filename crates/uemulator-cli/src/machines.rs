@@ -841,6 +841,8 @@ pub fn reinstall(
         name,
         machine.hypervisor.is_some(),
     )?;
+    // A machine made from a disc has none of what the installer's kernel boot needs for it.
+    refuse_unseen_cdroms(&machine.settings, machine.firmware, machine.install)?;
     machine.boot_from = BootSource::Installer;
     machine.save()?;
     let artifacts = machine.artifacts_dir();
@@ -1690,6 +1692,27 @@ mod tests {
             None,
         )
         .unwrap();
+        // A disc machine given a distro by `quick reinstall` is a machine the installer's kernel
+        // boot cannot give its disc: refused before anything changes.
+        let (hardware, linux) = create_args(&["--cdrom", &iso_arg]);
+        create(
+            home.path(),
+            "disc",
+            None,
+            &hardware,
+            &linux,
+            None,
+            Some(Firmware::Bios),
+            None,
+        )
+        .unwrap();
+        let error = reinstall(home.path(), "disc", Some(Distro::Debian), None, |_, _| {
+            panic!("nothing is fetched for a refused reinstall")
+        })
+        .err()
+        .unwrap();
+        assert!(error.contains("--disk-bus ide"), "{error}");
+        assert_eq!(load(home.path(), "disc").unwrap().install, None);
         // A machine without one refuses an edit that adds a disc.
         create_machine(home.path(), &[]);
         let (hardware, linux, remove) = edit_args(&["--cdrom", &iso_arg]);

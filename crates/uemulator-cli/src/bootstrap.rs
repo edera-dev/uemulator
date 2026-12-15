@@ -490,6 +490,33 @@ pub fn refuse_ide_disks(bus: Option<DiskBus>) -> Result<(), String> {
     Ok(())
 }
 
+/// The installer's kernel boot sees a CD-ROM only on the IDE controller, and the answer files
+/// need virtio disks: no unattended install has both.
+const CDROM_UNATTENDED: &str = "an unattended install boots the installer as a kernel, which \
+     sees a disc only on the IDE controller, while the answer files need virtio disks";
+
+/// `quick bootstrap --cdrom`.
+pub fn refuse_cdroms(cdroms: &[PathBuf]) -> Result<(), String> {
+    if !cdroms.is_empty() {
+        return Err(format!(
+            "--cdrom: {CDROM_UNATTENDED}; install interactively (`quick create --install DISTRO`) \
+             to attach a disc"
+        ));
+    }
+    Ok(())
+}
+
+/// `refuse_cdroms` for `quick reinstall`, whose machine has its discs saved.
+pub fn refuse_cdroms_machine(cdroms: &[PathBuf], name: &str) -> Result<(), String> {
+    if !cdroms.is_empty() {
+        return Err(format!(
+            "{name} has a CD-ROM attached: {CDROM_UNATTENDED}; reinstall it interactively (leave \
+             out --user)"
+        ));
+    }
+    Ok(())
+}
+
 /// `refuse_ide_disks` for `quick reinstall`, whose machine has its disk bus saved.
 pub fn refuse_ide_machine(bus: Option<DiskBus>, name: &str) -> Result<(), String> {
     if bus == Some(DiskBus::Ide) {
@@ -1355,6 +1382,17 @@ mod tests {
             assert!(refuse_ide_disks(bus).is_ok());
             assert!(refuse_ide_machine(bus, "m").is_ok());
         }
+    }
+
+    #[test]
+    fn a_cdrom_is_refused_for_an_unattended_install() {
+        let discs = [PathBuf::from("data.iso")];
+        let error = refuse_cdroms(&discs).unwrap_err();
+        assert!(error.contains("install interactively"), "{error}");
+        let error = refuse_cdroms_machine(&discs, "m").unwrap_err();
+        assert!(error.contains("m has a CD-ROM"), "{error}");
+        assert!(refuse_cdroms(&[]).is_ok());
+        assert!(refuse_cdroms_machine(&[], "m").is_ok());
     }
 
     #[test]
