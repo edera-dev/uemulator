@@ -1,8 +1,8 @@
 # USB 2.0: an EHCI controller with a HID keyboard and tablet
 
-**Status:** U1-U4 done: Linux's `ehci-pci` and `usbhid` bind both devices, and Windows XP's cursor follows the viewer's exactly. Shipped as `--usb` (off by default) until the bases exist.
+**Status:** U1-U4 done: Linux's `ehci-pci` and `usbhid` bind both devices, and Windows XP's cursor follows the viewer's exactly. The modern base (`--base modern`, `41-windows-xp.md` M7) has it; elsewhere it is `--usb`, off by default.
 
-Goal: a USB 2.0 host controller with a keyboard and an absolute pointer on it, so a guest gets a pointer that lands exactly under the host's (the PS/2 mouse can only send movement, which the guest's pointer acceleration then scales: `41-windows-xp.md`). It is to be the `modern` base's input (Windows 11 has inbox EHCI and HID drivers), with `virtio` keeping the virtio keyboard and tablet and `legacy` the i8042. Bases are `41-windows-xp.md`'s M7 and do not exist yet, so for now it is the device option `--usb` (`MachineConfig::usb`), off by default, which any machine may add: Windows XP SP1 and later drive EHCI and an absolute HID pointer too.
+Goal: a USB 2.0 host controller with a keyboard and an absolute pointer on it, so a guest gets a pointer that lands exactly under the host's (the PS/2 mouse can only send movement, which the guest's pointer acceleration then scales: `41-windows-xp.md`). It is to be the `modern` base's input (Windows 11 has inbox EHCI and HID drivers), with `virtio` keeping the virtio keyboard and tablet and `legacy` the i8042. `--base modern` turns it on; it is also the device option `--usb` (`MachineConfig::usb`), off by default, which any machine may add: Windows XP SP1 and later drive EHCI and an absolute HID pointer too.
 
 ## Shape
 

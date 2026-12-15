@@ -63,6 +63,86 @@ pub enum ConsoleArg {
     Virtio,
 }
 
+/// `--base BASE`: a coherent PC to start from (`docs/plans/41-windows-xp.md`). A base only
+/// chooses defaults: `Settings::add` sets the pieces it covers, except those the same command line
+/// sets itself, and the firmware follows it unless `--firmware` is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Base {
+    /// An XP-era PC, what Windows XP, 2000 and DOS have drivers for: the BIOS, no ACPI, the i8042
+    /// with a PS/2 keyboard and mouse, a VGA, IDE disks and CD-ROMs, the screen with the terminal
+    /// on the serial console
+    Legacy,
+    /// A current PC: UEFI with Secure Boot, a TPM, the USB keyboard and tablet, a screen as the
+    /// console. Its disks and NICs stay virtio until AHCI, NVMe and e1000e exist
+    Modern,
+    /// Virtio everything, for Linux: what a machine is without a base
+    Virtio,
+}
+
+impl Base {
+    pub fn name(self) -> &'static str {
+        match self {
+            Base::Legacy => "legacy",
+            Base::Modern => "modern",
+            Base::Virtio => "virtio",
+        }
+    }
+
+    pub fn firmware(self) -> Firmware {
+        match self {
+            Base::Legacy => Firmware::Bios,
+            Base::Modern | Base::Virtio => Firmware::Uefi,
+        }
+    }
+
+    /// The base's pieces, as the settings a machine without a base would need to get them.
+    fn apply(self, settings: &mut Settings, hardware: &HardwareArgs) {
+        let (legacy, modern) = (self == Base::Legacy, self == Base::Modern);
+        // `None` and `false` are the defaults, so switching to virtio clears what another base set.
+        let on = |chosen: bool| chosen.then_some(true);
+        if hardware.acpi.is_none() {
+            settings.acpi = legacy.then_some(false);
+        }
+        if hardware.i8042.is_none() {
+            settings.i8042 = on(legacy);
+        }
+        if hardware.vga.is_none() {
+            settings.vga = on(legacy);
+        }
+        if hardware.usb.is_none() {
+            settings.usb = on(modern);
+        }
+        if hardware.disk_bus.is_none() {
+            settings.disk_bus = legacy.then_some(DiskBus::Ide);
+        }
+        if hardware.display.is_none() {
+            settings.display = match self {
+                Base::Legacy => Some(DisplayArg::Both),
+                Base::Modern => Some(DisplayArg::Framebuffer),
+                Base::Virtio => None,
+            };
+        }
+        if hardware.tpm.is_none() {
+            settings.tpm = modern;
+        }
+        if hardware.secure_boot.is_none() {
+            settings.secure_boot = modern;
+        }
+        // The VGA's text mirror and the firmware's log are on the 16550, and neither Windows
+        // drives a virtio console. `--console` on the same command line replaces the list.
+        settings.consoles = if legacy || modern {
+            vec![ConsoleArg::Serial]
+        } else {
+            Vec::new()
+        };
+        if !hardware.console.is_empty() {
+            settings.consoles.clear();
+        }
+        settings.base = (self != Base::Virtio).then_some(self);
+    }
+}
+
 /// `--disk-bus BUS`: what the guest's disks and CD-ROMs hang off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -149,6 +229,14 @@ pub enum DiskStep {
 
 #[derive(Args, Default)]
 pub struct HardwareArgs {
+    /// Start from a coherent PC: legacy (BIOS, no ACPI, i8042, VGA, IDE: Windows XP), modern
+    /// (UEFI, Secure Boot, TPM, USB keyboard and tablet: Windows 11) or virtio (Linux). It sets
+    /// the firmware, ACPI, the input devices, the VGA, the disk bus, the display, the TPM, Secure
+    /// Boot and the consoles; any of those given on the same command line wins, and later
+    /// options change them one by one. On `quick edit` it puts all of them back to the base's
+    /// [default: virtio]
+    #[arg(long, value_enum, value_name = "BASE")]
+    pub base: Option<Base>,
     /// Guest memory in MiB, 64 to 1047552 (1 TiB less the PCI hole) [default: 2048, 4096 for a fedora or netboot-xyz install]
     #[arg(long, short = 'm')]
     pub memory: Option<usize>,
@@ -399,6 +487,13 @@ pub struct FirmwareArgs {
     /// What starts the machine [default: uefi]
     #[arg(long, value_enum, value_name = "FIRMWARE")]
     pub firmware: Option<Firmware>,
+}
+
+impl FirmwareArgs {
+    /// `--firmware`, else the firmware of `--base`: `None` when neither was given.
+    pub fn chosen(&self, hardware: &HardwareArgs) -> Option<Firmware> {
+        self.firmware.or(hardware.base.map(Base::firmware))
+    }
 }
 
 #[derive(Args, Default)]
@@ -655,6 +750,10 @@ pub struct RuntimeArgs {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// The base the machine was last given (`None` is virtio): a record, its pieces are the
+    /// settings below.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<Base>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -785,6 +884,9 @@ impl Settings {
     /// order. `new_disks` is `hardware.disk_steps` with the images made and the paths settled,
     /// which only the caller can do (it knows where a created image goes).
     pub fn add(&mut self, hardware: &HardwareArgs, linux: &LinuxArgs, new_disks: Vec<DiskSpec>) {
+        if let Some(base) = hardware.base {
+            base.apply(self, hardware);
+        }
         if hardware.memory.is_some() {
             self.memory = hardware.memory;
         }
@@ -1145,6 +1247,7 @@ mod tests {
     #[test]
     fn settings_survive_a_round_trip_through_toml() {
         let settings = Settings {
+            base: Some(Base::Legacy),
             memory: Some(4096),
             cpus: Some(4),
             smt: Some(false),
