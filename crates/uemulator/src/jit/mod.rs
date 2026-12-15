@@ -179,8 +179,9 @@ mod diff_flow;
 mod diff_hazards;
 #[cfg(test)]
 mod diff_lanes;
-// The WebAssembly backend never compiles legacy code (`Cpu::jit_mode`).
-#[cfg(all(test, not(target_arch = "wasm32")))]
+// The WebAssembly backend never compiles legacy code (`Cpu::jit_mode`); the coverage check and
+// the per-mode keying test need a real JIT.
+#[cfg(all(test, feature = "jit", not(target_arch = "wasm32")))]
 mod diff_legacy;
 #[cfg(test)]
 mod diff_memory;

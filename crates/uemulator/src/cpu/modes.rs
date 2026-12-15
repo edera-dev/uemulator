@@ -45,6 +45,7 @@ const FLAT_LIMIT: u32 = 0xffff_ffff;
 impl JitMode {
     /// What the mode ORs into a block's physical address in its key. 0 for 64-bit mode, so the
     /// keys of 64-bit code are plain physical addresses as they always were.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub(crate) fn code_tag(self) -> u64 {
         match self {
             JitMode::Long64 => 0,
