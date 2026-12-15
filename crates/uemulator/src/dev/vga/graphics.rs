@@ -142,9 +142,9 @@ impl Vga {
         let compare = self.graphics[GRAPHICS_COLOR_COMPARE];
         let care = self.graphics[GRAPHICS_COLOR_DONT_CARE];
         let mut differs = 0;
-        for plane in 0..PLANES {
+        for (plane, latch) in self.memory.latches.iter().enumerate() {
             if care >> plane & 1 != 0 {
-                differs |= self.memory.latches[plane] ^ expand(compare, plane);
+                differs |= latch ^ expand(compare, plane);
             }
         }
         !differs
