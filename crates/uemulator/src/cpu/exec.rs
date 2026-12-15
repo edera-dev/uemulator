@@ -960,8 +960,11 @@ impl Cpu {
             let mut address = self.effective_address(i, next);
             if !imm_offset {
                 let signed_offset = sign_extend(offset, bits as u32);
-                address =
-                    address.wrapping_add((signed_offset.div_euclid(bits) * size as i64) as u64);
+                // The moved offset wraps at the address size like any other (SDM Vol. 2A,
+                // BT: the bit base is an effective address).
+                address = address
+                    .wrapping_add((signed_offset.div_euclid(bits) * size as i64) as u64)
+                    & address_mask(i);
             }
             Loc::Mem(self.linear_address(i, address)?)
         };
