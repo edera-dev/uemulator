@@ -2934,13 +2934,17 @@ impl<'a> Gen<'a> {
             self.asm.label(),
             self.asm.label(),
         );
+        // In 32-bit code ECX, ESI and EDI are what count: the upper halves may hold anything
+        // (compatibility mode keeps them), and the interpreter masks them off.
         self.load_gpr(count, RCX_INDEX);
+        self.wrap_to_32_bits(count);
         self.asm.cbz(count, done, true);
         self.asm.ldr(SCRATCH_A, CPU, EFLAGS_OFFSET);
         self.and_constant(SCRATCH_A, SCRATCH_A, DF);
         self.asm.cbnz(SCRATCH_A, slow, true);
         // The room left in each page, in bytes, then in whole elements: rcx must fit.
         self.load_gpr(ADDRESS, RDI);
+        self.wrap_to_32_bits(ADDRESS);
         self.tlb_probe(1, TLB_TAG_WRITE_OFFSET, slow);
         self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
         self.asm.add(destination, ADDRESS, SCRATCH_B, true);
@@ -2949,6 +2953,7 @@ impl<'a> Gen<'a> {
         self.asm.sub(bytes, bytes, SCRATCH_C, true);
         if copies {
             self.load_gpr(ADDRESS, RSI);
+            self.wrap_to_32_bits(ADDRESS);
             self.tlb_probe(1, TLB_TAG_READ_OFFSET, slow);
             self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
             self.asm.add(source, ADDRESS, SCRATCH_B, true);
@@ -3011,16 +3016,130 @@ impl<'a> Gen<'a> {
         self.asm.add_imm(offset, offset, size as u32, true);
         self.asm.b(tail);
         self.asm.bind(end);
-        self.load_gpr(SCRATCH_A, RDI);
-        self.asm.add(SCRATCH_A, SCRATCH_A, bytes, true);
-        self.store_gpr(RDI, SCRATCH_A);
-        if copies {
-            self.load_gpr(SCRATCH_A, RSI);
-            self.asm.add(SCRATCH_A, SCRATCH_A, bytes, true);
-            self.store_gpr(RSI, SCRATCH_A);
+        // A 32-bit run ending at the top of the address space leaves the index at 0.
+        for (register, used) in [(RDI, true), (RSI, copies)] {
+            if used {
+                self.load_gpr(SCRATCH_A, register);
+                self.wrap_to_32_bits(SCRATCH_A);
+                self.asm.add(SCRATCH_A, SCRATCH_A, bytes, true);
+                self.wrap_to_32_bits(SCRATCH_A);
+                self.store_gpr(register, SCRATCH_A);
+            }
         }
         self.asm.bind(done);
         self.asm.bind(resume);
+        self.live = None;
+    }
+
+    /// `repe`/`repne` cmps and scas in 32-bit code (`helpers::inline_rep_compare`), scanned
+    /// without committing anything: element by element through TLB hits while the elements lie
+    /// in the current destination page (and source page), up to ECX of them. When the scan
+    /// stops on its own, because the compare ended it (ZF clear for repe, set for repne) or ECX
+    /// ran out, ESI, EDI and ECX move by the elements compared, `Sub` flags of the last pair are
+    /// recorded and the elements go into `icount` and `pmu.unretired`, as `string_op_legacy`
+    /// does. When it would leave a page first, nothing has changed and the whole instruction goes
+    /// to `helper_exec`: the reads have no side effects, so the scan is simply thrown away. A
+    /// page holds at most `PAGE_SIZE` elements, never more than the interpreter's
+    /// `REP_ITERATIONS_PER_SLICE`, so whatever completes here completes within its first slice
+    /// (`repne scasb` with ECX at its maximum, the strlen idiom, never fits a page up front,
+    /// which is why this scans instead of sizing the run as `rep_string` does). ECX = 0 does
+    /// nothing and leaves the flags alone; DF set and a TLB miss go to the interpreter.
+    fn rep_compare(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
+        let size = string_element_size(insn);
+        let shift = size.trailing_zeros();
+        let compares = matches!(insn.op, 0xa6 | 0xa7);
+        let (destination, source, limit, offset, count_bytes, accumulator) = (
+            SAVED_RESULT,
+            SAVED_OPERAND,
+            VALUE,
+            SAVED_EXTRA,
+            SLOW_INFO,
+            SCRATCH_C,
+        );
+        let (first, second) = (0, 1);
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
+        let (top, stop, done) = (self.asm.label(), self.asm.label(), self.asm.label());
+        self.load_gpr(count_bytes, RCX_INDEX);
+        self.asm.uxtw(count_bytes, count_bytes);
+        self.asm.cbz(count_bytes, done, true);
+        self.asm.lsl_imm(count_bytes, count_bytes, shift);
+        self.asm.ldr(SCRATCH_A, CPU, EFLAGS_OFFSET);
+        self.and_constant(SCRATCH_A, SCRATCH_A, DF);
+        self.asm.cbnz(SCRATCH_A, slow, true);
+        // The room left in each page, in bytes.
+        self.load_gpr(ADDRESS, RDI);
+        self.asm.uxtw(ADDRESS, ADDRESS);
+        self.tlb_probe(1, TLB_TAG_READ_OFFSET, slow);
+        self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
+        self.asm.add(destination, ADDRESS, SCRATCH_B, true);
+        self.and_constant(SCRATCH_C, ADDRESS, PAGE_MASK);
+        self.asm.mov_imm(limit, PAGE_MASK + 1);
+        self.asm.sub(limit, limit, SCRATCH_C, true);
+        if compares {
+            self.load_gpr(ADDRESS, RSI);
+            self.asm.uxtw(ADDRESS, ADDRESS);
+            self.tlb_probe(1, TLB_TAG_READ_OFFSET, slow);
+            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
+            self.asm.add(source, ADDRESS, SCRATCH_B, true);
+            self.and_constant(SCRATCH_C, ADDRESS, PAGE_MASK);
+            self.asm.mov_imm(SCRATCH_A, PAGE_MASK + 1);
+            self.asm.sub(SCRATCH_C, SCRATCH_A, SCRATCH_C, true);
+            self.asm.cmp(limit, SCRATCH_C, true);
+            self.asm.csel(limit, limit, SCRATCH_C, CC);
+        } else {
+            self.read_reg(accumulator, 0, false);
+        }
+        // Whole elements only: an element straddling the page end is not in the page.
+        self.asm.lsr_imm(limit, limit, shift);
+        self.asm.lsl_imm(limit, limit, shift);
+        self.asm.mov_imm(offset, 0);
+        self.asm.bind(top);
+        self.asm.cmp(offset, limit, true);
+        self.asm.b_cond(CS, slow);
+        if compares {
+            self.asm.ldr_r(first, source, offset, size, false);
+        } else {
+            self.asm.mov(first, accumulator);
+        }
+        self.asm.ldr_r(second, destination, offset, size, false);
+        self.asm.add_imm(offset, offset, size as u32, true);
+        if size < 4 {
+            let width_shift = WORD_BITS - 8 * size as u32;
+            self.asm.lsl_imm_sized(SCRATCH_A, first, width_shift, false);
+            self.asm
+                .lsl_imm_sized(SCRATCH_B, second, width_shift, false);
+            self.asm.subs(SCRATCH_A, SCRATCH_A, SCRATCH_B, false);
+        } else {
+            self.asm.subs(SCRATCH_A, first, second, false);
+        }
+        // repe stops on a difference, repne on equality.
+        self.asm
+            .b_cond(if insn.rep == PREFIX_F3 { NE } else { EQ }, stop);
+        self.asm.cmp(offset, count_bytes, true);
+        self.asm.b_cond(NE, top);
+        self.asm.bind(stop);
+        self.compare_x0_x1(size);
+        self.asm.lsr_imm(SCRATCH_C, offset, shift);
+        for counter in [ICOUNT_OFFSET, PMU_UNRETIRED_OFFSET] {
+            self.asm.ldr(SCRATCH_A, CPU, counter);
+            self.asm.add(SCRATCH_A, SCRATCH_A, SCRATCH_C, true);
+            self.asm.str(SCRATCH_A, CPU, counter);
+        }
+        self.load_gpr(SCRATCH_A, RCX_INDEX);
+        self.asm.sub(SCRATCH_A, SCRATCH_A, SCRATCH_C, true);
+        self.asm.uxtw(SCRATCH_A, SCRATCH_A);
+        self.store_gpr(RCX_INDEX, SCRATCH_A);
+        for (register, used) in [(RDI, true), (RSI, compares)] {
+            if used {
+                self.load_gpr(SCRATCH_A, register);
+                self.asm.add(SCRATCH_A, SCRATCH_A, offset, true);
+                self.asm.uxtw(SCRATCH_A, SCRATCH_A);
+                self.store_gpr(register, SCRATCH_A);
+            }
+        }
+        self.asm.bind(done);
+        self.asm.bind(resume);
+        // The flags are in host NZCV only on the path that compared.
         self.live = None;
     }
 
@@ -4503,6 +4622,10 @@ impl<'a> Gen<'a> {
             0xa4 | 0xa5 | 0xaa | 0xab if inline_rep_string(&insn) => {
                 self.rep_string(&insn, insn_index, rip);
                 is_store = true;
+            }
+            // repe/repne cmps and scas in 32-bit code, when they end within a page
+            0xa6 | 0xa7 | 0xae | 0xaf if inline_rep_compare(&insn) => {
+                self.rep_compare(&insn, insn_index, rip);
             }
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg),
             // xchg with memory (always locked), and cmpxchg/xadd with memory without one, at
