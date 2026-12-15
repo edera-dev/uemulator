@@ -1104,6 +1104,15 @@ mod multiple_devices {
     }
 
     #[test]
+    fn a_cdrom_needs_the_ide_controller_or_a_bios_disc_boot() {
+        let iso = || Disk::memory(vec![0; 2048]);
+        let config = || MachineConfig::new().kernel(fake_bzimage(&[0xf4]));
+        let message = expect_config_error(EmulatedMachine::new(config().cdrom(iso())));
+        assert!(message.contains("IDE"), "{message}");
+        assert!(EmulatedMachine::new(config().ide(true).cdrom(iso())).is_ok());
+    }
+
+    #[test]
     fn input_without_a_display_has_a_handle_whose_pointer_area_is_the_display_size() {
         let machine = EmulatedMachine::new(
             MachineConfig::new()

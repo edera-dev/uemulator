@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use uemulator_bootstrap::{Answers, COMPLETION_MARKER, SALT_LEN, salt_from_bytes, sha512_crypt};
 
-use crate::args::{BootstrapArgs, DiskStep, DisplayArg, Firmware, HypervisorArgs};
+use crate::args::{BootstrapArgs, DiskBus, DiskStep, DisplayArg, Firmware, HypervisorArgs};
 use crate::term;
 
 /// The non-secret answers, saved under `[bootstrap]` in `machine.toml`. It never holds a password
@@ -469,6 +469,33 @@ pub fn refuse_framebuffer_machine(display: Option<DisplayArg>, name: &str) -> Re
         return Err(format!(
             "{name} has display framebuffer: {FRAMEBUFFER_CONSOLE}; `uemulator quick edit {name} \
              --display both` first"
+        ));
+    }
+    Ok(())
+}
+
+/// Every answer file installs to `/dev/vda` (`vda` in Fedora's), the first virtio-blk disk, which
+/// a machine whose disks hang off the IDE controller does not have: the installer would find
+/// `/dev/sda` and stop at its partitioning.
+const IDE_DISK: &str = "the answer files install to the first virtio disk (/dev/vda), which an IDE \
+     controller's disks are not";
+
+/// `quick bootstrap --disk-bus ide`, or `--base legacy`, which chooses it.
+pub fn refuse_ide_disks(bus: Option<DiskBus>) -> Result<(), String> {
+    if bus == Some(DiskBus::Ide) {
+        return Err(format!(
+            "--disk-bus ide (--base legacy chooses it): {IDE_DISK}; give --disk-bus virtio"
+        ));
+    }
+    Ok(())
+}
+
+/// `refuse_ide_disks` for `quick reinstall`, whose machine has its disk bus saved.
+pub fn refuse_ide_machine(bus: Option<DiskBus>, name: &str) -> Result<(), String> {
+    if bus == Some(DiskBus::Ide) {
+        return Err(format!(
+            "{name} has its disks on the IDE controller: {IDE_DISK}; `uemulator quick edit {name} \
+             --disk-bus virtio` first"
         ));
     }
     Ok(())
@@ -1313,6 +1340,21 @@ mod tests {
             error.contains("uemulator quick edit m --display both"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_ide_disk_bus_is_refused_for_both() {
+        let error = refuse_ide_disks(Some(DiskBus::Ide)).unwrap_err();
+        assert!(error.contains("--disk-bus virtio"), "{error}");
+        let error = refuse_ide_machine(Some(DiskBus::Ide), "m").unwrap_err();
+        assert!(
+            error.contains("uemulator quick edit m --disk-bus virtio"),
+            "{error}"
+        );
+        for bus in [None, Some(DiskBus::Virtio)] {
+            assert!(refuse_ide_disks(bus).is_ok());
+            assert!(refuse_ide_machine(bus, "m").is_ok());
+        }
     }
 
     #[test]

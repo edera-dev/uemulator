@@ -2044,6 +2044,14 @@ impl EmulatedMachine {
                 disk_count + cfg.cdroms.len()
             )));
         }
+        // Without the IDE controller only the BIOS reads a CD-ROM, for a boot of the disc; the
+        // UEFI firmware and a kernel boot see virtio disks alone.
+        if !cfg.cdroms.is_empty() && !cfg.ide && !cfg.boot_disk {
+            return Err(Error::BadConfig(
+                "CD-ROMs need the IDE controller (ide) or a BIOS boot of the disc (boot_disk)"
+                    .into(),
+            ));
+        }
         let functions = virtio_console_count
             + if cfg.ide { 0 } else { disk_count }
             + cfg.net_macs.len()

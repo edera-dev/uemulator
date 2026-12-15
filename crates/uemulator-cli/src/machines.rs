@@ -277,6 +277,24 @@ fn change_hypervisor(
     Ok(args.hypervisor.clone())
 }
 
+/// Refuses install discs no firmware would see: only the BIOS reads a CD-ROM on virtio disks, and
+/// the UEFI firmware reads none on IDE either, so a machine boots its disc through the BIOS
+/// (`--base legacy`, `--firmware bios`) or has the IDE controller (`--disk-bus ide`) for a guest
+/// that drives it itself.
+fn refuse_unseen_cdroms(settings: &Settings, firmware: Firmware) -> Result<(), String> {
+    if !settings.cdroms.is_empty()
+        && settings.disk_bus != Some(DiskBus::Ide)
+        && firmware != Firmware::Bios
+    {
+        return Err(format!(
+            "--cdrom: a machine with firmware {} and virtio disks never sees the disc: give \
+             --base legacy, or --firmware bios, or --disk-bus ide",
+            firmware.name()
+        ));
+    }
+    Ok(())
+}
+
 /// Refuses an installer that is an EFI application (netboot.xyz) where it cannot run: under
 /// another firmware, or as a hypervisor's dom0. Checked before a machine is made or its artifacts
 /// are replaced, and again at every boot, since `quick edit` and a hand-edited file can change the
@@ -443,12 +461,13 @@ pub fn create(
                     .into(),
             );
         }
+        refuse_unseen_cdroms(&machine.settings, machine.firmware)?;
         // The netboot kernels are signed by their distros' keys, if at all, never by one in the
         // db Secure Boot enrolls, so the firmware would refuse the installer at every boot.
         if install.is_some() && machine.settings.secure_boot {
             return Err(
                 "Secure Boot refuses the netboot installers' kernels: give --secure-boot=false \
-                 (with --base modern too), or install from a signed disc with --cdrom"
+                 (with --base modern too)"
                     .into(),
             );
         }
@@ -497,6 +516,9 @@ pub fn edit(
     let new_hypervisor =
         change_hypervisor(&mut machine, &linux.hypervisor, remove.remove_hypervisor)?;
     let detached = machine.settings.remove_devices(remove)?;
+    let mut probe = machine.settings.clone();
+    probe.add(hardware, linux, Vec::new());
+    refuse_unseen_cdroms(&probe, machine.firmware)?;
     let disks = persist_disks(&machine.dir, &hardware.disk_steps)?;
     machine.settings.add(hardware, linux, disks);
     if let Some(source) = &new_hypervisor {
@@ -1571,6 +1593,41 @@ mod tests {
         assert_eq!(saved.memory, Some(512));
         assert_eq!(saved.disks.len(), 1);
         assert_eq!(saved.consoles, vec![ConsoleArg::Virtio]);
+    }
+
+    #[test]
+    fn a_disc_no_firmware_would_see_is_refused_at_create_and_edit() {
+        let home = TempDir::new("machines-unseen-cdrom");
+        let iso = home.path().join("xp.iso");
+        fs::write(&iso, [0u8; 2048]).unwrap();
+        let iso_arg = iso.display().to_string();
+        let (hardware, linux) = create_args(&["--cdrom", &iso_arg]);
+        let error = create(home.path(), "m", None, &hardware, &linux, None, None, None)
+            .err()
+            .unwrap();
+        assert!(error.contains("--base legacy"), "{error}");
+        assert!(!home.path().join("machines/m").exists());
+        // On the IDE controller the guest drives the disc itself.
+        let (hardware, linux) = create_args(&["--cdrom", &iso_arg, "--disk-bus", "ide"]);
+        create(
+            home.path(),
+            "ide",
+            None,
+            &hardware,
+            &linux,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // A machine without one refuses an edit that adds a disc.
+        create_machine(home.path(), &[]);
+        let (hardware, linux, remove) = edit_args(&["--cdrom", &iso_arg]);
+        let error = edit(home.path(), "m", &hardware, &linux, &remove, None, None)
+            .err()
+            .unwrap();
+        assert!(error.contains("--disk-bus ide"), "{error}");
+        assert!(load(home.path(), "m").unwrap().settings.cdroms.is_empty());
     }
 
     #[test]

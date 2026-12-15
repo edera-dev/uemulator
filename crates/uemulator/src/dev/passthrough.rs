@@ -1071,8 +1071,14 @@ mod tests {
         );
     }
 
-    const PASSTHROUGH_START: u64 = crate::dev::pci::MMIO_BASE
-        + crate::dev::pci::MAX_VIRTIO_FUNCTIONS as u64 * crate::dev::pci::BAR_SIZE;
+    /// The window starts a page above the virtio BARs, where the EHCI controller's register block
+    /// is; BAR 0, 16 KiB, is placed at the first multiple of its size after that.
+    const PASSTHROUGH_START: u64 = (crate::dev::pci::MMIO_BASE
+        + crate::dev::pci::MAX_VIRTIO_FUNCTIONS as u64 * crate::dev::pci::BAR_SIZE
+        + 0x1000
+        + BAR0_SIZE
+        - 1)
+        & !(BAR0_SIZE - 1);
 
     #[test]
     fn every_header_dword_reads_and_writes_without_trouble() {

@@ -197,13 +197,14 @@ pub(crate) struct PciHost {
     usb: Option<EhciFunction>,
 }
 
-/// Where passthrough BARs go: the PCI window above the virtio BARs, which take a fixed region
-/// whatever their number, so the two never move each other.
-const PASSTHROUGH_WINDOW_START: u64 = MMIO_BASE + MAX_VIRTIO_FUNCTIONS as u64 * BAR_SIZE;
-const PASSTHROUGH_WINDOW_END: u64 = USB_BAR;
-/// The EHCI controller's register block: the last page of the PCI window, out of the
-/// passthrough BARs' way. The guest may move it.
-const USB_BAR: u64 = MMIO_BASE + PCI_MMIO_WINDOW_BYTES - usb::ehci::MMIO_BYTES;
+/// The EHCI controller's register block: the page just above the virtio BARs, which take a fixed
+/// region whatever their number, so the passthrough BARs keep the whole window's top. The guest
+/// may move it.
+const USB_BAR: u64 = MMIO_BASE + MAX_VIRTIO_FUNCTIONS as u64 * BAR_SIZE;
+/// Where passthrough BARs go: the PCI window above the virtio BARs and the EHCI's page, so a
+/// machine without USB places them exactly as one with it.
+const PASSTHROUGH_WINDOW_START: u64 = USB_BAR + usb::ehci::MMIO_BYTES;
+const PASSTHROUGH_WINDOW_END: u64 = MMIO_BASE + PCI_MMIO_WINDOW_BYTES;
 /// EHCI's INTx line: one of the PCI lines, so the MADT's level-triggered, active-low overrides
 /// cover it under ACPI, and the BIOS makes it level triggered in the ELCR without ACPI.
 pub(crate) const USB_INTERRUPT_LINE: u8 = LEGACY_IRQS[2];
