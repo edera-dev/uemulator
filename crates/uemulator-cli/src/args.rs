@@ -65,6 +65,9 @@ pub enum ConsoleArg {
     Virtio,
 }
 
+const MODERN_CPUS: usize = 2;
+const MODERN_MEMORY_MIB: usize = 4096;
+
 /// `--base BASE`: a coherent PC to start from (`docs/plans/41-windows-xp.md`). A base only
 /// chooses defaults: `Settings::add` sets the pieces it covers, except those the same command line
 /// sets itself, and the firmware follows it unless `--firmware` is given.
@@ -75,8 +78,9 @@ pub enum Base {
     /// with a PS/2 keyboard and mouse, a VGA, IDE disks and CD-ROMs, the screen with the terminal
     /// on the serial console
     Legacy,
-    /// A current PC: UEFI with Secure Boot, a TPM, the USB keyboard and tablet, a screen as the
-    /// console. Its disks and NICs stay virtio until AHCI, NVMe and e1000e exist
+    /// A current PC, what Windows 11 asks for: UEFI with Secure Boot, a TPM, NVMe disks with the
+    /// CD-ROMs on SATA, e1000e NICs, the USB keyboard and tablet, a screen as the console, and at
+    /// least two vCPUs and 4096 MiB
     Modern,
     /// Virtio everything, for Linux: what a machine is without a base
     Virtio,
@@ -98,6 +102,15 @@ impl Base {
         }
     }
 
+    /// The model of the base's NICs. XP has no inbox driver for any NIC here, so legacy keeps
+    /// virtio, which takes a driver disk either way.
+    pub fn nic_model(self) -> NetModel {
+        match self {
+            Base::Modern => NetModel::E1000e,
+            Base::Legacy | Base::Virtio => NetModel::Virtio,
+        }
+    }
+
     /// The base's pieces, as the settings a machine without a base would need to get them.
     fn apply(self, settings: &mut Settings, hardware: &HardwareArgs) {
         let (legacy, modern) = (self == Base::Legacy, self == Base::Modern);
@@ -116,7 +129,30 @@ impl Base {
             settings.usb = on(modern);
         }
         if hardware.disk_bus.is_none() {
-            settings.disk_bus = legacy.then_some(DiskBus::Ide);
+            settings.disk_bus = match self {
+                Base::Legacy => Some(DiskBus::Ide),
+                Base::Modern => Some(DiskBus::Nvme),
+                Base::Virtio => None,
+            };
+        }
+        // The NICs the machine already has follow the base, unless this command line adds its
+        // own (which then decide, since one machine's NICs share a model).
+        if hardware.nics.is_empty() {
+            for nic in &mut settings.networks {
+                nic.model = self.nic_model();
+            }
+        }
+        // Windows 11's setup refuses fewer than two cores or less than 4 GiB. A floor, which
+        // another base leaves in place: more is never wrong.
+        if modern && hardware.cpus.is_none() && settings.cpus.is_none_or(|cpus| cpus < MODERN_CPUS)
+        {
+            settings.cpus = Some(MODERN_CPUS);
+        }
+        if modern
+            && hardware.memory.is_none()
+            && settings.memory.is_none_or(|mib| mib < MODERN_MEMORY_MIB)
+        {
+            settings.memory = Some(MODERN_MEMORY_MIB);
         }
         if hardware.display.is_none() {
             settings.display = match self {

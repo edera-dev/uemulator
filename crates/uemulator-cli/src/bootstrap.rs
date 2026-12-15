@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use uemulator_bootstrap::{Answers, COMPLETION_MARKER, SALT_LEN, salt_from_bytes, sha512_crypt};
+use uemulator_bootstrap::{
+    Answers, COMPLETION_MARKER, InstallDisk, SALT_LEN, salt_from_bytes, sha512_crypt,
+};
 
 use crate::args::{BootstrapArgs, DiskStep, DisplayArg, Firmware, HypervisorArgs};
 use crate::term;
@@ -328,6 +330,8 @@ pub fn resolve_answers(
         locale,
         keymap,
         packages,
+        // The machine's, which `bootstrap_launch` puts in.
+        disk: InstallDisk::Virtio,
     };
     answers.validate().map_err(|error| {
         // `validate` names the field first, so this catches only the host name's own error.

@@ -17,10 +17,10 @@ use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use uemulator_bootstrap::{Answers, append_to_initramfs, render};
+use uemulator_bootstrap::{Answers, InstallDisk, append_to_initramfs, render};
 
 use crate::args::{
-    BootSource, ConsoleArg, DiskBus, DiskSpec, DiskStep, DisplayArg, Firmware, HardwareArgs,
+    Base, BootSource, ConsoleArg, DiskBus, DiskSpec, DiskStep, DisplayArg, Firmware, HardwareArgs,
     HypervisorArgs, LinuxArgs, NetLink, NetModel, Nic, RemoveArgs, Settings, attach_only,
     set_or_clear,
 };
@@ -410,7 +410,7 @@ pub fn create(
         settings.add(hardware, linux, persist_disks(&dir, &steps)?);
         if settings.networks.is_empty() {
             settings.networks.push(Nic {
-                model: NetModel::Virtio,
+                model: settings.base.map_or(NetModel::Virtio, Base::nic_model),
                 link: Some(NetLink::User),
             });
         }
@@ -754,7 +754,15 @@ pub fn bootstrap_launch(
     answers: &Answers,
     fetch: impl FnMut(&str, &Path) -> Result<(), String>,
 ) -> Result<Launch, String> {
-    let payload = render(machine.distro()?.try_into()?, answers)?;
+    let answers = Answers {
+        disk: match machine.settings.disk_bus.unwrap_or_default() {
+            DiskBus::Virtio => InstallDisk::Virtio,
+            DiskBus::Nvme => InstallDisk::Nvme,
+            DiskBus::Ide | DiskBus::Sata => InstallDisk::Ata,
+        },
+        ..answers.clone()
+    };
+    let payload = render(machine.distro()?.try_into()?, &answers)?;
     let mut launch = prepare_boot(
         machine,
         &HardwareArgs::default(),
@@ -2724,6 +2732,7 @@ mod tests {
             locale: "en_US.UTF-8".into(),
             keymap: "us".into(),
             packages: Vec::new(),
+            disk: InstallDisk::Virtio,
         }
     }
 
@@ -2785,6 +2794,34 @@ mod tests {
                 Distro::Alpine.cmdline()
             ))
         );
+    }
+
+    #[test]
+    fn bootstrap_launch_installs_to_the_disk_on_the_machines_bus() {
+        for (bus, device) in [("nvme", "nvme0n1"), ("sata", "sda"), ("virtio", "vda")] {
+            let home = TempDir::new("machines-bootstrap-bus");
+            let (hardware, linux) = create_args(&["--disk-bus", bus]);
+            let machine = create(
+                home.path(),
+                "m",
+                Some(Distro::Debian),
+                &hardware,
+                &linux,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let fetcher = FakeFetcher::new();
+            let launch =
+                bootstrap_launch(&machine, &bootstrap_answers(), |u, d| fetcher.fetch(u, d))
+                    .unwrap();
+            let preseed_disk = format!("partman-auto/disk string /dev/{device}\n");
+            assert!(
+                contains(&launch.initramfs.unwrap(), preseed_disk.as_bytes()),
+                "{bus}"
+            );
+        }
     }
 
     #[test]

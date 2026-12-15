@@ -6,7 +6,8 @@ use std::ffi::{CStr, CString, c_char};
 
 use serde::Deserialize;
 use uemulator_bootstrap::{
-    Answers, Distro, SALT_LEN, append_to_initramfs, render, salt_from_bytes, sha512_crypt,
+    Answers, Distro, InstallDisk, SALT_LEN, append_to_initramfs, render, salt_from_bytes,
+    sha512_crypt,
 };
 
 use crate::write_message;
@@ -92,6 +93,8 @@ fn answers_from_json(json: &str, salt: &[u8; SALT_LEN]) -> Result<Answers, Strin
         locale: parsed.locale,
         keymap: parsed.keymap,
         packages: parsed.packages,
+        // The app's machines keep their disks on virtio.
+        disk: InstallDisk::Virtio,
     })
 }
 

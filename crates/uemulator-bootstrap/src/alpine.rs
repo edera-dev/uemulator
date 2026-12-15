@@ -24,8 +24,6 @@ const SCRIPT_MODE: u32 = S_IFREG | 0o700;
 const DIRECTORY_MODE: u32 = S_IFDIR | 0o755;
 const PRIVATE_DIRECTORY_MODE: u32 = S_IFDIR | 0o700;
 const SYMLINK_MODE: u32 = S_IFLNK | 0o777;
-/// The installed system's first disk (virtio-blk).
-const DISK: &str = "/dev/vda";
 /// The netboot repositories say `latest-stable` (`quick.rs`), which `setup-apkrepos` does not
 /// recognize as a release and turns into `edge`: the installed system then upgrades itself to
 /// edge from the mixed repositories (seen on a real install). Naming the running release
@@ -110,11 +108,12 @@ fn setup_alpine_answers(answers: &Answers) -> String {
 }
 
 fn install_script(answers: &Answers) -> String {
+    let disk = format!("/dev/{}", answers.disk.name());
     let user = &answers.user;
     let mut out = format!(
         "#!/bin/sh\n\
          # uemulator quick bootstrap: the netboot system's local service runs this once. It installs\n\
-         # Alpine Linux to {DISK}, sets up the user on the installed system and reboots into it.\n\
+         # Alpine Linux to {disk}, sets up the user on the installed system and reboots into it.\n\
          set -e\n\
          exec > /dev/console 2>&1\n\
          # Any failure (set -e) reboots without the completion marker, which ends the host's run\n\
@@ -138,11 +137,11 @@ fn install_script(answers: &Answers) -> String {
     // ERASE_DISKS answers setup-disk's "erase the disk?" question.
     let _ = write!(
         out,
-        "ERASE_DISKS={DISK} setup-disk -m sys {DISK}\n\
+        "ERASE_DISKS={disk} setup-disk -m sys {disk}\n\
          \n\
          # setup-disk unmounts the new system when it is done; its root is the partition with\n\
          # /etc/alpine-release (the others are the boot or EFI partition and swap).\n\
-         for partition in {DISK}?*; do\n\
+         for partition in {disk}?*; do\n\
          \tmount \"$partition\" /mnt 2>/dev/null || continue\n\
          \t[ -f /mnt/etc/alpine-release ] && break\n\
          \tumount /mnt\n\

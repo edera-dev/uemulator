@@ -1352,8 +1352,53 @@ mod tests {
             (settings.acpi, settings.i8042, settings.vga),
             (None, None, None)
         );
-        assert_eq!(settings.disk_bus, None);
+        assert_eq!(settings.disk_bus, Some(args::DiskBus::Nvme));
+        assert_eq!((settings.cpus, settings.memory), (Some(2), Some(4096)));
         assert_eq!(args::Base::Modern.firmware(), args::Firmware::Uefi);
+        assert_eq!(args::Base::Modern.nic_model(), NetModel::E1000e);
+    }
+
+    #[test]
+    fn the_modern_base_raises_cpus_and_memory_to_its_floor_only() {
+        let mut settings = Settings {
+            cpus: Some(8),
+            memory: Some(1024),
+            ..Settings::default()
+        };
+        settings.add(
+            &hardware(&["--base", "modern"]),
+            &LinuxArgs::default(),
+            Vec::new(),
+        );
+        assert_eq!((settings.cpus, settings.memory), (Some(8), Some(4096)));
+        let settings = based(&["--base", "modern", "--memory", "2048", "--cpus", "1"]);
+        assert_eq!((settings.cpus, settings.memory), (Some(1), Some(2048)));
+    }
+
+    #[test]
+    fn a_base_turns_the_nics_a_machine_has_into_its_model_unless_the_line_adds_some() {
+        let nic = |model| Nic {
+            model,
+            link: Some(NetLink::User),
+        };
+        let mut settings = Settings {
+            networks: vec![nic(NetModel::Virtio)],
+            ..Settings::default()
+        };
+        settings.add(
+            &hardware(&["--base", "modern"]),
+            &LinuxArgs::default(),
+            Vec::new(),
+        );
+        assert_eq!(settings.networks, vec![nic(NetModel::E1000e)]);
+        settings.add(
+            &hardware(&["--base", "virtio"]),
+            &LinuxArgs::default(),
+            Vec::new(),
+        );
+        assert_eq!(settings.networks, vec![nic(NetModel::Virtio)]);
+        let settings = based(&["--base", "modern", "--network", "virtio"]);
+        assert_eq!(settings.networks[0].model, NetModel::Virtio);
     }
 
     #[test]
@@ -1387,7 +1432,15 @@ mod tests {
             &LinuxArgs::default(),
             Vec::new(),
         );
-        assert_eq!(settings, Settings::default());
+        // But modern's floor on cpus and memory, which is never wrong for another base.
+        assert_eq!(
+            settings,
+            Settings {
+                cpus: Some(2),
+                memory: Some(4096),
+                ..Settings::default()
+            }
+        );
         // A base written by hand into an old file's settings changes nothing until it is given.
         let old: Settings = toml::from_str("tpm = false\nsecure_boot = false\n").unwrap();
         assert_eq!(old.base, None);
