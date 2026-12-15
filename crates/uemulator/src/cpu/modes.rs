@@ -43,6 +43,14 @@ const FLAT32_CODE_TAG: u64 = 1 << 62;
 const FLAT_LIMIT: u32 = 0xffff_ffff;
 
 impl JitMode {
+    /// Every mode, for what must visit the blocks of each (`jit::wasm`'s pending blocks of an
+    /// invalidated page).
+    #[cfg_attr(
+        any(not(feature = "jit"), not(target_arch = "wasm32")),
+        allow(dead_code)
+    )]
+    pub(crate) const ALL: [JitMode; 2] = [JitMode::Long64, JitMode::Flat32];
+
     /// What the mode ORs into a block's physical address in its key. 0 for 64-bit mode, so the
     /// keys of 64-bit code are plain physical addresses as they always were.
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
@@ -54,8 +62,7 @@ impl JitMode {
     }
 
     /// The mode whose `code_tag` is `tag`.
-    // Only the native backends compile legacy code (`jit/native.rs`).
-    #[cfg_attr(any(not(feature = "jit"), target_arch = "wasm32"), allow(dead_code))]
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub(crate) fn from_code_tag(tag: u64) -> JitMode {
         if tag == FLAT32_CODE_TAG {
             JitMode::Flat32
@@ -65,8 +72,7 @@ impl JitMode {
     }
 
     /// The decoding mode of the mode's code.
-    // Only the native backends compile legacy code (`jit/native.rs`).
-    #[cfg_attr(any(not(feature = "jit"), target_arch = "wasm32"), allow(dead_code))]
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub(crate) fn code_mode(self) -> CodeMode {
         match self {
             JitMode::Long64 => CodeMode::Long64,
@@ -104,14 +110,10 @@ impl Cpu {
     }
 
     /// The mode the JIT can compile the code at CS:rip in, or `None` for the interpreter. Asked
-    /// before every block (`uses_jit`), so it must stay cheap. The WebAssembly backend compiles
-    /// only 64-bit code so far.
+    /// before every block (`uses_jit`), so it must stay cheap.
     pub(crate) fn jit_mode(&self) -> Option<JitMode> {
         if self.is_long64() {
             return Some(JitMode::Long64);
-        }
-        if cfg!(target_arch = "wasm32") {
-            return None;
         }
         let cs = &self.seg[SEG_CS];
         let flat_code = cs.flags & SEG_DEFAULT_BIG != 0
