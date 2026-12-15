@@ -138,6 +138,9 @@ const HISTOGRAM_LOCK_SHIFT: u32 = 32;
 const HISTOGRAM_MEMORY_SHIFT: u32 = 33;
 /// Set for a 67 prefix: the block compilers leave every form with one to the interpreter.
 const HISTOGRAM_ADDR32_SHIFT: u32 = 34;
+/// An FS or GS override: 1 for FS, 2 for GS. They are what a 32-bit guest's per-CPU and
+/// per-thread data go through (`docs/plans/42-legacy-jit.md`).
+const HISTOGRAM_FS_GS_SHIFT: u32 = 35;
 const HISTOGRAM_OPSIZE_MASK: u64 = 0xff;
 #[cfg(all(
     feature = "jit",
@@ -176,6 +179,11 @@ impl Insn {
             | (self.lock as u64) << HISTOGRAM_LOCK_SHIFT
             | ((self.has_modrm && self.md != MODRM_MOD_REGISTER) as u64) << HISTOGRAM_MEMORY_SHIFT
             | (self.addr32 as u64) << HISTOGRAM_ADDR32_SHIFT
+            | match self.seg as usize {
+                SEG_FS => 1u64 << HISTOGRAM_FS_GS_SHIFT,
+                SEG_GS => 2 << HISTOGRAM_FS_GS_SHIFT,
+                _ => 0,
+            }
     }
 }
 
@@ -209,6 +217,11 @@ pub(crate) fn histogram_label(key: u64) -> alloc::string::String {
     }
     if (key >> HISTOGRAM_ADDR32_SHIFT) & 1 != 0 {
         label += " addr32";
+    }
+    match (key >> HISTOGRAM_FS_GS_SHIFT) & 3 {
+        1 => label += " fs:",
+        2 => label += " gs:",
+        _ => {}
     }
     label
         + &format!(

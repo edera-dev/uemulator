@@ -9,7 +9,7 @@ use crate::prelude::*;
 
 use crate::cpu::decode::{CodeMode, Insn};
 use crate::cpu::exception::{Exception, VECTOR_PAGE_FAULT};
-use crate::cpu::{Cpu, SEG_FS, SEG_GS};
+use crate::cpu::{Cpu, SEG_CS, SEG_FS, SEG_GS};
 
 /// Helper return value / low byte of the block exit code: nothing special happened.
 pub(crate) const STATUS_OK: u64 = 0;
@@ -193,6 +193,20 @@ fn slow_access<T>(cpu: &mut Cpu, access: impl FnOnce(&mut Cpu) -> T) -> T {
     result
 }
 
+/// Largest linear address outside 64-bit mode.
+const LINEAR_MAX_32: u64 = 0xffff_ffff;
+
+/// Outside 64-bit mode a flat segment's 4 GiB limit applies to every byte of an access, so one
+/// that starts below 4 GiB and runs past it is #GP(0) (`Cpu::segment_access`). Generated code
+/// never sees it: the access crosses a page, so it misses the TLB and lands here. Through SS the
+/// interpreter raises #SS(0) instead; the helper cannot tell (`docs/plans/42-legacy-jit.md`).
+fn within_4gib(cpu: &Cpu, linear_addr: u64, size: u64) -> Result<(), Exception> {
+    if !cpu.is_long64() && linear_addr.wrapping_add(size.max(1) - 1) > LINEAR_MAX_32 {
+        return Err(Exception::general_protection(0));
+    }
+    Ok(())
+}
+
 /// The exception a failed slow-path load reports. Every generator loads the memory operand of a
 /// read-modify-write through the ordinary load helper, so a page fault there is re-asked as the
 /// write the instruction is about to make (`Cpu::write_intent_fault`): hardware reports W=1. The
@@ -226,7 +240,10 @@ pub(crate) extern "C" fn helper_load(
     rip: u64,
 ) -> LoadResult {
     cpu.rip = rip;
-    match slow_access(cpu, |cpu| cpu.read(linear_addr, size as u8)) {
+    match slow_access(cpu, |cpu| {
+        within_4gib(cpu, linear_addr, size)?;
+        cpu.read(linear_addr, size as u8)
+    }) {
         Ok(value) => LoadResult {
             val: value,
             status: STATUS_OK,
@@ -251,7 +268,10 @@ pub(crate) extern "C" fn helper_load_stack(
     rip: u64,
 ) -> LoadResult {
     cpu.rip = rip;
-    match slow_access(cpu, |cpu| cpu.read_stack(linear_addr, size as u8)) {
+    match slow_access(cpu, |cpu| {
+        within_4gib(cpu, linear_addr, size)?;
+        cpu.read_stack(linear_addr, size as u8)
+    }) {
         Ok(value) => LoadResult {
             val: value,
             status: STATUS_OK,
@@ -275,7 +295,10 @@ pub(crate) extern "C" fn helper_store_stack(
     rip: u64,
 ) -> u64 {
     cpu.rip = rip;
-    match slow_access(cpu, |cpu| cpu.write_stack(linear_addr, size as u8, value)) {
+    match slow_access(cpu, |cpu| {
+        within_4gib(cpu, linear_addr, size)?;
+        cpu.write_stack(linear_addr, size as u8, value)
+    }) {
         Ok(()) => STATUS_OK,
         Err(exception) => {
             cpu.pending = Some(exception);
@@ -296,7 +319,10 @@ pub(crate) extern "C" fn helper_store(
     rip: u64,
 ) -> u64 {
     cpu.rip = rip;
-    match slow_access(cpu, |cpu| cpu.write(linear_addr, size as u8, value)) {
+    match slow_access(cpu, |cpu| {
+        within_4gib(cpu, linear_addr, size)?;
+        cpu.write(linear_addr, size as u8, value)
+    }) {
         Ok(()) => STATUS_OK,
         Err(exception) => {
             cpu.pending = Some(exception);
@@ -318,7 +344,10 @@ pub(crate) extern "C" fn helper_load_via_out(
     size: u64,
     out: *mut u64,
 ) -> u64 {
-    match slow_access(cpu, |cpu| cpu.read(linear_addr, size as u8)) {
+    match slow_access(cpu, |cpu| {
+        within_4gib(cpu, linear_addr, size)?;
+        cpu.read(linear_addr, size as u8)
+    }) {
         Ok(value) => {
             unsafe { *out = value };
             STATUS_OK
@@ -338,7 +367,10 @@ pub(crate) extern "C" fn helper_load_stack_via_out(
     size: u64,
     out: *mut u64,
 ) -> u64 {
-    match slow_access(cpu, |cpu| cpu.read_stack(linear_addr, size as u8)) {
+    match slow_access(cpu, |cpu| {
+        within_4gib(cpu, linear_addr, size)?;
+        cpu.read_stack(linear_addr, size as u8)
+    }) {
         Ok(value) => {
             unsafe { *out = value };
             STATUS_OK
@@ -357,7 +389,10 @@ pub(crate) extern "C" fn helper_store_stack_x64(
     size: u64,
     value: u64,
 ) -> u64 {
-    match slow_access(cpu, |cpu| cpu.write_stack(linear_addr, size as u8, value)) {
+    match slow_access(cpu, |cpu| {
+        within_4gib(cpu, linear_addr, size)?;
+        cpu.write_stack(linear_addr, size as u8, value)
+    }) {
         Ok(()) => STATUS_OK,
         Err(exception) => {
             cpu.pending = Some(exception);
@@ -373,7 +408,10 @@ pub(crate) extern "C" fn helper_store_x64(
     size: u64,
     value: u64,
 ) -> u64 {
-    match slow_access(cpu, |cpu| cpu.write(linear_addr, size as u8, value)) {
+    match slow_access(cpu, |cpu| {
+        within_4gib(cpu, linear_addr, size)?;
+        cpu.write(linear_addr, size as u8, value)
+    }) {
         Ok(()) => STATUS_OK,
         Err(exception) => {
             cpu.pending = Some(exception);
@@ -438,7 +476,7 @@ pub(crate) const JRCXZ: u16 = 0xe3;
 pub(crate) fn is_inline_terminator(insn: &Insn) -> bool {
     matches!(
         insn.op,
-        0x70..=0x7f | 0x180..=0x18f | JRCXZ | 0xe9 | 0xeb | 0xe8 | 0xc3
+        0x70..=0x7f | 0x180..=0x18f | JRCXZ | 0xe9 | 0xeb | 0xe8 | 0xc3 | 0xc2
     ) || (insn.op == 0xff && matches!(insn.reg & 7, 2 | 4))
 }
 
@@ -601,19 +639,98 @@ fn ends_legacy_block(insn: &Insn) -> bool {
     }
 }
 
+/// Whether a memory operand's address size is the one the generators form addresses in: 64 bits
+/// in 64-bit code (a `67` prefix there stays in the interpreter), 32 bits in 32-bit code, where
+/// `effective_address` truncates the sum (a `67` prefix there is 16-bit addressing). Only the
+/// aarch64 generator lowers 32-bit code (`LOWERS_LEGACY`).
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn plain_address_size(insn: &Insn) -> bool {
+    match insn.mode {
+        CodeMode::Long64 => !insn.addr32,
+        CodeMode::Bits32 => insn.addr32,
+        CodeMode::Bits16 => false,
+    }
+}
+
 /// Whether the generators may lower `insn` at all: always in 64-bit mode, by `legacy_inlinable`
 /// outside it.
 pub(crate) fn inlinable_in_mode(insn: &Insn) -> bool {
-    insn.mode == CodeMode::Long64 || legacy_inlinable(insn)
+    insn.mode == CodeMode::Long64 || (LOWERS_LEGACY && legacy_inlinable(insn))
 }
+
+/// Only the aarch64 generator has 32-bit lowerings (truncated addresses, 4-byte stack slots,
+/// masked EIP) so far. The x86-64 generator's 64-bit lowerings would accept many allowed forms
+/// with 64-bit semantics, so on that host every legacy instruction runs through `helper_exec`
+/// until it gets its own (plan 42, stage 2). The wasm backend never sees legacy code at all
+/// (`Cpu::jit_mode`).
+pub(crate) const LOWERS_LEGACY: bool = cfg!(target_arch = "aarch64");
 
 /// Whether the generators may lower `insn`, decoded outside 64-bit mode, with their 64-bit
 /// lowering adjusted for its mode; everything else runs through `helper_exec`. An allow-list,
 /// so a form is compiled only once a differential case in a 32-bit harness covers it
 /// (`jit/diff_legacy.rs`).
 pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
-    let _ = insn;
-    false
+    // 32-bit code with 32-bit addressing only; FS and GS have a base and a limit, and a CS
+    // override reads through a segment that may be execute-only.
+    if insn.mode != CodeMode::Bits32
+        || !insn.addr32
+        || insn.vex
+        || insn.evex
+        || matches!(insn.seg as usize, SEG_FS | SEG_GS | SEG_CS)
+    {
+        return false;
+    }
+    let group = insn.reg & 7;
+    match insn.op {
+        // add/or/adc/sbb/and/sub/xor/cmp in their six forms
+        0x00..=0x3f => insn.op & 7 < 6,
+        // group 1 (82 is an alias the decoder leaves to the interpreter), test, xchg, mov,
+        // mov r/m from a segment register, lea
+        0x80 | 0x81 | 0x83..=0x8d => true,
+        // nop and pause, xchg eax with a register, cwde/cdq, test eax with an immediate,
+        // mov r with an immediate
+        0x90..=0x99 | 0xa8 | 0xa9 | 0xb0..=0xbf => true,
+        // shifts and rotates, mov r/m with an immediate, imul with an immediate
+        0xc0 | 0xc1 | 0xd0..=0xd3 | 0xc6 | 0xc7 | 0x69 | 0x6b => true,
+        // group 3, inc/dec r/m8, cld/std
+        0xf6 | 0xf7 | 0xfe | 0xfc | 0xfd => true,
+        // inc/dec r/m (and the one-byte inc/dec r32 `decode_block` turns into them); the
+        // indirect calls and jumps load 4-byte targets the generators do not handle yet
+        0xff => group <= 1,
+        // push and pop of a register or an immediate, leave, and the near branches: the stack
+        // slot is 4 bytes and EIP wraps at 4 GiB; with a 66 prefix they are 16-bit
+        0x50..=0x5f | 0x68 | 0x6a | 0xc9 | 0x70..=0x7f | 0xe8 | 0xe9 | 0xeb | 0xc2 | 0xc3 => {
+            !insn.p66
+        }
+        0x180..=0x18f => !insn.p66,
+        // cmovcc, setcc, bt/bts/btr/btc, shld/shrd, imul r, r/m, cmpxchg, xadd, movzx/movsx,
+        // bsf/bsr (tzcnt/lzcnt with f3), bswap, rdtsc
+        0x140..=0x14f
+        | 0x190..=0x19f
+        | 0x1a3
+        | 0x1ab
+        | 0x1b3
+        | 0x1bb
+        | 0x1ba
+        | 0x1a4
+        | 0x1a5
+        | 0x1ac
+        | 0x1ad
+        | 0x1af
+        | 0x1b0
+        | 0x1b1
+        | 0x1c0
+        | 0x1c1
+        | 0x1b6
+        | 0x1b7
+        | 0x1be
+        | 0x1bf
+        | 0x1bc
+        | 0x1bd
+        | 0x1c8..=0x1cf
+        | 0x131 => true,
+        _ => false,
+    }
 }
 
 /// For each instruction of a block, whether the lazy flags it records must really be stored.
@@ -1928,14 +2045,14 @@ mod tests {
     }
 
     #[test]
-    fn the_inline_terminators_are_jcc_jrcxz_jmp_call_and_ret() {
+    fn the_inline_terminators_are_jcc_jrcxz_jmp_call_and_both_rets() {
         for op in (0x70..=0x7f)
             .chain(0x180..=0x18f)
-            .chain([JRCXZ, 0xe9, 0xeb, 0xe8, 0xc3])
+            .chain([JRCXZ, 0xe9, 0xeb, 0xe8, 0xc3, 0xc2])
         {
             assert!(is_inline_terminator(&insn_with_op(op)), "opcode {op:#x}");
         }
-        for op in [0xe0, 0xe2, 0xc2, 0xcb, 0xf4, 0xff, 0xcc, 0xcd, OP_INVALID] {
+        for op in [0xe0, 0xe2, 0xcb, 0xf4, 0xff, 0xcc, 0xcd, OP_INVALID] {
             assert!(!is_inline_terminator(&insn_with_op(op)), "opcode {op:#x}");
         }
     }

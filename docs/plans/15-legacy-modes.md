@@ -18,7 +18,7 @@ Real mode and virtual-8086 mode are `Bits16` with CR0.PE clear or EFLAGS.VM set.
 
 `decode_in_mode(bytes, mode)` resolves prefixes for the mode: `Insn::opsize` is already 2, 4 or 8, and `addr16`/`addr32` say what the effective address size is. `40..4f` are `inc`/`dec` outside 64-bit mode; `c4`/`c5` are VEX only when ModRM.mod would be 3 (else `les`/`lds`); the 64-bit invalid opcode set applies only in `Long64`; `mod=0, rm=5` is an absolute `disp32` (RIP-relative only in `Long64`); 16-bit ModRM uses the `[bx+si]` table (`ADDRESS16_REGISTERS`) and sets `ss_default` for `bp`-based forms (also `ebp`/`esp` in 32-bit code). `Insn::mode` records it, and the decode cache hit requires `insn.mode == code_mode()` so the same bytes decode once per mode.
 
-The JIT only compiles `Long64`: `Cpu::run` and `run_verify` call `step_block` only while `is_long64()` (`Cpu::uses_jit`), and every instruction that can change CS, CR0, EFER or the page tables already ends a block (`ends_block`). The interpreter is the only implementation of everything in this document.
+The JIT compiles `Long64` and, since `42-legacy-jit.md` stage 1, flat 32-bit protected mode (`JitMode::Flat32`): `Cpu::run` and `run_verify` call `step_block` only while `Cpu::jit_mode` names a mode (`Cpu::uses_jit`), and every instruction that can change CS, CR0, EFER, a segment or the page tables ends a block (`ends_block`). Everything else in this document (real mode, V86, segmented 32-bit and 16-bit protected mode) runs on the interpreter only.
 
 ## Segmentation
 
@@ -53,7 +53,7 @@ Other places that changed: `mov cr/dr` is 32 bits wide outside IA-32e mode; `lgd
 
 ## Booting a 32-bit Linux kernel
 
-A bzImage without `XLF_KERNEL_64` is no longer rejected: `boot::load` places it exactly like a 64-bit one but returns `BootMode::Protected32` with `rip` at the first byte of the protected-mode image (`startup_32`), a boot GDT whose `__BOOT_CS` (0x10) is a 32-bit code descriptor, and `Cpu::enter_boot_protected_mode` (CR0.PE only, flat segments, paging and long mode off, ESI = `boot_params`). Verified end to end with Alpine's x86 `vmlinuz-lts` (6.18, non-PAE i686): the kernel enables 32-bit paging itself, takes timer and device interrupts through 32-bit gates, runs busybox in ring 3 via `int 0x80`/`sysenter`, and reaches a shell on the serial console (`uemulator advanced boot --firmware none --kernel vmlinuz-lts --initramfs initramfs-lts --console serial -m 512 --cmdline "console=ttyS0 rdinit=/bin/sh"`). Everything runs on the interpreter (the JIT is 64-bit-only), so expect it to be several times slower than a 64-bit guest.
+A bzImage without `XLF_KERNEL_64` is no longer rejected: `boot::load` places it exactly like a 64-bit one but returns `BootMode::Protected32` with `rip` at the first byte of the protected-mode image (`startup_32`), a boot GDT whose `__BOOT_CS` (0x10) is a 32-bit code descriptor, and `Cpu::enter_boot_protected_mode` (CR0.PE only, flat segments, paging and long mode off, ESI = `boot_params`). Verified end to end with Alpine's x86 `vmlinuz-lts` (6.18, non-PAE i686): the kernel enables 32-bit paging itself, takes timer and device interrupts through 32-bit gates, runs busybox in ring 3 via `int 0x80`/`sysenter`, and reaches a shell on the serial console (`uemulator advanced boot --firmware none --kernel vmlinuz-lts --initramfs initramfs-lts --console serial -m 512 --cmdline "console=ttyS0 rdinit=/bin/sh"`). It ran on the interpreter at first; with `42-legacy-jit.md` stage 1 its flat 32-bit code is compiled (2.96 s to the shell instead of 102.5 s on an Apple Silicon host).
 
 ## Validation by KVM
 
@@ -67,6 +67,6 @@ SVM guests may be in any of these modes (see 03, "SVM"); the VMRUN state swap al
 
 ## Not implemented
 
-- Everything 32-bit runs on the interpreter only; a 32-bit JIT is not planned.
+- Only flat 32-bit code is compiled, and only on the aarch64 generator so far (`42-legacy-jit.md`); real mode, V86 and segmented code run on the interpreter.
 - SMM, and the whole-extent segment check for x87/SSE operands. (The virtual-8086 extensions are in `cpu/vme.rs`: CR4.VME/PVI, VIF/VIP, the TSS interrupt redirection bitmap; `int3`/`into` keep the plain IOPL rule.)
 - 16-bit TSS switching, legacy-mode (non-IA-32e) `syscall`, 64-bit call gates and task switches in IA-32e mode (not architectural). The debug registers' breakpoints and the TSS T bit work in every mode (`cpu/debug.rs`).

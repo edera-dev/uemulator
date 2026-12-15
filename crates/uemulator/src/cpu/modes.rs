@@ -53,7 +53,8 @@ impl JitMode {
     }
 
     /// The mode whose `code_tag` is `tag`.
-    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    // Only the native backends compile legacy code (`jit/native.rs`).
+    #[cfg_attr(any(not(feature = "jit"), target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn from_code_tag(tag: u64) -> JitMode {
         if tag == FLAT32_CODE_TAG {
             JitMode::Flat32
@@ -63,7 +64,8 @@ impl JitMode {
     }
 
     /// The decoding mode of the mode's code.
-    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    // Only the native backends compile legacy code (`jit/native.rs`).
+    #[cfg_attr(any(not(feature = "jit"), target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn code_mode(self) -> CodeMode {
         match self {
             JitMode::Long64 => CodeMode::Long64,

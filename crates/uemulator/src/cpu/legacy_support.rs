@@ -57,7 +57,14 @@ pub(crate) fn set_idt_gate(h: &mut Harness, vector: u8, selector: u16, offset: u
 /// Flat 32-bit protected mode: paging and long mode off, ring 0, `LEGACY_*` descriptors installed.
 pub(crate) fn protected32(code: &[u8]) -> Harness {
     let mut h = Harness::new(code);
-    install_legacy_gdt(&mut h);
+    enter_protected32(&mut h);
+    h
+}
+
+/// `protected32` applied to a harness that already holds its code (the differential tests'
+/// setup hook): flat CS, DS, ES, SS, FS and GS, ESP at `STACK_TOP`.
+pub(crate) fn enter_protected32(h: &mut Harness) {
+    install_legacy_gdt(h);
     let cpu = &mut h.cpu;
     cpu.efer = 0;
     cpu.cr0 = CR0_PE | CR0_ET;
@@ -75,7 +82,6 @@ pub(crate) fn protected32(code: &[u8]) -> Harness {
     }
     h.cpu.set_cpl(0);
     h.cpu.gpr[4] = crate::testkit::STACK_TOP;
-    h
 }
 
 /// A segment register value as loading the descriptor would give it: base 0, 4 GiB.

@@ -69,7 +69,7 @@ use super::vector::{
     mask_compare_form, scalar_float_form, ternary_logic_form, variable_shift_form,
 };
 use crate::cpu::cet::Cet;
-use crate::cpu::decode::{Insn, NO_REG, VEX_OP_FLAG};
+use crate::cpu::decode::{CodeMode, Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::flags::{AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, SZP_CF_OF_SRC_CF_BIT, ZF};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE};
@@ -844,6 +844,9 @@ pub(crate) struct Gen<'a> {
     /// Ordered read-modify-writes are single LSE atomics instead of exclusive load/store loops
     /// (`host_has_lse`, `Gen::memory_rmw`).
     pub lse: bool,
+    /// The block is 32-bit code (`JitMode::Flat32`): EIP, ESP and 32-bit effective addresses
+    /// wrap at 4 GiB, and the stack moves 4 bytes at a time (`docs/plans/42-legacy-jit.md`).
+    legacy32: bool,
 }
 
 impl<'a> Gen<'a> {
@@ -884,6 +887,9 @@ impl<'a> Gen<'a> {
             rcpc: false,
             lse2: false,
             lse: false,
+            legacy32: insns
+                .first()
+                .is_some_and(|insn| insn.mode != CodeMode::Long64),
         }
     }
 
@@ -923,6 +929,10 @@ impl<'a> Gen<'a> {
         } else {
             self.asm.mov_imm(rd, rip);
             self.asm.add(rd, rd, PAGE_BASE, true);
+        }
+        if self.legacy32 {
+            // EIP wraps at 4 GiB (`Cpu::branch_near`); `uxtw` leaves the host flags alone too.
+            self.asm.uxtw(rd, rd);
         }
     }
 
@@ -1218,8 +1228,8 @@ impl<'a> Gen<'a> {
     }
 
     /// Computes the guest linear address of the memory operand into `dest` (the effective
-    /// address plus the FS/GS base). Clobbers `SCRATCH_A`. Only valid for 64-bit address size
-    /// (see `memory_inlinable`).
+    /// address plus the FS/GS base). Clobbers `SCRATCH_A`. Only valid for the address size
+    /// `plain_address_size` accepts: 64 bits in 64-bit code, 32 bits (truncated) in 32-bit code.
     fn effective_address(&mut self, insn: &Insn, next_rip: u64, dest: u32) {
         if insn.rip_rel {
             self.rip_to(dest, next_rip.wrapping_add(insn.disp as u64));
@@ -1251,6 +1261,12 @@ impl<'a> Gen<'a> {
                 self.asm.mov_imm(SCRATCH_A, insn.disp as u64);
                 self.asm.add(dest, dest, SCRATCH_A, true);
             }
+        }
+        if insn.mode != CodeMode::Long64 {
+            // A 32-bit effective address wraps at 4 GiB, and in flat code it is the linear
+            // address: `legacy_inlinable` keeps FS and GS operands, which have a base, out.
+            self.asm.uxtw(dest, dest);
+            return;
         }
         if has_segment_base(insn) {
             self.asm.ldr(
@@ -1576,6 +1592,50 @@ impl<'a> Gen<'a> {
         entry
     }
 
+    /// Bytes a push or pop moves: 8, or 4 in 32-bit code (`Flat32` has SS.B set).
+    fn stack_slot(&self) -> u32 {
+        if self.legacy32 { 4 } else { PUSH_POP_SIZE }
+    }
+
+    /// Truncates a stack address just computed in `register` to ESP's width in 32-bit code.
+    fn wrap_stack(&mut self, register: u32) {
+        if self.legacy32 {
+            self.asm.uxtw(register, register);
+        }
+    }
+
+    /// `stack_load` of one slot (`stack_slot`). 32-bit slots go through the ordinary 4-byte
+    /// access: the stack thunks are 8 bytes wide, and the only difference, #SS(0) for a
+    /// non-canonical address, cannot happen below 4 GiB.
+    fn stack_load_slot(&mut self, dst: u32, insn_index: u32, rip: u64) {
+        if self.legacy32 {
+            self.mem_load(dst, 4, false, insn_index, rip);
+        } else {
+            self.stack_load(dst, insn_index, rip);
+        }
+    }
+
+    /// `stack_store` of one slot; see `stack_load_slot`.
+    fn stack_store_slot(&mut self, insn_index: u32, rip: u64) {
+        if self.legacy32 {
+            self.mem_store(4, insn_index, rip);
+        } else {
+            self.stack_store(insn_index, rip);
+        }
+    }
+
+    /// In 32-bit code, sends a near call or ret to the interpreter while a shadow stack is in use
+    /// (its 4-byte entries are not lowered). Emitted before anything of the instruction is
+    /// committed, as `SlowAccess::ExecAndLeave` requires.
+    fn legacy_shadow_stack_guard(&mut self, insn_index: u32, rip: u64) {
+        if !self.legacy32 {
+            return;
+        }
+        let fallback = self.shadow_stack_fallback(insn_index, rip);
+        self.asm.ldrb(SCRATCH_A, CPU, SHADOW_STACK_ON_OFFSET);
+        self.asm.cbnz(SCRATCH_A, fallback, false);
+    }
+
     /// Self-modifying code: after a store that may have invalidated this very block, stop before
     /// the next instruction. The store itself retired, so the exit counts `insn_index + 1`.
     fn smc_check(&mut self, insn_index: u32, next_rip: u64) {
@@ -1843,7 +1903,7 @@ impl<'a> Gen<'a> {
     /// would need 32-bit wrapping) and no LOCK prefix. Every segment override is fine:
     /// `effective_address` adds the FS/GS bases and 64-bit mode ignores the rest.
     fn memory_inlinable(insn: &Insn) -> bool {
-        !insn.addr32 && !insn.lock
+        plain_address_size(insn) && !insn.lock
     }
 
     /// An immediate as the operand of an operation of `size` bytes: truncated to the width,
@@ -4217,7 +4277,7 @@ impl<'a> Gen<'a> {
         // A 67 prefix only changes how a memory operand's address is formed, so a register form
         // with one (compilers pad with it) is the same instruction.
         let register_form = insn.has_modrm && !is_memory;
-        let addressing_ok = !insn.addr32 || register_form;
+        let addressing_ok = plain_address_size(&insn) || register_form;
         // No LOCK, 66 or effective 67 prefix and a 32- or 64-bit operand size.
         let wide_operand =
             addressing_ok && !insn.lock && !insn.p66 && (operand_size == 4 || operand_size == 8);
@@ -4304,7 +4364,7 @@ impl<'a> Gen<'a> {
             // xchg with memory (always locked), and cmpxchg/xadd with memory without one, at
             // every operand size
             _ if is_memory
-                && !insn.addr32
+                && plain_address_size(&insn)
                 && Self::memory_rmw_op(&insn).is_some_and(|op| {
                     insn.lock || matches!(op, RmwOp::Xadd | RmwOp::Xchg | RmwOp::Cmpxchg)
                 }) =>
@@ -4444,9 +4504,12 @@ impl<'a> Gen<'a> {
             // leave: rsp = rbp, then pop rbp. The load comes first, so a faulting one changes
             // neither register.
             0xc9 if !insn.p66 => {
+                let slot = self.stack_slot();
                 self.load_gpr(ADDRESS, RBP);
-                self.stack_load(VALUE, insn_index, rip);
-                self.asm.add_imm(ADDRESS, ADDRESS, PUSH_POP_SIZE, true);
+                self.wrap_stack(ADDRESS);
+                self.stack_load_slot(VALUE, insn_index, rip);
+                self.asm.add_imm(ADDRESS, ADDRESS, slot, true);
+                self.wrap_stack(ADDRESS);
                 self.store_gpr(RSP, ADDRESS);
                 self.store_gpr(RBP, VALUE);
             }
@@ -4939,10 +5002,12 @@ impl<'a> Gen<'a> {
             // unchanged; the value is read from the register file, so `push rsp` pushes the old rsp.
             0x50..=0x57 if !insn.p66 => {
                 let reg = opcode_register(&insn);
+                let slot = self.stack_slot();
                 self.load_gpr(ADDRESS, RSP);
-                self.asm.sub_imm(ADDRESS, ADDRESS, PUSH_POP_SIZE, true);
+                self.asm.sub_imm(ADDRESS, ADDRESS, slot, true);
+                self.wrap_stack(ADDRESS);
                 self.load_gpr(VALUE, reg);
-                self.stack_store(insn_index, rip);
+                self.stack_store_slot(insn_index, rip);
                 self.store_gpr(RSP, ADDRESS);
                 is_store = true;
             }
@@ -4955,10 +5020,12 @@ impl<'a> Gen<'a> {
             // push imm32 / imm8, sign-extended to 64 bits by the decoder. The kernel's syscall
             // and interrupt entries build their frames with these.
             0x68 | 0x6a if !insn.p66 && !insn.lock => {
+                let slot = self.stack_slot();
                 self.load_gpr(ADDRESS, RSP);
-                self.asm.sub_imm(ADDRESS, ADDRESS, PUSH_POP_SIZE, true);
+                self.asm.sub_imm(ADDRESS, ADDRESS, slot, true);
+                self.wrap_stack(ADDRESS);
                 self.asm.mov_imm(VALUE, insn.imm as u64);
-                self.stack_store(insn_index, rip);
+                self.stack_store_slot(insn_index, rip);
                 self.store_gpr(RSP, ADDRESS);
                 is_store = true;
             }
@@ -4966,9 +5033,12 @@ impl<'a> Gen<'a> {
             // popped value.
             0x58..=0x5f if !insn.p66 => {
                 let reg = opcode_register(&insn);
+                let slot = self.stack_slot();
                 self.load_gpr(ADDRESS, RSP);
-                self.stack_load(VALUE, insn_index, rip);
-                self.asm.add_imm(ADDRESS, ADDRESS, PUSH_POP_SIZE, true);
+                self.wrap_stack(ADDRESS);
+                self.stack_load_slot(VALUE, insn_index, rip);
+                self.asm.add_imm(ADDRESS, ADDRESS, slot, true);
+                self.wrap_stack(ADDRESS);
                 self.store_gpr(RSP, ADDRESS);
                 self.store_gpr(reg, VALUE);
             }
@@ -5007,13 +5077,16 @@ impl<'a> Gen<'a> {
             }
             // call rel32. The block ends here, so no `smc_check` is needed after the push: the chain
             // stub looks at `block_exit_requested` itself.
-            0xe8 => {
+            0xe8 if !(self.legacy32 && insn.p66) => {
+                self.legacy_shadow_stack_guard(insn_index, rip);
+                let slot = self.stack_slot();
                 self.load_gpr(ADDRESS, RSP);
-                self.asm.sub_imm(ADDRESS, ADDRESS, PUSH_POP_SIZE, true);
+                self.asm.sub_imm(ADDRESS, ADDRESS, slot, true);
+                self.wrap_stack(ADDRESS);
                 self.rip_to(VALUE, next_rip);
-                self.stack_store(insn_index, rip);
+                self.stack_store_slot(insn_index, rip);
                 // `call` to the next instruction (getting rip) leaves the shadow stack alone.
-                if insn.imm != 0 {
+                if insn.imm != 0 && !self.legacy32 {
                     self.shadow_stack_push(next_rip, insn_index, rip);
                 }
                 self.store_gpr(RSP, ADDRESS);
@@ -5030,11 +5103,38 @@ impl<'a> Gen<'a> {
                 return true;
             }
             // ret
-            0xc3 => {
+            0xc3 if !(self.legacy32 && insn.p66) => {
+                self.legacy_shadow_stack_guard(insn_index, rip);
+                let slot = self.stack_slot();
                 self.load_gpr(ADDRESS, RSP);
-                self.stack_load(VALUE, insn_index, rip);
-                self.shadow_stack_pop(insn_index, rip);
-                self.asm.add_imm(ADDRESS, ADDRESS, PUSH_POP_SIZE, true);
+                self.wrap_stack(ADDRESS);
+                self.stack_load_slot(VALUE, insn_index, rip);
+                if !self.legacy32 {
+                    self.shadow_stack_pop(insn_index, rip);
+                }
+                self.asm.add_imm(ADDRESS, ADDRESS, slot, true);
+                self.wrap_stack(ADDRESS);
+                self.store_gpr(RSP, ADDRESS);
+                self.asm.mov(1, VALUE);
+                self.return_exit(retired);
+                self.inlined += 1;
+                return true;
+            }
+            // ret imm16 in 32-bit code (stdcall's callee pops its arguments): the slot and the
+            // immediate come off the stack after the load, which a fault leaves undone.
+            0xc2 if self.legacy32 && !insn.p66 => {
+                self.legacy_shadow_stack_guard(insn_index, rip);
+                self.load_gpr(ADDRESS, RSP);
+                self.wrap_stack(ADDRESS);
+                self.stack_load_slot(VALUE, insn_index, rip);
+                let popped = 4 + (insn.imm as u64 & 0xffff);
+                if popped < IMM12_LIMIT_I64 as u64 {
+                    self.asm.add_imm(ADDRESS, ADDRESS, popped as u32, true);
+                } else {
+                    self.asm.mov_imm(SCRATCH_A, popped);
+                    self.asm.add(ADDRESS, ADDRESS, SCRATCH_A, true);
+                }
+                self.wrap_stack(ADDRESS);
                 self.store_gpr(RSP, ADDRESS);
                 self.asm.mov(1, VALUE);
                 self.return_exit(retired);
@@ -5202,7 +5302,8 @@ impl<'a> Gen<'a> {
             return false;
         }
         let (first, second) = (self.insns[index], self.insns[index + 1]);
-        if !inlinable_in_mode(&first) || !inlinable_in_mode(&second) {
+        // The pair's 16-byte probe and 8-byte slots are 64-bit only.
+        if self.legacy32 {
             return false;
         }
         let push = match (stack_pair_kind(&first), stack_pair_kind(&second)) {

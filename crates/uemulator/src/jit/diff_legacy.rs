@@ -1,0 +1,505 @@
+//! Flat 32-bit protected mode (`JitMode::Flat32`, `docs/plans/42-legacy-jit.md`): every form
+//! `helpers::legacy_inlinable` lets the generators lower runs here against the interpreter,
+//! with and without paging, at low and high (above 2 GiB) addresses, with the 4 GiB wraps of
+//! EIP, ESP and effective addresses, and next to the instructions that stay in the interpreter
+//! or end the block. Snippets are `BITS=32 hack/asm.sh`.
+
+use super::diff_tests::*;
+use crate::cpu::SEG_FS;
+use crate::cpu::legacy_support::{enter_protected32, set_descriptor};
+use crate::cpu::test_support::{FOUR_MIB, LegacyTables, PTE_P, PTE_W, descriptor};
+use crate::testkit::*;
+
+/// A 4 MiB page above 2 GiB mapping the seeded scratch data, as a kernel's direct map would.
+const HIGH_DATA: u64 = 0xc040_0000;
+/// Where `paged_high_code` maps the snippet's pages a second time.
+const HIGH_CODE: u64 = 0xc100_0000;
+/// The last page below 4 GiB, mapped by every paged setup (to `TOP_PAGE_PHYS`).
+const TOP_PAGE: u64 = 0xffff_f000;
+const TOP_PAGE_PHYS: u64 = SCRATCH + 0x1_0000;
+/// Pages of the snippet `paged_high_code` maps.
+const CODE_PAGES: u64 = 4;
+const PAGE_BYTES: u64 = 0x1000;
+/// A data descriptor with base 0x1000 (4 GiB, writable), for leaving flat mode.
+const BASED_DS: u16 = 0x70;
+const BASED_DS_BASE: u32 = 0x1000;
+const ACCESS_DATA: u8 = 0x92;
+const FLAGS_BIG_PAGE: u8 = 0xc;
+const FS_BASE: u64 = SCRATCH + 0x2000;
+
+fn flat(h: &mut Harness) {
+    seed_registers_and_memory(h);
+    enter_protected32(h);
+}
+
+/// 32-bit paging: all of RAM identity-mapped, `HIGH_DATA` and `TOP_PAGE`.
+fn paged_tables(h: &mut Harness) -> LegacyTables {
+    flat(h);
+    let mut tables = LegacyTables::new(&mut h.cpu);
+    tables.identity_map(&mut h.cpu, HARNESS_RAM_BYTES as u64 >> 20);
+    assert_eq!(SCRATCH % FOUR_MIB, 0);
+    tables.map_4m(&mut h.cpu, HIGH_DATA, SCRATCH, PTE_P | PTE_W);
+    tables.map_4k(
+        &mut h.cpu,
+        TOP_PAGE,
+        TOP_PAGE_PHYS,
+        PTE_P | PTE_W,
+        PTE_P | PTE_W,
+    );
+    tables
+}
+
+fn paged(h: &mut Harness) {
+    paged_tables(h);
+}
+
+fn flat_high_rsp(h: &mut Harness) {
+    flat(h);
+    h.cpu.gpr[RSP] |= 0x1234_5678_0000_0000;
+}
+
+fn paged_stack_at_zero(h: &mut Harness) {
+    paged(h);
+    h.cpu.gpr[RSP] = 0;
+}
+
+fn paged_high_code(h: &mut Harness) {
+    let mut tables = paged_tables(h);
+    let code_page = CODE_BASE & !(PAGE_BYTES - 1);
+    for page in 0..CODE_PAGES {
+        tables.map_4k(
+            &mut h.cpu,
+            HIGH_CODE + page * PAGE_BYTES,
+            code_page + page * PAGE_BYTES,
+            PTE_P | PTE_W,
+            PTE_P | PTE_W,
+        );
+    }
+    h.cpu.flush_tlb();
+    h.cpu.rip = HIGH_CODE + (CODE_BASE - code_page);
+}
+
+fn flat_fs_base(h: &mut Harness) {
+    flat(h);
+    h.cpu.seg[SEG_FS].base = FS_BASE;
+}
+
+fn flat_based_ds(h: &mut Harness) {
+    flat(h);
+    set_descriptor(
+        h,
+        BASED_DS,
+        descriptor(BASED_DS_BASE, 0xfffff, ACCESS_DATA, FLAGS_BIG_PAGE),
+    );
+    h.cpu.gdtr.limit = h.cpu.gdtr.limit.max(BASED_DS + 7);
+}
+
+/// Register ALU at 32 bits, every flag reader after it.
+#[test]
+fn register_alu_sets_the_flags_jcc_and_setcc_read() {
+    // mov eax, 0x7fffffff; add eax, 1; mov ecx, eax; sub ecx, 3; xor edx, edx; adc edx, ecx; sbb
+    // eax, edx; and eax, 0xf0f0; or ecx, 0x11; cmp eax, ecx; setl bl; setb bh; cmovg esi, ecx; test
+    // eax, 0x80; setz dl; neg ecx; not edx; hlt
+    let code = [
+        0xb8, 0xff, 0xff, 0xff, 0x7f, 0x83, 0xc0, 0x01, 0x89, 0xc1, 0x83, 0xe9, 0x03, 0x31, 0xd2,
+        0x11, 0xca, 0x19, 0xd0, 0x25, 0xf0, 0xf0, 0x00, 0x00, 0x83, 0xc9, 0x11, 0x39, 0xc8, 0x0f,
+        0x9c, 0xc3, 0x0f, 0x92, 0xc7, 0x0f, 0x4f, 0xf1, 0xa9, 0x80, 0x00, 0x00, 0x00, 0x0f, 0x94,
+        0xc2, 0xf7, 0xd9, 0xf7, 0xd2, 0xf4,
+    ];
+    check_with(&code, flat);
+}
+
+/// Byte registers 4..7 are ah..bh in 32-bit code.
+#[test]
+fn byte_registers_without_rex_are_ah_to_bh() {
+    // mov eax, 0x11223344; mov ebx, 0x55667788; add ah, al; mov ch, ah; xor bl, ch; inc dh; dec ch;
+    // movzx esi, bh; movsx edi, ah; hlt
+    let code = [
+        0xb8, 0x44, 0x33, 0x22, 0x11, 0xbb, 0x88, 0x77, 0x66, 0x55, 0x00, 0xc4, 0x88, 0xe5, 0x30,
+        0xeb, 0xfe, 0xc6, 0xfe, 0xcd, 0x0f, 0xb6, 0xf7, 0x0f, 0xbe, 0xfc, 0xf4,
+    ];
+    check_with(&code, flat);
+}
+
+/// inc/dec r32 (40+r, 48+r), rewritten to ff /0 and /1, and the 16-bit form.
+#[test]
+fn one_byte_inc_and_dec_keep_the_carry() {
+    // mov eax, 0x7fffffff; stc; inc eax; setc bl; seto bh; mov ecx, 0; dec ecx; adc esi, 0; mov edx,
+    // 0xffff; inc dx; inc ebp; dec edi; hlt
+    let code = [
+        0xb8, 0xff, 0xff, 0xff, 0x7f, 0xf9, 0x40, 0x0f, 0x92, 0xc3, 0x0f, 0x90, 0xc7, 0xb9, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x83, 0xd6, 0x00, 0xba, 0xff, 0xff, 0x00, 0x00, 0x66, 0x42, 0x45,
+        0x4f, 0xf4,
+    ];
+    check_with(&code, flat);
+}
+
+/// Loads, stores, read-modify-writes, movzx/movsx and lea through 32-bit addressing.
+#[test]
+fn memory_operands_use_32_bit_addresses() {
+    // mov ebx, 0x400100; mov ecx, 3; mov eax, [ebx+ecx*4+0x10]; mov [ebx+0x40], eax; add [ebx+0x44],
+    // eax; movzx edx, byte ptr [ebx+5]; movsx esi, word ptr [ebx+6]; lea edi, [ebx+ecx*8-4]; sub
+    // dword ptr [ebx+0x48], 0x1234; mov byte ptr [ebx+0x4c], 0x7f; mov word ptr [ebx+0x4e], 0x1357;
+    // cmp [ebx+0x50], esi; sbb eax, [ebx+0x54]; hlt
+    let code = [
+        0xbb, 0x00, 0x01, 0x40, 0x00, 0xb9, 0x03, 0x00, 0x00, 0x00, 0x8b, 0x44, 0x8b, 0x10, 0x89,
+        0x43, 0x40, 0x01, 0x43, 0x44, 0x0f, 0xb6, 0x53, 0x05, 0x0f, 0xbf, 0x73, 0x06, 0x8d, 0x7c,
+        0xcb, 0xfc, 0x81, 0x6b, 0x48, 0x34, 0x12, 0x00, 0x00, 0xc6, 0x43, 0x4c, 0x7f, 0x66, 0xc7,
+        0x43, 0x4e, 0x57, 0x13, 0x39, 0x73, 0x50, 0x1b, 0x43, 0x54, 0xf4,
+    ];
+    check_with(&code, flat);
+}
+
+/// Base plus displacement past 4 GiB, negative displacements and a wrapping lea.
+#[test]
+fn an_effective_address_wraps_at_4_gib() {
+    // mov ebx, 0xfff00000; mov eax, [ebx+0x00500100]; mov [ebx+0x00500180], eax; mov ecx, 0x400200;
+    // mov edx, [ecx-0x100]; lea esi, [ecx+0xfffff000]; lea edi, [ebx+ebx*2]; mov ebp, 0x80000000;
+    // mov esi, [ebp+ebp+0x400000]; hlt
+    let code = [
+        0xbb, 0x00, 0x00, 0xf0, 0xff, 0x8b, 0x83, 0x00, 0x01, 0x50, 0x00, 0x89, 0x83, 0x80, 0x01,
+        0x50, 0x00, 0xb9, 0x00, 0x02, 0x40, 0x00, 0x8b, 0x91, 0x00, 0xff, 0xff, 0xff, 0x8d, 0xb1,
+        0x00, 0xf0, 0xff, 0xff, 0x8d, 0x3c, 0x5b, 0xbd, 0x00, 0x00, 0x00, 0x80, 0x8b, 0xb4, 0x2d,
+        0x00, 0x00, 0x40, 0x00, 0xf4,
+    ];
+    check_with(&code, flat);
+}
+
+/// disp32-only operands above 2 GiB, as a kernel at 0xc0000000 uses them.
+#[test]
+fn absolute_addresses_above_2_gib_are_not_sign_extended() {
+    // mov eax, [0xc0400100]; mov [0xc0400200], eax; add dword ptr [0xc0400204], 7; inc dword ptr
+    // [0xc0400208]; movzx ecx, byte ptr [0xc040020c]; hlt
+    let code = [
+        0xa1, 0x00, 0x01, 0x40, 0xc0, 0xa3, 0x00, 0x02, 0x40, 0xc0, 0x83, 0x05, 0x04, 0x02, 0x40,
+        0xc0, 0x07, 0xff, 0x05, 0x08, 0x02, 0x40, 0xc0, 0x0f, 0xb6, 0x0d, 0x0c, 0x02, 0x40, 0xc0,
+        0xf4,
+    ];
+    check_with(&code, paged);
+}
+
+/// Base registers holding addresses above 2 GiB, with an index.
+#[test]
+fn base_registers_above_2_gib() {
+    // mov ebx, 0xc0400000; mov eax, [ebx+0x100]; mov esi, 0xc0400300; mov [esi], eax; mov ecx, 0x40;
+    // add [ebx+ecx*2], eax; lea edi, [ebx+ecx*4+0x10]; mov edx, [edi]; hlt
+    let code = [
+        0xbb, 0x00, 0x00, 0x40, 0xc0, 0x8b, 0x83, 0x00, 0x01, 0x00, 0x00, 0xbe, 0x00, 0x03, 0x40,
+        0xc0, 0x89, 0x06, 0xb9, 0x40, 0x00, 0x00, 0x00, 0x01, 0x04, 0x4b, 0x8d, 0x7c, 0x8b, 0x10,
+        0x8b, 0x17, 0xf4,
+    ];
+    check_with(&code, paged);
+}
+
+/// push/pop of registers and immediates, push esp and pop esp.
+#[test]
+fn push_and_pop_move_four_bytes() {
+    // mov eax, 0x12345678; push eax; push 0x7f; push -2; push 0x12345; pop ebx; pop ecx; pop edx;
+    // pop esi; push esp; pop edi; push eax; pop esp; hlt
+    let code = [
+        0xb8, 0x78, 0x56, 0x34, 0x12, 0x50, 0x6a, 0x7f, 0x6a, 0xfe, 0x68, 0x45, 0x23, 0x01, 0x00,
+        0x5b, 0x59, 0x5a, 0x5e, 0x54, 0x5f, 0x50, 0x5c, 0xf4,
+    ];
+    check_with(&code, flat);
+}
+
+/// With RSP's upper half set, push and pop use ESP and clear the upper half.
+#[test]
+fn the_stack_ignores_the_upper_half_of_rsp() {
+    // mov eax, 0x11111111; push eax; pop ebx; push ebx; hlt
+    let code = [0xb8, 0x11, 0x11, 0x11, 0x11, 0x50, 0x5b, 0x53, 0xf4];
+    check_with(&code, flat_high_rsp);
+}
+
+/// A push at ESP 0 writes below 4 GiB and leaves ESP 0xfffffffc; the pop wraps back to 0.
+#[test]
+fn esp_wraps_at_4_gib() {
+    // mov eax, 0x55667788; push eax; mov ebx, [esp]; mov ecx, esp; pop edx; mov esi, esp; hlt
+    let code = [
+        0xb8, 0x88, 0x77, 0x66, 0x55, 0x50, 0x8b, 0x1c, 0x24, 0x89, 0xe1, 0x5a, 0x89, 0xe6, 0xf4,
+    ];
+    check_with(&code, paged_stack_at_zero);
+}
+
+/// Near call and ret, nested, and ret imm16 (stdcall).
+#[test]
+fn call_and_ret_push_four_byte_return_addresses() {
+    // call f; push 1; push 2; call g; jmp done; f: mov eax, [esp]; call h; ret; h: add eax, 1; ret;
+    // g: mov ecx, [esp+4]; mov edx, [esp+8]; ret 8; done: hlt
+    let code = [
+        0xe8, 0x0b, 0x00, 0x00, 0x00, 0x6a, 0x01, 0x6a, 0x02, 0xe8, 0x0f, 0x00, 0x00, 0x00, 0xeb,
+        0x18, 0x8b, 0x04, 0x24, 0xe8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0x83, 0xc0, 0x01, 0xc3, 0x8b,
+        0x4c, 0x24, 0x04, 0x8b, 0x54, 0x24, 0x08, 0xc2, 0x08, 0x00, 0xf4,
+    ];
+    check_with(&code, flat);
+}
+
+/// An ebp frame and leave.
+#[test]
+fn leave_restores_esp_and_ebp() {
+    // push ebp; mov ebp, esp; sub esp, 16; mov dword ptr [ebp-4], 9; mov eax, [ebp-4]; leave; pop
+    // ecx; hlt
+    let code = [
+        0x55, 0x89, 0xe5, 0x83, 0xec, 0x10, 0xc7, 0x45, 0xfc, 0x09, 0x00, 0x00, 0x00, 0x8b, 0x45,
+        0xfc, 0xc9, 0x59, 0xf4,
+    ];
+    check_with(&code, flat);
+}
+
+/// A counted loop, and forward branches taken and not taken.
+#[test]
+fn a_loop_runs_its_conditional_branch_inline() {
+    // mov ecx, 10; xor eax, eax; l: add eax, ecx; dec ecx; jnz l; cmp eax, 55; je ok; mov eax, -1;
+    // ok: cmp eax, 56; jae bad; jl small; bad: mov ebx, 1; small: jmp end; mov ebx, 2; end: hlt
+    let code = [
+        0xb9, 0x0a, 0x00, 0x00, 0x00, 0x31, 0xc0, 0x01, 0xc8, 0x49, 0x75, 0xfb, 0x83, 0xf8, 0x37,
+        0x74, 0x05, 0xb8, 0xff, 0xff, 0xff, 0xff, 0x83, 0xf8, 0x38, 0x73, 0x02, 0x7c, 0x05, 0xbb,
+        0x01, 0x00, 0x00, 0x00, 0xeb, 0x05, 0xbb, 0x02, 0x00, 0x00, 0x00, 0xf4,
+    ];
+    check_with(&code, flat);
+}
+
+/// The block runs at 0xc1000000+ (another mapping of the snippet's page): the pushed return address and the branch targets are that EIP.
+#[test]
+fn code_at_a_high_virtual_address_pushes_its_own_eip() {
+    // call f; mov ebx, [0xc0400100]; hlt; f: mov eax, [esp]; ret
+    let code = [
+        0xe8, 0x07, 0x00, 0x00, 0x00, 0x8b, 0x1d, 0x00, 0x01, 0x40, 0xc0, 0xf4, 0x8b, 0x04, 0x24,
+        0xc3,
+    ];
+    check_with(&code, paged_high_code);
+}
+
+/// Locked read-modify-writes and xchg/cmpxchg/xadd with 32-bit addresses.
+#[test]
+fn lock_xchg_cmpxchg_and_xadd_with_memory() {
+    // mov ebx, 0x400100; mov eax, 1; lock xadd [ebx], eax; lock inc dword ptr [ebx+4]; mov ecx, 5;
+    // xchg [ebx+8], ecx; mov eax, [ebx+12]; mov edx, 77; lock cmpxchg [ebx+12], edx; lock or byte
+    // ptr [ebx+16], 0x80; lock sub word ptr [ebx+18], 3; hlt
+    let code = [
+        0xbb, 0x00, 0x01, 0x40, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xf0, 0x0f, 0xc1, 0x03, 0xf0,
+        0xff, 0x43, 0x04, 0xb9, 0x05, 0x00, 0x00, 0x00, 0x87, 0x4b, 0x08, 0x8b, 0x43, 0x0c, 0xba,
+        0x4d, 0x00, 0x00, 0x00, 0xf0, 0x0f, 0xb1, 0x53, 0x0c, 0xf0, 0x80, 0x4b, 0x10, 0x80, 0x66,
+        0xf0, 0x83, 0x6b, 0x12, 0x03, 0xf4,
+    ];
+    check_with(&code, flat);
+}
+
+/// Shifts, imul, bt/bts, bsf/bsr, bswap, cdq, cwde, shld and cmovcc on registers and memory.
+#[test]
+fn shifts_multiplies_bit_operations_and_extensions() {
+    // mov eax, 0x80000001; mov cl, 5; shl eax, cl; sar eax, 3; shr eax, 1; rol eax, 7; mov ebx,
+    // 0x400100; imul edx, [ebx], 13; imul eax, ebx; bt eax, 3; bts dword ptr [ebx+4], 9; bsf esi,
+    // eax; bsr edi, eax; bswap esi; cdq; cwde; shld eax, edx, 4; shrd [ebx+8], edx, cl; cmovs ebp,
+    // eax; mov ecx, 100; xor edx, edx; mov eax, 12345; div ecx; hlt
+    let code = [
+        0xb8, 0x01, 0x00, 0x00, 0x80, 0xb1, 0x05, 0xd3, 0xe0, 0xc1, 0xf8, 0x03, 0xd1, 0xe8, 0xc1,
+        0xc0, 0x07, 0xbb, 0x00, 0x01, 0x40, 0x00, 0x6b, 0x13, 0x0d, 0x0f, 0xaf, 0xc3, 0x0f, 0xba,
+        0xe0, 0x03, 0x0f, 0xba, 0x6b, 0x04, 0x09, 0x0f, 0xbc, 0xf0, 0x0f, 0xbd, 0xf8, 0x0f, 0xce,
+        0x99, 0x98, 0x0f, 0xa4, 0xd0, 0x04, 0x0f, 0xad, 0x53, 0x08, 0x0f, 0x48, 0xe8, 0xb9, 0x64,
+        0x00, 0x00, 0x00, 0x31, 0xd2, 0xb8, 0x39, 0x30, 0x00, 0x00, 0xf7, 0xf1, 0xf4,
+    ];
+    check_with(&code, flat);
+}
+
+/// FS has a base; its operands stay in the interpreter between inline instructions.
+#[test]
+fn an_fs_operand_runs_in_the_interpreter_inside_the_block() {
+    // mov ebx, 0x400100; mov eax, fs:[0x10]; add eax, [ebx]; mov fs:[0x20], eax; inc eax; hlt
+    let code = [
+        0xbb, 0x00, 0x01, 0x40, 0x00, 0x64, 0xa1, 0x10, 0x00, 0x00, 0x00, 0x03, 0x03, 0x64, 0xa3,
+        0x20, 0x00, 0x00, 0x00, 0x40, 0xf4,
+    ];
+    check_with(&code, flat_fs_base);
+}
+
+/// mov ds to a segment with a base, an access through it (interpreted), then back to the flat one.
+#[test]
+fn a_segment_load_ends_the_block_and_leaves_flat_mode() {
+    // mov ax, 0x70; mov ds, ax; mov eax, [0x400100]; mov cx, 0x10; mov ds, cx; mov ebx, [0x400100];
+    // push ds; pop es; mov edx, es:[0x400104]; hlt
+    let code = [
+        0x66, 0xb8, 0x70, 0x00, 0x66, 0x8e, 0xd8, 0xa1, 0x00, 0x01, 0x40, 0x00, 0x66, 0xb9, 0x10,
+        0x00, 0x66, 0x8e, 0xd9, 0x8b, 0x1d, 0x00, 0x01, 0x40, 0x00, 0x66, 0x1e, 0x66, 0x07, 0x26,
+        0x8b, 0x15, 0x04, 0x01, 0x40, 0x00, 0xf4,
+    ];
+    check_with(&code, flat_based_ds);
+}
+
+/// A store to an unmapped page faults with the right EIP, CR2 and error code.
+#[test]
+fn a_page_fault_in_a_block_reports_the_faulting_instruction() {
+    // mov ebx, 0xd0000000; mov eax, 1; add eax, 2; mov [ebx+4], eax; hlt
+    let code = [
+        0xbb, 0x00, 0x00, 0x00, 0xd0, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x83, 0xc0, 0x02, 0x89, 0x43,
+        0x04, 0xf4,
+    ];
+    let result = run_checked(&code, paged);
+    assert!(
+        matches!(result.interpreter_stop, Stop::Fault { .. }),
+        "{:?}",
+        result.interpreter_stop
+    );
+}
+
+/// A 4-byte load at 0xfffffffe crosses the flat limit: #GP(0), as the interpreter's limit check says.
+#[test]
+fn an_access_running_past_4_gib_is_a_general_protection_fault() {
+    // mov ebx, 0xfffffffe; mov eax, 1; mov eax, [ebx]; hlt
+    let code = [
+        0xbb, 0xfe, 0xff, 0xff, 0xff, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x8b, 0x03, 0xf4,
+    ];
+    let result = run_checked(&code, flat);
+    assert!(
+        matches!(result.interpreter_stop, Stop::Fault { .. }),
+        "{:?}",
+        result.interpreter_stop
+    );
+}
+
+/// #DE from an inline div.
+#[test]
+fn divide_by_zero_faults_in_a_block() {
+    // mov eax, 5; xor edx, edx; xor ecx, ecx; inc eax; div ecx; hlt
+    let code = [
+        0xb8, 0x05, 0x00, 0x00, 0x00, 0x31, 0xd2, 0x31, 0xc9, 0x40, 0xf7, 0xf1, 0xf4,
+    ];
+    let result = run_checked(&code, flat);
+    assert!(
+        matches!(result.interpreter_stop, Stop::Fault { .. }),
+        "{:?}",
+        result.interpreter_stop
+    );
+}
+
+/// Forms `legacy_inlinable` allows, each with its encoding: the aarch64 generator must lower them
+/// all.
+#[cfg(target_arch = "aarch64")]
+const LOWERED: &[(&str, &[u8])] = &[
+    ("add eax, ebx", &[0x01, 0xd8]),
+    ("add [ebx], eax", &[0x01, 0x03]),
+    ("sub eax, [ebx+8]", &[0x2b, 0x43, 0x08]),
+    ("mov eax, [ebx+ecx*4+8]", &[0x8b, 0x44, 0x8b, 0x08]),
+    ("mov [ebx+4], eax", &[0x89, 0x43, 0x04]),
+    ("lea eax, [ebx+esi*2+3]", &[0x8d, 0x44, 0x73, 0x03]),
+    ("movzx eax, byte ptr [ebx]", &[0x0f, 0xb6, 0x03]),
+    ("movsx eax, word ptr [ebx+2]", &[0x0f, 0xbf, 0x43, 0x02]),
+    ("inc eax", &[0x40]),
+    ("dec ecx", &[0x49]),
+    ("inc dword ptr [ebx]", &[0xff, 0x03]),
+    ("push eax", &[0x50]),
+    ("pop edx", &[0x5a]),
+    ("push 5", &[0x6a, 0x05]),
+    ("jz 1f; 1:", &[0x74, 0x00]),
+    ("shl eax, cl", &[0xd3, 0xe0]),
+    ("imul eax, [ebx]", &[0x0f, 0xaf, 0x03]),
+    ("cmovz eax, ebx", &[0x0f, 0x44, 0xc3]),
+    ("setz al", &[0x0f, 0x94, 0xc0]),
+    ("test eax, ebx", &[0x85, 0xd8]),
+    ("cmp [ebx], eax", &[0x39, 0x03]),
+    ("xchg eax, ecx", &[0x91]),
+    ("cdq", &[0x99]),
+    ("mov eax, 0x12345678", &[0xb8, 0x78, 0x56, 0x34, 0x12]),
+    ("lock add [ebx], eax", &[0xf0, 0x01, 0x03]),
+    ("mov ah, bh", &[0x88, 0xfc]),
+    (
+        "and dword ptr [ebx+12], 0xff",
+        &[0x81, 0x63, 0x0c, 0xff, 0x00, 0x00, 0x00],
+    ),
+    ("call 1f; 1:", &[0xe8, 0x00, 0x00, 0x00, 0x00]),
+    ("jmp 1f; 1:", &[0xeb, 0x00]),
+    ("bt eax, 5", &[0x0f, 0xba, 0xe0, 0x05]),
+];
+
+/// Every form of `LOWERED`, run three times in flat 32-bit code, never reaches the interpreter:
+/// a generator that declines one silently would still pass the differential cases. Only the
+/// aarch64 generator lowers them (`helpers::LOWERS_LEGACY`).
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn the_allowed_forms_never_reach_the_interpreter() {
+    const REPEATS: usize = 3;
+    let mut missed = Vec::new();
+    for (name, instruction) in LOWERED {
+        // add dword ptr [ebx], 0; push eax; pop eax: the TLB has the data and stack pages for
+        // writing before the form runs (a locked access with a TLB miss goes to the
+        // interpreter, by design).
+        let warm_up = [0x83, 0x03, 0x00, 0x50, 0x58];
+        let code = [&warm_up[..], &instruction.repeat(REPEATS), &[HLT]].concat();
+        let mut harness = Harness::new(&code);
+        if !harness.enable_jit() {
+            return;
+        }
+        flat(&mut harness);
+        if !harness.cpu.uses_jit() {
+            // A backend that compiles only 64-bit code (WebAssembly, for now).
+            return;
+        }
+        harness.cpu.helper_histogram = Some(Default::default());
+        let _generated_code_turn = crate::jit::serialize_jit_tests();
+        assert_eq!(harness.run(1000), Stop::Halted, "{name}");
+        // The `hlt` at the end is the one instruction that may go through the interpreter.
+        let hlt = crate::cpu::decode::decode_in_mode(&[HLT], crate::cpu::decode::CodeMode::Bits32)
+            .unwrap()
+            .histogram_key();
+        let histogram = harness.cpu.helper_histogram.as_ref().unwrap();
+        if histogram.keys().any(|&key| key != hlt) {
+            missed.push(*name);
+        }
+    }
+    assert!(missed.is_empty(), "through the interpreter: {missed:?}");
+}
+
+/// The same physical bytes are different instructions in 64-bit and 32-bit code (`40` is a REX
+/// prefix or `inc eax`): each mode gets its own block, in either order, and neither runs the
+/// other's from the block map, the jump cache or the chain stub.
+#[test]
+fn the_same_bytes_compile_to_a_block_per_mode() {
+    // 64-bit: rex nop; hlt. 32-bit: inc eax; nop; hlt.
+    let code = [0x40, 0x90, HLT];
+    let mut harness = Harness::new(&code);
+    if !harness.enable_jit() {
+        return;
+    }
+    let long_mode = (
+        harness.cpu.seg,
+        harness.cpu.cr0,
+        harness.cpu.cr3,
+        harness.cpu.cr4,
+        harness.cpu.efer,
+        harness.cpu.gdtr,
+        harness.cpu.gpr[RSP],
+    );
+    let _generated_code_turn = crate::jit::serialize_jit_tests();
+    let run_once = |harness: &mut Harness, flat32: bool| {
+        if flat32 {
+            enter_protected32(harness);
+        } else {
+            let (seg, cr0, cr3, cr4, efer, gdtr, rsp) = long_mode;
+            let cpu = &mut harness.cpu;
+            (cpu.seg, cpu.cr0, cpu.cr3, cpu.cr4, cpu.efer, cpu.gdtr) =
+                (seg, cr0, cr3, cr4, efer, gdtr);
+            cpu.gpr[RSP] = rsp;
+            cpu.flush_tlb();
+        }
+        harness.cpu.rip = CODE_BASE;
+        harness.cpu.halted = false;
+        harness.cpu.gpr[RAX] = 0;
+        assert!(harness.cpu.uses_jit() || cfg!(target_arch = "wasm32"));
+        assert_eq!(harness.run(100), Stop::Halted);
+        harness.cpu.gpr[RAX]
+    };
+    for flat32_first in [false, true] {
+        harness.cpu.jit.as_mut().unwrap().reset();
+        let first = run_once(&mut harness, flat32_first);
+        let second = run_once(&mut harness, !flat32_first);
+        let (in_64_bit, in_32_bit) = if flat32_first {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        assert_eq!(in_64_bit, 0, "64-bit code ran the 32-bit block");
+        if cfg!(not(target_arch = "wasm32")) {
+            assert_eq!(in_32_bit, 1, "32-bit code ran the 64-bit block");
+        }
+    }
+}
