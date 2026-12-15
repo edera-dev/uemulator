@@ -15,6 +15,7 @@
 //! holds more than one block. No bus mastering: the function says so (programming interface 0)
 //! and IDENTIFY offers no DMA mode, so drivers stay on PIO.
 
+use super::ata::*;
 use crate::disk::Disk;
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -43,17 +44,6 @@ const REG_LBA_HIGH: u16 = 5;
 const REG_DEVICE: u16 = 6;
 const REG_STATUS_COMMAND: u16 = 7;
 
-const STATUS_ERR: u8 = 0x01;
-const STATUS_DRQ: u8 = 0x08;
-/// Device seek complete; obsolete since ATA-4 but drivers of the era wait for it.
-const STATUS_DSC: u8 = 0x10;
-const STATUS_DRDY: u8 = 0x40;
-
-const ERROR_ABRT: u8 = 0x04;
-/// What EXECUTE DEVICE DIAGNOSTIC and reset leave in the error register: device 0 passed.
-const DIAGNOSTIC_PASSED: u8 = 0x01;
-const ERROR_SENSE_KEY_SHIFT: u32 = 4;
-
 const DEVICE_SELECT_SLAVE: u8 = 0x10;
 const DEVICE_LBA: u8 = 0x40;
 /// Bits 7 and 5 are obsolete and read as one on every drive of the era.
@@ -70,121 +60,9 @@ const CONTROL_HOB: u8 = 0x80;
 const REASON_COMMAND_OR_DATA: u8 = 0x01;
 const REASON_TO_HOST: u8 = 0x02;
 
-/// The signatures reset and EXECUTE DEVICE DIAGNOSTIC leave in LBA mid and high: how drivers
-/// tell a packet device from a disk (ATA/ATAPI-6 9.12).
-const ATAPI_SIGNATURE: (u8, u8) = (0x14, 0xeb);
-
-const ATA_SECTOR_BYTES: usize = 512;
-const CD_SECTOR_BYTES: usize = 2048;
-const PACKET_BYTES: usize = 12;
 /// What the guest reads from the data port with nothing to transfer, and from a channel without
 /// the selected device: a floating bus.
 const FLOATING_BUS: u32 = 0xffff_ffff;
-
-/// The most sectors READ/WRITE MULTIPLE moves per DRQ block (IDENTIFY word 47).
-const MAX_MULTIPLE_SECTORS: u16 = 16;
-/// LBA28's sector count register: 0 means 256.
-const LBA28_FULL_COUNT: u32 = 256;
-const LBA48_FULL_COUNT: u32 = 65536;
-const LBA28_MAX_SECTORS: u64 = 0x0fff_ffff;
-
-/// IDENTIFY's CHS translation, as BIOSes and QEMU give it for disks past 504 MiB.
-const CHS_HEADS: u64 = 16;
-const CHS_SECTORS_PER_TRACK: u64 = 63;
-const CHS_MAX_CYLINDERS: u64 = 16383;
-
-const CMD_DEVICE_RESET: u8 = 0x08;
-const CMD_RECALIBRATE_FIRST: u8 = 0x10;
-const CMD_RECALIBRATE_LAST: u8 = 0x1f;
-const CMD_READ_SECTORS: u8 = 0x20;
-const CMD_READ_SECTORS_NO_RETRY: u8 = 0x21;
-const CMD_READ_SECTORS_EXT: u8 = 0x24;
-const CMD_READ_MULTIPLE_EXT: u8 = 0x29;
-const CMD_WRITE_SECTORS: u8 = 0x30;
-const CMD_WRITE_SECTORS_NO_RETRY: u8 = 0x31;
-const CMD_WRITE_SECTORS_EXT: u8 = 0x34;
-const CMD_WRITE_MULTIPLE_EXT: u8 = 0x39;
-const CMD_READ_VERIFY: u8 = 0x40;
-const CMD_READ_VERIFY_NO_RETRY: u8 = 0x41;
-const CMD_READ_VERIFY_EXT: u8 = 0x42;
-const CMD_SEEK: u8 = 0x70;
-const CMD_EXECUTE_DIAGNOSTIC: u8 = 0x90;
-const CMD_INITIALIZE_DEVICE_PARAMETERS: u8 = 0x91;
-const CMD_PACKET: u8 = 0xa0;
-const CMD_IDENTIFY_PACKET: u8 = 0xa1;
-const CMD_READ_MULTIPLE: u8 = 0xc4;
-const CMD_WRITE_MULTIPLE: u8 = 0xc5;
-const CMD_SET_MULTIPLE: u8 = 0xc6;
-const CMD_STANDBY_IMMEDIATE: u8 = 0xe0;
-const CMD_IDLE_IMMEDIATE: u8 = 0xe1;
-const CMD_STANDBY: u8 = 0xe2;
-const CMD_IDLE: u8 = 0xe3;
-const CMD_CHECK_POWER_MODE: u8 = 0xe5;
-const CMD_FLUSH_CACHE: u8 = 0xe7;
-const CMD_IDENTIFY: u8 = 0xec;
-const CMD_FLUSH_CACHE_EXT: u8 = 0xea;
-const CMD_SET_FEATURES: u8 = 0xef;
-const CMD_NOP: u8 = 0x00;
-
-/// CHECK POWER MODE's answer in the sector count: active or idle.
-const POWER_MODE_ACTIVE: u8 = 0xff;
-
-const SCSI_TEST_UNIT_READY: u8 = 0x00;
-const SCSI_REQUEST_SENSE: u8 = 0x03;
-const SCSI_INQUIRY: u8 = 0x12;
-const SCSI_MODE_SENSE_6: u8 = 0x1a;
-const SCSI_START_STOP_UNIT: u8 = 0x1b;
-const SCSI_PREVENT_ALLOW_REMOVAL: u8 = 0x1e;
-const SCSI_READ_CAPACITY: u8 = 0x25;
-const SCSI_READ_10: u8 = 0x28;
-const SCSI_SEEK_10: u8 = 0x2b;
-const SCSI_VERIFY_10: u8 = 0x2f;
-const SCSI_READ_TOC: u8 = 0x43;
-const SCSI_GET_CONFIGURATION: u8 = 0x46;
-const SCSI_GET_EVENT_STATUS: u8 = 0x4a;
-const SCSI_READ_DISC_INFORMATION: u8 = 0x51;
-const SCSI_MODE_SENSE_10: u8 = 0x5a;
-const SCSI_READ_12: u8 = 0xa8;
-const SCSI_SET_CD_SPEED: u8 = 0xbb;
-const SCSI_MECHANISM_STATUS: u8 = 0xbd;
-const SCSI_READ_CD: u8 = 0xbe;
-
-const SENSE_NOT_READY: u8 = 0x02;
-const SENSE_ILLEGAL_REQUEST: u8 = 0x05;
-const ASC_INVALID_OPCODE: u8 = 0x20;
-const ASC_LBA_OUT_OF_RANGE: u8 = 0x21;
-const ASC_INVALID_FIELD: u8 = 0x24;
-const ASC_MEDIUM_NOT_PRESENT: u8 = 0x3a;
-const ASC_INCOMPATIBLE_FORMAT: u8 = 0x30;
-/// Fixed-format sense data, current error.
-const SENSE_RESPONSE_CODE: u8 = 0x70;
-const SENSE_DATA_BYTES: usize = 18;
-
-const MODE_PAGE_ERROR_RECOVERY: u8 = 0x01;
-const MODE_PAGE_CAPABILITIES: u8 = 0x2a;
-const MODE_PAGE_ALL: u8 = 0x3f;
-const MODE_PAGE_CODE_MASK: u8 = 0x3f;
-/// READ CD's expected sector type field and its user-data-only flag byte.
-const READ_CD_SECTOR_TYPE_MASK: u8 = 0x1c;
-const READ_CD_SECTOR_TYPE_ANY: u8 = 0x00;
-const READ_CD_SECTOR_TYPE_MODE1: u8 = 0x08;
-const READ_CD_USER_DATA: u8 = 0x10;
-const READ_CD_FLAGS_MASK: u8 = 0xf8;
-/// GET EVENT STATUS NOTIFICATION: only polled requests, only the media class.
-const EVENT_POLLED: u8 = 0x01;
-const EVENT_CLASS_MEDIA: u8 = 0x10;
-const EVENT_CLASS_MEDIA_NUMBER: u8 = 0x04;
-const MEDIA_STATUS_PRESENT: u8 = 0x02;
-/// TOC track descriptor control: a data track, recorded uninterrupted. ADR 1 in the high nibble.
-const TOC_ADR_CONTROL_DATA: u8 = 0x14;
-const TOC_LEAD_OUT_TRACK: u8 = 0xaa;
-const TOC_FORMAT_TOC: u8 = 0;
-const TOC_FORMAT_SESSION: u8 = 1;
-const TOC_MSF: u8 = 0x02;
-/// MSF addresses count from the 2 seconds of pre-gap before LBA 0.
-const MSF_FRAMES_PER_SECOND: u32 = 75;
-const MSF_PREGAP_FRAMES: u32 = 150;
-const MMC_PROFILE_CD_ROM: u16 = 0x0008;
 
 /// Which ATA protocol the DRQ blocks belong to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -487,7 +365,8 @@ impl Channel {
         }
         match command {
             CMD_IDENTIFY => {
-                let data = identify_disk(self.drive().unwrap());
+                let drive = self.drive().unwrap();
+                let data = identify_disk(drive.sectors(), drive.multiple_sectors, Link::Parallel);
                 self.start_buffered(Transfer::Identify, data);
             }
             CMD_READ_SECTORS | CMD_READ_SECTORS_NO_RETRY => {
@@ -575,7 +454,7 @@ impl Channel {
     fn atapi_ata_command(&mut self, command: u8) {
         match command {
             CMD_IDENTIFY_PACKET => {
-                let data = identify_packet_device(self.drive().unwrap());
+                let data = identify_packet_device(Link::Parallel);
                 self.start_buffered(Transfer::Identify, data);
             }
             CMD_PACKET => {
@@ -885,309 +764,14 @@ impl Channel {
     }
 
     fn packet(&mut self, packet: &[u8; PACKET_BYTES]) {
-        let capacity = self.drive().unwrap().sectors();
-        let be16 = |at: usize| u16::from_be_bytes([packet[at], packet[at + 1]]) as usize;
-        let be32 = |at: usize| {
-            u32::from_be_bytes([packet[at], packet[at + 1], packet[at + 2], packet[at + 3]])
-        };
-        match packet[0] {
-            SCSI_TEST_UNIT_READY
-            | SCSI_START_STOP_UNIT
-            | SCSI_PREVENT_ALLOW_REMOVAL
-            | SCSI_SEEK_10
-            | SCSI_VERIFY_10
-            | SCSI_SET_CD_SPEED => self.atapi_complete(),
-            SCSI_REQUEST_SENSE => {
-                let (key, additional) = self.drive().unwrap().sense;
-                let mut data = vec![0; SENSE_DATA_BYTES];
-                data[0] = SENSE_RESPONSE_CODE;
-                data[2] = key;
-                data[7] = (SENSE_DATA_BYTES - 8) as u8;
-                data[12] = additional;
-                self.atapi_reply(data, packet[4] as usize);
-                self.drive().unwrap().sense = (0, 0);
-            }
-            SCSI_INQUIRY => self.atapi_reply(inquiry_data(), packet[4] as usize),
-            SCSI_READ_CAPACITY => {
-                let last = capacity.saturating_sub(1).min(u32::MAX as u64) as u32;
-                let mut data = last.to_be_bytes().to_vec();
-                data.extend_from_slice(&(CD_SECTOR_BYTES as u32).to_be_bytes());
-                // READ CAPACITY has no allocation length.
-                self.atapi_reply(data, usize::MAX);
-            }
-            SCSI_READ_10 => self.start_atapi_read(be32(2) as u64, be16(7) as u64),
-            SCSI_READ_12 => self.start_atapi_read(be32(2) as u64, be32(6) as u64),
-            SCSI_READ_CD => {
-                let sectors = (packet[6] as u64) << 16 | be16(7) as u64;
-                let sector_type = packet[1] & READ_CD_SECTOR_TYPE_MASK;
-                let flags = packet[9] & READ_CD_FLAGS_MASK;
-                if sectors == 0 || flags == 0 {
-                    return self.atapi_complete();
-                }
-                // Only the 2048 user bytes of mode 1 sectors: what an ISO image holds.
-                if !matches!(
-                    sector_type,
-                    READ_CD_SECTOR_TYPE_ANY | READ_CD_SECTOR_TYPE_MODE1
-                ) || flags != READ_CD_USER_DATA
-                {
-                    return self.atapi_error(SENSE_ILLEGAL_REQUEST, ASC_INCOMPATIBLE_FORMAT);
-                }
-                self.start_atapi_read(be32(2) as u64, sectors);
-            }
-            SCSI_READ_TOC => {
-                let msf = packet[1] & TOC_MSF != 0;
-                let format = packet[9] >> 6 | packet[2] & 0x0f;
-                let data = match format {
-                    TOC_FORMAT_TOC => toc(capacity, msf),
-                    TOC_FORMAT_SESSION => session_info(msf),
-                    _ => return self.atapi_error(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD),
-                };
-                self.atapi_reply(data, be16(7));
-            }
-            SCSI_MODE_SENSE_6 | SCSI_MODE_SENSE_10 => {
-                let page = packet[2] & MODE_PAGE_CODE_MASK;
-                let Some(pages) = mode_pages(page) else {
-                    return self.atapi_error(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD);
-                };
-                let (data, allocation) = if packet[0] == SCSI_MODE_SENSE_6 {
-                    let mut data = vec![(pages.len() + 3) as u8, 0, 0, 0];
-                    data.extend_from_slice(&pages);
-                    (data, packet[4] as usize)
-                } else {
-                    let mut data = ((pages.len() + 6) as u16).to_be_bytes().to_vec();
-                    data.extend_from_slice(&[0; 6]);
-                    data.extend_from_slice(&pages);
-                    (data, be16(7))
-                };
-                self.atapi_reply(data, allocation);
-            }
-            SCSI_GET_CONFIGURATION => {
-                // Just the header: the current profile is a CD-ROM.
-                let mut data = 4u32.to_be_bytes().to_vec();
-                data.extend_from_slice(&[0, 0]);
-                data.extend_from_slice(&MMC_PROFILE_CD_ROM.to_be_bytes());
-                self.atapi_reply(data, be16(7));
-            }
-            SCSI_GET_EVENT_STATUS => {
-                if packet[1] & EVENT_POLLED == 0 {
-                    return self.atapi_error(SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD);
-                }
-                let data = vec![
-                    0,
-                    6,
-                    EVENT_CLASS_MEDIA_NUMBER,
-                    EVENT_CLASS_MEDIA,
-                    0,
-                    MEDIA_STATUS_PRESENT,
-                    0,
-                    0,
-                ];
-                self.atapi_reply(data, be16(7));
-            }
-            SCSI_READ_DISC_INFORMATION => {
-                // A finalized single-session disc with one track.
-                let mut data = vec![0; 34];
-                data[1] = 32;
-                data[2] = 0x0e;
-                data[3] = 1;
-                data[4] = 1;
-                data[5] = 1;
-                data[6] = 1;
-                self.atapi_reply(data, be16(7));
-            }
-            SCSI_MECHANISM_STATUS => {
-                let data = vec![0; 8];
-                self.atapi_reply(data, be16(8));
-            }
-            _ => self.atapi_error(SENSE_ILLEGAL_REQUEST, ASC_INVALID_OPCODE),
+        let drive = self.drive().unwrap();
+        let (capacity, sense) = (drive.sectors(), drive.sense);
+        match packet_command(packet, capacity, sense) {
+            PacketOutcome::Done => self.atapi_complete(),
+            PacketOutcome::Reply { data, allocation } => self.atapi_reply(data, allocation),
+            PacketOutcome::Read { lba, sectors } => self.start_atapi_read(lba, sectors),
+            PacketOutcome::Check { key, additional } => self.atapi_error(key, additional),
         }
-    }
-}
-
-fn put_string(words: &mut [u16], text: &str) {
-    // ATA strings are byte-swapped within each word and padded with spaces.
-    let mut bytes = text
-        .as_bytes()
-        .iter()
-        .copied()
-        .chain(core::iter::repeat(b' '));
-    for word in words {
-        let high = bytes.next().unwrap();
-        let low = bytes.next().unwrap();
-        *word = (high as u16) << 8 | low as u16;
-    }
-}
-
-fn words_to_bytes(words: &[u16; 256]) -> Vec<u8> {
-    words.iter().flat_map(|word| word.to_le_bytes()).collect()
-}
-
-/// IDENTIFY DEVICE (ATA/ATAPI-6 8.15): LBA48, PIO modes up to 4, READ/WRITE MULTIPLE up to
-/// `MAX_MULTIPLE_SECTORS`, no DMA.
-fn identify_disk(drive: &mut IdeDrive) -> Vec<u8> {
-    let sectors = drive.sectors();
-    let cylinders = (sectors / (CHS_HEADS * CHS_SECTORS_PER_TRACK)).clamp(1, CHS_MAX_CYLINDERS);
-    let chs_sectors = cylinders * CHS_HEADS * CHS_SECTORS_PER_TRACK;
-    let lba28 = sectors.min(LBA28_MAX_SECTORS) as u32;
-    let mut words = [0u16; 256];
-    words[0] = 0x0040; // fixed device
-    words[1] = cylinders as u16;
-    words[3] = CHS_HEADS as u16;
-    words[6] = CHS_SECTORS_PER_TRACK as u16;
-    put_string(&mut words[10..20], "UEMU0000000000000001");
-    put_string(&mut words[23..27], "1.0");
-    put_string(&mut words[27..47], "uemulator ATA disk");
-    words[47] = 0x8000 | MAX_MULTIPLE_SECTORS;
-    words[49] = 1 << 9; // LBA
-    words[50] = 0x4000;
-    words[51] = 0x0200; // PIO timing mode 2, for drivers that read the obsolete word
-    words[53] = 0x0003; // words 54-58 and 64-70 are valid
-    words[54] = cylinders as u16;
-    words[55] = CHS_HEADS as u16;
-    words[56] = CHS_SECTORS_PER_TRACK as u16;
-    words[57] = chs_sectors as u16;
-    words[58] = (chs_sectors >> 16) as u16;
-    if drive.multiple_sectors != 0 {
-        words[59] = 0x0100 | drive.multiple_sectors;
-    }
-    words[60] = lba28 as u16;
-    words[61] = (lba28 >> 16) as u16;
-    words[64] = 0x0003; // PIO modes 3 and 4
-    words[65] = 120;
-    words[66] = 120;
-    words[67] = 120;
-    words[68] = 120;
-    words[80] = 0x007e; // ATA-1 through ATA-6
-    words[82] = 1 << 14 | 1 << 5; // NOP, write cache
-    words[83] = 1 << 14 | 1 << 13 | 1 << 12 | 1 << 10; // FLUSH CACHE (EXT), LBA48
-    words[84] = 1 << 14;
-    words[85] = words[82];
-    words[86] = words[83] & !(1 << 14);
-    words[87] = words[84];
-    words[100] = sectors as u16;
-    words[101] = (sectors >> 16) as u16;
-    words[102] = (sectors >> 32) as u16;
-    words[103] = (sectors >> 48) as u16;
-    words_to_bytes(&words)
-}
-
-/// IDENTIFY PACKET DEVICE: a removable CD-ROM taking 12-byte packets, PIO only.
-fn identify_packet_device(_drive: &mut IdeDrive) -> Vec<u8> {
-    let mut words = [0u16; 256];
-    // ATAPI, CD-ROM, removable, DRQ within 50 us of PACKET (QEMU's value), 12-byte packets.
-    words[0] = 0x85c0;
-    put_string(&mut words[10..20], "UEMU0000000000000002");
-    put_string(&mut words[23..27], "1.0");
-    put_string(&mut words[27..47], "uemulator ATAPI CD-ROM");
-    words[49] = 1 << 9; // LBA
-    words[53] = 0x0002; // words 64-70 are valid
-    words[64] = 0x0003;
-    words[65] = 120;
-    words[66] = 120;
-    words[67] = 120;
-    words[68] = 120;
-    words[80] = 0x001e; // ATA-1 through ATA-4
-    words[82] = 1 << 14 | 1 << 4; // NOP, PACKET
-    words[83] = 1 << 14;
-    words[84] = 1 << 14;
-    words[85] = words[82];
-    words[87] = 1 << 14;
-    words_to_bytes(&words)
-}
-
-fn inquiry_data() -> Vec<u8> {
-    const CD_ROM_DEVICE: u8 = 0x05;
-    const REMOVABLE: u8 = 0x80;
-    /// ATAPI devices report version 0 and response data format 2, as QEMU's does.
-    const RESPONSE_DATA_FORMAT: u8 = 0x21;
-    let mut data = vec![
-        CD_ROM_DEVICE,
-        REMOVABLE,
-        0,
-        RESPONSE_DATA_FORMAT,
-        31,
-        0,
-        0,
-        0,
-    ];
-    data.extend_from_slice(b"UEMU    ");
-    data.extend_from_slice(b"CD-ROM          ");
-    data.extend_from_slice(b"1.0 ");
-    data
-}
-
-fn msf(lba: u32) -> [u8; 4] {
-    let frames = lba + MSF_PREGAP_FRAMES;
-    let minutes = frames / (60 * MSF_FRAMES_PER_SECOND);
-    let seconds = frames / MSF_FRAMES_PER_SECOND % 60;
-    [
-        0,
-        minutes as u8,
-        seconds as u8,
-        (frames % MSF_FRAMES_PER_SECOND) as u8,
-    ]
-}
-
-fn address(lba: u32, msf_form: bool) -> [u8; 4] {
-    if msf_form {
-        msf(lba)
-    } else {
-        lba.to_be_bytes()
-    }
-}
-
-/// READ TOC format 0: one data track from LBA 0, then the lead-out at the end of the image.
-fn toc(capacity: u64, msf_form: bool) -> Vec<u8> {
-    let capacity = capacity.min(u32::MAX as u64) as u32;
-    let mut data = vec![0, 0, 1, 1];
-    for (track, start) in [(1, 0), (TOC_LEAD_OUT_TRACK, capacity)] {
-        data.extend_from_slice(&[0, TOC_ADR_CONTROL_DATA, track, 0]);
-        data.extend_from_slice(&address(start, msf_form));
-    }
-    let length = (data.len() - 2) as u16;
-    data[..2].copy_from_slice(&length.to_be_bytes());
-    data
-}
-
-/// READ TOC format 1: one complete session whose first track starts at LBA 0.
-fn session_info(msf_form: bool) -> Vec<u8> {
-    let mut data = vec![0, 10, 1, 1, 0, TOC_ADR_CONTROL_DATA, 1, 0];
-    data.extend_from_slice(&address(0, msf_form));
-    data
-}
-
-/// The mode pages MODE SENSE returns for `page`; `None` for one the drive does not have.
-fn mode_pages(page: u8) -> Option<Vec<u8>> {
-    let error_recovery = [MODE_PAGE_ERROR_RECOVERY, 6, 0, 5, 0, 0, 0, 0];
-    // The CD capabilities page (MMC-2 5.5.10): reads CD-ROM mode 1 and 2, ejects, 706 KB/s
-    // (4x), 512 KiB of buffer.
-    let capabilities = [
-        MODE_PAGE_CAPABILITIES,
-        0x12,
-        0x03,
-        0,
-        0x71,
-        0x60,
-        0x29,
-        0,
-        0x02,
-        0xc2,
-        0,
-        2,
-        2,
-        0,
-        0x02,
-        0xc2,
-        0,
-        0,
-        0,
-        0,
-    ];
-    match page {
-        MODE_PAGE_ERROR_RECOVERY => Some(error_recovery.to_vec()),
-        MODE_PAGE_CAPABILITIES => Some(capabilities.to_vec()),
-        MODE_PAGE_ALL => Some([&error_recovery[..], &capabilities[..]].concat()),
-        _ => None,
     }
 }
 

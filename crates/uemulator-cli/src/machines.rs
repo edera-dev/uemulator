@@ -1042,6 +1042,7 @@ pub fn describe(machine: &Machine) -> String {
             // A controller per disk, one namespace each.
             DiskBus::Nvme => format!("nvme{index}n1"),
             DiskBus::Virtio => guest_disk_name(index),
+            DiskBus::Sata => "sata".to_string(),
         };
         out.push_str(&format!(
             "  disk {index}    {name} {} ({mode})\n",

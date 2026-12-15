@@ -2038,17 +2038,31 @@ impl EmulatedMachine {
         }
         /// Two channels of two devices each.
         const IDE_DEVICES: usize = 4;
+        const AHCI_PORTS: usize = crate::dev::ahci::PORTS;
         if cfg.disk_bus == DiskBus::Ide && disk_count + cfg.cdroms.len() > IDE_DEVICES {
             return Err(Error::BadConfig(format!(
                 "{} disks and CD-ROMs configured; the IDE controller has room for {IDE_DEVICES}",
                 disk_count + cfg.cdroms.len()
             )));
         }
+        if cfg.disk_bus == DiskBus::Sata && disk_count + cfg.cdroms.len() > AHCI_PORTS {
+            return Err(Error::BadConfig(format!(
+                "{} disks and CD-ROMs configured; the SATA controller has room for {AHCI_PORTS}",
+                disk_count + cfg.cdroms.len()
+            )));
+        }
+        if cfg.disk_bus == DiskBus::Nvme && cfg.cdroms.len() > AHCI_PORTS {
+            return Err(Error::BadConfig(format!(
+                "{} CD-ROMs configured; the SATA controller they go on has room for {AHCI_PORTS}",
+                cfg.cdroms.len()
+            )));
+        }
         let functions = virtio_console_count
-            + if cfg.disk_bus == DiskBus::Ide {
-                0
-            } else {
-                disk_count
+            + match cfg.disk_bus {
+                DiskBus::Virtio => disk_count,
+                DiskBus::Ide => 0,
+                DiskBus::Nvme => disk_count + !cfg.cdroms.is_empty() as usize,
+                DiskBus::Sata => 1,
             }
             + cfg.net_macs.len()
             + rng.is_some() as usize

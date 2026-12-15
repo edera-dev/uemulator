@@ -2,7 +2,9 @@
 use crate::prelude::*;
 use crate::snapshot::Snapshot;
 pub(crate) mod acpi_pm;
+pub(crate) mod ahci;
 pub(crate) mod apic;
+pub(crate) mod ata;
 pub(crate) mod bootfb;
 pub(crate) mod data_fabric;
 pub(crate) mod fch;
@@ -249,17 +251,22 @@ pub enum DiskBus {
     /// A PIIX IDE controller (`ide.rs`): legacy ports 1F0h and 170h, IRQ 14 and 15, PCI
     /// 00:14.1, the disks and CD-ROMs as its four devices, what Windows XP drives.
     Ide,
-    /// An NVMe controller per disk (`nvme.rs`), what Windows 11's inbox `stornvme` drives.
+    /// An NVMe controller per disk (`nvme.rs`), what Windows 11's inbox `stornvme` drives. The
+    /// CD-ROMs, which NVMe has no room for, go on an AHCI controller after them.
     Nvme,
+    /// An AHCI controller (`ahci.rs`) with the disks, then the CD-ROMs, on its six ports: what
+    /// Windows Vista and later, and Linux's `ahci`, drive.
+    Sata,
 }
 
 #[derive(Default)]
 pub(crate) struct DevConfig {
     pub disks: Vec<Disk>,
     /// CD-ROM images. The BIOS reads them (`cpu::bios`, El Torito and `int 13h` drive E0h);
-    /// the guest sees them only with `ide`, as ATAPI drives.
+    /// the guest sees them as ATAPI drives on the IDE or AHCI controller, and not at all on a
+    /// virtio machine.
     pub cdroms: Vec<Disk>,
-    /// The controller `disks` (and with IDE, `cdroms`) hang off.
+    /// The controller `disks` (and except on virtio, `cdroms`) hang off.
     pub disk_bus: DiskBus,
     /// MAC address and the host side of the frame channel, one entry per NIC.
     pub nets: Vec<([u8; 6], NetHandle)>,
@@ -479,8 +486,13 @@ impl Devices {
             virtio_devices.push(Transport::new(Box::new(VirtioConsole::new(handle))));
         }
         let mut nvme_disks = Vec::new();
+        let mut ahci = None;
         let (ide, cdroms) = match cfg.disk_bus {
             DiskBus::Ide => (Some(ide::Ide::new(cfg.disks, cfg.cdroms)), Vec::new()),
+            DiskBus::Sata => {
+                ahci = Some((cfg.disks, cfg.cdroms));
+                (None, Vec::new())
+            }
             DiskBus::Virtio => {
                 for disk in cfg.disks {
                     virtio_devices.push(Transport::new(Box::new(VirtioBlk::new(disk))));
@@ -489,7 +501,10 @@ impl Devices {
             }
             DiskBus::Nvme => {
                 nvme_disks = cfg.disks;
-                (None, cfg.cdroms)
+                if !cfg.cdroms.is_empty() {
+                    ahci = Some((Vec::new(), cfg.cdroms));
+                }
+                (None, Vec::new())
             }
         };
         for (mac, handle) in cfg.nets {
@@ -559,12 +574,17 @@ impl Devices {
             system_control_port_b: 0,
             system_control_port_a: 0,
             reset_control: 0,
-            pci: PciHost::new(virtio_devices)
-                .with_nvme(nvme_disks)
-                .with_iommu(cfg.iommu)
-                .with_passthrough(cfg.passthrough)
-                .with_ide(ide.is_some())
-                .with_usb(cfg.usb, cfg.input),
+            pci: {
+                let pci = PciHost::new(virtio_devices).with_nvme(nvme_disks);
+                match ahci {
+                    Some((disks, cdroms)) => pci.with_ahci(disks, cdroms),
+                    None => pci,
+                }
+            }
+            .with_iommu(cfg.iommu)
+            .with_passthrough(cfg.passthrough)
+            .with_ide(ide.is_some())
+            .with_usb(cfg.usb, cfg.input),
             cdroms,
             ide,
             vga,
@@ -603,8 +623,13 @@ impl Devices {
     /// devices. The disks of an IDE controller come after any virtio ones (there are none with
     /// one).
     pub fn into_parts(self) -> DeviceParts {
-        let (mut disks, passthrough) = self.pci.into_parts();
+        let pci::BusParts {
+            mut disks,
+            cdroms: ahci_cdroms,
+            passthrough,
+        } = self.pci.into_parts();
         let mut cdroms = self.cdroms;
+        cdroms.extend(ahci_cdroms);
         if let Some(ide) = self.ide {
             let (ide_disks, ide_cdroms) = ide.into_disks();
             disks.extend(ide_disks);
@@ -749,7 +774,7 @@ impl Devices {
     pub fn cdrom_count(&self) -> usize {
         match &self.ide {
             Some(ide) => ide.cdrom_count(),
-            None => self.cdroms.len(),
+            None => self.cdroms.len() + self.pci.ahci_cdrom_count(),
         }
     }
 
@@ -758,6 +783,9 @@ impl Devices {
     pub fn cdrom_backend(&mut self, index: usize) -> Option<&mut dyn crate::disk::BlockBackend> {
         if let Some(ide) = &mut self.ide {
             return ide.backend(true, index);
+        }
+        if self.pci.has_ahci() {
+            return self.pci.ahci_cdrom_backend(index);
         }
         Some(self.cdroms.get_mut(index)?.backend.as_mut())
     }
@@ -1413,6 +1441,9 @@ impl Devices {
         if let Some(value) = self.pci.nvme_mmio_read(phys_addr, size) {
             return Some(value);
         }
+        if let Some(value) = self.pci.ahci_mmio_read(phys_addr, size) {
+            return Some(value);
+        }
         let value = self.pci.mmio_read(phys_addr, size);
         // Reading the ISR register acknowledges the interrupt.
         self.update_pci_irqs();
@@ -1511,6 +1542,16 @@ impl Devices {
             // A completion queue head doorbell drops the line.
             self.update_pci_irqs();
             self.deliver_messages(messages, mem);
+            self.route_iommu_msi(mem);
+            self.route_line_events_with(Some(mem));
+            return true;
+        }
+        if let Some(raise) = self.pci.ahci_mmio_write(phys_addr, size, val, mem) {
+            if let Some(irq) = raise {
+                self.pic.raise(irq);
+            }
+            // Clearing PxIS or IS drops the line.
+            self.update_pci_irqs();
             self.route_iommu_msi(mem);
             self.route_line_events_with(Some(mem));
             return true;

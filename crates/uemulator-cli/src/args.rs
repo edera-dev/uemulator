@@ -153,8 +153,12 @@ pub enum DiskBus {
     /// A PIIX IDE controller: ATA disks and ATAPI CD-ROMs, at most four, the first disk primary
     /// master and the first CD-ROM secondary master (what Windows XP and DOS drive)
     Ide,
-    /// An NVMe controller per disk (what Windows 11 drives); CD-ROMs reach only the BIOS
+    /// An NVMe controller per disk (what Windows 11 drives); CD-ROMs go on a SATA controller
+    /// after them
     Nvme,
+    /// An AHCI SATA controller: disks, then ATAPI CD/DVD drives, at most six (what Windows Vista
+    /// and later drive)
+    Sata,
 }
 
 impl DiskBus {
@@ -163,6 +167,7 @@ impl DiskBus {
             DiskBus::Virtio => uemulator::DiskBus::Virtio,
             DiskBus::Ide => uemulator::DiskBus::Ide,
             DiskBus::Nvme => uemulator::DiskBus::Nvme,
+            DiskBus::Sata => uemulator::DiskBus::Sata,
         }
     }
 }

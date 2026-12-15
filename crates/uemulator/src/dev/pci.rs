@@ -1,3 +1,4 @@
+use super::ahci::function::AhciFunction;
 use super::data_fabric::{self, RootComplex};
 use super::fch;
 use super::guestmem::GuestMem;
@@ -200,6 +201,9 @@ pub(crate) struct PciHost {
     /// functions: slot, BAR and line follow the position as a virtio function's would, so the
     /// DSDT's `_PRT` and the IVRS cover them without knowing what they are.
     nvme: Vec<NvmeFunction>,
+    /// The AHCI controller (`DiskBus::Sata`, or the CD-ROMs beside NVMe disks), in the position
+    /// after the NVMe controllers, placed the same way.
+    ahci: Option<AhciFunction>,
 }
 
 /// Where passthrough BARs go: the PCI window above the virtio BARs, which take a fixed region
@@ -587,6 +591,13 @@ fn collect_nvme_messages(function: &mut NvmeFunction, messages: &mut Vec<Interru
     }
 }
 
+/// What `PciHost::into_parts` hands back.
+pub(crate) struct BusParts {
+    pub disks: Vec<crate::disk::Disk>,
+    pub cdroms: Vec<crate::disk::Disk>,
+    pub passthrough: Vec<Box<dyn PassthroughDevice>>,
+}
+
 fn collect_messages(function: &mut PciFunction, messages: &mut Vec<InterruptRequest>) {
     for (address, data) in function.transport.take_messages() {
         messages.push(InterruptRequest {
@@ -610,7 +621,32 @@ impl PciHost {
                     nvme.disk_mut().backend.as_mut() as &mut dyn crate::disk::BlockBackend
                 }),
             )
+            .chain(
+                self.ahci
+                    .iter_mut()
+                    .flat_map(|ahci| ahci.controller().disk_backends()),
+            )
             .nth(index)
+    }
+
+    /// How many CD-ROMs the AHCI controller has; none without one.
+    #[cfg(not(freestanding))]
+    pub fn ahci_cdrom_count(&self) -> usize {
+        self.ahci.as_ref().map_or(0, |ahci| ahci.cdrom_count())
+    }
+
+    /// The storage of the AHCI controller's `index`-th CD-ROM.
+    #[cfg(not(freestanding))]
+    pub fn ahci_cdrom_backend(
+        &mut self,
+        index: usize,
+    ) -> Option<&mut dyn crate::disk::BlockBackend> {
+        self.ahci.as_mut()?.controller().backend(true, index)
+    }
+
+    #[cfg(not(freestanding))]
+    pub fn has_ahci(&self) -> bool {
+        self.ahci.is_some()
     }
 
     pub fn flush_storage(&mut self) -> Result<(), String> {
@@ -622,7 +658,11 @@ impl PciHost {
                 .backend
                 .flush()
                 .map_err(|error| format!("NVMe disk: {error}"))
-        })
+        })?;
+        match &mut self.ahci {
+            Some(ahci) => ahci.controller().flush_storage(),
+            None => Ok(()),
+        }
     }
 
     pub fn restored(&mut self) {
@@ -664,17 +704,23 @@ impl PciHost {
             } else {
                 format!(" nvme={}", self.nvme.len())
             }
+            + &match &self.ahci {
+                Some(ahci) => format!(" ahci={}+{}", ahci.disk_count(), ahci.cdrom_count()),
+                None => String::new(),
+            }
     }
 
-    /// Tears the bus down and returns the disks behind its virtio-blk functions, in slot order,
-    /// and the passed-through devices, stopped (`PassthroughDevice::reset`) before the RAM they
-    /// could still be writing goes away.
-    pub fn into_parts(self) -> (Vec<crate::disk::Disk>, Vec<Box<dyn PassthroughDevice>>) {
+    /// Tears the bus down and returns the disks behind its functions, in slot order, the AHCI
+    /// controller's CD-ROMs, and the passed-through devices, stopped
+    /// (`PassthroughDevice::reset`) before the RAM they could still be writing goes away.
+    pub fn into_parts(self) -> BusParts {
+        let (ahci_disks, cdroms) = self.ahci.map(AhciFunction::into_disks).unwrap_or_default();
         let disks = self
             .funcs
             .into_iter()
             .filter_map(|function| function.transport.dev.into_disk())
             .chain(self.nvme.into_iter().map(NvmeFunction::into_disk))
+            .chain(ahci_disks)
             .collect();
         let passthrough = self
             .passthrough
@@ -684,7 +730,11 @@ impl PciHost {
                 function.into_device()
             })
             .collect();
-        (disks, passthrough)
+        BusParts {
+            disks,
+            cdroms,
+            passthrough,
+        }
     }
 
     /// At most `MAX_VIRTIO_FUNCTIONS` devices (the machine configuration rejects more): slot,
@@ -713,6 +763,7 @@ impl PciHost {
             ide: None,
             usb: None,
             nvme: Vec::new(),
+            ahci: None,
         }
     }
 
@@ -757,6 +808,26 @@ impl PciHost {
         self
     }
 
+    /// Adds the AHCI controller with these disks and CD-ROMs (at most `ahci::PORTS` between
+    /// them) after the NVMe controllers. Before `with_passthrough`.
+    pub fn with_ahci(
+        mut self,
+        disks: Vec<crate::disk::Disk>,
+        cdroms: Vec<crate::disk::Disk>,
+    ) -> Self {
+        let position = self.funcs.len() + self.nvme.len();
+        debug_assert!(position < MAX_VIRTIO_FUNCTIONS);
+        debug_assert!(disks.len() + cdroms.len() <= super::ahci::PORTS);
+        self.ahci = Some(AhciFunction::new(
+            disks,
+            cdroms,
+            virtio_slot(position, 0) << DEVFN_SLOT_SHIFT,
+            MMIO_BASE + position as u64 * BAR_SIZE,
+            LEGACY_IRQS[position % LEGACY_IRQS.len()],
+        ));
+        self
+    }
+
     /// Adds the passed-through functions where `PassthroughLayout` puts them, with the bridges
     /// above them, and moves the virtio functions out of the bus 0 slots the mirrored paths
     /// take. `MachineConfig` checked the devices (`passthrough::check`), so none is refused here.
@@ -764,7 +835,7 @@ impl PciHost {
         if devices.is_empty() {
             return self;
         }
-        let emulated = self.funcs.len() + self.nvme.len();
+        let emulated = self.funcs.len() + self.nvme.len() + self.ahci.is_some() as usize;
         let Ok(layout) = PassthroughLayout::new(&mut devices, emulated) else {
             return self;
         };
@@ -777,6 +848,10 @@ impl PciHost {
             function.set_devfn(
                 virtio_slot(first_nvme + index, topology.root_slots) << DEVFN_SLOT_SHIFT,
             );
+        }
+        if let Some(ahci) = &mut self.ahci {
+            let position = self.funcs.len() + self.nvme.len();
+            ahci.set_devfn(virtio_slot(position, topology.root_slots) << DEVFN_SLOT_SHIFT);
         }
         for (number, device) in devices.into_iter().enumerate() {
             let (bus, devfn) = layout.addresses[number];
@@ -830,6 +905,7 @@ impl PciHost {
             && self.ide.is_none()
             && self.usb.is_none()
             && self.nvme.is_empty()
+            && self.ahci.is_none()
     }
 
     /// True once the driver of the virtio console at position `index` is up; when the UART shares
@@ -872,6 +948,8 @@ impl PciHost {
             f.config()
         } else if let Some(nvme) = self.nvme.iter().find(|nvme| nvme.devfn() == devfn) {
             nvme.config()
+        } else if let Some(ahci) = self.ahci.as_ref().filter(|ahci| ahci.devfn() == devfn) {
+            ahci.config()
         } else {
             return ones;
         };
@@ -965,6 +1043,8 @@ impl PciHost {
             f.write_config(reg, bytes, val);
         } else if let Some(nvme) = self.nvme.iter_mut().find(|nvme| nvme.devfn() == devfn) {
             nvme.write_config(reg, bytes, val);
+        } else if let Some(ahci) = self.ahci.as_mut().filter(|ahci| ahci.devfn() == devfn) {
+            ahci.write_config(reg, bytes, val);
         }
     }
 
@@ -1031,7 +1111,8 @@ impl PciHost {
                     || (self.ide.is_some() && devfn == ide::PCI_DEVFN)
                     || (self.usb.is_some() && devfn == usb::function::PCI_DEVFN)
                     || self.funcs.iter().any(|f| f.devfn == devfn)
-                    || self.nvme.iter().any(|nvme| nvme.devfn() == devfn))
+                    || self.nvme.iter().any(|nvme| nvme.devfn() == devfn)
+                    || self.ahci.as_ref().is_some_and(|ahci| ahci.devfn() == devfn))
     }
 
     /// IRQ numbers the functions can be wired to.
@@ -1054,6 +1135,41 @@ impl PciHost {
                 .nvme
                 .iter()
                 .any(|nvme| nvme.interrupt_line() == irq && nvme.line_asserted())
+            || self
+                .ahci
+                .as_ref()
+                .is_some_and(|ahci| ahci.interrupt_line() == irq && ahci.line_asserted())
+    }
+
+    /// None if the AHCI BAR does not decode `phys_addr`.
+    pub fn ahci_mmio_read(&mut self, phys_addr: u64, size: u8) -> Option<u64> {
+        let ahci = self.ahci.as_ref()?;
+        let offset = ahci.decodes(phys_addr)?;
+        Some(ahci.mmio_read(offset, size))
+    }
+
+    /// None if the AHCI BAR does not decode `phys_addr`; otherwise the line to raise, if the
+    /// write raised INTx. Commands run here, their DMA through the IOMMU when there is one.
+    pub fn ahci_mmio_write(
+        &mut self,
+        phys_addr: u64,
+        size: u8,
+        value: u64,
+        mem: &mut GuestMem,
+    ) -> Option<Option<u8>> {
+        let PciHost { ahci, iommu, .. } = self;
+        let function = ahci.as_mut()?;
+        let offset = function.decodes(phys_addr)?;
+        let raise = match iommu {
+            Some(iommu) => mem.with_dma(iommu, function.devfn() as u16, |mem| {
+                function.mmio_write(offset, size, value, mem)
+            }),
+            None => function.mmio_write(offset, size, value, mem),
+        };
+        if let Some(iommu) = iommu {
+            iommu.service(mem);
+        }
+        Some(raise)
     }
 
     /// None if no NVMe BAR decodes `phys_addr`.
@@ -2872,7 +2988,45 @@ mod tests {
             Some(0x0001_0400)
         );
         assert_eq!(h.disk_backend(1).map(|disk| disk.len()), Some(1 << 21));
-        let (disks, _) = h.into_parts();
-        assert_eq!(disks.len(), 2);
+        assert_eq!(h.into_parts().disks.len(), 2);
+    }
+
+    #[test]
+    fn the_ahci_controller_takes_the_position_after_the_nvme_controllers() {
+        const AHCI_ID: u32 = 0x2922_8086;
+        const AHCI_CLASS: u32 = 0x01_06_01;
+        const CFG_BAR5: u32 = 0x24;
+        const REG_PORTS_IMPLEMENTED: u64 = 0x0c;
+        let disk = |bytes: usize| Disk::memory(vec![0; bytes]);
+        let mut h = PciHost::new(vec![console_transport()])
+            .with_nvme(vec![disk(1 << 20)])
+            .with_ahci(Vec::new(), vec![disk(1 << 22)]);
+        // Console 00:01, NVMe 00:02, AHCI 00:03 at the third position's BAR and line.
+        let (slot, position) = (3, 2);
+        assert_eq!(cfg_read32(&mut h, slot, 0), AHCI_ID);
+        assert_eq!(
+            cfg_read32(&mut h, slot, CFG_REVISION as u32) >> 8,
+            AHCI_CLASS
+        );
+        let abar = MMIO_BASE + position as u64 * BAR_SIZE;
+        assert_eq!(cfg_read32(&mut h, slot, CFG_BAR5) as u64, abar);
+        assert_eq!(
+            cfg_read(&mut h, slot, CFG_INTERRUPT_LINE as u32, 1),
+            LEGACY_IRQS[position] as u32
+        );
+        assert_eq!(
+            h.ahci_mmio_read(abar + REG_PORTS_IMPLEMENTED, 4),
+            None,
+            "memory space off"
+        );
+        enable_memory_space(&mut h, slot);
+        assert_eq!(
+            h.ahci_mmio_read(abar + REG_PORTS_IMPLEMENTED, 4),
+            Some(0x3f)
+        );
+        assert_eq!(h.ahci_cdrom_count(), 1);
+        assert!(h.disk_backend(1).is_none(), "the CD-ROM is not a disk");
+        let parts = h.into_parts();
+        assert_eq!((parts.disks.len(), parts.cdroms.len()), (1, 1));
     }
 }
