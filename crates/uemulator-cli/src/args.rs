@@ -27,11 +27,13 @@ const REPEATABLE_FLAG: &str = "on";
 /// What a boolean option written without a value means.
 const BOOL_FLAG_DEFAULT: &str = "true";
 
-/// The NIC models `--network` accepts. Virtio is the only one the library has.
+/// The NIC models `--network` accepts. One machine's NICs all share one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetModel {
     Virtio,
+    /// An Intel 82574L, which Windows drives without a downloaded driver.
+    E1000e,
 }
 
 /// What sits on the host side of a NIC (`--network-link-*`).

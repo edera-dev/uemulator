@@ -7,6 +7,7 @@ pub(crate) mod apic;
 pub(crate) mod ata;
 pub(crate) mod bootfb;
 pub(crate) mod data_fabric;
+pub(crate) mod e1000e;
 pub(crate) mod fch;
 pub(crate) mod guestmem;
 pub(crate) mod handle;
@@ -259,6 +260,18 @@ pub enum DiskBus {
     Sata,
 }
 
+/// The NICs' hardware (`MachineConfig::nic_model`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NicModel {
+    /// virtio-net, the default: what Linux drives with no extra driver, and the fastest.
+    #[default]
+    Virtio,
+    /// An Intel 82574L (`e1000e.rs`), with TSO and checksum offload: what Windows 8 and later
+    /// drive with their inbox driver, and Linux's `e1000e`. Its rings follow the guest's tail
+    /// writes and the device tick.
+    E1000e,
+}
+
 #[derive(Default)]
 pub(crate) struct DevConfig {
     pub disks: Vec<Disk>,
@@ -270,6 +283,8 @@ pub(crate) struct DevConfig {
     pub disk_bus: DiskBus,
     /// MAC address and the host side of the frame channel, one entry per NIC.
     pub nets: Vec<([u8; 6], NetHandle)>,
+    /// What every NIC in `nets` is.
+    pub nic_model: NicModel,
     /// One virtio-console function per handle. The UART stays on the `Devices::new` console
     /// handle; when that is one of these (the default), the UART gives way to the virtio driver.
     pub virtio_consoles: Vec<ConsoleHandle>,
@@ -507,8 +522,14 @@ impl Devices {
                 (None, Vec::new())
             }
         };
+        let mut e1000e_nics = Vec::new();
         for (mac, handle) in cfg.nets {
-            virtio_devices.push(Transport::new(Box::new(VirtioNet::new(mac, handle))));
+            match cfg.nic_model {
+                NicModel::Virtio => {
+                    virtio_devices.push(Transport::new(Box::new(VirtioNet::new(mac, handle))));
+                }
+                NicModel::E1000e => e1000e_nics.push((mac, handle)),
+            }
         }
         let mut boot_framebuffer = None;
         let vga_display = cfg
@@ -580,6 +601,7 @@ impl Devices {
                     Some((disks, cdroms)) => pci.with_ahci(disks, cdroms),
                     None => pci,
                 }
+                .with_e1000e(e1000e_nics)
             }
             .with_iommu(cfg.iommu)
             .with_passthrough(cfg.passthrough)
@@ -1444,6 +1466,11 @@ impl Devices {
         if let Some(value) = self.pci.ahci_mmio_read(phys_addr, size) {
             return Some(value);
         }
+        if let Some(value) = self.pci.e1000e_mmio_read(phys_addr, size) {
+            // Reading ICR clears the causes, which drops the line.
+            self.update_pci_irqs();
+            return Some(value);
+        }
         let value = self.pci.mmio_read(phys_addr, size);
         // Reading the ISR register acknowledges the interrupt.
         self.update_pci_irqs();
@@ -1551,6 +1578,16 @@ impl Devices {
                 self.pic.raise(irq);
             }
             // Clearing PxIS or IS drops the line.
+            self.update_pci_irqs();
+            self.route_iommu_msi(mem);
+            self.route_line_events_with(Some(mem));
+            return true;
+        }
+        if let Some(raise) = self.pci.e1000e_mmio_write(phys_addr, size, val, mem) {
+            if let Some(irq) = raise {
+                self.pic.raise(irq);
+            }
+            // Masking causes in IMC drops the line.
             self.update_pci_irqs();
             self.route_iommu_msi(mem);
             self.route_line_events_with(Some(mem));

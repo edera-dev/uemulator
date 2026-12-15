@@ -1,5 +1,6 @@
 use super::ahci::function::AhciFunction;
 use super::data_fabric::{self, RootComplex};
+use super::e1000e::function::E1000eFunction;
 use super::fch;
 use super::guestmem::GuestMem;
 use super::ide;
@@ -204,12 +205,24 @@ pub(crate) struct PciHost {
     /// The AHCI controller (`DiskBus::Sata`, or the CD-ROMs beside NVMe disks), in the position
     /// after the NVMe controllers, placed the same way.
     ahci: Option<AhciFunction>,
+    /// The 82574L NICs (`NicModel::E1000e`), in the positions after the AHCI controller for
+    /// slot and line. Their 128 KiB BARs are too big for a position's, so they come from
+    /// `E1000E_WINDOW_START`.
+    e1000e: Vec<E1000eFunction>,
 }
 
 /// Where passthrough BARs go: the PCI window above the virtio BARs, which take a fixed region
 /// whatever their number, so the two never move each other.
 const PASSTHROUGH_WINDOW_START: u64 = MMIO_BASE + MAX_VIRTIO_FUNCTIONS as u64 * BAR_SIZE;
-const PASSTHROUGH_WINDOW_END: u64 = USB_BAR;
+const PASSTHROUGH_WINDOW_END: u64 = E1000E_WINDOW_START;
+/// The e1000e register BARs, back to back below the EHCI page, naturally aligned: the top 8 MiB
+/// of the PCI window, room for more NICs than the bus has slots.
+const E1000E_WINDOW_BYTES: u64 = 0x80_0000;
+const E1000E_WINDOW_START: u64 = MMIO_BASE + PCI_MMIO_WINDOW_BYTES - E1000E_WINDOW_BYTES;
+const _: () = assert!(
+    E1000E_WINDOW_START >= PASSTHROUGH_WINDOW_START
+        && E1000E_WINDOW_START + MAX_VIRTIO_FUNCTIONS as u64 * super::e1000e::BAR_BYTES <= USB_BAR
+);
 /// The EHCI controller's register block: the last page of the PCI window, out of the
 /// passthrough BARs' way. The guest may move it.
 const USB_BAR: u64 = MMIO_BASE + PCI_MMIO_WINDOW_BYTES - usb::ehci::MMIO_BYTES;
@@ -708,6 +721,11 @@ impl PciHost {
                 Some(ahci) => format!(" ahci={}+{}", ahci.disk_count(), ahci.cdrom_count()),
                 None => String::new(),
             }
+            + &if self.e1000e.is_empty() {
+                String::new()
+            } else {
+                format!(" e1000e={}", self.e1000e.len())
+            }
     }
 
     /// Tears the bus down and returns the disks behind its functions, in slot order, the AHCI
@@ -764,6 +782,7 @@ impl PciHost {
             usb: None,
             nvme: Vec::new(),
             ahci: None,
+            e1000e: Vec::new(),
         }
     }
 
@@ -828,6 +847,31 @@ impl PciHost {
         self
     }
 
+    /// Adds an 82574L per NIC after the AHCI controller. Before `with_passthrough`.
+    pub fn with_e1000e(mut self, nics: Vec<([u8; 6], crate::netdev::NetHandle)>) -> Self {
+        let first = self.emulated_before_e1000e();
+        debug_assert!(first + nics.len() <= MAX_VIRTIO_FUNCTIONS);
+        self.e1000e = nics
+            .into_iter()
+            .enumerate()
+            .map(|(index, (mac, net))| {
+                let position = first + index;
+                E1000eFunction::new(
+                    mac,
+                    net,
+                    virtio_slot(position, 0) << DEVFN_SLOT_SHIFT,
+                    E1000E_WINDOW_START + index as u64 * super::e1000e::BAR_BYTES,
+                    LEGACY_IRQS[position % LEGACY_IRQS.len()],
+                )
+            })
+            .collect();
+        self
+    }
+
+    fn emulated_before_e1000e(&self) -> usize {
+        self.funcs.len() + self.nvme.len() + self.ahci.is_some() as usize
+    }
+
     /// Adds the passed-through functions where `PassthroughLayout` puts them, with the bridges
     /// above them, and moves the virtio functions out of the bus 0 slots the mirrored paths
     /// take. `MachineConfig` checked the devices (`passthrough::check`), so none is refused here.
@@ -835,7 +879,7 @@ impl PciHost {
         if devices.is_empty() {
             return self;
         }
-        let emulated = self.funcs.len() + self.nvme.len() + self.ahci.is_some() as usize;
+        let emulated = self.emulated_before_e1000e() + self.e1000e.len();
         let Ok(layout) = PassthroughLayout::new(&mut devices, emulated) else {
             return self;
         };
@@ -852,6 +896,12 @@ impl PciHost {
         if let Some(ahci) = &mut self.ahci {
             let position = self.funcs.len() + self.nvme.len();
             ahci.set_devfn(virtio_slot(position, topology.root_slots) << DEVFN_SLOT_SHIFT);
+        }
+        let first_e1000e = self.emulated_before_e1000e();
+        for (index, function) in self.e1000e.iter_mut().enumerate() {
+            function.set_devfn(
+                virtio_slot(first_e1000e + index, topology.root_slots) << DEVFN_SLOT_SHIFT,
+            );
         }
         for (number, device) in devices.into_iter().enumerate() {
             let (bus, devfn) = layout.addresses[number];
@@ -906,6 +956,7 @@ impl PciHost {
             && self.usb.is_none()
             && self.nvme.is_empty()
             && self.ahci.is_none()
+            && self.e1000e.is_empty()
     }
 
     /// True once the driver of the virtio console at position `index` is up; when the UART shares
@@ -950,6 +1001,8 @@ impl PciHost {
             nvme.config()
         } else if let Some(ahci) = self.ahci.as_ref().filter(|ahci| ahci.devfn() == devfn) {
             ahci.config()
+        } else if let Some(nic) = self.e1000e.iter().find(|nic| nic.devfn() == devfn) {
+            nic.config()
         } else {
             return ones;
         };
@@ -1045,6 +1098,8 @@ impl PciHost {
             nvme.write_config(reg, bytes, val);
         } else if let Some(ahci) = self.ahci.as_mut().filter(|ahci| ahci.devfn() == devfn) {
             ahci.write_config(reg, bytes, val);
+        } else if let Some(nic) = self.e1000e.iter_mut().find(|nic| nic.devfn() == devfn) {
+            nic.write_config(reg, bytes, val);
         }
     }
 
@@ -1112,7 +1167,8 @@ impl PciHost {
                     || (self.usb.is_some() && devfn == usb::function::PCI_DEVFN)
                     || self.funcs.iter().any(|f| f.devfn == devfn)
                     || self.nvme.iter().any(|nvme| nvme.devfn() == devfn)
-                    || self.ahci.as_ref().is_some_and(|ahci| ahci.devfn() == devfn))
+                    || self.ahci.as_ref().is_some_and(|ahci| ahci.devfn() == devfn)
+                    || self.e1000e.iter().any(|nic| nic.devfn() == devfn))
     }
 
     /// IRQ numbers the functions can be wired to.
@@ -1139,6 +1195,44 @@ impl PciHost {
                 .ahci
                 .as_ref()
                 .is_some_and(|ahci| ahci.interrupt_line() == irq && ahci.line_asserted())
+            || self
+                .e1000e
+                .iter()
+                .any(|nic| nic.interrupt_line() == irq && nic.line_asserted())
+    }
+
+    /// None if no e1000e BAR decodes `phys_addr`. Reading ICR can drop the line.
+    pub fn e1000e_mmio_read(&mut self, phys_addr: u64, size: u8) -> Option<u64> {
+        self.e1000e.iter_mut().find_map(|nic| {
+            let offset = nic.decodes(phys_addr)?;
+            Some(nic.mmio_read(offset, size))
+        })
+    }
+
+    /// None if no e1000e BAR decodes `phys_addr`; otherwise the line to raise, if the write
+    /// raised INTx. Moving a ring's tail runs it here, its DMA through the IOMMU when there is
+    /// one.
+    pub fn e1000e_mmio_write(
+        &mut self,
+        phys_addr: u64,
+        size: u8,
+        value: u64,
+        mem: &mut GuestMem,
+    ) -> Option<Option<u8>> {
+        let PciHost { e1000e, iommu, .. } = self;
+        let (function, offset) = e1000e
+            .iter_mut()
+            .find_map(|nic| nic.decodes(phys_addr).map(|offset| (nic, offset)))?;
+        let raise = match iommu {
+            Some(iommu) => mem.with_dma(iommu, function.devfn() as u16, |mem| {
+                function.mmio_write(offset, size, value, mem)
+            }),
+            None => function.mmio_write(offset, size, value, mem),
+        };
+        if let Some(iommu) = iommu {
+            iommu.service(mem);
+        }
+        Some(raise)
     }
 
     /// None if the AHCI BAR does not decode `phys_addr`.
@@ -1310,6 +1404,15 @@ impl PciHost {
         }
         for function in &mut self.nvme {
             collect_nvme_messages(function, messages);
+        }
+        for function in &mut self.e1000e {
+            let line = match iommu {
+                Some(iommu) => {
+                    mem.with_dma(iommu, function.devfn() as u16, |mem| function.poll(mem))
+                }
+                None => function.poll(mem),
+            };
+            raise.extend(line);
         }
         for function in &mut self.passthrough {
             function.poll(mem, messages);
@@ -3028,5 +3131,45 @@ mod tests {
         assert!(h.disk_backend(1).is_none(), "the CD-ROM is not a disk");
         let parts = h.into_parts();
         assert_eq!((parts.disks.len(), parts.cdroms.len()), (1, 1));
+    }
+
+    #[test]
+    fn e1000e_nics_take_the_positions_after_the_ahci_controller_and_bars_of_their_own() {
+        const E1000E_ID: u32 = 0x10d3_8086;
+        const ETHERNET_CLASS: u32 = 0x02_00_00;
+        const REG_STATUS: u64 = 0x08;
+        const STATUS_LINK_UP: u64 = 1 << 1;
+        let disk = |bytes: usize| Disk::memory(vec![0; bytes]);
+        let mac = |last| [0x52, 0x54, 0, 0, 0, last];
+        let mut h = PciHost::new(vec![console_transport()])
+            .with_ahci(vec![disk(1 << 20)], Vec::new())
+            .with_e1000e(vec![
+                (mac(1), NetHandle::default()),
+                (mac(2), NetHandle::default()),
+            ]);
+        // Console 00:01, AHCI 00:02, NICs 00:03 and 00:04 at the third and fourth positions'
+        // lines, their BARs from the e1000e window.
+        for (index, (slot, position)) in [(3u32, 2usize), (4, 3)].into_iter().enumerate() {
+            assert_eq!(cfg_read32(&mut h, slot, 0), E1000E_ID);
+            assert_eq!(
+                cfg_read32(&mut h, slot, CFG_REVISION as u32) >> 8,
+                ETHERNET_CLASS
+            );
+            let bar = E1000E_WINDOW_START + index as u64 * crate::dev::e1000e::BAR_BYTES;
+            assert_eq!(cfg_read32(&mut h, slot, CFG_BAR0 as u32) as u64, bar);
+            assert_eq!(
+                cfg_read(&mut h, slot, CFG_INTERRUPT_LINE as u32, 1),
+                LEGACY_IRQS[position] as u32
+            );
+            assert_eq!(
+                h.e1000e_mmio_read(bar + REG_STATUS, 4),
+                None,
+                "memory space off"
+            );
+            enable_memory_space(&mut h, slot);
+            let status = h.e1000e_mmio_read(bar + REG_STATUS, 4).unwrap();
+            assert_ne!(status & STATUS_LINK_UP, 0);
+        }
+        assert!(h.snapshot_shape().ends_with(" e1000e=2"));
     }
 }

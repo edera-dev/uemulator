@@ -10,7 +10,8 @@ use uemulator::{
 };
 
 use crate::args::{
-    ConsoleArg, DEFAULT_VIEWER_ADDRESS, DisplayArg, NetLink, RuntimeArgs, Settings, SmpArg,
+    ConsoleArg, DEFAULT_VIEWER_ADDRESS, DisplayArg, NetLink, NetModel, RuntimeArgs, Settings,
+    SmpArg,
 };
 use crate::checkpoints::{self, MachineFiles};
 use crate::frontend::web::WebViewer;
@@ -292,6 +293,16 @@ fn build_config(
     }
     for index in 0..settings.networks.len() {
         cfg = cfg.net(guest_mac(index));
+    }
+    // The library gives every NIC one model.
+    if let Some(first) = settings.networks.first() {
+        if settings.networks.iter().any(|nic| nic.model != first.model) {
+            return Err("a machine's NICs must all be the same model (--network)".into());
+        }
+        cfg = cfg.nic_model(match first.model {
+            NetModel::Virtio => uemulator::NicModel::Virtio,
+            NetModel::E1000e => uemulator::NicModel::E1000e,
+        });
     }
     for console in console_list(settings) {
         cfg = cfg.console(console_kind(console));

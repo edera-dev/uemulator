@@ -139,15 +139,15 @@ impl NetHeader {
 
 /// Byte offsets of a TCP/IPv4 frame's checksummed span: from the TCP header (`tcp_start`) to the
 /// IPv4 total length (`end`), with the TCP payload starting at `payload_start`.
-struct TcpLayout {
-    tcp_start: usize,
-    payload_start: usize,
-    end: usize,
+pub(crate) struct TcpLayout {
+    pub tcp_start: usize,
+    pub payload_start: usize,
+    pub end: usize,
 }
 
 /// `None` unless `frame` is Ethernet (untagged) carrying an IPv4 packet whose TCP header lies
 /// wholly inside the frame.
-fn tcp_layout(frame: &[u8]) -> Option<TcpLayout> {
+pub(crate) fn tcp_layout(frame: &[u8]) -> Option<TcpLayout> {
     let ip = frame.get(ETHERNET_HEADER_LEN..)?;
     if frame.get(ETHERNET_TYPE..ETHERNET_TYPE + 2)? != ETHERTYPE_IPV4.to_be_bytes()
         || ip.len() < IPV4_MIN_HEADER_LEN
@@ -179,7 +179,7 @@ fn tcp_layout(frame: &[u8]) -> Option<TcpLayout> {
 /// Ones-complement sum of `data` as big-endian 16-bit words, odd byte padded with zero, added to
 /// `sum` and folded to 16 bits (RFC 1071). Sums 32-bit words into a 64-bit accumulator, which
 /// cannot overflow for any frame, and folds once at the end.
-fn ones_complement_sum(sum: u16, data: &[u8]) -> u16 {
+pub(crate) fn ones_complement_sum(sum: u16, data: &[u8]) -> u16 {
     let mut acc = sum as u64;
     let (words, rest) = data.as_chunks::<4>();
     for word in words {

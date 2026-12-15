@@ -17,7 +17,7 @@ use crate::dev::passthrough::PassthroughDevice;
 use crate::dev::tpm::{STORE_PREFIX, TpmConfig};
 use crate::dev::{
     DISPLAY_FUNCTIONS, DevConfig, DiskBus, DisplayDevices, EntropyFn, INPUT_FUNCTIONS,
-    MAX_VIRTIO_FUNCTIONS, RngSource,
+    MAX_VIRTIO_FUNCTIONS, NicModel, RngSource,
 };
 use crate::disk::Disk;
 use crate::display::{self, DisplayHandle, InputHandle};
@@ -232,6 +232,7 @@ pub struct MachineConfig {
     disks: Vec<Disk>,
     cdroms: Vec<Disk>,
     disk_bus: DiskBus,
+    nic_model: NicModel,
     i8042: bool,
     vga: bool,
     usb: bool,
@@ -291,6 +292,7 @@ impl Default for MachineConfig {
             disks: Vec::new(),
             cdroms: Vec::new(),
             disk_bus: DiskBus::Virtio,
+            nic_model: NicModel::Virtio,
             i8042: false,
             usb: false,
             vga: false,
@@ -477,6 +479,13 @@ impl MachineConfig {
     /// call is the n-th handle.
     pub fn net(mut self, mac: [u8; 6]) -> Self {
         self.net_macs.push(mac);
+        self
+    }
+
+    /// What the NICs are (`NicModel`), virtio-net by default. With `E1000e` they are 82574Ls
+    /// after the disk controllers, which Windows drives without a downloaded driver.
+    pub fn nic_model(mut self, model: NicModel) -> Self {
+        self.nic_model = model;
         self
     }
 
@@ -1090,6 +1099,7 @@ struct RebootImage {
     i8042: bool,
     usb: bool,
     disk_bus: DiskBus,
+    nic_model: NicModel,
     vga: bool,
     gpu: Option<GpuLink>,
     /// Set when the machine boots UEFI firmware: that image and handoff replace the kernel.
@@ -1250,6 +1260,7 @@ fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConf
         // Only the BIOS reads CD-ROMs, and verify refuses BIOS boots.
         cdroms: Vec::new(),
         disk_bus: main.disk_bus,
+        nic_model: main.nic_model,
         i8042: main.i8042,
         usb: main.usb,
         vga: main.vga,
@@ -1480,6 +1491,7 @@ impl Vcpu {
                 i8042: image.i8042,
                 usb: image.usb,
                 disk_bus: image.disk_bus,
+                nic_model: image.nic_model,
                 vga: image.vga,
                 acpi_tables: image.bios && image.acpi.is_some(),
             };
@@ -2257,6 +2269,7 @@ impl EmulatedMachine {
             disks: cfg.disks,
             cdroms: core::mem::take(&mut cfg.cdroms),
             disk_bus: cfg.disk_bus,
+            nic_model: cfg.nic_model,
             nets,
             virtio_consoles,
             iommu: cfg.iommu,
@@ -2310,6 +2323,7 @@ impl EmulatedMachine {
             i8042: cfg.i8042,
             usb: cfg.usb,
             disk_bus: cfg.disk_bus,
+            nic_model: cfg.nic_model,
             vga: cfg.vga,
             gpu: cfg.gpu.clone(),
             uefi,
