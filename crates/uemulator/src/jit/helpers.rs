@@ -703,6 +703,9 @@ pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
     match insn.op {
         // mov al/eax with an absolute offset
         0xa0..=0xa3 => true,
+        // movs, cmps, stos, lods, scas without rep, through DS (or FS/GS) and ES; a CS source
+        // may be execute-only
+        0xa4..=0xa7 | 0xaa..=0xaf => insn.rep == 0 && insn.seg as usize != SEG_CS,
         // add/or/adc/sbb/and/sub/xor/cmp in their six forms
         0x00..=0x3f => insn.op & 7 < 6,
         // group 1 (82 is an alias the decoder leaves to the interpreter), test, xchg, mov,
