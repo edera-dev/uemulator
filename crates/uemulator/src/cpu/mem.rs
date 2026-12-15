@@ -1267,12 +1267,14 @@ impl Cpu {
                 let host = self.ram[start..][..len].as_mut_ptr();
                 unsafe { atomic::store(host, size, val) };
                 fence(Ordering::SeqCst);
-                if self.page_has_code.get(start >> PAGE_SHIFT) != 0 {
+                if self.page_has_code.get(start >> PAGE_SHIFT) != 0
+                    && !self.store_spares_code(pa, len)
+                {
                     self.code_written(start >> PAGE_SHIFT);
                 }
                 return;
             }
-            if self.page_has_code[start >> PAGE_SHIFT] != 0 {
+            if self.page_has_code[start >> PAGE_SHIFT] != 0 && !self.store_spares_code(pa, len) {
                 self.code_written(start >> PAGE_SHIFT);
             }
             self.ram[start..start + len].copy_from_slice(&val.to_le_bytes()[..len]);
@@ -1300,6 +1302,22 @@ impl Cpu {
                 self.lower_code_write_barrier();
             }
         }
+    }
+
+    /// Whether a store to a page with code missed every translated block's bytes, so the page's
+    /// blocks stay (`Jit::write_misses_code`). The interpreter's decode cache keeps no byte map,
+    /// so it is emptied instead. With vCPU threads every such store still goes through
+    /// `code_written`.
+    fn store_spares_code(&mut self, pa: u64, len: usize) -> bool {
+        let spared = self.threads.is_none()
+            && self
+                .jit
+                .as_ref()
+                .is_some_and(|jit| jit.write_misses_code(pa, len));
+        if spared {
+            self.decode_cache_generation = self.decode_cache_generation.wrapping_add(1);
+        }
+        spared
     }
 
     /// A store or device DMA hit a page that translated code came from.
