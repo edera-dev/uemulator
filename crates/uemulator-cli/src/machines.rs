@@ -277,16 +277,32 @@ fn change_hypervisor(
     Ok(args.hypervisor.clone())
 }
 
-/// Refuses a CD-ROM no firmware would see: only the BIOS reads one, and the UEFI firmware
-/// enumerates virtio disks alone, so it reads no disc and, on the IDE controller, no disk either.
-/// A machine with a disc therefore boots through the BIOS (`--base legacy`, `--firmware bios`).
-fn refuse_unseen_cdroms(settings: &Settings, firmware: Firmware) -> Result<(), String> {
-    if !settings.cdroms.is_empty() && firmware != Firmware::Bios {
+/// Refuses a CD-ROM nothing would see. Only the BIOS reads one, and the UEFI firmware enumerates
+/// virtio disks alone, so a machine with a disc boots through the BIOS (`--base legacy`,
+/// `--firmware bios`). A distro's installer is entered as a kernel, whatever the firmware, and a
+/// kernel boot sees a disc only on the IDE controller: with `--install` the machine needs that
+/// bus too.
+fn refuse_unseen_cdroms(
+    settings: &Settings,
+    firmware: Firmware,
+    install: Option<Distro>,
+) -> Result<(), String> {
+    if settings.cdroms.is_empty() {
+        return Ok(());
+    }
+    if firmware != Firmware::Bios {
         return Err(format!(
             "--cdrom: only the BIOS boots from a disc, and this machine's firmware is {}: give \
              --base legacy or --firmware bios",
             firmware.name()
         ));
+    }
+    if install.is_some() && settings.disk_bus != Some(DiskBus::Ide) {
+        return Err(
+            "--cdrom with --install: the installer boots as a kernel, which sees a disc only on \
+             the IDE controller: give --base legacy or --disk-bus ide"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -457,7 +473,7 @@ pub fn create(
                     .into(),
             );
         }
-        refuse_unseen_cdroms(&machine.settings, machine.firmware)?;
+        refuse_unseen_cdroms(&machine.settings, machine.firmware, machine.install)?;
         // The netboot kernels are signed by their distros' keys, if at all, never by one in the
         // db Secure Boot enrolls, so the firmware would refuse the installer at every boot.
         if install.is_some() && machine.settings.secure_boot {
@@ -514,7 +530,7 @@ pub fn edit(
     let detached = machine.settings.remove_devices(remove)?;
     let mut probe = machine.settings.clone();
     probe.add(hardware, linux, Vec::new());
-    refuse_unseen_cdroms(&probe, machine.firmware)?;
+    refuse_unseen_cdroms(&probe, machine.firmware, machine.install)?;
     let disks = persist_disks(&machine.dir, &hardware.disk_steps)?;
     machine.settings.add(hardware, linux, disks);
     if let Some(source) = &new_hypervisor {
@@ -1645,6 +1661,35 @@ mod tests {
         .unwrap();
         assert!(error.contains("--firmware bios"), "{error}");
         assert_eq!(load(home.path(), "ide").unwrap().firmware, Firmware::Bios);
+        // A distro's installer is entered as a kernel, which sees a disc on the IDE controller
+        // alone: the BIOS is not enough for it.
+        let (hardware, linux) = create_args(&["--cdrom", &iso_arg]);
+        let error = create(
+            home.path(),
+            "inst",
+            Some(Distro::Alpine),
+            &hardware,
+            &linux,
+            None,
+            Some(Firmware::Bios),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("--disk-bus ide"), "{error}");
+        assert!(!home.path().join("machines/inst").exists());
+        let (hardware, linux) = create_args(&["--base", "legacy", "--cdrom", &iso_arg]);
+        create(
+            home.path(),
+            "inst",
+            Some(Distro::Alpine),
+            &hardware,
+            &linux,
+            None,
+            Some(Firmware::Bios),
+            None,
+        )
+        .unwrap();
         // A machine without one refuses an edit that adds a disc.
         create_machine(home.path(), &[]);
         let (hardware, linux, remove) = edit_args(&["--cdrom", &iso_arg]);
