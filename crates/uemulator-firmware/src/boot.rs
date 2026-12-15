@@ -47,8 +47,18 @@ fn volumes() -> Vec<Volume> {
 
 /// "UEFI VirtIO disk 3, partition 1" from `PciRoot(0x0)/Pci(0x3,0x0)/HD(1,...)`, "UEFI VirtIO
 /// disk 3, CD boot image" from `.../CDROM(...)`, "UEFI NVMe disk 4, partition 1" from
-/// `.../Pci(0x4,0x0)/NVMe(...)/HD(1,...)`. The number is the PCI slot.
+/// `.../Pci(0x4,0x0)/NVMe(...)/HD(1,...)`. The number is the PCI slot, or on an AHCI
+/// controller, whose ports share one, the port: "UEFI SATA port 1, CD boot image".
 fn describe(volume: &DevicePath) -> String {
+    if let Some(port) = volume.sata_port() {
+        if volume.is_cd_rom() {
+            return alloc::format!("UEFI SATA port {port}, CD boot image");
+        }
+        return match volume.partition() {
+            Some((number, ..)) => alloc::format!("UEFI SATA port {port}, partition {number}"),
+            None => alloc::format!("UEFI SATA port {port}"),
+        };
+    }
     let device = volume
         .nodes()
         .filter(|node| (node.kind, node.subtype) == (TYPE_HARDWARE, SUBTYPE_PCI))

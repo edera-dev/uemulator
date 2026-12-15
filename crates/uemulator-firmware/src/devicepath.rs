@@ -22,6 +22,9 @@ pub const SUBTYPE_FILE_PATH: u8 = 4;
 const SUBTYPE_VENDOR_HARDWARE: u8 = 4;
 const SUBTYPE_VENDOR_MESSAGING: u8 = 10;
 const SUBTYPE_NVME_NAMESPACE: u8 = 23;
+const SUBTYPE_SATA: u8 = 18;
+/// A SATA node's port multiplier port when the device hangs off the HBA port directly.
+const SATA_NO_PORT_MULTIPLIER: u16 = 0xffff;
 const NODE_HEADER_BYTES: usize = 4;
 /// ACPI `_HID` of a PCI root bridge, EISA-encoded `PNP0A03`.
 pub const PCI_ROOT_HID: u32 = 0x0a03_41d0;
@@ -121,6 +124,21 @@ impl DevicePath {
         payload[..4].copy_from_slice(&namespace_id.to_le_bytes());
         payload[4..].copy_from_slice(&eui64.to_be_bytes());
         self.push_node(TYPE_MESSAGING, SUBTYPE_NVME_NAMESPACE, &payload)
+    }
+
+    /// A device on an AHCI port (UEFI 2.9 10.3.4.6): HBA port, no port multiplier, LUN 0.
+    pub fn sata(self, port: u16) -> Self {
+        let mut payload = [0u8; 6];
+        payload[..2].copy_from_slice(&port.to_le_bytes());
+        payload[2..4].copy_from_slice(&SATA_NO_PORT_MULTIPLIER.to_le_bytes());
+        self.push_node(TYPE_MESSAGING, SUBTYPE_SATA, &payload)
+    }
+
+    /// The HBA port of the path's SATA node, if it has one.
+    pub fn sata_port(&self) -> Option<u16> {
+        self.nodes()
+            .find(|node| (node.kind, node.subtype) == (TYPE_MESSAGING, SUBTYPE_SATA))
+            .and_then(|node| Some(u16::from_le_bytes(node.payload.get(..2)?.try_into().ok()?)))
     }
 
     /// An El Torito boot image (UEFI 2.9 10.3.5.2): its catalog entry, the CD sector it starts
@@ -321,6 +339,16 @@ pub fn to_text(path: &[u8]) -> String {
             }
             (TYPE_HARDWARE, SUBTYPE_PCI) if p.len() >= 2 => {
                 let _ = write!(text, "Pci({:#x},{:#x})", p[1], p[0]);
+            }
+            (TYPE_MESSAGING, SUBTYPE_SATA) if p.len() >= 6 => {
+                let field = |at: usize| u16::from_le_bytes([p[at], p[at + 1]]);
+                let _ = write!(
+                    text,
+                    "Sata({:#x},{:#x},{:#x})",
+                    field(0),
+                    field(2),
+                    field(4)
+                );
             }
             // EDK2's form, which prints the EUI-64's bytes last to first (it holds them as a
             // little-endian UINT64 copied from Identify Namespace).
@@ -688,5 +716,16 @@ mod tests {
             path.text(),
             "PciRoot(0x0)/Pci(0x3,0x0)/NVMe(0x1,08-07-06-05-04-03-02-01)"
         );
+    }
+
+    #[test]
+    fn a_sata_node_prints_as_edk2_does() {
+        let path = DevicePath::new().acpi_pci_root().pci(4, 0).sata(1);
+        assert_eq!(
+            path.text(),
+            "PciRoot(0x0)/Pci(0x4,0x0)/Sata(0x1,0xffff,0x0)"
+        );
+        assert_eq!(path.sata_port(), Some(1));
+        assert_eq!(DevicePath::new().acpi_pci_root().sata_port(), None);
     }
 }

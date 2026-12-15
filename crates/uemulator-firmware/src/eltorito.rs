@@ -468,4 +468,23 @@ mod tests {
         let image = efi_boot_image(&mut disk).unwrap();
         assert_eq!((image.entry, image.first_block), (2, IMAGE_SECTOR * 4));
     }
+
+    #[test]
+    fn a_disc_with_2048_byte_blocks_counts_the_image_in_them() {
+        // Nine 512-byte virtual sectors: two and a quarter CD sectors, so three blocks.
+        let mut disk = with_catalog(&[
+            validation(PLATFORM_EFI),
+            boot_entry(MEDIA_NO_EMULATION, 9, IMAGE_SECTOR),
+        ]);
+        disk.block = CD_SECTOR_BYTES;
+        assert_eq!(
+            efi_boot_image(&mut disk),
+            Some(BootImage {
+                entry: 0,
+                cd_sector: IMAGE_SECTOR,
+                first_block: IMAGE_SECTOR,
+                block_count: 3,
+            })
+        );
+    }
 }

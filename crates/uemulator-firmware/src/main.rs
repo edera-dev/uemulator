@@ -37,6 +37,8 @@ mod uefi;
 mod variable_store;
 
 #[cfg(target_os = "none")]
+mod ahci;
+#[cfg(target_os = "none")]
 mod boot;
 #[cfg(target_os = "none")]
 mod console;

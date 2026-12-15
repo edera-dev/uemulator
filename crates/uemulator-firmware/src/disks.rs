@@ -1,4 +1,4 @@
-//! Disks as UEFI sees them: a handle per virtio or NVMe disk, per partition and per El Torito
+//! Disks as UEFI sees them: a handle per virtio, NVMe or SATA disk and SATA disc, per partition and per El Torito
 //! EFI boot image, each with a device path, `BlockIO` and `DiskIO`, and a `SimpleFileSystem` where the
 //! contents are FAT.
 
@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
 
+use crate::ahci::{self, AhciDrive};
 use crate::devicepath::{self, DevicePath};
 use crate::eltorito;
 use crate::fat::{self, FatError};
@@ -22,9 +23,18 @@ const BLOCK_IO_REVISION: u64 = 0x0002_0001;
 const DISK_IO_REVISION: u64 = 0x0001_0000;
 const MEDIA_ID: u32 = 0;
 
-/// A disk driver: whole 512-byte sectors, one request at a time.
+/// A disk driver: whole blocks, one request at a time.
 pub trait Drive {
+    /// 512 on a disk, 2048 on a CD or DVD.
+    fn block_bytes(&self) -> usize {
+        SECTOR_BYTES
+    }
+    /// In `block_bytes` blocks, as are `read` and `write`.
     fn sector_count(&self) -> u64;
+    /// A disc: BlockIO says so with RemovableMedia.
+    fn removable(&self) -> bool {
+        false
+    }
     fn read_only(&self) -> bool;
     fn read(&mut self, first_sector: u64, buffer: &mut [u8]) -> bool;
     fn write(&mut self, first_sector: u64, buffer: &[u8]) -> bool;
@@ -51,6 +61,33 @@ impl Drive for VirtioBlk {
     }
     fn reset(&mut self) {
         VirtioBlk::reset(self)
+    }
+}
+
+impl Drive for AhciDrive {
+    fn block_bytes(&self) -> usize {
+        AhciDrive::block_bytes(self)
+    }
+    fn sector_count(&self) -> u64 {
+        self.block_count
+    }
+    fn removable(&self) -> bool {
+        self.atapi
+    }
+    fn read_only(&self) -> bool {
+        self.atapi
+    }
+    fn read(&mut self, first_sector: u64, buffer: &mut [u8]) -> bool {
+        AhciDrive::read(self, first_sector, buffer)
+    }
+    fn write(&mut self, first_sector: u64, buffer: &[u8]) -> bool {
+        AhciDrive::write(self, first_sector, buffer)
+    }
+    fn flush(&mut self) -> bool {
+        AhciDrive::flush(self)
+    }
+    fn reset(&mut self) {
+        AhciDrive::reset(self)
     }
 }
 
@@ -105,6 +142,12 @@ struct BlockDevice {
     block_count: u64,
 }
 
+impl BlockDevice {
+    fn block(&self) -> u64 {
+        self.media_data.block_size as u64
+    }
+}
+
 #[repr(C)]
 struct DiskIo {
     revision: u64,
@@ -133,7 +176,7 @@ pub struct BlockStorage {
 }
 
 fn read_bytes(device: &mut BlockDevice, offset: u64, buffer: &mut [u8]) -> bool {
-    let block = SECTOR_BYTES as u64;
+    let block = device.block();
     let end = offset + buffer.len() as u64;
     if end > device.block_count * block {
         return false;
@@ -162,7 +205,7 @@ impl fat::Storage for BlockStorage {
 
 impl Blocks for BlockStorage {
     fn block_bytes(&self) -> u64 {
-        SECTOR_BYTES as u64
+        unsafe { (*self.device).block() }
     }
 
     fn block_count(&self) -> u64 {
@@ -170,11 +213,9 @@ impl Blocks for BlockStorage {
     }
 
     fn read_blocks(&mut self, first: u64, buffer: &mut [u8]) -> bool {
-        read_bytes(
-            unsafe { &mut *self.device },
-            first * SECTOR_BYTES as u64,
-            buffer,
-        )
+        let device = unsafe { &mut *self.device };
+        let offset = first * device.block();
+        read_bytes(device, offset, buffer)
     }
 }
 
@@ -193,7 +234,8 @@ fn check_transfer(
     if media_id != MEDIA_ID {
         return Err(MEDIA_CHANGED);
     }
-    if !size.is_multiple_of(SECTOR_BYTES) {
+    let block = device.block() as usize;
+    if !size.is_multiple_of(block) {
         return Err(BAD_BUFFER_SIZE);
     }
     if size == 0 {
@@ -201,7 +243,7 @@ fn check_transfer(
     }
     if buffer.is_null()
         || lba >= device.block_count
-        || (size / SECTOR_BYTES) as u64 > device.block_count - lba
+        || (size / block) as u64 > device.block_count - lba
     {
         return Err(INVALID_PARAMETER);
     }
@@ -293,7 +335,7 @@ extern "efiapi" fn write_disk(
     if media_id != MEDIA_ID {
         return MEDIA_CHANGED;
     }
-    let block = SECTOR_BYTES as u64;
+    let block = device.block();
     if device.media_data.read_only != 0 {
         return WRITE_PROTECTED;
     }
@@ -327,7 +369,13 @@ fn new_device(
     block_count: u64,
     logical_partition: bool,
 ) -> *mut BlockDevice {
-    let read_only = unsafe { (*disk).read_only() } as u8;
+    let (read_only, removable, block_size) = unsafe {
+        (
+            (*disk).read_only() as u8,
+            (*disk).removable() as u8,
+            (*disk).block_bytes() as u32,
+        )
+    };
     let device = Box::into_raw(Box::new(BlockDevice {
         revision: BLOCK_IO_REVISION,
         media: ptr::null_mut(),
@@ -337,12 +385,12 @@ fn new_device(
         flush_blocks,
         media_data: BlockMedia {
             media_id: MEDIA_ID,
-            removable_media: 0,
+            removable_media: removable,
             media_present: 1,
             logical_partition: logical_partition as u8,
             read_only,
             write_caching: 0,
-            block_size: SECTOR_BYTES as u32,
+            block_size,
             io_align: 0,
             last_block: block_count - 1,
             lowest_aligned_lba: 0,
@@ -433,6 +481,15 @@ fn probe_all() -> Vec<(DevicePath, Box<dyn Drive>)> {
             .nvme_namespace(nvme::NAMESPACE_ID, disk.eui64);
         found.push((function.device, path, disk));
     }
+    for drive in ahci::probe_all() {
+        let function = drive.function;
+        let path = DevicePath::new()
+            .acpi_pci_root()
+            .pci(function.device, function.function)
+            .sata(drive.port);
+        found.push((function.device, path, drive));
+    }
+    // Stable: a controller's ports stay in order.
     found.sort_by_key(|(device, _, _)| *device);
     found
         .into_iter()
@@ -449,11 +506,19 @@ pub fn init() {
         DISKS.get().push(raw);
         let whole = new_device(raw, 0, unsafe { (*raw).sector_count() }, false);
         if cfg!(feature = "trace") {
-            let mut sector = [0u8; 512];
+            let mut sector = alloc::vec![0u8; unsafe { (*raw).block_bytes() }];
             let ok = unsafe { (*raw).read(1, &mut sector) };
             crate::serial::trace!("read sector 1: {ok} {:02x?}", &sector[..16]);
         }
-        let partitions = gpt::partitions(&mut BlockStorage { device: whole });
+        // A disc's partition tables are a hybrid ISO's, written for the image as a 512-byte disk:
+        // read in the drive's 2048-byte blocks their offsets point four times too far. EDK2 finds
+        // no GPT at block 1 of a disc and boots it through El Torito before it looks for an MBR.
+        let disc = unsafe { (*raw).removable() };
+        let partitions = if disc {
+            None
+        } else {
+            gpt::partitions(&mut BlockStorage { device: whole })
+        };
         crate::serial::trace!(
             "disk {}: {} sectors, {} partitions",
             disk_path.text(),
