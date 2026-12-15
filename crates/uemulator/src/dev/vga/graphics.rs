@@ -81,6 +81,12 @@ impl VideoMemory {
         }
     }
 
+    // Only the BIOS's mode set clears it, and the BIOS is hosted-only.
+    #[cfg(not(freestanding))]
+    pub fn clear(&mut self) {
+        self.planes.fill(0);
+    }
+
     pub fn plane(&self, plane: usize) -> &[u8] {
         &self.planes[plane * PLANE_BYTES..][..PLANE_BYTES]
     }

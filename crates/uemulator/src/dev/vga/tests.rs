@@ -327,3 +327,31 @@ fn the_cpu_reaches_video_memory_at_a0000_and_not_the_ram_behind_it() {
         "the RAM behind the window is untouched"
     );
 }
+
+#[test]
+fn a_word_out_sets_the_index_and_the_data_register_after_it() {
+    use crate::testkit::{Harness, RAX, RBX, Stop};
+    // Windows' boot video driver programs the graphics controller and the sequencer with
+    // `out dx, ax`: AL is the index, AH the register's value at the next port, as on the ISA bus.
+    // mov dx,3ceh; mov ax,2a08h; out dx,ax (bit mask 2Ah); mov al,4; out dx,al; inc dx;
+    // mov al,3; out dx,al; dec dx; mov al,8; out dx,al; in ax,dx; mov bx,ax;
+    // mov dx,3c4h; mov ax,0702h; out dx,ax (map mask 7); inc dx; in al,dx; hlt
+    let code = [
+        0xba, 0xce, 0x03, 0xb8, 0x08, 0x2a, 0xef, 0xb0, 0x04, 0xee, 0x42, 0xb0, 0x03, 0xee, 0x4a,
+        0xb0, 0x08, 0xee, 0xed, 0x89, 0xc3, 0xba, 0xc4, 0x03, 0xb8, 0x02, 0x07, 0xef, 0x42, 0xec,
+        0xf4,
+    ];
+    let mut harness = Harness::real_with_devices(
+        &code,
+        crate::dev::DevConfig {
+            vga: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(harness.run(100), Stop::Halted);
+    assert_eq!(
+        harness.cpu.gpr[RBX] as u16, 0x2a08,
+        "a word in reads the index and the bit mask behind it"
+    );
+    assert_eq!(harness.cpu.gpr[RAX] as u8, 0x07, "the map mask");
+}

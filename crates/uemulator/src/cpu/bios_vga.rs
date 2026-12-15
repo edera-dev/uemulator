@@ -2,10 +2,11 @@
 //! cursor into the CRTC, as a VGA BIOS does, and the VGA's mirror (`dev/vga.rs`) shows both on
 //! the terminal. Without a VGA `bios_video` writes to the 16550 instead.
 //!
-//! Text modes only, one page, the registers left as the VGA powers up (mode 3, 80x25): mode
-//! sets clear the screen and record the mode, the graphics ones included, but do not reprogram
-//! anything. That is all NTLDR, NTDETECT, DOS and the boot loaders before them use; Windows'
-//! drivers program the VGA themselves.
+//! Text output in mode 3 only, one page. A mode set programs the VGA's registers for modes 3,
+//! 12h and 13h from the standard tables and clears the screen; other modes are recorded but
+//! leave the registers alone. Windows' HAL sets mode 12h this way (from virtual-8086 mode) and
+//! its boot video driver then draws on the registers as they were left, so a mode set that only
+//! recorded the number left Windows drawing its boot screen into a text mode.
 
 use super::*;
 
@@ -33,6 +34,81 @@ const FONT_INFO_SUBFUNCTION: u8 = 0x30;
 /// AH=13h: bit 0 moves the cursor, bit 1 says the string interleaves attributes.
 const WRITE_STRING_MOVE_CURSOR: u8 = 0x01;
 const WRITE_STRING_WITH_ATTRIBUTES: u8 = 0x02;
+
+const MISC_WRITE_PORT: u16 = 0x3c2;
+const SEQUENCER_INDEX_PORT: u16 = 0x3c4;
+const SEQUENCER_DATA_PORT: u16 = 0x3c5;
+const GRAPHICS_INDEX_PORT: u16 = 0x3ce;
+const GRAPHICS_DATA_PORT: u16 = 0x3cf;
+const ATTRIBUTE_PORT: u16 = 0x3c0;
+/// Reading input status 1 makes the next write to 3C0h an index.
+const STATUS1_PORT: u16 = 0x3da;
+/// Attribute index bit 5: the palette drives the screen again (clear while it is loaded).
+const ATTRIBUTE_PALETTE_ON: u8 = 0x20;
+/// Graphics controller register 6 bit 0: a graphics mode rather than text.
+const GRAPHICS_MISCELLANEOUS: usize = 0x06;
+const MISCELLANEOUS_GRAPHICS: u8 = 0x01;
+/// CRTC 11h bit 7 write-protects CRTC 0-7.
+const CRTC_VERTICAL_RETRACE_END: u8 = 0x11;
+const CRTC_PROTECT: u8 = 0x80;
+const VIDEO_MODE_TEXT_80X25_COLOR: u8 = 0x03;
+const VIDEO_MODE_640X480X16: u8 = 0x12;
+const VIDEO_MODE_320X200X256: u8 = 0x13;
+/// Rows minus one the BIOS data area holds for mode 12h (480 lines of 16-line characters).
+const GRAPHICS_640X480_ROWS: u8 = 30;
+const GRAPHICS_320X200_COLUMNS: u8 = 40;
+
+/// The registers a VGA BIOS loads for a mode (IBM VGA Technical Reference, "BIOS video modes";
+/// the same values QEMU's and SeaBIOS's VGA BIOS tables have).
+struct ModeRegisters {
+    misc: u8,
+    sequencer: [u8; 5],
+    crtc: [u8; 25],
+    attribute: [u8; 20],
+    graphics: [u8; 9],
+}
+
+const MODE_3_REGISTERS: ModeRegisters = ModeRegisters {
+    misc: 0x67,
+    sequencer: [0x03, 0x00, 0x03, 0x00, 0x02],
+    crtc: [
+        0x5f, 0x4f, 0x50, 0x82, 0x55, 0x81, 0xbf, 0x1f, 0x00, 0x4f, 0x0d, 0x0e, 0x00, 0x00, 0x00,
+        0x00, 0x9c, 0x8e, 0x8f, 0x28, 0x1f, 0x96, 0xb9, 0xa3, 0xff,
+    ],
+    attribute: [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
+        0x3f, 0x0c, 0x00, 0x0f, 0x08,
+    ],
+    graphics: [0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x0e, 0x00, 0xff],
+};
+
+const MODE_12H_REGISTERS: ModeRegisters = ModeRegisters {
+    misc: 0xe3,
+    sequencer: [0x03, 0x01, 0x0f, 0x00, 0x06],
+    crtc: [
+        0x5f, 0x4f, 0x50, 0x82, 0x54, 0x80, 0x0b, 0x3e, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xea, 0x8c, 0xdf, 0x28, 0x00, 0xe7, 0x04, 0xe3, 0xff,
+    ],
+    attribute: [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
+        0x3f, 0x01, 0x00, 0x0f, 0x00,
+    ],
+    graphics: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x0f, 0xff],
+};
+
+const MODE_13H_REGISTERS: ModeRegisters = ModeRegisters {
+    misc: 0x63,
+    sequencer: [0x03, 0x01, 0x0f, 0x00, 0x0e],
+    crtc: [
+        0x5f, 0x4f, 0x50, 0x82, 0x54, 0x80, 0xbf, 0x1f, 0x00, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x9c, 0x8e, 0x8f, 0x28, 0x40, 0x96, 0xb9, 0xa3, 0xff,
+    ],
+    attribute: [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f, 0x41, 0x00, 0x0f, 0x00,
+    ],
+    graphics: [0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x0f, 0xff],
+};
 
 impl Cpu {
     pub(super) fn bios_vga_install(&mut self) {
@@ -80,6 +156,70 @@ impl Cpu {
         let cells = columns as usize * rows as usize;
         let blank: Vec<u8> = [b' ', BLANK_ATTRIBUTE].repeat(cells);
         self.store(TEXT_BASE, &blank);
+    }
+
+    /// AH=00h. The text routines keep using B8000h and the BIOS data area's geometry, so the
+    /// graphics modes record 80 columns (40 for mode 13h) and their rows of 8x16 characters as a
+    /// VGA BIOS does, and only text modes blank B8000h.
+    fn bios_vga_set_mode(&mut self, requested: u8) {
+        let mode = requested & MODE_MASK;
+        let keep_memory = requested & MODE_KEEP_MEMORY != 0;
+        let (registers, columns, rows) = match mode {
+            VIDEO_MODE_640X480X16 => (
+                Some(&MODE_12H_REGISTERS),
+                TEXT_COLUMNS,
+                GRAPHICS_640X480_ROWS,
+            ),
+            VIDEO_MODE_320X200X256 => (
+                Some(&MODE_13H_REGISTERS),
+                GRAPHICS_320X200_COLUMNS,
+                TEXT_ROWS,
+            ),
+            VIDEO_MODE_TEXT_80X25_COLOR => (Some(&MODE_3_REGISTERS), TEXT_COLUMNS, TEXT_ROWS),
+            _ => (None, TEXT_COLUMNS, TEXT_ROWS),
+        };
+        self.store(BDA_VIDEO_MODE, &[mode]);
+        self.store_u16(BDA_COLUMNS, columns as u16);
+        self.store(BDA_ROWS, &[rows - 1]);
+        if let Some(registers) = registers {
+            self.bios_vga_program(registers);
+        }
+        let graphics = registers.is_some_and(|registers| {
+            registers.graphics[GRAPHICS_MISCELLANEOUS] & MISCELLANEOUS_GRAPHICS != 0
+        });
+        if !keep_memory {
+            if graphics {
+                self.dev.lock().vga_clear_video_memory();
+            } else {
+                self.bios_vga_clear();
+            }
+        }
+        self.bios_vga_set_cursor(0, 0);
+    }
+
+    /// Loads every register of `registers`, the CRTC unprotected first and the screen turned
+    /// back on (attribute index bit 5) last.
+    fn bios_vga_program(&mut self, registers: &ModeRegisters) {
+        self.port_write(MISC_WRITE_PORT, registers.misc as u32);
+        for (index, value) in registers.sequencer.iter().enumerate() {
+            self.port_write(SEQUENCER_INDEX_PORT, index as u32);
+            self.port_write(SEQUENCER_DATA_PORT, *value as u32);
+        }
+        let unprotected = registers.crtc[CRTC_VERTICAL_RETRACE_END as usize] & !CRTC_PROTECT;
+        self.bios_vga_crtc(CRTC_VERTICAL_RETRACE_END, unprotected);
+        for (index, value) in registers.crtc.iter().enumerate() {
+            self.bios_vga_crtc(index as u8, *value);
+        }
+        for (index, value) in registers.graphics.iter().enumerate() {
+            self.port_write(GRAPHICS_INDEX_PORT, index as u32);
+            self.port_write(GRAPHICS_DATA_PORT, *value as u32);
+        }
+        self.port_read(STATUS1_PORT);
+        for (index, value) in registers.attribute.iter().enumerate() {
+            self.port_write(ATTRIBUTE_PORT, index as u32);
+            self.port_write(ATTRIBUTE_PORT, *value as u32);
+        }
+        self.port_write(ATTRIBUTE_PORT, ATTRIBUTE_PALETTE_ON as u32);
     }
 
     /// AH=06h/07h: moves the window's rows up (or down) by `lines`, blanking with `attribute`;
@@ -177,14 +317,7 @@ impl Cpu {
     pub(super) fn bios_vga_video(&mut self) {
         let (columns, rows) = self.bios_vga_geometry();
         match self.ah() {
-            0x00 => {
-                let mode = self.al();
-                self.store(BDA_VIDEO_MODE, &[mode & MODE_MASK]);
-                if mode & MODE_KEEP_MEMORY == 0 {
-                    self.bios_vga_clear();
-                }
-                self.bios_vga_set_cursor(0, 0);
-            }
+            0x00 => self.bios_vga_set_mode(self.al()),
             0x01 => {
                 let shape = self.reg16(RCX);
                 self.store_u16(BDA_CURSOR_SHAPE, shape);
@@ -286,7 +419,7 @@ impl Cpu {
 mod tests {
     use super::*;
     use crate::dev::DevConfig;
-    use crate::testkit::{Harness, REAL_CODE, Stop};
+    use crate::testkit::{Harness, RAX, RBX, REAL_CODE, Stop};
 
     /// mov ax,0x0e48; int 0x10; mov ax,0x0e69; int 0x10; then CR and LF the same way
     const TELETYPE_HI_NEWLINE: [u8; 21] = [
@@ -358,6 +491,84 @@ mod tests {
         assert_eq!(cell(&harness, 23, 0), [b'A', BLANK_ATTRIBUTE]);
         assert_eq!(cell(&harness, 24, 0), [b' ', BLANK_ATTRIBUTE]);
         assert_eq!(harness.cpu.peek_u16(BDA_CURSOR), Some(0x1801));
+    }
+
+    /// mov ax,0x12; int 0x10; hlt
+    const MODE_12H: [u8; 6] = [0xb8, 0x12, 0x00, 0xcd, 0x10, 0xf4];
+    /// mov ax,0x12; int 0x10; mov ax,3; int 0x10; hlt
+    const MODE_12H_THEN_MODE_3: [u8; 11] = [
+        0xb8, 0x12, 0x00, 0xcd, 0x10, 0xb8, 0x03, 0x00, 0xcd, 0x10, 0xf4,
+    ];
+    /// mov ax,0x12; int 0x10; then FFh at A000:0, mode 12h again keeping memory (AL bit 7) and
+    /// the byte read into BL, then mode 12h clearing it and the byte read into AL
+    const MODE_12H_CLEARS_VIDEO_MEMORY: [u8; 36] = [
+        0xb8, 0x12, 0x00, 0xcd, 0x10, 0xb8, 0x00, 0xa0, 0x8e, 0xc0, 0x26, 0xc6, 0x06, 0x00, 0x00,
+        0xff, 0xb8, 0x92, 0x00, 0xcd, 0x10, 0x26, 0x8a, 0x1e, 0x00, 0x00, 0xb8, 0x12, 0x00, 0xcd,
+        0x10, 0x26, 0xa0, 0x00, 0x00, 0xf4,
+    ];
+    const MISC_READ_PORT: u16 = 0x3cc;
+    const ATTRIBUTE_READ_PORT: u16 = 0x3c1;
+
+    fn indexed(harness: &mut Harness, index_port: u16, index: u8) -> u8 {
+        harness.cpu.port_write(index_port, index as u32);
+        harness.cpu.port_read(index_port + 1) as u8
+    }
+
+    fn attribute(harness: &mut Harness, index: u8) -> u8 {
+        harness.cpu.port_read(STATUS1_PORT);
+        harness
+            .cpu
+            .port_write(ATTRIBUTE_PORT, (index | ATTRIBUTE_PALETTE_ON) as u32);
+        harness.cpu.port_read(ATTRIBUTE_READ_PORT) as u8
+    }
+
+    #[test]
+    fn mode_12h_programs_the_vga_for_640_by_480_in_16_colours() {
+        // The HAL sets mode 12h through `int 10h` and Windows' boot video driver then draws
+        // with the registers as the BIOS left them.
+        let mut harness = run(&MODE_12H);
+        assert_eq!(harness.cpu.peek(BDA_VIDEO_MODE, 1).unwrap(), [0x12]);
+        assert_eq!(harness.cpu.port_read(MISC_READ_PORT), 0xe3);
+        assert_eq!(indexed(&mut harness, SEQUENCER_INDEX_PORT, 4), 0x06);
+        assert_eq!(
+            indexed(&mut harness, GRAPHICS_INDEX_PORT, 6),
+            0x05,
+            "graphics at A0000h"
+        );
+        assert_eq!(indexed(&mut harness, GRAPHICS_INDEX_PORT, 5), 0x00);
+        assert_eq!(
+            indexed(&mut harness, CRTC_INDEX_PORT, 0x12),
+            0xdf,
+            "480 lines"
+        );
+        assert_eq!(
+            attribute(&mut harness, 0x10),
+            0x01,
+            "attribute graphics mode"
+        );
+        let geometry = harness.cpu.dev.lock().vga_graphics_geometry();
+        assert_eq!(geometry, Some((640, 480)));
+    }
+
+    #[test]
+    fn mode_3_after_a_graphics_mode_is_text_again() {
+        let mut harness = run(&MODE_12H_THEN_MODE_3);
+        assert_eq!(harness.cpu.port_read(MISC_READ_PORT), 0x67);
+        assert_eq!(
+            indexed(&mut harness, GRAPHICS_INDEX_PORT, 6),
+            0x0e,
+            "text at B8000h"
+        );
+        assert_eq!(attribute(&mut harness, 0x10), 0x0c);
+        assert_eq!(harness.cpu.dev.lock().vga_graphics_geometry(), None);
+        assert_eq!(cell(&harness, 0, 0), [b' ', BLANK_ATTRIBUTE]);
+    }
+
+    #[test]
+    fn a_graphics_mode_set_clears_video_memory_unless_al_bit_7_is_set() {
+        let harness = run(&MODE_12H_CLEARS_VIDEO_MEMORY);
+        assert_eq!(harness.cpu.gpr[RBX] as u8, 0xff, "kept");
+        assert_eq!(harness.cpu.gpr[RAX] as u8, 0x00, "cleared");
     }
 
     #[test]

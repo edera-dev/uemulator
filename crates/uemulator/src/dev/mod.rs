@@ -1350,6 +1350,19 @@ impl Devices {
         value.map(|value| value as u64)
     }
 
+    // Only the BIOS's mode set clears it, and the BIOS is hosted-only.
+    #[cfg(not(freestanding))]
+    pub fn vga_clear_video_memory(&mut self) {
+        if let Some(vga) = self.vga.as_mut() {
+            vga.clear_video_memory();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn vga_graphics_geometry(&self) -> Option<(usize, usize)> {
+        self.vga.as_ref()?.graphics_size()
+    }
+
     /// Returns false if no device decodes `phys_addr`.
     pub fn mmio_write(&mut self, phys_addr: u64, size: u8, val: u64, mem: &mut GuestMem) -> bool {
         if let Some(vga) = self
@@ -1629,7 +1642,7 @@ impl Devices {
                 value
             }
             port if self.vga.is_some() && vga::Vga::decodes(port) => {
-                self.vga.as_mut().unwrap().read(port, now)
+                return self.vga.as_mut().unwrap().read_wide(port, size, now);
             }
             i8042::DATA_PORT | i8042::STATUS_COMMAND_PORT if self.ps2.is_some() => {
                 let controller = &mut self.ps2.as_mut().unwrap().controller;
@@ -1657,7 +1670,8 @@ impl Devices {
         value as u32 & ones
     }
 
-    /// Port devices are byte-wide: only the low byte of `value` is used except for PCI config.
+    /// Port devices are byte-wide: only the low byte of `value` is used except for PCI config,
+    /// the IDE data port and the VGA (whose wide writes reach the next ports).
     pub fn io_out(&mut self, port: u16, size: u8, value: u32, now: u64) {
         self.device_work = true;
         let now = self.clamp_time(now);
@@ -1680,7 +1694,7 @@ impl Devices {
             CMOS_INDEX_PORT => self.cmos_index = byte,
             CMOS_DATA_PORT => self.cmos_write(byte, now),
             port if self.vga.is_some() && vga::Vga::decodes(port) => {
-                self.vga.as_mut().unwrap().write(port, byte)
+                self.vga.as_mut().unwrap().write_wide(port, size, value)
             }
             i8042::DATA_PORT | i8042::STATUS_COMMAND_PORT if self.ps2.is_some() => {
                 let controller = &mut self.ps2.as_mut().unwrap().controller;

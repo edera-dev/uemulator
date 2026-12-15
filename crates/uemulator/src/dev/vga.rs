@@ -222,6 +222,21 @@ impl Vga {
         )
     }
 
+    /// A word or dword access is a byte access to each port in turn, low byte first, as the ISA
+    /// bus splits it: `out 3CEh, ax` sets the graphics controller's index from AL and the
+    /// register it selects from AH. Windows' boot video driver programs the whole mode that way.
+    pub fn read_wide(&mut self, port: u16, size: u8, now: u64) -> u32 {
+        (0..size).fold(0, |value, byte| {
+            value | (self.read(port.wrapping_add(byte.into()), now) as u32) << (8 * byte)
+        })
+    }
+
+    pub fn write_wide(&mut self, port: u16, size: u8, value: u32) {
+        for byte in 0..size {
+            self.write(port.wrapping_add(byte.into()), (value >> (8 * byte)) as u8);
+        }
+    }
+
     pub fn read(&mut self, port: u16, now: u64) -> u8 {
         match port {
             ATTRIBUTE_PORT => self.attribute_index,
@@ -346,6 +361,21 @@ impl Vga {
                 self.dac_write_index = self.dac_write_index.wrapping_add(1);
             }
         }
+    }
+
+    /// What a BIOS mode set does to video memory: all four planes zeroed. Only the BIOS
+    /// calls it, and the BIOS is hosted-only.
+    #[cfg(not(freestanding))]
+    pub fn clear_video_memory(&mut self) {
+        self.memory.clear();
+        self.graphics_dirty = true;
+    }
+
+    /// The graphics mode's width and height, or `None` in a text mode.
+    #[cfg(test)]
+    pub fn graphics_size(&self) -> Option<(usize, usize)> {
+        let (width, height, _) = self.graphics_geometry();
+        (!self.text_mode()).then_some((width, height))
     }
 
     fn text_mode(&self) -> bool {
