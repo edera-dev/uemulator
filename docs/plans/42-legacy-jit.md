@@ -117,8 +117,9 @@ Windows XP Professional SP3's text-mode setup (the IDE, ATAPI, VGA and i8042 dev
 |---|---|---|---|
 | + FS/GS, strings without rep | 9.94e9 | 15514 | 9% |
 | + cli/sti, pushf, jecxz, xchg r8, SSE moves and movntps | 15.87e9 | 399 | 16% |
+| + rep strings, popf, cmpxchg8b | 15.13e9 | 150 | 15% |
 
-cli and sti were 130 of the 154 million interpreted instructions, movntps 16 million. What was left then was far `retf`, `repe cmpsb`/`repne scasb`, popf, `lock cmpxchg8b`, rep movs/stos, port I/O and `mov sreg`; all but `retf`, port I/O and `mov sreg` are lowered now (the next row).
+cli and sti were 130 of the 154 million interpreted instructions, movntps 16 million. What was left then was far `retf`, `repe cmpsb`/`repne scasb`, popf, `lock cmpxchg8b`, rep movs/stos, port I/O and `mov sreg`; all but `retf`, port I/O and `mov sreg` are lowered now (the last row). That took the interpreter's share down by another 2.7x without moving the throughput (the two runs are within run-to-run noise): at 400 per million the interpreted instructions were no longer where setup's time goes. What remains is `retf` (1.4M, see Stack), the movntps, xorps and sfence of a page-zeroing loop when the page misses the TLB, port I/O, `mov sreg`, `cmc`, `push fs` and `iret`.
 
 ## Open
 
