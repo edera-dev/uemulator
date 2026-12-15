@@ -515,6 +515,92 @@ fn a_faulting_string_store_moves_neither_index() {
     ));
 }
 
+/// Every memory form the allow-list admits, with an FS override and an absolute offset: at a low
+/// offset (the inline path) and in the last bytes of a one-page FS (the interpreter fallback,
+/// which finishes a byte or word access and faults a dword one). Catches a lowering that forms
+/// its address twice or declines after forming it.
+#[test]
+fn every_allowed_memory_form_with_an_fs_override() {
+    const INLINE_OFFSET: u32 = 0x10;
+    const FALLBACK_OFFSET: u32 = SMALL_LIMIT - 1;
+    // (encoding before the disp32 of a mod=00 rm=101 operand, bytes after it)
+    let forms: &[(&[u8], &[u8])] = &[
+        (&[0x01, 0x05], &[]),
+        (&[0x03, 0x05], &[]),
+        (&[0x11, 0x05], &[]),
+        (&[0x39, 0x05], &[]),
+        (&[0x85, 0x05], &[]),
+        (&[0x87, 0x05], &[]),
+        (&[0x88, 0x05], &[]),
+        (&[0x8a, 0x05], &[]),
+        (&[0x66, 0x89, 0x05], &[]),
+        (&[0x0f, 0xb1, 0x05], &[]),
+        (&[0x0f, 0xc1, 0x05], &[]),
+        (&[0xf0, 0x0f, 0xc1, 0x05], &[]),
+        (&[0xf0, 0x80, 0x05], &[0x09]),
+        (&[0x0f, 0xa4, 0x05], &[0x03]),
+        (&[0x0f, 0xad, 0x05], &[]),
+        (&[0x0f, 0xba, 0x2d], &[0x05]),
+        (&[0x0f, 0xa3, 0x05], &[]),
+        (&[0x0f, 0x94, 0x05], &[]),
+        (&[0x0f, 0x44, 0x05], &[]),
+        (&[0x0f, 0xaf, 0x05], &[]),
+        (&[0x6b, 0x05], &[0x07]),
+        (&[0xf7, 0x35], &[]),
+        (&[0xf7, 0x05], &[0x78, 0x56, 0x34, 0x12]),
+        (&[0x0f, 0xbf, 0x05], &[]),
+        (&[0x0f, 0xb6, 0x05], &[]),
+        (&[0xc6, 0x05], &[0x5a]),
+        (&[0xc7, 0x05], &[0x78, 0x56, 0x34, 0x12]),
+        (&[0x80, 0x05], &[0x7f]),
+        (&[0x81, 0x2d], &[0x78, 0x56, 0x34, 0x12]),
+        (&[0x83, 0x3d], &[0x05]),
+        (&[0xd1, 0x25], &[]),
+        (&[0xc1, 0x25], &[0x03]),
+        (&[0xd3, 0x2d], &[]),
+        (&[0xfe, 0x05], &[]),
+        (&[0xff, 0x0d], &[]),
+        (&[0xf6, 0x1d], &[]),
+        (&[0xf7, 0x15], &[]),
+        (&[0xff, 0x35], &[]),
+        (&[0x8d, 0x05], &[]),
+    ];
+    for (before, after) in forms {
+        for (offset, setup) in [
+            (INLINE_OFFSET, flat_fs_base as fn(&mut Harness)),
+            (FALLBACK_OFFSET, flat_small_fs),
+        ] {
+            // cmp eax, ebx first, so a fallback that loses live host flags shows in setz.
+            let code = [
+                &[0x39, 0xd8, 0x64][..],
+                before,
+                &offset.to_le_bytes(),
+                after,
+                &[0x0f, 0x94, 0xc1, HLT],
+            ]
+            .concat();
+            run_checked(&code, setup);
+        }
+    }
+}
+
+/// An interpreted FS store (past the inline limit check) into the next instruction of its own
+/// block: the block must stop and the new instruction run.
+#[test]
+fn an_fs_store_through_the_fallback_into_its_own_block() {
+    const NEXT_INSTRUCTION: u32 = 10;
+    // xor eax, eax; mov byte ptr fs:[10], 0x40 (inc eax); nop; hlt
+    let code = [
+        0x31, 0xc0, 0x64, 0xc6, 0x05, 0x0a, 0x00, 0x00, 0x00, 0x40, 0x90, 0xf4,
+    ];
+    let result = check_with(&code, |h: &mut Harness| {
+        flat(h);
+        h.cpu.seg[SEG_FS].base = CODE_BASE;
+        h.cpu.seg[SEG_FS].limit = NEXT_INSTRUCTION;
+    });
+    assert_eq!(result.interpreter.cpu.gpr[RAX], 1);
+}
+
 /// mov ds to a segment with a base, an access through it (interpreted), then back to the flat one.
 #[test]
 fn a_segment_load_ends_the_block_and_leaves_flat_mode() {

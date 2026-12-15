@@ -1320,7 +1320,7 @@ impl<'a> Gen<'a> {
         }
         let (insn_index, rip) = self.current;
         let (fallback, resume) = self.exec_fallback(insn_index, rip);
-        debug_assert!(self.segment_resume.is_none(), "two segment operands");
+        assert!(self.segment_resume.is_none(), "two segment operands");
         self.segment_resume = Some(resume);
         let segment = SEG_STRIDE * insn.seg as u32;
         self.asm.ldr_w(SCRATCH_A, CPU, SEG_FLAGS_OFFSET + segment);
@@ -7974,7 +7974,7 @@ impl<'a> Gen<'a> {
             self.current = (index as u32, rip);
             let inline = self.try_inline(index, rip, next_rip);
             if let Some(resume) = self.segment_resume.take() {
-                debug_assert!(inline, "a declined form emitted a segment check");
+                assert!(inline, "a declined form emitted a segment check");
                 // The interpreter fallback comes back here, with no host flags.
                 self.asm.bind(resume);
                 self.live = None;
