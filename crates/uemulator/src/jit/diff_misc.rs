@@ -590,6 +590,34 @@ fn unaligned_movdqu_works_and_unaligned_movaps_faults() {
 }
 
 #[test]
+fn movntps_and_movntpd_store_like_movaps() {
+    // movntps [rbx+0x40], xmm1; movntpd [rbx+0x80], xmm9; movaps xmm2, [rbx+0x40]; hlt
+    check_with(
+        &[
+            0x0f, 0x2b, 0x4b, 0x40, 0x66, 0x44, 0x0f, 0x2b, 0x8b, 0x80, 0x00, 0x00, 0x00, 0x0f,
+            0x28, 0x53, 0x40, 0xf4,
+        ],
+        sse_setup,
+    );
+    // movntps [rbx+8], xmm0; hlt
+    check_stop_with(
+        &[0x0f, 0x2b, 0x43, 0x08, 0xf4],
+        sse_setup,
+        fault(13, Some(0)),
+    );
+}
+
+#[test]
+fn xchg_of_byte_registers_reaches_high_and_rex_bytes() {
+    // mov rax, 0x1122334455667788; mov rcx, rax; xchg al, ah; xchg cl, dh; xchg sil, dil;
+    // xchg r8b, r15b; xchg bh, bl; hlt
+    check(&[
+        0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x48, 0x89, 0xc1, 0x86, 0xc4,
+        0x86, 0xce, 0x40, 0x86, 0xf7, 0x45, 0x86, 0xc7, 0x86, 0xfb, 0xf4,
+    ]);
+}
+
+#[test]
 fn vector_moves_across_a_page_boundary() {
     // movdqu xmm0, [rbx]; movdqu [rbx + 0x100], xmm0; hlt, with rbx 8 bytes below a page end
     let setup = |harness: &mut Harness| {

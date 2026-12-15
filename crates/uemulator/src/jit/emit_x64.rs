@@ -4538,7 +4538,7 @@ impl<'a> Gen<'a> {
                 return true;
             }
             // movups/movupd, movaps/movapd, movdqa/movdqu
-            0x110 | 0x111 | 0x128 | 0x129 | 0x16f | 0x17f
+            0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | 0x16f | 0x17f
                 if plain && vector_move(&insn).is_some() =>
             {
                 let form = vector_move(&insn).unwrap();

@@ -10,6 +10,8 @@ use crate::prelude::*;
 use crate::cpu::decode::{CodeMode, Insn};
 use crate::cpu::exception::{Exception, VECTOR_PAGE_FAULT};
 use crate::cpu::{Cpu, SEG_CS, SEG_FS, SEG_GS};
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+use crate::cpu::{SEG_NON_SYSTEM, SEG_TYPE_READ_WRITE};
 
 /// Helper return value / low byte of the block exit code: nothing special happened.
 pub(crate) const STATUS_OK: u64 = 0;
@@ -642,8 +644,8 @@ fn ends_legacy_block(insn: &Insn) -> bool {
 /// Whether a memory operand's address size is the one the generators form addresses in: 64 bits
 /// in 64-bit code (a `67` prefix there stays in the interpreter), 32 bits in 32-bit code, where
 /// `effective_address` truncates the sum (a `67` prefix there is 16-bit addressing). Only the
-/// aarch64 generator lowers 32-bit code (`LOWERS_LEGACY`).
-#[cfg(target_arch = "aarch64")]
+/// aarch64 and WebAssembly generators lower 32-bit code (`LOWERS_LEGACY`).
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
 pub(crate) fn plain_address_size(insn: &Insn) -> bool {
     match insn.mode {
         CodeMode::Long64 => !insn.addr32,
@@ -652,10 +654,26 @@ pub(crate) fn plain_address_size(insn: &Insn) -> bool {
     }
 }
 
-/// Whether the generators may lower `insn` at all: always in 64-bit mode, by `legacy_inlinable`
-/// outside it.
 /// ModRM `mod` of a register operand.
 const MODRM_MOD_REGISTER: u8 = 3;
+
+/// `Seg::flags` bits 9..=12: the type's write (data) bit, expand-down bit, executable bit and
+/// the S bit. The generators' inline FS/GS check extracts them as one field and wants a
+/// writable, expand-up, non-system data segment: write and S set, the other two clear.
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+pub(crate) const SEG_TYPE_FIRST_BIT: u32 = SEG_TYPE_READ_WRITE.trailing_zeros();
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+pub(crate) const SEG_TYPE_BITS: u32 = 4;
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+pub(crate) const SEG_TYPE_FAST_DATA: u32 =
+    (SEG_TYPE_READ_WRITE | SEG_NON_SYSTEM) >> SEG_TYPE_FIRST_BIT;
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+const _: () = assert!(SEG_NON_SYSTEM >> SEG_TYPE_FIRST_BIT == 1 << (SEG_TYPE_BITS - 1));
+/// The widest operand `legacy_inlinable` lets through with an FS or GS override (no vector
+/// forms, no cmpxchg8b): the inline limit check covers this many bytes, so a 1-byte access in
+/// the last 3 bytes of a segment takes the interpreter, which is only slower.
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+pub(crate) const LEGACY_MAX_OPERAND: u32 = 4;
 
 /// A memory operand whose address is changed after `effective_address` forms it, or that is
 /// not a data access: a segment check on the formed address would not cover it.
@@ -664,16 +682,17 @@ fn moves_its_address(insn: &Insn) -> bool {
         || (insn.op == 0xff && matches!(insn.reg & 7, 2..=5))
 }
 
+/// Whether the generators may lower `insn` at all: always in 64-bit mode, by `legacy_inlinable`
+/// outside it.
 pub(crate) fn inlinable_in_mode(insn: &Insn) -> bool {
     insn.mode == CodeMode::Long64 || (LOWERS_LEGACY && legacy_inlinable(insn))
 }
 
-/// Only the aarch64 generator has 32-bit lowerings (truncated addresses, 4-byte stack slots,
-/// masked EIP) so far. The x86-64 generator's 64-bit lowerings would accept many allowed forms
-/// with 64-bit semantics, so on that host every legacy instruction runs through `helper_exec`
-/// until it gets its own (plan 42, stage 2). The wasm backend never sees legacy code at all
-/// (`Cpu::jit_mode`).
-pub(crate) const LOWERS_LEGACY: bool = cfg!(target_arch = "aarch64");
+/// Only the aarch64 and WebAssembly generators have 32-bit lowerings (truncated addresses,
+/// 4-byte stack slots, masked EIP, the FS/GS check) so far. The x86-64 generator's 64-bit
+/// lowerings would accept many allowed forms with 64-bit semantics, so on that host every
+/// legacy instruction runs through `helper_exec` until it gets its own (plan 42, stage 2).
+pub(crate) const LOWERS_LEGACY: bool = cfg!(any(target_arch = "aarch64", target_arch = "wasm32"));
 
 /// Whether the generators may lower `insn`, decoded outside 64-bit mode, with their 64-bit
 /// lowering adjusted for its mode; everything else runs through `helper_exec`. An allow-list,
@@ -699,6 +718,7 @@ pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
             _ => {}
         }
     }
+    let fs_or_gs = matches!(insn.seg as usize, SEG_FS | SEG_GS);
     let group = insn.reg & 7;
     match insn.op {
         // mov al/eax with an absolute offset
@@ -716,16 +736,30 @@ pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
         0x90..=0x99 | 0xa8 | 0xa9 | 0xb0..=0xbf => true,
         // shifts and rotates, mov r/m with an immediate, imul with an immediate
         0xc0 | 0xc1 | 0xd0..=0xd3 | 0xc6 | 0xc7 | 0x69 | 0x6b => true,
-        // group 3, inc/dec r/m8, cld/std
-        0xf6 | 0xf7 | 0xfe | 0xfc | 0xfd => true,
+        // group 3, inc/dec r/m8, cld/std, cli/sti (the generators check CPL and IOPL and leave
+        // a fault or VME/PVI's virtual flag to the interpreter)
+        0xf6 | 0xf7 | 0xfe | 0xfc | 0xfd | 0xfa | 0xfb => true,
+        // SSE moves (movntps zeroes pages in Windows), through a flat segment: the inline FS/GS
+        // check covers operands up to `LEGACY_MAX_OPERAND` bytes, not 16
+        0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | 0x16f | 0x17f => !memory || !fs_or_gs,
         // inc/dec r/m (and the one-byte inc/dec r32 `decode_block` turns into them); call,
         // jmp and push r/m with a 4-byte slot (far call and jmp end the block)
         0xff => group <= 1 || matches!(group, 2 | 4 | 6) && !insn.p66,
         // push and pop of a register or an immediate, leave, and the near branches: the stack
         // slot is 4 bytes and EIP wraps at 4 GiB; with a 66 prefix they are 16-bit
-        0x50..=0x5f | 0x68 | 0x6a | 0xc9 | 0x70..=0x7f | 0xe8 | 0xe9 | 0xeb | 0xc2 | 0xc3 => {
-            !insn.p66
-        }
+        // pushf, and jecxz (with a 67 prefix it is jcx, which `addr32` already turned away)
+        0x50..=0x5f
+        | 0x68
+        | 0x6a
+        | 0xc9
+        | 0x70..=0x7f
+        | 0xe8
+        | 0xe9
+        | 0xeb
+        | 0xc2
+        | 0xc3
+        | 0x9c
+        | 0xe3 => !insn.p66,
         0x180..=0x18f => !insn.p66,
         // cmovcc, setcc, bt/bts/btr/btc, shld/shrd, imul r, r/m, cmpxchg, xadd, movzx/movsx,
         // bsf/bsr (tzcnt/lzcnt with f3), bswap, rdtsc
@@ -867,6 +901,9 @@ pub(crate) struct VectorMove {
 /// `Some` for the forms `VectorMove` describes. The scalar forms (`f3`/`f2` movss/movsd, which
 /// merge into the low lane), movlps/movhps, movntdq, MMX `movq` and every VEX/EVEX form are not
 /// included: `Insn::op` carries a flag for the VEX and EVEX ones, so they never match.
+/// movntps/movntpd m128, xmm (0f 2b, 66 0f 2b).
+pub(crate) const MOVNTPS: u16 = 0x12b;
+
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "x86_64",
@@ -885,6 +922,9 @@ pub(crate) fn vector_move(insn: &Insn) -> Option<VectorMove> {
         0x10 | 0x11 if packed => (opcode == 0x10, false),
         // movaps/movapd
         0x28 | 0x29 if packed => (opcode == 0x28, true),
+        // movntps/movntpd: a movaps store whose non-temporal hint means nothing here; the
+        // register form is #UD, left to the interpreter
+        0x2b if packed && insn.md != MODRM_MOD_REGISTER => (false, true),
         // movdqa (66) and movdqu (f3); without a prefix 0f 6f/7f is MMX movq
         0x6f | 0x7f if insn.rep == 1 || (packed && insn.p66) => (opcode == 0x6f, insn.rep == 0),
         _ => return None,

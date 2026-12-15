@@ -7,7 +7,7 @@
 use super::diff_tests::*;
 use crate::cpu::legacy_support::{enter_protected32, set_descriptor};
 use crate::cpu::test_support::{FOUR_MIB, LegacyTables, PTE_P, PTE_W, descriptor};
-use crate::cpu::{SEG_FS, SEG_GS, SEG_PRESENT, SEG_TYPE_READ_WRITE};
+use crate::cpu::{CR4_OSFXSR, SEG_FS, SEG_GS, SEG_PRESENT, SEG_TYPE_READ_WRITE};
 use crate::testkit::*;
 
 /// A 4 MiB page above 2 GiB mapping the seeded scratch data, as a kernel's direct map would.
@@ -35,12 +35,16 @@ const WRAPPING_BASE: u64 = 0xffff_f000;
 fn flat(h: &mut Harness) {
     seed_registers_and_memory(h);
     enter_protected32(h);
+    // SSE enabled, as by any OS that uses it.
+    h.cpu.cr4 |= CR4_OSFXSR;
 }
 
 /// 32-bit paging: all of RAM identity-mapped, `HIGH_DATA` and `TOP_PAGE`.
 fn paged_tables(h: &mut Harness) -> LegacyTables {
     flat(h);
     let mut tables = LegacyTables::new(&mut h.cpu);
+    // `LegacyTables::new` sets CR4 whole.
+    h.cpu.cr4 |= CR4_OSFXSR;
     tables.identity_map(&mut h.cpu, HARNESS_RAM_BYTES as u64 >> 20);
     assert_eq!(SCRATCH % FOUR_MIB, 0);
     tables.map_4m(&mut h.cpu, HIGH_DATA, SCRATCH, PTE_P | PTE_W);
@@ -660,9 +664,69 @@ fn divide_by_zero_faults_in_a_block() {
     );
 }
 
-/// Forms `legacy_inlinable` allows, each with its encoding: the aarch64 generator must lower them
-/// all.
-#[cfg(target_arch = "aarch64")]
+/// cli and sti at CPL 0 (sti ends the block), and pushfd's 4-byte image of IF going off and on.
+#[test]
+fn cli_sti_and_pushf_move_if() {
+    // cli; pushfd; pop eax; sti; nop; pushfd; pop ebx; cli; pushfd; pop ecx; hlt
+    let code = [
+        0xfa, 0x9c, 0x58, 0xfb, 0x90, 0x9c, 0x5b, 0xfa, 0x9c, 0x59, 0xf4,
+    ];
+    check_with(&code, flat);
+    check_with(&code, paged_stack_at_zero);
+}
+
+#[test]
+fn xchg_of_byte_registers_reaches_the_high_bytes() {
+    // mov eax, 0x11223344; mov ecx, 0x55667788; mov ebx, 0x99aabbcc; xchg al, ah; xchg cl, dh;
+    // xchg bh, bl; xchg ch, ch; xchg dl, al; hlt
+    let code = [
+        0xb8, 0x44, 0x33, 0x22, 0x11, 0xb9, 0x88, 0x77, 0x66, 0x55, 0xbb, 0xcc, 0xbb, 0xaa, 0x99,
+        0x86, 0xc4, 0x86, 0xce, 0x86, 0xfb, 0x86, 0xed, 0x86, 0xd0, 0xf4,
+    ];
+    check_with(&code, flat);
+}
+
+/// jecxz taken and not, and closing a loop.
+#[test]
+fn jecxz_branches_on_ecx() {
+    // xor ecx, ecx; jecxz 1f; mov eax, 1; 1: mov ecx, 2; jecxz 2f; mov ebx, 3; 2: mov ecx, 5;
+    // xor edx, edx; 3: add edx, ecx; dec ecx; jecxz 4f; jmp 3b; 4: hlt
+    let code = [
+        0x31, 0xc9, 0xe3, 0x05, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xb9, 0x02, 0x00, 0x00, 0x00, 0xe3,
+        0x05, 0xbb, 0x03, 0x00, 0x00, 0x00, 0xb9, 0x05, 0x00, 0x00, 0x00, 0x31, 0xd2, 0x01, 0xca,
+        0x49, 0xe3, 0x02, 0xeb, 0xf9, 0xf4,
+    ];
+    check_with(&code, flat);
+    check_with(&code, flat_high_rsp);
+}
+
+/// SSE moves with 32-bit addresses, movntps (Windows' page zeroing) included, and the #GP of
+/// an unaligned one.
+#[test]
+fn sse_moves_use_32_bit_addresses() {
+    // mov ebx, 0x400100; movaps xmm0, [ebx]; movntps [ebx+0x20], xmm0; movdqu xmm1, [ebx+3];
+    // movntpd [ebx+0x40], xmm1; movups [ebx+0x51], xmm1; movdqa xmm2, [ebx+0x40];
+    // movups xmm3, [ebx+0x51]; hlt
+    let code = [
+        0xbb, 0x00, 0x01, 0x40, 0x00, 0x0f, 0x28, 0x03, 0x0f, 0x2b, 0x43, 0x20, 0xf3, 0x0f, 0x6f,
+        0x4b, 0x03, 0x66, 0x0f, 0x2b, 0x4b, 0x40, 0x0f, 0x11, 0x4b, 0x51, 0x66, 0x0f, 0x6f, 0x53,
+        0x40, 0x0f, 0x10, 0x5b, 0x51, 0xf4,
+    ];
+    check_with(&code, flat);
+    check_with(&code, paged);
+    // mov ebx, 0x400100; movntps [ebx+8], xmm0; hlt
+    let unaligned = [0xbb, 0x00, 0x01, 0x40, 0x00, 0x0f, 0x2b, 0x43, 0x08, 0xf4];
+    let result = run_checked(&unaligned, flat);
+    assert!(
+        matches!(result.interpreter_stop, Stop::Fault { .. }),
+        "{:?}",
+        result.interpreter_stop
+    );
+}
+
+/// Forms `legacy_inlinable` allows, each with its encoding: the aarch64 and WebAssembly
+/// generators must lower them all.
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
 const LOWERED: &[(&str, &[u8])] = &[
     ("add eax, ebx", &[0x01, 0xd8]),
     ("add [ebx], eax", &[0x01, 0x03]),
@@ -709,12 +773,18 @@ const LOWERED: &[(&str, &[u8])] = &[
     ("stosb", &[0xaa]),
     ("scasb", &[0xae]),
     ("cmpsd", &[0xa7]),
+    ("cli", &[0xfa]),
+    ("pushfd", &[0x9c]),
+    ("xchg al, ah", &[0x86, 0xc4]),
+    ("jecxz 1f; 1:", &[0xe3, 0x00]),
+    ("movntps [ebx], xmm0", &[0x0f, 0x2b, 0x03]),
+    ("movdqu xmm1, [ebx+3]", &[0xf3, 0x0f, 0x6f, 0x4b, 0x03]),
 ];
 
 /// Every form of `LOWERED`, run three times in flat 32-bit code, never reaches the interpreter:
 /// a generator that declines one silently would still pass the differential cases. Only the
-/// aarch64 generator lowers them (`helpers::LOWERS_LEGACY`).
-#[cfg(target_arch = "aarch64")]
+/// aarch64 and WebAssembly generators lower them (`helpers::LOWERS_LEGACY`).
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
 #[test]
 fn the_allowed_forms_never_reach_the_interpreter() {
     const REPEATS: usize = 3;
@@ -730,10 +800,7 @@ fn the_allowed_forms_never_reach_the_interpreter() {
             return;
         }
         flat(&mut harness);
-        if !harness.cpu.uses_jit() {
-            // A backend that compiles only 64-bit code (WebAssembly, for now).
-            return;
-        }
+        assert!(harness.cpu.uses_jit());
         harness.cpu.helper_histogram = Some(Default::default());
         let _generated_code_turn = crate::jit::serialize_jit_tests();
         assert_eq!(harness.run(1000), Stop::Halted, "{name}");
@@ -784,12 +851,13 @@ fn the_same_bytes_compile_to_a_block_per_mode() {
         harness.cpu.rip = CODE_BASE;
         harness.cpu.halted = false;
         harness.cpu.gpr[RAX] = 0;
-        assert!(harness.cpu.uses_jit() || cfg!(target_arch = "wasm32"));
+        assert!(harness.cpu.uses_jit());
         assert_eq!(harness.run(100), Stop::Halted);
         harness.cpu.gpr[RAX]
     };
     for flat32_first in [false, true] {
-        harness.cpu.jit.as_mut().unwrap().reset();
+        // A fresh code cache for each order.
+        harness.cpu.jit = crate::jit::Jit::new(true).map(Box::new);
         let first = run_once(&mut harness, flat32_first);
         let second = run_once(&mut harness, !flat32_first);
         let (in_64_bit, in_32_bit) = if flat32_first {
@@ -798,8 +866,6 @@ fn the_same_bytes_compile_to_a_block_per_mode() {
             (first, second)
         };
         assert_eq!(in_64_bit, 0, "64-bit code ran the 32-bit block");
-        if cfg!(not(target_arch = "wasm32")) {
-            assert_eq!(in_32_bit, 1, "32-bit code ran the 64-bit block");
-        }
+        assert_eq!(in_32_bit, 1, "32-bit code ran the 64-bit block");
     }
 }

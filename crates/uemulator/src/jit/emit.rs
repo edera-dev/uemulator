@@ -74,8 +74,7 @@ use crate::cpu::flags::{AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, SZP_CF_OF_SRC_CF
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE};
 use crate::cpu::{
-    Cpu, SEG_FS, SEG_GS, SEG_NON_SYSTEM, SEG_PRESENT, SEG_TYPE_READ_WRITE, Seg,
-    TLB_ENTRIES_PER_MODE, TLB_TAG_SHADOW_STACK, TlbEntry,
+    Cpu, SEG_FS, SEG_GS, SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
 // Byte offsets into the `#[repr(C)]` `Cpu` and `TlbEntry`, burned into the generated code.
@@ -160,17 +159,6 @@ const SEG_BASE_OFFSET: u32 = (offset_of!(Cpu, seg) + offset_of!(Seg, base)) as u
 const SEG_STRIDE: u32 = size_of::<Seg>() as u32;
 const SEG_LIMIT_OFFSET: u32 = (offset_of!(Cpu, seg) + offset_of!(Seg, limit)) as u32;
 const SEG_FLAGS_OFFSET: u32 = (offset_of!(Cpu, seg) + offset_of!(Seg, flags)) as u32;
-/// `Seg::flags` bits 9..=12: the type's write (data) bit, expand-down bit, executable bit and
-/// the S bit. `legacy_segment` extracts them as one field and wants a writable, expand-up,
-/// non-system data segment: write and S set, the other two clear.
-const SEG_TYPE_FIRST_BIT: u32 = SEG_TYPE_READ_WRITE.trailing_zeros();
-const SEG_TYPE_BITS: u32 = 4;
-const SEG_TYPE_FAST_DATA: u32 = (SEG_TYPE_READ_WRITE | SEG_NON_SYSTEM) >> SEG_TYPE_FIRST_BIT;
-const _: () = assert!(SEG_NON_SYSTEM >> SEG_TYPE_FIRST_BIT == 1 << (SEG_TYPE_BITS - 1));
-/// The widest operand `legacy_inlinable` lets through with an FS or GS override (no vector
-/// forms, no cmpxchg8b): the limit check covers this many bytes, so a 1-byte access in the
-/// last 3 bytes of a segment takes the interpreter, which is only slower.
-const LEGACY_MAX_OPERAND: u32 = 4;
 const LEA: u16 = 0x8d;
 const SEG_SELECTOR_OFFSET: u32 = (offset_of!(Cpu, seg) + offset_of!(Seg, sel)) as u32;
 const GS_BASE_OFFSET: u32 = SEG_BASE_OFFSET + SEG_STRIDE * SEG_GS as u32;
@@ -3449,11 +3437,13 @@ impl<'a> Gen<'a> {
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         self.exit_to_interpreter_in_svm_guest(slow);
         self.materialize_flags();
+        let slot = self.stack_slot();
         self.load_gpr(ADDRESS, RSP);
-        self.asm.sub_imm(ADDRESS, ADDRESS, PUSH_POP_SIZE, true);
+        self.asm.sub_imm(ADDRESS, ADDRESS, slot, true);
+        self.wrap_to_32_bits(ADDRESS);
         self.asm.ldr(VALUE, CPU, EFLAGS_OFFSET);
         self.and_constant(VALUE, VALUE, !PUSHF_CLEARED);
-        self.stack_store(insn_index, rip);
+        self.stack_store_slot(insn_index, rip);
         self.store_gpr(RSP, ADDRESS);
         self.asm.bind(resume);
         self.live = None;
@@ -4574,7 +4564,7 @@ impl<'a> Gen<'a> {
                 self.store_gpr(RDX, XZR);
                 self.asm.bind(resume);
             }
-            // pushf (64-bit operand)
+            // pushf (64-bit operand, or 32-bit in 32-bit code)
             0x9c if !insn.p66 => {
                 is_store = self.pushf(insn_index, rip);
             }
@@ -4673,6 +4663,15 @@ impl<'a> Gen<'a> {
                 self.load_gpr(VALUE, reg);
                 self.asm.rev(VALUE, VALUE, operand_size == 8);
                 self.store_gpr(reg, VALUE);
+            }
+            // xchg r8, r8 (86 register form), high bytes included
+            0x86 if !is_memory && !insn.lock => {
+                let (first, first_high) = Self::named_register(&insn, insn.reg, 1);
+                let (second, second_high) = Self::named_register(&insn, insn.rm, 1);
+                self.read_reg(0, first, first_high);
+                self.read_reg(1, second, second_high);
+                self.write_reg(first, first_high, 1, 1);
+                self.write_reg(second, second_high, 1, 0);
             }
             // xchg r, r (87 register form) and xchg rax, r (91..97, or 90 with REX.B) at 32 and
             // 64 bits. The memory form is a locked access and stays in the interpreter.
@@ -5329,8 +5328,8 @@ impl<'a> Gen<'a> {
                 self.inlined += 1;
                 return true;
             }
-            // movups/movupd, movaps/movapd, movdqa/movdqu
-            0x110 | 0x111 | 0x128 | 0x129 | 0x16f | 0x17f
+            // movups/movupd, movaps/movapd, movntps/movntpd, movdqa/movdqu
+            0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | 0x16f | 0x17f
                 if plain && vector_move(&insn).is_some() =>
             {
                 let form = vector_move(&insn).unwrap();
