@@ -277,30 +277,14 @@ fn change_hypervisor(
     Ok(args.hypervisor.clone())
 }
 
-/// Refuses install discs no firmware would see: only the BIOS reads a CD-ROM, and the UEFI
-/// firmware reads none, on virtio disks or IDE. A machine made from a disc (no `--install`) is
-/// booted by its firmware at every boot, so it needs the BIOS (`--base legacy`, `--firmware
-/// bios`); one that boots a distro's installer kernel may instead have the IDE controller
-/// (`--disk-bus ide`), which that guest drives itself.
-fn refuse_unseen_cdroms(
-    settings: &Settings,
-    firmware: Firmware,
-    install: Option<Distro>,
-) -> Result<(), String> {
-    if settings.cdroms.is_empty() || firmware == Firmware::Bios {
-        return Ok(());
-    }
-    if install.is_none() {
+/// Refuses a CD-ROM no firmware would see: only the BIOS reads one, and the UEFI firmware
+/// enumerates virtio disks alone, so it reads no disc and, on the IDE controller, no disk either.
+/// A machine with a disc therefore boots through the BIOS (`--base legacy`, `--firmware bios`).
+fn refuse_unseen_cdroms(settings: &Settings, firmware: Firmware) -> Result<(), String> {
+    if !settings.cdroms.is_empty() && firmware != Firmware::Bios {
         return Err(format!(
-            "--cdrom: a machine made from a disc boots it through the BIOS, and this one's \
-             firmware is {}: give --base legacy or --firmware bios",
-            firmware.name()
-        ));
-    }
-    if settings.disk_bus != Some(DiskBus::Ide) {
-        return Err(format!(
-            "--cdrom: a machine with firmware {} and virtio disks never sees the disc: give \
-             --base legacy, or --firmware bios, or --disk-bus ide",
+            "--cdrom: only the BIOS boots from a disc, and this machine's firmware is {}: give \
+             --base legacy or --firmware bios",
             firmware.name()
         ));
     }
@@ -473,7 +457,7 @@ pub fn create(
                     .into(),
             );
         }
-        refuse_unseen_cdroms(&machine.settings, machine.firmware, machine.install)?;
+        refuse_unseen_cdroms(&machine.settings, machine.firmware)?;
         // The netboot kernels are signed by their distros' keys, if at all, never by one in the
         // db Secure Boot enrolls, so the firmware would refuse the installer at every boot.
         if install.is_some() && machine.settings.secure_boot {
@@ -530,7 +514,7 @@ pub fn edit(
     let detached = machine.settings.remove_devices(remove)?;
     let mut probe = machine.settings.clone();
     probe.add(hardware, linux, Vec::new());
-    refuse_unseen_cdroms(&probe, machine.firmware, machine.install)?;
+    refuse_unseen_cdroms(&probe, machine.firmware)?;
     let disks = persist_disks(&machine.dir, &hardware.disk_steps)?;
     machine.settings.add(hardware, linux, disks);
     if let Some(source) = &new_hypervisor {
@@ -1667,7 +1651,8 @@ mod tests {
         let error = edit(home.path(), "m", &hardware, &linux, &remove, None, None)
             .err()
             .unwrap();
-        assert!(error.contains("--disk-bus ide"), "{error}");
+        assert!(error.contains("--firmware bios"), "{error}");
+        assert!(!error.contains("--disk-bus"), "{error}");
         assert!(load(home.path(), "m").unwrap().settings.cdroms.is_empty());
     }
 
