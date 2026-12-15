@@ -556,10 +556,11 @@ fn refuse_bootstrap(
     bootstrap::refuse_unbootable(firmware.chosen(hardware), &linux.hypervisor)?;
     refuse_uefi_args(uefi, firmware.chosen(hardware).unwrap_or_default())?;
     bootstrap::refuse_attached_first_disk(&hardware.disk_steps)?;
-    bootstrap::refuse_framebuffer_display(hardware.display)?;
     run::refuse_runtime_conflicts(runtime)?;
-    // The machine is made from the command line alone: its --gpu is refused before it exists.
+    // The machine is made from the command line alone: its --gpu and its display, which --base
+    // may have chosen, are refused before it exists.
     let settings = settings_of(hardware, linux)?;
+    bootstrap::refuse_framebuffer_display(settings.display)?;
     if settings.gpu {
         run::refuse_gpu_conflicts(settings.display.unwrap_or_default(), runtime)?;
     }
@@ -1958,6 +1959,48 @@ mod tests {
                 other => panic!("{extra:?}: {other:?}"),
             }
         }
+    }
+
+    /// A base's display reaches the refusal as well as `--display` does.
+    #[test]
+    fn bootstrap_refuses_the_modern_bases_framebuffer_console_before_creating() {
+        let home = crate::test_support::TempDir::new("main-bootstrap-modern");
+        let args = [
+            "--user",
+            "alex",
+            "--password",
+            "pw",
+            "--base",
+            "modern",
+            "--secure-boot=false",
+        ];
+        let Cmd::Quick {
+            cmd:
+                QuickCmd::Bootstrap {
+                    name,
+                    hardware,
+                    linux,
+                    firmware,
+                    uefi,
+                    runtime,
+                    ..
+                },
+        } = bootstrap_parse(&args).unwrap().cmd
+        else {
+            unreachable!()
+        };
+        let refused = refuse_bootstrap(
+            home.path(),
+            &name,
+            &hardware,
+            &linux,
+            &firmware,
+            &uefi,
+            &runtime,
+        )
+        .err()
+        .unwrap();
+        assert!(refused.contains("--display both"), "{refused}");
     }
 
     /// The name is checked before the password: a bad one must not cost the user a prompt, and
