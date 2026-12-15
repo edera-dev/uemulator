@@ -10,10 +10,11 @@ use super::aml::{self, resource};
 use crate::cpu::cppc;
 use crate::dev::acpi_pm::{PM_LAST_PORT, PM1_EVENT_BASE, SLEEP_TYPE_S5};
 use crate::dev::pci::{
-    ECAM_BASE, ECAM_BYTES, HIGH_MMIO_BASE, HIGH_MMIO_BYTES, LAST_BUS, MMIO_BASE,
-    PCI_MMIO_WINDOW_BYTES, virtio_slot,
+    DEVFN_SLOT_SHIFT, ECAM_BASE, ECAM_BYTES, HIGH_MMIO_BASE, HIGH_MMIO_BYTES, LAST_BUS, MMIO_BASE,
+    PCI_MMIO_WINDOW_BYTES, USB_INTERRUPT_LINE, virtio_slot,
 };
 use crate::dev::tpm::{TPM_CRB_BASE, TPM_CRB_SIZE};
+use crate::dev::usb;
 
 const DSDT_REVISION: u8 = 2;
 /// `_ADR` of a PCI device is `device << 16 | function`; 0xFFFF as the function means all of them.
@@ -78,18 +79,24 @@ fn legacy_device(name: &str, hid: &str, uid: u64, descriptors: &[Vec<u8>]) -> Ve
 }
 
 /// `_PRT`: every virtio function's INTA# goes straight to the GSI of its legacy line
-/// (`pci::LEGACY_IRQS`), source 0 meaning no interrupt link device.
-fn pci_routing_table(irq_of_slot: &[u8], taken_slots: u32) -> Vec<u8> {
+/// (`pci::LEGACY_IRQS`), source 0 meaning no interrupt link device; so does the EHCI
+/// controller's, the only function with a pin in the FCH's slot.
+fn pci_routing_table(irq_of_slot: &[u8], taken_slots: u32, usb: bool) -> Vec<u8> {
+    let usb_route = usb.then_some((
+        (usb::function::PCI_DEVFN >> DEVFN_SLOT_SHIFT) as u32,
+        USB_INTERRUPT_LINE,
+    ));
     let entries: Vec<Vec<u8>> = irq_of_slot
         .iter()
         .enumerate()
-        .map(|(index, irq)| {
-            let slot = virtio_slot(index, taken_slots) as u32;
+        .map(|(index, irq)| (virtio_slot(index, taken_slots) as u32, *irq))
+        .chain(usb_route)
+        .map(|(slot, irq)| {
             aml::package(&[
                 aml::integer((slot << PCI_SLOT_SHIFT | ADDRESS_ALL_FUNCTIONS) as u64),
                 aml::integer(PIN_INTA),
                 aml::integer(0),
-                aml::integer(*irq as u64),
+                aml::integer(irq as u64),
             ])
         })
         .collect();
@@ -160,7 +167,7 @@ fn pci_host_bridge_osc() -> Vec<u8> {
     aml::method("_OSC", OSC_ARGUMENTS, &body)
 }
 
-fn pci_root_bridge(irq_of_slot: &[u8], taken_slots: u32) -> Vec<u8> {
+fn pci_root_bridge(irq_of_slot: &[u8], taken_slots: u32, usb: bool) -> Vec<u8> {
     let mut body = eisa_name("_HID", "PNP0A08");
     body.extend(eisa_name("_CID", "PNP0A03"));
     body.extend(aml::named("_SEG", &aml::integer(0)));
@@ -180,7 +187,7 @@ fn pci_root_bridge(irq_of_slot: &[u8], taken_slots: u32) -> Vec<u8> {
         resource::qword_prefetchable_range(HIGH_MMIO_BASE, HIGH_MMIO_BASE + HIGH_MMIO_BYTES - 1),
     ]);
     body.extend(aml::named("_CRS", &aml::buffer(&window)));
-    body.extend(pci_routing_table(irq_of_slot, taken_slots));
+    body.extend(pci_routing_table(irq_of_slot, taken_slots, usb));
     body.extend(pci_host_bridge_osc());
     aml::device("PCI0", &body)
 }
@@ -346,8 +353,14 @@ fn processors(cpus: u32) -> Vec<u8> {
 }
 
 /// `irq_of_slot[i]` is the GSI of the `i`-th virtio function (`pci::virtio_slot(i, taken_slots)`).
-pub(super) fn dsdt(irq_of_slot: &[u8], taken_slots: u32, cpus: u32, has_tpm: bool) -> Vec<u8> {
-    let mut system_bus = pci_root_bridge(irq_of_slot, taken_slots);
+pub(super) fn dsdt(
+    irq_of_slot: &[u8],
+    taken_slots: u32,
+    cpus: u32,
+    has_tpm: bool,
+    usb: bool,
+) -> Vec<u8> {
+    let mut system_bus = pci_root_bridge(irq_of_slot, taken_slots, usb);
     system_bus.extend(legacy_device(
         "COM1",
         "PNP0501",

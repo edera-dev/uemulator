@@ -10,6 +10,7 @@ fn config(cpus: u32, pci_functions: usize, iommu: bool) -> AcpiConfig {
         pci_taken_slots: 0,
         iommu,
         tpm: false,
+        usb: false,
     }
 }
 
@@ -507,6 +508,34 @@ fn prt_routes_each_slot_to_the_legacy_line_of_its_function() {
         .map(|w| w[3])
         .collect();
     assert_eq!(irqs[..5], [9, 10, 11, 5, 9]);
+}
+
+#[test]
+fn prt_routes_the_usb_controllers_slot_to_its_line_only_with_usb() {
+    for usb in [false, true] {
+        let ram = ram_with_tables(&AcpiConfig {
+            usb,
+            ..config(1, 2, false)
+        });
+        let fadt = find(&ram, "FACP");
+        let dsdt = table_at(&ram, u32_at(fadt, 40) as u64);
+        let at = dsdt.windows(4).position(|w| w == b"_PRT").unwrap();
+        let (_, prefix) = package_length(dsdt, at + 5);
+        assert_eq!(dsdt[at + 5 + prefix], 2 + usb as u8);
+        // DWordConst 0x0014FFFF: slot 14h, every function.
+        let fch_slot = dsdt[at..]
+            .windows(5)
+            .position(|w| w == [0x0c, 0xff, 0xff, 0x14, 0x00]);
+        assert_eq!(fch_slot.is_some(), usb);
+        if let Some(entry) = fch_slot {
+            // Then INTA (Zero), no link (Zero), the GSI as a ByteConst.
+            let after = &dsdt[at + entry + 5..];
+            assert_eq!(
+                after[..4],
+                [0x00, 0x00, 0x0a, crate::dev::pci::USB_INTERRUPT_LINE]
+            );
+        }
+    }
 }
 
 #[test]

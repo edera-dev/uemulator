@@ -295,15 +295,26 @@ fn every_device(kernel: &[u8]) -> MachineConfig {
 /// `settle` changes, shows up here.
 #[test]
 fn resuming_and_suspending_again_without_running_gives_the_same_snapshot() {
+    resume_and_suspend_again(every_device);
+}
+
+/// The same with the legacy-free input of a modern machine: the EHCI controller and its USB
+/// keyboard and tablet in place of virtio input.
+#[test]
+fn a_machine_with_usb_resumes_and_suspends_again_to_the_same_snapshot() {
+    resume_and_suspend_again(|kernel| every_device(kernel).usb(true));
+}
+
+fn resume_and_suspend_again(machine: fn(&[u8]) -> MachineConfig) {
     let first = Shared::default();
     let run = run(
-        every_device(&PRINT_THEN_STI_HALT).suspend_to(first.clone()),
+        machine(&PRINT_THEN_STI_HALT).suspend_to(first.clone()),
         Some(b'k'),
     );
     assert_eq!(run.exit, ExitReason::Suspended);
     let first = first.bytes.lock().unwrap().clone();
     let second = Shared::default();
-    let config = every_device(&PRINT_THEN_STI_HALT)
+    let config = machine(&PRINT_THEN_STI_HALT)
         .resume_from(MemorySnapshot::new(first.clone()))
         .suspend_to(second.clone());
     let mut machine = EmulatedMachine::new(config).unwrap();

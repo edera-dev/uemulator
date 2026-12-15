@@ -934,6 +934,22 @@ mod multiple_devices {
     }
 
     #[test]
+    fn usb_is_off_by_default_and_a_machine_with_it_keeps_it_across_a_reboot() {
+        assert!(!MachineConfig::new().usb);
+        let machine = EmulatedMachine::new(
+            MachineConfig::new()
+                .jit(JitMode::Off)
+                .kernel(fake_bzimage(&HELLO_RESET))
+                .memory_mib(MIN_MEMORY_MIB)
+                .usb(true),
+        )
+        .unwrap();
+        let vcpu = machine.vcpu.as_ref().unwrap();
+        assert!(vcpu.devcfg.usb);
+        assert!(vcpu.reboot.as_ref().unwrap().usb);
+    }
+
+    #[test]
     fn disks_keep_their_own_contents_in_config_order() {
         let mut machine = machine_with(|config| {
             config

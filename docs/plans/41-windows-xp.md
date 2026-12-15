@@ -7,7 +7,7 @@ Goal: a machine can be built as one of three bases, each a coherent PC, with the
 | base | what it is | firmware | disk | network | console and display | input |
 |---|---|---|---|---|---|---|
 | `legacy` | an XP-era PC: what Windows XP (and 2000, DOS, old Linux) ships drivers for | BIOS | PIIX IDE: ATA disk, ATAPI CD-ROM | RTL8139 | the 16550 and a VGA (text modes, mode 12h, Bochs VBE) | i8042 PS/2 keyboard and mouse |
-| `modern` | a current PC a Windows 11 installer boots on without extra drivers | UEFI, Secure Boot and a TPM | AHCI (SATA disk and CD), NVMe | e1000e | the firmware's GOP framebuffer | i8042, later xHCI |
+| `modern` | a current PC a Windows 11 installer boots on without extra drivers | UEFI, Secure Boot and a TPM | AHCI (SATA disk and CD), NVMe | e1000e | the firmware's GOP framebuffer | USB 2.0 (EHCI) keyboard and tablet (`43-usb.md`), and the i8042 for the firmware |
 | `virtio` | today's machine: virtio everything, for Linux | UEFI | virtio-blk | virtio-net | virtio console and virtio-gpu | virtio keyboard and tablet |
 
 `virtio` is the default and is exactly the machine as it was before bases existed, so no saved machine changes. The CLI takes `--base legacy|modern|virtio` on `quick create`/`edit`/`boot` and `advanced boot` and keeps it in `machine.toml`. A base only supplies defaults: `--disk-bus ide|ahci|nvme|virtio`, `--network MODEL`, `--console`, `--display` and `--acpi` still change one piece, so a legacy machine can keep a virtio NIC or a virtio machine can have an IDE disk. In the library a base is not a mode. Each device is its own builder option (`MachineConfig::cdrom`, a bus per disk, a NIC model, `i8042`, `vga`), and the CLI's base is the set of choices it makes.
@@ -25,7 +25,7 @@ Windows XP Professional SP3 (x86, the install ISO) is the target for `legacy`, a
 | M5 | Graphics for GUI setup: VGA planar mode 12h (640x480x16) for bootvid and `vga.sys`, `int 10h` from the HAL's V86 calls, Bochs VBE (vbemp-style linear framebuffer); PS/2 mouse from the tablet | GUI-mode setup completes, the XP desktop |
 | M6 | RTL8139 | XP gets a DHCP address over the NAT |
 | M7 | `--base` on the CLI and in `machine.toml`, the per-backend options, docs | `quick create xp --base legacy --cdrom XP.iso` installs XP |
-| M8 | modern: AHCI, NVMe, e1000e, the i8042 on UEFI, a Windows 11 ISO through Secure Boot and the TPM | Windows 11 setup reaches its disk selection |
+| M8 | modern: AHCI, NVMe, e1000e, the USB keyboard and tablet (`43-usb.md`), the i8042 on UEFI for the firmware's keys, a Windows 11 ISO through Secure Boot and the TPM | Windows 11 setup reaches its disk selection |
 
 ## Findings
 
@@ -40,6 +40,7 @@ Windows XP Professional SP3 (x86, the install ISO) is the target for `legacy`, a
 - With ACPI on, XP's setup picks an ACPI HAL and its kernel runs into `KiIdleLoop` with the PIC fully masked and nothing waking it (seen at 60 s, `rip` in the idle loop, IF toggling). With `--acpi=false` NTDETECT spins in real mode with IF clear before the kernel, most likely polling the i8042 (port 64h reads all ones). The legacy base turns ACPI off until its tables are checked against XP.
 - With the 32-bit JIT (`42-legacy-jit.md`) the NTFS format slowed from 48 s on the interpreter to about 100 minutes, with ~95% of the time in icache flushes. Windows drivers align sections to 512 bytes, so `.data` shares 4 KiB pages with `.text`, and every store to a variable dropped every block of its page, which were then translated and linked again. The native cache now keeps a bit per byte of each page's blocks (`State::code_bytes`) and a store that touches none of them leaves the blocks alone (`Cpu::store_spares_code`; one vCPU thread only, the interpreter's decode cache still goes, as does every DMA write). Text-mode setup on a fresh disk: boot to Welcome 29 s (was 89 s), format 8 s (was 48 s, then 100 min), file copy 4 minutes (was about an hour).
 - The PS/2 mouse did nothing in XP: NTDETECT puts a pointer peripheral in its hardware tree only when the BIOS's equipment word has bit 2 set, so i8042prt never touched the aux port. The BIOS now sets the bit on a machine with an i8042, and answers `int 15h` C2h (the PS/2 pointing-device service) on its mouse (`Cpu::bios_pointing_device`, through `I8042::bios_mouse_command`, which returns the reply at once instead of through the output buffer). XP then resets, identifies and enables the mouse and its cursor follows. It runs ahead of the host's, by XP's pointer acceleration on the movement the tablet is turned into: an absolute pointer needs the USB tablet (`43-usb.md`).
+- `--usb` gives XP an absolute pointer: with the EHCI controller and its USB tablet (`43-usb.md`) the installed system loads its in-box EHCI and HID drivers by itself and its cursor lands exactly where the viewer's is, at the logon screen two minutes after the boot. The i8042 stays for NTLDR and setup's text mode, which take keys from it until a USB driver polls.
 - `int 15h` C0h (system configuration), C1h (EBDA segment), 53h (APM) and E9h, and `int 1Ah` B10Eh (PCI IRQ routing) are asked for and answered "unsupported"; setup goes on.
 
 ## Open questions

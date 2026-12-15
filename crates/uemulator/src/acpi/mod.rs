@@ -54,6 +54,8 @@ pub(crate) struct AcpiConfig {
     pub iommu: bool,
     /// Publish the TPM2 table and the TPM's device.
     pub tpm: bool,
+    /// Route the EHCI controller's interrupt (`dev::usb`) and list it for the IOMMU.
+    pub usb: bool,
 }
 
 impl Default for AcpiConfig {
@@ -64,6 +66,7 @@ impl Default for AcpiConfig {
             pci_taken_slots: 0,
             iommu: false,
             tpm: false,
+            usb: false,
         }
     }
 }
@@ -106,6 +109,9 @@ fn ivrs(config: &AcpiConfig) -> Vec<u8> {
     // I/O APIC's requester id and every I/O APIC interrupt would fault.
     // 00:14.0 is also the SMBus function; 00:14.3 is the LPC bridge (`dev/fch.rs`).
     pci_devices.extend([IOAPIC_REQUESTER, HPET_REQUESTER, fch::LPC_DEVFN as u16]);
+    if config.usb {
+        pci_devices.push(crate::dev::usb::function::PCI_DEVFN as u16);
+    }
     iommu::Iommu::new().ivrs_table(&IvrsTopology {
         pci_devices,
         ioapics: vec![SpecialDevice {
@@ -143,6 +149,7 @@ pub(crate) fn build(config: &AcpiConfig, flat_len: u64) -> Result<Vec<u8>, Error
         config.pci_taken_slots,
         config.cpus,
         config.tpm,
+        config.usb,
     ));
     let fadt = region.place(&tables::fadt(dsdt, facs));
     // Level-triggered ISA lines: the PCI functions' and the SCI.

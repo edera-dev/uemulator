@@ -22,6 +22,7 @@ mod pit;
 mod serial;
 mod terminal_keyboard;
 pub(crate) mod tpm;
+pub(crate) mod usb;
 mod vblk;
 mod vcons;
 pub(crate) mod vga;
@@ -272,13 +273,17 @@ pub(crate) struct DevConfig {
     /// Adds the TPM (not a PCI function: CRB MMIO at `tpm::TPM_CRB_BASE`).
     pub tpm: Option<tpm::TpmConfig>,
     /// Adds the keyboard and tablet (`INPUT_FUNCTIONS` functions) after the GPU, unless `i8042`
-    /// takes the input instead.
+    /// or `usb` takes the input instead.
     pub input: Option<InputHandle>,
     /// Adds the i8042 keyboard controller with a PS/2 keyboard and mouse (ports 60h and 64h, IRQ
     /// 1 and 12). `input`, when given, then feeds them and no virtio-input functions are added.
     pub i8042: bool,
     /// Adds a VGA (`vga.rs`): its registers, and text mode shown on the UART's console.
     pub vga: bool,
+    /// Adds the EHCI controller (00:14.5, `usb/`) with a USB keyboard and tablet. `input`, when
+    /// given, then feeds them while the guest's drivers read them (the i8042 otherwise) and no
+    /// virtio-input functions are added.
+    pub usb: bool,
     /// The ACPI tables are in RAM (`acpi::REGION_BASE`). No device reads it: the BIOS shim
     /// (`cpu::bios`) does, to mark them in its E820 map, and it is here only because this is
     /// what reaches `Cpu::new`.
@@ -486,7 +491,7 @@ impl Devices {
                 .map(|region| BootFramebuffer::new(region, display.display));
         }
         let ps2 = cfg.i8042.then(|| i8042::Ps2::new(cfg.input.clone()));
-        if let Some(input) = cfg.input.filter(|_| !cfg.i8042) {
+        if let Some(input) = cfg.input.clone().filter(|_| !cfg.i8042 && !cfg.usb) {
             for kind in [InputDevice::Keyboard, InputDevice::Tablet] {
                 virtio_devices.push(Transport::new(Box::new(VirtioInput::new(
                     kind,
@@ -537,7 +542,8 @@ impl Devices {
             pci: PciHost::new(virtio_devices)
                 .with_iommu(cfg.iommu)
                 .with_passthrough(cfg.passthrough)
-                .with_ide(ide.is_some()),
+                .with_ide(ide.is_some())
+                .with_usb(cfg.usb, cfg.input),
             cdroms,
             ide,
             vga,
@@ -685,6 +691,26 @@ impl Devices {
         Some(ps2.controller.bios_mouse_command(command, argument))
     }
 
+    /// Makes the lines of the PCI functions whose interrupt is a level (the EHCI controller's)
+    /// level triggered in the ELCR, as a BIOS does at POST (SeaBIOS for every PCI line). An OS
+    /// without ACPI keeps the PIC as the firmware left it: taken as an edge, a level that stays
+    /// up while a second cause arrives never interrupts again.
+    #[cfg(not(freestanding))]
+    pub fn bios_level_trigger_pci_lines(&mut self) {
+        const IRQS_PER_PIC: u8 = 8;
+        if !self.pci.has_usb() {
+            return;
+        }
+        let line = pci::USB_INTERRUPT_LINE;
+        let port = if line < IRQS_PER_PIC {
+            PIC_ELCR_MASTER
+        } else {
+            PIC_ELCR_SLAVE
+        };
+        let elcr = self.pic.io_read(port);
+        self.pic.io_write(port, elcr | 1 << (line % IRQS_PER_PIC));
+    }
+
     /// Whether there is an i8042, whose keyboard the BIOS then reads.
     #[cfg(not(freestanding))]
     pub fn has_i8042(&self) -> bool {
@@ -738,6 +764,7 @@ impl Devices {
             self.ps2
                 .as_ref()
                 .and_then(|ps2| ps2.controller.next_deadline()),
+            self.pci.usb_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -761,6 +788,8 @@ impl Devices {
             self.hpet.next_deadline(),
             self.pm.next_deadline(now),
             self.fch.next_deadline(),
+            // A halted guest still polls its USB devices every frame.
+            self.pci.usb_deadline(),
         ]
         .into_iter()
         .chain(self.lapics.iter().map(Lapic::next_deadline))
@@ -1259,6 +1288,11 @@ impl Devices {
             self.pic.raise(IRQ_PIT);
         }
         self.tick_rtc(now);
+        // Before the i8042: both take from the same host input queues, and the USB devices a
+        // driver is reading have the first claim.
+        if let Some(irq) = self.pci.usb_tick(now, mem) {
+            self.pic.raise(irq);
+        }
         if let Some(ps2) = &mut self.ps2 {
             ps2.poll_input();
             ps2.controller.set_time(now);
@@ -1352,6 +1386,9 @@ impl Devices {
         if let Some(value) = self.pci.passthrough_mmio_read(phys_addr, size) {
             return Some(value);
         }
+        if let Some(value) = self.pci.usb_mmio_read(phys_addr, size) {
+            return Some(value as u64);
+        }
         let value = self.pci.mmio_read(phys_addr, size);
         // Reading the ISR register acknowledges the interrupt.
         self.update_pci_irqs();
@@ -1425,6 +1462,18 @@ impl Devices {
             return true;
         }
         if self.pci.passthrough_mmio_write(phys_addr, size, val) {
+            return true;
+        }
+        if let Some(raise) = self
+            .pci
+            .usb_mmio_write(phys_addr, val as u32, self.now_ns, mem)
+        {
+            if let Some(irq) = raise {
+                self.pic.raise(irq);
+            }
+            // Clearing a USBSTS bit drops the line.
+            self.update_pci_irqs();
+            self.route_line_events_with(Some(mem));
             return true;
         }
         let mut messages = Vec::new();

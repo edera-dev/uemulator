@@ -6,12 +6,14 @@ use super::iommu::{self, InterruptRequest, Iommu};
 use super::passthrough::{GuestRamRegion, PassthroughBar, PassthroughDevice, PassthroughFunction};
 use super::pci_topology::{self, EmulatedBridge, Topology, WINDOW_ALIGNMENT};
 use super::size_mask;
+use super::usb::{self, function::EhciFunction};
 use super::virtio::{
     COMMON_CFG_OFFSET, DEVICE_CFG_OFFSET, DEVICE_TYPE_BLOCK, DEVICE_TYPE_CONSOLE, DEVICE_TYPE_GPU,
     DEVICE_TYPE_INPUT, DEVICE_TYPE_NET, ISR_OFFSET, MSIX_CONTROL_ENABLE,
     MSIX_CONTROL_FUNCTION_MASK, MSIX_PBA_OFFSET, MSIX_TABLE_OFFSET, NOTIFY_OFF_MULTIPLIER,
     NOTIFY_OFFSET, REGION_SIZE, Transport,
 };
+use crate::display::InputHandle;
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::snapshot::Snapshot;
@@ -60,7 +62,7 @@ const CONFIG_ADDRESS_DEVFN_SHIFT: u32 = 8;
 /// within the dword and come from the data port instead.
 const CONFIG_ADDRESS_REGISTER_MASK: u32 = 0xfc;
 /// devfn = slot << 3 | function.
-const DEVFN_SLOT_SHIFT: u32 = 3;
+pub(crate) const DEVFN_SLOT_SHIFT: u32 = 3;
 /// Slot 0 is the root complex; virtio functions take the slots from 1 up, in order, except the
 /// reserved ones and those of mirrored passthrough paths (`virtio_slot`).
 const FIRST_VIRTIO_SLOT: u8 = 1;
@@ -191,12 +193,20 @@ pub(crate) struct PciHost {
     /// Not saved, so snapshots keep their layout: a machine with one cannot be snapshotted.
     #[snapshot(skip)]
     ide: Option<super::ide::PciConfig>,
+    /// The EHCI controller at 00:14.5 (`DevConfig::usb`), function and controller both.
+    usb: Option<EhciFunction>,
 }
 
 /// Where passthrough BARs go: the PCI window above the virtio BARs, which take a fixed region
 /// whatever their number, so the two never move each other.
 const PASSTHROUGH_WINDOW_START: u64 = MMIO_BASE + MAX_VIRTIO_FUNCTIONS as u64 * BAR_SIZE;
-const PASSTHROUGH_WINDOW_END: u64 = MMIO_BASE + PCI_MMIO_WINDOW_BYTES;
+const PASSTHROUGH_WINDOW_END: u64 = USB_BAR;
+/// The EHCI controller's register block: the last page of the PCI window, out of the
+/// passthrough BARs' way. The guest may move it.
+const USB_BAR: u64 = MMIO_BASE + PCI_MMIO_WINDOW_BYTES - usb::ehci::MMIO_BYTES;
+/// EHCI's INTx line: one of the PCI lines, so the MADT's level-triggered, active-low overrides
+/// cover it under ACPI, and the BIOS makes it level triggered in the ELCR without ACPI.
+pub(crate) const USB_INTERRUPT_LINE: u8 = LEGACY_IRQS[2];
 /// Passthrough BARs are placed on at least page boundaries, as a firmware would.
 const PASSTHROUGH_BAR_ALIGNMENT: u64 = 4096;
 
@@ -621,7 +631,7 @@ impl PciHost {
             "pci=[{}] iommu={}",
             functions.join(","),
             self.iommu.is_some()
-        )
+        ) + if self.usb.is_some() { " usb" } else { "" }
     }
 
     /// Tears the bus down and returns the disks behind its virtio-blk functions, in slot order,
@@ -668,7 +678,21 @@ impl PciHost {
             bridges: Vec::new(),
             placeholders: Vec::new(),
             ide: None,
+            usb: None,
         }
+    }
+
+    /// Adds the EHCI controller with its keyboard and tablet, which take host input from
+    /// `input` while the guest drives them.
+    pub fn with_usb(mut self, enabled: bool, input: Option<InputHandle>) -> Self {
+        self.usb = enabled.then(|| EhciFunction::new(USB_BAR, USB_INTERRUPT_LINE, input));
+        self
+    }
+
+    /// Whether the machine has the EHCI controller. Only the BIOS asks, and it is hosted-only.
+    #[cfg(not(freestanding))]
+    pub fn has_usb(&self) -> bool {
+        self.usb.is_some()
     }
 
     /// Adds the IDE controller's function.
@@ -741,6 +765,7 @@ impl PciHost {
             && self.iommu.is_none()
             && self.passthrough.is_empty()
             && self.ide.is_none()
+            && self.usb.is_none()
     }
 
     /// True once the driver of the virtio console at position `index` is up; when the UART shares
@@ -775,6 +800,8 @@ impl PciHost {
             fch::fch_config(devfn)
         } else if let (Some(ide), ide::PCI_DEVFN) = (&self.ide, devfn) {
             ide.config()
+        } else if let (Some(usb), usb::function::PCI_DEVFN) = (&self.usb, devfn) {
+            usb.config()
         } else if let (Some(iommu), iommu::PCI_DEVFN) = (&self.iommu, devfn) {
             *iommu.config()
         } else if let Some(f) = self.funcs.iter().find(|f| f.devfn == devfn) {
@@ -866,6 +893,8 @@ impl PciHost {
             iommu.config_write(reg, bytes, val);
         } else if let (Some(ide), ide::PCI_DEVFN) = (&mut self.ide, devfn) {
             ide.write(reg, bytes, val);
+        } else if let (Some(usb), usb::function::PCI_DEVFN) = (&mut self.usb, devfn) {
+            usb.write_config(reg, bytes, val);
         } else if let Some(f) = self.funcs.iter_mut().find(|f| f.devfn == devfn) {
             f.write_config(reg, bytes, val);
         }
@@ -932,6 +961,7 @@ impl PciHost {
                     || fch::is_fch_function(devfn)
                     || (self.iommu.is_some() && devfn == iommu::PCI_DEVFN)
                     || (self.ide.is_some() && devfn == ide::PCI_DEVFN)
+                    || (self.usb.is_some() && devfn == usb::function::PCI_DEVFN)
                     || self.funcs.iter().any(|f| f.devfn == devfn))
     }
 
@@ -947,6 +977,54 @@ impl PciHost {
         self.funcs
             .iter()
             .any(|f| f.int_line == irq && f.intx_enabled() && f.transport.isr != 0)
+            || self
+                .usb
+                .as_ref()
+                .is_some_and(|usb| usb.interrupt_line() == irq && usb.line_asserted())
+    }
+
+    /// None if the EHCI BAR does not decode `phys_addr`.
+    pub fn usb_mmio_read(&mut self, phys_addr: u64, size: u8) -> Option<u32> {
+        let usb = self.usb.as_ref()?;
+        let offset = usb.decodes(phys_addr)?;
+        Some(usb.mmio_read(offset, size))
+    }
+
+    /// None if the EHCI BAR does not decode `phys_addr`; otherwise the line to raise, if the
+    /// write raised the interrupt.
+    pub fn usb_mmio_write(
+        &mut self,
+        phys_addr: u64,
+        val: u32,
+        now: u64,
+        mem: &mut GuestMem,
+    ) -> Option<Option<u8>> {
+        let PciHost { usb, iommu, .. } = self;
+        let usb = usb.as_mut()?;
+        let offset = usb.decodes(phys_addr)?;
+        Some(match iommu {
+            Some(iommu) => mem.with_dma(iommu, usb::function::PCI_DEVFN as u16, |mem| {
+                usb.mmio_write(offset, val, now, mem)
+            }),
+            None => usb.mmio_write(offset, val, now, mem),
+        })
+    }
+
+    /// EHCI's frames up to `now`; the line to raise, if its interrupt went up.
+    pub fn usb_tick(&mut self, now: u64, mem: &mut GuestMem) -> Option<u8> {
+        let PciHost { usb, iommu, .. } = self;
+        let usb = usb.as_mut()?;
+        match iommu {
+            Some(iommu) => mem.with_dma(iommu, usb::function::PCI_DEVFN as u16, |mem| {
+                usb.tick(now, mem)
+            }),
+            None => usb.tick(now, mem),
+        }
+    }
+
+    /// When EHCI's next frame starts, while it runs.
+    pub fn usb_deadline(&self) -> Option<u64> {
+        self.usb.as_ref().and_then(EhciFunction::next_deadline)
     }
 
     /// None if no BAR decodes `phys_addr`.

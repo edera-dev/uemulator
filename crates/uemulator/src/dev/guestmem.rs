@@ -327,12 +327,10 @@ impl<'a> GuestMem<'a> {
             .then_some(u16::from_le_bytes(bytes))
     }
 
-    #[cfg(test)]
     pub fn read_u32(&self, phys_addr: u64) -> u32 {
         self.try_read_u32(phys_addr).unwrap_or(0)
     }
 
-    #[cfg(test)]
     pub fn try_read_u32(&self, phys_addr: u64) -> Option<u32> {
         let mut bytes = [0u8; 4];
         self.read(phys_addr, &mut bytes)

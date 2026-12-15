@@ -495,6 +495,7 @@ impl Cpu {
     pub(crate) fn bios_install(&mut self, acpi_tables: bool) {
         let (drives, cdroms, vga, i8042) = {
             let mut devices = self.dev.lock();
+            devices.bios_level_trigger_pci_lines();
             (
                 devices.disk_count(),
                 devices.cdrom_count(),
@@ -1764,6 +1765,29 @@ mod tests {
         );
         harness.cpu.bios_install(false);
         harness
+    }
+
+    #[test]
+    fn post_makes_the_usb_controllers_line_level_triggered_and_leaves_the_rest_edge() {
+        /// in al, 4D1h (the slave ELCR); hlt
+        const READ_SLAVE_ELCR: [u8; 5] = [0xba, 0xd1, 0x04, 0xec, 0xf4];
+        const IRQS_PER_PIC: u8 = 8;
+        let line = crate::dev::pci::USB_INTERRUPT_LINE;
+        assert!(line >= IRQS_PER_PIC, "the test reads the slave's ELCR");
+        for usb in [false, true] {
+            let mut harness = Harness::real_with_devices(
+                &READ_SLAVE_ELCR,
+                DevConfig {
+                    usb,
+                    ..Default::default()
+                },
+            );
+            harness.cpu.bios_install(false);
+            run_to_halt(&mut harness);
+            let elcr = harness.cpu.al();
+            let expected = if usb { 1 << (line - IRQS_PER_PIC) } else { 0 };
+            assert_eq!(elcr, expected, "usb {usb}");
+        }
     }
 
     #[test]

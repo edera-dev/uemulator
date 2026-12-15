@@ -234,6 +234,7 @@ pub struct MachineConfig {
     ide: bool,
     i8042: bool,
     vga: bool,
+    usb: bool,
     net_macs: Vec<[u8; 6]>,
     consoles: Vec<ConsoleKind>,
     display: DisplayMode,
@@ -291,6 +292,7 @@ impl Default for MachineConfig {
             cdroms: Vec::new(),
             ide: false,
             i8042: false,
+            usb: false,
             vga: false,
             net_macs: Vec::new(),
             consoles: Vec::new(),
@@ -458,6 +460,15 @@ impl MachineConfig {
     /// keyboard and tablet devices; pointer positions reach the guest as relative movement.
     pub fn i8042(mut self, on: bool) -> Self {
         self.i8042 = on;
+        self
+    }
+
+    /// Adds a USB 2.0 (EHCI) controller with a USB keyboard and an absolute USB tablet. The
+    /// `input` handle then feeds them instead of virtio keyboard and tablet devices, while the
+    /// guest's drivers read them; with `i8042` as well, input goes to the PS/2 devices until
+    /// then (the firmware's and an early boot's keyboard).
+    pub fn usb(mut self, on: bool) -> Self {
+        self.usb = on;
         self
     }
 
@@ -1077,6 +1088,7 @@ struct RebootImage {
     display: Option<DisplayHandle>,
     input: Option<InputHandle>,
     i8042: bool,
+    usb: bool,
     ide: bool,
     vga: bool,
     gpu: Option<GpuLink>,
@@ -1239,6 +1251,7 @@ fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConf
         cdroms: Vec::new(),
         ide: main.ide,
         i8042: main.i8042,
+        usb: main.usb,
         vga: main.vga,
         disks: main
             .disks
@@ -1465,6 +1478,7 @@ impl Vcpu {
                 display,
                 input: image.input.clone(),
                 i8042: image.i8042,
+                usb: image.usb,
                 ide: image.ide,
                 vga: image.vga,
                 acpi_tables: image.bios && image.acpi.is_some(),
@@ -2157,6 +2171,7 @@ impl EmulatedMachine {
             iommu: cfg.iommu,
             cpus: cfg.cpus as u32,
             tpm: cfg.tpm,
+            usb: cfg.usb,
         });
         let uefi = cfg.uefi_firmware.as_ref().map(|image| {
             let params = boot::FirmwareParams {
@@ -2242,6 +2257,7 @@ impl EmulatedMachine {
             ),
             input: input.clone(),
             i8042: cfg.i8042,
+            usb: cfg.usb,
             vga: cfg.vga,
             acpi_tables: cfg.boot_disk && acpi.is_some(),
         };
@@ -2274,6 +2290,7 @@ impl EmulatedMachine {
             display: display.clone(),
             input: input.clone(),
             i8042: cfg.i8042,
+            usb: cfg.usb,
             ide: cfg.ide,
             vga: cfg.vga,
             gpu: cfg.gpu.clone(),

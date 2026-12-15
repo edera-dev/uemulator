@@ -251,6 +251,13 @@ pub struct HardwareArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub i8042: Option<bool>,
+    /// Add a USB 2.0 (EHCI) controller with a USB keyboard and an absolute USB tablet; the
+    /// viewer's keyboard and pointer then feed them instead of virtio input devices, while the
+    /// guest's drivers read them (the i8042's devices until then, when there is one)
+    /// [default: false]
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
+        value_name = "BOOL")]
+    pub usb: Option<bool>,
     /// Add a VGA, as a legacy PC has: its text mode (what NTLDR, Windows setup and DOS draw) is
     /// repainted on the terminal, and the BIOS writes its text there [default: false]
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
@@ -676,6 +683,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub i8042: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub usb: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_bus: Option<DiskBus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vga: Option<bool>,
@@ -808,6 +817,9 @@ impl Settings {
         }
         if hardware.i8042.is_some() {
             self.i8042 = hardware.i8042;
+        }
+        if hardware.usb.is_some() {
+            self.usb = hardware.usb;
         }
         if hardware.disk_bus.is_some() {
             self.disk_bus = hardware.disk_bus;
@@ -1147,6 +1159,7 @@ mod tests {
             iommu: true,
             acpi: Some(false),
             i8042: Some(true),
+            usb: Some(true),
             disk_bus: Some(DiskBus::Ide),
             vga: Some(true),
             tpm: true,
