@@ -325,7 +325,7 @@ fn build_config(
         .acpi(settings.acpi.unwrap_or(true))
         .i8042(settings.i8042.unwrap_or(false))
         .usb(settings.usb.unwrap_or(false))
-        .ide(settings.disk_bus == Some(crate::args::DiskBus::Ide))
+        .disk_bus(settings.disk_bus.unwrap_or_default().library())
         .vga(settings.vga.unwrap_or(false))
         .tpm(settings.tpm)
         .secure_boot(settings.secure_boot);

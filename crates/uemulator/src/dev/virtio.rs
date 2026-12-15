@@ -1,4 +1,5 @@
 use super::guestmem::GuestMem;
+use super::msix::{self, MsixEntry};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::snapshot::Snapshot;
@@ -60,16 +61,9 @@ pub(crate) const NOTIFY_OFFSET: u64 = 0x3000;
 pub(crate) const MSIX_TABLE_OFFSET: u64 = 0x4000;
 pub(crate) const MSIX_PBA_OFFSET: u64 = 0x5000;
 pub(crate) const REGION_SIZE: u64 = 0x1000;
-/// MSI-X table entry: message address (low, high), message data, vector control.
-const MSIX_ENTRY_SIZE: u64 = 16;
-const MSIX_ENTRY_ADDRESS_LOW: u64 = 0;
-const MSIX_ENTRY_ADDRESS_HIGH: u64 = 4;
-const MSIX_ENTRY_DATA: u64 = 8;
-const MSIX_ENTRY_CONTROL: u64 = 12;
-const MSIX_ENTRY_MASKED: u32 = 1;
-/// MSI-X message control bits (PCI capability, offset +2).
-pub(crate) const MSIX_CONTROL_FUNCTION_MASK: u16 = 1 << 14;
-pub(crate) const MSIX_CONTROL_ENABLE: u16 = 1 << 15;
+pub(crate) use super::msix::{
+    CONTROL_ENABLE as MSIX_CONTROL_ENABLE, CONTROL_FUNCTION_MASK as MSIX_CONTROL_FUNCTION_MASK,
+};
 /// Notify address of queue N is `NOTIFY_OFFSET + N * NOTIFY_OFF_MULTIPLIER`; the multiplier is
 /// advertised in the notify capability and `queue_notify_off` reads back as the queue index.
 pub(crate) const NOTIFY_OFF_MULTIPLIER: u32 = 4;
@@ -609,16 +603,6 @@ pub(crate) struct Transport {
 /// `deferred_kicks` has one bit per queue; no device has more queues than this.
 const MAX_DEFERRED_QUEUES: usize = u64::BITS as usize;
 
-/// One MSI-X table entry. Masked at reset, as the PCI spec requires.
-#[derive(Clone, Copy, Snapshot)]
-struct MsixEntry {
-    address: u64,
-    data: u32,
-    masked: bool,
-    /// The pending bit: the vector fired while masked and has not been delivered.
-    pending: bool,
-}
-
 impl Transport {
     pub fn new(dev: Box<dyn VirtioDev>) -> Self {
         let queue_count = dev.num_queues();
@@ -639,15 +623,7 @@ impl Transport {
             driver_features: 0,
             queue_select: 0,
             msix_control: 0,
-            msix_table: vec![
-                MsixEntry {
-                    address: 0,
-                    data: 0,
-                    masked: true,
-                    pending: false,
-                };
-                queue_count + 1
-            ],
+            msix_table: vec![MsixEntry::RESET; queue_count + 1],
             config_vector: MSI_NO_VECTOR,
             queue_vectors: vec![MSI_NO_VECTOR; queue_count],
             messages: Vec::new(),
@@ -674,38 +650,25 @@ impl Transport {
     /// The guest wrote the capability's message control. Enabling or unmasking the function
     /// delivers what fired in the meantime.
     pub fn set_msix_control(&mut self, control: u16) {
-        self.msix_control = control & (MSIX_CONTROL_ENABLE | MSIX_CONTROL_FUNCTION_MASK);
+        self.msix_control = control & msix::CONTROL_WRITABLE;
         self.flush_pending_vectors();
     }
 
     fn msix_active(&self) -> bool {
-        self.msix_control & MSIX_CONTROL_ENABLE != 0
+        msix::enabled(self.msix_control)
     }
 
-    /// Sends vector `vector`'s message, or latches its pending bit while the entry or the whole
-    /// function is masked.
     fn signal_vector(&mut self, vector: u16) {
-        let function_masked = self.msix_control & MSIX_CONTROL_FUNCTION_MASK != 0;
-        let Some(entry) = self.msix_table.get_mut(vector as usize) else {
-            return;
-        };
-        if entry.masked || function_masked {
-            entry.pending = true;
-        } else {
-            self.messages.push((entry.address, entry.data));
-        }
+        msix::signal(
+            self.msix_control,
+            &mut self.msix_table,
+            vector as usize,
+            &mut self.messages,
+        );
     }
 
     fn flush_pending_vectors(&mut self) {
-        if !self.msix_active() || self.msix_control & MSIX_CONTROL_FUNCTION_MASK != 0 {
-            return;
-        }
-        for entry in &mut self.msix_table {
-            if entry.pending && !entry.masked {
-                entry.pending = false;
-                self.messages.push((entry.address, entry.data));
-            }
-        }
+        msix::flush_pending(self.msix_control, &mut self.msix_table, &mut self.messages);
     }
 
     /// MSI messages the device sent since the last call.
@@ -716,64 +679,20 @@ impl Transport {
     fn msix_read(&self, offset: u64, size: u8) -> u32 {
         let region = offset & !(REGION_SIZE - 1);
         let in_region = offset & (REGION_SIZE - 1);
-        let value = if region == MSIX_PBA_OFFSET {
-            // One bit per vector, packed into qwords.
-            let qword = in_region / 8;
-            let bits = self
-                .msix_table
-                .iter()
-                .enumerate()
-                .filter(|(index, entry)| entry.pending && *index as u64 / 64 == qword)
-                .fold(0u64, |bits, (index, _)| bits | 1 << (index % 64));
-            bits >> (8 * (in_region % 8))
+        if region == MSIX_PBA_OFFSET {
+            msix::read_pending(&self.msix_table, in_region, size)
         } else {
-            let Some(entry) = self.msix_table.get((in_region / MSIX_ENTRY_SIZE) as usize) else {
-                return 0;
-            };
-            let field = in_region % MSIX_ENTRY_SIZE;
-            let (base, word) = match field & !3 {
-                MSIX_ENTRY_ADDRESS_LOW => (MSIX_ENTRY_ADDRESS_LOW, entry.address as u32),
-                MSIX_ENTRY_ADDRESS_HIGH => (MSIX_ENTRY_ADDRESS_HIGH, (entry.address >> 32) as u32),
-                MSIX_ENTRY_DATA => (MSIX_ENTRY_DATA, entry.data),
-                MSIX_ENTRY_CONTROL => (MSIX_ENTRY_CONTROL, entry.masked as u32),
-                _ => return 0,
-            };
-            (word >> (8 * (field - base))) as u64
-        };
-        let mask = if size >= 4 {
-            u32::MAX
-        } else {
-            (1u32 << (8 * size)) - 1
-        };
-        value as u32 & mask
+            msix::read_table(&self.msix_table, in_region, size)
+        }
     }
 
-    /// Table writes are dword accesses (a qword write arrives as two), as the spec requires.
     fn msix_write(&mut self, offset: u64, size: u8, value: u32) {
         let region = offset & !(REGION_SIZE - 1);
         let in_region = offset & (REGION_SIZE - 1);
-        if region != MSIX_TABLE_OFFSET || size != 4 {
-            return;
-        }
-        let Some(entry) = self
-            .msix_table
-            .get_mut((in_region / MSIX_ENTRY_SIZE) as usize)
-        else {
-            return;
-        };
-        match in_region % MSIX_ENTRY_SIZE {
-            MSIX_ENTRY_ADDRESS_LOW => {
-                entry.address = (entry.address & !0xffff_ffff) | value as u64;
-            }
-            MSIX_ENTRY_ADDRESS_HIGH => {
-                entry.address = (entry.address & 0xffff_ffff) | (value as u64) << 32;
-            }
-            MSIX_ENTRY_DATA => entry.data = value,
-            MSIX_ENTRY_CONTROL => {
-                entry.masked = value & MSIX_ENTRY_MASKED != 0;
-                self.flush_pending_vectors();
-            }
-            _ => {}
+        if region == MSIX_TABLE_OFFSET
+            && msix::write_table(&mut self.msix_table, in_region, size, value)
+        {
+            self.flush_pending_vectors();
         }
     }
 
@@ -1179,6 +1098,11 @@ mod tests {
     use super::testutil::*;
     use super::*;
     use crate::dev::guestmem::test_mem;
+    use crate::dev::msix::{
+        ENTRY_ADDRESS_HIGH as MSIX_ENTRY_ADDRESS_HIGH, ENTRY_ADDRESS_LOW as MSIX_ENTRY_ADDRESS_LOW,
+        ENTRY_BYTES as MSIX_ENTRY_SIZE, ENTRY_CONTROL as MSIX_ENTRY_CONTROL,
+        ENTRY_DATA as MSIX_ENTRY_DATA,
+    };
     use crate::dev::vblk::VirtioBlk;
     use crate::disk::Disk;
     use std::sync::{Arc, Mutex};

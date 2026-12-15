@@ -1035,12 +1035,13 @@ pub fn describe(machine: &Machine) -> String {
         let state = if input { "keyboard and tablet" } else { "none" };
         out.push_str(&format!("  input     {state}\n"));
     }
-    let ide = settings.disk_bus == Some(DiskBus::Ide);
     for (index, disk) in settings.disks.iter().enumerate() {
         let mode = if disk.read_only { "ro" } else { "rw" };
-        let name = match ide {
-            true => "ide".to_string(),
-            false => guest_disk_name(index),
+        let name = match settings.disk_bus.unwrap_or_default() {
+            DiskBus::Ide => "ide".to_string(),
+            // A controller per disk, one namespace each.
+            DiskBus::Nvme => format!("nvme{index}n1"),
+            DiskBus::Virtio => guest_disk_name(index),
         };
         out.push_str(&format!(
             "  disk {index}    {name} {} ({mode})\n",

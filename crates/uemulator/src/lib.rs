@@ -43,6 +43,7 @@ mod wisp;
 
 pub use boot::{BootMode, BootState};
 pub use console::ConsoleHandle;
+pub use dev::DiskBus;
 pub use dev::passthrough::{
     GuestRamRegion, PassthroughBar, PassthroughBridge, PassthroughBridgeKind, PassthroughDevice,
     PassthroughLocation,

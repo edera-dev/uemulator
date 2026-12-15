@@ -14,6 +14,8 @@ pub(crate) mod ide;
 pub(crate) mod ioapic;
 pub(crate) mod iommu;
 pub(crate) mod kv;
+pub(crate) mod msix;
+pub(crate) mod nvme;
 pub(crate) mod passthrough;
 pub(crate) mod pci;
 pub(crate) mod pci_topology;
@@ -238,15 +240,27 @@ pub(crate) const INPUT_FUNCTIONS: usize = 2;
 /// tablet, then the entropy source, each in list order. A machine with both a display and input
 /// has the GPU, keyboard and tablet in consecutive slots, as before they could be chosen apart:
 /// installed guests and firmware boot entries remember slot numbers.
+/// Where a machine's disks go (`MachineConfig::disk_bus`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiskBus {
+    /// A virtio-blk function per disk.
+    #[default]
+    Virtio,
+    /// A PIIX IDE controller (`ide.rs`): legacy ports 1F0h and 170h, IRQ 14 and 15, PCI
+    /// 00:14.1, the disks and CD-ROMs as its four devices, what Windows XP drives.
+    Ide,
+    /// An NVMe controller per disk (`nvme.rs`), what Windows 11's inbox `stornvme` drives.
+    Nvme,
+}
+
 #[derive(Default)]
 pub(crate) struct DevConfig {
     pub disks: Vec<Disk>,
     /// CD-ROM images. The BIOS reads them (`cpu::bios`, El Torito and `int 13h` drive E0h);
     /// the guest sees them only with `ide`, as ATAPI drives.
     pub cdroms: Vec<Disk>,
-    /// Puts `disks` and `cdroms` on a PIIX IDE controller (`ide.rs`, at most four between
-    /// them) instead of virtio-blk functions.
-    pub ide: bool,
+    /// The controller `disks` (and with IDE, `cdroms`) hang off.
+    pub disk_bus: DiskBus,
     /// MAC address and the host side of the frame channel, one entry per NIC.
     pub nets: Vec<([u8; 6], NetHandle)>,
     /// One virtio-console function per handle. The UART stays on the `Devices::new` console
@@ -464,13 +478,19 @@ impl Devices {
             }
             virtio_devices.push(Transport::new(Box::new(VirtioConsole::new(handle))));
         }
-        let (ide, cdroms) = if cfg.ide {
-            (Some(ide::Ide::new(cfg.disks, cfg.cdroms)), Vec::new())
-        } else {
-            for disk in cfg.disks {
-                virtio_devices.push(Transport::new(Box::new(VirtioBlk::new(disk))));
+        let mut nvme_disks = Vec::new();
+        let (ide, cdroms) = match cfg.disk_bus {
+            DiskBus::Ide => (Some(ide::Ide::new(cfg.disks, cfg.cdroms)), Vec::new()),
+            DiskBus::Virtio => {
+                for disk in cfg.disks {
+                    virtio_devices.push(Transport::new(Box::new(VirtioBlk::new(disk))));
+                }
+                (None, cfg.cdroms)
             }
-            (None, cfg.cdroms)
+            DiskBus::Nvme => {
+                nvme_disks = cfg.disks;
+                (None, cfg.cdroms)
+            }
         };
         for (mac, handle) in cfg.nets {
             virtio_devices.push(Transport::new(Box::new(VirtioNet::new(mac, handle))));
@@ -540,6 +560,7 @@ impl Devices {
             system_control_port_a: 0,
             reset_control: 0,
             pci: PciHost::new(virtio_devices)
+                .with_nvme(nvme_disks)
                 .with_iommu(cfg.iommu)
                 .with_passthrough(cfg.passthrough)
                 .with_ide(ide.is_some())
@@ -1389,6 +1410,9 @@ impl Devices {
         if let Some(value) = self.pci.usb_mmio_read(phys_addr, size) {
             return Some(value as u64);
         }
+        if let Some(value) = self.pci.nvme_mmio_read(phys_addr, size) {
+            return Some(value);
+        }
         let value = self.pci.mmio_read(phys_addr, size);
         // Reading the ISR register acknowledges the interrupt.
         self.update_pci_irqs();
@@ -1477,6 +1501,20 @@ impl Devices {
             return true;
         }
         let mut messages = Vec::new();
+        if let Some(raise) = self
+            .pci
+            .nvme_mmio_write(phys_addr, size, val, mem, &mut messages)
+        {
+            if let Some(irq) = raise {
+                self.pic.raise(irq);
+            }
+            // A completion queue head doorbell drops the line.
+            self.update_pci_irqs();
+            self.deliver_messages(messages, mem);
+            self.route_iommu_msi(mem);
+            self.route_line_events_with(Some(mem));
+            return true;
+        }
         let result =
             self.pci
                 .mmio_write_collecting(phys_addr, size, val as u32, mem, &mut messages);

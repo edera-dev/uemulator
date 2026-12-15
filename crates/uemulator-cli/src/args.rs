@@ -153,6 +153,18 @@ pub enum DiskBus {
     /// A PIIX IDE controller: ATA disks and ATAPI CD-ROMs, at most four, the first disk primary
     /// master and the first CD-ROM secondary master (what Windows XP and DOS drive)
     Ide,
+    /// An NVMe controller per disk (what Windows 11 drives); CD-ROMs reach only the BIOS
+    Nvme,
+}
+
+impl DiskBus {
+    pub fn library(self) -> uemulator::DiskBus {
+        match self {
+            DiskBus::Virtio => uemulator::DiskBus::Virtio,
+            DiskBus::Ide => uemulator::DiskBus::Ide,
+            DiskBus::Nvme => uemulator::DiskBus::Nvme,
+        }
+    }
 }
 
 /// `--display KIND`: whether the machine has a screen, and which console the guest's shell is on.

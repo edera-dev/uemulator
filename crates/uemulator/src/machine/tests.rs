@@ -1207,7 +1207,7 @@ mod config {
         let config = MachineConfig::new();
         assert!(!config.i8042, "the i8042");
         assert!(!config.vga, "the VGA");
-        assert!(!config.ide, "the IDE controller");
+        assert_eq!(config.disk_bus, DiskBus::Virtio, "the IDE controller");
         assert!(config.cdroms.is_empty());
     }
 

@@ -16,8 +16,8 @@ use crate::dev::kv::SharedKeyValueStore;
 use crate::dev::passthrough::PassthroughDevice;
 use crate::dev::tpm::{STORE_PREFIX, TpmConfig};
 use crate::dev::{
-    DISPLAY_FUNCTIONS, DevConfig, DisplayDevices, EntropyFn, INPUT_FUNCTIONS, MAX_VIRTIO_FUNCTIONS,
-    RngSource,
+    DISPLAY_FUNCTIONS, DevConfig, DiskBus, DisplayDevices, EntropyFn, INPUT_FUNCTIONS,
+    MAX_VIRTIO_FUNCTIONS, RngSource,
 };
 use crate::disk::Disk;
 use crate::display::{self, DisplayHandle, InputHandle};
@@ -231,7 +231,7 @@ pub struct MachineConfig {
     smt: bool,
     disks: Vec<Disk>,
     cdroms: Vec<Disk>,
-    ide: bool,
+    disk_bus: DiskBus,
     i8042: bool,
     vga: bool,
     usb: bool,
@@ -290,7 +290,7 @@ impl Default for MachineConfig {
             smt: true,
             disks: Vec::new(),
             cdroms: Vec::new(),
-            ide: false,
+            disk_bus: DiskBus::Virtio,
             i8042: false,
             usb: false,
             vga: false,
@@ -440,11 +440,11 @@ impl MachineConfig {
         self
     }
 
-    /// Attaches the disks and CD-ROMs to a PIIX IDE controller (legacy ports 1F0h and 170h, IRQ
-    /// 14 and 15; PCI 00:14.1) instead of virtio-blk: the first disk primary master, the first
-    /// CD-ROM secondary master. At most four devices between them.
-    pub fn ide(mut self, on: bool) -> Self {
-        self.ide = on;
+    /// The controller the disks hang off (`DiskBus`), virtio-blk by default. With IDE the
+    /// CD-ROMs join them, the first disk primary master and the first CD-ROM secondary master, at
+    /// most four devices between them; otherwise only the BIOS sees the CD-ROMs.
+    pub fn disk_bus(mut self, bus: DiskBus) -> Self {
+        self.disk_bus = bus;
         self
     }
 
@@ -1089,7 +1089,7 @@ struct RebootImage {
     input: Option<InputHandle>,
     i8042: bool,
     usb: bool,
-    ide: bool,
+    disk_bus: DiskBus,
     vga: bool,
     gpu: Option<GpuLink>,
     /// Set when the machine boots UEFI firmware: that image and handoff replace the kernel.
@@ -1249,7 +1249,7 @@ fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConf
     let devices = DevConfig {
         // Only the BIOS reads CD-ROMs, and verify refuses BIOS boots.
         cdroms: Vec::new(),
-        ide: main.ide,
+        disk_bus: main.disk_bus,
         i8042: main.i8042,
         usb: main.usb,
         vga: main.vga,
@@ -1479,7 +1479,7 @@ impl Vcpu {
                 input: image.input.clone(),
                 i8042: image.i8042,
                 usb: image.usb,
-                ide: image.ide,
+                disk_bus: image.disk_bus,
                 vga: image.vga,
                 acpi_tables: image.bios && image.acpi.is_some(),
             };
@@ -2038,28 +2038,32 @@ impl EmulatedMachine {
         }
         /// Two channels of two devices each.
         const IDE_DEVICES: usize = 4;
-        if cfg.ide && disk_count + cfg.cdroms.len() > IDE_DEVICES {
+        if cfg.disk_bus == DiskBus::Ide && disk_count + cfg.cdroms.len() > IDE_DEVICES {
             return Err(Error::BadConfig(format!(
                 "{} disks and CD-ROMs configured; the IDE controller has room for {IDE_DEVICES}",
                 disk_count + cfg.cdroms.len()
             )));
         }
         let functions = virtio_console_count
-            + if cfg.ide { 0 } else { disk_count }
+            + if cfg.disk_bus == DiskBus::Ide {
+                0
+            } else {
+                disk_count
+            }
             + cfg.net_macs.len()
             + rng.is_some() as usize
             + if has_display { DISPLAY_FUNCTIONS } else { 0 }
             + if has_input { INPUT_FUNCTIONS } else { 0 };
         if functions > MAX_VIRTIO_FUNCTIONS {
             return Err(Error::BadConfig(format!(
-                "{functions} virtio devices configured (consoles, disks, NICs, the display, \
+                "{functions} PCI devices configured (consoles, disks, NICs, the display, \
                  input and the entropy source); the PCI bus has room for {MAX_VIRTIO_FUNCTIONS}"
             )));
         }
         if !cfg.passthrough.is_empty() {
             if functions + cfg.passthrough.len() > MAX_VIRTIO_FUNCTIONS {
                 return Err(Error::BadConfig(format!(
-                    "{functions} virtio devices and {} passed through; the PCI bus has room for \
+                    "{functions} emulated PCI devices and {} passed through; the PCI bus has room for \
                      {MAX_VIRTIO_FUNCTIONS}",
                     cfg.passthrough.len()
                 )));
@@ -2238,7 +2242,7 @@ impl EmulatedMachine {
         let devcfg = DevConfig {
             disks: cfg.disks,
             cdroms: core::mem::take(&mut cfg.cdroms),
-            ide: cfg.ide,
+            disk_bus: cfg.disk_bus,
             nets,
             virtio_consoles,
             iommu: cfg.iommu,
@@ -2291,7 +2295,7 @@ impl EmulatedMachine {
             input: input.clone(),
             i8042: cfg.i8042,
             usb: cfg.usb,
-            ide: cfg.ide,
+            disk_bus: cfg.disk_bus,
             vga: cfg.vga,
             gpu: cfg.gpu.clone(),
             uefi,

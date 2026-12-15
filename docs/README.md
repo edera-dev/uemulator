@@ -74,6 +74,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 - [40-jit-persistence.md](plans/40-jit-persistence.md): the persistent JIT translation cache: content-keyed blocks relocated on load, the file per machine and its size, the CLI, UEFI and Apple settings, warm against cold boots, and why the WebAssembly build has none.
 - [42-legacy-jit.md](plans/42-legacy-jit.md): compiling 16- and 32-bit guest code: JIT modes keyed into the block cache, block ends, addressing, stack and EIP outside 64-bit mode, staged from flat 32-bit protected mode (Windows NT, 32-bit Linux, compatibility mode) to segmented, real and virtual-8086 code.
 - [43-usb.md](plans/43-usb.md): USB 2.0 for an absolute pointer and a keyboard: an EHCI controller with a HID keyboard and tablet, `--usb`, and the `modern` base's input (in progress).
+- [44-windows-11.md](plans/44-windows-11.md): Windows 11 on the modern base: NVMe disks (`--disk-bus nvme`), a SATA DVD drive, an e1000e NIC and firmware drivers for them (in progress).
 - [30-gdb-stub.md](plans/30-gdb-stub.md): the GDB remote stub, a sans-I/O protocol engine in the library that gdb and lldb attach to.
 - [`CLAUDE.md`](../CLAUDE.md): the project's test rules and the real-guest checks to run after touching particular subsystems.
 

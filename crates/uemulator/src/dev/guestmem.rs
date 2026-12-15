@@ -342,7 +342,6 @@ impl<'a> GuestMem<'a> {
         self.try_read_u64(phys_addr).unwrap_or(0)
     }
 
-    #[cfg(test)]
     pub fn try_read_u64(&self, phys_addr: u64) -> Option<u64> {
         let mut bytes = [0u8; 8];
         self.read(phys_addr, &mut bytes)
