@@ -1049,3 +1049,24 @@ fn a_task_with_its_t_bit_set_traps_before_its_first_instruction() {
     assert_ne!(h.cpu.dr[6] & DR6_TASK_SWITCH, 0);
     assert_eq!(h.cpu.gpr[RAX], 0);
 }
+
+/// bt/bts/btr/btc with a register offset move the address by the offset's words or dwords, and
+/// the moved address wraps at the address size like any effective address: 64 KiB with 16-bit
+/// addressing, 4 GiB with 32-bit (it used to run past the segment limit and raise #GP).
+#[test]
+fn a_bit_test_register_offset_wraps_at_the_address_size() {
+    const WRAPPED_16: u64 = 0xfff0;
+    const WRAPPED_32: u64 = 0x70;
+    // mov bx, 0x10; mov ax, -0x100; bts word ptr [bx], ax; hlt: 0x10 - 0x20 is 0xfff0
+    let mut h = Harness::real(&[0xbb, 0x10, 0x00, 0xb8, 0x00, 0xff, 0x0f, 0xab, 0x07, 0xf4]);
+    let before = h.read(WRAPPED_16, 2);
+    h.run_to_halt();
+    assert_eq!(h.read(WRAPPED_16, 2), [before[0] | 1, before[1]]);
+    // mov ebx, 0xfffffff0; mov eax, 0x400; bts dword ptr [ebx], eax; hlt: 0xfffffff0 + 0x80
+    let mut h = prot(&[
+        0xbb, 0xf0, 0xff, 0xff, 0xff, 0xb8, 0x00, 0x04, 0x00, 0x00, 0x0f, 0xab, 0x03, 0xf4,
+    ]);
+    let before = dword(&h, WRAPPED_32);
+    halted(&mut h);
+    assert_eq!(dword(&h, WRAPPED_32), before | 1);
+}
