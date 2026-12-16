@@ -482,6 +482,12 @@ pub fn init() {
         guids::SIMPLE_TEXT_OUTPUT,
         (OUTPUT.get() as *mut SimpleTextOutput).cast(),
     );
+    // Windows' boot library reads the console handle's device path before it picks a console;
+    // without one its boot manager and loader stayed in text mode, never asked for GOP, handed
+    // the kernel no framebuffer, and Setup ran on a black screen.
+    let path = crate::devicepath::DevicePath::new().vendor_hardware(guids::UEMULATOR_CONSOLE);
+    let path = alloc::boxed::Box::leak(path.as_bytes().to_vec().into_boxed_slice());
+    let _ = protocols::install(handle, guids::DEVICE_PATH, path.as_mut_ptr().cast());
     let system = SYSTEM_TABLE.get();
     system.console_in_handle = handle;
     system.con_in = INPUT.get();
