@@ -216,13 +216,22 @@ pub(crate) struct PciHost {
 /// may move it.
 const USB_BAR: u64 = MMIO_BASE + MAX_VIRTIO_FUNCTIONS as u64 * BAR_SIZE;
 /// Where passthrough BARs go: the PCI window above the virtio BARs and the EHCI's page, so a
-/// machine without USB places them exactly as one with it, and below the e1000e BARs.
+/// machine without USB places them exactly as one with it. It ends at the PCI window's end, or
+/// below the e1000e BARs when the machine has e1000e NICs (`passthrough_window_end`).
 const PASSTHROUGH_WINDOW_START: u64 = USB_BAR + usb::ehci::MMIO_BYTES;
-const PASSTHROUGH_WINDOW_END: u64 = E1000E_WINDOW_START;
 /// The e1000e register BARs, back to back at the top of the PCI window, naturally aligned: the
 /// top 8 MiB, room for more NICs than the bus has slots.
 const E1000E_WINDOW_BYTES: u64 = 0x80_0000;
 const E1000E_WINDOW_START: u64 = MMIO_BASE + PCI_MMIO_WINDOW_BYTES - E1000E_WINDOW_BYTES;
+/// Where the passthrough window ends: only a machine with e1000e NICs gives up the window's top
+/// for their BARs, so one without places passthrough BARs as it would without e1000e at all.
+const fn passthrough_window_end(e1000e_nics: usize) -> u64 {
+    if e1000e_nics == 0 {
+        MMIO_BASE + PCI_MMIO_WINDOW_BYTES
+    } else {
+        E1000E_WINDOW_START
+    }
+}
 const _: () = assert!(
     E1000E_WINDOW_START >= PASSTHROUGH_WINDOW_START
         && E1000E_WINDOW_START + MAX_VIRTIO_FUNCTIONS as u64 * super::e1000e::BAR_BYTES
@@ -280,11 +289,11 @@ pub(crate) struct BarPlacer {
 }
 
 impl BarPlacer {
-    pub fn new() -> BarPlacer {
+    pub fn new(e1000e_nics: usize) -> BarPlacer {
         BarPlacer {
             low: WindowCursor {
                 next: PASSTHROUGH_WINDOW_START,
-                end: PASSTHROUGH_WINDOW_END,
+                end: passthrough_window_end(e1000e_nics),
             },
             high: WindowCursor {
                 next: HIGH_MMIO_BASE,
@@ -338,6 +347,7 @@ impl PassthroughLayout {
     pub fn new(
         devices: &mut [Box<dyn PassthroughDevice>],
         virtio_functions: usize,
+        e1000e_nics: usize,
     ) -> Result<PassthroughLayout, String> {
         let locations: Vec<_> = devices.iter_mut().map(|device| device.location()).collect();
         let topology = Topology::plan(&locations);
@@ -361,7 +371,7 @@ impl PassthroughLayout {
             topology,
             addresses,
         };
-        let mut placer = BarPlacer::new();
+        let mut placer = BarPlacer::new(e1000e_nics);
         layout.place_bus(0, devices, &mut placer)?;
         Ok(layout)
     }
@@ -882,7 +892,7 @@ impl PciHost {
             return self;
         }
         let emulated = self.emulated_before_e1000e() + self.e1000e.len();
-        let Ok(layout) = PassthroughLayout::new(&mut devices, emulated) else {
+        let Ok(layout) = PassthroughLayout::new(&mut devices, emulated, self.e1000e.len()) else {
             return self;
         };
         let topology = &layout.topology;

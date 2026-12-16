@@ -753,8 +753,9 @@ impl PassthroughFunction {
 pub(crate) fn check(
     devices: &mut [Box<dyn PassthroughDevice>],
     virtio_functions: usize,
+    e1000e_nics: usize,
 ) -> Result<(), String> {
-    super::pci::PassthroughLayout::new(devices, virtio_functions).map(|_| ())
+    super::pci::PassthroughLayout::new(devices, virtio_functions, e1000e_nics).map(|_| ())
 }
 
 impl PassthroughFunction {
@@ -930,7 +931,7 @@ mod tests {
 
     fn function() -> (PassthroughFunction, Arc<Mutex<Seen>>) {
         let (device, seen) = FakeDevice::new();
-        let mut placer = crate::dev::pci::BarPlacer::new();
+        let mut placer = crate::dev::pci::BarPlacer::new(0);
         let function =
             PassthroughFunction::new(Box::new(device), (0, DEVFN), &mut |bar| placer.place(bar))
                 .unwrap();
@@ -1259,11 +1260,11 @@ mod tests {
         let (mut device, _) = FakeDevice::new();
         device.config[CFG_HEADER_TYPE] = 0x81;
         let mut devices: Vec<Box<dyn PassthroughDevice>> = vec![Box::new(device)];
-        assert!(check(&mut devices, 0).unwrap_err().contains("endpoints"));
+        assert!(check(&mut devices, 0, 0).unwrap_err().contains("endpoints"));
         let (mut device, _) = FakeDevice::new();
         device.config[CFG_HEADER_TYPE] = 0x80;
         let mut devices: Vec<Box<dyn PassthroughDevice>> = vec![Box::new(device)];
-        assert!(check(&mut devices, 0).is_ok());
+        assert!(check(&mut devices, 0, 0).is_ok());
         let (mut device, _) = FakeDevice::new();
         device.bars[2] = Some(PassthroughBar {
             size: 0x3000,
@@ -1271,7 +1272,7 @@ mod tests {
             prefetchable: false,
         });
         let mut devices: Vec<Box<dyn PassthroughDevice>> = vec![Box::new(device)];
-        assert!(check(&mut devices, 0).unwrap_err().contains("BAR 2"));
+        assert!(check(&mut devices, 0, 0).unwrap_err().contains("BAR 2"));
     }
 
     #[test]
@@ -1283,9 +1284,31 @@ mod tests {
             prefetchable: true,
         });
         let mut devices: Vec<Box<dyn PassthroughDevice>> = vec![Box::new(device)];
-        assert!(check(&mut devices, 0).unwrap_err().contains("do not fit"));
+        assert!(
+            check(&mut devices, 0, 0)
+                .unwrap_err()
+                .contains("do not fit")
+        );
         let (device, _) = FakeDevice::new();
         let mut devices: Vec<Box<dyn PassthroughDevice>> = vec![Box::new(device)];
-        assert!(check(&mut devices, 0).is_ok());
+        assert!(check(&mut devices, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn only_a_machine_with_e1000e_nics_gives_up_the_top_of_the_window() {
+        // 256 MiB lands at 0xD000_0000 and ends at the window's end, so it fits only while no
+        // e1000e BARs take the window's top 8 MiB.
+        let big = || {
+            let (mut device, _) = FakeDevice::new();
+            device.bars[2] = Some(PassthroughBar {
+                size: 256 << 20,
+                is_64bit: false,
+                prefetchable: false,
+            });
+            let devices: Vec<Box<dyn PassthroughDevice>> = vec![Box::new(device)];
+            devices
+        };
+        assert!(check(&mut big(), 0, 0).is_ok());
+        assert!(check(&mut big(), 0, 1).unwrap_err().contains("do not fit"));
     }
 }
