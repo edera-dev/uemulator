@@ -231,10 +231,14 @@ macro_rules! isr_stubs {
                 isr_stubs!(@push $kind $vector),
                 "jmp isr_common",
             )*
+            // In writable data, not .text: its entries are absolute addresses that
+            // `SetVirtualAddressMap` relocates (`relocate.rs`), and .text is mapped read-only.
+            ".pushsection .data.isr_table, \"aw\"",
             ".p2align 3",
             ".global ISR_TABLE",
             "ISR_TABLE:",
             $(concat!(".quad isr", $vector),)*
+            ".popsection",
             "isr_common:",
             "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
             "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14",

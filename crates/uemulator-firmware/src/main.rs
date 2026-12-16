@@ -27,6 +27,7 @@ mod memory_map;
 mod mtrr;
 mod pci_access;
 mod pe;
+mod relocate;
 mod secure_boot;
 mod smbios;
 mod sync;

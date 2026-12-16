@@ -180,7 +180,49 @@ extern "efiapi" fn set_virtual_address_map(
         system.runtime_services = converted as *mut RuntimeServices;
     }
     tables::seal_all();
+    // Last: from here on every pointer the image holds is a virtual address, unmapped until this
+    // call returns (the OS calls it in physical mode).
+    relocate_image(virtual_map);
     SUCCESS
+}
+
+unsafe extern "C" {
+    static __image_start: u8;
+    static __image_end: u8;
+    static __rela_start: u8;
+    static __rela_end: u8;
+}
+
+/// Moves the image's absolute addresses (`relocate.rs`) to where the runtime region containing
+/// it now lives. The image is one runtime descriptor (`memory.rs`), so one distance moves it;
+/// an OS that left it out of the map keeps it where it is.
+fn relocate_image(virtual_map: &VirtualMap) {
+    let (image_start, image_end, table) = unsafe {
+        let start = &raw const __rela_start;
+        let length = (&raw const __rela_end).offset_from(start) as usize;
+        (
+            (&raw const __image_start) as u64,
+            (&raw const __image_end) as u64,
+            core::slice::from_raw_parts(start, length),
+        )
+    };
+    let Some(region) = virtual_map.entries[..virtual_map.count]
+        .iter()
+        .find(|entry| entry.physical <= image_start && image_end <= entry.physical + entry.bytes)
+    else {
+        return;
+    };
+    let delta = region.virtual_start.wrapping_sub(region.physical);
+    if delta == 0 {
+        return;
+    }
+    // Checked before any word is written; the build links nothing else (`build.rs`).
+    let Ok(words) = crate::relocate::moved_words(table, image_start, image_end, delta) else {
+        return;
+    };
+    for (address, value) in words {
+        unsafe { (address as *mut u64).write_volatile(value) };
+    }
 }
 
 /// The function pointers of the runtime services table as plain words, past the header.
