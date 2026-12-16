@@ -198,6 +198,21 @@ fn fadt_describes_the_pm_blocks_reset_register_and_starts_acpi_enabled() {
     assert_eq!(u64_at(fadt, 212), PM_TIMER_BASE as u64);
 }
 
+/// Windows reads the extended blocks of a revision 5+ FADT only, and bug checks with
+/// HAL_INITIALIZATION_FAILED (0x5C, 0x8200, from `pmregs.c`) when a block's access size is
+/// narrower than its registers: PM1 status, enable and control are 16-bit, the timer 32-bit.
+/// An access size of 0 ("undefined") counts as a byte.
+#[test]
+fn fadt_pm_blocks_give_the_access_size_of_their_registers() {
+    const ACCESS_WORD: u8 = 2;
+    const ACCESS_DWORD: u8 = 3;
+    let ram = ram_with_tables(&config(1, 0, false));
+    let fadt = find(&ram, "FACP");
+    assert_eq!(&fadt[148..152], [1, 32, 0, ACCESS_WORD], "X_PM1a_EVT_BLK");
+    assert_eq!(&fadt[172..176], [1, 16, 0, ACCESS_WORD], "X_PM1a_CNT_BLK");
+    assert_eq!(&fadt[208..212], [1, 32, 0, ACCESS_DWORD], "X_PM_TMR_BLK");
+}
+
 #[test]
 fn fadt_points_at_a_dsdt_and_a_facs_that_exist() {
     let ram = ram_with_tables(&config(1, 0, false));
