@@ -1011,6 +1011,13 @@ impl Settings {
                 .iter()
                 .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone())),
         );
+        // One machine's NICs share a model, and the line's NICs decide it: the ones the machine
+        // already has take the first added NIC's model.
+        if let Some(added) = hardware.nics.first() {
+            for nic in &mut self.networks {
+                nic.model = added.model;
+            }
+        }
         self.networks.extend(hardware.nics.iter().cloned());
         self.consoles.extend(hardware.console.iter().copied());
     }

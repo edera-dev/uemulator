@@ -2095,6 +2095,11 @@ impl EmulatedMachine {
                  input and the entropy source); the PCI bus has room for {MAX_VIRTIO_FUNCTIONS}"
             )));
         }
+        let e1000e_nics = if cfg.nic_model == NicModel::E1000e {
+            cfg.net_macs.len()
+        } else {
+            0
+        };
         if !cfg.passthrough.is_empty() {
             if functions + cfg.passthrough.len() > MAX_VIRTIO_FUNCTIONS {
                 return Err(Error::BadConfig(format!(
@@ -2110,7 +2115,7 @@ impl EmulatedMachine {
                         .into(),
                 ));
             }
-            crate::dev::passthrough::check(&mut cfg.passthrough, functions)
+            crate::dev::passthrough::check(&mut cfg.passthrough, functions, e1000e_nics)
                 .map_err(Error::BadConfig)?;
         }
         // The bus 0 slots mirrored passthrough paths take, which the virtio functions and the
@@ -2118,7 +2123,7 @@ impl EmulatedMachine {
         let passthrough_root_slots = if cfg.passthrough.is_empty() {
             0
         } else {
-            crate::dev::pci::PassthroughLayout::new(&mut cfg.passthrough, functions)
+            crate::dev::pci::PassthroughLayout::new(&mut cfg.passthrough, functions, e1000e_nics)
                 .map_or(0, |layout| layout.topology.root_slots)
         };
         let mut cmdline = cfg.cmdline.clone().unwrap_or_else(|| {

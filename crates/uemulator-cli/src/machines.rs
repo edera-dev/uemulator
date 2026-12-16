@@ -277,6 +277,18 @@ fn change_hypervisor(
     Ok(args.hypervisor.clone())
 }
 
+/// Refuses NICs of more than one model, which no boot of the machine could take: the library
+/// gives every NIC one model, so `quick boot` would fail on every run of what was saved.
+fn refuse_mixed_nics(settings: &Settings) -> Result<(), String> {
+    let mut models = settings.networks.iter().map(|nic| nic.model);
+    match models.next() {
+        Some(first) if models.any(|model| model != first) => {
+            Err("--network: a machine's NICs must all be the same model".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Refuses a CD-ROM nothing would read. The BIOS reads a disc on any bus; the UEFI firmware
 /// reads one on the AHCI controller, where `--disk-bus sata` and `nvme` put CD-ROMs, but not on
 /// IDE or beside virtio disks. A distro's installer boots as a kernel, which sees a disc only on a
@@ -474,6 +486,7 @@ pub fn create(
             );
         }
         refuse_unseen_cdroms(&machine.settings, machine.firmware, machine.install)?;
+        refuse_mixed_nics(&machine.settings)?;
         // The netboot kernels are signed by their distros' keys, if at all, never by one in the
         // db Secure Boot enrolls, so the firmware would refuse the installer at every boot.
         if install.is_some() && machine.settings.secure_boot {
@@ -531,6 +544,7 @@ pub fn edit(
     let mut probe = machine.settings.clone();
     probe.add(hardware, linux, Vec::new());
     refuse_unseen_cdroms(&probe, machine.firmware, machine.install)?;
+    refuse_mixed_nics(&probe)?;
     let disks = persist_disks(&machine.dir, &hardware.disk_steps)?;
     machine.settings.add(hardware, linux, disks);
     if let Some(source) = &new_hypervisor {
@@ -1530,6 +1544,39 @@ mod tests {
                 link: Some(NetLink::Udp("a,b".into()))
             }]
         );
+    }
+
+    #[test]
+    fn adding_an_e1000e_nic_gives_the_machines_other_nics_its_model() {
+        let home = TempDir::new("machines-edit-nic-model");
+        create_machine(home.path(), &["--network", "virtio"]);
+        let edited = edit_with(home.path(), &["--network", "e1000e"], None).unwrap();
+        let models: Vec<_> = edited
+            .machine
+            .settings
+            .networks
+            .iter()
+            .map(|n| n.model)
+            .collect();
+        assert_eq!(models, vec![NetModel::E1000e, NetModel::E1000e]);
+        assert_eq!(load(home.path(), "m").unwrap().settings.networks.len(), 2);
+    }
+
+    #[test]
+    fn a_line_mixing_nic_models_is_refused_and_saves_nothing() {
+        let home = TempDir::new("machines-edit-nic-mix");
+        create_machine(home.path(), &["--network", "virtio"]);
+        let error = edit_with(
+            home.path(),
+            &["--network", "virtio", "--network", "e1000e"],
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("same model"), "{error}");
+        let saved = load(home.path(), "m").unwrap().settings.networks;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].model, NetModel::Virtio);
     }
 
     #[test]
