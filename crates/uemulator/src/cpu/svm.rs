@@ -625,10 +625,13 @@ impl Svm {
 /// store to a page that became code while it was out skips `code_written`.
 pub(crate) struct ParkedTlb {
     pub(crate) entries: Vec<TlbEntry>,
-    /// `Cpu::tlb_filled`, `Cpu::tlb_global` and `Cpu::tlb_large` for `entries`.
+    /// `Cpu::tlb_filled`, `Cpu::tlb_global`, `Cpu::tlb_large` and `Cpu::tlb_needs_ac` (with
+    /// `tlb_holds_ac_translations`) for `entries`.
     filled: Vec<u64>,
     global: Vec<u64>,
     large: Vec<u64>,
+    needs_ac: Vec<u64>,
+    holds_ac_translations: bool,
     large_regions: LargeRegions,
     pub(crate) large_pages: [LargePage; LARGE_PAGE_CACHE_ENTRIES],
     owner: TlbOwner,
@@ -820,6 +823,8 @@ impl ParkedTlb {
             filled: vec![0; TLB_FILLED_WORDS],
             global: vec![0; TLB_FILLED_WORDS],
             large: vec![0; TLB_FILLED_WORDS],
+            needs_ac: vec![0; TLB_FILLED_WORDS],
+            holds_ac_translations: false,
             large_regions: LargeRegions::EMPTY,
             large_pages: [LARGE_PAGE_EMPTY; LARGE_PAGE_CACHE_ENTRIES],
             owner: TlbOwner::Nobody,
@@ -1089,6 +1094,11 @@ impl Cpu {
         core::mem::swap(&mut self.tlb_filled, &mut parked.filled);
         core::mem::swap(&mut self.tlb_global, &mut parked.global);
         core::mem::swap(&mut self.tlb_large, &mut parked.large);
+        core::mem::swap(&mut self.tlb_needs_ac, &mut parked.needs_ac);
+        core::mem::swap(
+            &mut self.tlb_holds_ac_translations,
+            &mut parked.holds_ac_translations,
+        );
         core::mem::swap(&mut self.tlb_large_regions, &mut parked.large_regions);
         core::mem::swap(&mut self.large_pages, &mut parked.large_pages);
         self.set_cpl(self.cpl);

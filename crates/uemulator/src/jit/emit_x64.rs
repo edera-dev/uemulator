@@ -506,6 +506,9 @@ const SEG_SIZE: i32 = size_of::<Seg>() as i32;
 const GS_BASE: i32 = SEG_BASE + SEG_SIZE * SEG_GS as i32;
 const KGSBASE: i32 = offset_of!(Cpu, kgsbase) as i32;
 const CPL: i32 = offset_of!(Cpu, cpl) as i32;
+/// `Cpu::tlb_holds_ac_translations`: inline `clac` hands over to the interpreter while it is set
+/// (`Cpu::forget_ac_translations`).
+const TLB_HOLDS_AC: i32 = offset_of!(Cpu, tlb_holds_ac_translations) as i32;
 const SHADOW_STACK_ON: i32 = offset_of!(Cpu, shadow_stack_on) as i32;
 const SSP: i32 = (offset_of!(Cpu, cet) + offset_of!(Cet, ssp)) as i32;
 /// Bytes a near call pushes on the shadow stack in 64-bit mode, the only mode compiled.
@@ -4709,10 +4712,16 @@ impl<'a> Gen<'a> {
     /// swapgs, clac, stac or cli, inline at CPL 0. At any other CPL (or, for cli, CPL > IOPL,
     /// which CPL 0 never is) the out-of-line interpreter fallback raises #GP or #UD. None of the
     /// four can be intercepted by an SVM guest's host, so a nested guest runs them here too.
+    /// clac also goes out of line while the TLB holds translations only AC allows, for the
+    /// interpreter to empty them (`Cpu::forget_ac_translations`).
     fn ring0_system(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         self.a.cmp_m8_imm(mem(CPU, CPL), 0);
         self.a.jcc(NE, slow);
+        if insn.op == 0x101 && insn.modrm == MODRM_CLAC {
+            self.a.cmp_m8_imm(mem(CPU, TLB_HOLDS_AC), 0);
+            self.a.jcc(NE, slow);
+        }
         if insn.op == 0x101 && insn.modrm == MODRM_SWAPGS {
             self.a.ld(SCRATCH_A, mem(CPU, GS_BASE));
             self.a.ld(SCRATCH_B, mem(CPU, KGSBASE));

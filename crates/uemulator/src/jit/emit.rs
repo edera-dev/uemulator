@@ -167,6 +167,9 @@ const SEG_SELECTOR_OFFSET: u32 = (offset_of!(Cpu, seg) + offset_of!(Seg, sel)) a
 const GS_BASE_OFFSET: u32 = SEG_BASE_OFFSET + SEG_STRIDE * SEG_GS as u32;
 const KGSBASE_OFFSET: u32 = offset_of!(Cpu, kgsbase) as u32;
 const CPL_OFFSET: u32 = offset_of!(Cpu, cpl) as u32;
+/// `Cpu::tlb_holds_ac_translations`: inline `clac` and `popf` hand over to the interpreter while
+/// it is set, which empties those TLB entries once AC is clear (`Cpu::forget_ac_translations`).
+const TLB_HOLDS_AC_OFFSET: u32 = offset_of!(Cpu, tlb_holds_ac_translations) as u32;
 const INTERRUPT_SHADOW_OFFSET: u32 = offset_of!(Cpu, interrupt_shadow) as u32;
 const MULTI_OFFSET: u32 = offset_of!(Cpu, multi) as u32;
 const PKRU_OFFSET: u32 = offset_of!(Cpu, pkru) as u32;
@@ -3558,6 +3561,9 @@ impl<'a> Gen<'a> {
     fn pushf(&mut self, insn_index: u32, rip: u64) -> bool {
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         self.exit_to_interpreter_in_svm_guest(slow);
+        // It may clear AC, which must empty the TLB's `tlb_needs_ac` entries.
+        self.asm.ldrb(SCRATCH_A, CPU, TLB_HOLDS_AC_OFFSET);
+        self.asm.cbnz(SCRATCH_A, slow, false);
         self.materialize_flags();
         let slot = self.stack_slot();
         self.load_gpr(ADDRESS, RSP);
@@ -5802,10 +5808,16 @@ impl<'a> Gen<'a> {
     /// swapgs, clac, stac or cli, inline at CPL 0. At any other CPL (or, for cli, CPL > IOPL,
     /// which CPL 0 never is) the out-of-line interpreter fallback raises #GP or #UD. None of the
     /// four can be intercepted by an SVM guest's host, so a nested guest runs them here too.
+    /// clac also goes out of line while the TLB holds translations only AC allows, for the
+    /// interpreter to empty them (`Cpu::forget_ac_translations`).
     fn ring0_system(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
         let (entry, resume) = self.exec_fallback(insn_index, rip);
         self.asm.ldrb(SCRATCH_A, CPU, CPL_OFFSET);
         self.asm.cbnz(SCRATCH_A, entry, false);
+        if insn.op == 0x101 && insn.modrm == MODRM_CLAC {
+            self.asm.ldrb(SCRATCH_A, CPU, TLB_HOLDS_AC_OFFSET);
+            self.asm.cbnz(SCRATCH_A, entry, false);
+        }
         if insn.op == 0x101 && insn.modrm == MODRM_SWAPGS {
             self.asm.ldr(SCRATCH_A, CPU, GS_BASE_OFFSET);
             self.asm.ldr(SCRATCH_B, CPU, KGSBASE_OFFSET);

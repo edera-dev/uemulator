@@ -1422,6 +1422,12 @@ impl Cpu {
     /// pushed return address is right. Opcodes are `Insn::op`: one-byte opcodes as is, `0f xx` as
     /// `0x1xx`.
     pub fn exec(&mut self, i: &Insn) -> ExecResult<()> {
+        let result = self.exec_instruction(i);
+        self.forget_ac_translations();
+        result
+    }
+
+    fn exec_instruction(&mut self, i: &Insn) -> ExecResult<()> {
         if self.debug.debugctl & super::debug::DEBUGCTL_BUS_LOCK_DETECT != 0
             && !self.debug.watch_accesses
             && Self::is_locked(i)

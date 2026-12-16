@@ -1,6 +1,6 @@
 # Windows 11 on the modern base: NVMe, SATA, e1000e and a bootable install disc
 
-**Status:** in progress (W1 to W5 done; W6: Windows 11 Setup (build 26300) boots from the ISO, reads its install image and stops at the license terms, which a person accepts; disk selection and the install not yet checked).
+**Status:** in progress (W1 to W5 done; W6: Windows 11 Setup (build 26300) boots from the ISO, lists the NVMe disk, installs Windows 11 Pro to it through its reboots, and the installed system boots from NVMe to the first-run setup's country page; the desktop and the network not yet checked).
 
 Goal: `quick create win11 --base modern --cdrom Win11.iso` boots the Windows 11 installer through the UEFI firmware with Secure Boot and the TPM, setup lists an NVMe disk at its disk selection, installs to it, and the installed system boots from it and gets an address over the NAT. This is M8 of `41-windows-xp.md`: the modern base's disks are NVMe, its install disc is a SATA DVD drive on an AHCI controller, and its NIC is an e1000e.
 
@@ -34,6 +34,9 @@ Windows 11 Setup from the ISO on the modern base, in the order the failures came
 - Bug check 0x1E, an execute fault at a low address: Windows calls runtime services at the address `SetVirtualAddressMap` gave them with the physical one unmapped, and the firmware was linked at a fixed address. It is now a static PIE that relocates itself in that call (`uemulator-firmware/src/relocate.rs`, `docs/plans/19-uefi-firmware.md`).
 - A black screen: Windows' boot library opens `ConsoleOutHandle`'s device path and, without one, stays in text mode, never asks for GOP and gives the kernel no framebuffer, so Setup ran unseen. The console handle has a vendor-hardware device path and GOP now.
 - "A media driver your computer needs is missing": the PCI root bridge had problem 12 (`STATUS_CONFLICTING_ADDRESSES`) because COM1, the RTC, the PIC, the PIT and the PNP0C02 resources were its siblings in `\_SB` while claiming ports inside its I/O window; Windows arbitrates the windows against siblings, Linux does not. They are PCI0's children now (`acpi/dsdt.rs`). Found by reading the root bridge's `DEVICE_NODE` out of guest RAM: its problem code and status sit beside its state history.
+
+- No disk at Setup's disk selection: `pci.sys` failed the NVMe controller to start (problem 10, `STATUS_DEVICE_ENUMERATION_ERROR`) before `stornvme` touched a register, because its PCI Express capability said Endpoint (type 0), which belongs below a root port. On the root bus a function is a Root Complex Integrated Endpoint (type 9, no link registers), as QEMU makes its own; NVMe and e1000e say so now (`dev/pci.rs` checks every root-bus function).
+- Slow: Windows copies every user buffer with SMAP on and AC set, and the soft TLB never cached a supervisor access to a user page while SMAP was on, so four page walks in five during the install were those. They are cached while AC is set and emptied when it clears (`docs/plans/03-cpu.md`, SMEP/SMAP).
 
 With those, Setup draws, takes the USB keyboard (the firmware reads it too, below), reads `install.wim` from the SATA DVD and lists its editions. Debugging aids that found these: the GDB stub (a hardware breakpoint on `KeBugCheckEx` at `LSTAR - KiSystemCall64`'s offset, `monitor translate`), walking the System process's threads for their kernel stacks, and searching guest RAM for device instance paths. One earlier run ended in a guest triple fault some time after Setup was idle, under a debugging build; it has not come back since and is not understood.
 

@@ -478,7 +478,8 @@ const GPRS_PER_DUMP_LINE: usize = 4;
 /// `#[repr(C)]` keeps declaration order: the JIT writes `lazy_op` and `lazy_size` with one
 /// 16-bit store, so `lazy_size` must directly follow `lazy_op`. Every other field the JIT
 /// touches (`gpr`, `rip`, `icount`, `block_exit_requested`, `prepaid_icount`, `lazy_dst`,
-/// `lazy_src`, `seg[].base`, `tlb_active_base`) is found with `offset_of!`.
+/// `lazy_src`, `seg[].base`, `tlb_active_base`, `tlb_holds_ac_translations`) is found with
+/// `offset_of!`.
 #[repr(C)]
 #[derive(Snapshot)]
 pub(crate) struct Cpu {
@@ -508,6 +509,11 @@ pub(crate) struct Cpu {
     /// can execute stale instructions; `step_block` clears it.
     #[snapshot(skip)]
     pub block_exit_requested: bool,
+    /// Whether `tlb_needs_ac` may have a bit set. Generated code reads it (inline `clac` and
+    /// `popf` leave for the interpreter while it is set), so it sits here, within reach of an
+    /// aarch64 `ldrb` offset.
+    #[snapshot(skip)]
+    pub tlb_holds_ac_translations: bool,
     /// `shadow_stack_active()` as of entering the running chain of JIT blocks, which generated
     /// near calls and returns test to decide whether to touch the shadow stack. `step_block`
     /// sets it; within a chain it cannot go stale because everything that changes the answer
@@ -691,6 +697,13 @@ pub(crate) struct Cpu {
     /// Where the `tlb_large` entries may be; it swaps with them (`svm::ParkedTlb`).
     #[snapshot(skip)]
     pub tlb_large_regions: LargeRegions,
+    /// The slots of `tlb_filled` holding a supervisor translation of a user page that SMAP allows
+    /// only because EFLAGS.AC is set (`Cpu::translate`). AC changes without a TLB flush, so
+    /// every path that clears it must empty them (`forget_ac_translations`), or a kernel access
+    /// after `clac` skips the #PF. Never set without the `tlb_filled` bit, never global.
+    #[snapshot(skip)]
+    pub tlb_needs_ac: Vec<u64>,
+
     #[snapshot(skip)]
     pub decode_cache: Vec<DecodeCacheEntry>,
     /// Bumping it invalidates the whole decode cache at once. Starts at 1 so the zeroed
@@ -1123,6 +1136,8 @@ impl Cpu {
             tlb_global: vec![0; TLB_FILLED_WORDS],
             tlb_large: vec![0; TLB_FILLED_WORDS],
             tlb_large_regions: LargeRegions::EMPTY,
+            tlb_needs_ac: vec![0; TLB_FILLED_WORDS],
+            tlb_holds_ac_translations: false,
             ram_base: 0,
             decode_cache: if has_machine_state {
                 vec![

@@ -919,13 +919,15 @@ impl Cpu {
                 .dirty_log()
                 .mark((page_pa >> PAGE_SHIFT) as usize);
         }
-        // A supervisor access to a user page is never cached while SMEP or SMAP is on: whether it
-        // is allowed depends on EFLAGS.AC (SMAP), which changes without any TLB flush (stac,
-        // clac, popf), and a cached entry would let a later access skip the check.
-        let uncacheable = !user
-            && walk_flags & TLB_FLAG_USER != 0
-            && self.cr4 & (CR4_SMEP | CR4_SMAP) != 0
-            && self.paging_mode() != PagingMode::Off;
+        // A supervisor access to a user page: SMEP refuses fetches whatever AC is, so the exec
+        // tag is withheld; SMAP allows data accesses only while EFLAGS.AC is set, so the entry
+        // is cached only then and recorded in `tlb_needs_ac`, which every path clearing AC
+        // empties. Windows copies every user buffer under stac, and leaving these uncached made
+        // four walks in five of its installer's.
+        let supervisor_on_user_page =
+            !user && walk_flags & TLB_FLAG_USER != 0 && self.paging_mode() != PagingMode::Off;
+        let needs_ac = supervisor_on_user_page && self.cr4 & CR4_SMAP != 0;
+        let uncacheable = needs_ac && self.eflags & AC == 0;
         // Only RAM-backed pages are cached; MMIO has no host pointer to put in `addend`.
         if self.ram.contains(page_pa, 1) && !uncacheable {
             let write_protect = self.cr0 & CR0_WP != 0;
@@ -953,7 +955,9 @@ impl Cpu {
                 if key_rights & PKRU_ACCESS_DISABLE == 0 {
                     refilled.tag_r = page;
                 }
-                if walk_flags & TLB_FLAG_NO_EXECUTE == 0 {
+                if walk_flags & TLB_FLAG_NO_EXECUTE == 0
+                    && !(supervisor_on_user_page && self.cr4 & CR4_SMEP != 0)
+                {
                     refilled.tag_x = page;
                 }
             }
@@ -976,7 +980,14 @@ impl Cpu {
             {
                 refilled.tag_w = page;
             }
-            self.fill_tlb(slot, page, refilled, walk_flags);
+            if needs_ac {
+                // Never global, so a CR3 write drops it with the rest.
+                self.fill_tlb(slot, page, refilled, walk_flags & !TLB_FLAG_GLOBAL);
+                self.tlb_needs_ac[slot / u64::BITS as usize] |= 1 << (slot % u64::BITS as usize);
+                self.tlb_holds_ac_translations = true;
+            } else {
+                self.fill_tlb(slot, page, refilled, walk_flags);
+            }
         }
         Ok(page_pa | (linear & PAGE_OFFSET_MASK))
     }
@@ -1120,12 +1131,39 @@ impl Cpu {
                 emptied &= emptied - 1;
             }
         }
+        // `tlb_needs_ac` entries are never global, so none survive.
+        self.tlb_needs_ac.fill(0);
+        self.tlb_holds_ac_translations = false;
         // The global large-leaf entries a CR3 write keeps keep their regions too.
         if large_left == 0 {
             self.tlb_large_regions = LargeRegions::EMPTY;
         }
         // Large leaves do not record whether they are global; a walk refills them.
         self.large_pages = [LARGE_PAGE_EMPTY; LARGE_PAGE_CACHE_ENTRIES];
+    }
+
+    /// Empties the `tlb_needs_ac` slots once EFLAGS.AC is clear. Called after every interpreted
+    /// instruction (`exec`) and before every step (`dispatch_step`, for what changes AC between
+    /// instructions: event delivery, a debugger); generated code's inline `clac` and `popf` hand
+    /// over to the interpreter while any are held. A path that clears AC and then accesses
+    /// memory inside one instruction would see a stale entry; none does (syscall, sysret and
+    /// iret touch no memory after loading the flags, VMRUN and #VMEXIT swap the TLB).
+    #[inline]
+    pub(crate) fn forget_ac_translations(&mut self) {
+        if !self.tlb_holds_ac_translations || self.eflags & AC != 0 {
+            return;
+        }
+        self.tlb_holds_ac_translations = false;
+        for word_index in 0..self.tlb_needs_ac.len() {
+            let mut emptied = core::mem::take(&mut self.tlb_needs_ac[word_index]);
+            self.tlb_filled[word_index] &= !emptied;
+            self.tlb_large[word_index] &= !emptied;
+            while emptied != 0 {
+                let slot = word_index * u64::BITS as usize + emptied.trailing_zeros() as usize;
+                self.tlb[slot] = TLB_EMPTY;
+                emptied &= emptied - 1;
+            }
+        }
     }
 
     /// Stores the TLB entry for linear page `page` and records the slot for the flushes;
@@ -1136,6 +1174,7 @@ impl Cpu {
         let word = slot / u64::BITS as usize;
         let bit = 1 << (slot % u64::BITS as usize);
         self.tlb_filled[word] |= bit;
+        self.tlb_needs_ac[word] &= !bit;
         if flags & TLB_FLAG_GLOBAL != 0 {
             self.tlb_global[word] |= bit;
         } else {
