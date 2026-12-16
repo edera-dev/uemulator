@@ -97,6 +97,8 @@ pub const VEC_MUL: u32 = 0x4e20_9c00;
 pub const VEC_ADDP: u32 = 0x4e20_bc00;
 /// The odd-numbered lanes of `vn` then of `vm` (the high halves of products of double width).
 pub const VEC_UZP2: u32 = 0x4e00_5800;
+/// The low halves of `vn` and `vm` interleaved, a lane of `vn` first (punpckl*).
+pub const VEC_ZIP1: u32 = 0x4e00_3800;
 /// Widening multiplies of the low half of `vn` and `vm` into lanes twice as wide (`size` the
 /// source lane), and the `2` forms of the high half: `VEC_SMULL | VEC_HIGH_HALF`.
 pub const VEC_SMULL: u32 = 0x0e20_c000;
@@ -1951,6 +1953,17 @@ mod encoding_tests {
         build(&mut a);
         a.finish();
         a.code
+    }
+
+    #[test]
+    fn zip1_matches_the_assembler() {
+        // clang -target aarch64-apple-macos
+        let code = assemble(|a| {
+            a.vec_op(VEC_ZIP1, 0, 0, 0, 1); // zip1 v0.16b, v0.16b, v1.16b
+            a.vec_op(VEC_ZIP1, 1, 0, 0, 1); // zip1 v0.8h, v0.8h, v1.8h
+            a.vec_op(VEC_ZIP1, 2, 0, 0, 1); // zip1 v0.4s, v0.4s, v1.4s
+        });
+        assert_eq!(code, [0x4e01_3800, 0x4e41_3800, 0x4e81_3800]);
     }
 
     #[test]

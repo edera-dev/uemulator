@@ -724,6 +724,49 @@ fn sse_moves_use_32_bit_addresses() {
     );
 }
 
+/// movntdq and movntdqa with 32-bit addresses, and the #GP of an unaligned one.
+#[test]
+fn non_temporal_moves_use_32_bit_addresses() {
+    // mov ebx, 0x400100; movntdqa xmm0, [ebx]; movntdq [ebx+0x20], xmm0; movntdq [ebx+0x30], xmm5;
+    // movdqa xmm2, [ebx+0x30]; hlt
+    let code = [
+        0xbb, 0x00, 0x01, 0x40, 0x00, 0x66, 0x0f, 0x38, 0x2a, 0x03, 0x66, 0x0f, 0xe7, 0x43, 0x20,
+        0x66, 0x0f, 0xe7, 0x6b, 0x30, 0x66, 0x0f, 0x6f, 0x53, 0x30, 0xf4,
+    ];
+    check_with(&code, flat);
+    check_with(&code, paged);
+    // mov ebx, 0x400100; movntdq [ebx+8], xmm0; hlt, then the same with movntdqa xmm0, [ebx+8]
+    for unaligned in [
+        [
+            0xbb, 0x00, 0x01, 0x40, 0x00, 0x66, 0x0f, 0xe7, 0x43, 0x08, 0xf4, 0x90,
+        ],
+        [
+            0xbb, 0x00, 0x01, 0x40, 0x00, 0x66, 0x0f, 0x38, 0x2a, 0x43, 0x08, 0xf4,
+        ],
+    ] {
+        let result = run_checked(&unaligned, flat);
+        assert!(
+            matches!(result.interpreter_stop, Stop::Fault { .. }),
+            "{:?}",
+            result.interpreter_stop
+        );
+    }
+}
+
+/// cmovcc at 16 bits in 32-bit code: the low word moves or not, the upper half stays.
+#[test]
+fn word_cmovs_in_32_bit_code() {
+    // mov eax, 0x11112222; mov ecx, 0x33334444; mov ebx, 0x400100; cmp eax, ecx; cmova ax, cx;
+    // cmovb dx, [ebx+2]; test eax, eax; cmovnz si, ax; cmovz di, [ebx]; hlt
+    let code = [
+        0xb8, 0x22, 0x22, 0x11, 0x11, 0xb9, 0x44, 0x44, 0x33, 0x33, 0xbb, 0x00, 0x01, 0x40, 0x00,
+        0x39, 0xc8, 0x66, 0x0f, 0x47, 0xc1, 0x66, 0x0f, 0x42, 0x53, 0x02, 0x85, 0xc0, 0x66, 0x0f,
+        0x45, 0xf0, 0x66, 0x0f, 0x44, 0x3b, 0xf4,
+    ];
+    check_with(&code, flat);
+    check_with(&code, paged);
+}
+
 /// ECX, ESI and EDI set for a string instruction, with garbage in their upper halves (which
 /// compatibility mode keeps and the interpreter masks off).
 fn flat_with_string_registers(h: &mut Harness, count: u64, source: u64, destination: u64) {
@@ -937,6 +980,10 @@ const LOWERED: &[(&str, &[u8])] = &[
     ("xchg al, ah", &[0x86, 0xc4]),
     ("jecxz 1f; 1:", &[0xe3, 0x00]),
     ("movntps [ebx], xmm0", &[0x0f, 0x2b, 0x03]),
+    ("movntdq [ebx], xmm0", &[0x66, 0x0f, 0xe7, 0x03]),
+    ("movntdqa xmm1, [ebx]", &[0x66, 0x0f, 0x38, 0x2a, 0x0b]),
+    ("cmovz ax, bx", &[0x66, 0x0f, 0x44, 0xc3]),
+    ("cmovnz cx, [ebx]", &[0x66, 0x0f, 0x45, 0x0b]),
     ("movdqu xmm1, [ebx+3]", &[0xf3, 0x0f, 0x6f, 0x4b, 0x03]),
     ("pushfd; popfd", &[0x9c, 0x9d]),
     ("cmpxchg8b [ebx]", &[0x0f, 0xc7, 0x0b]),

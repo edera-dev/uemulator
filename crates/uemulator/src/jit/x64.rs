@@ -90,6 +90,8 @@ pub const OPCODE_PMAXUB: u8 = 0xde;
 /// `66 0f 6f` between two registers is `movdqa`.
 pub const OPCODE_MOVDQA: u8 = 0x6f;
 pub const OPCODE_PUNPCKLQDQ: u8 = 0x6c;
+/// punpcklbw; punpcklwd and punpckldq follow it (`+ log2` of the lane's bytes).
+pub const OPCODE_PUNPCKLBW: u8 = 0x60;
 pub const OPCODE_PCMPGTW: u8 = 0x65;
 pub const OPCODE_PCMPGTD: u8 = 0x66;
 pub const OPCODE_PCMPEQW: u8 = 0x75;
@@ -778,6 +780,22 @@ impl Asm {
         self.code
             .extend_from_slice(&[TWO_BYTE_OPCODE, OPCODE_MOVQ_XMM_GPR]);
         self.code.push(MOD_REGISTER << 6 | (x & 7) << 3 | (r & 7));
+    }
+
+    /// `movq r64, xmm`: the low 64 bits of `x`.
+    pub fn movq_gpr_xmm(&mut self, r: u8, x: u8) {
+        self.code.push(OPERAND_SIZE_PREFIX);
+        self.rex(true, x, 0, r, false);
+        self.code
+            .extend_from_slice(&[TWO_BYTE_OPCODE, OPCODE_MOVD_FROM_XMM]);
+        self.code.push(MOD_REGISTER << 6 | (x & 7) << 3 | (r & 7));
+    }
+
+    /// `pshuflw d, s, order`: result word `k` (of the low four) is word `order[2k+1:2k]` of
+    /// `s`; the high quadword is `s`'s.
+    pub fn pshuflw(&mut self, d: u8, s: u8, order: u8) {
+        self.sse_rr(MANDATORY_PREFIX_F2, OPCODE_PSHUFD, d, s);
+        self.code.push(order);
     }
 
     /// `pmovmskb r32, xmm`.
@@ -7381,6 +7399,11 @@ fn sized_unary_and_conditional_forms_match_the_assembler() {
         ("shrd r9, r10, cl", |a| a.double_shift_cl(false, R9, R10, true), &[0x4d, 0x0f, 0xad, 0xd1]),
         ("movq xmm2, r9", |a| a.movq_xmm_gpr(2, R9), &[0x66, 0x49, 0x0f, 0x6e, 0xd1]),
         ("movq xmm0, rax", |a| a.movq_xmm_gpr(0, RAX), &[0x66, 0x48, 0x0f, 0x6e, 0xc0]),
+        ("movq r9, xmm0", |a| a.movq_gpr_xmm(R9, 0), &[0x66, 0x49, 0x0f, 0x7e, 0xc1]),
+        ("movq rax, xmm10", |a| a.movq_gpr_xmm(RAX, 10), &[0x66, 0x4c, 0x0f, 0x7e, 0xd0]),
+        ("pshuflw xmm0, xmm1, 0x1b", |a| a.pshuflw(0, 1, 0x1b), &[0xf2, 0x0f, 0x70, 0xc1, 0x1b]),
+        ("pshuflw xmm9, xmm12, 0xe4", |a| a.pshuflw(9, 12, 0xe4), &[0xf2, 0x45, 0x0f, 0x70, 0xcc, 0xe4]),
+        ("punpcklbw xmm0, xmm1", |a| a.xmm_op(OPCODE_PUNPCKLBW, 0, 1), &[0x66, 0x0f, 0x60, 0xc1]),
         ("punpcklqdq xmm0, xmm2", |a| a.xmm_op(OPCODE_PUNPCKLQDQ, 0, 2), &[0x66, 0x0f, 0x6c, 0xc2]),
         ("pandn xmm2, xmm3", |a| a.xmm_op(OPCODE_PANDN, 2, 3), &[0x66, 0x0f, 0xdf, 0xd3]),
         ("por xmm0, xmm2", |a| a.xmm_op(OPCODE_POR, 0, 2), &[0x66, 0x0f, 0xeb, 0xc2]),

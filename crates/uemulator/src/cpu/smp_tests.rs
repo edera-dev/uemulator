@@ -1098,6 +1098,48 @@ fn a_full_code_cache_is_flushed_under_vcpus_that_keep_running() {
     });
 }
 
+/// The same loops with every block filling a segment of the native code buffer, so its ring of
+/// segments turns over every few blocks while every vCPU runs linked blocks: each eviction has to
+/// stop them all outside generated code, unlink what points into the segment and make each vCPU
+/// forget its jump cache and return stack before the segment is written again.
+// The native code cache's segments: the WebAssembly backend and the interpreter-only build have
+// none.
+#[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+#[test]
+fn the_oldest_code_segment_is_evicted_under_vcpus_that_keep_running() {
+    both_engines(|jit| {
+        let run = run_threads_with(
+            &FLUSH_BSP,
+            1 + STALE_WORKERS,
+            jit,
+            |cpu| {
+                place(cpu, STALE_WORKER_CODE, &FLUSH_WORKER);
+                if let Some(jit) = &cpu.jit {
+                    jit.set_segment_limit(1);
+                }
+            },
+            |cpus| {
+                let (bsp, others) = cpus.split_first_mut().unwrap();
+                for (index, worker) in others.iter_mut().enumerate() {
+                    let stack = STALE_WORKER_STACKS + (index as u64 + 1) * STALE_WORKER_STACK_BYTES;
+                    start_in_long_mode(worker, bsp, STALE_WORKER_CODE, stack);
+                }
+            },
+        );
+        assert_thread_shutdown(&run);
+        assert_eq!(
+            run.read_u32(FLUSH_COUNTER),
+            (1 + STALE_WORKERS as u32) * FLUSH_ITERATIONS,
+            "an increment was lost"
+        );
+        if let Some(cache) = run.bsp.jit.as_ref() {
+            let stats = cache.stats();
+            assert!(stats.evictions > 0, "no segment was evicted: {stats:?}");
+            assert_eq!(stats.resets, 0);
+        }
+    });
+}
+
 /// A 16-byte counter whose two halves every vCPU increments together with `lock cmpxchg16b`.
 const WIDE_COUNTER: u64 = STALE_DATA + 0x40;
 const WIDE_INCREMENTS_PER_CPU: u64 = 20000;

@@ -667,6 +667,22 @@ fn movntps_and_movntpd_store_like_movaps() {
 }
 
 #[test]
+fn misaligned_non_temporal_moves_fault_like_the_interpreter() {
+    // movntdq [rbx+8], xmm0; hlt
+    check_stop_with(
+        &[0x66, 0x0f, 0xe7, 0x43, 0x08, 0xf4],
+        sse_setup,
+        fault(13, Some(0)),
+    );
+    // movntdqa xmm0, [rbx+8]; hlt
+    check_stop_with(
+        &[0x66, 0x0f, 0x38, 0x2a, 0x43, 0x08, 0xf4],
+        sse_setup,
+        fault(13, Some(0)),
+    );
+}
+
+#[test]
 fn xchg_of_byte_registers_reaches_high_and_rex_bytes() {
     // mov rax, 0x1122334455667788; mov rcx, rax; xchg al, ah; xchg cl, dh; xchg sil, dil;
     // xchg r8b, r15b; xchg bh, bl; hlt

@@ -106,6 +106,9 @@ const LAZY_SRC2_OFFSET: u32 = offset_of!(Cpu, lazy_src2) as u32;
 const CR0_OFFSET: u32 = offset_of!(Cpu, cr0) as u32;
 const CR4_OFFSET: u32 = offset_of!(Cpu, cr4) as u32;
 const XMM_OFFSET: u32 = offset_of!(Cpu, xmm) as u32;
+const ST_OFFSET: u32 = offset_of!(Cpu, st) as u32;
+const FSW_OFFSET: u32 = offset_of!(Cpu, fsw) as u32;
+const FTW_OFFSET: u32 = offset_of!(Cpu, ftw) as u32;
 const OPMASK_OFFSET: u32 = offset_of!(Cpu, opmask) as u32;
 const YMM_HI_OFFSET: u32 = offset_of!(Cpu, ymm_hi) as u32;
 const ZMM_HI_OFFSET: u32 = offset_of!(Cpu, zmm_hi) as u32;
@@ -5174,9 +5177,10 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
-            // cmovcc r, r/m at 32 and 64 bits. The source is always read (it can fault) and a
-            // 32-bit destination is zero-extended whether or not it moves.
-            0x140..=0x14f if wide_operand => {
+            // cmovcc r, r/m at 16, 32 and 64 bits. The source is always read (it can fault), a
+            // 32-bit destination is zero-extended whether or not it moves, and a 16-bit one
+            // keeps bits 63:16 either way (`write_reg` merges the low word of the pick).
+            0x140..=0x14f if wide_operand || word_operand => {
                 let condition = self.host_condition((insn.op & 15) as u8);
                 match Self::rm_src(&insn, operand_size) {
                     Src::Reg(reg, _) => self.load_gpr(VALUE, reg),
@@ -5195,7 +5199,7 @@ impl<'a> Gen<'a> {
                     CondMap::Always => self.asm.mov(0, VALUE),
                     CondMap::Never => {}
                 }
-                self.store_gpr(insn.reg, 0);
+                self.write_reg(insn.reg, false, operand_size, 0);
             }
             // imul r, r/m and imul r, r/m, imm at 32 and 64 bits
             0x1af | 0x69 | 0x6b if wide_operand => {
@@ -5587,12 +5591,18 @@ impl<'a> Gen<'a> {
                 self.inlined += 1;
                 return true;
             }
-            // movups/movupd, movaps/movapd, movntps/movntpd, movdqa/movdqu
-            0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | 0x16f | 0x17f
+            // movups/movupd, movaps/movapd, movntps/movntpd, movntdq(a), movdqa/movdqu
+            0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | MOVNTDQ | MOVNTDQA | 0x16f | 0x17f
                 if plain && vector_move(&insn).is_some() =>
             {
                 let form = vector_move(&insn).unwrap();
                 is_store = self.vector_move(&insn, form, next_rip, insn_index, rip);
+            }
+            // MMX moves, lane arithmetic, punpckl* and pshufw (`MmxForm`): the
+            // same opcodes as the 66 forms below, without the prefix
+            _ if plain && mmx_form(&insn).is_some() => {
+                let form = mmx_form(&insn).unwrap();
+                is_store = self.mmx(&insn, form, next_rip, insn_index, rip);
             }
             // pxor/por/pand/pandn, pcmpeq*, pminub/pmaxub, padd*, psub*, pmovmskb (66 prefix)
             0x1d4
@@ -7287,6 +7297,38 @@ impl<'a> Gen<'a> {
         self.live = None;
     }
 
+    /// Takes the elements of `FLOAT_BELOW` (a result at or below the smallest normal, whose
+    /// doubled bits are in `FLOAT_DOUBLED`) back out where the result is a zero that is exact by
+    /// construction (`docs/plans/31-host-fpu.md`): it raises nothing on x86 and has the same
+    /// sign on every host under nearest-even. The host never flushes, so a sum, difference or
+    /// square root is zero only when it is exact; a product or quotient is also zero when it
+    /// underflowed past the smallest denormal (UE and PE on x86), so those need a zero factor
+    /// or dividend. A zero divisor or an infinite factor with a zero made a NaN, which the
+    /// caller refuses whatever this does. An FMA keeps every zero refused: its product can
+    /// underflow to nothing on its own.
+    fn accept_exact_zeros(&mut self, op: FloatOp, first: u32, second: u32, double: bool) {
+        let (lane_bits, integer_size) = if double { (64, 3) } else { (32, 2) };
+        let zero_operands: &[u32] = match op {
+            FloatOp::Add | FloatOp::Subtract | FloatOp::SquareRoot => &[],
+            FloatOp::Multiply => &[first, second],
+            FloatOp::Divide => &[first],
+            _ => return,
+        };
+        if zero_operands.is_empty() {
+            self.asm
+                .vec_unary(VEC_CMEQ_ZERO, integer_size, FLOAT_DOUBLED, FLOAT_DOUBLED);
+            self.asm
+                .vec_op(VEC_BIC, 0, FLOAT_BELOW, FLOAT_BELOW, FLOAT_DOUBLED);
+        }
+        for &operand in zero_operands {
+            self.asm.vec_shl(FLOAT_DOUBLED, operand, lane_bits, 1);
+            self.asm
+                .vec_unary(VEC_CMEQ_ZERO, integer_size, FLOAT_DOUBLED, FLOAT_DOUBLED);
+            self.asm
+                .vec_op(VEC_BIC, 0, FLOAT_BELOW, FLOAT_BELOW, FLOAT_DOUBLED);
+        }
+    }
+
     /// Loads the bounds `refuse_float_operand` compares against, for singles or doubles, and
     /// clears `FLOAT_REFUSED`.
     fn begin_float_checks(&mut self, double: bool) {
@@ -7500,13 +7542,14 @@ impl<'a> Gen<'a> {
             }
             if rounds {
                 // Refused: zero, denormal or the smallest normal (below or at `MIN_NORMAL`),
-                // infinite or NaN (at or above `INFINITY`).
+                // infinite or NaN (at or above `INFINITY`), except a zero that is exact.
                 self.asm.vec_shl(DOUBLED, result, lane_bits, 1);
                 self.asm
                     .vec_op(VEC_CMHS, integer_size, BELOW, MIN_NORMAL, DOUBLED);
                 self.asm
                     .vec_op(VEC_CMHS, integer_size, ABOVE, DOUBLED, INFINITY);
-                self.asm.vec_op(VEC_ORR, 0, BELOW, BELOW, ABOVE);
+                self.asm.vec_op(VEC_ORR, 0, REFUSED, REFUSED, ABOVE);
+                self.accept_exact_zeros(form.op, a, b, double);
                 self.asm.vec_op(VEC_ORR, 0, REFUSED, REFUSED, BELOW);
             }
             if form.scalar {
@@ -7913,6 +7956,146 @@ impl<'a> Gen<'a> {
         self.asm.bind(resume);
         self.live = None;
         false
+    }
+
+    /// An `MmxForm`. The mm registers are the low 8 bytes of the 10-byte `Cpu::st` entries,
+    /// whose offsets are not multiples of 8, so they move through register-offset loads and
+    /// stores. Values go through general registers, and through v0 and v1 for the lane forms;
+    /// the vector cache holds xmm registers only and stays as it is. Memory operands take the
+    /// TLB probe at any alignment, as `partial_move`'s. Returns whether it stores to memory.
+    fn mmx(
+        &mut self,
+        insn: &Insn,
+        form: MmxForm,
+        next_rip: u64,
+        insn_index: u32,
+        rip: u64,
+    ) -> bool {
+        const MMX_REGISTER_MASK: u8 = 7;
+        const X87_REGISTER_BYTES: u32 = 10;
+        const QUADWORD_BYTES: u32 = 8;
+        const MMX_EXPONENT_FIELD: u64 = 0xffff;
+        const FSW_TOP_MASK: u64 = 7 << 11;
+        const ALL_X87_REGISTERS_VALID: u64 = 0xff;
+        const WORD_BITS: u32 = 16;
+        let (slow, resume) = self.sse_entry(insn_index, rip);
+        let mm = |reg: u8| ST_OFFSET + X87_REGISTER_BYTES * (reg & MMX_REGISTER_MASK) as u32;
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        let bytes = form.memory_bytes(insn);
+        let stores = memory && form.stores();
+        // SCRATCH_C holds Cpu offsets for the register-offset accesses.
+        let load_mm = |this: &mut Self, rt: u32, reg: u8| {
+            this.asm.mov_imm(SCRATCH_C, mm(reg) as u64);
+            this.asm
+                .ldr_r(rt, CPU, SCRATCH_C, QUADWORD_BYTES as u8, false);
+        };
+        if memory {
+            let tag = if stores {
+                TLB_TAG_WRITE_OFFSET
+            } else {
+                TLB_TAG_READ_OFFSET
+            };
+            self.effective_address(insn, next_rip, ADDRESS);
+            self.tlb_probe_any_alignment(bytes, tag, slow);
+            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
+            self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
+        }
+        // The r/m operand into `rt`, zero-extended from its size: memory, or an mm register
+        // (`FromGeneral`: a general one).
+        let load_source = |this: &mut Self, rt: u32| {
+            if memory {
+                this.asm.ldr_r(rt, SCRATCH_B, XZR, bytes, false);
+                if this.ordered_memory {
+                    // An acquire (see `ordered_memory`).
+                    this.asm.dmb_ishld();
+                }
+            } else if form == MmxForm::FromGeneral {
+                this.load_gpr(rt, insn.rm);
+                if bytes == 4 {
+                    this.asm.ubfx(rt, rt, 0, u32::BITS, true);
+                }
+            } else {
+                load_mm(this, rt, insn.rm);
+            }
+        };
+        // The mm register written, if any, and its new value in VALUE.
+        let mut written = None;
+        match form {
+            MmxForm::Load | MmxForm::FromGeneral => {
+                load_source(self, VALUE);
+                written = Some(insn.reg);
+            }
+            MmxForm::Store | MmxForm::ToGeneral => {
+                load_mm(self, VALUE, insn.reg);
+                if memory {
+                    if self.ordered_memory {
+                        // A release (see `ordered_memory`).
+                        self.asm.dmb_ish();
+                    }
+                    self.asm.str_r(VALUE, SCRATCH_B, XZR, bytes);
+                } else if form == MmxForm::ToGeneral {
+                    if bytes == 4 {
+                        self.asm.ubfx(VALUE, VALUE, 0, u32::BITS, true);
+                    }
+                    self.store_gpr(insn.rm, VALUE);
+                } else {
+                    written = Some(insn.rm);
+                }
+            }
+            MmxForm::Alu(alu) => {
+                load_mm(self, VALUE, insn.reg);
+                load_source(self, SCRATCH_A);
+                self.asm.fmov_d_x(VECTOR_DST, VALUE);
+                self.asm.fmov_d_x(VECTOR_SRC, SCRATCH_A);
+                self.lane_alu(alu.op, alu.lane_log2);
+                self.asm.fmov_general_from_vector(VALUE, VECTOR_DST, true);
+                written = Some(insn.reg);
+            }
+            MmxForm::UnpackLow(lane_log2) => {
+                load_mm(self, VALUE, insn.reg);
+                load_source(self, SCRATCH_A);
+                self.asm.fmov_d_x(VECTOR_DST, VALUE);
+                self.asm.fmov_d_x(VECTOR_SRC, SCRATCH_A);
+                // Only the low 4 bytes of each feed the low 8 of the result.
+                self.asm
+                    .vec_op(VEC_ZIP1, lane_log2, VECTOR_DST, VECTOR_DST, VECTOR_SRC);
+                self.asm.fmov_general_from_vector(VALUE, VECTOR_DST, true);
+                written = Some(insn.reg);
+            }
+            MmxForm::ShuffleWords => {
+                load_source(self, SCRATCH_A);
+                let selectors = insn.imm as u8 as u32;
+                for word in 0..4 {
+                    let selected = (selectors >> (2 * word)) & 3;
+                    self.asm
+                        .ubfx(SCRATCH_C, SCRATCH_A, WORD_BITS * selected, WORD_BITS, true);
+                    self.asm
+                        .bfi(VALUE, SCRATCH_C, WORD_BITS * word, WORD_BITS, true);
+                }
+                written = Some(insn.reg);
+            }
+        }
+        if let Some(reg) = written {
+            self.asm.mov_imm(SCRATCH_C, mm(reg) as u64);
+            self.asm.str_r(VALUE, CPU, SCRATCH_C, QUADWORD_BYTES as u8);
+            self.asm
+                .mov_imm(SCRATCH_C, (mm(reg) + QUADWORD_BYTES) as u64);
+            self.asm.mov_imm(VALUE, MMX_EXPONENT_FIELD);
+            self.asm.str_r(VALUE, CPU, SCRATCH_C, 2);
+        }
+        // MMX state: TOP = 0 and every tag valid (`Cpu::mmx_enter`), after the memory access.
+        self.load_cpu_field(SCRATCH_A, FSW_OFFSET, 2);
+        self.and_constant(SCRATCH_A, SCRATCH_A, !FSW_TOP_MASK);
+        self.asm.mov_imm(SCRATCH_C, FSW_OFFSET as u64);
+        self.asm.str_r(SCRATCH_A, CPU, SCRATCH_C, 2);
+        self.asm.mov_imm(SCRATCH_A, ALL_X87_REGISTERS_VALID);
+        self.asm.mov_imm(SCRATCH_C, FTW_OFFSET as u64);
+        self.asm.str_r(SCRATCH_A, CPU, SCRATCH_C, 2);
+        // No xmm register changes.
+        self.uses_vector_cache = true;
+        self.asm.bind(resume);
+        self.live = None;
+        stores
     }
 
     /// psrlq/psllq (`ushr`/`shl` of the two quadwords) and psrldq/pslldq (`ext` against a zero
