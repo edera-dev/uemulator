@@ -418,6 +418,7 @@ extern "efiapi" fn exit_boot_services(_image: Handle, map_key: usize) -> Status 
     memory::publish_attributes_table();
     disks::shutdown();
     crate::virtio_input::shutdown();
+    crate::ehci::shutdown();
     console::detach();
     cpu::stop_tick();
     SYSTEM_TABLE.get().boot_services = ptr::null_mut();

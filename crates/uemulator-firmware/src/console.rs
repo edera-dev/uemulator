@@ -6,6 +6,7 @@
 use core::ffi::c_void;
 use core::ptr;
 
+use crate::ehci;
 use crate::events;
 use crate::gop;
 use crate::handoff::Framebuffer;
@@ -331,11 +332,13 @@ fn fill_pending() {
     if console.pending_key.is_some() {
         return;
     }
-    let decoded = virtio_input::read_key().or_else(|| {
-        keys::decode(serial::read_byte, || {
-            keys::following_byte(serial::read_byte, time::now_ns)
-        })
-    });
+    let decoded = virtio_input::read_key()
+        .or_else(ehci::read_key)
+        .or_else(|| {
+            keys::decode(serial::read_byte, || {
+                keys::following_byte(serial::read_byte, time::now_ns)
+            })
+        });
     console.pending_key = decoded;
     if let Some(key) = decoded {
         notify(key);

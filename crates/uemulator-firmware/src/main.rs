@@ -34,6 +34,7 @@ mod tcg;
 mod text;
 mod text_screen;
 mod uefi;
+mod usb_keys;
 mod variable_store;
 
 #[cfg(target_os = "none")]
@@ -46,6 +47,8 @@ mod console;
 mod cpu;
 #[cfg(target_os = "none")]
 mod disks;
+#[cfg(target_os = "none")]
+mod ehci;
 #[cfg(target_os = "none")]
 mod events;
 #[cfg(target_os = "none")]
