@@ -3133,6 +3133,52 @@ mod tests {
         assert_eq!((parts.disks.len(), parts.cdroms.len()), (1, 1));
     }
 
+    /// PCIe base spec 7.5.3.2: an Endpoint (type 0) sits below a root or switch port. On the
+    /// root bus there is none, so a function there is a Root Complex Integrated Endpoint
+    /// (type 9), which has no link. Windows' pci.sys failed the NVMe controller to start (code
+    /// 10, STATUS_DEVICE_ENUMERATION_ERROR) for a type 0 there, and Setup listed no disk.
+    #[test]
+    fn functions_on_the_root_bus_are_root_complex_integrated_endpoints() {
+        const CFG_STATUS_REGISTER: u32 = 0x06;
+        const STATUS_CAPABILITIES_LIST: u32 = 1 << 4;
+        const CFG_CAPABILITIES_POINTER: u32 = 0x34;
+        const CAP_ID_PCI_EXPRESS: u32 = 0x10;
+        const PORT_TYPE_SHIFT: u32 = 4;
+        const PORT_TYPE_MASK: u32 = 0xf;
+        const ROOT_COMPLEX_INTEGRATED_ENDPOINT: u32 = 9;
+        const LINK_CAPABILITIES: u32 = 0x0c;
+        const LINK_STATUS: u32 = 0x12;
+        let disk = |bytes: usize| Disk::memory(vec![0; bytes]);
+        let mut h = PciHost::new(vec![console_transport()])
+            .with_nvme(vec![disk(1 << 20)])
+            .with_ahci(Vec::new(), vec![disk(1 << 22)])
+            .with_e1000e(vec![([0x52, 0x54, 0, 0, 0, 1], NetHandle::default())]);
+        let mut express = 0;
+        for slot in 1..SLOTS_PER_BUS as u32 {
+            if cfg_read(&mut h, slot, 0, 2) == 0xffff
+                || cfg_read(&mut h, slot, CFG_STATUS_REGISTER, 2) & STATUS_CAPABILITIES_LIST == 0
+            {
+                continue;
+            }
+            let mut at = cfg_read(&mut h, slot, CFG_CAPABILITIES_POINTER, 1);
+            while at != 0 {
+                if cfg_read(&mut h, slot, at, 1) == CAP_ID_PCI_EXPRESS {
+                    express += 1;
+                    let capabilities = cfg_read(&mut h, slot, at + 2, 2);
+                    assert_eq!(
+                        capabilities >> PORT_TYPE_SHIFT & PORT_TYPE_MASK,
+                        ROOT_COMPLEX_INTEGRATED_ENDPOINT,
+                        "00:{slot:02x}.0"
+                    );
+                    assert_eq!(cfg_read32(&mut h, slot, at + LINK_CAPABILITIES), 0);
+                    assert_eq!(cfg_read(&mut h, slot, at + LINK_STATUS, 2), 0);
+                }
+                at = cfg_read(&mut h, slot, at + 1, 1);
+            }
+        }
+        assert_eq!(express, 2, "NVMe and e1000e carry the capability");
+    }
+
     #[test]
     fn e1000e_nics_take_the_positions_after_the_ahci_controller_and_bars_of_their_own() {
         const E1000E_ID: u32 = 0x10d3_8086;

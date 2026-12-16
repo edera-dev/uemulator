@@ -49,13 +49,13 @@ const POWER_CAPABILITIES: u16 = 0x0003;
 const POWER_CONTROL_AT: usize = CAP_POWER_AT + 4;
 /// PMCSR's power state and PME status bits are all a driver writes.
 const POWER_CONTROL_WRITABLE: u16 = 0x0003;
-const EXPRESS_CAPABILITY_VERSION_2: u16 = 2;
-const EXPRESS_LINK_CAPABILITIES: usize = CAP_EXPRESS_AT + 0x0c;
-const EXPRESS_LINK_STATUS: usize = CAP_EXPRESS_AT + 0x12;
-/// Gen1 x1, the 82574's link.
-const LINK_SPEED_2_5_GT: u32 = 1;
-const LINK_WIDTH_X1: u32 = 1;
-const LINK_WIDTH_SHIFT: u32 = 4;
+/// PCI Express capability version 2, a Root Complex Integrated Endpoint (device/port type 9,
+/// bits 7:4) with no link registers: on the root bus a plain Endpoint fails to start on Windows.
+const EXPRESS_VERSION_2: u16 = 2;
+const EXPRESS_TYPE_ROOT_COMPLEX_INTEGRATED_ENDPOINT: u16 = 9;
+const EXPRESS_TYPE_SHIFT: u32 = 4;
+const EXPRESS_CAPABILITIES: u16 =
+    EXPRESS_VERSION_2 | EXPRESS_TYPE_ROOT_COMPLEX_INTEGRATED_ENDPOINT << EXPRESS_TYPE_SHIFT;
 
 #[derive(Snapshot)]
 pub(crate) struct E1000eFunction {
@@ -126,14 +126,7 @@ impl E1000eFunction {
         put16(&mut config, CAP_POWER_AT + 2, POWER_CAPABILITIES);
         put16(&mut config, POWER_CONTROL_AT, self.power_control);
         config[CAP_EXPRESS_AT] = CAP_ID_PCI_EXPRESS;
-        put16(
-            &mut config,
-            CAP_EXPRESS_AT + 2,
-            EXPRESS_CAPABILITY_VERSION_2,
-        );
-        let link = LINK_SPEED_2_5_GT | LINK_WIDTH_X1 << LINK_WIDTH_SHIFT;
-        put32(&mut config, EXPRESS_LINK_CAPABILITIES, link);
-        put16(&mut config, EXPRESS_LINK_STATUS, link as u16);
+        put16(&mut config, CAP_EXPRESS_AT + 2, EXPRESS_CAPABILITIES);
         config
     }
 

@@ -53,14 +53,14 @@ const MSIX_CONTROL_AT: usize = CAP_MSIX_AT + 2;
 const MSIX_TABLE_AT: usize = CAP_MSIX_AT + 4;
 const MSIX_PENDING_AT: usize = CAP_MSIX_AT + 8;
 const CAP_EXPRESS_AT: usize = 0x50;
-/// PCI Express capability: version 2, an endpoint (device/port type 0).
-const EXPRESS_CAPABILITY_VERSION_2: u16 = 2;
-const EXPRESS_LINK_CAPABILITIES: usize = CAP_EXPRESS_AT + 0x0c;
-const EXPRESS_LINK_STATUS: usize = CAP_EXPRESS_AT + 0x12;
-/// Gen3 x4, a typical SSD's link. Only reported; nothing here is paced by it.
-const LINK_SPEED_8_GT: u32 = 3;
-const LINK_WIDTH_X4: u32 = 4;
-const LINK_WIDTH_SHIFT: u32 = 4;
+/// PCI Express capability version 2, a Root Complex Integrated Endpoint (device/port type 9,
+/// bits 7:4), which has no link registers. A plain Endpoint (type 0) belongs below a root port;
+/// on the root bus Windows fails it to start (code 10), as QEMU found too.
+const EXPRESS_VERSION_2: u16 = 2;
+const EXPRESS_TYPE_ROOT_COMPLEX_INTEGRATED_ENDPOINT: u16 = 9;
+const EXPRESS_TYPE_SHIFT: u32 = 4;
+const EXPRESS_CAPABILITIES: u16 =
+    EXPRESS_VERSION_2 | EXPRESS_TYPE_ROOT_COMPLEX_INTEGRATED_ENDPOINT << EXPRESS_TYPE_SHIFT;
 
 #[derive(Snapshot)]
 pub(crate) struct NvmeFunction {
@@ -139,21 +139,7 @@ impl NvmeFunction {
         put32(&mut config, MSIX_PENDING_AT, MSIX_PENDING as u32);
         config[CAP_EXPRESS_AT] = CAP_ID_PCI_EXPRESS;
         config[CAP_EXPRESS_AT + 1] = 0;
-        put16(
-            &mut config,
-            CAP_EXPRESS_AT + 2,
-            EXPRESS_CAPABILITY_VERSION_2,
-        );
-        put32(
-            &mut config,
-            EXPRESS_LINK_CAPABILITIES,
-            LINK_SPEED_8_GT | LINK_WIDTH_X4 << LINK_WIDTH_SHIFT,
-        );
-        put16(
-            &mut config,
-            EXPRESS_LINK_STATUS,
-            (LINK_SPEED_8_GT | LINK_WIDTH_X4 << LINK_WIDTH_SHIFT) as u16,
-        );
+        put16(&mut config, CAP_EXPRESS_AT + 2, EXPRESS_CAPABILITIES);
         config
     }
 
