@@ -1,20 +1,22 @@
 # uemulator
 
-uemulator is an x86_64 PC emulator written in Rust, built to be embedded. It boots unmodified distribution kernels (Alpine, Debian, Fedora, and Xen with a Linux dom0) on an emulated AMD Zen 5 machine, through its own UEFI firmware. The design follows QEMU's TCG: guest code is translated into cached blocks and run by an interpreter or by a JIT for the host. The same library runs as a command-line tool, in a browser tab, or as a UEFI application. Its public API is small and centred on `MachineConfig` and `EmulatedMachine`, and it can be built with no third-party dependencies at all.
+uemulator is an x86_64 PC emulator written in Rust, built to be embedded. It boots unmodified distribution kernels (Alpine, Debian, Fedora, and Xen with a Linux dom0), Windows XP and the Windows 11 installer on an emulated AMD Zen 5 machine, through its own UEFI firmware or BIOS. The design follows QEMU's TCG: guest code is translated into cached blocks and run by an interpreter or by a JIT for the host. The same library runs as a command-line tool, in a browser tab, or as a UEFI application. Its public API is small and centred on `MachineConfig` and `EmulatedMachine`, and it can be built with no third-party dependencies at all.
 
 **[Try it in the browser](https://edera-dev.github.io/uemulator/web/)**: Alpine Linux boots in a Web Worker.
 
 ## Features
 
-- **Real guests.** Boots stock Alpine, Debian installer and Fedora kernels, Xen 4.21 with a dom0 and domU, and Linux KVM running nested inside the guest. Xen can also be handed to the machine directly (`--hypervisor xen.gz` or `xen.efi`), and the firmware boots it with the kernel as dom0, no disk or GRUB needed.
+- **Real guests.** Boots stock Alpine, Debian installer and Fedora kernels, Xen 4.21 with a dom0 and domU, and Linux KVM running nested inside the guest. Xen can also be handed to the machine directly (`--hypervisor xen.gz` or `xen.efi`), and the firmware boots it with the kernel as dom0, no disk or GRUB needed. Windows XP SP3 installs from its CD and runs on `--base legacy`, and Windows 11 Setup boots from its ISO on `--base modern` with Secure Boot and the TPM and installs to an NVMe disk (the install reaching the desktop is still being checked, [`docs/plans/44-windows-11.md`](docs/plans/44-windows-11.md)).
 - **Modern CPU model.** AMD Zen 5 (EPYC Turin) with AVX2 and AVX-512, AES-NI and SHA, and AMD SVM with nested paging. Linux needs no software mitigations and runs with KASLR. Real mode, protected mode and compatibility mode are all supported.
 - **Your choice of firmware.** The built-in UEFI firmware (the default), a built-in BIOS for legacy disk boot, or direct kernel entry with no firmware.
+- **Machine bases.** `--base legacy` is a Windows XP-era PC (BIOS, no ACPI, i8042, VGA, IDE, serial console), `--base modern` a Windows 11-class one (UEFI, Secure Boot, TPM 2.0, USB input, NVMe disks with a SATA DVD drive, an e1000e NIC, two vCPUs and 4 GiB), `--base virtio` the plain machine. Options on the same command line override the base.
 - **SMP.** Up to 384 vCPUs, paired into SMT cores by default. Each one runs on its own host thread, or all of them share one thread and run deterministically.
 - **A full PC platform.** ACPI, local APIC and x2APIC, I/O APIC, HPET, PCIe with MSI-X and an AMD IOMMU.
 - **virtio devices.** Block, network (with built-in user-mode NAT), console, entropy, and a GPU with keyboard and tablet.
+- **PC devices for other guests.** NVMe, AHCI SATA and PIIX IDE disks and CD/DVD drives (`--disk-bus`), an Intel 82574L NIC (`--network e1000e`), a USB 2.0 EHCI controller with a keyboard and an absolute tablet (`--usb`), the i8042 with a PS/2 keyboard and mouse, and VGA text and graphics modes. The UEFI firmware boots from NVMe and SATA disks and DVDs and reads the USB keyboard. None of these is in a default machine.
 - **A screen in your browser.** `--display framebuffer` gives the machine a graphical console, and the CLI serves a KVM-style viewer for its screen, keyboard and mouse.
 - **Its own disk format.** Images are sparse and copy-on-write, and can be streamed over HTTP.
-- **Three JITs.** aarch64, x86_64 and WebAssembly hosts get a JIT, and every JIT is checked against the interpreter. The interpreter runs everywhere else.
+- **Three JITs.** aarch64, x86_64 and WebAssembly hosts get a JIT, and every JIT is checked against the interpreter. The JITs compile 64-bit code; the aarch64 and WebAssembly ones compile flat 32-bit protected-mode code too (32-bit Linux, Windows XP). Real-mode, virtual-8086 and segmented code, and every other host, run on the interpreter.
 - **Embeddable.** No global state, and no stdio or process exit inside the library. Built `no_std` for freestanding hosts. With `default-features = false` it has no third-party dependencies.
 
 ## Quick start
@@ -51,6 +53,8 @@ uemulator advanced boot --kernel bzImage --initramfs initrd.img   # your own ker
 uemulator advanced boot --kernel bzImage --firmware none          # ... or entered directly (no EFI stub needed)
 uemulator advanced boot --kernel bzImage --initramfs initrd.img --hypervisor xen.gz   # Xen (xen.gz or xen.efi) with the kernel as dom0
 uemulator quick create xen --install alpine --hypervisor xen.gz   # a machine whose installer boots as Xen's dom0
+uemulator quick create xp --base legacy --cdrom XP.iso            # a machine that installs Windows XP from its disc
+uemulator quick create win11 --base modern --cdrom Win11.iso      # ... or Windows 11, through UEFI with Secure Boot
 uemulator disk create disk.udisk --size 8192                      # create an empty disk image
 uemulator disk info disk.udisk
 ```
