@@ -167,7 +167,10 @@ fn pci_host_bridge_osc() -> Vec<u8> {
     aml::method("_OSC", OSC_ARGUMENTS, &body)
 }
 
-fn pci_root_bridge(irq_of_slot: &[u8], taken_slots: u32, usb: bool) -> Vec<u8> {
+/// `children` are the devices whose resources come out of the bridge's windows, as on a PC's
+/// LPC bridge: Windows arbitrates the windows against the bridge's siblings, and a sibling
+/// claiming ports inside one fails the PCI bus to start (code 12, conflicting addresses).
+fn pci_root_bridge(irq_of_slot: &[u8], taken_slots: u32, usb: bool, children: &[u8]) -> Vec<u8> {
     let mut body = eisa_name("_HID", "PNP0A08");
     body.extend(eisa_name("_CID", "PNP0A03"));
     body.extend(aml::named("_SEG", &aml::integer(0)));
@@ -189,6 +192,7 @@ fn pci_root_bridge(irq_of_slot: &[u8], taken_slots: u32, usb: bool) -> Vec<u8> {
     body.extend(aml::named("_CRS", &aml::buffer(&window)));
     body.extend(pci_routing_table(irq_of_slot, taken_slots, usb));
     body.extend(pci_host_bridge_osc());
+    body.extend_from_slice(children);
     aml::device("PCI0", &body)
 }
 
@@ -360,32 +364,32 @@ pub(super) fn dsdt(
     has_tpm: bool,
     usb: bool,
 ) -> Vec<u8> {
-    let mut system_bus = pci_root_bridge(irq_of_slot, taken_slots, usb);
-    system_bus.extend(legacy_device(
+    let mut legacy = legacy_device(
         "COM1",
         "PNP0501",
         1,
         &[resource::io(COM1_PORT, COM1_PORTS), resource::irq(COM1_IRQ)],
-    ));
-    system_bus.extend(legacy_device(
+    );
+    legacy.extend(legacy_device(
         "RTC",
         "PNP0B00",
         0,
         &[resource::io(RTC_PORT, RTC_PORTS)],
     ));
-    system_bus.extend(legacy_device(
+    legacy.extend(legacy_device(
         "PIC",
         "PNP0000",
         0,
         &PIC_PORTS.map(|(port, length)| resource::io(port, length)),
     ));
-    system_bus.extend(legacy_device(
+    legacy.extend(legacy_device(
         "PIT",
         "PNP0100",
         0,
         &[resource::io(PIT_PORT, PIT_PORTS)],
     ));
-    system_bus.extend(system_resources());
+    legacy.extend(system_resources());
+    let mut system_bus = pci_root_bridge(irq_of_slot, taken_slots, usb, &legacy);
     if has_tpm {
         system_bus.extend(tpm());
     }

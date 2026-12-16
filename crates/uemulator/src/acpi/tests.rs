@@ -470,18 +470,38 @@ fn dsdt_is_structurally_valid_aml_with_the_expected_namespace() {
         "._SB_.PCI0._CRS",
         "._SB_.PCI0._PRT",
         "._SB_.PCI0._OSC",
-        "._SB_.COM1",
-        "._SB_.COM1._HID",
-        "._SB_.COM1._CRS",
-        "._SB_.RTC_",
-        "._SB_.PIC_",
-        "._SB_.PIT_",
-        "._SB_.SYSR._CRS",
+        "._SB_.PCI0.COM1",
+        "._SB_.PCI0.COM1._HID",
+        "._SB_.PCI0.COM1._CRS",
+        "._SB_.PCI0.RTC_",
+        "._SB_.PCI0.PIC_",
+        "._SB_.PCI0.PIT_",
+        "._SB_.PCI0.SYSR._CRS",
         "._S5_",
     ] {
         assert!(
             names.iter().any(|name| name == expected),
             "{expected} in {names:?}"
+        );
+    }
+}
+
+/// Windows arbitrates the root bridge's I/O window against its siblings: a device beside PCI0
+/// that claims ports inside the window fails the whole PCI bus with code 12 (conflicting
+/// addresses), which Setup showed as "a media driver your computer needs is missing".
+#[test]
+fn devices_with_ports_in_the_root_bridge_window_are_its_children() {
+    let names = dsdt_names(2);
+    for device in ["COM1", "RTC_", "PIC_", "PIT_", "SYSR"] {
+        assert!(
+            names
+                .iter()
+                .any(|name| *name == format!("._SB_.PCI0.{device}")),
+            "{device} under PCI0 in {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| *name == format!("._SB_.{device}")),
+            "{device} beside PCI0 in {names:?}"
         );
     }
 }
