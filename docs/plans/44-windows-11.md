@@ -1,6 +1,6 @@
 # Windows 11 on the modern base: NVMe, SATA, e1000e and a bootable install disc
 
-**Status:** in progress (W1 to W5 done; W6, Windows 11 from its ISO, needs the ISO).
+**Status:** in progress (W1 to W5 done; W6: Windows 11 Setup (build 26300) boots from the ISO, reads its install image and stops at the license terms, which a person accepts; disk selection and the install not yet checked).
 
 Goal: `quick create win11 --base modern --cdrom Win11.iso` boots the Windows 11 installer through the UEFI firmware with Secure Boot and the TPM, setup lists an NVMe disk at its disk selection, installs to it, and the installed system boots from it and gets an address over the NAT. This is M8 of `41-windows-xp.md`: the modern base's disks are NVMe, its install disc is a SATA DVD drive on an AHCI controller, and its NIC is an e1000e.
 
@@ -26,6 +26,16 @@ Goal: `quick create win11 --base modern --cdrom Win11.iso` boots the Windows 11 
 | W6 | Windows 11 from its ISO | setup lists the NVMe disk, installs, and the installed system reaches the desktop and the network |
 
 ## Findings
+
+Windows 11 Setup from the ISO on the modern base, in the order the failures came:
+
+- Bug check 0x5C (HAL_INITIALIZATION_FAILED) in HAL's PM register setup: for a revision 5 or later FADT Windows uses only the `X_` blocks, and a Generic Address Structure's access size must cover its register (2 for PM1a_EVT and PM1a_CNT, 4 for PM_TMR; 0 counts as a byte). Fixed in `acpi/tables.rs`.
+- Bug check 0x50 in `bxvbda.sys` scanning `\Device\PhysicalMemory` for an iBFT: Windows 11 runs with SMAP and keeps EFLAGS.AC set in the kernel, and interrupt delivery in long mode cleared AC, which only real-mode delivery does (SDM, INT n). Fixed in `cpu/exception.rs`.
+- Bug check 0x1E, an execute fault at a low address: Windows calls runtime services at the address `SetVirtualAddressMap` gave them with the physical one unmapped, and the firmware was linked at a fixed address. It is now a static PIE that relocates itself in that call (`uemulator-firmware/src/relocate.rs`, `docs/plans/19-uefi-firmware.md`).
+- A black screen: Windows' boot library opens `ConsoleOutHandle`'s device path and, without one, stays in text mode, never asks for GOP and gives the kernel no framebuffer, so Setup ran unseen. The console handle has a vendor-hardware device path and GOP now.
+- "A media driver your computer needs is missing": the PCI root bridge had problem 12 (`STATUS_CONFLICTING_ADDRESSES`) because COM1, the RTC, the PIC, the PIT and the PNP0C02 resources were its siblings in `\_SB` while claiming ports inside its I/O window; Windows arbitrates the windows against siblings, Linux does not. They are PCI0's children now (`acpi/dsdt.rs`). Found by reading the root bridge's `DEVICE_NODE` out of guest RAM: its problem code and status sit beside its state history.
+
+With those, Setup draws, takes the USB keyboard (the firmware reads it too, below), reads `install.wim` from the SATA DVD and lists its editions. Debugging aids that found these: the GDB stub (a hardware breakpoint on `KeBugCheckEx` at `LSTAR - KiSystemCall64`'s offset, `monitor translate`), walking the System process's threads for their kernel stacks, and searching guest RAM for device instance paths. One earlier run ended in a guest triple fault some time after Setup was idle, under a debugging build; it has not come back since and is not understood.
 
 ## As built
 
