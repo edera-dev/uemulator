@@ -1067,7 +1067,11 @@ pub fn describe(machine: &Machine) -> String {
             Some(NetLink::Loop) => "link loop".to_string(),
             Some(NetLink::Udp(spec)) => format!("link udp {spec}"),
         };
-        out.push_str(&format!("  network {index} virtio, {link}\n"));
+        let model = match nic.model {
+            NetModel::Virtio => "virtio",
+            NetModel::E1000e => "e1000e",
+        };
+        out.push_str(&format!("  network {index} {model}, {link}\n"));
     }
     for (index, console) in settings.consoles.iter().enumerate() {
         let kind = match console {
