@@ -934,6 +934,22 @@ mod multiple_devices {
     }
 
     #[test]
+    fn usb_is_off_by_default_and_a_machine_with_it_keeps_it_across_a_reboot() {
+        assert!(!MachineConfig::new().usb);
+        let machine = EmulatedMachine::new(
+            MachineConfig::new()
+                .jit(JitMode::Off)
+                .kernel(fake_bzimage(&HELLO_RESET))
+                .memory_mib(MIN_MEMORY_MIB)
+                .usb(true),
+        )
+        .unwrap();
+        let vcpu = machine.vcpu.as_ref().unwrap();
+        assert!(vcpu.devcfg.usb);
+        assert!(vcpu.reboot.as_ref().unwrap().usb);
+    }
+
+    #[test]
     fn disks_keep_their_own_contents_in_config_order() {
         let mut machine = machine_with(|config| {
             config
@@ -1088,6 +1104,17 @@ mod multiple_devices {
     }
 
     #[test]
+    fn a_cdrom_needs_a_controller_for_it_or_a_bios_disc_boot() {
+        let iso = || Disk::memory(vec![0; 2048]);
+        let config = || MachineConfig::new().kernel(fake_bzimage(&[0xf4]));
+        let message = expect_config_error(EmulatedMachine::new(config().cdrom(iso())));
+        assert!(message.contains("IDE"), "{message}");
+        for bus in [DiskBus::Ide, DiskBus::Sata, DiskBus::Nvme] {
+            assert!(EmulatedMachine::new(config().disk_bus(bus).cdrom(iso())).is_ok());
+        }
+    }
+
+    #[test]
     fn input_without_a_display_has_a_handle_whose_pointer_area_is_the_display_size() {
         let machine = EmulatedMachine::new(
             MachineConfig::new()
@@ -1184,6 +1211,15 @@ mod config {
         assert!(!config.debug);
         assert!(!config.verify);
         assert!(config.unix_time.is_none());
+    }
+
+    #[test]
+    fn a_default_machine_has_none_of_the_legacy_pc_devices() {
+        let config = MachineConfig::new();
+        assert!(!config.i8042, "the i8042");
+        assert!(!config.vga, "the VGA");
+        assert_eq!(config.disk_bus, DiskBus::Virtio, "the IDE controller");
+        assert!(config.cdroms.is_empty());
     }
 
     #[test]
@@ -2166,11 +2202,13 @@ mod exits {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("icount="), "{}", lines[0]);
         assert!(lines[0].contains("rip="), "{}", lines[0]);
-        // INT3 is a trap: the state is left after it, at the end of the 9-byte program.
+        // Delivering the INT3 itself faults (there is no IDT), and a fault while delivering a
+        // software interrupt is reported at the instruction: the state is left on the INT3, the
+        // last byte of the program.
         assert!(
             lines[0].contains(&format!(
                 "rip={:016x}",
-                CODE_BASE + NULL_IDT_THEN_INT3.len() as u64
+                CODE_BASE + NULL_IDT_THEN_INT3.len() as u64 - 1
             )),
             "{}",
             lines[0]
@@ -2995,11 +3033,35 @@ mod boot_disk {
         assert_eq!(output, b"R");
     }
 
+    /// Reads sector 2 through int 13h. While its first byte is 0 it writes 1 there, prints 'R'
+    /// and resets through the i8042; once it is 1 it prints 'B' and powers off. Only the disk
+    /// carries the 1 from one boot to the next.
+    const RESET_ONCE_THROUGH_THE_DISK: [u8; 60] = [
+        0x31, 0xc0, 0x8e, 0xd8, 0x8e, 0xc0, 0xbb, 0x00, 0x7e, 0xb8, 0x01, 0x02, 0xb9, 0x02, 0x00,
+        0x30, 0xf6, 0xcd, 0x13, 0x80, 0x3e, 0x00, 0x7e, 0x00, 0x75, 0x1a, 0xc6, 0x06, 0x00, 0x7e,
+        0x01, 0xb8, 0x01, 0x03, 0xb9, 0x02, 0x00, 0x30, 0xf6, 0xcd, 0x13, 0xba, 0xf8, 0x03, 0xb0,
+        0x52, 0xee, 0xb0, 0xfe, 0xe6, 0x64, 0xf4, 0xba, 0xf8, 0x03, 0xb0, 0x42, 0xee, 0xfa, 0xf4,
+    ];
+
     #[test]
-    fn a_guest_reset_ends_a_bios_boot_instead_of_restarting_it() {
-        // mov al,0xfe; out 0x64,al; hlt
-        let (exit, _) = boot(disk_with_boot_sector(&[0xb0, 0xfe, 0xe6, 0x64, 0xf4]));
-        assert_eq!(exit, ExitReason::Reset);
+    fn a_guest_reset_boots_the_disk_again_as_it_was_left() {
+        let (exit, output) = boot(disk_with_boot_sector(&RESET_ONCE_THROUGH_THE_DISK));
+        assert_eq!(exit, ExitReason::Shutdown);
+        assert_eq!(output, b"RB");
+    }
+
+    #[test]
+    fn with_reboot_off_a_guest_reset_ends_a_bios_boot() {
+        let mut machine = EmulatedMachine::new(
+            MachineConfig::new()
+                .boot_disk(true)
+                .disk(disk_with_boot_sector(&RESET_ONCE_THROUGH_THE_DISK))
+                .memory_mib(MIN_MEMORY_MIB)
+                .reboot(false),
+        )
+        .expect("valid configuration");
+        machine.start().unwrap();
+        assert_eq!(machine.wait(), ExitReason::Reset);
     }
 }
 

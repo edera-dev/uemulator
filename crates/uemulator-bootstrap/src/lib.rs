@@ -10,6 +10,6 @@ mod debian;
 mod fedora;
 mod targz;
 
-pub use answers::{Answers, COMPLETION_MARKER, Distro, Payload, render};
+pub use answers::{Answers, COMPLETION_MARKER, Distro, InstallDisk, Payload, render};
 pub use cpio::{CpioFile, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, append_to_initramfs};
 pub use crypt::{SALT_LEN, salt_from_bytes, sha512_crypt};

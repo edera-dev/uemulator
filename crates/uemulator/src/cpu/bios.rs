@@ -18,7 +18,8 @@
 //!   18.2 Hz tick that advances the counter in the data area) are set up as POST leaves them.
 //!
 //! Text goes to the 16550 and keys come from it, so the host console is the screen and keyboard.
-//! There is no VGA: a boot loader that writes to B8000 draws into plain RAM.
+//! Without a VGA a boot loader that writes to B8000 draws into plain RAM; with one
+//! (`MachineConfig::vga`) `int 10h` writes there too (`bios_vga.rs`) and the VGA shows it.
 
 use alloc::collections::VecDeque;
 
@@ -28,6 +29,7 @@ use super::flags::{CF, IF, ZF};
 use super::modes::real_mode_segment;
 use super::*;
 use crate::boot::{e820_map, e820_map_with_acpi};
+use crate::dev::Devices;
 use crate::dev::pci::{CONFIG_ADDRESS_PORT, CONFIG_DATA_PORT};
 use crate::machine::ExitReason;
 
@@ -62,6 +64,8 @@ const FLOPPY_TABLE: [u8; 11] = [
 const VECTOR_FLOPPY_PARAMETERS: u64 = 0x1e;
 const VECTOR_FIXED_DISK_PARAMETERS: u64 = 0x41;
 const VECTOR_TIMER_IRQ: u64 = 0x08;
+/// IRQ 1, the i8042's keyboard interrupt.
+const VECTOR_KEYBOARD_IRQ: u64 = 0x09;
 /// The timer tick hook: the BIOS's INT 08h ends by calling it on every tick, and boot loaders
 /// (syslinux keeps its clock there) install their own handler.
 const VECTOR_USER_TIMER_TICK: u8 = 0x1c;
@@ -82,6 +86,7 @@ const BDA: u64 = 0x400;
 const BDA_COM1_BASE: u64 = BDA;
 const BDA_EBDA_SEGMENT: u64 = BDA + 0x0e;
 const BDA_EQUIPMENT: u64 = BDA + 0x10;
+const BDA_SHIFT_FLAGS: u64 = BDA + 0x17;
 const BDA_MEMORY_KIB: u64 = BDA + 0x13;
 const BDA_KEY_BUFFER_HEAD: u64 = BDA + 0x1a;
 const BDA_KEY_BUFFER_TAIL: u64 = BDA + 0x1c;
@@ -102,6 +107,9 @@ const KEY_BUFFER_START: u16 = 0x1e;
 const KEY_BUFFER_END: u16 = 0x3e;
 /// One serial port, a math coprocessor and an 80x25 colour display, no floppy drive.
 const EQUIPMENT_WORD: u16 = (1 << 9) | (0b10 << 4) | (1 << 1);
+/// Added with an i8042: its PS/2 mouse. NTDETECT looks for a mouse only when this is set, and
+/// without one in its hardware tree Windows XP never starts a mouse driver.
+const EQUIPMENT_POINTING_DEVICE: u16 = 1 << 2;
 const VIDEO_MODE_TEXT_80X25: u8 = 3;
 const TEXT_COLUMNS: u8 = 80;
 const TEXT_ROWS: u8 = 25;
@@ -136,6 +144,21 @@ const PIC_MASTER_ICW3: u32 = 1 << 2;
 const PIC_SLAVE_ICW3: u32 = 2;
 /// Only the timer and the cascade are unmasked: no device here raises the others for a BIOS.
 const PIC_MASTER_MASK: u32 = !((1 << 0) | (1 << 2)) & 0xff;
+/// IRQ 1 as well, when there is an i8042 for `int 09h` to read.
+const PIC_MASTER_KEYBOARD_UNMASK: u32 = 1 << 1;
+const I8042_DATA_PORT: u16 = 0x60;
+/// Set 1: the extended-key prefix, the release bit, and the modifiers `int 09h` tracks.
+const SCAN_EXTENDED_PREFIX: u8 = 0xe0;
+const SCAN_BREAK: u8 = 0x80;
+const SCAN_LEFT_SHIFT: u8 = 0x2a;
+const SCAN_RIGHT_SHIFT: u8 = 0x36;
+const SCAN_CTRL: u8 = 0x1d;
+const SCAN_ALT: u8 = 0x38;
+/// The BDA's shift flags (what `int 16h` AH=02h returns).
+const SHIFT_FLAG_RIGHT_SHIFT: u8 = 0x01;
+const SHIFT_FLAG_LEFT_SHIFT: u8 = 0x02;
+const SHIFT_FLAG_CTRL: u8 = 0x04;
+const SHIFT_FLAG_ALT: u8 = 0x08;
 const PIC_SLAVE_MASK: u32 = 0xff;
 const PIT_COMMAND_PORT: u16 = 0x43;
 const PIT_CHANNEL0_PORT: u16 = 0x40;
@@ -182,6 +205,30 @@ const STATUS_SECTOR_NOT_FOUND: u8 = 0x04;
 const STATUS_WRITE_FAULT: u8 = 0xcc;
 const STATUS_CONTROLLER_FAILURE: u8 = 0x20;
 const STATUS_NOT_SUPPORTED: u8 = 0x86;
+
+/// `int 15h` AH=C2h, the PS/2 pointing-device service: subfunctions in AL, statuses in AH.
+const FUNCTION_POINTING_DEVICE: u8 = 0xc2;
+const POINTING_ENABLE: u8 = 0x00;
+const POINTING_RESET: u8 = 0x01;
+const POINTING_SAMPLE_RATE: u8 = 0x02;
+const POINTING_RESOLUTION: u8 = 0x03;
+const POINTING_TYPE: u8 = 0x04;
+const POINTING_INITIALIZE: u8 = 0x05;
+const POINTING_EXTENDED: u8 = 0x06;
+const POINTING_HANDLER: u8 = 0x07;
+const POINTING_INVALID_FUNCTION: u8 = 0x01;
+const POINTING_INVALID_INPUT: u8 = 0x02;
+const POINTING_INTERFACE_ERROR: u8 = 0x03;
+/// Sample rates C202h selects by BH.
+const POINTING_SAMPLE_RATES: [u8; 7] = [10, 20, 40, 60, 80, 100, 200];
+/// C203h's resolutions run from 1 to 8 counts per millimetre, BH 0 to 3.
+const POINTING_RESOLUTION_COUNT: u8 = 4;
+/// C205h's packet sizes, in bytes.
+const POINTING_PACKET_SIZES: core::ops::RangeInclusive<u8> = 1..=8;
+/// C206h's BH.
+const POINTING_EXTENDED_STATUS: u8 = 0;
+const POINTING_EXTENDED_SCALING_1_TO_1: u8 = 1;
+const POINTING_EXTENDED_SCALING_2_TO_1: u8 = 2;
 
 // PCI BIOS 2.1 (`int 1ah` AH=B1h), which BIOS-era network boot ROMs such as iPXE use to find
 // their NIC. Status codes in AH; the signature is "PCI " in EDX.
@@ -251,6 +298,35 @@ fn pci_config_address(bus_devfn: u16, register: u16) -> u32 {
     ENABLE | (bus_devfn as u32) << BUS_DEVFN_SHIFT | (register & 0xfc) as u32
 }
 
+#[path = "bios_cdrom.rs"]
+mod cdrom;
+#[path = "bios_vga.rs"]
+mod vga;
+
+/// A BIOS drive: a disk (80h and up) or a CD-ROM (`cdrom::FIRST_CDROM_DRIVE` and up), by its
+/// index among its kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drive {
+    Fixed(usize),
+    Cdrom(usize),
+}
+
+impl Drive {
+    fn sector_bytes(self) -> usize {
+        match self {
+            Drive::Fixed(_) => SECTOR_BYTES,
+            Drive::Cdrom(_) => cdrom::CD_SECTOR_BYTES,
+        }
+    }
+
+    fn backend(self, devices: &mut Devices) -> Option<&mut dyn crate::disk::BlockBackend> {
+        match self {
+            Drive::Fixed(index) => devices.disk_backend(index),
+            Drive::Cdrom(index) => devices.cdrom_backend(index),
+        }
+    }
+}
+
 /// What the BIOS remembers between calls.
 pub(crate) struct Bios {
     /// Keys read from the console that no `int 16h` has taken yet, as key words (scan code in
@@ -262,6 +338,16 @@ pub(crate) struct Bios {
     row: u8,
     column: u8,
     drives: usize,
+    /// CD-ROMs, numbered from `cdrom::FIRST_CDROM_DRIVE`. They are not in the BDA's disk count.
+    cdroms: usize,
+    /// `int 10h` writes into the VGA's text memory rather than to the 16550.
+    vga: bool,
+    /// There is an i8042: `int 09h` reads its keys into `keys`.
+    i8042: bool,
+    /// The last keyboard byte was the E0h prefix.
+    extended_scan: bool,
+    /// What `bios_boot` started from a CD, for `int 13h` AH=4Bh.
+    cdrom_boot: Option<cdrom::BootImage>,
     /// End of the flat RAM buffer, which is past the PCI hole when there is RAM above 4 GiB.
     ram_top: u64,
     /// `boot::load_bios` put the ACPI tables at `acpi::REGION_BASE`: E820 reports them as ACPI
@@ -407,7 +493,16 @@ impl Cpu {
     /// leaves them when it hands over to the boot loader. Needs the devices to exist.
     /// `acpi_tables` says the ACPI tables are already in RAM, for the memory map.
     pub(crate) fn bios_install(&mut self, acpi_tables: bool) {
-        let drives = self.dev.lock().disk_count();
+        let (drives, cdroms, vga, i8042) = {
+            let mut devices = self.dev.lock();
+            devices.bios_level_trigger_pci_lines();
+            (
+                devices.disk_count(),
+                devices.cdrom_count(),
+                devices.has_vga(),
+                devices.has_i8042(),
+            )
+        };
         let ram_top = self.ram.len() as u64;
         self.bios = Some(Box::new(Bios {
             keys: VecDeque::new(),
@@ -415,6 +510,11 @@ impl Cpu {
             row: 0,
             column: 0,
             drives,
+            cdroms,
+            vga,
+            i8042,
+            extended_scan: false,
+            cdrom_boot: None,
             ram_top,
             acpi_tables,
         }));
@@ -460,7 +560,8 @@ impl Cpu {
         self.store_u16(BDA_COM1_BASE, UART_DATA_PORT);
         self.store_u16(BDA_EBDA_SEGMENT, EBDA_SEGMENT);
         self.store(EBDA_SEGMENT as u64 * 16, &[EBDA_KIB as u8]);
-        self.store_u16(BDA_EQUIPMENT, EQUIPMENT_WORD);
+        let pointing = if i8042 { EQUIPMENT_POINTING_DEVICE } else { 0 };
+        self.store_u16(BDA_EQUIPMENT, EQUIPMENT_WORD | pointing);
         self.store_u16(BDA_MEMORY_KIB, BASE_MEMORY_KIB);
         for at in [
             BDA_KEY_BUFFER_HEAD,
@@ -479,6 +580,9 @@ impl Cpu {
         self.store(BDA_DISK_COUNT, &[drives as u8]);
         self.store(BDA_ROWS, &[TEXT_ROWS - 1]);
         self.store(BDA_CHARACTER_HEIGHT, &[CHARACTER_HEIGHT]);
+        if vga {
+            self.bios_vga_install();
+        }
 
         self.port_write(PIC_MASTER_COMMAND, PIC_ICW1_INIT_WITH_ICW4);
         self.port_write(PIC_MASTER_DATA, PIC_MASTER_VECTORS);
@@ -488,7 +592,8 @@ impl Cpu {
         self.port_write(PIC_SLAVE_DATA, PIC_SLAVE_VECTORS);
         self.port_write(PIC_SLAVE_DATA, PIC_SLAVE_ICW3);
         self.port_write(PIC_SLAVE_DATA, PIC_ICW4_8086);
-        self.port_write(PIC_MASTER_DATA, PIC_MASTER_MASK);
+        let keyboard = if i8042 { PIC_MASTER_KEYBOARD_UNMASK } else { 0 };
+        self.port_write(PIC_MASTER_DATA, PIC_MASTER_MASK & !keyboard);
         self.port_write(PIC_SLAVE_DATA, PIC_SLAVE_MASK);
         self.port_write(PIT_COMMAND_PORT, PIT_CHANNEL0_MODE3);
         self.port_write(PIT_CHANNEL0_PORT, 0);
@@ -511,9 +616,13 @@ impl Cpu {
         );
     }
 
-    /// Loads the first sector of the first disk at 0000:7C00 and starts it with DL = 0x80, the
-    /// way `int 19h` does. A disk without the boot signature is "no bootable device".
+    /// Starts the first CD-ROM's El Torito boot image if it has one; otherwise loads the first
+    /// sector of the first disk at 0000:7C00 and starts it with DL = 0x80, the way `int 19h`
+    /// does. A disk without the boot signature is "no bootable device".
     pub(crate) fn bios_boot(&mut self) {
+        if self.bios_boot_cdrom() {
+            return;
+        }
         let mut sector = [0u8; SECTOR_BYTES];
         let loaded = self
             .dev
@@ -525,19 +634,26 @@ impl Cpu {
             return;
         }
         self.store(BOOT_SECTOR_ADDRESS, &sector);
+        self.bios_start_boot_code(0, BOOT_SECTOR_ADDRESS as u16, FIRST_FIXED_DRIVE);
+    }
+
+    /// Enters boot code at `segment:offset` in real mode the way a BIOS hands over: `drive` in
+    /// DL, every other register and data segment zero, the stack just under 0000:7C00,
+    /// interrupts on.
+    fn bios_start_boot_code(&mut self, segment: u16, offset: u16, drive: u8) {
         self.gpr = [0; 16];
-        self.gpr[RDX] = FIRST_FIXED_DRIVE as u64;
+        self.gpr[RDX] = drive as u64;
         self.set_stack_pointer(BOOT_SECTOR_ADDRESS);
         let code = self.seg[SEG_CS];
         self.seg[SEG_CS] = Seg {
-            sel: 0,
-            base: 0,
+            sel: segment,
+            base: (segment as u64) << 4,
             ..code
         };
         for index in [SEG_ES, SEG_SS, SEG_DS, SEG_FS, SEG_GS] {
             self.seg[index] = real_mode_segment(0, 0);
         }
-        self.rip = BOOT_SECTOR_ADDRESS;
+        self.rip = offset as u64;
         self.materialize_lazy_flags();
         self.eflags |= IF;
     }
@@ -577,6 +693,9 @@ impl Cpu {
                 return Err(Exception::Exit(ExitReason::TripleFault));
             }
             VECTOR_TIMER_IRQ => self.bios_timer_tick(),
+            VECTOR_KEYBOARD_IRQ if self.bios.as_ref().is_some_and(|bios| bios.i8042) => {
+                self.bios_keyboard_irq()
+            }
             v if VECTOR_MASTER_IRQS.contains(&v) => self.port_write(PIC_MASTER_COMMAND, PIC_EOI),
             v if VECTOR_SLAVE_IRQS.contains(&v) => {
                 self.port_write(PIC_SLAVE_COMMAND, PIC_EOI);
@@ -677,6 +796,9 @@ impl Cpu {
     }
 
     fn bios_video(&mut self) {
+        if self.bios.as_ref().is_some_and(|bios| bios.vga) {
+            return self.bios_vga_video();
+        }
         match self.ah() {
             // Set video mode: the display is a terminal, so there is nothing to switch.
             0x00 => {
@@ -777,6 +899,53 @@ impl Cpu {
         }
     }
 
+    /// `int 09h`: one byte from the i8042. Modifiers update the shift flags, other presses
+    /// become key words in the queue `int 16h` serves (released keys and the E0h prefix only
+    /// change state), then the PIC gets its EOI.
+    fn bios_keyboard_irq(&mut self) {
+        let byte = self.port_read(I8042_DATA_PORT) as u8;
+        self.port_write(PIC_MASTER_COMMAND, PIC_EOI);
+        let flags = self.peek(BDA_SHIFT_FLAGS, 1).map_or(0, |b| b[0]);
+        let Some(bios) = self.bios.as_mut() else {
+            return;
+        };
+        if byte == SCAN_EXTENDED_PREFIX {
+            bios.extended_scan = true;
+            return;
+        }
+        let extended = core::mem::take(&mut bios.extended_scan);
+        let (scan, released) = (byte & !SCAN_BREAK, byte & SCAN_BREAK != 0);
+        let modifier = match scan {
+            SCAN_LEFT_SHIFT if !extended => SHIFT_FLAG_LEFT_SHIFT,
+            SCAN_RIGHT_SHIFT if !extended => SHIFT_FLAG_RIGHT_SHIFT,
+            SCAN_CTRL => SHIFT_FLAG_CTRL,
+            SCAN_ALT => SHIFT_FLAG_ALT,
+            _ => 0,
+        };
+        if modifier != 0 {
+            let flags = if released {
+                flags & !modifier
+            } else {
+                flags | modifier
+            };
+            self.store(BDA_SHIFT_FLAGS, &[flags]);
+            return;
+        }
+        if released {
+            return;
+        }
+        let shift = flags & (SHIFT_FLAG_LEFT_SHIFT | SHIFT_FLAG_RIGHT_SHIFT) != 0;
+        // The cursor block's keys behind E0h type nothing, like the keypad's with Num Lock off.
+        let character = if extended {
+            0
+        } else {
+            super::bios_keys::character_for_key(scan as u16, shift, flags & SHIFT_FLAG_CTRL != 0)
+        };
+        if bios.keys.len() < KEY_QUEUE_LIMIT {
+            bios.keys.push_back((scan as u16) << 8 | character as u16);
+        }
+    }
+
     fn bios_keyboard(&mut self) {
         self.bios_collect_keys();
         let pending = self.bios.as_ref().and_then(|b| b.keys.front().copied());
@@ -807,7 +976,10 @@ impl Cpu {
                 None => self.set_returned_flag(ZF, true),
             },
             // Shift state.
-            0x02 | 0x12 => self.set_reg16(RAX, 0),
+            0x02 | 0x12 => {
+                let flags = self.peek(BDA_SHIFT_FLAGS, 1).map_or(0, |b| b[0]);
+                self.set_reg16(RAX, flags as u16);
+            }
             _ => {}
         }
     }
@@ -1015,25 +1187,33 @@ impl Cpu {
         Some((cylinders, GEOMETRY_HEADS, GEOMETRY_SECTORS))
     }
 
-    /// The disk index of a BIOS drive number, if there is such a disk.
-    fn bios_drive(&self, drive: u8) -> Option<usize> {
+    /// The disk or CD-ROM a BIOS drive number names, if there is one.
+    fn bios_drive(&self, drive: u8) -> Option<Drive> {
+        let bios = self.bios.as_ref()?;
+        if let Some(index) = drive.checked_sub(cdrom::FIRST_CDROM_DRIVE) {
+            return (usize::from(index) < bios.cdroms).then_some(Drive::Cdrom(index.into()));
+        }
         let index = drive.checked_sub(FIRST_FIXED_DRIVE)? as usize;
-        (index < self.bios.as_ref()?.drives).then_some(index)
+        (index < bios.drives).then_some(Drive::Fixed(index))
     }
 
-    /// Reads or writes `count` sectors from `lba` of disk `index` to or from guest memory at
+    /// Reads or writes `count` sectors from `lba` of `drive` to or from guest memory at
     /// `linear`. Returns the BIOS status.
     fn disk_transfer(
         &mut self,
-        index: usize,
+        drive: Drive,
         lba: u64,
         count: u64,
         linear: u64,
         write: bool,
     ) -> u8 {
-        let bytes = count as usize * SECTOR_BYTES;
+        if write && matches!(drive, Drive::Cdrom(_)) {
+            return STATUS_WRITE_PROTECTED;
+        }
+        let sector_bytes = drive.sector_bytes();
+        let bytes = count as usize * sector_bytes;
         let range = lba
-            .checked_mul(SECTOR_BYTES as u64)
+            .checked_mul(sector_bytes as u64)
             .and_then(|start| Some((start, start.checked_add(bytes as u64)?)));
         let outgoing = match write {
             true => match self.peek(linear, bytes) {
@@ -1044,7 +1224,7 @@ impl Cpu {
         };
         let buffer = {
             let mut devices = self.dev.lock();
-            let Some(disk) = devices.disk_backend(index) else {
+            let Some(disk) = drive.backend(&mut devices) else {
                 return STATUS_BAD_COMMAND;
             };
             let Some((start, end)) = range.filter(|(_, end)| *end <= disk.len()) else {
@@ -1081,8 +1261,12 @@ impl Cpu {
         if function == 0x00 {
             return self.succeed();
         }
-        let Some(index) = self.bios_drive(self.dl()) else {
+        let Some(drive) = self.bios_drive(self.dl()) else {
             return self.fail(STATUS_BAD_COMMAND);
+        };
+        let index = match drive {
+            Drive::Fixed(index) => index,
+            Drive::Cdrom(index) => return self.bios_cdrom_disk(function, index),
         };
         match function {
             // Status of the last operation.
@@ -1100,7 +1284,7 @@ impl Cpu {
                 }
                 let lba = (cylinder * GEOMETRY_HEADS + head) * GEOMETRY_SECTORS + (sector - 1);
                 let linear = self.real_address(SEG_ES, self.reg16(RBX));
-                match self.disk_transfer(index, lba, count, linear, function == 0x03) {
+                match self.disk_transfer(drive, lba, count, linear, function == 0x03) {
                     STATUS_OK => self.succeed(),
                     status => {
                         self.set_al(0);
@@ -1139,14 +1323,14 @@ impl Cpu {
                 self.succeed();
                 self.set_ah(EDD_VERSION_3);
             }
-            0x42 | 0x43 => self.bios_extended_transfer(index, function == 0x43),
+            0x42 | 0x43 => self.bios_extended_transfer(drive, function == 0x43),
             0x48 => self.bios_drive_parameters(index),
             _ => self.fail(STATUS_BAD_COMMAND),
         }
     }
 
     /// `int 13h` AH=42h/43h: the disk address packet at DS:SI says what to move.
-    fn bios_extended_transfer(&mut self, index: usize, write: bool) {
+    fn bios_extended_transfer(&mut self, drive: Drive, write: bool) {
         let packet = self.real_address(SEG_DS, self.reg16(RSI));
         let Some(header) = self.peek(packet, EDD_PACKET_BYTES) else {
             return self.fail(STATUS_BAD_COMMAND);
@@ -1167,7 +1351,7 @@ impl Cpu {
         } else {
             ((segment as u64) << 4) + offset as u64
         };
-        match self.disk_transfer(index, lba, count, linear, write) {
+        match self.disk_transfer(drive, lba, count, linear, write) {
             STATUS_OK => {
                 self.succeed();
             }
@@ -1271,6 +1455,7 @@ impl Cpu {
                 };
                 self.bios_memory_map(&map)
             }
+            (FUNCTION_POINTING_DEVICE, _) => self.bios_pointing_device(),
             // Not supported: get configuration, APM, the Intel speed-step and target-mode probes,
             // device wait, keyboard intercept.
             (function, _) => {
@@ -1280,6 +1465,64 @@ impl Cpu {
                 self.fail(STATUS_NOT_SUPPORTED);
             }
         }
+    }
+
+    /// `int 15h` AH=C2h on the i8042's PS/2 mouse. NTDETECT finds the mouse through it.
+    /// Packets are never delivered to a C207h handler (that needs an `int 74h` that calls it),
+    /// which only DOS mouse drivers want; Windows drives the mouse itself once it runs.
+    fn bios_pointing_device(&mut self) {
+        use crate::dev::i8042::{
+            ACK, MOUSE_DEFAULTS, MOUSE_DISABLE, MOUSE_ENABLE, MOUSE_IDENTIFY, MOUSE_RESET,
+            MOUSE_SAMPLE_RATE, MOUSE_SCALING_1_TO_1, MOUSE_SCALING_2_TO_1, MOUSE_SET_RESOLUTION,
+            MOUSE_STATUS,
+        };
+        if !self.bios.as_ref().is_some_and(|bios| bios.i8042) {
+            return self.fail(STATUS_NOT_SUPPORTED);
+        }
+        let function = self.al();
+        let argument = (self.reg16(RBX) >> 8) as u8;
+        let (command, command_argument) = match (function, argument) {
+            (POINTING_ENABLE, 0) => (MOUSE_DISABLE, None),
+            (POINTING_ENABLE, 1) => (MOUSE_ENABLE, None),
+            (POINTING_RESET, _) => (MOUSE_RESET, None),
+            (POINTING_SAMPLE_RATE, index) if (index as usize) < POINTING_SAMPLE_RATES.len() => (
+                MOUSE_SAMPLE_RATE,
+                Some(POINTING_SAMPLE_RATES[index as usize]),
+            ),
+            (POINTING_RESOLUTION, resolution) if resolution < POINTING_RESOLUTION_COUNT => {
+                (MOUSE_SET_RESOLUTION, Some(resolution))
+            }
+            (POINTING_TYPE, _) => (MOUSE_IDENTIFY, None),
+            (POINTING_INITIALIZE, size) if POINTING_PACKET_SIZES.contains(&size) => {
+                (MOUSE_DEFAULTS, None)
+            }
+            (POINTING_EXTENDED, POINTING_EXTENDED_STATUS) => (MOUSE_STATUS, None),
+            (POINTING_EXTENDED, POINTING_EXTENDED_SCALING_1_TO_1) => (MOUSE_SCALING_1_TO_1, None),
+            (POINTING_EXTENDED, POINTING_EXTENDED_SCALING_2_TO_1) => (MOUSE_SCALING_2_TO_1, None),
+            (POINTING_HANDLER, _) => return self.succeed(),
+            (POINTING_ENABLE..=POINTING_EXTENDED, _) => return self.fail(POINTING_INVALID_INPUT),
+            _ => return self.fail(POINTING_INVALID_FUNCTION),
+        };
+        let reply = self
+            .dev
+            .lock()
+            .bios_mouse_command(command, command_argument);
+        let Some(reply) = reply.filter(|reply| reply.first() == Some(&ACK)) else {
+            return self.fail(POINTING_INTERFACE_ERROR);
+        };
+        let byte = |index: usize| reply.get(index).copied().unwrap_or(0);
+        match function {
+            // BH the id, BL the self-test result.
+            POINTING_RESET => self.set_reg16(RBX, (byte(2) as u16) << 8 | byte(1) as u16),
+            POINTING_TYPE => self.set_reg16(RBX, (byte(1) as u16) << 8),
+            POINTING_EXTENDED if command == MOUSE_STATUS => {
+                self.set_reg16(RBX, (self.reg16(RBX) & 0xff00) | byte(1) as u16);
+                self.set_reg16(RCX, (self.reg16(RCX) & 0xff00) | byte(2) as u16);
+                self.set_reg16(RDX, (self.reg16(RDX) & 0xff00) | byte(3) as u16);
+            }
+            _ => {}
+        }
+        self.succeed();
     }
 
     /// `int 15h` AX=E820h: one entry of the memory map per call, EBX continuing.
@@ -1443,6 +1686,164 @@ mod tests {
             }
         }
         Stop::Limit
+    }
+
+    #[test]
+    fn with_an_i8042_and_a_vga_keys_typed_on_the_terminal_come_through_int_09h() {
+        let mut code = POLL_TWO_KEYS.to_vec();
+        code.push(0xf4);
+        let mut harness = Harness::real_with_devices(
+            &code,
+            DevConfig {
+                i8042: true,
+                vga: true,
+                ..Default::default()
+            },
+        );
+        harness.cpu.bios_install(false);
+        harness.console.write(b"A\r");
+        // The keys come by IRQ 1, which `run_polling` does not deliver: take it at every
+        // instruction boundary, as `Cpu::run` does, or it only ever looks right after an `int`,
+        // where IF is clear.
+        let mut stop = Stop::Limit;
+        for step in 0..1_000_000 {
+            if step % 100 == 0 {
+                let now = harness.cpu.now_ns();
+                harness.cpu.tick_devices(now);
+            }
+            if let Some(vector) = harness.cpu.pending_interrupt() {
+                harness.cpu.deliver_hardware_interrupt(vector);
+            }
+            stop = harness.run(1);
+            if let Stop::Fault {
+                vector,
+                error_code,
+                software,
+            } = stop
+            {
+                harness.cpu.deliver_event(vector, error_code, software);
+                stop = Stop::Limit;
+            }
+            if stop != Stop::Limit {
+                break;
+            }
+        }
+        assert_eq!(stop, Stop::Halted);
+        assert_eq!(harness.cpu.gpr[RBX] as u16, 0x1e41, "Shift+A");
+        assert_eq!(harness.cpu.gpr[RAX] as u16, 0x1c0d, "Enter");
+        assert_eq!(
+            harness.cpu.peek(BDA_SHIFT_FLAGS, 1),
+            Some(&[0][..]),
+            "Shift was released"
+        );
+    }
+
+    // int 11h; mov bx, ax; hlt
+    const EQUIPMENT: [u8; 5] = [0xcd, 0x11, 0x89, 0xc3, 0xf4];
+    // mov ax, C201h; int 15h; mov dx, ax; mov ax, C204h; int 15h; hlt
+    const MOUSE_RESET_THEN_TYPE: [u8; 13] = [
+        0xb8, 0x01, 0xc2, 0xcd, 0x15, 0x89, 0xc2, 0xb8, 0x04, 0xc2, 0xcd, 0x15, 0xf4,
+    ];
+    // C203h BH=3 (8 counts/mm), C202h BH=6 (200 samples/s), C200h BH=1 (enable), then C206h
+    // BH=0 (status into BL, CL, DL); hlt
+    const MOUSE_CONFIGURE_THEN_STATUS: [u8; 29] = [
+        0xb8, 0x03, 0xc2, 0xb7, 0x03, 0xcd, 0x15, 0xb8, 0x02, 0xc2, 0xb7, 0x06, 0xcd, 0x15, 0xb8,
+        0x00, 0xc2, 0xb7, 0x01, 0xcd, 0x15, 0xb8, 0x06, 0xc2, 0xb7, 0x00, 0xcd, 0x15, 0xf4,
+    ];
+    // mov ax, C201h; int 15h; hlt
+    const MOUSE_RESET: [u8; 6] = [0xb8, 0x01, 0xc2, 0xcd, 0x15, 0xf4];
+    // mov ax, C202h; mov bh, 7; int 15h; hlt
+    const MOUSE_BAD_SAMPLE_RATE: [u8; 8] = [0xb8, 0x02, 0xc2, 0xb7, 0x07, 0xcd, 0x15, 0xf4];
+
+    fn machine_with_i8042(code: &[u8], i8042: bool) -> Harness {
+        let mut harness = Harness::real_with_devices(
+            code,
+            DevConfig {
+                i8042,
+                ..Default::default()
+            },
+        );
+        harness.cpu.bios_install(false);
+        harness
+    }
+
+    #[test]
+    fn post_makes_the_usb_controllers_line_level_triggered_and_leaves_the_rest_edge() {
+        /// in al, 4D1h (the slave ELCR); hlt
+        const READ_SLAVE_ELCR: [u8; 5] = [0xba, 0xd1, 0x04, 0xec, 0xf4];
+        const IRQS_PER_PIC: u8 = 8;
+        let line = crate::dev::pci::USB_INTERRUPT_LINE;
+        assert!(line >= IRQS_PER_PIC, "the test reads the slave's ELCR");
+        for usb in [false, true] {
+            let mut harness = Harness::real_with_devices(
+                &READ_SLAVE_ELCR,
+                DevConfig {
+                    usb,
+                    ..Default::default()
+                },
+            );
+            harness.cpu.bios_install(false);
+            run_to_halt(&mut harness);
+            let elcr = harness.cpu.al();
+            let expected = if usb { 1 << (line - IRQS_PER_PIC) } else { 0 };
+            assert_eq!(elcr, expected, "usb {usb}");
+        }
+    }
+
+    #[test]
+    fn the_equipment_word_lists_a_pointing_device_only_with_an_i8042() {
+        for i8042 in [false, true] {
+            let mut harness = machine_with_i8042(&EQUIPMENT, i8042);
+            run_to_halt(&mut harness);
+            let word = harness.cpu.reg16(RBX);
+            assert_eq!(word & EQUIPMENT_POINTING_DEVICE != 0, i8042, "{word:#06x}");
+            assert_eq!(word & !EQUIPMENT_POINTING_DEVICE, EQUIPMENT_WORD);
+        }
+    }
+
+    #[test]
+    fn the_pointing_device_service_resets_and_identifies_the_ps2_mouse() {
+        let mut harness = machine_with_i8042(&MOUSE_RESET_THEN_TYPE, true);
+        run_to_halt(&mut harness);
+        assert!(!carry(&harness), "{}", harness.cpu.dump_regs());
+        assert_eq!(harness.cpu.reg16(RDX) >> 8, 0, "the reset's AH");
+        assert_eq!(
+            harness.cpu.reg16(RBX),
+            0x0000,
+            "a standard mouse's id in BH"
+        );
+        let mut harness = machine_with_i8042(&MOUSE_RESET, true);
+        run_to_halt(&mut harness);
+        assert_eq!(
+            harness.cpu.reg16(RBX),
+            0x00aa,
+            "the reset's id and its self-test byte"
+        );
+    }
+
+    #[test]
+    fn the_pointing_device_service_sets_rate_resolution_and_reporting() {
+        let mut harness = machine_with_i8042(&MOUSE_CONFIGURE_THEN_STATUS, true);
+        run_to_halt(&mut harness);
+        assert!(!carry(&harness), "{}", harness.cpu.dump_regs());
+        assert_ne!(
+            harness.cpu.reg16(RBX) as u8 & crate::dev::i8042::MOUSE_STATUS_ENABLED,
+            0
+        );
+        assert_eq!(harness.cpu.reg16(RCX) as u8, 3, "resolution");
+        assert_eq!(harness.cpu.reg16(RDX) as u8, 200, "sample rate");
+    }
+
+    #[test]
+    fn the_pointing_device_service_refuses_bad_input_and_a_machine_without_a_mouse() {
+        let mut harness = machine_with_i8042(&MOUSE_BAD_SAMPLE_RATE, true);
+        run_to_halt(&mut harness);
+        assert!(carry(&harness));
+        assert_eq!(ah(&harness), POINTING_INVALID_INPUT);
+        let mut harness = machine_with_i8042(&MOUSE_RESET_THEN_TYPE, false);
+        run_to_halt(&mut harness);
+        assert!(carry(&harness));
+        assert_eq!(ah(&harness), STATUS_NOT_SUPPORTED);
     }
 
     fn carry(harness: &Harness) -> bool {

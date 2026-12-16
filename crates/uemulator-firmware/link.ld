@@ -16,6 +16,14 @@ SECTIONS
     }
     .text : ALIGN(16) { *(.text._start) *(.text .text.*) }
     .rodata : ALIGN(16) { *(.rodata .rodata.*) }
+    /* Every absolute address in the image, for SetVirtualAddressMap to move (relocate.rs). The
+       dynamic linking sections are only here because a PIE link makes them. */
+    .rela.dyn : ALIGN(8) { __rela_start = .; *(.rela.dyn .rela.*) __rela_end = .; }
+    .dynamic : ALIGN(8) { *(.dynamic) }
+    .dynsym : ALIGN(8) { *(.dynsym) }
+    .dynstr : { *(.dynstr) }
+    .hash : ALIGN(8) { *(.hash) }
+    .gnu.hash : ALIGN(8) { *(.gnu.hash) }
     /* Rust's default relocation model reaches other symbols through the GOT; with a static link
        its entries are plain addresses, filled in by the linker. */
     /* Everything above is never written once the image is loaded, everything from here on may

@@ -16,8 +16,8 @@ use crate::dev::kv::SharedKeyValueStore;
 use crate::dev::passthrough::PassthroughDevice;
 use crate::dev::tpm::{STORE_PREFIX, TpmConfig};
 use crate::dev::{
-    DISPLAY_FUNCTIONS, DevConfig, DisplayDevices, EntropyFn, INPUT_FUNCTIONS, MAX_VIRTIO_FUNCTIONS,
-    RngSource,
+    DISPLAY_FUNCTIONS, DevConfig, DiskBus, DisplayDevices, EntropyFn, INPUT_FUNCTIONS,
+    MAX_VIRTIO_FUNCTIONS, NicModel, RngSource,
 };
 use crate::disk::Disk;
 use crate::display::{self, DisplayHandle, InputHandle};
@@ -230,6 +230,12 @@ pub struct MachineConfig {
     cpus: usize,
     smt: bool,
     disks: Vec<Disk>,
+    cdroms: Vec<Disk>,
+    disk_bus: DiskBus,
+    nic_model: NicModel,
+    i8042: bool,
+    vga: bool,
+    usb: bool,
     net_macs: Vec<[u8; 6]>,
     consoles: Vec<ConsoleKind>,
     display: DisplayMode,
@@ -284,6 +290,12 @@ impl Default for MachineConfig {
             cpus: MIN_CPUS,
             smt: true,
             disks: Vec::new(),
+            cdroms: Vec::new(),
+            disk_bus: DiskBus::Virtio,
+            nic_model: NicModel::Virtio,
+            i8042: false,
+            usb: false,
+            vga: false,
             net_macs: Vec::new(),
             consoles: Vec::new(),
             display: DisplayMode::None,
@@ -422,11 +434,58 @@ impl MachineConfig {
         self
     }
 
+    /// Adds a CD-ROM drive holding this ISO 9660 image (2048-byte sectors). With `boot_disk` the
+    /// BIOS boots the first one first when it carries an El Torito no-emulation boot image, and
+    /// serves it to `int 13h` as drive E0h (`docs/plans/41-windows-xp.md`).
+    pub fn cdrom(mut self, disk: Disk) -> Self {
+        self.cdroms.push(disk);
+        self
+    }
+
+    /// The controller the disks hang off (`DiskBus`), virtio-blk by default. With IDE the
+    /// CD-ROMs join them, the first disk primary master and the first CD-ROM secondary master, at
+    /// most four devices between them; otherwise only the BIOS sees the CD-ROMs.
+    pub fn disk_bus(mut self, bus: DiskBus) -> Self {
+        self.disk_bus = bus;
+        self
+    }
+
+    /// Adds a VGA: its registers, and its text mode (B8000h) repainted on the first console's
+    /// terminal. With it the BIOS's `int 10h` writes into text memory, as a VGA BIOS does.
+    pub fn vga(mut self, on: bool) -> Self {
+        self.vga = on;
+        self
+    }
+
+    /// Adds the i8042 keyboard controller with a PS/2 keyboard and mouse, as on a legacy PC
+    /// (ports 60h and 64h, IRQ 1 and 12). The `input` handle then feeds them instead of virtio
+    /// keyboard and tablet devices; pointer positions reach the guest as relative movement.
+    pub fn i8042(mut self, on: bool) -> Self {
+        self.i8042 = on;
+        self
+    }
+
+    /// Adds a USB 2.0 (EHCI) controller with a USB keyboard and an absolute USB tablet. The
+    /// `input` handle then feeds them instead of virtio keyboard and tablet devices, while the
+    /// guest's drivers read them; with `i8042` as well, input goes to the PS/2 devices until
+    /// then (the firmware's and an early boot's keyboard).
+    pub fn usb(mut self, on: bool) -> Self {
+        self.usb = on;
+        self
+    }
+
     /// Adds a virtio-net device with this MAC; frames flow through `EmulatedMachine::nets()`
     /// (`net()` for the first). Call it again for more NICs, each with its own MAC: the n-th
     /// call is the n-th handle.
     pub fn net(mut self, mac: [u8; 6]) -> Self {
         self.net_macs.push(mac);
+        self
+    }
+
+    /// What the NICs are (`NicModel`), virtio-net by default. With `E1000e` they are 82574Ls
+    /// after the disk controllers, which Windows drives without a downloaded driver.
+    pub fn nic_model(mut self, model: NicModel) -> Self {
+        self.nic_model = model;
         self
     }
 
@@ -651,11 +710,12 @@ impl MachineConfig {
     /// Whether a guest reset request (keyboard controller, port 0x92, port 0xCF9) restarts the
     /// machine in place (the default) or ends the run with `ExitReason::Reset`.
     ///
-    /// A restart looks like a cold boot to the guest: the kernel, initrd and command line are
-    /// loaded again into freshly zeroed RAM, the CPU and every device start from power-on state,
+    /// A restart looks like a cold boot to the guest: the kernel, initrd and command line (or the
+    /// UEFI firmware, or under `boot_disk` the BIOS) are loaded again into freshly zeroed RAM, the CPU and every device start from power-on state,
     /// virtual time starts at 0 and the JIT starts with an empty code cache. What survives is
     /// what the embedder holds or what a real machine keeps: the `ConsoleHandle` and `NetHandle`
-    /// (with whatever is queued in them), the stop flag, the disk image and its contents, and the
+    /// (with whatever is queued in them), the stop flag, the disk and CD-ROM images and their
+    /// contents, and the
     /// RTC (re-read from the host clock, or re-applied from `unix_time`). A guest that panics
     /// with `panic=-1` therefore reboots forever; end such a run with `stop()`.
     ///
@@ -1036,9 +1096,18 @@ struct RebootImage {
     /// The embedder holds these; the new devices must be built around them, like the NICs.
     display: Option<DisplayHandle>,
     input: Option<InputHandle>,
+    i8042: bool,
+    usb: bool,
+    disk_bus: DiskBus,
+    nic_model: NicModel,
+    vga: bool,
     gpu: Option<GpuLink>,
     /// Set when the machine boots UEFI firmware: that image and handoff replace the kernel.
     uefi: Option<(Vec<u8>, boot::FirmwareParams)>,
+    /// Set when the machine boots its disk through the BIOS (`MachineConfig::boot_disk`),
+    /// which then replaces the kernel; its CD-ROMs stay in their drives, as they would on a PC
+    /// (Windows setup reboots from the disk with the CD still in).
+    bios: bool,
 }
 
 /// The kernel (and hypervisor) the UEFI firmware is to boot, if the machine was given one.
@@ -1188,6 +1257,13 @@ impl crate::disk::BlockBackend for ShadowDisk {
 fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConfig, ConsoleHandle) {
     let twin_uart = ConsoleHandle::default();
     let devices = DevConfig {
+        // Only the BIOS reads CD-ROMs, and verify refuses BIOS boots.
+        cdroms: Vec::new(),
+        disk_bus: main.disk_bus,
+        nic_model: main.nic_model,
+        i8042: main.i8042,
+        usb: main.usb,
+        vga: main.vga,
         disks: main
             .disks
             .iter_mut()
@@ -1302,6 +1378,7 @@ struct Finished {
     /// memory that cannot be freed (`GuestRam::zeroed_again`).
     ram: GuestRam,
     disks: Vec<Disk>,
+    cdroms: Vec<Disk>,
     /// Stopped, for the next boot's devices.
     passthrough: Vec<Box<dyn PassthroughDevice>>,
 }
@@ -1363,6 +1440,7 @@ impl Vcpu {
             };
             back_with_huge_pages(&mut ram);
             let loaded = match &image.uefi {
+                _ if image.bios => boot::load_bios(&mut ram, image.acpi.as_ref()),
                 Some((firmware, params)) => boot::load_uefi_firmware(
                     &mut ram,
                     firmware,
@@ -1397,6 +1475,7 @@ impl Vcpu {
             self.ram = ram;
             self.devcfg = DevConfig {
                 disks: finished.disks,
+                cdroms: finished.cdroms,
                 nets: image.nets.clone(),
                 virtio_consoles: image.virtio_consoles.clone(),
                 iommu: image.iommu,
@@ -1409,8 +1488,12 @@ impl Vcpu {
                 tpm: image.tpm.clone(),
                 display,
                 input: image.input.clone(),
-                // Only a kernel boot restarts; a BIOS disk boot ends at a reset.
-                acpi_tables: false,
+                i8042: image.i8042,
+                usb: image.usb,
+                disk_bus: image.disk_bus,
+                nic_model: image.nic_model,
+                vga: image.vga,
+                acpi_tables: image.bios && image.acpi.is_some(),
             };
         }
     }
@@ -1778,15 +1861,16 @@ impl Vcpu {
             gpu.set_device_waker(None);
         }
         // Before the RAM is released: the devices stop the passed-through hardware's DMA.
-        let (disks, passthrough) = cpu
+        let parts = cpu
             .dev
             .into_devices()
             .map(crate::dev::Devices::into_parts)
             .unwrap_or_default();
         let finished = Finished {
             ram: core::mem::take(&mut cpu.ram),
-            disks,
-            passthrough,
+            disks: parts.disks,
+            cdroms: parts.cdroms,
+            passthrough: parts.passthrough,
         };
         (reason, finished)
     }
@@ -1881,6 +1965,7 @@ impl EmulatedMachine {
             }
         }
         let mut ram = allocate_ram(cfg.memory_mib)?;
+        ram.set_vga_window(cfg.vga);
         // Xen keeps the 16550 for itself and hands dom0 its console as `hvc0`; a virtio console
         // would be a second `hvc` that never sees Xen's output.
         let kinds = if cfg.consoles.is_empty() && cfg.hypervisor.is_some() {
@@ -1963,22 +2048,62 @@ impl EmulatedMachine {
         if let Some(link) = &cfg.gpu {
             validate_gpu(link, has_display, cfg.verify)?;
         }
+        /// Two channels of two devices each.
+        const IDE_DEVICES: usize = 4;
+        const AHCI_PORTS: usize = crate::dev::ahci::PORTS;
+        if cfg.disk_bus == DiskBus::Ide && disk_count + cfg.cdroms.len() > IDE_DEVICES {
+            return Err(Error::BadConfig(format!(
+                "{} disks and CD-ROMs configured; the IDE controller has room for {IDE_DEVICES}",
+                disk_count + cfg.cdroms.len()
+            )));
+        }
+        if cfg.disk_bus == DiskBus::Sata && disk_count + cfg.cdroms.len() > AHCI_PORTS {
+            return Err(Error::BadConfig(format!(
+                "{} disks and CD-ROMs configured; the SATA controller has room for {AHCI_PORTS}",
+                disk_count + cfg.cdroms.len()
+            )));
+        }
+        if cfg.disk_bus == DiskBus::Nvme && cfg.cdroms.len() > AHCI_PORTS {
+            return Err(Error::BadConfig(format!(
+                "{} CD-ROMs configured; the SATA controller they go on has room for {AHCI_PORTS}",
+                cfg.cdroms.len()
+            )));
+        }
+        // CD-ROMs go on the IDE or the AHCI controller; on virtio disks only the BIOS reads one,
+        // for a boot of the disc, and a kernel boot never sees it.
+        if !cfg.cdroms.is_empty() && cfg.disk_bus == DiskBus::Virtio && !cfg.boot_disk {
+            return Err(Error::BadConfig(
+                "CD-ROMs need the IDE or SATA controller (disk_bus ide, sata or nvme) or a BIOS \
+                 boot of the disc (boot_disk)"
+                    .into(),
+            ));
+        }
         let functions = virtio_console_count
-            + disk_count
+            + match cfg.disk_bus {
+                DiskBus::Virtio => disk_count,
+                DiskBus::Ide => 0,
+                DiskBus::Nvme => disk_count + !cfg.cdroms.is_empty() as usize,
+                DiskBus::Sata => 1,
+            }
             + cfg.net_macs.len()
             + rng.is_some() as usize
             + if has_display { DISPLAY_FUNCTIONS } else { 0 }
             + if has_input { INPUT_FUNCTIONS } else { 0 };
         if functions > MAX_VIRTIO_FUNCTIONS {
             return Err(Error::BadConfig(format!(
-                "{functions} virtio devices configured (consoles, disks, NICs, the display, \
+                "{functions} PCI devices configured (consoles, disks, NICs, the display, \
                  input and the entropy source); the PCI bus has room for {MAX_VIRTIO_FUNCTIONS}"
             )));
         }
+        let e1000e_nics = if cfg.nic_model == NicModel::E1000e {
+            cfg.net_macs.len()
+        } else {
+            0
+        };
         if !cfg.passthrough.is_empty() {
             if functions + cfg.passthrough.len() > MAX_VIRTIO_FUNCTIONS {
                 return Err(Error::BadConfig(format!(
-                    "{functions} virtio devices and {} passed through; the PCI bus has room for \
+                    "{functions} emulated PCI devices and {} passed through; the PCI bus has room for \
                      {MAX_VIRTIO_FUNCTIONS}",
                     cfg.passthrough.len()
                 )));
@@ -1990,7 +2115,7 @@ impl EmulatedMachine {
                         .into(),
                 ));
             }
-            crate::dev::passthrough::check(&mut cfg.passthrough, functions)
+            crate::dev::passthrough::check(&mut cfg.passthrough, functions, e1000e_nics)
                 .map_err(Error::BadConfig)?;
         }
         // The bus 0 slots mirrored passthrough paths take, which the virtio functions and the
@@ -1998,7 +2123,7 @@ impl EmulatedMachine {
         let passthrough_root_slots = if cfg.passthrough.is_empty() {
             0
         } else {
-            crate::dev::pci::PassthroughLayout::new(&mut cfg.passthrough, functions)
+            crate::dev::pci::PassthroughLayout::new(&mut cfg.passthrough, functions, e1000e_nics)
                 .map_or(0, |layout| layout.topology.root_slots)
         };
         let mut cmdline = cfg.cmdline.clone().unwrap_or_else(|| {
@@ -2073,8 +2198,10 @@ impl EmulatedMachine {
                         .into(),
                 ));
             }
-            if disk_count == 0 {
-                return Err(Error::BadConfig("boot_disk needs a disk".into()));
+            if disk_count == 0 && cfg.cdroms.is_empty() {
+                return Err(Error::BadConfig(
+                    "boot_disk needs a disk or a CD-ROM".into(),
+                ));
             }
             if cfg.verify {
                 return Err(Error::BadConfig(
@@ -2088,6 +2215,7 @@ impl EmulatedMachine {
             iommu: cfg.iommu,
             cpus: cfg.cpus as u32,
             tpm: cfg.tpm,
+            usb: cfg.usb,
         });
         let uefi = cfg.uefi_firmware.as_ref().map(|image| {
             let params = boot::FirmwareParams {
@@ -2153,6 +2281,9 @@ impl EmulatedMachine {
         });
         let devcfg = DevConfig {
             disks: cfg.disks,
+            cdroms: core::mem::take(&mut cfg.cdroms),
+            disk_bus: cfg.disk_bus,
+            nic_model: cfg.nic_model,
             nets,
             virtio_consoles,
             iommu: cfg.iommu,
@@ -2170,6 +2301,9 @@ impl EmulatedMachine {
                 ram.len() as u64,
             ),
             input: input.clone(),
+            i8042: cfg.i8042,
+            usb: cfg.usb,
+            vga: cfg.vga,
             acpi_tables: cfg.boot_disk && acpi.is_some(),
         };
         // A copy, not a clone: a clone of a `GuestRam` shares the memory.
@@ -2183,29 +2317,32 @@ impl EmulatedMachine {
         };
         // Verification cannot restart (the twin's devices cannot be rebuilt in step), so it keeps
         // no image and a reset ends the run.
-        let reboot =
-            (cfg.reboot && !cfg.verify && cfg.firmware.is_none() && !cfg.boot_disk).then(|| {
-                RebootImage {
-                    kernel: cfg.kernel,
-                    initrd: cfg.initrd,
-                    cmdline,
-                    hypervisor,
-                    nets: devcfg.nets.clone(),
-                    virtio_consoles: devcfg.virtio_consoles.clone(),
-                    iommu: cfg.iommu,
-                    deferred_kicks: cfg.deferred_device_kicks,
-                    cpus: cfg.cpus,
-                    smt: cfg.smt,
-                    acpi,
-                    key_value_store: cfg.key_value_store,
-                    rng: devcfg.rng.clone(),
-                    tpm,
-                    display: display.clone(),
-                    input: input.clone(),
-                    gpu: cfg.gpu.clone(),
-                    uefi,
-                }
-            });
+        let reboot = (cfg.reboot && !cfg.verify && cfg.firmware.is_none()).then(|| RebootImage {
+            kernel: cfg.kernel,
+            initrd: cfg.initrd,
+            cmdline,
+            hypervisor,
+            nets: devcfg.nets.clone(),
+            virtio_consoles: devcfg.virtio_consoles.clone(),
+            iommu: cfg.iommu,
+            deferred_kicks: cfg.deferred_device_kicks,
+            cpus: cfg.cpus,
+            smt: cfg.smt,
+            acpi,
+            key_value_store: cfg.key_value_store,
+            rng: devcfg.rng.clone(),
+            tpm,
+            display: display.clone(),
+            input: input.clone(),
+            i8042: cfg.i8042,
+            usb: cfg.usb,
+            disk_bus: cfg.disk_bus,
+            nic_model: cfg.nic_model,
+            vga: cfg.vga,
+            gpu: cfg.gpu.clone(),
+            uefi,
+            bios: cfg.boot_disk,
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(HostRequests::default());
         if cfg.verify || cfg.boot_disk {

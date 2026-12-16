@@ -1422,6 +1422,12 @@ impl Cpu {
     /// pushed return address is right. Opcodes are `Insn::op`: one-byte opcodes as is, `0f xx` as
     /// `0x1xx`.
     pub fn exec(&mut self, i: &Insn) -> ExecResult<()> {
+        let result = self.exec_instruction(i);
+        self.forget_ac_translations();
+        result
+    }
+
+    fn exec_instruction(&mut self, i: &Insn) -> ExecResult<()> {
         if self.debug.debugctl & super::debug::DEBUGCTL_BUS_LOCK_DETECT != 0
             && !self.debug.watch_accesses
             && Self::is_locked(i)
@@ -1818,6 +1824,7 @@ impl Cpu {
             }
             // int3
             0xcc => {
+                self.software_interrupt_start = Some(self.rip);
                 self.rip = next;
                 return Err(Exception::Fault {
                     vector: VECTOR_BREAKPOINT,
@@ -1830,6 +1837,7 @@ impl Cpu {
                 if self.redirect_software_interrupt(i.imm as u8, next)? {
                     return Ok(());
                 }
+                self.software_interrupt_start = Some(self.rip);
                 self.rip = next;
                 return Err(Exception::Fault {
                     vector: i.imm as u8,

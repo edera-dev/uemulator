@@ -6,6 +6,7 @@
 use core::ffi::c_void;
 use core::ptr;
 
+use crate::ehci;
 use crate::events;
 use crate::gop;
 use crate::handoff::Framebuffer;
@@ -331,11 +332,13 @@ fn fill_pending() {
     if console.pending_key.is_some() {
         return;
     }
-    let decoded = virtio_input::read_key().or_else(|| {
-        keys::decode(serial::read_byte, || {
-            keys::following_byte(serial::read_byte, time::now_ns)
-        })
-    });
+    let decoded = virtio_input::read_key()
+        .or_else(ehci::read_key)
+        .or_else(|| {
+            keys::decode(serial::read_byte, || {
+                keys::following_byte(serial::read_byte, time::now_ns)
+            })
+        });
     console.pending_key = decoded;
     if let Some(key) = decoded {
         notify(key);
@@ -479,6 +482,12 @@ pub fn init() {
         guids::SIMPLE_TEXT_OUTPUT,
         (OUTPUT.get() as *mut SimpleTextOutput).cast(),
     );
+    // Windows' boot library reads the console handle's device path before it picks a console;
+    // without one its boot manager and loader stayed in text mode, never asked for GOP, handed
+    // the kernel no framebuffer, and Setup ran on a black screen.
+    let path = crate::devicepath::DevicePath::new().vendor_hardware(guids::UEMULATOR_CONSOLE);
+    let path = alloc::boxed::Box::leak(path.as_bytes().to_vec().into_boxed_slice());
+    let _ = protocols::install(handle, guids::DEVICE_PATH, path.as_mut_ptr().cast());
     let system = SYSTEM_TABLE.get();
     system.console_in_handle = handle;
     system.con_in = INPUT.get();

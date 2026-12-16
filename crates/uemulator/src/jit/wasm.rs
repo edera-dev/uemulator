@@ -1289,6 +1289,12 @@ impl Jit {
     ///
     /// Also clears the page's code flag under the lock, which is what `install` checks under the
     /// same lock (see `native.rs`).
+    /// The native cache's sub-page check (`native::Jit::write_misses_code`); this one keeps no
+    /// byte map, so every store to a page with code drops its blocks.
+    pub fn write_misses_code(&self, _pa: u64, _len: usize) -> bool {
+        false
+    }
+
     pub fn invalidate_page(&self, ppn: u64, flags: &CodePages) {
         let shared = &*self.shared;
         let mut state = shared.lock();

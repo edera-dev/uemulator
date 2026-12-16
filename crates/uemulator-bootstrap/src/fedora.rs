@@ -20,8 +20,6 @@ const REPOSITORY: &str =
 /// package asked for beyond it (htop, for one) needs this as well.
 const EVERYTHING_REPOSITORY: &str =
     "https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Everything/x86_64/os/";
-/// The installed system's first disk (virtio-blk), without `/dev/` as kickstart wants it.
-const DISK: &str = "vda";
 
 pub(crate) fn render(answers: &Answers) -> Payload {
     Payload {
@@ -35,6 +33,8 @@ pub(crate) fn render(answers: &Answers) -> Payload {
 }
 
 fn kickstart(answers: &Answers) -> String {
+    // Kickstart names disks without `/dev/`.
+    let disk = answers.disk.name();
     let Answers {
         user,
         password_hash,
@@ -81,9 +81,9 @@ fn kickstart(answers: &Answers) -> String {
     }
     out.push_str("firstboot --disable\n");
     // autopart makes the EFI system or BIOS boot partition the firmware needs by itself.
-    let _ = writeln!(out, "ignoredisk --only-use={DISK}");
+    let _ = writeln!(out, "ignoredisk --only-use={disk}");
     out.push_str("zerombr\n");
-    let _ = writeln!(out, "clearpart --all --initlabel --drives={DISK}");
+    let _ = writeln!(out, "clearpart --all --initlabel --drives={disk}");
     out.push_str("autopart\n");
     out.push_str("reboot\n");
 

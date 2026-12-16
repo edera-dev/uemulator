@@ -11,6 +11,13 @@ fn main() {
         if std::env::var_os("UEMULATOR_FIRMWARE_ELF").is_none() {
             println!("cargo:rustc-link-arg-bins=--oformat=binary");
         }
-        println!("cargo:rustc-link-arg-bins=--no-pie");
+        // Position independent, with the relocations kept in the image (`link.ld`) and also
+        // applied for the link address, where the library loads it: `SetVirtualAddressMap`
+        // applies them again for the address the OS moves the image to (`relocate.rs`).
+        println!("cargo:rustc-link-arg-bins=-pie");
+        println!("cargo:rustc-link-arg-bins=--apply-dynamic-relocs");
+        println!("cargo:rustc-link-arg-bins=--no-dynamic-linker");
+        // A relocation in .text (mapped read-only) is a link error: tables of addresses go in data.
+        println!("cargo:rustc-link-arg-bins=-ztext");
     }
 }

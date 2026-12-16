@@ -195,6 +195,9 @@ impl Cpu {
         first_is_exception: bool,
     ) -> Option<ExitReason> {
         let (mut vector, mut error_code, mut software) = (vector, error_code, software);
+        // Taken unconditionally so a value left by an instruction whose fault was never
+        // delivered cannot rewind a later delivery.
+        let software_interrupt_start = self.software_interrupt_start.take();
         let mut class = if first_is_exception {
             fault_class(vector)
         } else {
@@ -228,6 +231,9 @@ impl Cpu {
                 }) => {
                     if vector == VECTOR_DOUBLE_FAULT {
                         return Some(ExitReason::TripleFault);
+                    }
+                    if software && let Some(start) = software_interrupt_start {
+                        self.rip = start;
                     }
                     software = false;
                     let nested_class = fault_class(nested_vector);
@@ -361,7 +367,9 @@ impl Cpu {
         self.rip = target;
         // Resolve lazy flags first: the masking below edits `eflags` directly.
         self.materialize_lazy_flags();
-        self.eflags &= !(TF | NT | RF | VM | AC);
+        // AC is not among them (SDM Vol. 2, INT n, IA-32e mode): only real-mode delivery
+        // clears it. Windows with SMAP keeps its kernel at AC=1 and loses it otherwise.
+        self.eflags &= !(TF | NT | RF | VM);
         // Only interrupt gates mask interrupts; trap gates leave IF alone.
         if gate_type == GATE_TYPE_INTERRUPT {
             self.eflags &= !IF;
@@ -957,6 +965,23 @@ mod tests {
             let after = h.cpu.eflags_full();
             assert_eq!(after & IF, IF);
             assert_eq!(after & CLEARED_ON_ENTRY, 0);
+        }
+
+        /// Only real-mode delivery clears AC (SDM Vol. 2 INT n); in long mode the handler
+        /// runs with the interrupted code's AC, which is why Linux's entry code does `clac`.
+        /// Windows with SMAP keeps its kernel at AC=1 and relies on it surviving: a cleared AC
+        /// leaks into the interrupted thread and the next driver read of a user mapping bug
+        /// checks (0x50, subtype 0xF).
+        #[test]
+        fn delivery_keeps_ac() {
+            let mut h = base();
+            h.cpu.eflags = RESERVED_ONE | IF | AC;
+            h.cpu.deliver_event(0x20, None, false);
+            assert_eq!(h.cpu.eflags_full() & AC, AC);
+            set_gate(&mut h, 0x21, Gate::trap(handler_for(0x21)));
+            h.cpu.eflags = RESERVED_ONE | AC;
+            h.cpu.deliver_event(0x21, None, false);
+            assert_eq!(h.cpu.eflags_full() & AC, AC);
         }
 
         #[test]

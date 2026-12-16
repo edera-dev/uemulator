@@ -10,7 +10,8 @@ use uemulator::{
 };
 
 use crate::args::{
-    ConsoleArg, DEFAULT_VIEWER_ADDRESS, DisplayArg, NetLink, RuntimeArgs, Settings, SmpArg,
+    ConsoleArg, DEFAULT_VIEWER_ADDRESS, DisplayArg, NetLink, NetModel, RuntimeArgs, Settings,
+    SmpArg,
 };
 use crate::checkpoints::{self, MachineFiles};
 use crate::frontend::web::WebViewer;
@@ -285,8 +286,23 @@ fn build_config(
             .map_err(|e| format!("open disk {path}: {e}"))?;
         cfg = cfg.disk(Disk::from_backend(backend));
     }
+    for path in &settings.cdroms {
+        let iso = Disk::open(path, true)
+            .map_err(|e| format!("open CD-ROM image {}: {e}", path.display()))?;
+        cfg = cfg.cdrom(iso);
+    }
     for index in 0..settings.networks.len() {
         cfg = cfg.net(guest_mac(index));
+    }
+    // The library gives every NIC one model.
+    if let Some(first) = settings.networks.first() {
+        if settings.networks.iter().any(|nic| nic.model != first.model) {
+            return Err("a machine's NICs must all be the same model (--network)".into());
+        }
+        cfg = cfg.nic_model(match first.model {
+            NetModel::Virtio => uemulator::NicModel::Virtio,
+            NetModel::E1000e => uemulator::NicModel::E1000e,
+        });
     }
     for console in console_list(settings) {
         cfg = cfg.console(console_kind(console));
@@ -317,6 +333,11 @@ fn build_config(
     cfg = cfg
         .reboot(!settings.no_reboot)
         .iommu(settings.iommu)
+        .acpi(settings.acpi.unwrap_or(true))
+        .i8042(settings.i8042.unwrap_or(false))
+        .usb(settings.usb.unwrap_or(false))
+        .disk_bus(settings.disk_bus.unwrap_or_default().library())
+        .vga(settings.vga.unwrap_or(false))
         .tpm(settings.tpm)
         .secure_boot(settings.secure_boot);
     if let Some(cpus) = settings.cpus {

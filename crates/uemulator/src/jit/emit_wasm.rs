@@ -97,6 +97,9 @@ const SEG_BASE: u32 = (offset_of!(Cpu, seg) + offset_of!(Seg, base)) as u32;
 const CR0: u32 = offset_of!(Cpu, cr0) as u32;
 const CR4: u32 = offset_of!(Cpu, cr4) as u32;
 const CPL: u32 = offset_of!(Cpu, cpl) as u32;
+/// `Cpu::tlb_holds_ac_translations`: inline `clac` and `popf` hand over to the interpreter while
+/// it is set (`Cpu::forget_ac_translations`).
+const TLB_HOLDS_AC: u32 = offset_of!(Cpu, tlb_holds_ac_translations) as u32;
 const MULTI: u32 = offset_of!(Cpu, multi) as u32;
 const PKRU: u32 = offset_of!(Cpu, pkru) as u32;
 const TSC_AUX: u32 = offset_of!(Cpu, tsc_aux) as u32;
@@ -5856,6 +5859,11 @@ impl<'a> Gen<'a> {
         self.flush_flags();
         self.flags = None;
         self.svm_guest_running();
+        // It may clear AC, which must empty the TLB's `tlb_needs_ac` entries.
+        self.c
+            .local_get(CPU)
+            .mem(op::I32_LOAD8_U, TLB_HOLDS_AC)
+            .op(op::I32_OR);
         self.c.begin_if(BLOCK_VOID);
         self.helper_in_branch(index as usize, rip);
         self.c.op(op::ELSE);
@@ -6030,6 +6038,13 @@ impl<'a> Gen<'a> {
     fn ring0_system(&mut self, insn: &Insn, index: u32, rip: u64) {
         const GS_BASE: u32 = SEG_BASE + SEG_SIZE * SEG_GS as u32;
         self.above_ring0();
+        // clac also goes out of line while the TLB holds translations only AC allows.
+        if insn.op == 0x101 && insn.modrm == MODRM_CLAC {
+            self.c
+                .local_get(CPU)
+                .mem(op::I32_LOAD8_U, TLB_HOLDS_AC)
+                .op(op::I32_OR);
+        }
         self.c.op(op::I32_EQZ).begin_if(BLOCK_VOID);
         if insn.op == 0x101 && insn.modrm == MODRM_SWAPGS {
             self.c

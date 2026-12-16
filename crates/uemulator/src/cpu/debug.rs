@@ -148,6 +148,7 @@ impl Cpu {
     }
 
     pub(crate) fn dispatch_step(&mut self) -> ExecResult<()> {
+        self.forget_ac_translations();
         if self.debug_slow_path() {
             self.step_debug()
         } else if self.uses_jit() {

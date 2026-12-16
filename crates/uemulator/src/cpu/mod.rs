@@ -6,8 +6,7 @@ mod avx_special;
 // The BIOS disk boot is for hosted machines only (`docs/plans/17-bios.md`).
 #[cfg(not(freestanding))]
 mod bios;
-#[cfg(not(freestanding))]
-mod bios_keys;
+pub(crate) mod bios_keys;
 mod bmi;
 pub(crate) mod cet;
 #[cfg(test)]
@@ -111,6 +110,13 @@ pub(crate) use sys::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE};
 pub(crate) const DEFAULT_RANDOM_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
 pub(crate) type ExecResult<T> = Result<T, Exception>;
+
+/// What the devices have waiting for a vCPU (`Cpu::devices_waiting`).
+#[derive(Clone, Copy)]
+struct DevicesWaiting {
+    nmi: bool,
+    interrupt: bool,
+}
 
 /// Outcome of `Cpu::before_step`.
 enum BeforeStep {
@@ -472,7 +478,8 @@ const GPRS_PER_DUMP_LINE: usize = 4;
 /// `#[repr(C)]` keeps declaration order: the JIT writes `lazy_op` and `lazy_size` with one
 /// 16-bit store, so `lazy_size` must directly follow `lazy_op`. Every other field the JIT
 /// touches (`gpr`, `rip`, `icount`, `block_exit_requested`, `prepaid_icount`, `lazy_dst`,
-/// `lazy_src`, `seg[].base`, `tlb_active_base`) is found with `offset_of!`.
+/// `lazy_src`, `seg[].base`, `tlb_active_base`, `tlb_holds_ac_translations`) is found with
+/// `offset_of!`.
 #[repr(C)]
 #[derive(Snapshot)]
 pub(crate) struct Cpu {
@@ -502,6 +509,11 @@ pub(crate) struct Cpu {
     /// can execute stale instructions; `step_block` clears it.
     #[snapshot(skip)]
     pub block_exit_requested: bool,
+    /// Whether `tlb_needs_ac` may have a bit set. Generated code reads it (inline `clac` and
+    /// `popf` leave for the interpreter while it is set), so it sits here, within reach of an
+    /// aarch64 `ldrb` offset.
+    #[snapshot(skip)]
+    pub tlb_holds_ac_translations: bool,
     /// `shadow_stack_active()` as of entering the running chain of JIT blocks, which generated
     /// near calls and returns test to decide whether to touch the shadow stack. `step_block`
     /// sets it; within a chain it cannot go stale because everything that changes the answer
@@ -643,6 +655,18 @@ pub(crate) struct Cpu {
     /// One-instruction interrupt inhibit after `mov ss` and after an `sti` that turned IF on.
     /// `run` clears it right after `before_step` has consulted it.
     pub interrupt_shadow: bool,
+    /// Where the `int n`, `int3` or `into` being delivered starts. Those advance `rip` past
+    /// themselves before delivery, since that is the return address the handler gets; a fault
+    /// while delivering one is reported at the instruction instead (SDM 3A 6.12.1.1), which
+    /// `deliver_chain` puts back from here. Windows' HAL depends on it: its #GP handler emulates
+    /// `int n` in virtual-8086 mode by reading the opcode at the saved EIP. Set and consumed
+    /// within one instruction, so not saved.
+    #[snapshot(skip)]
+    pub software_interrupt_start: Option<u64>,
+    /// `devices_waiting`'s last answer, with the `DevHandle::unlocked_acquisitions` it holds
+    /// for: until some code takes the devices again it is still true.
+    #[snapshot(skip)]
+    devices_waiting_as_of: Option<(u64, DevicesWaiting)>,
     /// Guest physical RAM starting at address 0. It must never be resized or moved after
     /// `Cpu::new`, because `ram_base` and the TLB addends point into it.
     #[snapshot(skip)]
@@ -673,6 +697,13 @@ pub(crate) struct Cpu {
     /// Where the `tlb_large` entries may be; it swaps with them (`svm::ParkedTlb`).
     #[snapshot(skip)]
     pub tlb_large_regions: LargeRegions,
+    /// The slots of `tlb_filled` holding a supervisor translation of a user page that SMAP allows
+    /// only because EFLAGS.AC is set (`Cpu::translate`). AC changes without a TLB flush, so
+    /// every path that clears it must empty them (`forget_ac_translations`), or a kernel access
+    /// after `clac` skips the #PF. Never set without the `tlb_filled` bit, never global.
+    #[snapshot(skip)]
+    pub tlb_needs_ac: Vec<u64>,
+
     #[snapshot(skip)]
     pub decode_cache: Vec<DecodeCacheEntry>,
     /// Bumping it invalidates the whole decode cache at once. Starts at 1 so the zeroed
@@ -1097,12 +1128,16 @@ impl Cpu {
             st: [[0; 10]; 8],
             halted: false,
             interrupt_shadow: false,
+            software_interrupt_start: None,
+            devices_waiting_as_of: None,
             ram,
             tlb: vec![TLB_EMPTY; 2 * TLB_ENTRIES_PER_MODE],
             tlb_filled: vec![0; TLB_FILLED_WORDS],
             tlb_global: vec![0; TLB_FILLED_WORDS],
             tlb_large: vec![0; TLB_FILLED_WORDS],
             tlb_large_regions: LargeRegions::EMPTY,
+            tlb_needs_ac: vec![0; TLB_FILLED_WORDS],
+            tlb_holds_ac_translations: false,
             ram_base: 0,
             decode_cache: if has_machine_state {
                 vec![
@@ -1322,7 +1357,29 @@ impl Cpu {
         // waiting for it (`vcpus::ATTENTION_NMI`).
         !(self.interrupt_shadow
             || (self.threads.is_some() && self.attention() & vcpus::ATTENTION_NMI == 0)
-            || !self.dev.lock().nmi_pending())
+            || !self.devices_waiting().nmi)
+    }
+
+    /// Whether the devices have an NMI or an interrupt for this vCPU. `before_step` asks before
+    /// every instruction; with one host thread the answer is kept until something takes the
+    /// devices again, which spares the interpreter two trips into them per instruction. Both
+    /// are read together: one lock for one of them would make a kept answer for the other stale.
+    fn devices_waiting(&mut self) -> DevicesWaiting {
+        if let (Some(now), Some((then, waiting))) =
+            (self.dev.unlocked_acquisitions(), self.devices_waiting_as_of)
+            && now == then
+        {
+            return waiting;
+        }
+        let waiting = {
+            let mut devices = self.dev.lock();
+            DevicesWaiting {
+                nmi: devices.nmi_pending(),
+                interrupt: devices.interrupt_pending(),
+            }
+        };
+        self.devices_waiting_as_of = self.dev.unlocked_acquisitions().map(|now| (now, waiting));
+        waiting
     }
 
     /// Runs the per-step housekeeping: device/stop polling, interrupt delivery, halt handling.
@@ -1380,7 +1437,7 @@ impl Cpu {
             && !self.interrupt_shadow
             && !self.gdb_holds_interrupts()
             && (self.threads.is_none() || self.attention() & vcpus::ATTENTION_IRQ != 0)
-            && self.dev.lock().interrupt_pending()
+            && self.devices_waiting().interrupt
             && let Some(vector) = self.pending_interrupt()
         {
             self.halted = false;
@@ -1815,6 +1872,7 @@ impl Cpu {
             self.interrupt_shadow,
             self.dev.lock().state(self.now_ns())
         );
+        s += &self.stack_dump();
         s += &self.kernel_log_matches();
         #[cfg(all(feature = "jit", target_arch = "wasm32"))]
         if let Some(jit) = &self.jit {
@@ -1851,6 +1909,36 @@ impl Cpu {
             s += "\n";
         }
         s
+    }
+
+    /// The top of the stack as words of the current mode's width, read through the page tables
+    /// without side effects: where a guest that stopped (a Windows bugcheck halts with
+    /// interrupts off) left its call frames and arguments.
+    fn stack_dump(&self) -> String {
+        const STACK_DUMP_WORDS: u64 = 32;
+        const WORDS_PER_LINE: u64 = 8;
+        let width: u64 = if self.is_long64() { 8 } else { 4 };
+        let paging = self.debug_paging();
+        let top = self.seg[SEG_SS].base.wrapping_add(self.stack_pointer());
+        let mut s = format!("stack at {top:x}:");
+        for index in 0..STACK_DUMP_WORDS {
+            if index % WORDS_PER_LINE == 0 {
+                s += "\n ";
+            }
+            let linear = top.wrapping_add(index * width);
+            let word = self.debug_translate(&paging, linear).and_then(|physical| {
+                let bytes = self.ram.slice(physical, width as usize)?;
+                let mut wide = [0u8; 8];
+                wide[..bytes.len()].copy_from_slice(bytes);
+                Some(u64::from_le_bytes(wide))
+            });
+            match word {
+                Some(word) if width == 4 => s += &format!(" {word:08x}"),
+                Some(word) => s += &format!(" {word:016x}"),
+                None => s += " ????????",
+            }
+        }
+        s + "\n"
     }
 
     /// Scans guest RAM for the kernel's `Linux version` banner: the printk ring buffer starts

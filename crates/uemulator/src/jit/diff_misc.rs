@@ -411,6 +411,52 @@ fn stac_and_clac_set_and_clear_ac_within_a_block() {
     ]);
 }
 
+/// Kernel code at CPL 0 with SMAP on and every boot page user-accessible, so each load through
+/// rsi is a supervisor access to a user page.
+fn smap_kernel_setup(harness: &mut Harness) {
+    const CR4_SMAP: u64 = 1 << 21;
+    ring3_setup(harness);
+    harness.cpu.cpl = 0;
+    harness.cpu.cr4 |= CR4_SMAP;
+}
+
+#[test]
+fn a_user_page_cached_under_stac_faults_after_clac_or_popf_in_the_same_block() {
+    // stac; mov rax,[rsi]; clac; mov rax,[rsi]; hlt
+    check_stop_with(
+        &[
+            0x0f, 0x01, 0xcb, 0x48, 0x8b, 0x06, 0x0f, 0x01, 0xca, 0x48, 0x8b, 0x06, 0xf4,
+        ],
+        smap_kernel_setup,
+        Stop::Fault {
+            vector: 14,
+            error_code: Some(1),
+            software: false,
+        },
+    );
+    // stac; mov rax,[rsi]; pushfq; and dword [rsp], ~AC; popfq; mov rax,[rsi]; hlt
+    check_stop_with(
+        &[
+            0x0f, 0x01, 0xcb, 0x48, 0x8b, 0x06, 0x9c, 0x81, 0x24, 0x24, 0xff, 0xff, 0xfb, 0xff,
+            0x9d, 0x48, 0x8b, 0x06, 0xf4,
+        ],
+        smap_kernel_setup,
+        Stop::Fault {
+            vector: 14,
+            error_code: Some(1),
+            software: false,
+        },
+    );
+    // stac; mov rax,[rsi]; mov [rsi],rax; mov rax,[rsi]; hlt: allowed throughout
+    check_stop_with(
+        &[
+            0x0f, 0x01, 0xcb, 0x48, 0x8b, 0x06, 0x48, 0x89, 0x06, 0x48, 0x8b, 0x06, 0xf4,
+        ],
+        smap_kernel_setup,
+        Stop::Halted,
+    );
+}
+
 #[test]
 fn sti_then_a_block_of_instructions_then_hlt() {
     // sti; add rax, rcx; add rax, rcx; hlt

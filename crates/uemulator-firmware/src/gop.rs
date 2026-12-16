@@ -254,7 +254,8 @@ extern "efiapi" fn blt(
     SUCCESS
 }
 
-/// Publishes the protocol on a handle of its own when the machine has a screen.
+/// Publishes the protocol on the console handle when the machine has a screen, as EDK2's console
+/// splitter does, so a loader that asks the console for graphics finds them.
 pub fn init(framebuffer: Option<Framebuffer>) {
     let Some(framebuffer) = framebuffer else {
         return;
@@ -270,7 +271,8 @@ pub fn init(framebuffer: Option<Framebuffer>) {
     mode.frame_buffer_size = framebuffer.size as usize;
     PROTOCOL.get().mode = mode;
     let interface: *mut c_void = (PROTOCOL.get() as *mut GraphicsOutput).cast();
-    if protocols::install(ptr::null_mut(), GRAPHICS_OUTPUT, interface).is_err() {
+    let console = crate::tables::SYSTEM_TABLE.get().console_out_handle;
+    if protocols::install(console, GRAPHICS_OUTPUT, interface).is_err() {
         crate::serial::println!("firmware: could not publish the graphics output protocol");
     }
 }

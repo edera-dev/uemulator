@@ -141,13 +141,15 @@ enum QuickCmd {
     /// Create a machine, downloading its kernel and initramfs
     ///
     /// Without --disk or --create-disk the machine gets a 64 GiB (sparse) disk, without --network a
-    /// NIC linked with user-mode NAT, and without --console a virtio console.
+    /// NIC linked with user-mode NAT, and without --console a virtio console. Without --install
+    /// it installs from its --cdrom, which its firmware boots (`--base legacy --cdrom XP.iso`).
     Create {
         /// Machine name: letters, digits, '.', '_' and '-'
         name: String,
-        /// The distro whose netboot installer the machine boots
-        #[arg(long, value_name = "DISTRO")]
-        install: Distro,
+        /// The distro whose netboot installer the machine boots; without it, the machine boots
+        /// its --cdrom through its firmware
+        #[arg(long, value_name = "DISTRO", required_unless_present = "cdrom")]
+        install: Option<Distro>,
         #[command(flatten)]
         hardware: HardwareArgs,
         #[command(flatten)]
@@ -295,9 +297,10 @@ enum AdvancedCmd {
     /// enters any bzImage directly. With `--hypervisor` the firmware boots Xen and the kernel
     /// becomes its dom0.
     Boot {
-        /// Linux bzImage
+        /// Linux bzImage. Without one, `--firmware bios` or `uefi` boots the machine's CD-ROM or
+        /// disks
         #[arg(long)]
-        kernel: PathBuf,
+        kernel: Option<PathBuf>,
         /// Initial ramdisk
         #[arg(long)]
         initramfs: Option<PathBuf>,
@@ -352,6 +355,26 @@ enum AdvancedCmd {
 }
 
 impl Cmd {
+    /// Why this command does not take `--base`: a base chooses the firmware too, and these
+    /// commands keep the one they have.
+    fn refuses_base(&self) -> Option<&'static str> {
+        match self {
+            Cmd::Quick {
+                cmd: QuickCmd::Boot { hardware, .. },
+            } if hardware.base.is_some() => Some(
+                "--base is not for one boot: it changes the firmware, which `quick boot` keeps; \
+                 use `quick edit NAME --base BASE`",
+            ),
+            Cmd::Advanced {
+                cmd:
+                    AdvancedCmd::BootFirmware { hardware, .. } | AdvancedCmd::BootUefi { hardware, .. },
+            } if hardware.base.is_some() => {
+                Some("--base needs `advanced boot`: this command's firmware is fixed")
+            }
+            _ => None,
+        }
+    }
+
     /// The hardware options of the command, for the parts of them clap cannot order.
     fn hardware_mut(&mut self) -> Option<&mut HardwareArgs> {
         match self {
@@ -530,13 +553,16 @@ fn refuse_bootstrap(
     // Before anything else: `machines::exists` below would look outside the machines directory
     // for a name such as `../x`.
     machines::validate_name(name)?;
-    bootstrap::refuse_unbootable(firmware.firmware, &linux.hypervisor)?;
-    refuse_uefi_args(uefi, firmware.firmware.unwrap_or_default())?;
+    bootstrap::refuse_unbootable(firmware.chosen(hardware), &linux.hypervisor)?;
+    refuse_uefi_args(uefi, firmware.chosen(hardware).unwrap_or_default())?;
     bootstrap::refuse_attached_first_disk(&hardware.disk_steps)?;
-    bootstrap::refuse_framebuffer_display(hardware.display)?;
     run::refuse_runtime_conflicts(runtime)?;
-    // The machine is made from the command line alone: its --gpu is refused before it exists.
+    // The machine is made from the command line alone: its --gpu and its display, which --base
+    // may have chosen, are refused before it exists.
     let settings = settings_of(hardware, linux)?;
+    bootstrap::refuse_framebuffer_display(settings.display)?;
+    bootstrap::refuse_cdroms(&settings.cdroms)?;
+    bootstrap::refuse_ide_disks(settings.disk_bus)?;
     if settings.gpu {
         run::refuse_gpu_conflicts(settings.display.unwrap_or_default(), runtime)?;
     }
@@ -651,9 +677,11 @@ fn prepare_reinstall(
         let machine = machines::reinstall(home, name, request.install, None, fetch)?;
         return Ok((machine, None));
     }
-    uemulator_bootstrap::Distro::try_from(request.install.unwrap_or(machine.install))?;
+    uemulator_bootstrap::Distro::try_from(request.install.map_or_else(|| machine.distro(), Ok)?)?;
     bootstrap::refuse_unbootable_machine(machine.firmware, machine.hypervisor.is_some(), name)?;
     bootstrap::refuse_framebuffer_machine(machine.settings.display, name)?;
+    bootstrap::refuse_cdroms_machine(&machine.settings.cdroms, name)?;
+    bootstrap::refuse_ide_machine(machine.settings.disk_bus, name)?;
     let mut saved = machine.bootstrap.clone();
     if request.no_root_password
         && let Some(record) = &mut saved
@@ -663,7 +691,7 @@ fn prepare_reinstall(
     let (answers, record) =
         bootstrap::resolve_answers(request.bootstrap, saved.as_ref(), name, tty, read_secret)?;
     // The question names the distro being installed, which --install may have changed.
-    machine.install = request.install.unwrap_or(machine.install);
+    machine.install = request.install.or(machine.install);
     confirm_erase(&machine, tty, request.yes, ask)?;
     let machine = machines::reinstall(home, name, request.install, Some(record), fetch)?;
     Ok((machine, Some(answers)))
@@ -696,7 +724,7 @@ fn confirm_erase(
     let question = format!(
         "Erase {shown} ({}) and install {}? [y/N]",
         size_in_words(size),
-        machine.install.title()
+        machine.distro()?.title()
     );
     if !tty {
         return Err(format!(
@@ -753,7 +781,7 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
             // Before the machine exists, so a bad key file leaves nothing behind.
             let secure_boot_change = secure_boot_keys.change()?;
             if secure_boot_change.is_some() {
-                refuse_keys_without_uefi(firmware.firmware.unwrap_or_default())?;
+                refuse_keys_without_uefi(firmware.chosen(&hardware).unwrap_or_default())?;
             }
             let machine = machines::create(
                 &home,
@@ -762,14 +790,18 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
                 &hardware,
                 &linux,
                 source.boot_from,
-                firmware.firmware,
+                firmware.chosen(&hardware),
                 None,
             )?;
             // Before the download: a failed one ends the command, and `quick boot` takes no keys.
             change_secure_boot_keys(&machine, secure_boot_change.as_ref())?;
-            machines::fetch_artifacts(&machine, quick::download).map_err(|e| {
-                format!("{e}\nmachine {name} was created; `quick boot {name}` retries the download")
-            })?;
+            if machine.install.is_some() {
+                machines::fetch_artifacts(&machine, quick::download).map_err(|e| {
+                    format!(
+                        "{e}\nmachine {name} was created; `quick boot {name}` retries the download"
+                    )
+                })?;
+            }
             eprint!("{}", machines::describe(&machine));
             if !boot {
                 return Ok(None);
@@ -813,11 +845,11 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
             let mut machine = machines::create(
                 &home,
                 &name,
-                install,
+                Some(install),
                 &hardware,
                 &linux,
                 None,
-                firmware.firmware,
+                firmware.chosen(&hardware),
                 Some(record),
             )?;
             machines::fetch_artifacts(&machine, quick::download).map_err(|e| {
@@ -843,7 +875,7 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
             if secure_boot_change.is_some() {
                 // Before the edit, so a refusal changes nothing.
                 let machine = machines::load(&home, &name)?;
-                let firmware = firmware.firmware.unwrap_or(machine.firmware);
+                let firmware = firmware.chosen(&hardware).unwrap_or(machine.firmware);
                 refuse_keys_without_uefi(firmware)?;
             }
             let edited = machines::edit(
@@ -853,7 +885,7 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
                 &linux,
                 &remove,
                 source.boot_from,
-                firmware.firmware,
+                firmware.chosen(&hardware),
             )?;
             for disk in &edited.detached {
                 eprintln!(
@@ -1001,7 +1033,7 @@ fn advanced_command(cmd: AdvancedCmd) -> Result<ExitReason, String> {
             secure_boot_keys,
             runtime,
         } => {
-            let firmware = firmware.firmware.unwrap_or_default();
+            let firmware = firmware.chosen(&hardware).unwrap_or_default();
             let secure_boot_change = secure_boot_keys.change()?;
             if secure_boot_change.is_some() {
                 refuse_keys_without_uefi(firmware)?;
@@ -1025,9 +1057,32 @@ fn advanced_command(cmd: AdvancedCmd) -> Result<ExitReason, String> {
                     cmdline: hypervisor_cmdline.clone(),
                 }),
             };
+            let settings = settings_of(&hardware, &linux)?;
+            let Some(kernel) = kernel else {
+                return match firmware {
+                    _ if initramfs.is_some() || hypervisor.is_some() => {
+                        Err("--initramfs and --hypervisor need a --kernel".into())
+                    }
+                    args::Firmware::Bios => run::run_disk(&settings, &runtime),
+                    args::Firmware::Uefi => run::run_uefi(
+                        Vec::new(),
+                        None,
+                        None,
+                        &settings,
+                        &runtime,
+                        None,
+                        &firmware::NvramSetup {
+                            secure_boot: secure_boot_change,
+                            ..firmware::NvramSetup::default()
+                        },
+                    ),
+                    args::Firmware::None => {
+                        Err("--firmware none boots a --kernel; give one".into())
+                    }
+                };
+            };
             let kernel_image = read(&kernel)?;
             let initramfs_image = initramfs.as_ref().map(read).transpose()?;
-            let settings = settings_of(&hardware, &linux)?;
             match firmware {
                 args::Firmware::Uefi => run::run_uefi(
                     kernel_image,
@@ -1185,6 +1240,11 @@ where
     if let Some(hardware) = cli.cmd.hardware_mut() {
         hardware.order(&command, leaf(&matches))?;
     }
+    if let Some(reason) = cli.cmd.refuses_base() {
+        return Err(command
+            .clone()
+            .error(clap::error::ErrorKind::ArgumentConflict, reason));
+    }
     Ok(cli)
 }
 
@@ -1226,7 +1286,7 @@ mod tests {
     }
 
     struct Advanced {
-        kernel: PathBuf,
+        kernel: Option<PathBuf>,
         initramfs: Option<PathBuf>,
         hardware: HardwareArgs,
         linux: LinuxArgs,
@@ -1261,6 +1321,166 @@ mod tests {
         let mut args = vec!["advanced", "boot", "--kernel", "k"];
         args.extend_from_slice(extra);
         advanced_boot(&args).hardware
+    }
+
+    fn based(extra: &[&str]) -> Settings {
+        let mut settings = Settings::default();
+        settings.add(&hardware(extra), &LinuxArgs::default(), Vec::new());
+        settings
+    }
+
+    #[test]
+    fn the_legacy_base_is_the_pc_windows_xp_installs_on() {
+        let settings = based(&["--base", "legacy"]);
+        assert_eq!(settings.base, Some(args::Base::Legacy));
+        assert_eq!(settings.acpi, Some(false));
+        assert_eq!(settings.i8042, Some(true));
+        assert_eq!(settings.vga, Some(true));
+        assert_eq!(settings.disk_bus, Some(args::DiskBus::Ide));
+        assert_eq!(settings.display, Some(args::DisplayArg::Both));
+        assert_eq!(settings.consoles, vec![ConsoleArg::Serial]);
+        assert_eq!(settings.usb, None);
+        assert!(!settings.tpm && !settings.secure_boot);
+        assert_eq!(args::Base::Legacy.firmware(), args::Firmware::Bios);
+    }
+
+    #[test]
+    fn the_modern_base_has_usb_input_a_tpm_and_secure_boot_on_uefi() {
+        let settings = based(&["--base", "modern"]);
+        assert_eq!(settings.base, Some(args::Base::Modern));
+        assert_eq!(settings.usb, Some(true));
+        assert!(settings.tpm && settings.secure_boot);
+        assert_eq!(settings.display, Some(args::DisplayArg::Framebuffer));
+        assert_eq!(settings.consoles, vec![ConsoleArg::Serial]);
+        assert_eq!(
+            (settings.acpi, settings.i8042, settings.vga),
+            (None, None, None)
+        );
+        assert_eq!(settings.disk_bus, Some(args::DiskBus::Nvme));
+        assert_eq!((settings.cpus, settings.memory), (Some(2), Some(4096)));
+        assert_eq!(args::Base::Modern.firmware(), args::Firmware::Uefi);
+        assert_eq!(args::Base::Modern.nic_model(), NetModel::E1000e);
+    }
+
+    #[test]
+    fn the_modern_base_raises_cpus_and_memory_to_its_floor_only() {
+        let mut settings = Settings {
+            cpus: Some(8),
+            memory: Some(1024),
+            ..Settings::default()
+        };
+        settings.add(
+            &hardware(&["--base", "modern"]),
+            &LinuxArgs::default(),
+            Vec::new(),
+        );
+        assert_eq!((settings.cpus, settings.memory), (Some(8), Some(4096)));
+        let settings = based(&["--base", "modern", "--memory", "2048", "--cpus", "1"]);
+        assert_eq!((settings.cpus, settings.memory), (Some(1), Some(2048)));
+    }
+
+    #[test]
+    fn a_base_turns_the_nics_a_machine_has_into_its_model_unless_the_line_adds_some() {
+        let nic = |model| Nic {
+            model,
+            link: Some(NetLink::User),
+        };
+        let mut settings = Settings {
+            networks: vec![nic(NetModel::Virtio)],
+            ..Settings::default()
+        };
+        settings.add(
+            &hardware(&["--base", "modern"]),
+            &LinuxArgs::default(),
+            Vec::new(),
+        );
+        assert_eq!(settings.networks, vec![nic(NetModel::E1000e)]);
+        settings.add(
+            &hardware(&["--base", "virtio"]),
+            &LinuxArgs::default(),
+            Vec::new(),
+        );
+        assert_eq!(settings.networks, vec![nic(NetModel::Virtio)]);
+        let settings = based(&["--base", "modern", "--network", "virtio"]);
+        assert_eq!(settings.networks[0].model, NetModel::Virtio);
+    }
+
+    #[test]
+    fn the_virtio_base_is_a_machine_without_a_base() {
+        assert_eq!(based(&["--base", "virtio"]), Settings::default());
+        assert!(!toml::to_string(&based(&[])).unwrap().contains("base"));
+    }
+
+    #[test]
+    fn an_option_on_the_same_command_line_beats_the_base_wherever_it_is() {
+        let settings = based(&["--i8042=false", "--base", "legacy", "--console", "virtio"]);
+        assert_eq!(settings.i8042, Some(false));
+        assert_eq!(settings.consoles, vec![ConsoleArg::Virtio]);
+        assert_eq!(settings.vga, Some(true), "the rest is the base's");
+        let settings = based(&["--base", "modern", "--secure-boot=false", "--usb=false"]);
+        assert!(!settings.secure_boot && settings.tpm);
+        assert_eq!(settings.usb, Some(false));
+    }
+
+    #[test]
+    fn a_new_base_replaces_every_piece_of_the_old_one() {
+        let mut settings = based(&["--base", "legacy"]);
+        settings.add(
+            &hardware(&["--base", "modern"]),
+            &LinuxArgs::default(),
+            Vec::new(),
+        );
+        assert_eq!(settings, based(&["--base", "modern"]));
+        settings.add(
+            &hardware(&["--base", "virtio"]),
+            &LinuxArgs::default(),
+            Vec::new(),
+        );
+        // But modern's floor on cpus and memory, which is never wrong for another base.
+        assert_eq!(
+            settings,
+            Settings {
+                cpus: Some(2),
+                memory: Some(4096),
+                ..Settings::default()
+            }
+        );
+        // A base written by hand into an old file's settings changes nothing until it is given.
+        let old: Settings = toml::from_str("tpm = false\nsecure_boot = false\n").unwrap();
+        assert_eq!(old.base, None);
+    }
+
+    #[test]
+    fn the_base_chooses_the_firmware_unless_firmware_is_given() {
+        let chosen = |extra: &[&str]| match parse(extra).unwrap().cmd {
+            Cmd::Advanced {
+                cmd:
+                    AdvancedCmd::Boot {
+                        hardware, firmware, ..
+                    },
+            } => firmware.chosen(&hardware),
+            _ => panic!("expected advanced boot"),
+        };
+        assert_eq!(chosen(&["advanced", "boot"]), None);
+        assert_eq!(
+            chosen(&["advanced", "boot", "--base", "legacy"]),
+            Some(args::Firmware::Bios)
+        );
+        assert_eq!(
+            chosen(&["advanced", "boot", "--base", "legacy", "--firmware", "uefi"]),
+            Some(args::Firmware::Uefi)
+        );
+    }
+
+    #[test]
+    fn base_is_refused_where_the_firmware_cannot_follow_it() {
+        for args in [
+            &["quick", "boot", "m", "--base", "legacy"][..],
+            &["advanced", "boot-uefi", "--base", "modern"][..],
+        ] {
+            assert_eq!(error_kind(args), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+        assert!(parse(&["quick", "edit", "m", "--base", "legacy"]).is_ok());
     }
 
     fn help_of(path: &[&str]) -> String {
@@ -1344,7 +1564,7 @@ mod tests {
     #[test]
     fn usage_errors_exit_one_not_clap_default_two() {
         for args in [
-            &["advanced", "boot"][..],
+            &["advanced", "boot", "--memory", "x"][..],
             &["quick", "create", "m"],
             &["quick", "create", "m", "--install", "ubuntu"],
             &["nope"],
@@ -1434,25 +1654,28 @@ mod tests {
     }
 
     #[test]
-    fn advanced_boot_requires_a_kernel() {
-        assert_eq!(
-            error_kind(&["advanced", "boot"]),
-            ErrorKind::MissingRequiredArgument
-        );
-        assert_eq!(
-            error_kind(&["advanced", "boot", "--initramfs", "i"]),
-            ErrorKind::MissingRequiredArgument
-        );
+    fn advanced_boot_without_a_kernel_boots_the_disks_except_under_none() {
+        let boot = advanced_boot(&["advanced", "boot", "--firmware", "bios"]);
+        assert_eq!(boot.kernel, None);
         assert_eq!(
             error_kind(&["advanced", "boot", "--kernel"]),
             ErrorKind::InvalidValue
         );
+        for args in [
+            &["advanced", "boot", "--firmware", "none"][..],
+            &["advanced", "boot", "--firmware", "bios", "--initramfs", "i"],
+        ] {
+            let Cmd::Advanced { cmd } = parse(args).unwrap().cmd else {
+                panic!("expected advanced boot");
+            };
+            assert!(advanced_command(cmd).is_err(), "{args:?}");
+        }
     }
 
     #[test]
     fn advanced_boot_with_only_a_kernel_chooses_nothing() {
         let boot = advanced_boot(&["advanced", "boot", "--kernel", "bz"]);
-        assert_eq!(boot.kernel, PathBuf::from("bz"));
+        assert_eq!(boot.kernel, Some(PathBuf::from("bz")));
         assert_eq!(boot.initramfs, None);
         let hardware = &boot.hardware;
         assert_eq!(hardware.memory, None);
@@ -1793,6 +2016,48 @@ mod tests {
                 other => panic!("{extra:?}: {other:?}"),
             }
         }
+    }
+
+    /// A base's display reaches the refusal as well as `--display` does.
+    #[test]
+    fn bootstrap_refuses_the_modern_bases_framebuffer_console_before_creating() {
+        let home = crate::test_support::TempDir::new("main-bootstrap-modern");
+        let args = [
+            "--user",
+            "alex",
+            "--password",
+            "pw",
+            "--base",
+            "modern",
+            "--secure-boot=false",
+        ];
+        let Cmd::Quick {
+            cmd:
+                QuickCmd::Bootstrap {
+                    name,
+                    hardware,
+                    linux,
+                    firmware,
+                    uefi,
+                    runtime,
+                    ..
+                },
+        } = bootstrap_parse(&args).unwrap().cmd
+        else {
+            unreachable!()
+        };
+        let refused = refuse_bootstrap(
+            home.path(),
+            &name,
+            &hardware,
+            &linux,
+            &firmware,
+            &uefi,
+            &runtime,
+        )
+        .err()
+        .unwrap();
+        assert!(refused.contains("--display both"), "{refused}");
     }
 
     /// The name is checked before the password: a bad one must not cost the user a prompt, and
@@ -2267,7 +2532,7 @@ mod tests {
         let mut machine = machines::create(
             home.path(),
             "m",
-            Distro::Alpine,
+            Some(Distro::Alpine),
             &HardwareArgs::default(),
             &LinuxArgs::default(),
             None,
@@ -2545,7 +2810,7 @@ mod tests {
                             ..
                         },
                 } => {
-                    assert_eq!(install, want, "{name}");
+                    assert_eq!(install, Some(want), "{name}");
                     assert!(!boot);
                     assert_eq!(hardware.memory, None);
                 }
@@ -2860,7 +3125,7 @@ mod tests {
         let machine = machines::create(
             home.path(),
             "m",
-            Distro::Alpine,
+            Some(Distro::Alpine),
             &hardware,
             &linux,
             None,
@@ -3140,7 +3405,7 @@ mod tests {
         let machine = machines::create(
             home.path(),
             "m",
-            Distro::Alpine,
+            Some(Distro::Alpine),
             &HardwareArgs::default(),
             &LinuxArgs::default(),
             None,
@@ -3225,7 +3490,7 @@ mod tests {
     fn confirm_erase_names_first_disk_and_size() {
         let home = reinstall_home("main-confirm-prompt", None);
         let mut machine = machines::load(home.path(), "m").unwrap();
-        machine.install = Distro::Fedora;
+        machine.install = Some(Distro::Fedora);
         let mut prompts = Vec::new();
         confirm_erase(&machine, true, false, |prompt| {
             prompts.push(prompt.to_string());
@@ -3365,7 +3630,7 @@ mod tests {
         assert_eq!(answers.user, "alex");
         assert_eq!(answers.packages, vec!["vim"]);
         let saved = machines::load(home.path(), "m").unwrap();
-        assert_eq!(saved.install, Distro::Debian);
+        assert_eq!(saved.install, Some(Distro::Debian));
         assert_eq!(saved.boot_from, args::BootSource::Installer);
         assert_eq!(
             saved.bootstrap,
@@ -3616,7 +3881,7 @@ mod tests {
         );
         assert_eq!(
             machines::load(home.path(), "m").unwrap().install,
-            Distro::Fedora
+            Some(Distro::Fedora)
         );
     }
 }

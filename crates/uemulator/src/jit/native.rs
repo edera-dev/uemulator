@@ -279,6 +279,28 @@ struct SharedJit {
     state: Mutex<State>,
 }
 
+const PAGE_CODE_WORDS: usize = PAGE_SIZE as usize / u64::BITS as usize;
+
+/// One bit per byte of a page: set where a block's instructions are.
+type PageCodeBytes = Box<[u64; PAGE_CODE_WORDS]>;
+
+trait ByteBits {
+    fn mark(&mut self, from: usize, to: usize);
+    fn any(&self, from: usize, to: usize) -> bool;
+}
+
+impl ByteBits for [u64; PAGE_CODE_WORDS] {
+    fn mark(&mut self, from: usize, to: usize) {
+        for byte in from..to {
+            self[byte / 64] |= 1 << (byte % 64);
+        }
+    }
+
+    fn any(&self, from: usize, to: usize) -> bool {
+        (from..to).any(|byte| self[byte / 64] & (1 << (byte % 64)) != 0)
+    }
+}
+
 /// The block table and the bump pointer, behind `SharedJit::state`.
 struct State {
     /// Bump pointer into `exec_mem`.
@@ -291,6 +313,12 @@ struct State {
     /// Physical page number -> blocks that decoded bytes from it. A block that crosses a page is
     /// listed under both.
     page_blocks: HashMap<u64, Vec<u32>>,
+    /// Physical page number -> which of its bytes the blocks in `page_blocks` decoded, one bit
+    /// per byte. Lets `write_misses_code` spare a page whose blocks a store does not touch:
+    /// Windows drivers align sections to 512 bytes, so `.data` shares pages with `.text`, and
+    /// dropping every block of the page on each store to a variable next to the code kept XP's
+    /// setup recompiling and re-linking the same blocks (most of its time in icache flushes).
+    code_bytes: HashMap<u64, PageCodeBytes>,
     /// Slots patched to jump into a block (by its index), so invalidating the block can put them
     /// back to falling through to the chain stub.
     incoming: HashMap<u32, Vec<LinkedSite>>,
@@ -464,6 +492,7 @@ impl State {
     fn flush(&mut self, shared: &SharedJit) {
         self.block_map.clear();
         self.page_blocks.clear();
+        self.code_bytes.clear();
         self.incoming.clear();
         self.pending.clear();
         self.unresolved.clear();
@@ -546,6 +575,7 @@ impl Jit {
                 blocks: Vec::new(),
                 block_map: HashMap::new(),
                 page_blocks: HashMap::new(),
+                code_bytes: HashMap::new(),
                 incoming: HashMap::new(),
                 pending: HashMap::new(),
                 unresolved: HashMap::new(),
@@ -716,6 +746,7 @@ impl Jit {
         // read of the bytes and its insert (see `install`).
         shared.invalidations.fetch_add(1, Ordering::AcqRel);
         flags.set(ppn as usize, 0);
+        state.code_bytes.remove(&ppn);
         let Some(indices) = state.page_blocks.remove(&ppn) else {
             return;
         };
@@ -746,6 +777,25 @@ impl Jit {
                     .push(site);
             }
         }
+    }
+
+    /// Whether a store of `len` bytes at physical `pa` leaves every block's bytes alone, so the
+    /// page's blocks can stay. Conservative: a page with no byte map (a translation of it not yet
+    /// installed, or none ever) or a store past the page's end counts as touching code.
+    ///
+    /// Only for a machine with one vCPU thread: with threads another vCPU may have read bytes for
+    /// a block not yet in the map, and only `invalidate_page` bumps the generation that makes its
+    /// `install` retry.
+    pub fn write_misses_code(&self, pa: u64, len: usize) -> bool {
+        let offset = (pa & PAGE_MASK) as usize;
+        if offset + len > PAGE_SIZE as usize {
+            return false;
+        }
+        let state = self.shared.lock();
+        state
+            .code_bytes
+            .get(&(pa >> PAGE_SHIFT))
+            .is_some_and(|bytes| !bytes.any(offset, offset + len))
     }
 
     /// Empties this vCPU's jump cache, so a test can tell a direct link (which needs none) from the
@@ -1145,8 +1195,26 @@ impl Jit {
                 }
             }
         }
-        for page in pages {
+        // The bytes run on from the entry with no gaps (decoding only follows fall-throughs), into
+        // the second page for a straddling instruction.
+        let start = (rip & PAGE_MASK) as usize;
+        let end = end_rip as usize;
+        for (nth, page) in pages.into_iter().enumerate() {
             state.page_blocks.entry(page).or_default().push(index);
+            let (from, to) = if nth == 0 {
+                (start, end.min(PAGE_SIZE as usize))
+            } else {
+                (
+                    0,
+                    end.saturating_sub(PAGE_SIZE as usize)
+                        .min(PAGE_SIZE as usize),
+                )
+            };
+            state
+                .code_bytes
+                .entry(page)
+                .or_insert_with(|| Box::new([0; PAGE_CODE_WORDS]))
+                .mark(from, to);
         }
         state.stats.translated += 1;
         // Everything since the barrier above was this handle's own writing.
@@ -1505,6 +1573,75 @@ mod tests {
         assert_eq!(jit.lookup(colliding_rip, colliding_rip), Some(second));
         assert_eq!(jit.state().blocks.len(), 2);
         assert_eq!(jit.stats().translated, 2);
+    }
+
+    #[test]
+    fn only_a_store_onto_a_blocks_bytes_counts_as_touching_its_code() {
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&ADD_THEN_HLT);
+        let mut jit = new_jit();
+        translate_at_code_base(&mut jit, &mut cpu);
+        let block_end = CODE_BASE + ADD_THEN_HLT.len() as u64;
+        assert!(jit.write_misses_code(CODE_BASE + 0x800, 4));
+        assert!(jit.write_misses_code(block_end, 8));
+        assert!(!jit.write_misses_code(CODE_BASE, 1));
+        assert!(!jit.write_misses_code(block_end - 1, 1));
+        assert!(
+            !jit.write_misses_code(CODE_BASE - 2, 4),
+            "overlaps the first byte"
+        );
+        let page_end = (CODE_BASE | PAGE_MASK) + 1;
+        assert!(
+            !jit.write_misses_code(page_end - 2, 4),
+            "runs into the next page"
+        );
+        assert!(
+            !jit.write_misses_code(page_end + 0x800, 4),
+            "a page with no blocks"
+        );
+        jit.invalidate_page(CODE_BASE >> PAGE_SHIFT, &cpu.page_has_code);
+        assert!(
+            !jit.write_misses_code(CODE_BASE + 0x800, 4),
+            "the byte map goes with the page's blocks"
+        );
+    }
+
+    #[test]
+    fn a_store_next_to_a_block_keeps_it_and_one_onto_it_drops_it() {
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&ADD_THEN_HLT);
+        let mut jit = new_jit();
+        translate_at_code_base(&mut jit, &mut cpu);
+        cpu.jit = Some(Box::new(jit));
+        let page = (CODE_BASE >> PAGE_SHIFT) as usize;
+        let generation = cpu.decode_cache_generation;
+        cpu.write(CODE_BASE + 0x800, 4, 0x1234_5678).unwrap();
+        assert_eq!(cpu.page_has_code[page], 1, "the page keeps its code flag");
+        assert!(!cpu.block_exit_requested);
+        assert!(
+            cpu.jit
+                .as_ref()
+                .unwrap()
+                .state()
+                .page_blocks
+                .contains_key(&(page as u64))
+        );
+        assert_eq!(
+            cpu.decode_cache_generation,
+            generation + 1,
+            "the interpreter's decode cache has no byte map, so it still goes"
+        );
+        cpu.write(CODE_BASE + 1, 1, 0x29).unwrap();
+        assert_eq!(cpu.page_has_code[page], 0);
+        assert!(cpu.block_exit_requested);
+        assert!(
+            !cpu.jit
+                .as_ref()
+                .unwrap()
+                .state()
+                .page_blocks
+                .contains_key(&(page as u64))
+        );
     }
 
     #[test]

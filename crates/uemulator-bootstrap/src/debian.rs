@@ -21,8 +21,6 @@ const LATE_SCRIPT_PATH: &str = "bootstrap-late.sh";
 /// Both carry a password hash.
 const FILE_MODE: u32 = S_IFREG | 0o600;
 const LATE_SCRIPT_MODE: u32 = S_IFREG | 0o700;
-/// The installed system's first disk (virtio-blk).
-const DISK: &str = "/dev/vda";
 /// d-i's default groups for the first user plus `sudo`. user-setup only adds `sudo` itself when
 /// root is locked, and the spec makes the user an admin either way (the group comes from
 /// base-passwd, so it exists before pkgsel installs sudo).
@@ -47,6 +45,7 @@ pub(crate) fn render(answers: &Answers) -> Payload {
 }
 
 fn preseed(answers: &Answers) -> String {
+    let disk = format!("/dev/{}", answers.disk.name());
     let Answers {
         user,
         password_hash,
@@ -99,7 +98,7 @@ fn preseed(answers: &Answers) -> String {
     line("d-i clock-setup/utc boolean true");
     line(&format!("d-i time/zone string {timezone}"));
     line("d-i clock-setup/ntp boolean true");
-    line(&format!("d-i partman-auto/disk string {DISK}"));
+    line(&format!("d-i partman-auto/disk string {disk}"));
     line("d-i partman-auto/method string regular");
     line("d-i partman-auto/choose_recipe select atomic");
     line("d-i partman-lvm/device_remove_lvm boolean true");
@@ -130,7 +129,7 @@ fn preseed(answers: &Answers) -> String {
     // grub-installer picks grub-efi or grub-pc from how d-i itself was booted, so one preseed
     // fits both firmwares. The extra removable copy (EFI/BOOT/BOOTX64.EFI) boots even when the
     // firmware has no boot entry for Debian.
-    line(&format!("d-i grub-installer/bootdev string {DISK}"));
+    line(&format!("d-i grub-installer/bootdev string {disk}"));
     line("d-i grub-installer/force-efi-extra-removable boolean true");
     line(&format!(
         "d-i preseed/late_command string sh /{LATE_SCRIPT_PATH}"

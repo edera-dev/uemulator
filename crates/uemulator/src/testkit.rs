@@ -167,6 +167,7 @@ impl Harness {
         let state: BootState =
             boot::load(&mut ram, &fake_bzimage(code), None, "").expect("fake kernel must load");
         let console = ConsoleHandle::default();
+        let vga = devices.vga;
         let mut cpu = Cpu::new(
             ram,
             state,
@@ -175,6 +176,7 @@ impl Harness {
             None,
             devices,
         );
+        cpu.ram.set_vga_window(vga);
         cpu.gpr[RSP] = STACK_TOP;
         Harness {
             cpu,

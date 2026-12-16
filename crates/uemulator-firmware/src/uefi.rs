@@ -236,6 +236,14 @@ pub mod guids {
         0x41d2,
         [0x91, 0x3a, 0x51, 0xb6, 0xda, 0x74, 0x58, 0xf5],
     );
+    /// `020c77de-cdfc-42e9-ab90-3c462aa73268`: uemulator's vendor-hardware node, the device path
+    /// of the console handle (`console.rs`).
+    pub const UEMULATOR_CONSOLE: Guid = Guid::new(
+        0x020c77de,
+        0xcdfc,
+        0x42e9,
+        [0xab, 0x90, 0x3c, 0x46, 0x2a, 0xa7, 0x32, 0x68],
+    );
     pub const LOAD_FILE2: Guid = Guid::new(
         0x4006c0c1,
         0xfcb3,

@@ -10,6 +10,7 @@ fn config(cpus: u32, pci_functions: usize, iommu: bool) -> AcpiConfig {
         pci_taken_slots: 0,
         iommu,
         tpm: false,
+        usb: false,
     }
 }
 
@@ -195,6 +196,21 @@ fn fadt_describes_the_pm_blocks_reset_register_and_starts_acpi_enabled() {
     assert_eq!(u64_at(fadt, 152), PM1_EVENT_BASE as u64);
     assert_eq!(u64_at(fadt, 176), PM1_CONTROL_BASE as u64);
     assert_eq!(u64_at(fadt, 212), PM_TIMER_BASE as u64);
+}
+
+/// Windows reads the extended blocks of a revision 5+ FADT only, and bug checks with
+/// HAL_INITIALIZATION_FAILED (0x5C, 0x8200, from `pmregs.c`) when a block's access size is
+/// narrower than its registers: PM1 status, enable and control are 16-bit, the timer 32-bit.
+/// An access size of 0 ("undefined") counts as a byte.
+#[test]
+fn fadt_pm_blocks_give_the_access_size_of_their_registers() {
+    const ACCESS_WORD: u8 = 2;
+    const ACCESS_DWORD: u8 = 3;
+    let ram = ram_with_tables(&config(1, 0, false));
+    let fadt = find(&ram, "FACP");
+    assert_eq!(&fadt[148..152], [1, 32, 0, ACCESS_WORD], "X_PM1a_EVT_BLK");
+    assert_eq!(&fadt[172..176], [1, 16, 0, ACCESS_WORD], "X_PM1a_CNT_BLK");
+    assert_eq!(&fadt[208..212], [1, 32, 0, ACCESS_DWORD], "X_PM_TMR_BLK");
 }
 
 #[test]
@@ -454,18 +470,38 @@ fn dsdt_is_structurally_valid_aml_with_the_expected_namespace() {
         "._SB_.PCI0._CRS",
         "._SB_.PCI0._PRT",
         "._SB_.PCI0._OSC",
-        "._SB_.COM1",
-        "._SB_.COM1._HID",
-        "._SB_.COM1._CRS",
-        "._SB_.RTC_",
-        "._SB_.PIC_",
-        "._SB_.PIT_",
-        "._SB_.SYSR._CRS",
+        "._SB_.PCI0.COM1",
+        "._SB_.PCI0.COM1._HID",
+        "._SB_.PCI0.COM1._CRS",
+        "._SB_.PCI0.RTC_",
+        "._SB_.PCI0.PIC_",
+        "._SB_.PCI0.PIT_",
+        "._SB_.PCI0.SYSR._CRS",
         "._S5_",
     ] {
         assert!(
             names.iter().any(|name| name == expected),
             "{expected} in {names:?}"
+        );
+    }
+}
+
+/// Windows arbitrates the root bridge's I/O window against its siblings: a device beside PCI0
+/// that claims ports inside the window fails the whole PCI bus with code 12 (conflicting
+/// addresses), which Setup showed as "a media driver your computer needs is missing".
+#[test]
+fn devices_with_ports_in_the_root_bridge_window_are_its_children() {
+    let names = dsdt_names(2);
+    for device in ["COM1", "RTC_", "PIC_", "PIT_", "SYSR"] {
+        assert!(
+            names
+                .iter()
+                .any(|name| *name == format!("._SB_.PCI0.{device}")),
+            "{device} under PCI0 in {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| *name == format!("._SB_.{device}")),
+            "{device} beside PCI0 in {names:?}"
         );
     }
 }
@@ -507,6 +543,34 @@ fn prt_routes_each_slot_to_the_legacy_line_of_its_function() {
         .map(|w| w[3])
         .collect();
     assert_eq!(irqs[..5], [9, 10, 11, 5, 9]);
+}
+
+#[test]
+fn prt_routes_the_usb_controllers_slot_to_its_line_only_with_usb() {
+    for usb in [false, true] {
+        let ram = ram_with_tables(&AcpiConfig {
+            usb,
+            ..config(1, 2, false)
+        });
+        let fadt = find(&ram, "FACP");
+        let dsdt = table_at(&ram, u32_at(fadt, 40) as u64);
+        let at = dsdt.windows(4).position(|w| w == b"_PRT").unwrap();
+        let (_, prefix) = package_length(dsdt, at + 5);
+        assert_eq!(dsdt[at + 5 + prefix], 2 + usb as u8);
+        // DWordConst 0x0014FFFF: slot 14h, every function.
+        let fch_slot = dsdt[at..]
+            .windows(5)
+            .position(|w| w == [0x0c, 0xff, 0xff, 0x14, 0x00]);
+        assert_eq!(fch_slot.is_some(), usb);
+        if let Some(entry) = fch_slot {
+            // Then INTA (Zero), no link (Zero), the GSI as a ByteConst.
+            let after = &dsdt[at + entry + 5..];
+            assert_eq!(
+                after[..4],
+                [0x00, 0x00, 0x0a, crate::dev::pci::USB_INTERRUPT_LINE]
+            );
+        }
+    }
 }
 
 #[test]

@@ -487,6 +487,87 @@ fn software_interrupt_through_a_gate_with_lower_dpl_is_refused_in_ring_three() {
     assert_eq!(h.cpu.gpr[RBX], 0x30 * 8 + 2);
 }
 
+/// A fault raised while delivering a software interrupt is reported at the interrupt
+/// instruction itself, not after it (SDM 3A 6.12.1.1, 6.5): Windows' HAL emulates `int n` in
+/// virtual-8086 mode from its #GP handler by reading the opcode at the saved EIP.
+fn saved_eip_of_refused_software_interrupt(code: &[u8]) -> (u64, u64) {
+    // #GP handler: pop the error code into ebx and the saved EIP into ecx.
+    let handler = [0x5b, 0x59, 0xf4];
+    let mut h = prot(&[0xf4]);
+    set_idt_gate(&mut h, 0x30, LEGACY_CS, HANDLER as u32, 0x8e);
+    set_idt_gate(&mut h, 3, LEGACY_CS, HANDLER as u32, 0x8e);
+    set_idt_gate(&mut h, 13, LEGACY_CS, HANDLER as u32, 0x8e);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    h.write(HANDLER, &handler);
+    h.write(RING3_CODE, code);
+    enter_ring3(&mut h, RING3_STACK);
+    h.cpu.rip = RING3_CODE;
+    halted(&mut h);
+    (h.cpu.gpr[RBX], h.cpu.gpr[RCX])
+}
+
+#[test]
+fn a_refused_int_n_faults_at_the_int_instruction() {
+    let (error_code, eip) = saved_eip_of_refused_software_interrupt(&[0xcd, 0x30, 0xf4]);
+    assert_eq!(error_code, 0x30 * 8 + 2);
+    assert_eq!(
+        eip, RING3_CODE,
+        "saved EIP is the int, not the instruction after it"
+    );
+}
+
+#[test]
+fn a_refused_int3_faults_at_the_int3_instruction() {
+    let (error_code, eip) = saved_eip_of_refused_software_interrupt(&[0xcc, 0xf4]);
+    assert_eq!(error_code, 3 * 8 + 2);
+    assert_eq!(eip, RING3_CODE);
+}
+
+#[test]
+fn int_n_in_virtual_8086_mode_through_a_dpl0_gate_faults_at_the_int() {
+    // What the Windows XP HAL's BIOS calls do: IOPL 3 in V86 mode, so int 0x10 goes to the
+    // IDT, whose gate has DPL 0: #GP(0x10 * 8 + 2) with CS:EIP on the int.
+    let handler = [0x5b, 0x59, 0xf4];
+    let mut h = prot(&[0xf4]);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    set_idt_gate(&mut h, 0x10, LEGACY_CS, HANDLER as u32 + 0x100, 0x8e);
+    set_idt_gate(&mut h, 13, LEGACY_CS, HANDLER as u32, 0x8e);
+    h.write(HANDLER, &handler);
+    const V86_IP: u32 = 0x41e;
+    // mov eax, 0x12; int 0x10; then the HAL's c4 c4 return opcode
+    h.write(
+        0x20000 + V86_IP as u64,
+        &[0x66, 0xb8, 0x12, 0, 0, 0, 0xcd, 0x10, 0xc4, 0xc4],
+    );
+    // iretd frame: eip, cs, eflags, esp, ss, es, ds, fs, gs
+    let frame: [u32; 9] = [
+        V86_IP,
+        0x2000,
+        (flags::VM as u32) | 0x2 | 0x3000,
+        0xc24,
+        0x2000,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let mut sp = 0x50_0000u64;
+    h.cpu.gpr[RSP] = sp;
+    for word in frame {
+        h.write(sp, &word.to_le_bytes());
+        sp += 4;
+    }
+    h.write(CODE_BASE, &[0xcf]);
+    h.cpu.rip = CODE_BASE;
+    halted(&mut h);
+    assert_eq!(h.cpu.gpr[RBX], 0x10 * 8 + 2);
+    assert_eq!(
+        h.cpu.gpr[RCX],
+        V86_IP as u64 + 6,
+        "saved IP is the int 0x10"
+    );
+}
+
 #[test]
 fn interrupt_from_ring_three_switches_to_the_tss_stack_and_iretd_returns() {
     let code = [

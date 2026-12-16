@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use uemulator_bootstrap::{Answers, COMPLETION_MARKER, SALT_LEN, salt_from_bytes, sha512_crypt};
+use uemulator_bootstrap::{
+    Answers, COMPLETION_MARKER, InstallDisk, SALT_LEN, salt_from_bytes, sha512_crypt,
+};
 
-use crate::args::{BootstrapArgs, DiskStep, DisplayArg, Firmware, HypervisorArgs};
+use crate::args::{BootstrapArgs, DiskBus, DiskStep, DisplayArg, Firmware, HypervisorArgs};
 use crate::term;
 
 /// The non-secret answers, saved under `[bootstrap]` in `machine.toml`. It never holds a password
@@ -328,6 +330,8 @@ pub fn resolve_answers(
         locale,
         keymap,
         packages,
+        // The machine's, which `bootstrap_launch` puts in.
+        disk: InstallDisk::Virtio,
     };
     answers.validate().map_err(|error| {
         // `validate` names the field first, so this catches only the host name's own error.
@@ -469,6 +473,60 @@ pub fn refuse_framebuffer_machine(display: Option<DisplayArg>, name: &str) -> Re
         return Err(format!(
             "{name} has display framebuffer: {FRAMEBUFFER_CONSOLE}; `uemulator quick edit {name} \
              --display both` first"
+        ));
+    }
+    Ok(())
+}
+
+/// Every answer file installs to `/dev/vda` (`vda` in Fedora's), the first virtio-blk disk, which
+/// a machine whose disks hang off the IDE controller does not have: the installer would find
+/// `/dev/sda` and stop at its partitioning.
+const IDE_DISK: &str = "the answer files install to the first virtio disk (/dev/vda), which an IDE \
+     controller's disks are not";
+
+/// `quick bootstrap --disk-bus ide`, or `--base legacy`, which chooses it.
+pub fn refuse_ide_disks(bus: Option<DiskBus>) -> Result<(), String> {
+    if bus == Some(DiskBus::Ide) {
+        return Err(format!(
+            "--disk-bus ide (--base legacy chooses it): {IDE_DISK}; give --disk-bus virtio"
+        ));
+    }
+    Ok(())
+}
+
+/// The installer's kernel boot sees a CD-ROM only on the IDE controller, and the answer files
+/// need virtio disks: no unattended install has both.
+const CDROM_UNATTENDED: &str = "an unattended install boots the installer as a kernel, which \
+     sees a disc only on the IDE controller, while the answer files need virtio disks";
+
+/// `quick bootstrap --cdrom`.
+pub fn refuse_cdroms(cdroms: &[PathBuf]) -> Result<(), String> {
+    if !cdroms.is_empty() {
+        return Err(format!(
+            "--cdrom: {CDROM_UNATTENDED}; install interactively (`quick create --install DISTRO`) \
+             to attach a disc"
+        ));
+    }
+    Ok(())
+}
+
+/// `refuse_cdroms` for `quick reinstall`, whose machine has its discs saved.
+pub fn refuse_cdroms_machine(cdroms: &[PathBuf], name: &str) -> Result<(), String> {
+    if !cdroms.is_empty() {
+        return Err(format!(
+            "{name} has a CD-ROM attached: {CDROM_UNATTENDED}; reinstall it interactively (leave \
+             out --user)"
+        ));
+    }
+    Ok(())
+}
+
+/// `refuse_ide_disks` for `quick reinstall`, whose machine has its disk bus saved.
+pub fn refuse_ide_machine(bus: Option<DiskBus>, name: &str) -> Result<(), String> {
+    if bus == Some(DiskBus::Ide) {
+        return Err(format!(
+            "{name} has its disks on the IDE controller: {IDE_DISK}; `uemulator quick edit {name} \
+             --disk-bus virtio` first"
         ));
     }
     Ok(())
@@ -1313,6 +1371,32 @@ mod tests {
             error.contains("uemulator quick edit m --display both"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_ide_disk_bus_is_refused_for_both() {
+        let error = refuse_ide_disks(Some(DiskBus::Ide)).unwrap_err();
+        assert!(error.contains("--disk-bus virtio"), "{error}");
+        let error = refuse_ide_machine(Some(DiskBus::Ide), "m").unwrap_err();
+        assert!(
+            error.contains("uemulator quick edit m --disk-bus virtio"),
+            "{error}"
+        );
+        for bus in [None, Some(DiskBus::Virtio)] {
+            assert!(refuse_ide_disks(bus).is_ok());
+            assert!(refuse_ide_machine(bus, "m").is_ok());
+        }
+    }
+
+    #[test]
+    fn a_cdrom_is_refused_for_an_unattended_install() {
+        let discs = [PathBuf::from("data.iso")];
+        let error = refuse_cdroms(&discs).unwrap_err();
+        assert!(error.contains("install interactively"), "{error}");
+        let error = refuse_cdroms_machine(&discs, "m").unwrap_err();
+        assert!(error.contains("m has a CD-ROM"), "{error}");
+        assert!(refuse_cdroms(&[]).is_ok());
+        assert!(refuse_cdroms_machine(&[], "m").is_ok());
     }
 
     #[test]

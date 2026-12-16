@@ -2629,6 +2629,72 @@ mod sys_tests {
             assert_eq!(h.cpu.eflags & AC_BIT, 0);
         }
 
+        fn smap_kernel(h: &mut Harness) {
+            user_mode(h);
+            h.cpu.set_cpl(0);
+            h.cpu.cr4 |= CR4_SMAP_BIT;
+            h.cpu.gpr[RSI] = DATA;
+        }
+
+        fn supervisor_slot(h: &Harness, linear: u64) -> crate::cpu::TlbEntry {
+            h.cpu.tlb[(linear >> 12) as usize % crate::cpu::TLB_ENTRIES_PER_MODE]
+        }
+
+        #[test]
+        fn a_supervisor_access_to_a_user_page_is_cached_while_ac_is_set_but_not_for_fetches() {
+            let h = run_ok(LOAD_RSI, |h| {
+                smap_kernel(h);
+                // The code's 2 MiB page goes back to supervisor-only, so SMEP lets it run.
+                let code_entry = pd_entry_address(h, CODE_BASE);
+                let value = h.read_u64(code_entry);
+                h.write_u64(code_entry, value & !PTE_USER);
+                h.cpu.flush_tlb();
+                h.cpu.cr4 |= CR4_SMEP_BIT;
+                h.cpu.eflags |= AC_BIT;
+            });
+            let slot = supervisor_slot(&h, DATA);
+            assert_eq!(
+                slot.tag_r, DATA,
+                "the kernel's read of a user buffer was cached"
+            );
+            assert_eq!(
+                slot.tag_x,
+                crate::cpu::TLB_TAG_INVALID,
+                "SMEP refuses a supervisor fetch from the page whatever AC is"
+            );
+        }
+
+        #[test]
+        fn a_cached_user_page_translation_cannot_outlive_popf_clearing_ac() {
+            // stac; mov rax,[rsi]; pushfq; and dword [rsp], ~AC; popfq; mov rax,[rsi]; hlt
+            const STAC_LOAD_POPF_LOAD: &[u8] = &[
+                0x0f, 0x01, 0xcb, 0x48, 0x8b, 0x06, 0x9c, 0x81, 0x24, 0x24, 0xff, 0xff, 0xfb, 0xff,
+                0x9d, 0x48, 0x8b, 0x06, 0xf4,
+            ];
+            let (h, stop) = run_with(STAC_LOAD_POPF_LOAD, |h| {
+                smap_kernel(h);
+                h.cpu.gpr[RSP] = OUT + 0x800;
+            });
+            assert_eq!(stop, page_fault(1));
+            assert_eq!(h.cpu.rip, CODE_BASE + 15, "the second load faulted");
+        }
+
+        #[test]
+        fn a_cached_user_page_translation_cannot_outlive_ac_cleared_between_instructions() {
+            // stac; mov rax,[rsi]; hlt; mov rax,[rsi]; hlt. AC is cleared at the hlt from outside
+            // any instruction, as event delivery, a task switch or the debugger could.
+            const STAC_LOAD_HLT_LOAD: &[u8] = &[
+                0x0f, 0x01, 0xcb, 0x48, 0x8b, 0x06, 0xf4, 0x48, 0x8b, 0x06, 0xf4,
+            ];
+            let (mut h, stop) = run_with(STAC_LOAD_HLT_LOAD, smap_kernel);
+            assert_eq!(stop, Stop::Halted);
+            assert_eq!(supervisor_slot(&h, DATA).tag_r, DATA);
+            h.cpu.eflags &= !AC_BIT;
+            h.cpu.halted = false;
+            assert_eq!(h.run(1000), page_fault(1));
+            assert_eq!(h.cpu.rip, CODE_BASE + 7);
+        }
+
         #[test]
         fn stac_and_clac_are_ud_outside_cpl0() {
             for code in [STAC, CLAC] {

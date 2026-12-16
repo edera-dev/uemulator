@@ -17,11 +17,12 @@ use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use uemulator_bootstrap::{Answers, append_to_initramfs, render};
+use uemulator_bootstrap::{Answers, InstallDisk, append_to_initramfs, render};
 
 use crate::args::{
-    BootSource, ConsoleArg, DiskSpec, DiskStep, DisplayArg, Firmware, HardwareArgs, HypervisorArgs,
-    LinuxArgs, NetLink, NetModel, Nic, RemoveArgs, Settings, attach_only, set_or_clear,
+    Base, BootSource, ConsoleArg, DiskBus, DiskSpec, DiskStep, DisplayArg, Firmware, HardwareArgs,
+    HypervisorArgs, LinuxArgs, NetLink, NetModel, Nic, RemoveArgs, Settings, attach_only,
+    set_or_clear,
 };
 use crate::bootstrap::BootstrapRecord;
 use crate::checkpoints;
@@ -80,7 +81,9 @@ pub fn validate_name(name: &str) -> Result<(), String> {
 /// The on-disk form of `Machine`.
 #[derive(Serialize, Deserialize)]
 struct MachineFile {
-    install: Distro,
+    /// Absent for a machine that installs from its CD-ROM: there is no installer to fetch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install: Option<Distro>,
     #[serde(default)]
     boot_from: BootSource,
     #[serde(default)]
@@ -100,7 +103,9 @@ struct MachineFile {
 pub struct Machine {
     pub name: String,
     pub dir: PathBuf,
-    pub install: Distro,
+    /// `None`: the machine installs from its CD-ROM, through its firmware, like a PC from a
+    /// disc (`quick create --cdrom ISO` without `--install`).
+    pub install: Option<Distro>,
     pub boot_from: BootSource,
     pub firmware: Firmware,
     /// What installer boots run under; its image is `hypervisor_path`.
@@ -118,6 +123,27 @@ pub struct SavedHypervisor {
 }
 
 impl Machine {
+    /// The distro whose installer the machine fetches and boots, for the commands that need one.
+    pub fn distro(&self) -> Result<Distro, String> {
+        self.install.ok_or_else(|| {
+            let name = &self.name;
+            format!(
+                "machine {name} installs from its CD-ROM and has no installer to fetch: \
+                 `quick reinstall {name} --install DISTRO` gives it one"
+            )
+        })
+    }
+
+    /// What `quick list` and `describe` say the machine installs.
+    pub fn install_name(&self) -> &'static str {
+        self.install.map_or(CDROM_INSTALL_NAME, Distro::name)
+    }
+
+    pub fn default_memory_mib(&self) -> usize {
+        self.install
+            .map_or(DEFAULT_MEMORY_MIB, Distro::default_memory_mib)
+    }
+
     fn config_path(&self) -> PathBuf {
         self.dir.join(MACHINE_FILE)
     }
@@ -171,6 +197,8 @@ impl Machine {
             .map_err(|e| format!("write {}: {e}", path.display()))
     }
 }
+
+const CDROM_INSTALL_NAME: &str = "cdrom";
 
 /// Whether `name` is taken, as `create` would find it.
 pub fn exists(home: &Path, name: &str) -> bool {
@@ -247,6 +275,48 @@ fn change_hypervisor(
         return Err(hypervisor_needs_uefi(machine.firmware));
     }
     Ok(args.hypervisor.clone())
+}
+
+/// Refuses NICs of more than one model, which no boot of the machine could take: the library
+/// gives every NIC one model, so `quick boot` would fail on every run of what was saved.
+fn refuse_mixed_nics(settings: &Settings) -> Result<(), String> {
+    let mut models = settings.networks.iter().map(|nic| nic.model);
+    match models.next() {
+        Some(first) if models.any(|model| model != first) => {
+            Err("--network: a machine's NICs must all be the same model".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a CD-ROM nothing would read. The BIOS reads a disc on any bus; the UEFI firmware
+/// reads one on the AHCI controller, where `--disk-bus sata` and `nvme` put CD-ROMs, but not on
+/// IDE or beside virtio disks. A distro's installer boots as a kernel, which sees a disc only on a
+/// controller it drives: IDE or AHCI, never beside virtio disks.
+fn refuse_unseen_cdroms(
+    settings: &Settings,
+    firmware: Firmware,
+    install: Option<Distro>,
+) -> Result<(), String> {
+    if settings.cdroms.is_empty() {
+        return Ok(());
+    }
+    let on_ahci = matches!(settings.disk_bus, Some(DiskBus::Sata | DiskBus::Nvme));
+    if install.is_none() && firmware != Firmware::Bios && !on_ahci {
+        return Err(format!(
+            "--cdrom: this machine's firmware is {}, which reads a disc only on SATA: give \
+             --base legacy, --base modern, --firmware bios or --disk-bus sata",
+            firmware.name()
+        ));
+    }
+    if install.is_some() && matches!(settings.disk_bus, None | Some(DiskBus::Virtio)) {
+        return Err(
+            "--cdrom with --install: the installer boots as a kernel, which sees no disc beside \
+             virtio disks: give --base legacy or --disk-bus ide or sata"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Refuses an installer that is an EFI application (netboot.xyz) where it cannot run: under
@@ -354,7 +424,7 @@ fn persist_disks(dir: &Path, steps: &[DiskStep]) -> Result<Vec<DiskSpec>, String
 pub fn create(
     home: &Path,
     name: &str,
-    install: Distro,
+    install: Option<Distro>,
     hardware: &HardwareArgs,
     linux: &LinuxArgs,
     boot_from: Option<BootSource>,
@@ -382,7 +452,7 @@ pub fn create(
         settings.add(hardware, linux, persist_disks(&dir, &steps)?);
         if settings.networks.is_empty() {
             settings.networks.push(Nic {
-                model: NetModel::Virtio,
+                model: settings.base.map_or(NetModel::Virtio, Base::nic_model),
                 link: Some(NetLink::User),
             });
         }
@@ -390,11 +460,13 @@ pub fn create(
             // The kernels netboot.xyz chains to put their console on ttyS0 or the screen, never
             // hvc0, and with a virtio console the terminal's keystrokes go to hvc0 once the
             // guest's driver is up, which would leave such an installer unreachable.
-            settings.consoles.push(if install == Distro::NetbootXyz {
-                ConsoleArg::Serial
-            } else {
-                ConsoleArg::Virtio
-            });
+            settings
+                .consoles
+                .push(if install == Some(Distro::NetbootXyz) {
+                    ConsoleArg::Serial
+                } else {
+                    ConsoleArg::Virtio
+                });
         }
         let mut machine = Machine {
             name: name.to_string(),
@@ -406,13 +478,33 @@ pub fn create(
             settings,
             bootstrap,
         };
+        if install.is_none() && machine.settings.cdroms.is_empty() {
+            return Err(
+                "a machine installs either from a distro's netboot installer (--install DISTRO) \
+                 or from an install disc (--cdrom ISO)"
+                    .into(),
+            );
+        }
+        refuse_unseen_cdroms(&machine.settings, machine.firmware, machine.install)?;
+        refuse_mixed_nics(&machine.settings)?;
+        // The netboot kernels are signed by their distros' keys, if at all, never by one in the
+        // db Secure Boot enrolls, so the firmware would refuse the installer at every boot.
+        if install.is_some() && machine.settings.secure_boot {
+            return Err(
+                "Secure Boot refuses the netboot installers' kernels: give --secure-boot=false \
+                 (with --base modern too)"
+                    .into(),
+            );
+        }
         let source = change_hypervisor(&mut machine, &linux.hypervisor, false)?;
-        installer_fits(
-            machine.install,
-            machine.firmware,
-            name,
-            machine.hypervisor.is_some(),
-        )?;
+        if let Some(install) = machine.install {
+            installer_fits(
+                install,
+                machine.firmware,
+                name,
+                machine.hypervisor.is_some(),
+            )?;
+        }
         if let Some(source) = source {
             install_hypervisor(&machine, &source)?;
         }
@@ -449,6 +541,10 @@ pub fn edit(
     let new_hypervisor =
         change_hypervisor(&mut machine, &linux.hypervisor, remove.remove_hypervisor)?;
     let detached = machine.settings.remove_devices(remove)?;
+    let mut probe = machine.settings.clone();
+    probe.add(hardware, linux, Vec::new());
+    refuse_unseen_cdroms(&probe, machine.firmware, machine.install)?;
+    refuse_mixed_nics(&probe)?;
     let disks = persist_disks(&machine.dir, &hardware.disk_steps)?;
     machine.settings.add(hardware, linux, disks);
     if let Some(source) = &new_hypervisor {
@@ -491,7 +587,7 @@ pub struct Launch {
 /// netboot-xyz keeps its console) the terminal's keys go to hvc0 once the guest's driver is up and
 /// the installer on ttyS0 hears nothing.
 pub fn installer_hint(machine: &Machine, launch: &Launch) -> Option<String> {
-    if machine.install != Distro::NetbootXyz || launch.source != BootSource::Installer {
+    if machine.install != Some(Distro::NetbootXyz) || launch.source != BootSource::Installer {
         return None;
     }
     let name = &machine.name;
@@ -625,6 +721,10 @@ pub fn prepare_boot(
         boot_from.unwrap_or(machine.boot_from),
         settings.disks.first(),
     ) {
+        // The firmware boots the disc, whose boot sector boots the disk when it has an install on
+        // it (Windows' "Press any key to boot from CD"), so every boot of such a machine is
+        // the firmware's.
+        _ if machine.install.is_none() => true,
         (BootSource::Installer, _) => false,
         (BootSource::Auto, first) => match first {
             Some(disk) => !disk_is_blank(&disk.path)?,
@@ -664,13 +764,14 @@ pub fn prepare_boot(
             settings,
         });
     }
+    let install = machine.distro()?;
     installer_fits(
-        machine.install,
+        install,
         machine.firmware,
         &machine.name,
         hypervisor.is_some(),
     )?;
-    let artifacts = ensure_in(&machine.artifacts_dir(), machine.install, false, fetch)?;
+    let artifacts = ensure_in(&machine.artifacts_dir(), install, false, fetch)?;
     Ok(Launch {
         source: BootSource::Installer,
         kernel: read_file(&artifacts.kernel)?,
@@ -685,7 +786,7 @@ pub fn prepare_boot(
             }),
             None => None,
         },
-        settings: with_distro_defaults(settings, machine.install),
+        settings: with_distro_defaults(settings, install),
     })
 }
 
@@ -701,7 +802,15 @@ pub fn bootstrap_launch(
     answers: &Answers,
     fetch: impl FnMut(&str, &Path) -> Result<(), String>,
 ) -> Result<Launch, String> {
-    let payload = render(machine.install.try_into()?, answers)?;
+    let answers = Answers {
+        disk: match machine.settings.disk_bus.unwrap_or_default() {
+            DiskBus::Virtio => InstallDisk::Virtio,
+            DiskBus::Nvme => InstallDisk::Nvme,
+            DiskBus::Ide | DiskBus::Sata => InstallDisk::Ata,
+        },
+        ..answers.clone()
+    };
+    let payload = render(machine.distro()?.try_into()?, &answers)?;
     let mut launch = prepare_boot(
         machine,
         &HardwareArgs::default(),
@@ -727,7 +836,7 @@ pub fn fetch_artifacts(
     machine: &Machine,
     fetch: impl FnMut(&str, &Path) -> Result<(), String>,
 ) -> Result<Artifacts, String> {
-    ensure_in(&machine.artifacts_dir(), machine.install, false, fetch)
+    ensure_in(&machine.artifacts_dir(), machine.distro()?, false, fetch)
 }
 
 /// Throws the artifacts away (the disk and the settings stay), optionally switches the distro and
@@ -740,8 +849,8 @@ pub fn reinstall(
     fetch: impl FnMut(&str, &Path) -> Result<(), String>,
 ) -> Result<Machine, String> {
     let mut machine = load(home, name)?;
-    if let Some(distro) = install {
-        machine.install = distro;
+    if install.is_some() {
+        machine.install = install;
     }
     if bootstrap.is_some() {
         machine.bootstrap = bootstrap;
@@ -749,11 +858,13 @@ pub fn reinstall(
     // Before anything changes: a refused reinstall leaves the machine, its boot and its artifacts
     // as they were.
     installer_fits(
-        machine.install,
+        machine.distro()?,
         machine.firmware,
         name,
         machine.hypervisor.is_some(),
     )?;
+    // A machine made from a disc has none of what the installer's kernel boot needs for it.
+    refuse_unseen_cdroms(&machine.settings, machine.firmware, machine.install)?;
     machine.boot_from = BootSource::Installer;
     machine.save()?;
     let artifacts = machine.artifacts_dir();
@@ -777,7 +888,7 @@ pub fn update_artifacts(
     let machine = load(home, name)?;
     let staging = machine.dir.join(STAGING_DIR);
     let _ = fs::remove_dir_all(&staging);
-    let fetched = ensure_in(&staging, machine.install, true, fetch);
+    let fetched = ensure_in(&staging, machine.distro()?, true, fetch);
     if let Err(e) = fetched {
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
@@ -825,7 +936,7 @@ pub fn format_list(entries: &[Listing]) -> String {
     let distro_width = entries
         .iter()
         .filter_map(|(_, machine)| machine.as_ref().ok())
-        .map(|machine| machine.install.name().len())
+        .map(|machine| machine.install_name().len())
         .max()
         .unwrap_or(0);
     let mut out = String::new();
@@ -833,12 +944,10 @@ pub fn format_list(entries: &[Listing]) -> String {
         let line = match machine {
             Ok(machine) => {
                 let settings = &machine.settings;
-                let memory = settings
-                    .memory
-                    .unwrap_or(machine.install.default_memory_mib());
+                let memory = settings.memory.unwrap_or(machine.default_memory_mib());
                 format!(
                     "{:<distro_width$} {memory} MiB, {} disk(s), {} network(s)",
-                    machine.install.name(),
+                    machine.install_name(),
                     settings.disks.len(),
                     settings.networks.len()
                 )
@@ -852,9 +961,12 @@ pub fn format_list(entries: &[Listing]) -> String {
 
 /// `describe` plus where the machine lives and whether it can boot without downloading.
 pub fn show(machine: &Machine) -> String {
-    let artifacts = match artifacts_present(&machine.artifacts_dir(), machine.install) {
-        true => "fetched",
-        false => "missing (the next boot downloads them)",
+    let artifacts = match machine.install {
+        None => "none (it installs from its CD-ROM)",
+        Some(install) => match artifacts_present(&machine.artifacts_dir(), install) {
+            true => "fetched",
+            false => "missing (the next boot downloads them)",
+        },
     };
     let mut out = format!(
         "{}  directory {}\n  artifacts {artifacts}\n",
@@ -922,11 +1034,9 @@ pub fn describe(machine: &Machine) -> String {
     let mut out = format!(
         "machine {} (installs {})\n",
         machine.name,
-        machine.install.name()
+        machine.install_name()
     );
-    let memory = settings
-        .memory
-        .unwrap_or(machine.install.default_memory_mib());
+    let memory = settings.memory.unwrap_or(machine.default_memory_mib());
     out.push_str(&format!("  memory    {memory} MiB\n"));
     if let Some(cpus) = settings.cpus {
         out.push_str(&format!("  cpus      {cpus}\n"));
@@ -944,6 +1054,25 @@ pub fn describe(machine: &Machine) -> String {
     };
     out.push_str(&format!("  boots     {boot}\n"));
     out.push_str(&format!("  firmware  {}\n", machine.firmware.name()));
+    if let Some(base) = settings.base {
+        out.push_str(&format!("  base      {}\n", base.name()));
+    }
+    let devices = [
+        (settings.acpi == Some(false), "no ACPI"),
+        (settings.i8042 == Some(true), "i8042"),
+        (settings.usb == Some(true), "USB"),
+        (settings.vga == Some(true), "VGA"),
+        (settings.tpm, "TPM"),
+        (settings.secure_boot, "Secure Boot"),
+    ];
+    let devices: Vec<_> = devices
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, name)| *name)
+        .collect();
+    if !devices.is_empty() {
+        out.push_str(&format!("  devices   {}\n", devices.join(", ")));
+    }
     if let Some(hypervisor) = &machine.hypervisor {
         out.push_str(&format!(
             "  hypervisor {}, with the installer's kernel as dom0\n",
@@ -966,11 +1095,20 @@ pub fn describe(machine: &Machine) -> String {
     }
     for (index, disk) in settings.disks.iter().enumerate() {
         let mode = if disk.read_only { "ro" } else { "rw" };
+        let name = match settings.disk_bus.unwrap_or_default() {
+            DiskBus::Ide => "ide".to_string(),
+            // A controller per disk, one namespace each.
+            DiskBus::Nvme => format!("nvme{index}n1"),
+            DiskBus::Virtio => guest_disk_name(index),
+            DiskBus::Sata => "sata".to_string(),
+        };
         out.push_str(&format!(
-            "  disk {index}    {} {} ({mode})\n",
-            guest_disk_name(index),
+            "  disk {index}    {name} {} ({mode})\n",
             disk.path.display()
         ));
+    }
+    for (index, path) in settings.cdroms.iter().enumerate() {
+        out.push_str(&format!("  cdrom {index}   {}\n", path.display()));
     }
     for (index, nic) in settings.networks.iter().enumerate() {
         let link = match &nic.link {
@@ -979,7 +1117,11 @@ pub fn describe(machine: &Machine) -> String {
             Some(NetLink::Loop) => "link loop".to_string(),
             Some(NetLink::Udp(spec)) => format!("link udp {spec}"),
         };
-        out.push_str(&format!("  network {index} virtio, {link}\n"));
+        let model = match nic.model {
+            NetModel::Virtio => "virtio",
+            NetModel::E1000e => "e1000e",
+        };
+        out.push_str(&format!("  network {index} {model}, {link}\n"));
     }
     for (index, console) in settings.consoles.iter().enumerate() {
         let kind = match console {
@@ -996,6 +1138,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::args::Base;
     use crate::test_support::{EnvGuard, TempDir, snapshot_header};
     use crate::{Cmd, QuickCmd, parse_cli};
 
@@ -1063,7 +1206,7 @@ mod tests {
         create(
             home,
             "m",
-            Distro::Alpine,
+            Some(Distro::Alpine),
             &hardware,
             &linux,
             None,
@@ -1182,7 +1325,10 @@ mod tests {
         );
         assert_eq!(settings.consoles, vec![ConsoleArg::Virtio]);
         assert_eq!(settings.memory, None);
-        assert_eq!(load(home.path(), "m").unwrap().install, Distro::Alpine);
+        assert_eq!(
+            load(home.path(), "m").unwrap().install,
+            Some(Distro::Alpine)
+        );
     }
 
     #[test]
@@ -1254,7 +1400,7 @@ mod tests {
         let error = create(
             home.path(),
             "m",
-            Distro::Debian,
+            Some(Distro::Debian),
             &hardware,
             &linux,
             None,
@@ -1265,7 +1411,7 @@ mod tests {
         .unwrap();
         assert!(error.contains("already exists"), "{error}");
         let kept = load(home.path(), "m").unwrap();
-        assert_eq!(kept.install, Distro::Alpine);
+        assert_eq!(kept.install, Some(Distro::Alpine));
         assert_eq!(kept.settings.memory, None);
     }
 
@@ -1278,7 +1424,7 @@ mod tests {
         let error = create(
             home.path(),
             "m",
-            Distro::Alpine,
+            Some(Distro::Alpine),
             &hardware,
             &linux,
             None,
@@ -1401,6 +1547,39 @@ mod tests {
     }
 
     #[test]
+    fn adding_an_e1000e_nic_gives_the_machines_other_nics_its_model() {
+        let home = TempDir::new("machines-edit-nic-model");
+        create_machine(home.path(), &["--network", "virtio"]);
+        let edited = edit_with(home.path(), &["--network", "e1000e"], None).unwrap();
+        let models: Vec<_> = edited
+            .machine
+            .settings
+            .networks
+            .iter()
+            .map(|n| n.model)
+            .collect();
+        assert_eq!(models, vec![NetModel::E1000e, NetModel::E1000e]);
+        assert_eq!(load(home.path(), "m").unwrap().settings.networks.len(), 2);
+    }
+
+    #[test]
+    fn a_line_mixing_nic_models_is_refused_and_saves_nothing() {
+        let home = TempDir::new("machines-edit-nic-mix");
+        create_machine(home.path(), &["--network", "virtio"]);
+        let error = edit_with(
+            home.path(),
+            &["--network", "virtio", "--network", "e1000e"],
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("same model"), "{error}");
+        let saved = load(home.path(), "m").unwrap().settings.networks;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].model, NetModel::Virtio);
+    }
+
+    #[test]
     fn edit_with_a_bad_index_changes_nothing_and_makes_nothing() {
         let home = TempDir::new("machines-edit-bad");
         create_machine(home.path(), &[]);
@@ -1492,13 +1671,224 @@ mod tests {
     }
 
     #[test]
+    fn a_disc_no_firmware_would_see_is_refused_at_create_and_edit() {
+        let home = TempDir::new("machines-unseen-cdrom");
+        let iso = home.path().join("xp.iso");
+        fs::write(&iso, [0u8; 2048]).unwrap();
+        let iso_arg = iso.display().to_string();
+        let (hardware, linux) = create_args(&["--cdrom", &iso_arg]);
+        let error = create(home.path(), "m", None, &hardware, &linux, None, None, None)
+            .err()
+            .unwrap();
+        assert!(error.contains("--base legacy"), "{error}");
+        assert!(!home.path().join("machines/m").exists());
+        // The IDE controller alone is no help to a machine the UEFI firmware boots at every boot.
+        let (hardware, linux) = create_args(&["--cdrom", &iso_arg, "--disk-bus", "ide"]);
+        let error = create(
+            home.path(),
+            "ide",
+            None,
+            &hardware,
+            &linux,
+            None,
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("--firmware bios"), "{error}");
+        assert!(!home.path().join("machines/ide").exists());
+        create(
+            home.path(),
+            "ide",
+            None,
+            &hardware,
+            &linux,
+            None,
+            Some(Firmware::Bios),
+            None,
+        )
+        .unwrap();
+        // Moving such a machine off the BIOS is refused too.
+        let (hardware, linux, remove) = edit_args(&[]);
+        let error = edit(
+            home.path(),
+            "ide",
+            &hardware,
+            &linux,
+            &remove,
+            None,
+            Some(Firmware::Uefi),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("--firmware bios"), "{error}");
+        assert_eq!(load(home.path(), "ide").unwrap().firmware, Firmware::Bios);
+        // A distro's installer is entered as a kernel, which sees a disc on the IDE controller
+        // alone: the BIOS is not enough for it.
+        let (hardware, linux) = create_args(&["--cdrom", &iso_arg]);
+        let error = create(
+            home.path(),
+            "inst",
+            Some(Distro::Alpine),
+            &hardware,
+            &linux,
+            None,
+            Some(Firmware::Bios),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("--disk-bus ide"), "{error}");
+        assert!(!home.path().join("machines/inst").exists());
+        let (hardware, linux) = create_args(&["--base", "legacy", "--cdrom", &iso_arg]);
+        create(
+            home.path(),
+            "inst",
+            Some(Distro::Alpine),
+            &hardware,
+            &linux,
+            None,
+            Some(Firmware::Bios),
+            None,
+        )
+        .unwrap();
+        // A disc machine given a distro by `quick reinstall` is a machine the installer's kernel
+        // boot cannot give its disc: refused before anything changes.
+        let (hardware, linux) = create_args(&["--cdrom", &iso_arg]);
+        create(
+            home.path(),
+            "disc",
+            None,
+            &hardware,
+            &linux,
+            None,
+            Some(Firmware::Bios),
+            None,
+        )
+        .unwrap();
+        let error = reinstall(home.path(), "disc", Some(Distro::Debian), None, |_, _| {
+            panic!("nothing is fetched for a refused reinstall")
+        })
+        .err()
+        .unwrap();
+        assert!(error.contains("--disk-bus ide"), "{error}");
+        assert_eq!(load(home.path(), "disc").unwrap().install, None);
+        // A machine without one refuses an edit that adds a disc.
+        create_machine(home.path(), &[]);
+        let (hardware, linux, remove) = edit_args(&["--cdrom", &iso_arg]);
+        let error = edit(home.path(), "m", &hardware, &linux, &remove, None, None)
+            .err()
+            .unwrap();
+        assert!(error.contains("--disk-bus"), "{error}");
+        assert!(load(home.path(), "m").unwrap().settings.cdroms.is_empty());
+        // The UEFI firmware reads a disc on the AHCI controller, which SATA and NVMe disks bring.
+        for bus in ["sata", "nvme"] {
+            let (hardware, linux) = create_args(&["--cdrom", &iso_arg, "--disk-bus", bus]);
+            create(home.path(), bus, None, &hardware, &linux, None, None, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_machine_made_from_a_disc_boots_it_through_its_firmware_and_fetches_nothing() {
+        let home = TempDir::new("machines-cdrom");
+        let iso = home.path().join("xp.iso");
+        fs::write(&iso, [0u8; 2048]).unwrap();
+        let iso_arg = iso.display().to_string();
+        let (hardware, linux) = create_args(&["--base", "legacy", "--cdrom", &iso_arg]);
+        let machine = create(
+            home.path(),
+            "m",
+            None,
+            &hardware,
+            &linux,
+            None,
+            Some(Base::Legacy.firmware()),
+            None,
+        )
+        .unwrap();
+        let saved = load(home.path(), "m").unwrap();
+        assert_eq!(saved.install, None);
+        assert_eq!(saved.firmware, Firmware::Bios);
+        assert_eq!(saved.settings.base, Some(Base::Legacy));
+        assert_eq!(saved.settings.consoles, vec![ConsoleArg::Serial]);
+        let described = describe(&saved);
+        for line in [
+            "installs cdrom",
+            "base      legacy",
+            "no ACPI, i8042, VGA",
+            "disk 0    ide",
+        ] {
+            assert!(described.contains(line), "{line}: {described}");
+        }
+        assert!(
+            described.contains(&format!("cdrom 0   {}", iso.display())),
+            "{described}"
+        );
+        let (hardware, linux, remove) = boot_args(&[]);
+        let fetcher = FakeFetcher::new();
+        let launch = prepare_boot(&machine, &hardware, &linux, &remove, None, None, |u, d| {
+            fetcher.fetch(u, d)
+        })
+        .unwrap();
+        assert_eq!(fetcher.count(), 0);
+        assert_eq!(
+            launch.source,
+            BootSource::Disk,
+            "the disk is blank, the disc boots"
+        );
+        assert!(launch.kernel.is_empty());
+        assert_eq!(launch.firmware, Firmware::Bios);
+        assert_eq!(launch.settings.cdroms, vec![iso]);
+        let refused = fetch_artifacts(&machine, |u, d| fetcher.fetch(u, d))
+            .err()
+            .unwrap();
+        assert!(refused.contains("installs from its CD-ROM"), "{refused}");
+    }
+
+    #[test]
+    fn a_netboot_install_under_secure_boot_is_refused_before_the_machine_exists() {
+        let home = TempDir::new("machines-secure-boot-netboot");
+        let (hardware, linux) = create_args(&["--base", "modern"]);
+        let create_with = |hardware: &HardwareArgs| {
+            create(
+                home.path(),
+                "m",
+                Some(Distro::Alpine),
+                hardware,
+                &linux,
+                None,
+                None,
+                None,
+            )
+        };
+        let refused = create_with(&hardware).err().unwrap();
+        assert!(refused.contains("--secure-boot=false"), "{refused}");
+        assert!(!exists(home.path(), "m"));
+        let (hardware, _) = create_args(&["--base", "modern", "--secure-boot=false"]);
+        let machine = create_with(&hardware).unwrap();
+        assert!(machine.settings.tpm && machine.settings.usb == Some(true));
+    }
+
+    #[test]
+    fn a_machine_needs_a_distro_or_a_disc_to_install_from() {
+        let home = TempDir::new("machines-no-install");
+        let (hardware, linux) = create_args(&[]);
+        let refused = create(home.path(), "m", None, &hardware, &linux, None, None, None)
+            .err()
+            .unwrap();
+        assert!(refused.contains("--cdrom ISO"), "{refused}");
+        assert!(!exists(home.path(), "m"), "nothing is left behind");
+    }
+
+    #[test]
     fn a_netboot_xyz_machine_boots_its_efi_image_bare_through_uefi_on_a_serial_console() {
         let home = TempDir::new("machines-netboot-xyz");
         let (hardware, linux) = create_args(&["--append", "quiet"]);
         let machine = create(
             home.path(),
             "m",
-            Distro::NetbootXyz,
+            Some(Distro::NetbootXyz),
             &hardware,
             &linux,
             None,
@@ -1534,7 +1924,7 @@ mod tests {
         let machine = create(
             home.path(),
             "m",
-            Distro::NetbootXyz,
+            Some(Distro::NetbootXyz),
             &hardware,
             &linux,
             None,
@@ -1593,7 +1983,7 @@ mod tests {
         let mut machine = create(
             home.path(),
             "m",
-            Distro::NetbootXyz,
+            Some(Distro::NetbootXyz),
             &hardware,
             &linux,
             None,
@@ -1626,7 +2016,7 @@ mod tests {
             let error = create(
                 home.path(),
                 "m",
-                Distro::NetbootXyz,
+                Some(Distro::NetbootXyz),
                 &hardware,
                 &linux,
                 None,
@@ -1811,7 +2201,7 @@ mod tests {
         let fedora = create(
             home.path(),
             "f",
-            Distro::Fedora,
+            Some(Distro::Fedora),
             &HardwareArgs::default(),
             &LinuxArgs::default(),
             None,
@@ -2034,7 +2424,7 @@ mod tests {
         let machine = create(
             home.path(),
             "m",
-            Distro::Alpine,
+            Some(Distro::Alpine),
             &hardware,
             &linux,
             Some(BootSource::Disk),
@@ -2095,8 +2485,11 @@ mod tests {
             fetcher.fetch(u, d)
         })
         .unwrap();
-        assert_eq!(reinstalled.install, Distro::Debian);
-        assert_eq!(load(home.path(), "m").unwrap().install, Distro::Debian);
+        assert_eq!(reinstalled.install, Some(Distro::Debian));
+        assert_eq!(
+            load(home.path(), "m").unwrap().install,
+            Some(Distro::Debian)
+        );
         assert_eq!(load(home.path(), "m").unwrap().settings.memory, Some(700));
         assert_eq!(fs::read(&disk).unwrap(), disk_file);
         let artifacts = home.path().join("machines/m/artifacts");
@@ -2117,7 +2510,7 @@ mod tests {
         fetch_artifacts(&machine, |u, d| fetcher.fetch(u, d)).unwrap();
         let reinstalled =
             reinstall(home.path(), "m", None, None, |u, d| fetcher.fetch(u, d)).unwrap();
-        assert_eq!(reinstalled.install, Distro::Alpine);
+        assert_eq!(reinstalled.install, Some(Distro::Alpine));
         assert_eq!(fetcher.count(), 4);
     }
 
@@ -2272,7 +2665,7 @@ mod tests {
             create(
                 home.path(),
                 name,
-                Distro::Debian,
+                Some(Distro::Debian),
                 &hardware,
                 &linux,
                 None,
@@ -2299,7 +2692,7 @@ mod tests {
             create(
                 home.path(),
                 name,
-                distro,
+                Some(distro),
                 &hardware,
                 &linux,
                 None,
@@ -2325,7 +2718,7 @@ mod tests {
         create(
             home.path(),
             "good",
-            Distro::Fedora,
+            Some(Distro::Fedora),
             &hardware,
             &linux,
             None,
@@ -2490,7 +2883,7 @@ mod tests {
         let machine = create(
             home.path(),
             "m",
-            Distro::Fedora,
+            Some(Distro::Fedora),
             &hardware,
             &linux,
             None,
@@ -2545,6 +2938,7 @@ mod tests {
             locale: "en_US.UTF-8".into(),
             keymap: "us".into(),
             packages: Vec::new(),
+            disk: InstallDisk::Virtio,
         }
     }
 
@@ -2561,7 +2955,7 @@ mod tests {
         let machine = create(
             home.path(),
             "m",
-            Distro::Debian,
+            Some(Distro::Debian),
             &hardware,
             &linux,
             None,
@@ -2606,6 +3000,34 @@ mod tests {
                 Distro::Alpine.cmdline()
             ))
         );
+    }
+
+    #[test]
+    fn bootstrap_launch_installs_to_the_disk_on_the_machines_bus() {
+        for (bus, device) in [("nvme", "nvme0n1"), ("sata", "sda"), ("virtio", "vda")] {
+            let home = TempDir::new("machines-bootstrap-bus");
+            let (hardware, linux) = create_args(&["--disk-bus", bus]);
+            let machine = create(
+                home.path(),
+                "m",
+                Some(Distro::Debian),
+                &hardware,
+                &linux,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let fetcher = FakeFetcher::new();
+            let launch =
+                bootstrap_launch(&machine, &bootstrap_answers(), |u, d| fetcher.fetch(u, d))
+                    .unwrap();
+            let preseed_disk = format!("partman-auto/disk string /dev/{device}\n");
+            assert!(
+                contains(&launch.initramfs.unwrap(), preseed_disk.as_bytes()),
+                "{bus}"
+            );
+        }
     }
 
     #[test]
@@ -2659,7 +3081,7 @@ mod tests {
         let machine = create(
             home.path(),
             "m",
-            Distro::Debian,
+            Some(Distro::Debian),
             &hardware,
             &linux,
             None,
@@ -2709,7 +3131,7 @@ mod tests {
         create(
             home.path(),
             "m",
-            Distro::Alpine,
+            Some(Distro::Alpine),
             &hardware,
             &linux,
             None,
@@ -2917,7 +3339,7 @@ mod tests {
         let error = create(
             home.path(),
             "m",
-            Distro::Alpine,
+            Some(Distro::Alpine),
             &hardware,
             &linux,
             None,

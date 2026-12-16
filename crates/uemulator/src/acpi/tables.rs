@@ -108,8 +108,18 @@ pub(super) fn facs() -> Vec<u8> {
 const GAS_SYSTEM_MEMORY: u8 = 0;
 const GAS_SYSTEM_IO: u8 = 1;
 
+/// The Generic Address Structure's access sizes (byte 3). 0 is "undefined (legacy)", which
+/// Windows takes for a byte.
+const GAS_ACCESS_UNDEFINED: u8 = 0;
+const GAS_ACCESS_WORD: u8 = 2;
+const GAS_ACCESS_DWORD: u8 = 3;
+
 fn generic_address(space: u8, bit_width: u8, address: u64) -> Vec<u8> {
-    let mut out = vec![space, bit_width, 0, 0];
+    generic_address_sized(space, bit_width, GAS_ACCESS_UNDEFINED, address)
+}
+
+fn generic_address_sized(space: u8, bit_width: u8, access_size: u8, address: u64) -> Vec<u8> {
+    let mut out = vec![space, bit_width, 0, access_size];
     out.extend_from_slice(&address.to_le_bytes());
     out
 }
@@ -209,14 +219,35 @@ pub(super) fn fadt(dsdt: u64, facs: u64) -> Vec<u8> {
     body.push(FADT_MINOR_VERSION);
     body.extend_from_slice(&x_firmware_ctrl.to_le_bytes());
     body.extend_from_slice(&dsdt.to_le_bytes()); // X_DSDT
-    let pm_register =
-        |base: u16, length: u8| generic_address(GAS_SYSTEM_IO, length * BITS_PER_BYTE, base as u64);
-    body.extend(pm_register(PM1_EVENT_BASE, PM1_EVENT_LENGTH));
+    // The access sizes are the registers' widths: PM1 status, enable and control are 16-bit and
+    // the timer 32-bit. Windows bug checks (HAL_INITIALIZATION_FAILED) when one is narrower,
+    // and "undefined" counts as a byte.
+    let pm_register = |base: u16, length: u8, access_size: u8| {
+        generic_address_sized(
+            GAS_SYSTEM_IO,
+            length * BITS_PER_BYTE,
+            access_size,
+            base as u64,
+        )
+    };
+    body.extend(pm_register(
+        PM1_EVENT_BASE,
+        PM1_EVENT_LENGTH,
+        GAS_ACCESS_WORD,
+    ));
     body.extend(generic_address(0, 0, 0)); // X_PM1b_EVT_BLK
-    body.extend(pm_register(PM1_CONTROL_BASE, PM1_CONTROL_LENGTH));
+    body.extend(pm_register(
+        PM1_CONTROL_BASE,
+        PM1_CONTROL_LENGTH,
+        GAS_ACCESS_WORD,
+    ));
     body.extend(generic_address(0, 0, 0)); // X_PM1b_CNT_BLK
     body.extend(generic_address(0, 0, 0)); // X_PM2_CNT_BLK
-    body.extend(pm_register(PM_TIMER_BASE, PM_TIMER_LENGTH));
+    body.extend(pm_register(
+        PM_TIMER_BASE,
+        PM_TIMER_LENGTH,
+        GAS_ACCESS_DWORD,
+    ));
     body.extend(generic_address(0, 0, 0)); // X_GPE0_BLK
     body.extend(generic_address(0, 0, 0)); // X_GPE1_BLK
     body.extend(generic_address(0, 0, 0)); // SLEEP_CONTROL_REG (hardware-reduced only)

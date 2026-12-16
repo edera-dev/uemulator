@@ -27,11 +27,13 @@ const REPEATABLE_FLAG: &str = "on";
 /// What a boolean option written without a value means.
 const BOOL_FLAG_DEFAULT: &str = "true";
 
-/// The NIC models `--network` accepts. Virtio is the only one the library has.
+/// The NIC models `--network` accepts. One machine's NICs all share one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetModel {
     Virtio,
+    /// An Intel 82574L, which Windows drives without a downloaded driver.
+    E1000e,
 }
 
 /// What sits on the host side of a NIC (`--network-link-*`).
@@ -61,6 +63,151 @@ pub enum ConsoleArg {
     Serial,
     /// hvc0; the host terminal size is forwarded and follows resizes
     Virtio,
+}
+
+const MODERN_CPUS: usize = 2;
+const MODERN_MEMORY_MIB: usize = 4096;
+
+/// `--base BASE`: a coherent PC to start from (`docs/plans/41-windows-xp.md`). A base only
+/// chooses defaults: `Settings::add` sets the pieces it covers, except those the same command line
+/// sets itself, and the firmware follows it unless `--firmware` is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Base {
+    /// An XP-era PC, what Windows XP, 2000 and DOS have drivers for: the BIOS, no ACPI, the i8042
+    /// with a PS/2 keyboard and mouse, a VGA, IDE disks and CD-ROMs, the screen with the terminal
+    /// on the serial console
+    Legacy,
+    /// A current PC, what Windows 11 asks for: UEFI with Secure Boot, a TPM, NVMe disks with the
+    /// CD-ROMs on SATA, e1000e NICs, the USB keyboard and tablet, a screen as the console, and at
+    /// least two vCPUs and 4096 MiB
+    Modern,
+    /// Virtio everything, for Linux: what a machine is without a base
+    Virtio,
+}
+
+impl Base {
+    pub fn name(self) -> &'static str {
+        match self {
+            Base::Legacy => "legacy",
+            Base::Modern => "modern",
+            Base::Virtio => "virtio",
+        }
+    }
+
+    pub fn firmware(self) -> Firmware {
+        match self {
+            Base::Legacy => Firmware::Bios,
+            Base::Modern | Base::Virtio => Firmware::Uefi,
+        }
+    }
+
+    /// The model of the base's NICs. XP has no inbox driver for any NIC here, so legacy keeps
+    /// virtio, which takes a driver disk either way.
+    pub fn nic_model(self) -> NetModel {
+        match self {
+            Base::Modern => NetModel::E1000e,
+            Base::Legacy | Base::Virtio => NetModel::Virtio,
+        }
+    }
+
+    /// The base's pieces, as the settings a machine without a base would need to get them.
+    fn apply(self, settings: &mut Settings, hardware: &HardwareArgs) {
+        let (legacy, modern) = (self == Base::Legacy, self == Base::Modern);
+        // `None` and `false` are the defaults, so switching to virtio clears what another base set.
+        let on = |chosen: bool| chosen.then_some(true);
+        if hardware.acpi.is_none() {
+            settings.acpi = legacy.then_some(false);
+        }
+        if hardware.i8042.is_none() {
+            settings.i8042 = on(legacy);
+        }
+        if hardware.vga.is_none() {
+            settings.vga = on(legacy);
+        }
+        if hardware.usb.is_none() {
+            settings.usb = on(modern);
+        }
+        if hardware.disk_bus.is_none() {
+            settings.disk_bus = match self {
+                Base::Legacy => Some(DiskBus::Ide),
+                Base::Modern => Some(DiskBus::Nvme),
+                Base::Virtio => None,
+            };
+        }
+        // The NICs the machine already has follow the base, unless this command line adds its
+        // own (which then decide, since one machine's NICs share a model).
+        if hardware.nics.is_empty() {
+            for nic in &mut settings.networks {
+                nic.model = self.nic_model();
+            }
+        }
+        // Windows 11's setup refuses fewer than two cores or less than 4 GiB. A floor, which
+        // another base leaves in place: more is never wrong.
+        if modern && hardware.cpus.is_none() && settings.cpus.is_none_or(|cpus| cpus < MODERN_CPUS)
+        {
+            settings.cpus = Some(MODERN_CPUS);
+        }
+        if modern
+            && hardware.memory.is_none()
+            && settings.memory.is_none_or(|mib| mib < MODERN_MEMORY_MIB)
+        {
+            settings.memory = Some(MODERN_MEMORY_MIB);
+        }
+        if hardware.display.is_none() {
+            settings.display = match self {
+                Base::Legacy => Some(DisplayArg::Both),
+                Base::Modern => Some(DisplayArg::Framebuffer),
+                Base::Virtio => None,
+            };
+        }
+        if hardware.tpm.is_none() {
+            settings.tpm = modern;
+        }
+        if hardware.secure_boot.is_none() {
+            settings.secure_boot = modern;
+        }
+        // The VGA's text mirror and the firmware's log are on the 16550, and neither Windows
+        // drives a virtio console. `--console` on the same command line replaces the list.
+        settings.consoles = if legacy || modern {
+            vec![ConsoleArg::Serial]
+        } else {
+            Vec::new()
+        };
+        if !hardware.console.is_empty() {
+            settings.consoles.clear();
+        }
+        settings.base = (self != Base::Virtio).then_some(self);
+    }
+}
+
+/// `--disk-bus BUS`: what the guest's disks and CD-ROMs hang off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskBus {
+    /// A virtio-blk function per disk; CD-ROMs reach only the BIOS
+    #[default]
+    Virtio,
+    /// A PIIX IDE controller: ATA disks and ATAPI CD-ROMs, at most four, the first disk primary
+    /// master and the first CD-ROM secondary master (what Windows XP and DOS drive)
+    Ide,
+    /// An NVMe controller per disk (what Windows 11 drives); CD-ROMs go on a SATA controller
+    /// after them
+    Nvme,
+    /// An AHCI SATA controller: disks, then ATAPI CD/DVD drives, at most six (what Windows Vista
+    /// and later drive)
+    Sata,
+}
+
+impl DiskBus {
+    pub fn library(self) -> uemulator::DiskBus {
+        match self {
+            DiskBus::Virtio => uemulator::DiskBus::Virtio,
+            DiskBus::Ide => uemulator::DiskBus::Ide,
+            DiskBus::Nvme => uemulator::DiskBus::Nvme,
+            DiskBus::Sata => uemulator::DiskBus::Sata,
+        }
+    }
 }
 
 /// `--display KIND`: whether the machine has a screen, and which console the guest's shell is on.
@@ -137,6 +284,14 @@ pub enum DiskStep {
 
 #[derive(Args, Default)]
 pub struct HardwareArgs {
+    /// Start from a coherent PC: legacy (BIOS, no ACPI, i8042, VGA, IDE: Windows XP), modern
+    /// (UEFI, Secure Boot, TPM, USB keyboard and tablet: Windows 11) or virtio (Linux). It sets
+    /// the firmware, ACPI, the input devices, the VGA, the disk bus, the display, the TPM, Secure
+    /// Boot and the consoles; any of those given on the same command line wins, and later
+    /// options change them one by one. On `quick edit` it puts all of them back to the base's
+    /// [default: virtio]
+    #[arg(long, value_enum, value_name = "BASE")]
+    pub base: Option<Base>,
     /// Guest memory in MiB, 64 to 1047552 (1 TiB less the PCI hole) [default: 2048, 4096 for a fedora or netboot-xyz install]
     #[arg(long, short = 'm')]
     pub memory: Option<usize>,
@@ -159,6 +314,10 @@ pub struct HardwareArgs {
     /// disks: the guest sees them in order (vda, vdb, ...)
     #[arg(long, value_name = "PATH[,ro]")]
     disk: Vec<String>,
+    /// Attach an ISO image as a CD-ROM drive (read-only). With --firmware bios the first one is
+    /// booted first when it is bootable (El Torito, no emulation). Repeat for more drives
+    #[arg(long, value_name = "PATH")]
+    pub cdrom: Vec<std::path::PathBuf>,
     /// Add a NIC. Repeat for more. Give it a host side with the `--network-link-*` option that
     /// follows it
     #[arg(long, value_enum, value_name = "MODEL")]
@@ -224,6 +383,32 @@ pub struct HardwareArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub iommu: Option<bool>,
+    /// Give the guest ACPI tables (RSDP, FADT, MADT, DSDT...); `--acpi=false` leaves them out, so
+    /// the guest finds a legacy PC: the PIC and PIT, no I/O APIC [default: true]
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
+        value_name = "BOOL")]
+    pub acpi: Option<bool>,
+    /// Add an i8042 keyboard controller with a PS/2 keyboard and mouse, as a legacy PC has
+    /// (Windows and DOS drive it); the viewer's keyboard and pointer then feed it instead of
+    /// virtio input devices [default: false]
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
+        value_name = "BOOL")]
+    pub i8042: Option<bool>,
+    /// Add a USB 2.0 (EHCI) controller with a USB keyboard and an absolute USB tablet; the
+    /// viewer's keyboard and pointer then feed them instead of virtio input devices, while the
+    /// guest's drivers read them (the i8042's devices until then, when there is one)
+    /// [default: false]
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
+        value_name = "BOOL")]
+    pub usb: Option<bool>,
+    /// Add a VGA, as a legacy PC has: its text mode (what NTLDR, Windows setup and DOS draw) is
+    /// repainted on the terminal, and the BIOS writes its text there [default: false]
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
+        value_name = "BOOL")]
+    pub vga: Option<bool>,
+    /// What the disks and CD-ROMs are attached to: virtio or ide [default: virtio]
+    #[arg(long, value_enum, value_name = "BUS")]
+    pub disk_bus: Option<DiskBus>,
     /// Add a TPM 2.0 (CRB interface, ACPI TPM2 table). The UEFI firmware measures the boot into
     /// it and hands the event log to the OS; it does PCRs, hashing and random numbers, not keys
     /// or sealing. `--tpm=false` takes it out again
@@ -357,6 +542,13 @@ pub struct FirmwareArgs {
     /// What starts the machine [default: uefi]
     #[arg(long, value_enum, value_name = "FIRMWARE")]
     pub firmware: Option<Firmware>,
+}
+
+impl FirmwareArgs {
+    /// `--firmware`, else the firmware of `--base`: `None` when neither was given.
+    pub fn chosen(&self, hardware: &HardwareArgs) -> Option<Firmware> {
+        self.firmware.or(hardware.base.map(Base::firmware))
+    }
 }
 
 #[derive(Args, Default)]
@@ -613,6 +805,10 @@ pub struct RuntimeArgs {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// The base the machine was last given (`None` is virtio): a record, its pieces are the
+    /// settings below.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<Base>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -635,6 +831,17 @@ pub struct Settings {
     pub jit_cache_size: Option<usize>,
     pub disable_rng: bool,
     pub iommu: bool,
+    /// `None` is the library's default (on).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acpi: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub i8042: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usb: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_bus: Option<DiskBus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vga: Option<bool>,
     pub tpm: bool,
     pub secure_boot: bool,
     pub gpu: bool,
@@ -651,6 +858,9 @@ pub struct Settings {
     // The arrays come last: TOML wants every plain value before the first table.
     pub consoles: Vec<ConsoleArg>,
     pub disks: Vec<DiskSpec>,
+    /// ISO images, absolute paths.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cdroms: Vec<std::path::PathBuf>,
     pub networks: Vec<Nic>,
 }
 
@@ -729,6 +939,9 @@ impl Settings {
     /// order. `new_disks` is `hardware.disk_steps` with the images made and the paths settled,
     /// which only the caller can do (it knows where a created image goes).
     pub fn add(&mut self, hardware: &HardwareArgs, linux: &LinuxArgs, new_disks: Vec<DiskSpec>) {
+        if let Some(base) = hardware.base {
+            base.apply(self, hardware);
+        }
         if hardware.memory.is_some() {
             self.memory = hardware.memory;
         }
@@ -756,6 +969,21 @@ impl Settings {
         if let Some(iommu) = hardware.iommu {
             self.iommu = iommu;
         }
+        if hardware.acpi.is_some() {
+            self.acpi = hardware.acpi;
+        }
+        if hardware.i8042.is_some() {
+            self.i8042 = hardware.i8042;
+        }
+        if hardware.usb.is_some() {
+            self.usb = hardware.usb;
+        }
+        if hardware.disk_bus.is_some() {
+            self.disk_bus = hardware.disk_bus;
+        }
+        if hardware.vga.is_some() {
+            self.vga = hardware.vga;
+        }
         if let Some(tpm) = hardware.tpm {
             self.tpm = tpm;
         }
@@ -777,6 +1005,19 @@ impl Settings {
             self.no_reboot = no_reboot;
         }
         self.disks.extend(new_disks);
+        self.cdroms.extend(
+            hardware
+                .cdrom
+                .iter()
+                .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone())),
+        );
+        // One machine's NICs share a model, and the line's NICs decide it: the ones the machine
+        // already has take the first added NIC's model.
+        if let Some(added) = hardware.nics.first() {
+            for nic in &mut self.networks {
+                nic.model = added.model;
+            }
+        }
         self.networks.extend(hardware.nics.iter().cloned());
         self.consoles.extend(hardware.console.iter().copied());
     }
@@ -1068,6 +1309,7 @@ mod tests {
     #[test]
     fn settings_survive_a_round_trip_through_toml() {
         let settings = Settings {
+            base: Some(Base::Legacy),
             memory: Some(4096),
             cpus: Some(4),
             smt: Some(false),
@@ -1080,6 +1322,11 @@ mod tests {
             jit_cache_size: Some(256),
             disable_rng: true,
             iommu: true,
+            acpi: Some(false),
+            i8042: Some(true),
+            usb: Some(true),
+            disk_bus: Some(DiskBus::Ide),
+            vga: Some(true),
             tpm: true,
             secure_boot: true,
             gpu: true,
@@ -1088,6 +1335,7 @@ mod tests {
             jit_cache_file: None,
             consoles: vec![ConsoleArg::Virtio, ConsoleArg::Serial],
             disks: vec![disk("/x/disk-0.img", false), disk("/y.iso", true)],
+            cdroms: vec!["/z/install.iso".into()],
             networks: vec![
                 Nic {
                     model: NetModel::Virtio,

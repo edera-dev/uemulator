@@ -596,10 +596,11 @@ pub(crate) fn ends_block(insn: &Insn) -> bool {
         // and rep movs, and each used to cost a trip through the run loop).
         0x6c..=0x6f | 0xe4..=0xe7 | 0xec..=0xef | 0xfb | 0x9d | 0x8e => true,
         // swapgs, rdtscp, clac, stac and rdpkru change nothing a block caches: generated code reads the
-        // GS base from `Cpu` on every access, and the soft TLB never caches a supervisor access
-        // to a user page while SMAP is on (`Cpu::translate`), so AC is looked at afresh. They
-        // sit on the syscall entry and exit paths, where ending a block at each one costs a
-        // trip through the run loop.
+        // GS base from `Cpu` on every access, and the soft TLB caches a supervisor access to a
+        // user page under SMAP only while AC is set, with clac emptying those entries in the
+        // interpreter (`Cpu::forget_ac_translations`) before the block's next probe. They sit on
+        // the syscall entry and exit paths, where ending a block at each one costs a trip
+        // through the run loop.
         0x101
             if matches!(
                 insn.modrm,

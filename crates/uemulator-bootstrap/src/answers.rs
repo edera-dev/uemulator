@@ -21,8 +21,34 @@ pub enum Distro {
     Fedora,
 }
 
+/// The disk the install goes to, by the controller it is on: the machine's first disk, which
+/// is the only one these installs touch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstallDisk {
+    /// virtio-blk.
+    #[default]
+    Virtio,
+    /// The first namespace of the first NVMe controller.
+    Nvme,
+    /// IDE or SATA, both through libata. A CD-ROM beside it is `sr0`, never `sdX`.
+    Ata,
+}
+
+impl InstallDisk {
+    /// The kernel's name for it, without `/dev/`. Partitions are this plus a number, with a `p`
+    /// between for NVMe; the Alpine script's `{disk}?*` glob matches both.
+    pub fn name(self) -> &'static str {
+        match self {
+            InstallDisk::Virtio => "vda",
+            InstallDisk::Nvme => "nvme0n1",
+            InstallDisk::Ata => "sda",
+        }
+    }
+}
+
 /// What a person tells `quick bootstrap`. Passwords are already hashed (`$6$`, see
 /// [`crate::sha512_crypt`]); the plaintext never gets here.
+#[derive(Clone)]
 pub struct Answers {
     /// A regular account in the distro's admin group (`sudo` on Debian, `wheel` elsewhere).
     pub user: String,
@@ -41,6 +67,8 @@ pub struct Answers {
     pub keymap: String,
     /// Distro package names, added by the installer.
     pub packages: Vec<String>,
+    /// Where the system goes; set from the machine's disk bus, not asked.
+    pub disk: InstallDisk,
 }
 
 /// Linux's `LOGIN_NAME_MAX` is 256, but `useradd` and the installers stop at 32.
@@ -295,7 +323,7 @@ pub(crate) fn shell_quote(text: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use super::Answers;
+    use super::{Answers, InstallDisk};
 
     pub(crate) fn full() -> Answers {
         Answers {
@@ -312,6 +340,7 @@ pub(crate) mod fixtures {
             locale: "de_DE.UTF-8".into(),
             keymap: "de".into(),
             packages: vec!["git".into(), "htop".into()],
+            disk: InstallDisk::Virtio,
         }
     }
 
@@ -326,6 +355,7 @@ pub(crate) mod fixtures {
             locale: "en_US.UTF-8".into(),
             keymap: "us".into(),
             packages: Vec::new(),
+            disk: InstallDisk::Virtio,
         }
     }
 }
@@ -368,6 +398,30 @@ mod tests {
             .map(|(_, text)| text)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn every_install_goes_to_the_disk_on_the_machines_bus() {
+        for (disk, device) in [
+            (InstallDisk::Virtio, "vda"),
+            (InstallDisk::Nvme, "nvme0n1"),
+            (InstallDisk::Ata, "sda"),
+        ] {
+            let answers = Answers { disk, ..minimal() };
+            for distro in ALL_DISTROS {
+                let text = all_text(distro, &answers);
+                assert!(text.contains(device), "{distro:?} on {device}");
+                for other in ["vda", "nvme0n1", "sda"]
+                    .iter()
+                    .filter(|other| **other != device)
+                {
+                    assert!(
+                        !text.contains(other),
+                        "{distro:?} on {device} names {other}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

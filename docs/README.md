@@ -37,6 +37,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 - [19-uefi-firmware.md](plans/19-uefi-firmware.md): the built-in UEFI firmware, its handoff page and key-value store.
 - [19-uefi-default-kernel-boot-plan.md](plans/19-uefi-default-kernel-boot-plan.md): its implementation plan for making UEFI the default firmware and booting `--kernel` through it, task by task (done).
 - [17-bios.md](plans/17-bios.md): BIOS services as host code, and booting a disk's boot sector.
+- [41-windows-xp.md](plans/41-windows-xp.md): machine bases (`--base legacy|modern|virtio`) and per-backend device choices; installing Windows XP from its CD on the legacy base and Windows 11 on the modern one, milestone by milestone (in progress).
 - [18-xen-dom0.md](plans/18-xen-dom0.md): bringing up a Xen dom0 on the emulated AMD machine, step by step.
 - [26-tpm-secure-boot.md](plans/26-tpm-secure-boot.md): the TPM 2.0 (keys, sessions, NV, persistence), measured boot and the event log, Secure Boot with Microsoft's keys.
 
@@ -72,6 +73,8 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 - [39-vector-jit.md](plans/39-vector-jit.md): vector instructions on the host's vector unit on every backend: the lane engine, host-exact floating point and its domain, AES/CLMUL, the vector register cache, benchmarks, what was measured and dropped, what is open.
 - [40-jit-persistence.md](plans/40-jit-persistence.md): the persistent JIT translation cache: content-keyed blocks relocated on load, the file per machine and its size, the CLI, UEFI and Apple settings, warm against cold boots, and why the WebAssembly build has none.
 - [42-legacy-jit.md](plans/42-legacy-jit.md): compiling 16- and 32-bit guest code: JIT modes keyed into the block cache, block ends, addressing, stack and EIP outside 64-bit mode, staged from flat 32-bit protected mode (Windows NT, 32-bit Linux, compatibility mode) to segmented, real and virtual-8086 code.
+- [43-usb.md](plans/43-usb.md): USB 2.0 for an absolute pointer and a keyboard: an EHCI controller with a HID keyboard and tablet, `--usb`, and the `modern` base's input (in progress).
+- [44-windows-11.md](plans/44-windows-11.md): Windows 11 on the modern base: NVMe disks (`--disk-bus nvme`), a SATA DVD drive, an e1000e NIC and firmware drivers for them (in progress).
 - [30-gdb-stub.md](plans/30-gdb-stub.md): the GDB remote stub, a sans-I/O protocol engine in the library that gdb and lldb attach to.
 - [`CLAUDE.md`](../CLAUDE.md): the project's test rules and the real-guest checks to run after touching particular subsystems.
 

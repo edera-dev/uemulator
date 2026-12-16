@@ -2,25 +2,35 @@
 use crate::prelude::*;
 use crate::snapshot::Snapshot;
 pub(crate) mod acpi_pm;
+pub(crate) mod ahci;
 pub(crate) mod apic;
+pub(crate) mod ata;
 pub(crate) mod bootfb;
 pub(crate) mod data_fabric;
+pub(crate) mod e1000e;
 pub(crate) mod fch;
 pub(crate) mod guestmem;
 pub(crate) mod handle;
 pub(crate) mod hpet;
+pub(crate) mod i8042;
+pub(crate) mod ide;
 pub(crate) mod ioapic;
 pub(crate) mod iommu;
 pub(crate) mod kv;
+pub(crate) mod msix;
+pub(crate) mod nvme;
 pub(crate) mod passthrough;
 pub(crate) mod pci;
 pub(crate) mod pci_topology;
 mod pic;
 mod pit;
 mod serial;
+mod terminal_keyboard;
 pub(crate) mod tpm;
+pub(crate) mod usb;
 mod vblk;
 mod vcons;
+pub(crate) mod vga;
 mod vgpu;
 mod vinput;
 mod virtio;
@@ -58,6 +68,7 @@ pub(crate) use vrng::{EntropyFn, RngSource, host_entropy};
 /// PIC wiring: IRQ lines used by the legacy devices we model.
 const IRQ_PIT: u8 = 0;
 const IRQ_UART: u8 = 4;
+const IRQ_RTC: u8 = 8;
 /// One 8N1 character (start, eight data, stop) at 115200 baud, in nanoseconds: how fast host
 /// input reaches the UART.
 const UART_BYTE_INTERVAL_NS: u64 = 10 * 1_000_000_000 / 115_200;
@@ -145,8 +156,34 @@ const CMOS_STATUS_A_UPDATE_IN_PROGRESS: u8 = 0x80;
 /// rise and then fall, for up to a second each way, and an RTC that never raised it cost every
 /// Xen boot that second. It must also fall again quickly (Xen gives up after 3 ms).
 const CMOS_UPDATE_IN_PROGRESS_NS: u64 = 8 * NS_PER_SECOND / 32_768;
-/// Status B: 24-hour mode, BCD, no interrupts enabled.
+/// Status A bits 3:0 select the periodic interrupt rate; 0 is off.
+const CMOS_STATUS_A_RATE_MASK: u8 = 0x0f;
+/// Status A bits 6:4 (divider) and 3:0 (rate) are writable; bit 7 is UIP.
+const CMOS_STATUS_A_WRITABLE: u8 = 0x7f;
+/// The time base the rate divides: period = 2^(rate - 1) / 32768 s. Rates 1 and 2 are not 16
+/// and 8 kHz on the MC146818 but repeat rates 8 and 9 (256 and 128 Hz).
+const RTC_TIME_BASE_HZ: u64 = 32_768;
+const RTC_FASTEST_REAL_RATE: u8 = 3;
+const RTC_RATE_ALIAS_OFFSET: u8 = 7;
+/// Status B: 24-hour mode, BCD. Only the interrupt enables and SET are kept from writes: the
+/// clock registers are always BCD and 24-hour here.
 const CMOS_STATUS_B_VALUE: u8 = 0x02;
+const CMOS_STATUS_B_PERIODIC_INTERRUPT: u8 = 0x40;
+const CMOS_STATUS_B_ALARM_INTERRUPT: u8 = 0x20;
+const CMOS_STATUS_B_UPDATE_INTERRUPT: u8 = 0x10;
+const CMOS_STATUS_B_SQUARE_WAVE: u8 = 0x08;
+const CMOS_STATUS_B_WRITABLE: u8 = CMOS_STATUS_B_SET
+    | CMOS_STATUS_B_PERIODIC_INTERRUPT
+    | CMOS_STATUS_B_ALARM_INTERRUPT
+    | CMOS_STATUS_B_UPDATE_INTERRUPT
+    | CMOS_STATUS_B_SQUARE_WAVE;
+/// Status C: which events happened since it was last read (the read clears them and IRQ 8).
+const CMOS_STATUS_C_INTERRUPT: u8 = 0x80;
+const CMOS_STATUS_C_PERIODIC: u8 = 0x40;
+const CMOS_STATUS_C_UPDATE: u8 = 0x10;
+/// Periodic interrupts more than this far behind are dropped rather than replayed, so a guest
+/// that was not running for a while does not get a storm of them.
+const RTC_MAX_CATCH_UP_PERIODS: u64 = 8;
 /// Status B bit 7 (SET): the guest is setting the clock. While it is held the time registers
 /// stop and read back what was written; clearing it starts the clock from them (MC146818). It is
 /// the only writable bit of status B, kept in `cmos[CMOS_STATUS_B]`.
@@ -206,11 +243,48 @@ pub(crate) const INPUT_FUNCTIONS: usize = 2;
 /// tablet, then the entropy source, each in list order. A machine with both a display and input
 /// has the GPU, keyboard and tablet in consecutive slots, as before they could be chosen apart:
 /// installed guests and firmware boot entries remember slot numbers.
+/// Where a machine's disks go (`MachineConfig::disk_bus`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiskBus {
+    /// A virtio-blk function per disk.
+    #[default]
+    Virtio,
+    /// A PIIX IDE controller (`ide.rs`): legacy ports 1F0h and 170h, IRQ 14 and 15, PCI
+    /// 00:14.1, the disks and CD-ROMs as its four devices, what Windows XP drives.
+    Ide,
+    /// An NVMe controller per disk (`nvme.rs`), what Windows 11's inbox `stornvme` drives. The
+    /// CD-ROMs, which NVMe has no room for, go on an AHCI controller after them.
+    Nvme,
+    /// An AHCI controller (`ahci.rs`) with the disks, then the CD-ROMs, on its six ports: what
+    /// Windows Vista and later, and Linux's `ahci`, drive.
+    Sata,
+}
+
+/// The NICs' hardware (`MachineConfig::nic_model`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NicModel {
+    /// virtio-net, the default: what Linux drives with no extra driver, and the fastest.
+    #[default]
+    Virtio,
+    /// An Intel 82574L (`e1000e.rs`), with TSO and checksum offload: what Windows 8 and later
+    /// drive with their inbox driver, and Linux's `e1000e`. Its rings follow the guest's tail
+    /// writes and the device tick.
+    E1000e,
+}
+
 #[derive(Default)]
 pub(crate) struct DevConfig {
     pub disks: Vec<Disk>,
+    /// CD-ROM images. The BIOS reads them (`cpu::bios`, El Torito and `int 13h` drive E0h);
+    /// the guest sees them as ATAPI drives on the IDE or AHCI controller, and not at all on a
+    /// virtio machine.
+    pub cdroms: Vec<Disk>,
+    /// The controller `disks` (and except on virtio, `cdroms`) hang off.
+    pub disk_bus: DiskBus,
     /// MAC address and the host side of the frame channel, one entry per NIC.
     pub nets: Vec<([u8; 6], NetHandle)>,
+    /// What every NIC in `nets` is.
+    pub nic_model: NicModel,
     /// One virtio-console function per handle. The UART stays on the `Devices::new` console
     /// handle; when that is one of these (the default), the UART gives way to the virtio driver.
     pub virtio_consoles: Vec<ConsoleHandle>,
@@ -234,8 +308,18 @@ pub(crate) struct DevConfig {
     pub display: Option<DisplayDevices>,
     /// Adds the TPM (not a PCI function: CRB MMIO at `tpm::TPM_CRB_BASE`).
     pub tpm: Option<tpm::TpmConfig>,
-    /// Adds the keyboard and tablet (`INPUT_FUNCTIONS` functions) after the GPU.
+    /// Adds the keyboard and tablet (`INPUT_FUNCTIONS` functions) after the GPU, unless `i8042`
+    /// or `usb` takes the input instead.
     pub input: Option<InputHandle>,
+    /// Adds the i8042 keyboard controller with a PS/2 keyboard and mouse (ports 60h and 64h, IRQ
+    /// 1 and 12). `input`, when given, then feeds them and no virtio-input functions are added.
+    pub i8042: bool,
+    /// Adds a VGA (`vga.rs`): its registers, and text mode shown on the UART's console.
+    pub vga: bool,
+    /// Adds the EHCI controller (00:14.5, `usb/`) with a USB keyboard and tablet. `input`, when
+    /// given, then feeds them while the guest's drivers read them (the i8042 otherwise) and no
+    /// virtio-input functions are added.
+    pub usb: bool,
     /// The ACPI tables are in RAM (`acpi::REGION_BASE`). No device reads it: the BIOS shim
     /// (`cpu::bios`) does, to mark them in its E820 map, and it is here only because this is
     /// what reaches `Cpu::new`.
@@ -258,11 +342,33 @@ pub(crate) struct Devices {
     uart: Uart,
     cmos_index: u8,
     cmos: [u8; CMOS_SIZE],
+    /// Status C's event flags.
+    rtc_flags: u8,
+    /// When the next periodic interrupt (status A's rate) is due, while one is selected.
+    rtc_next_periodic: Option<u64>,
+    /// The whole second of virtual time the update-ended flag was last raised for.
+    rtc_updated_second: u64,
     boot_unix: u64,
     system_control_port_b: u8,
     system_control_port_a: u8,
     reset_control: u8,
     pci: PciHost,
+    /// `DevConfig::i8042`.
+    ps2: Option<i8042::Ps2>,
+    /// `DevConfig::vga`.
+    vga: Option<vga::Vga>,
+    /// With both a VGA and an i8042 the terminal is the machine's screen and keyboard: what is
+    /// typed there goes to the PS/2 keyboard, and the UART takes no host input.
+    #[snapshot(skip)]
+    terminal_keyboard: Option<terminal_keyboard::TerminalKeyboard>,
+    /// `DevConfig::cdroms` without `DevConfig::ide`. Host handles: a snapshot cannot carry them
+    /// (BIOS boots, the only reader, refuse snapshots anyway).
+    #[snapshot(skip)]
+    #[cfg_attr(freestanding, allow(dead_code))]
+    cdroms: Vec<Disk>,
+    /// `DevConfig::ide`. Not saved: it holds the disks, and `snapshot_blocker` refuses.
+    #[snapshot(skip)]
+    ide: Option<ide::Ide>,
     kv: Option<KvDevice>,
     tpm: Option<TpmCrb>,
     /// One local APIC per vCPU, indexed by vCPU number (which is also the APIC id it starts with).
@@ -375,6 +481,14 @@ fn civil(days_since_unix_epoch: i64) -> (i64, u64, u64) {
     (year, month, day)
 }
 
+/// What outlives a run of the devices: the host's storage and hardware (`Devices::into_parts`).
+#[derive(Default)]
+pub(crate) struct DeviceParts {
+    pub disks: Vec<Disk>,
+    pub cdroms: Vec<Disk>,
+    pub passthrough: Vec<Box<dyn passthrough::PassthroughDevice>>,
+}
+
 impl Devices {
     pub fn new(console: ConsoleHandle, cfg: DevConfig) -> Self {
         // Order decides PCI slot and legacy IRQ: consoles, disks, nets, GPU, input, rng.
@@ -386,13 +500,43 @@ impl Devices {
             }
             virtio_devices.push(Transport::new(Box::new(VirtioConsole::new(handle))));
         }
-        for disk in cfg.disks {
-            virtio_devices.push(Transport::new(Box::new(VirtioBlk::new(disk))));
-        }
+        let mut nvme_disks = Vec::new();
+        let mut ahci = None;
+        let (ide, cdroms) = match cfg.disk_bus {
+            DiskBus::Ide => (Some(ide::Ide::new(cfg.disks, cfg.cdroms)), Vec::new()),
+            DiskBus::Sata => {
+                ahci = Some((cfg.disks, cfg.cdroms));
+                (None, Vec::new())
+            }
+            DiskBus::Virtio => {
+                for disk in cfg.disks {
+                    virtio_devices.push(Transport::new(Box::new(VirtioBlk::new(disk))));
+                }
+                (None, cfg.cdroms)
+            }
+            DiskBus::Nvme => {
+                nvme_disks = cfg.disks;
+                if !cfg.cdroms.is_empty() {
+                    ahci = Some((Vec::new(), cfg.cdroms));
+                }
+                (None, Vec::new())
+            }
+        };
+        let mut e1000e_nics = Vec::new();
         for (mac, handle) in cfg.nets {
-            virtio_devices.push(Transport::new(Box::new(VirtioNet::new(mac, handle))));
+            match cfg.nic_model {
+                NicModel::Virtio => {
+                    virtio_devices.push(Transport::new(Box::new(VirtioNet::new(mac, handle))));
+                }
+                NicModel::E1000e => e1000e_nics.push((mac, handle)),
+            }
         }
         let mut boot_framebuffer = None;
+        let vga_display = cfg
+            .display
+            .as_ref()
+            .filter(|_| cfg.vga)
+            .map(|display| display.display.clone());
         if let Some(display) = cfg.display {
             virtio_devices.push(Transport::new(Box::new(VirtioGpu::new(
                 display.display.clone(),
@@ -402,7 +546,8 @@ impl Devices {
                 .boot_framebuffer
                 .map(|region| BootFramebuffer::new(region, display.display));
         }
-        if let Some(input) = cfg.input {
+        let ps2 = cfg.i8042.then(|| i8042::Ps2::new(cfg.input.clone()));
+        if let Some(input) = cfg.input.clone().filter(|_| !cfg.i8042 && !cfg.usb) {
             for kind in [InputDevice::Keyboard, InputDevice::Tablet] {
                 virtio_devices.push(Transport::new(Box::new(VirtioInput::new(
                     kind,
@@ -423,6 +568,11 @@ impl Devices {
             .unwrap_or(0);
         #[cfg(freestanding)]
         let boot_unix = 0;
+        let vga = cfg
+            .vga
+            .then(|| vga::Vga::new(Some(console.clone()), vga_display));
+        let terminal_keyboard = (cfg.vga && cfg.i8042)
+            .then(|| terminal_keyboard::TerminalKeyboard::new(console.clone()));
         Devices {
             pic: Pics::default(),
             pit: Pit::new(),
@@ -432,14 +582,36 @@ impl Devices {
                 uart
             },
             cmos_index: 0,
-            cmos: [0; CMOS_SIZE],
+            rtc_flags: 0,
+            // Status A's power-on rate (1024 Hz) runs from the start, interrupt off.
+            rtc_next_periodic: Some(NS_PER_SECOND / 1024),
+            rtc_updated_second: 0,
+            cmos: {
+                let mut cmos = [0; CMOS_SIZE];
+                cmos[CMOS_STATUS_A] = CMOS_STATUS_A_VALUE;
+                cmos
+            },
             boot_unix,
             system_control_port_b: 0,
             system_control_port_a: 0,
             reset_control: 0,
-            pci: PciHost::new(virtio_devices)
-                .with_iommu(cfg.iommu)
-                .with_passthrough(cfg.passthrough),
+            pci: {
+                let pci = PciHost::new(virtio_devices).with_nvme(nvme_disks);
+                match ahci {
+                    Some((disks, cdroms)) => pci.with_ahci(disks, cdroms),
+                    None => pci,
+                }
+                .with_e1000e(e1000e_nics)
+            }
+            .with_iommu(cfg.iommu)
+            .with_passthrough(cfg.passthrough)
+            .with_ide(ide.is_some())
+            .with_usb(cfg.usb, cfg.input),
+            cdroms,
+            ide,
+            vga,
+            terminal_keyboard,
+            ps2,
             kv: cfg.key_value_store.map(KvDevice::new),
             tpm: cfg.tpm.map(|config| TpmCrb::new(config, 0)),
             lapics: (0..cfg.cpus.max(1) as u32).map(Lapic::new).collect(),
@@ -466,12 +638,30 @@ impl Devices {
     /// PIC, PIT) is dropped on purpose: a reboot must not leak state from the previous run.
     #[cfg(test)]
     pub fn into_disks(self) -> Vec<Disk> {
-        self.into_parts().0
+        self.into_parts().disks
     }
 
-    /// `into_disks`, and the passed-through devices, stopped, for the next boot's devices.
-    pub fn into_parts(self) -> (Vec<Disk>, Vec<Box<dyn passthrough::PassthroughDevice>>) {
-        self.pci.into_parts()
+    /// `into_disks`, the CD-ROMs and the passed-through devices, stopped, for the next boot's
+    /// devices. The disks of an IDE controller come after any virtio ones (there are none with
+    /// one).
+    pub fn into_parts(self) -> DeviceParts {
+        let pci::BusParts {
+            mut disks,
+            cdroms: ahci_cdroms,
+            passthrough,
+        } = self.pci.into_parts();
+        let mut cdroms = self.cdroms;
+        cdroms.extend(ahci_cdroms);
+        if let Some(ide) = self.ide {
+            let (ide_disks, ide_cdroms) = ide.into_disks();
+            disks.extend(ide_disks);
+            cdroms = ide_cdroms;
+        }
+        DeviceParts {
+            disks,
+            cdroms,
+            passthrough,
+        }
     }
 
     /// Tells the passed-through devices where guest RAM is: `host_base` is guest-physical 0 of
@@ -499,10 +689,18 @@ impl Devices {
     }
 
     pub fn flush_storage(&mut self) -> Result<(), String> {
+        if let Some(ide) = &mut self.ide {
+            ide.flush_storage()?;
+        }
         self.pci.flush_storage()
     }
 
     pub fn snapshot_blocker(&self) -> Option<&'static str> {
+        if self.ide.is_some() {
+            return Some(
+                "the IDE controller, whose transfers in flight a snapshot cannot hold yet",
+            );
+        }
         self.pci.snapshot_blocker()
     }
 
@@ -515,13 +713,16 @@ impl Devices {
     /// misread everything.
     pub fn snapshot_shape(&self) -> String {
         format!(
-            "lapics={} {} kv={} tpm={} display={}",
+            "lapics={} {} kv={} tpm={} display={}{}",
             self.lapics.len(),
             self.pci.snapshot_shape(),
             self.kv.is_some(),
             self.tpm.is_some(),
             self.boot_framebuffer.is_some(),
-        )
+            // Only machines with one say so, so snapshots taken before it existed still match.
+            if self.ps2.is_some() { " i8042" } else { "" },
+        ) + if self.ide.is_some() { " ide" } else { "" }
+            + if self.vga.is_some() { " vga" } else { "" }
     }
 
     /// Whether host input is still on its way to the 16550, for the BIOS keyboard.
@@ -533,6 +734,9 @@ impl Devices {
     /// How many disks the guest can see; the BIOS numbers them 0x80, 0x81, ... in this order.
     #[cfg(not(freestanding))]
     pub fn disk_count(&mut self) -> usize {
+        if let Some(ide) = &self.ide {
+            return ide.disk_count();
+        }
         (0..)
             .take_while(|index| self.pci.disk_backend(*index).is_some())
             .count()
@@ -541,7 +745,71 @@ impl Devices {
     /// The storage of the `index`-th disk.
     #[cfg(not(freestanding))]
     pub fn disk_backend(&mut self, index: usize) -> Option<&mut dyn crate::disk::BlockBackend> {
+        if let Some(ide) = &mut self.ide {
+            return ide.backend(false, index);
+        }
         self.pci.disk_backend(index)
+    }
+
+    /// A PS/2 mouse command from the BIOS (`I8042::bios_mouse_command`); `None` without an
+    /// i8042.
+    #[cfg(not(freestanding))]
+    pub fn bios_mouse_command(&mut self, command: u8, argument: Option<u8>) -> Option<Vec<u8>> {
+        let ps2 = self.ps2.as_mut()?;
+        Some(ps2.controller.bios_mouse_command(command, argument))
+    }
+
+    /// Makes the lines of the PCI functions whose interrupt is a level (the EHCI controller's)
+    /// level triggered in the ELCR, as a BIOS does at POST (SeaBIOS for every PCI line). An OS
+    /// without ACPI keeps the PIC as the firmware left it: taken as an edge, a level that stays
+    /// up while a second cause arrives never interrupts again.
+    #[cfg(not(freestanding))]
+    pub fn bios_level_trigger_pci_lines(&mut self) {
+        const IRQS_PER_PIC: u8 = 8;
+        if !self.pci.has_usb() {
+            return;
+        }
+        let line = pci::USB_INTERRUPT_LINE;
+        let port = if line < IRQS_PER_PIC {
+            PIC_ELCR_MASTER
+        } else {
+            PIC_ELCR_SLAVE
+        };
+        let elcr = self.pic.io_read(port);
+        self.pic.io_write(port, elcr | 1 << (line % IRQS_PER_PIC));
+    }
+
+    /// Whether there is an i8042, whose keyboard the BIOS then reads.
+    #[cfg(not(freestanding))]
+    pub fn has_i8042(&self) -> bool {
+        self.ps2.is_some()
+    }
+
+    /// Whether there is a VGA, whose text memory the BIOS then writes to.
+    #[cfg(not(freestanding))]
+    pub fn has_vga(&self) -> bool {
+        self.vga.is_some()
+    }
+
+    /// How many CD-ROMs; the BIOS numbers them from E0h.
+    #[cfg(not(freestanding))]
+    pub fn cdrom_count(&self) -> usize {
+        match &self.ide {
+            Some(ide) => ide.cdrom_count(),
+            None => self.cdroms.len() + self.pci.ahci_cdrom_count(),
+        }
+    }
+
+    /// The storage of the `index`-th CD-ROM.
+    #[cfg(not(freestanding))]
+    pub fn cdrom_backend(&mut self, index: usize) -> Option<&mut dyn crate::disk::BlockBackend> {
+        if let Some(ide) = &mut self.ide {
+            return ide.backend(true, index);
+        }
+        if self.pci.has_ahci() {
+            return self.pci.ahci_cdrom_backend(index);
+        }
+        Some(self.cdroms.get_mut(index)?.backend.as_mut())
     }
 
     pub fn state(&self, now: u64) -> String {
@@ -558,10 +826,16 @@ impl Devices {
     pub fn next_device_deadline(&self, now: u64) -> Option<u64> {
         [
             self.pit.next_deadline(),
+            self.rtc_next_periodic
+                .filter(|_| self.cmos[CMOS_STATUS_B] & CMOS_STATUS_B_PERIODIC_INTERRUPT != 0),
             self.uart.next_deadline(),
             self.hpet.next_deadline(),
             self.pm.next_deadline(now),
             self.fch.next_deadline(),
+            self.ps2
+                .as_ref()
+                .and_then(|ps2| ps2.controller.next_deadline()),
+            self.pci.usb_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -574,16 +848,24 @@ impl Devices {
         self.lapics[cpu].tick(now);
     }
 
-    /// Only the PIT schedules deadlines. The UART and virtio devices are polled from `tick`
+    /// The timers and the i8042's keyboard and mouse bytes schedule deadlines. The UART and
+    /// virtio devices are polled from `tick`
     /// instead, which the CPU calls every `EVENT_INTERVAL` instructions and while idle, so
     /// host input and received frames wait at most one such interval.
     pub fn next_deadline(&self, now: u64) -> Option<u64> {
         [
             self.pit.next_deadline(),
+            self.rtc_next_periodic
+                .filter(|_| self.cmos[CMOS_STATUS_B] & CMOS_STATUS_B_PERIODIC_INTERRUPT != 0),
             self.uart.next_deadline(),
             self.hpet.next_deadline(),
             self.pm.next_deadline(now),
             self.fch.next_deadline(),
+            self.ps2
+                .as_ref()
+                .and_then(|ps2| ps2.controller.next_deadline()),
+            // A halted guest still polls its USB devices every frame.
+            self.pci.usb_deadline(),
         ]
         .into_iter()
         .chain(self.lapics.iter().map(Lapic::next_deadline))
@@ -1006,6 +1288,53 @@ impl Devices {
     /// The devices pulse `Pics::raise` on an interrupt event; a line the guest configured as
     /// level triggered (ELCR) also has to be released when the device stops asserting it, or it
     /// would re-request forever. Edge-triggered lines ignore `lower`.
+    /// Passes the i8042's IRQ edges to the PIC and drops the lines it has let go of.
+    fn update_ps2_irqs(&mut self) {
+        let Some(ps2) = &mut self.ps2 else {
+            return;
+        };
+        let (raised, lines) = ps2.controller.take_irqs();
+        for irq in raised {
+            self.pic.raise(irq);
+        }
+        for (irq, high) in lines {
+            if !high {
+                self.pic.lower(irq);
+            }
+        }
+    }
+
+    /// Moves keys typed on the terminal into the PS/2 keyboard, a few at a time so its queue
+    /// never overflows.
+    fn feed_terminal_keys(&mut self, now: u64) {
+        /// Make and break bytes of a handful of keys, modifiers included.
+        const KEYBOARD_BACKLOG_LIMIT: usize = 16;
+        const KEYS_PER_TICK: usize = 2;
+        let (Some(keyboard), Some(ps2)) = (&mut self.terminal_keyboard, &mut self.ps2) else {
+            return;
+        };
+        if ps2.controller.keyboard_backlog() > KEYBOARD_BACKLOG_LIMIT {
+            return;
+        }
+        for (code, pressed) in keyboard.poll(now, KEYS_PER_TICK) {
+            ps2.controller.key(code, pressed);
+        }
+        self.update_ps2_irqs();
+    }
+
+    fn update_ide_irqs(&mut self) {
+        let Some(ide) = &mut self.ide else {
+            return;
+        };
+        for (irq, high) in ide.take_irqs() {
+            if high {
+                self.pic.raise(irq);
+            } else {
+                self.pic.lower(irq);
+            }
+        }
+    }
+
     fn update_uart_irq(&mut self) {
         if self.uart.irq_edge() {
             self.pic.raise(IRQ_UART);
@@ -1034,6 +1363,17 @@ impl Devices {
         if self.pit.tick(now) {
             self.pic.raise(IRQ_PIT);
         }
+        self.tick_rtc(now);
+        // Before the i8042: both take from the same host input queues, and the USB devices a
+        // driver is reading have the first claim.
+        if let Some(irq) = self.pci.usb_tick(now, mem) {
+            self.pic.raise(irq);
+        }
+        if let Some(ps2) = &mut self.ps2 {
+            ps2.poll_input();
+            ps2.controller.set_time(now);
+            self.update_ps2_irqs();
+        }
         match self.fch.tick(now) {
             Some(fch::WatchdogAction::Reset) => self.reset_requested = true,
             Some(fch::WatchdogAction::PowerOff) => self.watchdog_powered_off = true,
@@ -1046,6 +1386,9 @@ impl Devices {
         if let Some(framebuffer) = &mut self.boot_framebuffer {
             framebuffer.tick(now, mem);
         }
+        if let Some(vga) = &mut self.vga {
+            vga.mirror(now, mem);
+        }
         for irq in raise {
             self.pic.raise(irq);
         }
@@ -1057,7 +1400,9 @@ impl Devices {
         let yielded = self
             .uart_peer_console
             .is_some_and(|position| self.pci.console_active(position));
-        self.uart.set_rx_enabled(!yielded);
+        self.uart
+            .set_rx_enabled(!yielded && self.terminal_keyboard.is_none());
+        self.feed_terminal_keys(now);
         self.uart.set_time(now);
         self.uart.poll();
         self.update_uart_irq();
@@ -1081,6 +1426,13 @@ impl Devices {
 
     /// None means no device decodes `phys_addr` and the caller treats it as unmapped.
     pub fn mmio_read(&mut self, phys_addr: u64, size: u8) -> Option<u64> {
+        if let Some(vga) = self
+            .vga
+            .as_mut()
+            .filter(|_| vga::Vga::mmio_decodes(phys_addr))
+        {
+            return Some(vga.mmio_read(phys_addr, size));
+        }
         if let Some(value) = self.pci.iommu_mmio_read(phys_addr, size) {
             self.device_work = true;
             return Some(value);
@@ -1110,14 +1462,49 @@ impl Devices {
         if let Some(value) = self.pci.passthrough_mmio_read(phys_addr, size) {
             return Some(value);
         }
+        if let Some(value) = self.pci.usb_mmio_read(phys_addr, size) {
+            return Some(value as u64);
+        }
+        if let Some(value) = self.pci.nvme_mmio_read(phys_addr, size) {
+            return Some(value);
+        }
+        if let Some(value) = self.pci.ahci_mmio_read(phys_addr, size) {
+            return Some(value);
+        }
+        if let Some(value) = self.pci.e1000e_mmio_read(phys_addr, size) {
+            // Reading ICR clears the causes, which drops the line.
+            self.update_pci_irqs();
+            return Some(value);
+        }
         let value = self.pci.mmio_read(phys_addr, size);
         // Reading the ISR register acknowledges the interrupt.
         self.update_pci_irqs();
         value.map(|value| value as u64)
     }
 
+    // Only the BIOS's mode set clears it, and the BIOS is hosted-only.
+    #[cfg(not(freestanding))]
+    pub fn vga_clear_video_memory(&mut self) {
+        if let Some(vga) = self.vga.as_mut() {
+            vga.clear_video_memory();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn vga_graphics_geometry(&self) -> Option<(usize, usize)> {
+        self.vga.as_ref()?.graphics_size()
+    }
+
     /// Returns false if no device decodes `phys_addr`.
     pub fn mmio_write(&mut self, phys_addr: u64, size: u8, val: u64, mem: &mut GuestMem) -> bool {
+        if let Some(vga) = self
+            .vga
+            .as_mut()
+            .filter(|_| vga::Vga::mmio_decodes(phys_addr))
+        {
+            vga.mmio_write(phys_addr, size, val);
+            return true;
+        }
         if self.pci.iommu_mmio_write(phys_addr, size, val, mem) {
             self.device_work = true;
             self.route_iommu_msi(mem);
@@ -1164,7 +1551,53 @@ impl Devices {
         if self.pci.passthrough_mmio_write(phys_addr, size, val) {
             return true;
         }
+        if let Some(raise) = self
+            .pci
+            .usb_mmio_write(phys_addr, val as u32, self.now_ns, mem)
+        {
+            if let Some(irq) = raise {
+                self.pic.raise(irq);
+            }
+            // Clearing a USBSTS bit drops the line.
+            self.update_pci_irqs();
+            self.route_line_events_with(Some(mem));
+            return true;
+        }
         let mut messages = Vec::new();
+        if let Some(raise) = self
+            .pci
+            .nvme_mmio_write(phys_addr, size, val, mem, &mut messages)
+        {
+            if let Some(irq) = raise {
+                self.pic.raise(irq);
+            }
+            // A completion queue head doorbell drops the line.
+            self.update_pci_irqs();
+            self.deliver_messages(messages, mem);
+            self.route_iommu_msi(mem);
+            self.route_line_events_with(Some(mem));
+            return true;
+        }
+        if let Some(raise) = self.pci.ahci_mmio_write(phys_addr, size, val, mem) {
+            if let Some(irq) = raise {
+                self.pic.raise(irq);
+            }
+            // Clearing PxIS or IS drops the line.
+            self.update_pci_irqs();
+            self.route_iommu_msi(mem);
+            self.route_line_events_with(Some(mem));
+            return true;
+        }
+        if let Some(raise) = self.pci.e1000e_mmio_write(phys_addr, size, val, mem) {
+            if let Some(irq) = raise {
+                self.pic.raise(irq);
+            }
+            // Masking causes in IMC drops the line.
+            self.update_pci_irqs();
+            self.route_iommu_msi(mem);
+            self.route_line_events_with(Some(mem));
+            return true;
+        }
         let result =
             self.pci
                 .mmio_write_collecting(phys_addr, size, val as u32, mem, &mut messages);
@@ -1220,11 +1653,11 @@ impl Devices {
             _ if CMOS_CLOCK_REGISTERS.contains(&index) => self.clock_register(index, now),
             // The time registers change at whole seconds of `now`, so the update is due then.
             CMOS_STATUS_A if now % NS_PER_SECOND >= NS_PER_SECOND - CMOS_UPDATE_IN_PROGRESS_NS => {
-                CMOS_STATUS_A_VALUE | CMOS_STATUS_A_UPDATE_IN_PROGRESS
+                self.cmos[index] | CMOS_STATUS_A_UPDATE_IN_PROGRESS
             }
-            CMOS_STATUS_A => CMOS_STATUS_A_VALUE,
-            CMOS_STATUS_B => CMOS_STATUS_B_VALUE | (self.cmos[index] & CMOS_STATUS_B_SET),
-            CMOS_STATUS_C => 0,
+            CMOS_STATUS_A => self.cmos[index],
+            CMOS_STATUS_B => CMOS_STATUS_B_VALUE | (self.cmos[index] & CMOS_STATUS_B_WRITABLE),
+            CMOS_STATUS_C => self.rtc_flags,
             CMOS_STATUS_D => CMOS_STATUS_D_VALUE,
             _ => self.cmos[index],
         }
@@ -1242,6 +1675,14 @@ impl Devices {
             self.start_clock_from_registers(now);
             return;
         }
+        if index == CMOS_STATUS_A {
+            self.cmos[index] = byte & CMOS_STATUS_A_WRITABLE;
+            self.rtc_next_periodic = self.rtc_periodic_ns().map(|period| now + period);
+            return;
+        }
+        if index == CMOS_STATUS_C || index == CMOS_STATUS_D {
+            return;
+        }
         if index == CMOS_STATUS_B {
             let setting = byte & CMOS_STATUS_B_SET != 0;
             if setting && !was_setting {
@@ -1254,6 +1695,50 @@ impl Devices {
             return;
         }
         self.cmos[index] = byte;
+    }
+
+    /// The periodic interrupt's period from status A's rate, or `None` when it is off.
+    fn rtc_periodic_ns(&self) -> Option<u64> {
+        let rate = self.cmos[CMOS_STATUS_A] & CMOS_STATUS_A_RATE_MASK;
+        let rate = match rate {
+            0 => return None,
+            r if r < RTC_FASTEST_REAL_RATE => r + RTC_RATE_ALIAS_OFFSET,
+            r => r,
+        };
+        Some((1u64 << (rate - 1)) * NS_PER_SECOND / RTC_TIME_BASE_HZ)
+    }
+
+    /// Raises the RTC's periodic and update-ended flags that came due by `now`, with IRQ 8 when
+    /// status B enables them. The periodic flag is set whether or not its interrupt is on: the
+    /// MC146818 counts regardless, and guests poll it.
+    fn tick_rtc(&mut self, now: u64) {
+        let mut events = 0;
+        if let (Some(due), Some(period)) = (self.rtc_next_periodic, self.rtc_periodic_ns())
+            && now >= due
+        {
+            events |= CMOS_STATUS_C_PERIODIC;
+            let missed = (now - due) / period;
+            let next = due + (missed.min(RTC_MAX_CATCH_UP_PERIODS) + 1) * period;
+            self.rtc_next_periodic = Some(next.max(now + 1));
+        }
+        let second = now / NS_PER_SECOND;
+        if second != self.rtc_updated_second {
+            self.rtc_updated_second = second;
+            events |= CMOS_STATUS_C_UPDATE;
+        }
+        if events == 0 {
+            return;
+        }
+        self.rtc_flags |= events;
+        let status_b = self.cmos[CMOS_STATUS_B];
+        let enabled = (events & CMOS_STATUS_C_PERIODIC != 0
+            && status_b & CMOS_STATUS_B_PERIODIC_INTERRUPT != 0)
+            || (events & CMOS_STATUS_C_UPDATE != 0
+                && status_b & CMOS_STATUS_B_UPDATE_INTERRUPT != 0);
+        if enabled && self.rtc_flags & CMOS_STATUS_C_INTERRUPT == 0 {
+            self.rtc_flags |= CMOS_STATUS_C_INTERRUPT;
+            self.pic.raise(IRQ_RTC);
+        }
     }
 
     /// Copies the running clock into `cmos`, so the fields a SET cycle leaves alone keep it.
@@ -1307,6 +1792,11 @@ impl Devices {
         self.now_ns = now;
         self.uart.set_time(now);
         let ones = size_mask(size);
+        if let Some(ide) = self.ide.as_mut().filter(|ide| ide.decodes(port)) {
+            let value = ide.read(port, size);
+            self.update_ide_irqs();
+            return value & ones;
+        }
         let value: u8 = match port {
             PIC_MASTER_COMMAND | PIC_MASTER_DATA | PIC_SLAVE_COMMAND | PIC_SLAVE_DATA
             | PIC_ELCR_MASTER | PIC_ELCR_SLAVE => self.pic.io_read(port),
@@ -1321,7 +1811,24 @@ impl Devices {
                 }
                 value
             }
-            CMOS_DATA_PORT => self.cmos_read(now),
+            CMOS_DATA_PORT => {
+                let value = self.cmos_read(now);
+                if self.cmos_index & CMOS_INDEX_MASK == CMOS_STATUS_C as u8 {
+                    self.rtc_flags = 0;
+                    self.pic.lower(IRQ_RTC);
+                }
+                value
+            }
+            port if self.vga.is_some() && vga::Vga::decodes(port) => {
+                return self.vga.as_mut().unwrap().read_wide(port, size, now);
+            }
+            i8042::DATA_PORT | i8042::STATUS_COMMAND_PORT if self.ps2.is_some() => {
+                let controller = &mut self.ps2.as_mut().unwrap().controller;
+                controller.set_time(now);
+                let value = controller.read(port);
+                self.update_ps2_irqs();
+                value
+            }
             FAST_A20_PORT => self.system_control_port_a,
             RESET_CONTROL_PORT => self.reset_control,
             port if AcpiPm::decodes(port) => return self.pm.read(port, size, now),
@@ -1341,13 +1848,19 @@ impl Devices {
         value as u32 & ones
     }
 
-    /// Port devices are byte-wide: only the low byte of `value` is used except for PCI config.
+    /// Port devices are byte-wide: only the low byte of `value` is used except for PCI config,
+    /// the IDE data port and the VGA (whose wide writes reach the next ports).
     pub fn io_out(&mut self, port: u16, size: u8, value: u32, now: u64) {
         self.device_work = true;
         let now = self.clamp_time(now);
         self.now_ns = now;
         self.uart.set_time(now);
         let byte = value as u8;
+        if let Some(ide) = self.ide.as_mut().filter(|ide| ide.decodes(port)) {
+            ide.write(port, size, value);
+            self.update_ide_irqs();
+            return;
+        }
         match port {
             PIC_MASTER_COMMAND | PIC_MASTER_DATA | PIC_SLAVE_COMMAND | PIC_SLAVE_DATA
             | PIC_ELCR_MASTER | PIC_ELCR_SLAVE => self.pic.io_write(port, byte),
@@ -1358,6 +1871,16 @@ impl Devices {
             }
             CMOS_INDEX_PORT => self.cmos_index = byte,
             CMOS_DATA_PORT => self.cmos_write(byte, now),
+            port if self.vga.is_some() && vga::Vga::decodes(port) => {
+                self.vga.as_mut().unwrap().write_wide(port, size, value)
+            }
+            i8042::DATA_PORT | i8042::STATUS_COMMAND_PORT if self.ps2.is_some() => {
+                let controller = &mut self.ps2.as_mut().unwrap().controller;
+                controller.set_time(now);
+                let effects = controller.write(port, byte);
+                self.reset_requested |= effects.reset;
+                self.update_ps2_irqs();
+            }
             KBC_COMMAND_PORT if byte == KBC_COMMAND_PULSE_RESET => self.reset_requested = true,
             FAST_A20_PORT => {
                 self.system_control_port_a = byte & FAST_A20_GATE;
@@ -1669,6 +2192,75 @@ mod tests {
             cmos_read(&mut dev, CMOS_HOURS as u8, 0),
             0x12,
             "hours are still BCD"
+        );
+    }
+
+    /// What the Standard PC HAL's stall calibration does: rate 13 (2^12 / 32768 s, 8 Hz),
+    /// periodic interrupt on, then wait for IRQ 8 and read status C to
+    /// acknowledge it.
+    #[test]
+    fn the_rtc_periodic_interrupt_raises_irq_8_until_status_c_is_read() {
+        const RATE_13: u8 = 0x2d;
+        let mut dev = bus();
+        init_pics(&mut dev);
+        out(&mut dev, PIC_MASTER_DATA, 1, 0xfb);
+        out(&mut dev, PIC_SLAVE_DATA, 1, 0xfe);
+        cmos_write(&mut dev, CMOS_STATUS_A as u8, RATE_13);
+        cmos_write(&mut dev, CMOS_STATUS_B as u8, 0x42);
+        let period = NS_PER_SECOND / 8;
+        assert_eq!(dev.next_device_deadline(0), Some(period));
+        let mut ram = vec![0u8; 4096];
+        let mut mem = test_mem(&mut ram);
+        dev.tick(period - 1, &mut mem);
+        assert!(!dev.pic.has_pending());
+        dev.tick(period, &mut mem);
+        assert!(dev.pic.has_pending(), "IRQ 8 through the cascade");
+        assert_eq!(dev.pic.ack(), Some(PIC_VECTOR_BASE_SLAVE as u8));
+        let flags = cmos_read(&mut dev, CMOS_STATUS_C as u8, period);
+        assert_eq!(flags & 0xc0, 0xc0, "IRQF and PF");
+        assert_eq!(
+            cmos_read(&mut dev, CMOS_STATUS_C as u8, period) & 0x40,
+            0,
+            "the read cleared them"
+        );
+        assert_eq!(dev.next_device_deadline(period), Some(2 * period));
+    }
+
+    #[test]
+    fn rtc_periodic_flag_counts_without_its_interrupt_and_rate_zero_stops_it() {
+        let mut dev = bus();
+        let mut ram = vec![0u8; 4096];
+        let mut mem = test_mem(&mut ram);
+        dev.tick(NS_PER_SECOND / 1024, &mut mem);
+        assert_eq!(
+            cmos_read(&mut dev, CMOS_STATUS_C as u8, 0) & 0xc0,
+            0x40,
+            "PF, no IRQF"
+        );
+        assert_eq!(
+            dev.next_device_deadline(0),
+            None,
+            "no interrupt, no deadline"
+        );
+        cmos_write(&mut dev, CMOS_STATUS_A as u8, 0x20);
+        dev.tick(NS_PER_SECOND / 2, &mut mem);
+        assert_eq!(cmos_read(&mut dev, CMOS_STATUS_C as u8, 0) & 0x40, 0);
+    }
+
+    #[test]
+    fn rtc_update_ended_interrupt_comes_each_second() {
+        let mut dev = bus();
+        init_pics(&mut dev);
+        out(&mut dev, PIC_MASTER_DATA, 1, 0xfb);
+        out(&mut dev, PIC_SLAVE_DATA, 1, 0xfe);
+        cmos_write(&mut dev, CMOS_STATUS_B as u8, 0x12);
+        let mut ram = vec![0u8; 4096];
+        let mut mem = test_mem(&mut ram);
+        dev.tick(NS_PER_SECOND, &mut mem);
+        assert!(dev.pic.has_pending());
+        assert_eq!(
+            cmos_read(&mut dev, CMOS_STATUS_C as u8, NS_PER_SECOND) & 0x90,
+            0x90
         );
     }
 
