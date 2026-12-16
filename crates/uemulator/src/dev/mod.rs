@@ -855,10 +855,15 @@ impl Devices {
     pub fn next_deadline(&self, now: u64) -> Option<u64> {
         [
             self.pit.next_deadline(),
+            self.rtc_next_periodic
+                .filter(|_| self.cmos[CMOS_STATUS_B] & CMOS_STATUS_B_PERIODIC_INTERRUPT != 0),
             self.uart.next_deadline(),
             self.hpet.next_deadline(),
             self.pm.next_deadline(now),
             self.fch.next_deadline(),
+            self.ps2
+                .as_ref()
+                .and_then(|ps2| ps2.controller.next_deadline()),
             // A halted guest still polls its USB devices every frame.
             self.pci.usb_deadline(),
         ]

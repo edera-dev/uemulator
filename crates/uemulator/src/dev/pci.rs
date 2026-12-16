@@ -211,21 +211,23 @@ pub(crate) struct PciHost {
     e1000e: Vec<E1000eFunction>,
 }
 
-/// Where passthrough BARs go: the PCI window above the virtio BARs, which take a fixed region
-/// whatever their number, so the two never move each other.
-const PASSTHROUGH_WINDOW_START: u64 = MMIO_BASE + MAX_VIRTIO_FUNCTIONS as u64 * BAR_SIZE;
+/// The EHCI controller's register block: the page just above the virtio BARs, which take a fixed
+/// region whatever their number, so the passthrough BARs keep the window above it. The guest
+/// may move it.
+const USB_BAR: u64 = MMIO_BASE + MAX_VIRTIO_FUNCTIONS as u64 * BAR_SIZE;
+/// Where passthrough BARs go: the PCI window above the virtio BARs and the EHCI's page, so a
+/// machine without USB places them exactly as one with it, and below the e1000e BARs.
+const PASSTHROUGH_WINDOW_START: u64 = USB_BAR + usb::ehci::MMIO_BYTES;
 const PASSTHROUGH_WINDOW_END: u64 = E1000E_WINDOW_START;
-/// The e1000e register BARs, back to back below the EHCI page, naturally aligned: the top 8 MiB
-/// of the PCI window, room for more NICs than the bus has slots.
+/// The e1000e register BARs, back to back at the top of the PCI window, naturally aligned: the
+/// top 8 MiB, room for more NICs than the bus has slots.
 const E1000E_WINDOW_BYTES: u64 = 0x80_0000;
 const E1000E_WINDOW_START: u64 = MMIO_BASE + PCI_MMIO_WINDOW_BYTES - E1000E_WINDOW_BYTES;
 const _: () = assert!(
     E1000E_WINDOW_START >= PASSTHROUGH_WINDOW_START
-        && E1000E_WINDOW_START + MAX_VIRTIO_FUNCTIONS as u64 * super::e1000e::BAR_BYTES <= USB_BAR
+        && E1000E_WINDOW_START + MAX_VIRTIO_FUNCTIONS as u64 * super::e1000e::BAR_BYTES
+            <= MMIO_BASE + PCI_MMIO_WINDOW_BYTES
 );
-/// The EHCI controller's register block: the last page of the PCI window, out of the
-/// passthrough BARs' way. The guest may move it.
-const USB_BAR: u64 = MMIO_BASE + PCI_MMIO_WINDOW_BYTES - usb::ehci::MMIO_BYTES;
 /// EHCI's INTx line: one of the PCI lines, so the MADT's level-triggered, active-low overrides
 /// cover it under ACPI, and the BIOS makes it level triggered in the ELCR without ACPI.
 pub(crate) const USB_INTERRUPT_LINE: u8 = LEGACY_IRQS[2];

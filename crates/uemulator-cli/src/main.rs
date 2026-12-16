@@ -561,6 +561,8 @@ fn refuse_bootstrap(
     // may have chosen, are refused before it exists.
     let settings = settings_of(hardware, linux)?;
     bootstrap::refuse_framebuffer_display(settings.display)?;
+    bootstrap::refuse_cdroms(&settings.cdroms)?;
+    bootstrap::refuse_ide_disks(settings.disk_bus)?;
     if settings.gpu {
         run::refuse_gpu_conflicts(settings.display.unwrap_or_default(), runtime)?;
     }
@@ -678,6 +680,8 @@ fn prepare_reinstall(
     uemulator_bootstrap::Distro::try_from(request.install.map_or_else(|| machine.distro(), Ok)?)?;
     bootstrap::refuse_unbootable_machine(machine.firmware, machine.hypervisor.is_some(), name)?;
     bootstrap::refuse_framebuffer_machine(machine.settings.display, name)?;
+    bootstrap::refuse_cdroms_machine(&machine.settings.cdroms, name)?;
+    bootstrap::refuse_ide_machine(machine.settings.disk_bus, name)?;
     let mut saved = machine.bootstrap.clone();
     if request.no_root_password
         && let Some(record) = &mut saved

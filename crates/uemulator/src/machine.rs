@@ -2069,6 +2069,15 @@ impl EmulatedMachine {
                 cfg.cdroms.len()
             )));
         }
+        // CD-ROMs go on the IDE or the AHCI controller; on virtio disks only the BIOS reads one,
+        // for a boot of the disc, and a kernel boot never sees it.
+        if !cfg.cdroms.is_empty() && cfg.disk_bus == DiskBus::Virtio && !cfg.boot_disk {
+            return Err(Error::BadConfig(
+                "CD-ROMs need the IDE or SATA controller (disk_bus ide, sata or nvme) or a BIOS \
+                 boot of the disc (boot_disk)"
+                    .into(),
+            ));
+        }
         let functions = virtio_console_count
             + match cfg.disk_bus {
                 DiskBus::Virtio => disk_count,

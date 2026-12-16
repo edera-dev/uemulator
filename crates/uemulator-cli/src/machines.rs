@@ -277,6 +277,36 @@ fn change_hypervisor(
     Ok(args.hypervisor.clone())
 }
 
+/// Refuses a CD-ROM nothing would read. The BIOS reads a disc on any bus; the UEFI firmware
+/// reads one on the AHCI controller, where `--disk-bus sata` and `nvme` put CD-ROMs, but not on
+/// IDE or beside virtio disks. A distro's installer boots as a kernel, which sees a disc only on a
+/// controller it drives: IDE or AHCI, never beside virtio disks.
+fn refuse_unseen_cdroms(
+    settings: &Settings,
+    firmware: Firmware,
+    install: Option<Distro>,
+) -> Result<(), String> {
+    if settings.cdroms.is_empty() {
+        return Ok(());
+    }
+    let on_ahci = matches!(settings.disk_bus, Some(DiskBus::Sata | DiskBus::Nvme));
+    if install.is_none() && firmware != Firmware::Bios && !on_ahci {
+        return Err(format!(
+            "--cdrom: this machine's firmware is {}, which reads a disc only on SATA: give \
+             --base legacy, --base modern, --firmware bios or --disk-bus sata",
+            firmware.name()
+        ));
+    }
+    if install.is_some() && matches!(settings.disk_bus, None | Some(DiskBus::Virtio)) {
+        return Err(
+            "--cdrom with --install: the installer boots as a kernel, which sees no disc beside \
+             virtio disks: give --base legacy or --disk-bus ide or sata"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Refuses an installer that is an EFI application (netboot.xyz) where it cannot run: under
 /// another firmware, or as a hypervisor's dom0. Checked before a machine is made or its artifacts
 /// are replaced, and again at every boot, since `quick edit` and a hand-edited file can change the
@@ -443,12 +473,13 @@ pub fn create(
                     .into(),
             );
         }
+        refuse_unseen_cdroms(&machine.settings, machine.firmware, machine.install)?;
         // The netboot kernels are signed by their distros' keys, if at all, never by one in the
         // db Secure Boot enrolls, so the firmware would refuse the installer at every boot.
         if install.is_some() && machine.settings.secure_boot {
             return Err(
                 "Secure Boot refuses the netboot installers' kernels: give --secure-boot=false \
-                 (with --base modern too), or install from a signed disc with --cdrom"
+                 (with --base modern too)"
                     .into(),
             );
         }
@@ -497,6 +528,9 @@ pub fn edit(
     let new_hypervisor =
         change_hypervisor(&mut machine, &linux.hypervisor, remove.remove_hypervisor)?;
     let detached = machine.settings.remove_devices(remove)?;
+    let mut probe = machine.settings.clone();
+    probe.add(hardware, linux, Vec::new());
+    refuse_unseen_cdroms(&probe, machine.firmware, machine.install)?;
     let disks = persist_disks(&machine.dir, &hardware.disk_steps)?;
     machine.settings.add(hardware, linux, disks);
     if let Some(source) = &new_hypervisor {
@@ -815,6 +849,8 @@ pub fn reinstall(
         name,
         machine.hypervisor.is_some(),
     )?;
+    // A machine made from a disc has none of what the installer's kernel boot needs for it.
+    refuse_unseen_cdroms(&machine.settings, machine.firmware, machine.install)?;
     machine.boot_from = BootSource::Installer;
     machine.save()?;
     let artifacts = machine.artifacts_dir();
@@ -1585,6 +1621,125 @@ mod tests {
         assert_eq!(saved.memory, Some(512));
         assert_eq!(saved.disks.len(), 1);
         assert_eq!(saved.consoles, vec![ConsoleArg::Virtio]);
+    }
+
+    #[test]
+    fn a_disc_no_firmware_would_see_is_refused_at_create_and_edit() {
+        let home = TempDir::new("machines-unseen-cdrom");
+        let iso = home.path().join("xp.iso");
+        fs::write(&iso, [0u8; 2048]).unwrap();
+        let iso_arg = iso.display().to_string();
+        let (hardware, linux) = create_args(&["--cdrom", &iso_arg]);
+        let error = create(home.path(), "m", None, &hardware, &linux, None, None, None)
+            .err()
+            .unwrap();
+        assert!(error.contains("--base legacy"), "{error}");
+        assert!(!home.path().join("machines/m").exists());
+        // The IDE controller alone is no help to a machine the UEFI firmware boots at every boot.
+        let (hardware, linux) = create_args(&["--cdrom", &iso_arg, "--disk-bus", "ide"]);
+        let error = create(
+            home.path(),
+            "ide",
+            None,
+            &hardware,
+            &linux,
+            None,
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("--firmware bios"), "{error}");
+        assert!(!home.path().join("machines/ide").exists());
+        create(
+            home.path(),
+            "ide",
+            None,
+            &hardware,
+            &linux,
+            None,
+            Some(Firmware::Bios),
+            None,
+        )
+        .unwrap();
+        // Moving such a machine off the BIOS is refused too.
+        let (hardware, linux, remove) = edit_args(&[]);
+        let error = edit(
+            home.path(),
+            "ide",
+            &hardware,
+            &linux,
+            &remove,
+            None,
+            Some(Firmware::Uefi),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("--firmware bios"), "{error}");
+        assert_eq!(load(home.path(), "ide").unwrap().firmware, Firmware::Bios);
+        // A distro's installer is entered as a kernel, which sees a disc on the IDE controller
+        // alone: the BIOS is not enough for it.
+        let (hardware, linux) = create_args(&["--cdrom", &iso_arg]);
+        let error = create(
+            home.path(),
+            "inst",
+            Some(Distro::Alpine),
+            &hardware,
+            &linux,
+            None,
+            Some(Firmware::Bios),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("--disk-bus ide"), "{error}");
+        assert!(!home.path().join("machines/inst").exists());
+        let (hardware, linux) = create_args(&["--base", "legacy", "--cdrom", &iso_arg]);
+        create(
+            home.path(),
+            "inst",
+            Some(Distro::Alpine),
+            &hardware,
+            &linux,
+            None,
+            Some(Firmware::Bios),
+            None,
+        )
+        .unwrap();
+        // A disc machine given a distro by `quick reinstall` is a machine the installer's kernel
+        // boot cannot give its disc: refused before anything changes.
+        let (hardware, linux) = create_args(&["--cdrom", &iso_arg]);
+        create(
+            home.path(),
+            "disc",
+            None,
+            &hardware,
+            &linux,
+            None,
+            Some(Firmware::Bios),
+            None,
+        )
+        .unwrap();
+        let error = reinstall(home.path(), "disc", Some(Distro::Debian), None, |_, _| {
+            panic!("nothing is fetched for a refused reinstall")
+        })
+        .err()
+        .unwrap();
+        assert!(error.contains("--disk-bus ide"), "{error}");
+        assert_eq!(load(home.path(), "disc").unwrap().install, None);
+        // A machine without one refuses an edit that adds a disc.
+        create_machine(home.path(), &[]);
+        let (hardware, linux, remove) = edit_args(&["--cdrom", &iso_arg]);
+        let error = edit(home.path(), "m", &hardware, &linux, &remove, None, None)
+            .err()
+            .unwrap();
+        assert!(error.contains("--disk-bus"), "{error}");
+        assert!(load(home.path(), "m").unwrap().settings.cdroms.is_empty());
+        // The UEFI firmware reads a disc on the AHCI controller, which SATA and NVMe disks bring.
+        for bus in ["sata", "nvme"] {
+            let (hardware, linux) = create_args(&["--cdrom", &iso_arg, "--disk-bus", bus]);
+            create(home.path(), bus, None, &hardware, &linux, None, None, None).unwrap();
+        }
     }
 
     #[test]
