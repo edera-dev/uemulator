@@ -2168,6 +2168,8 @@ mod tests {
         const PAIR_OFFSET_MASK: u32 = 0xffc0_0000;
         const STP_OFFSET_64: u32 = 0xa900_0000;
         const LDP_OFFSET_64: u32 = 0xa940_0000;
+        const BASE_REGISTER_SHIFT: u32 = 5;
+        const REGISTER_MASK: u32 = 0x1f;
         let _guard = serialize_jit_tests();
         let mut cpu = cpu_running(&PAIRS_THEN_HLT);
         let mut jit = new_jit();
@@ -2190,7 +2192,12 @@ mod tests {
             let count = |pattern: u32| {
                 words
                     .iter()
-                    .filter(|word| u32::from_le_bytes(**word) & PAIR_OFFSET_MASK == pattern)
+                    .map(|word| u32::from_le_bytes(*word))
+                    .filter(|word| word & PAIR_OFFSET_MASK == pattern)
+                    // The TLB probe's `ldp` of a tag and addend, off the entry address.
+                    .filter(|word| {
+                        word >> BASE_REGISTER_SHIFT & REGISTER_MASK != super::super::emit::SCRATCH_A
+                    })
                     .count()
             };
             (count(STP_OFFSET_64), count(LDP_OFFSET_64))

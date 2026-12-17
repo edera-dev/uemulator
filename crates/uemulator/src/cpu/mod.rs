@@ -305,16 +305,16 @@ pub(crate) struct DescriptorTable {
 /// out-of-RAM pages are never cached. `addend` is the host address of the page minus its
 /// linear address (wrapping), so `host_ptr = la + addend`.
 ///
-/// The JIT's inline probe (`tlb_probe` in `jit/emit.rs` and `jit/emit_x64.rs`) hard-codes this
-/// layout: `tag_r` at +0, `tag_w` at +8, `addend` at +24, a 32-byte stride. `tag_x` is only
-/// read by the interpreter but must stay where it is to keep `addend` at +24.
+/// The JIT's inline probes read the fields by `offset_of!`, with a 32-byte stride; the aarch64
+/// one (`tlb_probe` in `jit/emit.rs`) also loads `[tag_r, addend]` for a load and
+/// `[addend, tag_w]` for a store with one `ldp`, so those three stay adjacent in that order.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct TlbEntry {
     pub tag_r: u64,
+    pub addend: u64,
     pub tag_w: u64,
     pub tag_x: u64,
-    pub addend: u64,
 }
 
 /// How many large leaves `Cpu::large_pages` remembers. A real core has 32 2 MiB/4 MiB entries;
@@ -2342,8 +2342,8 @@ mod cpu_tests {
         fn tlb_entry_layout_is_what_the_jit_hardcodes() {
             assert_eq!(core::mem::size_of::<TlbEntry>(), 32);
             assert_eq!(core::mem::offset_of!(TlbEntry, tag_r), 0);
-            assert_eq!(core::mem::offset_of!(TlbEntry, tag_w), 8);
-            assert_eq!(core::mem::offset_of!(TlbEntry, addend), 24);
+            assert_eq!(core::mem::offset_of!(TlbEntry, addend), 8);
+            assert_eq!(core::mem::offset_of!(TlbEntry, tag_w), 16);
         }
 
         #[test]
