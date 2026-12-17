@@ -75,6 +75,9 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 - [42-legacy-jit.md](plans/42-legacy-jit.md): compiling 16- and 32-bit guest code: JIT modes keyed into the block cache, block ends, addressing, stack and EIP outside 64-bit mode, staged from flat 32-bit protected mode (Windows NT, 32-bit Linux, compatibility mode) to segmented, real and virtual-8086 code.
 - [43-usb.md](plans/43-usb.md): USB 2.0 for an absolute pointer and a keyboard: an EHCI controller with a HID keyboard and tablet, `--usb`, and the `modern` base's input (in progress).
 - [44-windows-11.md](plans/44-windows-11.md): Windows 11 on the modern base: NVMe disks (`--disk-bus nvme`), a SATA DVD drive, an e1000e NIC and firmware drivers for them (in progress).
+- [45-qemu-tcg-bench.md](plans/45-qemu-tcg-bench.md): uemulator against QEMU TCG on the same guest (boot, gzip, openssl, shell, CPU, memory, vector), with the harness in `hack/perf/tcg/`, results per round and what would make each row faster.
+- [46-jit-regions.md](plans/46-jit-regions.md): compiling regions larger than one block so transitions become branches (designed).
+- [47-host-mmu.md](plans/47-host-mmu.md): a host-MMU-backed guest address space in place of the soft-TLB probe, what limits it on 16 KiB-page hosts, and a first slice through the kernel's direct map (designed).
 - [30-gdb-stub.md](plans/30-gdb-stub.md): the GDB remote stub, a sans-I/O protocol engine in the library that gdb and lldb attach to.
 - [`CLAUDE.md`](../CLAUDE.md): the project's test rules and the real-guest checks to run after touching particular subsystems.
 
