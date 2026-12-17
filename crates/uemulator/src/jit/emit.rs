@@ -470,7 +470,55 @@ struct SlowPath {
     /// Index in the block of the instruction making the access.
     insn_index: u32,
     rip: u64,
+    /// The flag record not yet in `Cpu` where the slow path branches off, which it stores first.
+    flags: Option<PendingFlags>,
 }
+
+/// An operand of a deferred flag record: a host register (a pinned guest register, or xzr) or a
+/// constant.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FlagOperand {
+    Host(u32),
+    Imm(u64),
+}
+
+/// Where a deferred record's result (`lazy_dst`) is: in a register, or to be worked out again
+/// from the operands of a `cmp` (`Sub`) or `test` (`And`), which keep no result.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PendingResult {
+    Host(u32),
+    Sub(u32, FlagOperand),
+    And(u32, FlagOperand),
+}
+
+/// The lazy flag record of a register-only ALU instruction, kept out of `Cpu` while every value
+/// it names still sits in a pinned guest register (or is a constant): most records are replaced
+/// by the next ALU instruction before anything reads them, and storing each cost four
+/// instructions. `Gen::flush_flags` stores it; see `Gen::pending_flags` for when.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct PendingFlags {
+    lazy_op: LazyFlagsOp,
+    size: u8,
+    result: PendingResult,
+    source: FlagOperand,
+}
+
+impl PendingFlags {
+    fn reads(&self, host: u32) -> bool {
+        let operand = |operand: FlagOperand| operand == FlagOperand::Host(host);
+        let result = match self.result {
+            PendingResult::Host(register) => register == host,
+            PendingResult::Sub(register, other) | PendingResult::And(register, other) => {
+                register == host || operand(other)
+            }
+        };
+        result || operand(self.source)
+    }
+}
+
+/// The one register `Gen::flush_flags` uses: nothing else in block code does (x16 is
+/// `and_constant`'s), so a flush can go anywhere between two instructions' worth of code.
+const FLUSH_SCRATCH: u32 = 17;
 
 /// A register operand is its number plus whether it is the high byte of a legacy register
 /// (ah/ch/dh/bh, bits 15:8 of registers 0..=3).
@@ -804,11 +852,22 @@ pub(crate) struct Gen<'a> {
     uses_vector_cache: bool,
     /// Out-of-line exits taken after a store set `block_exit_requested`: (label, index of the
     /// storing instruction, rip after it).
-    smc_exits: Vec<(Label, u32, u64)>,
+    smc_exits: Vec<(Label, u32, u64, Option<PendingFlags>)>,
     /// Taken sides of conditional branches before the last instruction, emitted out of line
-    /// by `emit_slows`: (label, target, retired, `prepaid_insns` at the branch).
-    side_exits: Vec<(Label, u64, u32, u32)>,
+    /// by `emit_slows`: (label, target, retired, `prepaid_insns` at the branch, the deferred
+    /// flag record there).
+    side_exits: Vec<(Label, u64, u32, u32, Option<PendingFlags>)>,
     live: Option<LiveFlags>,
+    /// The guest's current flag record when it is not in `Cpu` yet (`PendingFlags`). Only an
+    /// instruction `keeps_pending_flags` accepts runs with one; every other is preceded by a
+    /// flush. The values it names stay put until then: a write to one of those registers
+    /// (`store_gpr`, `write_reg`) flushes first, and so do `call` (any helper or stub may read
+    /// `Cpu`) and everything that reads the record from `Cpu`. Out-of-line paths (slow paths,
+    /// side and SMC exits) carry the record as it was where they branch off and store it first;
+    /// block exits are flushed before.
+    pending_flags: Option<PendingFlags>,
+    /// Set by `alu` for `store_lazy_op`: the instruction's record can be deferred, naming these.
+    defer_flag_record: Option<(PendingResult, FlagOperand)>,
     /// An inline SSE instruction of this block already checks CR0.EM/TS and CR4.OSFXSR. Anything
     /// that changes them (mov to cr, clts, lmsw, vmrun...) ends a block, so one check at the first
     /// such instruction covers the rest.
@@ -891,6 +950,8 @@ impl<'a> Gen<'a> {
             uses_vector_cache: false,
             smc_exits: Vec::new(),
             side_exits: Vec::new(),
+            pending_flags: None,
+            defer_flag_record: None,
             live: None,
             sse_gated: false,
             evex_gated: false,
@@ -944,7 +1005,10 @@ impl<'a> Gen<'a> {
 
     fn store_gpr(&mut self, reg: u8, rs: u32) {
         match pinned_host(reg) {
-            Some(host) => self.asm.write_pinned(|asm| asm.mov(host, rs)),
+            Some(host) => {
+                self.flush_flags_reading(host);
+                self.asm.write_pinned(|asm| asm.mov(host, rs));
+            }
             None => self.asm.str(rs, CPU, GPR_OFFSET + GPR_SIZE * reg as u32),
         }
     }
@@ -952,7 +1016,59 @@ impl<'a> Gen<'a> {
     /// Calls a stub or thunk in the prologue. The only way block code reaches Rust: every `Stub`
     /// spills the pinned guest registers to `Cpu` before its helper runs and reloads them after.
     fn call(&mut self, stub: Stub) {
+        self.flush_flags();
         self.asm.bl_stub(stub.address());
+    }
+
+    /// Stores a deferred flag record (`pending_flags`) into `Cpu`, as `store_lazy` would have.
+    /// Touches neither the host flags nor any register but `FLUSH_SCRATCH`.
+    fn flush_flags(&mut self) {
+        let Some(pending) = self.pending_flags.take() else {
+            return;
+        };
+        self.asm.mov_imm(
+            FLUSH_SCRATCH,
+            (pending.lazy_op as u32 | (pending.size as u32) << LAZY_SIZE_SHIFT) as u64,
+        );
+        self.asm.strh(FLUSH_SCRATCH, CPU, LAZY_OP_OFFSET);
+        let result = match pending.result {
+            PendingResult::Host(register) => register,
+            PendingResult::Sub(register, other) | PendingResult::And(register, other) => {
+                let other = match other {
+                    FlagOperand::Host(other) => other,
+                    FlagOperand::Imm(value) => {
+                        self.asm.mov_imm(FLUSH_SCRATCH, value);
+                        FLUSH_SCRATCH
+                    }
+                };
+                if matches!(pending.result, PendingResult::Sub(..)) {
+                    self.asm.sub(FLUSH_SCRATCH, register, other, true);
+                } else {
+                    self.asm.and(FLUSH_SCRATCH, register, other, true);
+                }
+                FLUSH_SCRATCH
+            }
+        };
+        self.asm.str(result, CPU, LAZY_DST_OFFSET);
+        let source = match pending.source {
+            FlagOperand::Host(register) => register,
+            FlagOperand::Imm(value) => {
+                self.asm.mov_imm(FLUSH_SCRATCH, value);
+                FLUSH_SCRATCH
+            }
+        };
+        self.asm.str(source, CPU, LAZY_SRC_OFFSET);
+    }
+
+    /// Flushes the deferred flag record if it names pinned register `host`, which is about to
+    /// be written.
+    fn flush_flags_reading(&mut self, host: u32) {
+        if self
+            .pending_flags
+            .is_some_and(|pending| pending.reads(host))
+        {
+            self.flush_flags();
+        }
     }
 
     /// `rd = PAGE_BASE + rip`, where `rip` is the page-relative offset a block carries around
@@ -1644,6 +1760,7 @@ impl<'a> Gen<'a> {
             },
             insn_index,
             rip,
+            flags: self.pending_flags,
         });
     }
 
@@ -1698,6 +1815,7 @@ impl<'a> Gen<'a> {
             },
             insn_index,
             rip,
+            flags: self.pending_flags,
         });
     }
 
@@ -1769,6 +1887,7 @@ impl<'a> Gen<'a> {
             },
             insn_index,
             rip,
+            flags: self.pending_flags,
         });
         entry
     }
@@ -1823,7 +1942,8 @@ impl<'a> Gen<'a> {
         let exit = self.asm.label();
         self.asm.ldrb(SCRATCH_B, CPU, BLOCK_EXIT_REQUESTED_OFFSET);
         self.asm.cbnz(SCRATCH_B, exit, false);
-        self.smc_exits.push((exit, insn_index, next_rip));
+        self.smc_exits
+            .push((exit, insn_index, next_rip, self.pending_flags));
     }
 
     /// Emits everything out of line: the self-modifying-code exits and the slow memory paths.
@@ -1908,22 +2028,30 @@ impl<'a> Gen<'a> {
     }
 
     fn emit_slows(&mut self) {
+        // The main path ended with the record flushed; each out-of-line path below starts from
+        // the record as it was where it branched off.
+        debug_assert!(self.pending_flags.is_none());
         for (landing, next_rip) in core::mem::take(&mut self.return_landings) {
             self.asm.bind(landing);
+            self.pending_flags = None;
             self.return_landing(next_rip);
         }
         let side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
-        for (label, target, retired, prepaid) in side_exits {
+        for (label, target, retired, prepaid, flags) in side_exits {
             self.asm.bind(label);
+            self.pending_flags = flags;
+            self.flush_flags();
             // Pay as the branch would have: helpers after it may have prepaid more.
             self.prepaid_insns = prepaid;
             self.chain_to(target, retired);
         }
         self.prepaid_insns = prepaid_at_end;
         let smc_exits = core::mem::take(&mut self.smc_exits);
-        for (exit, insn_index, next_rip) in smc_exits {
+        for (exit, insn_index, next_rip, flags) in smc_exits {
             self.asm.bind(exit);
+            self.pending_flags = flags;
+            self.flush_flags();
             self.set_rip(next_rip);
             self.exit_ok(insn_index + 1);
         }
@@ -1941,6 +2069,8 @@ impl<'a> Gen<'a> {
         for (index, slow) in slow_paths.into_iter().enumerate() {
             let reload = reloads.get(index).copied().unwrap_or_default();
             self.asm.bind(slow.entry);
+            self.pending_flags = slow.flags;
+            self.flush_flags();
             if let SlowAccess::ExecAndLeave { prepaid_insns } = slow.access {
                 // The block ends here and the exit reads `prepaid_icount` at run time, so the
                 // prepayment can stay.
@@ -2046,6 +2176,8 @@ impl<'a> Gen<'a> {
     /// cleared), and `inc`/`dec` take their carry-in from the materialised flags, not from the
     /// previous `lazy_src` (`diff_flags` checks all consumers).
     fn store_lazy(&mut self, lazy_op: LazyFlagsOp, operand_size: u8) {
+        // A deferred record of an earlier instruction is replaced as a whole.
+        self.pending_flags = None;
         self.asm.mov_imm(
             SCRATCH_B,
             (lazy_op as u32 | (operand_size as u32) << LAZY_SIZE_SHIFT) as u64,
@@ -2066,10 +2198,20 @@ impl<'a> Gen<'a> {
             FlagKind::Inc => LazyFlagsOp::Inc,
             FlagKind::Dec => LazyFlagsOp::Dec,
         };
+        let deferred = self.defer_flag_record.take();
         if self.skip_flag_record {
             // A later instruction of the block overwrites these flags before anything can read
-            // them; the host flags (`live`) still serve a jcc that follows.
+            // them; the host flags (`live`) still serve a jcc that follows. Whatever an earlier
+            // instruction left pending is replaced by these, so nothing can read it either.
             self.flag_records_skipped += 1;
+            self.pending_flags = None;
+        } else if let Some((result, source)) = deferred {
+            self.pending_flags = Some(PendingFlags {
+                lazy_op,
+                size: operand_size,
+                result,
+                source,
+            });
         } else {
             self.store_lazy(lazy_op, operand_size);
             if matches!(kind, FlagKind::Adc | FlagKind::Sbb) {
@@ -2163,9 +2305,11 @@ impl<'a> Gen<'a> {
             (_, false) => (0, 8),
         };
         match pinned_host(reg) {
-            Some(host) => self
-                .asm
-                .write_pinned(|asm| asm.bfi(host, rs, lsb, width, true)),
+            Some(host) => {
+                self.flush_flags_reading(host);
+                self.asm
+                    .write_pinned(|asm| asm.bfi(host, rs, lsb, width, true));
+            }
             None => {
                 self.load_gpr(SCRATCH_C, reg);
                 self.asm.bfi(SCRATCH_C, rs, lsb, width, true);
@@ -2355,14 +2499,55 @@ impl<'a> Gen<'a> {
         if size < 4 {
             self.asm.lsr_imm_sized(0, a, shift, false);
         }
+        let deferral = Self::deferrable_record(alu_op, dst, src);
+        if deferral.is_some() {
+            // Register-only: nothing can fault before the new record replaces the old one, so
+            // the old one need not be stored first when the destination register is written.
+            self.pending_flags = None;
+        }
         // A 32-bit result written to a register zero-extends, which the W-form op already did.
         let stored = if alu_op != ALU_CMP && alu_op != ALU_TEST {
             self.store_dst(dst, size, true, insn_index, rip)
         } else {
             false
         };
+        self.defer_flag_record = deferral;
         self.store_lazy_op(kind, size);
         stored
+    }
+
+    /// What a deferred record of `alu`'s instruction names (`PendingFlags`), when its operands
+    /// are pinned registers or a constant and the values survive the instruction: the result is
+    /// the destination register after it (or, for cmp and test, recomputed from the operands),
+    /// the source a register the instruction does not write or the immediate. adc and sbb
+    /// (carry-in in `lazy_src2`) and high-byte operands are stored as before.
+    fn deferrable_record(alu_op: u8, dst: Dst, src: Src) -> Option<(PendingResult, FlagOperand)> {
+        let Dst::Reg(dst_reg, false) = dst else {
+            return None;
+        };
+        let dst_host = pinned_host(dst_reg)?;
+        let (source, same_register) = match src {
+            Src::Reg(src_reg, false) => {
+                (FlagOperand::Host(pinned_host(src_reg)?), src_reg == dst_reg)
+            }
+            Src::Imm(immediate) => (FlagOperand::Imm(immediate), false),
+            _ => return None,
+        };
+        match alu_op {
+            ALU_CMP => Some((PendingResult::Sub(dst_host, source), source)),
+            ALU_TEST => Some((PendingResult::And(dst_host, source), source)),
+            ALU_ADC | ALU_SBB => None,
+            // `sub r, r` and `xor r, r` leave 0 and the old value is gone, but a Sub record of
+            // a zero result has no carry, overflow or AF whatever its source, and a Logic one
+            // ignores it.
+            ALU_SUB | ALU_XOR if same_register => {
+                Some((PendingResult::Host(XZR), FlagOperand::Host(XZR)))
+            }
+            // `and r, r` and `or r, r` leave r; `add r, r` needs the old r, which is gone.
+            ALU_AND | ALU_OR if same_register => Some((PendingResult::Host(dst_host), source)),
+            ALU_ADD if same_register => None,
+            _ => Some((PendingResult::Host(dst_host), source)),
+        }
     }
 
     /// Leaves the guest CF (0 or 1) in `SAVED_EXTRA` when no host flags are live (the carry-in of
@@ -2371,6 +2556,7 @@ impl<'a> Gen<'a> {
     /// inline, the way `Cpu::condition_holds` would after `flags::compute`; the rest call
     /// `helper_cond`. Clobbers x0..x3 and, on that path, every caller-saved register.
     fn carry_from_lazy_record(&mut self) {
+        self.flush_flags();
         let (generic, done) = (self.asm.label(), self.asm.label());
         let (subtract, add, source_bit, logic, eflags) = (
             self.asm.label(),
@@ -2433,6 +2619,7 @@ impl<'a> Gen<'a> {
     /// Puts the current CF (0 or 1) into `rd`. Needs the host flags (`live`); `inc`/`dec`
     /// leave CF alone, so after one the carry is the one they recorded in `lazy_src`.
     fn carry_from_live_flags(&mut self, rd: u32, live: LiveFlags) {
+        self.flush_flags();
         match live.kind {
             FlagKind::Add | FlagKind::Adc => self.asm.cset(rd, CS),
             FlagKind::Sub | FlagKind::Sbb => self.asm.cset(rd, CC),
@@ -3941,6 +4128,7 @@ impl<'a> Gen<'a> {
             },
             insn_index,
             rip,
+            flags: self.pending_flags,
         });
         (entry, resume)
     }
@@ -4190,6 +4378,7 @@ impl<'a> Gen<'a> {
     /// Makes `Cpu::eflags` hold the arithmetic flags (`helper_materialize_flags`), unless they
     /// already do (`lazy_op` is `Eflags`, 0, as after the previous adcx). Clobbers x0..x7.
     fn materialize_flags(&mut self) {
+        self.flush_flags();
         let done = self.asm.label();
         self.asm.ldrb(SCRATCH_A, CPU, LAZY_OP_OFFSET);
         self.asm.cbz(SCRATCH_A, done, false);
@@ -4560,6 +4749,7 @@ impl<'a> Gen<'a> {
     /// starts a block (the second of two on one compare) would otherwise call `helper_cond`.
     /// Clobbers x0..x3.
     fn rebuild_flags_from_sub(&mut self, generic: Label) {
+        self.flush_flags();
         self.asm.ldrh(0, CPU, LAZY_OP_OFFSET);
         assert!(self.asm.and_imm(1, 0, 0xff, false));
         self.asm.cmp_imm(1, LazyFlagsOp::Sub as u32, false);
@@ -4658,8 +4848,13 @@ impl<'a> Gen<'a> {
     /// chaining, see `jcc`).
     fn branch_exits(&mut self, taken: Label, target: u64, next_rip: u64, retired: u32, last: bool) {
         if !last {
-            self.side_exits
-                .push((taken, target, retired, self.prepaid_insns));
+            self.side_exits.push((
+                taken,
+                target,
+                retired,
+                self.prepaid_insns,
+                self.pending_flags,
+            ));
             return;
         }
         if self.addrs.chain != 0 {
@@ -8424,6 +8619,10 @@ impl<'a> Gen<'a> {
                 end_rip
             };
             let terminal = ends_block(&self.insns[index]);
+            let runs_on = is_conditional_branch(&self.insns[index]) && index + 1 < count;
+            if !keeps_pending_flags(&self.insns[index]) || (terminal && !runs_on) {
+                self.flush_flags();
+            }
             let calls_before = self.asm.calls;
             if index + 1 < count {
                 let after_pair = rips.get(index + 2).copied().unwrap_or(end_rip);
@@ -8456,6 +8655,7 @@ impl<'a> Gen<'a> {
                 if terminal && !is_inline_terminator(&self.insns[index]) {
                     // An inline instruction the run loop must see the effect of (sti): back to
                     // it, not on to the next block.
+                    self.flush_flags();
                     self.set_rip(next_rip);
                     self.exit_ok(index as u32 + 1);
                     self.emit_slows();
@@ -8468,8 +8668,40 @@ impl<'a> Gen<'a> {
                 return;
             }
         }
+        self.flush_flags();
         self.chain_to(end_rip, count as u32);
         self.emit_slows();
+    }
+}
+
+/// The instructions a deferred flag record (`Gen::pending_flags`) may stay pending across:
+/// moves, lea, push and pop, the ALU group and inc/dec without LOCK (adc and sbb read the record),
+/// and jcc. Their lowerings only reach `Cpu`'s flag record through `store_lazy`, `call`,
+/// `carry_from_*` and `rebuild_flags_from_sub`, which flush or replace it, and write pinned
+/// registers only through `store_gpr`/`write_reg`. Adding an opcode here means checking its
+/// lowering for the same.
+fn keeps_pending_flags(insn: &Insn) -> bool {
+    const ALU_ADC_ROW: u8 = 2;
+    const ALU_SBB_ROW: u8 = 3;
+    if insn.lock || insn.rep != 0 {
+        return false;
+    }
+    let group_row = insn.reg & 7;
+    match insn.op {
+        0x00..=0x3f if insn.op & 7 < 6 => {
+            !matches!((insn.op >> 3) as u8 & 7, ALU_ADC_ROW | ALU_SBB_ROW)
+        }
+        0x80 | 0x81 | 0x83 => !matches!(group_row, ALU_ADC_ROW | ALU_SBB_ROW),
+        0x84 | 0x85 | 0xa8 | 0xa9 => true,
+        // test r/m, imm
+        0xf6 | 0xf7 => group_row <= 1,
+        // inc, dec
+        0xfe | 0xff => group_row <= 1,
+        0x88..=0x8b | 0x8d | 0xb0..=0xbf | 0x50..=0x5f | 0x63 | 0x90 => true,
+        0xc6 | 0xc7 => group_row == 0,
+        0x1b6 | 0x1b7 | 0x1be | 0x1bf => true,
+        0x70..=0x7f | 0x180..=0x18f => true,
+        _ => false,
     }
 }
 
