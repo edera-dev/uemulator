@@ -332,11 +332,10 @@ fn the_float_forms_run_without_the_interpreter() {
     };
     for &table in tables {
         for (name, code) in table {
-            // x - x is an exact zero, which the domain refuses; and the operand memory holds
-            // floats, which as integers are too large for cvtsi2ss/sd to convert exactly.
-            let cancels = name.starts_with("vsub") && name.contains("xmm1, xmm1, xmm1");
+            // The operand memory holds floats, which as integers are too large for cvtsi2ss/sd
+            // to convert exactly.
             let inexact = name.contains("cvtsi2") && name.contains("ptr");
-            assert_inline(name, code, MXCSR_PRECISION_STICKY, !cancels && !inexact);
+            assert_inline(name, code, MXCSR_PRECISION_STICKY, !inexact);
         }
     }
 }
@@ -350,6 +349,88 @@ fn only_min_and_max_ignore_mxcsr() {
         let selects = name.starts_with("min") || name.starts_with("max");
         assert_inline(name, code, MXCSR_ROUND_DOWN_STICKY, selects);
         assert_inline(name, code, MXCSR_RESET, selects);
+    }
+}
+
+/// Zero results that are exact by construction (`docs/plans/31-host-fpu.md`): a product with a
+/// zero factor, a zero dividend, the square root of a zero, a sum or difference that cancels.
+/// Windows 11 runs millions of them a second (mulps by a zero lane, subps of equal values).
+/// Registers as `zero_result_setup` leaves them; each case ends in `hlt`.
+const EXACT_ZEROS: &[(&str, &[u8])] = &[
+    ("mulps xmm1, xmm2", &[0x0f, 0x59, 0xca, 0xf4]),
+    ("mulps xmm1, xmm5", &[0x0f, 0x59, 0xcd, 0xf4]),
+    ("mulss xmm1, xmm2", &[0xf3, 0x0f, 0x59, 0xca, 0xf4]),
+    ("mulpd xmm1, xmm2", &[0x66, 0x0f, 0x59, 0xca, 0xf4]),
+    ("mulps xmm1, [rbx]", &[0x0f, 0x59, 0x0b, 0xf4]),
+    ("divps xmm2, xmm1", &[0x0f, 0x5e, 0xd1, 0xf4]),
+    ("divss xmm2, xmm1", &[0xf3, 0x0f, 0x5e, 0xd1, 0xf4]),
+    ("sqrtps xmm1, xmm2", &[0x0f, 0x51, 0xca, 0xf4]),
+    ("addps xmm1, xmm3", &[0x0f, 0x58, 0xcb, 0xf4]),
+    ("subps xmm1, xmm4", &[0x0f, 0x5c, 0xcc, 0xf4]),
+    ("subss xmm1, xmm4", &[0xf3, 0x0f, 0x5c, 0xcc, 0xf4]),
+    ("subpd xmm1, xmm1", &[0x66, 0x0f, 0x5c, 0xc9, 0xf4]),
+    ("vmulps xmm6, xmm1, xmm2", &[0xc5, 0xf0, 0x59, 0xf2, 0xf4]),
+    ("vsubps ymm6, ymm1, ymm1", &[0xc5, 0xf4, 0x5c, 0xf1, 0xf4]),
+];
+
+/// A zero dividend or factor whose result is a NaN, not a zero: the exact-zero rule must leave
+/// these refused (they raise invalid).
+const ZERO_OPERAND_NANS: &[(&str, &[u8])] = &[
+    ("divps xmm2, xmm2", &[0x0f, 0x5e, 0xd2, 0xf4]),
+    ("divsd xmm2, xmm2", &[0xf2, 0x0f, 0x5e, 0xd2, 0xf4]),
+];
+
+/// `fill` with positive ordinary operands, then: xmm2 zeros (a negative one in element 1),
+/// xmm3 = -xmm1, xmm4 = xmm1, xmm5 = xmm1 with its even elements zero, and zeros in the first
+/// 16 bytes at rbx.
+fn zero_result_setup(harness: &mut Harness, double: bool, seed: u64, mxcsr: u32) {
+    fill(harness, Operands::Positive, double, seed, mxcsr);
+    let (element_bits, elements) = if double { (64, 2) } else { (32, 4) };
+    let element_mask = u128::MAX >> (128 - element_bits);
+    let sign = 1u128 << (element_bits - 1);
+    let every = |pick: &dyn Fn(usize) -> u128| {
+        (0..elements).fold(0, |v, i| v | pick(i) << (element_bits * i))
+    };
+    let first = harness.cpu.xmm[1];
+    let element = |i: usize| (first >> (element_bits * i)) & element_mask;
+    harness.cpu.xmm[2] = sign << element_bits;
+    harness.cpu.ymm_hi[2] = 0;
+    harness.cpu.xmm[3] = every(&|i| element(i) ^ sign);
+    harness.cpu.xmm[4] = first;
+    harness.cpu.xmm[5] = every(&|i| if i % 2 == 0 { 0 } else { element(i) });
+    let address = harness.cpu.gpr[3];
+    harness.write(address, &[0; 16]);
+}
+
+#[test]
+fn exact_zero_results_match_the_interpreter() {
+    for (name, code) in EXACT_ZEROS.iter().chain(ZERO_OPERAND_NANS) {
+        let code = warmed(code);
+        let double = is_double(name);
+        for mxcsr in MXCSRS {
+            for seed in 0..SEEDS {
+                let result = run_serialized(&code, |harness| {
+                    zero_result_setup(harness, double, seed, mxcsr)
+                });
+                if let Some(difference) = difference_in(&result, HOT_RAM) {
+                    panic!(
+                        "`{name}`, mxcsr {mxcsr:#x}, seed {seed}: jit differs from the \
+                         interpreter, {difference}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "jit")] // `histogram_key`
+#[test]
+fn exact_zero_results_run_without_the_interpreter() {
+    for (name, code) in EXACT_ZEROS {
+        let double = is_double(name);
+        assert_inline_with(name, code, |harness| {
+            zero_result_setup(harness, double, 0, MXCSR_DAZ_FTZ_STICKY)
+        });
     }
 }
 
@@ -2283,4 +2364,28 @@ fn the_dword_conversions_refuse_two_to_the_31() {
             }
         }
     }
+}
+
+/// Fails unless `code` (one instruction, then `hlt`) runs without the interpreter after `setup`.
+#[cfg(feature = "jit")] // `histogram_key`
+fn assert_inline_with(name: &str, code: &[u8], setup: impl Fn(&mut Harness)) {
+    let instruction = &code[..code.len() - 1];
+    let mut harness = Harness::new(&warmed(code));
+    if !harness.enable_jit() {
+        return;
+    }
+    setup(&mut harness);
+    harness.cpu.helper_histogram = Some(Default::default());
+    assert_eq!(harness.run(1000), Stop::Halted, "{name}");
+    let key = crate::cpu::decode::decode(instruction)
+        .unwrap()
+        .histogram_key();
+    let interpreted = harness
+        .cpu
+        .helper_histogram
+        .as_ref()
+        .unwrap()
+        .get(&key)
+        .copied();
+    assert_eq!(interpreted, None, "{name}: through the interpreter");
 }

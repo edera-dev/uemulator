@@ -576,11 +576,24 @@ impl Cpu {
                         if v & !CR8_MASK != 0 {
                             return Err(Exception::general_protection(0));
                         }
-                        if !self.svm_set_guest_cr8(v) {
-                            self.dev
-                                .lock()
-                                .lapic_mut()
-                                .set_tpr((v as u8) << CR8_TPR_SHIFT);
+                        // A JIT block runs on past a mov to CR8 (`jit::helpers::ends_block`):
+                        // one that lets a waiting interrupt through has to stop it, so the run
+                        // loop takes the interrupt right after the move, as hardware would. A
+                        // nested guest's virtual TPR is not worth the same care: any lowering
+                        // stops the block.
+                        let virtual_before = self.svm_guest_cr8();
+                        if self.svm_set_guest_cr8(v) {
+                            if virtual_before.is_some_and(|before| v < before) {
+                                self.block_exit_requested = true;
+                            }
+                        } else {
+                            let mut devices = self.dev.lock();
+                            let lapic = devices.lapic_mut();
+                            let was_pending = lapic.pending_vector().is_some();
+                            lapic.set_tpr((v as u8) << CR8_TPR_SHIFT);
+                            if !was_pending && lapic.pending_vector().is_some() {
+                                self.block_exit_requested = true;
+                            }
                         }
                     }
                     _ => return Err(Exception::invalid_opcode()),

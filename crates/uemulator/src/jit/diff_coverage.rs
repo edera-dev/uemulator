@@ -984,6 +984,75 @@ fn partial_moves_run_without_the_interpreter() {
     assert_lowered(&forms);
 }
 
+/// The non-temporal 128-bit moves Windows zeroes and copies pages with (movntps is in
+/// `diff_misc`): aligned stores and an aligned load whose hint means nothing here.
+const NON_TEMPORAL_MOVES: &[(&str, &[u8])] = &[
+    ("movntdq [rbx+0x40], xmm1", &[0x66, 0x0f, 0xe7, 0x4b, 0x40]),
+    (
+        "movntdq [rbx+0x80], xmm9",
+        &[0x66, 0x44, 0x0f, 0xe7, 0x8b, 0x80, 0x00, 0x00, 0x00],
+    ),
+    (
+        "movntdqa xmm2, [rbx+0x40]",
+        &[0x66, 0x0f, 0x38, 0x2a, 0x53, 0x40],
+    ),
+    (
+        "movntdqa xmm12, [rbx]",
+        &[0x66, 0x44, 0x0f, 0x38, 0x2a, 0x23],
+    ),
+];
+
+#[test]
+fn non_temporal_moves_match_the_interpreter() {
+    run_table(NON_TEMPORAL_MOVES);
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn non_temporal_moves_run_without_the_interpreter() {
+    let forms: Vec<&[u8]> = NON_TEMPORAL_MOVES.iter().map(|(_, code)| *code).collect();
+    assert_lowered(&forms);
+}
+
+/// cmovcc at 16 bits, which the Windows 11 kernel runs tens of millions of times before Setup's
+/// first page: the move merges into the low word and leaves the rest of the register alone,
+/// taken or not, and a memory source is read either way. Each follows a compare so both
+/// outcomes come up over the fillings.
+const WORD_CMOVS: &[(&str, &[u8])] = &[
+    (
+        "cmp eax, ecx; cmova dx, si",
+        &[0x39, 0xc8, 0x66, 0x0f, 0x47, 0xd6],
+    ),
+    (
+        "cmp eax, ecx; cmovbe r9w, [rbx+2]",
+        &[0x39, 0xc8, 0x66, 0x44, 0x0f, 0x46, 0x4b, 0x02],
+    ),
+    (
+        "test edx, edx; cmovne ax, r10w",
+        &[0x85, 0xd2, 0x66, 0x41, 0x0f, 0x45, 0xc2],
+    ),
+    (
+        "cmp eax, [rbx]; cmovl bp, [rbx+6]",
+        &[0x3b, 0x03, 0x66, 0x0f, 0x4c, 0x6b, 0x06],
+    ),
+];
+
+#[test]
+fn word_cmovs_match_the_interpreter() {
+    run_table(WORD_CMOVS);
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn word_cmovs_run_without_the_interpreter() {
+    assert_lowered(&[
+        &[0x66, 0x0f, 0x47, 0xd6],
+        &[0x66, 0x44, 0x0f, 0x46, 0x4b, 0x02],
+        &[0x66, 0x41, 0x0f, 0x45, 0xc2],
+        &[0x66, 0x0f, 0x4c, 0x6b, 0x06],
+    ]);
+}
+
 const PAUSE: &[u8] = &[0xf3, 0x90];
 const RDTSC: &[u8] = &[0x0f, 0x31];
 const PUSHF: &[u8] = &[0x9c];
@@ -1567,5 +1636,103 @@ fn a_faulting_leavew_matches_the_interpreter() {
 fn sixteen_bit_forms_run_without_the_interpreter() {
     let mut forms: Vec<&[u8]> = BIT_TESTS_16.iter().map(|(_, code)| *code).collect();
     forms.extend(EXTENDS_16.iter().map(|(_, code)| *code));
+    assert_lowered(&forms);
+}
+
+/// The MMX instructions Windows 11 runs most (`MmxForm`), each over registers whose sign and
+/// exponent fields are not all ones and an x87 unit that is not in MMX state, so a missed side
+/// effect shows: every one writes ones there and sets TOP = 0 and all tags valid. REX.R and REX.B
+/// do not reach an mm register number.
+const MMX: &[(&str, &[u8])] = &[
+    ("movq mm1, mm2", &[0x0f, 0x6f, 0xca]),
+    ("movq mm1, mm2 (REX.B, ignored)", &[0x41, 0x0f, 0x6f, 0xca]),
+    ("movq mm3, [rbx+8]", &[0x0f, 0x6f, 0x5b, 0x08]),
+    ("movq mm7, mm7", &[0x0f, 0x6f, 0xff]),
+    ("movq [rbx+0x10], mm4", &[0x0f, 0x7f, 0x63, 0x10]),
+    ("movq mm5, mm0", &[0x0f, 0x6f, 0xe8]),
+    ("movd mm2, eax", &[0x0f, 0x6e, 0xd0]),
+    ("movd mm6, [rbx+4]", &[0x0f, 0x6e, 0x73, 0x04]),
+    ("movq mm1, rcx", &[0x48, 0x0f, 0x6e, 0xc9]),
+    ("movq mm0, [rbx]", &[0x0f, 0x6f, 0x03]),
+    ("movd edx, mm3", &[0x0f, 0x7e, 0xda]),
+    ("movd [rbx+0x18], mm5", &[0x0f, 0x7e, 0x6b, 0x18]),
+    ("movq r9, mm2", &[0x49, 0x0f, 0x7e, 0xd1]),
+    ("movd r10d, mm1", &[0x41, 0x0f, 0x7e, 0xca]),
+    ("paddb mm1, mm2", &[0x0f, 0xfc, 0xca]),
+    ("paddb mm0, [rbx+8]", &[0x0f, 0xfc, 0x43, 0x08]),
+    ("paddb mm1, mm2 (REX.R, ignored)", &[0x44, 0x0f, 0xfc, 0xca]),
+    ("psubb mm3, mm4", &[0x0f, 0xf8, 0xdc]),
+    ("paddw mm2, mm5", &[0x0f, 0xfd, 0xd5]),
+    ("paddd mm6, mm7", &[0x0f, 0xfe, 0xf7]),
+    ("paddq mm1, [rbx]", &[0x0f, 0xd4, 0x0b]),
+    ("psubq mm2, mm3", &[0x0f, 0xfb, 0xd3]),
+    ("pand mm1, mm2", &[0x0f, 0xdb, 0xca]),
+    ("pandn mm3, [rbx]", &[0x0f, 0xdf, 0x1b]),
+    ("por mm4, mm5", &[0x0f, 0xeb, 0xe5]),
+    ("pxor mm6, mm6", &[0x0f, 0xef, 0xf6]),
+    ("pcmpeqb mm1, mm2", &[0x0f, 0x74, 0xca]),
+    ("pcmpeqd mm0, [rbx]", &[0x0f, 0x76, 0x03]),
+    ("pcmpgtb mm3, [rbx+8]", &[0x0f, 0x64, 0x5b, 0x08]),
+    ("pcmpgtw mm4, mm5", &[0x0f, 0x65, 0xe5]),
+    ("pminub mm1, mm2", &[0x0f, 0xda, 0xca]),
+    ("pmaxub mm3, [rbx]", &[0x0f, 0xde, 0x1b]),
+    ("pminsw mm4, mm5", &[0x0f, 0xea, 0xe5]),
+    ("pmaxsw mm6, mm7", &[0x0f, 0xee, 0xf7]),
+    ("paddsb mm1, mm2", &[0x0f, 0xec, 0xca]),
+    ("paddusw mm3, mm4", &[0x0f, 0xdd, 0xdc]),
+    ("psubsw mm5, mm6", &[0x0f, 0xe9, 0xee]),
+    ("psubusb mm7, [rbx]", &[0x0f, 0xd8, 0x3b]),
+    ("pavgb mm1, mm2", &[0x0f, 0xe0, 0xca]),
+    ("pavgw mm3, mm4", &[0x0f, 0xe3, 0xdc]),
+    ("pmullw mm5, mm6", &[0x0f, 0xd5, 0xee]),
+    ("pmulhw mm1, [rbx]", &[0x0f, 0xe5, 0x0b]),
+    ("pmulhuw mm2, mm3", &[0x0f, 0xe4, 0xd3]),
+    ("punpcklbw mm1, mm2", &[0x0f, 0x60, 0xca]),
+    ("punpcklbw mm3, [rbx+4]", &[0x0f, 0x60, 0x5b, 0x04]),
+    ("punpcklwd mm4, mm5", &[0x0f, 0x61, 0xe5]),
+    ("punpckldq mm6, [rbx]", &[0x0f, 0x62, 0x33]),
+    ("pshufw mm1, mm2, 0x1b", &[0x0f, 0x70, 0xca, 0x1b]),
+    ("pshufw mm3, [rbx+8], 0xe4", &[0x0f, 0x70, 0x5b, 0x08, 0xe4]),
+    ("pshufw mm4, mm4, 0x55", &[0x0f, 0x70, 0xe4, 0x55]),
+];
+
+/// `diff_evex::setup`, then mm registers from the same random stream with sign and exponent
+/// fields that are not all ones, TOP = 5 and an x87 tag word with registers empty.
+fn mmx_setup(harness: &mut Harness, filling: u64) {
+    const X87_REGISTER_BYTES: usize = 10;
+    const FSW_TOP_FIVE: u16 = 5 << 11;
+    const SOME_TAGS_EMPTY: u16 = 0x0f;
+    setup(harness, filling);
+    let mut rng = Rng(0x0bad_cafe_f00d_0001 ^ filling.wrapping_mul(0x9e37_79b9));
+    for register in &mut harness.cpu.st {
+        for byte in register.iter_mut().take(X87_REGISTER_BYTES) {
+            *byte = rng.next() as u8;
+        }
+        register[X87_REGISTER_BYTES - 1] &= 0x7f;
+    }
+    harness.cpu.fsw = FSW_TOP_FIVE | 0x0041;
+    harness.cpu.ftw = SOME_TAGS_EMPTY;
+}
+
+#[test]
+fn mmx_instructions_match_the_interpreter() {
+    for (name, code) in MMX {
+        let code = warmed(&[code, &[0xf4][..]].concat());
+        for filling in 0..FILLINGS {
+            let result = std::panic::catch_unwind(|| {
+                check_with(&code, |harness| mmx_setup(harness, filling))
+            });
+            if let Err(panic) = result {
+                eprintln!("case `{name}`, filling {filling}");
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn mmx_instructions_run_without_the_interpreter() {
+    let forms: Vec<&[u8]> = MMX.iter().map(|(_, code)| *code).collect();
     assert_lowered(&forms);
 }

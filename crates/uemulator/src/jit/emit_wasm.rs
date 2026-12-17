@@ -119,6 +119,9 @@ const IOPL_MASK: i64 = 3;
 /// What pushf leaves out of the flags image.
 const PUSHF_CLEARED: u64 = RF | VM;
 const XMM: u32 = offset_of!(Cpu, xmm) as u32;
+const ST: u32 = offset_of!(Cpu, st) as u32;
+const FSW: u32 = offset_of!(Cpu, fsw) as u32;
+const FTW: u32 = offset_of!(Cpu, ftw) as u32;
 const XMM_SIZE: u32 = size_of::<u128>() as u32;
 const XMM_HALF: u32 = XMM_SIZE / 2;
 /// Legacy-SSE 128-bit memory operands must be aligned to this.
@@ -1723,11 +1726,65 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// ORs into `VECTOR_REFUSED` the elements of v128 local `local` outside the host-exact
-    /// domain (see `float_vector`), on its bits shifted left by one, which drops the sign: an
-    /// operand (`result` false) that is denormal, or for min and max (`rounds` false) a NaN; a
-    /// result that is zero, denormal, the smallest normal, infinite or NaN.
-    fn refuse_outside_domain(&mut self, local: u32, double: bool, rounds: bool, result: bool) {
+    /// The result check of `refuse_outside_domain` for a rounding operation, less the zeros that
+    /// are exact by construction, as in `emit.rs`'s `accept_exact_zeros` (which says why): a
+    /// zero sum, difference or square root (`result` itself in `zero_sources`), a product with
+    /// a zero factor, a quotient with a zero dividend. With no `zero_sources` every zero stays
+    /// refused.
+    fn refuse_result_outside_domain(&mut self, result: u32, double: bool, zero_sources: &[u32]) {
+        let (min_normal, infinity) = if double {
+            (DOUBLE_MIN_NORMAL_DOUBLED, DOUBLE_INFINITY_DOUBLED)
+        } else {
+            (
+                SINGLE_MIN_NORMAL_DOUBLED as u64,
+                SINGLE_INFINITY_DOUBLED as u64,
+            )
+        };
+        let (shift_left, equal) = if double {
+            (simd::I64X2_SHL, simd::I64X2_EQ)
+        } else {
+            (simd::I32X4_SHL, simd::I32X4_EQ)
+        };
+        self.c
+            .local_get(VECTOR_REFUSED)
+            .local_get(result)
+            .i32_const(1)
+            .simd(shift_left);
+        // inside: min_normal < d < infinity, i.e. d - (min_normal + 1) <= infinity -
+        // min_normal - 2, which wraps for anything at or below min_normal
+        self.unsigned_compare(double, min_normal + 1, infinity - min_normal - 2, false);
+        for (index, &source) in zero_sources.iter().enumerate() {
+            // all ones where the element without its sign is zero
+            self.c
+                .local_get(source)
+                .i32_const(1)
+                .simd(shift_left)
+                .v128_const(0)
+                .simd(equal);
+            if index > 0 {
+                self.c.simd(simd::V128_OR);
+            }
+        }
+        if !zero_sources.is_empty() {
+            // ... and only where the result is a zero too: 0/0 and 0 * infinity are NaN
+            self.c
+                .local_get(result)
+                .i32_const(1)
+                .simd(shift_left)
+                .v128_const(0)
+                .simd(equal)
+                .simd(simd::V128_AND);
+            // outside & !exact zero
+            self.c.simd(simd::V128_ANDNOT);
+        }
+        self.c.simd(simd::V128_OR).local_set(VECTOR_REFUSED);
+    }
+
+    /// ORs into `VECTOR_REFUSED` the elements of operand local `local` outside the host-exact
+    /// domain (see `float_vector`), on its bits shifted left by one, which drops the sign: a
+    /// denormal, or for min and max (`rounds` false) a NaN. Results are
+    /// `refuse_result_outside_domain`'s.
+    fn refuse_outside_domain(&mut self, local: u32, double: bool, rounds: bool) {
         let (min_normal, infinity) = if double {
             (DOUBLE_MIN_NORMAL_DOUBLED, DOUBLE_INFINITY_DOUBLED)
         } else {
@@ -1749,14 +1806,6 @@ impl<'a> Gen<'a> {
                 .i32_const(1)
                 .simd(shift_left);
         };
-        if result {
-            // inside: min_normal < d < infinity, i.e. d - (min_normal + 1) <= infinity -
-            // min_normal - 2, which wraps for anything at or below min_normal
-            doubled(self);
-            self.unsigned_compare(double, min_normal + 1, infinity - min_normal - 2, false);
-            self.c.simd(simd::V128_OR).local_set(VECTOR_REFUSED);
-            return;
-        }
         // denormal: 0 < d < min_normal, i.e. d - 1 < min_normal - 1, where zero wraps
         doubled(self);
         self.unsigned_compare(double, 1, min_normal - 1, true);
@@ -1833,9 +1882,9 @@ impl<'a> Gen<'a> {
             }
             self.c.local_set(VECTOR_SECOND);
             if !unary {
-                self.refuse_outside_domain(VECTOR_FIRST, double, rounds, false);
+                self.refuse_outside_domain(VECTOR_FIRST, double, rounds);
             }
-            self.refuse_outside_domain(VECTOR_SECOND, double, rounds, false);
+            self.refuse_outside_domain(VECTOR_SECOND, double, rounds);
             let arithmetic = |single, double_op| if double { double_op } else { single };
             match form.op {
                 FloatOp::SquareRoot => {
@@ -1877,7 +1926,14 @@ impl<'a> Gen<'a> {
             let result = VECTOR_RESULTS + lane;
             self.c.local_set(result);
             if rounds {
-                self.refuse_outside_domain(result, double, rounds, true);
+                let result_only = [result];
+                let zero_sources: &[u32] = match form.op {
+                    FloatOp::Add | FloatOp::Subtract | FloatOp::SquareRoot => &result_only,
+                    FloatOp::Multiply => &[VECTOR_FIRST, VECTOR_SECOND],
+                    FloatOp::Divide => &[VECTOR_FIRST],
+                    _ => &[],
+                };
+                self.refuse_result_outside_domain(result, double, zero_sources);
             }
             if form.scalar {
                 // element 0 of the result, the rest of the first operand
@@ -2426,8 +2482,8 @@ impl<'a> Gen<'a> {
                         .simd(if negate { equal } else { not_equal });
                 }
                 MaskPredicate::Float(relation) => {
-                    self.refuse_outside_domain(VECTOR_FIRST, double, false, false);
-                    self.refuse_outside_domain(VECTOR_SECOND, double, false, false);
+                    self.refuse_outside_domain(VECTOR_FIRST, double, false);
+                    self.refuse_outside_domain(VECTOR_SECOND, double, false);
                     self.float_compare(relation, double);
                 }
             }
@@ -6249,6 +6305,162 @@ impl<'a> Gen<'a> {
         self.flags = None;
     }
 
+    /// Whether `mmx` lowers `form` here: the lane forms need SIMD and a lane operation
+    /// `lane_alu` has.
+    fn mmx_form_inline(&self, form: MmxForm) -> bool {
+        match form {
+            MmxForm::Alu(alu) => {
+                self.addrs.simd
+                    && (single_lane_op(alu.op, alu.lane_log2).is_some()
+                        || alu.op == VectorOp::AndNot
+                        || (matches!(
+                            alu.op,
+                            VectorOp::MultiplyHighSigned | VectorOp::MultiplyHighUnsigned
+                        ) && alu.lane_log2 == 1))
+            }
+            MmxForm::UnpackLow(_) => self.addrs.simd,
+            _ => true,
+        }
+    }
+
+    /// An `MmxForm`, as in `emit.rs`: the mm register is the low 8 bytes of a `Cpu::st` entry
+    /// and goes through an i64; the lane forms splat it into `VECTOR_FIRST` and the source into
+    /// `VECTOR_SECOND` and keep the low quadword of the result. `pshufw` picks its words with
+    /// i64 shifts. The vector cache holds xmm registers only and stays. Returns true for a
+    /// store to memory.
+    fn mmx(&mut self, insn: &Insn, form: MmxForm, next: u64, index: usize, rip: u64) -> bool {
+        const MMX_REGISTER_MASK: u8 = 7;
+        const X87_REGISTER_BYTES: u32 = 10;
+        const QUADWORD_BYTES: u32 = 8;
+        const MMX_EXPONENT_FIELD: i64 = 0xffff;
+        const FSW_TOP_MASK: i64 = 7 << 11;
+        const ALL_X87_REGISTERS_VALID: i64 = 0xff;
+        const WORD_BITS: i64 = 16;
+        const WORD_MASK: i64 = 0xffff;
+        let mm = |reg: u8| ST + X87_REGISTER_BYTES * (reg & MMX_REGISTER_MASK) as u32;
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        let bytes = form.memory_bytes(insn);
+        let stores = memory && form.stores();
+        let opened = self.begin_vector_access(insn, bytes as u32, false, stores, None, next);
+        // Pushes the r/m operand, zero-extended: memory, an mm register, or for `FromGeneral`
+        // a general register.
+        let push_source = |this: &mut Self| {
+            if memory {
+                this.c.local_get(SLOT).mem(load_opcode(bytes, false), 0);
+            } else if form == MmxForm::FromGeneral {
+                this.read_reg(insn.rm, false, bytes);
+            } else {
+                this.c.local_get(CPU).mem(op::I64_LOAD, mm(insn.rm));
+            }
+        };
+        let mut written = None;
+        match form {
+            MmxForm::Load | MmxForm::FromGeneral => {
+                push_source(self);
+                written = Some(insn.reg);
+            }
+            MmxForm::Store if memory => {
+                self.c.local_get(SLOT);
+                self.c.local_get(CPU).mem(op::I64_LOAD, mm(insn.reg));
+                self.c.mem(op::I64_STORE, 0);
+            }
+            MmxForm::ToGeneral if memory => {
+                self.c.local_get(SLOT);
+                self.c.local_get(CPU).mem(op::I64_LOAD, mm(insn.reg));
+                self.c.mem(memory_store_opcode(bytes), 0);
+            }
+            MmxForm::Store => {
+                self.c.local_get(CPU).mem(op::I64_LOAD, mm(insn.reg));
+                written = Some(insn.rm);
+            }
+            MmxForm::ToGeneral => {
+                // A 32-bit write clears the upper half.
+                self.c
+                    .local_get(CPU)
+                    .mem(load_opcode(bytes, false), mm(insn.reg))
+                    .local_set(VALUE);
+                self.write_reg(insn.rm, false, 8, VALUE);
+            }
+            MmxForm::Alu(_) | MmxForm::UnpackLow(_) => {
+                self.vector_locals = true;
+                self.c
+                    .local_get(CPU)
+                    .mem(op::I64_LOAD, mm(insn.reg))
+                    .simd(simd::I64X2_SPLAT)
+                    .local_set(VECTOR_FIRST);
+                push_source(self);
+                self.c.simd(simd::I64X2_SPLAT).local_set(VECTOR_SECOND);
+                match form {
+                    MmxForm::Alu(alu) => self.lane_alu(alu.op, alu.lane_log2),
+                    // The low halves interleaved, an element of the first operand first: with
+                    // `n`-byte elements, result byte `b` is byte `b % n` of element `b / 2n`
+                    // of the first operand (`b / n` even) or of the second (odd, 16 on).
+                    MmxForm::UnpackLow(lane_log2) => {
+                        let width = 1usize << lane_log2;
+                        let lanes = core::array::from_fn(|byte| {
+                            let element = byte / (2 * width);
+                            let second = (byte / width) % 2 == 1;
+                            (u8::from(second) * 16) + (element * width + byte % width) as u8
+                        });
+                        self.c
+                            .local_get(VECTOR_FIRST)
+                            .local_get(VECTOR_SECOND)
+                            .shuffle(lanes);
+                    }
+                    _ => unreachable!(),
+                }
+                self.c.extract_lane(simd::I64X2_EXTRACT_LANE, 0);
+                written = Some(insn.reg);
+            }
+            MmxForm::ShuffleWords => {
+                push_source(self);
+                self.c.local_set(VALUE);
+                let selectors = insn.imm as u8 as i64;
+                for word in 0..4 {
+                    let selected = (selectors >> (2 * word)) & 3;
+                    self.c
+                        .local_get(VALUE)
+                        .i64_const(WORD_BITS * selected)
+                        .op(op::I64_SHR_U)
+                        .i64_const(WORD_MASK)
+                        .op(op::I64_AND)
+                        .i64_const(WORD_BITS * word)
+                        .op(op::I64_SHL);
+                    if word > 0 {
+                        self.c.op(op::I64_OR);
+                    }
+                }
+                written = Some(insn.reg);
+            }
+        }
+        if let Some(reg) = written {
+            self.c.local_set(VALUE);
+            self.c
+                .local_get(CPU)
+                .local_get(VALUE)
+                .mem(op::I64_STORE, mm(reg));
+            self.c
+                .local_get(CPU)
+                .i64_const(MMX_EXPONENT_FIELD)
+                .mem(op::I64_STORE16, mm(reg) + QUADWORD_BYTES);
+        }
+        // MMX state: TOP = 0 and every tag valid (`Cpu::mmx_enter`), after the memory access.
+        self.c
+            .local_get(CPU)
+            .local_get(CPU)
+            .mem(op::I64_LOAD16_U, FSW)
+            .i64_const(!FSW_TOP_MASK)
+            .op(op::I64_AND)
+            .mem(op::I64_STORE16, FSW);
+        self.c
+            .local_get(CPU)
+            .i64_const(ALL_X87_REGISTERS_VALID)
+            .mem(op::I64_STORE16, FTW);
+        self.uses_vector_cache = true;
+        self.end_vector_access(opened, index, rip);
+        stores
+    }
+
     /// A `PartialMove`: 4 or 8 bytes between part of an xmm register and memory (one access
     /// through the TLB probe, at any alignment that stays in the page) or another xmm register,
     /// behind the SSE gate. Returns true for a store to memory.
@@ -7612,9 +7824,10 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
-            // cmovcc r, r/m at 32 and 64 bits. The source is always read (it can fault) and a
-            // 32-bit destination is zero-extended whether or not it moves.
-            0x140..=0x14f if wide => {
+            // cmovcc r, r/m at 16, 32 and 64 bits. The source is always read (it can fault), a
+            // 32-bit destination is zero-extended whether or not it moves, and a 16-bit one
+            // keeps bits 63:16 either way (only the low word of the pick is stored).
+            0x140..=0x14f if wide || word => {
                 match Self::rm_src(&insn, osz) {
                     Src::Reg(reg, _) => self.read_reg(reg, false, osz),
                     _ => {
@@ -7625,7 +7838,7 @@ impl<'a> Gen<'a> {
                 self.read_reg(insn.reg, false, osz);
                 self.condition((insn.op & 15) as u8);
                 self.c.op(op::SELECT).local_set(VALUE);
-                self.write_reg(insn.reg, false, 8, VALUE);
+                self.write_reg(insn.reg, false, if word { 2 } else { 8 }, VALUE);
             }
             0x1af | 0x69 | 0x6b if wide && osz == 4 => self.imul32(&insn, next, k, rip),
             0x1af | 0x69 | 0x6b if wide && osz == 8 && flags_dead_after(self.insns, index) => {
@@ -7715,8 +7928,8 @@ impl<'a> Gen<'a> {
             }
             // popcnt r, r/m at 32 and 64 bits (F3)
             0x1b8 if (wide || word) && insn.rep == PREFIX_F3 => self.popcnt(&insn, next, k, rip),
-            // movups/movupd, movaps/movapd, movdqu/movdqa
-            0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | 0x16f | 0x17f
+            // movups/movupd, movaps/movapd, movntps/movntpd, movntdq(a), movdqu/movdqa
+            0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | MOVNTDQ | MOVNTDQA | 0x16f | 0x17f
                 if plain && vector_move(&insn).is_some() =>
             {
                 let form = vector_move(&insn).unwrap();
@@ -8089,6 +8302,11 @@ impl<'a> Gen<'a> {
                     store = true;
                 }
             }
+            // MMX moves, lane arithmetic, punpckl* and pshufw (`MmxForm`)
+            _ if plain && mmx_form(&insn).is_some_and(|form| self.mmx_form_inline(form)) => {
+                let form = mmx_form(&insn).unwrap();
+                store = self.mmx(&insn, form, next, index, rip);
+            }
             // movss/movsd, movlps/movlpd, movhps/movhpd and movq xmm, xmm/m64 (`partial_move`)
             _ if plain && partial_move(&insn).is_some() => {
                 let form = partial_move(&insn).unwrap();
@@ -8351,8 +8569,8 @@ fn keeps_pending_record(insn: &Insn) -> bool {
         // locals a pending record may refer to
         _ if scalar_float_form(insn).is_some() => false,
         // the vector moves and integer instructions, legacy, VEX and EVEX, movd/movq and kmov
-        0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | 0x16f | 0x17f | MOVD_TO_VECTOR
-        | MOVD_FROM_VECTOR => true,
+        0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | MOVNTDQ | MOVNTDQA | 0x16f | 0x17f
+        | MOVD_TO_VECTOR | MOVD_FROM_VECTOR => true,
         PSHIFT_QUADWORD_IMMEDIATE | MOVQ_STORE => true,
         0x1d4 | 0x1d7 | 0x1da | 0x1db | 0x1de | 0x1df | 0x1eb | 0x1ef | 0x174..=0x176 => true,
         0x1f8..=0x1fe => true,

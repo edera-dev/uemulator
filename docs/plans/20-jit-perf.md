@@ -493,3 +493,10 @@ Xen's demo: 99.8% hits and no gain (bound by Xen's waiting). Recording costs not
 
 No difference beyond the runs' spread, so the page keeps it off by default (`?jit-cache=MIB` turns it on).
 
+## Round 12: Windows 11's page zeroing and 16-bit cmov (2026-12-16)
+
+Booting the Windows 11 ISO to Setup sent 233M instructions through the interpreter in 65 s: `movntdq` 168M (Windows zeroes pages with it), `cmova r16` 35M, `movntdqa` 7.2M, other 16-bit cmovs 4M. `movntdq` and `movntdqa` are now aligned vector stores and loads in `helpers::vector_move`, and 16-bit `cmovcc` is lowered on all three backends (in 32-bit code too). Measurements, the phases of the boot and what is left (CR8 moves, straddling blocks, the installed system's SVM question) are in `44-windows-11.md`, "Boot time".
+
+## Round 13: Windows 11's first boot: MMX, exact zeros, CR8, eviction (2026-12-16)
+
+The first boot of an installed Windows 11 went through the interpreter for CR8 moves, MMX and legacy float arithmetic with a zero result, and threw the whole code buffer away every 14 s. MMX moves, lane arithmetic, `punpckl*` and `pshufw` are compiled on all three backends; zero results that are exact by construction pass the float value checks; a CR8 move no longer ends its block; a full buffer evicts its oldest segment instead of flushing. Interpreter instructions went from 4508 to 2683 per million retired. Eviction ties the flush on time (a fifth fewer compiles, worth about 4% by the profile) at 480 and 960 MiB, and a generational split did no better; the buffer's size is what moves the boot (960 MiB, about 40 s sooner). Measurements and what is left are in `44-windows-11.md`, "Fallbacks and the code buffer, second round".

@@ -82,6 +82,9 @@ const LAZY_SRC2: i32 = offset_of!(Cpu, lazy_src2) as i32;
 const CR0: i32 = offset_of!(Cpu, cr0) as i32;
 const CR4: i32 = offset_of!(Cpu, cr4) as i32;
 const XMM: i32 = offset_of!(Cpu, xmm) as i32;
+const ST: i32 = offset_of!(Cpu, st) as i32;
+const FSW: i32 = offset_of!(Cpu, fsw) as i32;
+const FTW: i32 = offset_of!(Cpu, ftw) as i32;
 const OPMASK: i32 = offset_of!(Cpu, opmask) as i32;
 const OPMASK_SIZE: i32 = size_of::<u64>() as i32;
 const XCR0: i32 = offset_of!(Cpu, xcr0) as i32;
@@ -127,6 +130,8 @@ const HOST_XMM_SRC: u8 = 1;
 const HOST_XMM_ZERO: u8 = 2;
 /// Where `Gen::float_vector` gathers the elements its domain checks refuse (all ones).
 const FLOAT_REFUSED: u8 = 5;
+/// Scratch of the float domain checks (`Gen::at_least_mask`).
+const FLOAT_TEMPORARY: u8 = 3;
 /// Where `Gen::commit_lanes` puts the upper lane of a wide result for a masked commit.
 const HOST_XMM_HIGH_LANE: u8 = 4;
 /// The imm8 of vinserti128 and vextracti128 that picks bits 255:128.
@@ -4218,12 +4223,13 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
-            // cmovcc r, r/m at 32 and 64 bits. The source is always read (it can fault) and a
-            // 32-bit destination is zero-extended whether or not it moves, which the host cmov
-            // does too. With live flags and a register source the host cmov reads them directly;
-            // otherwise the condition is evaluated first, into a register that survives the
-            // source's memory access, and tested afterwards.
-            0x140..=0x14f if wide => {
+            // cmovcc r, r/m at 16, 32 and 64 bits. The source is always read (it can fault) and
+            // a 32-bit destination is zero-extended whether or not it moves, which the host cmov
+            // does too; a 16-bit one runs as a 32-bit cmov of zero-extended words whose low word
+            // is stored back, so bits 63:16 stay. With live flags and a register source the host
+            // cmov reads them directly; otherwise the condition is evaluated first, into a
+            // register that survives the source's memory access, and tested afterwards.
+            0x140..=0x14f if wide || word => {
                 let cc = (insn.op & 15) as u8;
                 let source = Self::rm_src(&insn, osz);
                 match source {
@@ -4247,7 +4253,7 @@ impl<'a> Gen<'a> {
                         self.live = false;
                     }
                 }
-                self.st_gpr(insn.reg, ACC);
+                self.write_reg(insn.reg, false, osz, ACC);
             }
             // imul r, r/m (0f af) and imul r, r/m, imm32 / imm8 (69, 6b) at 32 and 64 bits
             0x1af | 0x69 | 0x6b if wide => self.imul(&insn, osz, next, insn_index, rip),
@@ -4540,12 +4546,17 @@ impl<'a> Gen<'a> {
                 self.inlined += 1;
                 return true;
             }
-            // movups/movupd, movaps/movapd, movdqa/movdqu
-            0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | 0x16f | 0x17f
+            // movups/movupd, movaps/movapd, movntps/movntpd, movntdq(a), movdqa/movdqu
+            0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | MOVNTDQ | MOVNTDQA | 0x16f | 0x17f
                 if plain && vector_move(&insn).is_some() =>
             {
                 let form = vector_move(&insn).unwrap();
                 store = self.vector_move(&insn, form, next, insn_index, rip);
+            }
+            // MMX moves, lane arithmetic, punpckl* and pshufw (`MmxForm`)
+            _ if plain && mmx_form(&insn).is_some_and(|form| self.mmx_form_supported(form)) => {
+                let form = mmx_form(&insn).unwrap();
+                store = self.mmx(&insn, form, next, insn_index, rip);
             }
             // pxor/por/pand/pandn, pcmpeq*, pminub/pmaxub, padd*, psub*, pmovmskb (66 prefix)
             0x1d4
@@ -5782,7 +5793,21 @@ impl<'a> Gen<'a> {
         offset: u64,
         bound: u64,
     ) {
-        const TEMPORARY: u8 = 3;
+        self.at_least_mask(double, source, magnitude, offset, bound);
+        self.vector_op(OPCODE_POR, FLOAT_REFUSED, FLOAT_TEMPORARY);
+    }
+
+    /// The elements `refuse_at_least_of` refuses, as all ones in `FLOAT_TEMPORARY` (xmm3), the
+    /// rest zero.
+    fn at_least_mask(
+        &mut self,
+        double: bool,
+        source: u8,
+        magnitude: bool,
+        offset: u64,
+        bound: u64,
+    ) {
+        const TEMPORARY: u8 = FLOAT_TEMPORARY;
         let bits = if double { u64::BITS } else { u32::BITS };
         let width = u64::MAX >> (u64::BITS - bits);
         let sign = 1u64 << (bits - 1);
@@ -5816,7 +5841,56 @@ impl<'a> Gen<'a> {
             Some(opcode) => self.vector_op_literal(opcode, TEMPORARY, splat(threshold)),
             None => self.vector_op38_literal(OPCODE38_PCMPGTQ, TEMPORARY, splat(threshold)),
         }
-        self.vector_op(OPCODE_POR, FLOAT_REFUSED, TEMPORARY);
+    }
+
+    /// The `refuse_at_least` check of a rounding result at or below the smallest normal, less
+    /// the zeros that are exact by construction, as in `emit.rs`'s `accept_exact_zeros` (which
+    /// says why): a zero sum, difference or square root, a product with a zero factor, a
+    /// quotient with a zero dividend. xmm3 and xmm4 are scratch; an FMA, whose xmm4 is its
+    /// destination, keeps every zero refused and touches neither.
+    fn refuse_tiny_result(&mut self, double: bool, op: FloatOp, result: u8, first: u8, second: u8) {
+        const ACCEPTED: u8 = 4;
+        let (min_normal, _, width) = float_bounds(double);
+        let low = min_normal.wrapping_add(1).wrapping_neg() & width;
+        let zero_sources: &[u8] = match op {
+            FloatOp::Add | FloatOp::Subtract | FloatOp::SquareRoot => &[result],
+            FloatOp::Multiply => &[first, second],
+            FloatOp::Divide => &[first],
+            _ => {
+                self.refuse_at_least(double, result, low, low);
+                return;
+            }
+        };
+        for (index, &source) in zero_sources.iter().enumerate() {
+            if index == 0 {
+                self.zero_elements(double, ACCEPTED, source);
+            } else {
+                self.zero_elements(double, FLOAT_TEMPORARY, source);
+                self.vector_op(OPCODE_POR, ACCEPTED, FLOAT_TEMPORARY);
+            }
+        }
+        self.at_least_mask(double, result, true, low, low);
+        // pandn: ACCEPTED = !ACCEPTED & tiny
+        self.vector_op(OPCODE_PANDN, ACCEPTED, FLOAT_TEMPORARY);
+        self.vector_op(OPCODE_POR, FLOAT_REFUSED, ACCEPTED);
+    }
+
+    /// All ones in `target` where the single or double element of `source` is a zero of
+    /// either sign. The double compare is SSE4.1's, which a double `FloatForm` already needs.
+    fn zero_elements(&mut self, double: bool, target: u8, source: u8) {
+        const ZEROS: [u8; XMM_SIZE as usize] = [0; XMM_SIZE as usize];
+        let magnitude: [u8; XMM_SIZE as usize] = if double {
+            core::array::from_fn(|byte| (i64::MAX as u64).to_le_bytes()[byte % 8])
+        } else {
+            core::array::from_fn(|byte| (i32::MAX as u32).to_le_bytes()[byte % 4])
+        };
+        self.vector_copy(target, source);
+        self.vector_op_literal(OPCODE_PAND, target, magnitude);
+        if double {
+            self.vector_op38_literal(OPCODE38_PCMPEQQ, target, ZEROS);
+        } else {
+            self.vector_op_literal(OPCODE_PCMPEQD, target, ZEROS);
+        }
     }
 
     /// Sets the elements of `REFUSED` where the single or double element of `operand` is
@@ -5887,8 +5961,7 @@ impl<'a> Gen<'a> {
             self.evex_memory(insn, memory_bytes, form.aligned_memory(), false, next, slow);
         }
         let double = form.double;
-        let (min_normal, infinity, width) = float_bounds(double);
-        let negative = |value: u64| value.wrapping_neg() & width;
+        let (_, infinity, _) = float_bounds(double);
         let check_operand =
             |this: &mut Self, operand: u8| this.refuse_float_operand(double, operand, !rounds);
         let lanes = form.bytes / XMM_SIZE as u32;
@@ -6021,9 +6094,9 @@ impl<'a> Gen<'a> {
             }
             if rounds {
                 // Refused: zero, denormal or the smallest normal (at most `min_normal`, moved to
-                // the top by the offset), infinite or NaN (at least `infinity`).
-                let low = negative(min_normal + 1);
-                self.refuse_at_least(double, RESULT, low, low);
+                // the top by the offset) unless an exact zero, infinite or NaN (at least
+                // `infinity`).
+                self.refuse_tiny_result(double, form.op, RESULT, first, second);
                 self.refuse_at_least(double, RESULT, 0, infinity);
             }
             let result = if fused && form.scalar {
@@ -6457,6 +6530,121 @@ impl<'a> Gen<'a> {
         self.a.bind(resume);
         self.live = false;
         memory
+    }
+
+    /// Whether the host has the instruction of an `MmxForm`'s lane operation: SSE2 has all of
+    /// them, but `lane_alu_instruction` is the authority.
+    fn mmx_form_supported(&self, form: MmxForm) -> bool {
+        match form {
+            MmxForm::Alu(alu) => matches!(
+                lane_alu_instruction(alu.op, alu.lane_log2),
+                Some(HostVectorInstruction::Sse2(_))
+            ),
+            _ => true,
+        }
+    }
+
+    /// An `MmxForm`, as in `emit.rs`: the mm register is the low 8 bytes of a `Cpu::st` entry,
+    /// values go through general registers and, for the lane forms, host xmm0 and xmm1 on the
+    /// low quadword (the vector cache holds xmm registers only and stays). A memory operand
+    /// takes the TLB probe at any alignment. Returns whether it stores to memory.
+    fn mmx(&mut self, insn: &Insn, form: MmxForm, next: u64, insn_index: u32, rip: u64) -> bool {
+        const MMX_REGISTER_MASK: u8 = 7;
+        const X87_REGISTER_BYTES: i32 = 10;
+        const QUADWORD_BYTES: i32 = 8;
+        const MMX_EXPONENT_FIELD: u64 = 0xffff;
+        const FSW_TOP_MASK: i32 = 7 << 11;
+        const ALL_X87_REGISTERS_VALID: u64 = 0xff;
+        let (slow, resume) = self.sse_entry(insn_index, rip);
+        let mm = |reg: u8| {
+            mem(
+                CPU,
+                ST + X87_REGISTER_BYTES * (reg & MMX_REGISTER_MASK) as i32,
+            )
+        };
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        let bytes = form.memory_bytes(insn);
+        let stores = memory && form.stores();
+        if memory {
+            let tag = if stores { TLB_TAG_WRITE } else { TLB_TAG_READ };
+            self.ea(insn, next);
+            self.tlb_probe(bytes, tag, slow);
+            self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
+        }
+        let operand = mem_idx(ADDR, SCRATCH_B, 0, 0);
+        // The r/m operand into `rd`, zero-extended: memory, an mm register, or for
+        // `FromGeneral` a general register.
+        let load_source = |this: &mut Self, rd: u8| {
+            if memory {
+                this.a.ld_ext(rd, operand, bytes, false);
+            } else if form == MmxForm::FromGeneral {
+                this.read_reg(rd, insn.rm, false, bytes);
+            } else {
+                this.a.ld(rd, mm(insn.rm));
+            }
+        };
+        let mut written = None;
+        match form {
+            MmxForm::Load | MmxForm::FromGeneral => {
+                load_source(self, VALUE);
+                written = Some(insn.reg);
+            }
+            MmxForm::Store | MmxForm::ToGeneral => {
+                self.a.ld(VALUE, mm(insn.reg));
+                if memory {
+                    self.a.st(operand, VALUE, bytes);
+                } else if form == MmxForm::ToGeneral {
+                    if bytes == 4 {
+                        // A 32-bit write clears the upper half (`write_reg`).
+                        self.a.mov_rr(VALUE, VALUE, false);
+                    }
+                    self.write_reg(insn.rm, false, bytes, VALUE);
+                } else {
+                    written = Some(insn.rm);
+                }
+            }
+            MmxForm::Alu(_) | MmxForm::UnpackLow(_) => {
+                self.a.ld(VALUE, mm(insn.reg));
+                self.a.movq_xmm_gpr(HOST_XMM_DST, VALUE);
+                load_source(self, VALUE);
+                self.a.movq_xmm_gpr(HOST_XMM_SRC, VALUE);
+                match form {
+                    MmxForm::Alu(alu) => self.lane_alu(alu.op, alu.lane_log2),
+                    // The low 4 bytes of each fill the low 8 of the result.
+                    MmxForm::UnpackLow(lane_log2) => self.a.xmm_op(
+                        OPCODE_PUNPCKLBW + lane_log2 as u8,
+                        HOST_XMM_DST,
+                        HOST_XMM_SRC,
+                    ),
+                    _ => unreachable!(),
+                }
+                self.a.movq_gpr_xmm(VALUE, HOST_XMM_DST);
+                written = Some(insn.reg);
+            }
+            MmxForm::ShuffleWords => {
+                load_source(self, VALUE);
+                self.a.movq_xmm_gpr(HOST_XMM_SRC, VALUE);
+                self.a.pshuflw(HOST_XMM_DST, HOST_XMM_SRC, insn.imm as u8);
+                self.a.movq_gpr_xmm(VALUE, HOST_XMM_DST);
+                written = Some(insn.reg);
+            }
+        }
+        if let Some(reg) = written {
+            self.a.st(mm(reg), VALUE, QUADWORD_BYTES as u8);
+            self.a.mov_imm(VALUE, MMX_EXPONENT_FIELD);
+            self.a.st(mm(reg).plus(QUADWORD_BYTES), VALUE, 2);
+        }
+        // MMX state: TOP = 0 and every tag valid (`Cpu::mmx_enter`), after the memory access.
+        self.a.ld_ext(SCRATCH_A, mem(CPU, FSW), 2, false);
+        self.a.alu_ri(AND, SCRATCH_A, !FSW_TOP_MASK, false);
+        self.a.st(mem(CPU, FSW), SCRATCH_A, 2);
+        self.a.mov_imm(SCRATCH_A, ALL_X87_REGISTERS_VALID);
+        self.a.st(mem(CPU, FTW), SCRATCH_A, 2);
+        // No xmm register changes.
+        self.uses_vector_cache = true;
+        self.a.bind(resume);
+        self.live = false;
+        stores
     }
 
     /// A `PartialMove`: 4 or 8 bytes between part of an xmm register and memory (one access

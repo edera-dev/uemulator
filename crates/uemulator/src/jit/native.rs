@@ -29,9 +29,12 @@ use crate::sys::ExecMem;
 /// The code buffer is a few segments, each starting with its own copy of the prologue (entry
 /// trampoline, exit/chain stubs, memory thunks). On aarch64 every block reaches those with a
 /// direct `b`/`bl` (`Asm::b_abs` asserts on out-of-range), which spans only +-128 MiB, so a
-/// segment must stay below that; several of them make a buffer big enough to hold everything a
-/// guest boot translates, instead of throwing all code away every 128 MiB and translating the
-/// hot parts again (the kernel plus an installer userspace is ~500k blocks, ~140 MiB).
+/// segment must stay below that. The segments fill in turn as a ring: when the last is full, the
+/// oldest is evicted (`State::evict_segment`) and filled again, so the code translated most
+/// recently survives. A Linux boot (~500k blocks, ~140 MiB) fits without evicting; Windows 11's
+/// first boot runs ~2.6M distinct blocks of ~1 KiB in five minutes, and when a full buffer
+/// threw everything away instead, three quarters of its translations were of blocks a flush had
+/// just dropped (`docs/plans/44-windows-11.md`).
 const SEGMENT_SIZE: usize = 96 << 20;
 const SEGMENT_COUNT: usize = 5;
 const CODE_SIZE: usize = SEGMENT_SIZE * SEGMENT_COUNT;
@@ -94,7 +97,8 @@ struct ReturnEntry {
 /// rip, for the chain stub that fills empty entries): the guest can return to anything, a
 /// value it made up included, and a match must never reach an address that is not code. That
 /// is also why nothing needs an epoch: a landing checks the exec TLB before it links on, and
-/// the code it lives in stays until a flush, which `Jit::sync` sees and resets the ring for.
+/// the code it lives in stays until a flush or its segment's eviction, which `Jit::sync` sees and
+/// resets the ring for.
 /// No guest state is kept here, so a wrong guess costs only the chain stub.
 #[repr(C)]
 pub(crate) struct ReturnStack {
@@ -195,9 +199,10 @@ struct UnresolvedSite {
     word_offset: usize,
 }
 
-/// One translated block. Blocks are only ever added; an invalidated block keeps its slot (cleared
-/// in `SharedJit::valid`) until the next flush, so indices held in `page_blocks` and the jump
-/// caches stay stable.
+/// One translated block. An invalidated block keeps its slot (cleared in `SharedJit::valid`) until
+/// its segment is evicted or the buffer flushed, so indices held in `page_blocks` and the jump
+/// caches stay stable; an evicted block's slot is reused (`State::free_blocks`), which is safe
+/// only because an eviction also empties every jump cache (it bumps `SharedJit::epoch`).
 pub(crate) struct Block {
     key: BlockKey,
     /// The body entry (run loop, chain stub, jump cache).
@@ -253,8 +258,9 @@ struct SharedJit {
     /// an invalidated block's jump cache slots in every vCPU stop being usable without finding
     /// them (a slot is keyed by virtual rip, a block by physical address).
     valid: Box<[AtomicU8]>,
-    /// Counts flushes. A handle whose `seen_epoch` is behind clears its jump cache before it
-    /// uses it: the blocks its entries name are gone and their code is about to be overwritten.
+    /// Counts flushes and segment evictions. A handle whose `seen_epoch` is behind clears its
+    /// jump cache and return stack before it uses them: blocks they name are gone, their code is
+    /// about to be overwritten and their indices reused.
     epoch: AtomicU64,
     /// Counts `invalidate_page` calls. A translation decodes outside the lock, so it compares
     /// this before and after: a write to the page it read (which may have landed between its read
@@ -272,6 +278,10 @@ struct SharedJit {
     /// Per cache and not global, so tests running side by side do not flush each other's.
     #[cfg(test)]
     test_block_limit: core::sync::atomic::AtomicUsize,
+    /// Test knob: the bytes of blocks after which a segment counts as full, so a test can make
+    /// the ring of segments turn over and over (`State::evict_segment`).
+    #[cfg(test)]
+    test_segment_limit: core::sync::atomic::AtomicUsize,
     /// Test knob: how long `translate` waits between reading the guest's bytes and taking the
     /// lock, so a test can make another vCPU's write land in the window `Jit::install` closes.
     #[cfg(test)]
@@ -347,6 +357,11 @@ struct State {
     code_writes: u64,
     /// Where compiled blocks are kept between runs (`jit/persist.rs`), if the machine has one.
     persistent: Option<Arc<PersistentCache>>,
+    /// Per segment of the buffer, the blocks whose code is in it, which go when it is evicted.
+    segment_blocks: Vec<Vec<u32>>,
+    /// Slots of `blocks` whose blocks were evicted, for the next translations to reuse; without
+    /// them a long run would reach `MAX_BLOCKS` and have to flush after all.
+    free_blocks: Vec<u32>,
     stats: JitStats,
 }
 
@@ -361,10 +376,15 @@ pub(crate) struct JitStats {
     pub inlined: u64,
     /// Guest instructions compiled, inline or not.
     pub total: u64,
-    /// Times the whole code buffer was flushed because it was full.
+    /// Times the whole code buffer was flushed (out of block slots, or a test's block limit).
     pub resets: u64,
+    /// Times the oldest segment was evicted because the buffer was full.
+    pub evictions: u64,
     /// Block-exit slots patched into a direct jump, including relinks after an invalidation.
     pub linked: u64,
+    /// Links not patched because the destination was out of the direct jump's reach: the
+    /// slot keeps going through the jump cache.
+    pub out_of_reach: u64,
     /// The part of `linked` that leads to another page.
     pub cross_page_linked: u64,
     /// Slots put back to the chain stub because their destination was invalidated.
@@ -409,7 +429,16 @@ enum Install {
     Ready(u64),
     /// A page the decode read was written since: decode again.
     Stale,
+    /// The segments are full: evict this one, the oldest, then decode again.
+    Evict(usize),
     /// No room for another block: flush the buffer, then decode again.
+    Full,
+}
+
+/// What `State::make_room` found.
+enum Room {
+    Fits,
+    Evict(usize),
     Full,
 }
 
@@ -442,24 +471,97 @@ impl SharedJit {
 }
 
 impl State {
-    /// Whether the next block fits, moving on to the next segment when this one is used up.
-    fn make_room(&mut self, shared: &SharedJit) -> bool {
-        if self.blocks.len() >= MAX_BLOCKS {
-            return false;
+    /// Whether the next block fits, moving on to the next segment when this one is used up, or
+    /// which segment to evict first when the next one still holds blocks.
+    fn make_room(&mut self, shared: &SharedJit) -> Room {
+        if self.blocks.len() >= MAX_BLOCKS && self.free_blocks.is_empty() {
+            return Room::Full;
         }
         #[cfg(test)]
-        if self.blocks.len() >= shared.test_block_limit.load(Ordering::Relaxed) {
-            return false;
+        if self.blocks.len() - self.free_blocks.len()
+            >= shared.test_block_limit.load(Ordering::Relaxed)
+        {
+            return Room::Full;
         }
         let segment = self.used_bytes / SEGMENT_SIZE;
-        if self.used_bytes + CODE_HEADROOM <= (segment + 1) * SEGMENT_SIZE {
-            return true;
+        let segment_start = segment * SEGMENT_SIZE;
+        #[cfg(test)]
+        let under_test_limit = self.used_bytes - segment_start - shared.blocks_start
+            < shared.test_segment_limit.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let under_test_limit = true;
+        if self.used_bytes + CODE_HEADROOM <= segment_start + SEGMENT_SIZE && under_test_limit {
+            return Room::Fits;
         }
-        if segment + 1 < SEGMENT_COUNT {
-            self.used_bytes = (segment + 1) * SEGMENT_SIZE + shared.blocks_start;
-            return true;
+        let next = (segment + 1) % SEGMENT_COUNT;
+        if !self.segment_blocks[next].is_empty() {
+            return Room::Evict(next);
         }
-        false
+        self.used_bytes = next * SEGMENT_SIZE + shared.blocks_start;
+        Room::Fits
+    }
+
+    /// Throws away the blocks of `segment` and starts filling it again. No generated code may be
+    /// running (the caller holds every vCPU outside it): any of it may be in this segment, and
+    /// returns into it may be on a vCPU's stack.
+    ///
+    /// What points into the segment from outside is undone the way `invalidate_page` undoes it
+    /// (the slots linked to its blocks go back to the chain stub and wait in `pending`), and
+    /// what the segment's own blocks left in the shared tables (their outgoing slots in
+    /// `incoming`, `pending` and `unresolved`, their entries in `page_blocks`) is dropped: unlike
+    /// an invalidated block's, their code is about to be overwritten, and a later unlink or link
+    /// patch through them would write into a new block. Bumping the epoch makes every handle drop
+    /// its jump cache and return stack, which may name the evicted blocks and their code, before
+    /// it next uses them; that is also what lets their slots be reused.
+    fn evict_segment(&mut self, shared: &SharedJit, segment: usize) {
+        let start = segment * SEGMENT_SIZE;
+        let in_segment = |offset: usize| (start..start + SEGMENT_SIZE).contains(&offset);
+        let evicted = core::mem::take(&mut self.segment_blocks[segment]);
+        let mut gone = vec![false; self.blocks.len()];
+        let _writable = shared.exec_mem.writable();
+        for &index in &evicted {
+            gone[index as usize] = true;
+            shared.valid[index as usize].store(0, Ordering::Release);
+            let block = &mut self.blocks[index as usize];
+            let key = block.key;
+            // Its code is gone, so nothing can call `helper_exec` with these any more.
+            block._insns = Box::new([]);
+            if self.block_map.get(&key) == Some(&index) {
+                self.block_map.remove(&key);
+            }
+            for site in self.incoming.remove(&index).unwrap_or_default() {
+                if in_segment(site.exec_offset) {
+                    continue;
+                }
+                shared.exec_mem.write_word(
+                    site.exec_offset + arch::LINK_WORD_OFFSET,
+                    arch::unlink_word(),
+                );
+                self.code_writes += 1;
+                self.stats.unlinked += 1;
+                self.pending.entry(site.destination).or_default().push(site);
+            }
+        }
+        self.incoming.retain(|_, sites| {
+            sites.retain(|site| !in_segment(site.exec_offset));
+            !sites.is_empty()
+        });
+        self.pending.retain(|_, sites| {
+            sites.retain(|site| !in_segment(site.exec_offset));
+            !sites.is_empty()
+        });
+        self.unresolved.retain(|_, sites| {
+            sites.retain(|site| !in_segment(site.slot_offset));
+            !sites.is_empty()
+        });
+        self.page_blocks.retain(|_, indices| {
+            indices.retain(|&index| !gone[index as usize]);
+            !indices.is_empty()
+        });
+        self.free_blocks.extend(evicted);
+        self.used_bytes = start + shared.blocks_start;
+        self.stats.evictions += 1;
+        shared.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Points the slot at `destination`'s block, if the jump reaches. Returns whether it did.
@@ -472,6 +574,7 @@ impl State {
             block.link_addr
         };
         let Some(word) = arch::link_word(slot_addr, link_addr) else {
+            self.stats.out_of_reach += 1;
             return false;
         };
         shared
@@ -500,6 +603,10 @@ impl State {
             flag.store(0, Ordering::Release);
         }
         self.blocks.clear();
+        self.free_blocks.clear();
+        for blocks in &mut self.segment_blocks {
+            blocks.clear();
+        }
         self.used_bytes = shared.blocks_start;
         self.stats.resets += 1;
         shared.epoch.fetch_add(1, Ordering::AcqRel);
@@ -569,6 +676,8 @@ impl Jit {
             #[cfg(test)]
             test_block_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
             #[cfg(test)]
+            test_segment_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
+            #[cfg(test)]
             test_install_pause_micros: AtomicU64::new(0),
             state: Mutex::new(State {
                 used_bytes: blocks_start,
@@ -582,6 +691,8 @@ impl Jit {
                 ram_base: 0,
                 code_writes: 0,
                 persistent: None,
+                segment_blocks: vec![Vec::new(); SEGMENT_COUNT],
+                free_blocks: Vec::new(),
                 stats: JitStats::default(),
             }),
         });
@@ -684,10 +795,10 @@ impl Jit {
         self.shared.valid.as_ptr() as u64
     }
 
-    /// Clears the jump cache if the buffer was flushed since it was last used. Called before
-    /// anything reads it: it names blocks that are gone.
+    /// Clears the jump cache if the buffer was flushed or a segment evicted since it was last
+    /// used. Called before anything reads it: it names blocks that are gone.
     pub fn sync(&mut self) {
-        // Relaxed: the flush that bumps it ran with this vCPU parked, which already ordered it.
+        // Relaxed: the flush or eviction that bumps it ran with this vCPU parked, which already ordered it.
         let epoch = self.shared.epoch.load(Ordering::Relaxed);
         if epoch != self.seen_epoch {
             self.jump_cache.fill(JumpEntry::default());
@@ -701,6 +812,13 @@ impl Jit {
     #[cfg(test)]
     pub fn set_block_limit(&self, limit: usize) {
         self.shared.test_block_limit.store(limit, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub fn set_segment_limit(&self, bytes: usize) {
+        self.shared
+            .test_segment_limit
+            .store(bytes, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -985,6 +1103,7 @@ impl Jit {
             match installed {
                 Install::Ready(code_addr) => return Ok(code_addr),
                 Install::Stale => {}
+                Install::Evict(segment) => self.evict(cpu, segment),
                 Install::Full => self.flush(cpu),
             }
         }
@@ -1041,8 +1160,10 @@ impl Jit {
             self.fill_jump_cache(rip, phys_addr, decoded.second_page, code_addr, index);
             return Install::Ready(code_addr);
         }
-        if !state.make_room(&shared) {
-            return Install::Full;
+        match state.make_room(&shared) {
+            Room::Fits => {}
+            Room::Evict(segment) => return Install::Evict(segment),
+            Room::Full => return Install::Full,
         }
         let Decoded {
             insns,
@@ -1145,14 +1266,24 @@ impl Jit {
         state.used_bytes += compiled.code.len();
         let link_addr = code_addr;
         let code_addr = link_addr + compiled.body_offset as u64;
-        let index = state.blocks.len() as u32;
-        state.block_map.insert(key, index);
-        state.blocks.push(Block {
+        let block = Block {
             key,
             code_addr,
             link_addr,
             _insns: insns,
-        });
+        };
+        let index = match state.free_blocks.pop() {
+            Some(index) => {
+                state.blocks[index as usize] = block;
+                index
+            }
+            None => {
+                state.blocks.push(block);
+                state.blocks.len() as u32 - 1
+            }
+        };
+        state.block_map.insert(key, index);
+        state.segment_blocks[segment].push(index);
         shared.valid[index as usize].store(1, Ordering::Release);
         // A direct jump skips the chain stub's TLB probe and key check. That is sound within a
         // page: the destination is in the page the jumping block was entered through. A cross-page
@@ -1248,6 +1379,21 @@ impl Jit {
                 block: index as u64 | (second_page >> PAGE_SHIFT) << SLOT_BLOCK_BITS,
             }
         };
+    }
+
+    /// Evicts `segment`, the oldest, for every vCPU, held outside generated code as for `flush`.
+    /// Another vCPU may have evicted (or flushed) while this one waited, in which case the
+    /// translation just tries again: there may be room now.
+    fn evict(&mut self, cpu: &mut Cpu, segment: usize) {
+        let shared = self.shared.clone();
+        let observed = shared.epoch.load(Ordering::Acquire);
+        cpu.with_exclusive(|_| {
+            let mut state = shared.lock();
+            if shared.epoch.load(Ordering::Acquire) == observed {
+                state.evict_segment(&shared, segment);
+            }
+        });
+        self.sync();
     }
 
     /// Flushes the whole cache, which is full, for every vCPU. The others are held outside
@@ -1359,7 +1505,8 @@ impl Cpu {
         // `translate` needs `&mut Cpu`, hence the take. The Jit is put back before the block runs
         // because stores inside it reach `Cpu::code_written`, which needs `self.jit` to invalidate.
         let mut jit = self.jit.take().unwrap();
-        // Another vCPU may have flushed the buffer since this one last ran a block.
+        // Another vCPU may have flushed the buffer or evicted a segment since this one last ran a
+        // block.
         jit.sync();
         if tag != self.jit_code_tag {
             // The return stack's landings belong to blocks of the mode that pushed them.
@@ -2328,27 +2475,164 @@ mod tests {
         );
     }
 
+    /// The last segment full and the first holding blocks: the first, the oldest, goes and is
+    /// filled again, its block slot reused; the blocks of the segments between stay.
     #[test]
-    fn a_nearly_full_code_buffer_is_flushed_before_the_next_translation() {
+    fn a_full_ring_evicts_the_oldest_segment_and_keeps_the_others() {
         let _guard = serialize_jit_tests();
         let mut cpu = cpu_running(&[&ADD_THEN_JMP_NEXT[..], &nops(4)[..]].concat());
         let mut jit = new_jit();
         translate_at_code_base(&mut jit, &mut cpu);
+        let blocks_start = jit.shared.blocks_start;
+        jit.state().used_bytes = SEGMENT_SIZE + blocks_start;
+        let kept_rip = CODE_BASE + 5;
+        let kept = jit.translate(&mut cpu, kept_rip, kept_rip).unwrap();
         jit.state().used_bytes = jit.shared.exec_mem.len() - CODE_HEADROOM + 1;
-        let second_rip = CODE_BASE + 5;
-        let code = jit.translate(&mut cpu, second_rip, second_rip).unwrap();
-        assert_eq!(jit.stats().resets, 1);
-        assert_eq!(
-            jit.state().blocks.len(),
-            1,
-            "only the block translated after the flush remains"
-        );
+        let newest_rip = CODE_BASE + 6;
+        let newest = jit.translate(&mut cpu, newest_rip, newest_rip).unwrap();
+        assert_eq!(jit.stats().evictions, 1);
+        assert_eq!(jit.stats().resets, 0);
         assert_eq!(jit.lookup(CODE_BASE, CODE_BASE), None);
-        assert_eq!(jit.lookup(second_rip, second_rip), Some(code));
+        assert_eq!(jit.lookup(kept_rip, kept_rip), Some(kept));
+        assert_eq!(jit.lookup(newest_rip, newest_rip), Some(newest));
+        let state = jit.state();
+        assert_eq!(state.blocks.len(), 2, "the evicted block's slot was reused");
         assert_eq!(
-            jit.state().blocks[0].link_addr,
-            jit.shared.exec_mem.base() + jit.shared.blocks_start as u64
+            state.blocks[0].link_addr,
+            jit.shared.exec_mem.base() + blocks_start as u64,
+            "the oldest segment is filled again from its start"
         );
+        assert_eq!(state.segment_blocks[0], [0]);
+        assert_eq!(state.segment_blocks[1], [1]);
+    }
+
+    /// A slot in a surviving block that was linked into an evicted one goes back to the chain
+    /// stub and waits for the block to come back; the evicted block's own slots are forgotten,
+    /// since their code is about to be overwritten.
+    #[test]
+    fn an_eviction_unlinks_the_slots_into_the_segment_and_forgets_the_ones_in_it() {
+        let _guard = serialize_jit_tests();
+        // jmp +0 (CODE_BASE+2); CODE_BASE+2: jmp -4 (back to CODE_BASE)
+        let mut cpu = cpu_running(&[0xeb, 0x00, 0xeb, 0xfc]);
+        let mut jit = new_jit();
+        translate_at_code_base(&mut jit, &mut cpu);
+        let blocks_start = jit.shared.blocks_start;
+        jit.state().used_bytes = SEGMENT_SIZE + blocks_start;
+        let second_rip = CODE_BASE + 2;
+        jit.translate(&mut cpu, second_rip, second_rip).unwrap();
+        // Each block's exit is linked into the other.
+        assert_eq!(jit.link_state_len(), (2, 0));
+        jit.state().used_bytes = jit.shared.exec_mem.len() - CODE_HEADROOM + 1;
+        let shared = jit.shared.clone();
+        shared.lock().evict_segment(&shared, 0);
+        jit.sync();
+        // The second block's slot into the first now waits; the first's slot into the second
+        // is gone with it.
+        assert_eq!(jit.link_state_len(), (0, 1));
+        assert!(jit.state().page_blocks[&(CODE_BASE >> PAGE_SHIFT)] == [1]);
+        // Translated again, the first block takes the slot back.
+        translate_at_code_base(&mut jit, &mut cpu);
+        assert_eq!(jit.link_state_len(), (2, 0));
+    }
+
+    /// A recursion whose blocks each land in a segment of their own, so the ring turns over
+    /// every few blocks under links, the jump cache and the return stack's landings.
+    #[test]
+    fn returns_and_links_survive_evictions_in_the_middle_of_a_recursion() {
+        // mov ecx, 300; xor eax, eax; call f; hlt
+        // f: eight times `jmp 1f; 1:`; dec ecx; jz 2f; call f; add eax, 1; 2: ret
+        // Thirteen blocks, more than the ring's five segments hold.
+        const RECURSION: [u8; 42] = [
+            0xb9, 0x2c, 0x01, 0x00, 0x00, 0x31, 0xc0, 0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0xeb,
+            0x00, 0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xeb, 0x00, 0xeb,
+            0x00, 0xff, 0xc9, 0x74, 0x08, 0xe8, 0xe7, 0xff, 0xff, 0xff, 0x83, 0xc0, 0x01, 0xc3,
+        ];
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&RECURSION);
+        let jit = new_jit();
+        // Every block fills its segment.
+        jit.set_segment_limit(1);
+        cpu.jit = Some(Box::new(jit));
+        cpu.next_event = u64::MAX;
+        while !cpu.halted {
+            step_once(&mut cpu);
+        }
+        assert_eq!(cpu.gpr[0], 299);
+        let stats = cpu.jit.as_ref().unwrap().stats();
+        assert!(stats.evictions > 100, "{stats:?}");
+        assert_eq!(stats.resets, 0);
+    }
+
+    const APIC_SVR: u32 = 0xf0;
+    const SVR_ENABLE_ALL: u32 = 0x1ff;
+
+    fn enable_apic(cpu: &mut Cpu) {
+        cpu.dev
+            .lock()
+            .lapic_mut()
+            .write_register(APIC_SVR, SVR_ENABLE_ALL, 0)
+            .unwrap();
+    }
+
+    /// Windows raises and lowers its IRQL (CR8) around every spin lock, a few hundred thousand
+    /// times a second while it boots: a read, a raise, or a lowering that lets no waiting
+    /// interrupt through, changes nothing the rest of the block depends on.
+    #[test]
+    fn a_cr8_move_that_unmasks_nothing_does_not_end_the_block() {
+        // mov eax, 2; mov cr8, rax; mov rbx, cr8; xor eax, eax; mov cr8, rax; add rbx, 5; hlt
+        const CR8_MOVES: [u8; 24] = [
+            0xb8, 0x02, 0x00, 0x00, 0x00, 0x44, 0x0f, 0x22, 0xc0, 0x44, 0x0f, 0x20, 0xc3, 0x31,
+            0xc0, 0x44, 0x0f, 0x22, 0xc0, 0x48, 0x83, 0xc3, 0x05, 0xf4,
+        ];
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&CR8_MOVES);
+        enable_apic(&mut cpu);
+        cpu.jit = Some(Box::new(new_unchained_jit()));
+        cpu.icount += 1;
+        cpu.step_block().unwrap();
+        assert_eq!(
+            cpu.last_block_insns, 7,
+            "one block up to and including the hlt"
+        );
+        assert_eq!(cpu.gpr[3], 7);
+        assert_eq!(cpu.dev.lock().lapic().tpr(), 0);
+    }
+
+    /// Lowering CR8 below a waiting interrupt's class has to let it in right after the move,
+    /// which only the run loop does: the block stops there.
+    #[test]
+    fn lowering_cr8_under_a_waiting_interrupt_ends_the_block_after_it() {
+        // xor eax, eax; mov cr8, rax; add rbx, 5; hlt
+        const LOWER_CR8: [u8; 11] = [
+            0x31, 0xc0, 0x44, 0x0f, 0x22, 0xc0, 0x48, 0x83, 0xc3, 0x05, 0xf4,
+        ];
+        const VECTOR: u8 = 0x41;
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&LOWER_CR8);
+        enable_apic(&mut cpu);
+        {
+            let mut devices = cpu.dev.lock();
+            let lapic = devices.lapic_mut();
+            lapic.set_tpr(0xf0);
+            lapic.accept_addressed(&crate::dev::apic::Interrupt {
+                vector: VECTOR,
+                delivery_mode: 0,
+                level_triggered: false,
+                destination: 0,
+                logical: false,
+            });
+        }
+        assert_eq!(
+            cpu.dev.lock().lapic().pending_vector(),
+            None,
+            "masked by the TPR"
+        );
+        cpu.jit = Some(Box::new(new_unchained_jit()));
+        cpu.icount += 1;
+        cpu.step_block().unwrap();
+        assert_eq!(cpu.last_block_insns, 2);
+        assert_eq!(cpu.rip, CODE_BASE + 6, "stopped right after the mov to CR8");
+        assert_eq!(cpu.dev.lock().lapic().pending_vector(), Some(VECTOR));
     }
 
     #[test]

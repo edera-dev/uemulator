@@ -565,6 +565,11 @@ pub(crate) const MODRM_CLAC: u8 = 0xca;
 pub(crate) const MODRM_STAC: u8 = 0xcb;
 pub(crate) const MODRM_RDPKRU: u8 = 0xee;
 
+/// `0f 20` and `0f 22`: mov from and to a control register (ModRM.reg, with REX.R, is its number).
+const MOV_FROM_CR: u16 = 0x120;
+const MOV_TO_CR: u16 = 0x122;
+const CR8: u8 = 8;
+
 /// True if the block must end after `insn`. The set is an allow-list of what the block compilers
 /// cannot continue past: control transfers; string and I/O instructions (they loop on `rep` or
 /// have device side effects); and instructions that change interrupt delivery, segmentation,
@@ -609,6 +614,12 @@ pub(crate) fn ends_block(insn: &Insn) -> bool {
         {
             false
         }
+        // mov to and from CR8 in 64-bit code: Windows' IRQL, moved around every spin lock. A
+        // read or raise changes nothing a block depends on, and a write that lets a waiting
+        // interrupt in asks `helper_exec` to leave the block after it (`Cpu::mov_cr_dr`), where
+        // the run loop takes the interrupt. Outside 64-bit mode CR8 is only `lock mov cr0`
+        // (AltMovCr8), which stays with the other control registers.
+        MOV_FROM_CR | MOV_TO_CR if insn.mode == CodeMode::Long64 && insn.reg == CR8 => false,
         // group 5: call/jmp indirect, near and far
         0xff => matches!(insn.reg & 7, 2..=5),
         // syscall, clts, sysret, ud2, jcc rel32, pop fs, pop gs, mov to/from cr/dr, wrmsr,
@@ -762,7 +773,9 @@ pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
         0xf6 | 0xf7 | 0xfe | 0xfc | 0xfd | 0xfa | 0xfb => true,
         // SSE moves (movntps zeroes pages in Windows), through a flat segment: the inline FS/GS
         // check covers operands up to `LEGACY_MAX_OPERAND` bytes, not 16
-        0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | 0x16f | 0x17f => !memory || !fs_or_gs,
+        0x110 | 0x111 | 0x128 | 0x129 | MOVNTPS | MOVNTDQ | MOVNTDQA | 0x16f | 0x17f => {
+            !memory || !fs_or_gs
+        }
         // inc/dec r/m (and the one-byte inc/dec r32 `decode_block` turns into them); call,
         // jmp and push r/m with a 4-byte slot (far call and jmp end the block)
         0xff => group <= 1 || matches!(group, 2 | 4 | 6) && !insn.p66,
@@ -925,10 +938,15 @@ pub(crate) struct VectorMove {
 }
 
 /// `Some` for the forms `VectorMove` describes. The scalar forms (`f3`/`f2` movss/movsd, which
-/// merge into the low lane), movlps/movhps, movntdq, MMX `movq` and every VEX/EVEX form are not
-/// included: `Insn::op` carries a flag for the VEX and EVEX ones, so they never match.
+/// merge into the low lane), movlps/movhps, MMX `movq` and every VEX/EVEX form are not included:
+/// `Insn::op` carries a flag for the VEX and EVEX ones, so they never match.
 /// movntps/movntpd m128, xmm (0f 2b, 66 0f 2b).
 pub(crate) const MOVNTPS: u16 = 0x12b;
+/// movntdq m128, xmm (66 0f e7): Windows zeroes pages with it, over 100M times before Setup's
+/// first page, so in the interpreter it was most of the boot's fallbacks.
+pub(crate) const MOVNTDQ: u16 = 0x1e7;
+/// movntdqa xmm, m128 (66 0f 38 2a, SSE4.1), the non-temporal load Windows copies pages with.
+pub(crate) const MOVNTDQA: u16 = 0x22a;
 
 #[cfg(any(
     target_arch = "aarch64",
@@ -937,6 +955,14 @@ pub(crate) const MOVNTPS: u16 = 0x12b;
 ))]
 pub(crate) fn vector_move(insn: &Insn) -> Option<VectorMove> {
     const OPCODE_MAP_0F: u16 = 1 << 8;
+    // movntdqa: a movdqa load; its register form is #UD, left to the interpreter
+    if insn.op == MOVNTDQA {
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        return (insn.p66 && insn.rep == 0 && memory).then_some(VectorMove {
+            load: true,
+            aligned: true,
+        });
+    }
     let opcode = insn
         .op
         .checked_sub(OPCODE_MAP_0F)
@@ -951,6 +977,8 @@ pub(crate) fn vector_move(insn: &Insn) -> Option<VectorMove> {
         // movntps/movntpd: a movaps store whose non-temporal hint means nothing here; the
         // register form is #UD, left to the interpreter
         0x2b if packed && insn.md != MODRM_MOD_REGISTER => (false, true),
+        // movntdq: a movdqa store, the same way; without 66 it is MMX movntq
+        0xe7 if packed && insn.p66 && insn.md != MODRM_MOD_REGISTER => (false, true),
         // movdqa (66) and movdqu (f3); without a prefix 0f 6f/7f is MMX movq
         0x6f | 0x7f if insn.rep == 1 || (packed && insn.p66) => (opcode == 0x6f, insn.rep == 0),
         _ => return None,
@@ -1056,6 +1084,105 @@ pub(crate) fn vector_alu(insn: &Insn) -> Option<VectorAlu> {
         _ => return None,
     };
     Some(VectorAlu { op, lane_log2 })
+}
+
+/// An MMX instruction (no prefix, `0f xx`) the JIT compiles: what `Cpu::mmx` does with an mm
+/// register in the low 8 bytes of `Cpu::st[n & 7]`. Each one, like the interpreter, writes all
+/// ones to the sign and exponent of an mm register it writes and puts the x87 unit in MMX state
+/// (TOP = 0, every tag valid) after its memory access, so a fault leaves the machine as it was.
+/// They take the SSE gate (`sse_entry`), which also wants CR4.OSFXSR: without it the interpreter
+/// runs them, which is right, only slower.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32"
+))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MmxForm {
+    /// movq mm, mm/m64 (`0f 6f`)
+    Load,
+    /// movq mm/m64, mm (`0f 7f`)
+    Store,
+    /// movd mm, r/m32 and with REX.W movq mm, r/m64 (`0f 6e`), zero-extended
+    FromGeneral,
+    /// movd r/m32, mm and with REX.W movq r/m64, mm (`0f 7e`)
+    ToGeneral,
+    /// mm = mm op mm/m64 lane by lane, the xmm instruction on the low quadword (`VectorAlu`)
+    Alu(VectorAlu),
+    /// punpcklbw/wd/dq (`0f 60`-`62`): the low halves of mm and of mm/m32 interleaved, mm's
+    /// lane first; the memory form reads only 4 bytes. The lane width is log2 of its bytes.
+    UnpackLow(u32),
+    /// pshufw mm, mm/m64, imm8: word `k` of the result is word `imm8 >> 2k & 3` of the source.
+    ShuffleWords,
+}
+
+impl MmxForm {
+    /// Bytes of the memory operand.
+    pub(crate) fn memory_bytes(self, insn: &Insn) -> u8 {
+        match self {
+            MmxForm::UnpackLow(_) => 4,
+            MmxForm::FromGeneral | MmxForm::ToGeneral if insn.opsize != 8 => 4,
+            _ => 8,
+        }
+    }
+
+    /// Whether the memory form writes memory (and so ends in the self-modifying-code check).
+    pub(crate) fn stores(self) -> bool {
+        matches!(self, MmxForm::Store | MmxForm::ToGeneral)
+    }
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32"
+))]
+pub(crate) fn mmx_form(insn: &Insn) -> Option<MmxForm> {
+    const OPCODE_MAP_0F: u16 = 1 << 8;
+    if insn.rep != 0 || insn.p66 || insn.vex || insn.evex {
+        return None;
+    }
+    let opcode = insn
+        .op
+        .checked_sub(OPCODE_MAP_0F)
+        .filter(|&byte| byte <= 0xff)?;
+    let alu = |op, lane_log2| Some(MmxForm::Alu(VectorAlu { op, lane_log2 }));
+    match opcode {
+        0x6f => Some(MmxForm::Load),
+        0x7f => Some(MmxForm::Store),
+        0x6e => Some(MmxForm::FromGeneral),
+        0x7e => Some(MmxForm::ToGeneral),
+        0x70 => Some(MmxForm::ShuffleWords),
+        0x60..=0x62 => Some(MmxForm::UnpackLow((opcode - 0x60) as u32)),
+        0xdb => alu(VectorOp::And, 0),
+        0xdf => alu(VectorOp::AndNot, 0),
+        0xeb => alu(VectorOp::Or, 0),
+        0xef => alu(VectorOp::Xor, 0),
+        // pcmpeqb/w/d, pcmpgtb/w/d
+        0x74..=0x76 => alu(VectorOp::CompareEqual, (opcode - 0x74) as u32),
+        0x64..=0x66 => alu(VectorOp::CompareGreater, (opcode - 0x64) as u32),
+        0xda => alu(VectorOp::MinUnsigned, 0),
+        0xde => alu(VectorOp::MaxUnsigned, 0),
+        0xea => alu(VectorOp::MinSigned, 1),
+        0xee => alu(VectorOp::MaxSigned, 1),
+        // paddb/w/d, paddq; psubb/w/d, psubq
+        0xfc..=0xfe => alu(VectorOp::Add, (opcode - 0xfc) as u32),
+        0xd4 => alu(VectorOp::Add, 3),
+        0xf8..=0xfa => alu(VectorOp::Subtract, (opcode - 0xf8) as u32),
+        0xfb => alu(VectorOp::Subtract, 3),
+        // paddsb/w, paddusb/w, psubsb/w, psubusb/w
+        0xec | 0xed => alu(VectorOp::AddSaturateSigned, (opcode - 0xec) as u32),
+        0xdc | 0xdd => alu(VectorOp::AddSaturateUnsigned, (opcode - 0xdc) as u32),
+        0xe8 | 0xe9 => alu(VectorOp::SubtractSaturateSigned, (opcode - 0xe8) as u32),
+        0xd8 | 0xd9 => alu(VectorOp::SubtractSaturateUnsigned, (opcode - 0xd8) as u32),
+        // pavgb, pavgw
+        0xe0 => alu(VectorOp::Average, 0),
+        0xe3 => alu(VectorOp::Average, 1),
+        0xd5 => alu(VectorOp::MultiplyLow, 1),
+        0xe5 => alu(VectorOp::MultiplyHighSigned, 1),
+        0xe4 => alu(VectorOp::MultiplyHighUnsigned, 1),
+        _ => None,
+    }
 }
 
 /// A legacy `66 0f 73` shift of a whole xmm register by an immediate count: psrlq (/2) and psllq
@@ -1972,6 +2099,9 @@ mod tests {
             (0x7f, 2, false, None),
             // movlps
             (0x12, 0, false, None),
+            // movntdq stores like movdqa; without 66 it is MMX movntq
+            (0xe7, 0, true, Some((store, true))),
+            (0xe7, 0, false, None),
         ] {
             assert_eq!(
                 form(opcode, rep, p66).map(|m| (m.load, m.aligned)),
@@ -1985,6 +2115,17 @@ mod tests {
             None
         );
         assert_eq!(vector_move(&insn_with_op(0x6f)), None);
+        let movntdqa = |p66, md| Insn {
+            op: MOVNTDQA,
+            p66,
+            md,
+            ..Default::default()
+        };
+        let aligned_load = Some((load, true));
+        let form = |insn: Insn| vector_move(&insn).map(|m| (m.load, m.aligned));
+        assert_eq!(form(movntdqa(true, 0)), aligned_load);
+        assert_eq!(form(movntdqa(false, 0)), None);
+        assert_eq!(form(movntdqa(true, MODRM_MOD_REGISTER)), None);
     }
 
     fn group_five(reg: u8) -> Insn {
