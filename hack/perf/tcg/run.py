@@ -46,7 +46,10 @@ def ovmf():
     path = os.environ.get("OVMF")
     if path:
         return path
-    prefix = subprocess.run(["brew", "--prefix", "qemu"], capture_output=True, text=True).stdout.strip()
+    try:
+        prefix = subprocess.run(["brew", "--prefix", "qemu"], capture_output=True, text=True).stdout.strip()
+    except FileNotFoundError:
+        prefix = ""
     for base in (prefix, "/opt/homebrew/opt/qemu", "/usr/local/opt/qemu", "/usr"):
         candidate = os.path.join(base, "share", "qemu", "edk2-x86_64-code.fd")
         if os.path.exists(candidate):
