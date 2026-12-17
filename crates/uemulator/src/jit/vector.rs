@@ -1171,6 +1171,11 @@ pub(crate) fn vex_lane_form(insn: &Insn) -> Option<EvexForm> {
             let lane_log2 = (opcode - 0x1c) as u32;
             return build(EvexKind::Absolute { lane_log2 }, lane_log2, full);
         }
+        // vpshufb (WIG): the first source (vvvv) shuffled by the second's bytes, lane by lane
+        if map == MAP_0F38 && opcode == 0x00 {
+            let op = VectorOp::ShuffleBytes;
+            return build(EvexKind::Alu { op, lane_log2: 0 }, 0, full);
+        }
         let imm = insn.imm as u8;
         match (map, opcode) {
             (MAP_0F3A, 0x0e) => return build(EvexKind::Shuffle(blend(1, imm, 0)), 1, full),

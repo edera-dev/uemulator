@@ -123,6 +123,11 @@ pub(super) const SUPERVISOR_COMPONENTS: [Component; 2] = [
         size: 24,
     },
 ];
+/// The components XSAVEC and XSAVES leave out of the area while they are in their initial
+/// configuration (`Cpu::xsave_compacted`).
+const INIT_OPTIMIZED_COMPONENTS: u64 =
+    XCR0_AVX | XCR0_OPMASK | XCR0_ZMM_HI256 | XCR0_HI16_ZMM | XCR0_PKRU;
+
 /// XGETBV's ECX selector for XINUSE (CPUID.0xD.1:EAX bit 2).
 const XGETBV_XINUSE: u32 = 1;
 
@@ -465,12 +470,20 @@ impl Cpu {
             requested & XCR0_X87 != 0,
             requested & XCR0_SSE != 0,
         )?;
+        // XSAVEC and XSAVES use the init optimization (SDM 13.10, 13.11): XSTATE_BV[i] is
+        // RFBM[i] AND XINUSE[i], and a component in its initial configuration is not written,
+        // so XRSTORS initializes it without reading. Linux saves with XSAVES at every context
+        // switch, and a guest that never touches AVX-512 no longer has 1.6 KiB of it written and
+        // read back each time. x87 and SSE count as in use, which XINUSE allows (SDM 13.6), so
+        // the legacy region is always written; the offsets stay those of XCOMP_BV, which is
+        // still `requested`.
+        let saved = requested & !(INIT_OPTIMIZED_COMPONENTS & !self.xinuse());
         let layout = Layout::Compacted {
             components: requested,
         };
-        self.save_vector_components(address, requested, layout)?;
+        self.save_vector_components(address, saved, layout)?;
         self.save_cet_components(address, requested)?;
-        self.write(address + XSTATE_BV_OFFSET, 8, requested)?;
+        self.write(address + XSTATE_BV_OFFSET, 8, saved)?;
         self.write(address + XCOMP_BV_OFFSET, 8, XCOMP_BV_COMPACTED | requested)?;
         for k in 0..XSAVE_HEADER_RESERVED_QWORDS {
             self.write(address + XSAVE_HEADER_RESERVED_OFFSET + 8 * k, 8, 0)?;
@@ -951,7 +964,11 @@ mod tests {
     fn xsavec_packs_the_components_behind_the_header() {
         let (h, stop) = run(XSAVEC_RDI, fill_vector_state);
         assert_eq!(stop, Stop::Halted);
-        assert_eq!(h.read_u64(AREA + XSTATE_BV_OFFSET), ALL_COMPONENTS);
+        // PKRU is zero, its initial value, so it is left out
+        assert_eq!(
+            h.read_u64(AREA + XSTATE_BV_OFFSET),
+            ALL_COMPONENTS & !XCR0_PKRU
+        );
         assert_eq!(
             h.read_u64(AREA + XCOMP_BV_OFFSET),
             XCOMP_BV_COMPACTED | ALL_COMPONENTS
@@ -979,6 +996,53 @@ mod tests {
             COMPACT_HI16_ZMM + HI16_ZMM_STATE_SIZE + PKRU_STATE_SIZE
         );
         assert!(compacted_area_size(ALL_COMPONENTS) < enabled_area_size(ALL_COMPONENTS));
+    }
+
+    #[test]
+    fn xsavec_leaves_out_components_in_their_initial_configuration() {
+        const UNTOUCHED: u8 = 0xaa;
+        let area_size = compacted_area_size(ALL_COMPONENTS) as usize;
+        let (h, stop) = run(XSAVEC_RDI, |h| {
+            fill_vector_state(h);
+            h.cpu.ymm_hi = [0; 16];
+            h.cpu.zmm_extra = [[0; 4]; 16];
+            h.write(AREA, &vec![UNTOUCHED; area_size]);
+        });
+        assert_eq!(stop, Stop::Halted);
+        let saved = ALL_COMPONENTS & !(XCR0_AVX | XCR0_HI16_ZMM | XCR0_PKRU);
+        assert_eq!(h.read_u64(AREA + XSTATE_BV_OFFSET), saved);
+        // the offsets are still those of every requested component
+        assert_eq!(
+            h.read_u64(AREA + XCOMP_BV_OFFSET),
+            XCOMP_BV_COMPACTED | ALL_COMPONENTS
+        );
+        assert!(
+            h.read(AREA + COMPACT_AVX, 16)
+                .iter()
+                .all(|&b| b == UNTOUCHED)
+        );
+        assert!(
+            h.read(AREA + COMPACT_HI16_ZMM, 16)
+                .iter()
+                .all(|&b| b == UNTOUCHED)
+        );
+        let zmm_hi = u128::from_le_bytes(h.read(AREA + COMPACT_ZMM_HI256, 16).try_into().unwrap());
+        assert_eq!(zmm_hi, pattern(200));
+
+        // and XRSTORS of that area puts the left-out components back in their initial state
+        let image = h.read(AREA, area_size);
+        let (restored, stop) = run(XRSTORS_RDI, |h| {
+            h.cpu.xcr0 = ALL_COMPONENTS;
+            h.write(AREA, &image);
+            h.cpu.gpr[RAX] = u64::MAX;
+            h.cpu.gpr[RDX] = u64::MAX;
+            h.cpu.ymm_hi[4] = 77;
+            h.cpu.zmm_extra[2][1] = 78;
+        });
+        assert_eq!(stop, Stop::Halted);
+        assert_eq!(restored.cpu.ymm_hi, [0; 16]);
+        assert_eq!(restored.cpu.zmm_extra, [[0; 4]; 16]);
+        assert_eq!(restored.cpu.zmm_hi[7], [pattern(207), pattern(307)]);
     }
 
     #[test]

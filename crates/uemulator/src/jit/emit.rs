@@ -308,6 +308,9 @@ const VEX_BMI_ANDN: u16 = VEX_OP_FLAG | 0x2f2;
 const VEX_BMI_GROUP17: u16 = VEX_OP_FLAG | 0x2f3;
 /// mulx (VEX F2 0f38 f6); without VEX the same opcode is adcx (66) and adox (F3).
 const VEX_BMI_MULX: u16 = VEX_OP_FLAG | 0x2f6;
+/// rorx (VEX F2 0f3a f0): the one BMI2 instruction in map 3, so it has an imm8. OpenSSL's AVX2
+/// SHA-512 does every 64-bit rotate with it.
+const VEX_BMI_RORX: u16 = VEX_OP_FLAG | 0x3f0;
 const ADCX_ADOX: u16 = 0x2f6;
 /// `Insn::rep` for an F3 and an F2 prefix (also the mandatory prefixes of SSE and VEX forms).
 const PREFIX_F3: u8 = 1;
@@ -1512,9 +1515,11 @@ impl<'a> Gen<'a> {
         self.asm.uxtw(dest, dest);
     }
 
-    /// One iteration of a string instruction in `Flat32` code with 32-bit addressing (no rep
-    /// prefix): the source is DS:ESI or its override (FS and GS through `legacy_segment`), the
-    /// destination ES:EDI, flat. Both accesses happen before anything is written back, then
+    /// One iteration of a string instruction without a rep prefix, in `Flat32` code with 32-bit
+    /// addressing or in 64-bit code with 64-bit addressing (`helpers::inline_long_string`, which
+    /// keeps FS and GS out: there RSI and RDI are the addresses as they are, with no segment and
+    /// no wrap). In 32-bit code the source is DS:ESI or its override (FS and GS through
+    /// `legacy_segment`), the destination ES:EDI, flat. Both accesses happen before anything is written back, then
     /// ESI/EDI move by the element size, backwards with EFLAGS.DF set (read at run time: `cld`
     /// and `std` do not end a block, and a block runs under either), and wrap at 4 GiB. cmps and
     /// scas record `Sub` flags of the source (or the accumulator) minus the destination, as
@@ -1527,10 +1532,13 @@ impl<'a> Gen<'a> {
         let (moves, compares, stores, loads) = (0xa4..=0xa5, 0xa6..=0xa7, 0xaa..=0xab, 0xac..=0xad);
         let reads_source = moves.contains(&op) || compares.contains(&op) || loads.contains(&op);
         let uses_destination = !loads.contains(&op);
+        let wide = insn.mode == CodeMode::Long64;
         if reads_source {
             self.load_gpr(ADDRESS, RSI);
-            self.asm.uxtw(ADDRESS, ADDRESS);
-            self.legacy_segment(insn, ADDRESS);
+            if !wide {
+                self.asm.uxtw(ADDRESS, ADDRESS);
+                self.legacy_segment(insn, ADDRESS);
+            }
             self.mem_load(VALUE, size, false, insn_index, rip);
         }
         let mut stored = false;
@@ -1539,7 +1547,9 @@ impl<'a> Gen<'a> {
                 self.read_reg(VALUE, 0, false);
             }
             self.load_gpr(ADDRESS, RDI);
-            self.asm.uxtw(ADDRESS, ADDRESS);
+            if !wide {
+                self.asm.uxtw(ADDRESS, ADDRESS);
+            }
             self.mem_store(size, insn_index, rip);
             stored = true;
         } else if loads.contains(&op) {
@@ -1553,7 +1563,9 @@ impl<'a> Gen<'a> {
                 self.read_reg(SAVED_OPERAND, 0, false);
             }
             self.load_gpr(ADDRESS, RDI);
-            self.asm.uxtw(ADDRESS, ADDRESS);
+            if !wide {
+                self.asm.uxtw(ADDRESS, ADDRESS);
+            }
             self.mem_load(1, size, false, insn_index, rip);
             self.asm.mov(0, SAVED_OPERAND);
             self.compare_x0_x1(size);
@@ -1569,7 +1581,9 @@ impl<'a> Gen<'a> {
                 self.load_gpr(SCRATCH_B, register);
                 self.asm.add_imm(SCRATCH_B, SCRATCH_B, size as u32, true);
                 self.asm.sub(SCRATCH_B, SCRATCH_B, SCRATCH_A, true);
-                self.asm.uxtw(SCRATCH_B, SCRATCH_B);
+                if !wide {
+                    self.asm.uxtw(SCRATCH_B, SCRATCH_B);
+                }
                 self.store_gpr(register, SCRATCH_B);
             }
         }
@@ -3230,6 +3244,16 @@ impl<'a> Gen<'a> {
         self.live = None;
     }
 
+    /// rorx: ModRM.reg = r/m rotated right by imm8 modulo the width. No flags, so the host flags
+    /// stay as they are. A 32-bit `ror` writes a W register, which zero-extends as x86 does.
+    fn rorx(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
+        let is64 = insn.opsize == 8;
+        self.bmi_source(insn, next_rip, insn_index, rip);
+        let count = insn.imm as u32 & (8 * insn.opsize as u32 - 1);
+        self.asm.ror_imm(0, 0, count, is64);
+        self.store_gpr(insn.reg, 0);
+    }
+
     /// andn: ModRM.reg = r/m & !vvvv, flags from the result with CF and OF clear.
     fn andn(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
         let is64 = insn.opsize == 8;
@@ -4820,7 +4844,12 @@ impl<'a> Gen<'a> {
     /// them into the guest flags because rotates keep SF/ZF/PF/AF, so the host flags stop
     /// mirroring the guest's afterwards. As for shifts, a CL count that is zero after masking
     /// changes no flag and no value, but a 32-bit destination is still zero-extended. OF is
-    /// computed for every count, as in `Cpu::shift_rotate`.
+    /// computed for every count, as in `Cpu::shift_rotate`. Without `merge_flags`
+    /// (`flags_dead_after`: a later instruction of the block overwrites every flag first) the
+    /// helper is not called, and the guest's CF and OF keep their old values that nothing reads.
+    /// Only a register destination may skip it: a store can end the block right after the
+    /// rotate (a write to a page with code), where an interrupt frame or `--verify` reads the
+    /// flags.
     #[allow(clippy::too_many_arguments)]
     fn rotate(
         &mut self,
@@ -4832,6 +4861,7 @@ impl<'a> Gen<'a> {
         next_rip: u64,
         insn_index: u32,
         rip: u64,
+        merge_flags: bool,
     ) -> bool {
         let is64 = size == 8;
         let bits = 8 * size as u32;
@@ -4897,14 +4927,16 @@ impl<'a> Gen<'a> {
             self.asm.bind(skip);
         }
         let stored = self.store_dst(dst, size, true, insn_index, rip);
-        let no_flags = self.asm.label();
-        if count.is_none() {
-            self.asm.cbz(SAVED_EXTRA, no_flags, true);
+        if merge_flags {
+            let no_flags = self.asm.label();
+            if count.is_none() {
+                self.asm.cbz(SAVED_EXTRA, no_flags, true);
+            }
+            // x1 still holds the packed CF/OF.
+            self.asm.mov(0, CPU);
+            self.call(self.addrs.rotate_flags);
+            self.asm.bind(no_flags);
         }
-        // x1 still holds the packed CF/OF.
-        self.asm.mov(0, CPU);
-        self.call(self.addrs.rotate_flags);
-        self.asm.bind(no_flags);
         self.live = None;
         stored
     }
@@ -5404,6 +5436,7 @@ impl<'a> Gen<'a> {
                     next_rip,
                     insn_index,
                     rip,
+                    insn.md != 3 || !flags_dead_after(self.insns, insn_index as usize),
                 );
             }
             // rol/ror r/m, imm8 | 1 | cl at 32 and 64 bits (a zero immediate count goes to the
@@ -5426,6 +5459,7 @@ impl<'a> Gen<'a> {
                     next_rip,
                     insn_index,
                     rip,
+                    insn.md != 3 || !flags_dead_after(self.insns, insn_index as usize),
                 );
             }
             // shl/shr/sar r/m8 and r/m16 by imm8 | 1 | cl. An immediate count of zero or at least
@@ -5676,9 +5710,11 @@ impl<'a> Gen<'a> {
                 );
                 self.store_gpr(2, VALUE);
             }
-            // movs, cmps, stos, lods and scas without a rep prefix in 32-bit code
+            // movs, cmps, stos, lods and scas without a rep prefix in 32-bit code, and in 64-bit
+            // code without FS or GS
             0xa4..=0xa7 | 0xaa..=0xaf
-                if self.legacy32 && insn.rep == 0 && !insn.lock && insn.addr32 =>
+                if (self.legacy32 && insn.rep == 0 && !insn.lock && insn.addr32)
+                    || inline_long_string(&insn) =>
             {
                 is_store = self.legacy_string(&insn, insn_index, rip);
             }
@@ -5754,13 +5790,14 @@ impl<'a> Gen<'a> {
                 self.write_reg(insn.reg, false, operand_size, VALUE);
             }
             // BMI1/BMI2 (VEX.LZ, map 0f38): shlx/shrx/sarx f7 with 66/F2/F3, bzhi f5, andn f2,
-            // the blsr/blsmsk/blsi group f3, mulx f6 and bextr f7. pdep and pext go to the
-            // interpreter.
+            // the blsr/blsmsk/blsi group f3, mulx f6 and bextr f7, and rorx (map 0f3a f0). pdep
+            // and pext go to the interpreter.
             VEX_BMI_SHIFT_OR_BEXTR
             | VEX_BMI_BZHI_PEXT_PDEP
             | VEX_BMI_ANDN
             | VEX_BMI_GROUP17
             | VEX_BMI_MULX
+            | VEX_BMI_RORX
                 if insn.vex
                     && !insn.vex_l
                     && !insn.lock
@@ -5785,6 +5822,10 @@ impl<'a> Gen<'a> {
                     }
                     (VEX_BMI_ANDN, 0, false) => self.andn(&insn, next_rip, insn_index, rip),
                     (VEX_BMI_MULX, PREFIX_F2, false) => self.mulx(&insn, next_rip, insn_index, rip),
+                    // A nonzero vvvv is #UD, which the interpreter raises.
+                    (VEX_BMI_RORX, PREFIX_F2, false) if insn.vex_v == 0 => {
+                        self.rorx(&insn, next_rip, insn_index, rip)
+                    }
                     (VEX_BMI_GROUP17, 0, false)
                         if matches!(
                             insn.reg & 7,
@@ -6529,6 +6570,18 @@ impl<'a> Gen<'a> {
                 self.asm.vec_op(VEC_SMULL, 1, low, a, b);
                 self.asm.vec_op(VEC_SMULL | VEC_HIGH_HALF, 1, high, a, b);
                 self.asm.vec_op(VEC_ADDP, 2, a, low, high);
+            }
+            VectorOp::ShuffleBytes => {
+                // x86 zeroes a byte whose index has bit 7 set and otherwise uses bits 3:0; `tbl`
+                // zeroes any index past 15. Masking the indices with 0x8f gives both: one with
+                // bit 7 set stays at 128 or more.
+                const SHUFFLE_INDEX_BITS: u64 = 0x8f8f_8f8f_8f8f_8f8f;
+                let literal = self
+                    .asm
+                    .literal_pair(SHUFFLE_INDEX_BITS, SHUFFLE_INDEX_BITS);
+                self.asm.ldr_q_literal(low, literal);
+                self.asm.vec_op(VEC_AND, 0, low, b, low);
+                self.asm.tbl(a, a, low);
             }
             VectorOp::PackSigned | VectorOp::PackUnsigned => {
                 let narrow = if op == VectorOp::PackSigned {

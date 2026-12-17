@@ -391,7 +391,7 @@ fn shuffle_pair_is_lane_local(shuffle: &Shuffle, lane: usize) -> bool {
 /// `first op second` into the first, as the guest names them: pandn is `!first & second` on both.
 fn lane_alu_instruction(op: VectorOp, lane_log2: u32) -> Option<HostVectorInstruction> {
     use HostVectorInstruction::{Map38, Sse2};
-    use VectorIsa::{Sse41, Sse42};
+    use VectorIsa::{Sse41, Sse42, Ssse3};
     let by_lane = |instructions: [Option<HostVectorInstruction>; 4]| {
         instructions.get(lane_log2 as usize).copied().flatten()
     };
@@ -503,6 +503,8 @@ fn lane_alu_instruction(op: VectorOp, lane_log2: u32) -> Option<HostVectorInstru
             None,
         ]),
         VectorOp::MoveMask => None,
+        // The host's pshufb is the guest's, lane for lane.
+        VectorOp::ShuffleBytes => Some(Map38(Ssse3, OPCODE38_PSHUFB)),
     }
 }
 // `Seg` is not `repr(C)`; `offset_of!` and `size_of` still report the real layout.
@@ -765,6 +767,9 @@ const VEX_BMI_ANDN: u16 = VEX_OP_FLAG | 0x2f2;
 const VEX_BMI_GROUP17: u16 = VEX_OP_FLAG | 0x2f3;
 /// mulx (VEX F2 0f38 f6); without VEX the same opcode is adcx (66) and adox (F3).
 const VEX_BMI_MULX: u16 = VEX_OP_FLAG | 0x2f6;
+/// rorx (VEX F2 0f3a f0): the one BMI2 instruction in map 3, so it has an imm8. OpenSSL's AVX2
+/// SHA-512 does every 64-bit rotate with it.
+const VEX_BMI_RORX: u16 = VEX_OP_FLAG | 0x3f0;
 const ADCX_ADOX: u16 = 0x2f6;
 /// `Insn::rep` for an F3 and an F2 prefix (also the mandatory prefixes of SSE and VEX forms).
 const PREFIX_F3: u8 = 1;
@@ -2440,7 +2445,8 @@ impl<'a> Gen<'a> {
     /// is undefined for counts other than 1, while `Cpu::shift_rotate` defines it for every count.
     /// The packed word rides in `OPERAND` through the destination store, as for `shift`, with
     /// `SHIFT_APPLIED` telling a CL count that is zero after masking, which changes no flag and no
-    /// value (the destination is still written: a 32-bit register zero-extends).
+    /// value (the destination is still written: a 32-bit register zero-extends). Without
+    /// `merge_flags` (`flags_dead_after`) the helper is not called, as on aarch64.
     #[allow(clippy::too_many_arguments)]
     fn rotate(
         &mut self,
@@ -2452,6 +2458,7 @@ impl<'a> Gen<'a> {
         next: u64,
         insn_index: u32,
         rip: u64,
+        merge_flags: bool,
     ) -> bool {
         let is64 = size == 8;
         let bits = 8 * size;
@@ -2515,17 +2522,19 @@ impl<'a> Gen<'a> {
             self.a.bind(merge);
         }
         let stored = self.store_dst(dst, size, true, insn_index, rip);
-        let unchanged = self.a.label();
-        if count.is_none() {
-            self.a.test_ri(OPERAND, SHIFT_APPLIED, false);
-            self.a.jcc(E, unchanged);
+        if merge_flags {
+            let unchanged = self.a.label();
+            if count.is_none() {
+                self.a.test_ri(OPERAND, SHIFT_APPLIED, false);
+                self.a.jcc(E, unchanged);
+            }
+            // `OPERAND` is `ARGS[0]` on Win64: it moves out before `CPU` moves in.
+            self.a.mov_rr(ARGS[1], OPERAND, false);
+            self.a.alu_ri(AND, ARGS[1], CF_OF_MASK, false);
+            self.a.mov_rr(ARGS[0], CPU, true);
+            self.call(self.addrs.rotate_flags);
+            self.a.bind(unchanged);
         }
-        // `OPERAND` is `ARGS[0]` on Win64: it moves out before `CPU` moves in.
-        self.a.mov_rr(ARGS[1], OPERAND, false);
-        self.a.alu_ri(AND, ARGS[1], CF_OF_MASK, false);
-        self.a.mov_rr(ARGS[0], CPU, true);
-        self.call(self.addrs.rotate_flags);
-        self.a.bind(unchanged);
         self.live = false;
         stored
     }
@@ -2577,6 +2586,50 @@ impl<'a> Gen<'a> {
             )),
             _ => None,
         }
+    }
+
+    /// One movs, stos or lods without a rep prefix in 64-bit code (`helpers::inline_long_string`):
+    /// [rsi] is read and [rdi] written through the TLB, then RSI/RDI move by the element size,
+    /// backwards under EFLAGS.DF (read at run time: `cld` and `std` do not end a block). Both
+    /// accesses happen before either register moves, so a fault leaves them as they were. Returns
+    /// whether it stored.
+    fn long_string(&mut self, insn: &Insn, insn_index: u32, rip: u64) -> bool {
+        let size = string_element_size(insn);
+        let (moves, stores) = (
+            matches!(insn.op, 0xa4 | 0xa5),
+            matches!(insn.op, 0xaa | 0xab),
+        );
+        let step = SCRATCH_C;
+        if !stores {
+            self.read_reg(ADDR, GUEST_RSI, false, 8);
+            self.mem_load(VALUE, size, false, insn_index, rip);
+        }
+        if moves || stores {
+            if stores {
+                self.read_reg(VALUE, GUEST_RAX, false, size);
+            }
+            self.read_reg(ADDR, GUEST_RDI, false, 8);
+            self.mem_store(size, insn_index, rip);
+        } else {
+            self.write_reg(GUEST_RAX, false, size, VALUE);
+        }
+        // step = 2 * size * DF, subtracted after adding size
+        self.a.ld(step, mem(CPU, EFLAGS));
+        self.a.shift_ri(SHR, step, DF.trailing_zeros() as u8, true);
+        self.a.alu_ri(AND, step, 1, true);
+        self.a
+            .shift_ri(SHL, step, size.trailing_zeros() as u8 + 1, true);
+        for (register, used) in [(GUEST_RSI, !stores), (GUEST_RDI, moves || stores)] {
+            if used {
+                self.read_reg(SCRATCH_D, register, false, 8);
+                self.a.alu_ri(ADD, SCRATCH_D, size as i32, true);
+                self.a.alu_rr(SUB, SCRATCH_D, step, true);
+                self.write_reg(register, false, 8, SCRATCH_D);
+            }
+        }
+        // The shifts and the arithmetic clobbered the host flags.
+        self.live = false;
+        moves || stores
     }
 
     /// `rep movs` and `rep stos` (`helpers::inline_rep_string`) whose rcx elements all lie in
@@ -3394,6 +3447,18 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
+    /// rorx: ModRM.reg = r/m rotated right by imm8 modulo the width, no guest flags. The host
+    /// `ror` stands in for the host's own rorx (BMI2, which this backend does not assume); a
+    /// 32-bit one zero-extends as x86 does.
+    fn rorx(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
+        self.bmi_source(insn, next, insn_index, rip);
+        let count = insn.imm as u8 & (8 * insn.opsize - 1);
+        self.a.shift_ri(ROR, ACC, count, insn.opsize == 8);
+        self.st_gpr(insn.reg, ACC);
+        // The rotate clobbered the host flags.
+        self.live = false;
+    }
+
     /// andn: ModRM.reg = r/m & !vvvv, flags from the result with CF and OF clear.
     fn andn(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
         self.bmi_source(insn, next, insn_index, rip);
@@ -3809,6 +3874,11 @@ impl<'a> Gen<'a> {
                 self.rep_string(&insn, insn_index, rip);
                 store = true;
             }
+            // movs, stos and lods without rep in 64-bit code without FS or GS (cmps and scas stay
+            // with the interpreter here)
+            0xa4 | 0xa5 | 0xaa..=0xad if inline_long_string(&insn) => {
+                store = self.long_string(&insn, insn_index, rip);
+            }
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg,
             // bts/btr/btc imm8), xchg with memory (always locked), and cmpxchg/xadd with memory
             // without one, at every operand size
@@ -4109,6 +4179,7 @@ impl<'a> Gen<'a> {
                     next,
                     insn_index,
                     rip,
+                    insn.md != 3 || !flags_dead_after(self.insns, insn_index as usize),
                 );
             }
             // rol/ror r/m, imm8 | 1 | cl at 32 and 64 bits (a zero immediate count goes to the
@@ -4131,6 +4202,7 @@ impl<'a> Gen<'a> {
                     next,
                     insn_index,
                     rip,
+                    insn.md != 3 || !flags_dead_after(self.insns, insn_index as usize),
                 );
             }
             // shl/shr/sar r/m, imm8 | 1 | cl at 32 and 64 bits (/6 is the alias of /4). A zero
@@ -4379,13 +4451,14 @@ impl<'a> Gen<'a> {
                 self.popcnt(&insn, next, insn_index, rip);
             }
             // BMI1/BMI2 (VEX.LZ, map 0f38): shlx/shrx/sarx f7 with 66/F2/F3, bzhi f5, andn f2,
-            // the blsr/blsmsk/blsi group f3, mulx f6 and bextr f7. pdep and pext go to the
-            // interpreter.
+            // the blsr/blsmsk/blsi group f3, mulx f6 and bextr f7, and rorx (map 0f3a f0). pdep
+            // and pext go to the interpreter.
             VEX_BMI_SHIFT_OR_BEXTR
             | VEX_BMI_BZHI_PEXT_PDEP
             | VEX_BMI_ANDN
             | VEX_BMI_GROUP17
             | VEX_BMI_MULX
+            | VEX_BMI_RORX
                 if insn.vex
                     && !insn.vex_l
                     && !insn.lock
@@ -4408,6 +4481,10 @@ impl<'a> Gen<'a> {
                     }
                     (VEX_BMI_ANDN, 0, false) => self.andn(&insn, next, insn_index, rip),
                     (VEX_BMI_MULX, PREFIX_F2, false) => self.mulx(&insn, next, insn_index, rip),
+                    // A nonzero vvvv is #UD, which the interpreter raises.
+                    (VEX_BMI_RORX, PREFIX_F2, false) if insn.vex_v == 0 => {
+                        self.rorx(&insn, next, insn_index, rip)
+                    }
                     (VEX_BMI_GROUP17, 0, false)
                         if matches!(
                             insn.reg & 7,

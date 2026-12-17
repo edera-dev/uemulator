@@ -317,9 +317,62 @@ pub(crate) struct TlbEntry {
     pub tag_x: u64,
 }
 
-/// How many large leaves `Cpu::large_pages` remembers. A real core has 32 2 MiB/4 MiB entries;
-/// a miss scans all of them, so this stays small.
-pub(crate) const LARGE_PAGE_CACHE_ENTRIES: usize = 8;
+/// How many 2 MiB leaves `Cpu::large_pages` remembers, direct-mapped by 2 MiB region
+/// (`large_page_slot`): 64 cover 128 MiB. Eight in a round-robin list thrashed on a random walk
+/// over 64 MiB of transparent huge pages, so 75% of TLB misses walked
+/// (`docs/plans/45-qemu-tcg-bench.md`).
+pub(crate) const LARGE_PAGE_DIRECT_ENTRIES: usize = 64;
+
+/// 1 GiB leaves, after the direct-mapped ones, replaced round robin and scanned on a miss there:
+/// one of them covers 512 slots' worth, so a few serve a whole direct map.
+pub(crate) const GIANT_PAGE_ENTRIES: usize = 4;
+
+pub(crate) const LARGE_PAGE_CACHE_ENTRIES: usize = LARGE_PAGE_DIRECT_ENTRIES + GIANT_PAGE_ENTRIES;
+
+/// log2 of the region a direct-mapped `Cpu::large_pages` slot covers: a 2 MiB leaf.
+pub(crate) const LARGE_PAGE_SLOT_SHIFT: u32 = 21;
+
+/// The direct-mapped `Cpu::large_pages` slot for `linear`.
+#[inline]
+pub(crate) fn large_page_slot(linear: u64) -> usize {
+    (linear >> LARGE_PAGE_SLOT_SHIFT) as usize % LARGE_PAGE_DIRECT_ENTRIES
+}
+
+/// How many 2 MiB regions `Cpu::page_tables` remembers the page table of, direct-mapped by
+/// region number. 64 cover 128 MiB; a core's PDE cache has around 32 entries.
+pub(crate) const PAGE_TABLE_CACHE_ENTRIES: usize = 64;
+
+/// A paging-structure cache entry (SDM 4.10.3): the page table (the level-1 table, whose entries
+/// map 4 KiB pages) behind a 2 MiB region of linear addresses, with the permissions every level
+/// above it allows, as one long-mode walk found them. A TLB miss on a 4 KiB page in the region
+/// then reads only its leaf entry instead of four or five. A guest that touches more 4 KiB
+/// pages than the soft TLB covers (4096 entries, 16 MiB) misses on almost every access: a random
+/// walk over 64 MiB with transparent huge pages off went from 2.76 s to 2.52 s with it
+/// (`docs/plans/45-qemu-tcg-bench.md`).
+///
+/// Hardware may keep these entries after the guest changes a PML4E, PDPTE or PDE, until a CR3
+/// write, INVLPG (which drops all of them, whatever its address) or INVPCID: x86 software must
+/// flush after changing a non-leaf entry, so a guest cannot tell this cache from a core's. The
+/// upper levels' Accessed bits were set by the walk that filled it. Only present, non-leaf PDEs
+/// are cached, never under nested paging or PAE. A WRMSR to EFER flushes nothing, so an entry
+/// also records EFER.NXE: with NXE clear an upper level's NX bit is reserved and must fault.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PageTableCacheEntry {
+    /// `linear >> PAGE_TABLE_REGION_SHIFT` of the region.
+    pub region: u64,
+    /// Physical address of the page table.
+    pub table: u64,
+    /// `Cpu::page_table_generation` when it was filled; any other value means empty.
+    pub generation: u32,
+    pub writable: bool,
+    pub user_allowed: bool,
+    pub no_execute: bool,
+    /// EFER.NXE when it was filled; a hit needs the same.
+    pub nxe: bool,
+}
+
+/// log2 of the linear range one page table maps (512 entries of 4 KiB).
+pub(crate) const PAGE_TABLE_REGION_SHIFT: u32 = 21;
 
 /// A 2 MiB or 1 GiB leaf the page walker has already validated, so a TLB miss on any other 4 KiB
 /// page inside it needs no walk. This is the large-page half of a hardware TLB: the soft TLB
@@ -838,13 +891,21 @@ pub(crate) struct Cpu {
     /// This vCPU is inside `with_exclusive`; a nested request runs in place.
     #[snapshot(skip)]
     pub in_exclusive: bool,
-    /// Large leaves behind the soft TLB (see `LargePage`), replaced round robin from
-    /// `large_page_next`. Last in the struct: generated code never reads it, and the fields it
-    /// does read must stay within their short load offsets.
+    /// Large leaves behind the soft TLB (see `LargePage`): 2 MiB ones at `large_page_slot`,
+    /// 1 GiB ones round robin from `giant_page_next` after them. Near the end of the struct:
+    /// generated code never reads it, and the fields it does read must stay within their short
+    /// load offsets.
     #[snapshot(skip)]
     pub large_pages: [LargePage; LARGE_PAGE_CACHE_ENTRIES],
     #[snapshot(skip)]
-    pub large_page_next: usize,
+    pub giant_page_next: usize,
+    /// The paging-structure cache (`PageTableCacheEntry`), direct-mapped by region. Valid
+    /// entries carry `page_table_generation`, which every flush bumps, so a flush costs nothing.
+    /// Restore flushes the TLB, which empties it.
+    #[snapshot(skip)]
+    pub page_tables: [PageTableCacheEntry; PAGE_TABLE_CACHE_ENTRIES],
+    #[snapshot(skip)]
+    pub page_table_generation: u32,
     /// The machine's debugger, when it has one (`MachineConfig::gdb_stub`). Host-side.
     #[snapshot(skip)]
     pub debugger: Option<Arc<crate::gdb::DebugLink>>,
@@ -1176,7 +1237,9 @@ impl Cpu {
             jit: None,
             tlb_active_base: 0,
             large_pages: [LARGE_PAGE_EMPTY; LARGE_PAGE_CACHE_ENTRIES],
-            large_page_next: 0,
+            giant_page_next: 0,
+            page_tables: [PageTableCacheEntry::default(); PAGE_TABLE_CACHE_ENTRIES],
+            page_table_generation: 1,
             debugger: None,
             gdb: Default::default(),
             ordered_memory: false,

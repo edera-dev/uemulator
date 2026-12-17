@@ -130,6 +130,29 @@ const MULX: &[(&str, &[u8])] = &[
     ),
 ];
 
+/// rorx: both widths, counts of 0, 1 and past the width (masked), a memory source, an extended
+/// register, and a guest flag that has to survive it.
+const RORX: &[(&str, &[u8])] = &[
+    ("rorx rax, rcx, 5", &[0xc4, 0xe3, 0xfb, 0xf0, 0xc1, 0x05]),
+    ("rorx eax, ecx, 3", &[0xc4, 0xe3, 0x7b, 0xf0, 0xc1, 0x03]),
+    ("rorx rdx, rbx, 0", &[0xc4, 0xe3, 0xfb, 0xf0, 0xd3, 0x00]),
+    ("rorx edx, ebx, 33", &[0xc4, 0xe3, 0x7b, 0xf0, 0xd3, 0x21]),
+    ("rorx rsi, rdi, 65", &[0xc4, 0xe3, 0xfb, 0xf0, 0xf7, 0x41]),
+    ("rorx r13, r14, 14", &[0xc4, 0x43, 0xfb, 0xf0, 0xee, 0x0e]),
+    ("rorx rax, [rbx], 18", &[0xc4, 0xe3, 0xfb, 0xf0, 0x03, 0x12]),
+    (
+        "rorx ecx, [rbx+4], 7",
+        &[0xc4, 0xe3, 0x7b, 0xf0, 0x4b, 0x04, 0x07],
+    ),
+    // cmp rax, rbx; rorx rsi, rdi, 41; jb +2; inc ecx (the flags of the cmp survive)
+    (
+        "flags survive",
+        &[
+            0x48, 0x39, 0xd8, 0xc4, 0xe3, 0xfb, 0xf0, 0xf7, 0x29, 0x72, 0x02, 0xff, 0xc1,
+        ],
+    ),
+];
+
 /// movd/movq between xmm and general registers or memory.
 const MOVD: &[(&str, &[u8])] = &[
     ("movq xmm1, rax", &[0x66, 0x48, 0x0f, 0x6e, 0xc8]),
@@ -159,6 +182,63 @@ fn mulx_matches_the_interpreter() {
     run_table(MULX);
 }
 
+/// Rotates whose CF and OF a later register-only instruction of the block replaces
+/// (`flags_dead_after`), so the generators skip the flag merge, beside ones whose flags are read
+/// first or reach the end of the block.
+const ROTATES_BEFORE_A_FLAG_WRITER: &[(&str, &[u8])] = &[
+    ("rol eax, 7; xor ecx, edx", &[0xc1, 0xc0, 0x07, 0x31, 0xd1]),
+    (
+        "ror rax, cl; add rbx, rsi",
+        &[0x48, 0xd3, 0xc8, 0x48, 0x01, 0xf3],
+    ),
+    (
+        "rol word [rbx], 3; sub eax, eax",
+        &[0x66, 0xc1, 0x03, 0x03, 0x29, 0xc0],
+    ),
+    (
+        "rol eax, 5; mov ebx, ecx; and eax, edx",
+        &[0xc1, 0xc0, 0x05, 0x89, 0xcb, 0x21, 0xd0],
+    ),
+    ("ror bl, 1; cmp eax, ebx", &[0xd0, 0xcb, 0x39, 0xd8]),
+    // adc reads the rotate's CF before the xor writes it
+    (
+        "rol eax, 3; adc ebx, ecx; xor ecx, edx",
+        &[0xc1, 0xc0, 0x03, 0x11, 0xcb, 0x31, 0xd1],
+    ),
+    // a memory xor can fault, and the fault frame holds the rotate's flags
+    (
+        "rol eax, 3; xor [rbx], eax; xor ecx, edx",
+        &[0xc1, 0xc0, 0x03, 0x31, 0x03, 0x31, 0xd1],
+    ),
+    (
+        "rol rax, 9 at the end of the block",
+        &[0x48, 0xc1, 0xc0, 0x09],
+    ),
+];
+
+#[test]
+fn rotates_whose_flags_are_overwritten_match_the_interpreter() {
+    run_table(ROTATES_BEFORE_A_FLAG_WRITER);
+}
+
+#[test]
+fn rorx_matches_the_interpreter() {
+    run_table(RORX);
+}
+
+/// vvvv other than 1111 is #UD; the inline path must leave that to the interpreter.
+#[test]
+fn rorx_with_a_vvvv_register_faults_like_the_interpreter() {
+    // rorx rax, rcx, 5 with VEX.vvvv = 0001 (stored inverted, 1110)
+    let code = warmed(&[0xc4, 0xe3, 0xf3, 0xf0, 0xc1, 0x05, 0xf4]);
+    let result = run_checked(&code, |harness| setup(harness, 1));
+    assert!(
+        matches!(result.interpreter_stop, Stop::Fault { vector: 6, .. }),
+        "{:?}",
+        result.interpreter_stop
+    );
+}
+
 #[test]
 fn movd_matches_the_interpreter() {
     run_table(MOVD);
@@ -186,10 +266,16 @@ fn movd_without_osfxsr_faults_like_the_interpreter() {
 #[test]
 #[cfg(feature = "jit")]
 fn the_new_forms_run_without_the_interpreter() {
-    let single: Vec<&[u8]> = [HIGH_BYTE_EXTENDS, &MULX[..4], MOVD, &CARRY_CHAINS[..4]]
-        .iter()
-        .flat_map(|table| table.iter().map(|(_, code)| *code))
-        .collect();
+    let single: Vec<&[u8]> = [
+        HIGH_BYTE_EXTENDS,
+        &MULX[..4],
+        &RORX[..8],
+        MOVD,
+        &CARRY_CHAINS[..4],
+    ]
+    .iter()
+    .flat_map(|table| table.iter().map(|(_, code)| *code))
+    .collect();
     assert_lowered(&single);
 }
 
@@ -1735,4 +1821,75 @@ fn mmx_instructions_match_the_interpreter() {
 fn mmx_instructions_run_without_the_interpreter() {
     let forms: Vec<&[u8]> = MMX.iter().map(|(_, code)| *code).collect();
     assert_lowered(&forms);
+}
+
+/// lea rsi, [rbx + 0x10]; lea rdi, [rbx + 0x43]: both in the page `WARM_TLB` filled, the
+/// destination misaligned for every element size.
+const STRING_POINTERS: &[u8] = &[0x48, 0x8d, 0x73, 0x10, 0x48, 0x8d, 0x7b, 0x43];
+
+/// movs, stos, lods, cmps and scas without a rep prefix in 64-bit code, at every element size,
+/// forwards and (std ... cld) backwards. musl's `memcpy` copies its head and tail with these.
+const BARE_STRINGS: &[(&str, &[u8])] = &[
+    ("movsb", &[0xa4]),
+    ("movsw", &[0x66, 0xa5]),
+    ("movsd", &[0xa5]),
+    ("movsq", &[0x48, 0xa5]),
+    ("stosb", &[0xaa]),
+    ("stosw", &[0x66, 0xab]),
+    ("stosd", &[0xab]),
+    ("stosq", &[0x48, 0xab]),
+    ("lodsb", &[0xac]),
+    ("lodsw", &[0x66, 0xad]),
+    ("lodsd", &[0xad]),
+    ("lodsq", &[0x48, 0xad]),
+    ("cmpsb", &[0xa6]),
+    ("cmpsq", &[0x48, 0xa7]),
+    ("scasb", &[0xae]),
+    ("scasd", &[0xaf]),
+];
+
+#[test]
+fn bare_string_instructions_match_the_interpreter() {
+    for (name, code) in BARE_STRINGS {
+        let forwards = [STRING_POINTERS, code, code, code].concat();
+        let backwards = [STRING_POINTERS, STD, code, code, &[0xfc]].concat();
+        // A ds override is no override in 64-bit code; an es one on the source is the same.
+        let overridden = [STRING_POINTERS, &[0x3e], code, &[0x26], code].concat();
+        // A page boundary between the two accesses: rsi just below the next page of rbx's.
+        let mut straddle = vec![0x48, 0x8d, 0xb3, 0xfe, 0x0f, 0x00, 0x00]; // lea rsi, [rbx + 0xffe]
+        straddle.extend_from_slice(&[0x48, 0x8d, 0x7b, 0x08]); // lea rdi, [rbx + 8]
+        straddle.extend_from_slice(code);
+        run_table(&[
+            (name, &forwards),
+            (name, &backwards),
+            (name, &overridden),
+            (name, &straddle),
+        ]);
+    }
+}
+
+/// A source that faults (rsi unmapped) leaves rsi, rdi and the destination as they were.
+#[test]
+fn a_faulting_bare_movs_matches_the_interpreter() {
+    for code in [&[0xa4][..], &[0x48, 0xa5], &[0xac]] {
+        let result = run_checked(&warmed(&[code, &[0xf4][..]].concat()), |harness| {
+            setup(harness, 1);
+            harness.cpu.gpr[6] = 0x7fff_ffff_f000;
+        });
+        assert!(matches!(result.interpreter_stop, Stop::Fault { .. }));
+    }
+}
+
+/// A gs override is left to the interpreter (its base would have to be added), and matches it.
+#[test]
+fn a_bare_movs_with_a_gs_override_matches_the_interpreter() {
+    run_table(&[("gs movsb", &[STRING_POINTERS, &[0x65, 0xa4]].concat())]);
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn bare_string_instructions_run_without_the_interpreter() {
+    // cmps and scas are inline on aarch64 and WebAssembly only.
+    let forms: Vec<&[u8]> = BARE_STRINGS[..12].iter().map(|(_, code)| *code).collect();
+    assert_lowered_after(STRING_POINTERS, &forms);
 }

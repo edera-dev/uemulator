@@ -315,6 +315,9 @@ const VEX_BMI_ANDN: u16 = VEX_OP_FLAG | 0x2f2;
 const VEX_BMI_GROUP17: u16 = VEX_OP_FLAG | 0x2f3;
 /// mulx (with F2; the other prefixes are not instructions there).
 const VEX_BMI_MULX: u16 = VEX_OP_FLAG | 0x2f6;
+/// rorx (VEX F2 0f3a f0): the one BMI2 instruction in map 3, so it has an imm8. OpenSSL's AVX2
+/// SHA-512 does every 64-bit rotate with it.
+const VEX_BMI_RORX: u16 = VEX_OP_FLAG | 0x3f0;
 /// The same opcode without VEX: adcx with 66, adox with F3.
 const ADCX_ADOX: u16 = 0x2f6;
 /// `Insn::rep` of an F3 prefix.
@@ -1473,6 +1476,18 @@ impl<'a> Gen<'a> {
                 } else {
                     simd::I64X2_EXTMUL_LOW_I32X4_U
                 });
+            }
+            VectorOp::ShuffleBytes => {
+                // i8x16.swizzle zeroes any index of 16 or more, x86 only one with bit 7 set
+                // (using bits 3:0 otherwise): masking with 0x8f makes the two agree.
+                const SHUFFLE_INDEX_BITS: i32 = 0x8f;
+                self.c
+                    .local_get(VECTOR_FIRST)
+                    .local_get(VECTOR_SECOND)
+                    .i32_const(SHUFFLE_INDEX_BITS)
+                    .simd(simd::I8X16_SPLAT)
+                    .simd(simd::V128_AND)
+                    .simd(simd::I8X16_SWIZZLE);
             }
             _ => unreachable!("{operation:?} at {lane_log2} is not lowered (`lane_form_inline`)"),
         }
@@ -3648,8 +3663,9 @@ impl<'a> Gen<'a> {
             .local_set(ADDR);
     }
 
-    /// One iteration of a string instruction in `Flat32` code with 32-bit addressing and no rep
-    /// prefix, as `emit::Gen::legacy_string` does: the source DS:ESI (FS and GS through
+    /// One iteration of a string instruction without a rep prefix, in `Flat32` code with 32-bit
+    /// addressing or in 64-bit code (`helpers::inline_long_string`: RSI and RDI as they are, no
+    /// segment, no wrap), as `emit::Gen::legacy_string` does. In 32-bit code: the source DS:ESI (FS and GS through
     /// `legacy_segment`), the destination ES:EDI, both accessed before ESI and EDI move by the
     /// element size, backwards under EFLAGS.DF (read at run time), wrapping at 4 GiB. cmps and
     /// scas record `Sub` flags of the source (or accumulator) minus the destination. Returns
@@ -3660,10 +3676,14 @@ impl<'a> Gen<'a> {
         let (moves, compares, stores, loads) = (0xa4..=0xa5, 0xa6..=0xa7, 0xaa..=0xab, 0xac..=0xad);
         let reads_source = moves.contains(&op) || compares.contains(&op) || loads.contains(&op);
         let uses_destination = !loads.contains(&op);
+        let wide = insn.mode == CodeMode::Long64;
+        let address_size = if wide { 8 } else { 4 };
         if reads_source {
-            self.read_reg(GUEST_RSI, false, 4);
+            self.read_reg(GUEST_RSI, false, address_size);
             self.c.local_set(ADDR);
-            self.legacy_segment(insn);
+            if !wide {
+                self.legacy_segment(insn);
+            }
             self.mem_load(size, false, index, rip, false);
             self.c.local_set(VALUE);
         }
@@ -3673,7 +3693,7 @@ impl<'a> Gen<'a> {
                 self.read_reg(GUEST_RAX, false, size);
                 self.c.local_set(VALUE);
             }
-            self.read_reg(GUEST_RDI, false, 4);
+            self.read_reg(GUEST_RDI, false, address_size);
             self.c.local_set(ADDR);
             self.mem_store(size, VALUE, index, rip, false);
             stored = true;
@@ -3685,7 +3705,7 @@ impl<'a> Gen<'a> {
                 self.read_reg(GUEST_RAX, false, size);
                 self.c.local_set(VALUE);
             }
-            self.read_reg(GUEST_RDI, false, 4);
+            self.read_reg(GUEST_RDI, false, address_size);
             self.c.local_set(ADDR);
             self.mem_load(size, false, index, rip, false);
             self.c.local_set(RHS);
@@ -3717,10 +3737,11 @@ impl<'a> Gen<'a> {
                     .i64_const(size as i64)
                     .op(op::I64_ADD)
                     .local_get(SCRATCH)
-                    .op(op::I64_SUB)
-                    .i64_const(LOW_DWORD)
-                    .op(op::I64_AND)
-                    .local_set(SCRATCH_B);
+                    .op(op::I64_SUB);
+                if !wide {
+                    self.c.i64_const(LOW_DWORD).op(op::I64_AND);
+                }
+                self.c.local_set(SCRATCH_B);
                 self.write_reg(register, false, 8, SCRATCH_B);
             }
         }
@@ -6592,6 +6613,26 @@ impl<'a> Gen<'a> {
         self.flags = None;
     }
 
+    /// rorx: ModRM.reg = r/m rotated right by imm8 modulo the width. No flags, so the fused
+    /// locals stay as they are. A 32-bit rotate has to be an i32 one: i64.rotr would bring the
+    /// low bits round into bits 63:32.
+    fn rorx(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
+        let size = insn.opsize;
+        let count = insn.imm & (8 * size as i64 - 1);
+        self.bmi_source(insn, next, index, rip);
+        if size == 8 {
+            self.c.i64_const(count).op(op::I64_ROTR);
+        } else {
+            self.c
+                .op(op::I32_WRAP_I64)
+                .i32_const(count as i32)
+                .op(op::I32_ROTR)
+                .op(op::I64_EXTEND_I32_U);
+        }
+        self.c.local_set(VALUE);
+        self.write_reg(insn.reg, false, 8, VALUE);
+    }
+
     /// andn: ModRM.reg = r/m & !vvvv, flags from the result with CF and OF clear.
     fn andn(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
         let size = insn.opsize;
@@ -7042,7 +7083,8 @@ impl<'a> Gen<'a> {
     /// wrote them can tell, so with `merge_flags` CF and OF are packed (CF in bit 0, OF in bit 1,
     /// OF for every count as `Cpu::shift_rotate` computes it) for `helper_set_rotate_flags`, which
     /// merges them after the store succeeded. Without it (`flags_dead_after`: a later instruction
-    /// of the block overwrites every flag) the flags are not computed at all. A rotate whose block
+    /// of the block overwrites every flag, and the destination is a register, since a store can
+    /// end the block) the flags are not computed at all. A rotate whose block
     /// ends right after it (`rol; jmp`, Linux's PV start-up runs 134M of them) needs the merge:
     /// the successor, an interrupt frame or `--verify` may look.
     #[allow(clippy::too_many_arguments)]
@@ -7679,7 +7721,7 @@ impl<'a> Gen<'a> {
                     next,
                     k,
                     rip,
-                    !flags_dead_after(self.insns, index),
+                    insn.md != 3 || !flags_dead_after(self.insns, index),
                 );
             }
             // rol/ror at 32 and 64 bits; CF and OF are merged into the flags by a helper unless
@@ -7702,7 +7744,7 @@ impl<'a> Gen<'a> {
                     next,
                     k,
                     rip,
-                    !flags_dead_after(self.insns, index),
+                    insn.md != 3 || !flags_dead_after(self.insns, index),
                 );
             }
             // shl/shr/sar r/m8 and r/m16 by imm8 | 1 | cl. An immediate count of zero or at least
@@ -7870,12 +7912,14 @@ impl<'a> Gen<'a> {
                 );
             }
             // BMI1/BMI2 (VEX.LZ, map 0f38): shlx/shrx/sarx f7 with 66/F2/F3, bzhi f5, andn f2,
-            // the blsr/blsmsk/blsi group f3 and bextr f7. pdep and pext go to the interpreter.
+            // the blsr/blsmsk/blsi group f3 and bextr f7, and rorx (map 0f3a f0). pdep and pext
+            // go to the interpreter.
             VEX_BMI_SHIFT_OR_BEXTR
             | VEX_BMI_BZHI_PEXT_PDEP
             | VEX_BMI_ANDN
             | VEX_BMI_GROUP17
             | VEX_BMI_MULX
+            | VEX_BMI_RORX
                 if insn.vex && !insn.vex_l && plain && (osz == 4 || osz == 8) =>
             {
                 match (insn.op, insn.rep, insn.p66) {
@@ -7892,6 +7936,10 @@ impl<'a> Gen<'a> {
                     (VEX_BMI_SHIFT_OR_BEXTR, 0, false) => self.bextr(&insn, next, k, rip),
                     (VEX_BMI_ANDN, 0, false) => self.andn(&insn, next, k, rip),
                     (VEX_BMI_MULX, PREFIX_F2, false) => self.mulx(&insn, next, k, rip),
+                    // A nonzero vvvv is #UD, which the interpreter raises.
+                    (VEX_BMI_RORX, PREFIX_F2, false) if insn.vex_v == 0 => {
+                        self.rorx(&insn, next, k, rip)
+                    }
                     (VEX_BMI_GROUP17, 0, false)
                         if matches!(
                             insn.reg & 7,
@@ -8278,9 +8326,11 @@ impl<'a> Gen<'a> {
                 self.inlined += 1;
                 return true;
             }
-            // movs, cmps, stos, lods and scas without rep in 32-bit code (`legacy_string`)
+            // movs, cmps, stos, lods and scas without rep in 32-bit code, and in 64-bit code
+            // without FS or GS (`legacy_string`)
             0xa4..=0xa7 | 0xaa..=0xaf
-                if self.legacy32 && insn.rep == 0 && !insn.lock && insn.addr32 =>
+                if (self.legacy32 && insn.rep == 0 && !insn.lock && insn.addr32)
+                    || inline_long_string(&insn) =>
             {
                 store = self.legacy_string(&insn, k, rip);
             }
@@ -8722,6 +8772,7 @@ fn lane_form_inline(form: &EvexForm) -> bool {
                     op,
                     VectorOp::MultiplyEvenSigned | VectorOp::MultiplyEvenUnsigned
                 ) && lane_log2 == 3)
+                || op == VectorOp::ShuffleBytes
         }
         EvexKind::Shift {
             shift,
