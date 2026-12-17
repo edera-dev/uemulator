@@ -434,3 +434,27 @@ fn fences_are_nops() {
         }
     }
 }
+
+/// A register-only ALU instruction's flag record can wait in the aarch64 generator until
+/// something needs it in `Cpu` (`Gen::pending_flags`). A pair of pushes or pops takes one
+/// probe for both, and on a miss runs them one by one out of line: the record must reach `Cpu`
+/// on that path too, before `pushfq` reads it. The first stack access of a run misses the TLB.
+#[test]
+fn a_deferred_flag_record_survives_a_stack_pair_that_misses_the_tlb() {
+    const CASES: [&[u8]; 3] = [
+        // add rcx, rax; pop rcx; pop rdx (the pops overwrite the record's register)
+        &[0x48, 0x01, 0xc1, 0x59, 0x5a],
+        // sub rsp, 16; push rcx; push rdx (the pushes move the record's register)
+        &[0x48, 0x83, 0xec, 0x10, 0x51, 0x52],
+        // cmp rcx, rax; pop rbp; pop rsi (the record names neither)
+        &[0x48, 0x39, 0xc1, 0x5d, 0x5e],
+    ];
+    // pushfq; pop rax; hlt
+    const READ_FLAGS: [u8; 3] = [0x9c, 0x58, HLT];
+    for case in CASES {
+        for (rax, rcx, rdx, memory) in INPUTS {
+            let code = [case, &READ_FLAGS].concat();
+            run_case(&code, &format!("{case:02x?}"), rax, rcx, rdx, memory);
+        }
+    }
+}
