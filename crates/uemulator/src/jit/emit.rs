@@ -516,6 +516,21 @@ impl PendingFlags {
     }
 }
 
+/// The second operand of `Gen::alu_in_place`.
+#[derive(Clone, Copy)]
+enum InPlaceOperand {
+    Register(u32),
+    Imm12(u32),
+}
+
+/// The pinned host register of a register destination that is not a high byte.
+fn dst_reg_host(dst: Dst) -> Option<u32> {
+    match dst {
+        Dst::Reg(reg, false) => pinned_host(reg),
+        _ => None,
+    }
+}
+
 /// The one register `Gen::flush_flags` uses: nothing else in block code does (x16 is
 /// `and_constant`'s), so a flush can go anywhere between two instructions' worth of code.
 const FLUSH_SCRATCH: u32 = 17;
@@ -2395,6 +2410,9 @@ impl<'a> Gen<'a> {
         // the interpreter's `condition_holds` computes it, and that call comes before the
         // operands are loaded because it clobbers every scratch register.
         let carry_in = matches!(alu_op, ALU_ADC | ALU_SBB);
+        if !carry_in && self.alu_in_place(alu_op, dst, src, size) {
+            return false;
+        }
         if carry_in && self.live.is_none() {
             self.carry_from_lazy_record();
         }
@@ -2514,6 +2532,114 @@ impl<'a> Gen<'a> {
         self.defer_flag_record = deferral;
         self.store_lazy_op(kind, size);
         stored
+    }
+
+    /// `alu` for a 32- or 64-bit instruction whose record can be deferred (`deferrable_record`:
+    /// pinned registers and constants only): the operation runs on the pinned registers
+    /// themselves, with no copies through x0 and x1. A 32-bit W-form result zero-extends into
+    /// the pinned register as x86 does. The host flags come out exactly as `alu`'s do (`live`
+    /// relies on that), which is why an immediate is used in place only as an unshifted
+    /// `adds`/`subs` immediate of the same value: `adds w, w, #-1` and `subs w, w, #1` give the
+    /// same result but not the same carry. Returns false, emitting nothing, for anything else.
+    fn alu_in_place(&mut self, alu_op: u8, dst: Dst, src: Src, size: u8) -> bool {
+        if size < 4 {
+            return false;
+        }
+        let Some(deferral) = Self::deferrable_record(alu_op, dst, src) else {
+            return false;
+        };
+        let (Dst::Reg(dst_reg, _), Some(dst_host)) = (dst, dst_reg_host(dst)) else {
+            return false;
+        };
+        let is64 = size == 8;
+        let operand = match src {
+            Src::Reg(src_reg, _) => match pinned_host(src_reg) {
+                Some(host) => InPlaceOperand::Register(host),
+                None => return false,
+            },
+            Src::Imm(immediate)
+                if matches!(alu_op, ALU_ADD | ALU_SUB | ALU_CMP)
+                    && immediate < IMM12_LIMIT as u64 =>
+            {
+                InPlaceOperand::Imm12(immediate as u32)
+            }
+            Src::Imm(immediate) => {
+                self.asm.mov_imm(1, immediate);
+                InPlaceOperand::Register(1)
+            }
+            _ => return false,
+        };
+        let same_register = matches!(src, Src::Reg(src_reg, _) if src_reg == dst_reg);
+        // Register-only: nothing can fault before the new record replaces the old one.
+        self.pending_flags = None;
+        let kind = match alu_op {
+            ALU_CMP | ALU_TEST => {
+                match (alu_op, operand) {
+                    (ALU_CMP, InPlaceOperand::Imm12(value)) => {
+                        self.asm.cmp_imm(dst_host, value, is64)
+                    }
+                    (ALU_CMP, InPlaceOperand::Register(rm)) => self.asm.cmp(dst_host, rm, is64),
+                    (_, InPlaceOperand::Register(rm)) => self.asm.tst(dst_host, rm, is64),
+                    (_, InPlaceOperand::Imm12(_)) => unreachable!("test takes no imm12"),
+                }
+                if alu_op == ALU_CMP {
+                    FlagKind::Sub
+                } else {
+                    FlagKind::Logic
+                }
+            }
+            ALU_SUB | ALU_XOR if same_register => {
+                // The zeroing idiom: see `alu` (F-735) for why not from the register itself.
+                // `subs` of xzr from itself sets C (no borrow) as `subs r, r, r` would.
+                if alu_op == ALU_SUB {
+                    self.asm
+                        .write_pinned(|asm| asm.subs(dst_host, XZR, XZR, is64));
+                    FlagKind::Sub
+                } else {
+                    self.asm
+                        .write_pinned(|asm| asm.ands(dst_host, XZR, XZR, is64));
+                    FlagKind::Logic
+                }
+            }
+            _ => {
+                self.asm.write_pinned(|asm| match (alu_op, operand) {
+                    (ALU_ADD, InPlaceOperand::Imm12(value)) => {
+                        asm.adds_imm(dst_host, dst_host, value, is64)
+                    }
+                    (ALU_SUB, InPlaceOperand::Imm12(value)) => {
+                        asm.subs_imm(dst_host, dst_host, value, is64)
+                    }
+                    (ALU_ADD, InPlaceOperand::Register(rm)) => {
+                        asm.adds(dst_host, dst_host, rm, is64)
+                    }
+                    (ALU_SUB, InPlaceOperand::Register(rm)) => {
+                        asm.subs(dst_host, dst_host, rm, is64)
+                    }
+                    (ALU_AND, InPlaceOperand::Register(rm)) => {
+                        asm.ands(dst_host, dst_host, rm, is64)
+                    }
+                    (ALU_OR, InPlaceOperand::Register(rm)) => asm.orr(dst_host, dst_host, rm, is64),
+                    (ALU_XOR, InPlaceOperand::Register(rm)) => {
+                        asm.eor(dst_host, dst_host, rm, is64)
+                    }
+                    _ => unreachable!("only add, sub and cmp take an imm12"),
+                });
+                match alu_op {
+                    ALU_ADD => FlagKind::Add,
+                    ALU_SUB => FlagKind::Sub,
+                    _ => {
+                        if alu_op != ALU_AND {
+                            // `orr` and `eor` set no flags.
+                            self.asm.tst(dst_host, dst_host, is64);
+                        }
+                        FlagKind::Logic
+                    }
+                }
+            }
+        };
+        self.defer_flag_record = Some(deferral);
+        self.store_lazy_op(kind, size);
+        true
     }
 
     /// What a deferred record of `alu`'s instruction names (`PendingFlags`), when its operands
