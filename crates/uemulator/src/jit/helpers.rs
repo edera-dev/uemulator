@@ -547,6 +547,20 @@ pub(crate) fn string_element_size(insn: &Insn) -> u8 {
     if insn.op & 1 == 0 { 1 } else { insn.opsize }
 }
 
+/// movs, cmps, stos, lods and scas without a rep prefix in 64-bit code with 64-bit addressing
+/// and no FS or GS override (whose base the generators would have to add). musl's `memcpy`
+/// copies its unaligned head and its tail below 8 bytes with a bare `movsb` in a loop, so a
+/// 4-byte `memcpy` is four of them: qsort of 1M ints sent 115M to the interpreter
+/// (`docs/plans/45-qemu-tcg-bench.md`).
+pub(crate) fn inline_long_string(insn: &Insn) -> bool {
+    matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf)
+        && insn.mode == CodeMode::Long64
+        && !insn.addr32
+        && insn.rep == 0
+        && !insn.lock
+        && !matches!(insn.seg as usize, SEG_FS | SEG_GS)
+}
+
 pub(crate) fn is_memory_string(insn: &Insn) -> bool {
     matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf)
 }
@@ -859,9 +873,14 @@ pub(crate) fn flag_record_needed(insns: &[Insn]) -> Vec<bool> {
 /// Whether the flags instruction `index` would leave are overwritten before anything can read
 /// them: what follows it in the block, up to a register-only writer of every flag, neither reads
 /// flags nor can fault (the rule of `flag_record_needed`, asked about one instruction). The
-/// WebAssembly generator then lowers instructions whose flags it cannot cheaply compute (a 64-bit
-/// `imul`, rotates) without computing them.
-#[cfg(target_arch = "wasm32")]
+/// generators then lower instructions whose flags cost a helper call (rotates, and on
+/// WebAssembly a 64-bit `imul`) without them. OpenSSL's AES-CBC loop spent 23% of its time
+/// merging the flags of rotates whose flags a later `xor` replaced.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32"
+))]
 pub(crate) fn flags_dead_after(insns: &[Insn], index: usize) -> bool {
     for insn in &insns[index + 1..] {
         if writes_all_flags(insn) {
@@ -1034,6 +1053,11 @@ pub(crate) enum VectorOp {
     /// pmovmskb: the sign bit of each byte of an xmm register into the low 16 bits of a general
     /// register. Register source only; it is the one form whose destination is not an xmm register.
     MoveMask,
+    /// vpshufb (lane width 0): byte `i` of each 128-bit lane of the result is the first source's
+    /// byte `second[i] & 15` of the same lane, or zero where `second[i]` has bit 7 set. Only the
+    /// VEX form is classified as this (`vector::vex_lane_form`); legacy pshufb goes through
+    /// `helper_whole_vector`. OpenSSL's AVX2 ChaCha20 rotates by 8 and 16 with it.
+    ShuffleBytes,
 }
 
 /// A legacy-encoded `66 0f xx` integer vector instruction that works lane by lane on a full xmm

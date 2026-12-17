@@ -687,7 +687,7 @@ struct GuestAddressSpace {
 /// tables without asking for a flush sees the old translation, as on hardware.
 ///
 /// 4 KiB leaves are direct-mapped by guest-physical page; 2 MiB and 1 GiB leaves (Xen maps a
-/// dom0 with them) go round robin in a short list, like `Cpu::large_pages`.
+/// dom0 with them) go round robin in a short list.
 pub(crate) struct NestedLeafCache {
     root: u64,
     small: [NestedLeaf; NESTED_SMALL_LEAVES],
@@ -1101,6 +1101,8 @@ impl Cpu {
         );
         core::mem::swap(&mut self.tlb_large_regions, &mut parked.large_regions);
         core::mem::swap(&mut self.large_pages, &mut parked.large_pages);
+        // The paging-structure cache is not parked: the other side's walks start over.
+        self.forget_page_tables();
         self.set_cpl(self.cpl);
     }
 

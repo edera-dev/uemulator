@@ -453,9 +453,17 @@ impl Cpu {
         access: AccessKind,
         user: bool,
     ) -> Option<(u64, TlbFlags)> {
-        let cached = self.large_pages.iter().find(|leaf| {
+        let holds = |leaf: &LargePage| {
             leaf.shift != 0 && linear >> leaf.shift == leaf.linear_base >> leaf.shift
-        })?;
+        };
+        let direct = &self.large_pages[large_page_slot(linear)];
+        let cached = if holds(direct) {
+            direct
+        } else {
+            self.large_pages[LARGE_PAGE_DIRECT_ENTRIES..]
+                .iter()
+                .find(|leaf| holds(leaf))?
+        };
         if (access == AccessKind::Write && !cached.dirty)
             || self.leaf_denied(
                 access,
@@ -514,16 +522,23 @@ impl Cpu {
             return;
         }
         let linear_base = linear & !((1u64 << shift) - 1);
-        // The same leaf again (a store re-walking a clean one) takes its old slot.
-        let slot = self
-            .large_pages
-            .iter()
-            .position(|leaf| leaf.shift == shift && leaf.linear_base == linear_base)
-            .unwrap_or_else(|| {
-                let slot = self.large_page_next;
-                self.large_page_next = (slot + 1) % LARGE_PAGE_CACHE_ENTRIES;
-                slot
-            });
+        let slot = if shift == LARGE_PAGE_SLOT_SHIFT {
+            large_page_slot(linear)
+        } else {
+            // The same leaf again (a store re-walking a clean one) takes its old slot.
+            let giants = LARGE_PAGE_DIRECT_ENTRIES..LARGE_PAGE_CACHE_ENTRIES;
+            giants
+                .clone()
+                .find(|&slot| {
+                    let leaf = &self.large_pages[slot];
+                    leaf.shift == shift && leaf.linear_base == linear_base
+                })
+                .unwrap_or_else(|| {
+                    let slot = LARGE_PAGE_DIRECT_ENTRIES + self.giant_page_next;
+                    self.giant_page_next = (self.giant_page_next + 1) % GIANT_PAGE_ENTRIES;
+                    slot
+                })
+        };
         self.large_pages[slot] = LargePage {
             linear_base,
             physical_base,
@@ -558,6 +573,29 @@ impl Cpu {
         } else {
             TOP_LEVEL
         };
+        // The page table behind this 2 MiB region, if a walk since the last flush found it: then
+        // only the leaf entry is read (`PageTableCacheEntry`).
+        let cacheable = !pae
+            && self
+                .svm
+                .guest
+                .as_ref()
+                .is_none_or(|g| g.nested_cr3.is_none());
+        let region = linear >> PAGE_TABLE_REGION_SHIFT;
+        let cache_slot = region as usize % PAGE_TABLE_CACHE_ENTRIES;
+        if cacheable {
+            let cached = self.page_tables[cache_slot];
+            if cached.generation == self.page_table_generation
+                && cached.region == region
+                && cached.nxe == nxe
+            {
+                table = cached.table;
+                writable = cached.writable;
+                user_allowed = cached.user_allowed;
+                no_execute = cached.no_execute;
+                level = 0;
+            }
+        }
         loop {
             let index = (linear >> (PAGE_SHIFT + LEVEL_INDEX_BITS * level)) & LEVEL_INDEX_MASK;
             // A PDPTE has no permission or accessed bits and was validated when it was latched.
@@ -666,6 +704,17 @@ impl Cpu {
                 pte |= PTE_ACCESSED;
             }
             table = pte & PTE_ADDRESS_MASK;
+            if cacheable && level == 1 {
+                self.page_tables[cache_slot] = PageTableCacheEntry {
+                    region,
+                    table,
+                    generation: self.page_table_generation,
+                    writable,
+                    user_allowed,
+                    no_execute,
+                    nxe,
+                };
+            }
             level -= 1;
         }
     }
@@ -1140,6 +1189,18 @@ impl Cpu {
         }
         // Large leaves do not record whether they are global; a walk refills them.
         self.large_pages = [LARGE_PAGE_EMPTY; LARGE_PAGE_CACHE_ENTRIES];
+        self.forget_page_tables();
+    }
+
+    /// Empties the paging-structure cache (`PageTableCacheEntry`) by moving to a new
+    /// generation. Past `u32::MAX` flushes the old entries would match again, so they are
+    /// cleared then.
+    pub(crate) fn forget_page_tables(&mut self) {
+        self.page_table_generation = self.page_table_generation.wrapping_add(1);
+        if self.page_table_generation == 0 {
+            self.page_tables = [PageTableCacheEntry::default(); PAGE_TABLE_CACHE_ENTRIES];
+            self.page_table_generation = 1;
+        }
     }
 
     /// Empties the `tlb_needs_ac` slots once EFLAGS.AC is clear. Called after every interpreted
@@ -1196,6 +1257,9 @@ impl Cpu {
     /// the guest has usually rewritten the PDE already, so a walk cannot either. The scan is
     /// skipped where `tlb_large_regions` says there is nothing, and rebuilds it where it runs.
     pub fn invlpg(&mut self, linear: u64) {
+        // INVLPG drops every paging-structure cache entry, whatever the address (SDM 4.10.4.1):
+        // Linux frees a page table and then flushes only the addresses it mapped.
+        self.forget_page_tables();
         for leaf in self.large_pages.iter_mut() {
             if leaf.shift != 0 && linear >> leaf.shift == leaf.linear_base >> leaf.shift {
                 *leaf = LARGE_PAGE_EMPTY;
@@ -3003,6 +3067,118 @@ mod tests {
         }
     }
 
+    mod page_table_cache {
+        use super::*;
+
+        const REGION_VA: u64 = 0x0000_5000_0040_0000;
+        const NEAR_VA: u64 = REGION_VA + 0x5000;
+        const PA: u64 = 0x40_0000;
+        const OTHER_PA: u64 = 0x60_0000;
+        const FULL: u64 = PTE_PRESENT_WRITABLE_USER;
+        /// No user bit: a user access anywhere under it faults.
+        const SUPERVISOR: u64 = PTE_P | PTE_W;
+
+        /// Maps `REGION_VA` and `NEAR_VA` to `PA` and `PA + 0x5000` through one page table, whose
+        /// PDE carries `directory_flags`. Returns the PDE's address.
+        fn map_region(h: &mut Harness, tables: &mut PageTables, directory_flags: u64) -> u64 {
+            for offset in [0, NEAR_VA - REGION_VA] {
+                tables.map(
+                    &mut h.cpu,
+                    REGION_VA + offset,
+                    PA + offset,
+                    &[FULL, FULL, directory_flags, FULL],
+                );
+            }
+            let mut table = tables.pml4;
+            for level in [3, 2] {
+                let index = (REGION_VA >> (12 + 9 * level)) & 0x1ff;
+                table = read_pte(&h.cpu, table + index * 8) & PTE_ADDRESS_BITS;
+            }
+            table + ((REGION_VA >> 21) & 0x1ff) * 8
+        }
+
+        /// Points the PDE at a new page table that maps `NEAR_VA` to `OTHER_PA`, without a flush.
+        fn repoint(h: &mut Harness, tables: &mut PageTables, pde: u64) {
+            let table = tables.alloc(&mut h.cpu);
+            let index = (NEAR_VA >> 12) & 0x1ff;
+            write_pte(&mut h.cpu, table + index * 8, OTHER_PA | FULL | PTE_A);
+            let flags = read_pte(&h.cpu, pde) & !PTE_ADDRESS_BITS;
+            write_pte(&mut h.cpu, pde, table | flags);
+        }
+
+        fn translate(h: &mut Harness, linear: u64) -> u64 {
+            h.cpu.translate(linear, AccessKind::Read, false).unwrap()
+        }
+
+        #[test]
+        fn a_cached_page_table_serves_the_rest_of_its_region_without_a_walk() {
+            let (mut h, mut tables) = paged();
+            let pde = map_region(&mut h, &mut tables, FULL);
+            assert_eq!(translate(&mut h, REGION_VA), PA);
+            // A PDE changed without a flush may still be used, as a core's paging-structure cache
+            // does; if this read the new table, nothing was cached.
+            repoint(&mut h, &mut tables, pde);
+            assert_eq!(translate(&mut h, NEAR_VA), PA + 0x5000);
+        }
+
+        #[test]
+        fn invlpg_of_any_address_drops_the_cached_page_table() {
+            let (mut h, mut tables) = paged();
+            let pde = map_region(&mut h, &mut tables, FULL);
+            translate(&mut h, REGION_VA);
+            repoint(&mut h, &mut tables, pde);
+            h.cpu.invlpg(0x7000_0000_0000);
+            assert_eq!(translate(&mut h, NEAR_VA), OTHER_PA);
+        }
+
+        #[test]
+        fn a_cr3_write_drops_the_cached_page_table() {
+            let (mut h, mut tables) = paged();
+            let pde = map_region(&mut h, &mut tables, FULL);
+            translate(&mut h, REGION_VA);
+            repoint(&mut h, &mut tables, pde);
+            let cr3 = h.cpu.cr3;
+            h.cpu.write_cr3(cr3).unwrap();
+            assert_eq!(translate(&mut h, NEAR_VA), OTHER_PA);
+        }
+
+        #[test]
+        fn a_cached_page_table_keeps_the_upper_levels_permissions() {
+            let (mut h, mut tables) = paged();
+            map_region(&mut h, &mut tables, SUPERVISOR);
+            translate(&mut h, REGION_VA);
+            h.cpu.set_cpl(USER_CPL);
+            assert!(h.cpu.translate(NEAR_VA, AccessKind::Read, false).is_err());
+            // The supervisor flag of `translate`: an implicit supervisor access from CPL 3.
+            assert!(h.cpu.translate(NEAR_VA, AccessKind::Read, true).is_ok());
+        }
+
+        #[test]
+        fn clearing_nxe_without_a_flush_makes_an_upper_nx_bit_reserved_again() {
+            let (mut h, mut tables) = paged();
+            set_nxe(&mut h.cpu, true);
+            map_region(&mut h, &mut tables, FULL | PTE_NX);
+            translate(&mut h, REGION_VA);
+            set_nxe(&mut h.cpu, false);
+            let (vector, error_code) = fault_of(h.cpu.translate(NEAR_VA, AccessKind::Read, false));
+            assert_eq!(vector, VECTOR_PAGE_FAULT);
+            assert_ne!(error_code.unwrap() & PF_RSVD, 0);
+        }
+
+        #[test]
+        fn the_generation_wrapping_empties_the_cache() {
+            let (mut h, mut tables) = paged();
+            let pde = map_region(&mut h, &mut tables, FULL);
+            h.cpu.page_table_generation = u32::MAX;
+            translate(&mut h, REGION_VA);
+            repoint(&mut h, &mut tables, pde);
+            // The filled entry carries u32::MAX; past it the generation would come round to it.
+            h.cpu.forget_page_tables();
+            assert_eq!(h.cpu.page_table_generation, 1);
+            assert_eq!(translate(&mut h, NEAR_VA), OTHER_PA);
+        }
+    }
+
     mod large_pages {
         use super::*;
 
@@ -3294,6 +3470,38 @@ mod tests {
                 translate(&mut h, LARGE_VA + LARGE_2M + 0x1000, AccessKind::Read),
                 OTHER_LARGE_PA + 0x1000
             );
+        }
+
+        #[test]
+        fn a_working_set_of_32_leaves_stays_cached() {
+            // 64 MiB of transparent huge pages, touched at random, as the memory-latency row does:
+            // every leaf must still be cached when it comes round again.
+            let (mut h, mut tables) = paged();
+            let leaves = 32;
+            let leaf_flags = FULL | PTE_A | PTE_D;
+            let entries: Vec<u64> = (0..leaves)
+                .map(|i| {
+                    tables.map(
+                        &mut h.cpu,
+                        LARGE_VA + i * LARGE_2M,
+                        LARGE_PA,
+                        &[FULL, FULL, leaf_flags],
+                    )
+                })
+                .collect();
+            for i in 0..leaves {
+                translate(&mut h, LARGE_VA + i * LARGE_2M, AccessKind::Read);
+            }
+            for &entry in &entries {
+                write_pte(&mut h.cpu, entry, OTHER_LARGE_PA | leaf_flags | PTE_PS);
+            }
+            for i in 0..leaves {
+                assert_eq!(
+                    translate(&mut h, LARGE_VA + i * LARGE_2M + 0x3000, AccessKind::Read),
+                    LARGE_PA + 0x3000,
+                    "leaf {i}"
+                );
+            }
         }
 
         #[test]
