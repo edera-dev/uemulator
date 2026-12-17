@@ -500,3 +500,36 @@ Booting the Windows 11 ISO to Setup sent 233M instructions through the interpret
 ## Round 13: Windows 11's first boot: MMX, exact zeros, CR8, eviction (2026-12-16)
 
 The first boot of an installed Windows 11 went through the interpreter for CR8 moves, MMX and legacy float arithmetic with a zero result, and threw the whole code buffer away every 14 s. MMX moves, lane arithmetic, `punpckl*` and `pshufw` are compiled on all three backends; zero results that are exact by construction pass the float value checks; a CR8 move no longer ends its block; a full buffer evicts its oldest segment instead of flushing. Interpreter instructions went from 4508 to 2683 per million retired. Eviction ties the flush on time (a fifth fewer compiles, worth about 4% by the profile) at 480 and 960 MiB, and a generational split did no better; the buffer's size is what moves the boot (960 MiB, about 40 s sooner). Measurements and what is left are in `44-windows-11.md`, "Fallbacks and the code buffer, second round".
+
+## Round 14: aarch64 block code, flags and the TLB probe (2026-12-16)
+
+Measured on an Alpine benchmark rather than a boot: the 3.14 virt kernel and netboot initramfs (`--firmware none`, 1024 MiB) to the emergency shell, then six commands timed from the host: a 300k-iteration shell loop, `gzip -6` of 48 MiB of zeros, `md5sum` and `sha1sum` of 24 MB of random data, `gzip -1` and `gunzip` of that, a file-system walk, and an awk loop of 1.5M iterations. A `sample` profile of the awk loop put 73% of the vCPU thread in generated code, 18% in `flags::compute` and another 6% in the two helpers calling it; counting showed busybox's `bt` + `jb`/`jae` behind most of it (195M condition evaluations from an `Eflags` record, 165M materializations).
+
+- **The flag stubs compute in aarch64** (27a07aa). `cond` and `materialize_flags` evaluate add, sub, logic, inc, dec, `SzpCfOf` and `Eflags` records at every size in the prologue with integer ops and a nibble parity table; adc, sbb and anything unknown still go to Rust. `the_flag_stubs_match_compute_for_every_record` runs both against `flags::compute` on every op, size, boundary operand pair and condition.
+- **One `ldp` for the TLB tag and addend** (3da3e41). `TlbEntry` is `{tag_r, addend, tag_w, tag_x}`, so a read probe loads tag and addend together and a write probe the addend and tag; the separate addend load after every hit is gone. Memory operands read a pinned base or index register in place instead of copying it first.
+- **Register-only flag records are deferred** (869af37, fixed in cf8dcf2). The record of an ALU instruction whose operands are pinned registers or a constant stays in the generator (`Gen::pending_flags`) and is stored only when something can read it: a call out, a write to a register it names, a reader, a block exit, or the start of any out-of-line path, which carries the record as it was where it branched. Most are replaced by the next ALU instruction first. Only instructions `keeps_pending_flags` lists run with one pending.
+- **Those instructions run on the pinned registers** (46e7bdd): `adds x8, x8, x14` instead of copying both operands through x0 and x1 and back. Not measurable on its own (within noise); it is what the deferral makes possible.
+- **`bt` leaves its flags live** (5d87b5c). The bit tests materialize the flags and replace CF; the host NZCV now gets the result as a `subs` would leave it, so a following `jb`, `jae`, `jz` and so on test it in place (parity still goes through the stub). Moved to `diff_flags`' full matrix. awk 0.94x, the condition stub left the profile.
+
+Wall seconds, medians of three interleaved runs of the first and last builds, load average 8 to 38:
+
+| workload | before | after |
+|---|---|---|
+| shell loop | 3.23 | 2.55 (1.27x) |
+| gzip -6 of zeros | 0.99 | 0.90 (1.10x) |
+| md5sum + sha1sum | 1.66 | 1.56 (1.06x) |
+| gzip -1 + gunzip | 3.17 | 2.90 (1.09x) |
+| awk loop | 6.20 | 4.97 (1.25x) |
+| total | 15.33 | 12.93 (1.19x) |
+
+QEMU 11.1's TCG (`-accel tcg,thread=single -cpu max`, same kernel and commands, one run in the middle of the round) took 23.36 s in total, awk 10.99 s: 1.5x slower than this JIT before the round and 1.8x after it.
+
+Tried and dropped, each measured interleaved against the build before it:
+
+- A `br` per call site instead of the chain stub's shared one (the stub returning the target): no difference. The stub's cost is its dependent loads, not prediction.
+- The cross-page link check inline at every exit, as return landings already do: shell loop 1.2x slower, awk unchanged. Busybox's blocks mostly end in a `jcc` with both sides on other pages, and the extra ten instructions twice per block cost more than a `bl`/`ret` to one hot stub.
+- Materializing inline from live host flags (no stub call) before `bt`: awk within 1%. Most of its materializations are of a record left by the previous block, where nothing is live.
+
+After the round the awk loop's generated-code time is 75% in blocks, 9% in the materialize stub (those block-start `bt`s), 9% in the cross-page check and 7% in the chain stub. Each further step of the kind above is worth a few percent. What would be worth more is structural: `icount` in a register (every block entry loads it and `next_event`, every exit stores it), r8..r15 pinned (needs the slow-path roles of x22..x28 moved to frame slots), and fewer TLB probes, which are still about nine instructions per memory access (a load and a store to the same address probe twice; a write-half hit could serve both).
+
+`--verify` on the Alpine kernel found one bug in the deferral (a `pop` pair whose TLB miss fallback never stored a record its inline path flushed: cf8dcf2, with a test). Rerun with the fix, it booted through the initramfs to the emergency shell without a divergence. The x86-64 backend's tests under Rosetta (15,873) and the WebAssembly corpus (1,194) pass with the reordered `TlbEntry`; they share no generated code with this round otherwise.
