@@ -190,6 +190,10 @@ const SHADOW_STACK_ENTRY: u32 = 8;
 const TLB_TAG_READ_OFFSET: u32 = offset_of!(TlbEntry, tag_r) as u32;
 const TLB_TAG_WRITE_OFFSET: u32 = offset_of!(TlbEntry, tag_w) as u32;
 const TLB_ADDEND_OFFSET: u32 = offset_of!(TlbEntry, addend) as u32;
+// `tlb_probe` loads a tag and the addend with one `ldp`: `[tag_r, addend]` for a load and
+// `[addend, tag_w]` for a store.
+const _: () = assert!(TLB_ADDEND_OFFSET == TLB_TAG_READ_OFFSET + 8);
+const _: () = assert!(TLB_TAG_WRITE_OFFSET == TLB_ADDEND_OFFSET + 8);
 /// log2 of the entry size, so an entry address is `base + (index << TLB_ENTRY_SHIFT)`.
 const TLB_ENTRY_SHIFT: u32 = size_of::<TlbEntry>().trailing_zeros();
 const _: () = assert!(size_of::<TlbEntry>().is_power_of_two());
@@ -243,7 +247,7 @@ pub(super) const SAVED_LR: u32 = 28;
 /// The slow path hands its info pair to the thunk in this register.
 const SLOW_INFO: u32 = 7;
 const ADDRESS: u32 = 2;
-const SCRATCH_A: u32 = 3;
+pub(super) const SCRATCH_A: u32 = 3;
 const SCRATCH_B: u32 = 4;
 const SCRATCH_C: u32 = 5;
 pub(super) const VALUE: u32 = 6;
@@ -926,6 +930,18 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// A register holding guest register `reg` for reading: its pinned host register, or
+    /// `scratch` loaded from `Cpu`.
+    fn gpr_source(&mut self, reg: u8, scratch: u32) -> u32 {
+        match pinned_host(reg) {
+            Some(host) => host,
+            None => {
+                self.load_gpr(scratch, reg);
+                scratch
+            }
+        }
+    }
+
     fn store_gpr(&mut self, reg: u8, rs: u32) {
         match pinned_host(reg) {
             Some(host) => self.asm.write_pinned(|asm| asm.mov(host, rs)),
@@ -1256,32 +1272,38 @@ impl<'a> Gen<'a> {
         if insn.rip_rel {
             self.rip_to(dest, next_rip.wrapping_add(insn.disp as u64));
         } else {
-            let mut have = false;
-            if insn.base != NO_REG {
-                self.load_gpr(dest, insn.base);
-                have = true;
-            }
-            if insn.index != NO_REG {
-                if have {
-                    self.load_gpr(SCRATCH_A, insn.index);
-                    self.asm.add_lsl(dest, dest, SCRATCH_A, insn.scale as u32);
-                } else {
-                    self.load_gpr(dest, insn.index);
-                    if insn.scale != 0 {
-                        self.asm.lsl_imm(dest, dest, insn.scale as u32);
-                    }
-                    have = true;
+            // Pinned base and index registers are read in place, so `[rdi + 8]` is one `add`.
+            let base = (insn.base != NO_REG).then(|| self.gpr_source(insn.base, dest));
+            let index = (insn.index != NO_REG).then(|| self.gpr_source(insn.index, SCRATCH_A));
+            let partial = match (base, index) {
+                (Some(base), Some(index)) => {
+                    self.asm.add_lsl(dest, base, index, insn.scale as u32);
+                    dest
                 }
-            }
-            if !have {
-                self.asm.mov_imm(dest, insn.disp as u64);
-            } else if insn.disp > 0 && insn.disp < IMM12_LIMIT_I64 {
-                self.asm.add_imm(dest, dest, insn.disp as u32, true);
-            } else if insn.disp < 0 && insn.disp > -IMM12_LIMIT_I64 {
-                self.asm.sub_imm(dest, dest, (-insn.disp) as u32, true);
-            } else if insn.disp != 0 {
+                (Some(base), None) => base,
+                (None, Some(index)) => {
+                    if insn.scale != 0 {
+                        self.asm.lsl_imm(dest, index, insn.scale as u32);
+                    } else {
+                        self.asm.mov(dest, index);
+                    }
+                    dest
+                }
+                (None, None) => {
+                    self.asm.mov_imm(dest, insn.disp as u64);
+                    dest
+                }
+            };
+            let displaced = base.is_some() || index.is_some();
+            if displaced && insn.disp > 0 && insn.disp < IMM12_LIMIT_I64 {
+                self.asm.add_imm(dest, partial, insn.disp as u32, true);
+            } else if displaced && insn.disp < 0 && insn.disp > -IMM12_LIMIT_I64 {
+                self.asm.sub_imm(dest, partial, (-insn.disp) as u32, true);
+            } else if displaced && insn.disp != 0 {
                 self.asm.mov_imm(SCRATCH_A, insn.disp as u64);
-                self.asm.add(dest, dest, SCRATCH_A, true);
+                self.asm.add(dest, partial, SCRATCH_A, true);
+            } else if partial != dest {
+                self.asm.mov(dest, partial);
             }
         }
         if insn.mode != CodeMode::Long64 {
@@ -1447,8 +1469,8 @@ impl<'a> Gen<'a> {
     }
 
     /// Inline soft-TLB lookup for an access of `size` bytes at `ADDRESS`; branches to `slow` on a
-    /// miss. On a hit `SCRATCH_A` points at the TLB entry. `tag_offset` selects the read or
-    /// write tag.
+    /// miss. On a hit `SCRATCH_B` holds the entry's addend (the host address is `ADDRESS` plus
+    /// it) and `SCRATCH_A` is clobbered. `tag_offset` selects the read or write tag.
     ///
     /// This is the same lookup as the first lines of `Cpu::translate`/`mem_read`/`mem_write`:
     /// the slot is `(la >> 12) & (TLB_ENTRIES_PER_MODE - 1)` within the half that `TLB_BASE`
@@ -1475,12 +1497,28 @@ impl<'a> Gen<'a> {
     /// `tlb_probe` for a tag that is the page plus `tag_bits` (`TLB_TAG_SHADOW_STACK`).
     fn tlb_probe_tagged(&mut self, size: u8, tag_offset: u32, slow: Label, tag_bits: u64) {
         let entry = SCRATCH_A;
-        let tag = SCRATCH_B;
+        let tag = SCRATCH_A;
+        let addend = SCRATCH_B;
         let page = SCRATCH_C;
-        self.asm.lsr_imm(entry, ADDRESS, PAGE_SHIFT);
-        self.and_constant(entry, entry, (TLB_ENTRIES_PER_MODE - 1) as u64);
+        self.asm.ubfx(
+            entry,
+            ADDRESS,
+            PAGE_SHIFT,
+            TLB_ENTRIES_PER_MODE.trailing_zeros(),
+            true,
+        );
         self.asm.add_lsl(entry, TLB_BASE, entry, TLB_ENTRY_SHIFT);
-        self.asm.ldr(tag, entry, tag_offset);
+        // One `ldp` for the tag and the addend next to it (see `TlbEntry`); the tag replaces the
+        // entry address, which nothing needs afterwards.
+        match tag_offset {
+            TLB_TAG_READ_OFFSET => self
+                .asm
+                .ldp_off(tag, addend, entry, TLB_TAG_READ_OFFSET as i32),
+            TLB_TAG_WRITE_OFFSET => self
+                .asm
+                .ldp_off(addend, tag, entry, TLB_ADDEND_OFFSET as i32),
+            _ => unreachable!("a probe reads the read or the write tag"),
+        }
         if size == 1 {
             self.and_constant(page, ADDRESS, !PAGE_MASK);
         } else {
@@ -1536,7 +1574,6 @@ impl<'a> Gen<'a> {
         let skip = self.asm.label();
         self.effective_address(insn, next_rip, ADDRESS);
         self.tlb_probe_any_alignment(1, TLB_TAG_READ_OFFSET, skip);
-        self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
         self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
         self.asm.prfm(operation, SCRATCH_B);
         self.asm.bind(skip);
@@ -1581,7 +1618,6 @@ impl<'a> Gen<'a> {
         let resume = self.asm.label();
         self.tlb_probe(size, TLB_TAG_READ_OFFSET, entry);
         // addend = host page - guest page, so the host address is ADDRESS + addend.
-        self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
         if self.ordered_memory {
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
             self.load_acquire(dst, SCRATCH_B, size);
@@ -1645,7 +1681,6 @@ impl<'a> Gen<'a> {
         let entry = self.asm.label();
         let resume = self.asm.label();
         self.tlb_probe(size, TLB_TAG_WRITE_OFFSET, entry);
-        self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
         if self.ordered_memory {
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
             self.asm.stlr(VALUE, SCRATCH_B, size);
@@ -1687,7 +1722,6 @@ impl<'a> Gen<'a> {
         self.asm.ldr(ADDRESS, CPU, SSP_OFFSET);
         self.asm.sub_imm(ADDRESS, ADDRESS, SHADOW_STACK_ENTRY, true);
         self.tlb_probe_tagged(8, TLB_TAG_WRITE_OFFSET, fallback, TLB_TAG_SHADOW_STACK);
-        self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
         if self.ordered_memory {
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
             self.asm.stlr(VALUE, SCRATCH_B, 8);
@@ -1710,7 +1744,6 @@ impl<'a> Gen<'a> {
         self.asm.mov(0, ADDRESS);
         self.asm.ldr(ADDRESS, CPU, SSP_OFFSET);
         self.tlb_probe_tagged(8, TLB_TAG_WRITE_OFFSET, fallback, TLB_TAG_SHADOW_STACK);
-        self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
         if self.ordered_memory {
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
             self.load_acquire(1, SCRATCH_B, 8);
@@ -2955,7 +2988,6 @@ impl<'a> Gen<'a> {
         self.load_gpr(ADDRESS, RDI);
         self.wrap_to_32_bits(ADDRESS);
         self.tlb_probe(1, TLB_TAG_WRITE_OFFSET, slow);
-        self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
         self.asm.add(destination, ADDRESS, SCRATCH_B, true);
         self.and_constant(SCRATCH_C, ADDRESS, PAGE_MASK);
         self.asm.mov_imm(bytes, PAGE_MASK + 1);
@@ -2964,7 +2996,6 @@ impl<'a> Gen<'a> {
             self.load_gpr(ADDRESS, RSI);
             self.wrap_to_32_bits(ADDRESS);
             self.tlb_probe(1, TLB_TAG_READ_OFFSET, slow);
-            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
             self.asm.add(source, ADDRESS, SCRATCH_B, true);
             self.and_constant(SCRATCH_C, ADDRESS, PAGE_MASK);
             self.asm.mov_imm(SCRATCH_A, PAGE_MASK + 1);
@@ -3079,7 +3110,6 @@ impl<'a> Gen<'a> {
         self.load_gpr(ADDRESS, RDI);
         self.asm.uxtw(ADDRESS, ADDRESS);
         self.tlb_probe(1, TLB_TAG_READ_OFFSET, slow);
-        self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
         self.asm.add(destination, ADDRESS, SCRATCH_B, true);
         self.and_constant(SCRATCH_C, ADDRESS, PAGE_MASK);
         self.asm.mov_imm(limit, PAGE_MASK + 1);
@@ -3088,7 +3118,6 @@ impl<'a> Gen<'a> {
             self.load_gpr(ADDRESS, RSI);
             self.asm.uxtw(ADDRESS, ADDRESS);
             self.tlb_probe(1, TLB_TAG_READ_OFFSET, slow);
-            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
             self.asm.add(source, ADDRESS, SCRATCH_B, true);
             self.and_constant(SCRATCH_C, ADDRESS, PAGE_MASK);
             self.asm.mov_imm(SCRATCH_A, PAGE_MASK + 1);
@@ -3325,7 +3354,6 @@ impl<'a> Gen<'a> {
             self.asm.cbnz(SCRATCH_A, slow, true);
         }
         self.tlb_probe(size, TLB_TAG_WRITE_OFFSET, slow);
-        self.asm.ldr(host, SCRATCH_A, TLB_ADDEND_OFFSET);
         self.asm.add(host, ADDRESS, host, true);
         match op {
             RmwOp::Alu(_, Src::Imm(immediate)) => self.asm.mov_imm(operand, immediate),
@@ -3653,7 +3681,6 @@ impl<'a> Gen<'a> {
         self.and_constant(SCRATCH_A, ADDRESS, OPERAND_BYTES as u64 - 1);
         self.asm.cbnz(SCRATCH_A, slow, true);
         self.tlb_probe(OPERAND_BYTES, TLB_TAG_WRITE_OFFSET, slow);
-        self.asm.ldr(host, SCRATCH_A, TLB_ADDEND_OFFSET);
         self.asm.add(host, ADDRESS, host, true);
         self.asm.uxtw(expected, rax);
         self.asm.add_lsl(expected, expected, rdx, 32);
@@ -3852,7 +3879,6 @@ impl<'a> Gen<'a> {
         self.and_constant(SCRATCH_A, ADDRESS, OPERAND_BYTES as u64 - 1);
         self.asm.cbnz(SCRATCH_A, slow, true);
         self.tlb_probe(OPERAND_BYTES, TLB_TAG_WRITE_OFFSET, slow);
-        self.asm.ldr(host, SCRATCH_A, TLB_ADDEND_OFFSET);
         self.asm.add(host, ADDRESS, host, true);
         if self.ordered_memory && self.lse {
             self.cmpxchg16b_lse(host);
@@ -4232,7 +4258,6 @@ impl<'a> Gen<'a> {
             };
             self.effective_address(insn, next_rip, ADDRESS);
             self.tlb_probe(size, tag, slow);
-            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
         }
         if to_vector {
@@ -5776,7 +5801,6 @@ impl<'a> Gen<'a> {
         if push {
             self.asm.sub_imm(ADDRESS, ADDRESS, 2 * PUSH_POP_SIZE, true);
             self.tlb_probe(PAIR_BYTES, TLB_TAG_WRITE_OFFSET, fallback);
-            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
             // The second push is the lower address. Pinned registers are stored straight from
             // their host register.
@@ -5792,7 +5816,6 @@ impl<'a> Gen<'a> {
             self.store_gpr(RSP, ADDRESS);
         } else {
             self.tlb_probe(PAIR_BYTES, TLB_TAG_READ_OFFSET, fallback);
-            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
             // Into scratch registers, not the destinations: `pop rax; pop rax` would make an
             // `ldp` with both registers the same, which is UNPREDICTABLE. The second write wins,
@@ -5941,7 +5964,6 @@ impl<'a> Gen<'a> {
             TLB_TAG_READ_OFFSET
         };
         self.tlb_probe(bytes as u8, tag, slow);
-        self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
         self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
     }
 
@@ -7861,7 +7883,6 @@ impl<'a> Gen<'a> {
             TLB_TAG_READ_OFFSET
         };
         self.tlb_probe(XMM_SIZE as u8, tag, slow);
-        self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
         self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
         let register = xmm(insn.reg);
         if memory_is_store {
@@ -7927,7 +7948,6 @@ impl<'a> Gen<'a> {
             self.and_constant(SCRATCH_A, ADDRESS, VECTOR_ALIGNMENT - 1);
             self.asm.cbnz(SCRATCH_A, slow, true);
             self.tlb_probe(XMM_SIZE as u8, TLB_TAG_READ_OFFSET, slow);
-            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
             self.asm.ldr_q(VECTOR_SRC, SCRATCH_B, 0);
             if self.ordered_memory {
@@ -7997,7 +8017,6 @@ impl<'a> Gen<'a> {
             };
             self.effective_address(insn, next_rip, ADDRESS);
             self.tlb_probe_any_alignment(bytes, tag, slow);
-            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
         }
         // The r/m operand into `rt`, zero-extended from its size: memory, or an mm register
@@ -8157,7 +8176,6 @@ impl<'a> Gen<'a> {
         if memory {
             self.effective_address(insn, next_rip, ADDRESS);
             self.tlb_probe(QUADWORD_BYTES, TLB_TAG_WRITE_OFFSET, slow);
-            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
             self.asm.ldr(VALUE, CPU, xmm(insn.reg));
             if self.ordered_memory {
@@ -8218,7 +8236,6 @@ impl<'a> Gen<'a> {
             // Plain accesses with barriers below, at any alignment: glibc's movlpd/movhpd and
             // movsd operands often are not.
             self.tlb_probe_any_alignment(bytes, tag, slow);
-            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
         }
         if form.from_register {
@@ -8288,7 +8305,6 @@ impl<'a> Gen<'a> {
             self.and_constant(SCRATCH_A, ADDRESS, VECTOR_ALIGNMENT - 1);
             self.asm.cbnz(SCRATCH_A, slow, true);
             self.tlb_probe(XMM_SIZE as u8, TLB_TAG_READ_OFFSET, slow);
-            self.asm.ldr(SCRATCH_B, SCRATCH_A, TLB_ADDEND_OFFSET);
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
         }
         let native = matches!(
