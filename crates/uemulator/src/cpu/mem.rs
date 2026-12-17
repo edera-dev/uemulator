@@ -552,12 +552,37 @@ impl Cpu {
         };
     }
 
+    /// `walk_wide_from`, then, if a walk that started from a cached page table faults, the
+    /// same walk from the top: a #PF empties the paging-structure cache entries for its linear
+    /// address (SDM 4.10.4.1), so the retry of the faulting instruction sees the current tables
+    /// even when the guest changed an upper-level entry without a flush.
     fn walk_wide(
         &mut self,
         linear: u64,
         access: AccessKind,
         user: bool,
         pae: bool,
+    ) -> ExecResult<(u64, TlbFlags)> {
+        let result = self.walk_wide_from(linear, access, user, pae, true);
+        if result.is_err() {
+            let slot = (linear >> PAGE_TABLE_REGION_SHIFT) as usize % PAGE_TABLE_CACHE_ENTRIES;
+            if self.page_tables[slot].generation == self.page_table_generation
+                && self.page_tables[slot].region == linear >> PAGE_TABLE_REGION_SHIFT
+            {
+                self.page_tables[slot] = PageTableCacheEntry::default();
+                return self.walk_wide_from(linear, access, user, pae, false);
+            }
+        }
+        result
+    }
+
+    fn walk_wide_from(
+        &mut self,
+        linear: u64,
+        access: AccessKind,
+        user: bool,
+        pae: bool,
+        use_page_table_cache: bool,
     ) -> ExecResult<(u64, TlbFlags)> {
         let write = access == AccessKind::Write;
         let nxe = self.efer & EFER_NXE != 0;
@@ -576,6 +601,7 @@ impl Cpu {
         // The page table behind this 2 MiB region, if a walk since the last flush found it: then
         // only the leaf entry is read (`PageTableCacheEntry`).
         let cacheable = !pae
+            && use_page_table_cache
             && self
                 .svm
                 .guest
@@ -3151,6 +3177,23 @@ mod tests {
             assert!(h.cpu.translate(NEAR_VA, AccessKind::Read, false).is_err());
             // The supervisor flag of `translate`: an implicit supervisor access from CPL 3.
             assert!(h.cpu.translate(NEAR_VA, AccessKind::Read, true).is_ok());
+        }
+
+        #[test]
+        fn a_fault_from_a_cached_page_table_drops_it_so_the_retry_walks_afresh() {
+            let (mut h, mut tables) = paged();
+            let pde = map_region(&mut h, &mut tables, SUPERVISOR);
+            translate(&mut h, REGION_VA);
+            h.cpu.set_cpl(USER_CPL);
+            assert!(h.cpu.translate(NEAR_VA, AccessKind::Read, false).is_err());
+            // The guest's #PF handler grants the user bit and returns without a flush (a
+            // spurious fault): the retry must not meet the stale upper-level permissions.
+            let entry = read_pte(&h.cpu, pde);
+            write_pte(&mut h.cpu, pde, entry | PTE_PRESENT_WRITABLE_USER);
+            assert_eq!(
+                h.cpu.translate(NEAR_VA, AccessKind::Read, false).unwrap(),
+                PA + 0x5000
+            );
         }
 
         #[test]
