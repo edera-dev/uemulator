@@ -6146,6 +6146,19 @@ impl<'a> Gen<'a> {
         if first_reg == RSP || second_reg == RSP {
             return false;
         }
+        // The probe can branch to `fallback` before this path's register writes flush the
+        // deferred flag record, so a record that names a register the pair writes is stored
+        // first: then neither path flushes and both reach `done` with the same `pending_flags`.
+        let written: &[u8] = if push {
+            &[RSP]
+        } else {
+            &[RSP, first_reg, second_reg]
+        };
+        for &reg in written {
+            if let Some(host) = pinned_host(reg) {
+                self.flush_flags_reading(host);
+            }
+        }
         let fallback = self.asm.label();
         let done = self.asm.label();
         self.load_gpr(ADDRESS, RSP);
@@ -6177,6 +6190,7 @@ impl<'a> Gen<'a> {
             self.store_gpr(first_reg, VALUE);
             self.store_gpr(second_reg, SCRATCH_C);
         }
+        let pending_on_the_inline_path = self.pending_flags;
         self.asm.b(done);
         self.asm.bind(fallback);
         let first_inlined = self.try_inline(index, rip, second_rip);
@@ -6185,6 +6199,7 @@ impl<'a> Gen<'a> {
             first_inlined && second_inlined,
             "push and pop r64 always lower"
         );
+        debug_assert_eq!(self.pending_flags, pending_on_the_inline_path);
         self.asm.bind(done);
         true
     }
