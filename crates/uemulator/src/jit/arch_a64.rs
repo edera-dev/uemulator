@@ -8,9 +8,8 @@ use core::mem::offset_of;
 use super::a64::{self, Asm, NOP_WORD};
 use super::blocks::JUMP_CACHE_BITS;
 use super::emit::{
-    CALL_TARGET, CPU, Gen, PAGE_BASE, PINNED_GUEST_COUNT, PINNED_HOST_FIRST, SAVED_ADDRESS,
-    SAVED_INFO, SAVED_LR, SAVED_NZCV, SAVED_OPERAND, SAVED_RESULT, TLB_BASE, VALUE, host_has_lse,
-    host_has_lse2, host_has_rcpc,
+    CALL_TARGET, CPU, Gen, PAGE_BASE, PINNED_RUNS, SAVED_OPERAND, SAVED_RESULT, TLB_BASE, VALUE,
+    host_has_lse, host_has_lse2, host_has_rcpc,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -49,26 +48,42 @@ impl Stub {
     }
 }
 
-/// `Cpu::gpr` is the first field, so `stp`/`ldp` (offsets up to 504) reach the pinned slots.
-const _: () = assert!(offset_of!(Cpu, gpr) + 8 * PINNED_GUEST_COUNT as usize <= 504);
-const GPR_PAIR_BYTES: i32 = 16;
+const GPR_BYTES: usize = 8;
+/// `Cpu::gpr` is the first field, so `stp`/`ldp` (offsets up to 504) reach the pinned slots, and
+/// every run pairs up.
+const _: () = {
+    let mut run = 0;
+    while run < PINNED_RUNS.len() {
+        let (guest, _, count) = PINNED_RUNS[run];
+        assert!(offset_of!(Cpu, gpr) + GPR_BYTES * (guest + count) as usize <= 504);
+        assert!(guest % 2 == 0 && count % 2 == 0);
+        run += 1;
+    }
+};
 
-/// Stores the pinned guest registers (`emit::PINNED_HOST_FIRST`) to `Cpu::gpr`.
+/// The (host register, `Cpu` offset) of the first of each pair of pinned guest registers.
+fn pinned_pairs() -> impl Iterator<Item = (u32, i32)> {
+    PINNED_RUNS.into_iter().flat_map(|(guest, host, count)| {
+        (0..count as u32 / 2).map(move |pair| {
+            let offset = offset_of!(Cpu, gpr) + GPR_BYTES * (guest as usize + 2 * pair as usize);
+            (host + 2 * pair, offset as i32)
+        })
+    })
+}
+
+/// Stores the pinned guest registers (`emit::PINNED_RUNS`) to `Cpu::gpr`.
 fn spill_pinned(asm: &mut Asm) {
-    for pair in 0..PINNED_GUEST_COUNT as u32 / 2 {
-        let host = PINNED_HOST_FIRST + 2 * pair;
-        let offset = offset_of!(Cpu, gpr) as i32 + GPR_PAIR_BYTES * pair as i32;
+    for (host, offset) in pinned_pairs() {
         asm.stp_off(host, host + 1, CPU, offset);
     }
 }
 
 /// Loads the pinned guest registers from `Cpu::gpr`.
 fn reload_pinned(asm: &mut Asm) {
-    for pair in 0..PINNED_GUEST_COUNT as u32 / 2 {
-        let host = PINNED_HOST_FIRST + 2 * pair;
-        let offset = offset_of!(Cpu, gpr) as i32 + GPR_PAIR_BYTES * pair as i32;
+    for (host, offset) in pinned_pairs() {
         asm.ldp_off(host, host + 1, CPU, offset);
-    } // In tests, every call out of block code wipes the vector registers the calling convention
+    }
+    // In tests, every call out of block code wipes the vector registers the calling convention
     // lets Rust clobber, so code that keeps something there across a call (the block's vector
     // cache, `emit::VectorCache`) fails at once instead of only when the helper happens to use
     // them.
@@ -93,10 +108,9 @@ const PAGE_OFFSET_MASK: u64 = (1 << PAGE_SHIFT) - 1;
 const FRAME_POINTER: u32 = 29;
 const LINK_REGISTER: u32 = 30;
 /// 16-byte aligned frame: fp/lr, then the callee-saved registers the blocks use. Those are x19 and
-/// x20 (`CPU`, `TLB_BASE`), x21 (`PAGE_BASE`), x22 and x23 (slow-path state), x24..x26 (values
-/// that must survive a slow-path helper call) and x27/x28 (the memory thunks' info pointer and
-/// return address, see `emit.rs`).
-const FRAME_SIZE: i32 = 128;
+/// x20 (`CPU`, `TLB_BASE`), x21 (`PAGE_BASE`), x22, x23, x27 and x28 (guest r12..r15) and x24..x26
+/// (values that must survive a slow-path helper call), then the slots below.
+const FRAME_SIZE: i32 = 160;
 const SAVE_X21: u32 = 88;
 /// The jump cache of the vCPU running the block, which the run loop passes to the trampoline: the
 /// code (and so the chain stub) is shared by every vCPU, the cache is not.
@@ -110,6 +124,15 @@ const SAVE_X22_X23: i32 = 32;
 const SAVE_X24_X25: i32 = 48;
 const SAVE_X26_X27: i32 = 64;
 const SAVE_X28: i32 = 80;
+/// Where a memory thunk keeps the access address, the host flags, the address of its info pair
+/// and its return address across the helper call (`thunk`), and a helper stub its return address
+/// (`helper_stub`). They used to live in callee-saved registers, which now hold guest registers.
+/// Stubs and thunks never nest, so the two share `STUB_RETURN_SLOT`.
+const THUNK_ADDRESS_SLOT: u32 = 128;
+const THUNK_NZCV_SLOT: u32 = 136;
+const THUNK_INFO_SLOT: u32 = 144;
+const STUB_RETURN_SLOT: u32 = 152;
+const _: () = assert!(STUB_RETURN_SLOT as i32 + 8 <= FRAME_SIZE && FRAME_SIZE % 16 == 0);
 
 /// Builds `extern "C" fn(cpu: *mut Cpu, block: u64, jump_cache: u64, valid: u64,
 /// return_stack: u64) -> u64` (the call in `Cpu::step_block`).
@@ -420,16 +443,17 @@ const SIZES: [u8; 4] = [1, 2, 4, 8];
 
 /// A stub that calls a Rust helper with the block's x0..x7 as arguments, so a block reaches it
 /// with a one-instruction `bl` instead of materializing a 64-bit address, and spills and reloads
-/// the pinned guest registers around it (see `Stub`). The return address waits in `SAVED_LR`,
-/// which only the memory thunks use otherwise, and stubs and thunks never nest.
+/// the pinned guest registers around it (see `Stub`). The return address waits in
+/// `STUB_RETURN_SLOT`.
 fn helper_stub(asm: &mut Asm, helper: u64) -> Stub {
     let start = asm.here();
-    asm.mov(SAVED_LR, LINK_REGISTER);
+    asm.str(LINK_REGISTER, a64::SP, STUB_RETURN_SLOT);
     spill_pinned(asm);
     asm.mov_imm(CALL_TARGET, helper);
     asm.blr(CALL_TARGET);
     reload_pinned(asm);
-    asm.ret_reg(SAVED_LR);
+    asm.ldr(LINK_REGISTER, a64::SP, STUB_RETURN_SLOT);
+    asm.ret();
     Stub(start)
 }
 
@@ -465,12 +489,14 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64) -> Stub {
     const INFO: u32 = 7;
     const LOAD_STATUS: u32 = 1;
     let start = asm.here();
-    asm.mrs_nzcv(SAVED_NZCV);
-    asm.mov(SAVED_ADDRESS, ADDRESS);
-    asm.mov(SAVED_INFO, INFO);
-    asm.mov(SAVED_LR, LINK_REGISTER);
+    // CALL_TARGET is a scratch until the call below.
+    asm.mrs_nzcv(CALL_TARGET);
+    asm.str(CALL_TARGET, a64::SP, THUNK_NZCV_SLOT);
+    asm.str(ADDRESS, a64::SP, THUNK_ADDRESS_SLOT);
+    asm.str(INFO, a64::SP, THUNK_INFO_SLOT);
+    asm.str(LINK_REGISTER, a64::SP, STUB_RETURN_SLOT);
     // Tell the clock where in the block this access is (`Cpu::slow_access_insn`, index + 1);
-    // the helper clears it. CALL_TARGET is a scratch until the call below.
+    // the helper clears it.
     asm.ldr(CALL_TARGET, INFO, 8);
     asm.add_imm(CALL_TARGET, CALL_TARGET, 1, true);
     asm.str(CALL_TARGET, CPU, offset_of!(Cpu, slow_access_insn) as u32);
@@ -540,19 +566,22 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64) -> Stub {
         reload_pinned(asm);
         asm.cbnz(0, fail, true);
     }
-    asm.msr_nzcv(SAVED_NZCV);
-    asm.mov(ADDRESS, SAVED_ADDRESS);
+    asm.ldr(CALL_TARGET, a64::SP, THUNK_NZCV_SLOT);
+    asm.msr_nzcv(CALL_TARGET);
+    asm.ldr(ADDRESS, a64::SP, THUNK_ADDRESS_SLOT);
     if keep {
         asm.mov(0, SAVED_RESULT);
         asm.mov(1, SAVED_OPERAND);
     }
-    asm.ret_reg(SAVED_LR);
+    asm.ldr(LINK_REGISTER, a64::SP, STUB_RETURN_SLOT);
+    asm.ret();
     asm.bind(fail);
     if is_load {
         // `exit_fail` wants the status in x0.
         asm.mov(0, LOAD_STATUS);
     }
-    asm.ldr(1, SAVED_INFO, 8);
+    asm.ldr(1, a64::SP, THUNK_INFO_SLOT);
+    asm.ldr(1, 1, 8);
     asm.b_abs(exit_fail);
     Stub(start)
 }

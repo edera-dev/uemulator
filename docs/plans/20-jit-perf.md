@@ -533,3 +533,12 @@ Tried and dropped, each measured interleaved against the build before it:
 After the round the awk loop's generated-code time is 75% in blocks, 9% in the materialize stub (those block-start `bt`s), 9% in the cross-page check and 7% in the chain stub. Each further step of the kind above is worth a few percent. What would be worth more is structural: `icount` in a register (every block entry loads it and `next_event`, every exit stores it), r8..r15 pinned (needs the slow-path roles of x22..x28 moved to frame slots), and fewer TLB probes, which are still about nine instructions per memory access (a load and a store to the same address probe twice; a write-half hit could serve both).
 
 `--verify` on the Alpine kernel found one bug in the deferral (a `pop` pair whose TLB miss fallback never stored a record its inline path flushed: cf8dcf2, with a test). Rerun with the fix, it booted through the initramfs to the emergency shell without a divergence. The x86-64 backend's tests under Rosetta (15,873) and the WebAssembly corpus (1,194) pass with the reordered `TlbEntry`; they share no generated code with this round otherwise.
+
+## Round 15: what block code spends its time on (2026-12-16)
+
+Same benchmark as round 14. A `sample` profile mapped onto the code pages it hit (dumped from the running process with lldb), each host instruction classed by what it does. awk loop: prologue stubs 25%, TLB probes 23%, loads and stores of r8..r15 in `Cpu` 7%, `icount` 6%, flag records 5%, the exit-request byte 1.4%. `gzip -1` + `gunzip`: TLB probes 48% (much of it the wait on the guest access, attributed to the probe's instructions), `icount` 8%, flag records 8%, r8..r15 under 1%.
+
+- **The entry checks are not worth a register.** A build without the `block_exit_requested` load and branch at every linked entry measured 12.50 s in total against 12.54 s (noise), and `icount` is 6 to 8%, so the round 14 idea of keeping it in a register and folding the exit request into `next_event` is not worth what it costs every stub.
+- **r12..r15 are pinned** in x22, x23, x27 and x28 (`emit::PINNED_RUNS`), whose slow-path roles moved to frame slots. Compilers keep loop variables in the callee-saved registers; awk's hot blocks touch r12, r13 and r15 most. awk 4.84 s to 4.63 s (1.04x, medians of three interleaved), everything else unchanged. r8..r11 stay in `Cpu`: no host register is left.
+
+That leaves the TLB probe as the one large item: nine instructions per access, twice for a read-modify-write or a load followed by a store to the same address.

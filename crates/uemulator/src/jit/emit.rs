@@ -13,12 +13,12 @@
 //! - `PAGE_BASE` (x21): guest address of the block's page. Blocks are position independent: every
 //!   guest rip they use is `PAGE_BASE` plus an offset known when the block is translated (see
 //!   `Gen::rip_to`), and the `rip`s in `compile` and below are such offsets, not addresses.
-//! - `SAVED_ADDRESS` (x22) and `SAVED_NZCV` (x23): hold the access address and the host flags
-//!   across a slow-path helper call. x24..x28 are the other callee-saved ones (see their
-//!   constants); the prologue saves all of them.
-//! - x8..x15 hold guest rax..rdi (`PINNED_HOST_FIRST`) and are never scratch: block code may
-//!   write them only through `store_gpr`/`write_reg`, and reaches Rust only through a `Stub`,
-//!   which stores them to `Cpu::gpr` and loads them back around the helper.
+//! - x24..x26 (`SAVED_RESULT`, `SAVED_OPERAND`, `SAVED_EXTRA`): values block code needs after a
+//!   slow-path helper call. Callee-saved, like x22, x23, x27 and x28; the prologue saves all.
+//! - x8..x15 hold guest rax..rdi and x22, x23, x27, x28 guest r12..r15 (`pinned_host`). They
+//!   are never scratch: block code may write them only through `store_gpr`/`write_reg`, and
+//!   reaches Rust only through a `Stub`, which stores them to `Cpu::gpr` and loads them back
+//!   around the helper.
 //! - x0..x7 and x16 are caller-saved scratch: x0/x1 are the ALU operands and the helper
 //!   argument/return registers, `ADDRESS` (x2) the guest linear address being accessed,
 //!   `SCRATCH_A..C` (x3..x5) temporaries of address arithmetic and the TLB probe, `VALUE` (x6)
@@ -212,27 +212,42 @@ pub(super) const TLB_BASE: u32 = 20;
 /// address a block needs is this plus a translation-time offset. Callee-saved, so helper calls
 /// keep it.
 pub(super) const PAGE_BASE: u32 = 21;
-pub(super) const SAVED_ADDRESS: u32 = 22;
-/// Guest rax..rdi (`Cpu::gpr[0..8]`) live in host x8..x15 for as long as generated code runs,
-/// across chained and linked blocks: the trampoline loads them, and every way out of generated
-/// code (the exit stubs, every helper stub and memory thunk, see `Stub`) stores them back to
-/// `Cpu::gpr` first, and the stubs that return reload them, since the helper may have changed
-/// them (the interpreter; `Cpu::vmexit` inside a slow-path access rewrites rsp and rax). Caller-
-/// saved registers, which no other role used; every callee-saved one already has a role. The
-/// assembler refuses to let block code write them except through `load_gpr`/`store_gpr`/
-/// `write_reg` (`Asm::reserve`), and refuses `blr`/`br`/`bl_abs` there, so a lowering that
-/// hard-codes one as scratch fails every test that compiles it. `docs/plans/06-jit.md`,
-/// "Pinned guest registers".
-pub(super) const PINNED_HOST_FIRST: u32 = 8;
-pub(super) const PINNED_GUEST_COUNT: u8 = 8;
-pub(super) const PINNED_HOST_MASK: u32 = ((1 << PINNED_GUEST_COUNT) - 1) << PINNED_HOST_FIRST;
+/// Guest rax..rdi (`Cpu::gpr[0..8]`) live in host x8..x15, and r12..r15 in x22, x23, x27 and x28,
+/// for as long as generated code runs, across chained and linked blocks: the trampoline loads
+/// them, and every way out of generated code (the exit stubs, every helper stub and memory
+/// thunk, see `Stub`) stores them back to `Cpu::gpr` first, and the stubs that return reload
+/// them, since the helper may have changed them (the interpreter; `Cpu::vmexit` inside a
+/// slow-path access rewrites rsp and rax). r12..r15 are the SysV callee-saved registers
+/// compilers keep loop variables in; r8..r11 stay in `Cpu` for want of host registers (x24..x26
+/// carry values across slow paths, x16..x18 and x29/x30 have fixed jobs). The assembler refuses
+/// to let block code write them except through `load_gpr`/`store_gpr`/`write_reg`
+/// (`Asm::reserve`), or touch their `Cpu::gpr` slots (`Asm::reserve_slots`), and refuses
+/// `blr`/`br`/`bl_abs` there, so a lowering that hard-codes one as scratch fails every test that
+/// compiles it. `docs/plans/06-jit.md`, "Pinned guest registers".
+///
+/// Each run is (first guest register, first host register, length); every run has an even
+/// length and starts at an even guest register, so `arch_a64` spills and reloads it in pairs.
+pub(super) const PINNED_RUNS: [(u8, u32, u8); 3] = [(0, 8, 8), (12, 22, 2), (14, 27, 2)];
+pub(super) const PINNED_HOST_MASK: u32 = {
+    let mut mask = 0;
+    let mut run = 0;
+    while run < PINNED_RUNS.len() {
+        let (_, host, count) = PINNED_RUNS[run];
+        mask |= ((1 << count) - 1) << host;
+        run += 1;
+    }
+    mask
+};
 
 /// The host register guest register `reg` lives in, if it is pinned.
 pub(super) fn pinned_host(reg: u8) -> Option<u32> {
-    (reg < PINNED_GUEST_COUNT).then_some(PINNED_HOST_FIRST + reg as u32)
+    PINNED_RUNS.iter().find_map(|&(guest, host, count)| {
+        (guest..guest + count)
+            .contains(&reg)
+            .then(|| host + (reg - guest) as u32)
+    })
 }
 
-pub(super) const SAVED_NZCV: u32 = 23;
 /// Callee-saved homes for values that must outlive a slow-path helper call: the result and
 /// second operand of a read-modify-write instruction whose store takes the slow path (its flags
 /// are recorded only after the store succeeded), a computed branch target, and a value the
@@ -240,10 +255,6 @@ pub(super) const SAVED_NZCV: u32 = 23;
 pub(super) const SAVED_RESULT: u32 = 24;
 pub(super) const SAVED_OPERAND: u32 = 25;
 const SAVED_EXTRA: u32 = 26;
-/// Used only by the memory thunks in the prologue (`arch_a64::thunk`): the address of the
-/// `[rip, block index]` pair of the access that called them, and their return address.
-pub(super) const SAVED_INFO: u32 = 27;
-pub(super) const SAVED_LR: u32 = 28;
 /// The slow path hands its info pair to the thunk in this register.
 const SLOW_INFO: u32 = 7;
 const ADDRESS: u32 = 2;
@@ -951,10 +962,10 @@ impl<'a> Gen<'a> {
     pub fn new(base: u64, addrs: &'a Addrs, insns: &'a [Insn]) -> Self {
         let mut asm = Asm::new(base);
         asm.reserve(PINNED_HOST_MASK);
-        asm.reserve_slots(
-            CPU,
-            GPR_OFFSET..GPR_OFFSET + GPR_SIZE * PINNED_GUEST_COUNT as u32,
-        );
+        for (guest, _, count) in PINNED_RUNS {
+            let start = GPR_OFFSET + GPR_SIZE * guest as u32;
+            asm.reserve_slots(CPU, start..start + GPR_SIZE * count as u32);
+        }
         Gen {
             asm,
             addrs,
@@ -9357,7 +9368,15 @@ mod tests {
     fn block_code_cannot_use_a_pinned_register_as_scratch() {
         let insns: [Insn; 0] = [];
         let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
-        generator.asm.mov_imm(PINNED_HOST_FIRST + 1, 5);
+        generator.asm.mov_imm(pinned_host(1).unwrap(), 5);
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved for a guest register")]
+    fn block_code_cannot_use_a_callee_saved_pinned_register_as_scratch() {
+        let insns: [Insn; 0] = [];
+        let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
+        generator.asm.mrs_nzcv(pinned_host(15).unwrap());
     }
 
     #[test]
@@ -9367,7 +9386,7 @@ mod tests {
         let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
         generator
             .asm
-            .ldp_off(0, PINNED_HOST_FIRST + 7, SCRATCH_A, 0);
+            .ldp_off(0, pinned_host(7).unwrap(), SCRATCH_A, 0);
     }
 
     /// The pinned registers' slots in `Cpu` are stale while a block runs.
@@ -9385,6 +9404,15 @@ mod tests {
         let insns: [Insn; 0] = [];
         let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
         generator.asm.strb(0, CPU, GPR_OFFSET + GPR_SIZE * 7 + 1);
+    }
+
+    /// Every run of pinned registers is guarded, not only the last one reserved.
+    #[test]
+    #[should_panic(expected = "guest register held in a host register")]
+    fn block_code_cannot_read_r12_from_cpu() {
+        let insns: [Insn; 0] = [];
+        let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
+        generator.asm.ldr(0, CPU, GPR_OFFSET + GPR_SIZE * 12);
     }
 
     #[test]
@@ -9417,9 +9445,16 @@ mod tests {
         generator.store_gpr(8, 1);
         generator.load_gpr(0, 8);
         assert_eq!(generator.asm.code.len(), 5);
-        assert_eq!(pinned_host(7), Some(PINNED_HOST_FIRST + 7));
+        assert_eq!(pinned_host(0), Some(8));
+        assert_eq!(pinned_host(7), Some(15));
         assert_eq!(pinned_host(8), None);
-        assert_eq!(PINNED_HOST_MASK, 0xff00);
+        assert_eq!(pinned_host(11), None);
+        assert_eq!(pinned_host(12), Some(22));
+        assert_eq!(pinned_host(13), Some(23));
+        assert_eq!(pinned_host(14), Some(27));
+        assert_eq!(pinned_host(15), Some(28));
+        assert_eq!(pinned_host(16), None);
+        assert_eq!(PINNED_HOST_MASK, 0x18c0_ff00);
     }
 
     fn and_constant_result(constant: u64, input: u64) -> (u64, usize) {

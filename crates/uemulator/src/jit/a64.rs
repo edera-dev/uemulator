@@ -229,7 +229,7 @@ pub(crate) struct Asm {
     pinned_write_allowed: bool,
     /// Memory no load or store may address through `[base, #offset]`: the `Cpu::gpr` slots of
     /// the pinned registers, which are stale while generated code runs (`reserve_slots`).
-    reserved_slots: Option<(u32, core::ops::Range<u32>)>,
+    reserved_slots: Vec<(u32, core::ops::Range<u32>)>,
 }
 
 /// The operation of an LSE `ld<op>al` atomic (`Asm::ld_atomic`), as its opc field. `Clear` is
@@ -323,7 +323,7 @@ impl Asm {
             reserved: 0,
             calls: 0,
             pinned_write_allowed: false,
-            reserved_slots: None,
+            reserved_slots: Vec::new(),
         }
     }
 
@@ -332,17 +332,19 @@ impl Asm {
         self.reserved = mask;
     }
 
-    /// Makes a load or store at `[base, #offset]` with `offset` in `bytes` a bug: in block code the
-    /// pinned registers' slots in `Cpu::gpr` are only right at the trampoline and in the stubs.
+    /// Makes a load or store at `[base, #offset]` with `offset` in `bytes` a bug, in addition to
+    /// the ranges reserved before: in block code the pinned registers' slots in `Cpu::gpr` are
+    /// only right at the trampoline and in the stubs.
     pub fn reserve_slots(&mut self, base: u32, bytes: core::ops::Range<u32>) {
-        self.reserved_slots = Some((base, bytes));
+        self.reserved_slots.push((base, bytes));
     }
 
     /// Panics in tests on an access to a reserved slot (see `reserve_slots`).
     fn check_slot(&self, rn: u32, offset: u32, size: u32) {
-        if cfg!(test)
-            && let Some((base, bytes)) = &self.reserved_slots
-        {
+        if !cfg!(test) {
+            return;
+        }
+        for (base, bytes) in &self.reserved_slots {
             assert!(
                 rn != *base || offset + size <= bytes.start || offset >= bytes.end,
                 "access at offset {offset:#x} of a guest register held in a host register; \

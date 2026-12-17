@@ -458,3 +458,42 @@ fn a_deferred_flag_record_survives_a_stack_pair_that_misses_the_tlb() {
         }
     }
 }
+
+/// On aarch64 guest r12..r15 live in callee-saved host registers (`emit::PINNED_RUNS`) that the
+/// memory thunks and helper stubs once used for their own state. Each piece below crosses a way
+/// out of block code with all four live and distinct: a load and a read-modify-write that miss
+/// the cold TLB, an instruction the interpreter runs (`cpuid`), a push/pop pair, stack stores of
+/// them, and a chained jump; the trailing `pushfq` reads flags computed from them.
+#[test]
+fn r12_to_r15_survive_every_way_out_of_block_code() {
+    const PIECES: [&[u8]; 5] = [
+        // add r12, r13; adc r14, r15; mov rax, [rbx+0x800]; add dword ptr [rbx], eax; xor r13, r12
+        &[
+            0x4d, 0x01, 0xec, 0x4d, 0x11, 0xfe, 0x48, 0x8b, 0x83, 0x00, 0x08, 0x00, 0x00, 0x01,
+            0x03, 0x4d, 0x31, 0xe5,
+        ],
+        // sub r15, r14; cpuid; add r12, r15
+        &[0x4d, 0x29, 0xf7, 0x0f, 0xa2, 0x4d, 0x01, 0xfc],
+        // push r12; push r13; pop r14; pop r15
+        &[0x41, 0x54, 0x41, 0x55, 0x41, 0x5e, 0x41, 0x5f],
+        // sub rsp, 16; mov [rsp], r12; mov [rsp+8], r15; pop r13; pop r12
+        &[
+            0x48, 0x83, 0xec, 0x10, 0x4c, 0x89, 0x24, 0x24, 0x4c, 0x89, 0x7c, 0x24, 0x08, 0x41,
+            0x5d, 0x41, 0x5c,
+        ],
+        // imul r14, r13; lea r15, [r12+r14*2+3]; jmp +0
+        &[
+            0x4d, 0x0f, 0xaf, 0xf5, 0x4f, 0x8d, 0x7c, 0x74, 0x03, 0xeb, 0x00,
+        ],
+    ];
+    // xor r12, r14; pushfq; pop rcx; hlt
+    const END: [u8; 6] = [0x4d, 0x31, 0xf4, 0x9c, 0x59, HLT];
+    for (rax, rcx, rdx, memory) in INPUTS {
+        let code = [PIECES.concat().as_slice(), &END].concat();
+        run_case(&code, "r12..r15", rax, rcx, rdx, memory);
+        for piece in PIECES {
+            let code = [piece, &END].concat();
+            run_case(&code, &format!("{piece:02x?}"), rax, rcx, rdx, memory);
+        }
+    }
+}
