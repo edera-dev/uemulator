@@ -71,7 +71,7 @@ use super::vector::{
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{CodeMode, Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::flags::{
-    AC, ARITH, CF, DF, IF, IOPL, LazyFlagsOp, OF, RESERVED_ONE, SZP_CF_OF_SRC_CF_BIT, TF, ZF,
+    AC, ARITH, CF, DF, IF, IOPL, LazyFlagsOp, OF, RESERVED_ONE, SF, SZP_CF_OF_SRC_CF_BIT, TF, ZF,
 };
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE};
@@ -4475,8 +4475,38 @@ impl<'a> Gen<'a> {
         self.asm.ldr(flags, CPU, EFLAGS_OFFSET);
         self.asm.bfi(flags, carry, CF.trailing_zeros(), 1, true);
         self.asm.str(flags, CPU, EFLAGS_OFFSET);
-        self.live = None;
+        self.load_live_flags_from_eflags(flags, carry);
         stored
+    }
+
+    /// Sets the host NZCV to the guest flags in `eflags_register` as a `subs` would leave them
+    /// (N = SF, Z = ZF, C = not CF, V = OF) and makes them `live` as `FlagKind::Sub`, so a
+    /// jcc, setcc or cmov that follows tests them in place instead of calling the condition
+    /// stub; only PF has no host flag. The record in `Cpu` must already be `Eflags` with these
+    /// values (the host flags then describe it, as `live` requires). `carry_register` holds CF
+    /// alone (0 or 1). Clobbers x0 and x1.
+    fn load_live_flags_from_eflags(&mut self, eflags_register: u32, carry_register: u32) {
+        const NZCV_V_BIT: u32 = 28;
+        const NZCV_C_BIT: u32 = 29;
+        const NZCV_Z_BIT: u32 = 30;
+        // ZF and SF are adjacent in EFLAGS in the order Z and N are in NZCV.
+        const _: () = assert!(SF == ZF << 1);
+        let (nzcv, bit) = (0, 1);
+        self.asm
+            .ubfx(nzcv, eflags_register, ZF.trailing_zeros(), 2, true);
+        self.asm.lsl_imm(nzcv, nzcv, NZCV_Z_BIT);
+        self.asm
+            .ubfx(bit, eflags_register, OF.trailing_zeros(), 1, true);
+        self.asm.lsl_imm(bit, bit, NZCV_V_BIT);
+        self.asm.orr(nzcv, nzcv, bit, true);
+        self.asm.mov_imm(bit, 1);
+        self.asm.eor(bit, bit, carry_register, true);
+        self.asm.lsl_imm(bit, bit, NZCV_C_BIT);
+        self.asm.orr(nzcv, nzcv, bit, true);
+        self.asm.msr_nzcv(nzcv);
+        self.live = Some(LiveFlags {
+            kind: FlagKind::Sub,
+        });
     }
 
     /// mulx: vvvv and ModRM.reg get the low and high halves of rdx times r/m, unsigned, flags
