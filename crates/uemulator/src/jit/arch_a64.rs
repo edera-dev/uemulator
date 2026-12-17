@@ -18,6 +18,7 @@ use super::native::{
     JUMP_ENTRY_SHIFT, ResolveTarget, jump_cache_mask,
 };
 use crate::cpu::decode::Insn;
+use crate::cpu::flags::{AF, ARITH, CF, LazyFlagsOp, OF, PF, RESERVED_ONE, SF, ZF};
 use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TlbEntry};
 
 pub(crate) use super::emit::Addrs;
@@ -30,8 +31,9 @@ pub(crate) struct Prologue {
 }
 
 /// A prologue stub or memory thunk a block may call (`Gen::call`). Only this file makes them, and
-/// every one stores the pinned guest registers to `Cpu::gpr` before its helper runs and loads
-/// them back after (`spill_pinned`, `reload_pinned`): a helper reads and writes guest registers
+/// every one that reaches Rust stores the pinned guest registers to `Cpu::gpr` before its helper
+/// runs and loads them back after (`spill_pinned`, `reload_pinned`; the flag stubs of
+/// `flags_stub` never touch x8..x15 and spill only on their way to Rust): a helper reads and writes guest registers
 /// through `Cpu`, and the Rust call clobbers x8..x15. A helper reached any other way would see
 /// stale registers and lose the guest's, which is why `Gen::call` takes this and not an address.
 #[derive(Clone, Copy)]
@@ -165,7 +167,10 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     let cross_page_check = cross_page_check(&mut asm);
     let addrs = Addrs {
         exec: exec_stub(&mut asm),
-        cond: helper_stub(&mut asm, helpers::helper_cond as *const () as usize as u64),
+        cond: {
+            let rust = helper_stub(&mut asm, helpers::helper_cond as *const () as usize as u64);
+            flags_stub(&mut asm, FlagsStub::Condition, rust)
+        },
         rotate_flags: helper_stub(
             &mut asm,
             helpers::helper_set_rotate_flags as *const () as usize as u64,
@@ -174,10 +179,13 @@ pub(crate) fn prologue(base: u64) -> Prologue {
             &mut asm,
             helpers::helper_whole_vector as *const () as usize as u64,
         ),
-        materialize_flags: helper_stub(
-            &mut asm,
-            helpers::helper_materialize_flags as *const () as usize as u64,
-        ),
+        materialize_flags: {
+            let rust = helper_stub(
+                &mut asm,
+                helpers::helper_materialize_flags as *const () as usize as u64,
+            );
+            flags_stub(&mut asm, FlagsStub::Materialize, rust)
+        },
         rdtsc: helper_stub(&mut asm, helpers::helper_rdtsc as *const () as usize as u64),
         pause: helper_stub(&mut asm, helpers::helper_pause as *const () as usize as u64),
         exit_ok,
@@ -207,6 +215,204 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         code: bytes(&asm.code),
         addrs,
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FlagsStub {
+    /// `helper_cond(cpu, cc)`: x0 = 1 when x86 condition `cc` (x1, low nibble) holds, else 0.
+    Condition,
+    /// `helper_materialize_flags(cpu)`: the arithmetic flags into `Cpu::eflags`, `lazy_op` to
+    /// `Eflags`.
+    Materialize,
+}
+
+/// `flags::compute` in machine code for the lazy records a block leaves most (Eflags, Add, Sub,
+/// Logic, Inc, Dec, SzpCfOf at any width), so a condition the host flags no longer hold (a jcc
+/// starting a block, one after a memory access, one after `bt`) and the materializing of
+/// bt/pushf/adcx cost a few dozen instructions instead of a Rust call: the stub touches only x2..x7,
+/// x16 and x17, so the pinned guest registers stay where they are. Adc and Sbb records tail-jump
+/// to `rust`, the `helper_stub` of the same helper, with x0, x1 and x30 as the block set them.
+/// `the_flag_stubs_match_compute_for_every_record` (below) holds the two to the same answers;
+/// change them together.
+fn flags_stub(asm: &mut Asm, kind: FlagsStub, rust: Stub) -> Stub {
+    const LAZY_OP: u32 = offset_of!(Cpu, lazy_op) as u32;
+    const LAZY_SIZE: u32 = offset_of!(Cpu, lazy_size) as u32;
+    const LAZY_DST: u32 = offset_of!(Cpu, lazy_dst) as u32;
+    const LAZY_SRC: u32 = offset_of!(Cpu, lazy_src) as u32;
+    const EFLAGS: u32 = offset_of!(Cpu, eflags) as u32;
+    const CONDITION: u32 = 1;
+    /// Parity of a nibble, bit n set when n has an even number of ones (x86 PF set).
+    const EVEN_PARITY_NIBBLES: u64 = 0x9669;
+    const NIBBLE: u64 = 0xf;
+    const HIGHEST_BIT: u32 = 63;
+    const BYTE_BITS_SHIFT: u32 = 3;
+    const WIDEST: u32 = 8;
+    let (op, shift, result, source, flags, temp, aligned_result, aligned_source) =
+        (2, 3, 4, 5, 6, 7, 16, 17);
+    let start = asm.here();
+    let (eflags, add, sub, done, fallback) = (
+        asm.label(),
+        asm.label(),
+        asm.label(),
+        asm.label(),
+        asm.label(),
+    );
+    asm.ldrb(op, CPU, LAZY_OP);
+    asm.cbz(op, eflags, false);
+    // shift = 64 - 8 * size aligns the operand's sign bit with bit 63 (a size of 8, or 0 from
+    // a record that never set it, shifts by 0 mod 64: `mask` treats anything else as 8 bytes).
+    asm.ldrb(shift, CPU, LAZY_SIZE);
+    asm.cmp_imm(shift, WIDEST, false);
+    asm.b_cond(a64::HI, fallback);
+    asm.mov_imm(temp, WIDEST as u64);
+    asm.sub(shift, temp, shift, true);
+    asm.lsl_imm(shift, shift, BYTE_BITS_SHIFT);
+    asm.ldr(result, CPU, LAZY_DST);
+    asm.ldr(source, CPU, LAZY_SRC);
+    // PF from the low byte of the result, whatever the width.
+    asm.lsr_imm(temp, result, 4);
+    asm.eor(temp, temp, result, true);
+    assert!(asm.and_imm(temp, temp, NIBBLE, true));
+    asm.mov_imm(flags, EVEN_PARITY_NIBBLES);
+    asm.lsrv(flags, flags, temp, true);
+    assert!(asm.and_imm(flags, flags, 1, true));
+    asm.lsl_imm(flags, flags, PF.trailing_zeros());
+    // ZF and SF from the aligned result.
+    asm.lslv(aligned_result, result, shift, true);
+    asm.cmp_imm(aligned_result, 0, true);
+    asm.cset(temp, a64::EQ);
+    asm.bfi(flags, temp, ZF.trailing_zeros(), 1, true);
+    asm.lsr_imm(temp, aligned_result, HIGHEST_BIT);
+    asm.bfi(flags, temp, SF.trailing_zeros(), 1, true);
+    let szp_only = done;
+    asm.cmp_imm(op, LazyFlagsOp::Logic as u32, false);
+    asm.b_cond(a64::EQ, szp_only);
+    asm.cmp_imm(op, LazyFlagsOp::Add as u32, false);
+    asm.b_cond(a64::EQ, add);
+    asm.cmp_imm(op, LazyFlagsOp::Sub as u32, false);
+    asm.b_cond(a64::EQ, sub);
+    let (inc, dec) = (asm.label(), asm.label());
+    asm.cmp_imm(op, LazyFlagsOp::Inc as u32, false);
+    asm.b_cond(a64::EQ, inc);
+    asm.cmp_imm(op, LazyFlagsOp::Dec as u32, false);
+    asm.b_cond(a64::EQ, dec);
+    asm.cmp_imm(op, LazyFlagsOp::SzpCfOf as u32, false);
+    asm.b_cond(a64::NE, fallback);
+    // SzpCfOf: CF and OF are bits 0 and 1 of `lazy_src`, AF clear.
+    asm.bfi(flags, source, CF.trailing_zeros(), 1, true);
+    asm.lsr_imm(temp, source, 1);
+    asm.bfi(flags, temp, OF.trailing_zeros(), 1, true);
+    asm.b(done);
+    // Add, Sub, Inc and Dec: `a` (the first operand) is recovered from the result and `b`; the
+    // carry is an unsigned compare of the aligned values, OF the sign of the aligned operands'
+    // agreement, AF bit 4 of a ^ b ^ result. Inc and Dec are Add and Sub of 1 that keep CF,
+    // which rides in bit 0 of `lazy_src`.
+    for (entry, adding, keeps_carry) in [
+        (add, true, false),
+        (sub, false, false),
+        (inc, true, true),
+        (dec, false, true),
+    ] {
+        asm.bind(entry);
+        if keeps_carry {
+            asm.bfi(flags, source, CF.trailing_zeros(), 1, true);
+            asm.mov_imm(source, 1);
+        }
+        asm.lslv(aligned_source, source, shift, true);
+        // AF: (a ^ b ^ result) & AF, with a = result -+ b (bit 4 needs no masking).
+        if adding {
+            asm.sub(temp, result, source, true);
+        } else {
+            asm.add(temp, result, source, true);
+        }
+        asm.eor(temp, temp, source, true);
+        asm.eor(temp, temp, result, true);
+        asm.lsr_imm(temp, temp, AF.trailing_zeros());
+        asm.bfi(flags, temp, AF.trailing_zeros(), 1, true);
+        // `a` aligned: result - b for an add, result + b for a subtraction (wrapping, like the
+        // operation itself at this width).
+        if adding {
+            asm.sub(temp, aligned_result, aligned_source, true);
+        } else {
+            asm.add(temp, aligned_result, aligned_source, true);
+        }
+        if !keeps_carry {
+            // Add: carry when result < b. Sub: borrow when a < b.
+            if adding {
+                asm.cmp(aligned_result, aligned_source, true);
+            } else {
+                asm.cmp(temp, aligned_source, true);
+            }
+            asm.cset(op, a64::CC);
+            asm.bfi(flags, op, CF.trailing_zeros(), 1, true);
+        }
+        // OF: add when a and b agree in sign and the result does not; sub when a and b differ
+        // and the result differs from a.
+        if adding {
+            asm.eor(op, aligned_result, temp, true);
+            asm.eor(source, aligned_result, aligned_source, true);
+        } else {
+            asm.eor(op, temp, aligned_source, true);
+            asm.eor(source, temp, aligned_result, true);
+        }
+        asm.and(op, op, source, true);
+        asm.lsr_imm(op, op, HIGHEST_BIT);
+        asm.bfi(flags, op, OF.trailing_zeros(), 1, true);
+        asm.b(done);
+    }
+    asm.bind(eflags);
+    asm.ldr(flags, CPU, EFLAGS);
+    if kind == FlagsStub::Materialize {
+        // Already materialized.
+        asm.ret();
+    } else {
+        asm.mov_imm(temp, ARITH);
+        asm.and(flags, flags, temp, true);
+    }
+    asm.bind(done);
+    match kind {
+        FlagsStub::Materialize => {
+            asm.ldr(temp, CPU, EFLAGS);
+            asm.mov_imm(op, !ARITH | RESERVED_ONE);
+            asm.and(temp, temp, op, true);
+            asm.orr(temp, temp, flags, true);
+            asm.mov_imm(op, RESERVED_ONE);
+            asm.orr(temp, temp, op, true);
+            asm.str(temp, CPU, EFLAGS);
+            asm.strb(a64::XZR, CPU, LAZY_OP);
+            asm.ret();
+        }
+        FlagsStub::Condition => {
+            // Bit n of `table` is whether condition pair n (O, B, E, BE, S, P, L, LE) holds;
+            // the low bit of `cc` negates it.
+            let (table, bit) = (op, temp);
+            asm.lsr_imm(table, flags, OF.trailing_zeros());
+            assert!(asm.and_imm(table, table, 1, true));
+            asm.bfi(table, flags, 1, 1, true);
+            asm.lsr_imm(bit, flags, ZF.trailing_zeros());
+            asm.bfi(table, bit, 2, 1, true);
+            asm.orr(bit, bit, flags, true);
+            asm.bfi(table, bit, 3, 1, true);
+            asm.lsr_imm(bit, flags, SF.trailing_zeros());
+            asm.bfi(table, bit, 4, 1, true);
+            asm.lsr_imm(source, flags, PF.trailing_zeros());
+            asm.bfi(table, source, 5, 1, true);
+            asm.lsr_imm(source, flags, OF.trailing_zeros());
+            asm.eor(bit, bit, source, true);
+            asm.bfi(table, bit, 6, 1, true);
+            asm.lsr_imm(source, flags, ZF.trailing_zeros());
+            asm.orr(bit, bit, source, true);
+            asm.bfi(table, bit, 7, 1, true);
+            asm.ubfx(bit, CONDITION, 1, 3, true);
+            asm.lsrv(table, table, bit, true);
+            asm.eor(table, table, CONDITION, true);
+            assert!(asm.and_imm(0, table, 1, true));
+            asm.ret();
+        }
+    }
+    asm.bind(fallback);
+    asm.b_abs(rust.address());
+    Stub(start)
 }
 
 /// Operand sizes of the memory thunks, indexed by `Gen::size_index`.
@@ -605,6 +811,109 @@ mod tests {
             let offset = ((word & BRANCH_IMM26_MASK) << 6) as i32 >> 6;
             assert_eq!(SITE as i64 + offset as i64 * INSN_BYTES, destination as i64);
         }
+    }
+
+    /// Runs `flags_stub` of `kind` on `cpu` with `cc` in x1 and returns x0, or `None` when it
+    /// handed the record to the Rust helper.
+    fn run_flags_stub(kind: FlagsStub, cpu: &mut Cpu, cc: u64) -> Option<u64> {
+        const FALLBACK_MARKER: u64 = 0xfa11;
+        let memory = crate::sys::ExecMem::new(16384).unwrap();
+        let mut asm = Asm::new(memory.base());
+        // fn(cpu, cc) -> u64 with x19 = cpu, as in a block.
+        asm.stp_pre(29, 30, a64::SP, -32);
+        asm.stp_off(19, 20, a64::SP, 16);
+        asm.mov(CPU, 0);
+        let call = asm.here();
+        asm.nop();
+        asm.ldp_off(19, 20, a64::SP, 16);
+        asm.ldp_post(29, 30, a64::SP, 32);
+        asm.ret();
+        let rust = Stub(asm.here());
+        asm.mov_imm(0, FALLBACK_MARKER);
+        asm.ret();
+        let stub = flags_stub(&mut asm, kind, rust);
+        asm.finish();
+        let offset = (stub.address() - call) as i64 / 4;
+        let at = ((call - memory.base()) / 4) as usize;
+        asm.code[at] = 0x9400_0000u32 | (offset as u32 & 0x03ff_ffff);
+        let _guard = crate::jit::serialize_jit_tests();
+        memory.write(0, &asm.code);
+        let function: extern "C" fn(*mut Cpu, u64) -> u64 =
+            unsafe { core::mem::transmute(memory.base() as usize) };
+        let value = function(cpu, cc);
+        (value != FALLBACK_MARKER).then_some(value)
+    }
+
+    #[test]
+    fn the_flag_stubs_match_compute_for_every_record() {
+        use crate::cpu::flags::{LazyFlagsOp::*, compute};
+        const VALUES: [u64; 14] = [
+            0,
+            1,
+            0xf,
+            0x10,
+            0x7f,
+            0x80,
+            0xff,
+            0x7fff,
+            0x8000,
+            0x7fff_ffff,
+            0x8000_0000,
+            i64::MAX as u64,
+            1 << 63,
+            0xdead_beef_cafe_f00d,
+        ];
+        let mut harness = crate::testkit::Harness::new(&[]);
+        let cpu = &mut harness.cpu;
+        let mut checked = 0;
+        for op in [Eflags, Add, Adc, Sub, Sbb, Logic, Inc, Dec, SzpCfOf] {
+            for size in [1u8, 2, 4, 8] {
+                for dst in VALUES {
+                    for src in VALUES {
+                        let eflags = (dst ^ src.rotate_left(7)) & 0x3f_7fd7 | RESERVED_ONE;
+                        let record = |cpu: &mut Cpu| {
+                            cpu.lazy_op = op;
+                            cpu.lazy_size = size;
+                            cpu.lazy_dst = dst;
+                            cpu.lazy_src = src;
+                            cpu.lazy_src2 = 1;
+                            cpu.eflags = eflags;
+                        };
+                        let rust_only = matches!(op, Adc | Sbb);
+                        let expected = (eflags & !ARITH)
+                            | compute(op, size, dst, src, 1, eflags)
+                            | RESERVED_ONE;
+                        for cc in 0..16u64 {
+                            record(cpu);
+                            let holds = cpu.condition_holds(cc as u8) as u64;
+                            let got = run_flags_stub(FlagsStub::Condition, cpu, cc);
+                            if rust_only {
+                                assert_eq!(got, None, "{op:?} goes to Rust");
+                            } else {
+                                assert_eq!(
+                                    got,
+                                    Some(holds),
+                                    "cc {cc:#x} {op:?} size {size} dst {dst:#x} src {src:#x}"
+                                );
+                            }
+                        }
+                        record(cpu);
+                        let got = run_flags_stub(FlagsStub::Materialize, cpu, 0);
+                        if rust_only {
+                            assert_eq!(got, None);
+                            continue;
+                        }
+                        assert_eq!(
+                            (cpu.eflags, cpu.lazy_op),
+                            (expected, Eflags),
+                            "materialize {op:?} size {size} dst {dst:#x} src {src:#x}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 7 * 4 * VALUES.len() * VALUES.len());
     }
 
     #[test]
