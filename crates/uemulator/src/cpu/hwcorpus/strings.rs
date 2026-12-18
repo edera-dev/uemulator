@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("strings", include_bytes!("data/strings.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("strings", include_bytes!("data/strings.bin"));
 
 #[test]
 fn one_movsb_cld_0() {

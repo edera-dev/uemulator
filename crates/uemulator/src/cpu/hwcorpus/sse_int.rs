@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("sse_int", include_bytes!("data/sse_int.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("sse_int", include_bytes!("data/sse_int.bin"));
 
 #[test]
 fn paddb_128_0() {

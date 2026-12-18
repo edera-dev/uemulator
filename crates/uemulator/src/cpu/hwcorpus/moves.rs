@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("moves", include_bytes!("data/moves.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("moves", include_bytes!("data/moves.bin"));
 
 #[test]
 fn cmovo16_0() {

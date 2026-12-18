@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("sse_fp", include_bytes!("data/sse_fp.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("sse_fp", include_bytes!("data/sse_fp.bin"));
 
 #[test]
 fn addps_128_0() {
