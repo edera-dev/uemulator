@@ -899,6 +899,8 @@ enum SlowKind {
 }
 
 struct Slow {
+    /// The deferred flag record where the path branches off, which it stores first.
+    flags: Option<PendingFlags>,
     /// Taken from the inline TLB probe on a miss.
     slow: Label,
     /// Where the inline path continues after the access completes.
@@ -949,6 +951,104 @@ enum RmwOp {
     BitTest(u8, u8),
 }
 
+/// An operand of a deferred flag record: a pinned guest register's host register or a constant.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FlagOperand {
+    Host(u8),
+    Imm(u64),
+}
+
+/// The result of a deferred flag record: a pinned guest register's host register holding it,
+/// or a cmp's difference, worked out again when the record is stored.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PendingResult {
+    Host(u8),
+    Sub(u8, FlagOperand),
+}
+
+/// The lazy flag record of a register-only ALU instruction, kept out of `Cpu` while every value
+/// it names still sits in a pinned guest register (or is a constant), as `emit.rs` does on
+/// aarch64: most records are replaced by a later ALU instruction before anything reads them,
+/// and each store cost three. Only the low `size` bytes of the values count (`flags::compute`
+/// and `rebuild_flags_from_sub` mask them), so a byte or word result merged into its register
+/// is as good as the narrow value. `Gen::flush_flags` stores it; see `Gen::pending_flags` for
+/// when.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct PendingFlags {
+    lazy_op: LazyFlagsOp,
+    size: u8,
+    result: PendingResult,
+    source: FlagOperand,
+}
+
+impl PendingFlags {
+    fn reads(&self, host: u8) -> bool {
+        let operand = |operand: FlagOperand| operand == FlagOperand::Host(host);
+        let result = match self.result {
+            PendingResult::Host(register) => register == host,
+            PendingResult::Sub(register, other) => register == host || operand(other),
+        };
+        result || operand(self.source)
+    }
+}
+
+/// The instructions a deferred flag record (`Gen::pending_flags`) may stay pending across:
+/// moves, lea, push and pop, the ALU group without adc, sbb or LOCK, test and jcc. Their
+/// lowerings reach `Cpu`'s flag record only through `store_lazy`, `call`, `rebuild_flags_from_sub`
+/// and `materialize_flags`, which store or replace it, write pinned registers only through
+/// `write_reg`, and leave the block only through the exit functions, which store it. Adding an
+/// opcode here means checking its lowering for the same.
+fn keeps_pending_flags(insn: &Insn) -> bool {
+    const ALU_ADC_ROW: u8 = 2;
+    const ALU_SBB_ROW: u8 = 3;
+    if insn.lock || insn.rep != 0 {
+        return false;
+    }
+    let group_row = insn.reg & 7;
+    match insn.op {
+        0x00..=0x3f if insn.op & 7 < 6 => {
+            !matches!((insn.op >> 3) as u8 & 7, ALU_ADC_ROW | ALU_SBB_ROW)
+        }
+        0x80 | 0x81 | 0x83 => !matches!(group_row, ALU_ADC_ROW | ALU_SBB_ROW),
+        0x84 | 0x85 | 0xa8 | 0xa9 => true,
+        // test r/m, imm
+        0xf6 | 0xf7 => group_row <= 1,
+        0x88..=0x8b | 0x8d | 0xb0..=0xbf | 0x50..=0x5f | 0x63 | 0x90 => true,
+        0xc6 | 0xc7 => group_row == 0,
+        0x1b6 | 0x1b7 | 0x1be | 0x1bf => true,
+        0x70..=0x7f | 0x180..=0x18f => true,
+        _ => false,
+    }
+}
+
+/// Whether a flag writer later in the block replaces the record of instruction `index` before
+/// anything stores it on the path the block most likely runs: only then does deferring it
+/// (`PendingFlags`) pay. Storing a deferred record costs as much as storing it at once, and a
+/// cmp's costs more (its difference is worked out again), so a record that is stored anyway is
+/// stored at once. It is stored anyway before an instruction that does not keep a pending
+/// record, at the block's end and on the taken side of a conditional branch; a backward branch
+/// is taken to the head of a loop, so its side exit is the hot path (mem-read's whole loop is
+/// `cmp; jne` back to one block, which deferring made 12% slower).
+fn record_replaced_later(insns: &[Insn], index: usize) -> bool {
+    let last = insns.len() - 1;
+    for (at, insn) in insns.iter().enumerate().skip(index + 1) {
+        if !keeps_pending_flags(insn) {
+            return false;
+        }
+        match insn.op {
+            0x70..=0x7f | 0x180..=0x18f if at == last || insn.imm < 0 => return false,
+            0x70..=0x7f | 0x180..=0x18f => {}
+            // The ALU group, test r/m, imm and test, which `keeps_pending_flags` allows only
+            // without adc and sbb: every one sets all the flags from its own operands.
+            0x00..=0x3f | 0x80 | 0x81 | 0x83 | 0x84 | 0x85 | 0xa8 | 0xa9 | 0xf6 | 0xf7 => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum ShiftKind {
     Shl,
@@ -995,10 +1095,11 @@ pub(crate) struct Gen<'a> {
     insns: &'a [Insn],
     slows: Vec<Slow>,
     /// Out-of-line `(label, insn_index, next rip)` exits taken when a store requested a block exit.
-    smc: Vec<(Label, u32, u64)>,
+    /// With the deferred flag record where it branches off.
+    smc: Vec<(Label, u32, u64, Option<PendingFlags>)>,
     /// Taken sides of conditional branches before the last instruction, emitted out of line
     /// by `emit_slows`: (label, target, retired, `prepaid_insns` at the branch).
-    side_exits: Vec<(Label, u64, u32, u32)>,
+    side_exits: Vec<(Label, u64, u32, u32, Option<PendingFlags>)>,
     /// Host flags currently equal the guest flags (set by the last inlined flag-setting
     /// instruction). Every instruction that emits code which may clobber them must clear this;
     /// the memory access paths do it in `tlb_probe`.
@@ -1054,6 +1155,16 @@ pub(crate) struct Gen<'a> {
     /// Some ymm upper half may be nonzero: `Gen::end_wide`, and every call out, emits a
     /// vzeroupper first, so Rust code using SSE never runs with dirty upper halves.
     uppers_dirty: bool,
+    /// The guest's current flag record when it is not in `Cpu` yet (`PendingFlags`). Only an
+    /// instruction `keeps_pending_flags` accepts runs with one; every other is preceded by a
+    /// store. The values it names stay put until then: a write to one of those registers
+    /// (`write_reg`) stores it first, and so do `call` (a helper may read `Cpu`), everything
+    /// that reads the record from `Cpu` (before its first branch, so every path after it agrees
+    /// that it is stored), and the block exits. Out-of-line paths (slow paths, side and SMC
+    /// exits) carry the record as it was where they branch off and store it first.
+    pending_flags: Option<PendingFlags>,
+    /// Set by `alu` for `store_lazy_op`: the instruction's record can be deferred, naming these.
+    defer_flag_record: Option<(PendingResult, FlagOperand)>,
 }
 
 /// The register embedded in the low three opcode bits (push/pop/mov r, imm), extended by REX.B.
@@ -1137,6 +1248,8 @@ impl<'a> Gen<'a> {
             uses_vector_cache: false,
             wide: false,
             uppers_dirty: false,
+            pending_flags: None,
+            defer_flag_record: None,
         }
     }
 
@@ -1164,6 +1277,7 @@ impl<'a> Gen<'a> {
     }
 
     fn call_with(&mut self, addr: u64, spills: bool) {
+        self.flush_flags();
         if self.uppers_dirty {
             self.a.vzeroupper();
             self.uppers_dirty = false;
@@ -1183,6 +1297,57 @@ impl<'a> Gen<'a> {
         for slot in 0..VECTOR_CACHE_SLOTS as u8 {
             let register = VECTOR_CACHE_FIRST + slot;
             self.a.xmm_op(OPCODE_PXOR, register, register);
+        }
+    }
+
+    /// Stores a deferred flag record (`pending_flags`) into `Cpu`, as `store_lazy` would have.
+    /// Touches neither the host flags nor any register but `SCRATCH_D`, which no lowering keeps
+    /// a value in across a point that may store the record.
+    fn flush_flags(&mut self) {
+        let Some(pending) = self.pending_flags.take() else {
+            return;
+        };
+        self.a.st_imm16(
+            mem(CPU, LAZY_OP),
+            (pending.lazy_op as u32 | (pending.size as u32) << LAZY_SIZE_SHIFT) as u16,
+        );
+        let result = match pending.result {
+            PendingResult::Host(register) => register,
+            PendingResult::Sub(register, other) => {
+                // register - other without touching the flags: + (-imm), or + !other + 1.
+                match other {
+                    FlagOperand::Imm(value) => {
+                        self.a.mov_imm(SCRATCH_D, value.wrapping_neg());
+                        self.a.lea(SCRATCH_D, mem_idx(register, SCRATCH_D, 0, 0));
+                    }
+                    FlagOperand::Host(other) => {
+                        self.a.mov_rr(SCRATCH_D, other, true);
+                        self.a.not_r(SCRATCH_D, 8);
+                        self.a.lea(SCRATCH_D, mem_idx(register, SCRATCH_D, 0, 1));
+                    }
+                }
+                SCRATCH_D
+            }
+        };
+        self.a.st(mem(CPU, LAZY_DST), result, 8);
+        let source = match pending.source {
+            FlagOperand::Host(register) => register,
+            FlagOperand::Imm(value) => {
+                self.a.mov_imm(SCRATCH_D, value);
+                SCRATCH_D
+            }
+        };
+        self.a.st(mem(CPU, LAZY_SRC), source, 8);
+    }
+
+    /// Stores the deferred flag record if it names pinned host register `host`, which is about
+    /// to be written.
+    fn flush_flags_reading(&mut self, host: u8) {
+        if self
+            .pending_flags
+            .is_some_and(|pending| pending.reads(host))
+        {
+            self.flush_flags();
         }
     }
 
@@ -1489,6 +1654,7 @@ impl<'a> Gen<'a> {
 
     /// Leave the block normally having retired `retired` instructions.
     fn exit_ok(&mut self, retired: u32) {
+        self.flush_flags();
         self.a.mov_imm(ACC, (retired as u64) << EXIT_COUNT_SHIFT);
         self.a.jmp_abs(self.addrs.exit_ok);
     }
@@ -1505,6 +1671,7 @@ impl<'a> Gen<'a> {
 
     /// `chain_exit`; with a fixed `target` the exit also gets a link slot (`link_slot`).
     fn chain_exit_to(&mut self, retired: u32, target: Option<u64>) {
+        self.flush_flags();
         if self.addrs.chain == 0 {
             self.a.st(mem(CPU, RIP), OPERAND, 8);
             self.exit_ok(retired);
@@ -1624,6 +1791,7 @@ impl<'a> Gen<'a> {
     /// Leave the block because the status in rax is non-zero; the epilogue wants the failing
     /// instruction's block index in rcx.
     fn fail_exit(&mut self, insn_index: u32) {
+        self.flush_flags();
         self.a.mov_imm(OPERAND, insn_index as u64);
         self.a.jmp_abs(self.addrs.exit_fail);
     }
@@ -1791,6 +1959,7 @@ impl<'a> Gen<'a> {
             .ld_ext(dst, mem_idx(ADDR, SCRATCH_B, 0, 0), size, signed);
         self.a.bind(resume);
         self.slows.push(Slow {
+            flags: self.pending_flags,
             slow,
             resume,
             kind: SlowKind::Ld {
@@ -1829,6 +1998,7 @@ impl<'a> Gen<'a> {
         self.a.st(mem_idx(ADDR, SCRATCH_B, 0, 0), VALUE, size);
         self.a.bind(resume);
         self.slows.push(Slow {
+            flags: self.pending_flags,
             slow,
             resume,
             kind: SlowKind::St {
@@ -1890,6 +2060,7 @@ impl<'a> Gen<'a> {
         let slow = self.a.label();
         let resume = self.a.label();
         self.slows.push(Slow {
+            flags: self.pending_flags,
             slow,
             resume,
             kind: SlowKind::ExecAndLeave {
@@ -1907,7 +2078,7 @@ impl<'a> Gen<'a> {
         let exit = self.a.label();
         self.a.cmp_m8_imm(mem(CPU, BLOCK_EXIT_REQUESTED), 0);
         self.a.jcc(NE, exit);
-        self.smc.push((exit, insn_index, next));
+        self.smc.push((exit, insn_index, next, self.pending_flags));
         self.live = false;
     }
 
@@ -1923,19 +2094,23 @@ impl<'a> Gen<'a> {
     fn emit_slows(&mut self) {
         let side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
-        for (label, target, retired, prepaid) in side_exits {
+        for (label, target, retired, prepaid, flags) in side_exits {
             self.a.bind(label);
+            self.pending_flags = flags;
             // Pay as the branch would have: helpers after it may have prepaid more.
             self.prepaid_insns = prepaid;
             self.chain_to(target, retired);
         }
         self.prepaid_insns = prepaid_at_end;
         let smc = core::mem::take(&mut self.smc);
-        for (label, insn_index, next) in smc {
+        for (label, insn_index, next, flags) in smc {
             self.a.bind(label);
+            self.pending_flags = flags;
             self.set_rip(next);
             self.exit_ok(insn_index + 1);
         }
+        // The block's own exits stored whatever was pending at its end.
+        self.pending_flags = None;
         if let Some(miss) = self.link_entry_miss.take() {
             // Give back the pre-charge and return to the run loop at this block's first
             // instruction, as the stub's miss path does.
@@ -1951,6 +2126,10 @@ impl<'a> Gen<'a> {
         for (index, slow) in slows.into_iter().enumerate() {
             let reload = reloads.get(index).copied().unwrap_or_default();
             self.a.bind(slow.slow);
+            // Stored before anything can fault or read it; the inline code it resumes still
+            // has it pending, which costs one more store at worst.
+            self.pending_flags = slow.flags;
+            self.flush_flags();
             if let SlowKind::ExecAndLeave { prepaid_insns } = slow.kind {
                 // The block ends here and the exit reads `prepaid_icount` at run time, so the
                 // prepayment can stay.
@@ -2082,6 +2261,8 @@ impl<'a> Gen<'a> {
     /// consumer). Does not touch host flags, and does not claim they are live: see
     /// `store_lazy_op`.
     fn store_lazy(&mut self, op: LazyFlagsOp, size: u8) {
+        // A deferred record of an earlier instruction is replaced as a whole.
+        self.pending_flags = None;
         self.a.st_imm16(
             mem(CPU, LAZY_OP),
             (op as u32 | (size as u32) << LAZY_SIZE_SHIFT) as u16,
@@ -2094,10 +2275,20 @@ impl<'a> Gen<'a> {
     /// instruction wrote memory after computing its flags: the probe of that store clobbered
     /// them, so they are no longer live.
     fn store_lazy_op(&mut self, op: LazyFlagsOp, size: u8, stored: bool) {
+        let deferred = self.defer_flag_record.take();
         if self.skip_flag_record {
             // A later instruction of the block overwrites these flags before anything can read
-            // them; the host flags (`live`) still serve a jcc that follows.
+            // them; the host flags (`live`) still serve a jcc that follows. Whatever an earlier
+            // instruction left pending is replaced by these, so nothing can read it either.
             self.flag_records_skipped += 1;
+            self.pending_flags = None;
+        } else if let Some((result, source)) = deferred {
+            self.pending_flags = Some(PendingFlags {
+                lazy_op: op,
+                size,
+                result,
+                source,
+            });
         } else {
             self.store_lazy(op, size);
         }
@@ -2176,6 +2367,9 @@ impl<'a> Gen<'a> {
     /// merged into the register, wider ones replace all of it, so a 4-byte `rs` must already be
     /// zero-extended (a 32-bit write clears the upper half). No host flag is touched.
     fn write_reg(&mut self, reg: u8, high: bool, size: u8, rs: u8) {
+        if let Some(host) = pinned_host(reg) {
+            self.flush_flags_reading(host);
+        }
         match pinned_host(reg) {
             Some(host) if high => {
                 self.a.st(mem(RSP, HIGH_BYTE_SLOT), host, 8);
@@ -2274,6 +2468,11 @@ impl<'a> Gen<'a> {
         // clobber the register.
         let carry_in = matches!(alu_op, ALU_ADC | ALU_SBB);
         let carry_in_memory = matches!(dst, Dst::Mem) || matches!(src, Src::Mem);
+        if !carry_in && !carry_in_memory {
+            // This instruction replaces every flag and cannot fault before it does, so an
+            // earlier record still pending is dead, and must not be stored by the write below.
+            self.pending_flags = None;
+        }
         if carry_in {
             self.condition_to_register(CONDITION_BELOW as u8, VALUE);
             if carry_in_memory {
@@ -2325,6 +2524,9 @@ impl<'a> Gen<'a> {
         let stored = alu_op != ALU_CMP
             && alu_op != ALU_TEST
             && self.store_dst(dst, size, true, insn_index, rip);
+        if !carry_in && !carry_in_memory && record_replaced_later(self.insns, insn_index as usize) {
+            self.defer_flag_record = Self::deferred_alu_record(alu_op, dst, src);
+        }
         self.store_lazy_op(lazy_op, size, stored);
         if carry_in && !self.skip_flag_record {
             // The record carries the carry-in. A store moved `VALUE` and its slow path may have
@@ -2337,10 +2539,43 @@ impl<'a> Gen<'a> {
         stored
     }
 
+    /// What the flag record of a register-only ALU instruction can be deferred as
+    /// (`PendingFlags`), if every value it needs stays in a pinned register or is a constant:
+    /// the destination is pinned, and so is the source unless it is an immediate. A writer's
+    /// result is its destination register; a cmp's is worked out again from the operands, which
+    /// it does not change; a test's only when both operands are one register (the result is
+    /// that register). A writer whose source is its own destination has lost the source, which
+    /// only a logic operation (whose flags come from the result alone) can do without.
+    fn deferred_alu_record(alu_op: u8, dst: Dst, src: Src) -> Option<(PendingResult, FlagOperand)> {
+        let Dst::Reg(destination, false) = dst else {
+            return None;
+        };
+        let destination_host = pinned_host(destination)?;
+        let (source, same) = match src {
+            Src::Reg(register, false) => (
+                FlagOperand::Host(pinned_host(register)?),
+                register == destination,
+            ),
+            Src::Imm(value) => (FlagOperand::Imm(value), false),
+            _ => return None,
+        };
+        let logic = matches!(alu_op, ALU_OR | ALU_AND | ALU_XOR);
+        match alu_op {
+            ALU_CMP => Some((PendingResult::Sub(destination_host, source), source)),
+            ALU_TEST if same => Some((PendingResult::Host(destination_host), source)),
+            ALU_TEST => None,
+            _ if same && !logic => None,
+            _ => Some((PendingResult::Host(destination_host), source)),
+        }
+    }
+
     /// Puts 1 or 0 into `rd` according to guest condition code `cc`: from the host flags when
     /// they are live, otherwise from `helper_cond` over the lazy flags (which leaves the host
     /// flags dead). `rd` must not be a register the helper call uses for arguments.
     fn condition_to_register(&mut self, cc: u8, rd: u8) {
+        if !self.live {
+            self.flush_flags();
+        }
         if self.live {
             // A `mov`, never an `xor`, so the flags survive until the setcc reads them.
             self.a.mov_imm(rd, 0);
@@ -3205,6 +3440,7 @@ impl<'a> Gen<'a> {
         let slow = self.a.label();
         let resume = self.a.label();
         self.slows.push(Slow {
+            flags: self.pending_flags,
             slow,
             resume,
             kind: SlowKind::Exec {
@@ -3453,6 +3689,7 @@ impl<'a> Gen<'a> {
     /// already do (`lazy_op` is `Eflags`, 0, as after the previous adcx). Clobbers every
     /// caller-saved register and the host flags.
     fn materialize_flags(&mut self) {
+        self.flush_flags();
         let done = self.a.label();
         self.a
             .cmp_m8_imm(mem(CPU, LAZY_OP), LazyFlagsOp::Eflags as u8);
@@ -3889,6 +4126,9 @@ impl<'a> Gen<'a> {
     /// parity flag reads is always zero, which is why the parity conditions use the helper
     /// (`CONDITION_PARITY`). Clobbers `ACC`, `OPERAND`, `SCRATCH_C` and `SCRATCH_D`.
     fn rebuild_flags_from_sub(&mut self, generic: Label) {
+        // Callers store a deferred record before their first branch (`pending_flags`).
+        #[cfg(test)]
+        assert!(self.pending_flags.is_none());
         let (difference, subtrahend) = (SCRATCH_C, SCRATCH_D);
         self.a.ld_ext(ACC, mem(CPU, LAZY_OP), 2, false);
         self.a.mov_rr(OPERAND, ACC, false);
@@ -3918,6 +4158,12 @@ impl<'a> Gen<'a> {
     /// with `live` as the branch left it.
     fn jcc(&mut self, cc: u8, target: u64, next: u64, retired: u32, last: bool) {
         let taken = self.a.label();
+        // The last jcc's two exits are emitted one after the other, and the first one's store
+        // would count for both; before the branch it serves both. Before a jcc that reads `Cpu`
+        // it has to be there anyway.
+        if last || !self.live {
+            self.flush_flags();
+        }
         if self.live {
             self.a.jcc(cc & 15, taken);
         } else {
@@ -3956,8 +4202,13 @@ impl<'a> Gen<'a> {
     /// when the block goes on past it, else exits to both successors.
     fn branch_exits(&mut self, taken: Label, target: u64, next: u64, retired: u32, last: bool) {
         if !last {
-            self.side_exits
-                .push((taken, target, retired, self.prepaid_insns));
+            self.side_exits.push((
+                taken,
+                target,
+                retired,
+                self.prepaid_insns,
+                self.pending_flags,
+            ));
             return;
         }
         self.chain_to(next, retired);
@@ -7759,6 +8010,9 @@ impl<'a> Gen<'a> {
                 end_rip
             };
             let terminal = ends_block(&self.insns[index]);
+            if !keeps_pending_flags(&self.insns[index]) {
+                self.flush_flags();
+            }
             let calls_before = self.calls;
             let inline = self.try_inline(index, rip, next);
             if !inline {
@@ -7775,6 +8029,7 @@ impl<'a> Gen<'a> {
                 if terminal && !is_inline_terminator(&self.insns[index]) {
                     // An inline instruction the run loop must see the effect of (sti): back to
                     // it, not on to the next block.
+                    self.flush_flags();
                     self.set_rip(next);
                     self.exit_ok(index as u32 + 1);
                     self.emit_slows();
