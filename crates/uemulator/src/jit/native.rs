@@ -1547,6 +1547,7 @@ impl Cpu {
         self.shadow_stack_on = self.shadow_stack_active();
         let run_block: extern "C" fn(*mut Cpu, u64, u64, u64, u64) -> u64 =
             unsafe { core::mem::transmute(enter as usize) };
+        super::transitions::count(self, super::transitions::Transition::RunLoopEntry);
         let exit_code = run_block(self as *mut Cpu, code, jump_cache, valid, return_stack);
         let done = exit_code >> helpers::EXIT_COUNT_SHIFT;
         self.last_block_insns = done;

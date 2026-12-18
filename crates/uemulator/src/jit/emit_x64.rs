@@ -36,6 +36,7 @@ use super::lower::{
 };
 use super::native::{LinkSite, ResolveTarget};
 use super::reloc::RelocTarget;
+use super::transitions::{self, ExitSource, Transition};
 use super::vector::{
     CompareRelation, ConvertForm, ConvertOp, CryptoForm, CryptoOp, DOUBLE_INFINITY_DOUBLED,
     DOUBLE_MIN_NORMAL_DOUBLED, ElementShift, ExtendForm, FloatForm, FloatMoveMaskForm, FloatOp,
@@ -1073,8 +1074,9 @@ pub(crate) struct Gen<'a> {
     /// With the deferred flag record where it branches off.
     smc: Vec<(Label, u32, u64, Option<PendingFlags>)>,
     /// Taken sides of conditional branches before the last instruction, emitted out of line
-    /// by `emit_slows`: (label, target, retired, `prepaid_insns` at the branch).
-    side_exits: Vec<(Label, u64, u32, u32, Option<PendingFlags>)>,
+    /// by `emit_slows`: (label, target, rip after the branch, retired, `prepaid_insns` at the
+    /// branch, the deferred flag record there).
+    side_exits: Vec<(Label, u64, u64, u32, u32, Option<PendingFlags>)>,
     /// Host flags currently equal the guest flags (set by the last inlined flag-setting
     /// instruction). Every instruction that emits code which may clobber them must clear this;
     /// the memory access paths do it in `tlb_probe`.
@@ -1641,6 +1643,7 @@ impl<'a> Gen<'a> {
     /// of a helper, plus that one. Without chaining it stores rip and returns to the run loop.
     /// Clobbers the host flags, so conditional exits call it only after the branch.
     fn chain_exit(&mut self, retired: u32) {
+        self.count_transition(Transition::Indirect);
         self.chain_exit_to(retired, None);
     }
 
@@ -1664,7 +1667,33 @@ impl<'a> Gen<'a> {
         if let Some(target) = target {
             self.fixed_exit(target);
         }
+        self.count_transition(match target {
+            None => Transition::StubIndirect,
+            Some(target) if target >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT => {
+                Transition::StubSamePage
+            }
+            Some(_) => Transition::StubCrossPage,
+        });
         self.a.jmp_abs(self.addrs.chain);
+    }
+
+    /// One more of `kind` (`jit::transitions`), with the `jit-stats` feature; nothing without.
+    /// Clobbers the host flags.
+    fn count_transition(&mut self, kind: Transition) {
+        if let Some(offset) = transitions::counter_offset(kind) {
+            self.a.inc_m64(mem(CPU, offset as i32));
+        }
+    }
+
+    /// `count_transition` for an exit to the fixed page offset `target` by the instruction
+    /// that ends at `next`.
+    fn count_exit(&mut self, source: ExitSource, next: u64, target: u64) {
+        self.count_transition(transitions::fixed_exit_kind(
+            source,
+            self.entry_rip,
+            next,
+            target,
+        ));
     }
 
     /// The slot in front of the `jmp chain` of an exit to the fixed guest address `target` (in
@@ -2069,11 +2098,12 @@ impl<'a> Gen<'a> {
     fn emit_slows(&mut self) {
         let side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
-        for (label, target, retired, prepaid, flags) in side_exits {
+        for (label, target, next, retired, prepaid, flags) in side_exits {
             self.a.bind(label);
             self.pending_flags = flags;
             // Pay as the branch would have: helpers after it may have prepaid more.
             self.prepaid_insns = prepaid;
+            self.count_exit(ExitSource::Branch, next, target);
             self.chain_to(target, retired);
         }
         self.prepaid_insns = prepaid_at_end;
@@ -3646,6 +3676,7 @@ impl<'a> Gen<'a> {
         self.a
             .cmp_m8_imm(mem(CPU, LAZY_OP), LazyFlagsOp::Eflags as u8);
         self.a.jcc(E, done);
+        self.count_transition(Transition::Materialization);
         self.a.mov_rr(ARGS[0], CPU, true);
         self.call_pure(self.addrs.materialize_flags);
         self.a.bind(done);
@@ -4101,6 +4132,7 @@ impl<'a> Gen<'a> {
         if self.live {
             self.a.jcc(cc & 15, taken);
         } else {
+            self.count_transition(Transition::LazyCondition);
             let resume = self.a.label();
             let generic = self.a.label();
             let rebuild = cc >> 1 != CONDITION_PARITY;
@@ -4139,14 +4171,17 @@ impl<'a> Gen<'a> {
             self.side_exits.push((
                 taken,
                 target,
+                next,
                 retired,
                 self.prepaid_insns,
                 self.pending_flags,
             ));
             return;
         }
+        self.count_exit(ExitSource::FallThrough, next, next);
         self.chain_to(next, retired);
         self.a.bind(taken);
+        self.count_exit(ExitSource::Branch, next, target);
         self.chain_to(target, retired);
     }
 
@@ -4860,7 +4895,9 @@ impl<'a> Gen<'a> {
             }
             // jmp rel32 / rel8
             0xe9 | 0xeb => {
-                self.chain_to(next.wrapping_add(insn.imm as u64), retired);
+                let target = next.wrapping_add(insn.imm as u64);
+                self.count_exit(ExitSource::Jump, next, target);
+                self.chain_to(target, retired);
                 self.inlined += 1;
                 return true;
             }
@@ -4880,6 +4917,7 @@ impl<'a> Gen<'a> {
                 // The link to a forward target in this page skips its entry checks
                 // (`LinkSite::unchecked`), so a push that rewrote the target ends the block here.
                 self.smc_check(insn_index, target);
+                self.count_exit(ExitSource::Call, next, target);
                 self.chain_to(target, retired);
                 self.inlined += 1;
                 return true;
@@ -7938,6 +7976,7 @@ impl<'a> Gen<'a> {
                 return;
             }
         }
+        self.count_exit(ExitSource::FallThrough, end_rip, end_rip);
         self.chain_to(end_rip, count as u32);
         self.emit_slows();
     }

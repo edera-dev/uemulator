@@ -1810,6 +1810,7 @@ impl Cpu {
             unsafe { core::mem::transmute(slot as usize) };
         self.shadow_stack_on = self.shadow_stack_active();
         let icount_before = self.icount;
+        super::transitions::count(self, super::transitions::Transition::RunLoopEntry);
         let exit_code = run_block(self as *mut Cpu);
         let done = exit_code >> helpers::EXIT_COUNT_SHIFT;
         if let Some(jit) = &self.jit {
