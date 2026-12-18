@@ -1,6 +1,6 @@
 # uemulator against QEMU TCG
 
-**Status:** round 3 measured (2026-12-17): the fixes from "Where each row's time goes" are built, and every row is now faster on uemulator than on QEMU. The two structural levers are designed in `46-jit-regions.md` and `47-host-mmu.md`, not built. The harness is `hack/perf/tcg/`; rerun it after JIT work and add a round below.
+**Status:** round 4 measured (2026-12-18): the first run on an x86-64 Linux host, where the x86-64 backend runs and four rows lose to or tie QEMU (round 3 on the M3 Max had every row ahead), with the tcgbench rows also timed natively. The fixes from "Where each row's time goes" are built. The two structural levers are designed in `46-jit-regions.md` and `47-host-mmu.md`, not built. The harness is `hack/perf/tcg/`; rerun it after JIT work and add a round below.
 
 Boot time, gzip, openssl, shell, scalar CPU, memory and vector throughput of the same Linux guest on uemulator and on upstream QEMU's TCG, on the same host.
 
@@ -168,6 +168,59 @@ Checked:
 - clippy on every target.
 
 The x86-64 suite failed `realtime_idle_sleeps_for_a_short_deadline_and_time_is_what_the_host_clock_says` once at a load of 30. It passes alone: its wall clock starts before the test's own `Instant`, so load in between shortens what it measures.
+
+## Round 4 (2026-12-18): an x86-64 Linux host, on c2aa7db
+
+The first round off the Mac. Here the x86-64 backend runs, not the aarch64 one, so this round measures that backend against QEMU rather than repeating round 3.
+
+Environment:
+- **Host:** a cloud VM, Intel Xeon @ 2.3 GHz (4 vCPUs, AVX-512 and SHA-NI offered), 15 GiB, Ubuntu 24.04, Linux 6.18. No `/dev/kvm`.
+- **QEMU:** 8.2.2 (Ubuntu's `qemu-system-x86`), with Ubuntu's `ovmf` for the UEFI row. Rounds 1–3 used 11.1.4, so QEMU's column is not comparable with theirs.
+- **uemulator:** c2aa7db plus the harness fix below, release build, x86-64 JIT.
+- **Guest and harness:** as before. The image was built with Ubuntu's `musl-gcc` (`CC=musl-gcc hack/perf/tcg/image.py`).
+
+`run.py` used to find OVMF only where Homebrew puts it. It now also looks for `/usr/share/OVMF/OVMF_CODE_4M.fd`, with `OVMF_VARS_4M.fd` beside it as the variable store (`OVMF_VARS` overrides that).
+
+**Native** is the same static `tcgbench` binary run directly on the host: 3 runs, median, timed around the whole process. The guest rows are timed between `BEGIN` and `END`, which also takes in the process's start and setup, so the two columns measure the same thing. Only the tcgbench rows have a native figure, because the other rows' binaries are Alpine's and are dynamically linked.
+
+Medians of 5 interleaved rounds. Every row's results matched between the emulators and across rounds.
+
+| Benchmark | Native | QEMU TCG | uemulator | Speed Difference | uemulator ÷ native |
+|---|---:|---:|---:|---:|---:|
+| boot, direct kernel | | 2.64 s | 1.63 s | 1.62x | |
+| boot, UEFI firmware (QEMU uses OVMF) | | 4.34 s | 1.70 s | 2.55x | |
+| gzip -6 compress | | 4.43 s | 4.77 s | 1.08x slower | |
+| gzip decompress | | 2.41 s | 1.49 s | 1.62x | |
+| openssl sha256 | | 5.25 s | 3.30 s | 1.59x | |
+| openssl sha512 | | 1.73 s | 1.34 s | 1.29x | |
+| openssl aes-256-cbc | | 6.27 s | 3.65 s | 1.72x | |
+| openssl aes-128-ctr | | 5.64 s | 1.99 s | 2.84x | |
+| openssl chacha20 | | 8.60 s | 1.34 s | 6.41x | |
+| openssl rsa2048 sign (100 processes) | | 14.83 s | 4.91 s | 3.02x | |
+| shell: fork+exec × 1500 | | 18.48 s | 4.16 s | 4.44x | |
+| shell: builtin arithmetic loop | | 7.61 s | 8.13 s | 1.07x slower | |
+| shell: sort/uniq/grep/sed/awk pipeline | | 15.43 s | 13.33 s | 1.16x | |
+| CPU integer | 1.56 s | 3.68 s | 3.55 s | 1.04x | 2.3x |
+| CPU floating point | 0.14 s | 3.72 s | 2.76 s | 1.35x | **20x** |
+| memory: memcpy | 3.07 s | 10.80 s | 6.73 s | 1.60x | 2.2x |
+| memory: memset | 0.88 s | 6.97 s | 3.10 s | 2.25x | 3.5x |
+| memory: sequential 64-bit reads | 0.66 s | 3.06 s | 3.17 s | 1.04x slower | 4.8x |
+| memory: random pointer chase | 3.25 s | 5.72 s | 4.70 s | 1.22x | 1.45x |
+| vector SSE2 | 0.46 s | 9.99 s | 3.76 s | 2.65x | 8.2x |
+| vector AVX2 + FMA | 0.096 s | 130.46 s | 1.28 s | 102x | 13x |
+| vector AVX-512 | 0.075 s | n/a | 0.99 s | n/a | 13x |
+
+Spread (max − min over the median) was wide on this VM:
+- uemulator: fork+exec 4.05–7.35 s, memcpy 4.95–7.03 s, memset 1.82–3.59 s and rsa2048 4.67–6.20 s. Rounds 3 and 4 were the slow ones on all four rows at once, which looks like the host, not the guest.
+- QEMU: fork+exec 16.5–21.4 s.
+- Native memcpy: 2.90–3.78 s.
+
+### What the numbers say
+
+- **Four rows tie or lose to QEMU:** gzip compress, shell builtins, sequential reads and integer CPU. On the M3 Max these rows were 1.4–2x ahead (round 3). They are the register- and flag-heavy scalar rows. Rounds 14 and 15 of `20-jit-perf.md` (pinned guest registers, deferred flag records, a flags stub) made the aarch64 backend faster on exactly that kind of code. None of it is on the x86-64 backend, which still reads and writes every guest register through `Cpu::gpr` in memory. That is the likeliest cause, but no profile has been taken.
+- **QEMU 8.2's AVX2 is a helper per instruction.** At 130 s it is two orders of magnitude off. The row says more about that QEMU build than about uemulator, and 11.1 (round 3: 3.30 s) has no such gap.
+- **Against native, floating point is the outlier at 20x.** n-body and Mandelbrot are scalar SSE2 double arithmetic, which the backend should lower one-to-one on an x86-64 host. Next are the vector rows (8–13x) and sequential reads (4.8x). Sequential reads are a soft-TLB probe in front of every load (`47-host-mmu.md`). None of these has been profiled yet.
+- **Pointer chase is 1.45x native.** It is bound by DRAM misses on both sides, so that is close to the floor. It is the only row near native.
 
 ## Where each row's time goes, and how to make it faster (2026-12-17, de7902a)
 
@@ -381,3 +434,4 @@ Steps 1 and 2 and the first item of step 3 are round 3.
 | 1 | 2026-12-17 | 5e257dc | 11.1.4 | baseline above |
 | 2 | 2026-12-17 | de7902a | 11.1.4 | aarch64 flags, TLB probe and pinned r12–r15: scalar rows 10–20% faster |
 | 3 | 2026-12-17 | de7902a + round 3 | 11.1.4 | rorx, bare string ops, VEX vpshufb, large-page and page-table caches, dead rotate flags, XSAVES init optimization: every row ahead of QEMU |
+| 4 | 2026-12-18 | c2aa7db | 8.2.2 (Ubuntu) | x86-64 Linux host and backend, with a native column: four scalar rows tie or lose to QEMU, floating point 20x off native |
