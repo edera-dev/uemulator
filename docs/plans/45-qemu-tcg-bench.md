@@ -1,6 +1,6 @@
 # uemulator against QEMU TCG
 
-**Status:** round 4 measured (2026-12-18): the first run on an x86-64 Linux host, where the x86-64 backend runs and four rows lose to or tie QEMU (round 3 on the M3 Max had every row ahead), with the tcgbench rows also timed natively. The fixes from "Where each row's time goes" are built. The two structural levers are designed in `46-jit-regions.md` and `47-host-mmu.md`, not built. The harness is `hack/perf/tcg/`; rerun it after JIT work and add a round below.
+**Status:** round 5 measured (2026-12-18): with the JIT work of plans 46, 47 and 48 and round 16 of `20-jit-perf.md` merged, every row on the x86-64 host is ahead of QEMU except sequential reads, which tie it. That row is also the one that got slower than main, which is not explained yet. Round 4 was the first run on that host, with native times. The harness is `hack/perf/tcg/`; rerun it after JIT work and add a round below.
 
 Boot time, gzip, openssl, shell, scalar CPU, memory and vector throughput of the same Linux guest on uemulator and on upstream QEMU's TCG, on the same host.
 
@@ -222,6 +222,67 @@ Spread (max − min over the median) was wide on this VM:
 - **Against native, floating point is the outlier at 20x.** n-body and Mandelbrot are scalar SSE2 double arithmetic, which the backend should lower one-to-one on an x86-64 host. Next are the vector rows (8–13x) and sequential reads (4.8x). Sequential reads are a soft-TLB probe in front of every load (`47-host-mmu.md`). None of these has been profiled yet.
 - **Pointer chase is 1.45x native.** It is bound by DRAM misses on both sides, so that is close to the floor. It is the only row near native.
 
+## Round 5 (2026-12-18): the JIT work of plans 46, 47 and 48 and round 16 of 20-jit-perf.md, on the x86-64 host
+
+Same host, QEMU and harness as round 4. uemulator is main (c2aa7db) with these open pull requests merged together, built and timed as one tree:
+- #54, #63 and #65: the parity census and the shared lowering layer (`48-jit-lowering-layer.md`);
+- #59, #60 and #68: pinned guest registers, deferred flag records and a lazy-flags stub on x86-64;
+- #64 and #69: transition counters and forward regions (`46-jit-regions.md`);
+- #57: the 16-byte soft-TLB entry (`47-host-mmu.md`);
+- #55, #61, #62 and #66: round 16 of `20-jit-perf.md`.
+
+None of them is merged yet. Some conflicted with each other, and they were resolved by hand for this build. Where #66 and #68 both rebuild the host flags from the lazy record, #68's stub was kept at the two condition sites. The merged tree passes the library's 18,354 tests.
+
+There were two runs of 5 interleaved rounds each. One timed QEMU against the merged build. The other timed main against the merged build, by standing in a small wrapper for QEMU in `run.py`. **vs QEMU** comes from the first run and **vs main** from the second. **÷ native** divides the merged build's time by round 4's native one. In both runs, every row's results matched between the two builds and across rounds.
+
+| Benchmark | Native | QEMU TCG | uemulator | vs QEMU | vs main | ÷ native |
+|---|---:|---:|---:|---:|---:|---:|
+| boot, direct kernel |  | 2.46 s | 1.66 s | 1.48x | 1.04x slower |  |
+| boot, UEFI firmware (QEMU uses OVMF) |  | 4.03 s | 1.73 s | 2.32x | 1.03x slower |  |
+| gzip -6 compress |  | 4.39 s | 4.10 s | 1.07x | 1.16x |  |
+| gzip decompress |  | 2.47 s | 1.24 s | 1.99x | 1.21x |  |
+| openssl sha256 |  | 5.49 s | 1.08 s | 5.09x | 3.02x |  |
+| openssl sha512 |  | 1.71 s | 1.28 s | 1.33x | 1.00x |  |
+| openssl aes-256-cbc |  | 6.40 s | 2.45 s | 2.61x | 1.48x |  |
+| openssl aes-128-ctr |  | 5.96 s | 1.63 s | 3.65x | 1.22x |  |
+| openssl chacha20 |  | 8.63 s | 1.18 s | 7.30x | 1.07x |  |
+| openssl rsa2048 sign (100 processes) |  | 15.05 s | 4.74 s | 3.18x | 1.07x |  |
+| shell: fork+exec × 1500 |  | 17.72 s | 4.89 s | 3.62x | 1.13x |  |
+| shell: builtin arithmetic loop |  | 8.00 s | 6.96 s | 1.15x | 1.14x |  |
+| shell: sort/uniq/grep/sed/awk pipeline |  | 16.30 s | 12.25 s | 1.33x | 1.13x |  |
+| CPU integer | 1.56 s | 3.60 s | 2.52 s | 1.43x | 1.25x | 1.6x |
+| CPU floating point | 0.14 s | 3.80 s | 1.91 s | 1.99x | 1.42x | 13.7x |
+| memory: memcpy | 3.07 s | 10.50 s | 3.56 s | 2.95x | 1.21x | 1.2x |
+| memory: memset | 0.88 s | 6.31 s | 1.34 s | 4.71x | 1.08x | 1.5x |
+| memory: sequential 64-bit reads | 0.66 s | 2.86 s | 2.83 s | 1.01x | 1.24x slower | 4.3x |
+| memory: random pointer chase | 3.25 s | 5.43 s | 3.51 s | 1.55x | 1.02x | 1.1x |
+| vector SSE2 | 0.46 s | 10.09 s | 3.08 s | 3.27x | 1.22x | 6.7x |
+| vector AVX2 + FMA | 0.096 s | 130.36 s | 1.26 s | 103.56x | 1.11x | 13.1x |
+| vector AVX-512 | 0.075 s | n/a | 0.98 s | n/a | 1.05x | 13.0x |
+
+### What the numbers say
+
+- **Against QEMU,** every row is now ahead except sequential reads, which tie. The four rows that tied or lost in round 4 are ahead: gzip compress, shell builtins, integer CPU and sequential reads (the last by 1%).
+- **Against main,** the merged build is faster on 18 of the 22 rows. The largest gains:
+  - sha256 3.0x, from SHA-NI running as host instructions;
+  - floating point 1.42x, from checking the host's MXCSR flags instead of the operands;
+  - aes-256-cbc 1.48x and integer CPU 1.25x, from the pinned registers and the flag work.
+- **Within 4% of main either way:** sha512, pointer chase and the two boot rows.
+- **Sequential reads got slower: 2.51 s on main against 3.11 s** (slower in all 5 rounds; the median ratio is 0.81).
+  - The guest loop is one block that loops back to itself (`mov rdx,[rax]; add rax,8; add rsi,rdx; cmp rax,rcx; jne`).
+  - Deferring flags at first stored the `cmp` record on that back edge on every iteration. That cost 12% and is fixed in #60.
+  - The rest is not explained. Bisected over the merge, 6 interleaved rounds each, the slowdown builds up over several steps, each near the noise:
+    - the x86-64 register and flag work: 0.91x;
+    - plus the regions PRs: 0.95x;
+    - plus the lowering layer and #66: 0.91x;
+    - all of it: 0.81x.
+  - It needs a profile of the loop's generated code against main's before these PRs merge.
+- **Distance to native,** for the rows with a native time:
+  - near it: memcpy 1.2x, pointer chase 1.1x, memset 1.5x and integer CPU 1.6x;
+  - far from it: floating point 14x, sequential reads 4.3x, and the vector rows 7–13x.
+
+  What floating point has left, per round 16, is each instruction's result going back to `Cpu` memory and the vector cache around it. That makes keeping guest XMM registers in host registers the next lever. For sequential reads it is the per-iteration deadline and exit-request checks at the loop's back edge (`46-jit-regions.md`, phase 2), then the soft-TLB probe.
+
 ## Where each row's time goes, and how to make it faster (2026-12-17, de7902a)
 
 ### What was measured
@@ -435,3 +496,4 @@ Steps 1 and 2 and the first item of step 3 are round 3.
 | 2 | 2026-12-17 | de7902a | 11.1.4 | aarch64 flags, TLB probe and pinned r12–r15: scalar rows 10–20% faster |
 | 3 | 2026-12-17 | de7902a + round 3 | 11.1.4 | rorx, bare string ops, VEX vpshufb, large-page and page-table caches, dead rotate flags, XSAVES init optimization: every row ahead of QEMU |
 | 4 | 2026-12-18 | c2aa7db | 8.2.2 (Ubuntu) | x86-64 Linux host and backend, with a native column: four scalar rows tie or lose to QEMU, floating point 20x off native |
+| 5 | 2026-12-18 | c2aa7db + #54–#69 merged | 8.2.2 (Ubuntu) | the JIT work of plans 46–48 and round 16: every row ahead of QEMU but sequential reads (a tie), and that row 0.81x of main |
