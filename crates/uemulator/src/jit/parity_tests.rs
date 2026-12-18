@@ -20,7 +20,9 @@ fn census_of(category: &str) {
         .find(|corpus| corpus.category() == category)
         .unwrap_or_else(|| panic!("no corpus category {category}"));
     let mut census = Census::default();
+    super::code_digest::start();
     corpus.take_census(&mut census);
+    let (code_bytes, code_hash) = super::code_digest::take();
     if census.executed.is_empty() {
         // No JIT on this host.
         return;
@@ -30,6 +32,9 @@ fn census_of(category: &str) {
     // The x86-64 backend's vector lowerings depend on what the host offers; say what they had.
     let host_vector = std::env::var("UEMULATOR_TEST_HOST_VECTOR").unwrap_or("all".into());
     let _ = writeln!(report, "# backend {backend} host-vector {host_vector}");
+    // What the translations emitted: the same before and after a change that should not
+    // touch generated code (`hack/jit/parity.py --code`).
+    let _ = writeln!(report, "# code {code_bytes} bytes, hash {code_hash:016x}");
     let _ = writeln!(report, "# form\texecuted\tinterpreted\texample");
     for (key, executed) in &census.executed {
         let interpreted = census.interpreted.get(key).copied().unwrap_or(0);
