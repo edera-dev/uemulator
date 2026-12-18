@@ -547,3 +547,96 @@ Tried and dropped:
 - **Reusing a probe's addend within a block**, bounded before building it: in the dumped hot pages, probes whose base register an earlier probe of the same block used, unchanged since, carry 31% of gzip's probe-and-access samples and 9% of awk's. Reuse would shorten their chain by the TLB load but not the guest load, so a few percent on gzip and nothing on awk.
 
 What is left is not in the instructions of a block. On awk-like code about 30% is block transitions (chain stub 7%, cross-page check 9%, flag materializations at block entry 9%, `icount` 6%), which only compiling larger regions than a page-bounded block removes; on gzip-like code it is the soft TLB's dependent load before every guest access, which only a host-MMU-backed guest address space removes.
+
+## Round 16: what still ran out of line on the plan 45 rows, on an x86-64 host (2026-12-18)
+
+The plan 45 guest and harness (`hack/perf/tcg`), on an x86-64 Linux VM (4 cores of a Xeon at 2.3 GHz with AVX-512 and SHA-NI, no hardware performance counters). Each row was booted with `--debug` for its interpreter fallbacks by opcode and profiled with `perf record` attached between its `BEGIN` and `END` lines, with the JIT's code region dumped mid-row so the hot generated code could be disassembled. Times are host wall seconds for the row alone (uemulator only), medians of interleaved rounds against main.
+
+`helper_exec` was no longer where the time went. Every row interpreted about 0.85M instructions, the same as booting to the benchmark (`clac` with AC translations cached, `iretq`, `syscall`/`sysret`, `invlpg`, `swapgs` with a TLB, XSAVES/XRSTORS, `rdfsbase`), each costing about 150 to 300 ns. Only shell-text had more: 11M x87 instructions from musl's float parsing, 1.45M `addsd xmm, m64` and 0.48M `cvttsd2si`. The out-of-line cost was in dedicated helpers the histogram cannot see, and in long inline sequences:
+
+| row | where its time went | share |
+|---|---|---:|
+| openssl sha256 | `helper_whole_vector` (SHA-NI) and the interpreter's `pshufb` behind it | 52% |
+| openssl aes-256-cbc | `flags::compute` + `helper_cond`: CF for AES-NI's `dec` loop counter, ZF after `dec dword [mem]` | 31% |
+| cpu-int, aes-128-ctr, chacha20 | the same, plus `helper_set_rotate_flags` | 10-11% |
+| cpu-fp | generated code: about 20 vector instructions per scalar op proving the host-exact domain, and `movsd` loads through general registers into `Cpu` (a failed store forward on the next read) | most |
+| memset, memcpy | one host copy per guest page in `rep_bulk` | about 30% |
+| fork+exec | kernel `rep movs`/`stos` element by element (`string_op`, `mem_write`) | 6% |
+
+What was built, in four PRs. Each has differential cases against the interpreter and a mutation check showing they fail without it:
+
+- **x86-64: the whole-vector forms as host instructions** (#55). SHA-NI, `pshufb`, `palignr`, `pshufd`, `pshuflw`/`pshufhw`, `pblendw`, `movhlps`/`movlhps` and the SSE2 integer forms are each a host instruction with the guest's own encoding. Where the host has the extension, the generator runs that instruction on copies taken through the vector cache. aarch64 already ran all of these except `sha256rnds2` and SHA-1.
+- **x86-64: more flag questions inline** (#66).
+  - CF from a logic, inc, dec or `SzpCfOf` record.
+  - ZF/SF from any record but `Eflags`.
+  - A rotate's CF/OF merged inline after a logic, `SzpCfOf` or `Eflags` record, on aarch64 too.
+  - `not` and `bswap` count as leaving the flags alone, so MD5's `rol; not; or` drops its merge on every backend.
+- **x86-64: the host's MXCSR flags instead of the float domain** (#61).
+  - Under the default rounding without DAZ or FTZ, the host's add/sub/mul/div/sqrt/min/max and conversions to integer are the guest's, bit for bit.
+  - A `stmxcsr` afterwards keeps the result when every host flag is one the guest already has set and masked. Otherwise the instruction falls into the old domain-checked path, which decides as before.
+  - `movss`/`movsd`/`movq` loads and register merges now go through the vector cache.
+- **Kernel `rep` strings and `clac`** (#62), on every backend:
+  - `rep_bulk` copies across guest-physically contiguous pages, up to the 32 KiB slice.
+  - It no longer steps aside for bus-lock detect alone. Linux enables `DEBUGCTL.BLD`, and a `rep` string resumed with RF after a #PF ran its whole slice one element at a time under `step_debug`.
+  - `forget_ac_translations` visits only the words of `tlb_needs_ac` in use.
+
+| row | main | after | PR |
+|---|---:|---:|---|
+| openssl sha256 | 3.43 | 1.28 | #55 |
+| openssl aes-256-cbc | 3.70 | 2.00 | #66 |
+| openssl aes-128-ctr | 2.07 | 1.84 | #66 |
+| cpu-int | 3.40 | 2.77 | #66 |
+| cpu-fp | 2.71 | 1.76 | #61 |
+| vec-sse2 | 3.74 | 3.23 | #61 |
+| memset 64 MiB x 320 | 2.54 | 1.45 | #62 |
+| memcpy 64 MiB x 320 | 5.96 | 4.54 | #62 |
+| fork+exec x 1500 | 4.25 | 3.94 | #62 |
+
+All four together (the PR branches cherry-picked onto main in that order, which they do cleanly), every row, medians of 3 interleaved rounds. This run shared the VM with one single-threaded test job, so the memory rows gained less than in #62's own run:
+
+| row | main | all four |
+|---|---:|---:|
+| gzip -6 compress | 4.63 | 4.75 |
+| gzip decompress | 1.50 | 1.45 |
+| openssl sha256 | 3.35 | 1.13 |
+| openssl sha512 | 1.29 | 1.28 |
+| openssl aes-256-cbc | 3.74 | 2.09 |
+| openssl aes-128-ctr | 2.04 | 1.86 |
+| openssl chacha20 | 1.29 | 1.28 |
+| openssl rsa2048 sign | 5.53 | 5.36 |
+| shell: fork+exec | 4.33 | 3.93 |
+| shell: builtins | 7.85 | 7.95 |
+| shell: text | 13.42 | 12.95 |
+| CPU integer | 3.30 | 2.95 |
+| CPU floating point | 2.70 | 1.77 |
+| memory: memcpy | 6.01 | 4.90 |
+| memory: memset | 3.42 | 2.86 |
+| memory: sequential reads | 3.12 | 3.15 |
+| memory: pointer chase | 4.28 | 4.61 |
+| vector SSE2 | 3.78 | 3.25 |
+| vector AVX2 + FMA | 1.26 | 1.30 |
+| vector AVX-512 | 1.00 | 0.98 |
+
+The gzip-compress, builtins, sequential-read, pointer-chase and AVX2 differences are inside those rows' spread between rounds (pointer chase: main 3.99 to 4.63, all four 4.17 to 4.66).
+
+Things learned on the way:
+
+- **Most of the memset and memcpy rows is the host's memory bandwidth.** A `perf` profile blamed `fill_tlb` for 72% of memset, on the 32-byte store of the new entry. That store was waiting for the preceding 4 KiB host memset to drain. The host's own memset of the same buffer takes 1.41 s; the row now takes 1.45 s.
+- **shell-text's page-walk load varies between boots.** Counting `Cpu::walk` calls with a uprobe gave between 1.8M and 5.8M on the same build. The row's time varies by over a second with it.
+- **Flags left in the host's MXCSR are not state anyone reads.** Rust assumes the default control and never looks at the flags, so the generated code may leave them set and clear them on a refusal. A stale flag costs one detour through the checked path.
+
+What is left, by measured cost:
+
+- **x87 in shell-text: about 3% of the row** (interpreter dispatch plus 80-bit arithmetic for musl's float parsing). Lowering it needs an x87 stack model in the generators, or at least dedicated helpers per form.
+- **EVEX `vfmadd213ps` with a memory operand: about 6% of vec-avx512.** It still reaches the interpreter, once per kernel call.
+- **The remaining flag helpers.** `flags::compute` and `helper_cond` are still 2-3% of the shell rows: conditions after add/sub records other than the inline ones.
+- **The kernel paths, each a few hundred thousand per row.** `iretq`, `syscall`/`sysret`, `invlpg`, XSAVES/XRSTORS and `rdfsbase` still go through `helper_exec`. Together they are under 1% of any row here.
+- **`sha256rnds2` on aarch64.** It still calls the helper: aarch64's `sha256h`/`sha256h2` do four rounds where x86 does two, so a lowering would have to fuse OpenSSL's `rnds2; pshufd; rnds2`.
+- **The inline rotate merge on WebAssembly.**
+
+Everything else on these rows is block transitions and the soft-TLB probe, which plans 46 and 47 address.
+
+Testing notes for this host:
+
+- The aarch64 backend's tests run under qemu-user. Build with `--target aarch64-unknown-linux-gnu`, `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc` and `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max"`. This is slow, but it executes the generated aarch64 code.
+- The WebAssembly corpus does not complete in one Node 22 process here, on main too: the heap runs out in `jit::diff_alu`, and Node sometimes segfaults at exit after the last test passed. Running it in batches of exact test names, and judging each test by its own `... ok` line, works around both.
