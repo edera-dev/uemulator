@@ -99,7 +99,7 @@ The region is still a list of instructions in increasing address order (`Decoded
 `blocks::RegionPlan` derives the graph from the instructions and their offsets alone, so the generators and the persistent cache (which keys a block by the bytes from its first instruction to `end_rip`, gaps included) see the same thing. A direct branch whose target is a later instruction of the list is internal; a **join** is an instruction some branch reaches other than by falling through. A `jcc` to the very next instruction stays an ordinary side exit, and the decoder does not follow a `jmp` to the next instruction unless an earlier branch also goes there.
 
 The generators:
-- **Join rule.** A join keeps what every way in agrees on (`JoinState::meet` in each generator): live host flags (of the same kind on aarch64), the deferred flag record (aarch64) or the fused flag locals and deferred record (WebAssembly), the gates (`sse_gated` and the like), and the vector cache's slots that all hold the same lane. What they disagree on is dropped: the record is stored on each way in, the flags are no longer live.
+- **Join rule.** A join keeps what every way in agrees on (`JoinState::meet` in each generator): live host flags (of the same kind on aarch64), the deferred flag record (aarch64 and x86-64) or the fused flag locals and deferred record (WebAssembly), the gates (`sse_gated` and the like), and the vector cache's slots that all hold the same lane. What they disagree on is dropped: the record is stored on each way in, the flags are no longer live.
   - Dropping everything, the rule this plan started with, made the `branchy` loop of `jit::bench` 23% slower on x86-64. Its join's fall-through had live flags before regions too, and with them gone the `inc` after the join rebuilt CF through `helper_cond` on the hot path. With the meet it runs at least as fast as before (7.9 against 8.3 ns per iteration, medians of 7).
   - Keeping a deferred record or fused locals is sound because each is a formula over registers or locals that, on every way in, still hold the values it was made from: an instruction that changes one stores or replaces the record first.
   - A branch stub touches neither the host flags (only `lea`, moves, and on aarch64 non-flag-setting arithmetic) nor the vector registers.
@@ -155,7 +155,7 @@ Wall time on the same host, before and after.
 | openssl chacha20 | 1.98 | 2.09 |
 | CPU integer | 5.03 | 5.32 |
 
-This host's run-to-run spread is 5–10% (memset ranged from 1.8 to 3.7 s on one build), so on x86-64 regions are about even: the shell and openssl rows lean faster, cpu-int and chacha20 slower, none clearly. The reason is the backend. It keeps every guest register in `Cpu` and has no deferred flag records, so its block bodies are long next to a transition, and even a 38% cut in exits buys a few percent at most. The aarch64 backend, where round 15 put transitions at about 30% of awk's block time and pins most guest registers, should land between the two. It was not timed here: this container is x86-64, and its tests ran under qemu-user.
+This host's run-to-run spread is 5–10% (memset ranged from 1.8 to 3.7 s on one build), so on x86-64 regions are about even: the shell and openssl rows lean faster, cpu-int and chacha20 slower, none clearly. The reason is the backend as it was measured, on main: it kept every guest register in `Cpu` and deferred no flag records, so its block bodies were long next to a transition, and even a 38% cut in exits bought a few percent at most. Regions now sit on the pinned registers and deferred records of #59 and #60, which shorten those bodies; the x86-64 rows were not timed again on top of them. The aarch64 backend, where round 15 put transitions at about 30% of awk's block time and pins most guest registers, should land between the two. It was not timed here: this container is x86-64, and its tests ran under qemu-user.
 
 ### Phase 2: loops inside a page
 
@@ -165,6 +165,20 @@ A backward direct branch to the region's own head (or an earlier join) becomes a
 - Back to the block's own start. These are most loop iterations: 91–100% of exits on the memory and vector rows, a third of the integer rows. The native backends already link such an exit straight to the block's link entry. That entry makes exactly the deadline and exit-request check a back edge needs, and the exit pays `icount` as a back edge would. An internal back edge would save one direct jump. The state a back edge could carry is not kept either: the loop head is also the region's entry, where nothing is known, so the meet at the head is empty. The WebAssembly backend already closes these loops inside the function (`Gen::back_edge`), because there a transition is a tail call into another module.
 - Back to an earlier join. With regions, 13–42% of exits on gzip, the shell rows and cpu-fp still go backward to an offset that is not the block's start. These are loops whose head is inside another block. After the first iteration, the head's own block runs the loop and links to itself, so in steady state these are the same self-links as above.
 - What would make loops faster is keeping state across the back edge: a loop body entered with live flags or cached vector registers. That needs loop peeling (a first iteration compiled from the entry state, then the loop from the back edge's), so it is a larger change than this phase. Count first how often a loop body's first flag reader or vector load misses at the head.
+
+**But the checks themselves cost something on a tight loop.** The sequential-reads row is one five-instruction block that loops to itself (`mov rdx, [rax]; add rax, 8; add rsi, rdx; cmp rax, rcx; jne`). After guest registers were pinned on x86-64 (#59), the self-link is most of what is left besides the TLB probe. Throwaway builds on #59's branch, sequential reads, medians of five interleaved runs on the x86-64 host above (QEMU 3.06 s, native 0.66 s):
+
+| Build | Sequential reads |
+|---|---:|
+| main | 2.98 s |
+| #59 (guest rax, rcx, rdx and rsp pinned) | 2.78 s |
+| #59, the back edge makes the link entry's checks on the `icount` it just computed and jumps to the body: no reload of `icount`, no second jump | 2.60 s |
+| #59, a self-link skips the checks (incorrect: no deadline, no exit request) | 2.30 s |
+| as above, and the back edge does not update `icount` either (incorrect) | 2.07 s |
+
+So on such a loop the deadline and exit-request checks cost about 17% and the `icount` update about 9% more, and doing the checks inline on the back edge recovers only a quarter of the first. What would recover most of it, as the next step:
+- One check instead of two: make an exit request also pull `next_event` down to zero, so the deadline compare covers both and the exit-request byte is no longer read at link entries, the chain stub or back edges (the inline poll after a store stays). Nine places set `block_exit_requested`, some from other vCPU threads (`vcpus.rs`, `smp.rs`), and an early `next_event` makes the run loop tick devices early, so each needs a look.
+- `icount` in a host register across a loop whose body makes no call, stored at every exit; with #59 the x86-64 backend has none to spare, aarch64 may.
 
 ### Phase 3: more than one page
 
