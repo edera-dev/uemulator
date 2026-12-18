@@ -50,6 +50,24 @@ fn continues_past_branch(insn: &Insn) -> bool {
     helpers::is_conditional_branch(insn) && helpers::inlinable_in_mode(insn)
 }
 
+/// `jmp rel8` and `jmp rel32`.
+const JMP_REL32: u16 = 0xe9;
+const JMP_REL8: u16 = 0xeb;
+
+/// A direct branch the generators lower inline, whose target can become an internal edge of a
+/// region (`RegionPlan`): jcc, jrcxz and jmp rel.
+fn is_direct_branch(insn: &Insn) -> bool {
+    (helpers::is_conditional_branch(insn) || matches!(insn.op, JMP_REL32 | JMP_REL8))
+        && helpers::inlinable_in_mode(insn)
+}
+
+/// The page offset a direct branch at page offset `rip` goes to. Offsets wrap like the
+/// generators' (`Gen::rip_to`): a target below the page is a huge offset, never in it.
+fn branch_target(insn: &Insn, rip: u64) -> u64 {
+    rip.wrapping_add(insn.len as u64)
+        .wrapping_add(insn.imm as u64)
+}
+
 /// Longest block, in guest instructions.
 pub(super) const MAX_INSNS: usize = 48;
 pub(super) const MAX_INSN_LEN: usize = 15;
@@ -91,6 +109,81 @@ pub(super) fn jump_cache_hash(rip: u64) -> usize {
     ((rip ^ (rip >> JUMP_CACHE_BITS)) as usize) & ((1 << JUMP_CACHE_BITS) - 1)
 }
 
+/// The internal control flow of a region (`decode_block`), worked out from its instructions and
+/// their page offsets alone, so every generator (and the persistent cache, which has only those)
+/// sees the same graph. Instructions are in increasing address order and every internal edge
+/// goes forward in that order.
+#[derive(Default)]
+pub(super) struct RegionPlan {
+    /// For a direct branch whose target is an instruction later in the list: that instruction's
+    /// index. The branch is then internal instead of an exit (for a jcc, its taken side).
+    pub(super) targets: Vec<Option<usize>>,
+    /// Whether the instruction is reached other than by falling through from the one before it
+    /// in the list: the target of an internal branch that is not the one before it, or the one
+    /// after an instruction that never falls through. The generators bind a label there and
+    /// keep only what every way in agrees on (live host flags, a deferred flag record, cached
+    /// vector registers: each generator's `Gen::enter_join`).
+    pub(super) joins: Vec<bool>,
+    /// Whether the instruction before this one in the list can continue into it: not after a
+    /// `jmp`, `ret`, call or other block end, unless that is a jmp to this very instruction.
+    pub(super) falls_into: Vec<bool>,
+}
+
+impl RegionPlan {
+    pub(super) fn of(insns: &[Insn], rips: &[u64]) -> RegionPlan {
+        let count = insns.len();
+        let mut targets = vec![None; count];
+        let mut joins = vec![false; count];
+        let mut falls_into = vec![false; count];
+        for index in 0..count {
+            let insn = &insns[index];
+            if is_direct_branch(insn) {
+                let target = branch_target(insn, rips[index]);
+                targets[index] = rips[index + 1..]
+                    .iter()
+                    .position(|&rip| rip == target)
+                    .map(|position| index + 1 + position)
+                    // A jcc to the next instruction stays an ordinary side exit; a jmp there is
+                    // the one `decode_block` followed.
+                    .filter(|&found| found != index + 1 || !continues_past_branch(insn));
+            }
+            if index + 1 < count {
+                let next_is_target = targets[index] == Some(index + 1);
+                falls_into[index + 1] =
+                    !helpers::ends_block(insn) || continues_past_branch(insn) || next_is_target;
+            }
+        }
+        for index in 0..count {
+            if let Some(target) = targets[index]
+                && target != index + 1
+            {
+                joins[target] = true;
+            }
+            if index > 0 && !falls_into[index] {
+                joins[index] = true;
+            }
+        }
+        RegionPlan {
+            targets,
+            joins,
+            falls_into,
+        }
+    }
+
+    /// Whether the instruction at `index` is an internal `jmp` to the instruction right after
+    /// it, which then needs no code at all.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn falls_to_target(&self, index: usize) -> bool {
+        self.targets[index] == Some(index + 1)
+    }
+}
+
+/// The page offset after instruction `index` (where its fall-through and a call's return go),
+/// which in a region is not always where the next instruction in the list is.
+pub(super) fn next_rip(insns: &[Insn], rips: &[u64], index: usize) -> u64 {
+    rips[index].wrapping_add(insns[index].len as u64)
+}
+
 /// The guest instructions of one block, decoded and not yet compiled.
 pub(super) struct Decoded {
     pub(super) insns: Vec<Insn>,
@@ -110,9 +203,26 @@ pub(super) struct Decoded {
 
 /// Reads the instructions of one block from guest RAM. Takes no lock.
 ///
+/// A block is a region (`docs/plans/46-jit-regions.md`): a forward-only graph of instructions in
+/// one page, in increasing address order, which the generators compile with internal branches
+/// (`RegionPlan`). Decoding goes on past a block-ending instruction in two cases, as long as the
+/// block has room and stays in its page:
+/// - a direct `jmp` forward in the page is followed: decoding goes on at its target, unless the
+///   instruction after the jmp is itself the target of an earlier forward branch (the else arm of
+///   an if-then-else), in which case it goes on there and the jmp becomes a branch forward;
+/// - after any other block end (or a jmp it cannot follow), decoding goes on at the nearest
+///   target of an earlier forward branch still ahead in the page, if there is one, over whatever
+///   lies between: the code an early `ret` or an unconditional jump away skips to.
+///
+/// Every instruction is still at most `MAX_INSNS` from the block's start along any path, which
+/// keeps interrupt latency where it was, and every byte comes from the one page, which keeps
+/// the SMC page set and the persistent cache's key (the bytes from the first instruction to
+/// `end_rip`, gaps included) as they were.
+///
 /// A conditional branch does not end the block: decoding goes on with the
 /// instruction after it, as long as that is in the same page and the block has room, so the
-/// block runs on along the not-taken path and the taken one becomes a side exit. On WebAssembly a block boundary costs an indirect tail call into another module
+/// block runs on along the not-taken path and the taken one becomes a side exit, or an internal
+/// branch when its target is decoded later. On WebAssembly a block boundary costs an indirect tail call into another module
 /// instance plus the checks of a linked exit, and blocks that end at every jcc averaged 4.5
 /// instructions in a desktop boot; natively each boundary pays the icount store and a linked
 /// entry's deadline check. The side exits are what the generators must get right: flags they
@@ -134,6 +244,8 @@ pub(super) fn decode_block(
     let mut offset = 0usize;
     let mut crosses_page = false;
     let mut end_rip = entry_rip;
+    // Page offsets later in the page that a decoded forward branch goes to.
+    let mut forward_targets: Vec<u64> = Vec::new();
     while insns.len() < MAX_INSNS {
         let window = (bytes_left_in_page - offset).min(MAX_INSN_LEN);
         if window == 0 {
@@ -148,7 +260,29 @@ pub(super) fn decode_block(
                 end_rip = entry_rip + offset as u64;
                 insns.push(insn);
                 let last = insns.last().unwrap();
+                let last_rip = *insn_rips.last().unwrap();
+                let page_end = entry_rip + bytes_left_in_page as u64;
+                let target = branch_target(last, last_rip);
+                // Targets of earlier branches only: a `jmp` to the next instruction alone is not
+                // worth going on for.
+                let next_is_target = forward_targets.contains(&end_rip);
+                if is_direct_branch(last) && target > last_rip && target < page_end {
+                    forward_targets.push(target);
+                }
                 if helpers::ends_block(last) && !continues_past_branch(last) {
+                    if next_is_target {
+                        continue;
+                    }
+                    if is_direct_branch(last) && target > end_rip && target < page_end {
+                        // Follow the jmp: it becomes a fall-through into its target.
+                        offset = (target - entry_rip) as usize;
+                        continue;
+                    }
+                    // Go on at the nearest target still ahead, over whatever lies between.
+                    if let Some(&nearest) = forward_targets.iter().filter(|&&t| t > end_rip).min() {
+                        offset = (nearest - entry_rip) as usize;
+                        continue;
+                    }
                     break;
                 }
             }
@@ -204,4 +338,89 @@ pub(super) fn decode_block(
         second_page,
         pages,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::{CODE_BASE, Harness};
+
+    /// The block the decoder makes at the harness's code base: its instructions' page offsets
+    /// relative to the first one, and its region plan.
+    fn region_of(code: &[u8]) -> (Vec<u64>, RegionPlan) {
+        let mut cpu = Harness::new(code).cpu;
+        let decoded =
+            decode_block(&mut cpu, CODE_BASE, CODE_BASE, CodeMode::Long64).expect("decodes");
+        let start = decoded.insn_rips[0];
+        let plan = RegionPlan::of(&decoded.insns, &decoded.insn_rips);
+        let offsets = decoded.insn_rips.iter().map(|rip| rip - start).collect();
+        (offsets, plan)
+    }
+
+    #[test]
+    fn a_forward_jmp_is_followed_and_needs_no_code() {
+        // add rax, rcx; jmp over; ud2; over: hlt
+        let (offsets, plan) = region_of(&[0x48, 0x01, 0xc8, 0xeb, 0x02, 0x0f, 0x0b, 0xf4]);
+        assert_eq!(offsets, [0, 3, 7], "the ud2 is jumped over");
+        assert!(plan.falls_to_target(1));
+        assert_eq!(plan.joins, [false, false, false]);
+    }
+
+    #[test]
+    fn a_jmp_to_the_next_instruction_still_ends_the_block() {
+        // add rax, rcx; jmp next; next: hlt
+        let (offsets, _) = region_of(&[0x48, 0x01, 0xc8, 0xeb, 0x00, 0xf4]);
+        assert_eq!(offsets, [0, 3]);
+    }
+
+    #[test]
+    fn an_if_then_else_is_one_region_with_two_joins() {
+        // test cl, 1; jz even; add rax, rcx; jmp join; even: sub rbx, rcx; join: hlt
+        let (offsets, plan) = region_of(&[
+            0xf6, 0xc1, 0x01, 0x74, 0x05, 0x48, 0x01, 0xc8, 0xeb, 0x03, 0x48, 0x29, 0xcb, 0xf4,
+        ]);
+        assert_eq!(offsets, [0, 3, 5, 8, 10, 13]);
+        assert_eq!(plan.targets, [None, Some(4), None, Some(5), None, None]);
+        assert_eq!(plan.joins, [false, false, false, false, true, true]);
+        assert_eq!(plan.falls_into, [false, true, true, true, false, true]);
+    }
+
+    #[test]
+    fn code_after_a_ret_that_a_branch_jumps_to_is_in_the_region() {
+        // test cl, 3; jnz later; ret; later: hlt
+        let (offsets, plan) = region_of(&[0xf6, 0xc1, 0x03, 0x75, 0x01, 0xc3, 0xf4]);
+        assert_eq!(offsets, [0, 3, 5, 6]);
+        assert_eq!(plan.targets[1], Some(3));
+        assert!(plan.joins[3] && !plan.falls_into[3]);
+    }
+
+    #[test]
+    fn decoding_goes_on_at_the_nearest_target_ahead_past_a_ret() {
+        // test cl, 3; jnz later; ret; ud2; nop; ud2; later: hlt
+        let (offsets, plan) = region_of(&[
+            0xf6, 0xc1, 0x03, 0x75, 0x06, 0xc3, 0x0f, 0x0b, 0x90, 0x0f, 0x0b, 0xf4,
+        ]);
+        assert_eq!(
+            offsets,
+            [0, 3, 5, 11],
+            "the bytes between the ret and `later` are skipped"
+        );
+        assert_eq!(plan.targets[1], Some(3));
+        assert!(plan.joins[3] && !plan.falls_into[3]);
+    }
+
+    #[test]
+    fn a_ret_that_nothing_jumps_over_ends_the_block() {
+        // top: test cl, 3; jnz top; ret; hlt
+        let (offsets, _) = region_of(&[0xf6, 0xc1, 0x03, 0x75, 0xfb, 0xc3, 0xf4]);
+        assert_eq!(offsets, [0, 3, 5]);
+    }
+
+    #[test]
+    fn a_jcc_to_the_next_instruction_stays_a_side_exit() {
+        // test cl, 3; jnz next; next: hlt
+        let (_, plan) = region_of(&[0xf6, 0xc1, 0x03, 0x75, 0x00, 0xf4]);
+        assert_eq!(plan.targets, [None, None, None]);
+        assert_eq!(plan.joins, [false, false, false]);
+    }
 }

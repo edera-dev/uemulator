@@ -1821,7 +1821,8 @@ impl Cpu {
                 .block_insns
                 .fetch_add(chained.wrapping_add(done), Ordering::Relaxed);
         }
-        self.last_block_insns = done;
+        // Blocks compiled without chaining count the instructions their internal branches skip.
+        self.last_block_insns = done - core::mem::take(&mut self.region_skipped);
         // Set by `helper` before an instruction at block index k > 0 that may read the clock: it
         // already added k to `icount`, which must not be added twice.
         let prepaid_icount = core::mem::take(&mut self.prepaid_icount);

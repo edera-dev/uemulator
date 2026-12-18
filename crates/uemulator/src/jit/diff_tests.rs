@@ -481,8 +481,9 @@ mod translation {
     #[test]
     fn a_block_ends_at_the_end_of_its_page() {
         let result = check(&nop_on_the_last_byte_of_a_page());
-        // [jmp], [nop] alone on the first page, [mov, hlt] on the next
-        assert_eq!(stats_of(&result).translated, 3);
+        // [jmp, nop] (the jmp followed to the nop on the first page's last byte, which ends
+        // the block there), [mov, hlt] on the next
+        assert_eq!(stats_of(&result).translated, 2);
     }
 
     #[test]

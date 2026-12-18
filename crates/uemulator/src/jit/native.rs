@@ -1343,8 +1343,9 @@ impl Jit {
                 }
             }
         }
-        // The bytes run on from the entry with no gaps (decoding only follows fall-throughs), into
-        // the second page for a straddling instruction.
+        // The bytes from the entry to `end_rip`, into the second page for a straddling
+        // instruction. A region's gaps (bytes a followed jmp skipped, `blocks::decode_block`) are
+        // marked too, which only makes a write to them invalidate the block for nothing.
         let start = (rip & PAGE_MASK) as usize;
         let end = end_rip as usize;
         for (nth, page) in pages.into_iter().enumerate() {
@@ -1550,7 +1551,8 @@ impl Cpu {
         super::transitions::count(self, super::transitions::Transition::RunLoopEntry);
         let exit_code = run_block(self as *mut Cpu, code, jump_cache, valid, return_stack);
         let done = exit_code >> helpers::EXIT_COUNT_SHIFT;
-        self.last_block_insns = done;
+        // Blocks compiled without chaining count the instructions their internal branches skip.
+        self.last_block_insns = done - core::mem::take(&mut self.region_skipped);
         // Set by the emitted code before rdtsc / port I/O at block index k > 0: it already added
         // k to `icount` so the instruction reads the exact time, and it must not be added twice.
         let prepaid_icount = core::mem::take(&mut self.prepaid_icount);
@@ -2931,7 +2933,9 @@ mod tests {
             0xb9, 0x2c, 0x01, 0x00, 0x00, 0x31, 0xc0, 0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0xff,
             0xc9, 0x74, 0x08, 0xe8, 0xf7, 0xff, 0xff, 0xff, 0x83, 0xc0, 0x01, 0xc3,
         ];
-        const BLOCKS_BETWEEN_FLUSHES: usize = 2;
+        // One: `f`'s region takes in its own `ret` (the target of its `jz`), so the recursion
+        // runs in few enough blocks that two between flushes would rarely flush.
+        const BLOCKS_BETWEEN_FLUSHES: usize = 1;
         let _guard = serialize_jit_tests();
         let mut cpu = cpu_running(&RECURSION);
         let jit = new_jit();

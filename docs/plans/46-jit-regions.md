@@ -1,6 +1,6 @@
 # JIT regions larger than one block
 
-**Status:** phase 0 built and measured (2026-12-18): the counters are in (`jit-stats`), and their numbers below say phases 1 and 2 are worth building and phase 3 is not, on the plan-45 rows. Phases 1 and 2 are designed, not built.
+**Status:** phases 0 and 1 built (2026-12-18). Phase 0's counters (`jit-stats`) said forward exits within a page are the share worth taking; phase 1 takes them, keeping at each join what every way in agrees on. It cuts block exits by 11–44% on the integer rows; on WebAssembly shell-builtins runs 28% faster, on x86-64 the rows are about even. Phase 2 is not built: on the native backends a loop back to a block's start is already a direct self-link, and the WebAssembly backend already loops inside the function. Phase 3 is not worth building on the plan-45 rows (see its section).
 
 Compile more than one block into one unit of host code, so that the transitions between them become plain branches. This is one of the two structural levers left after round 15 of `20-jit-perf.md`; the other is `47-host-mmu.md`. The benchmark rows it is for are in `45-qemu-tcg-bench.md`.
 
@@ -90,11 +90,85 @@ Both stay within `MAX_INSNS`, one page and one `PAGE_BASE`. So:
 
 What it removes: the linked entry checks (`icount`, the exit-request and deadline loads) and the flag materialization at the joined block's entry. Generator work: internal labels and the join rule, on all three backends (the WebAssembly one already keeps link cells within a page and can treat a join as a `block`/`br` target).
 
+#### As built
+
+The region is still a list of instructions in increasing address order (`Decoded::insns`), so every generator still walks it in order and every edge inside it goes forward. `decode_block` goes on past a block end in two cases:
+- a forward `jmp` in the page: decoding continues at its target, and the jmp needs no code. When the instruction after the jmp is the target of an earlier branch (the else arm of an if-then-else), decoding continues there instead and the jmp becomes a branch forward.
+- any other block end (`ret`, an indirect jump, a call, an instruction the interpreter runs, or a jmp it cannot follow): decoding goes on at the nearest target of an earlier forward branch still ahead in the page, skipping whatever lies between. That is the code after an early return, or the far side of a `jcc` around an unconditional jump. Without this second rule, taken forward `jcc` exits only halved on shell-builtins (36% to 19% of its exits); with it they fell to 4%.
+
+`blocks::RegionPlan` derives the graph from the instructions and their offsets alone, so the generators and the persistent cache (which keys a block by the bytes from its first instruction to `end_rip`, gaps included) see the same thing. A direct branch whose target is a later instruction of the list is internal; a **join** is an instruction some branch reaches other than by falling through. A `jcc` to the very next instruction stays an ordinary side exit, and the decoder does not follow a `jmp` to the next instruction unless an earlier branch also goes there.
+
+The generators:
+- **Join rule.** A join keeps what every way in agrees on (`JoinState::meet` in each generator): live host flags (of the same kind on aarch64), the deferred flag record (aarch64) or the fused flag locals and deferred record (WebAssembly), the gates (`sse_gated` and the like), and the vector cache's slots that all hold the same lane. What they disagree on is dropped: the record is stored on each way in, the flags are no longer live.
+  - Dropping everything, the rule this plan started with, made the `branchy` loop of `jit::bench` 23% slower on x86-64. Its join's fall-through had live flags before regions too, and with them gone the `inc` after the join rebuilt CF through `helper_cond` on the hot path. With the meet it runs at least as fast as before (7.9 against 8.3 ns per iteration, medians of 7).
+  - Keeping a deferred record or fused locals is sound because each is a formula over registers or locals that, on every way in, still hold the values it was made from: an instruction that changes one stores or replaces the record first.
+  - A branch stub touches neither the host flags (only `lea`, moves, and on aarch64 non-flag-setting arithmetic) nor the vector registers.
+  - A branch whose own instruction called out (a `jcc` evaluating its condition in `helper_cond` or the condition stub) brings an empty vector cache: the call clobbered the cache's registers, and `after_instruction` empties the cache only for the fall-through. `diff_regions::a_branch_whose_condition_called_out_brings_no_cached_vector_register` fails without that.
+- **Fall-through addresses.** Each instruction's fall-through and a call's return address are its own end (`blocks::next_rip`), no longer the next entry of the list.
+- **`icount`.** Exits, prepayments and fault exits already count by list index, so they keep doing that. A branch that jumps over `s` list positions subtracts `s` from `icount` on its way to the join. `icount` is then short by `s` until the next payment, and `Cpu::now_ns` adds the unpaid instructions before subtracting the slice base, so it never goes below the base. The predecessors may arrive with different `prepaid_insns`: the join takes the largest, and each predecessor pays up to it. Blocks compiled without chaining (the verifier's) also add `s` to `Cpu::region_skipped`, so `last_block_insns` is what really retired.
+- **Native backends.** A branch into the region jumps to an out-of-line stub that does the accounting, then jumps to the join's label.
+- **WebAssembly.** Every (join, branch) pair gets a `block` opened at the region's start. They close in address order, and each branch's accounting runs at its landing in front of the join.
+
+#### What it measured
+
+Block exits on x86-64, counted with `jit-stats` before and after (same rows, `bench.only=none` subtracted as above):
+
+| Row | Exits before (M) | After (M) | Change | Instructions per exit after |
+|---|---:|---:|---:|---:|
+| boot, direct kernel | 140 | 97 | −31% | 13.8 |
+| gzip compress | 823 | 733 | −11% | 7.9 |
+| gzip decompress | 213 | 120 | −44% | 21.5 |
+| openssl sha256 | 76 | 62 | −18% | 31.1 |
+| openssl aes-256-cbc | 213 | 194 | −9% | 16.7 |
+| openssl chacha20 | 56 | 46 | −18% | 42.1 |
+| openssl rsa2048 sign | 354 | 261 | −26% | 13.2 |
+| shell fork+exec | 151 | 117 | −23% | 17.1 |
+| shell builtins | 1289 | 805 | −38% | 10.0 |
+| shell text | 2136 | 1299 | −39% | 11.2 |
+| CPU integer | 612 | 543 | −11% | 7.1 |
+| baseline (none) | 1574 | 1273 | −19% | 9.2 |
+
+The memory and vector rows do not change: their exits are loops back to the block's start. Forward `jmp` exits disappear, and taken forward `jcc` exits fall from 24–49% of exits to 1–18% on the integer rows (shell-builtins 36% to 4%). The ones left go further than the region reaches: past `MAX_INSNS` or past the page. Every row's checksum is the same as before.
+
+Wall time on the same host, before and after.
+
+**WebAssembly**, where a block transition is an indirect tail call into another module plus a linked exit's checks: `hack/wasm/boot.mjs` with the release `uemulator_web.wasm` of each build under Node 24. Rows are timed between their `BEGIN` and `END` lines (`--mark`), three interleaved runs; the boot is to `BENCH init`, five.
+
+| Row | Before | After | Change |
+|---|---:|---:|---:|
+| boot, direct kernel | 11.62 s | 10.49 s | −10% |
+| gzip decompress | 9.37 s | 8.10 s | −14% |
+| shell builtins | 47.81 s | 34.59 s | −28% |
+| CPU integer | 12.16 s (one run) | 12.58 s | about even |
+
+**x86-64**, `hack/perf/tcg/run.py`'s rows, medians of three interleaved runs (seconds):
+
+| Row | Before | After |
+|---|---:|---:|
+| shell fork+exec | 5.76 | 5.50 |
+| shell builtins | 12.08 | 11.76 |
+| openssl rsa2048 sign | 7.29 | 6.99 |
+| openssl aes-256-cbc | 5.26 | 5.05 |
+| openssl sha256 | 5.32 | 5.19 |
+| gzip compress | 6.96 | 6.88 |
+| gzip decompress | 2.11 | 2.23 |
+| openssl chacha20 | 1.98 | 2.09 |
+| CPU integer | 5.03 | 5.32 |
+
+This host's run-to-run spread is 5–10% (memset ranged from 1.8 to 3.7 s on one build), so on x86-64 regions are about even: the shell and openssl rows lean faster, cpu-int and chacha20 slower, none clearly. The reason is the backend. It keeps every guest register in `Cpu` and has no deferred flag records, so its block bodies are long next to a transition, and even a 38% cut in exits buys a few percent at most. The aarch64 backend, where round 15 put transitions at about 30% of awk's block time and pins most guest registers, should land between the two. It was not timed here: this container is x86-64, and its tests ran under qemu-user.
+
 ### Phase 2: loops inside a page
 
 A backward direct branch to the region's own head (or an earlier join) becomes an internal branch behind the same deadline and exit-request check a linked entry makes today. That keeps interrupt latency per iteration as it is now. `icount` is paid per iteration on the back edge, not per block. Most hot loops in compiled code are single-page.
 
+**Not built, because it would save almost nothing.**
+- Back to the block's own start. These are most loop iterations: 91–100% of exits on the memory and vector rows, a third of the integer rows. The native backends already link such an exit straight to the block's link entry. That entry makes exactly the deadline and exit-request check a back edge needs, and the exit pays `icount` as a back edge would. An internal back edge would save one direct jump. The state a back edge could carry is not kept either: the loop head is also the region's entry, where nothing is known, so the meet at the head is empty. The WebAssembly backend already closes these loops inside the function (`Gen::back_edge`), because there a transition is a tail call into another module.
+- Back to an earlier join. With regions, 13–42% of exits on gzip, the shell rows and cpu-fp still go backward to an offset that is not the block's start. These are loops whose head is inside another block. After the first iteration, the head's own block runs the loop and links to itself, so in steady state these are the same self-links as above.
+- What would make loops faster is keeping state across the back edge: a loop body entered with live flags or cached vector registers. That needs loop peeling (a first iteration compiled from the entry state, then the loop from the back edge's), so it is a larger change than this phase. Count first how often a loop body's first flag reader or vector load misses at the head.
+
 ### Phase 3: more than one page
+
+**Not worth building on the plan-45 rows.** Phase 0 counted cross-page exits at 0–6% of exits on every row but sha512 (18%, falling through from one page of unrolled rounds into the next) and the boot (9%). After phase 1 the share is 0–8% outside those two (sha512 20%, the boot 13%, of fewer exits). Each crossing costs a link with an exec-TLB check (`cross_page_check`), so even removing all of them could save a few percent of sha512's transition time and less elsewhere. Revisit it for a workload whose hot loop spans a page boundary: the counters show that as cross-page jumps and jcc exits in the millions per second.
 
 A region continues through a direct branch into another page. Three things change:
 - **Validation once per entry.** The entry checks that every extra page is mapped where it was when the region was built: the exec-TLB probe `cross_page_check` makes today, once per page, at region entry instead of at every crossing.

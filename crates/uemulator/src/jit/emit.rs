@@ -51,6 +51,7 @@ use core::mem::{offset_of, size_of};
 use super::a64::*;
 use super::arch::RETURN_STACK_SLOT;
 pub(super) use super::arch::Stub;
+use super::blocks::{self, RegionPlan};
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
@@ -100,6 +101,7 @@ const PMU_UNRETIRED_OFFSET: u32 =
 const BLOCK_EXIT_REQUESTED_OFFSET: u32 = offset_of!(Cpu, block_exit_requested) as u32;
 const NEXT_EVENT_OFFSET: u32 = offset_of!(Cpu, next_event) as u32;
 const PREPAID_ICOUNT_OFFSET: u32 = offset_of!(Cpu, prepaid_icount) as u32;
+const REGION_SKIPPED_OFFSET: u32 = offset_of!(Cpu, region_skipped) as u32;
 /// `lazy_size` must directly follow `lazy_op`: `store_lazy_op` writes both with one halfword
 /// store (op in the low byte, size in the high byte).
 const LAZY_OP_OFFSET: u32 = offset_of!(Cpu, lazy_op) as u32;
@@ -372,7 +374,7 @@ enum FlagKind {
 
 /// Host NZCV holds the flags of the last inlined ALU instruction. Not set at block start and
 /// cleared by `helper`, whose call clobbers NZCV. Inline memory accesses preserve it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct LiveFlags {
     kind: FlagKind,
 }
@@ -428,6 +430,18 @@ const VECTOR_CACHE_FIRST: u32 = 22;
 const VECTOR_CACHE_SLOTS: usize = 10;
 
 impl VectorCache {
+    /// The slots both caches hold for the same lane. The cache is write-through, so a slot that
+    /// both ways into a join hold is right on each: it holds that way's value of the lane.
+    fn meet(self, other: VectorCache) -> VectorCache {
+        let mut met = self;
+        for (slot, held) in met.offsets.iter_mut().enumerate() {
+            if *held != other.offsets[slot] {
+                *held = None;
+            }
+        }
+        met
+    }
+
     fn slot_of(&self, offset: u32) -> Option<usize> {
         self.offsets.iter().position(|&held| held == Some(offset))
     }
@@ -841,6 +855,44 @@ fn size_index(size: u8) -> usize {
     size.trailing_zeros() as usize
 }
 
+/// A branch into the region, for `emit_slows` to finish (`Gen::internal_branch`).
+struct InternalBranch {
+    label: Label,
+    /// The branch's instruction and its target's, by index.
+    index: usize,
+    target: usize,
+    /// `Gen::prepaid_insns` at the branch.
+    prepaid_insns: u32,
+    state: JoinState,
+}
+
+/// What the generator knows at a join that it may keep when every way in knows the same
+/// (`Gen::enter_join`).
+#[derive(Clone, Copy, Default)]
+struct JoinState {
+    live: Option<LiveFlags>,
+    pending_flags: Option<PendingFlags>,
+    sse_gated: bool,
+    evex_gated: bool,
+    vex_gated: bool,
+    vector_cache: VectorCache,
+}
+
+impl JoinState {
+    fn meet(self, other: JoinState) -> JoinState {
+        JoinState {
+            live: self.live.filter(|_| self.live == other.live),
+            vector_cache: self.vector_cache.meet(other.vector_cache),
+            pending_flags: self
+                .pending_flags
+                .filter(|_| self.pending_flags == other.pending_flags),
+            sse_gated: self.sse_gated && other.sse_gated,
+            evex_gated: self.evex_gated && other.evex_gated,
+            vex_gated: self.vex_gated && other.vex_gated,
+        }
+    }
+}
+
 pub(crate) struct Gen<'a> {
     pub asm: Asm,
     addrs: &'a Addrs,
@@ -860,6 +912,17 @@ pub(crate) struct Gen<'a> {
     /// by `emit_slows`: (label, target, retired, `prepaid_insns` at the branch, the deferred
     /// flag record there).
     side_exits: Vec<(Label, u64, u64, u32, u32, Option<PendingFlags>)>,
+    /// The block's internal branches and joins (`blocks::RegionPlan`), set by `compile`.
+    plan: RegionPlan,
+    /// The label of each join, the `prepaid_insns` it starts with and whether it keeps the
+    /// deferred flag record its ways in agree on, once `compile` reached it.
+    joins: Vec<Option<(Label, u32, bool)>>,
+    /// Internal branches, emitted out of line by `emit_slows` (`Gen::internal_branch`).
+    internal_branches: Vec<InternalBranch>,
+    /// `asm.calls` when the instruction being lowered began: a branch of one that called out
+    /// (`jcc`'s condition stub) takes an empty vector cache to its join, since the call
+    /// clobbered the cache's registers and `after_instruction` empties it only afterwards.
+    calls_before_instruction: u32,
     live: Option<LiveFlags>,
     /// The guest's current flag record when it is not in `Cpu` yet (`PendingFlags`). Only an
     /// instruction `keeps_pending_flags` accepts runs with one; every other is preceded by a
@@ -953,6 +1016,10 @@ impl<'a> Gen<'a> {
             uses_vector_cache: false,
             smc_exits: Vec::new(),
             side_exits: Vec::new(),
+            plan: RegionPlan::default(),
+            joins: Vec::new(),
+            internal_branches: Vec::new(),
+            calls_before_instruction: 0,
             pending_flags: None,
             defer_flag_record: None,
             live: None,
@@ -2075,6 +2142,41 @@ impl<'a> Gen<'a> {
             self.asm.bind(landing);
             self.pending_flags = None;
             self.return_landing(next_rip);
+        }
+        // NZCV is left alone: the join may expect the host flags as the branch left them.
+        for branch in core::mem::take(&mut self.internal_branches) {
+            self.asm.bind(branch.label);
+            let (join, join_prepaid, keeps_record) =
+                self.joins[branch.target].expect("a join after its branch");
+            if !keeps_record {
+                self.pending_flags = branch.state.pending_flags;
+                self.flush_flags();
+            }
+            self.pending_flags = None;
+            let prepaid = branch.prepaid_insns;
+            let skipped = (branch.target - branch.index - 1) as i64;
+            let adjustment = join_prepaid as i64 - prepaid as i64 - skipped;
+            if adjustment != 0 {
+                self.asm.ldr(SCRATCH_A, CPU, ICOUNT_OFFSET);
+                if adjustment > 0 {
+                    self.asm
+                        .add_imm(SCRATCH_A, SCRATCH_A, adjustment as u32, true);
+                } else {
+                    self.asm
+                        .sub_imm(SCRATCH_A, SCRATCH_A, adjustment.unsigned_abs() as u32, true);
+                }
+                self.asm.str(SCRATCH_A, CPU, ICOUNT_OFFSET);
+            }
+            if join_prepaid != prepaid {
+                self.asm.mov_imm(SCRATCH_A, join_prepaid as u64);
+                self.asm.str(SCRATCH_A, CPU, PREPAID_ICOUNT_OFFSET);
+            }
+            if self.addrs.chain == 0 && skipped > 0 {
+                self.asm.ldr(SCRATCH_A, CPU, REGION_SKIPPED_OFFSET);
+                self.asm.add_imm(SCRATCH_A, SCRATCH_A, skipped as u32, true);
+                self.asm.str(SCRATCH_A, CPU, REGION_SKIPPED_OFFSET);
+            }
+            self.asm.b(join);
         }
         let side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
@@ -5018,6 +5120,11 @@ impl<'a> Gen<'a> {
     /// when the block goes on past it, else exits to both successors (icount already paid when
     /// chaining, see `jcc`).
     fn branch_exits(&mut self, taken: Label, target: u64, next_rip: u64, retired: u32, last: bool) {
+        let index = retired as usize - 1;
+        if let Some(target_index) = self.plan.targets[index] {
+            self.internal_branch(taken, index, target_index);
+            return;
+        }
         if !last {
             self.side_exits.push((
                 taken,
@@ -5040,6 +5147,78 @@ impl<'a> Gen<'a> {
             self.asm.bind(taken);
             self.chain_to(target, retired);
         }
+    }
+
+    /// A branch from instruction `index` to instruction `target` of the same region, which jumps
+    /// to `label`: `emit_slows` binds it to code that stores the deferred flag record and makes
+    /// the accounting what the target's join expects (`enter_join`), then jumps there.
+    fn internal_branch(&mut self, label: Label, index: usize, target: usize) {
+        self.internal_branches.push(InternalBranch {
+            label,
+            index,
+            target,
+            prepaid_insns: self.prepaid_insns,
+            state: self.join_state(),
+        });
+    }
+
+    /// What a join keeps when every way in agrees on it (`enter_join`).
+    fn join_state(&self) -> JoinState {
+        JoinState {
+            live: self.live,
+            pending_flags: self.pending_flags,
+            sse_gated: self.sse_gated,
+            evex_gated: self.evex_gated,
+            vex_gated: self.vex_gated,
+            vector_cache: if self.asm.calls == self.calls_before_instruction {
+                self.vector_cache
+            } else {
+                VectorCache::default()
+            },
+        }
+    }
+
+    /// Starts instruction `index`, a join of the region (`RegionPlan::joins`). It keeps what every
+    /// way in agrees on (`JoinState`): live host flags of one kind, one deferred flag record (a
+    /// formula over registers that hold, on each way in, the values it was made from) and the
+    /// gates checked, and the vector cache's common slots. Otherwise the record is stored on each
+    /// way in and the flags are not live. Keeping live flags matters: the fall-through had them
+    /// before regions, and dropping them sent the next flag reader to the condition stub. The
+    /// branch stubs leave NZCV alone, and so do `flush_flags` and `prepay`.
+    ///
+    /// `icount` accounting in a region counts list positions, which is what every exit and
+    /// prepayment already does with the instruction index. A branch that jumps over `s`
+    /// instructions takes them back off `icount` (`emit_slows`), so the count stays right on
+    /// every path, and is short of them only until the next payment (`Cpu::now_ns` allows for
+    /// that). The join's `prepaid_insns` is the largest any way in brings; the fall-through pays
+    /// up to it here, a branch in its stub.
+    fn enter_join(&mut self, index: usize) {
+        let falls_into = self.plan.falls_into[index];
+        let mut prepaid = if falls_into { self.prepaid_insns } else { 0 };
+        let mut state = falls_into.then(|| self.join_state());
+        for branch in self.internal_branches.iter().filter(|b| b.target == index) {
+            prepaid = prepaid.max(branch.prepaid_insns);
+            state = Some(state.map_or(branch.state, |state| state.meet(branch.state)));
+        }
+        let state = state.unwrap_or_default();
+        if falls_into {
+            if state.pending_flags.is_none() {
+                self.flush_flags();
+            }
+            if prepaid > self.prepaid_insns {
+                self.prepay(prepaid as usize);
+            }
+        }
+        let label = self.asm.label();
+        self.asm.bind(label);
+        self.joins[index] = Some((label, prepaid, state.pending_flags.is_some()));
+        self.prepaid_insns = prepaid;
+        self.pending_flags = state.pending_flags;
+        self.live = state.live;
+        self.sse_gated = state.sse_gated;
+        self.evex_gated = state.evex_gated;
+        self.vex_gated = state.vex_gated;
+        self.vector_cache = state.vector_cache;
     }
 
     /// Emits instruction `index` inline and returns true, or emits nothing and returns false if
@@ -5888,6 +6067,16 @@ impl<'a> Gen<'a> {
             }
             // jmp rel32 / rel8
             0xe9 | 0xeb => {
+                if let Some(target_index) = self.plan.targets[index] {
+                    // Into the region: nothing at all when the target is next in the list.
+                    if !self.plan.falls_to_target(index) {
+                        let branch = self.asm.label();
+                        self.asm.b(branch);
+                        self.internal_branch(branch, index, target_index);
+                    }
+                    self.inlined += 1;
+                    return true;
+                }
                 let target = next_rip.wrapping_add(insn.imm as u64);
                 self.count_exit(ExitSource::Jump, next_rip, target);
                 self.chain_to(target, retired);
@@ -8780,6 +8969,8 @@ impl<'a> Gen<'a> {
     pub fn compile(&mut self, rips: &[u64], end_rip: u64) {
         let count = self.insns.len();
         self.entry_rip = rips[0];
+        self.plan = RegionPlan::of(self.insns, rips);
+        self.joins = vec![None; count];
         if self.addrs.chain != 0 {
             self.link_entry();
         }
@@ -8790,19 +8981,20 @@ impl<'a> Gen<'a> {
                 continue;
             }
             let rip = rips[index];
-            let next_rip = if index + 1 < count {
-                rips[index + 1]
-            } else {
-                end_rip
-            };
+            let next_rip = blocks::next_rip(self.insns, rips, index);
+            if self.plan.joins[index] {
+                self.enter_join(index);
+            }
             let terminal = ends_block(&self.insns[index]);
             let runs_on = is_conditional_branch(&self.insns[index]) && index + 1 < count;
             if !keeps_pending_flags(&self.insns[index]) || (terminal && !runs_on) {
                 self.flush_flags();
             }
             let calls_before = self.asm.calls;
-            if index + 1 < count {
-                let after_pair = rips.get(index + 2).copied().unwrap_or(end_rip);
+            self.calls_before_instruction = calls_before;
+            // Not into a join: the second instruction has other ways in.
+            if index + 1 < count && !self.plan.joins[index + 1] {
+                let after_pair = blocks::next_rip(self.insns, rips, index + 1);
                 if self.try_stack_pair(index, rip, next_rip, after_pair) {
                     // push and pop: general registers and the stack only.
                     self.after_instruction(index, calls_before);
@@ -8826,8 +9018,12 @@ impl<'a> Gen<'a> {
                 if is_inline_terminator(&self.insns[index])
                     && !(is_conditional_branch(&self.insns[index]) && index + 1 < count)
                 {
-                    self.emit_slows();
-                    return;
+                    if index + 1 == count {
+                        self.emit_slows();
+                        return;
+                    }
+                    // The rest of the region is reached by its internal branches.
+                    continue;
                 }
                 if terminal && !is_inline_terminator(&self.insns[index]) {
                     // An inline instruction the run loop must see the effect of (sti): back to
@@ -8835,12 +9031,14 @@ impl<'a> Gen<'a> {
                     self.flush_flags();
                     self.set_rip(next_rip);
                     self.exit_ok(index as u32 + 1);
-                    self.emit_slows();
-                    return;
+                    if index + 1 == count {
+                        self.emit_slows();
+                        return;
+                    }
                 }
                 continue;
             }
-            if terminal {
+            if terminal && index + 1 == count {
                 self.emit_slows();
                 return;
             }
