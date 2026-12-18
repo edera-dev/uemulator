@@ -819,7 +819,7 @@ impl ParkedTlb {
 
     fn empty() -> Box<Self> {
         Box::new(ParkedTlb {
-            entries: vec![TLB_EMPTY; 2 * TLB_ENTRIES_PER_MODE],
+            entries: super::empty_tlb(),
             filled: vec![0; TLB_FILLED_WORDS],
             global: vec![0; TLB_FILLED_WORDS],
             large: vec![0; TLB_FILLED_WORDS],
@@ -2350,7 +2350,7 @@ mod tests {
             cr4: 0,
             efer: 0,
         };
-        let cached = |h: &Harness, page: u64| h.cpu.tlb.iter().any(|entry| entry.tag_r == page);
+        let cached = |h: &Harness, page: u64| h.cpu.tlb_views().any(|entry| entry.tag_r == page);
         h.cpu.translate(HOST_PAGE, AccessKind::Read, true).unwrap();
         assert!(cached(&h, HOST_PAGE));
         h.cpu.enter_guest_tlb(space, TLB_CONTROL_NOTHING);

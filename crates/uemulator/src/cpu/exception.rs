@@ -444,8 +444,8 @@ impl Cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::TLB_HALF_BYTES;
     use crate::cpu::test_support::*;
-    use crate::cpu::{TLB_ENTRIES_PER_MODE, TlbEntry};
     use crate::testkit::{HLT, Harness, STACK_TOP};
 
     const OLD_RIP: u64 = 0x0000_7000_1234_5678;
@@ -1399,8 +1399,7 @@ mod tests {
         #[test]
         fn privilege_change_switches_the_tlb_half() {
             let mut h = user_base();
-            let user_half = h.cpu.tlb.as_ptr() as u64
-                + (TLB_ENTRIES_PER_MODE * core::mem::size_of::<TlbEntry>()) as u64;
+            let user_half = h.cpu.tlb.as_ptr() as u64 + TLB_HALF_BYTES as u64;
             assert_eq!(h.cpu.tlb_active_base, user_half);
             h.cpu.deliver_event(0x20, None, false);
             assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb.as_ptr() as u64);
@@ -1487,8 +1486,7 @@ mod tests {
             assert_eq!(h.cpu.seg[SEG_CS].sel, CONFORMING_CS_DPL0 | 3);
             assert_eq!(
                 h.cpu.tlb_active_base,
-                h.cpu.tlb.as_ptr() as u64
-                    + (TLB_ENTRIES_PER_MODE * core::mem::size_of::<TlbEntry>()) as u64
+                h.cpu.tlb.as_ptr() as u64 + TLB_HALF_BYTES as u64
             );
         }
 

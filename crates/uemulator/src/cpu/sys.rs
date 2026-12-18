@@ -2649,8 +2649,9 @@ mod sys_tests {
             h.cpu.gpr[RSI] = DATA;
         }
 
-        fn supervisor_slot(h: &Harness, linear: u64) -> crate::cpu::TlbEntry {
-            h.cpu.tlb[(linear >> 12) as usize % crate::cpu::TLB_ENTRIES_PER_MODE]
+        fn supervisor_slot(h: &Harness, linear: u64) -> crate::cpu::TlbView {
+            h.cpu
+                .tlb_view((linear >> 12) as usize % crate::cpu::TLB_ENTRIES_PER_MODE)
         }
 
         #[test]
@@ -2787,7 +2788,7 @@ mod sys_tests {
                     h.cpu.read(DATA, 8).unwrap();
                 });
                 assert!(
-                    h.cpu.tlb.iter().all(|e| e.tag_r == !0 || e.tag_r != DATA),
+                    h.cpu.tlb_views().all(|e| e.tag_r == !0 || e.tag_r != DATA),
                     "type {kind}"
                 );
             }
@@ -2827,7 +2828,7 @@ mod sys_tests {
                     h.cpu.read(GLOBAL_PAGE, 8).unwrap();
                 });
                 assert_eq!(
-                    h.cpu.tlb.iter().any(|entry| entry.tag_r == GLOBAL_PAGE),
+                    h.cpu.tlb_views().any(|entry| entry.tag_r == GLOBAL_PAGE),
                     kept,
                     "type {kind}"
                 );
@@ -3180,8 +3181,7 @@ mod sys_tests {
             assert_eq!(h.run(1), Stop::Limit);
             assert!(
                 h.cpu
-                    .tlb
-                    .iter()
+                    .tlb_views()
                     .all(|entry| entry.tag_r == TLB_TAG_INVALID && entry.tag_x == TLB_TAG_INVALID)
             );
         }
@@ -3191,9 +3191,17 @@ mod sys_tests {
             let mut h = Harness::new(WRITE_CR0);
             h.cpu.gpr[RAX] = BOOT_CR0 | 1 << 40;
             h.cpu.read(DATA, 8).unwrap();
-            assert!(h.cpu.tlb.iter().any(|entry| entry.tag_r != TLB_TAG_INVALID));
+            assert!(
+                h.cpu
+                    .tlb_views()
+                    .any(|entry| entry.tag_r != TLB_TAG_INVALID)
+            );
             assert!(matches!(h.run(1), Stop::Fault { .. }));
-            assert!(h.cpu.tlb.iter().any(|entry| entry.tag_r != TLB_TAG_INVALID));
+            assert!(
+                h.cpu
+                    .tlb_views()
+                    .any(|entry| entry.tag_r != TLB_TAG_INVALID)
+            );
         }
 
         #[test]
@@ -3294,7 +3302,11 @@ mod sys_tests {
             let mut h = Harness::new(WRITE_CR3);
             h.cpu.gpr[RAX] = h.cpu.cr3;
             assert_eq!(h.run(1), Stop::Limit);
-            assert!(h.cpu.tlb.iter().all(|entry| entry.tag_r == TLB_TAG_INVALID));
+            assert!(
+                h.cpu
+                    .tlb_views()
+                    .all(|entry| entry.tag_r == TLB_TAG_INVALID)
+            );
         }
 
         #[test]
@@ -3382,7 +3394,11 @@ mod sys_tests {
             let mut h = Harness::new(WRITE_CR4);
             h.cpu.gpr[RAX] = BOOT_CR4 | CR4_PGE;
             assert_eq!(h.run(1), Stop::Limit);
-            assert!(h.cpu.tlb.iter().all(|entry| entry.tag_r == TLB_TAG_INVALID));
+            assert!(
+                h.cpu
+                    .tlb_views()
+                    .all(|entry| entry.tag_r == TLB_TAG_INVALID)
+            );
         }
 
         #[test]
@@ -3741,7 +3757,11 @@ mod sys_tests {
             let mut h = Harness::new(WRITE_DR[0]);
             h.cpu.read(DATA, 8).unwrap();
             assert_eq!(h.run(1), Stop::Limit);
-            assert!(h.cpu.tlb.iter().any(|entry| entry.tag_r != TLB_TAG_INVALID));
+            assert!(
+                h.cpu
+                    .tlb_views()
+                    .any(|entry| entry.tag_r != TLB_TAG_INVALID)
+            );
         }
     }
 

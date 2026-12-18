@@ -1,6 +1,6 @@
 # A guest address space backed by the host MMU
 
-**Status:** phase 0 measured on an x86-64 host (2026-12-18, "Phase 0 results" below). It found the kernel's direct map under 1% of most rows' loads, so phase 1 is not being built; the cheaper step and phase 2 are what is left. The constraints below decide what is possible on which host.
+**Status:** phase 0 measured on an x86-64 host (2026-12-18, "Phase 0 results" below). It found the kernel's direct map under 1% of most rows' loads, so phase 1 is not being built. The cheaper step, a 16-byte TLB entry, is built ("The 16-byte TLB entry"); phase 2 is what is left. The constraints below decide what is possible on which host.
 
 Let a guest load or store be one host load or store at a host address the host MMU translates, instead of the soft-TLB probe in front of every access. This is the other structural lever from round 15 of `20-jit-perf.md`, beside `46-jit-regions.md`. The rows it is for are the memory-bound ones in `45-qemu-tcg-bench.md`.
 
@@ -141,6 +141,32 @@ The cheaper step's bound: 1024 entries per half (32 KiB a half, the footprint a 
 | pointer chase | 3.25 s | 3.21 s |
 
 Round-to-round spread on this VM is 5 to 10%, so only the losses are telling: the integer row, fork+exec and the shell lose to conflict misses with a quarter of the entries. Density alone does not buy much on a 48 KiB L1D, where neither layout's hot entries stay resident beside gzip's own data. Halving the entry without losing entries is the variant worth building.
+
+## The 16-byte TLB entry (built, 2026-12-18)
+
+`TlbEntry` is now `[tag, addend]`, 16 bytes. A slot has a data entry and an exec entry; each privilege's half of `Cpu::tlb` is the 4096 data entries followed by the 4096 exec entries, so a slot's exec entry is a fixed `TLB_EXEC_OFFSET` (64 KiB) past its data entry and both halves keep one stride for `tlb_active_base`. The inline load and store probes read only the data entries: 64 KiB per privilege, where the old interleaved layout spread every probe over 128 KiB. Only the chain stub, the cross-page link check and the return landing read the exec entries.
+
+The data tag is the page with the rights in its low bits: none for read and write, `TLB_TAG_READ_ONLY`, or `TLB_TAG_SHADOW_STACK` (a shadow-stack page, which ordinary reads may use). So:
+- **A store** compares the tag with the page of its last byte, exactly as before.
+- **A load** compares `(tag ^ last_byte) >> 12` with zero. On x86-64 that is `xor r8, [entry]; shr r8, 12; jnz`, and on aarch64 `eor`, `lsr`, `cbnz`. Each replaces the `and` and compare of the old exact match, so a load probe is no longer than before and still leaves NZCV alone on aarch64. The x86-64 slot index is also one shift shorter: `(la >> 8) & 0xfff0`.
+- **An empty tag** has every rights bit set and the top slot bit flipped (`TlbEntry::empty`). Since a load ignores the low bits, an empty tag must differ above them from every address that can probe its slot: the slot's own pages, and the next slot's, where an access straddling a page ends. A constant cannot do that. The first version flipped the lowest slot bit, which is the next slot for an even one: a straddling load from an empty even slot then hit and read the host at `la + 0`. `diff_memory`'s every-page-offset cases caught it, and `an_empty_entry_misses_every_address_of_its_slot` now covers it directly.
+- **Both entries of a slot hold one page or are empty**, because the per-slot bitmaps (`tlb_global`, `tlb_large`, `tlb_needs_ac`) describe the slot. A fill writes both from the walk that missed, whatever the access was, and a shadow-stack fill keeps the exec entry only when it is the same translation. Revoking stores (code on the page, the dirty log armed) sets `TLB_TAG_READ_ONLY` and keeps the read.
+
+Seven interleaved rounds against main on the same x86-64 host (medians; the 16-byte build was faster in the given number of the seven pairs):
+
+| Row | main | 16-byte entry | Faster in |
+|---|---:|---:|---:|
+| boot (direct) | 2.08 s | 2.01 s | 6 of 7 |
+| gzip compress | 6.45 s | 6.32 s | 6 of 7 |
+| gzip decompress | 1.87 s | 1.92 s | 4 of 7 |
+| shell builtins | 10.82 s | 10.34 s | 5 of 7 |
+| sequential reads | 2.70 s | 2.70 s | 3 of 7 |
+
+A later five-round run, on the same VM when it was about 15% slower overall: aes-256-cbc 5.45 s against 5.11 s (faster in 4 of 5), fork+exec 6.05 against 5.86 (3 of 5), the pointer chase 3.92 against 3.91 (4 of 5), and the integer row 5.11 against 5.36 (faster in 3 of 5 pairs, but a slower median).
+
+So 2 to 4% on the rows that probe most, and within this VM's 5 to 10% round-to-round noise on the rest. A 48 KiB L1D holds neither layout's working set beside gzip's own data. The cores this was meant for, with a 128 KiB L1D (the M-series P-cores), hold all of one half's data entries, which this host cannot show.
+
+The smaller entry also makes 8192 entries per half cost the data footprint 4096 used to (128 KiB), reaching 32 MiB instead of 16. In five rounds it was slower than 4096 on gzip (7.86 s against 6.68 s) and the integer row, and no faster on the pointer chase, which still misses on most loads over 64 MiB. So the table stays at 4096 entries.
 
 ## Tests
 
