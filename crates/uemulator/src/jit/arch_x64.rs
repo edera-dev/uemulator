@@ -11,6 +11,7 @@ use super::native::{
 };
 use super::x64::*;
 use crate::cpu::decode::Insn;
+use crate::cpu::flags::{ARITH, LazyFlagsOp};
 use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TlbEntry};
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -27,6 +28,8 @@ pub(crate) struct Prologue {
     pub chain: u64,
     /// See `pinned_call`.
     pub pinned_call: u64,
+    /// See `flags_stub`.
+    pub flags: u64,
 }
 
 /// Pushed in this order and popped in reverse. This is the Win64 callee-saved set (RSI/RDI are
@@ -94,6 +97,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     a.ret();
     let chain = chain_stub(&mut a, exit_ok);
     let pinned_call = pinned_call(&mut a);
+    let flags = flags_stub(&mut a);
     a.finish();
     Prologue {
         code: a.code,
@@ -101,7 +105,116 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         exit_fail,
         chain,
         pinned_call,
+        flags,
     }
+}
+
+/// Puts the guest's arithmetic flags into the host's from the lazy record, for a condition the
+/// generator could not take from live host flags (`emit_x64::Gen::host_flags_from_record`),
+/// instead of calling `helper_cond`: on aarch64 the same job is `arch_a64`'s condition stub
+/// (`20-jit-perf.md` round 14). Called with the record in `Cpu`; returns with rcx = 1 and the
+/// host CF, ZF, SF and OF those of the record, or rcx = 0 for a record it does not handle (adc,
+/// sbb, `SzpCfOf`), which the caller sends to `helper_cond` with `jrcxz`. PF is right only for
+/// an `Eflags` record (callers send parity conditions to Rust otherwise), AF never.
+///
+/// Each kind is redone at the host's width on operands shifted up by 64 - 8 * size, so the
+/// narrow operation's carry, sign, zero and overflow land in the host flags: a sub as `cmp`, an
+/// add as `add` of the first operand recovered from the result, a logic result as `test`. inc
+/// and dec keep CF, the carry-in their record holds in `lazy_src`, which `stc`/`clc` put back
+/// after the add or sub that sets the rest. An `Eflags` record is loaded with `popfq`, masked to
+/// the arithmetic flags so the host's DF, TF and AC stay clear.
+///
+/// Clobbers rax, rcx, rdx, r8 and r10 (block code keeps nothing in them across a condition) and
+/// the 8 bytes below the return address.
+fn flags_stub(a: &mut Asm) -> u64 {
+    let (first, second, shift, kind, carry) = (RAX, RDX, RCX, R10, R8);
+    const LAZY_SIZE_SHIFT: u8 = 8;
+    const BYTE_BITS: u8 = 3;
+    let start = a.here();
+    let unhandled = a.label();
+    let not_eflags = a.label();
+    let fix_carry = a.label();
+    a.ld_ext(first, mem(CPU, offset_of!(Cpu, lazy_op) as i32), 2, false);
+    a.ext_rr(kind, first, 1, false);
+    a.alu_ri(CMP, kind, LazyFlagsOp::Eflags as i32, false);
+    a.jcc(NE, not_eflags);
+    a.ld(first, mem(CPU, offset_of!(Cpu, eflags) as i32));
+    a.alu_ri(AND, first, ARITH as i32, false);
+    a.push(first);
+    a.popfq();
+    a.mov_imm(shift, 1);
+    a.ret();
+    a.bind(not_eflags);
+    // shift = 64 - 8 * size, the count the shifts below take from cl
+    a.shift_ri(SHR, first, LAZY_SIZE_SHIFT, false);
+    a.mov_imm(shift, size_of::<u64>() as u64);
+    a.alu_rr(SUB, shift, first, false);
+    a.shift_ri(SHL, shift, BYTE_BITS, false);
+    a.ld(first, mem(CPU, offset_of!(Cpu, lazy_dst) as i32));
+    a.ld(second, mem(CPU, offset_of!(Cpu, lazy_src) as i32));
+    for op in [
+        LazyFlagsOp::Sub,
+        LazyFlagsOp::Add,
+        LazyFlagsOp::Logic,
+        LazyFlagsOp::Inc,
+        LazyFlagsOp::Dec,
+    ] {
+        let next = a.label();
+        a.alu_ri(CMP, kind, op as i32, false);
+        a.jcc(NE, next);
+        match op {
+            LazyFlagsOp::Sub => {
+                // The first operand is result + second.
+                a.alu_rr(ADD, first, second, true);
+                a.shift_cl(SHL, first, true);
+                a.shift_cl(SHL, second, true);
+                a.alu_rr(CMP, first, second, true);
+            }
+            LazyFlagsOp::Add => {
+                a.alu_rr(SUB, first, second, true);
+                a.shift_cl(SHL, first, true);
+                a.shift_cl(SHL, second, true);
+                a.alu_rr(ADD, first, second, true);
+            }
+            LazyFlagsOp::Logic => {
+                a.shift_cl(SHL, first, true);
+                a.test_rr(first, first, true);
+            }
+            _ => {
+                let increment = op == LazyFlagsOp::Inc;
+                a.mov_rr(carry, second, true);
+                a.alu_ri(AND, carry, 1, false);
+                // The operand before the inc or dec, then the step of one at the narrow width.
+                a.alu_ri(if increment { SUB } else { ADD }, first, 1, true);
+                a.shift_cl(SHL, first, true);
+                a.mov_imm(second, 1);
+                a.shift_cl(SHL, second, true);
+                a.alu_rr(if increment { ADD } else { SUB }, first, second, true);
+                a.jmp(fix_carry);
+            }
+        }
+        if !matches!(op, LazyFlagsOp::Inc | LazyFlagsOp::Dec) {
+            a.mov_imm(shift, 1);
+            a.ret();
+        }
+        a.bind(next);
+    }
+    a.jmp(unhandled);
+    a.bind(fix_carry);
+    let clear = a.label();
+    a.mov_rr(shift, carry, true);
+    a.jrcxz_to(clear);
+    a.set_carry(true);
+    a.mov_imm(shift, 1);
+    a.ret();
+    a.bind(clear);
+    a.set_carry(false);
+    a.mov_imm(shift, 1);
+    a.ret();
+    a.bind(unhandled);
+    a.mov_imm(shift, 0);
+    a.ret();
+    start
 }
 
 fn gpr_slot(guest: u8) -> Mem {
@@ -255,6 +368,7 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
         exit_fail: prologue.exit_fail,
         chain: if chaining { prologue.chain } else { 0 },
         pinned_call: prologue.pinned_call,
+        flags: prologue.flags,
     }
 }
 
@@ -281,6 +395,7 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     ];
     symbols.extend(helpers::relocation_statics());
     symbols.push(addrs.pinned_call);
+    symbols.push(addrs.flags);
     symbols
 }
 
@@ -336,6 +451,103 @@ mod tests {
     use super::*;
 
     const SITE: u64 = 0x7000_0000_0000;
+
+    /// What a wrapper returns when the stub left the record to Rust.
+    const FALLBACK_MARKER: u64 = 0xfa11_bac4;
+    /// Where the wrappers start in the test's code buffer, past the prologue.
+    const WRAPPERS: usize = 0x4000;
+    const WRAPPER_BYTES: usize = 64;
+
+    /// The prologue at the start of an executable buffer, followed by one wrapper per condition
+    /// code, `extern "C" fn(cpu) -> u64`: 1 or 0 for whether the condition holds on the host
+    /// flags `flags_stub` set, or `FALLBACK_MARKER` when it returned rcx = 0.
+    fn flags_stub_wrappers() -> crate::sys::ExecMem {
+        let memory = crate::sys::ExecMem::new(WRAPPERS + 16 * WRAPPER_BYTES).unwrap();
+        let prologue = prologue(memory.base());
+        assert!(prologue.code.len() <= WRAPPERS);
+        memory.write_bytes(0, &prologue.code);
+        for cc in 0..16u8 {
+            let at = WRAPPERS + cc as usize * WRAPPER_BYTES;
+            let mut a = Asm::new(memory.base() + at as u64);
+            let fallback = a.label();
+            a.push(CPU);
+            a.mov_rr(CPU, ARGS[0], true);
+            a.call_abs(prologue.flags);
+            a.jrcxz_to(fallback);
+            a.mov_imm(RAX, 0);
+            a.setcc(cc, RAX);
+            a.pop(CPU);
+            a.ret();
+            a.bind(fallback);
+            a.mov_imm(RAX, FALLBACK_MARKER);
+            a.pop(CPU);
+            a.ret();
+            a.finish();
+            assert!(a.code.len() <= WRAPPER_BYTES);
+            memory.write_bytes(at, &a.code);
+        }
+        memory
+    }
+
+    #[test]
+    fn the_flags_stub_matches_the_interpreter_for_every_record() {
+        use crate::cpu::flags::LazyFlagsOp::*;
+        use crate::cpu::flags::RESERVED_ONE;
+        /// Condition codes 0xa and 0xb (p, np) read PF, which the stub gets right only from an
+        /// `Eflags` record; the generator sends them to Rust otherwise.
+        const PARITY: [u8; 2] = [0xa, 0xb];
+        const VALUES: [u64; 14] = [
+            0,
+            1,
+            0xf,
+            0x10,
+            0x7f,
+            0x80,
+            0xff,
+            0x7fff,
+            0x8000,
+            0x7fff_ffff,
+            0x8000_0000,
+            i64::MAX as u64,
+            1 << 63,
+            0xdead_beef_cafe_f00d,
+        ];
+        let _turn = crate::jit::serialize_jit_tests();
+        let memory = flags_stub_wrappers();
+        let wrapper = |cc: u8| -> extern "C" fn(*mut Cpu) -> u64 {
+            let address = memory.base() as usize + WRAPPERS + cc as usize * WRAPPER_BYTES;
+            unsafe { core::mem::transmute(address) }
+        };
+        let mut harness = crate::testkit::Harness::new(&[]);
+        let cpu = &mut harness.cpu;
+        for op in [Eflags, Add, Adc, Sub, Sbb, Logic, Inc, Dec, SzpCfOf] {
+            for size in [1u8, 2, 4, 8] {
+                for dst in VALUES {
+                    for src in VALUES {
+                        let eflags = (dst ^ src.rotate_left(7)) & 0x3f_7fd7 | RESERVED_ONE;
+                        for cc in 0..16u8 {
+                            cpu.lazy_op = op;
+                            cpu.lazy_size = size;
+                            cpu.lazy_dst = dst;
+                            cpu.lazy_src = src;
+                            cpu.lazy_src2 = 1;
+                            cpu.eflags = eflags;
+                            let holds = cpu.condition_holds(cc) as u64;
+                            let got = wrapper(cc)(cpu);
+                            if matches!(op, Adc | Sbb | SzpCfOf) {
+                                assert_eq!(got, FALLBACK_MARKER, "{op:?} goes to Rust");
+                            } else if op == Eflags || !PARITY.contains(&cc) {
+                                assert_eq!(
+                                    got, holds,
+                                    "cc {cc:#x} {op:?} size {size} dst {dst:#x} src {src:#x}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_link_to_the_next_instruction_after_the_jump_is_displacement_zero() {

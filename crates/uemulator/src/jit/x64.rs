@@ -1462,6 +1462,27 @@ impl Asm {
             .extend_from_slice(&i32::try_from(rel).expect("call out of range").to_le_bytes());
     }
 
+    /// Jumps to `label` when rcx is zero, leaving the flags alone: `jrcxz` has only a rel8
+    /// form, so it hops over a `jmp rel32` to the fall-through onto one to `label`.
+    pub fn jrcxz_to(&mut self, label: Label) {
+        const JMP_REL32_BYTES: u8 = 5;
+        let fall_through = self.label();
+        self.code.extend_from_slice(&[0xe3, JMP_REL32_BYTES]);
+        self.jmp(fall_through);
+        self.jmp(label);
+        self.bind(fall_through);
+    }
+
+    /// Loads the arithmetic flags (and DF, TF, IF, AC, which callers keep clear) from the stack.
+    pub fn popfq(&mut self) {
+        self.code.push(0x9d);
+    }
+
+    /// Sets or clears CF alone.
+    pub fn set_carry(&mut self, carry: bool) {
+        self.code.push(if carry { 0xf9 } else { 0xf8 });
+    }
+
     /// REX.B (if `r >= 8`) is the only prefix needed: indirect call/jump default to 64-bit.
     pub fn call_reg(&mut self, r: u8) {
         self.op_rr(false, false, false, &[0xff], 2, r);

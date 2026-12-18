@@ -1,6 +1,6 @@
 # One lowering for three JIT backends
 
-**Status:** in progress (2026-12-18). The parity census is built (`jit/parity_tests.rs`, `hack/jit/parity.sh`), and so are the x86-64 backend's pinned registers and deferred flag records; the shared lowering layer and the lazy-flag stub below are designed, not built.
+**Status:** in progress (2026-12-18). The parity census is built (`jit/parity_tests.rs`, `hack/jit/parity.sh`), and so are the x86-64 backend's pinned registers, deferred flag records and flags stub; the shared lowering layer below is designed, not built.
 
 The aarch64 (`jit/emit.rs`), x86-64 (`jit/emit_x64.rs`) and WebAssembly (`jit/emit_wasm.rs`) generators are three hand-written translators of the same decoded instructions, about 9,000 lines each. Each lowering is written three times (rorx, VEX vpshufb, the bare string forms and the dead rotate flags of round 3 in `45-qemu-tcg-bench.md` were), and what each backend lowers drifts: a form is inline on one and goes to `helper_exec` on another. A little is shared already: `jit/helpers.rs` decides flag liveness (`flag_record_needed`, `flags_dead_after`), which string forms are inline (`inline_long_string`, `inline_rep_string`) and what ends a block, and `jit/vector.rs`'s lane engine turns a vector instruction into a `VectorOp` that each backend implements.
 
@@ -99,7 +99,7 @@ Samples land on the instruction after a stalled one, so a guest load's miss show
 So, in order:
 1. **Pin rax, rcx, rdx and rsp in r12-r15**, which needs the slow-path parking registers moved to frame slots (as aarch64 moved x22..x28's roles), and a shared stub that spills and reloads them around helpers that see guest registers.
 2. **Defer flag records** whose operands sit in pinned registers, as `Gen::pending_flags` on aarch64.
-3. **Evaluate lazy flags in a stub** in the prologue instead of `helper_cond`/`helper_materialize_flags` (3% of samples on the builtins row).
+3. **Evaluate lazy flags in a stub** in the prologue instead of `helper_cond` (3% of samples on the builtins row).
 
 The results go in this plan as they land.
 
@@ -133,3 +133,14 @@ A register-only ALU instruction whose destination and source are pinned register
 With four pinned registers few records qualify. The profile's lazy-flag-record share went from 8.2% to 7.3% on the shell row and from 8.6% to 7.7% on aes-256-cbc. Wall time, pinned against pinned and deferred, medians of 7 interleaved rounds of five rows on this container (spread 10-20%, one shell round at 25 s): aes-256-cbc 4.51 to 4.01 s, gzip compress 5.48 to 5.37 s, gzip decompress 1.75 to 1.71 s, shell builtins 8.98 to 9.21 s, cpu-int 3.91 to 4.02 s. Only the aes row's difference is clearly larger than the noise.
 
 A record is deferred only when a later flag writer of the block replaces it before anything stores it on the block's likely path (`emit_x64::record_replaced_later`): a deferred record that gets stored anyway costs the same three stores, and a cmp's more, since its difference is worked out again. That rule came from a regression the coordinator's bisection found: mem-read's loop is one block, `mov rdx, [rax]; add rax, 8; add rsi, rdx; cmp rax, rcx; jne` back to its head, and blocks run on past a conditional branch, so the hot path is the jne's side exit. Deferring the cmp moved its store onto that side exit with the recomputation in front, which cost about a cycle per iteration: 2.37 s pinned against 2.73 s deferred, medians of 6 interleaved rounds on an idle container. A backward conditional branch now counts as storing the record. With the rule the loop's code is the same as the pinned build's, and mem-read was 2.58 s against 2.62 s (8 rounds, ranges overlapping); aes-256-cbc kept its gain (3.55 s pinned, 3.17 s deferred) and shell builtins went from 7.04 to 6.83 s.
+
+### The flags stub (built)
+
+Counting `helper_cond` calls by record kind over the shell builtins, shell text and cpu-int rows (after deferral; a `Sub` record was already rebuilt inline): about 360M calls, 118M from `Eflags` records (after bt and the interpreter), 106M `Logic`, 102M `Dec`, 29M `Add`, 13M `SzpCfOf` and 1M `Inc`. `arch_x64::flags_stub` now puts the record's flags into the host's for all of those but `SzpCfOf`, adc and sbb, and the condition is a host jcc or setcc after it, as on aarch64 (round 14 of `20-jit-perf.md`):
+- sub, add and logic records are redone at 64 bits on operands shifted up by 64 - 8 × size (`cmp`, `add` of the operand recovered from the result, `test`), which leaves CF, ZF, SF and OF those of the narrow operation;
+- inc and dec the same way, then `stc`/`clc` put back the carry-in their record holds, since the add or sub replaced CF;
+- an `Eflags` record is loaded with `popfq`, masked to the arithmetic flags so DF, TF and AC stay clear; that one also gets PF right, the others not, so parity conditions still call Rust.
+
+It returns rcx = 1, or 0 for a record it does not handle, which the caller tests with `jrcxz` (flag-free, the only branch that is) on the way to `helper_cond`. `the_flags_stub_matches_the_interpreter_for_every_record` runs it against `Cpu::condition_holds` for every record kind, size, boundary operand pair and condition.
+
+On the shell builtins and cpu-int rows `helper_cond` and `flags::compute` went from 4.5% of all samples to 0.7%.
