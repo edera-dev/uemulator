@@ -1,6 +1,6 @@
 # One lowering for three JIT backends
 
-**Status:** in progress (2026-12-18). The parity census is built (`jit/parity_tests.rs`, `hack/jit/parity.sh`); the shared lowering layer and the x86-64 parity work below are designed, not built.
+**Status:** in progress (2026-12-18). The parity census is built (`jit/parity_tests.rs`, `hack/jit/parity.sh`), and so are the x86-64 backend's pinned registers; the shared lowering layer and the rest of the x86-64 parity work below are designed, not built.
 
 The aarch64 (`jit/emit.rs`), x86-64 (`jit/emit_x64.rs`) and WebAssembly (`jit/emit_wasm.rs`) generators are three hand-written translators of the same decoded instructions, about 9,000 lines each. Each lowering is written three times (rorx, VEX vpshufb, the bare string forms and the dead rotate flags of round 3 in `45-qemu-tcg-bench.md` were), and what each backend lowers drifts: a form is inline on one and goes to `helper_exec` on another. A little is shared already: `jit/helpers.rs` decides flag liveness (`flag_record_needed`, `flags_dead_after`), which string forms are inline (`inline_long_string`, `inline_rep_string`) and what ends a block, and `jit/vector.rs`'s lane engine turns a vector instruction into a `VectorOp` that each backend implements.
 
@@ -102,3 +102,24 @@ So, in order:
 3. **Evaluate lazy flags in a stub** in the prologue instead of `helper_cond`/`helper_materialize_flags` (3% of samples on the builtins row).
 
 The results go in this plan as they land.
+
+### Pinned registers (built)
+
+Guest rax, rcx, rdx and rsp live in r12-r15 (`emit_x64::PINNED`, `06-jit.md` "Pinned guest registers"). The slow paths' parking registers moved to frame slots; helpers that see guest registers are called through `arch_x64::pinned_call`, which stores and reloads the four; the trampoline loads them and `exit_ok` stores them.
+
+Plan-45 rows on this container, main against the change, medians of 5 interleaved rounds (host seconds; run-to-run spread was 5-18% on most rows, so only the larger differences mean anything):
+
+| row | main | pinned | |
+|---|---:|---:|---:|
+| boot (direct kernel) | 1.92 | 1.86 | 1.04x |
+| gzip compress | 5.57 | 5.15 | 1.08x |
+| gzip decompress | 1.81 | 1.63 | 1.11x |
+| openssl sha512 | 1.56 | 1.48 | 1.05x |
+| openssl aes-256-cbc | 4.46 | 4.21 | 1.06x |
+| openssl aes-128-ctr | 2.44 | 2.28 | 1.07x |
+| openssl rsa2048 sign | 6.38 | 5.94 | 1.07x |
+| shell builtins | 9.80 | 8.37 | 1.17x |
+| shell text | 15.89 | 15.10 | 1.05x |
+| CPU integer | 4.08 | 3.82 | 1.07x |
+| vector SSE2 | 4.43 | 4.19 | 1.06x |
+| memory, vector AVX2/AVX-512, fork+exec, cpu-fp | | | within 1% |
