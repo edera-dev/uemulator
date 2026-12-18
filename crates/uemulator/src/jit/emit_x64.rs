@@ -2538,18 +2538,41 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// One movs, stos or lods without a rep prefix in 64-bit code (`helpers::inline_long_string`):
-    /// [rsi] is read and [rdi] written through the TLB, then RSI/RDI move by the element size,
-    /// backwards under EFLAGS.DF (read at run time: `cld` and `std` do not end a block). Both
-    /// accesses happen before either register moves, so a fault leaves them as they were. Returns
-    /// whether it stored.
+    /// One movs, stos, lods, cmps or scas without a rep prefix in 64-bit code
+    /// (`helpers::inline_long_string`): [rsi] is read and [rdi] written or read through the TLB,
+    /// then RSI/RDI move by the element size, backwards under EFLAGS.DF (read at run time: `cld`
+    /// and `std` do not end a block). Every access happens before either register moves, so a
+    /// fault leaves them as they were. cmps compares [rsi] with [rdi] and scas the accumulator
+    /// with [rdi], as a sub whose result is dropped; it runs last, so the host flags mirror the
+    /// guest's for a following jcc. Returns whether it stored.
     fn long_string(&mut self, insn: &Insn, insn_index: u32, rip: u64) -> bool {
         let size = string_element_size(insn);
+        let step = SCRATCH_C;
+        if matches!(insn.op, 0xa6 | 0xa7 | 0xae | 0xaf) {
+            let reads_source = matches!(insn.op, 0xa6 | 0xa7);
+            if reads_source {
+                // The first operand waits in the frame while the second load's slow path
+                // clobbers the scratch registers.
+                self.read_reg(ADDR, GUEST_RSI, false, 8);
+                self.mem_load(VALUE, size, false, insn_index, rip);
+                self.a.st(mem(RSP, CARRY_IN_SLOT), VALUE, 8);
+            }
+            self.read_reg(ADDR, GUEST_RDI, false, 8);
+            self.mem_load(OPERAND, size, false, insn_index, rip);
+            if reads_source {
+                self.a.ld(ACC, mem(RSP, CARRY_IN_SLOT));
+            } else {
+                self.read_reg(ACC, GUEST_RAX, false, size);
+            }
+            self.advance_string_registers(size, reads_source, true, step);
+            self.a.alu_rr_sized(SUB, ACC, OPERAND, size);
+            self.store_lazy_op(LazyFlagsOp::Sub, size, false);
+            return false;
+        }
         let (moves, stores) = (
             matches!(insn.op, 0xa4 | 0xa5),
             matches!(insn.op, 0xaa | 0xab),
         );
-        let step = SCRATCH_C;
         if !stores {
             self.read_reg(ADDR, GUEST_RSI, false, 8);
             self.mem_load(VALUE, size, false, insn_index, rip);
@@ -2563,13 +2586,22 @@ impl<'a> Gen<'a> {
         } else {
             self.write_reg(GUEST_RAX, false, size, VALUE);
         }
+        self.advance_string_registers(size, !stores, moves || stores, step);
+        // The shifts and the arithmetic clobbered the host flags.
+        self.live = false;
+        moves || stores
+    }
+
+    /// Moves RSI and/or RDI on by one element of `size` bytes, backwards under EFLAGS.DF, with
+    /// `step` as scratch; touches `SCRATCH_D` and the host flags, not `ACC`, `OPERAND` or `VALUE`.
+    fn advance_string_registers(&mut self, size: u8, source: bool, destination: bool, step: u8) {
         // step = 2 * size * DF, subtracted after adding size
         self.a.ld(step, mem(CPU, EFLAGS));
         self.a.shift_ri(SHR, step, DF.trailing_zeros() as u8, true);
         self.a.alu_ri(AND, step, 1, true);
         self.a
             .shift_ri(SHL, step, size.trailing_zeros() as u8 + 1, true);
-        for (register, used) in [(GUEST_RSI, !stores), (GUEST_RDI, moves || stores)] {
+        for (register, used) in [(GUEST_RSI, source), (GUEST_RDI, destination)] {
             if used {
                 self.read_reg(SCRATCH_D, register, false, 8);
                 self.a.alu_ri(ADD, SCRATCH_D, size as i32, true);
@@ -2577,9 +2609,6 @@ impl<'a> Gen<'a> {
                 self.write_reg(register, false, 8, SCRATCH_D);
             }
         }
-        // The shifts and the arithmetic clobbered the host flags.
-        self.live = false;
-        moves || stores
     }
 
     /// `rep movs` and `rep stos` (`helpers::inline_rep_string`) whose rcx elements all lie in
@@ -3824,9 +3853,8 @@ impl<'a> Gen<'a> {
                 self.rep_string(&insn, insn_index, rip);
                 store = true;
             }
-            // movs, stos and lods without rep in 64-bit code without FS or GS (cmps and scas stay
-            // with the interpreter here)
-            0xa4 | 0xa5 | 0xaa..=0xad if inline_long_string(&insn) => {
+            // movs, stos, lods, cmps and scas without rep in 64-bit code without FS or GS
+            0xa4..=0xa7 | 0xaa..=0xaf if inline_long_string(&insn) => {
                 store = self.long_string(&insn, insn_index, rip);
             }
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg,
@@ -3979,6 +4007,15 @@ impl<'a> Gen<'a> {
                 self.ld_gpr(VALUE, reg);
                 self.a.bswap_r(VALUE, osz == 8);
                 self.st_gpr(reg, VALUE);
+            }
+            // xchg r8, r8 (86 register form), ah..bh included
+            0x86 if !is_mem && !insn.lock => {
+                let (first, first_high) = Self::named_register(&insn, insn.reg, 1);
+                let (second, second_high) = Self::named_register(&insn, insn.rm, 1);
+                self.read_reg(ACC, first, first_high, 1);
+                self.read_reg(OPERAND, second, second_high, 1);
+                self.write_reg(first, first_high, 1, OPERAND);
+                self.write_reg(second, second_high, 1, ACC);
             }
             // xchg r, r (87 register form) and xchg rax, r (91..97, or 90 with REX.B; `f3 90` is
             // pause, left to the nop arm below) at 32 and 64 bits. The memory form is a locked
