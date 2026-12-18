@@ -50,6 +50,15 @@ mod blocks;
     )
 ))]
 mod helpers;
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
+mod lower;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod native;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
