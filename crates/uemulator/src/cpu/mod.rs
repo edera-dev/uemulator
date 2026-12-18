@@ -499,6 +499,7 @@ pub(crate) const TLB_ENTRIES_PER_MODE: usize = 1 << TLB_INDEX_BITS;
 
 /// Length of `Cpu::tlb_filled`: a bit for each slot of both halves.
 pub(crate) const TLB_FILLED_WORDS: usize = 2 * TLB_ENTRIES_PER_MODE / u64::BITS as usize;
+const _: () = assert!(TLB_FILLED_WORDS <= u128::BITS as usize);
 
 /// Decoded instruction cache slot, keyed by guest physical address. Valid only while
 /// `generation` equals `Cpu::decode_cache_generation`.
@@ -756,6 +757,10 @@ pub(crate) struct Cpu {
     /// after `clac` skips the #PF. Never set without the `tlb_filled` bit, never global.
     #[snapshot(skip)]
     pub tlb_needs_ac: Vec<u64>,
+    /// Bit `w` set while word `w` of `tlb_needs_ac` may be non-zero, so emptying them after a
+    /// `clac` (Linux runs one per user copy) visits the few words in use, not all of them.
+    #[snapshot(skip)]
+    pub tlb_needs_ac_words: u128,
 
     #[snapshot(skip)]
     pub decode_cache: Vec<DecodeCacheEntry>,
@@ -1198,6 +1203,7 @@ impl Cpu {
             tlb_large: vec![0; TLB_FILLED_WORDS],
             tlb_large_regions: LargeRegions::EMPTY,
             tlb_needs_ac: vec![0; TLB_FILLED_WORDS],
+            tlb_needs_ac_words: 0,
             tlb_holds_ac_translations: false,
             ram_base: 0,
             decode_cache: if has_machine_state {

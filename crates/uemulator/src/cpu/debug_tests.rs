@@ -602,3 +602,41 @@ fn a_32_bit_iret_in_real_mode_loads_rf() {
         "cleared once the next instruction completes"
     );
 }
+
+/// A `rep` string resumed with RF set (a #PF or interrupt between its iterations pushes RF, and
+/// `iret` restores it) runs under `step_debug`, which with bus-lock detect on watches every
+/// access. That watching is for locked instructions only: the string still takes the bulk path
+/// (`watching_each_access`), fills exactly, and raises no #DB. A data breakpoint or TF still
+/// makes it go element by element.
+#[test]
+fn bus_lock_detect_leaves_a_resumed_rep_string_on_the_bulk_path() {
+    const LENGTH: u64 = 0x2345;
+    const RDI: usize = 7;
+    const RAX: usize = 0;
+    let mut h = Harness::new(&REP_STOSB);
+    h.cpu.wrmsr(MSR_DEBUGCTL, DEBUGCTL_BUS_LOCK_DETECT).unwrap();
+    h.cpu.debug.watch_accesses = true;
+    assert!(!h.cpu.watching_each_access(), "bus-lock detect alone");
+    h.cpu.eflags |= TF;
+    assert!(h.cpu.watching_each_access(), "single-step");
+    h.cpu.eflags &= !TF;
+    arm(&mut h, 0, WATCHED, RW_WRITE, LEN_1);
+    assert!(h.cpu.watching_each_access(), "a data breakpoint");
+    h.cpu.dr[7] = DR7_RESERVED_ONE;
+    h.cpu.debug.watch_accesses = false;
+
+    h.write(SCRATCH, &vec![0u8; LENGTH as usize + 8]);
+    h.cpu.gpr[RDI] = SCRATCH;
+    h.cpu.gpr[RCX] = LENGTH;
+    h.cpu.gpr[RAX] = 0xa5;
+    h.cpu.eflags |= RF;
+    assert!(h.cpu.debug_slow_path());
+    assert_eq!(h.run(1_000_000), Stop::Halted);
+    assert_eq!(
+        h.read(SCRATCH, LENGTH as usize),
+        vec![0xa5; LENGTH as usize]
+    );
+    assert_eq!(h.read(SCRATCH + LENGTH, 8), vec![0; 8]);
+    assert_eq!(h.cpu.gpr[RCX], 0);
+    assert_eq!(h.cpu.dr[6], DR6_RESET);
+}

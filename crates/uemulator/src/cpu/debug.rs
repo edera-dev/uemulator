@@ -195,6 +195,20 @@ impl Cpu {
         hits
     }
 
+    /// Whether the running instruction's accesses must be seen one at a time: a data
+    /// breakpoint, single-step (a repeated string pauses after each iteration), the debugger's
+    /// watchpoints or an IBS sample. `watch_accesses` alone does not say so, since bus-lock
+    /// detect keeps it on under `step_debug` too, and that is about locked accesses only. RF
+    /// sends the instruction after a fault or interrupt there, and the faults and interrupts that
+    /// land in a `rep` string (#PF in a copy to user memory, the timer) resume it with RF set.
+    pub(crate) fn watching_each_access(&self) -> bool {
+        self.debug.watch_accesses
+            && (self.access_breakpoints_armed()
+                || self.eflags & TF != 0
+                || !self.gdb.watchpoints.is_empty()
+                || self.pmu.ibs.capture.is_some())
+    }
+
     /// Whether an access may hit a data or I/O breakpoint, so `watch_accesses` must be on.
     fn access_breakpoints_armed(&self) -> bool {
         (0..BREAKPOINTS).any(|index| match breakpoint_control(self.dr[7], index) {
