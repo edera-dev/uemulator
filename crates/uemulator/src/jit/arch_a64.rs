@@ -16,6 +16,7 @@ use super::native::{
     CompiledBlock, JUMP_ENTRY_BLOCK_OFFSET, JUMP_ENTRY_CODE_OFFSET, JUMP_ENTRY_PHYS_OFFSET,
     JUMP_ENTRY_SHIFT, ResolveTarget, jump_cache_mask,
 };
+use super::transitions::{self, Transition};
 use crate::cpu::decode::Insn;
 use crate::cpu::flags::{AF, ARITH, CF, LazyFlagsOp, OF, PF, RESERVED_ONE, SF, ZF};
 use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
@@ -612,6 +613,23 @@ const CHAIN_RIP: u32 = 1;
 ///   `Jit::lookup`, and the block was not invalidated since (`Jit::valid`).
 ///
 /// The miss path gives back the successor's pre-charge: the loop adds it again.
+/// One more of `kind` in `Cpu::jit_transitions` (`jit::transitions`), with the `jit-stats`
+/// feature; nothing without. Uses x16 and x17 and leaves NZCV alone, so it fits between any two
+/// instructions' worth of block code (x17 is `emit::FLUSH_SCRATCH`, free outside a flush) and
+/// anywhere in the stubs, which use x0..x7.
+pub(super) fn count_transition(asm: &mut Asm, kind: Transition) {
+    const COUNTER_ADDRESS: u32 = 16;
+    const COUNTER: u32 = 17;
+    if let Some(offset) = transitions::counter_offset(kind) {
+        // `jit_transitions` is the last field of `Cpu`, past an `ldr` offset's reach.
+        asm.mov_imm(COUNTER_ADDRESS, offset as u64);
+        asm.add(COUNTER_ADDRESS, CPU, COUNTER_ADDRESS, true);
+        asm.ldr(COUNTER, COUNTER_ADDRESS, 0);
+        asm.add_imm(COUNTER, COUNTER, 1, true);
+        asm.str(COUNTER, COUNTER_ADDRESS, 0);
+    }
+}
+
 fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     const TLB_SLOT_MASK: u64 = (TLB_ENTRIES_PER_MODE - 1) as u64;
     const TLB_ENTRY_SHIFT: u32 = core::mem::size_of::<TlbEntry>().trailing_zeros();
@@ -658,8 +676,10 @@ fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     asm.cbz(slot, miss, false);
     // The successor is entered with its own page as `PAGE_BASE`; `page` still holds it.
     asm.mov(PAGE_BASE, page);
+    count_transition(asm, Transition::StubHit);
     asm.br(key);
     asm.bind(miss);
+    count_transition(asm, Transition::StubMiss);
     asm.sub_imm(CHAIN_ICOUNT, CHAIN_ICOUNT, 1, true);
     asm.str(CHAIN_ICOUNT, CPU, offset_of!(Cpu, icount) as u32);
     asm.str(CHAIN_RIP, CPU, offset_of!(Cpu, rip) as u32);
