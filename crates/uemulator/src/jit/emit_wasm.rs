@@ -9252,9 +9252,7 @@ pub(crate) fn compile_dispatch() -> Vec<u8> {
 impl Lower for Gen<'_> {
     fn accepts(&self, lowering: &Lowering) -> bool {
         match lowering {
-            // adc and sbb only at 32 and 64 bits: the narrow forms need the carry rippled
-            // into a shifted operand (`emit.rs`), not written for WebAssembly yet.
-            Lowering::Alu(alu) => !matches!(alu.op, ALU_ADC | ALU_SBB) || alu.size >= 4,
+            Lowering::Alu(_) => true,
         }
     }
 
