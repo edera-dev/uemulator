@@ -101,6 +101,14 @@ const OPMASK: i32 = offset_of!(Cpu, opmask) as i32;
 const OPMASK_SIZE: i32 = size_of::<u64>() as i32;
 const XCR0: i32 = offset_of!(Cpu, xcr0) as i32;
 const MXCSR: i32 = offset_of!(Cpu, mxcsr) as i32;
+/// MXCSR's six exception flags (IE, DE, ZE, OE, UE, PE); each one's mask bit is seven above it.
+const MXCSR_EXCEPTION_FLAGS: u32 = 0x3f;
+const MXCSR_MASK_SHIFT: u8 = 7;
+/// MXCSR's control bits that change a result: DAZ (6), the rounding control (14:13) and FTZ
+/// (15). All clear is Rust's default, which the host keeps (`docs/plans/31-host-fpu.md`).
+const MXCSR_HOST_CONTROL: u32 = 1 << 6 | 3 << 13 | 1 << 15;
+/// MXCSR's underflow mask (UM, bit 11), `MXCSR_MASK_SHIFT` above UE.
+const MXCSR_UNDERFLOW_MASK: u32 = 1 << (4 + MXCSR_MASK_SHIFT as u32);
 /// What `Cpu::evex_gate` requires of XCR0: the SSE, AVX and AVX-512 state components.
 const XCR0_EVEX_STATE: u64 = XCR0_SSE | XCR0_AVX | XCR0_AVX512;
 const XCR0_VEX_STATE: u64 = XCR0_SSE | XCR0_AVX;
@@ -682,6 +690,10 @@ const CARRY_IN_SLOT: i32 = 64;
 /// the destination (vpermq ymm1, ymm1): one per lane of a zmm. Only the host xmm registers below
 /// xmm6 are free to clobber on every ABI (Win64 and UEFI preserve xmm6-15), too few to hold them.
 const LANE_STAGING_SLOT: i32 = 72;
+/// Where `Gen::refuse_new_host_flags` stores the host's MXCSR to read its flags. Only
+/// `adc`/`sbb` use the slot otherwise, and each instruction is done with it before the next
+/// begins.
+const MXCSR_SCRATCH_SLOT: i32 = CARRY_IN_SLOT;
 const LANE_STAGING_BYTES: i32 = XMM_SIZE * VECTOR_LANES as i32;
 /// Where `Gen::broadcast_memory` repeats the element of an EVEX.b memory operand over a whole
 /// zmm, so the code after it reads an ordinary vector operand. Apart from `LANE_STAGING_SLOT`,
@@ -6142,14 +6154,8 @@ impl<'a> Gen<'a> {
         let memory = insn.md != MODRM_MOD_REGISTER;
         let double = form.double;
         let wide = form.integer_bytes == 8;
-        match form.op {
-            ScalarFloatOp::ToInteger { truncate: true } => {
-                self.require_mxcsr(MXCSR_PRECISION_MASK | MXCSR_PRECISION_FLAG, slow)
-            }
-            ScalarFloatOp::ToInteger { truncate: false } | ScalarFloatOp::Narrow => {
-                self.require_mxcsr(MXCSR_HOST_EXACT_BITS, slow)
-            }
-            _ => {}
+        if form.op == ScalarFloatOp::Narrow {
+            self.require_mxcsr(MXCSR_HOST_EXACT_BITS, slow);
         }
         if memory {
             self.evex_memory(insn, form.memory_bytes(), false, false, next, slow);
@@ -6207,6 +6213,41 @@ impl<'a> Gen<'a> {
                 self.a.st_imm16(mem(CPU, LAZY_OP), 0);
             }
             ScalarFloatOp::ToInteger { truncate } => {
+                let opcode = if truncate {
+                    OPCODE_CONVERT_TRUNCATE
+                } else {
+                    OPCODE_CONVERT_ROUND
+                };
+                // Under the default rounding without DAZ (FTZ does not apply), the host's
+                // conversion is the guest's for every operand, the integer indefinite included;
+                // its MXCSR flags say whether that raised anything the guest must see, as in
+                // `float_vector`. A refusal takes the checked path below.
+                let checked = self.a.label();
+                let flags_refused = self.a.label();
+                let converted = self.a.label();
+                const RESULT: u8 = SCRATCH_C;
+                self.a.ld_ext(SCRATCH_A, mem(CPU, MXCSR), 4, false);
+                self.a.test_ri(SCRATCH_A, MXCSR_HOST_CONTROL as i32, false);
+                self.a.jcc(NE, checked);
+                move_to_xmm(self, SOURCE, VALUE, double);
+                self.a
+                    .float_convert(FloatShape::new(double, true), opcode, wide, RESULT, SOURCE);
+                self.refuse_new_host_flags_with(flags_refused, OPERAND);
+                self.write_reg(
+                    insn.reg & GENERAL_REGISTER_MASK,
+                    false,
+                    form.integer_bytes as u8,
+                    RESULT,
+                );
+                self.a.jmp(converted);
+                self.a.bind(flags_refused);
+                self.clear_host_flags();
+                self.a.bind(checked);
+                if truncate {
+                    self.require_mxcsr(MXCSR_PRECISION_MASK | MXCSR_PRECISION_FLAG, slow);
+                } else {
+                    self.require_mxcsr(MXCSR_HOST_EXACT_BITS, slow);
+                }
                 self.refuse_unless_ordinary(VALUE, double, false, slow);
                 // |x| below 2^(bits - 1), or 2^(bits - 2) when rounding can carry it up a unit.
                 let limit_exponent = 8 * form.integer_bytes as u64 - if truncate { 1 } else { 2 };
@@ -6231,11 +6272,6 @@ impl<'a> Gen<'a> {
                 self.a.alu_rr(CMP, SCRATCH_A, SCRATCH_D, true);
                 self.a.jcc(AE, slow);
                 move_to_xmm(self, SOURCE, VALUE, double);
-                let opcode = if truncate {
-                    OPCODE_CONVERT_TRUNCATE
-                } else {
-                    OPCODE_CONVERT_ROUND
-                };
                 // The 32-bit form zero-extends, as `write_reg` needs.
                 self.a
                     .float_convert(FloatShape::new(double, true), opcode, wide, VALUE, SOURCE);
@@ -6245,6 +6281,7 @@ impl<'a> Gen<'a> {
                     form.integer_bytes as u8,
                     VALUE,
                 );
+                self.a.bind(converted);
             }
             ScalarFloatOp::FromInteger | ScalarFloatOp::Widen | ScalarFloatOp::Narrow => {
                 // Element 0 is the result; the rest of the lane is vvvv's (legacy: the
@@ -6715,19 +6752,11 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) {
-        const FIRST: u8 = HOST_XMM_DST;
-        const SECOND: u8 = HOST_XMM_SRC;
-        const RESULT: u8 = 2;
-        const DESTINATION: u8 = 4;
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         let rounds = form.op.rounds();
-        if rounds {
-            self.a.ld_ext(SCRATCH_A, mem(CPU, MXCSR), 4, false);
-            self.a
-                .alu_ri(AND, SCRATCH_A, MXCSR_HOST_EXACT_BITS as i32, false);
-            self.a
-                .alu_ri(CMP, SCRATCH_A, MXCSR_HOST_EXACT as i32, false);
-            self.a.jcc(NE, slow);
+        let host_flags = Self::checks_host_flags(form.op);
+        if rounds && !host_flags {
+            self.require_host_exact_mxcsr(slow);
         }
         let memory = insn.md != MODRM_MOD_REGISTER;
         let memory_bytes = if broadcast {
@@ -6740,6 +6769,150 @@ impl<'a> Gen<'a> {
         } else if memory {
             self.evex_memory(insn, memory_bytes, form.aligned_memory(), false, next, slow);
         }
+        let staging = |lane: u32| mem(RSP, LANE_STAGING_SLOT + lane as i32 * XMM_SIZE);
+        if host_flags {
+            // Under the default rounding, without DAZ or FTZ, the host instruction gives the
+            // guest's bits for every operand: no domain checks, just the flags it raised.
+            let checked_path = self.a.label();
+            let flags_slow = self.a.label();
+            let computed = self.a.label();
+            self.a.ld_ext(SCRATCH_A, mem(CPU, MXCSR), 4, false);
+            self.a.test_ri(SCRATCH_A, MXCSR_HOST_CONTROL as i32, false);
+            self.a.jcc(NE, checked_path);
+            // With underflow unmasked the guest raises it for every tiny result, exact or not;
+            // the host (all masked) flags only an inexact one, so no host flag would show an
+            // exact denormal. Unmasked underflow takes the checked path.
+            self.a
+                .test_ri(SCRATCH_A, MXCSR_UNDERFLOW_MASK as i32, false);
+            self.a.jcc(E, checked_path);
+            let entry_cache = self.vector_cache;
+            self.float_vector_lanes(insn, form, memory, memory_bytes, false, slow);
+            self.refuse_new_host_flags(flags_slow);
+            self.a.jmp(computed);
+            let computed_cache = self.vector_cache;
+            self.vector_cache = entry_cache;
+            // A flag the guest lacks (or one left from earlier host work: they are sticky) sends
+            // the instruction down the checked path, which decides as it would have without this
+            // one. The host flags are cleared first, or every later instruction would refuse too.
+            // The fast path only read cache slots, at most two per lane, fewer than the cache
+            // holds, so it evicted none the checked path reads: every slot that path finds in
+            // `entry_cache` still holds its lane.
+            const _: () = assert!(2 * VECTOR_LANES as usize <= VECTOR_CACHE_SLOTS);
+            self.a.bind(flags_slow);
+            self.clear_host_flags();
+            self.a.bind(checked_path);
+            if rounds {
+                self.require_host_exact_mxcsr(slow);
+            }
+            self.float_vector_lanes(insn, form, memory, memory_bytes, true, slow);
+            debug_assert!(self.vector_cache.offsets == computed_cache.offsets);
+            self.a.bind(computed);
+        } else {
+            self.float_vector_lanes(insn, form, memory, memory_bytes, true, slow);
+        }
+        let lanes = form.bytes / XMM_SIZE as u32;
+        if insn.evex_mask != 0 {
+            self.begin_masked_write(insn, form.element_log2());
+        }
+        for lane in 0..lanes {
+            self.a.xmm_ld(HOST_XMM_DST, staging(lane));
+            self.commit_vector_lane(insn, form.element_log2(), insn.reg, lane);
+        }
+        if !form.legacy() {
+            self.zero_vector_lanes(insn.reg, lanes);
+        }
+        self.a.bind(resume);
+        self.live = false;
+    }
+
+    /// The operations `float_vector` runs without domain checks when the guest's MXCSR rounds
+    /// to nearest without DAZ or FTZ: the host's instruction is then the guest's, bit for bit,
+    /// NaNs and denormals included, and its MXCSR flags say what it raised. Compares stay
+    /// checked (the guest's predicate is mapped onto the eight legacy ones, which differ from it
+    /// on NaNs) and so do FMAs (computed in the 231 order, whose NaN choice differs).
+    fn checks_host_flags(op: FloatOp) -> bool {
+        matches!(
+            op,
+            FloatOp::Add
+                | FloatOp::Subtract
+                | FloatOp::Multiply
+                | FloatOp::Divide
+                | FloatOp::SquareRoot
+                | FloatOp::Minimum
+                | FloatOp::Maximum
+        )
+    }
+
+    /// Jumps to `slow` unless MXCSR is `MXCSR_HOST_EXACT` in the bits that matter to the
+    /// domain-checked rounding forms (`MXCSR_HOST_EXACT_BITS`).
+    fn require_host_exact_mxcsr(&mut self, slow: Label) {
+        self.a.ld_ext(SCRATCH_A, mem(CPU, MXCSR), 4, false);
+        self.a
+            .alu_ri(AND, SCRATCH_A, MXCSR_HOST_EXACT_BITS as i32, false);
+        self.a
+            .alu_ri(CMP, SCRATCH_A, MXCSR_HOST_EXACT as i32, false);
+        self.a.jcc(NE, slow);
+    }
+
+    /// Clears the host's MXCSR exception flags (sticky, so one a refused instruction raised
+    /// would otherwise refuse every later one too). Clobbers `SCRATCH_A`.
+    fn clear_host_flags(&mut self) {
+        self.a.stmxcsr(mem(RSP, MXCSR_SCRATCH_SLOT));
+        self.a
+            .ld_ext(SCRATCH_A, mem(RSP, MXCSR_SCRATCH_SLOT), 4, false);
+        self.a
+            .alu_ri(AND, SCRATCH_A, !MXCSR_EXCEPTION_FLAGS as i32, false);
+        self.a.st(mem(RSP, MXCSR_SCRATCH_SLOT), SCRATCH_A, 4);
+        self.a.ldmxcsr(mem(RSP, MXCSR_SCRATCH_SLOT));
+    }
+
+    /// Jumps to `refused` unless every exception flag in the host's MXCSR is one the guest's has
+    /// set already and masked, so the instruction just run changed no guest MXCSR bit and
+    /// raised no #XM; also when the host's own control is not Rust's default (a host thread with
+    /// FTZ or another rounding would have computed different bits). Host flags are sticky and
+    /// may be left from anything run earlier: one the guest lacks only costs a refusal, whose
+    /// path clears them. Clobbers `SCRATCH_A`, `SCRATCH_D` and `VALUE`.
+    fn refuse_new_host_flags(&mut self, refused: Label) {
+        self.refuse_new_host_flags_with(refused, VALUE);
+    }
+
+    /// `refuse_new_host_flags` with `allowed` in place of `VALUE`.
+    fn refuse_new_host_flags_with(&mut self, refused: Label, allowed: u8) {
+        self.a.stmxcsr(mem(RSP, MXCSR_SCRATCH_SLOT));
+        self.a.ld_ext(SCRATCH_D, mem(CPU, MXCSR), 4, false);
+        // Allowed: a flag already set whose mask bit (seven above it) is set too.
+        self.a.mov_rr(allowed, SCRATCH_D, false);
+        self.a.shift_ri(SHR, allowed, MXCSR_MASK_SHIFT, false);
+        self.a.alu_rr(AND, allowed, SCRATCH_D, false);
+        self.a
+            .alu_ri(OR, allowed, !MXCSR_EXCEPTION_FLAGS as i32, false);
+        self.a.alu_ri(XOR, allowed, -1, false);
+        self.a.alu_ri(OR, allowed, MXCSR_HOST_CONTROL as i32, false);
+        self.a
+            .ld_ext(SCRATCH_A, mem(RSP, MXCSR_SCRATCH_SLOT), 4, false);
+        self.a.test_rr(SCRATCH_A, allowed, false);
+        self.a.jcc(NE, refused);
+    }
+
+    /// The lanes of `float_vector` into `LANE_STAGING_SLOT`, with the domain checks when
+    /// `checked` (refusing to `slow`), without them otherwise (the caller checks the host's MXCSR
+    /// flags instead). Both make the same vector cache calls in the same order, so either path
+    /// leaves the cache as the other does.
+    #[allow(clippy::too_many_arguments)]
+    fn float_vector_lanes(
+        &mut self,
+        insn: &Insn,
+        form: FloatForm,
+        memory: bool,
+        memory_bytes: u32,
+        checked: bool,
+        slow: Label,
+    ) {
+        const FIRST: u8 = HOST_XMM_DST;
+        const SECOND: u8 = HOST_XMM_SRC;
+        const RESULT: u8 = 2;
+        const DESTINATION: u8 = 4;
+        let rounds = form.op.rounds();
         let double = form.double;
         let (_, infinity, _) = float_bounds(double);
         let check_operand =
@@ -6752,7 +6925,9 @@ impl<'a> Gen<'a> {
         if wide {
             self.begin_wide();
         }
-        self.vector_op(OPCODE_PXOR, FLOAT_REFUSED, FLOAT_REFUSED);
+        if checked {
+            self.vector_op(OPCODE_PXOR, FLOAT_REFUSED, FLOAT_REFUSED);
+        }
         let shape = FloatShape::new(double, form.scalar);
         let unary = form.op == FloatOp::SquareRoot;
         let fused = matches!(form.op, FloatOp::Fused { .. });
@@ -6802,10 +6977,12 @@ impl<'a> Gen<'a> {
                 }
                 SECOND
             };
-            if !unary {
-                check_operand(self, first);
+            if checked {
+                if !unary {
+                    check_operand(self, first);
+                }
+                check_operand(self, second);
             }
-            check_operand(self, second);
             let opcode = match form.op {
                 FloatOp::Add => OPCODE_FLOAT_ADD,
                 FloatOp::Subtract => OPCODE_FLOAT_SUBTRACT,
@@ -6872,7 +7049,7 @@ impl<'a> Gen<'a> {
                 }
                 self.a.float_op(shape, opcode, RESULT, second);
             }
-            if rounds {
+            if rounds && checked {
                 // Refused: zero, denormal or the smallest normal (at most `min_normal`, moved to
                 // the top by the offset) unless an exact zero, infinite or NaN (at least
                 // `infinity`).
@@ -6899,6 +7076,12 @@ impl<'a> Gen<'a> {
                 self.a.xmm_st(staging(lane), result);
             }
         }
+        if !checked {
+            if wide {
+                self.end_wide();
+            }
+            return;
+        }
         self.vector_move_mask(VALUE, FLOAT_REFUSED);
         if wide {
             self.end_wide();
@@ -6910,18 +7093,6 @@ impl<'a> Gen<'a> {
             self.a.test_rr(VALUE, VALUE, false);
         }
         self.a.jcc(NE, slow);
-        if insn.evex_mask != 0 {
-            self.begin_masked_write(insn, form.element_log2());
-        }
-        for lane in 0..lanes {
-            self.a.xmm_ld(HOST_XMM_DST, staging(lane));
-            self.commit_vector_lane(insn, form.element_log2(), insn.reg, lane);
-        }
-        if !form.legacy() {
-            self.zero_vector_lanes(insn.reg, lanes);
-        }
-        self.a.bind(resume);
-        self.live = false;
     }
 
     /// An inline AVX or AVX-512 instruction, or a legacy SSE one of the lane engine (`EvexForm`),
@@ -7464,6 +7635,29 @@ impl<'a> Gen<'a> {
             if !memory {
                 self.lane_written_in_memory(xmm(insn.rm));
             }
+        } else if memory && form.zero_rest {
+            // movss, movsd and movq from memory: one host load straight into the register, which
+            // goes to `Cpu` and a cache slot in one 16-byte store. Writing the halves of the
+            // slot with general registers would make the next read of the register (a 16-byte
+            // load) wait on a failed store forward.
+            if bytes == 8 {
+                self.a.movq_xmm_mem(HOST_XMM_DST, other);
+            } else {
+                self.a.movd_xmm_mem(HOST_XMM_DST, other);
+            }
+            self.store_lane(HOST_XMM_DST, xmm(insn.reg));
+        } else if !memory && !form.zero_rest {
+            // movss and movsd between registers merge element 0 into the destination: the
+            // host's own on cached copies.
+            let source = self.lane_source(xmm(insn.rm));
+            self.load_lane(HOST_XMM_DST, xmm(insn.reg));
+            self.a.float_op(
+                FloatShape::new(bytes == 8, true),
+                OPCODE_FLOAT_MOVE_LOW,
+                HOST_XMM_DST,
+                source,
+            );
+            self.store_lane(HOST_XMM_DST, xmm(insn.reg));
         } else {
             self.a.ld_ext(VALUE, other, bytes, false);
             if form.zero_rest {

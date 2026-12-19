@@ -2389,3 +2389,172 @@ fn assert_inline_with(name: &str, code: &[u8], setup: impl Fn(&mut Harness)) {
         .copied();
     assert_eq!(interpreted, None, "{name}: through the interpreter");
 }
+
+/// The x86-64 backend runs the rounding forms and min/max as the host's own instruction when
+/// MXCSR rounds to nearest without DAZ or FTZ, and keeps the result only if the host raised no
+/// exception flag the guest has not already set and masked. A flag set but unmasked must still
+/// raise #XM, a flag clear must still be set: each MXCSR below has one exception unmasked or
+/// clear, over operands that raise every exception (zero divisors, NaNs, denormals, overflow).
+#[test]
+fn a_flag_already_set_but_unmasked_still_raises_and_a_clear_one_is_still_set() {
+    const MXCSR_MASKS: u32 = 0x3f << 7;
+    const INVALID: u32 = 1 << 0;
+    const DENORMAL: u32 = 1 << 1;
+    const DIVIDE_BY_ZERO: u32 = 1 << 2;
+    const OVERFLOW: u32 = 1 << 3;
+    const UNDERFLOW: u32 = 1 << 4;
+    const PRECISION: u32 = 1 << 5;
+    const MASK_SHIFT: u32 = 7;
+    let mut mxcsrs = Vec::new();
+    for flag in [INVALID, DENORMAL, DIVIDE_BY_ZERO, OVERFLOW, UNDERFLOW] {
+        // All flags set, this one unmasked; and all masked, this one clear.
+        mxcsrs.push((MXCSR_MASKS & !(flag << MASK_SHIFT)) | 0x3f);
+        mxcsrs.push(MXCSR_MASKS | (0x3f & !flag) | PRECISION);
+    }
+    #[rustfmt::skip]
+    let table: &[(&str, &[u8])] = &[
+        ("divps xmm1, xmm2", &[0x0f, 0x5e, 0xca, 0xf4]),
+        ("divsd xmm1, xmm2", &[0xf2, 0x0f, 0x5e, 0xca, 0xf4]),
+        ("mulss xmm1, xmm2", &[0xf3, 0x0f, 0x59, 0xca, 0xf4]),
+        ("addpd xmm1, [rbx]", &[0x66, 0x0f, 0x58, 0x0b, 0xf4]),
+        ("sqrtps xmm1, xmm2", &[0x0f, 0x51, 0xca, 0xf4]),
+        ("maxss xmm1, xmm2", &[0xf3, 0x0f, 0x5f, 0xca, 0xf4]),
+        ("vmulpd ymm1, ymm2, ymm3", &[0xc5, 0xed, 0x59, 0xcb, 0xf4]),
+        ("cvttsd2si rax, xmm2", &[0xf2, 0x48, 0x0f, 0x2c, 0xc2, 0xf4]),
+        ("cvtsd2si eax, [rbx]", &[0xf2, 0x0f, 0x2d, 0x03, 0xf4]),
+        ("cvttss2si eax, xmm2", &[0xf3, 0x0f, 0x2c, 0xc2, 0xf4]),
+        ("cvtss2si rax, xmm2", &[0xf3, 0x48, 0x0f, 0x2d, 0xc2, 0xf4]),
+    ];
+    for (name, code) in table {
+        let code = warmed(code);
+        let double = is_double(name);
+        for operands in [
+            Operands::Edges,
+            Operands::Extreme,
+            Operands::Ordinary,
+            Operands::Integers,
+        ] {
+            for &mxcsr in &mxcsrs {
+                for seed in 0..SEEDS {
+                    let result = run_serialized(&code, |harness| {
+                        fill(harness, operands, double, seed, mxcsr)
+                    });
+                    if let Some(difference) = difference_in(&result, HOT_RAM) {
+                        panic!(
+                            "`{name}`, {operands:?}, mxcsr {mxcsr:#x}, seed {seed}: jit differs \
+                             from the interpreter, {difference}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Host MXCSR flags are sticky and may be left by anything the host ran before the block (the
+/// interpreter's float lanes, a helper): with every one of them set, the x86-64 backend's host
+/// flag check refuses, clears them, and the domain-checked path still decides as it would
+/// have; results match and later instructions run inline again.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn stale_host_mxcsr_flags_cost_only_a_detour() {
+    // Rust's default control with all six exception flags set.
+    const HOST_MXCSR_ALL_FLAGS: u32 = 0x1f80 | 0x3f;
+    #[rustfmt::skip]
+    let table: &[(&str, &[u8])] = &[
+        ("mulps xmm1, xmm2", &[0x0f, 0x59, 0xca, 0xf4]),
+        ("addsd xmm1, [rbx]", &[0xf2, 0x0f, 0x58, 0x0b, 0xf4]),
+        ("minpd xmm1, xmm2", &[0x66, 0x0f, 0x5d, 0xca, 0xf4]),
+    ];
+    for (name, code) in table {
+        let code = warmed(code);
+        let double = is_double(name);
+        for mxcsr in [MXCSR_RESET, MXCSR_PRECISION_STICKY] {
+            let result = run_serialized(&code, |harness| {
+                fill(harness, Operands::Ordinary, double, 0, mxcsr);
+                let host = HOST_MXCSR_ALL_FLAGS;
+                // SAFETY: only the status flags differ from Rust's default environment, and
+                // nothing reads them; the generated code under test clears them again.
+                unsafe { core::arch::asm!("ldmxcsr [{}]", in(reg) &host) };
+            });
+            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                panic!(
+                    "`{name}`, mxcsr {mxcsr:#x}: jit differs from the interpreter, {difference}"
+                );
+            }
+        }
+    }
+}
+
+/// movss/movsd loads and register merges now go through the vector cache: chained with the
+/// arithmetic that reads and writes the same registers, in one block, the cached copies and
+/// `Cpu` must agree with the interpreter throughout.
+#[test]
+fn scalar_moves_chained_with_arithmetic_match_the_interpreter() {
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0xf2, 0x0f, 0x10, 0x0b,             // movsd xmm1, [rbx]
+        0xf2, 0x0f, 0x59, 0xca,             // mulsd xmm1, xmm2
+        0xf2, 0x0f, 0x10, 0xd1,             // movsd xmm2, xmm1
+        0xf3, 0x44, 0x0f, 0x10, 0x43, 0x08, // movss xmm8, [rbx+8]
+        0xf3, 0x41, 0x0f, 0x58, 0xc8,       // addss xmm1, xmm8
+        0xf2, 0x0f, 0x58, 0x53, 0x10,       // addsd xmm2, [rbx+16]
+        0xf3, 0x0f, 0x10, 0xcc,             // movss xmm1, xmm4
+        0xf2, 0x45, 0x0f, 0x10, 0xc0,       // movsd xmm8, xmm8
+        0xf3, 0x0f, 0x7e, 0x5b, 0x18,       // movq xmm3, [rbx+24]
+        0xf2, 0x0f, 0x5e, 0xd3,             // divsd xmm2, xmm3
+        0xf2, 0x0f, 0x11, 0x53, 0x20,       // movsd [rbx+32], xmm2
+        0xf4,
+    ];
+    let code = warmed(code);
+    for operands in OPERANDS {
+        for mxcsr in MXCSRS {
+            for seed in 0..SEEDS {
+                let result =
+                    run_serialized(&code, |harness| fill(harness, operands, true, seed, mxcsr));
+                if let Some(difference) = difference_in(&result, HOT_RAM) {
+                    panic!("{operands:?}, mxcsr {mxcsr:#x}, seed {seed}: {difference}");
+                }
+            }
+        }
+    }
+}
+
+/// With the underflow mask clear the guest raises underflow for every tiny result, exact or not,
+/// while the host (all masked) raises it only for a tiny inexact one and so leaves no flag for
+/// an exact denormal. The x86-64 backend therefore takes the host-flag path only when the
+/// guest's underflow is masked: 2^-126 * 0.5 and 2^-126 / 2 must still reach the interpreter's #XM.
+#[test]
+fn an_exact_tiny_result_with_underflow_unmasked_still_raises() {
+    // Reset with UM (bit 11) clear, with PE also set, and with UE already set (unmasked).
+    const MXCSRS_UNDERFLOW_UNMASKED: [u32; 3] = [0x1780, 0x17a0, 0x1790];
+    const SINGLE_MIN_NORMAL: u128 = 0x0080_0000;
+    const SINGLE_HALF: u128 = 0x3f00_0000;
+    const SINGLE_TWO: u128 = 0x4000_0000;
+    const DOUBLE_MIN_NORMAL: u128 = 0x0010_0000_0000_0000;
+    const DOUBLE_HALF: u128 = 0x3fe0_0000_0000_0000;
+    const DOUBLE_TWO: u128 = 0x4000_0000_0000_0000;
+    #[rustfmt::skip]
+    let table: &[(&str, &[u8], u128, u128)] = &[
+        ("mulss xmm1, xmm2", &[0xf3, 0x0f, 0x59, 0xca, 0xf4], SINGLE_MIN_NORMAL, SINGLE_HALF),
+        ("divss xmm1, xmm2", &[0xf3, 0x0f, 0x5e, 0xca, 0xf4], SINGLE_MIN_NORMAL, SINGLE_TWO),
+        ("mulsd xmm1, xmm2", &[0xf2, 0x0f, 0x59, 0xca, 0xf4], DOUBLE_MIN_NORMAL, DOUBLE_HALF),
+        ("divsd xmm1, xmm2", &[0xf2, 0x0f, 0x5e, 0xca, 0xf4], DOUBLE_MIN_NORMAL, DOUBLE_TWO),
+    ];
+    for (name, code, tiny, factor) in table {
+        let code = warmed(code);
+        let double = is_double(name);
+        for mxcsr in MXCSRS_UNDERFLOW_UNMASKED {
+            let result = run_serialized(&code, |harness| {
+                fill(harness, Operands::Ordinary, double, 0, mxcsr);
+                harness.cpu.xmm[1] = *tiny;
+                harness.cpu.xmm[2] = *factor;
+            });
+            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                panic!(
+                    "`{name}`, mxcsr {mxcsr:#x}: jit differs from the interpreter, {difference}"
+                );
+            }
+        }
+    }
+}
