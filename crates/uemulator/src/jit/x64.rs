@@ -837,6 +837,38 @@ impl Asm {
         self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
     }
 
+    /// A legacy SSE instruction `d = d op s` between xmm registers in the guest's own encoding:
+    /// its mandatory prefix (66, f2, f3) if any, the map after `0f` (none, 38 or 3a, as the
+    /// `Insn::op` map number 1, 2 or 3), the opcode and the immediate if it has one. For forms
+    /// whose host instruction is exactly the guest's; the caller must know the host has it.
+    pub fn sse_guest_rr(
+        &mut self,
+        prefix: Option<u8>,
+        map: u8,
+        opcode: u8,
+        d: u8,
+        s: u8,
+        imm: Option<u8>,
+    ) {
+        const MAP_0F38: u8 = 2;
+        const MAP_0F3A: u8 = 3;
+        if let Some(prefix) = prefix {
+            self.code.push(prefix);
+        }
+        self.rex(false, d, 0, s, false);
+        self.code.push(TWO_BYTE_OPCODE);
+        match map {
+            MAP_0F38 => self.code.push(THREE_BYTE_OPCODE_38),
+            MAP_0F3A => self.code.push(THREE_BYTE_OPCODE_3A),
+            _ => {}
+        }
+        self.code.push(opcode);
+        self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
+        if let Some(imm) = imm {
+            self.code.push(imm);
+        }
+    }
+
     /// `66 0f 3a opcode /r ib` between xmm registers (pclmulqdq, aeskeygenassist).
     pub fn xmm_op3a(&mut self, opcode: u8, d: u8, s: u8, imm: u8) {
         self.code.push(OPERAND_SIZE_PREFIX);

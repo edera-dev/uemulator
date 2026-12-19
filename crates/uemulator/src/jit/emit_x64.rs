@@ -176,6 +176,9 @@ pub(crate) struct HostVectorFeatures {
     /// time.
     pub vaes: bool,
     pub vpclmulqdq: bool,
+    /// SHA-NI: `Gen::whole_vector` runs the guest's SHA-1 and SHA-256 instructions as the
+    /// host's own.
+    pub sha: bool,
 }
 
 impl HostVectorFeatures {
@@ -191,6 +194,7 @@ impl HostVectorFeatures {
         pclmulqdq: false,
         vaes: false,
         vpclmulqdq: false,
+        sha: false,
     };
 
     pub fn detect() -> Self {
@@ -212,6 +216,7 @@ impl HostVectorFeatures {
         const EBX_AVX512BW: u32 = 1 << 30;
         const EBX_AVX512VL: u32 = 1 << 31;
         const EBX_AVX512: u32 = EBX_AVX512F | EBX_AVX512BW | EBX_AVX512VL;
+        const EBX_SHA: u32 = 1 << 29;
         // CPUID.(EAX=07H, ECX=0):ECX
         const ECX_VAES: u32 = 1 << 9;
         const ECX_VPCLMULQDQ: u32 = 1 << 10;
@@ -242,6 +247,7 @@ impl HostVectorFeatures {
             pclmulqdq: ecx & ECX_PCLMULQDQ != 0,
             vaes: extended_ecx & ECX_VAES != 0 && avx_state,
             vpclmulqdq: extended_ecx & ECX_VPCLMULQDQ != 0 && avx_state,
+            sha: extended & EBX_SHA != 0,
         };
         #[cfg(test)]
         let detected = detected.capped_for_tests();
@@ -251,7 +257,8 @@ impl HostVectorFeatures {
     /// In tests, `UEMULATOR_TEST_HOST_VECTOR` caps what the generator may use, so one host runs
     /// the differential corpus through each lowering: `sse` (no VEX at all: the 128-bit SSE
     /// paths, no FMA; AES-NI and PCLMULQDQ stay, being legacy SSE), `avx2` (no AVX-512),
-    /// `noaes` (no AES-NI or PCLMULQDQ in any form: the interpreter runs them), or unset for
+    /// `noaes` (no AES-NI, PCLMULQDQ or SHA-NI in any form: the interpreter or
+    /// `helper_whole_vector` runs them), or unset for
     /// everything the host has. Running the `jit::` tests once per level on an x86-64 host with
     /// AVX-512 covers every lowering.
     #[cfg(test)]
@@ -270,6 +277,7 @@ impl HostVectorFeatures {
                 pclmulqdq: false,
                 vaes: false,
                 vpclmulqdq: false,
+                sha: false,
                 ..self
             },
             Ok("avx2") => HostVectorFeatures {
@@ -2676,8 +2684,17 @@ impl<'a> Gen<'a> {
         } else {
             let done = self.a.label();
             let generic = self.a.label();
+            if cc >> 1 == CONDITION_BELOW as u8 >> 1 {
+                let not_simple = self.a.label();
+                self.carry_from_simple_record(rd, not_simple);
+                if cc & 1 != 0 {
+                    self.a.alu_ri(XOR, rd, 1, false);
+                }
+                self.a.jmp(done);
+                self.a.bind(not_simple);
+            }
             if cc >> 1 != CONDITION_PARITY {
-                self.host_flags_from_record(generic);
+                self.rebuild_host_flags(cc, generic);
                 self.a.mov_imm(rd, 0);
                 self.a.setcc(cc & 15, rd);
                 self.a.jmp(done);
@@ -2981,6 +2998,9 @@ impl<'a> Gen<'a> {
                 self.a.test_ri(OPERAND, SHIFT_APPLIED, false);
                 self.a.jcc(E, unchanged);
             }
+            let helper = self.a.label();
+            self.merge_rotate_flags_inline(helper, unchanged);
+            self.a.bind(helper);
             // `OPERAND` is `ARGS[0]` on Win64: it moves out before `CPU` moves in.
             self.a.mov_rr(ARGS[1], OPERAND, false);
             self.a.alu_ri(AND, ARGS[1], CF_OF_MASK, false);
@@ -4240,6 +4260,133 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
+    /// With no live host flags, sets them from the record the previous flag writer left in `Cpu`
+    /// when it was a `sub` or `cmp`: `lazy_dst` is the result and `lazy_src` the subtrahend, so
+    /// `(dst + src) << s` and `src << s`, with `s` aligning the operand width to 64 bits, compare
+    /// exactly as the guest did. Any other record jumps to `generic`. A conditional branch that
+    /// starts a block (the second of two on one compare) would otherwise call `helper_cond`.
+    /// Only SF, ZF, CF and OF come out right: the operands are shifted up, so the low byte the
+    /// parity flag reads is always zero, which is why the parity conditions use the helper
+    /// (`CONDITION_PARITY`). Clobbers `ACC`, `OPERAND`, `SCRATCH_C` and `SCRATCH_D`.
+    /// CF (0 or 1) into `rd` from a lazy record that holds it without arithmetic, else a jump to
+    /// `not_simple` with only `ACC` and `rd` clobbered: a logic record (CF clear) or an inc, dec
+    /// or `SzpCfOf` one (CF in bit 0 of `lazy_src`). An inc or dec keeps the carry of the record
+    /// before it, so a counted loop such as AES-NI's `aesenc; dec; jnz`, whose vector work
+    /// clobbers the host flags, would otherwise ask `helper_cond` for CF on every round.
+    fn carry_from_simple_record(&mut self, rd: u8, not_simple: Label) {
+        const _: () = assert!(
+            LazyFlagsOp::Dec as u8 == LazyFlagsOp::Inc as u8 + 1
+                && LazyFlagsOp::SzpCfOf as u8 == LazyFlagsOp::Inc as u8 + 2
+        );
+        const CARRY_IN_SOURCE_KINDS: i32 = 3;
+        debug_assert_ne!(rd, ACC);
+        let carry_in_source = self.a.label();
+        let done = self.a.label();
+        self.a.ld_ext(ACC, mem(CPU, LAZY_OP), 1, false);
+        self.a.mov_imm(rd, 0);
+        self.a.alu_ri(CMP, ACC, LazyFlagsOp::Logic as i32, false);
+        self.a.jcc(E, done);
+        self.a.alu_ri(SUB, ACC, LazyFlagsOp::Inc as i32, false);
+        self.a.alu_ri(CMP, ACC, CARRY_IN_SOURCE_KINDS, false);
+        self.a.jcc(B, carry_in_source);
+        self.a.jmp(not_simple);
+        self.a.bind(carry_in_source);
+        self.a.ld(rd, mem(CPU, LAZY_SRC));
+        self.a.alu_ri(AND, rd, 1, false);
+        self.a.bind(done);
+    }
+
+    /// What `helper_set_rotate_flags` does with the CF/OF bits in `OPERAND` (`CF_OF_MASK`),
+    /// inline for the records where it is a rewrite, then a jump to `done`; anything else jumps
+    /// to `helper`. A logic or `SzpCfOf` record has AF clear and SF, ZF and PF from its result,
+    /// so the merged flags are an `SzpCfOf` record of the same result and size with the new CF
+    /// and OF; an `Eflags` record gets the two bits replaced. ChaCha's `xor; rol` and the
+    /// SHA-2 rounds of compiled C are the first kind. Clobbers `ACC`, `SCRATCH_C`, `SCRATCH_D`.
+    fn merge_rotate_flags_inline(&mut self, helper: Label, done: Label) {
+        const _: () = assert!(
+            LazyFlagsOp::Eflags as u8 == 0
+                && SZP_CF_OF_SRC_CF_BIT == 0
+                && SZP_CF_OF_SRC_OF_BIT == 1
+                && CF_OF_MASK == 3
+        );
+        // OF's distance from its bit in `CF_OF_MASK`.
+        const OVERFLOW_SHIFT: u8 = (OF.trailing_zeros() - SZP_CF_OF_SRC_OF_BIT) as u8;
+        let rewrite = self.a.label();
+        self.a.ld_ext(ACC, mem(CPU, LAZY_OP), 1, false);
+        self.a.alu_ri(CMP, ACC, LazyFlagsOp::Logic as i32, false);
+        self.a.jcc(E, rewrite);
+        self.a.alu_ri(CMP, ACC, LazyFlagsOp::SzpCfOf as i32, false);
+        self.a.jcc(E, rewrite);
+        self.a.test_rr(ACC, ACC, false);
+        self.a.jcc(NE, helper);
+        self.a.mov_rr(SCRATCH_C, OPERAND, false);
+        self.a.alu_ri(AND, SCRATCH_C, CF as i32, false);
+        self.a.mov_rr(SCRATCH_D, OPERAND, false);
+        self.a
+            .alu_ri(AND, SCRATCH_D, 1 << SZP_CF_OF_SRC_OF_BIT, false);
+        self.a.shift_ri(SHL, SCRATCH_D, OVERFLOW_SHIFT, false);
+        self.a.alu_rr(OR, SCRATCH_C, SCRATCH_D, false);
+        self.a.ld(ACC, mem(CPU, EFLAGS));
+        self.a.alu_ri(AND, ACC, !(CF | OF) as i32, true);
+        self.a.alu_rr(OR, ACC, SCRATCH_C, true);
+        self.a.st(mem(CPU, EFLAGS), ACC, 8);
+        self.a.jmp(done);
+        self.a.bind(rewrite);
+        // The size byte above the op stays.
+        self.a.mov_imm(ACC, LazyFlagsOp::SzpCfOf as u64);
+        self.a.st(mem(CPU, LAZY_OP), ACC, 1);
+        self.a.mov_rr(SCRATCH_C, OPERAND, false);
+        self.a.alu_ri(AND, SCRATCH_C, CF_OF_MASK, false);
+        self.a.st(mem(CPU, LAZY_SRC), SCRATCH_C, 8);
+        self.a.jmp(done);
+    }
+
+    /// Host flags that answer condition `cc` (not a parity one) from the lazy record, else a
+    /// jump to `generic`: ZF and SF inline from the result of any record but `Eflags`
+    /// (`rebuild_zero_and_sign`), everything else from `arch_x64::flags_stub`
+    /// (`host_flags_from_record`). The inline test is worth its bytes next to the stub: a
+    /// memory destination's self-modifying-code check kills the host flags, so `dec dword
+    /// [mem]; jnz` and the like reach here constantly (aes-256-cbc 3.1 s to 2.45 s on an x86-64
+    /// host against the stub alone).
+    fn rebuild_host_flags(&mut self, cc: u8, generic: Label) {
+        // e/ne (4, 5) and s/ns (8, 9), by `cc >> 1`.
+        const CONDITION_ZERO_PAIR: u8 = 2;
+        const CONDITION_SIGN_PAIR: u8 = 4;
+        if matches!(cc >> 1, CONDITION_ZERO_PAIR | CONDITION_SIGN_PAIR) {
+            let stub = self.a.label();
+            let done = self.a.label();
+            self.rebuild_zero_and_sign(stub);
+            self.a.jmp(done);
+            self.a.bind(stub);
+            self.host_flags_from_record(generic);
+            self.a.bind(done);
+        } else {
+            self.host_flags_from_record(generic);
+        }
+    }
+
+    /// Host ZF and SF as the guest's from the lazy record's result, shifted up so the operand
+    /// size's sign bit is bit 63, for every record except `Eflags` (which jumps to `generic`,
+    /// the stub): all of them take ZF and SF from the result alone (`flags::compute`'s `szp`). A store's
+    /// self-modifying-code check clobbers the host flags, so a `dec dword [mem]; jnz` loop
+    /// reaches the branch with only the record. Clobbers `ACC`, `OPERAND` and `SCRATCH_C`.
+    fn rebuild_zero_and_sign(&mut self, generic: Label) {
+        const _: () = assert!(LazyFlagsOp::Eflags as u8 == 0);
+        let result = SCRATCH_C;
+        self.a.ld_ext(ACC, mem(CPU, LAZY_OP), 2, false);
+        self.a.test_ri(ACC, 0xff, false);
+        self.a.jcc(E, generic);
+        self.a.shift_ri(SHR, ACC, LAZY_SIZE_SHIFT as u8, false);
+        // The count the shift below takes from cl: 64 - 8 * size
+        self.a.mov_imm(OPERAND, 8);
+        self.a.alu_rr(SUB, OPERAND, ACC, false);
+        self.a.shift_ri(SHL, OPERAND, 3, false);
+        self.a.ld(result, mem(CPU, LAZY_DST));
+        self.a.shift_cl(SHL, result, true);
+        // A shift by zero (a quadword) leaves the flags alone, so test the result.
+        self.a.test_rr(result, result, true);
+    }
+
     /// With no live host flags, sets them from the lazy record in `Cpu` through
     /// `arch_x64::flags_stub`, or jumps to `generic` (`helper_cond`) for a record the stub does
     /// not handle. Only CF, ZF, SF and OF come out right for every record the stub handles (PF
@@ -4275,9 +4422,17 @@ impl<'a> Gen<'a> {
             self.count_transition(Transition::LazyCondition);
             let resume = self.a.label();
             let generic = self.a.label();
+            if cc >> 1 == CONDITION_BELOW as u8 >> 1 {
+                let not_simple = self.a.label();
+                self.carry_from_simple_record(SCRATCH_C, not_simple);
+                self.a.test_rr(SCRATCH_C, SCRATCH_C, false);
+                self.a.jcc(if cc & 1 == 0 { NE } else { E }, taken);
+                self.a.jmp(resume);
+                self.a.bind(not_simple);
+            }
             let rebuild = cc >> 1 != CONDITION_PARITY;
             if rebuild {
-                self.host_flags_from_record(generic);
+                self.rebuild_host_flags(cc, generic);
                 self.a.jcc(cc & 15, taken);
                 self.a.jmp(resume);
             }
@@ -7329,11 +7484,12 @@ impl<'a> Gen<'a> {
         memory && form.from_register
     }
 
-    /// A `WholeVector` instruction (the SHA extensions, pshufd, palignr, pshufb), the source being
-    /// a register or a 16-byte aligned memory operand with the fallbacks of `vector_alu`. pshufd
-    /// is the host's own (SSE2, which every x86-64 has); palignr and pshufb need SSSE3 and the
-    /// rest SHA-NI, which the host may lack, so those load the source into the last two argument
-    /// registers and call `helper_whole_vector`, which skips the interpreter's decode and dispatch.
+    /// A `WholeVector` instruction (the SHA extensions, pshufd, palignr, pshufb and the rest of
+    /// `WholeVectorOp`), the source being a register or a 16-byte aligned memory operand with the
+    /// fallbacks of `vector_alu`. Each is a host instruction with the guest's own encoding, run
+    /// as that where the host has it (`whole_vector_on_host`); otherwise the source goes into
+    /// the last two argument registers for `helper_whole_vector`, which skips the interpreter's
+    /// decode and dispatch.
     fn whole_vector(
         &mut self,
         insn: &Insn,
@@ -7358,14 +7514,61 @@ impl<'a> Gen<'a> {
             self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
             mem_idx(ADDR, SCRATCH_B, 0, 0)
         };
-        let source_high = source.plus(half);
-        if form.op == WholeVectorOp::ShuffleDwords {
-            // Only hosts without SSSE3 get here (the lane engine takes pshufd otherwise), so it
-            // stays out of the vector cache, which this instruction then empties.
-            self.a.xmm_ld(HOST_XMM_SRC, source);
-            self.a.pshufd(HOST_XMM_DST, HOST_XMM_SRC, form.imm);
-            self.a.xmm_st(mem(CPU, xmm(insn.reg)), HOST_XMM_DST);
+        if self.whole_vector_on_host(form.op) {
+            // The host instruction is the guest's own, computed in a copy of the destination
+            // and committed through the cache. sha256rnds2's implicit third operand is host
+            // xmm0 (`HOST_XMM_DST`), so the destination and source go elsewhere.
+            const DESTINATION: u8 = 2;
+            const SOURCE: u8 = HOST_XMM_SRC;
+            let source_register = if insn.md == MODRM_MOD_REGISTER {
+                self.lane_source(xmm(insn.rm))
+            } else {
+                self.a.xmm_ld(SOURCE, source);
+                SOURCE
+            };
+            // pshufd, pshuflw and pshufhw write all of the destination from the source.
+            if !matches!(
+                form.op,
+                WholeVectorOp::ShuffleDwords
+                    | WholeVectorOp::ShuffleLowWords
+                    | WholeVectorOp::ShuffleHighWords
+            ) {
+                self.load_lane(DESTINATION, xmm(insn.reg));
+            }
+            if form.op == WholeVectorOp::Sha256Rounds2 {
+                self.load_lane(HOST_XMM_DST, xmm(0));
+            }
+            const MANDATORY_PREFIX_F3: u8 = 0xf3;
+            const MANDATORY_PREFIX_F2: u8 = 0xf2;
+            const OPERAND_SIZE_PREFIX: u8 = 0x66;
+            let prefix = match (insn.p66, insn.rep) {
+                (_, PREFIX_F3) => Some(MANDATORY_PREFIX_F3),
+                (_, PREFIX_F2) => Some(MANDATORY_PREFIX_F2),
+                (true, _) => Some(OPERAND_SIZE_PREFIX),
+                _ => None,
+            };
+            const MAP_SHIFT: u32 = 8;
+            const OPCODE_MASK: u16 = 0xff;
+            let imm = match form.op {
+                WholeVectorOp::ShuffleDwords
+                | WholeVectorOp::AlignRight
+                | WholeVectorOp::ShuffleLowWords
+                | WholeVectorOp::ShuffleHighWords
+                | WholeVectorOp::BlendWords
+                | WholeVectorOp::Sha1Rounds4 => Some(insn.imm as u8),
+                _ => None,
+            };
+            self.a.sse_guest_rr(
+                prefix,
+                (insn.op >> MAP_SHIFT) as u8,
+                (insn.op & OPCODE_MASK) as u8,
+                DESTINATION,
+                source_register,
+                imm,
+            );
+            self.store_lane(DESTINATION, xmm(insn.reg));
         } else {
+            let source_high = source.plus(half);
             // Loaded into registers that are not the first two arguments on either ABI, then
             // moved into the last two (on SysV those are rdx, the guest address, and rcx).
             self.a.ld(SCRATCH_C, source);
@@ -7384,6 +7587,30 @@ impl<'a> Gen<'a> {
         // The probe, and the call when there is one, clobbered the host flags.
         self.live = false;
         false
+    }
+
+    /// Whether the host has `op` as an instruction of its own: SSSE3 for palignr and pshufb,
+    /// SSE4.1 for pblendw, SHA-NI for the SHA extensions; the rest are SSE2, which every x86-64
+    /// has.
+    fn whole_vector_on_host(&self, op: WholeVectorOp) -> bool {
+        let features = self.addrs.vector_features;
+        match op {
+            WholeVectorOp::Sha1Rounds4
+            | WholeVectorOp::Sha1NextE
+            | WholeVectorOp::Sha1Message1
+            | WholeVectorOp::Sha1Message2
+            | WholeVectorOp::Sha256Rounds2
+            | WholeVectorOp::Sha256Message1
+            | WholeVectorOp::Sha256Message2 => features.sha,
+            WholeVectorOp::AlignRight | WholeVectorOp::ShuffleBytes => features.ssse3,
+            WholeVectorOp::BlendWords => features.sse41,
+            WholeVectorOp::ShuffleDwords
+            | WholeVectorOp::SseInteger
+            | WholeVectorOp::ShuffleLowWords
+            | WholeVectorOp::ShuffleHighWords
+            | WholeVectorOp::MoveHighToLow
+            | WholeVectorOp::MoveLowToHigh => true,
+        }
     }
 
     /// The memory operand of an EVEX.b instruction: the element of `1 << element_log2` bytes
@@ -8610,5 +8837,34 @@ mod tests {
         let lanes = compiled(&with, &vaesenc_ymm);
         assert!(!contains(&lanes, &host_vaesenc_ymm));
         assert!(contains(&lanes, &[0x66, 0x0f, 0x38, 0xdc]));
+    }
+
+    #[test]
+    fn a_host_with_sha_ni_runs_the_sha_extensions_inline_and_one_without_calls_the_helper() {
+        // sha256rnds2 xmm1, xmm2 (its implicit xmm0 loaded into host xmm0, the operands moved
+        // to xmm2 and a cache slot) and sha1rnds4 xmm1, xmm2, 3
+        let cases: [(&[u8], &[u8]); 2] = [
+            (&[0x0f, 0x38, 0xcb, 0xca], &[0x0f, 0x38, 0xcb]),
+            (&[0x0f, 0x3a, 0xcc, 0xca, 0x03], &[0x0f, 0x3a, 0xcc]),
+        ];
+        let with = host_with(|features| features.sha = true);
+        let without = host_with(|_| {});
+        for (guest, host) in cases {
+            assert!(contains(&compiled(&with, guest), host), "{guest:02x?}");
+            assert!(!contains(&compiled(&without, guest), host), "{guest:02x?}");
+        }
+        // pshufb xmm1, xmm2 needs only SSSE3.
+        let pshufb = [0x66, 0x0f, 0x38, 0x00, 0xca];
+        assert!(contains(&compiled(&without, &pshufb), &pshufb[..4]));
+        assert!(!contains(
+            &compiled(
+                &Addrs {
+                    vector_features: HostVectorFeatures::SSE2_ONLY,
+                    ..DUMMY_ADDRESSES
+                },
+                &pshufb
+            ),
+            &pshufb[..4]
+        ));
     }
 }
