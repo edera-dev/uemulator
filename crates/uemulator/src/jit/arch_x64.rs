@@ -9,6 +9,7 @@ use super::native::{
     CompiledBlock, JUMP_ENTRY_BLOCK_OFFSET, JUMP_ENTRY_CODE_OFFSET, JUMP_ENTRY_PHYS_OFFSET,
     JUMP_ENTRY_SHIFT, ResolveTarget, jump_cache_mask,
 };
+use super::transitions::{self, Transition};
 use super::x64::*;
 use crate::cpu::decode::Insn;
 use crate::cpu::flags::{ARITH, LazyFlagsOp};
@@ -121,8 +122,9 @@ pub(crate) fn prologue(base: u64) -> Prologue {
 /// narrow operation's carry, sign, zero and overflow land in the host flags: a sub as `cmp`, an
 /// add as `add` of the first operand recovered from the result, a logic result as `test`. inc
 /// and dec keep CF, the carry-in their record holds in `lazy_src`, which `stc`/`clc` put back
-/// after the add or sub that sets the rest. An `Eflags` record is loaded with `popfq`, masked to
-/// the arithmetic flags so the host's DF, TF and AC stay clear.
+/// after the add or sub that sets the rest. An `Eflags` record is loaded with `popfq` into the
+/// host's own flags with only the arithmetic ones replaced, so the host's DF, TF, AC, IF and IOPL
+/// stay as they were (at ring 0 `popfq` would otherwise clear IF).
 ///
 /// Clobbers rax, rcx, rdx, r8 and r10 (block code keeps nothing in them across a condition) and
 /// the 8 bytes below the return address.
@@ -140,7 +142,13 @@ fn flags_stub(a: &mut Asm) -> u64 {
     a.jcc(NE, not_eflags);
     a.ld(first, mem(CPU, offset_of!(Cpu, eflags) as i32));
     a.alu_ri(AND, first, ARITH as i32, false);
-    a.push(first);
+    // Only the arithmetic bits change: at ring 0 (the UEFI app) `popfq` also loads IF and IOPL,
+    // so the image is the host's own flags with ARITH replaced, not the guest's alone.
+    a.pushfq();
+    a.pop(second);
+    a.alu_ri(AND, second, !ARITH as i32, true);
+    a.alu_rr(OR, second, first, true);
+    a.push(second);
     a.popfq();
     a.mov_imm(shift, 1);
     a.ret();
@@ -340,14 +348,23 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     a.ld(R9, mem(RSP, VALID_SLOT));
     a.cmp_m8_imm(mem_idx(R9, R8, 0, 0), 0);
     a.jcc(E, miss);
+    count_transition(a, Transition::StubHit);
     a.jmp_reg(key);
     a.bind(miss);
+    count_transition(a, Transition::StubMiss);
     a.alu_ri(SUB, CHAIN_ICOUNT, 1, true);
     a.st(mem(CPU, offset_of!(Cpu, icount) as i32), CHAIN_ICOUNT, 8);
     a.st(mem(CPU, offset_of!(Cpu, rip) as i32), CHAIN_RIP, 8);
     a.mov_imm(RAX, 1 << EXIT_COUNT_SHIFT);
     a.jmp_abs(exit_ok);
     start
+}
+
+/// `Gen::count_transition` for the stubs. Clobbers the host flags.
+fn count_transition(a: &mut Asm, kind: Transition) {
+    if let Some(offset) = transitions::counter_offset(kind) {
+        a.inc_m64(mem(CPU, offset as i32));
+    }
 }
 
 pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {

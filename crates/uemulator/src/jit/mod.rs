@@ -50,12 +50,30 @@ mod blocks;
     )
 ))]
 mod helpers;
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
+mod lower;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod native;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod persist;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod reloc;
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
+pub(crate) mod transitions;
 #[cfg(all(
     feature = "jit",
     any(
@@ -130,6 +148,49 @@ pub(crate) fn serialize_jit_tests() -> JitTestGuard {
     }
 }
 
+/// A digest of the host code this thread's translations emit, for checking that a change to a
+/// generator leaves its output alone (`jit::parity_tests`, `hack/jit/parity.sh`): the byte
+/// count and an FNV-1a hash, with the bytes of relocations (host addresses, which move from run
+/// to run) left out. Off until `code_digest::start`.
+#[cfg(all(test, feature = "jit"))]
+pub(crate) mod code_digest {
+    use std::cell::Cell;
+
+    thread_local!(static DIGEST: Cell<Option<(u64, u64)>> = const { Cell::new(None) });
+
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+    pub(crate) fn start() {
+        DIGEST.with(|digest| digest.set(Some((0, FNV_OFFSET))));
+    }
+
+    /// The bytes and hash so far; stops recording.
+    pub(crate) fn take() -> (u64, u64) {
+        DIGEST
+            .with(|digest| digest.take())
+            .unwrap_or((0, FNV_OFFSET))
+    }
+
+    /// Adds `code` with the byte ranges in `masked` hashed as zeros.
+    pub(crate) fn record(code: &[u8], masked: &[core::ops::Range<usize>]) {
+        DIGEST.with(|digest| {
+            let Some((bytes, mut hash)) = digest.get() else {
+                return;
+            };
+            for (offset, &byte) in code.iter().enumerate() {
+                let byte = if masked.iter().any(|range| range.contains(&offset)) {
+                    0
+                } else {
+                    byte
+                };
+                hash = (hash ^ byte as u64).wrapping_mul(FNV_PRIME);
+            }
+            digest.set(Some((bytes + code.len() as u64, hash)));
+        });
+    }
+}
+
 /// Proof that this thread has its turn at running generated code; see `serialize_jit_tests`.
 #[cfg(test)]
 #[derive(Default)]
@@ -179,6 +240,8 @@ mod diff_flow;
 mod diff_hazards;
 #[cfg(test)]
 mod diff_lanes;
+#[cfg(test)]
+mod diff_regions;
 // The coverage check and the per-mode keying test need a real JIT.
 #[cfg(all(test, feature = "jit"))]
 mod diff_legacy;

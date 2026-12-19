@@ -29,9 +29,15 @@
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
+use super::blocks::{self, RegionPlan};
 use super::helpers::*;
+use super::lower::{
+    self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
+    Dst, Lower, Lowering, Src,
+};
 use super::native::{LinkSite, ResolveTarget};
 use super::reloc::RelocTarget;
+use super::transitions::{self, ExitSource, Transition};
 use super::vector::{
     CompareRelation, ConvertForm, ConvertOp, CryptoForm, CryptoOp, DOUBLE_INFINITY_DOUBLED,
     DOUBLE_MIN_NORMAL_DOUBLED, ElementShift, ExtendForm, FloatForm, FloatMoveMaskForm, FloatOp,
@@ -78,6 +84,7 @@ pub(crate) const LINK_JMP: [u8; 5] = [0xe9, 0x00, 0x00, 0x00, 0x00];
 const LINK_JMP_OPCODE_BYTES: u64 = 1;
 const LINK_WORD_ALIGN: u64 = 4;
 const PREPAID_ICOUNT: i32 = offset_of!(Cpu, prepaid_icount) as i32;
+const REGION_SKIPPED: i32 = offset_of!(Cpu, region_skipped) as i32;
 const SLOW_ACCESS_INSN: i32 = offset_of!(Cpu, slow_access_insn) as i32;
 const LAZY_OP: i32 = offset_of!(Cpu, lazy_op) as i32;
 const LAZY_SIZE_SHIFT: u32 = 8;
@@ -620,10 +627,6 @@ const GUEST_REX_B: u8 = 1;
 const REX_B_REG_SHIFT: u8 = 3;
 const OPCODE_REG_MASK: u8 = 7;
 const MODRM_MOD_REGISTER: u8 = 3;
-/// Without a REX prefix, byte-register numbers 4..8 mean ah/ch/dh/bh (bits 8..16 of guest
-/// registers 0..4), not the low byte of rsp/rbp/rsi/rdi.
-const HIGH_BYTE_REGS: core::ops::Range<u8> = 4..8;
-const HIGH_BYTE_REG_BASE: u8 = 4;
 /// Byte offset of bits 15:8 inside a guest register slot (little-endian host).
 const HIGH_BYTE_OFFSET: i32 = 1;
 const PUSH_POP_SIZE: i32 = 8;
@@ -734,6 +737,18 @@ struct VectorCache {
 }
 
 impl VectorCache {
+    /// The slots both caches hold for the same lane. The cache is write-through, so a slot that
+    /// both ways into a join hold is right on each: it holds that way's value of the lane.
+    fn meet(self, other: VectorCache) -> VectorCache {
+        let mut met = self;
+        for (slot, held) in met.offsets.iter_mut().enumerate() {
+            if *held != other.offsets[slot] {
+                *held = None;
+            }
+        }
+        met
+    }
+
     fn slot_of(&self, offset: i32) -> Option<usize> {
         self.offsets.iter().position(|&held| held == Some(offset))
     }
@@ -780,18 +795,6 @@ const _: () = assert!(
 /// Offset from rsp of the 8-byte slot `helper_load_via_out` writes its result to. Above the shadow space so the
 /// callee cannot spill its register arguments over it.
 const OUT: i32 = 32;
-
-/// Group-1 ALU operation numbers (the x86 opcode extension), plus a pseudo operation.
-const ALU_ADD: u8 = 0;
-const ALU_OR: u8 = 1;
-const ALU_ADC: u8 = 2;
-const ALU_SBB: u8 = 3;
-const ALU_AND: u8 = 4;
-const ALU_SUB: u8 = 5;
-const ALU_XOR: u8 = 6;
-const ALU_CMP: u8 = 7;
-/// `test`: and without writeback. Not a real group-1 number; must stay outside 0..=7.
-const ALU_TEST: u8 = 8;
 
 /// ModRM.reg of the shift group (c0/c1/d0..d3): rol, ror, rcl, rcr, shl, shr, sal (an alias of
 /// shl), sar.
@@ -911,21 +914,6 @@ struct Slow {
     /// Guest rip of that instruction, stored to `Cpu::rip` before the helper runs because
     /// `helper_load_via_out`/`helper_store_x64` do not set it.
     rip: u64,
-}
-
-/// A register operand is its number plus whether it is the high byte of a legacy register
-/// (ah/ch/dh/bh, bits 15:8 of registers 0..=3).
-#[derive(Clone, Copy)]
-enum Dst {
-    Reg(u8, bool),
-    Mem,
-}
-
-#[derive(Clone, Copy)]
-enum Src {
-    Reg(u8, bool),
-    Mem,
-    Imm(u64),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1089,6 +1077,44 @@ pub(crate) struct Addrs {
     pub flags: u64,
 }
 
+/// A branch into the region, for `emit_slows` to finish (`Gen::internal_branch`).
+struct InternalBranch {
+    label: Label,
+    /// The branch's instruction and its target's, by index.
+    index: usize,
+    target: usize,
+    /// `Gen::prepaid_insns` at the branch.
+    prepaid_insns: u32,
+    state: JoinState,
+}
+
+/// What the generator knows at a join that it may keep when every way in knows it
+/// (`Gen::enter_join`).
+#[derive(Clone, Copy, Default)]
+struct JoinState {
+    live: bool,
+    pending_flags: Option<PendingFlags>,
+    sse_gated: bool,
+    evex_gated: bool,
+    vex_gated: bool,
+    vector_cache: VectorCache,
+}
+
+impl JoinState {
+    fn meet(self, other: JoinState) -> JoinState {
+        JoinState {
+            live: self.live && other.live,
+            pending_flags: self
+                .pending_flags
+                .filter(|_| self.pending_flags == other.pending_flags),
+            vector_cache: self.vector_cache.meet(other.vector_cache),
+            sse_gated: self.sse_gated && other.sse_gated,
+            evex_gated: self.evex_gated && other.evex_gated,
+            vex_gated: self.vex_gated && other.vex_gated,
+        }
+    }
+}
+
 pub(crate) struct Gen<'a> {
     pub a: Asm,
     addrs: &'a Addrs,
@@ -1100,8 +1126,20 @@ pub(crate) struct Gen<'a> {
     /// With the deferred flag record where it branches off.
     smc: Vec<(Label, u32, u64, Option<PendingFlags>)>,
     /// Taken sides of conditional branches before the last instruction, emitted out of line
-    /// by `emit_slows`: (label, target, retired, `prepaid_insns` at the branch).
-    side_exits: Vec<(Label, u64, u32, u32, Option<PendingFlags>)>,
+    /// by `emit_slows`: (label, target, rip after the branch, retired, `prepaid_insns` at the
+    /// branch, the deferred flag record there).
+    side_exits: Vec<(Label, u64, u64, u32, u32, Option<PendingFlags>)>,
+    /// The block's internal branches and joins (`blocks::RegionPlan`), set by `compile`.
+    plan: RegionPlan,
+    /// The label of each join, the `prepaid_insns` it starts with and whether it keeps the
+    /// deferred flag record its ways in agree on, once `compile` reached it.
+    joins: Vec<Option<(Label, u32, bool)>>,
+    /// Internal branches, emitted out of line by `emit_slows` (`Gen::internal_branch`).
+    internal_branches: Vec<InternalBranch>,
+    /// `calls` when the instruction being lowered began: a branch of one that called out
+    /// (`jcc`'s condition helper) takes an empty vector cache to its join, since the call
+    /// clobbered the cache's registers and `after_instruction` empties it only afterwards.
+    calls_before_instruction: u32,
     /// Host flags currently equal the guest flags (set by the last inlined flag-setting
     /// instruction). Every instruction that emits code which may clobber them must clear this;
     /// the memory access paths do it in `tlb_probe`.
@@ -1230,6 +1268,10 @@ impl<'a> Gen<'a> {
             slows: Vec::new(),
             smc: Vec::new(),
             side_exits: Vec::new(),
+            plan: RegionPlan::default(),
+            joins: Vec::new(),
+            internal_branches: Vec::new(),
+            calls_before_instruction: 0,
             live: false,
             sse_gated: false,
             evex_gated: false,
@@ -1668,6 +1710,7 @@ impl<'a> Gen<'a> {
     /// of a helper, plus that one. Without chaining it stores rip and returns to the run loop.
     /// Clobbers the host flags, so conditional exits call it only after the branch.
     fn chain_exit(&mut self, retired: u32) {
+        self.count_transition(Transition::Indirect);
         self.chain_exit_to(retired, None);
     }
 
@@ -1691,7 +1734,33 @@ impl<'a> Gen<'a> {
         if let Some(target) = target {
             self.fixed_exit(target);
         }
+        self.count_transition(match target {
+            None => Transition::StubIndirect,
+            Some(target) if target >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT => {
+                Transition::StubSamePage
+            }
+            Some(_) => Transition::StubCrossPage,
+        });
         self.a.jmp_abs(self.addrs.chain);
+    }
+
+    /// One more of `kind` (`jit::transitions`), with the `jit-stats` feature; nothing without.
+    /// Clobbers the host flags.
+    fn count_transition(&mut self, kind: Transition) {
+        if let Some(offset) = transitions::counter_offset(kind) {
+            self.a.inc_m64(mem(CPU, offset as i32));
+        }
+    }
+
+    /// `count_transition` for an exit to the fixed page offset `target` by the instruction
+    /// that ends at `next`.
+    fn count_exit(&mut self, source: ExitSource, next: u64, target: u64) {
+        self.count_transition(transitions::fixed_exit_kind(
+            source,
+            self.entry_rip,
+            next,
+            target,
+        ));
     }
 
     /// The slot in front of the `jmp chain` of an exit to the fixed guest address `target` (in
@@ -2094,13 +2163,42 @@ impl<'a> Gen<'a> {
     /// on `dst`, for loads, and `ACC`/`OPERAND` for a preserving store) surviving a memory
     /// access.
     fn emit_slows(&mut self) {
+        // Only `lea` and moves: the join may expect the host flags as the branch left them.
+        for branch in core::mem::take(&mut self.internal_branches) {
+            self.a.bind(branch.label);
+            let (join, join_prepaid, keeps_record) =
+                self.joins[branch.target].expect("a join after its branch");
+            if !keeps_record {
+                self.pending_flags = branch.state.pending_flags;
+                self.flush_flags();
+            }
+            self.pending_flags = None;
+            let skipped = (branch.target - branch.index - 1) as i32;
+            let adjustment = join_prepaid as i32 - branch.prepaid_insns as i32 - skipped;
+            if adjustment != 0 {
+                self.a.ld(SCRATCH_D, mem(CPU, ICOUNT));
+                self.a.lea(SCRATCH_D, mem(SCRATCH_D, adjustment));
+                self.a.st(mem(CPU, ICOUNT), SCRATCH_D, 8);
+            }
+            if join_prepaid != branch.prepaid_insns {
+                self.a.mov_imm(SCRATCH_D, join_prepaid as u64);
+                self.a.st(mem(CPU, PREPAID_ICOUNT), SCRATCH_D, 8);
+            }
+            if self.addrs.chain == 0 && skipped > 0 {
+                self.a.ld(SCRATCH_D, mem(CPU, REGION_SKIPPED));
+                self.a.lea(SCRATCH_D, mem(SCRATCH_D, skipped));
+                self.a.st(mem(CPU, REGION_SKIPPED), SCRATCH_D, 8);
+            }
+            self.a.jmp(join);
+        }
         let side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
-        for (label, target, retired, prepaid, flags) in side_exits {
+        for (label, target, next, retired, prepaid, flags) in side_exits {
             self.a.bind(label);
             self.pending_flags = flags;
             // Pay as the branch would have: helpers after it may have prepaid more.
             self.prepaid_insns = prepaid;
+            self.count_exit(ExitSource::Branch, next, target);
             self.chain_to(target, retired);
         }
         self.prepaid_insns = prepaid_at_end;
@@ -2300,50 +2398,27 @@ impl<'a> Gen<'a> {
     /// An immediate as the operand of an operation of `size` bytes: truncated to the width,
     /// which only differs from the sign-extended decode for 8-byte operations.
     fn imm_for(size: u8, imm: i64) -> u64 {
-        match size {
-            1 => imm as u8 as u64,
-            2 => imm as u16 as u64,
-            4 => imm as u32 as u64,
-            _ => imm as u64,
-        }
+        lower::imm_for(size, imm)
     }
 
     /// The register an instruction names with `reg` at operand `size`: without a REX prefix
     /// byte-register numbers 4..=7 are ah, ch, dh and bh.
     fn named_register(insn: &Insn, reg: u8, size: u8) -> (u8, bool) {
-        if size == 1 && !insn.rex_present && HIGH_BYTE_REGS.contains(&reg) {
-            (reg - HIGH_BYTE_REG_BASE, true)
-        } else {
-            (reg, false)
-        }
+        lower::named_register(insn, reg, size)
     }
 
     /// The ModRM.rm operand as a destination or source.
     fn rm_dst(insn: &Insn, size: u8) -> Dst {
-        if insn.md == MODRM_MOD_REGISTER {
-            let (reg, high) = Self::named_register(insn, insn.rm, size);
-            Dst::Reg(reg, high)
-        } else {
-            Dst::Mem
-        }
+        lower::rm_dst(insn, size)
     }
 
     fn rm_src(insn: &Insn, size: u8) -> Src {
-        match Self::rm_dst(insn, size) {
-            Dst::Reg(reg, high) => Src::Reg(reg, high),
-            Dst::Mem => Src::Mem,
-        }
+        lower::rm_src(insn, size)
     }
 
     /// The ModRM.reg operand.
-    fn reg_dst(insn: &Insn, size: u8) -> Dst {
-        let (reg, high) = Self::named_register(insn, insn.reg, size);
-        Dst::Reg(reg, high)
-    }
-
     fn reg_src(insn: &Insn, size: u8) -> Src {
-        let (reg, high) = Self::named_register(insn, insn.reg, size);
-        Src::Reg(reg, high)
+        lower::reg_src(insn, size)
     }
 
     /// Loads the low `size` bytes of guest register `reg` (or its bits 15:8) into `rd`,
@@ -2962,18 +3037,41 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// One movs, stos or lods without a rep prefix in 64-bit code (`helpers::inline_long_string`):
-    /// [rsi] is read and [rdi] written through the TLB, then RSI/RDI move by the element size,
-    /// backwards under EFLAGS.DF (read at run time: `cld` and `std` do not end a block). Both
-    /// accesses happen before either register moves, so a fault leaves them as they were. Returns
-    /// whether it stored.
+    /// One movs, stos, lods, cmps or scas without a rep prefix in 64-bit code
+    /// (`helpers::inline_long_string`): [rsi] is read and [rdi] written or read through the TLB,
+    /// then RSI/RDI move by the element size, backwards under EFLAGS.DF (read at run time: `cld`
+    /// and `std` do not end a block). Every access happens before either register moves, so a
+    /// fault leaves them as they were. cmps compares [rsi] with [rdi] and scas the accumulator
+    /// with [rdi], as a sub whose result is dropped; it runs last, so the host flags mirror the
+    /// guest's for a following jcc. Returns whether it stored.
     fn long_string(&mut self, insn: &Insn, insn_index: u32, rip: u64) -> bool {
         let size = string_element_size(insn);
+        let step = SCRATCH_C;
+        if matches!(insn.op, 0xa6 | 0xa7 | 0xae | 0xaf) {
+            let reads_source = matches!(insn.op, 0xa6 | 0xa7);
+            if reads_source {
+                // The first operand waits in the frame while the second load's slow path
+                // clobbers the scratch registers.
+                self.read_reg(ADDR, GUEST_RSI, false, 8);
+                self.mem_load(VALUE, size, false, insn_index, rip);
+                self.a.st(mem(RSP, CARRY_IN_SLOT), VALUE, 8);
+            }
+            self.read_reg(ADDR, GUEST_RDI, false, 8);
+            self.mem_load(OPERAND, size, false, insn_index, rip);
+            if reads_source {
+                self.a.ld(ACC, mem(RSP, CARRY_IN_SLOT));
+            } else {
+                self.read_reg(ACC, GUEST_RAX, false, size);
+            }
+            self.advance_string_registers(size, reads_source, true, step);
+            self.a.alu_rr_sized(SUB, ACC, OPERAND, size);
+            self.store_lazy_op(LazyFlagsOp::Sub, size, false);
+            return false;
+        }
         let (moves, stores) = (
             matches!(insn.op, 0xa4 | 0xa5),
             matches!(insn.op, 0xaa | 0xab),
         );
-        let step = SCRATCH_C;
         if !stores {
             self.read_reg(ADDR, GUEST_RSI, false, 8);
             self.mem_load(VALUE, size, false, insn_index, rip);
@@ -2987,13 +3085,22 @@ impl<'a> Gen<'a> {
         } else {
             self.write_reg(GUEST_RAX, false, size, VALUE);
         }
+        self.advance_string_registers(size, !stores, moves || stores, step);
+        // The shifts and the arithmetic clobbered the host flags.
+        self.live = false;
+        moves || stores
+    }
+
+    /// Moves RSI and/or RDI on by one element of `size` bytes, backwards under EFLAGS.DF, with
+    /// `step` as scratch; touches `SCRATCH_D` and the host flags, not `ACC`, `OPERAND` or `VALUE`.
+    fn advance_string_registers(&mut self, size: u8, source: bool, destination: bool, step: u8) {
         // step = 2 * size * DF, subtracted after adding size
         self.a.ld(step, mem(CPU, EFLAGS));
         self.a.shift_ri(SHR, step, DF.trailing_zeros() as u8, true);
         self.a.alu_ri(AND, step, 1, true);
         self.a
             .shift_ri(SHL, step, size.trailing_zeros() as u8 + 1, true);
-        for (register, used) in [(GUEST_RSI, !stores), (GUEST_RDI, moves || stores)] {
+        for (register, used) in [(GUEST_RSI, source), (GUEST_RDI, destination)] {
             if used {
                 self.read_reg(SCRATCH_D, register, false, 8);
                 self.a.alu_ri(ADD, SCRATCH_D, size as i32, true);
@@ -3001,9 +3108,6 @@ impl<'a> Gen<'a> {
                 self.write_reg(register, false, 8, SCRATCH_D);
             }
         }
-        // The shifts and the arithmetic clobbered the host flags.
-        self.live = false;
-        moves || stores
     }
 
     /// `rep movs` and `rep stos` (`helpers::inline_rep_string`) whose rcx elements all lie in
@@ -3708,6 +3812,7 @@ impl<'a> Gen<'a> {
         self.a
             .cmp_m8_imm(mem(CPU, LAZY_OP), LazyFlagsOp::Eflags as u8);
         self.a.jcc(E, done);
+        self.count_transition(Transition::Materialization);
         self.a.mov_rr(ARGS[0], CPU, true);
         self.call_pure(self.addrs.materialize_flags);
         self.a.bind(done);
@@ -4290,6 +4395,7 @@ impl<'a> Gen<'a> {
         if self.live {
             self.a.jcc(cc & 15, taken);
         } else {
+            self.count_transition(Transition::LazyCondition);
             let resume = self.a.label();
             let generic = self.a.label();
             if cc >> 1 == CONDITION_BELOW as u8 >> 1 {
@@ -4332,19 +4438,101 @@ impl<'a> Gen<'a> {
     /// The two ways out of a conditional branch whose taken side jumps to `taken`: a side exit
     /// when the block goes on past it, else exits to both successors.
     fn branch_exits(&mut self, taken: Label, target: u64, next: u64, retired: u32, last: bool) {
+        let index = retired as usize - 1;
+        if let Some(target_index) = self.plan.targets[index] {
+            self.internal_branch(taken, index, target_index);
+            return;
+        }
         if !last {
             self.side_exits.push((
                 taken,
                 target,
+                next,
                 retired,
                 self.prepaid_insns,
                 self.pending_flags,
             ));
             return;
         }
+        self.count_exit(ExitSource::FallThrough, next, next);
         self.chain_to(next, retired);
         self.a.bind(taken);
+        self.count_exit(ExitSource::Branch, next, target);
         self.chain_to(target, retired);
+    }
+
+    /// A branch from instruction `index` to instruction `target` of the same region, which jumps
+    /// to `label`: `emit_slows` binds it to code that makes the accounting what the target's
+    /// join expects (`enter_join`) and jumps there.
+    fn internal_branch(&mut self, label: Label, index: usize, target: usize) {
+        self.internal_branches.push(InternalBranch {
+            label,
+            index,
+            target,
+            prepaid_insns: self.prepaid_insns,
+            state: self.join_state(),
+        });
+    }
+
+    /// What a join keeps when every way in agrees on it (`enter_join`).
+    fn join_state(&self) -> JoinState {
+        JoinState {
+            live: self.live,
+            pending_flags: self.pending_flags,
+            sse_gated: self.sse_gated,
+            evex_gated: self.evex_gated,
+            vex_gated: self.vex_gated,
+            vector_cache: if self.calls == self.calls_before_instruction {
+                self.vector_cache
+            } else {
+                VectorCache::default()
+            },
+        }
+    }
+
+    /// Starts instruction `index`, a join of the region (`RegionPlan::joins`). It keeps what every
+    /// way in agrees on (`JoinState`): live host flags, one deferred flag record (a formula over
+    /// registers that hold, on each way in, the values it was made from), the gates checked and
+    /// the vector cache's common slots. A record the ways in disagree on is stored on each. Live flags are worth keeping: the fall-through had them
+    /// before regions, and a join that dropped them sent the next flag reader to
+    /// `helper_cond` (the `branchy` loop of `jit::bench` ran 23% slower). The flags themselves
+    /// are right on every way in: the guest's are the host's at each branch, and the branch's
+    /// stub leaves the host's alone.
+    ///
+    /// `icount` accounting in a region counts list positions, which is what every exit and
+    /// prepayment already does with the instruction index. A branch that jumps over `s`
+    /// instructions takes them back off `icount` (`emit_slows`), so the count stays right on
+    /// every path, and is short of them only until the next payment (`Cpu::now_ns` allows for
+    /// that). The join's `prepaid_insns` is the largest any way in brings; the fall-through pays
+    /// up to it here, a branch in its stub.
+    fn enter_join(&mut self, index: usize) {
+        let falls_into = self.plan.falls_into[index];
+        let mut prepaid = if falls_into { self.prepaid_insns } else { 0 };
+        let mut state = falls_into.then(|| self.join_state());
+        for branch in self.internal_branches.iter().filter(|b| b.target == index) {
+            prepaid = prepaid.max(branch.prepaid_insns);
+            state = Some(state.map_or(branch.state, |state| state.meet(branch.state)));
+        }
+        let mut state = state.unwrap_or_default();
+        if falls_into && state.pending_flags.is_none() {
+            // `flush_flags` leaves the host flags alone.
+            self.flush_flags();
+        }
+        if falls_into && prepaid > self.prepaid_insns {
+            self.prepay(prepaid as usize);
+            // Its `add` clobbered the host flags.
+            state.live = false;
+        }
+        let label = self.a.label();
+        self.a.bind(label);
+        self.joins[index] = Some((label, prepaid, state.pending_flags.is_some()));
+        self.prepaid_insns = prepaid;
+        self.pending_flags = state.pending_flags;
+        self.live = state.live;
+        self.sse_gated = state.sse_gated;
+        self.evex_gated = state.evex_gated;
+        self.vex_gated = state.vex_gated;
+        self.vector_cache = state.vector_cache;
     }
 
     /// Lower instruction `index` inline if it is a supported form. Returns false with nothing
@@ -4381,9 +4569,8 @@ impl<'a> Gen<'a> {
                 self.rep_string(&insn, insn_index, rip);
                 store = true;
             }
-            // movs, stos and lods without rep in 64-bit code without FS or GS (cmps and scas stay
-            // with the interpreter here)
-            0xa4 | 0xa5 | 0xaa..=0xad if inline_long_string(&insn) => {
+            // movs, stos, lods, cmps and scas without rep in 64-bit code without FS or GS
+            0xa4..=0xa7 | 0xaa..=0xaf if inline_long_string(&insn) => {
                 store = self.long_string(&insn, insn_index, rip);
             }
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg,
@@ -4464,50 +4651,12 @@ impl<'a> Gen<'a> {
             0x1c7 if is_mem && insn.reg & 7 == 1 && osz == 8 && !insn.addr32 => {
                 store = self.cmpxchg16b(&insn, next, insn_index, rip);
             }
-            // add/or/adc/sbb/and/sub/xor/cmp: r/m8,r8 (0), r/m,r (1), r8,r/m8 (2), r,r/m (3),
-            // al,imm8 (4) and eax,imm32 (5). 6 and 7 are push/pop of segment registers and
-            // prefixes.
-            0x00..=0x3f if insn.op & 7 < 6 && plain => {
-                let alu_op = ((insn.op >> 3) & 7) as u8;
-                let form = insn.op & 7;
-                let size = if form & 1 == 0 { 1 } else { osz };
-                let (dst, src) = match form {
-                    0 | 1 => (Self::rm_dst(&insn, size), Self::reg_src(&insn, size)),
-                    2 | 3 => (Self::reg_dst(&insn, size), Self::rm_src(&insn, size)),
-                    _ => (
-                        Dst::Reg(GUEST_RAX, false),
-                        Src::Imm(Self::imm_for(size, insn.imm)),
-                    ),
+            // add/or/adc/sbb/and/sub/xor/cmp and test (`lower::Lowering::Alu`)
+            _ if Lowering::of(&insn).is_some() => {
+                let Some(stored) = lower::emit(self, &insn, next, insn_index, rip) else {
+                    return false;
                 };
-                store = self.alu(&insn, alu_op, dst, src, size, next, insn_index, rip);
-            }
-            // group 1: add/or/.../cmp r/m, imm8 (80) or imm32/sign-extended imm8 (81, 83)
-            0x80 | 0x81 | 0x83 if plain => {
-                let alu_op = insn.reg & 7;
-                let size = if insn.op == 0x80 { 1 } else { osz };
-                store = self.alu(
-                    &insn,
-                    alu_op,
-                    Self::rm_dst(&insn, size),
-                    Src::Imm(Self::imm_for(size, insn.imm)),
-                    size,
-                    next,
-                    insn_index,
-                    rip,
-                );
-            }
-            // test r/m, r (84, 85) and test al/eax, imm (a8, a9)
-            0x84 | 0x85 | 0xa8 | 0xa9 if plain => {
-                let size = if insn.op & 1 == 0 { 1 } else { osz };
-                let (dst, src) = if insn.op >= 0xa8 {
-                    (
-                        Dst::Reg(GUEST_RAX, false),
-                        Src::Imm(Self::imm_for(size, insn.imm)),
-                    )
-                } else {
-                    (Self::rm_dst(&insn, size), Self::reg_src(&insn, size))
-                };
-                store = self.alu(&insn, ALU_TEST, dst, src, size, next, insn_index, rip);
+                store = stored;
             }
             // group 3: /0 test r/m, imm; /2 not; /3 neg
             // shld/shrd r/m, r, imm8 or cl at 32 and 64 bits
@@ -4574,6 +4723,15 @@ impl<'a> Gen<'a> {
                 self.ld_gpr(VALUE, reg);
                 self.a.bswap_r(VALUE, osz == 8);
                 self.st_gpr(reg, VALUE);
+            }
+            // xchg r8, r8 (86 register form), ah..bh included
+            0x86 if !is_mem && !insn.lock => {
+                let (first, first_high) = Self::named_register(&insn, insn.reg, 1);
+                let (second, second_high) = Self::named_register(&insn, insn.rm, 1);
+                self.read_reg(ACC, first, first_high, 1);
+                self.read_reg(OPERAND, second, second_high, 1);
+                self.write_reg(first, first_high, 1, OPERAND);
+                self.write_reg(second, second_high, 1, ACC);
             }
             // xchg r, r (87 register form) and xchg rax, r (91..97, or 90 with REX.B; `f3 90` is
             // pause, left to the nop arm below) at 32 and 64 bits. The memory form is a locked
@@ -5095,7 +5253,19 @@ impl<'a> Gen<'a> {
             }
             // jmp rel32 / rel8
             0xe9 | 0xeb => {
-                self.chain_to(next.wrapping_add(insn.imm as u64), retired);
+                if let Some(target_index) = self.plan.targets[index] {
+                    // Into the region: nothing at all when the target is next in the list.
+                    if !self.plan.falls_to_target(index) {
+                        let branch = self.a.label();
+                        self.a.jmp(branch);
+                        self.internal_branch(branch, index, target_index);
+                    }
+                    self.inlined += 1;
+                    return true;
+                }
+                let target = next.wrapping_add(insn.imm as u64);
+                self.count_exit(ExitSource::Jump, next, target);
+                self.chain_to(target, retired);
                 self.inlined += 1;
                 return true;
             }
@@ -5115,6 +5285,7 @@ impl<'a> Gen<'a> {
                 // The link to a forward target in this page skips its entry checks
                 // (`LinkSite::unchecked`), so a push that rewrote the target ends the block here.
                 self.smc_check(insn_index, target);
+                self.count_exit(ExitSource::Call, next, target);
                 self.chain_to(target, retired);
                 self.inlined += 1;
                 return true;
@@ -8129,22 +8300,24 @@ impl<'a> Gen<'a> {
     pub fn compile(&mut self, rips: &[u64], end_rip: u64) {
         let count = self.insns.len();
         self.entry_rip = rips[0];
+        self.plan = RegionPlan::of(self.insns, rips);
+        self.joins = vec![None; count];
         if self.addrs.chain != 0 {
             self.link_entry();
         }
         self.body_offset = (self.a.here() - self.a.base()) as u32;
         for index in 0..count {
             let rip = rips[index];
-            let next = if index + 1 < count {
-                rips[index + 1]
-            } else {
-                end_rip
-            };
+            let next = blocks::next_rip(self.insns, rips, index);
+            if self.plan.joins[index] {
+                self.enter_join(index);
+            }
             let terminal = ends_block(&self.insns[index]);
             if !keeps_pending_flags(&self.insns[index]) {
                 self.flush_flags();
             }
             let calls_before = self.calls;
+            self.calls_before_instruction = calls_before;
             let inline = self.try_inline(index, rip, next);
             if !inline {
                 self.helper(index, rip, terminal);
@@ -8154,8 +8327,12 @@ impl<'a> Gen<'a> {
                 if is_inline_terminator(&self.insns[index])
                     && !(is_conditional_branch(&self.insns[index]) && index + 1 < count)
                 {
-                    self.emit_slows();
-                    return;
+                    if index + 1 == count {
+                        self.emit_slows();
+                        return;
+                    }
+                    // The rest of the region is reached by its internal branches.
+                    continue;
                 }
                 if terminal && !is_inline_terminator(&self.insns[index]) {
                     // An inline instruction the run loop must see the effect of (sti): back to
@@ -8163,18 +8340,36 @@ impl<'a> Gen<'a> {
                     self.flush_flags();
                     self.set_rip(next);
                     self.exit_ok(index as u32 + 1);
-                    self.emit_slows();
-                    return;
+                    if index + 1 == count {
+                        self.emit_slows();
+                        return;
+                    }
                 }
                 continue;
             }
-            if terminal {
+            if terminal && index + 1 == count {
                 self.emit_slows();
                 return;
             }
         }
+        self.count_exit(ExitSource::FallThrough, end_rip, end_rip);
         self.chain_to(end_rip, count as u32);
         self.emit_slows();
+    }
+}
+
+/// The shared forms (`lower.rs`), each through this generator's own lowering.
+impl Lower for Gen<'_> {
+    fn accepts(&self, lowering: &Lowering) -> bool {
+        match lowering {
+            Lowering::Alu(_) => true,
+        }
+    }
+
+    fn alu(&mut self, insn: &Insn, alu: Alu, next: u64, index: u32, rip: u64) -> bool {
+        Gen::alu(
+            self, insn, alu.op, alu.dst, alu.src, alu.size, next, index, rip,
+        )
     }
 }
 

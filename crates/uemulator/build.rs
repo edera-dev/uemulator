@@ -1,14 +1,22 @@
 //! Defines `cfg(freestanding)` for the targets that have no threads, clock or filesystem behind
 //! `std`: the library then builds `no_std`, runs the vCPU on the caller's thread and is driven
 //! through `MachineConfig::poll`. UEFI and WebAssembly are such targets.
+//!
+//! Also defines `cfg(jit_stats)`: the `jit-stats` feature on a host with a JIT backend, which
+//! compiles the block transition counters into generated code (`src/jit/transitions.rs`).
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(freestanding)");
+    println!("cargo:rustc-check-cfg=cfg(jit_stats)");
     build_id();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     if os == "uefi" || (arch == "wasm32" && os != "wasi") {
         println!("cargo:rustc-cfg=freestanding");
+    }
+    let has_backend = matches!(arch.as_str(), "aarch64" | "x86_64" | "wasm32");
+    if has_backend && std::env::var_os("CARGO_FEATURE_JIT_STATS").is_some() {
+        println!("cargo:rustc-cfg=jit_stats");
     }
 }
 
@@ -32,6 +40,8 @@ fn build_id() {
         }
     };
     feed(env!("CARGO_PKG_VERSION").as_bytes());
+    // The counters change the generated code.
+    feed(&[std::env::var_os("CARGO_FEATURE_JIT_STATS").is_some() as u8]);
     feed(std::env::var("TARGET").unwrap_or_default().as_bytes());
     feed(
         std::env::var("CARGO_CFG_TARGET_FEATURE")
