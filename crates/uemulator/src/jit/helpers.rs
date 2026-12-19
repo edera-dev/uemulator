@@ -687,8 +687,8 @@ fn ends_legacy_block(insn: &Insn) -> bool {
 /// Whether a memory operand's address size is the one the generators form addresses in: 64 bits
 /// in 64-bit code (a `67` prefix there stays in the interpreter), 32 bits in 32-bit code, where
 /// `effective_address` truncates the sum (a `67` prefix there is 16-bit addressing). Only the
-/// aarch64 and WebAssembly generators lower 32-bit code (`LOWERS_LEGACY`).
-#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+/// aarch64 and WebAssembly generators lower 32-bit code (`LOWERS_LEGACY`); the x86-64 one sees
+/// 64-bit code only.
 pub(crate) fn plain_address_size(insn: &Insn) -> bool {
     match insn.mode {
         CodeMode::Long64 => !insn.addr32,
