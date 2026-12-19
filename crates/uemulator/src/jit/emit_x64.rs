@@ -30,6 +30,10 @@ use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
 use super::helpers::*;
+use super::lower::{
+    self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
+    Dst, Lower, Lowering, Src,
+};
 use super::native::{LinkSite, ResolveTarget};
 use super::reloc::RelocTarget;
 use super::vector::{
@@ -620,10 +624,6 @@ const GUEST_REX_B: u8 = 1;
 const REX_B_REG_SHIFT: u8 = 3;
 const OPCODE_REG_MASK: u8 = 7;
 const MODRM_MOD_REGISTER: u8 = 3;
-/// Without a REX prefix, byte-register numbers 4..8 mean ah/ch/dh/bh (bits 8..16 of guest
-/// registers 0..4), not the low byte of rsp/rbp/rsi/rdi.
-const HIGH_BYTE_REGS: core::ops::Range<u8> = 4..8;
-const HIGH_BYTE_REG_BASE: u8 = 4;
 /// Byte offset of bits 15:8 inside a guest register slot (little-endian host).
 const HIGH_BYTE_OFFSET: i32 = 1;
 const PUSH_POP_SIZE: i32 = 8;
@@ -781,18 +781,6 @@ const _: () = assert!(
 /// callee cannot spill its register arguments over it.
 const OUT: i32 = 32;
 
-/// Group-1 ALU operation numbers (the x86 opcode extension), plus a pseudo operation.
-const ALU_ADD: u8 = 0;
-const ALU_OR: u8 = 1;
-const ALU_ADC: u8 = 2;
-const ALU_SBB: u8 = 3;
-const ALU_AND: u8 = 4;
-const ALU_SUB: u8 = 5;
-const ALU_XOR: u8 = 6;
-const ALU_CMP: u8 = 7;
-/// `test`: and without writeback. Not a real group-1 number; must stay outside 0..=7.
-const ALU_TEST: u8 = 8;
-
 /// ModRM.reg of the shift group (c0/c1/d0..d3): rol, ror, rcl, rcr, shl, shr, sal (an alias of
 /// shl), sar.
 /// Shift counts of 8-, 16- and 32-bit operands are masked to five bits (SDM, SHL).
@@ -909,21 +897,6 @@ struct Slow {
     /// Guest rip of that instruction, stored to `Cpu::rip` before the helper runs because
     /// `helper_load_via_out`/`helper_store_x64` do not set it.
     rip: u64,
-}
-
-/// A register operand is its number plus whether it is the high byte of a legacy register
-/// (ah/ch/dh/bh, bits 15:8 of registers 0..=3).
-#[derive(Clone, Copy)]
-enum Dst {
-    Reg(u8, bool),
-    Mem,
-}
-
-#[derive(Clone, Copy)]
-enum Src {
-    Reg(u8, bool),
-    Mem,
-    Imm(u64),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2107,50 +2080,27 @@ impl<'a> Gen<'a> {
     /// An immediate as the operand of an operation of `size` bytes: truncated to the width,
     /// which only differs from the sign-extended decode for 8-byte operations.
     fn imm_for(size: u8, imm: i64) -> u64 {
-        match size {
-            1 => imm as u8 as u64,
-            2 => imm as u16 as u64,
-            4 => imm as u32 as u64,
-            _ => imm as u64,
-        }
+        lower::imm_for(size, imm)
     }
 
     /// The register an instruction names with `reg` at operand `size`: without a REX prefix
     /// byte-register numbers 4..=7 are ah, ch, dh and bh.
     fn named_register(insn: &Insn, reg: u8, size: u8) -> (u8, bool) {
-        if size == 1 && !insn.rex_present && HIGH_BYTE_REGS.contains(&reg) {
-            (reg - HIGH_BYTE_REG_BASE, true)
-        } else {
-            (reg, false)
-        }
+        lower::named_register(insn, reg, size)
     }
 
     /// The ModRM.rm operand as a destination or source.
     fn rm_dst(insn: &Insn, size: u8) -> Dst {
-        if insn.md == MODRM_MOD_REGISTER {
-            let (reg, high) = Self::named_register(insn, insn.rm, size);
-            Dst::Reg(reg, high)
-        } else {
-            Dst::Mem
-        }
+        lower::rm_dst(insn, size)
     }
 
     fn rm_src(insn: &Insn, size: u8) -> Src {
-        match Self::rm_dst(insn, size) {
-            Dst::Reg(reg, high) => Src::Reg(reg, high),
-            Dst::Mem => Src::Mem,
-        }
+        lower::rm_src(insn, size)
     }
 
     /// The ModRM.reg operand.
-    fn reg_dst(insn: &Insn, size: u8) -> Dst {
-        let (reg, high) = Self::named_register(insn, insn.reg, size);
-        Dst::Reg(reg, high)
-    }
-
     fn reg_src(insn: &Insn, size: u8) -> Src {
-        let (reg, high) = Self::named_register(insn, insn.reg, size);
-        Src::Reg(reg, high)
+        lower::reg_src(insn, size)
     }
 
     /// Loads the low `size` bytes of guest register `reg` (or its bits 15:8) into `rd`,
@@ -4082,50 +4032,12 @@ impl<'a> Gen<'a> {
             0x1c7 if is_mem && insn.reg & 7 == 1 && osz == 8 && !insn.addr32 => {
                 store = self.cmpxchg16b(&insn, next, insn_index, rip);
             }
-            // add/or/adc/sbb/and/sub/xor/cmp: r/m8,r8 (0), r/m,r (1), r8,r/m8 (2), r,r/m (3),
-            // al,imm8 (4) and eax,imm32 (5). 6 and 7 are push/pop of segment registers and
-            // prefixes.
-            0x00..=0x3f if insn.op & 7 < 6 && plain => {
-                let alu_op = ((insn.op >> 3) & 7) as u8;
-                let form = insn.op & 7;
-                let size = if form & 1 == 0 { 1 } else { osz };
-                let (dst, src) = match form {
-                    0 | 1 => (Self::rm_dst(&insn, size), Self::reg_src(&insn, size)),
-                    2 | 3 => (Self::reg_dst(&insn, size), Self::rm_src(&insn, size)),
-                    _ => (
-                        Dst::Reg(GUEST_RAX, false),
-                        Src::Imm(Self::imm_for(size, insn.imm)),
-                    ),
+            // add/or/adc/sbb/and/sub/xor/cmp and test (`lower::Lowering::Alu`)
+            _ if Lowering::of(&insn).is_some() => {
+                let Some(stored) = lower::emit(self, &insn, next, insn_index, rip) else {
+                    return false;
                 };
-                store = self.alu(&insn, alu_op, dst, src, size, next, insn_index, rip);
-            }
-            // group 1: add/or/.../cmp r/m, imm8 (80) or imm32/sign-extended imm8 (81, 83)
-            0x80 | 0x81 | 0x83 if plain => {
-                let alu_op = insn.reg & 7;
-                let size = if insn.op == 0x80 { 1 } else { osz };
-                store = self.alu(
-                    &insn,
-                    alu_op,
-                    Self::rm_dst(&insn, size),
-                    Src::Imm(Self::imm_for(size, insn.imm)),
-                    size,
-                    next,
-                    insn_index,
-                    rip,
-                );
-            }
-            // test r/m, r (84, 85) and test al/eax, imm (a8, a9)
-            0x84 | 0x85 | 0xa8 | 0xa9 if plain => {
-                let size = if insn.op & 1 == 0 { 1 } else { osz };
-                let (dst, src) = if insn.op >= 0xa8 {
-                    (
-                        Dst::Reg(GUEST_RAX, false),
-                        Src::Imm(Self::imm_for(size, insn.imm)),
-                    )
-                } else {
-                    (Self::rm_dst(&insn, size), Self::reg_src(&insn, size))
-                };
-                store = self.alu(&insn, ALU_TEST, dst, src, size, next, insn_index, rip);
+                store = stored;
             }
             // group 3: /0 test r/m, imm; /2 not; /3 neg
             // shld/shrd r/m, r, imm8 or cl at 32 and 64 bits
@@ -7789,6 +7701,21 @@ impl<'a> Gen<'a> {
         }
         self.chain_to(end_rip, count as u32);
         self.emit_slows();
+    }
+}
+
+/// The shared forms (`lower.rs`), each through this generator's own lowering.
+impl Lower for Gen<'_> {
+    fn accepts(&self, lowering: &Lowering) -> bool {
+        match lowering {
+            Lowering::Alu(_) => true,
+        }
+    }
+
+    fn alu(&mut self, insn: &Insn, alu: Alu, next: u64, index: u32, rip: u64) -> bool {
+        Gen::alu(
+            self, insn, alu.op, alu.dst, alu.src, alu.size, next, index, rip,
+        )
     }
 }
 
