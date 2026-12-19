@@ -1,8 +1,8 @@
 use super::blocks::JUMP_CACHE_BITS;
 pub(crate) use super::emit_x64::Addrs;
 use super::emit_x64::{
-    CPU, FRAME, Gen, JUMP_CACHE_SLOT, PAGE_BASE_SLOT, PRESERVES_VECTOR_CACHE, TLB_BASE, VALID_SLOT,
-    VECTOR_CACHE_FIRST, VECTOR_CACHE_SAVE_SLOT, VECTOR_CACHE_SLOTS, XMM_SIZE,
+    CPU, FRAME, Gen, JUMP_CACHE_SLOT, PAGE_BASE_SLOT, PINNED, PRESERVES_VECTOR_CACHE, TLB_BASE,
+    VALID_SLOT, VECTOR_CACHE_FIRST, VECTOR_CACHE_SAVE_SLOT, VECTOR_CACHE_SLOTS, XMM_SIZE,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -25,6 +25,8 @@ pub(crate) struct Prologue {
     pub exit_fail: u64,
     /// Block-to-block transfer stub; see `chain_stub`.
     pub chain: u64,
+    /// See `pinned_call`.
+    pub pinned_call: u64,
 }
 
 /// Pushed in this order and popped in reverse. This is the Win64 callee-saved set (RSI/RDI are
@@ -54,6 +56,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         }
     }
     a.mov_rr(CPU, ARGS[0], true);
+    load_pinned(&mut a);
     a.st(mem(RSP, JUMP_CACHE_SLOT), ARGS[2], 8);
     a.st(mem(RSP, VALID_SLOT), ARGS[3], 8);
     a.ld(TLB_BASE, mem(CPU, offset_of!(Cpu, tlb_active_base) as i32));
@@ -75,6 +78,9 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     a.shift_ri(SHL, RCX, EXIT_COUNT_SHIFT as u8, true);
     a.alu_rr(OR, RAX, RCX, true);
     let exit_ok = a.here();
+    // Every way out of generated code comes through here: `exit_fail` falls into it, and the
+    // chain stub's miss path and the blocks' own exits jump to it.
+    store_pinned(&mut a);
     if PRESERVES_VECTOR_CACHE {
         for slot in 0..VECTOR_CACHE_SLOTS {
             let (register, save) = vector_cache_save(slot);
@@ -87,13 +93,57 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     }
     a.ret();
     let chain = chain_stub(&mut a, exit_ok);
+    let pinned_call = pinned_call(&mut a);
     a.finish();
     Prologue {
         code: a.code,
         exit_ok,
         exit_fail,
         chain,
+        pinned_call,
     }
+}
+
+fn gpr_slot(guest: u8) -> Mem {
+    mem(
+        CPU,
+        (offset_of!(Cpu, gpr) + size_of::<u64>() * guest as usize) as i32,
+    )
+}
+
+/// Loads the pinned guest registers (`emit_x64::PINNED`) from `Cpu`.
+fn load_pinned(a: &mut Asm) {
+    for (guest, host) in PINNED {
+        a.ld(host, gpr_slot(guest));
+    }
+}
+
+/// Stores the pinned guest registers to `Cpu`.
+fn store_pinned(a: &mut Asm) {
+    for (guest, host) in PINNED {
+        a.st(gpr_slot(guest), host, 8);
+    }
+}
+
+/// Stack bytes `pinned_call` reserves around its call: the 32 bytes of Win64 shadow space, plus
+/// 8 to bring rsp back to a multiple of 16 after the `call` that entered it (blocks call from
+/// an aligned rsp, see `emit_x64::FRAME`).
+const PINNED_CALL_FRAME: i32 = 40;
+
+/// Entered by `call` from block code with the helper's arguments in place and its address in
+/// r11 (`emit_x64::Gen::call`): stores the pinned guest registers to `Cpu`, calls the helper,
+/// and loads them back, so the helper sees and may change every guest register in `Cpu`. Leaves
+/// rax (the helper's result) alone. A call and a `ret` each, so the return predictor stays
+/// balanced. One shared copy instead of eight moves at every call site keeps blocks small.
+fn pinned_call(a: &mut Asm) -> u64 {
+    let start = a.here();
+    store_pinned(a);
+    a.alu_ri(SUB, RSP, PINNED_CALL_FRAME, true);
+    a.call_reg(R11);
+    a.alu_ri(ADD, RSP, PINNED_CALL_FRAME, true);
+    load_pinned(a);
+    a.ret();
+    start
 }
 
 const PAGE_SHIFT: u8 = 12;
@@ -204,6 +254,7 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
         exit_ok: prologue.exit_ok,
         exit_fail: prologue.exit_fail,
         chain: if chaining { prologue.chain } else { 0 },
+        pinned_call: prologue.pinned_call,
     }
 }
 
@@ -229,6 +280,7 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
         addrs.chain,
     ];
     symbols.extend(helpers::relocation_statics());
+    symbols.push(addrs.pinned_call);
     symbols
 }
 
