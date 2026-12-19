@@ -673,6 +673,11 @@ impl Asm {
     pub fn add_imm(&mut self, rd: u32, rn: u32, imm: u32, is64: bool) {
         self.addsub_imm(0x1100_0000, rd, rn, imm, is64);
     }
+    /// 64-bit `add rd, rn, #imm, lsl #12`: adds `imm << 12` for a 12-bit `imm`.
+    pub fn add_imm_lsl12(&mut self, rd: u32, rn: u32, imm: u32) {
+        const SHIFT_BY_12: u32 = 1 << 22;
+        self.addsub_imm(0x1100_0000 | SHIFT_BY_12, rd, rn, imm, true);
+    }
     pub fn sub_imm(&mut self, rd: u32, rn: u32, imm: u32, is64: bool) {
         self.addsub_imm(0x5100_0000, rd, rn, imm, is64);
     }
@@ -2383,6 +2388,8 @@ fn immediate_add_and_subtract_encodings_match_the_assembler() {
         ("add x28, x29, #4095", |a| { a.add_imm(28, 29, 4095, true); }, &[0x913fffbc]),
         ("add sp, sp, #16", |a| { a.add_imm(31, 31, 16, true); }, &[0x910043ff]),
         ("add x3, sp, #8", |a| { a.add_imm(3, 31, 8, true); }, &[0x910023e3]),
+        ("add x2, x2, #16, lsl #12", |a| { a.add_imm_lsl12(2, 2, 16); }, &[0x91404042]),
+        ("add x3, x4, #4095, lsl #12", |a| { a.add_imm_lsl12(3, 4, 4095); }, &[0x917ffc83]),
         ("sub x0, x1, #0", |a| { a.sub_imm(0, 1, 0, true); }, &[0xd1000020]),
         ("sub x1, x2, #1", |a| { a.sub_imm(1, 2, 1, true); }, &[0xd1000441]),
         ("sub x28, x29, #4095", |a| { a.sub_imm(28, 29, 4095, true); }, &[0xd13fffbc]),

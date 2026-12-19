@@ -117,7 +117,7 @@ mod paging_off {
         let mut h = unpaged();
         h.cpu.cr4 = CR4_SMEP_BIT | (1 << 21);
         read_access(&mut h.cpu, 0x30_0000).unwrap();
-        let slot = h.cpu.tlb[tlb_slot(0x30_0000, false)];
+        let slot = h.cpu.tlb_view(tlb_slot(0x30_0000, false));
         assert_eq!(slot.tag_r, 0x30_0000, "the translation was cached");
     }
 
@@ -1038,12 +1038,12 @@ mod control_register_transitions {
         // PSE does not change the format: translations go, decoded code stays
         write_cr(&mut h.cpu, CR4, 0).unwrap();
         assert_eq!(h.cpu.decode_cache_generation, generation);
-        assert_eq!(h.cpu.tlb[tlb_slot(VA, false)].tag_r, TLB_TAG_INVALID);
+        assert_eq!(h.cpu.tlb_view(tlb_slot(VA, false)).tag_r, TLB_TAG_INVALID);
         // PG off does change it
         let cr0 = h.cpu.cr0 & !CR0_PG_BIT;
         write_cr(&mut h.cpu, CR0, cr0).unwrap();
         assert_eq!(h.cpu.decode_cache_generation, generation + 1);
-        assert_eq!(h.cpu.tlb[tlb_slot(VA, false)].tag_r, TLB_TAG_INVALID);
+        assert_eq!(h.cpu.tlb_view(tlb_slot(VA, false)).tag_r, TLB_TAG_INVALID);
     }
 
     #[test]
