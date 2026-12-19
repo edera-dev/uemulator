@@ -2660,8 +2660,17 @@ impl<'a> Gen<'a> {
         } else {
             let done = self.a.label();
             let generic = self.a.label();
+            if cc >> 1 == CONDITION_BELOW as u8 >> 1 {
+                let not_simple = self.a.label();
+                self.carry_from_simple_record(rd, not_simple);
+                if cc & 1 != 0 {
+                    self.a.alu_ri(XOR, rd, 1, false);
+                }
+                self.a.jmp(done);
+                self.a.bind(not_simple);
+            }
             if cc >> 1 != CONDITION_PARITY {
-                self.host_flags_from_record(generic);
+                self.rebuild_host_flags(cc, generic);
                 self.a.mov_imm(rd, 0);
                 self.a.setcc(cc & 15, rd);
                 self.a.jmp(done);
@@ -2965,6 +2974,9 @@ impl<'a> Gen<'a> {
                 self.a.test_ri(OPERAND, SHIFT_APPLIED, false);
                 self.a.jcc(E, unchanged);
             }
+            let helper = self.a.label();
+            self.merge_rotate_flags_inline(helper, unchanged);
+            self.a.bind(helper);
             // `OPERAND` is `ARGS[0]` on Win64: it moves out before `CPU` moves in.
             self.a.mov_rr(ARGS[1], OPERAND, false);
             self.a.alu_ri(AND, ARGS[1], CF_OF_MASK, false);
@@ -4224,6 +4236,133 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
+    /// With no live host flags, sets them from the record the previous flag writer left in `Cpu`
+    /// when it was a `sub` or `cmp`: `lazy_dst` is the result and `lazy_src` the subtrahend, so
+    /// `(dst + src) << s` and `src << s`, with `s` aligning the operand width to 64 bits, compare
+    /// exactly as the guest did. Any other record jumps to `generic`. A conditional branch that
+    /// starts a block (the second of two on one compare) would otherwise call `helper_cond`.
+    /// Only SF, ZF, CF and OF come out right: the operands are shifted up, so the low byte the
+    /// parity flag reads is always zero, which is why the parity conditions use the helper
+    /// (`CONDITION_PARITY`). Clobbers `ACC`, `OPERAND`, `SCRATCH_C` and `SCRATCH_D`.
+    /// CF (0 or 1) into `rd` from a lazy record that holds it without arithmetic, else a jump to
+    /// `not_simple` with only `ACC` and `rd` clobbered: a logic record (CF clear) or an inc, dec
+    /// or `SzpCfOf` one (CF in bit 0 of `lazy_src`). An inc or dec keeps the carry of the record
+    /// before it, so a counted loop such as AES-NI's `aesenc; dec; jnz`, whose vector work
+    /// clobbers the host flags, would otherwise ask `helper_cond` for CF on every round.
+    fn carry_from_simple_record(&mut self, rd: u8, not_simple: Label) {
+        const _: () = assert!(
+            LazyFlagsOp::Dec as u8 == LazyFlagsOp::Inc as u8 + 1
+                && LazyFlagsOp::SzpCfOf as u8 == LazyFlagsOp::Inc as u8 + 2
+        );
+        const CARRY_IN_SOURCE_KINDS: i32 = 3;
+        debug_assert_ne!(rd, ACC);
+        let carry_in_source = self.a.label();
+        let done = self.a.label();
+        self.a.ld_ext(ACC, mem(CPU, LAZY_OP), 1, false);
+        self.a.mov_imm(rd, 0);
+        self.a.alu_ri(CMP, ACC, LazyFlagsOp::Logic as i32, false);
+        self.a.jcc(E, done);
+        self.a.alu_ri(SUB, ACC, LazyFlagsOp::Inc as i32, false);
+        self.a.alu_ri(CMP, ACC, CARRY_IN_SOURCE_KINDS, false);
+        self.a.jcc(B, carry_in_source);
+        self.a.jmp(not_simple);
+        self.a.bind(carry_in_source);
+        self.a.ld(rd, mem(CPU, LAZY_SRC));
+        self.a.alu_ri(AND, rd, 1, false);
+        self.a.bind(done);
+    }
+
+    /// What `helper_set_rotate_flags` does with the CF/OF bits in `OPERAND` (`CF_OF_MASK`),
+    /// inline for the records where it is a rewrite, then a jump to `done`; anything else jumps
+    /// to `helper`. A logic or `SzpCfOf` record has AF clear and SF, ZF and PF from its result,
+    /// so the merged flags are an `SzpCfOf` record of the same result and size with the new CF
+    /// and OF; an `Eflags` record gets the two bits replaced. ChaCha's `xor; rol` and the
+    /// SHA-2 rounds of compiled C are the first kind. Clobbers `ACC`, `SCRATCH_C`, `SCRATCH_D`.
+    fn merge_rotate_flags_inline(&mut self, helper: Label, done: Label) {
+        const _: () = assert!(
+            LazyFlagsOp::Eflags as u8 == 0
+                && SZP_CF_OF_SRC_CF_BIT == 0
+                && SZP_CF_OF_SRC_OF_BIT == 1
+                && CF_OF_MASK == 3
+        );
+        // OF's distance from its bit in `CF_OF_MASK`.
+        const OVERFLOW_SHIFT: u8 = (OF.trailing_zeros() - SZP_CF_OF_SRC_OF_BIT) as u8;
+        let rewrite = self.a.label();
+        self.a.ld_ext(ACC, mem(CPU, LAZY_OP), 1, false);
+        self.a.alu_ri(CMP, ACC, LazyFlagsOp::Logic as i32, false);
+        self.a.jcc(E, rewrite);
+        self.a.alu_ri(CMP, ACC, LazyFlagsOp::SzpCfOf as i32, false);
+        self.a.jcc(E, rewrite);
+        self.a.test_rr(ACC, ACC, false);
+        self.a.jcc(NE, helper);
+        self.a.mov_rr(SCRATCH_C, OPERAND, false);
+        self.a.alu_ri(AND, SCRATCH_C, CF as i32, false);
+        self.a.mov_rr(SCRATCH_D, OPERAND, false);
+        self.a
+            .alu_ri(AND, SCRATCH_D, 1 << SZP_CF_OF_SRC_OF_BIT, false);
+        self.a.shift_ri(SHL, SCRATCH_D, OVERFLOW_SHIFT, false);
+        self.a.alu_rr(OR, SCRATCH_C, SCRATCH_D, false);
+        self.a.ld(ACC, mem(CPU, EFLAGS));
+        self.a.alu_ri(AND, ACC, !(CF | OF) as i32, true);
+        self.a.alu_rr(OR, ACC, SCRATCH_C, true);
+        self.a.st(mem(CPU, EFLAGS), ACC, 8);
+        self.a.jmp(done);
+        self.a.bind(rewrite);
+        // The size byte above the op stays.
+        self.a.mov_imm(ACC, LazyFlagsOp::SzpCfOf as u64);
+        self.a.st(mem(CPU, LAZY_OP), ACC, 1);
+        self.a.mov_rr(SCRATCH_C, OPERAND, false);
+        self.a.alu_ri(AND, SCRATCH_C, CF_OF_MASK, false);
+        self.a.st(mem(CPU, LAZY_SRC), SCRATCH_C, 8);
+        self.a.jmp(done);
+    }
+
+    /// Host flags that answer condition `cc` (not a parity one) from the lazy record, else a
+    /// jump to `generic`: ZF and SF inline from the result of any record but `Eflags`
+    /// (`rebuild_zero_and_sign`), everything else from `arch_x64::flags_stub`
+    /// (`host_flags_from_record`). The inline test is worth its bytes next to the stub: a
+    /// memory destination's self-modifying-code check kills the host flags, so `dec dword
+    /// [mem]; jnz` and the like reach here constantly (aes-256-cbc 3.1 s to 2.45 s on an x86-64
+    /// host against the stub alone).
+    fn rebuild_host_flags(&mut self, cc: u8, generic: Label) {
+        // e/ne (4, 5) and s/ns (8, 9), by `cc >> 1`.
+        const CONDITION_ZERO_PAIR: u8 = 2;
+        const CONDITION_SIGN_PAIR: u8 = 4;
+        if matches!(cc >> 1, CONDITION_ZERO_PAIR | CONDITION_SIGN_PAIR) {
+            let stub = self.a.label();
+            let done = self.a.label();
+            self.rebuild_zero_and_sign(stub);
+            self.a.jmp(done);
+            self.a.bind(stub);
+            self.host_flags_from_record(generic);
+            self.a.bind(done);
+        } else {
+            self.host_flags_from_record(generic);
+        }
+    }
+
+    /// Host ZF and SF as the guest's from the lazy record's result, shifted up so the operand
+    /// size's sign bit is bit 63, for every record except `Eflags` (which jumps to `generic`,
+    /// the stub): all of them take ZF and SF from the result alone (`flags::compute`'s `szp`). A store's
+    /// self-modifying-code check clobbers the host flags, so a `dec dword [mem]; jnz` loop
+    /// reaches the branch with only the record. Clobbers `ACC`, `OPERAND` and `SCRATCH_C`.
+    fn rebuild_zero_and_sign(&mut self, generic: Label) {
+        const _: () = assert!(LazyFlagsOp::Eflags as u8 == 0);
+        let result = SCRATCH_C;
+        self.a.ld_ext(ACC, mem(CPU, LAZY_OP), 2, false);
+        self.a.test_ri(ACC, 0xff, false);
+        self.a.jcc(E, generic);
+        self.a.shift_ri(SHR, ACC, LAZY_SIZE_SHIFT as u8, false);
+        // The count the shift below takes from cl: 64 - 8 * size
+        self.a.mov_imm(OPERAND, 8);
+        self.a.alu_rr(SUB, OPERAND, ACC, false);
+        self.a.shift_ri(SHL, OPERAND, 3, false);
+        self.a.ld(result, mem(CPU, LAZY_DST));
+        self.a.shift_cl(SHL, result, true);
+        // A shift by zero (a quadword) leaves the flags alone, so test the result.
+        self.a.test_rr(result, result, true);
+    }
+
     /// With no live host flags, sets them from the lazy record in `Cpu` through
     /// `arch_x64::flags_stub`, or jumps to `generic` (`helper_cond`) for a record the stub does
     /// not handle. Only CF, ZF, SF and OF come out right for every record the stub handles (PF
@@ -4259,9 +4398,17 @@ impl<'a> Gen<'a> {
             self.count_transition(Transition::LazyCondition);
             let resume = self.a.label();
             let generic = self.a.label();
+            if cc >> 1 == CONDITION_BELOW as u8 >> 1 {
+                let not_simple = self.a.label();
+                self.carry_from_simple_record(SCRATCH_C, not_simple);
+                self.a.test_rr(SCRATCH_C, SCRATCH_C, false);
+                self.a.jcc(if cc & 1 == 0 { NE } else { E }, taken);
+                self.a.jmp(resume);
+                self.a.bind(not_simple);
+            }
             let rebuild = cc >> 1 != CONDITION_PARITY;
             if rebuild {
-                self.host_flags_from_record(generic);
+                self.rebuild_host_flags(cc, generic);
                 self.a.jcc(cc & 15, taken);
                 self.a.jmp(resume);
             }

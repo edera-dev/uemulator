@@ -804,3 +804,159 @@ fn a_carry_in_at_the_start_of_a_block_reads_the_previous_blocks_flags() {
         }
     }
 }
+
+/// An inc or dec record carries the CF of the record before it in `lazy_src`, which the
+/// generators read inline when the host flags are gone: chains of blocks where CF only ever
+/// rides through inc and dec, read by jb/jae, setb, adc and sbb, from every CF a writer can
+/// leave (and imul's, which `SzpCfOf` records).
+#[test]
+fn a_carry_carried_through_inc_and_dec_records_reaches_every_reader() {
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0x48, 0x39, 0xc8],       // cmp rax, rcx
+        &[0x48, 0x01, 0xc8],       // add rax, rcx
+        &[0x48, 0x31, 0xc8],       // xor rax, rcx
+        &[0x48, 0x0f, 0xaf, 0xc1], // imul rax, rcx
+        &[0x48, 0xd1, 0xe0],       // shl rax, 1
+        &[0xf9],                   // stc
+        &[0xf8],                   // clc
+    ];
+    #[rustfmt::skip]
+    let readers: &[&[u8]] = &[
+        &[0x72, 0x01, 0xf4],       // jb +1 over hlt
+        &[0x73, 0x01, 0xf4],       // jae +1 over hlt
+        &[0x0f, 0x92, 0xc3],       // setb bl
+        &[0x48, 0x11, 0xd2],       // adc rdx, rdx
+        &[0x19, 0xd2],             // sbb edx, edx
+    ];
+    let operands = [0u64, 1, 0x8000_0000_0000_0000, u64::MAX];
+    for writer in writers {
+        for reader in readers {
+            // writer; jmp +0; dec edx; jmp +0; inc dword [rbx]; jmp +0; reader; hlt
+            let mut code = writer.to_vec();
+            code.extend_from_slice(&[0xeb, 0x00, 0xff, 0xca, 0xeb, 0x00, 0xff, 0x03, 0xeb, 0x00]);
+            code.extend_from_slice(reader);
+            code.push(0xf4);
+            for &first in &operands {
+                for &second in &operands {
+                    let outcome = std::panic::catch_unwind(|| {
+                        check_hot_with(&code, |harness| {
+                            seed_registers_and_memory(harness);
+                            harness.cpu.gpr[0] = first;
+                            harness.cpu.gpr[1] = second;
+                        })
+                    });
+                    if let Err(panic) = outcome {
+                        eprintln!(
+                            "writer {writer:02x?} reader {reader:02x?} rax={first:#x} rcx={second:#x}"
+                        );
+                        std::panic::resume_unwind(panic);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A memory destination's store is followed by its self-modifying-code check, which leaves the
+/// host flags dead, so a condition in the same block is evaluated from the lazy record: every
+/// condition after read-modify-writes of each record kind and size.
+#[test]
+fn a_condition_right_after_a_memory_destination_reads_its_record() {
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0xff, 0x0b],             // dec dword [rbx]
+        &[0x48, 0xff, 0x03],       // inc qword [rbx]
+        &[0x66, 0xff, 0x0b],       // dec word [rbx]
+        &[0xfe, 0x03],             // inc byte [rbx]
+        &[0x01, 0x0b],             // add [rbx], ecx
+        &[0x48, 0x29, 0x0b],       // sub [rbx], rcx
+        &[0x48, 0x21, 0x0b],       // and [rbx], rcx
+        &[0x30, 0x0b],             // xor [rbx], cl
+        &[0x48, 0x11, 0x0b],       // adc [rbx], rcx
+        &[0xd1, 0x23],             // shl dword [rbx], 1
+    ];
+    let values = [0u64, 1, 0x7f, 0x80, 0xffff_ffff, 0x8000_0000, u64::MAX];
+    for writer in writers {
+        for condition in 0..16u8 {
+            // writer; jcc over `mov edx, 1; hlt`; mov edx, 2; hlt
+            let mut code = writer.to_vec();
+            code.extend_from_slice(&[0x70 | condition, 0x06]);
+            code.extend_from_slice(&[0xba, 1, 0, 0, 0, 0xf4, 0xba, 2, 0, 0, 0, 0xf4]);
+            for &value in &values {
+                for &operand in &[1u64, u64::MAX] {
+                    let outcome = std::panic::catch_unwind(|| {
+                        check_hot_with(&code, |harness| {
+                            seed_registers_and_memory(harness);
+                            harness.cpu.gpr[1] = operand;
+                            let address = harness.cpu.gpr[3];
+                            harness.write(address, &value.to_le_bytes());
+                        })
+                    });
+                    if let Err(panic) = outcome {
+                        eprintln!(
+                            "writer {writer:02x?} condition {condition:#x} [rbx]={value:#x} rcx={operand:#x}"
+                        );
+                        std::panic::resume_unwind(panic);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A rotate replaces CF and OF and keeps the other flags, which the generators merge into the
+/// record before it: inline for logic, `SzpCfOf` and `Eflags` records, through
+/// `helper_set_rotate_flags` for the rest. Every kind of record, then rotates of each size and
+/// count form, then `pushf` reading all of them (and `jmp +0` between, so the record also
+/// crosses a block boundary).
+#[test]
+fn a_rotate_keeps_the_flags_of_every_kind_of_record_before_it() {
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0x48, 0x31, 0xc8],       // xor rax, rcx
+        &[0x21, 0xc8],             // and eax, ecx
+        &[0x84, 0xc8],             // test al, cl
+        &[0x48, 0xd1, 0xe0],       // shl rax, 1
+        &[0x48, 0x0f, 0xaf, 0xc1], // imul rax, rcx
+        &[0xf9],                   // stc
+        &[0xb4, 0xd5, 0x9e],       // mov ah, 0xd5; sahf
+        &[0x48, 0x01, 0xc8],       // add rax, rcx
+        &[0xff, 0xc8],             // dec eax
+    ];
+    #[rustfmt::skip]
+    let rotates: &[&[u8]] = &[
+        &[0xd1, 0xc2],             // rol edx, 1
+        &[0x48, 0xc1, 0xca, 0x0d], // ror rdx, 13
+        &[0xd2, 0xc2],             // rol dl, cl
+        &[0x66, 0xc1, 0xc2, 0x08], // rol dx, 8
+        &[0xd1, 0x0b],             // ror dword [rbx], 1
+    ];
+    let operands = [0u64, 1, 0x8000_0000, u64::MAX, 0x8000_0000_0000_0000];
+    for writer in writers {
+        for rotate in rotates {
+            for jump in [&[][..], &[0xeb, 0x00][..]] {
+                // writer; [jmp +0]; rotate; pushfq; pop rsi; hlt
+                let code = [writer, jump, rotate, &[0x9c, 0x5e, 0xf4][..]].concat();
+                for &first in &operands {
+                    for &second in &operands {
+                        let outcome = std::panic::catch_unwind(|| {
+                            check_hot_with(&code, |harness| {
+                                seed_registers_and_memory(harness);
+                                harness.cpu.gpr[0] = first;
+                                harness.cpu.gpr[1] = second;
+                                harness.cpu.gpr[2] = second.rotate_left(29) ^ first;
+                            })
+                        });
+                        if let Err(panic) = outcome {
+                            eprintln!(
+                                "writer {writer:02x?} rotate {rotate:02x?} rax={first:#x} rcx={second:#x}"
+                            );
+                            std::panic::resume_unwind(panic);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

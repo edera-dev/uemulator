@@ -937,6 +937,11 @@ fn leaves_flags_alone(insn: &Insn) -> bool {
         0x1b6 | 0x1b7 | 0x1be | 0x1bf => insn.md == 3,
         // cwde/cdqe and cdq/cqo
         0x98 | 0x99 => true,
+        // not of a register (group 3 /2); MD5's rounds put it between a rotate and the next
+        // flag writer
+        0xf6 | 0xf7 => insn.md == 3 && insn.reg & 7 == 2,
+        // bswap
+        0x1c8..=0x1cf => true,
         _ => false,
     }
 }
