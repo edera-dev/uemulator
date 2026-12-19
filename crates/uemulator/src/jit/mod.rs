@@ -73,6 +73,15 @@ mod reloc;
         target_arch = "wasm32"
     )
 ))]
+pub(crate) mod transitions;
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
 mod vector;
 
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -231,6 +240,8 @@ mod diff_flow;
 mod diff_hazards;
 #[cfg(test)]
 mod diff_lanes;
+#[cfg(test)]
+mod diff_regions;
 // The coverage check and the per-mode keying test need a real JIT.
 #[cfg(all(test, feature = "jit"))]
 mod diff_legacy;
