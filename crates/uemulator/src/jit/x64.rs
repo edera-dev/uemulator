@@ -677,6 +677,16 @@ impl Asm {
         self.op_rr(false, w, false, &[0x89], s, d);
     }
 
+    /// Copies the low `size` bytes (1 or 2) of `s` into `d`, leaving the rest of `d` as it was
+    /// and the flags alone: how a byte or word write merges into a guest register that lives in
+    /// a host register. The byte form forces REX so that rsi/rdi mean sil/dil, never dh/bh.
+    pub fn mov_rr_narrow(&mut self, d: u8, s: u8, size: u8) {
+        match size {
+            1 => self.op_rr(false, false, true, &[0x88], s, d),
+            _ => self.op_rr(true, false, false, &[0x89], s, d),
+        }
+    }
+
     /// Picks the shortest encoding. Deliberately a `mov` even for zero (never `xor`): emitted
     /// blocks load constants while host flags are still live for a following `jcc`.
     /// `movabs r64, imm64` whatever the value, with the immediate recorded as a relocation
@@ -1445,6 +1455,45 @@ impl Asm {
             .extend_from_slice(&i32::try_from(rel).expect("jump out of range").to_le_bytes());
     }
 
+    /// `call rel32` to `target`, as `jmp_abs` encodes and relocates its jump: for the stubs in
+    /// the prologue, which every block of a segment reaches.
+    pub fn call_abs(&mut self, target: u64) {
+        let rel = target as i64 - (self.here() as i64 + 5);
+        self.code.push(0xe8);
+        self.relocs.push(Reloc {
+            offset: self.code.len() as u32,
+            encoding: RelocEncoding::Rel32,
+            target: RelocTarget::Address(target),
+        });
+        self.code
+            .extend_from_slice(&i32::try_from(rel).expect("call out of range").to_le_bytes());
+    }
+
+    /// Jumps to `label` when rcx is zero, leaving the flags alone: `jrcxz` has only a rel8
+    /// form, so it hops over a `jmp rel32` to the fall-through onto one to `label`.
+    pub fn jrcxz_to(&mut self, label: Label) {
+        const JMP_REL32_BYTES: u8 = 5;
+        let fall_through = self.label();
+        self.code.extend_from_slice(&[0xe3, JMP_REL32_BYTES]);
+        self.jmp(fall_through);
+        self.jmp(label);
+        self.bind(fall_through);
+    }
+
+    /// Loads the arithmetic flags (and DF, TF, IF, AC, which callers keep clear) from the stack.
+    pub fn popfq(&mut self) {
+        self.code.push(0x9d);
+    }
+
+    pub fn pushfq(&mut self) {
+        self.code.push(0x9c);
+    }
+
+    /// Sets or clears CF alone.
+    pub fn set_carry(&mut self, carry: bool) {
+        self.code.push(if carry { 0xf9 } else { 0xf8 });
+    }
+
     /// REX.B (if `r >= 8`) is the only prefix needed: indirect call/jump default to 64-bit.
     pub fn call_reg(&mut self, r: u8) {
         self.op_rr(false, false, false, &[0xff], 2, r);
@@ -1563,6 +1612,34 @@ mod tests {
                 "{v:#x} via r13"
             );
         }
+    }
+
+    #[test]
+    fn narrow_moves_merge_into_the_destination() {
+        let merge = |size, d: u8, s: u8| {
+            run(
+                move |a| {
+                    // Callee-saved on one ABI or the other.
+                    for r in [R12, R13, RSI, RDI] {
+                        a.push(r);
+                    }
+                    a.mov_rr(d, RAX, true);
+                    a.mov_rr(s, RCX, true);
+                    a.mov_rr_narrow(d, s, size);
+                    a.mov_rr(RAX, d, true);
+                    for r in [RDI, RSI, R13, R12] {
+                        a.pop(r);
+                    }
+                },
+                0x1111_2222_3333_4444,
+                0xaaaa_bbbb_cccc_ddee,
+            )
+        };
+        assert_eq!(merge(1, R12, R13), 0x1111_2222_3333_44ee);
+        assert_eq!(merge(2, R12, R13), 0x1111_2222_3333_ddee);
+        // sil, not dh: REX is forced for the byte form.
+        assert_eq!(merge(1, R12, RSI), 0x1111_2222_3333_44ee);
+        assert_eq!(merge(1, RDI, R9), 0x1111_2222_3333_44ee);
     }
 
     #[test]

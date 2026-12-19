@@ -36,6 +36,10 @@ use core::mem::{offset_of, size_of};
 
 use super::blocks::{SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::helpers::*;
+use super::lower::{
+    self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
+    Dst, Lower, Lowering, Src,
+};
 use super::vector::{
     CompareRelation, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED, ElementShift, FloatForm,
     FloatOp, MXCSR_HOST_EXACT, MXCSR_HOST_EXACT_BITS, SINGLE_INFINITY_DOUBLED,
@@ -264,8 +268,6 @@ const GUEST_REX_B: u8 = 1;
 const REX_B_REG_SHIFT: u8 = 3;
 const OPCODE_REG_MASK: u8 = 7;
 const MODRM_MOD_REGISTER: u8 = 3;
-const HIGH_BYTE_REGS: core::ops::Range<u8> = 4..8;
-const HIGH_BYTE_REG_BASE: u8 = 4;
 /// Byte offset of bits 15:8 inside a guest register slot (little-endian).
 const HIGH_BYTE_OFFSET: u32 = 1;
 const PUSH_POP_SIZE: i64 = 8;
@@ -282,18 +284,6 @@ const LOW_DWORD: i64 = 0xffff_ffff;
 const SIGN_FILL_SHIFT: i64 = 63;
 /// The `SzpCfOf` word for CF = OF = 1.
 const CF_AND_OF: i64 = 3;
-
-/// Group-1 ALU operation numbers (the x86 opcode extension), plus a pseudo operation.
-const ALU_ADD: u8 = 0;
-const ALU_OR: u8 = 1;
-const ALU_ADC: u8 = 2;
-const ALU_SBB: u8 = 3;
-const ALU_AND: u8 = 4;
-const ALU_SUB: u8 = 5;
-const ALU_XOR: u8 = 6;
-const ALU_CMP: u8 = 7;
-/// `test`: and without writeback. Not a real group-1 number; must stay outside 0..=7.
-const ALU_TEST: u8 = 8;
 
 const SHIFT_ROL: u8 = 0;
 const SHIFT_ROR: u8 = 1;
@@ -422,13 +412,6 @@ pub(crate) struct CompiledBlock {
     pub v128_locals: u32,
 }
 
-/// A register operand is its number plus whether it is the high byte of a legacy register.
-#[derive(Clone, Copy)]
-enum Dst {
-    Reg(u8, bool),
-    Mem,
-}
-
 /// The read-modify-write of a memory operand that `Gen::memory_rmw` lowers.
 #[derive(Clone, Copy)]
 enum RmwOp {
@@ -442,13 +425,6 @@ enum RmwOp {
     /// bts, btr or btc (`BIT_SET`, `BIT_RESET`, 3) with an immediate bit offset, masked to the
     /// width
     BitTest(u8, u32),
-}
-
-#[derive(Clone, Copy)]
-enum Src {
-    Reg(u8, bool),
-    Mem,
-    Imm(u64),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -3910,47 +3886,20 @@ impl<'a> Gen<'a> {
     }
 
     fn named_register(insn: &Insn, reg: u8, size: u8) -> (u8, bool) {
-        if size == 1 && !insn.rex_present && HIGH_BYTE_REGS.contains(&reg) {
-            (reg - HIGH_BYTE_REG_BASE, true)
-        } else {
-            (reg, false)
-        }
+        lower::named_register(insn, reg, size)
     }
 
     fn rm_dst(insn: &Insn, size: u8) -> Dst {
-        if insn.md == MODRM_MOD_REGISTER {
-            let (reg, high) = Self::named_register(insn, insn.rm, size);
-            Dst::Reg(reg, high)
-        } else {
-            Dst::Mem
-        }
+        lower::rm_dst(insn, size)
     }
 
     fn rm_src(insn: &Insn, size: u8) -> Src {
-        match Self::rm_dst(insn, size) {
-            Dst::Reg(reg, high) => Src::Reg(reg, high),
-            Dst::Mem => Src::Mem,
-        }
-    }
-
-    fn reg_dst(insn: &Insn, size: u8) -> Dst {
-        let (reg, high) = Self::named_register(insn, insn.reg, size);
-        Dst::Reg(reg, high)
-    }
-
-    fn reg_src(insn: &Insn, size: u8) -> Src {
-        let (reg, high) = Self::named_register(insn, insn.reg, size);
-        Src::Reg(reg, high)
+        lower::rm_src(insn, size)
     }
 
     /// An immediate as the operand of an operation of `size` bytes: truncated to the width.
     fn imm_for(size: u8, imm: i64) -> u64 {
-        match size {
-            1 => imm as u8 as u64,
-            2 => imm as u16 as u64,
-            4 => imm as u32 as u64,
-            _ => imm as u64,
-        }
+        lower::imm_for(size, imm)
     }
 
     /// Truncates the i64 on the stack to `size` bytes.
@@ -7637,51 +7586,12 @@ impl<'a> Gen<'a> {
             KORTEST | KTEST if insn.vex && insn.rep == 0 && !insn.vex_l && !is_mem => {
                 self.opmask_test(&insn, insn.op == KORTEST, index, rip);
             }
-            0x00..=0x3f if insn.op & 7 < 6 && plain => {
-                let alu_op = ((insn.op >> 3) & 7) as u8;
-                let form = insn.op & 7;
-                let size = if form & 1 == 0 { 1 } else { osz };
-                if matches!(alu_op, ALU_ADC | ALU_SBB) && size < 4 {
+            // add/or/adc/sbb/and/sub/xor/cmp and test (`lower::Lowering::Alu`)
+            _ if Lowering::of(&insn).is_some() => {
+                let Some(stored) = lower::emit(self, &insn, next, k, rip) else {
                     return false;
-                }
-                let (dst, src) = match form {
-                    0 | 1 => (Self::rm_dst(&insn, size), Self::reg_src(&insn, size)),
-                    2 | 3 => (Self::reg_dst(&insn, size), Self::rm_src(&insn, size)),
-                    _ => (
-                        Dst::Reg(GUEST_RAX, false),
-                        Src::Imm(Self::imm_for(size, insn.imm)),
-                    ),
                 };
-                store = self.alu(&insn, alu_op, dst, src, size, next, k, rip);
-            }
-            0x80 | 0x81 | 0x83 if plain => {
-                let alu_op = insn.reg & 7;
-                let size = if insn.op == 0x80 { 1 } else { osz };
-                if matches!(alu_op, ALU_ADC | ALU_SBB) && size < 4 {
-                    return false;
-                }
-                store = self.alu(
-                    &insn,
-                    alu_op,
-                    Self::rm_dst(&insn, size),
-                    Src::Imm(Self::imm_for(size, insn.imm)),
-                    size,
-                    next,
-                    k,
-                    rip,
-                );
-            }
-            0x84 | 0x85 | 0xa8 | 0xa9 if plain => {
-                let size = if insn.op & 1 == 0 { 1 } else { osz };
-                let (dst, src) = if insn.op >= 0xa8 {
-                    (
-                        Dst::Reg(GUEST_RAX, false),
-                        Src::Imm(Self::imm_for(size, insn.imm)),
-                    )
-                } else {
-                    (Self::rm_dst(&insn, size), Self::reg_src(&insn, size))
-                };
-                store = self.alu(&insn, ALU_TEST, dst, src, size, next, k, rip);
+                store = stored;
             }
             0xf6 | 0xf7 if plain && matches!(insn.reg & 7, 0 | 2 | 3) => {
                 let size = if insn.op == 0xf6 { 1 } else { osz };
@@ -9085,6 +8995,21 @@ pub(crate) fn compile_dispatch() -> Vec<u8> {
         .return_call_indirect(BLOCK_TYPE)
         .op(op::END);
     table_module_of_type(LINK_TYPE, &c.bytes, 0, 0)
+}
+
+/// The shared forms (`lower.rs`), each through this generator's own lowering.
+impl Lower for Gen<'_> {
+    fn accepts(&self, lowering: &Lowering) -> bool {
+        match lowering {
+            Lowering::Alu(_) => true,
+        }
+    }
+
+    fn alu(&mut self, insn: &Insn, alu: Alu, next: u64, index: u32, rip: u64) -> bool {
+        Gen::alu(
+            self, insn, alu.op, alu.dst, alu.src, alu.size, next, index, rip,
+        )
+    }
 }
 
 #[cfg(test)]
