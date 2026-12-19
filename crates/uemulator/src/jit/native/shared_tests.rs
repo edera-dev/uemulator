@@ -398,9 +398,10 @@ fn a_lone_handle_runs_its_own_blocks_without_instruction_barriers() {
 #[test]
 fn a_block_waiting_for_its_destination_is_linked_when_another_handle_translates_it() {
     let _guard = serialize_jit_tests();
-    // jmp +8 (rel32); 8 nops; hlt
+    // call +8; 8 nops; hlt (a call: a forward jmp in the page would be followed instead of
+    // linked, `blocks::decode_block`)
     let code = [
-        &[0xe9, 0x08, 0x00, 0x00, 0x00][..],
+        &[0xe8, 0x08, 0x00, 0x00, 0x00][..],
         &[NOP; 8][..],
         &[0xf4][..],
     ]
@@ -423,8 +424,9 @@ fn a_block_waiting_for_its_destination_is_linked_when_another_handle_translates_
 #[test]
 fn invalidating_a_destination_through_another_handle_unlinks_every_slot_into_it() {
     let _guard = serialize_jit_tests();
+    // call +8; 8 nops; hlt
     let code = [
-        &[0xe9, 0x08, 0x00, 0x00, 0x00][..],
+        &[0xe8, 0x08, 0x00, 0x00, 0x00][..],
         &[NOP; 8][..],
         &[0xf4][..],
     ]
@@ -451,12 +453,17 @@ fn every_link_slot_has_its_patched_word_aligned_wherever_the_block_starts() {
     let _guard = serialize_jit_tests();
     // Blocks that end in a conditional and an unconditional jump at every alignment of the
     // preceding code: the slot's word is patched while other threads may run it, so it must be
-    // one aligned 32-bit store.
+    // one aligned 32-bit store. The jcc goes past the block and the jmp back to its start, so
+    // neither is a branch inside the block (`blocks::RegionPlan`).
+    const JCC_PAST_THE_BLOCK: [u8; 2] = [0x75, 0x40];
+    const JMP_REL8: u8 = 0xeb;
+    const JMP_REL8_BYTES: usize = 2;
     for padding in 0..16usize {
+        let back_to_start = -((padding + JCC_PAST_THE_BLOCK.len() + JMP_REL8_BYTES) as i8);
         let code = [
             &vec![NOP; padding][..],
-            &[0x75, 0x02][..],
-            &[0xeb, 0x00][..],
+            &JCC_PAST_THE_BLOCK[..],
+            &[JMP_REL8, back_to_start as u8][..],
             &[0xf4][..],
         ]
         .concat();
