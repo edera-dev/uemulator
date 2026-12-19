@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("bits", include_bytes!("data/bits.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("bits", include_bytes!("data/bits.bin"));
 
 #[test]
 fn bt16_rr_0() {

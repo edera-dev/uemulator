@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("lanes", include_bytes!("data/lanes.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("lanes", include_bytes!("data/lanes.bin"));
 
 #[test]
 fn evex_vshufpd_128_0() {

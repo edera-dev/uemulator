@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("crypto", include_bytes!("data/crypto.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("crypto", include_bytes!("data/crypto.bin"));
 
 #[test]
 fn aesenc_128_0() {

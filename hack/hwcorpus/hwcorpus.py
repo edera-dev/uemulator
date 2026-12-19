@@ -280,7 +280,7 @@ def write_tests(category, names, doc):
         "",
         "use super::Corpus;",
         "",
-        f'static CORPUS: Corpus = Corpus::new("{category}", include_bytes!("data/{category}.bin"));',
+        f'pub(super) static CORPUS: Corpus = Corpus::new("{category}", include_bytes!("data/{category}.bin"));',
         "",
     ]
     for index, name in enumerate(names):
