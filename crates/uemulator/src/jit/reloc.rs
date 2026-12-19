@@ -31,6 +31,17 @@ pub(crate) enum RelocEncoding {
     Abs64,
 }
 
+impl RelocEncoding {
+    /// How many bytes at the relocation's offset it rewrites.
+    #[cfg(test)]
+    pub(crate) fn bytes(self) -> usize {
+        match self {
+            RelocEncoding::Branch26 | RelocEncoding::Rel32 => 4,
+            RelocEncoding::Abs64 => 8,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Reloc {
     /// Byte offset in the block's code.

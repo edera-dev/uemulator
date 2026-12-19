@@ -4,6 +4,7 @@ hack/jit/parity.sh) and prints Markdown for docs/plans/48-jit-lowering-layer.md:
 backend and every instruction form whose treatment differs between the backends.
 
     hack/jit/parity.py DIR
+    hack/jit/parity.py --code DIR     # the digest of the code each census compiled
 
 DIR holds a directory per backend (aarch64, x86_64, wasm32; any missing one is left out) with a
 file per corpus category, which are added up. A form is
@@ -24,6 +25,8 @@ def load(directory):
         with open(os.path.join(directory, name)) as f:
             for line in f:
                 line = line.rstrip("\n")
+                if line.startswith("# code "):
+                    continue
                 if line.startswith("#"):
                     if line[2:] not in header:
                         header.append(line[2:])
@@ -46,7 +49,24 @@ def treatment(form, executed, interpreted):
     return f"partial {100 * interpreted // executed}%"
 
 
+def code_digests(directory):
+    """`backend/category: bytes, hash` for every census file: what the translations emitted,
+    for diffing two censuses of a change that should leave generated code alone."""
+    for backend in BACKENDS:
+        path = os.path.join(directory, backend)
+        if not os.path.isdir(path):
+            continue
+        for name in sorted(os.listdir(path)):
+            with open(os.path.join(path, name)) as f:
+                for line in f:
+                    if line.startswith("# code "):
+                        print(f"{backend}/{name[:-4]}: {line[7:].strip()}")
+
+
 def main():
+    if sys.argv[1] == "--code":
+        code_digests(sys.argv[2])
+        return
     directory = sys.argv[1]
     present = [b for b in BACKENDS if os.path.isdir(os.path.join(directory, b))]
     data = {b: load(os.path.join(directory, b)) for b in present}

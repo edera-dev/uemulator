@@ -497,3 +497,56 @@ fn r12_to_r15_survive_every_way_out_of_block_code() {
         }
     }
 }
+
+/// On x86-64 guest rax, rcx, rdx and rsp live in r12-r15 (`emit_x64::PINNED`), which the slow
+/// paths once parked their values in. Each piece crosses a way out of block code, or a form with
+/// its own path for a pinned register, with all four live: ah/ch/dh read and written (r12-r15
+/// have no high-byte form) and byte and word merges; loads, read-modify-writes, an adc and a
+/// cmov with memory operands that miss the cold TLB (their carry and condition wait in the
+/// frame); `cpuid`, which the interpreter runs and which writes all four; push, pop and a call
+/// through rsp; div at 64 and 8 bits; bts with a register offset into memory and `rep movsb`,
+/// which borrows registers of its own. The trailing `pushfq` reads flags computed from them.
+#[test]
+fn rax_rcx_rdx_and_rsp_survive_every_way_out_of_block_code() {
+    const PIECES: [&[u8]; 7] = [
+        // mov ah, ch; add dh, ah; movzx esi, dh; mov cl, dh; mov dx, ax; add eax, ecx; sub ch, 3
+        &[
+            0x88, 0xec, 0x00, 0xe6, 0x0f, 0xb6, 0xf6, 0x88, 0xf1, 0x66, 0x89, 0xc2, 0x01, 0xc8,
+            0x80, 0xed, 0x03,
+        ],
+        // mov rax, [rbx+0x800]; add [rbx], ecx; adc rdx, [rbx+8]; inc qword ptr [rbx+16];
+        // cmovc rcx, [rbx+24]
+        &[
+            0x48, 0x8b, 0x83, 0x00, 0x08, 0x00, 0x00, 0x01, 0x0b, 0x48, 0x13, 0x53, 0x08, 0x48,
+            0xff, 0x43, 0x10, 0x48, 0x0f, 0x42, 0x4b, 0x18,
+        ],
+        // sub rdx, rcx; cpuid; add rax, rdx
+        &[0x48, 0x29, 0xca, 0x0f, 0xa2, 0x48, 0x01, 0xd0],
+        // push rax; push rcx; pop rdx; lea rsp, [rsp+8]; call +0; pop rcx
+        &[
+            0x50, 0x51, 0x5a, 0x48, 0x8d, 0x64, 0x24, 0x08, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x59,
+        ],
+        // xor edx, edx; or ecx, 1; div rcx; mov ah, 1; mov cl, 7; div cl
+        &[
+            0x31, 0xd2, 0x83, 0xc9, 0x01, 0x48, 0xf7, 0xf1, 0xb4, 0x01, 0xb1, 0x07, 0xf6, 0xf1,
+        ],
+        // and eax, 63; bts qword ptr [rbx], rax; lea rsi, [rbx]; lea rdi, [rbx+0x100];
+        // mov ecx, 5; rep movsb
+        &[
+            0x83, 0xe0, 0x3f, 0x48, 0x0f, 0xab, 0x03, 0x48, 0x8d, 0x33, 0x48, 0x8d, 0xbb, 0x00,
+            0x01, 0x00, 0x00, 0xb9, 0x05, 0x00, 0x00, 0x00, 0xf3, 0xa4,
+        ],
+        // adc rax, rcx; sbb rdx, rax; dec rcx
+        &[0x48, 0x11, 0xc8, 0x48, 0x19, 0xc2, 0x48, 0xff, 0xc9],
+    ];
+    // xor rax, rdx; pushfq; pop rcx; hlt
+    const END: [u8; 6] = [0x48, 0x31, 0xd0, 0x9c, 0x59, HLT];
+    for (rax, rcx, rdx, memory) in INPUTS {
+        let code = [PIECES.concat().as_slice(), &END].concat();
+        run_case(&code, "rax, rcx, rdx, rsp", rax, rcx, rdx, memory);
+        for piece in PIECES {
+            let code = [piece, &END].concat();
+            run_case(&code, &format!("{piece:02x?}"), rax, rcx, rdx, memory);
+        }
+    }
+}
