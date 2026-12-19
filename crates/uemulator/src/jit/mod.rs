@@ -73,6 +73,15 @@ mod reloc;
         target_arch = "wasm32"
     )
 ))]
+pub(crate) mod transitions;
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
 mod vector;
 
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]

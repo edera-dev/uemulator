@@ -61,6 +61,7 @@ use super::native::{
     RETURN_STACK_WRAP_MASK, ResolveTarget,
 };
 use super::reloc::RelocTarget;
+use super::transitions::{self, ExitSource, Transition};
 use super::vector::{
     AESDEC_OPCODE, AESENC_OPCODE, AESENCLAST_OPCODE, CompareRelation, ConvertForm, ConvertOp,
     CryptoForm, CryptoOp, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED, ElementShift,
@@ -858,7 +859,7 @@ pub(crate) struct Gen<'a> {
     /// Taken sides of conditional branches before the last instruction, emitted out of line
     /// by `emit_slows`: (label, target, retired, `prepaid_insns` at the branch, the deferred
     /// flag record there).
-    side_exits: Vec<(Label, u64, u32, u32, Option<PendingFlags>)>,
+    side_exits: Vec<(Label, u64, u64, u32, u32, Option<PendingFlags>)>,
     live: Option<LiveFlags>,
     /// The guest's current flag record when it is not in `Cpu` yet (`PendingFlags`). Only an
     /// instruction `keeps_pending_flags` accepts runs with one; every other is preceded by a
@@ -1115,7 +1116,26 @@ impl<'a> Gen<'a> {
             return;
         }
         self.pay_icount(retired);
+        // Only indirect exits come here when chaining: fixed ones go through `fixed_exit`.
+        self.count_transition(Transition::StubIndirect);
         self.asm.b_abs(self.addrs.chain);
+    }
+
+    /// One more of `kind` (`jit::transitions`), with the `jit-stats` feature; nothing without.
+    /// Uses x16 and x17 only, and leaves NZCV alone.
+    fn count_transition(&mut self, kind: Transition) {
+        super::arch::count_transition(&mut self.asm, kind);
+    }
+
+    /// `count_transition` for an exit to the fixed page offset `target` by the instruction
+    /// that ends at `next_rip`.
+    fn count_exit(&mut self, source: ExitSource, next_rip: u64, target: u64) {
+        self.count_transition(transitions::fixed_exit_kind(
+            source,
+            self.entry_rip,
+            next_rip,
+            target,
+        ));
     }
 
     /// Charges `Cpu::icount` for the `retired` instructions of this block that are not paid yet,
@@ -1155,6 +1175,7 @@ impl<'a> Gen<'a> {
         if target >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
             self.link_slot(target, None);
             self.rip_to(1, target);
+            self.count_transition(Transition::StubSamePage);
             self.asm.b_abs(self.addrs.chain);
             return;
         }
@@ -1162,6 +1183,7 @@ impl<'a> Gen<'a> {
         if self.addrs.chain != 0 {
             self.checked_link(target);
         }
+        self.count_transition(Transition::StubCrossPage);
         self.asm.b_abs(self.addrs.chain);
     }
 
@@ -1213,6 +1235,7 @@ impl<'a> Gen<'a> {
     /// entry's landing if it was pushed for this rip, else the chain stub. `icount` is paid
     /// first, as for any chained exit: the landing and the stub both expect it.
     fn return_exit(&mut self, retired: u32) {
+        self.count_transition(Transition::Indirect);
         if self.addrs.chain == 0 {
             self.chain_exit(retired);
             return;
@@ -1235,8 +1258,10 @@ impl<'a> Gen<'a> {
         self.asm.str(top, ring, RETURN_STACK_TOP_OFFSET);
         self.asm.cmp(return_rip, 1, true);
         self.asm.b_cond(NE, miss);
+        self.count_transition(Transition::ReturnStackHit);
         self.asm.br_to_generated(landing_address);
         self.asm.bind(miss);
+        self.count_transition(Transition::StubIndirect);
         self.asm.b_abs(self.addrs.chain);
     }
 
@@ -1253,6 +1278,7 @@ impl<'a> Gen<'a> {
         let (entry, page, value, expected) = (2, 3, 4, 5);
         let resolved = (self.resolve)(next_rip);
         let Some(target) = resolved else {
+            self.count_transition(Transition::StubIndirect);
             self.asm.b_abs(self.addrs.chain);
             return;
         };
@@ -1275,6 +1301,7 @@ impl<'a> Gen<'a> {
         self.link_slot(next_rip, Some(target.phys_page));
         self.cross_page_words.push((self.links.len() - 1, word));
         self.asm.bind(elsewhere);
+        self.count_transition(Transition::StubIndirect);
         self.asm.b_abs(self.addrs.chain);
     }
 
@@ -2051,12 +2078,13 @@ impl<'a> Gen<'a> {
         }
         let side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
-        for (label, target, retired, prepaid, flags) in side_exits {
+        for (label, target, next_rip, retired, prepaid, flags) in side_exits {
             self.asm.bind(label);
             self.pending_flags = flags;
             self.flush_flags();
             // Pay as the branch would have: helpers after it may have prepaid more.
             self.prepaid_insns = prepaid;
+            self.count_exit(ExitSource::Branch, next_rip, target);
             self.chain_to(target, retired);
         }
         self.prepaid_insns = prepaid_at_end;
@@ -4515,6 +4543,7 @@ impl<'a> Gen<'a> {
         let done = self.asm.label();
         self.asm.ldrb(SCRATCH_A, CPU, LAZY_OP_OFFSET);
         self.asm.cbz(SCRATCH_A, done, false);
+        self.count_transition(Transition::Materialization);
         self.asm.mov(0, CPU);
         self.call(self.addrs.materialize_flags);
         self.asm.bind(done);
@@ -4949,6 +4978,7 @@ impl<'a> Gen<'a> {
             Some(CondMap::Always) => self.asm.b(taken),
             Some(CondMap::Never) => {}
             None => {
+                self.count_transition(Transition::LazyCondition);
                 let resume = self.asm.label();
                 if let Some(CondMap::Cond(host_condition)) = cond_map(FlagKind::Sub, condition) {
                     let generic = self.asm.label();
@@ -4992,6 +5022,7 @@ impl<'a> Gen<'a> {
             self.side_exits.push((
                 taken,
                 target,
+                next_rip,
                 retired,
                 self.prepaid_insns,
                 self.pending_flags,
@@ -4999,8 +5030,10 @@ impl<'a> Gen<'a> {
             return;
         }
         if self.addrs.chain != 0 {
+            self.count_exit(ExitSource::FallThrough, next_rip, next_rip);
             self.fixed_exit(next_rip);
             self.asm.bind(taken);
+            self.count_exit(ExitSource::Branch, next_rip, target);
             self.fixed_exit(target);
         } else {
             self.chain_to(next_rip, retired);
@@ -5562,12 +5595,14 @@ impl<'a> Gen<'a> {
                         self.store_gpr(RSP, ADDRESS);
                         self.push_return(next_rip);
                         self.asm.mov(1, SAVED_OPERAND);
+                        self.count_transition(Transition::Indirect);
                         self.chain_exit(retired);
                         self.inlined += 1;
                         return true;
                     }
                     4 => {
                         self.asm.mov(1, VALUE);
+                        self.count_transition(Transition::Indirect);
                         self.chain_exit(retired);
                         self.inlined += 1;
                         return true;
@@ -5853,7 +5888,9 @@ impl<'a> Gen<'a> {
             }
             // jmp rel32 / rel8
             0xe9 | 0xeb => {
-                self.chain_to(next_rip.wrapping_add(insn.imm as u64), retired);
+                let target = next_rip.wrapping_add(insn.imm as u64);
+                self.count_exit(ExitSource::Jump, next_rip, target);
+                self.chain_to(target, retired);
                 self.inlined += 1;
                 return true;
             }
@@ -5880,6 +5917,7 @@ impl<'a> Gen<'a> {
                 // (`LinkSite::unchecked`), and the slot that a push into the target's page just
                 // unlinked may still be fetched as it was: nothing ran an `isb` on this core.
                 self.smc_check(insn_index, target);
+                self.count_exit(ExitSource::Call, next_rip, target);
                 self.chain_to(target, retired);
                 self.inlined += 1;
                 return true;
@@ -8808,6 +8846,7 @@ impl<'a> Gen<'a> {
             }
         }
         self.flush_flags();
+        self.count_exit(ExitSource::FallThrough, end_rip, end_rip);
         self.chain_to(end_rip, count as u32);
         self.emit_slows();
     }
