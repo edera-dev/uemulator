@@ -97,6 +97,32 @@ fn every_form_between_registers_matches_the_interpreter() {
     }
 }
 
+/// The forms `FORMS` leaves out, which a host without SSSE3 or SSE4.1 (or a guest form the lane
+/// engine does not claim) sends to `whole_vector`: pshuflw and pshufhw (F2/F3), pblendw,
+/// movhlps and movlhps, and SSE2 integer instructions between registers and from memory.
+#[test]
+fn prefixed_blend_move_and_integer_forms_match_the_interpreter() {
+    let cases: &[&[u8]] = &[
+        &[0xf2, 0x0f, 0x70, 0xca, 0x1b],       // pshuflw xmm1, xmm2, 0x1b
+        &[0xf3, 0x45, 0x0f, 0x70, 0xc1, 0x93], // pshufhw xmm8, xmm9, 0x93
+        &[0xf2, 0x0f, 0x70, 0x0b, 0x39],       // pshuflw xmm1, [rbx], 0x39
+        &[0x66, 0x0f, 0x3a, 0x0e, 0xca, 0xa5], // pblendw xmm1, xmm2, 0xa5
+        &[0x66, 0x44, 0x0f, 0x3a, 0x0e, 0x5b, 0x10, 0x3c], // pblendw xmm11, [rbx+16], 0x3c
+        &[0x0f, 0x12, 0xca],                   // movhlps xmm1, xmm2
+        &[0x41, 0x0f, 0x16, 0xdc],             // movlhps xmm3, xmm12
+        &[0x66, 0x0f, 0xd4, 0xca],             // paddq xmm1, xmm2
+        &[0x66, 0x0f, 0xd8, 0xdc],             // psubusb xmm3, xmm4
+        &[0x66, 0x44, 0x0f, 0xf5, 0x6b, 0x20], // pmaddwd xmm13, [rbx+32]
+        &[0x66, 0x0f, 0xd1, 0xc1],             // psrlw xmm0, xmm1
+        &[0x66, 0x0f, 0x63, 0xe5],             // packsswb xmm4, xmm5
+        &[0x66, 0x0f, 0xf6, 0xf7],             // psadbw xmm6, xmm7
+    ];
+    for &case in cases {
+        check_with(&with_hlt(case.to_vec()), sse_setup);
+    }
+    check_with(&with_hlt(cases.concat()), sse_setup);
+}
+
 #[test]
 fn every_immediate_of_pshufd_palignr_and_sha1rnds4() {
     // One snippet per immediate: chained, the palignr counts past 31 would zero every register
