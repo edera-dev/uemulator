@@ -19,7 +19,11 @@ use super::native::{
 use super::transitions::{self, Transition};
 use crate::cpu::decode::Insn;
 use crate::cpu::flags::{AF, ARITH, CF, LazyFlagsOp, OF, PF, RESERVED_ONE, SF, ZF};
-use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TlbEntry};
+use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
+
+/// The exec entry of a slot is `TLB_EXEC_OFFSET` past its data entry, which the exec probes add
+/// to the entry address with one `add_imm_lsl12`.
+const TLB_EXEC_PAGES: u32 = (TLB_EXEC_OFFSET >> 12) as u32;
 
 pub(crate) use super::emit::Addrs;
 
@@ -642,8 +646,9 @@ fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     asm.lsr_imm(entry, CHAIN_RIP, PAGE_SHIFT);
     assert!(asm.and_imm(entry, entry, TLB_SLOT_MASK, true));
     asm.add_lsl(entry, TLB_BASE, entry, TLB_ENTRY_SHIFT);
+    asm.add_imm_lsl12(entry, entry, TLB_EXEC_PAGES);
     assert!(asm.and_imm(page, CHAIN_RIP, !PAGE_OFFSET_MASK, true));
-    asm.ldr(tag, entry, offset_of!(TlbEntry, tag_x) as u32);
+    asm.ldr(tag, entry, offset_of!(TlbEntry, tag) as u32);
     asm.cmp(page, tag, true);
     asm.b_cond(a64::NE, miss);
     // phys = rip + addend - ram_base, with the vCPU's code tag ORed in (`Cpu::chain_phys_bias`)
@@ -707,8 +712,9 @@ fn cross_page_check(asm: &mut Asm) -> u64 {
     asm.lsr_imm(entry, TARGET, PAGE_SHIFT);
     assert!(asm.and_imm(entry, entry, TLB_SLOT_MASK, true));
     asm.add_lsl(entry, TLB_BASE, entry, TLB_ENTRY_SHIFT);
+    asm.add_imm_lsl12(entry, entry, TLB_EXEC_PAGES);
     assert!(asm.and_imm(page, TARGET, !PAGE_OFFSET_MASK, true));
-    asm.ldr(value, entry, offset_of!(TlbEntry, tag_x) as u32);
+    asm.ldr(value, entry, offset_of!(TlbEntry, tag) as u32);
     asm.cmp(page, value, true);
     asm.b_cond(a64::NE, done);
     asm.ldr(value, entry, offset_of!(TlbEntry, addend) as u32);

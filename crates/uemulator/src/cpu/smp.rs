@@ -302,10 +302,10 @@ impl Cpu {
         // The TLB SVM parked comes back without a refill, so it is revoked too.
         let page_has_code = self.page_has_code.clone();
         self.for_each_filled_tlb_entry(|entry| {
-            if entry.tag_w != TLB_TAG_INVALID
+            if entry.takes_stores()
                 && page_has_code.get_or_zero(super::mem::write_tag_page(entry, ram_base)) != 0
             {
-                entry.tag_w = TLB_TAG_INVALID;
+                entry.revoke_stores();
             }
         });
     }

@@ -306,7 +306,9 @@ mod tlb {
 
     fn write_tag_of(h: &Harness, linear: u64, user: bool) -> u64 {
         let index = (linear >> 12) as usize % TLB_ENTRIES_PER_MODE;
-        h.cpu.tlb[index + user as usize * TLB_ENTRIES_PER_MODE].tag_w
+        h.cpu
+            .tlb_view(index + user as usize * TLB_ENTRIES_PER_MODE)
+            .tag_w
     }
 
     #[test]

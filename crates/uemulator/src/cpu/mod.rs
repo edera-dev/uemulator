@@ -296,25 +296,81 @@ pub(crate) struct DescriptorTable {
     pub limit: u16,
 }
 
-/// One slot of the direct-mapped soft TLB.
+/// One entry of the direct-mapped soft TLB, 16 bytes: a tag and the addend. `Cpu::tlb` keeps a
+/// data entry (reads and writes) and an exec entry (fetches) per slot, in separate arrays
+/// (`TLB_EXEC_OFFSET`), so the inline load and store probes only ever touch the data half: 64 KiB
+/// per privilege, half of what one 32-byte entry with three tags took, which leaves more of the
+/// host's L1 to the guest's own data (`docs/plans/47-host-mmu.md`).
 ///
-/// Each tag is the page-aligned linear address (or `TLB_TAG_INVALID`) for which that kind of
-/// access is allowed, so a single compare proves both the translation and the permission.
-/// `tag_w` is additionally withheld for pages whose PTE is not yet dirty and for pages that
-/// hold translated code, which forces those stores through the slow path. MMIO and
-/// out-of-RAM pages are never cached. `addend` is the host address of the page minus its
-/// linear address (wrapping), so `host_ptr = la + addend`.
+/// A valid tag is the page-aligned linear address with the rights in its low bits: no bits for a
+/// page that can be read and written, `TLB_TAG_READ_ONLY`, or `TLB_TAG_SHADOW_STACK` for a
+/// shadow-stack page. So a read hits when `(tag ^ address) >> PAGE_SHIFT == 0`, and a store when
+/// `tag == page` exactly; an exec tag is the plain page. Writes are withheld for pages whose PTE
+/// is not yet dirty, for pages that hold translated code and while the dirty log wants the page
+/// marked, which sends those stores through the slow path. MMIO and out-of-RAM pages are never
+/// cached. `addend` is the host address of the page minus its linear address (wrapping), so
+/// `host_ptr = la + addend`.
 ///
-/// The JIT's inline probes read the fields by `offset_of!`, with a 32-byte stride; the aarch64
-/// one (`tlb_probe` in `jit/emit.rs`) also loads `[tag_r, addend]` for a load and
-/// `[addend, tag_w]` for a store with one `ldp`, so those three stay adjacent in that order.
-#[derive(Clone, Copy)]
+/// An empty entry's tag (`TlbEntry::empty`) has all the rights bits set and a page number whose
+/// slot bits differ from the slot it sits in and from the next one: the read comparison ignores
+/// the low bits and compares the page of an access's last byte, which for an access that
+/// straddles is in the next slot, so an empty tag must differ above the low bits from both. A
+/// constant would match some address (one past the canonical range included, which would then
+/// reach the host at `la + 0`).
+///
+/// Both entries of a slot hold the same page or are empty: the per-slot bits (`tlb_global`,
+/// `tlb_large`, `tlb_needs_ac`) describe the slot, so a fill writes both from one walk.
+///
+/// The JIT's inline probes read the fields by `offset_of!` with a 16-byte stride; the aarch64
+/// one (`tlb_probe` in `jit/emit.rs`) loads `[tag, addend]` with one `ldp`, so they stay adjacent
+/// in that order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub(crate) struct TlbEntry {
-    pub tag_r: u64,
+    pub tag: u64,
     pub addend: u64,
-    pub tag_w: u64,
-    pub tag_x: u64,
+}
+
+impl TlbEntry {
+    /// The empty entry for slot `slot` (either half, data or exec): see the type. Flipping the
+    /// top slot bit names a slot that is neither this one nor the next.
+    pub(crate) const fn empty(slot: usize) -> TlbEntry {
+        let foreign_slot = (slot ^ (TLB_ENTRIES_PER_MODE >> 1)) & (TLB_ENTRIES_PER_MODE - 1);
+        TlbEntry {
+            tag: (foreign_slot as u64) << PAGE_SHIFT | PAGE_OFFSET_MASK,
+            addend: 0,
+        }
+    }
+
+    /// The page this entry maps, if it maps one.
+    pub(crate) fn page(&self) -> Option<u64> {
+        (self.tag & PAGE_OFFSET_MASK != PAGE_OFFSET_MASK).then_some(self.tag & !PAGE_OFFSET_MASK)
+    }
+
+    /// A data entry lets a load of `page` (an address indexing this entry's slot) through.
+    #[inline]
+    pub(crate) fn reads(&self, page: u64) -> bool {
+        self.tag & !PAGE_OFFSET_MASK == page
+    }
+
+    /// A data entry lets an ordinary store to `page` through; an exec entry, a fetch.
+    #[inline]
+    pub(crate) fn writes(&self, page: u64) -> bool {
+        self.tag == page
+    }
+
+    /// A data entry lets an ordinary store or a shadow-stack access through: the page whose
+    /// stores `Cpu::revoke_write_tags_for` has to stop.
+    pub(crate) fn takes_stores(&self) -> bool {
+        self.tag & PAGE_OFFSET_MASK == 0 || self.tag & PAGE_OFFSET_MASK == TLB_TAG_SHADOW_STACK
+    }
+
+    /// Takes away the stores `takes_stores` lets through, keeping reads.
+    pub(crate) fn revoke_stores(&mut self) {
+        if self.takes_stores() {
+            self.tag = self.tag & !PAGE_OFFSET_MASK | TLB_TAG_READ_ONLY;
+        }
+    }
 }
 
 /// How many 2 MiB leaves `Cpu::large_pages` remembers, direct-mapped by 2 MiB region
@@ -411,20 +467,28 @@ pub(crate) const LARGE_PAGE_EMPTY: LargePage = LargePage {
     shadow_stack: false,
 };
 
-/// Never equals a page-aligned address, so an empty tag always misses.
+/// What `Cpu::tlb_view` shows for a kind of access the entry does not allow.
+#[cfg(test)]
 pub(crate) const TLB_TAG_INVALID: u64 = u64::MAX;
-/// Bit 0 of a write tag that only shadow-stack accesses (`cet.rs`) may use: the page is a
-/// shadow-stack page of the TLB half's privilege, RAM-backed and holding no translated code.
-/// Ordinary stores compare `tag_w` with a page-aligned address, which never has the bit, so they
-/// miss and walk into the #PF a read-only page gives; shadow-stack pushes and pops (including the
-/// JIT's inline `call` and `ret`) compare with the page plus this bit and skip the walk.
+/// Low bit of a data tag (`TlbEntry`) whose page is a shadow-stack page (`cet.rs`) of the TLB
+/// half's privilege, RAM-backed and holding no translated code. Ordinary stores compare the tag
+/// with a page-aligned address, which never has the bit, so they miss and walk into the #PF a
+/// read-only page gives; shadow-stack pushes and pops (including the JIT's inline `call` and
+/// `ret`) compare with the page plus this bit and skip the walk. Ordinary reads ignore it: a
+/// shadow-stack page is readable at the privilege that fills it.
 pub(crate) const TLB_TAG_SHADOW_STACK: u64 = 1;
-pub(crate) const TLB_EMPTY: TlbEntry = TlbEntry {
-    tag_r: TLB_TAG_INVALID,
-    tag_w: TLB_TAG_INVALID,
-    tag_x: TLB_TAG_INVALID,
-    addend: 0,
-};
+/// Low bit of a data tag whose page reads may use but stores may not.
+pub(crate) const TLB_TAG_READ_ONLY: u64 = 2;
+
+/// `Cpu::tlb_view`: the old three-tag shape of a slot, for tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TlbView {
+    pub tag_r: u64,
+    pub tag_w: u64,
+    pub tag_x: u64,
+    pub addend: u64,
+}
 
 /// Permissions of a page-walk result, ANDed across all levels (`walk` in `mem.rs`). They are
 /// not stored in `TlbEntry`; `translate` folds them into the per-access tags. Sixteen bits: the
@@ -496,6 +560,18 @@ pub(crate) const TLB_INDEX_BITS: usize = 12;
 /// separate because the same page can be accessible to one privilege and not the other, and a
 /// CPL change then only has to swap `tlb_active_base` instead of flushing.
 pub(crate) const TLB_ENTRIES_PER_MODE: usize = 1 << TLB_INDEX_BITS;
+/// Bytes from a slot's data entry to its exec entry in `Cpu::tlb`: each half is the data
+/// entries followed by the exec entries, so the offset is the same in both halves.
+pub(crate) const TLB_EXEC_OFFSET: usize = TLB_ENTRIES_PER_MODE * core::mem::size_of::<TlbEntry>();
+/// Bytes of one privilege's half of `Cpu::tlb`, data and exec entries.
+pub(crate) const TLB_HALF_BYTES: usize = 2 * TLB_EXEC_OFFSET;
+/// Entries in `Cpu::tlb`: data and exec, for each privilege.
+pub(crate) const TLB_LEN: usize = 4 * TLB_ENTRIES_PER_MODE;
+
+/// A fresh `Cpu::tlb` (or SVM's parked one), every entry empty.
+pub(crate) fn empty_tlb() -> Vec<TlbEntry> {
+    (0..TLB_LEN).map(TlbEntry::empty).collect()
+}
 
 /// Length of `Cpu::tlb_filled`: a bit for each slot of both halves.
 pub(crate) const TLB_FILLED_WORDS: usize = 2 * TLB_ENTRIES_PER_MODE / u64::BITS as usize;
@@ -733,8 +809,9 @@ pub(crate) struct Cpu {
     /// Host address of `ram[0]`.
     #[snapshot(skip)]
     pub ram_base: u64,
-    /// Two halves of `TLB_ENTRIES_PER_MODE` entries, supervisor then user. Fixed size, so its
-    /// address is stable for `tlb_active_base`.
+    /// Two halves, supervisor then user, each `TLB_ENTRIES_PER_MODE` data entries and as many exec
+    /// entries (`TlbEntry`, `TLB_EXEC_OFFSET`). Fixed size, so its address is stable for
+    /// `tlb_active_base`. Indexed through `tlb_data_index`/`tlb_exec_index` by slot.
     #[snapshot(skip)]
     pub tlb: Vec<TlbEntry>,
     /// One bit per `tlb` slot that may hold something: `flush_tlb` empties only those, since a
@@ -1203,7 +1280,7 @@ impl Cpu {
             software_interrupt_start: None,
             devices_waiting_as_of: None,
             ram,
-            tlb: vec![TLB_EMPTY; 2 * TLB_ENTRIES_PER_MODE],
+            tlb: empty_tlb(),
             tlb_filled: vec![0; TLB_FILLED_WORDS],
             tlb_global: vec![0; TLB_FILLED_WORDS],
             tlb_large: vec![0; TLB_FILLED_WORDS],
@@ -1301,9 +1378,8 @@ impl Cpu {
     /// Switches the privilege level and the TLB half that goes with it.
     pub fn set_cpl(&mut self, cpl: u8) {
         self.cpl = cpl;
-        let user_half_offset = TLB_ENTRIES_PER_MODE * core::mem::size_of::<TlbEntry>();
         self.tlb_active_base =
-            self.tlb.as_ptr() as u64 + (cpl == USER_CPL) as u64 * user_half_offset as u64;
+            self.tlb.as_ptr() as u64 + (cpl == USER_CPL) as u64 * TLB_HALF_BYTES as u64;
         self.pmu_mode_changed();
     }
 
@@ -2325,8 +2401,8 @@ mod cpu_tests {
         #[test]
         fn caches_and_counters_start_empty() {
             let h = harness();
-            assert_eq!(h.cpu.tlb.len(), 2 * TLB_ENTRIES_PER_MODE);
-            assert!(h.cpu.tlb.iter().all(|entry| entry.tag_r == TLB_TAG_INVALID
+            assert_eq!(h.cpu.tlb.len(), TLB_LEN);
+            assert!(h.cpu.tlb_views().all(|entry| entry.tag_r == TLB_TAG_INVALID
                 && entry.tag_w == TLB_TAG_INVALID
                 && entry.tag_x == TLB_TAG_INVALID));
             assert_eq!(h.cpu.decode_cache.len(), DECODE_CACHE_ENTRIES);
@@ -2428,10 +2504,37 @@ mod cpu_tests {
 
         #[test]
         fn tlb_entry_layout_is_what_the_jit_hardcodes() {
-            assert_eq!(core::mem::size_of::<TlbEntry>(), 32);
-            assert_eq!(core::mem::offset_of!(TlbEntry, tag_r), 0);
+            assert_eq!(core::mem::size_of::<TlbEntry>(), 16);
+            assert_eq!(core::mem::offset_of!(TlbEntry, tag), 0);
             assert_eq!(core::mem::offset_of!(TlbEntry, addend), 8);
-            assert_eq!(core::mem::offset_of!(TlbEntry, tag_w), 16);
+            assert_eq!(TLB_EXEC_OFFSET, 0x10000);
+        }
+
+        #[test]
+        fn an_empty_entry_misses_every_address_of_its_slot() {
+            for slot in [0, 1, 0x7ff, TLB_ENTRIES_PER_MODE - 1, TLB_ENTRIES_PER_MODE] {
+                let empty = TlbEntry::empty(slot);
+                assert_eq!(empty.page(), None);
+                let index = (slot % TLB_ENTRIES_PER_MODE) as u64;
+                let below_the_tag = ((TLB_ENTRIES_PER_MODE as u64) << PAGE_SHIFT) - 1;
+                // The ends of both canonical halves, with 4 and 5 paging levels, and the
+                // non-canonical address just above the lower half.
+                for high in [
+                    0,
+                    0x7fff_ffff_f000_0000,
+                    0x0000_8000_0000_0000,
+                    !0 << 47,
+                    !0 << 56,
+                ] {
+                    let page = high & !below_the_tag | index << PAGE_SHIFT;
+                    // The page an access that starts in this slot ends in, straddling or not.
+                    for last_page in [page, page.wrapping_add(PAGE_SIZE)] {
+                        assert!(!empty.reads(last_page), "{slot} {last_page:#x}");
+                        assert!(!empty.writes(last_page), "{slot} {last_page:#x}");
+                        assert!(!empty.writes(last_page | TLB_TAG_SHADOW_STACK));
+                    }
+                }
+            }
         }
 
         #[test]
@@ -3822,7 +3925,7 @@ mod tests {
         assert_eq!(CR0_PG | CR0_NE | CR0_ET | CR0_MP | CR0_PE, 0x8000_0033);
         assert_eq!(EFER_LMA | EFER_LME, 0x500);
         assert_eq!(CR4_PAE, 0x20);
-        assert_eq!(core::mem::size_of::<TlbEntry>(), 32);
+        assert_eq!(core::mem::size_of::<TlbEntry>(), 16);
     }
 }
 

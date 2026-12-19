@@ -402,6 +402,8 @@ const SIB_NO_INDEX: u8 = 4;
 const WIDE_FORM: u8 = 1;
 /// Low bits of the `op r/m, r` ALU opcodes: the 64/32-bit "r/m is the destination" form.
 const ALU_RM_REG: u8 = WIDE_FORM;
+/// Low bits of the `op r, r/m` ALU opcodes: the 64/32-bit "r is the destination" form.
+const ALU_REG_RM: u8 = 3;
 
 /// ModRM.reg extensions of the unary group (`f6`/`f7`) and the inc/dec group (`fe`/`ff`).
 const UNARY_TEST: u8 = 0;
@@ -1434,6 +1436,11 @@ impl Asm {
         self.code.push(count);
     }
 
+    /// 64-bit `op r, [m]` for ADD/OR/AND/SUB/XOR/CMP (the `op r, r/m` forms).
+    pub fn alu_rm(&mut self, op: u8, r: u8, m: Mem) {
+        self.op_rm(false, true, false, &[op << 3 | ALU_REG_RM], r, m);
+    }
+
     /// 64-bit `cmp [m], r`.
     pub fn cmp_mr(&mut self, m: Mem, r: u8) {
         self.op_rm(false, true, false, &[0x39], r, m);
@@ -1585,6 +1592,22 @@ mod tests {
         assert_eq!(run(|a| a.shift_ri(SHL, RAX, 4, true), 3, 0), 48);
         assert_eq!(run(|a| a.shift_ri(SHR, RAX, 4, true), 0xf0, 0), 0xf);
         assert_eq!(run(|a| a.lea(RAX, mem_idx(RAX, RCX, 3, -2)), 100, 5), 138);
+    }
+
+    #[test]
+    fn arithmetic_with_a_memory_source() {
+        let words = [0xff00u64, 0x0ff0];
+        let address = words.as_ptr() as u64;
+        let into_rax = |op, register, offset| {
+            move |a: &mut Asm| {
+                a.mov_rr(register, RCX, true);
+                a.alu_rm(op, register, mem(RAX, offset));
+                a.mov_rr(RAX, register, true);
+            }
+        };
+        assert_eq!(run(into_rax(XOR, RCX, 8), address, 0x00ff), 0x0f0f);
+        assert_eq!(run(into_rax(XOR, R8, 0), address, 0x0ff0), 0xf0f0);
+        assert_eq!(run(into_rax(ADD, R9, 8), address, 1), 0x0ff1);
     }
 
     #[test]

@@ -68,7 +68,7 @@ use crate::cpu::flags::{
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{
     CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_FS, SEG_GS,
-    SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE, TLB_TAG_SHADOW_STACK, TlbEntry,
+    SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
 // Offsets into `Cpu` baked into generated code; see the same list in `emit_x64.rs`. They come from
@@ -198,10 +198,15 @@ const _: () = assert!(LazyFlagsOp::Eflags as u8 == 0);
 const _: () = assert!(offset_of!(Cpu, lazy_size) == offset_of!(Cpu, lazy_op) + 1);
 const _: () = assert!(offset_of!(Cpu, gpr) == 0 || offset_of!(Cpu, gpr) < 1 << 16);
 
-const TLB_TAG_READ: u32 = offset_of!(TlbEntry, tag_r) as u32;
-const TLB_TAG_EXEC: u32 = offset_of!(TlbEntry, tag_x) as u32;
-const TLB_TAG_WRITE: u32 = offset_of!(TlbEntry, tag_w) as u32;
+// `TLB_TAG_READ` and `TLB_TAG_WRITE` name the comparison `tlb_probe` makes on the one data tag
+// (`TlbEntry`): a read ignores the tag's rights bits, a store needs the bare page.
+const TLB_TAG_READ: u32 = 0;
+const TLB_TAG_WRITE: u32 = 1;
+const TLB_TAG: u32 = offset_of!(TlbEntry, tag) as u32;
 const TLB_ADDEND: u32 = offset_of!(TlbEntry, addend) as u32;
+/// A slot's exec entry is `TLB_EXEC_OFFSET` past its data entry.
+const TLB_TAG_EXEC: u32 = (TLB_EXEC_OFFSET + offset_of!(TlbEntry, tag)) as u32;
+const TLB_ADDEND_EXEC: u32 = (TLB_EXEC_OFFSET + offset_of!(TlbEntry, addend)) as u32;
 const TLB_ENTRY_SHIFT: i32 = size_of::<TlbEntry>().trailing_zeros() as i32;
 const _: () = assert!(size_of::<TlbEntry>().is_power_of_two());
 
@@ -3946,13 +3951,15 @@ impl<'a> Gen<'a> {
     /// (and selects that entry in `SLOT`). Mirrors the fast path of `Cpu::mem_read`/`mem_write`:
     /// the entry is picked by the first byte's page, so an access that crosses a page never
     /// matches (the next page maps to a different slot) and takes the slow path, which splits it.
-    /// `TLB_TAG_INVALID` has low bits set, so it never equals a page-aligned value.
-    fn tlb_probe(&mut self, size: u8, tag_offset: u32) {
-        self.tlb_probe_tagged(size, tag_offset, 0);
+    /// A load hits when the tag names that page, a store when it is the bare page (`TlbEntry`);
+    /// an empty tag differs from every address of its slot and the next (`TlbEntry::empty`).
+    /// `kind` is `TLB_TAG_READ` or `TLB_TAG_WRITE`.
+    fn tlb_probe(&mut self, size: u8, kind: u32) {
+        self.tlb_probe_tagged(size, kind, 0);
     }
 
-    /// `tlb_probe` for a tag that is the page plus `tag_bits` (`TLB_TAG_SHADOW_STACK`).
-    fn tlb_probe_tagged(&mut self, size: u8, tag_offset: u32, tag_bits: u64) {
+    /// `tlb_probe` for a store whose tag is the page plus `tag_bits` (`TLB_TAG_SHADOW_STACK`).
+    fn tlb_probe_tagged(&mut self, size: u8, kind: u32, tag_bits: u64) {
         self.c
             .local_get(ADDR)
             .i64_const(PAGE_SHIFT)
@@ -3967,11 +3974,21 @@ impl<'a> Gen<'a> {
             .local_set(SLOT);
         self.c
             .local_get(SLOT)
-            .mem(op::I64_LOAD, tag_offset)
+            .mem(op::I64_LOAD, TLB_TAG)
             .local_get(ADDR);
         if size > 1 {
             self.c.i64_const(size as i64 - 1).op(op::I64_ADD);
         }
+        if kind == TLB_TAG_READ && tag_bits == 0 {
+            // Any rights bits let a read through: equal above the page offset is a hit.
+            self.c
+                .op(op::I64_XOR)
+                .i64_const(PAGE_SHIFT)
+                .op(op::I64_SHR_U)
+                .op(op::I64_EQZ);
+            return;
+        }
+        debug_assert_eq!(kind, TLB_TAG_WRITE, "a tagged probe is a store's");
         self.c.i64_const(PAGE_MASK_NEG).op(op::I64_AND);
         if tag_bits != 0 {
             self.c.i64_const(tag_bits as i64).op(op::I64_OR);
@@ -9043,7 +9060,7 @@ fn straddler_check(
     // the second page's physical page number against the one kept above the block index
     c.local_get(next_page)
         .local_get(tlb_entry)
-        .mem(op::I64_LOAD, TLB_ADDEND)
+        .mem(op::I64_LOAD, TLB_ADDEND_EXEC)
         .op(op::I64_ADD)
         .local_get(CPU)
         .mem(op::I64_LOAD, RAM_BASE)
@@ -9151,7 +9168,7 @@ pub(crate) fn compile_chain_stub(tables: &ChainTables, link: bool) -> Vec<u8> {
     // phys = rip + addend - ram_base, with the vCPU's code tag ORed in (`Cpu::chain_phys_bias`)
     c.local_get(stub_rip)
         .local_get(tlb_entry)
-        .mem(op::I64_LOAD, TLB_ADDEND)
+        .mem(op::I64_LOAD, TLB_ADDEND_EXEC)
         .op(op::I64_ADD)
         .local_get(CPU)
         .mem(op::I64_LOAD, CHAIN_PHYS_BIAS)

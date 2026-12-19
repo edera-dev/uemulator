@@ -83,7 +83,7 @@ use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE};
 use crate::cpu::{
     Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_FS, SEG_GS, SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE,
-    TLB_TAG_SHADOW_STACK, TlbEntry,
+    TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
 // Byte offsets into the `#[repr(C)]` `Cpu` and `TlbEntry`, burned into the generated code.
@@ -194,13 +194,18 @@ const _: () = assert!(SHADOW_STACK_ON_OFFSET < 4096 && SSP_OFFSET < 32 * 1024);
 /// Bytes a near call pushes on the shadow stack in 64-bit mode, the only mode compiled.
 const SHADOW_STACK_ENTRY: u32 = 8;
 
-const TLB_TAG_READ_OFFSET: u32 = offset_of!(TlbEntry, tag_r) as u32;
-const TLB_TAG_WRITE_OFFSET: u32 = offset_of!(TlbEntry, tag_w) as u32;
+// `TLB_TAG_READ_OFFSET` and `TLB_TAG_WRITE_OFFSET` name the comparison `tlb_probe` makes on the
+// one data tag (`TlbEntry`): a read ignores the tag's rights bits, a store needs the bare page.
+const TLB_TAG_READ_OFFSET: u32 = 0;
+const TLB_TAG_WRITE_OFFSET: u32 = 1;
+const TLB_TAG_OFFSET: u32 = offset_of!(TlbEntry, tag) as u32;
 const TLB_ADDEND_OFFSET: u32 = offset_of!(TlbEntry, addend) as u32;
-// `tlb_probe` loads a tag and the addend with one `ldp`: `[tag_r, addend]` for a load and
-// `[addend, tag_w]` for a store.
-const _: () = assert!(TLB_ADDEND_OFFSET == TLB_TAG_READ_OFFSET + 8);
-const _: () = assert!(TLB_TAG_WRITE_OFFSET == TLB_ADDEND_OFFSET + 8);
+// `tlb_probe` loads the tag and the addend with one `ldp`.
+const _: () = assert!(TLB_ADDEND_OFFSET == TLB_TAG_OFFSET + 8);
+/// The exec entry of a slot is this far past its data entry: more than a scaled `ldr` reaches,
+/// so the exec probes add it to the entry address first (`add_imm_lsl12`).
+const TLB_EXEC_PAGES: u32 = (TLB_EXEC_OFFSET >> 12) as u32;
+const _: () = assert!(TLB_EXEC_OFFSET.is_multiple_of(1 << 12) && TLB_EXEC_PAGES < 4096);
 /// log2 of the entry size, so an entry address is `base + (index << TLB_ENTRY_SHIFT)`.
 const TLB_ENTRY_SHIFT: u32 = size_of::<TlbEntry>().trailing_zeros();
 const _: () = assert!(size_of::<TlbEntry>().is_power_of_two());
@@ -1355,9 +1360,9 @@ impl<'a> Gen<'a> {
         self.asm.lsr_imm(entry, 1, PAGE_SHIFT);
         assert!(self.asm.and_imm(entry, entry, TLB_SLOT_MASK, true));
         self.asm.add_lsl(entry, TLB_BASE, entry, TLB_ENTRY_SHIFT);
+        self.asm.add_imm_lsl12(entry, entry, TLB_EXEC_PAGES);
         assert!(self.asm.and_imm(page, 1, !PAGE_MASK, true));
-        self.asm
-            .ldr(value, entry, offset_of!(TlbEntry, tag_x) as u32);
+        self.asm.ldr(value, entry, TLB_TAG_OFFSET);
         self.asm.cmp(page, value, true);
         self.asm.b_cond(NE, elsewhere);
         self.asm.ldr(value, entry, TLB_ADDEND_OFFSET);
@@ -1697,12 +1702,13 @@ impl<'a> Gen<'a> {
     ///
     /// This is the same lookup as the first lines of `Cpu::translate`/`mem_read`/`mem_write`:
     /// the slot is `(la >> 12) & (TLB_ENTRIES_PER_MODE - 1)` within the half that `TLB_BASE`
-    /// already points at, and the access hits iff the tag equals the page address. The tag is
-    /// compared against the page of the access's *last* byte while the slot comes from its
-    /// first, so an access that crosses a page never matches and takes the slow path, which
-    /// splits it. Tags are only ever set for validated pages, so non-canonical addresses, MMIO,
-    /// not-present pages, permission failures and (for stores) pages holding translated code
-    /// all miss. `TLB_TAG_INVALID` (all ones) never equals a page-aligned address.
+    /// already points at, and the access hits iff the tag names the page (a load) or is the bare
+    /// page (a store; see `TlbEntry` for the rights bits). The tag is compared against the page
+    /// of the access's *last* byte while the slot comes from its first, so an access that
+    /// crosses a page never matches and takes the slow path, which splits it. Tags are only ever
+    /// set for validated pages, so non-canonical addresses, MMIO, not-present pages, permission
+    /// failures and (for stores) pages holding translated code all miss, and an empty tag
+    /// differs from every address of its slot and the next (`TlbEntry::empty`).
     ///
     /// Nothing here sets the host flags, so a live NZCV survives a fast-path access.
     fn tlb_probe(&mut self, size: u8, tag_offset: u32, slow: Label) {
@@ -1733,15 +1739,31 @@ impl<'a> Gen<'a> {
         self.asm.add_lsl(entry, TLB_BASE, entry, TLB_ENTRY_SHIFT);
         // One `ldp` for the tag and the addend next to it (see `TlbEntry`); the tag replaces the
         // entry address, which nothing needs afterwards.
-        match tag_offset {
-            TLB_TAG_READ_OFFSET => self
-                .asm
-                .ldp_off(tag, addend, entry, TLB_TAG_READ_OFFSET as i32),
-            TLB_TAG_WRITE_OFFSET => self
-                .asm
-                .ldp_off(addend, tag, entry, TLB_ADDEND_OFFSET as i32),
-            _ => unreachable!("a probe reads the read or the write tag"),
+        self.asm.ldp_off(tag, addend, entry, TLB_TAG_OFFSET as i32);
+        if tag_offset == TLB_TAG_READ_OFFSET && tag_bits == 0 {
+            // Any rights bits let a read through: equal above the page offset is a hit. As many
+            // instructions as the store's compare, the shift standing in for its `and`.
+            if size == 1 {
+                self.asm.eor(page, tag, ADDRESS, true);
+            } else {
+                self.asm.add_imm(page, ADDRESS, size as u32 - 1, true);
+                self.asm.eor(page, tag, page, true);
+            }
+            self.asm.lsr_imm(page, page, PAGE_SHIFT);
+            self.asm.cbnz(page, slow, true);
+        } else {
+            debug_assert_eq!(
+                tag_offset, TLB_TAG_WRITE_OFFSET,
+                "a tagged probe is a store's"
+            );
+            self.tlb_store_compare(size, tag, page, slow, tag_bits);
         }
+        self.tlb_probe_alignment(size, slow);
+    }
+
+    /// The store half of `tlb_probe_tagged`: the tag must be exactly the page of the access's
+    /// last byte plus `tag_bits`.
+    fn tlb_store_compare(&mut self, size: u8, tag: u32, page: u32, slow: Label, tag_bits: u64) {
         if size == 1 {
             self.and_constant(page, ADDRESS, !PAGE_MASK);
         } else {
@@ -1754,6 +1776,12 @@ impl<'a> Gen<'a> {
         }
         self.asm.eor(page, tag, page, true);
         self.asm.cbnz(page, slow, true);
+    }
+
+    /// The end of `tlb_probe_tagged`: under `ordered_memory`, the accesses `ldar`/`stlr` cannot
+    /// make go to `slow`.
+    fn tlb_probe_alignment(&mut self, size: u8, slow: Label) {
+        let page = SCRATCH_C;
         if self.ordered_memory && size > 1 && size <= MAX_ORDERED_ACCESS_BYTES {
             // `ldar` and `stlr` fault on a misaligned address, so such an access takes the slow
             // path, where the interpreter's accessor copes with it. Wider (vector) accesses are

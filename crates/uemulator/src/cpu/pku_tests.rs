@@ -249,13 +249,13 @@ mod soft_tlb {
         let slot = TLB_ENTRIES_PER_MODE + (VA >> 12) as usize % TLB_ENTRIES_PER_MODE;
         h.cpu.pkru = pkru_for(KEY, WRITE_DISABLE);
         access(&mut h.cpu, VA, AccessKind::Read, true).unwrap();
-        let entry = h.cpu.tlb[slot];
+        let entry = h.cpu.tlb_view(slot);
         assert_eq!((entry.tag_r, entry.tag_x), (VA, VA));
         assert_eq!(entry.tag_w, TLB_TAG_INVALID);
         h.cpu.flush_tlb();
         h.cpu.pkru = pkru_for(KEY, ACCESS_DISABLE);
         access(&mut h.cpu, VA, AccessKind::Exec, true).unwrap();
-        let entry = h.cpu.tlb[slot];
+        let entry = h.cpu.tlb_view(slot);
         assert_eq!(entry.tag_x, VA, "fetches are not restricted");
         assert_eq!(
             (entry.tag_r, entry.tag_w),
@@ -265,7 +265,7 @@ mod soft_tlb {
         h.cpu.flush_tlb();
         h.cpu.pkru = 0;
         access(&mut h.cpu, VA, AccessKind::Read, true).unwrap();
-        assert_eq!(h.cpu.tlb[slot].tag_w, VA);
+        assert_eq!(h.cpu.tlb_view(slot).tag_w, VA);
     }
 
     #[test]
@@ -273,7 +273,9 @@ mod soft_tlb {
         let (mut h, _tables) = keyed();
         access(&mut h.cpu, VA, AccessKind::Read, true).unwrap();
         h.cpu.set_pkru(0);
-        let entry = h.cpu.tlb[TLB_ENTRIES_PER_MODE + (VA >> 12) as usize % TLB_ENTRIES_PER_MODE];
+        let entry = h
+            .cpu
+            .tlb_view(TLB_ENTRIES_PER_MODE + (VA >> 12) as usize % TLB_ENTRIES_PER_MODE);
         assert_eq!(entry.tag_r, VA);
     }
 }

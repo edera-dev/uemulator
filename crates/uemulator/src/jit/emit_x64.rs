@@ -58,7 +58,7 @@ use crate::cpu::flags::{
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{
     CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, SEG_FS, SEG_GS, Seg, TLB_ENTRIES_PER_MODE,
-    TLB_TAG_SHADOW_STACK, TlbEntry,
+    TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
 // Offsets into `Cpu` baked into generated code. They come from `offset_of!`, so they always match
@@ -554,16 +554,24 @@ const _: () = assert!(size_of::<bool>() == 1);
 const _: () = assert!(size_of::<LazyFlagsOp>() == 1);
 const _: () = assert!(offset_of!(Cpu, lazy_size) == offset_of!(Cpu, lazy_op) + 1);
 
-// `Cpu::translate` indexes `tlb` as `[user << TLB_INDEX_BITS | page_number & (ENTRIES - 1)]`; the
-// inline probe gets the user/supervisor half from `Cpu::tlb_active_base` and only adds the
-// in-half index, scaled by the size of a `TlbEntry` (32 bytes; `Cpu::set_cpl` uses the same
-// scale for its half offset).
-const TLB_TAG_READ: i32 = offset_of!(TlbEntry, tag_r) as i32;
-const TLB_TAG_WRITE: i32 = offset_of!(TlbEntry, tag_w) as i32;
+// `Cpu::translate` finds a page's data entry at `tlb_data_index(slot)`; the inline probe gets the
+// user/supervisor half from `Cpu::tlb_active_base` and only adds the in-half index, scaled by the
+// size of a `TlbEntry` (16 bytes). The exec entry is `TLB_EXEC_OFFSET` further.
+//
+// `TLB_TAG_READ` and `TLB_TAG_WRITE` name the comparison a probe makes on the one data tag:
+// a read ignores the tag's rights bits, a store needs the tag to be the bare page.
+const TLB_TAG_READ: i32 = 0;
+const TLB_TAG_WRITE: i32 = 1;
+const TLB_TAG: i32 = offset_of!(TlbEntry, tag) as i32;
 const TLB_ADDEND: i32 = offset_of!(TlbEntry, addend) as i32;
-const TLB_TAG_EXEC: i32 = offset_of!(TlbEntry, tag_x) as i32;
+const TLB_TAG_EXEC: i32 = (TLB_EXEC_OFFSET + offset_of!(TlbEntry, tag)) as i32;
+const TLB_ADDEND_EXEC: i32 = (TLB_EXEC_OFFSET + offset_of!(TlbEntry, addend)) as i32;
 const TLB_ENTRY_SHIFT: u8 = size_of::<TlbEntry>().trailing_zeros() as u8;
 const _: () = assert!(size_of::<TlbEntry>().is_power_of_two());
+/// The in-half byte offset of a slot's entry is `(la >> TLB_SLOT_SHIFT) & TLB_SLOT_BYTES_MASK`:
+/// one shift and one mask instead of shifting the slot number back up.
+const TLB_SLOT_SHIFT: u8 = PAGE_SHIFT - TLB_ENTRY_SHIFT;
+const TLB_SLOT_BYTES_MASK: i32 = ((TLB_ENTRIES_PER_MODE - 1) << TLB_ENTRY_SHIFT) as i32;
 
 const PAGE_SHIFT: u8 = 12;
 /// Sign-extends to `!0xfff` in a 64-bit `and`.
@@ -1802,16 +1810,14 @@ impl<'a> Gen<'a> {
                 .to_le_bytes(),
         );
         self.a.mov_rr(entry, OPERAND, true);
-        self.a.shift_ri(SHR, entry, PAGE_SHIFT, true);
-        self.a
-            .alu_ri(AND, entry, (TLB_ENTRIES_PER_MODE - 1) as i32, true);
-        self.a.shift_ri(SHL, entry, TLB_ENTRY_SHIFT, true);
+        self.a.shift_ri(SHR, entry, TLB_SLOT_SHIFT, true);
+        self.a.alu_ri(AND, entry, TLB_SLOT_BYTES_MASK, true);
         self.a.alu_rr(ADD, entry, TLB_BASE, true);
         self.a.mov_rr(page, OPERAND, true);
         self.a.alu_ri(AND, page, PAGE_MASK, true);
         self.a.cmp_mr(mem(entry, TLB_TAG_EXEC), page);
         self.a.jcc(NE, elsewhere);
-        self.a.ld(entry, mem(entry, TLB_ADDEND));
+        self.a.ld(entry, mem(entry, TLB_ADDEND_EXEC));
         self.a.alu_rr(ADD, entry, page, true);
         self.a.alu_rr(CMP, entry, expected, true);
         self.a.jcc(NE, elsewhere);
@@ -1978,34 +1984,44 @@ impl<'a> Gen<'a> {
 
     /// Inline mirror of the fast path in `Cpu::mem_read`/`mem_write`. Jumps to `slow` on a miss;
     /// on a hit falls through with `SCRATCH_A` pointing at the TLB entry. Clobbers host flags.
-    fn tlb_probe(&mut self, size: u8, tag_offset: i32, slow: Label) {
-        self.tlb_probe_tagged(size, tag_offset, slow, 0);
+    /// `kind` is `TLB_TAG_READ` or `TLB_TAG_WRITE`.
+    fn tlb_probe(&mut self, size: u8, kind: i32, slow: Label) {
+        self.tlb_probe_tagged(size, kind, slow, 0);
     }
 
-    /// `tlb_probe` for a tag that is the page plus `tag_bits` (`TLB_TAG_SHADOW_STACK`).
-    fn tlb_probe_tagged(&mut self, size: u8, tag_offset: i32, slow: Label, tag_bits: u64) {
+    /// `tlb_probe` for a store whose tag is the page plus `tag_bits` (`TLB_TAG_SHADOW_STACK`).
+    fn tlb_probe_tagged(&mut self, size: u8, kind: i32, slow: Label, tag_bits: u64) {
         self.live = false;
         self.a.mov_rr(SCRATCH_A, ADDR, true);
-        self.a.shift_ri(SHR, SCRATCH_A, PAGE_SHIFT, true);
-        self.a
-            .alu_ri(AND, SCRATCH_A, (TLB_ENTRIES_PER_MODE - 1) as i32, true);
-        self.a.shift_ri(SHL, SCRATCH_A, TLB_ENTRY_SHIFT, true);
-        self.a.lea(SCRATCH_A, mem_idx(TLB_BASE, SCRATCH_A, 0, 0));
+        self.a.shift_ri(SHR, SCRATCH_A, TLB_SLOT_SHIFT, true);
+        self.a.alu_ri(AND, SCRATCH_A, TLB_SLOT_BYTES_MASK, true);
+        self.a.alu_rr(ADD, SCRATCH_A, TLB_BASE, true);
         // Compare the page of the access's last byte against the tag. The entry was picked by the
         // first byte's page, so an access that crosses a page can never match (the next page
         // maps to a different slot) and takes the slow path, which splits it. This replaces the
-        // interpreter's separate `(la & 0xfff) + size <= 4096` check. TLB_TAG_INVALID has low
-        // bits set, so it never equals a page-aligned value.
+        // interpreter's separate `(la & 0xfff) + size <= 4096` check. An empty tag differs from
+        // every address of its slot above the page offset (`TlbEntry::empty`).
         if size == 1 {
             self.a.mov_rr(SCRATCH_C, ADDR, true);
         } else {
             self.a.lea(SCRATCH_C, mem(ADDR, size as i32 - 1));
         }
+        if kind == TLB_TAG_READ && tag_bits == 0 {
+            // Any rights bits let a read through: equal above the page offset is a hit.
+            self.a.alu_rm(XOR, SCRATCH_C, mem(SCRATCH_A, TLB_TAG));
+            self.a.shift_ri(SHR, SCRATCH_C, PAGE_SHIFT, true);
+            self.a.jcc(NE, slow);
+            return;
+        }
+        debug_assert_eq!(
+            kind, TLB_TAG_WRITE,
+            "a tagged probe is a shadow-stack store's"
+        );
         self.a.alu_ri(AND, SCRATCH_C, PAGE_MASK, true);
         if tag_bits != 0 {
             self.a.alu_ri(OR, SCRATCH_C, tag_bits as i32, true);
         }
-        self.a.cmp_mr(mem(SCRATCH_A, tag_offset), SCRATCH_C);
+        self.a.cmp_mr(mem(SCRATCH_A, TLB_TAG), SCRATCH_C);
         self.a.jcc(NE, slow);
     }
 

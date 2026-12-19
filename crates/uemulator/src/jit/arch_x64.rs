@@ -13,7 +13,7 @@ use super::transitions::{self, Transition};
 use super::x64::*;
 use crate::cpu::decode::Insn;
 use crate::cpu::flags::{ARITH, LazyFlagsOp};
-use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TlbEntry};
+use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
@@ -299,8 +299,12 @@ const CHAIN_RIP: u8 = RCX;
 /// retired instruction in the exit code, which `step_block` counts as nothing further (it
 /// subtracts the first instruction, which `Cpu::run` already counted).
 fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
-    const TLB_SLOT_MASK: i32 = (TLB_ENTRIES_PER_MODE - 1) as i32;
     const TLB_ENTRY_SHIFT: u8 = size_of::<TlbEntry>().trailing_zeros() as u8;
+    // The in-half byte offset of the slot's entry, `(rip >> 8) & 0xfff0`, as in `emit_x64`.
+    const TLB_SLOT_SHIFT: u8 = PAGE_SHIFT - TLB_ENTRY_SHIFT;
+    const TLB_SLOT_BYTES_MASK: i32 = ((TLB_ENTRIES_PER_MODE - 1) << TLB_ENTRY_SHIFT) as i32;
+    const TLB_TAG_EXEC: i32 = (TLB_EXEC_OFFSET + offset_of!(TlbEntry, tag)) as i32;
+    const TLB_ADDEND_EXEC: i32 = (TLB_EXEC_OFFSET + offset_of!(TlbEntry, addend)) as i32;
     // `jump_cache_hash` in `native.rs`: rip ^ (rip >> bits), masked.
     const JUMP_HASH_FOLD_SHIFT: u8 = JUMP_CACHE_BITS as u8;
     let (entry, page, phys, slot, key) = (RDX, RSI, RDX, RSI, RDI);
@@ -312,19 +316,18 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     a.cmp_m8_imm(mem(CPU, offset_of!(Cpu, block_exit_requested) as i32), 0);
     a.jcc(NE, miss);
     a.mov_rr(entry, CHAIN_RIP, true);
-    a.shift_ri(SHR, entry, PAGE_SHIFT, true);
-    a.alu_ri(AND, entry, TLB_SLOT_MASK, true);
-    a.shift_ri(SHL, entry, TLB_ENTRY_SHIFT, true);
+    a.shift_ri(SHR, entry, TLB_SLOT_SHIFT, true);
+    a.alu_ri(AND, entry, TLB_SLOT_BYTES_MASK, true);
     a.alu_rr(ADD, entry, TLB_BASE, true);
     a.mov_rr(page, CHAIN_RIP, true);
     a.alu_ri(AND, page, PAGE_BASE_MASK, true);
     // The successor is entered with its own page as the page base. Stored before the checks (a
     // miss leaves the block anyway, and the next entry sets it again).
     a.st(mem(RSP, PAGE_BASE_SLOT), page, 8);
-    a.cmp_mr(mem(entry, offset_of!(TlbEntry, tag_x) as i32), page);
+    a.cmp_mr(mem(entry, TLB_TAG_EXEC), page);
     a.jcc(NE, miss);
     // phys = rip + addend - ram_base, with the vCPU's code tag ORed in (`Cpu::chain_phys_bias`)
-    a.ld(phys, mem(entry, offset_of!(TlbEntry, addend) as i32));
+    a.ld(phys, mem(entry, TLB_ADDEND_EXEC));
     a.alu_rr(ADD, phys, CHAIN_RIP, true);
     a.ld(key, mem(CPU, offset_of!(Cpu, chain_phys_bias) as i32));
     a.alu_rr(SUB, phys, key, true);
