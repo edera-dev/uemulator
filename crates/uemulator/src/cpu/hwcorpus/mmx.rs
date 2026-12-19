@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("mmx", include_bytes!("data/mmx.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("mmx", include_bytes!("data/mmx.bin"));
 
 #[test]
 fn mmx_paddb_0() {

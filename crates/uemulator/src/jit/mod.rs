@@ -206,6 +206,8 @@ mod diff_vector_forms;
 mod diff_vex;
 #[cfg(test)]
 mod diff_whole_vector;
+#[cfg(all(test, feature = "jit"))]
+mod parity_tests;
 
 #[cfg(not(all(
     feature = "jit",
