@@ -14,7 +14,8 @@ Checksums the workloads print must agree between the two; a row whose results di
 marked `(results differ)` and named on stderr.
 
 env: QEMU (default qemu-system-x86_64), UEMU (default target/release/uemulator),
-     IMAGE (default target/tcg-bench), OVMF (QEMU's edk2-x86_64-code.fd)."""
+     IMAGE (default target/tcg-bench), OVMF (QEMU's edk2-x86_64-code.fd, or Ubuntu's
+     /usr/share/OVMF/OVMF_CODE_4M.fd), OVMF_VARS (found beside OVMF when unset)."""
 import argparse
 import json
 import os
@@ -54,7 +55,23 @@ def ovmf():
         candidate = os.path.join(base, "share", "qemu", "edk2-x86_64-code.fd")
         if os.path.exists(candidate):
             return candidate
+    # Debian and Ubuntu's ovmf package.
+    if os.path.exists("/usr/share/OVMF/OVMF_CODE_4M.fd"):
+        return "/usr/share/OVMF/OVMF_CODE_4M.fd"
     sys.exit("run: no edk2-x86_64-code.fd; set OVMF")
+
+
+def ovmf_vars(code):
+    """The variable store template that goes with `code`: Homebrew's edk2 build ships
+    edk2-i386-vars.fd beside the code, Debian and Ubuntu's ovmf package OVMF_VARS_4M.fd."""
+    path = os.environ.get("OVMF_VARS")
+    if path:
+        return path
+    for name in ("edk2-i386-vars.fd", "OVMF_VARS_4M.fd"):
+        candidate = os.path.join(os.path.dirname(code), name)
+        if os.path.exists(candidate):
+            return candidate
+    sys.exit("run: no variable store beside the OVMF code; set OVMF_VARS")
 
 
 def qemu_command(cmdline, uefi, scratch):
@@ -64,7 +81,7 @@ def qemu_command(cmdline, uefi, scratch):
     if uefi:
         code = ovmf()
         variables = os.path.join(scratch, "vars.fd")
-        shutil.copyfile(os.path.join(os.path.dirname(code), "edk2-i386-vars.fd"), variables)
+        shutil.copyfile(ovmf_vars(code), variables)
         command += ["-drive", f"if=pflash,format=raw,readonly=on,file={code}",
                     "-drive", f"if=pflash,format=raw,file={variables}"]
     return command
