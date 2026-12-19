@@ -1234,6 +1234,23 @@ impl Jit {
                     )
                 };
                 #[cfg(test)]
+                super::code_digest::record(
+                    &compiled.code,
+                    &compiled
+                        .relocs
+                        .iter()
+                        .map(|reloc| {
+                            let start = reloc.offset as usize;
+                            start..start + reloc.encoding.bytes()
+                        })
+                        // A cross-page link's word is the target's host page.
+                        .chain(compiled.links.iter().filter_map(|link| {
+                            let start = link.word_offset? as usize;
+                            Some(start..start + size_of::<u64>())
+                        }))
+                        .collect::<Vec<_>>(),
+                );
+                #[cfg(test)]
                 if !crosses_page {
                     check_relocations(
                         &shared,
