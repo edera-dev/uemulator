@@ -164,6 +164,9 @@ pub(crate) struct HostVectorFeatures {
     /// time.
     pub vaes: bool,
     pub vpclmulqdq: bool,
+    /// SHA-NI: `Gen::whole_vector` runs the guest's SHA-1 and SHA-256 instructions as the
+    /// host's own.
+    pub sha: bool,
 }
 
 impl HostVectorFeatures {
@@ -179,6 +182,7 @@ impl HostVectorFeatures {
         pclmulqdq: false,
         vaes: false,
         vpclmulqdq: false,
+        sha: false,
     };
 
     pub fn detect() -> Self {
@@ -200,6 +204,7 @@ impl HostVectorFeatures {
         const EBX_AVX512BW: u32 = 1 << 30;
         const EBX_AVX512VL: u32 = 1 << 31;
         const EBX_AVX512: u32 = EBX_AVX512F | EBX_AVX512BW | EBX_AVX512VL;
+        const EBX_SHA: u32 = 1 << 29;
         // CPUID.(EAX=07H, ECX=0):ECX
         const ECX_VAES: u32 = 1 << 9;
         const ECX_VPCLMULQDQ: u32 = 1 << 10;
@@ -230,6 +235,7 @@ impl HostVectorFeatures {
             pclmulqdq: ecx & ECX_PCLMULQDQ != 0,
             vaes: extended_ecx & ECX_VAES != 0 && avx_state,
             vpclmulqdq: extended_ecx & ECX_VPCLMULQDQ != 0 && avx_state,
+            sha: extended & EBX_SHA != 0,
         };
         #[cfg(test)]
         let detected = detected.capped_for_tests();
@@ -239,7 +245,8 @@ impl HostVectorFeatures {
     /// In tests, `UEMULATOR_TEST_HOST_VECTOR` caps what the generator may use, so one host runs
     /// the differential corpus through each lowering: `sse` (no VEX at all: the 128-bit SSE
     /// paths, no FMA; AES-NI and PCLMULQDQ stay, being legacy SSE), `avx2` (no AVX-512),
-    /// `noaes` (no AES-NI or PCLMULQDQ in any form: the interpreter runs them), or unset for
+    /// `noaes` (no AES-NI, PCLMULQDQ or SHA-NI in any form: the interpreter or
+    /// `helper_whole_vector` runs them), or unset for
     /// everything the host has. Running the `jit::` tests once per level on an x86-64 host with
     /// AVX-512 covers every lowering.
     #[cfg(test)]
@@ -258,6 +265,7 @@ impl HostVectorFeatures {
                 pclmulqdq: false,
                 vaes: false,
                 vpclmulqdq: false,
+                sha: false,
                 ..self
             },
             Ok("avx2") => HostVectorFeatures {
@@ -6781,11 +6789,12 @@ impl<'a> Gen<'a> {
         memory && form.from_register
     }
 
-    /// A `WholeVector` instruction (the SHA extensions, pshufd, palignr, pshufb), the source being
-    /// a register or a 16-byte aligned memory operand with the fallbacks of `vector_alu`. pshufd
-    /// is the host's own (SSE2, which every x86-64 has); palignr and pshufb need SSSE3 and the
-    /// rest SHA-NI, which the host may lack, so those load the source into the last two argument
-    /// registers and call `helper_whole_vector`, which skips the interpreter's decode and dispatch.
+    /// A `WholeVector` instruction (the SHA extensions, pshufd, palignr, pshufb and the rest of
+    /// `WholeVectorOp`), the source being a register or a 16-byte aligned memory operand with the
+    /// fallbacks of `vector_alu`. Each is a host instruction with the guest's own encoding, run
+    /// as that where the host has it (`whole_vector_on_host`); otherwise the source goes into
+    /// the last two argument registers for `helper_whole_vector`, which skips the interpreter's
+    /// decode and dispatch.
     fn whole_vector(
         &mut self,
         insn: &Insn,
@@ -6810,14 +6819,61 @@ impl<'a> Gen<'a> {
             self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
             mem_idx(ADDR, SCRATCH_B, 0, 0)
         };
-        let source_high = source.plus(half);
-        if form.op == WholeVectorOp::ShuffleDwords {
-            // Only hosts without SSSE3 get here (the lane engine takes pshufd otherwise), so it
-            // stays out of the vector cache, which this instruction then empties.
-            self.a.xmm_ld(HOST_XMM_SRC, source);
-            self.a.pshufd(HOST_XMM_DST, HOST_XMM_SRC, form.imm);
-            self.a.xmm_st(mem(CPU, xmm(insn.reg)), HOST_XMM_DST);
+        if self.whole_vector_on_host(form.op) {
+            // The host instruction is the guest's own, computed in a copy of the destination
+            // and committed through the cache. sha256rnds2's implicit third operand is host
+            // xmm0 (`HOST_XMM_DST`), so the destination and source go elsewhere.
+            const DESTINATION: u8 = 2;
+            const SOURCE: u8 = HOST_XMM_SRC;
+            let source_register = if insn.md == MODRM_MOD_REGISTER {
+                self.lane_source(xmm(insn.rm))
+            } else {
+                self.a.xmm_ld(SOURCE, source);
+                SOURCE
+            };
+            // pshufd, pshuflw and pshufhw write all of the destination from the source.
+            if !matches!(
+                form.op,
+                WholeVectorOp::ShuffleDwords
+                    | WholeVectorOp::ShuffleLowWords
+                    | WholeVectorOp::ShuffleHighWords
+            ) {
+                self.load_lane(DESTINATION, xmm(insn.reg));
+            }
+            if form.op == WholeVectorOp::Sha256Rounds2 {
+                self.load_lane(HOST_XMM_DST, xmm(0));
+            }
+            const MANDATORY_PREFIX_F3: u8 = 0xf3;
+            const MANDATORY_PREFIX_F2: u8 = 0xf2;
+            const OPERAND_SIZE_PREFIX: u8 = 0x66;
+            let prefix = match (insn.p66, insn.rep) {
+                (_, PREFIX_F3) => Some(MANDATORY_PREFIX_F3),
+                (_, PREFIX_F2) => Some(MANDATORY_PREFIX_F2),
+                (true, _) => Some(OPERAND_SIZE_PREFIX),
+                _ => None,
+            };
+            const MAP_SHIFT: u32 = 8;
+            const OPCODE_MASK: u16 = 0xff;
+            let imm = match form.op {
+                WholeVectorOp::ShuffleDwords
+                | WholeVectorOp::AlignRight
+                | WholeVectorOp::ShuffleLowWords
+                | WholeVectorOp::ShuffleHighWords
+                | WholeVectorOp::BlendWords
+                | WholeVectorOp::Sha1Rounds4 => Some(insn.imm as u8),
+                _ => None,
+            };
+            self.a.sse_guest_rr(
+                prefix,
+                (insn.op >> MAP_SHIFT) as u8,
+                (insn.op & OPCODE_MASK) as u8,
+                DESTINATION,
+                source_register,
+                imm,
+            );
+            self.store_lane(DESTINATION, xmm(insn.reg));
         } else {
+            let source_high = source.plus(half);
             // Loaded into registers that are not the first two arguments on either ABI, then
             // moved into the last two (on SysV those are rdx, the guest address, and rcx).
             self.a.ld(SCRATCH_C, source);
@@ -6836,6 +6892,30 @@ impl<'a> Gen<'a> {
         // The probe, and the call when there is one, clobbered the host flags.
         self.live = false;
         false
+    }
+
+    /// Whether the host has `op` as an instruction of its own: SSSE3 for palignr and pshufb,
+    /// SSE4.1 for pblendw, SHA-NI for the SHA extensions; the rest are SSE2, which every x86-64
+    /// has.
+    fn whole_vector_on_host(&self, op: WholeVectorOp) -> bool {
+        let features = self.addrs.vector_features;
+        match op {
+            WholeVectorOp::Sha1Rounds4
+            | WholeVectorOp::Sha1NextE
+            | WholeVectorOp::Sha1Message1
+            | WholeVectorOp::Sha1Message2
+            | WholeVectorOp::Sha256Rounds2
+            | WholeVectorOp::Sha256Message1
+            | WholeVectorOp::Sha256Message2 => features.sha,
+            WholeVectorOp::AlignRight | WholeVectorOp::ShuffleBytes => features.ssse3,
+            WholeVectorOp::BlendWords => features.sse41,
+            WholeVectorOp::ShuffleDwords
+            | WholeVectorOp::SseInteger
+            | WholeVectorOp::ShuffleLowWords
+            | WholeVectorOp::ShuffleHighWords
+            | WholeVectorOp::MoveHighToLow
+            | WholeVectorOp::MoveLowToHigh => true,
+        }
     }
 
     /// The memory operand of an EVEX.b instruction: the element of `1 << element_log2` bytes
@@ -8030,5 +8110,34 @@ mod tests {
         let lanes = compiled(&with, &vaesenc_ymm);
         assert!(!contains(&lanes, &host_vaesenc_ymm));
         assert!(contains(&lanes, &[0x66, 0x0f, 0x38, 0xdc]));
+    }
+
+    #[test]
+    fn a_host_with_sha_ni_runs_the_sha_extensions_inline_and_one_without_calls_the_helper() {
+        // sha256rnds2 xmm1, xmm2 (its implicit xmm0 loaded into host xmm0, the operands moved
+        // to xmm2 and a cache slot) and sha1rnds4 xmm1, xmm2, 3
+        let cases: [(&[u8], &[u8]); 2] = [
+            (&[0x0f, 0x38, 0xcb, 0xca], &[0x0f, 0x38, 0xcb]),
+            (&[0x0f, 0x3a, 0xcc, 0xca, 0x03], &[0x0f, 0x3a, 0xcc]),
+        ];
+        let with = host_with(|features| features.sha = true);
+        let without = host_with(|_| {});
+        for (guest, host) in cases {
+            assert!(contains(&compiled(&with, guest), host), "{guest:02x?}");
+            assert!(!contains(&compiled(&without, guest), host), "{guest:02x?}");
+        }
+        // pshufb xmm1, xmm2 needs only SSSE3.
+        let pshufb = [0x66, 0x0f, 0x38, 0x00, 0xca];
+        assert!(contains(&compiled(&without, &pshufb), &pshufb[..4]));
+        assert!(!contains(
+            &compiled(
+                &Addrs {
+                    vector_features: HostVectorFeatures::SSE2_ONLY,
+                    ..DUMMY_ADDRESSES
+                },
+                &pshufb
+            ),
+            &pshufb[..4]
+        ));
     }
 }
