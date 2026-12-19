@@ -73,6 +73,8 @@ const REX_B: u8 = 1;
 
 const MANDATORY_PREFIX_F3: u8 = 0xf3;
 const TWO_BYTE_OPCODE: u8 = 0x0f;
+/// `0f ae`: fxsave/fxrstor, ldmxcsr/stmxcsr and the fences, by ModRM.reg.
+const OPCODE_GROUP15: u8 = 0xae;
 const OPCODE_MOVDQU_LOAD: u8 = 0x6f;
 const OPCODE_MOVDQU_STORE: u8 = 0x7f;
 const OPCODE_PMOVMSKB: u8 = 0xd7;
@@ -757,6 +759,30 @@ impl Asm {
     pub fn st_imm16(&mut self, m: Mem, v: u16) {
         self.op_rm(true, false, false, &[0xc7], 0, m);
         self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// `stmxcsr m32` and `ldmxcsr m32` (`0f ae /3` and `/2`): the host's own MXCSR.
+    pub fn stmxcsr(&mut self, m: Mem) {
+        const GROUP15_STMXCSR: u8 = 3;
+        self.op_rm(
+            false,
+            false,
+            false,
+            &[TWO_BYTE_OPCODE, OPCODE_GROUP15],
+            GROUP15_STMXCSR,
+            m,
+        );
+    }
+    pub fn ldmxcsr(&mut self, m: Mem) {
+        const GROUP15_LDMXCSR: u8 = 2;
+        self.op_rm(
+            false,
+            false,
+            false,
+            &[TWO_BYTE_OPCODE, OPCODE_GROUP15],
+            GROUP15_LDMXCSR,
+            m,
+        );
     }
 
     /// `movdqu xmm, m` and `movdqu m, xmm`: 128-bit loads and stores with no alignment rule.
