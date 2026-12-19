@@ -25,7 +25,7 @@ pub(crate) mod flags;
 mod fpu;
 pub(crate) mod gdb;
 #[cfg(test)]
-mod hwcorpus;
+pub(crate) mod hwcorpus;
 mod invlpgb;
 pub(crate) mod legacy;
 mod legacy_flow;

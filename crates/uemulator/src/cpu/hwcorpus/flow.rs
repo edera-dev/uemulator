@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("flow", include_bytes!("data/flow.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("flow", include_bytes!("data/flow.bin"));
 
 #[test]
 fn jo_0() {

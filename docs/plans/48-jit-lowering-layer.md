@@ -1,0 +1,104 @@
+# One lowering for three JIT backends
+
+**Status:** in progress (2026-12-18). The parity census is built (`jit/parity_tests.rs`, `hack/jit/parity.sh`); the shared lowering layer and the x86-64 parity work below are designed, not built.
+
+The aarch64 (`jit/emit.rs`), x86-64 (`jit/emit_x64.rs`) and WebAssembly (`jit/emit_wasm.rs`) generators are three hand-written translators of the same decoded instructions, about 9,000 lines each. Each lowering is written three times (rorx, VEX vpshufb, the bare string forms and the dead rotate flags of round 3 in `45-qemu-tcg-bench.md` were), and what each backend lowers drifts: a form is inline on one and goes to `helper_exec` on another. A little is shared already: `jit/helpers.rs` decides flag liveness (`flag_record_needed`, `flags_dead_after`), which string forms are inline (`inline_long_string`, `inline_rep_string`) and what ends a block, and `jit/vector.rs`'s lane engine turns a vector instruction into a `VectorOp` that each backend implements.
+
+This plan:
+1. measures the drift (done: the census below);
+2. moves the decisions of the scalar integer core into shared code, the way the lane engine does for vectors, so that a lowering is decided once and each backend only supplies primitives;
+3. closes the gaps the census shows;
+4. brings the x86-64 backend up to what aarch64 got in rounds 14 and 15 of `20-jit-perf.md`: pinned guest registers, deferred flag records, lazy flags evaluated in a stub.
+
+## The census
+
+`jit::parity_tests` replays every case of the hardware corpus (`cpu/hwcorpus/`, 11,726 snippets and compiled programs, `37-hardware-corpus.md`) twice: on the interpreter one instruction at a time, counting each instruction form it executes, and on the JIT with `Cpu::helper_histogram` on, counting each form the block code sent to `helper_exec`. A form is an `Insn::histogram_key`: opcode, group selector, prefixes, VEX/EVEX, operand size, register or memory operand (the `--debug` histogram's key). Per backend and form that gives executions and interpretations:
+
+- **inline**: never interpreted;
+- **interpreter**: interpreted every time it ran;
+- **partial**: some of the time. That is an inline lowering's own fallback: a page crossing, a misaligned operand, a TLB miss to MMIO, an operand value the lowering refuses (a zero divisor, a float the host would round differently, `31-host-fpu.md`). A repeated string instruction counts one execution per iteration but one interpretation per call, so any interpretation of one shows as partial.
+
+Each test (one per corpus category) writes `<backend>/<category>.tsv`; `hack/jit/parity.py` adds them up and prints the tables below. A backend can only run its own generator, so:
+
+```
+hack/jit/parity.sh DIR          # the host's native backend and wasm32 (needs Node 24: Node 22
+                                # keeps every compiled block alive and runs out of memory)
+```
+
+and the third from another host into the same `DIR`. On an x86-64 Linux host the aarch64 census also runs under qemu-user, about five minutes:
+
+```
+apt-get install gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+rustup target add aarch64-unknown-linux-gnu
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu" \
+UEMULATOR_JIT_PARITY=DIR cargo test --release --target aarch64-unknown-linux-gnu -p uemulator \
+  --lib -- --ignored jit::parity_tests::
+```
+
+qemu's `max` CPU has every extension the generator asks about (LSE, RCPC, SHA2, CRC32), so this is the census of an Apple-class host. The x86-64 census depends on the host's vector extensions; the header line of each file says which (`UEMULATOR_TEST_HOST_VECTOR`, `emit_x64::HostVectorFeatures`).
+
+What the census does not see: forms the corpus does not contain (system instructions, most of the kernel's privileged paths), and work done out of line without `helper_exec` (`helper_whole_vector`, the flag helpers, `Cpu::rep_bulk`, the float lane code), which costs less than a fallback but is not inline either.
+
+### Results (2026-12-18, main at c2aa7db)
+
+x86-64: a 4-core Intel Xeon VM (AVX-512, VAES, VPCLMULQDQ, SHA), every vector lowering on. aarch64: qemu-user on the same host. wasm32: Node 24.11.
+
+| backend | forms | inline | partial | interpreter | executions interpreted |
+|---|---:|---:|---:|---:|---:|
+| aarch64 | 2719 | 1251 | 391 | 1077 | 0.70% |
+| x86-64 | 2719 | 1242 | 391 | 1086 | 0.70% |
+| wasm32 | 2719 | 1212 | 382 | 1125 | 1.04% |
+
+57 forms are treated differently by at least one backend. Grouped:
+
+| forms | aarch64 | x86-64 | wasm32 | what |
+|---|---|---|---|---|
+| adc and sbb at 8 and 16 bits, every operand form (28) | inline | inline | interpreter | the WebAssembly generator lowers adc/sbb at 32 and 64 bits only (`06-jit.md`) |
+| bare cmps and scas at every size (8) | inline | interpreter | inline | x86-64 lowers bare movs, stos and lods but not the compares (`Gen::long_string`) |
+| `xchg r8, r8` (1) | inline | interpreter | inline | x86-64's xchg lowering takes 16 to 64 bits only |
+| scalar FMA, `vfmadd*sd`/`ss` register and memory forms (9) | partial | partial | interpreter | WebAssembly has no fused multiply-add that rounds once |
+| AES-NI, VAES, PCLMULQDQ, VPCLMULQDQ (11) | inline | inline | interpreter | WebAssembly has no AES or carry-less multiply instruction; each goes through the whole interpreter instead of a helper |
+
+1077 forms go to the interpreter on every backend; the most executed in the corpus are the scalar FMA memory forms, `mul r/m8`, VEX `vmovd`/`vmovq` between general and vector registers, `mulss`/`mulsd` with a memory operand, `vroundsd`, x87 arithmetic and `vextracti128`. Those are coverage, not drift: project 4's burn-down of the plan-45 rows decides which matter.
+
+## The shared lowering layer
+
+Today each generator's `try_inline` is one long `match` on the opcode that both decides (is this form lowered here, which operands, register or memory, what flag record, is the record live) and emits. The decisions are the same on every backend and are where the drift comes from; the emission is what differs.
+
+The layer moves the decisions into `jit/lower.rs`, compiled for every JIT host:
+
+- `lower::lowering(&Insn) -> Option<Lowering>` is the only place a migrated family is recognized: opcode, prefixes, LOCK, operand size, the `66`/`67` rules (`plain`, `wide`, `word` in each `try_inline` today), operand roles. `Lowering` is a small backend-neutral description, for the first family `Alu { op, size, dst, src }` with operands `Reg { reg, high }`, `Mem` or `Imm`. Flag liveness (`helpers::flag_record_needed`) stays where it is and is handed in with the instruction.
+- `trait Lower` is what a generator implements: one method per lowering kind, built from its existing primitives (load and store of a guest register, the TLB probe and its slow path, an ALU operation with its flag record, a helper call, exits). Its `accepts(&Lowering)` is where a backend declines a form it cannot or does not yet lower, with the reason next to it, so a gap is one visible line and shows in the census.
+- Each `try_inline` starts with `if let Some(l) = lower::lowering(&insn) { ... }` and the migrated family's arms leave its `match`.
+
+That is the lane engine's shape (`vector::legacy_form` and friends produce a `VectorOp`, each backend maps it to host instructions), applied to scalar code. A full micro-op IR (`05-ir-interp.md`) is not the goal: each backend keeps its own instruction selection, which is where aarch64's shifted narrow operations, x86-64's memory operands and WebAssembly's locals pay off.
+
+It must not cost generated-code quality. Every migration step compares the code emitted for the whole corpus before and after (it must be byte for byte the same unless the step says why not) and the plan-45 rows.
+
+Order: the ALU family first (add, or, adc, sbb, and, sub, xor, cmp, test in every operand form), then inc/dec, neg/not, mov and movzx/movsx, lea, shifts and rotates, imul, setcc/cmovcc, push/pop, then the forms behind the gaps above.
+
+## x86-64 block code against aarch64's
+
+On this host the x86-64 backend is what runs, and it trails aarch64 where rounds 14 and 15 changed aarch64: it keeps every guest register in `Cpu::gpr`, stores every live flag record as three stores, and evaluates lazy flags in Rust (`helper_cond`, except a `Sub` record, which `rebuild_flags_from_sub` redoes inline). Run with plan 45's harness on this x86-64 container (`hack/perf/tcg/run.py`, 3 interleaved rounds against QEMU 8.2's TCG), gzip compress and the shell's builtin loop are even (5.49 s against 5.43 s, and 9.70 s against 9.27 s), where plan 45's aarch64 rounds have uemulator 1.4x and 1.75x ahead on them.
+
+A `perf` profile (software clock, no hardware counters in this VM) of those rows, each sample mapped onto the dumped code buffer and classed by what the host instruction does:
+
+| | shell builtins | gzip compress | cpu-int |
+|---|---:|---:|---:|
+| block code, of all samples | 86% | 86% | 83% |
+| guest register loads and stores (`Cpu::gpr`) | 23% | 30% | 26% |
+| TLB probe | 26% | 24% | 23% |
+| chain stub and other prologue stubs | 10% | 6% | 10% |
+| lazy flag records | 7.5% | 8% | 8% |
+| `icount` and the exit checks | 4.4% | 3.9% | 4.1% |
+| ALU work, moves and the rest | 29% | 28% | 29% |
+
+Samples land on the instruction after a stalled one, so a guest load's miss shows up on whatever follows it (often a register load); the register share is an upper bound. Weighted by those samples, guest rax, rdx, rcx and rsp are about 60% of the guest register accesses in hot blocks.
+
+So, in order:
+1. **Pin rax, rcx, rdx and rsp in r12-r15**, which needs the slow-path parking registers moved to frame slots (as aarch64 moved x22..x28's roles), and a shared stub that spills and reloads them around helpers that see guest registers.
+2. **Defer flag records** whose operands sit in pinned registers, as `Gen::pending_flags` on aarch64.
+3. **Evaluate lazy flags in a stub** in the prologue instead of `helper_cond`/`helper_materialize_flags` (3% of samples on the builtins row).
+
+The results go in this plan as they land.
