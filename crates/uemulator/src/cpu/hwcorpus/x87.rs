@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("x87", include_bytes!("data/x87.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("x87", include_bytes!("data/x87.bin"));
 
 #[test]
 fn x87_0() {

@@ -60,8 +60,48 @@ const INSTRUCTION_LIMIT: u64 = 400_000_000;
 /// `runner.c` drops the changed runs of a region past this many bytes and keeps only its hash.
 const RUNS_OMITTED: u32 = u32::MAX;
 
+/// The longest x86 instruction.
+#[cfg(feature = "jit")]
+const MAX_INSN_BYTES: usize = 15;
+
+/// Every category, for walking the whole corpus (`Corpus::take_census`).
+#[cfg(feature = "jit")]
+pub(crate) static CORPORA: [&Corpus; 17] = [
+    &alu::CORPUS,
+    &avx::CORPUS,
+    &avx512::CORPUS,
+    &bits::CORPUS,
+    &bmi::CORPUS,
+    &crypto::CORPUS,
+    &flow::CORPUS,
+    &lanes::CORPUS,
+    &mmx::CORPUS,
+    &moves::CORPUS,
+    &muldiv::CORPUS,
+    &programs::CORPUS,
+    &shifts::CORPUS,
+    &sse_fp::CORPUS,
+    &sse_int::CORPUS,
+    &strings::CORPUS,
+    &x87::CORPUS,
+];
+
+/// What one JIT backend did with the corpus, by instruction form (`Insn::histogram_key`).
+#[cfg(feature = "jit")]
+#[derive(Default)]
+pub(crate) struct Census {
+    /// Instructions the interpreter retired, stepping one at a time (a repeated string
+    /// instruction counts once per iteration).
+    pub executed: std::collections::BTreeMap<u64, u64>,
+    /// `helper_exec` calls on the JIT: the form went to the interpreter, whether because no
+    /// lowering exists or because an inline lowering's fallback was taken.
+    pub interpreted: std::collections::BTreeMap<u64, u64>,
+    /// The first case that ran each form, as `category/case`.
+    pub example: std::collections::BTreeMap<u64, String>,
+}
+
 /// One category's data file, parsed on first use.
-pub(super) struct Corpus {
+pub(crate) struct Corpus {
     category: &'static str,
     bytes: &'static [u8],
     parsed: OnceLock<Parsed>,
@@ -578,6 +618,11 @@ impl Corpus {
         }
     }
 
+    #[cfg(feature = "jit")]
+    pub(crate) fn category(&self) -> &'static str {
+        self.category
+    }
+
     fn parsed(&self) -> &Parsed {
         self.parsed.get_or_init(|| parse(self.bytes))
     }
@@ -612,12 +657,10 @@ impl Corpus {
         }
     }
 
-    /// The differences between one engine's run and the hardware's, or `None` when the engine
-    /// is not available on this host.
-    fn replay(&self, parsed: &Parsed, case: &Case, engine: Engine) -> Option<Vec<String>> {
-        let code = parsed.blobs[case.blob];
-        let state = State::derive(case.seed, &case.overrides);
-        let mut h = Harness::new(code);
+    /// A harness for `case` in its initial state, ready to run, or `None` when `engine` is not
+    /// available on this host.
+    fn harness(parsed: &Parsed, case: &Case, state: &State, engine: Engine) -> Option<Harness> {
+        let mut h = Harness::new(parsed.blobs[case.blob]);
         if engine == Engine::Jit && !h.enable_jit() {
             return None;
         }
@@ -638,7 +681,54 @@ impl Corpus {
         h.cpu.st = [[0; 10]; X87_REGISTERS];
         h.write(SCRATCH, &state.scratch);
         h.write(STACK_MAP, &vec![0; (STACK_MAP_END - STACK_MAP) as usize]);
+        Some(h)
+    }
 
+    /// Runs every case on the interpreter, one instruction at a time, and on the JIT with
+    /// `Cpu::helper_histogram` on, and adds to `census` how often each instruction form ran and
+    /// how often the JIT sent it to the interpreter (`jit::parity_tests`). Does nothing on a host
+    /// without a JIT.
+    #[cfg(feature = "jit")]
+    pub(crate) fn take_census(&self, census: &mut Census) {
+        let parsed = self.parsed();
+        for case in &parsed.cases {
+            let state = State::derive(case.seed, &case.overrides);
+            let Some(mut jitted) = Self::harness(parsed, case, &state, Engine::Jit) else {
+                return;
+            };
+            jitted.cpu.helper_histogram = Some(Default::default());
+            jitted.run(INSTRUCTION_LIMIT);
+            for (key, count) in jitted.cpu.helper_histogram.take().unwrap() {
+                *census.interpreted.entry(key).or_default() += count;
+            }
+            let mut interpreted = Self::harness(parsed, case, &state, Engine::Interpreter).unwrap();
+            let mut retired = 0;
+            while retired < INSTRUCTION_LIMIT {
+                let at = interpreted.cpu.rip as usize;
+                let Some(bytes) = interpreted.cpu.ram.get(at..at + MAX_INSN_BYTES) else {
+                    break;
+                };
+                if let Ok(insn) = crate::cpu::decode::decode(bytes) {
+                    let key = insn.histogram_key();
+                    *census.executed.entry(key).or_default() += 1;
+                    census
+                        .example
+                        .entry(key)
+                        .or_insert_with(|| format!("{}/{}", self.category, case.name));
+                }
+                if interpreted.run(1) != Stop::Limit {
+                    break;
+                }
+                retired += 1;
+            }
+        }
+    }
+
+    /// The differences between one engine's run and the hardware's, or `None` when the engine
+    /// is not available on this host.
+    fn replay(&self, parsed: &Parsed, case: &Case, engine: Engine) -> Option<Vec<String>> {
+        let state = State::derive(case.seed, &case.overrides);
+        let mut h = Self::harness(parsed, case, &state, engine)?;
         let stop = h.run(INSTRUCTION_LIMIT);
         let expected = &case.expected;
         let mut differences = Vec::new();
@@ -763,7 +853,7 @@ impl Corpus {
             let initial: Vec<u8> = if region.base == SCRATCH {
                 state.scratch.clone()
             } else if region.base == CODE_BASE {
-                code.to_vec()
+                parsed.blobs[case.blob].to_vec()
             } else {
                 vec![0; region.len]
             };
