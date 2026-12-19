@@ -1022,11 +1022,12 @@ impl Cpu {
         if copies {
             elements = elements.min(room(src_linear));
         }
-        // The bulk copy skips the per-access breakpoint checks and the per-iteration pause.
-        if elements == 0 || self.debug.watch_accesses {
+        // The bulk copy skips the per-access breakpoint checks and the per-iteration pause. A
+        // string is never locked, so bus-lock detect alone does not need them.
+        if elements == 0 || self.watching_each_access() {
             return Ok(0);
         }
-        let bytes = elements * element;
+        let mut bytes = elements * element;
         // Backward, the group's lowest element is `elements - 1` below the current one, on the
         // same page (`room`).
         let below = if backward { bytes - element } else { 0 };
@@ -1036,6 +1037,16 @@ impl Cpu {
             None
         };
         let dst_pa = self.translate(dst_linear, AccessKind::Write, false)? - below;
+        if !backward {
+            let more = self.contiguous_pages_after(
+                dst_linear + bytes,
+                dst_pa + bytes,
+                src_pa.map(|pa| (src_linear + bytes, pa + bytes)),
+                (self.gpr[GPR_RCX].min(budget) - elements) * element,
+            );
+            bytes += more;
+            elements += more / element;
+        }
         if !self.ram.contains(dst_pa, bytes)
             || self.page_has_code[(dst_pa >> PAGE_SHIFT) as usize] != 0
         {
@@ -1094,6 +1105,58 @@ impl Cpu {
         };
         self.gpr[GPR_RCX] -= elements;
         Ok(elements)
+    }
+
+    /// How many bytes past `dst_linear` (and `src_linear`, for a copy) `rep_bulk` may take in the
+    /// same host copy: whole pages, at most `limit` bytes, while both continue at the next host
+    /// address (guest-physically contiguous RAM, as the guest kernel's huge pages and fresh
+    /// allocations usually are) and the destination holds no translated code. One copy over
+    /// several pages is about a third faster than one per page on an x86-64 host (memset and
+    /// memcpy of 64 MiB in 32 KiB pieces against 4 KiB ones).
+    ///
+    /// Each page is translated as the per-page path would translate it on its next call, so the
+    /// side effects are the ones it would have had (accessed and dirty bits, the dirty log), but
+    /// a page that faults or is elsewhere only ends the run: the fault is left for the element
+    /// that really touches it, with CR2 as it was. Not in an SVM guest, whose failed walks can
+    /// be intercepts rather than faults.
+    fn contiguous_pages_after(
+        &mut self,
+        dst_linear: u64,
+        dst_pa: u64,
+        src: Option<(u64, u64)>,
+        limit: u64,
+    ) -> u64 {
+        let aligned = |linear: u64| linear & PAGE_OFFSET_MASK == 0;
+        if !aligned(dst_linear)
+            || src.is_some_and(|(linear, _)| !aligned(linear))
+            || self.svm.guest.is_some()
+        {
+            return 0;
+        }
+        let cr2 = self.cr2;
+        let mut more = 0;
+        while more + PAGE_SIZE <= limit {
+            let next_dst = self.translate(dst_linear + more, AccessKind::Write, false);
+            // RAM first: `page_has_code` has an entry per page of RAM only.
+            if next_dst.ok() != Some(dst_pa + more)
+                || !self.ram.contains(dst_pa + more, PAGE_SIZE)
+                || self.page_has_code[((dst_pa + more) >> PAGE_SHIFT) as usize] != 0
+            {
+                break;
+            }
+            if let Some((src_linear, src_pa)) = src
+                && (self
+                    .translate(src_linear + more, AccessKind::Read, false)
+                    .ok()
+                    != Some(src_pa + more)
+                    || !self.ram.contains(src_pa + more, PAGE_SIZE))
+            {
+                break;
+            }
+            more += PAGE_SIZE;
+        }
+        self.cr2 = cr2;
+        more
     }
 
     /// movs/stos/lods/cmps/scas with optional rep. State is committed per iteration, so a fault
@@ -19134,6 +19197,105 @@ mod rep_slice_tests {
 
     fn pattern(length: usize) -> Vec<u8> {
         (0..length).map(|k| (k * 7 + (k >> 8)) as u8).collect()
+    }
+
+    /// One host copy may cover several pages (`contiguous_pages_after`), only where the guest's
+    /// pages are contiguous in guest-physical memory: linear pages 0 and 1 map to adjacent
+    /// frames, page 2 to a frame elsewhere and page 3 to nothing. The frame after page 1's must
+    /// stay untouched, page 2's frame gets its part, and the instruction faults at page 3 with
+    /// CR2, rdi, rsi and rcx as the element-by-element loop leaves them.
+    #[test]
+    fn bulk_copies_span_contiguous_frames_only_and_fault_at_the_unmapped_page() {
+        use crate::cpu::test_support::{PTE_PRESENT_WRITABLE_USER, PageTables};
+        const LINEAR: u64 = 0x7f00_0000_0000;
+        const SOURCE_LINEAR: u64 = 0x7e00_0000_0000;
+        const FRAMES: u64 = 0x60_0000;
+        const ELSEWHERE: u64 = 0x70_0000;
+        const SOURCE_FRAMES: u64 = 0x50_0000;
+        const PAGES: u64 = 4;
+        const GUARD: [u8; 8] = [0xee; 8];
+        const PAGE_FAULT: u8 = 14;
+        for movs in [false, true] {
+            let mut h = Harness::new(if movs { REP_MOVSB } else { REP_STOSB });
+            let mut tables = PageTables::new(&mut h.cpu);
+            tables.map_4k(
+                &mut h.cpu,
+                CODE_BASE & !(PAGE_SIZE - 1),
+                CODE_BASE & !(PAGE_SIZE - 1),
+                PTE_PRESENT_WRITABLE_USER,
+            );
+            tables.map_4k(&mut h.cpu, LINEAR, FRAMES, PTE_PRESENT_WRITABLE_USER);
+            tables.map_4k(
+                &mut h.cpu,
+                LINEAR + PAGE_SIZE,
+                FRAMES + PAGE_SIZE,
+                PTE_PRESENT_WRITABLE_USER,
+            );
+            tables.map_4k(
+                &mut h.cpu,
+                LINEAR + 2 * PAGE_SIZE,
+                ELSEWHERE,
+                PTE_PRESENT_WRITABLE_USER,
+            );
+            for page in 0..PAGES {
+                tables.map_4k(
+                    &mut h.cpu,
+                    SOURCE_LINEAR + page * PAGE_SIZE,
+                    SOURCE_FRAMES + page * PAGE_SIZE,
+                    PTE_PRESENT_WRITABLE_USER,
+                );
+            }
+            let data = pattern((PAGES * PAGE_SIZE) as usize);
+            h.write(SOURCE_FRAMES, &data);
+            h.write(FRAMES + 2 * PAGE_SIZE, &GUARD);
+            h.write(ELSEWHERE + PAGE_SIZE, &GUARD);
+            h.cpu.cr2 = 0x1234;
+            h.cpu.gpr[RAX] = 0x5a;
+            h.cpu.gpr[RSI] = SOURCE_LINEAR;
+            h.cpu.gpr[RDI] = LINEAR;
+            h.cpu.gpr[RCX] = PAGES * PAGE_SIZE;
+            let stop = h.run(1_000_000);
+            assert!(
+                matches!(
+                    stop,
+                    Stop::Fault {
+                        vector: PAGE_FAULT,
+                        ..
+                    }
+                ),
+                "movs {movs}: {stop:?}"
+            );
+            let expected = |page: u64| {
+                if movs {
+                    data[(page * PAGE_SIZE) as usize..((page + 1) * PAGE_SIZE) as usize].to_vec()
+                } else {
+                    vec![0x5a; PAGE_SIZE as usize]
+                }
+            };
+            assert_eq!(
+                h.read(FRAMES, PAGE_SIZE as usize),
+                expected(0),
+                "movs {movs}"
+            );
+            assert_eq!(
+                h.read(FRAMES + PAGE_SIZE, PAGE_SIZE as usize),
+                expected(1),
+                "movs {movs}"
+            );
+            assert_eq!(
+                h.read(ELSEWHERE, PAGE_SIZE as usize),
+                expected(2),
+                "movs {movs}"
+            );
+            assert_eq!(h.read(FRAMES + 2 * PAGE_SIZE, 8), GUARD, "movs {movs}");
+            assert_eq!(h.read(ELSEWHERE + PAGE_SIZE, 8), GUARD, "movs {movs}");
+            assert_eq!(h.cpu.cr2, LINEAR + 3 * PAGE_SIZE, "movs {movs}");
+            assert_eq!(h.cpu.gpr[RDI], LINEAR + 3 * PAGE_SIZE, "movs {movs}");
+            assert_eq!(h.cpu.gpr[RCX], PAGE_SIZE, "movs {movs}");
+            if movs {
+                assert_eq!(h.cpu.gpr[RSI], SOURCE_LINEAR + 3 * PAGE_SIZE);
+            }
+        }
     }
 
     #[test]
