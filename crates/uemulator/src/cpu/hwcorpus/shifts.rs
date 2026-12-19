@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("shifts", include_bytes!("data/shifts.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("shifts", include_bytes!("data/shifts.bin"));
 
 #[test]
 fn shl8_1_1_0() {

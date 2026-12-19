@@ -1612,6 +1612,10 @@ impl Jit {
                 links.as_ptr() as usize as u32
             },
         );
+        // The function body names the link cells and decoded instructions by their addresses in
+        // linear memory, which a change to the generator does not move.
+        #[cfg(test)]
+        super::code_digest::record(&compiled.code, &[]);
         if second_page == NO_SECOND_PAGE {
             let serial = state.next_serial;
             state.next_serial += 1;
@@ -1806,6 +1810,7 @@ impl Cpu {
             unsafe { core::mem::transmute(slot as usize) };
         self.shadow_stack_on = self.shadow_stack_active();
         let icount_before = self.icount;
+        super::transitions::count(self, super::transitions::Transition::RunLoopEntry);
         let exit_code = run_block(self as *mut Cpu);
         let done = exit_code >> helpers::EXIT_COUNT_SHIFT;
         if let Some(jit) = &self.jit {
@@ -1816,7 +1821,8 @@ impl Cpu {
                 .block_insns
                 .fetch_add(chained.wrapping_add(done), Ordering::Relaxed);
         }
-        self.last_block_insns = done;
+        // Blocks compiled without chaining count the instructions their internal branches skip.
+        self.last_block_insns = done - core::mem::take(&mut self.region_skipped);
         // Set by `helper` before an instruction at block index k > 0 that may read the clock: it
         // already added k to `icount`, which must not be added twice.
         let prepaid_icount = core::mem::take(&mut self.prepaid_icount);

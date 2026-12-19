@@ -62,6 +62,14 @@ const LOAD_STORE_LOOP: &[u8] = &[
 ];
 const LOAD_STORE_INNER: u64 = 512;
 
+// 1: test al, 1; jz 2f; add rbx, rax; xor rdx, rbx; jmp 3f; 2: sub rbx, rdx; add rdx, 3;
+// 3: cmp rbx, rsi; jae 4f; inc rsi; 4: inc rax; dec rcx; jnz 1b; hlt
+const IF_ELSE_LOOP: &[u8] = &[
+    0xa8, 0x01, 0x74, 0x08, 0x48, 0x01, 0xc3, 0x48, 0x31, 0xda, 0xeb, 0x07, 0x48, 0x29, 0xd3, 0x48,
+    0x83, 0xc2, 0x03, 0x48, 0x39, 0xf3, 0x73, 0x03, 0x48, 0xff, 0xc6, 0x48, 0xff, 0xc0, 0x48, 0xff,
+    0xc9, 0x75, 0xdd, 0xf4,
+];
+
 // 1: test rax, 1; jnz 2f; add rbx, 1; 2: cmp rbx, rdx; je 3f; add rdx, 2;
 // 3: test rbx, 0x40000000; jnz 4f; xor rsi, rbx; 4: inc rax; inc rax; dec rcx; jnz 1b; hlt
 const BRANCHY_LOOP: &[u8] = &[
@@ -439,6 +447,12 @@ fn load_store_loop() {
 #[ignore]
 fn branchy_loop() {
     bench("branchy", BRANCHY_LOOP, TIMED_ITERATIONS);
+}
+
+#[test]
+#[ignore]
+fn if_else_loop() {
+    bench("if-else", IF_ELSE_LOOP, TIMED_ITERATIONS);
 }
 
 #[test]

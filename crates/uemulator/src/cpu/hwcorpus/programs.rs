@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("programs", include_bytes!("data/programs.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("programs", include_bytes!("data/programs.bin"));
 
 #[test]
 fn sort_insertion_gcc_o0_0() {

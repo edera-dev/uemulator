@@ -7,6 +7,8 @@ edition.workspace = true
 default = ["jit"]
 # Host-native code generation; without it the crate has no dependencies and runs the interpreter only.
 jit = ["dep:libc", "dep:windows-sys"]
+# Block transition counters in generated code, printed by `--debug` (`src/jit/transitions.rs`).
+jit-stats = ["jit"]
 
 [dependencies]
 # First-party, `no_std` and dependency-free: the TPM's hashes.

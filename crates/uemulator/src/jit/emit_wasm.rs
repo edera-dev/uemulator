@@ -34,8 +34,13 @@
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
-use super::blocks::{SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
+use super::blocks::{self, RegionPlan, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::helpers::*;
+use super::lower::{
+    self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
+    Dst, Lower, Lowering, Src,
+};
+use super::transitions::{self, ExitSource, Transition};
 use super::vector::{
     CompareRelation, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED, ElementShift, FloatForm,
     FloatOp, MXCSR_HOST_EXACT, MXCSR_HOST_EXACT_BITS, SINGLE_INFINITY_DOUBLED,
@@ -73,6 +78,7 @@ const GPR_SIZE: u32 = size_of::<u64>() as u32;
 const RIP: u32 = offset_of!(Cpu, rip) as u32;
 const ICOUNT: u32 = offset_of!(Cpu, icount) as u32;
 const PREPAID_ICOUNT: u32 = offset_of!(Cpu, prepaid_icount) as u32;
+const REGION_SKIPPED: u32 = offset_of!(Cpu, region_skipped) as u32;
 /// `Cpu::pmu.unretired`: the iterations of a repeated string instruction count in `icount`
 /// without retiring an instruction each.
 const PMU_UNRETIRED: u32 =
@@ -259,8 +265,6 @@ const GUEST_REX_B: u8 = 1;
 const REX_B_REG_SHIFT: u8 = 3;
 const OPCODE_REG_MASK: u8 = 7;
 const MODRM_MOD_REGISTER: u8 = 3;
-const HIGH_BYTE_REGS: core::ops::Range<u8> = 4..8;
-const HIGH_BYTE_REG_BASE: u8 = 4;
 /// Byte offset of bits 15:8 inside a guest register slot (little-endian).
 const HIGH_BYTE_OFFSET: u32 = 1;
 const PUSH_POP_SIZE: i64 = 8;
@@ -277,18 +281,6 @@ const LOW_DWORD: i64 = 0xffff_ffff;
 const SIGN_FILL_SHIFT: i64 = 63;
 /// The `SzpCfOf` word for CF = OF = 1.
 const CF_AND_OF: i64 = 3;
-
-/// Group-1 ALU operation numbers (the x86 opcode extension), plus a pseudo operation.
-const ALU_ADD: u8 = 0;
-const ALU_OR: u8 = 1;
-const ALU_ADC: u8 = 2;
-const ALU_SBB: u8 = 3;
-const ALU_AND: u8 = 4;
-const ALU_SUB: u8 = 5;
-const ALU_XOR: u8 = 6;
-const ALU_CMP: u8 = 7;
-/// `test`: and without writeback. Not a real group-1 number; must stay outside 0..=7.
-const ALU_TEST: u8 = 8;
 
 const SHIFT_ROL: u8 = 0;
 const SHIFT_ROR: u8 = 1;
@@ -417,13 +409,6 @@ pub(crate) struct CompiledBlock {
     pub v128_locals: u32,
 }
 
-/// A register operand is its number plus whether it is the high byte of a legacy register.
-#[derive(Clone, Copy)]
-enum Dst {
-    Reg(u8, bool),
-    Mem,
-}
-
 /// The read-modify-write of a memory operand that `Gen::memory_rmw` lowers.
 #[derive(Clone, Copy)]
 enum RmwOp {
@@ -437,13 +422,6 @@ enum RmwOp {
     /// bts, btr or btc (`BIT_SET`, `BIT_RESET`, 3) with an immediate bit offset, masked to the
     /// width
     BitTest(u8, u32),
-}
-
-#[derive(Clone, Copy)]
-enum Src {
-    Reg(u8, bool),
-    Mem,
-    Imm(u64),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -470,7 +448,7 @@ enum FusedOp {
 
 /// What the locals `LHS`, `RHS` and `RES` hold: the operands and (masked) result of the last
 /// flag-writing instruction, so conditions need no call.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Fused {
     op: FusedOp,
     size: u8,
@@ -573,6 +551,14 @@ pub(crate) struct Gen<'a> {
     /// The block jumps back to its own first instruction, and its body is a wasm `loop` opened
     /// at this `Code::depth` (`Gen::back_edge`).
     self_loop: Option<u32>,
+    /// The block's internal branches and joins (`blocks::RegionPlan`), set by `compile`.
+    plan: RegionPlan,
+    /// For each internal branch (by its instruction's index), the `Code::depth` of the wasm
+    /// `block` whose end is its landing in front of its target (`open_region_blocks`), and the
+    /// `prepaid_insns` and `JoinState` it left with.
+    branch_landings: Vec<Option<(u32, u32, JoinState)>>,
+    /// For each join, the `Code::depth` of the `block` that ends right at it.
+    join_blocks: Vec<Option<u32>>,
     /// An inline SSE (or AVX-512) instruction already checked `Cpu::sse`'s (`Cpu::evex_gate`'s)
     /// conditions on the way here: the block's later ones skip the check. What changes CR0, CR4
     /// or XCR0 ends a block, and an earlier check that failed left it through the interpreter.
@@ -604,6 +590,33 @@ pub(crate) struct Gen<'a> {
     segment_checked: bool,
 }
 
+/// What the generator knows at a join that it may keep when every way in knows the same
+/// (`Gen::enter_join`).
+#[derive(Clone, Copy, Default)]
+struct JoinState {
+    flags: Option<Fused>,
+    pending_record: Option<(LazyFlagsOp, u8, u32)>,
+    sse_gated: bool,
+    evex_gated: bool,
+    vex_gated: bool,
+    vector_cache: VectorCache,
+}
+
+impl JoinState {
+    fn meet(self, other: JoinState) -> JoinState {
+        JoinState {
+            flags: self.flags.filter(|_| self.flags == other.flags),
+            vector_cache: self.vector_cache.meet(other.vector_cache),
+            pending_record: self
+                .pending_record
+                .filter(|_| self.pending_record == other.pending_record),
+            sse_gated: self.sse_gated && other.sse_gated,
+            evex_gated: self.evex_gated && other.evex_gated,
+            vex_gated: self.vex_gated && other.vex_gated,
+        }
+    }
+}
+
 /// Guest vector lanes kept in v128 locals across the instructions of a block, the wasm
 /// counterpart of the aarch64 `emit::VectorCache` (`docs/plans/39-vector-jit.md`): slot `i`
 /// is local `VECTOR_CACHE_FIRST + i` and holds the 128-bit lane of `Cpu` at `offsets[i]`
@@ -621,8 +634,9 @@ pub(crate) struct Gen<'a> {
 ///   after its call, so both sides agree where they join. It is always the branch emitted
 ///   after the fast one, so the slots it reloads are the ones the fast side leaves.
 ///
-/// The state is a translation-time fact about straight-line code: the block's only join with
-/// another path is its self-loop, whose head is the block's start, where the cache is empty.
+/// The state is a translation-time fact about each path: at a region's join (`Gen::enter_join`)
+/// it is what every way in agrees on (`VectorCache::meet`), and at the self-loop's head (the
+/// block's start) it is empty.
 #[derive(Clone, Copy, Default)]
 struct VectorCache {
     offsets: [Option<u32>; VECTOR_CACHE_SLOTS],
@@ -631,6 +645,18 @@ struct VectorCache {
 }
 
 impl VectorCache {
+    /// The slots both caches hold for the same lane. The cache is write-through, so a slot that
+    /// both ways into a join hold is right on each: it holds that way's value of the lane.
+    fn meet(self, other: VectorCache) -> VectorCache {
+        let mut met = self;
+        for (slot, held) in met.offsets.iter_mut().enumerate() {
+            if *held != other.offsets[slot] {
+                *held = None;
+            }
+        }
+        met
+    }
+
     fn slot_of(&self, offset: u32) -> Option<usize> {
         self.offsets.iter().position(|&held| held == Some(offset))
     }
@@ -686,6 +712,9 @@ impl<'a> Gen<'a> {
             links_used: 0,
             last: false,
             self_loop: None,
+            plan: RegionPlan::default(),
+            branch_landings: Vec::new(),
+            join_blocks: Vec::new(),
             sse_gated: false,
             evex_gated: false,
             vex_gated: false,
@@ -838,6 +867,146 @@ impl<'a> Gen<'a> {
             .op(op::RETURN);
     }
 
+    /// Opens the wasm `block`s of the region's internal branches (`RegionPlan`): one per branch,
+    /// ending at that branch's landing just in front of its target, and one per join, ending at
+    /// the join. They all open here and close in address order (`enter_join`), so they nest:
+    /// the one that closes first is the innermost.
+    fn open_region_blocks(&mut self) {
+        let count = self.insns.len();
+        self.branch_landings = vec![None; count];
+        self.join_blocks = vec![None; count];
+        // (closing join, branch index or `count` for the join's own block), opened in the
+        // reverse of their closing order.
+        let mut closing: Vec<(usize, usize)> = Vec::new();
+        for join in (0..count).filter(|&index| self.plan.joins[index]) {
+            for branch in 0..join {
+                if self.plan.targets[branch] == Some(join) && branch + 1 != join {
+                    closing.push((join, branch));
+                }
+            }
+            closing.push((join, count));
+        }
+        for &(join, branch) in closing.iter().rev() {
+            self.c.begin_block();
+            if branch == count {
+                self.join_blocks[join] = Some(self.c.depth());
+            } else {
+                self.branch_landings[branch] = Some((self.c.depth(), 0, JoinState::default()));
+            }
+        }
+    }
+
+    /// Takes the internal branch of instruction `index` (`RegionPlan::targets`): out to its
+    /// landing (`enter_join`), which stores the deferred flag record unless the join keeps it. A
+    /// branch to the very next instruction emits nothing.
+    fn internal_branch(&mut self, index: usize) {
+        let Some((depth, _, _)) = self.branch_landings[index] else {
+            return;
+        };
+        self.branch_landings[index] = Some((depth, self.prepaid_insns, self.join_state()));
+        let label = self.c.depth() - depth;
+        self.c.br(label);
+    }
+
+    /// What a join keeps when every way in agrees on it (`enter_join`).
+    fn join_state(&self) -> JoinState {
+        JoinState {
+            flags: self.flags,
+            pending_record: self.pending_record,
+            sse_gated: self.sse_gated,
+            evex_gated: self.evex_gated,
+            vex_gated: self.vex_gated,
+            vector_cache: self.vector_cache,
+        }
+    }
+
+    /// Starts instruction `index`, a join of the region: closes the landings of the branches to
+    /// it, each with the code that makes its accounting what the join expects, and the join's
+    /// own block. The join keeps what every way in agrees on (`JoinState`): the fused flag locals
+    /// and the deferred record, which name locals that hold on each way in the values they were
+    /// made from, the gates checked and the vector cache's common slots. Otherwise each way in
+    /// stores its record. Every way in pays up to the same `prepaid_insns`.
+    ///
+    /// `icount` accounting in a region counts list positions, which is what every exit and
+    /// prepayment already does with the instruction index. A branch that jumps over `s`
+    /// instructions takes them back off `icount`, so the count stays right on every path, and
+    /// is short of them only until the next payment (`Cpu::now_ns` allows for that). The join's
+    /// `prepaid_insns` is the largest any way in brings; each way in pays up to it.
+    fn enter_join(&mut self, index: usize) {
+        let falls_into = self.plan.falls_into[index];
+        let branches: Vec<(usize, u32, JoinState)> = (0..index)
+            .filter_map(|branch| match self.branch_landings[branch] {
+                Some((_, prepaid, state)) if self.plan.targets[branch] == Some(index) => {
+                    Some((branch, prepaid, state))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut prepaid = if falls_into { self.prepaid_insns } else { 0 };
+        let mut state = falls_into.then(|| self.join_state());
+        for &(_, branch_prepaid, branch_state) in &branches {
+            prepaid = prepaid.max(branch_prepaid);
+            state = Some(state.map_or(branch_state, |state| state.meet(branch_state)));
+        }
+        let state = state.unwrap_or_default();
+        let join_depth = self.join_blocks[index].expect("every join has a block");
+        if falls_into {
+            if state.pending_record.is_none() {
+                self.flush_flags();
+            }
+            if prepaid > self.prepaid_insns {
+                self.prepay(prepaid as usize);
+            }
+            if !branches.is_empty() {
+                let label = self.c.depth() - join_depth;
+                self.c.br(label);
+            }
+        }
+        for (position, &(branch, branch_prepaid, branch_state)) in branches.iter().enumerate() {
+            self.end();
+            if state.pending_record.is_none()
+                && let Some((lazy, size, src)) = branch_state.pending_record
+            {
+                self.store_lazy(lazy, size, src);
+            }
+            let skipped = (index - branch - 1) as i64;
+            let adjustment = prepaid as i64 - branch_prepaid as i64 - skipped;
+            if adjustment != 0 {
+                self.c
+                    .local_get(CPU)
+                    .local_get(CPU)
+                    .mem(op::I64_LOAD, ICOUNT)
+                    .i64_const(adjustment)
+                    .op(op::I64_ADD)
+                    .mem(op::I64_STORE, ICOUNT);
+            }
+            if prepaid != branch_prepaid {
+                self.store_cpu_u64(PREPAID_ICOUNT, prepaid as u64);
+            }
+            if self.addrs.chain == 0 && skipped > 0 {
+                self.c
+                    .local_get(CPU)
+                    .local_get(CPU)
+                    .mem(op::I64_LOAD, REGION_SKIPPED)
+                    .i64_const(skipped)
+                    .op(op::I64_ADD)
+                    .mem(op::I64_STORE, REGION_SKIPPED);
+            }
+            if position + 1 < branches.len() {
+                let label = self.c.depth() - join_depth;
+                self.c.br(label);
+            }
+        }
+        self.end();
+        self.pending_record = state.pending_record;
+        self.flags = state.flags;
+        self.prepaid_insns = prepaid;
+        self.sse_gated = state.sse_gated;
+        self.evex_gated = state.evex_gated;
+        self.vex_gated = state.vex_gated;
+        self.vector_cache = state.vector_cache;
+    }
+
     /// Ends the block at a fixed guest address.
     fn chain_to(&mut self, rip: u64, retired: u32) {
         self.materialize_flags();
@@ -850,8 +1019,31 @@ impl<'a> Gen<'a> {
         self.store_rip(rip);
         match self.next_link_cell(rip) {
             Some(cell) => self.linked_exit(cell, retired),
-            None => self.chain_exit(retired),
+            None => {
+                self.count_transition(if rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
+                    Transition::StubSamePage
+                } else {
+                    Transition::StubCrossPage
+                });
+                self.chain_exit(retired)
+            }
         }
+    }
+
+    /// One more of `kind` (`jit::transitions`), with the `jit-stats` feature; nothing without.
+    fn count_transition(&mut self, kind: Transition) {
+        count_transition(&mut self.c, kind);
+    }
+
+    /// `count_transition` for an exit to the fixed page offset `target` by the instruction
+    /// that ends at `next`.
+    fn count_exit(&mut self, source: ExitSource, next: u64, target: u64) {
+        self.count_transition(transitions::fixed_exit_kind(
+            source,
+            self.entry_rip,
+            next,
+            target,
+        ));
     }
 
     /// A link cell for an exit to page offset `rip`, if it may be linked: a fixed address in
@@ -968,6 +1160,8 @@ impl<'a> Gen<'a> {
 
     /// Ends the block at the guest address in local `target`.
     fn chain_to_local(&mut self, target: u32, retired: u32) {
+        self.count_transition(Transition::Indirect);
+        self.count_transition(Transition::StubIndirect);
         self.materialize_flags();
         self.c
             .local_get(CPU)
@@ -3893,47 +4087,20 @@ impl<'a> Gen<'a> {
     }
 
     fn named_register(insn: &Insn, reg: u8, size: u8) -> (u8, bool) {
-        if size == 1 && !insn.rex_present && HIGH_BYTE_REGS.contains(&reg) {
-            (reg - HIGH_BYTE_REG_BASE, true)
-        } else {
-            (reg, false)
-        }
+        lower::named_register(insn, reg, size)
     }
 
     fn rm_dst(insn: &Insn, size: u8) -> Dst {
-        if insn.md == MODRM_MOD_REGISTER {
-            let (reg, high) = Self::named_register(insn, insn.rm, size);
-            Dst::Reg(reg, high)
-        } else {
-            Dst::Mem
-        }
+        lower::rm_dst(insn, size)
     }
 
     fn rm_src(insn: &Insn, size: u8) -> Src {
-        match Self::rm_dst(insn, size) {
-            Dst::Reg(reg, high) => Src::Reg(reg, high),
-            Dst::Mem => Src::Mem,
-        }
-    }
-
-    fn reg_dst(insn: &Insn, size: u8) -> Dst {
-        let (reg, high) = Self::named_register(insn, insn.reg, size);
-        Dst::Reg(reg, high)
-    }
-
-    fn reg_src(insn: &Insn, size: u8) -> Src {
-        let (reg, high) = Self::named_register(insn, insn.reg, size);
-        Src::Reg(reg, high)
+        lower::rm_src(insn, size)
     }
 
     /// An immediate as the operand of an operation of `size` bytes: truncated to the width.
     fn imm_for(size: u8, imm: i64) -> u64 {
-        match size {
-            1 => imm as u8 as u64,
-            2 => imm as u16 as u64,
-            4 => imm as u32 as u64,
-            _ => imm as u64,
-        }
+        lower::imm_for(size, imm)
     }
 
     /// Truncates the i64 on the stack to `size` bytes.
@@ -4155,6 +4322,7 @@ impl<'a> Gen<'a> {
         let cc = cc & 15;
         let Some(fused) = self.flags.filter(|fused| Self::fused_serves(*fused, cc)) else {
             // `helper_cond` reads the record.
+            self.count_transition(Transition::LazyCondition);
             self.flush_flags();
             self.c
                 .local_get(CPU)
@@ -7200,8 +7368,10 @@ impl<'a> Gen<'a> {
     fn jcc(&mut self, cc: u8, target: u64, next: u64, retired: u32) {
         self.condition(cc);
         self.c.begin_if(BLOCK_VOID);
+        self.count_exit(ExitSource::Branch, next, target);
         self.chain_to(target, retired);
         self.end();
+        self.count_exit(ExitSource::FallThrough, next, next);
         self.chain_to(next, retired);
     }
 
@@ -7620,51 +7790,12 @@ impl<'a> Gen<'a> {
             KORTEST | KTEST if insn.vex && insn.rep == 0 && !insn.vex_l && !is_mem => {
                 self.opmask_test(&insn, insn.op == KORTEST, index, rip);
             }
-            0x00..=0x3f if insn.op & 7 < 6 && plain => {
-                let alu_op = ((insn.op >> 3) & 7) as u8;
-                let form = insn.op & 7;
-                let size = if form & 1 == 0 { 1 } else { osz };
-                if matches!(alu_op, ALU_ADC | ALU_SBB) && size < 4 {
+            // add/or/adc/sbb/and/sub/xor/cmp and test (`lower::Lowering::Alu`)
+            _ if Lowering::of(&insn).is_some() => {
+                let Some(stored) = lower::emit(self, &insn, next, k, rip) else {
                     return false;
-                }
-                let (dst, src) = match form {
-                    0 | 1 => (Self::rm_dst(&insn, size), Self::reg_src(&insn, size)),
-                    2 | 3 => (Self::reg_dst(&insn, size), Self::rm_src(&insn, size)),
-                    _ => (
-                        Dst::Reg(GUEST_RAX, false),
-                        Src::Imm(Self::imm_for(size, insn.imm)),
-                    ),
                 };
-                store = self.alu(&insn, alu_op, dst, src, size, next, k, rip);
-            }
-            0x80 | 0x81 | 0x83 if plain => {
-                let alu_op = insn.reg & 7;
-                let size = if insn.op == 0x80 { 1 } else { osz };
-                if matches!(alu_op, ALU_ADC | ALU_SBB) && size < 4 {
-                    return false;
-                }
-                store = self.alu(
-                    &insn,
-                    alu_op,
-                    Self::rm_dst(&insn, size),
-                    Src::Imm(Self::imm_for(size, insn.imm)),
-                    size,
-                    next,
-                    k,
-                    rip,
-                );
-            }
-            0x84 | 0x85 | 0xa8 | 0xa9 if plain => {
-                let size = if insn.op & 1 == 0 { 1 } else { osz };
-                let (dst, src) = if insn.op >= 0xa8 {
-                    (
-                        Dst::Reg(GUEST_RAX, false),
-                        Src::Imm(Self::imm_for(size, insn.imm)),
-                    )
-                } else {
-                    (Self::rm_dst(&insn, size), Self::reg_src(&insn, size))
-                };
-                store = self.alu(&insn, ALU_TEST, dst, src, size, next, k, rip);
+                store = stored;
             }
             0xf6 | 0xf7 if plain && matches!(insn.reg & 7, 0 | 2 | 3) => {
                 let size = if insn.op == 0xf6 { 1 } else { osz };
@@ -8263,6 +8394,14 @@ impl<'a> Gen<'a> {
                     return false;
                 }
             }
+            0x70..=0x7f | 0x180..=0x18f if self.plan.targets[k as usize].is_some() => {
+                self.condition((insn.op & 15) as u8);
+                self.c.begin_if(BLOCK_VOID);
+                self.internal_branch(k as usize);
+                self.end();
+                self.inlined += 1;
+                return true;
+            }
             0x70..=0x7f | 0x180..=0x18f => {
                 let target = next.wrapping_add(insn.imm as u64);
                 if self.last {
@@ -8272,6 +8411,7 @@ impl<'a> Gen<'a> {
                     // the fused locals) as they were.
                     self.condition((insn.op & 15) as u8);
                     self.c.begin_if(BLOCK_VOID);
+                    self.count_exit(ExitSource::Branch, next, target);
                     self.chain_to(target, retired);
                     self.end();
                 }
@@ -8287,16 +8427,30 @@ impl<'a> Gen<'a> {
                 self.read_reg(GUEST_RCX, false, count_size);
                 self.c.op(op::I64_EQZ);
                 self.c.begin_if(BLOCK_VOID);
-                self.chain_to(target, retired);
+                if self.plan.targets[k as usize].is_some() {
+                    self.internal_branch(k as usize);
+                } else {
+                    self.count_exit(ExitSource::Branch, next, target);
+                    self.chain_to(target, retired);
+                }
                 self.end();
                 if self.last {
+                    self.count_exit(ExitSource::FallThrough, next, next);
                     self.chain_to(next, retired);
                 }
                 self.inlined += 1;
                 return true;
             }
+            0xe9 | 0xeb if self.plan.targets[k as usize].is_some() => {
+                // Into the region: nothing at all when the target is next in the list.
+                self.internal_branch(k as usize);
+                self.inlined += 1;
+                return true;
+            }
             0xe9 | 0xeb => {
-                self.chain_to(next.wrapping_add(insn.imm as u64), retired);
+                let target = next.wrapping_add(insn.imm as u64);
+                self.count_exit(ExitSource::Jump, next, target);
+                self.chain_to(target, retired);
                 self.inlined += 1;
                 return true;
             }
@@ -8307,7 +8461,9 @@ impl<'a> Gen<'a> {
                 self.c.local_set(VALUE);
                 // `call` to the next instruction (getting rip) leaves the shadow stack alone.
                 self.push_return_address(k, rip, insn.imm != 0);
-                self.chain_to(next.wrapping_add(insn.imm as u64), retired);
+                let target = next.wrapping_add(insn.imm as u64);
+                self.count_exit(ExitSource::Call, next, target);
+                self.chain_to(target, retired);
                 self.inlined += 1;
                 return true;
             }
@@ -8497,20 +8653,21 @@ impl<'a> Gen<'a> {
         // has no loop to speak of.
         if self.addrs.chain != 0
             && self.link_cells != 0
-            && jumps_to(self.insns, rips, end_rip, self.entry_rip)
+            && jumps_to(self.insns, rips, self.entry_rip)
         {
             // Of type i64 like the function: every way out of the loop leaves the block, so
             // its end is never reached, and the function's result type checks after it.
             self.c.begin_loop(BLOCK_I64);
             self.self_loop = Some(self.c.depth());
         }
+        self.plan = RegionPlan::of(self.insns, rips);
+        self.open_region_blocks();
         for index in 0..count {
             let rip = rips[index];
-            let next = if index + 1 < count {
-                rips[index + 1]
-            } else {
-                end_rip
-            };
+            let next = blocks::next_rip(self.insns, rips, index);
+            if self.plan.joins[index] {
+                self.enter_join(index);
+            }
             self.last = index + 1 == count;
             let terminal = ends_block(&self.insns[index]);
             let clobbering_before = self.vector_clobbering_calls;
@@ -8518,8 +8675,12 @@ impl<'a> Gen<'a> {
                 self.after_instruction(index, clobbering_before);
                 let side_exit = !self.last && is_conditional_branch(&self.insns[index]);
                 if is_inline_terminator(&self.insns[index]) && !side_exit {
-                    self.finish();
-                    return;
+                    if self.last {
+                        self.finish();
+                        return;
+                    }
+                    // The rest of the region is reached by its internal branches.
+                    continue;
                 }
                 if terminal && !is_inline_terminator(&self.insns[index]) {
                     // An inline instruction the run loop must see the effect of (sti): back to
@@ -8528,18 +8689,21 @@ impl<'a> Gen<'a> {
                     self.flush_flags();
                     self.store_rip(next);
                     self.exit_ok(index as u32 + 1);
-                    self.finish();
-                    return;
+                    if self.last {
+                        self.finish();
+                        return;
+                    }
                 }
                 continue;
             }
             self.helper(index, rip, terminal);
             self.after_instruction(index, clobbering_before);
-            if terminal {
+            if terminal && self.last {
                 self.finish();
                 return;
             }
         }
+        self.count_exit(ExitSource::FallThrough, end_rip, end_rip);
         self.chain_to(end_rip, count as u32);
         self.finish();
     }
@@ -8784,11 +8948,11 @@ fn lane_form_inline(form: &EvexForm) -> bool {
     }
 }
 
-/// Whether a jcc or a direct jmp among `insns` (at page offsets `rips`, the last ending at
-/// `end_rip`) targets page offset `target`.
-fn jumps_to(insns: &[Insn], rips: &[u64], end_rip: u64, target: u64) -> bool {
+/// Whether a jcc or a direct jmp among `insns` (at page offsets `rips`) targets page offset
+/// `target`.
+fn jumps_to(insns: &[Insn], rips: &[u64], target: u64) -> bool {
     insns.iter().enumerate().any(|(index, insn)| {
-        let next = rips.get(index + 1).copied().unwrap_or(end_rip);
+        let next = blocks::next_rip(insns, rips, index);
         (is_conditional_branch(insn) || matches!(insn.op, 0xe9 | 0xeb))
             && next.wrapping_add(insn.imm as u64) == target
     })
@@ -8928,6 +9092,18 @@ pub(crate) struct ChainTables {
 ///
 /// With `link` the stub is the `LINK_TYPE` variant a linkable exit calls (`Gen::linked_exit`):
 /// its second parameter is the exit's link cell, which a hit fills with the block it enters.
+/// `Gen::count_transition` for any function whose parameter 0 is the `Cpu`.
+fn count_transition(c: &mut Code, kind: Transition) {
+    if let Some(offset) = transitions::counter_offset(kind) {
+        c.local_get(CPU)
+            .local_get(CPU)
+            .mem(op::I64_LOAD, offset)
+            .i64_const(1)
+            .op(op::I64_ADD)
+            .mem(op::I64_STORE, offset);
+    }
+}
+
 pub(crate) fn compile_chain_stub(tables: &ChainTables, link: bool) -> Vec<u8> {
     // parameters: 0 cpu, then the link cell for the linking variant; locals after them: i32 tlb
     // entry, jump cache entry, block slot; i64 rip, phys
@@ -9039,11 +9215,13 @@ pub(crate) fn compile_chain_stub(tables: &ChainTables, link: bool) -> Vec<u8> {
             .mem(op::I32_STORE, LINK_CELL_SLOT);
         c.op(op::END);
     }
+    count_transition(&mut c, Transition::StubHit);
     c.local_get(CPU)
         .local_get(block_slot)
         .return_call_indirect(BLOCK_TYPE);
     c.op(op::END);
     // miss: give back the pre-charge and return to the run loop (rip is already stored)
+    count_transition(&mut c, Transition::StubMiss);
     c.local_get(CPU)
         .local_get(CPU)
         .mem(op::I64_LOAD, ICOUNT)
@@ -9068,6 +9246,21 @@ pub(crate) fn compile_dispatch() -> Vec<u8> {
         .return_call_indirect(BLOCK_TYPE)
         .op(op::END);
     table_module_of_type(LINK_TYPE, &c.bytes, 0, 0)
+}
+
+/// The shared forms (`lower.rs`), each through this generator's own lowering.
+impl Lower for Gen<'_> {
+    fn accepts(&self, lowering: &Lowering) -> bool {
+        match lowering {
+            Lowering::Alu(_) => true,
+        }
+    }
+
+    fn alu(&mut self, insn: &Insn, alu: Alu, next: u64, index: u32, rip: u64) -> bool {
+        Gen::alu(
+            self, insn, alu.op, alu.dst, alu.src, alu.size, next, index, rip,
+        )
+    }
 }
 
 #[cfg(test)]
