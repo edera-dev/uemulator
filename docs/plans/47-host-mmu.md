@@ -1,6 +1,6 @@
 # A guest address space backed by the host MMU
 
-**Status:** phase 0 measured on an x86-64 host (2026-12-18, "Phase 0 results" below). It found the kernel's direct map under 1% of most rows' loads, so phase 1 is not being built; the cheaper step and phase 2 are what is left. The constraints below decide what is possible on which host.
+**Status:** phase 0 measured on an x86-64 host (2026-12-18, "Phase 0 results" below). It found the kernel's direct map under 1% of most rows' loads, so phase 1 is not being built. The cheaper step, a 16-byte TLB entry, is built ("The 16-byte TLB entry"). Phase 2 is designed for 4 KiB hosts ("Phase 2 on 4 KiB hosts") and not built. The constraints below decide what is possible on which host.
 
 Let a guest load or store be one host load or store at a host address the host MMU translates, instead of the soft-TLB probe in front of every access. This is the other structural lever from round 15 of `20-jit-perf.md`, beside `46-jit-regions.md`. The rows it is for are the memory-bound ones in `45-qemu-tcg-bench.md`.
 
@@ -141,6 +141,79 @@ The cheaper step's bound: 1024 entries per half (32 KiB a half, the footprint a 
 | pointer chase | 3.25 s | 3.21 s |
 
 Round-to-round spread on this VM is 5 to 10%, so only the losses are telling: the integer row, fork+exec and the shell lose to conflict misses with a quarter of the entries. Density alone does not buy much on a 48 KiB L1D, where neither layout's hot entries stay resident beside gzip's own data. Halving the entry without losing entries is the variant worth building.
+
+## The 16-byte TLB entry (built, 2026-12-18)
+
+`TlbEntry` is now `[tag, addend]`, 16 bytes. A slot has a data entry and an exec entry; each privilege's half of `Cpu::tlb` is the 4096 data entries followed by the 4096 exec entries, so a slot's exec entry is a fixed `TLB_EXEC_OFFSET` (64 KiB) past its data entry and both halves keep one stride for `tlb_active_base`. The inline load and store probes read only the data entries: 64 KiB per privilege, where the old interleaved layout spread every probe over 128 KiB. Only the chain stub, the cross-page link check and the return landing read the exec entries.
+
+The data tag is the page with the rights in its low bits: none for read and write, `TLB_TAG_READ_ONLY`, or `TLB_TAG_SHADOW_STACK` (a shadow-stack page, which ordinary reads may use). So:
+- **A store** compares the tag with the page of its last byte, exactly as before.
+- **A load** compares `(tag ^ last_byte) >> 12` with zero. On x86-64 that is `xor r8, [entry]; shr r8, 12; jnz`, and on aarch64 `eor`, `lsr`, `cbnz`. Each replaces the `and` and compare of the old exact match, so a load probe is no longer than before and still leaves NZCV alone on aarch64. The x86-64 slot index is also one shift shorter: `(la >> 8) & 0xfff0`.
+- **An empty tag** has every rights bit set and the top slot bit flipped (`TlbEntry::empty`). Since a load ignores the low bits, an empty tag must differ above them from every address that can probe its slot: the slot's own pages, and the next slot's, where an access straddling a page ends. A constant cannot do that. The first version flipped the lowest slot bit, which is the next slot for an even one: a straddling load from an empty even slot then hit and read the host at `la + 0`. `diff_memory`'s every-page-offset cases caught it, and `an_empty_entry_misses_every_address_of_its_slot` now covers it directly.
+- **Both entries of a slot hold one page or are empty**, because the per-slot bitmaps (`tlb_global`, `tlb_large`, `tlb_needs_ac`) describe the slot. A fill writes both from the walk that missed, whatever the access was, and a shadow-stack fill keeps the exec entry only when it is the same translation. Revoking stores (code on the page, the dirty log armed) sets `TLB_TAG_READ_ONLY` and keeps the read.
+
+Seven interleaved rounds against main on the same x86-64 host (medians; the 16-byte build was faster in the given number of the seven pairs):
+
+| Row | main | 16-byte entry | Faster in |
+|---|---:|---:|---:|
+| boot (direct) | 2.08 s | 2.01 s | 6 of 7 |
+| gzip compress | 6.45 s | 6.32 s | 6 of 7 |
+| gzip decompress | 1.87 s | 1.92 s | 4 of 7 |
+| shell builtins | 10.82 s | 10.34 s | 5 of 7 |
+| sequential reads | 2.70 s | 2.70 s | 3 of 7 |
+
+A later five-round run, on the same VM when it was about 15% slower overall: aes-256-cbc 5.45 s against 5.11 s (faster in 4 of 5), fork+exec 6.05 against 5.86 (3 of 5), the pointer chase 3.92 against 3.91 (4 of 5), and the integer row 5.11 against 5.36 (faster in 3 of 5 pairs, but a slower median).
+
+So 2 to 4% on the rows that probe most, and within this VM's 5 to 10% round-to-round noise on the rest. A 48 KiB L1D holds neither layout's working set beside gzip's own data. The cores this was meant for, with a 128 KiB L1D (the M-series P-cores), hold all of one half's data entries, which this host cannot show.
+
+The smaller entry also makes 8192 entries per half cost the data footprint 4096 used to (128 KiB), reaching 32 MiB instead of 16. In five rounds it was slower than 4096 on gzip (7.86 s against 6.68 s) and the integer row, and no faster on the pointer chase, which still misses on most loads over 64 MiB. So the table stays at 4096 entries.
+
+## Phase 2 on 4 KiB hosts: a design (2026-12-18, not built)
+
+Phase 0 bounds what phase 2 can give: the probe and the wait for its entry are 28% of gzip's block time and 17% of the sequential reads'. These rows' accesses are user accesses, which only phase 2 reaches. What follows is the design for x86-64 and arm64 Linux hosts with 4 KiB pages, worked out against this codebase; nothing of it is built. Each point names what forces it.
+
+**The arena: one window into a guest address space, not all of it.**
+- Linux puts a process's mappings in two clusters below 2^47, even under LA57 unless the process asks for higher addresses:
+  - low: a non-PIE binary at 0x400000 and its brk heap;
+  - high: PIE binaries near 2/3 of the user space (0x5555_5555_0000), and mmap and the stack below 0x7fff_ffff_f000.
+- A shadow of the whole lower half is 128 TiB, the host's entire user space on a 4-level host. Folding addresses (`la & mask`) is not possible: an alias that maps the same host page would hit without faulting.
+- So an arena is two windows, each `PROT_NONE`, `MAP_NORESERVE` reservations:
+  - `[0, 1 TiB)`, at `arena + la`;
+  - `[64 TiB, 128 TiB)`, at `arena + 1 TiB + (la - 64 TiB)`;
+  - 65 TiB in all. The inline access checks which window `la` is in (a subtract, a compare and a branch per window) and falls back to the soft-TLB probe outside both.
+- Only one such arena fits in a 47-bit host space beside the emulator itself. A 5-level host (57-bit user space, opted into with high mmap hints) fits many.
+
+**Which address space the arena holds.**
+- One arena per vCPU means one guest address space at a time. A CR3 write that switches to another address space must empty it: `mmap(MAP_FIXED | MAP_NORESERVE, PROT_NONE)` over the ranges it populated (kept as a list, since replacing a whole 65 TiB reservation costs in proportion to the page tables behind it).
+- Pipelines (gzip | md5sum, the openssl rows) switch at every pipe buffer, and fork+exec at every process. So the arena should follow an address space only once it has run long enough to win: for example after so many soft-TLB misses in one CR3, and back to the soft TLB for a CR3 that keeps switching. Phase 0's rows split cleanly: gzip compress, the shell builtins, the integer row and the memory rows are one process for seconds.
+- With threads (`docs/plans/22-smp-threads.md`) each vCPU needs its own arena, so on a 4-level host phase 2 is limited to one or two vCPUs, or to smaller windows.
+
+**Backing RAM with a file.**
+- `GuestRam` is a private heap allocation (`ram.rs`, `alloc_zeroed`). Mapping a guest page into an arena needs a second mapping of the same memory, so RAM must be `MAP_SHARED` from a `memfd`. The arena maps it at `phys` offsets, one page per fault.
+- That is a change to how RAM is allocated, so it goes behind the same opt-in as the handler below. The snapshot code reads RAM through `GuestRam` and does not care.
+
+**Fault recovery.**
+- An arena page is mapped only after the guest walk for it set Accessed (and Dirty for a writable mapping), as a TLB fill does now. Until then the host access faults.
+- The library offers the handler body: `EmulatedMachine::handle_host_fault(siginfo, ucontext) -> bool`. The embedder opts in through `MachineConfig`, installs its own `sigaction` handler (on an alternate stack) and calls it on the machine it keeps a reference to; `false` means the fault is not the machine's. The library installs nothing and keeps no global state: it finds the vCPU by the faulting PC, which must be inside one of its code segments.
+- Every arena access in generated code is recorded in a side table, by code offset, like a relocation (`jit/reloc.rs`), with its resume point: the slow path its soft-TLB miss already has (`Slow` in `emit_x64.rs`, the same in `emit.rs`). The handler only moves the PC there and returns. The slow path runs in normal context, so it may walk, fault into the guest, call `mmap` to fill the arena page, and take locks; the handler does none of that.
+- The persistent JIT cache must store the side table with the block, relocated like the code.
+
+**The dirty log and translated code.**
+- A page is mapped read-only until a store faults on it. The store's slow path then marks the dirty log, checks `page_has_code` and maps the page writable if neither forbids it: the soft TLB's write-tag rule (constraint 3).
+- `Cpu::mark_code` and arming the dirty log must make pages read-only again in every arena that maps them. That needs a reverse map from a physical page to the arena pages mapping it, kept by the fill path. Arming the dirty log for a checkpoint costs one `mprotect` per mapped range.
+
+**Privilege and invalidation.**
+- Only CPL 3 accesses to user pages (U set at every level) go through the arena, so SMAP, SMEP and supervisor-only pages never arise. Protection keys: an arena page is mapped only for key 0, or while PKRU allows its key; `set_pkru` empties the arena as it flushes the TLB.
+- INVLPG unmaps the page. INVPCID, CR4.PGE and CR0.PG changes empty the arena. SVM: no arena while a guest runs (nested paging, constraint 6).
+- A remap reaches another vCPU only through its shootdown IPI, as for the soft TLB.
+
+**What a fault costs, and so where it can lose.**
+- A SIGSEGV round trip and an `mmap` are a few microseconds each on Linux, a thousand soft-TLB misses' worth.
+- So phase 2 pays only on address spaces that touch each page many times: gzip's window and hash tables, the shell's heap, the memory rows. fork+exec and anything else that touches a page a few times before the process exits can only lose, which is another reason to switch per address space on measured misses.
+- 16 KiB hosts (Apple silicon) qualify only for transparent-huge-page-backed groups (constraint 1), and WebAssembly, iOS and UEFI not at all.
+
+**First prototype.**
+- x86-64 Linux, loads only, one vCPU, behind the `MachineConfig` opt-in, on gzip compress. It needs the memfd RAM, the arena with its two windows, the side table and the handler. Stores, the dirty log and code tracking come only if loads alone measure a win: gzip's loads are 79% of its probed accesses.
 
 ## Tests
 

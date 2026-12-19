@@ -74,7 +74,7 @@ fn stores_mark_after_arming(jit: bool) {
     assert!(dirty(&h.cpu, FIRST) && dirty(&h.cpu, SECOND));
     assert!(!dirty(&h.cpu, UNTOUCHED));
     // The tag comes back once the page is marked: the next stores are fast again.
-    let slot = &h.cpu.tlb[page(FIRST) & (TLB_ENTRIES_PER_MODE - 1)];
+    let slot = &h.cpu.tlb_view(page(FIRST) & (TLB_ENTRIES_PER_MODE - 1));
     assert_eq!(slot.tag_w, FIRST);
 }
 
