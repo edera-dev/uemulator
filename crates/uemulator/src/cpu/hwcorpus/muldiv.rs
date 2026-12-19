@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("muldiv", include_bytes!("data/muldiv.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("muldiv", include_bytes!("data/muldiv.bin"));
 
 #[test]
 fn mul8_r_0() {

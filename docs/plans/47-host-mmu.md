@@ -1,6 +1,6 @@
 # A guest address space backed by the host MMU
 
-**Status:** designed, not built (2026-12-17). The constraints below decide what is possible on which host; phase 0 measures before any code.
+**Status:** phase 0 measured on an x86-64 host (2026-12-18, "Phase 0 results" below). It found the kernel's direct map under 1% of most rows' loads, so phase 1 is not being built; the cheaper step and phase 2 are what is left. The constraints below decide what is possible on which host.
 
 Let a guest load or store be one host load or store at a host address the host MMU translates, instead of the soft-TLB probe in front of every access. This is the other structural lever from round 15 of `20-jit-perf.md`, beside `46-jit-regions.md`. The rows it is for are the memory-bound ones in `45-qemu-tcg-bench.md`.
 
@@ -71,6 +71,76 @@ Phase 1 speeds up kernel code that reads through the direct map (page-cache copi
 ### Phase 2: user memory on 4 KiB hosts
 
 A shadow per (address space, privilege) in a reserved host range, filled on fault (constraint 2), write-protected for dirty and code tracking (constraint 3), and kept in a small set keyed by CR3 (constraint 4). Only where the embedder installs the handler and the host page is 4 KiB. On 16 KiB hosts only THP-backed groups qualify, which phase 0 sizes.
+
+## Phase 0 results (2026-12-18, x86-64)
+
+Measured on a 4-core Intel Xeon (Sapphire Rapids, 2.1 GHz, 48 KiB L1D per core) under KVM, with the x86-64 backend at c2aa7db, the plan-45 guest and command line, uemulator only. Every row takes 2.4 to 3.2 times as long here as on the M3 Max of plan 45, so compare shares, not seconds. The VM has no hardware performance counters.
+
+### Probe against access
+
+`perf record -e cpu-clock` over one row, from its `BEGIN` line to its `END` line. At `END` the process is stopped and the JIT's code buffer is read out of `/proc/PID/mem`. Every sample is then mapped onto the disassembled host instruction and classed by what that instruction does in `emit_x64::tlb_probe`. A timer sample lands on the instruction after the one the core is waiting on, as round 15 found on the M3. So a sample on the addend load (`mov rdi, [rsi+8]`) is the wait for the tag compare before it, and a sample on the instruction after the guest access is the wait for the access.
+
+| Share of samples in generated code | gzip -6 compress | sequential reads |
+|---|---:|---:|
+| Samples in generated code, of all | 92.5% | 91.3% |
+| Probe: slot index, tag compare, branch | 19.6% | 16.4% |
+| Probe: waiting on the tag load | 8.3% | 0.6% |
+| Waiting on the guest access (which waits on the addend load) | 22.5% | 16.8% |
+| The access instruction itself | 1.2% | 1.6% |
+| The rest of the block | 48.0% | 64.4% |
+
+- On gzip the probe's own instructions and the wait for its entry take 28% of block time, and the guest access another 24%: about half, as round 15 measured on aarch64 (48%).
+- The hottest gzip instruction is a `movzbl` from the window, and most of its samples are the access's own latency. Removing the probe would not remove that.
+- Sequential reads wait little on the tag (the same entry 512 times in a row). Most of the rest of that block is guest registers loaded from and stored to `Cpu`, which the x86-64 backend does not pin.
+
+### Where the data lives
+
+A build that counts, in the inline probe, every load and store by the region of its address (`la >> 48`), and in `Cpu::translate` every TLB fill by privilege and leaf size. The process is signalled at the row's `BEGIN` and `END` lines and prints its counters at each, so the counts are the row's alone. Booted with `nokaslr`, so the regions sit at their defaults. This guest runs with 5-level paging (the CPU model offers LA57): the direct map is at `0xff11_0000_0000_0000`, vmalloc (and with it every kernel stack) at `0xffa0_0000_0000_0000`, vmemmap at `0xffd4_0000_0000_0000`, and the kernel image at the top.
+
+Only accesses made by inline probes are counted, not those of the interpreter, `rep_bulk` or the vector helpers, so the memcpy row is left out and the SHA-256 row's count is small. These counts also vary between runs of the same row by up to 2x (gzip decompress counted 123M loads in one run and 240M in another; why was not looked into), so read the shares, which stayed within a point or two.
+
+| Row | Loads (M) | user | direct map | vmalloc | vmemmap | kernel image | Stores (M) | of them direct map | Fills: supervisor 4 KiB | supervisor large | user 4 KiB | user large |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| gzip compress | 1255 | 99.0% | 0.4% | 0.4% | 0.0% | 0.2% | 325 | 0.6% | 122k | 112k | 11k | 0 |
+| gzip decompress | 123 | 94.3% | 2.3% | 2.6% | 0.3% | 0.5% | 28 | 3.3% | 32k | 57k | 47k | 0 |
+| openssl sha256 | 42 | 76.4% | 8.3% | 12.1% | 1.5% | 1.6% | 10 | 6.7% | 77k | 37k | 10k | 0 |
+| openssl aes-256-cbc (*) | 341 | 78.8% | 10.3% | 9.4% | 0.4% | 1.1% | 88 | 11.4% | | | | |
+| shell fork+exec | 335 | 19.8% | 26.0% | 41.5% | 7.9% | 4.8% | 173 | 15.4% | 361k | 859k | 353k | 0 |
+| shell builtins | 1940 | 99.1% | 0.4% | 0.3% | 0.0% | 0.2% | 934 | 0.3% | 61k | 24k | 0 | 0 |
+| shell text | 3618 | 98.2% | 0.8% | 0.7% | 0.0% | 0.3% | 1814 | 0.5% | 215k | 149k | 1272k | 0 |
+| CPU integer | 833 | 99.0% | 0.4% | 0.4% | 0.0% | 0.2% | 396 | 0.3% | 24k | 24k | 20k | 31k |
+| sequential reads | 809 | 99.5% | 0.2% | 0.1% | 0.1% | 0.1% | 2 | 24.3% | 11k | 42k | 1k | 1606k |
+| pointer chase (*) | 30 | 80.6% | 7.0% | 7.1% | 2.6% | 2.6% | 7 | 11.4% | 0 | 26k | 491k | 15386k |
+
+(*) These two timed out in the signalled runs, which shared the host with a test suite. Their numbers come from full boots minus a `bench.only=none` boot, which is noisier: the baseline itself varies by tens of millions of accesses between boots.
+
+- **The direct map is a quarter of fork+exec's loads and a tenth of the openssl rows'** (their pipe copies), and under 1% of gzip's, the shell's, the integer row's and the sequential reads'. Where the kernel is busy, its own stacks in vmalloc are the larger kernel share.
+- **So phase 1 as designed can speed up fork+exec by a few percent at most.** On gzip the probe costs about 1 ns per access (28% of 92.5% of its 6.3 s, over 1.58G probed accesses). fork+exec makes 87M direct-map loads, so removing their probe entirely would save about 0.09 s of its 5.1 s. Every other row gets nothing from phase 1, and each kernel load outside the direct map would pay the window check.
+- **User large leaves are the transparent huge pages** of the 64 MiB buffers. The soft TLB holds them as 4 KiB entries and reaches only 16 MiB, so the sequential row refills once per 4 KiB page per pass (1.6M fills). The pointer chase refills on nearly every load: 15.4M fills for 20M chase steps. Each refill is cheap (from the large-page cache, round 3 of plan 45), but in a `perf` profile of the chase row `translate`, `fill_tlb`, `walk`, `mem_read` and the load helper together take 15% of the row. Another 57% is the host's `memmove` inside `phys_read`: the slow path's copy of the chase load itself, which misses DRAM wherever it is done.
+
+### What full coverage could give
+
+If every guest access in a row were one host access, the probe's own share would go: 28% of block time on gzip and 17% on the sequential reads, as the first table puts it. The access's latency stays. That bounds phase 2 on a 4 KiB host, and phase 2 is the only phase that reaches user memory, where these rows' accesses are. Phase 1 saves the same per access, but on direct-map accesses only: about 2% of fork+exec.
+
+So phase 1 is not worth its three generators' worth of window checks and its invalidation rules for these rows, and is not being built. What the measurements point at instead:
+- the soft TLB's reach over transparent huge pages (the sequential reads, the pointer chase), which the 16-byte entry makes cheaper to extend;
+- phase 2, for everything else, on 4 KiB hosts.
+
+### A 1024-entry TLB
+
+The cheaper step's bound: 1024 entries per half (32 KiB a half, the footprint a 16-byte entry would give 2048 entries). Three interleaved rounds against main:
+
+| Row | main | 1024 entries |
+|---|---:|---:|
+| gzip compress | 6.57 s | 6.31 s |
+| gzip decompress | 1.95 s | 1.89 s |
+| shell fork+exec | 5.17 s | 5.32 s |
+| shell builtins | 10.74 s | 10.85 s |
+| CPU integer | 4.42 s | 4.62 s |
+| sequential reads | 2.66 s | 2.71 s |
+| pointer chase | 3.25 s | 3.21 s |
+
+Round-to-round spread on this VM is 5 to 10%, so only the losses are telling: the integer row, fork+exec and the shell lose to conflict misses with a quarter of the entries. Density alone does not buy much on a 48 KiB L1D, where neither layout's hot entries stay resident beside gzip's own data. Halving the entry without losing entries is the variant worth building.
 
 ## Tests
 
