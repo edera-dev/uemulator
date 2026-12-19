@@ -579,6 +579,12 @@ pub(crate) struct Cpu {
     /// block's total.
     #[snapshot(skip)]
     pub prepaid_icount: u64,
+    /// Instructions a JIT region's internal branches jumped over since the block was entered,
+    /// kept only by blocks compiled without chaining (the lockstep verifier's): their exit counts
+    /// are list positions, which include the skipped ones (`jit::blocks::RegionPlan`), and
+    /// `step_block` subtracts these to report what really retired in `last_block_insns`.
+    #[snapshot(skip)]
+    pub region_skipped: u64,
     /// One plus the block index of the instruction whose slow-path memory access is in progress
     /// (0: none). The access may reach a device, which reads the clock, and the instructions of
     /// the block before this one are not in `icount` yet (`now_ns` adds them). Written by the
@@ -1258,6 +1264,7 @@ impl Cpu {
             chain_phys_bias: 0,
             shadow_stack_on: false,
             prepaid_icount: 0,
+            region_skipped: 0,
             slow_access_insn: 0,
             trace: None,
             helper_histogram: None,
@@ -1325,7 +1332,14 @@ impl Cpu {
             .slow_access_insn
             .saturating_sub(1)
             .saturating_sub(self.prepaid_icount);
-        let busy = self.icount - self.slice_base_icount + self.time_carry + unpaid;
+        // In that order: in a JIT region that jumped over instructions `icount` is short of them
+        // until the block pays (`jit::blocks::RegionPlan`), and only with `unpaid` added is it
+        // the true count again, never below `slice_base_icount`.
+        let busy = self
+            .icount
+            .wrapping_add(unpaid)
+            .wrapping_sub(self.slice_base_icount)
+            + self.time_carry;
         self.time_base_ns + busy / self.time_divisor * NS_PER_INSN + self.idle_skipped_ns
     }
 
