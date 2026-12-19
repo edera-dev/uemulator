@@ -121,8 +121,9 @@ pub(crate) fn prologue(base: u64) -> Prologue {
 /// narrow operation's carry, sign, zero and overflow land in the host flags: a sub as `cmp`, an
 /// add as `add` of the first operand recovered from the result, a logic result as `test`. inc
 /// and dec keep CF, the carry-in their record holds in `lazy_src`, which `stc`/`clc` put back
-/// after the add or sub that sets the rest. An `Eflags` record is loaded with `popfq`, masked to
-/// the arithmetic flags so the host's DF, TF and AC stay clear.
+/// after the add or sub that sets the rest. An `Eflags` record is loaded with `popfq` into the
+/// host's own flags with only the arithmetic ones replaced, so the host's DF, TF, AC, IF and IOPL
+/// stay as they were (at ring 0 `popfq` would otherwise clear IF).
 ///
 /// Clobbers rax, rcx, rdx, r8 and r10 (block code keeps nothing in them across a condition) and
 /// the 8 bytes below the return address.
@@ -140,7 +141,13 @@ fn flags_stub(a: &mut Asm) -> u64 {
     a.jcc(NE, not_eflags);
     a.ld(first, mem(CPU, offset_of!(Cpu, eflags) as i32));
     a.alu_ri(AND, first, ARITH as i32, false);
-    a.push(first);
+    // Only the arithmetic bits change: at ring 0 (the UEFI app) `popfq` also loads IF and IOPL,
+    // so the image is the host's own flags with ARITH replaced, not the guest's alone.
+    a.pushfq();
+    a.pop(second);
+    a.alu_ri(AND, second, !ARITH as i32, true);
+    a.alu_rr(OR, second, first, true);
+    a.push(second);
     a.popfq();
     a.mov_imm(shift, 1);
     a.ret();

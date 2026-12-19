@@ -1478,6 +1478,10 @@ impl Asm {
         self.code.push(0x9d);
     }
 
+    pub fn pushfq(&mut self) {
+        self.code.push(0x9c);
+    }
+
     /// Sets or clears CF alone.
     pub fn set_carry(&mut self, carry: bool) {
         self.code.push(if carry { 0xf9 } else { 0xf8 });
