@@ -2519,3 +2519,42 @@ fn scalar_moves_chained_with_arithmetic_match_the_interpreter() {
         }
     }
 }
+
+/// With the underflow mask clear the guest raises underflow for every tiny result, exact or not,
+/// while the host (all masked) raises it only for a tiny inexact one and so leaves no flag for
+/// an exact denormal. The x86-64 backend therefore takes the host-flag path only when the
+/// guest's underflow is masked: 2^-126 * 0.5 and 2^-126 / 2 must still reach the interpreter's #XM.
+#[test]
+fn an_exact_tiny_result_with_underflow_unmasked_still_raises() {
+    // Reset with UM (bit 11) clear, with PE also set, and with UE already set (unmasked).
+    const MXCSRS_UNDERFLOW_UNMASKED: [u32; 3] = [0x1780, 0x17a0, 0x1790];
+    const SINGLE_MIN_NORMAL: u128 = 0x0080_0000;
+    const SINGLE_HALF: u128 = 0x3f00_0000;
+    const SINGLE_TWO: u128 = 0x4000_0000;
+    const DOUBLE_MIN_NORMAL: u128 = 0x0010_0000_0000_0000;
+    const DOUBLE_HALF: u128 = 0x3fe0_0000_0000_0000;
+    const DOUBLE_TWO: u128 = 0x4000_0000_0000_0000;
+    #[rustfmt::skip]
+    let table: &[(&str, &[u8], u128, u128)] = &[
+        ("mulss xmm1, xmm2", &[0xf3, 0x0f, 0x59, 0xca, 0xf4], SINGLE_MIN_NORMAL, SINGLE_HALF),
+        ("divss xmm1, xmm2", &[0xf3, 0x0f, 0x5e, 0xca, 0xf4], SINGLE_MIN_NORMAL, SINGLE_TWO),
+        ("mulsd xmm1, xmm2", &[0xf2, 0x0f, 0x59, 0xca, 0xf4], DOUBLE_MIN_NORMAL, DOUBLE_HALF),
+        ("divsd xmm1, xmm2", &[0xf2, 0x0f, 0x5e, 0xca, 0xf4], DOUBLE_MIN_NORMAL, DOUBLE_TWO),
+    ];
+    for (name, code, tiny, factor) in table {
+        let code = warmed(code);
+        let double = is_double(name);
+        for mxcsr in MXCSRS_UNDERFLOW_UNMASKED {
+            let result = run_serialized(&code, |harness| {
+                fill(harness, Operands::Ordinary, double, 0, mxcsr);
+                harness.cpu.xmm[1] = *tiny;
+                harness.cpu.xmm[2] = *factor;
+            });
+            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                panic!(
+                    "`{name}`, mxcsr {mxcsr:#x}: jit differs from the interpreter, {difference}"
+                );
+            }
+        }
+    }
+}

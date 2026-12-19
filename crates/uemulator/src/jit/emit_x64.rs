@@ -95,6 +95,8 @@ const MXCSR_MASK_SHIFT: u8 = 7;
 /// MXCSR's control bits that change a result: DAZ (6), the rounding control (14:13) and FTZ
 /// (15). All clear is Rust's default, which the host keeps (`docs/plans/31-host-fpu.md`).
 const MXCSR_HOST_CONTROL: u32 = 1 << 6 | 3 << 13 | 1 << 15;
+/// MXCSR's underflow mask (UM, bit 11), `MXCSR_MASK_SHIFT` above UE.
+const MXCSR_UNDERFLOW_MASK: u32 = 1 << (4 + MXCSR_MASK_SHIFT as u32);
 /// What `Cpu::evex_gate` requires of XCR0: the SSE, AVX and AVX-512 state components.
 const XCR0_EVEX_STATE: u64 = XCR0_SSE | XCR0_AVX | XCR0_AVX512;
 const XCR0_VEX_STATE: u64 = XCR0_SSE | XCR0_AVX;
@@ -6074,6 +6076,12 @@ impl<'a> Gen<'a> {
             self.a.ld_ext(SCRATCH_A, mem(CPU, MXCSR), 4, false);
             self.a.test_ri(SCRATCH_A, MXCSR_HOST_CONTROL as i32, false);
             self.a.jcc(NE, checked_path);
+            // With underflow unmasked the guest raises it for every tiny result, exact or not;
+            // the host (all masked) flags only an inexact one, so no host flag would show an
+            // exact denormal. Unmasked underflow takes the checked path.
+            self.a
+                .test_ri(SCRATCH_A, MXCSR_UNDERFLOW_MASK as i32, false);
+            self.a.jcc(E, checked_path);
             let entry_cache = self.vector_cache;
             self.float_vector_lanes(insn, form, memory, memory_bytes, false, slow);
             self.refuse_new_host_flags(flags_slow);
