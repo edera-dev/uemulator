@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("alu", include_bytes!("data/alu.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("alu", include_bytes!("data/alu.bin"));
 
 #[test]
 fn add_rr8_0() {
