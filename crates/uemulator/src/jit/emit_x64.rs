@@ -943,7 +943,7 @@ enum PendingResult {
 /// it names still sits in a pinned guest register (or is a constant), as `emit.rs` does on
 /// aarch64: most records are replaced by a later ALU instruction before anything reads them,
 /// and each store cost three. Only the low `size` bytes of the values count (`flags::compute`
-/// and `rebuild_flags_from_sub` mask them), so a byte or word result merged into its register
+/// and `arch_x64::flags_stub` mask them), so a byte or word result merged into its register
 /// is as good as the narrow value. `Gen::flush_flags` stores it; see `Gen::pending_flags` for
 /// when.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -967,7 +967,7 @@ impl PendingFlags {
 
 /// The instructions a deferred flag record (`Gen::pending_flags`) may stay pending across:
 /// moves, lea, push and pop, the ALU group without adc, sbb or LOCK, test and jcc. Their
-/// lowerings reach `Cpu`'s flag record only through `store_lazy`, `call`, `rebuild_flags_from_sub`
+/// lowerings reach `Cpu`'s flag record only through `store_lazy`, `call`, `host_flags_from_record`
 /// and `materialize_flags`, which store or replace it, write pinned registers only through
 /// `write_reg`, and leave the block only through the exit functions, which store it. Adding an
 /// opcode here means checking its lowering for the same.
@@ -1058,6 +1058,8 @@ pub(crate) struct Addrs {
     /// `arch_x64::pinned_call`: calls `CALL_TARGET` with the pinned guest registers stored to
     /// `Cpu` around it (`Gen::call`).
     pub pinned_call: u64,
+    /// `arch_x64::flags_stub` (`Gen::host_flags_from_record`).
+    pub flags: u64,
 }
 
 pub(crate) struct Gen<'a> {
@@ -2534,7 +2536,7 @@ impl<'a> Gen<'a> {
             let done = self.a.label();
             let generic = self.a.label();
             if cc >> 1 != CONDITION_PARITY {
-                self.rebuild_flags_from_sub(generic);
+                self.host_flags_from_record(generic);
                 self.a.mov_imm(rd, 0);
                 self.a.setcc(cc & 15, rd);
                 self.a.jmp(done);
@@ -4096,36 +4098,18 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
-    /// With no live host flags, sets them from the record the previous flag writer left in `Cpu`
-    /// when it was a `sub` or `cmp`: `lazy_dst` is the result and `lazy_src` the subtrahend, so
-    /// `(dst + src) << s` and `src << s`, with `s` aligning the operand width to 64 bits, compare
-    /// exactly as the guest did. Any other record jumps to `generic`. A conditional branch that
-    /// starts a block (the second of two on one compare) would otherwise call `helper_cond`.
-    /// Only SF, ZF, CF and OF come out right: the operands are shifted up, so the low byte the
-    /// parity flag reads is always zero, which is why the parity conditions use the helper
-    /// (`CONDITION_PARITY`). Clobbers `ACC`, `OPERAND`, `SCRATCH_C` and `SCRATCH_D`.
-    fn rebuild_flags_from_sub(&mut self, generic: Label) {
+    /// With no live host flags, sets them from the lazy record in `Cpu` through
+    /// `arch_x64::flags_stub`, or jumps to `generic` (`helper_cond`) for a record the stub does
+    /// not handle. Only CF, ZF, SF and OF come out right for every record the stub handles (PF
+    /// only for an `Eflags` one), which is why the parity conditions skip this and use the
+    /// helper (`CONDITION_PARITY`). Clobbers `ACC`, `OPERAND`, `ADDR`, `SCRATCH_C` and
+    /// `SCRATCH_D`; the stub saves no vector state and needs none, so it is not a `call`.
+    fn host_flags_from_record(&mut self, generic: Label) {
         // Callers store a deferred record before their first branch (`pending_flags`).
         #[cfg(test)]
         assert!(self.pending_flags.is_none());
-        let (difference, subtrahend) = (SCRATCH_C, SCRATCH_D);
-        self.a.ld_ext(ACC, mem(CPU, LAZY_OP), 2, false);
-        self.a.mov_rr(OPERAND, ACC, false);
-        self.a.alu_ri(AND, OPERAND, 0xff, false);
-        self.a.alu_ri(CMP, OPERAND, LazyFlagsOp::Sub as i32, false);
-        self.a.jcc(NE, generic);
-        self.a.shift_ri(SHR, ACC, LAZY_SIZE_SHIFT as u8, false);
-        // The count the shifts below take from cl: 64 - 8 * size
-        self.a.mov_imm(OPERAND, 8);
-        self.a.alu_rr(SUB, OPERAND, ACC, false);
-        self.a.shift_ri(SHL, OPERAND, 3, false);
-        self.a.ld(difference, mem(CPU, LAZY_DST));
-        self.a.ld(subtrahend, mem(CPU, LAZY_SRC));
-        self.a
-            .lea(difference, mem_idx(difference, subtrahend, 0, 0));
-        self.a.shift_cl(SHL, difference, true);
-        self.a.shift_cl(SHL, subtrahend, true);
-        self.a.alu_rr(CMP, difference, subtrahend, true);
+        self.a.call_abs(self.addrs.flags);
+        self.a.jrcxz_to(generic);
     }
 
     /// Conditional branch ending the block. With `live` host flags the guest condition code is
@@ -4150,7 +4134,7 @@ impl<'a> Gen<'a> {
             let generic = self.a.label();
             let rebuild = cc >> 1 != CONDITION_PARITY;
             if rebuild {
-                self.rebuild_flags_from_sub(generic);
+                self.host_flags_from_record(generic);
                 self.a.jcc(cc & 15, taken);
                 self.a.jmp(resume);
             }
@@ -8035,6 +8019,7 @@ mod tests {
         exit_fail: 0,
         chain: 0,
         pinned_call: 0,
+        flags: 0,
     };
 
     /// `extern "C" fn(page_base) -> rip_to(offset)`, with the frame slot set up as the
@@ -8201,6 +8186,7 @@ mod tests {
         exit_fail: 0,
         chain: 1,
         pinned_call: 0,
+        flags: 0,
     };
 
     /// SSE4.2, the oldest host that compiles every lane form, plus whatever `extra` turns on.
