@@ -6,7 +6,7 @@
 
 use super::Corpus;
 
-static CORPUS: Corpus = Corpus::new("avx", include_bytes!("data/avx.bin"));
+pub(super) static CORPUS: Corpus = Corpus::new("avx", include_bytes!("data/avx.bin"));
 
 #[test]
 fn vpaddb_128_0() {
