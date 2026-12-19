@@ -4933,12 +4933,46 @@ impl<'a> Gen<'a> {
                 self.asm.cbz(SAVED_EXTRA, no_flags, true);
             }
             // x1 still holds the packed CF/OF.
+            let helper = self.asm.label();
+            self.merge_rotate_flags_inline(helper, no_flags);
+            self.asm.bind(helper);
             self.asm.mov(0, CPU);
             self.call(self.addrs.rotate_flags);
             self.asm.bind(no_flags);
         }
         self.live = None;
         stored
+    }
+
+    /// What `helper_set_rotate_flags` does with the packed CF/OF in x1, inline for the records
+    /// where it is a rewrite, then a branch to `done`; anything else branches to `helper`. A
+    /// logic or `SzpCfOf` record has AF clear and SF, ZF and PF from its result, so the merged
+    /// flags are an `SzpCfOf` record of the same result and size with the new CF and OF; an
+    /// `Eflags` record gets the two bits replaced. The record is in `Cpu`: a rotate never runs
+    /// with one pending (`keeps_pending_flags`). Clobbers x0 and x2.
+    fn merge_rotate_flags_inline(&mut self, helper: Label, done: Label) {
+        const _: () = assert!(LazyFlagsOp::Eflags as u8 == 0 && CF_OF_OF_BIT == 1);
+        debug_assert!(self.pending_flags.is_none());
+        let rewrite = self.asm.label();
+        self.asm.ldrb(0, CPU, LAZY_OP_OFFSET);
+        self.asm.cmp_imm(0, LazyFlagsOp::Logic as u32, false);
+        self.asm.b_cond(EQ, rewrite);
+        self.asm.cmp_imm(0, LazyFlagsOp::SzpCfOf as u32, false);
+        self.asm.b_cond(EQ, rewrite);
+        self.asm.cbnz(0, helper, false);
+        self.asm.ldr(0, CPU, EFLAGS_OFFSET);
+        self.asm.bfi(0, 1, CF.trailing_zeros(), 1, true);
+        self.asm.ubfx(2, 1, CF_OF_OF_BIT, 1, false);
+        self.asm.bfi(0, 2, OF.trailing_zeros(), 1, true);
+        self.asm.str(0, CPU, EFLAGS_OFFSET);
+        self.asm.b(done);
+        self.asm.bind(rewrite);
+        // The size byte above the op stays.
+        self.asm.mov_imm(0, LazyFlagsOp::SzpCfOf as u64);
+        self.asm.strb(0, CPU, LAZY_OP_OFFSET);
+        self.asm.ubfx(2, 1, 0, 2, false);
+        self.asm.str(2, CPU, LAZY_SRC_OFFSET);
+        self.asm.b(done);
     }
 
     /// With no live host flags, sets them from the record the previous flag writer left in `Cpu`
