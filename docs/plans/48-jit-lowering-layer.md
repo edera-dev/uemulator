@@ -1,6 +1,6 @@
 # One lowering for three JIT backends
 
-**Status:** in progress (2026-12-18). The parity census is built (`jit/parity_tests.rs`, `hack/jit/parity.sh`); the shared lowering layer and the x86-64 parity work below are designed, not built.
+**Status:** in progress (2026-12-18). The parity census is built (`jit/parity_tests.rs`, `hack/jit/parity.sh`), and the shared lowering layer has its first family (`jit/lower.rs`, the ALU forms); the rest of the layer and the x86-64 parity work below are designed, not built.
 
 The aarch64 (`jit/emit.rs`), x86-64 (`jit/emit_x64.rs`) and WebAssembly (`jit/emit_wasm.rs`) generators are three hand-written translators of the same decoded instructions, about 9,000 lines each. Each lowering is written three times (rorx, VEX vpshufb, the bare string forms and the dead rotate flags of round 3 in `45-qemu-tcg-bench.md` were), and what each backend lowers drifts: a form is inline on one and goes to `helper_exec` on another. A little is shared already: `jit/helpers.rs` decides flag liveness (`flag_record_needed`, `flags_dead_after`), which string forms are inline (`inline_long_string`, `inline_rep_string`) and what ends a block, and `jit/vector.rs`'s lane engine turns a vector instruction into a `VectorOp` that each backend implements.
 
@@ -74,9 +74,16 @@ The layer moves the decisions into `jit/lower.rs`, compiled for every JIT host:
 
 That is the lane engine's shape (`vector::legacy_form` and friends produce a `VectorOp`, each backend maps it to host instructions), applied to scalar code. A full micro-op IR (`05-ir-interp.md`) is not the goal: each backend keeps its own instruction selection, which is where aarch64's shifted narrow operations, x86-64's memory operands and WebAssembly's locals pay off.
 
-It must not cost generated-code quality. Every migration step compares the code emitted for the whole corpus before and after (it must be byte for byte the same unless the step says why not) and the plan-45 rows.
+It must not cost generated-code quality. Every migration step compares the code emitted for the whole corpus before and after (it must be byte for byte the same unless the step says why not) and the plan-45 rows. The census records it: each test also writes the byte count and an FNV-1a hash of every translation it caused, with relocations and cross-page link words (host addresses, which move from run to run) hashed as zeros (`jit::code_digest`), and `hack/jit/parity.py --code DIR` prints them for diffing two censuses. A WebAssembly block names decoded instructions and link cells by their linear-memory addresses, which move whenever the binary's static data changes, so there only the byte counts compare across builds.
 
 Order: the ALU family first (add, or, adc, sbb, and, sub, xor, cmp, test in every operand form), then inc/dec, neg/not, mov and movzx/movsx, lea, shifts and rotates, imul, setcc/cmovcc, push/pop, then the forms behind the gaps above.
+
+### Built so far
+
+- `jit/lower.rs` with `Lowering::Alu` (the `00`-`3d`, `80`/`81`/`83`, `84`/`85` and `a8`/`a9` forms without LOCK), the shared `Dst`/`Src` operands, `named_register` and the ModRM operand helpers, the `ALU_*` numbering and `Shape` (the LOCK/`67` rule). Each generator matches `_ if Lowering::of(&insn).is_some()` where its three ALU arms were and implements `Lower` with its existing `Gen::alu`; the WebAssembly one declines 8- and 16-bit adc/sbb in `accepts`.
+- The census code digest, unchanged by the move on x86-64 for every corpus category and with the same byte counts on wasm32.
+
+To add a lowering now: if its family is in `lower.rs`, describe the form there and every backend gets it through its `Lower` method, or declines it in `accepts` with the reason; otherwise add a `Lowering` variant, its recognition and a `Lower` method, implement it on each backend you can, and decline it on the rest. Either way give it a differential case, and the census shows any backend that still interprets it.
 
 ## x86-64 block code against aarch64's
 

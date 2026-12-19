@@ -1612,6 +1612,10 @@ impl Jit {
                 links.as_ptr() as usize as u32
             },
         );
+        // The function body names the link cells and decoded instructions by their addresses in
+        // linear memory, which a change to the generator does not move.
+        #[cfg(test)]
+        super::code_digest::record(&compiled.code, &[]);
         if second_page == NO_SECOND_PAGE {
             let serial = state.next_serial;
             state.next_serial += 1;
