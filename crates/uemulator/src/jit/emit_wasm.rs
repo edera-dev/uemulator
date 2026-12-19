@@ -40,6 +40,7 @@ use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
     Dst, Lower, Lowering, Src,
 };
+use super::transitions::{self, ExitSource, Transition};
 use super::vector::{
     CompareRelation, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED, ElementShift, FloatForm,
     FloatOp, MXCSR_HOST_EXACT, MXCSR_HOST_EXACT_BITS, SINGLE_INFINITY_DOUBLED,
@@ -826,8 +827,31 @@ impl<'a> Gen<'a> {
         self.store_rip(rip);
         match self.next_link_cell(rip) {
             Some(cell) => self.linked_exit(cell, retired),
-            None => self.chain_exit(retired),
+            None => {
+                self.count_transition(if rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
+                    Transition::StubSamePage
+                } else {
+                    Transition::StubCrossPage
+                });
+                self.chain_exit(retired)
+            }
         }
+    }
+
+    /// One more of `kind` (`jit::transitions`), with the `jit-stats` feature; nothing without.
+    fn count_transition(&mut self, kind: Transition) {
+        count_transition(&mut self.c, kind);
+    }
+
+    /// `count_transition` for an exit to the fixed page offset `target` by the instruction
+    /// that ends at `next`.
+    fn count_exit(&mut self, source: ExitSource, next: u64, target: u64) {
+        self.count_transition(transitions::fixed_exit_kind(
+            source,
+            self.entry_rip,
+            next,
+            target,
+        ));
     }
 
     /// A link cell for an exit to page offset `rip`, if it may be linked: a fixed address in
@@ -944,6 +968,8 @@ impl<'a> Gen<'a> {
 
     /// Ends the block at the guest address in local `target`.
     fn chain_to_local(&mut self, target: u32, retired: u32) {
+        self.count_transition(Transition::Indirect);
+        self.count_transition(Transition::StubIndirect);
         self.materialize_flags();
         self.c
             .local_get(CPU)
@@ -4104,6 +4130,7 @@ impl<'a> Gen<'a> {
         let cc = cc & 15;
         let Some(fused) = self.flags.filter(|fused| Self::fused_serves(*fused, cc)) else {
             // `helper_cond` reads the record.
+            self.count_transition(Transition::LazyCondition);
             self.flush_flags();
             self.c
                 .local_get(CPU)
@@ -7149,8 +7176,10 @@ impl<'a> Gen<'a> {
     fn jcc(&mut self, cc: u8, target: u64, next: u64, retired: u32) {
         self.condition(cc);
         self.c.begin_if(BLOCK_VOID);
+        self.count_exit(ExitSource::Branch, next, target);
         self.chain_to(target, retired);
         self.end();
+        self.count_exit(ExitSource::FallThrough, next, next);
         self.chain_to(next, retired);
     }
 
@@ -8182,6 +8211,7 @@ impl<'a> Gen<'a> {
                     // the fused locals) as they were.
                     self.condition((insn.op & 15) as u8);
                     self.c.begin_if(BLOCK_VOID);
+                    self.count_exit(ExitSource::Branch, next, target);
                     self.chain_to(target, retired);
                     self.end();
                 }
@@ -8197,16 +8227,20 @@ impl<'a> Gen<'a> {
                 self.read_reg(GUEST_RCX, false, count_size);
                 self.c.op(op::I64_EQZ);
                 self.c.begin_if(BLOCK_VOID);
+                self.count_exit(ExitSource::Branch, next, target);
                 self.chain_to(target, retired);
                 self.end();
                 if self.last {
+                    self.count_exit(ExitSource::FallThrough, next, next);
                     self.chain_to(next, retired);
                 }
                 self.inlined += 1;
                 return true;
             }
             0xe9 | 0xeb => {
-                self.chain_to(next.wrapping_add(insn.imm as u64), retired);
+                let target = next.wrapping_add(insn.imm as u64);
+                self.count_exit(ExitSource::Jump, next, target);
+                self.chain_to(target, retired);
                 self.inlined += 1;
                 return true;
             }
@@ -8217,7 +8251,9 @@ impl<'a> Gen<'a> {
                 self.c.local_set(VALUE);
                 // `call` to the next instruction (getting rip) leaves the shadow stack alone.
                 self.push_return_address(k, rip, insn.imm != 0);
-                self.chain_to(next.wrapping_add(insn.imm as u64), retired);
+                let target = next.wrapping_add(insn.imm as u64);
+                self.count_exit(ExitSource::Call, next, target);
+                self.chain_to(target, retired);
                 self.inlined += 1;
                 return true;
             }
@@ -8450,6 +8486,7 @@ impl<'a> Gen<'a> {
                 return;
             }
         }
+        self.count_exit(ExitSource::FallThrough, end_rip, end_rip);
         self.chain_to(end_rip, count as u32);
         self.finish();
     }
@@ -8838,6 +8875,18 @@ pub(crate) struct ChainTables {
 ///
 /// With `link` the stub is the `LINK_TYPE` variant a linkable exit calls (`Gen::linked_exit`):
 /// its second parameter is the exit's link cell, which a hit fills with the block it enters.
+/// `Gen::count_transition` for any function whose parameter 0 is the `Cpu`.
+fn count_transition(c: &mut Code, kind: Transition) {
+    if let Some(offset) = transitions::counter_offset(kind) {
+        c.local_get(CPU)
+            .local_get(CPU)
+            .mem(op::I64_LOAD, offset)
+            .i64_const(1)
+            .op(op::I64_ADD)
+            .mem(op::I64_STORE, offset);
+    }
+}
+
 pub(crate) fn compile_chain_stub(tables: &ChainTables, link: bool) -> Vec<u8> {
     // parameters: 0 cpu, then the link cell for the linking variant; locals after them: i32 tlb
     // entry, jump cache entry, block slot; i64 rip, phys
@@ -8949,11 +8998,13 @@ pub(crate) fn compile_chain_stub(tables: &ChainTables, link: bool) -> Vec<u8> {
             .mem(op::I32_STORE, LINK_CELL_SLOT);
         c.op(op::END);
     }
+    count_transition(&mut c, Transition::StubHit);
     c.local_get(CPU)
         .local_get(block_slot)
         .return_call_indirect(BLOCK_TYPE);
     c.op(op::END);
     // miss: give back the pre-charge and return to the run loop (rip is already stored)
+    count_transition(&mut c, Transition::StubMiss);
     c.local_get(CPU)
         .local_get(CPU)
         .mem(op::I64_LOAD, ICOUNT)

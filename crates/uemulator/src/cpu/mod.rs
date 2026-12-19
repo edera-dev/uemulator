@@ -913,6 +913,11 @@ pub(crate) struct Cpu {
     /// gets it again from `attach_debugger`.
     #[snapshot(skip)]
     pub gdb: gdb::GdbVcpu,
+    /// Block transitions by kind (`jit::transitions`), which generated code counts with the
+    /// `jit-stats` feature. Last, so the fields before it keep their offsets.
+    #[cfg(jit_stats)]
+    #[snapshot(skip)]
+    pub jit_transitions: [u64; crate::jit::transitions::TRANSITION_KINDS],
 }
 
 /// The state of a locked read-modify-write while `Cpu::exec_locked` runs it on a vCPU that shares
@@ -1257,6 +1262,8 @@ impl Cpu {
             trace: None,
             helper_histogram: None,
             svm_exit_histogram: None,
+            #[cfg(jit_stats)]
+            jit_transitions: [0; crate::jit::transitions::TRANSITION_KINDS],
             cpu_index: 0,
             cpu_count,
             multi: cpu_count > 1,
@@ -1954,6 +1961,10 @@ impl Cpu {
             for (key, count) in counts.into_iter().take(HISTOGRAM_DUMP_ENTRIES) {
                 s += &format!("  {count:>12}  {}\n", decode::histogram_label(*key));
             }
+        }
+        #[cfg(jit_stats)]
+        {
+            s += &crate::jit::transitions::report(&self.jit_transitions);
         }
         if let Some(histogram) = &self.svm_exit_histogram {
             let mut counts: Vec<_> = histogram.iter().collect();

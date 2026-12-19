@@ -9,6 +9,7 @@ use super::native::{
     CompiledBlock, JUMP_ENTRY_BLOCK_OFFSET, JUMP_ENTRY_CODE_OFFSET, JUMP_ENTRY_PHYS_OFFSET,
     JUMP_ENTRY_SHIFT, ResolveTarget, jump_cache_mask,
 };
+use super::transitions::{self, Transition};
 use super::x64::*;
 use crate::cpu::decode::Insn;
 use crate::cpu::flags::{ARITH, LazyFlagsOp};
@@ -347,14 +348,23 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     a.ld(R9, mem(RSP, VALID_SLOT));
     a.cmp_m8_imm(mem_idx(R9, R8, 0, 0), 0);
     a.jcc(E, miss);
+    count_transition(a, Transition::StubHit);
     a.jmp_reg(key);
     a.bind(miss);
+    count_transition(a, Transition::StubMiss);
     a.alu_ri(SUB, CHAIN_ICOUNT, 1, true);
     a.st(mem(CPU, offset_of!(Cpu, icount) as i32), CHAIN_ICOUNT, 8);
     a.st(mem(CPU, offset_of!(Cpu, rip) as i32), CHAIN_RIP, 8);
     a.mov_imm(RAX, 1 << EXIT_COUNT_SHIFT);
     a.jmp_abs(exit_ok);
     start
+}
+
+/// `Gen::count_transition` for the stubs. Clobbers the host flags.
+fn count_transition(a: &mut Asm, kind: Transition) {
+    if let Some(offset) = transitions::counter_offset(kind) {
+        a.inc_m64(mem(CPU, offset as i32));
+    }
 }
 
 pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {

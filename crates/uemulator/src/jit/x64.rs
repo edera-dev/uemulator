@@ -1407,6 +1407,11 @@ impl Asm {
         self.op_rm(false, true, false, &[0x39], r, m);
     }
 
+    /// `inc qword [m]`: changes the arithmetic flags but CF.
+    pub fn inc_m64(&mut self, m: Mem) {
+        self.op_rm(false, true, false, &[0xff], 0, m);
+    }
+
     pub fn cmp_m8_imm(&mut self, m: Mem, v: u8) {
         self.op_rm(false, false, false, &[0x80], CMP, m);
         self.code.push(v);
