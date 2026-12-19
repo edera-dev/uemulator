@@ -83,6 +83,13 @@ Order: the ALU family first (add, or, adc, sbb, and, sub, xor, cmp, test in ever
 - `jit/lower.rs` with `Lowering::Alu` (the `00`-`3d`, `80`/`81`/`83`, `84`/`85` and `a8`/`a9` forms without LOCK), the shared `Dst`/`Src` operands, `named_register` and the ModRM operand helpers, the `ALU_*` numbering and `Shape` (the LOCK/`67` rule). Each generator matches `_ if Lowering::of(&insn).is_some()` where its three ALU arms were and implements `Lower` with its existing `Gen::alu`; the WebAssembly one declines 8- and 16-bit adc/sbb in `accepts`.
 - The census code digest, unchanged by the move on x86-64 for every corpus category and with the same byte counts on wasm32.
 
+Gaps closed since the census above (`hack/jit/parity.sh` shows each form inline on every backend now):
+- adc and sbb at 8 and 16 bits on WebAssembly (28 forms): its `Gen::alu` already masked the result to the operand size and recorded the carry-in, so the refusal in `accepts` was all that kept them out.
+- bare cmps and scas on x86-64 (8 forms), in `Gen::long_string`: both operands are read before rsi/rdi move, and the compare runs last so the host flags serve a following jcc.
+- `xchg r8, r8` on x86-64, ah..bh included.
+
+After them the census (same corpus and hosts as above) has x86-64 equal to aarch64, 1251 forms inline, and wasm32 at 1240. The 20 forms still treated differently are scalar FMA and AES-NI/PCLMULQDQ on WebAssembly, which has no instruction for either; they could call a helper instead of the whole interpreter.
+
 To add a lowering now: if its family is in `lower.rs`, describe the form there and every backend gets it through its `Lower` method, or declines it in `accepts` with the reason; otherwise add a `Lowering` variant, its recognition and a `Lower` method, implement it on each backend you can, and decline it on the rest. Either way give it a differential case, and the census shows any backend that still interprets it.
 
 ## x86-64 block code against aarch64's

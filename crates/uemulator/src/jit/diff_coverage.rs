@@ -658,7 +658,27 @@ const MISC_INTEGER: &[(&str, &[u8])] = &[
     ("xchg ecx, ecx", &[0x87, 0xc9]),
     ("xchg eax, eax", &[0x87, 0xc0]),
     ("xchg rax, r8", &[0x49, 0x90]),
+    ("xchg bl, ah", &[0x86, 0xe3]),
+    ("xchg sil, r9b", &[0x44, 0x86, 0xce]),
 ];
+
+/// adc and sbb at 8 and 16 bits, register (high bytes included), memory and immediate forms,
+/// reach no interpreter on any backend (`diff_hazards` checks their results).
+#[test]
+#[cfg(feature = "jit")]
+fn narrow_adc_and_sbb_run_without_the_interpreter() {
+    assert_lowered(&[
+        // adc al, cl | adc ax, cx | sbb bl, ah | sbb word [rbx], dx
+        &[0x10, 0xc8],
+        &[0x66, 0x11, 0xc8],
+        &[0x18, 0xe3],
+        &[0x66, 0x19, 0x13],
+        // adc byte [rbx+1], 0x7f | sbb cx, 5 | adc dl, byte [rbx+2]
+        &[0x80, 0x53, 0x01, 0x7f],
+        &[0x66, 0x83, 0xd9, 0x05],
+        &[0x12, 0x53, 0x02],
+    ]);
+}
 
 #[test]
 fn divisions_match_the_interpreter() {
@@ -1843,9 +1863,13 @@ const BARE_STRINGS: &[(&str, &[u8])] = &[
     ("lodsd", &[0xad]),
     ("lodsq", &[0x48, 0xad]),
     ("cmpsb", &[0xa6]),
+    ("cmpsw", &[0x66, 0xa7]),
+    ("cmpsd", &[0xa7]),
     ("cmpsq", &[0x48, 0xa7]),
     ("scasb", &[0xae]),
+    ("scasw", &[0x66, 0xaf]),
     ("scasd", &[0xaf]),
+    ("scasq", &[0x48, 0xaf]),
 ];
 
 #[test]
@@ -1868,10 +1892,11 @@ fn bare_string_instructions_match_the_interpreter() {
     }
 }
 
-/// A source that faults (rsi unmapped) leaves rsi, rdi and the destination as they were.
+/// A source that faults (rsi unmapped) leaves rsi, rdi and the destination as they were; so
+/// does a cmps whose first operand faults.
 #[test]
 fn a_faulting_bare_movs_matches_the_interpreter() {
-    for code in [&[0xa4][..], &[0x48, 0xa5], &[0xac]] {
+    for code in [&[0xa4][..], &[0x48, 0xa5], &[0xac], &[0xa6], &[0x48, 0xa7]] {
         let result = run_checked(&warmed(&[code, &[0xf4][..]].concat()), |harness| {
             setup(harness, 1);
             harness.cpu.gpr[6] = 0x7fff_ffff_f000;
@@ -1889,7 +1914,6 @@ fn a_bare_movs_with_a_gs_override_matches_the_interpreter() {
 #[test]
 #[cfg(feature = "jit")]
 fn bare_string_instructions_run_without_the_interpreter() {
-    // cmps and scas are inline on aarch64 and WebAssembly only.
-    let forms: Vec<&[u8]> = BARE_STRINGS[..12].iter().map(|(_, code)| *code).collect();
+    let forms: Vec<&[u8]> = BARE_STRINGS.iter().map(|(_, code)| *code).collect();
     assert_lowered_after(STRING_POINTERS, &forms);
 }
