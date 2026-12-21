@@ -1,6 +1,6 @@
 # JIT regions larger than one block
 
-**Status:** phases 0 and 1 built (2026-12-18). Phase 0's counters (`jit-stats`) said forward exits within a page are the share worth taking; phase 1 takes them, keeping at each join what every way in agrees on. It cuts block exits by 11–44% on the integer rows; on WebAssembly shell-builtins runs 28% faster, on x86-64 the rows are about even. Phase 2 is not built: on the native backends a loop back to a block's start is already a direct self-link, and the WebAssembly backend already loops inside the function. Phase 3 is not worth building on the plan-45 rows (see its section).
+**Status:** phases 0 and 1 built (2026-12-18). Phase 0's counters (`jit-stats`) said forward exits within a page are the share worth taking; phase 1 takes them, keeping at each join what every way in agrees on. It cuts block exits by 11–44% on the integer rows; on WebAssembly shell-builtins runs 28% faster, on x86-64 the rows are about even, and on aarch64 the exits fall as much but no gain is shown. Phase 2 is not built: on the native backends a loop back to a block's start is already a direct self-link, and the WebAssembly backend already loops inside the function. Phase 3 is not worth building on the plan-45 rows (see its section).
 
 Compile more than one block into one unit of host code, so that the transitions between them become plain branches. This is one of the two structural levers left after round 15 of `20-jit-perf.md`; the other is `47-host-mmu.md`. The benchmark rows it is for are in `45-qemu-tcg-bench.md`.
 
@@ -155,7 +155,22 @@ Wall time on the same host, before and after.
 | openssl chacha20 | 1.98 | 2.09 |
 | CPU integer | 5.03 | 5.32 |
 
-This host's run-to-run spread is 5–10% (memset ranged from 1.8 to 3.7 s on one build), so on x86-64 regions are about even: the shell and openssl rows lean faster, cpu-int and chacha20 slower, none clearly. The reason is the backend as it was measured, on main: it kept every guest register in `Cpu` and deferred no flag records, so its block bodies were long next to a transition, and even a 38% cut in exits bought a few percent at most. Regions now sit on the pinned registers and deferred records of #59 and #60, which shorten those bodies; the x86-64 rows were not timed again on top of them. The aarch64 backend, where round 15 put transitions at about 30% of awk's block time and pins most guest registers, should land between the two. It was not timed here: this container is x86-64, and its tests ran under qemu-user.
+This host's run-to-run spread is 5–10% (memset ranged from 1.8 to 3.7 s on one build), so on x86-64 regions are about even: the shell and openssl rows lean faster, cpu-int and chacha20 slower, none clearly. The reason is the backend as it was measured, on main: it kept every guest register in `Cpu` and deferred no flag records, so its block bodies were long next to a transition, and even a 38% cut in exits bought a few percent at most. Regions now sit on the pinned registers and deferred records of #59 and #60, which shorten those bodies; the x86-64 rows were not timed again on top of them. The aarch64 backend, where round 15 put transitions at about 30% of awk's block time and pins most guest registers, should land between the two. It was not timed here: this container is x86-64, and its tests ran under qemu-user. The next section has it.
+
+**aarch64** (an M5 Max, 2026-12-21): the merge of the regions against its first parent. Exits are `jit-stats` counts, one run each, `bench.only=none` subtracted:
+
+| Row | Exits before (M) | After (M) | Change |
+|---|---:|---:|---:|
+| baseline (none) | 1573 | 1239 | −21% |
+| shell fork+exec | 145 | 114 | −22% |
+| shell builtins | 1286 | 803 | −38% |
+| gzip compress | 820 | 731 | −11% |
+| gzip decompress | 214 | 120 | −44% |
+| CPU integer | 601 | 543 | −10% |
+
+So they form as on x86-64. They buy little there: host instructions of the whole row went from 81.9 G to 80.1 G on shell-builtins (−2%), 19.6 to 19.4 on gzip-decompress and 41.3 to 41.5 on cpu-int. Cycles leaned faster (shell-builtins 17.3 G to 15.6, cpu-int 7.6 to 7.2, gzip-decompress 4.8 to 4.7), but these are medians of four runs on a busy host and every pair of ranges overlaps, so no gain is shown. Two things in the counts say why it is small:
+- Shell-builtins saved about 3.6 host instructions per exit removed. A linked same-page exit is already short here, and a branch into the region still pays for its accounting stub.
+- The flag materializations did not move (29.5 M on shell-builtins before and after). The ones left are not at the joins regions made.
 
 ### Phase 2: loops inside a page
 
@@ -179,6 +194,10 @@ A backward direct branch to the region's own head (or an earlier join) becomes a
 So on such a loop the deadline and exit-request checks cost about 17% and the `icount` update about 9% more, and doing the checks inline on the back edge recovers only a quarter of the first. What would recover most of it, as the next step:
 - One check instead of two: make an exit request also pull `next_event` down to zero, so the deadline compare covers both and the exit-request byte is no longer read at link entries, the chain stub or back edges (the inline poll after a store stays). Nine places set `block_exit_requested`, some from other vCPU threads (`vcpus.rs`, `smp.rs`), and an early `next_event` makes the run loop tick devices early, so each needs a look.
 - `icount` in a host register across a loop whose body makes no call, stored at every exit; with #59 the x86-64 backend has none to spare, aarch64 may.
+
+**On aarch64** (M5 Max, 2026-12-21):
+- `icount` in a register is built, for all block code and not only loops (`emit::ICOUNT`, `06-jit.md`). Sequential reads went from 1.50 s to 0.79 s, far more than the instructions it removes: the count's load and store were a dependency chain through memory from one iteration to the next.
+- One check instead of two is **not built**: its upper bound is too small. A build that simply does not read the exit-request byte at link entries and in the chain stub (incorrect) ran 1.6% fewer host instructions on shell-builtins, 2.5% on cpu-int and 7% on sequential reads. Median cycles fell 3%, 3% and 12%, with overlapping ranges over five runs on a busy host. In a native copy of the loop, dropping the byte alone changed nothing (0.732 against 0.732 ns an iteration, with `icount` in a register). A real version would add work wherever `block_exit_requested` is set and tick the devices early.
 
 ### Phase 3: more than one page
 
