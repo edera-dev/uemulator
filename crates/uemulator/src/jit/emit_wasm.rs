@@ -568,6 +568,7 @@ pub(crate) struct Gen<'a> {
     /// conditions on the way here: the block's later ones skip the check. What changes CR0, CR4
     /// or XCR0 ends a block, and an earlier check that failed left it through the interpreter.
     sse_gated: bool,
+    mmx_gated: bool,
     evex_gated: bool,
     /// The same for `Cpu::vex_gate`, which the AVX-512 gate implies and the SSE one does not.
     vex_gated: bool,
@@ -602,6 +603,8 @@ struct JoinState {
     flags: Option<Fused>,
     pending_record: Option<(LazyFlagsOp, u8, u32)>,
     sse_gated: bool,
+    /// The block already checked `VectorGate::Mmx`, alone or in the SSE gate.
+    mmx_gated: bool,
     evex_gated: bool,
     vex_gated: bool,
     vector_cache: VectorCache,
@@ -616,6 +619,7 @@ impl JoinState {
                 .pending_record
                 .filter(|_| self.pending_record == other.pending_record),
             sse_gated: self.sse_gated && other.sse_gated,
+            mmx_gated: self.mmx_gated && other.mmx_gated,
             evex_gated: self.evex_gated && other.evex_gated,
             vex_gated: self.vex_gated && other.vex_gated,
         }
@@ -721,6 +725,7 @@ impl<'a> Gen<'a> {
             branch_landings: Vec::new(),
             join_blocks: Vec::new(),
             sse_gated: false,
+            mmx_gated: false,
             evex_gated: false,
             vex_gated: false,
             vector_locals: false,
@@ -919,6 +924,7 @@ impl<'a> Gen<'a> {
             flags: self.flags,
             pending_record: self.pending_record,
             sse_gated: self.sse_gated,
+            mmx_gated: self.mmx_gated,
             evex_gated: self.evex_gated,
             vex_gated: self.vex_gated,
             vector_cache: self.vector_cache,
@@ -1007,6 +1013,7 @@ impl<'a> Gen<'a> {
         self.flags = state.flags;
         self.prepaid_insns = prepaid;
         self.sse_gated = state.sse_gated;
+        self.mmx_gated = state.mmx_gated;
         self.evex_gated = state.evex_gated;
         self.vex_gated = state.vex_gated;
         self.vector_cache = state.vector_cache;
@@ -1308,6 +1315,19 @@ impl<'a> Gen<'a> {
     /// returns true; returns false, pushing nothing, when an earlier instruction of the block
     /// checked it already.
     fn vector_gate(&mut self, gate: Option<VectorGate>) -> bool {
+        if gate == Some(VectorGate::Mmx) {
+            if self.mmx_gated {
+                return false;
+            }
+            self.mmx_gated = true;
+            self.c
+                .local_get(CPU)
+                .mem(op::I64_LOAD, CR0)
+                .i64_const((CR0_EM | CR0_TS) as i64)
+                .op(op::I64_AND)
+                .op(op::I64_EQZ);
+            return true;
+        }
         if let Some(gate) = gate.filter(|&gate| gate != VectorGate::Sse) {
             let (gated, state) = match gate {
                 VectorGate::Avx512 => (self.evex_gated, XCR0_EVEX_STATE),
@@ -1344,6 +1364,7 @@ impl<'a> Gen<'a> {
                 return false;
             }
             self.sse_gated = true;
+            self.mmx_gated = true;
             // neither CR0.EM nor CR0.TS, and CR4.OSFXSR
             self.c
                 .local_get(CPU)
@@ -6547,7 +6568,14 @@ impl<'a> Gen<'a> {
         let memory = insn.md != MODRM_MOD_REGISTER;
         let bytes = form.memory_bytes(insn);
         let stores = memory && form.stores();
-        let opened = self.begin_vector_access(insn, bytes as u32, false, stores, None, next);
+        let opened = self.begin_vector_access(
+            insn,
+            bytes as u32,
+            false,
+            stores,
+            Some(VectorGate::Mmx),
+            next,
+        );
         // Pushes the r/m operand, zero-extended: memory, an mm register, or for `FromGeneral`
         // a general register.
         let push_source = |this: &mut Self| {
@@ -8570,6 +8598,7 @@ impl<'a> Gen<'a> {
         let mut conditions = 0;
         if !self.sse_gated {
             self.sse_gated = true;
+            self.mmx_gated = true;
             self.c
                 .local_get(CPU)
                 .mem(op::I64_LOAD, CR0)

@@ -1123,6 +1123,7 @@ struct JoinState {
     live: bool,
     pending_flags: Option<PendingFlags>,
     sse_gated: bool,
+    mmx_gated: bool,
     evex_gated: bool,
     vex_gated: bool,
     vector_cache: VectorCache,
@@ -1137,6 +1138,7 @@ impl JoinState {
                 .filter(|_| self.pending_flags == other.pending_flags),
             vector_cache: self.vector_cache.meet(other.vector_cache),
             sse_gated: self.sse_gated && other.sse_gated,
+            mmx_gated: self.mmx_gated && other.mmx_gated,
             evex_gated: self.evex_gated && other.evex_gated,
             vex_gated: self.vex_gated && other.vex_gated,
         }
@@ -1176,6 +1178,8 @@ pub(crate) struct Gen<'a> {
     /// changes them (mov to cr, clts, lmsw, vmrun...) ends a block, so the first check covers the
     /// rest.
     sse_gated: bool,
+    /// The block already checked `VectorGate::Mmx`, alone or in the SSE gate.
+    mmx_gated: bool,
     /// The block already checked the AVX-512 state gate (CR4.OSXSAVE, XCR0, CR0.TS).
     evex_gated: bool,
     /// The block already checked the AVX state gate (`VectorGate::Avx`), or the AVX-512 one,
@@ -1302,6 +1306,7 @@ impl<'a> Gen<'a> {
             calls_before_instruction: 0,
             live: false,
             sse_gated: false,
+            mmx_gated: false,
             evex_gated: false,
             vex_gated: false,
             prepaid_insns: 0,
@@ -4516,6 +4521,7 @@ impl<'a> Gen<'a> {
             live: self.live,
             pending_flags: self.pending_flags,
             sse_gated: self.sse_gated,
+            mmx_gated: self.mmx_gated,
             evex_gated: self.evex_gated,
             vex_gated: self.vex_gated,
             vector_cache: if self.calls == self.calls_before_instruction {
@@ -4566,6 +4572,7 @@ impl<'a> Gen<'a> {
         self.pending_flags = state.pending_flags;
         self.live = state.live;
         self.sse_gated = state.sse_gated;
+        self.mmx_gated = state.mmx_gated;
         self.evex_gated = state.evex_gated;
         self.vex_gated = state.vex_gated;
         self.vector_cache = state.vector_cache;
@@ -5554,6 +5561,7 @@ impl<'a> Gen<'a> {
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         if !self.sse_gated {
             self.sse_gated = true;
+            self.mmx_gated = true;
             self.a.ld(SCRATCH_A, mem(CPU, CR0));
             self.a
                 .alu_ri(AND, SCRATCH_A, (CR0_EM | CR0_TS) as i32, true);
@@ -5576,9 +5584,19 @@ impl<'a> Gen<'a> {
             return self.sse_entry(insn_index, rip);
         }
         let (slow, resume) = self.exec_fallback(insn_index, rip);
+        if gate == VectorGate::Mmx {
+            if !self.mmx_gated {
+                self.mmx_gated = true;
+                self.a.ld(SCRATCH_A, mem(CPU, CR0));
+                self.a
+                    .alu_ri(AND, SCRATCH_A, (CR0_EM | CR0_TS) as i32, true);
+                self.a.jcc(NE, slow);
+            }
+            return (slow, resume);
+        }
         let (gated, state) = match gate {
             VectorGate::Avx512 => (self.evex_gated, XCR0_EVEX_STATE),
-            VectorGate::Avx | VectorGate::Sse => {
+            VectorGate::Avx | VectorGate::Sse | VectorGate::Mmx => {
                 (self.vex_gated || self.evex_gated, XCR0_VEX_STATE)
             }
         };
@@ -7506,7 +7524,7 @@ impl<'a> Gen<'a> {
         const MMX_EXPONENT_FIELD: u64 = 0xffff;
         const FSW_TOP_MASK: i32 = 7 << 11;
         const ALL_X87_REGISTERS_VALID: u64 = 0xff;
-        let (slow, resume) = self.sse_entry(insn_index, rip);
+        let (slow, resume) = self.evex_entry(VectorGate::Mmx, insn_index, rip);
         let mm = |reg: u8| {
             mem(
                 CPU,

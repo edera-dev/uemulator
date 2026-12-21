@@ -742,6 +742,22 @@ fn vector_move_gate_raises_ud_and_nm_like_the_interpreter() {
     );
 }
 
+/// MMX instructions run without CR4.OSFXSR, so one that ran says nothing about whether the SSE
+/// instructions after it may.
+#[test]
+fn an_sse_instruction_after_an_mmx_one_still_raises_ud_without_osfxsr() {
+    // paddw mm0, mm1; movdqu xmm0, [rbx]; hlt
+    let code = [0x0f, 0xfd, 0xc1, 0xf3, 0x0f, 0x6f, 0x03, 0xf4];
+    let without_osfxsr = |harness: &mut Harness| {
+        sse_setup(harness);
+        harness.cpu.cr4 &= !CR4_OSFXSR;
+    };
+    check_stop_with(&code, without_osfxsr, fault(6, None));
+    // The same with a memory operand: paddw mm0, [rbx]; movdqu xmm0, [rbx]; hlt
+    let code = [0x0f, 0xfd, 0x03, 0xf3, 0x0f, 0x6f, 0x03, 0xf4];
+    check_stop_with(&code, without_osfxsr, fault(6, None));
+}
+
 #[test]
 fn vector_copy_loop_like_musl_memcpy() {
     // mov rsi, rbx; mov rdi, rbp; lea rdx, [rsi+0x1000]
