@@ -82,7 +82,21 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
             }
         };
     }
-    match cpu.exec(insn) {
+    // x87 skips it for the same reason (musl's number conversions are long double arithmetic),
+    // but its stores need the checks after the instruction, and a lock prefix `Cpu::exec`.
+    const X87_ESCAPES: core::ops::RangeInclusive<u16> = 0xd8..=0xdf;
+    let result = if insn.mode == CodeMode::Long64
+        && X87_ESCAPES.contains(&insn.op)
+        && !insn.lock
+        && cpu.svm.guest.is_none()
+    {
+        let result = cpu.x87(insn, rip.wrapping_add(insn.len as u64));
+        cpu.forget_ac_translations();
+        result
+    } else {
+        cpu.exec(insn)
+    };
+    match result {
         Ok(()) => {
             // x86 makes a locked instruction and `mfence` full barriers, but generated guest loads
             // are `ldapr`, which an earlier release store or atomic does not order. Blocks add no
@@ -1606,22 +1620,6 @@ pub(crate) fn partial_move(insn: &Insn) -> Option<PartialMove> {
         from_register,
         zero_rest,
     })
-}
-
-/// The byte permutation pshufd with immediate `order` applies, as a byte-shuffle index vector
-/// (`tbl` on aarch64): result byte `4k + j` is source byte `4 * order[2k+1:2k] + j`.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn shuffle_dwords_byte_indices(order: u8) -> u128 {
-    const DWORD_BYTES: u32 = 4;
-    const SELECTOR_MASK: u8 = 3;
-    let mut indices = 0u128;
-    for byte in 0..16u32 {
-        let dword = byte / DWORD_BYTES;
-        let selected = ((order >> (2 * dword)) & SELECTOR_MASK) as u32;
-        let index = selected * DWORD_BYTES + byte % DWORD_BYTES;
-        indices |= (index as u128) << (8 * byte);
-    }
-    indices
 }
 
 /// Runs a `WholeVector` instruction for generated code that has already passed the SSE gate and

@@ -769,6 +769,10 @@ pub(crate) struct Cpu {
     /// skip the CR4.OSFXSR gate and the 16-byte alignment rule.
     #[snapshot(skip)]
     pub vex_active: bool,
+    /// The aarch64 generator's copy of the result a later `sha256rnds2` of the same block will
+    /// have (`emit::Gen::sha256_rounds`). Not guest state: only the block that wrote it reads it.
+    #[snapshot(skip)]
+    pub sha256_next_rounds: u128,
     /// Some while a wide VEX or EVEX instruction runs its 128-bit kernels lane by lane (see
     /// `Cpu::gathering_fp_flags`): `fp_commit` then only collects the flags here, and they are
     /// checked against the masks once, for the whole instruction. Always None between
@@ -1283,6 +1287,7 @@ impl Cpu {
             zmm_extra: [[0; 4]; 16],
             opmask: [0; 8],
             vex_active: false,
+            sha256_next_rounds: 0,
             fp_lane_flags: None,
             pending_operand: core::cell::Cell::new(None),
             mxcsr: MXCSR_RESET,
