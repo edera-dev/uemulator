@@ -25,8 +25,8 @@ use uemulator::{
 const FALLBACK_DNS: [u8; 4] = [1, 1, 1, 1];
 const DNS_PORT: u16 = 53;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Where host socket reads land. A TCP read never asks for more than the gateway's `room`, which
-/// the guest's unscaled 16-bit window bounds below this, and a UDP datagram is at most this long.
+/// Where host socket reads land. A TCP stream is read until the gateway has no `room` left, this
+/// much at a time, and a UDP datagram is at most this long.
 const READ_BUF_LEN: usize = 65536;
 /// Longest wait for a guest frame in the worker loop where there is no `poll(2)`, which is also
 /// how often host sockets are looked at there.
@@ -66,9 +66,26 @@ fn socket_addr(endpoint: Endpoint) -> SocketAddr {
 enum HostSocket {
     /// The host `connect` runs on a thread of its own; the result arrives through `connect_rx`.
     Connecting,
-    Tcp(TcpStream),
+    Tcp {
+        socket: TcpStream,
+        readable: bool,
+    },
     /// Connected to the NAT target, so only its replies are received.
-    Udp(UdpSocket),
+    Udp {
+        socket: UdpSocket,
+        readable: bool,
+    },
+}
+
+impl HostSocket {
+    /// `readable` is set when `UserNet::wait` saw data and cleared when a read found none. Without
+    /// it every wake would try a read on every open connection, a system call each.
+    fn readable(&mut self) -> Option<&mut bool> {
+        match self {
+            HostSocket::Connecting => None,
+            HostSocket::Tcp { readable, .. } | HostSocket::Udp { readable, .. } => Some(readable),
+        }
+    }
 }
 
 pub struct UserNet {
@@ -149,7 +166,11 @@ impl UserNet {
             match result {
                 Ok(tcp) if tcp.set_nonblocking(true).is_ok() => {
                     let _ = tcp.set_nodelay(true);
-                    self.sockets.insert(stream, HostSocket::Tcp(tcp));
+                    let socket = HostSocket::Tcp {
+                        socket: tcp,
+                        readable: false,
+                    };
+                    self.sockets.insert(stream, socket);
                     self.gateway.opened(stream);
                 }
                 // Refused, unreachable or timed out.
@@ -184,14 +205,20 @@ impl UserNet {
                 self.sockets.insert(stream, HostSocket::Connecting);
                 let connect_tx = self.connect_tx.clone();
                 let wake = self.wake.clone();
-                std::thread::spawn(move || {
+                let connect = move || {
                     let result =
                         TcpStream::connect_timeout(&socket_addr(target), TCP_CONNECT_TIMEOUT);
                     let _ = connect_tx.send((stream, result));
                     if let Some(wake) = wake {
                         wake();
                     }
-                });
+                };
+                // The guest decides how many connects run at once, so running out of threads is
+                // a refused connection, not a panic.
+                if std::thread::Builder::new().spawn(connect).is_err() {
+                    self.sockets.remove(&stream);
+                    self.gateway.failed(stream);
+                }
             }
             GatewayRequest::Open {
                 stream,
@@ -199,19 +226,23 @@ impl UserNet {
                 target,
             } => match connected_udp_socket(target) {
                 Ok(socket) => {
-                    self.sockets.insert(stream, HostSocket::Udp(socket));
+                    let socket = HostSocket::Udp {
+                        socket,
+                        readable: false,
+                    };
+                    self.sockets.insert(stream, socket);
                     self.gateway.opened(stream);
                 }
                 Err(_) => self.gateway.failed(stream),
             },
             GatewayRequest::Datagram { stream, data } => {
-                if let Some(HostSocket::Udp(socket)) = self.sockets.get(&stream) {
+                if let Some(HostSocket::Udp { socket, .. }) = self.sockets.get(&stream) {
                     let _ = socket.send(&data);
                 }
             }
             GatewayRequest::ShutdownWrite { stream } => {
-                if let Some(HostSocket::Tcp(tcp)) = self.sockets.get(&stream) {
-                    let _ = tcp.shutdown(Shutdown::Write);
+                if let Some(HostSocket::Tcp { socket, .. }) = self.sockets.get(&stream) {
+                    let _ = socket.shutdown(Shutdown::Write);
                 }
             }
             GatewayRequest::Close { stream } => {
@@ -220,19 +251,22 @@ impl UserNet {
         }
     }
 
-    /// Writes guest bytes to every stream that has some and reads every stream the gateway can
-    /// take data for, without blocking.
+    /// Writes guest bytes to every stream that has some and reads every stream that has data
+    /// (`HostSocket::readable`) the gateway can take, without blocking.
     fn exchange(&mut self) {
         for (stream, interest) in self.gateway.interest() {
             let broken = match self.sockets.get_mut(&stream) {
-                Some(HostSocket::Tcp(tcp)) => {
-                    (interest.write && write_to_remote(&mut self.gateway, stream, tcp).is_err())
+                Some(HostSocket::Tcp { socket, readable }) => {
+                    let (gateway, read_buf) = (&mut self.gateway, &mut self.read_buf);
+                    (interest.write && write_to_remote(gateway, stream, socket).is_err())
                         || (interest.read
-                            && read_tcp(&mut self.gateway, stream, tcp, &mut self.read_buf)
+                            && *readable
+                            && read_tcp(gateway, stream, socket, read_buf)
+                                .map(|more| *readable = more)
                                 .is_err())
                 }
-                Some(HostSocket::Udp(socket)) => {
-                    if interest.read {
+                Some(HostSocket::Udp { socket, readable }) => {
+                    if interest.read && std::mem::take(readable) {
                         // Errors (ICMP from the far end, mostly) are left for the guest to time
                         // out on, like a lost datagram.
                         while let Ok(len) = socket.recv(&mut self.read_buf) {
@@ -251,30 +285,64 @@ impl UserNet {
         }
     }
 
-    /// The host sockets the worker's wait must watch, with `libc::poll` events: reads only where
-    /// the gateway can take the data, writes only where guest data waits. Anything else would
-    /// wake the wait with nothing to do.
+    /// Waits until a host socket the gateway has a use for is ready, `wake` (the read end of a
+    /// socket) has a byte, or `timeout` passes, and notes the sockets with data. It watches reads
+    /// only where the gateway can take the data and writes only where guest data waits: anything
+    /// else would end the wait with nothing to do.
     #[cfg(unix)]
-    fn poll_interest(&self) -> Vec<(RawFd, libc::c_short)> {
-        self.gateway
-            .interest()
-            .into_iter()
-            .filter_map(|(stream, interest)| {
-                let fd = match self.sockets.get(&stream)? {
-                    HostSocket::Tcp(tcp) => tcp.as_raw_fd(),
-                    HostSocket::Udp(socket) => socket.as_raw_fd(),
-                    HostSocket::Connecting => return None,
-                };
-                let mut events = 0;
-                if interest.read {
-                    events |= libc::POLLIN;
-                }
-                if interest.write {
-                    events |= libc::POLLOUT;
-                }
-                Some((fd, events))
+    fn wait(&mut self, wake: Option<RawFd>, timeout: Duration) {
+        let mut streams = Vec::new();
+        let mut fds: Vec<libc::pollfd> = Vec::new();
+        let mut watch = |fd, events| {
+            fds.push(libc::pollfd {
+                fd,
+                events,
+                revents: 0,
             })
-            .collect()
+        };
+        for (stream, interest) in self.gateway.interest() {
+            let fd = match self.sockets.get(&stream) {
+                Some(HostSocket::Tcp { socket, .. }) => socket.as_raw_fd(),
+                Some(HostSocket::Udp { socket, .. }) => socket.as_raw_fd(),
+                Some(HostSocket::Connecting) | None => continue,
+            };
+            let mut events = 0;
+            if interest.read {
+                events |= libc::POLLIN;
+            }
+            if interest.write {
+                events |= libc::POLLOUT;
+            }
+            streams.push(stream);
+            watch(fd, events);
+        }
+        if let Some(fd) = wake {
+            watch(fd, libc::POLLIN);
+        }
+        // SAFETY: `fds` is a live, correctly sized array of `pollfd` for the whole call.
+        unsafe {
+            libc::poll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                timeout.as_millis() as libc::c_int,
+            );
+        }
+        for (stream, fd) in streams.into_iter().zip(&fds) {
+            // A hang-up or an error is found by reading too.
+            if fd.revents & !libc::POLLOUT != 0
+                && let Some(readable) = self.sockets.get_mut(&stream).and_then(HostSocket::readable)
+            {
+                *readable = true;
+            }
+        }
+    }
+
+    /// Without `poll(2)` every socket is tried.
+    #[cfg(not(unix))]
+    fn mark_all_readable(&mut self) {
+        for readable in self.sockets.values_mut().filter_map(HostSocket::readable) {
+            *readable = true;
+        }
     }
 
     /// The worker's wait when nothing happens on its sockets.
@@ -322,27 +390,27 @@ fn write_to_remote(gateway: &mut Gateway, stream: StreamId, tcp: &mut TcpStream)
     }
 }
 
-/// Reads what the guest's window has room for. EOF is the remote's orderly close; Err when the
-/// socket failed and the stream is over.
+/// Reads what the guest's window has room for. Returns whether the socket may have more; EOF is the
+/// remote's orderly close; Err when the socket failed and the stream is over.
 fn read_tcp(
     gateway: &mut Gateway,
     stream: StreamId,
     tcp: &mut TcpStream,
     read_buf: &mut [u8],
-) -> Result<(), ()> {
+) -> Result<bool, ()> {
     loop {
         // `room` shrinks with every `remote_data`, so this stops at the window.
         let want = gateway.room(stream).min(read_buf.len());
         if want == 0 {
-            return Ok(());
+            return Ok(true);
         }
         match tcp.read(&mut read_buf[..want]) {
             Ok(0) => {
                 gateway.remote_closed(stream);
-                return Ok(());
+                return Ok(false);
             }
             Ok(len) => gateway.remote_data(stream, &read_buf[..len]),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return Err(()),
         }
@@ -353,11 +421,7 @@ fn read_tcp(
 /// frames are left over.
 fn deliver(usernet: &mut UserNet, net: &NetHandle) -> bool {
     while let Some(frame) = usernet.pop_frame() {
-        let queued = match frame.segment_size {
-            Some(size) => net.send_tcp_segment(&frame.bytes, size),
-            None => net.send_frame(&frame.bytes),
-        };
-        if !queued {
+        if let Err(frame) = net.send_guest_frame(frame) {
             usernet.requeue_frame(frame);
             return true;
         }
@@ -367,8 +431,8 @@ fn deliver(usernet: &mut UserNet, net: &NetHandle) -> bool {
 
 /// The worker waits in `poll(2)` on the host sockets and on one end of a socket pair that guest
 /// frames and finished connects write to, so a reply from the host reaches the guest as soon as
-/// it arrives. A timed wait would add its whole period to every round trip, and with TCP's
-/// fixed 64 KiB window that period is what bounds throughput.
+/// it arrives. A timed wait would add its whole period to every round trip, and a connection
+/// moves at most one window per round trip.
 #[cfg(unix)]
 pub fn spawn(net: NetHandle) {
     use std::os::unix::net::UnixStream;
@@ -410,34 +474,22 @@ pub fn spawn(net: NetHandle) {
             usernet.poll();
             let backlog = deliver(&mut usernet, &net);
             waiting.store(true, Ordering::SeqCst);
-            if let Some(frame) = net.try_recv_frame() {
-                waiting.store(false, Ordering::SeqCst);
-                usernet.input(&frame);
-                continue;
-            }
+            // With a frame there already this still looks at the host sockets, without waiting: only
+            // `wait` notices data on them, so skipping it would let a guest that sends without
+            // pause starve what it receives.
+            //
             // The guest's queue has no "room again" signal, so a backlog is retried on a short
             // timer.
-            let timeout = if backlog {
+            let timeout = if let Some(frame) = net.try_recv_frame() {
+                waiting.store(false, Ordering::SeqCst);
+                usernet.input(&frame);
+                Duration::ZERO
+            } else if backlog {
                 BACKLOG_RETRY
             } else {
                 usernet.idle_wait()
             };
-            let mut fds: Vec<libc::pollfd> = std::iter::once((wake_rx.as_raw_fd(), libc::POLLIN))
-                .chain(usernet.poll_interest())
-                .map(|(fd, events)| libc::pollfd {
-                    fd,
-                    events,
-                    revents: 0,
-                })
-                .collect();
-            // SAFETY: `fds` is a live, correctly sized array of `pollfd` for the whole call.
-            unsafe {
-                libc::poll(
-                    fds.as_mut_ptr(),
-                    fds.len() as libc::nfds_t,
-                    timeout.as_millis() as libc::c_int,
-                );
-            }
+            usernet.wait(Some(wake_rx.as_raw_fd()), timeout);
             waiting.store(false, Ordering::SeqCst);
         }
     });
@@ -457,6 +509,7 @@ pub fn spawn(net: NetHandle) {
                 }
             }
             usernet.set_large_segments(net.guest_takes_tcp_segments());
+            usernet.mark_all_readable();
             usernet.poll();
             deliver(&mut usernet, &net);
         }

@@ -156,11 +156,7 @@ fn pump(
         // server will not send again (`Gateway::poll` stops taking remote data meanwhile).
         backlog = false;
         while let Some(frame) = gateway.pop_for_guest() {
-            let queued = match frame.segment_size {
-                Some(size) => net.send_tcp_segment(&frame.bytes, size),
-                None => net.send_frame(&frame.bytes),
-            };
-            if !queued {
+            if let Err(frame) = net.send_guest_frame(frame) {
                 gateway.requeue_for_guest(frame);
                 backlog = true;
                 break;

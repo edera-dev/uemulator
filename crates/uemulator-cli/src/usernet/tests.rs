@@ -135,6 +135,17 @@ fn parse_ipv4(frame: &[u8]) -> Option<Ipv4View<'_>> {
     })
 }
 
+impl UserNet {
+    /// One turn of the worker's loop, without its wait for something to happen.
+    fn pump(&mut self) {
+        #[cfg(unix)]
+        self.wait(None, Duration::ZERO);
+        #[cfg(not(unix))]
+        self.mark_all_readable();
+        self.poll();
+    }
+}
+
 fn drain(un: &mut UserNet) -> Vec<Vec<u8>> {
     std::iter::from_fn(|| un.pop_frame().map(|frame| frame.bytes)).collect()
 }
@@ -142,7 +153,7 @@ fn drain(un: &mut UserNet) -> Vec<Vec<u8>> {
 fn wait_for(un: &mut UserNet, mut pred: impl FnMut(&[u8]) -> bool) -> Vec<u8> {
     let end = Instant::now() + IO_TIMEOUT;
     while Instant::now() < end {
-        un.poll();
+        un.pump();
         while let Some(f) = un.pop_frame() {
             if pred(&f.bytes) {
                 return f.bytes;
@@ -230,7 +241,7 @@ mod udp_nat {
         let (server, port) = loopback_udp_server();
         let mut un = UserNet::new();
         un.input(&udp_frame(4100, GATEWAY_IP, port, b"to-host"));
-        un.poll();
+        un.pump();
         let mut buf = [0u8; 16];
         let (n, from) = server.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"to-host");
@@ -246,7 +257,7 @@ mod udp_nat {
         let (nameserver, nameserver_port) = loopback_udp_server();
         let mut un = UserNet::with_dns(SocketAddrV4::new(Ipv4Addr::LOCALHOST, nameserver_port));
         un.input(&udp_frame(33333, DNS_IP, DNS_PORT, b"\x12\x34 query"));
-        un.poll();
+        un.pump();
         let mut buf = [0u8; 64];
         let (n, from) = nameserver.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"\x12\x34 query");
@@ -400,7 +411,7 @@ fn read_exactly(stream: &mut TcpStream, len: usize) -> Vec<u8> {
 
 fn poll_a_few_times(un: &mut UserNet) {
     for _ in 0..5 {
-        un.poll();
+        un.pump();
         std::thread::sleep(POLL_PAUSE);
     }
 }
@@ -451,7 +462,7 @@ mod tcp {
         assert_eq!(reset.window, 0);
         assert_eq!((reset.src, reset.dst), (LOOPBACK_IP, GUEST_IP));
         assert_eq!((reset.sport, reset.dport), (port, 5001));
-        un.poll();
+        un.pump();
         assert!(un.sockets.is_empty(), "the failed stream is cleaned up");
     }
 
@@ -475,7 +486,7 @@ mod tcp {
         let fin = wait_for_tcp(&mut un, |v| v.flags & FIN != 0);
         guest.ack = fin.seq.wrapping_add(1);
         guest.send(&mut un, ACK, &[]);
-        un.poll();
+        un.pump();
         assert!(
             un.sockets.is_empty(),
             "the socket is closed after both FINs are acked"
@@ -555,7 +566,7 @@ mod original_scenarios {
         let mut un = UserNet::new();
         let u = udp_segment(GUEST_IP, LOOPBACK_IP, 4000, port, b"ping");
         un.input(&guest_ip_frame(LOOPBACK_IP, 17, &u));
-        un.poll();
+        un.pump();
         let mut buf = [0u8; 64];
         let (n, from) = server.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"ping");
@@ -603,7 +614,7 @@ mod original_scenarios {
         let (_, seq, _, _) = tcp_of(&f).unwrap();
         g.ack = seq.wrapping_add(1);
         g.send(&mut un, ACK, &[]);
-        un.poll();
+        un.pump();
         assert!(
             un.sockets.is_empty(),
             "flow closed after both FINs are acked"
