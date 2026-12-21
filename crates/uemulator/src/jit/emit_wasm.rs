@@ -2945,6 +2945,9 @@ impl<'a> Gen<'a> {
         index: usize,
         rip: u64,
     ) {
+        // Not `RES`: these leave the flags alone, and a condition after one may still read the
+        // flags from `RES` (`Fused`).
+        const RESULT: u32 = SCRATCH_B;
         let double = form.double;
         let wide = form.integer_bytes == 8;
         let source_bytes = form.memory_bytes();
@@ -3050,20 +3053,20 @@ impl<'a> Gen<'a> {
             }
             ScalarFloatOp::Widen => self.push_ordinary(VALUE, false, true),
             ScalarFloatOp::Narrow => {
-                // the single into RES first: it must be normal, above the smallest normal and
+                // the single into RESULT first: it must be normal, above the smallest normal and
                 // finite (no underflow or overflow)
                 self.push_float(VALUE, true);
                 self.c
                     .op(op::F32_DEMOTE_F64)
                     .op(op::I32_REINTERPRET_F32)
                     .op(op::I64_EXTEND_I32_U)
-                    .local_set(RES);
+                    .local_set(RESULT);
                 self.push_mxcsr_is(MXCSR_HOST_EXACT_BITS);
                 self.push_ordinary(VALUE, true, false);
                 self.c
                     .op(op::I32_AND)
                     .i64_const(((SINGLE_MIN_NORMAL_DOUBLED as u64) << u32::BITS) as i64)
-                    .local_get(RES)
+                    .local_get(RESULT)
                     .i64_const(u32::BITS as i64 + 1)
                     .op(op::I64_SHL)
                     .local_tee(SCRATCH)
@@ -3133,12 +3136,12 @@ impl<'a> Gen<'a> {
                 if !wide {
                     self.c.op(op::I64_EXTEND_I32_U);
                 }
-                self.c.local_set(RES);
+                self.c.local_set(RESULT);
                 self.write_reg(
                     insn.reg & GENERAL_REGISTER_MASK,
                     false,
                     form.integer_bytes as u8,
-                    RES,
+                    RESULT,
                 );
             }
             ScalarFloatOp::FromInteger | ScalarFloatOp::Widen | ScalarFloatOp::Narrow => {
@@ -3177,7 +3180,7 @@ impl<'a> Gen<'a> {
                         true
                     }
                     _ => {
-                        self.c.local_get(RES);
+                        self.c.local_get(RESULT);
                         false
                     }
                 };

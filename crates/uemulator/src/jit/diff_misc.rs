@@ -758,6 +758,28 @@ fn an_sse_instruction_after_an_mmx_one_still_raises_ud_without_osfxsr() {
     check_stop_with(&code, without_osfxsr, fault(6, None));
 }
 
+/// The scalar conversions leave the flags alone, so a condition after one still reads the flags
+/// of the instruction before it.
+#[test]
+fn a_condition_across_a_scalar_conversion_reads_the_flags_before_it() {
+    /// Default control, precision flag set: what the inline conversions want.
+    const MXCSR_PRECISION_SEEN: u32 = 0x1fa0;
+    // test rax, rax; cvttsd2si ecx, xmm1; sete dl
+    // test rax, rax; cvtsd2ss xmm0, xmm1; sete dh; hlt
+    check_with(
+        &[
+            0x48, 0x85, 0xc0, 0xf2, 0x0f, 0x2c, 0xc9, 0x0f, 0x94, 0xc2, 0x48, 0x85, 0xc0, 0xf2,
+            0x0f, 0x5a, 0xc1, 0x0f, 0x94, 0xc6, 0xf4,
+        ],
+        |harness| {
+            sse_setup(harness);
+            harness.cpu.mxcsr = MXCSR_PRECISION_SEEN;
+            harness.cpu.gpr[RAX] = 0;
+            harness.cpu.xmm[1] = 5.0f64.to_bits() as u128;
+        },
+    );
+}
+
 #[test]
 fn vector_copy_loop_like_musl_memcpy() {
     // mov rsi, rbx; mov rdi, rbp; lea rdx, [rsi+0x1000]
