@@ -341,14 +341,18 @@ fn the_float_forms_run_without_the_interpreter() {
 }
 
 /// min and max round nothing, so they stay inline whatever MXCSR says; the rounding forms go to
-/// the interpreter under directed rounding and before the precision flag is set.
+/// the interpreter under directed rounding and, except for aarch64's scalar ones
+/// (`FloatCheckKind::Precision`), before the precision flag is set.
 #[cfg(feature = "jit")] // `histogram_key`
 #[test]
 fn only_min_and_max_ignore_mxcsr() {
     for (name, code) in LEGACY {
         let selects = name.starts_with("min") || name.starts_with("max");
         assert_inline(name, code, MXCSR_ROUND_DOWN_STICKY, selects);
-        assert_inline(name, code, MXCSR_RESET, selects);
+        let mnemonic = name.split(' ').next().unwrap();
+        let scalar = mnemonic.ends_with("ss") || mnemonic.ends_with("sd");
+        let raises_inline = cfg!(target_arch = "aarch64") && scalar;
+        assert_inline(name, code, MXCSR_RESET, selects || raises_inline);
     }
 }
 
@@ -2554,6 +2558,270 @@ fn an_exact_tiny_result_with_underflow_unmasked_still_raises() {
                 panic!(
                     "`{name}`, mxcsr {mxcsr:#x}: jit differs from the interpreter, {difference}"
                 );
+            }
+        }
+    }
+}
+
+/// What the scalar float forms leave each other in a block (`ElementFacts` and the host flags of
+/// a compare on aarch64), with everything that invalidates it mixed in: other writes to the same
+/// registers at either width, MXCSR loads, merges, branches that skip an instruction, and slow
+/// paths that resume with a denormal. Three passes of a loop, so the facts also meet a back edge.
+#[rustfmt::skip]
+const CHAINED: &[(&str, &[u8])] = &[
+    ("addsd xmm1, xmm2", &[0xf2, 0x0f, 0x58, 0xca]),
+    ("subsd xmm2, xmm1", &[0xf2, 0x0f, 0x5c, 0xd1]),
+    ("mulsd xmm1, xmm3", &[0xf2, 0x0f, 0x59, 0xcb]),
+    ("divsd xmm3, xmm1", &[0xf2, 0x0f, 0x5e, 0xd9]),
+    ("sqrtsd xmm2, xmm1", &[0xf2, 0x0f, 0x51, 0xd1]),
+    ("addss xmm1, xmm2", &[0xf3, 0x0f, 0x58, 0xca]),
+    ("mulss xmm3, xmm1", &[0xf3, 0x0f, 0x59, 0xd9]),
+    ("divss xmm2, xmm3", &[0xf3, 0x0f, 0x5e, 0xd3]),
+    ("subss xmm2, xmm1", &[0xf3, 0x0f, 0x5c, 0xd1]),
+    ("addsd xmm1, qword ptr [rbx]", &[0xf2, 0x0f, 0x58, 0x0b]),
+    ("mulsd xmm2, qword ptr [rbx+24]", &[0xf2, 0x0f, 0x59, 0x53, 0x18]),
+    ("addss xmm3, dword ptr [rbx+12]", &[0xf3, 0x0f, 0x58, 0x5b, 0x0c]),
+    ("movsd xmm1, qword ptr [rbx+16]", &[0xf2, 0x0f, 0x10, 0x4b, 0x10]),
+    ("movsd xmm2, xmm3", &[0xf2, 0x0f, 0x10, 0xd3]),
+    ("movss xmm1, xmm2", &[0xf3, 0x0f, 0x10, 0xca]),
+    ("movss xmm3, dword ptr [rbx+32]", &[0xf3, 0x0f, 0x10, 0x5b, 0x20]),
+    ("movapd xmm3, xmm1", &[0x66, 0x0f, 0x28, 0xd9]),
+    ("movaps xmm1, xmm2", &[0x0f, 0x28, 0xca]),
+    ("movlpd xmm1, qword ptr [rbx+40]", &[0x66, 0x0f, 0x12, 0x4b, 0x28]),
+    ("movhpd xmm2, qword ptr [rbx+48]", &[0x66, 0x0f, 0x16, 0x53, 0x30]),
+    ("movq xmm1, xmm3", &[0xf3, 0x0f, 0x7e, 0xcb]),
+    ("movsd qword ptr [rbx+56], xmm1", &[0xf2, 0x0f, 0x11, 0x4b, 0x38]),
+    ("movss dword ptr [rbx+64], xmm3", &[0xf3, 0x0f, 0x11, 0x5b, 0x40]),
+    ("movhpd qword ptr [rbx+72], xmm2", &[0x66, 0x0f, 0x17, 0x53, 0x48]),
+    ("pxor xmm3, xmm3", &[0x66, 0x0f, 0xef, 0xdb]),
+    ("psllq xmm1, 1", &[0x66, 0x0f, 0x73, 0xf1, 0x01]),
+    ("psrlq xmm2, 3", &[0x66, 0x0f, 0x73, 0xd2, 0x03]),
+    ("paddq xmm1, xmm2", &[0x66, 0x0f, 0xd4, 0xca]),
+    ("ucomisd xmm1, xmm2", &[0x66, 0x0f, 0x2e, 0xca]),
+    ("comisd xmm3, xmm1", &[0x66, 0x0f, 0x2f, 0xd9]),
+    ("ucomiss xmm1, xmm3", &[0x0f, 0x2e, 0xcb]),
+    ("ucomisd xmm1, qword ptr [rbx+8]", &[0x66, 0x0f, 0x2e, 0x4b, 0x08]),
+    ("cvttsd2si eax, xmm1", &[0xf2, 0x0f, 0x2c, 0xc1]),
+    ("cvttsd2si rcx, xmm2", &[0xf2, 0x48, 0x0f, 0x2c, 0xca]),
+    ("cvtsd2si eax, xmm3", &[0xf2, 0x0f, 0x2d, 0xc3]),
+    ("cvttss2si eax, xmm1", &[0xf3, 0x0f, 0x2c, 0xc1]),
+    ("cvtsi2sd xmm1, eax", &[0xf2, 0x0f, 0x2a, 0xc8]),
+    ("cvtsi2ss xmm2, ecx", &[0xf3, 0x0f, 0x2a, 0xd1]),
+    ("cvtsi2sd xmm3, rcx", &[0xf2, 0x48, 0x0f, 0x2a, 0xd9]),
+    ("cvtss2sd xmm1, xmm2", &[0xf3, 0x0f, 0x5a, 0xca]),
+    ("cvtsd2ss xmm2, xmm1", &[0xf2, 0x0f, 0x5a, 0xd1]),
+    ("cvtsd2ss xmm3, xmm3", &[0xf2, 0x0f, 0x5a, 0xdb]),
+    ("vaddsd xmm1, xmm2, xmm3", &[0xc5, 0xeb, 0x58, 0xcb]),
+    ("vmulss xmm3, xmm1, xmm2", &[0xc5, 0xf2, 0x59, 0xda]),
+    ("vfmadd213sd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xa9, 0xcb]),
+    ("vfnmsub231ss xmm3, xmm1, xmm2", &[0xc4, 0xe2, 0x71, 0xbf, 0xda]),
+    ("vaddsd xmm17, xmm1, xmm2", &[0x62, 0xe1, 0xf7, 0x08, 0x58, 0xca]),
+    ("vmulsd xmm1, xmm17, xmm2", &[0x62, 0xf1, 0xf7, 0x00, 0x59, 0xca]),
+    ("ldmxcsr dword ptr [rbx+128]", &[0x0f, 0xae, 0x93, 0x80, 0x00, 0x00, 0x00]),
+    ("ldmxcsr dword ptr [rbx+132]", &[0x0f, 0xae, 0x93, 0x84, 0x00, 0x00, 0x00]),
+    ("ldmxcsr dword ptr [rbx+136]", &[0x0f, 0xae, 0x93, 0x88, 0x00, 0x00, 0x00]),
+    ("stmxcsr dword ptr [rbx+140]", &[0x0f, 0xae, 0x9b, 0x8c, 0x00, 0x00, 0x00]),
+    ("seta al", &[0x0f, 0x97, 0xc0]),
+    ("setb al", &[0x0f, 0x92, 0xc0]),
+    ("setp al", &[0x0f, 0x9a, 0xc0]),
+    ("adc eax, ecx", &[0x11, 0xc8]),
+    ("cmovl eax, ecx", &[0x0f, 0x4c, 0xc1]),
+    ("cmovbe eax, ecx", &[0x0f, 0x46, 0xc1]),
+    ("maxsd xmm1, xmm2", &[0xf2, 0x0f, 0x5f, 0xca]),
+    ("addpd xmm1, xmm3", &[0x66, 0x0f, 0x58, 0xcb]),
+    ("mulps xmm2, xmm1", &[0x0f, 0x59, 0xd1]),
+    ("cmp eax, ecx", &[0x39, 0xc8]),
+    ("movd xmm1, eax", &[0x66, 0x0f, 0x6e, 0xc8]),
+    ("movq xmm2, rcx", &[0x66, 0x48, 0x0f, 0x6e, 0xd1]),
+    ("movd xmm3, dword ptr [rbx+84]", &[0x66, 0x0f, 0x6e, 0x5b, 0x54]),
+    ("movq qword ptr [rbx+88], xmm1", &[0x66, 0x0f, 0xd6, 0x4b, 0x58]),
+    ("movq xmm2, xmm1 (66 0f d6)", &[0x66, 0x0f, 0xd6, 0xca]),
+];
+
+#[test]
+fn random_chains_of_scalar_float_forms_match_the_interpreter() {
+    const PROGRAMS: u64 = if cfg!(target_family = "wasm") {
+        60
+    } else {
+        400
+    };
+    const INSTRUCTIONS: u64 = 14;
+    /// Where the ldmxcsr forms in `CHAINED` read, from rbx.
+    const CONTROLS_AT: u64 = 128;
+    const CONTROLS: [u32; 3] = [MXCSR_RESET, MXCSR_PRECISION_STICKY, MXCSR_ROUND_DOWN_STICKY];
+    /// jo to jg with a displacement of one byte.
+    const SHORT_JCC: u8 = 0x70;
+    let mut rng = Rng(0x0dd5_eed0_c4a1_0001);
+    for program in 0..PROGRAMS {
+        // mov r10d, 3
+        let mut code = warmed(&[0x41, 0xba, 3, 0, 0, 0]);
+        let body = code.len();
+        let mut names = Vec::new();
+        for _ in 0..INSTRUCTIONS {
+            let (name, bytes) = *rng.pick(CHAINED);
+            if rng.below(5) == 0 {
+                let condition = rng.below(16) as u8;
+                names.push(format!("j{condition:x} over"));
+                code.extend([SHORT_JCC | condition, bytes.len() as u8]);
+            }
+            names.push(name.into());
+            code.extend(bytes);
+        }
+        // dec r10d; jnz body
+        code.extend([0x41, 0xff, 0xca, 0x0f, 0x85]);
+        let back = body as i32 - (code.len() as i32 + 4);
+        code.extend(back.to_le_bytes());
+        code.push(0xf4);
+        let operands = *rng.pick(&OPERANDS);
+        let mxcsr = *rng.pick(&MXCSRS);
+        let double = rng.below(3) != 0;
+        let result = run_serialized(&code, |harness| {
+            fill(harness, operands, double, program, mxcsr);
+            for (index, control) in CONTROLS.iter().enumerate() {
+                let address = harness.cpu.gpr[3] + CONTROLS_AT + 4 * index as u64;
+                harness.write(address, &control.to_le_bytes());
+            }
+        });
+        if let Some(difference) = difference_in(&result, HOT_RAM) {
+            panic!(
+                "program {program}, {operands:?}, mxcsr {mxcsr:#x}: jit differs from the \
+                 interpreter, {difference}\n{}",
+                names.join("\n")
+            );
+        }
+    }
+}
+
+/// Conditions right after a compare come from the host flags of `fcmp` on aarch64, which a
+/// denormal operand's detour through the interpreter has to put back: less, equal, greater and
+/// unordered pairs with and without a denormal.
+#[test]
+fn conditions_after_a_compare_with_denormals_match_the_interpreter() {
+    // setb al; setbe cl; setl dl; setp r8b; sets r9b; adc r10d, 0; cmova r11d, ecx; je 1f;
+    // inc r12d; 1: hlt
+    const CONDITIONS: &[u8] = &[
+        0x0f, 0x92, 0xc0, 0x0f, 0x96, 0xc1, 0x0f, 0x9c, 0xc2, 0x41, 0x0f, 0x9a, 0xc0, 0x41, 0x0f,
+        0x98, 0xc1, 0x41, 0x83, 0xd2, 0x00, 0x44, 0x0f, 0x47, 0xd9, 0x74, 0x03, 0x41, 0xff, 0xc4,
+        0xf4,
+    ];
+    // ucomisd xmm1, xmm2; comiss xmm1, xmm2
+    const COMPARES: [(&[u8], bool); 2] = [
+        (&[0x66, 0x0f, 0x2e, 0xca], true),
+        (&[0x0f, 0x2f, 0xca], false),
+    ];
+    let values = |double: bool| {
+        if double {
+            [1, 2, 0, 1 << 63 | 1, 1.0f64.to_bits(), f64::NAN.to_bits()]
+        } else {
+            let singles = [1, 2, 0, 1 << 31 | 1, 1.0f32.to_bits(), f32::NAN.to_bits()];
+            singles.map(u64::from)
+        }
+    };
+    for (compare, double) in COMPARES {
+        let code = warmed(&[compare, CONDITIONS].concat());
+        for first in values(double) {
+            for second in values(double) {
+                let result = run_serialized(&code, |harness| {
+                    fill(harness, Operands::Ordinary, double, 0, MXCSR_RESET);
+                    harness.cpu.xmm[1] = first as u128;
+                    harness.cpu.xmm[2] = second as u128;
+                });
+                if let Some(difference) = difference_in(&result, HOT_RAM) {
+                    panic!("double {double}, {first:#x} and {second:#x}: {difference}");
+                }
+            }
+        }
+    }
+}
+
+/// Writes of xmm1 between two scalar additions into it, from xmm2 and memory whose low elements
+/// are denormal below other bits.
+#[rustfmt::skip]
+const WRITERS: &[(&str, &[u8])] = &[
+    ("movapd xmm1, xmm2", &[0x66, 0x0f, 0x28, 0xca]),
+    ("movdqa xmm1, xmmword ptr [rbx+16]", &[0x66, 0x0f, 0x6f, 0x4b, 0x10]),
+    ("pand xmm1, xmm2", &[0x66, 0x0f, 0xdb, 0xca]),
+    ("pxor xmm1, xmm2", &[0x66, 0x0f, 0xef, 0xca]),
+    ("psrlq xmm1, 12", &[0x66, 0x0f, 0x73, 0xd1, 0x0c]),
+    ("psrld xmm1, 9", &[0x66, 0x0f, 0x72, 0xd1, 0x09]),
+    ("pslldq xmm1, 9", &[0x66, 0x0f, 0x73, 0xf9, 0x09]),
+    ("pshufd xmm1, xmm2, 0x54", &[0x66, 0x0f, 0x70, 0xca, 0x54]),
+    ("unpcklpd xmm1, xmm2", &[0x66, 0x0f, 0x14, 0xca]),
+    ("movhlps xmm1, xmm2", &[0x0f, 0x12, 0xca]),
+    ("mulps xmm1, xmm2", &[0x0f, 0x59, 0xca]),
+    ("addpd xmm1, xmm2", &[0x66, 0x0f, 0x58, 0xca]),
+    ("cvtps2pd xmm1, xmm2", &[0x0f, 0x5a, 0xca]),
+    ("movss xmm1, xmm2", &[0xf3, 0x0f, 0x10, 0xca]),
+    ("movsd xmm1, xmm2", &[0xf2, 0x0f, 0x10, 0xca]),
+    ("movss xmm1, dword ptr [rbx+16]", &[0xf3, 0x0f, 0x10, 0x4b, 0x10]),
+    ("movsd xmm1, qword ptr [rbx+16]", &[0xf2, 0x0f, 0x10, 0x4b, 0x10]),
+    ("movlpd xmm1, qword ptr [rbx+16]", &[0x66, 0x0f, 0x12, 0x4b, 0x10]),
+    ("movhpd xmm1, qword ptr [rbx+16]", &[0x66, 0x0f, 0x16, 0x4b, 0x10]),
+    ("movd xmm1, ecx", &[0x66, 0x0f, 0x6e, 0xc9]),
+    ("movq xmm1, rcx", &[0x66, 0x48, 0x0f, 0x6e, 0xc9]),
+    ("movq xmm1, xmm2", &[0xf3, 0x0f, 0x7e, 0xca]),
+    ("minsd xmm1, xmm2", &[0xf2, 0x0f, 0x5d, 0xca]),
+    ("minps xmm1, xmm2", &[0x0f, 0x5d, 0xca]),
+    ("pinsrd xmm1, ecx, 0", &[0x66, 0x0f, 0x3a, 0x22, 0xc9, 0x00]),
+    ("pinsrw xmm1, ecx, 7", &[0x66, 0x0f, 0xc4, 0xc9, 0x07]),
+    ("pmovzxbw xmm1, xmm2", &[0x66, 0x0f, 0x38, 0x30, 0xca]),
+    ("aesenc xmm1, xmm2", &[0x66, 0x0f, 0x38, 0xdc, 0xca]),
+    ("sha256msg1 xmm1, xmm2", &[0x0f, 0x38, 0xcc, 0xca]),
+    ("crc32 eax, ecx", &[0xf2, 0x0f, 0x38, 0xf1, 0xc1]),
+    ("cvtsi2sd xmm1, ecx", &[0xf2, 0x0f, 0x2a, 0xc9]),
+    ("sqrtsd xmm1, xmm2", &[0xf2, 0x0f, 0x51, 0xca]),
+    ("vpand ymm1, ymm1, ymm2", &[0xc5, 0xf5, 0xdb, 0xca]),
+    ("vmovdqa ymm1, ymm2", &[0xc5, 0xfd, 0x6f, 0xca]),
+    ("vpaddq xmm1, xmm1, xmm2", &[0xc5, 0xf1, 0xd4, 0xca]),
+    ("vmovsd xmm1, xmm1, xmm2", &[0xc5, 0xf3, 0x10, 0xca]),
+    ("vmovq xmm1, rcx", &[0xc4, 0xe1, 0xf9, 0x6e, 0xc9]),
+    ("vpbroadcastq xmm1, xmm2", &[0xc4, 0xe2, 0x79, 0x59, 0xca]),
+    ("vpternlogq xmm1, xmm1, xmm2, 0x96", &[0x62, 0xf3, 0xf5, 0x08, 0x25, 0xca, 0x96]),
+    ("pblendw xmm1, xmm2, 0x0f", &[0x66, 0x0f, 0x3a, 0x0e, 0xca, 0x0f]),
+    ("pshufb xmm1, xmm2", &[0x66, 0x0f, 0x38, 0x00, 0xca]),
+];
+
+/// Whatever writes a register between two scalar float instructions ends what the first left
+/// known about it (`ElementFacts`): the second must see its denormals and keep its high part.
+#[test]
+fn a_write_between_scalar_float_forms_matches_the_interpreter() {
+    // (movsd xmm1, [rbx+32]; addsd xmm1, xmm3), addsd xmm1, xmm3, and the same for singles.
+    const FORMS: [(&[u8], &[u8], bool); 2] = [
+        (
+            &[0xf2, 0x0f, 0x10, 0x4b, 0x20, 0xf2, 0x0f, 0x58, 0xcb],
+            &[0xf2, 0x0f, 0x58, 0xcb, 0xf4],
+            true,
+        ),
+        (
+            &[0xf3, 0x0f, 0x10, 0x4b, 0x20, 0xf3, 0x0f, 0x58, 0xcb],
+            &[0xf3, 0x0f, 0x58, 0xcb, 0xf4],
+            false,
+        ),
+    ];
+    const DENORMAL_BELOW_OTHERS: u128 = 0x3ff0_1234_5678_9abc_0000_0000_0000_0123;
+    const DENORMAL_SINGLE_BELOW_OTHERS: u128 = 0x3ff0_1234_5678_9abc_4000_0000_0000_0123;
+    for (before, after, double) in FORMS {
+        for (name, writer) in WRITERS {
+            let code = warmed(&[before, writer, after].concat());
+            for mxcsr in [MXCSR_RESET, MXCSR_PRECISION_STICKY] {
+                for source in [DENORMAL_BELOW_OTHERS, DENORMAL_SINGLE_BELOW_OTHERS] {
+                    let result = run_serialized(&code, |harness| {
+                        fill(harness, Operands::Ordinary, double, 0, mxcsr);
+                        harness.cpu.gpr[1] = 0x0123;
+                        harness.cpu.xmm[2] = source;
+                        // Tiny, so that a sum with a denormal shows it.
+                        harness.cpu.xmm[3] = if double {
+                            f64::MIN_POSITIVE.to_bits() as u128 * 2
+                        } else {
+                            f32::MIN_POSITIVE.to_bits() as u128 * 2
+                        };
+                        let address = harness.cpu.gpr[3] + 16;
+                        harness.write(address, &source.to_le_bytes());
+                    });
+                    if let Some(difference) = difference_in(&result, HOT_RAM) {
+                        panic!("`{name}`, double {double}, mxcsr {mxcsr:#x}: {difference}");
+                    }
+                }
             }
         }
     }

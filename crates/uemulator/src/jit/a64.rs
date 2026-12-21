@@ -101,6 +101,18 @@ pub const VEC_UZP1: u32 = 0x4e00_1800;
 pub const VEC_ZIP2: u32 = 0x4e00_7800;
 pub const VEC_TRN1: u32 = 0x4e00_2800;
 pub const VEC_TRN2: u32 = 0x4e00_6800;
+/// `float_scalar` operations, for singles; `FP_TYPE_SHIFT`'s bit makes them doubles.
+pub const FP_ADD: u32 = 0x1e20_2800;
+pub const FP_SUB: u32 = 0x1e20_3800;
+pub const FP_MUL: u32 = 0x1e20_0800;
+pub const FP_DIV: u32 = 0x1e20_1800;
+pub const FP_SQRT: u32 = 0x1e21_c000;
+const FP_TYPE_SHIFT: u32 = 22;
+/// `float_fused` operations: `va + vn * vm`, `va - vn * vm`, `-va - vn * vm`, `vn * vm - va`.
+pub const FP_MADD: u32 = 0x1f00_0000;
+pub const FP_MSUB: u32 = 0x1f00_8000;
+pub const FP_NMADD: u32 = 0x1f20_0000;
+pub const FP_NMSUB: u32 = 0x1f20_8000;
 /// Reverses the lanes inside each 64-bit half (`vec_unary`).
 pub const VEC_REV64: u32 = 0x4e20_0800;
 /// The low halves of `vn` and `vm` interleaved, a lane of `vn` first (punpckl*).
@@ -859,6 +871,15 @@ impl Asm {
         self.logic_imm(0x1200_0000, rd, rn, imm, is64)
     }
 
+    /// `tst rn, #imm`: NZCV from `rn & imm`, `imm` being a valid bitmask immediate.
+    pub fn tst_imm(&mut self, rn: u32, imm: u64, is64: bool) {
+        assert!(self.logic_imm(0x7200_0000, XZR, rn, imm, is64));
+    }
+    /// `orr rd, rn, #imm`, `imm` being a valid bitmask immediate.
+    pub fn orr_imm(&mut self, rd: u32, rn: u32, imm: u64, is64: bool) {
+        assert!(self.logic_imm(0x3200_0000, rd, rn, imm, is64));
+    }
+
     // The shifts and extensions below are all aliases of these three bitfield moves, with
     // `immr` the rotate amount and `imms` the index of the field's last bit.
     pub fn ubfm(&mut self, rd: u32, rn: u32, immr: u32, imms: u32, is64: bool) {
@@ -1367,6 +1388,42 @@ impl Asm {
     pub fn fcmp_scalar(&mut self, vn: u32, vm: u32, double: bool) {
         let base = if double { 0x1e60_2000 } else { 0x1e20_2000 };
         self.put(base | vm << RM_SHIFT | vn << RN_SHIFT, Writes::Nothing);
+    }
+    /// `fcmp sn, #0.0` or `fcmp dn, #0.0`: NZCV from comparing the low element with zero.
+    pub fn fcmp_zero(&mut self, vn: u32, double: bool) {
+        let base = if double { 0x1e60_2008 } else { 0x1e20_2008 };
+        self.put(base | vn << RN_SHIFT, Writes::Nothing);
+    }
+    /// A scalar float operation on the low elements (`FP_*`), `vd` zeroed above the result.
+    /// `vm` is ignored for `FP_SQRT`, whose operand is `vn`.
+    pub fn float_scalar(&mut self, base: u32, double: bool, vd: u32, vn: u32, vm: u32) {
+        let vm = if base == FP_SQRT { 0 } else { vm };
+        self.put(
+            base | (double as u32) << FP_TYPE_SHIFT | vm << RM_SHIFT | vn << RN_SHIFT | vd,
+            Writes::Nothing,
+        );
+    }
+    /// A fused multiply-add of the low elements (`FP_MADD` and the rest: `vn`, `vm` the factors,
+    /// `va` the addend), `vd` zeroed above the result.
+    pub fn float_fused(&mut self, base: u32, double: bool, vd: u32, vn: u32, vm: u32, va: u32) {
+        const RA_SHIFT: u32 = 10;
+        self.put(
+            base | (double as u32) << FP_TYPE_SHIFT
+                | vm << RM_SHIFT
+                | va << RA_SHIFT
+                | vn << RN_SHIFT
+                | vd,
+            Writes::Nothing,
+        );
+    }
+    /// `str st/dt, [rn, #off]`: the low element of `vt`, `off` a multiple of the size.
+    pub fn str_vector_scalar(&mut self, log2: u32, vt: u32, rn: u32, off: u32) {
+        const SIZE_SHIFT: u32 = 30;
+        assert!(log2 <= 3 && off.is_multiple_of(1 << log2) && off >> log2 <= IMM12_MASK);
+        self.put(
+            0x3d00_0000 | log2 << SIZE_SHIFT | (off >> log2) << IMM12_SHIFT | rn << RN_SHIFT | vt,
+            Writes::Nothing,
+        );
     }
     /// `scvtf sd/dd, wn/xn`: the signed integer in `rn` (`wide`: all 64 bits, else the low 32)
     /// to a single or `double`, rounded by FPCR (nearest-even).
@@ -2607,6 +2664,24 @@ fn whole_vector_encodings_match_the_assembler() {
         ("sha256su1 v0.4s, v2.4s, v1.4s", |a| { a.sha256su1(0, 2, 1); }, &[0x5e016040]),
         ("sha256h q0, q4, v1.4s", |a| { a.sha256_four_rounds(false, 0, 4, 1); }, &[0x5e014080]),
         ("sha256h2 q4, q5, v3.4s", |a| { a.sha256_four_rounds(true, 4, 5, 3); }, &[0x5e0350a4]),
+        ("tst w3, #0x20", |a| { a.tst_imm(3, 0x20, false); }, &[0x721b007f]),
+        ("tst x6, #0x7ff0000000000000", |a| { a.tst_imm(6, 0x7ff0_0000_0000_0000, true); }, &[0xf24c28df]),
+        ("tst w6, #0x7f800000", |a| { a.tst_imm(6, 0x7f80_0000, false); }, &[0x72091cdf]),
+        ("orr w3, w3, #0x20", |a| { a.orr_imm(3, 3, 0x20, false); }, &[0x321b0063]),
+        ("fcmp d4, #0.0", |a| { a.fcmp_zero(4, true); }, &[0x1e602088]),
+        ("fcmp s4, #0.0", |a| { a.fcmp_zero(4, false); }, &[0x1e202088]),
+        ("fadd d4, d22, d1", |a| { a.float_scalar(FP_ADD, true, 4, 22, 1); }, &[0x1e612ac4]),
+        ("fsub s4, s22, s1", |a| { a.float_scalar(FP_SUB, false, 4, 22, 1); }, &[0x1e213ac4]),
+        ("fmul d4, d22, d1", |a| { a.float_scalar(FP_MUL, true, 4, 22, 1); }, &[0x1e610ac4]),
+        ("fdiv s4, s22, s1", |a| { a.float_scalar(FP_DIV, false, 4, 22, 1); }, &[0x1e211ac4]),
+        ("fsqrt d4, d22", |a| { a.float_scalar(FP_SQRT, true, 4, 22, 0); }, &[0x1e61c2c4]),
+        ("fsqrt s4, s22", |a| { a.float_scalar(FP_SQRT, false, 4, 22, 0); }, &[0x1e21c2c4]),
+        ("fmadd d16, d4, d1, d22", |a| { a.float_fused(FP_MADD, true, 16, 4, 1, 22); }, &[0x1f415890]),
+        ("fmsub d16, d4, d1, d22", |a| { a.float_fused(FP_MSUB, true, 16, 4, 1, 22); }, &[0x1f41d890]),
+        ("fnmadd s16, s4, s1, s22", |a| { a.float_fused(FP_NMADD, false, 16, 4, 1, 22); }, &[0x1f215890]),
+        ("fnmsub d16, d22, d1, d4", |a| { a.float_fused(FP_NMSUB, true, 16, 22, 1, 4); }, &[0x1f6192d0]),
+        ("str d4, [x4]", |a| { a.str_vector_scalar(3, 4, 4, 0); }, &[0xfd000084]),
+        ("str s4, [x19, #8]", |a| { a.str_vector_scalar(2, 4, 19, 8); }, &[0xbd000a64]),
         ("zip1 v0.2d, v1.2d, v2.2d", |a| { a.vec_op(VEC_ZIP1, 3, 0, 1, 2); }, &[0x4ec23820]),
         ("zip2 v0.2d, v1.2d, v2.2d", |a| { a.vec_op(VEC_ZIP2, 3, 0, 1, 2); }, &[0x4ec27820]),
         ("zip2 v0.4s, v1.4s, v2.4s", |a| { a.vec_op(VEC_ZIP2, 2, 0, 1, 2); }, &[0x4e827820]),

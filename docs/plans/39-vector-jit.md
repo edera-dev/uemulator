@@ -40,6 +40,29 @@ Forms (`vector::float_form`, `scalar_float_form`, `convert_form`):
 
 Tests: `diff_float.rs` runs each form over operand classes (ordinary, positive, edge values, equal operands that cancel, exponent extremes, exact small integers, values around 2^23..2^63, dwords around 2^24) under five MXCSR values (reset, precision sticky, unmasked, round down, DAZ+FTZ), and checks that the steady-state cases actually stay inline (`the_float_forms_run_without_the_interpreter`, `only_min_and_max_ignore_mxcsr`). Each check in the aarch64 lowering was removed once to see a test fail; the one that survives is accepting a result equal to the smallest normal, which the soft engine does not treat as tiny for these operands either (kept for safety).
 
+### Scalar arithmetic on aarch64
+
+The scalar forms that round (add, sub, mul, div, sqrt, the FMAs) and the conversions have a path of their own on aarch64, `Gen::scalar_arithmetic` and `scalar_float`. The packed checks cost some 20 vector instructions around one `fadd` on a host with four vector units, so compiled scalar code (`cpu-fp` in plan 45) ran at the rate of the checks. Now:
+
+- Element 0 is checked in general registers: `tst` of the exponent field for an operand, a biased range compare for the result. The rare outcomes (a zero, an exact zero result) are settled out of line (`FloatCheck`), the rest go to the interpreter.
+- The block remembers what it checked (`ElementFacts` in `VectorCache`): element 0 of a register is not denormal, the bits above it are zero (then a host scalar operation, which zeroes them, needs no merge), and MXCSR's rounding control and precision mask are as they must be. A result is an operand of the next instruction, so most operands need no check. Any other write of the register drops its facts, an unknown instruction all of them, and a join keeps what both ways know.
+- A slow path that ran the interpreter resumes behind checks it did not make. It makes them on the interpreter's result first (`Assumptions`, `Gen::resume_if`), and leaves the block when one fails.
+- A clear precision flag no longer means the interpreter. Whole numbers in doubles (awk, JavaScript) never raise it, so every `addsd` and `cvttsd2si` of such a guest was interpreted. The rounding error is computed out of line (two-sum, or the residual from a fused multiply-add when the exponents rule out its underflow), and the flag is set if it is not zero.
+- ucomis/comis leave the host flags live (`FlagKind::FloatCompare`), so the branch after one tests `fcmp`'s flags.
+- movss, movsd, movq, movd and movlps/movhps go through the vector cache. Written to `Cpu` in two halves, the next 16-byte read of the register waited for both stores.
+
+Reading the host's FPSR instead of checking was measured and dropped. On an M5 Max an `fadd` takes 0.62 ns and one with an `mrs fpsr` after it 3.9 ns; clearing it takes 10.7 ns, and eight `fadd`s 0.52 ns against 19.4 with a read after each. It would not do anyway: a denormal operand sets no flag without FPCR.FZ, where x86 raises DE.
+
+CPU cycles per loop iteration, `jit::bench` on the M5 Max, minimum of three interleaved runs of the whole process (the host was too loaded for wall time):
+
+| Loop | Before | After |
+|---|---|---|
+| mandelbrot | 55.6 | 24.3 |
+| fp-memory (movsd, subsd, mulsd, sqrtsd, divsd) | 70.7 | 23.5 |
+| fp-exact (whole numbers, precision flag clear) | 263.7 | 17.0 |
+
+`diff_float.rs` has the tests: random chains of scalar forms, moves, conversions, MXCSR loads and branches in a loop; every kind of vector write between two scalar additions; conditions after a compare with a denormal.
+
 ## The vector register cache
 
 `emit::VectorCache` keeps up to ten guest 128-bit lanes in v22-v31 within a block, keyed by their `Cpu` offset (`vector_lane_offset`), so xmm, ymm and zmm lanes alike. The lane engine, `float_vector` and `float_convert` read and write lanes through it (`Gen::load_lane`, `lane_source`, `store_lane`); `float_vector` reads its operands straight out of the slots.
@@ -84,6 +107,8 @@ Each item names where the work goes and how to know it is right. The method thro
 - Interpreter fixes found on the way (ff39e89): EVEX.b with memory is #UD on the forms without a broadcast operand, vpackssdw/vpackusdw broadcast a dword, and W1 is #UD on the W0-only packs, compares and dq extends.
 - The interpreter's EVEX.W on the lane forms: the dword and single-precision ones are W0 only, the qword and double-precision ones W1 only (vpunpck[lh]dq/qdq, vpadd/vpsub d/q, vpmuludq, vpmuldq, vpshufd, vpabsd, the shifts by a count, every ps/pd/ss/sd lane form, vmovs[lh]dup, vmovddup), the other W #UD (`evex.rs` `required_w`, tests in `cpu/evex_encoding_tests.rs` that failed first). The JIT already refused them but EVEX vpaddd/vpsubd W1 and vpaddq/vpsubq W0, which it ran at the other width. The hardware corpus could not settle it: its cases come from an assembler, which never emits the other W.
 - insertps, extractps and the EVEX pinsr/pextr b/w/d/q on all three backends, through `insert_extract_form`: insertps from a register is `umov` + `ins` on aarch64 (the zero mask `ins` from `xzr`), the host's own insertps with the guest's immediate on x86-64, extract_lane + replace_lane on wasm; extractps is pextrd. EVEX forms with a mask, zeroing, EVEX.b, a length past 128, vvvv on an extract, or W1 on vinsertps/vextractps are #UD and stay interpreted. Tests: every insertps and extractps immediate in each encoding, the EVEX encodings that must stay interpreted, the page-end cases, and five new generator cases in `diff_vector_cache.rs`; dropping the zero mask, the source element, and each EVEX check failed a test. `jit::bench::insert_extract_loop` (two insertps, extractps, EVEX vpinsrd, vpextrq, vpextrb to memory) on aarch64, medians of three interleaved runs: 229.2 to 3.5 ns per iteration.
+- sha256rnds2 on aarch64: two of them with the `pshufd` between them are the host's four-round `sha256h`/`sha256h2`. `vector::next_sha256_rounds` finds the second pair, the first instruction computes four rounds and leaves the later two in `Cpu::sha256_next_rounds`, and the second takes them from there, so every register is right at every instruction in between. openssl-sha256 (plan 45) 4.49 to 1.78 s on a loaded host, 2.5 times.
+- The VEX and EVEX moves on all three backends: vmovd, vmovq, vmovss, vmovsd, vmovlps/vmovhps (`insert_extract_form`, `move_or_permute`), vextracti128 and the EVEX vextract* between registers (`lane_extract_form`, the lane engine with ModRM.reg and rm exchanged), vpermilps/pd with an immediate.
 - Conversion edge operands and mutations (651390a).
 - A `--verify` lockstep boot of the Debian installer to its first screen on 23689a9: no divergence.
 
@@ -95,7 +120,9 @@ Each item names where the work goes and how to know it is right. The method thro
 ### Still open
 
 - `inc`/`dec` with unknown flags empties the cache: `carry_from_lazy_record` emits a rarely taken `helper_cond` call, and any call makes `after_instruction` empty the cache (aarch64; check the others). Reloading the live slots after that call instead (`reload_vector_cache`) keeps it; it measured flat on the benches, so do it only with a loop where it shows.
-- Forms still interpreted: scalar vcmpss/sd into k, broadcasts on the packs and movddup-style forms, masked or broadcast EVEX AES/CLMUL.
+- Packed float forms that round under a clear precision flag still go to the interpreter on every backend, and the scalar ones on x86-64 and wasm. The check would be `Gen::float_check`'s, lane by lane; no plan 45 row was seen to need it.
+- FMAs with a zero in any lane of the result are interpreted, exact or not (`accept_exact_zeros`). `vec-avx512` (plan 45) interprets four FMAs a repetition of its 1,024, all of them exact zeros (three elements where both inputs are zero, and the first step of the dot product). Accepting them needs a zero factor and a zero addend checked.
+- Forms still interpreted: the vextract* to memory, the scalar EVEX moves with a mask, roundps/roundsd, pblendvb and blendvps/pd, scalar vcmpss/sd into k, broadcasts on the packs and movddup-style forms, masked or broadcast EVEX AES/CLMUL.
 - FMA on wasm is interpreted by design: wasm has no fused multiply-add with one rounding outside relaxed SIMD, whose results may differ between engines. Leave it unless a deterministic `f64x2.fma` lands.
 - Cache slots stay 128-bit on x86-64 even with AVX2 (a ymm lane is two slots); widening them to ymm would save a vinserti128 per wide operand. Measure on a real AVX2 machine first: Rosetta cannot run it (it has no AVX), and no such machine was at hand on 2026-12-13, so neither the widening nor the timing has been done.
 - Timing on a real x86-64 host with AVX2: the x86-64 backend's vector lowerings have only ever run under Rosetta, which takes the SSE paths. On such a host, `hack/avx/run.sh` (below) checks the AVX2/AVX-512 lowerings of that backend in lockstep, and `jit::bench` plus the Alpine demo boot (`hack/perf/guest/ab.py`) time them.
