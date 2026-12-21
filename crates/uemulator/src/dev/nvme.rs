@@ -11,6 +11,7 @@ use crate::disk::Disk;
 use crate::prelude::*;
 use crate::snapshot::Snapshot;
 
+use super::disk_port::{DiskJob, DiskOperation, DiskPort};
 use super::guestmem::GuestMem;
 use super::msix::{self, MsixEntry};
 
@@ -269,10 +270,18 @@ fn done(status: Status) -> Outcome {
     Some((status, 0))
 }
 
+/// A command the disk's worker runs: where it came from, and where its data goes.
+pub(crate) struct QueuedCommand {
+    submission_queue: usize,
+    command_id: u32,
+    operation: DiskOperation,
+    segments: Vec<(u64, usize)>,
+}
+
 #[derive(Snapshot)]
 pub(crate) struct Nvme {
     #[snapshot(skip)]
-    disk: Disk,
+    disk: DiskPort<QueuedCommand>,
     /// The controller's index on the machine: its serial number, NQN and namespace GUID.
     serial: u32,
     controller_configuration: u32,
@@ -297,7 +306,7 @@ pub(crate) struct Nvme {
 impl Nvme {
     pub fn new(disk: Disk, serial: u32) -> Self {
         Nvme {
-            disk,
+            disk: DiskPort::new(disk),
             serial,
             controller_configuration: 0,
             controller_status: 0,
@@ -315,16 +324,16 @@ impl Nvme {
         }
     }
 
-    pub fn into_disk(self) -> Disk {
-        self.disk
+    pub fn into_disk(self) -> Option<Disk> {
+        self.disk.into_disk()
     }
 
-    pub fn disk_mut(&mut self) -> &mut Disk {
+    pub fn disk_port(&mut self) -> &mut DiskPort<QueuedCommand> {
         &mut self.disk
     }
 
     fn blocks(&self) -> u64 {
-        self.disk.backend.len() / LBA_BYTES
+        self.disk.capacity() / LBA_BYTES
     }
 
     pub fn msix_control(&self) -> u16 {
@@ -451,7 +460,8 @@ impl Nvme {
         }
         if enabled && value & CC_SHUTDOWN_MASK != 0 {
             // A flush failure has nowhere to go: the driver only waits for SHST.
-            let _ = self.disk.backend.flush();
+            self.disk.settle();
+            let _ = self.disk.disk().backend.flush();
             self.controller_status |= CSTS_SHUTDOWN_COMPLETE;
         }
     }
@@ -489,6 +499,7 @@ impl Nvme {
     /// CC.EN 1 to 0, a controller reset: every queue goes, features return to their defaults.
     /// The admin queue registers and the MSI-X table belong to the driver and stay.
     fn reset(&mut self) {
+        self.disk.abandon();
         self.submission_queues.fill(None);
         self.completion_queues.fill(None);
         self.features = Features::DEFAULT;
@@ -521,6 +532,7 @@ impl Nvme {
                 return;
             }
             completion.head = value as u16;
+            self.complete_disk_jobs(mem);
             // Room in this completion queue may let a submission queue that stopped for want
             // of it go on.
             for submission in 0..=MAX_IO_QUEUES {
@@ -531,6 +543,45 @@ impl Nvme {
                 }
             }
         }
+    }
+
+    /// Posts the completions of the commands the disk's worker has run. One whose completion queue
+    /// is full waits for the driver to make room (its head doorbell comes back here); one whose
+    /// queue is gone has nobody to tell.
+    pub fn complete_disk_jobs(&mut self, mem: &mut GuestMem) {
+        let mut signalled = [false; MAX_IO_QUEUES + 1];
+        while let Some(job) = self.disk.take_finished() {
+            let queue = job.request.submission_queue;
+            let Some(submission) = self.submission_queues[queue] else {
+                continue;
+            };
+            let completion_index = submission.completion_queue as usize;
+            match self.completion_queues[completion_index] {
+                Some(completion) if completion.full() => {
+                    self.disk.untake(job);
+                    break;
+                }
+                Some(_) => {}
+                None => continue,
+            }
+            let status = match (job.request.operation, job.succeeded) {
+                (DiskOperation::Read, true) => scatter(mem, &job.request.segments, &job.data),
+                (DiskOperation::Read, false) => Status::UNRECOVERED_READ_ERROR,
+                (_, true) => Status::SUCCESS,
+                (_, false) => Status::WRITE_FAULT,
+            };
+            self.post(
+                completion_index,
+                queue,
+                submission.head,
+                job.request.command_id,
+                status,
+                0,
+                mem,
+            );
+            signalled[completion_index] = true;
+        }
+        self.signal(&signalled);
     }
 
     /// Runs every command between the queue's head and tail, posting each completion, and stops
@@ -557,7 +608,7 @@ impl Nvme {
             } else if queue == ADMIN_QUEUE {
                 self.admin(&entry, mem)
             } else {
-                self.io(&entry, mem)
+                self.io(&entry, queue, mem)
             };
             let Some((status, result)) = outcome else {
                 continue;
@@ -578,7 +629,12 @@ impl Nvme {
             );
             signalled[completion_index] = true;
         }
-        for (index, posted) in signalled.into_iter().enumerate() {
+        self.signal(&signalled);
+    }
+
+    /// Interrupts for the completion queues that were posted to.
+    fn signal(&mut self, posted: &[bool; MAX_IO_QUEUES + 1]) {
+        for (index, posted) in posted.iter().enumerate() {
             if !posted {
                 continue;
             }
@@ -637,7 +693,12 @@ impl Nvme {
             ADMIN_IDENTIFY => self.identify(entry, cdw10, mem),
             ADMIN_CREATE_CQ => done(self.create_completion_queue(entry, cdw10, cdw11)),
             ADMIN_CREATE_SQ => done(self.create_submission_queue(entry, cdw10, cdw11)),
-            ADMIN_DELETE_SQ => done(self.delete_submission_queue(cdw10)),
+            ADMIN_DELETE_SQ => {
+                // Commands of the queue still on the worker complete before the deletion does.
+                self.disk.settle();
+                self.complete_disk_jobs(mem);
+                done(self.delete_submission_queue(cdw10))
+            }
             ADMIN_DELETE_CQ => done(self.delete_completion_queue(cdw10)),
             ADMIN_GET_LOG_PAGE => self.get_log_page(entry, cdw10, cdw11, mem),
             ADMIN_SET_FEATURES => self.set_features(cdw10, cdw11),
@@ -823,7 +884,8 @@ impl Nvme {
         }
     }
 
-    fn io(&mut self, entry: &[u8], mem: &mut GuestMem) -> Outcome {
+    /// `None` when the disk's worker has the command and will complete it.
+    fn io(&mut self, entry: &[u8], queue: usize, mem: &mut GuestMem) -> Outcome {
         if (dword(entry, 0) >> CDW0_PSDT_SHIFT) & CDW0_PSDT_MASK != 0 {
             return done(Status::INVALID_FIELD);
         }
@@ -835,86 +897,105 @@ impl Nvme {
         let in_range = first
             .checked_add(count)
             .is_some_and(|end| end <= self.blocks());
-        done(match entry[0] {
-            IO_FLUSH => match self.disk.backend.flush() {
-                Ok(()) => Status::SUCCESS,
-                Err(_) => Status::WRITE_FAULT,
-            },
-            IO_READ | IO_WRITE | IO_WRITE_ZEROES if !in_range => Status::LBA_OUT_OF_RANGE,
-            IO_WRITE | IO_WRITE_ZEROES if self.disk.backend.read_only() => {
-                Status::NAMESPACE_WRITE_PROTECTED
+        let bytes = count * LBA_BYTES;
+        let (operation, segments) = match entry[0] {
+            IO_FLUSH => (DiskOperation::Flush, Vec::new()),
+            IO_READ | IO_WRITE | IO_WRITE_ZEROES if !in_range => {
+                return done(Status::LBA_OUT_OF_RANGE);
             }
-            IO_READ => self.read(entry, first, count, mem),
-            IO_WRITE => self.write(entry, first, count, mem),
-            IO_WRITE_ZEROES => self.write_zeroes(first, count),
+            IO_WRITE | IO_WRITE_ZEROES if self.disk.read_only() => {
+                return done(Status::NAMESPACE_WRITE_PROTECTED);
+            }
+            IO_READ | IO_WRITE => {
+                if bytes > MAX_TRANSFER_BYTES {
+                    return done(Status::INVALID_FIELD);
+                }
+                let list = prp_segments(mem, qword(entry, SQE_PRP1), qword(entry, SQE_PRP2), bytes);
+                match (entry[0], list) {
+                    (_, Err(status)) => return done(status),
+                    (IO_READ, Ok(segments)) => (DiskOperation::Read, segments),
+                    (_, Ok(segments)) => (DiskOperation::Write, segments),
+                }
+            }
+            IO_WRITE_ZEROES => (DiskOperation::Write, Vec::new()),
             // Deallocation is a hint; the blocks keep their data, as Identify allows (DLFEAT 0).
-            IO_DATASET_MANAGEMENT => Status::SUCCESS,
-            _ => Status::INVALID_OPCODE,
-        })
-    }
-
-    fn read(&mut self, entry: &[u8], first: u64, count: u64, mem: &mut GuestMem) -> Status {
-        let bytes = count * LBA_BYTES;
-        if bytes > MAX_TRANSFER_BYTES {
-            return Status::INVALID_FIELD;
+            IO_DATASET_MANAGEMENT => return done(Status::SUCCESS),
+            _ => return done(Status::INVALID_OPCODE),
+        };
+        let length = match operation {
+            DiskOperation::Flush => 0,
+            _ => bytes as usize,
+        };
+        let on_worker = self.disk.wants_worker(operation, length);
+        let mut data = if on_worker {
+            vec![0; length]
+        } else {
+            let mut data = core::mem::take(&mut self.scratch);
+            data.resize(length, 0);
+            data
+        };
+        if entry[0] == IO_WRITE_ZEROES {
+            data.fill(0);
+        } else if operation == DiskOperation::Write && !gather(mem, &segments, &mut data) {
+            self.keep_scratch(data);
+            return done(Status::DATA_TRANSFER_ERROR);
         }
-        let segments =
-            match prp_segments(mem, qword(entry, SQE_PRP1), qword(entry, SQE_PRP2), bytes) {
-                Ok(segments) => segments,
-                Err(status) => return status,
+        let offset = first * LBA_BYTES;
+        if on_worker {
+            let command = QueuedCommand {
+                submission_queue: queue,
+                command_id: dword(entry, 0) >> CDW0_COMMAND_ID_SHIFT,
+                operation,
+                segments,
             };
-        self.scratch.resize(bytes as usize, 0);
-        if self
-            .disk
-            .backend
-            .read_at(first * LBA_BYTES, &mut self.scratch)
-            .is_err()
-        {
-            return Status::UNRECOVERED_READ_ERROR;
+            self.disk
+                .submit(DiskJob::new(operation, offset, data, command));
+            return None;
         }
-        let mut done_bytes = 0;
-        for (address, length) in segments {
-            if !mem.write(address, &self.scratch[done_bytes..done_bytes + length]) {
-                return Status::DATA_TRANSFER_ERROR;
+        let result = {
+            let backend = &mut self.disk.disk().backend;
+            match operation {
+                DiskOperation::Read => backend.read_at(offset, &mut data),
+                DiskOperation::Write => backend.write_at(offset, &data),
+                DiskOperation::Flush => backend.flush(),
             }
-            done_bytes += length;
-        }
-        Status::SUCCESS
+        };
+        let status = match (operation, result) {
+            (DiskOperation::Read, Ok(())) => scatter(mem, &segments, &data),
+            (DiskOperation::Read, Err(_)) => Status::UNRECOVERED_READ_ERROR,
+            (_, Ok(())) => Status::SUCCESS,
+            (_, Err(_)) => Status::WRITE_FAULT,
+        };
+        self.keep_scratch(data);
+        done(status)
     }
 
-    fn write(&mut self, entry: &[u8], first: u64, count: u64, mem: &mut GuestMem) -> Status {
-        let bytes = count * LBA_BYTES;
-        if bytes > MAX_TRANSFER_BYTES {
-            return Status::INVALID_FIELD;
-        }
-        let segments =
-            match prp_segments(mem, qword(entry, SQE_PRP1), qword(entry, SQE_PRP2), bytes) {
-                Ok(segments) => segments,
-                Err(status) => return status,
-            };
-        self.scratch.resize(bytes as usize, 0);
-        let mut done_bytes = 0;
-        for (address, length) in segments {
-            if !mem.read(address, &mut self.scratch[done_bytes..done_bytes + length]) {
-                return Status::DATA_TRANSFER_ERROR;
-            }
-            done_bytes += length;
-        }
-        match self.disk.backend.write_at(first * LBA_BYTES, &self.scratch) {
-            Ok(()) => Status::SUCCESS,
-            Err(_) => Status::WRITE_FAULT,
+    /// Takes the buffer of a command served in place back for the next one.
+    fn keep_scratch(&mut self, data: Vec<u8>) {
+        if data.capacity() > self.scratch.capacity() {
+            self.scratch = data;
         }
     }
+}
 
-    fn write_zeroes(&mut self, first: u64, count: u64) -> Status {
-        let bytes = count * LBA_BYTES;
-        self.scratch.clear();
-        self.scratch.resize(bytes as usize, 0);
-        match self.disk.backend.write_at(first * LBA_BYTES, &self.scratch) {
-            Ok(()) => Status::SUCCESS,
-            Err(_) => Status::WRITE_FAULT,
+fn scatter(mem: &mut GuestMem, segments: &[(u64, usize)], data: &[u8]) -> Status {
+    let mut done_bytes = 0;
+    for &(address, length) in segments {
+        if !mem.write(address, &data[done_bytes..done_bytes + length]) {
+            return Status::DATA_TRANSFER_ERROR;
         }
+        done_bytes += length;
     }
+    Status::SUCCESS
+}
+
+fn gather(mem: &GuestMem, segments: &[(u64, usize)], data: &mut [u8]) -> bool {
+    let mut done_bytes = 0;
+    segments.iter().all(|&(address, length)| {
+        let piece = &mut data[done_bytes..done_bytes + length];
+        done_bytes += length;
+        mem.read(address, piece)
+    })
 }
 
 fn mask(size: u8) -> u64 {

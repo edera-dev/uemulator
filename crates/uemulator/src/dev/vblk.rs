@@ -1,3 +1,4 @@
+use super::disk_port::{DiskJob, DiskOperation, DiskPort, JobNotifier};
 use super::guestmem::GuestMem;
 use super::virtio::{Chain, DEVICE_TYPE_BLOCK, Queue, VirtioDev};
 use crate::disk::Disk;
@@ -53,10 +54,30 @@ const MAX_REQUEST_BYTES: usize = 16 << 20;
 /// entry (a few hundred KiB in Linux), so a machine with more vCPUs than this shares them.
 const MAX_REQUEST_QUEUES: usize = 64;
 
+/// A request on the disk's worker: the chain to complete, and the queue it came from.
+struct QueuedRequest {
+    queue: usize,
+    chain: Chain,
+}
+
+/// A request as the driver posted it, checked.
+enum Request {
+    /// Host I/O of `length` bytes.
+    Disk {
+        operation: DiskOperation,
+        offset: u64,
+        length: usize,
+    },
+    /// Answered without the disk: the status, and the data bytes written to the chain.
+    Answered { status: u8, written: usize },
+    /// Too short for a header and a status byte: completed with length 0 and no status.
+    Malformed,
+}
+
 #[derive(Snapshot)]
 pub(crate) struct VirtioBlk {
     #[snapshot(skip)]
-    disk: Disk,
+    disk: DiskPort<QueuedRequest>,
     id: [u8; ID_BYTES],
     /// Request queues. Not saved: it follows from the machine's vCPU count.
     #[snapshot(skip)]
@@ -72,7 +93,7 @@ impl VirtioBlk {
         let mut id = [0u8; ID_BYTES];
         id[..ID_STRING.len()].copy_from_slice(ID_STRING);
         VirtioBlk {
-            disk,
+            disk: DiskPort::new(disk),
             id,
             request_queues: 1,
             scratch: Vec::new(),
@@ -89,14 +110,14 @@ impl VirtioBlk {
     }
 
     fn capacity(&self) -> u64 {
-        self.disk.backend.len() / SECTOR_SIZE
+        self.disk.capacity() / SECTOR_SIZE
     }
 
     /// Offset of `sector` and whether `len` bytes from there stay inside the disk.
     fn range_in_disk(&self, sector: u64, len: usize) -> Option<u64> {
         let offset = sector.checked_mul(SECTOR_SIZE)?;
         let end = offset.checked_add(len as u64)?;
-        (end <= self.disk.backend.len()).then_some(offset)
+        (end <= self.disk.capacity()).then_some(offset)
     }
 
     /// A data length the device will transfer: whole sectors, within `MAX_REQUEST_BYTES`.
@@ -104,27 +125,22 @@ impl VirtioBlk {
         len.is_multiple_of(SECTOR_SIZE as usize) && len <= MAX_REQUEST_BYTES
     }
 
-    /// `len` bytes of `scratch`, grown (never shrunk) to fit. What it held before is left in it.
-    fn scratch(scratch: &mut Vec<u8>, len: usize) -> &mut [u8] {
-        if scratch.len() < len {
-            scratch.resize(len, 0);
-        }
-        &mut scratch[..len]
-    }
-
-    /// Executes one request synchronously and returns the number of bytes written into the
-    /// chain including the status byte (the used-ring `len`). A chain too short to hold a
-    /// header and a status byte is completed with length 0 and no status.
-    fn request(&mut self, mem: &mut GuestMem, chain: &Chain) -> u32 {
+    /// Reads the header and checks the request. Lengths are checked before anything is allocated
+    /// or read, so a request beyond the limit is refused as a whole instead of being cut short
+    /// and reported as done.
+    fn parse(&self, mem: &mut GuestMem, chain: &Chain) -> Request {
+        const REFUSED: Request = Request::Answered {
+            status: STATUS_IOERR,
+            written: 0,
+        };
         let readable_bytes = chain.readable();
         let writable_bytes = chain.writable();
         if readable_bytes < REQUEST_HEADER_SIZE || writable_bytes == 0 {
-            return 0;
+            return Request::Malformed;
         }
         let header = chain.read_all(mem, REQUEST_HEADER_SIZE);
         if header.len() != REQUEST_HEADER_SIZE {
-            let written = chain.write_at(mem, writable_bytes - 1, &[STATUS_IOERR]);
-            return written as u32;
+            return REFUSED;
         }
         let request_type = u32::from_le_bytes(header[0..4].try_into().unwrap());
         let sector = u64::from_le_bytes(
@@ -134,62 +150,126 @@ impl VirtioBlk {
         );
         // Everything writable except the trailing status byte is data for the driver.
         let in_len = writable_bytes - 1;
-        let out_len = readable_bytes - REQUEST_HEADER_SIZE;
-        let mut written = 0usize;
-        // Lengths are checked before anything is allocated or read, so a request beyond the
-        // limit is refused as a whole instead of being cut short and reported as done.
-        let status: u8 = match request_type {
-            REQUEST_IN => match self.range_in_disk(sector, in_len) {
-                Some(offset) if Self::valid_transfer_len(in_len) => {
-                    let buf = Self::scratch(&mut self.scratch, in_len);
-                    match self.disk.backend.read_at(offset, buf) {
-                        Ok(()) => {
-                            written = chain.write_at(mem, 0, buf);
-                            if written == in_len {
-                                STATUS_OK
-                            } else {
-                                STATUS_IOERR
-                            }
-                        }
-                        Err(_) => STATUS_IOERR,
-                    }
-                }
-                _ => STATUS_IOERR,
-            },
-            REQUEST_OUT => match self.range_in_disk(sector, out_len) {
-                Some(offset)
-                    if Self::valid_transfer_len(out_len) && !self.disk.backend.read_only() =>
-                {
-                    let data = Self::scratch(&mut self.scratch, out_len);
-                    if chain.read_from(mem, REQUEST_HEADER_SIZE, data) != out_len {
-                        STATUS_IOERR
-                    } else if self.disk.backend.write_at(offset, data).is_ok() {
-                        STATUS_OK
-                    } else {
-                        STATUS_IOERR
-                    }
-                }
-                _ => STATUS_IOERR,
-            },
+        let (operation, length) = match request_type {
+            REQUEST_IN => (DiskOperation::Read, in_len),
+            REQUEST_OUT => (DiskOperation::Write, readable_bytes - REQUEST_HEADER_SIZE),
             REQUEST_FLUSH => {
-                if self.disk.backend.flush().is_ok() {
-                    STATUS_OK
-                } else {
-                    STATUS_IOERR
-                }
+                return Request::Disk {
+                    operation: DiskOperation::Flush,
+                    offset: 0,
+                    length: 0,
+                };
             }
             REQUEST_GET_ID => {
                 let id_len = in_len.min(ID_BYTES);
-                written = chain.write_at(mem, 0, &self.id[..id_len]);
-                if written == id_len {
+                let written = chain.write_at(mem, 0, &self.id[..id_len]);
+                let status = if written == id_len {
                     STATUS_OK
                 } else {
                     STATUS_IOERR
+                };
+                return Request::Answered { status, written };
+            }
+            _ => {
+                return Request::Answered {
+                    status: STATUS_UNSUPP,
+                    written: 0,
+                };
+            }
+        };
+        let refused = operation == DiskOperation::Write && self.disk.read_only();
+        match self.range_in_disk(sector, length) {
+            Some(offset) if Self::valid_transfer_len(length) && !refused => Request::Disk {
+                operation,
+                offset,
+                length,
+            },
+            _ => REFUSED,
+        }
+    }
+
+    /// Serves one request, or hands it to the disk's worker. Returns the number of bytes written
+    /// into the chain including the status byte (the used-ring `len`); `None` when the worker has
+    /// it and `poll` will complete it.
+    fn request(&mut self, mem: &mut GuestMem, queue: usize, chain: &mut Chain) -> Option<u32> {
+        let (status, written) = match self.parse(mem, chain) {
+            Request::Malformed => return Some(0),
+            Request::Answered { status, written } => (status, written),
+            Request::Disk {
+                operation,
+                offset,
+                length,
+            } => {
+                let on_worker = self.disk.wants_worker(operation, length);
+                let mut data = if on_worker {
+                    vec![0; length]
+                } else {
+                    core::mem::take(&mut self.scratch)
+                };
+                // Grown, never shrunk. What it held before is left in it.
+                if data.len() < length {
+                    data.resize(length, 0);
+                }
+                let buf = &mut data[..length];
+                if operation == DiskOperation::Write
+                    && chain.read_from(mem, REQUEST_HEADER_SIZE, buf) != length
+                {
+                    if !on_worker {
+                        self.scratch = data;
+                    }
+                    (STATUS_IOERR, 0)
+                } else if on_worker {
+                    let request = QueuedRequest {
+                        queue,
+                        chain: Chain {
+                            head: chain.head,
+                            segs: core::mem::take(&mut chain.segs),
+                        },
+                    };
+                    self.disk
+                        .submit(DiskJob::new(operation, offset, data, request));
+                    return None;
+                } else {
+                    let result = {
+                        let backend = &mut self.disk.disk().backend;
+                        match operation {
+                            DiskOperation::Read => backend.read_at(offset, buf),
+                            DiskOperation::Write => backend.write_at(offset, buf),
+                            DiskOperation::Flush => backend.flush(),
+                        }
+                    };
+                    let answer = Self::transfer_in(mem, chain, operation, result.is_ok(), buf);
+                    self.scratch = data;
+                    answer
                 }
             }
-            _ => STATUS_UNSUPP,
         };
-        let status_written = chain.write_at(mem, in_len, &[status]);
+        Some(Self::finish(mem, chain, status, written))
+    }
+
+    /// Gives the driver what a finished read brought: the status, and the bytes written.
+    fn transfer_in(
+        mem: &mut GuestMem,
+        chain: &Chain,
+        operation: DiskOperation,
+        succeeded: bool,
+        data: &[u8],
+    ) -> (u8, usize) {
+        match operation {
+            _ if !succeeded => (STATUS_IOERR, 0),
+            DiskOperation::Read => {
+                let written = chain.write_at(mem, 0, data);
+                let whole = written == data.len();
+                (if whole { STATUS_OK } else { STATUS_IOERR }, written)
+            }
+            DiskOperation::Write | DiskOperation::Flush => (STATUS_OK, 0),
+        }
+    }
+
+    /// Writes the status byte, the last one of the chain's writable part, and returns the used
+    /// ring's `len`.
+    fn finish(mem: &mut GuestMem, chain: &Chain, status: u8, written: usize) -> u32 {
+        let status_written = chain.write_at(mem, chain.writable() - 1, &[status]);
         (written + status_written) as u32
     }
 }
@@ -200,11 +280,26 @@ impl VirtioDev for VirtioBlk {
     }
 
     fn into_disk(self: Box<Self>) -> Option<Disk> {
-        Some(self.disk)
+        self.disk.into_disk()
+    }
+
+    fn set_disk_notifier(&mut self, notifier: Option<JobNotifier>) {
+        self.disk.set_notifier(notifier);
+    }
+
+    fn settle_disk(&mut self) {
+        self.disk.settle();
+    }
+
+    /// The driver may reuse the rings and the buffers once the reset is done, so the requests
+    /// still on the worker run to their end first and are forgotten.
+    fn reset(&mut self) {
+        self.disk.abandon();
     }
 
     fn flush_storage(&mut self) -> Result<(), String> {
         self.disk
+            .disk()
             .backend
             .flush()
             .map_err(|error| format!("flushing a disk: {error}"))
@@ -212,12 +307,12 @@ impl VirtioDev for VirtioBlk {
 
     #[cfg(not(freestanding))]
     fn block_backend(&mut self) -> Option<&mut dyn crate::disk::BlockBackend> {
-        Some(&mut *self.disk.backend)
+        self.disk.backend_mut()
     }
 
     fn features(&self) -> u64 {
         let mut features = VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_FLUSH;
-        if self.disk.backend.read_only() {
+        if self.disk.read_only() {
             features |= VIRTIO_BLK_F_RO;
         }
         if self.request_queues > 1 {
@@ -243,15 +338,31 @@ impl VirtioDev for VirtioBlk {
         config.get(off).copied().unwrap_or(0)
     }
 
+    /// True of a request on the worker too: the worker wakes the device thread itself.
     fn kick_leaves_nothing_to_poll(&self) -> bool {
         true
     }
 
     fn kick(&mut self, q: usize, queues: &mut [Queue], mem: &mut GuestMem) -> bool {
         let mut any = false;
-        while let Some(chain) = queues[q].pop(mem) {
-            let len = self.request(mem, &chain);
-            queues[q].push_used(mem, chain.head, len);
+        while let Some(mut chain) = queues[q].pop(mem) {
+            if let Some(len) = self.request(mem, q, &mut chain) {
+                queues[q].push_used(mem, chain.head, len);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Completes what the disk's worker has run.
+    fn poll(&mut self, queues: &mut [Queue], mem: &mut GuestMem) -> bool {
+        let mut any = false;
+        while let Some(job) = self.disk.take_finished() {
+            let QueuedRequest { queue, chain } = job.request;
+            let (status, written) =
+                Self::transfer_in(mem, &chain, job.operation, job.succeeded, &job.data);
+            let len = Self::finish(mem, &chain, status, written);
+            queues[queue].push_used(mem, chain.head, len);
             any = true;
         }
         any
@@ -1199,5 +1310,90 @@ mod tests {
         let many = VirtioBlk::new(disk()).with_queue_per_cpu(1000);
         assert_eq!(many.num_queues(), MAX_REQUEST_QUEUES);
         assert_eq!(queues_told(&many) as usize, MAX_REQUEST_QUEUES);
+    }
+
+    impl Rig {
+        /// Posts a request at descriptor `head` with its status byte at `STATUS_ADDR + head`,
+        /// rings the doorbell and returns whether anything completed.
+        fn submit(&mut self, head: u16, ty: u32, data: Option<(u64, u32)>) -> bool {
+            let header = HEADER_ADDR + head as u64 * REQUEST_HEADER_SIZE as u64;
+            self.ram[header as usize..header as usize + REQUEST_HEADER_SIZE].fill(0);
+            self.ram[header as usize..header as usize + 4].copy_from_slice(&ty.to_le_bytes());
+            let status = STATUS_ADDR + head as u64;
+            self.ram[status as usize] = STATUS_SENTINEL;
+            let ram = &mut self.ram;
+            let mut at = head;
+            let header_len = REQUEST_HEADER_SIZE as u32;
+            put_desc(ram, DESC, at, header, header_len, DESC_F_NEXT, at + 1);
+            at += 1;
+            if let Some((address, len)) = data {
+                let device_writes = if ty == REQUEST_IN { DESC_F_WRITE } else { 0 };
+                let flags = DESC_F_NEXT | device_writes;
+                put_desc(ram, DESC, at, address, len, flags, at + 1);
+                at += 1;
+            }
+            put_desc(ram, DESC, at, status, 1, DESC_F_WRITE, 0);
+            post(ram, AVAIL, QUEUE_SIZE, head);
+            let mut mem = test_mem(ram);
+            self.dev
+                .kick(0, std::slice::from_mut(&mut self.queue), &mut mem)
+        }
+
+        fn poll(&mut self) -> bool {
+            let mut mem = test_mem(&mut self.ram);
+            self.dev
+                .poll(std::slice::from_mut(&mut self.queue), &mut mem)
+        }
+
+        fn status_of(&self, head: u16) -> u8 {
+            self.ram[STATUS_ADDR as usize + head as usize]
+        }
+    }
+
+    const FLUSH_HEAD: u16 = 0;
+    const WRITE_HEAD: u16 = 4;
+    const READ_HEAD: u16 = 8;
+
+    #[test]
+    fn a_flush_on_the_worker_completes_only_once_the_disk_has_flushed() {
+        let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(4096);
+        let mut rig = Rig::new(disk);
+        rig.dev.set_disk_notifier(Some(Arc::new(|| {})));
+        rig.put_out(&[7; 512]);
+        assert!(!rig.submit(FLUSH_HEAD, REQUEST_FLUSH, None));
+        assert!(!rig.submit(WRITE_HEAD, REQUEST_OUT, Some((DATA_OUT, 512))));
+        assert!(!rig.submit(READ_HEAD, REQUEST_IN, Some((SMALL_DATA_IN, 512))));
+        // The write's data was taken when it was submitted.
+        rig.put_out(&[9; 512]);
+        assert!(!rig.poll());
+        assert_eq!(rig.status_of(FLUSH_HEAD), STATUS_SENTINEL);
+        assert_eq!(used_idx(&rig.ram, USED), 0);
+        gate.send(()).unwrap();
+        rig.dev.settle_disk();
+        assert!(rig.poll());
+        assert_eq!(used_idx(&rig.ram, USED), 3);
+        for (slot, head, len) in [(0, FLUSH_HEAD, 1), (1, WRITE_HEAD, 1), (2, READ_HEAD, 513)] {
+            assert_eq!(rig.status_of(head), STATUS_OK);
+            assert_eq!(used_entry(&rig.ram, USED, slot), (head as u32, len));
+        }
+        assert_eq!(rig.data_in(512), [7; 512]);
+        assert_eq!(log.lock().unwrap()[0], DiskOperation::Flush);
+        // Idle again: a write is served in place.
+        assert!(rig.submit(WRITE_HEAD, REQUEST_OUT, Some((DATA_OUT, 512))));
+    }
+
+    #[test]
+    fn a_reset_with_a_request_on_the_worker_leaves_guest_memory_alone_afterwards() {
+        let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(4096);
+        let mut rig = Rig::new(disk);
+        rig.dev.set_disk_notifier(Some(Arc::new(|| {})));
+        rig.submit(FLUSH_HEAD, REQUEST_FLUSH, None);
+        rig.submit(READ_HEAD, REQUEST_IN, Some((SMALL_DATA_IN, 512)));
+        gate.send(()).unwrap();
+        VirtioDev::reset(&mut rig.dev);
+        assert_eq!(log.lock().unwrap().len(), 2, "the reset waited for both");
+        let after_reset = rig.ram.clone();
+        assert!(!rig.poll());
+        assert!(rig.ram == after_reset);
     }
 }

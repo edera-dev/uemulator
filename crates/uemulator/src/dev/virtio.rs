@@ -1,3 +1,4 @@
+use super::disk_port::JobNotifier;
 use super::guestmem::GuestMem;
 use super::msix::{self, MsixEntry};
 #[cfg(freestanding)]
@@ -562,6 +563,10 @@ pub(crate) trait VirtioDev: Send + Snapshot {
     fn flush_storage(&mut self) -> Result<(), String> {
         Ok(())
     }
+    /// Where a disk's slow requests may run (`DiskPort::set_notifier`). Only virtio-blk has one.
+    fn set_disk_notifier(&mut self, _notifier: Option<JobNotifier>) {}
+    /// Waits until no request is on the disk's worker; `poll` then completes them.
+    fn settle_disk(&mut self) {}
     /// Why the device's state cannot go into a snapshot, if it cannot: state that lives outside
     /// the emulator (a 3D renderer's contexts).
     fn snapshot_blocker(&self) -> Option<&'static str> {

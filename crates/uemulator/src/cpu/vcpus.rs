@@ -275,6 +275,28 @@ impl VcpuLinks {
         }
     }
 
+    /// Makes the device thread tick again now, or as soon as it is done with the tick it is on: a
+    /// disk's worker has something for it to complete. Not `poke_device_thread`, which does
+    /// nothing in the second case.
+    pub fn wake_device_thread(&self) {
+        self.device_waker.wake();
+    }
+
+    #[cfg(test)]
+    pub fn register_device_thread(&self) {
+        self.device_waker.register_current();
+    }
+
+    #[cfg(test)]
+    pub fn set_device_sleeping(&self) {
+        self.device_sleeping.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn device_is_sleeping(&self) -> bool {
+        self.device_sleeping.load(Ordering::SeqCst)
+    }
+
     /// Records that the machine ends with `reason` (the first reason wins) and tells everyone.
     pub fn request_exit(&self, reason: ExitReason) {
         {
@@ -1081,6 +1103,17 @@ pub(crate) fn run_threaded(
         links.device_sleeping.store(false, Ordering::SeqCst);
     }
     let reason = links.exit_reason();
+    // Disk requests still on a worker finish now, completions and all: the guest may be suspended
+    // here and has to find them when it runs again.
+    device_handle.lock().settle_disks();
+    let now = wall.as_ref().map_or(0, WallClock::elapsed_ns);
+    let written_code_pages = {
+        let mut mem = GuestMem::for_pages(&mut ram, &flags)
+            .with_code_write_barrier(Some(&links.dma_in_flight));
+        device_handle.lock().tick(now, &mut mem);
+        mem.code_pages_written
+    };
+    links.finish_device_writes(written_code_pages, device_jit.as_deref(), &flags);
     device_handle.lock().detach_links();
     let mut results = results.lock().unwrap();
     let mut finished: Vec<Cpu> = results.drain(..).flatten().map(|cpu| *cpu).collect();

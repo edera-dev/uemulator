@@ -7,6 +7,7 @@ pub(crate) mod apic;
 pub(crate) mod ata;
 pub(crate) mod bootfb;
 pub(crate) mod data_fabric;
+pub(crate) mod disk_port;
 pub(crate) mod e1000e;
 pub(crate) mod fch;
 pub(crate) mod guestmem;
@@ -408,9 +409,9 @@ pub(crate) struct Devices {
     boot_framebuffer: Option<BootFramebuffer>,
     /// A port or MMIO access other than the local APIC's or a disk's doorbell since the last
     /// release of the device lock: the guest may have handed the device thread work (a virtio
-    /// notify, a PIT or HPET deadline), so the release wakes it. Local APIC accesses do not: each vCPU fires its own
-    /// timer (`Cpu::fire_own_timer`), and waking the device thread for every timer write of a
-    /// timer-heavy guest cost a host wake-up each.
+    /// notify, a PIT or HPET deadline), so the release wakes it. Local APIC accesses do not: each
+    /// vCPU fires its own timer (`Cpu::fire_own_timer`), and waking the device thread for every
+    /// timer write of a timer-heavy guest cost a host wake-up each.
     #[snapshot(skip)]
     device_work: bool,
 }
@@ -935,11 +936,21 @@ impl Devices {
     }
 
     pub fn attach_links(&mut self, links: Arc<crate::cpu::vcpus::VcpuLinks>) {
+        let waker = links.clone();
+        self.pci
+            .set_disk_notifier(Some(Arc::new(move || waker.wake_device_thread())));
         self.links = Some(links);
     }
 
     pub fn detach_links(&mut self) {
+        self.pci.set_disk_notifier(None);
         self.links = None;
+    }
+
+    /// Waits until the disks' workers are idle. The tick after it completes what they ran, so a
+    /// snapshot finds no request between the rings and the disk.
+    pub fn settle_disks(&mut self) {
+        self.pci.settle_disks();
     }
 
     /// What vCPU `cpu` would be woken by, as `ATTENTION_*` device bits: an INIT or start-up IPI,
@@ -4150,5 +4161,175 @@ mod tests {
         let mut mem = test_mem(&mut ram);
         dev.tick(1, &mut mem);
         assert_eq!(dev.interrupt_ack(), Some(TEST_VECTOR));
+    }
+
+    /// Descriptors, rings, request and status of the disk below, in a `RAM_BYTES` image.
+    const DESCRIPTORS: u64 = 0x1000;
+    const AVAILABLE: u64 = 0x400;
+    const USED: u64 = 0x800;
+    const REQUEST: u64 = 0xc00;
+    const REQUEST_STATUS: u64 = 0xd00;
+    const RING_ENTRIES: u16 = 4;
+    const NOT_ANSWERED: u8 = 0xff;
+
+    /// A machine's devices as `run_threaded` sets them up, with one virtio disk whose driver
+    /// has a flush request ready in the first queue of `cpus`.
+    fn threaded_disk(
+        disk: Disk,
+        cpus: usize,
+    ) -> (
+        handle::DevHandle,
+        Arc<crate::cpu::vcpus::VcpuLinks>,
+        Vec<u8>,
+    ) {
+        use crate::dev::virtio::testutil::{post, put_desc};
+        const REQUEST_FLUSH: u8 = 4;
+        const QUEUE_SIZE: u64 = 0x18;
+        const QUEUE_ENABLE: u64 = 0x1c;
+        let mut dev = Devices::new(
+            ConsoleHandle::default(),
+            DevConfig {
+                disks: vec![disk],
+                cpus,
+                ..Default::default()
+            },
+        );
+        out(
+            &mut dev,
+            PCI_CONFIG_PORT_FIRST,
+            4,
+            pci_address(1, COMMAND_REGISTER),
+        );
+        out(&mut dev, 0xcfc, 2, MEMORY_SPACE_ENABLE);
+        let mut ram = vec![0u8; RAM_BYTES];
+        ram[REQUEST as usize] = REQUEST_FLUSH;
+        ram[REQUEST_STATUS as usize] = NOT_ANSWERED;
+        put_desc(
+            &mut ram,
+            DESCRIPTORS,
+            0,
+            REQUEST,
+            16,
+            virtio::DESC_F_NEXT,
+            1,
+        );
+        put_desc(
+            &mut ram,
+            DESCRIPTORS,
+            1,
+            REQUEST_STATUS,
+            1,
+            virtio::DESC_F_WRITE,
+            0,
+        );
+        post(&mut ram, AVAILABLE, RING_ENTRIES, 0);
+        for (register, size, value) in [
+            (QUEUE_SIZE, 2, RING_ENTRIES as u64),
+            (0x20, 4, DESCRIPTORS),
+            (0x28, 4, AVAILABLE),
+            (0x30, 4, USED),
+            (QUEUE_ENABLE, 2, 1),
+            (COMMON_DEVICE_STATUS_OFFSET, 1, STATUS_DRIVER_OK as u64),
+        ] {
+            dev.mmio_write(MMIO_BASE + register, size, value, &mut test_mem(&mut ram));
+        }
+        let links = crate::cpu::vcpus::VcpuLinks::new(cpus);
+        let handle = handle::DevHandle::new(dev);
+        handle.lock().attach_links(links.clone());
+        handle.set_locking(true);
+        // Publishes, and so forgets, the work the setup above made for the device thread.
+        drop(handle.lock());
+        (handle, links, ram)
+    }
+
+    /// `F_FULLFSYNC` takes milliseconds; the vCPU that asked for it must not keep the device
+    /// lock, which the others need for their timers, that long. And the guest hears that the
+    /// flush is done when it is, not before, without waiting for the device thread's next
+    /// scheduled tick.
+    #[test]
+    fn a_flush_leaves_the_device_lock_free_and_wakes_the_device_thread_when_done() {
+        use std::time::{Duration, Instant};
+        const FAR_LONGER_THAN_A_WAKE_UP: Duration = Duration::from_secs(20);
+        let (disk, gate, _log) = disk_port::tests::gated_disk(4096);
+        let (handle, links, mut ram) = threaded_disk(disk, 2);
+        links.register_device_thread();
+        handle.lock().mmio_write(
+            MMIO_BASE + virtio::NOTIFY_OFFSET,
+            2,
+            0,
+            &mut test_mem(&mut ram),
+        );
+        // The disk is still flushing, and another vCPU gets the lock.
+        let other = handle.for_cpu(1);
+        std::thread::scope(|scope| {
+            scope.spawn(move || drop(other.lock()));
+        });
+        handle.lock().tick(0, &mut test_mem(&mut ram));
+        assert_eq!(ram[REQUEST_STATUS as usize], NOT_ANSWERED);
+        gate.send(()).unwrap();
+        let began = Instant::now();
+        while ram[REQUEST_STATUS as usize] == NOT_ANSWERED {
+            std::thread::park_timeout(FAR_LONGER_THAN_A_WAKE_UP);
+            assert!(began.elapsed() < FAR_LONGER_THAN_A_WAKE_UP, "never woken");
+            handle.lock().tick(0, &mut test_mem(&mut ram));
+        }
+        assert_eq!(ram[REQUEST_STATUS as usize], 0);
+        assert_eq!(virtio::testutil::used_idx(&ram, USED), 1);
+        handle.lock().detach_links();
+        assert_eq!(handle.into_devices().unwrap().into_disks().len(), 1);
+    }
+
+    /// The end of a run: what is on the worker reaches the guest's memory before a snapshot.
+    #[test]
+    fn settling_the_disks_and_one_tick_complete_every_request() {
+        let (disk, gate, _log) = disk_port::tests::gated_disk(4096);
+        let (handle, _links, mut ram) = threaded_disk(disk, 2);
+        handle.lock().mmio_write(
+            MMIO_BASE + virtio::NOTIFY_OFFSET,
+            2,
+            0,
+            &mut test_mem(&mut ram),
+        );
+        gate.send(()).unwrap();
+        handle.lock().settle_disks();
+        handle.lock().tick(0, &mut test_mem(&mut ram));
+        assert_eq!(ram[REQUEST_STATUS as usize], 0);
+        handle.lock().detach_links();
+    }
+
+    #[test]
+    fn a_disk_doorbell_leaves_the_device_thread_asleep_and_its_registers_wake_it() {
+        let (handle, links, mut ram) = threaded_disk(Disk::memory(vec![0; 4096]), 1);
+        links.set_device_sleeping();
+        let mut write = |offset, value| {
+            let mut mem = test_mem(&mut ram);
+            handle
+                .lock()
+                .mmio_write(MMIO_BASE + offset, 2, value, &mut mem);
+        };
+        write(virtio::NOTIFY_OFFSET, 0);
+        assert!(links.device_is_sleeping());
+        write(0x16, 0);
+        assert!(!links.device_is_sleeping());
+    }
+
+    #[test]
+    fn a_console_doorbell_wakes_the_device_thread_for_its_input() {
+        let mut dev = bus_with_pci();
+        enable_console_driver(&mut dev);
+        let links = crate::cpu::vcpus::VcpuLinks::new(1);
+        let handle = handle::DevHandle::new(dev);
+        handle.lock().attach_links(links.clone());
+        handle.set_locking(true);
+        drop(handle.lock());
+        links.set_device_sleeping();
+        let mut ram = vec![0u8; RAM_BYTES];
+        handle.lock().mmio_write(
+            MMIO_BASE + virtio::NOTIFY_OFFSET,
+            2,
+            0,
+            &mut test_mem(&mut ram),
+        );
+        assert!(!links.device_is_sleeping());
     }
 }

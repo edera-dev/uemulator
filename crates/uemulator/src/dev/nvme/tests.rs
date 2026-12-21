@@ -78,8 +78,18 @@ impl Rig {
         self.write(REG_CC, 4, CC_ENABLE as u64 | 6 << 16 | 4 << 20);
     }
 
+    fn complete_disk_jobs(&mut self) {
+        let mut mem = test_mem(&mut self.ram);
+        self.nvme.complete_disk_jobs(&mut mem);
+    }
+
     fn with_io_queues() -> Rig {
-        let mut rig = Rig::enabled();
+        Rig::with_io_queues_on(Disk::memory(vec![0; (DISK_BLOCKS * LBA_BYTES) as usize]))
+    }
+
+    fn with_io_queues_on(disk: Disk) -> Rig {
+        let mut rig = Rig::with_disk(disk);
+        rig.enable();
         let size = (IO_ENTRIES as u32 - 1) << 16;
         let created = rig.admin(Command {
             opcode: ADMIN_CREATE_CQ,
@@ -304,6 +314,7 @@ fn a_write_then_a_read_through_a_prp_list_round_trips_the_disk() {
     let mut on_disk = vec![0; bytes];
     rig.nvme
         .disk
+        .disk()
         .backend
         .read_at(10 * LBA_BYTES, &mut on_disk)
         .unwrap();
@@ -324,7 +335,12 @@ fn a_write_then_a_read_through_a_prp_list_round_trips_the_disk() {
 #[test]
 fn two_pages_use_prp2_directly_and_a_misaligned_prp2_is_refused() {
     let mut rig = Rig::with_io_queues();
-    rig.nvme.disk.backend.write_at(0, &[0xab; 8192]).unwrap();
+    rig.nvme
+        .disk
+        .disk()
+        .backend
+        .write_at(0, &[0xab; 8192])
+        .unwrap();
     assert_eq!(rig.io(IO_READ, 0, 16, DATA, DATA + 0x3000), Status::SUCCESS);
     assert!(
         rig.bytes(DATA + 0x3000, 4096)
@@ -365,10 +381,15 @@ fn bad_io_commands_fail_with_their_statuses() {
 #[test]
 fn write_zeroes_clears_the_blocks() {
     let mut rig = Rig::with_io_queues();
-    rig.nvme.disk.backend.write_at(0, &[0xff; 2048]).unwrap();
+    rig.nvme
+        .disk
+        .disk()
+        .backend
+        .write_at(0, &[0xff; 2048])
+        .unwrap();
     assert_eq!(rig.io(IO_WRITE_ZEROES, 1, 2, 0, 0), Status::SUCCESS);
     let mut back = [0u8; 2048];
-    rig.nvme.disk.backend.read_at(0, &mut back).unwrap();
+    rig.nvme.disk.disk().backend.read_at(0, &mut back).unwrap();
     assert!(back[..512].iter().all(|&byte| byte == 0xff));
     assert!(back[512..1536].iter().all(|&byte| byte == 0));
     assert!(back[1536..].iter().all(|&byte| byte == 0xff));
@@ -653,4 +674,88 @@ fn doorbells_before_ready_or_past_the_queue_are_ignored() {
     rig.enable();
     rig.write(DOORBELLS, 4, ADMIN_ENTRIES as u64);
     assert_eq!(rig.nvme.submission_queues[ADMIN_QUEUE].unwrap().tail, 0);
+}
+
+#[test]
+fn a_flush_on_the_worker_completes_after_the_disk_flushed_and_in_submission_order() {
+    let (disk, gate, _log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
+    let mut rig = Rig::with_io_queues_on(disk);
+    rig.nvme
+        .disk_port()
+        .set_notifier(Some(std::sync::Arc::new(|| {})));
+    let flush = rig.submit(IO_QUEUE, &flush_command());
+    let read = rig.submit(
+        IO_QUEUE,
+        &Command {
+            opcode: IO_READ,
+            namespace: NAMESPACE_ID,
+            prp1: 0x2_0000,
+            ..Command::default()
+        },
+    );
+    assert!(rig.completion(IO_QUEUE).is_none());
+    gate.send(()).unwrap();
+    rig.nvme.disk_port().settle();
+    rig.complete_disk_jobs();
+    for command_id in [flush, read] {
+        let completion = rig.completion(IO_QUEUE).expect("completed");
+        assert_eq!(completion.command_id, command_id);
+        assert_eq!(completion.status, Status::SUCCESS);
+    }
+    assert!(rig.completion(IO_QUEUE).is_none());
+}
+
+#[test]
+fn a_controller_reset_forgets_the_commands_on_the_worker() {
+    let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
+    let mut rig = Rig::with_io_queues_on(disk);
+    rig.nvme
+        .disk_port()
+        .set_notifier(Some(std::sync::Arc::new(|| {})));
+    rig.submit(IO_QUEUE, &flush_command());
+    gate.send(()).unwrap();
+    rig.write(REG_CC, 4, 0);
+    assert_eq!(log.lock().unwrap().len(), 1, "the reset waited for it");
+    let after_reset = rig.ram.clone();
+    rig.complete_disk_jobs();
+    assert!(rig.ram == after_reset);
+}
+
+#[test]
+fn a_finished_command_waits_for_room_in_a_full_completion_queue() {
+    let (disk, gate, _log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
+    let mut rig = Rig::with_io_queues_on(disk);
+    // Everything goes to the worker behind the first flush, more than the queue can hold.
+    rig.nvme
+        .disk_port()
+        .set_notifier(Some(std::sync::Arc::new(|| {})));
+    let room = IO_ENTRIES as usize - 1;
+    let submitted: Vec<u16> = (0..=room)
+        .map(|_| rig.submit(IO_QUEUE, &flush_command()))
+        .collect();
+    for _ in &submitted {
+        gate.send(()).unwrap();
+    }
+    rig.nvme.disk_port().settle();
+    rig.complete_disk_jobs();
+    assert!(rig.nvme.disk.has_finished(), "one is left over");
+    for &command_id in &submitted[..room] {
+        assert_eq!(rig.completion(IO_QUEUE).unwrap().command_id, command_id);
+    }
+    assert!(rig.completion(IO_QUEUE).is_none());
+    // The head doorbell makes room and brings the last one.
+    rig.consume(IO_QUEUE);
+    assert_eq!(
+        rig.completion(IO_QUEUE).unwrap().command_id,
+        submitted[room]
+    );
+    assert!(!rig.nvme.disk.has_finished());
+}
+
+fn flush_command() -> Command {
+    Command {
+        opcode: IO_FLUSH,
+        namespace: NAMESPACE_ID,
+        ..Command::default()
+    }
 }
