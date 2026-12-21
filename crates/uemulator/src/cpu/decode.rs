@@ -484,6 +484,34 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Insn, DecodeErr> {
     decode_in_mode(bytes, CodeMode::Long64)
 }
 
+/// The instructions LOCK is allowed on (SDM vol. 2, LOCK), and only with a memory destination;
+/// on any other it is #UD. AltMovCr8 has dropped the prefix before this is asked.
+fn takes_lock_prefix(map: u16, opcode: u8, i: &Insn) -> bool {
+    // The opcode extension, without REX.R.
+    let group = i.reg & 7;
+    i.has_modrm
+        && i.md != MODRM_MOD_REGISTER
+        && match (map, opcode) {
+            // add, or, adc, sbb, and, sub, xor to r/m. 38 and 39 are cmp.
+            (MAP_ONE_BYTE, 0x00..=0x37) => opcode & 7 < 2,
+            // The same with an immediate; /7 is cmp.
+            (MAP_ONE_BYTE, 0x80..=0x83) => group != 7,
+            // xchg
+            (MAP_ONE_BYTE, 0x86 | 0x87) => true,
+            // not, neg
+            (MAP_ONE_BYTE, 0xf6 | 0xf7) => matches!(group, 2 | 3),
+            // inc, dec
+            (MAP_ONE_BYTE, 0xfe | 0xff) => group < 2,
+            // bts, btr, btc, cmpxchg, xadd
+            (MAP_0F, 0xab | 0xb3 | 0xbb | 0xb0 | 0xb1 | 0xc0 | 0xc1) => true,
+            // bts, btr, btc with an immediate
+            (MAP_0F, 0xba) => group >= 5,
+            // cmpxchg8b, cmpxchg16b
+            (MAP_0F, 0xc7) => group == 1,
+            _ => false,
+        }
+}
+
 /// The `[bx+si]` ... `[bx]` table of 16-bit addressing, indexed by ModRM.rm: (base, index) as
 /// register numbers, `NO_REG` where absent. Mod 0 with rm 6 is `disp16` alone instead of `[bp]`.
 const ADDRESS16_REGISTERS: [(u8, u8); 8] = [
@@ -794,6 +822,10 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
             i.imm2 = r.int(1)? as u8 as u16;
         }
     }
+    // Last, so that a fault fetching the rest of the instruction comes before the #UD.
+    if i.lock && !takes_lock_prefix(map, opb, &i) {
+        return Err(DecodeErr::Invalid);
+    }
     i.ss_default = !long && (i.base == REG_RSP || i.base == REG_RBP);
     i.len = r.pos as u8;
     Ok(i)
@@ -1027,7 +1059,8 @@ mod decode_tests {
 
         #[test]
         fn lock_prefix_is_recorded() {
-            let i = decoded(&[0xf0, 0x90]);
+            // lock add [rax], ebx
+            let i = decoded(&[0xf0, 0x01, 0x18]);
             assert!(i.lock);
             assert_eq!(i.rep, 0);
         }
@@ -1069,12 +1102,13 @@ mod decode_tests {
             ];
             for order in orders {
                 let mut bytes = order.to_vec();
-                bytes.push(0x90);
+                // add [rax], ebx, which can take a lock prefix
+                bytes.extend_from_slice(&[0x01, 0x18]);
                 let i = decoded(&bytes);
                 assert!(i.p66 && i.addr32 && i.lock, "{order:02x?}");
                 assert_eq!(i.rep, 1, "{order:02x?}");
                 assert_eq!(i.seg as usize, SEG_FS, "{order:02x?}");
-                assert_eq!(i.len, 6, "{order:02x?}");
+                assert_eq!(i.len, 7, "{order:02x?}");
             }
         }
 
@@ -1138,8 +1172,8 @@ mod decode_tests {
                 (0x65, |i| i.seg as usize == SEG_GS),
             ];
             for (prefix, applied) in cases {
-                // REX.WRXB then the legacy prefix then `add eax, ebx` (01 d8).
-                let i = decoded(&[0x4f, prefix, 0x01, 0xd8]);
+                // REX.WRXB then the legacy prefix then `add [rax], ebx` (01 18).
+                let i = decoded(&[0x4f, prefix, 0x01, 0x18]);
                 assert!(applied(&i), "prefix {prefix:#x} was not applied");
                 assert_eq!(i.rex, 0, "prefix {prefix:#x}");
                 assert!(!i.rex_present, "prefix {prefix:#x}");
@@ -2833,7 +2867,8 @@ mod decode_tests {
 
         #[test]
         fn every_opcode_decodes_the_same_with_every_legacy_prefix_in_front() {
-            for prefix in [0x66u8, 0x67, 0xf0, 0xf2, 0xf3, 0x2e, 0x64, 0x65] {
+            // Not f0, which most opcodes refuse: see `lock_prefix`.
+            for prefix in [0x66u8, 0x67, 0xf2, 0xf3, 0x2e, 0x64, 0x65] {
                 for opcode in (0..=0xffu8).filter(|&opcode| !is_prefix_or_escape(opcode)) {
                     let plain = decode(&padded(&[], &[opcode]));
                     let prefixed = decode(&padded(&[prefix], &[opcode]));
@@ -2917,6 +2952,104 @@ mod decode_tests {
                         "modrm {modrm:#04x} cut at {cut}"
                     );
                 }
+            }
+        }
+    }
+
+    mod lock_prefix {
+        use super::*;
+
+        const MODES: [CodeMode; 3] = [CodeMode::Long64, CodeMode::Bits32, CodeMode::Bits16];
+        /// ModRM of `[rax]`, `[eax]` or `[bx+si]`: a memory operand without SIB or displacement.
+        const MEMORY_MODRM: u8 = 0;
+        const REGISTER_MODRM: u8 = MODRM_MOD_REGISTER << 6;
+
+        fn locked(opcode: &[u8], modrm: u8, mode: CodeMode) -> Result<Insn, DecodeErr> {
+            let mut bytes = vec![PREFIX_LOCK];
+            bytes.extend_from_slice(opcode);
+            bytes.push(modrm);
+            bytes.extend_from_slice(&[0; 8]);
+            decode_in_mode(&bytes, mode)
+        }
+
+        /// Every one-byte and 0F opcode with every ModRM.reg, against the list in SDM vol. 2,
+        /// LOCK.
+        #[test]
+        fn only_read_modify_writes_of_memory_take_it() {
+            let mut lockable: Vec<(Vec<u8>, u8)> = Vec::new();
+            for reg in 0..8 {
+                // add, or, adc, sbb, and, sub, xor (38 and 39 are cmp); xchg
+                for opcode in [0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x86] {
+                    lockable.push((vec![opcode], reg));
+                    lockable.push((vec![opcode + 1], reg));
+                }
+                // bts, btr, btc, cmpxchg, xadd
+                for opcode in [0xab, 0xb3, 0xbb, 0xb0, 0xb1, 0xc0, 0xc1] {
+                    lockable.push((vec![0x0f, opcode], reg));
+                }
+            }
+            for reg in 0..7 {
+                for opcode in [0x80, 0x81, 0x82, 0x83] {
+                    lockable.push((vec![opcode], reg));
+                }
+            }
+            for opcode in [0xf6, 0xf7] {
+                lockable.extend([(vec![opcode], 2), (vec![opcode], 3)]); // not, neg
+            }
+            for opcode in [0xfe, 0xff] {
+                lockable.extend([(vec![opcode], 0), (vec![opcode], 1)]); // inc, dec
+            }
+            // bts, btr, btc with an immediate; cmpxchg8b/16b
+            lockable.extend([5, 6, 7].map(|reg| (vec![0x0f, 0xba], reg)));
+            lockable.push((vec![0x0f, 0xc7], 1));
+
+            for mode in MODES {
+                let one_byte = (0..=0xffu8)
+                    .filter(|opcode| {
+                        // Prefixes and escapes, whose next byte is not a ModRM.
+                        !matches!(
+                            opcode,
+                            0x0f | 0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x62 | 0x64..=0x67
+                                | 0xc4 | 0xc5 | 0xf0 | 0xf2 | 0xf3
+                        )
+                    })
+                    .map(|opcode| vec![opcode]);
+                let two_byte = (0..=0xffu8)
+                    .filter(|opcode| !matches!(opcode, 0x38 | 0x3a))
+                    .map(|opcode| vec![0x0f, opcode]);
+                for opcode in one_byte.chain(two_byte) {
+                    for reg in 0..8 {
+                        let allowed = lockable.contains(&(opcode.clone(), reg))
+                            && !(mode == CodeMode::Long64 && opcode == [0x82]);
+                        let alternative_cr8 = matches!(opcode[..], [0x0f, 0x20 | 0x22]) && reg == 0;
+                        for (modrm, expected) in [
+                            (MEMORY_MODRM, allowed || alternative_cr8),
+                            (REGISTER_MODRM, alternative_cr8),
+                        ] {
+                            assert_eq!(
+                                locked(&opcode, modrm | reg << 3, mode).is_ok(),
+                                expected,
+                                "lock {opcode:02x?} modrm {:02x} in {mode:?}",
+                                modrm | reg << 3
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn an_illegal_one_is_invalid_only_once_the_instruction_is_complete() {
+            // lock add dword ptr [rax+0x10], 1 is fine; lock cmp dword ptr [rax+0x10], 1 is not
+            assert_length(&[0xf0, 0x83, 0x40, 0x10, 0x01]);
+            let compare = [0xf0, 0x83, 0x78, 0x10, 0x01];
+            assert_eq!(decode(&compare).err(), Some(DecodeErr::Invalid));
+            // The fetch of the rest may fault, which comes before #UD.
+            for shorter in 0..compare.len() {
+                assert_eq!(
+                    decode(&compare[..shorter]).err(),
+                    Some(DecodeErr::Truncated)
+                );
             }
         }
     }

@@ -758,6 +758,26 @@ fn an_sse_instruction_after_an_mmx_one_still_raises_ud_without_osfxsr() {
     check_stop_with(&code, without_osfxsr, fault(6, None));
 }
 
+/// A LOCK prefix on anything but a read-modify-write of memory is #UD, also in the middle of a
+/// block whose other instructions run inline.
+#[test]
+fn an_illegal_lock_prefix_raises_ud() {
+    let illegal: [&[u8]; 7] = [
+        &[0xf0, 0x01, 0xd8],             // lock add eax, ebx
+        &[0xf0, 0x39, 0x03],             // lock cmp [rbx], eax
+        &[0xf0, 0x03, 0x03],             // lock add eax, [rbx]
+        &[0xf0, 0x89, 0x03],             // lock mov [rbx], eax
+        &[0xf0, 0x90],                   // lock nop
+        &[0xf0, 0xd9, 0x03],             // lock fld dword ptr [rbx]
+        &[0xf0, 0xf3, 0x0f, 0x6f, 0x03], // lock movdqu xmm0, [rbx]
+    ];
+    for instruction in illegal {
+        // inc rcx; the instruction; inc rdx; hlt
+        let code = [&[0x48, 0xff, 0xc1], instruction, &[0x48, 0xff, 0xc2, 0xf4]].concat();
+        check_stop_with(&code, sse_setup, fault(6, None));
+    }
+}
+
 /// The scalar conversions leave the flags alone, so a condition after one still reads the flags
 /// of the instruction before it.
 #[test]
