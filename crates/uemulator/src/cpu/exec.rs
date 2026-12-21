@@ -38,6 +38,12 @@ const REP_REPNE: u8 = 2;
 /// the `rep movsq` they replace, which is eight times the run-loop round trips.
 const REP_BYTES_PER_SLICE: u64 = 32768;
 
+/// Whether one `rep stos` fill covers several contiguous pages (`contiguous_pages_after`), as
+/// copies do on every host. On Apple silicon a page at a time is faster: 64 MiB fills took 16%
+/// more cycles in runs of up to `REP_BYTES_PER_SLICE` on an M5 Max, where macOS's `memset` alone
+/// is also slower at 16 KiB than at 4 KiB. x86-64 hosts gain from the runs.
+const FILLS_SPAN_PAGES: bool = !cfg!(all(target_arch = "aarch64", target_vendor = "apple"));
+
 const VECTOR_BREAKPOINT: u8 = 3;
 
 /// The low two bits of a selector are the RPL; the rest (index and TI) identify the descriptor.
@@ -1037,7 +1043,7 @@ impl Cpu {
             None
         };
         let dst_pa = self.translate(dst_linear, AccessKind::Write, false)? - below;
-        if !backward {
+        if !backward && (copies || FILLS_SPAN_PAGES) {
             let more = self.contiguous_pages_after(
                 dst_linear + bytes,
                 dst_pa + bytes,
