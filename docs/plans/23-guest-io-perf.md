@@ -1,6 +1,6 @@
 # Guest-visible performance: syscalls, memory, disk, network
 
-**Status:** implemented: two rounds of measurements and fixes, and a third that checks the move of usernet's protocol code into the library; "What bounds the rest, and what is left" lists the open items.
+**Status:** implemented: two rounds of measurements and fixes, a third that checks the move of usernet's protocol code into the library, and a fourth for disk I/O with several vCPUs; "What bounds the rest, and what is left" lists the open items.
 
 Round 1 (2026-10-31). Measured from inside an Alpine guest (`quick create perf-test --install alpine`, installed to disk, logs in as root by itself) with the tools in `hack/perf/guest/`:
 
@@ -96,6 +96,40 @@ Two runs before this one, on a busier host (two other processes at 100% CPU), ga
 
 `sample` during repeated `ubench net` runs: the usernet worker waits in `poll(2)` 79% of the time before and 81% after. The rest is `sendto` and `recvfrom`; the gateway's own code (`poll`, `remote_data`, frame building) is about 2% of the worker's samples.
 
+## Round 4: disk I/O with several vCPUs (2026-12-21)
+
+Round 1 left "random 4K disk I/O with four vCPUs is less than half the one-vCPU rate" open. The guest is plan 45's Linux with a static benchmark in its initramfs: O_DIRECT 4 KiB reads and writes of a 1 GiB raw disk without a file system, `/proc/interrupts` before and after.
+
+**Where the round trip went.** virtio-blk had one queue, so one MSI-X vector, which Linux gives to one vCPU. That vCPU took the completion and passed it to the submitter with a function-call IPI: 30,833 disk interrupts on CPU 3 and 29,101 call IPIs on CPU 2 for one reader. Two wake-ups of halted vCPU threads per request, of which halt polling catches some.
+
+What changed:
+
+- **A request queue per vCPU** (`VIRTIO_BLK_F_MQ`, at most 64). The doorbell is served on the vCPU that rings it and the interrupt goes to that vCPU, which is awake: no thread is woken. This is most of the gain. A snapshot from before holds one queue; its driver goes on with that one (`Transport::restored`).
+- **A disk doorbell no longer wakes the device thread.** It had nothing to do, and its tick held the device lock.
+- **Threads are unparked after the device lock is released**, and an MMIO access takes that lock once instead of twice.
+- **A flush runs on a worker thread** (`dev/disk_port.rs`, "Disk flushes" in plan 22). It held the device lock for the whole `F_FULLFSYNC`, so one guest process calling fsync in a loop stopped all the other vCPUs. What a flush promises is unchanged.
+
+Four vCPUs, base c61ec9d against the finished change, interleaved boots, 5 rounds, medians and ranges in operations per second. The host was shared and busy (load average 40 to 60), which costs `base` more: it needs three host threads scheduled per request where `new` needs one.
+
+| | base | new | |
+|---|---:|---:|---:|
+| random read, one job | 8,672 [6,672-21,440] | 48,160 [17,568-64,528] | 5.6x |
+| random read, four jobs | 16,512 [5,504-30,496] | 51,008 [19,120-83,728] | 3.1x |
+| random write, one job | 6,832 [4,768-15,840] | 40,192 [27,584-60,592] | 5.9x |
+| three jobs of syscalls beside an fsync loop | 1,478 [1,213-2,529] | 6,100 [4,254-7,819] | 4.1x |
+| three jobs of `fork` beside an fsync loop | 163 [122-416] | 2,613 [2,254-3,268] | 16x |
+| the same `fork` jobs alone | 1,992 [984-5,491] | 2,256 [1,679-2,754] | within noise |
+| the fsync loop | 217 [172-232] | 218 [167-229] | same |
+
+On a quieter host, before the flush worker was added, 3 rounds gave 41,248 against 95,232 (one job, 2.3x; the queue per vCPU alone gave 85,936) and 79,600 against 191,248 (four jobs, 2.4x). With a udisk image, 2 rounds: random write with four jobs 18,768 against 52,280, random read with one job 10,424 against 50,136. One vCPU does the same work per second of host CPU as before (7 rounds: reads 31,780 against 33,052, writes 24,417 against 24,395); its wall-clock medians were 13 to 24% lower in 9 rounds whose ranges span a factor of six or more. An idle four-vCPU guest burns 0.22 s of host CPU in 10 s, 0.23 s before.
+
+Looked at and left:
+
+- With four readers about half of the vCPU threads' time goes to yielding for the device lock (`sample`: 48% in `swtch_pri`, 5 to 7% in `pread`). The lock is held across the `pread`; running reads outside it is the next step for parallel I/O.
+- `fault`, `fork` and `exec` in parallel scale badly, and their yields come from the guest's `pause`: it contends for its own kernel locks (lruvec, zone, run queue). Parallel `exec` also shows 5 to 8% parked in the JIT cache's mutex, which `Jit::lookup` takes at every jump-cache miss.
+- Misaligned accesses that cross 16 bytes cost about 3.4 times as much per thread with several vCPUs as with one, because ordered memory sends them through the slow path (aarch64).
+- NVMe disks got the same flush worker and quiet doorbell, checked by unit tests only: the benchmark guest has no NVMe driver.
+
 ## What bounds the rest, and what is left
 
 - **Random 4K disk I/O is guest CPU.** In `randread` the vCPU thread spends about 94% in guest code (block layer, ext4, interrupt path) and about 6% in the host `pread`. Device-side changes cannot move it; general JIT speed (plan 20's register pinning, built for aarch64 in its round 8b; this benchmark was not rerun) would.
@@ -103,5 +137,4 @@ Two runs before this one, on a busier host (two other processes at 100% CPU), ga
 - **Bulk TCP through usernet is now one 64 KiB window per round trip.** 652 MB/s down and 748 MB/s up are about 10-11K windows per second, the same rate as 1-byte request/response (9.9K/s). Each direction waits a full round trip per 16-bit window, since the gateway's SYN-ACK carries no window scale option. Window scaling (RFC 7323) in the gateway is the next step: advertise a scale in the SYN-ACK, accept the guest's, and let `to_remote` and the in-flight data grow past 64 KiB. Not profiled this round.
 - **Supervisor accesses to user pages are never cached while SMAP is on**, so every `copy_to_user`/`copy_from_user` access walks the page tables (`Cpu::translate` is the top emulator function in the syscall profiles). A TLB half for "CPL 0 with AC set" would fix it, but every EFLAGS.AC writer (popf, iret, sysret, interrupt delivery, the inline `stac`/`clac`) would have to switch `tlb_active_base`, and a miss there silently weakens the guest's SMAP.
 - Still through the interpreter on the syscall path: `syscall`, `sysret`, `sti` and `rdtsc` (one each per syscall). `rdtsc` costs a `clock_gettime` per read.
-- With four vCPUs, random 4K disk I/O is less than half the one-vCPU rate (13K against 29K IOPS) before and after this round: the completion interrupt and the wakeup of the waiting task cross vCPU threads. Not looked into.
 - `--verify` used to diverge with a NIC: the twin's NIC had an empty `NetHandle`, which declared no offloads (a divergence at the driver's feature read with usernet) and never got a frame (one at the first receive interrupt). The twin's handle now comes from `NetHandle::verify_twin`: the same offloads, and a copy of every frame the main device takes, made when it takes it (the main CPU services its devices first in lockstep). Unit-tested on the handles (`the_twin_nic_offers_the_main_ones_offloads_and_gets_each_frame_it_takes`); not yet checked on a real kernel with the network up. Typed input still reaches only the main CPU's console.
