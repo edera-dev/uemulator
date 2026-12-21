@@ -97,6 +97,12 @@ pub const VEC_MUL: u32 = 0x4e20_9c00;
 pub const VEC_ADDP: u32 = 0x4e20_bc00;
 /// The odd-numbered lanes of `vn` then of `vm` (the high halves of products of double width).
 pub const VEC_UZP2: u32 = 0x4e00_5800;
+pub const VEC_UZP1: u32 = 0x4e00_1800;
+pub const VEC_ZIP2: u32 = 0x4e00_7800;
+pub const VEC_TRN1: u32 = 0x4e00_2800;
+pub const VEC_TRN2: u32 = 0x4e00_6800;
+/// Reverses the lanes inside each 64-bit half (`vec_unary`).
+pub const VEC_REV64: u32 = 0x4e20_0800;
 /// The low halves of `vn` and `vm` interleaved, a lane of `vn` first (punpckl*).
 pub const VEC_ZIP1: u32 = 0x4e00_3800;
 /// Widening multiplies of the low half of `vn` and `vm` into lanes twice as wide (`size` the
@@ -1468,6 +1474,41 @@ impl Asm {
             Writes::Nothing,
         );
     }
+    /// `sha256h qd, qn, vm.4s`, or with `efgh` `sha256h2`: four SHA-256 rounds with the
+    /// schedule-plus-constant words of `vm`. `sha256h` turns A, B, C, D (lane 0 first) in `vd`
+    /// into the new ones, E, F, G, H being in `vn`; `sha256h2` turns E, F, G, H in `vd` into the
+    /// new ones, the old A, B, C, D being in `vn`.
+    pub fn sha256_four_rounds(&mut self, efgh: bool, vd: u32, vn: u32, vm: u32) {
+        const SECOND_PART: u32 = 1 << 12;
+        let part = if efgh { SECOND_PART } else { 0 };
+        self.put(
+            0x5e00_4000 | part | vm << RM_SHIFT | vn << RN_SHIFT | vd,
+            Writes::Nothing,
+        );
+    }
+    /// `dup vd.4s, vn.s[index]`.
+    pub fn dup_dword(&mut self, vd: u32, vn: u32, index: u32) {
+        const IMM5_SHIFT: u32 = 16;
+        assert!(index < 4);
+        self.put(
+            0x4e00_0400 | (index << 3 | 4) << IMM5_SHIFT | vn << RN_SHIFT | vd,
+            Writes::Nothing,
+        );
+    }
+    /// `mov vd.s[to], vn.s[from]`: the other lanes of `vd` stay.
+    pub fn insert_dword(&mut self, vd: u32, to: u32, vn: u32, from: u32) {
+        const IMM5_SHIFT: u32 = 16;
+        const IMM4_SHIFT: u32 = 11;
+        assert!(to < 4 && from < 4);
+        self.put(
+            0x6e00_0400
+                | (to << 3 | 4) << IMM5_SHIFT
+                | (from << 2) << IMM4_SHIFT
+                | vn << RN_SHIFT
+                | vd,
+            Writes::Nothing,
+        );
+    }
     /// `aese vd.16b, vn.16b`: AddRoundKey with `vn`, then SubBytes and ShiftRows, and no
     /// MixColumns (`aesmc`). x86's aesenc adds its key last, so `Gen::crypto` passes a zero key.
     pub fn aese(&mut self, vd: u32, vn: u32) {
@@ -2564,6 +2605,20 @@ fn whole_vector_encodings_match_the_assembler() {
     let cases: &[EncodeCase] = &[
         ("sha256su0 v0.4s, v1.4s", |a| { a.sha256su0(0, 1); }, &[0x5e282820]),
         ("sha256su1 v0.4s, v2.4s, v1.4s", |a| { a.sha256su1(0, 2, 1); }, &[0x5e016040]),
+        ("sha256h q0, q4, v1.4s", |a| { a.sha256_four_rounds(false, 0, 4, 1); }, &[0x5e014080]),
+        ("sha256h2 q4, q5, v3.4s", |a| { a.sha256_four_rounds(true, 4, 5, 3); }, &[0x5e0350a4]),
+        ("zip1 v0.2d, v1.2d, v2.2d", |a| { a.vec_op(VEC_ZIP1, 3, 0, 1, 2); }, &[0x4ec23820]),
+        ("zip2 v0.2d, v1.2d, v2.2d", |a| { a.vec_op(VEC_ZIP2, 3, 0, 1, 2); }, &[0x4ec27820]),
+        ("zip2 v0.4s, v1.4s, v2.4s", |a| { a.vec_op(VEC_ZIP2, 2, 0, 1, 2); }, &[0x4e827820]),
+        ("trn1 v0.4s, v1.4s, v2.4s", |a| { a.vec_op(VEC_TRN1, 2, 0, 1, 2); }, &[0x4e822820]),
+        ("trn2 v0.4s, v1.4s, v2.4s", |a| { a.vec_op(VEC_TRN2, 2, 0, 1, 2); }, &[0x4e826820]),
+        ("uzp1 v0.4s, v1.4s, v2.4s", |a| { a.vec_op(VEC_UZP1, 2, 0, 1, 2); }, &[0x4e821820]),
+        ("uzp2 v0.4s, v1.4s, v2.4s", |a| { a.vec_op(VEC_UZP2, 2, 0, 1, 2); }, &[0x4e825820]),
+        ("rev64 v0.4s, v1.4s", |a| { a.vec_unary(VEC_REV64, 2, 0, 1); }, &[0x4ea00820]),
+        ("dup v0.4s, v1.s[0]", |a| { a.dup_dword(0, 1, 0); }, &[0x4e040420]),
+        ("dup v3.4s, v5.s[3]", |a| { a.dup_dword(3, 5, 3); }, &[0x4e1c04a3]),
+        ("mov v0.s[3], v1.s[0]", |a| { a.insert_dword(0, 3, 1, 0); }, &[0x6e1c0420]),
+        ("mov v2.s[1], v7.s[2]", |a| { a.insert_dword(2, 1, 7, 2); }, &[0x6e0c44e2]),
         ("ext v0.16b, v1.16b, v2.16b, #5", |a| { a.ext_16b(0, 1, 2, 5); }, &[0x6e022820]),
         ("movi v2.2d, #0", |a| { a.vec_zero(2); }, &[0x6f00e402]),
         ("movi v2.16b, #0x8f", |a| { a.vec_splat_byte(2, 0x8f); }, &[0x4f04e5e2]),

@@ -13,6 +13,8 @@
 //! definition; every form here has a differential case in `diff_lanes.rs`.
 
 use super::helpers::{EvexForm, EvexKind, VectorGate, VectorOp};
+#[cfg(target_arch = "aarch64")]
+use super::helpers::{WholeVectorOp, whole_vector};
 use crate::cpu::decode::{EVEX_OP_FLAG, Insn, VEX_OP_FLAG};
 
 const MAP_0F: u16 = 1;
@@ -2162,6 +2164,70 @@ pub(crate) fn leaves_vector_registers_alone(insn: &Insn) -> bool {
         ),
         _ => false,
     }
+}
+
+/// The index of the `sha256rnds2` that runs rounds 2 and 3 of the four `insns[first]` starts, in
+/// the shape all SHA-NI code has: `rnds2 cdgh, abef`, then `pshufd xmm0, xmm0, 0x0e` to bring down
+/// the next two schedule words, then `rnds2 abef, cdgh`, with message-schedule work mixed in.
+/// Everything between must be known to leave the state registers and xmm0 alone but for that one
+/// pshufd; an instruction this does not know ends the search. `enterable` says whether other code
+/// can jump to an instruction, which must not happen between the two.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn next_sha256_rounds(
+    insns: &[Insn],
+    first: usize,
+    enterable: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    /// The low two selectors of the pshufd: dwords 2 and 3. Nothing reads the other two.
+    const HIGH_HALF_DOWN: u8 = 0x0e;
+    const LOW_SELECTORS: u8 = 0x0f;
+    /// OpenSSL has at most eight instructions between the two.
+    const LONGEST_GAP: usize = 16;
+    let register = |insn: &Insn| insn.md == MODRM_MOD_REGISTER;
+    let (cdgh, abef) = (insns[first].reg, insns[first].rm);
+    if !register(&insns[first]) || cdgh == abef || cdgh == 0 || abef == 0 {
+        return None;
+    }
+    let mut schedule_moved = false;
+    for (index, insn) in insns.iter().enumerate().skip(first + 1).take(LONGEST_GAP) {
+        if enterable(index) {
+            return None;
+        }
+        let whole = whole_vector(insn);
+        match whole.map(|form| form.op) {
+            Some(WholeVectorOp::Sha256Rounds2) => {
+                let continues = register(insn) && insn.reg == abef && insn.rm == cdgh;
+                return (schedule_moved && continues).then_some(index);
+            }
+            Some(WholeVectorOp::ShuffleDwords)
+                if insn.reg == 0 && insn.rm == 0 && register(insn) && !schedule_moved =>
+            {
+                if whole?.imm & LOW_SELECTORS != HIGH_HALF_DOWN {
+                    return None;
+                }
+                schedule_moved = true;
+                continue;
+            }
+            _ => {}
+        }
+        // movdqu/movdqa loads and register moves, movups, movaps, paddd: only ModRM.reg is written.
+        const MOVES_AND_ADD: [u16; 4] = [0x110, 0x128, 0x16f, 0x1fe];
+        // The same moves the other way: a register destination is ModRM.rm.
+        const STORES: [u16; 3] = [0x111, 0x129, 0x17f];
+        let written = if whole.is_some() || MOVES_AND_ADD.contains(&insn.op) {
+            Some(insn.reg)
+        } else if STORES.contains(&insn.op) {
+            register(insn).then_some(insn.rm)
+        } else if leaves_vector_registers_alone(insn) {
+            None
+        } else {
+            return None;
+        };
+        if written.is_some_and(|written| [0, cdgh, abef].contains(&written)) {
+            return None;
+        }
+    }
+    None
 }
 
 #[cfg(test)]

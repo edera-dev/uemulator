@@ -1531,22 +1531,6 @@ pub(crate) fn partial_move(insn: &Insn) -> Option<PartialMove> {
     })
 }
 
-/// The byte permutation pshufd with immediate `order` applies, as a byte-shuffle index vector
-/// (`tbl` on aarch64): result byte `4k + j` is source byte `4 * order[2k+1:2k] + j`.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn shuffle_dwords_byte_indices(order: u8) -> u128 {
-    const DWORD_BYTES: u32 = 4;
-    const SELECTOR_MASK: u8 = 3;
-    let mut indices = 0u128;
-    for byte in 0..16u32 {
-        let dword = byte / DWORD_BYTES;
-        let selected = ((order >> (2 * dword)) & SELECTOR_MASK) as u32;
-        let index = selected * DWORD_BYTES + byte % DWORD_BYTES;
-        indices |= (index as u128) << (8 * byte);
-    }
-    indices
-}
-
 /// Runs a `WholeVector` instruction for generated code that has already passed the SSE gate and
 /// loaded the source (`source_low`, `source_high`) from its register or from guest memory, so
 /// nothing here can fault. `packed` is `WholeVector::packed`. Returns 0, so the WebAssembly blocks

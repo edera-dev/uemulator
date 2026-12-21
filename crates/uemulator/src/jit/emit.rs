@@ -117,6 +117,7 @@ const ST_OFFSET: u32 = offset_of!(Cpu, st) as u32;
 const FSW_OFFSET: u32 = offset_of!(Cpu, fsw) as u32;
 const FTW_OFFSET: u32 = offset_of!(Cpu, ftw) as u32;
 const OPMASK_OFFSET: u32 = offset_of!(Cpu, opmask) as u32;
+const SHA256_NEXT_ROUNDS_OFFSET: u32 = offset_of!(Cpu, sha256_next_rounds) as u32;
 const YMM_HI_OFFSET: u32 = offset_of!(Cpu, ymm_hi) as u32;
 const ZMM_HI_OFFSET: u32 = offset_of!(Cpu, zmm_hi) as u32;
 const OPMASK_SIZE: u32 = size_of::<u64>() as u32;
@@ -943,6 +944,8 @@ pub(crate) struct Gen<'a> {
     /// that changes them (mov to cr, clts, lmsw, vmrun...) ends a block, so one check at the first
     /// such instruction covers the rest.
     sse_gated: bool,
+    /// The `sha256rnds2` ahead whose result the lane at `SHA256_NEXT_ROUNDS_OFFSET` holds.
+    next_sha256_rounds: Option<usize>,
     /// The block already checked the AVX-512 state gate (CR4.OSXSAVE, XCR0, CR0.TS).
     evex_gated: bool,
     /// The block already checked the AVX state gate (`VectorGate::Avx`), or the AVX-512 one,
@@ -1029,6 +1032,7 @@ impl<'a> Gen<'a> {
             defer_flag_record: None,
             live: None,
             sse_gated: false,
+            next_sha256_rounds: None,
             evex_gated: false,
             vex_gated: false,
             prepaid_insns: 0,
@@ -8903,9 +8907,9 @@ impl<'a> Gen<'a> {
     /// a register or a 16-byte aligned memory operand with the fallbacks of `vector_alu`. palignr,
     /// pshufd and pshufb are one NEON permute; sha256msg1 and sha256msg2 are the host's own SHA-256
     /// schedule instructions where the build targets them (`sha2`, which every Apple Silicon has).
-    /// The round instructions have no NEON equivalent (`sha256h` does four rounds in another
-    /// register layout, not two), so the rest load the source into argument registers and call
-    /// `helper_whole_vector`, which skips the interpreter's decode and dispatch.
+    /// sha256rnds2 is made of the host's four-round instructions (`sha256_rounds`). The rest
+    /// (SHA-1, or all of SHA on a build without `sha2`) load the source into argument registers
+    /// and call `helper_whole_vector`, which skips the interpreter's decode and dispatch.
     fn whole_vector(
         &mut self,
         insn: &Insn,
@@ -8936,7 +8940,9 @@ impl<'a> Gen<'a> {
         ) || (cfg!(target_feature = "sha2")
             && matches!(
                 form.op,
-                WholeVectorOp::Sha256Message1 | WholeVectorOp::Sha256Message2
+                WholeVectorOp::Sha256Rounds2
+                    | WholeVectorOp::Sha256Message1
+                    | WholeVectorOp::Sha256Message2
             ));
         if !native {
             if is_register {
@@ -8954,6 +8960,15 @@ impl<'a> Gen<'a> {
             self.asm.mov_imm(PACKED_ARGUMENT, form.packed(insn.reg));
             self.asm.mov(0, CPU);
             self.call(self.addrs.whole_vector);
+            self.asm.bind(resume);
+            self.live = None;
+            return false;
+        }
+        if form.op == WholeVectorOp::Sha256Rounds2
+            && self.next_sha256_rounds.take() == Some(insn_index as usize)
+        {
+            let result = self.lane_source(SHA256_NEXT_ROUNDS_OFFSET);
+            self.store_lane(result, xmm(insn.reg));
             self.asm.bind(resume);
             self.live = None;
             return false;
@@ -8987,14 +9002,7 @@ impl<'a> Gen<'a> {
                 }
             }
             WholeVectorOp::ShuffleDwords => {
-                // A tbl index vector picking the four bytes of each selected dword.
-                let indices = shuffle_dwords_byte_indices(form.imm);
-                self.asm.mov_imm(SOURCE_LOW_ARGUMENT, indices as u64);
-                self.asm
-                    .mov_imm(SOURCE_HIGH_ARGUMENT, (indices >> u64::BITS) as u64);
-                self.asm.fmov_d_x(VECTOR_TEMPORARY, SOURCE_LOW_ARGUMENT);
-                self.asm.ins_d1(VECTOR_TEMPORARY, SOURCE_HIGH_ARGUMENT);
-                self.asm.tbl(VECTOR_DST, VECTOR_SRC, VECTOR_TEMPORARY);
+                self.shuffle_dwords(VECTOR_DST, VECTOR_SRC, form.imm);
             }
             WholeVectorOp::ShuffleBytes => {
                 // tbl gives 0 for an index past 15, so keeping the top bit (pshufb's zeroing bit)
@@ -9006,6 +9014,7 @@ impl<'a> Gen<'a> {
                     .vec_op(VEC_AND, 0, VECTOR_SRC, VECTOR_SRC, VECTOR_TEMPORARY);
                 self.asm.tbl(VECTOR_DST, VECTOR_DST, VECTOR_SRC);
             }
+            WholeVectorOp::Sha256Rounds2 => self.sha256_rounds(insn_index as usize),
             WholeVectorOp::Sha256Message1 => self.asm.sha256su0(VECTOR_DST, VECTOR_SRC),
             WholeVectorOp::Sha256Message2 => {
                 // sha256su1 also adds W[t-7] from its middle operand and lane 0 of its last one;
@@ -9021,6 +9030,100 @@ impl<'a> Gen<'a> {
         self.asm.bind(resume);
         self.live = None;
         false
+    }
+
+    /// Dword `k` of `vd` = dword `order[2k+1:2k]` of `vn` (pshufd), `vd` not being `vn`: the
+    /// one-instruction permute that gets the most dwords right, then an insert for each other
+    /// one. At most three instructions, and no index vector to load as `tbl` would need.
+    fn shuffle_dwords(&mut self, vd: u32, vn: u32, order: u8) {
+        const DWORDS: usize = 4;
+        const DWORD_BYTES: u32 = 4;
+        const DWORD_LOG2: u32 = 2;
+        const QWORD_LOG2: u32 = 3;
+        const SELECTOR_BITS: usize = 2;
+        const SELECTOR_MASK: u8 = 3;
+        #[derive(Clone, Copy)]
+        enum Permute {
+            Rotate(u32),
+            Duplicate(u32),
+            Pair(u32, u32),
+            SwapInHalves,
+        }
+        const PERMUTES: [([u32; DWORDS], Permute); 17] = [
+            ([0, 1, 2, 3], Permute::Rotate(0)),
+            ([1, 2, 3, 0], Permute::Rotate(1)),
+            ([2, 3, 0, 1], Permute::Rotate(2)),
+            ([3, 0, 1, 2], Permute::Rotate(3)),
+            ([0, 0, 0, 0], Permute::Duplicate(0)),
+            ([1, 1, 1, 1], Permute::Duplicate(1)),
+            ([2, 2, 2, 2], Permute::Duplicate(2)),
+            ([3, 3, 3, 3], Permute::Duplicate(3)),
+            ([0, 0, 1, 1], Permute::Pair(VEC_ZIP1, DWORD_LOG2)),
+            ([2, 2, 3, 3], Permute::Pair(VEC_ZIP2, DWORD_LOG2)),
+            ([0, 0, 2, 2], Permute::Pair(VEC_TRN1, DWORD_LOG2)),
+            ([1, 1, 3, 3], Permute::Pair(VEC_TRN2, DWORD_LOG2)),
+            ([0, 2, 0, 2], Permute::Pair(VEC_UZP1, DWORD_LOG2)),
+            ([1, 3, 1, 3], Permute::Pair(VEC_UZP2, DWORD_LOG2)),
+            ([0, 1, 0, 1], Permute::Pair(VEC_ZIP1, QWORD_LOG2)),
+            ([2, 3, 2, 3], Permute::Pair(VEC_ZIP2, QWORD_LOG2)),
+            ([1, 0, 3, 2], Permute::SwapInHalves),
+        ];
+        let wanted: [u32; DWORDS] =
+            core::array::from_fn(|k| (order >> (SELECTOR_BITS * k) & SELECTOR_MASK) as u32);
+        let right = |have: &[u32; DWORDS]| (0..DWORDS).filter(|&k| have[k] == wanted[k]).count();
+        let (have, permute) = PERMUTES
+            .into_iter()
+            .max_by_key(|(have, _)| right(have))
+            .unwrap();
+        match permute {
+            Permute::Rotate(0) => self.asm.vec_op(VEC_ORR, 0, vd, vn, vn),
+            Permute::Rotate(by) => self.asm.ext_16b(vd, vn, vn, by * DWORD_BYTES),
+            Permute::Duplicate(index) => self.asm.dup_dword(vd, vn, index),
+            Permute::Pair(base, size) => self.asm.vec_op(base, size, vd, vn, vn),
+            Permute::SwapInHalves => self.asm.vec_unary(VEC_REV64, DWORD_LOG2, vd, vn),
+        }
+        for k in 0..DWORDS {
+            if have[k] != wanted[k] {
+                self.asm.insert_dword(vd, k as u32, vn, wanted[k]);
+            }
+        }
+    }
+
+    /// `VECTOR_DST` = sha256rnds2 of `VECTOR_DST` (C, D, G, H from the top), `VECTOR_SRC` (A, B,
+    /// E, F) and the guest's xmm0. The host's `sha256h`/`sha256h2` do four rounds, after which C,
+    /// D, G and H are the A, B, E and F of two rounds earlier: the result, whatever schedule words
+    /// rounds 2 and 3 used. Those are the upper half of xmm0, and with the right ones in it the
+    /// four-round A, B, E and F are the result of the guest's next sha256rnds2, which keeps the
+    /// dependency chain through the state (what bounds SHA-256's speed) half as long. If the
+    /// block goes on to it, that result waits in a scratch lane of `Cpu`, where the vector cache
+    /// holds it like a guest lane. Only a register form does this: the interpreter can run a
+    /// memory one, on a TLB miss, and come back without having written the scratch lane (a
+    /// register form's only fallback is the SSE gate, which raises).
+    fn sha256_rounds(&mut self, index: usize) {
+        const DWORD_LOG2: u32 = 2;
+        const QWORD_LOG2: u32 = 3;
+        const ABCD: u32 = 3;
+        const EFGH: u32 = 4;
+        const EFGH_BEFORE: u32 = 5;
+        let next = super::vector::next_sha256_rounds(self.insns, index, |k| self.plan.joins[k]);
+        let schedule = self.lane_source(XMM_OFFSET);
+        let asm = &mut self.asm;
+        // The host wants A in lane 0 where x86 has it on top.
+        asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_DST, VECTOR_DST);
+        asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_SRC, VECTOR_SRC);
+        asm.vec_op(VEC_ZIP2, QWORD_LOG2, ABCD, VECTOR_SRC, VECTOR_DST);
+        asm.vec_op(VEC_ZIP1, QWORD_LOG2, EFGH, VECTOR_SRC, VECTOR_DST);
+        asm.vec_op(VEC_ORR, 0, EFGH_BEFORE, EFGH, EFGH);
+        asm.sha256_four_rounds(true, EFGH, ABCD, schedule);
+        asm.sha256_four_rounds(false, ABCD, EFGH_BEFORE, schedule);
+        asm.vec_op(VEC_ZIP2, QWORD_LOG2, VECTOR_DST, EFGH, ABCD);
+        asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_DST, VECTOR_DST);
+        if next.is_some() {
+            asm.vec_op(VEC_ZIP1, QWORD_LOG2, VECTOR_TEMPORARY, EFGH, ABCD);
+            asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_TEMPORARY, VECTOR_TEMPORARY);
+            self.store_lane(VECTOR_TEMPORARY, SHA256_NEXT_ROUNDS_OFFSET);
+        }
+        self.next_sha256_rounds = next;
     }
 
     /// Compiles the whole block. `rips[k]` is the offset in the block's page of instruction `k`

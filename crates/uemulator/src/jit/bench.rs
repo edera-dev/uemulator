@@ -697,3 +697,24 @@ fn aes_loop() {
         }
     });
 }
+
+/// Four SHA-256 rounds as OpenSSL's SHA-NI code writes them, schedule work between the halves:
+/// 1: movdqa xmm0, [rsi]; paddd xmm0, xmm3; sha256rnds2 xmm2, xmm1; pshufd xmm0, xmm0, 0x0e;
+/// movdqa xmm7, xmm6; palignr xmm7, xmm5, 4; nop; paddd xmm4, xmm7; sha256msg1 xmm3, xmm4;
+/// sha256rnds2 xmm1, xmm2; dec rcx; jnz 1b; hlt
+#[test]
+#[ignore]
+fn sha256_loop() {
+    const SHA256_LOOP: &[u8] = &[
+        0x66, 0x0f, 0x6f, 0x06, 0x66, 0x0f, 0xfe, 0xc3, 0x0f, 0x38, 0xcb, 0xd1, 0x66, 0x0f, 0x70,
+        0xc0, 0x0e, 0x66, 0x0f, 0x6f, 0xfe, 0x66, 0x0f, 0x3a, 0x0f, 0xfd, 0x04, 0x90, 0x66, 0x0f,
+        0xfe, 0xe7, 0x0f, 0x38, 0xcc, 0xdc, 0x0f, 0x38, 0xcb, 0xca, 0x48, 0xff, 0xc9, 0x75, 0xd3,
+        0xf4,
+    ];
+    bench_with_setup("sha256", SHA256_LOOP, TIMED_ITERATIONS, DATA, |harness| {
+        harness.cpu.cr4 |= CR4_OSFXSR;
+        for (register, value) in harness.cpu.xmm.iter_mut().enumerate() {
+            *value = (register as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+        }
+    });
+}
