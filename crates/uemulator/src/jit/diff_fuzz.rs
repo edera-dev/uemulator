@@ -1338,19 +1338,32 @@ impl Machine {
     }
 }
 
-/// The one accepted difference in 32-bit code (`docs/plans/42-legacy-jit.md`, "The 4 GiB wrap"):
-/// an access that runs past 4 GiB is #GP(0) from generated code, whatever segment it is through.
-/// The interpreter says #SS(0) through SS, and lets implicit stack accesses wrap.
+/// The accepted differences in 32-bit code (`docs/plans/42-legacy-jit.md`, "The 4 GiB wrap" and
+/// "String instructions"): an access that runs past 4 GiB is #GP(0) from generated code, whatever
+/// segment it is through, where the interpreter says #SS(0) through SS and lets implicit stack
+/// accesses wrap; and a string instruction whose destination runs past it reads its source first,
+/// which may fault, where the interpreter checks the destination's limit before that.
 fn straddles_4gib(jit: &Stop, interpreter: &Stop, harness: &Harness) -> bool {
     const WIDEST: u64 = 64;
+    const WIDEST_STRING_ELEMENT: u64 = 4;
+    let page_fault = |stop: &Stop| {
+        matches!(
+            stop,
+            Stop::Fault {
+                vector: VECTOR_PAGE_FAULT,
+                ..
+            }
+        )
+    };
+    if page_fault(jit) && *interpreter == fault(VECTOR_GENERAL_PROTECTION, Some(0)) {
+        let destination = harness.cpu.gpr[RDI] & u32::MAX as u64;
+        return destination + WIDEST_STRING_ELEMENT - 1 > u32::MAX as u64;
+    }
     if *jit != fault(VECTOR_GENERAL_PROTECTION, Some(0)) || jit == interpreter {
         return false;
     }
     match interpreter {
-        Stop::Fault {
-            vector: VECTOR_PAGE_FAULT,
-            ..
-        } => {
+        stop if page_fault(stop) => {
             let address = harness.cpu.cr2;
             address < WIDEST || address > u32::MAX as u64 - WIDEST
         }
