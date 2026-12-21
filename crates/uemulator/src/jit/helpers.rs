@@ -68,7 +68,21 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
             }
         };
     }
-    match cpu.exec(insn) {
+    // x87 skips it for the same reason (musl's number conversions are long double arithmetic),
+    // but its stores need the checks after the instruction, and a lock prefix `Cpu::exec`.
+    const X87_ESCAPES: core::ops::RangeInclusive<u16> = 0xd8..=0xdf;
+    let result = if insn.mode == CodeMode::Long64
+        && X87_ESCAPES.contains(&insn.op)
+        && !insn.lock
+        && cpu.svm.guest.is_none()
+    {
+        let result = cpu.x87(insn, rip.wrapping_add(insn.len as u64));
+        cpu.forget_ac_translations();
+        result
+    } else {
+        cpu.exec(insn)
+    };
+    match result {
         Ok(()) => {
             // x86 makes a locked instruction and `mfence` full barriers, but generated guest loads
             // are `ldapr`, which an earlier release store or atomic does not order. Blocks add no

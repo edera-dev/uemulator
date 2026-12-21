@@ -222,6 +222,8 @@ const CONSTANTS: [Option<(i32, u128)>; 7] = [
     None,
 ];
 
+const EXTENDED_ALIGNMENT: u64 = 16;
+
 /// Width in bytes of the words of the fnstenv/fnsave image: 2 with a 16-bit operand size.
 fn env_word(i: &Insn) -> u8 {
     if i.opsize == 2 { 2 } else { 4 }
@@ -895,6 +897,38 @@ impl Cpu {
         }
     }
 
+    /// The ten bytes of an m80 operand. Byte by byte an operand across two pages faults on the
+    /// right one and nothing is misaligned; one aligned to 16, as the ABI aligns long doubles,
+    /// can do neither, and takes two accesses.
+    fn read_extended(&mut self, address: u64) -> ExecResult<[u8; 10]> {
+        let mut raw = [0u8; 10];
+        if address.is_multiple_of(EXTENDED_ALIGNMENT) {
+            raw[..8].copy_from_slice(&self.read(address, 8)?.to_le_bytes());
+            raw[8..].copy_from_slice(&(self.read(address + 8, 2)? as u16).to_le_bytes());
+        } else {
+            for (offset, byte) in raw.iter_mut().enumerate() {
+                *byte = self.read(address + offset as u64, 1)? as u8;
+            }
+        }
+        Ok(raw)
+    }
+
+    /// `read_extended` for a store.
+    fn write_extended(&mut self, address: u64, raw: [u8; 10]) -> ExecResult<()> {
+        if address.is_multiple_of(EXTENDED_ALIGNMENT) {
+            let Extended {
+                sign_exponent,
+                significand,
+            } = Extended::from_bytes(raw);
+            self.write(address, 8, significand)?;
+            return self.write(address + 8, 2, sign_exponent as u64);
+        }
+        for (offset, byte) in raw.iter().enumerate() {
+            self.write(address + offset as u64, 1, *byte as u64)?;
+        }
+        Ok(())
+    }
+
     fn x87_memory_form(
         &mut self,
         env: &mut Env,
@@ -963,10 +997,7 @@ impl Cpu {
                 2 | 3 => return self.x87_store_integer(a, 32, None, r == 3),
                 // fld m80 / fstp m80: no conversion, so no DE or SNaN check
                 5 => {
-                    let mut raw = [0u8; 10];
-                    for (offset, byte) in raw.iter_mut().enumerate() {
-                        *byte = self.read(a + offset as u64, 1)? as u8;
-                    }
+                    let raw = self.read_extended(a)?;
                     self.x87_load(env, |_| Extended::from_bytes(raw));
                 }
                 7 => {
@@ -975,9 +1006,7 @@ impl Cpu {
                         .unwrap_or(Extended::INDEFINITE)
                         .to_bytes();
                     if env.proceeds() {
-                        for (offset, byte) in raw.iter().enumerate() {
-                            self.write(a + offset as u64, 1, *byte as u64)?;
-                        }
+                        self.write_extended(a, raw)?;
                         self.fpop();
                     }
                 }
