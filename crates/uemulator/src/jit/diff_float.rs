@@ -2067,6 +2067,40 @@ const SCALAR: &[(&str, &[u8])] = &[
     ),
 ];
 
+/// cvtsd2si and cvttsd2si at the edge of the integer: just below 2^31 a double rounds up out of
+/// range, where the host saturates and x86 stores the indefinite and raises IE. Truncated it fits.
+/// Doubles just below 2^63 are whole, so only the 32-bit form can round out of range.
+#[test]
+fn conversions_that_round_out_of_the_integer_match_the_interpreter() {
+    const CVTSD2SI_ECX: &[u8] = &[0xf2, 0x0f, 0x2d, 0xca, 0xf4];
+    const CVTTSD2SI_ECX: &[u8] = &[0xf2, 0x0f, 0x2c, 0xca, 0xf4];
+    const LIMIT: f64 = 2_147_483_648.0;
+    for code in [CVTSD2SI_ECX, CVTTSD2SI_ECX] {
+        for magnitude in [
+            LIMIT - 1.0,
+            LIMIT - 0.75,
+            LIMIT - 0.5,
+            LIMIT - 0.25,
+            LIMIT,
+            LIMIT + 0.25,
+            LIMIT + 0.5,
+            LIMIT + 1.0,
+        ] {
+            for value in [magnitude, -magnitude] {
+                for mxcsr in MXCSRS {
+                    let result = run_serialized(&warmed(code), |harness| {
+                        fill(harness, Operands::Ordinary, true, 0, mxcsr);
+                        harness.cpu.xmm[2] = value.to_bits() as u128;
+                    });
+                    if let Some(difference) = difference_in(&result, HOT_RAM) {
+                        panic!("{code:02x?} of {value}, mxcsr {mxcsr:#x}: {difference}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// cvtsi2sd and cvtsi2ss (from rcx: the TLB warm-up loads rax) at the edge of exactness: 2^53
 /// and 2^24 convert exactly, one more does not (and raises the precision flag), whatever the
 /// sign. And ucomisd and comiss with a NaN, denormal or infinite first operand.
