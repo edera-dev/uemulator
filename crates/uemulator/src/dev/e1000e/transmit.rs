@@ -173,7 +173,7 @@ pub(crate) fn frames(packet: &[u8], context: &Context, offloads: Offloads) -> Op
                 *frame.get_mut(l4_start + TCP_FLAGS)? &= !(TCP_FIN | TCP_PUSH);
             }
         } else {
-            let udp_length = (frame.len() - l4_start) as u16;
+            let udp_length = frame.len().checked_sub(l4_start)? as u16;
             put16(&mut frame, l4_start + UDP_LENGTH, udp_length)?;
         }
         if offloads.ip_checksum && ipv4 {

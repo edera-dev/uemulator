@@ -531,3 +531,47 @@ fn checksums_hold_tcp_only(frame: &[u8]) -> bool {
     let tcp = &ip[IPV4_HEADER..u16::from_be_bytes([ip[2], ip[3]]) as usize];
     ones_complement_sum(pseudo_header_sum(Some(tcp.len() as u16)), tcp) == 0xffff
 }
+
+/// Both rings at the very top of the address space, where the next descriptor's address wraps.
+#[test]
+fn rings_that_run_off_the_end_of_the_address_space_do_nothing() {
+    let mut rig = Rig::new();
+    rig.start_transmit();
+    rig.start_receive(RCTL_UNICAST_PROMISCUOUS);
+    for (low, high, head) in [(TDBAL, TDBAH, TDH), (RDBAL, RDBAH, RDH)] {
+        rig.write(low, u32::MAX);
+        rig.write(high, u32::MAX);
+        rig.write(head, 2);
+    }
+    rig.write(TDT, 4);
+    rig.net.send_frame(&ethernet(MAC, ETHERTYPE_IPV4, &[0; 64]));
+    rig.poll();
+    assert!(rig.net.try_recv_frame().is_none());
+}
+
+#[test]
+fn segmentation_with_any_offsets_never_panics() {
+    let packet = tcp_frame(&[7; 300], true);
+    let offsets = [0u8, 13, 14, 34, 50, 54, 55, 200, 255];
+    for ip_start in offsets {
+        for l4_start in offsets {
+            for header_bytes in offsets {
+                for command in 0..4 {
+                    let context = Context {
+                        ip_start,
+                        l4_start,
+                        header_bytes,
+                        command,
+                        ..offload_context(100, true)
+                    };
+                    let offloads = Offloads {
+                        segment: true,
+                        ip_checksum: true,
+                        l4_checksum: true,
+                    };
+                    let _ = transmit::frames(&packet, &context, offloads);
+                }
+            }
+        }
+    }
+}
