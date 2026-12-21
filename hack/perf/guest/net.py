@@ -128,6 +128,12 @@ def main():
                             results[match.group(1) + ", " + match.group(3)][name].append(float(match.group(2)))
                         elif re.match("short stream|no answer|connect:", line):
                             print(name, line)
+                    # /proc/net/snmp's InSegs and OutSegs: what a boot's work took, whatever the host's load.
+                    segments = re.search(r"SNMP Tcp: (.*)", text)
+                    if segments:
+                        fields = segments[1].split()
+                        results["guest TCP segments in per boot"][name].append(float(fields[9]))
+                        results["guest TCP segments out per boot"][name].append(float(fields[10]))
                     if args.loss:
                         counts = dict(zip(re.findall(r"\w+", re.search("TCPEXTNAMES (.*)", text)[1]),
                                           re.findall(r"\w+", re.search("TCPEXT (.*)", text)[1])))
