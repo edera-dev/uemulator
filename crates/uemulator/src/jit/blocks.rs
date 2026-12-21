@@ -190,7 +190,8 @@ pub(super) struct Decoded {
     /// Offset in the block's page of each entry in `insns`: the code works in offsets from the
     /// page start, never in guest addresses.
     pub(super) insn_rips: Vec<u64>,
-    /// Offset after the last instruction (past the page end for one that straddles it).
+    /// Offset after the last instruction (past the page end for one that straddles it), or after
+    /// all the bytes that made the last one invalid.
     pub(super) end_rip: u64,
     /// Read by the native cache, which links only blocks that stay in their page.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -308,7 +309,10 @@ pub(super) fn decode_block(
                     ..Default::default()
                 };
                 insn_rips.push(entry_rip + offset as u64);
-                end_rip = entry_rip + offset as u64 + 1;
+                // Everything the decoder may have looked at, not the marker's one byte: a store
+                // to a later byte can make this an instruction, and stores that miss a block's
+                // bytes leave it alone (`native::Jit::write_misses_code`).
+                end_rip = entry_rip + (offset + window) as u64;
                 insns.push(marker);
                 break;
             }
