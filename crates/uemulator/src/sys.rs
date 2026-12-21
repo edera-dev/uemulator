@@ -230,6 +230,23 @@ mod imp {
             if self.supplied.is_some() {
                 return;
             }
+            // Under Rosetta a new mapping at the address of a freed one can run the old one's
+            // translations while other threads run generated code (`jit::serialize_jit_tests`).
+            // The test process makes and frees thousands, not all of them in turns, so it gives
+            // the memory back and keeps the address.
+            #[cfg(all(test, target_os = "macos", target_arch = "x86_64"))]
+            unsafe {
+                let reserved = libc::mmap(
+                    self.ptr as *mut c_void,
+                    self.len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                    -1,
+                    0,
+                );
+                assert_eq!(reserved, self.ptr as *mut c_void);
+            }
+            #[cfg(not(all(test, target_os = "macos", target_arch = "x86_64")))]
             unsafe {
                 libc::munmap(self.ptr as *mut c_void, self.len);
             }
