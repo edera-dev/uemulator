@@ -127,9 +127,9 @@ pub(super) const CR3_RESERVED_BITS: u64 = CR3_RESERVED;
 const CR3_RESERVED: u64 = !0u64 << PHYSICAL_ADDRESS_BITS;
 /// CR8 is the 4-bit task priority, an alias of the local APIC's TPR (MOV CR8 reads and writes
 /// it, or the SVM guest's V_TPR); higher bits are reserved.
-const CR8_MASK: u64 = 0xf;
+pub(crate) const CR8_MASK: u64 = 0xf;
 /// CR8 is TPR[7:4] (SDM 10.8.6.1).
-const CR8_TPR_SHIFT: u32 = 4;
+pub(crate) const CR8_TPR_SHIFT: u32 = 4;
 
 /// DR6 bits software may write: B0-B3 (3:0), BLD (11, bus-lock detect, active low), BD (13),
 /// BS (14), BT (15). Bits 31:16 and 10:4 always read as one (no RTM) and bit 12 as zero.
@@ -528,7 +528,7 @@ impl Cpu {
                     4 => self.cr4,
                     8 => match self.svm_guest_cr8() {
                         Some(cr8) => cr8,
-                        None => (self.dev.lock().lapic().tpr() >> CR8_TPR_SHIFT) as u64,
+                        None => (self.task_priority.get() >> CR8_TPR_SHIFT) as u64,
                     },
                     _ => return Err(Exception::invalid_opcode()),
                 };
@@ -586,6 +586,9 @@ impl Cpu {
                             if virtual_before.is_some_and(|before| v < before) {
                                 self.block_exit_requested = true;
                             }
+                        } else if (v as u8) << CR8_TPR_SHIFT >= self.task_priority.get() {
+                            // Lets nothing through, so it needs no lock (`TaskPriority`).
+                            self.task_priority.set((v as u8) << CR8_TPR_SHIFT);
                         } else {
                             let mut devices = self.dev.lock();
                             let lapic = devices.lapic_mut();

@@ -619,7 +619,7 @@ pub(crate) const MODRM_RDPKRU: u8 = 0xee;
 const MOV_FROM_CR: u16 = 0x120;
 const MOV_TO_CR: u16 = 0x122;
 const CR3: u8 = 3;
-const CR8: u8 = 8;
+pub(crate) const CR8: u8 = 8;
 /// CR0, CR2, CR3 and CR4, whose reads the native generators lower.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) const PLAIN_CONTROL_REGISTERS: [u8; 4] = [0, 2, CR3, 4];

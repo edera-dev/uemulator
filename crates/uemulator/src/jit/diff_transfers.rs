@@ -400,3 +400,211 @@ fn resume_flag_survives_an_iretq_the_deadline_stops_at() {
         assert_eq!(h.cpu.gpr[R12], 0);
     }
 }
+
+mod task_priority {
+    use super::*;
+    use crate::dev::apic::{DELIVERY_FIXED, Interrupt, Lapic};
+    use crate::snapshot::{MemorySnapshot, Reader, Snapshot as _, Writer};
+
+    const REG_TPR: u32 = 0x80;
+    const REG_SPURIOUS: u32 = 0xf0;
+    const APIC_SOFTWARE_ENABLE: u32 = 1 << 8;
+    const MSR_APIC_BASE: u32 = 0x1b;
+    const MSR_X2APIC_TPR: u32 = 0x808;
+    const APIC_BASE_X2APIC: u64 = 1 << 10;
+    const APIC_BASE_ENABLE: u64 = 1 << 11;
+    const APIC_TPR_ADDRESS: u64 = 0xfee0_0000 + REG_TPR as u64;
+
+    // mov rbx, cr8; hlt
+    const READ: &[u8] = &[0x44, 0x0f, 0x20, 0xc3, HLT];
+
+    fn enabled_apic(h: &mut Harness) {
+        h.cpu
+            .dev
+            .lapic_mut()
+            .write_register(REG_SPURIOUS, APIC_SOFTWARE_ENABLE | 0xff, 0)
+            .unwrap();
+    }
+
+    /// What `mov rbx, cr8` reads now.
+    fn cr8(h: &mut Harness) -> u64 {
+        h.cpu.halted = false;
+        h.cpu.rip = CODE_BASE;
+        h.cpu.gpr[RBX] = u64::MAX;
+        assert_eq!(h.run(10), Stop::Halted);
+        h.cpu.gpr[RBX]
+    }
+
+    #[test]
+    fn cr8_reads_what_every_writer_of_the_register_left() {
+        for jit in [false, true] {
+            let mut h = Harness::new(READ);
+            if jit && !h.enable_jit() {
+                return;
+            }
+            enabled_apic(&mut h);
+            assert_eq!(cr8(&mut h), 0);
+            // The APIC page.
+            h.cpu.write(APIC_TPR_ADDRESS, 4, 0x75).unwrap();
+            assert_eq!(cr8(&mut h), 7);
+            // The x2APIC MSR.
+            let base = h.cpu.rdmsr(MSR_APIC_BASE).unwrap();
+            h.cpu.wrmsr(MSR_APIC_BASE, base | APIC_BASE_X2APIC).unwrap();
+            h.cpu.wrmsr(MSR_X2APIC_TPR, 0x93).unwrap();
+            assert_eq!(cr8(&mut h), 9);
+            // An INIT, and turning the APIC off, reset it.
+            h.cpu.dev.lapic_mut().init_reset();
+            assert_eq!(cr8(&mut h), 0);
+            h.cpu.wrmsr(MSR_X2APIC_TPR, 0xa0).unwrap();
+            h.cpu
+                .wrmsr(MSR_APIC_BASE, base & !APIC_BASE_ENABLE)
+                .unwrap();
+            assert_eq!(cr8(&mut h), 0);
+            h.cpu.wrmsr(MSR_APIC_BASE, base).unwrap();
+            // And it is still the register the APIC compares with.
+            h.cpu.task_priority.set(0xb0);
+            assert_eq!(h.cpu.dev.lapic().tpr(), 0xb0);
+        }
+    }
+
+    #[test]
+    fn a_restored_task_priority_reaches_cr8() {
+        let mut h = Harness::new(READ);
+        h.enable_jit();
+        // `Devices` saves its local APICs as a list and loads them in place.
+        let mut saved = vec![Lapic::new(0)];
+        saved[0].set_tpr(0x60);
+        let mut sink = MemorySnapshot::default();
+        let mut writer = Writer::new(&mut sink);
+        saved.save(&mut writer).unwrap();
+        writer.finish().unwrap();
+        let mut lapics = vec![Lapic::new(0)];
+        core::mem::swap(h.cpu.dev.lapic_mut(), &mut lapics[0]);
+        let mut source = MemorySnapshot::new(sink.bytes);
+        lapics.load(&mut Reader::new(&mut source)).unwrap();
+        core::mem::swap(h.cpu.dev.lapic_mut(), &mut lapics[0]);
+        assert_eq!(cr8(&mut h), 6);
+        assert_eq!(h.cpu.dev.lapic().tpr(), 0x60);
+    }
+
+    #[test]
+    fn moves_to_cr8_check_reserved_bits_and_the_privilege_level() {
+        // mov cr8, rax; hlt
+        const WRITE: &[u8] = &[0x44, 0x0f, 0x22, 0xc0, HLT];
+        const VECTOR_GP: u8 = 13;
+        for jit in [false, true] {
+            for (value, tpr) in [
+                (0, Some(0)),
+                (3, Some(0x30)),
+                (15, Some(0xf0)),
+                (16, None),
+                (1 << 63, None),
+            ] {
+                let mut h = Harness::new(WRITE);
+                if jit && !h.enable_jit() {
+                    return;
+                }
+                // Reads as CR8 = 3; writing 3 clears the low bits.
+                h.cpu.task_priority.set(0x35);
+                h.cpu.gpr[RAX] = value;
+                let stop = h.run(10);
+                match tpr {
+                    Some(tpr) => {
+                        assert_eq!(stop, Stop::Halted);
+                        assert_eq!(h.cpu.task_priority.get(), tpr, "jit {jit} cr8 {value}");
+                    }
+                    None => {
+                        assert!(
+                            matches!(
+                                stop,
+                                Stop::Fault {
+                                    vector: VECTOR_GP,
+                                    ..
+                                }
+                            ),
+                            "{stop:?}"
+                        );
+                        assert_eq!(h.cpu.task_priority.get(), 0x35);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Raising the priority over a waiting interrupt holds it back; lowering it again ends the
+    /// block, so the interrupt is taken right behind the move.
+    #[test]
+    fn a_waiting_interrupt_follows_the_task_priority() {
+        // mov cr8, rax; sti; add r10, 1; mov r12, cr8; mov cr8, rcx; add r13, 1; ud2
+        const KERNEL: &[u8] = &[
+            0x44, 0x0f, 0x22, 0xc0, 0xfb, 0x49, 0x83, 0xc2, 0x01, 0x45, 0x0f, 0x20, 0xc4, 0x44,
+            0x0f, 0x22, 0xc1, 0x49, 0x83, 0xc5, 0x01, 0x0f, 0x0b,
+        ];
+        const BEHIND_THE_LOWERING: u64 = KERNEL_CODE + 17;
+        const VECTOR: u8 = 0x51;
+        const R13: usize = 13;
+        for jit in [false, true] {
+            let Some(mut h) = rig(&[HLT], KERNEL, jit) else {
+                return;
+            };
+            enabled_apic(&mut h);
+            set_gate(&mut h, VECTOR, Gate::interrupt(EXPECTED_HANDLER));
+            let enter = |h: &mut Harness| {
+                enter_kernel(h, 0);
+                h.cpu.gpr[RAX] = 9;
+                h.cpu.gpr[RCX] = 0;
+            };
+            for _ in 0..3 {
+                enter(&mut h);
+                let reason = h.cpu.run();
+                assert!(matches!(reason, crate::ExitReason::Shutdown), "{reason:?}");
+            }
+            enter(&mut h);
+            h.cpu.dev.lapic_mut().accept_addressed(&Interrupt {
+                vector: VECTOR,
+                delivery_mode: DELIVERY_FIXED,
+                logical: false,
+                level_triggered: false,
+                destination: 0,
+            });
+            let reason = h.cpu.run();
+            assert!(
+                matches!(reason, crate::ExitReason::Reset),
+                "jit {jit}: {reason:?}"
+            );
+            assert_eq!(h.cpu.gpr[R12], 9, "jit {jit}");
+            assert_eq!(h.cpu.gpr[R13], 0, "jit {jit}");
+            let stack = STACK_FRAME + h.cpu.gpr[RSP] - (KERNEL_STACK - PAGE);
+            assert_eq!(
+                read_frame(&h, stack, false).rip,
+                BEHIND_THE_LOWERING,
+                "jit {jit}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn raising_and_reading_cr8_run_without_the_interpreter() {
+        // mov ecx, 100; l: mov cr8, rax; mov rbx, cr8; dec ecx; jnz l; hlt
+        const LOOP: &[u8] = &[
+            0xb9, 0x64, 0x00, 0x00, 0x00, 0x44, 0x0f, 0x22, 0xc0, 0x44, 0x0f, 0x20, 0xc3, 0xff,
+            0xc9, 0x75, 0xf4, HLT,
+        ];
+        let mut h = Harness::new(LOOP);
+        if !h.enable_jit() {
+            return;
+        }
+        h.cpu.gpr[RAX] = 5;
+        h.cpu.helper_histogram = Some(Default::default());
+        assert_eq!(h.run(10_000), Stop::Halted);
+        assert_eq!(h.cpu.gpr[RBX], 5);
+        let histogram = h.cpu.helper_histogram.as_ref().unwrap();
+        for instruction in [[0x44, 0x0f, 0x22, 0xc0], [0x44, 0x0f, 0x20, 0xc3]] {
+            let key = crate::cpu::decode::decode(&instruction)
+                .unwrap()
+                .histogram_key();
+            assert_eq!(histogram.get(&key), None, "{instruction:x?}");
+        }
+    }
+}

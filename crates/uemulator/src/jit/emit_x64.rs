@@ -55,6 +55,7 @@ use crate::cpu::decode::{CodeMode, Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::flags::{
     AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, RF, SZP_CF_OF_SRC_CF_BIT, SZP_CF_OF_SRC_OF_BIT, VM, ZF,
 };
+use crate::cpu::sys::{CR8_MASK, CR8_TPR_SHIFT};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{
     CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, SEG_FS, SEG_GS, Seg, TLB_ENTRIES_PER_MODE,
@@ -543,6 +544,7 @@ const KGSBASE: i32 = offset_of!(Cpu, kgsbase) as i32;
 const CPL: i32 = offset_of!(Cpu, cpl) as i32;
 /// `Cpu::tlb_holds_ac_translations`: inline `clac` hands over to the interpreter while it is set
 /// (`Cpu::forget_ac_translations`).
+const TASK_PRIORITY_ADDRESS: i32 = offset_of!(Cpu, task_priority_address) as i32;
 const TLB_ACTIVE_BASE: i32 = offset_of!(Cpu, tlb_active_base) as i32;
 const TLB_HOLDS_AC: i32 = offset_of!(Cpu, tlb_holds_ac_translations) as i32;
 const SHADOW_STACK_ON: i32 = offset_of!(Cpu, shadow_stack_on) as i32;
@@ -3468,16 +3470,43 @@ impl<'a> Gen<'a> {
         true
     }
 
-    /// mov from CR0, CR2, CR3 or CR4 in 64-bit code. Above CPL 0 (#GP) and in an SVM guest (its
+    /// mov from CR0, CR2, CR3, CR4 or CR8 in 64-bit code. Above CPL 0 (#GP) and in an SVM guest (its
     /// host may intercept it) the interpreter runs it.
     fn read_control_register(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         self.a.cmp_m8_imm(mem(CPU, CPL), 0);
         self.a.jcc(NE, slow);
         self.exit_to_interpreter_in_svm_guest(slow);
-        self.a
-            .ld(VALUE, mem(CPU, control_register_offset(insn.reg) as i32));
+        if insn.reg == CR8 {
+            self.a.ld(VALUE, mem(CPU, TASK_PRIORITY_ADDRESS));
+            self.a.ld_ext(VALUE, mem(VALUE, 0), 1, false);
+            self.a.shift_ri(SHR, VALUE, CR8_TPR_SHIFT as u8, false);
+        } else {
+            self.a
+                .ld(VALUE, mem(CPU, control_register_offset(insn.reg) as i32));
+        }
         self.st_gpr(insn.rm, VALUE);
+        self.a.bind(resume);
+        self.live = false;
+    }
+
+    /// mov to CR8 in 64-bit code that keeps or raises the task priority. Lowering it goes to the
+    /// interpreter, which stops the block if that lets an interrupt through, and so do reserved
+    /// bits (#GP), CPL above 0 and an SVM guest (an intercept or the virtual TPR).
+    fn write_task_priority(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
+        self.a.cmp_m8_imm(mem(CPU, CPL), 0);
+        self.a.jcc(NE, slow);
+        self.exit_to_interpreter_in_svm_guest(slow);
+        self.ld_gpr(VALUE, insn.rm);
+        self.a.alu_ri(CMP, VALUE, CR8_MASK as i32 + 1, true);
+        self.a.jcc(AE, slow);
+        self.a.shift_ri(SHL, VALUE, CR8_TPR_SHIFT as u8, false);
+        self.a.ld(ADDR, mem(CPU, TASK_PRIORITY_ADDRESS));
+        self.a.ld_ext(OPERAND, mem(ADDR, 0), 1, false);
+        self.a.alu_rr(CMP, VALUE, OPERAND, false);
+        self.a.jcc(B, slow);
+        self.a.st(mem(ADDR, 0), VALUE, 1);
         self.a.bind(resume);
         self.live = false;
     }
@@ -4689,11 +4718,14 @@ impl<'a> Gen<'a> {
                 store = self.pushf(insn_index, rip);
             }
             0xfb if !insn.lock => self.sti(insn_index, next, rip),
-            // mov r64, cr0/cr2/cr3/cr4
+            0x122 if insn.mode == CodeMode::Long64 && !insn.lock && insn.reg == CR8 => {
+                self.write_task_priority(&insn, insn_index, rip)
+            }
+            // mov r64, cr0/cr2/cr3/cr4/cr8
             0x120
                 if insn.mode == CodeMode::Long64
                     && !insn.lock
-                    && PLAIN_CONTROL_REGISTERS.contains(&insn.reg) =>
+                    && (insn.reg == CR8 || PLAIN_CONTROL_REGISTERS.contains(&insn.reg)) =>
             {
                 self.read_control_register(&insn, insn_index, rip)
             }

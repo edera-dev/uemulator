@@ -4,7 +4,10 @@
 //!
 //! SDM vol. 3 chapter 12 (Intel) and AMD APM vol. 2 chapter 16 describe the same register
 //! file; QEMU's `hw/intc/apic.c` is the behavioral reference for what guests actually rely on.
-use crate::snapshot::Snapshot;
+use core::sync::atomic::{AtomicU8, Ordering};
+
+use crate::snapshot::{Reader, Snapshot, SnapshotError, Writer};
+use crate::sync::Arc;
 
 pub(crate) const APIC_DEFAULT_BASE: u64 = 0xfee0_0000;
 pub(crate) const APIC_MMIO_SIZE: u64 = 0x1000;
@@ -169,6 +172,43 @@ pub(crate) struct Ipi {
     pub shorthand: u32,
 }
 
+/// The task priority register, which its processor shares: CR8 is bits 7:4 of it, and Windows moves
+/// CR8 around every spin lock. The processor reads it, and raises it, without the device lock
+/// (`Cpu::mov_cr_dr`, the generators' `mov` to and from CR8); a raise can only make a request
+/// this APIC has reported undeliverable, and everyone who acts on a report asks again
+/// (`Devices::interrupt_ack`). Every other write holds the lock. One cell per processor for the
+/// machine's lifetime, so there is no copy to keep in step: a reset of the APIC stores to it.
+#[derive(Clone, Default)]
+pub(crate) struct TaskPriority(Arc<AtomicU8>);
+
+impl TaskPriority {
+    pub fn get(&self) -> u8 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn set(&self, priority: u8) {
+        self.0.store(priority, Ordering::Relaxed);
+    }
+
+    /// Where generated code finds the byte. Valid as long as any clone lives.
+    pub fn address(&self) -> u64 {
+        self.0.as_ptr() as usize as u64
+    }
+}
+
+impl Snapshot for TaskPriority {
+    fn save(&self, w: &mut Writer<'_>) -> Result<(), SnapshotError> {
+        self.get().save(w)
+    }
+
+    fn load(&mut self, r: &mut Reader<'_>) -> Result<(), SnapshotError> {
+        let mut priority = 0u8;
+        priority.load(r)?;
+        self.set(priority);
+        Ok(())
+    }
+}
+
 #[derive(Snapshot)]
 pub(crate) struct Lapic {
     /// IA32_APIC_BASE.
@@ -176,7 +216,7 @@ pub(crate) struct Lapic {
     /// The APIC id the processor was created with, which a software reset must keep.
     reset_id: u32,
     id: u32,
-    tpr: u8,
+    tpr: TaskPriority,
     ldr: u32,
     dfr: u32,
     svr: u32,
@@ -239,7 +279,7 @@ impl Lapic {
             base: APIC_DEFAULT_BASE | APIC_BASE_ENABLE | if id == 0 { APIC_BASE_BSP } else { 0 },
             reset_id: id,
             id,
-            tpr: 0,
+            tpr: TaskPriority::default(),
             ldr: 0,
             dfr: DFR_FLAT,
             svr: SVR_RESET,
@@ -311,9 +351,12 @@ impl Lapic {
     fn software_reset(&mut self) {
         let base = self.base;
         let id = self.id;
+        let task_priority = self.tpr.clone();
+        task_priority.set(0);
         *self = Lapic::new(self.reset_id);
         self.base = base;
         self.id = id;
+        self.tpr = task_priority;
     }
 
     /// INIT: every register goes back to its reset value except the APIC id and the base MSR
@@ -369,17 +412,21 @@ impl Lapic {
     }
 
     pub fn tpr(&self) -> u8 {
-        self.tpr
+        self.tpr.get()
+    }
+
+    pub fn task_priority(&self) -> TaskPriority {
+        self.tpr.clone()
     }
 
     /// CR8 holds TPR[7:4].
     pub fn set_tpr(&mut self, tpr: u8) {
-        self.tpr = tpr;
+        self.tpr.set(tpr);
     }
 
     fn processor_priority(&self) -> u8 {
         let in_service = highest(&self.isr).unwrap_or(0) & 0xf0;
-        (self.tpr & 0xf0).max(in_service)
+        (self.tpr() & 0xf0).max(in_service)
     }
 
     /// What a lowest-priority interrupt compares: the processor priority raised by the highest
@@ -647,7 +694,7 @@ impl Lapic {
                 }
             }
             REG_VERSION => VERSION_VALUE,
-            REG_TPR => self.tpr as u32,
+            REG_TPR => self.tpr() as u32,
             REG_APR => self.processor_priority() as u32,
             REG_PPR => self.processor_priority() as u32,
             REG_RRD => 0,
@@ -693,7 +740,7 @@ impl Lapic {
                     return Err(());
                 }
             }
-            REG_TPR => self.tpr = value as u8,
+            REG_TPR => self.tpr.set(value as u8),
             REG_EOI => effect.eoi_vector = self.eoi(),
             REG_LDR => {
                 if self.x2apic() {

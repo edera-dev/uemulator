@@ -49,7 +49,7 @@ pub(crate) mod smp;
 mod smp_tests;
 mod sse;
 mod svm;
-mod sys;
+pub(crate) mod sys;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod vcpus;
@@ -866,6 +866,12 @@ pub(crate) struct Cpu {
     pub pages_with_code: Vec<u32>,
     #[snapshot(skip)]
     pub dev: DevHandle,
+    /// This vCPU's local APIC's task priority register, shared with the APIC (which saves it).
+    #[snapshot(skip)]
+    pub task_priority: crate::dev::apic::TaskPriority,
+    /// `task_priority.address()`, for generated code.
+    #[snapshot(skip)]
+    pub task_priority_address: u64,
     /// Present when the machine boots a disk's boot sector: the BIOS services run as host code
     /// (`bios.rs`).
     #[cfg(not(freestanding))]
@@ -1181,6 +1187,7 @@ impl Cpu {
         // above 4 GiB ends, zero when there is none (APM vol. 2 sec. 7.9.1).
         let top_of_memory = crate::ram::low_ram_end(ram_bytes as u64);
         let top_of_high_memory = crate::ram::high_ram_end(ram_bytes as u64);
+        let task_priority = dev.lock().lapic().task_priority();
         // A secondary vCPU gets its decode cache from the scheduler.
         let has_machine_state = with_decode_cache;
         let flat = |sel: u16, flags: u32| Seg {
@@ -1313,6 +1320,8 @@ impl Cpu {
             page_has_code,
             pages_with_code: Vec::new(),
             dev,
+            task_priority_address: task_priority.address(),
+            task_priority,
             #[cfg(not(freestanding))]
             bios: None,
             icount: 0,
@@ -3326,15 +3335,6 @@ mod cpu_tests {
             h.cpu.gpr[GPR_RSP] = rsp;
             h.cpu.step().unwrap();
             assert!(!h.cpu.nmi_blocked);
-        }
-
-        #[test]
-        fn cr8_reads_and_writes_the_apic_task_priority() {
-            let mut h = enabled_apic();
-            h.cpu.dev.lapic_mut().set_tpr(0x70);
-            // mov rax, cr8
-            let value = (h.cpu.dev.lapic().tpr() >> 4) as u64;
-            assert_eq!(value, 7);
         }
     }
 
