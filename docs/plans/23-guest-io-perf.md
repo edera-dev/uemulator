@@ -1,6 +1,6 @@
 # Guest-visible performance: syscalls, memory, disk, network
 
-**Status:** implemented: two rounds of measurements and fixes, and a third that checks the move of usernet's protocol code into the library; "What bounds the rest, and what is left" lists the open items.
+**Status:** implemented: two rounds of measurements and fixes, a third that checks the move of usernet's protocol code into the library, and a fourth on the kernel's entry and exit instructions; "What bounds the rest, and what is left" lists the open items.
 
 Round 1 (2026-10-31). Measured from inside an Alpine guest (`quick create perf-test --install alpine`, installed to disk, logs in as root by itself) with the tools in `hack/perf/guest/`:
 
@@ -96,12 +96,31 @@ Two runs before this one, on a busier host (two other processes at 100% CPU), ga
 
 `sample` during repeated `ubench net` runs: the usernet worker waits in `poll(2)` 79% of the time before and 81% after. The rest is `sendto` and `recvfrom`; the gateway's own code (`poll`, `remote_data`, frame building) is about 2% of the worker's samples.
 
+## Round 4: the kernel's entry and exit instructions
+
+2026-12-21, M5 Max, one vCPU. In a `getppid` loop only two instructions per system call were still interpreted, `syscall` and `sysret`, and the interpreter was the small part of their cost: each of them, and `sti`, ended its block and went back to the run loop, about 1000 host instructions a trip and three trips a call. Now they go on to the next block through the chain stub unless something is waiting (`Cpu::may_chain`, `06-jit.md`), as do `iretq`, `mov` to cr3, `invlpg`, `invlpgb` and `tlbsync`; reads of cr0, cr2, cr3, cr4 and cr8 are compiled on the native backends. SVM guests, lockstep verification, a debugger, TF and breakpoints, a mode change (`sysretl`) and anything deliverable still go through the run loop.
+
+Host instructions and cycles per operation from the emulator process's counters, medians of 2 interleaved rounds (5 for the last row). The host was heavily loaded, so times are left out; the instruction counts moved by at most 5% between rounds of one binary:
+
+| operation | instructions before | after | | cycles |
+|---|---:|---:|---:|---:|
+| `getppid` | 6264 | 4305 | 0.69x | 0.65x |
+| 1-byte `read` + `write` | 7956 | 6010 | 0.76x | 0.72x |
+| first touch of a page | 52755 | 50749 | 0.96x | 0.95x |
+| pipe round trip between two processes | 175.7K | 162.6K | 0.93x | 0.91x |
+| `fork` + `wait` | 1.58M | 1.45M | 0.92x | 0.79x |
+| shell `fork` + `exec` | 11.2M | 10.9M | 0.97x | 0.98x |
+| `rdfsbase` + `wrfsbase` | 878 | 916 | 1.04x | 1.01x |
+| `shell-fork-exec` of plan 45, whole row | 17.2G | 16.3G | 0.95x | 0.91x |
+
+About 84% of the shell's time is generated code, which bounds what this path can give it. Tried and dropped: filling the exec TLB for the target in `may_chain`, which cost about 200 host instructions a system call and saved none. What still ends in the run loop there: the event deadline every 4096 instructions, blocks that straddle a page, and exec TLB misses at the chain stub.
+
 ## What bounds the rest, and what is left
 
 - **Random 4K disk I/O is guest CPU.** In `randread` the vCPU thread spends about 94% in guest code (block layer, ext4, interrupt path) and about 6% in the host `pread`. Device-side changes cannot move it; general JIT speed (plan 20's register pinning, built for aarch64 in its round 8b; this benchmark was not rerun) would.
 - **Sequential writes end in the guest's FLUSH, which `sync_data` turns into `F_FULLFSYNC` on macOS** (about an eighth of the emulator thread's samples in the disk run). Durable across host power loss, and the reason write throughput is about half of read. A per-disk opt-out (like QEMU's `cache=unsafe`) would be the user's call; not done.
 - **Bulk TCP through usernet is now one 64 KiB window per round trip.** 652 MB/s down and 748 MB/s up are about 10-11K windows per second, the same rate as 1-byte request/response (9.9K/s). Each direction waits a full round trip per 16-bit window, since the gateway's SYN-ACK carries no window scale option. Window scaling (RFC 7323) in the gateway is the next step: advertise a scale in the SYN-ACK, accept the guest's, and let `to_remote` and the in-flight data grow past 64 KiB. Not profiled this round.
-- **Supervisor accesses to user pages are never cached while SMAP is on**, so every `copy_to_user`/`copy_from_user` access walks the page tables (`Cpu::translate` is the top emulator function in the syscall profiles). A TLB half for "CPL 0 with AC set" would fix it, but every EFLAGS.AC writer (popf, iret, sysret, interrupt delivery, the inline `stac`/`clac`) would have to switch `tlb_active_base`, and a miss there silently weakens the guest's SMAP.
-- Still through the interpreter on the syscall path: `syscall`, `sysret`, `sti` and `rdtsc` (one each per syscall). `rdtsc` costs a `clock_gettime` per read.
+- Supervisor accesses to user pages under SMAP used to walk the page tables every time. They are cached since plan 44: `Cpu::translate` keeps such a translation while EFLAGS.AC is set and records its slot (`Cpu::tlb_needs_ac`), and whatever clears AC empties those slots (`Cpu::forget_ac_translations`).
+- The syscall path itself: `rdtsc`, `swapgs` and `popf` are compiled, and round 4 above took the run loop out of `syscall`, `sysret`, `iretq` and `sti`. `rdtsc` still costs a `clock_gettime` per read.
 - With four vCPUs, random 4K disk I/O is less than half the one-vCPU rate (13K against 29K IOPS) before and after this round: the completion interrupt and the wakeup of the waiting task cross vCPU threads. Not looked into.
 - `--verify` used to diverge with a NIC: the twin's NIC had an empty `NetHandle`, which declared no offloads (a divergence at the driver's feature read with usernet) and never got a frame (one at the first receive interrupt). The twin's handle now comes from `NetHandle::verify_twin`: the same offloads, and a copy of every frame the main device takes, made when it takes it (the main CPU services its devices first in lockstep). Unit-tested on the handles (`the_twin_nic_offers_the_main_ones_offloads_and_gets_each_frame_it_takes`); not yet checked on a real kernel with the network up. Typed input still reaches only the main CPU's console.

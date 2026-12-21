@@ -64,7 +64,7 @@ Guest samples of that serial phase (7 to 27 s, both vCPUs): 44% idle (`sti; hlt`
 What is left, largest first, for the ISO boot:
 
 - **One vCPU's compiled-code speed** in the kernel's serial start. No single instruction stands out any more; `sha256rnds2` still goes through `helper_whole_vector` (fusing the round pair into `sha256h`/`sha256h2` on aarch64 is round 4's open item and would land in `CI.dll`'s hashing), and the lazy-flag helpers are the largest named host functions.
-- **mov to and from CR8** (about 120k a second): Windows raises and lowers the IRQL with it around every spin lock. Since the second round below, a CR8 move in 64-bit code no longer ends its block (a lowering that lets a waiting interrupt through stops the block right after it), but the interpreter still runs the move: it reads or writes the local APIC's TPR under the device lock. Compiling it would need a copy of the TPR in `Cpu` that every TPR write (CR8, the APIC page, the x2APIC MSR, INIT, a snapshot) keeps current.
+- **mov to and from CR8** (about 120k a second): Windows raises and lowers the IRQL with it around every spin lock. Since the second round below, a CR8 move in 64-bit code no longer ends its block (a lowering that lets a waiting interrupt through stops the block right after it), and reads and raises are now compiled on the native backends. The register itself is shared between the local APIC and its vCPU (`dev::apic::TaskPriority`), so there is no copy for the other writers (the APIC page, the x2APIC MSR, INIT, a snapshot) to keep current. A read or a raise takes no device lock, since a raise can only hold interrupts back; a lowering still goes through the interpreter and the lock, and stops the block if it lets an interrupt through. A loop of one read, one raise and one lowering went from 1453 to 601 host instructions a round with one vCPU and from 1940 to 763 with two (M5 Max); not measured on a Windows guest.
 - **Page-straddling blocks** go back to the run loop on the native backends (`Jit::lookup_straddler`; the WebAssembly chain stub already enters them after checking the second page's exec TLB entry, `13-web.md`). 11% of the GDB samples stopped within 16 bytes of a page's end (0.4% would be uniform), the hottest `CI.dll` spot among them, but those samples are over-counted by construction: a straddler comes back to the run loop every pass, which is where a stop is noticed. So they are frequent; what they cost is small by the host profile, `lookup_straddler` 0.6% of the named busy samples.
 - `repe cmpsb` that runs past a page or the inline window (1.9M), `wrmsr` (0.5M, the x2APIC's EOI and timer), `stmxcsr` (0.5M).
 
@@ -116,7 +116,7 @@ A quick machine keeps its persistent JIT cache on by default (`40-jit-persistenc
 What is left, largest first, for an installed system's first boot:
 
 - **The code buffer's size**: 960 MiB is worth about 40 s of 320, for about 1 GiB more resident memory on a guest that fills it. It stays at 480 MiB for now, by choice; a larger one would first need the UEFI app's up-front allocation and Windows' commit (above) dealt with.
-- **mov to and from CR8**, still the most frequent fallback (see the ISO list).
+- **mov to CR8 that lowers it**: reads and raises are compiled since (see the ISO list).
 - `addps` and friends under a clear precision flag; `roundps` and `pblendvb`.
 - The everyday boot of a finished install, with `svm exits` measured again there.
 
