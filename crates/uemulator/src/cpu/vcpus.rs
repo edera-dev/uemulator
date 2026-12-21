@@ -221,15 +221,17 @@ impl VcpuLinks {
         })
     }
 
-    /// Replaces the device bits of vCPU `index` with `bits` and wakes it if one is new. Called
-    /// from the device model under the device lock.
-    pub fn publish_device_bits(&self, index: usize, bits: u32) {
+    /// Replaces the device bits of vCPU `index` with `bits`; true if one is new and the vCPU has
+    /// to be woken (`wake_vcpu`), which the caller does after releasing the device lock it calls
+    /// this under.
+    #[must_use]
+    pub fn publish_device_bits(&self, index: usize, bits: u32) -> bool {
         let link = &self.links[index];
         let mut current = link.attention.load(Ordering::Relaxed);
         loop {
             let updated = (current & !ATTENTION_DEVICE_MASK) | bits;
             if updated == current {
-                return;
+                return false;
             }
             match link.attention.compare_exchange_weak(
                 current,
@@ -241,9 +243,11 @@ impl VcpuLinks {
                 Err(seen) => current = seen,
             }
         }
-        if bits & !(current & ATTENTION_DEVICE_MASK) != 0 {
-            link.waker.wake();
-        }
+        bits & !(current & ATTENTION_DEVICE_MASK) != 0
+    }
+
+    pub fn wake_vcpu(&self, index: usize) {
+        self.links[index].waker.wake();
     }
 
     /// Records when vCPU `index`'s local APIC timer fires next. Called from the device model
@@ -269,6 +273,28 @@ impl VcpuLinks {
         {
             self.device_waker.wake();
         }
+    }
+
+    /// Makes the device thread tick again now, or as soon as it is done with the tick it is on: a
+    /// disk's worker has something for it to complete. Not `poke_device_thread`, which does
+    /// nothing in the second case.
+    pub fn wake_device_thread(&self) {
+        self.device_waker.wake();
+    }
+
+    #[cfg(test)]
+    pub fn register_device_thread(&self) {
+        self.device_waker.register_current();
+    }
+
+    #[cfg(test)]
+    pub fn set_device_sleeping(&self) {
+        self.device_sleeping.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn device_is_sleeping(&self) -> bool {
+        self.device_sleeping.load(Ordering::SeqCst)
     }
 
     /// Records that the machine ends with `reason` (the first reason wins) and tells everyone.
@@ -1077,6 +1103,17 @@ pub(crate) fn run_threaded(
         links.device_sleeping.store(false, Ordering::SeqCst);
     }
     let reason = links.exit_reason();
+    // Disk requests still on a worker finish now, completions and all: the guest may be suspended
+    // here and has to find them when it runs again.
+    device_handle.lock().settle_disks();
+    let now = wall.as_ref().map_or(0, WallClock::elapsed_ns);
+    let written_code_pages = {
+        let mut mem = GuestMem::for_pages(&mut ram, &flags)
+            .with_code_write_barrier(Some(&links.dma_in_flight));
+        device_handle.lock().tick(now, &mut mem);
+        mem.code_pages_written
+    };
+    links.finish_device_writes(written_code_pages, device_jit.as_deref(), &flags);
     device_handle.lock().detach_links();
     let mut results = results.lock().unwrap();
     let mut finished: Vec<Cpu> = results.drain(..).flatten().map(|cpu| *cpu).collect();
@@ -1238,6 +1275,34 @@ mod tests {
         assert!(began.elapsed() >= Duration::from_millis(40), "woke early");
     }
 
+    /// The run would get there without the wake-up too, a `HALTED_SLEEP` later, so nothing but
+    /// this notices a lost one.
+    #[test]
+    fn releasing_the_device_lock_wakes_the_halted_vcpu_it_has_an_interrupt_for() {
+        const FAR_LONGER_THAN_A_WAKE_UP: Duration = Duration::from_secs(20);
+        let (harness, links, now) = threaded_vcpu_with_a_timer();
+        let (parked, ready) = std::sync::mpsc::channel();
+        let halted = std::thread::spawn({
+            let links = links.clone();
+            move || {
+                links.links[0].waker.register_current();
+                parked.send(()).unwrap();
+                let began = std::time::Instant::now();
+                while links.links[0].attention.load(Ordering::SeqCst) & ATTENTION_IRQ == 0 {
+                    Waker::wait(FAR_LONGER_THAN_A_WAKE_UP);
+                }
+                began.elapsed()
+            }
+        });
+        ready.recv().unwrap();
+        // Most likely parked by now; if not, the wake-up has to stick until it is.
+        std::thread::sleep(Duration::from_millis(20));
+        let due = links.timer_deadline(0).expect("armed");
+        now.store(due, Ordering::SeqCst);
+        harness.cpu.dev.lock().tick_lapic_timer(0, due);
+        assert!(halted.join().unwrap() < FAR_LONGER_THAN_A_WAKE_UP);
+    }
+
     #[test]
     fn local_apic_accesses_leave_the_device_thread_asleep_and_port_accesses_wake_it() {
         let (mut harness, links, _now) = threaded_vcpu_with_a_timer();
@@ -1270,7 +1335,7 @@ mod tests {
     fn a_pending_startup_ipi_is_not_a_dead_guest_even_before_its_vcpu_notices() {
         let links = VcpuLinks::new(2);
         all_halted(&links);
-        links.publish_device_bits(1, ATTENTION_START);
+        assert!(links.publish_device_bits(1, ATTENTION_START));
         assert!(!links.all_dead(), "the parked vCPU is about to start");
     }
 
@@ -1479,7 +1544,7 @@ mod tests {
     fn a_pending_nmi_is_not_a_dead_guest() {
         let links = VcpuLinks::new(2);
         all_halted(&links);
-        links.publish_device_bits(0, ATTENTION_NMI);
+        assert!(links.publish_device_bits(0, ATTENTION_NMI));
         assert!(!links.all_dead());
     }
 }

@@ -1,11 +1,12 @@
 use super::ahci::function::AhciFunction;
 use super::data_fabric::{self, RootComplex};
+use super::disk_port::JobNotifier;
 use super::e1000e::function::E1000eFunction;
 use super::fch;
 use super::guestmem::GuestMem;
 use super::ide;
 use super::iommu::{self, InterruptRequest, Iommu};
-use super::nvme::function::NvmeFunction;
+use super::nvme::{Nvme, function::NvmeFunction};
 use super::passthrough::{GuestRamRegion, PassthroughBar, PassthroughDevice, PassthroughFunction};
 use super::pci_topology::{self, EmulatedBridge, Topology, WINDOW_ALIGNMENT};
 use super::size_mask;
@@ -642,9 +643,9 @@ impl PciHost {
             .iter_mut()
             .filter_map(|function| function.transport.dev.block_backend())
             .chain(
-                self.nvme.iter_mut().map(|nvme| {
-                    nvme.disk_mut().backend.as_mut() as &mut dyn crate::disk::BlockBackend
-                }),
+                self.nvme
+                    .iter_mut()
+                    .filter_map(|nvme| nvme.controller().disk_port().backend_mut()),
             )
             .chain(
                 self.ahci
@@ -679,7 +680,9 @@ impl PciHost {
             .iter_mut()
             .try_for_each(|function| function.transport.dev.flush_storage())?;
         self.nvme.iter_mut().try_for_each(|nvme| {
-            nvme.disk_mut()
+            nvme.controller()
+                .disk_port()
+                .disk()
                 .backend
                 .flush()
                 .map_err(|error| format!("NVMe disk: {error}"))
@@ -690,15 +693,41 @@ impl PciHost {
         }
     }
 
+    /// Lets the virtio and NVMe disks run slow requests on worker threads, which call `notifier`
+    /// when `poll_collecting` has one to complete; `None` ends the workers.
+    pub fn set_disk_notifier(&mut self, notifier: Option<JobNotifier>) {
+        for function in &mut self.funcs {
+            function.transport.dev.set_disk_notifier(notifier.clone());
+        }
+        for function in &mut self.nvme {
+            function
+                .controller()
+                .disk_port()
+                .set_notifier(notifier.clone());
+        }
+    }
+
+    pub fn settle_disks(&mut self) {
+        for function in &mut self.funcs {
+            function.transport.dev.settle_disk();
+        }
+        for function in &mut self.nvme {
+            function.controller().disk_port().settle();
+        }
+    }
+
     pub fn restored(&mut self) {
         for function in &mut self.funcs {
-            function.transport.dev.restored();
+            function.transport.restored();
         }
     }
 
     pub fn snapshot_blocker(&self) -> Option<&'static str> {
         if !self.passthrough.is_empty() {
             return Some("a passed-through PCI device, whose state lives in the host's hardware");
+        }
+        if self.nvme.iter().any(NvmeFunction::has_unposted_completions) {
+            return Some("an NVMe completion the guest has left no room for in its queue");
         }
         self.funcs
             .iter()
@@ -749,7 +778,7 @@ impl PciHost {
             .funcs
             .into_iter()
             .filter_map(|function| function.transport.dev.into_disk())
-            .chain(self.nvme.into_iter().map(NvmeFunction::into_disk))
+            .chain(self.nvme.into_iter().filter_map(NvmeFunction::into_disk))
             .chain(ahci_disks)
             .collect();
         let passthrough = self
@@ -1313,6 +1342,20 @@ impl PciHost {
         Some(raise)
     }
 
+    /// Whether a write to `phys_addr` rings a disk's doorbell, which the write itself serves to the
+    /// end: the data is transferred, the completion posted and the interrupt sent.
+    pub fn serves_doorbell_inline(&self, phys_addr: u64) -> bool {
+        self.funcs
+            .iter()
+            .find_map(|f| f.bar0_offset(phys_addr).map(|offset| (f, offset)))
+            .is_some_and(|(f, offset)| f.transport.serves_doorbell_inline(offset))
+            || self
+                .nvme
+                .iter()
+                .find_map(|nvme| nvme.decodes(phys_addr))
+                .is_some_and(Nvme::is_doorbell)
+    }
+
     /// None if the EHCI BAR does not decode `phys_addr`.
     pub fn usb_mmio_read(&mut self, phys_addr: u64, size: u8) -> Option<u32> {
         let usb = self.usb.as_ref()?;
@@ -1415,6 +1458,13 @@ impl PciHost {
             collect_messages(f, messages);
         }
         for function in &mut self.nvme {
+            let line = match iommu {
+                Some(iommu) => {
+                    mem.with_dma(iommu, function.devfn() as u16, |mem| function.poll(mem))
+                }
+                None => function.poll(mem),
+            };
+            raise.extend(line);
             collect_nvme_messages(function, messages);
         }
         for function in &mut self.e1000e {

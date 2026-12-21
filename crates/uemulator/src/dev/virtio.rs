@@ -1,3 +1,4 @@
+use super::disk_port::JobNotifier;
 use super::guestmem::GuestMem;
 use super::msix::{self, MsixEntry};
 #[cfg(freestanding)]
@@ -531,6 +532,12 @@ pub(crate) trait VirtioDev: Send + Snapshot {
     fn poll(&mut self, _queues: &mut [Queue], _mem: &mut GuestMem) -> bool {
         false
     }
+    /// Whether `kick` finishes everything a doorbell asks for, so that nobody has to `poll` the
+    /// device soon after one. A device whose `poll` moves host data into the buffers a doorbell
+    /// just posted (a NIC, a console) must say false.
+    fn kick_leaves_nothing_to_poll(&self) -> bool {
+        false
+    }
     /// True once per device config change; the transport bumps `config_gen` and raises the ISR bit.
     fn config_event(&mut self) -> bool {
         false
@@ -556,6 +563,10 @@ pub(crate) trait VirtioDev: Send + Snapshot {
     fn flush_storage(&mut self) -> Result<(), String> {
         Ok(())
     }
+    /// Where a disk's slow requests may run (`DiskPort::set_notifier`). Only virtio-blk has one.
+    fn set_disk_notifier(&mut self, _notifier: Option<JobNotifier>) {}
+    /// Waits until no request is on the disk's worker; `poll` then completes them.
+    fn settle_disk(&mut self) {}
     /// Why the device's state cannot go into a snapshot, if it cannot: state that lives outside
     /// the emulator (a 3D renderer's contexts).
     fn snapshot_blocker(&self) -> Option<&'static str> {
@@ -631,6 +642,23 @@ impl Transport {
             deferred_kicks: 0,
             defer_kicks: false,
         }
+    }
+
+    /// The state was just restored from a snapshot, perhaps one from before the device had this
+    /// many queues (a virtio disk had one, whatever the vCPUs). The driver in it knows only the
+    /// ones it found then; the rest are there, disabled, for the next one.
+    pub fn restored(&mut self) {
+        let queue_count = self.dev.num_queues();
+        if self.queues.len() < queue_count {
+            let unused = Queue {
+                size: QUEUE_MAX,
+                ..Default::default()
+            };
+            self.queues.resize(queue_count, unused);
+            self.queue_vectors.resize(queue_count, MSI_NO_VECTOR);
+            self.msix_table.resize(queue_count + 1, MsixEntry::RESET);
+        }
+        self.dev.restored();
     }
 
     /// Marks the function as behind an IOMMU, which makes it offer `VIRTIO_F_ACCESS_PLATFORM`.
@@ -852,6 +880,14 @@ impl Transport {
             _ => {}
         }
         false
+    }
+
+    /// Whether the write at `off` is a doorbell `mmio_write` serves completely, leaving nothing
+    /// for the device thread.
+    pub fn serves_doorbell_inline(&self, off: u64) -> bool {
+        !self.defer_kicks
+            && off & !(REGION_SIZE - 1) == NOTIFY_OFFSET
+            && self.dev.kick_leaves_nothing_to_poll()
     }
 
     /// A vector assignment sticks only if the table has that entry; the driver reads the field
@@ -3642,6 +3678,33 @@ mod tests {
         let mut mem = GuestMem::new(&mut ram, &code);
         queue.push_used(&mut mem, 0, 1);
         assert_eq!(mem.code_pages_written, vec![(USED0 >> 12) as usize]);
+    }
+
+    /// A snapshot from before a virtio disk had a queue per vCPU holds one queue and two
+    /// vectors: its driver goes on with those, and the next one finds the others.
+    #[test]
+    fn a_restored_transport_has_every_queue_its_device_offers() {
+        let disk = || crate::disk::Disk::memory(vec![0; 4096]);
+        let block = |cpus| {
+            let dev = crate::dev::vblk::VirtioBlk::new(disk()).with_queue_per_cpu(cpus);
+            Transport::new(Box::new(dev))
+        };
+        let mut old = block(1);
+        old.queues[0].desc = 0x1000;
+        old.queue_vectors[0] = 1;
+        let mut transport = block(4);
+        transport.queues = old.queues;
+        transport.queue_vectors = old.queue_vectors;
+        transport.msix_table = old.msix_table;
+        transport.restored();
+        assert_eq!(transport.queues.len(), 4);
+        assert_eq!(transport.queues[0].desc, 0x1000);
+        assert_eq!(
+            transport.queue_vectors,
+            [1, MSI_NO_VECTOR, MSI_NO_VECTOR, MSI_NO_VECTOR]
+        );
+        assert_eq!(transport.msix_vectors(), 5);
+        assert_eq!(transport.queues[3].size, QUEUE_MAX);
     }
 }
 
