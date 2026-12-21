@@ -1038,11 +1038,19 @@ impl Cpu {
         };
         let dst_pa = self.translate(dst_linear, AccessKind::Write, false)? - below;
         if !backward {
+            let mut limit = (self.gpr[GPR_RCX].min(budget) - elements) * element;
+            // Stop where the copy would read what it wrote (`rereads` below), or all of it would
+            // go through the element loop.
+            if let Some(src_pa) = src_pa
+                && dst_pa > src_pa
+            {
+                limit = limit.min((dst_pa - src_pa).saturating_sub(bytes));
+            }
             let more = self.contiguous_pages_after(
                 dst_linear + bytes,
                 dst_pa + bytes,
                 src_pa.map(|pa| (src_linear + bytes, pa + bytes)),
-                (self.gpr[GPR_RCX].min(budget) - elements) * element,
+                limit,
             );
             bytes += more;
             elements += more / element;
@@ -19333,6 +19341,21 @@ mod rep_slice_tests {
         };
         assert!(dirty(LINEAR));
         assert!(!dirty(LINEAR + PAGE_SIZE));
+    }
+
+    /// A forward copy to a destination a few pages above its source has to re-read what it
+    /// wrote, but only that far on: each host copy stops short of it instead of leaving the whole
+    /// string to the element loop.
+    #[test]
+    fn a_bulk_copy_onto_its_own_source_goes_as_far_as_the_overlap() {
+        const DISTANCE: u64 = 2 * PAGE_SIZE;
+        let mut h = Harness::new(REP_MOVSB);
+        h.cpu.gpr[RSI] = SOURCE;
+        h.cpu.gpr[RDI] = SOURCE + DISTANCE;
+        h.cpu.gpr[RCX] = 4 * DISTANCE;
+        let insn = crate::cpu::decode::decode(&[0xf3, 0xa4, 0x90, 0x90]).unwrap();
+        let done = h.cpu.rep_bulk(&insn, 0xa4, 1, 4 * DISTANCE).unwrap();
+        assert_eq!(done, DISTANCE);
     }
 
     #[test]
