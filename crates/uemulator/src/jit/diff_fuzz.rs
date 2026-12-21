@@ -1291,6 +1291,12 @@ impl Machine {
                 value
             };
         }
+        if config.legacy {
+            // A string destination that runs past 4 GiB is the accepted difference
+            // `straddles_4gib` describes, which also shows in the source page's Accessed bit.
+            const LAST_STRING_ELEMENT: u64 = u32::MAX as u64 - 3;
+            cpu.gpr[RDI] = cpu.gpr[RDI].min(LAST_STRING_ELEMENT);
+        }
         for register in 0..16 {
             cpu.xmm[register] = random_lane(&mut rng);
             cpu.ymm_hi[register] = random_lane(&mut rng);
