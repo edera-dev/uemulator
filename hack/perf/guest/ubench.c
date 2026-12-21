@@ -4,7 +4,7 @@
  *
  *   x86_64-linux-musl-gcc -O2 -static -o target/perf-guest/ubench hack/perf/guest/ubench.c
  *
- * `ubench [all|sys|mem|disk|net|netmany|randread] [path or host]`; `net` needs `netsrv.py` on the host.
+ * `ubench [all|sys|mem|disk|net|netmany|netrr|randread] [path or host]`; `net` needs `netsrv.py` on the host.
  * Every line is `name value unit`, which `ab.py` collects. Times are the guest's own clock, which
  * follows the host's on the realtime clock (the default).
  */
@@ -82,6 +82,13 @@ static int dial(const char *ip, int port) {
     if (connect(s, (void *)&a, sizeof a) < 0) { perror("connect"); return -1; }
     return s;
 }
+static void bench_net_rr(const char *ip, long n, const char *name) {
+    char b[1] = { 0 }; int s = dial(ip, 5203), one = 1; if (s < 0) return;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    double t = now();
+    for (long i = 0; i < n; i++) { write(s, b, 1); if (read(s, b, 1) != 1) break; }
+    report(name, n / (now() - t), "trans/s"); close(s);
+}
 static void bench_net(const char *ip, size_t total_mb) {
     size_t bs = 256 << 10; char *buf = malloc(bs); memset(buf, 7, bs);
     int s = dial(ip, 5201); if (s < 0) return; /* host sends total_mb MiB then closes */
@@ -94,10 +101,7 @@ static void bench_net(const char *ip, size_t total_mb) {
     for (size_t sent = 0; sent < total_mb << 20; ) { r = write(s, buf, bs); if (r <= 0) break; sent += r; }
     shutdown(s, SHUT_WR); read(s, buf, 16);
     report("net tx (guest->host)", (double)(total_mb << 20) / (now() - t) / 1e6, "MB/s"); close(s);
-    long n = 2000; s = dial(ip, 5203); int one = 1; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    t = now();
-    for (long i = 0; i < n; i++) { write(s, buf, 1); if (read(s, buf, 1) != 1) break; }
-    report("net tcp rr 1B", n / (now() - t), "trans/s"); close(s);
+    bench_net_rr(ip, 2000, "net tcp rr 1B");
 }
 
 /* One child per connection, each moving `mb` MiB to (5202) or from (5201) the host. */
@@ -119,6 +123,13 @@ static void bench_net_parallel(const char *ip, int port, int streams, size_t mb,
     }
     while (wait(NULL) > 0) {}
     report(name, (double)(mb << 20) * streams / (now() - t) / 1e6, "MB/s");
+}
+/* The same exchange alone and beside connections that do nothing: a fixed amount of work. */
+static void bench_net_idle(const char *ip) {
+    bench_net_rr(ip, 20000, "net tcp rr 1B, alone");
+    int idle[100]; for (int i = 0; i < 100; i++) idle[i] = dial(ip, 5203);
+    bench_net_rr(ip, 20000, "net tcp rr 1B, 100 idle");
+    for (int i = 0; i < 100; i++) close(idle[i]);
 }
 static void bench_net_many(const char *ip) {
     bench_net_parallel(ip, 5201, 16, 32, "net rx, 16 connections");
@@ -144,5 +155,6 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(what, "all") || !strcmp(what, "net")) bench_net(argc > 2 ? argv[2] : "10.0.2.2", 256);
     if (!strcmp(what, "all") || !strcmp(what, "net") || !strcmp(what, "netmany")) bench_net_many(argc > 2 ? argv[2] : "10.0.2.2");
+    if (!strcmp(what, "all") || !strcmp(what, "net") || !strcmp(what, "netrr")) bench_net_idle(argc > 2 ? argv[2] : "10.0.2.2");
     report("guest elapsed", now() - w, "s");
 }

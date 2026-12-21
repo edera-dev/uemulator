@@ -10,12 +10,14 @@ DIR holds what hack/perf/tcg/image.py builds (vmlinuz-virt, initramfs.gz); INITR
 Alpine release's initramfs-virt, for virtio_net.ko and e1000e.ko (hack/web/demo.py's cache has it).
 `--network e1000e` measures that NIC, `--loss` prints the guest's TCP loss counters, and
 `--ubench MODE` runs another ubench mode. SAMPLE=FILE profiles each boot's emulator into it.
-Prints each benchmark's median and range per binary."""
+Prints each benchmark's median and range per binary, and the emulator's CPU time for a whole boot,
+which on a busy host says more than the rates when the work is fixed (`--ubench netrr`)."""
 import argparse
 import collections
 import gzip
 import os
 import re
+import resource
 import statistics
 import subprocess
 import sys
@@ -115,7 +117,11 @@ def main():
             initrd = initramfs(args.image, args.modules, args.repeat, args.ubench, out)
             for _ in range(args.rounds):
                 for name, binary in binaries:
+                    before = resource.getrusage(resource.RUSAGE_CHILDREN)
                     text = boot(binary, args, initrd)
+                    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+                    results["host user time per boot, ms"][name].append(1000 * (after.ru_utime - before.ru_utime))
+                    results["host system time per boot, ms"][name].append(1000 * (after.ru_stime - before.ru_stime))
                     for line in text.splitlines():
                         match = re.match(r"^(\S.*?)\s{2,}([\d.]+) (\S+)$", line)
                         if match and match.group(1) != "guest elapsed":
