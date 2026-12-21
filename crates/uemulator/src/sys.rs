@@ -203,6 +203,15 @@ mod imp {
             if !PLATFORM_ALLOWS_EXECUTABLE_MEMORY {
                 return None;
             }
+            #[cfg(all(test, target_os = "macos", target_arch = "x86_64"))]
+            if let Some(ptr) = retired::take(len) {
+                return Some(ExecMem {
+                    ptr,
+                    len,
+                    supplied: None,
+                    writable: core::sync::atomic::AtomicBool::new(false),
+                });
+            }
             let mapping = unsafe {
                 libc::mmap(
                     core::ptr::null_mut(),
@@ -230,9 +239,46 @@ mod imp {
             if self.supplied.is_some() {
                 return;
             }
+            #[cfg(all(test, target_os = "macos", target_arch = "x86_64"))]
+            {
+                retired::keep(self.ptr, self.len);
+            }
+            #[cfg(not(all(test, target_os = "macos", target_arch = "x86_64")))]
             unsafe {
                 libc::munmap(self.ptr as *mut c_void, self.len);
             }
+        }
+    }
+
+    /// In a test process under Rosetta a code buffer is never unmapped but handed to the next
+    /// one of its size. Rosetta keeps translations by address, and when one thread unmaps a
+    /// buffer and another maps a new one there, it can run the old translation; rewriting a
+    /// buffer that stays mapped is safe (`jit::serialize_jit_tests`, which only covers tests that
+    /// ask for a turn: any test that starts a machine or calls `jit_probe` maps one too).
+    #[cfg(all(test, target_os = "macos", target_arch = "x86_64"))]
+    mod retired {
+        use std::sync::Mutex;
+
+        /// Buffers up to this size are zeroed for their next owner, like a new mapping. A JIT's
+        /// are far larger and written before they are run.
+        const ZEROED_SIZE: usize = 1 << 20;
+
+        /// Address and size.
+        static BUFFERS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+        pub fn take(len: usize) -> Option<*mut u8> {
+            let mut buffers = BUFFERS.lock().unwrap();
+            let index = buffers.iter().position(|&(_, size)| size == len)?;
+            let ptr = buffers.swap_remove(index).0 as *mut u8;
+            if len <= ZEROED_SIZE {
+                // SAFETY: a mapping of `len` bytes whose owner gave it up.
+                unsafe { core::ptr::write_bytes(ptr, 0, len) };
+            }
+            Some(ptr)
+        }
+
+        pub fn keep(ptr: *mut u8, len: usize) {
+            BUFFERS.lock().unwrap().push((ptr as usize, len));
         }
     }
 
