@@ -8,8 +8,8 @@ use core::mem::offset_of;
 use super::a64::{self, Asm, NOP_WORD};
 use super::blocks::JUMP_CACHE_BITS;
 use super::emit::{
-    CALL_TARGET, CPU, Gen, PAGE_BASE, PINNED_RUNS, SAVED_OPERAND, SAVED_RESULT, TLB_BASE, VALUE,
-    host_has_lse, host_has_lse2, host_has_rcpc,
+    CALL_TARGET, CPU, Gen, ICOUNT, PAGE_BASE, PINNED_RUNS, SAVED_OPERAND, SAVED_RESULT, TLB_BASE,
+    VALUE, host_has_lse, host_has_lse2, host_has_rcpc,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -54,6 +54,7 @@ impl Stub {
 }
 
 const GPR_BYTES: usize = 8;
+const ICOUNT_OFFSET: u32 = offset_of!(Cpu, icount) as u32;
 /// `Cpu::gpr` is the first field, so `stp`/`ldp` (offsets up to 504) reach the pinned slots, and
 /// every run pairs up.
 const _: () = {
@@ -76,15 +77,21 @@ fn pinned_pairs() -> impl Iterator<Item = (u32, i32)> {
     })
 }
 
-/// Stores the pinned guest registers (`emit::PINNED_RUNS`) to `Cpu::gpr`.
+/// Stores the pinned guest registers (`emit::PINNED_RUNS`) to `Cpu::gpr`, and `ICOUNT`,
+/// whose register Rust wants as the frame pointer: the trampoline's frame, with sp where the
+/// trampoline left it.
 fn spill_pinned(asm: &mut Asm) {
+    asm.str(ICOUNT, CPU, ICOUNT_OFFSET);
+    asm.add_imm(FRAME_POINTER, a64::SP, 0, true);
     for (host, offset) in pinned_pairs() {
         asm.stp_off(host, host + 1, CPU, offset);
     }
 }
 
-/// Loads the pinned guest registers from `Cpu::gpr`.
+/// Loads the pinned guest registers from `Cpu::gpr`, and `ICOUNT` (the interpreter's `rep` counts
+/// its iterations there).
 fn reload_pinned(asm: &mut Asm) {
+    asm.ldr(ICOUNT, CPU, ICOUNT_OFFSET);
     for (host, offset) in pinned_pairs() {
         asm.ldp_off(host, host + 1, CPU, offset);
     }
@@ -112,8 +119,9 @@ const PAGE_SHIFT: u32 = 12;
 const PAGE_OFFSET_MASK: u64 = (1 << PAGE_SHIFT) - 1;
 const FRAME_POINTER: u32 = 29;
 const LINK_REGISTER: u32 = 30;
+const _: () = assert!(ICOUNT == FRAME_POINTER);
 /// 16-byte aligned frame: fp/lr, then the callee-saved registers the blocks use. Those are x19 and
-/// x20 (`CPU`, `TLB_BASE`), x21 (`PAGE_BASE`), x22, x23, x27 and x28 (guest r12..r15) and x24..x26
+/// x20 (`CPU`, `TLB_BASE`), x21 (`PAGE_BASE`), x22, x23, x27 and x28 (guest r12..r15), x24..x26
 /// (values that must survive a slow-path helper call), then the slots below.
 const FRAME_SIZE: i32 = 160;
 const SAVE_X21: u32 = 88;
@@ -592,12 +600,11 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64) -> Stub {
 }
 
 /// Registers of the chain stub's calling convention (see `Gen::chain_exit`): the block
-/// has stored `Cpu::icount`, and x1 holds the guest rip to continue at.
-const CHAIN_ICOUNT: u32 = 0;
+/// has paid `ICOUNT`, and x1 holds the guest rip to continue at.
 const CHAIN_RIP: u32 = 1;
 
 /// Block-to-block transfer, the equivalent of QEMU's `lookup_and_goto_ptr`. Entered with
-/// `Cpu::icount` as just stored by the block (already charged for the first instruction of the
+/// `ICOUNT` as just paid by the block (already charged for the first instruction of the
 /// successor, as `Cpu::run` does before `step_block`) and `x1` = the guest rip to continue at.
 ///
 /// It jumps straight into the successor block when all of these hold, and otherwise leaves for
@@ -637,9 +644,8 @@ fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     const JUMP_HASH_FOLD_SHIFT: u32 = JUMP_CACHE_BITS as u32;
     let (entry, page, tag, phys, slot, key, miss) = (2, 3, 4, 5, 2, 4, asm.label());
     let start = asm.here();
-    asm.ldr(CHAIN_ICOUNT, CPU, offset_of!(Cpu, icount) as u32);
     asm.ldr(entry, CPU, offset_of!(Cpu, next_event) as u32);
-    asm.cmp(CHAIN_ICOUNT, entry, true);
+    asm.cmp(ICOUNT, entry, true);
     asm.b_cond(a64::CS, miss);
     asm.ldrb(entry, CPU, offset_of!(Cpu, block_exit_requested) as u32);
     asm.cbnz(entry, miss, false);
@@ -680,8 +686,7 @@ fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     asm.br(key);
     asm.bind(miss);
     count_transition(asm, Transition::StubMiss);
-    asm.sub_imm(CHAIN_ICOUNT, CHAIN_ICOUNT, 1, true);
-    asm.str(CHAIN_ICOUNT, CPU, offset_of!(Cpu, icount) as u32);
+    asm.sub_imm(ICOUNT, ICOUNT, 1, true);
     asm.str(CHAIN_RIP, CPU, offset_of!(Cpu, rip) as u32);
     // One instruction retired in the exit code: `step_block` then adds nothing more.
     asm.mov_imm(0, 1 << EXIT_COUNT_SHIFT);

@@ -15,6 +15,8 @@
 //!   `Gen::rip_to`), and the `rip`s in `compile` and below are such offsets, not addresses.
 //! - x24..x26 (`SAVED_RESULT`, `SAVED_OPERAND`, `SAVED_EXTRA`): values block code needs after a
 //!   slow-path helper call. Callee-saved, like x22, x23, x27 and x28; the prologue saves all.
+//! - `ICOUNT` (x29): `Cpu::icount`. The field is stale while a block runs; every `Stub` and exit
+//!   stub stores it before Rust runs and loads it back after, with the pinned registers.
 //! - x8..x15 hold guest rax..rdi and x22, x23, x27, x28 guest r12..r15 (`pinned_host`). They
 //!   are never scratch: block code may write them only through `store_gpr`/`write_reg`, and
 //!   reaches Rust only through a `Stub`, which stores them to `Cpu::gpr` and loads them back
@@ -93,7 +95,6 @@ use crate::cpu::{
 const GPR_OFFSET: u32 = offset_of!(Cpu, gpr) as u32;
 const GPR_SIZE: u32 = size_of::<u64>() as u32;
 const RIP_OFFSET: u32 = offset_of!(Cpu, rip) as u32;
-const ICOUNT_OFFSET: u32 = offset_of!(Cpu, icount) as u32;
 /// `Cpu::pmu.unretired`: the iterations of a repeated string instruction count in `icount`
 /// without retiring an instruction each.
 const PMU_UNRETIRED_OFFSET: u32 =
@@ -267,6 +268,12 @@ pub(super) fn pinned_host(reg: u8) -> Option<u32> {
 pub(super) const SAVED_RESULT: u32 = 24;
 pub(super) const SAVED_OPERAND: u32 = 25;
 const SAVED_EXTRA: u32 = 26;
+/// `Cpu::icount` while block code runs (see the module docs). In memory it was one chain of
+/// load, add and store through every block, and an M5's cores forward such a store late more
+/// often than not: a five-instruction loop ran at half the speed it does with the count here.
+/// It is the frame pointer, the last register left: Rust gets a valid one back in every stub
+/// (`arch_a64::spill_pinned`), but a profiler that stops the thread in block code finds no callers.
+pub(super) const ICOUNT: u32 = 29;
 /// The slow path hands its info pair to the thunk in this register.
 const SLOW_INFO: u32 = 7;
 const ADDRESS: u32 = 2;
@@ -1211,13 +1218,11 @@ impl<'a> Gen<'a> {
     }
 
     /// Charges `Cpu::icount` for the `retired` instructions of this block that are not paid yet,
-    /// plus the successor's first (see `chain_stub`). Touches no host flags and only
-    /// `SCRATCH_A`, so a `jcc` can pay once before its conditional branch.
+    /// plus the successor's first (see `chain_stub`). Touches no host flags and no scratch
+    /// register, so a `jcc` can pay once before its conditional branch.
     fn pay_icount(&mut self, retired: u32) {
         let owed = retired - self.prepaid_insns;
-        self.asm.ldr(SCRATCH_A, CPU, ICOUNT_OFFSET);
-        self.asm.add_imm(SCRATCH_A, SCRATCH_A, owed, true);
-        self.asm.str(SCRATCH_A, CPU, ICOUNT_OFFSET);
+        self.asm.add_imm(ICOUNT, ICOUNT, owed, true);
         if self.prepaid_insns > 0 {
             // The next block's own accounting must not subtract this block's prepayment.
             self.asm.str(XZR, CPU, PREPAID_ICOUNT_OFFSET);
@@ -1406,9 +1411,8 @@ impl<'a> Gen<'a> {
     /// loop at this block's first instruction, as the stub's miss path does.
     fn link_entry(&mut self) {
         let miss = self.asm.label();
-        self.asm.ldr(SCRATCH_A, CPU, ICOUNT_OFFSET);
         self.asm.ldr(SCRATCH_B, CPU, NEXT_EVENT_OFFSET);
-        self.asm.cmp(SCRATCH_A, SCRATCH_B, true);
+        self.asm.cmp(ICOUNT, SCRATCH_B, true);
         self.asm.b_cond(CS, miss);
         self.asm.ldrb(SCRATCH_A, CPU, BLOCK_EXIT_REQUESTED_OFFSET);
         self.asm.cbnz(SCRATCH_A, miss, false);
@@ -1457,9 +1461,7 @@ impl<'a> Gen<'a> {
             // count. Paying the full `index` again for a second helper would double-count the
             // first payment.
             let owed = index as u32 - self.prepaid_insns;
-            self.asm.ldr(SCRATCH_B, CPU, ICOUNT_OFFSET);
-            self.asm.add_imm(SCRATCH_B, SCRATCH_B, owed, true);
-            self.asm.str(SCRATCH_B, CPU, ICOUNT_OFFSET);
+            self.asm.add_imm(ICOUNT, ICOUNT, owed, true);
             self.asm.mov_imm(SCRATCH_B, index as u64);
             self.asm.str(SCRATCH_B, CPU, PREPAID_ICOUNT_OFFSET);
             self.prepaid_insns = index as u32;
@@ -1473,9 +1475,7 @@ impl<'a> Gen<'a> {
     fn prepay_on_slow_path(&mut self, index: u32, prepaid_insns: u32) -> u32 {
         let owed = index - prepaid_insns;
         if owed > 0 {
-            self.asm.ldr(SCRATCH_B, CPU, ICOUNT_OFFSET);
-            self.asm.add_imm(SCRATCH_B, SCRATCH_B, owed, true);
-            self.asm.str(SCRATCH_B, CPU, ICOUNT_OFFSET);
+            self.asm.add_imm(ICOUNT, ICOUNT, owed, true);
             self.asm.mov_imm(SCRATCH_B, index as u64);
             self.asm.str(SCRATCH_B, CPU, PREPAID_ICOUNT_OFFSET);
         }
@@ -2184,16 +2184,11 @@ impl<'a> Gen<'a> {
             let prepaid = branch.prepaid_insns;
             let skipped = (branch.target - branch.index - 1) as i64;
             let adjustment = join_prepaid as i64 - prepaid as i64 - skipped;
-            if adjustment != 0 {
-                self.asm.ldr(SCRATCH_A, CPU, ICOUNT_OFFSET);
-                if adjustment > 0 {
-                    self.asm
-                        .add_imm(SCRATCH_A, SCRATCH_A, adjustment as u32, true);
-                } else {
-                    self.asm
-                        .sub_imm(SCRATCH_A, SCRATCH_A, adjustment.unsigned_abs() as u32, true);
-                }
-                self.asm.str(SCRATCH_A, CPU, ICOUNT_OFFSET);
+            if adjustment > 0 {
+                self.asm.add_imm(ICOUNT, ICOUNT, adjustment as u32, true);
+            } else if adjustment < 0 {
+                self.asm
+                    .sub_imm(ICOUNT, ICOUNT, adjustment.unsigned_abs() as u32, true);
             }
             if join_prepaid != prepaid {
                 self.asm.mov_imm(SCRATCH_A, join_prepaid as u64);
@@ -2228,9 +2223,7 @@ impl<'a> Gen<'a> {
         }
         if let Some(miss) = self.link_entry_miss.take() {
             self.asm.bind(miss);
-            self.asm.ldr(SCRATCH_A, CPU, ICOUNT_OFFSET);
-            self.asm.sub_imm(SCRATCH_A, SCRATCH_A, 1, true);
-            self.asm.str(SCRATCH_A, CPU, ICOUNT_OFFSET);
+            self.asm.sub_imm(ICOUNT, ICOUNT, 1, true);
             self.set_rip(self.entry_rip);
             // One instruction retired in the exit code, as in the stub's miss path.
             self.exit_ok(1);
@@ -2279,9 +2272,7 @@ impl<'a> Gen<'a> {
                 } else {
                     let failed = self.asm.label();
                     self.asm.cbnz(0, failed, true);
-                    self.asm.ldr(SCRATCH_B, CPU, ICOUNT_OFFSET);
-                    self.asm.sub_imm(SCRATCH_B, SCRATCH_B, owed, true);
-                    self.asm.str(SCRATCH_B, CPU, ICOUNT_OFFSET);
+                    self.asm.sub_imm(ICOUNT, ICOUNT, owed, true);
                     self.asm.mov_imm(SCRATCH_B, prepaid_insns as u64);
                     self.asm.str(SCRATCH_B, CPU, PREPAID_ICOUNT_OFFSET);
                     self.asm.b(slow.resume);
@@ -3457,11 +3448,10 @@ impl<'a> Gen<'a> {
         self.asm.lsr_imm(bytes, bytes, shift);
         self.asm.cmp(count, bytes, true);
         self.asm.b_cond(HI, slow);
-        for counter in [ICOUNT_OFFSET, PMU_UNRETIRED_OFFSET] {
-            self.asm.ldr(SCRATCH_A, CPU, counter);
-            self.asm.add(SCRATCH_A, SCRATCH_A, count, true);
-            self.asm.str(SCRATCH_A, CPU, counter);
-        }
+        self.asm.add(ICOUNT, ICOUNT, count, true);
+        self.asm.ldr(SCRATCH_A, CPU, PMU_UNRETIRED_OFFSET);
+        self.asm.add(SCRATCH_A, SCRATCH_A, count, true);
+        self.asm.str(SCRATCH_A, CPU, PMU_UNRETIRED_OFFSET);
         self.asm.lsl_imm(bytes, count, shift);
         self.store_gpr(RCX_INDEX, XZR);
         if self.ordered_memory {
@@ -3606,11 +3596,10 @@ impl<'a> Gen<'a> {
         self.asm.bind(stop);
         self.compare_x0_x1(size);
         self.asm.lsr_imm(SCRATCH_C, offset, shift);
-        for counter in [ICOUNT_OFFSET, PMU_UNRETIRED_OFFSET] {
-            self.asm.ldr(SCRATCH_A, CPU, counter);
-            self.asm.add(SCRATCH_A, SCRATCH_A, SCRATCH_C, true);
-            self.asm.str(SCRATCH_A, CPU, counter);
-        }
+        self.asm.add(ICOUNT, ICOUNT, SCRATCH_C, true);
+        self.asm.ldr(SCRATCH_A, CPU, PMU_UNRETIRED_OFFSET);
+        self.asm.add(SCRATCH_A, SCRATCH_A, SCRATCH_C, true);
+        self.asm.str(SCRATCH_A, CPU, PMU_UNRETIRED_OFFSET);
         self.load_gpr(SCRATCH_A, RCX_INDEX);
         self.asm.sub(SCRATCH_A, SCRATCH_A, SCRATCH_C, true);
         self.asm.uxtw(SCRATCH_A, SCRATCH_A);
