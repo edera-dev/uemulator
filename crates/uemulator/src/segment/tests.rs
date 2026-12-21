@@ -445,6 +445,25 @@ mod addresses {
     }
 
     #[test]
+    fn every_declined_address_is_remembered() {
+        let mut bus = Bus::new();
+        bus.join(1);
+        bus.advance(SETTLE_MS);
+        for taken in [POOL_FIRST, POOL_FIRST + 1, POOL_FIRST + 2] {
+            let decline = client_message(
+                DHCP_DECLINE,
+                mac_of(1),
+                9,
+                UNSPECIFIED_IP,
+                Some(host(taken)),
+                Some(SERVER_IP),
+            );
+            bus.guest_sends(1, decline);
+        }
+        assert_eq!(bus.dhcp(1), Some(host(POOL_FIRST + 3)));
+    }
+
+    #[test]
     fn a_station_behind_a_guest_gets_its_own_lease_and_keeps_it_across_a_handover() {
         // A Xen domU or a container behind a bridge in tab 2's guest: its own MAC, its own lease.
         const BRIDGED: Mac = [0x02, 0x16, 0x3e, 0, 0, 1];
@@ -779,5 +798,51 @@ mod robustness {
                 agent.from_segment(2, &corrupted, now);
             }
         }
+    }
+}
+
+mod hostile_guest {
+    use super::*;
+
+    #[test]
+    fn a_flood_of_source_addresses_does_not_grow_the_station_table_without_bound() {
+        let mut bus = Bus::new();
+        bus.join(1);
+        bus.join(2);
+        bus.advance(SETTLE_MS);
+        let source = |n: u32| {
+            let [a, b, c, d] = n.to_be_bytes();
+            [0x02, 0xff, a, b, c, d]
+        };
+        let flood = 2 * STATIONS_MAX as u32;
+        for n in 0..flood {
+            bus.now_ms += u64::from(n % 2);
+            bus.guest_sends(1, ethernet_frame(mac_of(2), source(n), 0x1234, b"x"));
+        }
+        for tab in [1, 2] {
+            let stations = &bus.tab(tab).agent.stations;
+            assert!(stations.len() <= STATIONS_MAX, "{}", stations.len());
+            assert!(
+                stations.contains_key(&source(flood - 1)),
+                "the newest stays"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guest_cannot_speak_for_its_agent() {
+        let mut bus = Bus::new();
+        bus.join(1);
+        bus.join(2);
+        bus.advance(SETTLE_MS);
+        let mut forged = PRESENCE_MAGIC.to_vec();
+        forged.extend_from_slice(&[PRESENCE_VERSION, PRESENCE_ANNOUNCE, 0, 1]);
+        forged.extend_from_slice(&mac_of(9));
+        forged.extend_from_slice(&host(POOL_FIRST));
+        let frame = ethernet_frame(BROADCAST_MAC, mac_of(2), ETHERTYPE_PRESENCE, &forged);
+        bus.guest_sends(2, frame);
+        let now = bus.now_ms;
+        let leases = &bus.tab(1).agent.leases;
+        assert_eq!(leases.holder(host(POOL_FIRST), now), None);
     }
 }

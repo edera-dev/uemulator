@@ -35,8 +35,11 @@ pub(crate) const OFFER_HOLD_MS: u64 = 30_000;
 /// A lease refreshed this recently (a presence frame names it, or the server just granted it) is
 /// in use by a live tab, and is never taken away to satisfy a conflicting claim or a full pool.
 pub(crate) const LIVE_MS: u64 = super::PEER_TIMEOUT_MS;
-/// Holds the addresses clients declined (another host answered ARP for them).
-pub(crate) const DECLINED: Mac = [0; 6];
+/// The station that holds an address a client declined (another host answered ARP for it): one per
+/// address, since a station holds a single lease. No NIC has a MAC this low.
+fn declined_holder(address: Ipv4) -> Mac {
+    [0, 0, 0, 0, 0, address[3]]
+}
 
 const BOOTP_OP: usize = 0;
 const BOOTP_HTYPE: usize = 1;
@@ -337,7 +340,7 @@ pub(crate) fn serve(
             if let Some(address) = message.requested.filter(|&a| in_pool(a)) {
                 // Someone answered ARP for it, so it is in use by a host the table does not
                 // know; keep it out of the pool for a lease time.
-                leases.bind(DECLINED, address, now_ms);
+                leases.bind(declined_holder(address), address, now_ms);
             }
             None
         }
