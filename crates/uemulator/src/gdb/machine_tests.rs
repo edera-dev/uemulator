@@ -625,18 +625,21 @@ fn a_debugger_write_over_a_block_from_the_persistent_cache_runs_the_new_code() {
         }
         client.interrupt();
         assert!(client.recv().starts_with('T'));
+        let recorded_before_patch = machine.jit_cache().unwrap().stats().recorded;
         assert_eq!(client.ask(&format!("M{:x},1:42", entry + IMMEDIATE)), "OK");
         assert_eq!(client.ask(&format!("M{:x},1:01", entry + FLAG)), "OK");
         client.send("c");
         let exit = machine.wait();
         assert_eq!(exit, crate::machine::ExitReason::Reset);
         assert_eq!(*output.lock().unwrap(), b"AB");
-        runs.push(machine.jit_cache().unwrap().stats());
+        let stats = machine.jit_cache().unwrap().stats();
+        // Whatever ran after the patch (compiled, or interpreted while still cold: that depends
+        // on timing) was not recorded. What ran before it is timing too, so the second run may
+        // record a block the first one stopped short of.
+        assert_eq!(stats.recorded, recorded_before_patch, "{stats:?}");
+        runs.push(stats);
     }
     let (cold, warm) = (runs[0], runs[1]);
     assert!(cold.recorded > 0, "{cold:?}");
     assert!(warm.hits > 0, "{warm:?}");
-    // Whatever ran after the patch (compiled, or interpreted while still cold: that depends on
-    // timing) was not recorded.
-    assert_eq!(warm.recorded, 0, "{warm:?}");
 }
