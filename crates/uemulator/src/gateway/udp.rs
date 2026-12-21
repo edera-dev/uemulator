@@ -27,6 +27,9 @@ pub(super) const MAX_UDP_FLOWS: usize = 128;
 /// Datagrams a flow holds while the driver opens its stream. Past this the newest are dropped,
 /// as a full socket buffer would; UDP applications already tolerate that.
 pub(super) const UDP_PENDING_LIMIT: usize = 64;
+/// The same in bytes: 64 of the longest datagrams on each of `MAX_UDP_FLOWS` would be half a
+/// gigabyte.
+const UDP_PENDING_BYTES: usize = 256 * 1024;
 /// Unanswered queries a `Segment` resolver flow remembers after its open. Past this the oldest
 /// is forgotten: the guest has retried it by then.
 const UNANSWERED_DNS_LIMIT: usize = 64;
@@ -192,7 +195,9 @@ impl Gateway {
                 stream: flow.stream,
                 data: data.to_vec(),
             });
-        } else if flow.pending.len() < UDP_PENDING_LIMIT {
+        } else if flow.pending.len() < UDP_PENDING_LIMIT
+            && flow.pending.iter().map(Vec::len).sum::<usize>() + data.len() <= UDP_PENDING_BYTES
+        {
             flow.pending.push(data.to_vec());
         }
     }

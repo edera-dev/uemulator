@@ -32,7 +32,7 @@ const READ_BUF_LEN: usize = 65536;
 /// how often host sockets are looked at there.
 #[cfg(not(unix))]
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
-/// The worker's wait when nothing is pending: only UDP flow expiry needs the time to pass.
+/// The worker's longest wait: UDP flow expiry needs the time to pass, but not on time.
 #[cfg(unix)]
 const IDLE_WAIT: Duration = Duration::from_millis(500);
 /// The wait while frames are left over because the guest's receive queue was full.
@@ -277,6 +277,16 @@ impl UserNet {
             .collect()
     }
 
+    /// The worker's wait when nothing happens on its sockets.
+    #[cfg(unix)]
+    fn idle_wait(&self) -> Duration {
+        self.gateway.next_timeout_ms().map_or(IDLE_WAIT, |at_ms| {
+            // One more than what is left: `now_ms` is rounded down, and waking a fraction of a
+            // millisecond early would spin.
+            Duration::from_millis(at_ms.saturating_sub(self.now_ms()) + 1).min(IDLE_WAIT)
+        })
+    }
+
     pub fn pop_frame(&mut self) -> Option<GuestFrame> {
         self.gateway.pop_for_guest()
     }
@@ -407,7 +417,11 @@ pub fn spawn(net: NetHandle) {
             }
             // The guest's queue has no "room again" signal, so a backlog is retried on a short
             // timer.
-            let timeout = if backlog { BACKLOG_RETRY } else { IDLE_WAIT };
+            let timeout = if backlog {
+                BACKLOG_RETRY
+            } else {
+                usernet.idle_wait()
+            };
             let mut fds: Vec<libc::pollfd> = std::iter::once((wake_rx.as_raw_fd(), libc::POLLIN))
                 .chain(usernet.poll_interest())
                 .map(|(fd, events)| libc::pollfd {

@@ -63,6 +63,11 @@ const FIRST_STREAM_ID: StreamId = 1;
 /// `poll` stops moving remote data once this many frames are already queued for the guest, so a
 /// fast remote end cannot grow the queue without bound while the guest is slow to take frames.
 const OUT_QUEUE_LIMIT: usize = 512;
+/// Past this many queued frames answers to the guest's own frames (ping, ARP, DHCP, ACKs,
+/// resets) are dropped, as a full NIC queue drops them. Without it a guest that sends and never
+/// receives would grow the queue for as long as it likes. Above `OUT_QUEUE_LIMIT`, so stream data
+/// filling the queue does not cost the guest its answers.
+const REPLY_QUEUE_LIMIT: usize = 2 * OUT_QUEUE_LIMIT;
 
 /// Flow identity from the guest's point of view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -297,12 +302,21 @@ impl Gateway {
 
     /// Moves buffered TCP data to the guest (round-robin, at most `OUT_QUEUE_LIMIT` frames
     /// queued), sends owed ACKs and window updates, and lets time pass: idle UDP flows expire
-    /// here, yielding `Close`.
+    /// here, yielding `Close`, and TCP segments the guest never acknowledged go out again. A
+    /// driver with nothing else to do should call this at `next_timeout_ms`, or a few times a
+    /// second.
     pub fn poll(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
         self.poll_tcp();
         self.expire_udp(now_ms);
         self.poll_dns_tcp(now_ms);
+    }
+
+    /// The time (`now_ms`) by which `poll` should be called even if nothing happens, for a TCP
+    /// segment the guest has not acknowledged; `None` when only the UDP idle timers run, which
+    /// do not need it on time. Being late only delays the recovery.
+    pub fn next_timeout_ms(&self) -> Option<u64> {
+        self.tcp_timeout_ms()
     }
 
     /// The open streams the driver should watch and for what; streams wanting neither are left
@@ -366,6 +380,9 @@ impl Gateway {
     }
 
     fn emit_ip(&mut self, src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) {
+        if self.out.len() >= REPLY_QUEUE_LIMIT {
+            return;
+        }
         self.ip_id = self.ip_id.wrapping_add(1);
         for packet in ipv4_packets(self.ip_id, src, dst, proto, payload) {
             self.out.push_back(GuestFrame::plain(ethernet_frame(
@@ -400,12 +417,18 @@ impl Gateway {
         reply.extend_from_slice(target_ip);
         reply.extend_from_slice(&arp[ARP_SENDER_MAC]);
         reply.extend_from_slice(&arp[ARP_SENDER_IP]);
-        self.out.push_back(GuestFrame::plain(ethernet_frame(
+        self.queue_reply(ethernet_frame(
             self.guest_mac,
             GATEWAY_MAC,
             ETHERTYPE_ARP,
             &reply,
-        )));
+        ));
+    }
+
+    fn queue_reply(&mut self, frame: Vec<u8>) {
+        if self.out.len() < REPLY_QUEUE_LIMIT {
+            self.out.push_back(GuestFrame::plain(frame));
+        }
     }
 
     /// Echo requests to any destination are answered locally and never leave the host, so ping
@@ -449,12 +472,12 @@ impl Gateway {
             IP_PROTO_UDP,
             &datagram,
         );
-        self.out.push_back(GuestFrame::plain(ethernet_frame(
+        self.queue_reply(ethernet_frame(
             BROADCAST_MAC,
             GATEWAY_MAC,
             ETHERTYPE_IPV4,
             &packet,
-        )));
+        ));
     }
 }
 

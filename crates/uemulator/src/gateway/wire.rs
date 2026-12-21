@@ -95,6 +95,10 @@ pub(super) const TCP_OPT_END: u8 = 0;
 pub(super) const TCP_OPT_NOP: u8 = 1;
 pub(super) const TCP_OPT_MSS: u8 = 2;
 pub(super) const TCP_OPT_MSS_LEN: usize = 4;
+pub(super) const TCP_OPT_WINDOW_SCALE: u8 = 3;
+pub(super) const TCP_OPT_WINDOW_SCALE_LEN: usize = 3;
+/// A larger shift in the option counts as this one (RFC 7323 section 2.3).
+pub(super) const TCP_WINDOW_SHIFT_MAX: u8 = 14;
 
 pub(crate) const FIN: u8 = 0x01;
 pub(crate) const SYN: u8 = 0x02;
@@ -287,16 +291,21 @@ pub(super) struct TcpHeader {
     pub(super) window: u16,
     /// Append the MSS option; only SYN segments carry it.
     pub(super) advertise_mss: bool,
+    /// Append the window scale option with this shift; only SYN segments carry it.
+    pub(super) window_shift: Option<u8>,
 }
 
 impl TcpHeader {
     fn len(&self) -> usize {
-        TCP_HEADER_LEN
-            + if self.advertise_mss {
-                TCP_OPT_MSS_LEN
-            } else {
-                0
-            }
+        let mut len = TCP_HEADER_LEN;
+        if self.advertise_mss {
+            len += TCP_OPT_MSS_LEN;
+        }
+        if self.window_shift.is_some() {
+            // The NOP before it keeps the header a whole number of 32-bit words.
+            len += 1 + TCP_OPT_WINDOW_SCALE_LEN;
+        }
+        len
     }
 
     /// Appends the header with a zero checksum field.
@@ -314,6 +323,14 @@ impl TcpHeader {
         if self.advertise_mss {
             segment.extend_from_slice(&[TCP_OPT_MSS, TCP_OPT_MSS_LEN as u8]);
             segment.extend_from_slice(&(MSS as u16).to_be_bytes());
+        }
+        if let Some(shift) = self.window_shift {
+            segment.extend_from_slice(&[
+                TCP_OPT_NOP,
+                TCP_OPT_WINDOW_SCALE,
+                TCP_OPT_WINDOW_SCALE_LEN as u8,
+                shift,
+            ]);
         }
     }
 }
@@ -432,6 +449,7 @@ pub(super) struct TcpSegment<'a> {
     pub(super) seq: u32,
     pub(super) ack: u32,
     pub(super) flags: u8,
+    /// The field as sent, not scaled.
     pub(super) window: u32,
     pub(super) options: &'a [u8],
     pub(super) data: &'a [u8],
@@ -459,25 +477,40 @@ impl<'a> TcpSegment<'a> {
     }
 }
 
+/// The options of a TCP header as (kind, value), up to the end marker or the first malformed one.
+fn tcp_options(options: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut rest = options;
+    core::iter::from_fn(move || {
+        while rest.first() == Some(&TCP_OPT_NOP) {
+            rest = &rest[1..];
+        }
+        let (kind, len) = (*rest.first()?, usize::from(*rest.get(1)?));
+        if kind == TCP_OPT_END || len < 2 || len > rest.len() {
+            return None;
+        }
+        let (option, after) = rest.split_at(len);
+        rest = after;
+        Some((kind, &option[2..]))
+    })
+}
+
 /// MSS to use towards the guest: our own `MSS` lowered to what the guest's SYN options ask for.
 pub(super) fn negotiated_mss(options: &[u8]) -> usize {
-    let mut mss = MSS;
-    let mut rest = options;
-    while rest.len() >= 2 && rest[0] != TCP_OPT_END {
-        if rest[0] == TCP_OPT_NOP {
-            rest = &rest[1..];
-            continue;
-        }
-        let len = rest[1] as usize;
-        if len < 2 || len > rest.len() {
-            break;
-        }
-        if rest[0] == TCP_OPT_MSS && len == TCP_OPT_MSS_LEN {
-            mss = mss.min(be_u16(&rest[2..4]) as usize);
-        }
-        rest = &rest[len..];
-    }
-    mss.max(MIN_MSS)
+    tcp_options(options)
+        .filter(|(kind, _)| *kind == TCP_OPT_MSS)
+        .filter_map(|(_, value)| <[u8; 2]>::try_from(value).ok())
+        .map(|value| u16::from_be_bytes(value) as usize)
+        .fold(MSS, usize::min)
+        .max(MIN_MSS)
+}
+
+/// The shift in the guest's window scale option; `None` when its SYN has none, and then neither
+/// side may scale.
+pub(super) fn offered_window_shift(options: &[u8]) -> Option<u8> {
+    tcp_options(options).find_map(|option| match option {
+        (TCP_OPT_WINDOW_SCALE, &[shift]) => Some(shift.min(TCP_WINDOW_SHIFT_MAX)),
+        _ => None,
+    })
 }
 
 /// Modular sequence-number comparison (RFC 793 section 3.3): true when `a` is before `b`.
