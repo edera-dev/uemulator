@@ -406,8 +406,8 @@ pub(crate) struct Devices {
     /// Scanned on every tick while the guest's GPU driver does not own the screen.
     #[snapshot(skip)]
     boot_framebuffer: Option<BootFramebuffer>,
-    /// A port or MMIO access other than the local APIC's since the last release of the device
-    /// lock: the guest may have handed the device thread work (a virtio
+    /// A port or MMIO access other than the local APIC's or a disk's doorbell since the last
+    /// release of the device lock: the guest may have handed the device thread work (a virtio
     /// notify, a PIT or HPET deadline), so the release wakes it. Local APIC accesses do not: each vCPU fires its own
     /// timer (`Cpu::fire_own_timer`), and waking the device thread for every timer write of a
     /// timer-heavy guest cost a host wake-up each.
@@ -552,7 +552,8 @@ impl Devices {
             }
             DiskBus::Virtio => {
                 for disk in cfg.disks {
-                    virtio_devices.push(Transport::new(Box::new(VirtioBlk::new(disk))));
+                    let block = VirtioBlk::new(disk).with_queue_per_cpu(cfg.cpus);
+                    virtio_devices.push(Transport::new(Box::new(block)));
                 }
                 (None, cfg.cdroms)
             }
@@ -1567,7 +1568,9 @@ impl Devices {
             }
             return true;
         }
-        self.device_work = true;
+        // Waking the device thread for a disk doorbell costs the vCPU a host wake-up per request
+        // and the thread then holds the device lock, for a tick with nothing to do.
+        self.device_work |= !self.pci.serves_doorbell_inline(phys_addr);
         if self.ioapic.decodes(phys_addr) {
             self.route_line_events_with(Some(mem));
             let mut messages = Vec::new();

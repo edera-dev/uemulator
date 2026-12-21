@@ -5,7 +5,7 @@ use super::fch;
 use super::guestmem::GuestMem;
 use super::ide;
 use super::iommu::{self, InterruptRequest, Iommu};
-use super::nvme::function::NvmeFunction;
+use super::nvme::{Nvme, function::NvmeFunction};
 use super::passthrough::{GuestRamRegion, PassthroughBar, PassthroughDevice, PassthroughFunction};
 use super::pci_topology::{self, EmulatedBridge, Topology, WINDOW_ALIGNMENT};
 use super::size_mask;
@@ -692,7 +692,7 @@ impl PciHost {
 
     pub fn restored(&mut self) {
         for function in &mut self.funcs {
-            function.transport.dev.restored();
+            function.transport.restored();
         }
     }
 
@@ -1311,6 +1311,20 @@ impl PciHost {
             iommu.service(mem);
         }
         Some(raise)
+    }
+
+    /// Whether a write to `phys_addr` rings a disk's doorbell, which the write itself serves to the
+    /// end: the data is transferred, the completion posted and the interrupt sent.
+    pub fn serves_doorbell_inline(&self, phys_addr: u64) -> bool {
+        self.funcs
+            .iter()
+            .find_map(|f| f.bar0_offset(phys_addr).map(|offset| (f, offset)))
+            .is_some_and(|(f, offset)| f.transport.serves_doorbell_inline(offset))
+            || self
+                .nvme
+                .iter()
+                .find_map(|nvme| nvme.decodes(phys_addr))
+                .is_some_and(Nvme::is_doorbell)
     }
 
     /// None if the EHCI BAR does not decode `phys_addr`.

@@ -388,6 +388,12 @@ impl Nvme {
         }
     }
 
+    /// Whether a write at `offset` is a doorbell: `mmio_write` runs the commands and posts their
+    /// completions before it returns, leaving nothing for the device thread.
+    pub fn is_doorbell(offset: u64) -> bool {
+        (DOORBELLS..MSIX_TABLE).contains(&offset)
+    }
+
     pub fn mmio_write(&mut self, offset: u64, size: u8, value: u64, mem: &mut GuestMem) {
         match offset {
             o if (MSIX_TABLE..MSIX_PENDING).contains(&o) => {

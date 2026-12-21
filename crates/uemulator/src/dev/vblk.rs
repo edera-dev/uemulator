@@ -13,6 +13,7 @@ const VIRTIO_BLK_F_SEG_MAX: u64 = 1 << 2;
 const VIRTIO_BLK_F_RO: u64 = 1 << 5;
 const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
+const VIRTIO_BLK_F_MQ: u64 = 1 << 12;
 
 /// Request header, first 16 device-readable bytes: type u32, reserved u32, sector u64. The
 /// status byte is the last byte of the last device-writable segment.
@@ -35,11 +36,12 @@ const ID_BYTES: usize = 20;
 const ID_STRING: &[u8] = b"uemulator";
 
 /// Config space (`struct virtio_blk_config`): capacity u64 at 0, seg_max u32 at 12, blk_size
-/// u32 at 20; the rest (size_max, geometry, ...) reads as zero.
+/// u32 at 20, num_queues u16 at 34; the rest (size_max, geometry, topology, ...) reads as zero.
 const CONFIG_CAPACITY_OFFSET: usize = 0;
 const CONFIG_SEG_MAX_OFFSET: usize = 12;
 const CONFIG_BLK_SIZE_OFFSET: usize = 20;
-const CONFIG_SIZE: usize = 24;
+const CONFIG_NUM_QUEUES_OFFSET: usize = 34;
+const CONFIG_SIZE: usize = 36;
 /// Same value QEMU reports by default (a 128-entry queue minus the header and status descriptors).
 const SEG_MAX: u32 = 126;
 
@@ -47,11 +49,18 @@ const SEG_MAX: u32 = 126;
 /// A larger request is answered with IOERR; QEMU likewise fails what it cannot map.
 const MAX_REQUEST_BYTES: usize = 16 << 20;
 
+/// Most request queues a disk offers. Each costs the guest a ring and a preallocated request per
+/// entry (a few hundred KiB in Linux), so a machine with more vCPUs than this shares them.
+const MAX_REQUEST_QUEUES: usize = 64;
+
 #[derive(Snapshot)]
 pub(crate) struct VirtioBlk {
     #[snapshot(skip)]
     disk: Disk,
     id: [u8; ID_BYTES],
+    /// Request queues. Not saved: it follows from the machine's vCPU count.
+    #[snapshot(skip)]
+    request_queues: usize,
     /// Data of the request being served, kept between requests: a fresh zeroed buffer per
     /// request cost as much host time as the read or write it carried.
     #[snapshot(skip)]
@@ -65,8 +74,18 @@ impl VirtioBlk {
         VirtioBlk {
             disk,
             id,
+            request_queues: 1,
             scratch: Vec::new(),
         }
+    }
+
+    /// One request queue per vCPU, so a guest gives each vCPU its own and the completion
+    /// interrupts the vCPU that submitted the request. With one queue the interrupt goes to
+    /// whichever vCPU owns its vector, which passes the completion on with an IPI: two wake-ups
+    /// of halted vCPU threads per request (`docs/plans/23-guest-io-perf.md`, round 4).
+    pub fn with_queue_per_cpu(mut self, cpus: usize) -> Self {
+        self.request_queues = cpus.clamp(1, MAX_REQUEST_QUEUES);
+        self
     }
 
     fn capacity(&self) -> u64 {
@@ -201,11 +220,14 @@ impl VirtioDev for VirtioBlk {
         if self.disk.backend.read_only() {
             features |= VIRTIO_BLK_F_RO;
         }
+        if self.request_queues > 1 {
+            features |= VIRTIO_BLK_F_MQ;
+        }
         features
     }
 
     fn num_queues(&self) -> usize {
-        1
+        self.request_queues
     }
 
     fn config_read(&self, off: usize) -> u8 {
@@ -216,7 +238,13 @@ impl VirtioDev for VirtioBlk {
             .copy_from_slice(&SEG_MAX.to_le_bytes());
         config[CONFIG_BLK_SIZE_OFFSET..CONFIG_BLK_SIZE_OFFSET + 4]
             .copy_from_slice(&(SECTOR_SIZE as u32).to_le_bytes());
+        config[CONFIG_NUM_QUEUES_OFFSET..CONFIG_NUM_QUEUES_OFFSET + 2]
+            .copy_from_slice(&(self.request_queues as u16).to_le_bytes());
         config.get(off).copied().unwrap_or(0)
+    }
+
+    fn kick_leaves_nothing_to_poll(&self) -> bool {
+        true
     }
 
     fn kick(&mut self, q: usize, queues: &mut [Queue], mem: &mut GuestMem) -> bool {
@@ -1150,5 +1178,26 @@ mod tests {
             ),
             STATUS_IOERR
         );
+    }
+
+    #[test]
+    fn a_machine_with_several_vcpus_gets_a_request_queue_each() {
+        let disk = || Disk::memory(vec![0; 4096]);
+        let queues_told = |dev: &VirtioBlk| {
+            u16::from_le_bytes([
+                dev.config_read(CONFIG_NUM_QUEUES_OFFSET),
+                dev.config_read(CONFIG_NUM_QUEUES_OFFSET + 1),
+            ])
+        };
+        let several = VirtioBlk::new(disk()).with_queue_per_cpu(4);
+        assert_ne!(several.features() & VIRTIO_BLK_F_MQ, 0);
+        assert_eq!(several.num_queues(), 4);
+        assert_eq!(queues_told(&several), 4);
+        let one = VirtioBlk::new(disk()).with_queue_per_cpu(1);
+        assert_eq!(one.features() & VIRTIO_BLK_F_MQ, 0);
+        assert_eq!(one.num_queues(), 1);
+        let many = VirtioBlk::new(disk()).with_queue_per_cpu(1000);
+        assert_eq!(many.num_queues(), MAX_REQUEST_QUEUES);
+        assert_eq!(queues_told(&many) as usize, MAX_REQUEST_QUEUES);
     }
 }
