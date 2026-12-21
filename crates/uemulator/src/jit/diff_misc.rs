@@ -778,6 +778,28 @@ fn an_illegal_lock_prefix_raises_ud() {
     }
 }
 
+/// The x86-64 backend takes the exception flags of a division from the host CPU, which reports a
+/// subnormal divided by zero as ZE without DE. It keeps the host's result only when MXCSR has
+/// every flag it raised already, so ZE has to be there from the start.
+#[test]
+fn a_subnormal_divided_by_zero_sets_the_flags_the_interpreter_does() {
+    const MXCSR_ZERO_DIVIDE_SEEN: u32 = 0x1f84;
+    const MIN_SUBNORMAL_DOUBLE: u128 = 1;
+    const MIN_SUBNORMAL_SINGLES: u128 = 0x0000_0001_0000_0001_0000_0001_0000_0001;
+    let divisions: [(&[u8], u128); 2] = [
+        (&[0xf2, 0x0f, 0x5e, 0xc1, 0xf4], MIN_SUBNORMAL_DOUBLE), // divsd xmm0, xmm1; hlt
+        (&[0x0f, 0x5e, 0xc1, 0xf4], MIN_SUBNORMAL_SINGLES),      // divps xmm0, xmm1; hlt
+    ];
+    for (code, dividend) in divisions {
+        check_with(code, |harness| {
+            sse_setup(harness);
+            harness.cpu.mxcsr = MXCSR_ZERO_DIVIDE_SEEN;
+            harness.cpu.xmm[0] = dividend;
+            harness.cpu.xmm[1] = 0;
+        });
+    }
+}
+
 /// The scalar conversions leave the flags alone, so a condition after one still reads the flags
 /// of the instruction before it.
 #[test]
