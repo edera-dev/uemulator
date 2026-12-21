@@ -71,8 +71,8 @@ use super::vector::{
     MaskCompareForm, MaskPredicate, SINGLE_INFINITY_DOUBLED, SINGLE_MIN_NORMAL_DOUBLED,
     ScalarFloatForm, ScalarFloatOp, Shuffle, ShuffleOperand, ShuffleSource, TernaryLogicForm,
     VariableShiftForm, convert_form, crypto_form, evex_broadcast_form, extend_form,
-    float_broadcast_form, float_form, float_move_mask_form, insert_extract_form, legacy_form,
-    mask_compare_form, scalar_float_form, ternary_logic_form, variable_shift_form,
+    float_broadcast_form, float_form, float_move_mask_form, insert_extract_form, lane_extract_form,
+    legacy_form, mask_compare_form, scalar_float_form, ternary_logic_form, variable_shift_form,
 };
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{CodeMode, Insn, NO_REG, VEX_OP_FLAG};
@@ -6345,6 +6345,11 @@ impl<'a> Gen<'a> {
                 let form = whole_vector(&insn).unwrap();
                 is_store = self.whole_vector(&insn, form, next_rip, insn_index, rip);
             }
+            // vextracti128 and its kin between registers (`lane_extract_form`)
+            _ if plain && lane_extract_form(&insn).is_some() => {
+                let (insn, form) = lane_extract_form(&insn).unwrap();
+                self.evex(&insn, form, None, next_rip, insn_index, rip);
+            }
             // AVX and AVX-512 data movement, integer logic, arithmetic and compares, byte compares
             // into an opmask register, vpmovmskb, broadcasts from a general register and kmov
             // (see `evex_form`)
@@ -7664,7 +7669,11 @@ impl<'a> Gen<'a> {
                     _ => self.asm.ldr(VALUE, SCRATCH_B, 0),
                 }
             }
-            self.load_lane(VECTOR_DST, vector);
+            if form.zero_rest {
+                self.asm.vec_zero(VECTOR_DST);
+            } else {
+                self.load_lane(VECTOR_DST, vector);
+            }
             self.asm
                 .ins_general(VECTOR_DST, VALUE, form.element_log2, form.index);
             for element in (0..4).filter(|element| form.zero_mask >> element & 1 != 0) {

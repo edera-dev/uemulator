@@ -46,8 +46,8 @@ use super::vector::{
     SINGLE_INFINITY_DOUBLED, SINGLE_MIN_NORMAL_DOUBLED, ScalarFloatForm, ScalarFloatOp, Shuffle,
     ShuffleOperand, ShuffleSource, TernaryLogicForm, VariableShiftForm, convert_form, crypto_form,
     evex_broadcast_form, extend_form, float_broadcast_form, float_form, float_move_mask_form,
-    insert_extract_form, legacy_form, mask_compare_form, scalar_float_form, ternary_logic_form,
-    variable_shift_form,
+    insert_extract_form, lane_extract_form, legacy_form, mask_compare_form, scalar_float_form,
+    ternary_logic_form, variable_shift_form,
 };
 use super::x64::*;
 use crate::cpu::cet::Cet;
@@ -5491,6 +5491,11 @@ impl<'a> Gen<'a> {
                 let form = whole_vector(&insn).unwrap();
                 store = self.whole_vector(&insn, form, next, insn_index, rip);
             }
+            // vextracti128 and its kin between registers (`lane_extract_form`)
+            _ if plain && lane_extract_form(&insn).is_some() => {
+                let (insn, form) = lane_extract_form(&insn).unwrap();
+                self.evex(&insn, form, None, next, insn_index, rip);
+            }
             // AVX and AVX-512 data movement, integer logic, arithmetic and compares, byte compares
             // into an opmask register, vpmovmskb, broadcasts from a general register and kmov
             // (see `evex_form`)
@@ -7930,7 +7935,11 @@ impl<'a> Gen<'a> {
             } else {
                 self.read_reg(VALUE, insn.rm & GENERAL_REGISTER_MASK, false, 8);
             }
-            self.load_lane(HOST_XMM_DST, vector);
+            if form.zero_rest {
+                self.a.xmm_op(OPCODE_PXOR, HOST_XMM_DST, HOST_XMM_DST);
+            } else {
+                self.load_lane(HOST_XMM_DST, vector);
+            }
             self.a
                 .insert_element(form.element_log2, HOST_XMM_DST, VALUE, index);
             self.store_lane(HOST_XMM_DST, vector_lane_offset(insn.reg, 0) as i32);

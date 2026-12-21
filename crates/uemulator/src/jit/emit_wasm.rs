@@ -53,8 +53,8 @@ use super::vector::{
 use super::vector::{
     ExtendForm, FloatMoveMaskForm, InsertExtractForm, MaskCompareForm, MaskPredicate,
     TernaryLogicForm, VariableShiftForm, evex_broadcast_form, extend_form, float_broadcast_form,
-    float_move_mask_form, insert_extract_form, mask_compare_form, ternary_logic_form,
-    variable_shift_form,
+    float_move_mask_form, insert_extract_form, lane_extract_form, mask_compare_form,
+    ternary_logic_form, variable_shift_form,
 };
 use super::wasm_encode::{
     BLOCK_I64, BLOCK_TYPE, BLOCK_VOID, Calls, Code, Function, LINK_TYPE, import, op, simd,
@@ -2317,7 +2317,11 @@ impl<'a> Gen<'a> {
         );
         if form.insert {
             self.c.local_get(CPU);
-            self.push_register_lane(form.vector_source(insn), 0);
+            if form.zero_rest {
+                self.c.v128_const(0);
+            } else {
+                self.push_register_lane(form.vector_source(insn), 0);
+            }
             if let (false, Some(source)) = (memory, form.vector_element) {
                 // insertps from a register: already an i32
                 self.push_register_lane(insn.rm, 0);
@@ -8230,6 +8234,11 @@ impl<'a> Gen<'a> {
             {
                 let form = float_form(&insn).unwrap();
                 self.float_vector(&insn, form, false, next, index, rip);
+            }
+            // vextracti128 and its kin between registers (`lane_extract_form`)
+            _ if plain && self.addrs.simd && lane_extract_form(&insn).is_some() => {
+                let (insn, form) = lane_extract_form(&insn).unwrap();
+                self.evex_vector(&insn, form, false, next, index, rip);
             }
             // AVX and AVX-512 moves, integer logic, arithmetic and compares, byte compares and
             // tests into an opmask register, broadcasts from a general register, vpmovmskb and
