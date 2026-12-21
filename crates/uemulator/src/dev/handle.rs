@@ -152,8 +152,11 @@ impl Drop for DevGuard<'_> {
             // Tell the vCPUs what the device model now has waiting for them before anyone else
             // can change it.
             let devices = unsafe { &mut *self.handle.shared.devices.get() };
-            devices.publish_wake_hints();
+            let wake = devices.publish_wake_hints();
             self.handle.shared.held.store(false, Ordering::Release);
+            if let Some(wake) = wake {
+                wake.wake();
+            }
         }
     }
 }

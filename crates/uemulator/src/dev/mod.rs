@@ -407,12 +407,54 @@ pub(crate) struct Devices {
     #[snapshot(skip)]
     boot_framebuffer: Option<BootFramebuffer>,
     /// A port or MMIO access other than the local APIC's since the last release of the device
-    /// lock: the guest may have handed the device thread work (a virtio notify, a PIT or HPET
-    /// deadline), so the release wakes it. Local APIC accesses do not: each vCPU fires its own
+    /// lock: the guest may have handed the device thread work (a virtio
+    /// notify, a PIT or HPET deadline), so the release wakes it. Local APIC accesses do not: each vCPU fires its own
     /// timer (`Cpu::fire_own_timer`), and waking the device thread for every timer write of a
     /// timer-heavy guest cost a host wake-up each.
     #[snapshot(skip)]
     device_work: bool,
+}
+
+/// Who `Devices::publish_wake_hints` found something for: a bit per vCPU, and the device thread.
+pub(crate) struct WakeList {
+    links: *const crate::cpu::vcpus::VcpuLinks,
+    vcpus: [u64; Self::WORDS],
+    device_thread: bool,
+}
+
+impl WakeList {
+    const WORDS: usize =
+        (crate::cpu::profile::MAX_LOGICAL_PROCESSORS as usize).div_ceil(u64::BITS as usize);
+
+    fn new(links: &crate::cpu::vcpus::VcpuLinks) -> Self {
+        WakeList {
+            links,
+            vcpus: [0; Self::WORDS],
+            device_thread: false,
+        }
+    }
+
+    fn add_vcpu(&mut self, index: usize) {
+        self.vcpus[index / u64::BITS as usize] |= 1 << (index % u64::BITS as usize);
+    }
+
+    /// Runs after the device lock is released. The bits were published under it, so a vCPU that
+    /// has not parked yet either sees them or finds its park token set by this.
+    pub fn wake(self) {
+        // The links outlive this: `run_threaded` owns them until every vCPU thread has finished,
+        // and the caller is one of those threads or `run_threaded` itself.
+        let links = unsafe { &*self.links };
+        for (word, bits) in self.vcpus.into_iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                links.wake_vcpu(word * u64::BITS as usize + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
+        if self.device_thread {
+            links.poke_device_thread();
+        }
+    }
 }
 
 /// Mask of the low `size` bytes of a port value; sizes of 4 or more cover the whole dword.
@@ -924,21 +966,25 @@ impl Devices {
     /// is now waiting for it (`cpu/vcpus.rs`), and the device thread that the guest may have
     /// handed the devices work. The bits are recomputed from scratch each time, so the vCPUs
     /// never need the lock just to ask.
-    pub fn publish_wake_hints(&mut self) {
-        let Some(links) = self.links.as_ref().map(Arc::as_ptr) else {
-            return;
-        };
+    ///
+    /// Returns the threads that now have something to do, for the caller to wake once the lock is
+    /// free (`WakeList::wake`): waking a parked thread is a host system call, and the first thing
+    /// the woken thread does is take the lock.
+    pub fn publish_wake_hints(&mut self) -> Option<WakeList> {
+        let links = self.links.as_ref().map(Arc::as_ptr)?;
         // `links` outlives this call: only `detach_links` drops it, and that runs after every
         // vCPU thread has been joined.
         let links = unsafe { &*links };
         self.route_line_events();
+        let mut wake = WakeList::new(links);
         for cpu in 0..self.lapics.len() {
-            links.publish_device_bits(cpu, self.wake_bits(cpu));
+            if links.publish_device_bits(cpu, self.wake_bits(cpu)) {
+                wake.add_vcpu(cpu);
+            }
             links.publish_timer_deadline(cpu, self.lapics[cpu].next_deadline());
         }
-        if core::mem::take(&mut self.device_work) {
-            links.poke_device_thread();
-        }
+        wake.device_thread = core::mem::take(&mut self.device_work);
+        Some(wake)
     }
 
     /// A vCPU's local APIC, for the scheduler's INIT and start-up handling.
