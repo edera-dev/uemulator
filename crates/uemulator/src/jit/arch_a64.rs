@@ -6,7 +6,7 @@ use crate::prelude::*;
 use core::mem::offset_of;
 
 use super::a64::{self, Asm, NOP_WORD};
-use super::blocks::JUMP_CACHE_BITS;
+use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::emit::{
     CALL_TARGET, CPU, Gen, ICOUNT, PAGE_BASE, PINNED_RUNS, SAVED_OPERAND, SAVED_RESULT, TLB_BASE,
     VALUE, host_has_lse, host_has_lse2, host_has_rcpc,
@@ -617,7 +617,8 @@ const CHAIN_RIP: u32 = 1;
 /// - the exec TLB (the half `TLB_BASE` selects, which a block never leaves) has the page, so the
 ///   physical address is known without a walk and permissions were already checked;
 /// - the jump cache has a block for exactly this rip and physical address, the same key as
-///   `Jit::lookup`, and the block was not invalidated since (`Jit::valid`).
+///   `Jit::lookup`, and the block was not invalidated since (`Jit::valid`). A block that straddles
+///   its page's end needs the next page checked too (`enter_straddler`).
 ///
 /// The miss path gives back the successor's pre-charge: the loop adds it again.
 /// One more of `kind` in `Cpu::jit_transitions` (`jit::transitions`), with the `jit-stats`
@@ -642,7 +643,8 @@ fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     const TLB_ENTRY_SHIFT: u32 = core::mem::size_of::<TlbEntry>().trailing_zeros();
     // `jump_cache_hash` in `native.rs`: rip ^ (rip >> bits), masked.
     const JUMP_HASH_FOLD_SHIFT: u32 = JUMP_CACHE_BITS as u32;
-    let (entry, page, tag, phys, slot, key, miss) = (2, 3, 4, 5, 2, 4, asm.label());
+    let (entry, page, tag, phys, slot, key) = (2, 3, 4, 5, 2, 4);
+    let (miss, other_block) = (asm.label(), asm.label());
     let start = asm.here();
     asm.ldr(entry, CPU, offset_of!(Cpu, next_event) as u32);
     asm.cmp(ICOUNT, entry, true);
@@ -672,7 +674,7 @@ fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     asm.b_cond(a64::NE, miss);
     asm.ldr(key, slot, JUMP_ENTRY_PHYS_OFFSET);
     asm.cmp(key, phys, true);
-    asm.b_cond(a64::NE, miss);
+    asm.b_cond(a64::NE, other_block);
     asm.ldr(key, slot, JUMP_ENTRY_CODE_OFFSET);
     asm.cbz(key, miss, true);
     // The slot may name a block whose page was written since (`Jit::valid`).
@@ -691,7 +693,60 @@ fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     // One instruction retired in the exit code: `step_block` then adds nothing more.
     asm.mov_imm(0, 1 << EXIT_COUNT_SHIFT);
     asm.b_abs(exit_ok);
+    asm.bind(other_block);
+    enter_straddler(asm, slot, page, key, phys, miss);
     start
+}
+
+/// The chain stub's way into a block that straddles the end of its page: with `slot` a jump cache
+/// slot for `CHAIN_RIP` whose physical address, in `slot_phys`, is not `phys`, jumps to `miss`
+/// unless that is only `STRADDLER_TAG` and the exec TLB still maps the page after `page` where the
+/// block was decoded, the checks of `Jit::lookup_straddler`. The second page has to be looked at
+/// on every entry: another address space, or a remap, may put another page behind the same first
+/// one, and the block's bytes with it.
+fn enter_straddler(
+    asm: &mut Asm,
+    slot: u32,
+    page: u32,
+    slot_phys: u32,
+    phys: u32,
+    miss: a64::Label,
+) {
+    const TLB_SLOT_MASK: u64 = (TLB_ENTRIES_PER_MODE - 1) as u64;
+    const TLB_ENTRY_SHIFT: u32 = core::mem::size_of::<TlbEntry>().trailing_zeros();
+    const NEXT_PAGE_LSL12: u32 = (PAGE_SIZE >> 12) as u32;
+    let (next_page, entry, value, block) = (phys, slot_phys, 6, 7);
+    asm.eor(value, slot_phys, phys, true);
+    asm.mov_imm(block, STRADDLER_TAG);
+    asm.cmp(value, block, true);
+    asm.b_cond(a64::NE, miss);
+    asm.add_imm_lsl12(next_page, page, NEXT_PAGE_LSL12);
+    asm.lsr_imm(entry, next_page, PAGE_SHIFT);
+    assert!(asm.and_imm(entry, entry, TLB_SLOT_MASK, true));
+    asm.add_lsl(entry, TLB_BASE, entry, TLB_ENTRY_SHIFT);
+    asm.add_imm_lsl12(entry, entry, TLB_EXEC_PAGES);
+    asm.ldr(value, entry, offset_of!(TlbEntry, tag) as u32);
+    asm.cmp(value, next_page, true);
+    asm.b_cond(a64::NE, miss);
+    asm.ldr(value, entry, offset_of!(TlbEntry, addend) as u32);
+    asm.add(value, value, next_page, true);
+    asm.ldr(entry, CPU, offset_of!(Cpu, ram_base) as u32);
+    asm.sub(value, value, entry, true);
+    asm.lsr_imm(value, value, PAGE_SHIFT);
+    // The slot has the second page's physical number above the block's index.
+    asm.ldr(block, slot, JUMP_ENTRY_BLOCK_OFFSET);
+    asm.lsr_imm(entry, block, SLOT_BLOCK_BITS);
+    asm.cmp(value, entry, true);
+    asm.b_cond(a64::NE, miss);
+    assert!(asm.and_imm(block, block, SLOT_BLOCK_MASK, true));
+    let code = value;
+    asm.ldr(code, slot, JUMP_ENTRY_CODE_OFFSET);
+    asm.ldr(slot, a64::SP, VALID_SLOT);
+    asm.ldr_r(slot, slot, block, 1, false);
+    asm.cbz(slot, miss, false);
+    asm.mov(PAGE_BASE, page);
+    count_transition(asm, Transition::StubHit);
+    asm.br(code);
 }
 
 /// The mapping check of a cross-page link (`Gen::fixed_exit`), called with `bl` and x1 = the

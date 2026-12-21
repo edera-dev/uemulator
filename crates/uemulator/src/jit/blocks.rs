@@ -77,10 +77,10 @@ pub(super) const PAGE_MASK: u64 = PAGE_SIZE - 1;
 
 pub(super) const JUMP_CACHE_BITS: usize = 16;
 
-/// Set in the `phys_addr` of a jump cache slot that holds a straddling block, so the chain stub
-/// (which compares it with the exact physical address and validates only the first page) never
-/// takes it. `Jit::lookup_straddler` does, after checking the second page. Physical addresses are
-/// far below it.
+/// Set in the `phys_addr` of a jump cache slot that holds a straddling block, so it never equals
+/// the exact physical address the chain stub and `Jit::lookup` compare it with after validating
+/// only the first page. The stub's straddler path and `Jit::lookup_straddler` take it, after
+/// checking the second page. Physical addresses are far below it.
 pub(super) const STRADDLER_TAG: u64 = 1 << 63;
 /// A straddling slot keeps the physical page number of the second page above the block index in
 /// `JumpEntry::block`.

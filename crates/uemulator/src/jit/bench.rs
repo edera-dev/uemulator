@@ -567,6 +567,28 @@ fn far_call_loop() {
     bench("far-call", FAR_CALL_LOOP, TIMED_ITERATIONS);
 }
 
+/// `jmp 1f; <nops to the page's last two bytes>; 1: add rax, 1 (imm32, over the boundary);
+/// dec rcx; jnz 1b; hlt`: a block that straddles a page on every iteration, which costs a trip
+/// through the run loop where the chain stub does not enter it.
+fn straddling_loop() -> Vec<u8> {
+    const NOP: u8 = 0x90;
+    const BYTES_BEFORE_THE_BOUNDARY: u64 = 2;
+    let start = (CODE_BASE | (PAGE_BYTES - 1)) + 1 - BYTES_BEFORE_THE_BOUNDARY - CODE_BASE;
+    let mut code = vec![0xe9];
+    code.extend_from_slice(&((start - JMP_REL32_LENGTH) as u32).to_le_bytes());
+    code.resize(start as usize, NOP);
+    code.extend_from_slice(&[
+        0x48, 0x05, 0x01, 0x00, 0x00, 0x00, 0x48, 0xff, 0xc9, 0x75, 0xf5, 0xf4,
+    ]);
+    code
+}
+
+#[test]
+#[ignore]
+fn straddling_instruction_loop() {
+    bench("straddle", &straddling_loop(), TIMED_ITERATIONS);
+}
+
 #[test]
 #[ignore]
 fn far_jump_loop_bench() {
