@@ -4,7 +4,7 @@
  *
  *   x86_64-linux-musl-gcc -O2 -static -o target/perf-guest/ubench hack/perf/guest/ubench.c
  *
- * `ubench [all|sys|mem|disk|net|randread] [path or host]`; `net` needs `netsrv.py` on the host.
+ * `ubench [all|sys|mem|disk|net|netmany|randread] [path or host]`; `net` needs `netsrv.py` on the host.
  * Every line is `name value unit`, which `ab.py` collects. Times are the guest's own clock, which
  * follows the host's on the realtime clock (the default).
  */
@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -99,6 +100,34 @@ static void bench_net(const char *ip, size_t total_mb) {
     report("net tcp rr 1B", n / (now() - t), "trans/s"); close(s);
 }
 
+/* One child per connection, each moving `mb` MiB to (5202) or from (5201) the host. */
+static void bench_net_parallel(const char *ip, int port, int streams, size_t mb, const char *name) {
+    double t = now();
+    for (int i = 0; i < streams; i++) {
+        if (fork()) continue;
+        size_t bs = 256 << 10; char *buf = malloc(bs); memset(buf, 7, bs); ssize_t r;
+        int s = dial(ip, port); if (s < 0) _exit(1);
+        if (port == 5201) {
+            int len = snprintf(buf, bs, "%zu\n", mb); write(s, buf, len);
+            size_t got = 0; while ((r = read(s, buf, bs)) > 0) got += r;
+            if (got != mb << 20) printf("short stream: %zu\n", got);
+        } else {
+            for (size_t sent = 0; sent < mb << 20; sent += r) if ((r = write(s, buf, bs)) <= 0) _exit(1);
+            shutdown(s, SHUT_WR); if (read(s, buf, 2) <= 0) printf("no answer from the sink\n");
+        }
+        _exit(0);
+    }
+    while (wait(NULL) > 0) {}
+    report(name, (double)(mb << 20) * streams / (now() - t) / 1e6, "MB/s");
+}
+static void bench_net_many(const char *ip) {
+    bench_net_parallel(ip, 5201, 16, 32, "net rx, 16 connections");
+    bench_net_parallel(ip, 5202, 16, 32, "net tx, 16 connections");
+    long n = 500; char b[1] = { 0 }; double t = now();
+    for (long i = 0; i < n; i++) { int s = dial(ip, 5203); if (s < 0) return; write(s, b, 1); read(s, b, 1); close(s); }
+    report("net connect+rr+close", n / (now() - t), "conn/s");
+}
+
 int main(int argc, char **argv) {
     const char *what = argc > 1 ? argv[1] : "all";
     double w = now();
@@ -114,5 +143,6 @@ int main(int argc, char **argv) {
         report("disk rand read 4K (long)", n / (now() - t), "IOPS"); close(fd); unlink(path);
     }
     if (!strcmp(what, "all") || !strcmp(what, "net")) bench_net(argc > 2 ? argv[2] : "10.0.2.2", 256);
+    if (!strcmp(what, "all") || !strcmp(what, "net") || !strcmp(what, "netmany")) bench_net_many(argc > 2 ? argv[2] : "10.0.2.2");
     report("guest elapsed", now() - w, "s");
 }
