@@ -893,6 +893,7 @@ impl Cpu {
             )
         };
         let user_ssp = self.shadow_stack_fast_return(i.opsize == 8)?;
+        let under_step_debug = self.debug_slow_path();
         self.seg[SEG_CS] = Seg {
             sel: code_selector | SELECTOR_RPL_USER,
             base: 0,
@@ -913,6 +914,12 @@ impl Cpu {
             self.cet.ssp = ssp;
         }
         self.rip = target;
+        // A TF that sysret itself sets traps right after it, not one instruction later like
+        // iretq's. `step_debug` sees to that where it runs the instruction, which it does not
+        // when there was nothing to watch for before.
+        if self.eflags & TF != 0 && !under_step_debug {
+            return Err(self.debug_exception(debug::DR6_SINGLE_STEP));
+        }
         Ok(())
     }
 
@@ -5253,7 +5260,13 @@ mod sys_tests {
             enable(&mut h);
             h.cpu.gpr[RCX] = USER_CODE;
             h.cpu.gpr[R11] = u64::MAX;
-            assert_eq!(h.run(1), Stop::Limit);
+            // With TF among them it traps on its way out, so the flags are looked at from there.
+            let trap = Stop::Fault {
+                vector: crate::cpu::debug::VECTOR_DEBUG,
+                error_code: None,
+                software: false,
+            };
+            assert_eq!(h.run(1), trap);
             // CF PF AF ZF SF TF IF DF OF NT AC VIF VIP ID, plus the always-set bit 1.
             let restored = [0, 2, 4, 6, 7, 8, 9, 10, 11, 14, 18, 19, 20, 21]
                 .iter()
