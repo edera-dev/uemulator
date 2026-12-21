@@ -236,6 +236,9 @@ mod diff_flags;
 mod diff_float;
 #[cfg(test)]
 mod diff_flow;
+// Its long run needs a real JIT to compare with.
+#[cfg(all(test, feature = "jit"))]
+mod diff_fuzz;
 #[cfg(test)]
 mod diff_hazards;
 #[cfg(test)]
