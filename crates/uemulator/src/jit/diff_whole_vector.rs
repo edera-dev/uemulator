@@ -426,7 +426,11 @@ fn only_the_next_two_rounds_of_the_same_state_are_computed_ahead() {
         Some((jit, _)) => jit.cpu.sha256_next_rounds != 0,
         None => false,
     };
-    let four_rounds = cfg!(all(target_arch = "aarch64", target_feature = "sha2"));
+    let four_rounds = cfg!(all(
+        feature = "jit",
+        target_arch = "aarch64",
+        target_feature = "sha2"
+    ));
     let plain = [FIRST_ROUNDS, SCHEDULE_DOWN, NEXT_ROUNDS].concat();
     assert_eq!(ahead(&check_with(&with_hlt(plain), sse_setup)), four_rounds);
     for between in BETWEEN_ROUNDS {
