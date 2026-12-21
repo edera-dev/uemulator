@@ -1160,6 +1160,12 @@ fn word_cmovs_run_without_the_interpreter() {
 }
 
 const PAUSE: &[u8] = &[0xf3, 0x90];
+/// mov rax, cr0
+#[cfg(feature = "jit")]
+const MOV_FROM_CR0: &[u8] = &[0x0f, 0x20, 0xc0];
+/// mov r12, cr4
+#[cfg(feature = "jit")]
+const MOV_FROM_CR4: &[u8] = &[0x41, 0x0f, 0x20, 0xe4];
 const RDTSC: &[u8] = &[0x0f, 0x31];
 const PUSHF: &[u8] = &[0x9c];
 const STI: &[u8] = &[0xfb];
@@ -1228,26 +1234,13 @@ fn pause_with_several_vcpus_matches_the_interpreter() {
 #[cfg(feature = "jit")]
 fn system_instructions_run_without_the_interpreter() {
     let mut forms: Vec<&[u8]> = vec![PAUSE, RDTSC, PUSHF, CLI];
+    // The wasm backend leaves control registers to the interpreter.
+    if cfg!(not(target_arch = "wasm32")) {
+        forms.extend([MOV_FROM_CR0, MOV_FROM_CR4]);
+    }
     forms.extend(OPMASK_TESTS.iter().map(|(_, code)| *code));
     assert_lowered(&forms);
-    // sti ends its block: once is enough
     assert_lowered_after(CLI, &[STI]);
-}
-
-/// sti opens the interrupt shadow (not part of `Snapshot`) exactly when IF was clear.
-#[test]
-fn sti_leaves_the_interrupt_shadow_as_the_interpreter() {
-    for code in [cat(&[CLI, STI]), cat(&[STI, STI])] {
-        let result = run_checked(&warmed(&[&code[..], &[0xf4]].concat()), |harness| {
-            setup(harness, 1)
-        });
-        if let Some((jit, _)) = &result.jit {
-            assert_eq!(
-                jit.cpu.interrupt_shadow, result.interpreter.cpu.interrupt_shadow,
-                "{code:x?}"
-            );
-        }
-    }
 }
 
 /// mov r/m, sreg and cld/std.

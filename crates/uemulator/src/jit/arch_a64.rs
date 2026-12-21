@@ -216,6 +216,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         },
         rdtsc: helper_stub(&mut asm, helpers::helper_rdtsc as *const () as usize as u64),
         pause: helper_stub(&mut asm, helpers::helper_pause as *const () as usize as u64),
+        sti: helper_stub(&mut asm, helpers::helper_sti as *const () as usize as u64),
         exit_ok,
         exit_fail,
         chain,
@@ -607,7 +608,7 @@ const CHAIN_RIP: u32 = 1;
 ///   does at block boundaries are not starved;
 /// - `block_exit_requested` is clear: a store of the block just left (for example the push of a
 ///   `call`) hit a page holding translated code, and the successor may be stale;
-/// - the exec TLB (the half `TLB_BASE` selects, which a block never leaves) has the page, so the
+/// - the exec TLB (the half `TLB_BASE` selects) has the page, so the
 ///   physical address is known without a walk and permissions were already checked;
 /// - the jump cache has a block for exactly this rip and physical address, the same key as
 ///   `Jit::lookup`, and the block was not invalidated since (`Jit::valid`).
@@ -783,6 +784,7 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
         addrs.materialize_flags,
         addrs.rdtsc,
         addrs.pause,
+        addrs.sti,
         addrs.load_stack,
         addrs.store_stack,
     ];

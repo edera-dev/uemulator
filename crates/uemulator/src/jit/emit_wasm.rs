@@ -110,7 +110,6 @@ const MULTI: u32 = offset_of!(Cpu, multi) as u32;
 const PKRU: u32 = offset_of!(Cpu, pkru) as u32;
 const TSC_AUX: u32 = offset_of!(Cpu, tsc_aux) as u32;
 const KGSBASE: u32 = offset_of!(Cpu, kgsbase) as u32;
-const INTERRUPT_SHADOW: u32 = offset_of!(Cpu, interrupt_shadow) as u32;
 const SEG_SELECTOR: u32 = (offset_of!(Cpu, seg) + offset_of!(Seg, sel)) as u32;
 /// `Svm::guest`, an `Option<Box<_>>`: a nullable pointer, so a 4-byte word on wasm32 that is
 /// zero exactly when no SVM guest runs (whose host could intercept pause, rdtsc and pushf).
@@ -1243,7 +1242,12 @@ impl<'a> Gen<'a> {
         self.c.call_import(import::EXEC, &self.addrs.calls);
         self.vector_clobbering_calls += 1;
         self.check_status(insn_index as u32, true);
-        if terminal {
+        if terminal && chains_after(&self.insns[insn_index]) {
+            // `exec` left the target in `Cpu::rip`; the next block loads its own TLB base.
+            self.count_transition(Transition::Indirect);
+            self.count_transition(Transition::StubIndirect);
+            self.chain_exit(insn_index as u32 + 1);
+        } else if terminal {
             self.exit_ok(insn_index as u32 + 1);
         }
         self.flags = None;
@@ -6253,11 +6257,10 @@ impl<'a> Gen<'a> {
         self.flags = None;
     }
 
-    /// sti at CPL <= IOPL: IF set, and the one-instruction interrupt shadow opened when IF was
-    /// clear. Above IOPL (#GP, or VME/PVI's virtual flag) the interpreter runs it. sti ends its
-    /// block (`ends_block`), which `compile` does with an exit to the run loop, where a pending
-    /// interrupt is taken once the shadow has passed.
-    fn sti(&mut self, index: u32, rip: u64) {
+    /// sti at CPL <= IOPL: nothing when IF is set, else `helper_sti`, which may ask the block to
+    /// end here (the exit check follows). Above IOPL (#GP, or VME/PVI's virtual flag) the
+    /// interpreter runs it.
+    fn sti(&mut self, index: u32, next: u64, rip: u64) {
         self.c
             .local_get(CPU)
             .mem(op::I64_LOAD, EFLAGS)
@@ -6278,20 +6281,18 @@ impl<'a> Gen<'a> {
             .op(op::I64_AND)
             .op(op::I64_EQZ)
             .begin_if(BLOCK_VOID);
+        let ends_block = if self.last { STI_ENDS_BLOCK } else { 0 };
         self.c
             .local_get(CPU)
-            .i64_const(1)
-            .mem(op::I64_STORE8, INTERRUPT_SHADOW);
-        self.c
-            .local_get(CPU)
-            .local_get(VALUE)
-            .i64_const(IF as i64)
-            .op(op::I64_OR)
-            .mem(op::I64_STORE, EFLAGS);
+            .i64_const(ends_block as i64)
+            .call_import(import::STI, &self.addrs.calls)
+            .op(op::DROP);
+        self.vector_clobbering_calls += 1;
         self.end();
         self.c.op(op::ELSE);
         self.helper_in_branch(index as usize, rip);
         self.end();
+        self.smc_check(index, next);
     }
 
     /// swapgs, clac, stac or cli, inline at CPL 0. At any other CPL (or, for cli, CPL > IOPL,
@@ -7759,7 +7760,7 @@ impl<'a> Gen<'a> {
                 self.pushf(k, rip);
                 store = true;
             }
-            0xfb if !insn.lock => self.sti(k, rip),
+            0xfb if !insn.lock => self.sti(k, next, rip),
             // popf; it ends the block like sti
             0x9d if !insn.p66 && !insn.lock => self.popf(k, rip),
             // cld / std: only DF changes; the string instructions read it from `Cpu::eflags`
@@ -8700,7 +8701,7 @@ impl<'a> Gen<'a> {
                     continue;
                 }
                 if terminal && !is_inline_terminator(&self.insns[index]) {
-                    // An inline instruction the run loop must see the effect of (sti): back to
+                    // An inline instruction the run loop must see the effect of (popf): back to
                     // it, not on to the next block. (A jcc is terminal too, but one that is not
                     // the block's last is a side exit, after which the block goes on.)
                     self.flush_flags();

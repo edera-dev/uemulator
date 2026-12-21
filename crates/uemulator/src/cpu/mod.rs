@@ -20,13 +20,13 @@ pub(crate) mod decode;
 #[cfg(test)]
 mod dirty_tests;
 pub(crate) mod exception;
-mod exec;
+pub(crate) mod exec;
 pub(crate) mod flags;
 mod fpu;
 pub(crate) mod gdb;
 #[cfg(test)]
 pub(crate) mod hwcorpus;
-mod invlpgb;
+pub(crate) mod invlpgb;
 pub(crate) mod legacy;
 mod legacy_flow;
 #[cfg(test)]
@@ -168,6 +168,8 @@ pub(crate) fn default_host_clock() -> Option<HostClockFn> {
 /// Virtual time per retired instruction. `now_ns`/`tsc` are derived from `icount`, which makes
 /// guest time deterministic unless the clock is realtime.
 pub(crate) const NS_PER_INSN: u64 = 1;
+/// More instructions than one JIT block has (`jit::blocks::MAX_INSNS`).
+pub(crate) const BLOCK_INSNS_LIMIT: u64 = 64;
 /// Instructions between `service_events` polls (stop flag, device timers). The check happens
 /// at step boundaries, so with the JIT it can overshoot by up to one block.
 const EVENT_INTERVAL: u64 = 4096;
@@ -671,7 +673,8 @@ pub(crate) struct Cpu {
     /// `JitMode::code_tag` of the mode the running chain of JIT blocks was compiled for, set by
     /// `step_block`. Blocks of different modes at the same physical address are different blocks
     /// (`jit/blocks.rs`, `BlockKey`); within a chain the mode cannot change, because everything
-    /// that changes it ends the block through the run loop (`docs/plans/42-legacy-jit.md`).
+    /// that changes it ends the block through the run loop (`docs/plans/42-legacy-jit.md`) or
+    /// asks `may_chain`.
     #[snapshot(skip)]
     pub jit_code_tag: u64,
     /// `ram_base - jit_code_tag`, wrapping: what the chain stubs subtract from a host address to
@@ -1389,6 +1392,65 @@ impl Cpu {
         self.pmu_mode_changed();
     }
 
+    /// Whether the run loop, entered at this instruction boundary, would find nothing to do before
+    /// the next instruction (`before_step`, the event deadline aside, which chained blocks check
+    /// themselves): no interrupt or NMI that could be taken now, no request from another thread.
+    /// For generated code that has just let interrupts in and wants to run on. May say no
+    /// needlessly (any SVM or debugger involvement does); must never say yes to an interrupt that
+    /// is already waiting, or the guest takes it thousands of instructions late.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn nothing_waits(&mut self) -> bool {
+        if self.svm.guest.is_some() || !self.svm.gif || self.debugger.is_some() {
+            return false;
+        }
+        let interrupts_enabled = self.eflags & flags::IF != 0;
+        if self.threads.is_some() {
+            let ignored = if interrupts_enabled {
+                0
+            } else {
+                vcpus::ATTENTION_IRQ
+            };
+            return self.attention() & !ignored == 0;
+        }
+        let waiting = self.devices_waiting();
+        !(waiting.interrupt && interrupts_enabled || waiting.nmi && !self.nmi_blocked)
+    }
+
+    /// Whether generated code may go on at `rip` without the run loop after an instruction that
+    /// can change the privilege level, the flags and the address space (`jit::helpers::
+    /// chains_after`): blocks chain (the lockstep verifier's do not), the JIT still runs this
+    /// code, in the mode its return stack and `chain_phys_bias` were set up for, and
+    /// `nothing_waits`. Sets the shadow-stack switch for the new privilege level, which
+    /// `step_block` otherwise latches per entry.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn may_chain(&mut self) -> bool {
+        if self.block_exit_requested
+            || self.interrupt_shadow
+            || !self.jit.as_ref().is_some_and(|jit| jit.chains())
+        {
+            return false;
+        }
+        // Every iretq from a fault loads RF. With no breakpoint for it to hold off (`uses_jit`
+        // checks once it is clear) all it does is go away with the next instruction, so it goes
+        // now. The next block has to run for that, so not if the event deadline could stop it: an
+        // interrupt taken there pushes RF. One raised later on another thread can still find the
+        // block not started; its frame lacks an RF that holds off nothing.
+        let resume = self.eflags & flags::RF;
+        if resume != 0 && self.icount + BLOCK_INSNS_LIMIT >= self.next_event {
+            return false;
+        }
+        self.eflags &= !flags::RF;
+        let goes_on = self.uses_jit()
+            && self.jit_mode().map(|mode| mode.code_tag()) == Some(self.jit_code_tag)
+            && self.nothing_waits();
+        if goes_on {
+            self.shadow_stack_on = self.shadow_stack_active();
+        } else {
+            self.eflags |= resume;
+        }
+        goes_on
+    }
+
     /// Whether the next step runs a JIT block: code in a mode the JIT compiles (`jit_mode`) with a
     /// JIT, unless a performance
     /// counter or the branch record has to see every instruction (`pmu.rs`) or something may
@@ -1750,6 +1812,9 @@ impl Cpu {
             for attempt in 0..attempts {
                 if attempt > 0 {
                     shadow.icount += 1;
+                    // The run loop's part between two steps: the instruction after `sti` ends its
+                    // shadow, also in the middle of a block.
+                    shadow.interrupt_shadow = false;
                 }
                 // the oracle never has a JIT: `dispatch_step` interprets, `step_debug` included
                 shadow_result = shadow.dispatch_step();
@@ -3876,6 +3941,8 @@ mod cpu_tests {
                 h.write(DEBUG_HANDLER, &COUNT_AND_RESUME);
                 h.cpu.next_event = u64::MAX;
             }
+            // As `--verify` runs: the lockstep counts one block at a time.
+            main.cpu.jit = crate::jit::Jit::new(false).map(Box::new);
             let reason = main.cpu.run_verify(&mut shadow.cpu);
             assert!(matches!(reason, ExitReason::Reset), "{reason:?}");
             // The popfq that sets TF does not trap; the 150 loop instructions, then the pushfq,

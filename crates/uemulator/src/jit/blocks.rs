@@ -70,6 +70,7 @@ fn branch_target(insn: &Insn, rip: u64) -> u64 {
 
 /// Longest block, in guest instructions.
 pub(super) const MAX_INSNS: usize = 48;
+const _: () = assert!((MAX_INSNS as u64) < crate::cpu::BLOCK_INSNS_LIMIT);
 pub(super) const MAX_INSN_LEN: usize = 15;
 pub(super) const PAGE_SHIFT: u32 = 12;
 pub(super) const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;

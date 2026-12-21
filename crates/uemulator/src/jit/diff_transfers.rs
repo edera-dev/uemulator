@@ -1,0 +1,402 @@
+//! The kernel's entry, exit and address-space switch instructions (`helpers::chains_after`) and
+//! `sti` run without the run loop unless it has something to do: that they do, that the run
+//! matches the interpreter's, and that the run loop still gets its turn exactly where an
+//! interrupt, an NMI or a debug trap is due. The kernel and user halves are in pages of their own
+//! rights, and every case is warmed up first, so the blocks to run on into exist.
+
+use crate::cpu::flags::{IF, TF};
+use crate::cpu::test_support::*;
+use crate::testkit::*;
+
+const USER_PAGE: u64 = 0x0000_3000_0000_0000;
+/// Not at the same page offset as `KERNEL_CODE`: they would share a jump cache entry, evict one
+/// another, and nothing here would ever chain.
+const USER_CODE: u64 = USER_PAGE + USER_OFFSET;
+const USER_OFFSET: u64 = 0x40;
+const KERNEL_CODE: u64 = 0xffff_8000_0000_0000;
+const HANDLER_CODE: u64 = KERNEL_CODE + 0x1000;
+/// In a page only the kernel can touch. The user halves run on it too, without using it.
+const KERNEL_STACK: u64 = KERNEL_CODE + 0x4000;
+const USER_FRAME: u64 = SCRATCH + 0x6000;
+const KERNEL_FRAME: u64 = SCRATCH + 0x7000;
+const HANDLER_FRAME: u64 = SCRATCH + 0x8000;
+const STACK_FRAME: u64 = SCRATCH + 0x9000;
+/// Where the handlers for what a test waits for and for the #UD that ends a run are.
+const EXPECTED_HANDLER: u64 = HANDLER_CODE;
+const UD_HANDLER: u64 = HANDLER_CODE + 0x100;
+
+/// RFLAGS bit 1 always reads 1.
+const RESERVED_ONE: u64 = 1 << 1;
+const EFER_SCE: u64 = 1;
+/// syscall loads 0x10 and 0x18, sysretq 0x23 and 0x1b, sysretl CS 0x13.
+const STAR: u64 = 0x10 << 32 | 0x10 << 48;
+const VECTOR_DB: u8 = 1;
+const VECTOR_NMI: u8 = 2;
+const VECTOR_UD: u8 = 6;
+const R12: usize = 12;
+
+// l: syscall; dec r8; jnz l; ud2
+const USER_LOOP: &[u8] = &[0x0f, 0x05, 0x49, 0xff, 0xc8, 0x75, 0xf9, 0x0f, 0x0b];
+// add rbx, 1; ud2
+const USER_ONCE: &[u8] = &[0x48, 0x83, 0xc3, 0x01, 0x0f, 0x0b];
+
+// swapgs; mov rax, cr3; mov cr3, rax; sti; add r10, 1; cli; swapgs; sysretq
+const SWITCH_AND_SYSRET: &[u8] = &[
+    0x0f, 0x01, 0xf8, 0x0f, 0x20, 0xd8, 0x0f, 0x22, 0xd8, 0xfb, 0x49, 0x83, 0xc2, 0x01, 0xfa, 0x0f,
+    0x01, 0xf8, 0x48, 0x0f, 0x07,
+];
+// push 0x2b; push rdi; push r11; or qword ptr [rsp], 0x10000 (RF); push 0x23; push rcx;
+// add r10, 1; iretq
+const IRETQ_WITH_RF: &[u8] = &[
+    0x6a, 0x2b, 0x57, 0x41, 0x53, 0x48, 0x81, 0x0c, 0x24, 0x00, 0x00, 0x01, 0x00, 0x6a, 0x23, 0x51,
+    0x49, 0x83, 0xc2, 0x01, 0x48, 0xcf,
+];
+// invlpg [rsi]; mov r12, cr0; mov r13, cr2; mov r14, cr3; mov r15, cr4; add r10, 1; sysretq
+const INVLPG_AND_READS: &[u8] = &[
+    0x0f, 0x01, 0x3e, 0x41, 0x0f, 0x20, 0xc4, 0x41, 0x0f, 0x20, 0xd5, 0x41, 0x0f, 0x20, 0xde, 0x41,
+    0x0f, 0x20, 0xe7, 0x49, 0x83, 0xc2, 0x01, 0x48, 0x0f, 0x07,
+];
+// add r10, 1; sysretq
+const SYSRETQ: &[u8] = &[0x49, 0x83, 0xc2, 0x01, 0x48, 0x0f, 0x07];
+
+fn rig(user: &[u8], kernel: &[u8], jit: bool) -> Option<Harness> {
+    // mov al, 0xfe; out 0x64, al; hlt: a reset
+    const RESET: &[u8] = &[0xb0, 0xfe, 0xe6, 0x64, HLT];
+    const SUPERVISOR: u64 = PTE_P | PTE_W;
+    let mut h = Harness::new(&[HLT]);
+    if jit && !h.enable_jit() {
+        return None;
+    }
+    let mut tables = PageTables::new(&mut h.cpu);
+    for (linear, physical, flags) in [
+        (USER_PAGE, USER_FRAME, PTE_PRESENT_WRITABLE_USER),
+        (KERNEL_CODE, KERNEL_FRAME, SUPERVISOR),
+        (HANDLER_CODE, HANDLER_FRAME, SUPERVISOR),
+        (KERNEL_STACK - PAGE, STACK_FRAME, SUPERVISOR),
+        (GDT_BASE, GDT_BASE, SUPERVISOR),
+        (IDT_BASE, IDT_BASE, SUPERVISOR),
+        (TSS_BASE, TSS_BASE, SUPERVISOR),
+    ] {
+        tables.map_4k(&mut h.cpu, linear, physical, flags);
+    }
+    install_idt(&mut h);
+    install_tss(&mut h, [KERNEL_STACK, 0, 0], [0; 7]);
+    set_gate(&mut h, VECTOR_UD, Gate::interrupt(UD_HANDLER));
+    h.write(USER_FRAME + USER_OFFSET, user);
+    h.write(KERNEL_FRAME, kernel);
+    h.write(HANDLER_FRAME, RESET);
+    h.write(HANDLER_FRAME + (UD_HANDLER - HANDLER_CODE), &[HLT]);
+    h.cpu.efer |= EFER_SCE;
+    h.cpu.star = STAR;
+    h.cpu.lstar = KERNEL_CODE;
+    h.cpu.cstar = KERNEL_CODE;
+    h.cpu.sfmask = IF;
+    Some(h)
+}
+
+fn enter_user(h: &mut Harness) {
+    enter_user_mode(h);
+    h.cpu.rip = USER_CODE;
+    h.cpu.eflags = RESERVED_ONE | IF;
+    h.cpu.gpr[RSP] = KERNEL_STACK;
+    h.cpu.gpr[RDI] = KERNEL_STACK;
+    h.cpu.gpr[RSI] = USER_CODE;
+}
+
+/// Enters the kernel half with IF clear and `rflags` for it to return with.
+fn enter_kernel(h: &mut Harness, rflags: u64) {
+    h.cpu.set_cpl(0);
+    h.cpu.seg[crate::cpu::SEG_CS] = h.cpu.load_desc_seg(KERNEL_CS, true).unwrap();
+    h.cpu.seg[crate::cpu::SEG_SS] = h.cpu.load_desc_seg(KERNEL_DS, true).unwrap();
+    h.cpu.halted = false;
+    h.cpu.rip = KERNEL_CODE;
+    h.cpu.eflags = RESERVED_ONE;
+    h.cpu.gpr = [0; 16];
+    h.cpu.gpr[RSP] = KERNEL_STACK;
+    h.cpu.gpr[RDI] = KERNEL_STACK;
+    h.cpu.gpr[RCX] = USER_CODE;
+    h.cpu.gpr[R11] = rflags;
+}
+
+/// Runs the user loop `iterations` times to its `ud2`; returns the steps the run loop took.
+fn run_loop(h: &mut Harness, iterations: u64) -> u64 {
+    enter_user(h);
+    h.cpu.gpr[R8] = iterations;
+    h.cpu.next_event = u64::MAX;
+    for steps in 1.. {
+        h.cpu.interrupt_shadow = false;
+        h.cpu.icount += 1;
+        if let Err(exception) = h.cpu.dispatch_step() {
+            let (vector, _) = fault_of::<()>(Err(exception));
+            assert_eq!(vector, VECTOR_UD, "{}", h.cpu.dump_regs());
+            return steps;
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn round_trips_through_the_kernel_stay_in_generated_code() {
+    const ITERATIONS: u64 = 1000;
+    // The first entry, and what the return to the first round's flags or the last `ud2` take.
+    const FEW: u64 = 5;
+    for kernel in [SYSRETQ, SWITCH_AND_SYSRET, IRETQ_WITH_RF, INVLPG_AND_READS] {
+        let mut interpreted = rig(USER_LOOP, kernel, false).unwrap();
+        let Some(mut jitted) = rig(USER_LOOP, kernel, true) else {
+            return;
+        };
+        for h in [&mut interpreted, &mut jitted] {
+            run_loop(h, 20);
+        }
+        let steps = run_loop(&mut jitted, ITERATIONS);
+        run_loop(&mut interpreted, ITERATIONS);
+        assert_eq!(jitted.snapshot(), interpreted.snapshot(), "{kernel:x?}");
+        assert_eq!(jitted.cpu.gpr[R10], 20 + ITERATIONS);
+        // A CR3 write or invlpg empties the TLB: each round trip then finds its pages again
+        // through the run loop.
+        let refills = if kernel == SWITCH_AND_SYSRET || kernel == INVLPG_AND_READS {
+            2 * ITERATIONS
+        } else {
+            0
+        };
+        assert!(steps <= refills + FEW, "{steps} steps: {kernel:x?}");
+    }
+}
+
+/// sysretl changes the mode blocks are compiled for, so the run loop has to pick the block.
+#[test]
+fn round_trips_from_compatibility_mode_match_the_interpreter() {
+    // l: syscall; dec esi; jnz l; ud2
+    const COMPAT_LOOP: &[u8] = &[0x0f, 0x05, 0x4e, 0x75, 0xfb, 0x0f, 0x0b];
+    const LOW_PAGE: u64 = 0x3000_0000;
+    const LOW_CODE: u64 = LOW_PAGE + USER_OFFSET;
+    // add r10, 1; sysretl
+    const SYSRETL: &[u8] = &[0x49, 0x83, 0xc2, 0x01, 0x0f, 0x07];
+    let run = |jit| {
+        let mut h = Harness::new(&[HLT]);
+        if jit && !h.enable_jit() {
+            return None;
+        }
+        // Before the page tables, which do not map the GDT.
+        enter_user_mode(&mut h);
+        let mut tables = PageTables::new(&mut h.cpu);
+        let user = PTE_PRESENT_WRITABLE_USER;
+        tables.map_4k(&mut h.cpu, LOW_PAGE, USER_FRAME, user);
+        tables.map_4k(&mut h.cpu, KERNEL_CODE, KERNEL_FRAME, PTE_P | PTE_W);
+        h.write(USER_FRAME + USER_OFFSET, COMPAT_LOOP);
+        h.write(KERNEL_FRAME, SYSRETL);
+        // Blocks of 64-bit code at the loop's second instruction, which is a `jnz` there: the way
+        // back to compatibility mode must not find them.
+        const ZF: u64 = 1 << 6;
+        for _ in 0..3 {
+            h.cpu.rip = LOW_CODE + 2;
+            h.cpu.eflags = RESERVED_ONE | ZF;
+            assert!(matches!(h.run(10), Stop::Fault { .. }));
+        }
+        h.cpu.set_cpl(0);
+        h.cpu.seg[crate::cpu::SEG_CS].sel = KERNEL_CS;
+        h.cpu.seg[crate::cpu::SEG_SS].sel = KERNEL_DS;
+        h.cpu.efer |= EFER_SCE;
+        h.cpu.star = STAR;
+        h.cpu.cstar = KERNEL_CODE;
+        h.cpu.eflags = RESERVED_ONE;
+        h.cpu.rip = KERNEL_CODE;
+        h.cpu.gpr[R11] = RESERVED_ONE;
+        h.cpu.gpr[RCX] = LOW_CODE;
+        h.cpu.gpr[RSI] = 200;
+        let stop = h.run(1_000_000);
+        assert!(
+            matches!(
+                stop,
+                Stop::Fault {
+                    vector: VECTOR_UD,
+                    ..
+                }
+            ),
+            "{stop:?}"
+        );
+        Some(h.snapshot())
+    };
+    let interpreted = run(false).unwrap();
+    // The run starts on its way out of the kernel.
+    assert_eq!(interpreted.gpr[R10], 201);
+    if let Some(jitted) = run(true) {
+        assert_eq!(jitted, interpreted);
+    }
+}
+
+/// Makes the 8259 master deliver IRQ 1 at `IRQ_VECTOR`, and raises it.
+const IRQ_VECTOR: u8 = 0x21;
+
+fn raise_irq(h: &mut Harness) {
+    const COMMAND: u16 = 0x20;
+    const DATA: u16 = 0x21;
+    const ICW1_INIT_WITH_ICW4: u32 = 0x11;
+    const ICW3_SLAVE_ON_IRQ2: u32 = 4;
+    const ICW4_8086: u32 = 1;
+    let vector_base = (IRQ_VECTOR & !7) as u32;
+    h.cpu.dev.io_out(COMMAND, 1, ICW1_INIT_WITH_ICW4, 0);
+    for word in [vector_base, ICW3_SLAVE_ON_IRQ2, ICW4_8086] {
+        h.cpu.dev.io_out(DATA, 1, word, 0);
+    }
+    h.cpu.dev.pic.raise(1);
+}
+
+fn raise_nmi(h: &mut Harness) {
+    use crate::dev::apic::{DELIVERY_NMI, Interrupt};
+    h.cpu.dev.lapic_of(0).accept_addressed(&Interrupt {
+        vector: 0,
+        delivery_mode: DELIVERY_NMI,
+        logical: false,
+        level_triggered: false,
+        destination: 0,
+    });
+}
+
+/// What is waiting when an instruction lets it in.
+#[derive(Clone, Copy)]
+enum Waiting {
+    Irq,
+    Nmi,
+}
+
+/// The guest is at `KERNEL_CODE` with IF clear (and NMIs blocked for an NMI) when the event
+/// arrives. The handler must find it interrupted at `resumes_at`.
+#[track_caller]
+fn assert_taken_at(kernel: &[u8], rflags: u64, waiting: Waiting, resumes_at: u64) {
+    for jit in [false, true] {
+        let Some(mut h) = rig(USER_ONCE, kernel, jit) else {
+            return;
+        };
+        for vector in [IRQ_VECTOR, VECTOR_NMI] {
+            set_gate(&mut h, vector, Gate::interrupt(EXPECTED_HANDLER));
+        }
+        for _ in 0..3 {
+            enter_kernel(&mut h, rflags);
+            let reason = h.cpu.run();
+            assert!(
+                matches!(reason, crate::ExitReason::Shutdown),
+                "warm-up: {reason:?}"
+            );
+        }
+        enter_kernel(&mut h, rflags);
+        match waiting {
+            Waiting::Irq => raise_irq(&mut h),
+            Waiting::Nmi => {
+                h.cpu.nmi_blocked = true;
+                raise_nmi(&mut h);
+            }
+        }
+        let reason = h.cpu.run();
+        assert!(
+            matches!(reason, crate::ExitReason::Reset),
+            "jit {jit}: never taken, {reason:?}"
+        );
+        assert_eq!(h.cpu.gpr[RBX], 0, "jit {jit}: user code ran first");
+        let stack = STACK_FRAME + h.cpu.gpr[RSP] - (KERNEL_STACK - PAGE);
+        assert_eq!(read_frame(&h, stack, false).rip, resumes_at, "jit {jit}");
+    }
+}
+
+#[test]
+fn a_waiting_interrupt_is_taken_when_sysret_or_iretq_sets_if() {
+    let rflags = RESERVED_ONE | IF;
+    for kernel in [SYSRETQ, IRETQ_WITH_RF] {
+        assert_taken_at(kernel, rflags, Waiting::Irq, USER_CODE);
+    }
+}
+
+#[test]
+fn a_waiting_nmi_is_taken_when_iretq_unblocks_it() {
+    assert_taken_at(IRETQ_WITH_RF, RESERVED_ONE, Waiting::Nmi, USER_CODE);
+}
+
+#[test]
+fn a_waiting_interrupt_is_taken_one_instruction_after_sti() {
+    // sti; add r10, 1; add r12, 1; ud2
+    const STI_THEN_ADDS: &[u8] = &[
+        0xfb, 0x49, 0x83, 0xc2, 0x01, 0x49, 0x83, 0xc4, 0x01, 0x0f, 0x0b,
+    ];
+    let after_the_shadow = KERNEL_CODE + 5;
+    assert_taken_at(STI_THEN_ADDS, RESERVED_ONE, Waiting::Irq, after_the_shadow);
+    // The same with sti as its block's last instruction: the one in its shadow is in the next.
+    let leading_nops = super::blocks::MAX_INSNS - 1;
+    let code = [&vec![0x90; leading_nops][..], STI_THEN_ADDS].concat();
+    assert_taken_at(
+        &code,
+        RESERVED_ONE,
+        Waiting::Irq,
+        after_the_shadow + leading_nops as u64,
+    );
+}
+
+/// An interrupt that arrives after `sti` closed its block must not be taken before the
+/// instruction in the shadow: `sti; hlt` would sleep through the wakeup it waits for.
+#[test]
+fn sti_at_the_end_of_a_block_leaves_the_shadow_open() {
+    let leading_nops = super::blocks::MAX_INSNS - 1;
+    // sti; hlt
+    let code = [&vec![0x90; leading_nops][..], &[0xfb, HLT]].concat();
+    let mut h = Harness::new(&code);
+    if !h.enable_jit() {
+        return;
+    }
+    h.cpu.eflags = RESERVED_ONE;
+    h.cpu.next_event = u64::MAX;
+    h.cpu.icount += 1;
+    h.cpu.dispatch_step().unwrap();
+    assert_eq!(h.cpu.rip, CODE_BASE + leading_nops as u64 + 1);
+    assert!(h.cpu.interrupt_shadow);
+    assert!(!h.cpu.halted);
+}
+
+#[test]
+fn a_trap_flag_loaded_on_the_way_out_traps_after_one_instruction() {
+    // sysretq with TF traps before the first user instruction, iretq after it.
+    for (kernel, user_instructions) in [(SYSRETQ, 0), (IRETQ_WITH_RF, 1)] {
+        for jit in [false, true] {
+            let Some(mut h) = rig(USER_ONCE, kernel, jit) else {
+                return;
+            };
+            for _ in 0..3 {
+                enter_kernel(&mut h, RESERVED_ONE);
+                h.run(1000);
+            }
+            enter_kernel(&mut h, RESERVED_ONE | TF);
+            let stop = h.run(1000);
+            assert!(
+                matches!(
+                    stop,
+                    Stop::Fault {
+                        vector: VECTOR_DB,
+                        ..
+                    }
+                ),
+                "jit {jit}: {stop:?}"
+            );
+            assert_eq!(h.cpu.gpr[RBX], user_instructions, "jit {jit}");
+        }
+    }
+}
+
+/// RF is gone after iretq's target ran, but an iretq the run stops right behind still shows it:
+/// an interrupt taken there would push it.
+#[test]
+fn resume_flag_survives_an_iretq_the_deadline_stops_at() {
+    const RF: u64 = 1 << 16;
+    let kernel_instructions = 8;
+    for jit in [false, true] {
+        let Some(mut h) = rig(USER_ONCE, IRETQ_WITH_RF, jit) else {
+            return;
+        };
+        for _ in 0..3 {
+            enter_kernel(&mut h, RESERVED_ONE);
+            h.run(1000);
+        }
+        enter_kernel(&mut h, RESERVED_ONE);
+        assert_eq!(h.run(kernel_instructions), Stop::Limit);
+        assert_eq!(h.cpu.rip, USER_CODE, "jit {jit}");
+        assert_eq!(h.cpu.eflags & RF, RF, "jit {jit}");
+        assert_eq!(h.cpu.gpr[R12], 0);
+    }
+}

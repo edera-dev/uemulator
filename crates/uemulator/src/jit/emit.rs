@@ -175,12 +175,12 @@ const SEG_FLAGS_OFFSET: u32 = (offset_of!(Cpu, seg) + offset_of!(Seg, flags)) as
 const LEA: u16 = 0x8d;
 const SEG_SELECTOR_OFFSET: u32 = (offset_of!(Cpu, seg) + offset_of!(Seg, sel)) as u32;
 const GS_BASE_OFFSET: u32 = SEG_BASE_OFFSET + SEG_STRIDE * SEG_GS as u32;
+const TLB_ACTIVE_BASE_OFFSET: u32 = offset_of!(Cpu, tlb_active_base) as u32;
 const KGSBASE_OFFSET: u32 = offset_of!(Cpu, kgsbase) as u32;
 const CPL_OFFSET: u32 = offset_of!(Cpu, cpl) as u32;
-/// `Cpu::tlb_holds_ac_translations`: inline `clac` and `popf` hand over to the interpreter while
+/// `Cpu::tlb_holds_ac_translations`: inline `clac` hands over to the interpreter while
 /// it is set, which empties those TLB entries once AC is clear (`Cpu::forget_ac_translations`).
 const TLB_HOLDS_AC_OFFSET: u32 = offset_of!(Cpu, tlb_holds_ac_translations) as u32;
-const INTERRUPT_SHADOW_OFFSET: u32 = offset_of!(Cpu, interrupt_shadow) as u32;
 const MULTI_OFFSET: u32 = offset_of!(Cpu, multi) as u32;
 const PKRU_OFFSET: u32 = offset_of!(Cpu, pkru) as u32;
 const TSC_AUX_OFFSET: u32 = offset_of!(Cpu, tsc_aux) as u32;
@@ -836,6 +836,8 @@ pub(crate) struct Addrs {
     /// The same for `helper_rdtsc(cpu)` and `helper_pause(cpu)`.
     pub rdtsc: Stub,
     pub pause: Stub,
+    /// The same for `helper_sti(cpu, ends_block)`.
+    pub sti: Stub,
     pub exit_ok: u64,
     pub exit_fail: u64,
     /// The block-to-block transfer stub (see `arch_a64::chain_stub`), or 0 when chaining is off
@@ -1438,7 +1440,12 @@ impl<'a> Gen<'a> {
         self.asm.cbz(0, ok, true);
         self.fail_exit(index as u32);
         self.asm.bind(ok);
-        if terminal {
+        if terminal && chains_after(&self.insns[index]) {
+            // The instruction may have changed the privilege level, which picks the TLB half.
+            self.asm.ldr(TLB_BASE, CPU, TLB_ACTIVE_BASE_OFFSET);
+            self.asm.ldr(1, CPU, RIP_OFFSET);
+            self.chain_exit(index as u32 + 1);
+        } else if terminal {
             self.exit_ok(index as u32 + 1);
         }
         // The interpreter wrote its own flag state and the call clobbered host NZCV.
@@ -4040,9 +4047,6 @@ impl<'a> Gen<'a> {
     fn pushf(&mut self, insn_index: u32, rip: u64) -> bool {
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         self.exit_to_interpreter_in_svm_guest(slow);
-        // It may clear AC, which must empty the TLB's `tlb_needs_ac` entries.
-        self.asm.ldrb(SCRATCH_A, CPU, TLB_HOLDS_AC_OFFSET);
-        self.asm.cbnz(SCRATCH_A, slow, false);
         self.materialize_flags();
         let slot = self.stack_slot();
         self.load_gpr(ADDRESS, RSP);
@@ -4170,9 +4174,10 @@ impl<'a> Gen<'a> {
         self.live = None;
     }
 
-    /// sti at CPL <= IOPL: IF set, and the one-instruction interrupt shadow opened when IF was
-    /// clear. Above IOPL (#GP, or VME/PVI's virtual flag) the interpreter runs it.
-    fn sti(&mut self, insn_index: u32, rip: u64) {
+    /// sti at CPL <= IOPL: nothing when IF is set, else `helper_sti`, which may ask the block to
+    /// end here (the exit check follows). Above IOPL (#GP, or VME/PVI's virtual flag) the
+    /// interpreter runs it.
+    fn sti(&mut self, insn_index: u32, next_rip: u64, rip: u64) {
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         let (flags, iopl, cpl) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
         self.asm.ldr(flags, CPU, EFLAGS_OFFSET);
@@ -4180,17 +4185,26 @@ impl<'a> Gen<'a> {
         self.asm.ldrb(cpl, CPU, CPL_OFFSET);
         self.asm.cmp(cpl, iopl, true);
         self.asm.b_cond(HI, slow);
-        let was_set = self.asm.label();
         self.and_constant(VALUE, flags, IF);
-        self.asm.cbnz(VALUE, was_set, true);
-        // `interrupt_shadow` lies beyond a store's immediate offset.
-        self.asm.mov_imm(VALUE, 1);
-        self.asm.mov_imm(SCRATCH_B, INTERRUPT_SHADOW_OFFSET as u64);
-        self.asm.str_r(VALUE, CPU, SCRATCH_B, 1);
-        self.asm.mov_imm(VALUE, IF);
-        self.asm.orr(flags, flags, VALUE, true);
-        self.asm.str(flags, CPU, EFLAGS_OFFSET);
-        self.asm.bind(was_set);
+        self.asm.cbnz(VALUE, resume, true);
+        let last = insn_index as usize + 1 == self.insns.len();
+        self.asm.mov_imm(1, if last { STI_ENDS_BLOCK } else { 0 });
+        self.asm.mov(0, CPU);
+        self.call(self.addrs.sti);
+        self.asm.bind(resume);
+        self.smc_check(insn_index, next_rip);
+        self.live = None;
+    }
+
+    /// mov from CR0, CR2, CR3 or CR4 in 64-bit code. Above CPL 0 (#GP) and in an SVM guest (its
+    /// host may intercept it) the interpreter runs it.
+    fn read_control_register(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
+        self.asm.ldrb(SCRATCH_A, CPU, CPL_OFFSET);
+        self.asm.cbnz(SCRATCH_A, slow, false);
+        self.exit_to_interpreter_in_svm_guest(slow);
+        self.load_cpu_field(VALUE, control_register_offset(insn.reg) as u32, 8);
+        self.store_gpr(insn.rm, VALUE);
         self.asm.bind(resume);
         self.live = None;
     }
@@ -5414,10 +5428,17 @@ impl<'a> Gen<'a> {
             0x9c if !insn.p66 => {
                 is_store = self.pushf(insn_index, rip);
             }
-            // sti; it ends the block (`ends_block`), which `compile` does with an exit to the run
-            // loop, where a pending interrupt is taken once the shadow has passed
-            0xfb if !insn.lock => self.sti(insn_index, rip),
-            // popf; it ends the block like sti
+            0xfb if !insn.lock => self.sti(insn_index, next_rip, rip),
+            // mov r64, cr0/cr2/cr3/cr4
+            0x120
+                if insn.mode == CodeMode::Long64
+                    && !insn.lock
+                    && PLAIN_CONTROL_REGISTERS.contains(&insn.reg) =>
+            {
+                self.read_control_register(&insn, insn_index, rip)
+            }
+            // popf; it ends the block (`ends_block`), which `compile` does with an exit to the run
+            // loop, where an interrupt that IF lets in is taken
             0x9d if !insn.p66 && !insn.lock => self.popf(insn_index, rip),
             // vzeroupper / vzeroall: bits 511:128 (vzeroall: all) of zmm0-15 cleared
             VZERO if insn.vex && insn.rep == 0 && !insn.p66 && insn.vex_v == 0 => {
@@ -9088,7 +9109,7 @@ impl<'a> Gen<'a> {
                     continue;
                 }
                 if terminal && !is_inline_terminator(&self.insns[index]) {
-                    // An inline instruction the run loop must see the effect of (sti): back to
+                    // An inline instruction the run loop must see the effect of (popf): back to
                     // it, not on to the next block.
                     self.flush_flags();
                     self.set_rip(next_rip);
@@ -9615,6 +9636,7 @@ mod tests {
 
     const DUMMY_ADDRESSES: Addrs = Addrs {
         exec: Stub::DUMMY,
+        sti: Stub::DUMMY,
         cond: Stub::DUMMY,
         rotate_flags: Stub::DUMMY,
         whole_vector: Stub::DUMMY,

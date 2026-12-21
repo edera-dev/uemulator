@@ -7,8 +7,11 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+use crate::cpu::debug::{OP_SYSCALL, OP_SYSRET};
 use crate::cpu::decode::{CodeMode, Insn};
 use crate::cpu::exception::{Exception, VECTOR_PAGE_FAULT};
+use crate::cpu::exec::OP_IRET;
+use crate::cpu::invlpgb::{MODRM_INVLPGB, MODRM_TLBSYNC};
 use crate::cpu::{Cpu, SEG_CS, SEG_FS, SEG_GS};
 #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
 use crate::cpu::{SEG_NON_SYSTEM, SEG_TYPE_READ_WRITE};
@@ -51,6 +54,17 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
     if let Some(histogram) = cpu.helper_histogram.as_mut() {
         *histogram.entry(insn.histogram_key()).or_default() += 1;
     }
+    if chains_after(insn) {
+        // The generators go on to the block at the new `rip` when this returns `STATUS_OK`.
+        return match cpu.exec_ring_transfer(insn) {
+            Ok(()) if cpu.may_chain() => STATUS_OK,
+            Ok(()) => STATUS_EXIT_REQUESTED,
+            Err(exception) => {
+                cpu.pending = Some(exception);
+                STATUS_EXCEPTION
+            }
+        };
+    }
     // The register forms of the float arithmetic skip `Cpu::exec`'s prologue, which is most of
     // their cost once the lanes run on the host (`docs/plans/31-host-fpu.md`). What the prologue
     // does that they need is the SVM intercept check and the legacy-mode decode, hence the two
@@ -81,8 +95,10 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
             // An instruction that set TF, RF, DR7 or DEBUGCTL hands the rest to `step_debug`:
             // generated code never checks for breakpoints. A rep string instruction that stopped
             // after a slice of its iterations (`Cpu::string_op`) left `rip` on itself for the run
-            // loop to service events and resume it; the block must not run on past it.
+            // loop to service events and resume it; the block must not run on past it. An sti the
+            // generators left to the interpreter opened a shadow only the run loop closes.
             if cpu.block_exit_requested
+                || cpu.interrupt_shadow
                 || cpu.debug_slow_path()
                 || (is_memory_string(insn) && cpu.rip == rip)
                 || left_jit_mode(cpu, insn)
@@ -184,6 +200,26 @@ pub(crate) extern "C" fn helper_rdtsc(cpu: &mut Cpu, _unused: u64) -> u64 {
 /// does for it (`Cpu::pause_hint`), which may ask the block to end (`block_exit_requested`).
 pub(crate) extern "C" fn helper_pause(cpu: &mut Cpu, _unused: u64) -> u64 {
     cpu.pause_hint();
+    0
+}
+
+/// `helper_sti` argument: sti is its block's last instruction, so the instruction in its shadow is
+/// not in the block.
+pub(crate) const STI_ENDS_BLOCK: u64 = 1;
+
+/// The rest of an sti that found IF clear at CPL <= IOPL: sets it. If something is waiting to be
+/// delivered, it opens the interrupt shadow and asks for the block to end here
+/// (`block_exit_requested`), so the run loop runs the next instruction alone and then takes it.
+/// Otherwise the block runs on and the shadow needs no bookkeeping: interrupts are only taken
+/// between blocks, so one that arrives from here on is taken after the shadowed instruction.
+/// That needs the shadowed instruction to be in the block: in `sti; hlt`, an interrupt taken
+/// before the hlt is a wakeup lost.
+pub(crate) extern "C" fn helper_sti(cpu: &mut Cpu, ends_block: u64) -> u64 {
+    cpu.eflags |= crate::cpu::flags::IF;
+    if ends_block == STI_ENDS_BLOCK || cpu.block_exit_requested || !cpu.nothing_waits() {
+        cpu.interrupt_shadow = true;
+        cpu.block_exit_requested = true;
+    }
     0
 }
 
@@ -582,7 +618,46 @@ pub(crate) const MODRM_RDPKRU: u8 = 0xee;
 /// `0f 20` and `0f 22`: mov from and to a control register (ModRM.reg, with REX.R, is its number).
 const MOV_FROM_CR: u16 = 0x120;
 const MOV_TO_CR: u16 = 0x122;
+const CR3: u8 = 3;
 const CR8: u8 = 8;
+/// CR0, CR2, CR3 and CR4, whose reads the native generators lower.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) const PLAIN_CONTROL_REGISTERS: [u8; 4] = [0, 2, CR3, 4];
+
+/// Where `Cpu` keeps one of `PLAIN_CONTROL_REGISTERS`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) fn control_register_offset(register: u8) -> usize {
+    use core::mem::offset_of;
+    match register {
+        0 => offset_of!(Cpu, cr0),
+        2 => offset_of!(Cpu, cr2),
+        CR3 => offset_of!(Cpu, cr3),
+        4 => offset_of!(Cpu, cr4),
+        _ => unreachable!("cr{register} is not a plain control register"),
+    }
+}
+
+/// Whether a block that ends at `insn` goes on to the next block through the chain stub, like an
+/// indirect jump, when `helper_exec` returns `STATUS_OK` for it: the instructions of the
+/// kernel's entry, exit and address-space switch paths that end a block but usually leave the run
+/// loop nothing to do. `Cpu::may_chain` decides each time. The privilege level may have changed, so
+/// the generators reload their TLB base first. Not `wrmsr` or the other control registers: they
+/// change what the run loop latches (modes, counters, deadlines).
+pub(crate) fn chains_after(insn: &Insn) -> bool {
+    const INVLPG: u8 = 7;
+    if insn.mode != CodeMode::Long64 || insn.lock || insn.vex || insn.evex {
+        return false;
+    }
+    match insn.op {
+        OP_SYSCALL | OP_SYSRET | OP_IRET => true,
+        MOV_TO_CR => insn.reg == CR3,
+        0x101 if insn.md == MODRM_MOD_REGISTER => {
+            matches!(insn.modrm, MODRM_INVLPGB | MODRM_TLBSYNC)
+        }
+        0x101 => insn.reg & 7 == INVLPG,
+        _ => false,
+    }
+}
 
 /// True if the block must end after `insn`. The set is an allow-list of what the block compilers
 /// cannot continue past: control transfers; string and I/O instructions (they loop on `rep` or
@@ -606,14 +681,14 @@ pub(crate) fn ends_block(insn: &Insn) -> bool {
         | 0xcd
         | 0xcf
         | 0xf4 => true,
-        // ins/outs, in/out imm8, in/out dx, sti, popf, mov sreg. `cli` is not here: interrupts
+        // ins/outs, in/out imm8, in/out dx, popf, mov sreg. `cli` is not here: interrupts
         // are only taken between blocks, so the rest of the block runs exactly as it would with
-        // IF already clear. `sti` must stay: its shadow covers one instruction, after which a
-        // pending interrupt has to be taken. The memory string instructions (movs, cmps, stos,
+        // IF already clear. Nor is `sti`: it leaves the block itself when an interrupt is
+        // waiting for it (`helper_sti`). The memory string instructions (movs, cmps, stos,
         // lods, scas) are not here either: `helper_exec` leaves the block when a rep stops part
         // way, and otherwise the block runs on (the kernel's clear_page and memcpy are rep stos
         // and rep movs, and each used to cost a trip through the run loop).
-        0x6c..=0x6f | 0xe4..=0xe7 | 0xec..=0xef | 0xfb | 0x9d | 0x8e => true,
+        0x6c..=0x6f | 0xe4..=0xe7 | 0xec..=0xef | 0x9d | 0x8e => true,
         // swapgs, rdtscp, clac, stac and rdpkru change nothing a block caches: generated code reads the
         // GS base from `Cpu` on every access, and the soft TLB caches a supervisor access to a
         // user page under SMAP only while AC is set, with clac emptying those entries in the
@@ -634,6 +709,8 @@ pub(crate) fn ends_block(insn: &Insn) -> bool {
         // the run loop takes the interrupt. Outside 64-bit mode CR8 is only `lock mov cr0`
         // (AltMovCr8), which stays with the other control registers.
         MOV_FROM_CR | MOV_TO_CR if insn.mode == CodeMode::Long64 && insn.reg == CR8 => false,
+        // Reading a control register changes nothing.
+        MOV_FROM_CR if insn.mode == CodeMode::Long64 => false,
         // group 5: call/jmp indirect, near and far
         0xff => matches!(insn.reg & 7, 2..=5),
         // syscall, clts, sysret, ud2, jcc rel32, pop fs, pop gs, mov to/from cr/dr, wrmsr,
@@ -2201,15 +2278,16 @@ mod tests {
 
     #[test]
     fn instructions_that_change_interrupt_or_segment_state_end_a_block() {
-        // sti, popf, mov sreg, pop fs, pop gs
-        for op in [0xfb, 0x9d, 0x8e, 0x1a1, 0x1a9] {
+        // popf, mov sreg, pop fs, pop gs
+        for op in [0x9d, 0x8e, 0x1a1, 0x1a9] {
             assert!(ends(op), "opcode {op:#x}");
         }
     }
 
     #[test]
-    fn cli_does_not_end_a_block() {
+    fn cli_and_sti_do_not_end_a_block() {
         assert!(!ends(0xfa));
+        assert!(!ends(0xfb));
     }
 
     fn group_seven(modrm: u8) -> Insn {
@@ -2243,9 +2321,9 @@ mod tests {
 
     #[test]
     fn system_instructions_end_a_block() {
-        // groups 6 and 7, syscall, clts, sysret, ud2, mov to and from cr/dr, wrmsr
+        // groups 6 and 7, syscall, clts, sysret, ud2, mov to cr, to and from dr, wrmsr
         for op in [
-            0x100, 0x101, 0x105, 0x106, 0x107, 0x10b, 0x120, 0x121, 0x122, 0x123, 0x130,
+            0x100, 0x101, 0x105, 0x106, 0x107, 0x10b, 0x121, 0x122, 0x123, 0x130,
         ] {
             assert!(ends(op), "opcode {op:#x}");
         }

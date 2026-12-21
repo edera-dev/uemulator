@@ -51,7 +51,7 @@ use super::vector::{
 };
 use super::x64::*;
 use crate::cpu::cet::Cet;
-use crate::cpu::decode::{Insn, NO_REG, VEX_OP_FLAG};
+use crate::cpu::decode::{CodeMode, Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::flags::{
     AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, RF, SZP_CF_OF_SRC_CF_BIT, SZP_CF_OF_SRC_OF_BIT, VM, ZF,
 };
@@ -543,6 +543,7 @@ const KGSBASE: i32 = offset_of!(Cpu, kgsbase) as i32;
 const CPL: i32 = offset_of!(Cpu, cpl) as i32;
 /// `Cpu::tlb_holds_ac_translations`: inline `clac` hands over to the interpreter while it is set
 /// (`Cpu::forget_ac_translations`).
+const TLB_ACTIVE_BASE: i32 = offset_of!(Cpu, tlb_active_base) as i32;
 const TLB_HOLDS_AC: i32 = offset_of!(Cpu, tlb_holds_ac_translations) as i32;
 const SHADOW_STACK_ON: i32 = offset_of!(Cpu, shadow_stack_on) as i32;
 const SSP: i32 = (offset_of!(Cpu, cet) + offset_of!(Cet, ssp)) as i32;
@@ -550,7 +551,6 @@ const SSP: i32 = (offset_of!(Cpu, cet) + offset_of!(Cet, ssp)) as i32;
 const SHADOW_STACK_ENTRY: i32 = 8;
 const EFLAGS: i32 = offset_of!(Cpu, eflags) as i32;
 const SEG_SELECTOR: i32 = (offset_of!(Cpu, seg) + offset_of!(Seg, sel)) as i32;
-const INTERRUPT_SHADOW: i32 = offset_of!(Cpu, interrupt_shadow) as i32;
 const MULTI: i32 = offset_of!(Cpu, multi) as i32;
 const PKRU: i32 = offset_of!(Cpu, pkru) as i32;
 const TSC_AUX: i32 = offset_of!(Cpu, tsc_aux) as i32;
@@ -1089,6 +1089,8 @@ pub(crate) struct Addrs {
     /// `helper_rdtsc(cpu, unused)` and `helper_pause(cpu, unused)`.
     pub rdtsc: u64,
     pub pause: u64,
+    /// `helper_sti(cpu, ends_block)`.
+    pub sti: u64,
     /// `helper_set_rotate_flags(cpu, packed CF/OF)`.
     pub rotate_flags: u64,
     /// What the host has beyond SSE2, for the lane engine.
@@ -1907,7 +1909,12 @@ impl<'a> Gen<'a> {
         self.a.jcc(E, ok);
         self.fail_exit(insn_index as u32);
         self.a.bind(ok);
-        if terminal {
+        if terminal && chains_after(&self.insns[insn_index]) {
+            // The instruction may have changed the privilege level, which picks the TLB half.
+            self.a.ld(TLB_BASE, mem(CPU, TLB_ACTIVE_BASE));
+            self.a.ld(OPERAND, mem(CPU, RIP));
+            self.chain_exit(insn_index as u32 + 1);
+        } else if terminal {
             self.exit_ok(insn_index as u32 + 1);
         }
         self.live = false;
@@ -3461,9 +3468,24 @@ impl<'a> Gen<'a> {
         true
     }
 
-    /// sti at CPL <= IOPL: IF set, and the one-instruction interrupt shadow opened when IF was
-    /// clear. Above IOPL (#GP, or VME/PVI's virtual flag) the interpreter runs it.
-    fn sti(&mut self, insn_index: u32, rip: u64) {
+    /// mov from CR0, CR2, CR3 or CR4 in 64-bit code. Above CPL 0 (#GP) and in an SVM guest (its
+    /// host may intercept it) the interpreter runs it.
+    fn read_control_register(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
+        self.a.cmp_m8_imm(mem(CPU, CPL), 0);
+        self.a.jcc(NE, slow);
+        self.exit_to_interpreter_in_svm_guest(slow);
+        self.a
+            .ld(VALUE, mem(CPU, control_register_offset(insn.reg) as i32));
+        self.st_gpr(insn.rm, VALUE);
+        self.a.bind(resume);
+        self.live = false;
+    }
+
+    /// sti at CPL <= IOPL: nothing when IF is set, else `helper_sti`, which may ask the block to
+    /// end here (the exit check follows). Above IOPL (#GP, or VME/PVI's virtual flag) the
+    /// interpreter runs it.
+    fn sti(&mut self, insn_index: u32, next: u64, rip: u64) {
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         let (flags, iopl, cpl) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
         self.a.ld(flags, mem(CPU, EFLAGS));
@@ -3475,11 +3497,13 @@ impl<'a> Gen<'a> {
         self.a.jcc(CONDITION_ABOVE, slow);
         self.a.test_ri(flags, IF as i32, true);
         self.a.jcc(NE, resume);
-        self.a.mov_imm(VALUE, 1);
-        self.a.st(mem(CPU, INTERRUPT_SHADOW), VALUE, 1);
-        self.a.alu_ri(OR, flags, IF as i32, true);
-        self.a.st(mem(CPU, EFLAGS), flags, 8);
+        let last = insn_index as usize + 1 == self.insns.len();
+        self.a
+            .mov_imm(ARGS[1], if last { STI_ENDS_BLOCK } else { 0 });
+        self.a.mov_rr(ARGS[0], CPU, true);
+        self.call(self.addrs.sti);
         self.a.bind(resume);
+        self.smc_check(insn_index, next);
         self.live = false;
     }
 
@@ -4664,9 +4688,15 @@ impl<'a> Gen<'a> {
             0x9c if !insn.p66 => {
                 store = self.pushf(insn_index, rip);
             }
-            // sti; it ends the block (`ends_block`), which `compile` does with an exit to the run
-            // loop, where a pending interrupt is taken once the shadow has passed
-            0xfb if !insn.lock => self.sti(insn_index, rip),
+            0xfb if !insn.lock => self.sti(insn_index, next, rip),
+            // mov r64, cr0/cr2/cr3/cr4
+            0x120
+                if insn.mode == CodeMode::Long64
+                    && !insn.lock
+                    && PLAIN_CONTROL_REGISTERS.contains(&insn.reg) =>
+            {
+                self.read_control_register(&insn, insn_index, rip)
+            }
             // vzeroupper / vzeroall: bits 511:128 (vzeroall: all) of zmm0-15 cleared
             VZERO if insn.vex && insn.rep == 0 && !insn.p66 && insn.vex_v == 0 => {
                 let (_, resume) = self.evex_entry(VectorGate::Avx, insn_index, rip);
@@ -8672,6 +8702,7 @@ mod tests {
 
     const DUMMY_ADDRESSES: Addrs = Addrs {
         exec: 0,
+        sti: 0,
         ld: 0,
         st: 0,
         ld_stack: 0,
@@ -8839,6 +8870,7 @@ mod tests {
 
     const DUMMY_ADDRESSES_WITH_CHAIN: Addrs = Addrs {
         exec: 0,
+        sti: 0,
         ld: 0,
         st: 0,
         ld_stack: 0,

@@ -1,3 +1,4 @@
+use super::debug::{OP_SYSCALL, OP_SYSRET};
 use super::decode::*;
 use super::exception::{Exception, VECTOR_SEGMENT_NOT_PRESENT, VECTOR_STACK_FAULT};
 use super::flags::*;
@@ -26,6 +27,7 @@ const WORD_MASK: u64 = 0xffff;
 const DWORD_MASK: u64 = 0xffff_ffff;
 
 const REX_B: u8 = 1;
+pub(crate) const OP_IRET: u16 = 0xcf;
 
 /// `Insn::rep` values: F3 is rep/repe, F2 is repne.
 const REP_REPE: u8 = 1;
@@ -1490,6 +1492,31 @@ impl Cpu {
         result
     }
 
+    /// `exec` for the instructions of `jit::helpers::chains_after` (64-bit code, no lock or VEX
+    /// prefix). syscall, sysret and iretq skip its prologue: of the checks there only the SVM
+    /// intercepts can apply to them, so in an SVM guest everything goes to `exec`.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn exec_ring_transfer(&mut self, i: &Insn) -> ExecResult<()> {
+        if self.svm.guest.is_some() {
+            return self.exec(i);
+        }
+        let result = match i.op {
+            OP_SYSCALL => self.do_syscall(self.rip.wrapping_add(i.len as u64)),
+            OP_SYSRET => self.do_sysret(i),
+            OP_IRET => self.iret_unblocking_nmis(i),
+            _ => return self.exec(i),
+        };
+        self.forget_ac_translations();
+        result
+    }
+
+    /// iretq; only a completed one re-enables NMIs: one that faulted left them blocked.
+    fn iret_unblocking_nmis(&mut self, i: &Insn) -> ExecResult<()> {
+        self.iretq(i)?;
+        self.nmi_blocked = false;
+        Ok(())
+    }
+
     fn exec_instruction(&mut self, i: &Insn) -> ExecResult<()> {
         if self.debug.debugctl & super::debug::DEBUGCTL_BUS_LOCK_DETECT != 0
             && !self.debug.watch_accesses
@@ -1908,14 +1935,7 @@ impl Cpu {
                     software: true,
                 });
             }
-            0xcf => {
-                let result = self.iretq(i);
-                // Only a completed iret re-enables NMIs; one that faulted left them blocked.
-                if result.is_ok() {
-                    self.nmi_blocked = false;
-                }
-                return result;
-            }
+            OP_IRET => return self.iret_unblocking_nmis(i),
             // xlat: al = [rbx + al]; with the 67 prefix the sum is formed and wrapped at 32 bits
             0xd7 => {
                 let a =
@@ -2188,10 +2208,10 @@ impl Cpu {
             // group 6 / group 7 (sldt, ltr, sgdt, lidt, ...)
             0x100 | 0x101 => return self.sys_group(i, next),
             0x102 | 0x103 => return self.load_access_rights_or_limit(i, next),
-            0x105 => return self.do_syscall(next),
+            OP_SYSCALL => return self.do_syscall(next),
             0x134 => return self.do_sysenter(),
             0x135 => return self.do_sysexit(),
-            0x107 => return self.do_sysret(i),
+            OP_SYSRET => return self.do_sysret(i),
             // clts
             0x106 => {
                 self.need_cpl0()?;
@@ -14599,20 +14619,12 @@ mod exec_tests {
         );
     }
 
-    /// `cli` does not end a JIT block, so a JIT run of these snippets cannot stop after one
-    /// instruction; `jit::diff_misc` compares the JIT's cli (and its faults) instead.
-    fn one_instruction_pair(snippet: &[u8]) -> Pair {
-        if snippet == code::CLI {
-            Pair::interpreter_only(snippet)
-        } else {
-            Pair::new(snippet)
-        }
-    }
-
     #[test]
     fn cli_and_sti_toggle_if_and_sti_opens_a_one_instruction_shadow() {
+        // Neither ends a JIT block, so a JIT run cannot stop after one instruction;
+        // `jit::diff_misc` and `jit::diff_transfers` have the JIT's.
         let run = |snippet: &[u8], flags: u64| {
-            let mut pair = one_instruction_pair(snippet);
+            let mut pair = Pair::interpreter_only(snippet);
             let stop = pair.run_for(1, |h| {
                 h.cpu.eflags = RESERVED_ONE | flags;
             });
@@ -14646,7 +14658,7 @@ mod exec_tests {
                 (3, 2, false),
                 (3, 3, true),
             ] {
-                let mut pair = one_instruction_pair(snippet);
+                let mut pair = Pair::interpreter_only(snippet);
                 let stop = pair.run_for(1, |h| {
                     enter_cpl(h, cpl);
                     h.cpu.eflags = RESERVED_ONE | iopl << IOPL_SHIFT;

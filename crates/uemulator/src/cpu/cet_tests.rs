@@ -804,6 +804,69 @@ mod events {
         assert_eq!(h.cpu.cet.ssp, 0x7000_1000);
     }
 
+    /// Shadow stacks are on for the user half only, and the blocks of both halves run into one
+    /// another: each must see its own level's setting, or a call pushes nothing for the ret to
+    /// check (or the kernel's pushes to the user's).
+    #[test]
+    fn the_shadow_stack_switch_follows_the_privilege_level_between_jit_blocks() {
+        // The kernel half at LSTAR: call 1f; add r10, 1; sysretq; 1: ret
+        const KERNEL: &[u8] = &[
+            0xe8, 0x07, 0x00, 0x00, 0x00, 0x49, 0x83, 0xc2, 0x01, 0x48, 0x0f, 0x07, 0xc3,
+        ];
+        // l: call f; syscall; dec r8; jnz l; ud2; f: ret
+        const USER: &[u8] = &[
+            0xe8, 0x09, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x49, 0xff, 0xc8, 0x75, 0xf4, 0x0f, 0x0b,
+            0xc3,
+        ];
+        const ROUNDS: u64 = 200;
+        for jit in [false, true] {
+            let mut h = Harness::new(USER);
+            if jit && !h.enable_jit() {
+                return;
+            }
+            enable_cet(&mut h);
+            // The boot identity map is for the kernel; the user half needs all of it.
+            for linear in (0..crate::testkit::HARNESS_RAM_BYTES as u64).step_by(TWO_MIB as usize) {
+                for entry in identity_map_entries(&h, linear) {
+                    let value = read_pte(&h.cpu, entry);
+                    write_pte(&mut h.cpu, entry, value | PTE_U);
+                }
+            }
+            make_shadow_stack_region(&mut h, SHADOW_REGION, true);
+            h.write(SIDE_CODE, KERNEL);
+            h.cpu.efer |= EFER_SCE_BIT;
+            h.cpu.lstar = SIDE_CODE;
+            h.cpu
+                .wrmsr(MSR_STAR_NUMBER, (0x10u64 << 32) | (0x1bu64 << 48))
+                .unwrap();
+            enter_user_mode(&mut h);
+            h.cpu.cet.u_cet = CET_SH_STK_EN;
+            h.cpu.cet.ssp = SHADOW_TOP;
+            h.cpu.gpr[crate::testkit::R8] = ROUNDS;
+            let stop = h.run(1_000_000);
+            assert_eq!(stop, fault(VECTOR_INVALID_OPCODE, None), "jit {jit}");
+            assert_eq!(h.cpu.gpr[crate::testkit::R10], ROUNDS);
+            assert_eq!(h.cpu.cet.ssp, SHADOW_TOP);
+            let return_address = CODE_BASE + 5;
+            assert_eq!(h.read_u64(SHADOW_TOP - 8), return_address, "jit {jit}");
+
+            // Again, entering generated code in the kernel half (at its `add r10, 1`), where the
+            // switch is off: left off, the user half's calls would push nothing and its returns
+            // check nothing.
+            h.write_u64(SHADOW_TOP - 8, 0);
+            h.cpu.cet.pl_ssp[3] = SHADOW_TOP;
+            h.cpu.cet.ssp = 0;
+            h.cpu.set_cpl(0);
+            h.cpu.rip = SIDE_CODE + 5;
+            h.cpu.gpr[RCX] = CODE_BASE;
+            h.cpu.gpr[crate::testkit::R8] = ROUNDS;
+            let stop = h.run(1_000_000);
+            assert_eq!(stop, fault(VECTOR_INVALID_OPCODE, None), "jit {jit}");
+            assert_eq!(h.cpu.cet.ssp, SHADOW_TOP);
+            assert_eq!(h.read_u64(SHADOW_TOP - 8), return_address, "jit {jit}");
+        }
+    }
+
     #[test]
     fn sysret_to_compatibility_mode_needs_a_32_bit_user_ssp() {
         let mut h = kernel_shadow_stack(&[HLT]);
