@@ -1,4 +1,4 @@
-use super::blocks::JUMP_CACHE_BITS;
+use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 pub(crate) use super::emit_x64::Addrs;
 use super::emit_x64::{
     CPU, FRAME, Gen, JUMP_CACHE_SLOT, PAGE_BASE_SLOT, PINNED, PRESERVES_VECTOR_CACHE, TLB_BASE,
@@ -293,7 +293,8 @@ const CHAIN_RIP: u8 = RCX;
 /// - the exec TLB (the half `TLB_BASE` selects) has the page, so the
 ///   physical address is known without a walk and permissions were already checked;
 /// - the jump cache has a block for exactly this rip and physical address, the same key as
-///   `Jit::lookup`, and the block was not invalidated since (`Jit::valid`).
+///   `Jit::lookup`, and the block was not invalidated since (`Jit::valid`). A block that straddles
+///   its page's end needs the next page checked too (`enter_straddler`).
 ///
 /// The miss path gives back the successor's pre-charge: the loop adds it again. It reports one
 /// retired instruction in the exit code, which `step_block` counts as nothing further (it
@@ -308,7 +309,7 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     // `jump_cache_hash` in `native.rs`: rip ^ (rip >> bits), masked.
     const JUMP_HASH_FOLD_SHIFT: u8 = JUMP_CACHE_BITS as u8;
     let (entry, page, phys, slot, key) = (RDX, RSI, RDX, RSI, RDI);
-    let miss = a.label();
+    let (miss, other_block) = (a.label(), a.label());
     let start = a.here();
     a.ld(entry, mem(CPU, offset_of!(Cpu, next_event) as i32));
     a.alu_rr(CMP, CHAIN_ICOUNT, entry, true);
@@ -341,7 +342,7 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     a.cmp_mr(mem(slot, 0), CHAIN_RIP);
     a.jcc(NE, miss);
     a.cmp_mr(mem(slot, JUMP_ENTRY_PHYS_OFFSET as i32), phys);
-    a.jcc(NE, miss);
+    a.jcc(NE, other_block);
     a.ld(key, mem(slot, JUMP_ENTRY_CODE_OFFSET as i32));
     a.test_rr(key, key, true);
     a.jcc(E, miss);
@@ -360,7 +361,59 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     a.st(mem(CPU, offset_of!(Cpu, rip) as i32), CHAIN_RIP, 8);
     a.mov_imm(RAX, 1 << EXIT_COUNT_SHIFT);
     a.jmp_abs(exit_ok);
+    a.bind(other_block);
+    enter_straddler(a, slot, phys, miss);
     start
+}
+
+/// The chain stub's way into a block that straddles the end of its page: with `slot` a jump cache
+/// slot for `CHAIN_RIP` whose physical address is not `phys`, jumps to `miss` unless they differ
+/// only by `STRADDLER_TAG` and the exec TLB still maps the page after `CHAIN_RIP`'s where the
+/// block was decoded, the checks of `Jit::lookup_straddler`. The second page has to be looked at
+/// on every entry: another address space, or a remap, may put another page behind the same first
+/// one, and the block's bytes with it.
+fn enter_straddler(a: &mut Asm, slot: u8, phys: u8, miss: Label) {
+    const TLB_ENTRY_SHIFT: u8 = size_of::<TlbEntry>().trailing_zeros() as u8;
+    const TLB_SLOT_SHIFT: u8 = PAGE_SHIFT - TLB_ENTRY_SHIFT;
+    const TLB_SLOT_BYTES_MASK: i32 = ((TLB_ENTRIES_PER_MODE - 1) << TLB_ENTRY_SHIFT) as i32;
+    const TLB_TAG_EXEC: i32 = (TLB_EXEC_OFFSET + offset_of!(TlbEntry, tag)) as i32;
+    const TLB_ADDEND_EXEC: i32 = (TLB_EXEC_OFFSET + offset_of!(TlbEntry, addend)) as i32;
+    let (next_page, value) = (R8, R9);
+    a.ld(next_page, mem(slot, JUMP_ENTRY_PHYS_OFFSET as i32));
+    a.alu_rr(XOR, next_page, phys, true);
+    a.mov_imm(value, STRADDLER_TAG);
+    a.alu_rr(CMP, next_page, value, true);
+    a.jcc(NE, miss);
+    a.mov_rr(next_page, CHAIN_RIP, true);
+    a.alu_ri(AND, next_page, PAGE_BASE_MASK, true);
+    a.alu_ri(ADD, next_page, PAGE_SIZE as i32, true);
+    let entry = phys;
+    a.mov_rr(entry, next_page, true);
+    a.shift_ri(SHR, entry, TLB_SLOT_SHIFT, true);
+    a.alu_ri(AND, entry, TLB_SLOT_BYTES_MASK, true);
+    a.alu_rr(ADD, entry, TLB_BASE, true);
+    a.cmp_mr(mem(entry, TLB_TAG_EXEC), next_page);
+    a.jcc(NE, miss);
+    a.ld(value, mem(entry, TLB_ADDEND_EXEC));
+    a.alu_rr(ADD, value, next_page, true);
+    let ram_base = next_page;
+    a.ld(ram_base, mem(CPU, offset_of!(Cpu, ram_base) as i32));
+    a.alu_rr(SUB, value, ram_base, true);
+    a.shift_ri(SHR, value, PAGE_SHIFT, true);
+    // The slot has the second page's physical number above the block's index.
+    let (block, second_page) = (entry, next_page);
+    a.ld(block, mem(slot, JUMP_ENTRY_BLOCK_OFFSET as i32));
+    a.mov_rr(second_page, block, true);
+    a.shift_ri(SHR, second_page, SLOT_BLOCK_BITS as u8, true);
+    a.alu_rr(CMP, value, second_page, true);
+    a.jcc(NE, miss);
+    a.alu_ri(AND, block, SLOT_BLOCK_MASK as i32, false);
+    a.ld(value, mem(RSP, VALID_SLOT));
+    a.cmp_m8_imm(mem_idx(value, block, 0, 0), 0);
+    a.jcc(E, miss);
+    count_transition(a, Transition::StubHit);
+    a.ld(value, mem(slot, JUMP_ENTRY_CODE_OFFSET as i32));
+    a.jmp_reg(value);
 }
 
 /// `Gen::count_transition` for the stubs. Clobbers the host flags.

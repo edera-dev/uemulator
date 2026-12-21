@@ -1001,8 +1001,8 @@ impl Jit {
 
     /// The straddling block cached for `rip`, if its slot is still good: the block is valid and the
     /// page after `rip`'s is still the physical page it was decoded from (the first page's
-    /// physical address is already known to match). Checked here and not by the chain stub, so
-    /// the stub never enters a straddling block.
+    /// physical address is already known to match). The chain stubs make the same checks; this
+    /// serves the entries that start in the run loop.
     pub fn lookup_straddler(&mut self, cpu: &mut Cpu, rip: u64, phys_addr: u64) -> Option<u64> {
         let slot = &self.jump_cache[jump_cache_hash(rip)];
         if slot.phys_addr != phys_addr | STRADDLER_TAG || slot.rip != rip {
@@ -2003,7 +2003,7 @@ mod tests {
     }
 
     #[test]
-    fn a_straddling_block_is_cached_for_the_vcpu_but_the_chain_stub_cannot_take_it() {
+    fn a_straddling_block_is_cached_for_the_vcpu_but_only_lookup_straddler_returns_it() {
         let _guard = serialize_jit_tests();
         let (first, second) = (SCRATCH, SCRATCH + 2 * PAGE_SIZE);
         let (mut cpu, _tables, rip) = cpu_with_a_straddling_instruction(first, second);
@@ -2013,7 +2013,7 @@ mod tests {
         assert_eq!(
             jit.lookup(rip, phys),
             None,
-            "its slot is tagged: the stub's exact comparison never matches"
+            "its slot is tagged: an exact comparison never matches"
         );
         assert_eq!(jit.lookup_straddler(&mut cpu, rip, phys), Some(code));
         assert_eq!(jit.stats().translated, 1);
@@ -2050,6 +2050,109 @@ mod tests {
             0x9922_3344u32 as i32 as i64,
             "decoded from the page that is mapped now"
         );
+    }
+
+    /// Where `l: sub ecx, <imm>` starts: its last byte, the immediate, is the first byte of the
+    /// next page, followed by `jnz l; hlt`.
+    const STRADDLING_LOOP: u64 = STRADDLER_VIRTUAL_PAGE + PAGE_SIZE - 2;
+    /// The `jnz l` after it.
+    const STRADDLING_LOOP_JNZ: u64 = STRADDLER_VIRTUAL_PAGE + PAGE_SIZE + 1;
+
+    /// Writes the second-page half of the loop (`<imm>; jnz l; hlt`) at physical `page`.
+    fn write_loop_tail(harness: &mut Harness, page: u64, decrement: u8) {
+        // jnz rel8 back to the sub: from the end of the jnz (page + 3) to page - 2
+        harness.write(page, &[decrement, 0x75, 0xfb, 0xf4]);
+    }
+
+    /// A harness whose code is that loop, decrementing by 1, over two virtual pages mapped to
+    /// physical `first` and `second`.
+    fn harness_with_a_straddling_loop(
+        first: u64,
+        second: u64,
+    ) -> (Harness, crate::cpu::test_support::PageTables) {
+        use crate::cpu::test_support::{PTE_PRESENT_WRITABLE_USER, PageTables};
+        let mut harness = Harness::new(&[0xf4]);
+        assert!(harness.enable_jit());
+        let mut tables = PageTables::new(&mut harness.cpu);
+        for (page, phys) in [(0, first), (PAGE_SIZE, second)] {
+            tables.map_4k(
+                &mut harness.cpu,
+                STRADDLER_VIRTUAL_PAGE + page,
+                phys,
+                PTE_PRESENT_WRITABLE_USER,
+            );
+        }
+        // sub ecx, imm8 is 83 e9 ib
+        harness.write(first + PAGE_SIZE - 2, &[0x83, 0xe9]);
+        write_loop_tail(&mut harness, second, 1);
+        harness.cpu.rip = STRADDLING_LOOP;
+        (harness, tables)
+    }
+
+    /// Calls `step_block` the way `Cpu::run` does until the guest halts or `budget` instructions
+    /// ran; returns the number of calls.
+    fn step_block_calls_until(harness: &mut Harness, budget: u64) -> u64 {
+        let start = harness.cpu.icount;
+        harness.cpu.next_event = start + budget;
+        let mut calls = 0;
+        while !harness.cpu.halted && harness.cpu.icount - start < budget {
+            harness.cpu.interrupt_shadow = false;
+            harness.cpu.icount += 1;
+            harness.cpu.step_block().unwrap();
+            calls += 1;
+        }
+        calls
+    }
+
+    #[test]
+    fn the_chain_stub_enters_a_straddling_block_whose_second_page_is_unchanged() {
+        let (mut harness, _tables) =
+            harness_with_a_straddling_loop(SCRATCH, SCRATCH + 2 * PAGE_SIZE);
+        harness.cpu.gpr[1] = 100;
+        let calls = step_block_calls_until(&mut harness, 10_000);
+        assert!(harness.cpu.halted);
+        assert_eq!(harness.cpu.gpr[1], 0);
+        // sub, jnz per iteration, then hlt
+        assert_eq!(harness.cpu.icount, 201);
+        // Each block's first visit goes back to the run loop to be translated; after that the
+        // jnz's exit to the straddler goes through the stub, not the run loop.
+        assert!(calls < 10, "{calls} calls");
+    }
+
+    #[test]
+    fn the_chain_stub_does_not_enter_a_straddler_whose_second_page_moved() {
+        use crate::cpu::test_support::PTE_PRESENT_WRITABLE_USER;
+        let (first, second, elsewhere) =
+            (SCRATCH, SCRATCH + 2 * PAGE_SIZE, SCRATCH + 3 * PAGE_SIZE);
+        let (mut harness, mut tables) = harness_with_a_straddling_loop(first, second);
+        harness.cpu.gpr[1] = 1000;
+        step_block_calls_until(&mut harness, 50);
+        assert!(!harness.cpu.halted);
+        // Remap the second page to a copy whose immediate is 2: the straddler cached in the jump
+        // cache was decoded with 1, and must not run again.
+        write_loop_tail(&mut harness, elsewhere, 2);
+        tables.map_4k(
+            &mut harness.cpu,
+            STRADDLER_VIRTUAL_PAGE + PAGE_SIZE,
+            elsewhere,
+            PTE_PRESENT_WRITABLE_USER,
+        );
+        harness.cpu.flush_tlb();
+        // Refill the exec TLB for the first page, so the stub gets as far as the straddler check
+        // when the jnz (translated afresh from the new page) leaves for the loop head.
+        harness
+            .cpu
+            .translate(STRADDLER_VIRTUAL_PAGE, AccessKind::Exec, false)
+            .unwrap();
+        harness.cpu.rip = STRADDLING_LOOP_JNZ;
+        harness.cpu.gpr[1] = 100;
+        let start = harness.cpu.icount;
+        step_block_calls_until(&mut harness, 10_000);
+        assert!(harness.cpu.halted);
+        assert_eq!(harness.cpu.gpr[1], 0);
+        // the jnz, 50 iterations of sub 2 and jnz, then hlt; with the stale straddler's sub 1 it
+        // would take 100
+        assert_eq!(harness.cpu.icount - start, 1 + 2 * 50 + 1);
     }
 
     #[test]
