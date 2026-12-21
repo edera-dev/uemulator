@@ -1,6 +1,6 @@
 # Guest-visible performance: syscalls, memory, disk, network
 
-**Status:** implemented: two rounds of measurements and fixes, a third that checks the move of usernet's protocol code into the library, and a fourth with scaled TCP windows; "What bounds the rest, and what is left" lists the open items.
+**Status:** implemented: two rounds of measurements and fixes, a third that checks the move of usernet's protocol code into the library, a fourth with scaled TCP windows, and a fifth on the kernel's entry and exit instructions; "What bounds the rest, and what is left" lists the open items.
 
 Round 1 (2026-10-31). Measured from inside an Alpine guest (`quick create perf-test --install alpine`, installed to disk, logs in as root by itself) with the tools in `hack/perf/guest/`:
 
@@ -119,6 +119,25 @@ Step 3 against 1 and 2 alone, a fixed amount of work (`--ubench netrr`, 40,000 e
 
 Request/response measured 0.89x to 0.93x in the first runs. It is not extra traffic: the guest sends 40.4K segments and receives 80.1K before against 80.3K after for the same 40,000 exchanges, and in that run the old binary under two names gave 6518 and 5037 trans/s against 7194 for the new one. Worth one more look on a quiet host.
 
+## Round 5: the kernel's entry and exit instructions
+
+2026-12-21, M5 Max, one vCPU. In a `getppid` loop only two instructions per system call were still interpreted, `syscall` and `sysret`, and the interpreter was the small part of their cost: each of them, and `sti`, ended its block and went back to the run loop, about 1000 host instructions a trip and three trips a call. Now they go on to the next block through the chain stub unless something is waiting (`Cpu::may_chain`, `06-jit.md`), as do `iretq`, `mov` to cr3, `invlpg`, `invlpgb` and `tlbsync`; reads of cr0, cr2, cr3, cr4 and cr8 are compiled on the native backends. SVM guests, lockstep verification, a debugger, TF and breakpoints, a mode change (`sysretl`) and anything deliverable still go through the run loop.
+
+Host instructions and cycles per operation from the emulator process's counters, medians of 2 interleaved rounds (5 for the last row). The host was heavily loaded, so times are left out; the instruction counts moved by at most 5% between rounds of one binary:
+
+| operation | instructions before | after | | cycles |
+|---|---:|---:|---:|---:|
+| `getppid` | 6264 | 4305 | 0.69x | 0.65x |
+| 1-byte `read` + `write` | 7956 | 6010 | 0.76x | 0.72x |
+| first touch of a page | 52755 | 50749 | 0.96x | 0.95x |
+| pipe round trip between two processes | 175.7K | 162.6K | 0.93x | 0.91x |
+| `fork` + `wait` | 1.58M | 1.45M | 0.92x | 0.79x |
+| shell `fork` + `exec` | 11.2M | 10.9M | 0.97x | 0.98x |
+| `rdfsbase` + `wrfsbase` | 878 | 916 | 1.04x | 1.01x |
+| `shell-fork-exec` of plan 45, whole row | 17.2G | 16.3G | 0.95x | 0.91x |
+
+About 84% of the shell's time is generated code, which bounds what this path can give it. Tried and dropped: filling the exec TLB for the target in `may_chain`, which cost about 200 host instructions a system call and saved none. What still ends in the run loop there: the event deadline every 4096 instructions, blocks that straddle a page, and exec TLB misses at the chain stub.
+
 ## What bounds the rest, and what is left
 
 - **Random 4K disk I/O is guest CPU.** In `randread` the vCPU thread spends about 94% in guest code (block layer, ext4, interrupt path) and about 6% in the host `pread`. Device-side changes cannot move it; general JIT speed (plan 20's register pinning, built for aarch64 in its round 8b; this benchmark was not rerun) would.
@@ -126,7 +145,7 @@ Request/response measured 0.89x to 0.93x in the first runs. It is not extra traf
 - **Network request/response is two thread wakeups each way**: the vCPU wakes the worker's `poll(2)`, the worker wakes the vCPU. Letting the worker spin for 50 us before it waits was tried in round 4 and dropped: no gain that showed above the noise, for a host CPU kept busy.
 - **A connection moves at most 1 MiB per round trip** (`RECEIVE_WINDOW_MAX`, `SEND_WINDOW_MAX`). Past that the guest's own receive buffer drops data (round 4), so a larger window is not the next step.
 - The emulator does not raise its file descriptor limit (256 by default on macOS), and each guest connection is a host socket: past that a guest's connects are refused. The gateway itself allows 1024.
-- **Supervisor accesses to user pages are never cached while SMAP is on**, so every `copy_to_user`/`copy_from_user` access walks the page tables (`Cpu::translate` is the top emulator function in the syscall profiles). A TLB half for "CPL 0 with AC set" would fix it, but every EFLAGS.AC writer (popf, iret, sysret, interrupt delivery, the inline `stac`/`clac`) would have to switch `tlb_active_base`, and a miss there silently weakens the guest's SMAP.
-- Still through the interpreter on the syscall path: `syscall`, `sysret`, `sti` and `rdtsc` (one each per syscall). `rdtsc` costs a `clock_gettime` per read.
+- Supervisor accesses to user pages under SMAP used to walk the page tables every time. They are cached since plan 44: `Cpu::translate` keeps such a translation while EFLAGS.AC is set and records its slot (`Cpu::tlb_needs_ac`), and whatever clears AC empties those slots (`Cpu::forget_ac_translations`).
+- The syscall path itself: `rdtsc`, `swapgs` and `popf` are compiled, and round 5 above took the run loop out of `syscall`, `sysret`, `iretq` and `sti`. `rdtsc` still costs a `clock_gettime` per read.
 - With four vCPUs, random 4K disk I/O is less than half the one-vCPU rate (13K against 29K IOPS) before and after this round: the completion interrupt and the wakeup of the waiting task cross vCPU threads. Not looked into.
 - `--verify` used to diverge with a NIC: the twin's NIC had an empty `NetHandle`, which declared no offloads (a divergence at the driver's feature read with usernet) and never got a frame (one at the first receive interrupt). The twin's handle now comes from `NetHandle::verify_twin`: the same offloads, and a copy of every frame the main device takes, made when it takes it (the main CPU services its devices first in lockstep). Unit-tested on the handles (`the_twin_nic_offers_the_main_ones_offloads_and_gets_each_frame_it_takes`); not yet checked on a real kernel with the network up. Typed input still reaches only the main CPU's console.

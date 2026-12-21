@@ -261,6 +261,8 @@ mod diff_registers;
 mod diff_smc;
 #[cfg(test)]
 mod diff_tests;
+#[cfg(all(test, feature = "jit"))]
+mod diff_transfers;
 #[cfg(test)]
 mod diff_vector_cache;
 #[cfg(test)]
@@ -319,6 +321,9 @@ mod stub {
         ) {
         }
         pub fn stop_recording(&self) {}
+        pub fn chains(&self) -> bool {
+            false
+        }
         #[cfg(test)]
         pub fn stats(&self) -> JitStats {
             JitStats::default()

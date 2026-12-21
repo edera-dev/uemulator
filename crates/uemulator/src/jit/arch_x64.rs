@@ -290,7 +290,7 @@ const CHAIN_RIP: u8 = RCX;
 ///   does at block boundaries are not starved;
 /// - `block_exit_requested` is clear: a store of the block just left (for example the push of a
 ///   `call`) hit a page holding translated code, and the successor may be stale;
-/// - the exec TLB (the half `TLB_BASE` selects, which a block never leaves) has the page, so the
+/// - the exec TLB (the half `TLB_BASE` selects) has the page, so the
 ///   physical address is known without a walk and permissions were already checked;
 /// - the jump cache has a block for exactly this rip and physical address, the same key as
 ///   `Jit::lookup`, and the block was not invalidated since (`Jit::valid`).
@@ -382,6 +382,7 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
         materialize_flags: helpers::helper_materialize_flags as *const () as usize as u64,
         rdtsc: helpers::helper_rdtsc as *const () as usize as u64,
         pause: helpers::helper_pause as *const () as usize as u64,
+        sti: helpers::helper_sti as *const () as usize as u64,
         rotate_flags: helpers::helper_set_rotate_flags as *const () as usize as u64,
         vector_features: super::emit_x64::HostVectorFeatures::detect(),
         exit_ok: prologue.exit_ok,
@@ -416,6 +417,7 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     symbols.extend(helpers::relocation_statics());
     symbols.push(addrs.pinned_call);
     symbols.push(addrs.flags);
+    symbols.push(addrs.sti);
     symbols
 }
 

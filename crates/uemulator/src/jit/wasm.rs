@@ -274,6 +274,7 @@ fn import_slots(chain: u32, chain_link: u32, dispatch: u32) -> ImportSlots {
         slot(helpers::helper_materialize_flags as *const ());
     slots[import::RDTSC as usize] = slot(helpers::helper_rdtsc as *const ());
     slots[import::PAUSE as usize] = slot(helpers::helper_pause as *const ());
+    slots[import::STI as usize] = slot(helpers::helper_sti as *const ());
     slots[import::CHAIN as usize] = chain;
     slots[import::CHAIN_LINK as usize] = chain_link;
     slots[import::DISPATCH as usize] = dispatch;
@@ -1168,6 +1169,11 @@ impl Jit {
         if let Some(cache) = &self.shared.lock().persistent {
             cache.stop_recording();
         }
+    }
+
+    /// Whether blocks go on to one another without the run loop (`Jit::new`'s `chaining`).
+    pub fn chains(&self) -> bool {
+        self.shared.chain_slot != 0
     }
 
     pub fn stats(&self) -> JitStats {

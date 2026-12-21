@@ -1250,8 +1250,8 @@ impl Cpu {
 
     /// Empties the `tlb_needs_ac` slots once EFLAGS.AC is clear. Called after every interpreted
     /// instruction (`exec`) and before every step (`dispatch_step`, for what changes AC between
-    /// instructions: event delivery, a debugger); generated code's inline `clac` and `popf` hand
-    /// over to the interpreter while any are held. A path that clears AC and then accesses
+    /// instructions: event delivery, a debugger); generated code's inline `clac` hands over to the
+    /// interpreter while any are held, and `popf` ends its block. A path that clears AC and then accesses
     /// memory inside one instruction would see a stale entry; none does (syscall, sysret and
     /// iret touch no memory after loading the flags, VMRUN and #VMEXIT swap the TLB).
     #[inline]
