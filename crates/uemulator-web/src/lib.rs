@@ -1223,11 +1223,7 @@ impl NetLink {
         // The gateway's are kept for the next pump instead: they carry stream bytes the Wisp
         // server will not send again. `Gateway::poll` stops taking remote data while they pile up.
         while let Some(frame) = self.gateway.pop_for_guest() {
-            let queued = match frame.segment_size {
-                Some(size) => self.net.send_tcp_segment(&frame.bytes, size),
-                None => self.net.send_frame(&frame.bytes),
-            };
-            if !queued {
+            if let Err(frame) = self.net.send_guest_frame(frame) {
                 self.gateway.requeue_for_guest(frame);
                 break;
             }

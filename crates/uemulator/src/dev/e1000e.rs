@@ -596,7 +596,8 @@ impl E1000e {
             if head == tail {
                 break;
             }
-            let at = base + head as u64 * DESCRIPTOR_BYTES;
+            // Wrapping: the driver picks the base, and a wrapped address is only outside RAM or not.
+            let at = base.wrapping_add(head as u64 * DESCRIPTOR_BYTES);
             let descriptor = self.read_transmit_descriptor(at, mem);
             let command = match descriptor {
                 Some(TransmitDescriptor::Context(context)) => {
@@ -851,7 +852,7 @@ impl E1000e {
         }
         let mut index = head;
         for (number, chunk) in frame.chunks(buffer_bytes).enumerate() {
-            let at = base + index as u64 * DESCRIPTOR_BYTES;
+            let at = base.wrapping_add(index as u64 * DESCRIPTOR_BYTES);
             let Some(buffer) = mem.try_read_u64(at) else {
                 return false;
             };

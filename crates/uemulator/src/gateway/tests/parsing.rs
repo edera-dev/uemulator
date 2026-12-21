@@ -168,6 +168,7 @@ fn parsing_every_truncation_of_every_frame_kind_never_panics() {
                     flags: SYN,
                     window: 5,
                     advertise_mss: true,
+                    window_shift: None,
                 },
                 b"data",
             ),

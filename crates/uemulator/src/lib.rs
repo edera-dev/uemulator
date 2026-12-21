@@ -135,6 +135,7 @@ mod api_tests {
         let _: fn(&NetHandle) -> Option<Vec<u8>> = NetHandle::try_recv_frame;
         let _ = |net: &NetHandle| net.on_guest_frame(|| {});
         let _: fn(&NetHandle, &[u8], u16) -> bool = NetHandle::send_tcp_segment;
+        let _: fn(&NetHandle, GuestFrame) -> Result<(), GuestFrame> = NetHandle::send_guest_frame;
         let _: fn(&NetHandle, NetOffloads) = NetHandle::set_offloads;
         let _: fn(&NetHandle) -> bool = NetHandle::guest_takes_tcp_segments;
         let _ = NetOffloads {
@@ -166,6 +167,7 @@ mod api_tests {
         let _: fn(&mut Gateway, GuestFrame) = Gateway::requeue_for_guest;
         let _: fn(&Gateway, &[u8]) -> bool = Gateway::takes_frame;
         let _: fn(&mut Gateway, bool) = Gateway::set_large_segments;
+        let _: fn(&Gateway) -> Option<u64> = Gateway::next_timeout_ms;
         let _: fn(&mut Gateway) -> Vec<GatewayRequest> = Gateway::take_requests;
         let _: fn(&mut Gateway, StreamId) = Gateway::opened;
         let _: fn(&mut Gateway, StreamId) = Gateway::failed;
