@@ -568,17 +568,18 @@ pub(crate) mod import {
     pub const MATERIALIZE_FLAGS: u32 = 8;
     pub const RDTSC: u32 = 9;
     pub const PAUSE: u32 = 10;
-    pub const CHAIN: u32 = 11;
-    pub const CHAIN_LINK: u32 = 12;
+    pub const STI: u32 = 11;
+    pub const CHAIN: u32 = 12;
+    pub const CHAIN_LINK: u32 = 13;
     /// `emit_wasm::compile_dispatch`: tail-calls the block in a table slot, for link cells.
-    pub const DISPATCH: u32 = 13;
-    pub const COUNT: usize = 14;
+    pub const DISPATCH: u32 = 14;
+    pub const COUNT: usize = 15;
 }
 
 /// The type of each `import`, by index.
 const IMPORT_TYPES: [u32; import::COUNT] = [
     EXEC_TYPE, LOAD_TYPE, STORE_TYPE, LOAD_TYPE, STORE_TYPE, COND_TYPE, COND_TYPE, STORE_TYPE,
-    COND_TYPE, COND_TYPE, COND_TYPE, BLOCK_TYPE, LINK_TYPE, LINK_TYPE,
+    COND_TYPE, COND_TYPE, COND_TYPE, COND_TYPE, BLOCK_TYPE, LINK_TYPE, LINK_TYPE,
 ];
 
 /// The table slot of each `import`, by index.

@@ -780,6 +780,11 @@ impl Jit {
         self.shared.lock().stats
     }
 
+    /// Whether blocks go on to one another without the run loop (`Jit::new`'s `chaining`).
+    pub fn chains(&self) -> bool {
+        self.shared.segment_addrs[0].chain != 0
+    }
+
     pub fn enter_trampoline(&self) -> u64 {
         self.shared.enter_trampoline
     }

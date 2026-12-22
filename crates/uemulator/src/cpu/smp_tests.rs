@@ -1867,3 +1867,33 @@ fn threaded_vcpus_record_and_reuse_a_persistent_cache_while_code_is_rewritten() 
         }
     }
 }
+
+/// CR8 goes through a cell the vCPU shares with its local APIC (`dev::apic::TaskPriority`): each
+/// has its own, whichever of them the devices were looked at for last.
+#[test]
+fn each_vcpu_shares_the_task_priority_of_its_own_apic() {
+    let mut ram = vec![0u8; crate::testkit::HARNESS_RAM_BYTES];
+    let state =
+        crate::boot::load(&mut ram, &crate::testkit::fake_bzimage(&[0xf4]), None, "").unwrap();
+    let cpu = Cpu::new(
+        ram,
+        state,
+        Default::default(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        DevConfig {
+            cpus: 3,
+            ..Default::default()
+        },
+    );
+    let cpus = super::smp::secondary_cpus(cpu);
+    for (index, cpu) in cpus.iter().enumerate() {
+        cpu.task_priority.set(0x10 * (index as u8 + 1));
+        assert_eq!(cpu.task_priority_address, cpu.task_priority.address());
+    }
+    for (index, cpu) in cpus.iter().enumerate() {
+        let priority = 0x10 * (index as u8 + 1);
+        assert_eq!(cpus[0].dev.lock().lapic_of(index).tpr(), priority);
+        assert_eq!(cpu.task_priority.get(), priority);
+    }
+}

@@ -274,6 +274,7 @@ fn import_slots(chain: u32, chain_link: u32, dispatch: u32) -> ImportSlots {
         slot(helpers::helper_materialize_flags as *const ());
     slots[import::RDTSC as usize] = slot(helpers::helper_rdtsc as *const ());
     slots[import::PAUSE as usize] = slot(helpers::helper_pause as *const ());
+    slots[import::STI as usize] = slot(helpers::helper_sti as *const ());
     slots[import::CHAIN as usize] = chain;
     slots[import::CHAIN_LINK as usize] = chain_link;
     slots[import::DISPATCH as usize] = dispatch;
@@ -1170,6 +1171,11 @@ impl Jit {
         }
     }
 
+    /// Whether blocks go on to one another without the run loop (`Jit::new`'s `chaining`).
+    pub fn chains(&self) -> bool {
+        self.shared.chain_slot != 0
+    }
+
     pub fn stats(&self) -> JitStats {
         JitStats {
             block_calls: self.shared.block_calls.load(Ordering::Relaxed),
@@ -1715,7 +1721,8 @@ impl Cpu {
     /// and only a block's first instruction gets hotter, as compiled code is keyed by it. Each
     /// instruction is counted (`icount`, `interrupt_shadow`) as `Cpu::run` counts a step; the
     /// first was counted by the caller. Interrupts are taken only after the block, as after a
-    /// compiled one: every instruction after which one must be taken ends a block.
+    /// compiled one: every instruction after which one must be taken ends a block, but for `sti`,
+    /// which ends one only when an interrupt waits already (`helpers::helper_sti`).
     fn step_cold_block(&mut self) -> Result<(), Exception> {
         let page = self.rip >> PAGE_SHIFT;
         let mut stepped: u64 = 0;
@@ -1729,6 +1736,7 @@ impl Cpu {
             let block_ends = helpers::ends_block(&insn) && !helpers::is_conditional_branch(&insn);
             if block_ends
                 || self.halted
+                || self.interrupt_shadow && !self.nothing_waits()
                 || self.rip != next
                 || self.rip >> PAGE_SHIFT != page
                 || stepped >= MAX_INSNS as u64

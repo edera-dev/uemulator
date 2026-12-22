@@ -73,8 +73,8 @@ const CACHE_LINE_BYTES: u64 = 64;
 /// Opcodes whose single-step trap looks at TF after the instruction instead of before: syscall
 /// masks TF through SFMASK before the trap would be taken, and a sysret that sets TF traps right
 /// after it (QEMU's `gen_eob_syscall` behaves the same way).
-const OP_SYSCALL: u16 = 0x105;
-const OP_SYSRET: u16 = 0x107;
+pub(crate) const OP_SYSCALL: u16 = 0x105;
+pub(crate) const OP_SYSRET: u16 = 0x107;
 
 /// Debug state beyond the debug registers themselves (`Cpu::dr`).
 #[derive(Default, Snapshot)]
