@@ -1377,8 +1377,8 @@ impl Jit {
         Install::Ready(code_addr)
     }
 
-    /// A straddling block's slot is tagged (`STRADDLER_TAG`): the chain stub validates only the
-    /// first page, so it must miss, and `lookup_straddler` finds it after checking the second.
+    /// A straddling block's slot is tagged (`STRADDLER_TAG`), so it never matches as it is: the
+    /// chain stub and `lookup_straddler` take it only after checking the second page too.
     fn fill_jump_cache(
         &mut self,
         rip: u64,
