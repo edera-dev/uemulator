@@ -939,6 +939,16 @@ struct UnmergedAccess {
     code_check: Option<CodeCheck>,
 }
 
+/// For `Gen::check_lane_writes`: from `at` on a slot holds a new value of its lane, and how many
+/// of the block's slow paths there were.
+#[cfg(test)]
+struct LaneWrite {
+    at: u64,
+    slot: usize,
+    slow_paths: usize,
+    unmerged_accesses: usize,
+}
+
 struct SlowPath {
     entry: Label,
     resume: Label,
@@ -2000,6 +2010,8 @@ pub(crate) struct Gen<'a> {
     /// must zero.
     translation_hosts_used: u64,
     unmerged_accesses: Vec<UnmergedAccess>,
+    #[cfg(test)]
+    lane_writes: Vec<LaneWrite>,
     /// `slow_path_assumptions` for `unmerged_accesses`.
     unmerged_assumptions: Vec<Assumptions>,
     /// The page offset of each instruction, for `probe_groups::plan`; set by `compile`.
@@ -2151,6 +2163,8 @@ impl<'a> Gen<'a> {
             written_this_instruction: 0,
             translation_hosts_used: 0,
             unmerged_accesses: Vec::new(),
+            #[cfg(test)]
+            lane_writes: Vec::new(),
             unmerged_assumptions: Vec::new(),
             rips: Vec::new(),
             smc_exits: Vec::new(),
@@ -4661,6 +4675,13 @@ impl<'a> Gen<'a> {
             lanes.zero_unwritten &= !bit;
         }
         lanes.dirty |= 1 << slot;
+        #[cfg(test)]
+        self.lane_writes.push(LaneWrite {
+            at: self.asm.here() - self.asm.base(),
+            slot,
+            slow_paths: self.slow_paths.len(),
+            unmerged_accesses: self.unmerged_accesses.len(),
+        });
         VECTOR_CACHE_REGISTERS[slot]
     }
 
@@ -4728,7 +4749,48 @@ impl<'a> Gen<'a> {
     /// Emits everything out of line: the self-modifying-code exits and the slow memory paths.
     /// Placed after the block body (and after its final exit branch) so the hot path falls
     /// through. Also resolves all labels.
+    /// Panics if a slow path stores a slot that has a later value where the path branches off:
+    /// `lane_destination` before the last branch to the instruction's slow path. The interpreter
+    /// would read, and a fault leave, the new value for the old. In the test build only, for
+    /// every block a test compiles: the wrong path itself is rarely taken.
+    #[cfg(test)]
+    fn check_lane_writes(&self) {
+        let last_branch = |entry: Label| {
+            let checks = self.float_checks.iter();
+            checks
+                .filter(|check| check.slow == entry)
+                .map(|check| check.entry)
+                .chain([entry])
+                .filter_map(|label| self.asm.last_branch_to(label))
+                .max()
+        };
+        let slow_paths = self.slow_paths.iter().enumerate();
+        let slow_paths = slow_paths.map(|(k, path)| (true, k, path.entry, &path.lanes, path.rip));
+        let accesses = self.unmerged_accesses.iter().enumerate();
+        let accesses = accesses.map(|(k, path)| (false, k, path.entry, &path.lanes, path.rip));
+        for (is_slow_path, index, entry, lanes, rip) in slow_paths.chain(accesses) {
+            let Some(branch) = last_branch(entry) else {
+                continue;
+            };
+            for write in &self.lane_writes {
+                let paths = if is_slow_path {
+                    write.slow_paths
+                } else {
+                    write.unmerged_accesses
+                };
+                assert!(
+                    paths <= index || write.at > branch || lanes.dirty >> write.slot & 1 == 0,
+                    "the instruction at {rip:#x} writes the lane of slot {} before its last \
+                     branch to a slow path",
+                    write.slot
+                );
+            }
+        }
+    }
+
     fn emit_slows(&mut self) {
+        #[cfg(test)]
+        self.check_lane_writes();
         #[cfg(jit_profile)]
         self.profile_end();
         // The main path ended with the record flushed; each out-of-line path below starts from
@@ -10634,9 +10696,9 @@ impl<'a> Gen<'a> {
                         continue;
                     }
                     let mut table = shuffle.tables[lane as usize];
-                    if insn.md != MODRM_MOD_REGISTER && form.memory_bytes < XMM_SIZE {
+                    if insn.md != MODRM_MOD_REGISTER && !broadcast && form.memory_bytes < XMM_SIZE {
                         // The load cleared what is past the operand, as the table asks for with
-                        // explicit zeros: name them alike.
+                        // explicit zeros: name them alike. A broadcast element fills the lane.
                         for (byte, entry) in table.iter_mut().enumerate() {
                             if *entry >= 2 * XMM_SIZE as u8 && byte as u32 >= form.memory_bytes {
                                 *entry = XMM_SIZE as u8 + byte as u8;

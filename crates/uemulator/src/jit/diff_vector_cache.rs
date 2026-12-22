@@ -569,3 +569,51 @@ fn assert_short_sequence(instructions: &[Vec<u8>]) {
         }
     }
 }
+
+/// Every shift and shuffle of the lane engine with a broadcast element, which fills the lane: a
+/// zero the instruction asks for must not be taken from there, as it may be from a load of fewer
+/// than 16 bytes, which clears the rest.
+#[test]
+fn broadcast_shifts_and_shuffles_match_the_interpreter() {
+    const COUNTS: [u8; 8] = [0, 1, 31, 32, 63, 64, 141, 255];
+    /// (pp, opcode, wide, the group's row in place of a register, takes an immediate)
+    const FORMS: &[(u8, u8, bool, Option<u8>, bool)] = &[
+        (1, 0x72, false, Some(2), true), // vpsrld
+        (1, 0x72, false, Some(4), true), // vpsrad
+        (1, 0x72, false, Some(6), true), // vpslld
+        (1, 0x73, true, Some(2), true),  // vpsrlq
+        (1, 0x73, true, Some(6), true),  // vpsllq
+        (1, 0x70, false, None, true),    // vpshufd
+        (0, 0xc6, false, None, true),    // vshufps
+        (1, 0xc6, true, None, true),     // vshufpd
+        (1, 0x62, false, None, false),   // vpunpckldq
+        (1, 0x6a, false, None, false),   // vpunpckhdq
+        (1, 0x6c, true, None, false),    // vpunpcklqdq
+        (1, 0x6d, true, None, false),    // vpunpckhqdq
+        (0, 0x14, false, None, false),   // vunpcklps
+        (1, 0x15, true, None, false),    // vunpckhpd
+    ];
+    for &(pp, opcode, wide, row, immediate) in FORMS {
+        for (length, mask, zeroing) in [(0, 0, false), (1, 0, false), (2, 1, false), (2, 1, true)] {
+            let counts = if immediate { &COUNTS[..] } else { &COUNTS[..1] };
+            for &count in counts {
+                let form = Evex {
+                    map: 1,
+                    pp,
+                    wide,
+                    opcode,
+                    reg: row.unwrap_or(4),
+                    // vpshufd has no first operand.
+                    vvvv: if opcode == 0x70 { 0 } else { 3 },
+                    rm: Rm::Memory(2),
+                    length,
+                    mask,
+                    zeroing,
+                    broadcast: true,
+                    imm: immediate.then_some(count),
+                };
+                assert_short_sequence(&[evex(form)]);
+            }
+        }
+    }
+}

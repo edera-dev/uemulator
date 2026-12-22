@@ -539,6 +539,16 @@ impl Asm {
         self.labels[label].map(|word| word as u32 * 4)
     }
 
+    /// The byte offset of the last branch to `label` so far, if any.
+    #[cfg(test)]
+    pub fn last_branch_to(&self, label: Label) -> Option<u64> {
+        let branches = self.fixes.iter().rev();
+        branches
+            .filter(|&&(_, target, _)| target == label)
+            .map(|&(at, ..)| at as u64 * 4)
+            .next()
+    }
+
     /// Patches every branch to a label. Only `tbz`'s offsets are range-checked
     /// (`test_branch_out_of_reach`): `b.cond`/`cbz` reach
     /// only +-1 MiB and `b` +-128 MiB, far more than one block (at most `MAX_INSNS` instructions
