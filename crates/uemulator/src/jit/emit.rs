@@ -3398,8 +3398,7 @@ impl<'a> Gen<'a> {
     /// ESI/EDI move by the element size, backwards with EFLAGS.DF set (read at run time: `cld`
     /// and `std` do not end a block, and a block runs under either), and wrap at 4 GiB. cmps and
     /// scas record `Sub` flags of the source (or the accumulator) minus the destination, as
-    /// the interpreter's `string_op_legacy` does. One difference: a destination straddling 4 GiB
-    /// is #GP in the interpreter before the source is read; here a source #PF can come first.
+    /// the interpreter's `string_op_legacy` does.
     /// Returns whether it stored.
     fn legacy_string(&mut self, insn: &Insn, insn_index: u32, rip: u64) -> bool {
         let op = insn.op;
@@ -3408,6 +3407,21 @@ impl<'a> Gen<'a> {
         let reads_source = moves.contains(&op) || compares.contains(&op) || loads.contains(&op);
         let uses_destination = !loads.contains(&op);
         let wide = insn.mode == CodeMode::Long64;
+        // The interpreter checks both operands against their limits before it reads the source,
+        // whose page fault or accessed bit would otherwise come first. In flat code only a
+        // destination running over 4 GiB is past its limit, and that is always #GP: this
+        // fallback never comes back, so the code after it need not expect one.
+        let destination_past_limit =
+            (!wide && size > 1 && reads_source && uses_destination).then(|| {
+                let (fallback, resume) = self.exec_fallback(insn_index, rip);
+                self.load_gpr(SCRATCH_A, RDI);
+                self.asm.uxtw(SCRATCH_A, SCRATCH_A);
+                self.asm
+                    .add_imm(SCRATCH_A, SCRATCH_A, size as u32 - 1, true);
+                self.asm.lsr_imm(SCRATCH_A, SCRATCH_A, u32::BITS);
+                self.asm.cbnz(SCRATCH_A, fallback, true);
+                resume
+            });
         if reads_source {
             self.load_gpr(ADDRESS, RSI);
             if !wide {
@@ -3461,6 +3475,9 @@ impl<'a> Gen<'a> {
                 self.asm.uxtw(SCRATCH_B, SCRATCH_B);
                 self.store_gpr(register, SCRATCH_B);
             }
+        }
+        if let Some(resume) = destination_past_limit {
+            self.asm.bind(resume);
         }
         stored
     }

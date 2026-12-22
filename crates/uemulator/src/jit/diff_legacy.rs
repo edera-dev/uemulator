@@ -7,7 +7,7 @@
 use super::diff_tests::*;
 use crate::cpu::legacy_support::{enter_protected32, enter_ring3, set_descriptor};
 use crate::cpu::test_support::{FOUR_MIB, LegacyTables, PTE_P, PTE_W, descriptor};
-use crate::cpu::{CR4_OSFXSR, SEG_FS, SEG_GS, SEG_PRESENT, SEG_TYPE_READ_WRITE};
+use crate::cpu::{CR0_WP, CR4_OSFXSR, SEG_FS, SEG_GS, SEG_PRESENT, SEG_TYPE_READ_WRITE};
 use crate::testkit::*;
 
 /// A 4 MiB page above 2 GiB mapping the seeded scratch data, as a kernel's direct map would.
@@ -1123,4 +1123,93 @@ fn the_same_bytes_compile_to_a_block_per_mode() {
         assert_eq!(in_64_bit, 0, "64-bit code ran the 32-bit block");
         assert_eq!(in_32_bit, 1, "32-bit code ran the 64-bit block");
     }
+}
+
+/// Which operand faults first when both can, and that the other one's page is then left alone:
+/// the interpreter checks both segment limits before it reads anything. `HOT_RAM` holds the page
+/// tables, so their accessed and dirty bits are compared. In flat code the only offset past a limit is one whose
+/// operand runs over 4 GiB. Each case is a new CPU, so the source's TLB entry is missing: with
+/// it there, its accessed bit is already set.
+#[test]
+fn string_and_stack_instructions_fault_on_the_operand_the_interpreter_does() {
+    const GOOD_DESTINATION: u64 = 0xd000_0000;
+    const READ_ONLY: u64 = 0xd000_1000;
+    const NOT_MAPPED: u64 = 0x8000_0000;
+    /// Behind a 16-bit address (`67`).
+    const LOW_WORD: u64 = 0xffff;
+    let addresses = [
+        HIGH_DATA + 0x100,
+        GOOD_DESTINATION + 0x200,
+        READ_ONLY + 0x300,
+        NOT_MAPPED,
+        0xffff_ffff,
+        0xffff_fffe,
+        0xffff_fffc,
+    ];
+    let mut codes: Vec<Vec<u8>> = Vec::new();
+    for opcode in [0xa4u8, 0xa6, 0xaa, 0xac, 0xae] {
+        for element in [vec![opcode], vec![0x66, opcode | 1], vec![opcode | 1]] {
+            for prefix in [&[][..], &[0xf3], &[0xf2], &[0x64], &[0x67]] {
+                codes.push([prefix, &element[..]].concat());
+            }
+        }
+    }
+    codes.push(vec![0xff, 0x36]); // push dword ptr [esi]
+    codes.push(vec![0x8f, 0x07]); // pop dword ptr [edi]
+    codes.push(vec![0x56]); // push esi
+    codes.push(vec![0x5e]); // pop esi
+    codes.push(vec![0xff, 0x16]); // call dword ptr [esi]
+    codes.push(vec![0x9c]); // pushfd
+    let mut wrong = Vec::new();
+    let mut faults = [0; 256];
+    for code in &codes {
+        let stack = !matches!(code[code.len() - 1], 0xa4..=0xaf);
+        for source in addresses {
+            for destination in addresses {
+                // A stack slot over 4 GiB: the interpreter checks only its first byte against
+                // SS's limit, and `helpers::within_4gib` all four.
+                if stack && destination + 3 > u32::MAX as u64 {
+                    continue;
+                }
+                let snippet = [&[0x39, 0xd0], &code[..], &[0xf4]].concat(); // cmp eax, edx first
+                let result = run_serialized(&snippet, |h| {
+                    let mut tables = paged_tables(h);
+                    for (page, flags) in [(GOOD_DESTINATION, PTE_P | PTE_W), (READ_ONLY, PTE_P)] {
+                        let physical = SCRATCH + 0x2000 + (page & PAGE_BYTES);
+                        tables.map_4k(&mut h.cpu, page, physical, PTE_P | PTE_W, flags);
+                    }
+                    h.cpu.cr0 |= CR0_WP;
+                    h.cpu.seg[SEG_FS].base = 0;
+                    h.cpu.seg[SEG_FS].limit = u32::MAX;
+                    h.cpu.flush_tlb();
+                    let mask = if code[0] == 0x67 { LOW_WORD } else { u64::MAX };
+                    h.cpu.gpr[RCX] = 1;
+                    h.cpu.gpr[RSI] = source & mask;
+                    h.cpu.gpr[RDI] = destination & mask;
+                    if stack {
+                        // A push writes below ESP.
+                        let push = if matches!(code[0], 0x8f | 0x5e) { 0 } else { 4 };
+                        h.cpu.gpr[RSP] = destination.wrapping_add(push) & u32::MAX as u64;
+                        h.cpu.gpr[RDI] = source;
+                    }
+                });
+                if let Stop::Fault { vector, .. } = result.interpreter_stop {
+                    faults[vector as usize] += 1;
+                }
+                if let Some(difference) = difference_in(&result, HOT_RAM) {
+                    wrong.push(format!(
+                        "{code:02x?} {source:#x} {destination:#x}: {}",
+                        &difference[..difference.len().min(160)]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(faults[13] > 0 && faults[14] > 0);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }

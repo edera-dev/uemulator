@@ -3910,6 +3910,17 @@ impl<'a> Gen<'a> {
         let uses_destination = !loads.contains(&op);
         let wide = insn.mode == CodeMode::Long64;
         let address_size = if wide { 8 } else { 4 };
+        // A destination running over 4 GiB is #GP before the source is read: see
+        // `emit::Gen::legacy_string`.
+        if !wide && size > 1 && reads_source && uses_destination {
+            self.read_reg(GUEST_RDI, false, address_size);
+            self.c
+                .i64_const(LOW_DWORD - (size as i64 - 1))
+                .op(op::I64_GT_U)
+                .begin_if(BLOCK_VOID);
+            self.leave_through_interpreter(index, rip);
+            self.end();
+        }
         if reads_source {
             self.read_reg(GUEST_RSI, false, address_size);
             self.c.local_set(ADDR);
@@ -7590,8 +7601,8 @@ impl<'a> Gen<'a> {
         self.end();
     }
 
-    /// Runs control transfer `index` again in the interpreter from scratch and leaves the block
-    /// at the target it sets. Only right while nothing of the instruction is committed yet.
+    /// Runs instruction `index` again in the interpreter from scratch and leaves the block at the
+    /// `rip` it sets. Only right while nothing of the instruction is committed yet.
     fn leave_through_interpreter(&mut self, index: u32, rip: u64) {
         self.materialize_flags();
         let insn = &self.insns[index as usize] as *const Insn as usize as i32;
