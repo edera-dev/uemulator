@@ -326,3 +326,97 @@ fn values_wait_for_a_slow_path_load() {
         0xf4, 0x4d, 0x01, 0xd1, 0xc3,
     ]);
 }
+
+/// Multiplications read and write the pinned registers themselves: every way a destination can
+/// also be a source, after a flag record that names both, with the flags read afterwards, replaced
+/// by the next instruction, or replaced after a move.
+#[test]
+fn multiplications_whose_destination_is_an_operand() {
+    const BEFORE: [u8; 3] = [0x4d, 0x01, 0xc8]; // add r8, r9
+    const AFTER: [&[u8]; 3] = [
+        &[0x9c, 0x41, 0x5c, 0xf4],                         // pushfq; pop r12; hlt
+        &[0x4d, 0x31, 0xe4, 0xf4],                         // xor r12, r12; hlt
+        &[0x4d, 0x89, 0xc4, 0x49, 0x83, 0xc4, 0x01, 0xf4], // mov r12, r8; add r12, 1; hlt
+    ];
+    let forms: &[&[u8]] = &[
+        &[0x4d, 0x0f, 0xaf, 0xc1],                   // imul r8, r9
+        &[0x4d, 0x0f, 0xaf, 0xc0],                   // imul r8, r8
+        &[0x45, 0x0f, 0xaf, 0xc1],                   // imul r8d, r9d
+        &[0x45, 0x0f, 0xaf, 0xc0],                   // imul r8d, r8d
+        &[0x4d, 0x6b, 0xc8, 0xfd],                   // imul r9, r8, -3
+        &[0x4d, 0x69, 0xc0, 0x78, 0x56, 0x34, 0x12], // imul r8, r8, 0x12345678
+        &[0x45, 0x6b, 0xc8, 0xfd],                   // imul r9d, r8d, -3
+        &[0x49, 0x0f, 0xaf, 0xc0],                   // imul rax, r8
+        &[0x4c, 0x0f, 0xaf, 0x1b],                   // imul r11, [rbx]
+        &[0x44, 0x0f, 0xaf, 0x1b],                   // imul r11d, dword ptr [rbx]
+        &[0x48, 0x6b, 0x1b, 0x4d],                   // imul rbx, [rbx], 77
+        &[0x49, 0xf7, 0xe0],                         // mul r8
+        &[0x41, 0xf7, 0xe0],                         // mul r8d
+        &[0x49, 0xf7, 0xeb],                         // imul r11
+        &[0x41, 0xf7, 0xeb],                         // imul r11d
+        &[0x48, 0xf7, 0xe2],                         // mul rdx
+        &[0xf7, 0xe8],                               // imul eax
+        &[0x48, 0xf7, 0x23],                         // mul qword ptr [rbx]
+        &[0xf7, 0x2b],                               // imul dword ptr [rbx]
+        &[0xc4, 0x42, 0xb3, 0xf6, 0xc2],             // mulx r8, r9, r10
+        &[0xc4, 0x42, 0xeb, 0xf6, 0xca],             // mulx r9, rdx, r10
+        &[0xc4, 0xc2, 0xb3, 0xf6, 0xd2],             // mulx rdx, r9, r10
+        &[0xc4, 0x42, 0xab, 0xf6, 0xca],             // mulx r9, r10, r10
+        &[0xc4, 0x42, 0xb3, 0xf6, 0xd2],             // mulx r10, r9, r10
+        &[0xc4, 0x42, 0xb3, 0xf6, 0xca],             // mulx r9, r9, r10
+        &[0xc4, 0xe2, 0xeb, 0xf6, 0xd2],             // mulx rdx, rdx, rdx
+        &[0xc4, 0x42, 0x33, 0xf6, 0xc2],             // mulx r8d, r9d, r10d
+        &[0xc4, 0x42, 0x6b, 0xf6, 0xca],             // mulx r9d, edx, r10d
+        &[0xc4, 0x42, 0x2b, 0xf6, 0xca],             // mulx r9d, r10d, r10d
+        &[0xc4, 0x62, 0x33, 0xf6, 0xca],             // mulx r9d, r9d, edx
+        &[0xc4, 0x62, 0xbb, 0xf6, 0x0b],             // mulx r9, r8, [rbx]
+    ];
+    let operands = [
+        3u64,
+        0x7fff_ffff,
+        0xffff_ffff_8000_0000,
+        u64::MAX,
+        0xdead_beef_0bad_f00d,
+    ];
+    for form in forms {
+        for after in AFTER {
+            let code = [&BEFORE[..], form, after].concat();
+            for first in operands {
+                for second in operands {
+                    check_with(&code, |harness| {
+                        seed_registers_and_memory(harness);
+                        harness.cpu.gpr[0] = second;
+                        harness.cpu.gpr[2] = second;
+                        harness.cpu.gpr[8] = first;
+                        harness.cpu.gpr[9] = second;
+                        harness.cpu.gpr[10] = first ^ second;
+                        harness.cpu.gpr[11] = second;
+                        let address = harness.cpu.gpr[3];
+                        harness.write_u64(address, second);
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// A multiplication whose operand faults leaves its destination and the flags of the instruction
+/// before it, which are still a deferred record there.
+#[test]
+fn a_faulting_multiplication_keeps_the_record_before_it() {
+    for form in [
+        &[0x4c, 0x0f, 0xaf, 0x02][..], // imul r8, [rdx]
+        &[0x44, 0x6b, 0x02, 0x09][..], // imul r8d, [rdx], 9
+        &[0x48, 0xf7, 0x22][..],       // mul qword ptr [rdx]
+        &[0xf7, 0x2a][..],             // imul dword ptr [rdx]
+    ] {
+        // mov rdx, 0x8000000000000000; add r8, r9
+        let before = [
+            0x48, 0xba, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x4d, 0x01, 0xc8,
+        ];
+        check_stop(
+            &[&before[..], form, &[0xf4]].concat(),
+            fault(GENERAL_PROTECTION, Some(0)),
+        );
+    }
+}
