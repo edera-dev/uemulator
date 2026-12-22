@@ -9,7 +9,7 @@
 //! `helper_exec` and the interpreter's flag code, so a smaller consumer set suffices.
 
 use super::diff_tests::{
-    HOT_RAM, check_hot_with, difference_in, run_serialized, seed_registers_and_memory,
+    HOT_RAM, check_hot_with, check_with, difference_in, run_serialized, seed_registers_and_memory,
 };
 use crate::testkit::*;
 
@@ -1633,4 +1633,28 @@ fn stack_runs_keep_the_flags_of_every_record_before_them() {
         .collect();
     let producers: Vec<&[u8]> = producers.iter().map(|code| &code[..]).collect();
     check_flag_paths(&producers, runs, &every_condition(), COMPARED);
+}
+
+/// An immediate count of 0, once masked to 5 bits (6 for a 64-bit operand only), keeps the flags
+/// before it, so their record is not dead. A byte shift stays one with REX.W, which `Insn::opsize`
+/// does not say.
+#[test]
+fn shifts_by_a_constant_that_masks_to_zero_keep_the_record_before_them() {
+    const REX_W: u8 = 0x48;
+    let prefixes: [&[u8]; 4] = [&[], &[0x66], &[REX_W], &[0x66, REX_W]];
+    for prefix in prefixes {
+        for opcode in [0xc0u8, 0xc1] {
+            for row in 0..8u8 {
+                for count in [0u8, 0x20, 0x40, 0x60, 0xa0, 0xe0] {
+                    // add ecx, edx; shift dl, count; pushfq; pop rbp; hlt
+                    let shift = [prefix, &[opcode, 0xc2 | row << 3, count]].concat();
+                    let code = [&[0x01, 0xd1][..], &shift, &[0x9c, 0x5d, 0xf4]].concat();
+                    check_with(&code, |harness| {
+                        harness.cpu.gpr[RCX] = 0x7fff_ffff;
+                        harness.cpu.gpr[RDX] = 0x8000_0001;
+                    });
+                }
+            }
+        }
+    }
 }

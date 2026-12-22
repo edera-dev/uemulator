@@ -1038,9 +1038,13 @@ fn writes_all_flags(insn: &Insn) -> bool {
         0xf6 | 0xf7 => register_form && insn.reg & 7 <= 1,
         // shl, shr and sar by an immediate or 1; a count of zero after masking writes no flags
         0xc0 | 0xc1 | 0xd0 | 0xd1 => {
-            register_form
-                && insn.reg & 7 >= 4
-                && (insn.op >= 0xd0 || insn.imm & if insn.opsize == 8 { 63 } else { 31 } != 0)
+            // c0 is a byte shift with REX.W too, when `opsize` is 8.
+            let count_mask = if insn.op == 0xc1 && insn.opsize == 8 {
+                63
+            } else {
+                31
+            };
+            register_form && insn.reg & 7 >= 4 && (insn.op >= 0xd0 || insn.imm & count_mask != 0)
         }
         // popcnt (without F3 it is #UD); tzcnt, lzcnt, bsf and bsr
         0x1b8 => register_form && insn.rep == 1,
