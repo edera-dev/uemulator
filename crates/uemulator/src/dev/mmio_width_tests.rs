@@ -22,6 +22,8 @@ const CFG_COMMAND: u64 = 0x04;
 const CFG_REVISION_AND_CLASS: u64 = 0x08;
 const CFG_BAR0: u64 = 0x10;
 const CFG_BAR5: u64 = 0x24;
+const CFG_INTERRUPT_LINE: u64 = 0x3c;
+const CONFIG_BYTES: u64 = 0x100;
 const CLASS_NVME: u64 = 0x01_08_02;
 const COMMAND_MEMORY_SPACE: u64 = 1 << 1;
 const BAR_FLAG_BITS: u64 = 0xf;
@@ -237,5 +239,60 @@ fn qword_accesses_reach_both_dwords_of_dword_registers() {
         let at = MOVED_TO + NVME_MSIX_TABLE + 8 * index as u64;
         write(&mut dev, at, 8, value);
         assert_eq!(read(&mut dev, at, 8), value);
+    }
+}
+
+/// PCI_COMMAND is 16 bits wide and PCI_INTERRUPT_LINE 8, and drivers write them as that.
+#[test]
+fn a_narrow_ecam_write_changes_only_its_bytes_of_the_dword() {
+    const COMMAND_BUS_MASTER: u64 = 1 << 2;
+    const LINE: u64 = 0x5a;
+    fn dwords(dev: &mut Devices, config: u64) -> Vec<u64> {
+        (0..CONFIG_BYTES)
+            .step_by(4)
+            .map(|register| read(dev, config + register, 4))
+            .collect()
+    }
+    for bus in [DiskBus::Nvme, DiskBus::Virtio, DiskBus::Sata, DiskBus::Ide] {
+        let mut dev = every_device(bus);
+        let mut by_dwords = every_device(bus);
+        let functions = functions(&mut dev);
+        let mut with_command = 0;
+        for &config in &functions {
+            let command = config + CFG_COMMAND;
+            if read(&mut dev, command, 2) & COMMAND_MEMORY_SPACE != 0 {
+                with_command += 1;
+                let status = read(&mut dev, command + 2, 2);
+                let pin = read(&mut dev, config + CFG_INTERRUPT_LINE + 1, 1);
+                for dev in [&mut dev, &mut by_dwords] {
+                    let value = COMMAND_MEMORY_SPACE | COMMAND_BUS_MASTER;
+                    write(dev, command, 2, value);
+                    assert_eq!(read(dev, command, 4), status << 16 | value);
+                    // Without a pin (the IOMMU) there is no line to name.
+                    if pin != 0 {
+                        write(dev, config + CFG_INTERRUPT_LINE, 1, LINE);
+                        assert_eq!(read(dev, config + CFG_INTERRUPT_LINE, 2), pin << 8 | LINE);
+                    }
+                }
+            }
+            // Every other register: as if the dword had been written with the rest unchanged.
+            for size in [1u8, 2] {
+                for register in (0..CONFIG_BYTES).step_by(size as usize) {
+                    let dword = config + (register & !3);
+                    let lane = 8 * (register & 3);
+                    let mask = mmio_size_mask(size) << lane;
+                    let old = read(&mut dev, dword, 4);
+                    write(&mut dev, config + register, size, (!old & mask) >> lane);
+                    write(&mut by_dwords, dword, 4, old & !mask | !old & mask);
+                    assert_eq!(
+                        dwords(&mut dev, config),
+                        dwords(&mut by_dwords, config),
+                        "{size} bytes at {:#x} of {config:#x}",
+                        register
+                    );
+                }
+            }
+        }
+        assert!(with_command >= 4, "{with_command} of {functions:x?}");
     }
 }
