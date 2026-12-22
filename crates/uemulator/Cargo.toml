@@ -9,6 +9,8 @@ default = ["jit"]
 jit = ["dep:libc", "dep:windows-sys"]
 # Block transition counters in generated code, printed by `--debug` (`src/jit/transitions.rs`).
 jit-stats = ["jit"]
+# Host instructions per guest instruction, by form and purpose (`src/jit/profile.rs`, aarch64 only).
+jit-profile = ["jit"]
 
 [dependencies]
 # First-party, `no_std` and dependency-free: the TPM's hashes.

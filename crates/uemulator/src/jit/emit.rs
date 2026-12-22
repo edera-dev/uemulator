@@ -63,6 +63,8 @@ use super::native::{
     LinkSite, RETURN_ENTRY_BYTES, RETURN_STACK_ENTRIES_OFFSET, RETURN_STACK_TOP_OFFSET,
     RETURN_STACK_WRAP_MASK, ResolveTarget,
 };
+#[cfg(jit_profile)]
+use super::profile::{BlockProfile, Role};
 use super::reloc::RelocTarget;
 use super::transitions::{self, ExitSource, Transition};
 use super::vector::{
@@ -1057,6 +1059,8 @@ impl JoinState {
 }
 
 pub(crate) struct Gen<'a> {
+    #[cfg(jit_profile)]
+    pub profile: BlockProfile,
     pub asm: Asm,
     addrs: &'a Addrs,
     insns: &'a [Insn],
@@ -1197,6 +1201,8 @@ impl<'a> Gen<'a> {
             asm.reserve_slots(CPU, start..start + GPR_SIZE * count as u32);
         }
         Gen {
+            #[cfg(jit_profile)]
+            profile: BlockProfile::new(&[], &[], 0),
             asm,
             addrs,
             insns,
@@ -1245,7 +1251,31 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Counts the executions of the code emitted from here to `profile_end`. Uses x16 and x17
+    /// and leaves NZCV alone, as `count_transition` does.
+    #[cfg(jit_profile)]
+    fn profile_begin(&mut self, insn: Option<usize>, tail: &'static str) {
+        const COUNTER_ADDRESS: u32 = 16;
+        const COUNTER: u32 = 17;
+        self.profile_end();
+        let Some((counter, address)) = self.profile.claim_counter() else {
+            return;
+        };
+        self.asm.mov_imm(COUNTER_ADDRESS, address);
+        self.asm.ldr(COUNTER, COUNTER_ADDRESS, 0);
+        self.asm.add_imm(COUNTER, COUNTER, 1, true);
+        self.asm.str(COUNTER, COUNTER_ADDRESS, 0);
+        self.profile.begin(insn, tail, counter, self.asm.code.len());
+    }
+
+    #[cfg(jit_profile)]
+    fn profile_end(&mut self) {
+        self.profile.end(self.asm.code.len());
+    }
+
     fn load_gpr(&mut self, rd: u32, reg: u8) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Registers);
         match pinned_host(reg) {
             Some(host) => {
                 if rd != host {
@@ -1254,6 +1284,8 @@ impl<'a> Gen<'a> {
             }
             None => self.asm.ldr(rd, CPU, GPR_OFFSET + GPR_SIZE * reg as u32),
         }
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// A register holding guest register `reg` for reading: its pinned host register, or
@@ -1269,6 +1301,8 @@ impl<'a> Gen<'a> {
     }
 
     fn store_gpr(&mut self, reg: u8, rs: u32) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Registers);
         match pinned_host(reg) {
             Some(host) => {
                 self.flush_flags_reading(host);
@@ -1276,6 +1310,8 @@ impl<'a> Gen<'a> {
             }
             None => self.asm.str(rs, CPU, GPR_OFFSET + GPR_SIZE * reg as u32),
         }
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// Calls a stub or thunk in the prologue. The only way block code reaches Rust: every `Stub`
@@ -1288,7 +1324,11 @@ impl<'a> Gen<'a> {
     /// Stores a deferred flag record (`pending_flags`) into `Cpu`, as `store_lazy` would have.
     /// Touches neither the host flags nor any register but `FLUSH_SCRATCH`.
     fn flush_flags(&mut self) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::FlagRecord);
         let Some(pending) = self.pending_flags.take() else {
+            #[cfg(jit_profile)]
+            self.asm.leave_role(outer);
             return;
         };
         self.asm.mov_imm(
@@ -1323,6 +1363,8 @@ impl<'a> Gen<'a> {
             }
         };
         self.asm.str(source, CPU, LAZY_SRC_OFFSET);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// Flushes the deferred flag record if it names pinned register `host`, which is about to
@@ -1372,15 +1414,21 @@ impl<'a> Gen<'a> {
     /// for its own instructions except those paid ahead of a helper, plus that one. Without
     /// chaining it stores rip and returns to the run loop.
     fn chain_exit(&mut self, retired: u32) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Exit);
         if self.addrs.chain == 0 {
             self.asm.str(1, CPU, RIP_OFFSET);
             self.exit_ok(retired);
+            #[cfg(jit_profile)]
+            self.asm.leave_role(outer);
             return;
         }
         self.pay_icount(retired);
         // Only indirect exits come here when chaining: fixed ones go through `fixed_exit`.
         self.count_transition(Transition::StubIndirect);
         self.asm.b_abs(self.addrs.chain);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// One more of `kind` (`jit::transitions`), with the `jit-stats` feature; nothing without.
@@ -1404,23 +1452,33 @@ impl<'a> Gen<'a> {
     /// plus the successor's first (see `chain_stub`). Touches no host flags and no scratch
     /// register, so a `jcc` can pay once before its conditional branch.
     fn pay_icount(&mut self, retired: u32) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Exit);
         let owed = retired - self.prepaid_insns;
         self.asm.add_imm(ICOUNT, ICOUNT, owed, true);
         if self.prepaid_insns > 0 {
             // The next block's own accounting must not subtract this block's prepayment.
             self.asm.str(XZR, CPU, PREPAID_ICOUNT_OFFSET);
         }
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// `chain_exit` to a fixed guest address.
     fn chain_to(&mut self, rip: u64, retired: u32) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Exit);
         if self.addrs.chain == 0 {
             self.rip_to(1, rip);
             self.chain_exit(retired);
+            #[cfg(jit_profile)]
+            self.asm.leave_role(outer);
             return;
         }
         self.pay_icount(retired);
         self.fixed_exit(rip);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// The end of a chained exit to the fixed guest address `target`, `icount` already paid: x1 =
@@ -1432,11 +1490,15 @@ impl<'a> Gen<'a> {
     /// successor): the block runs in every address space its page is mapped in, and the target
     /// page may map elsewhere in another, or after a remap, which the stub then handles.
     fn fixed_exit(&mut self, target: u64) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Exit);
         if target >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
             self.link_slot(target, None);
             self.rip_to(1, target);
             self.count_transition(Transition::StubSamePage);
             self.asm.b_abs(self.addrs.chain);
+            #[cfg(jit_profile)]
+            self.asm.leave_role(outer);
             return;
         }
         self.rip_to(1, target);
@@ -1445,6 +1507,8 @@ impl<'a> Gen<'a> {
         }
         self.count_transition(Transition::StubCrossPage);
         self.asm.b_abs(self.addrs.chain);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// With x1 = `target`: a link slot to it behind `arch_a64::cross_page_check`, which takes it
@@ -1469,7 +1533,11 @@ impl<'a> Gen<'a> {
     /// return stack (`native::ReturnStack`) for the near call just lowered, after its stack
     /// and shadow-stack pushes, so a call that faulted never gets here. Uses x2..x5.
     fn push_return(&mut self, next_rip: u64) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Exit);
         if self.addrs.chain == 0 {
+            #[cfg(jit_profile)]
+            self.asm.leave_role(outer);
             return;
         }
         let (ring, top, return_rip, landing_address) = (ADDRESS, SCRATCH_A, SCRATCH_B, SCRATCH_C);
@@ -1489,15 +1557,21 @@ impl<'a> Gen<'a> {
             ring,
             RETURN_STACK_ENTRIES_OFFSET as i32,
         );
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// Ends the block at a near ret, x1 = the popped rip: pops the return stack and enters the
     /// entry's landing if it was pushed for this rip, else the chain stub. `icount` is paid
     /// first, as for any chained exit: the landing and the stub both expect it.
     fn return_exit(&mut self, retired: u32) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Exit);
         self.count_transition(Transition::Indirect);
         if self.addrs.chain == 0 {
             self.chain_exit(retired);
+            #[cfg(jit_profile)]
+            self.asm.leave_role(outer);
             return;
         }
         self.pay_icount(retired);
@@ -1523,6 +1597,8 @@ impl<'a> Gen<'a> {
         self.asm.bind(miss);
         self.count_transition(Transition::StubIndirect);
         self.asm.b_abs(self.addrs.chain);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// Where a ret that matched this block's call lands, x1 = `next_rip` as the ret popped it
@@ -1534,12 +1610,16 @@ impl<'a> Gen<'a> {
     /// Both ways go through the successor's entry checks (`link_entry`, `chain_stub`), so an
     /// exit request or a due event still stops the guest at the continuation.
     fn return_landing(&mut self, next_rip: u64) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Exit);
         const TLB_SLOT_MASK: u64 = (TLB_ENTRIES_PER_MODE - 1) as u64;
         let (entry, page, value, expected) = (2, 3, 4, 5);
         let resolved = (self.resolve)(next_rip);
         let Some(target) = resolved else {
             self.count_transition(Transition::StubIndirect);
             self.asm.b_abs(self.addrs.chain);
+            #[cfg(jit_profile)]
+            self.asm.leave_role(outer);
             return;
         };
         let elsewhere = self.asm.label();
@@ -1563,6 +1643,8 @@ impl<'a> Gen<'a> {
         self.asm.bind(elsewhere);
         self.count_transition(Transition::StubIndirect);
         self.asm.b_abs(self.addrs.chain);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// Emits the nop that `Jit::translate` turns into a direct jump to the block at `target_rip`
@@ -1593,6 +1675,8 @@ impl<'a> Gen<'a> {
     /// (`block_exit_requested`). On a miss it gives back the pre-charge and returns to the run
     /// loop at this block's first instruction, as the stub's miss path does.
     fn link_entry(&mut self) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Exit);
         let miss = self.asm.label();
         self.asm.ldr(SCRATCH_B, CPU, NEXT_EVENT_OFFSET);
         self.asm.cmp(ICOUNT, SCRATCH_B, true);
@@ -1600,6 +1684,8 @@ impl<'a> Gen<'a> {
         self.asm.ldrb(SCRATCH_A, CPU, BLOCK_EXIT_REQUESTED_OFFSET);
         self.asm.cbnz(SCRATCH_A, miss, false);
         self.link_entry_miss = Some(miss);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// Leaves the block because of a non-zero helper status already in x0; `insn_index` is the
@@ -1674,6 +1760,8 @@ impl<'a> Gen<'a> {
     /// address plus the FS/GS base). Clobbers `SCRATCH_A`. Only valid for the address size
     /// `plain_address_size` accepts: 64 bits in 64-bit code, 32 bits (truncated) in 32-bit code.
     fn effective_address(&mut self, insn: &Insn, next_rip: u64, dest: u32) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Address);
         if insn.rip_rel {
             self.rip_to(dest, next_rip.wrapping_add(insn.disp as u64));
         } else {
@@ -1718,6 +1806,8 @@ impl<'a> Gen<'a> {
             if insn.op != LEA {
                 self.legacy_segment(insn, dest);
             }
+            #[cfg(jit_profile)]
+            self.asm.leave_role(outer);
             return;
         }
         if has_segment_base(insn) {
@@ -1728,6 +1818,8 @@ impl<'a> Gen<'a> {
             );
             self.asm.add(dest, dest, SCRATCH_A, true);
         }
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// Turns the 32-bit offset in `dest` into the linear address of an FS or GS operand in
@@ -1913,6 +2005,8 @@ impl<'a> Gen<'a> {
 
     /// `tlb_probe` for a tag that is the page plus `tag_bits` (`TLB_TAG_SHADOW_STACK`).
     fn tlb_probe_tagged(&mut self, size: u8, tag_offset: u32, slow: Label, tag_bits: u64) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Probe);
         let entry = SCRATCH_A;
         let tag = SCRATCH_A;
         let addend = SCRATCH_B;
@@ -1947,6 +2041,8 @@ impl<'a> Gen<'a> {
             self.tlb_store_compare(size, tag, page, slow, tag_bits);
         }
         self.tlb_probe_alignment(size, slow);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// The store half of `tlb_probe_tagged`: the tag must be exactly the page of the access's
@@ -2153,6 +2249,8 @@ impl<'a> Gen<'a> {
     /// while nothing of the call is committed: emit this after the ordinary push's store and
     /// before rsp is written. Keeps `ADDRESS` (through x0); leaves the return address in `VALUE`.
     fn shadow_stack_push(&mut self, return_rip: u64, insn_index: u32, rip: u64) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::ShadowStack);
         let skip = self.asm.label();
         let fallback = self.shadow_stack_fallback(insn_index, rip);
         self.asm.ldrb(SCRATCH_A, CPU, SHADOW_STACK_ON_OFFSET);
@@ -2172,12 +2270,16 @@ impl<'a> Gen<'a> {
         self.asm.str(ADDRESS, CPU, SSP_OFFSET);
         self.asm.mov(ADDRESS, 0);
         self.asm.bind(skip);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// The shadow-stack half of a near `ret` whose target is in `VALUE`: pops the shadow stack's
     /// copy and compares, leaving a mismatch (#CP) to the interpreter like a TLB miss; see
     /// `shadow_stack_push`. Keeps `ADDRESS` (through x0) and `VALUE`; clobbers x1.
     fn shadow_stack_pop(&mut self, insn_index: u32, rip: u64) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::ShadowStack);
         let skip = self.asm.label();
         let fallback = self.shadow_stack_fallback(insn_index, rip);
         self.asm.ldrb(SCRATCH_A, CPU, SHADOW_STACK_ON_OFFSET);
@@ -2197,6 +2299,8 @@ impl<'a> Gen<'a> {
         self.asm.str(ADDRESS, CPU, SSP_OFFSET);
         self.asm.mov(ADDRESS, 0);
         self.asm.bind(skip);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     fn shadow_stack_fallback(&mut self, insn_index: u32, rip: u64) -> Label {
@@ -2262,11 +2366,15 @@ impl<'a> Gen<'a> {
     /// Self-modifying code: after a store that may have invalidated this very block, stop before
     /// the next instruction. The store itself retired, so the exit counts `insn_index + 1`.
     fn smc_check(&mut self, insn_index: u32, next_rip: u64) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::CodeCheck);
         let exit = self.asm.label();
         self.asm.ldrb(SCRATCH_B, CPU, BLOCK_EXIT_REQUESTED_OFFSET);
         self.asm.cbnz(SCRATCH_B, exit, false);
         self.smc_exits
             .push((exit, insn_index, next_rip, self.pending_flags));
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// Emits everything out of line: the self-modifying-code exits and the slow memory paths.
@@ -2285,16 +2393,22 @@ impl<'a> Gen<'a> {
     /// Host vector register `v` = the guest lane at `Cpu` offset `offset`, from its slot or
     /// from memory (which then fills a slot).
     fn load_lane(&mut self, v: u32, offset: u32) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::VectorMove);
         self.uses_vector_cache = true;
         if let Some(slot) = self.vector_cache.slot_of(offset) {
             self.vector_cache.touch(slot);
             let held = VECTOR_CACHE_FIRST + slot as u32;
             self.asm.vec_op(VEC_ORR, 0, v, held, held);
+            #[cfg(jit_profile)]
+            self.asm.leave_role(outer);
             return;
         }
         self.asm.ldr_q(v, CPU, offset);
         let held = VECTOR_CACHE_FIRST + self.vector_cache.claim(offset) as u32;
         self.asm.vec_op(VEC_ORR, 0, held, v, v);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// The host vector register that holds the guest lane at `Cpu` offset `offset`, its cache
@@ -2303,6 +2417,8 @@ impl<'a> Gen<'a> {
     /// with `VECTOR_CACHE_SLOTS` slots and least recently used eviction, not before that many
     /// other lanes.
     fn lane_source(&mut self, offset: u32) -> u32 {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::VectorMove);
         self.uses_vector_cache = true;
         let missing = self.vector_cache.slot_of(offset).is_none();
         let slot = self.vector_cache.claim(offset);
@@ -2310,12 +2426,16 @@ impl<'a> Gen<'a> {
         if missing {
             self.asm.ldr_q(held, CPU, offset);
         }
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
         held
     }
 
     /// The guest lane at `Cpu` offset `offset` = host vector register `v`, in memory and in a
     /// slot.
     fn store_lane(&mut self, v: u32, offset: u32) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::VectorMove);
         self.uses_vector_cache = true;
         self.asm.str_q(v, CPU, offset);
         if let Some(facts) = self.vector_cache.facts_of(offset) {
@@ -2323,6 +2443,8 @@ impl<'a> Gen<'a> {
         }
         let held = VECTOR_CACHE_FIRST + self.vector_cache.claim(offset) as u32;
         self.asm.vec_op(VEC_ORR, 0, held, v, v);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// For a lane written to `Cpu` without `store_lane`.
@@ -2357,17 +2479,23 @@ impl<'a> Gen<'a> {
     }
 
     fn emit_slows(&mut self) {
+        #[cfg(jit_profile)]
+        self.profile_end();
         // The main path ended with the record flushed; each out-of-line path below starts from
         // the record as it was where it branched off.
         debug_assert!(self.pending_flags.is_none());
         for (landing, next_rip) in core::mem::take(&mut self.return_landings) {
             self.asm.bind(landing);
             self.pending_flags = None;
+            #[cfg(jit_profile)]
+            self.profile_begin(None, "return landing");
             self.return_landing(next_rip);
         }
         // NZCV is left alone: the join may expect the host flags as the branch left them.
         for branch in core::mem::take(&mut self.internal_branches) {
             self.asm.bind(branch.label);
+            #[cfg(jit_profile)]
+            self.profile_begin(None, "internal branch");
             let (join, join_prepaid, keeps_record) =
                 self.joins[branch.target].expect("a join after its branch");
             if !keeps_record {
@@ -2400,6 +2528,8 @@ impl<'a> Gen<'a> {
         for (label, target, next_rip, retired, prepaid, flags) in side_exits {
             self.asm.bind(label);
             self.pending_flags = flags;
+            #[cfg(jit_profile)]
+            self.profile_begin(None, "side exit");
             self.flush_flags();
             // Pay as the branch would have: helpers after it may have prepaid more.
             self.prepaid_insns = prepaid;
@@ -2411,6 +2541,8 @@ impl<'a> Gen<'a> {
         for (exit, insn_index, next_rip, flags) in smc_exits {
             self.asm.bind(exit);
             self.pending_flags = flags;
+            #[cfg(jit_profile)]
+            self.profile_begin(None, "code-check exit");
             self.flush_flags();
             self.set_rip(next_rip);
             self.exit_ok(insn_index + 1);
@@ -2418,13 +2550,19 @@ impl<'a> Gen<'a> {
         if let Some(miss) = self.link_entry_miss.take() {
             self.asm.bind(miss);
             self.asm.sub_imm(ICOUNT, ICOUNT, 1, true);
+            #[cfg(jit_profile)]
+            self.profile_begin(None, "link entry miss");
             self.set_rip(self.entry_rip);
             // One instruction retired in the exit code, as in the stub's miss path.
             self.exit_ok(1);
         }
+        #[cfg(jit_profile)]
+        self.profile_end();
         for check in core::mem::take(&mut self.float_checks) {
             self.float_check(check);
         }
+        #[cfg(jit_profile)]
+        self.profile_end();
         let slow_paths = core::mem::take(&mut self.slow_paths);
         let reloads = core::mem::take(&mut self.slow_path_reloads);
         let assumptions = core::mem::take(&mut self.slow_path_assumptions);
@@ -2432,6 +2570,8 @@ impl<'a> Gen<'a> {
             let reload = reloads.get(index).copied().unwrap_or_default();
             let assumed = assumptions.get(index).copied().unwrap_or_default();
             self.asm.bind(slow.entry);
+            #[cfg(jit_profile)]
+            self.profile_begin(None, "slow path");
             self.pending_flags = slow.flags;
             self.flush_flags();
             if let SlowAccess::ExecAndLeave { prepaid_insns } = slow.access {
@@ -2762,6 +2902,8 @@ impl<'a> Gen<'a> {
     /// cleared), and `inc`/`dec` take their carry-in from the materialised flags, not from the
     /// previous `lazy_src` (`diff_flags` checks all consumers).
     fn store_lazy(&mut self, lazy_op: LazyFlagsOp, operand_size: u8) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::FlagRecord);
         // A deferred record of an earlier instruction is replaced as a whole.
         self.pending_flags = None;
         self.asm.mov_imm(
@@ -2771,6 +2913,8 @@ impl<'a> Gen<'a> {
         self.asm.strh(SCRATCH_B, CPU, LAZY_OP_OFFSET);
         self.asm.str(0, CPU, LAZY_DST_OFFSET);
         self.asm.str(1, CPU, LAZY_SRC_OFFSET);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// `store_lazy` for an instruction whose result the host NZCV flags also mirror.
@@ -3223,6 +3367,8 @@ impl<'a> Gen<'a> {
     /// inline, the way `Cpu::condition_holds` would after `flags::compute`; the rest call
     /// `helper_cond`. Clobbers x0..x3 and, on that path, every caller-saved register.
     fn carry_from_lazy_record(&mut self) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::FlagRead);
         self.flush_flags();
         let (generic, done) = (self.asm.label(), self.asm.label());
         let (subtract, add, source_bit, logic, eflags) = (
@@ -3281,6 +3427,8 @@ impl<'a> Gen<'a> {
         self.asm.ldr(0, CPU, EFLAGS_OFFSET);
         assert!(self.asm.and_imm(SAVED_EXTRA, 0, CF, true));
         self.asm.bind(done);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// Puts the current CF (0 or 1) into `rd`. Needs the host flags (`live`); `inc`/`dec`
@@ -5117,6 +5265,8 @@ impl<'a> Gen<'a> {
     /// Makes `Cpu::eflags` hold the arithmetic flags (`helper_materialize_flags`), unless they
     /// already do (`lazy_op` is `Eflags`, 0, as after the previous adcx). Clobbers x0..x7.
     fn materialize_flags(&mut self) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::FlagRead);
         self.flush_flags();
         let done = self.asm.label();
         self.asm.ldrb(SCRATCH_A, CPU, LAZY_OP_OFFSET);
@@ -5126,6 +5276,8 @@ impl<'a> Gen<'a> {
         self.call(self.addrs.materialize_flags);
         self.asm.bind(done);
         self.live = None;
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// adcx (`overflow` false) and adox: ModRM.reg += r/m + CF (OF), and only that flag takes
@@ -9844,13 +9996,21 @@ impl<'a> Gen<'a> {
         self.entry_rip = rips[0];
         self.plan = RegionPlan::of(self.insns, rips);
         self.joins = vec![None; count];
+        #[cfg(jit_profile)]
+        self.profile_begin(None, "link entry");
         if self.addrs.chain != 0 {
             self.link_entry();
         }
+        #[cfg(jit_profile)]
+        self.profile_end();
         self.body_offset = (self.asm.here() - self.asm.base()) as u32;
         let mut paired_with_previous = false;
         for index in 0..count {
+            #[cfg(jit_profile)]
+            self.profile_end();
             if core::mem::take(&mut paired_with_previous) {
+                #[cfg(jit_profile)]
+                self.profile.joined_previous(index);
                 continue;
             }
             let rip = rips[index];
@@ -9858,6 +10018,8 @@ impl<'a> Gen<'a> {
             if self.plan.joins[index] {
                 self.enter_join(index);
             }
+            #[cfg(jit_profile)]
+            self.profile_begin(Some(index), "");
             let terminal = ends_block(&self.insns[index]);
             let runs_on = is_conditional_branch(&self.insns[index]) && index + 1 < count;
             if !keeps_pending_flags(&self.insns[index]) || (terminal && !runs_on) {

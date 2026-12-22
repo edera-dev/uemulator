@@ -164,6 +164,8 @@ pub(crate) type ResolveTarget<'a> = &'a dyn Fn(u64) -> Option<CrossPageTarget>;
 
 /// What `arch::compile_block` produces.
 pub(crate) struct CompiledBlock {
+    #[cfg(jit_profile)]
+    pub profile: Option<super::profile::BlockProfile>,
     pub code: Vec<u8>,
     /// Guest instructions lowered inline.
     pub inlined: u32,
@@ -362,6 +364,9 @@ struct State {
     /// Slots of `blocks` whose blocks were evicted, for the next translations to reuse; without
     /// them a long run would reach `MAX_BLOCKS` and have to flush after all.
     free_blocks: Vec<u32>,
+    /// Every block compiled, evicted ones too: its counters stay readable.
+    #[cfg(jit_profile)]
+    profiles: Vec<super::profile::BlockProfile>,
     stats: JitStats,
 }
 
@@ -693,6 +698,8 @@ impl Jit {
                 persistent: None,
                 segment_blocks: vec![Vec::new(); SEGMENT_COUNT],
                 free_blocks: Vec::new(),
+                #[cfg(jit_profile)]
+                profiles: Vec::new(),
                 stats: JitStats::default(),
             }),
         });
@@ -778,6 +785,11 @@ impl Jit {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn stats(&self) -> JitStats {
         self.shared.lock().stats
+    }
+
+    #[cfg(jit_profile)]
+    pub fn profile_report(&self) -> String {
+        super::profile::report(&self.shared.lock().profiles)
     }
 
     /// Whether blocks go on to one another without the run loop (`Jit::new`'s `chaining`).
@@ -1196,7 +1208,7 @@ impl Jit {
         let persistent = state
             .persistent
             .clone()
-            .filter(|_| !crosses_page && tag == 0);
+            .filter(|_| !crosses_page && tag == 0 && !cfg!(jit_profile));
         let base = shared.exec_mem.base();
         let reused = persistent.as_ref().and_then(|cache| {
             // The entry's code was compiled at an address with this remainder (`PLACEMENT_ALIGN`).
@@ -1275,6 +1287,15 @@ impl Jit {
                 }
                 compiled
             }
+        };
+        #[cfg(jit_profile)]
+        let compiled = {
+            let mut compiled = compiled;
+            if let Some(mut profile) = compiled.profile.take() {
+                profile.guest = guest.to_vec();
+                state.profiles.push(profile);
+            }
+            compiled
         };
         state.stats.inlined += compiled.inlined as u64;
         state.stats.flag_records_skipped += compiled.flag_records_skipped as u64;

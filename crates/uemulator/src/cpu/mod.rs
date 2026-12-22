@@ -2141,6 +2141,10 @@ impl Cpu {
         {
             s += &crate::jit::transitions::report(&self.jit_transitions);
         }
+        #[cfg(jit_profile)]
+        if let Some(jit) = &self.jit {
+            s += &jit.profile_report();
+        }
         if let Some(histogram) = &self.svm_exit_histogram {
             let mut counts: Vec<_> = histogram.iter().collect();
             counts.sort_by_key(|&(_, count)| core::cmp::Reverse(*count));

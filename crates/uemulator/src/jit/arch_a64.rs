@@ -820,7 +820,20 @@ pub(crate) fn compile_block(
     generator.lse2 = ordered && host_has_lse2();
     generator.lse = ordered && host_has_lse() && !exclusive_loops;
     generator.resolve = resolve;
+    #[cfg(jit_profile)]
+    {
+        // Enough for every instruction and out-of-line path of nearly any block; one that has
+        // more goes on uncounted.
+        const COUNTERS_PER_INSN: usize = 6;
+        let capacity = COUNTERS_PER_INSN * (insns.len() + 1);
+        generator.profile = super::profile::BlockProfile::new(insns, rips, capacity);
+    }
     generator.compile(rips, end_rip);
+    #[cfg(jit_profile)]
+    {
+        generator.profile.code = generator.asm.code.clone();
+        generator.profile.roles = core::mem::take(&mut generator.asm.roles);
+    }
     CompiledBlock {
         code: bytes(&generator.asm.code),
         inlined: generator.inlined,
@@ -828,6 +841,8 @@ pub(crate) fn compile_block(
         links: generator.links,
         flag_records_skipped: generator.flag_records_skipped,
         relocs: generator.asm.relocs,
+        #[cfg(jit_profile)]
+        profile: Some(generator.profile),
     }
 }
 

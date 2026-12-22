@@ -11,6 +11,8 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+#[cfg(jit_profile)]
+use super::profile::Role;
 use super::reloc::{Reloc, RelocEncoding, RelocTarget};
 
 pub(crate) const NOP_WORD: u32 = 0xd503_201f;
@@ -221,6 +223,11 @@ enum Fixup {
 }
 
 pub(crate) struct Asm {
+    #[cfg(jit_profile)]
+    role: Role,
+    /// One per word of `code`.
+    #[cfg(jit_profile)]
+    pub roles: Vec<Role>,
     pub code: Vec<u32>,
     /// Address the code will run at. Must be where the words are finally written, because
     /// `here` and `b_abs` compute pc-relative offsets against it.
@@ -330,8 +337,27 @@ pub(crate) fn encode_bitmask(val: u64, is64: bool) -> Option<u32> {
 }
 
 impl Asm {
+    /// What the instructions emitted until `leave_role` are for (`jit/profile.rs`).
+    #[cfg(jit_profile)]
+    pub fn enter_role(&mut self, role: Role) -> Role {
+        let outer = self.role;
+        if outer != Role::ShadowStack {
+            self.role = role;
+        }
+        outer
+    }
+
+    #[cfg(jit_profile)]
+    pub fn leave_role(&mut self, outer: Role) {
+        self.role = outer;
+    }
+
     pub fn new(base: u64) -> Asm {
         Asm {
+            #[cfg(jit_profile)]
+            role: Role::default(),
+            #[cfg(jit_profile)]
+            roles: Vec::new(),
             code: Vec::new(),
             base,
             labels: Vec::new(),
@@ -402,6 +428,8 @@ impl Asm {
             );
         }
         self.pinned_write_allowed = false;
+        #[cfg(jit_profile)]
+        self.roles.push(self.role);
         self.code.push(word);
     }
 

@@ -28,6 +28,9 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import hostcounters  # noqa: E402
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 IMAGE = os.environ.get("IMAGE", os.path.join(ROOT, "target", "tcg-bench"))
 KERNEL = os.path.join(IMAGE, "vmlinuz-virt")
@@ -96,8 +99,9 @@ def uemu_command(cmdline, uefi, scratch):
 EMULATORS = {"QEMU TCG": qemu_command, "uemulator": uemu_command}
 
 
-def run(command, timeout):
-    """[(host seconds since start, line)] of the console until `BENCH done` or exit."""
+def run(command, timeout, counters=None):
+    """[(host seconds since start, line)] of the console until `BENCH done` or exit. `counters`, a
+    dictionary, gets the emulator's (instructions, cycles) so far at each `BEGIN` and `END` line."""
     started = time.monotonic()
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, bufsize=0)
@@ -119,6 +123,8 @@ def run(command, timeout):
                 # Firmware writes escape sequences before the kernel's first line.
                 text = re.sub(r"\x1b\[[0-9;=?]*[A-Za-z]", "", line.decode(errors="replace")).strip()
                 lines.append((at, text))
+                if counters is not None and text.startswith(("BEGIN ", "END ", "BENCH init")):
+                    counters[text] = hostcounters.read(process.pid)
             if any(text.endswith("BENCH done") for _, text in lines[-3:]):
                 break
     finally:

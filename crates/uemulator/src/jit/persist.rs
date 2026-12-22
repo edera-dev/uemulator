@@ -442,6 +442,8 @@ impl Record {
             });
         }
         Some(CompiledBlock {
+            #[cfg(jit_profile)]
+            profile: None,
             code,
             inlined: self.inlined,
             body_offset: self.body_offset,
