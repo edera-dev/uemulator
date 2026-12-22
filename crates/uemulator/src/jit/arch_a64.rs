@@ -904,7 +904,8 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
 /// Compiles one block to machine code meant to run at `addr` (the encoder bakes in pc-relative
 /// branches to the exit stubs). `exclusive_loops` keeps locked read-modify-writes as exclusive
 /// load/store loops on a host with LSE atomics: a test knob, so both lowerings run against the
-/// interpreter on such a host.
+/// interpreter on such a host. `shadow_stack`: the block runs only while one is in use, and
+/// otherwise only while none is (`Cpu::code_tag`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_block(
     addr: u64,
@@ -914,6 +915,7 @@ pub(crate) fn compile_block(
     end_rip: u64,
     ordered: bool,
     exclusive_loops: bool,
+    shadow_stack: bool,
     resolve: ResolveTarget,
 ) -> CompiledBlock {
     let mut generator = Gen::new(addr, addrs, insns);
@@ -922,6 +924,7 @@ pub(crate) fn compile_block(
     generator.rcpc2 = ordered && host_has_rcpc2();
     generator.lse2 = ordered && host_has_lse2();
     generator.lse = ordered && host_has_lse() && !exclusive_loops;
+    generator.shadow_stack = shadow_stack;
     generator.resolve = resolve;
     #[cfg(jit_profile)]
     {

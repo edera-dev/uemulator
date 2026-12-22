@@ -39,6 +39,13 @@ pub(crate) enum JitMode {
 
 /// Far above any physical address and below `jit::blocks::STRADDLER_TAG` (bit 63).
 const FLAT32_CODE_TAG: u64 = 1 << 62;
+/// With `FLAT32_CODE_TAG`'s constraints: the code runs with a shadow stack in use
+/// (`Cpu::code_tag`).
+#[cfg_attr(
+    not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))),
+    allow(dead_code)
+)]
+pub(crate) const SHADOW_STACK_CODE_TAG: u64 = 1 << 61;
 /// The limit of a flat segment (4 GiB with the granularity bit).
 const FLAT_LIMIT: u32 = 0xffff_ffff;
 
@@ -61,10 +68,10 @@ impl JitMode {
         }
     }
 
-    /// The mode whose `code_tag` is `tag`.
+    /// The mode whose `code_tag` is in `tag`, a block's (`Cpu::code_tag`).
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub(crate) fn from_code_tag(tag: u64) -> JitMode {
-        if tag == FLAT32_CODE_TAG {
+        if tag & FLAT32_CODE_TAG != 0 {
             JitMode::Flat32
         } else {
             JitMode::Long64
@@ -136,6 +143,23 @@ impl Cpu {
             && flat_data(&self.seg[SEG_DS])
             && flat_data(&self.seg[SEG_ES]);
         flat.then_some(JitMode::Flat32)
+    }
+
+    /// What goes into the key of a block compiled for the code about to run (`jit/blocks.rs`,
+    /// `BlockKey`), 0 if the JIT does not compile it: the mode's tag and, on aarch64, whether a
+    /// shadow stack is in use, so near calls and returns there test nothing at run time. The
+    /// other generators test `Cpu::shadow_stack_on` instead.
+    #[cfg_attr(
+        not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn code_tag(&self) -> u64 {
+        let mode = self.jit_mode().map_or(0, JitMode::code_tag);
+        if cfg!(target_arch = "aarch64") && self.shadow_stack_active() {
+            mode | SHADOW_STACK_CODE_TAG
+        } else {
+            mode
+        }
     }
 
     /// Protected mode, virtual-8086 mode excluded: the segment checks of the SDM apply only here.

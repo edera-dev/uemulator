@@ -53,6 +53,7 @@ pub(crate) const PLACEMENT_ALIGN: u64 = 64;
 pub(crate) const FLAG_ORDERED: u8 = 1 << 0;
 pub(crate) const FLAG_CHAINING: u8 = 1 << 1;
 pub(crate) const FLAG_EXCLUSIVE_LOOPS: u8 = 1 << 2;
+pub(crate) const FLAG_SHADOW_STACK: u8 = 1 << 3;
 
 const ENCODING_BRANCH26: u8 = 0;
 const ENCODING_REL32: u8 = 1;

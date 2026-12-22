@@ -196,10 +196,9 @@ const TSC_AUX_OFFSET: u32 = offset_of!(Cpu, tsc_aux) as u32;
 /// `Svm::guest`, an `Option<Box<_>>`: zero exactly when no SVM guest runs, whose host could
 /// intercept pause, rdtsc and pushf.
 const SVM_GUEST_OFFSET: u32 = offset_of!(Cpu, svm.guest) as u32;
-const SHADOW_STACK_ON_OFFSET: u32 = offset_of!(Cpu, shadow_stack_on) as u32;
 const SSP_OFFSET: u32 = (offset_of!(Cpu, cet) + offset_of!(Cet, ssp)) as u32;
-// `ldrb` reaches 4 KiB, a scaled 64-bit `ldr`/`str` 32 KiB.
-const _: () = assert!(SHADOW_STACK_ON_OFFSET < 4096 && SSP_OFFSET < 32 * 1024);
+// A scaled 64-bit `ldr`/`str` reaches 32 KiB.
+const _: () = assert!(SSP_OFFSET < 32 * 1024);
 /// Bytes a near call pushes on the shadow stack in 64-bit mode, the only mode compiled.
 const SHADOW_STACK_ENTRY: u32 = 8;
 
@@ -2025,6 +2024,9 @@ pub(crate) struct Gen<'a> {
     /// The block is 32-bit code (`JitMode::Flat32`): EIP, ESP and 32-bit effective addresses
     /// wrap at 4 GiB, and the stack moves 4 bytes at a time (`docs/plans/42-legacy-jit.md`).
     legacy32: bool,
+    /// The block runs only while a shadow stack is in use, and otherwise only while none is:
+    /// `Cpu::code_tag` has it, which is part of the block's key.
+    pub shadow_stack: bool,
     /// The instruction `try_inline` is lowering (index, offset in the page): what an FS or GS
     /// operand's segment check falls back to (`legacy_segment`).
     current: (u32, u64),
@@ -2111,6 +2113,7 @@ impl<'a> Gen<'a> {
             legacy32: insns
                 .first()
                 .is_some_and(|insn| insn.mode != CodeMode::Long64),
+            shadow_stack: false,
             current: (0, 0),
             segment_resume: None,
         }
@@ -3942,23 +3945,19 @@ impl<'a> Gen<'a> {
         self.vector_cache.lanes = LaneState::default();
     }
 
-    /// CET: with a shadow stack in use, pushes the return address `return_rip` on it too. Whether
-    /// one is in use is read at run time (`Cpu::shadow_stack_on`, one byte), not made part of the
-    /// block: blocks are keyed by physical address alone and shared by every vCPU, and the same
-    /// code can run with and without one (before and after a kernel turns CET on, in a guest of
-    /// a hypervisor that uses it), so a translation-time answer would have to join the key, the
-    /// jump cache and the direct links. The access probes the TLB for the shadow-stack write tag
-    /// (`TLB_TAG_SHADOW_STACK`); on a miss the interpreter runs the whole call again
+    /// CET: in a block for code with a shadow stack (`shadow_stack`; otherwise nothing), pushes
+    /// the return address `return_rip` on it too. The access probes the TLB for the shadow-stack
+    /// write tag (`TLB_TAG_SHADOW_STACK`); on a miss the interpreter runs the whole call again
     /// (`SlowAccess::ExecAndLeave`), walking, faulting or filling the tag. That is only right
     /// while nothing of the call is committed: emit this after the ordinary push's store and
     /// before rsp is written. Keeps `ADDRESS` (through x0); leaves the return address in `VALUE`.
     fn shadow_stack_push(&mut self, return_rip: u64, insn_index: u32, rip: u64) {
+        if !self.shadow_stack {
+            return;
+        }
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::ShadowStack);
-        let skip = self.asm.label();
         let fallback = self.shadow_stack_fallback(insn_index, rip);
-        self.asm.ldrb(SCRATCH_A, CPU, SHADOW_STACK_ON_OFFSET);
-        self.asm.cbz(SCRATCH_A, skip, false);
         // The ordinary push's slow path may have clobbered `VALUE`.
         self.rip_to(VALUE, return_rip);
         self.asm.mov(0, ADDRESS);
@@ -3973,36 +3972,34 @@ impl<'a> Gen<'a> {
         }
         self.asm.str(ADDRESS, CPU, SSP_OFFSET);
         self.asm.mov(ADDRESS, 0);
-        self.asm.bind(skip);
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
     }
 
-    /// The shadow-stack half of a near `ret` whose target is in `VALUE`: pops the shadow stack's
-    /// copy and compares, leaving a mismatch (#CP) to the interpreter like a TLB miss; see
-    /// `shadow_stack_push`. Keeps `ADDRESS` (through x0) and `VALUE`; clobbers x1.
+    /// The shadow-stack half of a near `ret` whose target is in x1: pops the shadow stack's copy
+    /// and compares, leaving a mismatch (#CP) to the interpreter like a TLB miss; see
+    /// `shadow_stack_push`. Keeps `ADDRESS` (through x0) and x1; clobbers `VALUE`.
     fn shadow_stack_pop(&mut self, insn_index: u32, rip: u64) {
+        if !self.shadow_stack {
+            return;
+        }
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::ShadowStack);
-        let skip = self.asm.label();
         let fallback = self.shadow_stack_fallback(insn_index, rip);
-        self.asm.ldrb(SCRATCH_A, CPU, SHADOW_STACK_ON_OFFSET);
-        self.asm.cbz(SCRATCH_A, skip, false);
         self.asm.mov(0, ADDRESS);
         self.asm.ldr(ADDRESS, CPU, SSP_OFFSET);
         self.tlb_probe_tagged(8, TLB_TAG_WRITE_OFFSET, fallback, TLB_TAG_SHADOW_STACK);
         if self.ordered_memory {
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
-            self.load_acquire(1, SCRATCH_B, 8);
+            self.load_acquire(VALUE, SCRATCH_B, 8);
         } else {
-            self.asm.ldr_r(1, ADDRESS, SCRATCH_B, 8, false);
+            self.asm.ldr_r(VALUE, ADDRESS, SCRATCH_B, 8, false);
         }
-        self.asm.eor(1, 1, VALUE, true);
-        self.asm.cbnz(1, fallback, true);
+        self.asm.cmp(VALUE, 1, true);
+        self.asm.b_cond(NE, fallback);
         self.asm.add_imm(ADDRESS, ADDRESS, SHADOW_STACK_ENTRY, true);
         self.asm.str(ADDRESS, CPU, SSP_OFFSET);
         self.asm.mov(ADDRESS, 0);
-        self.asm.bind(skip);
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
     }
@@ -4058,16 +4055,14 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// In 32-bit code, sends a near call or ret to the interpreter while a shadow stack is in use
-    /// (its 4-byte entries are not lowered). Emitted before anything of the instruction is
-    /// committed, as `SlowAccess::ExecAndLeave` requires.
-    fn legacy_shadow_stack_guard(&mut self, insn_index: u32, rip: u64) {
-        if !self.legacy32 {
-            return;
-        }
-        let fallback = self.shadow_stack_fallback(insn_index, rip);
-        self.asm.ldrb(SCRATCH_A, CPU, SHADOW_STACK_ON_OFFSET);
-        self.asm.cbnz(SCRATCH_A, fallback, false);
+    /// rsp = `ADDRESS` + `popped`, the end of a near return.
+    fn pop_from_address(&mut self, popped: u32) {
+        let rsp = pinned_host(RSP).expect("rsp is pinned");
+        self.flush_flags_reading(rsp);
+        // A 32-bit add wraps ESP.
+        let wide = !self.legacy32;
+        self.asm
+            .write_pinned(|asm| asm.add_imm(rsp, ADDRESS, popped, wide));
     }
 
     /// Self-modifying code: after a store that may have invalidated this very block, stop before
@@ -8459,6 +8454,10 @@ impl<'a> Gen<'a> {
             return false;
         }
         let insn: Insn = self.insns[index];
+        // The 4-byte entries of a 32-bit shadow stack are the interpreter's.
+        if self.legacy32 && self.shadow_stack && is_near_call_or_return(&insn) {
+            return false;
+        }
         self.skip_flag_record = !self.flag_record_needed[index];
         let insn_index = index as u32;
         let retired = insn_index + 1;
@@ -8974,9 +8973,6 @@ impl<'a> Gen<'a> {
             // group 5 /2 call near, /4 jmp near (r/m64), /6 push r/m64; r/m32 in 32-bit code
             0xff if plain && !insn.p66 && matches!(insn.reg & 7, 2 | 4 | 6) => {
                 let slot = self.stack_slot();
-                if insn.reg & 7 == 2 {
-                    self.legacy_shadow_stack_guard(insn_index, rip);
-                }
                 match Self::rm_src(&insn, slot as u8) {
                     Src::Reg(reg, _) => {
                         self.load_gpr(VALUE, reg);
@@ -8996,9 +8992,7 @@ impl<'a> Gen<'a> {
                         self.wrap_to_32_bits(ADDRESS);
                         self.rip_to(VALUE, next_rip);
                         self.stack_store_slot(insn_index, rip);
-                        if !self.legacy32 {
-                            self.shadow_stack_push(next_rip, insn_index, rip);
-                        }
+                        self.shadow_stack_push(next_rip, insn_index, rip);
                         self.store_gpr(RSP, ADDRESS);
                         self.push_return(next_rip);
                         self.asm.mov(1, SAVED_OPERAND);
@@ -9334,7 +9328,6 @@ impl<'a> Gen<'a> {
             // call rel32. The block ends here, so no `smc_check` is needed after the push: the chain
             // stub looks at `block_exit_requested` itself.
             0xe8 if !(self.legacy32 && insn.p66) => {
-                self.legacy_shadow_stack_guard(insn_index, rip);
                 let slot = self.stack_slot();
                 self.load_gpr(ADDRESS, RSP);
                 self.asm.sub_imm(ADDRESS, ADDRESS, slot, true);
@@ -9342,7 +9335,7 @@ impl<'a> Gen<'a> {
                 self.rip_to(VALUE, next_rip);
                 self.stack_store_slot(insn_index, rip);
                 // `call` to the next instruction (getting rip) leaves the shadow stack alone.
-                if insn.imm != 0 && !self.legacy32 {
+                if insn.imm != 0 {
                     self.shadow_stack_push(next_rip, insn_index, rip);
                 }
                 self.store_gpr(RSP, ADDRESS);
@@ -9361,18 +9354,12 @@ impl<'a> Gen<'a> {
             }
             // ret
             0xc3 if !(self.legacy32 && insn.p66) => {
-                self.legacy_shadow_stack_guard(insn_index, rip);
                 let slot = self.stack_slot();
                 self.load_gpr(ADDRESS, RSP);
                 self.wrap_to_32_bits(ADDRESS);
-                self.stack_load_slot(VALUE, insn_index, rip);
-                if !self.legacy32 {
-                    self.shadow_stack_pop(insn_index, rip);
-                }
-                self.asm.add_imm(ADDRESS, ADDRESS, slot, true);
-                self.wrap_to_32_bits(ADDRESS);
-                self.store_gpr(RSP, ADDRESS);
-                self.asm.mov(1, VALUE);
+                self.stack_load_slot(1, insn_index, rip);
+                self.shadow_stack_pop(insn_index, rip);
+                self.pop_from_address(slot);
                 self.return_exit(retired);
                 self.inlined += 1;
                 return true;
@@ -9380,7 +9367,6 @@ impl<'a> Gen<'a> {
             // ret imm16 in 32-bit code (stdcall's callee pops its arguments): the slot and the
             // immediate come off the stack after the load, which a fault leaves undone.
             0xc2 if self.legacy32 && !insn.p66 => {
-                self.legacy_shadow_stack_guard(insn_index, rip);
                 self.load_gpr(ADDRESS, RSP);
                 self.wrap_to_32_bits(ADDRESS);
                 self.stack_load_slot(VALUE, insn_index, rip);
@@ -12968,6 +12954,12 @@ impl<'a> Gen<'a> {
         self.chain_to(end_rip, count as u32);
         self.emit_slows();
     }
+}
+
+/// call rel32 and r/m, ret and ret imm16.
+fn is_near_call_or_return(insn: &Insn) -> bool {
+    const CALL_ROW: u8 = 2;
+    matches!(insn.op, 0xe8 | 0xc2 | 0xc3) || insn.op == 0xff && insn.reg & 7 == CALL_ROW
 }
 
 /// The instructions a deferred flag record (`Gen::pending_flags`) may stay pending across:

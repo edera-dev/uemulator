@@ -22,7 +22,7 @@ use crate::cpu::Cpu;
 use crate::cpu::decode::Insn;
 use crate::cpu::exception::Exception;
 use crate::cpu::mem::AccessKind;
-use crate::cpu::modes::JitMode;
+use crate::cpu::modes::{JitMode, SHADOW_STACK_CODE_TAG};
 use crate::ram::CodePages;
 use crate::sys::ExecMem;
 
@@ -1047,7 +1047,7 @@ impl Jit {
     /// waiting for the lock.
     ///
     /// `key_addr` is the physical address with the code tag of the JIT mode to compile for ORed in
-    /// (`JitMode::code_tag`, 0 for 64-bit code).
+    /// (`Cpu::code_tag`, 0 for 64-bit code without a shadow stack).
     pub fn translate(&mut self, cpu: &mut Cpu, rip: u64, key_addr: u64) -> Result<u64, Exception> {
         let phys_addr = key_addr & !CODE_TAG_MASK;
         let mode = JitMode::from_code_tag(key_addr & CODE_TAG_MASK).code_mode();
@@ -1195,20 +1195,23 @@ impl Jit {
         state.used_bytes = (state.used_bytes + BLOCK_ALIGN - 1) & !(BLOCK_ALIGN - 1);
         let ordered = shared.ordered_memory.load(Ordering::Acquire);
         let exclusive_loops = shared.exclusive_loops();
+        let tag = phys_addr & CODE_TAG_MASK;
+        let shadow_stack = tag & SHADOW_STACK_CODE_TAG != 0;
         let persist_key = persist::BlockKey {
             flags: (ordered as u8 * persist::FLAG_ORDERED)
                 | ((shared.segment_addrs[0].chain != 0) as u8 * persist::FLAG_CHAINING)
-                | (exclusive_loops as u8 * persist::FLAG_EXCLUSIVE_LOOPS),
+                | (exclusive_loops as u8 * persist::FLAG_EXCLUSIVE_LOOPS)
+                | (shadow_stack as u8 * persist::FLAG_SHADOW_STACK),
             page_offset: (rip & PAGE_MASK) as u16,
             guest,
         };
         // The persistent cache finds blocks by their bytes alone, which mean something else in
         // another mode: only 64-bit blocks go through it (`docs/plans/42-legacy-jit.md`).
-        let tag = phys_addr & CODE_TAG_MASK;
+        let long_mode = JitMode::from_code_tag(tag) == JitMode::Long64;
         let persistent = state
             .persistent
             .clone()
-            .filter(|_| !crosses_page && tag == 0 && !cfg!(jit_profile));
+            .filter(|_| !crosses_page && long_mode && !cfg!(jit_profile));
         let base = shared.exec_mem.base();
         let reused = persistent.as_ref().and_then(|cache| {
             // The entry's code was compiled at an address with this remainder (`PLACEMENT_ALIGN`).
@@ -1239,6 +1242,7 @@ impl Jit {
                     end_rip,
                     ordered,
                     exclusive_loops,
+                    shadow_stack,
                     resolve,
                 );
                 let record = || {
@@ -1276,7 +1280,7 @@ impl Jit {
                         &insns,
                         &insn_rips,
                         end_rip,
-                        (ordered, exclusive_loops),
+                        (ordered, exclusive_loops, shadow_stack),
                         resolve,
                         &compiled,
                         record(),
@@ -1471,7 +1475,7 @@ fn check_relocations(
     insns: &[Insn],
     insn_rips: &[u64],
     end_rip: u64,
-    (ordered, exclusive_loops): (bool, bool),
+    (ordered, exclusive_loops, shadow_stack): (bool, bool, bool),
     resolve: ResolveTarget,
     compiled: &CompiledBlock,
     record: Option<persist::Record>,
@@ -1494,6 +1498,7 @@ fn check_relocations(
         end_rip,
         ordered,
         exclusive_loops,
+        shadow_stack,
         resolve,
     );
     let relocated = record
@@ -1523,6 +1528,18 @@ fn check_relocations(
 }
 
 impl Cpu {
+    /// Makes `tag` (`Cpu::code_tag`) the one whose blocks the chain stub looks for.
+    pub(crate) fn set_code_tag(&mut self, tag: u64) {
+        if tag != self.jit_code_tag {
+            // The return stack's landings belong to blocks of the mode that pushed them.
+            if let Some(jit) = &mut self.jit {
+                jit.reset_return_stack();
+            }
+            self.jit_code_tag = tag;
+        }
+        self.chain_phys_bias = self.ram_base.wrapping_sub(tag);
+    }
+
     /// Runs one block (or, on a miss, translates then runs it) starting at `self.rip`.
     ///
     /// The block is entered through the prologue trampoline as
@@ -1544,20 +1561,15 @@ impl Cpu {
         let rip = self.rip;
         // Linear and physical addresses are the same thing as `rip` only in flat code, which is
         // all the JIT compiles (`Cpu::jit_mode`; the run loop asked `uses_jit`).
-        let tag = self.jit_mode().map_or(0, JitMode::code_tag);
+        let tag = self.code_tag();
         let phys_addr = self.translate(rip, AccessKind::Exec, false)? | tag;
+        self.set_code_tag(tag);
         // `translate` needs `&mut Cpu`, hence the take. The Jit is put back before the block runs
         // because stores inside it reach `Cpu::code_written`, which needs `self.jit` to invalidate.
         let mut jit = self.jit.take().unwrap();
         // Another vCPU may have flushed the buffer or evicted a segment since this one last ran a
         // block.
         jit.sync();
-        if tag != self.jit_code_tag {
-            // The return stack's landings belong to blocks of the mode that pushed them.
-            jit.reset_return_stack();
-            self.jit_code_tag = tag;
-        }
-        self.chain_phys_bias = self.ram_base.wrapping_sub(tag);
         let cached = match jit.lookup_straddler(self, rip, phys_addr) {
             Some(code) => Some(code),
             None => jit.lookup(rip, phys_addr),
@@ -2252,6 +2264,7 @@ mod tests {
             start + 4,
             false,
             false,
+            false,
             &|_| None,
         );
         let written =
@@ -2287,6 +2300,7 @@ mod tests {
             &block._insns,
             &[start, start + 3, start + 6],
             start + 7,
+            false,
             false,
             false,
             &|_| None,
@@ -2335,6 +2349,7 @@ mod tests {
                 start + 5,
                 ordered,
                 false,
+                false,
                 &|_| None,
             );
             let (words, _) = compiled.code.as_chunks::<4>();
@@ -2378,6 +2393,7 @@ mod tests {
                 &[start, start + 3],
                 start + 4,
                 ordered,
+                false,
                 false,
                 &|_| None,
             );
@@ -2428,6 +2444,7 @@ mod tests {
                 start + 5,
                 true,
                 exclusive_loops,
+                false,
                 &|_| None,
             );
             let (words, _) = compiled.code.as_chunks::<4>();
@@ -2505,6 +2522,7 @@ mod tests {
                 start + 25,
                 true,
                 exclusive_loops,
+                false,
                 &|_| None,
             );
             let (words, _) = compiled.code.as_chunks::<4>();
@@ -2559,6 +2577,7 @@ mod tests {
                 &[start, start + 3],
                 start + 4,
                 ordered,
+                false,
                 false,
                 &|_| None,
             );

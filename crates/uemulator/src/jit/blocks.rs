@@ -88,7 +88,7 @@ pub(super) const STRADDLER_TAG: u64 = 1 << 63;
 pub(super) const SLOT_BLOCK_BITS: u32 = 24;
 pub(super) const SLOT_BLOCK_MASK: u64 = (1 << SLOT_BLOCK_BITS) - 1;
 
-/// Where `JitMode::code_tag` puts a mode in a physical address: the bits between the largest
+/// Where `Cpu::code_tag` goes in a physical address: the bits between the largest
 /// physical address and `STRADDLER_TAG`.
 pub(super) const CODE_TAG_MASK: u64 = 0x7f00_0000_0000_0000;
 const _: () = assert!(CODE_TAG_MASK & STRADDLER_TAG == 0);
@@ -97,8 +97,8 @@ const _: () = assert!(CODE_TAG_MASK & STRADDLER_TAG == 0);
 pub(super) const NO_SECOND_PAGE: u64 = u64::MAX;
 
 /// What identifies a translated block: the physical address of its first instruction (with the
-/// code tag of the JIT mode it was compiled for ORed in, `JitMode::code_tag`: the same bytes are
-/// other instructions in another mode), and for a
+/// tag of what it was compiled for ORed in, `Cpu::code_tag`: the same bytes are other
+/// instructions in another mode, and calls and returns other code with a shadow stack), and for a
 /// block that is one instruction straddling a page boundary the physical page it continues in.
 /// There is deliberately no virtual address: blocks are position independent (`PAGE_BASE` in
 /// `emit.rs`), so every mapping of the same physical code, in any address space, runs the one

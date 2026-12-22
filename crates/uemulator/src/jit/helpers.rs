@@ -12,6 +12,7 @@ use crate::cpu::decode::{CodeMode, Insn};
 use crate::cpu::exception::{Exception, VECTOR_PAGE_FAULT};
 use crate::cpu::exec::OP_IRET;
 use crate::cpu::invlpgb::{MODRM_INVLPGB, MODRM_TLBSYNC};
+use crate::cpu::modes::JitMode;
 use crate::cpu::{Cpu, SEG_CS, SEG_FS, SEG_GS};
 #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
 use crate::cpu::{SEG_NON_SYSTEM, SEG_TYPE_READ_WRITE};
@@ -139,7 +140,7 @@ fn left_jit_mode(cpu: &Cpu, insn: &Insn) -> bool {
     if insn.mode == CodeMode::Long64 {
         return false;
     }
-    let left = cpu.jit_mode().map(|mode| mode.code_tag()) != Some(cpu.jit_code_tag);
+    let left = cpu.jit_mode() != Some(JitMode::from_code_tag(cpu.jit_code_tag));
     #[cfg(test)]
     if left && !ends_block(insn) {
         panic!("{insn:?} left the JIT mode without ending its block");

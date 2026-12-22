@@ -674,8 +674,8 @@ pub(crate) struct Cpu {
     /// emitted slow path, cleared by the helper (`jit/helpers.rs`).
     #[snapshot(skip)]
     pub slow_access_insn: u64,
-    /// `JitMode::code_tag` of the mode the running chain of JIT blocks was compiled for, set by
-    /// `step_block`. Blocks of different modes at the same physical address are different blocks
+    /// `Cpu::code_tag` of the running chain of JIT blocks, set by `step_block` and `may_chain`.
+    /// Blocks of different modes at the same physical address are different blocks
     /// (`jit/blocks.rs`, `BlockKey`); within a chain the mode cannot change, because everything
     /// that changes it ends the block through the run loop (`docs/plans/42-legacy-jit.md`) or
     /// asks `may_chain`.
@@ -1439,7 +1439,7 @@ impl Cpu {
     /// chains_after`): blocks chain (the lockstep verifier's do not), the JIT still runs this
     /// code, in the mode its return stack and `chain_phys_bias` were set up for, and
     /// `nothing_waits`. Sets the shadow-stack switch for the new privilege level, which
-    /// `step_block` otherwise latches per entry.
+    /// `step_block` otherwise latches per entry, and moves to the blocks compiled for it.
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub(crate) fn may_chain(&mut self) -> bool {
         if self.block_exit_requested
@@ -1459,10 +1459,12 @@ impl Cpu {
         }
         self.eflags &= !flags::RF;
         let goes_on = self.uses_jit()
-            && self.jit_mode().map(|mode| mode.code_tag()) == Some(self.jit_code_tag)
+            && self.jit_mode() == Some(modes::JitMode::from_code_tag(self.jit_code_tag))
             && self.nothing_waits();
         if goes_on {
             self.shadow_stack_on = self.shadow_stack_active();
+            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            self.set_code_tag(self.code_tag());
         } else {
             self.eflags |= resume;
         }

@@ -487,6 +487,7 @@ pub(crate) fn compile_block(
     end_rip: u64,
     ordered: bool,
     _exclusive_loops: bool,
+    _shadow_stack: bool,
     resolve: ResolveTarget,
 ) -> CompiledBlock {
     let mut generator = Gen::new(addr, addrs, insns);
