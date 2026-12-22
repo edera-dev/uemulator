@@ -493,10 +493,6 @@ const DELTA_GUEST: [u8; 114] = [
     0xfb, 0xf4,
 ];
 
-/// `DELTA_GUEST` still has `sti; hlt` to run when its '2' arrives, and nothing tells when it has
-/// halted. A checkpoint taken in between is right, but not of the moment a later suspend is of.
-const TIME_TO_HALT: Duration = Duration::from_millis(200);
-
 /// A machine that is running, and what its console printed so far.
 struct Running {
     machine: EmulatedMachine,
@@ -538,10 +534,20 @@ impl Running {
 
     /// Takes a checkpoint and waits for it.
     fn checkpoint(&self) -> Result<(SnapshotInfo, Vec<u8>), SnapshotError> {
+        self.checkpoint_and(|| ())
+    }
+
+    /// The same, with `then` called before the machine runs on.
+    fn checkpoint_and(
+        &self,
+        then: impl FnOnce() + Send + 'static,
+    ) -> Result<(SnapshotInfo, Vec<u8>), SnapshotError> {
         let sink = Shared::default();
         let (answer, answered) = std::sync::mpsc::channel();
-        self.handle
-            .checkpoint(sink.clone(), move |result| answer.send(result).unwrap());
+        self.handle.checkpoint(sink.clone(), move |result| {
+            then();
+            answer.send(result).unwrap();
+        });
         let info = answered
             .recv_timeout(LIMIT)
             .expect("the checkpoint was answered")?;
@@ -582,10 +588,13 @@ fn a_delta_chain_restores_exactly_the_machine_it_was_taken_from() {
             "the guest finished before the checkpoint; lengthen its loop"
         );
         running.wait_for(b'2');
-        std::thread::sleep(TIME_TO_HALT);
-        let (delta, delta_bytes) = running.checkpoint().expect("the delta");
+        // Asked for while the checkpoint still holds the machine: the guest may have `sti; hlt`
+        // to run yet, and a later suspend would be of another moment.
+        let handle = running.handle.clone();
+        let (delta, delta_bytes) = running
+            .checkpoint_and(move || handle.suspend())
+            .expect("the delta");
         assert_eq!(delta.parent, Some(base.id), "{jit:?} {cpus}");
-        running.handle.suspend();
         let mut running = running;
         assert_eq!(running.machine.wait(), ExitReason::Suspended);
         let suspended = suspended.bytes.lock().unwrap().clone();
