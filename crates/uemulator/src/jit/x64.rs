@@ -785,6 +785,11 @@ impl Asm {
             m,
         );
     }
+    pub fn mfence(&mut self) {
+        const MODRM_MFENCE: u8 = 0xf0;
+        self.code
+            .extend_from_slice(&[TWO_BYTE_OPCODE, OPCODE_GROUP15, MODRM_MFENCE]);
+    }
     pub fn ldmxcsr(&mut self, m: Mem) {
         const GROUP15_LDMXCSR: u8 = 2;
         self.op_rm(

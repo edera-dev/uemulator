@@ -592,6 +592,9 @@ impl Cpu {
             if !matches!(result, Err(Exception::AtomicRetry)) {
                 if result.is_ok() {
                     self.check_locked_instruction_was_atomic(i, state);
+                    // The host's atomics order the scalar accesses around them, but not a
+                    // misaligned or vector one, and a compare that failed stored nothing.
+                    self.full_barrier();
                 }
                 return result;
             }
@@ -605,6 +608,7 @@ impl Cpu {
                     cpu.rmw = Rmw::Plain;
                     let result = cpu.exec(i);
                     cpu.rmw = Rmw::Off;
+                    cpu.full_barrier();
                     result
                 });
             }
@@ -1070,6 +1074,11 @@ impl Cpu {
         {
             return Ok(0);
         }
+        // The elements may pass each other (SDM vol. 3, 9.2.4), but not the accesses before and
+        // after the instruction, and the host's copy is made of plain ones.
+        if self.ordered_memory {
+            fence(Ordering::Release);
+        }
         let ram = self.ram.base();
         if let Some(src_pa) = src_pa {
             let rereads = if backward {
@@ -1115,6 +1124,9 @@ impl Cpu {
                     }
                 }
             }
+        }
+        if copies && self.ordered_memory {
+            fence(Ordering::Acquire);
         }
         self.gpr[GPR_RDI] = if backward {
             self.gpr[GPR_RDI].wrapping_sub(bytes)
@@ -1532,6 +1544,7 @@ impl Cpu {
     fn iret_unblocking_nmis(&mut self, i: &Insn) -> ExecResult<()> {
         self.iretq(i)?;
         self.nmi_blocked = false;
+        self.serialize();
         Ok(())
     }
 
@@ -2252,6 +2265,7 @@ impl Cpu {
                 self.need_cpl0()?;
                 let v = combine_dwords(self.gpr[GPR_RAX], self.gpr[GPR_RDX]);
                 self.wrmsr(self.gpr[GPR_RCX] as u32, v)?;
+                self.serialize();
             }
             // invpcid
             0x282 if i.p66 => return self.invpcid(i, next),

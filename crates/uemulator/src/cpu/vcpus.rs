@@ -703,10 +703,25 @@ impl Cpu {
         self.for_each_other_cpu(|other| other.revoke_write_tags_for(page));
     }
 
-    /// A serializing instruction (`cpuid`) on a threaded vCPU: code another vCPU just wrote must
-    /// be what runs next (SDM vol. 3, 8.1.3, cross-modifying code). Instructions already
-    /// translated are only dropped at a block boundary, so ask the running block to end there.
+    /// What `mfence`, a locked instruction and a serializing one do to the accesses around them: a
+    /// store before it is visible before a load after it is made. The accesses themselves do not
+    /// give that: scalar loads in generated code are `ldapr`, vector and misaligned accesses are
+    /// plain ones next to a fence that orders less (`cpu/atomic.rs`), so without this
+    /// `smp_litmus` sees loads overtake the stores.
+    #[inline]
+    pub(crate) fn full_barrier(&self) {
+        if self.ordered_memory {
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// A serializing instruction (SDM vol. 3, 9.3: `cpuid`, `iretq`, a move to a control register
+    /// but CR8, `wrmsr`, `invlpg` and so on) on a threaded vCPU. Its earlier stores are visible
+    /// before anything after it (`full_barrier`), and code another vCPU just wrote must be what
+    /// runs next (SDM vol. 3, 8.1.3, cross-modifying code). Instructions already translated are
+    /// only dropped at a block boundary, so ask the running block to end there.
     pub(super) fn serialize(&mut self) {
+        self.full_barrier();
         let dma_in_flight = self
             .threads
             .as_ref()

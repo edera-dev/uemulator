@@ -1207,6 +1207,8 @@ pub(crate) struct Gen<'a> {
     /// Where the targets of cross-page exits are mapped as the block is translated (see
     /// `emit.rs`).
     pub resolve: ResolveTarget<'a>,
+    /// Other vCPUs run on threads of their own (`Cpu::ordered_memory`).
+    pub ordered_memory: bool,
     /// Per instruction: must the lazy flags it sets be recorded (`helpers::flag_record_needed`).
     flag_record_needed: Vec<bool>,
     /// The instruction being lowered has a dead flag record, which `store_lazy_op` leaves out.
@@ -1320,6 +1322,7 @@ impl<'a> Gen<'a> {
             link_entry_miss: None,
             links: Vec::new(),
             resolve: &|_| None,
+            ordered_memory: false,
             flag_record_needed: flag_record_needed(insns),
             skip_flag_record: false,
             flag_records_skipped: 0,
@@ -5157,8 +5160,13 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
-            // lfence, mfence, sfence: one CPU, so ordering is free
-            0x1ae if !is_mem && insn.rep == 0 && matches!(insn.reg & 7, 5..=7) => {}
+            // lfence, mfence, sfence. The host orders all but a store before a later load, which
+            // only another vCPU's thread can tell: mfence is the host's own then.
+            0x1ae if !is_mem && insn.rep == 0 && matches!(insn.reg & 7, 5..=7) => {
+                if insn.reg & 7 == 6 && self.ordered_memory {
+                    self.a.mfence();
+                }
+            }
             // cdqe / cwde: sign-extend eax (ax) into rax (eax). Loads and `mov`s only, so the
             // host flags survive.
             0x98 if wide => {

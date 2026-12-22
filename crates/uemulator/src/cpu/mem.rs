@@ -163,6 +163,9 @@ pub(crate) fn tlb_displaced_index(slot: usize) -> usize {
     tlb_data_index(slot) + TLB_DISPLACED_OFFSET / core::mem::size_of::<TlbEntry>()
 }
 
+/// See `Cpu::is_wide_access`.
+const WIDE_ACCESS_BYTES: usize = 16;
+
 impl Cpu {
     /// The host address of `linear`'s page as the exec TLB half of the current privilege has it,
     /// without a walk or any other side effect: what the JIT's chain stub would find there. The
@@ -1553,12 +1556,7 @@ impl Cpu {
                 // here (`Cpu::mark_code` fences the other half).
                 let host = self.ram[start..][..len].as_mut_ptr();
                 unsafe { atomic::store(host, size, val) };
-                fence(Ordering::SeqCst);
-                if self.page_has_code.get(start >> PAGE_SHIFT) != 0
-                    && !self.store_spares_code(pa, len)
-                {
-                    self.code_written(start >> PAGE_SHIFT);
-                }
+                self.look_for_code_after_store(pa, len);
                 return;
             }
             if self.page_has_code[start >> PAGE_SHIFT] != 0 && !self.store_spares_code(pa, len) {
@@ -1592,6 +1590,15 @@ impl Cpu {
             if wrote_code {
                 self.lower_code_write_barrier();
             }
+        }
+    }
+
+    /// The second half of an ordered store that no write tag vouched for (`phys_write`).
+    fn look_for_code_after_store(&mut self, pa: u64, len: usize) {
+        fence(Ordering::SeqCst);
+        let page = (pa >> PAGE_SHIFT) as usize;
+        if self.page_has_code.get(page) != 0 && !self.store_spares_code(pa, len) {
+            self.code_written(page);
         }
     }
 
@@ -1882,7 +1889,23 @@ impl Cpu {
             .map_err(stack_fault_for_non_canonical)
     }
 
+    /// Whether the 16 bytes at `linear` must be one access: a processor with AVX, as the guest's
+    /// is, makes an aligned one at once (SDM vol. 3, 9.1.1; AMD APM vol. 2, 7.3.2), and another
+    /// vCPU on its own thread would see the halves of two. Watchpoints look at 8 bytes at a time,
+    /// with the machine stopped for each.
+    fn is_wide_access(&self, linear: u64) -> bool {
+        self.ordered_memory
+            && linear & (WIDE_ACCESS_BYTES as u64 - 1) == 0
+            && !self.debug.watch_accesses
+    }
+
     pub fn read128(&mut self, linear: u64) -> ExecResult<u128> {
+        if self.is_wide_access(linear) {
+            let pa = self.translate(linear, AccessKind::Read, false)?;
+            if let Some(source) = self.ram.slice(pa, WIDE_ACCESS_BYTES) {
+                return Ok(unsafe { atomic::load_u128(source.as_ptr()) });
+            }
+        }
         let low = self.read(linear, 8)?;
         let high = self.read(linear.wrapping_add(8), 8)?;
         Ok(low as u128 | ((high as u128) << 64))
@@ -1891,7 +1914,18 @@ impl Cpu {
     pub fn write128(&mut self, linear: u64, v: u128) -> ExecResult<()> {
         // Probe both pages first: the stores below must not start if the second one faults.
         // The probe uses the page base, like a straddling `write`, so CR2 agrees.
-        self.translate(linear, AccessKind::Write, false)?;
+        let pa = self.translate(linear, AccessKind::Write, false)?;
+        if self.is_wide_access(linear) && self.ram.contains(pa, WIDE_ACCESS_BYTES as u64) {
+            let slot = tlb_slot(linear, self.cpl == USER_CPL);
+            let has_write_tag = self.tlb[tlb_data_index(slot)].writes(linear & !PAGE_OFFSET_MASK);
+            let host = self.ram[pa as usize..][..WIDE_ACCESS_BYTES].as_mut_ptr();
+            unsafe { atomic::store_u128(host, v) };
+            // `translate` marked the page dirty, but it leaves code pages to the store.
+            if !has_write_tag {
+                self.look_for_code_after_store(pa, WIDE_ACCESS_BYTES);
+            }
+            return Ok(());
+        }
         let last_page = linear.wrapping_add(15) & !PAGE_OFFSET_MASK;
         if last_page != linear & !PAGE_OFFSET_MASK {
             self.translate(last_page, AccessKind::Write, false)?;

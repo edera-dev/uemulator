@@ -498,7 +498,7 @@ pub(crate) fn compile_block(
     resolve: ResolveTarget,
 ) -> CompiledBlock {
     let mut generator = Gen::new(addr, addrs, insns);
-    let _ = ordered;
+    generator.ordered_memory = ordered;
     generator.resolve = resolve;
     generator.compile(rips, end_rip);
     CompiledBlock {

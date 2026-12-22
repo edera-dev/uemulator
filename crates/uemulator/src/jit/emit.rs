@@ -7997,6 +7997,10 @@ impl<'a> Gen<'a> {
         self.asm.add_imm(offset, offset, size as u32, true);
         self.asm.b(tail);
         self.asm.bind(end);
+        // A later load may not pass the copy's, which are plain.
+        if copies && self.ordered_memory {
+            self.asm.dmb_ishld();
+        }
         // A 32-bit run ending at the top of the address space leaves the index at 0.
         for (register, used) in [(RDI, true), (RSI, copies)] {
             if used {
@@ -8101,6 +8105,11 @@ impl<'a> Gen<'a> {
         self.asm.cmp(offset, count_bytes, true);
         self.asm.b_cond(NE, top);
         self.asm.bind(stop);
+        // As in `rep_string`. The elements' own loads may still pass each other, which x86 does not
+        // let these instructions do: 32-bit guests' memcmp and strlen do not look.
+        if self.ordered_memory {
+            self.asm.dmb_ishld();
+        }
         self.compare_x0_x1(size);
         self.asm.lsr_imm(SCRATCH_C, offset, shift);
         self.asm.add(ICOUNT, ICOUNT, SCRATCH_C, true);

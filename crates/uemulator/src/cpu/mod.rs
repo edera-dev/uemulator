@@ -47,6 +47,8 @@ pub(crate) mod profile;
 mod protection;
 mod rdt;
 pub(crate) mod smp;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod smp_litmus;
 #[cfg(test)]
 mod smp_tests;
 mod sse;

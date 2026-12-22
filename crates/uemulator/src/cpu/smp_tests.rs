@@ -140,7 +140,7 @@ const AP_REPORT_IDS: [u8; 46] = [
 ];
 
 /// `wrmsr` of the ICR (MSR 0x830, in ecx since `ENABLE_X2APIC`): destination in the high word.
-fn send_icr(destination: u32, low: u32) -> Vec<u8> {
+pub(super) fn send_icr(destination: u32, low: u32) -> Vec<u8> {
     let mut code = vec![0xba];
     code.extend_from_slice(&destination.to_le_bytes());
     code.push(0xb8);
@@ -149,16 +149,16 @@ fn send_icr(destination: u32, low: u32) -> Vec<u8> {
     code
 }
 
-fn program(parts: &[&[u8]]) -> Vec<u8> {
+pub(super) fn program(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
 }
 
-fn place(cpu: &mut Cpu, address: u64, bytes: &[u8]) {
+pub(super) fn place(cpu: &mut Cpu, address: u64, bytes: &[u8]) {
     let start = address as usize;
     cpu.ram[start..start + bytes.len()].copy_from_slice(bytes);
 }
 
-fn both_engines(test: impl Fn(bool)) {
+pub(super) fn both_engines(test: impl Fn(bool)) {
     test(false);
     test(true);
 }
@@ -497,7 +497,7 @@ fn start_the_others_then(work: &[u8]) -> Vec<u8> {
     ])
 }
 
-fn assert_thread_shutdown(run: &ThreadRun) {
+pub(super) fn assert_thread_shutdown(run: &ThreadRun) {
     assert!(
         matches!(run.exit, ExitReason::Shutdown),
         "{:?}\n{}",
@@ -976,7 +976,7 @@ const STALE_WORKER: [u8; 61] = [
 ];
 
 /// Starts a parked secondary in the 64-bit mode the bootstrap processor runs in, at `rip`.
-fn start_in_long_mode(cpu: &mut Cpu, bsp: &Cpu, rip: u64, rsp: u64) {
+pub(super) fn start_in_long_mode(cpu: &mut Cpu, bsp: &Cpu, rip: u64, rsp: u64) {
     cpu.cr0 = bsp.cr0;
     cpu.cr3 = bsp.cr3;
     cpu.cr4 = bsp.cr4;
@@ -1909,7 +1909,7 @@ const READ_THE_CODE_PAGES_RIVAL: [u8; 7] = [0x8a, 0x04, 0x25, 0x00, 0x38, 0x00, 
 const SHOOTDOWN_BSP_FLUSH: core::ops::Range<usize> = 15..21;
 
 /// The last-level page table entry for `linear` in `cpu`'s 4-level tables.
-fn leaf_entry(cpu: &Cpu, linear: u64) -> u64 {
+pub(super) fn leaf_entry(cpu: &Cpu, linear: u64) -> u64 {
     use super::test_support::{PTE_ADDRESS_BITS, read_pte};
     const TABLE_LEVELS_ABOVE_LEAF: u32 = 3;
     let index = |level: u32| ((linear >> (12 + 9 * level)) & 0x1ff) * 8;

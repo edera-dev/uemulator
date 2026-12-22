@@ -2715,6 +2715,37 @@ mod tests {
         assert_eq!(barriers(false), 0);
     }
 
+    /// The x86-64 host reorders a store and a later load as the guest's would, so with threads the
+    /// guest's `mfence` has to be one there too.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mfence_is_the_hosts_with_threads_and_nothing_without() {
+        const MFENCE: [u8; 3] = [0x0f, 0xae, 0xf0];
+        const MFENCE_THEN_HLT: [u8; 4] = [0x0f, 0xae, 0xf0, 0xf4];
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&MFENCE_THEN_HLT);
+        let mut jit = new_jit();
+        translate_at_code_base(&mut jit, &mut cpu);
+        let block = &jit.state().blocks[0];
+        let start = CODE_BASE & PAGE_MASK;
+        for ordered in [false, true] {
+            let compiled = arch::compile_block(
+                block.link_addr,
+                &jit.shared.segment_addrs[0],
+                &block._insns,
+                &[start, start + 3],
+                start + 4,
+                ordered,
+                false,
+                false,
+                false,
+                &|_| None,
+            );
+            let found = compiled.code.windows(3).any(|bytes| bytes == MFENCE);
+            assert_eq!(found, ordered);
+        }
+    }
+
     #[test]
     fn the_exec_memory_write_path_leaves_the_prologue_untouched_by_blocks() {
         let _guard = serialize_jit_tests();
