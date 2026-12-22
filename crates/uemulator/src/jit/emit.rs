@@ -53,8 +53,8 @@ use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
 use super::a64::*;
-pub(super) use super::arch::Stub;
 use super::arch::STUB_SCRATCH_SLOT;
+pub(super) use super::arch::Stub;
 use super::blocks::{self, RegionPlan};
 use super::helpers::*;
 use super::lower::{
@@ -258,9 +258,10 @@ pub(super) const PINNED_HOST_MASK: u32 = {
     mask
 };
 
-/// The host register guest register `reg` lives in.
-pub(super) fn pinned_host(reg: u8) -> Option<u32> {
-    PINNED_HOSTS.get(reg as usize).copied()
+/// The host register guest register `reg` lives in. Masked, not checked: an EVEX prefix can name
+/// registers 16 to 31, and the library must not panic on a form that failed to reject one.
+pub(super) fn pinned_host(reg: u8) -> u32 {
+    PINNED_HOSTS[reg as usize % PINNED_HOSTS.len()]
 }
 
 /// A value the instruction still needs after a memory access, when x0, x1 and `VALUE` are taken:
@@ -1465,7 +1466,7 @@ fn add_sub_immediate(constant: u64, is64: bool) -> Option<AddSubImmediate> {
 /// The pinned host register of a register destination that is not a high byte.
 fn dst_reg_host(dst: Dst) -> Option<u32> {
     match dst {
-        Dst::Reg(reg, false) => pinned_host(reg),
+        Dst::Reg(reg, false) => Some(pinned_host(reg)),
         _ => None,
     }
 }
@@ -1958,9 +1959,6 @@ pub(crate) struct Gen<'a> {
     /// Bits of the registers of `TRANSLATION_HOSTS` this block ever used, which its slow paths
     /// must zero.
     translation_hosts_used: u64,
-    /// Guest registers that live in `Cpu` written since `sync_translations` last looked
-    /// (the pinned ones show up in `asm.written`).
-    unpinned_written: u16,
     unmerged_accesses: Vec<UnmergedAccess>,
     /// `slow_path_assumptions` for `unmerged_accesses`.
     unmerged_assumptions: Vec<Assumptions>,
@@ -2105,7 +2103,6 @@ impl<'a> Gen<'a> {
             translations_calls: 0,
             written_this_instruction: 0,
             translation_hosts_used: 0,
-            unpinned_written: 0,
             unmerged_accesses: Vec::new(),
             unmerged_assumptions: Vec::new(),
             rips: Vec::new(),
@@ -2179,76 +2176,40 @@ impl<'a> Gen<'a> {
     fn load_gpr(&mut self, rd: u32, reg: u8) {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::Registers);
-        match pinned_host(reg) {
-            Some(host) => {
-                if rd != host {
-                    self.asm.mov(rd, host);
-                }
-            }
-            None => self.asm.ldr(rd, CPU, GPR_OFFSET + GPR_SIZE * reg as u32),
+        let host = pinned_host(reg);
+        if rd != host {
+            self.asm.mov(rd, host);
         }
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
-    }
-
-    /// A register holding guest register `reg` for reading: its pinned host register, or
-    /// `scratch` loaded from `Cpu`.
-    fn gpr_source(&mut self, reg: u8, scratch: u32) -> u32 {
-        match pinned_host(reg) {
-            Some(host) => host,
-            None => {
-                self.load_gpr(scratch, reg);
-                scratch
-            }
-        }
     }
 
     fn store_gpr(&mut self, reg: u8, rs: u32) {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::Registers);
-        match pinned_host(reg) {
-            Some(host) => {
-                self.flush_flags_reading(host);
-                self.asm.write_pinned(|asm| asm.mov(host, rs));
-            }
-            None => {
-                self.unpinned_written |= 1 << reg;
-                self.asm.str(rs, CPU, GPR_OFFSET + GPR_SIZE * reg as u32);
-            }
-        }
+        let host = pinned_host(reg);
+        self.flush_flags_reading(host);
+        self.asm.write_pinned(|asm| asm.mov(host, rs));
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
     }
 
-    /// The register to leave a new value of guest register `reg` in: its pinned host register
-    /// (written inside `Asm::write_pinned`), or `VALUE`. Follow the write with `finish_gpr`. A
-    /// deferred flag record that names the register is stored now, so call this before any
-    /// slow path is registered (`SlowPath::flags`), and keep the first write behind everything
-    /// that can fault or that still reads the old value.
+    /// The host register of guest register `reg`, to be written inside `Asm::write_pinned`. A
+    /// deferred flag record that names it is stored now, so call this before any slow path is
+    /// registered (`SlowPath::flags`), and keep the first write behind everything that can fault
+    /// or that still reads the old value.
     fn gpr_target(&mut self, reg: u8) -> u32 {
-        match pinned_host(reg) {
-            Some(host) => {
-                self.flush_flags_reading(host);
-                host
-            }
-            None => VALUE,
-        }
-    }
-
-    /// Stores what the code after `gpr_target` left in `target` when `reg` is not pinned.
-    fn finish_gpr(&mut self, reg: u8, target: u32) {
-        if pinned_host(reg).is_none() {
-            self.store_gpr(reg, target);
-        }
+        let host = pinned_host(reg);
+        self.flush_flags_reading(host);
+        host
     }
 
     /// Computes guest register `reg` in place: `emit` gets the register to leave the full 64-bit
-    /// value in, which may also be one of its sources (`gpr_source`). A W-form instruction
+    /// value in, which may also be one of its sources (`pinned_host`). A W-form instruction
     /// already clears the upper half, as a 32-bit x86 one does.
     fn define_gpr(&mut self, reg: u8, emit: impl FnOnce(&mut Asm, u32)) {
         let target = self.gpr_target(reg);
         self.asm.write_pinned(|asm| emit(asm, target));
-        self.finish_gpr(reg, target);
     }
 
     /// Calls a stub or thunk in the prologue. The only way block code reaches Rust: every `Stub`
@@ -2796,11 +2757,9 @@ impl<'a> Gen<'a> {
             self.rip_to(dest, address.displacement as u64);
             return;
         };
-        // Pinned base and index registers are read in place, so `[rdi + 8]` is one `add`.
-        let base = base.map(|base| self.gpr_source(base, dest));
-        // Alone, the index must stay out of `SCRATCH_A`, which the displacement may need.
-        let index_register = if base.is_some() { SCRATCH_A } else { dest };
-        let index = index.map(|(index, scale)| (self.gpr_source(index, index_register), scale));
+        // Base and index registers are read in place, so `[rdi + 8]` is one `add`.
+        let base = base.map(pinned_host);
+        let index = index.map(|(index, scale)| (pinned_host(index), scale));
         let partial = match (base, index) {
             (Some(base), Some((index, scale))) => {
                 self.asm.add_lsl(dest, base, index, scale as u32);
@@ -2926,18 +2885,14 @@ impl<'a> Gen<'a> {
             .lsl_imm(SCRATCH_A, SCRATCH_A, size.trailing_zeros() + 1);
         for (register, used) in [(RSI, reads_source), (RDI, uses_destination)] {
             if used {
-                let index = self.gpr_source(register, SCRATCH_B);
+                let index = pinned_host(register);
                 self.asm.add_imm(SCRATCH_B, index, size as u32, true);
-                if let Some(host) = pinned_host(register).filter(|_| wide) {
-                    self.flush_flags_reading(host);
-                    self.asm
-                        .write_pinned(|asm| asm.sub(host, SCRATCH_B, SCRATCH_A, true));
+                if wide {
+                    self.define_gpr(register, |asm, rd| asm.sub(rd, SCRATCH_B, SCRATCH_A, true));
                     continue;
                 }
                 self.asm.sub(SCRATCH_B, SCRATCH_B, SCRATCH_A, true);
-                if !wide {
-                    self.asm.uxtw(SCRATCH_B, SCRATCH_B);
-                }
+                self.asm.uxtw(SCRATCH_B, SCRATCH_B);
                 self.store_gpr(register, SCRATCH_B);
             }
         }
@@ -3201,7 +3156,6 @@ impl<'a> Gen<'a> {
         }
         let target = self.gpr_target(reg);
         self.load_operand_extended(insn, next_rip, target, size, extension, insn_index, rip);
-        self.finish_gpr(reg, target);
     }
 
     /// Extends the low `size` bytes of `register` in place, as `load_access` would have.
@@ -3745,7 +3699,7 @@ impl<'a> Gen<'a> {
     fn address_register(&mut self, address: GuestAddress) -> u32 {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::Address);
-        let in_place = match address {
+        let register = match address {
             GuestAddress {
                 key:
                     AddressKey::Registers {
@@ -3754,12 +3708,11 @@ impl<'a> Gen<'a> {
                     },
                 displacement: 0,
             } => pinned_host(base),
-            _ => None,
+            _ => {
+                self.compute_address(address, ADDRESS);
+                ADDRESS
+            }
         };
-        let register = in_place.unwrap_or_else(|| {
-            self.compute_address(address, ADDRESS);
-            ADDRESS
-        });
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
         register
@@ -3879,7 +3832,7 @@ impl<'a> Gen<'a> {
     fn sync_translations_after(&mut self, steps: &[Insn]) {
         let written = core::mem::take(&mut self.asm.written);
         self.written_this_instruction |= written;
-        let mut guest_written = core::mem::take(&mut self.unpinned_written);
+        let mut guest_written = 0u16;
         let calls = core::mem::replace(&mut self.translations_calls, self.asm.calls);
         if calls != self.asm.calls {
             self.translations = Default::default();
@@ -3889,9 +3842,7 @@ impl<'a> Gen<'a> {
             return;
         }
         for register in 0..u16::BITS as u8 {
-            if let Some(host) = pinned_host(register) {
-                guest_written |= ((written >> host & 1) as u16) << register;
-            }
+            guest_written |= ((written >> pinned_host(register) & 1) as u16) << register;
         }
         for (slot, held) in self.translations.iter_mut().enumerate() {
             let Some(translation) = held else {
@@ -4107,7 +4058,7 @@ impl<'a> Gen<'a> {
 
     /// rsp = `ADDRESS` + `popped`, the end of a near return. Uses `SCRATCH_A`.
     fn pop_from_address(&mut self, popped: u32) {
-        let rsp = pinned_host(RSP).expect("rsp is pinned");
+        let rsp = pinned_host(RSP);
         self.flush_flags_reading(rsp);
         // A 32-bit add wraps ESP.
         let wide = !self.legacy32;
@@ -5242,7 +5193,7 @@ impl<'a> Gen<'a> {
     /// pinned host register itself where it can be, else `scratch`. The bits above the operand
     /// are whatever the register holds, as for `read_reg`.
     fn reg_source(&mut self, reg: u8, high: bool, scratch: u32) -> u32 {
-        let source = self.gpr_source(reg, scratch);
+        let source = pinned_host(reg);
         if !high {
             return source;
         }
@@ -5256,16 +5207,17 @@ impl<'a> Gen<'a> {
         match size {
             8 if dst_reg == src_reg => {}
             8 => {
-                let source = self.gpr_source(src_reg, VALUE);
+                let source = pinned_host(src_reg);
                 self.store_gpr(dst_reg, source);
             }
             4 => {
-                let source = self.gpr_source(src_reg, VALUE);
+                let source = pinned_host(src_reg);
                 self.define_gpr(dst_reg, |asm, rd| asm.uxtw(rd, source));
             }
             _ => {
-                if let (true, false, Some(host)) = (src_high, dst_high, pinned_host(dst_reg)) {
-                    let source = self.gpr_source(src_reg, VALUE);
+                if src_high && !dst_high {
+                    let host = pinned_host(dst_reg);
+                    let source = pinned_host(src_reg);
                     self.flush_flags_reading(host);
                     self.asm
                         .write_pinned(|asm| asm.bfxil(host, source, HIGH_BYTE_SHIFT, 8));
@@ -5290,7 +5242,8 @@ impl<'a> Gen<'a> {
     fn move_immediate(&mut self, reg: u8, high: bool, size: u8, immediate: u64) {
         if size >= 4 {
             self.define_gpr(reg, |asm, rd| asm.mov_imm(rd, immediate));
-        } else if let (2, Some(host)) = (size, pinned_host(reg)) {
+        } else if size == 2 {
+            let host = pinned_host(reg);
             self.flush_flags_reading(host);
             self.asm
                 .write_pinned(|asm| asm.movk(host, immediate as u32, 0));
@@ -5310,13 +5263,12 @@ impl<'a> Gen<'a> {
             if !is64 {
                 self.asm.write_pinned(|asm| asm.uxtw(target, target));
             }
-            self.finish_gpr(insn.reg, target);
             return;
         }
         // Both are read by the first instruction that writes the destination, which may be one of
         // them.
-        let base = (insn.base != NO_REG).then(|| self.gpr_source(insn.base, ADDRESS));
-        let index = (insn.index != NO_REG).then(|| self.gpr_source(insn.index, SCRATCH_A));
+        let base = (insn.base != NO_REG).then(|| pinned_host(insn.base));
+        let index = (insn.index != NO_REG).then(|| pinned_host(insn.index));
         let (scale, displacement) = (insn.scale as u32, insn.disp);
         self.define_gpr(insn.reg, |asm, rd| {
             let sum = match (base, index) {
@@ -5352,7 +5304,7 @@ impl<'a> Gen<'a> {
 
     /// Writes the low `size` bytes of `rs` to register `reg`: 1 and 2 byte operands merge into
     /// the old value, 4 byte ones must already be zero-extended in `rs` (a 32-bit write clears
-    /// the upper half). Clobbers `SCRATCH_C`.
+    /// the upper half).
     fn write_reg(&mut self, reg: u8, high: bool, size: u8, rs: u32) {
         if size >= 4 {
             self.store_gpr(reg, rs);
@@ -5363,18 +5315,10 @@ impl<'a> Gen<'a> {
             (_, true) => (HIGH_BYTE_SHIFT, 8),
             (_, false) => (0, 8),
         };
-        match pinned_host(reg) {
-            Some(host) => {
-                self.flush_flags_reading(host);
-                self.asm
-                    .write_pinned(|asm| asm.bfi(host, rs, lsb, width, true));
-            }
-            None => {
-                self.load_gpr(SCRATCH_C, reg);
-                self.asm.bfi(SCRATCH_C, rs, lsb, width, true);
-                self.store_gpr(reg, SCRATCH_C);
-            }
-        }
+        let host = pinned_host(reg);
+        self.flush_flags_reading(host);
+        self.asm
+            .write_pinned(|asm| asm.bfi(host, rs, lsb, width, true));
     }
 
     /// Loads the `size`-byte operand `dst` names into `rd` (zero-extended for memory, raw for
@@ -5604,11 +5548,11 @@ impl<'a> Gen<'a> {
             self.load_operand(insn, next_rip, loaded, size, insn_index, rip);
         }
         let first = match dst {
-            Dst::Reg(reg, _) => self.gpr_source(reg, 0),
+            Dst::Reg(reg, _) => pinned_host(reg),
             Dst::Mem => 0,
         };
         let mut second = match src {
-            Src::Reg(reg, _) => self.gpr_source(reg, 1),
+            Src::Reg(reg, _) => pinned_host(reg),
             Src::Imm(immediate) => self.immediate_source(immediate, 1),
             Src::Mem => 1,
         };
@@ -5617,7 +5561,7 @@ impl<'a> Gen<'a> {
             Dst::Reg(reg, _) if keeps_result => {
                 // Nothing can fault any more, and the new record replaces the old one.
                 self.pending_flags = None;
-                pinned_host(reg).unwrap_or(0)
+                pinned_host(reg)
             }
             _ => 0,
         };
@@ -5649,9 +5593,8 @@ impl<'a> Gen<'a> {
             _ => FlagKind::Logic,
         };
         let stored = match dst {
-            Dst::Reg(reg, _) if keeps_result => {
-                self.finish_gpr(reg, result);
-                if kind == FlagKind::Logic && result != 0 {
+            Dst::Reg(..) if keeps_result => {
+                if kind == FlagKind::Logic {
                     // Only the result matters to a logic record, and that stays where it is.
                     self.defer_flag_record =
                         Some((PendingResult::Host(result), FlagOperand::Host(XZR)));
@@ -5682,10 +5625,7 @@ impl<'a> Gen<'a> {
         };
         let is64 = size == 8;
         let operand = match src {
-            Src::Reg(src_reg, _) => match pinned_host(src_reg) {
-                Some(host) => InPlaceOperand::Register(host),
-                None => return false,
-            },
+            Src::Reg(src_reg, _) => InPlaceOperand::Register(pinned_host(src_reg)),
             Src::Imm(immediate) => {
                 let arithmetic = matches!(alu_op, ALU_ADD | ALU_SUB | ALU_CMP);
                 match add_sub_immediate(immediate, is64) {
@@ -5767,10 +5707,10 @@ impl<'a> Gen<'a> {
         let Dst::Reg(dst_reg, false) = dst else {
             return None;
         };
-        let dst_host = pinned_host(dst_reg)?;
+        let dst_host = pinned_host(dst_reg);
         let (source, same_register) = match src {
             Src::Reg(src_reg, false) => {
-                (FlagOperand::Host(pinned_host(src_reg)?), src_reg == dst_reg)
+                (FlagOperand::Host(pinned_host(src_reg)), src_reg == dst_reg)
             }
             Src::Imm(immediate) => (FlagOperand::Imm(immediate), false),
             _ => return None,
@@ -5974,7 +5914,7 @@ impl<'a> Gen<'a> {
         rip: u64,
     ) -> bool {
         if let Dst::Reg(reg, high) = dst {
-            let source = self.gpr_source(reg, VALUE);
+            let source = pinned_host(reg);
             // A narrow `not` flips its bits in place and leaves the others.
             let lsb = if high { HIGH_BYTE_SHIFT } else { 0 };
             let flipped = crate::cpu::flags::mask(size) << lsb;
@@ -6015,13 +5955,13 @@ impl<'a> Gen<'a> {
         let is64 = size == 8;
         // What an earlier instruction left pending is overwritten unread too.
         self.pending_flags = None;
-        let value = self.gpr_source(reg, 0);
+        let value = pinned_host(reg);
         match count {
             Some(count) => self.define_gpr(reg, |asm, rd| {
                 operation.emit_immediate(asm, rd, value, count, is64);
             }),
             None => {
-                let mut amount = self.gpr_source(RCX_INDEX, 1);
+                let mut amount = pinned_host(RCX_INDEX);
                 if operation == InPlaceShift::RotateLeft {
                     // A right rotation by the complement, which `ror` takes modulo the width.
                     self.asm.sub(1, XZR, amount, false);
@@ -6044,7 +5984,7 @@ impl<'a> Gen<'a> {
         let is64 = size == 8;
         let bits = 8 * size as u32;
         let (flags, scratch) = (1, SCRATCH_C);
-        let value = self.gpr_source(reg, 0);
+        let value = pinned_host(reg);
         // CF: the last bit shifted out.
         let carry_bit = if kind == ShiftKind::Shl {
             bits - count
@@ -6071,7 +6011,6 @@ impl<'a> Gen<'a> {
         self.asm.write_pinned(|asm| {
             InPlaceShift::Shift(kind).emit_immediate(asm, target, value, count, is64);
         });
-        self.finish_gpr(reg, target);
         self.store_lazy_from(LazyFlagsOp::SzpCfOf, size, target, flags);
         self.live = None;
     }
@@ -6222,14 +6161,14 @@ impl<'a> Gen<'a> {
         let two_operand = insn.op == 0x1af;
         let scratch = if two_operand { 1 } else { 0 };
         let first = match Self::rm_src(insn, size) {
-            Src::Reg(reg, _) => self.gpr_source(reg, scratch),
+            Src::Reg(reg, _) => pinned_host(reg),
             _ => {
                 self.load_operand(insn, next_rip, scratch, size, insn_index, rip);
                 scratch
             }
         };
         let second = if two_operand {
-            self.gpr_source(insn.reg, 0)
+            pinned_host(insn.reg)
         } else {
             self.asm.mov_imm(1, Self::immediate_for(size, insn.imm));
             1
@@ -6241,7 +6180,6 @@ impl<'a> Gen<'a> {
         if flags_dead_after(self.insns, insn_index as usize) {
             self.asm
                 .write_pinned(|asm| asm.mul(target, first, second, is64));
-            self.finish_gpr(insn.reg, target);
             return;
         }
         let check = SCRATCH_A;
@@ -6255,7 +6193,6 @@ impl<'a> Gen<'a> {
             self.asm.write_pinned(|asm| asm.uxtw(target, check));
             self.asm.cmp_sxtw(check, check);
         }
-        self.finish_gpr(insn.reg, target);
         // CF = OF = (the product does not fit): the record reads bits 0 and 1.
         self.asm.csetm(1, NE);
         self.store_lazy_from(LazyFlagsOp::SzpCfOf, size, target, 1);
@@ -6354,13 +6291,13 @@ impl<'a> Gen<'a> {
         let is64 = insn.opsize == 8;
         let (product, high) = (SCRATCH_A, SCRATCH_C);
         let first = self.bmi_source(insn, next_rip, insn_index, rip);
-        let second = self.gpr_source(RAX, 1);
+        let second = pinned_host(RAX);
         self.pending_flags = None;
         self.live = None;
         let dead = flags_dead_after(self.insns, insn_index as usize);
         if is64 {
             // rdx may be the operand, which the low half still needs.
-            let straight = dead && pinned_host(RDX) != Some(first);
+            let straight = dead && pinned_host(RDX) != first;
             let half = |asm: &mut Asm, rd: u32| {
                 if signed {
                     asm.smulh(rd, first, second);
@@ -6389,7 +6326,7 @@ impl<'a> Gen<'a> {
         if dead {
             return;
         }
-        let low = self.gpr_source(RAX, 0);
+        let low = pinned_host(RAX);
         match (is64, signed) {
             (true, true) => self.asm.cmp_sign(high, low),
             (true, false) => self.asm.cmp_imm(high, 0, true),
@@ -6410,7 +6347,7 @@ impl<'a> Gen<'a> {
     /// helper that clobbers every scratch register.
     fn bmi_source(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) -> u32 {
         if insn.md == MODRM_MOD_REGISTER {
-            return self.gpr_source(insn.rm, 0);
+            return pinned_host(insn.rm);
         }
         self.load_operand(insn, next_rip, 0, insn.opsize, insn_index, rip);
         0
@@ -6436,7 +6373,7 @@ impl<'a> Gen<'a> {
     ) {
         let is64 = insn.opsize == 8;
         let value = self.bmi_source(insn, next_rip, insn_index, rip);
-        let count = self.gpr_source(insn.vex_v, 1);
+        let count = pinned_host(insn.vex_v);
         self.define_gpr(insn.reg, |asm, rd| match kind {
             ShiftKind::Shl => asm.lslv(rd, value, count, is64),
             ShiftKind::Shr => asm.lsrv(rd, value, count, is64),
@@ -6451,7 +6388,7 @@ impl<'a> Gen<'a> {
         let is64 = insn.opsize == 8;
         let cleared = SCRATCH_A;
         let value = self.bmi_source(insn, next_rip, insn_index, rip);
-        let index = self.gpr_source(insn.vex_v, 1);
+        let index = pinned_host(insn.vex_v);
         self.asm.uxtb(1, index);
         // All ones from the index up, or nothing when it is out of range: the host shifts by the
         // index modulo 64 there.
@@ -6462,7 +6399,6 @@ impl<'a> Gen<'a> {
         let target = self.gpr_target(insn.reg);
         self.asm
             .write_pinned(|asm| asm.bic(target, value, cleared, is64));
-        self.finish_gpr(insn.reg, target);
         self.asm.cset(1, CS);
         self.store_lazy_from(LazyFlagsOp::SzpCfOf, insn.opsize, target, 1);
         self.live = None;
@@ -6482,16 +6418,13 @@ impl<'a> Gen<'a> {
     fn andn(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
         let is64 = insn.opsize == 8;
         let value = self.bmi_source(insn, next_rip, insn_index, rip);
-        let inverted = self.gpr_source(insn.vex_v, 1);
+        let inverted = pinned_host(insn.vex_v);
         // Nothing can fault any more, and this replaces the whole record.
         self.pending_flags = None;
         let target = self.gpr_target(insn.reg);
         self.asm
             .write_pinned(|asm| asm.bics(target, value, inverted, is64));
-        self.finish_gpr(insn.reg, target);
-        if pinned_host(insn.reg).is_some() {
-            self.defer_flag_record = Some((PendingResult::Host(target), FlagOperand::Host(XZR)));
-        }
+        self.defer_flag_record = Some((PendingResult::Host(target), FlagOperand::Host(XZR)));
         self.store_lazy_op_from(FlagKind::Logic, insn.opsize, target, XZR);
     }
 
@@ -7245,10 +7178,10 @@ impl<'a> Gen<'a> {
     fn cmpxchg8b(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
         const OPERAND_BYTES: u8 = 8;
         let (rax, rcx, rdx, rbx) = (
-            pinned_host(RAX).unwrap(),
-            pinned_host(RCX_INDEX).unwrap(),
-            pinned_host(RDX).unwrap(),
-            pinned_host(RBX).unwrap(),
+            pinned_host(RAX),
+            pinned_host(RCX_INDEX),
+            pinned_host(RDX),
+            pinned_host(RBX),
         );
         let (expected, replacement, found, host, status, zero) =
             (0, 1, ADDRESS, SCRATCH_B, SAVED_EXTRA, VALUE);
@@ -7432,10 +7365,10 @@ impl<'a> Gen<'a> {
     /// lazy op as `Eflags`.
     fn cmpxchg16b_lse(&mut self, host: u32) {
         let (rax, rcx, rdx, rbx) = (
-            pinned_host(RAX).unwrap(),
-            pinned_host(RCX_INDEX).unwrap(),
-            pinned_host(RDX).unwrap(),
-            pinned_host(RBX).unwrap(),
+            pinned_host(RAX),
+            pinned_host(RCX_INDEX),
+            pinned_host(RDX),
+            pinned_host(RBX),
         );
         // `caspal` takes even register pairs: the compare/old pairs x0:x1 and x2:x3, the new
         // pair x6:x7.
@@ -7481,10 +7414,10 @@ impl<'a> Gen<'a> {
         const OPERAND_BYTES: u8 = 16;
         // The guest registers are read straight from their pinned host registers.
         let (rax, rcx, rdx, rbx) = (
-            pinned_host(RAX).unwrap(),
-            pinned_host(RCX_INDEX).unwrap(),
-            pinned_host(RDX).unwrap(),
-            pinned_host(RBX).unwrap(),
+            pinned_host(RAX),
+            pinned_host(RCX_INDEX),
+            pinned_host(RDX),
+            pinned_host(RBX),
         );
         let (low, high, host, status, zero) = (ADDRESS, SCRATCH_A, SCRATCH_B, SAVED_EXTRA, VALUE);
         let (slow, resume) = self.exec_fallback(insn_index, rip);
@@ -7819,7 +7752,7 @@ impl<'a> Gen<'a> {
     fn mulx(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
         let scratch = SCRATCH_A;
         let first = self.bmi_source(insn, next_rip, insn_index, rip);
-        let second = self.gpr_source(RDX, 1);
+        let second = pinned_host(RDX);
         // The high half goes last: it wins when both destinations are one register.
         let (low, high) = (insn.vex_v, insn.reg);
         if insn.opsize != 8 {
@@ -7828,8 +7761,7 @@ impl<'a> Gen<'a> {
             self.define_gpr(high, |asm, rd| asm.lsr_imm(rd, scratch, 32));
             return;
         }
-        let overwrites_operand =
-            |reg: u8| pinned_host(reg).is_some_and(|host| host == first || host == second);
+        let overwrites_operand = |reg: u8| [first, second].contains(&pinned_host(reg));
         if low == high {
             self.define_gpr(high, |asm, rd| asm.umulh(rd, first, second));
         } else if !overwrites_operand(low) {
@@ -7986,7 +7918,6 @@ impl<'a> Gen<'a> {
                 asm.and(target, source, neighbor, is64);
             }
         });
-        self.finish_gpr(insn.vex_v, target);
         self.store_lazy_from(LazyFlagsOp::SzpCfOf, insn.opsize, target, 1);
         self.live = None;
     }
@@ -8050,7 +7981,7 @@ impl<'a> Gen<'a> {
             self.load_operand(insn, next_rip, 0, size, insn_index, rip);
             0
         };
-        let accumulator = self.gpr_source(insn.reg, 1);
+        let accumulator = pinned_host(insn.reg);
         self.define_gpr(insn.reg, |asm, rd| asm.crc32c(rd, accumulator, value, size));
     }
 
@@ -8102,7 +8033,7 @@ impl<'a> Gen<'a> {
             self.asm.uxtw(0, value);
             value = 0;
         }
-        let control = self.gpr_source(insn.vex_v, 1);
+        let control = pinned_host(insn.vex_v);
         self.asm.uxtb(start, control);
         self.asm.ubfx(
             length,
@@ -8367,7 +8298,7 @@ impl<'a> Gen<'a> {
             self.pay_icount(retired);
         }
         let taken = self.asm.label();
-        let rcx = pinned_host(RCX_INDEX).expect("rcx is pinned");
+        let rcx = pinned_host(RCX_INDEX);
         self.asm.cbz(rcx, taken, !insn.addr32);
         self.branch_exits(taken, target, next_rip, retired, last);
     }
@@ -8472,7 +8403,6 @@ impl<'a> Gen<'a> {
         // Not `sync_translations`: with no fall-through, the code just above is not on any way in.
         let written = core::mem::take(&mut self.asm.written);
         let calls = core::mem::replace(&mut self.translations_calls, self.asm.calls);
-        self.unpinned_written = 0;
         self.translations = state.translations;
         if falls_into {
             for (held, host) in self.translations.iter_mut().zip(TRANSLATION_HOSTS) {
@@ -8736,7 +8666,7 @@ impl<'a> Gen<'a> {
             // bswap r32 / r64 (the 16-bit form is undefined and stays in the interpreter)
             0x1c8..=0x1cf if wide_operand => {
                 let reg = opcode_register(&insn);
-                let source = self.gpr_source(reg, VALUE);
+                let source = pinned_host(reg);
                 self.define_gpr(reg, |asm, rd| asm.rev(rd, source, operand_size == 8));
             }
             // xchg r8, r8 (86 register form), high bytes included
@@ -8760,16 +8690,14 @@ impl<'a> Gen<'a> {
                 } else {
                     (RAX, opcode_register(&insn))
                 };
-                let outgoing = self.gpr_source(first, 0);
-                let incoming = self.gpr_source(second, 1);
+                let outgoing = pinned_host(first);
+                let incoming = pinned_host(second);
                 if operand_size == 4 {
                     self.asm.uxtw(0, outgoing);
                     self.define_gpr(first, |asm, rd| asm.uxtw(rd, incoming));
                     self.store_gpr(second, 0);
                 } else if first != second {
-                    if outgoing != 0 {
-                        self.asm.mov(0, outgoing);
-                    }
+                    self.asm.mov(0, outgoing);
                     self.store_gpr(first, incoming);
                     self.store_gpr(second, 0);
                 }
@@ -8991,13 +8919,13 @@ impl<'a> Gen<'a> {
             0x140..=0x14f if wide_operand || word_operand => {
                 let condition = self.host_condition((insn.op & 15) as u8);
                 let moved = match Self::rm_src(&insn, operand_size) {
-                    Src::Reg(reg, _) => self.gpr_source(reg, VALUE),
+                    Src::Reg(reg, _) => pinned_host(reg),
                     _ => {
                         self.load_operand(&insn, next_rip, VALUE, operand_size, insn_index, rip);
                         VALUE
                     }
                 };
-                let kept = self.gpr_source(insn.reg, 0);
+                let kept = pinned_host(insn.reg);
                 let is64 = operand_size != 4;
                 let select = |asm: &mut Asm, rd: u32| {
                     let picked = match condition {
@@ -9086,7 +9014,7 @@ impl<'a> Gen<'a> {
             }
             // cdqe / cwde
             0x98 if wide_operand => {
-                let source = self.gpr_source(RAX, VALUE);
+                let source = pinned_host(RAX);
                 self.define_gpr(RAX, |asm, rd| {
                     if operand_size == 8 {
                         asm.sxtw(rd, source);
@@ -9097,7 +9025,7 @@ impl<'a> Gen<'a> {
             }
             // cqo / cdq: rdx (edx, zero-extended) gets the sign of rax (eax)
             0x99 if wide_operand => {
-                let source = self.gpr_source(RAX, VALUE);
+                let source = pinned_host(RAX);
                 let sign_bit = 8 * operand_size as u32 - 1;
                 self.define_gpr(RDX, |asm, rd| {
                     asm.asr_imm_sized(rd, source, sign_bit, operand_size == 8)
@@ -9155,7 +9083,7 @@ impl<'a> Gen<'a> {
                         rip,
                     );
                 } else {
-                    let source = self.gpr_source(insn.rm, VALUE);
+                    let source = pinned_host(insn.rm);
                     self.define_gpr(insn.reg, |asm, rd| asm.sxtw(rd, source));
                 }
             }
@@ -9186,7 +9114,7 @@ impl<'a> Gen<'a> {
                 } else {
                     // Without REX, byte registers 4..7 are ah, ch, dh and bh.
                     let (source, high) = Self::named_register(&insn, insn.rm, source_size);
-                    let source = self.gpr_source(source, VALUE);
+                    let source = pinned_host(source);
                     let lsb = if high { HIGH_BYTE_SHIFT } else { 0 };
                     let last_bit = lsb + 8 * source_size as u32 - 1;
                     let extend = |asm: &mut Asm, rd: u32| {
@@ -9618,7 +9546,7 @@ impl<'a> Gen<'a> {
         };
         let slow_paths = self.slow_paths.len();
         let leaves = stack_step(&self.insns[index]) == Some(StackStep::Leave);
-        let start = self.gpr_source(if leaves { RBP } else { RSP }, ADDRESS);
+        let start = pinned_host(if leaves { RBP } else { RSP });
         let address = if run.low == 0 {
             start
         } else {
@@ -9664,7 +9592,7 @@ impl<'a> Gen<'a> {
                 }
                 StackStep::Leave => {
                     // rsp comes from rbp, which the load is about to replace.
-                    let source = self.gpr_source(RBP, VALUE);
+                    let source = pinned_host(RBP);
                     self.write_stack_pointer(source, SLOT);
                     self.stack_run_pop(&mut cursor, RBP);
                     (cursor.offset, cursor.applied) = (SLOT, SLOT);
@@ -9672,7 +9600,7 @@ impl<'a> Gen<'a> {
                 StackStep::Compute(written) => {
                     let conflicts = match cursor.held {
                         Some(HeldAccess::Store { value, .. }) => {
-                            written.and_then(pinned_host) == Some(value)
+                            written.map(pinned_host) == Some(value)
                         }
                         Some(HeldAccess::Load { register, .. }) => {
                             stack_run::mentions(&insn, register)
@@ -9751,12 +9679,7 @@ impl<'a> Gen<'a> {
 
     /// A push at the cursor's offset, paired with the push held from before or held itself.
     fn stack_run_push(&mut self, cursor: &mut StackCursor, register: u8) {
-        let Some(value) = pinned_host(register) else {
-            self.finish_held_access(cursor);
-            self.load_gpr(VALUE, register);
-            self.stack_run_store(cursor, VALUE, cursor.offset);
-            return;
-        };
+        let value = pinned_host(register);
         match (cursor.held, cursor.host) {
             (Some(HeldAccess::Store { value: above, slot }), StackHost::Base(base))
                 if slot == cursor.offset + SLOT && !self.ordered_memory =>
@@ -9778,12 +9701,7 @@ impl<'a> Gen<'a> {
     /// A pop from the cursor's offset, like `stack_run_push`. The loads go straight to the
     /// pinned registers.
     fn stack_run_pop(&mut self, cursor: &mut StackCursor, register: u8) {
-        let Some(host) = pinned_host(register) else {
-            self.finish_held_access(cursor);
-            self.stack_run_load(cursor, VALUE, cursor.offset);
-            self.store_gpr(register, VALUE);
-            return;
-        };
+        let host = pinned_host(register);
         match (cursor.held, cursor.host) {
             // Not twice the same register: `ldp` with both the same is UNPREDICTABLE.
             (
@@ -9794,7 +9712,7 @@ impl<'a> Gen<'a> {
                 StackHost::Base(base),
             ) if slot + SLOT == cursor.offset && first != register && !self.ordered_memory => {
                 cursor.held = None;
-                let first = pinned_host(first).expect("only pinned registers are held");
+                let first = pinned_host(first);
                 self.flush_flags_reading(first);
                 self.flush_flags_reading(host);
                 let offset = (slot - cursor.low) as i32;
@@ -9816,7 +9734,7 @@ impl<'a> Gen<'a> {
         match cursor.held.take() {
             Some(HeldAccess::Store { value, slot }) => self.stack_run_store(cursor, value, slot),
             Some(HeldAccess::Load { register, slot }) => {
-                let host = pinned_host(register).expect("only pinned registers are held");
+                let host = pinned_host(register);
                 self.flush_flags_reading(host);
                 self.stack_run_load(cursor, host, slot);
             }
@@ -9878,7 +9796,7 @@ impl<'a> Gen<'a> {
         let moved = cursor.offset - cursor.applied;
         cursor.applied = cursor.offset;
         if moved != 0 {
-            let rsp = self.gpr_source(RSP, VALUE);
+            let rsp = pinned_host(RSP);
             self.write_stack_pointer(rsp, moved);
         }
     }
@@ -9893,16 +9811,7 @@ impl<'a> Gen<'a> {
                 asm.add_imm(rd, source, distance, true);
             }
         };
-        match pinned_host(RSP) {
-            Some(host) => {
-                self.flush_flags_reading(host);
-                self.asm.write_pinned(|asm| add(asm, host));
-            }
-            None => {
-                add(&mut self.asm, VALUE);
-                self.store_gpr(RSP, VALUE);
-            }
-        }
+        self.define_gpr(RSP, add);
     }
 
     /// The out-of-line half of `stack_run`: its instructions one by one, from the state the
@@ -13970,7 +13879,7 @@ mod tests {
     fn block_code_cannot_use_a_pinned_register_as_scratch() {
         let insns: [Insn; 0] = [];
         let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
-        generator.asm.mov_imm(pinned_host(1).unwrap(), 5);
+        generator.asm.mov_imm(pinned_host(1), 5);
     }
 
     #[test]
@@ -13978,7 +13887,7 @@ mod tests {
     fn block_code_cannot_use_a_callee_saved_pinned_register_as_scratch() {
         let insns: [Insn; 0] = [];
         let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
-        generator.asm.mrs_nzcv(pinned_host(15).unwrap());
+        generator.asm.mrs_nzcv(pinned_host(15));
     }
 
     #[test]
@@ -13986,9 +13895,7 @@ mod tests {
     fn block_code_cannot_load_into_a_pinned_register() {
         let insns: [Insn; 0] = [];
         let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
-        generator
-            .asm
-            .ldp_off(0, pinned_host(7).unwrap(), SCRATCH_A, 0);
+        generator.asm.ldp_off(0, pinned_host(7), SCRATCH_A, 0);
     }
 
     /// The pinned registers' slots in `Cpu` are stale while a block runs.
@@ -14044,11 +13951,10 @@ mod tests {
         generator.write_reg(3, true, 1, 1);
         assert_eq!(generator.asm.code.len(), 3, "no memory access for rbx");
         for guest in 0..16 {
-            assert_eq!(pinned_host(guest), Some(PINNED_HOSTS[guest as usize]));
+            assert_eq!(pinned_host(guest), PINNED_HOSTS[guest as usize]);
         }
-        assert_eq!(pinned_host(0), Some(8));
-        assert_eq!(pinned_host(7), Some(15));
-        assert_eq!(pinned_host(16), None);
+        assert_eq!(pinned_host(0), 8);
+        assert_eq!(pinned_host(7), 15);
         assert_eq!(PINNED_HOST_MASK, 0x1fc2_ff00);
     }
 
