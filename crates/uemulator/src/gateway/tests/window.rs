@@ -4,8 +4,8 @@
 use super::tcp::*;
 use super::*;
 use crate::gateway::tcp::{
-    RECEIVE_WINDOW_MAX, RECEIVE_WINDOW_SHIFT, RETRANSMIT_TIMEOUT_MS, SEND_WINDOW_MAX,
-    UNSCALED_WINDOW_MAX,
+    LARGE_SEGMENT_DATA_MAX, MAX_TCP_FLOWS, RECEIVE_WINDOW_BUDGET, RECEIVE_WINDOW_MAX,
+    RECEIVE_WINDOW_SHIFT, RETRANSMIT_TIMEOUT_MS, SEND_WINDOW_MAX, UNSCALED_WINDOW_MAX,
 };
 
 const PORT: u16 = 8080;
@@ -386,6 +386,57 @@ fn room_is_bounded_whatever_window_the_guest_claims() {
     for _ in 0..100 {
         assert!(round_trip(&mut gateway, &mut peer) <= SEND_WINDOW_MAX);
     }
+}
+
+/// One ACK for a whole window after a loss: the product in `grow_send_limit` needs more than the
+/// 32 bits of the web build's `usize`.
+#[test]
+fn an_ack_of_a_whole_window_grows_the_limit_by_at_most_a_segment() {
+    let mut gateway = user_net();
+    Peer::connect(&mut gateway, Some(GUEST_SHIFT), SEND_WINDOW_MAX, 1000);
+    let flow = gateway.tcp.flows.values_mut().next().unwrap();
+    for limit in [UNSCALED_WINDOW_MAX, SEND_WINDOW_MAX / 2] {
+        flow.set_congestion_avoidance(limit);
+        flow.grow_send_limit(limit);
+        assert_eq!(flow.send_limit(), limit + LARGE_SEGMENT_DATA_MAX);
+    }
+}
+
+/// Connections opened one after the other, all kept: each window is taken from what is left.
+#[test]
+fn the_receive_windows_of_all_connections_stay_within_their_budget() {
+    let mut gateway = user_net();
+    let connect = |gateway: &mut Gateway, port: usize| {
+        let header = TcpHeader {
+            src: GUEST_IP,
+            dst: SERVER,
+            sport: GUEST_PORT + port as u16,
+            dport: PORT,
+            seq: 1000,
+            ack: 0,
+            flags: SYN,
+            window: UNSCALED_WINDOW_MAX as u16,
+            advertise_mss: true,
+            window_shift: Some(GUEST_SHIFT),
+        };
+        let frame = guest_ip_frame(SERVER, IP_PROTO_TCP, &tcp_segment(&header, &[]));
+        gateway.from_guest(&frame, NOW_MS + port as u64);
+    };
+    let total =
+        |gateway: &Gateway| -> usize { gateway.tcp.flows.values().map(|f| f.receive_window).sum() };
+    for port in 0..MAX_TCP_FLOWS {
+        connect(&mut gateway, port);
+    }
+    assert_eq!(gateway.tcp.flows.len(), MAX_TCP_FLOWS);
+    let least = MAX_TCP_FLOWS * UNSCALED_WINDOW_MAX;
+    assert!(total(&gateway) <= RECEIVE_WINDOW_BUDGET + least);
+    // What a closed connection held goes to the next ones.
+    let keys: Vec<_> = gateway.tcp.flows.keys().copied().collect();
+    for key in &keys {
+        gateway.tcp.remove(key);
+    }
+    connect(&mut gateway, 0);
+    assert_eq!(total(&gateway), RECEIVE_WINDOW_MAX);
 }
 
 #[test]
