@@ -38,6 +38,40 @@ const CHECKSUM_GUEST: [u8; 147] = [
     0x07, 0x49, 0x89, 0xc2, 0x89, 0xf8, 0xee, 0x4c, 0x89, 0xd0, 0xff, 0xce, 0x75, 0xdf, 0xb0, 0x0a,
     0xee, 0xfa, 0xf4,
 ];
+/// `CHECKSUM_GUEST`'s output format from a loop of doubles that rounds up, which depends on every
+/// rounding (a logistic map), after one division by zero at its start that nothing repeats. The
+/// digits are the last value, rotated left by 16, xor the MXCSR at the end: a suspend that loses
+/// the rounding mode changes the first ones, one that loses the sticky ZE the last. The JIT may
+/// hold both in the host's registers (`Cpu::host_float_armed`). About 5 s of the interpreter.
+///
+/// ```text
+/// mov rax, cr4; or eax, 0x600; mov cr4, rax; mov r9d, 0x300000
+/// mov dword ptr [r9], 0x5f80; ldmxcsr [r9]
+/// (xmm3 = 1, xmm2 = 3.9, xmm5 = 10, xmm1 = 0.1, by cvtsi2sd and divsd)
+/// mov dx, 0x3f8; mov al, 'S'; out dx, al; mov r8d, 8000000
+/// pxor xmm6, xmm6; divsd xmm3, xmm6; movsd [r9 + 16], xmm3; mov eax, 1; cvtsi2sd xmm3, eax
+/// 2: movapd xmm4, xmm3; subsd xmm4, xmm1; mulsd xmm1, xmm4; mulsd xmm1, xmm2
+///    three times: sqrtsd xmm1, xmm1; mulsd xmm1, xmm1
+///    movsd [r9 + 8], xmm1; dec r8d; jnz 2b
+/// stmxcsr [r9]; mov rax, [r9 + 8]; rol rax, 16; mov edi, [r9]; xor rax, rdi
+/// (the digits as in CHECKSUM_GUEST)
+/// ```
+const ROUNDED_GUEST: [u8; 215] = [
+    0x0f, 0x20, 0xe0, 0x0d, 0x00, 0x06, 0x00, 0x00, 0x0f, 0x22, 0xe0, 0x41, 0xb9, 0x00, 0x00, 0x30,
+    0x00, 0x41, 0xc7, 0x01, 0x80, 0x5f, 0x00, 0x00, 0x41, 0x0f, 0xae, 0x11, 0xb8, 0x01, 0x00, 0x00,
+    0x00, 0xf2, 0x0f, 0x2a, 0xd8, 0xb8, 0x27, 0x00, 0x00, 0x00, 0xf2, 0x0f, 0x2a, 0xd0, 0xb8, 0x0a,
+    0x00, 0x00, 0x00, 0xf2, 0x0f, 0x2a, 0xe8, 0xf2, 0x0f, 0x5e, 0xd5, 0x66, 0x0f, 0x28, 0xcb, 0xf2,
+    0x0f, 0x5e, 0xcd, 0x66, 0xba, 0xf8, 0x03, 0xb0, 0x53, 0xee, 0x41, 0xb8, 0x00, 0x12, 0x7a, 0x00,
+    0x66, 0x0f, 0xef, 0xf6, 0xf2, 0x0f, 0x5e, 0xde, 0xf2, 0x41, 0x0f, 0x11, 0x59, 0x10, 0xb8, 0x01,
+    0x00, 0x00, 0x00, 0xf2, 0x0f, 0x2a, 0xd8, 0x66, 0x0f, 0x28, 0xe3, 0xf2, 0x0f, 0x5c, 0xe1, 0xf2,
+    0x0f, 0x59, 0xcc, 0xf2, 0x0f, 0x59, 0xca, 0xf2, 0x0f, 0x51, 0xc9, 0xf2, 0x0f, 0x59, 0xc9, 0xf2,
+    0x0f, 0x51, 0xc9, 0xf2, 0x0f, 0x59, 0xc9, 0xf2, 0x0f, 0x51, 0xc9, 0xf2, 0x0f, 0x59, 0xc9, 0xf2,
+    0x41, 0x0f, 0x11, 0x49, 0x08, 0x41, 0xff, 0xc8, 0x75, 0xcd, 0x41, 0x0f, 0xae, 0x19, 0x49, 0x8b,
+    0x41, 0x08, 0x48, 0xc1, 0xc0, 0x10, 0x41, 0x8b, 0x39, 0x48, 0x31, 0xf8, 0xbe, 0x10, 0x00, 0x00,
+    0x00, 0x48, 0xc1, 0xc0, 0x04, 0x89, 0xc7, 0x83, 0xe7, 0x0f, 0x83, 0xc7, 0x30, 0x83, 0xff, 0x39,
+    0x76, 0x03, 0x83, 0xc7, 0x07, 0x49, 0x89, 0xc2, 0x89, 0xf8, 0xee, 0x4c, 0x89, 0xd0, 0xff, 0xce,
+    0x75, 0xdf, 0xb0, 0x0a, 0xee, 0xfa, 0xf4,
+];
 /// The marker `CHECKSUM_GUEST` prints before its loop, and the length of its whole output.
 const STARTED: u8 = b'S';
 const CHECKSUM_OUTPUT_BYTES: usize = 1 + 16 + 1;
@@ -163,45 +197,67 @@ fn resume(config: MachineConfig, bytes: Vec<u8>) -> (Run, bool) {
 /// `the_checksum_guest_prints_its_known_result` prints the new value.
 const EXPECTED_CHECKSUM_OUTPUT: &[u8; CHECKSUM_OUTPUT_BYTES] = b"SE9AB5B3888721597\n";
 
-fn assert_uninterrupted_result(jit: JitMode) {
-    let run = run(config(&CHECKSUM_GUEST, jit), None);
+/// A guest that computes for a while and what it prints.
+#[derive(Clone, Copy)]
+struct Computation {
+    kernel: &'static [u8],
+    output: &'static [u8; CHECKSUM_OUTPUT_BYTES],
+}
+
+const CHECKSUM: Computation = Computation {
+    kernel: &CHECKSUM_GUEST,
+    output: EXPECTED_CHECKSUM_OUTPUT,
+};
+const ROUNDED: Computation = Computation {
+    kernel: &ROUNDED_GUEST,
+    output: b"SBC2B12A17836607F\n",
+};
+
+fn assert_uninterrupted_result(guest: Computation, jit: JitMode) {
+    let run = run(config(guest.kernel, jit), None);
     assert_eq!(run.exit, ExitReason::Shutdown, "{jit:?}");
     assert_eq!(
         String::from_utf8_lossy(&run.output),
-        String::from_utf8_lossy(EXPECTED_CHECKSUM_OUTPUT),
+        String::from_utf8_lossy(guest.output),
         "{jit:?}"
     );
 }
 
 #[test]
 fn the_checksum_guest_prints_its_known_result() {
-    assert_uninterrupted_result(JitMode::Off);
+    assert_uninterrupted_result(CHECKSUM, JitMode::Off);
+}
+
+#[test]
+fn the_rounded_guest_prints_its_known_result() {
+    assert_uninterrupted_result(ROUNDED, JitMode::Off);
 }
 
 #[cfg(feature = "jit")]
 #[test]
 fn the_checksum_guest_prints_its_known_result_under_the_jit() {
     let _turn = crate::jit::serialize_jit_tests();
-    assert_uninterrupted_result(JitMode::Auto);
+    assert_uninterrupted_result(CHECKSUM, JitMode::Auto);
+    assert_uninterrupted_result(ROUNDED, JitMode::Auto);
 }
 
-fn suspend_and_resume_mid_computation(jit: JitMode) {
-    let (snapshot, before) = suspend_mid_checksum(config(&CHECKSUM_GUEST, jit));
-    let (after, consumed) = resume(config(&CHECKSUM_GUEST, jit), snapshot);
+fn suspend_and_resume_mid_computation(guest: Computation, jit: JitMode) {
+    let (snapshot, before) = suspend_mid_checksum(config(guest.kernel, jit));
+    let (after, consumed) = resume(config(guest.kernel, jit), snapshot);
     assert_eq!(after.exit, ExitReason::Shutdown, "{jit:?}");
     assert!(consumed, "the source was not told the restore finished");
     let mut whole = before;
     whole.extend_from_slice(&after.output);
     assert_eq!(
         String::from_utf8_lossy(&whole),
-        String::from_utf8_lossy(EXPECTED_CHECKSUM_OUTPUT),
+        String::from_utf8_lossy(guest.output),
         "{jit:?}"
     );
 }
 
 #[test]
 fn a_machine_suspended_mid_computation_resumes_to_the_result_an_uninterrupted_one_gets() {
-    suspend_and_resume_mid_computation(JitMode::Off);
+    suspend_and_resume_mid_computation(CHECKSUM, JitMode::Off);
 }
 
 // Without the `jit` feature `JitMode::Auto` is the interpreter, which the test above covers.
@@ -209,7 +265,16 @@ fn a_machine_suspended_mid_computation_resumes_to_the_result_an_uninterrupted_on
 #[test]
 fn a_machine_suspended_mid_computation_under_the_jit_resumes_to_the_same_result() {
     let _turn = crate::jit::serialize_jit_tests();
-    suspend_and_resume_mid_computation(JitMode::Auto);
+    suspend_and_resume_mid_computation(CHECKSUM, JitMode::Auto);
+}
+
+/// `Cpu::mxcsr` lacks the flags raised since the host's floating point was armed: a snapshot
+/// taken then would lose them.
+#[cfg(feature = "jit")]
+#[test]
+fn a_suspend_in_a_rounded_float_loop_keeps_the_sticky_flags_and_the_rounding_mode() {
+    let _turn = crate::jit::serialize_jit_tests();
+    suspend_and_resume_mid_computation(ROUNDED, JitMode::Auto);
 }
 
 /// The interpreter's snapshot resumes under the JIT and the other way round: the snapshot
@@ -553,10 +618,10 @@ fn a_delta_chain_restores_exactly_the_machine_it_was_taken_from() {
 /// Checkpoints taken during the computation change nothing the guest computes, and the chain of
 /// them resumes to the same result, on threads and time-shared, with the interpreter and the JIT.
 /// One test per configuration so nextest runs them side by side.
-fn checkpoint_a_computation(jit: JitMode, cpus: usize, smp: SmpMode) {
+fn checkpoint_a_computation(guest: Computation, jit: JitMode, cpus: usize, smp: SmpMode) {
     let _turn = (jit != JitMode::Off).then(crate::jit::serialize_jit_tests);
     let machine = || {
-        config(&CHECKSUM_GUEST, jit)
+        config(guest.kernel, jit)
             .cpus(cpus)
             .smp(smp)
             .clock(if smp == SmpMode::Threads {
@@ -581,45 +646,48 @@ fn checkpoint_a_computation(jit: JitMode, cpus: usize, smp: SmpMode) {
         assert_eq!(pair[1].0.parent, Some(pair[0].0.id));
     }
     assert_eq!(running.machine.wait(), ExitReason::Shutdown);
-    assert_eq!(
-        running.output(),
-        EXPECTED_CHECKSUM_OUTPUT,
-        "{jit:?} {cpus} {smp:?}"
-    );
+    assert_eq!(running.output(), guest.output, "{jit:?} {cpus} {smp:?}");
 
     let snapshots: Vec<&Vec<u8>> = taken.iter().map(|(_, bytes)| bytes).collect();
     let resumed = run(machine().resume_from_chain(chain(&snapshots)), None);
     assert_eq!(resumed.exit, ExitReason::Shutdown, "{jit:?} {cpus} {smp:?}");
     let mut whole = vec![STARTED];
     whole.extend_from_slice(&resumed.output);
-    assert_eq!(whole, EXPECTED_CHECKSUM_OUTPUT, "{jit:?} {cpus} {smp:?}");
+    assert_eq!(whole, guest.output, "{jit:?} {cpus} {smp:?}");
 }
 
 #[test]
 fn checkpoints_leave_an_interpreted_computation_alone_and_its_chain_resumes_it() {
-    checkpoint_a_computation(JitMode::Off, 1, SmpMode::Auto);
+    checkpoint_a_computation(CHECKSUM, JitMode::Off, 1, SmpMode::Auto);
 }
 
 #[cfg(feature = "jit")]
 #[test]
 fn checkpoints_leave_a_jit_computation_alone_and_its_chain_resumes_it() {
-    checkpoint_a_computation(JitMode::Auto, 1, SmpMode::Auto);
+    checkpoint_a_computation(CHECKSUM, JitMode::Auto, 1, SmpMode::Auto);
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn delta_checkpoints_of_a_rounded_float_loop_keep_the_sticky_flags_and_the_rounding_mode() {
+    checkpoint_a_computation(ROUNDED, JitMode::Auto, 1, SmpMode::Auto);
+    checkpoint_a_computation(ROUNDED, JitMode::Auto, 2, SmpMode::Threads);
 }
 
 #[test]
 fn checkpoints_leave_a_time_shared_computation_alone_and_its_chain_resumes_it() {
-    checkpoint_a_computation(JitMode::Off, 2, SmpMode::Timeshare);
+    checkpoint_a_computation(CHECKSUM, JitMode::Off, 2, SmpMode::Timeshare);
 }
 
 #[test]
 fn checkpoints_leave_a_threaded_computation_alone_and_its_chain_resumes_it() {
-    checkpoint_a_computation(JitMode::Off, 2, SmpMode::Threads);
+    checkpoint_a_computation(CHECKSUM, JitMode::Off, 2, SmpMode::Threads);
 }
 
 #[cfg(feature = "jit")]
 #[test]
 fn checkpoints_leave_a_threaded_jit_computation_alone_and_its_chain_resumes_it() {
-    checkpoint_a_computation(JitMode::Auto, 2, SmpMode::Threads);
+    checkpoint_a_computation(CHECKSUM, JitMode::Auto, 2, SmpMode::Threads);
 }
 
 /// A chain whose pieces do not fit together is refused before anything runs.

@@ -47,10 +47,27 @@ pub(crate) struct LoadResult {
     pub status: u64,
 }
 
+/// In test builds, that Rust code entered from a block runs with the host's own floating-point
+/// mode and not the one `arch_a64.rs`'s `arm_float_stub` sets for the guest. Every helper that is
+/// called disarmed asks, and `Cpu::step_block` after each run of blocks, so any test that runs
+/// generated code checks it.
+#[inline(always)]
+pub(crate) fn check_host_float_mode(_cpu: &Cpu) {
+    #[cfg(all(test, target_arch = "aarch64"))]
+    {
+        let control: u64;
+        // SAFETY: reads a register.
+        unsafe { core::arch::asm!("mrs {}, fpcr", out(reg) control, options(nomem, nostack)) };
+        assert!(!_cpu.host_float_armed, "Rust runs while armed");
+        assert_eq!(control, 0, "Rust runs with the guest's FPCR");
+    }
+}
+
 /// Runs one instruction through the interpreter. `insn` points into the owning `Block`.
 /// `rip` is set first because `Cpu::exec` computes the next rip from `cpu.rip`; on success exec
 /// leaves `cpu.rip` at the next instruction (or the branch target), so the caller stores nothing.
 pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u64 {
+    check_host_float_mode(cpu);
     cpu.rip = rip;
     if let Some(histogram) = cpu.helper_histogram.as_mut() {
         *histogram.entry(insn.histogram_key()).or_default() += 1;
@@ -209,12 +226,14 @@ pub(crate) extern "C" fn helper_materialize_flags(cpu: &mut Cpu, _unused: u64) -
 /// the instructions before it into `Cpu::icount`, which the virtual clock counts. Returns the
 /// TSC; `(cpu, u64) -> u64` like `helper_cond`.
 pub(crate) extern "C" fn helper_rdtsc(cpu: &mut Cpu, _unused: u64) -> u64 {
+    check_host_float_mode(cpu);
     cpu.tsc()
 }
 
 /// pause on a machine with more than one vCPU and no SVM guest running: what the interpreter
 /// does for it (`Cpu::pause_hint`), which may ask the block to end (`block_exit_requested`).
 pub(crate) extern "C" fn helper_pause(cpu: &mut Cpu, _unused: u64) -> u64 {
+    check_host_float_mode(cpu);
     cpu.pause_hint();
     0
 }
@@ -231,6 +250,7 @@ pub(crate) const STI_ENDS_BLOCK: u64 = 1;
 /// That needs the shadowed instruction to be in the block: in `sti; hlt`, an interrupt taken
 /// before the hlt is a wakeup lost.
 pub(crate) extern "C" fn helper_sti(cpu: &mut Cpu, ends_block: u64) -> u64 {
+    check_host_float_mode(cpu);
     cpu.eflags |= crate::cpu::flags::IF;
     if ends_block == STI_ENDS_BLOCK || cpu.block_exit_requested || !cpu.nothing_waits() {
         cpu.interrupt_shadow = true;
@@ -242,6 +262,7 @@ pub(crate) extern "C" fn helper_sti(cpu: &mut Cpu, ends_block: u64) -> u64 {
 /// Runs a slow-path memory access with `Cpu::slow_access_insn` set by the thunk, and clears it
 /// afterwards so no later clock read sees it (`Cpu::now_ns`).
 fn slow_access<T>(cpu: &mut Cpu, access: impl FnOnce(&mut Cpu) -> T) -> T {
+    check_host_float_mode(cpu);
     let result = access(cpu);
     cpu.slow_access_insn = 0;
     result

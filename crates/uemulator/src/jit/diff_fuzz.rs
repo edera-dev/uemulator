@@ -96,17 +96,20 @@ struct Config {
     user: bool,
     shadow_stack: bool,
     vectors: bool,
+    /// Most of the vector instructions are floating point, and MXCSR changes more often.
+    floats: bool,
     /// Both engines order guest accesses as they do with several vCPUs (`Cpu::ordered_memory`).
     ordered: bool,
 }
 
-const CONFIGS: [Config; 8] = {
+const CONFIGS: [Config; 10] = {
     const PLAIN: Config = Config {
         legacy: false,
         smap: false,
         user: false,
         shadow_stack: false,
         vectors: false,
+        floats: false,
         ordered: false,
     };
     [
@@ -143,6 +146,18 @@ const CONFIGS: [Config; 8] = {
             smap: true,
             vectors: true,
             shadow_stack: true,
+            ..PLAIN
+        },
+        Config {
+            vectors: true,
+            floats: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            legacy: true,
+            vectors: true,
+            floats: true,
             ..PLAIN
         },
     ]
@@ -813,8 +828,27 @@ impl Generator<'_> {
         }
     }
 
+    /// Arithmetic, compares and conversions of floats in map 1, or FMA and its AVX-512 kin in map 2.
+    fn float_opcode(&mut self) -> (u8, u8) {
+        const ARITHMETIC: [u8; 7] = [0x51, 0x58, 0x59, 0x5c, 0x5d, 0x5e, 0x5f];
+        const COMPARES_AND_CONVERSIONS: [u8; 9] =
+            [0x2a, 0x2c, 0x2d, 0x2e, 0x2f, 0x5a, 0x5b, 0xc2, 0xe6];
+        match self.rng.below(10) {
+            0..=4 => (1, *self.rng.pick(&ARITHMETIC)),
+            5..=7 => (1, *self.rng.pick(&COMPARES_AND_CONVERSIONS)),
+            _ => {
+                // 132, 213 and 231 forms: rows 9, a and b, columns 6 to f
+                let row = 0x90 + 0x10 * self.rng.below(3) as u8;
+                (2, row + 6 + self.rng.below(10) as u8)
+            }
+        }
+    }
+
     /// An opcode of the SSE, AVX and AVX-512 parts of map 1, 2 or 3.
     fn vector_opcode(&mut self) -> (u8, u8) {
+        if self.config.floats && self.chance(70) {
+            return self.float_opcode();
+        }
         match self.rng.below(10) {
             0..=6 => loop {
                 let opcode = self.rng.next() as u8;
@@ -889,7 +923,7 @@ impl Generator<'_> {
         loop {
             let choice = self.rng.below(100);
             if self.config.vectors && choice < 45 {
-                if self.chance(4) {
+                if self.chance(if self.config.floats { 10 } else { 4 }) {
                     return self.mxcsr();
                 }
                 match self.vector() {
@@ -1827,6 +1861,8 @@ fuzz_tests! {
     flat_32_bit_programs => 5,
     flat_32_bit_vector_programs_at_both_privileges => 6,
     vector_programs_under_smap_with_shadow_stacks => 7,
+    float_programs_at_both_privileges => 8,
+    flat_32_bit_float_programs => 9,
 }
 
 #[test]

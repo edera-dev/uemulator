@@ -1695,6 +1695,7 @@ impl Cpu {
             unsafe { core::mem::transmute(enter as usize) };
         super::transitions::count(self, super::transitions::Transition::RunLoopEntry);
         let exit_code = run_block(self as *mut Cpu, code, jump_cache, valid);
+        helpers::check_host_float_mode(self);
         let done = exit_code >> helpers::EXIT_COUNT_SHIFT;
         // Blocks compiled without chaining count the instructions their internal branches skip.
         self.last_block_insns = done - core::mem::take(&mut self.region_skipped);

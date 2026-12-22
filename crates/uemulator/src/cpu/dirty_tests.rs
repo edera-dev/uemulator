@@ -3,6 +3,7 @@
 //! built so that it fails if that path stops marking. The threaded case is in `smp_tests.rs`,
 //! and `machine/suspend/tests.rs` checks whole machines (with `check_dirty_tracking`).
 
+use super::sys::{CR4_OSFXSR, CR4_OSXSAVE};
 use super::test_support::*;
 use super::*;
 use crate::dev::guestmem::GuestMem;

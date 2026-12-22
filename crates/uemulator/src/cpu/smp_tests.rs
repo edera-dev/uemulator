@@ -1054,59 +1054,95 @@ const FLOAT_SUM: [u8; 57] = [
     0x18, 0x00, 0x40, 0x00, 0x04, 0x75, 0xf4, 0xfa, 0xf4,
 ];
 
+fn float_mxcsr(cpu: usize) -> u32 {
+    const MXCSR_RESET: u32 = 0x1f80;
+    const MXCSR_INVALID_MASK: u32 = 1 << 7;
+    const MXCSR_ROUNDING_SHIFT: u32 = 13;
+    match cpu {
+        0 => MXCSR_RESET & !MXCSR_INVALID_MASK,
+        _ => MXCSR_RESET | (cpu as u32) << MXCSR_ROUNDING_SHIFT,
+    }
+}
+
+fn float_area(cpu: usize) -> u64 {
+    FLOAT_AREAS + cpu as u64 * FLOAT_AREA_BYTES
+}
+
+fn set_up_float_areas(cpu: &mut Cpu) {
+    cpu.cr4 |= crate::cpu::sys::CR4_OSFXSR;
+    for index in 0..FLOAT_CPUS {
+        place(cpu, float_area(index), &float_mxcsr(index).to_le_bytes());
+        place(cpu, float_area(index) + 8, &1f64.to_le_bytes());
+        place(cpu, float_area(index) + 16, &0.1f64.to_le_bytes());
+    }
+    cpu.gpr[RBX] = float_area(0);
+}
+
+fn start_float_workers(cpus: &mut [Cpu]) {
+    let (bsp, others) = cpus.split_first_mut().unwrap();
+    for (index, worker) in others.iter_mut().enumerate() {
+        let stack = STALE_WORKER_STACKS + (index as u64 + 1) * STALE_WORKER_STACK_BYTES;
+        start_in_long_mode(worker, bsp, bsp.rip, stack);
+        worker.gpr[RBX] = float_area(index + 1);
+    }
+}
+
+/// `engines` is what the vCPUs' areas hold after `FLOAT_SUM` on each engine.
+fn check_float_sums(engines: &[Vec<u8>]) {
+    const MXCSR_PRECISION: u32 = 1 << 5;
+    let sums: Vec<[f64; FLOAT_CPUS]> = engines
+        .iter()
+        .map(|areas| {
+            std::array::from_fn(|cpu| {
+                let area = &areas[cpu * FLOAT_AREA_BYTES as usize..];
+                let mxcsr = u32::from_le_bytes(area[32..36].try_into().unwrap());
+                assert_eq!(mxcsr, float_mxcsr(cpu) | MXCSR_PRECISION, "vCPU {cpu}");
+                f64::from_le_bytes(area[24..32].try_into().unwrap())
+            })
+        })
+        .collect();
+    let [nearest, down, up, zero] = sums[0];
+    assert!(down < nearest && nearest < up && zero == down, "{sums:?}");
+    assert!(sums.iter().all(|engine| engine == &sums[0]), "{sums:?}");
+}
+
+const ALL_FLOAT_AREAS_BYTES: usize = FLOAT_CPUS * FLOAT_AREA_BYTES as usize;
+
 /// The host's floating-point mode belongs to a host thread, and the blocks to all vCPUs: each
 /// keeps its own rounding and flags, one of them with an exception unmasked, which has blocks of
 /// its own (`Cpu::code_tag`).
 #[test]
 fn every_vcpu_adds_in_its_own_rounding_mode() {
-    const MXCSR_RESET: u32 = 0x1f80;
-    const MXCSR_INVALID_MASK: u32 = 1 << 7;
-    const MXCSR_PRECISION: u32 = 1 << 5;
-    const MXCSR_ROUNDING_SHIFT: u32 = 13;
-    let area = |cpu: usize| FLOAT_AREAS + cpu as u64 * FLOAT_AREA_BYTES;
-    let mxcsr = |cpu: usize| match cpu {
-        0 => MXCSR_RESET & !MXCSR_INVALID_MASK,
-        _ => MXCSR_RESET | (cpu as u32) << MXCSR_ROUNDING_SHIFT,
-    };
-    let sums = std::cell::RefCell::new(Vec::new());
-    both_engines(|jit| {
+    let engines = [false, true].map(|jit| {
         let run = run_threads_with(
             &FLOAT_SUM,
             FLOAT_CPUS,
             jit,
-            |cpu| {
-                cpu.cr4 |= crate::cpu::sys::CR4_OSFXSR;
-                for index in 0..FLOAT_CPUS {
-                    place(cpu, area(index), &mxcsr(index).to_le_bytes());
-                    place(cpu, area(index) + 8, &1f64.to_le_bytes());
-                    place(cpu, area(index) + 16, &0.1f64.to_le_bytes());
-                }
-                cpu.gpr[3] = area(0);
-            },
-            |cpus| {
-                let (bsp, others) = cpus.split_first_mut().unwrap();
-                for (index, worker) in others.iter_mut().enumerate() {
-                    let stack = STALE_WORKER_STACKS + (index as u64 + 1) * STALE_WORKER_STACK_BYTES;
-                    start_in_long_mode(worker, bsp, bsp.rip, stack);
-                    worker.gpr[3] = area(index + 1);
-                }
-            },
+            set_up_float_areas,
+            start_float_workers,
         );
         assert_thread_shutdown(&run);
-        for index in 0..FLOAT_CPUS {
-            assert_eq!(
-                run.read_u32(area(index) + 32),
-                mxcsr(index) | MXCSR_PRECISION,
-                "vCPU {index}, jit {jit}"
-            );
-        }
-        let sum = |index| f64::from_bits(run.read_u64(area(index) + 24));
-        sums.borrow_mut().push([0, 1, 2, 3].map(sum));
+        run.read(FLOAT_AREAS, ALL_FLOAT_AREAS_BYTES)
     });
-    let sums = sums.into_inner();
-    let [nearest, down, up, zero] = sums[0];
-    assert!(down < nearest && nearest < up && zero == down, "{sums:?}");
-    assert!(sums.iter().all(|engine| engine == &sums[0]), "{sums:?}");
+    check_float_sums(&engines);
+}
+
+/// The same with the vCPUs taking turns on one host thread, whose mode each has to leave behind
+/// as it found it: a switch comes every few thousand instructions, in the middle of the sums.
+#[test]
+fn time_shared_vcpus_add_in_their_own_rounding_modes() {
+    let engines = [false, true].map(|jit| {
+        let run = run_smp_with(
+            &FLOAT_SUM,
+            FLOAT_CPUS,
+            jit,
+            set_up_float_areas,
+            start_float_workers,
+        );
+        assert_shut_down(&run);
+        run.read(FLOAT_AREAS, ALL_FLOAT_AREAS_BYTES)
+    });
+    check_float_sums(&engines);
 }
 
 /// Where both vCPUs of `time_shared_vcpus_do_not_return_through_each_others_calls` run, a large

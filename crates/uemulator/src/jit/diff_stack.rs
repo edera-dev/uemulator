@@ -267,6 +267,7 @@ fn check_ordered_stack_runs(missing_features: &str) {
 }
 
 const PUSH_RUNS: [&[u8]; 2] = [&[0x50], &[0x50, 0x51, 0x56]];
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 const POP_RUNS: [&[u8]; 2] = [&[0x58], &[0x58, 0x59, 0x5e]];
 
 /// What the probe of a run must refuse though the page itself hits: a last slot that reaches into
