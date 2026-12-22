@@ -672,3 +672,88 @@ fn a_faulting_source_changes_nothing() {
         }
     }
 }
+
+/// Every group 2 shift and rotate with the flags read, and with them overwritten first, by counts
+/// that are zero, in range and masked, over a register an earlier record names, `cl`'s own
+/// register included.
+#[test]
+fn shifts_and_rotates_in_place() {
+    for wide in [false, true] {
+        for register in REGISTERS {
+            // rol, ror, shl, shr, sal and sar
+            for row in [0, 1, 4, 5, 6, 7] {
+                let operand = Operand::Register(register);
+                let mut forms = vec![form(&[], wide, &[0xd1]).encode(row, operand)];
+                for count in [0, 1, 2, 7, 31, 32, 33, 63, 64, 0xff] {
+                    let mut code = form(&[], wide, &[0xc1]).encode(row, operand);
+                    code.push(count);
+                    forms.push(code);
+                    // mov cl, count; op r, cl
+                    let mut code = vec![0xb1, count];
+                    code.extend(form(&[], wide, &[0xd3]).encode(row, operand));
+                    forms.push(code);
+                }
+                for code in forms {
+                    check_after_a_record_of(register, &code);
+                    let mut dead = code;
+                    dead.extend(ADD_64.between(6, RBX_REGISTER));
+                    check_after_a_record_of(register, &dead);
+                }
+            }
+        }
+    }
+}
+
+/// Loads through one base (`probe_groups`) around instructions that write their result straight
+/// into that base, or into a register that is not it: the later ones must see the new address.
+#[test]
+fn a_shared_probe_does_not_outlive_a_direct_write_of_its_base() {
+    const LOAD_64: Form = form(&[], true, &[0x8b]);
+    const RCX: u8 = 1;
+    const RDX: u8 = 2;
+    let rorx = VexForm {
+        immediate: Some(0),
+        ..vex(3, 3, 0xf0)
+    };
+    for base in REGISTERS {
+        for written in [base, RDX] {
+            // Each leaves `written` pointing into the same data.
+            let writes: [Vec<u8>; 6] = [
+                rorx.encode(true, written, 0, Operand::Register(RDI_REGISTER)),
+                form(&[], true, &[0x0f, 0x42]).encode(written, Operand::Register(RDI_REGISTER)),
+                form(&[], true, &[0x0f, 0x43]).encode(written, Operand::Register(RDI_REGISTER)),
+                LEA_64.encode(written, at(RDI_REGISTER, 0x40)),
+                form(&[], true, &[0x89]).encode(RDI_REGISTER, Operand::Register(written)),
+                {
+                    let mut code =
+                        form(&[], true, &[0x6b]).encode(written, Operand::Register(RDI_REGISTER));
+                    code.push(1);
+                    code
+                },
+            ];
+            for write in writes {
+                let other = if base == RCX { 0 } else { RCX };
+                let mut code = Vec::new();
+                for slot in [0, 8] {
+                    code.extend(LOAD_64.encode(other, at(base, slot)));
+                }
+                // imul, andn and add through the shared probe
+                code.extend(form(&[], true, &[0x0f, 0xaf]).encode(other, at(base, 0x10)));
+                code.extend(ANDN.encode(true, other, RBX_REGISTER, at(base, 0x18)));
+                code.extend(ADD_64.encode(other, at(base, 0x20)));
+                code.extend(MOV_STORE_64.encode(other, at(RDI_REGISTER, 0x100)));
+                code.extend(&write);
+                for slot in [0, 8] {
+                    code.extend(ADD_64.encode(other, at(base, slot)));
+                }
+                code.extend(FLAGS_TO_R8);
+                code.push(HLT);
+                let setup = |harness: &mut Harness| {
+                    seed_registers_and_memory(harness);
+                    harness.cpu.gpr[base as usize] = harness.cpu.gpr[RDI_REGISTER as usize] + 0x80;
+                };
+                check_orderings(&code, setup, Stop::Halted);
+            }
+        }
+    }
+}

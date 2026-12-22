@@ -407,6 +407,27 @@ struct LiveFlags {
     kind: FlagKind,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum InPlaceShift {
+    Shift(ShiftKind),
+    RotateLeft,
+    RotateRight,
+}
+
+impl InPlaceShift {
+    /// `count` is from 1 to the width minus 1.
+    fn emit_immediate(self, asm: &mut Asm, rd: u32, rn: u32, count: u32, is64: bool) {
+        let bits = if is64 { u64::BITS } else { u32::BITS };
+        match self {
+            Self::Shift(ShiftKind::Shl) => asm.lsl_imm_sized(rd, rn, count, is64),
+            Self::Shift(ShiftKind::Shr) => asm.lsr_imm_sized(rd, rn, count, is64),
+            Self::Shift(ShiftKind::Sar) => asm.asr_imm_sized(rd, rn, count, is64),
+            Self::RotateLeft => asm.ror_imm(rd, rn, bits - count, is64),
+            Self::RotateRight => asm.ror_imm(rd, rn, count, is64),
+        }
+    }
+}
+
 /// How a loaded value narrower than its destination fills it.
 #[derive(Clone, Copy, PartialEq)]
 enum Extension {
@@ -5587,6 +5608,89 @@ impl<'a> Gen<'a> {
         self.store_dst(dst, size, false, insn_index, rip)
     }
 
+    /// Which full-width register a shift or rotate (`group 2`) can work on in place: at 32 and 64
+    /// bits, where the host's shifts mask a variable count as x86 does. A count from CL needs
+    /// dead flags as well, because a zero one keeps the old flags.
+    fn shiftable_in_place(dst: Dst, size: u8, count: Option<u32>, flags_dead: bool) -> Option<u8> {
+        match dst {
+            Dst::Reg(reg, false) if size >= 4 && (count.is_some() || flags_dead) => Some(reg),
+            _ => None,
+        }
+    }
+
+    /// A shift or rotate of `reg` whose flags are overwritten before anything can read them
+    /// (`flags_dead_after`): one host instruction, two for `rol` by CL.
+    fn shift_without_flags(
+        &mut self,
+        operation: InPlaceShift,
+        reg: u8,
+        count: Option<u32>,
+        size: u8,
+    ) {
+        let is64 = size == 8;
+        // What an earlier instruction left pending is overwritten unread too.
+        self.pending_flags = None;
+        let value = self.gpr_source(reg, 0);
+        match count {
+            Some(count) => self.define_gpr(reg, |asm, rd| {
+                operation.emit_immediate(asm, rd, value, count, is64);
+            }),
+            None => {
+                let mut amount = self.gpr_source(RCX_INDEX, 1);
+                if operation == InPlaceShift::RotateLeft {
+                    // A right rotation by the complement, which `ror` takes modulo the width.
+                    self.asm.sub(1, XZR, amount, false);
+                    amount = 1;
+                }
+                self.define_gpr(reg, |asm, rd| match operation {
+                    InPlaceShift::Shift(ShiftKind::Shl) => asm.lslv(rd, value, amount, is64),
+                    InPlaceShift::Shift(ShiftKind::Shr) => asm.lsrv(rd, value, amount, is64),
+                    InPlaceShift::Shift(ShiftKind::Sar) => asm.asrv(rd, value, amount, is64),
+                    _ => asm.rorv(rd, value, amount, is64),
+                });
+            }
+        }
+        self.live = None;
+    }
+
+    /// `shift` of a 32- or 64-bit register by a constant: CF and OF come from the old value, so
+    /// they are packed before the register is overwritten.
+    fn shift_register(&mut self, kind: ShiftKind, reg: u8, count: u32, size: u8) {
+        let is64 = size == 8;
+        let bits = 8 * size as u32;
+        let (flags, scratch) = (1, SCRATCH_C);
+        let value = self.gpr_source(reg, 0);
+        // CF: the last bit shifted out.
+        let carry_bit = if kind == ShiftKind::Shl {
+            bits - count
+        } else {
+            count - 1
+        };
+        self.asm.ubfx(flags, value, carry_bit, 1, is64);
+        match kind {
+            ShiftKind::Shl => {
+                // OF = CF ^ the new top bit, which is the one below the carry.
+                self.asm.ubfx(scratch, value, carry_bit - 1, 1, is64);
+                self.asm.eor(scratch, scratch, flags, false);
+                self.asm.bfi(flags, scratch, CF_OF_OF_BIT, 1, false);
+            }
+            ShiftKind::Shr => {
+                self.asm.ubfx(scratch, value, bits - 1, 1, is64);
+                self.asm.bfi(flags, scratch, CF_OF_OF_BIT, 1, false);
+            }
+            ShiftKind::Sar => {}
+        }
+        // Nothing can fault, and the new record replaces the old one.
+        self.pending_flags = None;
+        let target = self.gpr_target(reg);
+        self.asm.write_pinned(|asm| {
+            InPlaceShift::Shift(kind).emit_immediate(asm, target, value, count, is64);
+        });
+        self.finish_gpr(reg, target);
+        self.store_lazy_from(LazyFlagsOp::SzpCfOf, size, target, flags);
+        self.live = None;
+    }
+
     /// `shl`/`shr`/`sar` of an 8-, 16-, 32- or 64-bit operand by an immediate (`count_register`
     /// false; the count is `immediate`, already masked and non-zero) or by CL. Narrow operands
     /// run in W registers on the zero-extended value (sign-extended for `sar`): CL counts up to
@@ -5611,6 +5715,16 @@ impl<'a> Gen<'a> {
     ) -> bool {
         let is64 = size == 8;
         let bits = 8 * size as u32;
+        let flags_dead = flags_dead_after(self.insns, insn_index as usize);
+        if let Some(reg) = Self::shiftable_in_place(dst, size, count, flags_dead) {
+            match count {
+                Some(count) if !flags_dead => self.shift_register(kind, reg, count, size),
+                _ => self.shift_without_flags(InPlaceShift::Shift(kind), reg, count, size),
+            }
+            return false;
+        }
+        // A zero count from CL keeps the record, and `keeps_pending_flags` lets one get here.
+        self.flush_flags();
         self.load_dst(insn, dst, 0, size, next_rip, insn_index, rip);
         match (size, kind) {
             // A register read is raw; a count that is zero after masking still zero-extends.
@@ -7646,6 +7760,17 @@ impl<'a> Gen<'a> {
         // rotation by count modulo the width in the low bits, which is all the store and the
         // flag bits read. So the rotation itself is always 32 or 64 bits wide.
         let rotation_bits = bits.max(u32::BITS);
+        if !merge_flags && let Some(reg) = Self::shiftable_in_place(dst, size, count, true) {
+            let operation = if left {
+                InPlaceShift::RotateLeft
+            } else {
+                InPlaceShift::RotateRight
+            };
+            self.shift_without_flags(operation, reg, count, size);
+            return false;
+        }
+        // The merge reads the record.
+        self.flush_flags();
         self.load_dst(insn, dst, 0, size, next_rip, insn_index, rip);
         match size {
             1 => {
@@ -12553,6 +12678,9 @@ fn keeps_pending_flags(insn: &Insn) -> bool {
         0x1af | 0x69 | 0x6b | 0x98 | 0x99 | 0x1c8..=0x1cf => true,
         // cmovcc and setcc read the host flags, or flush the record first (`host_condition`)
         0x140..=0x14f | 0x190..=0x19f => true,
+        // Register shifts and rotates: `shift` and `rotate` replace the record or flush it. A
+        // zero immediate count goes to the interpreter, whose call flushes it.
+        0xc1 | 0xd1 | 0xd3 => insn.md == MODRM_MOD_REGISTER && !matches!(group_row, 2 | 3),
         // inc, dec
         0xfe | 0xff => group_row <= 1,
         0x88..=0x8b | 0x8d | 0xb0..=0xbf | 0x50..=0x5f | 0x63 | 0x90 => true,
@@ -13152,6 +13280,29 @@ mod tests {
             2,
             "mulx"
         );
+    }
+
+    /// The flags of the first instruction are overwritten by the `xor eax, ecx` after it.
+    #[test]
+    fn shifts_with_dead_flags_are_one_instruction() {
+        const XOR_EAX_ECX: [u8; 2] = [0x31, 0xc8];
+        let forms: [(&str, &[u8], usize); 8] = [
+            ("shl edx, 5", &[0xc1, 0xe2, 5], 1),
+            ("shr rdx, 5", &[0x48, 0xc1, 0xea, 5], 1),
+            ("sar rdx, 1", &[0x48, 0xd1, 0xfa], 1),
+            ("rol edx, 12", &[0xc1, 0xc2, 12], 1),
+            ("ror rdx, 14", &[0x48, 0xc1, 0xca, 14], 1),
+            ("shl rdx, cl", &[0x48, 0xd3, 0xe2], 1),
+            ("ror edx, cl", &[0xd3, 0xca], 1),
+            ("rol edx, cl", &[0xd3, 0xc2], 2),
+        ];
+        for (name, bytes, expected) in forms {
+            let insns = [bytes, &XOR_EAX_ECX].map(|b| crate::cpu::decode::decode(b).unwrap());
+            let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
+            generator.joins = vec![None; insns.len()];
+            assert!(generator.try_inline(0, 0, bytes.len() as u64));
+            assert_eq!(generator.asm.code.len(), expected, "{name}");
+        }
     }
 
     /// Each encodable constant gives the carry and overflow of the instruction it stands for.
