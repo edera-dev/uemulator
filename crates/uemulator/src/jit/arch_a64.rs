@@ -1124,6 +1124,27 @@ std::thread_local! {
     /// is.
     pub(crate) static FAR_TEST_BRANCHES: core::cell::Cell<bool> =
         const { core::cell::Cell::new(false) };
+    /// Host features this thread's blocks are compiled without, for the fallbacks that no
+    /// machine the tests run on needs.
+    pub(crate) static WITHOUT_FEATURES: core::cell::Cell<WithoutFeatures> =
+        const { core::cell::Cell::new(WithoutFeatures::NONE) };
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WithoutFeatures {
+    pub rcpc: bool,
+    pub rcpc2: bool,
+    pub lse2: bool,
+}
+
+#[cfg(test)]
+impl WithoutFeatures {
+    pub const NONE: Self = WithoutFeatures {
+        rcpc: false,
+        rcpc2: false,
+        lse2: false,
+    };
 }
 
 /// Compiles one block to machine code meant to run at `addr` (the encoder bakes in pc-relative
@@ -1153,6 +1174,13 @@ pub(crate) fn compile_block(
         generator.rcpc2 = ordered && host_has_rcpc2();
         generator.lse2 = ordered && host_has_lse2();
         generator.lse = ordered && host_has_lse() && !exclusive_loops;
+        #[cfg(test)]
+        {
+            let without = WITHOUT_FEATURES.with(|without| without.get());
+            generator.rcpc &= !without.rcpc;
+            generator.rcpc2 &= !without.rcpc2;
+            generator.lse2 &= !without.lse2;
+        }
         generator.shadow_stack = shadow_stack;
         generator.host_float = host_float;
         generator.resolve = resolve;

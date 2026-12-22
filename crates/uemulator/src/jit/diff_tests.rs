@@ -156,6 +156,40 @@ pub(super) fn run_checked(code: &[u8], setup: impl Fn(&mut Harness)) -> Differen
     result
 }
 
+/// Runs `test` once for each set of host features that the ordered accesses of the aarch64 JIT
+/// have a fallback without (`WithoutFeatures`), all of them present first, and
+/// passes it what is missing. Elsewhere once, with nothing missing.
+pub(super) fn with_ordered_fallbacks(mut test: impl FnMut(&str)) {
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    {
+        use super::arch::{WITHOUT_FEATURES, WithoutFeatures};
+        const ALL: WithoutFeatures = WithoutFeatures {
+            rcpc: true,
+            rcpc2: true,
+            lse2: true,
+        };
+        for without in [
+            WithoutFeatures::NONE,
+            WithoutFeatures {
+                rcpc2: true,
+                ..WithoutFeatures::NONE
+            },
+            WithoutFeatures { rcpc: false, ..ALL },
+            ALL,
+        ] {
+            WITHOUT_FEATURES.with(|cell| cell.set(without));
+            if without == WithoutFeatures::NONE {
+                test("");
+            } else {
+                test(&format!("{without:?}"));
+            }
+        }
+        WITHOUT_FEATURES.with(|cell| cell.set(WithoutFeatures::NONE));
+    }
+    #[cfg(not(all(feature = "jit", target_arch = "aarch64")))]
+    test("");
+}
+
 /// Both engines agree and the snippet runs to its `hlt`.
 #[track_caller]
 pub(super) fn check_with(code: &[u8], setup: impl Fn(&mut Harness)) -> Differential {

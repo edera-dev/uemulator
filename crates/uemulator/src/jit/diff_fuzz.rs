@@ -96,6 +96,8 @@ struct Config {
     user: bool,
     shadow_stack: bool,
     vectors: bool,
+    /// Both engines order guest accesses as they do with several vCPUs (`Cpu::ordered_memory`).
+    ordered: bool,
 }
 
 const CONFIGS: [Config; 8] = {
@@ -105,6 +107,7 @@ const CONFIGS: [Config; 8] = {
         user: false,
         shadow_stack: false,
         vectors: false,
+        ordered: false,
     };
     [
         PLAIN,
@@ -1412,9 +1415,19 @@ struct RoundPlan {
 impl Lockstep {
     /// `None` on a host without a JIT.
     fn new(config: Config, seed: u64) -> Option<Lockstep> {
-        let interpreter = Machine::new(config, seed);
+        let mut interpreter = Machine::new(config, seed);
         let mut jit = Machine::new(config, seed);
-        jit.harness.enable_jit().then_some(Lockstep {
+        if !jit.harness.enable_jit() {
+            return None;
+        }
+        if config.ordered {
+            for machine in [&mut interpreter, &mut jit] {
+                machine.harness.cpu.ordered_memory = true;
+            }
+            let compiler = jit.harness.cpu.jit.as_mut().unwrap();
+            compiler.set_ordered_memory(true);
+        }
+        Some(Lockstep {
             config,
             interpreter,
             jit,
@@ -1816,8 +1829,21 @@ fuzz_tests! {
     vector_programs_under_smap_with_shadow_stacks => 7,
 }
 
+#[test]
+fn programs_with_ordered_memory() {
+    const VECTORS: usize = 1;
+    const SHADOW_STACKS: usize = 4;
+    for config in [VECTORS, SHADOW_STACKS] {
+        check_config(Config {
+            ordered: true,
+            ..CONFIGS[config]
+        });
+    }
+}
+
 /// Runs until `UEMULATOR_FUZZ_SECONDS` have passed, from `UEMULATOR_FUZZ_SEED` on (in millions),
-/// printing every failure; `UEMULATOR_FUZZ_CONFIG` keeps to one of `CONFIGS`.
+/// printing every failure; `UEMULATOR_FUZZ_CONFIG` keeps to one of `CONFIGS`, and
+/// `UEMULATOR_FUZZ_ORDERED=1` sets `Config::ordered` in all of them.
 #[test]
 #[ignore = "runs for as long as UEMULATOR_FUZZ_SECONDS says"]
 fn hunt() {
@@ -1827,6 +1853,7 @@ fn hunt() {
     let setting = |name: &str| std::env::var(name).ok().and_then(|text| text.parse().ok());
     let seconds: u64 = setting("UEMULATOR_FUZZ_SECONDS").unwrap_or(DEFAULT_SECONDS);
     let only: Option<usize> = setting("UEMULATOR_FUZZ_CONFIG").map(|config: u64| config as usize);
+    let ordered = setting("UEMULATOR_FUZZ_ORDERED").is_some_and(|value| value != 0);
     let mut seed = setting("UEMULATOR_FUZZ_SEED").unwrap_or(0) * SEEDS_PER_START;
     let _guard = super::serialize_jit_tests();
     let started = std::time::Instant::now();
@@ -1835,6 +1862,7 @@ fn hunt() {
     let first = seed;
     'hunt: loop {
         for (index, &config) in CONFIGS.iter().enumerate() {
+            let config = Config { ordered, ..config };
             if only.is_some_and(|only| only != index) {
                 continue;
             }

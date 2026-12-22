@@ -83,19 +83,24 @@ fn check_body(body: &[u8], address: u64) {
         "rsi = {address:#x}: {:?}",
         result.interpreter_stop
     );
-    result.jit = None;
-    let mut ordered = Harness::new(&code);
-    setup(&mut ordered);
-    if ordered.enable_jit() {
-        ordered.cpu.ordered_memory = true;
-        ordered.cpu.jit.as_mut().unwrap().set_ordered_memory(true);
-        let stop = ordered.run(1_000_000);
-        result.jit = Some((ordered, stop));
-        if let Some(difference) = difference_in(&result, HOT_RAM) {
-            panic!("rsi = {address:#x}, ordered: jit differs from the interpreter, {difference}");
+    with_ordered_fallbacks(|features| {
+        result.jit = None;
+        let mut ordered = Harness::new(&code);
+        setup(&mut ordered);
+        if ordered.enable_jit() {
+            ordered.cpu.ordered_memory = true;
+            ordered.cpu.jit.as_mut().unwrap().set_ordered_memory(true);
+            let stop = ordered.run(1_000_000);
+            result.jit = Some((ordered, stop));
+            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                panic!(
+                    "rsi = {address:#x}, ordered, {features}: jit differs from the interpreter, \
+                     {difference}"
+                );
+            }
+            assert_same_fault_address(&result, address);
         }
-        assert_same_fault_address(&result, address);
-    }
+    });
 }
 
 macro_rules! bodies {

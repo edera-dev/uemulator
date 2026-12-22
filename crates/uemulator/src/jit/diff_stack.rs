@@ -234,9 +234,19 @@ fn run_ordered(code: &[u8], prepare: impl Fn(&mut Harness)) -> Option<Differenti
 #[test]
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn random_stack_runs_match_the_interpreter_with_ordered_memory() {
+    with_ordered_fallbacks(check_ordered_stack_runs);
+}
+
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn check_ordered_stack_runs(missing_features: &str) {
+    let runs = if missing_features.is_empty() {
+        RUNS
+    } else {
+        RUNS / 4
+    };
     let _guard = super::serialize_jit_tests();
     let mut rng = Rng(0x5eed_0f57_ac5e_ed02);
-    for run in 0..RUNS {
+    for run in 0..runs {
         let code = random_run(&mut rng);
         let (rsp, rbp) = (stack_pointer(&mut rng), stack_pointer(&mut rng));
         let Some(result) = run_ordered(&code, |harness| {
@@ -248,7 +258,9 @@ fn random_stack_runs_match_the_interpreter_with_ordered_memory() {
             return;
         };
         if let Some(difference) = difference_in(&result, HOT_RAM) {
-            panic!("run {run}, rsp {rsp:#x}, rbp {rbp:#x}, code {code:02x?}: {difference}");
+            panic!(
+                "{missing_features}: run {run}, rsp {rsp:#x}, rbp {rbp:#x}, code {code:02x?}: {difference}"
+            );
         }
     }
 }
