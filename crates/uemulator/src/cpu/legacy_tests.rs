@@ -1217,8 +1217,8 @@ fn stack_case(shape: &StackShape, case: &StackCase, width: u64, pointer: u64) ->
     h.write(STACK_CASE_TARGET as u64, &[HLT]);
     let after = (CODE_BASE + code.len() as u64 - 1) & 0xffff;
     h.write(after, &[HLT]); // where a call with a 16-bit EIP lands
-    for register in 0..8 {
-        h.cpu.gpr[register] = HANDLER + 0x1000 * register as u64;
+    for (register, value) in h.cpu.gpr.iter_mut().take(8).enumerate() {
+        *value = HANDLER + 0x1000 * register as u64;
     }
     // A pointer the case does not test is somewhere valid in every shape.
     let (mask, high) = if shape.flags & 0x4 == 0 {

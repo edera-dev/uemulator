@@ -504,8 +504,10 @@ fn count(run: &ThreadRun, index: usize) -> u64 {
 /// What thread `index` logged in each round, from round 1 at index 1.
 fn log(run: &ThreadRun, index: usize, rounds: u32) -> Vec<u64> {
     run.read(LOGS + index as u64 * LOG_BYTES, (rounds as usize + 1) * 8)
-        .chunks_exact(8)
-        .map(|value| u64::from_le_bytes(value.try_into().unwrap()))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&value| u64::from_le_bytes(value))
         .collect()
 }
 
