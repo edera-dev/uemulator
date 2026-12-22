@@ -352,6 +352,38 @@ mod twin_devices {
         VIRTIO_VENDOR | ((VIRTIO_DEVICE_ID_BASE + device_type) << 16)
     }
 
+    /// A CD-ROM the guest drives itself (AHCI, IDE) is a drive with a medium on the twin too, and
+    /// with NVMe disks it is what puts a SATA controller in the slots.
+    #[test]
+    fn the_twin_has_the_cdroms_and_replays_what_they_read() {
+        const SECTOR: usize = 2048;
+        for bus in [DiskBus::Nvme, DiskBus::Sata, DiskBus::Ide] {
+            let mut main = DevConfig {
+                cdroms: vec![Disk::from_backend(ReadOnlyFlagDisk(DISK_BYTES, true))],
+                disk_bus: bus,
+                ..full_config(false)
+            };
+            let mut twin = mirrored(&mut main);
+            assert_eq!(twin.cdroms.len(), 1);
+            let (medium, copy) = (&mut main.cdroms[0].backend, &mut twin.cdroms[0].backend);
+            assert_eq!((copy.len(), copy.read_only()), (DISK_BYTES as u64, true));
+            let (mut read, mut replayed) = ([0; SECTOR], [0; SECTOR]);
+            medium.read_at(0, &mut read).unwrap();
+            copy.read_at(0, &mut replayed).unwrap();
+            assert_eq!(read, [0x5a; SECTOR]);
+            assert_eq!(replayed, read);
+            let mut main = crate::dev::Devices::new(ConsoleHandle::default(), main);
+            let mut twin = crate::dev::Devices::new(ConsoleHandle::default(), twin);
+            for slot in 0..32 {
+                assert_eq!(
+                    id_of(&mut twin, slot),
+                    id_of(&mut main, slot),
+                    "slot {slot}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_twin_nic_offers_the_main_ones_offloads_and_gets_each_frame_it_takes() {
         // Under --verify the twin's NIC used to be an empty handle: it offered the guest other

@@ -1247,6 +1247,25 @@ impl crate::disk::BlockBackend for ShadowDisk {
     }
 }
 
+/// The twin's stand-in for `disk`, which from now on records what it reads.
+fn mirrored_disk(disk: &mut Disk) -> Disk {
+    let replay = DiskReplay::default();
+    let (len, read_only) = (disk.backend.len(), disk.backend.read_only());
+    let shadow = || {
+        Disk::from_backend(ShadowDisk {
+            len,
+            read_only,
+            replay: replay.clone(),
+        })
+    };
+    let inner = core::mem::replace(&mut disk.backend, shadow().backend);
+    disk.backend = Box::new(RecordingDisk {
+        inner,
+        replay: replay.clone(),
+    });
+    shadow()
+}
+
 /// Devices for the verify twin that look the same to the guest as `main`: same virtio functions
 /// in the same PCI slots. The twin cannot share the real backends (a disk or a host frame
 /// queue has one owner): the twin's disks replay what the main CPU's disk returned, but host
@@ -1257,36 +1276,13 @@ impl crate::disk::BlockBackend for ShadowDisk {
 fn mirrored_devices(main: &mut DevConfig, main_uart: &ConsoleHandle) -> (DevConfig, ConsoleHandle) {
     let twin_uart = ConsoleHandle::default();
     let devices = DevConfig {
-        // Only the BIOS reads CD-ROMs, and verify refuses BIOS boots.
-        cdroms: Vec::new(),
+        cdroms: main.cdroms.iter_mut().map(mirrored_disk).collect(),
         disk_bus: main.disk_bus,
         nic_model: main.nic_model,
         i8042: main.i8042,
         usb: main.usb,
         vga: main.vga,
-        disks: main
-            .disks
-            .iter_mut()
-            .map(|disk| {
-                let replay = DiskReplay::default();
-                let (len, read_only) = (disk.backend.len(), disk.backend.read_only());
-                let placeholder = Disk::from_backend(ShadowDisk {
-                    len,
-                    read_only,
-                    replay: replay.clone(),
-                });
-                let inner = core::mem::replace(&mut disk.backend, placeholder.backend);
-                disk.backend = Box::new(RecordingDisk {
-                    inner,
-                    replay: replay.clone(),
-                });
-                Disk::from_backend(ShadowDisk {
-                    len,
-                    read_only,
-                    replay,
-                })
-            })
-            .collect(),
+        disks: main.disks.iter_mut().map(mirrored_disk).collect(),
         nets: main
             .nets
             .iter()
