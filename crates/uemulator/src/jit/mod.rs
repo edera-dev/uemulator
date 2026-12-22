@@ -261,6 +261,8 @@ mod diff_paging;
 #[cfg(test)]
 mod diff_random;
 #[cfg(test)]
+mod diff_register_direct;
+#[cfg(test)]
 mod diff_registers;
 #[cfg(test)]
 mod diff_smc;

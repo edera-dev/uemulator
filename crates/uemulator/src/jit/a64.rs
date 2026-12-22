@@ -252,7 +252,7 @@ pub(crate) struct Asm {
     /// instruction that called out: a call clobbers v16-v31, where `emit::VectorCache` keeps
     /// guest vector lanes.
     pub calls: u32,
-    /// The one instruction `write_pinned` lets through.
+    /// Inside `write_pinned`.
     pinned_write_allowed: bool,
     /// Memory no load or store may address through `[base, #offset]`: the `Cpu::gpr` slots of
     /// the pinned registers, which are stale while generated code runs (`reserve_slots`).
@@ -400,15 +400,12 @@ impl Asm {
         }
     }
 
-    /// Emits one instruction that writes a reserved register on purpose: the generator's own
-    /// guest register accesses (`Gen::store_gpr`, `Gen::write_reg`).
+    /// Lets `emit` write reserved registers: the generator's own guest register accesses
+    /// (`Gen::define_gpr`, `Gen::store_gpr`, `Gen::write_reg`).
     pub fn write_pinned(&mut self, emit: impl FnOnce(&mut Asm)) {
         self.pinned_write_allowed = true;
         emit(self);
-        assert!(
-            !self.pinned_write_allowed,
-            "write_pinned emitted no instruction"
-        );
+        self.pinned_write_allowed = false;
     }
 
     /// Appends one instruction. A write to a reserved register is a generator bug that would
@@ -430,7 +427,6 @@ impl Asm {
                 self.reserved
             );
         }
-        self.pinned_write_allowed = false;
         #[cfg(jit_profile)]
         self.roles.push(self.role);
         self.code.push(word);
@@ -694,27 +690,56 @@ impl Asm {
         );
     }
 
-    /// Loads any 64-bit constant: one `movn` when the top 48 bits are all ones, otherwise a
-    /// `movz` for the first non-zero halfword and a `movk` for each further one.
+    /// `movn wd, #imm, lsl #(16 * hw)`: the NOT of the shifted immediate in the low half, the
+    /// upper half clear.
+    pub fn movn_w(&mut self, rd: u32, imm: u32, hw: u32) {
+        self.put(
+            0x1280_0000 | hw << HW_SHIFT | (imm & 0xffff) << IMM16_SHIFT | rd,
+            Writes::Gp(rd),
+        );
+    }
+
+    /// Loads any 64-bit constant in the fewest instructions of: a `movz`, or a `movn` at either
+    /// width, for one halfword and a `movk` for each further one that the first did not already
+    /// make right, or one `orr` of a bitmask immediate.
     pub fn mov_imm(&mut self, rd: u32, v: u64) {
-        if v == 0 {
-            self.movz(rd, 0, 0);
+        const ONES: u32 = 0xffff;
+        let halfword = |hw: u32| (v >> (16 * hw)) as u32 & ONES;
+        let differing = |fill: u32, halfwords: u32| {
+            (0..halfwords)
+                .filter(|&hw| halfword(hw) != fill)
+                .count()
+                .max(1)
+        };
+        let from_zeros = differing(0, 4);
+        let from_ones = differing(ONES, 4);
+        let from_word_ones = if v >> WREG_BITS == 0 {
+            differing(ONES, 2)
+        } else {
+            usize::MAX
+        };
+        let fewest = from_zeros.min(from_ones).min(from_word_ones);
+        if fewest > 1 && self.logic_imm(0x3200_0000, rd, XZR, v, true) {
             return;
         }
-        if !v >> 16 == 0 {
-            self.movn(rd, (!v) as u32, 0);
-            return;
+        let (fill, halfwords) = if from_zeros == fewest {
+            (0, 4)
+        } else if from_word_ones == fewest {
+            (ONES, 2)
+        } else {
+            (ONES, 4)
+        };
+        let first = (0..halfwords)
+            .find(|&hw| halfword(hw) != fill)
+            .unwrap_or_default();
+        match (fill, halfwords) {
+            (0, _) => self.movz(rd, halfword(first), first),
+            (_, 2) => self.movn_w(rd, !halfword(first), first),
+            _ => self.movn(rd, !halfword(first), first),
         }
-        let mut first = true;
-        for hw in 0..4 {
-            let part = ((v >> (16 * hw)) & 0xffff) as u32;
-            if part != 0 {
-                if first {
-                    self.movz(rd, part, hw);
-                    first = false;
-                } else {
-                    self.movk(rd, part, hw);
-                }
+        for hw in first + 1..halfwords {
+            if halfword(hw) != fill {
+                self.movk(rd, halfword(hw), hw);
             }
         }
     }
@@ -746,6 +771,47 @@ impl Asm {
     pub fn add_imm_lsl12(&mut self, rd: u32, rn: u32, imm: u32) {
         const SHIFT_BY_12: u32 = 1 << 22;
         self.addsub_imm(0x1100_0000 | SHIFT_BY_12, rd, rn, imm, true);
+    }
+    /// `rd = rn + constant` at either width, leaving the flags alone. A constant that two
+    /// 12-bit immediates cannot make goes through `scratch`, which must not be `rn`.
+    pub fn add_constant(&mut self, rd: u32, rn: u32, constant: i64, scratch: u32, is64: bool) {
+        const IMM12_BITS: u32 = 12;
+        const LSL_12: u32 = 1 << 22;
+        let constant = if is64 {
+            constant
+        } else {
+            constant as i32 as i64
+        };
+        let magnitude = constant.unsigned_abs();
+        if magnitude >> (2 * IMM12_BITS) != 0 {
+            self.mov_imm(
+                scratch,
+                if is64 {
+                    constant as u64
+                } else {
+                    constant as u32 as u64
+                },
+            );
+            self.add(rd, rn, scratch, is64);
+            return;
+        }
+        let op = if constant < 0 {
+            0x5100_0000
+        } else {
+            0x1100_0000
+        };
+        let (high, low) = (
+            (magnitude >> IMM12_BITS) as u32,
+            magnitude as u32 & (IMM12_LIMIT - 1),
+        );
+        if high == 0 {
+            self.addsub_imm(op, rd, rn, low, is64);
+            return;
+        }
+        self.addsub_imm(op | LSL_12, rd, rn, high, is64);
+        if low != 0 {
+            self.addsub_imm(op, rd, rd, low, is64);
+        }
     }
     pub fn sub_imm(&mut self, rd: u32, rn: u32, imm: u32, is64: bool) {
         self.addsub_imm(0x5100_0000, rd, rn, imm, is64);
@@ -883,10 +949,10 @@ impl Asm {
 
     /// 64-bit `add rd, rn, rm, lsl #shift`.
     pub fn add_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
-        self.put(
-            0x8b00_0000 | rm << RM_SHIFT | shift << IMM6_SHIFT | rn << RN_SHIFT | rd,
-            Writes::Gp(rd),
-        );
+        self.add_lsl_sized(rd, rn, rm, shift, true);
+    }
+    pub fn add_lsl_sized(&mut self, rd: u32, rn: u32, rm: u32, shift: u32, is64: bool) {
+        self.reg3(0x0b00_0000 | shift << IMM6_SHIFT, rd, rn, rm, is64);
     }
 
     pub fn cmp(&mut self, rn: u32, rm: u32, is64: bool) {
@@ -1016,6 +1082,12 @@ impl Asm {
         self.bfm(rd, rn, (last_bit + 1 - lsb) & last_bit, width - 1, is64);
     }
 
+    /// `bfxil rd, rn, #lsb, #width`: the field of `rn` at `lsb` into the low bits of `rd`, keeping
+    /// the other bits.
+    pub fn bfxil(&mut self, rd: u32, rn: u32, lsb: u32, width: u32) {
+        self.bfm(rd, rn, lsb, lsb + width - 1, true);
+    }
+
     /// `csinc rd, xzr, xzr, !cond`: rd = cond ? 1 : 0.
     pub fn cset(&mut self, rd: u32, cond: u32) {
         self.put(
@@ -1025,10 +1097,10 @@ impl Asm {
     }
 
     pub fn csel(&mut self, rd: u32, rn: u32, rm: u32, cond: u32) {
-        self.put(
-            0x9a80_0000 | rm << RM_SHIFT | cond << COND_SHIFT | rn << RN_SHIFT | rd,
-            Writes::Gp(rd),
-        );
+        self.csel_sized(rd, rn, rm, cond, true);
+    }
+    pub fn csel_sized(&mut self, rd: u32, rn: u32, rm: u32, cond: u32, is64: bool) {
+        self.reg3(0x1a80_0000 | cond << COND_SHIFT, rd, rn, rm, is64);
     }
 
     /// Unsigned-offset load/store: the encoded immediate is `off >> scale`, so `off` must be a
@@ -1088,6 +1160,13 @@ impl Asm {
             (2, true) => 0x78a0_6800,
             _ => 0xb8a0_6800,
         };
+        self.ldst_reg(base, rt, rn, rm, Writes::Gp(rt));
+    }
+
+    /// Loads 1 or 2 bytes from `[rn + rm]`, sign-extended to 32 bits with the upper half clear
+    /// (`ldrsb`/`ldrsh` into a W register).
+    pub fn ldrs_w_r(&mut self, rt: u32, rn: u32, rm: u32, size: u8) {
+        let base = if size == 1 { 0x38e0_6800 } else { 0x78e0_6800 };
         self.ldst_reg(base, rt, rn, rm, Writes::Gp(rt));
     }
 

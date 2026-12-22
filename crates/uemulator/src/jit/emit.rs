@@ -401,6 +401,15 @@ struct LiveFlags {
     kind: FlagKind,
 }
 
+/// How a loaded value narrower than its destination fills it.
+#[derive(Clone, Copy, PartialEq)]
+enum Extension {
+    Zero,
+    /// Sign-extended to 32 bits, the upper half clear.
+    SignTo32,
+    SignTo64,
+}
+
 enum SlowAccess {
     /// A whole-instruction fallback (`exec_fallback`): the inline probe, an alignment or SSE gate
     /// check failed, so run the instruction in the interpreter, which raises the right fault.
@@ -414,10 +423,12 @@ enum SlowAccess {
     Load {
         dst: u32,
         size: u8,
-        signed: bool,
+        extension: Extension,
         stack: bool,
     },
     Store {
+        /// The register holding the value, which the slow path moves to `VALUE` for the thunk.
+        value: u32,
         size: u8,
         stack: bool,
         /// The caller still needs x0 and x1 (result and operand of a read-modify-write) after
@@ -1325,6 +1336,37 @@ impl<'a> Gen<'a> {
         self.asm.leave_role(outer);
     }
 
+    /// The register to leave a new value of guest register `reg` in: its pinned host register
+    /// (written inside `Asm::write_pinned`), or `VALUE`. Follow the write with `finish_gpr`. A
+    /// deferred flag record that names the register is stored now, so call this before any
+    /// slow path is registered (`SlowPath::flags`), and keep the first write behind everything
+    /// that can fault or that still reads the old value.
+    fn gpr_target(&mut self, reg: u8) -> u32 {
+        match pinned_host(reg) {
+            Some(host) => {
+                self.flush_flags_reading(host);
+                host
+            }
+            None => VALUE,
+        }
+    }
+
+    /// Stores what the code after `gpr_target` left in `target` when `reg` is not pinned.
+    fn finish_gpr(&mut self, reg: u8, target: u32) {
+        if pinned_host(reg).is_none() {
+            self.store_gpr(reg, target);
+        }
+    }
+
+    /// Computes guest register `reg` in place: `emit` gets the register to leave the full 64-bit
+    /// value in, which may also be one of its sources (`gpr_source`). A W-form instruction
+    /// already clears the upper half, as a 32-bit x86 one does.
+    fn define_gpr(&mut self, reg: u8, emit: impl FnOnce(&mut Asm, u32)) {
+        let target = self.gpr_target(reg);
+        self.asm.write_pinned(|asm| emit(asm, target));
+        self.finish_gpr(reg, target);
+    }
+
     /// Calls a stub or thunk in the prologue. The only way block code reaches Rust: every `Stub`
     /// spills the pinned guest registers to `Cpu` before its helper runs and reloads them after.
     fn call(&mut self, stub: Stub) {
@@ -1393,19 +1435,15 @@ impl<'a> Gen<'a> {
     /// (wrapping: a jump to a lower page is a negative offset). Plain `add`, so host flags stay
     /// live across it.
     fn rip_to(&mut self, rd: u32, rip: u64) {
-        let offset = rip as i64;
-        if (0..IMM12_LIMIT_I64).contains(&offset) {
-            self.asm.add_imm(rd, PAGE_BASE, offset as u32, true);
-        } else if offset < 0 && offset > -IMM12_LIMIT_I64 {
-            self.asm.sub_imm(rd, PAGE_BASE, (-offset) as u32, true);
-        } else {
-            self.asm.mov_imm(rd, rip);
-            self.asm.add(rd, rd, PAGE_BASE, true);
-        }
-        if self.legacy32 {
-            // EIP wraps at 4 GiB (`Cpu::branch_near`); `uxtw` leaves the host flags alone too.
-            self.asm.uxtw(rd, rd);
-        }
+        let legacy32 = self.legacy32;
+        // `rd` is a guest register's own for `lea r, [rip + n]`.
+        self.asm.write_pinned(|asm| {
+            asm.add_constant(rd, PAGE_BASE, rip as i64, rd, true);
+            if legacy32 {
+                // EIP wraps at 4 GiB (`Cpu::branch_near`); `uxtw` leaves the host flags alone too.
+                asm.uxtw(rd, rd);
+            }
+        });
     }
 
     fn set_rip(&mut self, rip: u64) {
@@ -2133,29 +2171,76 @@ impl<'a> Gen<'a> {
     /// from this load. Cost: the QEMU fork measured
     /// `ldar` at about 9x `ldapr` in load streams on Oryon and the same on Apple cores.
     fn load_acquire(&mut self, dst: u32, base: u32, size: u8) {
-        if self.rcpc {
-            self.asm.ldapr(dst, base, size);
-        } else {
-            self.asm.ldar(dst, base, size);
-        }
+        let rcpc = self.rcpc;
+        self.asm.write_pinned(|asm| {
+            if rcpc {
+                asm.ldapr(dst, base, size);
+            } else {
+                asm.ldar(dst, base, size);
+            }
+        });
     }
 
     /// Loads `size` bytes at `ADDRESS` into `dst` (zero- or sign-extended to 64 bits). The slow
     /// path preserves `ADDRESS` and the host flags but, being a call, nothing else.
     fn mem_load(&mut self, dst: u32, size: u8, signed: bool, insn_index: u32, rip: u64) {
-        self.load_access(dst, size, signed, insn_index, rip, false);
+        let extension = if signed {
+            Extension::SignTo64
+        } else {
+            Extension::Zero
+        };
+        self.load_access(dst, size, extension, insn_index, rip, false);
     }
 
     /// `mem_load` for an implicit stack access: only the slow path differs (#SS, not #GP).
     fn stack_load(&mut self, dst: u32, insn_index: u32, rip: u64) {
-        self.load_access(dst, 8, false, insn_index, rip, true);
+        self.load_access(dst, 8, Extension::Zero, insn_index, rip, true);
+    }
+
+    /// Loads `size` bytes at `ADDRESS` straight into guest register `reg` (bits 15:8 of it with
+    /// `high`), as an instruction of operand size `operand_size` writes it. A fault leaves the
+    /// register alone.
+    #[allow(clippy::too_many_arguments)]
+    fn load_to_gpr(
+        &mut self,
+        reg: u8,
+        high: bool,
+        operand_size: u8,
+        size: u8,
+        extension: Extension,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        if operand_size < 4 {
+            self.load_access(VALUE, size, extension, insn_index, rip, false);
+            self.write_reg(reg, high, operand_size, VALUE);
+            return;
+        }
+        let target = self.gpr_target(reg);
+        self.load_access(target, size, extension, insn_index, rip, false);
+        self.finish_gpr(reg, target);
+    }
+
+    /// Extends the low `size` bytes of `register` in place, as `load_access` would have.
+    fn extend_loaded(asm: &mut Asm, register: u32, size: u8, extension: Extension) {
+        let is64 = match extension {
+            Extension::Zero => return,
+            Extension::SignTo32 => false,
+            Extension::SignTo64 => true,
+        };
+        match size {
+            1 => asm.sxtb(register, register, is64),
+            2 => asm.sxth(register, register, is64),
+            4 if is64 => asm.sxtw(register, register),
+            _ => {}
+        }
     }
 
     fn load_access(
         &mut self,
         dst: u32,
         size: u8,
-        signed: bool,
+        extension: Extension,
         insn_index: u32,
         rip: u64,
         stack: bool,
@@ -2167,16 +2252,17 @@ impl<'a> Gen<'a> {
         if self.ordered_memory {
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
             self.load_acquire(dst, SCRATCH_B, size);
-            if signed {
-                match size {
-                    1 => self.asm.sxtb(dst, dst, true),
-                    2 => self.asm.sxth(dst, dst, true),
-                    4 => self.asm.sxtw(dst, dst),
-                    _ => {}
-                }
-            }
+            self.asm
+                .write_pinned(|asm| Self::extend_loaded(asm, dst, size, extension));
         } else {
-            self.asm.ldr_r(dst, ADDRESS, SCRATCH_B, size, signed);
+            self.asm.write_pinned(|asm| {
+                if extension == Extension::SignTo32 && size < 4 {
+                    asm.ldrs_w_r(dst, ADDRESS, SCRATCH_B, size);
+                } else {
+                    let signed = extension == Extension::SignTo64;
+                    asm.ldr_r(dst, ADDRESS, SCRATCH_B, size, signed);
+                }
+            });
         }
         self.asm.bind(resume);
         self.slow_paths.push(SlowPath {
@@ -2185,7 +2271,7 @@ impl<'a> Gen<'a> {
             access: SlowAccess::Load {
                 dst,
                 size,
-                signed,
+                extension,
                 stack,
             },
             insn_index,
@@ -2194,31 +2280,33 @@ impl<'a> Gen<'a> {
         });
     }
 
-    /// Stores the low `size` bytes of `VALUE` to `ADDRESS`. The slow path reads the value from
-    /// `VALUE`. A store to a page holding translated code always misses the write tag; the slow
+    /// Stores the low `size` bytes of `VALUE` to `ADDRESS`. A store to a page holding translated code always misses the write tag; the slow
     /// path then invalidates those blocks (`Cpu::code_written`) and sets `block_exit_requested`,
     /// which must be polled after the instruction (`defer_code_check`).
     fn mem_store(&mut self, size: u8, insn_index: u32, rip: u64) {
-        self.store_access(size, insn_index, rip, false);
+        self.mem_store_from(VALUE, size, insn_index, rip);
+    }
+
+    /// `mem_store` of the low bytes of `value`: a pinned guest register, xzr or a scratch register
+    /// the probe leaves alone (not `ADDRESS` or `SCRATCH_A..C`).
+    fn mem_store_from(&mut self, value: u32, size: u8, insn_index: u32, rip: u64) {
+        self.store_access_with(value, size, insn_index, rip, false, false);
     }
 
     /// `mem_store` for an implicit stack access; see `stack_load`.
     fn stack_store(&mut self, insn_index: u32, rip: u64) {
-        self.store_access(8, insn_index, rip, true);
+        self.store_access_with(VALUE, 8, insn_index, rip, true, false);
     }
 
     /// `mem_store` for a read-modify-write instruction: x0 (result) and x1 (second operand) are
     /// still wanted afterwards to record the flags, so a slow-path store keeps them.
     fn mem_store_keeping_operands(&mut self, size: u8, insn_index: u32, rip: u64) {
-        self.store_access_with(size, insn_index, rip, false, true);
-    }
-
-    fn store_access(&mut self, size: u8, insn_index: u32, rip: u64, stack: bool) {
-        self.store_access_with(size, insn_index, rip, stack, false);
+        self.store_access_with(VALUE, size, insn_index, rip, false, true);
     }
 
     fn store_access_with(
         &mut self,
+        value: u32,
         size: u8,
         insn_index: u32,
         rip: u64,
@@ -2230,15 +2318,16 @@ impl<'a> Gen<'a> {
         self.tlb_probe(size, TLB_TAG_WRITE_OFFSET, entry);
         if self.ordered_memory {
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
-            self.asm.stlr(VALUE, SCRATCH_B, size);
+            self.asm.stlr(value, SCRATCH_B, size);
         } else {
-            self.asm.str_r(VALUE, ADDRESS, SCRATCH_B, size);
+            self.asm.str_r(value, ADDRESS, SCRATCH_B, size);
         }
         self.asm.bind(resume);
         self.slow_paths.push(SlowPath {
             entry,
             resume,
             access: SlowAccess::Store {
+                value,
                 size,
                 stack,
                 preserve,
@@ -2689,27 +2778,34 @@ impl<'a> Gen<'a> {
                 SlowAccess::Load {
                     dst,
                     size,
-                    signed,
+                    extension,
                     stack,
                 } => {
                     let thunk = if stack {
                         self.addrs.load_stack
-                    } else if signed && size < 8 {
+                    } else if extension != Extension::Zero && size < 8 {
                         self.addrs.load_signed[size_index(size)]
                     } else {
                         self.addrs.load[size_index(size)]
                     };
                     self.call(thunk);
-                    if dst != 0 {
-                        self.asm.mov(dst, 0);
+                    // The thunk sign-extends to 64 bits.
+                    if extension == Extension::SignTo32 {
+                        self.asm.write_pinned(|asm| asm.uxtw(dst, 0));
+                    } else if dst != 0 {
+                        self.asm.write_pinned(|asm| asm.mov(dst, 0));
                     }
                 }
                 SlowAccess::Store {
+                    value,
                     size,
                     stack,
                     preserve,
                     code_check,
                 } => {
+                    if value != VALUE {
+                        self.asm.mov(VALUE, value);
+                    }
                     let thunk = if stack {
                         self.addrs.store_stack
                     } else if preserve {
@@ -3049,6 +3145,118 @@ impl<'a> Gen<'a> {
         if high {
             self.asm.ubfx(rd, rd, HIGH_BYTE_SHIFT, 8, true);
         }
+    }
+
+    /// A register whose low bits are guest register `reg`, or its bits 15:8 with `high`: the
+    /// pinned host register itself where it can be, else `scratch`. The bits above the operand
+    /// are whatever the register holds, as for `read_reg`.
+    fn reg_source(&mut self, reg: u8, high: bool, scratch: u32) -> u32 {
+        let source = self.gpr_source(reg, scratch);
+        if !high {
+            return source;
+        }
+        self.asm.ubfx(scratch, source, HIGH_BYTE_SHIFT, 8, true);
+        scratch
+    }
+
+    /// `mov` between registers at `size` bytes. No flags change.
+    fn move_register(&mut self, dst: (u8, bool), src: (u8, bool), size: u8) {
+        let ((dst_reg, dst_high), (src_reg, src_high)) = (dst, src);
+        match size {
+            8 if dst_reg == src_reg => {}
+            8 => {
+                let source = self.gpr_source(src_reg, VALUE);
+                self.store_gpr(dst_reg, source);
+            }
+            4 => {
+                let source = self.gpr_source(src_reg, VALUE);
+                self.define_gpr(dst_reg, |asm, rd| asm.uxtw(rd, source));
+            }
+            _ => {
+                if let (true, false, Some(host)) = (src_high, dst_high, pinned_host(dst_reg)) {
+                    let source = self.gpr_source(src_reg, VALUE);
+                    self.flush_flags_reading(host);
+                    self.asm
+                        .write_pinned(|asm| asm.bfxil(host, source, HIGH_BYTE_SHIFT, 8));
+                    return;
+                }
+                let source = self.reg_source(src_reg, src_high, VALUE);
+                self.write_reg(dst_reg, dst_high, size, source);
+            }
+        }
+    }
+
+    /// A register holding `immediate`: xzr for zero, else `scratch`.
+    fn immediate_source(&mut self, immediate: u64, scratch: u32) -> u32 {
+        if immediate == 0 {
+            return XZR;
+        }
+        self.asm.mov_imm(scratch, immediate);
+        scratch
+    }
+
+    /// `mov r, imm` at `size` bytes, `immediate` truncated to them.
+    fn move_immediate(&mut self, reg: u8, high: bool, size: u8, immediate: u64) {
+        if size >= 4 {
+            self.define_gpr(reg, |asm, rd| asm.mov_imm(rd, immediate));
+        } else if let (2, Some(host)) = (size, pinned_host(reg)) {
+            self.flush_flags_reading(host);
+            self.asm
+                .write_pinned(|asm| asm.movk(host, immediate as u32, 0));
+        } else {
+            let source = self.immediate_source(immediate, VALUE);
+            self.write_reg(reg, high, size, source);
+        }
+    }
+
+    /// `lea`: the address arithmetic at the operand size, straight into the destination. The
+    /// segment base is not part of it.
+    fn lea(&mut self, insn: &Insn, next_rip: u64) {
+        let is64 = insn.opsize == 8;
+        if insn.rip_rel {
+            let target = self.gpr_target(insn.reg);
+            self.rip_to(target, next_rip.wrapping_add(insn.disp as u64));
+            if !is64 {
+                self.asm.write_pinned(|asm| asm.uxtw(target, target));
+            }
+            self.finish_gpr(insn.reg, target);
+            return;
+        }
+        // Both are read by the first instruction that writes the destination, which may be one of
+        // them.
+        let base = (insn.base != NO_REG).then(|| self.gpr_source(insn.base, ADDRESS));
+        let index = (insn.index != NO_REG).then(|| self.gpr_source(insn.index, SCRATCH_A));
+        let (scale, displacement) = (insn.scale as u32, insn.disp);
+        self.define_gpr(insn.reg, |asm, rd| {
+            let sum = match (base, index) {
+                (Some(base), Some(index)) => {
+                    asm.add_lsl_sized(rd, base, index, scale, is64);
+                    rd
+                }
+                (None, Some(index)) if scale != 0 => {
+                    asm.lsl_imm_sized(rd, index, scale, is64);
+                    rd
+                }
+                (Some(only), None) | (None, Some(only)) if displacement != 0 => only,
+                (Some(only), None) | (None, Some(only)) => {
+                    // Also `lea eax, [rax]`, which clears the upper half.
+                    if is64 {
+                        asm.mov(rd, only);
+                    } else {
+                        asm.uxtw(rd, only);
+                    }
+                    return;
+                }
+                (None, None) => {
+                    let mask = if is64 { u64::MAX } else { u32::MAX as u64 };
+                    asm.mov_imm(rd, displacement as u64 & mask);
+                    return;
+                }
+            };
+            if displacement != 0 {
+                asm.add_constant(rd, sum, displacement, SCRATCH_B, is64);
+            }
+        });
     }
 
     /// Writes the low `size` bytes of `rs` to register `reg`: 1 and 2 byte operands merge into
@@ -6194,9 +6402,8 @@ impl<'a> Gen<'a> {
             // bswap r32 / r64 (the 16-bit form is undefined and stays in the interpreter)
             0x1c8..=0x1cf if wide_operand => {
                 let reg = opcode_register(&insn);
-                self.load_gpr(VALUE, reg);
-                self.asm.rev(VALUE, VALUE, operand_size == 8);
-                self.store_gpr(reg, VALUE);
+                let source = self.gpr_source(reg, VALUE);
+                self.define_gpr(reg, |asm, rd| asm.rev(rd, source, operand_size == 8));
             }
             // xchg r8, r8 (86 register form), high bytes included
             0x86 if !is_memory && !insn.lock => {
@@ -6377,38 +6584,32 @@ impl<'a> Gen<'a> {
             // mov r/m8,r8 (88), r/m,r (89), r8,r/m8 (8a), r,r/m (8b)
             0x88..=0x8b if plain => {
                 let size = if insn.op & 1 == 0 { 1 } else { operand_size };
-                if insn.op < 0x8a {
-                    // store, or register to register
-                    let (src_reg, src_high) = Self::named_register(&insn, insn.reg, size);
-                    self.read_reg(VALUE, src_reg, src_high);
-                    match Self::rm_dst(&insn, size) {
-                        Dst::Mem => {
-                            self.effective_address(&insn, next_rip, ADDRESS);
-                            self.mem_store(size, insn_index, rip);
-                            is_store = true;
-                        }
-                        Dst::Reg(reg, high) => {
-                            if size == 4 {
-                                self.asm.uxtw(VALUE, VALUE);
-                            }
-                            self.write_reg(reg, high, size, VALUE);
-                        }
-                    }
+                let named = Self::named_register(&insn, insn.reg, size);
+                let store = insn.op < 0x8a;
+                if !is_memory {
+                    let other = Self::named_register(&insn, insn.rm, size);
+                    let (dst, src) = if store {
+                        (other, named)
+                    } else {
+                        (named, other)
+                    };
+                    self.move_register(dst, src, size);
+                } else if store {
+                    let value = self.reg_source(named.0, named.1, VALUE);
+                    self.effective_address(&insn, next_rip, ADDRESS);
+                    self.mem_store_from(value, size, insn_index, rip);
+                    is_store = true;
                 } else {
-                    let (dst_reg, dst_high) = Self::named_register(&insn, insn.reg, size);
-                    match Self::rm_src(&insn, size) {
-                        Src::Reg(reg, high) => {
-                            self.read_reg(VALUE, reg, high);
-                            if size == 4 {
-                                self.asm.uxtw(VALUE, VALUE);
-                            }
-                        }
-                        _ => {
-                            self.effective_address(&insn, next_rip, ADDRESS);
-                            self.mem_load(VALUE, size, false, insn_index, rip);
-                        }
-                    }
-                    self.write_reg(dst_reg, dst_high, size, VALUE);
+                    self.effective_address(&insn, next_rip, ADDRESS);
+                    self.load_to_gpr(
+                        named.0,
+                        named.1,
+                        size,
+                        size,
+                        Extension::Zero,
+                        insn_index,
+                        rip,
+                    );
                 }
             }
             // group 11 /0: mov r/m8, imm8 (c6) and mov r/m, imm (c7)
@@ -6418,22 +6619,18 @@ impl<'a> Gen<'a> {
                 match Self::rm_dst(&insn, size) {
                     Dst::Mem => {
                         self.effective_address(&insn, next_rip, ADDRESS);
-                        self.asm.mov_imm(VALUE, immediate);
-                        self.mem_store(size, insn_index, rip);
+                        let value = self.immediate_source(immediate, VALUE);
+                        self.mem_store_from(value, size, insn_index, rip);
                         is_store = true;
                     }
-                    Dst::Reg(reg, high) => {
-                        self.asm.mov_imm(VALUE, immediate);
-                        self.write_reg(reg, high, size, VALUE);
-                    }
+                    Dst::Reg(reg, high) => self.move_immediate(reg, high, size, immediate),
                 }
             }
             // mov r8, imm8 and mov r, imm32/imm64
             0xb0..=0xbf if plain => {
                 let size = if insn.op < 0xb8 { 1 } else { operand_size };
                 let (reg, high) = Self::named_register(&insn, opcode_register(&insn), size);
-                self.asm.mov_imm(VALUE, Self::immediate_for(size, insn.imm));
-                self.write_reg(reg, high, size, VALUE);
+                self.move_immediate(reg, high, size, Self::immediate_for(size, insn.imm));
             }
             // setcc r/m8
             0x190..=0x19f if plain => {
@@ -6546,24 +6743,22 @@ impl<'a> Gen<'a> {
             }
             // cdqe / cwde
             0x98 if wide_operand => {
-                self.load_gpr(VALUE, 0);
-                if operand_size == 8 {
-                    self.asm.sxtw(VALUE, VALUE);
-                } else {
-                    self.asm.sxth(VALUE, VALUE, false);
-                }
-                self.store_gpr(0, VALUE);
+                let source = self.gpr_source(RAX, VALUE);
+                self.define_gpr(RAX, |asm, rd| {
+                    if operand_size == 8 {
+                        asm.sxtw(rd, source);
+                    } else {
+                        asm.sxth(rd, source, false);
+                    }
+                });
             }
             // cqo / cdq: rdx (edx, zero-extended) gets the sign of rax (eax)
             0x99 if wide_operand => {
-                self.load_gpr(VALUE, 0);
-                self.asm.asr_imm_sized(
-                    VALUE,
-                    VALUE,
-                    8 * operand_size as u32 - 1,
-                    operand_size == 8,
-                );
-                self.store_gpr(2, VALUE);
+                let source = self.gpr_source(RAX, VALUE);
+                let sign_bit = 8 * operand_size as u32 - 1;
+                self.define_gpr(RDX, |asm, rd| {
+                    asm.asr_imm_sized(rd, source, sign_bit, operand_size == 8)
+                });
             }
             // movs, cmps, stos, lods and scas without a rep prefix in 32-bit code, and in 64-bit
             // code without FS or GS
@@ -6595,11 +6790,7 @@ impl<'a> Gen<'a> {
                 if has_segment_base(&insn) && !self.legacy32 {
                     return false;
                 }
-                self.effective_address(&insn, next_rip, ADDRESS);
-                if operand_size == 4 {
-                    self.asm.uxtw(ADDRESS, ADDRESS);
-                }
-                self.store_gpr(insn.reg, ADDRESS);
+                self.lea(&insn, next_rip);
             }
             // movsxd r64, r/m32 (REX.W only)
             0x63 if operand_size == 8
@@ -6610,12 +6801,11 @@ impl<'a> Gen<'a> {
             {
                 if is_memory {
                     self.effective_address(&insn, next_rip, ADDRESS);
-                    self.mem_load(VALUE, 4, true, insn_index, rip);
+                    self.load_to_gpr(insn.reg, false, 8, 4, Extension::SignTo64, insn_index, rip);
                 } else {
-                    self.load_gpr(VALUE, insn.rm);
-                    self.asm.sxtw(VALUE, VALUE);
+                    let source = self.gpr_source(insn.rm, VALUE);
+                    self.define_gpr(insn.reg, |asm, rd| asm.sxtw(rd, source));
                 }
-                self.store_gpr(insn.reg, VALUE);
             }
             // movzx/movsx r, r/m8 and r/m16 (0f b6, 0f b7, 0f be, 0f bf); a 16-bit destination
             // (66) keeps bits 63:16
@@ -6626,23 +6816,40 @@ impl<'a> Gen<'a> {
                 let signed = insn.op >= 0x1b8;
                 if is_memory {
                     self.effective_address(&insn, next_rip, ADDRESS);
-                    self.mem_load(VALUE, source_size, signed, insn_index, rip);
+                    let extension = match (signed, operand_size) {
+                        (false, _) => Extension::Zero,
+                        (true, 8) => Extension::SignTo64,
+                        (true, _) => Extension::SignTo32,
+                    };
+                    self.load_to_gpr(
+                        insn.reg,
+                        false,
+                        operand_size,
+                        source_size,
+                        extension,
+                        insn_index,
+                        rip,
+                    );
                 } else {
-                    // Without REX, byte registers 4..7 are ah, ch, dh and bh: `read_reg` brings
-                    // bits 15:8 down, already zero-extended.
+                    // Without REX, byte registers 4..7 are ah, ch, dh and bh.
                     let (source, high) = Self::named_register(&insn, insn.rm, source_size);
-                    self.read_reg(VALUE, source, high);
-                    match (source_size, signed) {
-                        (1, false) => self.asm.uxtb(VALUE, VALUE),
-                        (2, false) => self.asm.uxth(VALUE, VALUE),
-                        (1, true) => self.asm.sxtb(VALUE, VALUE, true),
-                        _ => self.asm.sxth(VALUE, VALUE, true),
+                    let source = self.gpr_source(source, VALUE);
+                    let lsb = if high { HIGH_BYTE_SHIFT } else { 0 };
+                    let last_bit = lsb + 8 * source_size as u32 - 1;
+                    let extend = |asm: &mut Asm, rd: u32| {
+                        if signed {
+                            asm.sbfm(rd, source, lsb, last_bit, operand_size == 8);
+                        } else {
+                            asm.ubfm(rd, source, lsb, last_bit, false);
+                        }
+                    };
+                    if operand_size == 2 {
+                        extend(&mut self.asm, VALUE);
+                        self.write_reg(insn.reg, false, 2, VALUE);
+                    } else {
+                        self.define_gpr(insn.reg, extend);
                     }
                 }
-                if operand_size == 4 {
-                    self.asm.uxtw(VALUE, VALUE);
-                }
-                self.write_reg(insn.reg, false, operand_size, VALUE);
             }
             // BMI1/BMI2 (VEX.LZ, map 0f38): shlx/shrx/sarx f7 with 66/F2/F3, bzhi f5, andn f2,
             // the blsr/blsmsk/blsi group f3, mulx f6 and bextr f7, and rorx (map 0f3a f0). pdep
@@ -10698,6 +10905,52 @@ mod tests {
         store_stack: Stub::DUMMY,
     };
 
+    /// How many host instructions the middle of a block spends on the instruction `bytes`.
+    #[track_caller]
+    fn host_instructions(bytes: &[u8]) -> usize {
+        let insns = [crate::cpu::decode::decode(bytes).unwrap()];
+        let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
+        generator.joins = vec![None];
+        assert!(generator.try_inline(0, 0, bytes.len() as u64));
+        generator.asm.code.len()
+    }
+
+    /// The register forms that are one instruction on both machines stay one.
+    #[test]
+    fn register_moves_are_one_instruction() {
+        let forms: [(&str, &[u8]); 26] = [
+            ("mov rax, rcx", &[0x48, 0x89, 0xc8]),
+            ("mov eax, ecx", &[0x89, 0xc8]),
+            ("mov ax, cx", &[0x66, 0x89, 0xc8]),
+            ("mov al, cl", &[0x88, 0xc8]),
+            ("mov ah, cl", &[0x88, 0xcc]),
+            ("mov al, ch", &[0x88, 0xe8]),
+            ("mov eax, 5", &[0xb8, 5, 0, 0, 0]),
+            ("mov eax, -2", &[0xb8, 0xfe, 0xff, 0xff, 0xff]),
+            ("mov rax, -2", &[0x48, 0xc7, 0xc0, 0xfe, 0xff, 0xff, 0xff]),
+            ("mov ax, 0x1234", &[0x66, 0xb8, 0x34, 0x12]),
+            ("mov al, 0", &[0xb0, 0]),
+            ("movzx eax, cl", &[0x0f, 0xb6, 0xc1]),
+            ("movzx eax, ch", &[0x0f, 0xb6, 0xc5]),
+            ("movzx eax, cx", &[0x0f, 0xb7, 0xc1]),
+            ("movsx eax, cl", &[0x0f, 0xbe, 0xc1]),
+            ("movsx rax, cx", &[0x48, 0x0f, 0xbf, 0xc1]),
+            ("movsxd rax, ecx", &[0x48, 0x63, 0xc1]),
+            ("cdqe", &[0x48, 0x98]),
+            ("cwde", &[0x98]),
+            ("cqo", &[0x48, 0x99]),
+            ("cdq", &[0x99]),
+            ("bswap eax", &[0x0f, 0xc8]),
+            ("lea eax, [rcx + rdx*4]", &[0x8d, 0x04, 0x91]),
+            ("lea rax, [rcx - 8]", &[0x48, 0x8d, 0x41, 0xf8]),
+            ("lea eax, [rcx*8 + 0]", &[0x8d, 0x04, 0xcd, 0, 0, 0, 0]),
+            ("lea rax, [rip + 16]", &[0x48, 0x8d, 0x05, 0x10, 0, 0, 0]),
+        ];
+        for (name, bytes) in forms {
+            assert_eq!(host_instructions(bytes), 1, "{name}");
+        }
+    }
+
     /// What another branch's lowering would do by mistake: use a pinned host register as scratch.
     #[test]
     #[should_panic(expected = "reserved for a guest register")]
@@ -10918,8 +11171,11 @@ mod tests {
 
     #[test]
     fn rip_to_needs_more_than_one_instruction_beyond_a_page() {
-        for offset in [4096i64, -4096, 0x12_3456, i64::MAX, i64::MIN] {
+        for offset in [4097i64, -4097, 0x12_3456, i64::MAX, i64::MIN] {
             assert!(rip_to_result(0, offset as u64).1 > 1, "offset {offset}");
+        }
+        for whole_pages in [4096i64, -4096, 0xff_f000, -0xff_f000] {
+            assert_eq!(rip_to_result(0, whole_pages as u64).1, 1);
         }
     }
 
