@@ -195,6 +195,7 @@ const TLB_ACTIVE_BASE_OFFSET: u32 = offset_of!(Cpu, tlb_active_base) as u32;
 const TASK_PRIORITY_ADDRESS_OFFSET: u32 = offset_of!(Cpu, task_priority_address) as u32;
 const KGSBASE_OFFSET: u32 = offset_of!(Cpu, kgsbase) as u32;
 const CPL_OFFSET: u32 = offset_of!(Cpu, cpl) as u32;
+const BLOCK_EXIT_REQUESTED_OFFSET: u32 = offset_of!(Cpu, block_exit_requested) as u32;
 /// `Cpu::tlb_holds_ac_translations`: inline `clac` hands over to the interpreter while
 /// it is set, which empties those TLB entries once AC is clear (`Cpu::forget_ac_translations`).
 const TLB_HOLDS_AC_OFFSET: u32 = offset_of!(Cpu, tlb_holds_ac_translations) as u32;
@@ -4674,12 +4675,20 @@ impl<'a> Gen<'a> {
 
     /// Self-modifying code: after a store that may have invalidated this very block, stop before
     /// the next instruction. The store itself retired, so the exit counts `insn_index + 1`. Also
-    /// stops, for nothing but no harm, when the event deadline has passed.
+    /// stops, for nothing but no harm, when the event deadline has passed. Not for an instruction
+    /// that opens an interrupt shadow (`sti`).
     fn smc_check(&mut self, insn_index: u32, next_rip: u64) {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::CodeCheck);
-        let exit = self.asm.label();
+        let exit = self.exit_after(insn_index, next_rip);
         self.asm.branch_if_bit_clear(ICOUNT, ICOUNT_SIGN_BIT, exit);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
+    }
+
+    /// An out-of-line exit to the run loop with instruction `insn_index` retired.
+    fn exit_after(&mut self, insn_index: u32, next_rip: u64) -> Label {
+        let exit = self.asm.label();
         self.smc_exits.push((
             exit,
             insn_index,
@@ -4687,8 +4696,7 @@ impl<'a> Gen<'a> {
             self.pending_flags,
             self.vector_cache.lanes,
         ));
-        #[cfg(jit_profile)]
-        self.asm.leave_role(outer);
+        exit
     }
 
     /// `smc_check` for the instruction just lowered, whose slow paths are those from `first_slow`
@@ -8690,8 +8698,12 @@ impl<'a> Gen<'a> {
         self.asm.mov_imm(1, if last { STI_ENDS_BLOCK } else { 0 });
         self.asm.mov(0, CPU);
         self.call(self.addrs.sti);
+        // Not `smc_check`: that also leaves at the event deadline, where the helper may have opened
+        // no shadow, and the run loop would take the timer interrupt before the next instruction.
+        self.asm.ldrb(VALUE, CPU, BLOCK_EXIT_REQUESTED_OFFSET);
+        let exit = self.exit_after(insn_index, next_rip);
+        self.asm.cbnz(VALUE, exit, false);
         self.asm.bind(resume);
-        self.smc_check(insn_index, next_rip);
         self.live = None;
     }
 

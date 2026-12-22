@@ -563,6 +563,31 @@ fn sti_at_the_end_of_a_block_leaves_the_shadow_open() {
     assert!(!h.cpu.halted);
 }
 
+/// The same when the event deadline passes at the `sti`: the events it is there for include the
+/// timer interrupt the shadow holds back.
+#[test]
+fn a_deadline_passed_at_sti_does_not_close_the_shadow() {
+    // nop; sti; hlt
+    let code = [0x90, 0xfb, HLT];
+    let shadowed = CODE_BASE + 2;
+    for instructions_left in 0..=code.len() as u64 {
+        let mut h = Harness::new(&code);
+        if !h.enable_jit() {
+            return;
+        }
+        h.cpu.eflags = RESERVED_ONE;
+        h.cpu.next_event = h.cpu.icount + instructions_left;
+        h.cpu.icount += 1;
+        h.cpu.dispatch_step().unwrap();
+        assert!(
+            h.cpu.halted || h.cpu.rip == shadowed && h.cpu.interrupt_shadow,
+            "{instructions_left} left: stopped at {:#x}, shadow {}",
+            h.cpu.rip,
+            h.cpu.interrupt_shadow
+        );
+    }
+}
+
 #[test]
 fn a_trap_flag_loaded_on_the_way_out_traps_after_one_instruction() {
     // sysretq with TF traps before the first user instruction, iretq after it.
