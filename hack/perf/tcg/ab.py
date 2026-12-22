@@ -11,9 +11,13 @@ host that slows down over a run does not always slow the same build. The `range`
 Four copies of one binary, six rounds each on a quiet M5 Max: medians up to 5% apart, the fastest
 rounds' cycles 1 to 3%, and the lowest instruction counts 0.03%. Two rounds of times say nothing.
 
+Every boot has the guest at the same addresses (run.py's FIXED_LAYOUT), so run.py's times, with them
+random, are not comparable with these.
+
 --counters (macOS) adds tables of the host instructions and cycles the emulator retired in each row,
-in billions. The instructions hold on a busy machine and need one or two rounds; times and cycles
-need it to themselves: run under `hack/perf/lock.py quiet --`.
+in billions. The instructions hold on a busy machine, but they are not exact: the guest's clock is the
+host's, so timer interrupts and what they interrupt differ from boot to boot. Use the range column to
+tell a change from that. Times and cycles need the machine to themselves: run under `hack/perf/lock.py quiet --`.
 
 env: IMAGE (default target/tcg-bench)."""
 import argparse
@@ -56,7 +60,7 @@ def main():
     if len(builds) < 2 or any(len(build) != 2 for build in builds):
         parser.error("give at least two NAME=BINARY")
 
-    base = "console=ttyS0 quiet"
+    base = f"console=ttyS0 quiet {bench.FIXED_LAYOUT}"
     suite = f"{base} bench.mode=all bench.ia32cap={bench.IA32CAP}" + (f" bench.only={args.only}" if args.only else "")
     samples = {name: {} for name, _ in builds}
     instructions, cycles = ({name: {} for name, _ in builds} for _ in range(2))

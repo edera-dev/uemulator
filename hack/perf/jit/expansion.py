@@ -3,18 +3,25 @@
 hack/perf/tcg/image.py built (docs/plans/49-jit-one-to-one.md).
 
     cargo build --release -p uemulator-cli --features jit-profile
-    hack/perf/jit/expansion.py [--only ROW] [--binary UEMU] [--save FILE] [--load FILE]
+    hack/perf/jit/expansion.py [--only ROW] [--binary UEMU] [--repeat N] [--save FILE] [--load FILE]
         [--against FILE] [--forms 40] [--blocks 0] [--grep REGEX]
 
 Boots the guest once for the benchmark row and once for `bench.only=none` (boot and making the
 corpus, about 11.7G guest instructions), and prints the difference: guest instructions by form,
 with executions, host instructions each, and what those are for (`Role` in jit/profile.rs), then
 the out-of-line exits. `--blocks N` adds the N costliest blocks, guest and host code side by side.
-The `none` run is kept beside the binary as BINARY.none until the binary changes.
+The `none` runs are kept beside the binary as BINARY.none until the binary changes.
 `--save` keeps the row's profile and `--against` compares with one saved from another build.
 
-Counts are exact and the same on a busy machine. They cover block code only, and count every
-instruction emitted for a guest one, run or jumped over (jit/profile.rs)."""
+Counts need no quiet machine, but they are not exact. The guest's clock is the host's, so timer
+interrupts and scheduling differ from boot to boot, and with them a row's guest instructions and what
+they cost. `--repeat N` boots N times (and `none` N times) and gives the median and range of host per
+guest instruction; the tables are the median run's. Do that before believing a small difference, or
+one in a form or exit the change does not touch. The guest's addresses are the same in every boot
+(FIXED_LAYOUT in ../tcg/run.py); files saved before that was so do not compare.
+
+Counts cover block code only, and every instruction emitted for a guest one, run or jumped over
+(jit/profile.rs)."""
 import argparse
 import collections
 import json
@@ -32,9 +39,13 @@ LLVM_MC = next((path for path in ("/opt/homebrew/opt/llvm/bin/llvm-mc", "/usr/lo
 TIMEOUT = 1800
 
 
+def command_line(only):
+    return f"console=ttyS0 quiet {bench.FIXED_LAYOUT} bench.mode=all bench.ia32cap={bench.IA32CAP} bench.only={only}"
+
+
 def profile(binary, only):
     bench.UEMU = binary
-    command = bench.uemu_command(f"console=ttyS0 quiet bench.mode=all bench.ia32cap={bench.IA32CAP} bench.only={only}", False, "")
+    command = bench.uemu_command(command_line(only), False, "")
     result = subprocess.run(command + ["--debug"], stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
     rows, roles, blocks = {}, [], {}
     for line in (result.stdout + result.stderr).decode(errors="replace").splitlines():
@@ -59,18 +70,30 @@ def profile(binary, only):
     return {"roles": roles, "rows": rows, "blocks": blocks}
 
 
-def baseline(binary):
+def baselines(binary, count):
     path = binary + ".none"
-    stamp = os.stat(binary).st_mtime
+    key = {"stamp": os.stat(binary).st_mtime, "command_line": command_line("none")}
+    profiles = []
     if os.path.exists(path):
         with open(path) as f:
             saved = json.load(f)
-        if saved["stamp"] == stamp:
-            return saved["profile"]
-    result = profile(binary, "none")
-    with open(path, "w") as f:
-        json.dump({"stamp": stamp, "profile": result}, f)
-    return result
+        if saved.get("key") == key:
+            profiles = saved["profiles"]
+    if len(profiles) < count:
+        profiles += [profile(binary, "none") for _ in range(count - len(profiles))]
+        with open(path, "w") as f:
+            json.dump({"key": key, "profiles": profiles}, f)
+    return profiles[:count]
+
+
+def measure(binary, only, count):
+    """The run with the median host per guest instruction of `count`, and all of theirs in `ratios`."""
+    results = [profile(binary, only) for _ in range(count)]
+    if only != "none":
+        results = [subtract(result, none) for result, none in zip(results, baselines(binary, count))]
+    results.sort(key=ratio)
+    return results[(count - 1) // 2] | {"ratios": [ratio(result) for result in results],
+                                        "command_line": command_line(only)}
 
 
 def subtract(row, none):
@@ -136,9 +159,21 @@ def totals(result):
     return guest, sum(values[1] for values in result["rows"].values())
 
 
+def ratio(result):
+    guest, host = totals(result)
+    return host / guest
+
+
+def spread(result):
+    ratios = result.get("ratios", [ratio(result)])
+    if len(ratios) == 1:
+        return f"{ratios[0]:.3f} (one run)"
+    return f"{ratio(result):.3f} (median of {len(ratios)}, {min(ratios):.3f} to {max(ratios):.3f})"
+
+
 def print_summary(result, forms):
     guest, host = totals(result)
-    print(f"guest instructions {guest / 1e9:.3f}G, host instructions in blocks {host / 1e9:.3f}G: {host / guest:.2f} per guest instruction\n")
+    print(f"guest instructions {guest / 1e9:.3f}G, host instructions in blocks {host / 1e9:.3f}G: {spread(result)} per guest instruction\n")
     roles = collections.Counter()
     for values in result["rows"].values():
         for name, value in zip(result["roles"], values[2:]):
@@ -154,8 +189,10 @@ def print_summary(result, forms):
 
 
 def print_comparison(result, other, forms):
-    (guest, host), (old_guest, old_host) = totals(result), totals(other)
-    print(f"host per guest instruction: {old_host / old_guest:.3f} -> {host / guest:.3f}\n")
+    if result.get("command_line") != other.get("command_line"):
+        print("expansion: the two runs had different guest command lines (or one was saved by an older "
+              "expansion.py), so their counts do not compare", file=sys.stderr)
+    print(f"host per guest instruction: {spread(other)} -> {spread(result)}\n")
     print("| guest form or exit | executions (M) | host each before | after | saved (M) |\n|---|---:|---:|---:|---:|")
     changes = []
     for name in set(result["rows"]) | set(other["rows"]):
@@ -170,6 +207,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", default="cpu-int")
     parser.add_argument("--binary", default=bench.UEMU)
+    parser.add_argument("--repeat", type=int, default=1, metavar="N", help="boot N times and report the median and range")
     parser.add_argument("--save")
     parser.add_argument("--load")
     parser.add_argument("--against")
@@ -177,13 +215,13 @@ def main():
     parser.add_argument("--blocks", type=int, default=0)
     parser.add_argument("--grep", help="only blocks with a guest instruction matching this")
     args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat needs at least 1")
     if args.load:
         with open(args.load) as f:
             result = json.load(f)
     else:
-        result = profile(args.binary, args.only)
-        if args.only != "none":
-            result = subtract(result, baseline(args.binary))
+        result = measure(args.binary, args.only, args.repeat)
     if args.save:
         with open(args.save, "w") as f:
             json.dump(result, f)

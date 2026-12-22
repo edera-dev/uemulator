@@ -42,6 +42,10 @@ MEMORY_MIB = 1024
 # word: VBMI (1), VBMI2 (6), VPCLMULQDQ (10), VNNI (11), BITALG (12), VPOPCNTDQ (14). What QEMU's
 # `-cpu max` lacks and uemulator's model has; VAES both offer and stays.
 IA32CAP = ":~0x5C42D0230000"
+# The same addresses in every boot, for comparing builds (ab.py, ../jit/expansion.py). With them
+# random, a boot now and then has the stack frame of a hot function across a page boundary, where the
+# JIT stores the registers it saves one by one: 7 million times for gzip's `longest_match` on the corpus.
+FIXED_LAYOUT = "nokaslr norandmaps"
 RUN_TIMEOUT = 3600
 BOOT_TIMEOUT = 300
 

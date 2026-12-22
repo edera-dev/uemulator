@@ -11,7 +11,7 @@ The locks are flocks in the git directory all worktrees share, so a killed comma
 own. `quiet` is ended after --limit seconds, since everyone else is waiting for it.
 
 Only times and cycles need `quiet`. Host instruction counts (ab.py --counters,
-hack/perf/jit/expansion.py) are the same on a busy machine: run those as `work`.
+hack/perf/jit/expansion.py) do not depend on how busy the machine is: run those as `work`.
 
 env: PERF_LOCK_DIR (default GIT_COMMON_DIR/perf-lock), WORK_SLOTS (default 4)."""
 import argparse
