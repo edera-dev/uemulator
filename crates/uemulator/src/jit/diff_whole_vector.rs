@@ -145,6 +145,39 @@ fn every_immediate_of_pshufd_palignr_and_sha1rnds4() {
     }
 }
 
+/// The destination of a shuffle can be what it reads: an insert after a rearrangement in place
+/// must not take an element the rearrangement overwrote (`Gen::shuffle_bytes`).
+#[test]
+fn every_immediate_of_a_shuffle_in_place() {
+    for (p66, map, opcode) in [
+        (true, None, 0x70),           // pshufd
+        (false, None, 0xc6),          // shufps
+        (true, Some(MAP_0F3A), 0x0f), // palignr
+    ] {
+        for imm in 0..=255u8 {
+            let code = [
+                register_form(p66, map, opcode, 3, 3, Some(imm)),
+                register_form(p66, map, opcode, 1, 2, Some(imm)),
+            ]
+            .concat();
+            check_with(&with_hlt(code), sse_setup);
+        }
+    }
+}
+
+/// The three-operand form, whose destination can be the second source alone.
+#[test]
+fn every_immediate_of_vshufps_into_its_second_source() {
+    for imm in 0..=255u8 {
+        // vshufps xmm2, xmm1, xmm2, imm; hlt
+        check_with(&[0xc5, 0xf0, 0xc6, 0xd2, imm, HLT], |harness| {
+            sse_setup(harness);
+            harness.cpu.cr4 |= CR4_OSXSAVE;
+            harness.cpu.xcr0 = XCR0_SUPPORTED;
+        });
+    }
+}
+
 /// sha1rnds4 xmm0, [rbx], 1; sha1nexte xmm1, [rbx+16]; sha1msg1 xmm2, [rbx+32]
 /// sha1msg2 xmm3, [rbx+48]; sha256rnds2 xmm4, [rbx+64]; sha256msg1 xmm9, [rbx+80]
 /// sha256msg2 xmm10, [rbx+96]; pshufd xmm11, [rbx+112], 0x39; palignr xmm12, [rbx+128], 4

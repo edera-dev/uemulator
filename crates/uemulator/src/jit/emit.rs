@@ -10628,8 +10628,9 @@ impl<'a> Gen<'a> {
             let mut built = out;
             if from_register == out && !keeps {
                 // The permute overwrites what the insert reads, but may have put it elsewhere.
+                let bytes = |index: u32| &table[(index as usize) << size..][..1 << size];
                 let copy = (0..XMM_SIZE >> size)
-                    .find(|&other| other != element && table[(other as usize) << size] == from);
+                    .find(|&other| other != element && bytes(other) == bytes(element));
                 match copy {
                     Some(copy) => index = copy,
                     None => built = VECTOR_TEMPORARY,
