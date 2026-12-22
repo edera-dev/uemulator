@@ -694,25 +694,18 @@ impl PciHost {
     }
 
     /// Lets the virtio and NVMe disks run slow requests on worker threads, which call `notifier`
-    /// when `poll_collecting` has one to complete; `None` ends the workers.
+    /// when `poll_collecting` has one to complete; `None` ends the workers. Not a virtio disk
+    /// whose doorbells are deferred: its backend may only be called from the device thread.
     pub fn set_disk_notifier(&mut self, notifier: Option<JobNotifier>) {
         for function in &mut self.funcs {
-            function.transport.dev.set_disk_notifier(notifier.clone());
+            let notifier = notifier.clone().filter(|_| !function.transport.defer_kicks);
+            function.transport.dev.set_disk_notifier(notifier);
         }
         for function in &mut self.nvme {
             function
                 .controller()
                 .disk_port()
                 .set_notifier(notifier.clone());
-        }
-    }
-
-    pub fn settle_disks(&mut self) {
-        for function in &mut self.funcs {
-            function.transport.dev.settle_disk();
-        }
-        for function in &mut self.nvme {
-            function.controller().disk_port().settle();
         }
     }
 
