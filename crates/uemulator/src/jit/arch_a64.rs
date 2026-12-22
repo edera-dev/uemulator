@@ -8,8 +8,8 @@ use core::mem::offset_of;
 use super::a64::{self, Asm, NOP_WORD};
 use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::emit::{
-    CALL_TARGET, CPU, Gen, ICOUNT, PAGE_BASE, PINNED_RUNS, SAVED_OPERAND, SAVED_RESULT, TLB_BASE,
-    VALUE, host_has_lse, host_has_lse2, host_has_rcpc,
+    CALL_TARGET, CARRY_STUB_RESULT, CPU, Gen, ICOUNT, PAGE_BASE, PINNED_RUNS, SAVED_OPERAND,
+    SAVED_RESULT, TLB_BASE, VALUE, host_has_lse, host_has_lse2, host_has_rcpc,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -18,7 +18,9 @@ use super::native::{
 };
 use super::transitions::{self, Transition};
 use crate::cpu::decode::Insn;
-use crate::cpu::flags::{AF, ARITH, CF, LazyFlagsOp, OF, PF, RESERVED_ONE, SF, ZF};
+use crate::cpu::flags::{
+    AF, ARITH, CF, LazyFlagsOp, OF, PF, RESERVED_ONE, SF, SZP_CF_OF_SRC_CF_BIT, ZF,
+};
 use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
 
 /// The exec entry of a slot is `TLB_EXEC_OFFSET` past its data entry, which the exec probes add
@@ -222,6 +224,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
             );
             flags_stub(&mut asm, FlagsStub::Materialize, rust)
         },
+        record_carry: record_carry_stub(&mut asm),
         rdtsc: helper_stub(&mut asm, helpers::helper_rdtsc as *const () as usize as u64),
         pause: helper_stub(&mut asm, helpers::helper_pause as *const () as usize as u64),
         sti: helper_stub(&mut asm, helpers::helper_sti as *const () as usize as u64),
@@ -449,6 +452,91 @@ fn flags_stub(asm: &mut Asm, kind: FlagsStub, rust: Stub) -> Stub {
     }
     asm.bind(fallback);
     asm.b_abs(rust.address());
+    Stub(start)
+}
+
+/// The CF (0 or 1) of the flag record in `Cpu`, whatever its kind, in `CARRY_STUB_RESULT`. Touches
+/// no other register and leaves NZCV alone (the caller's scratch waits in the memory thunks' frame
+/// slots, which are free: a thunk never runs block code), so `Gen::flush_flags` can call it
+/// between any two instructions. The formulas are `flags::compute`'s, on operands aligned to bit
+/// 63; `the_carry_stub_matches_compute_for_every_record` holds the two to the same answers.
+fn record_carry_stub(asm: &mut Asm) -> Stub {
+    const LAZY_OP: u32 = offset_of!(Cpu, lazy_op) as u32;
+    const LAZY_SIZE: u32 = offset_of!(Cpu, lazy_size) as u32;
+    const LAZY_DST: u32 = offset_of!(Cpu, lazy_dst) as u32;
+    const LAZY_SRC: u32 = offset_of!(Cpu, lazy_src) as u32;
+    const LAZY_SRC2: u32 = offset_of!(Cpu, lazy_src2) as u32;
+    const EFLAGS: u32 = offset_of!(Cpu, eflags) as u32;
+    /// Set in the discriminants of the kinds without a carry-in (Add, Sub), clear in Adc and Sbb.
+    const NO_CARRY_IN_BIT: u32 = 0;
+    const _: () = assert!(
+        LazyFlagsOp::Add as u32 & 1 == 1
+            && LazyFlagsOp::Sub as u32 & 1 == 1
+            && LazyFlagsOp::Adc as u32 & 1 == 0
+            && LazyFlagsOp::Sbb as u32 & 1 == 0
+    );
+    const _: () = assert!(CF == 1 && SZP_CF_OF_SRC_CF_BIT == 0);
+    let (op, result, temp, source) = (0, 1, 2, CARRY_STUB_RESULT);
+    let start = asm.here();
+    let (kept, eflags, logic, adding, compare, done) = (
+        asm.label(),
+        asm.label(),
+        asm.label(),
+        asm.label(),
+        asm.label(),
+        asm.label(),
+    );
+    asm.str(op, a64::SP, THUNK_ADDRESS_SLOT);
+    asm.str(result, a64::SP, THUNK_INFO_SLOT);
+    asm.str(temp, a64::SP, STUB_RETURN_SLOT);
+    asm.mrs_nzcv(op);
+    asm.str(op, a64::SP, THUNK_NZCV_SLOT);
+    asm.ldrb(op, CPU, LAZY_OP);
+    asm.ldr(source, CPU, LAZY_SRC);
+    asm.cbz(op, eflags, false);
+    asm.cmp_imm(op, LazyFlagsOp::Logic as u32, false);
+    asm.b_cond(a64::EQ, logic);
+    asm.b_cond(a64::HI, kept);
+    asm.ldr(result, CPU, LAZY_DST);
+    asm.cmp_imm(op, LazyFlagsOp::Sub as u32, false);
+    asm.b_cond(a64::CC, adding);
+    // The first operand of a subtraction, result + source + borrow-in, takes the result's place.
+    asm.add(result, result, source, true);
+    asm.tbnz(op, NO_CARRY_IN_BIT, compare);
+    asm.ldr(temp, CPU, LAZY_SRC2);
+    assert!(asm.and_imm(temp, temp, 1, true));
+    asm.add(result, result, temp, true);
+    asm.bind(adding);
+    asm.bind(compare);
+    asm.ldrb(temp, CPU, LAZY_SIZE);
+    // -8 * size is 64 - 8 * size to a 64-bit shift.
+    asm.lsl_imm(temp, temp, 3);
+    asm.sub(temp, a64::XZR, temp, true);
+    asm.lslv(result, result, temp, true);
+    asm.lslv(source, source, temp, true);
+    asm.cmp(result, source, true);
+    asm.cset(source, a64::CC);
+    asm.tbnz(op, NO_CARRY_IN_BIT, done);
+    asm.ldr(temp, CPU, LAZY_SRC2);
+    asm.tbz(temp, 0, done);
+    // With a carry in, equal operands carry too.
+    asm.cset(source, a64::LS);
+    asm.b(done);
+    asm.bind(logic);
+    asm.mov_imm(source, 0);
+    asm.b(done);
+    asm.bind(eflags);
+    asm.ldr(source, CPU, EFLAGS);
+    // Inc, Dec and SzpCfOf keep CF in bit 0 of their source.
+    asm.bind(kept);
+    assert!(asm.and_imm(source, source, CF, true));
+    asm.bind(done);
+    asm.ldr(op, a64::SP, THUNK_NZCV_SLOT);
+    asm.msr_nzcv(op);
+    asm.ldr(op, a64::SP, THUNK_ADDRESS_SLOT);
+    asm.ldr(result, a64::SP, THUNK_INFO_SLOT);
+    asm.ldr(temp, a64::SP, STUB_RETURN_SLOT);
+    asm.ret();
     Stub(start)
 }
 
@@ -862,6 +950,7 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
         addrs.sti,
         addrs.load_stack,
         addrs.store_stack,
+        addrs.record_carry,
     ];
     let mut symbols: Vec<u64> = stubs.iter().map(|stub| stub.address()).collect();
     symbols.extend([
@@ -1046,6 +1135,90 @@ mod tests {
             }
         }
         assert_eq!(checked, 7 * 4 * VALUES.len() * VALUES.len());
+    }
+
+    #[test]
+    fn the_carry_stub_matches_compute_for_every_record() {
+        use crate::cpu::flags::{LazyFlagsOp::*, compute};
+        const VALUES: [u64; 9] = [
+            0,
+            1,
+            0x7f,
+            0x80,
+            0xff,
+            0xffff,
+            0x8000_0000,
+            0xffff_ffff,
+            u64::MAX,
+        ];
+        const REPORT: u32 = 20;
+        const SCRATCH_VALUE: u64 = 0x1234;
+        const NZCV_VALUES: [u64; 2] = [0xa000_0000, 0x5000_0000];
+        let memory = crate::sys::ExecMem::new(16384).unwrap();
+        let mut asm = Asm::new(memory.base());
+        // fn(cpu, report, nzcv): x19 = cpu, x20 = report, x0..x2 seeded, and a block's frame.
+        asm.stp_pre(29, 30, a64::SP, -32);
+        asm.stp_off(19, 20, a64::SP, 16);
+        asm.stp_pre(29, 30, a64::SP, -FRAME_SIZE);
+        asm.mov(CPU, 0);
+        asm.mov(REPORT, 1);
+        asm.msr_nzcv(2);
+        for register in 0..3 {
+            asm.mov_imm(register, SCRATCH_VALUE + register as u64);
+        }
+        let call = asm.here();
+        asm.nop();
+        for register in 0..3 {
+            asm.str(register, REPORT, 8 * register);
+        }
+        asm.mrs_nzcv(0);
+        asm.str(0, REPORT, 24);
+        asm.str(CARRY_STUB_RESULT, REPORT, 32);
+        asm.ldp_post(29, 30, a64::SP, FRAME_SIZE);
+        asm.ldp_off(19, 20, a64::SP, 16);
+        asm.ldp_post(29, 30, a64::SP, 32);
+        asm.ret();
+        let stub = record_carry_stub(&mut asm);
+        asm.finish();
+        let offset = (stub.address() - call) as i64 / 4;
+        let at = ((call - memory.base()) / 4) as usize;
+        asm.code[at] = 0x9400_0000u32 | (offset as u32 & 0x03ff_ffff);
+        let _guard = crate::jit::serialize_jit_tests();
+        memory.write(0, &asm.code);
+        let function: extern "C" fn(*mut Cpu, *mut [u64; 5], u64) =
+            unsafe { core::mem::transmute(memory.base() as usize) };
+        let mut harness = crate::testkit::Harness::new(&[]);
+        let cpu = &mut harness.cpu;
+        for op in [Eflags, Add, Adc, Sub, Sbb, Logic, Inc, Dec, SzpCfOf] {
+            for size in [1u8, 2, 4, 8] {
+                for dst in VALUES {
+                    for src in VALUES {
+                        for src2 in [0, 1] {
+                            cpu.lazy_op = op;
+                            cpu.lazy_size = size;
+                            (cpu.lazy_dst, cpu.lazy_src, cpu.lazy_src2) = (dst, src, src2);
+                            cpu.eflags = dst ^ src;
+                            let carry = compute(op, size, dst, src, src2, cpu.eflags) & CF;
+                            for nzcv in NZCV_VALUES {
+                                let mut report = [0; 5];
+                                function(cpu, &mut report, nzcv);
+                                assert_eq!(
+                                    report,
+                                    [
+                                        SCRATCH_VALUE,
+                                        SCRATCH_VALUE + 1,
+                                        SCRATCH_VALUE + 2,
+                                        nzcv,
+                                        carry
+                                    ],
+                                    "{op:?} size {size} {dst:#x} {src:#x} {src2}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

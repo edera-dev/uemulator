@@ -82,8 +82,7 @@ use super::vector::{
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{CodeMode, Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::flags::{
-    AC, ARITH, CF, DF, IF, IOPL, LazyFlagsOp, OF, PF, RESERVED_ONE, SF, SZP_CF_OF_SRC_CF_BIT, TF,
-    ZF,
+    AC, ARITH, CF, DF, IF, IOPL, LazyFlagsOp, OF, PF, RESERVED_ONE, SF, TF, ZF,
 };
 use crate::cpu::sys::{CR8_MASK, CR8_TPR_SHIFT};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
@@ -364,8 +363,6 @@ const SHIFT_SAL_ALIAS: u8 = 6;
 const SHIFT_SAR: u8 = 7;
 
 const PUSH_POP_SIZE: u32 = 8;
-/// Condition code 2 (B): CF.
-const CONDITION_BELOW: u64 = 2;
 /// Width of a W register, which byte and word operations are computed in.
 const WORD_BITS: u32 = 32;
 /// Bit of the packed CF/OF word of `LazyFlagsOp::SzpCfOf` that OF goes to (CF is bit 0).
@@ -655,11 +652,17 @@ struct SlowPath {
 }
 
 /// An operand of a deferred flag record: a host register (a pinned guest register, or xzr) or a
-/// constant.
+/// constant; or, only as the source of an inc or dec (which is the CF they leave alone), where
+/// that CF is.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum FlagOperand {
     Host(u32),
     Imm(u64),
+    /// In bit 0 of `Cpu::lazy_src` already; the rest of the record there is stale.
+    CarryInPlace,
+    /// Still to be worked out from the record in `Cpu`, which is the one before the inc or dec.
+    /// Loops that count with `dec` and never read CF (nearly all) replace the record before that.
+    CarryOfOldRecord,
 }
 
 /// Where a deferred record's result (`lazy_dst`) is: in a register, or to be worked out again
@@ -714,6 +717,9 @@ fn dst_reg_host(dst: Dst) -> Option<u32> {
 /// The one register `Gen::flush_flags` uses: nothing else in block code does (x16 is
 /// `and_constant`'s), so a flush can go anywhere between two instructions' worth of code.
 const FLUSH_SCRATCH: u32 = 17;
+
+/// Where `Addrs::record_carry` returns the carry.
+pub(super) const CARRY_STUB_RESULT: u32 = FLUSH_SCRATCH;
 
 /// The read-modify-write of a memory operand that `Gen::memory_rmw` makes atomic.
 #[derive(Clone, Copy)]
@@ -1011,6 +1017,9 @@ pub(crate) struct Addrs {
     pub whole_vector: Stub,
     /// The same for `helper_materialize_flags(cpu)`.
     pub materialize_flags: Stub,
+    /// The CF of the flag record in `Cpu` into `CARRY_STUB_RESULT`; preserves everything else
+    /// (`arch_a64::record_carry_stub`), so it is called with `Asm::bl_leaf`.
+    pub record_carry: Stub,
     /// The same for `helper_rdtsc(cpu)` and `helper_pause(cpu)`.
     pub rdtsc: Stub,
     pub pause: Stub,
@@ -1384,6 +1393,9 @@ impl<'a> Gen<'a> {
             self.asm.leave_role(outer);
             return;
         };
+        if pending.source == FlagOperand::CarryOfOldRecord {
+            self.keep_old_carry();
+        }
         self.asm.mov_imm(
             FLUSH_SCRATCH,
             (pending.lazy_op as u32 | (pending.size as u32) << LAZY_SIZE_SHIFT) as u64,
@@ -1398,6 +1410,9 @@ impl<'a> Gen<'a> {
                         self.asm.mov_imm(FLUSH_SCRATCH, value);
                         FLUSH_SCRATCH
                     }
+                    FlagOperand::CarryInPlace | FlagOperand::CarryOfOldRecord => {
+                        unreachable!("only the source of an inc or dec is a carry")
+                    }
                 };
                 if matches!(pending.result, PendingResult::Sub(..)) {
                     self.asm.sub(FLUSH_SCRATCH, register, other, true);
@@ -1409,15 +1424,41 @@ impl<'a> Gen<'a> {
         };
         self.asm.str(result, CPU, LAZY_DST_OFFSET);
         let source = match pending.source {
-            FlagOperand::Host(register) => register,
+            FlagOperand::Host(register) => Some(register),
+            FlagOperand::Imm(0) => Some(XZR),
             FlagOperand::Imm(value) => {
                 self.asm.mov_imm(FLUSH_SCRATCH, value);
-                FLUSH_SCRATCH
+                Some(FLUSH_SCRATCH)
             }
+            FlagOperand::CarryInPlace | FlagOperand::CarryOfOldRecord => None,
         };
-        self.asm.str(source, CPU, LAZY_SRC_OFFSET);
+        if let Some(source) = source {
+            self.asm.str(source, CPU, LAZY_SRC_OFFSET);
+        }
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
+    }
+
+    /// Makes bit 0 of `lazy_src` the CF of the record in `Cpu`, which an inc or dec record is about
+    /// to replace. Inc, Dec and SzpCfOf records have it there, and a loop's own `dec` is usually
+    /// the last one stored. Clobbers `FLUSH_SCRATCH` only and leaves NZCV alone.
+    fn keep_old_carry(&mut self) {
+        const FIRST_KEEPING_CARRY: u32 = LazyFlagsOp::Inc as u32;
+        const _: () = assert!(
+            LazyFlagsOp::Dec as u32 > FIRST_KEEPING_CARRY
+                && LazyFlagsOp::SzpCfOf as u32 > FIRST_KEEPING_CARRY
+                && (LazyFlagsOp::Logic as u32) < FIRST_KEEPING_CARRY
+                && (LazyFlagsOp::Sbb as u32) < FIRST_KEEPING_CARRY
+        );
+        const SIGN_BIT: u32 = 31;
+        let kept = self.asm.label();
+        self.asm.ldrb(FLUSH_SCRATCH, CPU, LAZY_OP_OFFSET);
+        self.asm
+            .sub_imm(FLUSH_SCRATCH, FLUSH_SCRATCH, FIRST_KEEPING_CARRY, false);
+        self.asm.tbz(FLUSH_SCRATCH, SIGN_BIT, kept);
+        self.asm.bl_leaf(self.addrs.record_carry.address());
+        self.asm.str(CARRY_STUB_RESULT, CPU, LAZY_SRC_OFFSET);
+        self.asm.bind(kept);
     }
 
     /// Flushes the deferred flag record if it names pinned register `host`, which is about to
@@ -3630,71 +3671,13 @@ impl<'a> Gen<'a> {
     }
 
     /// Leaves the guest CF (0 or 1) in `SAVED_EXTRA` when no host flags are live (the carry-in of
-    /// `adc`/`sbb`, and what `inc`/`dec` must preserve), from the record the last flag writer
-    /// left in `Cpu`. Add, sub, logic and the kinds that carry CF in `lazy_src` are worked out
-    /// inline, the way `Cpu::condition_holds` would after `flags::compute`; the rest call
-    /// `helper_cond`. Clobbers x0..x3 and, on that path, every caller-saved register.
+    /// `adc`/`sbb`), from the record the last flag writer left in `Cpu`.
     fn carry_from_lazy_record(&mut self) {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::FlagRead);
         self.flush_flags();
-        let (generic, done) = (self.asm.label(), self.asm.label());
-        let (subtract, add, source_bit, logic, eflags) = (
-            self.asm.label(),
-            self.asm.label(),
-            self.asm.label(),
-            self.asm.label(),
-            self.asm.label(),
-        );
-        self.asm.ldrh(0, CPU, LAZY_OP_OFFSET);
-        assert!(self.asm.and_imm(1, 0, 0xff, false));
-        self.asm.lsr_imm(0, 0, LAZY_SIZE_SHIFT);
-        // The shift that aligns the operand width to the top of 64 bits: 64 - 8 * size
-        self.asm.mov_imm(2, 8);
-        self.asm.sub(2, 2, 0, false);
-        self.asm.lsl_imm(2, 2, 3);
-        self.asm.ldr(0, CPU, LAZY_DST_OFFSET);
-        self.asm.ldr(3, CPU, LAZY_SRC_OFFSET);
-        for (op, label) in [
-            (LazyFlagsOp::Sub, subtract),
-            (LazyFlagsOp::Add, add),
-            (LazyFlagsOp::Logic, logic),
-            (LazyFlagsOp::Inc, source_bit),
-            (LazyFlagsOp::Dec, source_bit),
-            (LazyFlagsOp::SzpCfOf, source_bit),
-            (LazyFlagsOp::Eflags, eflags),
-        ] {
-            self.asm.cmp_imm(1, op as u32, false);
-            self.asm.b_cond(EQ, label);
-        }
-        self.asm.bind(generic);
-        self.asm.mov(0, CPU);
-        self.asm.mov_imm(1, CONDITION_BELOW);
-        self.call(self.addrs.cond);
-        self.asm.mov(SAVED_EXTRA, 0);
-        self.asm.b(done);
-        // CF = (result + src) < src for a sub (a < b), result < src for an add, at the width
-        self.asm.bind(subtract);
-        self.asm.add(0, 0, 3, true);
-        self.asm.bind(add);
-        self.asm.lslv(0, 0, 2, true);
-        self.asm.lslv(3, 3, 2, true);
-        self.asm.cmp(0, 3, true);
-        self.asm.cset(SAVED_EXTRA, CC);
-        self.asm.b(done);
-        self.asm.bind(logic);
-        self.asm.mov_imm(SAVED_EXTRA, 0);
-        self.asm.b(done);
-        self.asm.bind(source_bit);
-        assert!(
-            self.asm
-                .and_imm(SAVED_EXTRA, 3, 1 << SZP_CF_OF_SRC_CF_BIT, true)
-        );
-        self.asm.b(done);
-        self.asm.bind(eflags);
-        self.asm.ldr(0, CPU, EFLAGS_OFFSET);
-        assert!(self.asm.and_imm(SAVED_EXTRA, 0, CF, true));
-        self.asm.bind(done);
+        self.asm.bl_leaf(self.addrs.record_carry.address());
+        self.asm.mov(SAVED_EXTRA, CARRY_STUB_RESULT);
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
     }
@@ -3707,14 +3690,17 @@ impl<'a> Gen<'a> {
             FlagKind::Add | FlagKind::Adc => self.asm.cset(rd, CS),
             FlagKind::Sub | FlagKind::Sbb | FlagKind::FloatCompare => self.asm.cset(rd, CC),
             FlagKind::Logic => self.asm.mov_imm(rd, 0),
-            FlagKind::Inc | FlagKind::Dec => self.asm.ldr(rd, CPU, LAZY_SRC_OFFSET),
+            FlagKind::Inc | FlagKind::Dec => {
+                // The other bits may be a shift's OF (`keep_old_carry`).
+                self.asm.ldrb(rd, CPU, LAZY_SRC_OFFSET);
+                assert!(self.asm.and_imm(rd, rd, 1, false));
+            }
         }
     }
 
-    /// `inc`/`dec` of a register or memory operand. x86 leaves CF alone, so the lazy flags carry
-    /// the current CF in as their second operand; with no host flags to read it from, the
-    /// interpreter's `condition_holds` computes it (and its call comes before the operand is
-    /// loaded because it clobbers every scratch register).
+    /// `inc`/`dec` of a register or memory operand. x86 leaves CF alone, so their record's second
+    /// operand is the CF before them, which is worked out only if the record is stored
+    /// (`FlagOperand::CarryOfOldRecord`).
     #[allow(clippy::too_many_arguments)]
     fn inc_dec(
         &mut self,
@@ -3726,16 +3712,48 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) -> bool {
+        let (kind, lazy_op) = if decrement {
+            (FlagKind::Dec, LazyFlagsOp::Dec)
+        } else {
+            (FlagKind::Inc, LazyFlagsOp::Inc)
+        };
+        let is64 = size == 8;
+        if let Some(host) = dst_reg_host(dst).filter(|_| size >= 4) {
+            let source = if flags_dead_after(self.insns, insn_index as usize) {
+                None
+            } else {
+                Some(self.carry_to_keep())
+            };
+            // Register-only: nothing can fault before the new record replaces the old one.
+            self.pending_flags = source.map(|source| PendingFlags {
+                lazy_op,
+                size,
+                result: PendingResult::Host(host),
+                source,
+            });
+            self.asm.write_pinned(|asm| {
+                if decrement {
+                    asm.subs_imm(host, host, 1, is64);
+                } else {
+                    asm.adds_imm(host, host, 1, is64);
+                }
+            });
+            self.live = Some(LiveFlags { kind });
+            return false;
+        }
         let live = self.live;
         if live.is_none() {
-            self.carry_from_lazy_record();
+            // The record the CF will come from, before a store that can fault on it.
+            self.flush_flags();
         }
         self.load_dst(insn, dst, 0, size, next_rip, insn_index, rip);
-        match live {
-            Some(live) => self.carry_from_live_flags(1, live),
-            None => self.asm.mov(1, SAVED_EXTRA),
-        }
-        let is64 = size == 8;
+        let source = match live {
+            Some(live) => {
+                self.carry_from_live_flags(1, live);
+                FlagOperand::Host(1)
+            }
+            None => FlagOperand::CarryOfOldRecord,
+        };
         if size >= 4 {
             if decrement {
                 self.asm.subs_imm(0, 0, 1, is64);
@@ -3754,15 +3772,46 @@ impl<'a> Gen<'a> {
             self.asm.lsr_imm_sized(0, SCRATCH_A, shift, false);
         }
         let stored = self.store_dst(dst, size, true, insn_index, rip);
-        self.store_lazy_op(
-            if decrement {
-                FlagKind::Dec
-            } else {
-                FlagKind::Inc
-            },
+        self.pending_flags = Some(PendingFlags {
+            lazy_op,
             size,
-        );
+            result: PendingResult::Host(0),
+            source,
+        });
+        // x0 and x1 do not outlive the instruction.
+        self.flush_flags();
+        self.live = Some(LiveFlags { kind });
         stored
+    }
+
+    /// The CF an `inc` or `dec` of a pinned register leaves alone, as the source of its record.
+    /// The caller replaces `pending_flags`. Emits at most the capture of a live host carry.
+    fn carry_to_keep(&mut self) -> FlagOperand {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::FlagRead);
+        let pending = self
+            .pending_flags
+            .map(|pending| (pending.lazy_op, pending.source));
+        let source = match (pending, self.live.map(|live| live.kind)) {
+            // A run of incs and decs keeps the CF from before the first.
+            (Some((LazyFlagsOp::Inc | LazyFlagsOp::Dec, source)), _) => source,
+            (Some((LazyFlagsOp::Logic, _)), _) | (_, Some(FlagKind::Logic)) => FlagOperand::Imm(0),
+            // No record pending: theirs is in `Cpu`.
+            (None, Some(FlagKind::Inc | FlagKind::Dec)) => FlagOperand::CarryInPlace,
+            (_, Some(kind)) => {
+                let set = matches!(kind, FlagKind::Add | FlagKind::Adc);
+                self.asm.cset(FLUSH_SCRATCH, if set { CS } else { CC });
+                self.asm.str(FLUSH_SCRATCH, CPU, LAZY_SRC_OFFSET);
+                FlagOperand::CarryInPlace
+            }
+            (_, None) => {
+                self.flush_flags();
+                FlagOperand::CarryOfOldRecord
+            }
+        };
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
+        source
     }
 
     /// `neg`: flags are those of `0 - operand`.
@@ -10891,6 +10940,7 @@ mod tests {
         rotate_flags: Stub::DUMMY,
         whole_vector: Stub::DUMMY,
         materialize_flags: Stub::DUMMY,
+        record_carry: Stub::DUMMY,
         rdtsc: Stub::DUMMY,
         pause: Stub::DUMMY,
         exit_ok: 0,

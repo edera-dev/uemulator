@@ -960,3 +960,82 @@ fn a_rotate_keeps_the_flags_of_every_kind_of_record_before_it() {
         }
     }
 }
+
+/// The aarch64 generator leaves the CF an inc or dec keeps where it was until the record is
+/// stored: in the record before, in the host flags, or in the inc or dec before it. Every kind of
+/// record before, in the same block or the one before, every place the operand can be, and between
+/// them and the reader instructions that keep the record pending, end the host flags, or fault.
+#[test]
+fn an_inc_or_dec_keeps_the_carry_it_found_wherever_that_was() {
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0x48, 0x39, 0xc8],       // cmp rax, rcx
+        &[0x01, 0xc8],             // add eax, ecx
+        &[0x66, 0x29, 0xc8],       // sub ax, cx
+        &[0x38, 0xc8],             // cmp al, cl
+        &[0x48, 0x11, 0xc8],       // adc rax, rcx
+        &[0x19, 0xc8],             // sbb eax, ecx
+        &[0x85, 0xc8],             // test eax, ecx
+        &[0x48, 0x0f, 0xaf, 0xc1], // imul rax, rcx
+        &[0xd1, 0xe0],             // shl eax, 1
+        &[0xf9],                   // stc
+        &[0x66, 0x0f, 0x2e, 0xc1], // ucomisd xmm0, xmm1
+    ];
+    #[rustfmt::skip]
+    let counters: &[&[u8]] = &[
+        &[0xff, 0xca],                         // dec edx
+        &[0x48, 0xff, 0xc6],                   // inc rsi
+        &[0x48, 0xff, 0xc6, 0xff, 0xca],       // inc rsi; dec edx
+        &[0x41, 0xff, 0xc4],                   // inc r12d
+        &[0x49, 0xff, 0xc8],                   // dec r8
+        &[0xfe, 0xca],                         // dec dl
+        &[0xfe, 0xc6],                         // inc dh
+        &[0x66, 0xff, 0xca],                   // dec dx
+        &[0xff, 0x0b],                         // dec dword [rbx]
+        &[0xf0, 0x48, 0xff, 0x03],             // lock inc qword [rbx]
+        &[0xff, 0xca, 0x48, 0x39, 0xd2],       // dec edx; cmp rdx, rdx
+    ];
+    #[rustfmt::skip]
+    let gaps: &[&[u8]] = &[
+        &[],
+        &[0x31, 0xd2, 0xff, 0xca],             // xor edx, edx; dec edx
+        &[0xba, 0x05, 0x00, 0x00, 0x00],       // mov edx, 5
+        &[0x48, 0x8b, 0x33],                   // mov rsi, [rbx]
+        &[0x0f, 0x10, 0x03],                   // movups xmm0, [rbx]
+        &[0x75, 0x00],                         // jne +0
+        &[0xeb, 0x00],                         // jmp +0
+        &[0x48, 0x8b, 0x37],                   // mov rsi, [rdi] (faults)
+    ];
+    #[rustfmt::skip]
+    let readers: &[&[u8]] = &[
+        &[0x9c, 0x5e],                         // pushfq; pop rsi
+        &[0x0f, 0x92, 0xc3],                   // setb bl
+        &[0x48, 0x11, 0xd2],                   // adc rdx, rdx
+        &[0xff, 0xca, 0x19, 0xc9],             // dec edx; sbb ecx, ecx
+        &[0x77, 0x01, 0xf4],                   // ja +1 over hlt
+    ];
+    /// An address with no page behind it.
+    const UNMAPPED: u64 = 0x1_0000_0000;
+    for writer in writers {
+        for counter in counters {
+            for gap in gaps {
+                for reader in readers {
+                    for between in [&[][..], &[0xeb, 0x00][..]] {
+                        let code = [writer, between, counter, gap, reader, &[0xf4][..]].concat();
+                        for (rax, rcx) in [(0, 1), (u64::MAX, 1)] {
+                            let result = run_serialized(&code, |harness| {
+                                seed_registers_and_memory(harness);
+                                harness.cpu.gpr[RAX] = rax;
+                                harness.cpu.gpr[RCX] = rcx;
+                                harness.cpu.gpr[RDI] = UNMAPPED;
+                            });
+                            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                                panic!("{code:02x?} rax={rax:#x} rcx={rcx:#x}: {difference}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

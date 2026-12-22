@@ -200,6 +200,9 @@ const PAIR_OFFSET_SCALE: i32 = 8;
 const IMM26_MASK: u32 = 0x03ff_ffff;
 const IMM19_MASK: u32 = 0x7_ffff;
 const IMM19_SHIFT: u32 = 5;
+const IMM14_MASK: u32 = 0x3fff;
+const IMM14_SHIFT: u32 = 5;
+const IMM14_SIGNED_LIMIT: i64 = 1 << 13;
 const IMM26_SIGNED_LIMIT: i64 = 1 << 25;
 
 /// Unsigned 12-bit immediates of add/sub and of the scaled load/store offset.
@@ -217,6 +220,9 @@ enum Fixup {
     Imm26,
     /// `b.cond`, `cbz`, `cbnz`, `ldr` (literal): 19-bit offset from bit 5.
     Imm19,
+    /// `tbz`, `tbnz`: 14-bit offset from bit 5, +-32 KiB. A block can be longer than that, so
+    /// only for targets a few instructions away.
+    Imm14,
     /// `adr`: a 21-bit byte offset split over bits 5..24 (immhi) and 29..30 (immlo). Labels are
     /// word aligned, so immlo is always zero.
     Adr,
@@ -492,8 +498,8 @@ impl Asm {
         self.labels[label].map(|word| word as u32 * 4)
     }
 
-    /// Patches every branch to a label. The offsets are not range-checked: `b.cond`/`cbz` reach
-    /// only +-1 MiB and `b` +-128 MiB, far more than one block (at most `MAX_INSNS` instructions
+    /// Patches every branch to a label. Only `tbz` offsets are range-checked: `b.cond`/`cbz` reach
+    /// +-1 MiB and `b` +-128 MiB, far more than one block (at most `MAX_INSNS` instructions
     /// plus their out-of-line slow paths) ever spans. Panics on a label that was never bound.
     pub fn finish(&mut self) {
         self.flush_pool();
@@ -501,6 +507,10 @@ impl Asm {
             let offset = self.labels[label].expect("unbound label") as i64 - at as i64;
             match fixup {
                 Fixup::Imm26 => self.code[at] |= (offset as u32) & IMM26_MASK,
+                Fixup::Imm14 => {
+                    debug_assert!(offset.abs() < IMM14_SIGNED_LIMIT, "tbz out of range");
+                    self.code[at] |= ((offset as u32) & IMM14_MASK) << IMM14_SHIFT
+                }
                 Fixup::Imm19 | Fixup::Adr => {
                     self.code[at] |= ((offset as u32) & IMM19_MASK) << IMM19_SHIFT
                 }
@@ -606,6 +616,24 @@ impl Asm {
         );
     }
 
+    /// Branches to `label`, a few instructions away (`Fixup::Imm14`), when `bit` of `rt` is clear
+    /// (`tbz`) or set (`tbnz`).
+    pub fn tbz(&mut self, rt: u32, bit: u32, label: Label) {
+        self.test_bit_branch(0x3600_0000, rt, bit, label);
+    }
+    pub fn tbnz(&mut self, rt: u32, bit: u32, label: Label) {
+        self.test_bit_branch(0x3700_0000, rt, bit, label);
+    }
+    fn test_bit_branch(&mut self, opcode: u32, rt: u32, bit: u32, label: Label) {
+        const BIT_LOW_SHIFT: u32 = 19;
+        const BIT_HIGH_SHIFT: u32 = 31;
+        self.fixes.push((self.code.len(), label, Fixup::Imm14));
+        self.put(
+            opcode | (bit >> 5) << BIT_HIGH_SHIFT | (bit & 31) << BIT_LOW_SHIFT | rt,
+            Writes::Nothing,
+        );
+    }
+
     /// Direct branch to an absolute address outside this `Asm` (the exit stubs in the prologue).
     /// Reach is +-128 MiB; the JIT code buffer (`CODE_SIZE` in `native.rs`) is exactly that big,
     /// so a block can always reach the stubs at its start.
@@ -648,6 +676,14 @@ impl Asm {
         self.record_branch(target);
         self.calls += 1;
         self.put(0x9400_0000 | (offset as u32 & IMM26_MASK), Writes::Nothing);
+    }
+
+    /// `bl_stub` to a stub that clobbers only its result register, so no call as far as `calls`
+    /// is concerned.
+    pub fn bl_leaf(&mut self, target: u64) {
+        let calls = self.calls;
+        self.bl_stub(target);
+        self.calls = calls;
     }
 
     pub fn blr(&mut self, rn: u32) {
@@ -1812,6 +1848,20 @@ mod tests {
         let fun: extern "C" fn(u64, u64) -> u64 =
             unsafe { core::mem::transmute(m.base() as usize) };
         fun(a0, a1)
+    }
+
+    /// llvm-mc: tbz w1, #0, .+8; tbnz w17, #31, .+4; tbnz x3, #63, .-8
+    #[test]
+    fn test_bit_branches_encode_like_the_assembler() {
+        let mut a = Asm::new(0);
+        let (start, end) = (a.label(), a.label());
+        a.bind(start);
+        a.tbz(1, 0, end);
+        a.tbnz(17, 31, end);
+        a.bind(end);
+        a.tbnz(3, 63, start);
+        a.finish();
+        assert_eq!(a.code, [0x3600_0041, 0x37f8_0031, 0xb7ff_ffc3]);
     }
 
     /// The words clang produces for the division, byte-reverse, exclusive-access and RCpc
