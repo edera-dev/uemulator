@@ -325,6 +325,8 @@ mod diff_registers;
 #[cfg(test)]
 mod diff_smc;
 #[cfg(test)]
+mod diff_smc_stores;
+#[cfg(test)]
 mod diff_stack;
 #[cfg(test)]
 mod diff_tests;
