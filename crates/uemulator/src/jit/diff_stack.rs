@@ -15,6 +15,7 @@ const STACK_PAGE: u64 = 0x7000_1000;
 const RBX: u8 = 3;
 const RSP: u8 = 4;
 const RBP: u8 = 5;
+const R12: u8 = 12;
 const HLT: u8 = 0xf4;
 const CR4_OSFXSR: u64 = 1 << 9;
 
@@ -379,5 +380,43 @@ fn a_run_of_pushes_over_the_following_code_runs_the_new_code() {
             }
         });
         assert_eq!(result.interpreter.cpu.gpr[2] & 0xff, 7, "slot {slot}");
+    }
+}
+
+/// A run has no way out for an instruction the generator then refuses to lower, so `stack_step`
+/// must know every refusal: an lea with an FS or GS prefix is one, and was left out of the code.
+#[test]
+fn register_instructions_with_a_segment_prefix_between_pops_all_run() {
+    // cs, fs, gs
+    const PREFIXES: [u8; 3] = [0x2e, 0x64, 0x65];
+    let instructions: [&[u8]; 8] = [
+        // lea r12d, [rbp+rax*8]
+        &[0x44, 0x8d, 0x64, 0xc5, 0x00],
+        // lea r12, [rip+16]
+        &[0x4c, 0x8d, 0x25, 0x10, 0x00, 0x00, 0x00],
+        // mov r12, rbp
+        &[0x49, 0x89, 0xec],
+        // add r12, rax
+        &[0x49, 0x01, 0xc4],
+        // xor r12d, 5
+        &[0x41, 0x83, 0xf4, 0x05],
+        // movzx r12d, bpl
+        &[0x44, 0x0f, 0xb6, 0xe5],
+        // movsxd r12, eax
+        &[0x4c, 0x63, 0xe0],
+        // mov r12d, 5
+        &[0x41, 0xbc, 0x05, 0x00, 0x00, 0x00],
+    ];
+    for prefix in PREFIXES {
+        for instruction in instructions {
+            // push rax; push rbx; pop rcx; (prefixed instruction); pop r14; hlt
+            let code = [&[0x50, 0x53, 0x59, prefix], instruction, &[0x41, 0x5e, HLT]].concat();
+            let result = super::diff_tests::run_checked(&code, |h| {
+                h.cpu.gpr[RAX] = 0x2c;
+                h.cpu.gpr[RBP as usize] = SCRATCH;
+                h.cpu.gpr[R12 as usize] = 0xff;
+            });
+            assert_eq!(result.interpreter_stop, Stop::Halted, "{code:02x?}");
+        }
     }
 }

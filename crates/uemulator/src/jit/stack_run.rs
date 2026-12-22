@@ -2,6 +2,7 @@
 //! (`emit::Gen::stack_run`): which instructions belong to one, and the bytes it covers.
 
 use super::blocks::RegionPlan;
+use super::emit::has_segment_base;
 use super::lower::{self, ALU_ADC, ALU_CMP, ALU_SBB};
 use crate::cpu::decode::{CodeMode, Insn};
 
@@ -145,7 +146,8 @@ fn computes(insn: &Insn) -> Option<Option<u8>> {
         0xc6 | 0xc7 if register_form && insn.reg & 7 == 0 => register(insn.rm, size),
         0xb0..=0xb7 => register(embedded_register(insn), 1),
         0xb8..=0xbf => Some(embedded_register(insn)),
-        0x8d if insn.md != MODRM_MOD_REGISTER => Some(insn.reg),
+        // `try_inline` leaves an lea with an FS or GS prefix to the interpreter.
+        0x8d if insn.md != MODRM_MOD_REGISTER && !has_segment_base(insn) => Some(insn.reg),
         0x63 if register_form && insn.opsize == 8 => Some(insn.reg),
         0x1b6 | 0x1b7 | 0x1be | 0x1bf if register_form => Some(insn.reg),
         _ => return None,

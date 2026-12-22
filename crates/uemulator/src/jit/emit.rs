@@ -1997,7 +1997,7 @@ fn opcode_register(insn: &Insn) -> u8 {
 
 /// ES, CS, SS and DS bases are zero in 64-bit mode (the interpreter's `Cpu::linear_address` ignores them
 /// too), so only FS and GS add a base.
-fn has_segment_base(insn: &Insn) -> bool {
+pub(super) fn has_segment_base(insn: &Insn) -> bool {
     insn.seg == SEG_FS as u8 || insn.seg == SEG_GS as u8
 }
 
