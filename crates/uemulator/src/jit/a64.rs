@@ -234,6 +234,8 @@ pub(crate) struct Asm {
     base: u64,
     /// Position (in words) each label was bound to.
     labels: Vec<Option<usize>>,
+    /// The last of those positions: positions only grow.
+    last_bound: usize,
     /// Branches emitted before their target was bound: (word index, label, field to patch).
     fixes: Vec<(usize, Label, Fixup)>,
     /// 64-bit constants to place after the code (see `literal`): the label bound to the first of
@@ -361,6 +363,7 @@ impl Asm {
             code: Vec::new(),
             base,
             labels: Vec::new(),
+            last_bound: 0,
             fixes: Vec::new(),
             pool: Vec::new(),
             relocs: Vec::new(),
@@ -466,6 +469,26 @@ impl Asm {
 
     pub fn bind(&mut self, label: Label) {
         self.labels[label] = Some(self.code.len());
+        self.last_bound = self.code.len();
+    }
+
+    /// The words emitted since `label` was bound, if they do the same anywhere else in the block:
+    /// no branch, literal or call among them and no other label that something could branch to.
+    pub fn movable_since(&self, label: Label) -> Option<core::ops::Range<usize>> {
+        let start = self.labels[label]?;
+        let branches = self.fixes.last().is_some_and(|&(at, ..)| at >= start);
+        let relocated = self
+            .relocs
+            .last()
+            .is_some_and(|reloc| reloc.offset as usize >= start * 4);
+        (self.last_bound == start && !branches && !relocated).then_some(start..self.code.len())
+    }
+
+    /// Emits the words of `range` (`movable_since`) again.
+    pub fn repeat(&mut self, range: core::ops::Range<usize>) {
+        self.code.extend_from_within(range.clone());
+        #[cfg(jit_profile)]
+        self.roles.extend_from_within(range);
     }
 
     /// Byte offset from `base` a label was bound to (after `finish` for literals).

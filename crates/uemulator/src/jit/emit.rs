@@ -423,7 +423,18 @@ enum SlowAccess {
         /// The caller still needs x0 and x1 (result and operand of a read-modify-write) after
         /// the store; the slow path parks them in `SAVED_RESULT`/`SAVED_OPERAND` across the call.
         preserve: bool,
+        /// Set once the instruction is lowered (`Gen::defer_code_check`).
+        code_check: Option<CodeCheck>,
     },
+}
+
+/// The self-modification check of a store, made on its slow path alone (`Gen::defer_code_check`).
+struct CodeCheck {
+    /// The words of the instruction after the store, which finish it before the block is left.
+    rest: core::ops::Range<usize>,
+    next_rip: u64,
+    /// The flag record not yet in `Cpu` after the instruction.
+    flags: Option<PendingFlags>,
 }
 
 /// An out-of-line memory access, emitted after the block body by `emit_slows`. Entered when the
@@ -2186,7 +2197,7 @@ impl<'a> Gen<'a> {
     /// Stores the low `size` bytes of `VALUE` to `ADDRESS`. The slow path reads the value from
     /// `VALUE`. A store to a page holding translated code always misses the write tag; the slow
     /// path then invalidates those blocks (`Cpu::code_written`) and sets `block_exit_requested`,
-    /// which `smc_check` must poll after the store.
+    /// which must be polled after the instruction (`defer_code_check`).
     fn mem_store(&mut self, size: u8, insn_index: u32, rip: u64) {
         self.store_access(size, insn_index, rip, false);
     }
@@ -2231,6 +2242,7 @@ impl<'a> Gen<'a> {
                 size,
                 stack,
                 preserve,
+                code_check: None,
             },
             insn_index,
             rip,
@@ -2377,9 +2389,50 @@ impl<'a> Gen<'a> {
         self.asm.leave_role(outer);
     }
 
-    /// Emits everything out of line: the self-modifying-code exits and the slow memory paths.
-    /// Placed after the block body (and after its final exit branch) so the hot path falls
-    /// through. Also resolves all labels.
+    /// `smc_check` for the instruction just lowered, whose slow paths are those from `first_slow`
+    /// on, without anything on its fast path. Only Rust sets `block_exit_requested`, and a store
+    /// that hits the write tag writes no page holding code, so the flag needs a look only after
+    /// a slow-path store: there, if it is set, what the instruction does after the store is
+    /// repeated out of line and the block is left. An interpreter fallback (`SlowAccess::Exec`)
+    /// needs nothing: `helper_exec` leaves the block itself. A lowering that branches after its
+    /// store keeps the inline check.
+    fn defer_code_check(&mut self, first_slow: usize, insn_index: u32, next_rip: u64) {
+        let movable = self.slow_paths[first_slow..].iter().all(|slow| {
+            !matches!(slow.access, SlowAccess::Store { .. })
+                || self.asm.movable_since(slow.resume).is_some()
+        });
+        if !movable {
+            self.smc_check(insn_index, next_rip);
+            return;
+        }
+        for slow in &mut self.slow_paths[first_slow..] {
+            if let SlowAccess::Store { code_check, .. } = &mut slow.access {
+                *code_check = self.asm.movable_since(slow.resume).map(|rest| CodeCheck {
+                    rest,
+                    next_rip,
+                    flags: self.pending_flags,
+                });
+            }
+        }
+    }
+
+    /// The end of a slow-path store: back to `resume`, or out of the block when it may have
+    /// changed the code (`defer_code_check`). Keeps the host flags, which the rest of the
+    /// instruction may have been given by its fast path.
+    fn finish_slow_store(&mut self, check: Option<CodeCheck>, resume: Label, insn_index: u32) {
+        let Some(check) = check else {
+            self.asm.b(resume);
+            return;
+        };
+        self.asm.ldrb(SCRATCH_B, CPU, BLOCK_EXIT_REQUESTED_OFFSET);
+        self.asm.cbz(SCRATCH_B, resume, false);
+        self.asm.repeat(check.rest);
+        self.pending_flags = check.flags;
+        self.flush_flags();
+        self.set_rip(check.next_rip);
+        self.exit_ok(insn_index + 1);
+    }
+
     /// Loads the slots of `reload` from `Cpu`, after a call that clobbered them (`VectorCache`).
     fn reload_vector_cache(&mut self, reload: [Option<u32>; VECTOR_CACHE_SLOTS]) {
         for (slot, offset) in reload.into_iter().enumerate() {
@@ -2478,6 +2531,9 @@ impl<'a> Gen<'a> {
             .resize(self.slow_paths.len(), assumptions);
     }
 
+    /// Emits everything out of line: the self-modifying-code exits and the slow memory paths.
+    /// Placed after the block body (and after its final exit branch) so the hot path falls
+    /// through. Also resolves all labels.
     fn emit_slows(&mut self) {
         #[cfg(jit_profile)]
         self.profile_end();
@@ -2652,6 +2708,7 @@ impl<'a> Gen<'a> {
                     size,
                     stack,
                     preserve,
+                    code_check,
                 } => {
                     let thunk = if stack {
                         self.addrs.store_stack
@@ -2661,6 +2718,9 @@ impl<'a> Gen<'a> {
                         self.addrs.store[size_index(size)]
                     };
                     self.call(thunk);
+                    self.reload_vector_cache(reload);
+                    self.finish_slow_store(code_check, slow.resume, slow.insn_index);
+                    continue;
                 }
             }
             self.reload_vector_cache(reload);
@@ -5916,6 +5976,7 @@ impl<'a> Gen<'a> {
         // A 66 prefix alone: a 16-bit operation (REX.W would have made it 64-bit).
         let word_operand = plain && insn.p66 && operand_size == 2;
         let mut is_store = false;
+        let first_slow = self.slow_paths.len();
         match insn.op {
             // add/or/adc/sbb/and/sub/xor/cmp and test (`lower::Lowering::Alu`)
             _ if Lowering::of(&insn).is_some() => {
@@ -6980,7 +7041,7 @@ impl<'a> Gen<'a> {
             _ => return false,
         }
         if is_store {
-            self.smc_check(insn_index, next_rip);
+            self.defer_code_check(first_slow, insn_index, next_rip);
         }
         self.inlined += 1;
         true
