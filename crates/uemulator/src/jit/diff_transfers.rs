@@ -322,6 +322,101 @@ fn a_return_in_another_mode_than_its_call_runs_the_code_of_that_mode() {
     }
 }
 
+/// A callee that changes MXCSR's exception masks returns through the ring to a landing compiled
+/// for the old ones (`GUARDED_FLOAT_CODE_TAG`), linked by the rounds before. Code for unmasked
+/// exceptions has to run after they are unmasked: the multiplication of a signaling NaN faults.
+#[test]
+fn a_return_from_a_callee_that_changed_the_exception_masks_runs_the_code_for_the_new_ones() {
+    use crate::cpu::xsave::XCR0_SUPPORTED;
+    const CR4_OSFXSR: u64 = 1 << 9;
+    const CR4_OSXMMEXCPT: u64 = 1 << 10;
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    const VECTOR_XM: u8 = 19;
+    const MASKED: u32 = 0x1f80;
+    const INVALID_UNMASKED: u32 = 0x1f00;
+    const SIGNALING_NAN: u64 = 0x7ff0_0000_0000_0001;
+    const ROUNDS: u64 = 12;
+    /// The round whose callee changes the masks, counted down.
+    const CHANGING_ROUND: u64 = 3;
+    // mov ecx, 12; (an image to restore, with the new MXCSR in it)
+    // again: call f; movapd xmm1, xmm4; mulsd xmm1, xmm5; movsd [rbx+32], xmm1; add r10, 1;
+    //        dec ecx; jnz again; hlt
+    // f: cmp ecx, 3; jne out; (load the new MXCSR); movsd xmm5, [rbx+16]; out: ret
+    const CASES: [(&str, &[u8]); 3] = [
+        (
+            "ldmxcsr [rbx+4]",
+            &[
+                0xb9, 0x0c, 0x00, 0x00, 0x00, 0xe8, 0x16, 0x00, 0x00, 0x00, 0x66, 0x0f, 0x28, 0xcc,
+                0xf2, 0x0f, 0x59, 0xcd, 0xf2, 0x0f, 0x11, 0x4b, 0x20, 0x49, 0x83, 0xc2, 0x01, 0xff,
+                0xc9, 0x75, 0xe6, 0xf4, 0x83, 0xf9, 0x03, 0x75, 0x09, 0x0f, 0xae, 0x53, 0x04, 0xf2,
+                0x0f, 0x10, 0x6b, 0x10, 0xc3,
+            ],
+        ),
+        (
+            "fxrstor [rbx+64]",
+            &[
+                0xb9, 0x0c, 0x00, 0x00, 0x00, 0x0f, 0xae, 0x43, 0x40, 0x8b, 0x43, 0x04, 0x89, 0x43,
+                0x58, 0xe8, 0x16, 0x00, 0x00, 0x00, 0x66, 0x0f, 0x28, 0xcc, 0xf2, 0x0f, 0x59, 0xcd,
+                0xf2, 0x0f, 0x11, 0x4b, 0x20, 0x49, 0x83, 0xc2, 0x01, 0xff, 0xc9, 0x75, 0xe6, 0xf4,
+                0x83, 0xf9, 0x03, 0x75, 0x09, 0x0f, 0xae, 0x4b, 0x40, 0xf2, 0x0f, 0x10, 0x6b, 0x10,
+                0xc3,
+            ],
+        ),
+        (
+            "xrstor [rbx+64]",
+            &[
+                0xb9, 0x0c, 0x00, 0x00, 0x00, 0xb8, 0x02, 0x00, 0x00, 0x00, 0x31, 0xd2, 0x0f, 0xae,
+                0x63, 0x40, 0x8b, 0x7b, 0x04, 0x89, 0x7b, 0x58, 0xe8, 0x16, 0x00, 0x00, 0x00, 0x66,
+                0x0f, 0x28, 0xcc, 0xf2, 0x0f, 0x59, 0xcd, 0xf2, 0x0f, 0x11, 0x4b, 0x20, 0x49, 0x83,
+                0xc2, 0x01, 0xff, 0xc9, 0x75, 0xe6, 0xf4, 0x83, 0xf9, 0x03, 0x75, 0x09, 0x0f, 0xae,
+                0x6b, 0x40, 0xf2, 0x0f, 0x10, 0x6b, 0x10, 0xc3,
+            ],
+        ),
+    ];
+    for (name, code) in CASES {
+        for (before, after) in [(MASKED, INVALID_UNMASKED), (INVALID_UNMASKED, MASKED)] {
+            let run = |jit| {
+                let mut h = Harness::new(code);
+                if jit && !h.enable_jit() {
+                    return None;
+                }
+                h.cpu.cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE;
+                h.cpu.xcr0 = XCR0_SUPPORTED;
+                h.cpu.mxcsr = before;
+                h.cpu.gpr[RBX] = SCRATCH;
+                h.cpu.gpr[R10] = 0;
+                h.cpu.xmm[4] = (1f64 / 3.0).to_bits() as u128;
+                h.cpu.xmm[5] = 3.1f64.to_bits() as u128;
+                h.write_u64(SCRATCH, (after as u64) << 32);
+                h.write_u64(SCRATCH + 16, SIGNALING_NAN);
+                let stop = h.run(10_000);
+                Some((stop, h.snapshot()))
+            };
+            let case = format!("{name}, mxcsr {before:#x} then {after:#x}");
+            let interpreted = run(false).unwrap();
+            if after == MASKED {
+                assert_eq!(interpreted.0, Stop::Halted, "{case}");
+            } else {
+                assert!(
+                    matches!(
+                        interpreted.0,
+                        Stop::Fault {
+                            vector: VECTOR_XM,
+                            ..
+                        }
+                    ),
+                    "{case}: {:?}",
+                    interpreted.0
+                );
+                assert_eq!(interpreted.1.gpr[R10], ROUNDS - CHANGING_ROUND, "{case}");
+            }
+            if let Some(jitted) = run(true) {
+                assert_eq!(jitted, interpreted, "{case}");
+            }
+        }
+    }
+}
+
 /// Makes the 8259 master deliver IRQ 1 at `IRQ_VECTOR`, and raises it.
 const IRQ_VECTOR: u8 = 0x21;
 

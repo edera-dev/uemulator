@@ -5,7 +5,8 @@
 use super::smp::Smp;
 use super::*;
 use crate::testkit::{
-    Harness, RAX, RBX, RDI, SmpRun, Stop, ThreadRun, run_smp, run_threads, run_threads_with,
+    Harness, RAX, RBX, RDI, SmpRun, Stop, ThreadRun, run_smp, run_smp_with, run_threads,
+    run_threads_with,
 };
 
 /// SIPI vector 8: the start-up code runs in real mode at 0x8000.
@@ -1106,6 +1107,100 @@ fn every_vcpu_adds_in_its_own_rounding_mode() {
     let [nearest, down, up, zero] = sums[0];
     assert!(down < nearest && nearest < up && zero == down, "{sums:?}");
     assert!(sums.iter().all(|engine| engine == &sums[0]), "{sums:?}");
+}
+
+/// Where both vCPUs of `time_shared_vcpus_do_not_return_through_each_others_calls` run, a large
+/// page that the second maps somewhere else, and that other place.
+const SHARED_LINEAR_CODE: u64 = 0x100_0000;
+const SECOND_CODE: u64 = 0x140_0000;
+const SECOND_TABLES: u64 = 0x180_0000;
+
+/// Time-shared vCPUs hand one `Jit` around, return rings and all, and a landing in the call's own
+/// page trusts that the call's translation still holds. It does not on another vCPU: this one's
+/// page tables have other code at the same address, called from the same place on the stack.
+#[test]
+fn time_shared_vcpus_do_not_return_through_each_others_calls() {
+    //   mov ecx, 300; again: call f; add eax, IMMEDIATE; dec ecx; jnz again; mov [rbx], eax
+    //   lock inc dword [r8]; wait: pause; cmp dword [r8], 2; jne wait; cli; hlt
+    //   f: mov edx, 1500; spin: dec edx; jnz spin; ret
+    const CALLS: [u8; 45] = [
+        0xb9, 0x2c, 0x01, 0x00, 0x00, 0xe8, 0x19, 0x00, 0x00, 0x00, 0x05, 0x11, 0x11, 0x11, 0x11,
+        0xff, 0xc9, 0x75, 0xf2, 0x89, 0x03, 0xf0, 0x41, 0xff, 0x00, 0xf3, 0x90, 0x41, 0x83, 0x38,
+        0x02, 0x75, 0xf8, 0xfa, 0xf4, 0xba, 0xdc, 0x05, 0x00, 0x00, 0xff, 0xca, 0x75, 0xfc, 0xc3,
+    ];
+    const IMMEDIATE_AT: usize = 11;
+    const ROUNDS: u32 = 300;
+    const ADDENDS: [u32; 2] = [1, 0x10000];
+    const SUMS: u64 = STALE_DATA + 0x200;
+    const PAGE_TABLE_BYTES: u64 = 0x1000;
+    const LARGE_PAGE_SHIFT: u64 = 21;
+    const ENTRY_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+    /// The same low bits, which pick the ring's entry.
+    const STACKS: [u64; 2] = [STALE_WORKER_STACKS, STALE_WORKER_STACKS + 0x10000];
+    let read_entry =
+        |cpu: &Cpu, at: u64| u64::from_le_bytes(cpu.ram[at as usize..][..8].try_into().unwrap());
+    // mov eax, SHARED_LINEAR_CODE; jmp rax
+    const ENTER: [u8; 7] = [0xb8, 0x00, 0x00, 0x00, 0x01, 0xff, 0xe0];
+    both_engines(|jit| {
+        let run = run_smp_with(
+            &ENTER,
+            2,
+            jit,
+            |cpu| {
+                for (addend, code) in ADDENDS.into_iter().zip([SHARED_LINEAR_CODE, SECOND_CODE]) {
+                    let mut bytes = CALLS;
+                    bytes[IMMEDIATE_AT..][..4].copy_from_slice(&addend.to_le_bytes());
+                    place(cpu, code, &bytes);
+                }
+                cpu.gpr[RAX] = 0;
+                cpu.gpr[RBX] = SUMS;
+                cpu.gpr[8] = STALE_EXITED;
+            },
+            |cpus| {
+                let (bsp, others) = cpus.split_first_mut().unwrap();
+                let second = &mut others[0];
+                bsp.gpr[RAX] = 0;
+                bsp.gpr[crate::testkit::RSP] = STACKS[0];
+                bsp.rip = SHARED_LINEAR_CODE;
+                start_in_long_mode(second, bsp, SHARED_LINEAR_CODE, STACKS[1]);
+                second.gpr[RBX] = SUMS + 8;
+                second.gpr[8] = STALE_EXITED;
+                // The three tables on the way to the large page, copied.
+                let mut table = bsp.cr3 & ENTRY_ADDRESS;
+                let mut entry_at = None;
+                for level in 0..3 {
+                    let copy = SECOND_TABLES + level * PAGE_TABLE_BYTES;
+                    let bytes = bsp.ram[table as usize..][..PAGE_TABLE_BYTES as usize].to_vec();
+                    place(bsp, copy, &bytes);
+                    if let Some(at) = entry_at {
+                        let entry = read_entry(bsp, at) & !ENTRY_ADDRESS | copy;
+                        place(bsp, at, &entry.to_le_bytes());
+                    }
+                    let index = if level == 2 {
+                        SHARED_LINEAR_CODE >> LARGE_PAGE_SHIFT
+                    } else {
+                        0
+                    };
+                    entry_at = Some(copy + index * 8);
+                    table = read_entry(bsp, copy + index * 8) & ENTRY_ADDRESS;
+                }
+                let at = entry_at.unwrap();
+                assert_eq!(table, SHARED_LINEAR_CODE, "a large page, mapped to itself");
+                let entry = read_entry(bsp, at) & !ENTRY_ADDRESS | SECOND_CODE;
+                place(bsp, at, &entry.to_le_bytes());
+                second.cr3 = SECOND_TABLES;
+                second.flush_tlb();
+            },
+        );
+        assert_shut_down(&run);
+        for (index, addend) in ADDENDS.into_iter().enumerate() {
+            assert_eq!(
+                run.read_u32(SUMS + 8 * index as u64),
+                ROUNDS * addend,
+                "vCPU {index}, jit {jit}"
+            );
+        }
+    });
 }
 
 const FLUSH_COUNTER: u64 = STALE_DATA + 0x20;

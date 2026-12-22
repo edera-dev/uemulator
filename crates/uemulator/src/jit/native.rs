@@ -110,9 +110,11 @@ const _: () = assert!(size_of::<ReturnEntry>() == 16);
 /// A landing goes on in its own page without looking at the exec TLB, which the call's block was
 /// entered through. That holds only while the guest may still use that translation, so there is a
 /// ring per TLB half, and whatever makes the guest's translations go away takes the entries with
-/// them (`Cpu::forget_returns`). And there is one per kind of block a landing can be in
-/// (`SHADOW_STACK_CODE_TAG`); 32-bit code empties them instead (`Cpu::set_code_tag`), it does not
-/// alternate with 64-bit code in one chain.
+/// them (`Cpu::forget_returns`). A landing also goes on to blocks of its own block's code tag
+/// without a lookup. `SHADOW_STACK_CODE_TAG` has rings of its own; every other bit of the tag, and
+/// the vCPU, is in `made_for`, and a change of it empties them all (`Cpu::set_code_tag`): the mode
+/// and the exception masks seldom change, and time-shared vCPUs hand one `Jit` around
+/// (`Cpu::swap_shared`) but not their page tables.
 ///
 /// The code an entry names stays until a flush or its segment's eviction, which `Jit::sync` sees.
 /// No guest state is kept here, so a lost entry costs only the chain stub.
@@ -123,7 +125,21 @@ struct ReturnRings {
     selected: usize,
     /// Those selected since they were last emptied, a bit each: the others are empty.
     used: u8,
+    made_for: ReturnsMadeFor,
 }
+
+/// What every entry in the rings was made for, besides what picks the ring.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct ReturnsMadeFor {
+    /// `Cpu::code_tag` without `RING_CODE_TAGS`.
+    code_tag: u64,
+    vcpu: u32,
+}
+
+/// The bits of a code tag that pick a ring (`Cpu::set_code_tag`).
+#[cfg(target_arch = "aarch64")]
+const RING_CODE_TAGS: u64 = SHADOW_STACK_CODE_TAG;
 #[cfg(target_arch = "aarch64")]
 const RETURN_RINGS: usize = 4;
 #[cfg(target_arch = "aarch64")]
@@ -142,6 +158,7 @@ impl ReturnRings {
             rings: Box::new([[empty; RETURN_RING_ENTRIES]; RETURN_RINGS]),
             selected: 0,
             used: 0,
+            made_for: ReturnsMadeFor::default(),
         }
     }
 
@@ -1586,13 +1603,19 @@ fn check_relocations(
 
 impl Cpu {
     /// Makes `tag` (`Cpu::code_tag`) the one whose blocks the chain stub looks for, and selects
-    /// the return ring for them and the privilege level: call it whenever either changed.
+    /// the return ring for them and the privilege level: call it whenever either changed, and
+    /// before running blocks on another vCPU than the last (`step_block` always does).
     pub(crate) fn set_code_tag(&mut self, tag: u64) {
         self.chain_phys_bias = self.ram_base.wrapping_sub(tag);
         #[cfg(target_arch = "aarch64")]
         if let Some(jit) = &mut self.jit {
-            if JitMode::from_code_tag(tag) != JitMode::from_code_tag(self.jit_code_tag) {
+            let made_for = ReturnsMadeFor {
+                code_tag: tag & !RING_CODE_TAGS,
+                vcpu: self.cpu_index,
+            };
+            if jit.returns.made_for != made_for {
                 jit.forget_returns();
+                jit.returns.made_for = made_for;
             }
             let mut ring = 0;
             if self.cpl == USER_CPL {
@@ -3280,6 +3303,38 @@ mod tests {
         cpu.set_cpl(1);
         cpu.set_code_tag(0);
         assert_eq!(cpu.return_ring, rings[0], "the supervisor's TLB half");
+    }
+
+    /// A landing leads to blocks of its own code tag, so a tag bit either has rings of its own or
+    /// empties them, also one that means nothing yet, and so does another vCPU's turn.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn no_return_ring_outlives_a_change_of_code_tag_or_of_vcpu() {
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&CALL_AND_RETURN);
+        cpu.jit = Some(Box::new(new_jit()));
+        let stale_after = |cpu: &mut Cpu, change: &dyn Fn(&mut Cpu)| {
+            cpu.set_code_tag(0);
+            let selected = cpu.return_ring as *mut ReturnEntry;
+            // SAFETY: the ring belongs to `cpu.jit`, which stays.
+            unsafe {
+                (*selected).landing = STALE_LANDING;
+            }
+            change(cpu);
+            // SAFETY: as above.
+            unsafe { (*(cpu.return_ring as *const ReturnEntry)).landing == STALE_LANDING }
+        };
+        assert!(stale_after(&mut cpu, &|cpu| cpu.set_code_tag(0)));
+        for bit in (0..u64::BITS).filter(|bit| CODE_TAG_MASK & 1 << bit != 0) {
+            assert!(
+                !stale_after(&mut cpu, &|cpu| cpu.set_code_tag(1 << bit)),
+                "bit {bit}"
+            );
+        }
+        assert!(!stale_after(&mut cpu, &|cpu| {
+            cpu.cpu_index ^= 1;
+            cpu.set_code_tag(0);
+        }));
     }
 
     #[test]

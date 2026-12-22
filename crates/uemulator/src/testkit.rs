@@ -505,6 +505,17 @@ const SMP_WATCHDOG: Duration = Duration::from_secs(30);
 /// real-mode trampoline for the others. With `jit` the vCPUs run the host JIT where they can
 /// (64-bit code); a host without one runs the interpreter either way.
 pub(crate) fn run_smp(code: &[u8], cpus: usize, jit: bool, setup: impl FnOnce(&mut Cpu)) -> SmpRun {
+    run_smp_with(code, cpus, jit, setup, |_| {})
+}
+
+/// `run_smp` with `run_threads_with`'s `prepare`.
+pub(crate) fn run_smp_with(
+    code: &[u8],
+    cpus: usize,
+    jit: bool,
+    setup: impl FnOnce(&mut Cpu),
+    prepare: impl FnOnce(&mut [Cpu]),
+) -> SmpRun {
     let mut ram = vec![0u8; HARNESS_RAM_BYTES];
     let state: BootState =
         boot::load(&mut ram, &fake_bzimage(code), None, "").expect("fake kernel must load");
@@ -526,7 +537,9 @@ pub(crate) fn run_smp(code: &[u8], cpus: usize, jit: bool, setup: impl FnOnce(&m
         cpu.jit = crate::jit::Jit::new(true).map(Box::new);
     }
     setup(&mut cpu);
-    let mut smp = crate::cpu::smp::Smp::new(cpu);
+    let mut cpus = crate::cpu::smp::secondary_cpus(cpu);
+    prepare(&mut cpus);
+    let mut smp = crate::cpu::smp::Smp::with_cpus(cpus, 0);
     let finished = Arc::new(AtomicBool::new(false));
     let watchdog = {
         let finished = finished.clone();
