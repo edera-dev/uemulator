@@ -3,7 +3,11 @@
 //! neighbours fault, so that a run may fault at any of its slots.
 
 use super::diff_tests::*;
-use crate::cpu::test_support::{PAGE, PTE_PRESENT_WRITABLE_USER, PageTables};
+use crate::cpu::CR0_WP;
+use crate::cpu::cet::{CET_SH_STK_EN, CR4_CET};
+use crate::cpu::test_support::{
+    PAGE, PTE_A, PTE_D, PTE_P, PTE_PRESENT_WRITABLE_USER, PTE_W, PageTables,
+};
 use crate::testkit::*;
 
 /// The page the stack is on, low enough for a disp32.
@@ -204,7 +208,29 @@ fn random_stack_runs_match_the_interpreter() {
     assert!((RUNS / 2..RUNS * 9 / 10).contains(&halted), "{halted}");
 }
 
-/// The same with threads' ordering, where each slot is its own `ldapr` or `stlr`.
+/// `code` on both engines with threads' ordering, where each slot of a run is its own `ldapr` or
+/// `stlr`; `None` without a JIT.
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn run_ordered(code: &[u8], prepare: impl Fn(&mut Harness)) -> Option<Differential> {
+    let mut interpreter = Harness::new(code);
+    prepare(&mut interpreter);
+    interpreter.cpu.ordered_memory = true;
+    let interpreter_stop = interpreter.run(1000);
+    let mut jitted = Harness::new(code);
+    if !jitted.enable_jit() {
+        return None;
+    }
+    prepare(&mut jitted);
+    jitted.cpu.ordered_memory = true;
+    jitted.cpu.jit.as_mut().unwrap().set_ordered_memory(true);
+    let jit_stop = jitted.run(1000);
+    Some(Differential {
+        interpreter,
+        interpreter_stop,
+        jit: Some((jitted, jit_stop)),
+    })
+}
+
 #[test]
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn random_stack_runs_match_the_interpreter_with_ordered_memory() {
@@ -213,30 +239,108 @@ fn random_stack_runs_match_the_interpreter_with_ordered_memory() {
     for run in 0..RUNS {
         let code = random_run(&mut rng);
         let (rsp, rbp) = (stack_pointer(&mut rng), stack_pointer(&mut rng));
-        let prepare = |harness: &mut Harness| {
+        let Some(result) = run_ordered(&code, |harness| {
             map_stack_page(harness);
             harness.cpu.gpr[RBX as usize] = STACK_PAGE + 0x600;
             harness.cpu.gpr[RSP as usize] = rsp;
             harness.cpu.gpr[RBP as usize] = rbp;
-            harness.cpu.ordered_memory = true;
-        };
-        let mut interpreter = Harness::new(&code);
-        prepare(&mut interpreter);
-        let interpreter_stop = interpreter.run(1000);
-        let mut jitted = Harness::new(&code);
-        if !jitted.enable_jit() {
+        }) else {
             return;
-        }
-        prepare(&mut jitted);
-        jitted.cpu.jit.as_mut().unwrap().set_ordered_memory(true);
-        let jit_stop = jitted.run(1000);
-        let result = Differential {
-            interpreter,
-            interpreter_stop,
-            jit: Some((jitted, jit_stop)),
         };
         if let Some(difference) = difference_in(&result, HOT_RAM) {
             panic!("run {run}, rsp {rsp:#x}, rbp {rbp:#x}, code {code:02x?}: {difference}");
+        }
+    }
+}
+
+const PUSH_RUNS: [&[u8]; 2] = [&[0x50], &[0x50, 0x51, 0x56]];
+const POP_RUNS: [&[u8]; 2] = [&[0x58], &[0x58, 0x59, 0x5e]];
+
+/// What the probe of a run must refuse though the page itself hits: a last slot that reaches into
+/// the next page, which is not mapped, and with threads a slot across a 16-byte granule, which
+/// faults in the host's `stlr` and `ldapr`.
+#[test]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn misaligned_stack_runs_match_the_interpreter() {
+    const ACROSS_THE_END: u64 = PAGE + 4;
+    const ACROSS_A_GRANULE: u64 = 0x404;
+    for ordered in [false, true] {
+        for (runs, popped) in [(PUSH_RUNS, 0), (POP_RUNS, 8)] {
+            for run in runs {
+                // `top` is the end of the highest slot either way.
+                let pops = run.len() as u64 * popped;
+                for (top, faults) in [(ACROSS_THE_END, true), (ACROSS_A_GRANULE, false)] {
+                    let code = [&TOUCH_STACK_PAGE[..], run, &[HLT]].concat();
+                    let prepare = |harness: &mut Harness| {
+                        map_stack_page(harness);
+                        harness.cpu.gpr[RSP as usize] = STACK_PAGE + top - pops;
+                    };
+                    let result = if ordered {
+                        let _guard = super::serialize_jit_tests();
+                        match run_ordered(&code, prepare) {
+                            Some(result) => result,
+                            None => return,
+                        }
+                    } else {
+                        run_serialized(&code, prepare)
+                    };
+                    let case = format!("ordered {ordered}, run {run:02x?}, top {top:#x}");
+                    if let Some(difference) = difference_in(&result, HOT_RAM) {
+                        panic!("{case}: {difference}");
+                    }
+                    assert_eq!(result.interpreter_stop != Stop::Halted, faults, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// Pushes to a page the TLB holds for reading only, and to a shadow-stack page it holds for
+/// shadow-stack accesses only: the tag names the right page, and only its rights bits
+/// (`TLB_TAG_READ_ONLY`, `TLB_TAG_SHADOW_STACK`) keep the run from writing it.
+#[test]
+fn pushes_to_pages_an_ordinary_store_may_not_write_fault() {
+    const SSP: u64 = STACK_PAGE + 0xc00;
+    // call over; nop; over: with a shadow stack in use, its push puts the shadow-stack entry into
+    // the TLB. (A call to the next instruction, displacement 0, pushes nothing there.)
+    const CALL_OVER: [u8; 6] = [0xe8, 1, 0, 0, 0, 0x90];
+    // mov rsp, rbx
+    const SWITCH_STACK: [u8; 3] = [0x48, 0x89, 0xdc];
+    for (first, shadow) in [(&READ_STACK_PAGE[..], false), (&CALL_OVER[..], true)] {
+        for run in PUSH_RUNS {
+            let code = [first, &SWITCH_STACK, run, &[HLT]].concat();
+            let result = run_serialized(&code, |harness| {
+                seed_registers_and_memory(harness);
+                let mut tables = PageTables::new(&mut harness.cpu);
+                let ordinary_stack = STACK_PAGE - 2 * PAGE;
+                let code_page = CODE_BASE & !(PAGE - 1);
+                for (page, physical, flags) in [
+                    (code_page, code_page, PTE_P | PTE_W),
+                    (ordinary_stack, SCRATCH + PAGE, PTE_P | PTE_W),
+                    // Read-only and dirty under writable tables: a shadow-stack page too.
+                    (STACK_PAGE, SCRATCH, PTE_P | PTE_A | PTE_D),
+                ] {
+                    let upper = PTE_P | PTE_W;
+                    let levels = [upper, upper, upper, flags];
+                    tables.map(&mut harness.cpu, page, physical, &levels);
+                }
+                harness.cpu.cr0 |= CR0_WP;
+                if shadow {
+                    harness.cpu.cr4 |= CR4_CET;
+                    harness.cpu.cet.s_cet = CET_SH_STK_EN;
+                    harness.cpu.cet.ssp = SSP;
+                }
+                harness.cpu.gpr[RSP as usize] = ordinary_stack + 0x800;
+                harness.cpu.gpr[RBX as usize] = STACK_PAGE + 0x400;
+            });
+            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                panic!("shadow {shadow}, run {run:02x?}: {difference}");
+            }
+            assert_eq!(result.interpreter.cpu.cr2, STACK_PAGE + 0x3f8);
+            if shadow {
+                assert_eq!(result.interpreter.cpu.cet.ssp, SSP - 8);
+            }
+            assert_ne!(result.interpreter_stop, Stop::Halted);
         }
     }
 }

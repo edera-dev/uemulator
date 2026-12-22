@@ -1805,6 +1805,8 @@ struct StackFallback {
     /// The deferred record where the fast path joins.
     pending_at_resume: Option<PendingFlags>,
     live_at_resume: Option<LiveFlags>,
+    /// The host registers that hold a translation there, one bit each.
+    translations_at_resume: u64,
 }
 
 /// The register embedded in the low three opcode bits (push/pop/mov r, imm), extended by REX.B.
@@ -3875,6 +3877,14 @@ impl<'a> Gen<'a> {
                 _ => *held = None,
             }
         }
+    }
+
+    /// The host registers that hold a translation, one bit each.
+    fn held_translations(&self) -> u64 {
+        core::iter::zip(TRANSLATION_HOSTS, &self.translations)
+            .filter(|(_, held)| held.is_some())
+            .map(|(host, _)| 1 << host)
+            .sum()
     }
 
     /// After a call on an out-of-line path that comes back into the block: the translations are
@@ -9543,6 +9553,7 @@ impl<'a> Gen<'a> {
             lanes: self.vector_cache.lanes,
             pending_at_resume: None,
             live_at_resume: None,
+            translations_at_resume: 0,
         };
         let slow_paths = self.slow_paths.len();
         let leaves = stack_step(&self.insns[index]) == Some(StackStep::Leave);
@@ -9828,6 +9839,7 @@ impl<'a> Gen<'a> {
         self.live = fallback.live;
         self.prepaid_insns = fallback.prepaid_insns;
         self.translations = Default::default();
+        let written = core::mem::take(&mut self.asm.written);
         let lanes = core::mem::replace(&mut self.vector_cache.lanes, fallback.lanes);
         for (step, range) in fallback.rips.windows(2).enumerate() {
             let index = fallback.index + step;
@@ -9841,8 +9853,18 @@ impl<'a> Gen<'a> {
             self.flush_flags();
         }
         self.pending_flags = None;
-        // These lowerings may use the registers as scratch, and nothing at `resume` knows.
-        self.zero_translations();
+        // The code at `resume` still trusts these. No lowering of a run's instructions makes a
+        // translation or uses such a register where the fast path did not, and slow paths zero
+        // them; one that starts to must `zero_translations` here. A test on every host and in
+        // every profile, as in `Asm::put`: a wrong host address would be silent.
+        let written = core::mem::replace(&mut self.asm.written, written);
+        if cfg!(test) {
+            assert_eq!(
+                written & fallback.translations_at_resume,
+                0,
+                "a stack run's fallback overwrote a live translation"
+            );
+        }
         self.asm.b(fallback.resume);
         debug_assert_eq!(self.live, fallback.live_at_resume);
         self.vector_cache.lanes = lanes;
@@ -13131,6 +13153,10 @@ impl<'a> Gen<'a> {
                 self.stack_run(index, run, run_rips);
                 // General registers and the stack only, and no slow path of its own.
                 self.after_instruction(index, run.instructions);
+                let held = self.held_translations();
+                if let Some(fallback) = self.stack_fallbacks.last_mut() {
+                    fallback.translations_at_resume = held;
+                }
                 joined_to_run = run.instructions - 1;
                 continue;
             }
