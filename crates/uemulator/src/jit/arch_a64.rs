@@ -8,9 +8,9 @@ use core::mem::offset_of;
 use super::a64::{self, Asm, NOP_WORD};
 use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::emit::{
-    CALL_TARGET, CARRY_STUB_RESULT, CPU, Gen, ICOUNT, ICOUNT_SIGN_BIT, PAGE_BASE, PINNED_RUNS,
-    SAVED_OPERAND, SAVED_RESULT, TLB_BASE, VALUE, host_has_lse, host_has_lse2, host_has_rcpc,
-    host_has_rcpc2,
+    ADDRESS, CALL_TARGET, CPU, FLUSH_SCRATCH, Gen, ICOUNT, ICOUNT_SIGN_BIT, PAGE_BASE,
+    PINNED_HOSTS, SAVED_EXTRA, SLOW_INFO, SLOW_RESULT, TLB_BASE, VALUE, host_has_lse,
+    host_has_lse2, host_has_rcpc, host_has_rcpc2,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -40,8 +40,8 @@ pub(crate) struct Prologue {
 /// A prologue stub or memory thunk a block may call (`Gen::call`). Only this file makes them, and
 /// every one that reaches Rust stores the pinned guest registers to `Cpu::gpr` before its helper
 /// runs and loads them back after (`spill_pinned`, `reload_pinned`; the flag stubs of
-/// `flags_stub` never touch x8..x15 and spill only on their way to Rust): a helper reads and writes guest registers
-/// through `Cpu`, and the Rust call clobbers x8..x15. A helper reached any other way would see
+/// `flags_stub` never touch them and spill only on their way to Rust): a helper reads and writes guest registers
+/// through `Cpu`, and the Rust call clobbers x8..x15 and x17. A helper reached any other way would see
 /// stale registers and lose the guest's, which is why `Gen::call` takes this and not an address.
 #[derive(Clone, Copy)]
 pub(crate) struct Stub(u64);
@@ -63,49 +63,41 @@ const ICOUNT_LIMIT_OFFSET: u32 = offset_of!(Cpu, icount_limit) as u32;
 /// instructions, and with both below it the sign of `ICOUNT` says which is larger, for a
 /// `next_event` of `u64::MAX` too.
 const ICOUNT_LIMIT_BITS: u32 = 62;
-/// `Cpu::gpr` is the first field, so `stp`/`ldp` (offsets up to 504) reach the pinned slots, and
-/// every run pairs up.
-const _: () = {
-    let mut run = 0;
-    while run < PINNED_RUNS.len() {
-        let (guest, _, count) = PINNED_RUNS[run];
-        assert!(offset_of!(Cpu, gpr) + GPR_BYTES * (guest + count) as usize <= 504);
-        assert!(guest % 2 == 0 && count % 2 == 0);
-        run += 1;
-    }
-};
+/// `Cpu::gpr` is the first field, so `stp`/`ldp` (offsets up to 504) reach its slots.
+const _: () = assert!(offset_of!(Cpu, gpr) + GPR_BYTES * PINNED_HOSTS.len() <= 504);
 
-/// The (host register, `Cpu` offset) of the first of each pair of pinned guest registers.
-fn pinned_pairs() -> impl Iterator<Item = (u32, i32)> {
-    PINNED_RUNS.into_iter().flat_map(|(guest, host, count)| {
-        (0..count as u32 / 2).map(move |pair| {
-            let offset = offset_of!(Cpu, gpr) + GPR_BYTES * (guest as usize + 2 * pair as usize);
-            (host + 2 * pair, offset as i32)
-        })
+/// The host registers of each pair of guest registers, and the `Cpu` offset of the first.
+fn pinned_pairs() -> impl Iterator<Item = (u32, u32, i32)> {
+    (0..PINNED_HOSTS.len()).step_by(2).map(|guest| {
+        let offset = offset_of!(Cpu, gpr) + GPR_BYTES * guest;
+        (PINNED_HOSTS[guest], PINNED_HOSTS[guest + 1], offset as i32)
     })
 }
 
-/// Stores the pinned guest registers (`emit::PINNED_RUNS`) to `Cpu::gpr`, and `Cpu::icount` from
+/// Stores the pinned guest registers (`emit::PINNED_HOSTS`) to `Cpu::gpr`, and `Cpu::icount` from
 /// `ICOUNT`,
 /// whose register Rust wants as the frame pointer: the trampoline's frame, with sp where the
-/// trampoline left it. Clobbers x17.
+/// trampoline left it. Clobbers the pinned registers.
 fn spill_pinned(asm: &mut Asm) {
-    const LIMIT: u32 = 17;
+    /// A guest register's own, free once that is stored: the callers hold helper arguments and
+    /// exit codes in the scratch registers.
+    const LIMIT: u32 = PINNED_HOSTS[11];
+    for (first, second, offset) in pinned_pairs() {
+        asm.stp_off(first, second, CPU, offset);
+    }
     asm.ldr(LIMIT, CPU, ICOUNT_LIMIT_OFFSET);
     asm.add(ICOUNT, ICOUNT, LIMIT, true);
     asm.str(ICOUNT, CPU, ICOUNT_OFFSET);
     asm.add_imm(FRAME_POINTER, a64::SP, 0, true);
-    for (host, offset) in pinned_pairs() {
-        asm.stp_off(host, host + 1, CPU, offset);
-    }
 }
 
 /// Loads the pinned guest registers from `Cpu::gpr`, and `ICOUNT` from `Cpu::icount` (the
 /// interpreter's `rep` counts its iterations there) and a new `Cpu::icount_limit`: Rust may have
-/// moved the deadline or asked the block to stop. Clobbers x16, x17 and the host flags.
+/// moved the deadline or asked the block to stop. Clobbers x16 and the host flags.
 fn reload_pinned(asm: &mut Asm) {
     const LIMIT: u32 = 16;
-    const EXIT_REQUESTED: u32 = 17;
+    /// Before the guest registers are loaded, this one among them.
+    const EXIT_REQUESTED: u32 = PINNED_HOSTS[11];
     asm.ldr(LIMIT, CPU, offset_of!(Cpu, next_event) as u32);
     asm.ldrb(
         EXIT_REQUESTED,
@@ -118,13 +110,13 @@ fn reload_pinned(asm: &mut Asm) {
     asm.csel(LIMIT, LIMIT, a64::XZR, a64::EQ);
     asm.str(LIMIT, CPU, ICOUNT_LIMIT_OFFSET);
     asm.sub(ICOUNT, ICOUNT, LIMIT, true);
-    for (host, offset) in pinned_pairs() {
-        asm.ldp_off(host, host + 1, CPU, offset);
+    for (first, second, offset) in pinned_pairs() {
+        asm.ldp_off(first, second, CPU, offset);
     }
     // In tests, every call out of block code wipes the vector registers the calling convention
-    // lets Rust clobber (of v8..v15 the high halves), so code that keeps something there across a call (the block's vector
-    // cache, `emit::VectorCache`) fails at once instead of only when the helper happens to use
-    // them.
+    // lets Rust clobber (of v8..v15 the high halves), so code that keeps something there across a
+    // call (the block's vector cache, `emit::VectorCache`) fails at once instead of only when the
+    // helper happens to use them.
     #[cfg(test)]
     {
         for register in (8..=15).chain(16..=31) {
@@ -145,9 +137,9 @@ const FRAME_POINTER: u32 = 29;
 const LINK_REGISTER: u32 = 30;
 const _: () = assert!(ICOUNT == FRAME_POINTER);
 /// 16-byte aligned frame: fp/lr, then the callee-saved registers the blocks use. Those are x19 and
-/// x20 (`CPU`, `TLB_BASE`), x21 (`PAGE_BASE`), x22, x23, x27 and x28 (guest r12..r15), x24..x26
-/// (values that must survive a slow-path helper call), then the slots below.
-const FRAME_SIZE: i32 = 224;
+/// x20 (`CPU`, `TLB_BASE`), x21 (`PAGE_BASE`) and x22..x28 (guest registers), then the slots
+/// below.
+const FRAME_SIZE: i32 = 256;
 const SAVE_X21: u32 = 88;
 /// The jump cache of the vCPU running the block, which the run loop passes to the trampoline: the
 /// code (and so the chain stub) is shared by every vCPU, the cache is not.
@@ -159,19 +151,27 @@ const SAVE_X22_X23: i32 = 32;
 const SAVE_X24_X25: i32 = 48;
 const SAVE_X26_X27: i32 = 64;
 const SAVE_X28: i32 = 80;
-/// Where a memory thunk keeps the access address, the host flags, the address of its info pair
-/// and its return address across the helper call (`thunk`), and a helper stub its return address
-/// (`helper_stub`). They used to live in callee-saved registers, which now hold guest registers.
-/// Stubs and thunks never nest, so the two share `STUB_RETURN_SLOT`.
+/// Where a memory thunk keeps the host flags, the address of its info pair, its return address
+/// and the scratch registers it preserves across the helper call (`thunk`), and a helper stub its
+/// return address (`helper_stub`). The callee-saved registers all hold guest registers. Stubs and
+/// thunks never nest, so the two share `STUB_RETURN_SLOT`.
 const THUNK_ADDRESS_SLOT: u32 = 128;
+/// The slot after the address: the two are stored as a pair.
 const THUNK_NZCV_SLOT: u32 = 136;
+const _: () = assert!(THUNK_NZCV_SLOT == THUNK_ADDRESS_SLOT + 8);
 const THUNK_INFO_SLOT: u32 = 144;
+/// The same slot outside a thunk: where block code puts a register aside for a moment, and where
+/// `record_carry_stub` leaves its result.
+pub(super) const STUB_SCRATCH_SLOT: u32 = THUNK_INFO_SLOT;
 const STUB_RETURN_SLOT: u32 = 152;
+/// x0 and x1, then `VALUE` and `SAVED_EXTRA`.
+const THUNK_X0_X1: i32 = 160;
+const THUNK_VALUE_EXTRA: i32 = 176;
 /// d8..d15, which the vector cache uses (`emit::VECTOR_CACHE_REGISTERS`) and Rust expects back.
-const SAVE_VECTORS: i32 = 160;
+const SAVE_VECTORS: i32 = 192;
 const SAVED_VECTORS: [u32; 4] = [8, 10, 12, 14];
 const _: () = assert!(
-    STUB_RETURN_SLOT as i32 + 8 <= SAVE_VECTORS
+    THUNK_VALUE_EXTRA + 16 <= SAVE_VECTORS
         && SAVE_VECTORS + 16 * SAVED_VECTORS.len() as i32 <= FRAME_SIZE
         && FRAME_SIZE % 16 == 0
 );
@@ -279,9 +279,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         load_signed: [1u8, 2, 4]
             .map(|size| thunk(&mut asm, Access::Load { size, signed: true }, exit_fail)),
         load_stack: thunk(&mut asm, Access::LoadStack, exit_fail),
-        store: SIZES.map(|size| thunk(&mut asm, Access::Store { size, keep: false }, exit_fail)),
-        store_keep: SIZES
-            .map(|size| thunk(&mut asm, Access::Store { size, keep: true }, exit_fail)),
+        store: SIZES.map(|size| thunk(&mut asm, Access::Store { size }, exit_fail)),
         store_stack: thunk(&mut asm, Access::StoreStack, exit_fail),
     };
     asm.finish();
@@ -303,8 +301,8 @@ enum FlagsStub {
 /// `flags::compute` in machine code for the lazy records a block leaves most (Eflags, Add, Sub,
 /// Logic, Inc, Dec, SzpCfOf at any width), so a condition the host flags no longer hold (a jcc
 /// starting a block, one after a memory access, one after `bt`) and the materializing of
-/// bt/pushf/adcx cost a few dozen instructions instead of a Rust call: the stub touches only x2..x7,
-/// x16 and x17, so the pinned guest registers stay where they are. Adc and Sbb records tail-jump
+/// bt/pushf/adcx cost a few dozen instructions instead of a Rust call: the stub touches only x0,
+/// x2..x7 and x16, so the pinned guest registers stay where they are. Adc and Sbb records tail-jump
 /// to `rust`, the `helper_stub` of the same helper, with x0, x1 and x30 as the block set them.
 /// `the_flag_stubs_match_compute_for_every_record` (below) holds the two to the same answers;
 /// change them together.
@@ -322,7 +320,7 @@ fn flags_stub(asm: &mut Asm, kind: FlagsStub, rust: Stub) -> Stub {
     const BYTE_BITS_SHIFT: u32 = 3;
     const WIDEST: u32 = 8;
     let (op, shift, result, source, flags, temp, aligned_result, aligned_source) =
-        (2, 3, 4, 5, 6, 7, 16, 17);
+        (2, 3, 4, 5, 6, 7, 16, 0);
     let start = asm.here();
     let (eflags, add, sub, done, fallback) = (
         asm.label(),
@@ -485,15 +483,18 @@ fn flags_stub(asm: &mut Asm, kind: FlagsStub, rust: Stub) -> Stub {
         }
     }
     asm.bind(fallback);
+    // Two of the branches here come after x0 (`aligned_source`) may have been in use.
+    asm.mov(0, CPU);
     asm.b_abs(rust.address());
     Stub(start)
 }
 
-/// The CF (0 or 1) of the flag record in `Cpu`, whatever its kind, in `CARRY_STUB_RESULT`. Touches
-/// no other register and leaves NZCV alone (the caller's scratch waits in the memory thunks' frame
+/// The CF (0 or 1) of the flag record in `Cpu`, whatever its kind, in `STUB_SCRATCH_SLOT`. Keeps
+/// NZCV and every register but the link register (its own scratch waits in the memory thunks' frame
 /// slots, which are free: a thunk never runs block code), so `Gen::flush_flags` can call it
-/// between any two instructions. The formulas are `flags::compute`'s, on operands aligned to bit
-/// 63; `the_carry_stub_matches_compute_for_every_record` holds the two to the same answers.
+/// between any two instructions, with a translation in x7 or x16 (`emit::TRANSLATION_HOSTS`). The
+/// formulas are `flags::compute`'s, on operands aligned to bit 63;
+/// `the_carry_stub_matches_compute_for_every_record` holds the two to the same answers.
 fn record_carry_stub(asm: &mut Asm) -> Stub {
     const LAZY_OP: u32 = offset_of!(Cpu, lazy_op) as u32;
     const LAZY_SIZE: u32 = offset_of!(Cpu, lazy_size) as u32;
@@ -510,7 +511,7 @@ fn record_carry_stub(asm: &mut Asm) -> Stub {
             && LazyFlagsOp::Sbb as u32 & 1 == 0
     );
     const _: () = assert!(CF == 1 && SZP_CF_OF_SRC_CF_BIT == 0);
-    let (op, result, temp, source) = (0, 1, 2, CARRY_STUB_RESULT);
+    let (op, result, temp, source) = (0, 1, 2, 3);
     let start = asm.here();
     let (kept, eflags, logic, adding, compare, done) = (
         asm.label(),
@@ -520,9 +521,8 @@ fn record_carry_stub(asm: &mut Asm) -> Stub {
         asm.label(),
         asm.label(),
     );
-    asm.str(op, a64::SP, THUNK_ADDRESS_SLOT);
-    asm.str(result, a64::SP, THUNK_INFO_SLOT);
-    asm.str(temp, a64::SP, STUB_RETURN_SLOT);
+    asm.stp_off(op, result, a64::SP, THUNK_X0_X1);
+    asm.stp_off(temp, source, a64::SP, THUNK_VALUE_EXTRA);
     asm.mrs_nzcv(op);
     asm.str(op, a64::SP, THUNK_NZCV_SLOT);
     asm.ldrb(op, CPU, LAZY_OP);
@@ -565,11 +565,11 @@ fn record_carry_stub(asm: &mut Asm) -> Stub {
     asm.bind(kept);
     assert!(asm.and_imm(source, source, CF, true));
     asm.bind(done);
+    asm.str(source, a64::SP, STUB_SCRATCH_SLOT);
     asm.ldr(op, a64::SP, THUNK_NZCV_SLOT);
     asm.msr_nzcv(op);
-    asm.ldr(op, a64::SP, THUNK_ADDRESS_SLOT);
-    asm.ldr(result, a64::SP, THUNK_INFO_SLOT);
-    asm.ldr(temp, a64::SP, STUB_RETURN_SLOT);
+    asm.ldp_off(op, result, a64::SP, THUNK_X0_X1);
+    asm.ldp_off(temp, source, a64::SP, THUNK_VALUE_EXTRA);
     asm.ret();
     Stub(start)
 }
@@ -608,71 +608,64 @@ fn exec_stub(asm: &mut Asm) -> Stub {
 enum Access {
     Load { size: u8, signed: bool },
     LoadStack,
-    Store { size: u8, keep: bool },
+    Store { size: u8 },
     StoreStack,
 }
 
 /// The out-of-line half of an inline memory access, shared by every block: what a block's slow
-/// path does is `adr x7, info; bl thunk; mov dst, x0; b resume`, where `info` is the
-/// instruction's `[page offset, block index]` pair next to the block (the thunk adds `PAGE_BASE` to get the rip). The thunk calls the Rust helper
-/// with the address in x2 (and the value in `VALUE` for stores), preserving the host flags,
-/// the address and (for read-modify-write stores, `keep`) x0 and x1 across the call, and
-/// returns to the block with the loaded value in x0. If the helper reports an exception the
-/// thunk leaves the block through `exit_fail` instead, with the status and the instruction's
-/// index. All of that used to be emitted per access, which made blocks several times bigger.
+/// path does is `adr x16, info; bl thunk; mov dst, x16; b resume`, where `info` is the
+/// instruction's `[page offset, block index]` pair next to the block (the thunk adds `PAGE_BASE`
+/// to get the rip). The thunk calls the Rust helper with the address in x2 (and the value in
+/// `VALUE` for stores), preserving the host flags, x0, x1, the address, `VALUE` and `SAVED_EXTRA`
+/// across the call (what the generators may keep across any memory access), and returns to the
+/// block with the loaded value in x16. If the helper reports an exception the thunk leaves the
+/// block through `exit_fail` instead, with the status and the instruction's index. All of that
+/// used to be emitted per access, which made blocks several times bigger.
 fn thunk(asm: &mut Asm, access: Access, exit_fail: u64) -> Stub {
-    const ADDRESS: u32 = 2;
-    const INFO: u32 = 7;
     const LOAD_STATUS: u32 = 1;
+    /// Free from the store of the return address to its reload.
+    const TEMPORARY: u32 = LINK_REGISTER;
     let start = asm.here();
-    // CALL_TARGET is a scratch until the call below.
-    asm.mrs_nzcv(CALL_TARGET);
-    asm.str(CALL_TARGET, a64::SP, THUNK_NZCV_SLOT);
-    asm.str(ADDRESS, a64::SP, THUNK_ADDRESS_SLOT);
-    asm.str(INFO, a64::SP, THUNK_INFO_SLOT);
     asm.str(LINK_REGISTER, a64::SP, STUB_RETURN_SLOT);
+    asm.mrs_nzcv(TEMPORARY);
+    asm.stp_off(ADDRESS, TEMPORARY, a64::SP, THUNK_ADDRESS_SLOT as i32);
+    asm.stp_off(0, 1, a64::SP, THUNK_X0_X1);
+    asm.stp_off(VALUE, SAVED_EXTRA, a64::SP, THUNK_VALUE_EXTRA);
+    asm.str(SLOW_INFO, a64::SP, THUNK_INFO_SLOT);
     // Tell the clock where in the block this access is (`Cpu::slow_access_insn`, index + 1);
     // the helper clears it.
-    asm.ldr(CALL_TARGET, INFO, 8);
-    asm.add_imm(CALL_TARGET, CALL_TARGET, 1, true);
-    asm.str(CALL_TARGET, CPU, offset_of!(Cpu, slow_access_insn) as u32);
+    asm.ldr(TEMPORARY, SLOW_INFO, 8);
+    asm.add_imm(TEMPORARY, TEMPORARY, 1, true);
+    asm.str(TEMPORARY, CPU, offset_of!(Cpu, slow_access_insn) as u32);
     let fail = asm.label();
-    let (helper, size, is_load, keep) = match access {
+    let (helper, size, is_load) = match access {
         Access::Load { size, .. } => (
             helpers::helper_load as *const () as usize as u64,
             size,
             true,
-            false,
         ),
         Access::LoadStack => (
             helpers::helper_load_stack as *const () as usize as u64,
             8,
             true,
-            false,
         ),
-        Access::Store { size, keep } => (
+        Access::Store { size } => (
             helpers::helper_store as *const () as usize as u64,
             size,
             false,
-            keep,
         ),
         Access::StoreStack => (
             helpers::helper_store_stack as *const () as usize as u64,
             8,
             false,
-            false,
         ),
     };
-    if keep {
-        asm.mov(SAVED_RESULT, 0);
-        asm.mov(SAVED_OPERAND, 1);
-    }
     if is_load {
         // helper_load(cpu, address, size, rip) -> (value in x0, status in x1)
         asm.mov(1, ADDRESS);
         asm.mov(0, CPU);
         asm.mov_imm(2, size as u64);
-        asm.ldr(3, INFO, 0);
+        asm.ldr(3, SLOW_INFO, 0);
         asm.add(3, 3, PAGE_BASE, true);
         spill_pinned(asm);
         asm.mov_imm(CALL_TARGET, helper);
@@ -681,19 +674,24 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64) -> Stub {
         // page fault taken as a #VMEXIT inside the helper changed rsp and rax in `Cpu`.
         reload_pinned(asm);
         asm.cbnz(LOAD_STATUS, fail, true);
-        if let Access::Load { size, signed: true } = access {
-            match size {
-                1 => asm.sxtb(0, 0, true),
-                2 => asm.sxth(0, 0, true),
-                _ => asm.sxtw(0, 0),
-            }
+        match access {
+            Access::Load {
+                size: 1,
+                signed: true,
+            } => asm.sxtb(SLOW_RESULT, 0, true),
+            Access::Load {
+                size: 2,
+                signed: true,
+            } => asm.sxth(SLOW_RESULT, 0, true),
+            Access::Load { signed: true, .. } => asm.sxtw(SLOW_RESULT, 0),
+            _ => asm.mov(SLOW_RESULT, 0),
         }
     } else {
         // helper_store(cpu, address, size, value, rip) -> status
         asm.mov(3, VALUE);
         asm.mov(1, ADDRESS);
         asm.mov_imm(2, size as u64);
-        asm.ldr(4, INFO, 0);
+        asm.ldr(4, SLOW_INFO, 0);
         asm.add(4, 4, PAGE_BASE, true);
         asm.mov(0, CPU);
         spill_pinned(asm);
@@ -702,13 +700,10 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64) -> Stub {
         reload_pinned(asm);
         asm.cbnz(0, fail, true);
     }
-    asm.ldr(CALL_TARGET, a64::SP, THUNK_NZCV_SLOT);
-    asm.msr_nzcv(CALL_TARGET);
-    asm.ldr(ADDRESS, a64::SP, THUNK_ADDRESS_SLOT);
-    if keep {
-        asm.mov(0, SAVED_RESULT);
-        asm.mov(1, SAVED_OPERAND);
-    }
+    asm.ldp_off(ADDRESS, TEMPORARY, a64::SP, THUNK_ADDRESS_SLOT as i32);
+    asm.msr_nzcv(TEMPORARY);
+    asm.ldp_off(0, 1, a64::SP, THUNK_X0_X1);
+    asm.ldp_off(VALUE, SAVED_EXTRA, a64::SP, THUNK_VALUE_EXTRA);
     asm.ldr(LINK_REGISTER, a64::SP, STUB_RETURN_SLOT);
     asm.ret();
     asm.bind(fail);
@@ -745,12 +740,12 @@ const CHAIN_RIP: u32 = 1;
 ///
 /// The miss path gives back the successor's pre-charge: the loop adds it again.
 /// One more of `kind` in `Cpu::jit_transitions` (`jit::transitions`), with the `jit-stats`
-/// feature; nothing without. Uses x16 and x17 and leaves NZCV alone, so it fits between any two
-/// instructions' worth of block code (x17 is `emit::FLUSH_SCRATCH`, free outside a flush) and
-/// anywhere in the stubs, which use x0..x7.
+/// feature; nothing without. Uses x16 and x30 and leaves NZCV alone, so it fits between any two
+/// instructions' worth of block code (x30 is `emit::FLUSH_SCRATCH`, free outside a flush) and
+/// anywhere in the chain stub, which uses x0..x7 and is entered with a `b`.
 pub(super) fn count_transition(asm: &mut Asm, kind: Transition) {
-    const COUNTER_ADDRESS: u32 = 16;
-    const COUNTER: u32 = 17;
+    const COUNTER_ADDRESS: u32 = CALL_TARGET;
+    const COUNTER: u32 = FLUSH_SCRATCH;
     if let Some(offset) = transitions::counter_offset(kind) {
         // `jit_transitions` is the last field of `Cpu`, past an `ldr` offset's reach.
         asm.mov_imm(COUNTER_ADDRESS, offset as u64);
@@ -1017,12 +1012,7 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
         addrs.chain,
         addrs.cross_page_check,
     ]);
-    for table in [
-        &addrs.load[..],
-        &addrs.load_signed[..],
-        &addrs.store[..],
-        &addrs.store_keep[..],
-    ] {
+    for table in [&addrs.load[..], &addrs.load_signed[..], &addrs.store[..]] {
         symbols.extend(table.iter().map(|stub| stub.address()));
     }
     symbols
@@ -1213,24 +1203,25 @@ mod tests {
         const NZCV_VALUES: [u64; 2] = [0xa000_0000, 0x5000_0000];
         let memory = crate::sys::ExecMem::new(16384).unwrap();
         let mut asm = Asm::new(memory.base());
-        // fn(cpu, report, nzcv): x19 = cpu, x20 = report, x0..x2 seeded, and a block's frame.
+        // fn(cpu, report, nzcv): x19 = cpu, x20 = report, x0..x3 seeded, and a block's frame.
         asm.stp_pre(29, 30, a64::SP, -32);
         asm.stp_off(19, 20, a64::SP, 16);
         asm.stp_pre(29, 30, a64::SP, -FRAME_SIZE);
         asm.mov(CPU, 0);
         asm.mov(REPORT, 1);
         asm.msr_nzcv(2);
-        for register in 0..3 {
+        for register in 0..4 {
             asm.mov_imm(register, SCRATCH_VALUE + register as u64);
         }
         let call = asm.here();
         asm.nop();
-        for register in 0..3 {
+        for register in 0..4 {
             asm.str(register, REPORT, 8 * register);
         }
         asm.mrs_nzcv(0);
-        asm.str(0, REPORT, 24);
-        asm.str(CARRY_STUB_RESULT, REPORT, 32);
+        asm.str(0, REPORT, 32);
+        asm.ldr(0, a64::SP, STUB_SCRATCH_SLOT);
+        asm.str(0, REPORT, 40);
         asm.ldp_post(29, 30, a64::SP, FRAME_SIZE);
         asm.ldp_off(19, 20, a64::SP, 16);
         asm.ldp_post(29, 30, a64::SP, 32);
@@ -1242,7 +1233,7 @@ mod tests {
         asm.code[at] = 0x9400_0000u32 | (offset as u32 & 0x03ff_ffff);
         let _guard = crate::jit::serialize_jit_tests();
         memory.write(0, &asm.code);
-        let function: extern "C" fn(*mut Cpu, *mut [u64; 5], u64) =
+        let function: extern "C" fn(*mut Cpu, *mut [u64; 6], u64) =
             unsafe { core::mem::transmute(memory.base() as usize) };
         let mut harness = crate::testkit::Harness::new(&[]);
         let cpu = &mut harness.cpu;
@@ -1257,7 +1248,7 @@ mod tests {
                             cpu.eflags = dst ^ src;
                             let carry = compute(op, size, dst, src, src2, cpu.eflags) & CF;
                             for nzcv in NZCV_VALUES {
-                                let mut report = [0; 5];
+                                let mut report = [0; 6];
                                 function(cpu, &mut report, nzcv);
                                 assert_eq!(
                                     report,
@@ -1265,6 +1256,7 @@ mod tests {
                                         SCRATCH_VALUE,
                                         SCRATCH_VALUE + 1,
                                         SCRATCH_VALUE + 2,
+                                        SCRATCH_VALUE + 3,
                                         nzcv,
                                         carry
                                     ],

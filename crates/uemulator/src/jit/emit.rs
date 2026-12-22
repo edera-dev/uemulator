@@ -13,21 +13,22 @@
 //! - `PAGE_BASE` (x21): guest address of the block's page. Blocks are position independent: every
 //!   guest rip they use is `PAGE_BASE` plus an offset known when the block is translated (see
 //!   `Gen::rip_to`), and the `rip`s in `compile` and below are such offsets, not addresses.
-//! - x24..x26 (`SAVED_RESULT`, `SAVED_OPERAND`, `SAVED_EXTRA`): values block code needs after a
-//!   slow-path helper call. Callee-saved, like x22, x23, x27 and x28; the prologue saves all.
 //! - `ICOUNT` (x29): `Cpu::icount` less `Cpu::icount_limit`, so not negative means stop. The
 //!   field is stale while a block runs; every `Stub` and exit stub stores it before Rust runs
 //!   and loads it back after, with the pinned registers.
-//! - x8..x15 hold guest rax..rdi and x22, x23, x27, x28 guest r12..r15 (`pinned_host`). They
-//!   are never scratch: block code may write them only through `store_gpr`/`write_reg`, and
-//!   reaches Rust only through a `Stub`, which stores them to `Cpu::gpr` and loads them back
-//!   around the helper.
-//! - x0..x7 and x16 are caller-saved scratch: x0/x1 are the ALU operands and the helper
+//! - Every guest register has a host register (`PINNED_HOSTS`): x8..x15 hold rax..rdi, x22..x28
+//!   and x17 r8..r15. They are never scratch: block code may write them only through
+//!   `store_gpr`/`write_reg`, and reaches Rust only through a `Stub`, which stores them to
+//!   `Cpu::gpr` and loads them back around the helper.
+//! - x0..x7, x16 and x30 are scratch: x0/x1 are the ALU operands and the helper
 //!   argument/return registers, `ADDRESS` (x2) the guest linear address being accessed,
 //!   `SCRATCH_A..C` (x3..x5) temporaries of address arithmetic and the TLB probe, `VALUE` (x6)
-//!   the value moved by mov-style instructions, x16 the helper call target.
-//!   Any helper call clobbers all of them, which is why operands are loaded in an order that
-//!   keeps nothing live across a memory access (see `Gen::alu`).
+//!   the value moved by mov-style instructions, `SAVED_EXTRA` (x7) one an instruction needs after
+//!   a memory access, x16 the helper call target. x30 is `FLUSH_SCRATCH`: a block never returns,
+//!   so the link register is only in use from a `bl` to the end of its stub.
+//!   A memory access (`Gen::mem_load`, `Gen::mem_store` and the stack forms) keeps x0, x1,
+//!   `ADDRESS`, `VALUE` and `SAVED_EXTRA`, on its slow path too (`arch_a64::thunk`), and clobbers
+//!   the rest. Every other helper call clobbers all of them.
 //!
 //! Exit protocol. A block never returns by itself; it ends with a branch to one of the stubs in
 //! the prologue (addresses in `Addrs`): `exit_ok` with x0 = `retired << EXIT_COUNT_SHIFT`,
@@ -53,6 +54,7 @@ use core::mem::{offset_of, size_of};
 
 use super::a64::*;
 pub(super) use super::arch::Stub;
+use super::arch::STUB_SCRATCH_SLOT;
 use super::blocks::{self, RegionPlan};
 use super::helpers::*;
 use super::lower::{
@@ -229,73 +231,68 @@ pub(super) const TLB_BASE: u32 = 20;
 /// address a block needs is this plus a translation-time offset. Callee-saved, so helper calls
 /// keep it.
 pub(super) const PAGE_BASE: u32 = 21;
-/// Guest rax..rdi (`Cpu::gpr[0..8]`) live in host x8..x15, and r12..r15 in x22, x23, x27 and x28,
+/// The host register of each guest register (`Cpu::gpr`), indexed by its number. They live there
 /// for as long as generated code runs, across chained and linked blocks: the trampoline loads
 /// them, and every way out of generated code (the exit stubs, every helper stub and memory
 /// thunk, see `Stub`) stores them back to `Cpu::gpr` first, and the stubs that return reload
 /// them, since the helper may have changed them (the interpreter; `Cpu::vmexit` inside a
-/// slow-path access rewrites rsp and rax). r12..r15 are the SysV callee-saved registers
-/// compilers keep loop variables in; r8..r11 stay in `Cpu` for want of host registers (x24..x26
-/// carry values across slow paths, x16..x18 and x29/x30 have fixed jobs). The assembler refuses
-/// to let block code write them except through `load_gpr`/`store_gpr`/`write_reg`
+/// slow-path access rewrites rsp and rax). So it makes no difference that x8..x15 and x17 are
+/// caller-saved. What is left is x0..x7, x16 and x30 for scratch, and x18, which the platform
+/// owns on macOS and Windows. The assembler refuses to let block code write them except through `load_gpr`/`store_gpr`/`write_reg`
 /// (`Asm::reserve`), or touch their `Cpu::gpr` slots (`Asm::reserve_slots`), and refuses
 /// `blr`/`br`/`bl_abs` there, so a lowering that hard-codes one as scratch fails every test that
 /// compiles it. `docs/plans/06-jit.md`, "Pinned guest registers".
-///
-/// Each run is (first guest register, first host register, length); every run has an even
-/// length and starts at an even guest register, so `arch_a64` spills and reloads it in pairs.
-pub(super) const PINNED_RUNS: [(u8, u32, u8); 3] = [(0, 8, 8), (12, 22, 2), (14, 27, 2)];
+pub(super) const PINNED_HOSTS: [u32; 16] = [
+    8, 9, 10, 11, 12, 13, 14, 15, // rax..rdi
+    24, 25, 26, 17, // r8..r11
+    22, 23, 27, 28, // r12..r15
+];
 pub(super) const PINNED_HOST_MASK: u32 = {
     let mut mask = 0;
-    let mut run = 0;
-    while run < PINNED_RUNS.len() {
-        let (_, host, count) = PINNED_RUNS[run];
-        mask |= ((1 << count) - 1) << host;
-        run += 1;
+    let mut guest = 0;
+    while guest < PINNED_HOSTS.len() {
+        assert!(mask & 1 << PINNED_HOSTS[guest] == 0);
+        mask |= 1 << PINNED_HOSTS[guest];
+        guest += 1;
     }
     mask
 };
 
-/// The host register guest register `reg` lives in, if it is pinned.
+/// The host register guest register `reg` lives in.
 pub(super) fn pinned_host(reg: u8) -> Option<u32> {
-    PINNED_RUNS.iter().find_map(|&(guest, host, count)| {
-        (guest..guest + count)
-            .contains(&reg)
-            .then(|| host + (reg - guest) as u32)
-    })
+    PINNED_HOSTS.get(reg as usize).copied()
 }
 
-/// Callee-saved homes for values that must outlive a slow-path helper call: the result and
-/// second operand of a read-modify-write instruction whose store takes the slow path (its flags
-/// are recorded only after the store succeeded), a computed branch target, and a value the
-/// instruction still needs after a call (a carry-in or a shift count).
-pub(super) const SAVED_RESULT: u32 = 24;
-pub(super) const SAVED_OPERAND: u32 = 25;
-const SAVED_EXTRA: u32 = 26;
+/// A value the instruction still needs after a memory access, when x0, x1 and `VALUE` are taken:
+/// a carry-in, a shift count, a branch target. The memory thunks keep it; the other stubs do not.
+pub(super) const SAVED_EXTRA: u32 = 7;
 /// `Cpu::icount`, relative to `Cpu::icount_limit`, while block code runs (see the module docs). In memory it was one chain of
 /// load, add and store through every block, and an M5's cores forward such a store late more
 /// often than not: a five-instruction loop ran at half the speed it does with the count here.
-/// It is the frame pointer, the last register left: Rust gets a valid one back in every stub
+/// It is the frame pointer: Rust gets a valid one back in every stub
 /// (`arch_a64::spill_pinned`), but a profiler that stops the thread in block code finds no callers.
 pub(super) const ICOUNT: u32 = 29;
 /// Clear once generated code has to go back to the run loop.
 pub(super) const ICOUNT_SIGN_BIT: u32 = 63;
-/// The slow path hands its info pair to the thunk in this register.
-const SLOW_INFO: u32 = 7;
-const ADDRESS: u32 = 2;
+pub(super) const ADDRESS: u32 = 2;
 pub(super) const SCRATCH_A: u32 = 3;
 const SCRATCH_B: u32 = 4;
 const SCRATCH_C: u32 = 5;
 pub(super) const VALUE: u32 = 6;
 /// Intra-procedure-call scratch register of AAPCS64; holds the target of `blr`.
 pub(super) const CALL_TARGET: u32 = 16;
+/// The slow path hands its info pair to the thunk in this register, and a load thunk its result
+/// back: the registers below are the ones it keeps.
+pub(super) const SLOW_INFO: u32 = CALL_TARGET;
+pub(super) const SLOW_RESULT: u32 = CALL_TARGET;
 /// The host registers that keep a guest translation from one guest instruction to the next
 /// (`Gen::translations`): each holds a host address, or zero once a slow path ran. They are the
 /// only scratch registers with a meaning between instructions. A lowering may still use them as
 /// scratch without asking: writing one ends its translation (`Gen::sync_translations`), and
-/// so does any call, so code that does it often costs probes, not correctness. x0..x6 are dead
-/// at every instruction boundary; x17 is `FLUSH_SCRATCH`.
-const TRANSLATION_HOSTS: [u32; 2] = [SLOW_INFO, CALL_TARGET];
+/// so does any call, so code that does it often costs probes, not correctness. One that has
+/// written `SAVED_EXTRA` has it to itself for the rest of the instruction
+/// (`Gen::extra_is_claimed`). x0..x6 and x30 are dead at every instruction boundary.
+const TRANSLATION_HOSTS: [u32; 2] = [CALL_TARGET, SAVED_EXTRA];
 
 /// Indices of rax, rdx and rsp in `Cpu::gpr`.
 const RAX: u8 = 0;
@@ -456,9 +453,6 @@ enum SlowAccess {
         value: u32,
         size: u8,
         stack: bool,
-        /// The caller still needs x0 and x1 (result and operand of a read-modify-write) after
-        /// the store; the slow path parks them in `SAVED_RESULT`/`SAVED_OPERAND` across the call.
-        preserve: bool,
         /// Set once the instruction is lowered (`Gen::defer_code_check`).
         code_check: Option<CodeCheck>,
     },
@@ -891,8 +885,8 @@ enum Transfer {
     /// Into host register `dst`, which may be a pinned guest register, extended to 64 bits.
     Load { dst: u32, extension: Extension },
     /// The low bytes of host register `value`: a pinned one, xzr, or any scratch register but
-    /// `ADDRESS` and `SCRATCH_A..C`. `preserve` as in `SlowAccess::Store`.
-    Store { value: u32, preserve: bool },
+    /// `ADDRESS` and `SCRATCH_A..C`.
+    Store { value: u32 },
     /// None yet: the host address only, for a lowering that makes the access itself
     /// (`Gen::host_address`).
     HostAddress {
@@ -928,6 +922,8 @@ struct UnmergedAccess {
     rip: u64,
     /// The register to zero first: this access made the shared probe that missed.
     missed: Option<u32>,
+    /// `SlowPath::extra_claimed`.
+    extra_claimed: bool,
     /// `SlowPath::flags` and `SlowPath::lanes`.
     flags: Option<PendingFlags>,
     lanes: LaneState,
@@ -941,6 +937,8 @@ struct SlowPath {
     access: SlowAccess,
     /// The host register the access's address is in; the thunks want it in `ADDRESS`.
     address: u32,
+    /// `Gen::extra_is_claimed` at the access.
+    extra_claimed: bool,
     /// Index in the block of the instruction making the access.
     insn_index: u32,
     rip: u64,
@@ -1472,12 +1470,9 @@ fn dst_reg_host(dst: Dst) -> Option<u32> {
     }
 }
 
-/// The one register `Gen::flush_flags` uses: nothing else in block code does (x16 is
-/// `and_constant`'s), so a flush can go anywhere between two instructions' worth of code.
-const FLUSH_SCRATCH: u32 = 17;
-
-/// Where `Addrs::record_carry` returns the carry.
-pub(super) const CARRY_STUB_RESULT: u32 = FLUSH_SCRATCH;
+/// The one register `Gen::flush_flags` uses: nothing in block code keeps a value there where a
+/// record can be pending, so a flush can go anywhere between two instructions' worth of code.
+pub(super) const FLUSH_SCRATCH: u32 = 30;
 
 /// The read-modify-write of a memory operand that `Gen::memory_rmw` makes atomic.
 #[derive(Clone, Copy)]
@@ -1837,7 +1832,7 @@ pub(crate) struct Addrs {
     pub whole_vector: Stub,
     /// The same for `helper_materialize_flags(cpu)`.
     pub materialize_flags: Stub,
-    /// The CF of the flag record in `Cpu` into `CARRY_STUB_RESULT`; preserves everything else
+    /// The CF of the flag record in `Cpu` into `STUB_SCRATCH_SLOT`; keeps every register
     /// (`arch_a64::record_carry_stub`), so it is called with `Asm::bl_leaf`.
     pub record_carry: Stub,
     /// The same for `helper_rdtsc(cpu)` and `helper_pause(cpu)`.
@@ -1853,14 +1848,13 @@ pub(crate) struct Addrs {
     /// The mapping check in front of a cross-page link slot (`arch_a64::cross_page_check`).
     pub cross_page_check: u64,
     /// Memory-access thunks, indexed by `size_index` (1, 2, 4, 8 bytes), for the slow path of
-    /// the inline TLB probe: zero-extending loads, stores, and stores that keep x0 and x1.
+    /// the inline TLB probe: zero-extending loads and stores.
     /// Sign-extending loads exist for 1, 2 and 4 bytes. The stack variants (push/pop/call/ret)
     /// differ only in the fault they raise for a non-canonical address.
     pub load: [Stub; 4],
     pub load_signed: [Stub; 3],
     pub load_stack: Stub,
     pub store: [Stub; 4],
-    pub store_keep: [Stub; 4],
     pub store_stack: Stub,
 }
 
@@ -1958,6 +1952,9 @@ pub(crate) struct Gen<'a> {
     translations: Translations,
     /// `asm.calls` when `sync_translations` last looked.
     translations_calls: u32,
+    /// What the current guest instruction wrote before `sync_translations` last cleared
+    /// `asm.written`.
+    written_this_instruction: u64,
     /// Bits of the registers of `TRANSLATION_HOSTS` this block ever used, which its slow paths
     /// must zero.
     translation_hosts_used: u64,
@@ -2088,10 +2085,10 @@ impl<'a> Gen<'a> {
     pub fn new(base: u64, addrs: &'a Addrs, insns: &'a [Insn]) -> Self {
         let mut asm = Asm::new(base);
         asm.reserve(PINNED_HOST_MASK);
-        for (guest, _, count) in PINNED_RUNS {
-            let start = GPR_OFFSET + GPR_SIZE * guest as u32;
-            asm.reserve_slots(CPU, start..start + GPR_SIZE * count as u32);
-        }
+        asm.reserve_slots(
+            CPU,
+            GPR_OFFSET..GPR_OFFSET + GPR_SIZE * PINNED_HOSTS.len() as u32,
+        );
         Gen {
             #[cfg(jit_profile)]
             profile: BlockProfile::new(&[], &[], 0),
@@ -2106,6 +2103,7 @@ impl<'a> Gen<'a> {
             vector_cache: VectorCache::default(),
             translations: Default::default(),
             translations_calls: 0,
+            written_this_instruction: 0,
             translation_hosts_used: 0,
             unpinned_written: 0,
             unmerged_accesses: Vec::new(),
@@ -2151,21 +2149,25 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Counts the executions of the code emitted from here to `profile_end`. Uses x17 and x30 (the
-    /// trampoline saved it, and only a `bl` gives it a meaning in block code), not x16, which can
-    /// hold a translation between instructions, and leaves NZCV alone.
+    /// Counts the executions of the code emitted from here to `profile_end`. Uses x30, and x16
+    /// behind the back of `translations`, which it may hold one of: it is put back. Leaves NZCV
+    /// alone.
     #[cfg(jit_profile)]
     fn profile_begin(&mut self, insn: Option<usize>, tail: &'static str) {
-        const COUNTER_ADDRESS: u32 = 30;
-        const COUNTER: u32 = 17;
+        const COUNTER_ADDRESS: u32 = CALL_TARGET;
+        const COUNTER: u32 = FLUSH_SCRATCH;
         self.profile_end();
         let Some((counter, address)) = self.profile.claim_counter() else {
             return;
         };
+        let written = self.asm.written;
+        self.asm.str(COUNTER_ADDRESS, SP, STUB_SCRATCH_SLOT);
         self.asm.mov_imm(COUNTER_ADDRESS, address);
         self.asm.ldr(COUNTER, COUNTER_ADDRESS, 0);
         self.asm.add_imm(COUNTER, COUNTER, 1, true);
         self.asm.str(COUNTER, COUNTER_ADDRESS, 0);
+        self.asm.ldr(COUNTER_ADDRESS, SP, STUB_SCRATCH_SLOT);
+        self.asm.written = written;
         self.profile.begin(insn, tail, counter, self.asm.code.len());
     }
 
@@ -2322,7 +2324,7 @@ impl<'a> Gen<'a> {
 
     /// Makes bit 0 of `lazy_src` the CF of the record in `Cpu`, which an inc or dec record is about
     /// to replace. Inc, Dec and SzpCfOf records have it there, and a loop's own `dec` is usually
-    /// the last one stored. Clobbers `FLUSH_SCRATCH` only and leaves NZCV alone.
+    /// the last one stored. Clobbers only `FLUSH_SCRATCH` and leaves NZCV alone.
     fn keep_old_carry(&mut self) {
         const FIRST_KEEPING_CARRY: u32 = LazyFlagsOp::Inc as u32;
         const _: () = assert!(
@@ -2338,7 +2340,8 @@ impl<'a> Gen<'a> {
             .sub_imm(FLUSH_SCRATCH, FLUSH_SCRATCH, FIRST_KEEPING_CARRY, false);
         self.asm.tbz(FLUSH_SCRATCH, SIGN_BIT, kept);
         self.asm.bl_leaf(self.addrs.record_carry.address());
-        self.asm.str(CARRY_STUB_RESULT, CPU, LAZY_SRC_OFFSET);
+        self.asm.ldr(FLUSH_SCRATCH, SP, STUB_SCRATCH_SLOT);
+        self.asm.str(FLUSH_SCRATCH, CPU, LAZY_SRC_OFFSET);
         self.asm.bind(kept);
     }
 
@@ -2417,7 +2420,7 @@ impl<'a> Gen<'a> {
     }
 
     /// One more of `kind` (`jit::transitions`), with the `jit-stats` feature; nothing without.
-    /// Uses x16 and x17 only, and leaves NZCV alone.
+    /// Uses x16 and x30 only, and leaves NZCV alone.
     fn count_transition(&mut self, kind: Transition) {
         super::arch::count_transition(&mut self.asm, kind);
     }
@@ -2902,19 +2905,17 @@ impl<'a> Gen<'a> {
         } else if loads.contains(&op) {
             self.write_reg(0, false, size, VALUE);
         } else {
-            // cmps: [esi] - [edi]; scas: accumulator - [edi]. The first operand waits in a
-            // callee-saved register across the second load's slow path.
+            // cmps: [esi] - [edi]; scas: accumulator - [edi]. The second load keeps x0.
             if compares.contains(&op) {
-                self.asm.mov(SAVED_OPERAND, VALUE);
+                self.asm.mov(0, VALUE);
             } else {
-                self.read_reg(SAVED_OPERAND, 0, false);
+                self.read_reg(0, 0, false);
             }
             self.load_gpr(ADDRESS, RDI);
             if !wide {
                 self.asm.uxtw(ADDRESS, ADDRESS);
             }
             self.mem_load(1, size, false, insn_index, rip);
-            self.asm.mov(0, SAVED_OPERAND);
             self.compare_x0_x1(size);
         }
         // step = size - 2 * size * DF; flags-neutral, so a cmps/scas result stays live.
@@ -2957,9 +2958,6 @@ impl<'a> Gen<'a> {
         self.store_lazy_op(FlagKind::Sub, size);
     }
 
-    /// `rd = rn & constant` (64-bit). A constant that is not an encodable bitmask immediate is
-    /// materialised in `CALL_TARGET`, which nothing else uses while a probe runs; `and_imm`
-    /// emits nothing in that case, so ignoring its result would silently drop the mask.
     /// Zero-extends the low `size` bytes of `register` in place (nothing at 8 bytes).
     fn zero_extend(&mut self, register: u32, size: u8) {
         match size {
@@ -2970,6 +2968,9 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `rd = rn & constant` (64-bit). A constant that is not an encodable bitmask immediate is
+    /// materialised in `CALL_TARGET`, which nothing else uses while a probe runs; `and_imm`
+    /// emits nothing in that case, so ignoring its result would silently drop the mask.
     fn and_constant(&mut self, rd: u32, rn: u32, constant: u64) {
         if !self.asm.and_imm(rd, rn, constant, true) {
             self.asm.mov_imm(CALL_TARGET, constant);
@@ -3161,7 +3162,8 @@ impl<'a> Gen<'a> {
     }
 
     /// Loads `size` bytes at `ADDRESS` into `dst` (zero- or sign-extended to 64 bits). The slow
-    /// path preserves `ADDRESS` and the host flags but, being a call, nothing else.
+    /// path preserves the host flags, x0, x1, `ADDRESS`, `VALUE` and `SAVED_EXTRA` but, being a
+    /// call, no other scratch register.
     fn mem_load(&mut self, dst: u32, size: u8, signed: bool, insn_index: u32, rip: u64) {
         let extension = if signed {
             Extension::SignTo64
@@ -3239,33 +3241,27 @@ impl<'a> Gen<'a> {
     }
 
     /// Stores the low `size` bytes of `VALUE` to `ADDRESS`. A store to a page holding translated
-    /// code always misses the write tag; the slow path then invalidates those blocks (`Cpu::code_written`) and sets `block_exit_requested`,
-    /// which must be polled after the instruction (`defer_code_check`).
+    /// code always misses the write tag; the slow path then invalidates those blocks
+    /// (`Cpu::code_written`) and sets `block_exit_requested`, which must be polled after the
+    /// instruction (`defer_code_check`).
     fn mem_store(&mut self, size: u8, insn_index: u32, rip: u64) {
         self.mem_store_from(VALUE, size, insn_index, rip);
     }
 
     /// `mem_store` of the low bytes of `value`: a pinned guest register, xzr or a scratch register
-    /// the probe leaves alone (not `ADDRESS` or `SCRATCH_A..C`).
+    /// the probe leaves alone (not `ADDRESS` or `SCRATCH_A..C`). Unlike `mem_store` it does not
+    /// keep `VALUE`: the slow path moves `value` there for the thunk.
     fn mem_store_from(&mut self, value: u32, size: u8, insn_index: u32, rip: u64) {
-        self.store_access_with(value, size, insn_index, rip, false, false);
+        self.store_access(value, size, insn_index, rip, false);
     }
 
     /// `mem_store` for an implicit stack access; see `stack_load`.
     fn stack_store(&mut self, insn_index: u32, rip: u64) {
-        self.store_access_with(VALUE, 8, insn_index, rip, true, false);
+        self.store_access(VALUE, 8, insn_index, rip, true);
     }
 
-    fn store_access_with(
-        &mut self,
-        value: u32,
-        size: u8,
-        insn_index: u32,
-        rip: u64,
-        stack: bool,
-        preserve: bool,
-    ) {
-        let transfer = Transfer::Store { value, preserve };
+    fn store_access(&mut self, value: u32, size: u8, insn_index: u32, rip: u64, stack: bool) {
+        let transfer = Transfer::Store { value };
         self.single_access(
             ADDRESS,
             transfer,
@@ -3319,13 +3315,12 @@ impl<'a> Gen<'a> {
                     stack,
                 },
             ),
-            Transfer::Store { value, preserve } => (
+            Transfer::Store { value } => (
                 TLB_TAG_WRITE_OFFSET,
                 SlowAccess::Store {
                     value,
                     size,
                     stack,
-                    preserve,
                     code_check: None,
                 },
             ),
@@ -3341,6 +3336,7 @@ impl<'a> Gen<'a> {
             resume,
             access,
             address,
+            extra_claimed: self.extra_is_claimed(),
             insn_index,
             rip,
             flags: self.pending_flags,
@@ -3360,7 +3356,7 @@ impl<'a> Gen<'a> {
                     self.asm
                         .write_pinned(|asm| Self::extend_loaded(asm, dst, size, extension));
                 }
-                Transfer::Store { value, .. } => self.asm.stlr(value, SCRATCH_B, size),
+                Transfer::Store { value } => self.asm.stlr(value, SCRATCH_B, size),
                 Transfer::HostAddress { .. } => {}
             }
         } else {
@@ -3373,7 +3369,7 @@ impl<'a> Gen<'a> {
                         asm.ldr_r(dst, address, SCRATCH_B, size, signed);
                     }
                 }),
-                Transfer::Store { value, .. } => self.asm.str_r(value, address, SCRATCH_B, size),
+                Transfer::Store { value } => self.asm.str_r(value, address, SCRATCH_B, size),
                 Transfer::HostAddress { .. } => {}
             }
         }
@@ -3399,10 +3395,10 @@ impl<'a> Gen<'a> {
                     self.asm
                         .write_pinned(|asm| Self::extend_loaded(asm, dst, size, extension));
                 }
-                Transfer::Store { value, .. } if in_place => {
+                Transfer::Store { value } if in_place => {
                     self.asm.stlur(value, host, offset, size);
                 }
-                Transfer::Store { value, .. } => self.asm.stlr(value, SCRATCH_B, size),
+                Transfer::Store { value } => self.asm.stlr(value, SCRATCH_B, size),
                 Transfer::HostAddress { .. } => unreachable!("`guest_access` makes it"),
             }
             return;
@@ -3415,7 +3411,7 @@ impl<'a> Gen<'a> {
                     asm.ldr_at(dst, host, offset, size, extension == Extension::SignTo64);
                 }
             }),
-            Transfer::Store { value, .. } => self.asm.str_at(value, host, offset, size),
+            Transfer::Store { value } => self.asm.str_at(value, host, offset, size),
             Transfer::HostAddress { .. } => unreachable!("`guest_access` makes it"),
         }
     }
@@ -3492,10 +3488,7 @@ impl<'a> Gen<'a> {
     /// Stores the low `size` bytes of `value` (see `Transfer::Store`) at `address`; otherwise as
     /// `load_at`. The instruction then needs `defer_code_check`.
     fn store_at(&mut self, address: GuestAddress, value: u32, size: u8, insn_index: u32, rip: u64) {
-        let transfer = Transfer::Store {
-            value,
-            preserve: false,
-        };
+        let transfer = Transfer::Store { value };
         self.guest_access(address, transfer, size, false, insn_index, rip);
     }
 
@@ -3693,6 +3686,7 @@ impl<'a> Gen<'a> {
                         insn_index,
                         rip,
                         missed: None,
+                        extra_claimed: self.extra_is_claimed(),
                         flags: self.pending_flags,
                         lanes: self.vector_cache.lanes,
                         code_check: None,
@@ -3738,6 +3732,7 @@ impl<'a> Gen<'a> {
             insn_index,
             rip,
             missed,
+            extra_claimed: self.extra_is_claimed(),
             flags: self.pending_flags,
             lanes: self.vector_cache.lanes,
             code_check: None,
@@ -3788,7 +3783,9 @@ impl<'a> Gen<'a> {
         }
         // The one with the least left to do; a worse trade is not made.
         let uses = |slot: usize| self.translations[slot].map_or(0, |held| held.expected_uses);
+        let extra_claimed = self.extra_is_claimed();
         let slot = (0..TRANSLATION_HOSTS.len())
+            .filter(|&slot| !(extra_claimed && TRANSLATION_HOSTS[slot] == SAVED_EXTRA))
             .min_by_key(|&slot| (uses(slot), self.translations[slot].is_some()))?;
         if uses(slot) >= group.reuse {
             return None;
@@ -3881,6 +3878,7 @@ impl<'a> Gen<'a> {
     /// translations through registers they only moved by a constant.
     fn sync_translations_after(&mut self, steps: &[Insn]) {
         let written = core::mem::take(&mut self.asm.written);
+        self.written_this_instruction |= written;
         let mut guest_written = core::mem::take(&mut self.unpinned_written);
         let calls = core::mem::replace(&mut self.translations_calls, self.asm.calls);
         if calls != self.asm.calls {
@@ -3931,11 +3929,26 @@ impl<'a> Gen<'a> {
     /// After a call on an out-of-line path that comes back into the block: the translations are
     /// gone (`Translation`).
     fn zero_translations(&mut self) {
+        self.zero_translations_but(false);
+    }
+
+    /// `zero_translations` in the middle of an instruction, which leaves `SAVED_EXTRA` alone when
+    /// the lowering has a value there (and so no translation).
+    fn zero_translations_but(&mut self, extra_claimed: bool) {
         for host in TRANSLATION_HOSTS {
-            if self.translation_hosts_used >> host & 1 != 0 {
+            if self.translation_hosts_used >> host & 1 != 0
+                && !(extra_claimed && host == SAVED_EXTRA)
+            {
                 self.asm.mov(host, XZR);
             }
         }
+    }
+
+    /// Whether the current instruction has written `SAVED_EXTRA`: a value it wants back after a
+    /// memory access, which must then neither make a translation there nor zero it on its slow
+    /// path. The translation the register held is gone by the end of the instruction either way.
+    fn extra_is_claimed(&self) -> bool {
+        (self.asm.written | self.written_this_instruction) >> SAVED_EXTRA & 1 != 0
     }
 
     /// The accesses whose translation is zero, each with its own probe. Adds slow paths.
@@ -3962,13 +3975,13 @@ impl<'a> Gen<'a> {
                 unmerged.insn_index,
                 unmerged.rip,
             );
-            if let Transfer::Store { .. } = unmerged.transfer
-                && let Some(SlowPath {
-                    access: SlowAccess::Store { code_check, .. },
-                    ..
-                }) = self.slow_paths.last_mut()
+            if let Transfer::Store { .. } | Transfer::Load { .. } = unmerged.transfer
+                && let Some(slow) = self.slow_paths.last_mut()
             {
-                *code_check = unmerged.code_check;
+                slow.extra_claimed = unmerged.extra_claimed;
+                if let SlowAccess::Store { code_check, .. } = &mut slow.access {
+                    *code_check = unmerged.code_check;
+                }
             }
             self.asm.b(unmerged.resume);
             // For the slow path the access added; `HostAddress` adds none.
@@ -3994,7 +4007,6 @@ impl<'a> Gen<'a> {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::ShadowStack);
         let fallback = self.shadow_stack_fallback(insn_index, rip);
-        // The ordinary push's slow path may have clobbered `VALUE`.
         self.rip_to(VALUE, return_rip);
         self.asm.mov(0, ADDRESS);
         self.asm.ldr(ADDRESS, CPU, SSP_OFFSET);
@@ -4050,6 +4062,8 @@ impl<'a> Gen<'a> {
                 prepaid_insns: self.prepaid_insns,
             },
             address: ADDRESS,
+            // The interpreter runs the whole instruction: nothing is left to want it back.
+            extra_claimed: false,
             insn_index,
             rip,
             flags: self.pending_flags,
@@ -4651,6 +4665,7 @@ impl<'a> Gen<'a> {
     fn after_instruction(&mut self, index: usize, count: usize) {
         let insns = self.insns;
         self.sync_translations_after(&insns[index..index + count]);
+        self.written_this_instruction = 0;
         let lanes = self.vector_cache.lanes;
         let added = self.slow_path_assumptions.len();
         for slow in &mut self.slow_paths[added..] {
@@ -4829,7 +4844,7 @@ impl<'a> Gen<'a> {
             if slow.address != ADDRESS {
                 self.asm.mov(ADDRESS, slow.address);
             }
-            // The thunk keeps the host flags and `ADDRESS` alive across its helper call; see
+            // The thunk keeps the host flags and x0, x1, x2, x6 and x7 across its helper call; see
             // `arch_a64::thunk`. On an exception it leaves the block itself.
             let info = self.asm.literal_pair(slow.rip, slow.insn_index as u64);
             self.asm.adr(SLOW_INFO, info);
@@ -4853,16 +4868,15 @@ impl<'a> Gen<'a> {
                     self.call(thunk);
                     // The thunk sign-extends to 64 bits.
                     if extension == Extension::SignTo32 {
-                        self.asm.write_pinned(|asm| asm.uxtw(dst, 0));
-                    } else if dst != 0 {
-                        self.asm.write_pinned(|asm| asm.mov(dst, 0));
+                        self.asm.write_pinned(|asm| asm.uxtw(dst, SLOW_RESULT));
+                    } else {
+                        self.asm.write_pinned(|asm| asm.mov(dst, SLOW_RESULT));
                     }
                 }
                 SlowAccess::Store {
                     value,
                     size,
                     stack,
-                    preserve,
                     code_check,
                 } => {
                     if value != VALUE {
@@ -4870,19 +4884,17 @@ impl<'a> Gen<'a> {
                     }
                     let thunk = if stack {
                         self.addrs.store_stack
-                    } else if preserve {
-                        self.addrs.store_keep[size_index(size)]
                     } else {
                         self.addrs.store[size_index(size)]
                     };
                     self.call(thunk);
-                    self.zero_translations();
+                    self.zero_translations_but(slow.extra_claimed);
                     self.reload_lanes(&slow.resume_lanes);
                     self.finish_slow_store(code_check, slow.resume, slow.insn_index);
                     continue;
                 }
             }
-            self.zero_translations();
+            self.zero_translations_but(slow.extra_claimed);
             self.reload_lanes(&slow.resume_lanes);
             self.asm.b(slow.resume);
         }
@@ -5385,17 +5397,9 @@ impl<'a> Gen<'a> {
     }
 
     /// Writes x0 to the operand `dst` names. A memory write returns true: the caller must follow
-    /// with `smc_check`. `keep_operands` is for a read-modify-write whose flags are recorded
-    /// from x0 and x1 afterwards. The address is the one `load_dst` computed; the store may
-    /// fault, which is why flags are recorded only after it.
-    fn store_dst(
-        &mut self,
-        dst: Dst,
-        size: u8,
-        keep_operands: bool,
-        insn_index: u32,
-        rip: u64,
-    ) -> bool {
+    /// with `smc_check`. The address is the one `load_dst` computed; the store may fault, which
+    /// is why flags are recorded only after it, from x0 and x1, which it keeps.
+    fn store_dst(&mut self, dst: Dst, size: u8, insn_index: u32, rip: u64) -> bool {
         match dst {
             Dst::Reg(reg, high) => {
                 self.write_reg(reg, high, size, 0);
@@ -5404,10 +5408,7 @@ impl<'a> Gen<'a> {
             Dst::Mem => {
                 let insn = &self.insns[insn_index as usize];
                 let next_rip = rip.wrapping_add(insn.len as u64);
-                let transfer = Transfer::Store {
-                    value: 0,
-                    preserve: keep_operands,
-                };
+                let transfer = Transfer::Store { value: 0 };
                 match GuestAddress::of_operand(insn, next_rip) {
                     Some(address) => {
                         self.guest_access(address, transfer, size, false, insn_index, rip);
@@ -5431,9 +5432,6 @@ impl<'a> Gen<'a> {
     /// Emits `dst = dst <alu_op> src` at `size` (1, 2, 4 or 8) and records its flags. `alu_op`
     /// is one of the `ALU_*` values; `ALU_CMP` and `ALU_TEST` discard the result. Returns true
     /// if it stored to memory (the caller follows with `smc_check`).
-    ///
-    /// Operand order matters: the memory operand is loaded first because its slow path calls a
-    /// helper that clobbers x0..x7, and only then is the register/immediate operand loaded.
     ///
     /// Byte and word operations run in W registers on operands shifted up to the top of the
     /// word, so the host NZCV flags describe the narrow operation exactly and `jcc` can use
@@ -5571,7 +5569,7 @@ impl<'a> Gen<'a> {
         }
         // A 32-bit result written to a register zero-extends, which the W-form op already did.
         let stored = if alu_op != ALU_CMP && alu_op != ALU_TEST {
-            self.store_dst(dst, size, true, insn_index, rip)
+            self.store_dst(dst, size, insn_index, rip)
         } else {
             false
         };
@@ -5660,7 +5658,7 @@ impl<'a> Gen<'a> {
                 }
                 false
             }
-            Dst::Mem if keeps_result => self.store_dst(dst, size, true, insn_index, rip),
+            Dst::Mem if keeps_result => self.store_dst(dst, size, insn_index, rip),
             _ => false,
         };
         self.store_lazy_op_from(kind, size, result, second);
@@ -5801,7 +5799,7 @@ impl<'a> Gen<'a> {
         let outer = self.asm.enter_role(Role::FlagRead);
         self.flush_flags();
         self.asm.bl_leaf(self.addrs.record_carry.address());
-        self.asm.mov(SAVED_EXTRA, CARRY_STUB_RESULT);
+        self.asm.ldr(SAVED_EXTRA, SP, STUB_SCRATCH_SLOT);
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
     }
@@ -5895,7 +5893,7 @@ impl<'a> Gen<'a> {
             }
             self.asm.lsr_imm_sized(0, SCRATCH_A, shift, false);
         }
-        let stored = self.store_dst(dst, size, true, insn_index, rip);
+        let stored = self.store_dst(dst, size, insn_index, rip);
         self.pending_flags = Some(PendingFlags {
             lazy_op,
             size,
@@ -5959,7 +5957,7 @@ impl<'a> Gen<'a> {
             self.asm.subs(SCRATCH_A, XZR, SCRATCH_A, false);
             self.asm.lsr_imm_sized(0, SCRATCH_A, shift, false);
         }
-        let stored = self.store_dst(dst, size, true, insn_index, rip);
+        let stored = self.store_dst(dst, size, insn_index, rip);
         self.store_lazy_op(FlagKind::Sub, size);
         stored
     }
@@ -5992,7 +5990,7 @@ impl<'a> Gen<'a> {
         }
         self.load_dst(insn, dst, 0, size, next_rip, insn_index, rip);
         self.asm.mvn(0, 0, size == 8);
-        self.store_dst(dst, size, false, insn_index, rip)
+        self.store_dst(dst, size, insn_index, rip)
     }
 
     /// Which full-width register a shift or rotate (`group 2`) can work on in place: at 32 and 64
@@ -6201,7 +6199,7 @@ impl<'a> Gen<'a> {
                 self.asm.bind(skip);
             }
         }
-        let stored = self.store_dst(dst, size, true, insn_index, rip);
+        let stored = self.store_dst(dst, size, insn_index, rip);
         if count.is_none() {
             let no_flags = self.asm.label();
             self.asm.cbz(SAVED_EXTRA, no_flags, true);
@@ -6302,8 +6300,8 @@ impl<'a> Gen<'a> {
                 }
             }
             None => {
-                // The count, masked as x86 masks it, waits in `SAVED_EXTRA` (callee-saved) so
-                // that after the store's slow path it still says whether to record flags: a
+                // The count, masked as x86 masks it, waits in `SAVED_EXTRA` so that
+                // after the store's slow path it still says whether to record flags: a
                 // masked count of zero changes no flag, but still writes the destination (a
                 // 32-bit register is zero-extended, memory must be writable).
                 let complement = VALUE;
@@ -6338,7 +6336,7 @@ impl<'a> Gen<'a> {
         self.asm.bfi(flags, scratch, CF_OF_OF_BIT, 1, false);
         self.asm.bind(skip);
         self.asm.mov(0, result);
-        let stored = self.store_dst(dst, size, true, insn_index, rip);
+        let stored = self.store_dst(dst, size, insn_index, rip);
         let no_flags = self.asm.label();
         if count.is_none() {
             self.asm.cbz(SAVED_EXTRA, no_flags, true);
@@ -6544,8 +6542,10 @@ impl<'a> Gen<'a> {
         let shift = size.trailing_zeros();
         let copies = matches!(insn.op, 0xa4 | 0xa5);
         const WIDE_STEP: u32 = 8;
+        // `count`, `destination` and `bytes` live across the probes; `offset` replaces the address
+        // after the last one, and `element` the count, which `bytes` has replaced by then.
         let (count, destination, source, bytes, offset, element) =
-            (0, 1, SAVED_RESULT, SAVED_OPERAND, VALUE, SAVED_EXTRA);
+            (0, 1, SAVED_EXTRA, VALUE, ADDRESS, 0);
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         let (done, wide, tail, end) = (
             self.asm.label(),
@@ -6664,12 +6664,16 @@ impl<'a> Gen<'a> {
         let size = string_element_size(insn);
         let shift = size.trailing_zeros();
         let compares = matches!(insn.op, 0xa6 | 0xa7);
+        // `destination`, `limit` and `count_bytes` live across the probes; `source` and `offset`
+        // are set after the last one, `accumulator` too. No flag record is flushed while
+        // `destination` is in use: that would take its register.
+        self.flush_flags();
         let (destination, source, limit, offset, count_bytes, accumulator) = (
-            SAVED_RESULT,
-            SAVED_OPERAND,
+            FLUSH_SCRATCH,
+            CALL_TARGET,
             VALUE,
+            ADDRESS,
             SAVED_EXTRA,
-            SLOW_INFO,
             SCRATCH_C,
         );
         let (first, second) = (0, 1);
@@ -7247,7 +7251,7 @@ impl<'a> Gen<'a> {
             pinned_host(RBX).unwrap(),
         );
         let (expected, replacement, found, host, status, zero) =
-            (0, 1, ADDRESS, SCRATCH_B, SLOW_INFO, VALUE);
+            (0, 1, ADDRESS, SCRATCH_B, SAVED_EXTRA, VALUE);
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         self.materialize_flags();
         self.effective_address(insn, next_rip, ADDRESS);
@@ -7482,7 +7486,7 @@ impl<'a> Gen<'a> {
             pinned_host(RDX).unwrap(),
             pinned_host(RBX).unwrap(),
         );
-        let (low, high, host, status, zero) = (ADDRESS, SCRATCH_A, SCRATCH_B, SLOW_INFO, VALUE);
+        let (low, high, host, status, zero) = (ADDRESS, SCRATCH_A, SCRATCH_B, SAVED_EXTRA, VALUE);
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         self.materialize_flags();
         self.effective_address(insn, next_rip, ADDRESS);
@@ -7550,6 +7554,8 @@ impl<'a> Gen<'a> {
                 prepaid_insns: self.prepaid_insns,
             },
             address: ADDRESS,
+            // The interpreter runs the whole instruction: nothing is left to want it back.
+            extra_claimed: false,
             insn_index,
             rip,
             flags: self.pending_flags,
@@ -7714,16 +7720,15 @@ impl<'a> Gen<'a> {
         if memory {
             self.effective_address(insn, next_rip, ADDRESS);
             match immediate_offset {
-                Some(offset) => self.asm.mov_imm(SAVED_OPERAND, offset as u64),
+                Some(offset) => self.asm.mov_imm(bit, offset as u64),
                 None => {
-                    self.load_gpr(SAVED_OPERAND, insn.reg);
+                    self.load_gpr(bit, insn.reg);
                     match size {
-                        2 => self.asm.sxth(SAVED_OPERAND, SAVED_OPERAND, true),
-                        4 => self.asm.sxtw(SAVED_OPERAND, SAVED_OPERAND),
+                        2 => self.asm.sxth(bit, bit, true),
+                        4 => self.asm.sxtw(bit, bit),
                         _ => {}
                     }
-                    self.asm
-                        .asr_imm(SCRATCH_A, SAVED_OPERAND, bits.trailing_zeros());
+                    self.asm.asr_imm(SCRATCH_A, bit, bits.trailing_zeros());
                     self.asm
                         .add_lsl(ADDRESS, ADDRESS, SCRATCH_A, size.trailing_zeros());
                     // The bit offset moves the 32-bit offset, which wraps at 4 GiB again
@@ -7731,9 +7736,8 @@ impl<'a> Gen<'a> {
                     self.wrap_to_32_bits(ADDRESS);
                 }
             }
-            // The load's slow path clobbers x0..x7; the offset waits in a callee-saved register.
+            // The load keeps x1, the bit offset.
             self.mem_load(value, size, false, insn_index, rip);
-            self.asm.mov(bit, SAVED_OPERAND);
         } else {
             match immediate_offset {
                 Some(offset) => self.asm.mov_imm(bit, offset as u64),
@@ -7765,7 +7769,7 @@ impl<'a> Gen<'a> {
                 // A slow-path store keeps x0 and x1, so the carry rides in x1.
                 self.asm.mov(bit, carry);
                 // Not `store_dst`: a register offset moved the address off the operand's.
-                self.store_access_with(value, size, insn_index, rip, false, true);
+                self.store_access(value, size, insn_index, rip, false);
                 stored = true;
                 self.asm.mov(carry, bit);
             } else {
@@ -8217,7 +8221,7 @@ impl<'a> Gen<'a> {
         if count.is_none() {
             self.asm.bind(skip);
         }
-        let stored = self.store_dst(dst, size, true, insn_index, rip);
+        let stored = self.store_dst(dst, size, insn_index, rip);
         if merge_flags {
             let no_flags = self.asm.label();
             if count.is_none() {
@@ -9036,8 +9040,8 @@ impl<'a> Gen<'a> {
                 match insn.reg & 7 {
                     2 => {
                         // The target is read before the push, so `call [rsp + n]` sees the old
-                        // rsp. It waits in a callee-saved register across the push's slow path.
-                        self.asm.mov(SAVED_OPERAND, VALUE);
+                        // rsp. It waits in `SAVED_EXTRA`, which nothing below touches.
+                        self.asm.mov(SAVED_EXTRA, VALUE);
                         self.load_gpr(ADDRESS, RSP);
                         self.asm.sub_imm(ADDRESS, ADDRESS, slot, true);
                         self.wrap_to_32_bits(ADDRESS);
@@ -9046,7 +9050,7 @@ impl<'a> Gen<'a> {
                         self.shadow_stack_push(next_rip, insn_index, rip);
                         self.store_gpr(RSP, ADDRESS);
                         self.push_return(next_rip);
-                        self.asm.mov(1, SAVED_OPERAND);
+                        self.asm.mov(1, SAVED_EXTRA);
                         self.count_transition(Transition::Indirect);
                         self.chain_exit(retired);
                         self.inlined += 1;
@@ -13845,7 +13849,6 @@ mod tests {
         load_signed: [Stub::DUMMY; 3],
         load_stack: Stub::DUMMY,
         store: [Stub::DUMMY; 4],
-        store_keep: [Stub::DUMMY; 4],
         store_stack: Stub::DUMMY,
     };
 
@@ -14032,7 +14035,7 @@ mod tests {
     }
 
     #[test]
-    fn guest_register_accesses_reach_the_pinned_registers_and_the_rest_of_cpu() {
+    fn guest_register_accesses_stay_in_host_registers() {
         let insns: [Insn; 0] = [];
         let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
         // A pinned register: a move in and out, and a byte write in place.
@@ -14040,20 +14043,13 @@ mod tests {
         generator.store_gpr(3, 1);
         generator.write_reg(3, true, 1, 1);
         assert_eq!(generator.asm.code.len(), 3, "no memory access for rbx");
-        // r8 is not pinned and stays in `Cpu`.
-        generator.store_gpr(8, 1);
-        generator.load_gpr(0, 8);
-        assert_eq!(generator.asm.code.len(), 5);
+        for guest in 0..16 {
+            assert_eq!(pinned_host(guest), Some(PINNED_HOSTS[guest as usize]));
+        }
         assert_eq!(pinned_host(0), Some(8));
         assert_eq!(pinned_host(7), Some(15));
-        assert_eq!(pinned_host(8), None);
-        assert_eq!(pinned_host(11), None);
-        assert_eq!(pinned_host(12), Some(22));
-        assert_eq!(pinned_host(13), Some(23));
-        assert_eq!(pinned_host(14), Some(27));
-        assert_eq!(pinned_host(15), Some(28));
         assert_eq!(pinned_host(16), None);
-        assert_eq!(PINNED_HOST_MASK, 0x18c0_ff00);
+        assert_eq!(PINNED_HOST_MASK, 0x1fc2_ff00);
     }
 
     fn and_constant_result(constant: u64, input: u64) -> (u64, usize) {
