@@ -35,6 +35,9 @@ const ATTENTION_EXCLUSIVE: u32 = 1 << 3;
 const ATTENTION_INVALIDATE: u32 = 1 << 4;
 /// The machine is ending.
 const ATTENTION_EXIT: u32 = 1 << 5;
+/// Another vCPU waits until no generated code is in use (`VcpuLinks::code_replacers`).
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+const ATTENTION_REPLACE_CODE: u32 = 1 << 6;
 
 /// How long a halted vCPU or the device thread sleeps at most. It bounds how late the stop flag,
 /// host console input and anything that missed a wake-up gets noticed.
@@ -164,6 +167,10 @@ pub(crate) struct VcpuLinks {
     /// Of the vCPUs parked for the exclusive section, those that wait in a helper generated code
     /// called: they return into that code (`Cpu::with_generated_code_unused`).
     parked_in_generated_code: AtomicUsize,
+    /// vCPUs in `Cpu::with_generated_code_unused` that found some of the others inside a block.
+    /// Until they are done no vCPU told so (`ATTENTION_REPLACE_CODE`) enters another block: two
+    /// that keep waiting for each other in helpers would hold them up for good.
+    code_replacers: AtomicUsize,
     /// Held by the vCPU running an exclusive section.
     exclusive_owner: AtomicBool,
     /// vCPUs executing guest code, or on their way to or from parking. Halted, parked and
@@ -207,6 +214,7 @@ impl VcpuLinks {
                 .collect(),
             exclusive_requested: AtomicBool::new(false),
             parked_in_generated_code: AtomicUsize::new(0),
+            code_replacers: AtomicUsize::new(0),
             exclusive_owner: AtomicBool::new(false),
             running: AtomicUsize::new(count),
             invalidations: Mutex::new(InvalidationLog {
@@ -545,6 +553,11 @@ impl Cpu {
             return None;
         }
         let links = self.links();
+        // Cleared before the count is read: a replacer that comes later sets it again.
+        let mut code_is_replaced = attention & ATTENTION_REPLACE_CODE != 0;
+        if code_is_replaced {
+            self.clear_attention(ATTENTION_REPLACE_CODE);
+        }
         // Device DMA can publish a completion before the device thread releases its lock and
         // invalidates code pages. Still honor exclusive requests while waiting: their owner
         // cannot finish until every running vCPU parks.
@@ -555,11 +568,15 @@ impl Cpu {
             if attention & ATTENTION_EXCLUSIVE != 0 {
                 self.park_for_exclusive(&links);
             }
-            if links.dma_in_flight.load(Ordering::SeqCst) == 0 {
+            code_is_replaced = code_is_replaced && links.code_replacers.load(Ordering::SeqCst) != 0;
+            let dma_in_flight = links.dma_in_flight.load(Ordering::SeqCst) != 0;
+            if !dma_in_flight && !code_is_replaced {
                 break;
             }
             #[cfg(test)]
-            links.dma_wait_observed.store(true, Ordering::SeqCst);
+            if dma_in_flight {
+                links.dma_wait_observed.store(true, Ordering::SeqCst);
+            }
             crate::sync::yield_now();
             attention = self.attention();
         }
@@ -609,19 +626,35 @@ impl Cpu {
     #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
     pub(crate) fn with_generated_code_unused(&mut self, mut f: impl FnMut()) {
         debug_assert!(!self.in_exclusive && !self.in_generated_code);
+        let mut counted = false;
         loop {
             let done = self.with_exclusive(|cpu| {
-                let unused = cpu.threads.as_ref().is_none_or(|runtime| {
-                    let parked = &runtime.links.parked_in_generated_code;
-                    parked.load(Ordering::SeqCst) == 0
-                });
+                let Some(runtime) = &cpu.threads else {
+                    f();
+                    return true;
+                };
+                let links = runtime.links.clone();
+                let unused = links.parked_in_generated_code.load(Ordering::SeqCst) == 0;
                 if unused {
                     f();
+                } else {
+                    if !counted {
+                        links.code_replacers.fetch_add(1, Ordering::SeqCst);
+                        counted = true;
+                    }
+                    let own_index = cpu.cpu_index as usize;
+                    for (index, link) in links.links.iter().enumerate() {
+                        if index != own_index {
+                            link.attention
+                                .fetch_or(ATTENTION_REPLACE_CODE, Ordering::SeqCst);
+                        }
+                    }
+                    cpu.for_each_other_cpu(|other| other.block_exit_requested = true);
                 }
                 unused
             });
             if done {
-                return;
+                break;
             }
             // Let them have the section first: taking it again at once would park them again.
             let links = self.links();
@@ -633,13 +666,15 @@ impl Cpu {
                 links.spin_or_yield(&mut spins);
             }
         }
+        if counted {
+            self.links().code_replacers.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// Runs `f` with every other vCPU stopped: parked at a block boundary, waiting in a helper for
-    /// an exclusive section of its own, or halted. For what
-    /// cannot be done to memory another vCPU may be using, or to another vCPU's state: flagging a
-    /// page as code (which revokes write tags in every TLB), a locked access no host atomic
-    /// covers. Never call it with the device lock held: the others could be waiting for it.
+    /// an exclusive section of its own, or halted. For what cannot be done to memory another vCPU
+    /// may be using, or to another vCPU's state: flagging a page as code (which revokes write tags
+    /// in every TLB), a locked access no host atomic covers. Never call it with the device lock held: the others could be waiting for it.
     pub(crate) fn with_exclusive<R>(&mut self, f: impl FnOnce(&mut Cpu) -> R) -> R {
         let Some(runtime) = &self.threads else {
             return f(self);

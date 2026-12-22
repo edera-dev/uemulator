@@ -7,7 +7,8 @@
 //! Each has been seen to fail without what it is there for. Try that again after changing one:
 //! the flushes of a slot's data, displaced and exec entry and of the return rings
 //! (`Cpu::invlpg`), `Gen::zero_translations`, the validity bytes and unlinking
-//! (`Jit::invalidate_page`), `Cpu::with_generated_code_unused`, `Cpu::revoke_all_write_tags`.
+//! (`Jit::invalidate_page`), `Cpu::with_generated_code_unused` and what it asks of the others,
+//! `Cpu::revoke_all_write_tags`.
 
 use super::smp_litmus::stress;
 use super::smp_tests::{assert_thread_shutdown, place, program, start_in_long_mode};
@@ -449,6 +450,23 @@ const DIRTYING: &[u8] = &[
     0x00, 0x00, 0x49, 0x81, 0xc7, 0x00, 0x10, 0x00, 0x00, 0x4c, 0x39, 0xcb, 0x0f, 0x82, 0xb1, 0xfe,
     0xff, 0xff, 0x49, 0xff, 0xc0, 0xe9, 0xa6, 0xfe, 0xff, 0xff,
 ];
+// Locks a doubleword split over two cache lines, its own, until 0x600300 is set, and leaves how often in [r14].
+// 1: lock inc dword ptr [r14 + 0x3e]; inc r13; cmp dword ptr [0x600300], 0; je 1b; mov [r14],
+// r13; lock inc dword ptr [0x600304]; cli; hlt
+const SPLIT_LOCKER: &[u8] = &[
+    0xf0, 0x41, 0xff, 0x46, 0x3e, 0x49, 0xff, 0xc5, 0x83, 0x3c, 0x25, 0x00, 0x03, 0x60, 0x00, 0x00,
+    0x74, 0xee, 0x4d, 0x89, 0x2e, 0xf0, 0xff, 0x04, 0x25, 0x04, 0x03, 0x60, 0x00, 0xfa, 0xf4,
+];
+// Calls 64 functions 64 bytes apart, eight times over, then tells the others and waits for r14 of them.
+// mov r12d, 8; 1: mov ebx, 0x630000; mov ebp, 64; 2: call rbx; add rbx, 64; dec ebp; jnz 2b; dec
+// r12d; jnz 1b; mov dword ptr [0x600300], 1; 3: pause; cmp [0x600304], r14d; jb 3b; cli; hlt
+const CALLS_MANY: &[u8] = &[
+    0x41, 0xbc, 0x08, 0x00, 0x00, 0x00, 0xbb, 0x00, 0x00, 0x63, 0x00, 0xbd, 0x40, 0x00, 0x00, 0x00,
+    0xff, 0xd3, 0x48, 0x83, 0xc3, 0x40, 0xff, 0xcd, 0x75, 0xf6, 0x41, 0xff, 0xcc, 0x75, 0xe7, 0xc7,
+    0x04, 0x25, 0x00, 0x03, 0x60, 0x00, 0x01, 0x00, 0x00, 0x00, 0xf3, 0x90, 0x44, 0x39, 0x34, 0x25,
+    0x04, 0x03, 0x60, 0x00, 0x72, 0xf4, 0xfa, 0xf4,
+];
+
 // The start-up IPI's code at 0x8000, real mode: straight to long mode with the page tables whose
 // address is at 0x610 and the GDT described at 0x600, and on to `REBORN_CODE`.
 // cli; lgdt [0x600]; mov eax, 0x6a0; mov cr4, eax; mov eax, [0x610]; mov cr3, eax;
@@ -687,6 +705,54 @@ fn assert_page_tables_held(run: &ThreadRun, cache: CodeCache, what: &str) {
 }
 
 const FLUSHES: [(&str, &[u8]); 2] = [("IPI", FLUSH_BY_IPI), ("INVLPGB", FLUSH_BY_INVLPGB)];
+
+/// Flushes and evictions while the other vCPUs do nothing but split locks, so that some of them
+/// wait for each other inside a block at any time: the code cache is still emptied, again and
+/// again, and every lock has run exactly once.
+#[test]
+fn the_code_cache_is_emptied_while_others_keep_waiting_in_helpers() {
+    const FUNCTIONS: u64 = 0x63_0000;
+    const FUNCTION_BYTES: u64 = 64;
+    const LOCKER: u64 = 0x60_8000;
+    const SPLIT: u64 = 0x3e;
+    // mov eax, 1; ret
+    const FUNCTION: &[u8] = &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+    stress(|jit| {
+        for cache in [CodeCache::FewBlocks, CodeCache::SmallSegments] {
+            for lockers in 1..=4 {
+                let run = run_threads_with(
+                    CALLS_MANY,
+                    1 + lockers as usize,
+                    jit,
+                    |cpu| {
+                        cache.apply(cpu);
+                        cpu.gpr[R14] = lockers;
+                        for index in 0..64 {
+                            place(cpu, FUNCTIONS + index * FUNCTION_BYTES, FUNCTION);
+                        }
+                        place(cpu, LOCKER, SPLIT_LOCKER);
+                    },
+                    |cpus| {
+                        let (first, others) = cpus.split_first_mut().unwrap();
+                        for (index, other) in (0..).zip(others) {
+                            let stack = 0x61_0000 + (index + 1) * PAGE;
+                            start_in_long_mode(other, first, LOCKER, stack);
+                            other.gpr[R14] = NOTES + index * NOTES_BYTES;
+                        }
+                    },
+                );
+                assert_thread_shutdown(&run);
+                for index in 0..lockers {
+                    let notes = NOTES + index * NOTES_BYTES;
+                    let locks = run.read_u64(notes);
+                    let counted = run.read_u64(notes + SPLIT) & u32::MAX as u64;
+                    assert!(locks != 0, "{cache:?}, {lockers} lockers, jit {jit}");
+                    assert_eq!(counted, locks, "{cache:?}, {lockers} lockers, jit {jit}");
+                }
+            }
+        }
+    });
+}
 
 /// Page tables that map three pages elsewhere again and again: once a flush is done, by an IPI
 /// whose handler does INVLPG or by INVLPGB and TLBSYNC, no vCPU reads, stores or runs anything
