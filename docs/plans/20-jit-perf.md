@@ -1,6 +1,6 @@
 # JIT performance: direct chaining, more inline integer ops, native SIMD
 
-**Status:** implemented as far as the Status paragraph, the Results section and rounds 2 to 8b below say; the task lists are the plan as written. Each round's "what is left" list is as of that round; later rounds closed some of them, noted where they are.
+**Status:** implemented as far as the Status paragraph, the Results section and rounds 2 to 8b below say; the task lists are the plan as written. Each round's "what is left" list is as of that round; later rounds closed some of them, noted where they are. The rounds describe the code as it was then: how the aarch64 backend works now (registers, instruction count, flag records, probes, returns) is in `06-jit.md`, and the work after round 17 is `49-jit-one-to-one.md`.
 
 > **For agentic workers:** execute task by task; steps use checkbox syntax. The interpreter is the oracle for every JIT change (`testkit::assert_jit_matches_interpreter`).
 

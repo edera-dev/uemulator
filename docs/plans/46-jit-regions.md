@@ -21,8 +21,8 @@ Nothing inside a block's instructions is left to remove on that kind of code; ro
 
 - `jit/blocks.rs` `decode_block`: up to `MAX_INSNS` (48) instructions, never past the end of the page (except one straddling first instruction), ending at `helpers::ends_block`.
 - A conditional branch does not end it: decoding goes on along the not-taken path and the taken path is a side exit (round 6).
-- Keyed by the physical address of its first instruction; runs at every virtual address its page is mapped at. Every `rip` it uses is `PAGE_BASE` plus a translation-time offset (`06-jit.md`, "Position independence").
-- Same-page exits are linked directly. Cross-page exits are linked behind an exec-TLB check. Indirect exits go through the chain stub; near `ret` through the return stack (aarch64).
+- Keyed by the physical address of its first instruction and its code tag (`06-jit.md`); runs at every virtual address its page is mapped at. Every `rip` it uses is `PAGE_BASE` plus a translation-time offset (`06-jit.md`, "Position independence").
+- Same-page exits are linked directly. Cross-page exits are linked behind an exec-TLB check. Indirect exits go through the chain stub; near `ret` through the return rings (aarch64).
 - Self-modifying code invalidates by physical page (`Cpu::page_has_code`). A block lists the pages its bytes came from (`Decoded::pages`, two for a straddler).
 - The persistent cache finds a block by its exact guest bytes (`40-jit-persistence.md`).
 
