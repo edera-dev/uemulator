@@ -5333,11 +5333,16 @@ impl<'a> Gen<'a> {
     /// every block a test compiles: the wrong path itself is rarely taken.
     #[cfg(test)]
     fn check_lane_writes(&self) {
+        // Some branches go there by way of code that is emitted only after this.
         let last_branch = |entry: Label| {
             let checks = self.float_checks.iter();
+            let checks = checks.map(|check| (check.slow, check.entry));
+            let probes = self.displaced_probes.iter();
+            let probes = probes.map(|probe| (probe.miss, probe.entry));
             checks
-                .filter(|check| check.slow == entry)
-                .map(|check| check.entry)
+                .chain(probes)
+                .filter(|&(target, _)| target == entry)
+                .map(|(_, by_way_of)| by_way_of)
                 .chain([entry])
                 .filter_map(|label| self.asm.last_branch_to(label))
                 .max()
@@ -15835,6 +15840,89 @@ mod tests {
         generator.joins = vec![None];
         assert!(generator.try_inline(0, 0, bytes.len() as u64));
         generator.asm.code.len()
+    }
+
+    /// A block whose first instruction leaves xmm3's slot unwritten, up to the entry of the second
+    /// one's slow path: `movaps xmm3, xmm1; paddd xmm3, [rdi]`.
+    fn with_an_unwritten_lane(test: impl FnOnce(&mut Gen, &Insn, Label)) {
+        const MOVAPS: [u8; 3] = [0x0f, 0x28, 0xd9];
+        const PADDD: [u8; 4] = [0x66, 0x0f, 0xfe, 0x1f];
+        let insns = [&MOVAPS[..], &PADDD].map(|bytes| crate::cpu::decode::decode(bytes).unwrap());
+        let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
+        generator.joins = vec![None; insns.len()];
+        generator.rips = vec![0, MOVAPS.len() as u64];
+        generator.plan = RegionPlan::of(&insns, &generator.rips);
+        assert!(generator.try_inline(0, 0, MOVAPS.len() as u64));
+        generator.current = (1, MOVAPS.len() as u64);
+        let (slow, _) = generator.sse_entry(1, MOVAPS.len() as u64);
+        test(&mut generator, &insns[1], slow);
+        generator.check_lane_writes();
+    }
+
+    const XMM3_OFFSET: u32 = XMM_OFFSET + 3 * XMM_SIZE;
+
+    /// The probe's branch reaches the slow path by way of `emit_displaced_probes`.
+    #[test]
+    #[should_panic(expected = "before its last branch to a slow path")]
+    fn a_lane_written_before_a_vector_probe_is_caught() {
+        with_an_unwritten_lane(|generator, insn, slow| {
+            generator.lane_destination(XMM3_OFFSET);
+            generator.aligned_operand(insn, 7, slow);
+        });
+    }
+
+    #[test]
+    fn a_lane_written_after_a_vector_probe_is_right() {
+        with_an_unwritten_lane(|generator, insn, slow| {
+            generator.aligned_operand(insn, 7, slow);
+            generator.lane_destination(XMM3_OFFSET);
+        });
+    }
+
+    /// The same for an unmerged access, which the shared probe of a translation misses to.
+    #[test]
+    #[should_panic(expected = "before its last branch to a slow path")]
+    fn a_lane_written_before_a_shared_probe_is_caught() {
+        with_an_unwritten_lane(|generator, _, _| {
+            let entry = generator.asm.label();
+            let resume = generator.asm.label();
+            let address = GuestAddress {
+                key: AddressKey::Registers {
+                    base: Some(RDI),
+                    index: None,
+                },
+                displacement: 0,
+            };
+            generator.unmerged_accesses.push(UnmergedAccess {
+                entry,
+                resume,
+                address,
+                transfer: Transfer::Load {
+                    dst: VALUE,
+                    extension: Extension::Zero,
+                },
+                size: 8,
+                stack: false,
+                insn_index: 1,
+                rip: 3,
+                missed: Some(TRANSLATION_HOSTS[0]),
+                extra_claimed: false,
+                flags: None,
+                lanes: generator.vector_cache.lanes,
+                code_check: None,
+            });
+            generator.lane_destination(XMM3_OFFSET);
+            let translation = Translation {
+                key: address.key,
+                origin: 0,
+                low: 0,
+                high: 15,
+                writable: false,
+                alignment: 1,
+                expected_uses: 0,
+            };
+            generator.make_translation(0, translation, entry);
+        });
     }
 
     /// The register forms that are one instruction on both machines stay one.
