@@ -216,6 +216,7 @@ Each slot of the soft TLB has a third entry beside data and exec: the data entry
 - Whatever empties a slot has to empty the data, exec and displaced entries, and whatever takes the write right away has to visit data and displaced (`for_each_filled_tlb_entry`). A missed one keeps a page the guest unmapped, or lets stores into a page past the code check or the dirty log.
 - A page has at most one data entry in a slot. A fill drops an older displaced one for the same page, whose rights may be out of date.
 - The per-slot bits describe every page in the slot and err towards dropping more: global only if all are, large or needing AC if any is.
+- The JIT and the interpreter can count hits differently and so drop a stale entry at different times, which x86 allows. If `--verify` ever stops at a load after a page-table write the guest has not flushed, suspect that first; it has not been seen.
 - A store through a displaced entry marks no dirty log and asks about no code. It relies on `revoke_stores` having taken the write right from every entry of such a page, displaced ones included.
 
 ## Several vCPUs
