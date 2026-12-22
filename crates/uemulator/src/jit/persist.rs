@@ -454,6 +454,8 @@ impl Record {
             links,
             flag_records_skipped: self.flag_records_skipped,
             relocs: Vec::new(),
+            #[cfg(all(test, target_arch = "aarch64"))]
+            instruction_words: 0,
         })
     }
 }

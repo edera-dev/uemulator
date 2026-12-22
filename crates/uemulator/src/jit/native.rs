@@ -232,6 +232,9 @@ pub(crate) struct CompiledBlock {
     pub flag_records_skipped: u32,
     /// Where the code depends on its own address or the host's (`jit/reloc.rs`).
     pub relocs: Vec<Reloc>,
+    /// `Asm::instruction_words`; zero for a block from the persistent cache.
+    #[cfg(all(test, target_arch = "aarch64"))]
+    pub instruction_words: usize,
 }
 
 /// A slot in the code buffer and the block it should jump to: the physical address of the
@@ -1720,6 +1723,17 @@ mod tests {
         Jit::new(false).expect("the host has a JIT")
     }
 
+    /// A compiled block's instructions, without the literals after them: those are heap addresses,
+    /// which differ between runs and now and then have the bits of the instruction a test counts.
+    #[cfg(target_arch = "aarch64")]
+    fn instructions(compiled: &CompiledBlock) -> Vec<u32> {
+        let (words, _) = compiled.code.as_chunks::<4>();
+        words[..compiled.instruction_words]
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect()
+    }
+
     /// Translates the block at `CODE_BASE` (identity-mapped, so physical == linear).
     fn translate_at_code_base(jit: &mut Jit, cpu: &mut Cpu) -> u64 {
         jit.translate(cpu, CODE_BASE, CODE_BASE)
@@ -2375,10 +2389,8 @@ mod tests {
             false,
             &|_| None,
         );
-        let (words, _) = compiled.code.as_chunks::<4>();
-        let operations: Vec<u32> = words
-            .iter()
-            .map(|word| u32::from_le_bytes(*word))
+        let operations: Vec<u32> = instructions(&compiled)
+            .into_iter()
             .filter(|word| word & PRFM_IMMEDIATE_MASK == PRFM_IMMEDIATE)
             .map(|word| word & PRFOP_MASK)
             .collect();
@@ -2423,15 +2435,16 @@ mod tests {
                 false,
                 &|_| None,
             );
-            let (words, _) = compiled.code.as_chunks::<4>();
+            let words = instructions(&compiled);
             let count = |pattern: u32| {
                 words
                     .iter()
-                    .map(|word| u32::from_le_bytes(*word))
-                    .filter(|word| word & PAIR_OFFSET_MASK == pattern)
+                    .copied()
+                    .filter(|word| *word & PAIR_OFFSET_MASK == pattern)
                     // The TLB probe's `ldp` of a tag and addend, off the entry address.
                     .filter(|word| {
-                        word >> BASE_REGISTER_SHIFT & REGISTER_MASK != super::super::emit::SCRATCH_A
+                        *word >> BASE_REGISTER_SHIFT & REGISTER_MASK
+                            != super::super::emit::SCRATCH_A
                     })
                     .count()
             };
@@ -2469,10 +2482,9 @@ mod tests {
                 false,
                 &|_| None,
             );
-            let (words, _) = compiled.code.as_chunks::<4>();
-            words
-                .iter()
-                .map(|word| u32::from_le_bytes(*word) & !SIZE_AND_REGISTERS)
+            instructions(&compiled)
+                .into_iter()
+                .map(|word| word & !SIZE_AND_REGISTERS)
                 .collect::<Vec<_>>()
         };
         let plain = words(false);
@@ -2520,11 +2532,7 @@ mod tests {
                 false,
                 &|_| None,
             );
-            let (words, _) = compiled.code.as_chunks::<4>();
-            words
-                .iter()
-                .map(|word| u32::from_le_bytes(*word))
-                .collect::<Vec<u32>>()
+            instructions(&compiled)
         };
         let is_ldar = |word: u32| word & !SIZE_AND_REGISTERS == LDAR_ANY_SIZE_AND_REGISTERS;
         let looped = words(true);
@@ -2599,10 +2607,9 @@ mod tests {
                 false,
                 &|_| None,
             );
-            let (words, _) = compiled.code.as_chunks::<4>();
-            words
-                .iter()
-                .filter(|word| u32::from_le_bytes(**word) & mask == pattern)
+            instructions(&compiled)
+                .into_iter()
+                .filter(|word| word & mask == pattern)
                 .count()
         };
         assert_eq!(count(true, LSE_ATOMIC_MASK, LSE_ATOMIC), 0);
@@ -2656,10 +2663,9 @@ mod tests {
                 false,
                 &|_| None,
             );
-            let (words, _) = compiled.code.as_chunks::<4>();
-            words
-                .iter()
-                .filter(|word| u32::from_le_bytes(**word) == DMB_ISH)
+            instructions(&compiled)
+                .into_iter()
+                .filter(|word| *word == DMB_ISH)
                 .count()
         };
         assert_eq!(barriers(true), 1);

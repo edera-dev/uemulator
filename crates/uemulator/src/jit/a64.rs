@@ -281,6 +281,10 @@ pub(crate) struct Asm {
     /// instruction that called out: a call clobbers v16-v31, where `emit::VectorCache` keeps
     /// guest vector lanes.
     pub calls: u32,
+    /// How many words of `code` are instructions: `finish` puts the literals after them. For
+    /// tests that look for an instruction, which a literal's bits can match by chance.
+    #[cfg(test)]
+    pub instruction_words: usize,
     /// The general registers written since the block compiler last cleared this, one bit each:
     /// how it notices that a lowering used a register it keeps a value in between
     /// instructions (`emit::Gen::sync_translations`).
@@ -410,6 +414,8 @@ impl Asm {
             fixes: Vec::new(),
             pool: Vec::new(),
             relocs: Vec::new(),
+            #[cfg(test)]
+            instruction_words: 0,
             reserved: 0,
             calls: 0,
             written: 0,
@@ -554,6 +560,10 @@ impl Asm {
     /// only +-1 MiB and `b` +-128 MiB, far more than one block (at most `MAX_INSNS` instructions
     /// plus their out-of-line slow paths) ever spans. Panics on a label that was never bound.
     pub fn finish(&mut self) {
+        #[cfg(test)]
+        {
+            self.instruction_words = self.code.len();
+        }
         self.flush_pool();
         for &(at, label, fixup) in &self.fixes {
             let offset = self.labels[label].expect("unbound label") as i64 - at as i64;

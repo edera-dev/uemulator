@@ -1226,6 +1226,8 @@ pub(crate) fn compile_block(
         links: generator.links,
         flag_records_skipped: generator.flag_records_skipped,
         relocs: generator.asm.relocs,
+        #[cfg(test)]
+        instruction_words: generator.asm.instruction_words,
         #[cfg(jit_profile)]
         profile: Some(generator.profile),
     }
