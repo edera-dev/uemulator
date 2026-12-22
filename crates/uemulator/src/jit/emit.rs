@@ -2925,8 +2925,14 @@ impl<'a> Gen<'a> {
             .lsl_imm(SCRATCH_A, SCRATCH_A, size.trailing_zeros() + 1);
         for (register, used) in [(RSI, reads_source), (RDI, uses_destination)] {
             if used {
-                self.load_gpr(SCRATCH_B, register);
-                self.asm.add_imm(SCRATCH_B, SCRATCH_B, size as u32, true);
+                let index = self.gpr_source(register, SCRATCH_B);
+                self.asm.add_imm(SCRATCH_B, index, size as u32, true);
+                if let Some(host) = pinned_host(register).filter(|_| wide) {
+                    self.flush_flags_reading(host);
+                    self.asm
+                        .write_pinned(|asm| asm.sub(host, SCRATCH_B, SCRATCH_A, true));
+                    continue;
+                }
                 self.asm.sub(SCRATCH_B, SCRATCH_B, SCRATCH_A, true);
                 if !wide {
                     self.asm.uxtw(SCRATCH_B, SCRATCH_B);
@@ -6918,7 +6924,8 @@ impl<'a> Gen<'a> {
             }
         }
         self.effective_address(insn, next_rip, ADDRESS);
-        if size > 1 {
+        let locked = insn.lock || matches!(op, RmwOp::Xchg);
+        if size > 1 && (locked || self.ordered_memory) {
             self.and_constant(SCRATCH_A, ADDRESS, size as u64 - 1);
             self.asm.cbnz(SCRATCH_A, slow, true);
         }
@@ -6989,10 +6996,7 @@ impl<'a> Gen<'a> {
                     self.asm.adds(VALUE, old, operand, is64);
                     Some(FlagKind::Add)
                 }
-                RmwOp::Xchg => {
-                    self.asm.mov(VALUE, operand);
-                    None
-                }
+                RmwOp::Xchg => None,
                 RmwOp::BitTest(operation, bit) => {
                     self.asm.mov_imm(SCRATCH_C, 1 << bit);
                     match operation {
@@ -7008,19 +7012,22 @@ impl<'a> Gen<'a> {
                 RmwOp::Cmpxchg => {
                     self.asm.subs(SCRATCH_C, accumulator, old, is64);
                     self.asm.b_cond(NE, mismatch);
-                    self.asm.mov(VALUE, operand);
                     Some(FlagKind::Sub)
                 }
             };
+            let stored = match op {
+                RmwOp::Xchg | RmwOp::Cmpxchg => operand,
+                _ => VALUE,
+            };
             if self.ordered_memory {
-                self.asm.stlxr(status, VALUE, host, size);
+                self.asm.stlxr(status, stored, host, size);
                 self.asm.cbnz(status, retry, false);
             } else {
                 match size {
-                    1 => self.asm.strb(VALUE, host, 0),
-                    2 => self.asm.strh(VALUE, host, 0),
-                    4 => self.asm.str_w(VALUE, host, 0),
-                    _ => self.asm.str(VALUE, host, 0),
+                    1 => self.asm.strb(stored, host, 0),
+                    2 => self.asm.strh(stored, host, 0),
+                    4 => self.asm.str_w(stored, host, 0),
+                    _ => self.asm.str(stored, host, 0),
                 }
             }
             if matches!(op, RmwOp::Cmpxchg) {
@@ -7051,7 +7058,7 @@ impl<'a> Gen<'a> {
             }
             kind
         };
-        if (insn.lock || matches!(op, RmwOp::Xchg)) && !self.lse {
+        if locked && !self.lse {
             // An LSE atomic needs no barrier after it (`full_barrier_after_locked_access`).
             self.full_barrier_after_locked_access();
         }
@@ -13311,6 +13318,8 @@ fn keeps_pending_flags(insn: &Insn) -> bool {
         0xc6 | 0xc7 => group_row == 0,
         0x1b6 | 0x1b7 | 0x1be | 0x1bf => true,
         0x70..=0x7f | 0x180..=0x18f => true,
+        // movs, stos and lods
+        0xa4 | 0xa5 | 0xaa..=0xad => inline_long_string(insn),
         _ => false,
     }
 }
