@@ -148,13 +148,19 @@ pub(crate) fn tlb_slot(linear: u64, user: bool) -> usize {
 /// and exec entries.
 #[inline]
 pub(crate) fn tlb_data_index(slot: usize) -> usize {
-    slot + (slot & !(TLB_ENTRIES_PER_MODE - 1))
+    slot + (slot & !(TLB_ENTRIES_PER_MODE - 1)) * (TLB_HALF_BYTES / TLB_EXEC_OFFSET - 1)
 }
 
 /// Where a slot's exec entry is in `Cpu::tlb`: `TLB_EXEC_OFFSET` bytes past its data entry.
 #[inline]
 pub(crate) fn tlb_exec_index(slot: usize) -> usize {
     tlb_data_index(slot) + TLB_ENTRIES_PER_MODE
+}
+
+/// Where the data entry pushed out of a slot is in `Cpu::tlb` (`TLB_DISPLACED_OFFSET`).
+#[inline]
+pub(crate) fn tlb_displaced_index(slot: usize) -> usize {
+    tlb_data_index(slot) + TLB_DISPLACED_OFFSET / core::mem::size_of::<TlbEntry>()
 }
 
 impl Cpu {
@@ -984,6 +990,9 @@ impl Cpu {
         if let Some(addend) = self.tlb_hit(slot, page, access) {
             return Ok(linear.wrapping_add(addend).wrapping_sub(self.ram_base));
         }
+        if let Some(addend) = self.displaced_hit(slot, page, access) {
+            return Ok(linear.wrapping_add(addend).wrapping_sub(self.ram_base));
+        }
         let (page_pa, walk_flags) = self.walk(linear, access, user)?;
         // A resolved store is about to happen, through this TLB entry or through the host
         // pointer the caller forms (locked RMW, `rep_bulk`), so the page is dirty now. This is
@@ -1232,6 +1241,7 @@ impl Cpu {
                 // Field by field: the loop holds the bitmaps.
                 self.tlb[tlb_data_index(slot)] = TlbEntry::empty(slot);
                 self.tlb[tlb_exec_index(slot)] = TlbEntry::empty(slot);
+                self.tlb[tlb_displaced_index(slot)] = TlbEntry::empty(slot);
                 emptied &= emptied - 1;
             }
         }
@@ -1307,6 +1317,27 @@ impl Cpu {
         hit.then_some(entry.addend)
     }
 
+    /// `tlb_hit` in the slot's displaced entry, for what missed there. Swaps the two data entries
+    /// every `TLB_DISPLACED_HITS_PER_SWAP` hits; the exec entry stays, whichever page it is for.
+    fn displaced_hit(&mut self, slot: usize, page: u64, access: AccessKind) -> Option<u64> {
+        let entry = self.tlb[tlb_displaced_index(slot)];
+        let hit = match access {
+            AccessKind::Read => entry.reads(page),
+            AccessKind::Write => entry.writes(page),
+            AccessKind::Exec => false,
+        };
+        if !hit {
+            return None;
+        }
+        self.tlb_displaced_hits_left = self.tlb_displaced_hits_left.saturating_sub(1);
+        if self.tlb_displaced_hits_left == 0 {
+            self.tlb_displaced_hits_left = TLB_DISPLACED_HITS_PER_SWAP;
+            self.tlb
+                .swap(tlb_data_index(slot), tlb_displaced_index(slot));
+        }
+        Some(entry.addend)
+    }
+
     /// Slot `slot` as the three tags it stands for, `TLB_TAG_INVALID` for an access it does not
     /// let through: the write tag carries `TLB_TAG_SHADOW_STACK` for a shadow-stack page, as
     /// the shadow-stack probe compares it. The addend is the data entry's, else the exec one's.
@@ -1338,16 +1369,17 @@ impl Cpu {
         (0..2 * TLB_ENTRIES_PER_MODE).map(|slot| self.tlb_view(slot))
     }
 
-    /// Empties both entries of `slot`, leaving the per-slot bitmaps to the caller.
+    /// Empties every entry of `slot`, leaving the per-slot bitmaps to the caller.
     #[inline]
     fn empty_tlb_slot(&mut self, slot: usize) {
         self.tlb[tlb_data_index(slot)] = TlbEntry::empty(slot);
         self.tlb[tlb_exec_index(slot)] = TlbEntry::empty(slot);
+        self.tlb[tlb_displaced_index(slot)] = TlbEntry::empty(slot);
     }
 
     /// Stores the entries for linear page `page` and records the slot for the flushes; `flags`
     /// are the walk's (`TLB_FLAG_GLOBAL`, `TLB_FLAG_LARGE`). `data` and `exec` each map `page` or
-    /// are empty.
+    /// are empty. Another page's data entry moves to the displaced one, whose own page goes.
     #[inline]
     fn fill_tlb(
         &mut self,
@@ -1357,26 +1389,39 @@ impl Cpu {
         exec: TlbEntry,
         flags: TlbFlags,
     ) {
+        let pushed_out = self.tlb[tlb_data_index(slot)];
+        let displaced = &mut self.tlb[tlb_displaced_index(slot)];
+        if pushed_out.page().is_some_and(|other| other != page) {
+            *displaced = pushed_out;
+        } else if displaced.page() == Some(page) {
+            // An older walk's rights for the page: only one entry may stand for it.
+            *displaced = TlbEntry::empty(slot);
+        }
+        let shared = displaced.page().is_some();
         self.tlb[tlb_data_index(slot)] = data;
         self.tlb[tlb_exec_index(slot)] = exec;
         let word = slot / u64::BITS as usize;
         let bit = 1 << (slot % u64::BITS as usize);
         self.tlb_filled[word] |= bit;
-        self.tlb_needs_ac[word] &= !bit;
-        if flags & TLB_FLAG_GLOBAL != 0 {
-            self.tlb_global[word] |= bit;
-        } else {
+        // The bits describe the slot. While it holds a displaced page as well, each keeps the
+        // value that has the more invalidations reach it: neither page outlives a flush it
+        // should not, and a global one may go early.
+        if !shared {
+            self.tlb_needs_ac[word] &= !bit;
+            self.tlb_large[word] &= !bit;
+        }
+        if flags & TLB_FLAG_GLOBAL == 0 {
             self.tlb_global[word] &= !bit;
+        } else if !shared {
+            self.tlb_global[word] |= bit;
         }
         if flags & TLB_FLAG_LARGE != 0 {
             self.tlb_large[word] |= bit;
             self.tlb_large_regions.add(page >> TLB_LARGE_REGION_SHIFT);
-        } else {
-            self.tlb_large[word] &= !bit;
         }
     }
 
-    /// Empties the page's slot in both halves; whatever other page shares the slot goes too.
+    /// Empties the page's slot in both halves; whatever other pages share the slot go too.
     /// A large leaf is cached as many 4 KiB entries in other slots, and INVLPG of any address in
     /// it must drop them all (SDM 4.10.4.1): so every large-leaf entry of the same
     /// `TLB_LARGE_REGION_SHIFT` region goes as well. The large-page cache cannot say which leaf
@@ -1404,13 +1449,6 @@ impl Cpu {
         if !self.tlb_large_regions.may_hold(region) {
             return;
         }
-        // Both entries of a slot are for the same page, so either valid one names its region.
-        let entry_region = |tlb: &[TlbEntry], slot: usize| {
-            tlb[tlb_data_index(slot)]
-                .page()
-                .or(tlb[tlb_exec_index(slot)].page())
-                .map(|page| page >> TLB_LARGE_REGION_SHIFT)
-        };
         let mut remaining = LargeRegions::EMPTY;
         for (word_index, large_word) in self.tlb_large.iter_mut().enumerate() {
             let mut bits = *large_word;
@@ -1418,16 +1456,27 @@ impl Cpu {
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let slot = word_index * u64::BITS as usize + bit;
-                match entry_region(&self.tlb, slot) {
-                    Some(other) if other != region => remaining.add(other),
-                    found => {
-                        // An entry already emptied (by the slot clear above) just loses its bit.
-                        if found.is_some() {
-                            self.tlb[tlb_data_index(slot)] = TlbEntry::empty(slot);
-                            self.tlb[tlb_exec_index(slot)] = TlbEntry::empty(slot);
-                        }
-                        *large_word &= !(1 << bit);
+                // Any of the slot's pages may be the large leaf's, so each goes by its own region
+                // and the bit stays while one is left.
+                let mut left = false;
+                for index in [
+                    tlb_data_index(slot),
+                    tlb_exec_index(slot),
+                    tlb_displaced_index(slot),
+                ] {
+                    let Some(page) = self.tlb[index].page() else {
+                        continue;
+                    };
+                    let other = page >> TLB_LARGE_REGION_SHIFT;
+                    if other == region {
+                        self.tlb[index] = TlbEntry::empty(slot);
+                    } else {
+                        remaining.add(other);
+                        left = true;
                     }
+                }
+                if !left {
+                    *large_word &= !(1 << bit);
                 }
             }
         }
@@ -1441,12 +1490,18 @@ impl Cpu {
     /// it holds none, which includes every MMIO page. For instruction-based sampling, which asks
     /// right after the access that filled the entry.
     pub(super) fn cached_physical(&self, linear: u64, kind: AccessKind) -> Option<u64> {
-        self.tlb_hit(
-            tlb_slot(linear, self.cpl == USER_CPL),
-            linear & !PAGE_OFFSET_MASK,
-            kind,
-        )
-        .map(|addend| linear.wrapping_add(addend).wrapping_sub(self.ram_base))
+        let slot = tlb_slot(linear, self.cpl == USER_CPL);
+        let page = linear & !PAGE_OFFSET_MASK;
+        let displaced = self.tlb[tlb_displaced_index(slot)];
+        let displaced_addend = match kind {
+            AccessKind::Read => displaced.reads(page),
+            AccessKind::Write => displaced.writes(page),
+            AccessKind::Exec => false,
+        }
+        .then_some(displaced.addend);
+        self.tlb_hit(slot, page, kind)
+            .or(displaced_addend)
+            .map(|addend| linear.wrapping_add(addend).wrapping_sub(self.ram_base))
     }
 
     pub(super) fn phys_read(&mut self, pa: u64, size: u8) -> u64 {
@@ -1659,11 +1714,9 @@ impl Cpu {
             for (word_index, word) in filled.iter().enumerate() {
                 let mut bits = *word;
                 while bits != 0 {
-                    visit(
-                        &mut entries[tlb_data_index(
-                            word_index * u64::BITS as usize + bits.trailing_zeros() as usize,
-                        )],
-                    );
+                    let slot = word_index * u64::BITS as usize + bits.trailing_zeros() as usize;
+                    visit(&mut entries[tlb_data_index(slot)]);
+                    visit(&mut entries[tlb_displaced_index(slot)]);
                     bits &= bits - 1;
                 }
             }

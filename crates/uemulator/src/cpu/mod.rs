@@ -19,6 +19,8 @@ mod debug_tests;
 pub(crate) mod decode;
 #[cfg(test)]
 mod dirty_tests;
+#[cfg(test)]
+mod displaced_tests;
 pub(crate) mod exception;
 pub(crate) mod exec;
 pub(crate) mod flags;
@@ -320,8 +322,10 @@ pub(crate) struct DescriptorTable {
 /// constant would match some address (one past the canonical range included, which would then
 /// reach the host at `la + 0`).
 ///
-/// Both entries of a slot hold the same page or are empty: the per-slot bits (`tlb_global`,
-/// `tlb_large`, `tlb_needs_ac`) describe the slot, so a fill writes both from one walk.
+/// A fill writes both entries of a slot from one walk. The page it pushes out of the data entry
+/// moves to the slot's displaced entry (`TLB_DISPLACED_OFFSET`) and may change places with it
+/// later, so the entries of a slot can hold different pages. The per-slot bits (`tlb_global`,
+/// `tlb_large`, `tlb_needs_ac`) then stand for all of them, erring towards dropping more.
 ///
 /// The JIT's inline probes read the fields by `offset_of!` with a 16-byte stride; the aarch64
 /// one (`tlb_probe` in `jit/emit.rs`) loads `[tag, addend]` with one `ldp`, so they stay adjacent
@@ -567,12 +571,25 @@ pub(crate) const TLB_INDEX_BITS: usize = 12;
 /// CPL change then only has to swap `tlb_active_base` instead of flushing.
 pub(crate) const TLB_ENTRIES_PER_MODE: usize = 1 << TLB_INDEX_BITS;
 /// Bytes from a slot's data entry to its exec entry in `Cpu::tlb`: each half is the data
-/// entries followed by the exec entries, so the offset is the same in both halves.
+/// entries, the exec entries and the displaced data entries, so the offsets are the same in both
+/// halves.
 pub(crate) const TLB_EXEC_OFFSET: usize = TLB_ENTRIES_PER_MODE * core::mem::size_of::<TlbEntry>();
-/// Bytes of one privilege's half of `Cpu::tlb`, data and exec entries.
-pub(crate) const TLB_HALF_BYTES: usize = 2 * TLB_EXEC_OFFSET;
-/// Entries in `Cpu::tlb`: data and exec, for each privilege.
-pub(crate) const TLB_LEN: usize = 4 * TLB_ENTRIES_PER_MODE;
+/// Bytes from a slot's data entry to its displaced one: the data entry another page last pushed
+/// out of the slot (`Cpu::fill_tlb`). The inline probes never look there, only what they miss to
+/// (`Cpu::displaced_hit`, and `arch_a64::thunk` without entering Rust). Without it, two pages in
+/// use at once whose numbers agree in the low 12 bits walked at every access: always so for the
+/// stack and libc's data of a small static-PIE or musl program with address randomization off
+/// (0x7fffffffe000 and 0x7ffff7ffe000), 377 million walks in one shell loop.
+pub(crate) const TLB_DISPLACED_OFFSET: usize = 2 * TLB_EXEC_OFFSET;
+/// Bytes of one privilege's half of `Cpu::tlb`.
+pub(crate) const TLB_HALF_BYTES: usize = 3 * TLB_EXEC_OFFSET;
+/// Entries in `Cpu::tlb`: data, exec and displaced data, for each privilege.
+pub(crate) const TLB_LEN: usize = 6 * TLB_ENTRIES_PER_MODE;
+/// How many accesses displaced entries serve in a row before one changes places with its slot's
+/// data entry. Of two pages in use at once one is then nearly always in the fast place, which
+/// swapping every time would not give, and a page in use pushed out by one that is not soon comes
+/// back.
+pub(crate) const TLB_DISPLACED_HITS_PER_SWAP: u64 = 32;
 
 /// A fresh `Cpu::tlb` (or SVM's parked one), every entry empty.
 pub(crate) fn empty_tlb() -> Vec<TlbEntry> {
@@ -838,11 +855,15 @@ pub(crate) struct Cpu {
     /// Host address of `ram[0]`.
     #[snapshot(skip)]
     pub ram_base: u64,
-    /// Two halves, supervisor then user, each `TLB_ENTRIES_PER_MODE` data entries and as many exec
-    /// entries (`TlbEntry`, `TLB_EXEC_OFFSET`). Fixed size, so its address is stable for
-    /// `tlb_active_base`. Indexed through `tlb_data_index`/`tlb_exec_index` by slot.
+    /// Two halves, supervisor then user, each `TLB_ENTRIES_PER_MODE` data entries, as many exec
+    /// entries and as many displaced data entries (`TlbEntry`, `TLB_EXEC_OFFSET`,
+    /// `TLB_DISPLACED_OFFSET`). Fixed size, so its address is stable for `tlb_active_base`.
+    /// Indexed through `tlb_data_index`/`tlb_exec_index`/`tlb_displaced_index` by slot.
     #[snapshot(skip)]
     pub tlb: Vec<TlbEntry>,
+    /// Hits on displaced entries left until one is swapped (`TLB_DISPLACED_HITS_PER_SWAP`).
+    #[snapshot(skip)]
+    pub tlb_displaced_hits_left: u64,
     /// One bit per `tlb` slot that may hold something: `flush_tlb` empties only those, since a
     /// guest flushes thousands of times a second (every CR3 write) and fills only a few hundred
     /// slots in between. Every fill must set its bit, or a flush leaves that entry behind; it
@@ -1330,6 +1351,7 @@ impl Cpu {
             devices_waiting_as_of: None,
             ram,
             tlb: empty_tlb(),
+            tlb_displaced_hits_left: TLB_DISPLACED_HITS_PER_SWAP,
             tlb_filled: vec![0; TLB_FILLED_WORDS],
             tlb_global: vec![0; TLB_FILLED_WORDS],
             tlb_large: vec![0; TLB_FILLED_WORDS],
@@ -2636,6 +2658,7 @@ mod cpu_tests {
             assert_eq!(core::mem::offset_of!(TlbEntry, tag), 0);
             assert_eq!(core::mem::offset_of!(TlbEntry, addend), 8);
             assert_eq!(TLB_EXEC_OFFSET, 0x10000);
+            assert_eq!(TLB_DISPLACED_OFFSET, 0x20000);
         }
 
         #[test]

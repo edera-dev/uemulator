@@ -285,8 +285,8 @@ pub(super) const ICOUNT: u32 = 29;
 pub(super) const ICOUNT_SIGN_BIT: u32 = 63;
 pub(super) const ADDRESS: u32 = 2;
 pub(super) const SCRATCH_A: u32 = 3;
-const SCRATCH_B: u32 = 4;
-const SCRATCH_C: u32 = 5;
+pub(super) const SCRATCH_B: u32 = 4;
+pub(super) const SCRATCH_C: u32 = 5;
 pub(super) const VALUE: u32 = 6;
 /// Intra-procedure-call scratch register of AAPCS64; holds the target of `blr`.
 pub(super) const CALL_TARGET: u32 = 16;

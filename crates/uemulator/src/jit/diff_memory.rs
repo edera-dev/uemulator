@@ -702,6 +702,58 @@ fn eight_pages_sharing_one_tlb_slot_are_accessed_round_robin() {
     check_with(&TLB_CONFLICT_EIGHT_WAY, conflict_window_setup);
 }
 
+/// Loads and stores of every size and extension, each with its counterpart in the other page of the
+/// slot, and a push and a pop in a third: on aarch64 most of them go through
+/// `arch_a64::displaced_access`. Aligned, misaligned and across pages, ordered too.
+#[test]
+fn pages_of_one_slot_used_in_turns_agree_at_every_width() {
+    for ordered in [false, true] {
+        for offset in [0x100, 0x101, 0xfe4, 0xfe7, 0xffd] {
+            let setup = |harness: &mut Harness| {
+                conflict_window_setup(harness);
+                // Every byte negative and unlike its neighbours, for the sign extensions.
+                for frame in &FREE_LARGE_FRAMES[..3] {
+                    let bytes = &mut harness.cpu.ram[*frame as usize..][..2 * PAGE_BYTES as usize];
+                    for (index, byte) in bytes.iter_mut().enumerate() {
+                        *byte = 0x80 | (index * 7) as u8;
+                    }
+                }
+                harness.cpu.gpr[RSI] = CONFLICT_WINDOW + offset;
+                harness.cpu.gpr[RDI] = CONFLICT_WINDOW + TLB_SLOT_STRIDE + offset;
+                harness.cpu.gpr[RSP] = CONFLICT_WINDOW + 2 * TLB_SLOT_STRIDE + 0x800;
+                harness.cpu.ordered_memory = ordered;
+            };
+            let run = |jit: bool| {
+                let mut harness = Harness::new(&TURNS_AT_EVERY_WIDTH);
+                setup(&mut harness);
+                if jit {
+                    if !harness.enable_jit() {
+                        return None;
+                    }
+                    let compiler = harness.cpu.jit.as_mut().unwrap();
+                    compiler.set_ordered_memory(ordered);
+                }
+                let stop = harness.run(1_000_000);
+                Some((harness, stop))
+            };
+            let (interpreter, interpreter_stop) = run(false).unwrap();
+            assert_eq!(interpreter_stop, Stop::Halted);
+            let result = Differential {
+                interpreter,
+                interpreter_stop,
+                jit: run(true),
+            };
+            let written: Vec<_> = FREE_LARGE_FRAMES[..3]
+                .iter()
+                .map(|&frame| frame as usize..(frame + 2 * PAGE_BYTES) as usize)
+                .collect();
+            if let Some(difference) = difference_in(&result, &written) {
+                panic!("offset {offset:#x}, ordered {ordered}: {difference}");
+            }
+        }
+    }
+}
+
 fn remap_setup(harness: &mut Harness) {
     layout_setup(harness);
     harness.cpu.gpr[RSI] = RW_AFTER_UNMAPPED;
@@ -1092,3 +1144,19 @@ fn a_return_after_a_cr3_reload_of_a_remapped_return_page_runs_the_new_frame() {
         0x83, 0xf9, 0x01, 0x75, 0x09, 0x48, 0x89, 0x17, 0x0f, 0x20, 0xd8, 0x0f, 0x22, 0xd8, 0xc3,
     ]);
 }
+
+// mov r9d, 100
+// 1: add rax, [rsi+8]; add rbx, [rdi+8]; movsx rcx, byte [rsi+3]; movsx r8, byte [rdi+3]
+// movsx r10d, word [rsi+6]; movsx r11, word [rdi+6]; movsxd r12, dword [rsi+12]; mov r13d, [rdi+12]
+// movzx r14d, word [rsi+10]; mov r15b, [rdi+1]; add [rsi+16], rbx; mov [rdi+16], eax
+// mov [rsi+24], cx; mov [rdi+26], bl; mov [rsi+32], rax; push rax; mov rbp, [rdi+32]; pop rdx
+// add rbx, each of rdx, rcx, r8, r10..r15; dec r9d; jnz 1b; hlt
+const TURNS_AT_EVERY_WIDTH: [u8; 108] = [
+    0x41, 0xb9, 0x64, 0x00, 0x00, 0x00, 0x48, 0x03, 0x46, 0x08, 0x48, 0x03, 0x5f, 0x08, 0x48, 0x0f,
+    0xbe, 0x4e, 0x03, 0x4c, 0x0f, 0xbe, 0x47, 0x03, 0x44, 0x0f, 0xbf, 0x56, 0x06, 0x4c, 0x0f, 0xbf,
+    0x5f, 0x06, 0x4c, 0x63, 0x66, 0x0c, 0x44, 0x8b, 0x6f, 0x0c, 0x44, 0x0f, 0xb7, 0x76, 0x0a, 0x44,
+    0x8a, 0x7f, 0x01, 0x48, 0x01, 0x5e, 0x10, 0x89, 0x47, 0x10, 0x66, 0x89, 0x4e, 0x18, 0x88, 0x5f,
+    0x1a, 0x48, 0x89, 0x46, 0x20, 0x50, 0x48, 0x8b, 0x6f, 0x20, 0x5a, 0x48, 0x01, 0xd3, 0x48, 0x01,
+    0xcb, 0x4c, 0x01, 0xc3, 0x4c, 0x01, 0xd3, 0x4c, 0x01, 0xdb, 0x4c, 0x01, 0xe3, 0x4c, 0x01, 0xeb,
+    0x4c, 0x01, 0xf3, 0x4c, 0x01, 0xfb, 0x41, 0xff, 0xc9, 0x75, 0x9b, 0xf4,
+];

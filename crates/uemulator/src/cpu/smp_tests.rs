@@ -344,29 +344,32 @@ fn code_another_vcpu_overwrites_is_translated_again() {
 #[test]
 fn a_vcpu_cannot_store_past_a_page_another_vcpu_made_code() {
     both_engines(|jit| {
-        // The BSP's TLB gets a write tag for the code page's data half, then the AP runs code
-        // from that page; the BSP's next store must still notice (`code_written`).
-        let bsp = program(&[
-            &ENABLE_X2APIC,
-            &STORE_TO_CODE_PAGE_DATA_FIRST,
-            &send_icr(1, ICR_INIT),
-            &send_icr(1, ICR_STARTUP),
-            &WAIT_FLAG_PAUSE,
-            &STORE_TO_CODE_PAGE_DATA_AGAIN,
-            &CLI_HLT,
-        ]);
-        let run = run_smp(&bsp, 2, jit, |cpu| {
-            place(cpu, TRAMPOLINE, &AP_JUMP_TO_CODE_PAGE);
-            place(cpu, CODE_PAGE, &CODE_PAGE_LEAVE);
-            place(cpu, AP_FLAG_AND_HALT_AT, &AP_FLAG_AND_HALT);
-        });
-        assert_shut_down(&run);
-        assert_eq!(run.read(CODE_PAGE_DATA, 1), [2]);
-        assert_eq!(
-            run.smp.active().page_has_code[(CODE_PAGE >> PAGE_SHIFT) as usize],
-            0,
-            "the store skipped `code_written`"
-        );
+        for rival in [&[][..], &READ_THE_CODE_PAGES_RIVAL] {
+            // The BSP's TLB gets a write tag for the code page's data half, then the AP runs code
+            // from that page; the BSP's next store must still notice (`code_written`).
+            let bsp = program(&[
+                &ENABLE_X2APIC,
+                &STORE_TO_CODE_PAGE_DATA_FIRST,
+                rival,
+                &send_icr(1, ICR_INIT),
+                &send_icr(1, ICR_STARTUP),
+                &WAIT_FLAG_PAUSE,
+                &STORE_TO_CODE_PAGE_DATA_AGAIN,
+                &CLI_HLT,
+            ]);
+            let run = run_smp(&bsp, 2, jit, |cpu| {
+                place(cpu, TRAMPOLINE, &AP_JUMP_TO_CODE_PAGE);
+                place(cpu, CODE_PAGE, &CODE_PAGE_LEAVE);
+                place(cpu, AP_FLAG_AND_HALT_AT, &AP_FLAG_AND_HALT);
+            });
+            assert_shut_down(&run);
+            assert_eq!(run.read(CODE_PAGE_DATA, 1), [2]);
+            assert_eq!(
+                run.smp.active().page_has_code[(CODE_PAGE >> PAGE_SHIFT) as usize],
+                0,
+                "the store skipped `code_written`"
+            );
+        }
     });
 }
 
@@ -733,30 +736,33 @@ fn code_another_thread_overwrites_is_translated_again() {
 #[test]
 fn a_thread_cannot_store_past_a_page_another_thread_made_code() {
     both_engines(|jit| {
-        // The BSP's TLB gets a write tag for the code page's data half, then the AP runs code
-        // from that page: flagging the page revokes the BSP's tag from the AP's thread, so the
-        // BSP's next store still reaches `code_written`.
-        let bsp = program(&[
-            &ENABLE_X2APIC,
-            &STORE_TO_CODE_PAGE_DATA_FIRST,
-            &send_icr(1, ICR_INIT),
-            &send_icr(1, ICR_STARTUP),
-            &WAIT_FLAG_PAUSE,
-            &STORE_TO_CODE_PAGE_DATA_AGAIN,
-            &CLI_HLT,
-        ]);
-        let run = run_threads(&bsp, 2, jit, |cpu| {
-            place(cpu, TRAMPOLINE, &AP_JUMP_TO_CODE_PAGE);
-            place(cpu, CODE_PAGE, &CODE_PAGE_LEAVE);
-            place(cpu, AP_FLAG_AND_HALT_AT, &AP_FLAG_AND_HALT);
-        });
-        assert_thread_shutdown(&run);
-        assert_eq!(run.read(CODE_PAGE_DATA, 1), [2]);
-        assert_eq!(
-            run.bsp.page_has_code[(CODE_PAGE >> PAGE_SHIFT) as usize],
-            0,
-            "the store skipped `code_written`"
-        );
+        for rival in [&[][..], &READ_THE_CODE_PAGES_RIVAL] {
+            // The BSP's TLB gets a write tag for the code page's data half, then the AP runs code
+            // from that page: flagging the page revokes the BSP's tag from the AP's thread, so the
+            // BSP's next store still reaches `code_written`.
+            let bsp = program(&[
+                &ENABLE_X2APIC,
+                &STORE_TO_CODE_PAGE_DATA_FIRST,
+                rival,
+                &send_icr(1, ICR_INIT),
+                &send_icr(1, ICR_STARTUP),
+                &WAIT_FLAG_PAUSE,
+                &STORE_TO_CODE_PAGE_DATA_AGAIN,
+                &CLI_HLT,
+            ]);
+            let run = run_threads(&bsp, 2, jit, |cpu| {
+                place(cpu, TRAMPOLINE, &AP_JUMP_TO_CODE_PAGE);
+                place(cpu, CODE_PAGE, &CODE_PAGE_LEAVE);
+                place(cpu, AP_FLAG_AND_HALT_AT, &AP_FLAG_AND_HALT);
+            });
+            assert_thread_shutdown(&run);
+            assert_eq!(run.read(CODE_PAGE_DATA, 1), [2]);
+            assert_eq!(
+                run.bsp.page_has_code[(CODE_PAGE >> PAGE_SHIFT) as usize],
+                0,
+                "the store skipped `code_written`"
+            );
+        }
     });
 }
 
@@ -1890,6 +1896,15 @@ const SHOOTDOWN_BSP: [u8; 46] = [
     0x01, 0xfe, 0x0f, 0x01, 0xff, 0xc7, 0x04, 0x25, 0x34, 0x00, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00,
     0xf3, 0x90, 0x83, 0x3c, 0x25, 0x18, 0x00, 0x40, 0x00, 0x01, 0x75, 0xf4, 0xfa, 0xf4,
 ];
+/// Where the worker has read and stored the old value.
+const SHOOTDOWN_WORKER_READ_ONCE: usize = 9;
+/// Linear addresses this far apart share a TLB slot.
+const SLOT_STRIDE: u64 = (TLB_ENTRIES_PER_MODE as u64) << PAGE_SHIFT;
+/// mov eax, [rbx + SLOT_STRIDE]
+const READ_THE_SLOT_RIVAL: [u8; 6] = [0x8b, 0x83, 0x00, 0x00, 0x00, 0x01];
+const _: () = assert!(SLOT_STRIDE == 0x100_0000);
+/// mov al, [CODE_PAGE_DATA + SLOT_STRIDE], which pushes the code page's entry out of its slot
+const READ_THE_CODE_PAGES_RIVAL: [u8; 7] = [0x8a, 0x04, 0x25, 0x00, 0x38, 0x00, 0x01];
 /// Where `invlpgb; tlbsync` sit in `SHOOTDOWN_BSP`.
 const SHOOTDOWN_BSP_FLUSH: core::ops::Range<usize> = 15..21;
 
@@ -1906,18 +1921,29 @@ fn leaf_entry(cpu: &Cpu, linear: u64) -> u64 {
 }
 
 /// Runs the shootdown on two threaded vCPUs and returns what the worker read after it.
-fn worker_reads_after_a_remap(bsp_code: &[u8], jit: bool) -> u32 {
+/// With `displaced` its translation has been pushed out of the TLB slot before the flush.
+fn worker_reads_after_a_remap(bsp_code: &[u8], displaced: bool, jit: bool) -> u32 {
     use super::test_support::PTE_PRESENT_WRITABLE_USER;
     let run = run_threads_with(
         bsp_code,
         2,
         jit,
         |cpu| {
-            place(cpu, STALE_WORKER_CODE, &SHOOTDOWN_WORKER);
+            let mut worker = SHOOTDOWN_WORKER.to_vec();
+            if displaced {
+                worker.splice(
+                    SHOOTDOWN_WORKER_READ_ONCE..SHOOTDOWN_WORKER_READ_ONCE,
+                    READ_THE_SLOT_RIVAL,
+                );
+            }
+            place(cpu, STALE_WORKER_CODE, &worker);
             place(cpu, SHOOTDOWN_OLD_PAGE, &SHOOTDOWN_OLD_VALUE.to_le_bytes());
             place(cpu, SHOOTDOWN_NEW_PAGE, &SHOOTDOWN_NEW_VALUE.to_le_bytes());
             // The bootstrap processor rewrites a page table entry, so the tables are mapped too.
-            let mut mappings = vec![(SHOOTDOWN_VIRTUAL, SHOOTDOWN_OLD_PAGE)];
+            let mut mappings = vec![
+                (SHOOTDOWN_VIRTUAL, SHOOTDOWN_OLD_PAGE),
+                (SHOOTDOWN_VIRTUAL + SLOT_STRIDE, SHOOTDOWN_OLD_PAGE),
+            ];
             mappings.extend((0..SHOOTDOWN_TABLE_PAGES).map(|page| {
                 let address = super::test_support::TABLE_POOL + page * 0x1000;
                 (address, address)
@@ -1949,16 +1975,18 @@ fn invlpgb_and_tlbsync_drop_another_running_vcpus_stale_translation() {
     both_engines(|jit| {
         let mut without_flush = SHOOTDOWN_BSP.to_vec();
         without_flush.splice(SHOOTDOWN_BSP_FLUSH, [0x90; 6]);
-        assert_eq!(
-            worker_reads_after_a_remap(&without_flush, jit),
-            SHOOTDOWN_OLD_VALUE,
-            "jit {jit}: the worker's TLB really holds the old page"
-        );
-        assert_eq!(
-            worker_reads_after_a_remap(&SHOOTDOWN_BSP, jit),
-            SHOOTDOWN_NEW_VALUE,
-            "jit {jit}"
-        );
+        for displaced in [false, true] {
+            assert_eq!(
+                worker_reads_after_a_remap(&without_flush, displaced, jit),
+                SHOOTDOWN_OLD_VALUE,
+                "jit {jit}, displaced {displaced}: the worker's TLB really holds the old page"
+            );
+            assert_eq!(
+                worker_reads_after_a_remap(&SHOOTDOWN_BSP, displaced, jit),
+                SHOOTDOWN_NEW_VALUE,
+                "jit {jit}, displaced {displaced}"
+            );
+        }
     });
 }
 

@@ -9,8 +9,8 @@ use super::a64::{self, Asm, NOP_WORD};
 use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::emit::{
     ADDRESS, CALL_TARGET, CPU, FLUSH_SCRATCH, Gen, ICOUNT, ICOUNT_SIGN_BIT, PAGE_BASE,
-    PINNED_HOSTS, SAVED_EXTRA, SLOW_INFO, SLOW_RESULT, TLB_BASE, VALUE, host_has_cssc,
-    host_has_lse, host_has_lse2, host_has_rcpc, host_has_rcpc2,
+    PINNED_HOSTS, SAVED_EXTRA, SCRATCH_A, SCRATCH_B, SCRATCH_C, SLOW_INFO, SLOW_RESULT, TLB_BASE,
+    VALUE, host_has_cssc, host_has_lse, host_has_lse2, host_has_rcpc, host_has_rcpc2,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -23,7 +23,7 @@ use crate::cpu::flags::{
     AF, ARITH, CF, HOST_COMPARE_EQUAL_BIT, HOST_COMPARE_LESS_BIT, HOST_COMPARE_UNORDERED_BIT,
     LazyFlagsOp, OF, PF, RESERVED_ONE, SF, SZP_CF_OF_SRC_CF_BIT, ZF,
 };
-use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
+use crate::cpu::{Cpu, TLB_DISPLACED_OFFSET, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
 
 /// The exec entry of a slot is `TLB_EXEC_OFFSET` past its data entry, which the exec probes add
 /// to the entry address with one `add_imm_lsl12`.
@@ -913,6 +913,9 @@ enum Access {
 /// block through `exit_fail` instead, with the status and the instruction's index. All of that
 /// used to be emitted per access, which made blocks several times bigger.
 ///
+/// A page that shares its TLB slot with the one that has the slot's data entry is found here
+/// first (`displaced_access`), without a call.
+///
 /// The host's floating point is disarmed for the helper, which may run a device, and armed again
 /// for the block if it was, since the block's code after a memory access goes on assuming it.
 fn thunk(asm: &mut Asm, access: Access, exit_fail: u64, arm_float: Stub, disarm: u64) -> Stub {
@@ -920,6 +923,7 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64, arm_float: Stub, disarm:
     /// Free from the store of the return address to its reload.
     const TEMPORARY: u32 = LINK_REGISTER;
     let start = asm.here();
+    displaced_access(asm, access);
     asm.str(LINK_REGISTER, a64::SP, STUB_RETURN_SLOT);
     asm.mrs_nzcv(TEMPORARY);
     asm.stp_off(ADDRESS, TEMPORARY, a64::SP, THUNK_ADDRESS_SLOT as i32);
@@ -971,18 +975,7 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64, arm_float: Stub, disarm:
         // page fault taken as a #VMEXIT inside the helper changed rsp and rax in `Cpu`.
         reload_pinned(asm);
         asm.cbnz(LOAD_STATUS, fail, true);
-        match access {
-            Access::Load {
-                size: 1,
-                signed: true,
-            } => asm.sxtb(SLOW_RESULT, 0, true),
-            Access::Load {
-                size: 2,
-                signed: true,
-            } => asm.sxth(SLOW_RESULT, 0, true),
-            Access::Load { signed: true, .. } => asm.sxtw(SLOW_RESULT, 0),
-            _ => asm.mov(SLOW_RESULT, 0),
-        }
+        extend_result(asm, access, 0);
     } else {
         // helper_store(cpu, address, size, value, rip) -> status
         asm.mov(3, VALUE);
@@ -1019,6 +1012,81 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64, arm_float: Stub, disarm:
     asm.ldr(1, 1, 8);
     asm.b_abs(exit_fail);
     Stub(start)
+}
+
+/// The loaded value in `from` as the thunk returns it.
+fn extend_result(asm: &mut Asm, access: Access, from: u32) {
+    match access {
+        Access::Load {
+            size: 1,
+            signed: true,
+        } => asm.sxtb(SLOW_RESULT, from, true),
+        Access::Load {
+            size: 2,
+            signed: true,
+        } => asm.sxth(SLOW_RESULT, from, true),
+        Access::Load { signed: true, .. } => asm.sxtw(SLOW_RESULT, from),
+        _ => asm.mov(SLOW_RESULT, from),
+    }
+}
+
+/// Makes a thunk's access through the slot's displaced entry (`TLB_DISPLACED_OFFSET`) and returns
+/// to the block, or falls through with every register but the three scratch ones as it was. The
+/// rules are the inline probe's (`Gen::probe_page`): any rights bit stops a store. Every
+/// `TLB_DISPLACED_HITS_PER_SWAP`th hit falls through too, for `Cpu::displaced_hit` to swap the
+/// entries. The thunks do not know whether the block orders its
+/// accesses, so these always are (`ldar`, `stlr`), which wants them aligned.
+fn displaced_access(asm: &mut Asm, access: Access) {
+    const TLB_ENTRY_SHIFT: u32 = core::mem::size_of::<TlbEntry>().trailing_zeros();
+    const DISPLACED_PAGES: u32 = (TLB_DISPLACED_OFFSET >> 12) as u32;
+    const _: () = assert!(TLB_DISPLACED_OFFSET.is_multiple_of(1 << 12) && DISPLACED_PAGES < 4096);
+    const HITS_LEFT: u32 = offset_of!(Cpu, tlb_displaced_hits_left) as u32;
+    let (tag, addend, scratch) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
+    let (size, stores) = match access {
+        Access::Load { size, .. } => (size, false),
+        Access::LoadStack => (8, false),
+        Access::Store { size } => (size, true),
+        Access::StoreStack => (8, true),
+    };
+    let miss = asm.label();
+    asm.ubfx(
+        tag,
+        ADDRESS,
+        PAGE_SHIFT,
+        TLB_ENTRIES_PER_MODE.trailing_zeros(),
+        true,
+    );
+    asm.add_lsl(tag, TLB_BASE, tag, TLB_ENTRY_SHIFT);
+    asm.add_imm_lsl12(tag, tag, DISPLACED_PAGES);
+    asm.ldp_off(tag, addend, tag, 0);
+    // An aligned access is all in one page, so its start is enough.
+    if stores {
+        let encodable = asm.and_imm(scratch, ADDRESS, !PAGE_OFFSET_MASK, true);
+        assert!(encodable);
+        asm.eor(tag, tag, scratch, true);
+    } else {
+        asm.eor(tag, tag, ADDRESS, true);
+        asm.lsr_imm(tag, tag, PAGE_SHIFT);
+    }
+    asm.cbnz(tag, miss, true);
+    if size > 1 {
+        let encodable = asm.and_imm(scratch, ADDRESS, size as u64 - 1, true);
+        assert!(encodable);
+        asm.cbnz(scratch, miss, true);
+    }
+    asm.ldr(scratch, CPU, HITS_LEFT);
+    asm.sub_imm(scratch, scratch, 1, true);
+    asm.cbz(scratch, miss, true);
+    asm.str(scratch, CPU, HITS_LEFT);
+    asm.add(addend, addend, ADDRESS, true);
+    if stores {
+        asm.stlr(VALUE, addend, size);
+    } else {
+        asm.ldar(scratch, addend, size);
+        extend_result(asm, access, scratch);
+    }
+    asm.ret();
+    asm.bind(miss);
 }
 
 /// Registers of the chain stub's calling convention (see `Gen::chain_exit`): the block

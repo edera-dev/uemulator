@@ -2372,6 +2372,43 @@ mod tests {
         );
     }
 
+    /// Entries pushed out of their slots (`TLB_DISPLACED_OFFSET`) travel with the TLB too: the other
+    /// side must not see them, and a page that becomes code meanwhile takes their write rights.
+    #[test]
+    fn displaced_entries_are_parked_with_their_tlb() {
+        const SLOT_STRIDE: u64 = (TLB_ENTRIES_PER_MODE as u64) << PAGE_SHIFT;
+        const PAGE: u64 = 0x5000;
+        let space = GuestAddressSpace {
+            asid: 1,
+            nested_cr3: None,
+            nested_walk_controls: 0,
+            cr0: 0,
+            cr3: 0,
+            cr4: 0,
+            efer: 0,
+        };
+        let mut h = Harness::new(&[0xf4]);
+        for page in [PAGE, PAGE + SLOT_STRIDE] {
+            h.cpu.translate(page, AccessKind::Write, true).unwrap();
+        }
+        let displaced = |h: &Harness| h.cpu.cached_physical(PAGE, AccessKind::Read) == Some(PAGE);
+        assert!(displaced(&h));
+        h.cpu.enter_guest_tlb(space, TLB_CONTROL_NOTHING);
+        assert!(!displaced(&h), "the guest got the host's entry");
+        h.cpu.mark_code(PAGE);
+        h.cpu.leave_guest_tlb(space);
+        assert!(displaced(&h), "the host's entry did not come back");
+        assert_eq!(h.cpu.cached_physical(PAGE, AccessKind::Write), None);
+        // TLB_CONTROL flushes the guest's as well.
+        h.cpu.enter_guest_tlb(space, TLB_CONTROL_NOTHING);
+        for page in [PAGE, PAGE + SLOT_STRIDE] {
+            h.cpu.translate(page, AccessKind::Read, true).unwrap();
+        }
+        h.cpu.leave_guest_tlb(space);
+        h.cpu.enter_guest_tlb(space, TLB_CONTROL_FLUSH_ALL);
+        assert!(!displaced(&h));
+    }
+
     fn under_jit(test: fn()) {
         USE_JIT.with(|flag| flag.set(true));
         test();
