@@ -981,6 +981,20 @@ struct UnmergedAccess {
     code_check: Option<CodeCheck>,
 }
 
+/// A probe that goes on to the slot's displaced entry (`TLB_DISPLACED_OFFSET`) when it misses
+/// (`Gen::probe_either_page`), out of line.
+struct DisplacedProbe {
+    entry: Label,
+    /// Right after the inline probe, whose results a hit has: the addend in `SCRATCH_B`.
+    hit: Label,
+    miss: Label,
+    /// The probe's: the slot is that of the address in `start`, the page that of `start + offset`.
+    start: u32,
+    offset: i64,
+    stores: bool,
+    alignment: u64,
+}
+
 /// For `Gen::check_lane_writes`: from `at` on a slot holds a new value of its lane, and how many
 /// of the block's slow paths there were.
 #[cfg(test)]
@@ -2059,7 +2073,13 @@ pub(crate) struct Addrs {
     pub load_stack: [Stub; 2],
     pub store: [Stub; 4],
     pub store_stack: [Stub; 2],
+    /// `arch_a64::displaced_probe` for a load's probe and a store's, by the logarithm of the
+    /// alignment it checks.
+    pub displaced_probe: [[Stub; PROBE_ALIGNMENTS]; 2],
 }
+
+/// How many alignments a probe can ask for: powers of two up to a zmm register's size.
+const PROBE_ALIGNMENTS: usize = (VECTOR_LANES * XMM_SIZE).trailing_zeros() as usize + 1;
 
 /// Index of an operand size of 1, 2, 4 or 8 bytes in the `Addrs` thunk tables.
 fn size_index(size: u8) -> usize {
@@ -2204,6 +2224,7 @@ pub(crate) struct Gen<'a> {
     /// must zero.
     translation_hosts_used: u64,
     unmerged_accesses: Vec<UnmergedAccess>,
+    displaced_probes: Vec<DisplacedProbe>,
     #[cfg(test)]
     lane_writes: Vec<LaneWrite>,
     /// `slow_path_assumptions` for `unmerged_accesses`.
@@ -2372,6 +2393,7 @@ impl<'a> Gen<'a> {
             written_this_instruction: 0,
             translation_hosts_used: 0,
             unmerged_accesses: Vec::new(),
+            displaced_probes: Vec::new(),
             #[cfg(test)]
             lane_writes: Vec::new(),
             unmerged_assumptions: Vec::new(),
@@ -3650,6 +3672,50 @@ impl<'a> Gen<'a> {
         self.asm.leave_role(outer);
     }
 
+    /// `probe_page` for the range from the address in `start` to `start + offset`, which also finds
+    /// a page whose entry another pushed out of the slot, without a word more in line. For the
+    /// probes whose miss is dear: several accesses then probe one by one, or the interpreter runs
+    /// a vector instruction. The thunks look there for the rest (`arch_a64::displaced_access`).
+    /// Clobbers `FLUSH_SCRATCH` as well.
+    fn probe_either_page(
+        &mut self,
+        start: u32,
+        offset: i64,
+        tag_offset: u32,
+        miss: Label,
+        alignment: u64,
+    ) {
+        let entry = self.asm.label();
+        self.probe_page(start, start, offset, tag_offset, entry, 0, alignment);
+        let hit = self.asm.label();
+        self.asm.bind(hit);
+        self.displaced_probes.push(DisplacedProbe {
+            entry,
+            hit,
+            miss,
+            start,
+            offset,
+            stores: tag_offset == TLB_TAG_WRITE_OFFSET,
+            alignment,
+        });
+    }
+
+    /// The out-of-line halves of `probe_either_page` and `stack_probe`.
+    fn emit_displaced_probes(&mut self) {
+        for probe in core::mem::take(&mut self.displaced_probes) {
+            self.asm.bind(probe.entry);
+            #[cfg(jit_profile)]
+            self.profile_begin(None, "displaced probe");
+            self.asm.mov(SCRATCH_A, probe.start);
+            self.add_displacement(SCRATCH_C, probe.start, probe.offset, SCRATCH_C);
+            let stubs = &self.addrs.displaced_probe[probe.stores as usize];
+            let stub = stubs[probe.alignment.trailing_zeros() as usize];
+            self.asm.bl_leaf(stub.address());
+            self.asm.cbnz(SCRATCH_C, probe.miss, true);
+            self.asm.b(probe.hit);
+        }
+    }
+
     /// The end of `tlb_probe_tagged`: under `ordered_memory`, the accesses `ldar`/`stlr` cannot
     /// make at the address in `address` go to `slow`.
     fn tlb_probe_alignment(&mut self, address: u32, size: u8, slow: Label) {
@@ -4165,7 +4231,7 @@ impl<'a> Gen<'a> {
             last == 0 || alignment == 1,
             "the compare is with the last byte"
         );
-        self.probe_page(address, address, last, tag, slow, 0, alignment);
+        self.probe_either_page(address, last, tag, slow, alignment);
         HostAddress::Sum(address)
     }
 
@@ -4418,7 +4484,7 @@ impl<'a> Gen<'a> {
         } else {
             TLB_TAG_READ_OFFSET
         };
-        self.probe_page(start, start, other_end, tag, miss, 0, alignment);
+        self.probe_either_page(start, other_end, tag, miss, alignment);
         self.asm.add(host, start, SCRATCH_B, true);
         self.asm.written &= !(1 << host);
         self.translation_hosts_used |= 1 << host;
@@ -5267,11 +5333,16 @@ impl<'a> Gen<'a> {
     /// every block a test compiles: the wrong path itself is rarely taken.
     #[cfg(test)]
     fn check_lane_writes(&self) {
+        // Some branches go there by way of code that is emitted only after this.
         let last_branch = |entry: Label| {
             let checks = self.float_checks.iter();
+            let checks = checks.map(|check| (check.slow, check.entry));
+            let probes = self.displaced_probes.iter();
+            let probes = probes.map(|probe| (probe.miss, probe.entry));
             checks
-                .filter(|check| check.slow == entry)
-                .map(|check| check.entry)
+                .chain(probes)
+                .filter(|&(target, _)| target == entry)
+                .map(|(_, by_way_of)| by_way_of)
                 .chain([entry])
                 .filter_map(|label| self.asm.last_branch_to(label))
                 .max()
@@ -5429,6 +5500,7 @@ impl<'a> Gen<'a> {
         // They come back into the block without saying so.
         debug_assert_eq!(self.asm.written & self.translation_hosts_used, 0);
         self.emit_unmerged_accesses();
+        self.emit_displaced_probes();
         #[cfg(jit_profile)]
         self.profile_end();
         let slow_paths = core::mem::take(&mut self.slow_paths);
@@ -11376,6 +11448,7 @@ impl<'a> Gen<'a> {
     fn stack_probe(&mut self, address: u32, span: u32, stores: bool, miss: Label) {
         const SLOT_MASK: u64 = SLOT as u64 - 1;
         const { assert!((TLB_TAG_SHADOW_STACK | TLB_TAG_READ_ONLY) & SLOT_MASK == 0) };
+        let displaced = self.asm.label();
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::Probe);
         let (entry, tag, addend, last) = (SCRATCH_A, SCRATCH_A, SCRATCH_B, SCRATCH_C);
@@ -11408,9 +11481,20 @@ impl<'a> Gen<'a> {
             self.asm.eor(last, tag, last, true);
             self.asm.lsr_imm(last, last, PAGE_SHIFT);
         }
-        self.asm.cbnz(last, miss, true);
+        self.asm.cbnz(last, displaced, true);
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
+        let hit = self.asm.label();
+        self.asm.bind(hit);
+        self.displaced_probes.push(DisplacedProbe {
+            entry: displaced,
+            hit,
+            miss,
+            start: address,
+            offset: (span - SLOT as u32) as i64,
+            stores,
+            alignment: SLOT as u64,
+        });
     }
 
     /// A push at the cursor's offset, paired with the push held from before or held itself.
@@ -15744,6 +15828,7 @@ mod tests {
         load_stack: [Stub::DUMMY; 2],
         store: [Stub::DUMMY; 4],
         store_stack: [Stub::DUMMY; 2],
+        displaced_probe: [[Stub::DUMMY; PROBE_ALIGNMENTS]; 2],
         arm_float: Stub::DUMMY,
     };
 
@@ -15755,6 +15840,89 @@ mod tests {
         generator.joins = vec![None];
         assert!(generator.try_inline(0, 0, bytes.len() as u64));
         generator.asm.code.len()
+    }
+
+    /// A block whose first instruction leaves xmm3's slot unwritten, up to the entry of the second
+    /// one's slow path: `movaps xmm3, xmm1; paddd xmm3, [rdi]`.
+    fn with_an_unwritten_lane(test: impl FnOnce(&mut Gen, &Insn, Label)) {
+        const MOVAPS: [u8; 3] = [0x0f, 0x28, 0xd9];
+        const PADDD: [u8; 4] = [0x66, 0x0f, 0xfe, 0x1f];
+        let insns = [&MOVAPS[..], &PADDD].map(|bytes| crate::cpu::decode::decode(bytes).unwrap());
+        let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
+        generator.joins = vec![None; insns.len()];
+        generator.rips = vec![0, MOVAPS.len() as u64];
+        generator.plan = RegionPlan::of(&insns, &generator.rips);
+        assert!(generator.try_inline(0, 0, MOVAPS.len() as u64));
+        generator.current = (1, MOVAPS.len() as u64);
+        let (slow, _) = generator.sse_entry(1, MOVAPS.len() as u64);
+        test(&mut generator, &insns[1], slow);
+        generator.check_lane_writes();
+    }
+
+    const XMM3_OFFSET: u32 = XMM_OFFSET + 3 * XMM_SIZE;
+
+    /// The probe's branch reaches the slow path by way of `emit_displaced_probes`.
+    #[test]
+    #[should_panic(expected = "before its last branch to a slow path")]
+    fn a_lane_written_before_a_vector_probe_is_caught() {
+        with_an_unwritten_lane(|generator, insn, slow| {
+            generator.lane_destination(XMM3_OFFSET);
+            generator.aligned_operand(insn, 7, slow);
+        });
+    }
+
+    #[test]
+    fn a_lane_written_after_a_vector_probe_is_right() {
+        with_an_unwritten_lane(|generator, insn, slow| {
+            generator.aligned_operand(insn, 7, slow);
+            generator.lane_destination(XMM3_OFFSET);
+        });
+    }
+
+    /// The same for an unmerged access, which the shared probe of a translation misses to.
+    #[test]
+    #[should_panic(expected = "before its last branch to a slow path")]
+    fn a_lane_written_before_a_shared_probe_is_caught() {
+        with_an_unwritten_lane(|generator, _, _| {
+            let entry = generator.asm.label();
+            let resume = generator.asm.label();
+            let address = GuestAddress {
+                key: AddressKey::Registers {
+                    base: Some(RDI),
+                    index: None,
+                },
+                displacement: 0,
+            };
+            generator.unmerged_accesses.push(UnmergedAccess {
+                entry,
+                resume,
+                address,
+                transfer: Transfer::Load {
+                    dst: VALUE,
+                    extension: Extension::Zero,
+                },
+                size: 8,
+                stack: false,
+                insn_index: 1,
+                rip: 3,
+                missed: Some(TRANSLATION_HOSTS[0]),
+                extra_claimed: false,
+                flags: None,
+                lanes: generator.vector_cache.lanes,
+                code_check: None,
+            });
+            generator.lane_destination(XMM3_OFFSET);
+            let translation = Translation {
+                key: address.key,
+                origin: 0,
+                low: 0,
+                high: 15,
+                writable: false,
+                alignment: 1,
+                expected_uses: 0,
+            };
+            generator.make_translation(0, translation, entry);
+        });
     }
 
     /// The register forms that are one instruction on both machines stay one.

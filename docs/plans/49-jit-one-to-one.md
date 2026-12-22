@@ -88,7 +88,25 @@ The boot takes 0.72 s instead of 0.76 s. Copying, filling and pointer chasing di
 
 With four vCPUs on threads the fences that a bulk copy needs cost mem-memcpy 4 to 5% in three measurements and 12% in one; the other four rows measured were unchanged.
 
-**Some boots are much slower.** In one of the eight, vec-sse2 took 2.44 s and twice the host instructions, more than before this work; shell-builtins (1.77 and 2.04 s) and openssl-aes-128-ctr (0.64 s) had such boots too. It depends on the guest's addresses. The likely cause, not proven yet, is a hot function whose stack frame lies across a page boundary: a range that shares one probe then misses every time and each access probes out of line.
+**Some boots were much slower.** In one of the eight, vec-sse2 took 2.44 s and twice the host instructions, more than before this work; shell-builtins (1.77 and 2.04 s) and openssl-aes-128-ctr (0.64 s) had such boots too. It depends on the guest's addresses, in two ways, found by moving the stack in small steps with the rest of the layout fixed:
+
+- Two hot pages in one slot of the soft TLB. vec-sse2 with its stack page in a slot of its arrays, about 33 of 4096 positions, reproduces the slow boot (57.65G host instructions against 57.63G): a vector access had no way to the slot's displaced entry but the interpreter. Such probes, shared ones and stack runs now look there out of line (`06-jit.md`, "Displaced TLB entries").
+- A range that shares one probe and lies across a page. The stack at 2 of 128 positions costs openssl-aes-128-ctr 40% more instructions, which is its slow boot, still faster than before this work (0.77 s); 2 of 256 cost vec-sse2 9%. This is as it was.
+
+The two slow boots of shell-builtins were not reproduced. A shared slot is the likely cause: it is what makes the row slow at fixed addresses.
+
+Before and after the first fix, at fixed addresses; seconds are medians of five interleaved rounds under `lock.py quiet`:
+
+| Row | Before, s | After, s | Before, G instructions | After |
+|---|---:|---:|---:|---:|
+| vec-sse2, stack in a slot of its arrays | 2.45 | 0.86 | 57.7 | 29.9 |
+| vec-sse2, stack in the slot of its constants | not timed | not timed | 280.4 | 35.9 |
+| shell-builtins | 3.21 | 2.43 | 75.9 | 60.7 |
+| shell-text | 4.14 | 3.69 | 104.6 | 95.6 |
+| openssl-sha512 | 0.35 | 0.23 | 9.5 | 5.8 |
+| openssl-aes-128-ctr, stack across a page | 0.65 | 0.65 | 17.2 | 17.8 |
+
+The boot and the other rows kept their instruction counts within 0.7%. The results table above is from before this fix, and its random-address boots were not run again.
 
 What the instructions that are left are for, in shell-text (5.12): probes 1.79, the work itself 1.51, exits 0.75, flag records 0.74, everything else 0.33. A register move is one instruction, an 8-byte load 7.2, `call` 27 and `ret` 20.
 
@@ -106,7 +124,8 @@ Removing instructions is worth less than it looks: gzip-compress runs 1.6x fewer
 
 ## What is left
 
-- The unlucky layouts above.
+- Ranges that share a probe and lie across a page (above): under 1% on average by estimate, but 40% for an unlucky process. A block could be translated with its groups split where the stack pointer of the moment puts the boundary, or once more without groups after many such misses. Either has to hold still when processes with other layouts share the block, and in the persistent cache.
+- Pages that share a TLB slot still cost an out-of-line lookup per probe, and the interpreter for locked instructions, `rep` strings and `movd`/`movq`. shell-builtins at fixed addresses takes 2.43 s against 1.46 s at random ones.
 - The soft TLB probe, now the largest share. Only the host MMU removes it; the VM prototype has to be measured again against this code and with two vCPUs.
 - x86-64 and WebAssembly, which got the fixes but few of the gains.
 - Vector loops of several blocks, and flags live around a loop.

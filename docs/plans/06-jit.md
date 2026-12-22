@@ -211,12 +211,17 @@ A run of pushes, pops and a leading `leave`, with register-only instructions bet
 
 ### Displaced TLB entries
 
-Each slot of the soft TLB has a third entry beside data and exec: the data entry the last fill pushed out (`TLB_DISPLACED_OFFSET`, `Cpu::fill_tlb`). Two hot pages that share a slot would otherwise walk the page tables on every switch. Inline probes never look there. The aarch64 memory thunks do, before they call Rust (`arch_a64::displaced_access`, aligned accesses only), and the helpers do on every backend (`Cpu::displaced_hit`). After `TLB_DISPLACED_HITS_PER_SWAP` such hits Rust swaps the two, so the page in use comes back to the inline probe.
+Each slot of the soft TLB has a third entry beside data and exec: the data entry the last fill pushed out (`TLB_DISPLACED_OFFSET`, `Cpu::fill_tlb`). Two hot pages that share a slot would otherwise walk the page tables on every switch. Inline probes never look there. The aarch64 memory thunks do, before they call Rust (`arch_a64::displaced_access`, aligned accesses only), and the helpers do on every backend (`Cpu::displaced_hit`). On aarch64 so do, out of line, the probes whose miss costs most: one that several accesses share (`Gen::make_translation`), one for a host address, mostly a vector's, whose miss is the interpreter's (`Gen::single_host_address`), and a stack run's (`Gen::stack_probe`). They miss to a few instructions that call a stub (`arch_a64::displaced_probe`) and, on a hit, come back to right after the inline probe with the addend it would have found (`Gen::emit_displaced_probes`). Locked instructions, `rep` strings and `movd`/`movq` (`Gen::tlb_probe`) do not look; the interpreter runs them on such a page. After `TLB_DISPLACED_HITS_PER_SWAP` such hits Rust swaps the two, so the page in use comes back to the inline probe.
 
 - Whatever empties a slot has to empty the data, exec and displaced entries, and whatever takes the write right away has to visit data and displaced (`for_each_filled_tlb_entry`). A missed one keeps a page the guest unmapped, or lets stores into a page past the code check or the dirty log.
 - A page has at most one data entry in a slot. A fill drops an older displaced one for the same page, whose rights may be out of date.
 - The per-slot bits describe every page in the slot and err towards dropping more: global only if all are, large or needing AC if any is.
 - The JIT and the interpreter can count hits differently and so drop a stale entry at different times, which x86 allows. If `--verify` ever stops at a load after a page-table write the guest has not flushed, suspect that first; it has not been seen.
+- `displaced_probe` has to compare what the inline probe does: the slot of the range's start, and the page, alignment and write right at its other end. Comparing the start alone would let a range run on into whatever follows the page in host memory.
+- The stub may write only `SCRATCH_A` to `SCRATCH_C` and x30, and no host flags. So nothing may keep a value in x30 across a probe that uses it (`Gen::probe_either_page`).
+- The hit that makes a swap due is reported as a miss, because only Rust swaps. Without that a busy page could stay displaced for good.
+- The branch to the slow path is emitted with the out-of-line code, so a check that asks for the last branch to a slow path has to follow `Gen::displaced_probes` too, as `check_lane_writes` does.
+- A range that crosses a page looks in vain before its accesses probe one by one: 3 to 5% more instructions in a loop made of such ranges.
 - A store through a displaced entry marks no dirty log and asks about no code. It relies on `revoke_stores` having taken the write right from every entry of such a page, displaced ones included.
 
 ## Several vCPUs
