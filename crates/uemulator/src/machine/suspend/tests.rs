@@ -493,6 +493,10 @@ const DELTA_GUEST: [u8; 114] = [
     0xfb, 0xf4,
 ];
 
+/// `DELTA_GUEST` still has `sti; hlt` to run when its '2' arrives, and nothing tells when it has
+/// halted. A checkpoint taken in between is right, but not of the moment a later suspend is of.
+const TIME_TO_HALT: Duration = Duration::from_millis(200);
+
 /// A machine that is running, and what its console printed so far.
 struct Running {
     machine: EmulatedMachine,
@@ -578,6 +582,7 @@ fn a_delta_chain_restores_exactly_the_machine_it_was_taken_from() {
             "the guest finished before the checkpoint; lengthen its loop"
         );
         running.wait_for(b'2');
+        std::thread::sleep(TIME_TO_HALT);
         let (delta, delta_bytes) = running.checkpoint().expect("the delta");
         assert_eq!(delta.parent, Some(base.id), "{jit:?} {cpus}");
         running.handle.suspend();
