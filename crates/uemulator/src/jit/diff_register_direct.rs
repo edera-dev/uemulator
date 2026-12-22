@@ -157,6 +157,7 @@ fn check_orderings(code: &[u8], setup: impl Fn(&mut Harness), expected: Stop) {
     let _guard = super::serialize_jit_tests();
     let mut interpreter = Harness::new(code);
     setup(&mut interpreter);
+    #[cfg_attr(not(feature = "jit"), allow(unused_variables))]
     let interpreter_stop = interpreter.run(1_000_000);
     let mut jitted = Harness::new(code);
     setup(&mut jitted);
