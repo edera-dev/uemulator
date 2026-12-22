@@ -445,6 +445,25 @@ mod addresses {
     }
 
     #[test]
+    fn every_declined_address_is_remembered() {
+        let mut bus = Bus::new();
+        bus.join(1);
+        bus.advance(SETTLE_MS);
+        for taken in [POOL_FIRST, POOL_FIRST + 1, POOL_FIRST + 2] {
+            let decline = client_message(
+                DHCP_DECLINE,
+                mac_of(1),
+                9,
+                UNSPECIFIED_IP,
+                Some(host(taken)),
+                Some(SERVER_IP),
+            );
+            bus.guest_sends(1, decline);
+        }
+        assert_eq!(bus.dhcp(1), Some(host(POOL_FIRST + 3)));
+    }
+
+    #[test]
     fn a_station_behind_a_guest_gets_its_own_lease_and_keeps_it_across_a_handover() {
         // A Xen domU or a container behind a bridge in tab 2's guest: its own MAC, its own lease.
         const BRIDGED: Mac = [0x02, 0x16, 0x3e, 0, 0, 1];
@@ -778,6 +797,94 @@ mod robustness {
                 agent.from_guest(&corrupted, now);
                 agent.from_segment(2, &corrupted, now);
             }
+        }
+    }
+}
+
+mod hostile_guest {
+    use super::*;
+
+    #[test]
+    fn a_flood_of_source_addresses_does_not_grow_the_station_table_without_bound() {
+        let mut bus = Bus::new();
+        bus.join(1);
+        bus.join(2);
+        bus.advance(SETTLE_MS);
+        let source = |n: u32| {
+            let [a, b, c, d] = n.to_be_bytes();
+            [0x02, 0xff, a, b, c, d]
+        };
+        let flood = 2 * STATIONS_MAX as u32;
+        for n in 0..flood {
+            bus.now_ms += u64::from(n % 2);
+            bus.guest_sends(1, ethernet_frame(mac_of(2), source(n), 0x1234, b"x"));
+        }
+        for tab in [1, 2] {
+            let stations = &bus.tab(tab).agent.stations;
+            assert!(stations.len() <= STATIONS_MAX, "{}", stations.len());
+            assert!(
+                stations.contains_key(&source(flood - 1)),
+                "the newest stays"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guest_cannot_speak_for_its_agent() {
+        let mut bus = Bus::new();
+        bus.join(1);
+        bus.join(2);
+        bus.advance(SETTLE_MS);
+        let mut forged = PRESENCE_MAGIC.to_vec();
+        forged.extend_from_slice(&[PRESENCE_VERSION, PRESENCE_ANNOUNCE, 0, 1]);
+        forged.extend_from_slice(&mac_of(9));
+        forged.extend_from_slice(&host(POOL_FIRST));
+        let frame = ethernet_frame(BROADCAST_MAC, mac_of(2), ETHERTYPE_PRESENCE, &forged);
+        bus.guest_sends(2, frame);
+        let now = bus.now_ms;
+        let leases = &bus.tab(1).agent.leases;
+        assert_eq!(leases.holder(host(POOL_FIRST), now), None);
+    }
+
+    /// A DHCP answer that did not come from the segment's server says nothing about leases, with
+    /// the sender's own address or the server's.
+    #[test]
+    fn a_guest_cannot_plant_a_lease_with_a_forged_dhcp_answer() {
+        const BOOTP_YIADDR: core::ops::Range<usize> = 16..20;
+        const BROADCAST_IP: Ipv4 = [255; 4];
+        const BOOTP_CHADDR: core::ops::Range<usize> = 28..34;
+        let mut bus = Bus::new();
+        for tab in 1..=3 {
+            bus.join(tab);
+        }
+        bus.advance(SETTLE_MS);
+        let leased = bus.dhcp(2).unwrap();
+        let answer = bus
+            .tab(2)
+            .received
+            .iter()
+            .rfind(|frame| dhcp_reply(frame).is_some_and(|reply| reply.kind == DHCP_ACK))
+            .unwrap()
+            .clone();
+        let ip = parse_ipv4(parse_ethernet(&answer).unwrap().payload).unwrap();
+        let mut bootp = parse_udp(ip.payload).unwrap().data.to_vec();
+        bootp[BOOTP_YIADDR].copy_from_slice(&host(POOL_LAST));
+        bootp[BOOTP_CHADDR].copy_from_slice(&mac_of(9));
+        let udp = udp_datagram(
+            SERVER_IP,
+            BROADCAST_IP,
+            DHCP_SERVER_PORT,
+            DHCP_CLIENT_PORT,
+            &bootp,
+        );
+        let packet = ipv4_packet(SERVER_IP, BROADCAST_IP, IP_PROTOCOL_UDP, &udp);
+        for source in [mac_of(3), SERVER_MAC] {
+            let forged = ethernet_frame(BROADCAST_MAC, source, ETHERTYPE_IPV4, &packet);
+            assert!(dhcp_reply(&forged).is_some());
+            bus.guest_sends(3, forged);
+            let claims = &bus.tab(2).agent.claims;
+            assert_eq!(claims.get(&mac_of(9)), None, "from {source:02x?}");
+            assert_eq!(claims.get(&mac_of(2)), Some(&leased));
         }
     }
 }

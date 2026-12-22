@@ -11,10 +11,12 @@ use alloc::collections::BTreeMap;
 
 mod dhcp;
 mod link;
+mod liveness;
 mod parsing;
 pub(crate) mod segment_policy;
 pub(crate) mod tcp;
 mod udp;
+mod window;
 mod wire;
 
 const FUZZ_SEED: u64 = 0x5eed_0002;
@@ -80,6 +82,7 @@ fn tcp_syn_frame(dst_mac: [u8; 6], dst: [u8; 4], dport: u16) -> Vec<u8> {
         flags: SYN,
         window: u16::MAX,
         advertise_mss: true,
+        window_shift: None,
     };
     ip_frame_to(dst_mac, dst, IP_PROTO_TCP, &tcp_segment(&header, &[]))
 }

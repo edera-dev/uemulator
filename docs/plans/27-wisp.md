@@ -19,7 +19,7 @@ A browser cannot open sockets, and `fetch()` needs CORS, which none of Alpine's 
 - The raw Ethernet relay (websockproxy) and the `fetch()` model. Either can come later; the relay is a small addition on the segment's transport.
 - Wisp v2 (extensions, password authentication). A v1 client works with v2 servers.
 - Inbound connections (port forwarding) on the web page.
-- IPv6, TCP window scaling, anything usernet does not already do.
+- IPv6, anything usernet does not already do. (TCP window scaling was one of these and came later, below.)
 - A public Wisp server operated by this project.
 
 ## Anti-goals
@@ -36,7 +36,7 @@ The Apple app (`docs/plans/28-apple.md`, M5) has a third server, `apple/App/Wisp
 
 usernet's protocol engine moves into the library as `Gateway`, `no_std` + `alloc`, exported from `lib.rs` like `SegmentAgent`. It does no I/O and reads no clock: every call that needs time takes the host's monotonic milliseconds, and the initial sequence number seed is a constructor argument (usernet takes it from `SystemTime`).
 
-What moves: Ethernet/IPv4/TCP/UDP/ICMP parsing and building, checksums, IPv4 fragmentation of outbound datagrams, ARP, ICMP echo answered locally, DHCP, the TCP state machine (terminating, no retransmission, out-of-order dropped with a duplicate ACK, SYN-ACK only after the remote side connected, RST when it failed), round-robin service order and the per-poll frame budget, window advertisement and the window-update rule, large (TSO) segments when the guest takes them, UDP flow limit and idle expiry. The unit tests that test those move with them.
+What moves: Ethernet/IPv4/TCP/UDP/ICMP parsing and building, checksums, IPv4 fragmentation of outbound datagrams, ARP, ICMP echo answered locally, DHCP, the TCP state machine (terminating, out-of-order dropped with a duplicate ACK, SYN-ACK only after the remote side connected, RST when it failed), round-robin service order and the per-poll frame budget, window advertisement and the window-update rule, large (TSO) segments when the guest takes them, UDP flow limit and idle expiry. The unit tests that test those move with them.
 
 What stays in the driver: sockets, `poll(2)`, the connect threads, the wake pipe, `system_dns()`.
 
@@ -45,12 +45,18 @@ The socket side becomes streams. Sketch (names and exact shape are the builder's
 - `from_guest(frame, now_ms)`, `take_for_guest() -> frames` (each with its optional TSO segment size, as `OutFrame` today), `tick(now_ms)`.
 - The gateway asks: `Open { stream, kind: Tcp | Udp, target }`, `ShutdownWrite { stream }`, `Close { stream }`. `target` is an address and port after the gateway's destination policy (below).
 - The driver answers: `opened(stream)`, `failed(stream)`, `data(stream, bytes)` (for UDP one call is one datagram), `remote_closed(stream)` (EOF), `reset(stream)`.
-- Guest data to the remote side is pulled: the driver asks what is waiting for a stream, writes what it can, and reports how much it took (`consumed`). The advertised TCP window is 65535 minus what is still waiting, as now, so a slow remote side slows the guest.
+- Guest data to the remote side is pulled: the driver asks what is waiting for a stream, writes what it can, and reports how much it took (`consumed`). The advertised TCP window is the connection's receive window minus what is still waiting, so a slow remote side slows the guest.
 - Remote data to the guest is pushed into a per-stream buffer that `take_for_guest` drains up to the guest's window. The driver may ask how much room a stream has (guest window minus buffered) and read no more than that: the CLI does, so usernet's backpressure on host sockets stays as it is. A Wisp driver cannot hold data back (below) and pushes whatever arrives.
 
 Destination policy, a constructor argument: which destinations the gateway terminates and what each becomes.
 - CLI: everything in the subnet except the guest is proxy-ARPed as now; 10.0.2.2 becomes the host's 127.0.0.1, 10.0.2.3:53 the system resolver, the rest goes out unchanged.
 - Web: only off-subnet destinations and 10.0.2.2 port 53 (TCP and UDP). 10.0.2.2:53 becomes the resolver (1.1.1.1:53 unless the page sets another). The segment's other addresses are other guests and never reach the gateway. The gateway does no ARP and no DHCP on the web: the serving tab's `SegmentAgent` answers both for 10.0.2.2.
+
+TCP since plan 23's round 4, for both drivers:
+
+- **Windows** are scaled (RFC 7323) when the guest's SYN offers it: up to 1 MiB each way per connection, and 64 MiB of receive windows across all of them. A Wisp stream's credit is a separate limit: guest data waits in `to_remote` for it, which shrinks the window as before.
+- **Loss** is repaired, since a Linux guest drops data inside a large window: remote data is kept until acknowledged and goes out again after three duplicate ACKs or 20 ms (doubling to 8 s), and a loss halves what may be in flight. The same timer probes a closed window. The driver must therefore call `poll` when `next_timeout_ms` says so even with nothing to deliver; the web page's and the app's 50 ms idle poll is enough.
+- **Bounds**, because a guest controls every byte: 1024 TCP flows (the least recently used is reset for a new one), answers dropped while the guest leaves twice the output queue's limit untaken, 256 KiB of datagrams per UDP flow while its stream opens. Remote data has no bound, because a Wisp server cannot be held back.
 
 ### The CLI
 

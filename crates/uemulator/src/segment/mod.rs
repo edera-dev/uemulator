@@ -95,6 +95,9 @@ const CENSUS_WAIT_MS: u64 = PRESENCE_INTERVAL_MS / 2;
 /// A switch's MAC table ageing time (802.1D's default is 300 s).
 const STATION_TIMEOUT_MS: u64 = 300_000;
 
+/// The most station addresses an agent remembers: a guest can send from any number of them.
+const STATIONS_MAX: usize = 1024;
+
 fn in_subnet(address: Ipv4) -> bool {
     address[..3] == SUBNET_PREFIX
 }
@@ -216,7 +219,12 @@ impl SegmentAgent {
         let Some(ethernet) = parse_ethernet(frame) else {
             return;
         };
-        if is_group(&ethernet.src) {
+        // Presence is what agents say to each other: a guest's would plant leases in other tabs.
+        // So would a DHCP answer from the server's address (`deliver_to_guest`).
+        if is_group(&ethernet.src)
+            || ethernet.src == SERVER_MAC
+            || ethernet.ethertype == ETHERTYPE_PRESENCE
+        {
             return;
         }
         self.observe_guest_address(&ethernet.src, ethernet.ethertype, ethernet.payload, now_ms);
@@ -251,13 +259,7 @@ impl SegmentAgent {
             return;
         }
         if !is_group(&ethernet.src) && ethernet.src != SERVER_MAC {
-            self.stations.insert(
-                ethernet.src,
-                Station {
-                    tab: from_tab,
-                    seen_ms: now_ms,
-                },
-            );
+            self.learn_station(ethernet.src, from_tab, now_ms);
         }
         if self.serving()
             && (ethernet.dst == SERVER_MAC || is_group(&ethernet.dst))
@@ -338,14 +340,30 @@ impl SegmentAgent {
         }
         // Remembered as this tab's own, so its frames are not sent back out to the segment.
         if *src != self.mac {
-            self.stations.insert(
-                *src,
-                Station {
-                    tab: self.tab,
-                    seen_ms: now_ms,
-                },
-            );
+            self.learn_station(*src, self.tab, now_ms);
         }
+    }
+
+    /// Notes which tab a station is in. A full table forgets the one unheard from longest, whose
+    /// frames are then flooded.
+    fn learn_station(&mut self, station: Mac, tab: u32, now_ms: u64) {
+        if self.stations.len() >= STATIONS_MAX
+            && !self.stations.contains_key(&station)
+            && let Some(oldest) = self
+                .stations
+                .iter()
+                .min_by_key(|(_, known)| known.seen_ms)
+                .map(|(mac, _)| *mac)
+        {
+            self.stations.remove(&oldest);
+        }
+        self.stations.insert(
+            station,
+            Station {
+                tab,
+                seen_ms: now_ms,
+            },
+        );
     }
 
     fn claim(&mut self, station: Mac, address: Ipv4) {
@@ -358,9 +376,12 @@ impl SegmentAgent {
         }
     }
 
-    /// Hands a frame to the guest, noting what a DHCP server told it.
+    /// Hands a frame to the guest, noting what the segment's DHCP server told it. Only that one:
+    /// agents drop frames their guests send from `SERVER_MAC`, so a guest cannot answer as it.
     fn deliver_to_guest(&mut self, frame: Vec<u8>) {
-        if let Some(reply) = dhcp_reply(&frame) {
+        if parse_ethernet(&frame).is_some_and(|ethernet| ethernet.src == SERVER_MAC)
+            && let Some(reply) = dhcp_reply(&frame)
+        {
             match reply.kind {
                 DHCP_ACK if usable(reply.yiaddr) => self.claim(reply.chaddr, reply.yiaddr),
                 DHCP_NAK if self.claims.remove(&reply.chaddr).is_some() => {
@@ -488,13 +509,7 @@ impl SegmentAgent {
                 .get(&station)
                 .is_none_or(|s| s.tab != self.tab)
             {
-                self.stations.insert(
-                    station,
-                    Station {
-                        tab: from_tab,
-                        seen_ms: now_ms,
-                    },
-                );
+                self.learn_station(station, from_tab, now_ms);
             }
         }
     }

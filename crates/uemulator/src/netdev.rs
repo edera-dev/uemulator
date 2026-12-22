@@ -3,6 +3,7 @@ use crate::prelude::*;
 use alloc::collections::VecDeque;
 use core::time::Duration;
 
+use crate::gateway::GuestFrame;
 use crate::sync::{Arc, Condvar, Mutex, Weak};
 
 /// Frames queued per direction. The two directions differ on overflow: a full host-to-guest queue
@@ -95,11 +96,29 @@ impl NetHandle {
         })
     }
 
+    /// Host to guest: a frame from `Gateway::pop_for_guest`, as `send_frame` or `send_tcp_segment`
+    /// would queue it but without a copy. Gives it back when the queue is full.
+    pub fn send_guest_frame(&self, frame: GuestFrame) -> Result<(), GuestFrame> {
+        self.try_queue_for_guest(HostFrame {
+            bytes: frame.bytes,
+            tcp_segment_size: frame.segment_size,
+            mirrored: false,
+        })
+        .map_err(|frame| GuestFrame {
+            bytes: frame.bytes,
+            segment_size: frame.tcp_segment_size,
+        })
+    }
+
     fn queue_for_guest(&self, frame: HostFrame) -> bool {
+        self.try_queue_for_guest(frame).is_ok()
+    }
+
+    fn try_queue_for_guest(&self, frame: HostFrame) -> Result<(), HostFrame> {
         let wake = {
             let mut state = self.inner.0.lock().unwrap();
             if state.to_guest.len() >= QUEUE_FRAMES {
-                return false;
+                return Err(frame);
             }
             state.to_guest.push_back(frame);
             state.wake_devices.clone()
@@ -107,7 +126,7 @@ impl NetHandle {
         if let Some(wake) = wake {
             wake();
         }
-        true
+        Ok(())
     }
 
     /// Declares what the host end handles for the guest (`NetOffloads`). Takes effect at the
@@ -267,6 +286,25 @@ mod tests {
                 Some(&b"second frame"[..])
             );
             assert_eq!(net.guest_recv_bytes(), None);
+        }
+
+        #[test]
+        fn a_gateway_frame_is_queued_whole_and_handed_back_when_there_is_no_room() {
+            let net = NetHandle::default();
+            let frame = |segment_size| GuestFrame {
+                bytes: b"gateway".to_vec(),
+                segment_size,
+            };
+            assert!(net.send_guest_frame(frame(Some(1460))).is_ok());
+            let received = net.guest_recv().unwrap();
+            assert_eq!(received.bytes, b"gateway");
+            assert_eq!(received.tcp_segment_size, Some(1460));
+            while net.send_frame(b"x") {}
+            let back = net.send_guest_frame(frame(Some(9))).err().unwrap();
+            assert_eq!(
+                (back.bytes, back.segment_size),
+                (b"gateway".to_vec(), Some(9))
+            );
         }
 
         #[test]

@@ -1,6 +1,6 @@
 # Guest-visible performance: syscalls, memory, disk, network
 
-**Status:** implemented: two rounds of measurements and fixes, and a third that checks the move of usernet's protocol code into the library; "What bounds the rest, and what is left" lists the open items.
+**Status:** implemented: two rounds of measurements and fixes, a third that checks the move of usernet's protocol code into the library, and a fourth with scaled TCP windows; "What bounds the rest, and what is left" lists the open items.
 
 Round 1 (2026-10-31). Measured from inside an Alpine guest (`quick create perf-test --install alpine`, installed to disk, logs in as root by itself) with the tools in `hack/perf/guest/`:
 
@@ -96,11 +96,36 @@ Two runs before this one, on a busier host (two other processes at 100% CPU), ga
 
 `sample` during repeated `ubench net` runs: the usernet worker waits in `poll(2)` 79% of the time before and 81% after. The rest is `sendto` and `recvfrom`; the gateway's own code (`poll`, `remote_data`, frame building) is about 2% of the worker's samples.
 
+## Round 4: scaled windows (2026-12-21)
+
+`hack/perf/guest/net.py` boots a diskless guest (plan 45's kernel and initramfs, virtio-net, 1 vCPU, 1024 MiB) that runs `ubench net` and powers off, so an A/B needs no installed machine or login. It also prints the emulator's CPU time and the guest's segment counts per boot, which a busy host disturbs less than the rates. The host was very busy throughout (load 17 to 130), so read ratios and ranges, not absolute rates.
+
+1. **Window scaling** in the gateway, up to 1 MiB each way (`27-wisp.md` has the design). On its own it made 16 parallel receives four times slower (1565 to 395 MB/s) and left connections waiting out timeouts: Linux drops data inside the window it advertised when the receive buffer fills (`TCPRcvQDrop`, `PruneCalled`), usually a window's tail, which produces no duplicate ACK.
+2. **Retransmission and a congestion limit** brought that back: the data in flight starts at 64 KiB, grows with the ACKs and halves on a loss, and the timeout is 20 ms. The guest still drops 10 to 40 times in a boot of receive benchmarks; without retransmission each would hang a connection.
+3. **usernet reads only sockets `poll(2)` reported.** It tried a read on every open connection at every wake, and gateway frames were copied once more on their way into `NetHandle`; now they are handed over (`send_guest_frame`).
+
+Medians [ranges], before and after 1 and 2, at the lowest load of the session (5 rounds of two runs):
+
+| benchmark | before | after | |
+|---|---:|---:|---:|
+| net rx, MB/s | 1063 [654-1207] | 2271 [1312-2774] | 2.1x |
+| net tx, MB/s | 953 [593-1044] | 1669 [1083-2019] | 1.8x |
+| net rx, 16 connections, MB/s | 1423 [748-1603] | 1319 [885-1765] | 0.93x |
+| net tx, 16 connections, MB/s | 1404 [781-1612] | 1789 [756-1904] | 1.3x |
+| net TCP request/response, trans/s | 11240 [8600-12379] | 10380 [7978-14374] | 0.92x |
+| connect, one exchange, close, conn/s | 2385 [1373-3093] | 2713 [838-3004] | 1.1x |
+
+Step 3 against 1 and 2 alone, a fixed amount of work (`--ubench netrr`, 40,000 exchanges, 6 rounds): host system time per boot 4.6 to 3.1 s, and request/response beside 100 idle connections 1399 [968-2918] to 1981 [1722-5058] per second.
+
+Request/response measured 0.89x to 0.93x in the first runs. It is not extra traffic: the guest sends 40.4K segments and receives 80.1K before against 80.3K after for the same 40,000 exchanges, and in that run the old binary under two names gave 6518 and 5037 trans/s against 7194 for the new one. Worth one more look on a quiet host.
+
 ## What bounds the rest, and what is left
 
 - **Random 4K disk I/O is guest CPU.** In `randread` the vCPU thread spends about 94% in guest code (block layer, ext4, interrupt path) and about 6% in the host `pread`. Device-side changes cannot move it; general JIT speed (plan 20's register pinning, built for aarch64 in its round 8b; this benchmark was not rerun) would.
 - **Sequential writes end in the guest's FLUSH, which `sync_data` turns into `F_FULLFSYNC` on macOS** (about an eighth of the emulator thread's samples in the disk run). Durable across host power loss, and the reason write throughput is about half of read. A per-disk opt-out (like QEMU's `cache=unsafe`) would be the user's call; not done.
-- **Bulk TCP through usernet is now one 64 KiB window per round trip.** 652 MB/s down and 748 MB/s up are about 10-11K windows per second, the same rate as 1-byte request/response (9.9K/s). Each direction waits a full round trip per 16-bit window, since the gateway's SYN-ACK carries no window scale option. Window scaling (RFC 7323) in the gateway is the next step: advertise a scale in the SYN-ACK, accept the guest's, and let `to_remote` and the in-flight data grow past 64 KiB. Not profiled this round.
+- **Network request/response is two thread wakeups each way**: the vCPU wakes the worker's `poll(2)`, the worker wakes the vCPU. Letting the worker spin for 50 us before it waits was tried in round 4 and dropped: no gain that showed above the noise, for a host CPU kept busy.
+- **A connection moves at most 1 MiB per round trip** (`RECEIVE_WINDOW_MAX`, `SEND_WINDOW_MAX`). Past that the guest's own receive buffer drops data (round 4), so a larger window is not the next step.
+- The emulator does not raise its file descriptor limit (256 by default on macOS), and each guest connection is a host socket: past that a guest's connects are refused. The gateway itself allows 1024.
 - **Supervisor accesses to user pages are never cached while SMAP is on**, so every `copy_to_user`/`copy_from_user` access walks the page tables (`Cpu::translate` is the top emulator function in the syscall profiles). A TLB half for "CPL 0 with AC set" would fix it, but every EFLAGS.AC writer (popf, iret, sysret, interrupt delivery, the inline `stac`/`clac`) would have to switch `tlb_active_base`, and a miss there silently weakens the guest's SMAP.
 - Still through the interpreter on the syscall path: `syscall`, `sysret`, `sti` and `rdtsc` (one each per syscall). `rdtsc` costs a `clock_gettime` per read.
 - With four vCPUs, random 4K disk I/O is less than half the one-vCPU rate (13K against 29K IOPS) before and after this round: the completion interrupt and the wakeup of the waiting task cross vCPU threads. Not looked into.

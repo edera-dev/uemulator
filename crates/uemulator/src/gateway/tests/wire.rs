@@ -371,6 +371,7 @@ fn tcp_header(flags: u8, mss: bool) -> TcpHeader {
         flags,
         window: 0x7000,
         advertise_mss: mss,
+        window_shift: None,
     }
 }
 

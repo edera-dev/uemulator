@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::gateway::tcp::{
-    ADVERTISED_WINDOW_MAX, ISN_STEP, LARGE_SEGMENT_DATA_MAX, TcpFlow, advertised_window,
+    ISN_STEP, LARGE_SEGMENT_DATA_MAX, RECEIVE_WINDOW_SHIFT, SynTerms, TcpFlow, UNSCALED_WINDOW_MAX,
+    advertised_window,
 };
 
 pub(crate) const SERVER: [u8; 4] = [93, 184, 216, 34];
@@ -24,9 +25,9 @@ pub(crate) struct TcpView {
     pub(crate) dport: u16,
     pub(crate) flags: u8,
     pub(crate) seq: u32,
-    ack: u32,
-    window: u16,
-    options: Vec<u8>,
+    pub(super) ack: u32,
+    pub(super) window: u16,
+    pub(super) options: Vec<u8>,
     pub(crate) data: Vec<u8>,
     segment_size: Option<u16>,
 }
@@ -91,14 +92,14 @@ fn data_segments(views: &[TcpView]) -> Vec<&TcpView> {
 /// The guest end of one connection.
 pub(crate) struct TcpGuest {
     pub(crate) sport: u16,
-    dport: u16,
+    pub(super) dport: u16,
     dst: [u8; 4],
-    seq: u32,
+    pub(super) seq: u32,
     pub(crate) ack: u32,
-    window: u16,
+    pub(super) window: u16,
     /// Next sequence number expected from the gateway; `receive` checks segments arrive in order.
     peer_next: u32,
-    stream: StreamId,
+    pub(super) stream: StreamId,
 }
 
 impl TcpGuest {
@@ -115,7 +116,7 @@ impl TcpGuest {
         }
     }
 
-    fn segment(&self, flags: u8, data: &[u8]) -> Vec<u8> {
+    pub(super) fn segment(&self, flags: u8, data: &[u8]) -> Vec<u8> {
         let header = TcpHeader {
             src: GUEST_IP,
             dst: self.dst,
@@ -126,13 +127,18 @@ impl TcpGuest {
             flags,
             window: self.window,
             advertise_mss: false,
+            window_shift: None,
         };
         tcp_segment(&header, data)
     }
 
     pub(crate) fn send(&mut self, gateway: &mut Gateway, flags: u8, data: &[u8]) {
+        self.send_at(gateway, NOW_MS, flags, data);
+    }
+
+    pub(super) fn send_at(&mut self, gateway: &mut Gateway, now_ms: u64, flags: u8, data: &[u8]) {
         let segment = self.segment(flags, data);
-        gateway.from_guest(&guest_ip_frame(self.dst, IP_PROTO_TCP, &segment), NOW_MS);
+        gateway.from_guest(&guest_ip_frame(self.dst, IP_PROTO_TCP, &segment), now_ms);
         self.seq = self
             .seq
             .wrapping_add(data.len() as u32 + (flags & (SYN | FIN) != 0) as u32);
@@ -190,7 +196,11 @@ impl TcpGuest {
 
 /// Runs the three-way handshake with the driver opening the stream, and returns our initial
 /// sequence number.
-fn handshake(gateway: &mut Gateway, remote: &mut FakeRemote, guest: &mut TcpGuest) -> u32 {
+pub(super) fn handshake(
+    gateway: &mut Gateway,
+    remote: &mut FakeRemote,
+    guest: &mut TcpGuest,
+) -> u32 {
     guest.send(gateway, SYN, &[]);
     guest.stream = remote.single_open(gateway);
     gateway.opened(guest.stream);
@@ -290,15 +300,25 @@ fn guest_fin_asks_for_shutdown_write_after_pending_bytes() {
 
 #[test]
 fn advertised_window_shrinks_with_the_backlog() {
-    assert_eq!(advertised_window(0), 65535);
-    assert_eq!(advertised_window(1), 65534);
-    assert_eq!(advertised_window(65535), 0);
+    assert_eq!(advertised_window(UNSCALED_WINDOW_MAX, 0, 0), 65535);
+    assert_eq!(advertised_window(UNSCALED_WINDOW_MAX, 1, 0), 65534);
+    assert_eq!(advertised_window(UNSCALED_WINDOW_MAX, 65535, 0), 0);
+}
+
+#[test]
+fn a_scaled_window_is_rounded_down_and_fits_the_field() {
+    let shift = RECEIVE_WINDOW_SHIFT;
+    let unit = 1usize << shift;
+    assert_eq!(advertised_window(100 * unit, 0, shift), 100);
+    assert_eq!(advertised_window(100 * unit, 1, shift), 99);
+    assert_eq!(advertised_window(100 * unit, 100 * unit - 1, shift), 0);
+    assert_eq!(advertised_window(usize::MAX, 0, shift), u16::MAX);
 }
 
 #[test]
 fn advertised_window_never_wraps_below_zero() {
-    assert_eq!(advertised_window(65536), 0);
-    assert_eq!(advertised_window(usize::MAX), 0);
+    assert_eq!(advertised_window(UNSCALED_WINDOW_MAX, 65536, 0), 0);
+    assert_eq!(advertised_window(UNSCALED_WINDOW_MAX, usize::MAX, 0), 0);
 }
 
 #[test]
@@ -381,6 +401,7 @@ fn the_guests_mss_option_limits_our_segment_size() {
         flags: SYN,
         window: GUEST_WINDOW,
         advertise_mss: true,
+        window_shift: None,
     };
     let mut syn = tcp_segment(&with_mss, &[]);
     syn[22..24].copy_from_slice(&536u16.to_be_bytes());
@@ -684,13 +705,10 @@ fn guest_data_beyond_our_window_is_cut_to_it() {
     for _ in 0..50 {
         guest.send(&mut gateway, ACK, &[0x5a; MSS]);
     }
-    assert_eq!(
-        flow(&gateway, &guest).to_remote.len(),
-        ADVERTISED_WINDOW_MAX
-    );
+    assert_eq!(flow(&gateway, &guest).to_remote.len(), UNSCALED_WINDOW_MAX);
     assert_eq!(
         flow(&gateway, &guest).rcv_nxt,
-        1001 + ADVERTISED_WINDOW_MAX as u32
+        1001 + UNSCALED_WINDOW_MAX as u32
     );
 }
 
@@ -709,7 +727,7 @@ fn a_window_reopened_by_the_remote_taking_data_is_announced_to_the_guest() {
             .map(|v| v.window)
             .min()
             .unwrap();
-        if (window as usize) < ADVERTISED_WINDOW_MAX / 2 {
+        if (window as usize) < UNSCALED_WINDOW_MAX / 2 {
             break;
         }
     }
@@ -718,7 +736,7 @@ fn a_window_reopened_by_the_remote_taking_data_is_announced_to_the_guest() {
     let update = drain_tcp(&mut gateway).remove(0);
     assert_eq!(
         (update.flags, update.window as usize),
-        (ACK, ADVERTISED_WINDOW_MAX)
+        (ACK, UNSCALED_WINDOW_MAX)
     );
     assert!(update.data.is_empty());
     assert_eq!(update.ack, 1001u32.wrapping_add(sent as u32));
@@ -975,11 +993,13 @@ fn a_repeated_syn_while_opening_does_not_create_a_second_flow() {
 }
 
 #[test]
-fn a_syn_on_an_established_flow_is_ignored() {
+fn a_syn_on_an_established_flow_only_gets_an_ack() {
     let (mut gateway, mut remote, mut guest) = established(GUEST_WINDOW);
     guest.seq = GUEST_ISN;
     guest.send(&mut gateway, SYN, &[]);
-    assert!(drain(&mut gateway).is_empty());
+    let answers = drain_tcp(&mut gateway);
+    assert_eq!(answers.len(), 1);
+    assert_eq!((answers[0].flags, answers[0].ack), (ACK, 1001));
     assert_eq!(gateway.tcp.flows.len(), 1);
     assert_eq!(flow(&gateway, &guest).rcv_nxt, 1001);
     assert!(remote.requests(&mut gateway).is_empty());
@@ -1272,14 +1292,15 @@ fn flow_header_swaps_the_endpoints_and_uses_the_current_window_and_ack() {
         remote_ip: [93, 184, 216, 34],
         remote_port: 443,
     };
-    let header = flow.header(&key, ACK, 777, true);
+    let header = flow.header(&key, ACK, 777);
     assert_eq!(header.src, [93, 184, 216, 34]);
     assert_eq!(header.dst, GUEST_IP);
     assert_eq!((header.sport, header.dport), (443, 4321));
     assert_eq!((header.seq, header.ack), (777, flow.rcv_nxt));
     assert_eq!(header.flags, ACK);
     assert_eq!(header.window, 65535);
-    assert!(header.advertise_mss);
+    assert!(!header.advertise_mss, "only a SYN carries options");
+    assert!(flow.header(&key, SYN | ACK, 777).advertise_mss);
 }
 
 #[test]
@@ -1291,11 +1312,17 @@ fn flow_header_window_reflects_the_backlog() {
         remote_ip: SERVER,
         remote_port: 2,
     };
-    assert_eq!(flow.header(&key, ACK, 0, false).window, 65535 - 40000);
+    assert_eq!(flow.header(&key, ACK, 0).window, 65535 - 40000);
 }
 
 fn manual_flow(stream: StreamId) -> TcpFlow {
-    TcpFlow::new(stream, GUEST_IP, MSS, 1000, 5000, 60000)
+    let terms = SynTerms {
+        mss: MSS,
+        rcv_nxt: 1000,
+        guest_window: 60000,
+        guest_shift: None,
+    };
+    TcpFlow::new(stream, GUEST_IP, terms, 5000, UNSCALED_WINDOW_MAX, NOW_MS)
 }
 
 /// An open flow from `guest_port` with `len` bytes of remote data waiting.
