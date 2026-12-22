@@ -389,6 +389,10 @@ enum FlagKind {
     /// carry-in, see `Gen::alu`).
     Adc,
     Sbb,
+    /// An 8- or 16-bit `cmp` done as a 32-bit `subs` of the sign-extended operands. Extending
+    /// keeps the signed and, as it is monotonic, the unsigned order, but the 32-bit difference
+    /// never overflows: V is not OF, and N is the sign of the true difference, not SF.
+    SignExtendedSub,
     Logic,
     /// `inc`/`dec`: N, Z and V of the host flags are right but C is not (x86 leaves CF alone),
     /// so conditions that read CF cannot use them.
@@ -1671,6 +1675,7 @@ pub(crate) fn host_has_crc32() -> bool {
 ///
 /// - Sub: aarch64 `subs` carry is the inverse of x86 borrow, so B/AE use CC/CS and BE/A use
 ///   LS/HI. N, Z and V mean the same as SF, ZF, OF.
+/// - SignExtendedSub: as Sub, without the conditions that read OF or SF alone.
 /// - Add: carry has the same sense as x86 CF, so B/AE use CS/CC. BE/A (CF | ZF) have no single
 ///   aarch64 condition.
 /// - Logic: x86 clears CF and OF and aarch64 `ands` clears C and V, so O/B are constantly false
@@ -1701,6 +1706,10 @@ fn cond_map(kind: FlagKind, condition: u8) -> Option<CondMap> {
             c(GT),
         ][index]
             .take(),
+        FlagKind::SignExtendedSub => match index {
+            0 | 1 | 8 | 9 => None,
+            _ => cond_map(FlagKind::Sub, condition),
+        },
         FlagKind::Add | FlagKind::Adc => [
             c(VS),
             c(VC),
@@ -5290,7 +5299,7 @@ impl<'a> Gen<'a> {
     fn store_lazy_op_from(&mut self, kind: FlagKind, operand_size: u8, result: u32, source: u32) {
         let lazy_op = match kind {
             FlagKind::Add => LazyFlagsOp::Add,
-            FlagKind::Sub => LazyFlagsOp::Sub,
+            FlagKind::Sub | FlagKind::SignExtendedSub => LazyFlagsOp::Sub,
             FlagKind::Adc => LazyFlagsOp::Adc,
             FlagKind::Sbb => LazyFlagsOp::Sbb,
             FlagKind::Logic => LazyFlagsOp::Logic,
@@ -5546,6 +5555,166 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `cmp` or `test` of 8 or 16 bits. An operand that is a register's low part is used where it
+    /// is, whatever sits above it: shifted to the top of a word, which gives the narrow flags
+    /// exactly, or extended by the compare. One from memory or a high byte is extracted, sign-
+    /// extended, first. The record is the same one `alu` would store.
+    #[allow(clippy::too_many_arguments)]
+    fn compare_narrow(
+        &mut self,
+        insn: &Insn,
+        alu_op: u8,
+        dst: Dst,
+        src: Src,
+        size: u8,
+        next_rip: u64,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        let bits = 8 * size as u32;
+        let shift = WORD_BITS - bits;
+        let is_cmp = alu_op == ALU_CMP;
+        let sign_extended = |value: u64| {
+            let value = if size == 1 {
+                value as i8 as i32
+            } else {
+                value as i16 as i32
+            };
+            value as u32 as u64
+        };
+        // First, because its slow path clobbers every scratch register.
+        let memory = match (dst, src) {
+            (Dst::Mem, _) => Some(0),
+            (_, Src::Mem) => Some(1),
+            _ => None,
+        };
+        if let Some(loaded) = memory {
+            let extension = Extension::SignTo32;
+            self.load_operand_extended(insn, next_rip, loaded, size, extension, insn_index, rip);
+        }
+        // Each operand, and whether it was extracted, into x0 or x1.
+        let (first, first_extracted) = match dst {
+            Dst::Reg(reg, false) => (pinned_host(reg), false),
+            Dst::Reg(reg, true) => {
+                self.asm.sbfx(0, pinned_host(reg), HIGH_BYTE_SHIFT, 8);
+                (0, true)
+            }
+            Dst::Mem => (0, true),
+        };
+        let deferral = Self::deferrable_record(alu_op, dst, src);
+        // Where the result goes that a record stored now needs.
+        let result = if deferral.is_some() { XZR } else { 0 };
+        let mut source = XZR;
+        let kind = match src {
+            Src::Imm(immediate) if immediate & crate::cpu::flags::mask(size) == 0 => {
+                // The result is the operand for cmp and 0 for test. Neither carries or
+                // overflows, so a cmp's flags are those of a logic operation too.
+                if !is_cmp {
+                    self.asm.ands(result, XZR, XZR, false);
+                } else if first_extracted {
+                    self.asm.tst(first, first, false);
+                } else {
+                    self.asm.adds_lsl(XZR, XZR, first, shift);
+                }
+                FlagKind::Logic
+            }
+            Src::Imm(immediate) if is_cmp => {
+                let extended = if first_extracted {
+                    first
+                } else {
+                    self.asm.sbfx(SCRATCH_A, first, 0, bits);
+                    SCRATCH_A
+                };
+                let immediate = sign_extended(immediate);
+                if deferral.is_none() && !self.skip_flag_record {
+                    self.asm.mov_imm(1, immediate);
+                    source = 1;
+                }
+                match add_sub_immediate(immediate, false) {
+                    Some(encoded) => self.asm.add_sub_flags_imm(
+                        !encoded.negated,
+                        result,
+                        extended,
+                        encoded.imm12,
+                        encoded.shifted_by_12,
+                        false,
+                    ),
+                    None => {
+                        self.asm.mov_imm(SCRATCH_B, immediate);
+                        self.asm.subs(result, extended, SCRATCH_B, false);
+                    }
+                }
+                FlagKind::SignExtendedSub
+            }
+            Src::Imm(immediate) => {
+                let extended = sign_extended(immediate);
+                let narrow = immediate & crate::cpu::flags::mask(size);
+                if first_extracted {
+                    if !self.asm.ands_imm(result, first, extended, false) {
+                        self.asm.mov_imm(1, extended);
+                        self.asm.ands(result, first, 1, false);
+                    }
+                } else if narrow == extended && self.asm.ands_imm(XZR, first, narrow, false) {
+                    // The sign bit is not in the mask, so N is clear, as SF is.
+                } else {
+                    self.asm.mov_imm(SCRATCH_A, narrow << shift);
+                    self.asm.ands_lsl(XZR, SCRATCH_A, first, shift);
+                }
+                FlagKind::Logic
+            }
+            Src::Reg(..) | Src::Mem => {
+                let (second, second_extracted) = match src {
+                    Src::Reg(reg, true) => {
+                        self.asm.sbfx(1, pinned_host(reg), HIGH_BYTE_SHIFT, 8);
+                        (1, true)
+                    }
+                    Src::Reg(reg, false) => (pinned_host(reg), false),
+                    _ => (1, true),
+                };
+                source = second;
+                match (is_cmp, first_extracted, second_extracted) {
+                    (true, false, false) => {
+                        self.asm.lsl_imm_sized(SCRATCH_A, first, shift, false);
+                        self.asm.subs_lsl(XZR, SCRATCH_A, second, shift);
+                        FlagKind::Sub
+                    }
+                    (true, true, _) => {
+                        self.asm.subs_sign_extended(result, first, second, size);
+                        FlagKind::SignExtendedSub
+                    }
+                    (true, false, true) => {
+                        self.asm.sbfx(0, first, 0, bits);
+                        self.asm.subs(result, 0, second, false);
+                        FlagKind::SignExtendedSub
+                    }
+                    (false, false, false) if first == second => {
+                        self.asm.adds_lsl(XZR, XZR, first, shift);
+                        FlagKind::Logic
+                    }
+                    (false, false, false) => {
+                        self.asm.lsl_imm_sized(SCRATCH_A, first, shift, false);
+                        self.asm.ands_lsl(XZR, SCRATCH_A, second, shift);
+                        FlagKind::Logic
+                    }
+                    (false, true, true) => {
+                        self.asm.ands(result, first, second, false);
+                        FlagKind::Logic
+                    }
+                    (false, _, _) => {
+                        self.asm.and(0, first, second, false);
+                        self.asm.adds_lsl(XZR, XZR, 0, shift);
+                        FlagKind::Logic
+                    }
+                }
+            }
+        };
+        self.defer_flag_record = deferral;
+        // A cmp with 0 records a subtraction, though its host flags are read as `kind`.
+        let recorded = if is_cmp { FlagKind::Sub } else { kind };
+        self.store_lazy_op_from(recorded, size, result, source);
+        self.live = Some(LiveFlags { kind });
+    }
+
     /// Emits `dst = dst <alu_op> src` at `size` (1, 2, 4 or 8) and records its flags. `alu_op`
     /// is one of the `ALU_*` values; `ALU_CMP` and `ALU_TEST` discard the result. Returns true
     /// if it stored to memory (the caller follows with `smc_check`).
@@ -5574,6 +5743,10 @@ impl<'a> Gen<'a> {
         }
         if !carry_in && size >= 4 {
             return self.alu_wide(insn, alu_op, dst, src, size, next_rip, insn_index, rip);
+        }
+        if matches!(alu_op, ALU_CMP | ALU_TEST) {
+            self.compare_narrow(insn, alu_op, dst, src, size, next_rip, insn_index, rip);
+            return false;
         }
         if carry_in && self.live.is_none() {
             self.carry_from_lazy_record();
@@ -5645,7 +5818,7 @@ impl<'a> Gen<'a> {
                 self.asm.ands(XZR, a, a, is64);
                 FlagKind::Logic
             }
-            ALU_AND | ALU_TEST => {
+            ALU_AND => {
                 self.asm.ands(a, a, b, is64);
                 FlagKind::Logic
             }
@@ -5657,7 +5830,7 @@ impl<'a> Gen<'a> {
                 self.asm.sbcs(a, a, b, is64);
                 FlagKind::Sbb
             }
-            ALU_SUB | ALU_CMP => {
+            ALU_SUB => {
                 self.asm.subs(a, a, b, is64);
                 FlagKind::Sub
             }
@@ -5685,11 +5858,7 @@ impl<'a> Gen<'a> {
             self.pending_flags = None;
         }
         // A 32-bit result written to a register zero-extends, which the W-form op already did.
-        let stored = if alu_op != ALU_CMP && alu_op != ALU_TEST {
-            self.store_dst(dst, size, insn_index, rip)
-        } else {
-            false
-        };
+        let stored = self.store_dst(dst, size, insn_index, rip);
         self.defer_flag_record = deferral;
         self.store_lazy_op(kind, size);
         stored
@@ -5923,7 +6092,9 @@ impl<'a> Gen<'a> {
         self.flush_flags();
         match live.kind {
             FlagKind::Add | FlagKind::Adc => self.asm.cset(rd, CS),
-            FlagKind::Sub | FlagKind::Sbb | FlagKind::FloatCompare => self.asm.cset(rd, CC),
+            FlagKind::Sub | FlagKind::SignExtendedSub | FlagKind::Sbb | FlagKind::FloatCompare => {
+                self.asm.cset(rd, CC)
+            }
             FlagKind::HostCompare => self.asm.cset(rd, LT),
             FlagKind::Logic => self.asm.mov_imm(rd, 0),
             FlagKind::Inc | FlagKind::Dec => {
@@ -6037,7 +6208,10 @@ impl<'a> Gen<'a> {
             (_, Some(kind)) => {
                 let carry = match kind {
                     FlagKind::Add | FlagKind::Adc => CS,
-                    FlagKind::Sub | FlagKind::Sbb | FlagKind::FloatCompare => CC,
+                    FlagKind::Sub
+                    | FlagKind::SignExtendedSub
+                    | FlagKind::Sbb
+                    | FlagKind::FloatCompare => CC,
                     // Less or unordered.
                     FlagKind::HostCompare => LT,
                     FlagKind::Logic | FlagKind::Inc | FlagKind::Dec => unreachable!("above"),
@@ -13563,6 +13737,7 @@ mod tests {
             }
             FlagKind::Logic => ((a & b) & mask, false, false),
             FlagKind::Adc | FlagKind::Sbb => unreachable!("see nzcv_after_with_carry_in"),
+            FlagKind::SignExtendedSub => unreachable!("sets the flags of a wider subtraction"),
             FlagKind::FloatCompare | FlagKind::HostCompare => unreachable!("compares no integers"),
             // The host op is `adds`/`subs` with the immediate 1; the caller passes b = 1.
             FlagKind::Inc => {
@@ -13696,7 +13871,7 @@ mod tests {
     fn lazy_op(kind: FlagKind) -> LazyFlagsOp {
         match kind {
             FlagKind::Add => LazyFlagsOp::Add,
-            FlagKind::Sub => LazyFlagsOp::Sub,
+            FlagKind::Sub | FlagKind::SignExtendedSub => LazyFlagsOp::Sub,
             FlagKind::Adc => LazyFlagsOp::Adc,
             FlagKind::Sbb => LazyFlagsOp::Sbb,
             FlagKind::Logic => LazyFlagsOp::Logic,
@@ -13865,6 +14040,30 @@ mod tests {
                                 None => {}
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sign_extended_subtraction_answers_for_every_pair_of_bytes() {
+        const KIND: FlagKind = FlagKind::SignExtendedSub;
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let wide = |byte: u8| byte as i8 as i32 as u32 as u64;
+                let (_, nzcv) = nzcv_after(FlagKind::Sub, 4, wide(a), wide(b));
+                let result = a.wrapping_sub(b) as u64;
+                let eflags = flags::compute(lazy_op(KIND), 1, result, b as u64, 0, 0);
+                for condition in 0..16u8 {
+                    match cond_map(KIND, condition) {
+                        Some(CondMap::Cond(host)) => assert_eq!(
+                            aarch64_condition_holds(host, &nzcv),
+                            x86_condition_holds(condition, eflags),
+                            "{a:#x}, {b:#x}: condition {condition}"
+                        ),
+                        Some(_) => panic!("condition {condition} is not constant"),
+                        None => assert!([0, 1, 8, 9, 10, 11].contains(&condition)),
                     }
                 }
             }
@@ -14120,6 +14319,25 @@ mod tests {
             2,
             "mulx"
         );
+    }
+
+    #[test]
+    fn narrow_compares_of_registers_use_them_where_they_are() {
+        let forms: [(&str, &[u8], usize); 10] = [
+            ("test al, al", &[0x84, 0xc0], 1),
+            ("test al, 0x0f", &[0xa8, 0x0f], 1),
+            ("test cl, 0x80", &[0xf6, 0xc1, 0x80], 2),
+            ("test al, cl", &[0x84, 0xc8], 2),
+            ("cmp al, cl", &[0x38, 0xc8], 2),
+            ("cmp al, 0", &[0x3c, 0], 1),
+            ("cmp cl, 0x20", &[0x80, 0xf9, 0x20], 2),
+            ("cmp cl, -1", &[0x80, 0xf9, 0xff], 2),
+            ("test ax, ax", &[0x66, 0x85, 0xc0], 1),
+            ("cmp ax, cx", &[0x66, 0x39, 0xc8], 2),
+        ];
+        for (name, bytes, expected) in forms {
+            assert_eq!(host_instructions(bytes), expected, "{name}");
+        }
     }
 
     /// The flags of the first instruction are overwritten by the `xor eax, ecx` after it.

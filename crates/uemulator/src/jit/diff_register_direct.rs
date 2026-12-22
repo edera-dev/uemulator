@@ -842,3 +842,138 @@ fn arithmetic_and_cmov_ignore_the_upper_half_of_a_32_bit_operand() {
         }
     }
 }
+
+/// Operands around the narrow sign and carry boundaries, equal and unequal in the bits above.
+const COMPARED: [(u64, u64); 14] = [
+    (0, 0),
+    (0, 1),
+    (1, 0),
+    (0x7f, 0x80),
+    (0x80, 0x7f),
+    (0x80, 1),
+    (0xff, 0xff),
+    (0xff, 0),
+    (0x7fff, 0x8000),
+    (0x8000, 0x7fff),
+    (0x8000, 1),
+    (0xffff, 0xffff),
+    (0x8080, 0x7f7f),
+    (0x1234, 0x34),
+];
+
+/// Reads every condition after `op`, those the host flags can answer first, and the flags.
+fn conditions_after(op: &[u8]) -> Vec<u8> {
+    const CONDITIONS: [u8; 16] = [2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 8, 9, 0, 1, 10, 11];
+    let mut code = op.to_vec();
+    for condition in CONDITIONS {
+        let opcode: &'static [u8] = Box::leak(Box::new([0x0f, 0x90 | condition]));
+        let result = at(RDI_REGISTER, 0x100 + condition as i32);
+        code.extend(form(&[], false, opcode).encode(0, result));
+    }
+    code.extend(FLAGS_TO_R8);
+    code.push(HLT);
+    code
+}
+
+/// The narrow cmp and test: every condition, the record, and the registers left alone.
+#[test]
+fn narrow_compares_answer_every_condition() {
+    const BYTE_IMMEDIATES: [u8; 8] = [0, 1, 0x0f, 0x55, 0x7f, 0x80, 0xa5, 0xff];
+    const WORD_IMMEDIATES: [u16; 8] = [0, 1, 0x7f, 0xff80, 0x1234, 0x7fff, 0x8000, 0xffff];
+    let slot = at(RDI_REGISTER, 0x18);
+    let mut programs = Vec::new();
+    // Without REX, 4 and 5 are ah and ch.
+    let high_or_low = [0u8, 1, 4, 5];
+    for opcode in [&[0x38u8] as &'static [u8], &[0x3a], &[0x84]] {
+        for reg in REGISTERS {
+            for rm in REGISTERS.map(Operand::Register).into_iter().chain([slot]) {
+                programs.push(form(&[], false, opcode).encode(reg, rm));
+            }
+        }
+        for reg in high_or_low {
+            for rm in high_or_low.map(Operand::Register).into_iter().chain([slot]) {
+                programs.push(no_rex(opcode).encode(reg, rm));
+            }
+        }
+    }
+    for opcode in [&[0x39u8] as &'static [u8], &[0x3b], &[0x85]] {
+        for reg in REGISTERS {
+            for rm in REGISTERS.map(Operand::Register).into_iter().chain([slot]) {
+                programs.push(form(&[0x66], false, opcode).encode(reg, rm));
+            }
+        }
+    }
+    for immediate in BYTE_IMMEDIATES {
+        for (opcode, row) in [(&[0x80u8] as &'static [u8], 7), (&[0xf6], 0)] {
+            for rm in [Operand::Register(0), Operand::Register(9), slot] {
+                let mut code = form(&[], false, opcode).encode(row, rm);
+                code.push(immediate);
+                programs.push(code);
+            }
+            let mut code = no_rex(opcode).encode(row, Operand::Register(5));
+            code.push(immediate);
+            programs.push(code);
+        }
+    }
+    for immediate in WORD_IMMEDIATES {
+        for (opcode, row) in [(&[0x81u8] as &'static [u8], 7), (&[0xf7], 0)] {
+            for rm in [Operand::Register(0), Operand::Register(9), slot] {
+                let mut code = form(&[0x66], false, opcode).encode(row, rm);
+                code.extend(immediate.to_le_bytes());
+                programs.push(code);
+            }
+        }
+    }
+    for program in programs {
+        let code = conditions_after(&program);
+        for (first, second) in COMPARED {
+            for (first, second) in [(first, second), (second, first)] {
+                check_with(&code, |harness| {
+                    seed_dirty_upper_halves(harness);
+                    let dirty = 0xdead_beef_5a5a_0000;
+                    for register in REGISTERS {
+                        let low = if register % 2 == 0 { first } else { second };
+                        // 0 and 9 pair up as well as 0 and 1; 13 gets the first operand.
+                        let low = if register == 13 { first } else { low };
+                        harness.cpu.gpr[register as usize] = dirty | low;
+                    }
+                    harness.write(
+                        harness.cpu.gpr[RDI_REGISTER as usize] + 0x18,
+                        &(dirty | second).to_le_bytes(),
+                    );
+                });
+            }
+        }
+    }
+}
+
+/// A narrow compare whose operand faults leaves an earlier record as it was, and one whose flags
+/// are overwritten needs none.
+#[test]
+fn narrow_compares_with_a_faulting_operand_or_dead_flags() {
+    for (opcode, row, immediate) in [
+        (&[0x80u8] as &'static [u8], 7, Some(5u8)),
+        (&[0x80], 7, Some(0)),
+        (&[0xf6], 0, Some(0x80)),
+        (&[0x38], 1, None),
+        (&[0x3a], 1, None),
+        (&[0x84], 1, None),
+    ] {
+        let encode = |rm| {
+            let mut op = form(&[], false, opcode).encode(row, rm);
+            op.extend(immediate);
+            op
+        };
+        let mut code = ADD_64.between(0, RBX_REGISTER);
+        code.extend(encode(at(R15_REGISTER, 0)));
+        code.push(HLT);
+        let setup = |harness: &mut Harness| {
+            seed_registers_and_memory(harness);
+            harness.cpu.gpr[R15_REGISTER as usize] = NON_CANONICAL;
+        };
+        check_orderings(&code, setup, fault(GENERAL_PROTECTION, Some(0)));
+        let mut dead = encode(at(RDI_REGISTER, 0x18));
+        dead.extend(ADD_64.between(6, RBX_REGISTER));
+        check_after_a_record_of(0, &dead);
+    }
+}

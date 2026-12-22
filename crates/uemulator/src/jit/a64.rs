@@ -1009,6 +1009,23 @@ impl Asm {
     pub fn cmp_sxtw(&mut self, rn: u32, rm: u32) {
         self.reg3(0x6b20_c000, XZR, rn, rm, true);
     }
+    /// 32-bit `adds`, `subs` and `ands rd, rn, rm, lsl #shift`.
+    pub fn adds_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        self.reg3(0x2b00_0000 | shift << IMM6_SHIFT, rd, rn, rm, false);
+    }
+    pub fn subs_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        self.reg3(0x6b00_0000 | shift << IMM6_SHIFT, rd, rn, rm, false);
+    }
+    pub fn ands_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        self.reg3(0x6a00_0000 | shift << IMM6_SHIFT, rd, rn, rm, false);
+    }
+    /// 32-bit `subs rd, rn, rm, sxtb` or `sxth`. Register 31 as `rn` would be the stack pointer.
+    pub fn subs_sign_extended(&mut self, rd: u32, rn: u32, rm: u32, bytes: u8) {
+        const SXTB: u32 = 0b100 << 13;
+        const SXTH: u32 = 0b101 << 13;
+        let extend = if bytes == 1 { SXTB } else { SXTH };
+        self.reg3(0x6b20_0000 | extend, rd, rn, rm, false);
+    }
     /// High 64 bits of the signed 128-bit product.
     pub fn smulh(&mut self, rd: u32, rn: u32, rm: u32) {
         self.reg3(0x9b40_7c00, rd, rn, rm, false);
@@ -1196,6 +1213,11 @@ impl Asm {
     /// `ubfx rd, rn, #lsb, #width`: the field zero-extended into `rd`.
     pub fn ubfx(&mut self, rd: u32, rn: u32, lsb: u32, width: u32, is64: bool) {
         self.ubfm(rd, rn, lsb, lsb + width - 1, is64);
+    }
+
+    /// `sbfx wd, wn, #lsb, #width`: the field sign-extended to 32 bits, the upper half clear.
+    pub fn sbfx(&mut self, rd: u32, rn: u32, lsb: u32, width: u32) {
+        self.sbfm(rd, rn, lsb, lsb + width - 1, false);
     }
 
     /// Immediate shifts at either register width (the 64-bit-only `lsl_imm` family above is the
@@ -3169,29 +3191,155 @@ fn immediate_add_and_subtract_encodings_match_the_assembler() {
     /// Cmp, cmp with immediate and tst are subs/ands into the zero register.
 #[rustfmt::skip]
 #[test]
-fn compare_and_test_aliases_match_the_assembler() {
+fn shifted_and_extended_flag_setters_match_the_assembler() {
     let cases: &[EncodeCase] = &[
-        ("cmp x0, x1", |a| { a.cmp(0, 1, true); }, &[0xeb01001f]),
-        ("tst x0, x1", |a| { a.tst(0, 1, true); }, &[0xea01001f]),
-        ("cmp x30, x29", |a| { a.cmp(30, 29, true); }, &[0xeb1d03df]),
-        ("tst x30, x29", |a| { a.tst(30, 29, true); }, &[0xea1d03df]),
-        ("cmp xzr, x2", |a| { a.cmp(31, 2, true); }, &[0xeb0203ff]),
-        ("tst xzr, x2", |a| { a.tst(31, 2, true); }, &[0xea0203ff]),
-        ("cmp x0, #0", |a| { a.cmp_imm(0, 0, true); }, &[0xf100001f]),
-        ("cmp x30, #4095", |a| { a.cmp_imm(30, 4095, true); }, &[0xf13fffdf]),
-        ("cmp x1, #1", |a| { a.cmp_imm(1, 1, true); }, &[0xf100043f]),
-        ("cmp w0, w1", |a| { a.cmp(0, 1, false); }, &[0x6b01001f]),
-        ("tst w0, w1", |a| { a.tst(0, 1, false); }, &[0x6a01001f]),
-        ("cmp w30, w29", |a| { a.cmp(30, 29, false); }, &[0x6b1d03df]),
-        ("tst w30, w29", |a| { a.tst(30, 29, false); }, &[0x6a1d03df]),
-        ("cmp wzr, w2", |a| { a.cmp(31, 2, false); }, &[0x6b0203ff]),
-        ("tst wzr, w2", |a| { a.tst(31, 2, false); }, &[0x6a0203ff]),
-        ("cmp w0, #0", |a| { a.cmp_imm(0, 0, false); }, &[0x7100001f]),
-        ("cmp w30, #4095", |a| { a.cmp_imm(30, 4095, false); }, &[0x713fffdf]),
-        ("cmp w1, #1", |a| { a.cmp_imm(1, 1, false); }, &[0x7100043f]),
+        ("adds wzr, wzr, w9, lsl #24", |a| { a.adds_lsl(31, 31, 9, 24); }, &[0x2b0963ff]),
+        ("adds wzr, wzr, w0, lsl #16", |a| { a.adds_lsl(31, 31, 0, 16); }, &[0x2b0043ff]),
+        ("subs wzr, w3, w22, lsl #24", |a| { a.subs_lsl(31, 3, 22, 24); }, &[0x6b16607f]),
+        ("subs w3, w3, w1, lsl #16", |a| { a.subs_lsl(3, 3, 1, 16); }, &[0x6b014063]),
+        ("ands wzr, w3, w8, lsl #24", |a| { a.ands_lsl(31, 3, 8, 24); }, &[0x6a08607f]),
+        ("ands w0, w3, w28, lsl #16", |a| { a.ands_lsl(0, 3, 28, 16); }, &[0x6a1c4060]),
+        ("subs w0, w0, w8, sxtb", |a| { a.subs_sign_extended(0, 0, 8, 1); }, &[0x6b288000]),
+        ("subs w0, w1, w27, sxth", |a| { a.subs_sign_extended(0, 1, 27, 2); }, &[0x6b3ba020]),
+        ("subs wzr, w3, w9, sxtb", |a| { a.subs_sign_extended(31, 3, 9, 1); }, &[0x6b29807f]),
+        ("sbfx w0, w9, #8, #8", |a| { a.sbfx(0, 9, 8, 8); }, &[0x13083d20]),
+        ("sbfx w3, w30, #0, #16", |a| { a.sbfx(3, 30, 0, 16); }, &[0x13003fc3]),
     ];
     check_encodings(cases);
 }
+
+    #[test]
+    fn compare_and_test_aliases_match_the_assembler() {
+        let cases: &[EncodeCase] = &[
+            (
+                "cmp x0, x1",
+                |a| {
+                    a.cmp(0, 1, true);
+                },
+                &[0xeb01001f],
+            ),
+            (
+                "tst x0, x1",
+                |a| {
+                    a.tst(0, 1, true);
+                },
+                &[0xea01001f],
+            ),
+            (
+                "cmp x30, x29",
+                |a| {
+                    a.cmp(30, 29, true);
+                },
+                &[0xeb1d03df],
+            ),
+            (
+                "tst x30, x29",
+                |a| {
+                    a.tst(30, 29, true);
+                },
+                &[0xea1d03df],
+            ),
+            (
+                "cmp xzr, x2",
+                |a| {
+                    a.cmp(31, 2, true);
+                },
+                &[0xeb0203ff],
+            ),
+            (
+                "tst xzr, x2",
+                |a| {
+                    a.tst(31, 2, true);
+                },
+                &[0xea0203ff],
+            ),
+            (
+                "cmp x0, #0",
+                |a| {
+                    a.cmp_imm(0, 0, true);
+                },
+                &[0xf100001f],
+            ),
+            (
+                "cmp x30, #4095",
+                |a| {
+                    a.cmp_imm(30, 4095, true);
+                },
+                &[0xf13fffdf],
+            ),
+            (
+                "cmp x1, #1",
+                |a| {
+                    a.cmp_imm(1, 1, true);
+                },
+                &[0xf100043f],
+            ),
+            (
+                "cmp w0, w1",
+                |a| {
+                    a.cmp(0, 1, false);
+                },
+                &[0x6b01001f],
+            ),
+            (
+                "tst w0, w1",
+                |a| {
+                    a.tst(0, 1, false);
+                },
+                &[0x6a01001f],
+            ),
+            (
+                "cmp w30, w29",
+                |a| {
+                    a.cmp(30, 29, false);
+                },
+                &[0x6b1d03df],
+            ),
+            (
+                "tst w30, w29",
+                |a| {
+                    a.tst(30, 29, false);
+                },
+                &[0x6a1d03df],
+            ),
+            (
+                "cmp wzr, w2",
+                |a| {
+                    a.cmp(31, 2, false);
+                },
+                &[0x6b0203ff],
+            ),
+            (
+                "tst wzr, w2",
+                |a| {
+                    a.tst(31, 2, false);
+                },
+                &[0x6a0203ff],
+            ),
+            (
+                "cmp w0, #0",
+                |a| {
+                    a.cmp_imm(0, 0, false);
+                },
+                &[0x7100001f],
+            ),
+            (
+                "cmp w30, #4095",
+                |a| {
+                    a.cmp_imm(30, 4095, false);
+                },
+                &[0x713fffdf],
+            ),
+            (
+                "cmp w1, #1",
+                |a| {
+                    a.cmp_imm(1, 1, false);
+                },
+                &[0x7100043f],
+            ),
+        ];
+        check_encodings(cases);
+    }
 
     /// 64-bit add with a left-shifted register operand.
 #[rustfmt::skip]
