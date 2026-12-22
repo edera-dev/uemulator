@@ -63,6 +63,16 @@ const LOAD_STORE_LOOP: &[u8] = &[
 ];
 const LOAD_STORE_INNER: u64 = 512;
 
+// Sequential 64-bit reads, the loop of plan 45's mem-read row: a five-instruction block that jumps
+// to itself, so what a self-link costs is most of it.
+// 2: mov rax, rsi; lea rbx, [rsi + 0x4000]; 1: mov rdx, [rax]; add rax, 8; add rdi, rdx;
+// cmp rax, rbx; jne 1b; dec rcx; jnz 2b; hlt   (rcx counts 2048-read passes)
+const READ_LOOP: &[u8] = &[
+    0x48, 0x89, 0xf0, 0x48, 0x8d, 0x9e, 0x00, 0x40, 0x00, 0x00, 0x48, 0x8b, 0x10, 0x48, 0x83, 0xc0,
+    0x08, 0x48, 0x01, 0xd7, 0x48, 0x39, 0xd8, 0x75, 0xf1, 0x48, 0xff, 0xc9, 0x75, 0xe2, 0xf4,
+];
+const READ_INNER: u64 = 2048;
+
 // 1: test al, 1; jz 2f; add rbx, rax; xor rdx, rbx; jmp 3f; 2: sub rbx, rdx; add rdx, 3;
 // 3: cmp rbx, rsi; jae 4f; inc rsi; 4: inc rax; dec rcx; jnz 1b; hlt
 const IF_ELSE_LOOP: &[u8] = &[
@@ -444,6 +454,19 @@ fn load_store_loop() {
     );
 }
 
+/// The time printed per iteration is that of a pass of `READ_INNER` reads.
+#[test]
+#[ignore]
+fn read_loop() {
+    // Enough reads for about 0.3 s: the loop is only a few host cycles.
+    const READS_PER_TIMED_ITERATION: u64 = 20;
+    bench(
+        "read",
+        READ_LOOP,
+        TIMED_ITERATIONS * READS_PER_TIMED_ITERATION / READ_INNER,
+    );
+}
+
 #[test]
 #[ignore]
 fn branchy_loop() {
@@ -543,6 +566,28 @@ fn rep_movs_page_loop() {
 #[ignore]
 fn far_call_loop() {
     bench("far-call", FAR_CALL_LOOP, TIMED_ITERATIONS);
+}
+
+/// `jmp 1f; <nops to the page's last two bytes>; 1: add rax, 1 (imm32, over the boundary);
+/// dec rcx; jnz 1b; hlt`: a block that straddles a page on every iteration, which costs a trip
+/// through the run loop where the chain stub does not enter it.
+fn straddling_loop() -> Vec<u8> {
+    const NOP: u8 = 0x90;
+    const BYTES_BEFORE_THE_BOUNDARY: u64 = 2;
+    let start = (CODE_BASE | (PAGE_BYTES - 1)) + 1 - BYTES_BEFORE_THE_BOUNDARY - CODE_BASE;
+    let mut code = vec![0xe9];
+    code.extend_from_slice(&((start - JMP_REL32_LENGTH) as u32).to_le_bytes());
+    code.resize(start as usize, NOP);
+    code.extend_from_slice(&[
+        0x48, 0x05, 0x01, 0x00, 0x00, 0x00, 0x48, 0xff, 0xc9, 0x75, 0xf5, 0xf4,
+    ]);
+    code
+}
+
+#[test]
+#[ignore]
+fn straddling_instruction_loop() {
+    bench("straddle", &straddling_loop(), TIMED_ITERATIONS);
 }
 
 #[test]
