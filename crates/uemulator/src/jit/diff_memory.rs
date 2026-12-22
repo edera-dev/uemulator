@@ -1160,3 +1160,46 @@ const TURNS_AT_EVERY_WIDTH: [u8; 108] = [
     0xcb, 0x4c, 0x01, 0xc3, 0x4c, 0x01, 0xd3, 0x4c, 0x01, 0xdb, 0x4c, 0x01, 0xe3, 0x4c, 0x01, 0xeb,
     0x4c, 0x01, 0xf3, 0x4c, 0x01, 0xfb, 0x41, 0xff, 0xc9, 0x75, 0x9b, 0xf4,
 ];
+
+/// The aarch64 thunks serve a displaced page themselves (`arch_a64::displaced_access`): Rust sees
+/// the walks that fill the entries and one access in `TLB_DISPLACED_HITS_PER_SWAP`, no more.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
+    use super::helpers::SLOW_ACCESSES;
+    const ITERATIONS: u64 = 3200;
+    /// xchg rsi, rdi; dec edx; jnz to the start of the loop
+    const TURN: [u8; 5] = [0x48, 0x87, 0xfe, 0xff, 0xca];
+    let accesses: [(&str, &[u8]); 9] = [
+        ("load 1", &[0x8a, 0x07]),
+        ("load 2", &[0x66, 0x8b, 0x07]),
+        ("load 4", &[0x8b, 0x07]),
+        ("load 8", &[0x48, 0x8b, 0x07]),
+        ("load 1, signed", &[0x48, 0x0f, 0xbe, 0x07]),
+        ("store 1", &[0x88, 0x07]),
+        ("store 8", &[0x48, 0x89, 0x07]),
+        ("push", &[0x48, 0x89, 0xfc, 0x50]),
+        ("pop", &[0x48, 0x89, 0xfc, 0x58]),
+    ];
+    for (name, access) in accesses {
+        let mut code = [access, &TURN].concat();
+        code.extend([0x75, (-(code.len() as i64 + 2)) as u8, 0xf4]);
+        let mut harness = Harness::new(&code);
+        conflict_window_setup(&mut harness);
+        if !harness.enable_jit() {
+            return;
+        }
+        harness.cpu.gpr[RSI] = CONFLICT_WINDOW + 0x100;
+        harness.cpu.gpr[RDI] = CONFLICT_WINDOW + TLB_SLOT_STRIDE + 0x100;
+        harness.cpu.gpr[RDX] = ITERATIONS;
+        SLOW_ACCESSES.set(0);
+        harness.run_to_halt();
+        let in_rust = SLOW_ACCESSES.get();
+        let swaps = ITERATIONS / 2 / crate::cpu::TLB_DISPLACED_HITS_PER_SWAP;
+        // Some swaps, or the pages never shared a slot at all.
+        assert!(
+            (swaps / 2..=swaps + 8).contains(&in_rust),
+            "{name}: {in_rust} of {ITERATIONS} accesses went through Rust, {swaps} swaps expected"
+        );
+    }
+}

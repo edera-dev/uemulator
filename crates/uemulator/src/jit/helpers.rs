@@ -259,9 +259,17 @@ pub(crate) extern "C" fn helper_sti(cpu: &mut Cpu, ends_block: u64) -> u64 {
     0
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How often this thread's generated code came to Rust for a memory access.
+    pub(crate) static SLOW_ACCESSES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
 /// Runs a slow-path memory access with `Cpu::slow_access_insn` set by the thunk, and clears it
 /// afterwards so no later clock read sees it (`Cpu::now_ns`).
 fn slow_access<T>(cpu: &mut Cpu, access: impl FnOnce(&mut Cpu) -> T) -> T {
+    #[cfg(test)]
+    SLOW_ACCESSES.set(SLOW_ACCESSES.get() + 1);
     check_host_float_mode(cpu);
     let result = access(cpu);
     cpu.slow_access_insn = 0;

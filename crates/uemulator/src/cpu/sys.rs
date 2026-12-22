@@ -115,7 +115,7 @@ pub(super) const LINEAR_ADDRESS_BITS_4_LEVEL: u32 = 48;
 const CR3_MASK: u64 = 0x000f_ffff_ffff_f018;
 /// Bits at or above the physical address width are reserved in CR3: writing one is #GP(0).
 /// CR3 bit 63 with CR4.PCIDE: do not invalidate the new PCID's translations.
-const CR3_NO_FLUSH: u64 = 1 << 63;
+pub(crate) const CR3_NO_FLUSH: u64 = 1 << 63;
 /// CR3 bits kept with CR4.PCIDE: the address plus the whole 12-bit PCID.
 const CR3_MASK_PCID: u64 = 0x000f_ffff_ffff_ffff;
 /// Outside IA-32e mode CR3 is 32 bits wide: 32-bit paging uses bits 31:12 (PWT, PCD in 4:3), PAE

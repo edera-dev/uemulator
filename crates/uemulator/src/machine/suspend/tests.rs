@@ -1061,3 +1061,62 @@ fn a_suspend_during_a_disk_flush_does_not_lose_its_completion() {
     }
     assert_eq!(whole, b"SD");
 }
+
+/// A page's translation that another pushed out of its TLB slot (`TLB_DISPLACED_OFFSET`) is from
+/// before the resume like the rest of the TLB, and names a frame the restored tables do not.
+#[test]
+fn a_displaced_translation_does_not_survive_a_resume() {
+    use crate::cpu::mem::AccessKind;
+    use crate::cpu::test_support::{PTE_PRESENT_WRITABLE_USER, PageTables};
+    use crate::testkit::{Harness, SCRATCH};
+    const VA: u64 = 0x0000_7f12_3456_0000;
+    const RIVAL: u64 = VA + ((crate::cpu::TLB_ENTRIES_PER_MODE as u64) << 12);
+    const RIVAL_FRAME: u64 = SCRATCH + 0x5000;
+    const SAVED_FRAME: u64 = SCRATCH + 0x7000;
+    let machine = |frame: u64| {
+        let mut harness = Harness::new(&[0xf4]);
+        let mut tables = PageTables::new(&mut harness.cpu);
+        for (linear, physical) in [(VA, frame), (RIVAL, RIVAL_FRAME)] {
+            tables.map_4k(
+                &mut harness.cpu,
+                linear,
+                physical,
+                PTE_PRESENT_WRITABLE_USER,
+            );
+        }
+        for linear in [VA, RIVAL] {
+            harness
+                .cpu
+                .translate(linear, AccessKind::Write, false)
+                .unwrap();
+        }
+        assert_eq!(
+            harness.cpu.cached_physical(VA, AccessKind::Write),
+            Some(frame)
+        );
+        harness
+    };
+    let mut saved = machine(SAVED_FRAME);
+    let sink = Shared::default();
+    save(
+        core::slice::from_mut(&mut saved.cpu),
+        0,
+        false,
+        &mut sink.clone(),
+        SaveKind::Full,
+    )
+    .unwrap();
+    let bytes = sink.bytes.lock().unwrap().clone();
+    let mut resumed = machine(SCRATCH);
+    restore(
+        core::slice::from_mut(&mut resumed.cpu),
+        false,
+        &mut chain(&[&bytes]),
+    )
+    .unwrap();
+    assert_eq!(resumed.cpu.cached_physical(VA, AccessKind::Read), None);
+    assert_eq!(
+        resumed.cpu.translate(VA, AccessKind::Write, false).unwrap(),
+        SAVED_FRAME
+    );
+}

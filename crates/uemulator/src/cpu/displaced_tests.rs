@@ -4,11 +4,14 @@
 //! Generated code uses them through `arch_a64::displaced_access` (`jit/diff_memory.rs`); vCPUs
 //! that invalidate each other's are in `smp_tests.rs`, SVM's parked TLB in `svm.rs`.
 
+use super::cet::{CET_SH_STK_EN, CET_WR_SHSTK_EN, CR4_CET};
 use super::mem::{AccessKind, tlb_data_index, tlb_displaced_index, tlb_slot};
-use super::sys::{CR4_PGE, CR4_PKE, CR4_SMAP};
+use super::sys::{CR3_NO_FLUSH, CR4_PCIDE, CR4_PGE, CR4_PKE, CR4_SMAP};
 use super::test_support::*;
 use super::*;
-use crate::testkit::{CODE_BASE, HLT, Harness, RDI, RSI, SCRATCH};
+use crate::testkit::{
+    CODE_BASE, HLT, Harness, R9, R10, RAX, RCX, RDI, RDX, RSI, RSP, SCRATCH, Stop,
+};
 
 const VA: u64 = 0x0000_7f12_3456_0000;
 /// In `VA`'s slot.
@@ -318,4 +321,308 @@ fn a_user_page_displaced_by_the_user_is_not_the_kernels() {
     touch(&mut h, RIVAL, AccessKind::Read);
     h.cpu.set_cpl(0);
     assert_eq!(h.cpu.cached_physical(VA, AccessKind::Read), None);
+}
+
+/// The page-table entry of `VA` is written by the guest itself in the tests below, through this.
+const TABLE_ALIAS: u64 = 0x0000_6000_0000_0000;
+/// An identity-mapped page, for invpcid's descriptor and the stack.
+const LOW_PAGE: u64 = SCRATCH + 9 * PAGE;
+const OLD_VALUE: u64 = 0x1111;
+const NEW_VALUE: u64 = 0x2222;
+/// mov rcx, [rdi]; mov rbx, [rsi]: `VA`, pushed out by `RIVAL`.
+const READ_IN_TURNS: [u8; 6] = [0x48, 0x8b, 0x0f, 0x48, 0x8b, 0x1e];
+/// mov rcx, [rdi]
+const READ_AGAIN: [u8; 3] = [0x48, 0x8b, 0x0f];
+
+/// mov [rdi], rcx
+const WRITE_VA: [u8; 3] = [0x48, 0x89, 0x0f];
+const PF_PRESENT: u32 = 1;
+const PF_WRITE: u32 = 1 << 1;
+const PF_USER: u32 = 1 << 2;
+
+fn page_fault(error_code: u32) -> Stop {
+    Stop::Fault {
+        vector: super::exception::VECTOR_PAGE_FAULT,
+        error_code: Some(error_code),
+        software: false,
+    }
+}
+
+/// Supervisor code at `CODE_BASE`, `VA` and `RIVAL` mapped with `flags`, rdi and rsi on them.
+fn program(code: &[&[u8]], flags: u64, jit: bool) -> Option<(Harness, PageTables)> {
+    let mut h = Harness::new(&code.concat());
+    let mut tables = PageTables::new(&mut h.cpu);
+    for (linear, physical, flags) in [
+        (CODE_BASE, CODE_BASE, PTE_P | PTE_W),
+        (LOW_PAGE, LOW_PAGE, PTE_P | PTE_W),
+        (VA, PA, flags),
+        (RIVAL, RIVAL_PA, flags),
+    ] {
+        assert!([VA, RIVAL].contains(&linear) || tlb_slot(linear, false) != tlb_slot(VA, false));
+        tables.map(&mut h.cpu, linear, physical, &[FULL, FULL, FULL, flags]);
+    }
+    h.write_u64(PA, OLD_VALUE);
+    h.write_u64(NEW_PA, NEW_VALUE);
+    h.cpu.gpr[RDI] = VA;
+    h.cpu.gpr[RSI] = RIVAL;
+    h.cpu.gpr[RSP] = LOW_PAGE + PAGE;
+    (!jit || h.enable_jit()).then_some((h, tables))
+}
+
+/// The guest remaps `VA` while its translation is displaced and then runs `flush`. Each
+/// instruction that must drop the translation does, and without one the old page is still read,
+/// so the displaced entry really was in use.
+#[test]
+fn every_flushing_instruction_reaches_a_displaced_page() {
+    const OTHER_PCID: u64 = 5;
+    /// mov [r9], r10
+    const WRITE_ENTRY: [u8; 3] = [0x4d, 0x89, 0x11];
+    /// invpcid rax, [rdx]
+    const INVPCID: [u8; 5] = [0x66, 0x0f, 0x38, 0x82, 0x02];
+    /// mov cr0, rax and so on
+    const TO_CR0: [u8; 3] = [0x0f, 0x22, 0xc0];
+    const TO_CR3: [u8; 3] = [0x0f, 0x22, 0xd8];
+    const TO_CR4: [u8; 3] = [0x0f, 0x22, 0xe0];
+    const GLOBAL: u64 = FULL | PTE_GLOBAL;
+    type Operand = fn(&mut Cpu) -> u64;
+    let cases: [(&str, &[u8], Operand, u64, bool); 13] = [
+        ("nothing", &[0x90], |_| 0, FULL, false),
+        ("invlpg", &[0x0f, 0x01, 0x3f], |_| 0, FULL, true),
+        ("invlpg, global", &[0x0f, 0x01, 0x3f], |_| 0, GLOBAL, true),
+        ("invpcid 0", &INVPCID, |_| 0, FULL, true),
+        ("invpcid 1", &INVPCID, |_| 1, FULL, true),
+        ("invpcid 2, global", &INVPCID, |_| 2, GLOBAL, true),
+        ("invpcid 3", &INVPCID, |_| 3, FULL, true),
+        ("cr3", &TO_CR3, |cpu| cpu.cr3, FULL, true),
+        ("cr3, global", &TO_CR3, |cpu| cpu.cr3, GLOBAL, false),
+        (
+            "cr3 with a PCID",
+            &TO_CR3,
+            |cpu| {
+                cpu.cr4 |= CR4_PCIDE;
+                cpu.cr3 | OTHER_PCID
+            },
+            FULL,
+            true,
+        ),
+        (
+            // The no-flush bit keeps the new PCID's translations, and these are the old one's.
+            "cr3 with a PCID and no flush",
+            &TO_CR3,
+            |cpu| {
+                cpu.cr4 |= CR4_PCIDE;
+                cpu.cr3 | OTHER_PCID | CR3_NO_FLUSH
+            },
+            FULL,
+            true,
+        ),
+        (
+            "cr4.pge, global",
+            &TO_CR4,
+            |cpu| cpu.cr4 & !CR4_PGE,
+            GLOBAL,
+            true,
+        ),
+        ("cr0.wp", &TO_CR0, |cpu| cpu.cr0 ^ CR0_WP, FULL, true),
+    ];
+    for jit in [false, true] {
+        for (name, flush, operand, flags, flushed) in cases {
+            let code: [&[u8]; 5] = [&READ_IN_TURNS, &WRITE_ENTRY, flush, &READ_AGAIN, &[HLT]];
+            let Some((mut h, mut tables)) = program(&code, flags, jit) else {
+                continue;
+            };
+            let entry = tables.entry_address(&h.cpu, VA, 0);
+            let table = entry & !(PAGE - 1);
+            tables.map_4k(&mut h.cpu, TABLE_ALIAS, table, FULL);
+            h.cpu.gpr[R9] = TABLE_ALIAS + (entry - table);
+            h.cpu.gpr[R10] = NEW_PA | flags;
+            h.cpu.gpr[RDX] = LOW_PAGE;
+            h.write_u64(LOW_PAGE + 8, VA);
+            h.cpu.cr4 |= CR4_PGE;
+            h.cpu.gpr[RAX] = operand(&mut h.cpu);
+            h.run_to_halt();
+            let expected = if flushed { NEW_VALUE } else { OLD_VALUE };
+            assert_eq!(h.cpu.gpr[RCX], expected, "{name}, jit {jit}");
+        }
+    }
+}
+
+/// Stores the kernel made with CR0.WP clear must not leave a write right behind for when it is set.
+#[test]
+fn setting_write_protect_takes_a_displaced_write_right() {
+    /// mov [rdi], rcx; mov [rsi], rcx; mov cr0, rax; mov [rdi], rcx; hlt
+    const CODE: [u8; 13] = [
+        0x48, 0x89, 0x0f, 0x48, 0x89, 0x0e, 0x0f, 0x22, 0xc0, 0x48, 0x89, 0x0f, 0xf4,
+    ];
+    for jit in [false, true] {
+        let Some((mut h, _tables)) = program(&[&CODE], PTE_P, jit) else {
+            continue;
+        };
+        h.cpu.gpr[RAX] = h.cpu.cr0 | CR0_WP;
+        h.cpu.cr0 &= !CR0_WP;
+        let stop = h.run(100);
+        assert_eq!(stop, page_fault(PF_PRESENT | PF_WRITE), "jit {jit}");
+    }
+}
+
+/// `clearing_ac_drops_a_displaced_user_page` with stac and clac, in generated code too.
+#[test]
+fn clac_ends_the_use_of_a_displaced_user_page() {
+    const STAC: [u8; 3] = [0x0f, 0x01, 0xcb];
+    const CLAC: [u8; 3] = [0x0f, 0x01, 0xca];
+    for jit in [false, true] {
+        let code: [&[u8]; 5] = [&STAC, &READ_IN_TURNS, &CLAC, &READ_AGAIN, &[HLT]];
+        let Some((mut h, _tables)) = program(&code, FULL, jit) else {
+            continue;
+        };
+        h.cpu.cr4 |= CR4_SMAP;
+        let stop = h.run(100);
+        assert_eq!(stop, page_fault(PF_PRESENT), "jit {jit}");
+    }
+}
+
+/// The two halves of the TLB have displaced entries of their own. The kernel's, for a page the
+/// user may not touch, must not serve the user, whether Rust or generated code looks.
+#[test]
+fn the_kernels_displaced_page_does_not_serve_the_user() {
+    for jit in [false, true] {
+        for (access, write) in [(READ_AGAIN, 0), (WRITE_VA, PF_WRITE)] {
+            // The kernel: stores to both pages, then the access that the displaced entry serves.
+            let kernel = [0x48, 0x89, 0x0f, 0x48, 0x89, 0x0e, 0x48, 0x8b, 0x0f, HLT];
+            let user_code = kernel.len() as u64;
+            let code: [&[u8]; 3] = [&kernel, &access, &[HLT]];
+            let Some((mut h, mut tables)) = program(&code, PTE_P | PTE_W, jit) else {
+                continue;
+            };
+            tables.map(
+                &mut h.cpu,
+                CODE_BASE,
+                CODE_BASE,
+                &[FULL, FULL, FULL, PTE_P | PTE_U],
+            );
+            h.run_to_halt();
+            assert_eq!(displaced_page(&h.cpu), Some(VA));
+            h.cpu.halted = false;
+            h.cpu.set_cpl(USER_CPL);
+            h.cpu.rip = CODE_BASE + user_code;
+            let stop = h.run(100);
+            let error_code = PF_PRESENT | PF_USER | write;
+            assert_eq!(stop, page_fault(error_code), "jit {jit}");
+        }
+    }
+}
+
+/// A 1 GiB leaf: invlpg of another address in it drops a page of it that was pushed out.
+#[test]
+fn invlpg_elsewhere_in_a_gigabyte_leaf_drops_its_displaced_pages() {
+    const LEAF: u64 = 0x0000_5000_4000_0000;
+    const PAGE_IN_LEAF: u64 = LEAF + PA;
+    const SMALL: u64 = PAGE_IN_LEAF + (1 << 32);
+    let mut h = Harness::new(&[HLT]);
+    let mut tables = PageTables::new(&mut h.cpu);
+    let leaf = tables.map(&mut h.cpu, LEAF, 0, &[FULL, FULL | PTE_A | PTE_D]);
+    tables.map_4k(&mut h.cpu, SMALL, RIVAL_PA, FULL);
+    touch(&mut h, PAGE_IN_LEAF, AccessKind::Read);
+    touch(&mut h, SMALL, AccessKind::Read);
+    assert_eq!(
+        h.cpu.cached_physical(PAGE_IN_LEAF, AccessKind::Read),
+        Some(PA)
+    );
+    write_pte(&mut h.cpu, leaf, 0);
+    h.cpu.invlpg(LEAF + 700 * PAGE);
+    assert!(
+        h.cpu
+            .translate(PAGE_IN_LEAF, AccessKind::Read, false)
+            .is_err()
+    );
+}
+
+/// `program` with a supervisor shadow stack on `VA`, its top at `VA + SHADOW_STACK_OFFSET`.
+fn shadow_stack_program(code: &[&[u8]], jit: bool) -> Option<(Harness, PageTables)> {
+    let (mut h, tables) = program(code, FULL, jit)?;
+    let shadow_stack_page = PTE_P | PTE_A | PTE_D;
+    let entry = tables.entry_address(&h.cpu, VA, 0);
+    write_pte(&mut h.cpu, entry, PA | shadow_stack_page);
+    h.cpu.cr0 |= CR0_WP;
+    h.cpu.cr4 |= CR4_CET;
+    h.cpu.cet.s_cet = CET_SH_STK_EN | CET_WR_SHSTK_EN;
+    h.cpu.cet.ssp = VA + SHADOW_STACK_OFFSET;
+    Some((h, tables))
+}
+
+const SHADOW_STACK_OFFSET: u64 = 0x800;
+/// wrssq [rdi], rcx; mov rbx, [rsi]: a shadow-stack page, pushed out by `RIVAL`.
+const SHADOW_STORE_THEN_RIVAL: [u8; 8] = [0x48, 0x0f, 0x38, 0xf6, 0x0f, 0x48, 0x8b, 0x1e];
+
+/// A shadow-stack store takes no displaced entry, and what it fills instead must not leave the
+/// displaced one behind with a write right that was since taken from the page.
+#[test]
+fn a_shadow_stack_store_to_a_displaced_page_goes_by_the_pages_rights() {
+    /// wrssq [rdi + 8], rcx
+    const SHADOW_STORE_AGAIN: [u8; 6] = [0x48, 0x0f, 0x38, 0xf6, 0x4f, 0x08];
+    const FRAME: usize = (PA >> PAGE_SHIFT) as usize;
+    for jit in [false, true] {
+        let code: [&[u8]; 4] = [
+            &SHADOW_STORE_THEN_RIVAL,
+            &[HLT],
+            &SHADOW_STORE_AGAIN,
+            &[HLT],
+        ];
+        for (armed, has_code) in [(false, false), (true, false), (false, true)] {
+            let Some((mut h, _tables)) = shadow_stack_program(&code, jit) else {
+                continue;
+            };
+            h.cpu.gpr[RCX] = NEW_VALUE;
+            h.run_to_halt();
+            assert_eq!(displaced_page(&h.cpu), Some(VA));
+            if armed {
+                h.cpu.page_has_code.dirty_log().arm([7; 16]);
+                h.cpu.revoke_all_write_tags();
+            }
+            if has_code {
+                h.cpu.mark_code(PA);
+            }
+            h.cpu.halted = false;
+            h.run_to_halt();
+            assert_eq!(h.read_u64(PA + 8), NEW_VALUE);
+            // A page with code is not cached again, so its displaced entry, read-only now, may stay.
+            assert!(has_code || displaced_page(&h.cpu) != Some(VA));
+            assert!(!armed || h.cpu.page_has_code.dirty_log().is_dirty(FRAME));
+            assert_eq!(h.cpu.page_has_code[FRAME], 0, "jit {jit}");
+        }
+    }
+}
+
+/// The shadow-stack tag lets ordinary reads through and no ordinary store, displaced or not.
+#[test]
+fn an_ordinary_store_to_a_displaced_shadow_stack_page_faults() {
+    for jit in [false, true] {
+        let code: [&[u8]; 4] = [&SHADOW_STORE_THEN_RIVAL, &READ_AGAIN, &WRITE_VA, &[HLT]];
+        let Some((mut h, _tables)) = shadow_stack_program(&code, jit) else {
+            continue;
+        };
+        h.cpu.gpr[RCX] = NEW_VALUE;
+        let stop = h.run(100);
+        assert_eq!(stop, page_fault(PF_PRESENT | PF_WRITE), "jit {jit}");
+        assert_eq!(displaced_page(&h.cpu), Some(VA));
+        assert_eq!(h.cpu.gpr[RCX], NEW_VALUE);
+    }
+}
+
+/// The inline `call` and `ret` find the shadow stack's page displaced and leave it to the
+/// interpreter.
+#[test]
+fn a_return_pops_from_a_displaced_shadow_stack_page() {
+    // call f; call f; hlt; f: mov rbx, [rsi]; ret
+    const CALLS: [u8; 15] = [
+        0xe8, 0x06, 0x00, 0x00, 0x00, 0xe8, 0x01, 0x00, 0x00, 0x00, HLT, 0x48, 0x8b, 0x1e, 0xc3,
+    ];
+    for jit in [false, true] {
+        let Some((mut h, _tables)) = shadow_stack_program(&[&CALLS], jit) else {
+            continue;
+        };
+        h.run_to_halt();
+        assert_eq!(h.cpu.cet.ssp, VA + SHADOW_STACK_OFFSET);
+        assert_eq!(h.read_u64(PA + SHADOW_STACK_OFFSET - 8), CODE_BASE + 10);
+    }
 }

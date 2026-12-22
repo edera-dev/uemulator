@@ -4178,6 +4178,22 @@ mod tests {
         0x48, 0xa1, 0, 0, 0x80, 0, 0, 0, 0, 0, 0x0f, 0xa2, 0x48, 0xa1, 0, 0, 0x80, 0, 0, 0, 0, 0,
         0x0f, 0xa2,
     ];
+    const CPUID_BYTES: u64 = 2;
+    /// Where the first cpuid of `READ_REMAPPED_TWICE` is.
+    const FIRST_READ_DONE: usize = 10;
+    /// mov rbx, [NESTED_REMAPPED_GPA + 0x100_0000]
+    const READ_THE_SLOT_RIVAL: [u8; 8] = [0x48, 0x8b, 0x1c, 0x25, 0x00, 0x00, 0x80, 0x01];
+    const _: () = assert!((TLB_ENTRIES_PER_MODE as u64) << PAGE_SHIFT == 0x100_0000);
+
+    /// `READ_REMAPPED_TWICE`, with `displaced` reading another page of the slot after the first.
+    fn read_remapped_twice(displaced: bool) -> Vec<u8> {
+        let mut code = READ_REMAPPED_TWICE.to_vec();
+        if displaced {
+            code.splice(FIRST_READ_DONE..FIRST_READ_DONE, READ_THE_SLOT_RIVAL);
+        }
+        code
+    }
+
     /// vmrun; mov rcx, [VMCB + NEXT_RIP]; mov [VMCB + SAVE_RIP], rcx; mov [nested PTE], r10
     /// mov dword ptr [r8], r9d; vmrun; hlt: runs the guest to its first cpuid, skips it the way a
     /// hypervisor does, remaps the page the guest read through the nested tables without a
@@ -4192,8 +4208,10 @@ mod tests {
 
     /// What the guest's second read returns after the host remapped the page between its two
     /// runs and stored `value` at VMCB `offset` (`size` bytes).
-    fn second_read_after_remap(tlb_control: u64, offset: u64, value: u32) -> u64 {
-        let mut h = nested_rig(READ_REMAPPED_TWICE);
+    /// With `displaced` the guest's translation was pushed out of its TLB slot before the exit.
+    fn second_read_after_remap(tlb_control: u64, offset: u64, value: u32, displaced: bool) -> u64 {
+        let guest_code = read_remapped_twice(displaced);
+        let mut h = nested_rig(&guest_code);
         h.write(CODE_BASE, REMAP_BETWEEN_RUNS);
         h.write(NESTED_REMAPPED_HPA, &BEFORE_REMAP.to_le_bytes());
         h.write(REMAPPED_AGAIN_HPA, &AFTER_REMAP.to_le_bytes());
@@ -4203,7 +4221,8 @@ mod tests {
         h.cpu.gpr[10] = REMAPPED_AGAIN_HPA | 7;
         run(&mut h);
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
-        assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE + 22, "the second cpuid");
+        let second_cpuid = GUEST_CODE + guest_code.len() as u64 - CPUID_BYTES;
+        assert_eq!(get(&h, SAVE_RIP, 8), second_cpuid);
         get(&h, SAVE_RAX, 8)
     }
 
@@ -4212,35 +4231,42 @@ mod tests {
     /// its ASID and nothing asked keeps its translations, stale ones included.
     #[test]
     fn a_guest_keeps_its_translations_across_an_exit_unless_a_flush_is_asked_for() {
-        assert_eq!(
-            second_read_after_remap(TLB_CONTROL_NOTHING, VMCB_ASID, 1),
-            BEFORE_REMAP
-        );
-        for flush in [
-            TLB_CONTROL_FLUSH_ALL,
-            TLB_CONTROL_FLUSH_GUEST,
-            TLB_CONTROL_FLUSH_GUEST_NON_GLOBAL,
-        ] {
+        for displaced in [false, true] {
             assert_eq!(
-                second_read_after_remap(flush, VMCB_ASID, 1),
+                second_read_after_remap(TLB_CONTROL_NOTHING, VMCB_ASID, 1, displaced),
+                BEFORE_REMAP
+            );
+            for flush in [
+                TLB_CONTROL_FLUSH_ALL,
+                TLB_CONTROL_FLUSH_GUEST,
+                TLB_CONTROL_FLUSH_GUEST_NON_GLOBAL,
+            ] {
+                assert_eq!(
+                    second_read_after_remap(flush, VMCB_ASID, 1, displaced),
+                    AFTER_REMAP,
+                    "TLB_CONTROL {flush}"
+                );
+            }
+            assert_eq!(
+                second_read_after_remap(TLB_CONTROL_NOTHING, VMCB_ASID, 2, displaced),
                 AFTER_REMAP,
-                "TLB_CONTROL {flush}"
+                "a new ASID"
+            );
+            // A guest CR3 the hypervisor changed is taken for another address space (here the same
+            // tables with PWT set; more flushing than the architecture asks for, never less).
+            const CR3_PWT: u64 = 1 << 3;
+            let cr3 = rig(ASM_CPUID).cpu.cr3;
+            assert_eq!(
+                second_read_after_remap(
+                    TLB_CONTROL_NOTHING,
+                    SAVE_CR3,
+                    (cr3 | CR3_PWT) as u32,
+                    displaced
+                ),
+                AFTER_REMAP,
+                "another guest CR3"
             );
         }
-        assert_eq!(
-            second_read_after_remap(TLB_CONTROL_NOTHING, VMCB_ASID, 2),
-            AFTER_REMAP,
-            "a new ASID"
-        );
-        // A guest CR3 the hypervisor changed is taken for another address space (here the same
-        // tables with PWT set; more flushing than the architecture asks for, never less).
-        const CR3_PWT: u64 = 1 << 3;
-        let cr3 = rig(ASM_CPUID).cpu.cr3;
-        assert_eq!(
-            second_read_after_remap(TLB_CONTROL_NOTHING, SAVE_CR3, (cr3 | CR3_PWT) as u32),
-            AFTER_REMAP,
-            "another guest CR3"
-        );
     }
 
     #[test]
@@ -4253,13 +4279,15 @@ mod tests {
             0x00, 0x00, 0x80, 0x00, 0xb9, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x01, 0xdf, 0xb8, 0x00,
             0x00, 0x3f, 0x00, 0x0f, 0x01, 0xd8, 0xf4,
         ];
-        let mut h = nested_rig(READ_REMAPPED_TWICE);
-        h.write(CODE_BASE, &host);
-        h.write(NESTED_REMAPPED_HPA, &BEFORE_REMAP.to_le_bytes());
-        h.write(REMAPPED_AGAIN_HPA, &AFTER_REMAP.to_le_bytes());
-        h.cpu.gpr[10] = REMAPPED_AGAIN_HPA | 7;
-        run(&mut h);
-        assert_eq!(get(&h, SAVE_RAX, 8), AFTER_REMAP);
+        for displaced in [false, true] {
+            let mut h = nested_rig(&read_remapped_twice(displaced));
+            h.write(CODE_BASE, &host);
+            h.write(NESTED_REMAPPED_HPA, &BEFORE_REMAP.to_le_bytes());
+            h.write(REMAPPED_AGAIN_HPA, &AFTER_REMAP.to_le_bytes());
+            h.cpu.gpr[10] = REMAPPED_AGAIN_HPA | 7;
+            run(&mut h);
+            assert_eq!(get(&h, SAVE_RAX, 8), AFTER_REMAP);
+        }
     }
 
     /// The guest's translations wait in a second TLB while the host runs. A page the host starts

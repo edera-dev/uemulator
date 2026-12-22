@@ -1489,7 +1489,7 @@ impl Cpu {
     /// current privilege level, without walking (so without side effects or faults): `None` when
     /// it holds none, which includes every MMIO page. For instruction-based sampling, which asks
     /// right after the access that filled the entry.
-    pub(super) fn cached_physical(&self, linear: u64, kind: AccessKind) -> Option<u64> {
+    pub(crate) fn cached_physical(&self, linear: u64, kind: AccessKind) -> Option<u64> {
         let slot = tlb_slot(linear, self.cpl == USER_CPL);
         let page = linear & !PAGE_OFFSET_MASK;
         let displaced = self.tlb[tlb_displaced_index(slot)];
