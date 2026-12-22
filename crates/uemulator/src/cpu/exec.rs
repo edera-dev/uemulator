@@ -2248,8 +2248,11 @@ impl Cpu {
                 self.need_cpl0()?;
                 self.cr0 &= !CR0_TS;
             }
-            // invd / wbinvd: privileged no-ops
-            0x108 | 0x109 => self.need_cpl0()?,
+            // invd / wbinvd: no cache to write back, but serializing
+            0x108 | 0x109 => {
+                self.need_cpl0()?;
+                self.serialize();
+            }
             // ud2
             0x10b => return Err(Exception::invalid_opcode()),
             // rdsspd/rdsspq (F3 0F 1E /1, register form): a nop without a shadow stack

@@ -271,6 +271,17 @@ const FENCE_WRMSR: &[u8] = &[
     0x49, 0x89, 0xc9, 0xb9, 0x03, 0x01, 0x00, 0xc0, 0x31, 0xc0, 0x31, 0xd2, 0x0f, 0x30, 0x4c, 0x89,
     0xc9,
 ];
+// xor eax, eax; lldt ax
+const FENCE_LLDT: &[u8] = &[0x31, 0xc0, 0x0f, 0x00, 0xd0];
+const FENCE_WBINVD: &[u8] = &[0x0f, 0x09];
+const FENCE_INVD: &[u8] = &[0x0f, 0x08];
+const FENCE_TLBSYNC: &[u8] = &[0x0f, 0x01, 0xff];
+// mov rax, cr0; lmsw ax
+const FENCE_LMSW: &[u8] = &[0x0f, 0x20, 0xc0, 0x0f, 0x01, 0xf0];
+// mov eax, 2; invpcid rax, [rbp - 0x60]
+const FENCE_INVPCID: &[u8] = &[
+    0xb8, 0x02, 0x00, 0x00, 0x00, 0x66, 0x0f, 0x38, 0x82, 0x45, 0xa0,
+];
 // mov [rsi + 0x11], ecx
 const STORE_MISALIGNED: &[u8] = &[0x89, 0x4e, 0x11];
 // mov eax, [rdi + 0x11]
@@ -564,6 +575,12 @@ const FENCES: Fragments = &[
     ("invlpg", FENCE_INVLPG),
     ("iretq", FENCE_IRETQ),
     ("wrmsr", FENCE_WRMSR),
+    ("lldt", FENCE_LLDT),
+    ("wbinvd", FENCE_WBINVD),
+    ("invd", FENCE_INVD),
+    ("tlbsync", FENCE_TLBSYNC),
+    ("lmsw", FENCE_LMSW),
+    ("invpcid", FENCE_INVPCID),
 ];
 
 /// Two locations that no single-location fragment's access has in common.

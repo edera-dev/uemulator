@@ -1197,6 +1197,7 @@ impl Cpu {
                     } else {
                         self.ltr(sel)?;
                     }
+                    self.serialize();
                 }
                 4 | 5 => {
                     let sel = self.load_operand(loc, 2, i)? as u16;
@@ -1318,6 +1319,7 @@ impl Cpu {
                 let v = self.load_operand(loc, 2, i)?;
                 self.cr0 =
                     (self.cr0 & !LMSW_MASK) | (v & LMSW_MASK) | (self.cr0 & CR0_PE) | (v & CR0_PE);
+                self.serialize();
             }
             // invlpg
             7 => {

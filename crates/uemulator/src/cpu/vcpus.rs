@@ -797,10 +797,10 @@ impl Cpu {
     }
 
     /// A serializing instruction (SDM vol. 3, 9.3: `cpuid`, `iretq`, a move to a control register
-    /// but CR8, `wrmsr`, `invlpg` and so on) on a threaded vCPU. Its earlier stores are visible
-    /// before anything after it (`full_barrier`), and code another vCPU just wrote must be what
-    /// runs next (SDM vol. 3, 8.1.3, cross-modifying code). Instructions already translated are
-    /// only dropped at a block boundary, so ask the running block to end there.
+    /// but CR8, `wrmsr`, `invlpg`, `lldt`, `wbinvd` and so on) on a threaded vCPU. Its earlier
+    /// stores are visible before anything after it (`full_barrier`), and code another vCPU just
+    /// wrote must be what runs next (SDM vol. 3, 8.1.3, cross-modifying code). Instructions already
+    /// translated are only dropped at a block boundary, so ask the running block to end there.
     pub(super) fn serialize(&mut self) {
         self.full_barrier();
         let dma_in_flight = self

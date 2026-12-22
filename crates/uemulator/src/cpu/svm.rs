@@ -1051,6 +1051,7 @@ impl Cpu {
             }
             self.forget_nested_leaves();
         }
+        self.serialize();
         self.rip = next;
         Ok(())
     }

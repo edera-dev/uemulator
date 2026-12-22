@@ -141,6 +141,7 @@ impl Cpu {
     /// for.
     pub(super) fn tlbsync(&mut self, next: u64) -> ExecResult<()> {
         self.broadcast_tlb_checks()?;
+        self.serialize();
         self.rip = next;
         Ok(())
     }
