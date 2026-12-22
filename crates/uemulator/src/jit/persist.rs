@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use crate::prelude::*;
 use crate::sync::Mutex;
 
-use super::native::{CompiledBlock, LinkSite, ResolveTarget};
+use super::native::{CompiledBlock, LinkEntry, LinkSite, ResolveTarget};
 use super::reloc::{RelocEncoding, RelocTarget};
 use crate::cpu::decode::Insn;
 
@@ -35,15 +35,18 @@ use crate::jit_cache::{JitCacheStats, JitCacheStore};
 
 const MAGIC: [u8; 8] = *b"UEMJITC\0";
 /// Bumped whenever the record layout below changes.
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const HEADER_BYTES: usize = 8 + 4 + 4 + 8 + 8 + 8 + 8;
 /// Before each record in the file: the run that last used it and the record's length.
 const ENTRY_PREFIX_BYTES: usize = 8;
 /// The fixed part of a record (see `RecordView::parse`).
 const RECORD_FIXED_BYTES: usize = 8 + 1 + 1 + 2 + 2 + 2 + 4 + 4 + 4 + 4 + 2 + 2;
-const LINK_BYTES: usize = 4 + 8 + 4 + 1;
+const LINK_BYTES: usize = 4 + 8 + 4 + 1 + 4;
 const RELOC_BYTES: usize = 4 + 1 + 1 + 4;
 const NO_WORD: u32 = u32::MAX;
+const ENTRY_CHECKED: u8 = 0;
+const ENTRY_BODY: u8 = 1;
+const ENTRY_LOOP: u8 = 2;
 /// A block is placed at an address with the same remainder modulo this as when it was compiled:
 /// the x86-64 generator pads literals and link words to alignments up to 32 bytes from the
 /// address it compiles for.
@@ -153,7 +156,7 @@ pub(crate) struct StoredLink {
     pub code_offset: u32,
     pub target_rip: u64,
     pub word_offset: Option<u32>,
-    pub unchecked: bool,
+    pub entry: LinkEntry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,7 +224,7 @@ impl Record {
                 code_offset: link.code_offset,
                 target_rip: link.target_rip,
                 word_offset: link.word_offset,
-                unchecked: link.unchecked,
+                entry: link.entry,
             });
         }
         Some(Record {
@@ -266,7 +269,13 @@ impl Record {
             out.extend_from_slice(&link.code_offset.to_le_bytes());
             out.extend_from_slice(&link.target_rip.to_le_bytes());
             out.extend_from_slice(&link.word_offset.unwrap_or(NO_WORD).to_le_bytes());
-            out.push(link.unchecked as u8);
+            let (kind, offset) = match link.entry {
+                LinkEntry::Checked => (ENTRY_CHECKED, 0),
+                LinkEntry::Body => (ENTRY_BODY, 0),
+                LinkEntry::Loop(offset) => (ENTRY_LOOP, offset),
+            };
+            out.push(kind);
+            out.extend_from_slice(&offset.to_le_bytes());
         }
         for reloc in &self.relocs {
             out.extend_from_slice(&reloc.offset.to_le_bytes());
@@ -316,9 +325,10 @@ impl Record {
             let code_offset = reader.u32()?;
             let target_rip = reader.u64()?;
             let word = reader.u32()?;
-            let unchecked = match reader.u8()? {
-                0 => false,
-                1 => true,
+            let entry = match (reader.u8()?, reader.u32()?) {
+                (ENTRY_CHECKED, 0) => LinkEntry::Checked,
+                (ENTRY_BODY, 0) => LinkEntry::Body,
+                (ENTRY_LOOP, offset) if (offset as usize) < code_len => LinkEntry::Loop(offset),
                 _ => return None,
             };
             if code_offset as usize + super::arch::LINK_WORD_OFFSET + 4 > code_len {
@@ -334,7 +344,7 @@ impl Record {
                 code_offset,
                 target_rip,
                 word_offset,
-                unchecked,
+                entry,
             });
         }
         let mut relocs = Vec::with_capacity(reloc_count);
@@ -442,7 +452,7 @@ impl Record {
                 target_rip: link.target_rip,
                 word_offset: link.word_offset,
                 phys_page,
-                unchecked: link.unchecked,
+                entry: link.entry,
             });
         }
         Some(CompiledBlock {

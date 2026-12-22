@@ -311,7 +311,7 @@ fn patching_a_function_with_an_inline_store_runs_the_new_body_the_second_time() 
 }
 
 /// The call's link to f is a forward one within the page, which skips f's entry checks
-/// (`LinkSite::unchecked`): the push that rewrites f must still keep the stale f from running.
+/// (`LinkSite::entry`): the push that rewrites f must still keep the stale f from running.
 #[test]
 fn a_call_whose_push_rewrites_its_linked_target_runs_the_new_bytes() {
     let result = check(&CALL_PUSHES_ONTO_ITS_TARGET);

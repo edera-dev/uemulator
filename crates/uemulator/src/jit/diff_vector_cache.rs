@@ -617,3 +617,192 @@ fn broadcast_shifts_and_shuffles_match_the_interpreter() {
         }
     }
 }
+
+/// Random loops per test: enough to have caught each part of `Gen::vector_loop` left out.
+const LOOPS: u64 = 2000;
+
+/// A loop of random vector instructions, one block where nothing in it ends one, whose registers
+/// stay in their slots from one round to the next (`emit::Gen::vector_loop`). Some bodies have
+/// branches taken in some rounds only: out of the block, back to its start, or over the next
+/// instruction.
+fn random_loop(rng: &mut Rng) -> Vec<u8> {
+    const LONGEST_LOOP: u64 = 16;
+    const MOST_ROUNDS: u64 = 7;
+    /// mov dword [ROUNDS], imm32; dec dword [ROUNDS]; test byte [ROUNDS], imm8;
+    /// cmp dword [ROUNDS], 0. In memory at an absolute address, as `instruction` writes most
+    /// general registers.
+    const SET_ROUNDS: [u8; 7] = [0xc7, 0x04, 0x25, 0x00, 0x00, 0x70, 0x00];
+    const DEC_ROUNDS: [u8; 7] = [0xff, 0x0c, 0x25, 0x00, 0x00, 0x70, 0x00];
+    const TEST_ROUNDS: [u8; 7] = [0xf6, 0x04, 0x25, 0x00, 0x00, 0x70, 0x00];
+    const ROUNDS_LEFT: [u8; 8] = [0x83, 0x3c, 0x25, 0x00, 0x00, 0x70, 0x00, 0x00];
+    const JZ_NEAR: [u8; 2] = [0x0f, 0x84];
+    const JNZ_NEAR: [u8; 2] = [0x0f, 0x85];
+    const JZ_SHORT: u8 = 0x74;
+    const JMP_SHORT: u8 = 0xeb;
+    let branch = |code: &mut Vec<u8>, opcode: [u8; 2], target: usize| {
+        code.extend(opcode);
+        let after = code.len() as i32 + 4;
+        code.extend((target as i32 - after).to_le_bytes());
+    };
+    let mut code = Vec::new();
+    for _ in 0..rng.below(4) {
+        code.extend(instruction(rng));
+    }
+    code.extend(SET_ROUNDS);
+    code.extend((1 + rng.below(MOST_ROUNDS) as u32).to_le_bytes());
+    // Before the loop, as a branch forward would stay in its block.
+    let left_early = instruction(rng);
+    code.extend([JMP_SHORT, left_early.len() as u8 + 1]);
+    let exit = code.len();
+    code.extend(left_early);
+    code.push(HLT);
+    let start = code.len();
+    code.extend(DEC_ROUNDS);
+    for _ in 0..1 + rng.below(LONGEST_LOOP) {
+        let round_bit = 1 << rng.below(3);
+        match rng.below(16) {
+            0 => {
+                code.extend(TEST_ROUNDS);
+                code.push(round_bit);
+                branch(&mut code, JZ_NEAR, exit);
+            }
+            1 | 2 => {
+                code.extend(TEST_ROUNDS);
+                code.push(round_bit);
+                branch(&mut code, JNZ_NEAR, start);
+            }
+            3 => {
+                let skipped = instruction(rng);
+                code.extend(TEST_ROUNDS);
+                code.push(round_bit);
+                code.extend([JZ_SHORT, skipped.len() as u8]);
+                code.extend(skipped);
+            }
+            _ => code.extend(instruction(rng)),
+        }
+    }
+    code.extend(ROUNDS_LEFT);
+    branch(&mut code, JNZ_NEAR, start);
+    for _ in 0..rng.below(4) {
+        code.extend(instruction(rng));
+    }
+    code.push(HLT);
+    code
+}
+
+fn loop_setup(harness: &mut crate::testkit::Harness, seed: u64) {
+    let mxcsr = if seed.is_multiple_of(3) {
+        MXCSR_RESET
+    } else {
+        MXCSR_PRECISION_STICKY
+    };
+    let operands = match seed % 4 {
+        0 | 1 => Operands::Ordinary,
+        2 => Operands::Edges,
+        _ => Operands::Extreme,
+    };
+    fill(harness, operands, seed.is_multiple_of(2), seed, mxcsr);
+}
+
+#[test]
+fn vector_loops_match_the_interpreter() {
+    const SALT: u64 = 0x100b_5eed;
+    for seed in 0..LOOPS {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ SALT);
+        let code = warmed(&random_loop(&mut rng));
+        let result = run_serialized(&code, |harness| loop_setup(harness, seed));
+        if let Some(difference) = difference_in(&result, HOT_RAM) {
+            panic!("seed {seed}: {code:02x?}: {difference}");
+        }
+    }
+}
+
+/// The run loop may stop a loop between any two rounds, for an event or a request to leave:
+/// `Cpu` must then hold what the interpreter has after as many instructions, and going on from
+/// there must work too.
+#[test]
+fn a_vector_loop_stopped_between_rounds_has_its_registers_in_cpu() {
+    use crate::testkit::{Harness, Stop};
+    const SALT: u64 = 0x5709_5eed;
+    for seed in 0..LOOPS {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ SALT);
+        let code = warmed(&random_loop(&mut rng));
+        let mut interpreter = Harness::new(&code);
+        loop_setup(&mut interpreter, seed);
+        let mut jitted = Harness::new(&code);
+        loop_setup(&mut jitted, seed);
+        if !jitted.enable_jit() {
+            return;
+        }
+        loop {
+            let before = jitted.cpu.icount;
+            let stop = jitted.run(1 + rng.below(60));
+            let ran = jitted.cpu.icount - before;
+            let expected = interpreter.run(ran);
+            assert_eq!(
+                jitted.snapshot(),
+                interpreter.snapshot(),
+                "seed {seed}, after {} instructions: {code:02x?}",
+                jitted.cpu.icount
+            );
+            if stop != Stop::Limit {
+                assert_eq!(stop, expected, "seed {seed}: {code:02x?}");
+                break;
+            }
+        }
+    }
+}
+
+/// A fault some rounds in finds what the rounds before left in the slots in `Cpu`.
+#[test]
+fn a_fault_in_a_vector_loop_has_its_registers_in_cpu() {
+    const RSI: usize = 6;
+    // 1: paddd xmm1, xmm2; movdqu xmm3, [rsi]; pxor xmm1, xmm3; shl rsi, 1; jnz 1b; hlt
+    let code = [
+        0x66, 0x0f, 0xfe, 0xca, 0xf3, 0x0f, 0x6f, 0x1e, 0x66, 0x0f, 0xef, 0xcb, 0x48, 0xd1, 0xe6,
+        0x75, 0xef, HLT,
+    ];
+    let result = run_serialized(&code, |harness| {
+        fill(harness, Operands::Ordinary, false, 1, MXCSR_RESET);
+        harness.cpu.gpr[RSI] = 0x1000;
+    });
+    assert!(matches!(
+        result.interpreter_stop,
+        crate::testkit::Stop::Fault { .. }
+    ));
+    if let Some(difference) = difference_in(&result, HOT_RAM) {
+        panic!("{difference}");
+    }
+}
+
+/// A store in a loop that patches the loop's own body, behind it or just ahead of it, while the
+/// slots hold what the rounds so far left in them.
+#[test]
+fn a_vector_loop_that_rewrites_itself_keeps_its_registers() {
+    const RAX: usize = 0;
+    const RDI: usize = 7;
+    const PADDD: u64 = 0xfe;
+    // rdi = the opcode of the second paddd, which al makes psubd (0xfa) and paddd by turns.
+    // mov ecx, 5; 1: paddd xmm3, xmm1; paddd xmm1, xmm2; mov [rdi], al; xor al, 4; sub ecx, 1
+    // jnz 1b; hlt
+    const PATCHES_BEHIND: &[u8] = &[
+        0xb9, 0x05, 0x00, 0x00, 0x00, 0x66, 0x0f, 0xfe, 0xd9, 0x66, 0x0f, 0xfe, 0xca, 0x88, 0x07,
+        0x34, 0x04, 0x83, 0xe9, 0x01, 0x75, 0xef, HLT,
+    ];
+    // The same with mov [rdi], al between the two paddd.
+    const PATCHES_AHEAD: &[u8] = &[
+        0xb9, 0x05, 0x00, 0x00, 0x00, 0x66, 0x0f, 0xfe, 0xd9, 0x88, 0x07, 0x66, 0x0f, 0xfe, 0xca,
+        0x34, 0x04, 0x83, 0xe9, 0x01, 0x75, 0xef, HLT,
+    ];
+    for (code, opcode) in [(PATCHES_BEHIND, 11), (PATCHES_AHEAD, 13)] {
+        let result = run_serialized(code, |harness| {
+            fill(harness, Operands::Ordinary, false, 1, MXCSR_RESET);
+            harness.cpu.gpr[RDI] = crate::testkit::CODE_BASE + opcode;
+            harness.cpu.gpr[RAX] = PADDD;
+        });
+        assert_eq!(result.interpreter_stop, crate::testkit::Stop::Halted);
+        if let Some(difference) = difference_in(&result, HOT_RAM) {
+            panic!("{difference}");
+        }
+    }
+}

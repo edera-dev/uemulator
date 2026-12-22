@@ -208,14 +208,27 @@ pub(crate) struct LinkSite {
     /// (`CrossPageTarget`): its physical page, which the word already names. Otherwise the word
     /// is 0, which never matches, until `Jit::link_unresolved` fills it in.
     pub phys_page: Option<u64>,
-    /// A forward edge within the block's page (the target past the block's first
+    /// `Body` for a forward edge within the block's page (the target past the block's first
     /// instruction): linked to the target's body, past the entry checks (`Gen::link_entry`).
     /// Every cycle of blocks has an edge that is not one, since within a page the offset only
     /// grows along them, so the guest still meets the `next_event` and `block_exit_requested`
     /// checks at least once a page's worth of blocks. Code staleness does not need them on these
     /// edges: a store to a code page unlinks every slot into its blocks (`invalidate_page`), and
     /// a helper that asks for an exit ends its block itself (`STATUS_EXIT_REQUESTED`).
-    pub unchecked: bool,
+    pub entry: LinkEntry,
+}
+
+/// Where in its target block a direct link lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkEntry {
+    /// At its checks (`CompiledBlock::body_offset` is what follows them).
+    Checked,
+    /// Past them; see `LinkSite::entry`.
+    Body,
+    /// The target is the block the slot is in, at this offset, where it expects the vector
+    /// registers of its last round in host registers (`emit::Gen::vector_loop`). Another block at the same
+    /// address expects nothing there, so once taken out such a link never comes back.
+    Loop(u32),
 }
 
 /// Where the page of a cross-page exit's target was mapped when the block was translated, from the
@@ -242,7 +255,7 @@ pub(crate) struct CompiledBlock {
     /// Offset of the entry the run loop and the chain stub use. Everything before it is the
     /// `link_addr` entry's checks (`icount` against `next_event`, `block_exit_requested`), which
     /// those two callers have already done. A direct link enters at `link_addr` and so makes
-    /// them, unless it cannot close a cycle (`LinkSite::unchecked`), which enters here too.
+    /// them, unless it cannot close a cycle (`LinkSite::entry`), which enters here too.
     pub body_offset: u32,
     pub links: Vec<LinkSite>,
     /// Flag records the block leaves out because a later instruction overwrites them.
@@ -263,8 +276,7 @@ struct LinkedSite {
     destination: u64,
     /// Behind a cross-page mapping check (`LinkSite::phys_page`), for the statistics.
     cross_page: bool,
-    /// Linked to the destination's body, not its checked entry (`LinkSite::unchecked`).
-    unchecked: bool,
+    entry: LinkEntry,
 }
 
 /// A cross-page exit waiting in `State::unresolved`: offsets into `ExecMem` of its slot and of
@@ -647,10 +659,10 @@ impl State {
     fn patch_link(&mut self, shared: &SharedJit, site: &LinkedSite, destination: u32) -> bool {
         let slot_addr = shared.exec_mem.base() + site.exec_offset as u64;
         let block = &self.blocks[destination as usize];
-        let link_addr = if site.unchecked {
-            block.code_addr
-        } else {
-            block.link_addr
+        let link_addr = match site.entry {
+            LinkEntry::Checked => block.link_addr,
+            LinkEntry::Body => block.code_addr,
+            LinkEntry::Loop(offset) => block.link_addr + offset as u64,
         };
         let Some(word) = arch::link_word(slot_addr, link_addr) else {
             self.stats.out_of_reach += 1;
@@ -975,6 +987,9 @@ impl Jit {
                 // `&self` and an extra barrier after an invalidation is cheap.
                 state.code_writes += 1;
                 state.stats.unlinked += 1;
+                if let LinkEntry::Loop(_) = site.entry {
+                    continue;
+                }
                 state
                     .pending
                     .entry(site.destination)
@@ -1064,7 +1079,7 @@ impl Jit {
                 exec_offset: site.slot_offset,
                 destination: phys_addr,
                 cross_page: true,
-                unchecked: false,
+                entry: LinkEntry::Checked,
             };
             state.patch_link(&self.shared, &linked, index);
         }
@@ -1436,8 +1451,12 @@ impl Jit {
                     exec_offset: block_offset + link.code_offset as usize,
                     destination,
                     cross_page: link.word_offset.is_some(),
-                    unchecked: link.unchecked,
+                    entry: link.entry,
                 };
+                if let LinkEntry::Loop(_) = link.entry {
+                    state.patch_link(&shared, &site, index);
+                    continue;
+                }
                 match state.block_map.get(&(destination, NO_SECOND_PAGE)).copied() {
                     Some(target) => {
                         state.patch_link(&shared, &site, target);
@@ -2965,7 +2984,7 @@ mod tests {
     /// A forward link within a page enters the successor past its event check, so with the
     /// deadline already passed a chain of them still runs to the end; the loop's backward link
     /// keeps the check and returns to the run loop on every pass but the last, which falls
-    /// through forward to the `hlt` (`LinkSite::unchecked`). A return landing is checked even
+    /// through forward to the `hlt` (`LinkSite::entry`). A return landing is checked even
     /// when it continues forward.
     #[test]
     fn only_links_that_can_close_a_cycle_check_the_deadline() {
@@ -3081,6 +3100,50 @@ mod tests {
             }
         }
         panic!("never halted: {}", cpu.dump_regs());
+    }
+
+    /// A loop that runs for good without meeting an event only sees another vCPU's write to its code
+    /// because the write takes out the link that closes it.
+    #[test]
+    fn a_vector_loop_another_vcpu_rewrites_ends() {
+        // mov ecx, 0x7fffffff; 1: paddd xmm0, xmm1; sub ecx, 1; jnz 1b; hlt
+        const LOOP: [u8; 15] = [
+            0xb9, 0xff, 0xff, 0xff, 0x7f, 0x66, 0x0f, 0xfe, 0xc1, 0x83, 0xe9, 0x01, 0x75, 0xf7,
+            0xf4,
+        ];
+        const BRANCH: usize = CODE_BASE as usize + 12;
+        const NOP: u8 = 0x90;
+        const CR4_OSFXSR: u64 = 1 << 9;
+        const LOOPING_FOR: std::time::Duration = std::time::Duration::from_millis(50);
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&LOOP);
+        cpu.cr4 |= CR4_OSFXSR;
+        cpu.xmm[0] = 0;
+        cpu.xmm[1] = 1;
+        let jit = new_jit();
+        let writer = jit.sibling();
+        cpu.jit = Some(Box::new(jit));
+        warm_up_loop(&mut cpu);
+        // Else this tests an ordinary link.
+        let has_vector_loop = {
+            let state = cpu.jit.as_ref().unwrap().state();
+            let mut links = state.incoming.values().flatten();
+            links.any(|site| matches!(site.entry, LinkEntry::Loop(_)))
+        };
+        assert_eq!(has_vector_loop, cfg!(target_arch = "aarch64"));
+        let (mut ram, code_pages) = (cpu.ram.clone(), cpu.page_has_code.clone());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(LOOPING_FOR);
+                ram[BRANCH] = NOP;
+                ram[BRANCH + 1] = NOP;
+                writer.invalidate_page(CODE_BASE >> PAGE_SHIFT, &code_pages);
+            });
+            steps_to_halt(&mut cpu);
+        });
+        assert_ne!(cpu.gpr[1], 0, "ran to its own end");
+        let rounds = 0x7fff_ffff - cpu.gpr[1];
+        assert_eq!(cpu.xmm[0], rounds as u128);
     }
 
     /// Runs the countdown loop a few iterations, so its blocks exist and chain into each other,

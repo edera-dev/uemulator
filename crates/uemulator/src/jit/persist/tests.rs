@@ -341,7 +341,13 @@ fn records_round_trip_through_the_image() {
         code_offset: 4,
         target_rip: 0x123,
         word_offset: Some(16),
-        unchecked: false,
+        entry: LinkEntry::Checked,
+    });
+    record.links.push(StoredLink {
+        code_offset: 8,
+        target_rip: 0,
+        word_offset: None,
+        entry: LinkEntry::Loop(12),
     });
     record.relocs.push(StoredReloc {
         offset: 32,

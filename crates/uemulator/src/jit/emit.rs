@@ -63,7 +63,7 @@ use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
     Dst, Lower, Lowering, Src,
 };
-use super::native::{LinkSite, RETURN_RING_ENTRIES, ResolveTarget};
+use super::native::{LinkEntry, LinkSite, RETURN_RING_ENTRIES, ResolveTarget};
 use super::probe_groups::{self, AddressKey, GuestAddress};
 #[cfg(jit_profile)]
 use super::profile::{BlockProfile, Role};
@@ -512,7 +512,8 @@ struct VectorCache {
 ///   again from `Cpu` (`reload_lanes`).
 ///
 /// The slots are clobbered by calls, so the cache lives only within one block and is empty at
-/// its start.
+/// its start. A block that loops to itself keeps it from one round to the next in a second copy of
+/// its body (`Gen::vector_loop`).
 #[derive(Clone, Copy, Default)]
 struct LaneState {
     slots: [Option<u16>; VECTOR_CACHE_SLOTS],
@@ -1931,6 +1932,9 @@ struct SideExit {
     prepaid: u32,
     flags: Option<PendingFlags>,
     lanes: LaneState,
+    /// For a branch back to the block's start with vector lanes in slots (`Gen::vector_loop`):
+    /// what the generator knows there.
+    loop_state: Option<JoinState>,
 }
 
 /// A branch into the region, for `emit_slows` to finish (`Gen::internal_branch`).
@@ -1960,6 +1964,34 @@ struct JoinState {
 }
 
 impl JoinState {
+    /// Whether code generated from this state is right to enter in the state `other`, once
+    /// `Gen::match_lanes` made the slots the same. Every field is named, so that one added later
+    /// is decided on here too.
+    fn fits(&self, other: &JoinState) -> bool {
+        let &JoinState {
+            // `Gen::vector_loop` starts without these.
+            live: _,
+            pending_flags: _,
+            translations: _,
+            sse_gated,
+            mmx_gated,
+            evex_gated,
+            vex_gated,
+            float_armed,
+            vector_cache: cache,
+        } = self;
+        let others = &other.vector_cache;
+        sse_gated <= other.sse_gated
+            && mmx_gated <= other.mmx_gated
+            && evex_gated <= other.evex_gated
+            && vex_gated <= other.vex_gated
+            && float_armed <= other.float_armed
+            && cache.mxcsr_control_checked <= others.mxcsr_control_checked
+            && cache.lanes.zero & !others.lanes.zero == 0
+            && (cache.facts.iter().zip(&others.facts))
+                .all(|(&facts, &has)| facts.meet(has) == facts)
+    }
+
     fn meet(self, other: JoinState) -> JoinState {
         let mut translations = self.translations;
         for (held, other) in translations.iter_mut().zip(other.translations) {
@@ -2035,7 +2067,18 @@ pub(crate) struct Gen<'a> {
     /// The label of each join, the `prepaid_insns` it starts with, whether it keeps the
     /// deferred flag record its ways in agree on, and the vector lanes it expects, once
     /// `compile` reached it.
+    ///
+    /// Twice the block's instructions: the second half, and in `InternalBranch` the indices from
+    /// `first_join` on, are the second copy's (`vector_loop`).
     joins: Vec<Option<(Label, u32, bool, LaneState)>>,
+    first_join: usize,
+    /// The start of the second copy of the body and the state it was generated from.
+    later_rounds: Option<(Label, JoinState)>,
+    /// Where a branch back to the start found it had to leave (`loop_checks`), and the lanes there.
+    loop_misses: Vec<(Label, LaneState)>,
+    /// The instruction being lowered is a conditional branch that ends the block, but its taken
+    /// side goes out of line like that of one before the end, because it is a vector loop's.
+    ends_vector_loop: bool,
     /// Internal branches, emitted out of line by `emit_slows` (`Gen::internal_branch`).
     internal_branches: Vec<InternalBranch>,
     live: Option<LiveFlags>,
@@ -2181,6 +2224,10 @@ impl<'a> Gen<'a> {
             side_exits: Vec::new(),
             plan: RegionPlan::default(),
             joins: Vec::new(),
+            first_join: 0,
+            later_rounds: None,
+            loop_misses: Vec::new(),
+            ends_vector_loop: false,
             internal_branches: Vec::new(),
             pending_flags: None,
             defer_flag_record: None,
@@ -2537,7 +2584,12 @@ impl<'a> Gen<'a> {
         let outer = self.asm.enter_role(Role::Exit);
         if target >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
             // A forward link needs no entry checks: a loop has a link back.
-            self.link_slot(target, None, target > self.entry_rip);
+            let entry = if target > self.entry_rip {
+                LinkEntry::Body
+            } else {
+                LinkEntry::Checked
+            };
+            self.link_slot(target, None, entry);
             self.rip_to(1, target);
             self.count_transition(Transition::StubSamePage);
             self.asm.b_abs(self.addrs.chain);
@@ -2568,7 +2620,11 @@ impl<'a> Gen<'a> {
         self.asm.bl_stub(self.addrs.cross_page_check);
         let elsewhere = self.asm.label();
         self.asm.b_cond(NE, elsewhere);
-        self.link_slot(target, resolved.map(|resolved| resolved.phys_page), false);
+        self.link_slot(
+            target,
+            resolved.map(|resolved| resolved.phys_page),
+            LinkEntry::Checked,
+        );
         self.cross_page_words.push((self.links.len() - 1, word));
         self.asm.bind(elsewhere);
     }
@@ -2653,7 +2709,7 @@ impl<'a> Gen<'a> {
         let outer = self.asm.enter_role(Role::Exit);
         if next_rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
             assert!(self.asm.and_imm(PAGE_BASE, 1, !PAGE_MASK, true));
-            self.link_slot(next_rip, None, false);
+            self.link_slot(next_rip, None, LinkEntry::Checked);
             self.count_transition(Transition::StubSamePage);
             self.asm.b_abs(self.addrs.chain);
             #[cfg(jit_profile)]
@@ -2686,7 +2742,7 @@ impl<'a> Gen<'a> {
         self.asm.cmp(value, expected, true);
         self.asm.b_cond(NE, elsewhere);
         self.asm.mov(PAGE_BASE, page);
-        self.link_slot(next_rip, Some(target.phys_page), false);
+        self.link_slot(next_rip, Some(target.phys_page), LinkEntry::Checked);
         self.cross_page_words.push((self.links.len() - 1, word));
         self.asm.bind(elsewhere);
         self.count_transition(Transition::StubIndirect);
@@ -2699,9 +2755,9 @@ impl<'a> Gen<'a> {
     /// once it exists (see `LinkSite`; `phys_page` for a target in another page). It sits right
     /// before the `b chain` exit, which therefore still runs while the slot is a nop. The jump
     /// skips the stub and its probes, so it lands on the successor's link entry, which repeats
-    /// the stub's checks, or with `unchecked` on its body; icount must already be paid, as for
+    /// the stub's checks, unless `entry` says otherwise; icount must already be paid, as for
     /// the stub.
-    fn link_slot(&mut self, target_rip: u64, phys_page: Option<u64>, unchecked: bool) {
+    fn link_slot(&mut self, target_rip: u64, phys_page: Option<u64>, entry: LinkEntry) {
         if self.addrs.chain == 0 {
             return;
         }
@@ -2710,7 +2766,7 @@ impl<'a> Gen<'a> {
             target_rip,
             word_offset: None,
             phys_page,
-            unchecked,
+            entry,
         });
         self.asm.nop();
     }
@@ -2720,13 +2776,68 @@ impl<'a> Gen<'a> {
     /// (`block_exit_requested`). On a miss it gives back the pre-charge and returns to the run
     /// loop at this block's first instruction, as the stub's miss path does.
     fn link_entry(&mut self) {
+        let miss = self.asm.label();
+        self.entry_checks(miss);
+        self.link_entry_miss = Some(miss);
+    }
+
+    fn entry_checks(&mut self, miss: Label) {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::Exit);
-        let miss = self.asm.label();
         self.asm.branch_if_bit_clear(ICOUNT, ICOUNT_SIGN_BIT, miss);
-        self.link_entry_miss = Some(miss);
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
+    }
+
+    /// `link_entry` for a branch back to the start that keeps `lanes` in their slots.
+    fn loop_checks(&mut self, lanes: LaneState) {
+        let miss = self.asm.label();
+        self.entry_checks(miss);
+        self.loop_misses.push((miss, lanes));
+    }
+
+    /// The taken side of a branch back to the start, `exit`, once its flag record is stored: on
+    /// to `start`, which expects `lanes`.
+    ///
+    /// Through a link slot, which `Jit::install` fills in at once, and not a plain branch:
+    /// another vCPU that writes to this code sets nothing this one looks at, but takes the
+    /// links into the block out, and the loop then leaves through the chain stub.
+    fn next_round(&mut self, exit: &SideExit, start: Label, lanes: &LaneState) {
+        self.pay_icount(exit.retired);
+        self.loop_checks(exit.lanes);
+        self.match_lanes(&exit.lanes, lanes);
+        let start = self.asm.label_offset(start).expect("bound before its loop");
+        self.link_slot(exit.target, None, LinkEntry::Loop(start));
+        self.write_back_lanes(lanes);
+        self.rip_to(1, exit.target);
+        self.count_transition(Transition::StubSamePage);
+        self.asm.b_abs(self.addrs.chain);
+    }
+
+    /// Brings the slots and `Cpu` from the state `from` to `to`, whose zero lanes are all zero in
+    /// `from` too (`JoinState::fits`). Every value that has to move goes through `Cpu`.
+    fn match_lanes(&mut self, from: &LaneState, to: &LaneState) {
+        let mut left = *from;
+        for slot in 0..VECTOR_CACHE_SLOTS {
+            // A slot `to` has as clean must be in `Cpu`: nothing after this stores it.
+            if from.slots[slot] == to.slots[slot] && to.dirty >> slot & 1 != 0 {
+                left.dirty &= !(1 << slot);
+            }
+        }
+        left.zero_unwritten &= !to.zero_unwritten;
+        self.write_back_lanes(&left);
+        for (slot, &wanted) in to.slots.iter().enumerate() {
+            if let Some(offset) = wanted
+                && from.slots[slot] != wanted
+            {
+                let register = VECTOR_CACHE_REGISTERS[slot];
+                if from.is_zero(offset as u32) {
+                    self.asm.vec_zero(register);
+                } else {
+                    self.load_slot(register, offset as u32);
+                }
+            }
+        }
     }
 
     /// Leaves the block because of a non-zero helper status already in x0; `insn_index` is the
@@ -4860,9 +4971,17 @@ impl<'a> Gen<'a> {
             #[cfg(jit_profile)]
             self.profile_begin(None, "side exit");
             self.flush_flags();
-            self.write_back_lanes(&exit.lanes);
             // Pay as the branch would have: helpers after it may have prepaid more.
             self.prepaid_insns = exit.prepaid;
+            if let Some((start, expected)) = self.later_rounds
+                && let Some(state) = exit.loop_state
+                && expected.fits(&state)
+            {
+                self.count_exit(ExitSource::Branch, exit.next_rip, exit.target);
+                self.next_round(&exit, start, &expected.vector_cache.lanes);
+                continue;
+            }
+            self.write_back_lanes(&exit.lanes);
             self.count_exit(ExitSource::Branch, exit.next_rip, exit.target);
             self.chain_to(exit.target, exit.retired);
         }
@@ -4877,6 +4996,16 @@ impl<'a> Gen<'a> {
             self.write_back_lanes(&lanes);
             self.set_rip(next_rip);
             self.exit_ok(insn_index + 1);
+        }
+        for (miss, lanes) in core::mem::take(&mut self.loop_misses) {
+            self.asm.bind(miss);
+            #[cfg(jit_profile)]
+            self.profile_begin(None, "loop miss");
+            self.write_back_lanes(&lanes);
+            // As for `link_entry_miss`.
+            self.asm.sub_imm(ICOUNT, ICOUNT, 1, true);
+            self.set_rip(self.entry_rip);
+            self.exit_ok(1);
         }
         if let Some(miss) = self.link_entry_miss.take() {
             self.asm.bind(miss);
@@ -8677,6 +8806,9 @@ impl<'a> Gen<'a> {
             return;
         }
         if !last {
+            let loop_state = self
+                .is_vector_loop_branch(target)
+                .then(|| self.join_state());
             self.side_exits.push(SideExit {
                 label: taken,
                 target,
@@ -8685,6 +8817,7 @@ impl<'a> Gen<'a> {
                 prepaid: self.prepaid_insns,
                 flags: self.pending_flags,
                 lanes: self.vector_cache.lanes,
+                loop_state,
             });
             return;
         }
@@ -8708,8 +8841,8 @@ impl<'a> Gen<'a> {
         let state = self.join_state();
         self.internal_branches.push(InternalBranch {
             label,
-            index,
-            target,
+            index: index + self.first_join,
+            target: target + self.first_join,
             prepaid_insns: self.prepaid_insns,
             state,
         });
@@ -8749,7 +8882,11 @@ impl<'a> Gen<'a> {
         let falls_into = self.plan.falls_into[index];
         let mut prepaid = if falls_into { self.prepaid_insns } else { 0 };
         let mut state = falls_into.then(|| self.join_state());
-        for branch in self.internal_branches.iter().filter(|b| b.target == index) {
+        for branch in self
+            .internal_branches
+            .iter()
+            .filter(|b| b.target == index + self.first_join)
+        {
             prepaid = prepaid.max(branch.prepaid_insns);
             state = Some(state.map_or(branch.state, |state| state.meet(branch.state)));
         }
@@ -8778,7 +8915,7 @@ impl<'a> Gen<'a> {
         }
         let label = self.asm.label();
         self.asm.bind(label);
-        self.joins[index] = Some((
+        self.joins[index + self.first_join] = Some((
             label,
             prepaid,
             state.pending_flags.is_some(),
@@ -8787,6 +8924,11 @@ impl<'a> Gen<'a> {
         self.prepaid_insns = prepaid;
         self.pending_flags = state.pending_flags;
         self.live = state.live;
+        self.take_checked_state(&state);
+    }
+
+    /// Goes on from what `state` says about vector registers and the checks they need.
+    fn take_checked_state(&mut self, state: &JoinState) {
         self.sse_gated = state.sse_gated;
         self.mmx_gated = state.mmx_gated;
         self.evex_gated = state.evex_gated;
@@ -9663,7 +9805,7 @@ impl<'a> Gen<'a> {
             // jcc rel8 / rel32
             0x70..=0x7f | 0x180..=0x18f => {
                 let target = next_rip.wrapping_add(insn.imm as u64);
-                let last = index + 1 == self.insns.len();
+                let last = index + 1 == self.insns.len() && !self.ends_vector_loop;
                 self.jcc((insn.op & 15) as u8, target, next_rip, retired, last);
                 self.inlined += 1;
                 return true;
@@ -9671,7 +9813,7 @@ impl<'a> Gen<'a> {
             // jrcxz rel8, or jecxz with 67
             JRCXZ => {
                 let target = next_rip.wrapping_add(insn.imm as u64);
-                let last = index + 1 == self.insns.len();
+                let last = index + 1 == self.insns.len() && !self.ends_vector_loop;
                 self.jrcxz(&insn, target, next_rip, retired, last);
                 self.inlined += 1;
                 return true;
@@ -9713,7 +9855,7 @@ impl<'a> Gen<'a> {
                 }
                 let target = next_rip.wrapping_add(insn.imm as u64);
                 // The link to a forward target in this page skips its entry checks
-                // (`LinkSite::unchecked`), and the slot that a push into the target's page just
+                // (`LinkSite::entry`), and the slot that a push into the target's page just
                 // unlinked may still be fetched as it was: nothing ran an `isb` on this core.
                 self.smc_check(insn_index, target);
                 self.count_exit(ExitSource::Call, next_rip, target);
@@ -13510,7 +13652,7 @@ impl<'a> Gen<'a> {
         let count = self.insns.len();
         self.entry_rip = rips[0];
         self.plan = RegionPlan::of(self.insns, rips);
-        self.joins = vec![None; count];
+        self.joins = vec![None; 2 * count];
         self.rips = rips.to_vec();
         #[cfg(jit_profile)]
         self.profile_begin(None, "link entry");
@@ -13520,6 +13662,74 @@ impl<'a> Gen<'a> {
         #[cfg(jit_profile)]
         self.profile_end();
         self.body_offset = (self.asm.here() - self.asm.base()) as u32;
+        self.compile_body(rips, end_rip);
+        self.vector_loop(rips, end_rip);
+        self.emit_slows();
+    }
+
+    /// Whether the generator is at a branch back to the block's start, `target`, that
+    /// `vector_loop` can keep something across. Never without chaining, where one block is one
+    /// step (`--verify`).
+    fn is_vector_loop_branch(&self, target: u64) -> bool {
+        let lanes = &self.vector_cache.lanes;
+        self.addrs.chain != 0
+            && target == self.entry_rip
+            && lanes.sha256.is_none()
+            && (lanes.zero != 0 || lanes.slots.iter().any(Option::is_some))
+    }
+
+    /// If the block just generated branches back to its own start with vector lanes in slots,
+    /// generates it a second time from the state at that branch, for all rounds of the loop but
+    /// the first: what the first left in the slots stays there, and the state gates it passed
+    /// and the lanes it zeroed need no second look. The loop stores its registers only where it
+    /// leaves.
+    ///
+    /// The first copy is the only way in, so nothing has to establish that state but the branch
+    /// itself. Whatever leaves the generated code in the middle of the loop comes back to the
+    /// first copy.
+    fn vector_loop(&mut self, rips: &[u64], end_rip: u64) {
+        let Some(first) = self
+            .side_exits
+            .iter()
+            .position(|exit| exit.loop_state.is_some())
+        else {
+            return;
+        };
+        let exit = self.side_exits.remove(first);
+        let state = exit.loop_state.expect("just found");
+        #[cfg(jit_profile)]
+        self.profile_begin(None, "loop entry");
+        self.asm.bind(exit.label);
+        self.vector_cache = VectorCache::default();
+        self.pending_flags = exit.flags;
+        self.flush_flags();
+        self.prepaid_insns = exit.prepaid;
+        self.pay_icount(exit.retired);
+        self.count_exit(ExitSource::Branch, exit.next_rip, exit.target);
+        self.loop_checks(exit.lanes);
+        let start = self.asm.label();
+        self.asm.bind(start);
+        #[cfg(jit_profile)]
+        self.profile_end();
+
+        self.prepaid_insns = 0;
+        self.first_join = self.insns.len();
+        self.live = None;
+        self.next_sha256_rounds = None;
+        // Drops what was written and called up to here with them.
+        self.sync_translations();
+        self.translations = Default::default();
+        self.take_checked_state(&state);
+        self.later_rounds = Some((start, state));
+        // The statistics count guest instructions, not copies.
+        let counted = (self.inlined, self.flag_records_skipped);
+        self.compile_body(rips, end_rip);
+        (self.inlined, self.flag_records_skipped) = counted;
+    }
+
+    /// Generates every instruction once, up to and with the block's last exit.
+    fn compile_body(&mut self, rips: &[u64], end_rip: u64) {
+        let count = self.insns.len();
         // How many of the next instructions a stack run already lowered.
         let mut joined_to_run = 0;
         for index in 0..count {
@@ -13544,7 +13754,11 @@ impl<'a> Gen<'a> {
             #[cfg(jit_profile)]
             self.profile_begin(Some(index), "");
             let terminal = ends_block(&self.insns[index]);
-            let runs_on = is_conditional_branch(&self.insns[index]) && index + 1 < count;
+            let conditional = is_conditional_branch(&self.insns[index]);
+            self.ends_vector_loop = conditional
+                && index + 1 == count
+                && self.is_vector_loop_branch(next_rip.wrapping_add(self.insns[index].imm as u64));
+            let runs_on = conditional && (index + 1 < count || self.ends_vector_loop);
             if !keeps_pending_flags(&self.insns[index]) || (terminal && !runs_on) {
                 self.flush_flags();
             }
@@ -13585,11 +13799,8 @@ impl<'a> Gen<'a> {
             }
             self.after_instruction(index, 1);
             if inline {
-                if is_inline_terminator(&self.insns[index])
-                    && !(is_conditional_branch(&self.insns[index]) && index + 1 < count)
-                {
+                if is_inline_terminator(&self.insns[index]) && !runs_on {
                     if index + 1 == count {
-                        self.emit_slows();
                         return;
                     }
                     // The rest of the region is reached by its internal branches.
@@ -13602,14 +13813,12 @@ impl<'a> Gen<'a> {
                     self.set_rip(next_rip);
                     self.exit_ok(index as u32 + 1);
                     if index + 1 == count {
-                        self.emit_slows();
                         return;
                     }
                 }
                 continue;
             }
             if terminal && index + 1 == count {
-                self.emit_slows();
                 return;
             }
         }
@@ -13617,7 +13826,6 @@ impl<'a> Gen<'a> {
         self.flush_vectors();
         self.count_exit(ExitSource::FallThrough, end_rip, end_rip);
         self.chain_to(end_rip, count as u32);
-        self.emit_slows();
     }
 }
 
