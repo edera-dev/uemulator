@@ -69,6 +69,8 @@ mod persist;
 pub(crate) mod profile;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod reloc;
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+mod stack_run;
 #[cfg(all(
     feature = "jit",
     any(
@@ -270,6 +272,8 @@ mod diff_register_direct;
 mod diff_registers;
 #[cfg(test)]
 mod diff_smc;
+#[cfg(test)]
+mod diff_stack;
 #[cfg(test)]
 mod diff_tests;
 #[cfg(all(test, feature = "jit"))]

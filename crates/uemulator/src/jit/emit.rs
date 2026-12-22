@@ -63,6 +63,7 @@ use super::native::{LinkSite, RETURN_RING_ENTRIES, ResolveTarget};
 use super::probe_groups::{self, AddressKey, GuestAddress};
 #[cfg(jit_profile)]
 use super::profile::{BlockProfile, Role};
+use super::stack_run::{self, SLOT, StackRun, StackStep, stack_step};
 use super::transitions::{self, ExitSource, Transition};
 use super::vector::{
     AESDEC_OPCODE, AESENC_OPCODE, AESENCLAST_OPCODE, CompareRelation, ConvertForm, ConvertOp,
@@ -399,7 +400,7 @@ enum FlagKind {
 
 /// Host NZCV holds the flags of the last inlined ALU instruction. Not set at block start and
 /// cleared by `helper`, whose call clobbers NZCV. Inline memory accesses preserve it.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 struct LiveFlags {
     kind: FlagKind,
 }
@@ -1763,20 +1764,51 @@ fn cond_map(kind: FlagKind, condition: u8) -> Option<CondMap> {
     }
 }
 
+/// A register access of a stack run that waits to be paired with the next one (`Gen::stack_run`).
 #[derive(Clone, Copy, PartialEq)]
-enum StackPair {
-    Push,
-    Pop,
+enum HeldAccess {
+    /// Host register `value` goes to the slot at `slot`.
+    Store { value: u32, slot: i64 },
+    /// Guest register `register` comes from the slot at `slot`.
+    Load { register: u8, slot: i64 },
 }
 
-/// Whether `insn` is a `push r64` or `pop r64` that `Gen::try_stack_pair` can pair: the forms
-/// `try_inline` lowers, with no 66 prefix (a 16-bit push).
-fn stack_pair_kind(insn: &Insn) -> Option<StackPair> {
-    match insn.op {
-        0x50..=0x57 if !insn.p66 => Some(StackPair::Push),
-        0x58..=0x5f if !insn.p66 => Some(StackPair::Pop),
-        _ => None,
-    }
+/// The fast path of a stack run past its probe, while it is being emitted.
+struct StackCursor {
+    /// Host address of offset `low`; offsets are from the address the run started at.
+    host: StackHost,
+    low: i64,
+    /// Offset of the guest's stack pointer after the steps emitted so far, and the one the rsp
+    /// register is up to date with.
+    offset: i64,
+    applied: i64,
+    held: Option<HeldAccess>,
+}
+
+/// How a stack run's accesses reach host memory.
+#[derive(Clone, Copy)]
+enum StackHost {
+    /// A register with the host address of the lowest slot.
+    Base(u32),
+    /// The run's only slot, at the sum of its guest address and the TLB entry's addend.
+    Sum(u32, u32),
+}
+
+/// A stack run lowered again instruction by instruction, for when its probe missed
+/// (`Gen::stack_run`), with the generator's state at the run's start.
+struct StackFallback {
+    entry: Label,
+    resume: Label,
+    index: usize,
+    /// Of each instruction, and the end of the last one.
+    rips: Vec<u64>,
+    pending_flags: Option<PendingFlags>,
+    live: Option<LiveFlags>,
+    prepaid_insns: u32,
+    lanes: LaneState,
+    /// The deferred record where the fast path joins.
+    pending_at_resume: Option<PendingFlags>,
+    live_at_resume: Option<LiveFlags>,
 }
 
 /// The register embedded in the low three opcode bits (push/pop/mov r, imm), extended by REX.B.
@@ -1941,6 +1973,7 @@ pub(crate) struct Gen<'a> {
     /// storing instruction, rip after it, the deferred flag record and the vector lanes there).
     smc_exits: Vec<(Label, u32, u64, Option<PendingFlags>, LaneState)>,
     side_exits: Vec<SideExit>,
+    stack_fallbacks: Vec<StackFallback>,
     /// The block's internal branches and joins (`blocks::RegionPlan`), set by `compile`.
     plan: RegionPlan,
     /// The label of each join, the `prepaid_insns` it starts with, whether it keeps the
@@ -2079,6 +2112,7 @@ impl<'a> Gen<'a> {
             unmerged_assumptions: Vec::new(),
             rips: Vec::new(),
             smc_exits: Vec::new(),
+            stack_fallbacks: Vec::new(),
             side_exits: Vec::new(),
             plan: RegionPlan::default(),
             joins: Vec::new(),
@@ -4643,6 +4677,9 @@ impl<'a> Gen<'a> {
             #[cfg(jit_profile)]
             self.profile_begin(None, "return landing");
             self.return_landing(next_rip);
+        }
+        for fallback in core::mem::take(&mut self.stack_fallbacks) {
+            self.stack_fallback(fallback);
         }
         // NZCV is left alone: the join may expect the host flags as the branch left them.
         for branch in core::mem::take(&mut self.internal_branches) {
@@ -9540,90 +9577,356 @@ impl<'a> Gen<'a> {
         true
     }
 
-    /// Two adjacent `push r64` (or `pop r64`) as one 16-byte `stp` (`ldp`) behind one TLB probe:
-    /// compilers save and restore callee-saved registers in runs of these (F-716 in the QEMU fork:
-    /// 2-5% on compiled code). Only without `ordered_memory`: an `stp` orders neither its two
-    /// stores nor them after earlier ones, which x86 TSO needs once another vCPU can look.
+    /// Lowers a run of pushes, pops and register instructions among them (`stack_run`) with one
+    /// TLB probe for all its slots: function prologues and epilogues, mostly. Past the probe
+    /// nothing can fault or leave the block, so rsp is written once at the end, or before an
+    /// instruction that may read it, and neighbouring slots move in one `stp` or `ldp`. With
+    /// `ordered_memory` each slot is its own release store or acquire load: a pair orders neither
+    /// its two halves nor them after earlier accesses, which x86 TSO needs once another vCPU can
+    /// look.
     ///
-    /// A miss (another page, a page that crosses, MMIO, a fault, a code page) runs the two
-    /// instructions as they lower alone, so a fault on either is reported at that instruction
-    /// with the first one's effects as the interpreter would leave them. The fast path never
-    /// writes a page holding code (those miss the write tag), so it needs no `smc_check`.
-    /// rsp itself is left out: `push rsp` pushes the old rsp and `pop rsp` loads it.
-    fn try_stack_pair(&mut self, index: usize, rip: u64, second_rip: u64, next_rip: u64) -> bool {
-        const PAIR_BYTES: u8 = 16;
-        if self.ordered_memory {
-            return false;
-        }
-        let (first, second) = (self.insns[index], self.insns[index + 1]);
-        // The pair's 16-byte probe and 8-byte slots are 64-bit only.
-        if self.legacy32 {
-            return false;
-        }
-        let push = match (stack_pair_kind(&first), stack_pair_kind(&second)) {
-            (Some(a), Some(b)) if a == b => a == StackPair::Push,
-            _ => return false,
+    /// A miss (another page, a run that crosses pages or is not aligned, MMIO, a fault, a page
+    /// holding code) runs the instructions as they lower alone, out of line (`stack_fallback`):
+    /// a fault in the middle is reported at its instruction with the earlier ones done, and a
+    /// push into code leaves the block after it. The fast path never writes a page holding code
+    /// (those miss the write tag).
+    fn stack_run(&mut self, index: usize, run: StackRun, rips: Vec<u64>) {
+        let fallback = StackFallback {
+            entry: self.asm.label(),
+            resume: self.asm.label(),
+            index,
+            rips,
+            pending_flags: self.pending_flags,
+            live: self.live,
+            prepaid_insns: self.prepaid_insns,
+            lanes: self.vector_cache.lanes,
+            pending_at_resume: None,
+            live_at_resume: None,
         };
-        let (first_reg, second_reg) = (opcode_register(&first), opcode_register(&second));
-        if first_reg == RSP || second_reg == RSP {
-            return false;
-        }
-        // The probe can branch to `fallback` before this path's register writes flush the
-        // deferred flag record, so a record that names a register the pair writes is stored
-        // first: then neither path flushes and both reach `done` with the same `pending_flags`.
-        let written: &[u8] = if push {
-            &[RSP]
+        let slow_paths = self.slow_paths.len();
+        let leaves = stack_step(&self.insns[index]) == Some(StackStep::Leave);
+        let start = self.gpr_source(if leaves { RBP } else { RSP }, ADDRESS);
+        let address = if run.low == 0 {
+            start
         } else {
-            &[RSP, first_reg, second_reg]
+            self.asm
+                .sub_imm(ADDRESS, start, run.low.unsigned_abs() as u32, true);
+            ADDRESS
         };
-        for &reg in written {
-            if let Some(host) = pinned_host(reg) {
-                self.flush_flags_reading(host);
+        self.stack_probe(address, run.span as u32, run.stores, fallback.entry);
+        let mut cursor = StackCursor {
+            host: StackHost::Sum(address, SCRATCH_B),
+            low: run.low,
+            offset: 0,
+            applied: 0,
+            held: None,
+        };
+        if run.accesses > 1 || self.ordered_memory {
+            // The register instructions among the accesses use the scratch registers; none of
+            // them uses this one.
+            self.asm.add(SAVED_EXTRA, address, SCRATCH_B, true);
+            cursor.host = StackHost::Base(SAVED_EXTRA);
+        }
+        for (step, at) in (index..index + run.instructions).enumerate() {
+            let insn = self.insns[at];
+            match stack_step(&insn).expect("a run holds only its own steps") {
+                StackStep::PushRegister(register) => {
+                    cursor.offset -= SLOT;
+                    self.stack_run_push(&mut cursor, register);
+                }
+                StackStep::PushImmediate(value) => {
+                    cursor.offset -= SLOT;
+                    self.finish_held_access(&mut cursor);
+                    let source = if value == 0 {
+                        XZR
+                    } else {
+                        self.asm.mov_imm(VALUE, value as u64);
+                        VALUE
+                    };
+                    self.stack_run_store(&cursor, source, cursor.offset);
+                }
+                StackStep::Pop(register) => {
+                    self.stack_run_pop(&mut cursor, register);
+                    cursor.offset += SLOT;
+                }
+                StackStep::Leave => {
+                    // rsp comes from rbp, which the load is about to replace.
+                    let source = self.gpr_source(RBP, VALUE);
+                    self.write_stack_pointer(source, SLOT);
+                    self.stack_run_pop(&mut cursor, RBP);
+                    (cursor.offset, cursor.applied) = (SLOT, SLOT);
+                }
+                StackStep::Compute(written) => {
+                    let conflicts = match cursor.held {
+                        Some(HeldAccess::Store { value, .. }) => {
+                            written.and_then(pinned_host) == Some(value)
+                        }
+                        Some(HeldAccess::Load { register, .. }) => {
+                            stack_run::mentions(&insn, register)
+                        }
+                        None => false,
+                    };
+                    if conflicts {
+                        self.finish_held_access(&mut cursor);
+                    }
+                    if stack_run::mentions(&insn, RSP) {
+                        self.apply_stack_offset(&mut cursor);
+                    }
+                    self.current = (at as u32, fallback.rips[step]);
+                    let inline = self.try_inline(at, fallback.rips[step], fallback.rips[step + 1]);
+                    debug_assert!(inline, "register instructions of a run always lower");
+                    continue;
+                }
+            }
+            self.inlined += 1;
+        }
+        self.finish_held_access(&mut cursor);
+        self.apply_stack_offset(&mut cursor);
+        debug_assert_eq!(self.slow_paths.len(), slow_paths, "a run has no slow path");
+        self.asm.bind(fallback.resume);
+        self.stack_fallbacks.push(StackFallback {
+            pending_at_resume: self.pending_flags,
+            live_at_resume: self.live,
+            ..fallback
+        });
+    }
+
+    /// `tlb_probe` for `span` bytes of whole slots at the address in `address`, a register it
+    /// keeps, leaving the addend in `SCRATCH_B`. A store's compare takes the start of the last
+    /// slot with its low three bits, so that one `and` and one compare find a slot off its
+    /// alignment as well as another page: a stack is aligned, and what is not is only slower.
+    /// No tag has any of those bits set (`TLB_TAG_SHADOW_STACK`).
+    fn stack_probe(&mut self, address: u32, span: u32, stores: bool, miss: Label) {
+        const SLOT_MASK: u64 = SLOT as u64 - 1;
+        const { assert!((TLB_TAG_SHADOW_STACK | TLB_TAG_READ_ONLY) & SLOT_MASK == 0) };
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Probe);
+        let (entry, tag, addend, last) = (SCRATCH_A, SCRATCH_A, SCRATCH_B, SCRATCH_C);
+        self.asm.ubfx(
+            entry,
+            address,
+            PAGE_SHIFT,
+            TLB_ENTRIES_PER_MODE.trailing_zeros(),
+            true,
+        );
+        self.asm.add_lsl(entry, TLB_BASE, entry, TLB_ENTRY_SHIFT);
+        self.asm.ldp_off(tag, addend, entry, TLB_TAG_OFFSET as i32);
+        if stores {
+            let slot = if span == SLOT as u32 {
+                address
+            } else {
+                self.asm.add_imm(last, address, span - SLOT as u32, true);
+                last
+            };
+            self.and_constant(last, slot, !PAGE_MASK | SLOT_MASK);
+            self.asm.eor(last, tag, last, true);
+        } else {
+            if self.ordered_memory {
+                // `ldapr` takes aligned slots only. (Not tested with the page: a read ignores
+                // the tag's rights bits, which are the low ones.)
+                self.and_constant(last, address, SLOT_MASK);
+                self.asm.cbnz(last, miss, true);
+            }
+            self.asm.add_imm(last, address, span - 1, true);
+            self.asm.eor(last, tag, last, true);
+            self.asm.lsr_imm(last, last, PAGE_SHIFT);
+        }
+        self.asm.cbnz(last, miss, true);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
+    }
+
+    /// A push at the cursor's offset, paired with the push held from before or held itself.
+    fn stack_run_push(&mut self, cursor: &mut StackCursor, register: u8) {
+        let Some(value) = pinned_host(register) else {
+            self.finish_held_access(cursor);
+            self.load_gpr(VALUE, register);
+            self.stack_run_store(cursor, VALUE, cursor.offset);
+            return;
+        };
+        match (cursor.held, cursor.host) {
+            (Some(HeldAccess::Store { value: above, slot }), StackHost::Base(base))
+                if slot == cursor.offset + SLOT && !self.ordered_memory =>
+            {
+                cursor.held = None;
+                let offset = (cursor.offset - cursor.low) as i32;
+                self.asm.stp_off(value, above, base, offset);
+            }
+            _ => {
+                self.finish_held_access(cursor);
+                cursor.held = Some(HeldAccess::Store {
+                    value,
+                    slot: cursor.offset,
+                });
             }
         }
-        let fallback = self.asm.label();
-        let done = self.asm.label();
-        self.load_gpr(ADDRESS, RSP);
-        if push {
-            self.asm.sub_imm(ADDRESS, ADDRESS, 2 * PUSH_POP_SIZE, true);
-            self.tlb_probe(PAIR_BYTES, TLB_TAG_WRITE_OFFSET, fallback);
-            self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
-            // The second push is the lower address. Pinned registers are stored straight from
-            // their host register.
-            let low = pinned_host(second_reg).unwrap_or_else(|| {
-                self.load_gpr(VALUE, second_reg);
-                VALUE
-            });
-            let high = pinned_host(first_reg).unwrap_or_else(|| {
-                self.load_gpr(SCRATCH_C, first_reg);
-                SCRATCH_C
-            });
-            self.asm.stp_off(low, high, SCRATCH_B, 0);
-            self.store_gpr(RSP, ADDRESS);
-        } else {
-            self.tlb_probe(PAIR_BYTES, TLB_TAG_READ_OFFSET, fallback);
-            self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
-            // Into scratch registers, not the destinations: `pop rax; pop rax` would make an
-            // `ldp` with both registers the same, which is UNPREDICTABLE. The second write wins,
-            // as it does on x86.
-            self.asm.ldp_off(VALUE, SCRATCH_C, SCRATCH_B, 0);
-            self.asm.add_imm(ADDRESS, ADDRESS, 2 * PUSH_POP_SIZE, true);
-            self.store_gpr(RSP, ADDRESS);
-            self.store_gpr(first_reg, VALUE);
-            self.store_gpr(second_reg, SCRATCH_C);
+    }
+
+    /// A pop from the cursor's offset, like `stack_run_push`. The loads go straight to the
+    /// pinned registers.
+    fn stack_run_pop(&mut self, cursor: &mut StackCursor, register: u8) {
+        let Some(host) = pinned_host(register) else {
+            self.finish_held_access(cursor);
+            self.stack_run_load(cursor, VALUE, cursor.offset);
+            self.store_gpr(register, VALUE);
+            return;
+        };
+        match (cursor.held, cursor.host) {
+            // Not twice the same register: `ldp` with both the same is UNPREDICTABLE.
+            (
+                Some(HeldAccess::Load {
+                    register: first,
+                    slot,
+                }),
+                StackHost::Base(base),
+            ) if slot + SLOT == cursor.offset && first != register && !self.ordered_memory => {
+                cursor.held = None;
+                let first = pinned_host(first).expect("only pinned registers are held");
+                self.flush_flags_reading(first);
+                self.flush_flags_reading(host);
+                let offset = (slot - cursor.low) as i32;
+                self.asm
+                    .write_pinned(|asm| asm.ldp_off(first, host, base, offset));
+            }
+            _ => {
+                self.finish_held_access(cursor);
+                cursor.held = Some(HeldAccess::Load {
+                    register,
+                    slot: cursor.offset,
+                });
+            }
         }
-        let pending_on_the_inline_path = self.pending_flags;
-        self.asm.b(done);
-        self.asm.bind(fallback);
-        let first_inlined = self.try_inline(index, rip, second_rip);
-        let second_inlined = self.try_inline(index + 1, second_rip, next_rip);
-        debug_assert!(
-            first_inlined && second_inlined,
-            "push and pop r64 always lower"
-        );
-        debug_assert_eq!(self.pending_flags, pending_on_the_inline_path);
-        self.asm.bind(done);
-        true
+    }
+
+    /// Emits the held access, if any, alone.
+    fn finish_held_access(&mut self, cursor: &mut StackCursor) {
+        match cursor.held.take() {
+            Some(HeldAccess::Store { value, slot }) => self.stack_run_store(cursor, value, slot),
+            Some(HeldAccess::Load { register, slot }) => {
+                let host = pinned_host(register).expect("only pinned registers are held");
+                self.flush_flags_reading(host);
+                self.stack_run_load(cursor, host, slot);
+            }
+            None => {}
+        }
+    }
+
+    fn stack_run_store(&mut self, cursor: &StackCursor, value: u32, slot: i64) {
+        let offset = (slot - cursor.low) as u32;
+        match cursor.host {
+            StackHost::Base(base) if !self.ordered_memory => self.asm.str(value, base, offset),
+            StackHost::Base(base) if offset == 0 => self.asm.stlr(value, base, SLOT as u8),
+            StackHost::Base(base) if self.rcpc2 => {
+                self.asm.stlur(value, base, offset as i64, SLOT as u8)
+            }
+            StackHost::Base(base) => {
+                self.asm.add_imm(SCRATCH_B, base, offset, true);
+                self.asm.stlr(value, SCRATCH_B, SLOT as u8);
+            }
+            StackHost::Sum(address, addend) => {
+                self.asm.str_r(value, address, addend, SLOT as u8);
+            }
+        }
+    }
+
+    /// Loads a slot into `rd`, which may be a pinned register (its flag record flushed).
+    fn stack_run_load(&mut self, cursor: &StackCursor, rd: u32, slot: i64) {
+        let offset = (slot - cursor.low) as u32;
+        let base = match cursor.host {
+            StackHost::Base(base) if !self.ordered_memory => {
+                self.asm.write_pinned(|asm| asm.ldr(rd, base, offset));
+                return;
+            }
+            StackHost::Sum(address, addend) => {
+                self.asm
+                    .write_pinned(|asm| asm.ldr_r(rd, address, addend, SLOT as u8, false));
+                return;
+            }
+            StackHost::Base(base) if offset != 0 && self.rcpc2 => {
+                self.asm
+                    .write_pinned(|asm| asm.ldapur(rd, base, offset as i64, SLOT as u8, false));
+                return;
+            }
+            StackHost::Base(base) if offset != 0 => {
+                self.asm.add_imm(SCRATCH_B, base, offset, true);
+                SCRATCH_B
+            }
+            StackHost::Base(base) => base,
+        };
+        if self.rcpc {
+            self.asm.write_pinned(|asm| asm.ldapr(rd, base, SLOT as u8));
+        } else {
+            self.asm.write_pinned(|asm| asm.ldar(rd, base, SLOT as u8));
+        }
+    }
+
+    /// Brings rsp up to the steps emitted so far.
+    fn apply_stack_offset(&mut self, cursor: &mut StackCursor) {
+        let moved = cursor.offset - cursor.applied;
+        cursor.applied = cursor.offset;
+        if moved != 0 {
+            let rsp = self.gpr_source(RSP, VALUE);
+            self.write_stack_pointer(rsp, moved);
+        }
+    }
+
+    /// rsp = the register `source` + `moved`. Leaves the host flags alone.
+    fn write_stack_pointer(&mut self, source: u32, moved: i64) {
+        let distance = moved.unsigned_abs() as u32;
+        let add = |asm: &mut Asm, rd: u32| {
+            if moved < 0 {
+                asm.sub_imm(rd, source, distance, true);
+            } else {
+                asm.add_imm(rd, source, distance, true);
+            }
+        };
+        match pinned_host(RSP) {
+            Some(host) => {
+                self.flush_flags_reading(host);
+                self.asm.write_pinned(|asm| add(asm, host));
+            }
+            None => {
+                add(&mut self.asm, VALUE);
+                self.store_gpr(RSP, VALUE);
+            }
+        }
+    }
+
+    /// The out-of-line half of `stack_run`: its instructions one by one, from the state the
+    /// generator had at the probe, then back to where the fast path ends. Both ways the same
+    /// instructions update the generator's flag state, so they agree there on the host flags;
+    /// a record that only the fast path wrote to `Cpu` is written here too.
+    fn stack_fallback(&mut self, fallback: StackFallback) {
+        let (inlined, skipped, prepaid) =
+            (self.inlined, self.flag_records_skipped, self.prepaid_insns);
+        self.asm.bind(fallback.entry);
+        #[cfg(jit_profile)]
+        self.profile_begin(None, "stack run fallback");
+        self.pending_flags = fallback.pending_flags;
+        self.live = fallback.live;
+        self.prepaid_insns = fallback.prepaid_insns;
+        self.translations = Default::default();
+        let lanes = core::mem::replace(&mut self.vector_cache.lanes, fallback.lanes);
+        for (step, range) in fallback.rips.windows(2).enumerate() {
+            let index = fallback.index + step;
+            self.current = (index as u32, range[0]);
+            let inline = self.try_inline(index, range[0], range[1]);
+            debug_assert!(inline, "a run's instructions always lower alone");
+            self.slow_path_assumptions
+                .resize(self.slow_paths.len(), Assumptions::default());
+        }
+        if fallback.pending_at_resume.is_none() {
+            self.flush_flags();
+        }
+        self.pending_flags = None;
+        // These lowerings may use the registers as scratch, and nothing at `resume` knows.
+        self.zero_translations();
+        self.asm.b(fallback.resume);
+        debug_assert_eq!(self.live, fallback.live_at_resume);
+        self.vector_cache.lanes = lanes;
+        self.prepaid_insns = prepaid;
+        self.inlined = inlined;
+        self.flag_records_skipped = skipped;
     }
 
     /// swapgs, clac, stac or cli, inline at CPL 0. At any other CPL (or, for cli, CPL > IOPL,
@@ -12860,11 +13163,13 @@ impl<'a> Gen<'a> {
         #[cfg(jit_profile)]
         self.profile_end();
         self.body_offset = (self.asm.here() - self.asm.base()) as u32;
-        let mut paired_with_previous = false;
+        // How many of the next instructions a stack run already lowered.
+        let mut joined_to_run = 0;
         for index in 0..count {
             #[cfg(jit_profile)]
             self.profile_end();
-            if core::mem::take(&mut paired_with_previous) {
+            if joined_to_run > 0 {
+                joined_to_run -= 1;
                 #[cfg(jit_profile)]
                 self.profile.joined_previous(index);
                 continue;
@@ -12893,15 +13198,18 @@ impl<'a> Gen<'a> {
                     self.vector_cache.clear();
                 }
             }
-            // Not into a join: the second instruction has other ways in.
-            if index + 1 < count && !self.plan.joins[index + 1] {
-                let after_pair = blocks::next_rip(self.insns, rips, index + 1);
-                if self.try_stack_pair(index, rip, next_rip, after_pair) {
-                    // push and pop: general registers and the stack only.
-                    self.after_instruction(index, 2);
-                    paired_with_previous = true;
-                    continue;
-                }
+            if let Some(run) = stack_run::stack_run(self.insns, &self.plan, index) {
+                let mut run_rips = rips[index..index + run.instructions].to_vec();
+                run_rips.push(blocks::next_rip(
+                    self.insns,
+                    rips,
+                    index + run.instructions - 1,
+                ));
+                self.stack_run(index, run, run_rips);
+                // General registers and the stack only, and no slow path of its own.
+                self.after_instruction(index, run.instructions);
+                joined_to_run = run.instructions - 1;
+                continue;
             }
             self.current = (index as u32, rip);
             let inline = self.try_inline(index, rip, next_rip);
@@ -12999,7 +13307,7 @@ fn keeps_pending_flags(insn: &Insn) -> bool {
         0xc1 | 0xd1 | 0xd3 => insn.md == MODRM_MOD_REGISTER && !matches!(group_row, 2 | 3),
         // inc, dec
         0xfe | 0xff => group_row <= 1,
-        0x88..=0x8b | 0x8d | 0xb0..=0xbf | 0x50..=0x5f | 0x63 | 0x90 => true,
+        0x88..=0x8b | 0x8d | 0xb0..=0xbf | 0x50..=0x5f | 0x63 | 0x68 | 0x6a | 0x90 => true,
         0xc6 | 0xc7 => group_row == 0,
         0x1b6 | 0x1b7 | 0x1be | 0x1bf => true,
         0x70..=0x7f | 0x180..=0x18f => true,

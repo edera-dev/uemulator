@@ -135,7 +135,7 @@ impl BlockProfile {
         }
     }
 
-    /// Instruction `insn` was compiled into the span before it (`Gen::try_stack_pair`).
+    /// Instruction `insn` was compiled into the span before it (`Gen::stack_run`).
     pub fn joined_previous(&mut self, insn: usize) {
         if let Some(last) = self.spans.last() {
             let (counter, at) = (last.counter, last.end);
