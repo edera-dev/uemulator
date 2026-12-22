@@ -167,6 +167,7 @@ pub(super) fn with_ordered_fallbacks(mut test: impl FnMut(&str)) {
             rcpc: true,
             rcpc2: true,
             lse2: true,
+            ..WithoutFeatures::NONE
         };
         for without in [
             WithoutFeatures::NONE,
@@ -188,6 +189,26 @@ pub(super) fn with_ordered_fallbacks(mut test: impl FnMut(&str)) {
     }
     #[cfg(not(all(feature = "jit", target_arch = "aarch64")))]
     test("");
+}
+
+/// Runs `test` with this thread's aarch64 blocks compiled as for a host without FEAT_CSSC, which
+/// the machines the tests run on may all have.
+pub(super) fn without_bit_count_instructions<T>(test: impl FnOnce() -> T) -> T {
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    {
+        use super::arch::{WITHOUT_FEATURES, WithoutFeatures};
+        WITHOUT_FEATURES.with(|cell| {
+            cell.set(WithoutFeatures {
+                cssc: true,
+                ..WithoutFeatures::NONE
+            })
+        });
+        let result = test();
+        WITHOUT_FEATURES.with(|cell| cell.set(WithoutFeatures::NONE));
+        result
+    }
+    #[cfg(not(all(feature = "jit", target_arch = "aarch64")))]
+    test()
 }
 
 /// Both engines agree and the snippet runs to its `hlt`.

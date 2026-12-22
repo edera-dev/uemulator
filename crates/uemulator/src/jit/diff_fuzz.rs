@@ -20,7 +20,7 @@
 //! A failure is reduced to the items that matter and printed as bytes, a register file and the
 //! difference (disassemble with `objdump -D -b binary -m i386:x86-64`).
 
-use super::diff_tests::{Rng, fault};
+use super::diff_tests::{Rng, fault, without_bit_count_instructions};
 use crate::cpu::cet::{CET_SH_STK_EN, CR4_CET};
 use crate::cpu::decode::{self, CodeMode, DecodeErr};
 use crate::cpu::exception::{
@@ -100,6 +100,8 @@ struct Config {
     floats: bool,
     /// Both engines order guest accesses as they do with several vCPUs (`Cpu::ordered_memory`).
     ordered: bool,
+    /// Mostly instructions that write, keep or read flags (`Generator::flag_instruction`).
+    flags: bool,
 }
 
 const CONFIGS: [Config; 10] = {
@@ -111,6 +113,7 @@ const CONFIGS: [Config; 10] = {
         vectors: false,
         floats: false,
         ordered: false,
+        flags: false,
     };
     [
         PLAIN,
@@ -709,6 +712,130 @@ impl Generator<'_> {
         })
     }
 
+    /// What the general mix has little or nothing of: chains that carry through CF and OF
+    /// (`adcx`, `adox`, `adc`, `sbb`, around `inc`, `dec` and `mulx`), bit tests, shifts and
+    /// rotates by counts that are often 0, narrow operands, and readers of single flags.
+    fn flag_instruction(&mut self) -> Option<Vec<u8>> {
+        const WORD: &[u8] = &[0x66];
+        const REP: &[u8] = &[0xf3];
+        const MEMORY_PERCENT: u64 = 20;
+        let word: &[u8] = if self.chance(20) { WORD } else { &[] };
+        let reg = self.register();
+        match self.rng.below(100) {
+            0..=17 => {
+                let prefix = if self.chance(50) { WORD } else { REP };
+                self.legacy_encoded(prefix, &[0x0f, 0x38, 0xf6], reg, 70, MEMORY_PERCENT)
+            }
+            18..=20 => self.vex(2, 0xf6, 3, reg, Some(false), MEMORY_PERCENT),
+            21..=30 => {
+                // adc and sbb, half of them of a register with itself or an immediate
+                let subtract = self.rng.below(2) as u8 * 8;
+                match self.rng.below(4) {
+                    0 => {
+                        let operand = [0x11 | subtract, 0xc0 | ((reg & 7) * 9)];
+                        if reg >= 8 {
+                            Some([&[0x4d][..], &operand].concat())
+                        } else {
+                            Some(operand.to_vec())
+                        }
+                    }
+                    1 => {
+                        let opcode = *self.rng.pick(&[0x80u8, 0x81, 0x83]);
+                        self.legacy_encoded(
+                            word,
+                            &[opcode],
+                            2 | (subtract >> 3),
+                            50,
+                            MEMORY_PERCENT,
+                        )
+                    }
+                    _ => {
+                        let opcode = 0x10 | subtract | self.rng.below(4) as u8;
+                        self.legacy_encoded(word, &[opcode], reg, 50, MEMORY_PERCENT)
+                    }
+                }
+            }
+            31..=39 => {
+                let opcode = *self.rng.pick(&[0xa3u8, 0xa3, 0xab, 0xb3, 0xbb]);
+                self.legacy_encoded(word, &[0x0f, opcode], reg, 50, MEMORY_PERCENT)
+            }
+            40..=44 => {
+                let operation = 4 + self.rng.below(4) as u8;
+                self.legacy_encoded(word, &[0x0f, 0xba], operation, 50, MEMORY_PERCENT)
+            }
+            45..=56 => {
+                // By cl, half the time right after cl is given a count, mostly one that is 0 once
+                // masked to 5 or 6 bits, or 0 modulo the width of a narrow operand.
+                let mut code = Vec::new();
+                if self.chance(50) && self.roles.data.contains(&1) {
+                    let count = match self.rng.below(4) {
+                        0 | 1 => *self.rng.pick(&[0u8, 0x20, 0x40, 0x80]),
+                        2 => *self.rng.pick(&[1u8, 8, 9, 16, 17, 31, 63]),
+                        _ => self.rng.next() as u8,
+                    };
+                    code.extend([0xb1, count]);
+                }
+                let shift = if self.chance(15) {
+                    let opcode = *self.rng.pick(&[0xa5u8, 0xad]);
+                    self.legacy_encoded(word, &[0x0f, opcode], reg, 50, MEMORY_PERCENT)?
+                } else {
+                    let opcode = 0xd2 | self.rng.below(2) as u8;
+                    let operation = self.rng.below(8) as u8;
+                    self.legacy_encoded(word, &[opcode], operation, 50, MEMORY_PERCENT)?
+                };
+                code.extend(shift);
+                Some(code)
+            }
+            57..=66 => {
+                // by a constant, narrow ones first
+                let opcode = *self.rng.pick(&[0xc0u8, 0xd0, 0xc0, 0xc1, 0xd1]);
+                let operation = self.rng.below(8) as u8;
+                self.legacy_encoded(word, &[opcode], operation, 50, MEMORY_PERCENT)
+            }
+            67..=74 => {
+                let opcode = *self
+                    .rng
+                    .pick(&[0x38u8, 0x39, 0x3a, 0x3b, 0x84, 0x85, 0x28, 0x02, 0x22]);
+                self.legacy_encoded(word, &[opcode], reg, 40, 40)
+            }
+            75..=79 => {
+                let opcode = *self.rng.pick(&[0x80u8, 0x81, 0x83]);
+                self.legacy_encoded(word, &[opcode], 7, 40, 40)
+            }
+            80..=84 => {
+                let opcode = 0xfe | self.rng.below(2) as u8;
+                let operation = self.rng.below(2) as u8;
+                self.legacy_encoded(word, &[opcode], operation, 50, MEMORY_PERCENT)
+            }
+            85..=90 => {
+                // imul, bsf/tzcnt, bsr/lzcnt, popcnt, neg and mul
+                let (repeat, opcode): (&[u8], &[u8]) = *self.rng.pick(&[
+                    (&[][..], &[0x0f, 0xaf][..]),
+                    (&[], &[0x0f, 0xbc]),
+                    (REP, &[0x0f, 0xbc]),
+                    (&[], &[0x0f, 0xbd]),
+                    (REP, &[0x0f, 0xbd]),
+                    (REP, &[0x0f, 0xb8]),
+                    (&[], &[0xf7]),
+                ]);
+                let reg = match opcode {
+                    [0xf7] => 3 + self.rng.below(3) as u8,
+                    _ => reg,
+                };
+                let prefixes = [word, repeat].concat();
+                self.legacy_encoded(&prefixes, opcode, reg, 50, MEMORY_PERCENT)
+            }
+            91..=97 => {
+                let opcode = *self.rng.pick(&[0x40u8, 0x90]) | self.rng.below(16) as u8;
+                self.legacy_encoded(word, &[0x0f, opcode], reg, 50, MEMORY_PERCENT)
+            }
+            // cmc, clc, stc, sahf, lahf, pushf
+            _ => Some(vec![
+                *self.rng.pick(&[0xf5u8, 0xf8, 0xf9, 0x9e, 0x9f, 0x9c]),
+            ]),
+        }
+    }
+
     /// `pushf`, an edit of the image, `popf`: the ways DF and AC change besides cld/std and
     /// stac/clac. TF and IF stay clear.
     fn popf_edit(&mut self) -> Vec<u8> {
@@ -937,6 +1064,12 @@ impl Generator<'_> {
                     2 | 3 => vec![0x0f, 0x01, 0xca],
                     _ => self.popf_edit(),
                 };
+            }
+            if self.config.flags && self.chance(75) {
+                match self.flag_instruction() {
+                    Some(bytes) => return bytes,
+                    None => continue,
+                }
             }
             let made = match self.rng.below(100) {
                 0..=74 => self.integer(),
@@ -1877,12 +2010,43 @@ fn programs_with_ordered_memory() {
     }
 }
 
+#[test]
+fn programs_of_flag_instructions() {
+    const VECTORS_AT_BOTH_PRIVILEGES: usize = 2;
+    for config in [CONFIGS[0], CONFIGS[VECTORS_AT_BOTH_PRIVILEGES]] {
+        check_config(Config {
+            flags: true,
+            ..config
+        });
+    }
+}
+
+#[test]
+fn programs_of_flag_instructions_without_bit_count_instructions() {
+    without_bit_count_instructions(|| {
+        check_config(Config {
+            flags: true,
+            ..CONFIGS[0]
+        })
+    });
+}
+
 /// Runs until `UEMULATOR_FUZZ_SECONDS` have passed, from `UEMULATOR_FUZZ_SEED` on (in millions),
 /// printing every failure; `UEMULATOR_FUZZ_CONFIG` keeps to one of `CONFIGS`, and
-/// `UEMULATOR_FUZZ_ORDERED=1` sets `Config::ordered` in all of them.
+/// `UEMULATOR_FUZZ_ORDERED=1` and `UEMULATOR_FUZZ_FLAGS=1` set `Config::ordered` and
+/// `Config::flags` in all of them. `UEMULATOR_FUZZ_WITHOUT_CSSC=1` is for
+/// `without_bit_count_instructions`.
 #[test]
 #[ignore = "runs for as long as UEMULATOR_FUZZ_SECONDS says"]
 fn hunt() {
+    if std::env::var("UEMULATOR_FUZZ_WITHOUT_CSSC").is_ok_and(|value| value != "0") {
+        without_bit_count_instructions(run_hunt);
+    } else {
+        run_hunt();
+    }
+}
+
+fn run_hunt() {
     const SEEDS_PER_START: u64 = 1_000_000;
     const DEFAULT_SECONDS: u64 = 60;
     const MAX_FAILURES: usize = 12;
@@ -1890,6 +2054,7 @@ fn hunt() {
     let seconds: u64 = setting("UEMULATOR_FUZZ_SECONDS").unwrap_or(DEFAULT_SECONDS);
     let only: Option<usize> = setting("UEMULATOR_FUZZ_CONFIG").map(|config: u64| config as usize);
     let ordered = setting("UEMULATOR_FUZZ_ORDERED").is_some_and(|value| value != 0);
+    let flags = setting("UEMULATOR_FUZZ_FLAGS").is_some_and(|value| value != 0);
     let mut seed = setting("UEMULATOR_FUZZ_SEED").unwrap_or(0) * SEEDS_PER_START;
     let _guard = super::serialize_jit_tests();
     let started = std::time::Instant::now();
@@ -1898,7 +2063,11 @@ fn hunt() {
     let first = seed;
     'hunt: loop {
         for (index, &config) in CONFIGS.iter().enumerate() {
-            let config = Config { ordered, ..config };
+            let config = Config {
+                ordered,
+                flags,
+                ..config
+            };
             if only.is_some_and(|only| only != index) {
                 continue;
             }

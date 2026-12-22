@@ -9,8 +9,8 @@ use super::a64::{self, Asm, NOP_WORD};
 use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::emit::{
     ADDRESS, CALL_TARGET, CPU, FLUSH_SCRATCH, Gen, ICOUNT, ICOUNT_SIGN_BIT, PAGE_BASE,
-    PINNED_HOSTS, SAVED_EXTRA, SLOW_INFO, SLOW_RESULT, TLB_BASE, VALUE, host_has_lse,
-    host_has_lse2, host_has_rcpc, host_has_rcpc2,
+    PINNED_HOSTS, SAVED_EXTRA, SLOW_INFO, SLOW_RESULT, TLB_BASE, VALUE, host_has_cssc,
+    host_has_lse, host_has_lse2, host_has_rcpc, host_has_rcpc2,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -1234,6 +1234,7 @@ pub(crate) struct WithoutFeatures {
     pub rcpc: bool,
     pub rcpc2: bool,
     pub lse2: bool,
+    pub cssc: bool,
 }
 
 #[cfg(test)]
@@ -1242,6 +1243,7 @@ impl WithoutFeatures {
         rcpc: false,
         rcpc2: false,
         lse2: false,
+        cssc: false,
     };
 }
 
@@ -1272,12 +1274,14 @@ pub(crate) fn compile_block(
         generator.rcpc2 = ordered && host_has_rcpc2();
         generator.lse2 = ordered && host_has_lse2();
         generator.lse = ordered && host_has_lse() && !exclusive_loops;
+        generator.cssc = host_has_cssc();
         #[cfg(test)]
         {
             let without = WITHOUT_FEATURES.with(|without| without.get());
             generator.rcpc &= !without.rcpc;
             generator.rcpc2 &= !without.rcpc2;
             generator.lse2 &= !without.lse2;
+            generator.cssc &= !without.cssc;
         }
         generator.shadow_stack = shadow_stack;
         generator.host_float = host_float;

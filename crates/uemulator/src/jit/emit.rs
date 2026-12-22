@@ -2276,6 +2276,8 @@ pub(crate) struct Gen<'a> {
     pub rcpc: bool,
     /// Ordered accesses take an offset (`host_has_rcpc2`).
     pub rcpc2: bool,
+    /// Bits are counted in general registers (`host_has_cssc`).
+    pub cssc: bool,
     /// Misaligned ordered accesses within a 16-byte granule stay inline (`host_has_lse2`).
     pub lse2: bool,
     /// Ordered read-modify-writes are single LSE atomics instead of exclusive load/store loops
@@ -2383,6 +2385,7 @@ impl<'a> Gen<'a> {
             ordered_memory: false,
             rcpc: false,
             rcpc2: false,
+            cssc: false,
             lse2: false,
             lse: false,
             host_float: false,
@@ -9490,7 +9493,7 @@ impl<'a> Gen<'a> {
 
     /// `rd` = the number of zeros below the lowest one of `rn`.
     fn count_trailing_zeros(&mut self, rd: u32, rn: u32, is64: bool) {
-        if host_has_cssc() {
+        if self.cssc {
             self.asm.write_pinned(|asm| asm.ctz(rd, rn, is64));
         } else {
             self.asm.rbit(0, rn, is64);
@@ -9594,7 +9597,7 @@ impl<'a> Gen<'a> {
             let is64 = insn.opsize == 8;
             let source = self.count_source(insn, next_rip, insn_index, rip);
             self.pending_flags = None;
-            if host_has_cssc() {
+            if self.cssc {
                 self.asm.write_pinned(|asm| asm.cnt(dst, source, is64));
             } else {
                 if is64 {
