@@ -46,10 +46,10 @@ pub(super) const UNSCALED_WINDOW_MAX: usize = 65535;
 pub(super) const RECEIVE_WINDOW_MAX: usize = 1 << 20;
 /// Our shift: large enough for `RECEIVE_WINDOW_MAX` in 16 bits.
 pub(super) const RECEIVE_WINDOW_SHIFT: u8 = 5;
-/// The receive windows of all connections come out of this until each is down to
-/// `UNSCALED_WINDOW_MAX`, so a guest with a thousand connections to servers that read nothing
-/// cannot make the host buffer a gibibyte.
-const RECEIVE_WINDOW_BUDGET: usize = 64 << 20;
+/// The receive windows of all connections come out of this. A new one always gets
+/// `UNSCALED_WINDOW_MAX`, even when nothing is left, so `MAX_TCP_FLOWS` connections to servers
+/// that read nothing can make the host buffer 64 MiB more, not a gibibyte.
+pub(super) const RECEIVE_WINDOW_BUDGET: usize = 64 << 20;
 /// Most remote data in flight to the guest on one connection, however large a window it
 /// advertises (Linux grows its to 6 MiB, and a hostile guest can claim a gibibyte).
 pub(super) const SEND_WINDOW_MAX: usize = 1 << 20;
@@ -82,9 +82,12 @@ pub(super) fn advertised_window(limit: usize, buffered: usize, shift: u8) -> u16
     (limit.saturating_sub(buffered) >> shift).min(UNSCALED_WINDOW_MAX) as u16
 }
 
-/// The receive window of a new connection that scales, with `flows` others alive.
-fn receive_window(flows: usize) -> usize {
-    (RECEIVE_WINDOW_BUDGET / (flows + 1)).clamp(UNSCALED_WINDOW_MAX, RECEIVE_WINDOW_MAX)
+/// The receive window of a new connection that scales, when the others hold `in_use`. A share of
+/// what is left rather than all of it, so the windows get smaller gradually.
+fn receive_window(in_use: usize) -> usize {
+    const SHARE: usize = 8;
+    (RECEIVE_WINDOW_BUDGET.saturating_sub(in_use) / SHARE)
+        .clamp(UNSCALED_WINDOW_MAX, RECEIVE_WINDOW_MAX)
 }
 
 /// What the guest's SYN settles about a connection.
@@ -359,14 +362,27 @@ impl TcpFlow {
         self.retransmit_due = true;
     }
 
-    fn grow_send_limit(&mut self, acknowledged: usize) {
+    #[cfg(test)]
+    pub(super) fn set_congestion_avoidance(&mut self, limit: usize) {
+        self.send_limit = limit;
+        self.slow_start_until = limit;
+        self.limit_reached = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn send_limit(&self) -> usize {
+        self.send_limit
+    }
+
+    pub(super) fn grow_send_limit(&mut self, acknowledged: usize) {
         if self.recover.is_some() || !self.limit_reached {
             return;
         }
         let growth = if self.send_limit < self.slow_start_until {
             acknowledged
         } else {
-            acknowledged * LARGE_SEGMENT_DATA_MAX / self.send_limit
+            // The product does not fit the 32-bit `usize` of the web build.
+            (acknowledged as u64 * LARGE_SEGMENT_DATA_MAX as u64 / self.send_limit as u64) as usize
         };
         self.send_limit = (self.send_limit + growth).min(SEND_WINDOW_MAX);
     }
@@ -428,6 +444,12 @@ impl TcpFlows {
         let flow = self.flows.remove(key)?;
         self.by_stream.remove(&flow.stream);
         Some(flow)
+    }
+
+    /// The receive window for a connection at `key`: what an earlier SYN there got is free again.
+    fn receive_window_for(&self, key: &FlowKey) -> usize {
+        let others = self.flows.iter().filter(|(other, _)| *other != key);
+        receive_window(others.map(|(_, flow)| flow.receive_window).sum())
     }
 
     fn least_recent(&self) -> Option<FlowKey> {
@@ -591,7 +613,12 @@ impl Gateway {
             remote_ip: ip.dst,
             remote_port: segment.dport,
         };
-        let receive_window = receive_window(self.tcp.flows.len());
+        // Only a SYN settles it, and adding up a thousand flows for every segment is not free.
+        let receive_window = if segment.flags & SYN != 0 {
+            self.tcp.receive_window_for(&key)
+        } else {
+            0
+        };
         let Some(flow) = self.tcp.flows.get_mut(&key) else {
             if segment.flags & SYN == 0 || segment.flags & (ACK | RST) != 0 {
                 self.send_reset(ip, &segment);
