@@ -2101,6 +2101,21 @@ fn conversions_that_round_out_of_the_integer_match_the_interpreter() {
     }
 }
 
+/// A compare writes eflags itself, and leaves the size of the record it retires alone:
+/// `flags::compute` works out the operand's sign bit before it looks at the record's kind, which
+/// overflows for a size of 0.
+#[test]
+fn a_compare_leaves_a_real_operand_size_in_the_flag_record() {
+    // cmp ecx, ecx; ucomisd xmm1, xmm2; hlt
+    let result =
+        super::diff_tests::check_with(&[0x39, 0xc9, 0x66, 0x0f, 0x2e, 0xca, 0xf4], |harness| {
+            fill(harness, Operands::Ordinary, false, 0, MXCSRS[0])
+        });
+    if let Some((jitted, _)) = &result.jit {
+        assert!([1, 2, 4, 8].contains(&jitted.cpu.lazy_size));
+    }
+}
+
 /// cvtsi2sd and cvtsi2ss (from rcx: the TLB warm-up loads rax) at the edge of exactness: 2^53
 /// and 2^24 convert exactly, one more does not (and raises the precision flag), whatever the
 /// sign. And ucomisd and comiss with a NaN, denormal or infinite first operand.

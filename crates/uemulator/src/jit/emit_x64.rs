@@ -6293,9 +6293,10 @@ impl<'a> Gen<'a> {
                 self.a.alu_ri(AND, SCRATCH_C, !ARITH as i32, true);
                 self.a.alu_rr(OR, SCRATCH_C, VALUE, true);
                 self.a.st(mem(CPU, EFLAGS), SCRATCH_C, 8);
-                // `LazyFlagsOp::Eflags` with no size: the flags are the ones in `Cpu::eflags`.
-                const _: () = assert!(LazyFlagsOp::Eflags as u8 == 0);
-                self.a.st_imm16(mem(CPU, LAZY_OP), 0);
+                // The flags are the ones in `Cpu::eflags`. The size byte above the op stays, as
+                // `flags::compute` wants a real one for any record.
+                self.a.mov_imm(VALUE, LazyFlagsOp::Eflags as u64);
+                self.a.st(mem(CPU, LAZY_OP), VALUE, 1);
             }
             ScalarFloatOp::ToInteger { truncate } => {
                 let opcode = if truncate {

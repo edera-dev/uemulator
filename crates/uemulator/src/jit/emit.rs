@@ -11617,8 +11617,9 @@ impl<'a> Gen<'a> {
                 self.and_constant(SCRATCH_C, SCRATCH_C, !ARITH);
                 self.asm.orr(SCRATCH_C, SCRATCH_C, VALUE, true);
                 self.asm.str(SCRATCH_C, CPU, EFLAGS_OFFSET);
-                // `LazyFlagsOp::Eflags` (0): the flags are the ones in `Cpu::eflags`.
-                self.asm.strh(XZR, CPU, LAZY_OP_OFFSET);
+                // `LazyFlagsOp::Eflags` (0): the flags are the ones in `Cpu::eflags`. The size
+                // byte above it stays, as `flags::compute` wants a real one for any record.
+                self.asm.strb(XZR, CPU, LAZY_OP_OFFSET);
                 live = Some(LiveFlags {
                     kind: FlagKind::FloatCompare,
                 });

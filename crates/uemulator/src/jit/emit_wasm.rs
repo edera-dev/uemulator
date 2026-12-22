@@ -3119,11 +3119,12 @@ impl<'a> Gen<'a> {
                     .op(op::I64_SHL)
                     .op(op::I64_OR)
                     .mem(op::I64_STORE, EFLAGS);
-                // `lazy_op` `Eflags` and `lazy_size` zero: the flags are the ones in eflags
+                // The flags are the ones in eflags. The size byte above the op stays, as
+                // `flags::compute` wants a real one for any record.
                 self.c
                     .local_get(CPU)
-                    .i32_const(LazyFlagsOp::Eflags as i32)
-                    .mem(op::I32_STORE16, LAZY_OP);
+                    .i64_const(LazyFlagsOp::Eflags as i64)
+                    .mem(op::I64_STORE8, LAZY_OP);
             }
             ScalarFloatOp::ToInteger { truncate } => {
                 self.push_float(VALUE, double);
