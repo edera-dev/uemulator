@@ -2,7 +2,7 @@
 """Times two or more uemulator builds against each other on the guest image.py built, interleaved,
 and prints a Markdown table of each row's median, with every build's ratio to the first.
 
-    hack/perf/tcg/ab.py [--rounds 5] [--only a,b] [--counters] [--json FILE] NAME=BINARY NAME=BINARY...
+    hack/perf/tcg/ab.py [--rounds 5] [--only a,b] [--counters] [--random-layout] [--json FILE] NAME=BINARY NAME=BINARY...
 
 Rows, timing and result checks are run.py's. The order of the builds rotates every round, so a
 host that slows down over a run does not always slow the same build. The `range` columns are
@@ -12,7 +12,10 @@ Four copies of one binary, six rounds each on a quiet M5 Max: medians up to 5% a
 rounds' cycles 1 to 3%, and the lowest instruction counts 0.03%. Two rounds of times say nothing.
 
 Every boot has the guest at the same addresses (run.py's FIXED_LAYOUT), so run.py's times, with them
-random, are not comparable with these.
+random, are not comparable with these. --random-layout leaves them random, as a user's guest has them.
+Use it for what a row costs in practice and for the shell rows: at the fixed addresses the stack and a
+libc data page share a soft TLB slot in every process, which multiplied shell-builtins' time by 12
+before 7c8dbe0.
 
 --counters (macOS) adds tables of the host instructions and cycles the emulator retired in each row,
 in billions. The instructions hold on a busy machine, but they are not exact: the guest's clock is the
@@ -54,13 +57,14 @@ def main():
     parser.add_argument("--only", default="")
     parser.add_argument("--json")
     parser.add_argument("--counters", action="store_true")
+    parser.add_argument("--random-layout", action="store_true")
     parser.add_argument("builds", nargs="+", metavar="NAME=BINARY")
     args = parser.parse_args()
     builds = [build.split("=", 1) for build in args.builds]
     if len(builds) < 2 or any(len(build) != 2 for build in builds):
         parser.error("give at least two NAME=BINARY")
 
-    base = f"console=ttyS0 quiet {bench.FIXED_LAYOUT}"
+    base = "console=ttyS0 quiet" + ("" if args.random_layout else f" {bench.FIXED_LAYOUT}")
     suite = f"{base} bench.mode=all bench.ia32cap={bench.IA32CAP}" + (f" bench.only={args.only}" if args.only else "")
     samples = {name: {} for name, _ in builds}
     instructions, cycles = ({name: {} for name, _ in builds} for _ in range(2))

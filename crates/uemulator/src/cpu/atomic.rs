@@ -122,14 +122,19 @@ pub(crate) unsafe fn load_u128(host: *const u8) -> u128 {
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let value: core::arch::x86_64::__m128i;
+        // xmm0 by name and through memory: the UEFI target is soft-float, where `asm!` takes no
+        // `xmm_reg` operand, though the processor has SSE2 on. Any call may clobber xmm0, so
+        // generated code never keeps a value in it across a helper.
+        let mut value = 0u128;
         core::arch::asm!(
-            "movdqa {value}, xmmword ptr [{host}]",
-            value = out(xmm_reg) value,
+            "movdqa xmm0, xmmword ptr [{host}]",
+            "movdqu xmmword ptr [{value}], xmm0",
+            value = in(reg) &mut value,
             host = in(reg) host,
-            options(nostack, preserves_flags, readonly),
+            out("xmm0") _,
+            options(nostack, preserves_flags),
         );
-        core::mem::transmute(value)
+        value
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     unsafe {
@@ -156,11 +161,12 @@ pub(crate) unsafe fn store_u128(host: *mut u8, value: u128) {
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let value: core::arch::x86_64::__m128i = core::mem::transmute(value);
         core::arch::asm!(
-            "movdqa xmmword ptr [{host}], {value}",
-            value = in(xmm_reg) value,
+            "movdqu xmm0, xmmword ptr [{value}]",
+            "movdqa xmmword ptr [{host}], xmm0",
+            value = in(reg) &value,
             host = in(reg) host,
+            out("xmm0") _,
             options(nostack, preserves_flags),
         );
     }
