@@ -947,10 +947,11 @@ impl Devices {
         self.links = None;
     }
 
-    /// Waits until the disks' workers are idle. The tick after it completes what they ran, so a
-    /// snapshot finds no request between the rings and the disk.
+    /// Ends the disks' workers, once they have run what they were given. The tick after it
+    /// completes that, and whatever it sends to a disk itself (deferred doorbells) runs in place,
+    /// so a snapshot finds no request between the rings and the disk.
     pub fn settle_disks(&mut self) {
-        self.pci.settle_disks();
+        self.pci.set_disk_notifier(None);
     }
 
     /// What vCPU `cpu` would be woken by, as `ATTENTION_*` device bits: an INIT or start-up IPI,
@@ -4177,6 +4178,7 @@ mod tests {
     fn threaded_disk(
         disk: Disk,
         cpus: usize,
+        deferred_kicks: bool,
     ) -> (
         handle::DevHandle,
         Arc<crate::cpu::vcpus::VcpuLinks>,
@@ -4191,6 +4193,7 @@ mod tests {
             DevConfig {
                 disks: vec![disk],
                 cpus,
+                deferred_kicks,
                 ..Default::default()
             },
         );
@@ -4251,7 +4254,7 @@ mod tests {
         use std::time::{Duration, Instant};
         const FAR_LONGER_THAN_A_WAKE_UP: Duration = Duration::from_secs(20);
         let (disk, gate, _log) = disk_port::tests::gated_disk(4096);
-        let (handle, links, mut ram) = threaded_disk(disk, 2);
+        let (handle, links, mut ram) = threaded_disk(disk, 2, false);
         links.register_device_thread();
         handle.lock().mmio_write(
             MMIO_BASE + virtio::NOTIFY_OFFSET,
@@ -4283,7 +4286,7 @@ mod tests {
     #[test]
     fn settling_the_disks_and_one_tick_complete_every_request() {
         let (disk, gate, _log) = disk_port::tests::gated_disk(4096);
-        let (handle, _links, mut ram) = threaded_disk(disk, 2);
+        let (handle, _links, mut ram) = threaded_disk(disk, 2, false);
         handle.lock().mmio_write(
             MMIO_BASE + virtio::NOTIFY_OFFSET,
             2,
@@ -4297,9 +4300,46 @@ mod tests {
         handle.lock().detach_links();
     }
 
+    /// A request that first reaches the disk after the disks were settled, as from the run's last
+    /// tick, has no later one to be completed by.
+    #[test]
+    fn a_flush_after_the_disks_were_settled_completes_in_place() {
+        let (disk, gate, _log) = disk_port::tests::gated_disk(4096);
+        let (handle, _links, mut ram) = threaded_disk(disk, 2, false);
+        handle.lock().settle_disks();
+        gate.send(()).unwrap();
+        handle.lock().mmio_write(
+            MMIO_BASE + virtio::NOTIFY_OFFSET,
+            2,
+            0,
+            &mut test_mem(&mut ram),
+        );
+        assert_eq!(ram[REQUEST_STATUS as usize], 0);
+        handle.lock().detach_links();
+    }
+
+    /// `MachineConfig::deferred_device_kicks` promises that the disk is only called from the
+    /// thread that runs the devices.
+    #[test]
+    fn deferred_kicks_keep_a_flush_on_the_device_thread() {
+        let (disk, gate, _log) = disk_port::tests::gated_disk(4096);
+        let (handle, _links, mut ram) = threaded_disk(disk, 2, true);
+        handle.lock().mmio_write(
+            MMIO_BASE + virtio::NOTIFY_OFFSET,
+            2,
+            0,
+            &mut test_mem(&mut ram),
+        );
+        assert_eq!(ram[REQUEST_STATUS as usize], NOT_ANSWERED);
+        gate.send(()).unwrap();
+        handle.lock().tick(0, &mut test_mem(&mut ram));
+        assert_eq!(ram[REQUEST_STATUS as usize], 0);
+        handle.lock().detach_links();
+    }
+
     #[test]
     fn a_disk_doorbell_leaves_the_device_thread_asleep_and_its_registers_wake_it() {
-        let (handle, links, mut ram) = threaded_disk(Disk::memory(vec![0; 4096]), 1);
+        let (handle, links, mut ram) = threaded_disk(Disk::memory(vec![0; 4096]), 1, false);
         links.set_device_sleeping();
         let mut write = |offset, value| {
             let mut mem = test_mem(&mut ram);
