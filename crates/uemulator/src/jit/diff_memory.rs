@@ -1090,7 +1090,7 @@ non_canonical_stack_tests! {
 /// A return after its page was remapped between the call and the ret. The page at `CALLER`
 /// calls `CALLEE` twice; the second time the callee points `CALLER`'s entry at
 /// `REMAPPED_CALLER`, a copy whose continuation adds `REMAPPED_STEP` to r8 instead of 1, and
-/// flushes. The first round linked the call's return-stack landing (`Gen::return_landing`) to
+/// flushes. The first round linked the call's return-ring landing (`Gen::return_landing`) to
 /// the old continuation and put it in the jump cache; the ret must take neither.
 fn return_after_remap(callee: &[u8]) {
     const CALLER: u64 = SCRATCH + 0x1000;

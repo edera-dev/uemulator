@@ -43,13 +43,13 @@ pub(crate) enum Transition {
     /// Fixed exits that reached the chain stub, by where they go.
     StubSamePage,
     StubCrossPage,
-    /// Indirect exits that missed the return stack (aarch64) and went to the chain stub.
+    /// Indirect exits that missed the return ring (aarch64) and went to the chain stub.
     StubIndirect,
     /// The stub found the successor and jumped into it.
     StubHit,
     /// The stub left for the run loop: deadline, exit request, exec TLB or jump cache miss.
     StubMiss,
-    /// A ret that matched the return stack (aarch64 only).
+    /// A ret that matched its return-ring entry (aarch64 only).
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     ReturnStackHit,
     /// Blocks the run loop entered (`Cpu::step_block`): every chain starts with one.

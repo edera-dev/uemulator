@@ -1177,8 +1177,8 @@ impl Cpu {
             let addend = (self.ram_base + page).wrapping_sub(linear_page);
             // The tag lets ordinary reads through as well, which this walk allowed: a
             // shadow-stack page of this privilege with no protection key restriction. The exec
-            // entry stays if it is the same translation, since both entries of a slot must
-            // hold one page.
+            // entry stays if it is the same translation: `fill_tlb` sets the per-slot bits for
+            // this page alone.
             let data = TlbEntry {
                 tag: linear_page | TLB_TAG_SHADOW_STACK,
                 addend,

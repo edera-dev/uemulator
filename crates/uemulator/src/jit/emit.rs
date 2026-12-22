@@ -20,12 +20,13 @@
 //!   and x17 r8..r15. They are never scratch: block code may write them only through
 //!   `store_gpr`/`write_reg`, and reaches Rust only through a `Stub`, which stores them to
 //!   `Cpu::gpr` and loads them back around the helper.
-//! - x0..x7, x16 and x30 are scratch: x0/x1 are the ALU operands and the helper
-//!   argument/return registers, `ADDRESS` (x2) the guest linear address being accessed,
-//!   `SCRATCH_A..C` (x3..x5) temporaries of address arithmetic and the TLB probe, `VALUE` (x6)
-//!   the value moved by mov-style instructions, `SAVED_EXTRA` (x7) one an instruction needs after
-//!   a memory access, x16 the helper call target. x30 is `FLUSH_SCRATCH`: a block never returns,
-//!   so the link register is only in use from a `bl` to the end of its stub.
+//! - x0..x7, x16 and x30 are scratch: x0/x1 are the ALU operands and the helper argument/return
+//!   registers, `ADDRESS` (x2) the guest linear address being accessed, `SCRATCH_A..C` (x3..x5)
+//!   temporaries of address arithmetic and the TLB probe, `VALUE` (x6) the value moved by mov-style
+//!   instructions, `SAVED_EXTRA` (x7) one an instruction needs after a memory access, x16 the
+//!   helper call target. x7 and x16 may also hold a page translation from one instruction to the
+//!   next (`TRANSLATION_HOSTS`). x30 is `FLUSH_SCRATCH`: a block never returns, so the link
+//!   register is only in use from a `bl` to the end of its stub.
 //!   A memory access (`Gen::mem_load`, `Gen::mem_store` and the stack forms) keeps x0, x1,
 //!   `ADDRESS`, `VALUE` and `SAVED_EXTRA`, on its slow path too (`arch_a64::thunk`), and clobbers
 //!   the rest. Every other helper call clobbers all of them.
@@ -43,9 +44,10 @@
 //! `Cpu::rip` is not kept current inside a block. Whatever can fault or leave the block stores
 //! it first: helpers get the instruction's rip as an argument, exits store the next rip.
 //!
-//! Flags are lazy (`LazyFlagsOp`). After every inlined ALU instruction the result and second
-//! operand are stored into `Cpu::lazy_*`, so the interpreter and `helper_cond` can compute any flag
-//! on demand. Additionally the host NZCV flags still hold that result (`Gen::live`) until
+//! Flags are lazy (`LazyFlagsOp`). An inlined ALU instruction leaves a record of its result and
+//! second operand (`Gen::pending_flags`), which is stored into `Cpu::lazy_*` when something may
+//! read it there or a register it names changes, so the interpreter and `helper_cond` can compute
+//! any flag on demand. Additionally the host NZCV flags still hold that result (`Gen::live`) until
 //! something clobbers them, which lets a following `jcc` test them directly.
 
 #[cfg(freestanding)]
@@ -318,8 +320,6 @@ const MODRM_MOD_REGISTER: u8 = 3;
 const OPCODE_REG_MASK: u8 = 7;
 const REX_B_REG_SHIFT: u8 = 3;
 
-/// ModRM.reg of the shift group (c0/c1/d0..d3): rol, ror, rcl, rcr, shl, shr, sal (an alias of
-/// shl), sar.
 /// Shift counts of 8-, 16- and 32-bit operands are masked to five bits (SDM, SHL).
 const NARROW_SHIFT_COUNT_MASK: u32 = 0x1f;
 /// `Insn::op` of the VEX map-2 (0f38) BMI opcodes: bextr/shlx/sarx/shrx, bzhi/pdep/pext, andn,
@@ -370,6 +370,7 @@ const PUSHF_CLEARED: u64 = crate::cpu::flags::RF | crate::cpu::flags::VM;
 const BMI_GROUP_BLSR: u8 = 1;
 const BMI_GROUP_BLSMSK: u8 = 2;
 const BMI_GROUP_BLSI: u8 = 3;
+/// ModRM.reg of the shift group (c0/c1/d0..d3), after rol, ror, rcl and rcr.
 const SHIFT_SHL: u8 = 4;
 const SHIFT_SHR: u8 = 5;
 const SHIFT_SAL_ALIAS: u8 = 6;
@@ -501,8 +502,6 @@ struct CodeCheck {
     flags: Option<PendingFlags>,
 }
 
-/// An out-of-line memory access, emitted after the block body by `emit_slows`. Entered when the
-/// inline TLB probe misses, and jumps back to `resume` when the access succeeded.
 /// Guest vector lanes kept in host registers across the instructions of a block
 /// (`LaneState`), and what the block already knows about element 0 of each xmm register
 /// (`ElementFacts`) and about MXCSR, which stays known as long as nothing unknown may have
@@ -991,6 +990,9 @@ struct LaneWrite {
     unmerged_accesses: usize,
 }
 
+/// An out-of-line memory access or fallback, emitted after the block body by `emit_slows`.
+/// Entered when the inline path cannot go on (a TLB miss, a gate), and jumps back to `resume` when
+/// the access succeeded.
 struct SlowPath {
     entry: Label,
     resume: Label,
@@ -2181,9 +2183,9 @@ pub(crate) struct Gen<'a> {
     addrs: &'a Addrs,
     insns: &'a [Insn],
     slow_paths: Vec<SlowPath>,
-    /// For each slow path, what it has to check before it resumes.
     /// The host has `eor3` and `bcax` (`host_has_sha3`).
     sha3: bool,
+    /// For each slow path, what it has to check before it resumes.
     slow_path_assumptions: Vec<Assumptions>,
     /// What the instruction being lowered checked on its fast path and later code relies on.
     assumptions: Assumptions,
@@ -2279,7 +2281,7 @@ pub(crate) struct Gen<'a> {
     /// Cross-page links (index into `links`) and the literal holding their expected host page,
     /// whose offset is known once the literal pool is placed (`emit_slows`).
     cross_page_words: Vec<(usize, Label)>,
-    /// The landings of the near calls this block pushed on the return stack, and the return
+    /// The landings of the near calls this block wrote to the return ring, and the return
     /// address each continues at (`return_landing`).
     return_landings: Vec<(Label, u64)>,
     /// Per instruction: must the lazy flags it sets be recorded (`helpers::flag_record_needed`).
@@ -5243,9 +5245,6 @@ impl<'a> Gen<'a> {
             .resize(self.slow_paths.len(), assumptions);
     }
 
-    /// Emits everything out of line: the self-modifying-code exits and the slow memory paths.
-    /// Placed after the block body (and after its final exit branch) so the hot path falls
-    /// through. Also resolves all labels.
     /// Panics if a slow path stores a slot that has a later value where the path branches off:
     /// `lane_destination` before the last branch to the instruction's slow path. The interpreter
     /// would read, and a fault leave, the new value for the old. In the test build only, for
@@ -5285,6 +5284,9 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Emits everything out of line: side exits, slow paths and what they share. Placed after the
+    /// block body (and after its final exit branch) so the hot path falls through. Also resolves
+    /// all labels.
     fn emit_slows(&mut self) {
         #[cfg(test)]
         self.check_lane_writes();
@@ -7564,8 +7566,10 @@ impl<'a> Gen<'a> {
             result: PendingResult::Host(dst),
             source: FlagOperand::ProductOverflow,
         });
-        const CONDITIONS_ON_OVERFLOW: u16 = 0b1111;
-        if conditions_read(self.insns, insn_index as usize) & CONDITIONS_ON_OVERFLOW != 0 {
+        if conditions_read(self.insns, insn_index as usize)
+            & (CONDITIONS_ON_CARRY | CONDITIONS_ON_OVERFLOW)
+            != 0
+        {
             if is64 {
                 self.asm.cmp_sign_of(above, dst);
             } else {
@@ -10140,7 +10144,6 @@ impl<'a> Gen<'a> {
                 };
                 is_store = stored;
             }
-            // group 3 /0: test r/m, imm; /2 not; /3 neg
             // shld/shrd r/m, r, imm8 or cl at 32 and 64 bits
             0x1a4 | 0x1ac | 0x1a5 | 0x1ad if wide_operand && plain => {
                 let count = if insn.op & 1 == 0 {

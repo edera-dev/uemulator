@@ -459,7 +459,7 @@ fn a_deferred_flag_record_survives_a_stack_pair_that_misses_the_tlb() {
     }
 }
 
-/// On aarch64 guest r12..r15 live in callee-saved host registers (`emit::PINNED_RUNS`) that the
+/// On aarch64 guest r12..r15 live in callee-saved host registers (`emit::PINNED_HOSTS`) that the
 /// memory thunks and helper stubs once used for their own state. Each piece below crosses a way
 /// out of block code with all four live and distinct: a load and a read-modify-write that miss
 /// the cold TLB, an instruction the interpreter runs (`cpuid`), a push/pop pair, stack stores of

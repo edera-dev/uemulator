@@ -1312,7 +1312,7 @@ fn a_full_code_cache_is_flushed_under_vcpus_that_keep_running() {
 /// The same loops with every block filling a segment of the native code buffer, so its ring of
 /// segments turns over every few blocks while every vCPU runs linked blocks: each eviction has to
 /// stop them all outside generated code, unlink what points into the segment and make each vCPU
-/// forget its jump cache and return stack before the segment is written again.
+/// forget its jump cache and return rings before the segment is written again.
 // The native code cache's segments: the WebAssembly backend and the interpreter-only build have
 // none.
 #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]

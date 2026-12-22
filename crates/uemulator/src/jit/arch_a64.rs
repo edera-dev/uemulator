@@ -927,8 +927,7 @@ enum Access {
 /// `VALUE` for stores), preserving the host flags, x0, x1, the address, `VALUE` and `SAVED_EXTRA`
 /// across the call (what the generators may keep across any memory access), and returns to the
 /// block with the loaded value in x16. If the helper reports an exception the thunk leaves the
-/// block through `exit_fail` instead, with the status and the instruction's index. All of that
-/// used to be emitted per access, which made blocks several times bigger.
+/// block through `exit_fail` instead, with the status and the instruction's index.
 ///
 /// A page that shares its TLB slot with the one that has the slot's data entry is found here
 /// first (`displaced_access`), without a call.
@@ -1110,24 +1109,6 @@ fn displaced_access(asm: &mut Asm, access: Access) {
 /// has paid `ICOUNT`, and x1 holds the guest rip to continue at.
 const CHAIN_RIP: u32 = 1;
 
-/// Block-to-block transfer, the equivalent of QEMU's `lookup_and_goto_ptr`. Entered with
-/// `ICOUNT` as just paid by the block (already charged for the first instruction of the
-/// successor, as `Cpu::run` does before `step_block`) and `x1` = the guest rip to continue at.
-///
-/// It jumps straight into the successor block when all of these hold, and otherwise leaves for
-/// the run loop with `Cpu::rip` set, which then takes the normal path (event servicing,
-/// interrupts, page walk, translation):
-/// - `icount` has not reached `Cpu::next_event`, so the device tick and interrupt check the loop
-///   does at block boundaries are not starved;
-/// - `block_exit_requested` is clear: a store of the block just left (for example the push of a
-///   `call`) hit a page holding translated code, and the successor may be stale;
-/// - the exec TLB (the half `TLB_BASE` selects) has the page, so the
-///   physical address is known without a walk and permissions were already checked;
-/// - the jump cache has a block for exactly this rip and physical address, the same key as
-///   `Jit::lookup`, and the block was not invalidated since (`Jit::valid`). A block that straddles
-///   its page's end needs the next page checked too (`enter_straddler`).
-///
-/// The miss path gives back the successor's pre-charge: the loop adds it again.
 /// One more of `kind` in `Cpu::jit_transitions` (`jit::transitions`), with the `jit-stats`
 /// feature; nothing without. Uses x16 and x30 and leaves NZCV alone, so it fits between any two
 /// instructions' worth of block code (x30 is `emit::FLUSH_SCRATCH`, free outside a flush) and
@@ -1145,6 +1126,24 @@ pub(super) fn count_transition(asm: &mut Asm, kind: Transition) {
     }
 }
 
+/// Block-to-block transfer, the equivalent of QEMU's `lookup_and_goto_ptr`. Entered with
+/// `ICOUNT` as just paid by the block (already charged for the first instruction of the
+/// successor, as `Cpu::run` does before `step_block`) and `x1` = the guest rip to continue at.
+///
+/// It jumps straight into the successor block when all of these hold, and otherwise leaves for
+/// the run loop with `Cpu::rip` set, which then takes the normal path (event servicing,
+/// interrupts, page walk, translation):
+/// - `icount` has not reached `Cpu::next_event`, so the device tick and interrupt check the loop
+///   does at block boundaries are not starved (`ICOUNT`'s sign, with the next one);
+/// - `block_exit_requested` is clear: a store of the block just left (for example the push of a
+///   `call`) hit a page holding translated code, and the successor may be stale;
+/// - the exec TLB (the half `TLB_BASE` selects) has the page, so the
+///   physical address is known without a walk and permissions were already checked;
+/// - the jump cache has a block for exactly this rip and physical address, the same key as
+///   `Jit::lookup`, and the block was not invalidated since (`Jit::valid`). A block that straddles
+///   its page's end needs the next page checked too (`enter_straddler`).
+///
+/// The miss path gives back the successor's pre-charge: the loop adds it again.
 fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     const TLB_SLOT_MASK: u64 = (TLB_ENTRIES_PER_MODE - 1) as u64;
     const TLB_ENTRY_SHIFT: u32 = core::mem::size_of::<TlbEntry>().trailing_zeros();

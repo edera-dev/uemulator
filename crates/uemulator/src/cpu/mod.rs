@@ -657,9 +657,10 @@ pub(crate) struct Cpu {
     pub tlb_active_base: u64,
     /// Current privilege level; change it only through `set_cpl`.
     pub cpl: u8,
-    /// Set when a store hit a page holding translated code (`code_written`). Generated code
-    /// polls it after stores and `helper_exec` reports it, so the running block stops before it
-    /// can execute stale instructions; `step_block` clears it.
+    /// Set when a store hit a page holding translated code (`code_written`). Generated code asks
+    /// for it after stores (on aarch64 after those that took their slow path, through
+    /// `icount_limit`) and `helper_exec` reports it, so the running block stops before it can
+    /// execute stale instructions; `step_block` clears it.
     #[snapshot(skip)]
     pub block_exit_requested: bool,
     /// Whether `tlb_needs_ac` may have a bit set. Generated code reads it (inline `clac` and
@@ -667,15 +668,16 @@ pub(crate) struct Cpu {
     /// aarch64 `ldrb` offset.
     #[snapshot(skip)]
     pub tlb_holds_ac_translations: bool,
-    /// `shadow_stack_active()` as of entering the running chain of JIT blocks, which generated
-    /// near calls and returns test to decide whether to touch the shadow stack. `step_block`
-    /// sets it; within a chain it cannot go stale because everything that changes the answer
-    /// (a CPL change, mov to CR0/CR4, wrmsr, VMRUN, #VMEXIT) ends the block through the run loop.
-    /// A byte the generated code reads with one load, rather than CR4, CPL and U_CET/S_CET.
+    /// `shadow_stack_active()` as of entering the running chain of JIT blocks, which near calls and
+    /// returns generated for x86-64 and WebAssembly test to decide whether to touch the shadow
+    /// stack (aarch64 has separate blocks, `code_tag`). `step_block` sets it; within a chain it
+    /// cannot go stale because everything that changes the answer (a CPL change, mov to CR0/CR4,
+    /// wrmsr, VMRUN, #VMEXIT) ends the block through the run loop. A byte the generated code reads
+    /// with one load, rather than CR4, CPL and U_CET/S_CET.
     #[snapshot(skip)]
     pub shadow_stack_on: bool,
     /// Generated code has put the guest's floating-point mode in the host's FPCR and lets FPSR
-    /// collect the guest's exception flags (`jit/arch_a64.rs`, `host_float_stubs`): `mxcsr` lacks
+    /// collect the guest's exception flags (`jit/arch_a64.rs`, `arm_float_stub`): `mxcsr` lacks
     /// the flags raised since. Never set while Rust runs, except in the few helpers named there.
     #[snapshot(skip)]
     pub host_float_armed: bool,
@@ -1492,7 +1494,7 @@ impl Cpu {
     /// Whether generated code may go on at `rip` without the run loop after an instruction that
     /// can change the privilege level, the flags and the address space (`jit::helpers::
     /// chains_after`): blocks chain (the lockstep verifier's do not), the JIT still runs this
-    /// code, in the mode its return stack and `chain_phys_bias` were set up for, and
+    /// code, in the mode its return ring and `chain_phys_bias` were set up for, and
     /// `nothing_waits`. Sets the shadow-stack switch for the new privilege level, which
     /// `step_block` otherwise latches per entry, and moves to the blocks compiled for it.
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]

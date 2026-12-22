@@ -347,7 +347,7 @@ struct SharedJit {
     /// them (a slot is keyed by virtual rip, a block by physical address).
     valid: Box<[AtomicU8]>,
     /// Counts flushes and segment evictions. A handle whose `seen_epoch` is behind clears its
-    /// jump cache and return stack before it uses them: blocks they name are gone, their code is
+    /// jump cache and return rings before it uses them: blocks they name are gone, their code is
     /// about to be overwritten and their indices reused.
     epoch: AtomicU64,
     /// Counts `invalidate_page` calls. A translation decodes outside the lock, so it compares
@@ -602,7 +602,7 @@ impl State {
     /// `incoming`, `pending` and `unresolved`, their entries in `page_blocks`) is dropped: unlike
     /// an invalidated block's, their code is about to be overwritten, and a later unlink or link
     /// patch through them would write into a new block. Bumping the epoch makes every handle drop
-    /// its jump cache and return stack, which may name the evicted blocks and their code, before
+    /// its jump cache and return rings, which may name the evicted blocks and their code, before
     /// it next uses them; that is also what lets their slots be reused.
     fn evict_segment(&mut self, shared: &SharedJit, segment: usize) {
         let start = segment * SEGMENT_SIZE;
@@ -2835,7 +2835,7 @@ mod tests {
     }
 
     /// A recursion whose blocks each land in a segment of their own, so the ring turns over
-    /// every few blocks under links, the jump cache and the return stack's landings.
+    /// every few blocks under links, the jump cache and the return rings' landings.
     #[test]
     fn returns_and_links_survive_evictions_in_the_middle_of_a_recursion() {
         // mov ecx, 300; xor eax, eax; call f; hlt

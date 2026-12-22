@@ -41,7 +41,7 @@ pub(crate) enum Role {
     ShadowStack,
     /// The self-modifying-code check after a store.
     CodeCheck,
-    /// Leaving the block: `icount`, links, the return stack.
+    /// Leaving the block: `icount`, links, the return ring.
     Exit,
 }
 

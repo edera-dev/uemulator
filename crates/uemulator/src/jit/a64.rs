@@ -2010,7 +2010,7 @@ impl Asm {
         self.put(base | vn << RN_SHIFT, Writes::Nothing);
     }
     /// A scalar float operation on the low elements (`FP_*`), `vd` zeroed above the result (with
-    /// FPCR.NEP, which `arch_a64::host_float_stubs` sets, `vn`'s elements above it instead, and
+    /// FPCR.NEP, which `arch_a64::arm_float_stub` sets, `vn`'s elements above it instead, and
     /// for `FP_SQRT` and the conversions below `vd`'s own).
     /// `vm` is ignored for `FP_SQRT`, whose operand is `vn`.
     pub fn float_scalar(&mut self, base: u32, double: bool, vd: u32, vn: u32, vm: u32) {

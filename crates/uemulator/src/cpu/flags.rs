@@ -30,8 +30,8 @@ pub(crate) const ARITH: u64 = CF | PF | AF | ZF | SF | OF;
 /// materialized in `Cpu::eflags`.
 ///
 /// The JIT writes the discriminant with a 16-bit store together with `Cpu::lazy_size`, so it
-/// must stay `repr(u8)`, and the variants it emits (Add, Sub, Logic, Inc, Dec, SzpCfOf) must not
-/// be renumbered without checking `jit/emit*.rs`.
+/// must stay `repr(u8)`, and the variants must not be renumbered without checking `jit/emit*.rs`
+/// and `jit/arch_*.rs`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Snapshot)]
 #[repr(u8)]
 pub(crate) enum LazyFlagsOp {
