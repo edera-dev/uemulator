@@ -208,7 +208,8 @@ const IMM19_MASK: u32 = 0x7_ffff;
 const IMM19_SHIFT: u32 = 5;
 const IMM14_MASK: u32 = 0x3fff;
 const IMM14_SHIFT: u32 = 5;
-const IMM14_SIGNED_LIMIT: i64 = 1 << 13;
+/// Words a `tbz` reaches either way.
+const IMM14_REACH: i64 = 1 << 13;
 const IMM26_SIGNED_LIMIT: i64 = 1 << 25;
 
 /// Unsigned 12-bit immediates of add/sub and of the scaled load/store offset.
@@ -226,8 +227,8 @@ enum Fixup {
     Imm26,
     /// `b.cond`, `cbz`, `cbnz`, `ldr` (literal): 19-bit offset from bit 5.
     Imm19,
-    /// `tbz`, `tbnz`: 14-bit offset from bit 5, +-32 KiB. A block can be longer than that, so
-    /// only for targets a few instructions away.
+    /// `tbz`, `tbnz`: 14-bit offset from bit 5, +-32 KiB. A block can be longer than that
+    /// (`Asm::test_branch_out_of_reach`).
     Imm14,
     /// `adr`: a 21-bit byte offset split over bits 5..24 (immhi) and 29..30 (immlo). Labels are
     /// word aligned, so immlo is always zero.
@@ -270,6 +271,11 @@ pub(crate) struct Asm {
     pub written: u64,
     /// Inside `write_pinned`.
     pinned_write_allowed: bool,
+    /// Whether `finish` met a `tbz` whose label is past its reach (+-32 KiB), which leaves the code
+    /// wrong: compile it again with `far_test_branches`.
+    pub test_branch_out_of_reach: bool,
+    /// Makes `branch_if_bit_clear` two instructions that reach as far as `b`.
+    pub far_test_branches: bool,
     /// Memory no load or store may address through `[base, #offset]`: the `Cpu::gpr` slots of
     /// the pinned registers, which are stale while generated code runs (`reserve_slots`).
     reserved_slots: Vec<(u32, core::ops::Range<u32>)>,
@@ -392,6 +398,8 @@ impl Asm {
             calls: 0,
             written: 0,
             pinned_write_allowed: false,
+            test_branch_out_of_reach: false,
+            far_test_branches: false,
             reserved_slots: Vec::new(),
         }
     }
@@ -515,8 +523,9 @@ impl Asm {
         self.labels[label].map(|word| word as u32 * 4)
     }
 
-    /// Patches every branch to a label. Only `tbz` offsets are range-checked: `b.cond`/`cbz` reach
-    /// +-1 MiB and `b` +-128 MiB, far more than one block (at most `MAX_INSNS` instructions
+    /// Patches every branch to a label. Only `tbz`'s offsets are range-checked
+    /// (`test_branch_out_of_reach`): `b.cond`/`cbz` reach
+    /// only +-1 MiB and `b` +-128 MiB, far more than one block (at most `MAX_INSNS` instructions
     /// plus their out-of-line slow paths) ever spans. Panics on a label that was never bound.
     pub fn finish(&mut self) {
         self.flush_pool();
@@ -525,7 +534,7 @@ impl Asm {
             match fixup {
                 Fixup::Imm26 => self.code[at] |= (offset as u32) & IMM26_MASK,
                 Fixup::Imm14 => {
-                    debug_assert!(offset.abs() < IMM14_SIGNED_LIMIT, "tbz out of range");
+                    self.test_branch_out_of_reach |= !(-IMM14_REACH..IMM14_REACH).contains(&offset);
                     self.code[at] |= ((offset as u32) & IMM14_MASK) << IMM14_SHIFT
                 }
                 Fixup::Imm19 | Fixup::Adr => {
@@ -615,6 +624,22 @@ impl Asm {
     pub fn b_cond(&mut self, cond: u32, label: Label) {
         self.fixes.push((self.code.len(), label, Fixup::Imm19));
         self.put(0x5400_0000 | cond, Writes::Nothing);
+    }
+
+    /// Goes to `label` when bit `bit` of `rt` is 0. Touches no flags.
+    pub fn branch_if_bit_clear(&mut self, rt: u32, bit: u32, label: Label) {
+        const TBZ: u32 = 0x3600_0000;
+        const TBNZ: u32 = 0x3700_0000;
+        // The bit's number is split: b5 in bit 31, b40 in bits 19..23.
+        let fields = (bit >> 5) << 31 | (bit & 31) << 19 | rt;
+        if self.far_test_branches {
+            const OVER_THE_NEXT: u32 = 2 << IMM14_SHIFT;
+            self.put(TBNZ | fields | OVER_THE_NEXT, Writes::Nothing);
+            self.b(label);
+        } else {
+            self.fixes.push((self.code.len(), label, Fixup::Imm14));
+            self.put(TBZ | fields, Writes::Nothing);
+        }
     }
 
     pub fn cbz(&mut self, rt: u32, label: Label, is64: bool) {
@@ -2103,6 +2128,46 @@ impl Asm {
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::*;
+
+    const SIGN: u32 = 63;
+
+    #[test]
+    fn a_test_branch_reaches_its_label_in_one_instruction_or_two() {
+        let mut asm = Asm::new(0);
+        let label = asm.label();
+        asm.branch_if_bit_clear(29, SIGN, label);
+        asm.nop();
+        asm.bind(label);
+        asm.finish();
+        assert!(!asm.test_branch_out_of_reach);
+        // tbz x29, #63, .+8
+        assert_eq!(asm.code[0], 0xb6f8_005d);
+
+        let mut asm = Asm::new(0);
+        asm.far_test_branches = true;
+        let label = asm.label();
+        asm.branch_if_bit_clear(29, SIGN, label);
+        asm.nop();
+        asm.bind(label);
+        asm.finish();
+        // tbnz x29, #63, .+8; b .+8
+        assert_eq!(asm.code[..2], [0xb7f8_005d, 0x1400_0002]);
+    }
+
+    #[test]
+    fn a_test_branch_past_its_reach_is_noticed() {
+        for (words, out_of_reach) in [(IMM14_REACH - 1, false), (IMM14_REACH, true)] {
+            let mut asm = Asm::new(0);
+            let label = asm.label();
+            asm.branch_if_bit_clear(29, SIGN, label);
+            for _ in 1..words {
+                asm.nop();
+            }
+            asm.bind(label);
+            asm.finish();
+            assert_eq!(asm.test_branch_out_of_reach, out_of_reach, "{words} words");
+        }
+    }
     use crate::sys::ExecMem;
 
     fn run(f: impl FnOnce(&mut Asm), a0: u64, a1: u64) -> u64 {

@@ -2927,13 +2927,14 @@ mod tests {
         const FORWARD_ONLY: [u8; 5] = [0xeb, 0x00, 0xeb, 0x00, 0xf4];
         // mov ecx, 3; 1: dec ecx; jnz 1b; hlt
         const LOOP: [u8; 10] = [0xb9, 0x03, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xf4];
-        // call f; hlt; f: ret (the landing's link to the hlt keeps the check, as the ring's pop
-        // and jump have none of their own)
+        // call f; hlt; f: ret (the landing's link to the hlt keeps the check, as the ring's
+        // lookup and jump have none of their own; and the call, which has to look for an exit
+        // request after its push, finds the deadline in the same bit)
         const CALL_AND_RETURN: [u8; 7] = [0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0xc3];
         let _guard = serialize_jit_tests();
         let mut cases = vec![(&FORWARD_ONLY[..], 1), (&LOOP[..], 2)];
         if cfg!(target_arch = "aarch64") {
-            cases.push((&CALL_AND_RETURN[..], 2));
+            cases.push((&CALL_AND_RETURN[..], 3));
         }
         for (code, steps_past_the_deadline) in cases {
             let mut cpu = cpu_running(code);
@@ -3066,6 +3067,18 @@ mod tests {
         // is in the same block, past the branch).
         assert!(steps_to_halt(&mut unchained) >= 100);
         assert_eq!(unchained.icount, COUNTDOWN_LOOP_INSNS);
+    }
+
+    /// The longer branches of a block too long for `tbz` stop a chain at the deadline too, and
+    /// leave calls and returns as they are.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn far_test_branches_stop_where_near_ones_do() {
+        arch::FAR_TEST_BRANCHES.with(|far| far.set(true));
+        a_chain_stops_at_the_event_deadline_and_resumes_without_losing_instructions();
+        only_links_that_can_close_a_cycle_check_the_deadline();
+        returns_across_flushes_in_the_middle_of_a_recursion();
+        arch::FAR_TEST_BRANCHES.with(|far| far.set(false));
     }
 
     #[test]

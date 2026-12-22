@@ -913,6 +913,14 @@ pub(crate) struct Cpu {
     /// `icount` at which `service_events` runs next.
     #[snapshot(skip)]
     pub next_event: u64,
+    /// The `icount` at which running generated code stops: `next_event`, or 0 once
+    /// `block_exit_requested`. Its count register is relative to this, and it is worked out again
+    /// each time Rust returns to generated code (`arch_a64::reload_pinned`), so whoever changes
+    /// either of those two on the vCPU's own thread need not know. Nothing changes them from
+    /// another thread; that goes through `attention`.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    #[snapshot(skip)]
+    pub icount_limit: u64,
     /// Host time before which `service_events` leaves the devices alone (`MIN_DEVICE_TICK_NS`).
     /// Per CPU even when time-sharing: each CPU ticking on its own turn only ticks more often.
     #[snapshot(skip)]
@@ -1345,6 +1353,8 @@ impl Cpu {
             time_divisor: 1,
             time_carry: 0,
             next_event: 0,
+            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            icount_limit: 0,
             next_device_tick_ns: 0,
             stop,
             log,

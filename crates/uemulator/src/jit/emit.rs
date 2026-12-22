@@ -15,8 +15,9 @@
 //!   `Gen::rip_to`), and the `rip`s in `compile` and below are such offsets, not addresses.
 //! - x24..x26 (`SAVED_RESULT`, `SAVED_OPERAND`, `SAVED_EXTRA`): values block code needs after a
 //!   slow-path helper call. Callee-saved, like x22, x23, x27 and x28; the prologue saves all.
-//! - `ICOUNT` (x29): `Cpu::icount`. The field is stale while a block runs; every `Stub` and exit
-//!   stub stores it before Rust runs and loads it back after, with the pinned registers.
+//! - `ICOUNT` (x29): `Cpu::icount` less `Cpu::icount_limit`, so not negative means stop. The
+//!   field is stale while a block runs; every `Stub` and exit stub stores it before Rust runs
+//!   and loads it back after, with the pinned registers.
 //! - x8..x15 hold guest rax..rdi and x22, x23, x27, x28 guest r12..r15 (`pinned_host`). They
 //!   are never scratch: block code may write them only through `store_gpr`/`write_reg`, and
 //!   reaches Rust only through a `Stub`, which stores them to `Cpu::gpr` and loads them back
@@ -99,8 +100,6 @@ const RIP_OFFSET: u32 = offset_of!(Cpu, rip) as u32;
 /// without retiring an instruction each.
 const PMU_UNRETIRED_OFFSET: u32 =
     (offset_of!(Cpu, pmu) + offset_of!(crate::cpu::pmu::Pmu, unretired)) as u32;
-const BLOCK_EXIT_REQUESTED_OFFSET: u32 = offset_of!(Cpu, block_exit_requested) as u32;
-const NEXT_EVENT_OFFSET: u32 = offset_of!(Cpu, next_event) as u32;
 const PREPAID_ICOUNT_OFFSET: u32 = offset_of!(Cpu, prepaid_icount) as u32;
 const REGION_SKIPPED_OFFSET: u32 = offset_of!(Cpu, region_skipped) as u32;
 /// `lazy_size` must directly follow `lazy_op`: `store_lazy_op` writes both with one halfword
@@ -272,12 +271,14 @@ pub(super) fn pinned_host(reg: u8) -> Option<u32> {
 pub(super) const SAVED_RESULT: u32 = 24;
 pub(super) const SAVED_OPERAND: u32 = 25;
 const SAVED_EXTRA: u32 = 26;
-/// `Cpu::icount` while block code runs (see the module docs). In memory it was one chain of
+/// `Cpu::icount`, relative to `Cpu::icount_limit`, while block code runs (see the module docs). In memory it was one chain of
 /// load, add and store through every block, and an M5's cores forward such a store late more
 /// often than not: a five-instruction loop ran at half the speed it does with the count here.
 /// It is the frame pointer, the last register left: Rust gets a valid one back in every stub
 /// (`arch_a64::spill_pinned`), but a profiler that stops the thread in block code finds no callers.
 pub(super) const ICOUNT: u32 = 29;
+/// Clear once generated code has to go back to the run loop.
+pub(super) const ICOUNT_SIGN_BIT: u32 = 63;
 /// The slow path hands its info pair to the thunk in this register.
 const SLOW_INFO: u32 = 7;
 const ADDRESS: u32 = 2;
@@ -2631,11 +2632,7 @@ impl<'a> Gen<'a> {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::Exit);
         let miss = self.asm.label();
-        self.asm.ldr(SCRATCH_B, CPU, NEXT_EVENT_OFFSET);
-        self.asm.cmp(ICOUNT, SCRATCH_B, true);
-        self.asm.b_cond(CS, miss);
-        self.asm.ldrb(SCRATCH_A, CPU, BLOCK_EXIT_REQUESTED_OFFSET);
-        self.asm.cbnz(SCRATCH_A, miss, false);
+        self.asm.branch_if_bit_clear(ICOUNT, ICOUNT_SIGN_BIT, miss);
         self.link_entry_miss = Some(miss);
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
@@ -4071,13 +4068,13 @@ impl<'a> Gen<'a> {
     }
 
     /// Self-modifying code: after a store that may have invalidated this very block, stop before
-    /// the next instruction. The store itself retired, so the exit counts `insn_index + 1`.
+    /// the next instruction. The store itself retired, so the exit counts `insn_index + 1`. Also
+    /// stops, for nothing but no harm, when the event deadline has passed.
     fn smc_check(&mut self, insn_index: u32, next_rip: u64) {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::CodeCheck);
         let exit = self.asm.label();
-        self.asm.ldrb(SCRATCH_B, CPU, BLOCK_EXIT_REQUESTED_OFFSET);
-        self.asm.cbnz(SCRATCH_B, exit, false);
+        self.asm.branch_if_bit_clear(ICOUNT, ICOUNT_SIGN_BIT, exit);
         self.smc_exits.push((
             exit,
             insn_index,
@@ -4147,8 +4144,11 @@ impl<'a> Gen<'a> {
             self.asm.b(resume);
             return;
         };
-        self.asm.ldrb(SCRATCH_B, CPU, BLOCK_EXIT_REQUESTED_OFFSET);
-        self.asm.cbz(SCRATCH_B, resume, false);
+        // As in `smc_check`: the call worked the limit out again on its way back.
+        let leave = self.asm.label();
+        self.asm.branch_if_bit_clear(ICOUNT, ICOUNT_SIGN_BIT, leave);
+        self.asm.b(resume);
+        self.asm.bind(leave);
         self.asm.repeat(check.rest);
         self.pending_flags = check.flags;
         self.flush_flags();

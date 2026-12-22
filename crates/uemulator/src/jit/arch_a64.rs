@@ -8,8 +8,9 @@ use core::mem::offset_of;
 use super::a64::{self, Asm, NOP_WORD};
 use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::emit::{
-    CALL_TARGET, CARRY_STUB_RESULT, CPU, Gen, ICOUNT, PAGE_BASE, PINNED_RUNS, SAVED_OPERAND,
-    SAVED_RESULT, TLB_BASE, VALUE, host_has_lse, host_has_lse2, host_has_rcpc, host_has_rcpc2,
+    CALL_TARGET, CARRY_STUB_RESULT, CPU, Gen, ICOUNT, ICOUNT_SIGN_BIT, PAGE_BASE, PINNED_RUNS,
+    SAVED_OPERAND, SAVED_RESULT, TLB_BASE, VALUE, host_has_lse, host_has_lse2, host_has_rcpc,
+    host_has_rcpc2,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -57,6 +58,11 @@ impl Stub {
 
 const GPR_BYTES: usize = 8;
 const ICOUNT_OFFSET: u32 = offset_of!(Cpu, icount) as u32;
+const ICOUNT_LIMIT_OFFSET: u32 = offset_of!(Cpu, icount_limit) as u32;
+/// `Cpu::icount_limit` is less than 2 to this. No machine lives to retire that many
+/// instructions, and with both below it the sign of `ICOUNT` says which is larger, for a
+/// `next_event` of `u64::MAX` too.
+const ICOUNT_LIMIT_BITS: u32 = 62;
 /// `Cpu::gpr` is the first field, so `stp`/`ldp` (offsets up to 504) reach the pinned slots, and
 /// every run pairs up.
 const _: () = {
@@ -79,10 +85,14 @@ fn pinned_pairs() -> impl Iterator<Item = (u32, i32)> {
     })
 }
 
-/// Stores the pinned guest registers (`emit::PINNED_RUNS`) to `Cpu::gpr`, and `ICOUNT`,
+/// Stores the pinned guest registers (`emit::PINNED_RUNS`) to `Cpu::gpr`, and `Cpu::icount` from
+/// `ICOUNT`,
 /// whose register Rust wants as the frame pointer: the trampoline's frame, with sp where the
-/// trampoline left it.
+/// trampoline left it. Clobbers x17.
 fn spill_pinned(asm: &mut Asm) {
+    const LIMIT: u32 = 17;
+    asm.ldr(LIMIT, CPU, ICOUNT_LIMIT_OFFSET);
+    asm.add(ICOUNT, ICOUNT, LIMIT, true);
     asm.str(ICOUNT, CPU, ICOUNT_OFFSET);
     asm.add_imm(FRAME_POINTER, a64::SP, 0, true);
     for (host, offset) in pinned_pairs() {
@@ -90,10 +100,24 @@ fn spill_pinned(asm: &mut Asm) {
     }
 }
 
-/// Loads the pinned guest registers from `Cpu::gpr`, and `ICOUNT` (the interpreter's `rep` counts
-/// its iterations there).
+/// Loads the pinned guest registers from `Cpu::gpr`, and `ICOUNT` from `Cpu::icount` (the
+/// interpreter's `rep` counts its iterations there) and a new `Cpu::icount_limit`: Rust may have
+/// moved the deadline or asked the block to stop. Clobbers x16, x17 and the host flags.
 fn reload_pinned(asm: &mut Asm) {
+    const LIMIT: u32 = 16;
+    const EXIT_REQUESTED: u32 = 17;
+    asm.ldr(LIMIT, CPU, offset_of!(Cpu, next_event) as u32);
+    asm.ldrb(
+        EXIT_REQUESTED,
+        CPU,
+        offset_of!(Cpu, block_exit_requested) as u32,
+    );
     asm.ldr(ICOUNT, CPU, ICOUNT_OFFSET);
+    assert!(asm.and_imm(LIMIT, LIMIT, (1 << ICOUNT_LIMIT_BITS) - 1, true));
+    asm.cmp_imm(EXIT_REQUESTED, 0, false);
+    asm.csel(LIMIT, LIMIT, a64::XZR, a64::EQ);
+    asm.str(LIMIT, CPU, ICOUNT_LIMIT_OFFSET);
+    asm.sub(ICOUNT, ICOUNT, LIMIT, true);
     for (host, offset) in pinned_pairs() {
         asm.ldp_off(host, host + 1, CPU, offset);
     }
@@ -745,11 +769,7 @@ fn chain_stub(asm: &mut Asm, exit_ok: u64) -> u64 {
     let (entry, page, tag, phys, slot, key) = (2, 3, 4, 5, 2, 4);
     let (miss, other_block) = (asm.label(), asm.label());
     let start = asm.here();
-    asm.ldr(entry, CPU, offset_of!(Cpu, next_event) as u32);
-    asm.cmp(ICOUNT, entry, true);
-    asm.b_cond(a64::CS, miss);
-    asm.ldrb(entry, CPU, offset_of!(Cpu, block_exit_requested) as u32);
-    asm.cbnz(entry, miss, false);
+    asm.branch_if_bit_clear(ICOUNT, ICOUNT_SIGN_BIT, miss);
     asm.lsr_imm(entry, CHAIN_RIP, PAGE_SHIFT);
     assert!(asm.and_imm(entry, entry, TLB_SLOT_MASK, true));
     asm.add_lsl(entry, TLB_BASE, entry, TLB_ENTRY_SHIFT);
@@ -897,6 +917,14 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
     addrs
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Compiles this thread's blocks as if each were too long for a `tbz`, which none in the tests
+    /// is.
+    pub(crate) static FAR_TEST_BRANCHES: core::cell::Cell<bool> =
+        const { core::cell::Cell::new(false) };
+}
+
 /// Compiles one block to machine code meant to run at `addr` (the encoder bakes in pc-relative
 /// branches to the exit stubs). `exclusive_loops` keeps locked read-modify-writes as exclusive
 /// load/store loops on a host with LSE atomics: a test knob, so both lowerings run against the
@@ -914,23 +942,39 @@ pub(crate) fn compile_block(
     shadow_stack: bool,
     resolve: ResolveTarget,
 ) -> CompiledBlock {
-    let mut generator = Gen::new(addr, addrs, insns);
-    generator.ordered_memory = ordered;
-    generator.rcpc = ordered && host_has_rcpc();
-    generator.rcpc2 = ordered && host_has_rcpc2();
-    generator.lse2 = ordered && host_has_lse2();
-    generator.lse = ordered && host_has_lse() && !exclusive_loops;
-    generator.shadow_stack = shadow_stack;
-    generator.resolve = resolve;
-    #[cfg(jit_profile)]
-    {
-        // Enough for every instruction and out-of-line path of nearly any block; one that has
-        // more goes on uncounted.
-        const COUNTERS_PER_INSN: usize = 6;
-        let capacity = COUNTERS_PER_INSN * (insns.len() + 1);
-        generator.profile = super::profile::BlockProfile::new(insns, rips, capacity);
+    let compile = |far_test_branches: bool| {
+        let mut generator = Gen::new(addr, addrs, insns);
+        generator.asm.far_test_branches = far_test_branches;
+        generator.ordered_memory = ordered;
+        generator.rcpc = ordered && host_has_rcpc();
+        generator.rcpc2 = ordered && host_has_rcpc2();
+        generator.lse2 = ordered && host_has_lse2();
+        generator.lse = ordered && host_has_lse() && !exclusive_loops;
+        generator.shadow_stack = shadow_stack;
+        generator.resolve = resolve;
+        #[cfg(jit_profile)]
+        {
+            // Enough for every instruction and out-of-line path of nearly any block; one that has
+            // more goes on uncounted.
+            const COUNTERS_PER_INSN: usize = 6;
+            let capacity = COUNTERS_PER_INSN * (insns.len() + 1);
+            generator.profile = super::profile::BlockProfile::new(insns, rips, capacity);
+        }
+        generator.compile(rips, end_rip);
+        generator
+    };
+    #[cfg(test)]
+    let far = FAR_TEST_BRANCHES.with(|far| far.get());
+    #[cfg(not(test))]
+    let far = false;
+    let mut generator = compile(far);
+    if generator.asm.test_branch_out_of_reach {
+        generator = compile(true);
+        debug_assert!(
+            !generator.asm.test_branch_out_of_reach,
+            "a tbz without a long form"
+        );
     }
-    generator.compile(rips, end_rip);
     #[cfg(jit_profile)]
     {
         generator.profile.code = generator.asm.code.clone();
