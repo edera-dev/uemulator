@@ -3119,11 +3119,12 @@ impl<'a> Gen<'a> {
                     .op(op::I64_SHL)
                     .op(op::I64_OR)
                     .mem(op::I64_STORE, EFLAGS);
-                // `lazy_op` `Eflags` and `lazy_size` zero: the flags are the ones in eflags
+                // The flags are the ones in eflags. The size byte above the op stays, as
+                // `flags::compute` wants a real one for any record.
                 self.c
                     .local_get(CPU)
-                    .i32_const(LazyFlagsOp::Eflags as i32)
-                    .mem(op::I32_STORE16, LAZY_OP);
+                    .i64_const(LazyFlagsOp::Eflags as i64)
+                    .mem(op::I64_STORE8, LAZY_OP);
             }
             ScalarFloatOp::ToInteger { truncate } => {
                 self.push_float(VALUE, double);
@@ -3909,6 +3910,17 @@ impl<'a> Gen<'a> {
         let uses_destination = !loads.contains(&op);
         let wide = insn.mode == CodeMode::Long64;
         let address_size = if wide { 8 } else { 4 };
+        // A destination running over 4 GiB is #GP before the source is read: see
+        // `emit::Gen::legacy_string`.
+        if !wide && size > 1 && reads_source && uses_destination {
+            self.read_reg(GUEST_RDI, false, address_size);
+            self.c
+                .i64_const(LOW_DWORD - (size as i64 - 1))
+                .op(op::I64_GT_U)
+                .begin_if(BLOCK_VOID);
+            self.leave_through_interpreter(index, rip);
+            self.end();
+        }
         if reads_source {
             self.read_reg(GUEST_RSI, false, address_size);
             self.c.local_set(ADDR);
@@ -7457,23 +7469,15 @@ impl<'a> Gen<'a> {
         self.c.mem(op::I64_STORE, register_offset(GUEST_RSP, false));
     }
 
-    /// One stack slot (`stack_slot`) from `ADDR`. 32-bit slots go through the ordinary 4-byte
-    /// access: the stack helpers are 8 bytes wide, and the one difference, #SS(0) for a
-    /// non-canonical address, cannot happen below 4 GiB.
+    /// One stack slot (`stack_slot`) from `ADDR`.
     fn stack_load(&mut self, index: u32, rip: u64) {
-        if self.legacy32 {
-            self.mem_load(LEGACY_SLOT_SIZE as u8, false, index, rip, false);
-        } else {
-            self.mem_load(PUSH_POP_SIZE as u8, false, index, rip, true);
-        }
+        let size = self.stack_slot() as u8;
+        self.mem_load(size, false, index, rip, true);
     }
 
     fn stack_store(&mut self, value: u32, index: u32, rip: u64) {
-        if self.legacy32 {
-            self.mem_store(LEGACY_SLOT_SIZE as u8, value, index, rip, false);
-        } else {
-            self.mem_store(PUSH_POP_SIZE as u8, value, index, rip, true);
-        }
+        let size = self.stack_slot() as u8;
+        self.mem_store(size, value, index, rip, true);
     }
 
     /// In 32-bit code, sends a near call or ret to the interpreter while a shadow stack is in use
@@ -7589,8 +7593,8 @@ impl<'a> Gen<'a> {
         self.end();
     }
 
-    /// Runs control transfer `index` again in the interpreter from scratch and leaves the block
-    /// at the target it sets. Only right while nothing of the instruction is committed yet.
+    /// Runs instruction `index` again in the interpreter from scratch and leaves the block at the
+    /// `rip` it sets. Only right while nothing of the instruction is committed yet.
     fn leave_through_interpreter(&mut self, index: u32, rip: u64) {
         self.materialize_flags();
         let insn = &self.insns[index as usize] as *const Insn as usize as i32;

@@ -2,7 +2,9 @@
 //! extensions, pshufd, palignr and pshufb, in register and memory forms, every immediate, the faults the
 //! interpreter fallback raises, and the SHA-1 and SHA-256 block loops firmware hashes with.
 
+use super::diff_evex::CR4_OSXSAVE;
 use super::diff_tests::*;
+use crate::cpu::xsave::XCR0_SUPPORTED;
 use crate::testkit::*;
 
 const CR0_TS: u64 = 1 << 3;
@@ -140,6 +142,39 @@ fn every_immediate_of_pshufd_palignr_and_sha1rnds4() {
             .concat();
             check_with(&with_hlt(code), sse_setup);
         }
+    }
+}
+
+/// The destination of a shuffle can be what it reads: an insert after a rearrangement in place
+/// must not take an element the rearrangement overwrote (`Gen::shuffle_bytes`).
+#[test]
+fn every_immediate_of_a_shuffle_in_place() {
+    for (p66, map, opcode) in [
+        (true, None, 0x70),           // pshufd
+        (false, None, 0xc6),          // shufps
+        (true, Some(MAP_0F3A), 0x0f), // palignr
+    ] {
+        for imm in 0..=255u8 {
+            let code = [
+                register_form(p66, map, opcode, 3, 3, Some(imm)),
+                register_form(p66, map, opcode, 1, 2, Some(imm)),
+            ]
+            .concat();
+            check_with(&with_hlt(code), sse_setup);
+        }
+    }
+}
+
+/// The three-operand form, whose destination can be the second source alone.
+#[test]
+fn every_immediate_of_vshufps_into_its_second_source() {
+    for imm in 0..=255u8 {
+        // vshufps xmm2, xmm1, xmm2, imm; hlt
+        check_with(&[0xc5, 0xf0, 0xc6, 0xd2, imm, HLT], |harness| {
+            sse_setup(harness);
+            harness.cpu.cr4 |= CR4_OSXSAVE;
+            harness.cpu.xcr0 = XCR0_SUPPORTED;
+        });
     }
 }
 
@@ -368,6 +403,18 @@ const BETWEEN_ROUNDS: [&[u8]; 14] = [
     &[0x66, 0x45, 0x0f, 0xfe, 0xfe],                   // paddd xmm15, xmm14
 ];
 
+/// Instructions that read or write xmm1 or xmm2, the state, or name them in a field.
+const STATE_USERS: [&[u8]; 8] = [
+    &[0x66, 0x0f, 0xfe, 0xcd],       // paddd xmm1, xmm5
+    &[0x66, 0x0f, 0x6f, 0xfa],       // movdqa xmm7, xmm2
+    &[0xf3, 0x0f, 0x7f, 0x0e],       // movdqu [rsi], xmm1
+    &[0xc5, 0xe9, 0xfe, 0xd9],       // vpaddd xmm3, xmm2, xmm1
+    &[0xc5, 0xfc, 0x77],             // vzeroall
+    &[0x66, 0x0f, 0x7e, 0xc8],       // movd eax, xmm1
+    &[0x74, 0x03, 0x0f, 0x28, 0xf9], // jz 1f; movaps xmm7, xmm1; 1:
+    &[0xeb, 0x00],                   // jmp 1f; 1:
+];
+
 /// Instructions after which the four rounds are no longer what the second sha256rnds2 computes,
 /// or that the generator does not look past.
 const ROUNDS_BREAKERS: [&[u8]; 14] = [
@@ -413,8 +460,21 @@ fn four_rounds_in_two_halves_match_the_interpreter() {
                 }
             }
             code.extend(NEXT_ROUNDS);
+            // The aarch64 generator keeps the state in the host's order until something else
+            // uses it or the next four rounds go on from it.
+            for _ in 0..random(4) {
+                code.extend(BETWEEN_ROUNDS[random(BETWEEN_ROUNDS.len())]);
+            }
+            if random(4) == 0 {
+                code.extend(STATE_USERS[random(STATE_USERS.len())]);
+            }
         }
-        check_with(&with_hlt(code), sse_setup);
+        check_with(&with_hlt(code), |harness| {
+            sse_setup(harness);
+            // For the VEX ones of `STATE_USERS`.
+            harness.cpu.cr4 |= CR4_OSXSAVE;
+            harness.cpu.xcr0 = XCR0_SUPPORTED;
+        });
     }
 }
 
@@ -465,4 +525,188 @@ fn only_the_next_two_rounds_of_the_same_state_are_computed_ahead() {
     ] {
         assert!(!ahead(&check_with(&with_hlt(code), sse_setup)));
     }
+}
+
+/// `sha256rnds2 xmm(cdgh), xmm(abef)`.
+fn rounds(cdgh: u8, abef: u8) -> Vec<u8> {
+    register_form(false, Some(MAP_0F38), 0xcb, cdgh, abef, None)
+}
+
+/// Four rounds on the state in two registers, in the shape whose second half is computed ahead.
+fn four_rounds(cdgh: u8, abef: u8) -> Vec<u8> {
+    [
+        rounds(cdgh, abef),
+        SCHEDULE_DOWN.to_vec(),
+        rounds(abef, cdgh),
+    ]
+    .concat()
+}
+
+#[test]
+fn rounds_on_other_registers_do_not_go_on_from_a_kept_state() {
+    // sha256rnds2 xmm3, [rsi]; sha256rnds2 xmm1, [rsi]
+    const FROM_MEMORY: &[u8] = &[0x0f, 0x38, 0xcb, 0x1e];
+    const STATE_FROM_MEMORY: &[u8] = &[0x0f, 0x38, 0xcb, 0x0e];
+    let first = four_rounds(1, 2);
+    let mut followers = vec![FROM_MEMORY.to_vec(), STATE_FROM_MEMORY.to_vec()];
+    // Every pair, with the state's registers in both orders, one of them, one register twice,
+    // and xmm0, alone and as the start of four rounds that are computed ahead themselves.
+    for cdgh in 0..6 {
+        for abef in 0..6 {
+            followers.push(rounds(cdgh, abef));
+            followers.push(four_rounds(cdgh, abef));
+        }
+    }
+    followers.push(four_rounds(9, 10));
+    for follower in &followers {
+        // Alone, and then going on from the first state again.
+        check_with(&with_hlt([&first[..], follower].concat()), sse_setup);
+        check_with(
+            &with_hlt([&first[..], follower, &first, follower].concat()),
+            sse_setup,
+        );
+        // Between the halves, where the state is the one after the second already.
+        let halved = [FIRST_ROUNDS, SCHEDULE_DOWN, follower, NEXT_ROUNDS, follower].concat();
+        check_with(&with_hlt(halved), sse_setup);
+    }
+}
+
+#[test]
+fn a_fault_between_rounds_on_two_states_has_both_in_cpu() {
+    // movdqa xmm7, [rsi + 1] is misaligned.
+    const FAULT: &[u8] = &[0x66, 0x0f, 0x6f, 0x7e, 0x01];
+    // test eax, 1; jnz 1f; ud2; 1: leaves by the side or goes on, by rax.
+    const SIDE_EXIT: &[u8] = &[0xa9, 0x01, 0x00, 0x00, 0x00, 0x75, 0x02, 0x0f, 0x0b];
+    let steps: [&[u8]; 8] = [
+        &rounds(1, 2),
+        SCHEDULE_DOWN,
+        &rounds(2, 1),
+        &rounds(3, 4),
+        SCHEDULE_DOWN,
+        &rounds(4, 3),
+        &rounds(1, 2),
+        &rounds(3, 4),
+    ];
+    for at in 0..=steps.len() {
+        let with = |inserted: &[u8]| {
+            let (before, after) = steps.split_at(at);
+            with_hlt([&before.concat(), inserted, &after.concat()].concat())
+        };
+        check_stop_with(&with(FAULT), sse_setup, fault(13, Some(0)));
+        for rax in [0, 1] {
+            crate::testkit::assert_jit_matches_interpreter(&with(SIDE_EXIT), |harness| {
+                sse_setup(harness);
+                harness.cpu.gpr[0] = rax;
+            });
+        }
+    }
+}
+
+#[test]
+fn rounds_on_several_states_match_the_interpreter() {
+    const SEQUENCES: u64 = 600;
+    const STATES: [(u8, u8); 5] = [(1, 2), (2, 1), (3, 4), (5, 5), (6, 0)];
+    // sha256msg1 xmm3, xmm4; sha256msg2 xmm5, xmm6; sha256msg1 xmm1, xmm6;
+    // movdqa xmm3, xmm2; movdqa xmm1, xmm4; paddd xmm0, xmm5; movdqu xmm4, [rsi + 4090]
+    const BETWEEN_STATES: [&[u8]; 7] = [
+        &[0x0f, 0x38, 0xcc, 0xdc],
+        &[0x0f, 0x38, 0xcd, 0xee],
+        &[0x0f, 0x38, 0xcc, 0xce],
+        &[0x66, 0x0f, 0x6f, 0xda],
+        &[0x66, 0x0f, 0x6f, 0xcc],
+        &[0x66, 0x0f, 0xfe, 0xc5],
+        &[0xf3, 0x0f, 0x6f, 0xa6, 0xfa, 0x0f, 0x00, 0x00],
+    ];
+    for seed in 1..=SEQUENCES {
+        let mut rng = super::diff_tests::Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut code = Vec::new();
+        for _ in 0..2 + rng.below(6) {
+            let (cdgh, abef) = *rng.pick(&STATES);
+            code.extend(rounds(cdgh, abef));
+            if rng.below(8) == 0 {
+                code.extend(*rng.pick(&BETWEEN_STATES));
+            }
+            code.extend(SCHEDULE_DOWN);
+            if rng.below(8) == 0 {
+                code.extend(*rng.pick(&BETWEEN_STATES));
+            }
+            if rng.below(8) != 0 {
+                code.extend(rounds(abef, cdgh));
+            }
+            if rng.below(3) == 0 {
+                code.extend(*rng.pick(&BETWEEN_STATES));
+            }
+        }
+        check_with(&with_hlt(code), sse_setup);
+    }
+}
+
+/// Instructions that read or write every vector register in `Cpu` and name none of them.
+#[test]
+fn a_kept_state_is_in_cpu_for_instructions_on_every_register() {
+    const FXSAVE: &[u8] = &[0x0f, 0xae, 0x06]; // fxsave [rsi]
+    const FXRSTOR: &[u8] = &[0x0f, 0xae, 0x0e]; // fxrstor [rsi]
+    // xor edx, edx; mov eax, 7; xsave [rsi] or xrstor [rsi]
+    const XSAVE: &[u8] = &[0x31, 0xd2, 0xb8, 7, 0, 0, 0, 0x0f, 0xae, 0x26];
+    const XRSTOR: &[u8] = &[0x31, 0xd2, 0xb8, 7, 0, 0, 0, 0x0f, 0xae, 0x2e];
+    let (first, second) = (four_rounds(1, 2), four_rounds(3, 4));
+    for (save, restore) in [(FXSAVE, FXRSTOR), (XSAVE, XRSTOR)] {
+        for between in [&first, &second] {
+            let whole = [&first[..], save, between, restore, &first].concat();
+            let halved = [
+                &first[..],
+                save,
+                FIRST_ROUNDS,
+                SCHEDULE_DOWN,
+                restore,
+                NEXT_ROUNDS,
+                between,
+            ];
+            for code in [whole, halved.concat()] {
+                check_with(&with_hlt(code), |harness| {
+                    sse_setup(harness);
+                    harness.cpu.cr4 |= CR4_OSXSAVE;
+                    harness.cpu.xcr0 = XCR0_SUPPORTED;
+                    // xsave leaves the header's reserved bytes, which xrstor wants zero.
+                    let header = harness.cpu.gpr[RSI] + 512;
+                    harness.write(header, &[0; 64]);
+                });
+            }
+        }
+    }
+}
+
+/// A pair of sha256rnds2 that leaves the state in the host's order (`Sha256State`), then rounds
+/// on other registers: they must not start from the kept state.
+#[test]
+fn sha256_rounds_on_other_registers_after_a_pair_match_the_interpreter() {
+    // sha256rnds2 xmm1, xmm2; pshufd xmm0, xmm0, 0x0e; sha256rnds2 xmm2, xmm1
+    const PAIR: &[u8] = &[
+        0x0f, 0x38, 0xcb, 0xca, 0x66, 0x0f, 0x70, 0xc0, 0x0e, 0x0f, 0x38, 0xcb, 0xd1,
+    ];
+    let after: &[(&str, &[u8])] = &[
+        ("sha256rnds2 xmm3, xmm4", &[0x0f, 0x38, 0xcb, 0xdc]),
+        ("sha256rnds2 xmm3, [rsi]", &[0x0f, 0x38, 0xcb, 0x1e]),
+        (
+            "a second pair on xmm3 and xmm4",
+            &[
+                0x0f, 0x38, 0xcb, 0xdc, 0x66, 0x0f, 0x70, 0xc0, 0x0e, 0x0f, 0x38, 0xcb, 0xe3,
+            ],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, code) in after {
+        // mov esi, SCRATCH; mov eax, [rsi]: with the page in the TLB the memory form is inline
+        const LOAD_THE_PAGE: &[u8] = &[0xbe, 0x00, 0x00, 0x40, 0x00, 0x8b, 0x06];
+        let program = [LOAD_THE_PAGE, PAIR, code, &[HLT]].concat();
+        let result = run_both(&program, sse_setup);
+        let Some((jit, stop)) = result.jit else {
+            return;
+        };
+        assert_eq!(stop, result.interpreter_stop);
+        if jit.snapshot() != result.interpreter.snapshot() {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "differs from the interpreter: {wrong:?}");
 }

@@ -338,6 +338,8 @@ impl Cpu {
             self.rmw = Rmw::NeedsExclusive;
             return Err(Exception::AtomicRetry);
         };
+        // Done, by a host atomic: `locked_store`'s part in the other locked instructions.
+        self.rmw = Rmw::Off;
         let f = self.eflags_full();
         match outcome {
             Ok(()) => {
@@ -590,6 +592,9 @@ impl Cpu {
             if !matches!(result, Err(Exception::AtomicRetry)) {
                 if result.is_ok() {
                     self.check_locked_instruction_was_atomic(i, state);
+                    // The host's atomics order the scalar accesses around them, but not a
+                    // misaligned or vector one, and a compare that failed stored nothing.
+                    self.full_barrier();
                 }
                 return result;
             }
@@ -598,11 +603,15 @@ impl Cpu {
             if state == Rmw::NeedsExclusive {
                 // Split locks and misaligned operands: no host atomic exists, so stop everyone
                 // else and do it with plain accesses. `Plain` keeps `exec` from taking this
-                // path again from inside the section, which would wait for itself.
+                // path again from inside the section, which would wait for itself. No test on an
+                // Apple core notices the barrier gone: `with_exclusive` ends in an atomic add,
+                // which with LSE is a full barrier itself. As a load/store-exclusive pair, on an
+                // older host, it is not.
                 return self.with_exclusive(|cpu| {
                     cpu.rmw = Rmw::Plain;
                     let result = cpu.exec(i);
                     cpu.rmw = Rmw::Off;
+                    cpu.full_barrier();
                     result
                 });
             }
@@ -1068,6 +1077,11 @@ impl Cpu {
         {
             return Ok(0);
         }
+        // The elements may pass each other (SDM vol. 3, 9.2.4), but not the accesses before and
+        // after the instruction, and the host's copy is made of plain ones.
+        if self.ordered_memory {
+            fence(Ordering::Release);
+        }
         let ram = self.ram.base();
         if let Some(src_pa) = src_pa {
             let rereads = if backward {
@@ -1113,6 +1127,9 @@ impl Cpu {
                     }
                 }
             }
+        }
+        if copies && self.ordered_memory {
+            fence(Ordering::Acquire);
         }
         self.gpr[GPR_RDI] = if backward {
             self.gpr[GPR_RDI].wrapping_sub(bytes)
@@ -1530,6 +1547,7 @@ impl Cpu {
     fn iret_unblocking_nmis(&mut self, i: &Insn) -> ExecResult<()> {
         self.iretq(i)?;
         self.nmi_blocked = false;
+        self.serialize();
         Ok(())
     }
 
@@ -2233,8 +2251,11 @@ impl Cpu {
                 self.need_cpl0()?;
                 self.cr0 &= !CR0_TS;
             }
-            // invd / wbinvd: privileged no-ops
-            0x108 | 0x109 => self.need_cpl0()?,
+            // invd / wbinvd: no cache to write back, but serializing
+            0x108 | 0x109 => {
+                self.need_cpl0()?;
+                self.serialize();
+            }
             // ud2
             0x10b => return Err(Exception::invalid_opcode()),
             // rdsspd/rdsspq (F3 0F 1E /1, register form): a nop without a shadow stack
@@ -2250,6 +2271,7 @@ impl Cpu {
                 self.need_cpl0()?;
                 let v = combine_dwords(self.gpr[GPR_RAX], self.gpr[GPR_RDX]);
                 self.wrmsr(self.gpr[GPR_RCX] as u32, v)?;
+                self.serialize();
             }
             // invpcid
             0x282 if i.p66 => return self.invpcid(i, next),

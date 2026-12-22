@@ -148,7 +148,7 @@ pub(crate) fn tlb_slot(linear: u64, user: bool) -> usize {
 /// and exec entries.
 #[inline]
 pub(crate) fn tlb_data_index(slot: usize) -> usize {
-    slot + (slot & !(TLB_ENTRIES_PER_MODE - 1))
+    slot + (slot & !(TLB_ENTRIES_PER_MODE - 1)) * (TLB_HALF_BYTES / TLB_EXEC_OFFSET - 1)
 }
 
 /// Where a slot's exec entry is in `Cpu::tlb`: `TLB_EXEC_OFFSET` bytes past its data entry.
@@ -156,6 +156,15 @@ pub(crate) fn tlb_data_index(slot: usize) -> usize {
 pub(crate) fn tlb_exec_index(slot: usize) -> usize {
     tlb_data_index(slot) + TLB_ENTRIES_PER_MODE
 }
+
+/// Where the data entry pushed out of a slot is in `Cpu::tlb` (`TLB_DISPLACED_OFFSET`).
+#[inline]
+pub(crate) fn tlb_displaced_index(slot: usize) -> usize {
+    tlb_data_index(slot) + TLB_DISPLACED_OFFSET / core::mem::size_of::<TlbEntry>()
+}
+
+/// See `Cpu::is_wide_access`.
+const WIDE_ACCESS_BYTES: usize = 16;
 
 impl Cpu {
     /// The host address of `linear`'s page as the exec TLB half of the current privilege has it,
@@ -984,6 +993,9 @@ impl Cpu {
         if let Some(addend) = self.tlb_hit(slot, page, access) {
             return Ok(linear.wrapping_add(addend).wrapping_sub(self.ram_base));
         }
+        if let Some(addend) = self.displaced_hit(slot, page, access) {
+            return Ok(linear.wrapping_add(addend).wrapping_sub(self.ram_base));
+        }
         let (page_pa, walk_flags) = self.walk(linear, access, user)?;
         // A resolved store is about to happen, through this TLB entry or through the host
         // pointer the caller forms (locked RMW, `rep_bulk`), so the page is dirty now. This is
@@ -1168,8 +1180,8 @@ impl Cpu {
             let addend = (self.ram_base + page).wrapping_sub(linear_page);
             // The tag lets ordinary reads through as well, which this walk allowed: a
             // shadow-stack page of this privilege with no protection key restriction. The exec
-            // entry stays if it is the same translation, since both entries of a slot must
-            // hold one page.
+            // entry stays if it is the same translation: `fill_tlb` sets the per-slot bits for
+            // this page alone.
             let data = TlbEntry {
                 tag: linear_page | TLB_TAG_SHADOW_STACK,
                 addend,
@@ -1201,7 +1213,20 @@ impl Cpu {
         self.empty_tlb_slots(false);
     }
 
+    /// Generated returns go to code in the page they were called from without a TLB check
+    /// (`jit::native::ReturnRings`), so they are forgotten with the translations: here all of
+    /// them, for a flush or a change of TLB.
+    pub(crate) fn forget_returns(&mut self) {
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &mut self.jit {
+            jit.forget_returns();
+        } else {
+            self.returns_outdated = true;
+        }
+    }
+
     fn empty_tlb_slots(&mut self, including_global: bool) {
+        self.forget_returns();
         let mut large_left = 0;
         for (word_index, ((filled_word, global_word), large_word)) in self
             .tlb_filled
@@ -1221,6 +1246,7 @@ impl Cpu {
                 // Field by field: the loop holds the bitmaps.
                 self.tlb[tlb_data_index(slot)] = TlbEntry::empty(slot);
                 self.tlb[tlb_exec_index(slot)] = TlbEntry::empty(slot);
+                self.tlb[tlb_displaced_index(slot)] = TlbEntry::empty(slot);
                 emptied &= emptied - 1;
             }
         }
@@ -1296,6 +1322,27 @@ impl Cpu {
         hit.then_some(entry.addend)
     }
 
+    /// `tlb_hit` in the slot's displaced entry, for what missed there. Swaps the two data entries
+    /// every `TLB_DISPLACED_HITS_PER_SWAP` hits; the exec entry stays, whichever page it is for.
+    fn displaced_hit(&mut self, slot: usize, page: u64, access: AccessKind) -> Option<u64> {
+        let entry = self.tlb[tlb_displaced_index(slot)];
+        let hit = match access {
+            AccessKind::Read => entry.reads(page),
+            AccessKind::Write => entry.writes(page),
+            AccessKind::Exec => false,
+        };
+        if !hit {
+            return None;
+        }
+        self.tlb_displaced_hits_left = self.tlb_displaced_hits_left.saturating_sub(1);
+        if self.tlb_displaced_hits_left == 0 {
+            self.tlb_displaced_hits_left = TLB_DISPLACED_HITS_PER_SWAP;
+            self.tlb
+                .swap(tlb_data_index(slot), tlb_displaced_index(slot));
+        }
+        Some(entry.addend)
+    }
+
     /// Slot `slot` as the three tags it stands for, `TLB_TAG_INVALID` for an access it does not
     /// let through: the write tag carries `TLB_TAG_SHADOW_STACK` for a shadow-stack page, as
     /// the shadow-stack probe compares it. The addend is the data entry's, else the exec one's.
@@ -1327,16 +1374,17 @@ impl Cpu {
         (0..2 * TLB_ENTRIES_PER_MODE).map(|slot| self.tlb_view(slot))
     }
 
-    /// Empties both entries of `slot`, leaving the per-slot bitmaps to the caller.
+    /// Empties every entry of `slot`, leaving the per-slot bitmaps to the caller.
     #[inline]
     fn empty_tlb_slot(&mut self, slot: usize) {
         self.tlb[tlb_data_index(slot)] = TlbEntry::empty(slot);
         self.tlb[tlb_exec_index(slot)] = TlbEntry::empty(slot);
+        self.tlb[tlb_displaced_index(slot)] = TlbEntry::empty(slot);
     }
 
     /// Stores the entries for linear page `page` and records the slot for the flushes; `flags`
     /// are the walk's (`TLB_FLAG_GLOBAL`, `TLB_FLAG_LARGE`). `data` and `exec` each map `page` or
-    /// are empty.
+    /// are empty. Another page's data entry moves to the displaced one, whose own page goes.
     #[inline]
     fn fill_tlb(
         &mut self,
@@ -1346,26 +1394,39 @@ impl Cpu {
         exec: TlbEntry,
         flags: TlbFlags,
     ) {
+        let pushed_out = self.tlb[tlb_data_index(slot)];
+        let displaced = &mut self.tlb[tlb_displaced_index(slot)];
+        if pushed_out.page().is_some_and(|other| other != page) {
+            *displaced = pushed_out;
+        } else if displaced.page() == Some(page) {
+            // An older walk's rights for the page: only one entry may stand for it.
+            *displaced = TlbEntry::empty(slot);
+        }
+        let shared = displaced.page().is_some();
         self.tlb[tlb_data_index(slot)] = data;
         self.tlb[tlb_exec_index(slot)] = exec;
         let word = slot / u64::BITS as usize;
         let bit = 1 << (slot % u64::BITS as usize);
         self.tlb_filled[word] |= bit;
-        self.tlb_needs_ac[word] &= !bit;
-        if flags & TLB_FLAG_GLOBAL != 0 {
-            self.tlb_global[word] |= bit;
-        } else {
+        // The bits describe the slot. While it holds a displaced page as well, each keeps the
+        // value that has the more invalidations reach it: neither page outlives a flush it
+        // should not, and a global one may go early.
+        if !shared {
+            self.tlb_needs_ac[word] &= !bit;
+            self.tlb_large[word] &= !bit;
+        }
+        if flags & TLB_FLAG_GLOBAL == 0 {
             self.tlb_global[word] &= !bit;
+        } else if !shared {
+            self.tlb_global[word] |= bit;
         }
         if flags & TLB_FLAG_LARGE != 0 {
             self.tlb_large[word] |= bit;
             self.tlb_large_regions.add(page >> TLB_LARGE_REGION_SHIFT);
-        } else {
-            self.tlb_large[word] &= !bit;
         }
     }
 
-    /// Empties the page's slot in both halves; whatever other page shares the slot goes too.
+    /// Empties the page's slot in both halves; whatever other pages share the slot go too.
     /// A large leaf is cached as many 4 KiB entries in other slots, and INVLPG of any address in
     /// it must drop them all (SDM 4.10.4.1): so every large-leaf entry of the same
     /// `TLB_LARGE_REGION_SHIFT` region goes as well. The large-page cache cannot say which leaf
@@ -1381,6 +1442,13 @@ impl Cpu {
                 *leaf = LARGE_PAGE_EMPTY;
             }
         }
+        // By region, like the large-leaf entries below: the page may have been part of a leaf.
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &mut self.jit {
+            jit.forget_returns_near(linear, TLB_LARGE_REGION_SHIFT);
+        } else {
+            self.returns_outdated = true;
+        }
         let slot = tlb_slot(linear, false);
         self.empty_tlb_slot(slot);
         self.empty_tlb_slot(TLB_ENTRIES_PER_MODE + slot);
@@ -1388,13 +1456,6 @@ impl Cpu {
         if !self.tlb_large_regions.may_hold(region) {
             return;
         }
-        // Both entries of a slot are for the same page, so either valid one names its region.
-        let entry_region = |tlb: &[TlbEntry], slot: usize| {
-            tlb[tlb_data_index(slot)]
-                .page()
-                .or(tlb[tlb_exec_index(slot)].page())
-                .map(|page| page >> TLB_LARGE_REGION_SHIFT)
-        };
         let mut remaining = LargeRegions::EMPTY;
         for (word_index, large_word) in self.tlb_large.iter_mut().enumerate() {
             let mut bits = *large_word;
@@ -1402,16 +1463,27 @@ impl Cpu {
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let slot = word_index * u64::BITS as usize + bit;
-                match entry_region(&self.tlb, slot) {
-                    Some(other) if other != region => remaining.add(other),
-                    found => {
-                        // An entry already emptied (by the slot clear above) just loses its bit.
-                        if found.is_some() {
-                            self.tlb[tlb_data_index(slot)] = TlbEntry::empty(slot);
-                            self.tlb[tlb_exec_index(slot)] = TlbEntry::empty(slot);
-                        }
-                        *large_word &= !(1 << bit);
+                // Any of the slot's pages may be the large leaf's, so each goes by its own region
+                // and the bit stays while one is left.
+                let mut left = false;
+                for index in [
+                    tlb_data_index(slot),
+                    tlb_exec_index(slot),
+                    tlb_displaced_index(slot),
+                ] {
+                    let Some(page) = self.tlb[index].page() else {
+                        continue;
+                    };
+                    let other = page >> TLB_LARGE_REGION_SHIFT;
+                    if other == region {
+                        self.tlb[index] = TlbEntry::empty(slot);
+                    } else {
+                        remaining.add(other);
+                        left = true;
                     }
+                }
+                if !left {
+                    *large_word &= !(1 << bit);
                 }
             }
         }
@@ -1424,13 +1496,19 @@ impl Cpu {
     /// current privilege level, without walking (so without side effects or faults): `None` when
     /// it holds none, which includes every MMIO page. For instruction-based sampling, which asks
     /// right after the access that filled the entry.
-    pub(super) fn cached_physical(&self, linear: u64, kind: AccessKind) -> Option<u64> {
-        self.tlb_hit(
-            tlb_slot(linear, self.cpl == USER_CPL),
-            linear & !PAGE_OFFSET_MASK,
-            kind,
-        )
-        .map(|addend| linear.wrapping_add(addend).wrapping_sub(self.ram_base))
+    pub(crate) fn cached_physical(&self, linear: u64, kind: AccessKind) -> Option<u64> {
+        let slot = tlb_slot(linear, self.cpl == USER_CPL);
+        let page = linear & !PAGE_OFFSET_MASK;
+        let displaced = self.tlb[tlb_displaced_index(slot)];
+        let displaced_addend = match kind {
+            AccessKind::Read => displaced.reads(page),
+            AccessKind::Write => displaced.writes(page),
+            AccessKind::Exec => false,
+        }
+        .then_some(displaced.addend);
+        self.tlb_hit(slot, page, kind)
+            .or(displaced_addend)
+            .map(|addend| linear.wrapping_add(addend).wrapping_sub(self.ram_base))
     }
 
     pub(super) fn phys_read(&mut self, pa: u64, size: u8) -> u64 {
@@ -1482,12 +1560,7 @@ impl Cpu {
                 // here (`Cpu::mark_code` fences the other half).
                 let host = self.ram[start..][..len].as_mut_ptr();
                 unsafe { atomic::store(host, size, val) };
-                fence(Ordering::SeqCst);
-                if self.page_has_code.get(start >> PAGE_SHIFT) != 0
-                    && !self.store_spares_code(pa, len)
-                {
-                    self.code_written(start >> PAGE_SHIFT);
-                }
+                self.look_for_code_after_store(pa, len);
                 return;
             }
             if self.page_has_code[start >> PAGE_SHIFT] != 0 && !self.store_spares_code(pa, len) {
@@ -1521,6 +1594,15 @@ impl Cpu {
             if wrote_code {
                 self.lower_code_write_barrier();
             }
+        }
+    }
+
+    /// The second half of an ordered store that no write tag vouched for (`phys_write`).
+    fn look_for_code_after_store(&mut self, pa: u64, len: usize) {
+        fence(Ordering::SeqCst);
+        let page = (pa >> PAGE_SHIFT) as usize;
+        if self.page_has_code.get(page) != 0 && !self.store_spares_code(pa, len) {
+            self.code_written(page);
         }
     }
 
@@ -1643,11 +1725,9 @@ impl Cpu {
             for (word_index, word) in filled.iter().enumerate() {
                 let mut bits = *word;
                 while bits != 0 {
-                    visit(
-                        &mut entries[tlb_data_index(
-                            word_index * u64::BITS as usize + bits.trailing_zeros() as usize,
-                        )],
-                    );
+                    let slot = word_index * u64::BITS as usize + bits.trailing_zeros() as usize;
+                    visit(&mut entries[tlb_data_index(slot)]);
+                    visit(&mut entries[tlb_displaced_index(slot)]);
                     bits &= bits - 1;
                 }
             }
@@ -1813,7 +1893,23 @@ impl Cpu {
             .map_err(stack_fault_for_non_canonical)
     }
 
+    /// Whether the 16 bytes at `linear` must be one access: a processor with AVX, as the guest's
+    /// is, makes an aligned one at once (SDM vol. 3, 9.1.1; AMD APM vol. 2, 7.3.2), and another
+    /// vCPU on its own thread would see the halves of two. Watchpoints look at 8 bytes at a time,
+    /// with the machine stopped for each.
+    fn is_wide_access(&self, linear: u64) -> bool {
+        self.ordered_memory
+            && linear & (WIDE_ACCESS_BYTES as u64 - 1) == 0
+            && !self.debug.watch_accesses
+    }
+
     pub fn read128(&mut self, linear: u64) -> ExecResult<u128> {
+        if self.is_wide_access(linear) {
+            let pa = self.translate(linear, AccessKind::Read, false)?;
+            if let Some(source) = self.ram.slice(pa, WIDE_ACCESS_BYTES) {
+                return Ok(unsafe { atomic::load_u128(source.as_ptr()) });
+            }
+        }
         let low = self.read(linear, 8)?;
         let high = self.read(linear.wrapping_add(8), 8)?;
         Ok(low as u128 | ((high as u128) << 64))
@@ -1822,7 +1918,18 @@ impl Cpu {
     pub fn write128(&mut self, linear: u64, v: u128) -> ExecResult<()> {
         // Probe both pages first: the stores below must not start if the second one faults.
         // The probe uses the page base, like a straddling `write`, so CR2 agrees.
-        self.translate(linear, AccessKind::Write, false)?;
+        let pa = self.translate(linear, AccessKind::Write, false)?;
+        if self.is_wide_access(linear) && self.ram.contains(pa, WIDE_ACCESS_BYTES as u64) {
+            let slot = tlb_slot(linear, self.cpl == USER_CPL);
+            let has_write_tag = self.tlb[tlb_data_index(slot)].writes(linear & !PAGE_OFFSET_MASK);
+            let host = self.ram[pa as usize..][..WIDE_ACCESS_BYTES].as_mut_ptr();
+            unsafe { atomic::store_u128(host, v) };
+            // `translate` marked the page dirty, but it leaves code pages to the store.
+            if !has_write_tag {
+                self.look_for_code_after_store(pa, WIDE_ACCESS_BYTES);
+            }
+            return Ok(());
+        }
         let last_page = linear.wrapping_add(15) & !PAGE_OFFSET_MASK;
         if last_page != linear & !PAGE_OFFSET_MASK {
             self.translate(last_page, AccessKind::Write, false)?;
@@ -1834,6 +1941,20 @@ impl Cpu {
     /// Decodes the instruction at `rip`, through the decode cache. Marks the page(s) it was
     /// read from as holding code so later stores invalidate the cache.
     pub fn fetch_decode(&mut self) -> ExecResult<Insn> {
+        loop {
+            // `mark_code` can wait for another vCPU's INVLPGB of the page just translated.
+            let shootdowns = self.shootdowns_taken;
+            let cr2 = self.cr2;
+            let fetched = self.fetch_decode_once();
+            if self.shootdowns_taken == shootdowns {
+                return fetched;
+            }
+            // Of a fault that may be none now.
+            self.cr2 = cr2;
+        }
+    }
+
+    fn fetch_decode_once(&mut self) -> ExecResult<Insn> {
         let rip = self.fetch_linear()?;
         let mode = self.code_mode();
         let pa = self.translate(rip, AccessKind::Exec, false)?;
@@ -1855,6 +1976,10 @@ impl Cpu {
         }
         // Flag the page before reading it: see `mark_code`.
         self.mark_code(pa);
+        #[cfg(test)]
+        if let Some(hook) = AFTER_FETCH_MARK.take() {
+            hook(self);
+        }
         buf[..len].copy_from_slice(&self.ram[start..start + len]);
         match decode::decode_in_mode(&buf[..len], mode) {
             Ok(insn) => {
@@ -1906,6 +2031,13 @@ impl Cpu {
         }
         Ok(insn)
     }
+}
+
+// What another vCPU does while `mark_code` waits for it, for tests.
+#[cfg(test)]
+thread_local! {
+    pub(super) static AFTER_FETCH_MARK: core::cell::Cell<Option<fn(&mut Cpu)>> =
+        const { core::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

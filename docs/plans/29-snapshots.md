@@ -54,7 +54,7 @@ The native engine runs vCPUs on threads; the WebKit engine time-shares them. A s
 
 ### After a restore (`settle`)
 
-`set_cpl` recomputes the TLB base, the TLB is flushed, and `shadow_stack_on` is recomputed. Devices get `VirtioDev::restored`: virtio-gpu takes the screen back and repaints its scanout, which the new machine's `DisplayHandle` has never seen. The cursor image comes back with the guest's next cursor update.
+`set_cpl` recomputes the TLB base, the TLB is flushed, and `shadow_stack_on` is recomputed. A snapshot is taken with every vCPU outside generated code, so nothing the JIT keeps in host registers is missing from it. The lazy flag record can be of a kind only one backend makes (`LazyFlagsOp::HostCompare`, aarch64), so every backend and the interpreter reads every kind. Devices get `VirtioDev::restored`: virtio-gpu takes the screen back and repaints its scanout, which the new machine's `DisplayHandle` has never seen. The cursor image comes back with the guest's next cursor update.
 
 ## I/O consistency
 
@@ -81,7 +81,7 @@ Guest wall time continues from the snapshot: the RTC and the guest clock do not 
 
 ### The persistent JIT cache
 
-`--jit-cache FILE` (and a named machine's `jit-cache.bin`, `40-jit-persistence.md`) combines with `--suspend-to`, `--resume-from FILE`, `--resume-from DIR/NNNN.checkpoint`, `--checkpoint-dir` and `--checkpoint-every`. The cache is not machine state: the machine holds it outside `Cpu` and the devices, so it is in no snapshot. A suspend saves it to its store first, as the disks are flushed, and a resumed machine reads its store when it is made, so it starts warm. Blocks are found by their guest bytes and checked against them, so resuming with another machine's cache, a missing one, or one written by the other native backend (a different fingerprint) is only colder. The WebAssembly build has no persistent cache. `machine/suspend/tests.rs` `a_suspend_saves_the_persistent_cache_and_the_resumed_machine_reuses_it` suspends the checksum guest with a cache, resumes it with that cache (hits), an empty one and garbage, and gets the uninterrupted result each time.
+`--jit-cache FILE` (and a named machine's `jit-cache.bin`, `40-jit-persistence.md`) combines with `--suspend-to`, `--resume-from FILE`, `--resume-from DIR/NNNN.checkpoint`, `--checkpoint-dir` and `--checkpoint-every`. The cache is not machine state: the machine holds it outside `Cpu` and the devices, so it is in no snapshot. A suspend saves it to its store first, as the disks are flushed, and a resumed machine reads its store when it is made, so it starts warm. Blocks are found by their guest bytes and checked against them, so resuming with another machine's cache, a missing one, or one written by the other native backend (a different fingerprint) is only colder. The WebAssembly build's cache holds only which code was hot, in a format of its own. `machine/suspend/tests.rs` `a_suspend_saves_the_persistent_cache_and_the_resumed_machine_reuses_it` suspends the checksum guest with a cache, resumes it with that cache (hits), an empty one and garbage, and gets the uninterrupted result each time.
 
 ## Checked
 

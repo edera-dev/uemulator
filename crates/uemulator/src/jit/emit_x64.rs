@@ -35,7 +35,7 @@ use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
     Dst, Lower, Lowering, Src,
 };
-use super::native::{LinkSite, ResolveTarget};
+use super::native::{LinkEntry, LinkSite, ResolveTarget};
 use super::reloc::RelocTarget;
 use super::transitions::{self, ExitSource, Transition};
 use super::vector::{
@@ -1207,6 +1207,8 @@ pub(crate) struct Gen<'a> {
     /// Where the targets of cross-page exits are mapped as the block is translated (see
     /// `emit.rs`).
     pub resolve: ResolveTarget<'a>,
+    /// Other vCPUs run on threads of their own (`Cpu::ordered_memory`).
+    pub ordered_memory: bool,
     /// Per instruction: must the lazy flags it sets be recorded (`helpers::flag_record_needed`).
     flag_record_needed: Vec<bool>,
     /// The instruction being lowered has a dead flag record, which `store_lazy_op` leaves out.
@@ -1320,6 +1322,7 @@ impl<'a> Gen<'a> {
             link_entry_miss: None,
             links: Vec::new(),
             resolve: &|_| None,
+            ordered_memory: false,
             flag_record_needed: flag_record_needed(insns),
             skip_flag_record: false,
             flag_records_skipped: 0,
@@ -1868,9 +1871,14 @@ impl<'a> Gen<'a> {
             phys_page,
             // Only a same-page target the slot names by offset (a landing passes its page,
             // and an unresolved cross-page target has none yet but another page).
-            unchecked: phys_page.is_none()
+            entry: if phys_page.is_none()
                 && target_rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT
-                && target_rip > self.entry_rip,
+                && target_rip > self.entry_rip
+            {
+                LinkEntry::Body
+            } else {
+                LinkEntry::Checked
+            },
         });
         self.a.code.extend_from_slice(&LINK_JMP);
     }
@@ -4412,7 +4420,7 @@ impl<'a> Gen<'a> {
     }
 
     /// Host flags that answer condition `cc` (not a parity one) from the lazy record, else a
-    /// jump to `generic`: ZF and SF inline from the result of any record but `Eflags`
+    /// jump to `generic`: ZF and SF inline from the result of any record that has one
     /// (`rebuild_zero_and_sign`), everything else from `arch_x64::flags_stub`
     /// (`host_flags_from_record`). The inline test is worth its bytes next to the stub: a
     /// memory destination's self-modifying-code check kills the host flags, so `dec dword
@@ -4436,15 +4444,23 @@ impl<'a> Gen<'a> {
     }
 
     /// Host ZF and SF as the guest's from the lazy record's result, shifted up so the operand
-    /// size's sign bit is bit 63, for every record except `Eflags` (which jumps to `generic`,
-    /// the stub): all of them take ZF and SF from the result alone (`flags::compute`'s `szp`). A store's
+    /// size's sign bit is bit 63, for every record that holds a result: those take ZF and SF from
+    /// it alone (`flags::compute`'s `szp`). `Eflags` and `HostCompare`, which an aarch64 host's
+    /// snapshot can leave here, hold none and jump to `generic`, the stub. A store's
     /// self-modifying-code check clobbers the host flags, so a `dec dword [mem]; jnz` loop
     /// reaches the branch with only the record. Clobbers `ACC`, `OPERAND` and `SCRATCH_C`.
     fn rebuild_zero_and_sign(&mut self, generic: Label) {
-        const _: () = assert!(LazyFlagsOp::Eflags as u8 == 0);
+        // The low bits of the op are 0 for the records without a result and for no other, so one
+        // test finds both.
+        const RESULT_KIND_BITS: u8 = 0xf;
+        const _: () = assert!(
+            LazyFlagsOp::Eflags as u8 & RESULT_KIND_BITS == 0
+                && LazyFlagsOp::HostCompare as u8 & RESULT_KIND_BITS == 0
+                && LazyFlagsOp::SzpCfOf as u8 <= RESULT_KIND_BITS
+        );
         let result = SCRATCH_C;
         self.a.ld_ext(ACC, mem(CPU, LAZY_OP), 2, false);
-        self.a.test_ri(ACC, 0xff, false);
+        self.a.test_ri(ACC, RESULT_KIND_BITS as i32, false);
         self.a.jcc(E, generic);
         self.a.shift_ri(SHR, ACC, LAZY_SIZE_SHIFT as u8, false);
         // The count the shift below takes from cl: 64 - 8 * size
@@ -5144,8 +5160,13 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
-            // lfence, mfence, sfence: one CPU, so ordering is free
-            0x1ae if !is_mem && insn.rep == 0 && matches!(insn.reg & 7, 5..=7) => {}
+            // lfence, mfence, sfence. The host orders all but a store before a later load, which
+            // only another vCPU's thread can tell: mfence is the host's own then.
+            0x1ae if !is_mem && insn.rep == 0 && matches!(insn.reg & 7, 5..=7) => {
+                if insn.reg & 7 == 6 && self.ordered_memory {
+                    self.a.mfence();
+                }
+            }
             // cdqe / cwde: sign-extend eax (ax) into rax (eax). Loads and `mov`s only, so the
             // host flags survive.
             0x98 if wide => {
@@ -5388,7 +5409,7 @@ impl<'a> Gen<'a> {
                 self.st_gpr(GUEST_RSP, ADDR);
                 let target = next.wrapping_add(insn.imm as u64);
                 // The link to a forward target in this page skips its entry checks
-                // (`LinkSite::unchecked`), so a push that rewrote the target ends the block here.
+                // (`LinkSite::entry`), so a push that rewrote the target ends the block here.
                 self.smc_check(insn_index, target);
                 self.count_exit(ExitSource::Call, next, target);
                 self.chain_to(target, retired);
@@ -6293,9 +6314,10 @@ impl<'a> Gen<'a> {
                 self.a.alu_ri(AND, SCRATCH_C, !ARITH as i32, true);
                 self.a.alu_rr(OR, SCRATCH_C, VALUE, true);
                 self.a.st(mem(CPU, EFLAGS), SCRATCH_C, 8);
-                // `LazyFlagsOp::Eflags` with no size: the flags are the ones in `Cpu::eflags`.
-                const _: () = assert!(LazyFlagsOp::Eflags as u8 == 0);
-                self.a.st_imm16(mem(CPU, LAZY_OP), 0);
+                // The flags are the ones in `Cpu::eflags`. The size byte above the op stays, as
+                // `flags::compute` wants a real one for any record.
+                self.a.mov_imm(VALUE, LazyFlagsOp::Eflags as u64);
+                self.a.st(mem(CPU, LAZY_OP), VALUE, 1);
             }
             ScalarFloatOp::ToInteger { truncate } => {
                 let opcode = if truncate {

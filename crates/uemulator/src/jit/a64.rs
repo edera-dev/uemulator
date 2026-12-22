@@ -11,6 +11,8 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+#[cfg(jit_profile)]
+use super::profile::Role;
 use super::reloc::{Reloc, RelocEncoding, RelocTarget};
 
 pub(crate) const NOP_WORD: u32 = 0xd503_201f;
@@ -107,14 +109,26 @@ pub const FP_SUB: u32 = 0x1e20_3800;
 pub const FP_MUL: u32 = 0x1e20_0800;
 pub const FP_DIV: u32 = 0x1e20_1800;
 pub const FP_SQRT: u32 = 0x1e21_c000;
+/// With FPCR.AH set, x86's min and max: the second operand for a NaN or two zeros.
+pub const FP_MAX: u32 = 0x1e20_4800;
+pub const FP_MIN: u32 = 0x1e20_5800;
+/// Scalar compares into an all-ones or zero low element: `vn` equal to (quiet), at least, and
+/// greater than `vm` (both signaling).
+pub const FP_CMEQ: u32 = 0x5e20_e400;
+pub const FP_CMGE: u32 = 0x7e20_e400;
+pub const FP_CMGT: u32 = 0x7ea0_e400;
 const FP_TYPE_SHIFT: u32 = 22;
 /// `float_fused` operations: `va + vn * vm`, `va - vn * vm`, `-va - vn * vm`, `vn * vm - va`.
 pub const FP_MADD: u32 = 0x1f00_0000;
 pub const FP_MSUB: u32 = 0x1f00_8000;
 pub const FP_NMADD: u32 = 0x1f20_0000;
 pub const FP_NMSUB: u32 = 0x1f20_8000;
-/// Reverses the lanes inside each 64-bit half (`vec_unary`).
+/// Reverses the lanes inside each 64-bit half (`vec_unary`), 32-bit or 16-bit element.
 pub const VEC_REV64: u32 = 0x4e20_0800;
+pub const VEC_REV32: u32 = 0x6e20_0800;
+pub const VEC_REV16: u32 = 0x4e20_1800;
+/// `cmlt vd, vn, #0` for `Asm::vec_unary`: the sign of each lane in all its bits.
+pub const VEC_CMLT_ZERO: u32 = 0x4e20_a800;
 /// The low halves of `vn` and `vm` interleaved, a lane of `vn` first (punpckl*).
 pub const VEC_ZIP1: u32 = 0x4e00_3800;
 /// Widening multiplies of the low half of `vn` and `vm` into lanes twice as wide (`size` the
@@ -159,6 +173,14 @@ pub const VEC_SXTL_DWORDS: u32 = 0x0f20_a400;
 pub const VEC_UPPER_HALF: u32 = 1 << 30;
 pub const VEC_FCVTL: u32 = 0x0e61_7800;
 pub const VEC_FCVTN: u32 = 0x0e61_6800;
+/// x86's min and max per lane under FPCR.AH, as `FP_MIN` and `FP_MAX`.
+pub const VEC_FMAX: u32 = 0x4e20_f400;
+pub const VEC_FMIN: u32 = 0x4ea0_f400;
+/// FEAT_FRINTTS for `Asm::vec_unary`: each lane rounded to an integer that fits 32 signed bits,
+/// toward zero or by FPCR.RMode, still as a float; one that does not fit becomes -2^31 and
+/// raises invalid, as x86's conversions do. Both raise inexact.
+pub const VEC_FRINT32Z: u32 = 0x4e21_e800;
+pub const VEC_FRINT32X: u32 = 0x6e21_e800;
 /// `fneg` for `Asm::vec_unary` (only the sign bit changes, NaNs included).
 pub const VEC_FNEG: u32 = 0x6ea0_f800;
 /// `fsqrt` for `Asm::vec_unary`, `size` as for the floating-point `vec_op` forms.
@@ -170,6 +192,8 @@ pub const VEC_ORN: u32 = 0x4ee0_1c00;
 /// `bit vd.16b, vn.16b, vm.16b`: the bits of `vn` where `vm` is set, `vd`'s own elsewhere
 /// (`vm ? vn : vd`, unlike `VEC_BSL` the mask is not the destination).
 pub const VEC_BIT: u32 = 0x6ea0_1c00;
+/// `bif vd.16b, vn.16b, vm.16b`: `vm ? vd : vn`.
+pub const VEC_BIF: u32 = 0x6ee0_1c00;
 /// Shifts of each lane of `vn` by the signed low byte of the same lane of `vm`: left when it is
 /// positive, right (logical for `USHL`, arithmetic for `SSHL`) when negative.
 pub const VEC_USHL: u32 = 0x6e20_4400;
@@ -198,6 +222,10 @@ const PAIR_OFFSET_SCALE: i32 = 8;
 const IMM26_MASK: u32 = 0x03ff_ffff;
 const IMM19_MASK: u32 = 0x7_ffff;
 const IMM19_SHIFT: u32 = 5;
+const IMM14_MASK: u32 = 0x3fff;
+const IMM14_SHIFT: u32 = 5;
+/// Words a `tbz` reaches either way.
+const IMM14_REACH: i64 = 1 << 13;
 const IMM26_SIGNED_LIMIT: i64 = 1 << 25;
 
 /// Unsigned 12-bit immediates of add/sub and of the scaled load/store offset.
@@ -215,18 +243,28 @@ enum Fixup {
     Imm26,
     /// `b.cond`, `cbz`, `cbnz`, `ldr` (literal): 19-bit offset from bit 5.
     Imm19,
+    /// `tbz`, `tbnz`: 14-bit offset from bit 5, +-32 KiB. A block can be longer than that
+    /// (`Asm::test_branch_out_of_reach`).
+    Imm14,
     /// `adr`: a 21-bit byte offset split over bits 5..24 (immhi) and 29..30 (immlo). Labels are
     /// word aligned, so immlo is always zero.
     Adr,
 }
 
 pub(crate) struct Asm {
+    #[cfg(jit_profile)]
+    role: Role,
+    /// One per word of `code`.
+    #[cfg(jit_profile)]
+    pub roles: Vec<Role>,
     pub code: Vec<u32>,
     /// Address the code will run at. Must be where the words are finally written, because
     /// `here` and `b_abs` compute pc-relative offsets against it.
     base: u64,
     /// Position (in words) each label was bound to.
     labels: Vec<Option<usize>>,
+    /// The last of those positions: positions only grow.
+    last_bound: usize,
     /// Branches emitted before their target was bound: (word index, label, field to patch).
     fixes: Vec<(usize, Label, Fixup)>,
     /// 64-bit constants to place after the code (see `literal`): the label bound to the first of
@@ -243,8 +281,21 @@ pub(crate) struct Asm {
     /// instruction that called out: a call clobbers v16-v31, where `emit::VectorCache` keeps
     /// guest vector lanes.
     pub calls: u32,
-    /// The one instruction `write_pinned` lets through.
+    /// How many words of `code` are instructions: `finish` puts the literals after them. For
+    /// tests that look for an instruction, which a literal's bits can match by chance.
+    #[cfg(test)]
+    pub instruction_words: usize,
+    /// The general registers written since the block compiler last cleared this, one bit each:
+    /// how it notices that a lowering used a register it keeps a value in between
+    /// instructions (`emit::Gen::sync_translations`).
+    pub written: u64,
+    /// Inside `write_pinned`.
     pinned_write_allowed: bool,
+    /// Whether `finish` met a `tbz` whose label is past its reach (+-32 KiB), which leaves the code
+    /// wrong: compile it again with `far_test_branches`.
+    pub test_branch_out_of_reach: bool,
+    /// Makes `branch_if_bit_clear` two instructions that reach as far as `b`.
+    pub far_test_branches: bool,
     /// Memory no load or store may address through `[base, #offset]`: the `Cpu::gpr` slots of
     /// the pinned registers, which are stale while generated code runs (`reserve_slots`).
     reserved_slots: Vec<(u32, core::ops::Range<u32>)>,
@@ -258,6 +309,25 @@ pub(crate) enum AtomicOp {
     Clear = 1,
     Xor = 2,
     Set = 3,
+}
+
+/// Whether an instruction the encoders here make writes NZCV. A `bl` is not one: what a callee
+/// leaves is not in its encoding.
+pub(crate) fn writes_nzcv(word: u32) -> bool {
+    /// adds/subs (immediate); adds/subs (register); ands (immediate); ands/bics (register);
+    /// adcs/sbcs, rmif and setf; ccmp/ccmn; fcmp; fccmp; msr nzcv
+    const WRITERS: [(u32, u32); 9] = [
+        (0x3f00_0000, 0x3100_0000),
+        (0x3f00_0000, 0x2b00_0000),
+        (0x7f80_0000, 0x7200_0000),
+        (0x7f00_0000, 0x6a00_0000),
+        (0x3fe0_0000, 0x3a00_0000),
+        (0x3fe0_0000, 0x3a40_0000),
+        (0xff20_fc07, 0x1e20_2000),
+        (0xff20_0c00, 0x1e20_0400),
+        (0xffff_ffe0, 0xd51b_4200),
+    ];
+    WRITERS.iter().any(|&(mask, value)| word & mask == value)
 }
 
 /// The general registers an encoded instruction writes, which every encoder must declare when it
@@ -329,18 +399,48 @@ pub(crate) fn encode_bitmask(val: u64, is64: bool) -> Option<u32> {
     Some((n << 12) | (immr << 6) | (size_prefixed_imms & 0x3f))
 }
 
+/// Whether `value` is an immediate of the logic instructions at this width.
+pub(super) fn is_bitmask_immediate(value: u64, is64: bool) -> bool {
+    encode_bitmask(value, is64).is_some()
+}
+
 impl Asm {
+    /// What the instructions emitted until `leave_role` are for (`jit/profile.rs`).
+    #[cfg(jit_profile)]
+    pub fn enter_role(&mut self, role: Role) -> Role {
+        let outer = self.role;
+        if outer != Role::ShadowStack {
+            self.role = role;
+        }
+        outer
+    }
+
+    #[cfg(jit_profile)]
+    pub fn leave_role(&mut self, outer: Role) {
+        self.role = outer;
+    }
+
     pub fn new(base: u64) -> Asm {
         Asm {
+            #[cfg(jit_profile)]
+            role: Role::default(),
+            #[cfg(jit_profile)]
+            roles: Vec::new(),
             code: Vec::new(),
             base,
             labels: Vec::new(),
+            last_bound: 0,
             fixes: Vec::new(),
             pool: Vec::new(),
             relocs: Vec::new(),
+            #[cfg(test)]
+            instruction_words: 0,
             reserved: 0,
             calls: 0,
+            written: 0,
             pinned_write_allowed: false,
+            test_branch_out_of_reach: false,
+            far_test_branches: false,
             reserved_slots: Vec::new(),
         }
     }
@@ -371,15 +471,12 @@ impl Asm {
         }
     }
 
-    /// Emits one instruction that writes a reserved register on purpose: the generator's own
-    /// guest register accesses (`Gen::store_gpr`, `Gen::write_reg`).
+    /// Lets `emit` write reserved registers: the generator's own guest register accesses
+    /// (`Gen::define_gpr`, `Gen::store_gpr`, `Gen::write_reg`).
     pub fn write_pinned(&mut self, emit: impl FnOnce(&mut Asm)) {
         self.pinned_write_allowed = true;
         emit(self);
-        assert!(
-            !self.pinned_write_allowed,
-            "write_pinned emitted no instruction"
-        );
+        self.pinned_write_allowed = false;
     }
 
     /// Appends one instruction. A write to a reserved register is a generator bug that would
@@ -392,6 +489,7 @@ impl Asm {
             Writes::Gp(rd) => 1u64 << rd,
             Writes::GpPair(rt, rt2) => 1u64 << rt | 1u64 << rt2,
         };
+        self.written |= written;
         let pinned = written & self.reserved as u64 != 0;
         if cfg!(test) {
             assert!(
@@ -401,7 +499,8 @@ impl Asm {
                 self.reserved
             );
         }
-        self.pinned_write_allowed = false;
+        #[cfg(jit_profile)]
+        self.roles.push(self.role);
         self.code.push(word);
     }
 
@@ -438,6 +537,26 @@ impl Asm {
 
     pub fn bind(&mut self, label: Label) {
         self.labels[label] = Some(self.code.len());
+        self.last_bound = self.code.len();
+    }
+
+    /// The words emitted since `label` was bound, if they do the same anywhere else in the block:
+    /// no branch, literal or call among them and no other label that something could branch to.
+    pub fn movable_since(&self, label: Label) -> Option<core::ops::Range<usize>> {
+        let start = self.labels[label]?;
+        let branches = self.fixes.last().is_some_and(|&(at, ..)| at >= start);
+        let relocated = self
+            .relocs
+            .last()
+            .is_some_and(|reloc| reloc.offset as usize >= start * 4);
+        (self.last_bound == start && !branches && !relocated).then_some(start..self.code.len())
+    }
+
+    /// Emits the words of `range` (`movable_since`) again.
+    pub fn repeat(&mut self, range: core::ops::Range<usize>) {
+        self.code.extend_from_within(range.clone());
+        #[cfg(jit_profile)]
+        self.roles.extend_from_within(range);
     }
 
     /// Byte offset from `base` a label was bound to (after `finish` for literals).
@@ -445,15 +564,34 @@ impl Asm {
         self.labels[label].map(|word| word as u32 * 4)
     }
 
-    /// Patches every branch to a label. The offsets are not range-checked: `b.cond`/`cbz` reach
+    /// The byte offset of the last branch to `label` so far, if any.
+    #[cfg(test)]
+    pub fn last_branch_to(&self, label: Label) -> Option<u64> {
+        let branches = self.fixes.iter().rev();
+        branches
+            .filter(|&&(_, target, _)| target == label)
+            .map(|&(at, ..)| at as u64 * 4)
+            .next()
+    }
+
+    /// Patches every branch to a label. Only `tbz`'s offsets are range-checked
+    /// (`test_branch_out_of_reach`): `b.cond`/`cbz` reach
     /// only +-1 MiB and `b` +-128 MiB, far more than one block (at most `MAX_INSNS` instructions
     /// plus their out-of-line slow paths) ever spans. Panics on a label that was never bound.
     pub fn finish(&mut self) {
+        #[cfg(test)]
+        {
+            self.instruction_words = self.code.len();
+        }
         self.flush_pool();
         for &(at, label, fixup) in &self.fixes {
             let offset = self.labels[label].expect("unbound label") as i64 - at as i64;
             match fixup {
                 Fixup::Imm26 => self.code[at] |= (offset as u32) & IMM26_MASK,
+                Fixup::Imm14 => {
+                    self.test_branch_out_of_reach |= !(-IMM14_REACH..IMM14_REACH).contains(&offset);
+                    self.code[at] |= ((offset as u32) & IMM14_MASK) << IMM14_SHIFT
+                }
                 Fixup::Imm19 | Fixup::Adr => {
                     self.code[at] |= ((offset as u32) & IMM19_MASK) << IMM19_SHIFT
                 }
@@ -543,6 +681,22 @@ impl Asm {
         self.put(0x5400_0000 | cond, Writes::Nothing);
     }
 
+    /// Goes to `label` when bit `bit` of `rt` is 0. Touches no flags.
+    pub fn branch_if_bit_clear(&mut self, rt: u32, bit: u32, label: Label) {
+        const TBZ: u32 = 0x3600_0000;
+        const TBNZ: u32 = 0x3700_0000;
+        // The bit's number is split: b5 in bit 31, b40 in bits 19..23.
+        let fields = (bit >> 5) << 31 | (bit & 31) << 19 | rt;
+        if self.far_test_branches {
+            const OVER_THE_NEXT: u32 = 2 << IMM14_SHIFT;
+            self.put(TBNZ | fields | OVER_THE_NEXT, Writes::Nothing);
+            self.b(label);
+        } else {
+            self.fixes.push((self.code.len(), label, Fixup::Imm14));
+            self.put(TBZ | fields, Writes::Nothing);
+        }
+    }
+
     pub fn cbz(&mut self, rt: u32, label: Label, is64: bool) {
         self.fixes.push((self.code.len(), label, Fixup::Imm19));
         self.put(
@@ -555,6 +709,24 @@ impl Asm {
         self.fixes.push((self.code.len(), label, Fixup::Imm19));
         self.put(
             if is64 { 0xb500_0000 } else { 0x3500_0000 } | rt,
+            Writes::Nothing,
+        );
+    }
+
+    /// Branches to `label`, a few instructions away (`Fixup::Imm14`), when `bit` of `rt` is clear
+    /// (`tbz`) or set (`tbnz`).
+    pub fn tbz(&mut self, rt: u32, bit: u32, label: Label) {
+        self.test_bit_branch(0x3600_0000, rt, bit, label);
+    }
+    pub fn tbnz(&mut self, rt: u32, bit: u32, label: Label) {
+        self.test_bit_branch(0x3700_0000, rt, bit, label);
+    }
+    fn test_bit_branch(&mut self, opcode: u32, rt: u32, bit: u32, label: Label) {
+        const BIT_LOW_SHIFT: u32 = 19;
+        const BIT_HIGH_SHIFT: u32 = 31;
+        self.fixes.push((self.code.len(), label, Fixup::Imm14));
+        self.put(
+            opcode | (bit >> 5) << BIT_HIGH_SHIFT | (bit & 31) << BIT_LOW_SHIFT | rt,
             Writes::Nothing,
         );
     }
@@ -603,6 +775,14 @@ impl Asm {
         self.put(0x9400_0000 | (offset as u32 & IMM26_MASK), Writes::Nothing);
     }
 
+    /// `bl_stub` to a stub that clobbers only its result register, so no call as far as `calls`
+    /// is concerned.
+    pub fn bl_leaf(&mut self, target: u64) {
+        let calls = self.calls;
+        self.bl_stub(target);
+        self.calls = calls;
+    }
+
     pub fn blr(&mut self, rn: u32) {
         self.check_leaves_through_stub();
         self.calls += 1;
@@ -643,27 +823,56 @@ impl Asm {
         );
     }
 
-    /// Loads any 64-bit constant: one `movn` when the top 48 bits are all ones, otherwise a
-    /// `movz` for the first non-zero halfword and a `movk` for each further one.
+    /// `movn wd, #imm, lsl #(16 * hw)`: the NOT of the shifted immediate in the low half, the
+    /// upper half clear.
+    pub fn movn_w(&mut self, rd: u32, imm: u32, hw: u32) {
+        self.put(
+            0x1280_0000 | hw << HW_SHIFT | (imm & 0xffff) << IMM16_SHIFT | rd,
+            Writes::Gp(rd),
+        );
+    }
+
+    /// Loads any 64-bit constant in the fewest instructions of: a `movz`, or a `movn` at either
+    /// width, for one halfword and a `movk` for each further one that the first did not already
+    /// make right, or one `orr` of a bitmask immediate.
     pub fn mov_imm(&mut self, rd: u32, v: u64) {
-        if v == 0 {
-            self.movz(rd, 0, 0);
+        const ONES: u32 = 0xffff;
+        let halfword = |hw: u32| (v >> (16 * hw)) as u32 & ONES;
+        let differing = |fill: u32, halfwords: u32| {
+            (0..halfwords)
+                .filter(|&hw| halfword(hw) != fill)
+                .count()
+                .max(1)
+        };
+        let from_zeros = differing(0, 4);
+        let from_ones = differing(ONES, 4);
+        let from_word_ones = if v >> WREG_BITS == 0 {
+            differing(ONES, 2)
+        } else {
+            usize::MAX
+        };
+        let fewest = from_zeros.min(from_ones).min(from_word_ones);
+        if fewest > 1 && self.logic_imm(0x3200_0000, rd, XZR, v, true) {
             return;
         }
-        if !v >> 16 == 0 {
-            self.movn(rd, (!v) as u32, 0);
-            return;
+        let (fill, halfwords) = if from_zeros == fewest {
+            (0, 4)
+        } else if from_word_ones == fewest {
+            (ONES, 2)
+        } else {
+            (ONES, 4)
+        };
+        let first = (0..halfwords)
+            .find(|&hw| halfword(hw) != fill)
+            .unwrap_or_default();
+        match (fill, halfwords) {
+            (0, _) => self.movz(rd, halfword(first), first),
+            (_, 2) => self.movn_w(rd, !halfword(first), first),
+            _ => self.movn(rd, !halfword(first), first),
         }
-        let mut first = true;
-        for hw in 0..4 {
-            let part = ((v >> (16 * hw)) & 0xffff) as u32;
-            if part != 0 {
-                if first {
-                    self.movz(rd, part, hw);
-                    first = false;
-                } else {
-                    self.movk(rd, part, hw);
-                }
+        for hw in first + 1..halfwords {
+            if halfword(hw) != fill {
+                self.movk(rd, halfword(hw), hw);
             }
         }
     }
@@ -696,6 +905,47 @@ impl Asm {
         const SHIFT_BY_12: u32 = 1 << 22;
         self.addsub_imm(0x1100_0000 | SHIFT_BY_12, rd, rn, imm, true);
     }
+    /// `rd = rn + constant` at either width, leaving the flags alone. A constant that two
+    /// 12-bit immediates cannot make goes through `scratch`, which must not be `rn`.
+    pub fn add_constant(&mut self, rd: u32, rn: u32, constant: i64, scratch: u32, is64: bool) {
+        const IMM12_BITS: u32 = 12;
+        const LSL_12: u32 = 1 << 22;
+        let constant = if is64 {
+            constant
+        } else {
+            constant as i32 as i64
+        };
+        let magnitude = constant.unsigned_abs();
+        if magnitude >> (2 * IMM12_BITS) != 0 {
+            self.mov_imm(
+                scratch,
+                if is64 {
+                    constant as u64
+                } else {
+                    constant as u32 as u64
+                },
+            );
+            self.add(rd, rn, scratch, is64);
+            return;
+        }
+        let op = if constant < 0 {
+            0x5100_0000
+        } else {
+            0x1100_0000
+        };
+        let (high, low) = (
+            (magnitude >> IMM12_BITS) as u32,
+            magnitude as u32 & (IMM12_LIMIT - 1),
+        );
+        if high == 0 {
+            self.addsub_imm(op, rd, rn, low, is64);
+            return;
+        }
+        self.addsub_imm(op | LSL_12, rd, rn, high, is64);
+        if low != 0 {
+            self.addsub_imm(op, rd, rd, low, is64);
+        }
+    }
     pub fn sub_imm(&mut self, rd: u32, rn: u32, imm: u32, is64: bool) {
         self.addsub_imm(0x5100_0000, rd, rn, imm, is64);
     }
@@ -704,6 +954,20 @@ impl Asm {
     }
     pub fn subs_imm(&mut self, rd: u32, rn: u32, imm: u32, is64: bool) {
         self.addsub_imm(0x7100_0000, rd, rn, imm, is64);
+    }
+
+    /// `adds` or `subs rd, rn, #imm`, the 12-bit immediate shifted left by 12 or not.
+    pub fn add_sub_flags_imm(
+        &mut self,
+        subtract: bool,
+        rd: u32,
+        rn: u32,
+        imm: u32,
+        shifted_by_12: bool,
+        is64: bool,
+    ) {
+        let op = if subtract { 0x7100_0000 } else { 0x3100_0000 };
+        self.addsub_imm(op | (shifted_by_12 as u32) << 22, rd, rn, imm, is64);
     }
 
     fn reg3(&mut self, op: u32, rd: u32, rn: u32, rm: u32, is64: bool) {
@@ -745,6 +1009,51 @@ impl Asm {
     }
     pub fn eor(&mut self, rd: u32, rn: u32, rm: u32, is64: bool) {
         self.reg3(0x4a00_0000, rd, rn, rm, is64);
+    }
+    /// `rd = rn & !rm`.
+    pub fn bic(&mut self, rd: u32, rn: u32, rm: u32, is64: bool) {
+        self.reg3(0x0a20_0000, rd, rn, rm, is64);
+    }
+    /// `bic` that sets N and Z from the result and clears C and V.
+    pub fn bics(&mut self, rd: u32, rn: u32, rm: u32, is64: bool) {
+        self.reg3(0x6a20_0000, rd, rn, rm, is64);
+    }
+    /// `orn rd, xzr, rm`: rd = !rm.
+    pub fn mvn(&mut self, rd: u32, rm: u32, is64: bool) {
+        self.reg3(0x2a20_0000, rd, XZR, rm, is64);
+    }
+    /// Full 64-bit products of two W registers, zero- and sign-extended.
+    pub fn umull(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.reg3(0x9ba0_7c00, rd, rn, rm, false);
+    }
+    pub fn smull(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.reg3(0x9b20_7c00, rd, rn, rm, false);
+    }
+    /// 64-bit `cmp rn, rm, asr #63`: rn against the sign of rm.
+    pub fn cmp_sign(&mut self, rn: u32, rm: u32) {
+        const ASR: u32 = 2 << 22;
+        self.reg3(0x6b00_0000 | ASR | 63 << IMM6_SHIFT, XZR, rn, rm, true);
+    }
+    /// `cmp xn, wm, sxtw`.
+    pub fn cmp_sxtw(&mut self, rn: u32, rm: u32) {
+        self.reg3(0x6b20_c000, XZR, rn, rm, true);
+    }
+    /// 32-bit `adds`, `subs` and `ands rd, rn, rm, lsl #shift`.
+    pub fn adds_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        self.reg3(0x2b00_0000 | shift << IMM6_SHIFT, rd, rn, rm, false);
+    }
+    pub fn subs_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        self.reg3(0x6b00_0000 | shift << IMM6_SHIFT, rd, rn, rm, false);
+    }
+    pub fn ands_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        self.reg3(0x6a00_0000 | shift << IMM6_SHIFT, rd, rn, rm, false);
+    }
+    /// 32-bit `subs rd, rn, rm, sxtb` or `sxth`. Register 31 as `rn` would be the stack pointer.
+    pub fn subs_sign_extended(&mut self, rd: u32, rn: u32, rm: u32, bytes: u8) {
+        const SXTB: u32 = 0b100 << 13;
+        const SXTH: u32 = 0b101 << 13;
+        let extend = if bytes == 1 { SXTB } else { SXTH };
+        self.reg3(0x6b20_0000 | extend, rd, rn, rm, false);
     }
     /// High 64 bits of the signed 128-bit product.
     pub fn smulh(&mut self, rd: u32, rn: u32, rm: u32) {
@@ -832,10 +1141,22 @@ impl Asm {
 
     /// 64-bit `add rd, rn, rm, lsl #shift`.
     pub fn add_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
-        self.put(
-            0x8b00_0000 | rm << RM_SHIFT | shift << IMM6_SHIFT | rn << RN_SHIFT | rd,
-            Writes::Gp(rd),
-        );
+        self.add_lsl_sized(rd, rn, rm, shift, true);
+    }
+    pub fn add_lsl_sized(&mut self, rd: u32, rn: u32, rm: u32, shift: u32, is64: bool) {
+        self.reg3(0x0b00_0000 | shift << IMM6_SHIFT, rd, rn, rm, is64);
+    }
+
+    /// 64-bit `sub rd, rn, rm, asr #shift`.
+    pub fn sub_asr(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        const ASR: u32 = 2 << 22;
+        self.reg3(0x4b00_0000 | ASR | shift << IMM6_SHIFT, rd, rn, rm, true);
+    }
+
+    /// 64-bit `sub rd, rn, w<rm>, sxtw`. Register 31 is sp here as `rd` and `rn`.
+    pub fn sub_sxtw(&mut self, rd: u32, rn: u32, rm: u32) {
+        const SXTW: u32 = 6 << 13;
+        self.reg3(0x4b20_0000 | SXTW, rd, rn, rm, true);
     }
 
     pub fn cmp(&mut self, rn: u32, rm: u32, is64: bool) {
@@ -843,6 +1164,15 @@ impl Asm {
     }
     pub fn cmp_imm(&mut self, rn: u32, imm: u32, is64: bool) {
         self.subs_imm(XZR, rn, imm, is64);
+    }
+    /// `cmp wn, wm, uxtb` or `uxth`: the zero-extended low `size` (1 or 2) bytes of `rm`.
+    pub fn cmp_extended(&mut self, rn: u32, rm: u32, size: u8) {
+        const OPTION_SHIFT: u32 = 13;
+        debug_assert!(size == 1 || size == 2);
+        self.put(
+            0x6b20_001f | rm << RM_SHIFT | (size as u32 - 1) << OPTION_SHIFT | rn << RN_SHIFT,
+            Writes::Nothing,
+        );
     }
     pub fn tst(&mut self, rn: u32, rm: u32, is64: bool) {
         self.ands(XZR, rn, rm, is64);
@@ -869,6 +1199,16 @@ impl Asm {
     #[must_use]
     pub fn and_imm(&mut self, rd: u32, rn: u32, imm: u64, is64: bool) -> bool {
         self.logic_imm(0x1200_0000, rd, rn, imm, is64)
+    }
+
+    /// `ands rd, rn, #imm`, with `and_imm`'s contract.
+    #[must_use]
+    pub fn ands_imm(&mut self, rd: u32, rn: u32, imm: u64, is64: bool) -> bool {
+        self.logic_imm(0x7200_0000, rd, rn, imm, is64)
+    }
+    #[must_use]
+    pub fn eor_imm(&mut self, rd: u32, rn: u32, imm: u64, is64: bool) -> bool {
+        self.logic_imm(0x5200_0000, rd, rn, imm, is64)
     }
 
     /// `tst rn, #imm`: NZCV from `rn & imm`, `imm` being a valid bitmask immediate.
@@ -925,6 +1265,11 @@ impl Asm {
         self.ubfm(rd, rn, lsb, lsb + width - 1, is64);
     }
 
+    /// `sbfx wd, wn, #lsb, #width`: the field sign-extended to 32 bits, the upper half clear.
+    pub fn sbfx(&mut self, rd: u32, rn: u32, lsb: u32, width: u32) {
+        self.sbfm(rd, rn, lsb, lsb + width - 1, false);
+    }
+
     /// Immediate shifts at either register width (the 64-bit-only `lsl_imm` family above is the
     /// common case; these exist for 8/16/32-bit operand sizes done in W registers).
     pub fn lsl_imm_sized(&mut self, rd: u32, rn: u32, shift: u32, is64: bool) {
@@ -965,6 +1310,20 @@ impl Asm {
         self.bfm(rd, rn, (last_bit + 1 - lsb) & last_bit, width - 1, is64);
     }
 
+    /// `csinv rd, xzr, xzr, !cond`: rd = cond ? -1 : 0.
+    pub fn csetm(&mut self, rd: u32, cond: u32) {
+        self.put(
+            0xda9f_03e0 | ((cond ^ 1) << COND_SHIFT) | rd,
+            Writes::Gp(rd),
+        );
+    }
+
+    /// `bfxil rd, rn, #lsb, #width`: the field of `rn` at `lsb` into the low bits of `rd`, keeping
+    /// the other bits.
+    pub fn bfxil(&mut self, rd: u32, rn: u32, lsb: u32, width: u32) {
+        self.bfm(rd, rn, lsb, lsb + width - 1, true);
+    }
+
     /// `csinc rd, xzr, xzr, !cond`: rd = cond ? 1 : 0.
     pub fn cset(&mut self, rd: u32, cond: u32) {
         self.put(
@@ -974,10 +1333,10 @@ impl Asm {
     }
 
     pub fn csel(&mut self, rd: u32, rn: u32, rm: u32, cond: u32) {
-        self.put(
-            0x9a80_0000 | rm << RM_SHIFT | cond << COND_SHIFT | rn << RN_SHIFT | rd,
-            Writes::Gp(rd),
-        );
+        self.csel_sized(rd, rn, rm, cond, true);
+    }
+    pub fn csel_sized(&mut self, rd: u32, rn: u32, rm: u32, cond: u32, is64: bool) {
+        self.reg3(0x1a80_0000 | cond << COND_SHIFT, rd, rn, rm, is64);
     }
 
     /// Unsigned-offset load/store: the encoded immediate is `off >> scale`, so `off` must be a
@@ -992,6 +1351,53 @@ impl Asm {
             base | (off >> scale) << IMM12_SHIFT | rn << RN_SHIFT | rt,
             writes,
         );
+    }
+
+    /// Whether `ldr_at` and `str_at` can encode `offset` for an access of `size` bytes: a
+    /// multiple of the size up to 4095 times it, or anything in -256..256.
+    pub fn offset_fits(offset: i64, size: u8) -> bool {
+        let scaled =
+            offset >= 0 && offset % size as i64 == 0 && offset / (size as i64) < IMM12_LIMIT as i64;
+        scaled || (-256..256).contains(&offset)
+    }
+
+    /// `[rn, #offset]` for any `offset_fits` offset: the scaled form where it fits, else the
+    /// unscaled one (`ldur`, `stur`).
+    fn ldst_at(&mut self, opc: u32, rt: u32, rn: u32, offset: i64, size: u8, writes: Writes) {
+        const OPC_SHIFT: u32 = 22;
+        const IMM9_SHIFT: u32 = 12;
+        const IMM9_MASK: u32 = 0x1ff;
+        assert!(Self::offset_fits(offset, size), "bad ldst offset {offset}");
+        let scale = size.trailing_zeros();
+        let form = scale << LSE_SIZE_SHIFT | opc << OPC_SHIFT;
+        if offset >= 0 && offset % size as i64 == 0 {
+            self.ldst_imm(0x3900_0000 | form, scale, rt, rn, offset as u32, writes);
+        } else {
+            self.put(
+                0x3800_0000
+                    | form
+                    | (offset as u32 & IMM9_MASK) << IMM9_SHIFT
+                    | rn << RN_SHIFT
+                    | rt,
+                writes,
+            );
+        }
+    }
+
+    /// Loads `size` bytes from `[rn, #offset]`, extended to 64 bits as `ldr_r` does.
+    pub fn ldr_at(&mut self, rt: u32, rn: u32, offset: i64, size: u8, signed: bool) {
+        let opc = if signed && size < 8 { 2 } else { 1 };
+        self.ldst_at(opc, rt, rn, offset, size, Writes::Gp(rt));
+    }
+
+    /// `ldr_at` of 1 or 2 bytes sign-extended to 32 bits, the upper half clear.
+    pub fn ldrs_w_at(&mut self, rt: u32, rn: u32, offset: i64, size: u8) {
+        self.ldst_at(3, rt, rn, offset, size, Writes::Gp(rt));
+    }
+
+    /// Stores the low `size` bytes of `rt` to `[rn, #offset]`.
+    pub fn str_at(&mut self, rt: u32, rn: u32, offset: i64, size: u8) {
+        self.ldst_at(0, rt, rn, offset, size, Writes::Nothing);
     }
 
     pub fn ldr(&mut self, rt: u32, rn: u32, off: u32) {
@@ -1040,6 +1446,13 @@ impl Asm {
         self.ldst_reg(base, rt, rn, rm, Writes::Gp(rt));
     }
 
+    /// Loads 1 or 2 bytes from `[rn + rm]`, sign-extended to 32 bits with the upper half clear
+    /// (`ldrsb`/`ldrsh` into a W register).
+    pub fn ldrs_w_r(&mut self, rt: u32, rn: u32, rm: u32, size: u8) {
+        let base = if size == 1 { 0x38e0_6800 } else { 0x78e0_6800 };
+        self.ldst_reg(base, rt, rn, rm, Writes::Gp(rt));
+    }
+
     /// Stores the low `size` bytes of `rt` to `[rn + rm]`; any size other than 1, 2 or 4
     /// stores 8.
     pub fn str_r(&mut self, rt: u32, rn: u32, rm: u32, size: u8) {
@@ -1077,6 +1490,44 @@ impl Asm {
             _ => 0xf8bf_c000,
         };
         self.put(base | rn << RN_SHIFT | rt, Writes::Gp(rt));
+    }
+
+    /// FEAT_LRCPC2's `ldapur`/`stlur` (`host_has_rcpc2`): `ldapr` and `stlr` at `[rn, #offset]`,
+    /// -256..=255, with the alignment rule on the sum. `opc` as in `ldst_at`.
+    fn ordered_at(&mut self, opc: u32, rt: u32, rn: u32, offset: i64, size: u8, writes: Writes) {
+        const OPC_SHIFT: u32 = 22;
+        const IMM9_SHIFT: u32 = 12;
+        const IMM9_MASK: u32 = 0x1ff;
+        assert!(Self::ordered_offset_fits(offset), "bad offset {offset}");
+        self.put(
+            0x1900_0000
+                | size.trailing_zeros() << LSE_SIZE_SHIFT
+                | opc << OPC_SHIFT
+                | (offset as u32 & IMM9_MASK) << IMM9_SHIFT
+                | rn << RN_SHIFT
+                | rt,
+            writes,
+        );
+    }
+
+    pub fn ordered_offset_fits(offset: i64) -> bool {
+        (-256..256).contains(&offset)
+    }
+
+    /// `ldr_at` as an RCpc load-acquire.
+    pub fn ldapur(&mut self, rt: u32, rn: u32, offset: i64, size: u8, signed: bool) {
+        let opc = if signed && size < 8 { 2 } else { 1 };
+        self.ordered_at(opc, rt, rn, offset, size, Writes::Gp(rt));
+    }
+
+    /// `ldrs_w_at` as an RCpc load-acquire.
+    pub fn ldapurs_w(&mut self, rt: u32, rn: u32, offset: i64, size: u8) {
+        self.ordered_at(3, rt, rn, offset, size, Writes::Gp(rt));
+    }
+
+    /// `str_at` as a store-release.
+    pub fn stlur(&mut self, rt: u32, rn: u32, offset: i64, size: u8) {
+        self.ordered_at(0, rt, rn, offset, size, Writes::Nothing);
     }
 
     /// Load-acquire exclusive of `size` bytes from `[rn]`, zero-extended (`ldaxrb`/`ldaxrh`/
@@ -1233,6 +1684,19 @@ impl Asm {
     pub fn msr_nzcv(&mut self, rt: u32) {
         self.put(0xd51b_4200 | rt, Writes::Nothing);
     }
+    /// Read/write the floating-point control and status registers.
+    pub fn mrs_fpcr(&mut self, rt: u32) {
+        self.put(0xd53b_4400 | rt, Writes::Gp(rt));
+    }
+    pub fn msr_fpcr(&mut self, rt: u32) {
+        self.put(0xd51b_4400 | rt, Writes::Nothing);
+    }
+    pub fn mrs_fpsr(&mut self, rt: u32) {
+        self.put(0xd53b_4420 | rt, Writes::Gp(rt));
+    }
+    pub fn msr_fpsr(&mut self, rt: u32) {
+        self.put(0xd51b_4420 | rt, Writes::Nothing);
+    }
     /// Post-indexed: the base register is updated after the load.
     pub fn ldp_post(&mut self, rt: u32, rt2: u32, rn: u32, imm: i32) {
         self.put(
@@ -1252,6 +1716,112 @@ impl Asm {
     pub fn str_q(&mut self, vt: u32, rn: u32, off: u32) {
         self.put(
             0x3d80_0000 | Self::q_offset(off) | rn << RN_SHIFT | vt,
+            Writes::Nothing,
+        );
+    }
+    /// `ldr`/`str` of `1 << log2` bytes (0..=4) of vector register `vt` at `[rn, rm]`; a load
+    /// zeroes the rest.
+    pub fn ldr_vector_r(&mut self, log2: u32, vt: u32, rn: u32, rm: u32) {
+        self.put(
+            0x3c60_6800 | Self::vector_access_size(log2) | rm << RM_SHIFT | rn << RN_SHIFT | vt,
+            Writes::Nothing,
+        );
+    }
+    pub fn str_vector_r(&mut self, log2: u32, vt: u32, rn: u32, rm: u32) {
+        self.put(
+            0x3c20_6800 | Self::vector_access_size(log2) | rm << RM_SHIFT | rn << RN_SHIFT | vt,
+            Writes::Nothing,
+        );
+    }
+    fn vector_access_size(log2: u32) -> u32 {
+        const SIZE_SHIFT: u32 = 30;
+        const WHOLE_REGISTER: u32 = 1 << 23;
+        assert!(log2 <= 4);
+        if log2 == 4 {
+            WHOLE_REGISTER
+        } else {
+            log2 << SIZE_SHIFT
+        }
+    }
+    /// `ldp qt, qt2, [rn, #imm]`, `imm` as for `stp_q`.
+    pub fn ldp_q(&mut self, vt: u32, vt2: u32, rn: u32, imm: i32) {
+        const LOAD: u32 = 1 << 22;
+        self.q_pair(LOAD, vt, vt2, rn, imm);
+    }
+    /// `stp qt, qt2, [rn, #imm]`: `imm` a multiple of 16 in -1024..=1008.
+    pub fn stp_q(&mut self, vt: u32, vt2: u32, rn: u32, imm: i32) {
+        self.q_pair(0, vt, vt2, rn, imm);
+    }
+    fn q_pair(&mut self, load: u32, vt: u32, vt2: u32, rn: u32, imm: i32) {
+        const RT2_SHIFT: u32 = 10;
+        const IMM7_SHIFT: u32 = 15;
+        const IMM7_MASK: u32 = 0x7f;
+        let scaled = imm / VECTOR_BYTES as i32;
+        assert!(imm % VECTOR_BYTES as i32 == 0 && (-64..64).contains(&scaled));
+        self.put(
+            0xad00_0000
+                | load
+                | (scaled as u32 & IMM7_MASK) << IMM7_SHIFT
+                | vt2 << RT2_SHIFT
+                | rn << RN_SHIFT
+                | vt,
+            Writes::Nothing,
+        );
+    }
+    /// `ins vd.<T>[index], vn.<T>[from]`: one element of `1 << size` bytes, the rest of `vd` kept.
+    pub fn ins_element(&mut self, size: u32, vd: u32, index: u32, vn: u32, from: u32) {
+        const IMM4_SHIFT: u32 = 11;
+        assert!(size <= 3 && index < VECTOR_BYTES >> size && from < VECTOR_BYTES >> size);
+        self.put(
+            0x6e00_0400
+                | Self::element_imm5(size, index)
+                | (from << size) << IMM4_SHIFT
+                | vn << RN_SHIFT
+                | vd,
+            Writes::Nothing,
+        );
+    }
+    /// `fmov dd, dn` (`double`) or `fmov sd, sn`: the low element of `vn`, the rest of `vd`
+    /// zeroed.
+    pub fn fmov_scalar(&mut self, vd: u32, vn: u32, double: bool) {
+        let base = if double { 0x1e60_4000 } else { 0x1e20_4000 };
+        self.put(base | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// FEAT_SHA3's `eor3 vd.16b, vn.16b, vm.16b, va.16b`: `vn ^ vm ^ va`.
+    pub fn eor3(&mut self, vd: u32, vn: u32, vm: u32, va: u32) {
+        self.four_registers(0xce00_0000, vd, vn, vm, va);
+    }
+    /// FEAT_SHA3's `bcax vd.16b, vn.16b, vm.16b, va.16b`: `vn ^ (vm & !va)`.
+    pub fn bcax(&mut self, vd: u32, vn: u32, vm: u32, va: u32) {
+        self.four_registers(0xce20_0000, vd, vn, vm, va);
+    }
+    fn four_registers(&mut self, base: u32, vd: u32, vn: u32, vm: u32, va: u32) {
+        const RA_SHIFT: u32 = 10;
+        self.put(
+            base | vm << RM_SHIFT | va << RA_SHIFT | vn << RN_SHIFT | vd,
+            Writes::Nothing,
+        );
+    }
+    /// `stp`/`ldp` of two d registers, `imm` a multiple of 8 in -512..=504.
+    pub fn stp_d(&mut self, vt: u32, vt2: u32, rn: u32, imm: i32) {
+        const RT2_SHIFT: u32 = 10;
+        self.put(
+            0x6d00_0000 | Self::pair_imm7(imm) | vt2 << RT2_SHIFT | rn << RN_SHIFT | vt,
+            Writes::Nothing,
+        );
+    }
+    pub fn ldp_d(&mut self, vt: u32, vt2: u32, rn: u32, imm: i32) {
+        const RT2_SHIFT: u32 = 10;
+        self.put(
+            0x6d40_0000 | Self::pair_imm7(imm) | vt2 << RT2_SHIFT | rn << RN_SHIFT | vt,
+            Writes::Nothing,
+        );
+    }
+    /// `dup vd.<T>, vn.<T>[index]`: element `index` of `1 << size` bytes in every element.
+    pub fn dup_element(&mut self, size: u32, vd: u32, vn: u32, index: u32) {
+        assert!(size <= 3 && index < VECTOR_BYTES >> size);
+        self.put(
+            0x4e00_0400 | Self::element_imm5(size, index) | vn << RN_SHIFT | vd,
             Writes::Nothing,
         );
     }
@@ -1384,9 +1954,54 @@ impl Asm {
         self.put(base | vn << RN_SHIFT | vd, Writes::Nothing);
     }
 
+    /// Counts the ones of `rn` (FEAT_CSSC: `host_has_cssc`).
+    pub fn cnt(&mut self, rd: u32, rn: u32, is64: bool) {
+        let sf = if is64 { SF } else { 0 };
+        self.put(sf | 0x5ac0_1c00 | rn << RN_SHIFT | rd, Writes::Gp(rd));
+    }
+
+    /// Counts the zeros below the lowest one of `rn` (FEAT_CSSC: `host_has_cssc`).
+    pub fn ctz(&mut self, rd: u32, rn: u32, is64: bool) {
+        let sf = if is64 { SF } else { 0 };
+        self.put(sf | 0x5ac0_1800 | rn << RN_SHIFT | rd, Writes::Gp(rd));
+    }
+
+    /// `cmn wzr, rm, lsl #shift`: N and Z of the low bits of `rm`, moved to the top.
+    pub fn test_shifted_word(&mut self, rm: u32, shift: u32) {
+        const ADDS_W_LSL: u32 = 0x2b00_0000;
+        const AMOUNT_SHIFT: u32 = 10;
+        self.put(
+            ADDS_W_LSL | rm << RM_SHIFT | shift << AMOUNT_SHIFT | XZR << RN_SHIFT | XZR,
+            Writes::Nothing,
+        );
+    }
+
+    /// `cmp rn, wm, sxtw`: Z when `rn` is its low word `wm` sign-extended.
+    pub fn cmp_sign_extended_word(&mut self, rn: u32, rm: u32) {
+        const SUBS_SXTW: u32 = 0xeb20_c000;
+        self.put(
+            SUBS_SXTW | rm << RM_SHIFT | rn << RN_SHIFT | XZR,
+            Writes::Nothing,
+        );
+    }
+
+    /// `cmp rn, rm, asr #63`: Z when `rn` is all copies of the sign of `rm`.
+    pub fn cmp_sign_of(&mut self, rn: u32, rm: u32) {
+        const SUBS_ASR_63: u32 = 0xeb80_fc00;
+        self.put(
+            SUBS_ASR_63 | rm << RM_SHIFT | rn << RN_SHIFT | XZR,
+            Writes::Nothing,
+        );
+    }
+
     /// `fcmp sn, sm` (`double` false) or `fcmp dn, dm`: NZCV from comparing the low elements.
     pub fn fcmp_scalar(&mut self, vn: u32, vm: u32, double: bool) {
         let base = if double { 0x1e60_2000 } else { 0x1e20_2000 };
+        self.put(base | vm << RM_SHIFT | vn << RN_SHIFT, Writes::Nothing);
+    }
+    /// `fcmpe`: `fcmp_scalar` that raises invalid for any NaN, not only a signaling one.
+    pub fn fcmpe_scalar(&mut self, vn: u32, vm: u32, double: bool) {
+        let base = if double { 0x1e60_2010 } else { 0x1e20_2010 };
         self.put(base | vm << RM_SHIFT | vn << RN_SHIFT, Writes::Nothing);
     }
     /// `fcmp sn, #0.0` or `fcmp dn, #0.0`: NZCV from comparing the low element with zero.
@@ -1394,7 +2009,9 @@ impl Asm {
         let base = if double { 0x1e60_2008 } else { 0x1e20_2008 };
         self.put(base | vn << RN_SHIFT, Writes::Nothing);
     }
-    /// A scalar float operation on the low elements (`FP_*`), `vd` zeroed above the result.
+    /// A scalar float operation on the low elements (`FP_*`), `vd` zeroed above the result (with
+    /// FPCR.NEP, which `arch_a64::arm_float_stub` sets, `vn`'s elements above it instead, and
+    /// for `FP_SQRT` and the conversions below `vd`'s own).
     /// `vm` is ignored for `FP_SQRT`, whose operand is `vn`.
     pub fn float_scalar(&mut self, base: u32, double: bool, vd: u32, vn: u32, vm: u32) {
         let vm = if base == FP_SQRT { 0 } else { vm };
@@ -1442,6 +2059,16 @@ impl Asm {
     /// `fcvt dd, sn` (`widen`) or `fcvt sd, dn`.
     pub fn fcvt_scalar(&mut self, vd: u32, vn: u32, widen: bool) {
         let base = if widen { 0x1e22_c000 } else { 0x1e62_4000 };
+        self.put(base | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// `frint32z`/`frint64z` (`truncate`) or `frint32x`/`frint64x` of the low single or `double`:
+    /// the scalar forms of `VEC_FRINT32Z` and `VEC_FRINT32X`, for 32 or 64 (`wide`) bits.
+    pub fn frint_to_width(&mut self, vd: u32, vn: u32, double: bool, wide: bool, truncate: bool) {
+        const CURRENT_MODE: u32 = 1 << 15;
+        const WIDTH_64: u32 = 1 << 16;
+        let mode = if truncate { 0 } else { CURRENT_MODE };
+        let width = if wide { WIDTH_64 } else { 0 };
+        let base = 0x1e28_4000 | mode | width | (double as u32) << FP_TYPE_SHIFT;
         self.put(base | vn << RN_SHIFT | vd, Writes::Nothing);
     }
     /// `fmov sd, wn`: the low 32 bits of `rn` into vector register `vd`, the rest zeroed.
@@ -1669,6 +2296,46 @@ impl Asm {
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::*;
+
+    const SIGN: u32 = 63;
+
+    #[test]
+    fn a_test_branch_reaches_its_label_in_one_instruction_or_two() {
+        let mut asm = Asm::new(0);
+        let label = asm.label();
+        asm.branch_if_bit_clear(29, SIGN, label);
+        asm.nop();
+        asm.bind(label);
+        asm.finish();
+        assert!(!asm.test_branch_out_of_reach);
+        // tbz x29, #63, .+8
+        assert_eq!(asm.code[0], 0xb6f8_005d);
+
+        let mut asm = Asm::new(0);
+        asm.far_test_branches = true;
+        let label = asm.label();
+        asm.branch_if_bit_clear(29, SIGN, label);
+        asm.nop();
+        asm.bind(label);
+        asm.finish();
+        // tbnz x29, #63, .+8; b .+8
+        assert_eq!(asm.code[..2], [0xb7f8_005d, 0x1400_0002]);
+    }
+
+    #[test]
+    fn a_test_branch_past_its_reach_is_noticed() {
+        for (words, out_of_reach) in [(IMM14_REACH - 1, false), (IMM14_REACH, true)] {
+            let mut asm = Asm::new(0);
+            let label = asm.label();
+            asm.branch_if_bit_clear(29, SIGN, label);
+            for _ in 1..words {
+                asm.nop();
+            }
+            asm.bind(label);
+            asm.finish();
+            assert_eq!(asm.test_branch_out_of_reach, out_of_reach, "{words} words");
+        }
+    }
     use crate::sys::ExecMem;
 
     fn run(f: impl FnOnce(&mut Asm), a0: u64, a1: u64) -> u64 {
@@ -1682,6 +2349,195 @@ mod tests {
         let fun: extern "C" fn(u64, u64) -> u64 =
             unsafe { core::mem::transmute(m.base() as usize) };
         fun(a0, a1)
+    }
+
+    /// llvm-mc: smull x0, w8, w9; cmp x0, w8, sxtw; cmp x0, x8, asr #63
+    #[test]
+    fn product_checks_encode() {
+        let mut a = Asm::new(0);
+        a.smull(0, 8, 9);
+        a.cmp_sign_extended_word(0, 8);
+        a.cmp_sign_of(0, 8);
+        assert_eq!(a.code, [0x9b29_7d00, 0xeb28_c01f, 0xeb88_fc1f]);
+    }
+
+    /// llvm-mc: cnt x0, x8; cnt w0, w8; ctz x0, x8; ctz w0, w8; bics x0, x8, x9;
+    /// bic w0, w8, w9; cmn wzr, w8, lsl #24
+    #[test]
+    fn bit_count_and_clear_forms_encode() {
+        let mut a = Asm::new(0);
+        a.cnt(0, 8, true);
+        a.cnt(0, 8, false);
+        a.ctz(0, 8, true);
+        a.ctz(0, 8, false);
+        a.bics(0, 8, 9, true);
+        a.bic(0, 8, 9, false);
+        a.test_shifted_word(8, 24);
+        assert_eq!(
+            a.code,
+            [
+                0xdac0_1d00,
+                0x5ac0_1d00,
+                0xdac0_1900,
+                0x5ac0_1900,
+                0xea29_0100,
+                0x0a29_0100,
+                0x2b08_63ff
+            ]
+        );
+    }
+
+    #[test]
+    fn the_flag_setting_encodings_are_recognised() {
+        type Emit = fn(&mut Asm);
+        let writers: [Emit; 14] = [
+            |a| a.adds_imm(0, 1, 5, true),
+            |a| a.subs_imm(8, 8, 1, false),
+            |a| a.cmp_imm(3, 1, true),
+            |a| a.adds(0, 1, 2, false),
+            |a| a.subs(0, 1, 2, true),
+            |a| a.cmp_extended(0, 1, 1),
+            |a| a.ands(0, 1, 2, true),
+            |a| a.tst_imm(0, 0xff, false),
+            |a| a.adcs(0, 1, 2, true),
+            |a| a.sbcs(0, 1, 2, false),
+            |a| a.msr_nzcv(5),
+            |a| a.fcmp_scalar(1, 2, false),
+            |a| a.fcmp_scalar(1, 2, true),
+            |a| assert!(a.ands_imm(1, 1, 1, true)),
+        ];
+        for (index, emit) in writers.iter().enumerate() {
+            let mut a = Asm::new(0);
+            emit(&mut a);
+            assert!(
+                writes_nzcv(a.code[0]),
+                "writer {index}: {:#010x}",
+                a.code[0]
+            );
+        }
+        let others: [Emit; 16] = [
+            |a| a.add_imm(0, 1, 5, true),
+            |a| a.sub_imm(0, 1, 5, false),
+            |a| a.add(0, 1, 2, true),
+            |a| a.sub(0, 1, 2, false),
+            |a| a.and(0, 1, 2, true),
+            |a| a.orr(0, 1, 2, true),
+            |a| a.eor(0, 1, 2, false),
+            |a| a.cset(0, EQ),
+            |a| a.csel(0, 1, 2, EQ),
+            |a| a.mrs_nzcv(0),
+            |a| a.ldr(0, 1, 8),
+            |a| a.ldp_off(0, 1, 2, 16),
+            |a| a.mov_imm(0, 0x1234),
+            |a| a.ldr_q(16, 19, 0x100),
+            |a| a.vec_op(VEC_ORR, 0, 1, 2, 3),
+            |a| assert!(a.and_imm(1, 1, 1, true)),
+        ];
+        for (index, emit) in others.iter().enumerate() {
+            let mut a = Asm::new(0);
+            emit(&mut a);
+            assert!(
+                !writes_nzcv(a.code[0]),
+                "other {index}: {:#010x}",
+                a.code[0]
+            );
+        }
+    }
+
+    /// llvm-mc: cmp w0, w8, uxtb; cmp w1, w15, uxth; ands w8, w8, #0xff; ands x9, x10, #0xff00
+    #[test]
+    fn narrow_compares_and_ands_encode_like_the_assembler() {
+        let mut a = Asm::new(0);
+        a.cmp_extended(0, 8, 1);
+        a.cmp_extended(1, 15, 2);
+        assert!(a.ands_imm(8, 8, 0xff, false));
+        assert!(a.ands_imm(9, 10, 0xff00, true));
+        assert!(!a.ands_imm(9, 10, 0, true));
+        assert_eq!(a.code, [0x6b28_001f, 0x6b2f_203f, 0x7200_1d08, 0xf278_1d49]);
+    }
+
+    /// llvm-mc: tbz w1, #0, .+8; tbnz w17, #31, .+4; tbnz x3, #63, .-8
+    #[test]
+    fn test_bit_branches_encode_like_the_assembler() {
+        let mut a = Asm::new(0);
+        let (start, end) = (a.label(), a.label());
+        a.bind(start);
+        a.tbz(1, 0, end);
+        a.tbnz(17, 31, end);
+        a.bind(end);
+        a.tbnz(3, 63, start);
+        a.finish();
+        assert_eq!(a.code, [0x3600_0041, 0x37f8_0031, 0xb7ff_ffc3]);
+    }
+
+    /// The scaled form where the offset has one, else the unscaled one; the words are clang's.
+    #[test]
+    fn loads_and_stores_at_an_offset_encode_like_the_assembler() {
+        let mut a = Asm::new(0);
+        a.ldr_at(3, 5, -8, 8, false);
+        a.ldr_at(3, 5, -256, 1, false);
+        a.ldr_at(3, 5, 255, 2, true);
+        a.ldr_at(3, 5, 1, 4, true);
+        a.ldr_at(3, 5, 4, 4, false);
+        a.ldrs_w_at(3, 5, 7, 1);
+        a.ldrs_w_at(3, 5, -3, 2);
+        a.str_at(3, 5, 3, 8);
+        a.str_at(3, 5, -2, 2);
+        a.str_at(XZR, 5, 8, 8);
+        a.str_at(3, 5, 255, 1);
+        assert_eq!(
+            a.code,
+            [
+                0xf85f_80a3, // ldur x3, [x5, #-8]
+                0x3850_00a3, // ldurb w3, [x5, #-256]
+                0x788f_f0a3, // ldursh x3, [x5, #255]
+                0xb880_10a3, // ldursw x3, [x5, #1]
+                0xb940_04a3, // ldr w3, [x5, #4]
+                0x39c0_1ca3, // ldrsb w3, [x5, #7]
+                0x78df_d0a3, // ldursh w3, [x5, #-3]
+                0xf800_30a3, // stur x3, [x5, #3]
+                0x781f_e0a3, // sturh w3, [x5, #-2]
+                0xf900_04bf, // str xzr, [x5, #8]
+                0x3903_fca3, // strb w3, [x5, #255]
+            ]
+        );
+    }
+
+    /// The words are clang's.
+    #[test]
+    fn ordered_accesses_at_an_offset_encode_like_the_assembler() {
+        let mut a = Asm::new(0);
+        a.ldapur(3, 5, -256, 1, false);
+        a.ldapur(3, 5, 255, 2, false);
+        a.ldapur(3, 5, 4, 4, false);
+        a.ldapur(3, 5, -8, 8, false);
+        a.ldapurs_w(3, 5, 1, 1);
+        a.ldapur(3, 5, 1, 1, true);
+        a.ldapurs_w(3, 5, 2, 2);
+        a.ldapur(3, 5, 2, 2, true);
+        a.ldapur(3, 5, 4, 4, true);
+        a.stlur(3, 5, 1, 1);
+        a.stlur(3, 5, -2, 2);
+        a.stlur(3, 5, 4, 4);
+        a.stlur(XZR, 5, 248, 8);
+        assert_eq!(
+            a.code,
+            [
+                0x1950_00a3, // ldapurb w3, [x5, #-256]
+                0x594f_f0a3, // ldapurh w3, [x5, #255]
+                0x9940_40a3, // ldapur w3, [x5, #4]
+                0xd95f_80a3, // ldapur x3, [x5, #-8]
+                0x19c0_10a3, // ldapursb w3, [x5, #1]
+                0x1980_10a3, // ldapursb x3, [x5, #1]
+                0x59c0_20a3, // ldapursh w3, [x5, #2]
+                0x5980_20a3, // ldapursh x3, [x5, #2]
+                0x9980_40a3, // ldapursw x3, [x5, #4]
+                0x1900_10a3, // stlurb w3, [x5, #1]
+                0x591f_e0a3, // stlurh w3, [x5, #-2]
+                0x9900_40a3, // stlur w3, [x5, #4]
+                0xd90f_80bf, // stlur xzr, [x5, #248]
+            ]
+        );
     }
 
     /// The words clang produces for the division, byte-reverse, exclusive-access and RCpc
@@ -2530,29 +3386,155 @@ fn immediate_add_and_subtract_encodings_match_the_assembler() {
     /// Cmp, cmp with immediate and tst are subs/ands into the zero register.
 #[rustfmt::skip]
 #[test]
-fn compare_and_test_aliases_match_the_assembler() {
+fn shifted_and_extended_flag_setters_match_the_assembler() {
     let cases: &[EncodeCase] = &[
-        ("cmp x0, x1", |a| { a.cmp(0, 1, true); }, &[0xeb01001f]),
-        ("tst x0, x1", |a| { a.tst(0, 1, true); }, &[0xea01001f]),
-        ("cmp x30, x29", |a| { a.cmp(30, 29, true); }, &[0xeb1d03df]),
-        ("tst x30, x29", |a| { a.tst(30, 29, true); }, &[0xea1d03df]),
-        ("cmp xzr, x2", |a| { a.cmp(31, 2, true); }, &[0xeb0203ff]),
-        ("tst xzr, x2", |a| { a.tst(31, 2, true); }, &[0xea0203ff]),
-        ("cmp x0, #0", |a| { a.cmp_imm(0, 0, true); }, &[0xf100001f]),
-        ("cmp x30, #4095", |a| { a.cmp_imm(30, 4095, true); }, &[0xf13fffdf]),
-        ("cmp x1, #1", |a| { a.cmp_imm(1, 1, true); }, &[0xf100043f]),
-        ("cmp w0, w1", |a| { a.cmp(0, 1, false); }, &[0x6b01001f]),
-        ("tst w0, w1", |a| { a.tst(0, 1, false); }, &[0x6a01001f]),
-        ("cmp w30, w29", |a| { a.cmp(30, 29, false); }, &[0x6b1d03df]),
-        ("tst w30, w29", |a| { a.tst(30, 29, false); }, &[0x6a1d03df]),
-        ("cmp wzr, w2", |a| { a.cmp(31, 2, false); }, &[0x6b0203ff]),
-        ("tst wzr, w2", |a| { a.tst(31, 2, false); }, &[0x6a0203ff]),
-        ("cmp w0, #0", |a| { a.cmp_imm(0, 0, false); }, &[0x7100001f]),
-        ("cmp w30, #4095", |a| { a.cmp_imm(30, 4095, false); }, &[0x713fffdf]),
-        ("cmp w1, #1", |a| { a.cmp_imm(1, 1, false); }, &[0x7100043f]),
+        ("adds wzr, wzr, w9, lsl #24", |a| { a.adds_lsl(31, 31, 9, 24); }, &[0x2b0963ff]),
+        ("adds wzr, wzr, w0, lsl #16", |a| { a.adds_lsl(31, 31, 0, 16); }, &[0x2b0043ff]),
+        ("subs wzr, w3, w22, lsl #24", |a| { a.subs_lsl(31, 3, 22, 24); }, &[0x6b16607f]),
+        ("subs w3, w3, w1, lsl #16", |a| { a.subs_lsl(3, 3, 1, 16); }, &[0x6b014063]),
+        ("ands wzr, w3, w8, lsl #24", |a| { a.ands_lsl(31, 3, 8, 24); }, &[0x6a08607f]),
+        ("ands w0, w3, w28, lsl #16", |a| { a.ands_lsl(0, 3, 28, 16); }, &[0x6a1c4060]),
+        ("subs w0, w0, w8, sxtb", |a| { a.subs_sign_extended(0, 0, 8, 1); }, &[0x6b288000]),
+        ("subs w0, w1, w27, sxth", |a| { a.subs_sign_extended(0, 1, 27, 2); }, &[0x6b3ba020]),
+        ("subs wzr, w3, w9, sxtb", |a| { a.subs_sign_extended(31, 3, 9, 1); }, &[0x6b29807f]),
+        ("sbfx w0, w9, #8, #8", |a| { a.sbfx(0, 9, 8, 8); }, &[0x13083d20]),
+        ("sbfx w3, w30, #0, #16", |a| { a.sbfx(3, 30, 0, 16); }, &[0x13003fc3]),
     ];
     check_encodings(cases);
 }
+
+    #[test]
+    fn compare_and_test_aliases_match_the_assembler() {
+        let cases: &[EncodeCase] = &[
+            (
+                "cmp x0, x1",
+                |a| {
+                    a.cmp(0, 1, true);
+                },
+                &[0xeb01001f],
+            ),
+            (
+                "tst x0, x1",
+                |a| {
+                    a.tst(0, 1, true);
+                },
+                &[0xea01001f],
+            ),
+            (
+                "cmp x30, x29",
+                |a| {
+                    a.cmp(30, 29, true);
+                },
+                &[0xeb1d03df],
+            ),
+            (
+                "tst x30, x29",
+                |a| {
+                    a.tst(30, 29, true);
+                },
+                &[0xea1d03df],
+            ),
+            (
+                "cmp xzr, x2",
+                |a| {
+                    a.cmp(31, 2, true);
+                },
+                &[0xeb0203ff],
+            ),
+            (
+                "tst xzr, x2",
+                |a| {
+                    a.tst(31, 2, true);
+                },
+                &[0xea0203ff],
+            ),
+            (
+                "cmp x0, #0",
+                |a| {
+                    a.cmp_imm(0, 0, true);
+                },
+                &[0xf100001f],
+            ),
+            (
+                "cmp x30, #4095",
+                |a| {
+                    a.cmp_imm(30, 4095, true);
+                },
+                &[0xf13fffdf],
+            ),
+            (
+                "cmp x1, #1",
+                |a| {
+                    a.cmp_imm(1, 1, true);
+                },
+                &[0xf100043f],
+            ),
+            (
+                "cmp w0, w1",
+                |a| {
+                    a.cmp(0, 1, false);
+                },
+                &[0x6b01001f],
+            ),
+            (
+                "tst w0, w1",
+                |a| {
+                    a.tst(0, 1, false);
+                },
+                &[0x6a01001f],
+            ),
+            (
+                "cmp w30, w29",
+                |a| {
+                    a.cmp(30, 29, false);
+                },
+                &[0x6b1d03df],
+            ),
+            (
+                "tst w30, w29",
+                |a| {
+                    a.tst(30, 29, false);
+                },
+                &[0x6a1d03df],
+            ),
+            (
+                "cmp wzr, w2",
+                |a| {
+                    a.cmp(31, 2, false);
+                },
+                &[0x6b0203ff],
+            ),
+            (
+                "tst wzr, w2",
+                |a| {
+                    a.tst(31, 2, false);
+                },
+                &[0x6a0203ff],
+            ),
+            (
+                "cmp w0, #0",
+                |a| {
+                    a.cmp_imm(0, 0, false);
+                },
+                &[0x7100001f],
+            ),
+            (
+                "cmp w30, #4095",
+                |a| {
+                    a.cmp_imm(30, 4095, false);
+                },
+                &[0x713fffdf],
+            ),
+            (
+                "cmp w1, #1",
+                |a| {
+                    a.cmp_imm(1, 1, false);
+                },
+                &[0x7100043f],
+            ),
+        ];
+        check_encodings(cases);
+    }
 
     /// 64-bit add with a left-shifted register operand.
 #[rustfmt::skip]
@@ -2560,6 +3542,10 @@ fn compare_and_test_aliases_match_the_assembler() {
 fn shifted_register_add_matches_the_assembler() {
     let cases: &[EncodeCase] = &[
         ("add x0, x1, x7, lsl #0", |a| { a.add_lsl(0, 1, 7, 0); }, &[0x8b070020]),
+        ("sub x30, x30, x11, asr #63", |a| { a.sub_asr(30, 30, 11, 63); }, &[0xcb8bffde]),
+        ("sub x2, x3, x7, asr #1", |a| { a.sub_asr(2, 3, 7, 1); }, &[0xcb870462]),
+        ("sub x30, x30, w11, sxtw", |a| { a.sub_sxtw(30, 30, 11); }, &[0xcb2bc3de]),
+        ("sub x5, x6, w28, sxtw", |a| { a.sub_sxtw(5, 6, 28); }, &[0xcb3cc0c5]),
         ("add x2, x3, x7, lsl #4", |a| { a.add_lsl(2, 3, 7, 4); }, &[0x8b071062]),
         ("add x28, x29, x7, lsl #63", |a| { a.add_lsl(28, 29, 7, 63); }, &[0x8b07ffbc]),
         ("add x5, x6, x7, lsl #1", |a| { a.add_lsl(5, 6, 7, 1); }, &[0x8b0704c5]),
@@ -2874,6 +3860,30 @@ fn returns_indirect_branches_and_flag_transfers_match_the_assembler() {
         ("mrs x0, nzcv", |a| { a.mrs_nzcv(0); }, &[0xd53b4200]),
         ("msr nzcv, x23", |a| { a.msr_nzcv(23); }, &[0xd51b4217]),
         ("msr nzcv, x0", |a| { a.msr_nzcv(0); }, &[0xd51b4200]),
+        ("mrs x0, fpcr", |a| { a.mrs_fpcr(0); }, &[0xd53b4400]),
+        ("mrs x0, fpsr", |a| { a.mrs_fpsr(0); }, &[0xd53b4420]),
+        ("msr fpcr, x0", |a| { a.msr_fpcr(0); }, &[0xd51b4400]),
+        ("msr fpsr, x0", |a| { a.msr_fpsr(0); }, &[0xd51b4420]),
+        ("msr fpsr, xzr", |a| { a.msr_fpsr(XZR); }, &[0xd51b443f]),
+        ("fmax s0, s1, s2", |a| { a.float_scalar(FP_MAX, false, 0, 1, 2); }, &[0x1e224820]),
+        ("fmin d0, d1, d2", |a| { a.float_scalar(FP_MIN, true, 0, 1, 2); }, &[0x1e625820]),
+        ("fmax v0.4s, v1.4s, v2.4s", |a| { a.vec_op(VEC_FMAX, 0, 0, 1, 2); }, &[0x4e22f420]),
+        ("fmin v0.4s, v1.4s, v2.4s", |a| { a.vec_op(VEC_FMIN, 0, 0, 1, 2); }, &[0x4ea2f420]),
+        ("fcmpe s1, s2", |a| { a.fcmpe_scalar(1, 2, false); }, &[0x1e222030]),
+        ("fcmpe d1, d2", |a| { a.fcmpe_scalar(1, 2, true); }, &[0x1e622030]),
+        ("fcmeq s0, s1, s2", |a| { a.float_scalar(FP_CMEQ, false, 0, 1, 2); }, &[0x5e22e420]),
+        ("fcmeq d0, d1, d2", |a| { a.float_scalar(FP_CMEQ, true, 0, 1, 2); }, &[0x5e62e420]),
+        ("fcmge s0, s1, s2", |a| { a.float_scalar(FP_CMGE, false, 0, 1, 2); }, &[0x7e22e420]),
+        ("fcmgt d0, d1, d2", |a| { a.float_scalar(FP_CMGT, true, 0, 1, 2); }, &[0x7ee2e420]),
+        ("frint32z s0, s1", |a| { a.frint_to_width(0, 1, false, false, true); }, &[0x1e284020]),
+        ("frint32x s0, s1", |a| { a.frint_to_width(0, 1, false, false, false); }, &[0x1e28c020]),
+        ("frint64z d0, d1", |a| { a.frint_to_width(0, 1, true, true, true); }, &[0x1e694020]),
+        ("frint64x d0, d1", |a| { a.frint_to_width(0, 1, true, true, false); }, &[0x1e69c020]),
+        ("frint32z v0.4s, v1.4s", |a| { a.vec_unary(VEC_FRINT32Z, 0, 0, 1); }, &[0x4e21e820]),
+        ("frint32x v0.4s, v1.4s", |a| { a.vec_unary(VEC_FRINT32X, 0, 0, 1); }, &[0x6e21e820]),
+        ("frint32z v0.2d, v1.2d", |a| { a.vec_unary(VEC_FRINT32Z, 1, 0, 1); }, &[0x4e61e820]),
+        ("fcvtl2 v0.2d, v1.4s", |a| { a.vec_unary(VEC_FCVTL | VEC_UPPER_HALF, 0, 0, 1); }, &[0x4e617820]),
+        ("sxtl2 v0.2d, v1.4s", |a| { a.vec_unary(VEC_SXTL_DWORDS | VEC_UPPER_HALF, 0, 0, 1); }, &[0x4f20a420]),
     ];
     check_encodings(cases);
 }

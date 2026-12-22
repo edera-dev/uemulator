@@ -4,7 +4,10 @@
 
 use super::smp::Smp;
 use super::*;
-use crate::testkit::{Harness, SmpRun, ThreadRun, run_smp, run_threads, run_threads_with};
+use crate::testkit::{
+    Harness, RAX, RBX, RDI, SmpRun, Stop, ThreadRun, run_smp, run_smp_with, run_threads,
+    run_threads_with,
+};
 
 /// SIPI vector 8: the start-up code runs in real mode at 0x8000.
 const TRAMPOLINE: u64 = 0x8000;
@@ -137,7 +140,7 @@ const AP_REPORT_IDS: [u8; 46] = [
 ];
 
 /// `wrmsr` of the ICR (MSR 0x830, in ecx since `ENABLE_X2APIC`): destination in the high word.
-fn send_icr(destination: u32, low: u32) -> Vec<u8> {
+pub(super) fn send_icr(destination: u32, low: u32) -> Vec<u8> {
     let mut code = vec![0xba];
     code.extend_from_slice(&destination.to_le_bytes());
     code.push(0xb8);
@@ -146,16 +149,16 @@ fn send_icr(destination: u32, low: u32) -> Vec<u8> {
     code
 }
 
-fn program(parts: &[&[u8]]) -> Vec<u8> {
+pub(super) fn program(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
 }
 
-fn place(cpu: &mut Cpu, address: u64, bytes: &[u8]) {
+pub(super) fn place(cpu: &mut Cpu, address: u64, bytes: &[u8]) {
     let start = address as usize;
     cpu.ram[start..start + bytes.len()].copy_from_slice(bytes);
 }
 
-fn both_engines(test: impl Fn(bool)) {
+pub(super) fn both_engines(test: impl Fn(bool)) {
     test(false);
     test(true);
 }
@@ -341,29 +344,32 @@ fn code_another_vcpu_overwrites_is_translated_again() {
 #[test]
 fn a_vcpu_cannot_store_past_a_page_another_vcpu_made_code() {
     both_engines(|jit| {
-        // The BSP's TLB gets a write tag for the code page's data half, then the AP runs code
-        // from that page; the BSP's next store must still notice (`code_written`).
-        let bsp = program(&[
-            &ENABLE_X2APIC,
-            &STORE_TO_CODE_PAGE_DATA_FIRST,
-            &send_icr(1, ICR_INIT),
-            &send_icr(1, ICR_STARTUP),
-            &WAIT_FLAG_PAUSE,
-            &STORE_TO_CODE_PAGE_DATA_AGAIN,
-            &CLI_HLT,
-        ]);
-        let run = run_smp(&bsp, 2, jit, |cpu| {
-            place(cpu, TRAMPOLINE, &AP_JUMP_TO_CODE_PAGE);
-            place(cpu, CODE_PAGE, &CODE_PAGE_LEAVE);
-            place(cpu, AP_FLAG_AND_HALT_AT, &AP_FLAG_AND_HALT);
-        });
-        assert_shut_down(&run);
-        assert_eq!(run.read(CODE_PAGE_DATA, 1), [2]);
-        assert_eq!(
-            run.smp.active().page_has_code[(CODE_PAGE >> PAGE_SHIFT) as usize],
-            0,
-            "the store skipped `code_written`"
-        );
+        for rival in [&[][..], &READ_THE_CODE_PAGES_RIVAL] {
+            // The BSP's TLB gets a write tag for the code page's data half, then the AP runs code
+            // from that page; the BSP's next store must still notice (`code_written`).
+            let bsp = program(&[
+                &ENABLE_X2APIC,
+                &STORE_TO_CODE_PAGE_DATA_FIRST,
+                rival,
+                &send_icr(1, ICR_INIT),
+                &send_icr(1, ICR_STARTUP),
+                &WAIT_FLAG_PAUSE,
+                &STORE_TO_CODE_PAGE_DATA_AGAIN,
+                &CLI_HLT,
+            ]);
+            let run = run_smp(&bsp, 2, jit, |cpu| {
+                place(cpu, TRAMPOLINE, &AP_JUMP_TO_CODE_PAGE);
+                place(cpu, CODE_PAGE, &CODE_PAGE_LEAVE);
+                place(cpu, AP_FLAG_AND_HALT_AT, &AP_FLAG_AND_HALT);
+            });
+            assert_shut_down(&run);
+            assert_eq!(run.read(CODE_PAGE_DATA, 1), [2]);
+            assert_eq!(
+                run.smp.active().page_has_code[(CODE_PAGE >> PAGE_SHIFT) as usize],
+                0,
+                "the store skipped `code_written`"
+            );
+        }
     });
 }
 
@@ -491,7 +497,7 @@ fn start_the_others_then(work: &[u8]) -> Vec<u8> {
     ])
 }
 
-fn assert_thread_shutdown(run: &ThreadRun) {
+pub(super) fn assert_thread_shutdown(run: &ThreadRun) {
     assert!(
         matches!(run.exit, ExitReason::Shutdown),
         "{:?}\n{}",
@@ -730,30 +736,33 @@ fn code_another_thread_overwrites_is_translated_again() {
 #[test]
 fn a_thread_cannot_store_past_a_page_another_thread_made_code() {
     both_engines(|jit| {
-        // The BSP's TLB gets a write tag for the code page's data half, then the AP runs code
-        // from that page: flagging the page revokes the BSP's tag from the AP's thread, so the
-        // BSP's next store still reaches `code_written`.
-        let bsp = program(&[
-            &ENABLE_X2APIC,
-            &STORE_TO_CODE_PAGE_DATA_FIRST,
-            &send_icr(1, ICR_INIT),
-            &send_icr(1, ICR_STARTUP),
-            &WAIT_FLAG_PAUSE,
-            &STORE_TO_CODE_PAGE_DATA_AGAIN,
-            &CLI_HLT,
-        ]);
-        let run = run_threads(&bsp, 2, jit, |cpu| {
-            place(cpu, TRAMPOLINE, &AP_JUMP_TO_CODE_PAGE);
-            place(cpu, CODE_PAGE, &CODE_PAGE_LEAVE);
-            place(cpu, AP_FLAG_AND_HALT_AT, &AP_FLAG_AND_HALT);
-        });
-        assert_thread_shutdown(&run);
-        assert_eq!(run.read(CODE_PAGE_DATA, 1), [2]);
-        assert_eq!(
-            run.bsp.page_has_code[(CODE_PAGE >> PAGE_SHIFT) as usize],
-            0,
-            "the store skipped `code_written`"
-        );
+        for rival in [&[][..], &READ_THE_CODE_PAGES_RIVAL] {
+            // The BSP's TLB gets a write tag for the code page's data half, then the AP runs code
+            // from that page: flagging the page revokes the BSP's tag from the AP's thread, so the
+            // BSP's next store still reaches `code_written`.
+            let bsp = program(&[
+                &ENABLE_X2APIC,
+                &STORE_TO_CODE_PAGE_DATA_FIRST,
+                rival,
+                &send_icr(1, ICR_INIT),
+                &send_icr(1, ICR_STARTUP),
+                &WAIT_FLAG_PAUSE,
+                &STORE_TO_CODE_PAGE_DATA_AGAIN,
+                &CLI_HLT,
+            ]);
+            let run = run_threads(&bsp, 2, jit, |cpu| {
+                place(cpu, TRAMPOLINE, &AP_JUMP_TO_CODE_PAGE);
+                place(cpu, CODE_PAGE, &CODE_PAGE_LEAVE);
+                place(cpu, AP_FLAG_AND_HALT_AT, &AP_FLAG_AND_HALT);
+            });
+            assert_thread_shutdown(&run);
+            assert_eq!(run.read(CODE_PAGE_DATA, 1), [2]);
+            assert_eq!(
+                run.bsp.page_has_code[(CODE_PAGE >> PAGE_SHIFT) as usize],
+                0,
+                "the store skipped `code_written`"
+            );
+        }
     });
 }
 
@@ -967,7 +976,7 @@ const STALE_WORKER: [u8; 61] = [
 ];
 
 /// Starts a parked secondary in the 64-bit mode the bootstrap processor runs in, at `rip`.
-fn start_in_long_mode(cpu: &mut Cpu, bsp: &Cpu, rip: u64, rsp: u64) {
+pub(super) fn start_in_long_mode(cpu: &mut Cpu, bsp: &Cpu, rip: u64, rsp: u64) {
     cpu.cr0 = bsp.cr0;
     cpu.cr3 = bsp.cr3;
     cpu.cr4 = bsp.cr4;
@@ -1029,6 +1038,208 @@ fn code_rewritten_while_another_vcpu_translates_it_never_runs_stale() {
             assert!(
                 cache.stats().stale_decodes > 0,
                 "no translation lost the race: the test did not test"
+            );
+        }
+    });
+}
+
+/// Per vCPU, for `FLOAT_SUM`: MXCSR, the first term, the step, then the sum and MXCSR after.
+const FLOAT_AREAS: u64 = STALE_DATA + 0x100;
+const FLOAT_AREA_BYTES: u64 = 0x40;
+const FLOAT_CPUS: usize = 4;
+
+// Every vCPU, rbx its area:
+//   ldmxcsr [rbx]; movsd xmm1, [rbx+8]; movsd xmm2, [rbx+16]; mov ecx, 100000
+// top: addsd xmm1, xmm2; dec ecx; jnz top
+//   movsd [rbx+24], xmm1; stmxcsr [rbx+32]; lock inc dword [EXITED]
+// wait: pause; cmp dword [EXITED], 4; jne wait; cli; hlt
+const FLOAT_SUM: [u8; 57] = [
+    0x0f, 0xae, 0x13, 0xf2, 0x0f, 0x10, 0x4b, 0x08, 0xf2, 0x0f, 0x10, 0x53, 0x10, 0xb9, 0xa0, 0x86,
+    0x01, 0x00, 0xf2, 0x0f, 0x58, 0xca, 0xff, 0xc9, 0x75, 0xf8, 0xf2, 0x0f, 0x11, 0x4b, 0x18, 0x0f,
+    0xae, 0x5b, 0x20, 0xf0, 0xff, 0x04, 0x25, 0x18, 0x00, 0x40, 0x00, 0xf3, 0x90, 0x83, 0x3c, 0x25,
+    0x18, 0x00, 0x40, 0x00, 0x04, 0x75, 0xf4, 0xfa, 0xf4,
+];
+
+fn float_mxcsr(cpu: usize) -> u32 {
+    const MXCSR_RESET: u32 = 0x1f80;
+    const MXCSR_INVALID_MASK: u32 = 1 << 7;
+    const MXCSR_ROUNDING_SHIFT: u32 = 13;
+    match cpu {
+        0 => MXCSR_RESET & !MXCSR_INVALID_MASK,
+        _ => MXCSR_RESET | (cpu as u32) << MXCSR_ROUNDING_SHIFT,
+    }
+}
+
+fn float_area(cpu: usize) -> u64 {
+    FLOAT_AREAS + cpu as u64 * FLOAT_AREA_BYTES
+}
+
+fn set_up_float_areas(cpu: &mut Cpu) {
+    cpu.cr4 |= crate::cpu::sys::CR4_OSFXSR;
+    for index in 0..FLOAT_CPUS {
+        place(cpu, float_area(index), &float_mxcsr(index).to_le_bytes());
+        place(cpu, float_area(index) + 8, &1f64.to_le_bytes());
+        place(cpu, float_area(index) + 16, &0.1f64.to_le_bytes());
+    }
+    cpu.gpr[RBX] = float_area(0);
+}
+
+fn start_float_workers(cpus: &mut [Cpu]) {
+    let (bsp, others) = cpus.split_first_mut().unwrap();
+    for (index, worker) in others.iter_mut().enumerate() {
+        let stack = STALE_WORKER_STACKS + (index as u64 + 1) * STALE_WORKER_STACK_BYTES;
+        start_in_long_mode(worker, bsp, bsp.rip, stack);
+        worker.gpr[RBX] = float_area(index + 1);
+    }
+}
+
+/// `engines` is what the vCPUs' areas hold after `FLOAT_SUM` on each engine.
+fn check_float_sums(engines: &[Vec<u8>]) {
+    const MXCSR_PRECISION: u32 = 1 << 5;
+    let sums: Vec<[f64; FLOAT_CPUS]> = engines
+        .iter()
+        .map(|areas| {
+            std::array::from_fn(|cpu| {
+                let area = &areas[cpu * FLOAT_AREA_BYTES as usize..];
+                let mxcsr = u32::from_le_bytes(area[32..36].try_into().unwrap());
+                assert_eq!(mxcsr, float_mxcsr(cpu) | MXCSR_PRECISION, "vCPU {cpu}");
+                f64::from_le_bytes(area[24..32].try_into().unwrap())
+            })
+        })
+        .collect();
+    let [nearest, down, up, zero] = sums[0];
+    assert!(down < nearest && nearest < up && zero == down, "{sums:?}");
+    assert!(sums.iter().all(|engine| engine == &sums[0]), "{sums:?}");
+}
+
+const ALL_FLOAT_AREAS_BYTES: usize = FLOAT_CPUS * FLOAT_AREA_BYTES as usize;
+
+/// The host's floating-point mode belongs to a host thread, and the blocks to all vCPUs: each
+/// keeps its own rounding and flags, one of them with an exception unmasked, which has blocks of
+/// its own (`Cpu::code_tag`).
+#[test]
+fn every_vcpu_adds_in_its_own_rounding_mode() {
+    let engines = [false, true].map(|jit| {
+        let run = run_threads_with(
+            &FLOAT_SUM,
+            FLOAT_CPUS,
+            jit,
+            set_up_float_areas,
+            start_float_workers,
+        );
+        assert_thread_shutdown(&run);
+        run.read(FLOAT_AREAS, ALL_FLOAT_AREAS_BYTES)
+    });
+    check_float_sums(&engines);
+}
+
+/// The same with the vCPUs taking turns on one host thread, whose mode each has to leave behind
+/// as it found it: a switch comes every few thousand instructions, in the middle of the sums.
+#[test]
+fn time_shared_vcpus_add_in_their_own_rounding_modes() {
+    let engines = [false, true].map(|jit| {
+        let run = run_smp_with(
+            &FLOAT_SUM,
+            FLOAT_CPUS,
+            jit,
+            set_up_float_areas,
+            start_float_workers,
+        );
+        assert_shut_down(&run);
+        run.read(FLOAT_AREAS, ALL_FLOAT_AREAS_BYTES)
+    });
+    check_float_sums(&engines);
+}
+
+/// Where both vCPUs of `time_shared_vcpus_do_not_return_through_each_others_calls` run, a large
+/// page that the second maps somewhere else, and that other place.
+const SHARED_LINEAR_CODE: u64 = 0x100_0000;
+const SECOND_CODE: u64 = 0x140_0000;
+const SECOND_TABLES: u64 = 0x180_0000;
+
+/// Time-shared vCPUs hand one `Jit` around, return rings and all, and a landing in the call's own
+/// page trusts that the call's translation still holds. It does not on another vCPU: this one's
+/// page tables have other code at the same address, called from the same place on the stack.
+#[test]
+fn time_shared_vcpus_do_not_return_through_each_others_calls() {
+    //   mov ecx, 300; again: call f; add eax, IMMEDIATE; dec ecx; jnz again; mov [rbx], eax
+    //   lock inc dword [r8]; wait: pause; cmp dword [r8], 2; jne wait; cli; hlt
+    //   f: mov edx, 1500; spin: dec edx; jnz spin; ret
+    const CALLS: [u8; 45] = [
+        0xb9, 0x2c, 0x01, 0x00, 0x00, 0xe8, 0x19, 0x00, 0x00, 0x00, 0x05, 0x11, 0x11, 0x11, 0x11,
+        0xff, 0xc9, 0x75, 0xf2, 0x89, 0x03, 0xf0, 0x41, 0xff, 0x00, 0xf3, 0x90, 0x41, 0x83, 0x38,
+        0x02, 0x75, 0xf8, 0xfa, 0xf4, 0xba, 0xdc, 0x05, 0x00, 0x00, 0xff, 0xca, 0x75, 0xfc, 0xc3,
+    ];
+    const IMMEDIATE_AT: usize = 11;
+    const ROUNDS: u32 = 300;
+    const ADDENDS: [u32; 2] = [1, 0x10000];
+    const SUMS: u64 = STALE_DATA + 0x200;
+    const PAGE_TABLE_BYTES: u64 = 0x1000;
+    const LARGE_PAGE_SHIFT: u64 = 21;
+    const ENTRY_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+    /// The same low bits, which pick the ring's entry.
+    const STACKS: [u64; 2] = [STALE_WORKER_STACKS, STALE_WORKER_STACKS + 0x10000];
+    let read_entry =
+        |cpu: &Cpu, at: u64| u64::from_le_bytes(cpu.ram[at as usize..][..8].try_into().unwrap());
+    // mov eax, SHARED_LINEAR_CODE; jmp rax
+    const ENTER: [u8; 7] = [0xb8, 0x00, 0x00, 0x00, 0x01, 0xff, 0xe0];
+    both_engines(|jit| {
+        let run = run_smp_with(
+            &ENTER,
+            2,
+            jit,
+            |cpu| {
+                for (addend, code) in ADDENDS.into_iter().zip([SHARED_LINEAR_CODE, SECOND_CODE]) {
+                    let mut bytes = CALLS;
+                    bytes[IMMEDIATE_AT..][..4].copy_from_slice(&addend.to_le_bytes());
+                    place(cpu, code, &bytes);
+                }
+                cpu.gpr[RAX] = 0;
+                cpu.gpr[RBX] = SUMS;
+                cpu.gpr[8] = STALE_EXITED;
+            },
+            |cpus| {
+                let (bsp, others) = cpus.split_first_mut().unwrap();
+                let second = &mut others[0];
+                bsp.gpr[RAX] = 0;
+                bsp.gpr[crate::testkit::RSP] = STACKS[0];
+                bsp.rip = SHARED_LINEAR_CODE;
+                start_in_long_mode(second, bsp, SHARED_LINEAR_CODE, STACKS[1]);
+                second.gpr[RBX] = SUMS + 8;
+                second.gpr[8] = STALE_EXITED;
+                // The three tables on the way to the large page, copied.
+                let mut table = bsp.cr3 & ENTRY_ADDRESS;
+                let mut entry_at = None;
+                for level in 0..3 {
+                    let copy = SECOND_TABLES + level * PAGE_TABLE_BYTES;
+                    let bytes = bsp.ram[table as usize..][..PAGE_TABLE_BYTES as usize].to_vec();
+                    place(bsp, copy, &bytes);
+                    if let Some(at) = entry_at {
+                        let entry = read_entry(bsp, at) & !ENTRY_ADDRESS | copy;
+                        place(bsp, at, &entry.to_le_bytes());
+                    }
+                    let index = if level == 2 {
+                        SHARED_LINEAR_CODE >> LARGE_PAGE_SHIFT
+                    } else {
+                        0
+                    };
+                    entry_at = Some(copy + index * 8);
+                    table = read_entry(bsp, copy + index * 8) & ENTRY_ADDRESS;
+                }
+                let at = entry_at.unwrap();
+                assert_eq!(table, SHARED_LINEAR_CODE, "a large page, mapped to itself");
+                let entry = read_entry(bsp, at) & !ENTRY_ADDRESS | SECOND_CODE;
+                place(bsp, at, &entry.to_le_bytes());
+                second.cr3 = SECOND_TABLES;
+                second.flush_tlb();
+            },
+        );
+        assert_shut_down(&run);
+        for (index, addend) in ADDENDS.into_iter().enumerate() {
+            assert_eq!(
+                run.read_u32(SUMS + 8 * index as u64),
+                ROUNDS * addend,
+                "vCPU {index}, jit {jit}"
             );
         }
     });
@@ -1101,7 +1312,7 @@ fn a_full_code_cache_is_flushed_under_vcpus_that_keep_running() {
 /// The same loops with every block filling a segment of the native code buffer, so its ring of
 /// segments turns over every few blocks while every vCPU runs linked blocks: each eviction has to
 /// stop them all outside generated code, unlink what points into the segment and make each vCPU
-/// forget its jump cache and return stack before the segment is written again.
+/// forget its jump cache and return rings before the segment is written again.
 // The native code cache's segments: the WebAssembly backend and the interpreter-only build have
 // none.
 #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
@@ -1200,6 +1411,28 @@ fn a_sixteen_byte_counter_shared_through_cmpxchg16b_loses_no_update() {
             );
         }
     });
+}
+
+/// The interpreter's `lock cmpxchg16b` is one host atomic, and must not be reported as anything
+/// less (`Cpu::check_locked_instruction_was_atomic`), whether it finds what it expects or not.
+#[test]
+fn a_locked_cmpxchg16b_is_not_reported_as_racy() {
+    const OPERAND: u64 = STALE_DATA;
+    // lock cmpxchg16b [rdi]; lock cmpxchg16b [rdi]; hlt
+    let mut harness = Harness::new(&[
+        0xf0, 0x48, 0x0f, 0xc7, 0x0f, 0xf0, 0x48, 0x0f, 0xc7, 0x0f, 0xf4,
+    ]);
+    let messages = super::test_support::capture_log(&mut harness.cpu);
+    harness.cpu.ordered_memory = true;
+    harness.write(OPERAND, &[0; 16]);
+    harness.cpu.gpr = [0; 16];
+    harness.cpu.gpr[RDI] = OPERAND;
+    harness.cpu.gpr[RBX] = 7;
+    // The first finds zero and stores 7; the second finds 7, not zero.
+    assert_eq!(harness.run(10), Stop::Halted);
+    assert_eq!(harness.read_u64(OPERAND), 7);
+    assert_eq!(harness.cpu.gpr[RAX], 7);
+    assert_eq!(*messages.lock().unwrap(), [""; 0]);
 }
 
 /// Four counters in one 8-byte word, each updated by a locked byte or word instruction: a byte at
@@ -1663,11 +1896,20 @@ const SHOOTDOWN_BSP: [u8; 46] = [
     0x01, 0xfe, 0x0f, 0x01, 0xff, 0xc7, 0x04, 0x25, 0x34, 0x00, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00,
     0xf3, 0x90, 0x83, 0x3c, 0x25, 0x18, 0x00, 0x40, 0x00, 0x01, 0x75, 0xf4, 0xfa, 0xf4,
 ];
+/// Where the worker has read and stored the old value.
+const SHOOTDOWN_WORKER_READ_ONCE: usize = 9;
+/// Linear addresses this far apart share a TLB slot.
+const SLOT_STRIDE: u64 = (TLB_ENTRIES_PER_MODE as u64) << PAGE_SHIFT;
+/// mov eax, [rbx + SLOT_STRIDE]
+const READ_THE_SLOT_RIVAL: [u8; 6] = [0x8b, 0x83, 0x00, 0x00, 0x00, 0x01];
+const _: () = assert!(SLOT_STRIDE == 0x100_0000);
+/// mov al, [CODE_PAGE_DATA + SLOT_STRIDE], which pushes the code page's entry out of its slot
+const READ_THE_CODE_PAGES_RIVAL: [u8; 7] = [0x8a, 0x04, 0x25, 0x00, 0x38, 0x00, 0x01];
 /// Where `invlpgb; tlbsync` sit in `SHOOTDOWN_BSP`.
 const SHOOTDOWN_BSP_FLUSH: core::ops::Range<usize> = 15..21;
 
 /// The last-level page table entry for `linear` in `cpu`'s 4-level tables.
-fn leaf_entry(cpu: &Cpu, linear: u64) -> u64 {
+pub(super) fn leaf_entry(cpu: &Cpu, linear: u64) -> u64 {
     use super::test_support::{PTE_ADDRESS_BITS, read_pte};
     const TABLE_LEVELS_ABOVE_LEAF: u32 = 3;
     let index = |level: u32| ((linear >> (12 + 9 * level)) & 0x1ff) * 8;
@@ -1679,18 +1921,29 @@ fn leaf_entry(cpu: &Cpu, linear: u64) -> u64 {
 }
 
 /// Runs the shootdown on two threaded vCPUs and returns what the worker read after it.
-fn worker_reads_after_a_remap(bsp_code: &[u8], jit: bool) -> u32 {
+/// With `displaced` its translation has been pushed out of the TLB slot before the flush.
+fn worker_reads_after_a_remap(bsp_code: &[u8], displaced: bool, jit: bool) -> u32 {
     use super::test_support::PTE_PRESENT_WRITABLE_USER;
     let run = run_threads_with(
         bsp_code,
         2,
         jit,
         |cpu| {
-            place(cpu, STALE_WORKER_CODE, &SHOOTDOWN_WORKER);
+            let mut worker = SHOOTDOWN_WORKER.to_vec();
+            if displaced {
+                worker.splice(
+                    SHOOTDOWN_WORKER_READ_ONCE..SHOOTDOWN_WORKER_READ_ONCE,
+                    READ_THE_SLOT_RIVAL,
+                );
+            }
+            place(cpu, STALE_WORKER_CODE, &worker);
             place(cpu, SHOOTDOWN_OLD_PAGE, &SHOOTDOWN_OLD_VALUE.to_le_bytes());
             place(cpu, SHOOTDOWN_NEW_PAGE, &SHOOTDOWN_NEW_VALUE.to_le_bytes());
             // The bootstrap processor rewrites a page table entry, so the tables are mapped too.
-            let mut mappings = vec![(SHOOTDOWN_VIRTUAL, SHOOTDOWN_OLD_PAGE)];
+            let mut mappings = vec![
+                (SHOOTDOWN_VIRTUAL, SHOOTDOWN_OLD_PAGE),
+                (SHOOTDOWN_VIRTUAL + SLOT_STRIDE, SHOOTDOWN_OLD_PAGE),
+            ];
             mappings.extend((0..SHOOTDOWN_TABLE_PAGES).map(|page| {
                 let address = super::test_support::TABLE_POOL + page * 0x1000;
                 (address, address)
@@ -1722,16 +1975,18 @@ fn invlpgb_and_tlbsync_drop_another_running_vcpus_stale_translation() {
     both_engines(|jit| {
         let mut without_flush = SHOOTDOWN_BSP.to_vec();
         without_flush.splice(SHOOTDOWN_BSP_FLUSH, [0x90; 6]);
-        assert_eq!(
-            worker_reads_after_a_remap(&without_flush, jit),
-            SHOOTDOWN_OLD_VALUE,
-            "jit {jit}: the worker's TLB really holds the old page"
-        );
-        assert_eq!(
-            worker_reads_after_a_remap(&SHOOTDOWN_BSP, jit),
-            SHOOTDOWN_NEW_VALUE,
-            "jit {jit}"
-        );
+        for displaced in [false, true] {
+            assert_eq!(
+                worker_reads_after_a_remap(&without_flush, displaced, jit),
+                SHOOTDOWN_OLD_VALUE,
+                "jit {jit}, displaced {displaced}: the worker's TLB really holds the old page"
+            );
+            assert_eq!(
+                worker_reads_after_a_remap(&SHOOTDOWN_BSP, displaced, jit),
+                SHOOTDOWN_NEW_VALUE,
+                "jit {jit}, displaced {displaced}"
+            );
+        }
     });
 }
 
@@ -1896,4 +2151,257 @@ fn each_vcpu_shares_the_task_priority_of_its_own_apic() {
         assert_eq!(cpus[0].dev.lock().lapic_of(index).tpr(), priority);
         assert_eq!(cpu.task_priority.get(), priority);
     }
+}
+
+/// Another vCPU flushes the cache, or evicts the segment a call's block is in, while this one is
+/// between the call and its ret: the return ring still names a landing in code that is gone.
+#[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+#[test]
+fn returns_survive_flushes_and_evictions_by_other_vcpus() {
+    // `FLUSH_WORKER` and `FLUSH_BSP` with a call and a return round the loop:
+    //   mov ecx, 3000; top: call f; lock inc dword [COUNTER]; dec ecx; jnz top
+    //   (the worker) lock inc dword [EXITED]; cli; hlt; f: jmp g; g: ret
+    const FLUSH_CALLING_WORKER: [u8; 35] = [
+        0xb9, 0xb8, 0x0b, 0x00, 0x00, 0xe8, 0x16, 0x00, 0x00, 0x00, 0xf0, 0xff, 0x04, 0x25, 0x20,
+        0x00, 0x40, 0x00, 0xff, 0xc9, 0x75, 0xef, 0xf0, 0xff, 0x04, 0x25, 0x18, 0x00, 0x40, 0x00,
+        0xfa, 0xf4, 0xeb, 0x00, 0xc3,
+    ];
+    //   (the bootstrap processor) jmp wait; wait: xchg ax, ax; cmp dword [EXITED], 2; jne wait; cli;
+    //   hlt; f: jmp g; g: ret
+    const FLUSH_CALLING_BSP: [u8; 41] = [
+        0xb9, 0xb8, 0x0b, 0x00, 0x00, 0xe8, 0x1c, 0x00, 0x00, 0x00, 0xf0, 0xff, 0x04, 0x25, 0x20,
+        0x00, 0x40, 0x00, 0xff, 0xc9, 0x75, 0xef, 0xeb, 0x00, 0x66, 0x90, 0x83, 0x3c, 0x25, 0x18,
+        0x00, 0x40, 0x00, 0x02, 0x75, 0xf4, 0xfa, 0xf4, 0xeb, 0x00, 0xc3,
+    ];
+    type Limit = fn(&crate::jit::Jit);
+    let limits: [Limit; 2] = [
+        |jit| jit.set_block_limit(FLUSH_BLOCK_LIMIT),
+        |jit| jit.set_segment_limit(1),
+    ];
+    for (case, limit) in limits.into_iter().enumerate() {
+        let run = run_threads_with(
+            &FLUSH_CALLING_BSP,
+            1 + STALE_WORKERS,
+            true,
+            |cpu| {
+                place(cpu, STALE_WORKER_CODE, &FLUSH_CALLING_WORKER);
+                if let Some(jit) = &cpu.jit {
+                    limit(jit);
+                }
+            },
+            |cpus| start_workers(cpus, STALE_WORKER_CODE),
+        );
+        assert_thread_shutdown(&run);
+        assert_eq!(
+            run.read_u32(FLUSH_COUNTER),
+            (1 + STALE_WORKERS as u32) * FLUSH_ITERATIONS,
+            "case {case}: an increment was lost"
+        );
+        if let Some(cache) = run.bsp.jit.as_ref() {
+            let stats = cache.stats();
+            assert!(stats.resets + stats.evictions > 0, "case {case}: {stats:?}");
+        }
+    }
+}
+
+/// Starts every vCPU but the bootstrap processor at `rip`, each on a stack of its own.
+fn start_workers(cpus: &mut [Cpu], rip: u64) {
+    let (bsp, others) = cpus.split_first_mut().unwrap();
+    for (index, worker) in others.iter_mut().enumerate() {
+        let stack = STALE_WORKER_STACKS + (index as u64 + 1) * STALE_WORKER_STACK_BYTES;
+        start_in_long_mode(worker, bsp, rip, stack);
+    }
+}
+
+const REWRITE_VERSION: u64 = STALE_DATA;
+const REWRITE_FAILURES: u64 = STALE_DATA + 0x10;
+const REWRITE_FINISHED: u64 = STALE_DATA + 0x18;
+const REWRITE_CALLER: u64 = STALE_DATA + 0x1000;
+const REWRITE_CALLEE: u64 = STALE_DATA + 0x2000;
+const REWRITE_ROUNDS: u32 = 400;
+/// The writer rewrites on every fourth round: the ones between translate the call's block again,
+/// link its landing to the continuation and return through it.
+const REWRITE_EVERY: u32 = 4;
+// mov esi, 400; again: mov eax, CALLEE; call rax; mov r8d, 0 (the writer's version);
+// cmp r8d, [VERSION]; je ok; inc dword [FAILURES]; ok: dec esi; jnz again
+// mov dword [FINISHED], 1; cli; hlt
+const REWRITE_CALLER_CODE: [u8; 52] = [
+    0xbe, 0x90, 0x01, 0x00, 0x00, 0xb8, 0x00, 0x20, 0x40, 0x00, 0xff, 0xd0, 0x41, 0xb8, 0x00, 0x00,
+    0x00, 0x00, 0x44, 0x3b, 0x04, 0x25, 0x00, 0x00, 0x40, 0x00, 0x74, 0x07, 0xff, 0x04, 0x25, 0x10,
+    0x00, 0x40, 0x00, 0xff, 0xce, 0x75, 0xde, 0xc7, 0x04, 0x25, 0x18, 0x00, 0x40, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0xfa, 0xf4,
+];
+// test esi, 3; jnz out; mov [REQUEST], esi; wait: pause; cmp [DONE], esi; jne wait;
+// xor eax, eax; cpuid; out: ret
+const REWRITE_CALLEE_CODE: [u8; 31] = [
+    0xf7, 0xc6, 0x03, 0x00, 0x00, 0x00, 0x75, 0x16, 0x89, 0x34, 0x25, 0x08, 0x00, 0x40, 0x00, 0xf3,
+    0x90, 0x39, 0x34, 0x25, 0x0c, 0x00, 0x40, 0x00, 0x75, 0xf5, 0x31, 0xc0, 0x0f, 0xa2, 0xc3,
+];
+// mov ebx, 400; mov edi, 1; next: pause; cmp [REQUEST], ebx; jne next
+// mov [CALLER + 14], edi (the immediate); mov [VERSION], edi; mov [DONE], ebx
+// inc edi; sub ebx, 4; jnz next; cli; hlt
+const REWRITE_WRITER_CODE: [u8; 51] = [
+    0xbb, 0x90, 0x01, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xf3, 0x90, 0x39, 0x1c, 0x25, 0x08,
+    0x00, 0x40, 0x00, 0x75, 0xf5, 0x89, 0x3c, 0x25, 0x0e, 0x10, 0x40, 0x00, 0x89, 0x3c, 0x25, 0x00,
+    0x00, 0x40, 0x00, 0x89, 0x1c, 0x25, 0x0c, 0x00, 0x40, 0x00, 0xff, 0xc7, 0x83, 0xeb, 0x04, 0x75,
+    0xd9, 0xfa, 0xf4,
+];
+
+/// The code after a call is rewritten by another vCPU while the callee runs. That empties no
+/// return ring: the landing the ret takes is still there, in the call's own (dropped) block, and
+/// it is `Jit::invalidate_page` taking the landing's link away that sends the ret to a new
+/// translation.
+#[test]
+fn code_after_a_call_rewritten_by_another_vcpu_during_the_call_is_what_the_ret_runs() {
+    both_engines(|jit| {
+        // mov eax, CALLER; jmp rax
+        const START: [u8; 7] = [0xb8, 0x00, 0x10, 0x40, 0x00, 0xff, 0xe0];
+        const WRITER: u64 = STALE_DATA + 0x3000;
+        let run = run_threads_with(
+            &START,
+            2,
+            jit,
+            |cpu| {
+                place(cpu, REWRITE_CALLER, &REWRITE_CALLER_CODE);
+                place(cpu, REWRITE_CALLEE, &REWRITE_CALLEE_CODE);
+                place(cpu, WRITER, &REWRITE_WRITER_CODE);
+            },
+            |cpus| start_workers(cpus, WRITER),
+        );
+        assert_thread_shutdown(&run);
+        assert_eq!(run.read_u32(REWRITE_FINISHED), 1);
+        assert_eq!(
+            run.read_u32(REWRITE_VERSION),
+            REWRITE_ROUNDS / REWRITE_EVERY
+        );
+        assert_eq!(run.read_u32(REWRITE_FAILURES), 0, "jit {jit}");
+    });
+}
+
+/// Guest loops with no end that generated code can stay in: one block jumping to itself, a cycle
+/// of linked blocks, and one closed by a call and its ret.
+const ENDLESS_LOOPS: [&[u8]; 3] = [
+    // spin: inc rbx; jmp spin
+    &[0x48, 0xff, 0xc3, 0xeb, 0xfb],
+    // spin: inc rbx; jmp a; a: inc rbx; jmp b; b: inc rbx; jmp spin
+    &[
+        0x48, 0xff, 0xc3, 0xeb, 0x00, 0x48, 0xff, 0xc3, 0xeb, 0x00, 0x48, 0xff, 0xc3, 0xeb, 0xf1,
+    ],
+    // spin: call f; inc rbx; jmp spin; f: ret
+    &[
+        0xe8, 0x05, 0x00, 0x00, 0x00, 0x48, 0xff, 0xc3, 0xeb, 0xf6, 0xc3,
+    ],
+];
+
+/// What another thread asks of a vCPU (an interrupt, an exclusive section, the stop flag) is seen
+/// by `Cpu::before_step` and nowhere in generated code, so how soon it is answered is how soon an
+/// endless loop comes back there: every `EVENT_INTERVAL` instructions and the rest of a block.
+#[test]
+fn an_endless_loop_comes_back_to_the_run_loop_every_event_interval() {
+    /// More than any block above has.
+    const BLOCK_REST: u64 = 8;
+    const STOP_AFTER: std::time::Duration = std::time::Duration::from_millis(20);
+    for code in ENDLESS_LOOPS {
+        let mut h = Harness::new(code);
+        if !h.enable_jit() {
+            return;
+        }
+        h.cpu.next_event = 0;
+        let stop = h.cpu.stop.clone();
+        let asker = std::thread::spawn(move || {
+            std::thread::sleep(STOP_AFTER);
+            stop.store(true, Ordering::SeqCst);
+        });
+        let mut longest = 0;
+        loop {
+            match h.cpu.before_step() {
+                BeforeStep::Exit(reason) => {
+                    assert!(matches!(reason, ExitReason::Stopped), "{reason:?}");
+                    break;
+                }
+                BeforeStep::Execute => {}
+                _ => panic!("nothing else is due"),
+            }
+            let before = h.cpu.icount;
+            h.cpu.icount += 1;
+            let result = h.cpu.dispatch_step();
+            assert!(h.cpu.after_step(result).is_none());
+            longest = longest.max(h.cpu.icount - before);
+        }
+        asker.join().unwrap();
+        assert!(
+            (EVENT_INTERVAL..=EVENT_INTERVAL + BLOCK_REST).contains(&longest),
+            "{longest} instructions between two looks: {code:x?}"
+        );
+    }
+}
+
+/// Where the spinning vCPU's code, handler and interrupt table are.
+const SPIN_CODE: u64 = STALE_DATA + 0x2000;
+const SPIN_HANDLER: u64 = STALE_DATA + 0x3000;
+const SPIN_IDT: u64 = STALE_DATA + 0x4000;
+// mov ecx, 0x80f; mov eax, 0x1ff; xor edx, edx; wrmsr (SVR: the APIC on);
+// mov byte [FLAG], 0x42; sti
+const SPIN_READY: [u8; 23] = [
+    0xb9, 0x0f, 0x08, 0x00, 0x00, 0xb8, 0xff, 0x01, 0x00, 0x00, 0x31, 0xd2, 0x0f, 0x30, 0xc6, 0x04,
+    0x25, 0x00, 0x10, 0x00, 0x00, 0x42, 0xfb,
+];
+// mov byte [HANDLER_NOTE], 0x77; cli; hlt
+const SPIN_HANDLER_CODE: [u8; 10] = [0xc6, 0x04, 0x25, 0x02, 0x10, 0x00, 0x00, 0x77, 0xfa, 0xf4];
+
+/// Runs `bsp` against a second vCPU spinning in `spin` with interrupts on, its handler for
+/// `IPI_VECTOR` leaving a note and halting.
+fn run_against_a_spinning_vcpu(bsp: &[u8], spin: &[u8], jit: bool) -> ThreadRun {
+    use super::test_support::Gate;
+    let spinner = program(&[&ENABLE_X2APIC, &SPIN_READY, spin]);
+    let gate = SPIN_IDT + IPI_VECTOR as u64 * 16;
+    run_threads_with(
+        bsp,
+        2,
+        jit,
+        |cpu| {
+            place(cpu, SPIN_CODE, &spinner);
+            place(cpu, SPIN_HANDLER, &SPIN_HANDLER_CODE);
+            place(cpu, gate, &Gate::interrupt(SPIN_HANDLER).encode());
+        },
+        |cpus| {
+            start_workers(cpus, SPIN_CODE);
+            cpus[1].idtr.base = SPIN_IDT;
+            cpus[1].idtr.limit = 256 * 16 - 1;
+        },
+    )
+}
+
+#[test]
+fn an_ipi_reaches_a_vcpu_that_never_leaves_its_linked_blocks() {
+    both_engines(|jit| {
+        for spin in ENDLESS_LOOPS {
+            let bsp = program(&[
+                &ENABLE_X2APIC,
+                &WAIT_FLAG_PAUSE,
+                &BSP_BUSY_LOOP,
+                // The busy loop counted ecx down from the ICR's MSR number.
+                &ENABLE_X2APIC,
+                &send_icr(1, IPI_VECTOR),
+                &WAIT_HANDLER_NOTE,
+                &CLI_HLT,
+            ]);
+            let run = run_against_a_spinning_vcpu(&bsp, spin, jit);
+            assert_thread_shutdown(&run);
+            assert_eq!(run.read(HANDLER_NOTE, 1), [0x77]);
+        }
+    });
+}
+
+#[test]
+fn a_reset_by_one_vcpu_ends_another_that_never_leaves_its_linked_blocks() {
+    // mov al, 0xfe; out 0x64, al; hlt
+    const RESET: [u8; 5] = [0xb0, 0xfe, 0xe6, 0x64, 0xf4];
+    both_engines(|jit| {
+        for spin in ENDLESS_LOOPS {
+            let bsp = program(&[&WAIT_FLAG_PAUSE, &BSP_BUSY_LOOP, &RESET]);
+            let run = run_against_a_spinning_vcpu(&bsp, spin, jit);
+            assert!(matches!(run.exit, ExitReason::Reset), "{:?}", run.exit);
+        }
+    });
 }

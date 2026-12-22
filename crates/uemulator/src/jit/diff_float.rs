@@ -10,8 +10,8 @@
 //! the string in each table entry (`hack/asm.sh`).
 
 use super::diff_evex::{setup, warmed};
-use super::diff_tests::{HOT_RAM, Rng, difference_in, run_serialized};
-use crate::testkit::{Harness, Stop};
+use super::diff_tests::{self, HOT_RAM, Rng, difference_in};
+use crate::testkit::{Differential, Harness, Stop};
 
 /// MXCSR values each case runs under: reset (PE clear), PE set and masked (the inline steady
 /// state), PE set but unmasked, PE set with rounding down, and PE set with DAZ and FTZ.
@@ -246,6 +246,22 @@ fn is_double(name: &str) -> bool {
     mnemonic.ends_with("pd") || mnemonic.ends_with("sd")
 }
 
+/// `diff_tests::run_serialized`, first on the blocks for unmasked exceptions where the backend has
+/// others for masked ones (`Cpu::code_tag`): with FEAT_AFP the checked lowerings that
+/// everyone else runs would go untested here. Returns that run if it went wrong.
+fn run_serialized(code: &[u8], setup: impl Fn(&mut Harness)) -> Differential {
+    if super::host_has_afp() {
+        let guarded = diff_tests::run_serialized(code, |harness| {
+            setup(harness);
+            harness.cpu.test_guarded_float = true;
+        });
+        if difference_in(&guarded, HOT_RAM).is_some() {
+            return guarded;
+        }
+    }
+    diff_tests::run_serialized(code, setup)
+}
+
 fn run_table(table: &[(&str, &[u8])]) {
     for (name, code) in table {
         let code = warmed(code);
@@ -448,23 +464,56 @@ fn assert_inline(name: &str, code: &[u8], mxcsr: u32, inline: bool) {
         return;
     }
     fill(&mut harness, Operands::Positive, is_double(name), 0, mxcsr);
+    // What stays inline depends on MXCSR only for the checked lowerings.
+    harness.cpu.test_guarded_float = true;
+    assert_eq!(
+        interpreted_runs(&mut harness, instruction).is_none(),
+        inline,
+        "{name} under mxcsr {mxcsr:#x}"
+    );
+}
+
+/// Runs the harness and tells how often `instruction` went through the interpreter.
+#[cfg(feature = "jit")] // `histogram_key`
+fn interpreted_runs(harness: &mut Harness, instruction: &[u8]) -> Option<u64> {
     harness.cpu.helper_histogram = Some(Default::default());
     let _ = harness.run(1000);
     let key = crate::cpu::decode::decode(instruction)
         .unwrap()
         .histogram_key();
-    let interpreted = harness
+    harness
         .cpu
         .helper_histogram
         .as_ref()
         .unwrap()
         .get(&key)
-        .copied();
-    assert_eq!(
-        interpreted.is_none(),
-        inline,
-        "{name} under mxcsr {mxcsr:#x}: interpreted {interpreted:?}"
-    );
+        .copied()
+}
+
+/// With FEAT_AFP and every exception masked, nothing about the operands or MXCSR sends a form
+/// to the interpreter.
+#[cfg(feature = "jit")] // `histogram_key`
+#[test]
+fn no_operand_or_mode_leaves_the_host_with_afp() {
+    if !super::host_has_afp() {
+        return;
+    }
+    for table in [
+        LEGACY, VEX, EVEX, SCALAR, CONVERT, COMPARE, FMA_VEX, FMA_EVEX,
+    ] {
+        for (name, code) in table {
+            for mxcsr in [MXCSR_RESET, MXCSR_ROUND_DOWN_STICKY, MXCSR_DAZ_FTZ_STICKY] {
+                let mut harness = Harness::new(&warmed(code));
+                assert!(harness.enable_jit());
+                fill(&mut harness, Operands::Edges, is_double(name), 0, mxcsr);
+                assert_eq!(
+                    interpreted_runs(&mut harness, &code[..code.len() - 1]),
+                    None,
+                    "{name} under mxcsr {mxcsr:#x}"
+                );
+            }
+        }
+    }
 }
 
 const LEGACY: &[(&str, &[u8])] = &[
@@ -2101,6 +2150,21 @@ fn conversions_that_round_out_of_the_integer_match_the_interpreter() {
     }
 }
 
+/// A compare writes eflags itself, and leaves the size of the record it retires alone:
+/// `flags::compute` works out the operand's sign bit before it looks at the record's kind, which
+/// overflows for a size of 0.
+#[test]
+fn a_compare_leaves_a_real_operand_size_in_the_flag_record() {
+    // cmp ecx, ecx; ucomisd xmm1, xmm2; hlt
+    let result =
+        super::diff_tests::check_with(&[0x39, 0xc9, 0x66, 0x0f, 0x2e, 0xca, 0xf4], |harness| {
+            fill(harness, Operands::Ordinary, false, 0, MXCSRS[0])
+        });
+    if let Some((jitted, _)) = &result.jit {
+        assert!([1, 2, 4, 8].contains(&jitted.cpu.lazy_size));
+    }
+}
+
 /// cvtsi2sd and cvtsi2ss (from rcx: the TLB warm-up loads rax) at the edge of exactness: 2^53
 /// and 2^24 convert exactly, one more does not (and raises the precision flag), whatever the
 /// sign. And ucomisd and comiss with a NaN, denormal or infinite first operand.
@@ -2413,6 +2477,7 @@ fn assert_inline_with(name: &str, code: &[u8], setup: impl Fn(&mut Harness)) {
         return;
     }
     setup(&mut harness);
+    harness.cpu.test_guarded_float = true;
     harness.cpu.helper_histogram = Some(Default::default());
     assert_eq!(harness.run(1000), Stop::Halted, "{name}");
     let key = crate::cpu::decode::decode(instruction)

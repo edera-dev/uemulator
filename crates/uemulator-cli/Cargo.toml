@@ -11,6 +11,7 @@ path = "src/main.rs"
 default = ["jit"]
 jit = ["uemulator/jit"]
 jit-stats = ["uemulator/jit-stats"]
+jit-profile = ["uemulator/jit-profile"]
 
 [dependencies]
 uemulator = { path = "../uemulator", default-features = false }

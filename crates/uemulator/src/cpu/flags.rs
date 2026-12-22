@@ -30,8 +30,8 @@ pub(crate) const ARITH: u64 = CF | PF | AF | ZF | SF | OF;
 /// materialized in `Cpu::eflags`.
 ///
 /// The JIT writes the discriminant with a 16-bit store together with `Cpu::lazy_size`, so it
-/// must stay `repr(u8)`, and the variants it emits (Add, Sub, Logic, Inc, Dec, SzpCfOf) must not
-/// be renumbered without checking `jit/emit*.rs`.
+/// must stay `repr(u8)`, and the variants must not be renumbered without checking `jit/emit*.rs`
+/// and `jit/arch_*.rs`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Snapshot)]
 #[repr(u8)]
 pub(crate) enum LazyFlagsOp {
@@ -60,7 +60,19 @@ pub(crate) enum LazyFlagsOp {
         allow(dead_code)
     )]
     SzpCfOf,
+    /// `ucomis`/`comis` on an aarch64 host: `lazy_dst` holds the host's NZCV of the compare, in
+    /// bits 31:28 (`HOST_COMPARE_*`). CF is less or unordered, ZF equal or unordered, PF
+    /// unordered; AF, SF and OF are clear. Only the aarch64 JIT makes one; any host may have to
+    /// read it, from a snapshot. The number is for `keep_old_carry` in `jit/emit.rs` and
+    /// `rebuild_zero_and_sign` in `jit/emit_x64.rs`.
+    #[cfg_attr(not(all(feature = "jit", target_arch = "aarch64")), allow(dead_code))]
+    HostCompare = 16,
 }
+
+/// The NZCV bits of `LazyFlagsOp::HostCompare` that matter: N is less, Z equal, V unordered.
+pub(crate) const HOST_COMPARE_LESS_BIT: u32 = 31;
+pub(crate) const HOST_COMPARE_EQUAL_BIT: u32 = 30;
+pub(crate) const HOST_COMPARE_UNORDERED_BIT: u32 = 28;
 
 /// Bit positions inside `lazy_src` for `LazyFlagsOp::SzpCfOf`.
 pub(crate) const SZP_CF_OF_SRC_CF_BIT: u32 = 0;
@@ -165,6 +177,20 @@ pub(crate) fn compute(
             }
             if src >> SZP_CF_OF_SRC_OF_BIT & 1 != 0 {
                 f |= OF;
+            }
+            f
+        }
+        LazyFlagsOp::HostCompare => {
+            let bit = |position: u32| dst >> position & 1 != 0;
+            let mut f = 0;
+            if bit(HOST_COMPARE_UNORDERED_BIT) {
+                f |= CF | ZF | PF;
+            }
+            if bit(HOST_COMPARE_LESS_BIT) {
+                f |= CF;
+            }
+            if bit(HOST_COMPARE_EQUAL_BIT) {
+                f |= ZF;
             }
             f
         }
@@ -694,6 +720,16 @@ mod tests {
                 compute(LazyFlagsOp::Inc, 8, 1 << 63, 0, 0, 0),
                 AF | SF | OF | PF
             );
+        }
+
+        #[test]
+        fn host_compare_gives_the_flags_of_ucomis() {
+            let compare = |nzcv| compute(LazyFlagsOp::HostCompare, 8, nzcv, 0, 0, 0);
+            // Arm ARM, FPCompare: less N, equal Z and C, greater C, unordered C and V.
+            assert_eq!(compare(0b1000 << 28), CF);
+            assert_eq!(compare(0b0110 << 28), ZF);
+            assert_eq!(compare(0b0010 << 28), 0);
+            assert_eq!(compare(0b0011 << 28), ZF | PF | CF);
         }
 
         #[test]

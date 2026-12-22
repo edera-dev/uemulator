@@ -115,7 +115,7 @@ pub(super) const LINEAR_ADDRESS_BITS_4_LEVEL: u32 = 48;
 const CR3_MASK: u64 = 0x000f_ffff_ffff_f018;
 /// Bits at or above the physical address width are reserved in CR3: writing one is #GP(0).
 /// CR3 bit 63 with CR4.PCIDE: do not invalidate the new PCID's translations.
-const CR3_NO_FLUSH: u64 = 1 << 63;
+pub(crate) const CR3_NO_FLUSH: u64 = 1 << 63;
 /// CR3 bits kept with CR4.PCIDE: the address plus the whole 12-bit PCID.
 const CR3_MASK_PCID: u64 = 0x000f_ffff_ffff_ffff;
 /// Outside IA-32e mode CR3 is 32 bits wide: 32-bit paging uses bits 31:12 (PWT, PCD in 4:3), PAE
@@ -516,6 +516,7 @@ impl Cpu {
         const OP_MOV_FROM_CR: u16 = 0x120;
         const OP_MOV_FROM_DR: u16 = 0x121;
         const OP_MOV_TO_CR: u16 = 0x122;
+        const CR8: usize = 8;
         self.need_cpl0()?;
         let register = i.reg as usize;
         let gpr = i.rm as usize;
@@ -601,6 +602,9 @@ impl Cpu {
                     }
                     _ => return Err(Exception::invalid_opcode()),
                 }
+                if register != CR8 {
+                    self.serialize();
+                }
             }
             OP_MOV_FROM_DR => {
                 let index = self.debug_register_index(register)?;
@@ -616,6 +620,7 @@ impl Cpu {
                 self.general_detect()?;
                 let v = self.gpr[gpr];
                 self.write_debug_register(index, v)?;
+                self.serialize();
             }
         }
         Ok(())
@@ -1192,6 +1197,7 @@ impl Cpu {
                     } else {
                         self.ltr(sel)?;
                     }
+                    self.serialize();
                 }
                 4 | 5 => {
                     let sel = self.load_operand(loc, 2, i)? as u16;
@@ -1296,6 +1302,7 @@ impl Cpu {
                 } else {
                     self.idtr = table;
                 }
+                self.serialize();
             }
             // smsw: the store truncates to the operand size, so a register destination of 32 or 64
             // bits receives CR0 itself
@@ -1312,12 +1319,14 @@ impl Cpu {
                 let v = self.load_operand(loc, 2, i)?;
                 self.cr0 =
                     (self.cr0 & !LMSW_MASK) | (v & LMSW_MASK) | (self.cr0 & CR0_PE) | (v & CR0_PE);
+                self.serialize();
             }
             // invlpg
             7 => {
                 self.need_cpl0()?;
                 if let Loc::Mem(addr) = loc {
                     self.invlpg(addr);
+                    self.serialize();
                 } else {
                     return Err(Exception::invalid_opcode());
                 }
@@ -1438,12 +1447,13 @@ impl Cpu {
     }
 
     /// 0F AE: fxsave, fxrstor, ldmxcsr, stmxcsr, clflush (memory forms) and lfence/mfence/sfence
-    /// (register forms /5../7, no-ops), and with an F3 prefix the register forms /0../3 that read
+    /// (register forms /5../7; every access is already ordered as lfence and sfence would), and with an F3 prefix the register forms /0../3 that read
     /// and write the FS and GS bases.
     pub fn group_ae(&mut self, i: &Insn, next: u64) -> ExecResult<()> {
         const REP_REPE: u8 = 1;
         const GROUP_AE_INCSSP: u8 = 5;
         const GROUP_AE_CLRSSBSY: u8 = 6;
+        const GROUP_AE_MFENCE: u8 = 6;
         let reg = i.reg & 7;
         if i.md == 3 {
             if i.rep == REP_REPE && reg < 4 {
@@ -1453,6 +1463,8 @@ impl Cpu {
                 self.incssp(i.rm, size)?;
             } else if i.rep != 0 || !(5..=7).contains(&reg) {
                 return Err(Exception::invalid_opcode());
+            } else if reg == GROUP_AE_MFENCE {
+                self.full_barrier();
             }
         } else {
             // ldmxcsr/stmxcsr obey the SSE enable rules (#UD for CR0.EM or CR4.OSFXSR clear, then

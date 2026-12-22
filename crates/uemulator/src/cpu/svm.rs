@@ -1051,6 +1051,7 @@ impl Cpu {
             }
             self.forget_nested_leaves();
         }
+        self.serialize();
         self.rip = next;
         Ok(())
     }
@@ -1106,6 +1107,7 @@ impl Cpu {
         core::mem::swap(&mut self.large_pages, &mut parked.large_pages);
         // The paging-structure cache is not parked: the other side's walks start over.
         self.forget_page_tables();
+        self.forget_returns();
         self.set_cpl(self.cpl);
     }
 
@@ -2369,6 +2371,43 @@ mod tests {
             !cached(&h, GUEST_PAGE),
             "the guest's flush left its own page"
         );
+    }
+
+    /// Entries pushed out of their slots (`TLB_DISPLACED_OFFSET`) travel with the TLB too: the other
+    /// side must not see them, and a page that becomes code meanwhile takes their write rights.
+    #[test]
+    fn displaced_entries_are_parked_with_their_tlb() {
+        const SLOT_STRIDE: u64 = (TLB_ENTRIES_PER_MODE as u64) << PAGE_SHIFT;
+        const PAGE: u64 = 0x5000;
+        let space = GuestAddressSpace {
+            asid: 1,
+            nested_cr3: None,
+            nested_walk_controls: 0,
+            cr0: 0,
+            cr3: 0,
+            cr4: 0,
+            efer: 0,
+        };
+        let mut h = Harness::new(&[0xf4]);
+        for page in [PAGE, PAGE + SLOT_STRIDE] {
+            h.cpu.translate(page, AccessKind::Write, true).unwrap();
+        }
+        let displaced = |h: &Harness| h.cpu.cached_physical(PAGE, AccessKind::Read) == Some(PAGE);
+        assert!(displaced(&h));
+        h.cpu.enter_guest_tlb(space, TLB_CONTROL_NOTHING);
+        assert!(!displaced(&h), "the guest got the host's entry");
+        h.cpu.mark_code(PAGE);
+        h.cpu.leave_guest_tlb(space);
+        assert!(displaced(&h), "the host's entry did not come back");
+        assert_eq!(h.cpu.cached_physical(PAGE, AccessKind::Write), None);
+        // TLB_CONTROL flushes the guest's as well.
+        h.cpu.enter_guest_tlb(space, TLB_CONTROL_NOTHING);
+        for page in [PAGE, PAGE + SLOT_STRIDE] {
+            h.cpu.translate(page, AccessKind::Read, true).unwrap();
+        }
+        h.cpu.leave_guest_tlb(space);
+        h.cpu.enter_guest_tlb(space, TLB_CONTROL_FLUSH_ALL);
+        assert!(!displaced(&h));
     }
 
     fn under_jit(test: fn()) {
@@ -3836,6 +3875,43 @@ mod tests {
         assert_eq!(get(&h, SAVE_RAX, 8), 0xfeed_face_cafe_beef);
     }
 
+    /// A guest returns to an address its host called from, off the same place on the stack, and the
+    /// nested tables put another page there. The host's calls are in the JIT's return rings with
+    /// landings that look at no TLB, so the world switch has to empty them: nothing else does
+    /// when both sides keep their TLBs, as from the second VMRUN here.
+    #[test]
+    fn a_guest_returning_where_its_host_called_from_runs_its_own_page() {
+        const CALLEE: u64 = SCRATCH;
+        const ROUNDS: u64 = 5;
+        const GUEST_RESULT: u64 = 0x77;
+        // again: call rsi; add rbx, 1; dec ecx; jnz again; hlt
+        const HOST_PAGE: &[u8] = &[
+            0xff, 0xd6, 0x48, 0x83, 0xc3, 0x01, 0xff, 0xc9, 0x75, 0xf6, 0xf4,
+        ];
+        // nop; nop; mov eax, 0x77; cpuid
+        const GUEST_PAGE: &[u8] = &[0x90, 0x90, 0xb8, 0x77, 0x00, 0x00, 0x00, 0x0f, 0xa2];
+        // mov dword [rax + SAVE_RIP], the ret below; mov [rax + SAVE_RSP], rsp; vmrun;
+        // add rdx, [rax + SAVE_RAX]; ret
+        const CALLEE_CODE: &[u8] = &[
+            0xc7, 0x80, 0x78, 0x05, 0x00, 0x00, 0x1b, 0x00, 0x40, 0x00, 0x48, 0x89, 0xa0, 0xd8,
+            0x05, 0x00, 0x00, 0x0f, 0x01, 0xd8, 0x48, 0x03, 0x90, 0xf8, 0x05, 0x00, 0x00, 0xc3,
+        ];
+        const _: () = assert!(CALLEE + CALLEE_CODE.len() as u64 - 1 == 0x40_001b);
+        let mut h = nested_rig(&[0xf4]);
+        h.write(NESTED_REMAPPED_GPA, HOST_PAGE);
+        h.write(NESTED_REMAPPED_HPA, GUEST_PAGE);
+        h.write(CALLEE, CALLEE_CODE);
+        h.cpu.rip = NESTED_REMAPPED_GPA;
+        h.cpu.gpr[crate::testkit::RSI] = CALLEE;
+        h.cpu.gpr[RCX] = ROUNDS;
+        h.cpu.gpr[RBX] = 0;
+        h.cpu.gpr[RDX] = 0;
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
+        assert_eq!(h.cpu.gpr[RDX], ROUNDS * GUEST_RESULT);
+        assert_eq!(h.cpu.gpr[RBX], ROUNDS);
+    }
+
     /// A host on 5-level paging (its PML5's first entry is the old PML4) gets 5-level nested
     /// tables: the same identity tables under a PML5. The guest inherits LA57 from the host's
     /// state and walks five levels of its own, each table through the nested ones.
@@ -4103,6 +4179,22 @@ mod tests {
         0x48, 0xa1, 0, 0, 0x80, 0, 0, 0, 0, 0, 0x0f, 0xa2, 0x48, 0xa1, 0, 0, 0x80, 0, 0, 0, 0, 0,
         0x0f, 0xa2,
     ];
+    const CPUID_BYTES: u64 = 2;
+    /// Where the first cpuid of `READ_REMAPPED_TWICE` is.
+    const FIRST_READ_DONE: usize = 10;
+    /// mov rbx, [NESTED_REMAPPED_GPA + 0x100_0000]
+    const READ_THE_SLOT_RIVAL: [u8; 8] = [0x48, 0x8b, 0x1c, 0x25, 0x00, 0x00, 0x80, 0x01];
+    const _: () = assert!((TLB_ENTRIES_PER_MODE as u64) << PAGE_SHIFT == 0x100_0000);
+
+    /// `READ_REMAPPED_TWICE`, with `displaced` reading another page of the slot after the first.
+    fn read_remapped_twice(displaced: bool) -> Vec<u8> {
+        let mut code = READ_REMAPPED_TWICE.to_vec();
+        if displaced {
+            code.splice(FIRST_READ_DONE..FIRST_READ_DONE, READ_THE_SLOT_RIVAL);
+        }
+        code
+    }
+
     /// vmrun; mov rcx, [VMCB + NEXT_RIP]; mov [VMCB + SAVE_RIP], rcx; mov [nested PTE], r10
     /// mov dword ptr [r8], r9d; vmrun; hlt: runs the guest to its first cpuid, skips it the way a
     /// hypervisor does, remaps the page the guest read through the nested tables without a
@@ -4117,8 +4209,10 @@ mod tests {
 
     /// What the guest's second read returns after the host remapped the page between its two
     /// runs and stored `value` at VMCB `offset` (`size` bytes).
-    fn second_read_after_remap(tlb_control: u64, offset: u64, value: u32) -> u64 {
-        let mut h = nested_rig(READ_REMAPPED_TWICE);
+    /// With `displaced` the guest's translation was pushed out of its TLB slot before the exit.
+    fn second_read_after_remap(tlb_control: u64, offset: u64, value: u32, displaced: bool) -> u64 {
+        let guest_code = read_remapped_twice(displaced);
+        let mut h = nested_rig(&guest_code);
         h.write(CODE_BASE, REMAP_BETWEEN_RUNS);
         h.write(NESTED_REMAPPED_HPA, &BEFORE_REMAP.to_le_bytes());
         h.write(REMAPPED_AGAIN_HPA, &AFTER_REMAP.to_le_bytes());
@@ -4128,7 +4222,8 @@ mod tests {
         h.cpu.gpr[10] = REMAPPED_AGAIN_HPA | 7;
         run(&mut h);
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
-        assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE + 22, "the second cpuid");
+        let second_cpuid = GUEST_CODE + guest_code.len() as u64 - CPUID_BYTES;
+        assert_eq!(get(&h, SAVE_RIP, 8), second_cpuid);
         get(&h, SAVE_RAX, 8)
     }
 
@@ -4137,35 +4232,42 @@ mod tests {
     /// its ASID and nothing asked keeps its translations, stale ones included.
     #[test]
     fn a_guest_keeps_its_translations_across_an_exit_unless_a_flush_is_asked_for() {
-        assert_eq!(
-            second_read_after_remap(TLB_CONTROL_NOTHING, VMCB_ASID, 1),
-            BEFORE_REMAP
-        );
-        for flush in [
-            TLB_CONTROL_FLUSH_ALL,
-            TLB_CONTROL_FLUSH_GUEST,
-            TLB_CONTROL_FLUSH_GUEST_NON_GLOBAL,
-        ] {
+        for displaced in [false, true] {
             assert_eq!(
-                second_read_after_remap(flush, VMCB_ASID, 1),
+                second_read_after_remap(TLB_CONTROL_NOTHING, VMCB_ASID, 1, displaced),
+                BEFORE_REMAP
+            );
+            for flush in [
+                TLB_CONTROL_FLUSH_ALL,
+                TLB_CONTROL_FLUSH_GUEST,
+                TLB_CONTROL_FLUSH_GUEST_NON_GLOBAL,
+            ] {
+                assert_eq!(
+                    second_read_after_remap(flush, VMCB_ASID, 1, displaced),
+                    AFTER_REMAP,
+                    "TLB_CONTROL {flush}"
+                );
+            }
+            assert_eq!(
+                second_read_after_remap(TLB_CONTROL_NOTHING, VMCB_ASID, 2, displaced),
                 AFTER_REMAP,
-                "TLB_CONTROL {flush}"
+                "a new ASID"
+            );
+            // A guest CR3 the hypervisor changed is taken for another address space (here the same
+            // tables with PWT set; more flushing than the architecture asks for, never less).
+            const CR3_PWT: u64 = 1 << 3;
+            let cr3 = rig(ASM_CPUID).cpu.cr3;
+            assert_eq!(
+                second_read_after_remap(
+                    TLB_CONTROL_NOTHING,
+                    SAVE_CR3,
+                    (cr3 | CR3_PWT) as u32,
+                    displaced
+                ),
+                AFTER_REMAP,
+                "another guest CR3"
             );
         }
-        assert_eq!(
-            second_read_after_remap(TLB_CONTROL_NOTHING, VMCB_ASID, 2),
-            AFTER_REMAP,
-            "a new ASID"
-        );
-        // A guest CR3 the hypervisor changed is taken for another address space (here the same
-        // tables with PWT set; more flushing than the architecture asks for, never less).
-        const CR3_PWT: u64 = 1 << 3;
-        let cr3 = rig(ASM_CPUID).cpu.cr3;
-        assert_eq!(
-            second_read_after_remap(TLB_CONTROL_NOTHING, SAVE_CR3, (cr3 | CR3_PWT) as u32),
-            AFTER_REMAP,
-            "another guest CR3"
-        );
     }
 
     #[test]
@@ -4178,13 +4280,15 @@ mod tests {
             0x00, 0x00, 0x80, 0x00, 0xb9, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x01, 0xdf, 0xb8, 0x00,
             0x00, 0x3f, 0x00, 0x0f, 0x01, 0xd8, 0xf4,
         ];
-        let mut h = nested_rig(READ_REMAPPED_TWICE);
-        h.write(CODE_BASE, &host);
-        h.write(NESTED_REMAPPED_HPA, &BEFORE_REMAP.to_le_bytes());
-        h.write(REMAPPED_AGAIN_HPA, &AFTER_REMAP.to_le_bytes());
-        h.cpu.gpr[10] = REMAPPED_AGAIN_HPA | 7;
-        run(&mut h);
-        assert_eq!(get(&h, SAVE_RAX, 8), AFTER_REMAP);
+        for displaced in [false, true] {
+            let mut h = nested_rig(&read_remapped_twice(displaced));
+            h.write(CODE_BASE, &host);
+            h.write(NESTED_REMAPPED_HPA, &BEFORE_REMAP.to_le_bytes());
+            h.write(REMAPPED_AGAIN_HPA, &AFTER_REMAP.to_le_bytes());
+            h.cpu.gpr[10] = REMAPPED_AGAIN_HPA | 7;
+            run(&mut h);
+            assert_eq!(get(&h, SAVE_RAX, 8), AFTER_REMAP);
+        }
     }
 
     /// The guest's translations wait in a second TLB while the host runs. A page the host starts
@@ -4983,6 +5087,7 @@ mod tests {
         };
     }
     jit_scenarios!(
+        a_guest_returning_where_its_host_called_from_runs_its_own_page,
         a_guest_cpuid_exits_with_the_intercept_code_and_the_state_before_the_instruction,
         guest_gprs_are_shared_with_the_host_apart_from_rax_and_rsp,
         instruction_intercept_table,

@@ -35,6 +35,9 @@ const ATTENTION_EXCLUSIVE: u32 = 1 << 3;
 const ATTENTION_INVALIDATE: u32 = 1 << 4;
 /// The machine is ending.
 const ATTENTION_EXIT: u32 = 1 << 5;
+/// Another vCPU waits until no generated code is in use (`VcpuLinks::code_replacers`).
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+const ATTENTION_REPLACE_CODE: u32 = 1 << 6;
 
 /// How long a halted vCPU or the device thread sleeps at most. It bounds how late the stop flag,
 /// host console input and anything that missed a wake-up gets noticed.
@@ -161,6 +164,13 @@ pub(crate) struct VcpuLinks {
     links: Vec<VcpuLink>,
     /// A vCPU wants the world stopped; the others park until it is false again.
     exclusive_requested: AtomicBool,
+    /// Of the vCPUs parked for the exclusive section, those that wait in a helper generated code
+    /// called: they return into that code (`Cpu::with_generated_code_unused`).
+    parked_in_generated_code: AtomicUsize,
+    /// vCPUs in `Cpu::with_generated_code_unused` that found some of the others inside a block.
+    /// Until they are done no vCPU told so (`ATTENTION_REPLACE_CODE`) enters another block: two
+    /// that keep waiting for each other in helpers would hold them up for good.
+    code_replacers: AtomicUsize,
     /// Held by the vCPU running an exclusive section.
     exclusive_owner: AtomicBool,
     /// vCPUs executing guest code, or on their way to or from parking. Halted, parked and
@@ -203,6 +213,8 @@ impl VcpuLinks {
                 })
                 .collect(),
             exclusive_requested: AtomicBool::new(false),
+            parked_in_generated_code: AtomicUsize::new(0),
+            code_replacers: AtomicUsize::new(0),
             exclusive_owner: AtomicBool::new(false),
             running: AtomicUsize::new(count),
             invalidations: Mutex::new(InvalidationLog {
@@ -541,6 +553,11 @@ impl Cpu {
             return None;
         }
         let links = self.links();
+        // Cleared before the count is read: a replacer that comes later sets it again.
+        let mut code_is_replaced = attention & ATTENTION_REPLACE_CODE != 0;
+        if code_is_replaced {
+            self.clear_attention(ATTENTION_REPLACE_CODE);
+        }
         // Device DMA can publish a completion before the device thread releases its lock and
         // invalidates code pages. Still honor exclusive requests while waiting: their owner
         // cannot finish until every running vCPU parks.
@@ -551,11 +568,15 @@ impl Cpu {
             if attention & ATTENTION_EXCLUSIVE != 0 {
                 self.park_for_exclusive(&links);
             }
-            if links.dma_in_flight.load(Ordering::SeqCst) == 0 {
+            code_is_replaced = code_is_replaced && links.code_replacers.load(Ordering::SeqCst) != 0;
+            let dma_in_flight = links.dma_in_flight.load(Ordering::SeqCst) != 0;
+            if !dma_in_flight && !code_is_replaced {
                 break;
             }
             #[cfg(test)]
-            links.dma_wait_observed.store(true, Ordering::SeqCst);
+            if dma_in_flight {
+                links.dma_wait_observed.store(true, Ordering::SeqCst);
+            }
             crate::sync::yield_now();
             attention = self.attention();
         }
@@ -575,9 +596,18 @@ impl Cpu {
     fn park_for_exclusive(&mut self, links: &VcpuLinks) {
         // Cleared before parking: a request that arrives after this sets it again.
         self.clear_attention(ATTENTION_EXCLUSIVE);
+        // Counted before this vCPU stops counting as running, and until it runs again, so that no
+        // owner of the section can miss it.
+        let in_generated_code = self.in_generated_code as usize;
+        links
+            .parked_in_generated_code
+            .fetch_add(in_generated_code, Ordering::SeqCst);
         links.leave_running();
         links.wait_while_exclusive();
         links.enter_running();
+        links
+            .parked_in_generated_code
+            .fetch_sub(in_generated_code, Ordering::SeqCst);
     }
 
     /// Catches this vCPU up with the code other vCPUs and devices wrote since it last looked: its
@@ -590,10 +620,61 @@ impl Cpu {
         self.decode_cache_generation = self.decode_cache_generation.wrapping_add(1);
     }
 
-    /// Runs `f` with every other vCPU stopped: parked at a block boundary or halted. For what
-    /// cannot be done to memory another vCPU may be using, or to another vCPU's state: flagging a
-    /// page as code (which revokes write tags in every TLB), a locked access no host atomic
-    /// covers. Never call it with the device lock held: the others could be waiting for it.
+    /// `with_exclusive` for what replaces generated code: also waits until none of the others is
+    /// in a block. One that wants the exclusive section itself, for a split lock say, parks inside
+    /// the helper that asked, and returns into its block and that block's instructions.
+    #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+    pub(crate) fn with_generated_code_unused(&mut self, mut f: impl FnMut()) {
+        debug_assert!(!self.in_exclusive && !self.in_generated_code);
+        let mut counted = false;
+        loop {
+            let done = self.with_exclusive(|cpu| {
+                let Some(runtime) = &cpu.threads else {
+                    f();
+                    return true;
+                };
+                let links = runtime.links.clone();
+                let unused = links.parked_in_generated_code.load(Ordering::SeqCst) == 0;
+                if unused {
+                    f();
+                } else {
+                    if !counted {
+                        links.code_replacers.fetch_add(1, Ordering::SeqCst);
+                        counted = true;
+                    }
+                    let own_index = cpu.cpu_index as usize;
+                    for (index, link) in links.links.iter().enumerate() {
+                        if index != own_index {
+                            link.attention
+                                .fetch_or(ATTENTION_REPLACE_CODE, Ordering::SeqCst);
+                        }
+                    }
+                    cpu.for_each_other_cpu(|other| other.block_exit_requested = true);
+                }
+                unused
+            });
+            if done {
+                break;
+            }
+            // Let them have the section first: taking it again at once would park them again.
+            let links = self.links();
+            let mut spins = 0u32;
+            while links.parked_in_generated_code.load(Ordering::SeqCst) != 0 {
+                if links.exclusive_requested.load(Ordering::SeqCst) {
+                    self.park_for_exclusive(&links);
+                }
+                links.spin_or_yield(&mut spins);
+            }
+        }
+        if counted {
+            self.links().code_replacers.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Runs `f` with every other vCPU stopped: parked at a block boundary, waiting in a helper for
+    /// an exclusive section of its own, or halted. For what cannot be done to memory another vCPU
+    /// may be using, or to another vCPU's state: flagging a page as code (which revokes write tags
+    /// in every TLB), a locked access no host atomic covers. Never call it with the device lock held: the others could be waiting for it.
     pub(crate) fn with_exclusive<R>(&mut self, f: impl FnOnce(&mut Cpu) -> R) -> R {
         let Some(runtime) = &self.threads else {
             return f(self);
@@ -703,10 +784,25 @@ impl Cpu {
         self.for_each_other_cpu(|other| other.revoke_write_tags_for(page));
     }
 
-    /// A serializing instruction (`cpuid`) on a threaded vCPU: code another vCPU just wrote must
-    /// be what runs next (SDM vol. 3, 8.1.3, cross-modifying code). Instructions already
+    /// What `mfence`, a locked instruction and a serializing one do to the accesses around them: a
+    /// store before it is visible before a load after it is made. The accesses themselves do not
+    /// give that: scalar loads in generated code are `ldapr`, vector and misaligned accesses are
+    /// plain ones next to a fence that orders less (`cpu/atomic.rs`), so without this
+    /// `smp_litmus` sees loads overtake the stores.
+    #[inline]
+    pub(crate) fn full_barrier(&self) {
+        if self.ordered_memory {
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// A serializing instruction (SDM vol. 3, 9.3: `cpuid`, `iretq`, a move to a control register
+    /// but CR8, `wrmsr`, `invlpg`, `lldt`, `wbinvd` and so on) on a threaded vCPU. Its earlier
+    /// stores are visible before anything after it (`full_barrier`), and code another vCPU just
+    /// wrote must be what runs next (SDM vol. 3, 8.1.3, cross-modifying code). Instructions already
     /// translated are only dropped at a block boundary, so ask the running block to end there.
     pub(super) fn serialize(&mut self) {
+        self.full_barrier();
         let dma_in_flight = self
             .threads
             .as_ref()

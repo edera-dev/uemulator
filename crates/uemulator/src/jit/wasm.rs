@@ -1835,13 +1835,19 @@ impl Cpu {
         // already added k to `icount`, which must not be added twice.
         let prepaid_icount = core::mem::take(&mut self.prepaid_icount);
         self.block_exit_requested = false;
+        // `icount` may be below zero here, wrapped, on a CPU that has run less than a block: a
+        // jump inside a block took what it skipped off it, and this adds the whole block. The sum
+        // is right. `prepaid_icount` is the index of an instruction that ran, so never more than
+        // what is counted here.
         match exit_code & helpers::EXIT_STATUS_MASK {
             helpers::STATUS_EXCEPTION => {
-                self.icount += done - prepaid_icount;
+                self.icount = self.icount.wrapping_add(done - prepaid_icount);
                 Err(self.pending.take().expect("pending exception"))
             }
             _ => {
-                self.icount += done.saturating_sub(1) - prepaid_icount;
+                self.icount = self
+                    .icount
+                    .wrapping_add(done.saturating_sub(1) - prepaid_icount);
                 Ok(())
             }
         }

@@ -20,7 +20,7 @@
 //! A failure is reduced to the items that matter and printed as bytes, a register file and the
 //! difference (disassemble with `objdump -D -b binary -m i386:x86-64`).
 
-use super::diff_tests::{Rng, fault};
+use super::diff_tests::{Rng, without_bit_count_instructions};
 use crate::cpu::cet::{CET_SH_STK_EN, CR4_CET};
 use crate::cpu::decode::{self, CodeMode, DecodeErr};
 use crate::cpu::exception::{
@@ -32,6 +32,7 @@ use crate::cpu::test_support::{FOUR_MIB, LegacyTables, PTE_P, PTE_U, PTE_W};
 use crate::cpu::xsave::{XCR0_AVX512, XCR0_SUPPORTED};
 use crate::cpu::{SEG_FS, SEG_GS};
 use crate::testkit::*;
+use std::collections::VecDeque;
 
 const PAGE: u64 = 4096;
 const PTE_ACCESSED: u64 = 1 << 5;
@@ -60,6 +61,20 @@ const WINDOW_TABLE: u64 = 0x70_0000;
 const PDE_SPAN: u64 = 2 << 20;
 /// The last pages of the window are shadow stacks when CET is on (supervisor, then user).
 const SHADOW_PAGES: u64 = 2;
+
+/// The window's device pages (`Config::devices`), the last one read-only. What a program reads
+/// from them depends on the instruction count at that very access, so a slow path that has not
+/// paid the instructions before it shows. The registers are 32 bits wide, so one that takes more
+/// than its operand from the device shows too.
+const DEVICE_PAGES: [u64; 3] = [2, 9, 10];
+const APIC_BASE: u64 = 0xfee0_0000;
+const APIC_PAGE_REGISTERS: std::ops::Range<u32> = 0..0x400;
+const APIC_REGISTER_STRIDE: usize = 0x10;
+const APIC_ID: u32 = 0x20;
+const APIC_TIMER_INITIAL: u32 = 0x380;
+const APIC_TIMER_CURRENT: u32 = 0x390;
+const APIC_TIMER_DIVIDE: u32 = 0x3e0;
+const APIC_DIVIDE_BY_1: u32 = 0xb;
 
 /// Programs go one after another into this many slots of the code area before the harnesses are
 /// replaced, so the caches carry other programs' blocks too.
@@ -96,15 +111,36 @@ struct Config {
     user: bool,
     shadow_stack: bool,
     vectors: bool,
+    /// Most of the vector instructions are floating point, and MXCSR changes more often.
+    floats: bool,
+    /// Both engines order guest accesses as they do with several vCPUs (`Cpu::ordered_memory`).
+    ordered: bool,
+    /// Mostly instructions that write, keep or read flags (`Generator::flag_instruction`).
+    flags: bool,
+    /// Many of the vector instructions come as sequences the generators know as a whole
+    /// (`Generator::sequence`).
+    sequences: bool,
+    /// Some instructions the general mix has none of (`Generator::uncommon`).
+    uncommon: bool,
+    /// Pages of the window are the local APIC, its timer counting (`Machine::arm_timer`).
+    devices: bool,
 }
 
-const CONFIGS: [Config; 8] = {
+/// A (configuration, seed) names a program in reports: add configurations at the end, and draw
+/// nothing more from the random numbers of the ones there are.
+const CONFIGS: [Config; 15] = {
     const PLAIN: Config = Config {
         legacy: false,
         smap: false,
         user: false,
         shadow_stack: false,
         vectors: false,
+        floats: false,
+        ordered: false,
+        flags: false,
+        sequences: false,
+        uncommon: false,
+        devices: false,
     };
     [
         PLAIN,
@@ -140,6 +176,48 @@ const CONFIGS: [Config; 8] = {
             smap: true,
             vectors: true,
             shadow_stack: true,
+            ..PLAIN
+        },
+        Config {
+            vectors: true,
+            floats: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            legacy: true,
+            vectors: true,
+            floats: true,
+            ..PLAIN
+        },
+        Config {
+            vectors: true,
+            sequences: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            legacy: true,
+            vectors: true,
+            sequences: true,
+            ..PLAIN
+        },
+        Config {
+            vectors: true,
+            uncommon: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            vectors: true,
+            uncommon: true,
+            devices: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            legacy: true,
+            devices: true,
             ..PLAIN
         },
     ]
@@ -333,6 +411,19 @@ struct Generator<'a> {
     config: Config,
     roles: Roles,
     probe: &'a mut Probe,
+    /// What is left of a sequence, for the next items.
+    pending: VecDeque<Step>,
+    /// The item with the last `Step::LoopStart`.
+    loop_start: usize,
+}
+
+/// An item of a sequence (`Generator::sequence`).
+enum Step {
+    Code(Vec<u8>),
+    /// The first instruction of a loop.
+    LoopStart(Vec<u8>),
+    /// `jnz` to it.
+    LoopEnd,
 }
 
 /// An interpreter that says whether an encoding is an instruction.
@@ -416,6 +507,8 @@ impl Generator<'_> {
             config,
             roles,
             probe,
+            pending: VecDeque::new(),
+            loop_start: 0,
         }
     }
 
@@ -691,6 +784,175 @@ impl Generator<'_> {
         })
     }
 
+    /// What the general mix has little or nothing of: chains that carry through CF and OF
+    /// (`adcx`, `adox`, `adc`, `sbb`, around `inc`, `dec` and `mulx`), bit tests, shifts and
+    /// rotates by counts that are often 0, narrow operands, and readers of single flags.
+    fn flag_instruction(&mut self) -> Option<Vec<u8>> {
+        const WORD: &[u8] = &[0x66];
+        const REP: &[u8] = &[0xf3];
+        const MEMORY_PERCENT: u64 = 20;
+        let word: &[u8] = if self.chance(20) { WORD } else { &[] };
+        let reg = self.register();
+        match self.rng.below(100) {
+            0..=17 => {
+                let prefix = if self.chance(50) { WORD } else { REP };
+                self.legacy_encoded(prefix, &[0x0f, 0x38, 0xf6], reg, 70, MEMORY_PERCENT)
+            }
+            18..=20 => self.vex(2, 0xf6, 3, reg, Some(false), MEMORY_PERCENT),
+            21..=30 => {
+                // adc and sbb, half of them of a register with itself or an immediate
+                let subtract = self.rng.below(2) as u8 * 8;
+                match self.rng.below(4) {
+                    0 => {
+                        let operand = [0x11 | subtract, 0xc0 | ((reg & 7) * 9)];
+                        if reg >= 8 {
+                            Some([&[0x4d][..], &operand].concat())
+                        } else {
+                            Some(operand.to_vec())
+                        }
+                    }
+                    1 => {
+                        let opcode = *self.rng.pick(&[0x80u8, 0x81, 0x83]);
+                        self.legacy_encoded(
+                            word,
+                            &[opcode],
+                            2 | (subtract >> 3),
+                            50,
+                            MEMORY_PERCENT,
+                        )
+                    }
+                    _ => {
+                        let opcode = 0x10 | subtract | self.rng.below(4) as u8;
+                        self.legacy_encoded(word, &[opcode], reg, 50, MEMORY_PERCENT)
+                    }
+                }
+            }
+            31..=39 => {
+                let opcode = *self.rng.pick(&[0xa3u8, 0xa3, 0xab, 0xb3, 0xbb]);
+                self.legacy_encoded(word, &[0x0f, opcode], reg, 50, MEMORY_PERCENT)
+            }
+            40..=44 => {
+                let operation = 4 + self.rng.below(4) as u8;
+                self.legacy_encoded(word, &[0x0f, 0xba], operation, 50, MEMORY_PERCENT)
+            }
+            45..=56 => {
+                // By cl, half the time right after cl is given a count, mostly one that is 0 once
+                // masked to 5 or 6 bits, or 0 modulo the width of a narrow operand.
+                let mut code = Vec::new();
+                if self.chance(50) && self.roles.data.contains(&1) {
+                    let count = match self.rng.below(4) {
+                        0 | 1 => *self.rng.pick(&[0u8, 0x20, 0x40, 0x80]),
+                        2 => *self.rng.pick(&[1u8, 8, 9, 16, 17, 31, 63]),
+                        _ => self.rng.next() as u8,
+                    };
+                    code.extend([0xb1, count]);
+                }
+                let shift = if self.chance(15) {
+                    let opcode = *self.rng.pick(&[0xa5u8, 0xad]);
+                    self.legacy_encoded(word, &[0x0f, opcode], reg, 50, MEMORY_PERCENT)?
+                } else {
+                    let opcode = 0xd2 | self.rng.below(2) as u8;
+                    let operation = self.rng.below(8) as u8;
+                    self.legacy_encoded(word, &[opcode], operation, 50, MEMORY_PERCENT)?
+                };
+                code.extend(shift);
+                Some(code)
+            }
+            57..=66 => {
+                // by a constant, narrow ones first
+                let opcode = *self.rng.pick(&[0xc0u8, 0xd0, 0xc0, 0xc1, 0xd1]);
+                let operation = self.rng.below(8) as u8;
+                self.legacy_encoded(word, &[opcode], operation, 50, MEMORY_PERCENT)
+            }
+            67..=74 => {
+                let opcode = *self
+                    .rng
+                    .pick(&[0x38u8, 0x39, 0x3a, 0x3b, 0x84, 0x85, 0x28, 0x02, 0x22]);
+                self.legacy_encoded(word, &[opcode], reg, 40, 40)
+            }
+            75..=79 => {
+                let opcode = *self.rng.pick(&[0x80u8, 0x81, 0x83]);
+                self.legacy_encoded(word, &[opcode], 7, 40, 40)
+            }
+            80..=84 => {
+                let opcode = 0xfe | self.rng.below(2) as u8;
+                let operation = self.rng.below(2) as u8;
+                self.legacy_encoded(word, &[opcode], operation, 50, MEMORY_PERCENT)
+            }
+            85..=90 => {
+                // imul, bsf/tzcnt, bsr/lzcnt, popcnt, neg and mul
+                let (repeat, opcode): (&[u8], &[u8]) = *self.rng.pick(&[
+                    (&[][..], &[0x0f, 0xaf][..]),
+                    (&[], &[0x0f, 0xbc]),
+                    (REP, &[0x0f, 0xbc]),
+                    (&[], &[0x0f, 0xbd]),
+                    (REP, &[0x0f, 0xbd]),
+                    (REP, &[0x0f, 0xb8]),
+                    (&[], &[0xf7]),
+                ]);
+                let reg = match opcode {
+                    [0xf7] => 3 + self.rng.below(3) as u8,
+                    _ => reg,
+                };
+                let prefixes = [word, repeat].concat();
+                self.legacy_encoded(&prefixes, opcode, reg, 50, MEMORY_PERCENT)
+            }
+            91..=97 => {
+                let opcode = *self.rng.pick(&[0x40u8, 0x90]) | self.rng.below(16) as u8;
+                self.legacy_encoded(word, &[0x0f, opcode], reg, 50, MEMORY_PERCENT)
+            }
+            // cmc, clc, stc, sahf, lahf, pushf
+            _ => Some(vec![
+                *self.rng.pick(&[0xf5u8, 0xf8, 0xf9, 0x9e, 0x9f, 0x9c]),
+            ]),
+        }
+    }
+
+    /// Loads of the program's own bytes through rip, which are data in a page of code, `rorx`,
+    /// double shifts by a constant, and fences.
+    fn uncommon(&mut self) -> Option<Vec<u8>> {
+        const RIP_RELATIVE: u8 = 0x05;
+        let word: &[u8] = if self.chance(12) { &[0x66] } else { &[] };
+        let reg = self.register();
+        match self.rng.below(10) {
+            0..=4 if !self.config.legacy => {
+                let opcode: &[u8] = self.rng.pick(&[
+                    &[0x8b][..],   // mov
+                    &[0x8a],       // mov r8
+                    &[0x03],       // add
+                    &[0x13],       // adc
+                    &[0x3b],       // cmp
+                    &[0x63],       // movsxd
+                    &[0x0f, 0xb6], // movzx
+                    &[0x0f, 0xaf], // imul
+                    &[0x0f, 0xa3], // bt
+                    &[0x0f, 0x10], // movups
+                ]);
+                let displacement = if self.chance(50) {
+                    self.rng.below(64) as i32 * 8
+                } else {
+                    self.rng.below(2000) as i32 - 100
+                };
+                let rex = 0x40 | (reg >> 3) << 2 | (self.rng.below(2) as u8) << 3;
+                let operand = [(reg & 7) << 3 | RIP_RELATIVE];
+                Some([&[rex], opcode, &operand, &displacement.to_le_bytes()].concat())
+            }
+            0..=6 => {
+                // rorx names no second source: any other VEX.vvvv is #UD
+                const NO_SOURCE: u8 = 0xf << 3;
+                let mut code = self.vex(3, 0xf0, 3, reg, Some(false), 25)?;
+                code[2] |= NO_SOURCE;
+                Some(code)
+            }
+            7 | 8 => {
+                let opcode = *self.rng.pick(&[0xa4u8, 0xac]);
+                self.legacy_encoded(word, &[0x0f, opcode], reg, 50, 15)
+            }
+            // lfence, mfence, sfence
+            _ => Some(vec![0x0f, 0xae, *self.rng.pick(&[0xe8u8, 0xf0, 0xf8])]),
+        }
+    }
+
     /// `pushf`, an edit of the image, `popf`: the ways DF and AC change besides cld/std and
     /// stac/clac. TF and IF stay clear.
     fn popf_edit(&mut self) -> Vec<u8> {
@@ -810,8 +1072,27 @@ impl Generator<'_> {
         }
     }
 
+    /// Arithmetic, compares and conversions of floats in map 1, or FMA and its AVX-512 kin in map 2.
+    fn float_opcode(&mut self) -> (u8, u8) {
+        const ARITHMETIC: [u8; 7] = [0x51, 0x58, 0x59, 0x5c, 0x5d, 0x5e, 0x5f];
+        const COMPARES_AND_CONVERSIONS: [u8; 9] =
+            [0x2a, 0x2c, 0x2d, 0x2e, 0x2f, 0x5a, 0x5b, 0xc2, 0xe6];
+        match self.rng.below(10) {
+            0..=4 => (1, *self.rng.pick(&ARITHMETIC)),
+            5..=7 => (1, *self.rng.pick(&COMPARES_AND_CONVERSIONS)),
+            _ => {
+                // 132, 213 and 231 forms: rows 9, a and b, columns 6 to f
+                let row = 0x90 + 0x10 * self.rng.below(3) as u8;
+                (2, row + 6 + self.rng.below(10) as u8)
+            }
+        }
+    }
+
     /// An opcode of the SSE, AVX and AVX-512 parts of map 1, 2 or 3.
     fn vector_opcode(&mut self) -> (u8, u8) {
+        if self.config.floats && self.chance(70) {
+            return self.float_opcode();
+        }
         match self.rng.below(10) {
             0..=6 => loop {
                 let opcode = self.rng.next() as u8;
@@ -882,11 +1163,193 @@ impl Generator<'_> {
         code
     }
 
+    /// `[prefix] [REX] 0f opcode modrm [immediate]` between xmm registers.
+    fn between_xmm(
+        &self,
+        prefix: Option<u8>,
+        opcode: &[u8],
+        reg: u8,
+        rm: u8,
+        immediate: Option<u8>,
+    ) -> Vec<u8> {
+        let mut code: Vec<u8> = prefix.into_iter().collect();
+        let rex = 0x40 | (reg >> 3) << 2 | rm >> 3;
+        if rex != 0x40 {
+            code.push(rex);
+        }
+        code.push(0x0f);
+        code.extend(opcode);
+        code.push(0xc0 | (reg & 7) << 3 | rm & 7);
+        code.extend(immediate);
+        code
+    }
+
+    /// The two registers of a hash state: nearly always two different ones other than xmm0, the
+    /// implicit operand of `sha256rnds2`.
+    fn hash_state(&mut self) -> (u8, u8) {
+        loop {
+            let pair = (self.vector_register(), self.vector_register());
+            if (pair.0 != pair.1 && pair.0 != 0 && pair.1 != 0) || self.chance(5) {
+                return pair;
+            }
+        }
+    }
+
+    /// An instruction found between the rounds of a hash: message schedule work and moves, on
+    /// any registers, the state's among them.
+    fn schedule_step(&mut self) -> Vec<u8> {
+        let (reg, rm) = (self.vector_register(), self.vector_register());
+        let immediate = 4 * self.rng.below(4) as u8;
+        match self.rng.below(12) {
+            0 | 1 => self.between_xmm(None, &[0x38, 0xcc], reg, rm, None), // sha256msg1
+            2 | 3 => self.between_xmm(None, &[0x38, 0xcd], reg, rm, None), // sha256msg2
+            4 => self.between_xmm(None, &[0x38, 0xc9], reg, rm, None),     // sha1msg1
+            5 => self.between_xmm(None, &[0x38, 0xca], reg, rm, None),     // sha1msg2
+            6 => self.between_xmm(Some(0x66), &[0x3a, 0x0f], reg, rm, Some(immediate)), // palignr
+            7 => self.between_xmm(Some(0x66), &[0x6f], reg, rm, None),     // movdqa
+            8 => self.between_xmm(Some(0x66), &[0xfe], reg, rm, None),     // paddd
+            9 => self.between_xmm(Some(0x66), &[0xfe], 0, rm, None),       // the next words
+            10 => self
+                .legacy_encoded(&[0xf3], &[0x0f, 0x6f], reg, 0, 100) // movdqu load
+                .unwrap_or_else(|| vec![0x90]),
+            _ => self
+                .legacy_encoded(&[0xf3], &[0x0f, 0x7f], reg, 0, 100) // movdqu store
+                .unwrap_or_else(|| vec![0x90]),
+        }
+    }
+
+    fn schedule_steps(&mut self, steps: &mut Vec<Vec<u8>>, percent: u64) {
+        while self.chance(percent) {
+            let step = self.schedule_step();
+            steps.push(step);
+        }
+    }
+
+    fn sha256_rounds(&mut self, (cdgh, abef): (u8, u8)) -> Vec<u8> {
+        const ROUNDS: [u8; 2] = [0x38, 0xcb];
+        if self.chance(6)
+            && let Some(from_memory) =
+                self.legacy_encoded(&[], &[0x0f, ROUNDS[0], ROUNDS[1]], cdgh, 0, 100)
+        {
+            return from_memory;
+        }
+        self.between_xmm(None, &ROUNDS, cdgh, abef, None)
+    }
+
+    /// Four rounds at a time of SHA-256 or SHA-1, on two states in any order: the pairs of
+    /// `sha256rnds2` around a `pshufd` that the aarch64 generator computes at once, the state it
+    /// keeps from one pair to the next, and everything that comes close.
+    fn hash(&mut self) -> Vec<Vec<u8>> {
+        const PSHUFD: [u8; 1] = [0x70];
+        const HIGH_HALF_DOWN: u8 = 0x0e;
+        let sha1 = self.chance(25);
+        let states = [self.hash_state(), self.hash_state()];
+        let mut steps = Vec::new();
+        for _ in 0..1 + self.rng.below(5) {
+            let (first, second) = match self.rng.below(10) {
+                0..=4 => states[0],
+                5..=7 => states[1],
+                8 => (states[0].1, states[0].0),
+                _ => self.hash_state(),
+            };
+            if sha1 {
+                // sha1nexte e, message; sha1rnds4 abcd, e, function
+                let message = self.vector_register();
+                let function = self.rng.below(4) as u8;
+                steps.push(self.between_xmm(None, &[0x38, 0xc8], second, message, None));
+                self.schedule_steps(&mut steps, 20);
+                steps.push(self.between_xmm(None, &[0x3a, 0xcc], first, second, Some(function)));
+                self.schedule_steps(&mut steps, 40);
+                continue;
+            }
+            steps.push(self.sha256_rounds((first, second)));
+            self.schedule_steps(&mut steps, 20);
+            let order = if self.chance(92) {
+                HIGH_HALF_DOWN
+            } else {
+                self.rng.next() as u8
+            };
+            steps.push(self.between_xmm(Some(0x66), &PSHUFD, 0, 0, Some(order)));
+            self.schedule_steps(&mut steps, 20);
+            let after = if self.chance(90) {
+                (second, first)
+            } else {
+                self.hash_state()
+            };
+            steps.push(self.sha256_rounds(after));
+            self.schedule_steps(&mut steps, 35);
+        }
+        steps
+    }
+
+    /// The steps of something the generators know as a whole: rounds of a hash, or a loop with
+    /// vector registers, which `emit::Gen::vector_loop` compiles twice.
+    fn sequence(&mut self) -> VecDeque<Step> {
+        const MOST_ROUNDS: u64 = 6;
+        if self.chance(60) {
+            return self.hash().into_iter().map(Step::Code).collect();
+        }
+        let mut body = if self.chance(20) {
+            self.hash()
+        } else {
+            Vec::new()
+        };
+        for _ in 0..1 + self.rng.below(6) {
+            if self.chance(15) {
+                // pxor of a register with itself: a lane known to be zero.
+                let zeroed = self.vector_register();
+                body.push(self.between_xmm(Some(0x66), &[0xef], zeroed, zeroed, None));
+            } else if let Some(bytes) = self.vector() {
+                body.push(bytes);
+            }
+        }
+        let counter = *self.rng.pick(&self.roles.data);
+        let rex = (counter >= 8).then_some(0x41);
+        let set: Vec<u8> = rex.into_iter().chain([0xb8 | counter & 7]).collect();
+        let rounds = 1 + self.rng.below(MOST_ROUNDS) as u32;
+        // dec r32
+        body.push(rex.into_iter().chain([0xff, 0xc8 | counter & 7]).collect());
+        let mut body = body.into_iter();
+        let mut steps = VecDeque::from([Step::Code([&set[..], &rounds.to_le_bytes()].concat())]);
+        steps.extend(body.next().map(Step::LoopStart));
+        steps.extend(body.map(Step::Code));
+        steps.push_back(Step::LoopEnd);
+        steps
+    }
+
+    /// The next item of a sequence, now and then with something else between two of them.
+    fn sequence_item(&mut self, index: usize) -> Option<Item> {
+        if self.pending.is_empty() && self.chance(25) {
+            self.pending = self.sequence();
+        }
+        if self.pending.is_empty() || self.chance(8) {
+            return None;
+        }
+        Some(match self.pending.pop_front()? {
+            Step::Code(bytes) => Item::Raw(bytes),
+            Step::LoopStart(bytes) => {
+                self.loop_start = index;
+                Item::Raw(bytes)
+            }
+            Step::LoopEnd => Item::Jcc {
+                condition: 5,
+                target: self.loop_start,
+                near: false,
+            },
+        })
+    }
+
     fn instruction(&mut self) -> Vec<u8> {
         loop {
+            if self.config.uncommon
+                && self.chance(10)
+                && let Some(bytes) = self.uncommon()
+            {
+                return bytes;
+            }
             let choice = self.rng.below(100);
             if self.config.vectors && choice < 45 {
-                if self.chance(4) {
+                if self.chance(if self.config.floats { 10 } else { 4 }) {
                     return self.mxcsr();
                 }
                 match self.vector() {
@@ -900,6 +1363,12 @@ impl Generator<'_> {
                     2 | 3 => vec![0x0f, 0x01, 0xca],
                     _ => self.popf_edit(),
                 };
+            }
+            if self.config.flags && self.chance(75) {
+                match self.flag_instruction() {
+                    Some(bytes) => return bytes,
+                    None => continue,
+                }
             }
             let made = match self.rng.below(100) {
                 0..=74 => self.integer(),
@@ -933,6 +1402,15 @@ impl Generator<'_> {
         } else {
             0
         };
+        if self.config.sequences {
+            if index == start {
+                // Not from one function into the next.
+                self.pending.clear();
+            }
+            if let Some(item) = self.sequence_item(index) {
+                return item;
+            }
+        }
         let ahead = |generator: &mut Self, reach: u64| {
             (index + 1 + generator.rng.below(reach) as usize).min(end)
         };
@@ -1198,7 +1676,16 @@ impl Machine {
                 flags |= PTE_U;
             }
         }
-        let entry = (WINDOW_PHYS + frame * PAGE) | flags;
+        let mut entry = (WINDOW_PHYS + frame * PAGE) | flags;
+        if config.devices && DEVICE_PAGES.contains(&page) {
+            entry = APIC_BASE | PTE_P | PTE_ACCESSED | PTE_DIRTY;
+            if page != DEVICE_PAGES[DEVICE_PAGES.len() - 1] {
+                entry |= PTE_W;
+            }
+            if config.user {
+                entry |= PTE_U;
+            }
+        }
         if config.legacy {
             self.harness
                 .write(self.table + page * 4, &(entry as u32).to_le_bytes());
@@ -1214,6 +1701,33 @@ impl Machine {
         } else {
             self.harness.read_u64(self.table + page * 8)
         }
+    }
+
+    /// Puts the APIC back as it was for the first program and starts its timer, which counts
+    /// guest time by the instruction from here. Its interrupt stays masked.
+    fn arm_timer(&mut self) {
+        let now = self.harness.cpu.now_ns();
+        let mut devices = self.harness.cpu.dev.lock();
+        let apic = devices.lapic_mut();
+        apic.init_reset();
+        for (register, value) in [
+            (APIC_ID, 0),
+            (APIC_TIMER_DIVIDE, APIC_DIVIDE_BY_1),
+            (APIC_TIMER_INITIAL, u32::MAX),
+        ] {
+            apic.write_register(register, value, now).unwrap();
+        }
+    }
+
+    /// Every register of the APIC, for programs that write them.
+    fn apic_registers(&self) -> Vec<Option<u32>> {
+        let now = self.harness.cpu.now_ns();
+        let mut devices = self.harness.cpu.dev.lock();
+        let apic = devices.lapic_mut();
+        APIC_PAGE_REGISTERS
+            .step_by(APIC_REGISTER_STRIDE)
+            .map(|register| apic.read_register(register, now))
+            .collect()
     }
 
     fn fill_window(&mut self, seed: u64) {
@@ -1240,6 +1754,11 @@ impl Machine {
             })
             .collect();
         let pointer = |rng: &mut Rng| {
+            if config.devices && rng.below(3) == 0 {
+                let register = *rng.pick(&[APIC_TIMER_CURRENT, APIC_TIMER_INITIAL]) as u64;
+                let byte = if rng.below(2) == 0 { 0 } else { rng.below(8) };
+                return WINDOW + *rng.pick(&DEVICE_PAGES) * PAGE + register + byte;
+            }
             let page = if rng.below(12) == 0 {
                 rng.below(WINDOW_PAGES)
             } else {
@@ -1252,6 +1771,9 @@ impl Machine {
             };
             window + page * PAGE + page_offset(rng)
         };
+        if config.devices {
+            self.arm_timer();
+        }
         if config.legacy {
             if user {
                 enter_ring3(&mut self.harness, 0);
@@ -1290,12 +1812,6 @@ impl Machine {
             } else {
                 value
             };
-        }
-        if config.legacy {
-            // A string destination that runs past 4 GiB is the accepted difference
-            // `straddles_4gib` describes, which also shows in the source page's Accessed bit.
-            const LAST_STRING_ELEMENT: u64 = u32::MAX as u64 - 3;
-            cpu.gpr[RDI] = cpu.gpr[RDI].min(LAST_STRING_ELEMENT);
         }
         for register in 0..16 {
             cpu.xmm[register] = random_lane(&mut rng);
@@ -1344,39 +1860,6 @@ impl Machine {
     }
 }
 
-/// The accepted differences in 32-bit code (`docs/plans/42-legacy-jit.md`, "The 4 GiB wrap" and
-/// "String instructions"): an access that runs past 4 GiB is #GP(0) from generated code, whatever
-/// segment it is through, where the interpreter says #SS(0) through SS and lets implicit stack
-/// accesses wrap; and a string instruction whose destination runs past it reads its source first,
-/// which may fault, where the interpreter checks the destination's limit before that.
-fn straddles_4gib(jit: &Stop, interpreter: &Stop, harness: &Harness) -> bool {
-    const WIDEST: u64 = 64;
-    const WIDEST_STRING_ELEMENT: u64 = 4;
-    let page_fault = |stop: &Stop| {
-        matches!(
-            stop,
-            Stop::Fault {
-                vector: VECTOR_PAGE_FAULT,
-                ..
-            }
-        )
-    };
-    if page_fault(jit) && *interpreter == fault(VECTOR_GENERAL_PROTECTION, Some(0)) {
-        let destination = harness.cpu.gpr[RDI] & u32::MAX as u64;
-        return destination + WIDEST_STRING_ELEMENT - 1 > u32::MAX as u64;
-    }
-    if *jit != fault(VECTOR_GENERAL_PROTECTION, Some(0)) || jit == interpreter {
-        return false;
-    }
-    match interpreter {
-        stop if page_fault(stop) => {
-            let address = harness.cpu.cr2;
-            address < WIDEST || address > u32::MAX as u64 - WIDEST
-        }
-        other => *other == fault(VECTOR_STACK_FAULT, Some(0)),
-    }
-}
-
 struct Lockstep {
     config: Config,
     interpreter: Machine,
@@ -1412,9 +1895,19 @@ struct RoundPlan {
 impl Lockstep {
     /// `None` on a host without a JIT.
     fn new(config: Config, seed: u64) -> Option<Lockstep> {
-        let interpreter = Machine::new(config, seed);
+        let mut interpreter = Machine::new(config, seed);
         let mut jit = Machine::new(config, seed);
-        jit.harness.enable_jit().then_some(Lockstep {
+        if !jit.harness.enable_jit() {
+            return None;
+        }
+        if config.ordered {
+            for machine in [&mut interpreter, &mut jit] {
+                machine.harness.cpu.ordered_memory = true;
+            }
+            let compiler = jit.harness.cpu.jit.as_mut().unwrap();
+            compiler.set_ordered_memory(true);
+        }
+        Some(Lockstep {
             config,
             interpreter,
             jit,
@@ -1439,6 +1932,12 @@ impl Lockstep {
                 "cr2: jit {:#x}, interpreter {:#x}",
                 jit.cpu.cr2, interpreter.cpu.cr2
             ));
+        }
+        if self.config.devices {
+            let (ours, oracle) = (self.jit.apic_registers(), self.interpreter.apic_registers());
+            if ours != oracle {
+                return Some(format!("APIC: jit {ours:x?}, interpreter {oracle:x?}"));
+            }
         }
         let table = self.interpreter.table;
         let ranges = [
@@ -1529,11 +2028,6 @@ impl Lockstep {
                 ));
             }
             let expected = self.interpreter.harness.run(retired);
-            if self.config.legacy && straddles_4gib(&stop, &expected, &self.interpreter.harness) {
-                let cr2 = self.interpreter.harness.cpu.cr2;
-                self.jit.harness.cpu.cr2 = cr2;
-                break;
-            }
             if stop != expected {
                 return Some(format!(
                     "round {} from {from:#x}, {retired} instructions: jit {stop:?} at {:#x}, interpreter {expected:?} at {:#x}, {}",
@@ -1814,19 +2308,76 @@ fuzz_tests! {
     flat_32_bit_programs => 5,
     flat_32_bit_vector_programs_at_both_privileges => 6,
     vector_programs_under_smap_with_shadow_stacks => 7,
+    float_programs_at_both_privileges => 8,
+    flat_32_bit_float_programs => 9,
+    programs_of_vector_sequences_at_both_privileges => 10,
+    flat_32_bit_programs_of_vector_sequences => 11,
+    programs_with_uncommon_instructions => 12,
+    programs_with_device_pages_at_both_privileges => 13,
+    flat_32_bit_programs_with_device_pages => 14,
+}
+
+#[test]
+fn programs_with_ordered_memory() {
+    const VECTORS: usize = 1;
+    const SHADOW_STACKS: usize = 4;
+    for config in [VECTORS, SHADOW_STACKS] {
+        check_config(Config {
+            ordered: true,
+            ..CONFIGS[config]
+        });
+    }
+}
+
+#[test]
+fn programs_of_flag_instructions() {
+    const VECTORS_AT_BOTH_PRIVILEGES: usize = 2;
+    for config in [CONFIGS[0], CONFIGS[VECTORS_AT_BOTH_PRIVILEGES]] {
+        check_config(Config {
+            flags: true,
+            ..config
+        });
+    }
+}
+
+#[test]
+fn programs_of_flag_instructions_without_bit_count_instructions() {
+    without_bit_count_instructions(|| {
+        check_config(Config {
+            flags: true,
+            ..CONFIGS[0]
+        })
+    });
 }
 
 /// Runs until `UEMULATOR_FUZZ_SECONDS` have passed, from `UEMULATOR_FUZZ_SEED` on (in millions),
-/// printing every failure; `UEMULATOR_FUZZ_CONFIG` keeps to one of `CONFIGS`.
+/// printing every failure; `UEMULATOR_FUZZ_CONFIG` keeps to one of `CONFIGS`, and
+/// `UEMULATOR_FUZZ_ORDERED=1`, `UEMULATOR_FUZZ_FLAGS=1` and `UEMULATOR_FUZZ_SEQUENCES=1` set
+/// `Config::ordered`, `Config::flags` and, where there are vectors, `Config::sequences`.
+/// `UEMULATOR_FUZZ_UNCOMMON=1` and `UEMULATOR_FUZZ_DEVICES=1` set the fields of those names.
+/// `UEMULATOR_FUZZ_WITHOUT_CSSC=1` is for `without_bit_count_instructions`.
 #[test]
 #[ignore = "runs for as long as UEMULATOR_FUZZ_SECONDS says"]
 fn hunt() {
+    if std::env::var("UEMULATOR_FUZZ_WITHOUT_CSSC").is_ok_and(|value| value != "0") {
+        without_bit_count_instructions(run_hunt);
+    } else {
+        run_hunt();
+    }
+}
+
+fn run_hunt() {
     const SEEDS_PER_START: u64 = 1_000_000;
     const DEFAULT_SECONDS: u64 = 60;
     const MAX_FAILURES: usize = 12;
     let setting = |name: &str| std::env::var(name).ok().and_then(|text| text.parse().ok());
     let seconds: u64 = setting("UEMULATOR_FUZZ_SECONDS").unwrap_or(DEFAULT_SECONDS);
     let only: Option<usize> = setting("UEMULATOR_FUZZ_CONFIG").map(|config: u64| config as usize);
+    let ordered = setting("UEMULATOR_FUZZ_ORDERED").is_some_and(|value| value != 0);
+    let flags = setting("UEMULATOR_FUZZ_FLAGS").is_some_and(|value| value != 0);
+    let sequences = setting("UEMULATOR_FUZZ_SEQUENCES").is_some_and(|value| value != 0);
+    let uncommon = setting("UEMULATOR_FUZZ_UNCOMMON").is_some_and(|value| value != 0);
+    let devices = setting("UEMULATOR_FUZZ_DEVICES").is_some_and(|value| value != 0);
     let mut seed = setting("UEMULATOR_FUZZ_SEED").unwrap_or(0) * SEEDS_PER_START;
     let _guard = super::serialize_jit_tests();
     let started = std::time::Instant::now();
@@ -1835,6 +2386,14 @@ fn hunt() {
     let first = seed;
     'hunt: loop {
         for (index, &config) in CONFIGS.iter().enumerate() {
+            let config = Config {
+                ordered,
+                flags,
+                sequences: config.sequences || (sequences && config.vectors),
+                uncommon: config.uncommon || uncommon,
+                devices: config.devices || devices,
+                ..config
+            };
             if only.is_some_and(|only| only != index) {
                 continue;
             }

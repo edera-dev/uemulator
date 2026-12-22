@@ -19,10 +19,12 @@ use super::helpers;
 use super::persist::{self, PersistentCache};
 use super::reloc::Reloc;
 use crate::cpu::Cpu;
+#[cfg(target_arch = "aarch64")]
+use crate::cpu::USER_CPL;
 use crate::cpu::decode::Insn;
 use crate::cpu::exception::Exception;
 use crate::cpu::mem::AccessKind;
-use crate::cpu::modes::JitMode;
+use crate::cpu::modes::{JitMode, SHADOW_STACK_CODE_TAG};
 use crate::ram::CodePages;
 use crate::sys::ExecMem;
 
@@ -76,52 +78,120 @@ pub(crate) const JUMP_ENTRY_PHYS_OFFSET: u32 = core::mem::offset_of!(JumpEntry, 
 pub(crate) const JUMP_ENTRY_CODE_OFFSET: u32 = core::mem::offset_of!(JumpEntry, code_addr) as u32;
 pub(crate) const JUMP_ENTRY_BLOCK_OFFSET: u32 = core::mem::offset_of!(JumpEntry, block) as u32;
 
-/// Entries in a handle's return stack; a power of two, so the top wraps with a mask. Deeper
-/// recursion only overwrites the oldest entries, whose returns then take the chain stub.
-const RETURN_STACK_ENTRIES: usize = 256;
+/// Entries in one return ring; a power of two. An entry's place is its return address's place on
+/// the guest's stack (`Gen::return_entry`), so nothing has to keep a top, and a longjmp or a
+/// stack switch loses nothing. Slots this many apart share an entry, whose older return then
+/// takes the chain stub.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const RETURN_RING_ENTRIES: usize = 256;
+#[cfg(target_arch = "aarch64")]
+const _: () = assert!(RETURN_RING_ENTRIES.is_power_of_two());
 
 /// One near call's guess at its return: the guest rip the call pushed, and where its block
 /// continues for it (`Gen::return_landing`).
+#[cfg(target_arch = "aarch64")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ReturnEntry {
     rip: u64,
     landing: u64,
 }
+/// `Gen::return_entry` scales by it.
+#[cfg(target_arch = "aarch64")]
+const _: () = assert!(size_of::<ReturnEntry>() == 16);
 
-/// A handle's return stack, a ring read and written only by generated code (`Gen::push_return`,
-/// `Gen::pop_return`) and reset here. Generated near calls push, near rets pop and jump to the
-/// landing when the popped address is the entry's rip.
+/// A handle's return rings, written only by generated code (`Gen::push_return`) and reset here.
+/// Near calls store an entry, near rets go to its landing when the popped address is its rip.
 ///
 /// Every entry's `landing` is code that is correct to enter with x1 = the entry's rip (or any
 /// rip, for the chain stub that fills empty entries): the guest can return to anything, a
-/// value it made up included, and a match must never reach an address that is not code. That
-/// is also why nothing needs an epoch: a landing checks the exec TLB before it links on, and
-/// the code it lives in stays until a flush or its segment's eviction, which `Jit::sync` sees and
-/// resets the ring for.
-/// No guest state is kept here, so a wrong guess costs only the chain stub.
-#[repr(C)]
-pub(crate) struct ReturnStack {
-    /// Byte offset of the newest entry in `entries`, a multiple of `RETURN_ENTRY_BYTES`.
-    top: u64,
-    _padding: u64,
-    entries: [ReturnEntry; RETURN_STACK_ENTRIES],
+/// value it made up included, and a match must never reach an address that is not code.
+///
+/// A landing goes on in its own page without looking at the exec TLB, which the call's block was
+/// entered through. That holds only while the guest may still use that translation, so there is a
+/// ring per TLB half, and whatever makes the guest's translations go away takes the entries with
+/// them (`Cpu::forget_returns`). A landing also goes on to blocks of its own block's code tag
+/// without a lookup. `SHADOW_STACK_CODE_TAG` has rings of its own; every other bit of the tag, and
+/// the vCPU, is in `made_for`, and a change of it empties them all (`Cpu::set_code_tag`): the mode
+/// and the exception masks seldom change, and time-shared vCPUs hand one `Jit` around
+/// (`Cpu::swap_shared`) but not their page tables.
+///
+/// The code an entry names stays until a flush or its segment's eviction, which `Jit::sync` sees.
+/// No guest state is kept here, so a lost entry costs only the chain stub.
+#[cfg(target_arch = "aarch64")]
+struct ReturnRings {
+    rings: Box<[[ReturnEntry; RETURN_RING_ENTRIES]; RETURN_RINGS]>,
+    /// The one `Cpu::return_ring` points at.
+    selected: usize,
+    /// Those selected since they were last emptied, a bit each: the others are empty.
+    used: u8,
+    made_for: ReturnsMadeFor,
 }
 
-// The ring is only pushed and popped by the aarch64 generator; elsewhere it stays as reset.
+/// What every entry in the rings was made for, besides what picks the ring.
 #[cfg(target_arch = "aarch64")]
-pub(crate) const RETURN_STACK_TOP_OFFSET: u32 = core::mem::offset_of!(ReturnStack, top) as u32;
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct ReturnsMadeFor {
+    /// `Cpu::code_tag` without `RING_CODE_TAGS`.
+    code_tag: u64,
+    vcpu: u32,
+}
+
+/// The bits of a code tag that pick a ring (`Cpu::set_code_tag`).
 #[cfg(target_arch = "aarch64")]
-pub(crate) const RETURN_STACK_ENTRIES_OFFSET: u32 =
-    core::mem::offset_of!(ReturnStack, entries) as u32;
+const RING_CODE_TAGS: u64 = SHADOW_STACK_CODE_TAG;
 #[cfg(target_arch = "aarch64")]
-pub(crate) const RETURN_ENTRY_BYTES: u32 = core::mem::size_of::<ReturnEntry>() as u32;
-/// `top & RETURN_STACK_WRAP_MASK` stays inside `entries`.
+const RETURN_RINGS: usize = 4;
 #[cfg(target_arch = "aarch64")]
-pub(crate) const RETURN_STACK_WRAP_MASK: u64 =
-    (RETURN_STACK_ENTRIES * core::mem::size_of::<ReturnEntry>() - 1) as u64;
-const _: () = assert!(RETURN_STACK_ENTRIES.is_power_of_two());
-const _: () = assert!(core::mem::offset_of!(ReturnEntry, landing) == 8);
+const RETURN_RING_USER: usize = 1 << 0;
+#[cfg(target_arch = "aarch64")]
+const RETURN_RING_SHADOW_STACK: usize = 1 << 1;
+
+#[cfg(target_arch = "aarch64")]
+impl ReturnRings {
+    fn new(chain_stub: u64) -> ReturnRings {
+        let empty = ReturnEntry {
+            rip: 0,
+            landing: chain_stub,
+        };
+        ReturnRings {
+            rings: Box::new([[empty; RETURN_RING_ENTRIES]; RETURN_RINGS]),
+            selected: 0,
+            used: 0,
+            made_for: ReturnsMadeFor::default(),
+        }
+    }
+
+    /// Makes `ring` the selected one; its address for `Cpu::return_ring`.
+    fn select(&mut self, ring: usize) -> u64 {
+        self.selected = ring;
+        self.used |= 1 << ring;
+        self.rings[ring].as_mut_ptr() as u64
+    }
+
+    /// Points the entries `gone` picks by rip at the chain stub, which is right for whatever rip
+    /// a ret brings.
+    fn forget(&mut self, chain_stub: u64, gone: impl Fn(u64) -> bool) {
+        for (index, ring) in self.rings.iter_mut().enumerate() {
+            if self.used & 1 << index == 0 {
+                continue;
+            }
+            for entry in ring {
+                if gone(entry.rip) {
+                    *entry = ReturnEntry {
+                        rip: 0,
+                        landing: chain_stub,
+                    };
+                }
+            }
+        }
+    }
+
+    fn forget_all(&mut self, chain_stub: u64) {
+        self.forget(chain_stub, |_| true);
+        self.used = 1 << self.selected;
+    }
+}
 
 /// A patchable slot in a compiled block: the exit to the fixed guest address `target_rip` (an
 /// offset from the block's page, see `Gen::rip_to`) is preceded by a nop of `arch::link_bytes`
@@ -138,14 +208,27 @@ pub(crate) struct LinkSite {
     /// (`CrossPageTarget`): its physical page, which the word already names. Otherwise the word
     /// is 0, which never matches, until `Jit::link_unresolved` fills it in.
     pub phys_page: Option<u64>,
-    /// A forward edge within the block's page (the target past the block's first
+    /// `Body` for a forward edge within the block's page (the target past the block's first
     /// instruction): linked to the target's body, past the entry checks (`Gen::link_entry`).
     /// Every cycle of blocks has an edge that is not one, since within a page the offset only
     /// grows along them, so the guest still meets the `next_event` and `block_exit_requested`
     /// checks at least once a page's worth of blocks. Code staleness does not need them on these
     /// edges: a store to a code page unlinks every slot into its blocks (`invalidate_page`), and
     /// a helper that asks for an exit ends its block itself (`STATUS_EXIT_REQUESTED`).
-    pub unchecked: bool,
+    pub entry: LinkEntry,
+}
+
+/// Where in its target block a direct link lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkEntry {
+    /// At its checks (`CompiledBlock::body_offset` is what follows them).
+    Checked,
+    /// Past them; see `LinkSite::entry`.
+    Body,
+    /// The target is the block the slot is in, at this offset, where it expects the vector
+    /// registers of its last round in host registers (`emit::Gen::vector_loop`). Another block at the same
+    /// address expects nothing there, so once taken out such a link never comes back.
+    Loop(u32),
 }
 
 /// Where the page of a cross-page exit's target was mapped when the block was translated, from the
@@ -164,19 +247,24 @@ pub(crate) type ResolveTarget<'a> = &'a dyn Fn(u64) -> Option<CrossPageTarget>;
 
 /// What `arch::compile_block` produces.
 pub(crate) struct CompiledBlock {
+    #[cfg(jit_profile)]
+    pub profile: Option<super::profile::BlockProfile>,
     pub code: Vec<u8>,
     /// Guest instructions lowered inline.
     pub inlined: u32,
     /// Offset of the entry the run loop and the chain stub use. Everything before it is the
     /// `link_addr` entry's checks (`icount` against `next_event`, `block_exit_requested`), which
     /// those two callers have already done. A direct link enters at `link_addr` and so makes
-    /// them, unless it cannot close a cycle (`LinkSite::unchecked`), which enters here too.
+    /// them, unless it cannot close a cycle (`LinkSite::entry`), which enters here too.
     pub body_offset: u32,
     pub links: Vec<LinkSite>,
     /// Flag records the block leaves out because a later instruction overwrites them.
     pub flag_records_skipped: u32,
     /// Where the code depends on its own address or the host's (`jit/reloc.rs`).
     pub relocs: Vec<Reloc>,
+    /// `Asm::instruction_words`; zero for a block from the persistent cache.
+    #[cfg(all(test, target_arch = "aarch64"))]
+    pub instruction_words: usize,
 }
 
 /// A slot in the code buffer and the block it should jump to: the physical address of the
@@ -188,8 +276,7 @@ struct LinkedSite {
     destination: u64,
     /// Behind a cross-page mapping check (`LinkSite::phys_page`), for the statistics.
     cross_page: bool,
-    /// Linked to the destination's body, not its checked entry (`LinkSite::unchecked`).
-    unchecked: bool,
+    entry: LinkEntry,
 }
 
 /// A cross-page exit waiting in `State::unresolved`: offsets into `ExecMem` of its slot and of
@@ -229,8 +316,9 @@ pub(crate) struct Jit {
     /// read it; the stub gets its address from `jump_cache_base` through the trampoline, so it is
     /// allocated once and never resized.
     jump_cache: Box<[JumpEntry]>,
-    /// Reset with the jump cache, wherever that is cleared: its landings live in blocks.
-    return_stack: Box<ReturnStack>,
+    /// Emptied with the jump cache, wherever that is cleared: the landings live in blocks.
+    #[cfg(target_arch = "aarch64")]
+    returns: ReturnRings,
     /// `SharedJit::epoch` when this handle last cleared its jump cache.
     seen_epoch: u64,
     /// `State::code_writes` as of this handle's last instruction barrier or its own last write,
@@ -259,7 +347,7 @@ struct SharedJit {
     /// them (a slot is keyed by virtual rip, a block by physical address).
     valid: Box<[AtomicU8]>,
     /// Counts flushes and segment evictions. A handle whose `seen_epoch` is behind clears its
-    /// jump cache and return stack before it uses them: blocks they name are gone, their code is
+    /// jump cache and return rings before it uses them: blocks they name are gone, their code is
     /// about to be overwritten and their indices reused.
     epoch: AtomicU64,
     /// Counts `invalidate_page` calls. A translation decodes outside the lock, so it compares
@@ -362,6 +450,9 @@ struct State {
     /// Slots of `blocks` whose blocks were evicted, for the next translations to reuse; without
     /// them a long run would reach `MAX_BLOCKS` and have to flush after all.
     free_blocks: Vec<u32>,
+    /// Every block compiled, evicted ones too: its counters stay readable.
+    #[cfg(jit_profile)]
+    profiles: Vec<super::profile::BlockProfile>,
     stats: JitStats,
 }
 
@@ -511,7 +602,7 @@ impl State {
     /// `incoming`, `pending` and `unresolved`, their entries in `page_blocks`) is dropped: unlike
     /// an invalidated block's, their code is about to be overwritten, and a later unlink or link
     /// patch through them would write into a new block. Bumping the epoch makes every handle drop
-    /// its jump cache and return stack, which may name the evicted blocks and their code, before
+    /// its jump cache and return rings, which may name the evicted blocks and their code, before
     /// it next uses them; that is also what lets their slots be reused.
     fn evict_segment(&mut self, shared: &SharedJit, segment: usize) {
         let start = segment * SEGMENT_SIZE;
@@ -568,10 +659,10 @@ impl State {
     fn patch_link(&mut self, shared: &SharedJit, site: &LinkedSite, destination: u32) -> bool {
         let slot_addr = shared.exec_mem.base() + site.exec_offset as u64;
         let block = &self.blocks[destination as usize];
-        let link_addr = if site.unchecked {
-            block.code_addr
-        } else {
-            block.link_addr
+        let link_addr = match site.entry {
+            LinkEntry::Checked => block.link_addr,
+            LinkEntry::Body => block.code_addr,
+            LinkEntry::Loop(offset) => block.link_addr + offset as u64,
         };
         let Some(word) = arch::link_word(slot_addr, link_addr) else {
             self.stats.out_of_reach += 1;
@@ -693,6 +784,8 @@ impl Jit {
                 persistent: None,
                 segment_blocks: vec![Vec::new(); SEGMENT_COUNT],
                 free_blocks: Vec::new(),
+                #[cfg(jit_profile)]
+                profiles: Vec::new(),
                 stats: JitStats::default(),
             }),
         });
@@ -700,37 +793,32 @@ impl Jit {
     }
 
     fn with_shared(shared: Arc<SharedJit>) -> Jit {
-        let mut jit = Jit {
+        Jit {
             seen_epoch: shared.epoch.load(Ordering::Acquire),
             // Never equal to `code_writes`: a new handle's first block from the map takes a
             // barrier, whatever its thread's core ran before.
             synced_writes: u64::MAX,
             guest_bytes: Vec::new(),
+            #[cfg(target_arch = "aarch64")]
+            returns: ReturnRings::new(shared.segment_addrs[0].chain),
             shared,
             jump_cache: vec![JumpEntry::default(); 1 << JUMP_CACHE_BITS].into_boxed_slice(),
-            return_stack: Box::new(ReturnStack {
-                top: 0,
-                _padding: 0,
-                entries: [ReturnEntry { rip: 0, landing: 0 }; RETURN_STACK_ENTRIES],
-            }),
-        };
-        jit.reset_return_stack();
-        jit
+        }
     }
 
-    /// Points every entry at the chain stub, which is right for whatever rip a ret brings.
-    fn reset_return_stack(&mut self) {
-        let chain_stub = self.shared.segment_addrs[0].chain;
-        self.return_stack.top = 0;
-        self.return_stack.entries.fill(ReturnEntry {
-            rip: 0,
-            landing: chain_stub,
-        });
+    /// Empties the return rings (`ReturnRings`).
+    #[cfg(target_arch = "aarch64")]
+    pub fn forget_returns(&mut self) {
+        self.returns.forget_all(self.shared.segment_addrs[0].chain);
     }
 
-    /// What the trampoline is given so generated calls and rets find this handle's ring.
-    pub fn return_stack_base(&mut self) -> u64 {
-        &mut *self.return_stack as *mut ReturnStack as u64
+    /// Empties the return rings of the rips that agree with `linear` above the low `shift` bits.
+    #[cfg(target_arch = "aarch64")]
+    pub fn forget_returns_near(&mut self, linear: u64, shift: u32) {
+        self.returns
+            .forget(self.shared.segment_addrs[0].chain, |rip| {
+                rip >> shift == linear >> shift
+            });
     }
 
     /// Another vCPU's handle on the same cache: its blocks, its links, its invalidations; a jump
@@ -780,6 +868,11 @@ impl Jit {
         self.shared.lock().stats
     }
 
+    #[cfg(jit_profile)]
+    pub fn profile_report(&self) -> String {
+        super::profile::report(&self.shared.lock().profiles)
+    }
+
     /// Whether blocks go on to one another without the run loop (`Jit::new`'s `chaining`).
     pub fn chains(&self) -> bool {
         self.shared.segment_addrs[0].chain != 0
@@ -807,7 +900,8 @@ impl Jit {
         let epoch = self.shared.epoch.load(Ordering::Relaxed);
         if epoch != self.seen_epoch {
             self.jump_cache.fill(JumpEntry::default());
-            self.reset_return_stack();
+            #[cfg(target_arch = "aarch64")]
+            self.forget_returns();
             self.seen_epoch = epoch;
             // The flush rewrote addresses this core may still have fetched the old code of.
             crate::sys::instruction_barrier();
@@ -893,6 +987,9 @@ impl Jit {
                 // `&self` and an extra barrier after an invalidation is cheap.
                 state.code_writes += 1;
                 state.stats.unlinked += 1;
+                if let LinkEntry::Loop(_) = site.entry {
+                    continue;
+                }
                 state
                     .pending
                     .entry(site.destination)
@@ -982,7 +1079,7 @@ impl Jit {
                 exec_offset: site.slot_offset,
                 destination: phys_addr,
                 cross_page: true,
-                unchecked: false,
+                entry: LinkEntry::Checked,
             };
             state.patch_link(&self.shared, &linked, index);
         }
@@ -1035,11 +1132,25 @@ impl Jit {
     /// waiting for the lock.
     ///
     /// `key_addr` is the physical address with the code tag of the JIT mode to compile for ORed in
-    /// (`JitMode::code_tag`, 0 for 64-bit code).
-    pub fn translate(&mut self, cpu: &mut Cpu, rip: u64, key_addr: u64) -> Result<u64, Exception> {
-        let phys_addr = key_addr & !CODE_TAG_MASK;
-        let mode = JitMode::from_code_tag(key_addr & CODE_TAG_MASK).code_mode();
+    /// (`Cpu::code_tag`, 0 for 64-bit code without a shadow stack).
+    ///
+    /// An INVLPGB by one of the vCPUs it waits for can map `rip` elsewhere. The block returned is
+    /// always that of the page `rip` is in now.
+    pub fn translate(
+        &mut self,
+        cpu: &mut Cpu,
+        rip: u64,
+        mut key_addr: u64,
+    ) -> Result<u64, Exception> {
+        let tag = key_addr & CODE_TAG_MASK;
+        let mode = JitMode::from_code_tag(tag).code_mode();
+        let mut shootdowns = cpu.shootdowns_taken;
         loop {
+            if cpu.shootdowns_taken != shootdowns {
+                shootdowns = cpu.shootdowns_taken;
+                key_addr = cpu.translate(rip, AccessKind::Exec, false)? | tag;
+            }
+            let phys_addr = key_addr & !CODE_TAG_MASK;
             // Code can only execute from RAM; reported as a not-present fetch fault.
             if !cpu.ram.contains(phys_addr, 1) {
                 return Err(cpu.page_fault(rip, AccessKind::Exec, cpu.cpl == 3, false, false));
@@ -1053,7 +1164,15 @@ impl Jit {
                 hook(cpu);
             }
             let generation = self.shared.invalidations.load(Ordering::Acquire);
-            let decoded = decode_block(cpu, rip, phys_addr, mode)?;
+            let cr2 = cpu.cr2;
+            let decoded = decode_block(cpu, rip, phys_addr, mode);
+            // Also an instruction across two pages was then not read from `phys_addr`: it must
+            // not be registered there.
+            if cpu.shootdowns_taken != shootdowns {
+                cpu.cr2 = cr2;
+                continue;
+            }
+            let decoded = decoded?;
             // The persistent cache's key: the bytes just decoded, copied before the generation
             // check in `install`, which throws the decode away if any of them was written since.
             self.guest_bytes.clear();
@@ -1183,20 +1302,25 @@ impl Jit {
         state.used_bytes = (state.used_bytes + BLOCK_ALIGN - 1) & !(BLOCK_ALIGN - 1);
         let ordered = shared.ordered_memory.load(Ordering::Acquire);
         let exclusive_loops = shared.exclusive_loops();
+        let tag = phys_addr & CODE_TAG_MASK;
+        let shadow_stack = tag & SHADOW_STACK_CODE_TAG != 0;
         let persist_key = persist::BlockKey {
             flags: (ordered as u8 * persist::FLAG_ORDERED)
                 | ((shared.segment_addrs[0].chain != 0) as u8 * persist::FLAG_CHAINING)
-                | (exclusive_loops as u8 * persist::FLAG_EXCLUSIVE_LOOPS),
+                | (exclusive_loops as u8 * persist::FLAG_EXCLUSIVE_LOOPS)
+                | (shadow_stack as u8 * persist::FLAG_SHADOW_STACK),
             page_offset: (rip & PAGE_MASK) as u16,
             guest,
         };
         // The persistent cache finds blocks by their bytes alone, which mean something else in
-        // another mode: only 64-bit blocks go through it (`docs/plans/42-legacy-jit.md`).
-        let tag = phys_addr & CODE_TAG_MASK;
+        // another mode: only 64-bit blocks go through it (`docs/plans/42-legacy-jit.md`), and of
+        // those not the ones for unmasked floating-point exceptions, which are rare.
+        let persists = tag & !SHADOW_STACK_CODE_TAG == 0;
+        let host_float = arch::host_float_blocks(tag);
         let persistent = state
             .persistent
             .clone()
-            .filter(|_| !crosses_page && tag == 0);
+            .filter(|_| !crosses_page && persists && !cfg!(jit_profile));
         let base = shared.exec_mem.base();
         let reused = persistent.as_ref().and_then(|cache| {
             // The entry's code was compiled at an address with this remainder (`PLACEMENT_ALIGN`).
@@ -1227,6 +1351,8 @@ impl Jit {
                     end_rip,
                     ordered,
                     exclusive_loops,
+                    shadow_stack,
+                    host_float,
                     resolve,
                 );
                 let record = || {
@@ -1264,7 +1390,7 @@ impl Jit {
                         &insns,
                         &insn_rips,
                         end_rip,
-                        (ordered, exclusive_loops),
+                        (ordered, exclusive_loops, shadow_stack, host_float),
                         resolve,
                         &compiled,
                         record(),
@@ -1275,6 +1401,15 @@ impl Jit {
                 }
                 compiled
             }
+        };
+        #[cfg(jit_profile)]
+        let compiled = {
+            let mut compiled = compiled;
+            if let Some(mut profile) = compiled.profile.take() {
+                profile.guest = guest.to_vec();
+                state.profiles.push(profile);
+            }
+            compiled
         };
         state.stats.inlined += compiled.inlined as u64;
         state.stats.flag_records_skipped += compiled.flag_records_skipped as u64;
@@ -1338,8 +1473,12 @@ impl Jit {
                     exec_offset: block_offset + link.code_offset as usize,
                     destination,
                     cross_page: link.word_offset.is_some(),
-                    unchecked: link.unchecked,
+                    entry: link.entry,
                 };
+                if let LinkEntry::Loop(_) = link.entry {
+                    state.patch_link(&shared, &site, index);
+                    continue;
+                }
                 match state.block_map.get(&(destination, NO_SECOND_PAGE)).copied() {
                     Some(target) => {
                         state.patch_link(&shared, &site, target);
@@ -1410,7 +1549,7 @@ impl Jit {
     fn evict(&mut self, cpu: &mut Cpu, segment: usize) {
         let shared = self.shared.clone();
         let observed = shared.epoch.load(Ordering::Acquire);
-        cpu.with_exclusive(|_| {
+        cpu.with_generated_code_unused(|| {
             let mut state = shared.lock();
             if shared.epoch.load(Ordering::Acquire) == observed {
                 state.evict_segment(&shared, segment);
@@ -1420,12 +1559,12 @@ impl Jit {
     }
 
     /// Flushes the whole cache, which is full, for every vCPU. The others are held outside
-    /// generated code (`Cpu::with_exclusive`) while the code is thrown away and overwritten; the
+    /// generated code (`Cpu::with_generated_code_unused`) while the code is thrown away and overwritten; the
     /// lock is not held while waiting for them.
     fn flush(&mut self, cpu: &mut Cpu) {
         let shared = self.shared.clone();
         let observed = shared.epoch.load(Ordering::Acquire);
-        cpu.with_exclusive(|_| {
+        cpu.with_generated_code_unused(|| {
             let mut state = shared.lock();
             // Another vCPU may have flushed while this one waited for its turn.
             if shared.epoch.load(Ordering::Acquire) == observed {
@@ -1450,7 +1589,7 @@ fn check_relocations(
     insns: &[Insn],
     insn_rips: &[u64],
     end_rip: u64,
-    (ordered, exclusive_loops): (bool, bool),
+    (ordered, exclusive_loops, shadow_stack, host_float): (bool, bool, bool, bool),
     resolve: ResolveTarget,
     compiled: &CompiledBlock,
     record: Option<persist::Record>,
@@ -1473,6 +1612,8 @@ fn check_relocations(
         end_rip,
         ordered,
         exclusive_loops,
+        shadow_stack,
+        host_float,
         resolve,
     );
     let relocated = record
@@ -1502,6 +1643,33 @@ fn check_relocations(
 }
 
 impl Cpu {
+    /// Makes `tag` (`Cpu::code_tag`) the one whose blocks the chain stub looks for, and selects
+    /// the return ring for them and the privilege level: call it whenever either changed, and
+    /// before running blocks on another vCPU than the last (`step_block` always does).
+    pub(crate) fn set_code_tag(&mut self, tag: u64) {
+        self.chain_phys_bias = self.ram_base.wrapping_sub(tag);
+        #[cfg(target_arch = "aarch64")]
+        if let Some(jit) = &mut self.jit {
+            let made_for = ReturnsMadeFor {
+                code_tag: tag & !RING_CODE_TAGS,
+                vcpu: self.cpu_index,
+            };
+            if jit.returns.made_for != made_for {
+                jit.forget_returns();
+                jit.returns.made_for = made_for;
+            }
+            let mut ring = 0;
+            if self.cpl == USER_CPL {
+                ring |= RETURN_RING_USER;
+            }
+            if tag & SHADOW_STACK_CODE_TAG != 0 {
+                ring |= RETURN_RING_SHADOW_STACK;
+            }
+            self.return_ring = jit.returns.select(ring);
+        }
+        self.jit_code_tag = tag;
+    }
+
     /// Runs one block (or, on a miss, translates then runs it) starting at `self.rip`.
     ///
     /// The block is entered through the prologue trampoline as
@@ -1523,20 +1691,15 @@ impl Cpu {
         let rip = self.rip;
         // Linear and physical addresses are the same thing as `rip` only in flat code, which is
         // all the JIT compiles (`Cpu::jit_mode`; the run loop asked `uses_jit`).
-        let tag = self.jit_mode().map_or(0, JitMode::code_tag);
+        let tag = self.code_tag();
         let phys_addr = self.translate(rip, AccessKind::Exec, false)? | tag;
+        self.set_code_tag(tag);
         // `translate` needs `&mut Cpu`, hence the take. The Jit is put back before the block runs
         // because stores inside it reach `Cpu::code_written`, which needs `self.jit` to invalidate.
         let mut jit = self.jit.take().unwrap();
         // Another vCPU may have flushed the buffer or evicted a segment since this one last ran a
         // block.
         jit.sync();
-        if tag != self.jit_code_tag {
-            // The return stack's landings belong to blocks of the mode that pushed them.
-            jit.reset_return_stack();
-            self.jit_code_tag = tag;
-        }
-        self.chain_phys_bias = self.ram_base.wrapping_sub(tag);
         let cached = match jit.lookup_straddler(self, rip, phys_addr) {
             Some(code) => Some(code),
             None => jit.lookup(rip, phys_addr),
@@ -1547,14 +1710,20 @@ impl Cpu {
         };
         let enter = jit.enter_trampoline();
         let (jump_cache, valid) = (jit.jump_cache_base(), jit.valid_base());
-        let return_stack = jit.return_stack_base();
         self.jit = Some(jit);
+        #[cfg(target_arch = "aarch64")]
+        if core::mem::take(&mut self.returns_outdated) {
+            self.forget_returns();
+        }
         let code = code?;
         self.shadow_stack_on = self.shadow_stack_active();
-        let run_block: extern "C" fn(*mut Cpu, u64, u64, u64, u64) -> u64 =
+        let run_block: extern "C" fn(*mut Cpu, u64, u64, u64) -> u64 =
             unsafe { core::mem::transmute(enter as usize) };
         super::transitions::count(self, super::transitions::Transition::RunLoopEntry);
-        let exit_code = run_block(self as *mut Cpu, code, jump_cache, valid, return_stack);
+        self.in_generated_code = true;
+        let exit_code = run_block(self as *mut Cpu, code, jump_cache, valid);
+        self.in_generated_code = false;
+        helpers::check_host_float_mode(self);
         let done = exit_code >> helpers::EXIT_COUNT_SHIFT;
         // Blocks compiled without chaining count the instructions their internal branches skip.
         self.last_block_insns = done - core::mem::take(&mut self.region_skipped);
@@ -1562,13 +1731,19 @@ impl Cpu {
         // k to `icount` so the instruction reads the exact time, and it must not be added twice.
         let prepaid_icount = core::mem::take(&mut self.prepaid_icount);
         self.block_exit_requested = false;
+        // `icount` may be below zero here, wrapped, on a CPU that has run less than a block: a
+        // jump inside a block took what it skipped off it, and this adds the whole block. The sum
+        // is right. `prepaid_icount` is the index of an instruction that ran, so never more than
+        // what is counted here.
         match exit_code & helpers::EXIT_STATUS_MASK {
             helpers::STATUS_EXCEPTION => {
-                self.icount += done - prepaid_icount;
+                self.icount = self.icount.wrapping_add(done - prepaid_icount);
                 Err(self.pending.take().expect("pending exception"))
             }
             _ => {
-                self.icount += done.saturating_sub(1) - prepaid_icount;
+                self.icount = self
+                    .icount
+                    .wrapping_add(done.saturating_sub(1) - prepaid_icount);
                 Ok(())
             }
         }
@@ -1617,6 +1792,17 @@ mod tests {
     /// For tests of one block's accounting: the block returns to the caller instead of chaining on.
     fn new_unchained_jit() -> Jit {
         Jit::new(false).expect("the host has a JIT")
+    }
+
+    /// A compiled block's instructions, without the literals after them: those are heap addresses,
+    /// which differ between runs and now and then have the bits of the instruction a test counts.
+    #[cfg(target_arch = "aarch64")]
+    fn instructions(compiled: &CompiledBlock) -> Vec<u32> {
+        let (words, _) = compiled.code.as_chunks::<4>();
+        words[..compiled.instruction_words]
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect()
     }
 
     /// Translates the block at `CODE_BASE` (identity-mapped, so physical == linear).
@@ -2231,6 +2417,8 @@ mod tests {
             start + 4,
             false,
             false,
+            false,
+            false,
             &|_| None,
         );
         let written =
@@ -2268,12 +2456,12 @@ mod tests {
             start + 7,
             false,
             false,
+            false,
+            false,
             &|_| None,
         );
-        let (words, _) = compiled.code.as_chunks::<4>();
-        let operations: Vec<u32> = words
-            .iter()
-            .map(|word| u32::from_le_bytes(*word))
+        let operations: Vec<u32> = instructions(&compiled)
+            .into_iter()
             .filter(|word| word & PRFM_IMMEDIATE_MASK == PRFM_IMMEDIATE)
             .map(|word| word & PRFOP_MASK)
             .collect();
@@ -2314,17 +2502,20 @@ mod tests {
                 start + 5,
                 ordered,
                 false,
+                false,
+                false,
                 &|_| None,
             );
-            let (words, _) = compiled.code.as_chunks::<4>();
+            let words = instructions(&compiled);
             let count = |pattern: u32| {
                 words
                     .iter()
-                    .map(|word| u32::from_le_bytes(*word))
-                    .filter(|word| word & PAIR_OFFSET_MASK == pattern)
+                    .copied()
+                    .filter(|word| *word & PAIR_OFFSET_MASK == pattern)
                     // The TLB probe's `ldp` of a tag and addend, off the entry address.
                     .filter(|word| {
-                        word >> BASE_REGISTER_SHIFT & REGISTER_MASK != super::super::emit::SCRATCH_A
+                        *word >> BASE_REGISTER_SHIFT & REGISTER_MASK
+                            != super::super::emit::SCRATCH_A
                     })
                     .count()
             };
@@ -2358,12 +2549,13 @@ mod tests {
                 start + 4,
                 ordered,
                 false,
+                false,
+                false,
                 &|_| None,
             );
-            let (words, _) = compiled.code.as_chunks::<4>();
-            words
-                .iter()
-                .map(|word| u32::from_le_bytes(*word) & !SIZE_AND_REGISTERS)
+            instructions(&compiled)
+                .into_iter()
+                .map(|word| word & !SIZE_AND_REGISTERS)
                 .collect::<Vec<_>>()
         };
         let plain = words(false);
@@ -2407,13 +2599,11 @@ mod tests {
                 start + 5,
                 true,
                 exclusive_loops,
+                false,
+                false,
                 &|_| None,
             );
-            let (words, _) = compiled.code.as_chunks::<4>();
-            words
-                .iter()
-                .map(|word| u32::from_le_bytes(*word))
-                .collect::<Vec<u32>>()
+            instructions(&compiled)
         };
         let is_ldar = |word: u32| word & !SIZE_AND_REGISTERS == LDAR_ANY_SIZE_AND_REGISTERS;
         let looped = words(true);
@@ -2484,12 +2674,13 @@ mod tests {
                 start + 25,
                 true,
                 exclusive_loops,
+                false,
+                false,
                 &|_| None,
             );
-            let (words, _) = compiled.code.as_chunks::<4>();
-            words
-                .iter()
-                .filter(|word| u32::from_le_bytes(**word) & mask == pattern)
+            instructions(&compiled)
+                .into_iter()
+                .filter(|word| word & mask == pattern)
                 .count()
         };
         assert_eq!(count(true, LSE_ATOMIC_MASK, LSE_ATOMIC), 0);
@@ -2539,16 +2730,48 @@ mod tests {
                 start + 4,
                 ordered,
                 false,
+                false,
+                false,
                 &|_| None,
             );
-            let (words, _) = compiled.code.as_chunks::<4>();
-            words
-                .iter()
-                .filter(|word| u32::from_le_bytes(**word) == DMB_ISH)
+            instructions(&compiled)
+                .into_iter()
+                .filter(|word| *word == DMB_ISH)
                 .count()
         };
         assert_eq!(barriers(true), 1);
         assert_eq!(barriers(false), 0);
+    }
+
+    /// The x86-64 host reorders a store and a later load as the guest's would, so with threads the
+    /// guest's `mfence` has to be one there too.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mfence_is_the_hosts_with_threads_and_nothing_without() {
+        const MFENCE: [u8; 3] = [0x0f, 0xae, 0xf0];
+        const MFENCE_THEN_HLT: [u8; 4] = [0x0f, 0xae, 0xf0, 0xf4];
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&MFENCE_THEN_HLT);
+        let mut jit = new_jit();
+        translate_at_code_base(&mut jit, &mut cpu);
+        let block = &jit.state().blocks[0];
+        let start = CODE_BASE & PAGE_MASK;
+        for ordered in [false, true] {
+            let compiled = arch::compile_block(
+                block.link_addr,
+                &jit.shared.segment_addrs[0],
+                &block._insns,
+                &[start, start + 3],
+                start + 4,
+                ordered,
+                false,
+                false,
+                false,
+                &|_| None,
+            );
+            let found = compiled.code.windows(3).any(|bytes| bytes == MFENCE);
+            assert_eq!(found, ordered);
+        }
     }
 
     #[test]
@@ -2671,7 +2894,7 @@ mod tests {
     }
 
     /// A recursion whose blocks each land in a segment of their own, so the ring turns over
-    /// every few blocks under links, the jump cache and the return stack's landings.
+    /// every few blocks under links, the jump cache and the return rings' landings.
     #[test]
     fn returns_and_links_survive_evictions_in_the_middle_of_a_recursion() {
         // mov ecx, 300; xor eax, eax; call f; hlt
@@ -2796,6 +3019,32 @@ mod tests {
         assert_eq!(cpu.rip, CODE_BASE + 5);
     }
 
+    /// `translate` can wait for other vCPUs, one of which may do INVLPGB meanwhile.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn returns_are_forgotten_by_an_invlpg_that_comes_while_the_jit_is_away() {
+        const SOMEWHERE: u64 = 0x1234;
+        let _turn = serialize_jit_tests();
+        type Flush = fn(&mut Cpu);
+        let flushes: [Flush; 2] = [|cpu| cpu.invlpg(CODE_BASE), |cpu| cpu.flush_tlb()];
+        for flush in flushes {
+            let mut cpu = cpu_running(&ADD_THEN_HLT);
+            cpu.jit = Some(Box::new(new_jit()));
+            cpu.set_code_tag(cpu.code_tag());
+            let mut jit = cpu.jit.take().unwrap();
+            let selected = jit.returns.selected;
+            jit.returns.rings[selected][0] = ReturnEntry {
+                rip: CODE_BASE + 1,
+                landing: SOMEWHERE,
+            };
+            flush(&mut cpu);
+            cpu.jit = Some(jit);
+            cpu.step_block().unwrap();
+            let returns = &cpu.jit.as_ref().unwrap().returns;
+            assert_ne!(returns.rings[selected][0].landing, SOMEWHERE);
+        }
+    }
+
     #[test]
     fn step_block_reports_an_exception_with_the_faulting_instruction_counted() {
         let _guard = serialize_jit_tests();
@@ -2821,7 +3070,7 @@ mod tests {
     /// A forward link within a page enters the successor past its event check, so with the
     /// deadline already passed a chain of them still runs to the end; the loop's backward link
     /// keeps the check and returns to the run loop on every pass but the last, which falls
-    /// through forward to the `hlt` (`LinkSite::unchecked`). A return landing is checked even
+    /// through forward to the `hlt` (`LinkSite::entry`). A return landing is checked even
     /// when it continues forward.
     #[test]
     fn only_links_that_can_close_a_cycle_check_the_deadline() {
@@ -2829,13 +3078,14 @@ mod tests {
         const FORWARD_ONLY: [u8; 5] = [0xeb, 0x00, 0xeb, 0x00, 0xf4];
         // mov ecx, 3; 1: dec ecx; jnz 1b; hlt
         const LOOP: [u8; 10] = [0xb9, 0x03, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xf4];
-        // call f; hlt; f: ret (the landing's link to the hlt keeps the check, as the ring's pop
-        // and jump have none of their own)
+        // call f; hlt; f: ret (the landing's link to the hlt keeps the check, as the ring's
+        // lookup and jump have none of their own; and the call, which has to look for an exit
+        // request after its push, finds the deadline in the same bit)
         const CALL_AND_RETURN: [u8; 7] = [0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0xc3];
         let _guard = serialize_jit_tests();
         let mut cases = vec![(&FORWARD_ONLY[..], 1), (&LOOP[..], 2)];
         if cfg!(target_arch = "aarch64") {
-            cases.push((&CALL_AND_RETURN[..], 2));
+            cases.push((&CALL_AND_RETURN[..], 3));
         }
         for (code, steps_past_the_deadline) in cases {
             let mut cpu = cpu_running(code);
@@ -2938,6 +3188,50 @@ mod tests {
         panic!("never halted: {}", cpu.dump_regs());
     }
 
+    /// A loop that runs for good without meeting an event only sees another vCPU's write to its code
+    /// because the write takes out the link that closes it.
+    #[test]
+    fn a_vector_loop_another_vcpu_rewrites_ends() {
+        // mov ecx, 0x7fffffff; 1: paddd xmm0, xmm1; sub ecx, 1; jnz 1b; hlt
+        const LOOP: [u8; 15] = [
+            0xb9, 0xff, 0xff, 0xff, 0x7f, 0x66, 0x0f, 0xfe, 0xc1, 0x83, 0xe9, 0x01, 0x75, 0xf7,
+            0xf4,
+        ];
+        const BRANCH: usize = CODE_BASE as usize + 12;
+        const NOP: u8 = 0x90;
+        const CR4_OSFXSR: u64 = 1 << 9;
+        const LOOPING_FOR: std::time::Duration = std::time::Duration::from_millis(50);
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&LOOP);
+        cpu.cr4 |= CR4_OSFXSR;
+        cpu.xmm[0] = 0;
+        cpu.xmm[1] = 1;
+        let jit = new_jit();
+        let writer = jit.sibling();
+        cpu.jit = Some(Box::new(jit));
+        warm_up_loop(&mut cpu);
+        // Else this tests an ordinary link.
+        let has_vector_loop = {
+            let state = cpu.jit.as_ref().unwrap().state();
+            let mut links = state.incoming.values().flatten();
+            links.any(|site| matches!(site.entry, LinkEntry::Loop(_)))
+        };
+        assert_eq!(has_vector_loop, cfg!(target_arch = "aarch64"));
+        let (mut ram, code_pages) = (cpu.ram.clone(), cpu.page_has_code.clone());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(LOOPING_FOR);
+                ram[BRANCH] = NOP;
+                ram[BRANCH + 1] = NOP;
+                writer.invalidate_page(CODE_BASE >> PAGE_SHIFT, &code_pages);
+            });
+            steps_to_halt(&mut cpu);
+        });
+        assert_ne!(cpu.gpr[1], 0, "ran to its own end");
+        let rounds = 0x7fff_ffff - cpu.gpr[1];
+        assert_eq!(cpu.xmm[0], rounds as u128);
+    }
+
     /// Runs the countdown loop a few iterations, so its blocks exist and chain into each other,
     /// and stops mid-loop.
     fn warm_up_loop(cpu: &mut Cpu) {
@@ -2968,6 +3262,18 @@ mod tests {
         // is in the same block, past the branch).
         assert!(steps_to_halt(&mut unchained) >= 100);
         assert_eq!(unchained.icount, COUNTDOWN_LOOP_INSNS);
+    }
+
+    /// The longer branches of a block too long for `tbz` stop a chain at the deadline too, and
+    /// leave calls and returns as they are.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn far_test_branches_stop_where_near_ones_do() {
+        arch::FAR_TEST_BRANCHES.with(|far| far.set(true));
+        a_chain_stops_at_the_event_deadline_and_resumes_without_losing_instructions();
+        only_links_that_can_close_a_cycle_check_the_deadline();
+        returns_across_flushes_in_the_middle_of_a_recursion();
+        arch::FAR_TEST_BRANCHES.with(|far| far.set(false));
     }
 
     #[test]
@@ -3055,31 +3361,129 @@ mod tests {
         assert!(cpu.jit.as_ref().unwrap().stats().resets > 1);
     }
 
-    /// The ring's landings are in blocks a flush throws away, and the code that replaces them
-    /// is not the same: a flush by any handle empties every handle's ring the next time it
+    #[cfg(target_arch = "aarch64")]
+    const STALE_LANDING: u64 = 0xdead_0000;
+
+    /// Entries in every ring of `jit` that still lead to `STALE_LANDING`.
+    #[cfg(target_arch = "aarch64")]
+    fn stale_returns(jit: &Jit) -> usize {
+        let entries = jit.returns.rings.iter().flatten();
+        entries
+            .filter(|entry| entry.landing == STALE_LANDING)
+            .count()
+    }
+
+    /// The rings' landings are in blocks a flush throws away, and the code that replaces them
+    /// is not the same: a flush by any handle empties every handle's rings the next time it
     /// syncs, back to entries that all lead to the chain stub.
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn a_flush_by_another_handle_resets_the_return_stack() {
-        const STALE_LANDING: u64 = 0xdead_0000;
+    fn a_flush_by_another_handle_empties_the_return_rings() {
         let _guard = serialize_jit_tests();
         let mut jit = new_jit();
         let mut sibling = jit.sibling();
-        jit.return_stack.entries[1] = ReturnEntry {
-            rip: CODE_BASE,
-            landing: STALE_LANDING,
-        };
-        jit.return_stack.top = RETURN_ENTRY_BYTES as u64;
+        for ring in 0..RETURN_RINGS {
+            jit.returns.select(ring);
+            jit.returns.rings[ring][1] = ReturnEntry {
+                rip: CODE_BASE,
+                landing: STALE_LANDING,
+            };
+        }
         sibling.reset();
         jit.sync();
+        assert_eq!(stale_returns(&jit), 0);
         let chain_stub = jit.shared.segment_addrs[0].chain;
-        assert_eq!(jit.return_stack.top, 0);
-        assert!(
-            jit.return_stack
-                .entries
-                .iter()
-                .all(|entry| entry.landing == chain_stub)
-        );
+        let mut entries = jit.returns.rings.iter().flatten();
+        assert!(entries.all(|entry| entry.landing == chain_stub));
+    }
+
+    /// A landing does not look at the exec TLB, so what drops translations drops the entries,
+    /// in the rings that are not selected too.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn dropping_translations_drops_the_returns_through_them() {
+        const FAR: u64 = CODE_BASE + (1 << 40);
+        let _guard = serialize_jit_tests();
+        type Drop = fn(&mut Cpu);
+        let drops: [(Drop, usize); 5] = [
+            (|cpu| cpu.flush_tlb(), 0),
+            (|cpu| cpu.flush_tlb_non_global(), 0),
+            (|cpu| cpu.invlpg(CODE_BASE), RETURN_RINGS),
+            // Maybe the same large leaf.
+            (|cpu| cpu.invlpg(CODE_BASE + 5 * PAGE_SIZE), RETURN_RINGS),
+            (|cpu| cpu.invlpg(CODE_BASE + (1 << 41)), 2 * RETURN_RINGS),
+        ];
+        for (index, (drop, left)) in drops.into_iter().enumerate() {
+            let mut cpu = cpu_running(&CALL_AND_RETURN);
+            let mut jit = new_jit();
+            for ring in 0..RETURN_RINGS {
+                jit.returns.select(ring);
+                for (place, rip) in [CODE_BASE, FAR].into_iter().enumerate() {
+                    jit.returns.rings[ring][place] = ReturnEntry {
+                        rip,
+                        landing: STALE_LANDING,
+                    };
+                }
+            }
+            cpu.jit = Some(Box::new(jit));
+            drop(&mut cpu);
+            let stale = stale_returns(cpu.jit.as_ref().unwrap());
+            assert_eq!(stale, left, "case {index}");
+        }
+    }
+
+    /// Each privilege's calls are its own: a page user code calls from may not be executable by
+    /// the supervisor, which would find out only at the TLB check a landing leaves out.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn the_privilege_level_and_the_shadow_stack_pick_the_return_ring() {
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&CALL_AND_RETURN);
+        cpu.jit = Some(Box::new(new_jit()));
+        let mut rings = Vec::new();
+        for cpl in [0, USER_CPL] {
+            for tag in [0, SHADOW_STACK_CODE_TAG] {
+                cpu.set_cpl(cpl);
+                cpu.set_code_tag(tag);
+                assert!(!rings.contains(&cpu.return_ring), "cpl {cpl} tag {tag:#x}");
+                rings.push(cpu.return_ring);
+            }
+        }
+        cpu.set_cpl(1);
+        cpu.set_code_tag(0);
+        assert_eq!(cpu.return_ring, rings[0], "the supervisor's TLB half");
+    }
+
+    /// A landing leads to blocks of its own code tag, so a tag bit either has rings of its own or
+    /// empties them, also one that means nothing yet, and so does another vCPU's turn.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn no_return_ring_outlives_a_change_of_code_tag_or_of_vcpu() {
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&CALL_AND_RETURN);
+        cpu.jit = Some(Box::new(new_jit()));
+        let stale_after = |cpu: &mut Cpu, change: &dyn Fn(&mut Cpu)| {
+            cpu.set_code_tag(0);
+            let selected = cpu.return_ring as *mut ReturnEntry;
+            // SAFETY: the ring belongs to `cpu.jit`, which stays.
+            unsafe {
+                (*selected).landing = STALE_LANDING;
+            }
+            change(cpu);
+            // SAFETY: as above.
+            unsafe { (*(cpu.return_ring as *const ReturnEntry)).landing == STALE_LANDING }
+        };
+        assert!(stale_after(&mut cpu, &|cpu| cpu.set_code_tag(0)));
+        for bit in (0..u64::BITS).filter(|bit| CODE_TAG_MASK & 1 << bit != 0) {
+            assert!(
+                !stale_after(&mut cpu, &|cpu| cpu.set_code_tag(1 << bit)),
+                "bit {bit}"
+            );
+        }
+        assert!(!stale_after(&mut cpu, &|cpu| {
+            cpu.cpu_index ^= 1;
+            cpu.set_code_tag(0);
+        }));
     }
 
     #[test]
@@ -3578,6 +3982,53 @@ mod tests {
             "the stale decode was kept"
         );
         assert_eq!(redecodes, 1);
+    }
+
+    /// Another vCPU's INVLPGB maps the page elsewhere while `translate` waits: the block is that
+    /// of the new page, and an instruction across two pages, which is read through the page
+    /// tables, is not registered as the old page's.
+    #[test]
+    fn a_page_remapped_while_translate_waits_is_not_what_runs() {
+        use crate::cpu::test_support::{PTE_PRESENT_WRITABLE_USER, PageTables, write_pte};
+        const VIRTUAL: u64 = 0x2000_0003_5000;
+        const OLD_PAGE: u64 = SCRATCH + 0x4000;
+        const NEW_PAGE: u64 = SCRATCH + 0x8000;
+        const NEXT_PAGE: u64 = SCRATCH + 0xc000;
+        const HLT: u8 = 0xf4;
+        let _guard = serialize_jit_tests();
+        for offset in [0, PAGE_SIZE - 2] {
+            let mut cpu = cpu_running(&[HLT]);
+            let mut tables = PageTables::new(&mut cpu);
+            let flags = PTE_PRESENT_WRITABLE_USER;
+            tables.map_4k(&mut cpu, VIRTUAL + PAGE_SIZE, NEXT_PAGE, flags);
+            let entry = tables.map_4k(&mut cpu, VIRTUAL, OLD_PAGE, flags);
+            for (page, value) in [(OLD_PAGE, 1), (NEW_PAGE, REWRITTEN_IMMEDIATE)] {
+                let mut code = [0xb8, value, 0, 0, 0, HLT];
+                if offset != 0 {
+                    code[2..].fill(0);
+                }
+                let at = (page + offset) as usize;
+                cpu.ram[at..at + code.len()].copy_from_slice(&code);
+            }
+            cpu.ram[NEXT_PAGE as usize..][..4].copy_from_slice(&[0, 0, 0, HLT]);
+            cpu.jit = Some(Box::new(new_unchained_jit()));
+            cpu.rip = VIRTUAL + offset;
+            AFTER_MARK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |cpu: &mut Cpu| {
+                    write_pte(cpu, entry, NEW_PAGE | flags);
+                    cpu.take_shootdown_of(VIRTUAL);
+                }));
+            });
+            cpu.step_block().unwrap();
+            assert_eq!(cpu.gpr[0], REWRITTEN_IMMEDIATE as u64, "at {offset:#x}");
+            let state = cpu.jit.as_ref().unwrap().state();
+            assert!(
+                state
+                    .blocks
+                    .iter()
+                    .all(|block| block.key.0 & !PAGE_MASK == NEW_PAGE)
+            );
+        }
     }
 
     /// The case that let stale code run for good before the flag check existed: `mark_code` finds

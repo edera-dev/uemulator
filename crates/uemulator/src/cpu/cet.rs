@@ -11,9 +11,10 @@
 //! are claimed through a token at their top whose bit 0 says "busy".
 //!
 //! The JIT compiles near `call` and `ret` with their shadow-stack push and pop inline; every
-//! other instruction here runs in the interpreter through `helper_exec`. Generated code asks
-//! `Cpu::shadow_stack_on`, which `step_block` sets from `shadow_stack_active` on every entry from
-//! the run loop. What can change the answer (a CPL change, mov to CR0/CR4, wrmsr, VMRUN and
+//! other instruction here runs in the interpreter through `helper_exec`. On aarch64 a block is
+//! compiled for running with a shadow stack or without one (`Cpu::code_tag`); elsewhere generated
+//! code asks `Cpu::shadow_stack_on`. `step_block` sets both from `shadow_stack_active` on every
+//! entry from the run loop. What can change the answer (a CPL change, mov to CR0/CR4, wrmsr, VMRUN and
 //! #VMEXIT) always ends a block and goes back to the run loop, so a chain of blocks never runs
 //! with a stale one. xrstors can load U_CET, but it runs at CPL 0 and U_CET only matters at CPL
 //! 3, which takes a CPL change to reach. Shadow-stack accesses hit the soft TLB through a write

@@ -39,6 +39,19 @@ pub(crate) enum JitMode {
 
 /// Far above any physical address and below `jit::blocks::STRADDLER_TAG` (bit 63).
 const FLAT32_CODE_TAG: u64 = 1 << 62;
+/// With `FLAT32_CODE_TAG`'s constraints: the code runs with a shadow stack in use
+/// (`Cpu::code_tag`).
+#[cfg_attr(
+    not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))),
+    allow(dead_code)
+)]
+pub(crate) const SHADOW_STACK_CODE_TAG: u64 = 1 << 61;
+/// With the same constraints, on hosts whose floating point can stand in for the guest's
+/// (`jit::host_has_afp`): MXCSR unmasks an exception. Those blocks check every operation before
+/// they commit it, as on other hosts, because the host only collects flags and could not fault at
+/// the instruction. The blocks without it never look at the masks.
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+const GUARDED_FLOAT_CODE_TAG: u64 = 1 << 60;
 /// The limit of a flat segment (4 GiB with the granularity bit).
 const FLAT_LIMIT: u32 = 0xffff_ffff;
 
@@ -61,10 +74,10 @@ impl JitMode {
         }
     }
 
-    /// The mode whose `code_tag` is `tag`.
+    /// The mode whose `code_tag` is in `tag`, a block's (`Cpu::code_tag`).
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub(crate) fn from_code_tag(tag: u64) -> JitMode {
-        if tag == FLAT32_CODE_TAG {
+        if tag & FLAT32_CODE_TAG != 0 {
             JitMode::Flat32
         } else {
             JitMode::Long64
@@ -109,6 +122,41 @@ impl Cpu {
         }
     }
 
+    /// `code_tag`'s part for floating point.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    fn float_code_tag(&self) -> u64 {
+        const EXCEPTION_MASKS: u32 = 0x1f80;
+        #[cfg(test)]
+        if self.test_guarded_float {
+            return GUARDED_FLOAT_CODE_TAG;
+        }
+        if self.mxcsr & EXCEPTION_MASKS != EXCEPTION_MASKS && crate::jit::host_has_afp() {
+            GUARDED_FLOAT_CODE_TAG
+        } else {
+            0
+        }
+    }
+
+    #[cfg(not(all(feature = "jit", target_arch = "aarch64")))]
+    fn float_code_tag(&self) -> u64 {
+        0
+    }
+
+    /// Whether the running chain's blocks are for exception masks that MXCSR no longer has.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn left_float_blocks(&self) -> bool {
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        return self.float_code_tag() != self.jit_code_tag & GUARDED_FLOAT_CODE_TAG;
+        #[cfg(not(all(feature = "jit", target_arch = "aarch64")))]
+        false
+    }
+
+    /// Whether blocks with code tag `tag` run on the host's own floating point.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    pub(crate) fn host_float_blocks(tag: u64) -> bool {
+        tag & GUARDED_FLOAT_CODE_TAG == 0 && crate::jit::host_has_afp()
+    }
+
     /// The mode the JIT can compile the code at CS:rip in, or `None` for the interpreter. Asked
     /// before every block (`uses_jit`), so it must stay cheap.
     pub(crate) fn jit_mode(&self) -> Option<JitMode> {
@@ -136,6 +184,24 @@ impl Cpu {
             && flat_data(&self.seg[SEG_DS])
             && flat_data(&self.seg[SEG_ES]);
         flat.then_some(JitMode::Flat32)
+    }
+
+    /// What goes into the key of a block compiled for the code about to run (`jit/blocks.rs`,
+    /// `BlockKey`), 0 if the JIT does not compile it: the mode's tag and, on aarch64, whether a
+    /// shadow stack is in use, so near calls and returns there test nothing at run time, and
+    /// whether MXCSR unmasks an exception (`GUARDED_FLOAT_CODE_TAG`). The other generators test
+    /// `Cpu::shadow_stack_on` instead.
+    #[cfg_attr(
+        not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn code_tag(&self) -> u64 {
+        let mode = self.jit_mode().map_or(0, JitMode::code_tag) | self.float_code_tag();
+        if cfg!(target_arch = "aarch64") && self.shadow_stack_active() {
+            mode | SHADOW_STACK_CODE_TAG
+        } else {
+            mode
+        }
     }
 
     /// Protected mode, virtual-8086 mode excluded: the segment checks of the SDM apply only here.
@@ -187,18 +253,7 @@ impl Cpu {
                 return Err(violation());
             }
         }
-        let last = offset.wrapping_add(size.max(1) as u64 - 1);
-        let outside = if seg.flags & SEG_TYPE_EXPAND_DOWN != 0 && !seg.is_code() {
-            let top = if seg.flags & SEG_DEFAULT_BIG != 0 {
-                OFFSET_MAX_32
-            } else {
-                OFFSET_MAX_16
-            };
-            offset <= seg.limit as u64 || last > top || last < offset
-        } else {
-            last > seg.limit as u64 || last < offset
-        };
-        if outside {
+        if !seg.contains(offset, size) {
             return Err(violation());
         }
         Ok(seg.base.wrapping_add(offset) & LINEAR_MASK_32)
@@ -331,8 +386,32 @@ impl Cpu {
         self.flush_decode();
     }
 
-    /// Linear address of a stack access at stack offset `sp`.
-    pub(crate) fn stack_linear(&self, sp: u64) -> ExecResult<u64> {
-        self.segment_linear(SEG_SS, sp)
+    /// Linear address of an implicit access to the `size`-byte stack slot at stack offset `sp`,
+    /// #SS(0) unless the whole slot is inside the segment. A stack pointer wraps between slots, not
+    /// inside one: a word pushed with SP = 1 runs past a 64 KiB limit. A slot across the end of a
+    /// 4 GiB segment faults too, as a data operand there does (`segment_access`).
+    pub(crate) fn stack_linear(&self, sp: u64, size: u8, write: bool) -> ExecResult<u64> {
+        self.segment_access(SEG_SS, sp, size, write)
+    }
+}
+
+impl Seg {
+    /// Whether all of the `size` bytes at `offset` are within the segment limit, outside 64-bit
+    /// mode. An expand-down segment holds the offsets above its limit, up to 64 KiB or 4 GiB by B.
+    pub(crate) fn contains(&self, offset: u64, size: u8) -> bool {
+        let last = offset.wrapping_add(size.max(1) as u64 - 1);
+        if last < offset {
+            return false;
+        }
+        if self.flags & SEG_TYPE_EXPAND_DOWN != 0 && !self.is_code() {
+            let top = if self.flags & SEG_DEFAULT_BIG != 0 {
+                OFFSET_MAX_32
+            } else {
+                OFFSET_MAX_16
+            };
+            offset > self.limit as u64 && last <= top
+        } else {
+            last <= self.limit as u64
+        }
     }
 }

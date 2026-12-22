@@ -67,6 +67,7 @@ impl Cpu {
         } else {
             self.flush_tlb();
         }
+        self.serialize();
         self.rip = next;
         Ok(())
     }

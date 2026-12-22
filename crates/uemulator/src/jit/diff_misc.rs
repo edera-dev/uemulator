@@ -1087,7 +1087,7 @@ fn prefetches_change_nothing_and_stay_inline() {
 }
 
 /// Adjacent pushes and pops, which the aarch64 generator pairs into `stp`/`ldp`
-/// (`Gen::try_stack_pair`): pinned and unpinned registers, `pop rdx; pop rdx` (the second write
+/// (`Gen::stack_run`): pinned and unpinned registers, `pop rdx; pop rdx` (the second write
 /// wins), runs of three, rsp next to a pair (never paired), at every stack alignment and with
 /// the pair straddling a page. The first `push rax; pop rax` fills the TLB so later pairs take
 /// the fast path.

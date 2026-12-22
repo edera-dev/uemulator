@@ -1151,3 +1151,411 @@ fn a_bit_test_register_offset_wraps_at_the_address_size() {
     halted(&mut h);
     assert_eq!(dword(&h, WRAPPED_32), before | 1);
 }
+
+/// An instruction with implicit stack accesses, for `stack_accesses_are_checked_whole`.
+struct StackCase {
+    name: &'static str,
+    /// 32-bit code; runs with a 66 prefix too, which halves the slots.
+    code: Vec<u8>,
+    /// The register the slots are relative to.
+    pointer: usize,
+    /// Each slot's index from the pointer, in the order they are accessed: negative for a push.
+    slots: Vec<i32>,
+    /// What a pop finds in its slots.
+    contents: Vec<u32>,
+}
+
+/// A stack segment, by the offsets it accepts.
+struct StackShape {
+    name: &'static str,
+    /// Granularity and B, the descriptor's high flags.
+    flags: u8,
+    access: u8,
+    limit: u32,
+    /// The last offset that is inside.
+    last: u64,
+    /// For an expand-down segment, the first one.
+    first: Option<u64>,
+}
+
+const STACK_SELECTOR: u16 = 0x40;
+/// Where the transfers of `StackCase` go; below 64 KiB, so a 16-bit EIP reaches it.
+const STACK_CASE_TARGET: u32 = 0x7000;
+
+fn stack_shapes() -> Vec<StackShape> {
+    const EXPAND_DOWN: u8 = 0x96;
+    let shape = |name, flags, access, limit, last, first| StackShape {
+        name,
+        flags,
+        access,
+        limit,
+        last,
+        first,
+    };
+    vec![
+        shape("4 GiB", 0xc, 0x92, 0xfffff, 0xffff_ffff, None),
+        shape("4 KiB", 0x4, 0x92, 0xfff, 0xfff, None),
+        shape("16-bit", 0, 0x92, 0xffff, 0xffff, None),
+        shape("16-bit, 4 KiB", 0, 0x92, 0xfff, 0xfff, None),
+        shape("down", 0x4, EXPAND_DOWN, 0xfff, 0xffff_ffff, Some(0x1000)),
+        shape("16-bit down", 0, EXPAND_DOWN, 0xfff, 0xffff, Some(0x1000)),
+    ]
+}
+
+/// `case` in 32-bit code on the stack `shape`, its pointer at `pointer`.
+fn stack_case(shape: &StackShape, case: &StackCase, width: u64, pointer: u64) -> Harness {
+    let mut code = case.code.clone();
+    if width == 2 {
+        code.insert(0, 0x66);
+    }
+    code.push(HLT);
+    let mut h = prot(&code);
+    let descriptor =
+        super::test_support::descriptor(DATA as u32, shape.limit, shape.access, shape.flags);
+    set_descriptor(&mut h, STACK_SELECTOR, descriptor);
+    h.cpu.seg[SEG_SS] = seg_from_descriptor(STACK_SELECTOR, descriptor);
+    h.write(STACK_CASE_TARGET as u64, &[HLT]);
+    let after = (CODE_BASE + code.len() as u64 - 1) & 0xffff;
+    h.write(after, &[HLT]); // where a call with a 16-bit EIP lands
+    for (register, value) in h.cpu.gpr.iter_mut().take(8).enumerate() {
+        *value = HANDLER + 0x1000 * register as u64;
+    }
+    // A pointer the case does not test is somewhere valid in every shape.
+    let (mask, high) = if shape.flags & 0x4 == 0 {
+        (0xffff, 0x1234_0000)
+    } else {
+        (0xffff_ffff, 0)
+    };
+    let elsewhere = if shape.first.is_some() { 0x4000 } else { 0x800 };
+    h.cpu.gpr[RSP] = elsewhere | high;
+    h.cpu.gpr[RBP] = elsewhere | high;
+    h.cpu.gpr[case.pointer] = (pointer & mask) | high;
+    h.cpu.gpr[RCX] = STACK_CASE_TARGET as u64;
+    for (&slot, &value) in case.slots.iter().zip(&case.contents) {
+        let offset = pointer.wrapping_add((slot as i64 * width as i64) as u64) & mask;
+        let bytes = &value.to_le_bytes()[..width as usize];
+        h.write((DATA + offset) & 0xffff_ffff, bytes);
+    }
+    h
+}
+
+/// Every byte of an implicit stack access is inside the segment or it is #SS(0) and nothing of the
+/// instruction happened, for 32- and 16-bit slots on every kind of stack segment; a stack pointer
+/// that wraps between slots is no violation.
+#[test]
+fn stack_accesses_are_checked_whole() {
+    let case = |name, code: &[u8], pointer, slots: &[i32], contents: &[u32]| StackCase {
+        name,
+        code: code.to_vec(),
+        pointer,
+        slots: slots.to_vec(),
+        contents: contents.to_vec(),
+    };
+    let target = STACK_CASE_TARGET;
+    let cs = LEGACY_CS as u32;
+    let descending: Vec<i32> = (1..=8).map(|slot| -slot).collect();
+    let ascending: Vec<i32> = (0..8).collect();
+    let pop_segment = [LEGACY_DS as u32];
+    let cases = [
+        case("push eax", &[0x50], RSP, &[-1], &[]),
+        case("push 1", &[0x6a, 1], RSP, &[-1], &[]),
+        case("push [ebx]", &[0xff, 0x33], RSP, &[-1], &[]),
+        case("push es", &[0x06], RSP, &[-1], &[]),
+        case("push fs", &[0x0f, 0xa0], RSP, &[-1], &[]),
+        case("pushf", &[0x9c], RSP, &[-1], &[]),
+        case("pusha", &[0x60], RSP, &descending, &[]),
+        case("enter 0, 0", &[0xc8, 0, 0, 0], RSP, &[-1], &[]),
+        case("enter 0, 3", &[0xc8, 0, 0, 3], RSP, &[-1, -2, -3, -4], &[]),
+        case("enter's frames", &[0xc8, 0, 0, 3], RBP, &[-1, -2], &[1, 2]),
+        case("call ecx", &[0xff, 0xd1], RSP, &[-1], &[]),
+        case("pop eax", &[0x58], RSP, &[0], &[7]),
+        case("pop [ebx]", &[0x8f, 0x03], RSP, &[0], &[7]),
+        case("pop es", &[0x07], RSP, &[0], &pop_segment),
+        case("popf", &[0x9d], RSP, &[0], &[2]),
+        case("popa", &[0x61], RSP, &ascending, &[7; 8]),
+        case("leave", &[0xc9], RBP, &[0], &[7]),
+        case("ret", &[0xc3], RSP, &[0], &[target]),
+        case("ret 8", &[0xc2, 8, 0], RSP, &[0], &[target]),
+        case("retf", &[0xcb], RSP, &[0, 1], &[target, cs]),
+        case("iret", &[0xcf], RSP, &[0, 1, 2], &[target, cs, 2]),
+        case(
+            "iret to virtual-8086 mode",
+            &[0xcf],
+            RSP,
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+            &[0, 0x2000, flags::VM as u32 | 2, 0x1000, 0x3000, 0, 0, 0, 0],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for shape in stack_shapes() {
+        for case in &cases {
+            for width in [4u64, 2] {
+                let to_virtual_8086 = case.contents.len() == 9;
+                if to_virtual_8086 && width == 2 {
+                    continue; // a 16-bit image has no VM
+                }
+                let mut check = |pointer: u64, violation: bool| {
+                    let mut h = stack_case(&shape, case, width, pointer);
+                    let registers = h.cpu.gpr;
+                    let selectors = h.cpu.seg.map(|seg| seg.sel);
+                    let stop = h.run(2);
+                    let right = if violation {
+                        let fault = Stop::Fault {
+                            vector: 12,
+                            error_code: Some(0),
+                            software: false,
+                        };
+                        stop == fault
+                            && h.cpu.gpr == registers
+                            && h.cpu.seg.map(|seg| seg.sel) == selectors
+                            && h.cpu.rip == CODE_BASE
+                    } else if to_virtual_8086 {
+                        h.cpu.eflags & flags::VM != 0
+                    } else {
+                        stop == Stop::Halted
+                    };
+                    if !right {
+                        wrong.push(format!(
+                            "{} stack, {}, {width}-byte slots, pointer {pointer:#x}: {stop:?} at {:#x}",
+                            shape.name, case.name, h.cpu.rip
+                        ));
+                    }
+                };
+                let wraps = shape.last & 0xffff == 0xffff && shape.first.is_none();
+                let end = shape.last + 1;
+                for &slot in &case.slots {
+                    let pointer_for =
+                        |offset: u64| offset.wrapping_sub((slot as i64 * width as i64) as u64);
+                    for outside in 1..width {
+                        check(pointer_for(end - width + outside), true);
+                        if let Some(first) = shape.first {
+                            check(pointer_for(first - outside), true);
+                        }
+                    }
+                    if wraps {
+                        check(pointer_for(end - width), false);
+                    }
+                }
+                // All of it just inside the end, and the start of an expand-down segment.
+                let highest = *case.slots.iter().max().unwrap();
+                let lowest = *case.slots.iter().min().unwrap();
+                let last_slot = end - width;
+                check(
+                    last_slot.wrapping_sub((highest as i64 * width as i64) as u64),
+                    false,
+                );
+                if let Some(first) = shape.first {
+                    check(
+                        first.wrapping_sub((lowest as i64 * width as i64) as u64),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// `call ptr16:32`, whose target is in the instruction: both slots, on every stack.
+#[test]
+fn a_far_call_checks_both_of_its_stack_slots_whole() {
+    let mut wrong = Vec::new();
+    for shape in stack_shapes() {
+        for width in [4u64, 2] {
+            let mut code = vec![0x9a];
+            code.extend(&STACK_CASE_TARGET.to_le_bytes()[..width as usize]);
+            code.extend(LEGACY_CS.to_le_bytes());
+            let case = StackCase {
+                name: "call far",
+                code,
+                pointer: RSP,
+                slots: vec![-1, -2],
+                contents: Vec::new(),
+            };
+            for slot in 1..=2 {
+                for outside in 0..width {
+                    let pointer = shape.last + 1 - width + outside + slot * width;
+                    let wraps = shape.last & 0xffff == 0xffff && shape.first.is_none();
+                    // The first slot of a stack that does not wrap is outside when the second is
+                    // at its end.
+                    let violation = outside != 0 || slot == 2 && !wraps;
+                    let mut h = stack_case(&shape, &case, width, pointer);
+                    let esp = h.cpu.gpr[RSP];
+                    let stop = h.run(2);
+                    let right = if violation {
+                        matches!(
+                            stop,
+                            Stop::Fault {
+                                vector: 12,
+                                error_code: Some(0),
+                                ..
+                            }
+                        ) && h.cpu.gpr[RSP] == esp
+                            && h.cpu.rip == CODE_BASE
+                    } else {
+                        stop == Stop::Halted
+                    };
+                    if !right {
+                        wrong.push(format!(
+                            "{} stack, {width}-byte slots, esp {esp:#x}: {stop:?}, esp {:#x}",
+                            shape.name, h.cpu.gpr[RSP]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Real mode: SP wraps between words, but a word at SP 0xffff runs past the 64 KiB limit. There is
+/// no stack left to deliver the #SS on either, so an odd SP ends in a shutdown.
+#[test]
+fn a_real_mode_word_across_the_end_of_the_stack_segment_is_a_stack_fault() {
+    let on_stack = |code: &[u8], sp: u64| {
+        let mut h = Harness::real(code);
+        h.cpu.gpr[RSP] = sp;
+        h
+    };
+    let stack_fault = Stop::Fault {
+        vector: 12,
+        error_code: Some(0),
+        software: false,
+    };
+    for (code, sp) in [
+        (&[0x50, HLT][..], 1),       // push ax
+        (&[0x58, HLT], 0xffff),      // pop ax
+        (&[0x9a, 0, 0, 0, 0x20], 1), // call 0x2000:0
+        (&[0x9a, 0, 0, 0, 0x20], 3), // its second word
+        (&[0xcb], 0xffff),           // retf
+        (&[0xcf], 0xfffd),           // iret
+        (&[0x66, 0x50, HLT], 2),     // push eax
+    ] {
+        let mut h = on_stack(code, sp);
+        assert_eq!(h.run(1), stack_fault, "{code:02x?} at {sp:#x}");
+        assert_eq!(h.cpu.gpr[RSP], sp, "{code:02x?}");
+        assert_eq!(h.cpu.rip, REAL_CODE, "{code:02x?}");
+    }
+    let mut h = on_stack(&[0x50, 0x59, HLT], 0); // push ax; pop cx
+    h.cpu.gpr[RAX] = 0x1234;
+    h.run_to_halt();
+    assert_eq!((reg16(&h, RCX), h.cpu.gpr[RSP]), (0x1234, 0));
+    // int 0x21 pushes three words.
+    for sp in [1, 3, 5] {
+        let mut h = on_stack(&[0xcd, 0x21, HLT], sp);
+        assert_eq!(
+            h.run_delivering(100),
+            Stop::Exit("TripleFault".into()),
+            "{sp}"
+        );
+    }
+    for sp in [0, 2, 4] {
+        let mut h = on_stack(&[0xcd, 0x21, HLT], sp);
+        h.write(0x21 * 4, &[0x00, 0x90, 0, 0]); // 0000:9000
+        h.write(0x9000, &[0xcf]);
+        h.run_delivering(100);
+        assert!(h.cpu.halted, "{sp}");
+        assert_eq!(h.cpu.gpr[RSP], sp);
+    }
+}
+
+/// Points `vector` at a task whose own stack is `esp`, where `hlt` waits.
+fn install_task_gate(h: &mut Harness, vector: u8, esp: u64) {
+    const TASK_GATE: u8 = 0x85;
+    install_legacy_tss(h, KERNEL_STACK as u32, LEGACY_DS);
+    let mut tss = [0u8; 0x68];
+    tss[32..36].copy_from_slice(&(HANDLER as u32).to_le_bytes());
+    tss[36..40].copy_from_slice(&2u32.to_le_bytes());
+    tss[56..60].copy_from_slice(&(esp as u32).to_le_bytes());
+    for offset in [72, 80, 84] {
+        tss[offset..offset + 4].copy_from_slice(&(LEGACY_DS as u32).to_le_bytes());
+    }
+    tss[76..80].copy_from_slice(&(LEGACY_CS as u32).to_le_bytes());
+    h.write(LEGACY_SECOND_TSS_BASE, &tss);
+    h.write(HANDLER, &[HLT]);
+    set_idt_gate(h, vector, LEGACY_SECOND_TSS, 0, TASK_GATE);
+}
+
+/// mov ds, 0x1238: #GP(0x1238), a contributory fault.
+const LOAD_BAD_DS: [u8; 7] = [0x66, 0xb8, 0x38, 0x12, 0x66, 0x8e, 0xd8];
+
+/// A frame slot that runs over 4 GiB while an exception is delivered is #SS, which with a
+/// contributory first fault is #DF; the task gate gives that a stack of its own.
+#[test]
+fn a_stack_fault_during_delivery_is_a_double_fault() {
+    for slot in 1..=4 {
+        for outside in 0..4 {
+            let mut h = prot(&LOAD_BAD_DS);
+            install_task_gate(&mut h, 8, KERNEL_STACK);
+            set_idt_gate(&mut h, 13, LEGACY_CS, HANDLER as u32, 0x8e);
+            let esp = (slot - 1) * 4 + outside;
+            // Not flat, so the frame lands in RAM.
+            h.cpu.seg[SEG_SS].base = DATA;
+            h.cpu.gpr[RSP] = esp;
+            halted(&mut h);
+            if outside == 0 {
+                assert_eq!(h.cpu.tr.sel, LEGACY_TSS, "esp {esp}: delivered");
+                continue;
+            }
+            assert_eq!(h.cpu.tr.sel, LEGACY_SECOND_TSS, "esp {esp}");
+            assert_eq!(dword(&h, h.cpu.gpr[RSP]), 0, "#DF's error code");
+            assert_eq!(dword(&h, LEGACY_TSS_BASE + 56), esp as u32);
+            assert_eq!(dword(&h, LEGACY_TSS_BASE + 32), CODE_BASE as u32 + 4);
+        }
+    }
+}
+
+/// The error code goes on the new task's stack, whose limit counts like any other.
+#[test]
+fn a_task_gate_checks_the_slot_of_the_error_code_it_pushes() {
+    for (esp, fits) in [(KERNEL_STACK, true), (4, true), (3, false), (1, false)] {
+        let mut h = prot(&LOAD_BAD_DS);
+        install_task_gate(&mut h, 13, esp);
+        let expected = if fits {
+            Stop::Halted
+        } else {
+            Stop::Exit("TripleFault".into())
+        };
+        assert_eq!(h.run_delivering(100), expected, "esp {esp:#x}");
+    }
+}
+
+/// The inner stack of an interrupt from ring 3, with an expand-down segment: valid above its limit,
+/// #SS(selector) below it.
+#[test]
+fn an_inner_stack_can_be_an_expand_down_segment() {
+    const LIMIT: u32 = 0xfff;
+    const FRAME: u64 = 20;
+    for (esp0, fits) in [
+        (0x3000u64, true),
+        (LIMIT as u64 + 1 + FRAME, true),
+        (LIMIT as u64 + FRAME, false),
+        (0x800, false),
+        (0, true),
+        (2, false),
+    ] {
+        let mut h = prot(&[HLT]);
+        install_task_gate(&mut h, 12, KERNEL_STACK);
+        install_legacy_tss(&mut h, esp0 as u32, STACK_SELECTOR);
+        let stack = super::test_support::descriptor(DATA as u32, LIMIT, 0x96, 0x4);
+        set_descriptor(&mut h, STACK_SELECTOR, stack);
+        set_idt_gate(&mut h, 0x30, LEGACY_CS, HANDLER as u32, 0xee);
+        h.write(RING3_CODE, &[0xcd, 0x30]);
+        enter_ring3(&mut h, RING3_STACK);
+        h.cpu.rip = RING3_CODE;
+        halted(&mut h);
+        if fits {
+            assert_eq!(h.cpu.tr.sel, LEGACY_TSS, "esp0 {esp0:#x}");
+            assert_eq!(h.cpu.seg[SEG_SS].sel, STACK_SELECTOR);
+            assert_eq!(h.cpu.gpr[RSP], esp0.wrapping_sub(FRAME) & 0xffff_ffff);
+        } else {
+            assert_eq!(h.cpu.tr.sel, LEGACY_SECOND_TSS, "esp0 {esp0:#x}");
+            assert_eq!(dword(&h, h.cpu.gpr[RSP]), STACK_SELECTOR as u32);
+        }
+    }
+}

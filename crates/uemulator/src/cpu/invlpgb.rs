@@ -141,6 +141,7 @@ impl Cpu {
     /// for.
     pub(super) fn tlbsync(&mut self, next: u64) -> ExecResult<()> {
         self.broadcast_tlb_checks()?;
+        self.serialize();
         self.rip = next;
         Ok(())
     }
@@ -151,6 +152,10 @@ impl Cpu {
             None => shootdown.host,
         };
         if running_hit {
+            // A vCPU that waits in a helper is in the middle of a block, whose code may be in one
+            // of the pages: `helper_exec` ends it after the instruction.
+            self.block_exit_requested = true;
+            self.shootdowns_taken = self.shootdowns_taken.wrapping_add(1);
             match shootdown.pages {
                 Some((first, count)) => {
                     for page in 0..count {
@@ -161,6 +166,17 @@ impl Cpu {
             }
         }
         self.drop_parked_tlb(shootdown.host, shootdown.guests, shootdown.nested);
+    }
+
+    /// What another vCPU's INVLPGB of one page does to this one.
+    #[cfg(test)]
+    pub(crate) fn take_shootdown_of(&mut self, page: u64) {
+        self.apply_shootdown(&Shootdown {
+            pages: Some((page, 1)),
+            host: true,
+            guests: GuestTlbs::None,
+            nested: false,
+        });
     }
 
     /// A time-shared vCPU about to run: if INVLPGB ran on another vCPU since it last ran, its
@@ -250,6 +266,35 @@ mod tests {
             h.run_to_halt();
             assert_eq!(h.cpu.gpr[RCX], OLD_VALUE as u64, "jit {jit}");
         });
+    }
+
+    /// `mark_code` waits for the other vCPUs between the translation of rip and the read of the
+    /// bytes. At the second offset the old page's instruction goes on in a page that is not there,
+    /// and the new page's does not: no fault, and none in CR2.
+    #[test]
+    fn a_fetch_that_waits_while_its_page_is_remapped_reads_the_new_page() {
+        // mov ecx, imm32
+        const MOV_ECX: u8 = 0xb9;
+        // mov cl, imm8
+        const MOV_CL: u8 = 0xb1;
+        for offset in [0, 0xffe] {
+            let mut h = Harness::new(&LOAD);
+            let mut tables = PageTables::new(&mut h.cpu);
+            let flags = PTE_PRESENT_WRITABLE_USER;
+            let entry = tables.map_4k(&mut h.cpu, VIRTUAL, OLD_PAGES, flags);
+            h.write(OLD_PAGES + offset, &[MOV_ECX, OLD_VALUE as u8]);
+            h.write(NEW_PAGES + offset, &[MOV_CL, NEW_VALUE as u8]);
+            h.cpu.gpr[RBX] = entry;
+            h.cpu.rip = VIRTUAL + offset;
+            h.cpu.cr2 = SCRATCH;
+            super::super::mem::AFTER_FETCH_MARK.set(Some(|cpu| {
+                write_pte(cpu, cpu.gpr[RBX], NEW_PAGES | PTE_PRESENT_WRITABLE_USER);
+                cpu.take_shootdown_of(VIRTUAL);
+            }));
+            h.cpu.step().unwrap();
+            assert_eq!(h.cpu.gpr[RCX], NEW_VALUE as u64, "at {offset:#x}");
+            assert_eq!(h.cpu.cr2, SCRATCH, "at {offset:#x}");
+        }
     }
 
     #[test]

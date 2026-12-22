@@ -246,6 +246,68 @@ fn ctrl_c_stops_a_running_machine_and_kill_ends_it() {
     }
 }
 
+/// Interrupted in a loop of doubles, the stub reads the MXCSR the guest would: rounding up, the
+/// precision flag of the loop and the sticky ZE of one division before it, which the JIT holds in
+/// the host's FPSR while it runs (`Cpu::host_float_armed`). A value the stub writes is what the
+/// loop goes on with.
+#[test]
+fn the_stub_reads_and_writes_mxcsr_in_a_float_loop() {
+    // mov rax, cr4; or eax, 0x600; mov cr4, rax; mov r9d, 0x400000; mov dword ptr [r9], 0x5f80;
+    // ldmxcsr [r9]; (xmm1 = 1, xmm2 = 0, xmm4 = 3); movapd xmm3, xmm1; divsd xmm3, xmm2
+    // 2: movapd xmm5, xmm1; divsd xmm5, xmm4; jmp 2b
+    const FLOAT_LOOP: [u8; 68] = [
+        0x0f, 0x20, 0xe0, 0x0d, 0x00, 0x06, 0x00, 0x00, 0x0f, 0x22, 0xe0, 0x41, 0xb9, 0x00, 0x00,
+        0x40, 0x00, 0x41, 0xc7, 0x01, 0x80, 0x5f, 0x00, 0x00, 0x41, 0x0f, 0xae, 0x11, 0xb8, 0x01,
+        0x00, 0x00, 0x00, 0xf2, 0x0f, 0x2a, 0xc8, 0x66, 0x0f, 0xef, 0xd2, 0xb8, 0x03, 0x00, 0x00,
+        0x00, 0xf2, 0x0f, 0x2a, 0xe0, 0x66, 0x0f, 0x28, 0xd9, 0xf2, 0x0f, 0x5e, 0xda, 0x66, 0x0f,
+        0x28, 0xe9, 0xf2, 0x0f, 0x5e, 0xec, 0xeb, 0xf6,
+    ];
+    /// `target.xml` numbers: xmm0 is 40, mxcsr 56.
+    const XMM5: usize = 45;
+    const MXCSR: usize = 56;
+    const ROUNDING_UP: u64 = 0x5f80;
+    const ROUNDING_DOWN: u64 = 0x3f80;
+    const PRECISION: u64 = 1 << 5;
+    const DIVIDE_BY_ZERO: u64 = 1 << 2;
+    let third = (1f64 / 3.0).to_bits();
+    for engine in every_engine() {
+        let (machine, mut client) = machine(&FLOAT_LOOP, 1, engine);
+        client.ask("?");
+        let run_for_a_while = |client: &mut Client| {
+            client.send("c");
+            std::thread::sleep(Duration::from_millis(50));
+            client.interrupt();
+            assert_eq!(client.recv(), "T02thread:1;", "{engine:?}");
+        };
+        run_for_a_while(&mut client);
+        assert_eq!(
+            client.register(MXCSR),
+            ROUNDING_UP | PRECISION | DIVIDE_BY_ZERO,
+            "{engine:?}"
+        );
+        let low = |client: &mut Client| {
+            // The interrupt may have come between the move and the division.
+            while client.register(XMM5) == 1f64.to_bits() {
+                client.ask("s");
+            }
+            client.register(XMM5)
+        };
+        assert_eq!(low(&mut client), third + 1, "{engine:?}");
+        let written = packet::to_hex(&(ROUNDING_DOWN as u32).to_le_bytes());
+        let written = String::from_utf8(written).unwrap();
+        assert_eq!(client.ask(&format!("P{MXCSR:x}={written}")), "OK");
+        run_for_a_while(&mut client);
+        assert_eq!(
+            client.register(MXCSR),
+            ROUNDING_DOWN | PRECISION,
+            "{engine:?}"
+        );
+        assert_eq!(low(&mut client), third, "{engine:?}");
+        drop(client);
+        finish(machine);
+    }
+}
+
 #[test]
 fn detaching_clears_the_breakpoints_and_the_machine_runs_to_its_end() {
     // mov rax, 1; cli; hlt: a dead machine powers off.

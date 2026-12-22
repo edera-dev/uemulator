@@ -8,11 +8,12 @@
 use crate::prelude::*;
 
 use crate::cpu::debug::{OP_SYSCALL, OP_SYSRET};
-use crate::cpu::decode::{CodeMode, Insn};
+use crate::cpu::decode::{CodeMode, Insn, NO_SEG};
 use crate::cpu::exception::{Exception, VECTOR_PAGE_FAULT};
 use crate::cpu::exec::OP_IRET;
 use crate::cpu::invlpgb::{MODRM_INVLPGB, MODRM_TLBSYNC};
-use crate::cpu::{Cpu, SEG_CS, SEG_FS, SEG_GS};
+use crate::cpu::modes::JitMode;
+use crate::cpu::{Cpu, SEG_CS, SEG_DS, SEG_ES, SEG_FS, SEG_GS, SEG_SS};
 #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
 use crate::cpu::{SEG_NON_SYSTEM, SEG_TYPE_READ_WRITE};
 
@@ -46,10 +47,27 @@ pub(crate) struct LoadResult {
     pub status: u64,
 }
 
+/// In test builds, that Rust code entered from a block runs with the host's own floating-point
+/// mode and not the one `arch_a64.rs`'s `arm_float_stub` sets for the guest. Every helper that is
+/// called disarmed asks, and `Cpu::step_block` after each run of blocks, so any test that runs
+/// generated code checks it.
+#[inline(always)]
+pub(crate) fn check_host_float_mode(_cpu: &Cpu) {
+    #[cfg(all(test, target_arch = "aarch64"))]
+    {
+        let control: u64;
+        // SAFETY: reads a register.
+        unsafe { core::arch::asm!("mrs {}, fpcr", out(reg) control, options(nomem, nostack)) };
+        assert!(!_cpu.host_float_armed, "Rust runs while armed");
+        assert_eq!(control, 0, "Rust runs with the guest's FPCR");
+    }
+}
+
 /// Runs one instruction through the interpreter. `insn` points into the owning `Block`.
 /// `rip` is set first because `Cpu::exec` computes the next rip from `cpu.rip`; on success exec
 /// leaves `cpu.rip` at the next instruction (or the branch target), so the caller stores nothing.
 pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u64 {
+    check_host_float_mode(cpu);
     cpu.rip = rip;
     if let Some(histogram) = cpu.helper_histogram.as_mut() {
         *histogram.entry(insn.histogram_key()).or_default() += 1;
@@ -98,14 +116,6 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
     };
     match result {
         Ok(()) => {
-            // x86 makes a locked instruction and `mfence` full barriers, but generated guest loads
-            // are `ldapr`, which an earlier release store or atomic does not order. Blocks add no
-            // barrier after a helper call, so the interpreter's own locked access and mfence end
-            // here in a `dmb ish` (see `Gen::load_acquire`). Not on the failure path: it leaves the block.
-            #[cfg(target_arch = "aarch64")]
-            if needs_full_barrier(insn) {
-                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            }
             // An instruction that set TF, RF, DR7 or DEBUGCTL hands the rest to `step_debug`:
             // generated code never checks for breakpoints. A rep string instruction that stopped
             // after a slice of its iterations (`Cpu::string_op`) left `rip` on itself for the run
@@ -133,18 +143,19 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
 /// JIT mode the block was compiled for (a segment load, a far transfer, a mode switch). Every
 /// instruction that can do that ends the block (`ends_block`) and returns to the run loop, which
 /// looks the next block up under the new mode; this is the safety net for one that was missed,
-/// and tests panic on it so the list gets fixed. 64-bit blocks need no net: the instructions
-/// that leave 64-bit mode have always ended blocks.
+/// and tests panic on it so the list gets fixed. 64-bit blocks need no net for that: the
+/// instructions that leave 64-bit mode have always ended blocks. In either mode ldmxcsr, fxrstor
+/// and xrstor end the block here when they change what `Cpu::code_tag` says of MXCSR.
 fn left_jit_mode(cpu: &Cpu, insn: &Insn) -> bool {
     if insn.mode == CodeMode::Long64 {
-        return false;
+        return cpu.left_float_blocks();
     }
-    let left = cpu.jit_mode().map(|mode| mode.code_tag()) != Some(cpu.jit_code_tag);
+    let left = cpu.jit_mode() != Some(JitMode::from_code_tag(cpu.jit_code_tag));
     #[cfg(test)]
     if left && !ends_block(insn) {
         panic!("{insn:?} left the JIT mode without ending its block");
     }
-    left
+    left || cpu.left_float_blocks()
 }
 
 /// `helper_exec` as the aarch64 blocks call it: `pair` is the `[*const Insn, page offset]`
@@ -207,12 +218,14 @@ pub(crate) extern "C" fn helper_materialize_flags(cpu: &mut Cpu, _unused: u64) -
 /// the instructions before it into `Cpu::icount`, which the virtual clock counts. Returns the
 /// TSC; `(cpu, u64) -> u64` like `helper_cond`.
 pub(crate) extern "C" fn helper_rdtsc(cpu: &mut Cpu, _unused: u64) -> u64 {
+    check_host_float_mode(cpu);
     cpu.tsc()
 }
 
 /// pause on a machine with more than one vCPU and no SVM guest running: what the interpreter
 /// does for it (`Cpu::pause_hint`), which may ask the block to end (`block_exit_requested`).
 pub(crate) extern "C" fn helper_pause(cpu: &mut Cpu, _unused: u64) -> u64 {
+    check_host_float_mode(cpu);
     cpu.pause_hint();
     0
 }
@@ -229,6 +242,7 @@ pub(crate) const STI_ENDS_BLOCK: u64 = 1;
 /// That needs the shadowed instruction to be in the block: in `sti; hlt`, an interrupt taken
 /// before the hlt is a wakeup lost.
 pub(crate) extern "C" fn helper_sti(cpu: &mut Cpu, ends_block: u64) -> u64 {
+    check_host_float_mode(cpu);
     cpu.eflags |= crate::cpu::flags::IF;
     if ends_block == STI_ENDS_BLOCK || cpu.block_exit_requested || !cpu.nothing_waits() {
         cpu.interrupt_shadow = true;
@@ -237,9 +251,18 @@ pub(crate) extern "C" fn helper_sti(cpu: &mut Cpu, ends_block: u64) -> u64 {
     0
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How often this thread's generated code came to Rust for a memory access.
+    pub(crate) static SLOW_ACCESSES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
 /// Runs a slow-path memory access with `Cpu::slow_access_insn` set by the thunk, and clears it
 /// afterwards so no later clock read sees it (`Cpu::now_ns`).
 fn slow_access<T>(cpu: &mut Cpu, access: impl FnOnce(&mut Cpu) -> T) -> T {
+    #[cfg(test)]
+    SLOW_ACCESSES.set(SLOW_ACCESSES.get() + 1);
+    check_host_float_mode(cpu);
     let result = access(cpu);
     cpu.slow_access_insn = 0;
     result
@@ -248,15 +271,46 @@ fn slow_access<T>(cpu: &mut Cpu, access: impl FnOnce(&mut Cpu) -> T) -> T {
 /// Largest linear address outside 64-bit mode.
 const LINEAR_MAX_32: u64 = 0xffff_ffff;
 
+/// The string instructions whose only operand is the destination.
+const STOS_AND_SCAS: [u16; 4] = [0xaa, 0xab, 0xae, 0xaf];
+
+/// What a slow-path access is for: an implicit stack access faults as #SS.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccessKind {
+    Operand,
+    Stack,
+}
+
 /// Outside 64-bit mode a flat segment's 4 GiB limit applies to every byte of an access, so one
-/// that starts below 4 GiB and runs past it is #GP(0) (`Cpu::segment_access`). Generated code
-/// never sees it: the access crosses a page, so it misses the TLB and lands here. Through SS the
-/// interpreter raises #SS(0) instead; the helper cannot tell (`docs/plans/42-legacy-jit.md`).
-fn within_4gib(cpu: &Cpu, linear_addr: u64, size: u64) -> Result<(), Exception> {
-    if !cpu.is_long64() && linear_addr.wrapping_add(size.max(1) - 1) > LINEAR_MAX_32 {
-        return Err(Exception::general_protection(0));
+/// that starts below 4 GiB and runs past it is #SS(0) through SS and #GP(0) through DS or ES
+/// (`Cpu::segment_access`). Generated code never sees it: the access crosses a page, so it misses
+/// the TLB and lands here. Which segment an operand is through takes decoding the instruction
+/// again, from `cpu.rip` as in `load_fault`. An FS or GS operand has had its limit checked by the
+/// generated code (`Gen::legacy_segment`): with a base it can run past the top of the linear
+/// addresses inside its segment, and goes on at 0. A string instruction's destination is through
+/// ES whatever the prefix; that of movs and cmps, which have a source too, never gets here
+/// (`Gen::legacy_string`).
+fn within_4gib(
+    cpu: &mut Cpu,
+    linear_addr: u64,
+    size: u64,
+    kind: AccessKind,
+) -> Result<(), Exception> {
+    if cpu.is_long64() || linear_addr.wrapping_add(size.max(1) - 1) <= LINEAR_MAX_32 {
+        return Ok(());
     }
-    Ok(())
+    let segment = match (kind, cpu.fetch_decode()) {
+        (AccessKind::Stack, _) => SEG_SS,
+        (AccessKind::Operand, Ok(insn)) if STOS_AND_SCAS.contains(&insn.op) => SEG_ES,
+        (AccessKind::Operand, Ok(insn)) if insn.seg != NO_SEG => insn.seg as usize,
+        (AccessKind::Operand, Ok(insn)) if insn.ss_default => SEG_SS,
+        (AccessKind::Operand, _) => SEG_DS,
+    };
+    match segment {
+        SEG_FS | SEG_GS => Ok(()),
+        SEG_SS => Err(Exception::stack_fault(0)),
+        _ => Err(Exception::general_protection(0)),
+    }
 }
 
 /// The exception a failed slow-path load reports. Every generator loads the memory operand of a
@@ -293,7 +347,7 @@ pub(crate) extern "C" fn helper_load(
 ) -> LoadResult {
     cpu.rip = rip;
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Operand)?;
         cpu.read(linear_addr, size as u8)
     }) {
         Ok(value) => LoadResult {
@@ -310,8 +364,8 @@ pub(crate) extern "C" fn helper_load(
     }
 }
 
-/// `helper_load` for the implicit stack accesses of push/pop/call/ret: a non-canonical address is
-/// #SS(0), not #GP(0) (`Cpu::read_stack`).
+/// `helper_load` for the implicit stack accesses of push/pop/call/ret: a non-canonical address, or
+/// a 32-bit slot across 4 GiB, is #SS(0), not #GP(0) (`Cpu::read_stack`).
 #[cfg(target_arch = "aarch64")]
 pub(crate) extern "C" fn helper_load_stack(
     cpu: &mut Cpu,
@@ -321,7 +375,7 @@ pub(crate) extern "C" fn helper_load_stack(
 ) -> LoadResult {
     cpu.rip = rip;
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Stack)?;
         cpu.read_stack(linear_addr, size as u8)
     }) {
         Ok(value) => LoadResult {
@@ -348,7 +402,7 @@ pub(crate) extern "C" fn helper_store_stack(
 ) -> u64 {
     cpu.rip = rip;
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Stack)?;
         cpu.write_stack(linear_addr, size as u8, value)
     }) {
         Ok(()) => STATUS_OK,
@@ -372,7 +426,7 @@ pub(crate) extern "C" fn helper_store(
 ) -> u64 {
     cpu.rip = rip;
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Operand)?;
         cpu.write(linear_addr, size as u8, value)
     }) {
         Ok(()) => STATUS_OK,
@@ -397,7 +451,7 @@ pub(crate) extern "C" fn helper_load_via_out(
     out: *mut u64,
 ) -> u64 {
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Operand)?;
         cpu.read(linear_addr, size as u8)
     }) {
         Ok(value) => {
@@ -420,7 +474,7 @@ pub(crate) extern "C" fn helper_load_stack_via_out(
     out: *mut u64,
 ) -> u64 {
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Stack)?;
         cpu.read_stack(linear_addr, size as u8)
     }) {
         Ok(value) => {
@@ -442,7 +496,7 @@ pub(crate) extern "C" fn helper_store_stack_x64(
     value: u64,
 ) -> u64 {
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Stack)?;
         cpu.write_stack(linear_addr, size as u8, value)
     }) {
         Ok(()) => STATUS_OK,
@@ -461,7 +515,7 @@ pub(crate) extern "C" fn helper_store_x64(
     value: u64,
 ) -> u64 {
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Operand)?;
         cpu.write(linear_addr, size as u8, value)
     }) {
         Ok(()) => STATUS_OK,
@@ -530,16 +584,6 @@ pub(crate) fn is_inline_terminator(insn: &Insn) -> bool {
         insn.op,
         0x70..=0x7f | 0x180..=0x18f | JRCXZ | 0xe9 | 0xeb | 0xe8 | 0xc3 | 0xc2
     ) || (insn.op == 0xff && matches!(insn.reg & 7, 2 | 4))
-}
-
-/// movs, cmps, stos, lods and scas: with a rep prefix they may stop part way (`helper_exec`).
-/// A locked instruction, `xchg` with memory (always locked) or `mfence`: the x86 instructions
-/// after which no later load may be satisfied before their stores are visible.
-#[cfg(target_arch = "aarch64")]
-fn needs_full_barrier(insn: &Insn) -> bool {
-    insn.lock
-        || (matches!(insn.op, 0x86 | 0x87) && insn.md != 3)
-        || (insn.op == 0x1ae && insn.md == 3 && insn.reg & 7 == 6)
 }
 
 /// `rep movs` and `rep stos` (F3 or F2: both repeat them) the generators run inline: 64-bit code
@@ -611,6 +655,7 @@ pub(crate) fn inline_long_string(insn: &Insn) -> bool {
         && !matches!(insn.seg as usize, SEG_FS | SEG_GS)
 }
 
+/// movs, cmps, stos, lods and scas: with a rep prefix they may stop part way (`helper_exec`).
 pub(crate) fn is_memory_string(insn: &Insn) -> bool {
     matches!(insn.op, 0xa4..=0xa7 | 0xaa..=0xaf)
 }
@@ -1013,8 +1058,44 @@ fn writes_all_flags(insn: &Insn) -> bool {
         0x84 | 0x85 | 0xa8 | 0xa9 => register_form,
         // group 3: /0 and /1 are test r/m,imm
         0xf6 | 0xf7 => register_form && insn.reg & 7 <= 1,
+        // shl, shr and sar by an immediate or 1; a count of zero after masking writes no flags
+        0xc0 | 0xc1 | 0xd0 | 0xd1 => {
+            // c0 is a byte shift with REX.W too, when `opsize` is 8.
+            let count_mask = if insn.op == 0xc1 && insn.opsize == 8 {
+                63
+            } else {
+                31
+            };
+            register_form && insn.reg & 7 >= 4 && (insn.op >= 0xd0 || insn.imm & count_mask != 0)
+        }
+        // popcnt (without F3 it is #UD); tzcnt, lzcnt, bsf and bsr
+        0x1b8 => register_form && insn.rep == 1,
+        0x1bc | 0x1bd => register_form && insn.rep < 2,
+        // imul r, r/m and imul r, r/m, imm
+        0x69 | 0x6b | 0x1af => register_form,
         _ => false,
     }
+}
+
+/// The condition codes, as a bit set, that jcc, setcc and cmovcc test on the flags instruction
+/// `index` leaves, up to the first instruction that is none of those or a move. A guide to what is
+/// worth having in the host flags, not a promise: a branch's target may test another.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn conditions_read(insns: &[Insn], index: usize) -> u16 {
+    let mut read = 0;
+    for insn in &insns[index + 1..] {
+        match insn.op {
+            0x70..=0x7f | 0x140..=0x14f | 0x180..=0x18f | 0x190..=0x19f => {
+                read |= 1 << (insn.op & 0xf);
+            }
+            0x50..=0x5f | 0x88..=0x8b | 0xc6 | 0xc7 | 0x1b6 | 0x1b7 | 0x1be | 0x1bf => {}
+            _ if leaves_flags_alone(insn) => {}
+            // Whatever is at the target.
+            0xe9 | 0xeb => return u16::MAX,
+            _ => break,
+        }
+    }
+    read
 }
 
 /// Register-only instructions that neither read nor write flags and cannot fault.
@@ -1355,7 +1436,7 @@ pub(crate) const PSHIFT_QUADWORD_IMMEDIATE: u16 = 0x173;
 ))]
 pub(crate) const MOVQ_STORE: u16 = 0x1d6;
 /// Bits of a byte mask (pmovmskb, a byte compare into an opmask) that one 128-bit lane gives.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) const LANE_BYTE_MASK_BITS: u32 = 16;
 
 /// `Some((shift, count))` for `66 0f 73 /2, /3, /6, /7 ib` on an xmm register: the forms
@@ -2058,8 +2139,8 @@ pub(crate) fn evex_form(insn: &Insn) -> Option<EvexForm> {
 
 /// `OPMASK_EXPANSION[log2][bits]`: eight bytes of a vector register whose `8 >> log2` elements of
 /// `1 << log2` bytes are all ones where the matching bit of `bits` is set, zero elsewhere.
-/// The generators turn the write mask of an element size into a vector mask half by half.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+/// The x86-64 generator turns the write mask of an element size into a vector mask half by half.
+#[cfg(target_arch = "x86_64")]
 pub(crate) static OPMASK_EXPANSION: [[u64; OPMASK_EXPANSION_ENTRIES]; 4] = {
     let mut table = [[0u64; OPMASK_EXPANSION_ENTRIES]; 4];
     let mut log2 = 0;
@@ -2088,12 +2169,12 @@ pub(crate) static OPMASK_EXPANSION: [[u64; OPMASK_EXPANSION_ENTRIES]; 4] = {
     }
     table
 };
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) const OPMASK_EXPANSION_ENTRIES: usize = 256;
 
 /// The statics generated code addresses directly, for the persistent cache's relocations
 /// (`arch::relocation_symbols`).
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn relocation_statics() -> impl Iterator<Item = u64> {
     OPMASK_EXPANSION.iter().map(|row| row.as_ptr() as u64)
 }

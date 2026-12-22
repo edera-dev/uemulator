@@ -225,6 +225,198 @@ fn round_trips_from_compatibility_mode_match_the_interpreter() {
     }
 }
 
+/// A call at one privilege level and the ret of its return address, from the same place on the
+/// stack, at the other: the page the call ran in is not executable there, which a return-ring
+/// landing (`Gen::return_landing`) does not look at. The rounds before the last link the landing.
+#[test]
+fn a_return_at_another_privilege_level_than_its_call_checks_the_page_again() {
+    const ROUNDS: u64 = 5;
+    const CR4_SMEP: u64 = 1 << 20;
+    const VECTOR_PF: u8 = 14;
+    // again: call f; add r10, 1; dec r8d; jnz again; ud2
+    // f: cmp r8d, 1; jne out; lea rax, [rsp]; push 0x2b; push rax; push 2; push 0x23; push rcx;
+    //    iretq; out: ret
+    const KERNEL_CALLS: &[u8] = &[
+        0xe8, 0x0b, 0x00, 0x00, 0x00, 0x49, 0x83, 0xc2, 0x01, 0x41, 0xff, 0xc8, 0x75, 0xf2, 0x0f,
+        0x0b, 0x41, 0x83, 0xf8, 0x01, 0x75, 0x0e, 0x48, 0x8d, 0x04, 0x24, 0x6a, 0x2b, 0x50, 0x6a,
+        0x02, 0x6a, 0x23, 0x51, 0x48, 0xcf, 0xc3,
+    ];
+    // The same with f: cmp r8d, 1; jne out; syscall; out: ret
+    const USER_CALLS: &[u8] = &[
+        0xe8, 0x0b, 0x00, 0x00, 0x00, 0x49, 0x83, 0xc2, 0x01, 0x41, 0xff, 0xc8, 0x75, 0xf2, 0x0f,
+        0x0b, 0x41, 0x83, 0xf8, 0x01, 0x75, 0x02, 0x0f, 0x05, 0xc3,
+    ];
+    const RET: &[u8] = &[0xc3];
+    const STACK: u64 = USER_PAGE + PAGE;
+    let run = |calls_from_kernel: bool, jit| {
+        let (user, kernel) = if calls_from_kernel {
+            (RET, KERNEL_CALLS)
+        } else {
+            (USER_CALLS, RET)
+        };
+        let mut h = rig(user, kernel, jit)?;
+        h.cpu.cr4 |= CR4_SMEP;
+        h.cpu.flush_tlb();
+        if calls_from_kernel {
+            enter_kernel(&mut h, RESERVED_ONE);
+        } else {
+            enter_user(&mut h);
+            h.cpu.gpr[R10] = 0;
+        }
+        h.cpu.gpr[RSP] = STACK;
+        h.cpu.gpr[R8] = ROUNDS;
+        let stop = h.run(1_000);
+        assert!(
+            matches!(
+                stop,
+                Stop::Fault {
+                    vector: VECTOR_PF,
+                    ..
+                }
+            ),
+            "calls from the kernel: {calls_from_kernel}, jit {jit}: {stop:?}"
+        );
+        assert_eq!(h.cpu.gpr[R10], ROUNDS - 1);
+        Some((stop, h.snapshot()))
+    };
+    for calls_from_kernel in [true, false] {
+        let interpreted = run(calls_from_kernel, false).unwrap();
+        if let Some(jitted) = run(calls_from_kernel, true) {
+            assert_eq!(jitted, interpreted);
+        }
+    }
+}
+
+/// A call in 64-bit mode and the ret of its return address in compatibility mode: the
+/// continuation is the same address and the same bytes, which mean something else there, and a
+/// return-ring landing leads to the block compiled for 64-bit mode.
+#[test]
+fn a_return_in_another_mode_than_its_call_runs_the_code_of_that_mode() {
+    // again: call f; inc rax (dec eax; inc eax in compatibility mode); dec ecx; jnz again; hlt
+    // f: cmp ecx, 1; jne out; push COMPAT_CS; lea rdx, [rip + out]; push rdx; lretq; out: ret
+    const CODE: &[u8] = &[
+        0xe8, 0x08, 0x00, 0x00, 0x00, 0x48, 0xff, 0xc0, 0xff, 0xc9, 0x75, 0xf4, 0xf4, 0x83, 0xf9,
+        0x01, 0x75, 0x0c, 0x6a, 0x58, 0x48, 0x8d, 0x15, 0x03, 0x00, 0x00, 0x00, 0x52, 0x48, 0xcb,
+        0xc3,
+    ];
+    const ROUNDS: u64 = 5;
+    // The return address goes to a multiple of 2 KiB: the ring counts 8-byte slots in one mode
+    // and 4-byte ones in the other, and only there do both find the same entry.
+    const STACK: u64 = STACK_TOP - 0x1000 + 8;
+    let run = |jit| {
+        let mut h = Harness::new(CODE);
+        if jit && !h.enable_jit() {
+            return None;
+        }
+        install_test_gdt(&mut h);
+        h.cpu.gpr[RSP] = STACK;
+        h.cpu.gpr[RAX] = 0;
+        h.cpu.gpr[RCX] = ROUNDS;
+        assert_eq!(h.run(1_000), Stop::Halted, "jit {jit}");
+        assert_eq!(h.cpu.gpr[RAX], ROUNDS - 1, "jit {jit}");
+        Some(h.snapshot())
+    };
+    let interpreted = run(false).unwrap();
+    if let Some(jitted) = run(true) {
+        assert_eq!(jitted, interpreted);
+    }
+}
+
+/// A callee that changes MXCSR's exception masks returns through the ring to a landing compiled
+/// for the old ones (`GUARDED_FLOAT_CODE_TAG`), linked by the rounds before. Code for unmasked
+/// exceptions has to run after they are unmasked: the multiplication of a signaling NaN faults.
+#[test]
+fn a_return_from_a_callee_that_changed_the_exception_masks_runs_the_code_for_the_new_ones() {
+    use crate::cpu::xsave::XCR0_SUPPORTED;
+    const CR4_OSFXSR: u64 = 1 << 9;
+    const CR4_OSXMMEXCPT: u64 = 1 << 10;
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    const VECTOR_XM: u8 = 19;
+    const MASKED: u32 = 0x1f80;
+    const INVALID_UNMASKED: u32 = 0x1f00;
+    const SIGNALING_NAN: u64 = 0x7ff0_0000_0000_0001;
+    const ROUNDS: u64 = 12;
+    /// The round whose callee changes the masks, counted down.
+    const CHANGING_ROUND: u64 = 3;
+    // mov ecx, 12; (an image to restore, with the new MXCSR in it)
+    // again: call f; movapd xmm1, xmm4; mulsd xmm1, xmm5; movsd [rbx+32], xmm1; add r10, 1;
+    //        dec ecx; jnz again; hlt
+    // f: cmp ecx, 3; jne out; (load the new MXCSR); movsd xmm5, [rbx+16]; out: ret
+    const CASES: [(&str, &[u8]); 3] = [
+        (
+            "ldmxcsr [rbx+4]",
+            &[
+                0xb9, 0x0c, 0x00, 0x00, 0x00, 0xe8, 0x16, 0x00, 0x00, 0x00, 0x66, 0x0f, 0x28, 0xcc,
+                0xf2, 0x0f, 0x59, 0xcd, 0xf2, 0x0f, 0x11, 0x4b, 0x20, 0x49, 0x83, 0xc2, 0x01, 0xff,
+                0xc9, 0x75, 0xe6, 0xf4, 0x83, 0xf9, 0x03, 0x75, 0x09, 0x0f, 0xae, 0x53, 0x04, 0xf2,
+                0x0f, 0x10, 0x6b, 0x10, 0xc3,
+            ],
+        ),
+        (
+            "fxrstor [rbx+64]",
+            &[
+                0xb9, 0x0c, 0x00, 0x00, 0x00, 0x0f, 0xae, 0x43, 0x40, 0x8b, 0x43, 0x04, 0x89, 0x43,
+                0x58, 0xe8, 0x16, 0x00, 0x00, 0x00, 0x66, 0x0f, 0x28, 0xcc, 0xf2, 0x0f, 0x59, 0xcd,
+                0xf2, 0x0f, 0x11, 0x4b, 0x20, 0x49, 0x83, 0xc2, 0x01, 0xff, 0xc9, 0x75, 0xe6, 0xf4,
+                0x83, 0xf9, 0x03, 0x75, 0x09, 0x0f, 0xae, 0x4b, 0x40, 0xf2, 0x0f, 0x10, 0x6b, 0x10,
+                0xc3,
+            ],
+        ),
+        (
+            "xrstor [rbx+64]",
+            &[
+                0xb9, 0x0c, 0x00, 0x00, 0x00, 0xb8, 0x02, 0x00, 0x00, 0x00, 0x31, 0xd2, 0x0f, 0xae,
+                0x63, 0x40, 0x8b, 0x7b, 0x04, 0x89, 0x7b, 0x58, 0xe8, 0x16, 0x00, 0x00, 0x00, 0x66,
+                0x0f, 0x28, 0xcc, 0xf2, 0x0f, 0x59, 0xcd, 0xf2, 0x0f, 0x11, 0x4b, 0x20, 0x49, 0x83,
+                0xc2, 0x01, 0xff, 0xc9, 0x75, 0xe6, 0xf4, 0x83, 0xf9, 0x03, 0x75, 0x09, 0x0f, 0xae,
+                0x6b, 0x40, 0xf2, 0x0f, 0x10, 0x6b, 0x10, 0xc3,
+            ],
+        ),
+    ];
+    for (name, code) in CASES {
+        for (before, after) in [(MASKED, INVALID_UNMASKED), (INVALID_UNMASKED, MASKED)] {
+            let run = |jit| {
+                let mut h = Harness::new(code);
+                if jit && !h.enable_jit() {
+                    return None;
+                }
+                h.cpu.cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE;
+                h.cpu.xcr0 = XCR0_SUPPORTED;
+                h.cpu.mxcsr = before;
+                h.cpu.gpr[RBX] = SCRATCH;
+                h.cpu.gpr[R10] = 0;
+                h.cpu.xmm[4] = (1f64 / 3.0).to_bits() as u128;
+                h.cpu.xmm[5] = 3.1f64.to_bits() as u128;
+                h.write_u64(SCRATCH, (after as u64) << 32);
+                h.write_u64(SCRATCH + 16, SIGNALING_NAN);
+                let stop = h.run(10_000);
+                Some((stop, h.snapshot()))
+            };
+            let case = format!("{name}, mxcsr {before:#x} then {after:#x}");
+            let interpreted = run(false).unwrap();
+            if after == MASKED {
+                assert_eq!(interpreted.0, Stop::Halted, "{case}");
+            } else {
+                assert!(
+                    matches!(
+                        interpreted.0,
+                        Stop::Fault {
+                            vector: VECTOR_XM,
+                            ..
+                        }
+                    ),
+                    "{case}: {:?}",
+                    interpreted.0
+                );
+                assert_eq!(interpreted.1.gpr[R10], ROUNDS - CHANGING_ROUND, "{case}");
+            }
+            if let Some(jitted) = run(true) {
+                assert_eq!(jitted, interpreted, "{case}");
+            }
+        }
+    }
+}
+
 /// Makes the 8259 master deliver IRQ 1 at `IRQ_VECTOR`, and raises it.
 const IRQ_VECTOR: u8 = 0x21;
 
@@ -369,6 +561,31 @@ fn sti_at_the_end_of_a_block_leaves_the_shadow_open() {
     assert_eq!(h.cpu.rip, CODE_BASE + leading_nops as u64 + 1);
     assert!(h.cpu.interrupt_shadow);
     assert!(!h.cpu.halted);
+}
+
+/// The same when the event deadline passes at the `sti`: the events it is there for include the
+/// timer interrupt the shadow holds back.
+#[test]
+fn a_deadline_passed_at_sti_does_not_close_the_shadow() {
+    // nop; sti; hlt
+    let code = [0x90, 0xfb, HLT];
+    let shadowed = CODE_BASE + 2;
+    for instructions_left in 0..=code.len() as u64 {
+        let mut h = Harness::new(&code);
+        if !h.enable_jit() {
+            return;
+        }
+        h.cpu.eflags = RESERVED_ONE;
+        h.cpu.next_event = h.cpu.icount + instructions_left;
+        h.cpu.icount += 1;
+        h.cpu.dispatch_step().unwrap();
+        assert!(
+            h.cpu.halted || h.cpu.rip == shadowed && h.cpu.interrupt_shadow,
+            "{instructions_left} left: stopped at {:#x}, shadow {}",
+            h.cpu.rip,
+            h.cpu.interrupt_shadow
+        );
+    }
 }
 
 #[test]

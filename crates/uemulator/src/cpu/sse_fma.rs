@@ -90,11 +90,16 @@ pub(super) fn soft_fused_lane(
     let product_sign = (x.sign != y.sign) != negate_product;
     let addend_sign = z.sign != (sign == FmaSign::Subtract);
     let product_is_infinite = x.kind == Kind::Infinity || y.kind == Kind::Infinity;
+    // An invalid operation hides a denormal operand's DE like a NaN operand does (SDM vol. 1,
+    // table 4-11: only the exceptions above "denormal operand" are reported). Only a fused
+    // operation can have both, its third operand being the denormal one.
     if (x.kind == Kind::Infinity && y.is_zero()) || (x.is_zero() && y.kind == Kind::Infinity) {
+        forget_denormal(env, before);
         return invalid(env, format);
     }
     if product_is_infinite {
         if z.kind == Kind::Infinity && addend_sign != product_sign {
+            forget_denormal(env, before);
             return invalid(env, format);
         }
         return format.infinity(product_sign);

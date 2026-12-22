@@ -91,7 +91,7 @@ impl Cpu {
     fn push_implicit(&mut self, sp: &mut u64, size: u8, value: u64) -> ExecResult<()> {
         let mask = self.stack_mask();
         *sp = sp.wrapping_sub(size as u64) & mask;
-        let linear = self.stack_linear(*sp)?;
+        let linear = self.stack_linear(*sp, size, true)?;
         self.write_sys(linear, size, value)
     }
 
@@ -103,7 +103,7 @@ impl Cpu {
             WORD_MASK
         };
         *sp = sp.wrapping_sub(size as u64) & mask;
-        if *sp + size as u64 - 1 > stack.limit as u64 {
+        if !stack.contains(*sp, size) {
             return Err(selector_fault(VECTOR_STACK_FAULT, stack.sel));
         }
         let linear = stack.base.wrapping_add(*sp) & DWORD_MASK;
@@ -365,8 +365,12 @@ impl Cpu {
         if !self.segments_are_protected() {
             if transfer == Transfer::Call {
                 let old_cs = self.seg[SEG_CS].sel as u64;
+                let saved = self.gpr[GPR_RSP];
                 self.push(size, old_cs)?;
-                self.push(size, return_eip & mask(size))?;
+                if let Err(error) = self.push(size, return_eip & mask(size)) {
+                    self.gpr[GPR_RSP] = saved;
+                    return Err(error);
+                }
             }
             let old = self.seg[SEG_CS];
             self.seg[SEG_CS] = Seg {
@@ -646,7 +650,7 @@ impl Cpu {
         let sp = self.stack_pointer();
         let stack_mask = self.stack_mask();
         let read = |cpu: &mut Cpu, at: u64, size: u8| -> ExecResult<u64> {
-            let linear = cpu.stack_linear(at & stack_mask)?;
+            let linear = cpu.stack_linear(at & stack_mask, size, false)?;
             cpu.read_stack(linear, size)
         };
         let offset = read(self, sp, size)?;
@@ -745,7 +749,7 @@ impl Cpu {
         let stack_mask = self.stack_mask();
         let sp = self.stack_pointer();
         let read = |cpu: &mut Cpu, at: u64, size: u8| -> ExecResult<u64> {
-            let linear = cpu.stack_linear(at & stack_mask)?;
+            let linear = cpu.stack_linear(at & stack_mask, size, false)?;
             cpu.read_stack(linear, size)
         };
         let step = size as u64;
@@ -862,7 +866,7 @@ impl Cpu {
     ) -> ExecResult<()> {
         let stack_mask = self.stack_mask();
         let read = |cpu: &mut Cpu, at: u64| -> ExecResult<u64> {
-            let linear = cpu.stack_linear(at & stack_mask)?;
+            let linear = cpu.stack_linear(at & stack_mask, 4, false)?;
             cpu.read_stack(linear, 4)
         };
         let new_esp = read(self, sp.wrapping_add(12))?;

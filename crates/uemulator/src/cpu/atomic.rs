@@ -8,8 +8,9 @@
 //!
 //! These take host addresses (the soft TLB's `addend` already produced one), so the caller has
 //! done the translation and the bounds check. Natural alignment is what makes an access a single
-//! host atomic; a misaligned one is split by the host anyway, so it is copied and fenced, which is
-//! as much as x86 promises for it.
+//! host atomic. x86 also promises one for a misaligned access that stays inside a quadword (AMD
+//! APM vol. 2, 7.3.2), which a single plain host access of the same width gives (on aarch64 with
+//! FEAT_LSE2), next to a fence for its order.
 
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
 
@@ -38,19 +39,38 @@ pub(crate) unsafe fn load(host: *const u8, size: u8) -> u64 {
     }
 }
 
-/// Reads exactly `size` (1 to 8) bytes, whatever the alignment. A page-straddling guest access
+/// Reads exactly `size` (1 to 8) bytes, whatever the alignment, at once if the host has a load of
+/// that size. A page-straddling guest access
 /// reaches `load` and `store` in pieces of any size up to 7; reading or writing a whole `u64`
 /// there would take in the neighbouring bytes.
 unsafe fn unaligned_load(host: *const u8, size: u8) -> u64 {
-    let mut bytes = [0u8; 8];
-    unsafe { core::ptr::copy_nonoverlapping(host, bytes.as_mut_ptr(), size as usize) };
-    u64::from_le_bytes(bytes)
+    unsafe {
+        match size {
+            2 => host.cast::<u16>().read_unaligned() as u64,
+            4 => host.cast::<u32>().read_unaligned() as u64,
+            8 => host.cast::<u64>().read_unaligned(),
+            _ => {
+                let mut bytes = [0u8; 8];
+                core::ptr::copy_nonoverlapping(host, bytes.as_mut_ptr(), size as usize);
+                u64::from_le_bytes(bytes)
+            }
+        }
+    }
 }
 
 /// The exact-width counterpart of `unaligned_load`.
 unsafe fn unaligned_store(host: *mut u8, size: u8, value: u64) {
-    let bytes = value.to_le_bytes();
-    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), host, size as usize) };
+    unsafe {
+        match size {
+            2 => host.cast::<u16>().write_unaligned(value as u16),
+            4 => host.cast::<u32>().write_unaligned(value as u32),
+            8 => host.cast::<u64>().write_unaligned(value),
+            _ => {
+                let bytes = value.to_le_bytes();
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), host, size as usize);
+            }
+        }
+    }
 }
 
 /// Stores the low `size` bytes of `value` at `host` with release ordering.
@@ -76,6 +96,84 @@ pub(crate) unsafe fn store(host: *mut u8, size: u8, value: u64) {
                 unaligned_store(host, size, value);
             }
         }
+    }
+}
+
+/// Loads 16 bytes with acquire ordering, at once where the host can: every aarch64 with FEAT_LSE2
+/// and every x86-64 with AVX does it for these instructions, which are also what the JIT's vector
+/// loads and stores use, so both see each other's whole. Elsewhere the halves may be two accesses.
+///
+/// # Safety
+/// `host` must point at 16-byte aligned, readable memory.
+#[inline]
+pub(crate) unsafe fn load_u128(host: *const u8) -> u128 {
+    // `asm!`, as the compiler may split a plain 16-byte copy.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let value: core::arch::aarch64::uint8x16_t;
+        core::arch::asm!(
+            "ldr {value:q}, [{host}]",
+            "dmb ishld",
+            value = out(vreg) value,
+            host = in(reg) host,
+            options(nostack, preserves_flags, readonly),
+        );
+        core::mem::transmute(value)
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        // xmm0 by name and through memory: the UEFI target is soft-float, where `asm!` takes no
+        // `xmm_reg` operand, though the processor has SSE2 on. Any call may clobber xmm0, so
+        // generated code never keeps a value in it across a helper.
+        let mut value = 0u128;
+        core::arch::asm!(
+            "movdqa xmm0, xmmword ptr [{host}]",
+            "movdqu xmmword ptr [{value}], xmm0",
+            value = in(reg) &mut value,
+            host = in(reg) host,
+            out("xmm0") _,
+            options(nostack, preserves_flags),
+        );
+        value
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    unsafe {
+        load(host, 8) as u128 | ((load(host.add(8), 8) as u128) << 64)
+    }
+}
+
+/// The release store that goes with `load_u128`.
+///
+/// # Safety
+/// `host` must point at 16-byte aligned, writable memory.
+#[inline]
+pub(crate) unsafe fn store_u128(host: *mut u8, value: u128) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let value: core::arch::aarch64::uint8x16_t = core::mem::transmute(value);
+        core::arch::asm!(
+            "dmb ish",
+            "str {value:q}, [{host}]",
+            value = in(vreg) value,
+            host = in(reg) host,
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!(
+            "movdqu xmm0, xmmword ptr [{value}]",
+            "movdqa xmmword ptr [{host}], xmm0",
+            value = in(reg) &value,
+            host = in(reg) host,
+            out("xmm0") _,
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    unsafe {
+        store(host, 8, value as u64);
+        store(host.add(8), 8, (value >> 64) as u64);
     }
 }
 
@@ -231,7 +329,6 @@ pub(crate) unsafe fn compare_exchange_u128(
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
 
     /// 16-byte aligned scratch memory.
     #[repr(align(16))]
@@ -371,38 +468,59 @@ mod tests {
         }
     }
 
+    /// The pattern a guest spin lock relies on: data written before a flag is visible to whoever
+    /// sees the flag. On an aarch64 host with plain loads or stores every form fails, which takes
+    /// the data and the flag in different cache lines: in one, an Apple core never showed it.
     #[test]
     fn message_passing_through_release_and_acquire_never_shows_stale_data() {
-        // The pattern a guest spin lock relies on: data written before a flag is visible to
-        // whoever sees the flag. On an aarch64 host with plain loads and stores this fails.
-        const ROUNDS: u64 = 200_000;
-        let memory = Arc::new(Aligned([0; 64]));
-        let address = memory.0.as_ptr() as usize;
-        let stop = Arc::new(AtomicBool::new(false));
-        let reader_stop = stop.clone();
-        let reader = std::thread::spawn(move || {
-            let host = address as *mut u8;
-            let mut seen = 0u64;
-            let mut violations = 0u64;
-            while !reader_stop.load(Ordering::Relaxed) {
-                let flag = unsafe { load(host.add(8), 8) };
-                let data = unsafe { load(host, 8) };
-                if data < flag {
-                    violations += 1;
+        const ROUNDS: u64 = 2_000_000;
+        const FLAG: usize = 0;
+        const DATA: usize = 0x200;
+        #[repr(align(1024))]
+        struct Lines([u8; 1024]);
+        type Load = unsafe fn(*const u8) -> u64;
+        type Store = unsafe fn(*mut u8, u64);
+        // Each at the offset from `FLAG` and `DATA` that makes it the form it is.
+        const FORMS: [(&str, Load, Store); 3] = [
+            (
+                "aligned",
+                |host| unsafe { load(host, 8) },
+                |host, value| unsafe { store(host, 8, value) },
+            ),
+            (
+                "misaligned",
+                |host| unsafe { load(host.add(1), 8) },
+                |host, value| unsafe { store(host.add(1), 8, value) },
+            ),
+            (
+                "16 bytes",
+                |host| unsafe { load_u128(host) as u64 },
+                |host, value| unsafe { store_u128(host, value as u128) },
+            ),
+        ];
+        for (form, load, store) in FORMS {
+            let memory = Arc::new(Lines([0; 1024]));
+            let address = memory.0.as_ptr() as usize;
+            let reader = std::thread::spawn(move || {
+                let host = address as *const u8;
+                let mut violations = 0u64;
+                loop {
+                    let flag = unsafe { load(host.wrapping_add(FLAG)) };
+                    let data = unsafe { load(host.wrapping_add(DATA)) };
+                    violations += (data < flag) as u64;
+                    if flag == ROUNDS {
+                        return violations;
+                    }
                 }
-                seen = seen.max(flag);
+            });
+            let host = address as *mut u8;
+            for round in 1..=ROUNDS {
+                unsafe {
+                    store(host.wrapping_add(DATA), round);
+                    store(host.wrapping_add(FLAG), round);
+                }
             }
-            (violations, seen)
-        });
-        let host = address as *mut u8;
-        for round in 1..=ROUNDS {
-            unsafe {
-                store(host, 8, round);
-                store(host.add(8), 8, round);
-            }
+            assert_eq!(reader.join().unwrap(), 0, "{form}");
         }
-        stop.store(true, Ordering::Relaxed);
-        let (violations, _) = reader.join().unwrap();
-        assert_eq!(violations, 0);
     }
 }

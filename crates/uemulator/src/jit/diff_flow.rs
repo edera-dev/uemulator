@@ -1138,7 +1138,7 @@ fn a_rep_movs_that_faults_inside_a_block_counts_what_ran() {
     );
 }
 
-/// Three hundred nested calls, deeper than the return stack's ring (`native::ReturnStack`):
+/// Three hundred nested calls, deeper than a return ring (`native::ReturnRings`):
 /// the innermost returns land through it, the outer ones find their entries overwritten and
 /// take the chain stub.
 #[test]
@@ -1152,7 +1152,7 @@ fn three_hundred_nested_calls_return_in_order() {
     assert_eq!(result.interpreter.cpu.gpr[0], 299);
 }
 
-/// Returns to addresses no call pushed, some matching an empty return-stack entry (rip 0) and
+/// Returns to addresses no call pushed, some matching an empty return-ring entry (rip 0) and
 /// some not canonical: whatever the ring holds, the ret must fault as the interpreter's does.
 #[test]
 fn returns_to_made_up_addresses_fault_like_the_interpreter() {
@@ -1188,7 +1188,7 @@ fn returns_to_made_up_addresses_fault_like_the_interpreter() {
     }
 }
 
-/// A call that ends on a page boundary: its return-stack landing links to a continuation on
+/// A call that ends on a page boundary: its return-ring landing links to a continuation on
 /// the next page. Twice round, so the second return finds the landing linked.
 #[test]
 fn a_call_whose_return_address_is_on_the_next_page() {

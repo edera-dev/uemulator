@@ -14,8 +14,8 @@
 //!   divide-by-zero cases (0/0, x/0, sqrt of a negative) are refused too.
 //! - Results are nonzero normal numbers above the smallest normal one, or zeros that are exact by
 //!   construction (a sum that cancels exactly, a product with a zero factor). So the host never
-//!   overflows, underflows or flushes, and FTZ, the underflow and overflow flags and the soft
-//!   engine's tininess simplification at the smallest normal (see `round_pack`) never come in.
+//!   overflows, underflows or flushes, and FTZ, the underflow and overflow flags and the question
+//!   of what is tiny at the smallest normal (see `round_pack`) never come in.
 //! - Rounding is round-to-nearest-even, the one mode every host gives Rust code (Rust assumes the
 //!   default floating-point environment: a host thread running with another mode or with
 //!   flush-to-zero is already undefined behavior for all Rust float code). Operations that cannot

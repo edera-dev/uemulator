@@ -3,11 +3,13 @@
 //! through `MachineConfig::poll`. UEFI and WebAssembly are such targets.
 //!
 //! Also defines `cfg(jit_stats)`: the `jit-stats` feature on a host with a JIT backend, which
-//! compiles the block transition counters into generated code (`src/jit/transitions.rs`).
+//! compiles the block transition counters into generated code (`src/jit/transitions.rs`), and
+//! `cfg(jit_profile)`, the `jit-profile` feature on aarch64 (`src/jit/profile.rs`).
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(freestanding)");
     println!("cargo:rustc-check-cfg=cfg(jit_stats)");
+    println!("cargo:rustc-check-cfg=cfg(jit_profile)");
     build_id();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -17,6 +19,10 @@ fn main() {
     let has_backend = matches!(arch.as_str(), "aarch64" | "x86_64" | "wasm32");
     if has_backend && std::env::var_os("CARGO_FEATURE_JIT_STATS").is_some() {
         println!("cargo:rustc-cfg=jit_stats");
+    }
+    if arch == "aarch64" && os != "uefi" && std::env::var_os("CARGO_FEATURE_JIT_PROFILE").is_some()
+    {
+        println!("cargo:rustc-cfg=jit_profile");
     }
 }
 

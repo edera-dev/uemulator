@@ -123,6 +123,8 @@ const REFRESH_TOGGLE_PERIOD_NS: u64 = 15085;
 
 /// xAPIC registers are 16 bytes apart; the offset within the 4 KiB page is at most 0xff0 + 0xf.
 const APIC_REGISTER_MASK: u64 = 0xff0;
+const APIC_REGISTER_LANE_MASK: u64 = 0xf;
+const DWORD_BYTES: u8 = 4;
 
 const NS_PER_SECOND: u64 = 1_000_000_000;
 const SECONDS_PER_MINUTE: u64 = 60;
@@ -464,6 +466,14 @@ fn size_mask(size: u8) -> u32 {
         0 => 0,
         1..=3 => (1u32 << (8 * size as u32)) - 1,
         _ => u32::MAX,
+    }
+}
+
+/// `size_mask` for a memory-mapped access, which is up to 8 bytes.
+fn mmio_size_mask(size: u8) -> u64 {
+    match size {
+        0..=7 => (1u64 << (8 * size as u32)) - 1,
+        _ => u64::MAX,
     }
 }
 
@@ -1483,8 +1493,28 @@ impl Devices {
         }
     }
 
-    /// None means no device decodes `phys_addr` and the caller treats it as unmapped.
+    /// None means no device decodes `phys_addr` and the caller treats it as unmapped. The value
+    /// has only the `size` bytes of the access: callers extend, compare and divide by it as it is,
+    /// and some devices answer with their whole register.
     pub fn mmio_read(&mut self, phys_addr: u64, size: u8) -> Option<u64> {
+        if size > DWORD_BYTES && self.has_dword_registers(phys_addr) {
+            let low = self.mmio_read(phys_addr, DWORD_BYTES)?;
+            let high = self.mmio_read(phys_addr + DWORD_BYTES as u64, size - DWORD_BYTES)?;
+            return Some(low | high << 32);
+        }
+        self.mmio_read_register(phys_addr, size)
+            .map(|value| value & mmio_size_mask(size))
+    }
+
+    /// Whether the device at `phys_addr` takes accesses of at most a dword: a wider one reaches it
+    /// as two, the lower first, as QEMU splits them (`access_with_adjusted_size`).
+    fn has_dword_registers(&self, phys_addr: u64) -> bool {
+        PciHost::ecam_decodes(phys_addr)
+            || TpmCrb::decodes(phys_addr)
+            || self.pci.has_dword_registers(phys_addr)
+    }
+
+    fn mmio_read_register(&mut self, phys_addr: u64, size: u8) -> Option<u64> {
         if let Some(vga) = self
             .vga
             .as_mut()
@@ -1499,7 +1529,13 @@ impl Devices {
         if self.lapic().mmio_decodes(phys_addr) {
             let offset = (phys_addr & APIC_REGISTER_MASK) as u32;
             let now = self.now_ns;
-            return Some(self.lapic_mut().read_register(offset, now).unwrap_or(0) as u64);
+            let register = self.lapic_mut().read_register(offset, now).unwrap_or(0) as u64;
+            // The SDM (vol. 3, 12.4.1) asks for aligned dword accesses and leaves narrower ones
+            // to the model. They get their bytes of the register here, as KVM's
+            // `kvm_lapic_reg_read` gives them (QEMU's `apic_mem_read` answers 0), and the
+            // reserved bytes 4 to 15 read as zero.
+            let lane = 8 * (phys_addr & APIC_REGISTER_LANE_MASK) as u32;
+            return Some(register.checked_shr(lane).unwrap_or(0));
         }
         self.device_work = true;
         if self.ioapic.decodes(phys_addr) {
@@ -1555,7 +1591,14 @@ impl Devices {
     }
 
     /// Returns false if no device decodes `phys_addr`.
+    /// The bits of `val` above `size` bytes are ignored: a store passes its whole source register.
     pub fn mmio_write(&mut self, phys_addr: u64, size: u8, val: u64, mem: &mut GuestMem) -> bool {
+        if size > DWORD_BYTES && self.has_dword_registers(phys_addr) {
+            let high_at = phys_addr + DWORD_BYTES as u64;
+            let low_taken = self.mmio_write(phys_addr, DWORD_BYTES, val, mem);
+            return self.mmio_write(high_at, size - DWORD_BYTES, val >> 32, mem) || low_taken;
+        }
+        let val = val & mmio_size_mask(size);
         if let Some(vga) = self
             .vga
             .as_mut()
@@ -1571,6 +1614,12 @@ impl Devices {
             return true;
         }
         if self.lapic().mmio_decodes(phys_addr) {
+            // A narrower or misaligned write is undefined (SDM vol. 3, 12.4.1). KVM's
+            // `apic_mmio_write` drops both and QEMU's `apic_mem_write` the narrower one; taking it
+            // as the register would clear the bytes it does not name.
+            if size < DWORD_BYTES || phys_addr & APIC_REGISTER_LANE_MASK != 0 {
+                return true;
+            }
             let offset = (phys_addr & APIC_REGISTER_MASK) as u32;
             if self
                 .apic_register_write(offset, val as u32, self.now_ns)
@@ -1976,6 +2025,8 @@ impl Devices {
     }
 }
 
+#[cfg(test)]
+mod mmio_width_tests;
 #[cfg(test)]
 mod smp_tests;
 #[cfg(test)]

@@ -185,7 +185,7 @@ impl Cpu {
             let mut sp = self.stack_pointer();
             let mask = self.stack_mask();
             sp = sp.wrapping_sub(4) & mask;
-            let linear = self.stack_linear(sp)?;
+            let linear = self.stack_linear(sp, 4, true)?;
             self.write_sys(linear, 4, code as u64)?;
             self.set_stack_pointer(sp);
         }

@@ -14,6 +14,8 @@ pub(crate) mod a64;
 mod arch;
 #[cfg(all(feature = "jit", target_arch = "aarch64"))]
 mod emit;
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+mod probe_groups;
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[path = "arch_x64.rs"]
@@ -63,8 +65,12 @@ mod lower;
 mod native;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod persist;
+#[cfg(jit_profile)]
+pub(crate) mod profile;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod reloc;
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+mod stack_run;
 #[cfg(all(
     feature = "jit",
     any(
@@ -101,6 +107,56 @@ pub(crate) use wasm::Jit;
 pub(crate) use wasm::JitStats;
 #[cfg(all(feature = "jit", target_arch = "wasm32"))]
 pub(crate) use wasm_persist::PersistentCache;
+
+/// Whether this host has FEAT_AFP and FEAT_FRINTTS, with which its floating point gives x86's
+/// results and exception flags (`emit/host_float.rs`). Rust's feature detection has no name for
+/// the first, so the OS is asked, once: every block entry needs the answer. A freestanding build
+/// says no and keeps the checked sequences.
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+pub(crate) fn host_has_afp() -> bool {
+    #[cfg(all(target_vendor = "apple", not(freestanding)))]
+    {
+        static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ANSWER.get_or_init(|| {
+            [c"hw.optional.arm.FEAT_AFP", c"hw.optional.arm.FEAT_FRINTTS"]
+                .iter()
+                .all(|name| {
+                    let mut value: libc::c_int = 0;
+                    let mut length = size_of::<libc::c_int>();
+                    // SAFETY: the name is NUL-terminated and `value` has the `length` bytes promised.
+                    let status = unsafe {
+                        libc::sysctlbyname(
+                            name.as_ptr(),
+                            (&raw mut value).cast(),
+                            &mut length,
+                            core::ptr::null_mut(),
+                            0,
+                        )
+                    };
+                    status == 0 && value == 1
+                })
+        })
+    }
+    #[cfg(all(target_os = "linux", not(freestanding)))]
+    {
+        // <asm/hwcap.h>
+        const HWCAP2_FRINT: libc::c_ulong = 1 << 8;
+        const HWCAP2_AFP: libc::c_ulong = 1 << 20;
+        const NEEDED: libc::c_ulong = HWCAP2_FRINT | HWCAP2_AFP;
+        static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // SAFETY: reads the auxiliary vector.
+        *ANSWER.get_or_init(|| unsafe { libc::getauxval(libc::AT_HWCAP2) } & NEEDED == NEEDED)
+    }
+    #[cfg(not(all(any(target_vendor = "apple", target_os = "linux"), not(freestanding))))]
+    {
+        false
+    }
+}
+
+#[cfg(all(test, not(all(feature = "jit", target_arch = "aarch64"))))]
+pub(crate) fn host_has_afp() -> bool {
+    false
+}
 
 /// Whether a writable+executable mapping can be created and run on this host.
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -242,7 +298,11 @@ mod diff_fuzz;
 #[cfg(test)]
 mod diff_hazards;
 #[cfg(test)]
+mod diff_host_float;
+#[cfg(test)]
 mod diff_lanes;
+#[cfg(test)]
+mod diff_probe_groups;
 #[cfg(test)]
 mod diff_regions;
 // The coverage check and the per-mode keying test need a real JIT.
@@ -253,15 +313,23 @@ mod diff_memory;
 #[cfg(test)]
 mod diff_misc;
 #[cfg(test)]
+mod diff_mmio;
+#[cfg(test)]
 mod diff_mov;
 #[cfg(test)]
 mod diff_paging;
 #[cfg(test)]
 mod diff_random;
 #[cfg(test)]
+mod diff_register_direct;
+#[cfg(test)]
 mod diff_registers;
 #[cfg(test)]
 mod diff_smc;
+#[cfg(test)]
+mod diff_smc_stores;
+#[cfg(test)]
+mod diff_stack;
 #[cfg(test)]
 mod diff_tests;
 #[cfg(all(test, feature = "jit"))]
@@ -346,6 +414,8 @@ mod stub {
         }
         #[cfg(test)]
         pub fn set_block_limit(&self, _limit: usize) {}
+        #[cfg(test)]
+        pub fn set_segment_limit(&self, _bytes: usize) {}
         #[cfg(test)]
         pub fn set_install_pause_micros(&self, _micros: u64) {}
         #[cfg(test)]

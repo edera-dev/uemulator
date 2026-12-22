@@ -19,6 +19,8 @@ mod debug_tests;
 pub(crate) mod decode;
 #[cfg(test)]
 mod dirty_tests;
+#[cfg(test)]
+mod displaced_tests;
 pub(crate) mod exception;
 pub(crate) mod exec;
 pub(crate) mod flags;
@@ -45,6 +47,10 @@ pub(crate) mod profile;
 mod protection;
 mod rdt;
 pub(crate) mod smp;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod smp_litmus;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod smp_stress;
 #[cfg(test)]
 mod smp_tests;
 mod sse;
@@ -320,8 +326,10 @@ pub(crate) struct DescriptorTable {
 /// constant would match some address (one past the canonical range included, which would then
 /// reach the host at `la + 0`).
 ///
-/// Both entries of a slot hold the same page or are empty: the per-slot bits (`tlb_global`,
-/// `tlb_large`, `tlb_needs_ac`) describe the slot, so a fill writes both from one walk.
+/// A fill writes both entries of a slot from one walk. The page it pushes out of the data entry
+/// moves to the slot's displaced entry (`TLB_DISPLACED_OFFSET`) and may change places with it
+/// later, so the entries of a slot can hold different pages. The per-slot bits (`tlb_global`,
+/// `tlb_large`, `tlb_needs_ac`) then stand for all of them, erring towards dropping more.
 ///
 /// The JIT's inline probes read the fields by `offset_of!` with a 16-byte stride; the aarch64
 /// one (`tlb_probe` in `jit/emit.rs`) loads `[tag, addend]` with one `ldp`, so they stay adjacent
@@ -472,15 +480,19 @@ pub(crate) const LARGE_PAGE_EMPTY: LargePage = LargePage {
 /// What `Cpu::tlb_view` shows for a kind of access the entry does not allow.
 #[cfg(test)]
 pub(crate) const TLB_TAG_INVALID: u64 = u64::MAX;
-/// Low bit of a data tag (`TlbEntry`) whose page is a shadow-stack page (`cet.rs`) of the TLB
+/// Rights bit of a data tag (`TlbEntry`) whose page is a shadow-stack page (`cet.rs`) of the TLB
 /// half's privilege, RAM-backed and holding no translated code. Ordinary stores compare the tag
 /// with a page-aligned address, which never has the bit, so they miss and walk into the #PF a
 /// read-only page gives; shadow-stack pushes and pops (including the JIT's inline `call` and
 /// `ret`) compare with the page plus this bit and skip the walk. Ordinary reads ignore it: a
 /// shadow-stack page is readable at the privilege that fills it.
-pub(crate) const TLB_TAG_SHADOW_STACK: u64 = 1;
-/// Low bit of a data tag whose page reads may use but stores may not.
-pub(crate) const TLB_TAG_READ_ONLY: u64 = 2;
+///
+/// Both rights bits are the top ones of the page offset: the aarch64 JIT finds a misaligned address
+/// with the same compare as a tag of another page (`Gen::probe_page`), whose mask covers the page
+/// and the low bits an aligned address has clear, and must miss these.
+pub(crate) const TLB_TAG_SHADOW_STACK: u64 = PAGE_SIZE >> 1;
+/// Rights bit of a data tag whose page reads may use but stores may not.
+pub(crate) const TLB_TAG_READ_ONLY: u64 = PAGE_SIZE >> 2;
 
 /// `Cpu::tlb_view`: the old three-tag shape of a slot, for tests.
 #[cfg(test)]
@@ -563,12 +575,25 @@ pub(crate) const TLB_INDEX_BITS: usize = 12;
 /// CPL change then only has to swap `tlb_active_base` instead of flushing.
 pub(crate) const TLB_ENTRIES_PER_MODE: usize = 1 << TLB_INDEX_BITS;
 /// Bytes from a slot's data entry to its exec entry in `Cpu::tlb`: each half is the data
-/// entries followed by the exec entries, so the offset is the same in both halves.
+/// entries, the exec entries and the displaced data entries, so the offsets are the same in both
+/// halves.
 pub(crate) const TLB_EXEC_OFFSET: usize = TLB_ENTRIES_PER_MODE * core::mem::size_of::<TlbEntry>();
-/// Bytes of one privilege's half of `Cpu::tlb`, data and exec entries.
-pub(crate) const TLB_HALF_BYTES: usize = 2 * TLB_EXEC_OFFSET;
-/// Entries in `Cpu::tlb`: data and exec, for each privilege.
-pub(crate) const TLB_LEN: usize = 4 * TLB_ENTRIES_PER_MODE;
+/// Bytes from a slot's data entry to its displaced one: the data entry another page last pushed
+/// out of the slot (`Cpu::fill_tlb`). The inline probes never look there, only what they miss to
+/// (`Cpu::displaced_hit`, and `arch_a64::thunk` without entering Rust). Without it, two pages in
+/// use at once whose numbers agree in the low 12 bits walked at every access: always so for the
+/// stack and libc's data of a small static-PIE or musl program with address randomization off
+/// (0x7fffffffe000 and 0x7ffff7ffe000), 377 million walks in one shell loop.
+pub(crate) const TLB_DISPLACED_OFFSET: usize = 2 * TLB_EXEC_OFFSET;
+/// Bytes of one privilege's half of `Cpu::tlb`.
+pub(crate) const TLB_HALF_BYTES: usize = 3 * TLB_EXEC_OFFSET;
+/// Entries in `Cpu::tlb`: data, exec and displaced data, for each privilege.
+pub(crate) const TLB_LEN: usize = 6 * TLB_ENTRIES_PER_MODE;
+/// How many accesses displaced entries serve in a row before one changes places with its slot's
+/// data entry. Of two pages in use at once one is then nearly always in the fast place, which
+/// swapping every time would not give, and a page in use pushed out by one that is not soon comes
+/// back.
+pub(crate) const TLB_DISPLACED_HITS_PER_SWAP: u64 = 32;
 
 /// A fresh `Cpu::tlb` (or SVM's parked one), every entry empty.
 pub(crate) fn empty_tlb() -> Vec<TlbEntry> {
@@ -636,9 +661,10 @@ pub(crate) struct Cpu {
     pub tlb_active_base: u64,
     /// Current privilege level; change it only through `set_cpl`.
     pub cpl: u8,
-    /// Set when a store hit a page holding translated code (`code_written`). Generated code
-    /// polls it after stores and `helper_exec` reports it, so the running block stops before it
-    /// can execute stale instructions; `step_block` clears it.
+    /// Set when a store hit a page holding translated code (`code_written`). Generated code asks
+    /// for it after stores (on aarch64 after those that took their slow path, through
+    /// `icount_limit`) and `helper_exec` reports it, so the running block stops before it can
+    /// execute stale instructions; `step_block` clears it.
     #[snapshot(skip)]
     pub block_exit_requested: bool,
     /// Whether `tlb_needs_ac` may have a bit set. Generated code reads it (inline `clac` and
@@ -646,13 +672,22 @@ pub(crate) struct Cpu {
     /// aarch64 `ldrb` offset.
     #[snapshot(skip)]
     pub tlb_holds_ac_translations: bool,
-    /// `shadow_stack_active()` as of entering the running chain of JIT blocks, which generated
-    /// near calls and returns test to decide whether to touch the shadow stack. `step_block`
-    /// sets it; within a chain it cannot go stale because everything that changes the answer
-    /// (a CPL change, mov to CR0/CR4, wrmsr, VMRUN, #VMEXIT) ends the block through the run loop.
-    /// A byte the generated code reads with one load, rather than CR4, CPL and U_CET/S_CET.
+    /// `shadow_stack_active()` as of entering the running chain of JIT blocks, which near calls and
+    /// returns generated for x86-64 and WebAssembly test to decide whether to touch the shadow
+    /// stack (aarch64 has separate blocks, `code_tag`). `step_block` sets it; within a chain it
+    /// cannot go stale because everything that changes the answer (a CPL change, mov to CR0/CR4,
+    /// wrmsr, VMRUN, #VMEXIT) ends the block through the run loop. A byte the generated code reads
+    /// with one load, rather than CR4, CPL and U_CET/S_CET.
     #[snapshot(skip)]
     pub shadow_stack_on: bool,
+    /// Generated code has put the guest's floating-point mode in the host's FPCR and lets FPSR
+    /// collect the guest's exception flags (`jit/arch_a64.rs`, `arm_float_stub`): `mxcsr` lacks
+    /// the flags raised since. Never set while Rust runs, except in the few helpers named there.
+    #[snapshot(skip)]
+    pub host_float_armed: bool,
+    /// The host's own FPCR, to put back when `host_float_armed` goes.
+    #[snapshot(skip)]
+    pub host_fpcr: u64,
     /// Instructions the JIT already added to `icount` in the middle of a block, before
     /// rdtsc/port I/O, so those read an up-to-date clock. `step_block` subtracts it from the
     /// block's total.
@@ -670,18 +705,27 @@ pub(crate) struct Cpu {
     /// emitted slow path, cleared by the helper (`jit/helpers.rs`).
     #[snapshot(skip)]
     pub slow_access_insn: u64,
-    /// `JitMode::code_tag` of the mode the running chain of JIT blocks was compiled for, set by
-    /// `step_block`. Blocks of different modes at the same physical address are different blocks
+    /// `Cpu::code_tag` of the running chain of JIT blocks, set by `step_block` and `may_chain`.
+    /// Blocks of different modes at the same physical address are different blocks
     /// (`jit/blocks.rs`, `BlockKey`); within a chain the mode cannot change, because everything
     /// that changes it ends the block through the run loop (`docs/plans/42-legacy-jit.md`) or
     /// asks `may_chain`.
     #[snapshot(skip)]
     pub jit_code_tag: u64,
+    /// Test knob: the blocks a host without FEAT_AFP runs, on one that has it.
+    #[cfg(test)]
+    #[snapshot(skip)]
+    pub test_guarded_float: bool,
     /// `ram_base - jit_code_tag`, wrapping: what the chain stubs subtract from a host address to
     /// get the tagged physical address their jump cache entries hold. The tag sits far above any
     /// physical address, so subtracting it is ORing it in, and the stub pays nothing for modes.
     #[snapshot(skip)]
     pub chain_phys_bias: u64,
+    /// The return ring generated calls and rets use (`jit::native::ReturnRings`), set by
+    /// `set_code_tag`.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    #[snapshot(skip)]
+    pub return_ring: u64,
     /// Indexed by `SEG_*`.
     pub seg: [Seg; 6],
     pub gdtr: DescriptorTable,
@@ -747,6 +791,11 @@ pub(crate) struct Cpu {
     pub tlb_shootdown_epoch: u64,
     #[snapshot(skip)]
     pub tlb_shootdown_seen: u64,
+    /// INVLPGBs that dropped translations of this vCPU, its own and those of others. Whatever
+    /// waits for other vCPUs between a translation and its use compares this: once the sender's
+    /// TLBSYNC is done the old page may be anything.
+    #[snapshot(skip)]
+    pub shootdowns_taken: u64,
     /// MSRs that are only stored: a read returns the last write and writes are accepted.
     /// An MSR that is neither handled in `rdmsr`/`wrmsr` nor listed here raises #GP, which
     /// the kernel's `rdmsr_safe` probing depends on. Seeded in `Cpu::new`.
@@ -817,11 +866,15 @@ pub(crate) struct Cpu {
     /// Host address of `ram[0]`.
     #[snapshot(skip)]
     pub ram_base: u64,
-    /// Two halves, supervisor then user, each `TLB_ENTRIES_PER_MODE` data entries and as many exec
-    /// entries (`TlbEntry`, `TLB_EXEC_OFFSET`). Fixed size, so its address is stable for
-    /// `tlb_active_base`. Indexed through `tlb_data_index`/`tlb_exec_index` by slot.
+    /// Two halves, supervisor then user, each `TLB_ENTRIES_PER_MODE` data entries, as many exec
+    /// entries and as many displaced data entries (`TlbEntry`, `TLB_EXEC_OFFSET`,
+    /// `TLB_DISPLACED_OFFSET`). Fixed size, so its address is stable for `tlb_active_base`.
+    /// Indexed through `tlb_data_index`/`tlb_exec_index`/`tlb_displaced_index` by slot.
     #[snapshot(skip)]
     pub tlb: Vec<TlbEntry>,
+    /// Hits on displaced entries left until one is swapped (`TLB_DISPLACED_HITS_PER_SWAP`).
+    #[snapshot(skip)]
+    pub tlb_displaced_hits_left: u64,
     /// One bit per `tlb` slot that may hold something: `flush_tlb` empties only those, since a
     /// guest flushes thousands of times a second (every CR3 write) and fills only a few hundred
     /// slots in between. Every fill must set its bit, or a flush leaves that entry behind; it
@@ -904,6 +957,14 @@ pub(crate) struct Cpu {
     /// `icount` at which `service_events` runs next.
     #[snapshot(skip)]
     pub next_event: u64,
+    /// The `icount` at which running generated code stops: `next_event`, or one below
+    /// any count once `block_exit_requested`. Its count register is relative to this, and it is worked out again
+    /// each time Rust returns to generated code (`arch_a64::reload_pinned`), so whoever changes
+    /// either of those two on the vCPU's own thread need not know. Nothing changes them from
+    /// another thread; that goes through `attention`.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    #[snapshot(skip)]
+    pub icount_limit: u64,
     /// Host time before which `service_events` leaves the devices alone (`MIN_DEVICE_TICK_NS`).
     /// Per CPU even when time-sharing: each CPU ticking on its own turn only ticks more often.
     #[snapshot(skip)]
@@ -992,6 +1053,13 @@ pub(crate) struct Cpu {
     /// This vCPU is inside `with_exclusive`; a nested request runs in place.
     #[snapshot(skip)]
     pub in_exclusive: bool,
+    /// Set while the native JIT's code runs, helpers it calls included.
+    #[snapshot(skip)]
+    pub in_generated_code: bool,
+    /// Translations went while `jit` was away, as it is in `step_block` while it translates and
+    /// may wait for another vCPU's INVLPGB: the return rings must go once it is back.
+    #[snapshot(skip)]
+    pub returns_outdated: bool,
     /// Large leaves behind the soft TLB (see `LargePage`): 2 MiB ones at `large_page_slot`,
     /// 1 GiB ones round robin from `giant_page_next` after them. Near the end of the struct:
     /// generated code never reads it, and the fields it does read must stay within their short
@@ -1261,6 +1329,7 @@ impl Cpu {
             debug: Default::default(),
             tlb_shootdown_epoch: 0,
             tlb_shootdown_seen: 0,
+            shootdowns_taken: 0,
             msr_misc: [
                 (MSR_UCODE_REV, UCODE_REV_TURIN),
                 (mca::MSR_HWCR, HWCR_INITIAL),
@@ -1301,6 +1370,7 @@ impl Cpu {
             devices_waiting_as_of: None,
             ram,
             tlb: empty_tlb(),
+            tlb_displaced_hits_left: TLB_DISPLACED_HITS_PER_SWAP,
             tlb_filled: vec![0; TLB_FILLED_WORDS],
             tlb_global: vec![0; TLB_FILLED_WORDS],
             tlb_large: vec![0; TLB_FILLED_WORDS],
@@ -1336,6 +1406,8 @@ impl Cpu {
             time_divisor: 1,
             time_carry: 0,
             next_event: 0,
+            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            icount_limit: 0,
             next_device_tick_ns: 0,
             stop,
             log,
@@ -1359,10 +1431,18 @@ impl Cpu {
             invalidation_seen: 0,
             pause_count: 0,
             in_exclusive: false,
+            in_generated_code: false,
+            returns_outdated: false,
             block_exit_requested: false,
+            #[cfg(test)]
+            test_guarded_float: false,
             jit_code_tag: 0,
+            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            return_ring: 0,
             chain_phys_bias: 0,
             shadow_stack_on: false,
+            host_float_armed: false,
+            host_fpcr: 0,
             prepaid_icount: 0,
             region_skipped: 0,
             slow_access_insn: 0,
@@ -1433,9 +1513,9 @@ impl Cpu {
     /// Whether generated code may go on at `rip` without the run loop after an instruction that
     /// can change the privilege level, the flags and the address space (`jit::helpers::
     /// chains_after`): blocks chain (the lockstep verifier's do not), the JIT still runs this
-    /// code, in the mode its return stack and `chain_phys_bias` were set up for, and
+    /// code, in the mode its return ring and `chain_phys_bias` were set up for, and
     /// `nothing_waits`. Sets the shadow-stack switch for the new privilege level, which
-    /// `step_block` otherwise latches per entry.
+    /// `step_block` otherwise latches per entry, and moves to the blocks compiled for it.
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub(crate) fn may_chain(&mut self) -> bool {
         if self.block_exit_requested
@@ -1455,10 +1535,12 @@ impl Cpu {
         }
         self.eflags &= !flags::RF;
         let goes_on = self.uses_jit()
-            && self.jit_mode().map(|mode| mode.code_tag()) == Some(self.jit_code_tag)
+            && self.jit_mode() == Some(modes::JitMode::from_code_tag(self.jit_code_tag))
             && self.nothing_waits();
         if goes_on {
             self.shadow_stack_on = self.shadow_stack_active();
+            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            self.set_code_tag(self.code_tag());
         } else {
             self.eflags |= resume;
         }
@@ -2141,6 +2223,10 @@ impl Cpu {
         {
             s += &crate::jit::transitions::report(&self.jit_transitions);
         }
+        #[cfg(jit_profile)]
+        if let Some(jit) = &self.jit {
+            s += &jit.profile_report();
+        }
         if let Some(histogram) = &self.svm_exit_histogram {
             let mut counts: Vec<_> = histogram.iter().collect();
             counts.sort_by_key(|&(_, count)| core::cmp::Reverse(*count));
@@ -2593,6 +2679,7 @@ mod cpu_tests {
             assert_eq!(core::mem::offset_of!(TlbEntry, tag), 0);
             assert_eq!(core::mem::offset_of!(TlbEntry, addend), 8);
             assert_eq!(TLB_EXEC_OFFSET, 0x10000);
+            assert_eq!(TLB_DISPLACED_OFFSET, 0x20000);
         }
 
         #[test]

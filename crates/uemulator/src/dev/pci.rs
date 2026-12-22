@@ -1393,6 +1393,21 @@ impl PciHost {
         self.usb.as_ref().and_then(EhciFunction::next_deadline)
     }
 
+    /// Whether `phys_addr` is one of the emulated functions' dword registers. NVMe has qword ones
+    /// too, and a passed-through device's accesses go to it as they are.
+    pub fn has_dword_registers(&self, phys_addr: u64) -> bool {
+        self.funcs
+            .iter()
+            .any(|f| f.bar0_offset(phys_addr).is_some())
+            || self.usb.iter().any(|f| f.decodes(phys_addr).is_some())
+            || self.ahci.iter().any(|f| f.decodes(phys_addr).is_some())
+            || self.e1000e.iter().any(|f| f.decodes(phys_addr).is_some())
+            || self
+                .nvme
+                .iter()
+                .any(|f| f.decodes(phys_addr).is_some_and(Nvme::is_msix))
+    }
+
     /// None if no BAR decodes `phys_addr`.
     pub fn mmio_read(&mut self, phys_addr: u64, size: u8) -> Option<u32> {
         self.find_by_address(phys_addr)

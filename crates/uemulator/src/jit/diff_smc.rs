@@ -235,6 +235,43 @@ fn movsb_into_the_next_instruction_executes_the_new_byte() {
     assert_eq!(result.interpreter.cpu.gpr[RBX], 0x1111_1177);
 }
 
+/// The block is left after the store that patched it, from the store's slow path, which must
+/// finish the instruction first: flags, index registers and all.
+#[test]
+fn a_store_that_patches_the_next_instruction_finishes_before_the_block_is_left() {
+    // lea rdi, [rip + target + 1]; mov eax, 0x7fffffff; mov ecx, 3
+    const START: [u8; 17] = [
+        0x48, 0x8d, 0x3d, 0, 0, 0, 0, 0xb8, 0xff, 0xff, 0xff, 0x7f, 0xb9, 0x03, 0x00, 0x00, 0x00,
+    ];
+    const LEA_LENGTH: usize = 7;
+    // target: mov ebx, 0x11111111; pushfq; pop rdx; hlt
+    const TARGET: [u8; 8] = [0xbb, 0x11, 0x11, 0x11, 0x11, 0x9c, 0x5a, 0xf4];
+    const STORES: [&[u8]; 12] = [
+        &[0x01, 0x07],             // add [rdi], eax
+        &[0x28, 0x07],             // sub [rdi], al
+        &[0x66, 0x31, 0x07],       // xor [rdi], ax
+        &[0xff, 0x07],             // inc dword ptr [rdi]
+        &[0xf7, 0x1f],             // neg dword ptr [rdi]
+        &[0xf6, 0x17],             // not byte ptr [rdi]
+        &[0xd3, 0x27],             // shl dword ptr [rdi], cl
+        &[0x0f, 0xc1, 0x07],       // xadd [rdi], eax
+        &[0x0f, 0x94, 0x07],       // sete [rdi]
+        &[0xab],                   // stosd
+        &[0x0f, 0xba, 0x2f, 0x02], // bts dword ptr [rdi], 2
+        &[0x89, 0x0f],             // mov [rdi], ecx
+    ];
+    for store in STORES {
+        let mut code = [&START, store, &TARGET[..]].concat();
+        code[3] = (START.len() - LEA_LENGTH + store.len() + 1) as u8;
+        code.extend([0xf4; 8]);
+        let result = check_with(&code, seed_registers_and_memory);
+        assert_ne!(
+            result.interpreter.cpu.gpr[RBX], OLD_IMMEDIATE,
+            "{store:02x?}"
+        );
+    }
+}
+
 #[test]
 fn a_store_patching_an_instruction_two_ahead_in_the_same_block_takes_effect() {
     let result = check(&PATCH_THE_INSTRUCTION_AFTER_NEXT);
@@ -274,7 +311,7 @@ fn patching_a_function_with_an_inline_store_runs_the_new_body_the_second_time() 
 }
 
 /// The call's link to f is a forward one within the page, which skips f's entry checks
-/// (`LinkSite::unchecked`): the push that rewrites f must still keep the stale f from running.
+/// (`LinkSite::entry`): the push that rewrites f must still keep the stale f from running.
 #[test]
 fn a_call_whose_push_rewrites_its_linked_target_runs_the_new_bytes() {
     let result = check(&CALL_PUSHES_ONTO_ITS_TARGET);
@@ -467,4 +504,18 @@ fn a_store_still_invalidates_translated_blocks_after_the_decode_cache_was_flushe
     h.cpu.halted = false;
     assert_eq!(h.run(100), Stop::Halted);
     assert_eq!(h.cpu.gpr[RAX], 2);
+}
+
+/// At the start of a machine `icount` is below zero after a jump over more instructions than have
+/// run, until the block pays for them. The exit a store asks for must be seen all the same.
+#[test]
+fn a_store_into_its_own_block_right_after_a_skipped_region_runs_the_new_bytes() {
+    // cmp ecx, ecx; je over; 8 * nop; over: mov byte [rip + patched + 1], 2;
+    // patched: mov ebx, 1; hlt
+    const CODE: [u8; 25] = [
+        0x39, 0xc9, 0x74, 0x08, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xc6, 0x05, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0xbb, 0x01, 0x00, 0x00, 0x00, 0xf4,
+    ];
+    let result = check(&CODE);
+    assert_eq!(result.interpreter.cpu.gpr[RBX], 2);
 }
