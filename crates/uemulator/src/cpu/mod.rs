@@ -925,8 +925,8 @@ pub(crate) struct Cpu {
     /// `icount` at which `service_events` runs next.
     #[snapshot(skip)]
     pub next_event: u64,
-    /// The `icount` at which running generated code stops: `next_event`, or 0 once
-    /// `block_exit_requested`. Its count register is relative to this, and it is worked out again
+    /// The `icount` at which running generated code stops: `next_event`, or one below
+    /// any count once `block_exit_requested`. Its count register is relative to this, and it is worked out again
     /// each time Rust returns to generated code (`arch_a64::reload_pinned`), so whoever changes
     /// either of those two on the vCPU's own thread need not know. Nothing changes them from
     /// another thread; that goes through `attention`.

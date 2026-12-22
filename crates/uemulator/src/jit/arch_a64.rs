@@ -64,6 +64,11 @@ const ICOUNT_LIMIT_OFFSET: u32 = offset_of!(Cpu, icount_limit) as u32;
 /// instructions, and with both below it the sign of `ICOUNT` says which is larger, for a
 /// `next_event` of `u64::MAX` too.
 const ICOUNT_LIMIT_BITS: u32 = 62;
+/// `Cpu::icount_limit` once the block was asked to leave: minus 2^62, below any count. Not 0,
+/// which a count can be below in the first block or two of a vCPU: a jump inside a block takes
+/// what it skipped off the count before the block pays for what ran
+/// (`emit::Gen::enter_join`), and then a store into the block's own code would not end it.
+const ICOUNT_LIMIT_EXIT_REQUESTED: u64 = (1u64 << ICOUNT_LIMIT_BITS).wrapping_neg();
 /// `Cpu::gpr` is the first field, so `stp`/`ldp` (offsets up to 504) reach its slots.
 const _: () = assert!(offset_of!(Cpu, gpr) + GPR_BYTES * PINNED_HOSTS.len() <= 504);
 
@@ -108,7 +113,9 @@ fn reload_pinned(asm: &mut Asm) {
     asm.ldr(ICOUNT, CPU, ICOUNT_OFFSET);
     assert!(asm.and_imm(LIMIT, LIMIT, (1 << ICOUNT_LIMIT_BITS) - 1, true));
     asm.cmp_imm(EXIT_REQUESTED, 0, false);
-    asm.csel(LIMIT, LIMIT, a64::XZR, a64::EQ);
+    // Leaves the host flags alone.
+    asm.mov_imm(EXIT_REQUESTED, ICOUNT_LIMIT_EXIT_REQUESTED);
+    asm.csel(LIMIT, LIMIT, EXIT_REQUESTED, a64::EQ);
     asm.str(LIMIT, CPU, ICOUNT_LIMIT_OFFSET);
     asm.sub(ICOUNT, ICOUNT, LIMIT, true);
     for (first, second, offset) in pinned_pairs() {

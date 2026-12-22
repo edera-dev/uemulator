@@ -4,7 +4,7 @@
 //! cache, with the flags, `icount` and the clock compared with the interpreter after each.
 
 use super::diff_tests::*;
-use crate::testkit::Harness;
+use crate::testkit::{Harness, RBX};
 
 /// CR4.OSFXSR, which SSE instructions need.
 const CR4_OSFXSR: u64 = 1 << 9;
@@ -249,4 +249,19 @@ fn deferred_flag_records_the_ways_in_disagree_on_are_stored_on_each() {
         0x01, 0xd0, 0x4c, 0x8b, 0x1b, 0x73, 0x03, 0x49, 0x89, 0xca, 0x4d, 0x01, 0xc9, 0xff, 0xc9,
         0x75, 0xe5, 0xf4,
     ]);
+}
+
+/// The count of a CPU that starts at 0 is below zero between a jump over more instructions than
+/// have run and the block's exit, here one through an exception.
+#[test]
+fn a_fault_after_a_skipped_region_at_the_start_counts_only_what_ran() {
+    // cmp ecx, ecx; je over; 8 * nop; over: mov eax, [rbx]
+    const CODE: [u8; 14] = [
+        0x39, 0xc9, 0x74, 0x08, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x8b, 0x03,
+    ];
+    const VECTOR_GP: u8 = 13;
+    const NON_CANONICAL: u64 = 1 << 63;
+    let setup = |harness: &mut Harness| harness.cpu.gpr[RBX] = NON_CANONICAL;
+    let result = check_stop_with(&CODE, setup, fault(VECTOR_GP, Some(0)));
+    assert_eq!(result.interpreter.cpu.icount, 3);
 }

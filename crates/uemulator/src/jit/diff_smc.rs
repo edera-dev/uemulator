@@ -505,3 +505,17 @@ fn a_store_still_invalidates_translated_blocks_after_the_decode_cache_was_flushe
     assert_eq!(h.run(100), Stop::Halted);
     assert_eq!(h.cpu.gpr[RAX], 2);
 }
+
+/// At the start of a machine `icount` is below zero after a jump over more instructions than have
+/// run, until the block pays for them. The exit a store asks for must be seen all the same.
+#[test]
+fn a_store_into_its_own_block_right_after_a_skipped_region_runs_the_new_bytes() {
+    // cmp ecx, ecx; je over; 8 * nop; over: mov byte [rip + patched + 1], 2;
+    // patched: mov ebx, 1; hlt
+    const CODE: [u8; 25] = [
+        0x39, 0xc9, 0x74, 0x08, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xc6, 0x05, 0x01,
+        0x00, 0x00, 0x00, 0x02, 0xbb, 0x01, 0x00, 0x00, 0x00, 0xf4,
+    ];
+    let result = check(&CODE);
+    assert_eq!(result.interpreter.cpu.gpr[RBX], 2);
+}
