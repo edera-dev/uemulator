@@ -32,6 +32,7 @@ use crate::cpu::test_support::{FOUR_MIB, LegacyTables, PTE_P, PTE_U, PTE_W};
 use crate::cpu::xsave::{XCR0_AVX512, XCR0_SUPPORTED};
 use crate::cpu::{SEG_FS, SEG_GS};
 use crate::testkit::*;
+use std::collections::VecDeque;
 
 const PAGE: u64 = 4096;
 const PTE_ACCESSED: u64 = 1 << 5;
@@ -102,9 +103,14 @@ struct Config {
     ordered: bool,
     /// Mostly instructions that write, keep or read flags (`Generator::flag_instruction`).
     flags: bool,
+    /// Many of the vector instructions come as sequences the generators know as a whole
+    /// (`Generator::sequence`).
+    sequences: bool,
 }
 
-const CONFIGS: [Config; 10] = {
+/// A (configuration, seed) names a program in reports: add configurations at the end, and draw
+/// nothing more from the random numbers of the ones there are.
+const CONFIGS: [Config; 12] = {
     const PLAIN: Config = Config {
         legacy: false,
         smap: false,
@@ -114,6 +120,7 @@ const CONFIGS: [Config; 10] = {
         floats: false,
         ordered: false,
         flags: false,
+        sequences: false,
     };
     [
         PLAIN,
@@ -161,6 +168,18 @@ const CONFIGS: [Config; 10] = {
             legacy: true,
             vectors: true,
             floats: true,
+            ..PLAIN
+        },
+        Config {
+            vectors: true,
+            sequences: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            legacy: true,
+            vectors: true,
+            sequences: true,
             ..PLAIN
         },
     ]
@@ -354,6 +373,19 @@ struct Generator<'a> {
     config: Config,
     roles: Roles,
     probe: &'a mut Probe,
+    /// What is left of a sequence, for the next items.
+    pending: VecDeque<Step>,
+    /// The item with the last `Step::LoopStart`.
+    loop_start: usize,
+}
+
+/// An item of a sequence (`Generator::sequence`).
+enum Step {
+    Code(Vec<u8>),
+    /// The first instruction of a loop.
+    LoopStart(Vec<u8>),
+    /// `jnz` to it.
+    LoopEnd,
 }
 
 /// An interpreter that says whether an encoding is an instruction.
@@ -437,6 +469,8 @@ impl Generator<'_> {
             config,
             roles,
             probe,
+            pending: VecDeque::new(),
+            loop_start: 0,
         }
     }
 
@@ -1046,6 +1080,182 @@ impl Generator<'_> {
         code
     }
 
+    /// `[prefix] [REX] 0f opcode modrm [immediate]` between xmm registers.
+    fn between_xmm(
+        &self,
+        prefix: Option<u8>,
+        opcode: &[u8],
+        reg: u8,
+        rm: u8,
+        immediate: Option<u8>,
+    ) -> Vec<u8> {
+        let mut code: Vec<u8> = prefix.into_iter().collect();
+        let rex = 0x40 | (reg >> 3) << 2 | rm >> 3;
+        if rex != 0x40 {
+            code.push(rex);
+        }
+        code.push(0x0f);
+        code.extend(opcode);
+        code.push(0xc0 | (reg & 7) << 3 | rm & 7);
+        code.extend(immediate);
+        code
+    }
+
+    /// The two registers of a hash state: nearly always two different ones other than xmm0, the
+    /// implicit operand of `sha256rnds2`.
+    fn hash_state(&mut self) -> (u8, u8) {
+        loop {
+            let pair = (self.vector_register(), self.vector_register());
+            if (pair.0 != pair.1 && pair.0 != 0 && pair.1 != 0) || self.chance(5) {
+                return pair;
+            }
+        }
+    }
+
+    /// An instruction found between the rounds of a hash: message schedule work and moves, on
+    /// any registers, the state's among them.
+    fn schedule_step(&mut self) -> Vec<u8> {
+        let (reg, rm) = (self.vector_register(), self.vector_register());
+        let immediate = 4 * self.rng.below(4) as u8;
+        match self.rng.below(12) {
+            0 | 1 => self.between_xmm(None, &[0x38, 0xcc], reg, rm, None), // sha256msg1
+            2 | 3 => self.between_xmm(None, &[0x38, 0xcd], reg, rm, None), // sha256msg2
+            4 => self.between_xmm(None, &[0x38, 0xc9], reg, rm, None),     // sha1msg1
+            5 => self.between_xmm(None, &[0x38, 0xca], reg, rm, None),     // sha1msg2
+            6 => self.between_xmm(Some(0x66), &[0x3a, 0x0f], reg, rm, Some(immediate)), // palignr
+            7 => self.between_xmm(Some(0x66), &[0x6f], reg, rm, None),     // movdqa
+            8 => self.between_xmm(Some(0x66), &[0xfe], reg, rm, None),     // paddd
+            9 => self.between_xmm(Some(0x66), &[0xfe], 0, rm, None),       // the next words
+            10 => self
+                .legacy_encoded(&[0xf3], &[0x0f, 0x6f], reg, 0, 100) // movdqu load
+                .unwrap_or_else(|| vec![0x90]),
+            _ => self
+                .legacy_encoded(&[0xf3], &[0x0f, 0x7f], reg, 0, 100) // movdqu store
+                .unwrap_or_else(|| vec![0x90]),
+        }
+    }
+
+    fn schedule_steps(&mut self, steps: &mut Vec<Vec<u8>>, percent: u64) {
+        while self.chance(percent) {
+            let step = self.schedule_step();
+            steps.push(step);
+        }
+    }
+
+    fn sha256_rounds(&mut self, (cdgh, abef): (u8, u8)) -> Vec<u8> {
+        const ROUNDS: [u8; 2] = [0x38, 0xcb];
+        if self.chance(6)
+            && let Some(from_memory) =
+                self.legacy_encoded(&[], &[0x0f, ROUNDS[0], ROUNDS[1]], cdgh, 0, 100)
+        {
+            return from_memory;
+        }
+        self.between_xmm(None, &ROUNDS, cdgh, abef, None)
+    }
+
+    /// Four rounds at a time of SHA-256 or SHA-1, on two states in any order: the pairs of
+    /// `sha256rnds2` around a `pshufd` that the aarch64 generator computes at once, the state it
+    /// keeps from one pair to the next, and everything that comes close.
+    fn hash(&mut self) -> Vec<Vec<u8>> {
+        const PSHUFD: [u8; 1] = [0x70];
+        const HIGH_HALF_DOWN: u8 = 0x0e;
+        let sha1 = self.chance(25);
+        let states = [self.hash_state(), self.hash_state()];
+        let mut steps = Vec::new();
+        for _ in 0..1 + self.rng.below(5) {
+            let (first, second) = match self.rng.below(10) {
+                0..=4 => states[0],
+                5..=7 => states[1],
+                8 => (states[0].1, states[0].0),
+                _ => self.hash_state(),
+            };
+            if sha1 {
+                // sha1nexte e, message; sha1rnds4 abcd, e, function
+                let message = self.vector_register();
+                let function = self.rng.below(4) as u8;
+                steps.push(self.between_xmm(None, &[0x38, 0xc8], second, message, None));
+                self.schedule_steps(&mut steps, 20);
+                steps.push(self.between_xmm(None, &[0x3a, 0xcc], first, second, Some(function)));
+                self.schedule_steps(&mut steps, 40);
+                continue;
+            }
+            steps.push(self.sha256_rounds((first, second)));
+            self.schedule_steps(&mut steps, 20);
+            let order = if self.chance(92) {
+                HIGH_HALF_DOWN
+            } else {
+                self.rng.next() as u8
+            };
+            steps.push(self.between_xmm(Some(0x66), &PSHUFD, 0, 0, Some(order)));
+            self.schedule_steps(&mut steps, 20);
+            let after = if self.chance(90) {
+                (second, first)
+            } else {
+                self.hash_state()
+            };
+            steps.push(self.sha256_rounds(after));
+            self.schedule_steps(&mut steps, 35);
+        }
+        steps
+    }
+
+    /// The steps of something the generators know as a whole: rounds of a hash, or a loop with
+    /// vector registers, which `emit::Gen::vector_loop` compiles twice.
+    fn sequence(&mut self) -> VecDeque<Step> {
+        const MOST_ROUNDS: u64 = 6;
+        if self.chance(60) {
+            return self.hash().into_iter().map(Step::Code).collect();
+        }
+        let mut body = if self.chance(20) {
+            self.hash()
+        } else {
+            Vec::new()
+        };
+        for _ in 0..1 + self.rng.below(6) {
+            if self.chance(15) {
+                // pxor of a register with itself: a lane known to be zero.
+                let zeroed = self.vector_register();
+                body.push(self.between_xmm(Some(0x66), &[0xef], zeroed, zeroed, None));
+            } else if let Some(bytes) = self.vector() {
+                body.push(bytes);
+            }
+        }
+        let counter = *self.rng.pick(&self.roles.data);
+        let rex = (counter >= 8).then_some(0x41);
+        let set: Vec<u8> = rex.into_iter().chain([0xb8 | counter & 7]).collect();
+        let rounds = 1 + self.rng.below(MOST_ROUNDS) as u32;
+        // dec r32
+        body.push(rex.into_iter().chain([0xff, 0xc8 | counter & 7]).collect());
+        let mut body = body.into_iter();
+        let mut steps = VecDeque::from([Step::Code([&set[..], &rounds.to_le_bytes()].concat())]);
+        steps.extend(body.next().map(Step::LoopStart));
+        steps.extend(body.map(Step::Code));
+        steps.push_back(Step::LoopEnd);
+        steps
+    }
+
+    /// The next item of a sequence, now and then with something else between two of them.
+    fn sequence_item(&mut self, index: usize) -> Option<Item> {
+        if self.pending.is_empty() && self.chance(25) {
+            self.pending = self.sequence();
+        }
+        if self.pending.is_empty() || self.chance(8) {
+            return None;
+        }
+        Some(match self.pending.pop_front()? {
+            Step::Code(bytes) => Item::Raw(bytes),
+            Step::LoopStart(bytes) => {
+                self.loop_start = index;
+                Item::Raw(bytes)
+            }
+            Step::LoopEnd => Item::Jcc {
+                condition: 5,
+                target: self.loop_start,
+                near: false,
+            },
+        })
+    }
+
     fn instruction(&mut self) -> Vec<u8> {
         loop {
             let choice = self.rng.below(100);
@@ -1103,6 +1313,15 @@ impl Generator<'_> {
         } else {
             0
         };
+        if self.config.sequences {
+            if index == start {
+                // Not from one function into the next.
+                self.pending.clear();
+            }
+            if let Some(item) = self.sequence_item(index) {
+                return item;
+            }
+        }
         let ahead = |generator: &mut Self, reach: u64| {
             (index + 1 + generator.rng.below(reach) as usize).min(end)
         };
@@ -1996,6 +2215,8 @@ fuzz_tests! {
     vector_programs_under_smap_with_shadow_stacks => 7,
     float_programs_at_both_privileges => 8,
     flat_32_bit_float_programs => 9,
+    programs_of_vector_sequences_at_both_privileges => 10,
+    flat_32_bit_programs_of_vector_sequences => 11,
 }
 
 #[test]
@@ -2033,8 +2254,8 @@ fn programs_of_flag_instructions_without_bit_count_instructions() {
 
 /// Runs until `UEMULATOR_FUZZ_SECONDS` have passed, from `UEMULATOR_FUZZ_SEED` on (in millions),
 /// printing every failure; `UEMULATOR_FUZZ_CONFIG` keeps to one of `CONFIGS`, and
-/// `UEMULATOR_FUZZ_ORDERED=1` and `UEMULATOR_FUZZ_FLAGS=1` set `Config::ordered` and
-/// `Config::flags` in all of them. `UEMULATOR_FUZZ_WITHOUT_CSSC=1` is for
+/// `UEMULATOR_FUZZ_ORDERED=1`, `UEMULATOR_FUZZ_FLAGS=1` and `UEMULATOR_FUZZ_SEQUENCES=1` set
+/// `Config::ordered`, `Config::flags` and, where there are vectors, `Config::sequences`. `UEMULATOR_FUZZ_WITHOUT_CSSC=1` is for
 /// `without_bit_count_instructions`.
 #[test]
 #[ignore = "runs for as long as UEMULATOR_FUZZ_SECONDS says"]
@@ -2055,6 +2276,7 @@ fn run_hunt() {
     let only: Option<usize> = setting("UEMULATOR_FUZZ_CONFIG").map(|config: u64| config as usize);
     let ordered = setting("UEMULATOR_FUZZ_ORDERED").is_some_and(|value| value != 0);
     let flags = setting("UEMULATOR_FUZZ_FLAGS").is_some_and(|value| value != 0);
+    let sequences = setting("UEMULATOR_FUZZ_SEQUENCES").is_some_and(|value| value != 0);
     let mut seed = setting("UEMULATOR_FUZZ_SEED").unwrap_or(0) * SEEDS_PER_START;
     let _guard = super::serialize_jit_tests();
     let started = std::time::Instant::now();
@@ -2066,6 +2288,7 @@ fn run_hunt() {
             let config = Config {
                 ordered,
                 flags,
+                sequences: config.sequences || (sequences && config.vectors),
                 ..config
             };
             if only.is_some_and(|only| only != index) {
