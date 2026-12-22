@@ -8092,7 +8092,9 @@ impl<'a> Gen<'a> {
     fn bextr(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
         let (start, length, cleared) = (ADDRESS, SCRATCH_A, SCRATCH_B);
         let mut value = self.bmi_source(insn, next_rip, insn_index, rip);
-        if insn.opsize != 8 && value != 0 {
+        // The shift below is 64 bits wide. Only a load has cleared the upper half: a register
+        // read is raw, in x0 too, which is where one that is not pinned arrives.
+        if insn.opsize != 8 && insn.md == MODRM_MOD_REGISTER {
             self.asm.uxtw(0, value);
             value = 0;
         }

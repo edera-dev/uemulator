@@ -209,6 +209,7 @@ fn lea_into_its_own_operands() {
                     }
                 }
                 code.push(HLT);
+                check_with(&code, seed_dirty_upper_halves);
                 check_with(&code, seed_registers_and_memory);
             }
         }
@@ -228,6 +229,7 @@ fn moves_between_every_pair_of_registers() {
                 code.extend(op.between(RSP_REGISTER + 1, src));
                 code.extend(FLAGS_TO_R8);
                 code.push(HLT);
+                check_with(&code, seed_dirty_upper_halves);
                 check_with(&code, seed_registers_and_memory);
             }
         }
@@ -423,6 +425,23 @@ fn seed_small_values(harness: &mut Harness) {
     }
 }
 
+/// Every operand has bits above 31 that a 32-bit instruction must ignore, whichever register it is
+/// in: a register read is raw, both from a host register and from `Cpu`. The low bits are bextr
+/// and bzhi controls whose fields reach past bit 31, and bit 31 is set.
+fn seed_dirty_upper_halves(harness: &mut Harness) {
+    seed_registers_and_memory(harness);
+    for (register, low) in [
+        (0, 0x8000_2004u64),
+        (1, 0x9000_3005),
+        (2, 0xa000_4001),
+        (3, 0xb000_1f08),
+        (9, 0xc000_1810),
+        (13, 0xd000_ff1f),
+    ] {
+        harness.cpu.gpr[register] = 0xdead_beef_0000_0000 | low;
+    }
+}
+
 /// Runs `op` after an add whose flag record names `named`, then stores every register it may have
 /// written and the flags.
 #[track_caller]
@@ -433,6 +452,7 @@ fn check_after_a_record_of(named: u8, op: &[u8]) {
     code.push(HLT);
     check_with(&code, seed_registers_and_memory);
     check_with(&code, seed_small_values);
+    check_with(&code, seed_dirty_upper_halves);
 }
 
 #[test]
@@ -753,6 +773,70 @@ fn a_shared_probe_does_not_outlive_a_direct_write_of_its_base() {
                     harness.cpu.gpr[base as usize] = harness.cpu.gpr[RDI_REGISTER as usize] + 0x80;
                 };
                 check_orderings(&code, setup, Stop::Halted);
+            }
+        }
+    }
+}
+
+/// bextr works in 64 bits, so its 32-bit form must clear the upper half of a register source: one
+/// in a host register, one in `Cpu` (which arrives in a scratch register, as a loaded one does)
+/// and memory, where there is nothing to clear.
+#[test]
+fn a_32_bit_bextr_ignores_the_upper_half_of_its_source() {
+    const BEXTR: VexForm = vex(2, 0, 0xf7);
+    const CONTROL: u8 = 1;
+    let sources = (0..16)
+        .filter(|&register| register != RSP_REGISTER && register != CONTROL)
+        .map(Operand::Register)
+        .chain([at(RDI_REGISTER, 0x18)]);
+    for source in sources {
+        for dst in REGISTERS {
+            for (start, length) in [
+                (0, 32),
+                (0, 33),
+                (0, 64),
+                (1, 31),
+                (1, 32),
+                (16, 24),
+                (31, 2),
+                (31, 0xff),
+                (32, 8),
+            ] {
+                let mut code = BEXTR.encode(false, dst, CONTROL, source);
+                code.extend(MOV_STORE_64.encode(dst, at(RDI_REGISTER, 0x100)));
+                code.extend(FLAGS_TO_R8);
+                code.push(HLT);
+                check_with(&code, |harness| {
+                    seed_registers_and_memory(harness);
+                    if let Operand::Register(register) = source
+                        && register != RDI_REGISTER
+                    {
+                        harness.cpu.gpr[register as usize] = 0xffff_ffff_0000_0000;
+                    }
+                    harness.cpu.gpr[CONTROL as usize] = length << 8 | start;
+                });
+            }
+        }
+    }
+}
+
+/// The two-operand arithmetic, whose flag record keeps the raw operand, and cmov: the other
+/// 32-bit forms that read registers with something above bit 31.
+#[test]
+fn arithmetic_and_cmov_ignore_the_upper_half_of_a_32_bit_operand() {
+    // add, or, and, sub, xor, cmp, test
+    const ARITHMETIC: [u8; 7] = [0x01, 0x09, 0x21, 0x29, 0x31, 0x39, 0x85];
+    const CONDITIONS: u8 = 16;
+    for first in REGISTERS {
+        for second in REGISTERS {
+            let source = Operand::Register(second);
+            for opcode in ARITHMETIC {
+                let opcode: &'static [u8] = Box::leak(Box::new([opcode]));
+                check_after_a_record_of(first, &form(&[], false, opcode).encode(first, source));
+            }
+            for condition in 0..CONDITIONS {
+                let opcode: &'static [u8] = Box::leak(Box::new([0x0f, 0x40 | condition]));
+                check_after_a_record_of(first, &form(&[], false, opcode).encode(first, source));
             }
         }
     }
