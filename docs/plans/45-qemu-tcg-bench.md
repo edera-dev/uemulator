@@ -497,3 +497,4 @@ Steps 1 and 2 and the first item of step 3 are round 3.
 | 3 | 2026-12-17 | de7902a + round 3 | 11.1.4 | rorx, bare string ops, VEX vpshufb, large-page and page-table caches, dead rotate flags, XSAVES init optimization: every row ahead of QEMU |
 | 4 | 2026-12-18 | c2aa7db | 8.2.2 (Ubuntu) | x86-64 Linux host and backend, with a native column: four scalar rows tie or lose to QEMU, floating point 20x off native |
 | 5 | 2026-12-18 | c2aa7db + #54–#69 merged | 8.2.2 (Ubuntu) | the JIT work of plans 46–48 and round 16: every row ahead of QEMU but sequential reads (a tie), and that row 0.81x of main |
+| (none) | 2026-12-21 | 2efb7d0 | not run | uemulator against itself only, on an M5 Max (`ab.py`, round 17 of 20-jit-perf.md): cpu-fp 2.35x, sha256 2.30x, mem-read 2.14x of 8a82ccd, the rest 0.96x to 1.12x |

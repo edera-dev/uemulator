@@ -631,7 +631,7 @@ What is left, by measured cost:
 - **EVEX `vfmadd213ps` with a memory operand: about 6% of vec-avx512.** It still reaches the interpreter, once per kernel call.
 - **The remaining flag helpers.** `flags::compute` and `helper_cond` are still 2-3% of the shell rows: conditions after add/sub records other than the inline ones.
 - **The kernel paths, each a few hundred thousand per row.** `iretq`, `syscall`/`sysret`, `invlpg`, XSAVES/XRSTORS and `rdfsbase` still go through `helper_exec`. Together they are under 1% of any row here.
-- **`sha256rnds2` on aarch64.** It still calls the helper: aarch64's `sha256h`/`sha256h2` do four rounds where x86 does two, so a lowering would have to fuse OpenSSL's `rnds2; pshufd; rnds2`.
+- `sha256rnds2` on aarch64: done in round 17.
 - **The inline rotate merge on WebAssembly.**
 
 Everything else on these rows is block transitions and the soft-TLB probe, which plans 46 and 47 address.
@@ -640,3 +640,36 @@ Testing notes for this host:
 
 - The aarch64 backend's tests run under qemu-user. Build with `--target aarch64-unknown-linux-gnu`, `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc` and `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max"`. This is slow, but it executes the generated aarch64 code.
 - The WebAssembly corpus does not complete in one Node 22 process here, on main too: the heap runs out in `jit::diff_alu`, and Node sometimes segfaults at exit after the last test passed. Running it in batches of exact test names, and judging each test by its own `... ok` line, works around both.
+
+## Round 17: the instruction count, scalar float, SHA-256 and the kernel paths, on aarch64 (2026-12-21)
+
+Host: M5 Max, quiet (load 2.5 to 5 after the first minutes). `hack/perf/tcg/ab.py`, five interleaved rounds, main at 8a82ccd against 2efb7d0. Ranges are 5 to 19% on most rows; memset (42%) and boot (30%) spread wider in the new build.
+
+| Row | main | new | |
+|---|---:|---:|---:|
+| cpu-fp | 1.23 s | 0.52 s | 2.35x |
+| openssl-sha256 | 1.42 s | 0.62 s | 2.30x |
+| mem-read | 1.40 s | 0.65 s | 2.14x |
+| shell-fork-exec | 0.74 s | 0.66 s | 1.12x |
+| mem-memset | 0.49 s | 0.44 s | 1.10x |
+| gzip-compress | 2.14 s | 2.22 s | 0.96x |
+| the other 15 | | | 0.97x to 1.08x |
+
+Only the first three are well outside the spread between rounds; the kernel paths and memset have cycle counts behind them (below and plan 23, round 5).
+
+What changed:
+
+- **`Cpu::icount` lives in x29 while aarch64 block code runs.** In memory it was a load, add and store in every block, one dependency chain the M5 forwards late: mem-read ran at about 7.6 cycles per iteration against 3.4 outside the emulator. mem-read was no regression: c2aa7db was as slow. A sampling profiler that stops a thread in block code finds no callers any more. x86-64 has no register to spare.
+- **Scalar float on aarch64 checks each value once** and handles a clear precision flag inline (plan 39).
+- **`sha256rnds2` uses the host's four-round instructions**, computing the next pair's result ahead when the block goes on to it (plan 39).
+- **`syscall`, `sysret`, `iretq`, `sti`, `mov cr3`, `invlpg` and CR8 stay in generated code** (plan 23, round 5).
+- **The chain stubs enter blocks that straddle a page**, after checking the second page's mapping: run-loop entries on shell-builtins fell from 5.1M to 2.1M, its time by little.
+- **`rep stos` fills a page at a time on Apple silicon.** The multi-page fills of PR 62 cost 12% more cycles there (14 rounds); other hosts keep them.
+
+Looked at and not done:
+
+- One exit check instead of two at block entries (plan 46): the upper bound was 1.6% fewer host instructions on shell-builtins and 2.5% on cpu-int.
+- x87 does not bound shell-text: a third cheaper helper calls took 1.5% off its instructions.
+- A link-entry miss at the deadline gives back its pre-charge, so the run loop runs one more block before it services the event.
+
+`jit/diff_fuzz.rs` came out of the same round: random programs with control flow, faults and code changes, JIT against interpreter (plan 08).

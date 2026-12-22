@@ -165,6 +165,19 @@ Four vCPUs, base c61ec9d against the finished change, interleaved boots, 5 round
 
 On a quieter host, before the flush worker was added, 3 rounds gave 41,248 against 95,232 (one job, 2.3x; the queue per vCPU alone gave 85,936) and 79,600 against 191,248 (four jobs, 2.4x). With a udisk image, 2 rounds: random write with four jobs 18,768 against 52,280, random read with one job 10,424 against 50,136. One vCPU does the same work per second of host CPU as before (7 rounds: reads 31,780 against 33,052, writes 24,417 against 24,395); its wall-clock medians were 13 to 24% lower in 9 rounds whose ranges span a factor of six or more. An idle four-vCPU guest burns 0.22 s of host CPU in 10 s, 0.23 s before.
 
+Re-timed with every branch of the round merged (main 8a82ccd against 2efb7d0, a quiet M5 Max, 5 rounds, medians in operations per second):
+
+| | 1 vCPU, main | new | | 4 vCPUs, main | new | |
+|---|---:|---:|---:|---:|---:|---:|
+| random read, one job | 130,656 | 142,736 | 1.09x | 70,432 | 121,472 | 1.72x |
+| random read, four jobs | 98,960 | 105,792 | 1.07x | 154,640 | 282,464 | 1.83x |
+| random write, one job | 114,768 | 123,504 | 1.08x | 64,480 | 110,960 | 1.72x |
+| three jobs of `fork` | 12,022 | 14,303 | 1.19x | 22,939 | 26,011 | 1.13x |
+| the same beside an fsync loop | 409 | 438 | 1.07x | 1,979 | 25,452 | 12.9x |
+| the fsync loop | 207 | 209 | 1.01x | 302 | 245 | 0.81x |
+
+So the busy host overstated the gain with four vCPUs (three threads per request suffer more from load than one), and the loss with one vCPU was noise. With four, the fsync loop itself is slower beside jobs that now run. The network on the same builds: receive 1,549 to 4,162 MB/s, send 1,779 to 2,593, request/response 1.05x, and 1.85x with 100 idle connections open.
+
 Looked at and left:
 
 - With four readers about half of the vCPU threads' time goes to yielding for the device lock (`sample`: 48% in `swtch_pri`, 5 to 7% in `pread`). The lock is held across the `pread`; running reads outside it is the next step for parallel I/O.
