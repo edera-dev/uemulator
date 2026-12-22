@@ -118,6 +118,14 @@ macro_rules! bodies {
 }
 
 bodies! {
+    /// The aligned move puts the translation at a multiple of 16, here 15 bytes below the range,
+    /// and the access at the far end past what an unscaled offset reaches.
+    /// `movaps xmm0,[rsi+16]; mov cl,[rsi+15]; mov rdx,[rsi+263]; mov rdi,[rsi+24]`
+    an_unaligned_load_at_the_far_end_of_an_aligned_group => [0x0f, 0x28, 0x46, 0x10, 0x8a, 0x4e, 0x0f, 0x48, 0x8b, 0x96, 0x07, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x7e, 0x18],
+    /// `movaps [rsi+16],xmm0; mov cl,[rsi+15]; mov [rsi+263],rdx; mov rdi,[rsi+24]`
+    an_unaligned_store_at_the_far_end_of_an_aligned_group => [0x0f, 0x29, 0x46, 0x10, 0x8a, 0x4e, 0x0f, 0x48, 0x89, 0x96, 0x07, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x7e, 0x18],
+    /// `movaps xmm0,[rsi+16]; mov cl,[rsi+15]; movsx edx,word ptr [rsi+269]; mov rdi,[rsi+24]`
+    a_sign_extending_load_at_the_far_end_of_an_aligned_group => [0x0f, 0x28, 0x46, 0x10, 0x8a, 0x4e, 0x0f, 0x0f, 0xbf, 0x96, 0x0d, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x7e, 0x18],
     /// The taken branch stores its flag record out of line, then joins code that uses both
     /// translations: the store must not use their registers (`FLUSH_SCRATCH`).
     /// `mov rax,[rsi]; mov rcx,[r15]; cmp ecx,0x7ffffff0; jl L; add rdx,rax; L: mov r8,[rsi+8]; mov r12,[r15+8]; setc dil; mov rbx,[r15+16]; mov rcx,[rsi+16]`

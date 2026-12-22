@@ -27,8 +27,8 @@ const REPNE: u8 = 2;
 
 /// The most bytes one probe is made for. A range that straddles two pages misses and its accesses
 /// probe one by one out of line, which costs more than never having merged them: that happens to
-/// one range in 4096 / size. It also keeps every displacement within the 9-bit signed offset
-/// of an unscaled load or store.
+/// one range in 4096 / size. It also keeps nearly every displacement within the 9-bit signed
+/// offset of an unscaled load or store (`Gen::translated_transfer` adds the others).
 pub(super) const GROUP_BYTES: i64 = 256;
 
 /// The part of a guest address that is not known at translation time.

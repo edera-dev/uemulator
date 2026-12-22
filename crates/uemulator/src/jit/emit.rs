@@ -3956,6 +3956,14 @@ impl<'a> Gen<'a> {
             }
             return;
         }
+        // An alignment check puts `host` below the range (`translation_slot`), so the far end can
+        // be further than the 255 bytes an unscaled offset reaches.
+        let (host, offset) = if Asm::offset_fits(offset, size) {
+            (host, offset)
+        } else {
+            self.add_displacement(SCRATCH_B, host, offset, SCRATCH_B);
+            (SCRATCH_B, 0)
+        };
         match transfer {
             Transfer::Load { dst, extension } => self.asm.write_pinned(|asm| {
                 if extension == Extension::SignTo32 && size < 4 {
