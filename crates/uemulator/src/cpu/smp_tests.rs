@@ -4,7 +4,9 @@
 
 use super::smp::Smp;
 use super::*;
-use crate::testkit::{Harness, SmpRun, ThreadRun, run_smp, run_threads, run_threads_with};
+use crate::testkit::{
+    Harness, RAX, RBX, RDI, SmpRun, Stop, ThreadRun, run_smp, run_threads, run_threads_with,
+};
 
 /// SIPI vector 8: the start-up code runs in real mode at 0x8000.
 const TRAMPOLINE: u64 = 0x8000;
@@ -1200,6 +1202,28 @@ fn a_sixteen_byte_counter_shared_through_cmpxchg16b_loses_no_update() {
             );
         }
     });
+}
+
+/// The interpreter's `lock cmpxchg16b` is one host atomic, and must not be reported as anything
+/// less (`Cpu::check_locked_instruction_was_atomic`), whether it finds what it expects or not.
+#[test]
+fn a_locked_cmpxchg16b_is_not_reported_as_racy() {
+    const OPERAND: u64 = STALE_DATA;
+    // lock cmpxchg16b [rdi]; lock cmpxchg16b [rdi]; hlt
+    let mut harness = Harness::new(&[
+        0xf0, 0x48, 0x0f, 0xc7, 0x0f, 0xf0, 0x48, 0x0f, 0xc7, 0x0f, 0xf4,
+    ]);
+    let messages = super::test_support::capture_log(&mut harness.cpu);
+    harness.cpu.ordered_memory = true;
+    harness.write(OPERAND, &[0; 16]);
+    harness.cpu.gpr = [0; 16];
+    harness.cpu.gpr[RDI] = OPERAND;
+    harness.cpu.gpr[RBX] = 7;
+    // The first finds zero and stores 7; the second finds 7, not zero.
+    assert_eq!(harness.run(10), Stop::Halted);
+    assert_eq!(harness.read_u64(OPERAND), 7);
+    assert_eq!(harness.cpu.gpr[RAX], 7);
+    assert_eq!(*messages.lock().unwrap(), [""; 0]);
 }
 
 /// Four counters in one 8-byte word, each updated by a locked byte or word instruction: a byte at

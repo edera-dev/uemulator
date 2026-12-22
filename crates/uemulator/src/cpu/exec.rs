@@ -338,6 +338,8 @@ impl Cpu {
             self.rmw = Rmw::NeedsExclusive;
             return Err(Exception::AtomicRetry);
         };
+        // Done, by a host atomic: `locked_store`'s part in the other locked instructions.
+        self.rmw = Rmw::Off;
         let f = self.eflags_full();
         match outcome {
             Ok(()) => {
