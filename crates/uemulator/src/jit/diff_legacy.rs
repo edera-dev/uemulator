@@ -319,6 +319,21 @@ fn lock_xchg_cmpxchg_and_xadd_with_memory() {
     check_with(&code, flat);
 }
 
+/// `lock` on a register destination, a compare or a one-byte inc, which is a REX in 64-bit code.
+#[test]
+fn an_illegal_lock_prefix_raises_ud() {
+    let illegal: [&[u8]; 3] = [
+        &[0xf0, 0x01, 0xd8], // lock add eax, ebx
+        &[0xf0, 0x39, 0x03], // lock cmp [ebx], eax
+        &[0xf0, 0x40],       // lock inc eax
+    ];
+    for instruction in illegal {
+        // mov ebx, 0x400100; the instruction; inc edx; hlt
+        let code = [&[0xbb, 0x00, 0x01, 0x40, 0x00], instruction, &[0x42, 0xf4]].concat();
+        check_stop_with(&code, flat, fault(6, None));
+    }
+}
+
 /// Shifts, imul, bt/bts, bsf/bsr, bswap, cdq, cwde, shld and cmovcc on registers and memory.
 #[test]
 fn shifts_multiplies_bit_operations_and_extensions() {

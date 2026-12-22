@@ -1210,8 +1210,7 @@ pub(crate) fn vector_alu(insn: &Insn) -> Option<VectorAlu> {
 /// register in the low 8 bytes of `Cpu::st[n & 7]`. Each one, like the interpreter, writes all
 /// ones to the sign and exponent of an mm register it writes and puts the x87 unit in MMX state
 /// (TOP = 0, every tag valid) after its memory access, so a fault leaves the machine as it was.
-/// They take the SSE gate (`sse_entry`), which also wants CR4.OSFXSR: without it the interpreter
-/// runs them, which is right, only slower.
+/// Their gate is `VectorGate::Mmx`.
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "x86_64",
@@ -1723,6 +1722,11 @@ pub(crate) const GENERAL_REGISTER_MASK: u8 = 0xf;
 ))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum VectorGate {
+    /// CR0.EM and CR0.TS, not CR4.OSFXSR. Its own gate because the generators check once a block
+    /// and trust that a failed check ended it: a check that wanted OSFXSR here would send the
+    /// instruction to the interpreter, which runs it, and the SSE instructions after it would go
+    /// unchecked. The SSE gate implies it.
+    Mmx,
     /// Legacy SSE (`Gen::sse_entry`): CR0.EM, CR0.TS and CR4.OSFXSR. A form with this gate is
     /// legacy encoded: `EvexForm::first` is ModRM.reg, the destination's upper lanes are kept,
     /// and a memory operand must be 16-byte aligned.

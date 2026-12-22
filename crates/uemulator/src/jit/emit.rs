@@ -1034,6 +1034,7 @@ struct JoinState {
     live: Option<LiveFlags>,
     pending_flags: Option<PendingFlags>,
     sse_gated: bool,
+    mmx_gated: bool,
     evex_gated: bool,
     vex_gated: bool,
     vector_cache: VectorCache,
@@ -1048,6 +1049,7 @@ impl JoinState {
                 .pending_flags
                 .filter(|_| self.pending_flags == other.pending_flags),
             sse_gated: self.sse_gated && other.sse_gated,
+            mmx_gated: self.mmx_gated && other.mmx_gated,
             evex_gated: self.evex_gated && other.evex_gated,
             vex_gated: self.vex_gated && other.vex_gated,
         }
@@ -1106,6 +1108,8 @@ pub(crate) struct Gen<'a> {
     sse_gated: bool,
     /// The `sha256rnds2` ahead whose result the lane at `SHA256_NEXT_ROUNDS_OFFSET` holds.
     next_sha256_rounds: Option<usize>,
+    /// The block already checked `VectorGate::Mmx`, alone or in the SSE gate.
+    mmx_gated: bool,
     /// The block already checked the AVX-512 state gate (CR4.OSXSAVE, XCR0, CR0.TS).
     evex_gated: bool,
     /// The block already checked the AVX state gate (`VectorGate::Avx`), or the AVX-512 one,
@@ -1214,6 +1218,7 @@ impl<'a> Gen<'a> {
             live: None,
             sse_gated: false,
             next_sha256_rounds: None,
+            mmx_gated: false,
             evex_gated: false,
             vex_gated: false,
             prepaid_insns: 0,
@@ -5675,6 +5680,7 @@ impl<'a> Gen<'a> {
             live: self.live,
             pending_flags: self.pending_flags,
             sse_gated: self.sse_gated,
+            mmx_gated: self.mmx_gated,
             evex_gated: self.evex_gated,
             vex_gated: self.vex_gated,
             vector_cache: if self.asm.calls == self.calls_before_instruction {
@@ -5723,6 +5729,7 @@ impl<'a> Gen<'a> {
         self.pending_flags = state.pending_flags;
         self.live = state.live;
         self.sse_gated = state.sse_gated;
+        self.mmx_gated = state.mmx_gated;
         self.evex_gated = state.evex_gated;
         self.vex_gated = state.vex_gated;
         self.vector_cache = state.vector_cache;
@@ -6956,6 +6963,7 @@ impl<'a> Gen<'a> {
         let (entry, resume) = self.exec_fallback(insn_index, rip);
         if !self.sse_gated {
             self.sse_gated = true;
+            self.mmx_gated = true;
             self.asm.ldr(SCRATCH_A, CPU, CR0_OFFSET);
             self.and_constant(SCRATCH_A, SCRATCH_A, CR0_EM | CR0_TS);
             self.asm.cbnz(SCRATCH_A, entry, true);
@@ -6977,9 +6985,18 @@ impl<'a> Gen<'a> {
             return self.sse_entry(insn_index, rip);
         }
         let (entry, resume) = self.exec_fallback(insn_index, rip);
+        if gate == VectorGate::Mmx {
+            if !self.mmx_gated {
+                self.mmx_gated = true;
+                self.asm.ldr(SCRATCH_A, CPU, CR0_OFFSET);
+                self.and_constant(SCRATCH_A, SCRATCH_A, CR0_EM | CR0_TS);
+                self.asm.cbnz(SCRATCH_A, entry, true);
+            }
+            return (entry, resume);
+        }
         let (gated, state) = match gate {
             VectorGate::Avx512 => (self.evex_gated, XCR0_EVEX_STATE),
-            VectorGate::Avx | VectorGate::Sse => {
+            VectorGate::Avx | VectorGate::Sse | VectorGate::Mmx => {
                 (self.vex_gated || self.evex_gated, XCR0_VEX_STATE)
             }
         };
@@ -9270,7 +9287,7 @@ impl<'a> Gen<'a> {
         const FSW_TOP_MASK: u64 = 7 << 11;
         const ALL_X87_REGISTERS_VALID: u64 = 0xff;
         const WORD_BITS: u32 = 16;
-        let (slow, resume) = self.sse_entry(insn_index, rip);
+        let (slow, resume) = self.evex_entry(VectorGate::Mmx, insn_index, rip);
         let mm = |reg: u8| ST_OFFSET + X87_REGISTER_BYTES * (reg & MMX_REGISTER_MASK) as u32;
         let memory = insn.md != MODRM_MOD_REGISTER;
         let bytes = form.memory_bytes(insn);

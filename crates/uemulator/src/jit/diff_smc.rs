@@ -58,6 +58,11 @@ const PATCH_THE_INSTRUCTION_AFTER_NEXT: [u8; 15] = [
 const PATCH_LAST_INSTRUCTION_OF_THE_BLOCK_BYTES: [u8; 9] =
     [0xc6, 0x05, 0x00, 0x00, 0x00, 0x00, 0xcc, 0x90, 0xf4];
 
+// mov byte ptr [rip + target + 1], 0x90; target: .byte 0x66, 0x06; hlt
+// 06 (push es) is no instruction in 64-bit mode, whatever its prefixes; 66 90 is a nop.
+const PATCH_AN_INVALID_OPCODE_INTO_A_NOP: [u8; 10] =
+    [0xc6, 0x05, 0x01, 0x00, 0x00, 0x00, 0x90, 0x66, 0x06, 0xf4];
+
 // mov ecx, 3; xor ebx, ebx; 1: target: add rbx, 1; mov [rip + target + 3], cl; dec ecx
 // jnz 1b; hlt
 const PATCH_AN_EARLIER_INSTRUCTION_AND_LOOP_BACK: [u8; 22] = [
@@ -239,6 +244,13 @@ fn a_store_patching_an_instruction_two_ahead_in_the_same_block_takes_effect() {
 #[test]
 fn patching_a_nop_into_int3_traps_when_reached() {
     check_stop(&PATCH_LAST_INSTRUCTION_OF_THE_BLOCK_BYTES, trap(3));
+}
+
+/// The store leaves the invalid instruction's first byte alone, and the block's marker for it is
+/// one byte long: the block still depends on every byte that made it invalid.
+#[test]
+fn patching_the_second_byte_of_an_invalid_opcode_makes_it_an_instruction() {
+    check_stop(&PATCH_AN_INVALID_OPCODE_INTO_A_NOP, Stop::Halted);
 }
 
 #[test]

@@ -1046,11 +1046,19 @@ impl Cpu {
         };
         let dst_pa = self.translate(dst_linear, AccessKind::Write, false)? - below;
         if !backward && (copies || FILLS_SPAN_PAGES) {
+            let mut limit = (self.gpr[GPR_RCX].min(budget) - elements) * element;
+            // Stop where the copy would read what it wrote (`rereads` below), or all of it would
+            // go through the element loop.
+            if let Some(src_pa) = src_pa
+                && dst_pa > src_pa
+            {
+                limit = limit.min((dst_pa - src_pa).saturating_sub(bytes));
+            }
             let more = self.contiguous_pages_after(
                 dst_linear + bytes,
                 dst_pa + bytes,
                 src_pa.map(|pa| (src_linear + bytes, pa + bytes)),
-                (self.gpr[GPR_RCX].min(budget) - elements) * element,
+                limit,
             );
             bytes += more;
             elements += more / element;
@@ -1144,20 +1152,22 @@ impl Cpu {
         let cr2 = self.cr2;
         let mut more = 0;
         while more + PAGE_SIZE <= limit {
-            let next_dst = self.translate(dst_linear + more, AccessKind::Write, false);
-            // RAM first: `page_has_code` has an entry per page of RAM only.
-            if next_dst.ok() != Some(dst_pa + more)
-                || !self.ram.contains(dst_pa + more, PAGE_SIZE)
-                || self.page_has_code[((dst_pa + more) >> PAGE_SHIFT) as usize] != 0
-            {
-                break;
-            }
+            // The source first, as an element does: translating the destination sets its dirty bit,
+            // which must not happen for a page the copy never gets to.
             if let Some((src_linear, src_pa)) = src
                 && (self
                     .translate(src_linear + more, AccessKind::Read, false)
                     .ok()
                     != Some(src_pa + more)
                     || !self.ram.contains(src_pa + more, PAGE_SIZE))
+            {
+                break;
+            }
+            let next_dst = self.translate(dst_linear + more, AccessKind::Write, false);
+            // RAM first: `page_has_code` has an entry per page of RAM only.
+            if next_dst.ok() != Some(dst_pa + more)
+                || !self.ram.contains(dst_pa + more, PAGE_SIZE)
+                || self.page_has_code[((dst_pa + more) >> PAGE_SHIFT) as usize] != 0
             {
                 break;
             }
@@ -19314,6 +19324,56 @@ mod rep_slice_tests {
                 assert_eq!(h.cpu.gpr[RSI], SOURCE_LINEAR + 3 * PAGE_SIZE);
             }
         }
+    }
+
+    /// A copy that stops because its source is unmapped has not written the destination page
+    /// opposite, whose dirty bit must stay clear (SDM Vol. 3A 4.8: set by a write, never ahead
+    /// of one).
+    #[test]
+    fn a_bulk_copy_whose_next_source_page_faults_leaves_the_destination_page_clean() {
+        use crate::cpu::test_support::{PTE_D, PTE_PRESENT_WRITABLE_USER, PageTables, read_pte};
+        const LINEAR: u64 = 0x7f00_0000_0000;
+        const SOURCE_LINEAR: u64 = 0x7e00_0000_0000;
+        const FRAMES: u64 = 0x60_0000;
+        const SOURCE_FRAME: u64 = 0x50_0000;
+        let mut h = Harness::new(REP_MOVSB);
+        let mut tables = PageTables::new(&mut h.cpu);
+        let code_page = CODE_BASE & !(PAGE_SIZE - 1);
+        for (linear, frame) in [
+            (code_page, code_page),
+            (LINEAR, FRAMES),
+            (LINEAR + PAGE_SIZE, FRAMES + PAGE_SIZE),
+            (SOURCE_LINEAR, SOURCE_FRAME),
+        ] {
+            tables.map_4k(&mut h.cpu, linear, frame, PTE_PRESENT_WRITABLE_USER);
+        }
+        h.cpu.gpr[RSI] = SOURCE_LINEAR;
+        h.cpu.gpr[RDI] = LINEAR;
+        h.cpu.gpr[RCX] = 2 * PAGE_SIZE;
+        assert!(matches!(h.run(1_000_000), Stop::Fault { .. }));
+        assert_eq!(h.cpu.cr2, SOURCE_LINEAR + PAGE_SIZE);
+        assert_eq!(h.cpu.gpr[RCX], PAGE_SIZE);
+        let dirty = |linear| {
+            let entry = tables.entry_address(&h.cpu, linear, 0);
+            read_pte(&h.cpu, entry) & PTE_D != 0
+        };
+        assert!(dirty(LINEAR));
+        assert!(!dirty(LINEAR + PAGE_SIZE));
+    }
+
+    /// A forward copy to a destination a few pages above its source has to re-read what it
+    /// wrote, but only that far on: each host copy stops short of it instead of leaving the whole
+    /// string to the element loop.
+    #[test]
+    fn a_bulk_copy_onto_its_own_source_goes_as_far_as_the_overlap() {
+        const DISTANCE: u64 = 2 * PAGE_SIZE;
+        let mut h = Harness::new(REP_MOVSB);
+        h.cpu.gpr[RSI] = SOURCE;
+        h.cpu.gpr[RDI] = SOURCE + DISTANCE;
+        h.cpu.gpr[RCX] = 4 * DISTANCE;
+        let insn = crate::cpu::decode::decode(&[0xf3, 0xa4, 0x90, 0x90]).unwrap();
+        let done = h.cpu.rep_bulk(&insn, 0xa4, 1, 4 * DISTANCE).unwrap();
+        assert_eq!(done, DISTANCE);
     }
 
     #[test]

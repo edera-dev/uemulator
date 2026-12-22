@@ -511,6 +511,10 @@ fn soft_arithmetic(
         forget_denormal(env, before);
         return nan;
     }
+    if operation == Arithmetic::Divide && b.is_zero() {
+        // So does divide-by-zero: a subnormal divided by zero is ZE alone, as on the x87.
+        forget_denormal(env, before);
+    }
     match operation {
         Arithmetic::Add => add(env, format, &a, &b, false),
         Arithmetic::Subtract => add(env, format, &a, &b, true),
@@ -5084,6 +5088,18 @@ mod tests {
             assert_eq!(single(&mut env, Arithmetic::Divide, a, b), expected);
             assert_eq!(env.flags, FLAG_DIVIDE_BY_ZERO);
         }
+    }
+
+    #[test]
+    fn a_subnormal_divided_by_zero_raises_divide_by_zero_alone() {
+        let mut env = default_env();
+        let quotient = single(&mut env, Arithmetic::Divide, MIN_SUBNORMAL_SINGLE, 0);
+        assert_eq!(quotient, INFINITY_SINGLE);
+        assert_eq!(env.flags, FLAG_DIVIDE_BY_ZERO);
+        // An earlier lane's denormal operand stays recorded.
+        env.flags = FLAG_DENORMAL;
+        double(&mut env, Arithmetic::Divide, MIN_SUBNORMAL_DOUBLE, 0);
+        assert_eq!(env.flags, FLAG_DENORMAL | FLAG_DIVIDE_BY_ZERO);
     }
 
     #[test]

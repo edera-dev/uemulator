@@ -1,0 +1,1857 @@
+//! Randomized control-flow differential test: programs of instructions drawn from the whole
+//! opcode space the generators lower (not only the templates of `diff_random`), cut up by forward
+//! and backward branches, calls and self-modifying stores, over a window of pages that are
+//! scattered in RAM, read-only, not present, user or supervisor. It is there for what a
+//! straight-line test cannot reach: joins whose arms leave different flags, deferred records and
+//! cached vector registers, faults and TLB misses on one arm, and blocks entered at every offset.
+//!
+//! Each program runs several times on one interpreter and one JIT, in lockstep: the JIT runs
+//! until it stops (a fault, the `hlt`, or a random deadline), the interpreter runs the same
+//! number of instructions, and everything observable is compared (`Lockstep::compare`). A fault
+//! is not delivered: the run goes on after the faulting instruction or the next round begins.
+//!
+//! The normal suite runs a few fixed seeds of each configuration. To hunt, run the ignored test:
+//!
+//! ```text
+//! UEMULATOR_FUZZ_SECONDS=600 UEMULATOR_FUZZ_SEED=1 cargo test --release -p uemulator --lib -- \
+//!     --ignored --nocapture diff_fuzz::hunt
+//! ```
+//!
+//! A failure is reduced to the items that matter and printed as bytes, a register file and the
+//! difference (disassemble with `objdump -D -b binary -m i386:x86-64`).
+
+use super::diff_tests::{Rng, fault};
+use crate::cpu::cet::{CET_SH_STK_EN, CR4_CET};
+use crate::cpu::decode::{self, CodeMode, DecodeErr};
+use crate::cpu::exception::{
+    VECTOR_GENERAL_PROTECTION, VECTOR_INVALID_OPCODE, VECTOR_PAGE_FAULT, VECTOR_STACK_FAULT,
+};
+use crate::cpu::flags::{AC, ARITH, DF};
+use crate::cpu::legacy_support::{enter_protected32, enter_ring3};
+use crate::cpu::test_support::{FOUR_MIB, LegacyTables, PTE_P, PTE_U, PTE_W};
+use crate::cpu::xsave::{XCR0_AVX512, XCR0_SUPPORTED};
+use crate::cpu::{SEG_FS, SEG_GS};
+use crate::testkit::*;
+
+const PAGE: u64 = 4096;
+const PTE_ACCESSED: u64 = 1 << 5;
+const PTE_DIRTY: u64 = 1 << 6;
+const PTE_LARGE: u64 = 1 << 7;
+const PTE_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+const CR0_TASK_SWITCHED: u64 = 1 << 3;
+const CR0_WRITE_PROTECT: u64 = 1 << 16;
+const CR4_OSFXSR: u64 = 1 << 9;
+const CR4_OSXSAVE: u64 = 1 << 18;
+const CR4_SMAP: u64 = 1 << 21;
+
+/// The data window: `WINDOW_PAGES` pages with rights of their own, mapped a second time where
+/// every page falls in the same soft-TLB slot as in the first (`cpu::TLB_ENTRIES_PER_MODE` pages
+/// further), so accesses through both evict each other. Below 2 GiB, for 32-bit code and absolute
+/// addressing.
+const WINDOW: u64 = 0x4000_0000;
+const WINDOW_AGAIN: u64 = WINDOW + crate::cpu::TLB_ENTRIES_PER_MODE as u64 * PAGE;
+const WINDOW_PAGES: u64 = 64;
+/// The physical pages the window maps, and its page table in 64-bit mode.
+const WINDOW_PHYS: u64 = 0x60_0000;
+const WINDOW_TABLE: u64 = 0x70_0000;
+/// What a page-directory entry maps in long mode. Everything below `CODE_AREA` is unmapped, or a
+/// stray store could change the page tables under the TLB, which each engine would see at another
+/// time.
+const PDE_SPAN: u64 = 2 << 20;
+/// The last pages of the window are shadow stacks when CET is on (supervisor, then user).
+const SHADOW_PAGES: u64 = 2;
+
+/// Programs go one after another into this many slots of the code area before the harnesses are
+/// replaced, so the caches carry other programs' blocks too.
+const CODE_AREA: u64 = CODE_BASE & !(PAGE - 1);
+const CODE_SLOT_BYTES: u64 = 8 * PAGE;
+const CODE_SLOTS: u64 = 48;
+/// The code area again: programs run from here too (blocks are position independent), and some
+/// self-modifying stores go through the mapping the code does not run at.
+const CODE_ALIAS: u64 = 0x5000_0000;
+
+/// #DB, from a stray popf that set TF: the rest of the round would be single steps.
+const VECTOR_DEBUG: u8 = 1;
+
+const ROUNDS: u64 = 12;
+const ROUND_BUDGET: u64 = 1500;
+/// Stops of one round, after which it is over whatever is left of the budget.
+const MAX_STOPS: usize = 40;
+
+const TRAILING_HALTS: usize = 16;
+
+const PROGRAM_ITEMS: usize = 44;
+const FUNCTIONS: usize = 2;
+const FUNCTION_ITEMS: usize = 7;
+
+const RSP_NUMBER: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Config {
+    /// Flat 32-bit code with 32-bit paging instead of long mode.
+    legacy: bool,
+    /// CR4.SMAP, with the code on supervisor pages (long mode) and `stac`/`clac` in programs.
+    smap: bool,
+    /// Rounds run at CPL 0 and 3 in turn, from the same blocks.
+    user: bool,
+    shadow_stack: bool,
+    vectors: bool,
+}
+
+const CONFIGS: [Config; 8] = {
+    const PLAIN: Config = Config {
+        legacy: false,
+        smap: false,
+        user: false,
+        shadow_stack: false,
+        vectors: false,
+    };
+    [
+        PLAIN,
+        Config {
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            user: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            smap: true,
+            ..PLAIN
+        },
+        Config {
+            shadow_stack: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            legacy: true,
+            ..PLAIN
+        },
+        Config {
+            legacy: true,
+            vectors: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            smap: true,
+            vectors: true,
+            shadow_stack: true,
+            ..PLAIN
+        },
+    ]
+};
+
+#[derive(Clone, Debug)]
+enum Item {
+    /// Deleted by the reducer: no bytes.
+    Nothing,
+    Raw(Vec<u8>),
+    /// A branch to the start of another item. `near` asks for the 32-bit displacement form even
+    /// where the short one reaches.
+    Jcc {
+        condition: u8,
+        target: usize,
+        near: bool,
+    },
+    /// `jrcxz`/`jecxz`; becomes nothing if the target is out of its reach.
+    JumpIfCountZero {
+        target: usize,
+    },
+    Jmp {
+        target: usize,
+        near: bool,
+    },
+    Call {
+        target: usize,
+    },
+    /// Loads the address of `target` into a register and jumps or calls through it.
+    Indirect {
+        target: usize,
+        register: u8,
+        call: bool,
+    },
+    /// Stores `value` over the last bytes of item `target` (its immediate, if it has one).
+    Patch {
+        target: usize,
+        value: u32,
+        byte: bool,
+        through_alias: bool,
+    },
+}
+
+struct Program {
+    items: Vec<Item>,
+    legacy: bool,
+}
+
+impl Program {
+    /// The bytes with the first one at linear address `base`, and where each item starts.
+    fn assemble(&self, base: u64) -> (Vec<u8>, Vec<usize>) {
+        let count = self.items.len();
+        // Branches start out short and only ever grow, so this settles.
+        let mut long = vec![false; count];
+        loop {
+            let mut code = Vec::new();
+            let mut starts = Vec::with_capacity(count + 1);
+            for (index, item) in self.items.iter().enumerate() {
+                starts.push(code.len());
+                code.extend(self.encode(item, long[index], None));
+            }
+            starts.push(code.len());
+            let mut grew = false;
+            for (index, item) in self.items.iter().enumerate() {
+                let target = match item {
+                    Item::Jcc { target, .. }
+                    | Item::Jmp { target, .. }
+                    | Item::JumpIfCountZero { target } => *target,
+                    _ => continue,
+                };
+                let distance = starts[target] as i64 - starts[index + 1] as i64;
+                if i8::try_from(distance).is_err() && !long[index] {
+                    long[index] = true;
+                    grew = true;
+                }
+            }
+            if grew {
+                continue;
+            }
+            let mut code = Vec::new();
+            for (index, item) in self.items.iter().enumerate() {
+                code.extend(self.encode(item, long[index], Some((index, &starts, base))));
+            }
+            return (code, starts);
+        }
+    }
+
+    fn encode(&self, item: &Item, long: bool, place: Option<(usize, &Vec<usize>, u64)>) -> Vec<u8> {
+        let relative = |target: usize| -> i32 {
+            place.map_or(0, |(index, starts, _)| {
+                starts[target] as i32 - starts[index + 1] as i32
+            })
+        };
+        let absolute = |target: usize| -> u32 {
+            place.map_or(0, |(_, starts, base)| (base + starts[target] as u64) as u32)
+        };
+        let with = |opcode: &[u8], tail: &[u8]| [opcode, tail].concat();
+        match *item {
+            Item::Nothing => vec![],
+            Item::Raw(ref bytes) => bytes.clone(),
+            Item::Jcc {
+                condition,
+                target,
+                near,
+            } => {
+                if near || long {
+                    with(&[0x0f, 0x80 | condition], &relative(target).to_le_bytes())
+                } else {
+                    vec![0x70 | condition, relative(target) as u8]
+                }
+            }
+            Item::JumpIfCountZero { target } => {
+                if long {
+                    vec![]
+                } else {
+                    vec![0xe3, relative(target) as u8]
+                }
+            }
+            Item::Jmp { target, near } => {
+                if near || long {
+                    with(&[0xe9], &relative(target).to_le_bytes())
+                } else {
+                    vec![0xeb, relative(target) as u8]
+                }
+            }
+            Item::Call { target } => with(&[0xe8], &relative(target).to_le_bytes()),
+            Item::Indirect {
+                target,
+                register,
+                call,
+            } => {
+                let transfer = [0xff, if call { 0xd0 } else { 0xe0 } | register];
+                if self.legacy {
+                    // mov r32, imm32
+                    let load = with(&[0xb8 | register], &absolute(target).to_le_bytes());
+                    with(&load, &transfer)
+                } else {
+                    // lea r64, [rip + disp]
+                    let displacement = relative(target) + transfer.len() as i32;
+                    let load = with(
+                        &[0x48, 0x8d, register << 3 | 5],
+                        &displacement.to_le_bytes(),
+                    );
+                    with(&load, &transfer)
+                }
+            }
+            Item::Patch {
+                target,
+                value,
+                byte,
+                through_alias,
+            } => {
+                let opcode = if byte { 0xc6 } else { 0xc7 };
+                let width = if byte { 1 } else { 4 };
+                let immediate = &value.to_le_bytes()[..width];
+                let patched = |starts: &Vec<usize>| starts[target + 1] as i64 - width as i64;
+                if self.legacy || through_alias {
+                    // The address in the mapping the code runs at, or in the other one.
+                    let address = place.map_or(0, |(_, starts, base)| {
+                        let here = base.wrapping_add_signed(patched(starts));
+                        let other = if here >= CODE_ALIAS {
+                            here - CODE_ALIAS + CODE_AREA
+                        } else {
+                            here - CODE_AREA + CODE_ALIAS
+                        };
+                        if through_alias { other } else { here }
+                    }) as u32;
+                    let form: &[u8] = if self.legacy { &[0x05] } else { &[0x04, 0x25] };
+                    [&[opcode], form, &address.to_le_bytes(), immediate].concat()
+                } else {
+                    let displacement = place.map_or(0, |(index, starts, _)| {
+                        (patched(starts) - starts[index + 1] as i64) as i32
+                    });
+                    [&[opcode, 0x05], &displacement.to_le_bytes()[..], immediate].concat()
+                }
+            }
+        }
+    }
+}
+
+/// How a program uses the general registers. Nothing keeps an instruction from overwriting a
+/// pointer: accesses through it then fault, which is a case too, and the next round reloads it.
+struct Roles {
+    pointers: Vec<u8>,
+    index: u8,
+    data: Vec<u8>,
+}
+
+struct Generator<'a> {
+    rng: Rng,
+    config: Config,
+    roles: Roles,
+    probe: &'a mut Probe,
+}
+
+/// An interpreter that says whether an encoding is an instruction.
+struct Probe(Machine);
+
+impl Probe {
+    fn new(config: Config) -> Probe {
+        Probe(Machine::new(config, MACHINE_SEED))
+    }
+
+    fn accepts(&mut self, bytes: &[u8]) -> bool {
+        self.0.write_code(CODE_AREA, bytes);
+        let cpu = &mut self.0.harness.cpu;
+        cpu.rip = CODE_AREA;
+        cpu.gpr = [WINDOW; 16];
+        cpu.eflags = 0;
+        cpu.mxcsr = random_mxcsr(&mut Rng(1));
+        !matches!(
+            self.0.harness.run(1),
+            Stop::Fault {
+                vector: VECTOR_INVALID_OPCODE,
+                ..
+            }
+        )
+    }
+}
+
+/// One-byte opcodes with a ModRM operand and no effect beyond registers, flags and memory.
+const INTEGER_OPCODES: [u8; 34] = [
+    0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0b, 0x10, 0x11, 0x13, 0x18, 0x19, 0x1b, 0x20, 0x21, 0x23,
+    0x28, 0x29, 0x2b, 0x30, 0x31, 0x33, 0x38, 0x39, 0x3a, 0x3b, 0x69, 0x6b, 0x84, 0x85, 0x86, 0x87,
+    0x8d, 0x63,
+];
+const SHIFT_OPCODES: [u8; 6] = [0xc0, 0xc1, 0xd0, 0xd1, 0xd2, 0xd3];
+/// `0f xx` integer instructions with a ModRM operand.
+const INTEGER_0F_OPCODES: [u8; 24] = [
+    0xa3, 0xab, 0xb3, 0xbb, 0xa4, 0xa5, 0xac, 0xad, 0xaf, 0xaf, 0xb0, 0xb1, 0xb6, 0xb7, 0xbe, 0xbf,
+    0xbc, 0xbd, 0xc0, 0xc1, 0xb6, 0xb7, 0x1f, 0xc3,
+];
+/// Shortest and longest generated instruction operands: random bytes after the ModRM operand
+/// that the decoder takes its immediate from.
+const IMMEDIATE_BYTES: usize = 8;
+
+const INTERESTING: [u64; 14] = [
+    0,
+    1,
+    2,
+    0x7f,
+    0x80,
+    0xff,
+    0x7fff,
+    0x8000,
+    0xffff,
+    0x7fff_ffff,
+    0x8000_0000,
+    0xffff_ffff,
+    0x7fff_ffff_ffff_ffff,
+    0x8000_0000_0000_0000,
+];
+
+impl Generator<'_> {
+    fn new(seed: u64, config: Config, probe: &mut Probe) -> Generator<'_> {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        for _ in 0..8 {
+            rng.next();
+        }
+        let count = if config.legacy { 8 } else { 16 };
+        let mut free: Vec<u8> = (0..count).filter(|&r| r != RSP_NUMBER).collect();
+        let mut take = |rng: &mut Rng| free.remove(rng.below(free.len() as u64) as usize);
+        let pointers = (0..if config.legacy { 3 } else { 5 })
+            .map(|_| take(&mut rng))
+            .collect();
+        let index = take(&mut rng);
+        let roles = Roles {
+            pointers,
+            index,
+            data: free,
+        };
+        Generator {
+            rng,
+            config,
+            roles,
+            probe,
+        }
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.rng.below(100) < percent
+    }
+
+    /// A register to put in a ModRM register field: mostly data, sometimes a pointer.
+    fn register(&mut self) -> u8 {
+        if self.chance(82) {
+            *self.rng.pick(&self.roles.data)
+        } else if self.chance(20) {
+            self.roles.index
+        } else {
+            *self.rng.pick(&self.roles.pointers)
+        }
+    }
+
+    fn window_address(&mut self) -> u32 {
+        let page = self.rng.below(WINDOW_PAGES);
+        (WINDOW + page * PAGE + page_offset(&mut self.rng)) as u32
+    }
+
+    /// ModRM, SIB and displacement with `reg` in the register field, and the REX.RXB bits.
+    /// `base_choice` makes the operand memory through that register.
+    fn modrm(&mut self, reg: u8, memory_percent: u64) -> (u8, Vec<u8>) {
+        let mut rex = (reg >> 3) << 2;
+        let field = (reg & 7) << 3;
+        if !self.chance(memory_percent) {
+            let rm = self.register();
+            rex |= rm >> 3;
+            return (rex, vec![0xc0 | field | (rm & 7)]);
+        }
+        if self.chance(6) {
+            let address = self.window_address().to_le_bytes();
+            let form: &[u8] = if self.config.legacy {
+                &[field | 5]
+            } else {
+                &[field | 4, 0x25]
+            };
+            return (rex, [form, &address].concat());
+        }
+        let base = if self.chance(8) {
+            RSP_NUMBER
+        } else {
+            *self.rng.pick(&self.roles.pointers)
+        };
+        let index = self.chance(25).then_some(self.roles.index);
+        let displacement: i32 = match self.rng.below(5) {
+            0 | 1 => 0,
+            2 | 3 => self.rng.below(256) as i32 - 128,
+            _ => self.rng.below(0x1000) as i32 - 0x800,
+        };
+        let short = i8::try_from(displacement).is_ok();
+        let mode = if displacement == 0 && base & 7 != 5 {
+            0
+        } else if short {
+            1
+        } else {
+            2
+        };
+        rex |= base >> 3;
+        let mut bytes = Vec::new();
+        if index.is_some() || base & 7 == RSP_NUMBER {
+            let (index_field, scale) = match index {
+                Some(index) => {
+                    rex |= (index >> 3) << 1;
+                    (index & 7, self.rng.below(4) as u8)
+                }
+                None => (4, 0),
+            };
+            bytes.push(mode << 6 | field | 4);
+            bytes.push(scale << 6 | index_field << 3 | (base & 7));
+        } else {
+            bytes.push(mode << 6 | field | (base & 7));
+        }
+        match mode {
+            1 => bytes.push(displacement as u8),
+            2 => bytes.extend(displacement.to_le_bytes()),
+            _ => {}
+        }
+        (rex, bytes)
+    }
+
+    /// Appends random immediate bytes and lets the decoder say how long the instruction is.
+    /// `None` if it is not one.
+    fn cut(&mut self, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+        for _ in 0..IMMEDIATE_BYTES {
+            bytes.push(self.rng.next() as u8);
+        }
+        let mode = if self.config.legacy {
+            CodeMode::Bits32
+        } else {
+            CodeMode::Long64
+        };
+        match decode::decode_in_mode(&bytes, mode) {
+            Ok(insn) => {
+                bytes.truncate(insn.len as usize);
+                Some(bytes)
+            }
+            Err(DecodeErr::Truncated | DecodeErr::Invalid) => None,
+        }
+    }
+
+    /// `[prefixes] [rex] opcode modrm [immediate]` in the legacy encoding.
+    fn legacy_encoded(
+        &mut self,
+        prefixes: &[u8],
+        opcode: &[u8],
+        reg: u8,
+        wide_percent: u64,
+        memory_percent: u64,
+    ) -> Option<Vec<u8>> {
+        let (rex, operand) = self.modrm(reg, memory_percent);
+        let mut bytes = Vec::new();
+        if self.chance(2) {
+            bytes.push(if self.chance(50) { 0x64 } else { 0x65 });
+        }
+        if self.chance(1) && !self.config.legacy {
+            bytes.push(0x67);
+        }
+        bytes.extend_from_slice(prefixes);
+        if !self.config.legacy {
+            let wide = self.chance(wide_percent);
+            let rex = 0x40 | rex | (wide as u8) << 3;
+            if rex != 0x40 || self.chance(15) {
+                bytes.push(rex);
+            }
+        }
+        bytes.extend_from_slice(opcode);
+        bytes.extend(operand);
+        self.cut(bytes)
+    }
+
+    fn integer(&mut self) -> Option<Vec<u8>> {
+        let word: &[u8] = if self.chance(12) { &[0x66] } else { &[] };
+        let reg = self.register();
+        let bit_extension = 4 + self.rng.below(4) as u8;
+        match self.rng.below(100) {
+            0..=29 => {
+                let opcode = *self.rng.pick(&INTEGER_OPCODES);
+                let locked: &[u8] = if self.chance(3) { &[0xf0] } else { &[] };
+                self.legacy_encoded(&[word, locked].concat(), &[opcode], reg, 50, 40)
+            }
+            30..=47 => {
+                // mov loads and stores
+                let opcode = *self
+                    .rng
+                    .pick(&[0x88u8, 0x89, 0x8a, 0x8b, 0x89, 0x8b, 0xc7, 0xc6]);
+                let reg = if opcode >= 0xc6 { 0 } else { reg };
+                self.legacy_encoded(word, &[opcode], reg, 50, 80)
+            }
+            48..=59 => {
+                // group 1 with an immediate
+                let extension = self.rng.below(8) as u8;
+                let opcode = *self.rng.pick(&[0x80u8, 0x81, 0x83, 0x83]);
+                self.legacy_encoded(word, &[opcode], extension, 50, 30)
+            }
+            60..=68 => {
+                let extension = self.rng.below(8) as u8;
+                let opcode = *self.rng.pick(&SHIFT_OPCODES);
+                self.legacy_encoded(word, &[opcode], extension, 50, 20)
+            }
+            69..=76 => {
+                let (opcode, extension) = match self.rng.below(3) {
+                    0 => (0xf6 | self.rng.below(2) as u8, self.rng.below(8) as u8),
+                    _ => (0xfe | self.rng.below(2) as u8, self.rng.below(2) as u8),
+                };
+                self.legacy_encoded(word, &[opcode], extension, 50, 25)
+            }
+            77..=88 => {
+                let opcode = *self.rng.pick(&INTEGER_0F_OPCODES);
+                let repeat: &[u8] = if matches!(opcode, 0xbc | 0xbd) && self.chance(40) {
+                    &[0xf3]
+                } else {
+                    &[]
+                };
+                self.legacy_encoded(&[word, repeat].concat(), &[0x0f, opcode], reg, 50, 35)
+            }
+            89..=94 => {
+                let opcode = *self.rng.pick(&[0x40u8, 0x90]) | self.rng.below(16) as u8;
+                self.legacy_encoded(word, &[0x0f, opcode], reg, 50, 25)
+            }
+            95 => self.legacy_encoded(word, &[0x0f, 0xba], bit_extension, 50, 40),
+            96 => {
+                // popcnt, crc32, movbe
+                match self.rng.below(3) {
+                    0 => self.legacy_encoded(&[word, &[0xf3]].concat(), &[0x0f, 0xb8], reg, 50, 40),
+                    1 => {
+                        let opcode = 0xf0 | self.rng.below(2) as u8;
+                        self.legacy_encoded(&[0xf2], &[0x0f, 0x38, opcode], reg, 50, 40)
+                    }
+                    _ => {
+                        let opcode = 0xf0 | self.rng.below(2) as u8;
+                        self.legacy_encoded(word, &[0x0f, 0x38, opcode], reg, 50, 100)
+                    }
+                }
+            }
+            97 => {
+                // cmpxchg8b/16b
+                self.legacy_encoded(&[], &[0x0f, 0xc7], 1, 50, 100)
+            }
+            _ => {
+                // BMI
+                let (map, opcode, prefix) = match self.rng.below(5) {
+                    0 => (2, 0xf2, 0),
+                    1 => (2, 0xf3, 0),
+                    2 => (2, 0xf5, *self.rng.pick(&[0u8, 2, 3])),
+                    3 => (2, 0xf6, 3),
+                    _ => (2, 0xf7, self.rng.below(4) as u8),
+                };
+                let reg = if opcode == 0xf3 {
+                    1 + self.rng.below(3) as u8
+                } else {
+                    reg
+                };
+                self.vex(map, opcode, prefix, reg, Some(false), 30)
+            }
+        }
+    }
+
+    /// Instructions without a ModRM byte.
+    fn short_form(&mut self) -> Option<Vec<u8>> {
+        let register = self.register();
+        let low = register & 7;
+        let rex_b: Vec<u8> = if register >= 8 { vec![0x41] } else { vec![] };
+        let word: Vec<u8> = if self.chance(8) { vec![0x66] } else { vec![] };
+        let long = !self.config.legacy;
+        Some(match self.rng.below(24) {
+            0..=2 => [word, rex_b, vec![0x50 | low]].concat(),
+            3..=5 => [word, rex_b, vec![0x58 | low]].concat(),
+            6 | 7 => return self.cut([word, rex_b, vec![0xb8 | low]].concat()),
+            8 => return self.cut([rex_b, vec![0xb0 | low]].concat()),
+            9 => {
+                // op al/eax, imm
+                let opcode = (self.rng.below(8) as u8) << 3 | 4 | self.rng.below(2) as u8;
+                return self.cut([word, vec![opcode]].concat());
+            }
+            10 => {
+                let opcode = 0xa8 | self.rng.below(2) as u8;
+                return self.cut([word, vec![opcode]].concat());
+            }
+            11 => vec![*self.rng.pick(&[0xf5u8, 0xf8, 0xf9, 0x9e, 0x9f, 0x90])],
+            12 => [word, vec![0x98 | self.rng.below(2) as u8]].concat(),
+            13 if long => vec![0x48, 0x98 | self.rng.below(2) as u8],
+            14 => [word, rex_b, vec![0x90 | low]].concat(),
+            15 => vec![0x9c],
+            16 => {
+                let opcode = 0xc8 | low;
+                if long {
+                    vec![0x48 | register >> 3, 0x0f, opcode]
+                } else {
+                    vec![0x0f, opcode]
+                }
+            }
+            17 => vec![0x0f, 0x31],
+            18 => vec![0x0f, 0xa2],
+            19 => vec![0xc9],
+            20 => vec![0xc8, self.rng.below(64) as u8, 0, 0],
+            21 => {
+                // push imm
+                let opcode = *self.rng.pick(&[0x68u8, 0x6a]);
+                return self.cut(vec![opcode]);
+            }
+            22 => vec![0x0f, 0x01, 0xd0],
+            _ => {
+                if long {
+                    vec![0x48 | register >> 3, 0xff, 0xc0 | low]
+                } else {
+                    vec![0x40 | (self.rng.below(2) as u8 * 8) | low]
+                }
+            }
+        })
+    }
+
+    /// `pushf`, an edit of the image, `popf`: the ways DF and AC change besides cld/std and
+    /// stac/clac. TF and IF stay clear.
+    fn popf_edit(&mut self) -> Vec<u8> {
+        let mut code = vec![0x9c];
+        let bits = *self
+            .rng
+            .pick(&[AC as u32, DF as u32, 0x8d5, 0x8d5 | AC as u32]);
+        if self.chance(50) {
+            // or dword [esp], bits
+            code.extend([0x81, 0x0c, 0x24]);
+            code.extend(bits.to_le_bytes());
+        } else {
+            // and dword [esp], !bits
+            code.extend([0x81, 0x24, 0x24]);
+            code.extend((!bits).to_le_bytes());
+        }
+        code.push(0x9d);
+        code
+    }
+
+    /// A string instruction with its registers set up for the window.
+    fn string(&mut self) -> Vec<u8> {
+        let mut code = Vec::new();
+        if self.chance(90) {
+            for opcode in [0xbeu8, 0xbf] {
+                code.push(opcode);
+                code.extend(self.window_address().to_le_bytes());
+            }
+        }
+        let opcode = *self.rng.pick(&[
+            0xa4u8, 0xa5, 0xa4, 0xa5, 0xaa, 0xab, 0xaa, 0xab, 0xa6, 0xa7, 0xae, 0xaf, 0xac, 0xad,
+        ]);
+        let count = match self.rng.below(4) {
+            0 => self.rng.below(8),
+            1 => self.rng.below(64),
+            2 => self.rng.below(1200),
+            // Whole pages, for the copies over several of them.
+            _ => self.rng.below(5) * PAGE / if opcode & 1 == 0 { 1 } else { 8 },
+        } as u32;
+        code.push(0xb9);
+        code.extend(count.to_le_bytes());
+        if self.chance(15) {
+            code.push(0xfc | self.rng.below(2) as u8);
+        }
+        if self.chance(10) {
+            code.push(0x66);
+        }
+        if self.chance(92) {
+            code.push(if self.chance(75) { 0xf3 } else { 0xf2 });
+        }
+        if !self.config.legacy && self.chance(50) {
+            code.push(0x48);
+        }
+        code.push(opcode);
+        code
+    }
+
+    /// `mandatory_prefix` as VEX.pp and EVEX.pp encode it.
+    fn vex(
+        &mut self,
+        map: u8,
+        opcode: u8,
+        mandatory_prefix: u8,
+        reg: u8,
+        wide_vector: Option<bool>,
+        memory_percent: u64,
+    ) -> Option<Vec<u8>> {
+        let (rex, operand) = self.modrm(reg, memory_percent);
+        let wide_vector = wide_vector.unwrap_or_else(|| self.chance(50));
+        let source = match self.rng.below(5) {
+            0 => 0,
+            _ => self.rng.below(if self.config.legacy { 8 } else { 16 }) as u8,
+        };
+        let w = self.rng.below(2) as u8;
+        let mut bytes = vec![
+            0xc4,
+            (!rex & 7) << 5 | map,
+            w << 7 | (!source & 0xf) << 3 | (wide_vector as u8) << 2 | mandatory_prefix,
+            opcode,
+        ];
+        bytes.extend(operand);
+        self.cut(bytes)
+    }
+
+    fn evex(&mut self, map: u8, opcode: u8, mandatory_prefix: u8) -> Option<Vec<u8>> {
+        let reg = self.vector_register();
+        let (rex, operand) = self.modrm(reg, 45);
+        let source = self.rng.below(if self.config.legacy { 8 } else { 32 }) as u8;
+        let mask = if self.chance(60) {
+            0
+        } else {
+            self.rng.below(8) as u8
+        };
+        let high_reg = !self.config.legacy && self.chance(15);
+        let length = self.rng.below(3) as u8;
+        let broadcast = self.chance(12) as u8;
+        let zeroing = (mask != 0 && self.chance(50)) as u8;
+        let w = self.rng.below(2) as u8;
+        let mut bytes = vec![
+            0x62,
+            (!rex & 7) << 5 | (!high_reg as u8) << 4 | map,
+            w << 7 | (!source & 0xf) << 3 | 1 << 2 | mandatory_prefix,
+            zeroing << 7 | length << 5 | broadcast << 4 | (!(source >> 4) & 1) << 3 | mask,
+            opcode,
+        ];
+        bytes.extend(operand);
+        self.cut(bytes)
+    }
+
+    /// Few vector registers, so values flow from one instruction to the next and the cache of
+    /// them (`Gen`'s vector slots) is hit, evicted and written back.
+    fn vector_register(&mut self) -> u8 {
+        if self.config.legacy || self.chance(80) {
+            self.rng.below(6) as u8
+        } else {
+            self.rng.below(16) as u8
+        }
+    }
+
+    /// An opcode of the SSE, AVX and AVX-512 parts of map 1, 2 or 3.
+    fn vector_opcode(&mut self) -> (u8, u8) {
+        match self.rng.below(10) {
+            0..=6 => loop {
+                let opcode = self.rng.next() as u8;
+                if matches!(opcode, 0x10..=0x17 | 0x28..=0x2f | 0x50..=0x76 | 0x7c..=0x7f | 0xc2 | 0xc4..=0xc6 | 0xd0..=0xfe)
+                {
+                    return (1, opcode);
+                }
+            },
+            7 | 8 => (2, self.rng.next() as u8),
+            _ => (3, self.rng.next() as u8),
+        }
+    }
+
+    /// A vector instruction, nearly always one that exists: most of the encoding space is #UD,
+    /// and a program of those would never get anywhere.
+    fn vector(&mut self) -> Option<Vec<u8>> {
+        let bytes = self.vector_encoding()?;
+        if self.chance(1) || self.probe.accepts(&bytes) {
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+
+    fn vector_encoding(&mut self) -> Option<Vec<u8>> {
+        let (map, opcode) = self.vector_opcode();
+        let prefix = match self.rng.below(8) {
+            0..=2 => 0,
+            3..=5 => 1,
+            6 => 2,
+            _ => 3,
+        };
+        match self.rng.below(10) {
+            0..=4 => {
+                // crc32/movbe/BMI rows of maps 2 and 3 come out too, which is fine; the CET
+                // (f5, f6) and key-locker (d8..) corners of map 2 only in their vector forms.
+                if map == 2 && matches!(opcode, 0x80..=0x82 | 0xf5 | 0xf6 | 0xf8..=0xff) {
+                    return None;
+                }
+                let prefixes: &[u8] = [&[][..], &[0x66], &[0xf3], &[0xf2]][prefix as usize];
+                let escape: &[u8] = match map {
+                    1 => &[0x0f, opcode],
+                    2 => &[0x0f, 0x38, opcode],
+                    _ => &[0x0f, 0x3a, opcode],
+                };
+                let reg = self.vector_register();
+                self.legacy_encoded(prefixes, escape, reg, 15, 45)
+            }
+            5..=7 => {
+                let reg = self.vector_register();
+                self.vex(map, opcode, prefix, reg, None, 45)
+            }
+            _ => self.evex(map, opcode, prefix),
+        }
+    }
+
+    /// `ldmxcsr` of a value made on the stack, or `stmxcsr`.
+    fn mxcsr(&mut self) -> Vec<u8> {
+        if self.chance(40) {
+            // push rax; stmxcsr [rsp]; pop rax
+            return vec![0x50, 0x0f, 0xae, 0x1c, 0x24, 0x58];
+        }
+        let value = random_mxcsr(&mut self.rng);
+        let mut code = vec![0x68];
+        code.extend(value.to_le_bytes());
+        // ldmxcsr [rsp]; pop rax
+        code.extend([0x0f, 0xae, 0x14, 0x24, 0x58]);
+        code
+    }
+
+    fn instruction(&mut self) -> Vec<u8> {
+        loop {
+            let choice = self.rng.below(100);
+            if self.config.vectors && choice < 45 {
+                if self.chance(4) {
+                    return self.mxcsr();
+                }
+                match self.vector() {
+                    Some(bytes) => return bytes,
+                    None => continue,
+                }
+            }
+            if self.config.smap && self.chance(18) {
+                return match self.rng.below(5) {
+                    0 | 1 => vec![0x0f, 0x01, 0xcb],
+                    2 | 3 => vec![0x0f, 0x01, 0xca],
+                    _ => self.popf_edit(),
+                };
+            }
+            let made = match self.rng.below(100) {
+                0..=74 => self.integer(),
+                75..=91 => self.short_form(),
+                92..=97 => Some(self.string()),
+                98 => Some(self.popf_edit()),
+                _ => Some(vec![0xfc | self.rng.below(2) as u8]),
+            };
+            if let Some(bytes) = made {
+                return bytes;
+            }
+        }
+    }
+
+    /// An instruction whose last four bytes are an immediate, for `Item::Patch`.
+    fn patchable(&mut self) -> Vec<u8> {
+        let immediate = (self.rng.next() as u32).to_le_bytes();
+        let register = *self.rng.pick(&self.roles.data) & 7;
+        let register = if register == RSP_NUMBER { 0 } else { register };
+        let opcode: &[u8] = match self.rng.below(3) {
+            0 => &[0xb8 | register],
+            1 => &[0x81, 0xc0 | register],
+            _ => &[0x05],
+        };
+        [opcode, &immediate].concat()
+    }
+
+    fn body_item(&mut self, index: usize, end: usize, functions: &[usize]) -> Item {
+        let start = if index >= functions[0] {
+            *functions.iter().rev().find(|&&f| f <= index).unwrap()
+        } else {
+            0
+        };
+        let ahead = |generator: &mut Self, reach: u64| {
+            (index + 1 + generator.rng.below(reach) as usize).min(end)
+        };
+        match self.rng.below(100) {
+            0..=15 => Item::Jcc {
+                condition: self.rng.below(16) as u8,
+                target: ahead(self, 9),
+                near: self.chance(10),
+            },
+            16 => Item::JumpIfCountZero {
+                target: ahead(self, 9),
+            },
+            17..=19 => Item::Jmp {
+                target: ahead(self, 6),
+                near: self.chance(10),
+            },
+            20 | 21 if index > start => Item::Jcc {
+                condition: self.rng.below(16) as u8,
+                target: start + self.rng.below((index - start) as u64) as usize,
+                near: self.chance(10),
+            },
+            22 | 23 if index < functions[0] => Item::Call {
+                target: *self.rng.pick(functions),
+            },
+            24 => Item::Indirect {
+                target: if index < functions[0] && self.chance(70) {
+                    *self.rng.pick(functions)
+                } else {
+                    ahead(self, 6)
+                },
+                register: *self.rng.pick(&[0, 1, 2, 3, 6, 7]),
+                call: self.chance(70),
+            },
+            25 | 26 => Item::Raw(self.patchable()),
+            // Few: a patch in a loop makes the JIT translate and link everything again each time
+            // round, which is most of the run time.
+            27 if self.chance(40) => Item::Patch {
+                // `program` picks one.
+                target: 0,
+                value: self.rng.next() as u32,
+                byte: self.chance(40),
+                through_alias: self.chance(40),
+            },
+            _ => Item::Raw(self.instruction()),
+        }
+    }
+
+    fn program(&mut self) -> Program {
+        let functions: Vec<usize> = (0..FUNCTIONS)
+            .map(|index| PROGRAM_ITEMS + 1 + index * (FUNCTION_ITEMS + 1))
+            .collect();
+        let mut items = Vec::new();
+        for index in 0..PROGRAM_ITEMS {
+            items.push(self.body_item(index, PROGRAM_ITEMS, &functions));
+        }
+        items.push(Item::Raw(vec![HLT]));
+        for &start in &functions {
+            for index in start..start + FUNCTION_ITEMS {
+                items.push(self.body_item(index, start + FUNCTION_ITEMS, &functions));
+            }
+            items.push(Item::Raw(vec![0xc3]));
+        }
+        // A patch must land on an immediate: anywhere else it would make other instructions,
+        // among them ones that reach devices or control registers.
+        let patchable: Vec<usize> = (0..items.len())
+            .filter(|&index| matches!(&items[index], Item::Raw(bytes) if is_patchable(bytes)))
+            .collect();
+        for item in &mut items {
+            if let Item::Patch { target, .. } = item {
+                if patchable.is_empty() {
+                    *item = Item::Raw(self.patchable());
+                } else {
+                    *target = *self.rng.pick(&patchable);
+                }
+            }
+        }
+        Program {
+            items,
+            legacy: self.config.legacy,
+        }
+    }
+}
+
+fn is_patchable(bytes: &[u8]) -> bool {
+    match bytes {
+        [0xb8..=0xbf, rest @ ..] | [0x05, rest @ ..] => rest.len() == 4,
+        [0x81, modrm, rest @ ..] => *modrm >= 0xc0 && rest.len() == 4,
+        _ => false,
+    }
+}
+
+/// An offset in a page: often near its end, so accesses cross into the next one.
+fn page_offset(rng: &mut Rng) -> u64 {
+    match rng.below(4) {
+        0 => PAGE - 1 - rng.below(72),
+        1 => 0,
+        2 => rng.below(PAGE / 64) * 64,
+        _ => rng.below(PAGE),
+    }
+}
+
+fn random_mxcsr(rng: &mut Rng) -> u32 {
+    const DEFAULT: u32 = 0x1f80;
+    const STICKY_AND_CONTROL: u32 = 0xe07f;
+    let mut value = DEFAULT;
+    if rng.below(2) == 0 {
+        value |= rng.next() as u32 & STICKY_AND_CONTROL;
+    }
+    if rng.below(12) == 0 {
+        value &= !(1 << (7 + rng.below(6)));
+    }
+    value
+}
+
+fn random_value(rng: &mut Rng) -> u64 {
+    match rng.below(4) {
+        0 => *rng.pick(&INTERESTING),
+        1 => rng.below(256),
+        _ => rng.next(),
+    }
+}
+
+/// A vector lane pair: random bits, or floats that make every kind of result.
+fn random_lane(rng: &mut Rng) -> u128 {
+    const DOUBLES: [f64; 10] = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.5,
+        1e300,
+        -1e-310,
+        f64::INFINITY,
+        f64::NAN,
+        3.999,
+        2147483648.0,
+    ];
+    let mut half = || match rng.below(5) {
+        0 => rng.pick(&DOUBLES).to_bits(),
+        1 => {
+            let low = (*rng.pick(&DOUBLES) as f32).to_bits() as u64;
+            low | ((*rng.pick(&DOUBLES) as f32).to_bits() as u64) << 32
+        }
+        2 => 0,
+        _ => rng.next(),
+    };
+    half() as u128 | (half() as u128) << 64
+}
+
+/// Sets up one of the two CPUs. Called with the same arguments for both.
+struct Machine {
+    harness: Harness,
+    /// Address of the window's first page-table entry.
+    table: u64,
+}
+
+impl Machine {
+    fn new(config: Config, seed: u64) -> Machine {
+        let mut harness = Harness::new(&[HLT]);
+        let table = if config.legacy {
+            Self::legacy_tables(&mut harness)
+        } else {
+            Self::long_tables(&mut harness, config)
+        };
+        harness.cpu.cr4 |= CR4_OSFXSR | CR4_OSXSAVE;
+        harness.cpu.cr0 |= CR0_WRITE_PROTECT;
+        harness.cpu.xcr0 = XCR0_SUPPORTED;
+        if config.smap {
+            harness.cpu.cr4 |= CR4_SMAP;
+        }
+        if config.shadow_stack {
+            harness.cpu.cr4 |= CR4_CET;
+            harness.cpu.cet.s_cet = CET_SH_STK_EN;
+            harness.cpu.cet.u_cet = CET_SH_STK_EN;
+        }
+        let mut machine = Machine { harness, table };
+        let mut rng = Rng(seed | 1);
+        for page in 0..WINDOW_PAGES {
+            // Runs of pages contiguous in RAM and single ones, in a permutation of the frames.
+            let run = page / 8;
+            let frame = if run.is_multiple_of(2) {
+                page
+            } else {
+                run * 8 + (page * 5 + 3) % 8
+            };
+            machine.map(config, page, frame, &mut rng);
+        }
+        machine.harness.cpu.flush_tlb();
+        machine
+    }
+
+    fn long_tables(harness: &mut Harness, config: Config) -> u64 {
+        /// Where `boot::load` puts its tables.
+        const BOOT_PAGE_TABLES: std::ops::Range<u64> = 0x9000..0x1_0000;
+        let entry = |harness: &Harness, table: u64, linear: u64, shift: u32| {
+            (harness.read_u64(table) & PTE_ADDRESS) + ((linear >> shift) & 0x1ff) * 8
+        };
+        // With SMAP the code is on supervisor pages: programs store to it with AC clear.
+        if config.user {
+            for address in BOOT_PAGE_TABLES.step_by(8) {
+                let value = harness.read_u64(address);
+                if value & PTE_P != 0 {
+                    harness.write_u64(address, value | PTE_U);
+                }
+            }
+        }
+        let pml4e = harness.cpu.cr3 & PTE_ADDRESS;
+        let first_directory = entry(harness, entry(harness, pml4e, 0, 30), 0, 21);
+        for index in 0..CODE_AREA / PDE_SPAN {
+            harness.write_u64(first_directory + index * 8, 0);
+        }
+        let pdpte = entry(harness, pml4e, WINDOW, 30);
+        for upper in [pml4e, pdpte] {
+            let value = harness.read_u64(upper);
+            assert_ne!(value & PTE_P, 0, "the boot map covers the window's GiB");
+            harness.write_u64(upper, value | PTE_U);
+        }
+        for window in [WINDOW, WINDOW_AGAIN] {
+            assert_eq!(window % PDE_SPAN, 0);
+            let pde = entry(harness, pdpte, window, 21);
+            harness.write_u64(pde, WINDOW_TABLE | PTE_P | PTE_W | PTE_U);
+        }
+        let pde = entry(harness, pdpte, CODE_ALIAS, 21);
+        let user = if config.user { PTE_U } else { 0 };
+        harness.write_u64(pde, CODE_AREA | PTE_P | PTE_W | PTE_LARGE | user);
+        WINDOW_TABLE
+    }
+
+    fn legacy_tables(harness: &mut Harness) -> u64 {
+        enter_protected32(harness);
+        let mut tables = LegacyTables::new(&mut harness.cpu);
+        let flags = PTE_P | PTE_W | PTE_U;
+        for linear in (CODE_AREA..HARNESS_RAM_BYTES as u64).step_by(FOUR_MIB as usize) {
+            tables.map_4m(&mut harness.cpu, linear, linear, flags);
+        }
+        let table = tables.map_4k(&mut harness.cpu, WINDOW, WINDOW_PHYS, flags, flags);
+        // The second mapping shares the first one's page table.
+        let first = tables.directory_entry_address(WINDOW) as usize;
+        let again = tables.directory_entry_address(WINDOW_AGAIN) as usize;
+        let entry = harness.read(first as u64, 4);
+        harness.write(again as u64, &entry);
+        assert_eq!(CODE_AREA % FOUR_MIB, 0);
+        tables.map_4m(&mut harness.cpu, CODE_ALIAS, CODE_AREA, flags);
+        table
+    }
+
+    /// Points window page `page` at frame `frame`, with random rights.
+    fn map(&mut self, config: Config, page: u64, frame: u64, rng: &mut Rng) {
+        let mut flags = match rng.below(20) {
+            0..=8 => PTE_P | PTE_W,
+            9..=14 => PTE_P | PTE_W | PTE_U,
+            15 | 16 => PTE_P,
+            17 => PTE_P | PTE_U,
+            _ => 0,
+        };
+        // Pages that both privileges and both SMAP states can use keep programs going.
+        if config.user && rng.below(3) != 0 {
+            flags |= PTE_U;
+        }
+        flags |= rng.next() & (PTE_ACCESSED | PTE_DIRTY);
+        if config.shadow_stack && page >= WINDOW_PAGES - SHADOW_PAGES {
+            flags = PTE_P | PTE_ACCESSED | PTE_DIRTY;
+            if page == WINDOW_PAGES - 1 {
+                flags |= PTE_U;
+            }
+        }
+        let entry = (WINDOW_PHYS + frame * PAGE) | flags;
+        if config.legacy {
+            self.harness
+                .write(self.table + page * 4, &(entry as u32).to_le_bytes());
+        } else {
+            self.harness.write_u64(self.table + page * 8, entry);
+        }
+    }
+
+    fn page_flags(&self, config: Config, page: u64) -> u64 {
+        if config.legacy {
+            let entry = self.harness.read(self.table + page * 4, 4);
+            u32::from_le_bytes(entry.try_into().unwrap()) as u64
+        } else {
+            self.harness.read_u64(self.table + page * 8)
+        }
+    }
+
+    fn fill_window(&mut self, seed: u64) {
+        let mut rng = Rng(seed ^ 0x5555_aaaa | 1);
+        let mut data = vec![0u8; (WINDOW_PAGES * PAGE) as usize];
+        for chunk in data.chunks_mut(8) {
+            let value = if rng.0 & 3 == 0 { 0 } else { rng.next() };
+            chunk.copy_from_slice(&value.to_le_bytes());
+            rng.next();
+        }
+        // As code: a wild jump may have had an earlier program run the window's old contents.
+        self.write_code(WINDOW_PHYS, &data);
+    }
+
+    /// The state a round starts in: registers by role, vector registers, flags and privilege.
+    fn begin_round(&mut self, config: Config, roles: &Roles, start: u64, seed: u64) {
+        let mut rng = Rng(seed | 1);
+        rng.next();
+        let user = config.user && rng.below(2) == 0;
+        let usable: Vec<u64> = (0..WINDOW_PAGES)
+            .filter(|&page| {
+                let flags = self.page_flags(config, page);
+                flags & PTE_P != 0 && flags & PTE_W != 0 && (!user || flags & PTE_U != 0)
+            })
+            .collect();
+        let pointer = |rng: &mut Rng| {
+            let page = if rng.below(12) == 0 {
+                rng.below(WINDOW_PAGES)
+            } else {
+                *rng.pick(&usable[..usable.len().min(12)])
+            };
+            let window = if rng.below(8) == 0 {
+                WINDOW_AGAIN
+            } else {
+                WINDOW
+            };
+            window + page * PAGE + page_offset(rng)
+        };
+        if config.legacy {
+            if user {
+                enter_ring3(&mut self.harness, 0);
+            } else {
+                let cs = crate::cpu::legacy_support::LEGACY_CS;
+                let ds = crate::cpu::legacy_support::LEGACY_DS;
+                use crate::cpu::legacy_support::flat_segment;
+                self.harness.cpu.seg = [flat_segment(ds, 0x92, 0xc); 6];
+                self.harness.cpu.seg[crate::cpu::SEG_CS] = flat_segment(cs, 0x9a, 0xc);
+                self.harness.cpu.set_cpl(0);
+            }
+        } else {
+            self.harness.cpu.set_cpl(if user { 3 } else { 0 });
+        }
+        let cpu = &mut self.harness.cpu;
+        let mask = if config.legacy {
+            u32::MAX as u64
+        } else {
+            u64::MAX
+        };
+        for register in 0..16u8 {
+            let value = if roles.pointers.contains(&register) || register == RSP_NUMBER {
+                let address = pointer(&mut rng);
+                if register == RSP_NUMBER && rng.below(4) != 0 {
+                    address & !7
+                } else {
+                    address
+                }
+            } else if register == roles.index {
+                rng.below(64)
+            } else {
+                random_value(&mut rng) & mask
+            };
+            cpu.gpr[register as usize] = if config.legacy && register >= 8 {
+                0
+            } else {
+                value
+            };
+        }
+        if config.legacy {
+            // A string destination that runs past 4 GiB is the accepted difference
+            // `straddles_4gib` describes, which also shows in the source page's Accessed bit.
+            const LAST_STRING_ELEMENT: u64 = u32::MAX as u64 - 3;
+            cpu.gpr[RDI] = cpu.gpr[RDI].min(LAST_STRING_ELEMENT);
+        }
+        for register in 0..16 {
+            cpu.xmm[register] = random_lane(&mut rng);
+            cpu.ymm_hi[register] = random_lane(&mut rng);
+            cpu.zmm_hi[register] = [random_lane(&mut rng), random_lane(&mut rng)];
+            cpu.zmm_extra[register] = std::array::from_fn(|_| random_lane(&mut rng));
+        }
+        for mask in &mut cpu.opmask {
+            *mask = random_value(&mut rng);
+        }
+        cpu.mxcsr = random_mxcsr(&mut rng);
+        cpu.fcw = 0x37f;
+        cpu.fsw = 0;
+        cpu.ftw = 0;
+        cpu.seg[SEG_FS].base = rng.below(3) * PAGE;
+        cpu.seg[SEG_GS].base = rng.below(3) * 8;
+        // Whole: a stray popf can have set TF, which would single-step from then on.
+        cpu.eflags = 0;
+        cpu.set_eflags_arith(rng.next() & ARITH);
+        if rng.below(10) == 0 {
+            cpu.eflags |= DF;
+        }
+        if rng.below(3) == 0 {
+            cpu.eflags |= AC;
+        }
+        if config.shadow_stack {
+            let page = WINDOW_PAGES - if user { 1 } else { 2 };
+            cpu.cet.ssp = WINDOW + page * PAGE + PAGE / 2;
+        }
+        if config.vectors {
+            // Now and then one reason for vector instructions to fault. A block checks once, so
+            // a way into a join that has not checked must not count as one that has.
+            cpu.cr0 &= !CR0_TASK_SWITCHED;
+            cpu.cr4 |= CR4_OSFXSR | CR4_OSXSAVE;
+            cpu.xcr0 = XCR0_SUPPORTED;
+            match rng.below(32) {
+                0 | 1 => cpu.cr0 |= CR0_TASK_SWITCHED,
+                2 => cpu.cr4 &= !CR4_OSFXSR,
+                3 => cpu.cr4 &= !CR4_OSXSAVE,
+                4 => cpu.xcr0 &= !XCR0_AVX512,
+                _ => {}
+            }
+        }
+        cpu.rip = start;
+        cpu.halted = false;
+    }
+}
+
+/// The accepted differences in 32-bit code (`docs/plans/42-legacy-jit.md`, "The 4 GiB wrap" and
+/// "String instructions"): an access that runs past 4 GiB is #GP(0) from generated code, whatever
+/// segment it is through, where the interpreter says #SS(0) through SS and lets implicit stack
+/// accesses wrap; and a string instruction whose destination runs past it reads its source first,
+/// which may fault, where the interpreter checks the destination's limit before that.
+fn straddles_4gib(jit: &Stop, interpreter: &Stop, harness: &Harness) -> bool {
+    const WIDEST: u64 = 64;
+    const WIDEST_STRING_ELEMENT: u64 = 4;
+    let page_fault = |stop: &Stop| {
+        matches!(
+            stop,
+            Stop::Fault {
+                vector: VECTOR_PAGE_FAULT,
+                ..
+            }
+        )
+    };
+    if page_fault(jit) && *interpreter == fault(VECTOR_GENERAL_PROTECTION, Some(0)) {
+        let destination = harness.cpu.gpr[RDI] & u32::MAX as u64;
+        return destination + WIDEST_STRING_ELEMENT - 1 > u32::MAX as u64;
+    }
+    if *jit != fault(VECTOR_GENERAL_PROTECTION, Some(0)) || jit == interpreter {
+        return false;
+    }
+    match interpreter {
+        stop if page_fault(stop) => {
+            let address = harness.cpu.cr2;
+            address < WIDEST || address > u32::MAX as u64 - WIDEST
+        }
+        other => *other == fault(VECTOR_STACK_FAULT, Some(0)),
+    }
+}
+
+struct Lockstep {
+    config: Config,
+    interpreter: Machine,
+    jit: Machine,
+    /// The registers the last round began with.
+    round_start: String,
+    describe_rounds: bool,
+    coverage: Coverage,
+}
+
+/// What the programs reached, printed by `hunt`: a change to the generator that makes most rounds
+/// end in their first instructions would otherwise go unnoticed.
+#[derive(Default, Debug)]
+struct Coverage {
+    rounds: u64,
+    halted: u64,
+    deadlines: u64,
+    page_faults: u64,
+    protection_faults: u64,
+    invalid_opcodes: u64,
+    other_faults: u64,
+    instructions: u64,
+}
+
+/// What a round is told to do, all of it derived from the seed.
+struct RoundPlan {
+    index: u64,
+    seed: u64,
+    /// Deadlines at random points, not only the end of the budget.
+    deadlines: bool,
+}
+
+impl Lockstep {
+    /// `None` on a host without a JIT.
+    fn new(config: Config, seed: u64) -> Option<Lockstep> {
+        let interpreter = Machine::new(config, seed);
+        let mut jit = Machine::new(config, seed);
+        jit.harness.enable_jit().then_some(Lockstep {
+            config,
+            interpreter,
+            jit,
+            round_start: String::new(),
+            describe_rounds: false,
+            coverage: Coverage::default(),
+        })
+    }
+
+    fn both(&mut self) -> [&mut Machine; 2] {
+        [&mut self.interpreter, &mut self.jit]
+    }
+
+    fn compare(&self, slot_address: u64) -> Option<String> {
+        let (jit, interpreter) = (&self.jit.harness, &self.interpreter.harness);
+        let (ours, oracle) = (jit.snapshot(), interpreter.snapshot());
+        if ours != oracle {
+            return Some(describe(&ours, &oracle));
+        }
+        if jit.cpu.cr2 != interpreter.cpu.cr2 {
+            return Some(format!(
+                "cr2: jit {:#x}, interpreter {:#x}",
+                jit.cpu.cr2, interpreter.cpu.cr2
+            ));
+        }
+        let table = self.interpreter.table;
+        let ranges = [
+            ("window", WINDOW_PHYS, WINDOW_PAGES * PAGE),
+            ("page table", table, PAGE),
+            ("code", slot_address, CODE_SLOT_BYTES),
+        ];
+        for (name, start, length) in ranges {
+            let range = start as usize..(start + length) as usize;
+            let (ours, oracle) = (&jit.cpu.ram[range.clone()], &interpreter.cpu.ram[range]);
+            if ours != oracle {
+                let offset = ours.iter().zip(oracle).position(|(a, b)| a != b).unwrap();
+                return Some(format!(
+                    "{name} differs at +{offset:#x}: jit {:02x?}, interpreter {:02x?}",
+                    &ours[offset..(offset + 16).min(ours.len())],
+                    &oracle[offset..(offset + 16).min(ours.len())]
+                ));
+            }
+        }
+        None
+    }
+
+    /// One round of the program at `slot_address + offset`.
+    fn round(
+        &mut self,
+        program: &Program,
+        roles: &Roles,
+        slot_address: u64,
+        offset: u64,
+        plan: &RoundPlan,
+    ) -> Option<String> {
+        let config = self.config;
+        let mut rng = Rng(plan.seed ^ 0xc3c3_3c3c | 1);
+        rng.next();
+        if plan.index != 0 && rng.below(5) == 0 {
+            let page = rng.below(WINDOW_PAGES);
+            let frame = rng.below(WINDOW_PAGES - SHADOW_PAGES);
+            let rights = rng.next();
+            for machine in self.both() {
+                machine.map(config, page, frame, &mut Rng(rights | 1));
+                machine.harness.cpu.flush_tlb();
+            }
+        }
+        let code_base = if rng.below(3) == 0 {
+            CODE_ALIAS + (slot_address - CODE_AREA)
+        } else {
+            slot_address
+        };
+        let base = code_base + offset;
+        // Absolute addresses in the code depend on where it runs.
+        let (mut code, starts) = program.assemble(base);
+        let end = code.len();
+        // For a program that runs off its end (a reduced one may).
+        code.extend([HLT; TRAILING_HALTS]);
+        for machine in self.both() {
+            machine.write_code(slot_address + offset, &code);
+            machine.begin_round(config, roles, base, plan.seed);
+        }
+        self.round_start = if self.describe_rounds {
+            self.interpreter.harness.cpu.dump_regs()
+        } else {
+            String::new()
+        };
+        self.coverage.rounds += 1;
+        let begin = self.interpreter.harness.cpu.icount;
+        for _ in 0..MAX_STOPS {
+            let used = self.interpreter.harness.cpu.icount - begin;
+            if used >= ROUND_BUDGET {
+                break;
+            }
+            let budget = if plan.deadlines && rng.below(3) == 0 {
+                1 + rng.below(60)
+            } else {
+                ROUND_BUDGET - used
+            };
+            let from = self.interpreter.harness.cpu.rip;
+            let stop = self.jit.harness.run(budget);
+            let retired = self
+                .jit
+                .harness
+                .cpu
+                .icount
+                .wrapping_sub(self.interpreter.harness.cpu.icount);
+            if retired as i64 <= 0 {
+                return Some(format!(
+                    "the JIT's icount moved by {} from {from:#x} ({stop:?})",
+                    retired as i64
+                ));
+            }
+            let expected = self.interpreter.harness.run(retired);
+            if self.config.legacy && straddles_4gib(&stop, &expected, &self.interpreter.harness) {
+                let cr2 = self.interpreter.harness.cpu.cr2;
+                self.jit.harness.cpu.cr2 = cr2;
+                break;
+            }
+            if stop != expected {
+                return Some(format!(
+                    "round {} from {from:#x}, {retired} instructions: jit {stop:?} at {:#x}, interpreter {expected:?} at {:#x}, {}",
+                    plan.index,
+                    self.jit.harness.cpu.rip,
+                    self.interpreter.harness.cpu.rip,
+                    self.compare(slot_address).unwrap_or_default(),
+                ));
+            }
+            if let Some(difference) = self.compare(slot_address) {
+                return Some(format!(
+                    "round {} from {from:#x}, {retired} instructions, {stop:?}: {difference}",
+                    plan.index
+                ));
+            }
+            let coverage = &mut self.coverage;
+            coverage.instructions += retired;
+            *match stop {
+                Stop::Halted | Stop::Exit(_) => &mut coverage.halted,
+                Stop::Limit => &mut coverage.deadlines,
+                Stop::Fault {
+                    vector: VECTOR_PAGE_FAULT,
+                    ..
+                } => &mut coverage.page_faults,
+                Stop::Fault {
+                    vector: VECTOR_GENERAL_PROTECTION | VECTOR_STACK_FAULT,
+                    ..
+                } => &mut coverage.protection_faults,
+                Stop::Fault {
+                    vector: VECTOR_INVALID_OPCODE,
+                    ..
+                } => &mut coverage.invalid_opcodes,
+                Stop::Fault { .. } => &mut coverage.other_faults,
+            } += 1;
+            match stop {
+                Stop::Halted | Stop::Exit(_) => break,
+                Stop::Limit => {}
+                Stop::Fault {
+                    vector: VECTOR_DEBUG,
+                    ..
+                } => break,
+                Stop::Fault { .. } => {
+                    let at = self.interpreter.harness.cpu.rip.wrapping_sub(base);
+                    let next = starts.iter().find(|&&start| start as u64 > at);
+                    match next {
+                        Some(&next) if next < end && rng.below(4) != 0 => {
+                            for machine in self.both() {
+                                machine.harness.cpu.rip = base + next as u64;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Machine {
+    /// Replaces the program's bytes where they changed, as a store or DMA would.
+    fn write_code(&mut self, address: u64, code: &[u8]) {
+        if self.harness.read(address, code.len()) == code {
+            return;
+        }
+        self.harness.write(address, code);
+        for page in address / PAGE..=(address + code.len() as u64 - 1) / PAGE {
+            if self.harness.cpu.page_has_code[page as usize] != 0 {
+                self.harness.cpu.code_written(page as usize);
+            }
+        }
+        self.harness.cpu.block_exit_requested = false;
+    }
+}
+
+/// The fields of two snapshots that differ.
+fn describe(ours: &Snapshot, oracle: &Snapshot) -> String {
+    let mut text = String::new();
+    let mut note = |name: String, ours: String, oracle: String| {
+        if ours != oracle {
+            text += &format!("{name}: jit {ours}, interpreter {oracle}; ");
+        }
+    };
+    for index in 0..16 {
+        note(
+            format!("r{index}"),
+            format!("{:#x}", ours.gpr[index]),
+            format!("{:#x}", oracle.gpr[index]),
+        );
+        let vector = |state: &Snapshot| {
+            format!(
+                "{:032x?} {:032x} {:032x}",
+                state.zmm_hi[index], state.ymm_hi[index], state.xmm[index]
+            )
+        };
+        note(format!("zmm{index}"), vector(ours), vector(oracle));
+        note(
+            format!("zmm{}", index + 16),
+            format!("{:032x?}", ours.zmm_extra[index]),
+            format!("{:032x?}", oracle.zmm_extra[index]),
+        );
+    }
+    let rest = |state: &Snapshot| {
+        format!(
+            "rip {:#x} eflags {:#x} k {:x?} mxcsr {:#x} icount {} ssp {:#x} x87 {:x?} {:x} {:x} cpl {}",
+            state.rip,
+            state.eflags,
+            state.opmask,
+            state.mxcsr,
+            state.icount,
+            state.ssp,
+            state.st,
+            state.fsw,
+            state.ftw,
+            state.cpl
+        )
+    };
+    note("state".into(), rest(ours), rest(oracle));
+    text
+}
+
+struct Case {
+    config: Config,
+    seed: u64,
+    program: Program,
+    roles: Roles,
+    slot: u64,
+    offset: u64,
+}
+
+impl Case {
+    fn new(config: Config, seed: u64, slot: u64, probe: &mut Probe) -> Case {
+        let mut generator = Generator::new(seed, config, probe);
+        let program = generator.program();
+        // Anywhere in the first page, so programs cross into the next one at every point.
+        let offset = generator.rng.below(PAGE);
+        Case {
+            config,
+            seed,
+            program,
+            roles: generator.roles,
+            slot,
+            offset,
+        }
+    }
+
+    fn slot_address(&self) -> u64 {
+        CODE_AREA + self.slot * CODE_SLOT_BYTES
+    }
+
+    fn run(&self, lockstep: &mut Lockstep, rounds: &[u64], deadlines: bool) -> Option<String> {
+        let slot_address = self.slot_address();
+        for machine in lockstep.both() {
+            machine.fill_window(self.seed);
+        }
+        rounds.iter().find_map(|&index| {
+            let plan = RoundPlan {
+                index,
+                seed: self
+                    .seed
+                    .wrapping_mul(0x2545_f491_4f6c_dd1d)
+                    .wrapping_add(index.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                deadlines,
+            };
+            lockstep.round(&self.program, &self.roles, slot_address, self.offset, &plan)
+        })
+    }
+
+    fn run_alone(&self, rounds: &[u64], deadlines: bool) -> Option<String> {
+        let mut lockstep = Lockstep::new(self.config, MACHINE_SEED)?;
+        lockstep.describe_rounds = true;
+        let difference = self.run(&mut lockstep, rounds, deadlines)?;
+        Some(format!("{difference}\nstart {}", lockstep.round_start))
+    }
+
+    /// Drops whatever the failure does not need and describes what is left.
+    fn reduce(mut self, first_difference: String) -> String {
+        let mut rounds: Vec<u64> = (0..ROUNDS).collect();
+        let mut deadlines = true;
+        let Some(mut difference) = self.run_alone(&rounds, deadlines) else {
+            return format!(
+                "{:?} seed {}: only after other programs: {first_difference}",
+                self.config, self.seed
+            );
+        };
+        if let Some(simpler) = self.run_alone(&rounds, false) {
+            (deadlines, difference) = (false, simpler);
+        }
+        for index in (0..ROUNDS).rev() {
+            let fewer: Vec<u64> = rounds.iter().copied().filter(|&r| r != index).collect();
+            if let Some(simpler) = self.run_alone(&fewer, deadlines) {
+                (rounds, difference) = (fewer, simpler);
+            }
+        }
+        loop {
+            let mut progress = false;
+            for index in 0..self.program.items.len() {
+                if matches!(self.program.items[index], Item::Nothing) {
+                    continue;
+                }
+                let kept = std::mem::replace(&mut self.program.items[index], Item::Nothing);
+                match self.run_alone(&rounds, deadlines) {
+                    Some(simpler) => {
+                        difference = simpler;
+                        progress = true;
+                    }
+                    None => self.program.items[index] = kept,
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        let (code, _) = self.program.assemble(self.slot_address() + self.offset);
+        let hex: Vec<String> = code.iter().map(|byte| format!("{byte:02x}")).collect();
+        let items: Vec<&Item> = self
+            .program
+            .items
+            .iter()
+            .filter(|item| !matches!(item, Item::Nothing))
+            .collect();
+        format!(
+            "{:?} seed {} rounds {rounds:?} deadlines {deadlines} at {:#x}: {difference}\ncode {}\nitems {items:x?}",
+            self.config,
+            self.seed,
+            self.slot_address() + self.offset,
+            hex.join("")
+        )
+    }
+}
+
+/// The page rights and frames a pair of machines starts with.
+const MACHINE_SEED: u64 = 0x1357_9bdf;
+
+/// Runs programs `first..first + count` of `config`; returns the first failure.
+fn run_batch(config: Config, first: u64, count: u64, report: bool) -> Option<String> {
+    let mut lockstep = Lockstep::new(config, MACHINE_SEED)?;
+    let mut probe = Probe::new(config);
+    let rounds: Vec<u64> = (0..ROUNDS).collect();
+    for index in 0..count {
+        let case = Case::new(config, first + index, index % CODE_SLOTS, &mut probe);
+        if let Some(difference) = case.run(&mut lockstep, &rounds, true) {
+            drop(lockstep);
+            return Some(case.reduce(difference));
+        }
+    }
+    if report {
+        let stats = lockstep.jit.harness.cpu.jit.as_ref().unwrap().stats();
+        println!("{config:?}\n  {:?}\n  {stats:?}", lockstep.coverage);
+    }
+    None
+}
+
+#[track_caller]
+fn check_config(config: Config) {
+    const PROGRAMS: u64 = 48;
+    let _guard = super::serialize_jit_tests();
+    if let Some(failure) = run_batch(config, 1, PROGRAMS, false) {
+        panic!("{failure}");
+    }
+}
+
+macro_rules! fuzz_tests {
+    ($($name:ident => $config:expr,)*) => {
+        $(#[test]
+        fn $name() {
+            check_config(CONFIGS[$config]);
+        })*
+    };
+}
+
+fuzz_tests! {
+    integer_programs => 0,
+    vector_programs => 1,
+    vector_programs_at_both_privileges => 2,
+    programs_under_smap => 3,
+    programs_with_shadow_stacks => 4,
+    flat_32_bit_programs => 5,
+    flat_32_bit_vector_programs_at_both_privileges => 6,
+    vector_programs_under_smap_with_shadow_stacks => 7,
+}
+
+/// Runs until `UEMULATOR_FUZZ_SECONDS` have passed, from `UEMULATOR_FUZZ_SEED` on (in millions),
+/// printing every failure; `UEMULATOR_FUZZ_CONFIG` keeps to one of `CONFIGS`.
+#[test]
+#[ignore = "runs for as long as UEMULATOR_FUZZ_SECONDS says"]
+fn hunt() {
+    const SEEDS_PER_START: u64 = 1_000_000;
+    const DEFAULT_SECONDS: u64 = 60;
+    const MAX_FAILURES: usize = 12;
+    let setting = |name: &str| std::env::var(name).ok().and_then(|text| text.parse().ok());
+    let seconds: u64 = setting("UEMULATOR_FUZZ_SECONDS").unwrap_or(DEFAULT_SECONDS);
+    let only: Option<usize> = setting("UEMULATOR_FUZZ_CONFIG").map(|config: u64| config as usize);
+    let mut seed = setting("UEMULATOR_FUZZ_SEED").unwrap_or(0) * SEEDS_PER_START;
+    let _guard = super::serialize_jit_tests();
+    let started = std::time::Instant::now();
+    let mut failures = 0;
+    let mut programs = 0;
+    let first = seed;
+    'hunt: loop {
+        for (index, &config) in CONFIGS.iter().enumerate() {
+            if only.is_some_and(|only| only != index) {
+                continue;
+            }
+            if started.elapsed().as_secs() >= seconds {
+                break 'hunt;
+            }
+            if let Some(failure) = run_batch(config, seed, CODE_SLOTS, seed == first) {
+                println!("FAILURE config {index}: {failure}\n");
+                failures += 1;
+                if failures >= MAX_FAILURES {
+                    break 'hunt;
+                }
+            }
+            programs += CODE_SLOTS;
+        }
+        seed += CODE_SLOTS;
+    }
+    println!("{programs} programs up to seed {seed}, {failures} failures");
+    assert_eq!(failures, 0);
+}
