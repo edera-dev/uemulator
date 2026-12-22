@@ -161,6 +161,9 @@ pub(crate) struct VcpuLinks {
     links: Vec<VcpuLink>,
     /// A vCPU wants the world stopped; the others park until it is false again.
     exclusive_requested: AtomicBool,
+    /// Of the vCPUs parked for the exclusive section, those that wait in a helper generated code
+    /// called: they return into that code (`Cpu::with_generated_code_unused`).
+    parked_in_generated_code: AtomicUsize,
     /// Held by the vCPU running an exclusive section.
     exclusive_owner: AtomicBool,
     /// vCPUs executing guest code, or on their way to or from parking. Halted, parked and
@@ -203,6 +206,7 @@ impl VcpuLinks {
                 })
                 .collect(),
             exclusive_requested: AtomicBool::new(false),
+            parked_in_generated_code: AtomicUsize::new(0),
             exclusive_owner: AtomicBool::new(false),
             running: AtomicUsize::new(count),
             invalidations: Mutex::new(InvalidationLog {
@@ -575,9 +579,18 @@ impl Cpu {
     fn park_for_exclusive(&mut self, links: &VcpuLinks) {
         // Cleared before parking: a request that arrives after this sets it again.
         self.clear_attention(ATTENTION_EXCLUSIVE);
+        // Counted before this vCPU stops counting as running, and until it runs again, so that no
+        // owner of the section can miss it.
+        let in_generated_code = self.in_generated_code as usize;
+        links
+            .parked_in_generated_code
+            .fetch_add(in_generated_code, Ordering::SeqCst);
         links.leave_running();
         links.wait_while_exclusive();
         links.enter_running();
+        links
+            .parked_in_generated_code
+            .fetch_sub(in_generated_code, Ordering::SeqCst);
     }
 
     /// Catches this vCPU up with the code other vCPUs and devices wrote since it last looked: its
@@ -590,7 +603,40 @@ impl Cpu {
         self.decode_cache_generation = self.decode_cache_generation.wrapping_add(1);
     }
 
-    /// Runs `f` with every other vCPU stopped: parked at a block boundary or halted. For what
+    /// `with_exclusive` for what replaces generated code: also waits until none of the others is
+    /// in a block. One that wants the exclusive section itself, for a split lock say, parks inside
+    /// the helper that asked, and returns into its block and that block's instructions.
+    #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+    pub(crate) fn with_generated_code_unused(&mut self, mut f: impl FnMut()) {
+        debug_assert!(!self.in_exclusive && !self.in_generated_code);
+        loop {
+            let done = self.with_exclusive(|cpu| {
+                let unused = cpu.threads.as_ref().is_none_or(|runtime| {
+                    let parked = &runtime.links.parked_in_generated_code;
+                    parked.load(Ordering::SeqCst) == 0
+                });
+                if unused {
+                    f();
+                }
+                unused
+            });
+            if done {
+                return;
+            }
+            // Let them have the section first: taking it again at once would park them again.
+            let links = self.links();
+            let mut spins = 0u32;
+            while links.parked_in_generated_code.load(Ordering::SeqCst) != 0 {
+                if links.exclusive_requested.load(Ordering::SeqCst) {
+                    self.park_for_exclusive(&links);
+                }
+                links.spin_or_yield(&mut spins);
+            }
+        }
+    }
+
+    /// Runs `f` with every other vCPU stopped: parked at a block boundary, waiting in a helper for
+    /// an exclusive section of its own, or halted. For what
     /// cannot be done to memory another vCPU may be using, or to another vCPU's state: flagging a
     /// page as code (which revokes write tags in every TLB), a locked access no host atomic
     /// covers. Never call it with the device lock held: the others could be waiting for it.

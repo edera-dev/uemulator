@@ -415,6 +415,8 @@ mod stub {
         #[cfg(test)]
         pub fn set_block_limit(&self, _limit: usize) {}
         #[cfg(test)]
+        pub fn set_segment_limit(&self, _bytes: usize) {}
+        #[cfg(test)]
         pub fn set_install_pause_micros(&self, _micros: u64) {}
         #[cfg(test)]
         pub fn set_exclusive_loops(&self, _on: bool) {}

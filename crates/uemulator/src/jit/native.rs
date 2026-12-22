@@ -1527,7 +1527,7 @@ impl Jit {
     fn evict(&mut self, cpu: &mut Cpu, segment: usize) {
         let shared = self.shared.clone();
         let observed = shared.epoch.load(Ordering::Acquire);
-        cpu.with_exclusive(|_| {
+        cpu.with_generated_code_unused(|| {
             let mut state = shared.lock();
             if shared.epoch.load(Ordering::Acquire) == observed {
                 state.evict_segment(&shared, segment);
@@ -1537,12 +1537,12 @@ impl Jit {
     }
 
     /// Flushes the whole cache, which is full, for every vCPU. The others are held outside
-    /// generated code (`Cpu::with_exclusive`) while the code is thrown away and overwritten; the
+    /// generated code (`Cpu::with_generated_code_unused`) while the code is thrown away and overwritten; the
     /// lock is not held while waiting for them.
     fn flush(&mut self, cpu: &mut Cpu) {
         let shared = self.shared.clone();
         let observed = shared.epoch.load(Ordering::Acquire);
-        cpu.with_exclusive(|_| {
+        cpu.with_generated_code_unused(|| {
             let mut state = shared.lock();
             // Another vCPU may have flushed while this one waited for its turn.
             if shared.epoch.load(Ordering::Acquire) == observed {
@@ -1689,12 +1689,18 @@ impl Cpu {
         let enter = jit.enter_trampoline();
         let (jump_cache, valid) = (jit.jump_cache_base(), jit.valid_base());
         self.jit = Some(jit);
+        #[cfg(target_arch = "aarch64")]
+        if core::mem::take(&mut self.returns_outdated) {
+            self.forget_returns();
+        }
         let code = code?;
         self.shadow_stack_on = self.shadow_stack_active();
         let run_block: extern "C" fn(*mut Cpu, u64, u64, u64) -> u64 =
             unsafe { core::mem::transmute(enter as usize) };
         super::transitions::count(self, super::transitions::Transition::RunLoopEntry);
+        self.in_generated_code = true;
         let exit_code = run_block(self as *mut Cpu, code, jump_cache, valid);
+        self.in_generated_code = false;
         helpers::check_host_float_mode(self);
         let done = exit_code >> helpers::EXIT_COUNT_SHIFT;
         // Blocks compiled without chaining count the instructions their internal branches skip.
@@ -2989,6 +2995,32 @@ mod tests {
         assert_eq!(cpu.last_block_insns, 2);
         assert_eq!(cpu.icount, 2, "the block retired two instructions in total");
         assert_eq!(cpu.rip, CODE_BASE + 5);
+    }
+
+    /// `translate` can wait for other vCPUs, one of which may do INVLPGB meanwhile.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn returns_are_forgotten_by_an_invlpg_that_comes_while_the_jit_is_away() {
+        const SOMEWHERE: u64 = 0x1234;
+        let _turn = serialize_jit_tests();
+        type Flush = fn(&mut Cpu);
+        let flushes: [Flush; 2] = [|cpu| cpu.invlpg(CODE_BASE), |cpu| cpu.flush_tlb()];
+        for flush in flushes {
+            let mut cpu = cpu_running(&ADD_THEN_HLT);
+            cpu.jit = Some(Box::new(new_jit()));
+            cpu.set_code_tag(cpu.code_tag());
+            let mut jit = cpu.jit.take().unwrap();
+            let selected = jit.returns.selected;
+            jit.returns.rings[selected][0] = ReturnEntry {
+                rip: CODE_BASE + 1,
+                landing: SOMEWHERE,
+            };
+            flush(&mut cpu);
+            cpu.jit = Some(jit);
+            cpu.step_block().unwrap();
+            let returns = &cpu.jit.as_ref().unwrap().returns;
+            assert_ne!(returns.rings[selected][0].landing, SOMEWHERE);
+        }
     }
 
     #[test]

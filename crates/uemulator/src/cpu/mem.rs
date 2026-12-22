@@ -1216,10 +1216,12 @@ impl Cpu {
     /// Generated returns go to code in the page they were called from without a TLB check
     /// (`jit::native::ReturnRings`), so they are forgotten with the translations: here all of
     /// them, for a flush or a change of TLB.
-    pub(super) fn forget_returns(&mut self) {
+    pub(crate) fn forget_returns(&mut self) {
         #[cfg(all(feature = "jit", target_arch = "aarch64"))]
         if let Some(jit) = &mut self.jit {
             jit.forget_returns();
+        } else {
+            self.returns_outdated = true;
         }
     }
 
@@ -1444,6 +1446,8 @@ impl Cpu {
         #[cfg(all(feature = "jit", target_arch = "aarch64"))]
         if let Some(jit) = &mut self.jit {
             jit.forget_returns_near(linear, TLB_LARGE_REGION_SHIFT);
+        } else {
+            self.returns_outdated = true;
         }
         let slot = tlb_slot(linear, false);
         self.empty_tlb_slot(slot);

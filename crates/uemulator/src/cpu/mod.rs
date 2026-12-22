@@ -49,6 +49,8 @@ mod rdt;
 pub(crate) mod smp;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod smp_litmus;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod smp_stress;
 #[cfg(test)]
 mod smp_tests;
 mod sse;
@@ -1046,6 +1048,13 @@ pub(crate) struct Cpu {
     /// This vCPU is inside `with_exclusive`; a nested request runs in place.
     #[snapshot(skip)]
     pub in_exclusive: bool,
+    /// Set while the native JIT's code runs, helpers it calls included.
+    #[snapshot(skip)]
+    pub in_generated_code: bool,
+    /// Translations went while `jit` was away, as it is in `step_block` while it translates and
+    /// may wait for another vCPU's INVLPGB: the return rings must go once it is back.
+    #[snapshot(skip)]
+    pub returns_outdated: bool,
     /// Large leaves behind the soft TLB (see `LargePage`): 2 MiB ones at `large_page_slot`,
     /// 1 GiB ones round robin from `giant_page_next` after them. Near the end of the struct:
     /// generated code never reads it, and the fields it does read must stay within their short
@@ -1416,6 +1425,8 @@ impl Cpu {
             invalidation_seen: 0,
             pause_count: 0,
             in_exclusive: false,
+            in_generated_code: false,
+            returns_outdated: false,
             block_exit_requested: false,
             #[cfg(test)]
             test_guarded_float: false,
