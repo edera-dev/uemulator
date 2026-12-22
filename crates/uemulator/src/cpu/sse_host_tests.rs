@@ -480,14 +480,13 @@ fn fused_and_sums_at_the_range_edges_match_the_soft_engine() {
 /// `Cpu::exec`'s shortcut for the register forms (`exec_sse_float_register`) against the path it
 /// skips (`Cpu::sse`, then `rip` moved on): the same xmm registers, MXCSR, rip and exception, with
 /// exceptions unmasked, CR4.OSXMMEXCPT both ways and CR0.TS set, on low and REX registers and with the
-/// destination as the source; and no answer for memory forms or a lock prefix.
+/// destination as the source; and no answer for memory forms.
 #[test]
 fn the_register_form_shortcut_matches_the_legacy_kernel() {
     use crate::cpu::sys::{CR0_TS, CR4_OSXMMEXCPT};
     const MODRM_XMM0_XMM1: u8 = 0xc1;
     const MODRM_XMM0_XMM0: u8 = 0xc0;
     const REX_R_B: u8 = 0x45;
-    const LOCK: u8 = 0xf0;
     const MODRM_XMM0_MEMORY: u8 = 0x06;
     let mut harness = crate::testkit::Harness::new(&[0xf4]);
     let cpu = &mut harness.cpu;
@@ -519,10 +518,6 @@ fn the_register_form_shortcut_matches_the_legacy_kernel() {
                 encode(Some(REX_R_B), MODRM_XMM0_XMM1),
                 encode(None, MODRM_XMM0_XMM0),
             ];
-            let mut locked = vec![LOCK];
-            locked.extend(&bytes);
-            let locked_insn = crate::cpu::decode::decode(&locked).unwrap();
-            assert!(cpu.exec_sse_float_register(&locked_insn).is_none());
             let mut memory_form = bytes.clone();
             *memory_form.last_mut().unwrap() = MODRM_XMM0_MEMORY;
             let memory_insn = crate::cpu::decode::decode(&memory_form).unwrap();

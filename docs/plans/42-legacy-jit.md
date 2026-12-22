@@ -57,7 +57,7 @@ What differs, and how each generator handles it:
 
 ### The 4 GiB wrap
 
-The interpreter checks the whole extent of an access against a flat segment's 4 GiB limit, so an access that starts below 4 GiB and ends above it faults (#GP, or #SS through SS). The generators' inline path cannot see it (the page-crossing slow path takes such an access), so the slow-path helpers (`helper_load`, `helper_store` and their variants) check, outside 64-bit mode, that the access does not run past 0xffffffff, and raise #GP(0) if it does (#SS through SS cannot be told apart there: in stage 1 that one difference is documented and accepted, since no real guest straddles the top of the address space).
+The interpreter checks the whole extent of an access against a flat segment's 4 GiB limit, so an access that starts below 4 GiB and ends above it faults (#GP, or #SS through SS). The generators' inline path cannot see it (the page-crossing slow path takes such an access), so the slow-path helpers (`helper_load`, `helper_store` and their variants) check, outside 64-bit mode, that the access does not run past 0xffffffff, and raise #GP(0) if it does (#SS through SS cannot be told apart there: in stage 1 that one difference is documented and accepted, since no real guest straddles the top of the address space). The interpreter's own implicit stack accesses (`leave` with EBP at 0xffffffff, for one) do not check the limit: they wrap, and fault only if the pages do. `jit/diff_fuzz.rs` ends a round there instead of comparing it (`straddles_4gib`).
 
 ## Invalidation
 

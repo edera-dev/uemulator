@@ -20,6 +20,15 @@ Optional oracle: build `../ext/qemu-uplink` out of tree (never write inside it) 
 
 `testkit::run_both`/`assert_jit_matches_interpreter`, which pass trivially on a host without a JIT. For each snippet (`jit/diff_*.rs`) and a fixed-seed random corpus (`jit/diff_random.rs`: straight-line programs from instruction templates over seeded registers and memory): run it in the interpreter and JIT from identical starting states and compare GPRs, rflags (materialized), vector and x87 state, instruction count, all of RAM, and the stop reason (exception vector/error code/CR2). The same corpus runs on the WebAssembly backend under Node (CLAUDE.md). Also run chained-TB loops and SMC (write to code page between runs) in both modes.
 
+`jit/diff_fuzz.rs` is the random corpus for control flow. Its programs have forward and backward branches, calls, indirect jumps, self-modifying stores and rep strings, over a window of pages that are unmapped, read-only, discontiguous or shared with another address, so regions, joins, links and faults halfway through a block meet in ways no hand-written case tries. It has eight configurations (64-bit and 32-bit code, supervisor and user, SMAP, shadow stacks, vectors), and one machine per engine runs many programs in turn, so translations, TLB entries and links left by one program are there for the next. The JIT runs a round first, the interpreter then retires as many instructions, and the state is compared; faults are part of the state and the round goes on past them. A failing program is reduced before it is printed. The normal suite runs a few fixed seeds of each configuration. After a change to a generator, run it for longer, with several processes on different seeds:
+
+```
+UEMULATOR_FUZZ_SECONDS=600 UEMULATOR_FUZZ_SEED=1 cargo test --release -p uemulator --lib -- \
+  --ignored --nocapture diff_fuzz::hunt
+```
+
+`UEMULATOR_FUZZ_SEED` is the starting seed in millions and `UEMULATOR_FUZZ_CONFIG` picks one configuration by index. It compares the two engines, so it cannot see a bug in code both share (`Cpu::rep_bulk`, the page walk), nor one that needs a second vCPU, an interrupt or a mode change.
+
 ## Hardware corpus
 
 `cpu/hwcorpus/`: 11,726 snippets and compiled C programs whose expected state was recorded on a real x86 CPU (`hack/hwcorpus/`), each replayed on the interpreter and the JIT. See 37.

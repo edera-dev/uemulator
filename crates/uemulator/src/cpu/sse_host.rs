@@ -708,7 +708,7 @@ impl Cpu {
     /// instructions skip `exec_two_byte` and `Cpu::sse`'s prologue (prefix, `allowed`,
     /// `form_valid`, MMX forms, the memory operand). `None` for anything else, which takes the
     /// usual path; `Cpu::sse` still handles these opcodes for the memory forms and for VEX/EVEX
-    /// through the legacy kernels. Called after the lock, SVM-intercept and legacy-mode
+    /// through the legacy kernels. Called after the SVM-intercept and legacy-mode
     /// handling in `exec`, which these instructions need nothing from. `jit::helpers::helper_exec`
     /// calls it before `exec` for 64-bit code outside an SVM guest.
     pub(crate) fn exec_sse_float_register(&mut self, i: &Insn) -> Option<ExecResult<()>> {
@@ -716,7 +716,6 @@ impl Cpu {
         if i.op >> 8 != OPCODE_MAP_0F
             || i.vex
             || i.evex
-            || i.lock
             || i.md != MODRM_MOD_REGISTER
             || !matches!(opcode, 0x51 | 0x58 | 0x59 | 0x5c..=0x5f)
         {

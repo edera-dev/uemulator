@@ -742,6 +742,86 @@ fn vector_move_gate_raises_ud_and_nm_like_the_interpreter() {
     );
 }
 
+/// MMX instructions run without CR4.OSFXSR, so one that ran says nothing about whether the SSE
+/// instructions after it may.
+#[test]
+fn an_sse_instruction_after_an_mmx_one_still_raises_ud_without_osfxsr() {
+    // paddw mm0, mm1; movdqu xmm0, [rbx]; hlt
+    let code = [0x0f, 0xfd, 0xc1, 0xf3, 0x0f, 0x6f, 0x03, 0xf4];
+    let without_osfxsr = |harness: &mut Harness| {
+        sse_setup(harness);
+        harness.cpu.cr4 &= !CR4_OSFXSR;
+    };
+    check_stop_with(&code, without_osfxsr, fault(6, None));
+    // The same with a memory operand: paddw mm0, [rbx]; movdqu xmm0, [rbx]; hlt
+    let code = [0x0f, 0xfd, 0x03, 0xf3, 0x0f, 0x6f, 0x03, 0xf4];
+    check_stop_with(&code, without_osfxsr, fault(6, None));
+}
+
+/// A LOCK prefix on anything but a read-modify-write of memory is #UD, also in the middle of a
+/// block whose other instructions run inline.
+#[test]
+fn an_illegal_lock_prefix_raises_ud() {
+    let illegal: [&[u8]; 7] = [
+        &[0xf0, 0x01, 0xd8],             // lock add eax, ebx
+        &[0xf0, 0x39, 0x03],             // lock cmp [rbx], eax
+        &[0xf0, 0x03, 0x03],             // lock add eax, [rbx]
+        &[0xf0, 0x89, 0x03],             // lock mov [rbx], eax
+        &[0xf0, 0x90],                   // lock nop
+        &[0xf0, 0xd9, 0x03],             // lock fld dword ptr [rbx]
+        &[0xf0, 0xf3, 0x0f, 0x6f, 0x03], // lock movdqu xmm0, [rbx]
+    ];
+    for instruction in illegal {
+        // inc rcx; the instruction; inc rdx; hlt
+        let code = [&[0x48, 0xff, 0xc1], instruction, &[0x48, 0xff, 0xc2, 0xf4]].concat();
+        check_stop_with(&code, sse_setup, fault(6, None));
+    }
+}
+
+/// The x86-64 backend takes the exception flags of a division from the host CPU, which reports a
+/// subnormal divided by zero as ZE without DE. It keeps the host's result only when MXCSR has
+/// every flag it raised already, so ZE has to be there from the start.
+#[test]
+fn a_subnormal_divided_by_zero_sets_the_flags_the_interpreter_does() {
+    const MXCSR_ZERO_DIVIDE_SEEN: u32 = 0x1f84;
+    const MIN_SUBNORMAL_DOUBLE: u128 = 1;
+    const MIN_SUBNORMAL_SINGLES: u128 = 0x0000_0001_0000_0001_0000_0001_0000_0001;
+    let divisions: [(&[u8], u128); 2] = [
+        (&[0xf2, 0x0f, 0x5e, 0xc1, 0xf4], MIN_SUBNORMAL_DOUBLE), // divsd xmm0, xmm1; hlt
+        (&[0x0f, 0x5e, 0xc1, 0xf4], MIN_SUBNORMAL_SINGLES),      // divps xmm0, xmm1; hlt
+    ];
+    for (code, dividend) in divisions {
+        check_with(code, |harness| {
+            sse_setup(harness);
+            harness.cpu.mxcsr = MXCSR_ZERO_DIVIDE_SEEN;
+            harness.cpu.xmm[0] = dividend;
+            harness.cpu.xmm[1] = 0;
+        });
+    }
+}
+
+/// The scalar conversions leave the flags alone, so a condition after one still reads the flags
+/// of the instruction before it.
+#[test]
+fn a_condition_across_a_scalar_conversion_reads_the_flags_before_it() {
+    /// Default control, precision flag set: what the inline conversions want.
+    const MXCSR_PRECISION_SEEN: u32 = 0x1fa0;
+    // test rax, rax; cvttsd2si ecx, xmm1; sete dl
+    // test rax, rax; cvtsd2ss xmm0, xmm1; sete dh; hlt
+    check_with(
+        &[
+            0x48, 0x85, 0xc0, 0xf2, 0x0f, 0x2c, 0xc9, 0x0f, 0x94, 0xc2, 0x48, 0x85, 0xc0, 0xf2,
+            0x0f, 0x5a, 0xc1, 0x0f, 0x94, 0xc6, 0xf4,
+        ],
+        |harness| {
+            sse_setup(harness);
+            harness.cpu.mxcsr = MXCSR_PRECISION_SEEN;
+            harness.cpu.gpr[RAX] = 0;
+            harness.cpu.xmm[1] = 5.0f64.to_bits() as u128;
+        },
+    );
+}
+
 #[test]
 fn vector_copy_loop_like_musl_memcpy() {
     // mov rsi, rbx; mov rdi, rbp; lea rdx, [rsi+0x1000]
