@@ -1201,7 +1201,18 @@ impl Cpu {
         self.empty_tlb_slots(false);
     }
 
+    /// Generated returns go to code in the page they were called from without a TLB check
+    /// (`jit::native::ReturnRings`), so they are forgotten with the translations: here all of
+    /// them, for a flush or a change of TLB.
+    pub(super) fn forget_returns(&mut self) {
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &mut self.jit {
+            jit.forget_returns();
+        }
+    }
+
     fn empty_tlb_slots(&mut self, including_global: bool) {
+        self.forget_returns();
         let mut large_left = 0;
         for (word_index, ((filled_word, global_word), large_word)) in self
             .tlb_filled
@@ -1380,6 +1391,11 @@ impl Cpu {
             if leaf.shift != 0 && linear >> leaf.shift == leaf.linear_base >> leaf.shift {
                 *leaf = LARGE_PAGE_EMPTY;
             }
+        }
+        // By region, like the large-leaf entries below: the page may have been part of a leaf.
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &mut self.jit {
+            jit.forget_returns_near(linear, TLB_LARGE_REGION_SHIFT);
         }
         let slot = tlb_slot(linear, false);
         self.empty_tlb_slot(slot);

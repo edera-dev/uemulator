@@ -686,6 +686,11 @@ pub(crate) struct Cpu {
     /// physical address, so subtracting it is ORing it in, and the stub pays nothing for modes.
     #[snapshot(skip)]
     pub chain_phys_bias: u64,
+    /// The return ring generated calls and rets use (`jit::native::ReturnRings`), set by
+    /// `set_code_tag`.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    #[snapshot(skip)]
+    pub return_ring: u64,
     /// Indexed by `SEG_*`.
     pub seg: [Seg; 6],
     pub gdtr: DescriptorTable,
@@ -1365,6 +1370,8 @@ impl Cpu {
             in_exclusive: false,
             block_exit_requested: false,
             jit_code_tag: 0,
+            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            return_ring: 0,
             chain_phys_bias: 0,
             shadow_stack_on: false,
             prepaid_icount: 0,

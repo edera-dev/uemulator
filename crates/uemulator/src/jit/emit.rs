@@ -51,7 +51,6 @@ use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
 use super::a64::*;
-use super::arch::RETURN_STACK_SLOT;
 pub(super) use super::arch::Stub;
 use super::blocks::{self, RegionPlan};
 use super::helpers::*;
@@ -59,10 +58,7 @@ use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
     Dst, Lower, Lowering, Src,
 };
-use super::native::{
-    LinkSite, RETURN_ENTRY_BYTES, RETURN_STACK_ENTRIES_OFFSET, RETURN_STACK_TOP_OFFSET,
-    RETURN_STACK_WRAP_MASK, ResolveTarget,
-};
+use super::native::{LinkSite, RETURN_RING_ENTRIES, ResolveTarget};
 use super::probe_groups::{self, AddressKey, GuestAddress};
 #[cfg(jit_profile)]
 use super::profile::{BlockProfile, Role};
@@ -196,6 +192,7 @@ const TSC_AUX_OFFSET: u32 = offset_of!(Cpu, tsc_aux) as u32;
 /// `Svm::guest`, an `Option<Box<_>>`: zero exactly when no SVM guest runs, whose host could
 /// intercept pause, rdtsc and pushf.
 const SVM_GUEST_OFFSET: u32 = offset_of!(Cpu, svm.guest) as u32;
+const RETURN_RING_OFFSET: u32 = offset_of!(Cpu, return_ring) as u32;
 const SSP_OFFSET: u32 = (offset_of!(Cpu, cet) + offset_of!(Cet, ssp)) as u32;
 // A scaled 64-bit `ldr`/`str` reaches 32 KiB.
 const _: () = assert!(SSP_OFFSET < 32 * 1024);
@@ -2447,7 +2444,8 @@ impl<'a> Gen<'a> {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::Exit);
         if target >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
-            self.link_slot(target, None);
+            // A forward link needs no entry checks: a loop has a link back.
+            self.link_slot(target, None, target > self.entry_rip);
             self.rip_to(1, target);
             self.count_transition(Transition::StubSamePage);
             self.asm.b_abs(self.addrs.chain);
@@ -2478,46 +2476,49 @@ impl<'a> Gen<'a> {
         self.asm.bl_stub(self.addrs.cross_page_check);
         let elsewhere = self.asm.label();
         self.asm.b_cond(NE, elsewhere);
-        self.link_slot(target, resolved.map(|resolved| resolved.phys_page));
+        self.link_slot(target, resolved.map(|resolved| resolved.phys_page), false);
         self.cross_page_words.push((self.links.len() - 1, word));
         self.asm.bind(elsewhere);
     }
 
-    /// Pushes (`next_rip` as the guest pushed it, a landing that continues there) on the
-    /// return stack (`native::ReturnStack`) for the near call just lowered, after its stack
-    /// and shadow-stack pushes, so a call that faulted never gets here. Uses x2..x5.
+    /// `entry` = the address of the return-ring entry (`native::ReturnRings`) for the return
+    /// address at `ADDRESS` on the guest's stack. Clobbers `ADDRESS`.
+    fn return_entry(&mut self, entry: u32) {
+        const ENTRY_SHIFT: u32 = 4;
+        // One entry per slot, so a call straight after a call does not take its entry.
+        let slot_shift = self.stack_slot().trailing_zeros();
+        let slots = (RETURN_RING_ENTRIES as u64 - 1) << slot_shift;
+        self.asm.ldr(entry, CPU, RETURN_RING_OFFSET);
+        assert!(self.asm.and_imm(ADDRESS, ADDRESS, slots, true));
+        self.asm
+            .add_lsl(entry, entry, ADDRESS, ENTRY_SHIFT - slot_shift);
+    }
+
+    /// Notes (`next_rip` as the guest pushed it, a landing that continues there) in the return
+    /// ring for the near call just lowered, after its stack and shadow-stack pushes, so a call
+    /// that faulted never gets here. `ADDRESS` is the return address's place on the stack. Uses
+    /// x2..x5.
     fn push_return(&mut self, next_rip: u64) {
-        #[cfg(jit_profile)]
-        let outer = self.asm.enter_role(Role::Exit);
         if self.addrs.chain == 0 {
-            #[cfg(jit_profile)]
-            self.asm.leave_role(outer);
             return;
         }
-        let (ring, top, return_rip, landing_address) = (ADDRESS, SCRATCH_A, SCRATCH_B, SCRATCH_C);
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Exit);
+        let (entry, return_rip, landing_address) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
         let landing = self.asm.label();
         self.return_landings.push((landing, next_rip));
-        self.asm.ldr(ring, SP, RETURN_STACK_SLOT);
-        self.asm.ldr(top, ring, RETURN_STACK_TOP_OFFSET);
-        self.asm.add_imm(top, top, RETURN_ENTRY_BYTES, true);
-        assert!(self.asm.and_imm(top, top, RETURN_STACK_WRAP_MASK, true));
-        self.asm.str(top, ring, RETURN_STACK_TOP_OFFSET);
-        self.asm.add(ring, ring, top, true);
+        self.return_entry(entry);
         self.rip_to(return_rip, next_rip);
         self.asm.adr(landing_address, landing);
-        self.asm.stp_off(
-            return_rip,
-            landing_address,
-            ring,
-            RETURN_STACK_ENTRIES_OFFSET as i32,
-        );
+        self.asm.stp_off(return_rip, landing_address, entry, 0);
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
     }
 
-    /// Ends the block at a near ret, x1 = the popped rip: pops the return stack and enters the
-    /// entry's landing if it was pushed for this rip, else the chain stub. `icount` is paid
-    /// first, as for any chained exit: the landing and the stub both expect it.
+    /// Ends the block at a near ret, x1 = the popped rip and `ADDRESS` where it was on the stack:
+    /// enters the landing of that place's return-ring entry if it was made for this rip, else the
+    /// chain stub. `icount` is paid first, as for any chained exit: the landing and the stub both
+    /// expect it.
     fn return_exit(&mut self, retired: u32) {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::Exit);
@@ -2529,21 +2530,10 @@ impl<'a> Gen<'a> {
             return;
         }
         self.pay_icount(retired);
-        let (ring, top, entry, return_rip, landing_address) =
-            (ADDRESS, SCRATCH_A, SCRATCH_B, SCRATCH_C, VALUE);
+        let (entry, return_rip, landing_address) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
         let miss = self.asm.label();
-        self.asm.ldr(ring, SP, RETURN_STACK_SLOT);
-        self.asm.ldr(top, ring, RETURN_STACK_TOP_OFFSET);
-        self.asm.add(entry, ring, top, true);
-        self.asm.ldp_off(
-            return_rip,
-            landing_address,
-            entry,
-            RETURN_STACK_ENTRIES_OFFSET as i32,
-        );
-        self.asm.sub_imm(top, top, RETURN_ENTRY_BYTES, true);
-        assert!(self.asm.and_imm(top, top, RETURN_STACK_WRAP_MASK, true));
-        self.asm.str(top, ring, RETURN_STACK_TOP_OFFSET);
+        self.return_entry(entry);
+        self.asm.ldp_off(return_rip, landing_address, entry, 0);
         self.asm.cmp(return_rip, 1, true);
         self.asm.b_cond(NE, miss);
         self.count_transition(Transition::ReturnStackHit);
@@ -2556,16 +2546,28 @@ impl<'a> Gen<'a> {
     }
 
     /// Where a ret that matched this block's call lands, x1 = `next_rip` as the ret popped it
-    /// and `PAGE_BASE` still the ret's block's. The page may not map where it did when the call
-    /// ran (another address space, a remap, a ret at another privilege; the ring has no epoch),
-    /// so the link to the continuation is taken only while the exec TLB half in use maps it to
-    /// the host page `resolve` found now, whatever page it is on. That is
-    /// `arch_a64::cross_page_check` inline: through `bl` it cost call-ret 5% in `jit::bench`.
-    /// Both ways go through the successor's entry checks (`link_entry`, `chain_stub`), so an
-    /// exit request or a due event still stops the guest at the continuation.
+    /// and `PAGE_BASE` still the ret's block's.
+    ///
+    /// A continuation in this block's page needs no look at the TLB: the call ran in that page at
+    /// this linear address, at this privilege, and nothing has dropped the translation since, or
+    /// the entry would be gone (`native::ReturnRings`). For another page nothing says it was ever
+    /// executable, so the link is taken only while the exec TLB half in use maps it to the host
+    /// page `resolve` found now; that is `arch_a64::cross_page_check` inline.
+    /// All ways go through the successor's entry checks (`link_entry`, `chain_stub`), so an
+    /// exit request or a due event still stops the guest at the continuation, and a guest that
+    /// loops through rets alone too.
     fn return_landing(&mut self, next_rip: u64) {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::Exit);
+        if next_rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
+            assert!(self.asm.and_imm(PAGE_BASE, 1, !PAGE_MASK, true));
+            self.link_slot(next_rip, None, false);
+            self.count_transition(Transition::StubSamePage);
+            self.asm.b_abs(self.addrs.chain);
+            #[cfg(jit_profile)]
+            self.asm.leave_role(outer);
+            return;
+        }
         const TLB_SLOT_MASK: u64 = (TLB_ENTRIES_PER_MODE - 1) as u64;
         let (entry, page, value, expected) = (2, 3, 4, 5);
         let resolved = (self.resolve)(next_rip);
@@ -2592,7 +2594,7 @@ impl<'a> Gen<'a> {
         self.asm.cmp(value, expected, true);
         self.asm.b_cond(NE, elsewhere);
         self.asm.mov(PAGE_BASE, page);
-        self.link_slot(next_rip, Some(target.phys_page));
+        self.link_slot(next_rip, Some(target.phys_page), false);
         self.cross_page_words.push((self.links.len() - 1, word));
         self.asm.bind(elsewhere);
         self.count_transition(Transition::StubIndirect);
@@ -2605,8 +2607,9 @@ impl<'a> Gen<'a> {
     /// once it exists (see `LinkSite`; `phys_page` for a target in another page). It sits right
     /// before the `b chain` exit, which therefore still runs while the slot is a nop. The jump
     /// skips the stub and its probes, so it lands on the successor's link entry, which repeats
-    /// the stub's checks; icount must already be paid, as for the stub.
-    fn link_slot(&mut self, target_rip: u64, phys_page: Option<u64>) {
+    /// the stub's checks, or with `unchecked` on its body; icount must already be paid, as for
+    /// the stub.
+    fn link_slot(&mut self, target_rip: u64, phys_page: Option<u64>, unchecked: bool) {
         if self.addrs.chain == 0 {
             return;
         }
@@ -2615,11 +2618,7 @@ impl<'a> Gen<'a> {
             target_rip,
             word_offset: None,
             phys_page,
-            // Only a same-page target the slot names by offset (a landing passes its page,
-            // and an unresolved cross-page target has none yet but another page).
-            unchecked: phys_page.is_none()
-                && target_rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT
-                && target_rip > self.entry_rip,
+            unchecked,
         });
         self.asm.nop();
     }
@@ -4055,14 +4054,20 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// rsp = `ADDRESS` + `popped`, the end of a near return.
+    /// rsp = `ADDRESS` + `popped`, the end of a near return. Uses `SCRATCH_A`.
     fn pop_from_address(&mut self, popped: u32) {
         let rsp = pinned_host(RSP).expect("rsp is pinned");
         self.flush_flags_reading(rsp);
         // A 32-bit add wraps ESP.
         let wide = !self.legacy32;
-        self.asm
-            .write_pinned(|asm| asm.add_imm(rsp, ADDRESS, popped, wide));
+        if (popped as i64) < IMM12_LIMIT_I64 {
+            self.asm
+                .write_pinned(|asm| asm.add_imm(rsp, ADDRESS, popped, wide));
+        } else {
+            self.asm.mov_imm(SCRATCH_A, popped as u64);
+            self.asm
+                .write_pinned(|asm| asm.add(rsp, ADDRESS, SCRATCH_A, wide));
+        }
     }
 
     /// Self-modifying code: after a store that may have invalidated this very block, stop before
@@ -9369,17 +9374,8 @@ impl<'a> Gen<'a> {
             0xc2 if self.legacy32 && !insn.p66 => {
                 self.load_gpr(ADDRESS, RSP);
                 self.wrap_to_32_bits(ADDRESS);
-                self.stack_load_slot(VALUE, insn_index, rip);
-                let popped = 4 + (insn.imm as u64 & 0xffff);
-                if popped < IMM12_LIMIT_I64 as u64 {
-                    self.asm.add_imm(ADDRESS, ADDRESS, popped as u32, true);
-                } else {
-                    self.asm.mov_imm(SCRATCH_A, popped);
-                    self.asm.add(ADDRESS, ADDRESS, SCRATCH_A, true);
-                }
-                self.wrap_to_32_bits(ADDRESS);
-                self.store_gpr(RSP, ADDRESS);
-                self.asm.mov(1, VALUE);
+                self.stack_load_slot(1, insn_index, rip);
+                self.pop_from_address(4 + (insn.imm as u32 & 0xffff));
                 self.return_exit(retired);
                 self.inlined += 1;
                 return true;

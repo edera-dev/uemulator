@@ -1106,6 +1106,7 @@ impl Cpu {
         core::mem::swap(&mut self.large_pages, &mut parked.large_pages);
         // The paging-structure cache is not parked: the other side's walks start over.
         self.forget_page_tables();
+        self.forget_returns();
         self.set_cpl(self.cpl);
     }
 

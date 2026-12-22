@@ -395,6 +395,10 @@ fn a_lone_handle_runs_its_own_blocks_without_instruction_barriers() {
     assert_eq!(cpu.jit.as_ref().unwrap().stats().barriers, before);
 }
 
+/// A block that ends in a call has a second slot on aarch64, in its return landing
+/// (`Gen::return_landing`), here for a continuation nothing translates.
+const LANDING_SLOTS: usize = cfg!(target_arch = "aarch64") as usize;
+
 #[test]
 fn a_block_waiting_for_its_destination_is_linked_when_another_handle_translates_it() {
     let _guard = serialize_jit_tests();
@@ -412,12 +416,12 @@ fn a_block_waiting_for_its_destination_is_linked_when_another_handle_translates_
     translate_at_code_base(&mut first, &mut cpu);
     assert_eq!(
         first.link_state_len(),
-        (0, 1),
+        (0, 1 + LANDING_SLOTS),
         "the destination does not exist yet"
     );
     let target = CODE_BASE + 13;
     second.translate(&mut cpu, target, target).unwrap();
-    assert_eq!(first.link_state_len(), (1, 0));
+    assert_eq!(first.link_state_len(), (1, LANDING_SLOTS));
     assert_eq!(first.stats().linked, 1);
 }
 
@@ -438,12 +442,12 @@ fn invalidating_a_destination_through_another_handle_unlinks_every_slot_into_it(
     first
         .translate(&mut cpu, CODE_BASE + 13, CODE_BASE + 13)
         .unwrap();
-    assert_eq!(first.link_state_len(), (1, 0));
+    assert_eq!(first.link_state_len(), (1, LANDING_SLOTS));
     second.invalidate_page(CODE_BASE >> PAGE_SHIFT, &cpu.page_has_code);
     assert_eq!(first.stats().unlinked, 1);
     assert_eq!(
         first.link_state_len(),
-        (0, 1),
+        (0, 1 + LANDING_SLOTS),
         "waiting for the next translation"
     );
 }

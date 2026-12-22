@@ -115,7 +115,6 @@ fn bytes(words: &[u32]) -> Vec<u8> {
 
 const JUMP_CACHE_ARGUMENT: u32 = 2;
 const VALID_ARGUMENT: u32 = 3;
-const RETURN_STACK_ARGUMENT: u32 = 4;
 const PAGE_SHIFT: u32 = 12;
 const PAGE_OFFSET_MASK: u64 = (1 << PAGE_SHIFT) - 1;
 const FRAME_POINTER: u32 = 29;
@@ -131,8 +130,6 @@ const SAVE_X21: u32 = 88;
 const JUMP_CACHE_SLOT: u32 = 96;
 /// The validity table (`Jit::valid`), passed the same way.
 const VALID_SLOT: u32 = 104;
-/// This vCPU's return stack (`native::ReturnStack`), read by generated calls and rets.
-pub(crate) const RETURN_STACK_SLOT: u32 = 112;
 const SAVE_X19_X20: i32 = 16;
 const SAVE_X22_X23: i32 = 32;
 const SAVE_X24_X25: i32 = 48;
@@ -155,8 +152,8 @@ const _: () = assert!(
         && FRAME_SIZE % 16 == 0
 );
 
-/// Builds `extern "C" fn(cpu: *mut Cpu, block: u64, jump_cache: u64, valid: u64,
-/// return_stack: u64) -> u64` (the call in `Cpu::step_block`).
+/// Builds `extern "C" fn(cpu: *mut Cpu, block: u64, jump_cache: u64, valid: u64)
+/// -> u64` (the call in `Cpu::step_block`).
 /// It saves the callee-saved registers the blocks use, latches `CPU` and `TLB_BASE`, and jumps
 /// into the block. Blocks call helpers with `blr`, which overwrites x30, so the return address
 /// is saved in the frame and the stubs return through the restored x30.
@@ -175,7 +172,6 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     }
     asm.str(JUMP_CACHE_ARGUMENT, a64::SP, JUMP_CACHE_SLOT);
     asm.str(VALID_ARGUMENT, a64::SP, VALID_SLOT);
-    asm.str(RETURN_STACK_ARGUMENT, a64::SP, RETURN_STACK_SLOT);
     asm.mov(CPU, 0);
     asm.ldr(
         TLB_BASE,
