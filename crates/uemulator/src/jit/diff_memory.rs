@@ -20,12 +20,12 @@ const PDE_BYTES: u64 = 8;
 const HUGE_PAGE_SHIFT: u32 = 21;
 
 /// Five consecutive pages of `SCRATCH` with different permissions, in address order.
-const RW_BEFORE_UNMAPPED: u64 = SCRATCH + 0x10_000;
+pub(super) const RW_BEFORE_UNMAPPED: u64 = SCRATCH + 0x10_000;
 const UNMAPPED: u64 = SCRATCH + 0x11_000;
 const RW_AFTER_UNMAPPED: u64 = SCRATCH + 0x12_000;
 const READ_ONLY: u64 = SCRATCH + 0x13_000;
-const RW_AFTER_READ_ONLY: u64 = SCRATCH + 0x14_000;
-const LAYOUT_PAGES: [u64; 5] = [
+pub(super) const RW_AFTER_READ_ONLY: u64 = SCRATCH + 0x14_000;
+pub(super) const LAYOUT_PAGES: [u64; 5] = [
     RW_BEFORE_UNMAPPED,
     UNMAPPED,
     RW_AFTER_UNMAPPED,
@@ -121,7 +121,7 @@ fn set_page_flags(harness: &mut Harness, linear: u64, flags: u64) {
 }
 
 /// Seeds registers and memory, maps the layout pages, and gives each page distinct contents.
-fn layout_setup(harness: &mut Harness) {
+pub(super) fn layout_setup(harness: &mut Harness) {
     seed_registers_and_memory(harness);
     map_scratch_with_small_pages(harness);
     set_page_flags(harness, UNMAPPED, 0);

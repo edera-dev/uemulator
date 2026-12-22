@@ -258,6 +258,10 @@ pub(crate) struct Asm {
     /// instruction that called out: a call clobbers v16-v31, where `emit::VectorCache` keeps
     /// guest vector lanes.
     pub calls: u32,
+    /// The general registers written since the block compiler last cleared this, one bit each:
+    /// how it notices that a lowering used a register it keeps a value in between
+    /// instructions (`emit::Gen::sync_translations`).
+    pub written: u64,
     /// Inside `write_pinned`.
     pinned_write_allowed: bool,
     /// Memory no load or store may address through `[base, #offset]`: the `Cpu::gpr` slots of
@@ -375,6 +379,7 @@ impl Asm {
             relocs: Vec::new(),
             reserved: 0,
             calls: 0,
+            written: 0,
             pinned_write_allowed: false,
             reserved_slots: Vec::new(),
         }
@@ -424,6 +429,7 @@ impl Asm {
             Writes::Gp(rd) => 1u64 << rd,
             Writes::GpPair(rt, rt2) => 1u64 << rt | 1u64 << rt2,
         };
+        self.written |= written;
         let pinned = written & self.reserved as u64 != 0;
         if cfg!(test) {
             assert!(
@@ -1151,6 +1157,53 @@ impl Asm {
             base | (off >> scale) << IMM12_SHIFT | rn << RN_SHIFT | rt,
             writes,
         );
+    }
+
+    /// Whether `ldr_at` and `str_at` can encode `offset` for an access of `size` bytes: a
+    /// multiple of the size up to 4095 times it, or anything in -256..256.
+    pub fn offset_fits(offset: i64, size: u8) -> bool {
+        let scaled =
+            offset >= 0 && offset % size as i64 == 0 && offset / (size as i64) < IMM12_LIMIT as i64;
+        scaled || (-256..256).contains(&offset)
+    }
+
+    /// `[rn, #offset]` for any `offset_fits` offset: the scaled form where it fits, else the
+    /// unscaled one (`ldur`, `stur`).
+    fn ldst_at(&mut self, opc: u32, rt: u32, rn: u32, offset: i64, size: u8, writes: Writes) {
+        const OPC_SHIFT: u32 = 22;
+        const IMM9_SHIFT: u32 = 12;
+        const IMM9_MASK: u32 = 0x1ff;
+        assert!(Self::offset_fits(offset, size), "bad ldst offset {offset}");
+        let scale = size.trailing_zeros();
+        let form = scale << LSE_SIZE_SHIFT | opc << OPC_SHIFT;
+        if offset >= 0 && offset % size as i64 == 0 {
+            self.ldst_imm(0x3900_0000 | form, scale, rt, rn, offset as u32, writes);
+        } else {
+            self.put(
+                0x3800_0000
+                    | form
+                    | (offset as u32 & IMM9_MASK) << IMM9_SHIFT
+                    | rn << RN_SHIFT
+                    | rt,
+                writes,
+            );
+        }
+    }
+
+    /// Loads `size` bytes from `[rn, #offset]`, extended to 64 bits as `ldr_r` does.
+    pub fn ldr_at(&mut self, rt: u32, rn: u32, offset: i64, size: u8, signed: bool) {
+        let opc = if signed && size < 8 { 2 } else { 1 };
+        self.ldst_at(opc, rt, rn, offset, size, Writes::Gp(rt));
+    }
+
+    /// `ldr_at` of 1 or 2 bytes sign-extended to 32 bits, the upper half clear.
+    pub fn ldrs_w_at(&mut self, rt: u32, rn: u32, offset: i64, size: u8) {
+        self.ldst_at(3, rt, rn, offset, size, Writes::Gp(rt));
+    }
+
+    /// Stores the low `size` bytes of `rt` to `[rn, #offset]`.
+    pub fn str_at(&mut self, rt: u32, rn: u32, offset: i64, size: u8) {
+        self.ldst_at(0, rt, rn, offset, size, Writes::Nothing);
     }
 
     pub fn ldr(&mut self, rt: u32, rn: u32, off: u32) {
@@ -1914,6 +1967,39 @@ mod tests {
         a.tbnz(3, 63, start);
         a.finish();
         assert_eq!(a.code, [0x3600_0041, 0x37f8_0031, 0xb7ff_ffc3]);
+    }
+
+    /// The scaled form where the offset has one, else the unscaled one; the words are clang's.
+    #[test]
+    fn loads_and_stores_at_an_offset_encode_like_the_assembler() {
+        let mut a = Asm::new(0);
+        a.ldr_at(3, 5, -8, 8, false);
+        a.ldr_at(3, 5, -256, 1, false);
+        a.ldr_at(3, 5, 255, 2, true);
+        a.ldr_at(3, 5, 1, 4, true);
+        a.ldr_at(3, 5, 4, 4, false);
+        a.ldrs_w_at(3, 5, 7, 1);
+        a.ldrs_w_at(3, 5, -3, 2);
+        a.str_at(3, 5, 3, 8);
+        a.str_at(3, 5, -2, 2);
+        a.str_at(XZR, 5, 8, 8);
+        a.str_at(3, 5, 255, 1);
+        assert_eq!(
+            a.code,
+            [
+                0xf85f_80a3, // ldur x3, [x5, #-8]
+                0x3850_00a3, // ldurb w3, [x5, #-256]
+                0x788f_f0a3, // ldursh x3, [x5, #255]
+                0xb880_10a3, // ldursw x3, [x5, #1]
+                0xb940_04a3, // ldr w3, [x5, #4]
+                0x39c0_1ca3, // ldrsb w3, [x5, #7]
+                0x78df_d0a3, // ldursh w3, [x5, #-3]
+                0xf800_30a3, // stur x3, [x5, #3]
+                0x781f_e0a3, // sturh w3, [x5, #-2]
+                0xf900_04bf, // str xzr, [x5, #8]
+                0x3903_fca3, // strb w3, [x5, #255]
+            ]
+        );
     }
 
     /// The words clang produces for the division, byte-reverse, exclusive-access and RCpc

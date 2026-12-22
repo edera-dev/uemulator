@@ -63,6 +63,7 @@ use super::native::{
     LinkSite, RETURN_ENTRY_BYTES, RETURN_STACK_ENTRIES_OFFSET, RETURN_STACK_TOP_OFFSET,
     RETURN_STACK_WRAP_MASK, ResolveTarget,
 };
+use super::probe_groups::{self, AddressKey, Group, GuestAddress};
 #[cfg(jit_profile)]
 use super::profile::{BlockProfile, Role};
 use super::reloc::RelocTarget;
@@ -289,6 +290,13 @@ const SCRATCH_C: u32 = 5;
 pub(super) const VALUE: u32 = 6;
 /// Intra-procedure-call scratch register of AAPCS64; holds the target of `blr`.
 pub(super) const CALL_TARGET: u32 = 16;
+/// The host registers that keep a guest translation from one guest instruction to the next
+/// (`Gen::translations`): each holds a host address, or zero once a slow path ran. They are the
+/// only scratch registers with a meaning between instructions. A lowering may still use them as
+/// scratch without asking: writing one ends its translation (`Gen::sync_translations`), and
+/// so does any call, so code that does it often costs probes, not correctness. x0..x6 are dead
+/// at every instruction boundary; x17 is `FLUSH_SCRATCH`.
+const TRANSLATION_HOSTS: [u32; 2] = [SLOW_INFO, CALL_TARGET];
 
 /// Indices of rax, rdx and rsp in `Cpu::gpr`.
 const RAX: u8 = 0;
@@ -733,10 +741,78 @@ impl VectorCache {
     }
 }
 
+/// A page translation the block holds in `TRANSLATION_HOSTS[slot]`, checked by one probe for a
+/// range of guest addresses, so that accesses inside it need no probe (`Gen::guest_access`). At
+/// run time the register is either right for that whole range or zero, which every use tests:
+/// a miss of the shared probe and everything out of line (a slow path may fault pages in,
+/// flush the TLB or make a code page read-only) leave zero, and the access then probes for
+/// itself. Nothing else can change this vCPU's TLB inside a block: other vCPUs only do while
+/// this one waits in a helper or between blocks (`Cpu::with_exclusive`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Translation {
+    key: AddressKey,
+    /// The register holds the host address of `key + origin`.
+    origin: i64,
+    /// Displacements from `key` of the first and last byte checked.
+    low: i64,
+    high: i64,
+    /// The probe was a store's. A load's does not see read-only pages, code pages and pages
+    /// the dirty log watches, all of which a store must miss.
+    writable: bool,
+    /// What is left of `probe_groups::Group::reuse`, to pick which one to give up.
+    expected_uses: u32,
+}
+
+impl Translation {
+    fn covers(&self, address: GuestAddress, size: u8, stores: bool) -> bool {
+        self.key == address.key
+            && address.displacement >= self.low
+            && address
+                .displacement
+                .checked_add(size as i64 - 1)
+                .is_some_and(|last| last <= self.high)
+            && (self.writable || !stores)
+    }
+}
+
+type Translations = [Option<Translation>; TRANSLATION_HOSTS.len()];
+
+/// The data half of a guest access.
+#[derive(Clone, Copy)]
+enum Transfer {
+    /// Into host register `dst`, which may be a pinned guest register, extended to 64 bits.
+    Load { dst: u32, extension: Extension },
+    /// The low bytes of host register `value`: a pinned one, xzr, or any scratch register but
+    /// `ADDRESS` and `SCRATCH_A..C`. `preserve` as in `SlowAccess::Store`.
+    Store { value: u32, preserve: bool },
+}
+
+/// An access through a translation that turned out to be zero: it probes for its own address,
+/// out of line (`Gen::emit_unmerged_accesses`).
+struct UnmergedAccess {
+    entry: Label,
+    resume: Label,
+    address: GuestAddress,
+    transfer: Transfer,
+    size: u8,
+    stack: bool,
+    insn_index: u32,
+    rip: u64,
+    /// The register to zero first: this access made the shared probe that missed.
+    missed: Option<u32>,
+    /// `SlowPath::flags` and `SlowPath::lanes`.
+    flags: Option<PendingFlags>,
+    lanes: LaneState,
+    /// As in `SlowAccess::Store`, for the store's own slow path.
+    code_check: Option<CodeCheck>,
+}
+
 struct SlowPath {
     entry: Label,
     resume: Label,
     access: SlowAccess,
+    /// The host register the access's address is in; the thunks want it in `ADDRESS`.
+    address: u32,
     /// Index in the block of the instruction making the access.
     insn_index: u32,
     rip: u64,
@@ -1181,11 +1257,24 @@ struct JoinState {
     evex_gated: bool,
     vex_gated: bool,
     vector_cache: VectorCache,
+    translations: Translations,
 }
 
 impl JoinState {
     fn meet(self, other: JoinState) -> JoinState {
+        let mut translations = self.translations;
+        for (held, other) in translations.iter_mut().zip(other.translations) {
+            let expected_uses = held.map_or(0, |held| held.expected_uses);
+            let other = other.map(|other| Translation {
+                expected_uses,
+                ..other
+            });
+            if *held != other {
+                *held = None;
+            }
+        }
         JoinState {
+            translations,
             live: self.live.filter(|_| self.live == other.live),
             vector_cache: self.vector_cache.meet(other.vector_cache),
             pending_flags: self
@@ -1212,6 +1301,22 @@ pub(crate) struct Gen<'a> {
     assumptions: Assumptions,
     float_checks: Vec<FloatCheck>,
     vector_cache: VectorCache,
+    /// What each of `TRANSLATION_HOSTS` holds on every path to the code emitted next. Go through
+    /// `sync_translations` before relying on it.
+    translations: Translations,
+    /// `asm.calls` when `sync_translations` last looked.
+    translations_calls: u32,
+    /// Bits of the registers of `TRANSLATION_HOSTS` this block ever used, which its slow paths
+    /// must zero.
+    translation_hosts_used: u64,
+    /// Guest registers that live in `Cpu` written since `sync_translations` last looked
+    /// (the pinned ones show up in `asm.written`).
+    unpinned_written: u16,
+    unmerged_accesses: Vec<UnmergedAccess>,
+    /// `slow_path_assumptions` for `unmerged_accesses`.
+    unmerged_assumptions: Vec<Assumptions>,
+    /// The page offset of each instruction, for `probe_groups::plan`; set by `compile`.
+    rips: Vec<u64>,
     /// Out-of-line exits taken after a store set `block_exit_requested`: (label, index of the
     /// storing instruction, rip after it, the deferred flag record and the vector lanes there).
     smc_exits: Vec<(Label, u32, u64, Option<PendingFlags>, LaneState)>,
@@ -1340,6 +1445,13 @@ impl<'a> Gen<'a> {
             assumptions: Assumptions::default(),
             float_checks: Vec::new(),
             vector_cache: VectorCache::default(),
+            translations: Default::default(),
+            translations_calls: 0,
+            translation_hosts_used: 0,
+            unpinned_written: 0,
+            unmerged_accesses: Vec::new(),
+            unmerged_assumptions: Vec::new(),
+            rips: Vec::new(),
             smc_exits: Vec::new(),
             side_exits: Vec::new(),
             plan: RegionPlan::default(),
@@ -1377,11 +1489,12 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Counts the executions of the code emitted from here to `profile_end`. Uses x16 and x17
-    /// and leaves NZCV alone, as `count_transition` does.
+    /// Counts the executions of the code emitted from here to `profile_end`. Uses x17 and x30 (the
+    /// trampoline saved it, and only a `bl` gives it a meaning in block code), not x16, which can
+    /// hold a translation between instructions, and leaves NZCV alone.
     #[cfg(jit_profile)]
     fn profile_begin(&mut self, insn: Option<usize>, tail: &'static str) {
-        const COUNTER_ADDRESS: u32 = 16;
+        const COUNTER_ADDRESS: u32 = 30;
         const COUNTER: u32 = 17;
         self.profile_end();
         let Some((counter, address)) = self.profile.claim_counter() else {
@@ -1434,7 +1547,10 @@ impl<'a> Gen<'a> {
                 self.flush_flags_reading(host);
                 self.asm.write_pinned(|asm| asm.mov(host, rs));
             }
-            None => self.asm.str(rs, CPU, GPR_OFFSET + GPR_SIZE * reg as u32),
+            None => {
+                self.unpinned_written |= 1 << reg;
+                self.asm.str(rs, CPU, GPR_OFFSET + GPR_SIZE * reg as u32);
+            }
         }
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
@@ -1588,6 +1704,17 @@ impl<'a> Gen<'a> {
                 asm.uxtw(rd, rd);
             }
         });
+    }
+
+    /// `rd = rn + displacement` (64 bits, wrapping), without touching the host flags: nothing when
+    /// they are the same register and the displacement is zero. `scratch` as in
+    /// `Asm::add_constant`.
+    fn add_displacement(&mut self, rd: u32, rn: u32, displacement: i64, scratch: u32) {
+        if displacement != 0 {
+            self.asm.add_constant(rd, rn, displacement, scratch, true);
+        } else if rd != rn {
+            self.asm.mov(rd, rn);
+        }
     }
 
     fn set_rip(&mut self, rip: u64) {
@@ -1965,39 +2092,17 @@ impl<'a> Gen<'a> {
         if insn.rip_rel {
             self.rip_to(dest, next_rip.wrapping_add(insn.disp as u64));
         } else {
-            // Pinned base and index registers are read in place, so `[rdi + 8]` is one `add`.
-            let base = (insn.base != NO_REG).then(|| self.gpr_source(insn.base, dest));
-            let index = (insn.index != NO_REG).then(|| self.gpr_source(insn.index, SCRATCH_A));
-            let partial = match (base, index) {
-                (Some(base), Some(index)) => {
-                    self.asm.add_lsl(dest, base, index, insn.scale as u32);
-                    dest
-                }
-                (Some(base), None) => base,
-                (None, Some(index)) => {
-                    if insn.scale != 0 {
-                        self.asm.lsl_imm(dest, index, insn.scale as u32);
-                    } else {
-                        self.asm.mov(dest, index);
-                    }
-                    dest
-                }
-                (None, None) => {
-                    self.asm.mov_imm(dest, insn.disp as u64);
-                    dest
-                }
+            let key = AddressKey::Registers {
+                base: (insn.base != NO_REG).then_some(insn.base),
+                index: (insn.index != NO_REG).then_some((insn.index, insn.scale)),
             };
-            let displaced = base.is_some() || index.is_some();
-            if displaced && insn.disp > 0 && insn.disp < IMM12_LIMIT_I64 {
-                self.asm.add_imm(dest, partial, insn.disp as u32, true);
-            } else if displaced && insn.disp < 0 && insn.disp > -IMM12_LIMIT_I64 {
-                self.asm.sub_imm(dest, partial, (-insn.disp) as u32, true);
-            } else if displaced && insn.disp != 0 {
-                self.asm.mov_imm(SCRATCH_A, insn.disp as u64);
-                self.asm.add(dest, partial, SCRATCH_A, true);
-            } else if partial != dest {
-                self.asm.mov(dest, partial);
-            }
+            self.compute_address(
+                GuestAddress {
+                    key,
+                    displacement: insn.disp,
+                },
+                dest,
+            );
         }
         if insn.mode != CodeMode::Long64 {
             // A 32-bit effective address wraps at 4 GiB, and in flat code it is the linear
@@ -2020,6 +2125,36 @@ impl<'a> Gen<'a> {
         }
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
+    }
+
+    /// `dest = address`. Clobbers `SCRATCH_A`, or nothing else when that is `dest`.
+    fn compute_address(&mut self, address: GuestAddress, dest: u32) {
+        let AddressKey::Registers { base, index } = address.key else {
+            self.rip_to(dest, address.displacement as u64);
+            return;
+        };
+        // Pinned base and index registers are read in place, so `[rdi + 8]` is one `add`.
+        let base = base.map(|base| self.gpr_source(base, dest));
+        // Alone, the index must stay out of `SCRATCH_A`, which the displacement may need.
+        let index_register = if base.is_some() { SCRATCH_A } else { dest };
+        let index = index.map(|(index, scale)| (self.gpr_source(index, index_register), scale));
+        let partial = match (base, index) {
+            (Some(base), Some((index, scale))) => {
+                self.asm.add_lsl(dest, base, index, scale as u32);
+                dest
+            }
+            (Some(base), None) => base,
+            (None, Some((index, 0))) => index,
+            (None, Some((index, scale))) => {
+                self.asm.lsl_imm(dest, index, scale as u32);
+                dest
+            }
+            (None, None) => {
+                self.asm.mov_imm(dest, address.displacement as u64);
+                return;
+            }
+        };
+        self.add_displacement(dest, partial, address.displacement, SCRATCH_A);
     }
 
     /// Turns the 32-bit offset in `dest` into the linear address of an FS or GS operand in
@@ -2205,6 +2340,31 @@ impl<'a> Gen<'a> {
 
     /// `tlb_probe` for a tag that is the page plus `tag_bits` (`TLB_TAG_SHADOW_STACK`).
     fn tlb_probe_tagged(&mut self, size: u8, tag_offset: u32, slow: Label, tag_bits: u64) {
+        self.probe_page(
+            ADDRESS,
+            ADDRESS,
+            size as i64 - 1,
+            tag_offset,
+            slow,
+            tag_bits,
+        );
+        self.tlb_probe_alignment(ADDRESS, size, slow);
+    }
+
+    /// The lookup of `tlb_probe`: the slot of the address in `slot_from`, whose tag must name the
+    /// page of the address `compared + offset`. When those two are the ends of a range shorter
+    /// than a page, either way round, a hit means the whole range is in the page: with the
+    /// ends in neighbouring pages the tag of the one's slot never names the other. Leaves the
+    /// addend in `SCRATCH_B`; clobbers `SCRATCH_A` and `SCRATCH_C`.
+    fn probe_page(
+        &mut self,
+        slot_from: u32,
+        compared: u32,
+        offset: i64,
+        tag_offset: u32,
+        slow: Label,
+        tag_bits: u64,
+    ) {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::Probe);
         let entry = SCRATCH_A;
@@ -2213,7 +2373,7 @@ impl<'a> Gen<'a> {
         let page = SCRATCH_C;
         self.asm.ubfx(
             entry,
-            ADDRESS,
+            slot_from,
             PAGE_SHIFT,
             TLB_ENTRIES_PER_MODE.trailing_zeros(),
             true,
@@ -2222,49 +2382,40 @@ impl<'a> Gen<'a> {
         // One `ldp` for the tag and the addend next to it (see `TlbEntry`); the tag replaces the
         // entry address, which nothing needs afterwards.
         self.asm.ldp_off(tag, addend, entry, TLB_TAG_OFFSET as i32);
+        let other_end = if offset == 0 {
+            compared
+        } else {
+            self.add_displacement(page, compared, offset, page);
+            page
+        };
         if tag_offset == TLB_TAG_READ_OFFSET && tag_bits == 0 {
             // Any rights bits let a read through: equal above the page offset is a hit. As many
             // instructions as the store's compare, the shift standing in for its `and`.
-            if size == 1 {
-                self.asm.eor(page, tag, ADDRESS, true);
-            } else {
-                self.asm.add_imm(page, ADDRESS, size as u32 - 1, true);
-                self.asm.eor(page, tag, page, true);
-            }
+            self.asm.eor(page, tag, other_end, true);
             self.asm.lsr_imm(page, page, PAGE_SHIFT);
-            self.asm.cbnz(page, slow, true);
         } else {
             debug_assert_eq!(
                 tag_offset, TLB_TAG_WRITE_OFFSET,
                 "a tagged probe is a store's"
             );
-            self.tlb_store_compare(size, tag, page, slow, tag_bits);
+            // The tag must be exactly the page plus `tag_bits`.
+            self.and_constant(page, other_end, !PAGE_MASK);
+            if tag_bits != 0 {
+                // The page is aligned, so the add is an or (and, unlike `adds`, keeps NZCV).
+                self.asm.add_imm(page, page, tag_bits as u32, true);
+            }
+            self.asm.eor(page, tag, page, true);
         }
-        self.tlb_probe_alignment(size, slow);
+        self.asm.cbnz(page, slow, true);
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
     }
 
-    /// The store half of `tlb_probe_tagged`: the tag must be exactly the page of the access's
-    /// last byte plus `tag_bits`.
-    fn tlb_store_compare(&mut self, size: u8, tag: u32, page: u32, slow: Label, tag_bits: u64) {
-        if size == 1 {
-            self.and_constant(page, ADDRESS, !PAGE_MASK);
-        } else {
-            self.asm.add_imm(page, ADDRESS, size as u32 - 1, true);
-            self.and_constant(page, page, !PAGE_MASK);
-        }
-        if tag_bits != 0 {
-            // The page is aligned, so the add is an or (and, unlike `adds`, keeps NZCV).
-            self.asm.add_imm(page, page, tag_bits as u32, true);
-        }
-        self.asm.eor(page, tag, page, true);
-        self.asm.cbnz(page, slow, true);
-    }
-
     /// The end of `tlb_probe_tagged`: under `ordered_memory`, the accesses `ldar`/`stlr` cannot
-    /// make go to `slow`.
-    fn tlb_probe_alignment(&mut self, size: u8, slow: Label) {
+    /// make at the address in `address` go to `slow`.
+    fn tlb_probe_alignment(&mut self, address: u32, size: u8, slow: Label) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Probe);
         let page = SCRATCH_C;
         if self.ordered_memory && size > 1 && size <= MAX_ORDERED_ACCESS_BYTES {
             // `ldar` and `stlr` fault on a misaligned address, so such an access takes the slow
@@ -2272,15 +2423,15 @@ impl<'a> Gen<'a> {
             // plain `ldr q`/`str q` with a barrier, which take any alignment: x86 does not make
             // them atomic either, and glibc's string functions load unaligned vectors all the
             // time (with threads every one of them went to the interpreter).
-            self.and_constant(page, ADDRESS, size as u64 - 1);
+            self.and_constant(page, address, size as u64 - 1);
             if self.lse2 {
                 // FEAT_LSE2 takes a misaligned `ldapr`/`stlr` that stays inside one 16-byte
                 // granule, single-copy atomic, and faults across one: only those go out of line.
                 // Aligned accesses, nearly all of them, still pass on the first test.
                 let aligned = self.asm.label();
                 self.asm.cbz(page, aligned, true);
-                self.asm.add_imm(page, ADDRESS, size as u32 - 1, true);
-                self.asm.eor(page, page, ADDRESS, true);
+                self.asm.add_imm(page, address, size as u32 - 1, true);
+                self.asm.eor(page, page, address, true);
                 self.and_constant(page, page, LSE2_GRANULE_BYTES);
                 self.asm.cbnz(page, slow, true);
                 self.asm.bind(aligned);
@@ -2288,6 +2439,8 @@ impl<'a> Gen<'a> {
                 self.asm.cbnz(page, slow, true);
             }
         }
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
     }
 
     /// A guest prefetch as the host's: `prfm` on the host address when the read side of the soft
@@ -2348,12 +2501,14 @@ impl<'a> Gen<'a> {
         self.load_access(dst, 8, Extension::Zero, insn_index, rip, true);
     }
 
-    /// Loads `size` bytes at `ADDRESS` straight into guest register `reg` (bits 15:8 of it with
-    /// `high`), as an instruction of operand size `operand_size` writes it. A fault leaves the
+    /// Loads the `size`-byte memory operand of `insn` straight into guest register `reg` (bits
+    /// 15:8 of it with `high`), as an instruction of operand size `operand_size` writes it. A fault leaves the
     /// register alone.
     #[allow(clippy::too_many_arguments)]
     fn load_to_gpr(
         &mut self,
+        insn: &Insn,
+        next_rip: u64,
         reg: u8,
         high: bool,
         operand_size: u8,
@@ -2363,12 +2518,12 @@ impl<'a> Gen<'a> {
         rip: u64,
     ) {
         if operand_size < 4 {
-            self.load_access(VALUE, size, extension, insn_index, rip, false);
+            self.load_operand_extended(insn, next_rip, VALUE, size, extension, insn_index, rip);
             self.write_reg(reg, high, operand_size, VALUE);
             return;
         }
         let target = self.gpr_target(reg);
-        self.load_access(target, size, extension, insn_index, rip, false);
+        self.load_operand_extended(insn, next_rip, target, size, extension, insn_index, rip);
         self.finish_gpr(reg, target);
     }
 
@@ -2396,45 +2551,12 @@ impl<'a> Gen<'a> {
         rip: u64,
         stack: bool,
     ) {
-        let entry = self.asm.label();
-        let resume = self.asm.label();
-        self.tlb_probe(size, TLB_TAG_READ_OFFSET, entry);
-        // addend = host page - guest page, so the host address is ADDRESS + addend.
-        if self.ordered_memory {
-            self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
-            self.load_acquire(dst, SCRATCH_B, size);
-            self.asm
-                .write_pinned(|asm| Self::extend_loaded(asm, dst, size, extension));
-        } else {
-            self.asm.write_pinned(|asm| {
-                if extension == Extension::SignTo32 && size < 4 {
-                    asm.ldrs_w_r(dst, ADDRESS, SCRATCH_B, size);
-                } else {
-                    let signed = extension == Extension::SignTo64;
-                    asm.ldr_r(dst, ADDRESS, SCRATCH_B, size, signed);
-                }
-            });
-        }
-        self.asm.bind(resume);
-        self.slow_paths.push(SlowPath {
-            entry,
-            resume,
-            access: SlowAccess::Load {
-                dst,
-                size,
-                extension,
-                stack,
-            },
-            insn_index,
-            rip,
-            flags: self.pending_flags,
-            lanes: self.vector_cache.lanes,
-            resume_lanes: self.vector_cache.lanes,
-        });
+        let transfer = Transfer::Load { dst, extension };
+        self.single_access(ADDRESS, transfer, size, stack, insn_index, rip);
     }
 
-    /// Stores the low `size` bytes of `VALUE` to `ADDRESS`. A store to a page holding translated code always misses the write tag; the slow
-    /// path then invalidates those blocks (`Cpu::code_written`) and sets `block_exit_requested`,
+    /// Stores the low `size` bytes of `VALUE` to `ADDRESS`. A store to a page holding translated
+    /// code always misses the write tag; the slow path then invalidates those blocks (`Cpu::code_written`) and sets `block_exit_requested`,
     /// which must be polled after the instruction (`defer_code_check`).
     fn mem_store(&mut self, size: u8, insn_index: u32, rip: u64) {
         self.mem_store_from(VALUE, size, insn_index, rip);
@@ -2466,32 +2588,444 @@ impl<'a> Gen<'a> {
         stack: bool,
         preserve: bool,
     ) {
+        let transfer = Transfer::Store { value, preserve };
+        self.single_access(ADDRESS, transfer, size, stack, insn_index, rip);
+    }
+
+    /// One access at the guest address in host register `address` (`ADDRESS` or a pinned guest
+    /// register), behind a probe of its own.
+    fn single_access(
+        &mut self,
+        address: u32,
+        transfer: Transfer,
+        size: u8,
+        stack: bool,
+        insn_index: u32,
+        rip: u64,
+    ) {
         let entry = self.asm.label();
         let resume = self.asm.label();
-        self.tlb_probe(size, TLB_TAG_WRITE_OFFSET, entry);
+        let (tag, access) = match transfer {
+            Transfer::Load { dst, extension } => (
+                TLB_TAG_READ_OFFSET,
+                SlowAccess::Load {
+                    dst,
+                    size,
+                    extension,
+                    stack,
+                },
+            ),
+            Transfer::Store { value, preserve } => (
+                TLB_TAG_WRITE_OFFSET,
+                SlowAccess::Store {
+                    value,
+                    size,
+                    stack,
+                    preserve,
+                    code_check: None,
+                },
+            ),
+        };
+        self.probe_page(address, address, size as i64 - 1, tag, entry, 0);
+        self.tlb_probe_alignment(address, size, entry);
+        // addend = host page - guest page, so the host address is `address` + addend.
         if self.ordered_memory {
-            self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
-            self.asm.stlr(value, SCRATCH_B, size);
+            self.asm.add(SCRATCH_B, address, SCRATCH_B, true);
+            match transfer {
+                Transfer::Load { dst, extension } => {
+                    self.load_acquire(dst, SCRATCH_B, size);
+                    self.asm
+                        .write_pinned(|asm| Self::extend_loaded(asm, dst, size, extension));
+                }
+                Transfer::Store { value, .. } => self.asm.stlr(value, SCRATCH_B, size),
+            }
         } else {
-            self.asm.str_r(value, ADDRESS, SCRATCH_B, size);
+            match transfer {
+                Transfer::Load { dst, extension } => self.asm.write_pinned(|asm| {
+                    if extension == Extension::SignTo32 && size < 4 {
+                        asm.ldrs_w_r(dst, address, SCRATCH_B, size);
+                    } else {
+                        let signed = extension == Extension::SignTo64;
+                        asm.ldr_r(dst, address, SCRATCH_B, size, signed);
+                    }
+                }),
+                Transfer::Store { value, .. } => self.asm.str_r(value, address, SCRATCH_B, size),
+            }
         }
         self.asm.bind(resume);
         self.slow_paths.push(SlowPath {
             entry,
             resume,
-            access: SlowAccess::Store {
-                value,
-                size,
-                stack,
-                preserve,
-                code_check: None,
-            },
+            access,
+            address,
             insn_index,
             rip,
             flags: self.pending_flags,
             lanes: self.vector_cache.lanes,
             resume_lanes: self.vector_cache.lanes,
         });
+    }
+
+    /// Loads `size` bytes at `address` into `dst`. `dst` is a scratch register or a pinned guest
+    /// register, which is written only if the load succeeds. The host flags survive; `ADDRESS`
+    /// and the other scratch registers do not. The registers `address` names must hold what they
+    /// did before the instruction: a slow path computes the address again.
+    fn load_at(
+        &mut self,
+        address: GuestAddress,
+        dst: u32,
+        size: u8,
+        extension: Extension,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        let transfer = Transfer::Load { dst, extension };
+        self.guest_access(address, transfer, size, false, insn_index, rip);
+    }
+
+    /// Stores the low `size` bytes of `value` (see `Transfer::Store`) at `address`; otherwise as
+    /// `load_at`. The instruction then needs `defer_code_check`.
+    fn store_at(&mut self, address: GuestAddress, value: u32, size: u8, insn_index: u32, rip: u64) {
+        let transfer = Transfer::Store {
+            value,
+            preserve: false,
+        };
+        self.guest_access(address, transfer, size, false, insn_index, rip);
+    }
+
+    /// `load_at` for the memory operand of `insn`, any that `memory_inlinable` takes,
+    /// zero-extended.
+    #[allow(clippy::too_many_arguments)]
+    fn load_operand(
+        &mut self,
+        insn: &Insn,
+        next_rip: u64,
+        dst: u32,
+        size: u8,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        self.load_operand_extended(insn, next_rip, dst, size, Extension::Zero, insn_index, rip);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_operand_extended(
+        &mut self,
+        insn: &Insn,
+        next_rip: u64,
+        dst: u32,
+        size: u8,
+        extension: Extension,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        match GuestAddress::of_operand(insn, next_rip) {
+            Some(address) => self.load_at(address, dst, size, extension, insn_index, rip),
+            None => {
+                self.effective_address(insn, next_rip, ADDRESS);
+                self.load_access(dst, size, extension, insn_index, rip, false);
+            }
+        }
+    }
+
+    /// `store_at` for the memory operand of `insn`.
+    fn store_operand(
+        &mut self,
+        insn: &Insn,
+        next_rip: u64,
+        value: u32,
+        size: u8,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        match GuestAddress::of_operand(insn, next_rip) {
+            Some(address) => self.store_at(address, value, size, insn_index, rip),
+            None => {
+                self.effective_address(insn, next_rip, ADDRESS);
+                self.mem_store_from(value, size, insn_index, rip);
+            }
+        }
+    }
+
+    /// One guest access, through a translation the block holds, or with a probe that makes one
+    /// when later accesses can use it (`probe_groups::plan`), or with its own.
+    fn guest_access(
+        &mut self,
+        address: GuestAddress,
+        transfer: Transfer,
+        size: u8,
+        stack: bool,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        if let Transfer::Load { dst, .. } = transfer {
+            // Before the paths split, so that all of them reach the end with the same record pending.
+            self.flush_flags_reading(dst);
+        }
+        let stores = matches!(transfer, Transfer::Store { .. });
+        self.sync_translations();
+        let held = self.translations.iter().position(|held| {
+            held.as_ref()
+                .is_some_and(|held| held.covers(address, size, stores))
+        });
+        let entry = self.asm.label();
+        let (slot, missed) = match held {
+            Some(slot) => {
+                #[cfg(jit_profile)]
+                let outer = self.asm.enter_role(Role::Probe);
+                self.asm.cbz(TRANSLATION_HOSTS[slot], entry, true);
+                #[cfg(jit_profile)]
+                self.asm.leave_role(outer);
+                (slot, None)
+            }
+            None => match self.translation_slot(address, size, stores, insn_index) {
+                Some((slot, group)) => {
+                    self.translate_group(slot, address.key, group, entry);
+                    (slot, Some(TRANSLATION_HOSTS[slot]))
+                }
+                None => {
+                    let register = self.address_register(address);
+                    self.single_access(register, transfer, size, stack, insn_index, rip);
+                    return;
+                }
+            },
+        };
+        let translation = self.translations[slot]
+            .as_mut()
+            .expect("just found or made");
+        translation.expected_uses = translation
+            .expected_uses
+            .saturating_sub(probe_groups::CERTAIN);
+        let offset = address.displacement.wrapping_sub(translation.origin);
+        let host = TRANSLATION_HOSTS[slot];
+        match transfer {
+            Transfer::Load { dst, extension } => self.asm.write_pinned(|asm| {
+                if extension == Extension::SignTo32 && size < 4 {
+                    asm.ldrs_w_at(dst, host, offset, size);
+                } else {
+                    asm.ldr_at(dst, host, offset, size, extension == Extension::SignTo64);
+                }
+            }),
+            Transfer::Store { value, .. } => self.asm.str_at(value, host, offset, size),
+        }
+        let resume = self.asm.label();
+        self.asm.bind(resume);
+        self.unmerged_accesses.push(UnmergedAccess {
+            entry,
+            resume,
+            address,
+            transfer,
+            size,
+            stack,
+            insn_index,
+            rip,
+            missed,
+            flags: self.pending_flags,
+            lanes: self.vector_cache.lanes,
+            code_check: None,
+        });
+    }
+
+    /// The host register that holds `address`: a pinned base register itself, else `ADDRESS`,
+    /// computed there.
+    fn address_register(&mut self, address: GuestAddress) -> u32 {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Address);
+        let in_place = match address {
+            GuestAddress {
+                key:
+                    AddressKey::Registers {
+                        base: Some(base),
+                        index: None,
+                    },
+                displacement: 0,
+            } => pinned_host(base),
+            _ => None,
+        };
+        let register = in_place.unwrap_or_else(|| {
+            self.compute_address(address, ADDRESS);
+            ADDRESS
+        });
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
+        register
+    }
+
+    /// Whether the access should make a translation for others to use: which slot, for what range.
+    fn translation_slot(
+        &self,
+        address: GuestAddress,
+        size: u8,
+        stores: bool,
+        insn_index: u32,
+    ) -> Option<(usize, Group)> {
+        if self.ordered_memory {
+            // `ldapr` and `stlr` need an alignment check per access.
+            return None;
+        }
+        let index = insn_index as usize;
+        let group = probe_groups::plan(
+            self.insns, &self.rips, &self.plan, index, address, size, stores,
+        );
+        if !group.is_worthwhile() {
+            return None;
+        }
+        // The one with the least left to do; a worse trade is not made.
+        let uses = |slot: usize| self.translations[slot].map_or(0, |held| held.expected_uses);
+        let slot = (0..TRANSLATION_HOSTS.len())
+            .min_by_key(|&slot| (uses(slot), self.translations[slot].is_some()))?;
+        (uses(slot) < group.reuse).then_some((slot, group))
+    }
+
+    /// Probes for `group` of `key` and puts the host address in slot `slot`, or branches to
+    /// `miss`, which must zero the register.
+    fn translate_group(&mut self, slot: usize, key: AddressKey, group: Group, miss: Label) {
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Probe);
+        let host = TRANSLATION_HOSTS[slot];
+        // From the key's own value where that is near enough: no `add` for the first address,
+        // and the range checked grows by the distance.
+        let whole = -probe_groups::GROUP_BYTES..probe_groups::GROUP_BYTES;
+        let from_key = !matches!(key, AddressKey::Page)
+            && whole.contains(&group.low)
+            && whole.contains(&group.high)
+            && (group.low >= 0 || group.high <= 0);
+        let origin = if from_key { 0 } else { group.low };
+        let start = self.address_register(GuestAddress {
+            key,
+            displacement: origin,
+        });
+        let other_end = if group.low < origin {
+            group.low
+        } else {
+            group.high - origin
+        };
+        let tag = if group.stores {
+            TLB_TAG_WRITE_OFFSET
+        } else {
+            TLB_TAG_READ_OFFSET
+        };
+        self.probe_page(start, start, other_end, tag, miss, 0);
+        self.asm.add(host, start, SCRATCH_B, true);
+        self.asm.written &= !(1 << host);
+        self.translation_hosts_used |= 1 << host;
+        self.translations[slot] = Some(Translation {
+            key,
+            origin,
+            low: group.low,
+            high: group.high,
+            writable: group.stores,
+            // The access that makes it takes one off again.
+            expected_uses: group.reuse + probe_groups::CERTAIN,
+        });
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
+    }
+
+    /// Forgets the translations that the code emitted since the last time made wrong: it wrote
+    /// their host register or a guest register of their address, or called out, which clobbers
+    /// the registers and may change the TLB.
+    fn sync_translations(&mut self) {
+        self.sync_translations_after(&[]);
+    }
+
+    /// `sync_translations` after the instructions `steps` as a whole, which keeps the
+    /// translations through registers they only moved by a constant.
+    fn sync_translations_after(&mut self, steps: &[Insn]) {
+        let written = core::mem::take(&mut self.asm.written);
+        let mut guest_written = core::mem::take(&mut self.unpinned_written);
+        let calls = core::mem::replace(&mut self.translations_calls, self.asm.calls);
+        if calls != self.asm.calls {
+            self.translations = Default::default();
+            return;
+        }
+        if self.translations.iter().all(Option::is_none) {
+            return;
+        }
+        for register in 0..u16::BITS as u8 {
+            if let Some(host) = pinned_host(register) {
+                guest_written |= ((written >> host & 1) as u16) << register;
+            }
+        }
+        for (slot, held) in self.translations.iter_mut().enumerate() {
+            let Some(translation) = held else {
+                continue;
+            };
+            let mut moved = 0i64;
+            let mut changed = written >> TRANSLATION_HOSTS[slot] & 1 != 0;
+            for register in 0..u16::BITS as u8 {
+                if guest_written >> register & 1 == 0 || !translation.key.reads(register) {
+                    continue;
+                }
+                // Only a register whose write shows up here has moved since the translation was
+                // last right.
+                changed |= steps.is_empty();
+                for insn in steps {
+                    match probe_groups::constant_step(insn) {
+                        Some((stepped, step)) if stepped == register => {
+                            moved = moved.wrapping_add(translation.key.shift(register, step));
+                        }
+                        _ => changed = true,
+                    }
+                }
+            }
+            let shifted = [translation.origin, translation.low, translation.high]
+                .map(|displacement| displacement.checked_sub(moved));
+            match shifted {
+                [Some(origin), Some(low), Some(high)] if !changed => {
+                    (translation.origin, translation.low, translation.high) = (origin, low, high);
+                }
+                _ => *held = None,
+            }
+        }
+    }
+
+    /// After a call on an out-of-line path that comes back into the block: the translations are
+    /// gone (`Translation`).
+    fn zero_translations(&mut self) {
+        for host in TRANSLATION_HOSTS {
+            if self.translation_hosts_used >> host & 1 != 0 {
+                self.asm.mov(host, XZR);
+            }
+        }
+    }
+
+    /// The accesses whose translation is zero, each with its own probe. Adds slow paths.
+    fn emit_unmerged_accesses(&mut self) {
+        let assumptions = core::mem::take(&mut self.unmerged_assumptions);
+        let accesses = core::mem::take(&mut self.unmerged_accesses);
+        for (index, unmerged) in accesses.into_iter().enumerate() {
+            self.asm.bind(unmerged.entry);
+            #[cfg(jit_profile)]
+            self.profile_begin(None, "unmerged access");
+            if let Some(host) = unmerged.missed {
+                self.asm.mov(host, XZR);
+            }
+            // Still pending here, as at `resume`; only the slow path below stores it.
+            self.pending_flags = unmerged.flags;
+            self.vector_cache.lanes = unmerged.lanes;
+            let register = self.address_register(unmerged.address);
+            self.single_access(
+                register,
+                unmerged.transfer,
+                unmerged.size,
+                unmerged.stack,
+                unmerged.insn_index,
+                unmerged.rip,
+            );
+            if let Some(SlowPath {
+                access: SlowAccess::Store { code_check, .. },
+                ..
+            }) = self.slow_paths.last_mut()
+            {
+                *code_check = unmerged.code_check;
+            }
+            self.asm.b(unmerged.resume);
+            self.slow_path_assumptions
+                .push(assumptions.get(index).copied().unwrap_or_default());
+        }
+        self.pending_flags = None;
+        self.vector_cache.lanes = LaneState::default();
     }
 
     /// CET: with a shadow stack in use, pushes the return address `return_rip` on it too. Whether
@@ -2568,6 +3102,7 @@ impl<'a> Gen<'a> {
             access: SlowAccess::ExecAndLeave {
                 prepaid_insns: self.prepaid_insns,
             },
+            address: ADDRESS,
             insn_index,
             rip,
             flags: self.pending_flags,
@@ -2641,28 +3176,51 @@ impl<'a> Gen<'a> {
     }
 
     /// `smc_check` for the instruction just lowered, whose slow paths are those from `first_slow`
-    /// on, without anything on its fast path. Only Rust sets `block_exit_requested`, and a store
+    /// on and whose unmerged accesses those from `first_unmerged` on, without anything on its fast path. Only Rust sets `block_exit_requested`, and a store
     /// that hits the write tag writes no page holding code, so the flag needs a look only after
     /// a slow-path store: there, if it is set, what the instruction does after the store is
     /// repeated out of line and the block is left. An interpreter fallback (`SlowAccess::Exec`)
     /// needs nothing: `helper_exec` leaves the block itself. A lowering that branches after its
     /// store keeps the inline check.
-    fn defer_code_check(&mut self, first_slow: usize, insn_index: u32, next_rip: u64) {
-        let movable = self.slow_paths[first_slow..].iter().all(|slow| {
-            !matches!(slow.access, SlowAccess::Store { .. })
-                || self.asm.movable_since(slow.resume).is_some()
-        });
+    fn defer_code_check(
+        &mut self,
+        first_slow: usize,
+        first_unmerged: usize,
+        insn_index: u32,
+        next_rip: u64,
+    ) {
+        let slow_stores = self.slow_paths[first_slow..]
+            .iter()
+            .filter(|slow| matches!(slow.access, SlowAccess::Store { .. }))
+            .map(|slow| slow.resume);
+        let unmerged_stores = self.unmerged_accesses[first_unmerged..]
+            .iter()
+            .filter(|unmerged| matches!(unmerged.transfer, Transfer::Store { .. }))
+            .map(|unmerged| unmerged.resume);
+        let movable = slow_stores
+            .chain(unmerged_stores)
+            .all(|resume| self.asm.movable_since(resume).is_some());
         if !movable {
             self.smc_check(insn_index, next_rip);
             return;
         }
+        let flags = self.pending_flags;
+        let asm = &self.asm;
+        let check_after = |resume: Label| {
+            asm.movable_since(resume).map(|rest| CodeCheck {
+                rest,
+                next_rip,
+                flags,
+            })
+        };
         for slow in &mut self.slow_paths[first_slow..] {
             if let SlowAccess::Store { code_check, .. } = &mut slow.access {
-                *code_check = self.asm.movable_since(slow.resume).map(|rest| CodeCheck {
-                    rest,
-                    next_rip,
-                    flags: self.pending_flags,
-                });
+                *code_check = check_after(slow.resume);
+            }
+        }
+        for unmerged in &mut self.unmerged_accesses[first_unmerged..] {
+            if matches!(unmerged.transfer, Transfer::Store { .. }) {
+                unmerged.code_check = check_after(unmerged.resume);
             }
         }
     }
@@ -2941,9 +3499,12 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Gives the slow paths the instruction just lowered added what they need to resume: the
-    /// slots to load and what to check.
-    fn after_instruction(&mut self) {
+    /// Keeps the translations right after the `count` instructions from `index`, lowered as one,
+    /// and gives the slow paths they added what they need to resume: the slots to load and what
+    /// to check.
+    fn after_instruction(&mut self, index: usize, count: usize) {
+        let insns = self.insns;
+        self.sync_translations_after(&insns[index..index + count]);
         let lanes = self.vector_cache.lanes;
         let added = self.slow_path_assumptions.len();
         for slow in &mut self.slow_paths[added..] {
@@ -2952,6 +3513,8 @@ impl<'a> Gen<'a> {
             }
         }
         let assumptions = core::mem::take(&mut self.assumptions);
+        self.unmerged_assumptions
+            .resize(self.unmerged_accesses.len(), assumptions);
         self.slow_path_assumptions
             .resize(self.slow_paths.len(), assumptions);
     }
@@ -3046,9 +3609,13 @@ impl<'a> Gen<'a> {
         }
         #[cfg(jit_profile)]
         self.profile_end();
+        self.asm.written = 0;
         for check in core::mem::take(&mut self.float_checks) {
             self.float_check(check);
         }
+        // They come back into the block without saying so.
+        debug_assert_eq!(self.asm.written & self.translation_hosts_used, 0);
+        self.emit_unmerged_accesses();
         #[cfg(jit_profile)]
         self.profile_end();
         let slow_paths = core::mem::take(&mut self.slow_paths);
@@ -3092,6 +3659,7 @@ impl<'a> Gen<'a> {
                 self.asm.mov(0, CPU);
                 self.asm.adr(1, pair);
                 self.call(self.addrs.exec);
+                self.zero_translations();
                 self.reload_lanes(&slow.resume_lanes);
                 if owed == 0 && assumed == Assumptions::default() {
                     self.asm.cbz(0, slow.resume, true);
@@ -3108,6 +3676,9 @@ impl<'a> Gen<'a> {
                 }
                 self.fail_exit(slow.insn_index);
                 continue;
+            }
+            if slow.address != ADDRESS {
+                self.asm.mov(ADDRESS, slow.address);
             }
             // The thunk keeps the host flags and `ADDRESS` alive across its helper call; see
             // `arch_a64::thunk`. On an exception it leaves the block itself.
@@ -3156,11 +3727,13 @@ impl<'a> Gen<'a> {
                         self.addrs.store[size_index(size)]
                     };
                     self.call(thunk);
+                    self.zero_translations();
                     self.reload_lanes(&slow.resume_lanes);
                     self.finish_slow_store(code_check, slow.resume, slow.insn_index);
                     continue;
                 }
             }
+            self.zero_translations();
             self.reload_lanes(&slow.resume_lanes);
             self.asm.b(slow.resume);
         }
@@ -3643,10 +4216,7 @@ impl<'a> Gen<'a> {
     ) {
         match dst {
             Dst::Reg(reg, high) => self.read_reg(rd, reg, high),
-            Dst::Mem => {
-                self.effective_address(insn, next_rip, ADDRESS);
-                self.mem_load(rd, size, false, insn_index, rip);
-            }
+            Dst::Mem => self.load_operand(insn, next_rip, rd, size, insn_index, rip),
         }
     }
 
@@ -3668,11 +4238,18 @@ impl<'a> Gen<'a> {
                 false
             }
             Dst::Mem => {
-                self.asm.mov(VALUE, 0);
-                if keep_operands {
-                    self.mem_store_keeping_operands(size, insn_index, rip);
-                } else {
-                    self.mem_store(size, insn_index, rip);
+                let insn = &self.insns[insn_index as usize];
+                let next_rip = rip.wrapping_add(insn.len as u64);
+                let transfer = Transfer::Store {
+                    value: 0,
+                    preserve: keep_operands,
+                };
+                match GuestAddress::of_operand(insn, next_rip) {
+                    Some(address) => {
+                        self.guest_access(address, transfer, size, false, insn_index, rip);
+                    }
+                    // `load_dst` left the address there.
+                    None => self.single_access(ADDRESS, transfer, size, false, insn_index, rip),
                 }
                 true
             }
@@ -3721,8 +4298,7 @@ impl<'a> Gen<'a> {
                 self.asm.mov_imm(1, immediate);
             }
             (Dst::Reg(reg, high), Src::Mem) => {
-                self.effective_address(insn, next_rip, ADDRESS);
-                self.mem_load(1, size, false, insn_index, rip);
+                self.load_operand(insn, next_rip, 1, size, insn_index, rip);
                 self.read_reg(0, reg, high);
             }
             (Dst::Reg(dst_reg, dst_high), Src::Reg(src_reg, src_high)) => {
@@ -4294,8 +4870,7 @@ impl<'a> Gen<'a> {
             match Self::rm_src(insn, size) {
                 Src::Reg(reg, _) => self.load_gpr(1, reg),
                 _ => {
-                    self.effective_address(insn, next_rip, ADDRESS);
-                    self.mem_load(1, size, false, insn_index, rip);
+                    self.load_operand(insn, next_rip, 1, size, insn_index, rip);
                 }
             }
             self.load_gpr(0, insn.reg);
@@ -4303,8 +4878,7 @@ impl<'a> Gen<'a> {
             match Self::rm_src(insn, size) {
                 Src::Reg(reg, _) => self.load_gpr(0, reg),
                 _ => {
-                    self.effective_address(insn, next_rip, ADDRESS);
-                    self.mem_load(0, size, false, insn_index, rip);
+                    self.load_operand(insn, next_rip, 0, size, insn_index, rip);
                 }
             }
             self.asm.mov_imm(1, Self::immediate_for(size, insn.imm));
@@ -4475,8 +5049,7 @@ impl<'a> Gen<'a> {
         if insn.md == MODRM_MOD_REGISTER {
             self.load_gpr(0, insn.rm);
         } else {
-            self.effective_address(insn, next_rip, ADDRESS);
-            self.mem_load(0, insn.opsize, false, insn_index, rip);
+            self.load_operand(insn, next_rip, 0, insn.opsize, insn_index, rip);
         }
     }
 
@@ -5601,6 +6174,7 @@ impl<'a> Gen<'a> {
             access: SlowAccess::Exec {
                 prepaid_insns: self.prepaid_insns,
             },
+            address: ADDRESS,
             insn_index,
             rip,
             flags: self.pending_flags,
@@ -5622,8 +6196,7 @@ impl<'a> Gen<'a> {
         if insn.md == MODRM_MOD_REGISTER {
             self.load_gpr(divisor, insn.rm);
         } else {
-            self.effective_address(insn, next_rip, ADDRESS);
-            self.mem_load(divisor, insn.opsize, false, insn_index, rip);
+            self.load_operand(insn, next_rip, divisor, insn.opsize, insn_index, rip);
         }
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         self.load_gpr(low, RAX);
@@ -5706,8 +6279,7 @@ impl<'a> Gen<'a> {
             let (reg, high) = Self::named_register(insn, insn.rm, size);
             self.read_reg(divisor, reg, high);
         } else {
-            self.effective_address(insn, next_rip, ADDRESS);
-            self.mem_load(divisor, size, false, insn_index, rip);
+            self.load_operand(insn, next_rip, divisor, size, insn_index, rip);
         }
         extend(&mut self.asm, divisor, divisor, size);
         let (slow, resume) = self.exec_fallback(insn_index, rip);
@@ -5817,7 +6389,10 @@ impl<'a> Gen<'a> {
             if memory {
                 // A slow-path store keeps x0 and x1, so the carry rides in x1.
                 self.asm.mov(bit, carry);
-                stored = self.store_dst(Dst::Mem, size, true, insn_index, rip);
+                // Not `store_dst`: a register offset moved the address off the operand's.
+                self.asm.mov(VALUE, value);
+                self.mem_store_keeping_operands(size, insn_index, rip);
+                stored = true;
                 self.asm.mov(carry, bit);
             } else {
                 self.store_gpr(insn.rm, value);
@@ -5919,8 +6494,7 @@ impl<'a> Gen<'a> {
         if insn.md == MODRM_MOD_REGISTER {
             self.load_gpr(1, insn.rm);
         } else {
-            self.effective_address(insn, next_rip, ADDRESS);
-            self.mem_load(0, size, false, insn_index, rip);
+            self.load_operand(insn, next_rip, 0, size, insn_index, rip);
             self.asm.mov(1, 0);
         }
         self.load_gpr(0, insn.reg);
@@ -6081,8 +6655,7 @@ impl<'a> Gen<'a> {
             let (reg, high) = Self::named_register(insn, insn.rm, size);
             self.read_reg(0, reg, high);
         } else {
-            self.effective_address(insn, next_rip, ADDRESS);
-            self.mem_load(0, size, false, insn_index, rip);
+            self.load_operand(insn, next_rip, 0, size, insn_index, rip);
         }
         self.load_gpr(1, insn.reg);
         self.asm.crc32c(1, 1, 0, size);
@@ -6434,18 +7007,21 @@ impl<'a> Gen<'a> {
     /// to `label`: `emit_slows` binds it to code that stores the deferred flag record and makes
     /// the accounting what the target's join expects (`enter_join`), then jumps there.
     fn internal_branch(&mut self, label: Label, index: usize, target: usize) {
+        let state = self.join_state();
         self.internal_branches.push(InternalBranch {
             label,
             index,
             target,
             prepaid_insns: self.prepaid_insns,
-            state: self.join_state(),
+            state,
         });
     }
 
     /// What a join keeps when every way in agrees on it (`enter_join`).
-    fn join_state(&self) -> JoinState {
+    fn join_state(&mut self) -> JoinState {
+        self.sync_translations();
         JoinState {
+            translations: self.translations,
             live: self.live,
             pending_flags: self.pending_flags,
             sse_gated: self.sse_gated,
@@ -6489,6 +7065,18 @@ impl<'a> Gen<'a> {
             let lanes = self.vector_cache.lanes;
             let lanes = lanes.left_behind(&state.vector_cache.lanes);
             self.write_back_lanes(&lanes);
+        }
+        // Not `sync_translations`: with no fall-through, the code just above is not on any way in.
+        let written = core::mem::take(&mut self.asm.written);
+        let calls = core::mem::replace(&mut self.translations_calls, self.asm.calls);
+        self.unpinned_written = 0;
+        self.translations = state.translations;
+        if falls_into {
+            for (held, host) in self.translations.iter_mut().zip(TRANSLATION_HOSTS) {
+                if calls != self.asm.calls || written >> host & 1 != 0 {
+                    *held = None;
+                }
+            }
         }
         let label = self.asm.label();
         self.asm.bind(label);
@@ -6538,6 +7126,7 @@ impl<'a> Gen<'a> {
         let word_operand = plain && insn.p66 && operand_size == 2;
         let mut is_store = false;
         let first_slow = self.slow_paths.len();
+        let first_unmerged = self.unmerged_accesses.len();
         match insn.op {
             // add/or/adc/sbb/and/sub/xor/cmp and test (`lower::Lowering::Alu`)
             _ if Lowering::of(&insn).is_some() => {
@@ -6594,8 +7183,7 @@ impl<'a> Gen<'a> {
                 let selector = SEG_SELECTOR_OFFSET + SEG_STRIDE * (insn.reg & 7) as u32;
                 self.asm.ldrh(VALUE, CPU, selector);
                 if is_memory {
-                    self.effective_address(&insn, next_rip, ADDRESS);
-                    self.mem_store(2, insn_index, rip);
+                    self.store_operand(&insn, next_rip, VALUE, 2, insn_index, rip);
                     is_store = true;
                 } else {
                     self.write_reg(insn.rm, false, operand_size.max(2), VALUE);
@@ -6935,12 +7523,12 @@ impl<'a> Gen<'a> {
                     self.move_register(dst, src, size);
                 } else if store {
                     let value = self.reg_source(named.0, named.1, VALUE);
-                    self.effective_address(&insn, next_rip, ADDRESS);
-                    self.mem_store_from(value, size, insn_index, rip);
+                    self.store_operand(&insn, next_rip, value, size, insn_index, rip);
                     is_store = true;
                 } else {
-                    self.effective_address(&insn, next_rip, ADDRESS);
                     self.load_to_gpr(
+                        &insn,
+                        next_rip,
                         named.0,
                         named.1,
                         size,
@@ -6957,9 +7545,8 @@ impl<'a> Gen<'a> {
                 let immediate = Self::immediate_for(size, insn.imm);
                 match Self::rm_dst(&insn, size) {
                     Dst::Mem => {
-                        self.effective_address(&insn, next_rip, ADDRESS);
                         let value = self.immediate_source(immediate, VALUE);
-                        self.mem_store_from(value, size, insn_index, rip);
+                        self.store_operand(&insn, next_rip, value, size, insn_index, rip);
                         is_store = true;
                     }
                     Dst::Reg(reg, high) => self.move_immediate(reg, high, size, immediate),
@@ -6981,8 +7568,7 @@ impl<'a> Gen<'a> {
                 match Self::rm_dst(&insn, 1) {
                     Dst::Reg(reg, high) => self.write_reg(reg, high, 1, VALUE),
                     Dst::Mem => {
-                        self.effective_address(&insn, next_rip, ADDRESS);
-                        self.mem_store(1, insn_index, rip);
+                        self.store_operand(&insn, next_rip, VALUE, 1, insn_index, rip);
                         is_store = true;
                     }
                 }
@@ -6995,8 +7581,7 @@ impl<'a> Gen<'a> {
                 match Self::rm_src(&insn, operand_size) {
                     Src::Reg(reg, _) => self.load_gpr(VALUE, reg),
                     _ => {
-                        self.effective_address(&insn, next_rip, ADDRESS);
-                        self.mem_load(VALUE, operand_size, false, insn_index, rip);
+                        self.load_operand(&insn, next_rip, VALUE, operand_size, insn_index, rip);
                     }
                 }
                 self.load_gpr(0, insn.reg);
@@ -7027,8 +7612,7 @@ impl<'a> Gen<'a> {
                         self.wrap_to_32_bits(VALUE);
                     }
                     _ => {
-                        self.effective_address(&insn, next_rip, ADDRESS);
-                        self.mem_load(VALUE, slot as u8, false, insn_index, rip);
+                        self.load_operand(&insn, next_rip, VALUE, slot as u8, insn_index, rip);
                     }
                 }
                 match insn.reg & 7 {
@@ -7139,8 +7723,17 @@ impl<'a> Gen<'a> {
                 && (!is_memory || memory_ok) =>
             {
                 if is_memory {
-                    self.effective_address(&insn, next_rip, ADDRESS);
-                    self.load_to_gpr(insn.reg, false, 8, 4, Extension::SignTo64, insn_index, rip);
+                    self.load_to_gpr(
+                        &insn,
+                        next_rip,
+                        insn.reg,
+                        false,
+                        8,
+                        4,
+                        Extension::SignTo64,
+                        insn_index,
+                        rip,
+                    );
                 } else {
                     let source = self.gpr_source(insn.rm, VALUE);
                     self.define_gpr(insn.reg, |asm, rd| asm.sxtw(rd, source));
@@ -7154,13 +7747,14 @@ impl<'a> Gen<'a> {
                 let source_size: u8 = if insn.op & 1 == 0 { 1 } else { 2 };
                 let signed = insn.op >= 0x1b8;
                 if is_memory {
-                    self.effective_address(&insn, next_rip, ADDRESS);
                     let extension = match (signed, operand_size) {
                         (false, _) => Extension::Zero,
                         (true, 8) => Extension::SignTo64,
                         (true, _) => Extension::SignTo32,
                     };
                     self.load_to_gpr(
+                        &insn,
+                        next_rip,
                         insn.reg,
                         false,
                         operand_size,
@@ -7587,7 +8181,7 @@ impl<'a> Gen<'a> {
             _ => return false,
         }
         if is_store {
-            self.defer_code_check(first_slow, insn_index, next_rip);
+            self.defer_code_check(first_slow, first_unmerged, insn_index, next_rip);
         }
         self.inlined += 1;
         true
@@ -10589,6 +11183,7 @@ impl<'a> Gen<'a> {
         self.entry_rip = rips[0];
         self.plan = RegionPlan::of(self.insns, rips);
         self.joins = vec![None; count];
+        self.rips = rips.to_vec();
         #[cfg(jit_profile)]
         self.profile_begin(None, "link entry");
         if self.addrs.chain != 0 {
@@ -10630,7 +11225,7 @@ impl<'a> Gen<'a> {
                 let after_pair = blocks::next_rip(self.insns, rips, index + 1);
                 if self.try_stack_pair(index, rip, next_rip, after_pair) {
                     // push and pop: general registers and the stack only.
-                    self.after_instruction();
+                    self.after_instruction(index, 2);
                     paired_with_previous = true;
                     continue;
                 }
@@ -10646,7 +11241,7 @@ impl<'a> Gen<'a> {
             if !inline {
                 self.helper(index, rip, terminal);
             }
-            self.after_instruction();
+            self.after_instruction(index, 1);
             if inline {
                 if is_inline_terminator(&self.insns[index])
                     && !(is_conditional_branch(&self.insns[index]) && index + 1 < count)
@@ -11497,6 +12092,13 @@ mod tests {
     #[test]
     fn rip_to_is_one_instruction_for_an_offset_within_a_page_either_way() {
         for offset in [0i64, 1, 100, 4095, -1, -100, -4095] {
+            assert_eq!(rip_to_result(0x1000, offset as u64).1, 1, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn rip_to_is_one_instruction_for_a_whole_number_of_pages() {
+        for offset in [4096i64, -4096, 0x7f_f000, -0xff_f000] {
             assert_eq!(rip_to_result(0x1000, offset as u64).1, 1, "offset {offset}");
         }
     }

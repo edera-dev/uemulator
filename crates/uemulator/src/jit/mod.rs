@@ -14,6 +14,8 @@ pub(crate) mod a64;
 mod arch;
 #[cfg(all(feature = "jit", target_arch = "aarch64"))]
 mod emit;
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+mod probe_groups;
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 #[path = "arch_x64.rs"]
@@ -245,6 +247,8 @@ mod diff_fuzz;
 mod diff_hazards;
 #[cfg(test)]
 mod diff_lanes;
+#[cfg(test)]
+mod diff_probe_groups;
 #[cfg(test)]
 mod diff_regions;
 // The coverage check and the per-mode keying test need a real JIT.
