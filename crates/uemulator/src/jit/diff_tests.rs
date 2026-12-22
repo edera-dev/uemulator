@@ -193,8 +193,9 @@ pub(super) fn with_ordered_fallbacks(mut test: impl FnMut(&str)) {
 
 /// Runs `test` with this thread's aarch64 blocks compiled as for a host without FEAT_CSSC, which
 /// the machines the tests run on may all have.
+#[cfg(feature = "jit")]
 pub(super) fn without_bit_count_instructions<T>(test: impl FnOnce() -> T) -> T {
-    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     {
         use super::arch::{WITHOUT_FEATURES, WithoutFeatures};
         WITHOUT_FEATURES.with(|cell| {
@@ -207,7 +208,7 @@ pub(super) fn without_bit_count_instructions<T>(test: impl FnOnce() -> T) -> T {
         WITHOUT_FEATURES.with(|cell| cell.set(WithoutFeatures::NONE));
         result
     }
-    #[cfg(not(all(feature = "jit", target_arch = "aarch64")))]
+    #[cfg(not(target_arch = "aarch64"))]
     test()
 }
 

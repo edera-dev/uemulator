@@ -1163,7 +1163,7 @@ const TURNS_AT_EVERY_WIDTH: [u8; 108] = [
 
 /// The aarch64 thunks serve a displaced page themselves (`arch_a64::displaced_access`): Rust sees
 /// the walks that fill the entries and one access in `TLB_DISPLACED_HITS_PER_SWAP`, no more.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
 #[test]
 fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
     use super::helpers::SLOW_ACCESSES;
