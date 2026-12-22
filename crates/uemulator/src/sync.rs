@@ -58,6 +58,12 @@ mod uefi_stubs {
             }
             Ok(Guard(self))
         }
+
+        /// Not a `Result` as `std`'s is: there is no poisoning to report.
+        #[cfg_attr(not(freestanding), allow(dead_code))]
+        pub fn into_inner(self) -> T {
+            self.value.into_inner()
+        }
     }
 
     impl<T> Deref for Guard<'_, T> {

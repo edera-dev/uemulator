@@ -1450,8 +1450,9 @@ impl Cpu {
         } else if let Some(value) = {
             // Device registers with timers (the APIC) need the time of this very access.
             let now = self.now_ns();
-            self.dev.lock().set_time(now);
-            self.dev.lock().mmio_read(pa, size)
+            let mut devices = self.dev.lock();
+            devices.set_time(now);
+            devices.mmio_read(pa, size)
         } {
             value
         } else {
@@ -1495,12 +1496,16 @@ impl Cpu {
             self.ram[start..start + len].copy_from_slice(&val.to_le_bytes()[..len]);
         } else {
             let now = self.now_ns();
-            self.dev.lock().set_time(now);
             let written_code_pages = {
                 let barrier = self.threads.as_ref().map(|t| &t.links.dma_in_flight);
                 let mut mem = GuestMem::for_pages(&mut self.ram, &self.page_has_code)
                     .with_code_write_barrier(barrier);
-                if self.dev.lock().mmio_write(pa, size, val, &mut mem) {
+                let handled = {
+                    let mut devices = self.dev.lock();
+                    devices.set_time(now);
+                    devices.mmio_write(pa, size, val, &mut mem)
+                };
+                if handled {
                     mem.code_pages_written
                 } else {
                     self.log_once(LOG_KEY_UNMAPPED_WRITE + (pa >> PAGE_SHIFT), || {

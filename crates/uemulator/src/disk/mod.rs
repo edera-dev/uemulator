@@ -90,9 +90,11 @@ pub mod io {
     }
 }
 
-/// Storage behind the virtio-blk device. Requests are served synchronously on the vCPU thread
-/// when the guest kicks the queue, so a slow backend stalls the guest; hence `Send` is the only
-/// thread requirement. Offsets and lengths are in bytes; the guest sees `len() / 512` sectors.
+/// Storage behind a disk controller. One request runs at a time, so `Send` is the only thread
+/// requirement: reads and writes on the vCPU thread that asked, where a slow backend stalls the
+/// guest, and with a thread per vCPU flushes, and what arrives during one, on a thread of the
+/// disk's own. A flush must not return before everything written so far is durable: the guest is
+/// told so at once. Offsets and lengths are in bytes; the guest sees `len() / 512` sectors.
 pub trait BlockBackend: Send {
     fn len(&self) -> u64;
     /// Must fill `buf` completely or fail.

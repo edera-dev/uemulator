@@ -99,12 +99,12 @@ impl NvmeFunction {
         self.interrupt_line
     }
 
-    pub fn into_disk(self) -> Disk {
+    pub fn into_disk(self) -> Option<Disk> {
         self.controller.into_disk()
     }
 
-    pub fn disk_mut(&mut self) -> &mut Disk {
-        self.controller.disk_mut()
+    pub fn controller(&mut self) -> &mut Nvme {
+        &mut self.controller
     }
 
     pub fn config(&self) -> [u8; 256] {
@@ -192,6 +192,19 @@ impl NvmeFunction {
         mem: &mut GuestMem,
     ) -> Option<u8> {
         self.controller.mmio_write(offset, size, value, mem);
+        self.drive_line()
+    }
+
+    /// Whether a command has run that the guest could not be told about: it lives in the host's
+    /// queue, not in the controller's state.
+    pub fn has_unposted_completions(&self) -> bool {
+        self.controller.disk.has_finished()
+    }
+
+    /// Completes the commands the disk's worker has run. Returns the line to raise like
+    /// `mmio_write`.
+    pub fn poll(&mut self, mem: &mut GuestMem) -> Option<u8> {
+        self.controller.complete_disk_jobs(mem);
         self.drive_line()
     }
 

@@ -916,3 +916,80 @@ fn a_suspend_saves_the_persistent_cache_and_the_resumed_machine_reuses_it() {
         assert_eq!(stats.hits > 0, case == 0, "case {case}: {stats:?}");
     }
 }
+
+/// Asks the first virtio disk (the function after the console, so the BAR at 0xc0008000) for a
+/// flush, prints 'S', spins until the status byte is written, prints 'D' and halts.
+///
+/// ```text
+/// mov dx, 0xcf8; mov eax, 0x80001004; out dx, eax; mov dx, 0xcfc; mov eax, 2; out dx, ax
+///                            (slot 2's command register: memory space on)
+/// mov r9d, 0x300000; mov ebx, 0xc0008000
+/// mov dword [r9], 0x300c00; mov dword [r9+8], 16; mov dword [r9+12], 0x10001   (header, next 1)
+/// mov dword [r9+16], 0x300d00; mov dword [r9+24], 1; mov dword [r9+28], 2      (status, write)
+/// mov dword [r9+0x400], 0x10000; mov dword [r9+0xc00], 4; mov byte [r9+0xd00], 0xff
+/// mov word [rbx+0x18], 4; mov dword [rbx+0x20], r9d; mov dword [rbx+0x28], 0x300400
+/// mov dword [rbx+0x30], 0x300800; mov word [rbx+0x1c], 1; mov byte [rbx+0x14], 4 (DRIVER_OK)
+/// mov word [rbx+0x3000], 0   (the doorbell)
+/// mov dx, 0x3f8; mov al, 'S'; out dx, al
+/// 2: pause; cmp byte [r9+0xd00], 0xff; je 2b
+/// mov al, 'D'; out dx, al; cli; hlt
+/// ```
+const FLUSH_GUEST: [u8; 176] = [
+    0x66, 0xba, 0xf8, 0x0c, 0xb8, 0x04, 0x10, 0x00, 0x80, 0xef, 0x66, 0xba, 0xfc, 0x0c, 0xb8, 0x02,
+    0x00, 0x00, 0x00, 0x66, 0xef, 0x41, 0xb9, 0x00, 0x00, 0x30, 0x00, 0xbb, 0x00, 0x80, 0x00, 0xc0,
+    0x41, 0xc7, 0x01, 0x00, 0x0c, 0x30, 0x00, 0x41, 0xc7, 0x41, 0x08, 0x10, 0x00, 0x00, 0x00, 0x41,
+    0xc7, 0x41, 0x0c, 0x01, 0x00, 0x01, 0x00, 0x41, 0xc7, 0x41, 0x10, 0x00, 0x0d, 0x30, 0x00, 0x41,
+    0xc7, 0x41, 0x18, 0x01, 0x00, 0x00, 0x00, 0x41, 0xc7, 0x41, 0x1c, 0x02, 0x00, 0x00, 0x00, 0x41,
+    0xc7, 0x81, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x41, 0xc7, 0x81, 0x00, 0x0c, 0x00,
+    0x00, 0x04, 0x00, 0x00, 0x00, 0x41, 0xc6, 0x81, 0x00, 0x0d, 0x00, 0x00, 0xff, 0x66, 0xc7, 0x43,
+    0x18, 0x04, 0x00, 0x44, 0x89, 0x4b, 0x20, 0xc7, 0x43, 0x28, 0x00, 0x04, 0x30, 0x00, 0xc7, 0x43,
+    0x30, 0x00, 0x08, 0x30, 0x00, 0x66, 0xc7, 0x43, 0x1c, 0x01, 0x00, 0xc6, 0x43, 0x14, 0x04, 0x66,
+    0xc7, 0x83, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x66, 0xba, 0xf8, 0x03, 0xb0, 0x53, 0xee, 0xf3,
+    0x90, 0x41, 0x80, 0xb9, 0x00, 0x0d, 0x00, 0x00, 0xff, 0x74, 0xf4, 0xb0, 0x44, 0xee, 0xfa, 0xf4,
+];
+
+/// The disk is in the middle of the flush when the machine is suspended. The guest waits for the
+/// completion, which has to be in its memory or in the snapshot: the worker that knew of it is
+/// gone after the resume.
+#[test]
+fn a_suspend_during_a_disk_flush_does_not_lose_its_completion() {
+    const TIME_FOR_THE_VCPUS_TO_STOP: Duration = Duration::from_millis(50);
+    let machine = |disk| {
+        config(&FLUSH_GUEST, JitMode::Off)
+            .cpus(2)
+            .smp(SmpMode::Threads)
+            .clock(ClockMode::Realtime)
+            .disk(disk)
+    };
+    let undisturbed = run(machine(Disk::memory(vec![0; 4096])), None);
+    assert_eq!(undisturbed.output, b"SD");
+    let (disk, gate, _log) = crate::dev::disk_port::tests::gated_disk(4096);
+    let sink = Shared::default();
+    let mut first = EmulatedMachine::new(machine(disk).suspend_to(sink.clone())).unwrap();
+    let output = Arc::new(StdMutex::new(Vec::new()));
+    let console = output.clone();
+    first
+        .console()
+        .on_output(move |bytes| console.lock().unwrap().extend_from_slice(bytes));
+    first.start().unwrap();
+    let deadline = Instant::now() + LIMIT;
+    while !output.lock().unwrap().contains(&STARTED) {
+        assert!(Instant::now() < deadline, "the guest never started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    first.suspend();
+    std::thread::sleep(TIME_FOR_THE_VCPUS_TO_STOP);
+    // The guest's flush, and the suspend's own.
+    gate.send(()).unwrap();
+    gate.send(()).unwrap();
+    let exit = first.wait();
+    let mut whole = output.lock().unwrap().clone();
+    // On a host so busy that the vCPUs outlived the wait above, the guest is done already.
+    if exit == ExitReason::Suspended && whole == [STARTED] {
+        let snapshot = sink.bytes.lock().unwrap().clone();
+        let (after, _) = resume(machine(Disk::memory(vec![0; 4096])), snapshot);
+        assert_eq!(after.exit, ExitReason::Shutdown);
+        whole.extend_from_slice(&after.output);
+    }
+    assert_eq!(whole, b"SD");
+}
