@@ -44,6 +44,7 @@ const FAR_TARGET: u64 = SCRATCH + 0x8_0000;
 /// without the `jit` feature.
 const CR4_OSFXSR: u64 = 1 << 9;
 const CR4_OSXSAVE: u64 = 1 << 18;
+const MXCSR_PRECISION_FLAG: u32 = 1 << 5;
 /// The second half of the far-jump loop, in another page again.
 const FAR_JUMP_TARGET: u64 = SCRATCH + 0x9_0000;
 const JMP_REL32_LENGTH: u64 = 5;
@@ -696,4 +697,143 @@ fn aes_loop() {
             *value = (register as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
         }
     });
+}
+
+/// Four SHA-256 rounds as OpenSSL's SHA-NI code writes them, schedule work between the halves:
+/// 1: movdqa xmm0, [rsi]; paddd xmm0, xmm3; sha256rnds2 xmm2, xmm1; pshufd xmm0, xmm0, 0x0e;
+/// movdqa xmm7, xmm6; palignr xmm7, xmm5, 4; nop; paddd xmm4, xmm7; sha256msg1 xmm3, xmm4;
+/// sha256rnds2 xmm1, xmm2; dec rcx; jnz 1b; hlt
+#[test]
+#[ignore]
+fn sha256_loop() {
+    const SHA256_LOOP: &[u8] = &[
+        0x66, 0x0f, 0x6f, 0x06, 0x66, 0x0f, 0xfe, 0xc3, 0x0f, 0x38, 0xcb, 0xd1, 0x66, 0x0f, 0x70,
+        0xc0, 0x0e, 0x66, 0x0f, 0x6f, 0xfe, 0x66, 0x0f, 0x3a, 0x0f, 0xfd, 0x04, 0x90, 0x66, 0x0f,
+        0xfe, 0xe7, 0x0f, 0x38, 0xcc, 0xdc, 0x0f, 0x38, 0xcb, 0xca, 0x48, 0xff, 0xc9, 0x75, 0xd3,
+        0xf4,
+    ];
+    bench_with_setup("sha256", SHA256_LOOP, TIMED_ITERATIONS, DATA, |harness| {
+        harness.cpu.cr4 |= CR4_OSFXSR;
+        for (register, value) in harness.cpu.xmm.iter_mut().enumerate() {
+            *value = (register as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+        }
+    });
+}
+
+/// `setup_floating_point` with the MXCSR of a process whose arithmetic has been inexact.
+fn setup_scalar_doubles(harness: &mut Harness, values: [f64; 8]) {
+    setup_floating_point(harness);
+    harness.cpu.mxcsr |= MXCSR_PRECISION_FLAG;
+    for (register, value) in values.into_iter().enumerate() {
+        harness.cpu.xmm[register] = value.to_bits() as u128;
+    }
+}
+
+/// GCC's inner loop of a Mandelbrot set, at a point inside the set:
+/// 1: movapd xmm2, xmm3; addsd xmm2, xmm2; subsd xmm1, xmm4; mulsd xmm0, xmm2; movapd xmm3, xmm1;
+/// addsd xmm3, xmm5; movapd xmm1, xmm3; addsd xmm0, xmm6; mulsd xmm1, xmm3; movapd xmm4, xmm0;
+/// mulsd xmm4, xmm0; movapd xmm2, xmm1; addsd xmm2, xmm4; comisd xmm7, xmm2; jbe 2f; dec rcx;
+/// jnz 1b; 2: hlt
+#[test]
+#[ignore]
+fn mandelbrot_loop() {
+    const MANDELBROT_LOOP: &[u8] = &[
+        0x66, 0x0f, 0x28, 0xd3, 0xf2, 0x0f, 0x58, 0xd2, 0xf2, 0x0f, 0x5c, 0xcc, 0xf2, 0x0f, 0x59,
+        0xc2, 0x66, 0x0f, 0x28, 0xd9, 0xf2, 0x0f, 0x58, 0xdd, 0x66, 0x0f, 0x28, 0xcb, 0xf2, 0x0f,
+        0x58, 0xc6, 0xf2, 0x0f, 0x59, 0xcb, 0x66, 0x0f, 0x28, 0xe0, 0xf2, 0x0f, 0x59, 0xe0, 0x66,
+        0x0f, 0x28, 0xd1, 0xf2, 0x0f, 0x58, 0xd4, 0x66, 0x0f, 0x2f, 0xfa, 0x76, 0x05, 0x48, 0xff,
+        0xc9, 0x75, 0xc1, 0xf4,
+    ];
+    bench_with_setup(
+        "mandelbrot",
+        MANDELBROT_LOOP,
+        TIMED_ITERATIONS,
+        DATA,
+        |harness| {
+            setup_scalar_doubles(harness, [0.1, 0.1, 0.0, 0.1, 0.1, -0.1, 0.1, 4.0]);
+        },
+    );
+}
+
+/// The shape of an n-body step: scalar doubles from and to memory around a square root and a
+/// division. 1: movsd xmm3, [rsi]; subsd xmm3, [rsi+8]; movapd xmm4, xmm3; mulsd xmm4, xmm3;
+/// addsd xmm4, xmm7; sqrtsd xmm5, xmm4; divsd xmm3, xmm5; addsd xmm3, [rsi+16];
+/// movsd [rsi+24], xmm3; dec rcx; jnz 1b; hlt
+#[test]
+#[ignore]
+fn scalar_memory_loop() {
+    const SCALAR_MEMORY_LOOP: &[u8] = &[
+        0xf2, 0x0f, 0x10, 0x1e, 0xf2, 0x0f, 0x5c, 0x5e, 0x08, 0x66, 0x0f, 0x28, 0xe3, 0xf2, 0x0f,
+        0x59, 0xe3, 0xf2, 0x0f, 0x58, 0xe7, 0xf2, 0x0f, 0x51, 0xec, 0xf2, 0x0f, 0x5e, 0xdd, 0xf2,
+        0x0f, 0x58, 0x5e, 0x10, 0xf2, 0x0f, 0x11, 0x5e, 0x18, 0x48, 0xff, 0xc9, 0x75, 0xd4, 0xf4,
+    ];
+    bench_with_setup(
+        "fp-memory",
+        SCALAR_MEMORY_LOOP,
+        TIMED_ITERATIONS,
+        DATA,
+        |harness| {
+            setup_scalar_doubles(harness, [1.1; 8]);
+            for (index, value) in [1.3f64, 0.7, 2.9, 0.0].into_iter().enumerate() {
+                harness.write_u64(DATA + 8 * index as u64, value.to_bits());
+            }
+        },
+    );
+}
+
+/// Whole numbers in doubles (awk, JavaScript), which never set the precision flag:
+/// 1: addsd xmm0, [rsi]; movapd xmm1, xmm0; mulsd xmm1, xmm2; cvttsd2si eax, xmm1; dec rcx;
+/// jnz 1b; hlt
+#[test]
+#[ignore]
+fn exact_doubles_loop() {
+    const EXACT_DOUBLES_LOOP: &[u8] = &[
+        0xf2, 0x0f, 0x58, 0x06, 0x66, 0x0f, 0x28, 0xc8, 0xf2, 0x0f, 0x59, 0xca, 0xf2, 0x0f, 0x2c,
+        0xc1, 0x48, 0xff, 0xc9, 0x75, 0xeb, 0xf4,
+    ];
+    bench_with_setup(
+        "fp-exact",
+        EXACT_DOUBLES_LOOP,
+        TIMED_ITERATIONS,
+        DATA,
+        |harness| {
+            setup_scalar_doubles(harness, [1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            harness.cpu.mxcsr &= !MXCSR_PRECISION_FLAG;
+            harness.write_u64(DATA, 1.0f64.to_bits());
+        },
+    );
+}
+
+/// long double arithmetic as musl's number conversions do it: 1: fild qword ptr [rsi];
+/// fld qword ptr [rsi+8]; faddp; fstp tbyte ptr [rsi+16]; dec rcx; jnz 1b; hlt
+#[test]
+#[ignore]
+fn x87_loop() {
+    const X87_LOOP: &[u8] = &[
+        0xdf, 0x2e, 0xdd, 0x46, 0x08, 0xde, 0xc1, 0xdb, 0x7e, 0x10, 0x48, 0xff, 0xc9, 0x75, 0xf1,
+        0xf4,
+    ];
+    bench_with_setup("x87", X87_LOOP, TIMED_ITERATIONS, DATA, |harness| {
+        harness.write_u64(DATA, 1234);
+        harness.write_u64(DATA + 8, 0.1f64.to_bits());
+    });
+}
+
+/// General registers through vectors: 1: movq xmm1, rcx; paddq xmm0, xmm1; movq xmm2, xmm0;
+/// movd eax, xmm2; movd xmm3, eax; pxor xmm0, xmm3; dec rcx; jnz 1b; hlt
+#[test]
+#[ignore]
+fn general_vector_moves() {
+    const GENERAL_VECTOR_MOVES: &[u8] = &[
+        0x66, 0x48, 0x0f, 0x6e, 0xc9, 0x66, 0x0f, 0xd4, 0xc1, 0xf3, 0x0f, 0x7e, 0xd0, 0x66, 0x0f,
+        0x7e, 0xd0, 0x66, 0x0f, 0x6e, 0xd8, 0x66, 0x0f, 0xef, 0xc3, 0x48, 0xff, 0xc9, 0x75, 0xe2,
+        0xf4,
+    ];
+    bench_with_setup(
+        "movd",
+        GENERAL_VECTOR_MOVES,
+        TIMED_ITERATIONS,
+        DATA,
+        setup_floating_point,
+    );
 }

@@ -68,16 +68,18 @@ use super::vector::{
     CryptoForm, CryptoOp, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED, ElementShift,
     ExtendForm, FloatForm, FloatMoveMaskForm, FloatOp, FusedOrder, InsertExtractForm,
     MXCSR_HOST_EXACT, MXCSR_HOST_EXACT_BITS, MXCSR_PRECISION_FLAG, MXCSR_PRECISION_MASK,
-    MaskCompareForm, MaskPredicate, SINGLE_INFINITY_DOUBLED, SINGLE_MIN_NORMAL_DOUBLED,
-    ScalarFloatForm, ScalarFloatOp, Shuffle, ShuffleOperand, ShuffleSource, TernaryLogicForm,
-    VariableShiftForm, convert_form, crypto_form, evex_broadcast_form, extend_form,
-    float_broadcast_form, float_form, float_move_mask_form, insert_extract_form, legacy_form,
-    mask_compare_form, scalar_float_form, ternary_logic_form, variable_shift_form,
+    MXCSR_ROUNDING_CONTROL, MaskCompareForm, MaskPredicate, SINGLE_INFINITY_DOUBLED,
+    SINGLE_MIN_NORMAL_DOUBLED, ScalarFloatForm, ScalarFloatOp, Shuffle, ShuffleOperand,
+    ShuffleSource, TernaryLogicForm, VariableShiftForm, convert_form, crypto_form,
+    evex_broadcast_form, extend_form, float_broadcast_form, float_form, float_move_mask_form,
+    insert_extract_form, lane_extract_form, legacy_form, mask_compare_form, scalar_float_form,
+    ternary_logic_form, variable_shift_form,
 };
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{CodeMode, Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::flags::{
-    AC, ARITH, CF, DF, IF, IOPL, LazyFlagsOp, OF, RESERVED_ONE, SF, SZP_CF_OF_SRC_CF_BIT, TF, ZF,
+    AC, ARITH, CF, DF, IF, IOPL, LazyFlagsOp, OF, PF, RESERVED_ONE, SF, SZP_CF_OF_SRC_CF_BIT, TF,
+    ZF,
 };
 use crate::cpu::sys::{CR8_MASK, CR8_TPR_SHIFT};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
@@ -118,6 +120,7 @@ const ST_OFFSET: u32 = offset_of!(Cpu, st) as u32;
 const FSW_OFFSET: u32 = offset_of!(Cpu, fsw) as u32;
 const FTW_OFFSET: u32 = offset_of!(Cpu, ftw) as u32;
 const OPMASK_OFFSET: u32 = offset_of!(Cpu, opmask) as u32;
+const SHA256_NEXT_ROUNDS_OFFSET: u32 = offset_of!(Cpu, sha256_next_rounds) as u32;
 const YMM_HI_OFFSET: u32 = offset_of!(Cpu, ymm_hi) as u32;
 const ZMM_HI_OFFSET: u32 = offset_of!(Cpu, zmm_hi) as u32;
 const OPMASK_SIZE: u32 = size_of::<u64>() as u32;
@@ -377,6 +380,9 @@ enum FlagKind {
     /// so conditions that read CF cannot use them.
     Inc,
     Dec,
+    /// `fcmp` for comis and ucomis of an ordered pair, which clear SF, OF and PF: C is not CF
+    /// and Z is ZF as for `Sub`, but N says less, not SF.
+    FloatCompare,
 }
 
 /// Host NZCV holds the flags of the last inlined ALU instruction. Not set at block start and
@@ -426,11 +432,114 @@ enum SlowAccess {
 ///
 /// The slots are caller-saved host registers, so the cache lives only within one block and
 /// is empty at its start.
+///
+/// It also keeps what the block already knows about element 0 of each xmm register
+/// (`ElementFacts`) and about MXCSR, which stays known as long as nothing unknown may have
+/// written vector state, whether or not the register still has a slot.
 #[derive(Clone, Copy, Default)]
 struct VectorCache {
     offsets: [Option<u32>; VECTOR_CACHE_SLOTS],
     last_used: [u32; VECTOR_CACHE_SLOTS],
     clock: u32,
+    facts: [ElementFacts; XMM_REGISTERS],
+    /// An instruction of this block found `MXCSR_ROUNDING_CONTROL` nearest and the precision
+    /// exception masked. Only ldmxcsr and the state restores change those, and they empty the
+    /// cache like anything else it does not know. The precision flag is not part of it.
+    mxcsr_control_checked: bool,
+}
+
+/// The registers `VectorCache::facts` covers: xmm0-15, not the EVEX-only ones.
+const XMM_REGISTERS: usize = 16;
+
+/// What the block knows about the low 128 bits of an xmm register, for the scalar float forms.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct ElementFacts {
+    /// Element 0 as a single, and as a double, is not denormal (it may be a NaN or infinite). A
+    /// check on the fast path establishes this, so a slow path that resumes behind the check has
+    /// to look again (`Assumptions`).
+    single_not_denormal: bool,
+    double_not_denormal: bool,
+    /// Bits 127:32, and bits 127:64, are zero, whichever path ran.
+    zero_above_single: bool,
+    zero_above_double: bool,
+}
+
+impl ElementFacts {
+    fn not_denormal(&self, double: bool) -> bool {
+        if double {
+            self.double_not_denormal
+        } else {
+            self.single_not_denormal
+        }
+    }
+
+    fn zero_above(&self, double: bool) -> bool {
+        self.zero_above_single || double && self.zero_above_double
+    }
+
+    fn meet(self, other: ElementFacts) -> ElementFacts {
+        ElementFacts {
+            single_not_denormal: self.single_not_denormal && other.single_not_denormal,
+            double_not_denormal: self.double_not_denormal && other.double_not_denormal,
+            zero_above_single: self.zero_above_single && other.zero_above_single,
+            zero_above_double: self.zero_above_double && other.zero_above_double,
+        }
+    }
+}
+
+/// What the code after an instruction takes from checks that only its fast path made. Its slow
+/// paths make them on the interpreter's result before they resume there, and leave the block
+/// instead when one fails (`Gen::resume_if`).
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Assumptions {
+    /// `VectorCache::mxcsr_control_checked`.
+    mxcsr_control: bool,
+    /// One bit per xmm register: `ElementFacts::single_not_denormal`, `double_not_denormal`.
+    singles: u16,
+    doubles: u16,
+    /// Host NZCV holds the flags as `FlagKind::FloatCompare`.
+    float_compare: bool,
+}
+
+/// A rarely taken part of an inline scalar float instruction, out of line (`Gen::float_check`).
+struct FloatCheck {
+    entry: Label,
+    resume: Label,
+    /// The interpreter, for what the check cannot settle.
+    slow: Label,
+    double: bool,
+    kind: FloatCheckKind,
+}
+
+enum FloatCheckKind {
+    /// `VALUE` holds an operand whose exponent field is zero: fine if it is a zero.
+    Operand,
+    /// The result is zero, denormal, in the lowest binade, infinite or NaN: fine if it is a zero
+    /// that is exact by construction (`Gen::accept_exact_zeros` has the argument).
+    Result {
+        op: FloatOp,
+        first: u32,
+        second: u32,
+    },
+    /// `Result` for cvtsd2ss of the double in host vector register `source`.
+    NarrowResult {
+        source: u32,
+    },
+    /// The precision flag is clear, `SCRATCH_A` holding MXCSR: set it unless the result is exact.
+    Precision {
+        op: FloatOp,
+        first: u32,
+        second: u32,
+    },
+    /// The same for a conversion of host vector register `source` to the integer in `VALUE`
+    /// (`wide`: 64 bits), and to the single in `SCALAR_RESULT`: exact if it converts back.
+    IntegerPrecision {
+        source: u32,
+        wide: bool,
+    },
+    NarrowPrecision {
+        source: u32,
+    },
 }
 
 const VECTOR_CACHE_FIRST: u32 = 22;
@@ -446,7 +555,18 @@ impl VectorCache {
                 *held = None;
             }
         }
+        for (facts, others) in met.facts.iter_mut().zip(other.facts) {
+            *facts = facts.meet(others);
+        }
+        met.mxcsr_control_checked &= other.mxcsr_control_checked;
         met
+    }
+
+    /// The facts about the register whose low lane is at `Cpu` offset `offset`, if it is one of
+    /// xmm0-15's.
+    fn facts_of(&mut self, offset: u32) -> Option<&mut ElementFacts> {
+        let register = offset.checked_sub(XMM_OFFSET)? / XMM_SIZE;
+        self.facts.get_mut(register as usize)
     }
 
     fn slot_of(&self, offset: u32) -> Option<usize> {
@@ -477,6 +597,9 @@ impl VectorCache {
     }
 
     fn forget(&mut self, offset: u32) {
+        if let Some(facts) = self.facts_of(offset) {
+            *facts = ElementFacts::default();
+        }
         if let Some(slot) = self.slot_of(offset) {
             self.offsets[slot] = None;
         }
@@ -484,6 +607,8 @@ impl VectorCache {
 
     fn clear(&mut self) {
         self.offsets = [None; VECTOR_CACHE_SLOTS];
+        self.facts = Default::default();
+        self.mxcsr_control_checked = false;
     }
 }
 
@@ -707,7 +832,8 @@ pub(crate) fn host_has_crc32() -> bool {
 ///   aarch64 condition.
 /// - Logic: x86 clears CF and OF and aarch64 `ands` clears C and V, so O/B are constantly false
 ///   and NO/AE true, BE reduces to ZF (EQ) and A to NE; L/GE/LE/G compare N against V = 0 as is.
-/// - P/NP (parity) are never available: aarch64 has no parity flag.
+/// - FloatCompare: B/AE/E/NE/BE/A as for Sub; SF, OF and PF are clear.
+/// - P/NP (parity) are never available after the others: aarch64 has no parity flag.
 fn cond_map(kind: FlagKind, condition: u8) -> Option<CondMap> {
     use CondMap::*;
     let c = |cond| Some(Cond(cond));
@@ -769,6 +895,25 @@ fn cond_map(kind: FlagKind, condition: u8) -> Option<CondMap> {
             c(GE),
             c(LE),
             c(GT),
+        ][index]
+            .take(),
+        FlagKind::FloatCompare => [
+            Some(Never),
+            Some(Always),
+            c(CC),
+            c(CS),
+            c(EQ),
+            c(NE),
+            c(LS),
+            c(HI),
+            Some(Never),
+            Some(Always),
+            Some(Never),
+            Some(Always),
+            Some(Never),
+            Some(Always),
+            c(EQ),
+            c(NE),
         ][index]
             .take(),
         FlagKind::Logic => [
@@ -910,6 +1055,11 @@ pub(crate) struct Gen<'a> {
     /// For each slow path, the vector cache's slots at its resume point, which it reloads after
     /// its call (see `VectorCache`).
     slow_path_reloads: Vec<[Option<u32>; VECTOR_CACHE_SLOTS]>,
+    /// For each slow path, what it has to check before it resumes.
+    slow_path_assumptions: Vec<Assumptions>,
+    /// What the instruction being lowered checked on its fast path and later code relies on.
+    assumptions: Assumptions,
+    float_checks: Vec<FloatCheck>,
     vector_cache: VectorCache,
     /// Set by an instruction compiled through the cache (`load_lane`, `store_lane`), which keeps
     /// it consistent itself.
@@ -947,6 +1097,8 @@ pub(crate) struct Gen<'a> {
     /// that changes them (mov to cr, clts, lmsw, vmrun...) ends a block, so one check at the first
     /// such instruction covers the rest.
     sse_gated: bool,
+    /// The `sha256rnds2` ahead whose result the lane at `SHA256_NEXT_ROUNDS_OFFSET` holds.
+    next_sha256_rounds: Option<usize>,
     /// The block already checked the AVX-512 state gate (CR4.OSXSAVE, XCR0, CR0.TS).
     evex_gated: bool,
     /// The block already checked the AVX state gate (`VectorGate::Avx`), or the AVX-512 one,
@@ -1007,6 +1159,24 @@ pub(crate) struct Gen<'a> {
     segment_resume: Option<Label>,
 }
 
+/// The widths of the fraction and exponent fields of a single or a double.
+fn float_layout(double: bool) -> (u32, u32) {
+    if double {
+        (f64::MANTISSA_DIGITS - 1, 11)
+    } else {
+        (f32::MANTISSA_DIGITS - 1, 8)
+    }
+}
+
+/// The exponent field of a single or a double, in place.
+fn exponent_mask(double: bool) -> u64 {
+    let (fraction_bits, exponent_bits) = float_layout(double);
+    ((1 << exponent_bits) - 1) << fraction_bits
+}
+
+/// The host vector register the scalar float forms compute in, clear of the operands.
+const SCALAR_RESULT: u32 = 4;
+
 impl<'a> Gen<'a> {
     pub fn new(base: u64, addrs: &'a Addrs, insns: &'a [Insn]) -> Self {
         let mut asm = Asm::new(base);
@@ -1021,6 +1191,9 @@ impl<'a> Gen<'a> {
             insns,
             slow_paths: Vec::new(),
             slow_path_reloads: Vec::new(),
+            slow_path_assumptions: Vec::new(),
+            assumptions: Assumptions::default(),
+            float_checks: Vec::new(),
             vector_cache: VectorCache::default(),
             uses_vector_cache: false,
             smc_exits: Vec::new(),
@@ -1033,6 +1206,7 @@ impl<'a> Gen<'a> {
             defer_flag_record: None,
             live: None,
             sse_gated: false,
+            next_sha256_rounds: None,
             evex_gated: false,
             vex_gated: false,
             prepaid_insns: 0,
@@ -2139,6 +2313,9 @@ impl<'a> Gen<'a> {
     fn store_lane(&mut self, v: u32, offset: u32) {
         self.uses_vector_cache = true;
         self.asm.str_q(v, CPU, offset);
+        if let Some(facts) = self.vector_cache.facts_of(offset) {
+            *facts = ElementFacts::default();
+        }
         let held = VECTOR_CACHE_FIRST + self.vector_cache.claim(offset) as u32;
         self.asm.vec_op(VEC_ORR, 0, held, v, v);
     }
@@ -2148,12 +2325,12 @@ impl<'a> Gen<'a> {
         self.vector_cache.forget(offset);
     }
 
-    /// For an instruction that writes the guest lane at `offset` in `Cpu` with general
-    /// registers: drops that lane's slot and keeps the rest of the cache, which an instruction
-    /// that does not say what it writes would empty (`after_instruction`).
-    fn lane_written_in_memory(&mut self, offset: u32) {
-        self.uses_vector_cache = true;
-        self.forget_lane(offset);
+    /// The lane just stored at `offset` is zero above its low single or `double`, on every path.
+    fn lane_zero_above(&mut self, offset: u32, double: bool) {
+        if let Some(facts) = self.vector_cache.facts_of(offset) {
+            facts.zero_above_single = !double;
+            facts.zero_above_double = true;
+        }
     }
 
     /// Keeps the vector cache right after instruction `index`, whose code began when the
@@ -2169,6 +2346,9 @@ impl<'a> Gen<'a> {
         let snapshot = self.vector_cache.offsets;
         self.slow_path_reloads
             .resize(self.slow_paths.len(), snapshot);
+        let assumptions = core::mem::take(&mut self.assumptions);
+        self.slow_path_assumptions
+            .resize(self.slow_paths.len(), assumptions);
     }
 
     fn emit_slows(&mut self) {
@@ -2244,10 +2424,15 @@ impl<'a> Gen<'a> {
             // One instruction retired in the exit code, as in the stub's miss path.
             self.exit_ok(1);
         }
+        for check in core::mem::take(&mut self.float_checks) {
+            self.float_check(check);
+        }
         let slow_paths = core::mem::take(&mut self.slow_paths);
         let reloads = core::mem::take(&mut self.slow_path_reloads);
+        let assumptions = core::mem::take(&mut self.slow_path_assumptions);
         for (index, slow) in slow_paths.into_iter().enumerate() {
             let reload = reloads.get(index).copied().unwrap_or_default();
+            let assumed = assumptions.get(index).copied().unwrap_or_default();
             self.asm.bind(slow.entry);
             self.pending_flags = slow.flags;
             self.flush_flags();
@@ -2283,17 +2468,19 @@ impl<'a> Gen<'a> {
                 self.asm.adr(1, pair);
                 self.call(self.addrs.exec);
                 self.reload_vector_cache(reload);
-                if owed == 0 {
+                if owed == 0 && assumed == Assumptions::default() {
                     self.asm.cbz(0, slow.resume, true);
                 } else {
                     let failed = self.asm.label();
                     self.asm.cbnz(0, failed, true);
-                    self.asm.ldr(SCRATCH_B, CPU, ICOUNT_OFFSET);
-                    self.asm.sub_imm(SCRATCH_B, SCRATCH_B, owed, true);
-                    self.asm.str(SCRATCH_B, CPU, ICOUNT_OFFSET);
-                    self.asm.mov_imm(SCRATCH_B, prepaid_insns as u64);
-                    self.asm.str(SCRATCH_B, CPU, PREPAID_ICOUNT_OFFSET);
-                    self.asm.b(slow.resume);
+                    if owed != 0 {
+                        self.asm.ldr(SCRATCH_B, CPU, ICOUNT_OFFSET);
+                        self.asm.sub_imm(SCRATCH_B, SCRATCH_B, owed, true);
+                        self.asm.str(SCRATCH_B, CPU, ICOUNT_OFFSET);
+                        self.asm.mov_imm(SCRATCH_B, prepaid_insns as u64);
+                        self.asm.str(SCRATCH_B, CPU, PREPAID_ICOUNT_OFFSET);
+                    }
+                    self.resume_if(assumed, slow.resume, slow.insn_index);
                     self.asm.bind(failed);
                 }
                 self.fail_exit(slow.insn_index);
@@ -2349,6 +2536,229 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Ends an interpreter fallback that succeeded: on to `resume` when what the code there
+    /// assumes holds after the interpreter's instruction, else out of the block, which `rip`
+    /// (already at the next instruction) re-enters without the assumptions.
+    fn resume_if(&mut self, assumed: Assumptions, resume: Label, insn_index: u32) {
+        if assumed == Assumptions::default() {
+            self.asm.b(resume);
+            return;
+        }
+        let leave = self.asm.label();
+        if assumed.mxcsr_control {
+            self.asm.ldr_w(SCRATCH_A, CPU, MXCSR_OFFSET);
+            self.check_mxcsr_control(leave);
+        }
+        for register in 0..XMM_REGISTERS as u32 {
+            let offset = XMM_OFFSET + XMM_SIZE * register;
+            for (registers, double) in [(assumed.singles, false), (assumed.doubles, true)] {
+                if registers & 1 << register == 0 {
+                    continue;
+                }
+                let not_denormal = self.asm.label();
+                if double {
+                    self.asm.ldr(VALUE, CPU, offset);
+                } else {
+                    self.asm.ldr_w(VALUE, CPU, offset);
+                }
+                self.asm.tst_imm(VALUE, exponent_mask(double), double);
+                self.asm.b_cond(NE, not_denormal);
+                self.branch_unless_zero(VALUE, double, leave);
+                self.asm.bind(not_denormal);
+            }
+        }
+        if assumed.float_compare {
+            // An unordered pair set PF, which NZCV cannot carry. Without it less is CF, equal is
+            // ZF, and `fcmp` would have left N and Z for them, C unless less.
+            const NZCV_C_BIT: u32 = 29;
+            const NZCV_Z_BIT: u32 = 30;
+            const NZCV_N_BIT: u32 = 31;
+            self.asm.ldr(SCRATCH_A, CPU, EFLAGS_OFFSET);
+            self.asm.tst_imm(SCRATCH_A, PF, true);
+            self.asm.b_cond(NE, leave);
+            self.asm
+                .ubfx(VALUE, SCRATCH_A, ZF.trailing_zeros(), 1, true);
+            self.asm.lsl_imm(VALUE, VALUE, NZCV_Z_BIT);
+            self.asm.bfi(VALUE, SCRATCH_A, NZCV_N_BIT, 1, true);
+            assert!(self.asm.and_imm(SCRATCH_A, SCRATCH_A, CF, true));
+            self.asm.mov_imm(SCRATCH_B, 1);
+            self.asm.eor(SCRATCH_A, SCRATCH_A, SCRATCH_B, true);
+            self.asm.bfi(VALUE, SCRATCH_A, NZCV_C_BIT, 1, true);
+            self.asm.msr_nzcv(VALUE);
+        }
+        self.asm.b(resume);
+        self.asm.bind(leave);
+        self.exit_ok(insn_index + 1);
+    }
+
+    /// Branches to `refused` unless MXCSR, in `SCRATCH_A`, rounds to nearest and masks the
+    /// precision exception. Clobbers `VALUE`.
+    fn check_mxcsr_control(&mut self, refused: Label) {
+        // PM is the bit below RC: the three together are 1.
+        const _: () = assert!(MXCSR_ROUNDING_CONTROL == MXCSR_PRECISION_MASK * 6);
+        self.asm.ubfx(
+            VALUE,
+            SCRATCH_A,
+            MXCSR_PRECISION_MASK.trailing_zeros(),
+            3,
+            false,
+        );
+        self.asm.cmp_imm(VALUE, 1, false);
+        self.asm.b_cond(NE, refused);
+    }
+
+    /// Branches to `target` unless the single or double in general register `value` is +0 or -0.
+    /// Clobbers it.
+    fn branch_unless_zero(&mut self, value: u32, double: bool, target: Label) {
+        self.asm.lsl_imm_sized(value, value, 1, double);
+        self.asm.cbnz(value, target, double);
+    }
+
+    fn float_check(&mut self, check: FloatCheck) {
+        /// Free host vector registers: the domain checks' of the packed forms.
+        const ERROR: u32 = FLOAT_REFUSED;
+        const PART: u32 = FLOAT_DOUBLED;
+        const OTHER: u32 = FLOAT_BELOW;
+        let FloatCheck {
+            entry,
+            resume,
+            slow,
+            double,
+            kind,
+        } = check;
+        self.asm.bind(entry);
+        let branch_if_zero = |this: &mut Self, vector: u32| {
+            let other = this.asm.label();
+            this.asm.fmov_general_from_vector(VALUE, vector, double);
+            this.branch_unless_zero(VALUE, double, other);
+            this.asm.b(resume);
+            this.asm.bind(other);
+        };
+        match kind {
+            FloatCheckKind::Operand => {
+                self.branch_unless_zero(VALUE, double, slow);
+                self.asm.b(resume);
+            }
+            FloatCheckKind::Result { op, first, second } => {
+                self.asm
+                    .fmov_general_from_vector(VALUE, SCALAR_RESULT, double);
+                self.branch_unless_zero(VALUE, double, slow);
+                match op {
+                    FloatOp::Add | FloatOp::Subtract | FloatOp::SquareRoot => {
+                        self.asm.b(resume);
+                    }
+                    FloatOp::Multiply => {
+                        branch_if_zero(self, first);
+                        branch_if_zero(self, second);
+                        self.asm.b(slow);
+                    }
+                    FloatOp::Divide => {
+                        branch_if_zero(self, first);
+                        self.asm.b(slow);
+                    }
+                    _ => self.asm.b(slow),
+                }
+            }
+            FloatCheckKind::NarrowResult { source } => {
+                self.asm.fmov_general_from_vector(VALUE, source, true);
+                self.branch_unless_zero(VALUE, true, slow);
+                self.asm.b(resume);
+            }
+            FloatCheckKind::Precision { op, first, second } => {
+                // The rounding error, exactly: Knuth's two-sum for a sum, a fused multiply-add
+                // for the others, whose residual is exact unless it underflows. `scale` is the
+                // operand whose exponent rules that out: the residual is at most two
+                // significands below it.
+                let scale = match op {
+                    FloatOp::Add | FloatOp::Subtract => {
+                        let (undo, redo) = if op == FloatOp::Add {
+                            (FP_SUB, FP_ADD)
+                        } else {
+                            (FP_ADD, FP_SUB)
+                        };
+                        // part = result - first (what `second` became); error = (first - (result
+                        // - part)) + (second - part), `second` negated for a difference.
+                        let asm = &mut self.asm;
+                        asm.float_scalar(FP_SUB, double, PART, SCALAR_RESULT, first);
+                        asm.float_scalar(FP_SUB, double, OTHER, SCALAR_RESULT, PART);
+                        asm.float_scalar(FP_SUB, double, ERROR, first, OTHER);
+                        asm.float_scalar(undo, double, OTHER, second, PART);
+                        asm.float_scalar(redo, double, ERROR, ERROR, OTHER);
+                        None
+                    }
+                    FloatOp::Multiply => {
+                        self.asm
+                            .float_fused(FP_NMSUB, double, ERROR, first, second, SCALAR_RESULT);
+                        Some(SCALAR_RESULT)
+                    }
+                    FloatOp::Divide => {
+                        self.asm
+                            .float_fused(FP_MSUB, double, ERROR, SCALAR_RESULT, second, first);
+                        Some(first)
+                    }
+                    FloatOp::SquareRoot => {
+                        self.asm.float_fused(
+                            FP_MSUB,
+                            double,
+                            ERROR,
+                            SCALAR_RESULT,
+                            SCALAR_RESULT,
+                            second,
+                        );
+                        Some(second)
+                    }
+                    _ => {
+                        self.asm.b(slow);
+                        return;
+                    }
+                };
+                if let Some(scale) = scale {
+                    branch_if_zero(self, SCALAR_RESULT);
+                    self.asm.fmov_general_from_vector(VALUE, scale, double);
+                    self.exponent_field(VALUE, VALUE, double);
+                    let digits = if double {
+                        f64::MANTISSA_DIGITS
+                    } else {
+                        f32::MANTISSA_DIGITS
+                    };
+                    self.asm.cmp_imm(VALUE, 2 * digits + 1, false);
+                    self.asm.b_cond(LS, slow);
+                }
+                self.asm.fcmp_zero(ERROR, double);
+                self.raise_precision_unless_equal(resume, slow);
+            }
+            FloatCheckKind::IntegerPrecision { source, wide } => {
+                self.asm.scvtf(ERROR, VALUE, double, wide);
+                self.asm.fcmp_scalar(ERROR, source, double);
+                self.raise_precision_unless_equal(resume, slow);
+            }
+            FloatCheckKind::NarrowPrecision { source } => {
+                self.asm.fcvt_scalar(ERROR, SCALAR_RESULT, true);
+                self.asm.fcmp_scalar(ERROR, source, true);
+                self.raise_precision_unless_equal(resume, slow);
+            }
+        }
+    }
+
+    /// After an `fcmp` that finds an exact result equal: on to `resume`, with the precision flag
+    /// set in MXCSR (in `SCRATCH_A`) if it was not. Unordered is an overflow inside the two-sum,
+    /// at the very top of the range, which says nothing.
+    fn raise_precision_unless_equal(&mut self, resume: Label, slow: Label) {
+        self.asm.b_cond(EQ, resume);
+        self.asm.b_cond(VS, slow);
+        self.asm
+            .orr_imm(SCRATCH_A, SCRATCH_A, MXCSR_PRECISION_FLAG as u64, false);
+        self.asm.str_w(SCRATCH_A, CPU, MXCSR_OFFSET);
+        self.asm.b(resume);
+    }
+
+    /// `rd` = the biased exponent of the single or double in `value`.
+    fn exponent_field(&mut self, rd: u32, value: u32, double: bool) {
+        let (fraction_bits, exponent_bits) = float_layout(double);
+        self.asm
+            .ubfx(rd, value, fraction_bits, exponent_bits, double);
+    }
+
     /// Records the flags of the instruction just emitted: the result is in x0, the second
     /// operand in x1 (the carry-in for `inc`/`dec`, CF and OF packed for shifts). For logic ops
     /// the interpreter stores 0 in `lazy_src` while this stores the operand; that is equivalent
@@ -2377,6 +2787,7 @@ impl<'a> Gen<'a> {
             FlagKind::Logic => LazyFlagsOp::Logic,
             FlagKind::Inc => LazyFlagsOp::Inc,
             FlagKind::Dec => LazyFlagsOp::Dec,
+            FlagKind::FloatCompare => unreachable!("scalar_float writes eflags itself"),
         };
         let deferred = self.defer_flag_record.take();
         if self.skip_flag_record {
@@ -2882,7 +3293,7 @@ impl<'a> Gen<'a> {
         self.flush_flags();
         match live.kind {
             FlagKind::Add | FlagKind::Adc => self.asm.cset(rd, CS),
-            FlagKind::Sub | FlagKind::Sbb => self.asm.cset(rd, CC),
+            FlagKind::Sub | FlagKind::Sbb | FlagKind::FloatCompare => self.asm.cset(rd, CC),
             FlagKind::Logic => self.asm.mov_imm(rd, 0),
             FlagKind::Inc | FlagKind::Dec => self.asm.ldr(rd, CPU, LAZY_SRC_OFFSET),
         }
@@ -4799,9 +5210,11 @@ impl<'a> Gen<'a> {
                     self.asm.uxtw(VALUE, VALUE);
                 }
             }
-            self.asm.str(VALUE, CPU, xmm);
-            self.asm.str(XZR, CPU, xmm + XMM_HALF);
-            self.lane_written_in_memory(xmm);
+            // The value is zero-extended and `fmov` zeroes the rest of the lane. In one store: a
+            // later read of the lane from two would wait for both.
+            self.asm.fmov_d_x(VECTOR_DST, VALUE);
+            self.store_lane(VECTOR_DST, xmm);
+            self.lane_zero_above(xmm, size == 8);
         } else {
             self.asm.ldr(VALUE, CPU, xmm);
             if size == 4 {
@@ -6380,7 +6793,11 @@ impl<'a> Gen<'a> {
             // Floating-point sqrt/add/mul/sub/min/div/max/cmp in every encoding (`float_vector`)
             _ if plain && float_form(&insn).is_some() => {
                 let form = float_form(&insn).unwrap();
-                self.float_vector(&insn, form, false, next_rip, insn_index, rip);
+                if form.scalar && form.op.rounds() {
+                    self.scalar_arithmetic(&insn, form, next_rip, insn_index, rip);
+                } else {
+                    self.float_vector(&insn, form, false, next_rip, insn_index, rip);
+                }
             }
             // The legacy SSE forms of the lane engine (`vector::legacy_form`): arithmetic, packs,
             // unpacks, shuffles, blends and shifts the paths above do not take
@@ -6393,6 +6810,11 @@ impl<'a> Gen<'a> {
             _ if plain && whole_vector(&insn).is_some() => {
                 let form = whole_vector(&insn).unwrap();
                 is_store = self.whole_vector(&insn, form, next_rip, insn_index, rip);
+            }
+            // vextracti128 and its kin between registers (`lane_extract_form`)
+            _ if plain && lane_extract_form(&insn).is_some() => {
+                let (insn, form) = lane_extract_form(&insn).unwrap();
+                self.evex(&insn, form, None, next_rip, insn_index, rip);
             }
             // AVX and AVX-512 data movement, integer logic, arithmetic and compares, byte compares
             // into an opmask register, vpmovmskb, broadcasts from a general register and kmov
@@ -7713,7 +8135,11 @@ impl<'a> Gen<'a> {
                     _ => self.asm.ldr(VALUE, SCRATCH_B, 0),
                 }
             }
-            self.load_lane(VECTOR_DST, vector);
+            if form.zero_rest {
+                self.asm.vec_zero(VECTOR_DST);
+            } else {
+                self.load_lane(VECTOR_DST, vector);
+            }
             self.asm
                 .ins_general(VECTOR_DST, VALUE, form.element_log2, form.index);
             for element in (0..4).filter(|element| form.zero_mask >> element & 1 != 0) {
@@ -7768,32 +8194,6 @@ impl<'a> Gen<'a> {
         self.live = None;
     }
 
-    /// Branches to `slow` unless the single (`double` false, in the low 32 bits) or double in
-    /// `value` is a zero or a normal number, or also an infinity with `infinity`. Clobbers
-    /// `SCRATCH_A` and `CALL_TARGET`. The value shifted so its sign falls off the top orders the
-    /// classes as unsigned integers: zero, denormals, normals, infinity, NaNs.
-    fn refuse_unless_ordinary(&mut self, value: u32, double: bool, infinity: bool, slow: Label) {
-        let (shift, min_normal, infinite) = if double {
-            (1, DOUBLE_MIN_NORMAL_DOUBLED, DOUBLE_INFINITY_DOUBLED)
-        } else {
-            // 33: the single's sign goes past bit 63 as well, and the constants move up with it.
-            (
-                33,
-                (SINGLE_MIN_NORMAL_DOUBLED as u64) << u32::BITS,
-                (SINGLE_INFINITY_DOUBLED as u64) << u32::BITS,
-            )
-        };
-        self.asm.lsl_imm(SCRATCH_A, value, shift);
-        self.asm.mov_imm(CALL_TARGET, infinite);
-        self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
-        self.asm.b_cond(if infinity { HI } else { CS }, slow);
-        // A denormal is 1 ..= min_normal - 1 apart from zero; minus one wraps zero to the top.
-        self.asm.sub_imm(SCRATCH_A, SCRATCH_A, 1, true);
-        self.asm.mov_imm(CALL_TARGET, min_normal - 1);
-        self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
-        self.asm.b_cond(CC, slow);
-    }
-
     /// Branches to `slow` unless MXCSR has every bit of `bits` as in `MXCSR_HOST_EXACT`.
     fn require_mxcsr(&mut self, bits: u32, slow: Label) {
         self.asm.ldr_w(SCRATCH_A, CPU, MXCSR_OFFSET);
@@ -7828,67 +8228,58 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) {
-        const RESULT: u32 = 4;
+        const DOUBLE_LOG2: u32 = 3;
+        const SINGLE_LOG2: u32 = 2;
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         let memory = insn.md != MODRM_MOD_REGISTER;
         let double = form.double;
         let wide = form.integer_bytes == 8;
-        match form.op {
-            ScalarFloatOp::ToInteger { truncate: true } => {
-                self.require_mxcsr(MXCSR_PRECISION_MASK | MXCSR_PRECISION_FLAG, slow)
-            }
-            ScalarFloatOp::ToInteger { truncate: false } | ScalarFloatOp::Narrow => {
-                self.require_mxcsr(MXCSR_HOST_EXACT_BITS, slow)
-            }
-            _ => {}
-        }
+        let lane = |register: u8| vector_lane_offset(register, 0) as u32;
+        // Whether the source operand's element is a double (cvtsi2ss/sd has none).
+        let source_double = match form.op {
+            ScalarFloatOp::Widen => false,
+            ScalarFloatOp::Narrow => true,
+            _ => double,
+        };
         if memory {
             self.evex_memory(insn, form.memory_bytes(), false, false, next_rip, slow);
         }
-        // The source operand's bits into `VALUE`: a general register for cvtsi2ss/sd, element 0
-        // of a vector register, or memory.
-        let source_bytes = form.memory_bytes();
-        if memory {
-            if source_bytes == 8 {
+        // The source operand: `VALUE` for cvtsi2ss/sd, else a host vector register.
+        let mut source = VECTOR_SRC;
+        if form.op == ScalarFloatOp::FromInteger {
+            if !memory {
+                self.read_reg(VALUE, insn.rm & GENERAL_REGISTER_MASK, false);
+            } else if wide {
                 self.asm.ldr(VALUE, SCRATCH_B, 0);
             } else {
                 self.asm.ldr_w(VALUE, SCRATCH_B, 0);
             }
-            if self.ordered_memory {
-                // An acquire (see `ordered_memory`).
-                self.asm.dmb_ishld();
-            }
-        } else if form.op == ScalarFloatOp::FromInteger {
-            self.read_reg(VALUE, insn.rm & GENERAL_REGISTER_MASK, false);
-        } else {
-            let offset = vector_lane_offset(insn.rm, 0) as u32;
-            if source_bytes == 8 {
-                self.asm.ldr(VALUE, CPU, offset);
+        } else if memory {
+            let log2 = if source_double {
+                DOUBLE_LOG2
             } else {
-                self.asm.ldr_w(VALUE, CPU, offset);
-            }
+                SINGLE_LOG2
+            };
+            self.asm.ldr_vector_scalar(log2, VECTOR_SRC, SCRATCH_B, 0);
+        } else {
+            source = self.lane_source(lane(insn.rm));
         }
+        if memory && self.ordered_memory {
+            // An acquire (see `ordered_memory`).
+            self.asm.dmb_ishld();
+        }
+        let source_register = (!memory).then_some(insn.rm);
+        // The host flags the code after the instruction may use.
+        let mut live = None;
         match form.op {
             ScalarFloatOp::Compare { .. } => {
-                // ModRM.reg's element 0 into SCRATCH_C; both ordinary, so ordered, and only ZF
-                // (equal) and CF (less) can be set: comis and ucomis differ only on NaNs.
-                let first = vector_lane_offset(insn.reg, 0) as u32;
-                if double {
-                    self.asm.ldr(SCRATCH_C, CPU, first);
-                } else {
-                    self.asm.ldr_w(SCRATCH_C, CPU, first);
-                }
-                self.refuse_unless_ordinary(VALUE, double, false, slow);
-                self.refuse_unless_ordinary(SCRATCH_C, double, false, slow);
-                if double {
-                    self.asm.fmov_d_x(VECTOR_DST, SCRATCH_C);
-                    self.asm.fmov_d_x(VECTOR_SRC, VALUE);
-                } else {
-                    self.asm.fmov_s_w(VECTOR_DST, SCRATCH_C);
-                    self.asm.fmov_s_w(VECTOR_SRC, VALUE);
-                }
-                self.asm.fcmp_scalar(VECTOR_DST, VECTOR_SRC, double);
-                // fcmp: equal is Z, less is N.
+                let first = self.lane_source(lane(insn.reg));
+                self.refuse_denormal(first, Some(insn.reg), double, slow);
+                self.refuse_denormal(source, source_register, double, slow);
+                self.asm.fcmp_scalar(first, source, double);
+                // Unordered: PF, and the invalid flag for comis or a signaling NaN.
+                self.asm.b_cond(VS, slow);
+                // Ordered, so only ZF (equal: Z) and CF (less: N) can be set.
                 self.asm.cset(SCRATCH_C, EQ);
                 self.asm.cset(VALUE, MI);
                 self.asm
@@ -7899,35 +8290,35 @@ impl<'a> Gen<'a> {
                 self.asm.str(SCRATCH_C, CPU, EFLAGS_OFFSET);
                 // `LazyFlagsOp::Eflags` (0): the flags are the ones in `Cpu::eflags`.
                 self.asm.strh(XZR, CPU, LAZY_OP_OFFSET);
+                live = Some(LiveFlags {
+                    kind: FlagKind::FloatCompare,
+                });
+                self.assumptions.float_compare = true;
             }
             ScalarFloatOp::ToInteger { truncate } => {
-                self.refuse_unless_ordinary(VALUE, double, false, slow);
-                // |x| below 2^(bits - 1), or 2^(bits - 2) when rounding can carry it up a unit.
-                let limit_exponent = 8 * form.integer_bytes as u64 - if truncate { 1 } else { 2 };
-                // The biased exponent and the fraction width of each format; the value's sign bit
-                // is shifted out first (by 1 for a double, by 33 for a single in the low word).
-                const DOUBLE_EXPONENT_BIAS: u64 = 1023;
-                const DOUBLE_FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
-                const SINGLE_EXPONENT_BIAS: u64 = 127;
-                const SINGLE_FRACTION_BITS: u32 = f32::MANTISSA_DIGITS - 1;
-                const SINGLE_SHIFT: u32 = u64::BITS - 31;
-                let limit = if double {
-                    (DOUBLE_EXPONENT_BIAS + limit_exponent) << DOUBLE_FRACTION_BITS << 1
+                if truncate {
+                    // Rounds toward zero whatever RC says.
+                    self.asm.ldr_w(SCRATCH_A, CPU, MXCSR_OFFSET);
+                    self.asm
+                        .tst_imm(SCRATCH_A, MXCSR_PRECISION_MASK as u64, false);
+                    self.asm.b_cond(EQ, slow);
                 } else {
-                    (SINGLE_EXPONENT_BIAS + limit_exponent) << SINGLE_FRACTION_BITS << SINGLE_SHIFT
-                };
-                self.asm
-                    .lsl_imm(SCRATCH_A, VALUE, if double { 1 } else { SINGLE_SHIFT });
-                self.asm.mov_imm(CALL_TARGET, limit);
-                self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
-                self.asm.b_cond(CS, slow);
-                if double {
-                    self.asm.fmov_d_x(RESULT, VALUE);
-                } else {
-                    self.asm.fmov_s_w(RESULT, VALUE);
+                    self.load_mxcsr_for_rounding(slow);
                 }
+                // |x| below 2^(bits - 1), or 2^(bits - 2) when rounding can carry it up a unit:
+                // the biased exponent from 1 up to one less than that power's, or a zero.
+                let limit = 8 * form.integer_bytes - if truncate { 1 } else { 2 };
+                let (_, exponent_bits) = float_layout(double);
+                let bias = (1 << (exponent_bits - 1)) - 1;
+                self.asm.fmov_general_from_vector(VALUE, source, double);
+                self.exponent_field(SCRATCH_C, VALUE, double);
+                self.asm.sub_imm(SCRATCH_C, SCRATCH_C, 1, false);
+                self.asm.cmp_imm(SCRATCH_C, bias + limit - 2, false);
+                self.branch_to_float_check(HI, slow, double, FloatCheckKind::Operand);
                 self.asm
-                    .float_to_signed(VALUE, RESULT, double, wide, truncate);
+                    .float_to_signed(VALUE, source, double, wide, truncate);
+                let kind = FloatCheckKind::IntegerPrecision { source, wide };
+                self.check_precision_flag(double, kind, slow);
                 self.write_reg(
                     insn.reg & GENERAL_REGISTER_MASK,
                     false,
@@ -7954,42 +8345,258 @@ impl<'a> Gen<'a> {
                             self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
                             self.asm.b_cond(HI, slow);
                         }
-                        self.asm.scvtf(RESULT, VALUE, double, true);
+                        self.asm.scvtf(SCALAR_RESULT, VALUE, double, true);
                     }
                     ScalarFloatOp::Widen => {
-                        self.refuse_unless_ordinary(VALUE, false, true, slow);
-                        self.asm.fmov_s_w(RESULT, VALUE);
-                        self.asm.fcvt_scalar(RESULT, RESULT, true);
+                        self.refuse_denormal(source, source_register, false, slow);
+                        self.asm.fcvt_scalar(SCALAR_RESULT, source, true);
+                        // A NaN keeps its payload by x86's rules, and a signaling one raises.
+                        self.asm.fcmp_scalar(SCALAR_RESULT, SCALAR_RESULT, true);
+                        self.asm.b_cond(VS, slow);
                     }
                     _ => {
-                        self.refuse_unless_ordinary(VALUE, true, false, slow);
-                        self.asm.fmov_d_x(RESULT, VALUE);
-                        self.asm.fcvt_scalar(RESULT, RESULT, false);
-                        // The single must be normal, above the smallest normal and finite.
-                        self.asm.fmov_general_from_vector(VALUE, RESULT, false);
-                        self.asm.lsl_imm(SCRATCH_A, VALUE, 33);
-                        self.asm
-                            .mov_imm(CALL_TARGET, (SINGLE_MIN_NORMAL_DOUBLED as u64) << u32::BITS);
-                        self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
-                        self.asm.b_cond(LS, slow);
-                        self.asm
-                            .mov_imm(CALL_TARGET, (SINGLE_INFINITY_DOUBLED as u64) << u32::BITS);
-                        self.asm.cmp(SCRATCH_A, CALL_TARGET, true);
-                        self.asm.b_cond(CS, slow);
+                        self.load_mxcsr_for_rounding(slow);
+                        self.refuse_denormal(source, source_register, true, slow);
+                        self.asm.fcvt_scalar(SCALAR_RESULT, source, false);
+                        // Zero only from a zero: the rule of a quotient and its dividend.
+                        let kind = FloatCheckKind::NarrowResult { source };
+                        self.check_rounded_result(false, kind, slow);
+                        let kind = FloatCheckKind::NarrowPrecision { source };
+                        self.check_precision_flag(false, kind, slow);
                     }
                 }
                 // Element 0 is the result; the rest of the lane is vvvv's (legacy: the
                 // destination's own).
-                let first = if form.legacy() { insn.reg } else { insn.vex_v };
+                let rest = if form.legacy() { insn.reg } else { insn.vex_v };
                 let written_double = form.op != ScalarFloatOp::Narrow && double;
-                self.load_lane(VECTOR_DST, vector_lane_offset(first, 0) as u32);
-                self.asm
-                    .insert_low_element(VECTOR_DST, RESULT, written_double);
-                self.store_lane(VECTOR_DST, vector_lane_offset(insn.reg, 0) as u32);
+                self.commit_element(insn.reg, rest, written_double);
                 if !form.legacy() {
                     self.zero_vector_lanes(insn.reg, 1);
                 }
             }
+        }
+        self.asm.bind(resume);
+        self.live = live;
+    }
+
+    /// Leaves for `slow` if element 0 of host vector register `operand`, the low lane of guest
+    /// register `register` (none for a memory operand), is denormal, unless the block knows.
+    fn refuse_denormal(&mut self, operand: u32, register: Option<u8>, double: bool, slow: Label) {
+        let facts = register.and_then(|register| {
+            self.vector_cache
+                .facts_of(vector_lane_offset(register, 0) as u32)
+        });
+        if let Some(facts) = facts {
+            if facts.not_denormal(double) {
+                return;
+            }
+            let register = 1 << register.unwrap();
+            if double {
+                facts.double_not_denormal = true;
+                self.assumptions.doubles |= register;
+            } else {
+                facts.single_not_denormal = true;
+                self.assumptions.singles |= register;
+            }
+        }
+        self.asm.fmov_general_from_vector(VALUE, operand, double);
+        self.asm.tst_imm(VALUE, exponent_mask(double), double);
+        self.branch_to_float_check(EQ, slow, double, FloatCheckKind::Operand);
+    }
+
+    /// `kind` out of line if `condition`, then on here.
+    fn branch_to_float_check(
+        &mut self,
+        condition: u32,
+        slow: Label,
+        double: bool,
+        kind: FloatCheckKind,
+    ) {
+        let entry = self.asm.label();
+        let resume = self.asm.label();
+        self.asm.b_cond(condition, entry);
+        self.asm.bind(resume);
+        self.float_checks.push(FloatCheck {
+            entry,
+            resume,
+            slow,
+            double,
+            kind,
+        });
+    }
+
+    /// `SCRATCH_A` = MXCSR, checked for nearest rounding and a masked precision exception.
+    fn load_mxcsr_for_rounding(&mut self, slow: Label) {
+        self.asm.ldr_w(SCRATCH_A, CPU, MXCSR_OFFSET);
+        if !self.vector_cache.mxcsr_control_checked {
+            self.check_mxcsr_control(slow);
+            self.vector_cache.mxcsr_control_checked = true;
+            self.assumptions.mxcsr_control = true;
+        }
+    }
+
+    /// Goes on for a rounded `SCALAR_RESULT` whose exponent is not one of the two lowest or the
+    /// highest, and to `kind` (a `Result`) for the others. The lowest normals go the way of the
+    /// denormals: `float_vector` refuses only the smallest of them, but they are as rare.
+    fn check_rounded_result(&mut self, double: bool, kind: FloatCheckKind, slow: Label) {
+        const LOWEST_EXPONENT: u32 = 2;
+        let (_, exponent_bits) = float_layout(double);
+        let highest_exponent = (1 << exponent_bits) - 2;
+        self.asm
+            .fmov_general_from_vector(VALUE, SCALAR_RESULT, double);
+        self.exponent_field(VALUE, VALUE, double);
+        self.asm.sub_imm(VALUE, VALUE, LOWEST_EXPONENT, false);
+        self.asm
+            .cmp_imm(VALUE, highest_exponent - LOWEST_EXPONENT, false);
+        self.branch_to_float_check(HI, slow, double, kind);
+    }
+
+    /// To `kind` if the precision flag is clear in MXCSR, in `SCRATCH_A`.
+    fn check_precision_flag(&mut self, double: bool, kind: FloatCheckKind, slow: Label) {
+        self.asm
+            .tst_imm(SCRATCH_A, MXCSR_PRECISION_FLAG as u64, false);
+        self.branch_to_float_check(EQ, slow, double, kind);
+    }
+
+    /// xmm `register` = `SCALAR_RESULT` in element 0 below the other elements of xmm `rest`. A
+    /// host scalar operation zeroes what is above its result, which saves the merge when those
+    /// elements are zero anyway. The result is not denormal, as the fast path knows.
+    fn commit_element(&mut self, register: u8, rest: u8, double: bool) {
+        let lane = |register: u8| vector_lane_offset(register, 0) as u32;
+        let zero_above = self
+            .vector_cache
+            .facts_of(lane(rest))
+            .is_some_and(|facts| facts.zero_above(double));
+        if zero_above {
+            self.store_lane(SCALAR_RESULT, lane(register));
+        } else {
+            self.load_lane(VECTOR_DST, lane(rest));
+            self.asm
+                .insert_low_element(VECTOR_DST, SCALAR_RESULT, double);
+            self.store_lane(VECTOR_DST, lane(register));
+        }
+        if let Some(facts) = self.vector_cache.facts_of(lane(register)) {
+            *facts = ElementFacts {
+                single_not_denormal: !double,
+                double_not_denormal: double,
+                zero_above_single: zero_above && !double,
+                zero_above_double: zero_above,
+            };
+            let register = 1 << register;
+            if double {
+                self.assumptions.doubles |= register;
+            } else {
+                self.assumptions.singles |= register;
+            }
+        }
+    }
+
+    /// The scalar forms of `float_vector` that round, one element at a time: the same domain,
+    /// checked in general registers, which leaves the host's few vector units to the arithmetic
+    /// (three checks as vectors took some 20 vector instructions around one `fadd`). What the
+    /// block already knows is not checked again (`ElementFacts`): the result of one instruction
+    /// is an operand of the next. The unlikely cases that can still be settled here are out of
+    /// line (`FloatCheckKind`), among them a clear precision flag, which whole numbers in doubles
+    /// (awk, JavaScript) never set: its instruction finds out whether it rounded.
+    ///
+    /// The host's own flags would not do instead of the checks: `mrs fpsr` waits for the
+    /// arithmetic before it and holds up what follows (2.4 ns on an M5, clearing it 10 ns), and
+    /// without FPCR.FZ nothing in it tells of a denormal operand.
+    fn scalar_arithmetic(
+        &mut self,
+        insn: &Insn,
+        form: FloatForm,
+        next_rip: u64,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
+        let double = form.double;
+        let memory = insn.md != MODRM_MOD_REGISTER;
+        if memory {
+            self.evex_memory(insn, form.memory_bytes(), false, false, next_rip, slow);
+            self.asm
+                .ldr_vector_scalar(form.element_log2(), VECTOR_SRC, SCRATCH_B, 0);
+        }
+        self.load_mxcsr_for_rounding(slow);
+        let lane = |register: u8| vector_lane_offset(register, 0) as u32;
+        let first_register = form.first(insn);
+        let first = self.lane_source(lane(first_register));
+        let (second, second_register) = if memory {
+            (VECTOR_SRC, None)
+        } else {
+            (self.lane_source(lane(insn.rm)), Some(insn.rm))
+        };
+        // A square root has one operand; `first` only gives the elements above the result.
+        if form.op != FloatOp::SquareRoot {
+            self.refuse_denormal(first, Some(first_register), double, slow);
+        }
+        self.refuse_denormal(second, second_register, double, slow);
+        match form.op {
+            FloatOp::Add => self
+                .asm
+                .float_scalar(FP_ADD, double, SCALAR_RESULT, first, second),
+            FloatOp::Subtract => {
+                self.asm
+                    .float_scalar(FP_SUB, double, SCALAR_RESULT, first, second)
+            }
+            FloatOp::Multiply => {
+                self.asm
+                    .float_scalar(FP_MUL, double, SCALAR_RESULT, first, second)
+            }
+            FloatOp::Divide => self
+                .asm
+                .float_scalar(FP_DIV, double, SCALAR_RESULT, first, second),
+            FloatOp::SquareRoot => self
+                .asm
+                .float_scalar(FP_SQRT, double, SCALAR_RESULT, second, 0),
+            FloatOp::Fused {
+                order,
+                negate_product,
+                negate_addend,
+            } => {
+                let held = self.lane_source(lane(insn.reg));
+                self.refuse_denormal(held, Some(insn.reg), double, slow);
+                let (multiplicand, multiplier, addend) = match order {
+                    FusedOrder::First => (held, second, first),
+                    FusedOrder::Second => (first, held, second),
+                    FusedOrder::Third => (first, second, held),
+                };
+                let base = match (negate_product, negate_addend) {
+                    (false, false) => FP_MADD,
+                    (true, false) => FP_MSUB,
+                    (true, true) => FP_NMADD,
+                    (false, true) => FP_NMSUB,
+                };
+                self.asm.float_fused(
+                    base,
+                    double,
+                    SCALAR_RESULT,
+                    multiplicand,
+                    multiplier,
+                    addend,
+                );
+            }
+            _ => unreachable!("only the forms that round get here"),
+        }
+        let op = form.op;
+        let kind = FloatCheckKind::Result { op, first, second };
+        self.check_rounded_result(double, kind, slow);
+        let kind = FloatCheckKind::Precision { op, first, second };
+        self.check_precision_flag(double, kind, slow);
+        if memory && self.ordered_memory {
+            // An acquire, as for the other vector loads (see `ordered_memory`).
+            self.asm.dmb_ishld();
+        }
+        // The elements above the result are the first operand's, an FMA's its destination's.
+        let rest = if matches!(op, FloatOp::Fused { .. }) {
+            insn.reg
+        } else {
+            first_register
+        };
+        self.commit_element(insn.reg, rest, double);
+        if !form.legacy() {
+            self.zero_vector_lanes(insn.reg, 1);
         }
         self.asm.bind(resume);
         self.live = None;
@@ -8079,8 +8686,8 @@ impl<'a> Gen<'a> {
             .vec_op(VEC_ORR, 0, FLOAT_REFUSED, FLOAT_REFUSED, FLOAT_BELOW);
     }
 
-    /// sqrt/add/mul/sub/min/div/max ps/pd/ss/sd and the FMAs (`FloatForm`) on the host's own
-    /// floating point,
+    /// sqrt/add/mul/sub/div and the FMAs ps/pd, min/max and the compares also ss/sd (`FloatForm`;
+    /// `scalar_arithmetic` has the scalar forms that round) on the host's own floating point,
     /// inside the host-exact domain of `docs/plans/31-host-fpu.md`, where every host computes the
     /// soft engine's bits: operands that are zero or normal (or, for the rounding operations,
     /// anything whose result is then refused: a NaN or infinite operand always gives a NaN,
@@ -8146,8 +8753,7 @@ impl<'a> Gen<'a> {
         let first = form.first(insn);
         let unary = form.op == FloatOp::SquareRoot;
         let fused = matches!(form.op, FloatOp::Fused { .. });
-        // The FMA destination is also an operand, and the rest of a scalar FMA's destination is
-        // its own; for the others the first operand's.
+        // The FMA destination is also an operand.
         for lane in 0..lanes {
             let result = RESULT_FIRST + lane;
             // The operands are read where they are, register operands in their cache slots,
@@ -8180,9 +8786,6 @@ impl<'a> Gen<'a> {
                 check_operand(self, a);
             }
             check_operand(self, b);
-            // The FMA destination is also an operand, and the rest of a scalar FMA's
-            // destination is its own; for the others the first operand's.
-            let rest = if fused { destination } else { a };
             match form.op {
                 FloatOp::Add => self.asm.vec_op(VEC_FADD, size, result, a, b),
                 FloatOp::Subtract => self.asm.vec_op(VEC_FSUB, size, result, a, b),
@@ -8253,7 +8856,7 @@ impl<'a> Gen<'a> {
             if form.scalar {
                 // The rest of the destination is the first operand's (`DOUBLED` is free once
                 // the result is checked).
-                self.asm.vec_op(VEC_ORR, 0, DOUBLED, rest, rest);
+                self.asm.vec_op(VEC_ORR, 0, DOUBLED, a, a);
                 self.asm.insert_low_element(DOUBLED, result, double);
                 self.asm.vec_op(VEC_ORR, 0, result, DOUBLED, DOUBLED);
             }
@@ -8542,8 +9145,12 @@ impl<'a> Gen<'a> {
             } else {
                 (insn.reg, insn.rm)
             };
-            self.load_lane(VECTOR_DST, xmm(from));
-            self.store_lane(VECTOR_DST, xmm(to));
+            let source = self.lane_source(xmm(from));
+            let facts = self.vector_cache.facts_of(xmm(from)).copied();
+            self.store_lane(source, xmm(to));
+            if let (Some(to), Some(facts)) = (self.vector_cache.facts_of(xmm(to)), facts) {
+                *to = facts;
+            }
             self.asm.bind(resume);
             self.live = None;
             return false;
@@ -8860,10 +9467,11 @@ impl<'a> Gen<'a> {
                 self.asm.str(VALUE, SCRATCH_B, 0);
             }
         } else {
-            self.asm.ldr(VALUE, CPU, xmm(insn.reg));
-            self.asm.str(VALUE, CPU, xmm(insn.rm));
-            self.asm.str(XZR, CPU, xmm(insn.rm) + XMM_HALF);
-            self.lane_written_in_memory(xmm(insn.rm));
+            let source = self.lane_source(xmm(insn.reg));
+            self.asm.vec_zero(VECTOR_DST);
+            self.asm.insert_low_element(VECTOR_DST, source, true);
+            self.store_lane(VECTOR_DST, xmm(insn.rm));
+            self.lane_zero_above(xmm(insn.rm), true);
         }
         // The memory form only reads xmm `reg`, from memory, which the cache keeps current.
         self.uses_vector_cache = true;
@@ -8914,38 +9522,83 @@ impl<'a> Gen<'a> {
             self.tlb_probe_any_alignment(bytes, tag, slow);
             self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
         }
-        if form.from_register {
-            load(self, VALUE, CPU, part);
-            if memory {
-                if self.ordered_memory {
-                    // A release (see `ordered_memory`).
-                    self.asm.dmb_ish();
-                }
-                store(self, VALUE, SCRATCH_B, 0);
-            } else {
-                store(self, VALUE, CPU, xmm(insn.rm));
-                self.lane_written_in_memory(xmm(insn.rm));
-            }
-            // Otherwise it only reads xmm `reg`, from memory, which the cache keeps current.
+        let double = bytes == 8;
+        if memory && form.from_register {
+            // Reads xmm `reg` from `Cpu`, which the cache keeps current, unless it has a slot.
             self.uses_vector_cache = true;
-        } else {
-            if memory {
-                load(self, VALUE, SCRATCH_B, 0);
-                if self.ordered_memory {
-                    // An acquire (see `ordered_memory`).
-                    self.asm.dmb_ishld();
-                }
-            } else {
-                load(self, VALUE, CPU, xmm(insn.rm));
+            let slot = self.vector_cache.slot_of(xmm(insn.reg));
+            let held = slot.filter(|_| form.offset == 0);
+            if held.is_none() {
+                load(self, VALUE, CPU, part);
             }
-            store(self, VALUE, CPU, part);
+            if self.ordered_memory {
+                // A release (see `ordered_memory`).
+                self.asm.dmb_ish();
+            }
+            match held {
+                Some(slot) => self.asm.str_vector_scalar(
+                    bytes.trailing_zeros(),
+                    VECTOR_CACHE_FIRST + slot as u32,
+                    SCRATCH_B,
+                    0,
+                ),
+                None => store(self, VALUE, SCRATCH_B, 0),
+            }
+        } else if memory {
+            // Whole lanes through the cache: writing part of one in `Cpu` would make the next
+            // read of it wait for both stores.
+            let destination = xmm(insn.reg);
             if form.zero_rest {
-                if bytes == 4 {
-                    self.asm.str_w(XZR, CPU, part + 4);
-                }
-                self.asm.str(XZR, CPU, xmm(insn.reg) + XMM_HALF);
+                self.asm
+                    .ldr_vector_scalar(bytes.trailing_zeros(), VECTOR_DST, SCRATCH_B, 0);
+            } else {
+                load(self, VALUE, SCRATCH_B, 0);
             }
-            self.lane_written_in_memory(xmm(insn.reg));
+            if self.ordered_memory {
+                // An acquire (see `ordered_memory`).
+                self.asm.dmb_ishld();
+            }
+            if !form.zero_rest {
+                const QWORD_LOG2: u32 = 3;
+                self.load_lane(VECTOR_DST, destination);
+                let index = form.offset as u32 / XMM_HALF;
+                self.asm.ins_general(VECTOR_DST, VALUE, QWORD_LOG2, index);
+            }
+            self.store_lane(VECTOR_DST, destination);
+            if form.zero_rest {
+                self.lane_zero_above(destination, double);
+            }
+        } else {
+            let (from, to) = if form.from_register {
+                (insn.reg, insn.rm)
+            } else {
+                (insn.rm, insn.reg)
+            };
+            let source = self.lane_source(xmm(from));
+            let known = self
+                .vector_cache
+                .facts_of(xmm(from))
+                .is_some_and(|facts| facts.not_denormal(double));
+            let zero_above = form.zero_rest
+                || self
+                    .vector_cache
+                    .facts_of(xmm(to))
+                    .is_some_and(|facts| facts.zero_above(double));
+            if form.zero_rest {
+                self.asm.vec_zero(VECTOR_DST);
+            } else {
+                self.load_lane(VECTOR_DST, xmm(to));
+            }
+            self.asm.insert_low_element(VECTOR_DST, source, double);
+            self.store_lane(VECTOR_DST, xmm(to));
+            if let Some(facts) = self.vector_cache.facts_of(xmm(to)) {
+                *facts = ElementFacts {
+                    single_not_denormal: known && !double,
+                    double_not_denormal: known && double,
+                    zero_above_single: zero_above && !double,
+                    zero_above_double: zero_above,
+                };
+            }
         }
         self.asm.bind(resume);
         self.live = None;
@@ -8956,9 +9609,9 @@ impl<'a> Gen<'a> {
     /// a register or a 16-byte aligned memory operand with the fallbacks of `vector_alu`. palignr,
     /// pshufd and pshufb are one NEON permute; sha256msg1 and sha256msg2 are the host's own SHA-256
     /// schedule instructions where the build targets them (`sha2`, which every Apple Silicon has).
-    /// The round instructions have no NEON equivalent (`sha256h` does four rounds in another
-    /// register layout, not two), so the rest load the source into argument registers and call
-    /// `helper_whole_vector`, which skips the interpreter's decode and dispatch.
+    /// sha256rnds2 is made of the host's four-round instructions (`sha256_rounds`). The rest
+    /// (SHA-1, or all of SHA on a build without `sha2`) load the source into argument registers
+    /// and call `helper_whole_vector`, which skips the interpreter's decode and dispatch.
     fn whole_vector(
         &mut self,
         insn: &Insn,
@@ -8989,7 +9642,9 @@ impl<'a> Gen<'a> {
         ) || (cfg!(target_feature = "sha2")
             && matches!(
                 form.op,
-                WholeVectorOp::Sha256Message1 | WholeVectorOp::Sha256Message2
+                WholeVectorOp::Sha256Rounds2
+                    | WholeVectorOp::Sha256Message1
+                    | WholeVectorOp::Sha256Message2
             ));
         if !native {
             if is_register {
@@ -9007,6 +9662,15 @@ impl<'a> Gen<'a> {
             self.asm.mov_imm(PACKED_ARGUMENT, form.packed(insn.reg));
             self.asm.mov(0, CPU);
             self.call(self.addrs.whole_vector);
+            self.asm.bind(resume);
+            self.live = None;
+            return false;
+        }
+        if form.op == WholeVectorOp::Sha256Rounds2
+            && self.next_sha256_rounds.take() == Some(insn_index as usize)
+        {
+            let result = self.lane_source(SHA256_NEXT_ROUNDS_OFFSET);
+            self.store_lane(result, xmm(insn.reg));
             self.asm.bind(resume);
             self.live = None;
             return false;
@@ -9040,14 +9704,7 @@ impl<'a> Gen<'a> {
                 }
             }
             WholeVectorOp::ShuffleDwords => {
-                // A tbl index vector picking the four bytes of each selected dword.
-                let indices = shuffle_dwords_byte_indices(form.imm);
-                self.asm.mov_imm(SOURCE_LOW_ARGUMENT, indices as u64);
-                self.asm
-                    .mov_imm(SOURCE_HIGH_ARGUMENT, (indices >> u64::BITS) as u64);
-                self.asm.fmov_d_x(VECTOR_TEMPORARY, SOURCE_LOW_ARGUMENT);
-                self.asm.ins_d1(VECTOR_TEMPORARY, SOURCE_HIGH_ARGUMENT);
-                self.asm.tbl(VECTOR_DST, VECTOR_SRC, VECTOR_TEMPORARY);
+                self.shuffle_dwords(VECTOR_DST, VECTOR_SRC, form.imm);
             }
             WholeVectorOp::ShuffleBytes => {
                 // tbl gives 0 for an index past 15, so keeping the top bit (pshufb's zeroing bit)
@@ -9059,6 +9716,7 @@ impl<'a> Gen<'a> {
                     .vec_op(VEC_AND, 0, VECTOR_SRC, VECTOR_SRC, VECTOR_TEMPORARY);
                 self.asm.tbl(VECTOR_DST, VECTOR_DST, VECTOR_SRC);
             }
+            WholeVectorOp::Sha256Rounds2 => self.sha256_rounds(insn_index as usize),
             WholeVectorOp::Sha256Message1 => self.asm.sha256su0(VECTOR_DST, VECTOR_SRC),
             WholeVectorOp::Sha256Message2 => {
                 // sha256su1 also adds W[t-7] from its middle operand and lane 0 of its last one;
@@ -9074,6 +9732,100 @@ impl<'a> Gen<'a> {
         self.asm.bind(resume);
         self.live = None;
         false
+    }
+
+    /// Dword `k` of `vd` = dword `order[2k+1:2k]` of `vn` (pshufd), `vd` not being `vn`: the
+    /// one-instruction permute that gets the most dwords right, then an insert for each other
+    /// one. At most three instructions, and no index vector to load as `tbl` would need.
+    fn shuffle_dwords(&mut self, vd: u32, vn: u32, order: u8) {
+        const DWORDS: usize = 4;
+        const DWORD_BYTES: u32 = 4;
+        const DWORD_LOG2: u32 = 2;
+        const QWORD_LOG2: u32 = 3;
+        const SELECTOR_BITS: usize = 2;
+        const SELECTOR_MASK: u8 = 3;
+        #[derive(Clone, Copy)]
+        enum Permute {
+            Rotate(u32),
+            Duplicate(u32),
+            Pair(u32, u32),
+            SwapInHalves,
+        }
+        const PERMUTES: [([u32; DWORDS], Permute); 17] = [
+            ([0, 1, 2, 3], Permute::Rotate(0)),
+            ([1, 2, 3, 0], Permute::Rotate(1)),
+            ([2, 3, 0, 1], Permute::Rotate(2)),
+            ([3, 0, 1, 2], Permute::Rotate(3)),
+            ([0, 0, 0, 0], Permute::Duplicate(0)),
+            ([1, 1, 1, 1], Permute::Duplicate(1)),
+            ([2, 2, 2, 2], Permute::Duplicate(2)),
+            ([3, 3, 3, 3], Permute::Duplicate(3)),
+            ([0, 0, 1, 1], Permute::Pair(VEC_ZIP1, DWORD_LOG2)),
+            ([2, 2, 3, 3], Permute::Pair(VEC_ZIP2, DWORD_LOG2)),
+            ([0, 0, 2, 2], Permute::Pair(VEC_TRN1, DWORD_LOG2)),
+            ([1, 1, 3, 3], Permute::Pair(VEC_TRN2, DWORD_LOG2)),
+            ([0, 2, 0, 2], Permute::Pair(VEC_UZP1, DWORD_LOG2)),
+            ([1, 3, 1, 3], Permute::Pair(VEC_UZP2, DWORD_LOG2)),
+            ([0, 1, 0, 1], Permute::Pair(VEC_ZIP1, QWORD_LOG2)),
+            ([2, 3, 2, 3], Permute::Pair(VEC_ZIP2, QWORD_LOG2)),
+            ([1, 0, 3, 2], Permute::SwapInHalves),
+        ];
+        let wanted: [u32; DWORDS] =
+            core::array::from_fn(|k| (order >> (SELECTOR_BITS * k) & SELECTOR_MASK) as u32);
+        let right = |have: &[u32; DWORDS]| (0..DWORDS).filter(|&k| have[k] == wanted[k]).count();
+        let (have, permute) = PERMUTES
+            .into_iter()
+            .max_by_key(|(have, _)| right(have))
+            .unwrap();
+        match permute {
+            Permute::Rotate(0) => self.asm.vec_op(VEC_ORR, 0, vd, vn, vn),
+            Permute::Rotate(by) => self.asm.ext_16b(vd, vn, vn, by * DWORD_BYTES),
+            Permute::Duplicate(index) => self.asm.dup_dword(vd, vn, index),
+            Permute::Pair(base, size) => self.asm.vec_op(base, size, vd, vn, vn),
+            Permute::SwapInHalves => self.asm.vec_unary(VEC_REV64, DWORD_LOG2, vd, vn),
+        }
+        for k in 0..DWORDS {
+            if have[k] != wanted[k] {
+                self.asm.insert_dword(vd, k as u32, vn, wanted[k]);
+            }
+        }
+    }
+
+    /// `VECTOR_DST` = sha256rnds2 of `VECTOR_DST` (C, D, G, H from the top), `VECTOR_SRC` (A, B,
+    /// E, F) and the guest's xmm0. The host's `sha256h`/`sha256h2` do four rounds, after which C,
+    /// D, G and H are the A, B, E and F of two rounds earlier: the result, whatever schedule words
+    /// rounds 2 and 3 used. Those are the upper half of xmm0, and with the right ones in it the
+    /// four-round A, B, E and F are the result of the guest's next sha256rnds2, which keeps the
+    /// dependency chain through the state (what bounds SHA-256's speed) half as long. If the
+    /// block goes on to it, that result waits in a scratch lane of `Cpu`, where the vector cache
+    /// holds it like a guest lane. Only a register form does this: the interpreter can run a
+    /// memory one, on a TLB miss, and come back without having written the scratch lane (a
+    /// register form's only fallback is the SSE gate, which raises).
+    fn sha256_rounds(&mut self, index: usize) {
+        const DWORD_LOG2: u32 = 2;
+        const QWORD_LOG2: u32 = 3;
+        const ABCD: u32 = 3;
+        const EFGH: u32 = 4;
+        const EFGH_BEFORE: u32 = 5;
+        let next = super::vector::next_sha256_rounds(self.insns, index, |k| self.plan.joins[k]);
+        let schedule = self.lane_source(XMM_OFFSET);
+        let asm = &mut self.asm;
+        // The host wants A in lane 0 where x86 has it on top.
+        asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_DST, VECTOR_DST);
+        asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_SRC, VECTOR_SRC);
+        asm.vec_op(VEC_ZIP2, QWORD_LOG2, ABCD, VECTOR_SRC, VECTOR_DST);
+        asm.vec_op(VEC_ZIP1, QWORD_LOG2, EFGH, VECTOR_SRC, VECTOR_DST);
+        asm.vec_op(VEC_ORR, 0, EFGH_BEFORE, EFGH, EFGH);
+        asm.sha256_four_rounds(true, EFGH, ABCD, schedule);
+        asm.sha256_four_rounds(false, ABCD, EFGH_BEFORE, schedule);
+        asm.vec_op(VEC_ZIP2, QWORD_LOG2, VECTOR_DST, EFGH, ABCD);
+        asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_DST, VECTOR_DST);
+        if next.is_some() {
+            asm.vec_op(VEC_ZIP1, QWORD_LOG2, VECTOR_TEMPORARY, EFGH, ABCD);
+            asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_TEMPORARY, VECTOR_TEMPORARY);
+            self.store_lane(VECTOR_TEMPORARY, SHA256_NEXT_ROUNDS_OFFSET);
+        }
+        self.next_sha256_rounds = next;
     }
 
     /// Compiles the whole block. `rips[k]` is the offset in the block's page of instruction `k`
@@ -9255,6 +10007,7 @@ mod tests {
             }
             FlagKind::Logic => ((a & b) & mask, false, false),
             FlagKind::Adc | FlagKind::Sbb => unreachable!("see nzcv_after_with_carry_in"),
+            FlagKind::FloatCompare => unreachable!("compares no integers"),
             // The host op is `adds`/`subs` with the immediate 1; the caller passes b = 1.
             FlagKind::Inc => {
                 let result = a.wrapping_add(1) & mask;
@@ -9393,6 +10146,35 @@ mod tests {
             FlagKind::Logic => LazyFlagsOp::Logic,
             FlagKind::Inc => LazyFlagsOp::Inc,
             FlagKind::Dec => LazyFlagsOp::Dec,
+            FlagKind::FloatCompare => LazyFlagsOp::Eflags,
+        }
+    }
+
+    /// `fcmp` of an ordered pair (Arm ARM, FPCompare: less N, equal Z and C, greater C) against
+    /// the ZF and CF of ucomis, which clears the other flags.
+    #[test]
+    fn float_compare_conditions_match_the_x86_flags() {
+        for (less, equal) in [(true, false), (false, true), (false, false)] {
+            let nzcv = Nzcv {
+                n: less,
+                z: equal,
+                c: !less,
+                v: false,
+            };
+            let eflags = if less { CF } else { 0 } | if equal { ZF } else { 0 };
+            for condition in 0..16u8 {
+                let offered = match cond_map(FlagKind::FloatCompare, condition) {
+                    Some(CondMap::Cond(host)) => aarch64_condition_holds(host, &nzcv),
+                    Some(CondMap::Always) => true,
+                    Some(CondMap::Never) => false,
+                    None => continue,
+                };
+                assert_eq!(
+                    offered,
+                    x86_condition_holds(condition, eflags),
+                    "less {less}, equal {equal}: condition {condition}"
+                );
+            }
         }
     }
 

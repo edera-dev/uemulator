@@ -342,3 +342,127 @@ fn sha1_steps_match_the_interpreter() {
     let result = check_with(&code, sse_setup);
     assert_eq!(result.interpreter.cpu.gpr[2], 0, "the loop ran to the end");
 }
+
+/// sha256rnds2 xmm2, xmm1; pshufd xmm0, xmm0, 0x0e; sha256rnds2 xmm1, xmm2: four rounds, which
+/// the aarch64 generator computes in the first instruction (`emit::Gen::sha256_rounds`).
+const FIRST_ROUNDS: &[u8] = &[0x0f, 0x38, 0xcb, 0xd1];
+const SCHEDULE_DOWN: &[u8] = &[0x66, 0x0f, 0x70, 0xc0, 0x0e];
+const NEXT_ROUNDS: &[u8] = &[0x0f, 0x38, 0xcb, 0xca];
+
+/// Instructions that leave xmm0, xmm1 and xmm2 alone, some through the interpreter (cpuid, the
+/// page-crossing accesses) and enough of them to turn the vector cache over.
+const BETWEEN_ROUNDS: [&[u8]; 14] = [
+    &[0x90],                                           // nop
+    &[0x66, 0x0f, 0x6f, 0xfe],                         // movdqa xmm7, xmm6
+    &[0x66, 0x0f, 0x3a, 0x0f, 0xfd, 0x04],             // palignr xmm7, xmm5, 4
+    &[0x66, 0x0f, 0xfe, 0xe7],                         // paddd xmm4, xmm7
+    &[0x0f, 0x38, 0xcc, 0xdc],                         // sha256msg1 xmm3, xmm4
+    &[0xf3, 0x0f, 0x6f, 0x2e],                         // movdqu xmm5, [rsi]
+    &[0xf3, 0x0f, 0x6f, 0xae, 0xfa, 0x0f, 0x00, 0x00], // movdqu xmm5, [rsi + 4090]
+    &[0xf3, 0x0f, 0x7f, 0xa6, 0xfa, 0x0f, 0x00, 0x00], // movdqu [rsi + 4090], xmm4
+    &[0x0f, 0xa2],                                     // cpuid
+    &[0x0f, 0x10, 0xfa],                               // movups xmm7, xmm2
+    &[0x66, 0x45, 0x0f, 0x6f, 0xc1],                   // movdqa xmm8, xmm9
+    &[0x66, 0x45, 0x0f, 0xfe, 0xda],                   // paddd xmm11, xmm10
+    &[0x66, 0x45, 0x0f, 0xfe, 0xec],                   // paddd xmm13, xmm12
+    &[0x66, 0x45, 0x0f, 0xfe, 0xfe],                   // paddd xmm15, xmm14
+];
+
+/// Instructions after which the four rounds are no longer what the second sha256rnds2 computes,
+/// or that the generator does not look past.
+const ROUNDS_BREAKERS: [&[u8]; 14] = [
+    &[0x66, 0x0f, 0x70, 0xc0, 0x4e], // pshufd xmm0, xmm0, 0x4e
+    &[0x66, 0x0f, 0x70, 0xc0, 0x1b], // pshufd xmm0, xmm0, 0x1b
+    &[0x66, 0x0f, 0x70, 0xc4, 0x0e], // pshufd xmm0, xmm4, 0x0e
+    &[0x66, 0x0f, 0xfe, 0xc4],       // paddd xmm0, xmm4
+    &[0x66, 0x0f, 0x6f, 0xc4],       // movdqa xmm0, xmm4
+    &[0x66, 0x0f, 0x6f, 0xcd],       // movdqa xmm1, xmm5
+    &[0x66, 0x0f, 0x7f, 0xea],       // movdqa xmm2, xmm5 (0f 7f)
+    &[0xf3, 0x0f, 0x10, 0x16],       // movss xmm2, [rsi]
+    &[0x0f, 0x38, 0xcc, 0xcb],       // sha256msg1 xmm1, xmm3
+    &[0x0f, 0x12, 0xd4],             // movhlps xmm2, xmm4
+    &[0x66, 0x0f, 0x6e, 0xc8],       // movd xmm1, eax
+    &[0x0f, 0x38, 0xcb, 0xcb],       // sha256rnds2 xmm1, xmm3
+    &[0x0f, 0x5a, 0xf7],             // cvtps2pd xmm6, xmm7
+    &[0xa9, 0x01, 0x00, 0x00, 0x00, 0x74, 0x03, 0x0f, 0x10, 0xfa], // test eax, 1; jz 1f; movups; 1:
+];
+
+#[test]
+fn four_rounds_in_two_halves_match_the_interpreter() {
+    const SEQUENCES: u32 = 400;
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut random = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 32) as usize % bound
+    };
+    for _ in 0..SEQUENCES {
+        let mut code = Vec::new();
+        for _ in 0..1 + random(3) {
+            code.extend(FIRST_ROUNDS);
+            let gap = random(8);
+            let schedule_at = random(gap + 1);
+            for position in 0..=gap {
+                if position == schedule_at {
+                    code.extend(SCHEDULE_DOWN);
+                }
+                code.extend(BETWEEN_ROUNDS[random(BETWEEN_ROUNDS.len())]);
+                if random(16) == 0 {
+                    code.extend(ROUNDS_BREAKERS[random(ROUNDS_BREAKERS.len())]);
+                }
+            }
+            code.extend(NEXT_ROUNDS);
+        }
+        check_with(&with_hlt(code), sse_setup);
+    }
+}
+
+#[test]
+fn only_the_next_two_rounds_of_the_same_state_are_computed_ahead() {
+    // Each breaker before and after the pshufd, both halves then finished; and the scratch lane
+    // says whether the generator computed ahead.
+    let ahead = |result: &Differential| match &result.jit {
+        Some((jit, _)) => jit.cpu.sha256_next_rounds != 0,
+        None => false,
+    };
+    let four_rounds = cfg!(all(
+        feature = "jit",
+        target_arch = "aarch64",
+        target_feature = "sha2"
+    ));
+    let plain = [FIRST_ROUNDS, SCHEDULE_DOWN, NEXT_ROUNDS].concat();
+    assert_eq!(ahead(&check_with(&with_hlt(plain), sse_setup)), four_rounds);
+    for between in BETWEEN_ROUNDS {
+        let code = [FIRST_ROUNDS, between, SCHEDULE_DOWN, between, NEXT_ROUNDS].concat();
+        assert_eq!(
+            ahead(&check_with(&with_hlt(code), sse_setup)),
+            four_rounds,
+            "{between:x?}"
+        );
+    }
+    for breaker in ROUNDS_BREAKERS {
+        for code in [
+            [FIRST_ROUNDS, breaker, SCHEDULE_DOWN, NEXT_ROUNDS].concat(),
+            [FIRST_ROUNDS, SCHEDULE_DOWN, breaker, NEXT_ROUNDS].concat(),
+        ] {
+            assert!(
+                !ahead(&check_with(&with_hlt(code), sse_setup)),
+                "{breaker:x?}"
+            );
+        }
+    }
+    // Only the low two dwords the pshufd selects matter.
+    const ALSO_DOWN: &[u8] = ROUNDS_BREAKERS[0];
+    const REVERSED: &[u8] = ROUNDS_BREAKERS[1];
+    let code = [FIRST_ROUNDS, ALSO_DOWN, NEXT_ROUNDS].concat();
+    assert_eq!(ahead(&check_with(&with_hlt(code), sse_setup)), four_rounds);
+    // The wrong pshufd, none, and the state registers the wrong way round.
+    for code in [
+        [FIRST_ROUNDS, REVERSED, NEXT_ROUNDS].concat(),
+        [FIRST_ROUNDS, NEXT_ROUNDS].concat(),
+        [FIRST_ROUNDS, SCHEDULE_DOWN, FIRST_ROUNDS].concat(),
+    ] {
+        assert!(!ahead(&check_with(&with_hlt(code), sse_setup)));
+    }
+}

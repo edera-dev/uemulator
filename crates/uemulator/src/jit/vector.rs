@@ -13,6 +13,8 @@
 //! definition; every form here has a differential case in `diff_lanes.rs`.
 
 use super::helpers::{EvexForm, EvexKind, VectorGate, VectorOp};
+#[cfg(target_arch = "aarch64")]
+use super::helpers::{WholeVectorOp, whole_vector};
 use crate::cpu::decode::{EVEX_OP_FLAG, Insn, VEX_OP_FLAG};
 
 const MAP_0F: u16 = 1;
@@ -352,6 +354,120 @@ pub(crate) fn insert_lane(lane: u8) -> Shuffle {
     let mut shuffle = in_lane(|_| core::array::from_fn(|byte| byte as u8));
     shuffle.sources[lane as usize] = [source(ShuffleOperand::Second, 0); 2];
     shuffle
+}
+
+/// vpermilpd with an immediate, whose bits are the doubles of the result in order: each is one
+/// of the second source's in its lane.
+fn permute_doubles(order: u8) -> Shuffle {
+    unary_in_lane(|lane| {
+        let mut table = [0u8; XMM_BYTES];
+        for (byte, entry) in table.iter_mut().enumerate() {
+            let picked = order as usize >> (2 * lane + byte / 8) & 1;
+            *entry = (8 * picked + byte % 8) as u8;
+        }
+        table
+    })
+}
+
+/// The VEX and EVEX rearranging forms besides the legacy ones, without a write mask: a shuffle,
+/// the bytes of its memory operand, and whether it is a scalar or xmm-only one (which L or L'L
+/// above 0 leaves to the interpreter):
+/// - vmovss, vmovsd and vmovq from memory, and vmovq between registers: the rest is zero;
+/// - vmovss and vmovsd between registers: element 0 of the second source, the rest the first's;
+/// - vpermilps and vpermilpd with an immediate.
+fn move_or_permute(insn: &Insn, map: u16, opcode: u8, bytes: u32) -> Option<(Shuffle, u32, u32)> {
+    let evex = insn.evex;
+    let wide = insn.opsize == 8;
+    let register = insn.md == 3;
+    let no_vvvv = insn.vex_v == 0;
+    let xmm = bytes == XMM_BYTES as u32;
+    let w_ok = |double: bool| !evex || wide == double;
+    let low_element = |element_log2: u32| {
+        unary_in_lane(|_| {
+            core::array::from_fn(|byte| {
+                if byte < 1 << element_log2 {
+                    byte as u8
+                } else {
+                    SHUFFLE_ZERO
+                }
+            })
+        })
+    };
+    match (map, opcode, prefix_of(insn)) {
+        (MAP_0F, 0x10, prefix @ (Prefix::F3 | Prefix::F2)) if xmm && w_ok(prefix == Prefix::F2) => {
+            let element_log2 = if prefix == Prefix::F2 { 3 } else { 2 };
+            if register {
+                Some((blend(element_log2, 1, 0), element_log2, bytes))
+            } else {
+                no_vvvv.then(|| (low_element(element_log2), element_log2, 1 << element_log2))
+            }
+        }
+        (MAP_0F, 0x7e, Prefix::F3) if xmm && no_vvvv && w_ok(true) => Some((low_element(3), 3, 8)),
+        (MAP_0F3A, 0x04, Prefix::P66) if no_vvvv && !wide => {
+            Some((shuffle_dwords(insn.imm as u8), 2, bytes))
+        }
+        (MAP_0F3A, 0x05, Prefix::P66) if no_vvvv && w_ok(true) && (evex || !wide) => {
+            Some((permute_doubles(insn.imm as u8), 3, bytes))
+        }
+        _ => None,
+    }
+}
+
+/// vextracti128, vextractf128 and the EVEX vextract* between registers: the lane engine's form
+/// and the instruction with its operands exchanged, since the destination is ModRM.rm and the
+/// lane engine writes ModRM.reg. An extract to memory stays with the interpreter.
+pub(crate) fn lane_extract_form(insn: &Insn) -> Option<(Insn, EvexForm)> {
+    const VECTOR_LENGTH_256: u8 = 1;
+    let op = insn.op & !(VEX_OP_FLAG | EVEX_OP_FLAG);
+    if !(insn.vex || insn.evex)
+        || insn.md != 3
+        || insn.vex_v != 0
+        || prefix_of(insn) != Prefix::P66
+        || op >> 8 != MAP_0F3A
+    {
+        return None;
+    }
+    let wide = insn.opsize == 8;
+    // 19 and 39 extract one lane, 1b and 3b two.
+    let lanes: u8 = match (op & 0xff) as u8 {
+        0x19 | 0x39 => 1,
+        0x1b | 0x3b if insn.evex => 2,
+        _ => return None,
+    };
+    let gate = if insn.evex {
+        let length_ok = insn.evex_ll == VECTOR_LENGTH_256 && lanes == 1
+            || insn.evex_ll == VECTOR_LENGTH_256 + 1;
+        if !length_ok || insn.evex_b || insn.evex_mask != 0 || insn.evex_zeroing {
+            return None;
+        }
+        VectorGate::Avx512
+    } else {
+        if !insn.vex_l || wide {
+            return None;
+        }
+        VectorGate::Avx
+    };
+    let source_lanes = if insn.evex { 1 << insn.evex_ll } else { 2 };
+    let first = lanes * (insn.imm as u8 % (source_lanes / lanes));
+    let mut shuffle = unary_in_lane(|_| core::array::from_fn(|byte| byte as u8));
+    for lane in 0..lanes {
+        shuffle.sources[lane as usize] = [source(ShuffleOperand::Second, first + lane); 2];
+    }
+    let bytes = lanes as u32 * XMM_BYTES as u32;
+    let form = EvexForm {
+        kind: EvexKind::Shuffle(shuffle),
+        bytes,
+        memory_bytes: bytes,
+        element_log2: if wide { 3 } else { 2 },
+        gate,
+        shift_group: false,
+    };
+    let exchanged = Insn {
+        reg: insn.rm,
+        rm: insn.reg,
+        ..*insn
+    };
+    Some((exchanged, form))
 }
 
 /// The lane-wise integer operations that read two vector operands and write a vector, by their
@@ -1153,6 +1269,9 @@ pub(crate) fn vex_lane_form(insn: &Insn) -> Option<EvexForm> {
         })
     };
     let full = bytes;
+    if let Some((shuffle, element_log2, memory)) = move_or_permute(insn, map, opcode, bytes) {
+        return build(EvexKind::Shuffle(shuffle), element_log2, memory);
+    }
     if prefix == Prefix::P66 {
         if let Some((op, lane_log2, element_log2, _)) = lane_wise(map, opcode) {
             return build(EvexKind::Alu { op, lane_log2 }, element_log2, full);
@@ -1297,6 +1416,15 @@ pub(crate) fn evex_lane_form(insn: &Insn, bytes: u32) -> Option<EvexForm> {
             shift_group,
         })
     };
+    if !masked
+        && let Some((shuffle, element_log2, memory_bytes)) =
+            move_or_permute(insn, map, opcode, bytes)
+    {
+        return build(EvexKind::Shuffle(shuffle), element_log2).map(|form| EvexForm {
+            memory_bytes,
+            ..form
+        });
+    }
     if prefix == Prefix::P66 {
         if let Some((op, lane_log2, element_log2, w)) = lane_wise(map, opcode) {
             return if w_ok(w) {
@@ -1927,7 +2055,8 @@ pub(crate) fn extend_form(insn: &Insn) -> Option<ExtendForm> {
 
 /// pinsrb/w/d/q (`insert`), pextrb/w/d/q, insertps and extractps: one element of the low 128
 /// bits of a vector register to or from a general register, memory, or (insertps) another
-/// vector register.
+/// vector register. So are the VEX and EVEX vmovd/vmovq from and to a general register, the
+/// vmovss, vmovsd and vmovq stores, and vmovlps/vmovhps.
 #[cfg_attr(
     not(any(
         target_arch = "aarch64",
@@ -1955,6 +2084,8 @@ pub(crate) struct InsertExtractForm {
     /// insertps: the result dwords cleared after the insert (imm8 bits 3:0, which may include
     /// the one just inserted); 0 for every other form.
     pub zero_mask: u8,
+    /// vmovd/vmovq to a vector: the other elements become zero instead of `vector_source`'s.
+    pub zero_rest: bool,
     pub gate: VectorGate,
 }
 
@@ -2005,9 +2136,7 @@ pub(crate) fn insert_extract_form(insn: &Insn) -> Option<InsertExtractForm> {
     let flags = insn.op & (VEX_OP_FLAG | EVEX_OP_FLAG);
     let op = insn.op & !(VEX_OP_FLAG | EVEX_OP_FLAG);
     let (map, opcode) = (op >> 8, (op & 0xff) as u8);
-    if prefix_of(insn) != Prefix::P66 {
-        return None;
-    }
+    let prefix = prefix_of(insn);
     let wide = insn.opsize == 8;
     let gate = if insn.evex {
         if flags != EVEX_OP_FLAG
@@ -2033,20 +2162,43 @@ pub(crate) fn insert_extract_form(insn: &Insn) -> Option<InsertExtractForm> {
     let dword_or_quadword = if wide { 3 } else { 2 };
     let register = insn.md == MODRM_MOD_REGISTER;
     let single_w_ok = !(gate == VectorGate::Avx512 && wide);
-    let (insert, element_log2, general_in_reg) = match (map, opcode) {
-        (MAP_0F, 0xc4) => (true, 1, false),
-        (MAP_0F, 0xc5) if register => (false, 1, true),
-        (MAP_0F3A, 0x14) => (false, 0, false),
-        (MAP_0F3A, 0x15) => (false, 1, false),
-        (MAP_0F3A, 0x16) => (false, dword_or_quadword, false),
-        (MAP_0F3A, 0x17) if single_w_ok => (false, 2, false),
-        (MAP_0F3A, 0x20) => (true, 0, false),
-        (MAP_0F3A, 0x21) if single_w_ok => (true, 2, false),
-        (MAP_0F3A, 0x22) => (true, dword_or_quadword, false),
+    // The moves, which legacy SSE has elsewhere (`partial_move`, movd, movq_store). EVEX.W must
+    // be the element's; vmovd takes it as the operand size, like VEX.
+    let moves = gate != VectorGate::Sse;
+    let w_ok = |double: bool| gate != VectorGate::Avx512 || wide == double;
+    let half = u32::from(opcode & 4 != 0);
+    let (insert, element_log2, general_in_reg, move_index) = match (map, opcode, prefix) {
+        (MAP_0F, 0x6e, Prefix::P66) if moves => (true, dword_or_quadword, false, Some(0)),
+        (MAP_0F, 0x7e, Prefix::P66) if moves => (false, dword_or_quadword, false, Some(0)),
+        (MAP_0F, 0xd6, Prefix::P66) if moves && !register && w_ok(true) => {
+            (false, 3, false, Some(0))
+        }
+        (MAP_0F, 0x11, Prefix::F3) if moves && !register && w_ok(false) => {
+            (false, 2, false, Some(0))
+        }
+        (MAP_0F, 0x11, Prefix::F2) if moves && !register && w_ok(true) => {
+            (false, 3, false, Some(0))
+        }
+        // vmovlps/vmovlpd and vmovhps/vmovhpd: a load merges into vvvv
+        (MAP_0F, 0x12 | 0x13 | 0x16 | 0x17, Prefix::None | Prefix::P66)
+            if moves && !register && w_ok(prefix == Prefix::P66) =>
+        {
+            (opcode & 1 == 0, 3, false, Some(half))
+        }
+        (MAP_0F, 0xc4, Prefix::P66) => (true, 1, false, None),
+        (MAP_0F, 0xc5, Prefix::P66) if register => (false, 1, true, None),
+        (MAP_0F3A, 0x14, Prefix::P66) => (false, 0, false, None),
+        (MAP_0F3A, 0x15, Prefix::P66) => (false, 1, false, None),
+        (MAP_0F3A, 0x16, Prefix::P66) => (false, dword_or_quadword, false, None),
+        (MAP_0F3A, 0x17, Prefix::P66) if single_w_ok => (false, 2, false, None),
+        (MAP_0F3A, 0x20, Prefix::P66) => (true, 0, false, None),
+        (MAP_0F3A, 0x21, Prefix::P66) if single_w_ok => (true, 2, false, None),
+        (MAP_0F3A, 0x22, Prefix::P66) => (true, dword_or_quadword, false, None),
         _ => return None,
     };
-    // An extract names no second vector: VEX.vvvv (and EVEX.V') must be 1111
-    if !insert && gate != VectorGate::Sse && insn.vex_v != 0 {
+    let zero_rest = insert && move_index.is_some() && opcode == 0x6e;
+    // An extract names no second vector, nor does vmovd: VEX.vvvv (and EVEX.V') must be 1111
+    if (!insert || zero_rest) && gate != VectorGate::Sse && insn.vex_v != 0 {
         return None;
     }
     let elements = XMM_BYTES as u32 >> element_log2;
@@ -2061,7 +2213,8 @@ pub(crate) fn insert_extract_form(insn: &Insn) -> Option<InsertExtractForm> {
             imm & INSERTPS_ZERO_MASK,
         )
     } else {
-        (insn.imm as u32 % elements, None, 0)
+        let index = move_index.unwrap_or(insn.imm as u32 % elements);
+        (index, None, 0)
     };
     Some(InsertExtractForm {
         insert,
@@ -2071,6 +2224,7 @@ pub(crate) fn insert_extract_form(insn: &Insn) -> Option<InsertExtractForm> {
         insertps,
         vector_element,
         zero_mask,
+        zero_rest,
         gate,
     })
 }
@@ -2162,6 +2316,70 @@ pub(crate) fn leaves_vector_registers_alone(insn: &Insn) -> bool {
         ),
         _ => false,
     }
+}
+
+/// The index of the `sha256rnds2` that runs rounds 2 and 3 of the four `insns[first]` starts, in
+/// the shape all SHA-NI code has: `rnds2 cdgh, abef`, then `pshufd xmm0, xmm0, 0x0e` to bring down
+/// the next two schedule words, then `rnds2 abef, cdgh`, with message-schedule work mixed in.
+/// Everything between must be known to leave the state registers and xmm0 alone but for that one
+/// pshufd; an instruction this does not know ends the search. `enterable` says whether other code
+/// can jump to an instruction, which must not happen between the two.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn next_sha256_rounds(
+    insns: &[Insn],
+    first: usize,
+    enterable: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    /// The low two selectors of the pshufd: dwords 2 and 3. Nothing reads the other two.
+    const HIGH_HALF_DOWN: u8 = 0x0e;
+    const LOW_SELECTORS: u8 = 0x0f;
+    /// OpenSSL has at most eight instructions between the two.
+    const LONGEST_GAP: usize = 16;
+    let register = |insn: &Insn| insn.md == MODRM_MOD_REGISTER;
+    let (cdgh, abef) = (insns[first].reg, insns[first].rm);
+    if !register(&insns[first]) || cdgh == abef || cdgh == 0 || abef == 0 {
+        return None;
+    }
+    let mut schedule_moved = false;
+    for (index, insn) in insns.iter().enumerate().skip(first + 1).take(LONGEST_GAP) {
+        if enterable(index) {
+            return None;
+        }
+        let whole = whole_vector(insn);
+        match whole.map(|form| form.op) {
+            Some(WholeVectorOp::Sha256Rounds2) => {
+                let continues = register(insn) && insn.reg == abef && insn.rm == cdgh;
+                return (schedule_moved && continues).then_some(index);
+            }
+            Some(WholeVectorOp::ShuffleDwords)
+                if insn.reg == 0 && insn.rm == 0 && register(insn) && !schedule_moved =>
+            {
+                if whole?.imm & LOW_SELECTORS != HIGH_HALF_DOWN {
+                    return None;
+                }
+                schedule_moved = true;
+                continue;
+            }
+            _ => {}
+        }
+        // movdqu/movdqa loads and register moves, movups, movaps, paddd: only ModRM.reg is written.
+        const MOVES_AND_ADD: [u16; 4] = [0x110, 0x128, 0x16f, 0x1fe];
+        // The same moves the other way: a register destination is ModRM.rm.
+        const STORES: [u16; 3] = [0x111, 0x129, 0x17f];
+        let written = if whole.is_some() || MOVES_AND_ADD.contains(&insn.op) {
+            Some(insn.reg)
+        } else if STORES.contains(&insn.op) {
+            register(insn).then_some(insn.rm)
+        } else if leaves_vector_registers_alone(insn) {
+            None
+        } else {
+            return None;
+        };
+        if written.is_some_and(|written| [0, cdgh, abef].contains(&written)) {
+            return None;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
