@@ -23,6 +23,7 @@
 //! function's.
 
 use super::data_fabric::{CONFIG_SPACE_SIZE, VENDOR_AMD};
+use super::mmio_size_mask;
 use crate::snapshot::Snapshot;
 
 pub(crate) const FCH_SLOT: u8 = 0x14;
@@ -337,7 +338,7 @@ impl Fch {
             } else {
                 self.watchdog_count
             };
-            return (register as u64 >> (8 * (offset & 3))) & size_mask(size);
+            return (register as u64 >> (8 * (offset & 3))) & mmio_size_mask(size);
         }
         let offset = address - ACPI_MMIO_BASE;
         if (ACPI_MMIO_PM..ACPI_MMIO_PM + PM_REGISTERS as u64).contains(&offset) {
@@ -368,7 +369,7 @@ impl Fch {
     /// Whole-register writes are what drivers make; a narrower one lands in its bytes.
     fn watchdog_write(&mut self, offset: u64, size: u8, value: u64, now: u64) {
         let shift = 8 * (offset & 3);
-        let mask = (size_mask(size) << shift) as u32;
+        let mask = (mmio_size_mask(size) << shift) as u32;
         let written = ((value << shift) as u32) & mask;
         if offset & !3 == WATCHDOG_COUNT {
             self.watchdog_count = ((self.watchdog_count & !mask) | written) & WATCHDOG_COUNT_MASK;
@@ -405,13 +406,6 @@ impl Fch {
         } else {
             WatchdogAction::Reset
         })
-    }
-}
-
-fn size_mask(size: u8) -> u64 {
-    match size {
-        0..=7 => (1u64 << (8 * size as u32)) - 1,
-        _ => u64::MAX,
     }
 }
 

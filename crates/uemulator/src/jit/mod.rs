@@ -313,6 +313,8 @@ mod diff_memory;
 #[cfg(test)]
 mod diff_misc;
 #[cfg(test)]
+mod diff_mmio;
+#[cfg(test)]
 mod diff_mov;
 #[cfg(test)]
 mod diff_paging;

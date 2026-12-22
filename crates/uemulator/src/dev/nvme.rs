@@ -397,6 +397,12 @@ impl Nvme {
         }
     }
 
+    /// Whether `offset` is in the MSI-X table or pending bits, which take a qword as two dwords;
+    /// the controller's own registers take it whole.
+    pub fn is_msix(offset: u64) -> bool {
+        (MSIX_TABLE..BAR_BYTES).contains(&offset)
+    }
+
     /// Whether a write at `offset` is a doorbell: `mmio_write` runs the commands and posts their
     /// completions before it returns, leaving nothing for the device thread.
     pub fn is_doorbell(offset: u64) -> bool {
