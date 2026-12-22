@@ -618,21 +618,27 @@ pub(crate) const MODRM_RDPKRU: u8 = 0xee;
 /// `0f 20` and `0f 22`: mov from and to a control register (ModRM.reg, with REX.R, is its number).
 const MOV_FROM_CR: u16 = 0x120;
 const MOV_TO_CR: u16 = 0x122;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const CR0: u8 = 0;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const CR2: u8 = 2;
 const CR3: u8 = 3;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const CR4: u8 = 4;
 pub(crate) const CR8: u8 = 8;
 /// CR0, CR2, CR3 and CR4, whose reads the native generators lower.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub(crate) const PLAIN_CONTROL_REGISTERS: [u8; 4] = [0, 2, CR3, 4];
+pub(crate) const PLAIN_CONTROL_REGISTERS: [u8; 4] = [CR0, CR2, CR3, CR4];
 
 /// Where `Cpu` keeps one of `PLAIN_CONTROL_REGISTERS`.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn control_register_offset(register: u8) -> usize {
     use core::mem::offset_of;
     match register {
-        0 => offset_of!(Cpu, cr0),
-        2 => offset_of!(Cpu, cr2),
+        CR0 => offset_of!(Cpu, cr0),
+        CR2 => offset_of!(Cpu, cr2),
         CR3 => offset_of!(Cpu, cr3),
-        4 => offset_of!(Cpu, cr4),
+        CR4 => offset_of!(Cpu, cr4),
         _ => unreachable!("cr{register} is not a plain control register"),
     }
 }

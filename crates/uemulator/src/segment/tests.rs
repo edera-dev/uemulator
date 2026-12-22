@@ -845,4 +845,46 @@ mod hostile_guest {
         let leases = &bus.tab(1).agent.leases;
         assert_eq!(leases.holder(host(POOL_FIRST), now), None);
     }
+
+    /// A DHCP answer that did not come from the segment's server says nothing about leases, with
+    /// the sender's own address or the server's.
+    #[test]
+    fn a_guest_cannot_plant_a_lease_with_a_forged_dhcp_answer() {
+        const BOOTP_YIADDR: core::ops::Range<usize> = 16..20;
+        const BROADCAST_IP: Ipv4 = [255; 4];
+        const BOOTP_CHADDR: core::ops::Range<usize> = 28..34;
+        let mut bus = Bus::new();
+        for tab in 1..=3 {
+            bus.join(tab);
+        }
+        bus.advance(SETTLE_MS);
+        let leased = bus.dhcp(2).unwrap();
+        let answer = bus
+            .tab(2)
+            .received
+            .iter()
+            .rfind(|frame| dhcp_reply(frame).is_some_and(|reply| reply.kind == DHCP_ACK))
+            .unwrap()
+            .clone();
+        let ip = parse_ipv4(parse_ethernet(&answer).unwrap().payload).unwrap();
+        let mut bootp = parse_udp(ip.payload).unwrap().data.to_vec();
+        bootp[BOOTP_YIADDR].copy_from_slice(&host(POOL_LAST));
+        bootp[BOOTP_CHADDR].copy_from_slice(&mac_of(9));
+        let udp = udp_datagram(
+            SERVER_IP,
+            BROADCAST_IP,
+            DHCP_SERVER_PORT,
+            DHCP_CLIENT_PORT,
+            &bootp,
+        );
+        let packet = ipv4_packet(SERVER_IP, BROADCAST_IP, IP_PROTOCOL_UDP, &udp);
+        for source in [mac_of(3), SERVER_MAC] {
+            let forged = ethernet_frame(BROADCAST_MAC, source, ETHERTYPE_IPV4, &packet);
+            assert!(dhcp_reply(&forged).is_some());
+            bus.guest_sends(3, forged);
+            let claims = &bus.tab(2).agent.claims;
+            assert_eq!(claims.get(&mac_of(9)), None, "from {source:02x?}");
+            assert_eq!(claims.get(&mac_of(2)), Some(&leased));
+        }
+    }
 }

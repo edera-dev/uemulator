@@ -298,6 +298,27 @@ fn assert_taken_at(kernel: &[u8], rflags: u64, waiting: Waiting, resumes_at: u64
     }
 }
 
+/// `assert_taken_at` for code that never gets hot, which the WebAssembly backend interprets a
+/// block at a time (`Cpu::step_cold_block`).
+#[cfg(target_arch = "wasm32")]
+#[test]
+fn a_waiting_interrupt_is_taken_one_instruction_after_sti_in_a_cold_block() {
+    // sti; nop; nop; cli; ud2
+    let mut h = rig(USER_ONCE, &[0xfb, 0x90, 0x90, 0xfa, 0x0f, 0x0b], true).unwrap();
+    let jit = h.cpu.jit.as_ref().unwrap();
+    jit.set_compile_threshold(u32::MAX);
+    set_gate(&mut h, IRQ_VECTOR, Gate::interrupt(EXPECTED_HANDLER));
+    enter_kernel(&mut h, RESERVED_ONE);
+    raise_irq(&mut h);
+    let reason = h.cpu.run();
+    assert!(
+        matches!(reason, crate::ExitReason::Reset),
+        "never taken, {reason:?}"
+    );
+    let stack = STACK_FRAME + h.cpu.gpr[RSP] - (KERNEL_STACK - PAGE);
+    assert_eq!(read_frame(&h, stack, false).rip, KERNEL_CODE + 2);
+}
+
 #[test]
 fn a_waiting_interrupt_is_taken_when_sysret_or_iretq_sets_if() {
     let rflags = RESERVED_ONE | IF;
