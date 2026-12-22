@@ -1369,6 +1369,44 @@ impl Asm {
         self.put(base | rn << RN_SHIFT | rt, Writes::Gp(rt));
     }
 
+    /// FEAT_LRCPC2's `ldapur`/`stlur` (`host_has_rcpc2`): `ldapr` and `stlr` at `[rn, #offset]`,
+    /// -256..=255, with the alignment rule on the sum. `opc` as in `ldst_at`.
+    fn ordered_at(&mut self, opc: u32, rt: u32, rn: u32, offset: i64, size: u8, writes: Writes) {
+        const OPC_SHIFT: u32 = 22;
+        const IMM9_SHIFT: u32 = 12;
+        const IMM9_MASK: u32 = 0x1ff;
+        assert!(Self::ordered_offset_fits(offset), "bad offset {offset}");
+        self.put(
+            0x1900_0000
+                | size.trailing_zeros() << LSE_SIZE_SHIFT
+                | opc << OPC_SHIFT
+                | (offset as u32 & IMM9_MASK) << IMM9_SHIFT
+                | rn << RN_SHIFT
+                | rt,
+            writes,
+        );
+    }
+
+    pub fn ordered_offset_fits(offset: i64) -> bool {
+        (-256..256).contains(&offset)
+    }
+
+    /// `ldr_at` as an RCpc load-acquire.
+    pub fn ldapur(&mut self, rt: u32, rn: u32, offset: i64, size: u8, signed: bool) {
+        let opc = if signed && size < 8 { 2 } else { 1 };
+        self.ordered_at(opc, rt, rn, offset, size, Writes::Gp(rt));
+    }
+
+    /// `ldrs_w_at` as an RCpc load-acquire.
+    pub fn ldapurs_w(&mut self, rt: u32, rn: u32, offset: i64, size: u8) {
+        self.ordered_at(3, rt, rn, offset, size, Writes::Gp(rt));
+    }
+
+    /// `str_at` as a store-release.
+    pub fn stlur(&mut self, rt: u32, rn: u32, offset: i64, size: u8) {
+        self.ordered_at(0, rt, rn, offset, size, Writes::Nothing);
+    }
+
     /// Load-acquire exclusive of `size` bytes from `[rn]`, zero-extended (`ldaxrb`/`ldaxrh`/
     /// `ldaxr`): opens the exclusive monitor for a `stlxr` to the same address. Naturally aligned
     /// addresses only. Any size other than 1, 2 or 4 loads 8.
@@ -2123,6 +2161,43 @@ mod tests {
                 0x781f_e0a3, // sturh w3, [x5, #-2]
                 0xf900_04bf, // str xzr, [x5, #8]
                 0x3903_fca3, // strb w3, [x5, #255]
+            ]
+        );
+    }
+
+    /// The words are clang's.
+    #[test]
+    fn ordered_accesses_at_an_offset_encode_like_the_assembler() {
+        let mut a = Asm::new(0);
+        a.ldapur(3, 5, -256, 1, false);
+        a.ldapur(3, 5, 255, 2, false);
+        a.ldapur(3, 5, 4, 4, false);
+        a.ldapur(3, 5, -8, 8, false);
+        a.ldapurs_w(3, 5, 1, 1);
+        a.ldapur(3, 5, 1, 1, true);
+        a.ldapurs_w(3, 5, 2, 2);
+        a.ldapur(3, 5, 2, 2, true);
+        a.ldapur(3, 5, 4, 4, true);
+        a.stlur(3, 5, 1, 1);
+        a.stlur(3, 5, -2, 2);
+        a.stlur(3, 5, 4, 4);
+        a.stlur(XZR, 5, 248, 8);
+        assert_eq!(
+            a.code,
+            [
+                0x1950_00a3, // ldapurb w3, [x5, #-256]
+                0x594f_f0a3, // ldapurh w3, [x5, #255]
+                0x9940_40a3, // ldapur w3, [x5, #4]
+                0xd95f_80a3, // ldapur x3, [x5, #-8]
+                0x19c0_10a3, // ldapursb w3, [x5, #1]
+                0x1980_10a3, // ldapursb x3, [x5, #1]
+                0x59c0_20a3, // ldapursh w3, [x5, #2]
+                0x5980_20a3, // ldapursh x3, [x5, #2]
+                0x9980_40a3, // ldapursw x3, [x5, #4]
+                0x1900_10a3, // stlurb w3, [x5, #1]
+                0x591f_e0a3, // stlurh w3, [x5, #-2]
+                0x9900_40a3, // stlur w3, [x5, #4]
+                0xd90f_80bf, // stlur xzr, [x5, #248]
             ]
         );
     }

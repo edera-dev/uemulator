@@ -479,9 +479,9 @@ pub(crate) const TLB_TAG_INVALID: u64 = u64::MAX;
 /// `ret`) compare with the page plus this bit and skip the walk. Ordinary reads ignore it: a
 /// shadow-stack page is readable at the privilege that fills it.
 ///
-/// Both rights bits are the top ones of the page offset: the aarch64 JIT finds a vector load
-/// misaligned with the same compare as a tag of another page (`Gen::tlb_probe_aligned`), whose
-/// mask covers the page and the low bits an aligned address has clear, and must miss these.
+/// Both rights bits are the top ones of the page offset: the aarch64 JIT finds a misaligned address
+/// with the same compare as a tag of another page (`Gen::probe_page`), whose mask covers the page
+/// and the low bits an aligned address has clear, and must miss these.
 pub(crate) const TLB_TAG_SHADOW_STACK: u64 = PAGE_SIZE >> 1;
 /// Rights bit of a data tag whose page reads may use but stores may not.
 pub(crate) const TLB_TAG_READ_ONLY: u64 = PAGE_SIZE >> 2;

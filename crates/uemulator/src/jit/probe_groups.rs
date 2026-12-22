@@ -11,7 +11,7 @@
 use super::blocks::{MAX_INSNS, RegionPlan, next_rip};
 use super::helpers::{is_conditional_branch, plain_address_size};
 use super::lower::{ALU_CMP, named_register};
-use crate::cpu::decode::{CodeMode, Insn, NO_REG};
+use crate::cpu::decode::{CodeMode, Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::{SEG_FS, SEG_GS};
 
 const MODRM_MOD_REGISTER: u8 = 3;
@@ -20,6 +20,10 @@ const RCX_SHIFT_COUNT_FORMS: core::ops::RangeInclusive<u16> = 0xd0..=0xd3;
 const RDX: u8 = 2;
 const RSP: u8 = 4;
 const STACK_SLOT: i64 = 8;
+const GENERAL_REGISTER_BYTES: u8 = 8;
+/// `Insn::rep` of an F3 and of an F2 prefix.
+const REPE: u8 = 1;
+const REPNE: u8 = 2;
 
 /// The most bytes one probe is made for. A range that straddles two pages misses and its accesses
 /// probe one by one out of line, which costs more than never having merged them: that happens to
@@ -108,8 +112,16 @@ struct OperandAccess {
 /// What the lowerings that go through `Gen::load_operand` and `Gen::store_operand` access. A form
 /// missing here only ends up with a probe of its own.
 fn operand_access(insn: &Insn) -> Option<OperandAccess> {
-    if !insn.has_modrm || insn.md == MODRM_MOD_REGISTER || insn.lock {
+    if !insn.has_modrm || insn.md == MODRM_MOD_REGISTER || insn.lock || insn.evex {
         return None;
+    }
+    if insn.vex || insn.op >> 8 != 0 {
+        if let Some(access) = vector_access(insn) {
+            return Some(access);
+        }
+        if insn.vex {
+            return None;
+        }
     }
     let row = insn.reg & 7;
     let byte_or_operand = if insn.op & 1 == 0 { 1 } else { insn.opsize };
@@ -142,8 +154,86 @@ fn operand_access(insn: &Insn) -> Option<OperandAccess> {
     }
 }
 
+/// `operand_access` of the SSE and AVX moves and lane operations.
+fn vector_access(insn: &Insn) -> Option<OperandAccess> {
+    let whole = if insn.vex_l { 32 } else { 16 };
+    let general = if insn.opsize == 8 { 8 } else { 4 };
+    let scalar_or_whole = match insn.rep {
+        REPE => 4,
+        REPNE => 8,
+        _ => whole,
+    };
+    let (size, stores) = match insn.op & !VEX_OP_FLAG {
+        0x110 | 0x151 | 0x158..=0x15f => (scalar_or_whole, false),
+        0x111 => (scalar_or_whole, true),
+        0x112 | 0x116 => (8, false),
+        0x113 | 0x117 | 0x1d6 => (8, true),
+        0x128 | 0x154..=0x157 => (whole, false),
+        0x129 | 0x12b | 0x1e7 => (whole, true),
+        0x12e | 0x12f => (if insn.p66 { 8 } else { 4 }, false),
+        0x16e => (general, false),
+        0x17e if insn.rep == REPE => (8, false),
+        0x17e => (general, true),
+        // Without a prefix these are the MMX forms.
+        0x17f => (if insn.p66 || insn.rep != 0 { whole } else { 8 }, true),
+        0x160..=0x16d
+        | 0x16f
+        | 0x170
+        | 0x174..=0x176
+        | 0x1d4
+        | 0x1d8..=0x1df
+        | 0x1e0..=0x1ef
+        | 0x1f8..=0x1fe
+        | 0x200..=0x20b => (if insn.p66 || insn.rep != 0 { whole } else { 8 }, false),
+        _ => return None,
+    };
+    Some(OperandAccess {
+        size,
+        loads: !stores,
+        stores,
+    })
+}
+
+/// Vector instructions that write no general register.
+fn is_vector_only(insn: &Insn) -> bool {
+    match insn.op & !VEX_OP_FLAG {
+        0x110..=0x117
+        | 0x128..=0x12b
+        | 0x12e
+        | 0x12f
+        | 0x151..=0x177
+        | 0x17f
+        | 0x1c2
+        | 0x1c4
+        | 0x1c6
+        | 0x1d0..=0x1d6
+        | 0x1d8..=0x1ff
+        | 0x200..=0x2ef
+        | 0x300..=0x313 => true,
+        0x17e => insn.rep == REPE || insn.md != MODRM_MOD_REGISTER,
+        _ => false,
+    }
+}
+
 /// The guest general registers `insn` writes, as a mask, or `None` for one not listed.
 fn written_registers(insn: &Insn) -> Option<u16> {
+    if is_vector_only(insn) {
+        return Some(0);
+    }
+    if insn.evex {
+        return None;
+    }
+    if insn.vex {
+        return match insn.op & !VEX_OP_FLAG {
+            // andn, bzhi (and pdep, pext), shlx and the like, rorx
+            0x2f2 | 0x2f5 | 0x2f7 | 0x3f0 => Some(1 << insn.reg),
+            // the blsr group
+            0x2f3 => Some(1 << insn.vex_v),
+            // mulx
+            0x2f6 => Some(1 << insn.reg | 1 << insn.vex_v),
+            _ => None,
+        };
+    }
     let row = insn.reg & 7;
     let byte = insn.op & 1 == 0;
     let size = if byte { 1 } else { insn.opsize };
@@ -240,6 +330,10 @@ pub(super) struct Group {
     /// Displacements from the key of the first byte and of the last one.
     pub low: i64,
     pub high: i64,
+    /// The widest access of a general register, the first one of its size: its size and its
+    /// displacement. An ordered access needs a natural alignment, and the probe checks this
+    /// one's.
+    pub widest: (u8, i64),
     /// Some access that needs it is a store.
     pub stores: bool,
     /// How many accesses after the first are expected to use it, in units of 1 / `CERTAIN`.
@@ -259,6 +353,9 @@ impl Group {
             return false;
         }
         (self.low, self.high) = (low, high);
+        if size <= GENERAL_REGISTER_BYTES && size > self.widest.0 {
+            self.widest = (size, displacement);
+        }
         true
     }
 }
@@ -315,6 +412,11 @@ pub(super) fn plan(
     let mut group = Group {
         low: address.displacement,
         high: address.displacement.saturating_add(size as i64 - 1),
+        widest: if size <= GENERAL_REGISTER_BYTES {
+            (size, address.displacement)
+        } else {
+            (1, address.displacement)
+        },
         stores,
         reuse: 0,
     };
@@ -454,6 +556,7 @@ mod tests {
             Group {
                 low: 0,
                 high: 31,
+                widest: (8, 8),
                 stores: false,
                 reuse: 2 * CERTAIN
             }

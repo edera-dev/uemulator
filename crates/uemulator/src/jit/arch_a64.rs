@@ -9,7 +9,7 @@ use super::a64::{self, Asm, NOP_WORD};
 use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::emit::{
     CALL_TARGET, CARRY_STUB_RESULT, CPU, Gen, ICOUNT, PAGE_BASE, PINNED_RUNS, SAVED_OPERAND,
-    SAVED_RESULT, TLB_BASE, VALUE, host_has_lse, host_has_lse2, host_has_rcpc,
+    SAVED_RESULT, TLB_BASE, VALUE, host_has_lse, host_has_lse2, host_has_rcpc, host_has_rcpc2,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -919,6 +919,7 @@ pub(crate) fn compile_block(
     let mut generator = Gen::new(addr, addrs, insns);
     generator.ordered_memory = ordered;
     generator.rcpc = ordered && host_has_rcpc();
+    generator.rcpc2 = ordered && host_has_rcpc2();
     generator.lse2 = ordered && host_has_lse2();
     generator.lse = ordered && host_has_lse() && !exclusive_loops;
     generator.resolve = resolve;
