@@ -450,9 +450,9 @@ const DIRTYING: &[u8] = &[
     0x00, 0x00, 0x49, 0x81, 0xc7, 0x00, 0x10, 0x00, 0x00, 0x4c, 0x39, 0xcb, 0x0f, 0x82, 0xb1, 0xfe,
     0xff, 0xff, 0x49, 0xff, 0xc0, 0xe9, 0xa6, 0xfe, 0xff, 0xff,
 ];
-// The code page of `a_block_that_waits_while_its_page_is_remapped_goes_on_in_the_new_one`: waits for the others in a split lock and in a MOVDIR64B,
-// and after each reads `SEQUENCE` and then its page's own number, which must not be older. r13
-// counts the locks.
+// The code page of `a_block_that_waits_while_its_page_is_remapped_goes_on_in_the_new_one`: waits
+// for the others in a split lock and in a MOVDIR64B, and after each reads `SEQUENCE` and then its
+// page's own number, which must not be older. r13 counts the locks.
 // mov ecx, 8; 1: lock inc dword ptr [r14 + 0x3e]; inc r13; mov rdi, [0x600000]; mov edx,
 // 0x11111111; test dil, 1; jnz 2f; cmp rdi, [0x600080]; je 3f; mov eax, edi; shr eax, 1; and
 // eax, 1; inc eax; cmp eax, edx; je 2f; cmp rdi, [0x600000]; jne 2f; inc qword ptr [r14 + 8];
@@ -539,6 +539,9 @@ enum CodeCache {
     /// A segment is evicted for each new block.
     SmallSegments,
 }
+
+/// How often the page tables change with a roomy code cache.
+const CHANGES_MADE: u64 = 1500;
 
 const CODE_CACHES: [CodeCache; 3] = [
     CodeCache::Roomy,
@@ -657,10 +660,11 @@ fn change_page_tables(
     states: [State; 4],
     set_up_frames: impl Fn(&mut Cpu),
     flush: &[u8],
+    changes: u64,
     cache: CodeCache,
     jit: bool,
 ) -> ThreadRun {
-    let changes = cache.rounds(1500);
+    let changes = cache.rounds(changes);
     let run = run_threads_with(
         &changing(flush),
         1 + REMAPPERS,
@@ -742,7 +746,7 @@ const FLUSHES: [(&str, &[u8]); 2] = [("IPI", FLUSH_BY_IPI), ("INVLPGB", FLUSH_BY
 /// Goes on mapping the three pages to one physical page and then another, with each kind of
 /// flush, while `worker` runs with `code` (its `PLACEHOLDER`s the version of the page) in the
 /// third.
-fn remap_pages(worker: &[u8], code: &[u8], jit: bool) {
+fn remap_pages(worker: &[u8], code: &[u8], changes: u64, jit: bool) {
     let frame = |page: u64, version: u64| FRAMES + (2 * page + version) * PAGE;
     // The workers expect these versions of the three pages in `state`.
     let versions = |state: u64| [state & 1, state >> 1, state & 1];
@@ -777,7 +781,8 @@ fn remap_pages(worker: &[u8], code: &[u8], jit: bool) {
                 continue;
             }
             let what = format!("{name}, {cache:?}, jit {jit}");
-            let run = change_page_tables(worker, states(), set_up_frames, flush, cache, jit);
+            let run =
+                change_page_tables(worker, states(), set_up_frames, flush, changes, cache, jit);
             assert_page_tables_held(&run, cache, &what);
         }
     }
@@ -837,7 +842,7 @@ fn the_code_cache_is_emptied_while_others_keep_waiting_in_helpers() {
 /// its return ring.
 #[test]
 fn a_remapped_page_is_gone_from_other_vcpus_after_the_flush() {
-    stress(|jit| remap_pages(REMAPPED, CALLED, jit));
+    stress(|jit| remap_pages(REMAPPED, CALLED, CHANGES_MADE, jit));
 }
 
 /// A vCPU that waits for the others in the middle of a block, in a split lock or a MOVDIR64B,
@@ -845,7 +850,10 @@ fn a_remapped_page_is_gone_from_other_vcpus_after_the_flush() {
 /// page, not the rest of the block, and the instruction that waited has run exactly once.
 #[test]
 fn a_block_that_waits_while_its_page_is_remapped_goes_on_in_the_new_one() {
-    stress(|jit| remap_pages(CALLING_WAITING, WAITING, jit));
+    // Every wait stops all the vCPUs. On a loaded host under Rosetta that leaves some 17 changes a
+    // second, and the watchdog allows 30 seconds.
+    const FEWER_CHANGES: u64 = CHANGES_MADE / 10;
+    stress(|jit| remap_pages(CALLING_WAITING, WAITING, FEWER_CHANGES, jit));
 }
 
 /// The same with rights: writable to read-only to supervisor to nothing and back, for two pages
@@ -885,7 +893,7 @@ fn rights_taken_from_a_page_are_gone_from_other_vcpus_after_the_flush() {
         for (name, flush) in FLUSHES {
             let what = format!("{name}, jit {jit}");
             let cache = CodeCache::Roomy;
-            let run = change_page_tables(TRYING, states(), |_| {}, flush, cache, jit);
+            let run = change_page_tables(TRYING, states(), |_| {}, flush, CHANGES_MADE, cache, jit);
             assert_page_tables_held(&run, cache, &what);
         }
     });
