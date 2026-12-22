@@ -20,7 +20,8 @@ use super::native::{
 use super::transitions::{self, Transition};
 use crate::cpu::decode::Insn;
 use crate::cpu::flags::{
-    AF, ARITH, CF, LazyFlagsOp, OF, PF, RESERVED_ONE, SF, SZP_CF_OF_SRC_CF_BIT, ZF,
+    AF, ARITH, CF, HOST_COMPARE_EQUAL_BIT, HOST_COMPARE_LESS_BIT, HOST_COMPARE_UNORDERED_BIT,
+    LazyFlagsOp, OF, PF, RESERVED_ONE, SF, SZP_CF_OF_SRC_CF_BIT, ZF,
 };
 use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
 
@@ -146,6 +147,8 @@ const SAVE_X21: u32 = 88;
 const JUMP_CACHE_SLOT: u32 = 96;
 /// The validity table (`Jit::valid`), passed the same way.
 const VALID_SLOT: u32 = 104;
+/// Whether the host's floating point was armed when a memory thunk was called.
+const THUNK_ARMED_SLOT: u32 = 120;
 const SAVE_X19_X20: i32 = 16;
 const SAVE_X22_X23: i32 = 32;
 const SAVE_X24_X25: i32 = 48;
@@ -207,12 +210,15 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     assert!(asm.and_imm(PAGE_BASE, PAGE_BASE, !PAGE_OFFSET_MASK, true));
     reload_pinned(&mut asm);
     asm.br(1);
+    let arm_float = arm_float_stub(&mut asm);
+    let disarm = disarm_float(&mut asm);
     // Block exit with a helper status in x0 and the stopping instruction's index in x1: the
     // exit code is `status | retired << EXIT_COUNT_SHIFT`, where an instruction that
     // completed (`STATUS_EXIT_REQUESTED`) counts as retired and one that faulted does not.
     // Both store the pinned guest registers back first: the run loop reads `Cpu`.
     let exit_fail = asm.here();
     spill_pinned(&mut asm);
+    call_if_armed(&mut asm, disarm);
     asm.cmp_imm(0, STATUS_EXIT_REQUESTED as u32, true);
     asm.cinc_eq(1, 1);
     asm.lsl_imm(1, 1, EXIT_COUNT_SHIFT);
@@ -222,6 +228,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     // Normal block exit: x0 already holds the finished exit code.
     let exit_ok = asm.here();
     spill_pinned(&mut asm);
+    call_if_armed(&mut asm, disarm);
     asm.bind(restore);
     for (pair, register) in SAVED_VECTORS.into_iter().enumerate() {
         let offset = SAVE_VECTORS + 16 * pair as i32;
@@ -238,30 +245,50 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     let chain = chain_stub(&mut asm, exit_ok);
     let cross_page_check = cross_page_check(&mut asm);
     let addrs = Addrs {
-        exec: exec_stub(&mut asm),
+        exec: exec_stub(&mut asm, disarm),
+        arm_float,
         cond: {
-            let rust = helper_stub(&mut asm, helpers::helper_cond as *const () as usize as u64);
+            let rust = helper_stub(
+                &mut asm,
+                helpers::helper_cond as *const () as usize as u64,
+                None,
+            );
             flags_stub(&mut asm, FlagsStub::Condition, rust)
         },
         rotate_flags: helper_stub(
             &mut asm,
             helpers::helper_set_rotate_flags as *const () as usize as u64,
+            None,
         ),
         whole_vector: helper_stub(
             &mut asm,
             helpers::helper_whole_vector as *const () as usize as u64,
+            None,
         ),
         materialize_flags: {
             let rust = helper_stub(
                 &mut asm,
                 helpers::helper_materialize_flags as *const () as usize as u64,
+                None,
             );
             flags_stub(&mut asm, FlagsStub::Materialize, rust)
         },
         record_carry: record_carry_stub(&mut asm),
-        rdtsc: helper_stub(&mut asm, helpers::helper_rdtsc as *const () as usize as u64),
-        pause: helper_stub(&mut asm, helpers::helper_pause as *const () as usize as u64),
-        sti: helper_stub(&mut asm, helpers::helper_sti as *const () as usize as u64),
+        rdtsc: helper_stub(
+            &mut asm,
+            helpers::helper_rdtsc as *const () as usize as u64,
+            Some(disarm),
+        ),
+        pause: helper_stub(
+            &mut asm,
+            helpers::helper_pause as *const () as usize as u64,
+            Some(disarm),
+        ),
+        sti: helper_stub(
+            &mut asm,
+            helpers::helper_sti as *const () as usize as u64,
+            Some(disarm),
+        ),
         exit_ok,
         exit_fail,
         chain,
@@ -274,19 +301,153 @@ pub(crate) fn prologue(base: u64) -> Prologue {
                     signed: false,
                 },
                 exit_fail,
+                arm_float,
+                disarm,
             )
         }),
-        load_signed: [1u8, 2, 4]
-            .map(|size| thunk(&mut asm, Access::Load { size, signed: true }, exit_fail)),
-        load_stack: thunk(&mut asm, Access::LoadStack, exit_fail),
-        store: SIZES.map(|size| thunk(&mut asm, Access::Store { size }, exit_fail)),
-        store_stack: thunk(&mut asm, Access::StoreStack, exit_fail),
+        load_signed: [1u8, 2, 4].map(|size| {
+            thunk(
+                &mut asm,
+                Access::Load { size, signed: true },
+                exit_fail,
+                arm_float,
+                disarm,
+            )
+        }),
+        load_stack: thunk(&mut asm, Access::LoadStack, exit_fail, arm_float, disarm),
+        store: SIZES.map(|size| {
+            thunk(
+                &mut asm,
+                Access::Store { size },
+                exit_fail,
+                arm_float,
+                disarm,
+            )
+        }),
+        store_stack: thunk(&mut asm, Access::StoreStack, exit_fail, arm_float, disarm),
     };
     asm.finish();
     Prologue {
         code: bytes(&asm.code),
         addrs,
     }
+}
+
+const HOST_FLOAT_ARMED_OFFSET: u32 = offset_of!(Cpu, host_float_armed) as u32;
+const HOST_FPCR_OFFSET: u32 = offset_of!(Cpu, host_fpcr) as u32;
+const MXCSR_OFFSET: u32 = offset_of!(Cpu, mxcsr) as u32;
+
+/// Whether the blocks of code tag `tag` run on the host's floating point unchecked.
+pub(crate) fn host_float_blocks(tag: u64) -> bool {
+    Cpu::host_float_blocks(tag)
+}
+
+/// `flags` (FPSR's cumulative exception flags) as MXCSR's, into `mxcsr_flags`. Clobbers `temp`.
+fn exception_flags(asm: &mut Asm, mxcsr_flags: u32, flags: u32, temp: u32) {
+    /// Invalid is bit 0 of both. FPSR has divide-by-zero, overflow, underflow and inexact in
+    /// bits 1 to 4, MXCSR in 2 to 5, with denormal operand (FPSR bit 7) in bit 1.
+    const FPSR_DIVIDE_BY_ZERO_BIT: u32 = 1;
+    const FPSR_INPUT_DENORMAL_BIT: u32 = 7;
+    const MXCSR_DENORMAL_BIT: u32 = 1;
+    const MXCSR_DIVIDE_BY_ZERO_BIT: u32 = 2;
+    const CONSECUTIVE_FLAGS: u32 = 4;
+    assert!(asm.and_imm(mxcsr_flags, flags, 1, false));
+    asm.lsr_imm(temp, flags, FPSR_DIVIDE_BY_ZERO_BIT);
+    asm.bfi(
+        mxcsr_flags,
+        temp,
+        MXCSR_DIVIDE_BY_ZERO_BIT,
+        CONSECUTIVE_FLAGS,
+        true,
+    );
+    asm.lsr_imm(temp, flags, FPSR_INPUT_DENORMAL_BIT);
+    asm.bfi(mxcsr_flags, temp, MXCSR_DENORMAL_BIT, 1, true);
+}
+
+/// Arms the host's floating point for the guest: FPCR takes the guest's rounding mode, DAZ and
+/// FTZ and FEAT_AFP's x86 behavior, and FPSR starts to collect the guest's exception flags
+/// (`emit/host_float.rs` has what that makes of the host's instructions). `disarm_float` undoes it
+/// and brings the flags home into `Cpu::mxcsr`.
+///
+/// Blocks arm at their first float instruction and leave it armed for the next block, because
+/// writing FPCR costs some 8 ns on an M5, clearing FPSR 10, and reading either 0.2 to 2.
+/// **No Rust code runs while it is armed**: Rust assumes the default FPCR, its own arithmetic
+/// would raise the guest's flags, and whatever looks at `Cpu::mxcsr` would miss those not brought
+/// home. So every way from a block into Rust disarms first: both exit stubs, the stubs of
+/// `helper_exec` and the clock helpers, and the memory thunks, which arm again. The exceptions are
+/// the stubs `helper_stub` makes without `disarm` (conditions, flag records and
+/// `helper_whole_vector`): integer code only, that neither reads MXCSR nor calls out. Keep them
+/// so. FPSR may hold flags of host code from before; those MXCSR has anyway need no clearing,
+/// which after a program's first few operations is all of them.
+///
+/// Uses x2..x6 and leaves NZCV alone: x7 and x16 may hold a block's translations
+/// (`emit::TRANSLATION_HOSTS`), which outlive it.
+fn arm_float_stub(asm: &mut Asm) -> Stub {
+    /// FPCR.AH and FPCR.NEP: x86's choice of NaN, tininess after rounding, flush rules and
+    /// min/max; and a scalar result keeps the elements above it.
+    const FPCR_ALTERNATE_HANDLING: u64 = 1 << 1;
+    const FPCR_PRESERVE_ELEMENTS: u64 = 1 << 2;
+    /// MXCSR.DAZ is FPCR.FIZ (bit 0) and MXCSR.FTZ is FPCR.FZ. RC counts nearest, down, up,
+    /// zero and RMode nearest, up, down, zero: the same two bits the other way around.
+    const MXCSR_DAZ_BIT: u32 = 6;
+    const MXCSR_ROUNDING_BIT: u32 = 13;
+    const MXCSR_FTZ_BIT: u32 = 15;
+    const FPCR_ROUNDING_BIT: u32 = 22;
+    const FPCR_FTZ_BIT: u32 = 24;
+    let (mxcsr, control, temp, flags, raised) = (2, 3, 4, 5, 6);
+    let start = asm.here();
+    asm.ldr_w(mxcsr, CPU, MXCSR_OFFSET);
+    asm.mrs_fpsr(flags);
+    exception_flags(asm, raised, flags, temp);
+    asm.orr(raised, raised, mxcsr, false);
+    asm.eor(raised, raised, mxcsr, false);
+    let clean = asm.label();
+    asm.cbz(raised, clean, false);
+    asm.msr_fpsr(a64::XZR);
+    asm.bind(clean);
+    asm.mrs_fpcr(temp);
+    asm.str(temp, CPU, HOST_FPCR_OFFSET);
+    asm.mov_imm(control, FPCR_ALTERNATE_HANDLING | FPCR_PRESERVE_ELEMENTS);
+    asm.lsr_imm(temp, mxcsr, MXCSR_DAZ_BIT);
+    asm.bfi(control, temp, 0, 1, true);
+    asm.lsr_imm(temp, mxcsr, MXCSR_FTZ_BIT);
+    asm.bfi(control, temp, FPCR_FTZ_BIT, 1, true);
+    asm.lsr_imm(temp, mxcsr, MXCSR_ROUNDING_BIT);
+    asm.bfi(control, temp, FPCR_ROUNDING_BIT + 1, 1, true);
+    asm.lsr_imm(temp, temp, 1);
+    asm.bfi(control, temp, FPCR_ROUNDING_BIT, 1, true);
+    asm.msr_fpcr(control);
+    asm.mov_imm(temp, 1);
+    asm.strb(temp, CPU, HOST_FLOAT_ARMED_OFFSET);
+    asm.ret();
+    Stub(start)
+}
+
+/// The subroutine that ends what `arm_float_stub` began. Uses x8..x11 and leaves NZCV alone: for
+/// after `spill_pinned`, with the helper's arguments in x0..x7.
+fn disarm_float(asm: &mut Asm) -> u64 {
+    let (flags, raised, temp, mxcsr) = (8, 9, 10, 11);
+    let start = asm.here();
+    asm.mrs_fpsr(flags);
+    exception_flags(asm, raised, flags, temp);
+    asm.ldr_w(mxcsr, CPU, MXCSR_OFFSET);
+    asm.orr(mxcsr, mxcsr, raised, false);
+    asm.str_w(mxcsr, CPU, MXCSR_OFFSET);
+    asm.ldr(temp, CPU, HOST_FPCR_OFFSET);
+    asm.msr_fpcr(temp);
+    asm.strb(a64::XZR, CPU, HOST_FLOAT_ARMED_OFFSET);
+    asm.ret();
+    start
+}
+
+/// Calls `disarm_float` if there is anything to disarm. Clobbers x30 and x8..x11.
+fn call_if_armed(asm: &mut Asm, disarm: u64) {
+    const ARMED: u32 = 8;
+    let skip = asm.label();
+    asm.ldrb(ARMED, CPU, HOST_FLOAT_ARMED_OFFSET);
+    asm.cbz(ARMED, skip, false);
+    asm.bl_stub(disarm);
+    asm.bind(skip);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -299,7 +460,8 @@ enum FlagsStub {
 }
 
 /// `flags::compute` in machine code for the lazy records a block leaves most (Eflags, Add, Sub,
-/// Logic, Inc, Dec, SzpCfOf at any width), so a condition the host flags no longer hold (a jcc
+/// Logic, Inc, Dec, SzpCfOf at any width, HostCompare), so a condition the host flags no longer
+/// hold (a jcc
 /// starting a block, one after a memory access, one after `bt`) and the materializing of
 /// bt/pushf/adcx cost a few dozen instructions instead of a Rust call: the stub touches only x0,
 /// x2..x7 and x16, so the pinned guest registers stay where they are. Adc and Sbb records tail-jump
@@ -368,12 +530,25 @@ fn flags_stub(asm: &mut Asm, kind: FlagsStub, rust: Stub) -> Stub {
     asm.b_cond(a64::EQ, inc);
     asm.cmp_imm(op, LazyFlagsOp::Dec as u32, false);
     asm.b_cond(a64::EQ, dec);
+    let host_compare = asm.label();
+    asm.cmp_imm(op, LazyFlagsOp::HostCompare as u32, false);
+    asm.b_cond(a64::EQ, host_compare);
     asm.cmp_imm(op, LazyFlagsOp::SzpCfOf as u32, false);
     asm.b_cond(a64::NE, fallback);
     // SzpCfOf: CF and OF are bits 0 and 1 of `lazy_src`, AF clear.
     asm.bfi(flags, source, CF.trailing_zeros(), 1, true);
     asm.lsr_imm(temp, source, 1);
     asm.bfi(flags, temp, OF.trailing_zeros(), 1, true);
+    asm.b(done);
+    asm.bind(host_compare);
+    asm.ubfx(temp, result, HOST_COMPARE_UNORDERED_BIT, 1, true);
+    asm.ubfx(op, result, HOST_COMPARE_LESS_BIT, 1, true);
+    asm.orr(op, op, temp, true);
+    asm.ubfx(source, result, HOST_COMPARE_EQUAL_BIT, 1, true);
+    asm.orr(source, source, temp, true);
+    asm.lsl_imm(flags, temp, PF.trailing_zeros());
+    asm.bfi(flags, op, CF.trailing_zeros(), 1, true);
+    asm.bfi(flags, source, ZF.trailing_zeros(), 1, true);
     asm.b(done);
     // Add, Sub, Inc and Dec: `a` (the first operand) is recovered from the result and `b`; the
     // carry is an unsigned compare of the aligned values, OF the sign of the aligned operands'
@@ -513,7 +688,8 @@ fn record_carry_stub(asm: &mut Asm) -> Stub {
     const _: () = assert!(CF == 1 && SZP_CF_OF_SRC_CF_BIT == 0);
     let (op, result, temp, source) = (0, 1, 2, 3);
     let start = asm.here();
-    let (kept, eflags, logic, adding, compare, done) = (
+    let (kept, eflags, logic, host_compare, adding, compare, done) = (
+        asm.label(),
         asm.label(),
         asm.label(),
         asm.label(),
@@ -530,6 +706,9 @@ fn record_carry_stub(asm: &mut Asm) -> Stub {
     asm.cbz(op, eflags, false);
     asm.cmp_imm(op, LazyFlagsOp::Logic as u32, false);
     asm.b_cond(a64::EQ, logic);
+    asm.cmp_imm(op, LazyFlagsOp::HostCompare as u32, false);
+    asm.b_cond(a64::EQ, host_compare);
+    asm.cmp_imm(op, LazyFlagsOp::Logic as u32, false);
     asm.b_cond(a64::HI, kept);
     asm.ldr(result, CPU, LAZY_DST);
     asm.cmp_imm(op, LazyFlagsOp::Sub as u32, false);
@@ -559,6 +738,12 @@ fn record_carry_stub(asm: &mut Asm) -> Stub {
     asm.bind(logic);
     asm.mov_imm(source, 0);
     asm.b(done);
+    asm.bind(host_compare);
+    asm.ldr(result, CPU, LAZY_DST);
+    asm.ubfx(source, result, HOST_COMPARE_LESS_BIT, 1, true);
+    asm.ubfx(result, result, HOST_COMPARE_UNORDERED_BIT, 1, true);
+    asm.orr(source, source, result, true);
+    asm.b(done);
     asm.bind(eflags);
     asm.ldr(source, CPU, EFLAGS);
     // Inc, Dec and SzpCfOf keep CF in bit 0 of their source.
@@ -580,11 +765,15 @@ const SIZES: [u8; 4] = [1, 2, 4, 8];
 /// A stub that calls a Rust helper with the block's x0..x7 as arguments, so a block reaches it
 /// with a one-instruction `bl` instead of materializing a 64-bit address, and spills and reloads
 /// the pinned guest registers around it (see `Stub`). The return address waits in
-/// `STUB_RETURN_SLOT`.
-fn helper_stub(asm: &mut Asm, helper: u64) -> Stub {
+/// `STUB_RETURN_SLOT`. With `disarm` (`disarm_float`) the block has to arm the host's floating
+/// point again after the call; without it the helper is one that `arm_float_stub` names.
+fn helper_stub(asm: &mut Asm, helper: u64, disarm: Option<u64>) -> Stub {
     let start = asm.here();
     asm.str(LINK_REGISTER, a64::SP, STUB_RETURN_SLOT);
     spill_pinned(asm);
+    if let Some(disarm) = disarm {
+        call_if_armed(asm, disarm);
+    }
     asm.mov_imm(CALL_TARGET, helper);
     asm.blr(CALL_TARGET);
     reload_pinned(asm);
@@ -595,11 +784,15 @@ fn helper_stub(asm: &mut Asm, helper: u64) -> Stub {
 
 /// `helper_exec_pair(cpu, pair, page_base)`: the pair holds the instruction's page offset, and the
 /// helper needs the page base to turn it into its `rip` (see `PAGE_BASE`).
-fn exec_stub(asm: &mut Asm) -> Stub {
+fn exec_stub(asm: &mut Asm, disarm: u64) -> Stub {
     const PAGE_BASE_ARGUMENT: u32 = 2;
     let start = asm.here();
     asm.mov(PAGE_BASE_ARGUMENT, PAGE_BASE);
-    let call = helper_stub(asm, helpers::helper_exec_pair as *const () as usize as u64);
+    let call = helper_stub(
+        asm,
+        helpers::helper_exec_pair as *const () as usize as u64,
+        Some(disarm),
+    );
     debug_assert_eq!(call.address(), start + 4);
     Stub(start)
 }
@@ -621,7 +814,10 @@ enum Access {
 /// block with the loaded value in x16. If the helper reports an exception the thunk leaves the
 /// block through `exit_fail` instead, with the status and the instruction's index. All of that
 /// used to be emitted per access, which made blocks several times bigger.
-fn thunk(asm: &mut Asm, access: Access, exit_fail: u64) -> Stub {
+///
+/// The host's floating point is disarmed for the helper, which may run a device, and armed again
+/// for the block if it was, since the block's code after a memory access goes on assuming it.
+fn thunk(asm: &mut Asm, access: Access, exit_fail: u64, arm_float: Stub, disarm: u64) -> Stub {
     const LOAD_STATUS: u32 = 1;
     /// Free from the store of the return address to its reload.
     const TEMPORARY: u32 = LINK_REGISTER;
@@ -637,6 +833,8 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64) -> Stub {
     asm.ldr(TEMPORARY, SLOW_INFO, 8);
     asm.add_imm(TEMPORARY, TEMPORARY, 1, true);
     asm.str(TEMPORARY, CPU, offset_of!(Cpu, slow_access_insn) as u32);
+    asm.ldrb(TEMPORARY, CPU, HOST_FLOAT_ARMED_OFFSET);
+    asm.str(TEMPORARY, a64::SP, THUNK_ARMED_SLOT);
     let fail = asm.label();
     let (helper, size, is_load) = match access {
         Access::Load { size, .. } => (
@@ -668,6 +866,7 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64) -> Stub {
         asm.ldr(3, SLOW_INFO, 0);
         asm.add(3, 3, PAGE_BASE, true);
         spill_pinned(asm);
+        call_if_armed(asm, disarm);
         asm.mov_imm(CALL_TARGET, helper);
         asm.blr(CALL_TARGET);
         // Before the status check: the fail path's exit stub stores them again, and a nested
@@ -695,11 +894,18 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64) -> Stub {
         asm.add(4, 4, PAGE_BASE, true);
         asm.mov(0, CPU);
         spill_pinned(asm);
+        call_if_armed(asm, disarm);
         asm.mov_imm(CALL_TARGET, helper);
         asm.blr(CALL_TARGET);
         reload_pinned(asm);
         asm.cbnz(0, fail, true);
     }
+    // Before the registers below come back, which it uses; a loaded value in x16 it leaves alone.
+    let stays_disarmed = asm.label();
+    asm.ldr(TEMPORARY, a64::SP, THUNK_ARMED_SLOT);
+    asm.cbz(TEMPORARY, stays_disarmed, false);
+    asm.bl_stub(arm_float.address());
+    asm.bind(stays_disarmed);
     asm.ldp_off(ADDRESS, TEMPORARY, a64::SP, THUNK_ADDRESS_SLOT as i32);
     asm.msr_nzcv(TEMPORARY);
     asm.ldp_off(0, 1, a64::SP, THUNK_X0_X1);
@@ -924,7 +1130,8 @@ std::thread_local! {
 /// branches to the exit stubs). `exclusive_loops` keeps locked read-modify-writes as exclusive
 /// load/store loops on a host with LSE atomics: a test knob, so both lowerings run against the
 /// interpreter on such a host. `shadow_stack`: the block runs only while one is in use, and
-/// otherwise only while none is (`Cpu::code_tag`).
+/// otherwise only while none is (`Cpu::code_tag`). `host_float`:
+/// `host_float_blocks` of the block's code tag.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_block(
     addr: u64,
@@ -935,6 +1142,7 @@ pub(crate) fn compile_block(
     ordered: bool,
     exclusive_loops: bool,
     shadow_stack: bool,
+    host_float: bool,
     resolve: ResolveTarget,
 ) -> CompiledBlock {
     let compile = |far_test_branches: bool| {
@@ -946,6 +1154,7 @@ pub(crate) fn compile_block(
         generator.lse2 = ordered && host_has_lse2();
         generator.lse = ordered && host_has_lse() && !exclusive_loops;
         generator.shadow_stack = shadow_stack;
+        generator.host_float = host_float;
         generator.resolve = resolve;
         #[cfg(jit_profile)]
         {
@@ -1015,6 +1224,7 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     for table in [&addrs.load[..], &addrs.load_signed[..], &addrs.store[..]] {
         symbols.extend(table.iter().map(|stub| stub.address()));
     }
+    symbols.push(addrs.arm_float.address());
     symbols
 }
 
@@ -1134,7 +1344,18 @@ mod tests {
         let mut harness = crate::testkit::Harness::new(&[]);
         let cpu = &mut harness.cpu;
         let mut checked = 0;
-        for op in [Eflags, Add, Adc, Sub, Sbb, Logic, Inc, Dec, SzpCfOf] {
+        for op in [
+            Eflags,
+            Add,
+            Adc,
+            Sub,
+            Sbb,
+            Logic,
+            Inc,
+            Dec,
+            SzpCfOf,
+            HostCompare,
+        ] {
             for size in [1u8, 2, 4, 8] {
                 for dst in VALUES {
                     for src in VALUES {
@@ -1181,7 +1402,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 7 * 4 * VALUES.len() * VALUES.len());
+        assert_eq!(checked, 8 * 4 * VALUES.len() * VALUES.len());
     }
 
     #[test]
@@ -1237,7 +1458,18 @@ mod tests {
             unsafe { core::mem::transmute(memory.base() as usize) };
         let mut harness = crate::testkit::Harness::new(&[]);
         let cpu = &mut harness.cpu;
-        for op in [Eflags, Add, Adc, Sub, Sbb, Logic, Inc, Dec, SzpCfOf] {
+        for op in [
+            Eflags,
+            Add,
+            Adc,
+            Sub,
+            Sbb,
+            Logic,
+            Inc,
+            Dec,
+            SzpCfOf,
+            HostCompare,
+        ] {
             for size in [1u8, 2, 4, 8] {
                 for dst in VALUES {
                     for src in VALUES {

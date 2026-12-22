@@ -134,18 +134,19 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
 /// JIT mode the block was compiled for (a segment load, a far transfer, a mode switch). Every
 /// instruction that can do that ends the block (`ends_block`) and returns to the run loop, which
 /// looks the next block up under the new mode; this is the safety net for one that was missed,
-/// and tests panic on it so the list gets fixed. 64-bit blocks need no net: the instructions
-/// that leave 64-bit mode have always ended blocks.
+/// and tests panic on it so the list gets fixed. 64-bit blocks need no net for that: the
+/// instructions that leave 64-bit mode have always ended blocks. In either mode ldmxcsr, fxrstor
+/// and xrstor end the block here when they change what `Cpu::code_tag` says of MXCSR.
 fn left_jit_mode(cpu: &Cpu, insn: &Insn) -> bool {
     if insn.mode == CodeMode::Long64 {
-        return false;
+        return cpu.left_float_blocks();
     }
     let left = cpu.jit_mode() != Some(JitMode::from_code_tag(cpu.jit_code_tag));
     #[cfg(test)]
     if left && !ends_block(insn) {
         panic!("{insn:?} left the JIT mode without ending its block");
     }
-    left
+    left || cpu.left_float_blocks()
 }
 
 /// `helper_exec` as the aarch64 blocks call it: `pair` is the `[*const Insn, page offset]`

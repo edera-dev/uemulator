@@ -657,6 +657,14 @@ pub(crate) struct Cpu {
     /// A byte the generated code reads with one load, rather than CR4, CPL and U_CET/S_CET.
     #[snapshot(skip)]
     pub shadow_stack_on: bool,
+    /// Generated code has put the guest's floating-point mode in the host's FPCR and lets FPSR
+    /// collect the guest's exception flags (`jit/arch_a64.rs`, `host_float_stubs`): `mxcsr` lacks
+    /// the flags raised since. Never set while Rust runs, except in the few helpers named there.
+    #[snapshot(skip)]
+    pub host_float_armed: bool,
+    /// The host's own FPCR, to put back when `host_float_armed` goes.
+    #[snapshot(skip)]
+    pub host_fpcr: u64,
     /// Instructions the JIT already added to `icount` in the middle of a block, before
     /// rdtsc/port I/O, so those read an up-to-date clock. `step_block` subtracts it from the
     /// block's total.
@@ -681,6 +689,10 @@ pub(crate) struct Cpu {
     /// asks `may_chain`.
     #[snapshot(skip)]
     pub jit_code_tag: u64,
+    /// Test knob: the blocks a host without FEAT_AFP runs, on one that has it.
+    #[cfg(test)]
+    #[snapshot(skip)]
+    pub test_guarded_float: bool,
     /// `ram_base - jit_code_tag`, wrapping: what the chain stubs subtract from a host address to
     /// get the tagged physical address their jump cache entries hold. The tag sits far above any
     /// physical address, so subtracting it is ORing it in, and the stub pays nothing for modes.
@@ -1379,11 +1391,15 @@ impl Cpu {
             pause_count: 0,
             in_exclusive: false,
             block_exit_requested: false,
+            #[cfg(test)]
+            test_guarded_float: false,
             jit_code_tag: 0,
             #[cfg(all(feature = "jit", target_arch = "aarch64"))]
             return_ring: 0,
             chain_phys_bias: 0,
             shadow_stack_on: false,
+            host_float_armed: false,
+            host_fpcr: 0,
             prepaid_icount: 0,
             region_skipped: 0,
             slow_access_insn: 0,

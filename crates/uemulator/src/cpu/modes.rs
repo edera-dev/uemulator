@@ -46,6 +46,12 @@ const FLAT32_CODE_TAG: u64 = 1 << 62;
     allow(dead_code)
 )]
 pub(crate) const SHADOW_STACK_CODE_TAG: u64 = 1 << 61;
+/// With the same constraints, on hosts whose floating point can stand in for the guest's
+/// (`jit::host_has_afp`): MXCSR unmasks an exception. Those blocks check every operation before
+/// they commit it, as on other hosts, because the host only collects flags and could not fault at
+/// the instruction. The blocks without it never look at the masks.
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+const GUARDED_FLOAT_CODE_TAG: u64 = 1 << 60;
 /// The limit of a flat segment (4 GiB with the granularity bit).
 const FLAT_LIMIT: u32 = 0xffff_ffff;
 
@@ -116,6 +122,41 @@ impl Cpu {
         }
     }
 
+    /// `code_tag`'s part for floating point.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    fn float_code_tag(&self) -> u64 {
+        const EXCEPTION_MASKS: u32 = 0x1f80;
+        #[cfg(test)]
+        if self.test_guarded_float {
+            return GUARDED_FLOAT_CODE_TAG;
+        }
+        if self.mxcsr & EXCEPTION_MASKS != EXCEPTION_MASKS && crate::jit::host_has_afp() {
+            GUARDED_FLOAT_CODE_TAG
+        } else {
+            0
+        }
+    }
+
+    #[cfg(not(all(feature = "jit", target_arch = "aarch64")))]
+    fn float_code_tag(&self) -> u64 {
+        0
+    }
+
+    /// Whether the running chain's blocks are for exception masks that MXCSR no longer has.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn left_float_blocks(&self) -> bool {
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        return self.float_code_tag() != self.jit_code_tag & GUARDED_FLOAT_CODE_TAG;
+        #[cfg(not(all(feature = "jit", target_arch = "aarch64")))]
+        false
+    }
+
+    /// Whether blocks with code tag `tag` run on the host's own floating point.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    pub(crate) fn host_float_blocks(tag: u64) -> bool {
+        tag & GUARDED_FLOAT_CODE_TAG == 0 && crate::jit::host_has_afp()
+    }
+
     /// The mode the JIT can compile the code at CS:rip in, or `None` for the interpreter. Asked
     /// before every block (`uses_jit`), so it must stay cheap.
     pub(crate) fn jit_mode(&self) -> Option<JitMode> {
@@ -147,14 +188,15 @@ impl Cpu {
 
     /// What goes into the key of a block compiled for the code about to run (`jit/blocks.rs`,
     /// `BlockKey`), 0 if the JIT does not compile it: the mode's tag and, on aarch64, whether a
-    /// shadow stack is in use, so near calls and returns there test nothing at run time. The
-    /// other generators test `Cpu::shadow_stack_on` instead.
+    /// shadow stack is in use, so near calls and returns there test nothing at run time, and
+    /// whether MXCSR unmasks an exception (`GUARDED_FLOAT_CODE_TAG`). The other generators test
+    /// `Cpu::shadow_stack_on` instead.
     #[cfg_attr(
         not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))),
         allow(dead_code)
     )]
     pub(crate) fn code_tag(&self) -> u64 {
-        let mode = self.jit_mode().map_or(0, JitMode::code_tag);
+        let mode = self.jit_mode().map_or(0, JitMode::code_tag) | self.float_code_tag();
         if cfg!(target_arch = "aarch64") && self.shadow_stack_active() {
             mode | SHADOW_STACK_CODE_TAG
         } else {

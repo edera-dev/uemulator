@@ -1036,6 +1036,78 @@ fn code_rewritten_while_another_vcpu_translates_it_never_runs_stale() {
     });
 }
 
+/// Per vCPU, for `FLOAT_SUM`: MXCSR, the first term, the step, then the sum and MXCSR after.
+const FLOAT_AREAS: u64 = STALE_DATA + 0x100;
+const FLOAT_AREA_BYTES: u64 = 0x40;
+const FLOAT_CPUS: usize = 4;
+
+// Every vCPU, rbx its area:
+//   ldmxcsr [rbx]; movsd xmm1, [rbx+8]; movsd xmm2, [rbx+16]; mov ecx, 100000
+// top: addsd xmm1, xmm2; dec ecx; jnz top
+//   movsd [rbx+24], xmm1; stmxcsr [rbx+32]; lock inc dword [EXITED]
+// wait: pause; cmp dword [EXITED], 4; jne wait; cli; hlt
+const FLOAT_SUM: [u8; 57] = [
+    0x0f, 0xae, 0x13, 0xf2, 0x0f, 0x10, 0x4b, 0x08, 0xf2, 0x0f, 0x10, 0x53, 0x10, 0xb9, 0xa0, 0x86,
+    0x01, 0x00, 0xf2, 0x0f, 0x58, 0xca, 0xff, 0xc9, 0x75, 0xf8, 0xf2, 0x0f, 0x11, 0x4b, 0x18, 0x0f,
+    0xae, 0x5b, 0x20, 0xf0, 0xff, 0x04, 0x25, 0x18, 0x00, 0x40, 0x00, 0xf3, 0x90, 0x83, 0x3c, 0x25,
+    0x18, 0x00, 0x40, 0x00, 0x04, 0x75, 0xf4, 0xfa, 0xf4,
+];
+
+/// The host's floating-point mode belongs to a host thread, and the blocks to all vCPUs: each
+/// keeps its own rounding and flags, one of them with an exception unmasked, which has blocks of
+/// its own (`Cpu::code_tag`).
+#[test]
+fn every_vcpu_adds_in_its_own_rounding_mode() {
+    const MXCSR_RESET: u32 = 0x1f80;
+    const MXCSR_INVALID_MASK: u32 = 1 << 7;
+    const MXCSR_PRECISION: u32 = 1 << 5;
+    const MXCSR_ROUNDING_SHIFT: u32 = 13;
+    let area = |cpu: usize| FLOAT_AREAS + cpu as u64 * FLOAT_AREA_BYTES;
+    let mxcsr = |cpu: usize| match cpu {
+        0 => MXCSR_RESET & !MXCSR_INVALID_MASK,
+        _ => MXCSR_RESET | (cpu as u32) << MXCSR_ROUNDING_SHIFT,
+    };
+    let sums = std::cell::RefCell::new(Vec::new());
+    both_engines(|jit| {
+        let run = run_threads_with(
+            &FLOAT_SUM,
+            FLOAT_CPUS,
+            jit,
+            |cpu| {
+                cpu.cr4 |= crate::cpu::sys::CR4_OSFXSR;
+                for index in 0..FLOAT_CPUS {
+                    place(cpu, area(index), &mxcsr(index).to_le_bytes());
+                    place(cpu, area(index) + 8, &1f64.to_le_bytes());
+                    place(cpu, area(index) + 16, &0.1f64.to_le_bytes());
+                }
+                cpu.gpr[3] = area(0);
+            },
+            |cpus| {
+                let (bsp, others) = cpus.split_first_mut().unwrap();
+                for (index, worker) in others.iter_mut().enumerate() {
+                    let stack = STALE_WORKER_STACKS + (index as u64 + 1) * STALE_WORKER_STACK_BYTES;
+                    start_in_long_mode(worker, bsp, bsp.rip, stack);
+                    worker.gpr[3] = area(index + 1);
+                }
+            },
+        );
+        assert_thread_shutdown(&run);
+        for index in 0..FLOAT_CPUS {
+            assert_eq!(
+                run.read_u32(area(index) + 32),
+                mxcsr(index) | MXCSR_PRECISION,
+                "vCPU {index}, jit {jit}"
+            );
+        }
+        let sum = |index| f64::from_bits(run.read_u64(area(index) + 24));
+        sums.borrow_mut().push([0, 1, 2, 3].map(sum));
+    });
+    let sums = sums.into_inner();
+    let [nearest, down, up, zero] = sums[0];
+    assert!(down < nearest && nearest < up && zero == down, "{sums:?}");
+    assert!(sums.iter().all(|engine| engine == &sums[0]), "{sums:?}");
+}
+
 const FLUSH_COUNTER: u64 = STALE_DATA + 0x20;
 const FLUSH_ITERATIONS: u32 = 3000;
 /// Blocks the cache may hold in `a_full_code_cache_is_flushed_under_vcpus_that_keep_running`:

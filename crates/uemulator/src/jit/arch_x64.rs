@@ -474,10 +474,16 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     symbols
 }
 
+/// Whether the blocks of a code tag run on the host's floating point unchecked: aarch64 only.
+pub(crate) fn host_float_blocks(_tag: u64) -> bool {
+    false
+}
+
 /// Generates host code for one block placed at `addr`, which must be its final address
 /// (`jmp_abs` encodes displacements relative to it). Returns the code and the number of
 /// instructions lowered inline. `insns` must outlive the code, which points into it.
-/// `exclusive_loops` is the aarch64 generator's; locked instructions here are the host's own.
+/// `exclusive_loops` and `host_float` are the aarch64 generator's; locked instructions here are
+/// the host's own.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_block(
     addr: u64,
@@ -488,6 +494,7 @@ pub(crate) fn compile_block(
     ordered: bool,
     _exclusive_loops: bool,
     _shadow_stack: bool,
+    _host_float: bool,
     resolve: ResolveTarget,
 ) -> CompiledBlock {
     let mut generator = Gen::new(addr, addrs, insns);

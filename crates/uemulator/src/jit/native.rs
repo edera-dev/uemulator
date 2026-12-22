@@ -1256,12 +1256,14 @@ impl Jit {
             guest,
         };
         // The persistent cache finds blocks by their bytes alone, which mean something else in
-        // another mode: only 64-bit blocks go through it (`docs/plans/42-legacy-jit.md`).
-        let long_mode = JitMode::from_code_tag(tag) == JitMode::Long64;
+        // another mode: only 64-bit blocks go through it (`docs/plans/42-legacy-jit.md`), and of
+        // those not the ones for unmasked floating-point exceptions, which are rare.
+        let persists = tag & !SHADOW_STACK_CODE_TAG == 0;
+        let host_float = arch::host_float_blocks(tag);
         let persistent = state
             .persistent
             .clone()
-            .filter(|_| !crosses_page && long_mode && !cfg!(jit_profile));
+            .filter(|_| !crosses_page && persists && !cfg!(jit_profile));
         let base = shared.exec_mem.base();
         let reused = persistent.as_ref().and_then(|cache| {
             // The entry's code was compiled at an address with this remainder (`PLACEMENT_ALIGN`).
@@ -1293,6 +1295,7 @@ impl Jit {
                     ordered,
                     exclusive_loops,
                     shadow_stack,
+                    host_float,
                     resolve,
                 );
                 let record = || {
@@ -1330,7 +1333,7 @@ impl Jit {
                         &insns,
                         &insn_rips,
                         end_rip,
-                        (ordered, exclusive_loops, shadow_stack),
+                        (ordered, exclusive_loops, shadow_stack, host_float),
                         resolve,
                         &compiled,
                         record(),
@@ -1525,7 +1528,7 @@ fn check_relocations(
     insns: &[Insn],
     insn_rips: &[u64],
     end_rip: u64,
-    (ordered, exclusive_loops, shadow_stack): (bool, bool, bool),
+    (ordered, exclusive_loops, shadow_stack, host_float): (bool, bool, bool, bool),
     resolve: ResolveTarget,
     compiled: &CompiledBlock,
     record: Option<persist::Record>,
@@ -1549,6 +1552,7 @@ fn check_relocations(
         ordered,
         exclusive_loops,
         shadow_stack,
+        host_float,
         resolve,
     );
     let relocated = record
@@ -2323,6 +2327,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &|_| None,
         );
         let written =
@@ -2358,6 +2363,7 @@ mod tests {
             &block._insns,
             &[start, start + 3, start + 6],
             start + 7,
+            false,
             false,
             false,
             false,
@@ -2408,6 +2414,7 @@ mod tests {
                 ordered,
                 false,
                 false,
+                false,
                 &|_| None,
             );
             let (words, _) = compiled.code.as_chunks::<4>();
@@ -2451,6 +2458,7 @@ mod tests {
                 &[start, start + 3],
                 start + 4,
                 ordered,
+                false,
                 false,
                 false,
                 &|_| None,
@@ -2502,6 +2510,7 @@ mod tests {
                 start + 5,
                 true,
                 exclusive_loops,
+                false,
                 false,
                 &|_| None,
             );
@@ -2581,6 +2590,7 @@ mod tests {
                 true,
                 exclusive_loops,
                 false,
+                false,
                 &|_| None,
             );
             let (words, _) = compiled.code.as_chunks::<4>();
@@ -2635,6 +2645,7 @@ mod tests {
                 &[start, start + 3],
                 start + 4,
                 ordered,
+                false,
                 false,
                 false,
                 &|_| None,

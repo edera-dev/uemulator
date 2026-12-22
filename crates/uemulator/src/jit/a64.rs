@@ -109,6 +109,14 @@ pub const FP_SUB: u32 = 0x1e20_3800;
 pub const FP_MUL: u32 = 0x1e20_0800;
 pub const FP_DIV: u32 = 0x1e20_1800;
 pub const FP_SQRT: u32 = 0x1e21_c000;
+/// With FPCR.AH set, x86's min and max: the second operand for a NaN or two zeros.
+pub const FP_MAX: u32 = 0x1e20_4800;
+pub const FP_MIN: u32 = 0x1e20_5800;
+/// Scalar compares into an all-ones or zero low element: `vn` equal to (quiet), at least, and
+/// greater than `vm` (both signaling).
+pub const FP_CMEQ: u32 = 0x5e20_e400;
+pub const FP_CMGE: u32 = 0x7e20_e400;
+pub const FP_CMGT: u32 = 0x7ea0_e400;
 const FP_TYPE_SHIFT: u32 = 22;
 /// `float_fused` operations: `va + vn * vm`, `va - vn * vm`, `-va - vn * vm`, `vn * vm - va`.
 pub const FP_MADD: u32 = 0x1f00_0000;
@@ -165,6 +173,14 @@ pub const VEC_SXTL_DWORDS: u32 = 0x0f20_a400;
 pub const VEC_UPPER_HALF: u32 = 1 << 30;
 pub const VEC_FCVTL: u32 = 0x0e61_7800;
 pub const VEC_FCVTN: u32 = 0x0e61_6800;
+/// x86's min and max per lane under FPCR.AH, as `FP_MIN` and `FP_MAX`.
+pub const VEC_FMAX: u32 = 0x4e20_f400;
+pub const VEC_FMIN: u32 = 0x4ea0_f400;
+/// FEAT_FRINTTS for `Asm::vec_unary`: each lane rounded to an integer that fits 32 signed bits,
+/// toward zero or by FPCR.RMode, still as a float; one that does not fit becomes -2^31 and
+/// raises invalid, as x86's conversions do. Both raise inexact.
+pub const VEC_FRINT32Z: u32 = 0x4e21_e800;
+pub const VEC_FRINT32X: u32 = 0x6e21_e800;
 /// `fneg` for `Asm::vec_unary` (only the sign bit changes, NaNs included).
 pub const VEC_FNEG: u32 = 0x6ea0_f800;
 /// `fsqrt` for `Asm::vec_unary`, `size` as for the floating-point `vec_op` forms.
@@ -1586,6 +1602,19 @@ impl Asm {
     pub fn msr_nzcv(&mut self, rt: u32) {
         self.put(0xd51b_4200 | rt, Writes::Nothing);
     }
+    /// Read/write the floating-point control and status registers.
+    pub fn mrs_fpcr(&mut self, rt: u32) {
+        self.put(0xd53b_4400 | rt, Writes::Gp(rt));
+    }
+    pub fn msr_fpcr(&mut self, rt: u32) {
+        self.put(0xd51b_4400 | rt, Writes::Nothing);
+    }
+    pub fn mrs_fpsr(&mut self, rt: u32) {
+        self.put(0xd53b_4420 | rt, Writes::Gp(rt));
+    }
+    pub fn msr_fpsr(&mut self, rt: u32) {
+        self.put(0xd51b_4420 | rt, Writes::Nothing);
+    }
     /// Post-indexed: the base register is updated after the load.
     pub fn ldp_post(&mut self, rt: u32, rt2: u32, rn: u32, imm: i32) {
         self.put(
@@ -1848,12 +1877,19 @@ impl Asm {
         let base = if double { 0x1e60_2000 } else { 0x1e20_2000 };
         self.put(base | vm << RM_SHIFT | vn << RN_SHIFT, Writes::Nothing);
     }
+    /// `fcmpe`: `fcmp_scalar` that raises invalid for any NaN, not only a signaling one.
+    pub fn fcmpe_scalar(&mut self, vn: u32, vm: u32, double: bool) {
+        let base = if double { 0x1e60_2010 } else { 0x1e20_2010 };
+        self.put(base | vm << RM_SHIFT | vn << RN_SHIFT, Writes::Nothing);
+    }
     /// `fcmp sn, #0.0` or `fcmp dn, #0.0`: NZCV from comparing the low element with zero.
     pub fn fcmp_zero(&mut self, vn: u32, double: bool) {
         let base = if double { 0x1e60_2008 } else { 0x1e20_2008 };
         self.put(base | vn << RN_SHIFT, Writes::Nothing);
     }
-    /// A scalar float operation on the low elements (`FP_*`), `vd` zeroed above the result.
+    /// A scalar float operation on the low elements (`FP_*`), `vd` zeroed above the result (with
+    /// FPCR.NEP, which `arch_a64::host_float_stubs` sets, `vn`'s elements above it instead, and
+    /// for `FP_SQRT` and the conversions below `vd`'s own).
     /// `vm` is ignored for `FP_SQRT`, whose operand is `vn`.
     pub fn float_scalar(&mut self, base: u32, double: bool, vd: u32, vn: u32, vm: u32) {
         let vm = if base == FP_SQRT { 0 } else { vm };
@@ -1901,6 +1937,16 @@ impl Asm {
     /// `fcvt dd, sn` (`widen`) or `fcvt sd, dn`.
     pub fn fcvt_scalar(&mut self, vd: u32, vn: u32, widen: bool) {
         let base = if widen { 0x1e22_c000 } else { 0x1e62_4000 };
+        self.put(base | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// `frint32z`/`frint64z` (`truncate`) or `frint32x`/`frint64x` of the low single or `double`:
+    /// the scalar forms of `VEC_FRINT32Z` and `VEC_FRINT32X`, for 32 or 64 (`wide`) bits.
+    pub fn frint_to_width(&mut self, vd: u32, vn: u32, double: bool, wide: bool, truncate: bool) {
+        const CURRENT_MODE: u32 = 1 << 15;
+        const WIDTH_64: u32 = 1 << 16;
+        let mode = if truncate { 0 } else { CURRENT_MODE };
+        let width = if wide { WIDTH_64 } else { 0 };
+        let base = 0x1e28_4000 | mode | width | (double as u32) << FP_TYPE_SHIFT;
         self.put(base | vn << RN_SHIFT | vd, Writes::Nothing);
     }
     /// `fmov sd, wn`: the low 32 bits of `rn` into vector register `vd`, the rest zeroed.
@@ -3457,6 +3503,30 @@ fn returns_indirect_branches_and_flag_transfers_match_the_assembler() {
         ("mrs x0, nzcv", |a| { a.mrs_nzcv(0); }, &[0xd53b4200]),
         ("msr nzcv, x23", |a| { a.msr_nzcv(23); }, &[0xd51b4217]),
         ("msr nzcv, x0", |a| { a.msr_nzcv(0); }, &[0xd51b4200]),
+        ("mrs x0, fpcr", |a| { a.mrs_fpcr(0); }, &[0xd53b4400]),
+        ("mrs x0, fpsr", |a| { a.mrs_fpsr(0); }, &[0xd53b4420]),
+        ("msr fpcr, x0", |a| { a.msr_fpcr(0); }, &[0xd51b4400]),
+        ("msr fpsr, x0", |a| { a.msr_fpsr(0); }, &[0xd51b4420]),
+        ("msr fpsr, xzr", |a| { a.msr_fpsr(XZR); }, &[0xd51b443f]),
+        ("fmax s0, s1, s2", |a| { a.float_scalar(FP_MAX, false, 0, 1, 2); }, &[0x1e224820]),
+        ("fmin d0, d1, d2", |a| { a.float_scalar(FP_MIN, true, 0, 1, 2); }, &[0x1e625820]),
+        ("fmax v0.4s, v1.4s, v2.4s", |a| { a.vec_op(VEC_FMAX, 0, 0, 1, 2); }, &[0x4e22f420]),
+        ("fmin v0.4s, v1.4s, v2.4s", |a| { a.vec_op(VEC_FMIN, 0, 0, 1, 2); }, &[0x4ea2f420]),
+        ("fcmpe s1, s2", |a| { a.fcmpe_scalar(1, 2, false); }, &[0x1e222030]),
+        ("fcmpe d1, d2", |a| { a.fcmpe_scalar(1, 2, true); }, &[0x1e622030]),
+        ("fcmeq s0, s1, s2", |a| { a.float_scalar(FP_CMEQ, false, 0, 1, 2); }, &[0x5e22e420]),
+        ("fcmeq d0, d1, d2", |a| { a.float_scalar(FP_CMEQ, true, 0, 1, 2); }, &[0x5e62e420]),
+        ("fcmge s0, s1, s2", |a| { a.float_scalar(FP_CMGE, false, 0, 1, 2); }, &[0x7e22e420]),
+        ("fcmgt d0, d1, d2", |a| { a.float_scalar(FP_CMGT, true, 0, 1, 2); }, &[0x7ee2e420]),
+        ("frint32z s0, s1", |a| { a.frint_to_width(0, 1, false, false, true); }, &[0x1e284020]),
+        ("frint32x s0, s1", |a| { a.frint_to_width(0, 1, false, false, false); }, &[0x1e28c020]),
+        ("frint64z d0, d1", |a| { a.frint_to_width(0, 1, true, true, true); }, &[0x1e694020]),
+        ("frint64x d0, d1", |a| { a.frint_to_width(0, 1, true, true, false); }, &[0x1e69c020]),
+        ("frint32z v0.4s, v1.4s", |a| { a.vec_unary(VEC_FRINT32Z, 0, 0, 1); }, &[0x4e21e820]),
+        ("frint32x v0.4s, v1.4s", |a| { a.vec_unary(VEC_FRINT32X, 0, 0, 1); }, &[0x6e21e820]),
+        ("frint32z v0.2d, v1.2d", |a| { a.vec_unary(VEC_FRINT32Z, 1, 0, 1); }, &[0x4e61e820]),
+        ("fcvtl2 v0.2d, v1.4s", |a| { a.vec_unary(VEC_FCVTL | VEC_UPPER_HALF, 0, 0, 1); }, &[0x4e617820]),
+        ("sxtl2 v0.2d, v1.4s", |a| { a.vec_unary(VEC_SXTL_DWORDS | VEC_UPPER_HALF, 0, 0, 1); }, &[0x4f20a420]),
     ];
     check_encodings(cases);
 }

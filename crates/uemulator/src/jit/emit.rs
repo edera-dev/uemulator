@@ -52,6 +52,8 @@
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
+mod host_float;
+
 use super::a64::*;
 use super::arch::STUB_SCRATCH_SLOT;
 pub(super) use super::arch::Stub;
@@ -138,6 +140,7 @@ const VPCMP_NOT_LESS: u8 = 5;
 const VPCMP_NOT_LESS_EQUAL: u8 = 6;
 const XCR0_OFFSET: u32 = offset_of!(Cpu, xcr0) as u32;
 const MXCSR_OFFSET: u32 = offset_of!(Cpu, mxcsr) as u32;
+const HOST_FLOAT_ARMED_OFFSET: u32 = offset_of!(Cpu, host_float_armed) as u32;
 /// What `Cpu::evex_gate` requires of XCR0: the SSE, AVX and AVX-512 state components.
 const XCR0_EVEX_STATE: u64 = XCR0_SSE | XCR0_AVX | XCR0_AVX512;
 const XCR0_VEX_STATE: u64 = XCR0_SSE | XCR0_AVX;
@@ -394,6 +397,8 @@ enum FlagKind {
     /// `fcmp` for comis and ucomis of an ordered pair, which clear SF, OF and PF: C is not CF
     /// and Z is ZF as for `Sub`, but N says less, not SF.
     FloatCompare,
+    /// `fcmp`/`fcmpe` of any pair, unordered included (`emit/host_float.rs`).
+    HostCompare,
 }
 
 /// Host NZCV holds the flags of the last inlined ALU instruction. Not set at block start and
@@ -704,8 +709,10 @@ struct Assumptions {
     /// One bit per xmm register: `ElementFacts::single_not_denormal`, `double_not_denormal`.
     singles: u16,
     doubles: u16,
-    /// Host NZCV holds the flags as `FlagKind::FloatCompare`.
+    /// Host NZCV holds the flags as `FlagKind::FloatCompare` or `HostCompare`.
     float_compare: bool,
+    /// `Gen::float_armed`: every slow path calls into Rust, which disarms.
+    float_armed: bool,
 }
 
 /// A rarely taken part of an inline scalar float instruction, out of line (`Gen::float_check`).
@@ -1508,6 +1515,10 @@ enum BitScan {
 enum CondMap {
     /// Test this aarch64 condition with `b.cond`.
     Cond(u32),
+    /// Equal or unordered after a host compare (`FlagKind::HostCompare`): EQ or VS.
+    EqualOrUnordered,
+    /// Its negation: NE and VC.
+    NotEqual,
     Always,
     Never,
 }
@@ -1738,6 +1749,27 @@ fn cond_map(kind: FlagKind, condition: u8) -> Option<CondMap> {
             c(NE),
         ][index]
             .take(),
+        // `fcmp`: less is N, equal Z and C, greater C, unordered C and V. x86's CF is less or
+        // unordered, ZF equal or unordered, PF unordered, and SF and OF are clear.
+        FlagKind::HostCompare => [
+            Some(Never),
+            Some(Always),
+            c(LT),
+            c(GE),
+            Some(EqualOrUnordered),
+            Some(NotEqual),
+            c(LE),
+            c(GT),
+            Some(Never),
+            Some(Always),
+            c(VS),
+            c(VC),
+            Some(Never),
+            Some(Always),
+            Some(EqualOrUnordered),
+            Some(NotEqual),
+        ][index]
+            .take(),
         FlagKind::Logic => [
             Some(Never),
             Some(Always),
@@ -1802,6 +1834,8 @@ struct StackFallback {
     live: Option<LiveFlags>,
     prepaid_insns: u32,
     lanes: LaneState,
+    /// `Gen::float_armed`, which no instruction of a run changes.
+    float_armed: bool,
     /// The deferred record where the fast path joins.
     pending_at_resume: Option<PendingFlags>,
     live_at_resume: Option<LiveFlags>,
@@ -1829,6 +1863,8 @@ pub(crate) struct Addrs {
     /// guest registers around the call (`arch_a64::helper_stub`).
     pub exec: Stub,
     pub cond: Stub,
+    /// Puts the guest's floating-point mode in the host's registers (`arch_a64::arm_float_stub`).
+    pub arm_float: Stub,
     /// The same for `helper_set_rotate_flags(cpu, packed CF/OF)`.
     pub rotate_flags: Stub,
     /// The same for `helper_whole_vector(cpu, packed, source low, source high)`.
@@ -1899,6 +1935,7 @@ struct JoinState {
     mmx_gated: bool,
     evex_gated: bool,
     vex_gated: bool,
+    float_armed: bool,
     vector_cache: VectorCache,
     translations: Translations,
 }
@@ -1931,6 +1968,7 @@ impl JoinState {
             mmx_gated: self.mmx_gated && other.mmx_gated,
             evex_gated: self.evex_gated && other.evex_gated,
             vex_gated: self.vex_gated && other.vex_gated,
+            float_armed: self.float_armed && other.float_armed,
         }
     }
 }
@@ -2049,6 +2087,13 @@ pub(crate) struct Gen<'a> {
     /// Ordered read-modify-writes are single LSE atomics instead of exclusive load/store loops
     /// (`host_has_lse`, `Gen::memory_rmw`).
     pub lse: bool,
+    /// Float instructions run on the host's own, with FEAT_AFP (`emit/host_float.rs`).
+    pub host_float: bool,
+    /// The host's floating point is armed here, whichever way the block came
+    /// (`arch_a64::arm_float_stub`).
+    float_armed: bool,
+    /// Out-of-line halves of `Gen::arm_float`: entry and resume.
+    float_gates: Vec<(Label, Label)>,
     /// The block is 32-bit code (`JitMode::Flat32`): EIP, ESP and 32-bit effective addresses
     /// wrap at 4 GiB, and the stack moves 4 bytes at a time (`docs/plans/42-legacy-jit.md`).
     legacy32: bool,
@@ -2139,6 +2184,9 @@ impl<'a> Gen<'a> {
             rcpc2: false,
             lse2: false,
             lse: false,
+            host_float: false,
+            float_armed: false,
+            float_gates: Vec::new(),
             legacy32: insns
                 .first()
                 .is_some_and(|insn| insn.mode != CodeMode::Long64),
@@ -2227,6 +2275,15 @@ impl<'a> Gen<'a> {
         self.write_back_lanes(&lanes);
         self.asm.bl_stub(stub.address());
         self.reload_lanes(&lanes);
+        let disarming = [
+            self.addrs.exec,
+            self.addrs.rdtsc,
+            self.addrs.pause,
+            self.addrs.sti,
+        ];
+        if disarming.iter().any(|s| s.address() == stub.address()) {
+            self.float_armed = false;
+        }
     }
 
     /// Stores a deferred flag record (`pending_flags`) into `Cpu`, as `store_lazy` would have.
@@ -2290,18 +2347,29 @@ impl<'a> Gen<'a> {
     /// the last one stored. Clobbers only `FLUSH_SCRATCH` and leaves NZCV alone.
     fn keep_old_carry(&mut self) {
         const FIRST_KEEPING_CARRY: u32 = LazyFlagsOp::Inc as u32;
+        /// Of the kind's distance from the first that keeps CF: clear for the three that do, set
+        /// for the ones before (a negative distance) and for HostCompare.
+        const OTHER_KIND_BIT: u32 = 3;
+        const fn keeps_carry(op: LazyFlagsOp) -> bool {
+            (op as u32).wrapping_sub(FIRST_KEEPING_CARRY) >> OTHER_KIND_BIT & 1 == 0
+        }
         const _: () = assert!(
-            LazyFlagsOp::Dec as u32 > FIRST_KEEPING_CARRY
-                && LazyFlagsOp::SzpCfOf as u32 > FIRST_KEEPING_CARRY
-                && (LazyFlagsOp::Logic as u32) < FIRST_KEEPING_CARRY
-                && (LazyFlagsOp::Sbb as u32) < FIRST_KEEPING_CARRY
+            keeps_carry(LazyFlagsOp::Inc)
+                && keeps_carry(LazyFlagsOp::Dec)
+                && keeps_carry(LazyFlagsOp::SzpCfOf)
+                && !keeps_carry(LazyFlagsOp::Eflags)
+                && !keeps_carry(LazyFlagsOp::Add)
+                && !keeps_carry(LazyFlagsOp::Adc)
+                && !keeps_carry(LazyFlagsOp::Sub)
+                && !keeps_carry(LazyFlagsOp::Sbb)
+                && !keeps_carry(LazyFlagsOp::Logic)
+                && !keeps_carry(LazyFlagsOp::HostCompare)
         );
-        const SIGN_BIT: u32 = 31;
         let kept = self.asm.label();
         self.asm.ldrb(FLUSH_SCRATCH, CPU, LAZY_OP_OFFSET);
         self.asm
             .sub_imm(FLUSH_SCRATCH, FLUSH_SCRATCH, FIRST_KEEPING_CARRY, false);
-        self.asm.tbz(FLUSH_SCRATCH, SIGN_BIT, kept);
+        self.asm.tbz(FLUSH_SCRATCH, OTHER_KIND_BIT, kept);
         self.asm.bl_leaf(self.addrs.record_carry.address());
         self.asm.ldr(FLUSH_SCRATCH, SP, STUB_SCRATCH_SLOT);
         self.asm.str(FLUSH_SCRATCH, CPU, LAZY_SRC_OFFSET);
@@ -4605,6 +4673,21 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `lane_destination` in another register than the one that holds the lane now, which keeps
+    /// the old value while the instruction needs it.
+    fn fresh_lane_destination(&mut self, offset: u32) -> u32 {
+        let slot = self.vector_cache.victim();
+        let held = self.vector_cache.slot_of(offset);
+        let lanes = &mut self.vector_cache.lanes;
+        debug_assert!(held != Some(slot) && lanes.dirty >> slot & 1 == 0);
+        if let Some(held) = held {
+            lanes.slots[held] = None;
+            lanes.dirty &= !(1 << held);
+        }
+        lanes.slots[slot] = Some(offset as u16);
+        self.lane_destination(offset)
+    }
+
     /// The guest lane at `Cpu` offset `offset` = host vector register `v`. `lane_destination`
     /// saves the copy where the result can be computed in place.
     fn store_lane(&mut self, v: u32, offset: u32) {
@@ -4634,6 +4717,7 @@ impl<'a> Gen<'a> {
                 slow.resume_lanes = lanes;
             }
         }
+        self.assumptions.float_armed = self.float_armed;
         let assumptions = core::mem::take(&mut self.assumptions);
         self.unmerged_assumptions
             .resize(self.unmerged_accesses.len(), assumptions);
@@ -4731,6 +4815,15 @@ impl<'a> Gen<'a> {
             self.set_rip(self.entry_rip);
             // One instruction retired in the exit code, as in the stub's miss path.
             self.exit_ok(1);
+        }
+        #[cfg(jit_profile)]
+        self.profile_end();
+        for (entry, resume) in core::mem::take(&mut self.float_gates) {
+            self.asm.bind(entry);
+            #[cfg(jit_profile)]
+            self.profile_begin(None, "float arming");
+            self.asm.bl_stub(self.addrs.arm_float.address());
+            self.asm.b(resume);
         }
         #[cfg(jit_profile)]
         self.profile_end();
@@ -4873,6 +4966,9 @@ impl<'a> Gen<'a> {
             self.asm.b(resume);
             return;
         }
+        if assumed.float_armed {
+            self.asm.bl_stub(self.addrs.arm_float.address());
+        }
         let leave = self.asm.label();
         if assumed.mxcsr_control {
             self.asm.ldr_w(SCRATCH_A, CPU, MXCSR_OFFSET);
@@ -4917,7 +5013,10 @@ impl<'a> Gen<'a> {
         }
         self.asm.b(resume);
         self.asm.bind(leave);
-        self.exit_ok(insn_index + 1);
+        if assumed.mxcsr_control || assumed.float_compare || assumed.singles | assumed.doubles != 0
+        {
+            self.exit_ok(insn_index + 1);
+        }
     }
 
     /// Branches to `refused` unless MXCSR, in `SCRATCH_A`, rounds to nearest and masks the
@@ -5135,7 +5234,9 @@ impl<'a> Gen<'a> {
             FlagKind::Logic => LazyFlagsOp::Logic,
             FlagKind::Inc => LazyFlagsOp::Inc,
             FlagKind::Dec => LazyFlagsOp::Dec,
-            FlagKind::FloatCompare => unreachable!("scalar_float writes eflags itself"),
+            FlagKind::FloatCompare | FlagKind::HostCompare => {
+                unreachable!("the compares write their own")
+            }
         };
         let deferred = self.defer_flag_record.take();
         if self.skip_flag_record {
@@ -5761,6 +5862,7 @@ impl<'a> Gen<'a> {
         match live.kind {
             FlagKind::Add | FlagKind::Adc => self.asm.cset(rd, CS),
             FlagKind::Sub | FlagKind::Sbb | FlagKind::FloatCompare => self.asm.cset(rd, CC),
+            FlagKind::HostCompare => self.asm.cset(rd, LT),
             FlagKind::Logic => self.asm.mov_imm(rd, 0),
             FlagKind::Inc | FlagKind::Dec => {
                 // The other bits may be a shift's OF (`keep_old_carry`).
@@ -5871,8 +5973,14 @@ impl<'a> Gen<'a> {
             // No record pending: theirs is in `Cpu`.
             (None, Some(FlagKind::Inc | FlagKind::Dec)) => FlagOperand::CarryInPlace,
             (_, Some(kind)) => {
-                let set = matches!(kind, FlagKind::Add | FlagKind::Adc);
-                self.asm.cset(FLUSH_SCRATCH, if set { CS } else { CC });
+                let carry = match kind {
+                    FlagKind::Add | FlagKind::Adc => CS,
+                    FlagKind::Sub | FlagKind::Sbb | FlagKind::FloatCompare => CC,
+                    // Less or unordered.
+                    FlagKind::HostCompare => LT,
+                    FlagKind::Logic | FlagKind::Inc | FlagKind::Dec => unreachable!("above"),
+                };
+                self.asm.cset(FLUSH_SCRATCH, carry);
                 self.asm.str(FLUSH_SCRATCH, CPU, LAZY_SRC_OFFSET);
                 FlagOperand::CarryInPlace
             }
@@ -8274,6 +8382,16 @@ impl<'a> Gen<'a> {
         let taken = self.asm.label();
         match self.live.and_then(|live| cond_map(live.kind, condition)) {
             Some(CondMap::Cond(cond)) => self.asm.b_cond(cond, taken),
+            Some(CondMap::EqualOrUnordered) => {
+                self.asm.b_cond(EQ, taken);
+                self.asm.b_cond(VS, taken);
+            }
+            Some(CondMap::NotEqual) => {
+                let not_taken = self.asm.label();
+                self.asm.b_cond(EQ, not_taken);
+                self.asm.b_cond(VC, taken);
+                self.asm.bind(not_taken);
+            }
             Some(CondMap::Always) => self.asm.b(taken),
             Some(CondMap::Never) => {}
             None => {
@@ -8372,6 +8490,7 @@ impl<'a> Gen<'a> {
             mmx_gated: self.mmx_gated,
             evex_gated: self.evex_gated,
             vex_gated: self.vex_gated,
+            float_armed: self.float_armed,
             vector_cache: self.vector_cache,
         }
     }
@@ -8436,6 +8555,7 @@ impl<'a> Gen<'a> {
         self.mmx_gated = state.mmx_gated;
         self.evex_gated = state.evex_gated;
         self.vex_gated = state.vex_gated;
+        self.float_armed = state.float_armed;
         self.vector_cache = state.vector_cache;
     }
 
@@ -8912,6 +9032,15 @@ impl<'a> Gen<'a> {
             0x190..=0x19f if plain => {
                 match self.host_condition((insn.op & 15) as u8) {
                     CondMap::Cond(condition) => self.asm.cset(VALUE, condition),
+                    CondMap::EqualOrUnordered => {
+                        self.asm.cset(VALUE, EQ);
+                        self.asm.cset(0, VS);
+                        self.asm.orr(VALUE, VALUE, 0, false);
+                    }
+                    CondMap::NotEqual => {
+                        self.asm.cset(VALUE, NE);
+                        self.asm.csel(VALUE, VALUE, XZR, VC);
+                    }
                     CondMap::Always => self.asm.mov_imm(VALUE, 1),
                     CondMap::Never => self.asm.mov_imm(VALUE, 0),
                 }
@@ -8941,6 +9070,17 @@ impl<'a> Gen<'a> {
                     let picked = match condition {
                         CondMap::Cond(condition) => {
                             asm.csel_sized(rd, moved, kept, condition, is64);
+                            return;
+                        }
+                        // `rd` may be either operand: the first pick goes elsewhere.
+                        CondMap::EqualOrUnordered => {
+                            asm.csel_sized(SCRATCH_A, moved, kept, EQ, is64);
+                            asm.csel_sized(rd, moved, SCRATCH_A, VS, is64);
+                            return;
+                        }
+                        CondMap::NotEqual => {
+                            asm.csel_sized(SCRATCH_A, moved, kept, NE, is64);
+                            asm.csel_sized(rd, SCRATCH_A, kept, VC, is64);
                             return;
                         }
                         CondMap::Always => moved,
@@ -9468,22 +9608,36 @@ impl<'a> Gen<'a> {
             }
             _ if plain && float_broadcast_form(&insn).is_some() => {
                 let form = float_broadcast_form(&insn).unwrap();
-                self.float_vector(&insn, form, true, next_rip, insn_index, rip);
+                if self.host_float {
+                    self.host_float_vector(&insn, form, true, next_rip, insn_index, rip);
+                } else {
+                    self.float_vector(&insn, form, true, next_rip, insn_index, rip);
+                }
             }
             // ucomis/comis and the scalar conversions in every encoding (`scalar_float`)
             _ if plain && scalar_float_form(&insn).is_some() => {
                 let form = scalar_float_form(&insn).unwrap();
-                self.scalar_float(&insn, form, next_rip, insn_index, rip);
+                if self.host_float {
+                    self.host_scalar_float(&insn, form, next_rip, insn_index, rip);
+                } else {
+                    self.scalar_float(&insn, form, next_rip, insn_index, rip);
+                }
             }
             // Packed conversions between dwords, singles and doubles (`float_convert`)
             _ if plain && convert_form(&insn).is_some() => {
                 let form = convert_form(&insn).unwrap();
-                self.float_convert(&insn, form, next_rip, insn_index, rip);
+                if self.host_float {
+                    self.host_float_convert(&insn, form, next_rip, insn_index, rip);
+                } else {
+                    self.float_convert(&insn, form, next_rip, insn_index, rip);
+                }
             }
             // Floating-point sqrt/add/mul/sub/min/div/max/cmp in every encoding (`float_vector`)
             _ if plain && float_form(&insn).is_some() => {
                 let form = float_form(&insn).unwrap();
-                if form.scalar && form.op.rounds() {
+                if self.host_float {
+                    self.host_float_vector(&insn, form, false, next_rip, insn_index, rip);
+                } else if form.scalar && form.op.rounds() {
                     self.scalar_arithmetic(&insn, form, next_rip, insn_index, rip);
                 } else {
                     self.float_vector(&insn, form, false, next_rip, insn_index, rip);
@@ -9551,6 +9705,7 @@ impl<'a> Gen<'a> {
             live: self.live,
             prepaid_insns: self.prepaid_insns,
             lanes: self.vector_cache.lanes,
+            float_armed: self.float_armed,
             pending_at_resume: None,
             live_at_resume: None,
             translations_at_resume: 0,
@@ -9846,8 +10001,12 @@ impl<'a> Gen<'a> {
             self.current = (index as u32, range[0]);
             let inline = self.try_inline(index, range[0], range[1]);
             debug_assert!(inline, "a run's instructions always lower alone");
+            let assumptions = Assumptions {
+                float_armed: fallback.float_armed,
+                ..Default::default()
+            };
             self.slow_path_assumptions
-                .resize(self.slow_paths.len(), Assumptions::default());
+                .resize(self.slow_paths.len(), assumptions);
         }
         if fallback.pending_at_resume.is_none() {
             self.flush_flags();
@@ -10922,6 +11081,11 @@ impl<'a> Gen<'a> {
         let lanes = form.bytes / XMM_SIZE;
         let size = form.element_log2;
         let memory = insn.md != MODRM_MOD_REGISTER;
+        let float = matches!(form.predicate, MaskPredicate::Float(_));
+        let host_float = float && self.host_float;
+        if host_float {
+            self.arm_float();
+        }
         // The float checks have `MEMORY_LANES`. A lane's result may replace its operand, but not
         // one all lanes share.
         let targets = if form.broadcast {
@@ -10940,10 +11104,13 @@ impl<'a> Gen<'a> {
                 slow,
             )
         });
-        let float = matches!(form.predicate, MaskPredicate::Float(_));
+        let float = float && !host_float;
         let double = size == 3;
         if float {
             self.begin_float_checks(double);
+        }
+        if host_float && insn.evex_mask != 0 {
+            self.begin_masked_write(insn, size);
         }
         for lane in 0..lanes {
             let a = self.lane_source(vector_lane_offset(insn.vex_v, lane) as u32);
@@ -10958,6 +11125,14 @@ impl<'a> Gen<'a> {
                     if negate {
                         self.asm.vec_unary(VEC_NOT, 0, out, out);
                     }
+                }
+                MaskPredicate::Float(_) if host_float => {
+                    let (a, b) = if insn.evex_mask != 0 {
+                        self.mask_compare_operands(size, lane, (a, b))
+                    } else {
+                        (a, b)
+                    };
+                    self.host_compare(insn.imm as u8, double, false, out, a, b);
                 }
                 MaskPredicate::Float(relation) => {
                     self.refuse_float_operand(a, double, true);
@@ -13326,7 +13501,7 @@ mod tests {
             }
             FlagKind::Logic => ((a & b) & mask, false, false),
             FlagKind::Adc | FlagKind::Sbb => unreachable!("see nzcv_after_with_carry_in"),
-            FlagKind::FloatCompare => unreachable!("compares no integers"),
+            FlagKind::FloatCompare | FlagKind::HostCompare => unreachable!("compares no integers"),
             // The host op is `adds`/`subs` with the immediate 1; the caller passes b = 1.
             FlagKind::Inc => {
                 let result = a.wrapping_add(1) & mask;
@@ -13466,6 +13641,7 @@ mod tests {
             FlagKind::Inc => LazyFlagsOp::Inc,
             FlagKind::Dec => LazyFlagsOp::Dec,
             FlagKind::FloatCompare => LazyFlagsOp::Eflags,
+            FlagKind::HostCompare => LazyFlagsOp::HostCompare,
         }
     }
 
@@ -13481,20 +13657,43 @@ mod tests {
                 v: false,
             };
             let eflags = if less { CF } else { 0 } | if equal { ZF } else { 0 };
-            for condition in 0..16u8 {
-                let offered = match cond_map(FlagKind::FloatCompare, condition) {
-                    Some(CondMap::Cond(host)) => aarch64_condition_holds(host, &nzcv),
-                    Some(CondMap::Always) => true,
-                    Some(CondMap::Never) => false,
-                    None => continue,
-                };
-                assert_eq!(
-                    offered,
-                    x86_condition_holds(condition, eflags),
-                    "less {less}, equal {equal}: condition {condition}"
-                );
+            for kind in [FlagKind::FloatCompare, FlagKind::HostCompare] {
+                for condition in 0..16u8 {
+                    if let Some(offered) = offered_condition(kind, condition, &nzcv) {
+                        assert_eq!(
+                            offered,
+                            x86_condition_holds(condition, eflags),
+                            "{kind:?} less {less}, equal {equal}: condition {condition}"
+                        );
+                    }
+                }
             }
         }
+        // Unordered sets C and V, and ZF, PF and CF.
+        let nzcv = Nzcv {
+            n: false,
+            z: false,
+            c: true,
+            v: true,
+        };
+        for condition in 0..16u8 {
+            assert_eq!(
+                offered_condition(FlagKind::HostCompare, condition, &nzcv),
+                Some(x86_condition_holds(condition, CF | ZF | PF)),
+                "unordered: condition {condition}"
+            );
+        }
+    }
+
+    /// Whether the host condition offered for x86 `condition` after `kind` holds.
+    fn offered_condition(kind: FlagKind, condition: u8, nzcv: &Nzcv) -> Option<bool> {
+        Some(match cond_map(kind, condition)? {
+            CondMap::Cond(host) => aarch64_condition_holds(host, nzcv),
+            CondMap::Always => true,
+            CondMap::Never => false,
+            CondMap::EqualOrUnordered => nzcv.z || nzcv.v,
+            CondMap::NotEqual => !nzcv.z && !nzcv.v,
+        })
     }
 
     /// The conditions offered after `adcs`/`sbcs` are the `Add`/`Sub` ones; they must hold for
@@ -13597,6 +13796,9 @@ mod tests {
                                 }
                                 Some(CondMap::Never) => {
                                     assert!(!expected, "{kind:?} cond {condition}")
+                                }
+                                Some(CondMap::EqualOrUnordered | CondMap::NotEqual) => {
+                                    panic!("only floats compare unordered")
                                 }
                                 None => {}
                             }
@@ -13786,6 +13988,7 @@ mod tests {
         load_stack: Stub::DUMMY,
         store: [Stub::DUMMY; 4],
         store_stack: Stub::DUMMY,
+        arm_float: Stub::DUMMY,
     };
 
     /// How many host instructions the middle of a block spends on the instruction `bytes`.
