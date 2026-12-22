@@ -719,10 +719,19 @@ fn pages_of_one_slot_used_in_turns_agree_behind_shared_probes() {
 
 #[track_caller]
 fn check_turns(code: &[u8]) {
+    /// Stack pointers whose pushes cross into the page below, one of them within a slot.
+    const ACROSS_PAGES: [u64; 3] = [PAGE_BYTES + 8, PAGE_BYTES + 12, PAGE_BYTES + 16];
     for ordered in [false, true] {
-        for offset in [
+        for (index, offset) in [
             0x100, 0x101, 0x104, 0xfb8, 0xfc0, 0xfd0, 0xfe4, 0xfe7, 0xff8, 0xffd,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stack = match index % 2 {
+                0 => offset | 0x10,
+                _ => ACROSS_PAGES[index / 2 % ACROSS_PAGES.len()],
+            };
             let setup = |harness: &mut Harness| {
                 conflict_window_setup(harness);
                 // Every byte negative and unlike its neighbours, for the sign extensions.
@@ -734,8 +743,7 @@ fn check_turns(code: &[u8]) {
                 }
                 harness.cpu.gpr[RSI] = CONFLICT_WINDOW + offset;
                 harness.cpu.gpr[RDI] = CONFLICT_WINDOW + TLB_SLOT_STRIDE + offset;
-                // The offsets near the page's end put the pushes across it too.
-                harness.cpu.gpr[RSP] = CONFLICT_WINDOW + 2 * TLB_SLOT_STRIDE + (offset | 0x10);
+                harness.cpu.gpr[RSP] = CONFLICT_WINDOW + 2 * TLB_SLOT_STRIDE + stack;
                 harness.cpu.cr4 |= crate::cpu::sys::CR4_OSFXSR;
                 harness.cpu.ordered_memory = ordered;
             };
@@ -764,7 +772,7 @@ fn check_turns(code: &[u8]) {
                 .map(|&frame| frame as usize..(frame + 2 * PAGE_BYTES) as usize)
                 .collect();
             if let Some(difference) = difference_in(&result, &written) {
-                panic!("offset {offset:#x}, ordered {ordered}: {difference}");
+                panic!("offset {offset:#x}, stack {stack:#x}, ordered {ordered}: {difference}");
             }
         }
     }

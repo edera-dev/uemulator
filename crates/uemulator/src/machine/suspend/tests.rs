@@ -534,10 +534,20 @@ impl Running {
 
     /// Takes a checkpoint and waits for it.
     fn checkpoint(&self) -> Result<(SnapshotInfo, Vec<u8>), SnapshotError> {
+        self.checkpoint_and(|| ())
+    }
+
+    /// The same, with `then` called before the machine runs on.
+    fn checkpoint_and(
+        &self,
+        then: impl FnOnce() + Send + 'static,
+    ) -> Result<(SnapshotInfo, Vec<u8>), SnapshotError> {
         let sink = Shared::default();
         let (answer, answered) = std::sync::mpsc::channel();
-        self.handle
-            .checkpoint(sink.clone(), move |result| answer.send(result).unwrap());
+        self.handle.checkpoint(sink.clone(), move |result| {
+            then();
+            answer.send(result).unwrap();
+        });
         let info = answered
             .recv_timeout(LIMIT)
             .expect("the checkpoint was answered")?;
@@ -578,9 +588,13 @@ fn a_delta_chain_restores_exactly_the_machine_it_was_taken_from() {
             "the guest finished before the checkpoint; lengthen its loop"
         );
         running.wait_for(b'2');
-        let (delta, delta_bytes) = running.checkpoint().expect("the delta");
+        // Asked for while the checkpoint still holds the machine: the guest may have `sti; hlt`
+        // to run yet, and a later suspend would be of another moment.
+        let handle = running.handle.clone();
+        let (delta, delta_bytes) = running
+            .checkpoint_and(move || handle.suspend())
+            .expect("the delta");
         assert_eq!(delta.parent, Some(base.id), "{jit:?} {cpus}");
-        running.handle.suspend();
         let mut running = running;
         assert_eq!(running.machine.wait(), ExitReason::Suspended);
         let suspended = suspended.bytes.lock().unwrap().clone();

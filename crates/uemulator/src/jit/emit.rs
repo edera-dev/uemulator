@@ -1002,7 +1002,6 @@ struct LaneWrite {
     at: u64,
     slot: usize,
     slow_paths: usize,
-    unmerged_accesses: usize,
 }
 
 /// An out-of-line memory access or fallback, emitted after the block body by `emit_slows`.
@@ -5261,7 +5260,6 @@ impl<'a> Gen<'a> {
             at: self.asm.here() - self.asm.base(),
             slot,
             slow_paths: self.slow_paths.len(),
-            unmerged_accesses: self.unmerged_accesses.len(),
         });
         VECTOR_CACHE_REGISTERS[slot]
     }
@@ -5333,38 +5331,44 @@ impl<'a> Gen<'a> {
     /// every block a test compiles: the wrong path itself is rarely taken.
     #[cfg(test)]
     fn check_lane_writes(&self) {
-        // Some branches go there by way of code that is emitted only after this.
+        // Some branches get there by way of code that is emitted only after this, one piece of it
+        // through another: a displaced probe misses to an unmerged access, whose own probe then
+        // misses to the slow path.
+        let checks = self.float_checks.iter();
+        let checks = checks.map(|check| (check.slow, check.entry));
+        let probes = self.displaced_probes.iter();
+        let probes = probes.map(|probe| (probe.miss, probe.entry));
+        let accesses = self.unmerged_accesses.iter();
+        let accesses = accesses.filter_map(|access| match access.transfer {
+            Transfer::HostAddress { slow, .. } => Some((slow, access.entry)),
+            Transfer::Load { .. } | Transfer::Store { .. } => None,
+        });
+        let detours: Vec<(Label, Label)> = checks.chain(probes).chain(accesses).collect();
         let last_branch = |entry: Label| {
-            let checks = self.float_checks.iter();
-            let checks = checks.map(|check| (check.slow, check.entry));
-            let probes = self.displaced_probes.iter();
-            let probes = probes.map(|probe| (probe.miss, probe.entry));
-            checks
-                .chain(probes)
-                .filter(|&(target, _)| target == entry)
-                .map(|(_, by_way_of)| by_way_of)
-                .chain([entry])
+            let mut labels = vec![entry];
+            let mut followed = 0;
+            while let Some(&label) = labels.get(followed) {
+                let through = detours.iter().filter(|&&(target, _)| target == label);
+                labels.extend(through.map(|&(_, by_way_of)| by_way_of));
+                followed += 1;
+            }
+            let branches = labels.into_iter();
+            branches
                 .filter_map(|label| self.asm.last_branch_to(label))
                 .max()
         };
-        let slow_paths = self.slow_paths.iter().enumerate();
-        let slow_paths = slow_paths.map(|(k, path)| (true, k, path.entry, &path.lanes, path.rip));
-        let accesses = self.unmerged_accesses.iter().enumerate();
-        let accesses = accesses.map(|(k, path)| (false, k, path.entry, &path.lanes, path.rip));
-        for (is_slow_path, index, entry, lanes, rip) in slow_paths.chain(accesses) {
-            let Some(branch) = last_branch(entry) else {
+        for (index, path) in self.slow_paths.iter().enumerate() {
+            let Some(branch) = last_branch(path.entry) else {
                 continue;
             };
             for write in &self.lane_writes {
-                let paths = if is_slow_path {
-                    write.slow_paths
-                } else {
-                    write.unmerged_accesses
-                };
                 assert!(
-                    paths <= index || write.at > branch || lanes.dirty >> write.slot & 1 == 0,
-                    "the instruction at {rip:#x} writes the lane of slot {} before its last \
+                    write.slow_paths <= index
+                        || write.at > branch
+                        || path.lanes.dirty >> write.slot & 1 == 0,
+                    "the instruction at {:#x} writes the lane of slot {} before its last \
                      branch to a slow path",
+                    path.rip,
                     write.slot
                 );
             }
@@ -15842,86 +15846,87 @@ mod tests {
         generator.asm.code.len()
     }
 
-    /// A block whose first instruction leaves xmm3's slot unwritten, up to the entry of the second
-    /// one's slow path: `movaps xmm3, xmm1; paddd xmm3, [rdi]`.
-    fn with_an_unwritten_lane(test: impl FnOnce(&mut Gen, &Insn, Label)) {
-        const MOVAPS: [u8; 3] = [0x0f, 0x28, 0xd9];
-        const PADDD: [u8; 4] = [0x66, 0x0f, 0xfe, 0x1f];
-        let insns = [&MOVAPS[..], &PADDD].map(|bytes| crate::cpu::decode::decode(bytes).unwrap());
+    /// `movaps xmm3, xmm1; paddd xmm3, [rdi]` and then `rest`, up to the entry of the second
+    /// instruction's slow path: the first leaves xmm3's slot unwritten.
+    fn with_an_unwritten_lane(rest: &[&[u8]], test: impl FnOnce(&mut Gen, &Insn, Label)) {
+        const MOVAPS: &[u8] = &[0x0f, 0x28, 0xd9];
+        const PADDD: &[u8] = &[0x66, 0x0f, 0xfe, 0x1f];
+        let mut insns = Vec::new();
+        let mut rips = Vec::new();
+        let mut rip = 0;
+        for bytes in [MOVAPS, PADDD].iter().chain(rest) {
+            insns.push(crate::cpu::decode::decode(bytes).unwrap());
+            rips.push(rip);
+            rip += bytes.len() as u64;
+        }
         let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
         generator.joins = vec![None; insns.len()];
-        generator.rips = vec![0, MOVAPS.len() as u64];
-        generator.plan = RegionPlan::of(&insns, &generator.rips);
-        assert!(generator.try_inline(0, 0, MOVAPS.len() as u64));
-        generator.current = (1, MOVAPS.len() as u64);
-        let (slow, _) = generator.sse_entry(1, MOVAPS.len() as u64);
+        generator.plan = RegionPlan::of(&insns, &rips);
+        assert!(generator.try_inline(0, 0, rips[1]));
+        generator.current = (1, rips[1]);
+        generator.rips = rips;
+        let (slow, _) = generator.sse_entry(1, generator.rips[1]);
         test(&mut generator, &insns[1], slow);
         generator.check_lane_writes();
     }
 
     const XMM3_OFFSET: u32 = XMM_OFFSET + 3 * XMM_SIZE;
+    const AFTER_PADDD: u64 = 7;
 
     /// The probe's branch reaches the slow path by way of `emit_displaced_probes`.
     #[test]
     #[should_panic(expected = "before its last branch to a slow path")]
     fn a_lane_written_before_a_vector_probe_is_caught() {
-        with_an_unwritten_lane(|generator, insn, slow| {
+        with_an_unwritten_lane(&[], |generator, insn, slow| {
             generator.lane_destination(XMM3_OFFSET);
-            generator.aligned_operand(insn, 7, slow);
+            generator.aligned_operand(insn, AFTER_PADDD, slow);
+            assert!(generator.unmerged_accesses.is_empty());
         });
     }
 
     #[test]
     fn a_lane_written_after_a_vector_probe_is_right() {
-        with_an_unwritten_lane(|generator, insn, slow| {
-            generator.aligned_operand(insn, 7, slow);
+        with_an_unwritten_lane(&[], |generator, insn, slow| {
+            generator.aligned_operand(insn, AFTER_PADDD, slow);
             generator.lane_destination(XMM3_OFFSET);
         });
     }
 
-    /// The same for an unmerged access, which the shared probe of a translation misses to.
+    /// `movaps xmm4, [rdi+16]; pxor xmm4, [rdi+32]`: enough for `paddd`'s probe to be shared.
+    const MORE_OF_THE_PAGE: [&[u8]; 2] =
+        [&[0x0f, 0x28, 0x67, 0x10], &[0x66, 0x0f, 0xef, 0x67, 0x20]];
+
+    /// A shared probe's branch goes through an unmerged access as well, which is listed only
+    /// after the write.
     #[test]
     #[should_panic(expected = "before its last branch to a slow path")]
     fn a_lane_written_before_a_shared_probe_is_caught() {
-        with_an_unwritten_lane(|generator, _, _| {
-            let entry = generator.asm.label();
-            let resume = generator.asm.label();
-            let address = GuestAddress {
-                key: AddressKey::Registers {
-                    base: Some(RDI),
-                    index: None,
-                },
-                displacement: 0,
-            };
-            generator.unmerged_accesses.push(UnmergedAccess {
-                entry,
-                resume,
-                address,
-                transfer: Transfer::Load {
-                    dst: VALUE,
-                    extension: Extension::Zero,
-                },
-                size: 8,
-                stack: false,
-                insn_index: 1,
-                rip: 3,
-                missed: Some(TRANSLATION_HOSTS[0]),
-                extra_claimed: false,
-                flags: None,
-                lanes: generator.vector_cache.lanes,
-                code_check: None,
-            });
+        with_an_unwritten_lane(&MORE_OF_THE_PAGE, |generator, insn, slow| {
             generator.lane_destination(XMM3_OFFSET);
-            let translation = Translation {
-                key: address.key,
-                origin: 0,
-                low: 0,
-                high: 15,
-                writable: false,
-                alignment: 1,
-                expected_uses: 0,
-            };
-            generator.make_translation(0, translation, entry);
+            generator.aligned_operand(insn, AFTER_PADDD, slow);
+            assert!(generator.unmerged_accesses[0].missed.is_some());
+        });
+    }
+
+    /// The same where the access uses a translation the block holds.
+    #[test]
+    #[should_panic(expected = "before its last branch to a slow path")]
+    fn a_lane_written_before_the_check_of_a_translation_is_caught() {
+        with_an_unwritten_lane(&MORE_OF_THE_PAGE, |generator, insn, slow| {
+            let earlier = generator.asm.label();
+            generator.aligned_operand(insn, AFTER_PADDD, earlier);
+            generator.lane_destination(XMM3_OFFSET);
+            generator.aligned_operand(insn, AFTER_PADDD, slow);
+            assert!(generator.unmerged_accesses[1].missed.is_none());
+        });
+    }
+
+    #[test]
+    fn a_lane_written_after_a_shared_probe_is_right() {
+        with_an_unwritten_lane(&MORE_OF_THE_PAGE, |generator, insn, slow| {
+            generator.aligned_operand(insn, AFTER_PADDD, slow);
+            generator.lane_destination(XMM3_OFFSET);
+            assert!(generator.unmerged_accesses[0].missed.is_some());
         });
     }
 
