@@ -115,11 +115,12 @@ const CHANGE_FIRST: &[u8] = &[
     0x41, 0xbc, 0x01, 0x00, 0x00, 0x00, 0x4c, 0x8d, 0x2c, 0x25, 0x00, 0x20, 0x60, 0x00, 0x4c, 0x89,
     0xed,
 ];
-// The bootstrap processor changes the page tables r12 = 1, 2.. times: lets the others run,
+// The bootstrap processor changes the page tables r12 = 1, 2.. times: lets the others run (for
+// long enough, or they never finish a round without a change on an idle host and check nothing),
 // looks whether anything was stored where nobody has a right to, says that the change is under
 // way (an odd `SEQUENCE`), makes state r12 & 3 of `STATES` the page tables', has the others drop
 // their translations, marks what they lost the right to store in, and says that it is done.
-// imul ecx, r12d, 37; and ecx, 0x1ff; add ecx, 100; 2: pause; dec ecx; jnz 2b; mov rbx,
+// imul ecx, r12d, 37; and ecx, 0x1fff; add ecx, 100; 2: pause; dec ecx; jnz 2b; mov rbx,
 // 0x5a5a5a5a5a5a5a5a; mov rax, rbx; lea rdx, [rbp + 24]; 3: mov rdi, [rdx]; test rdi, rdi; jz
 // 4f; add rdi, 0x800; mov ecx, 0x100; repe scasq; je 5f; lock inc qword ptr [0x6000c0]; mov
 // [0x6000c8], r12; mov [0x6000d0], rdi; 5: add rdx, 8; jmp 3b; 4: lea rax, [r12 + r12 - 1]; mov
@@ -127,7 +128,7 @@ const CHANGE_FIRST: &[u8] = &[
 // rax, [rbp]; mov [rcx], rax; mov rcx, [0x600108]; mov rax, [rbp + 8]; mov [rcx], rax; mov rcx,
 // [0x600110]; mov rax, [rbp + 16]; mov [rcx], rax
 const CHANGE: &[u8] = &[
-    0x41, 0x6b, 0xcc, 0x25, 0x81, 0xe1, 0xff, 0x01, 0x00, 0x00, 0x83, 0xc1, 0x64, 0xf3, 0x90, 0xff,
+    0x41, 0x6b, 0xcc, 0x25, 0x81, 0xe1, 0xff, 0x1f, 0x00, 0x00, 0x83, 0xc1, 0x64, 0xf3, 0x90, 0xff,
     0xc9, 0x75, 0xfa, 0x48, 0xbb, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x48, 0x89, 0xd8,
     0x48, 0x8d, 0x55, 0x18, 0x48, 0x8b, 0x3a, 0x48, 0x85, 0xff, 0x74, 0x30, 0x48, 0x81, 0xc7, 0x00,
     0x08, 0x00, 0x00, 0xb9, 0x00, 0x01, 0x00, 0x00, 0xf3, 0x48, 0xaf, 0x74, 0x19, 0xf0, 0x48, 0xff,
@@ -713,15 +714,26 @@ fn change_page_tables(
     run
 }
 
-/// With a small code cache a worker may translate all the time and never see the same page tables
+/// Runs `run` and checks what the workers noted, again if one of them has checked nothing: all
+/// the changes can take a few milliseconds, in which a busy host need not run every thread. With
+/// a small code cache a worker may translate all the time and never see the same page tables
 /// before and after a round.
-fn assert_page_tables_held(run: &ThreadRun, cache: CodeCache, what: &str) {
+fn check_page_tables(cache: CodeCache, what: &str, run: impl Fn() -> ThreadRun) {
+    const ATTEMPTS: usize = 20;
+    for _ in 0..ATTEMPTS {
+        let run = run();
+        assert_page_tables_held(&run, what);
+        let checked = |worker| run.read_u64(notes(worker)) > 0;
+        if cache != CodeCache::Roomy || (0..REMAPPERS).all(checked) {
+            return;
+        }
+    }
+    panic!("{what}: a worker checked nothing in {ATTEMPTS} runs");
+}
+
+fn assert_page_tables_held(run: &ThreadRun, what: &str) {
     for worker in 0..REMAPPERS {
         let note = |index: u64| run.read_u64(notes(worker) + 8 * index);
-        assert!(
-            note(0) > 0 || cache != CodeCache::Roomy,
-            "{what}: worker {worker} checked nothing"
-        );
         assert_eq!(
             note(1),
             0,
@@ -781,9 +793,9 @@ fn remap_pages(worker: &[u8], code: &[u8], changes: u64, jit: bool) {
                 continue;
             }
             let what = format!("{name}, {cache:?}, jit {jit}");
-            let run =
-                change_page_tables(worker, states(), set_up_frames, flush, changes, cache, jit);
-            assert_page_tables_held(&run, cache, &what);
+            check_page_tables(cache, &what, || {
+                change_page_tables(worker, states(), set_up_frames, flush, changes, cache, jit)
+            });
         }
     }
 }
@@ -893,8 +905,9 @@ fn rights_taken_from_a_page_are_gone_from_other_vcpus_after_the_flush() {
         for (name, flush) in FLUSHES {
             let what = format!("{name}, jit {jit}");
             let cache = CodeCache::Roomy;
-            let run = change_page_tables(TRYING, states(), |_| {}, flush, CHANGES_MADE, cache, jit);
-            assert_page_tables_held(&run, cache, &what);
+            check_page_tables(cache, &what, || {
+                change_page_tables(TRYING, states(), |_| {}, flush, CHANGES_MADE, cache, jit)
+            });
         }
     });
 }
