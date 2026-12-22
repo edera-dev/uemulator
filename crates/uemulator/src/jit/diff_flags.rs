@@ -93,6 +93,60 @@ fn run_light_matrix(producer: &[u8]) {
     run_matrix(producer, consumers, LIGHT_OPERANDS);
 }
 
+/// A block that starts with a float compare's record from an aarch64 host in `Cpu`, which any
+/// backend may find in a snapshot and only the aarch64 one makes. Its `lazy_dst` is no result, so
+/// an inline path must not take ZF or SF from it.
+#[test]
+fn every_consumer_reads_a_host_compare_record() {
+    use crate::cpu::flags::LazyFlagsOp;
+    const NZCV_SHIFT: u32 = 28;
+    // Arm ARM, FPCompare
+    const RELATIONS: [(&str, u64); 4] = [
+        ("less", 0b1000),
+        ("equal", 0b0110),
+        ("greater", 0b0010),
+        ("unordered", 0b0011),
+    ];
+    let mut consumers: Vec<Vec<u8>> = JCC_CONSUMERS.iter().map(|jcc| jcc.to_vec()).collect();
+    for condition in 0..16 {
+        // set<cc> byte ptr [rdi + 0x200]
+        consumers.push(vec![0x0f, 0x90 + condition, 0x87, 0x00, 0x02, 0x00, 0x00]);
+        // cmov<cc> r11, r10
+        consumers.push(vec![0x4d, 0x0f, 0x40 + condition, 0xda]);
+    }
+    consumers.push(PROBE_ALL.to_vec());
+    // lahf
+    consumers.push(vec![0x9f]);
+    // rol rcx, 1
+    consumers.push(vec![0x48, 0xd1, 0xc1]);
+    // adcx rcx, rdx; adox rcx, rdx
+    consumers.push(vec![0x66, 0x48, 0x0f, 0x38, 0xf6, 0xca]);
+    consumers.push(vec![0xf3, 0x48, 0x0f, 0x38, 0xf6, 0xca]);
+    // jrcxz to the next instruction: a block exit that leaves the record alone
+    consumers.push(vec![0xe3, 0x00]);
+    for (_, modifier) in FLAG_MODIFYING_CONSUMERS {
+        consumers.push(modifier.to_vec());
+        // and what reads the flags next: jc, then je
+        consumers.push([modifier, &JCC_CONSUMERS[2][..]].concat());
+        consumers.push([modifier, &JCC_CONSUMERS[4][..]].concat());
+    }
+    for (relation, nzcv) in RELATIONS {
+        for consumer in &consumers {
+            let code = [&consumer[..], &[HLT]].concat();
+            let result = run_serialized(&code, |harness| {
+                seed_registers_and_memory(harness);
+                harness
+                    .cpu
+                    .set_lazy_flags(LazyFlagsOp::HostCompare, 8, nzcv << NZCV_SHIFT, 0, 0);
+            });
+            assert_eq!(result.interpreter_stop, Stop::Halted, "{consumer:02x?}");
+            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                panic!("{relation}, consumer {consumer:02x?}: {difference}");
+            }
+        }
+    }
+}
+
 macro_rules! full_matrix_tests {
     ($($name:ident => $bytes:expr,)*) => {
         $(#[test]

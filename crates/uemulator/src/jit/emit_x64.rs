@@ -4417,7 +4417,7 @@ impl<'a> Gen<'a> {
     }
 
     /// Host flags that answer condition `cc` (not a parity one) from the lazy record, else a
-    /// jump to `generic`: ZF and SF inline from the result of any record but `Eflags`
+    /// jump to `generic`: ZF and SF inline from the result of any record that has one
     /// (`rebuild_zero_and_sign`), everything else from `arch_x64::flags_stub`
     /// (`host_flags_from_record`). The inline test is worth its bytes next to the stub: a
     /// memory destination's self-modifying-code check kills the host flags, so `dec dword
@@ -4441,15 +4441,23 @@ impl<'a> Gen<'a> {
     }
 
     /// Host ZF and SF as the guest's from the lazy record's result, shifted up so the operand
-    /// size's sign bit is bit 63, for every record except `Eflags` (which jumps to `generic`,
-    /// the stub): all of them take ZF and SF from the result alone (`flags::compute`'s `szp`). A store's
+    /// size's sign bit is bit 63, for every record that holds a result: those take ZF and SF from
+    /// it alone (`flags::compute`'s `szp`). `Eflags` and `HostCompare`, which an aarch64 host's
+    /// snapshot can leave here, hold none and jump to `generic`, the stub. A store's
     /// self-modifying-code check clobbers the host flags, so a `dec dword [mem]; jnz` loop
     /// reaches the branch with only the record. Clobbers `ACC`, `OPERAND` and `SCRATCH_C`.
     fn rebuild_zero_and_sign(&mut self, generic: Label) {
-        const _: () = assert!(LazyFlagsOp::Eflags as u8 == 0);
+        // The low bits of the op are 0 for the records without a result and for no other, so one
+        // test finds both.
+        const RESULT_KIND_BITS: u8 = 0xf;
+        const _: () = assert!(
+            LazyFlagsOp::Eflags as u8 & RESULT_KIND_BITS == 0
+                && LazyFlagsOp::HostCompare as u8 & RESULT_KIND_BITS == 0
+                && LazyFlagsOp::SzpCfOf as u8 <= RESULT_KIND_BITS
+        );
         let result = SCRATCH_C;
         self.a.ld_ext(ACC, mem(CPU, LAZY_OP), 2, false);
-        self.a.test_ri(ACC, 0xff, false);
+        self.a.test_ri(ACC, RESULT_KIND_BITS as i32, false);
         self.a.jcc(E, generic);
         self.a.shift_ri(SHR, ACC, LAZY_SIZE_SHIFT as u8, false);
         // The count the shift below takes from cl: 64 - 8 * size
