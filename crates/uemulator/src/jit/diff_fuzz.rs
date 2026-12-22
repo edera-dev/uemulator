@@ -20,7 +20,7 @@
 //! A failure is reduced to the items that matter and printed as bytes, a register file and the
 //! difference (disassemble with `objdump -D -b binary -m i386:x86-64`).
 
-use super::diff_tests::{Rng, fault, without_bit_count_instructions};
+use super::diff_tests::{Rng, without_bit_count_instructions};
 use crate::cpu::cet::{CET_SH_STK_EN, CR4_CET};
 use crate::cpu::decode::{self, CodeMode, DecodeErr};
 use crate::cpu::exception::{
@@ -1813,12 +1813,6 @@ impl Machine {
                 value
             };
         }
-        if config.legacy {
-            // A string destination that runs past 4 GiB is the accepted difference
-            // `straddles_4gib` describes, which also shows in the source page's Accessed bit.
-            const LAST_STRING_ELEMENT: u64 = u32::MAX as u64 - 3;
-            cpu.gpr[RDI] = cpu.gpr[RDI].min(LAST_STRING_ELEMENT);
-        }
         for register in 0..16 {
             cpu.xmm[register] = random_lane(&mut rng);
             cpu.ymm_hi[register] = random_lane(&mut rng);
@@ -1863,39 +1857,6 @@ impl Machine {
         }
         cpu.rip = start;
         cpu.halted = false;
-    }
-}
-
-/// The accepted differences in 32-bit code (`docs/plans/42-legacy-jit.md`, "The 4 GiB wrap" and
-/// "String instructions"): an access that runs past 4 GiB is #GP(0) from generated code, whatever
-/// segment it is through, where the interpreter says #SS(0) through SS and lets implicit stack
-/// accesses wrap; and a string instruction whose destination runs past it reads its source first,
-/// which may fault, where the interpreter checks the destination's limit before that.
-fn straddles_4gib(jit: &Stop, interpreter: &Stop, harness: &Harness) -> bool {
-    const WIDEST: u64 = 64;
-    const WIDEST_STRING_ELEMENT: u64 = 4;
-    let page_fault = |stop: &Stop| {
-        matches!(
-            stop,
-            Stop::Fault {
-                vector: VECTOR_PAGE_FAULT,
-                ..
-            }
-        )
-    };
-    if page_fault(jit) && *interpreter == fault(VECTOR_GENERAL_PROTECTION, Some(0)) {
-        let destination = harness.cpu.gpr[RDI] & u32::MAX as u64;
-        return destination + WIDEST_STRING_ELEMENT - 1 > u32::MAX as u64;
-    }
-    if *jit != fault(VECTOR_GENERAL_PROTECTION, Some(0)) || jit == interpreter {
-        return false;
-    }
-    match interpreter {
-        stop if page_fault(stop) => {
-            let address = harness.cpu.cr2;
-            address < WIDEST || address > u32::MAX as u64 - WIDEST
-        }
-        other => *other == fault(VECTOR_STACK_FAULT, Some(0)),
     }
 }
 
@@ -2067,11 +2028,6 @@ impl Lockstep {
                 ));
             }
             let expected = self.interpreter.harness.run(retired);
-            if self.config.legacy && straddles_4gib(&stop, &expected, &self.interpreter.harness) {
-                let cr2 = self.interpreter.harness.cpu.cr2;
-                self.jit.harness.cpu.cr2 = cr2;
-                break;
-            }
             if stop != expected {
                 return Some(format!(
                     "round {} from {from:#x}, {retired} instructions: jit {stop:?} at {:#x}, interpreter {expected:?} at {:#x}, {}",

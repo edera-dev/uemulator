@@ -7469,23 +7469,15 @@ impl<'a> Gen<'a> {
         self.c.mem(op::I64_STORE, register_offset(GUEST_RSP, false));
     }
 
-    /// One stack slot (`stack_slot`) from `ADDR`. 32-bit slots go through the ordinary 4-byte
-    /// access: the stack helpers are 8 bytes wide, and the one difference, #SS(0) for a
-    /// non-canonical address, cannot happen below 4 GiB.
+    /// One stack slot (`stack_slot`) from `ADDR`.
     fn stack_load(&mut self, index: u32, rip: u64) {
-        if self.legacy32 {
-            self.mem_load(LEGACY_SLOT_SIZE as u8, false, index, rip, false);
-        } else {
-            self.mem_load(PUSH_POP_SIZE as u8, false, index, rip, true);
-        }
+        let size = self.stack_slot() as u8;
+        self.mem_load(size, false, index, rip, true);
     }
 
     fn stack_store(&mut self, value: u32, index: u32, rip: u64) {
-        if self.legacy32 {
-            self.mem_store(LEGACY_SLOT_SIZE as u8, value, index, rip, false);
-        } else {
-            self.mem_store(PUSH_POP_SIZE as u8, value, index, rip, true);
-        }
+        let size = self.stack_slot() as u8;
+        self.mem_store(size, value, index, rip, true);
     }
 
     /// In 32-bit code, sends a near call or ret to the interpreter while a shadow stack is in use

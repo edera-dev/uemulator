@@ -9,8 +9,9 @@ use super::a64::{self, Asm, NOP_WORD};
 use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::emit::{
     ADDRESS, CALL_TARGET, CPU, FLUSH_SCRATCH, Gen, ICOUNT, ICOUNT_SIGN_BIT, PAGE_BASE,
-    PINNED_HOSTS, SAVED_EXTRA, SCRATCH_A, SCRATCH_B, SCRATCH_C, SLOW_INFO, SLOW_RESULT, TLB_BASE,
-    VALUE, host_has_cssc, host_has_lse, host_has_lse2, host_has_rcpc, host_has_rcpc2,
+    PINNED_HOSTS, SAVED_EXTRA, SCRATCH_A, SCRATCH_B, SCRATCH_C, SLOW_INFO, SLOW_RESULT,
+    STACK_SLOT_SIZES, TLB_BASE, VALUE, host_has_cssc, host_has_lse, host_has_lse2, host_has_rcpc,
+    host_has_rcpc2, stack_slot_index,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -341,7 +342,15 @@ pub(crate) fn prologue(base: u64) -> Prologue {
                 disarm,
             )
         }),
-        load_stack: thunk(&mut asm, Access::LoadStack, exit_fail, arm_float, disarm),
+        load_stack: STACK_SLOT_SIZES.map(|size| {
+            thunk(
+                &mut asm,
+                Access::LoadStack { size },
+                exit_fail,
+                arm_float,
+                disarm,
+            )
+        }),
         store: SIZES.map(|size| {
             thunk(
                 &mut asm,
@@ -351,7 +360,15 @@ pub(crate) fn prologue(base: u64) -> Prologue {
                 disarm,
             )
         }),
-        store_stack: thunk(&mut asm, Access::StoreStack, exit_fail, arm_float, disarm),
+        store_stack: STACK_SLOT_SIZES.map(|size| {
+            thunk(
+                &mut asm,
+                Access::StoreStack { size },
+                exit_fail,
+                arm_float,
+                disarm,
+            )
+        }),
     };
     asm.finish();
     Prologue {
@@ -898,9 +915,9 @@ fn exec_stub(asm: &mut Asm, disarm: u64) -> Stub {
 #[derive(Clone, Copy)]
 enum Access {
     Load { size: u8, signed: bool },
-    LoadStack,
+    LoadStack { size: u8 },
     Store { size: u8 },
-    StoreStack,
+    StoreStack { size: u8 },
 }
 
 /// The out-of-line half of an inline memory access, shared by every block: what a block's slow
@@ -944,9 +961,9 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64, arm_float: Stub, disarm:
             size,
             true,
         ),
-        Access::LoadStack => (
+        Access::LoadStack { size } => (
             helpers::helper_load_stack as *const () as usize as u64,
-            8,
+            size,
             true,
         ),
         Access::Store { size } => (
@@ -954,9 +971,9 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64, arm_float: Stub, disarm:
             size,
             false,
         ),
-        Access::StoreStack => (
+        Access::StoreStack { size } => (
             helpers::helper_store_stack as *const () as usize as u64,
-            8,
+            size,
             false,
         ),
     };
@@ -1044,9 +1061,9 @@ fn displaced_access(asm: &mut Asm, access: Access) {
     let (tag, addend, scratch) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
     let (size, stores) = match access {
         Access::Load { size, .. } => (size, false),
-        Access::LoadStack => (8, false),
+        Access::LoadStack { size } => (size, false),
         Access::Store { size } => (size, true),
-        Access::StoreStack => (8, true),
+        Access::StoreStack { size } => (size, true),
     };
     let miss = asm.label();
     asm.ubfx(
@@ -1409,8 +1426,8 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
         addrs.rdtsc,
         addrs.pause,
         addrs.sti,
-        addrs.load_stack,
-        addrs.store_stack,
+        addrs.load_stack[stack_slot_index(8)],
+        addrs.store_stack[stack_slot_index(8)],
         addrs.record_carry,
         addrs.record_eflags,
     ];
@@ -1425,6 +1442,8 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
         symbols.extend(table.iter().map(|stub| stub.address()));
     }
     symbols.push(addrs.arm_float.address());
+    symbols.push(addrs.load_stack[stack_slot_index(4)].address());
+    symbols.push(addrs.store_stack[stack_slot_index(4)].address());
     symbols
 }
 

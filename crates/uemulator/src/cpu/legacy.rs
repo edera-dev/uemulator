@@ -107,7 +107,7 @@ impl Cpu {
 
     pub(super) fn push_legacy(&mut self, size: u8, value: u64) -> ExecResult<()> {
         let sp = self.stack_pointer().wrapping_sub(size as u64) & self.stack_mask();
-        let linear = self.stack_linear(sp)?;
+        let linear = self.stack_linear(sp, size, true)?;
         self.write_stack(linear, size, value)?;
         self.set_stack_pointer(sp);
         Ok(())
@@ -115,7 +115,7 @@ impl Cpu {
 
     pub(super) fn pop_legacy(&mut self, size: u8) -> ExecResult<u64> {
         let sp = self.stack_pointer();
-        let linear = self.stack_linear(sp)?;
+        let linear = self.stack_linear(sp, size, false)?;
         let value = self.read_stack(linear, size)?;
         self.set_stack_pointer(sp.wrapping_add(size as u64) & self.stack_mask());
         Ok(value)
@@ -183,7 +183,7 @@ impl Cpu {
                         self.read_gpr(register as u8, sz, true)
                     };
                     sp = sp.wrapping_sub(sz as u64) & self.stack_mask();
-                    let linear = self.stack_linear(sp)?;
+                    let linear = self.stack_linear(sp, sz, true)?;
                     self.write_stack(linear, sz, value)?;
                 }
                 self.set_stack_pointer(sp);
@@ -192,7 +192,7 @@ impl Cpu {
                 let mut sp = self.stack_pointer();
                 let mut values = [0u64; REG_COUNT];
                 for register in PUSHA_ORDER.iter().rev() {
-                    let linear = self.stack_linear(sp)?;
+                    let linear = self.stack_linear(sp, sz, false)?;
                     let value = self.read_stack(linear, sz)?;
                     sp = sp.wrapping_add(sz as u64) & self.stack_mask();
                     values[*register] = value;
@@ -393,7 +393,7 @@ impl Cpu {
                     0
                 };
                 let sp = self.stack_pointer();
-                let linear = self.stack_linear(sp)?;
+                let linear = self.stack_linear(sp, osz, false)?;
                 let target = self.read_stack(linear, osz)?;
                 let new_ssp = self.shadow_stack_near_return(target)?;
                 self.branch_near(i, target)?;
@@ -405,7 +405,7 @@ impl Cpu {
             0xc8 => self.enter_legacy(i, sz)?,
             0xc9 => {
                 let frame = self.gpr[GPR_RBP] & self.stack_mask();
-                let linear = self.stack_linear(frame)?;
+                let linear = self.stack_linear(frame, sz, false)?;
                 let value = self.read_stack(linear, sz)?;
                 self.set_stack_pointer(frame.wrapping_add(sz as u64) & self.stack_mask());
                 self.write_gpr(GPR_RBP as u8, sz, true, value);
@@ -519,21 +519,21 @@ impl Cpu {
         let level = i.imm2 & ENTER_LEVEL_MASK;
         let frame_base = self.read_gpr(GPR_RBP as u8, size, true);
         let mut sp = self.stack_pointer().wrapping_sub(width) & stack_mask;
-        let linear = self.stack_linear(sp)?;
+        let linear = self.stack_linear(sp, size, true)?;
         self.write_stack(linear, size, frame_base)?;
         let frame_pointer = sp;
         if level > 0 {
             let mut outer = self.gpr[GPR_RBP] & stack_mask;
             for _ in 1..level {
                 outer = outer.wrapping_sub(width) & stack_mask;
-                let linear = self.stack_linear(outer)?;
+                let linear = self.stack_linear(outer, size, false)?;
                 let enclosing = self.read_stack(linear, size)?;
                 sp = sp.wrapping_sub(width) & stack_mask;
-                let linear = self.stack_linear(sp)?;
+                let linear = self.stack_linear(sp, size, true)?;
                 self.write_stack(linear, size, enclosing)?;
             }
             sp = sp.wrapping_sub(width) & stack_mask;
-            let linear = self.stack_linear(sp)?;
+            let linear = self.stack_linear(sp, size, true)?;
             self.write_stack(linear, size, frame_pointer)?;
         }
         self.write_gpr(GPR_RBP as u8, size, true, frame_pointer);

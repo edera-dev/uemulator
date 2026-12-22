@@ -253,18 +253,7 @@ impl Cpu {
                 return Err(violation());
             }
         }
-        let last = offset.wrapping_add(size.max(1) as u64 - 1);
-        let outside = if seg.flags & SEG_TYPE_EXPAND_DOWN != 0 && !seg.is_code() {
-            let top = if seg.flags & SEG_DEFAULT_BIG != 0 {
-                OFFSET_MAX_32
-            } else {
-                OFFSET_MAX_16
-            };
-            offset <= seg.limit as u64 || last > top || last < offset
-        } else {
-            last > seg.limit as u64 || last < offset
-        };
-        if outside {
+        if !seg.contains(offset, size) {
             return Err(violation());
         }
         Ok(seg.base.wrapping_add(offset) & LINEAR_MASK_32)
@@ -397,8 +386,32 @@ impl Cpu {
         self.flush_decode();
     }
 
-    /// Linear address of a stack access at stack offset `sp`.
-    pub(crate) fn stack_linear(&self, sp: u64) -> ExecResult<u64> {
-        self.segment_linear(SEG_SS, sp)
+    /// Linear address of an implicit access to the `size`-byte stack slot at stack offset `sp`,
+    /// #SS(0) unless the whole slot is inside the segment. A stack pointer wraps between slots, not
+    /// inside one: a word pushed with SP = 1 runs past a 64 KiB limit. A slot across the end of a
+    /// 4 GiB segment faults too, as a data operand there does (`segment_access`).
+    pub(crate) fn stack_linear(&self, sp: u64, size: u8, write: bool) -> ExecResult<u64> {
+        self.segment_access(SEG_SS, sp, size, write)
+    }
+}
+
+impl Seg {
+    /// Whether all of the `size` bytes at `offset` are within the segment limit, outside 64-bit
+    /// mode. An expand-down segment holds the offsets above its limit, up to 64 KiB or 4 GiB by B.
+    pub(crate) fn contains(&self, offset: u64, size: u8) -> bool {
+        let last = offset.wrapping_add(size.max(1) as u64 - 1);
+        if last < offset {
+            return false;
+        }
+        if self.flags & SEG_TYPE_EXPAND_DOWN != 0 && !self.is_code() {
+            let top = if self.flags & SEG_DEFAULT_BIG != 0 {
+                OFFSET_MAX_32
+            } else {
+                OFFSET_MAX_16
+            };
+            offset > self.limit as u64 && last <= top
+        } else {
+            last <= self.limit as u64
+        }
     }
 }

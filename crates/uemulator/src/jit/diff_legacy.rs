@@ -430,6 +430,58 @@ fn an_fs_linear_address_wraps_at_4_gib() {
     check_with(&code, flat_wrapping_fs);
 }
 
+/// Four bytes that are inside FS but whose linear address runs past 4 GiB: no limit is violated, so
+/// the access goes on at 0 as the interpreter's does, or takes the page fault it takes.
+#[test]
+fn an_fs_operand_can_run_over_the_top_of_the_linear_addresses() {
+    const FS_BASE: u64 = 0x1000;
+    let codes: [&[u8]; 5] = [
+        &[0x64, 0x8b, 0x07], // mov eax, fs:[edi]
+        &[0x64, 0x89, 0x07], // mov fs:[edi], eax
+        &[0x64, 0x01, 0x07], // add fs:[edi], eax
+        &[0x64, 0xff, 0x37], // push dword ptr fs:[edi]
+        &[0x64, 0x8f, 0x07], // pop dword ptr fs:[edi]
+    ];
+    let mut wrong = Vec::new();
+    let (mut halted, mut second_page_faults) = (0, 0);
+    for code in codes {
+        for linear in 0xffff_fffcu64..=0xffff_ffff {
+            for [top_mapped, bottom_mapped] in [[true, true], [false, true], [true, false]] {
+                let snippet = [code, &[HLT]].concat();
+                let result = run_serialized(&snippet, |h| {
+                    let mut tables = paged_tables(h);
+                    let flags = |mapped| if mapped { PTE_P | PTE_W } else { 0 };
+                    let top = flags(top_mapped);
+                    tables.map_4k(&mut h.cpu, TOP_PAGE, TOP_PAGE_PHYS, PTE_P | PTE_W, top);
+                    tables.map_4m(&mut h.cpu, 0, 0, flags(bottom_mapped));
+                    h.cpu.seg[SEG_FS].base = FS_BASE;
+                    h.cpu.seg[SEG_FS].limit = u32::MAX;
+                    h.cpu.flush_tlb();
+                    h.cpu.gpr[RDI] = linear - FS_BASE;
+                });
+                match result.interpreter_stop {
+                    Stop::Halted => halted += 1,
+                    _ if top_mapped => second_page_faults += 1,
+                    _ => {}
+                }
+                if let Some(difference) = difference_in(&result, HOT_RAM) {
+                    wrong.push(format!(
+                        "{code:02x?} {linear:#x} {top_mapped} {bottom_mapped}: {}",
+                        &difference[..difference.len().min(160)]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(halted > 0 && second_page_faults > 0);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// mov al/eax/ax with an absolute offset, with explicit DS and FS/GS overrides.
 #[test]
 fn moffs_moves_use_the_absolute_offset() {
@@ -1149,7 +1201,7 @@ fn string_and_stack_instructions_fault_on_the_operand_the_interpreter_does() {
     let mut codes: Vec<Vec<u8>> = Vec::new();
     for opcode in [0xa4u8, 0xa6, 0xaa, 0xac, 0xae] {
         for element in [vec![opcode], vec![0x66, opcode | 1], vec![opcode | 1]] {
-            for prefix in [&[][..], &[0xf3], &[0xf2], &[0x64], &[0x67]] {
+            for prefix in [&[][..], &[0xf3], &[0xf2], &[0x64], &[0x36], &[0x67]] {
                 codes.push([prefix, &element[..]].concat());
             }
         }
@@ -1160,17 +1212,22 @@ fn string_and_stack_instructions_fault_on_the_operand_the_interpreter_does() {
     codes.push(vec![0x5e]); // pop esi
     codes.push(vec![0xff, 0x16]); // call dword ptr [esi]
     codes.push(vec![0x9c]); // pushfd
+    codes.push(vec![0x9d]); // popfd
+    codes.push(vec![0xe8, 0, 0, 0, 0]); // call to the next instruction
+    codes.push(vec![0xc3]); // ret
+    codes.push(vec![0xc9]); // leave
+    // Operands through SS, by default and by prefix, and one that is not.
+    codes.push(vec![0x8b, 0x45, 0]); // mov eax, [ebp]
+    codes.push(vec![0x89, 0x45, 0]); // mov [ebp], eax
+    codes.push(vec![0xff, 0x75, 0]); // push dword ptr [ebp]
+    codes.push(vec![0x36, 0x8b, 0x07]); // mov eax, ss:[edi]
+    codes.push(vec![0x3e, 0x8b, 0x45, 0]); // mov eax, ds:[ebp]
     let mut wrong = Vec::new();
     let mut faults = [0; 256];
     for code in &codes {
         let stack = !matches!(code[code.len() - 1], 0xa4..=0xaf);
         for source in addresses {
             for destination in addresses {
-                // A stack slot over 4 GiB: the interpreter checks only its first byte against
-                // SS's limit, and `helpers::within_4gib` all four.
-                if stack && destination + 3 > u32::MAX as u64 {
-                    continue;
-                }
                 let snippet = [&[0x39, 0xd0], &code[..], &[0xf4]].concat(); // cmp eax, edx first
                 let result = run_serialized(&snippet, |h| {
                     let mut tables = paged_tables(h);
@@ -1188,9 +1245,14 @@ fn string_and_stack_instructions_fault_on_the_operand_the_interpreter_does() {
                     h.cpu.gpr[RDI] = destination & mask;
                     if stack {
                         // A push writes below ESP.
-                        let push = if matches!(code[0], 0x8f | 0x5e) { 0 } else { 4 };
+                        let push = if matches!(code[0], 0x8f | 0x5e | 0x9d | 0xc3) {
+                            0
+                        } else {
+                            4
+                        };
                         h.cpu.gpr[RSP] = destination.wrapping_add(push) & u32::MAX as u64;
                         h.cpu.gpr[RDI] = source;
+                        h.cpu.gpr[RBP] = destination;
                     }
                 });
                 if let Stop::Fault { vector, .. } = result.interpreter_stop {
@@ -1205,7 +1267,7 @@ fn string_and_stack_instructions_fault_on_the_operand_the_interpreter_does() {
             }
         }
     }
-    assert!(faults[13] > 0 && faults[14] > 0);
+    assert!(faults[12] > 0 && faults[13] > 0 && faults[14] > 0);
     assert!(
         wrong.is_empty(),
         "{} wrong:\n{}",

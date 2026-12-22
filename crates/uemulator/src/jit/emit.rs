@@ -2049,18 +2049,27 @@ pub(crate) struct Addrs {
     pub cross_page_check: u64,
     /// Memory-access thunks, indexed by `size_index` (1, 2, 4, 8 bytes), for the slow path of
     /// the inline TLB probe: zero-extending loads and stores.
-    /// Sign-extending loads exist for 1, 2 and 4 bytes. The stack variants (push/pop/call/ret)
-    /// differ only in the fault they raise for a non-canonical address.
+    /// Sign-extending loads exist for 1, 2 and 4 bytes. The stack variants (push/pop/call/ret),
+    /// indexed by `stack_slot_index`, raise #SS where the others raise #GP.
     pub load: [Stub; 4],
     pub load_signed: [Stub; 3],
-    pub load_stack: Stub,
+    pub load_stack: [Stub; 2],
     pub store: [Stub; 4],
-    pub store_stack: Stub,
+    pub store_stack: [Stub; 2],
 }
 
 /// Index of an operand size of 1, 2, 4 or 8 bytes in the `Addrs` thunk tables.
 fn size_index(size: u8) -> usize {
     size.trailing_zeros() as usize
+}
+
+/// The stack slots generated code uses: 32-bit code's and 64-bit code's. A 66 prefix's 2-byte
+/// slots stay in the interpreter.
+pub(crate) const STACK_SLOT_SIZES: [u8; 2] = [4, 8];
+
+/// Index of a stack slot size in the `Addrs` stack thunk tables, which follow `STACK_SLOT_SIZES`.
+pub(crate) fn stack_slot_index(size: u8) -> usize {
+    size_index(size) - size_index(STACK_SLOT_SIZES[0])
 }
 
 /// The taken side of a conditional branch before the last instruction, emitted out of line by
@@ -3724,11 +3733,6 @@ impl<'a> Gen<'a> {
         self.load_access(dst, size, extension, insn_index, rip, false);
     }
 
-    /// `mem_load` for an implicit stack access: only the slow path differs (#SS, not #GP).
-    fn stack_load(&mut self, dst: u32, insn_index: u32, rip: u64) {
-        self.load_access(dst, 8, Extension::Zero, insn_index, rip, true);
-    }
-
     /// Loads the `size`-byte memory operand of `insn` straight into guest register `reg` (bits
     /// 15:8 of it with `high`), as an instruction of operand size `operand_size` writes it. A fault leaves the
     /// register alone.
@@ -3803,11 +3807,6 @@ impl<'a> Gen<'a> {
     /// keep `VALUE`: the slow path moves `value` there for the thunk.
     fn mem_store_from(&mut self, value: u32, size: u8, insn_index: u32, rip: u64) {
         self.store_access(value, size, insn_index, rip, false);
-    }
-
-    /// `mem_store` for an implicit stack access; see `stack_load`.
-    fn stack_store(&mut self, insn_index: u32, rip: u64) {
-        self.store_access(VALUE, 8, insn_index, rip, true);
     }
 
     fn store_access(&mut self, value: u32, size: u8, insn_index: u32, rip: u64, stack: bool) {
@@ -4642,24 +4641,17 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// `stack_load` of one slot (`stack_slot`). 32-bit slots go through the ordinary 4-byte
-    /// access: the stack thunks are 8 bytes wide, and the only difference, #SS(0) for a
-    /// non-canonical address, cannot happen below 4 GiB.
+    /// `mem_load` of one stack slot (`stack_slot`), an implicit stack access: only the slow path
+    /// differs (#SS, not #GP).
     fn stack_load_slot(&mut self, dst: u32, insn_index: u32, rip: u64) {
-        if self.legacy32 {
-            self.mem_load(dst, 4, false, insn_index, rip);
-        } else {
-            self.stack_load(dst, insn_index, rip);
-        }
+        let size = self.stack_slot() as u8;
+        self.load_access(dst, size, Extension::Zero, insn_index, rip, true);
     }
 
-    /// `stack_store` of one slot; see `stack_load_slot`.
+    /// `mem_store` of one stack slot; see `stack_load_slot`.
     fn stack_store_slot(&mut self, insn_index: u32, rip: u64) {
-        if self.legacy32 {
-            self.mem_store(4, insn_index, rip);
-        } else {
-            self.stack_store(insn_index, rip);
-        }
+        let size = self.stack_slot() as u8;
+        self.store_access(VALUE, size, insn_index, rip, true);
     }
 
     /// rsp = `ADDRESS` + `popped`, the end of a near return. Uses `SCRATCH_A`.
@@ -5507,7 +5499,7 @@ impl<'a> Gen<'a> {
                     stack,
                 } => {
                     let thunk = if stack {
-                        self.addrs.load_stack
+                        self.addrs.load_stack[stack_slot_index(size)]
                     } else if extension != Extension::Zero && size < 8 {
                         self.addrs.load_signed[size_index(size)]
                     } else {
@@ -5531,7 +5523,7 @@ impl<'a> Gen<'a> {
                         self.asm.mov(VALUE, value);
                     }
                     let thunk = if stack {
-                        self.addrs.store_stack
+                        self.addrs.store_stack[stack_slot_index(size)]
                     } else {
                         self.addrs.store[size_index(size)]
                     };
@@ -15717,9 +15709,9 @@ mod tests {
         cross_page_check: 0,
         load: [Stub::DUMMY; 4],
         load_signed: [Stub::DUMMY; 3],
-        load_stack: Stub::DUMMY,
+        load_stack: [Stub::DUMMY; 2],
         store: [Stub::DUMMY; 4],
-        store_stack: Stub::DUMMY,
+        store_stack: [Stub::DUMMY; 2],
         arm_float: Stub::DUMMY,
     };
 

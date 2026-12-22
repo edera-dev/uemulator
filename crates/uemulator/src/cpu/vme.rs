@@ -94,7 +94,7 @@ impl Cpu {
             return Err(Exception::general_protection(0));
         }
         let sp = self.stack_pointer();
-        let image = self.read_stack(self.stack_linear(sp)?, 2)?;
+        let image = self.read_stack(self.stack_linear(sp, 2, false)?, 2)?;
         self.load_virtual_flags(image)?;
         self.set_stack_pointer(sp.wrapping_add(2));
         Ok(())
@@ -109,7 +109,7 @@ impl Cpu {
         let sp = self.stack_pointer();
         let mask = self.stack_mask();
         let pop = |cpu: &mut Cpu, index: u64| -> ExecResult<u64> {
-            let linear = cpu.stack_linear(sp.wrapping_add(2 * index) & mask)?;
+            let linear = cpu.stack_linear(sp.wrapping_add(2 * index) & mask, 2, false)?;
             cpu.read_stack(linear, 2)
         };
         let ip = pop(self, 0)?;

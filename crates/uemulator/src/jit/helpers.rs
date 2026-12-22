@@ -8,12 +8,12 @@
 use crate::prelude::*;
 
 use crate::cpu::debug::{OP_SYSCALL, OP_SYSRET};
-use crate::cpu::decode::{CodeMode, Insn};
+use crate::cpu::decode::{CodeMode, Insn, NO_SEG};
 use crate::cpu::exception::{Exception, VECTOR_PAGE_FAULT};
 use crate::cpu::exec::OP_IRET;
 use crate::cpu::invlpgb::{MODRM_INVLPGB, MODRM_TLBSYNC};
 use crate::cpu::modes::JitMode;
-use crate::cpu::{Cpu, SEG_CS, SEG_FS, SEG_GS};
+use crate::cpu::{Cpu, SEG_CS, SEG_DS, SEG_ES, SEG_FS, SEG_GS, SEG_SS};
 #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
 use crate::cpu::{SEG_NON_SYSTEM, SEG_TYPE_READ_WRITE};
 
@@ -271,15 +271,46 @@ fn slow_access<T>(cpu: &mut Cpu, access: impl FnOnce(&mut Cpu) -> T) -> T {
 /// Largest linear address outside 64-bit mode.
 const LINEAR_MAX_32: u64 = 0xffff_ffff;
 
+/// The string instructions whose only operand is the destination.
+const STOS_AND_SCAS: [u16; 4] = [0xaa, 0xab, 0xae, 0xaf];
+
+/// What a slow-path access is for: an implicit stack access faults as #SS.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccessKind {
+    Operand,
+    Stack,
+}
+
 /// Outside 64-bit mode a flat segment's 4 GiB limit applies to every byte of an access, so one
-/// that starts below 4 GiB and runs past it is #GP(0) (`Cpu::segment_access`). Generated code
-/// never sees it: the access crosses a page, so it misses the TLB and lands here. Through SS the
-/// interpreter raises #SS(0) instead; the helper cannot tell (`docs/plans/42-legacy-jit.md`).
-fn within_4gib(cpu: &Cpu, linear_addr: u64, size: u64) -> Result<(), Exception> {
-    if !cpu.is_long64() && linear_addr.wrapping_add(size.max(1) - 1) > LINEAR_MAX_32 {
-        return Err(Exception::general_protection(0));
+/// that starts below 4 GiB and runs past it is #SS(0) through SS and #GP(0) through DS or ES
+/// (`Cpu::segment_access`). Generated code never sees it: the access crosses a page, so it misses
+/// the TLB and lands here. Which segment an operand is through takes decoding the instruction
+/// again, from `cpu.rip` as in `load_fault`. An FS or GS operand has had its limit checked by the
+/// generated code (`Gen::legacy_segment`): with a base it can run past the top of the linear
+/// addresses inside its segment, and goes on at 0. A string instruction's destination is through
+/// ES whatever the prefix; that of movs and cmps, which have a source too, never gets here
+/// (`Gen::legacy_string`).
+fn within_4gib(
+    cpu: &mut Cpu,
+    linear_addr: u64,
+    size: u64,
+    kind: AccessKind,
+) -> Result<(), Exception> {
+    if cpu.is_long64() || linear_addr.wrapping_add(size.max(1) - 1) <= LINEAR_MAX_32 {
+        return Ok(());
     }
-    Ok(())
+    let segment = match (kind, cpu.fetch_decode()) {
+        (AccessKind::Stack, _) => SEG_SS,
+        (AccessKind::Operand, Ok(insn)) if STOS_AND_SCAS.contains(&insn.op) => SEG_ES,
+        (AccessKind::Operand, Ok(insn)) if insn.seg != NO_SEG => insn.seg as usize,
+        (AccessKind::Operand, Ok(insn)) if insn.ss_default => SEG_SS,
+        (AccessKind::Operand, _) => SEG_DS,
+    };
+    match segment {
+        SEG_FS | SEG_GS => Ok(()),
+        SEG_SS => Err(Exception::stack_fault(0)),
+        _ => Err(Exception::general_protection(0)),
+    }
 }
 
 /// The exception a failed slow-path load reports. Every generator loads the memory operand of a
@@ -316,7 +347,7 @@ pub(crate) extern "C" fn helper_load(
 ) -> LoadResult {
     cpu.rip = rip;
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Operand)?;
         cpu.read(linear_addr, size as u8)
     }) {
         Ok(value) => LoadResult {
@@ -333,8 +364,8 @@ pub(crate) extern "C" fn helper_load(
     }
 }
 
-/// `helper_load` for the implicit stack accesses of push/pop/call/ret: a non-canonical address is
-/// #SS(0), not #GP(0) (`Cpu::read_stack`).
+/// `helper_load` for the implicit stack accesses of push/pop/call/ret: a non-canonical address, or
+/// a 32-bit slot across 4 GiB, is #SS(0), not #GP(0) (`Cpu::read_stack`).
 #[cfg(target_arch = "aarch64")]
 pub(crate) extern "C" fn helper_load_stack(
     cpu: &mut Cpu,
@@ -344,7 +375,7 @@ pub(crate) extern "C" fn helper_load_stack(
 ) -> LoadResult {
     cpu.rip = rip;
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Stack)?;
         cpu.read_stack(linear_addr, size as u8)
     }) {
         Ok(value) => LoadResult {
@@ -371,7 +402,7 @@ pub(crate) extern "C" fn helper_store_stack(
 ) -> u64 {
     cpu.rip = rip;
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Stack)?;
         cpu.write_stack(linear_addr, size as u8, value)
     }) {
         Ok(()) => STATUS_OK,
@@ -395,7 +426,7 @@ pub(crate) extern "C" fn helper_store(
 ) -> u64 {
     cpu.rip = rip;
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Operand)?;
         cpu.write(linear_addr, size as u8, value)
     }) {
         Ok(()) => STATUS_OK,
@@ -420,7 +451,7 @@ pub(crate) extern "C" fn helper_load_via_out(
     out: *mut u64,
 ) -> u64 {
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Operand)?;
         cpu.read(linear_addr, size as u8)
     }) {
         Ok(value) => {
@@ -443,7 +474,7 @@ pub(crate) extern "C" fn helper_load_stack_via_out(
     out: *mut u64,
 ) -> u64 {
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Stack)?;
         cpu.read_stack(linear_addr, size as u8)
     }) {
         Ok(value) => {
@@ -465,7 +496,7 @@ pub(crate) extern "C" fn helper_store_stack_x64(
     value: u64,
 ) -> u64 {
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Stack)?;
         cpu.write_stack(linear_addr, size as u8, value)
     }) {
         Ok(()) => STATUS_OK,
@@ -484,7 +515,7 @@ pub(crate) extern "C" fn helper_store_x64(
     value: u64,
 ) -> u64 {
     match slow_access(cpu, |cpu| {
-        within_4gib(cpu, linear_addr, size)?;
+        within_4gib(cpu, linear_addr, size, AccessKind::Operand)?;
         cpu.write(linear_addr, size as u8, value)
     }) {
         Ok(()) => STATUS_OK,
