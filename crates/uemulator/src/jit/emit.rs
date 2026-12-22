@@ -566,6 +566,19 @@ struct Sha256State {
     halfway: bool,
 }
 
+impl Sha256State {
+    /// `rounds`, a `sha256rnds2`, is the one that goes on from this state. That there is a state
+    /// does not say so: a program may hash two messages at once, or start on a new one.
+    fn goes_on_with(self, rounds: &Insn) -> bool {
+        let expected = if self.halfway {
+            (self.abef, self.cdgh)
+        } else {
+            (self.cdgh, self.abef)
+        };
+        rounds.md == MODRM_MOD_REGISTER && (rounds.reg, rounds.rm) == expected
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Sha256Lane {
     Abcd,
@@ -4988,29 +5001,20 @@ impl<'a> Gen<'a> {
 
     /// Instruction `index` neither uses the registers of a SHA-256 state kept in the host's
     /// order nor goes anywhere in the block but on, so the state can stay: as long as no field
-    /// of its ModRM is their number, whatever kind of register that names. The rounds that go on
-    /// from the state count too.
+    /// of its ModRM is their number, whatever kind of register that names. Of all `sha256rnds2`
+    /// only the one that goes on from the state counts.
     fn leaves_sha256(&self, index: usize, state: Sha256State) -> bool {
         let insn = &self.insns[index];
         let is_register = insn.md == MODRM_MOD_REGISTER;
         if self.plan.joins[index] || ends_block(insn) || is_conditional_branch(insn) {
             return false;
         }
-        if is_register
-            && whole_vector(insn).is_some_and(|form| form.op == WholeVectorOp::Sha256Rounds2)
-        {
-            let expected = if state.halfway {
-                (state.abef, state.cdgh)
-            } else {
-                (state.cdgh, state.abef)
-            };
-            if (insn.reg, insn.rm) == expected {
-                return state.halfway
-                    || super::vector::next_sha256_rounds(self.insns, index, |k| {
-                        self.plan.joins[k]
-                    })
-                    .is_some();
-            }
+        if whole_vector(insn).is_some_and(|form| form.op == WholeVectorOp::Sha256Rounds2) {
+            // Rounds on anything else, a memory operand included, may start a state of their own.
+            let next = |k: usize| self.plan.joins[k];
+            return state.goes_on_with(insn)
+                && (state.halfway
+                    || super::vector::next_sha256_rounds(self.insns, index, next).is_some());
         }
         let is_state = |register: u8| register == state.cdgh || register == state.abef;
         !insn.vex && !insn.evex && !is_state(insn.reg) && !(is_register && is_state(insn.rm))
@@ -14645,6 +14649,9 @@ impl<'a> Gen<'a> {
             && self.next_sha256_rounds.take() == Some(insn_index as usize)
         {
             if let Some(state) = &mut self.vector_cache.lanes.sha256 {
+                if cfg!(test) {
+                    assert!(state.halfway && state.goes_on_with(insn));
+                }
                 // The state after both halves is the one the slots have; only the old one goes.
                 state.halfway = false;
                 for lane in [Sha256Lane::AbcdBefore, Sha256Lane::EfghBefore] {
@@ -14746,7 +14753,15 @@ impl<'a> Gen<'a> {
         let next = super::vector::next_sha256_rounds(self.insns, index, |k| self.plan.joins[k]);
         self.next_sha256_rounds = next;
         let schedule = self.lane_source(XMM_OFFSET);
-        let kept = self.vector_cache.lanes.sha256.is_some();
+        let state = self.vector_cache.lanes.sha256;
+        let kept = state.is_some_and(|state| !state.halfway && state.goes_on_with(insn));
+        if cfg!(test) {
+            // The slow path is registered: too late to settle it, and its registers would be lost.
+            assert!(
+                kept || state.is_none(),
+                "`leaves_sha256` kept another state"
+            );
+        }
         if !kept {
             let cdgh = self.lane_source(xmm(insn.reg));
             let abef = if insn.md == MODRM_MOD_REGISTER {
