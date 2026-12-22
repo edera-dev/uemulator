@@ -3837,6 +3837,43 @@ mod tests {
         assert_eq!(get(&h, SAVE_RAX, 8), 0xfeed_face_cafe_beef);
     }
 
+    /// A guest returns to an address its host called from, off the same place on the stack, and the
+    /// nested tables put another page there. The host's calls are in the JIT's return rings with
+    /// landings that look at no TLB, so the world switch has to empty them: nothing else does
+    /// when both sides keep their TLBs, as from the second VMRUN here.
+    #[test]
+    fn a_guest_returning_where_its_host_called_from_runs_its_own_page() {
+        const CALLEE: u64 = SCRATCH;
+        const ROUNDS: u64 = 5;
+        const GUEST_RESULT: u64 = 0x77;
+        // again: call rsi; add rbx, 1; dec ecx; jnz again; hlt
+        const HOST_PAGE: &[u8] = &[
+            0xff, 0xd6, 0x48, 0x83, 0xc3, 0x01, 0xff, 0xc9, 0x75, 0xf6, 0xf4,
+        ];
+        // nop; nop; mov eax, 0x77; cpuid
+        const GUEST_PAGE: &[u8] = &[0x90, 0x90, 0xb8, 0x77, 0x00, 0x00, 0x00, 0x0f, 0xa2];
+        // mov dword [rax + SAVE_RIP], the ret below; mov [rax + SAVE_RSP], rsp; vmrun;
+        // add rdx, [rax + SAVE_RAX]; ret
+        const CALLEE_CODE: &[u8] = &[
+            0xc7, 0x80, 0x78, 0x05, 0x00, 0x00, 0x1b, 0x00, 0x40, 0x00, 0x48, 0x89, 0xa0, 0xd8,
+            0x05, 0x00, 0x00, 0x0f, 0x01, 0xd8, 0x48, 0x03, 0x90, 0xf8, 0x05, 0x00, 0x00, 0xc3,
+        ];
+        const _: () = assert!(CALLEE + CALLEE_CODE.len() as u64 - 1 == 0x40_001b);
+        let mut h = nested_rig(&[0xf4]);
+        h.write(NESTED_REMAPPED_GPA, HOST_PAGE);
+        h.write(NESTED_REMAPPED_HPA, GUEST_PAGE);
+        h.write(CALLEE, CALLEE_CODE);
+        h.cpu.rip = NESTED_REMAPPED_GPA;
+        h.cpu.gpr[crate::testkit::RSI] = CALLEE;
+        h.cpu.gpr[RCX] = ROUNDS;
+        h.cpu.gpr[RBX] = 0;
+        h.cpu.gpr[RDX] = 0;
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
+        assert_eq!(h.cpu.gpr[RDX], ROUNDS * GUEST_RESULT);
+        assert_eq!(h.cpu.gpr[RBX], ROUNDS);
+    }
+
     /// A host on 5-level paging (its PML5's first entry is the old PML4) gets 5-level nested
     /// tables: the same identity tables under a PML5. The guest inherits LA57 from the host's
     /// state and walks five levels of its own, each table through the nested ones.
@@ -4984,6 +5021,7 @@ mod tests {
         };
     }
     jit_scenarios!(
+        a_guest_returning_where_its_host_called_from_runs_its_own_page,
         a_guest_cpuid_exits_with_the_intercept_code_and_the_state_before_the_instruction,
         guest_gprs_are_shared_with_the_host_apart_from_rax_and_rsp,
         instruction_intercept_table,

@@ -225,6 +225,103 @@ fn round_trips_from_compatibility_mode_match_the_interpreter() {
     }
 }
 
+/// A call at one privilege level and the ret of its return address, from the same place on the
+/// stack, at the other: the page the call ran in is not executable there, which a return-ring
+/// landing (`Gen::return_landing`) does not look at. The rounds before the last link the landing.
+#[test]
+fn a_return_at_another_privilege_level_than_its_call_checks_the_page_again() {
+    const ROUNDS: u64 = 5;
+    const CR4_SMEP: u64 = 1 << 20;
+    const VECTOR_PF: u8 = 14;
+    // again: call f; add r10, 1; dec r8d; jnz again; ud2
+    // f: cmp r8d, 1; jne out; lea rax, [rsp]; push 0x2b; push rax; push 2; push 0x23; push rcx;
+    //    iretq; out: ret
+    const KERNEL_CALLS: &[u8] = &[
+        0xe8, 0x0b, 0x00, 0x00, 0x00, 0x49, 0x83, 0xc2, 0x01, 0x41, 0xff, 0xc8, 0x75, 0xf2, 0x0f,
+        0x0b, 0x41, 0x83, 0xf8, 0x01, 0x75, 0x0e, 0x48, 0x8d, 0x04, 0x24, 0x6a, 0x2b, 0x50, 0x6a,
+        0x02, 0x6a, 0x23, 0x51, 0x48, 0xcf, 0xc3,
+    ];
+    // The same with f: cmp r8d, 1; jne out; syscall; out: ret
+    const USER_CALLS: &[u8] = &[
+        0xe8, 0x0b, 0x00, 0x00, 0x00, 0x49, 0x83, 0xc2, 0x01, 0x41, 0xff, 0xc8, 0x75, 0xf2, 0x0f,
+        0x0b, 0x41, 0x83, 0xf8, 0x01, 0x75, 0x02, 0x0f, 0x05, 0xc3,
+    ];
+    const RET: &[u8] = &[0xc3];
+    const STACK: u64 = USER_PAGE + PAGE;
+    let run = |calls_from_kernel: bool, jit| {
+        let (user, kernel) = if calls_from_kernel {
+            (RET, KERNEL_CALLS)
+        } else {
+            (USER_CALLS, RET)
+        };
+        let mut h = rig(user, kernel, jit)?;
+        h.cpu.cr4 |= CR4_SMEP;
+        h.cpu.flush_tlb();
+        if calls_from_kernel {
+            enter_kernel(&mut h, RESERVED_ONE);
+        } else {
+            enter_user(&mut h);
+            h.cpu.gpr[R10] = 0;
+        }
+        h.cpu.gpr[RSP] = STACK;
+        h.cpu.gpr[R8] = ROUNDS;
+        let stop = h.run(1_000);
+        assert!(
+            matches!(
+                stop,
+                Stop::Fault {
+                    vector: VECTOR_PF,
+                    ..
+                }
+            ),
+            "calls from the kernel: {calls_from_kernel}, jit {jit}: {stop:?}"
+        );
+        assert_eq!(h.cpu.gpr[R10], ROUNDS - 1);
+        Some((stop, h.snapshot()))
+    };
+    for calls_from_kernel in [true, false] {
+        let interpreted = run(calls_from_kernel, false).unwrap();
+        if let Some(jitted) = run(calls_from_kernel, true) {
+            assert_eq!(jitted, interpreted);
+        }
+    }
+}
+
+/// A call in 64-bit mode and the ret of its return address in compatibility mode: the
+/// continuation is the same address and the same bytes, which mean something else there, and a
+/// return-ring landing leads to the block compiled for 64-bit mode.
+#[test]
+fn a_return_in_another_mode_than_its_call_runs_the_code_of_that_mode() {
+    // again: call f; inc rax (dec eax; inc eax in compatibility mode); dec ecx; jnz again; hlt
+    // f: cmp ecx, 1; jne out; push COMPAT_CS; lea rdx, [rip + out]; push rdx; lretq; out: ret
+    const CODE: &[u8] = &[
+        0xe8, 0x08, 0x00, 0x00, 0x00, 0x48, 0xff, 0xc0, 0xff, 0xc9, 0x75, 0xf4, 0xf4, 0x83, 0xf9,
+        0x01, 0x75, 0x0c, 0x6a, 0x58, 0x48, 0x8d, 0x15, 0x03, 0x00, 0x00, 0x00, 0x52, 0x48, 0xcb,
+        0xc3,
+    ];
+    const ROUNDS: u64 = 5;
+    // The return address goes to a multiple of 2 KiB: the ring counts 8-byte slots in one mode
+    // and 4-byte ones in the other, and only there do both find the same entry.
+    const STACK: u64 = STACK_TOP - 0x1000 + 8;
+    let run = |jit| {
+        let mut h = Harness::new(CODE);
+        if jit && !h.enable_jit() {
+            return None;
+        }
+        install_test_gdt(&mut h);
+        h.cpu.gpr[RSP] = STACK;
+        h.cpu.gpr[RAX] = 0;
+        h.cpu.gpr[RCX] = ROUNDS;
+        assert_eq!(h.run(1_000), Stop::Halted, "jit {jit}");
+        assert_eq!(h.cpu.gpr[RAX], ROUNDS - 1, "jit {jit}");
+        Some(h.snapshot())
+    };
+    let interpreted = run(false).unwrap();
+    if let Some(jitted) = run(true) {
+        assert_eq!(jitted, interpreted);
+    }
+}
+
 /// Makes the 8259 master deliver IRQ 1 at `IRQ_VECTOR`, and raises it.
 const IRQ_VECTOR: u8 = 0x21;
 

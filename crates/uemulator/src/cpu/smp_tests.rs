@@ -1897,3 +1897,256 @@ fn each_vcpu_shares_the_task_priority_of_its_own_apic() {
         assert_eq!(cpu.task_priority.get(), priority);
     }
 }
+
+/// Another vCPU flushes the cache, or evicts the segment a call's block is in, while this one is
+/// between the call and its ret: the return ring still names a landing in code that is gone.
+#[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+#[test]
+fn returns_survive_flushes_and_evictions_by_other_vcpus() {
+    // `FLUSH_WORKER` and `FLUSH_BSP` with a call and a return round the loop:
+    //   mov ecx, 3000; top: call f; lock inc dword [COUNTER]; dec ecx; jnz top
+    //   (the worker) lock inc dword [EXITED]; cli; hlt; f: jmp g; g: ret
+    const FLUSH_CALLING_WORKER: [u8; 35] = [
+        0xb9, 0xb8, 0x0b, 0x00, 0x00, 0xe8, 0x16, 0x00, 0x00, 0x00, 0xf0, 0xff, 0x04, 0x25, 0x20,
+        0x00, 0x40, 0x00, 0xff, 0xc9, 0x75, 0xef, 0xf0, 0xff, 0x04, 0x25, 0x18, 0x00, 0x40, 0x00,
+        0xfa, 0xf4, 0xeb, 0x00, 0xc3,
+    ];
+    //   (the bootstrap processor) jmp wait; wait: xchg ax, ax; cmp dword [EXITED], 2; jne wait; cli;
+    //   hlt; f: jmp g; g: ret
+    const FLUSH_CALLING_BSP: [u8; 41] = [
+        0xb9, 0xb8, 0x0b, 0x00, 0x00, 0xe8, 0x1c, 0x00, 0x00, 0x00, 0xf0, 0xff, 0x04, 0x25, 0x20,
+        0x00, 0x40, 0x00, 0xff, 0xc9, 0x75, 0xef, 0xeb, 0x00, 0x66, 0x90, 0x83, 0x3c, 0x25, 0x18,
+        0x00, 0x40, 0x00, 0x02, 0x75, 0xf4, 0xfa, 0xf4, 0xeb, 0x00, 0xc3,
+    ];
+    type Limit = fn(&crate::jit::Jit);
+    let limits: [Limit; 2] = [
+        |jit| jit.set_block_limit(FLUSH_BLOCK_LIMIT),
+        |jit| jit.set_segment_limit(1),
+    ];
+    for (case, limit) in limits.into_iter().enumerate() {
+        let run = run_threads_with(
+            &FLUSH_CALLING_BSP,
+            1 + STALE_WORKERS,
+            true,
+            |cpu| {
+                place(cpu, STALE_WORKER_CODE, &FLUSH_CALLING_WORKER);
+                if let Some(jit) = &cpu.jit {
+                    limit(jit);
+                }
+            },
+            |cpus| start_workers(cpus, STALE_WORKER_CODE),
+        );
+        assert_thread_shutdown(&run);
+        assert_eq!(
+            run.read_u32(FLUSH_COUNTER),
+            (1 + STALE_WORKERS as u32) * FLUSH_ITERATIONS,
+            "case {case}: an increment was lost"
+        );
+        if let Some(cache) = run.bsp.jit.as_ref() {
+            let stats = cache.stats();
+            assert!(stats.resets + stats.evictions > 0, "case {case}: {stats:?}");
+        }
+    }
+}
+
+/// Starts every vCPU but the bootstrap processor at `rip`, each on a stack of its own.
+fn start_workers(cpus: &mut [Cpu], rip: u64) {
+    let (bsp, others) = cpus.split_first_mut().unwrap();
+    for (index, worker) in others.iter_mut().enumerate() {
+        let stack = STALE_WORKER_STACKS + (index as u64 + 1) * STALE_WORKER_STACK_BYTES;
+        start_in_long_mode(worker, bsp, rip, stack);
+    }
+}
+
+const REWRITE_VERSION: u64 = STALE_DATA;
+const REWRITE_FAILURES: u64 = STALE_DATA + 0x10;
+const REWRITE_FINISHED: u64 = STALE_DATA + 0x18;
+const REWRITE_CALLER: u64 = STALE_DATA + 0x1000;
+const REWRITE_CALLEE: u64 = STALE_DATA + 0x2000;
+const REWRITE_ROUNDS: u32 = 400;
+/// The writer rewrites on every fourth round: the ones between translate the call's block again,
+/// link its landing to the continuation and return through it.
+const REWRITE_EVERY: u32 = 4;
+// mov esi, 400; again: mov eax, CALLEE; call rax; mov r8d, 0 (the writer's version);
+// cmp r8d, [VERSION]; je ok; inc dword [FAILURES]; ok: dec esi; jnz again
+// mov dword [FINISHED], 1; cli; hlt
+const REWRITE_CALLER_CODE: [u8; 52] = [
+    0xbe, 0x90, 0x01, 0x00, 0x00, 0xb8, 0x00, 0x20, 0x40, 0x00, 0xff, 0xd0, 0x41, 0xb8, 0x00, 0x00,
+    0x00, 0x00, 0x44, 0x3b, 0x04, 0x25, 0x00, 0x00, 0x40, 0x00, 0x74, 0x07, 0xff, 0x04, 0x25, 0x10,
+    0x00, 0x40, 0x00, 0xff, 0xce, 0x75, 0xde, 0xc7, 0x04, 0x25, 0x18, 0x00, 0x40, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0xfa, 0xf4,
+];
+// test esi, 3; jnz out; mov [REQUEST], esi; wait: pause; cmp [DONE], esi; jne wait;
+// xor eax, eax; cpuid; out: ret
+const REWRITE_CALLEE_CODE: [u8; 31] = [
+    0xf7, 0xc6, 0x03, 0x00, 0x00, 0x00, 0x75, 0x16, 0x89, 0x34, 0x25, 0x08, 0x00, 0x40, 0x00, 0xf3,
+    0x90, 0x39, 0x34, 0x25, 0x0c, 0x00, 0x40, 0x00, 0x75, 0xf5, 0x31, 0xc0, 0x0f, 0xa2, 0xc3,
+];
+// mov ebx, 400; mov edi, 1; next: pause; cmp [REQUEST], ebx; jne next
+// mov [CALLER + 14], edi (the immediate); mov [VERSION], edi; mov [DONE], ebx
+// inc edi; sub ebx, 4; jnz next; cli; hlt
+const REWRITE_WRITER_CODE: [u8; 51] = [
+    0xbb, 0x90, 0x01, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xf3, 0x90, 0x39, 0x1c, 0x25, 0x08,
+    0x00, 0x40, 0x00, 0x75, 0xf5, 0x89, 0x3c, 0x25, 0x0e, 0x10, 0x40, 0x00, 0x89, 0x3c, 0x25, 0x00,
+    0x00, 0x40, 0x00, 0x89, 0x1c, 0x25, 0x0c, 0x00, 0x40, 0x00, 0xff, 0xc7, 0x83, 0xeb, 0x04, 0x75,
+    0xd9, 0xfa, 0xf4,
+];
+
+/// The code after a call is rewritten by another vCPU while the callee runs. That empties no
+/// return ring: the landing the ret takes is still there, in the call's own (dropped) block, and
+/// it is `Jit::invalidate_page` taking the landing's link away that sends the ret to a new
+/// translation.
+#[test]
+fn code_after_a_call_rewritten_by_another_vcpu_during_the_call_is_what_the_ret_runs() {
+    both_engines(|jit| {
+        // mov eax, CALLER; jmp rax
+        const START: [u8; 7] = [0xb8, 0x00, 0x10, 0x40, 0x00, 0xff, 0xe0];
+        const WRITER: u64 = STALE_DATA + 0x3000;
+        let run = run_threads_with(
+            &START,
+            2,
+            jit,
+            |cpu| {
+                place(cpu, REWRITE_CALLER, &REWRITE_CALLER_CODE);
+                place(cpu, REWRITE_CALLEE, &REWRITE_CALLEE_CODE);
+                place(cpu, WRITER, &REWRITE_WRITER_CODE);
+            },
+            |cpus| start_workers(cpus, WRITER),
+        );
+        assert_thread_shutdown(&run);
+        assert_eq!(run.read_u32(REWRITE_FINISHED), 1);
+        assert_eq!(
+            run.read_u32(REWRITE_VERSION),
+            REWRITE_ROUNDS / REWRITE_EVERY
+        );
+        assert_eq!(run.read_u32(REWRITE_FAILURES), 0, "jit {jit}");
+    });
+}
+
+/// Guest loops with no end that generated code can stay in: one block jumping to itself, a cycle
+/// of linked blocks, and one closed by a call and its ret.
+const ENDLESS_LOOPS: [&[u8]; 3] = [
+    // spin: inc rbx; jmp spin
+    &[0x48, 0xff, 0xc3, 0xeb, 0xfb],
+    // spin: inc rbx; jmp a; a: inc rbx; jmp b; b: inc rbx; jmp spin
+    &[
+        0x48, 0xff, 0xc3, 0xeb, 0x00, 0x48, 0xff, 0xc3, 0xeb, 0x00, 0x48, 0xff, 0xc3, 0xeb, 0xf1,
+    ],
+    // spin: call f; inc rbx; jmp spin; f: ret
+    &[
+        0xe8, 0x05, 0x00, 0x00, 0x00, 0x48, 0xff, 0xc3, 0xeb, 0xf6, 0xc3,
+    ],
+];
+
+/// What another thread asks of a vCPU (an interrupt, an exclusive section, the stop flag) is seen
+/// by `Cpu::before_step` and nowhere in generated code, so how soon it is answered is how soon an
+/// endless loop comes back there: every `EVENT_INTERVAL` instructions and the rest of a block.
+#[test]
+fn an_endless_loop_comes_back_to_the_run_loop_every_event_interval() {
+    /// More than any block above has.
+    const BLOCK_REST: u64 = 8;
+    const STOP_AFTER: std::time::Duration = std::time::Duration::from_millis(20);
+    for code in ENDLESS_LOOPS {
+        let mut h = Harness::new(code);
+        if !h.enable_jit() {
+            return;
+        }
+        h.cpu.next_event = 0;
+        let stop = h.cpu.stop.clone();
+        let asker = std::thread::spawn(move || {
+            std::thread::sleep(STOP_AFTER);
+            stop.store(true, Ordering::SeqCst);
+        });
+        let mut longest = 0;
+        loop {
+            match h.cpu.before_step() {
+                BeforeStep::Exit(reason) => {
+                    assert!(matches!(reason, ExitReason::Stopped), "{reason:?}");
+                    break;
+                }
+                BeforeStep::Execute => {}
+                _ => panic!("nothing else is due"),
+            }
+            let before = h.cpu.icount;
+            h.cpu.icount += 1;
+            let result = h.cpu.dispatch_step();
+            assert!(h.cpu.after_step(result).is_none());
+            longest = longest.max(h.cpu.icount - before);
+        }
+        asker.join().unwrap();
+        assert!(
+            (EVENT_INTERVAL..=EVENT_INTERVAL + BLOCK_REST).contains(&longest),
+            "{longest} instructions between two looks: {code:x?}"
+        );
+    }
+}
+
+/// Where the spinning vCPU's code, handler and interrupt table are.
+const SPIN_CODE: u64 = STALE_DATA + 0x2000;
+const SPIN_HANDLER: u64 = STALE_DATA + 0x3000;
+const SPIN_IDT: u64 = STALE_DATA + 0x4000;
+// mov ecx, 0x80f; mov eax, 0x1ff; xor edx, edx; wrmsr (SVR: the APIC on);
+// mov byte [FLAG], 0x42; sti
+const SPIN_READY: [u8; 23] = [
+    0xb9, 0x0f, 0x08, 0x00, 0x00, 0xb8, 0xff, 0x01, 0x00, 0x00, 0x31, 0xd2, 0x0f, 0x30, 0xc6, 0x04,
+    0x25, 0x00, 0x10, 0x00, 0x00, 0x42, 0xfb,
+];
+// mov byte [HANDLER_NOTE], 0x77; cli; hlt
+const SPIN_HANDLER_CODE: [u8; 10] = [0xc6, 0x04, 0x25, 0x02, 0x10, 0x00, 0x00, 0x77, 0xfa, 0xf4];
+
+/// Runs `bsp` against a second vCPU spinning in `spin` with interrupts on, its handler for
+/// `IPI_VECTOR` leaving a note and halting.
+fn run_against_a_spinning_vcpu(bsp: &[u8], spin: &[u8], jit: bool) -> ThreadRun {
+    use super::test_support::Gate;
+    let spinner = program(&[&ENABLE_X2APIC, &SPIN_READY, spin]);
+    let gate = SPIN_IDT + IPI_VECTOR as u64 * 16;
+    run_threads_with(
+        bsp,
+        2,
+        jit,
+        |cpu| {
+            place(cpu, SPIN_CODE, &spinner);
+            place(cpu, SPIN_HANDLER, &SPIN_HANDLER_CODE);
+            place(cpu, gate, &Gate::interrupt(SPIN_HANDLER).encode());
+        },
+        |cpus| {
+            start_workers(cpus, SPIN_CODE);
+            cpus[1].idtr.base = SPIN_IDT;
+            cpus[1].idtr.limit = 256 * 16 - 1;
+        },
+    )
+}
+
+#[test]
+fn an_ipi_reaches_a_vcpu_that_never_leaves_its_linked_blocks() {
+    both_engines(|jit| {
+        for spin in ENDLESS_LOOPS {
+            let bsp = program(&[
+                &ENABLE_X2APIC,
+                &WAIT_FLAG_PAUSE,
+                &BSP_BUSY_LOOP,
+                // The busy loop counted ecx down from the ICR's MSR number.
+                &ENABLE_X2APIC,
+                &send_icr(1, IPI_VECTOR),
+                &WAIT_HANDLER_NOTE,
+                &CLI_HLT,
+            ]);
+            let run = run_against_a_spinning_vcpu(&bsp, spin, jit);
+            assert_thread_shutdown(&run);
+            assert_eq!(run.read(HANDLER_NOTE, 1), [0x77]);
+        }
+    });
+}
+
+#[test]
+fn a_reset_by_one_vcpu_ends_another_that_never_leaves_its_linked_blocks() {
+    // mov al, 0xfe; out 0x64, al; hlt
+    const RESET: [u8; 5] = [0xb0, 0xfe, 0xe6, 0x64, 0xf4];
+    both_engines(|jit| {
+        for spin in ENDLESS_LOOPS {
+            let bsp = program(&[&WAIT_FLAG_PAUSE, &BSP_BUSY_LOOP, &RESET]);
+            let run = run_against_a_spinning_vcpu(&bsp, spin, jit);
+            assert!(matches!(run.exit, ExitReason::Reset), "{:?}", run.exit);
+        }
+    });
+}
