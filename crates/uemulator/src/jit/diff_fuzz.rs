@@ -62,6 +62,20 @@ const PDE_SPAN: u64 = 2 << 20;
 /// The last pages of the window are shadow stacks when CET is on (supervisor, then user).
 const SHADOW_PAGES: u64 = 2;
 
+/// The window's device pages (`Config::devices`), the last one read-only. What a program reads
+/// from them depends on the instruction count at that very access, so a slow path that has not
+/// paid the instructions before it shows. The registers are 32 bits wide, so one that takes more
+/// than its operand from the device shows too.
+const DEVICE_PAGES: [u64; 3] = [2, 9, 10];
+const APIC_BASE: u64 = 0xfee0_0000;
+const APIC_PAGE_REGISTERS: std::ops::Range<u32> = 0..0x400;
+const APIC_REGISTER_STRIDE: usize = 0x10;
+const APIC_ID: u32 = 0x20;
+const APIC_TIMER_INITIAL: u32 = 0x380;
+const APIC_TIMER_CURRENT: u32 = 0x390;
+const APIC_TIMER_DIVIDE: u32 = 0x3e0;
+const APIC_DIVIDE_BY_1: u32 = 0xb;
+
 /// Programs go one after another into this many slots of the code area before the harnesses are
 /// replaced, so the caches carry other programs' blocks too.
 const CODE_AREA: u64 = CODE_BASE & !(PAGE - 1);
@@ -106,11 +120,15 @@ struct Config {
     /// Many of the vector instructions come as sequences the generators know as a whole
     /// (`Generator::sequence`).
     sequences: bool,
+    /// Some instructions the general mix has none of (`Generator::uncommon`).
+    uncommon: bool,
+    /// Pages of the window are the local APIC, its timer counting (`Machine::arm_timer`).
+    devices: bool,
 }
 
 /// A (configuration, seed) names a program in reports: add configurations at the end, and draw
 /// nothing more from the random numbers of the ones there are.
-const CONFIGS: [Config; 12] = {
+const CONFIGS: [Config; 15] = {
     const PLAIN: Config = Config {
         legacy: false,
         smap: false,
@@ -121,6 +139,8 @@ const CONFIGS: [Config; 12] = {
         ordered: false,
         flags: false,
         sequences: false,
+        uncommon: false,
+        devices: false,
     };
     [
         PLAIN,
@@ -180,6 +200,24 @@ const CONFIGS: [Config; 12] = {
             legacy: true,
             vectors: true,
             sequences: true,
+            ..PLAIN
+        },
+        Config {
+            vectors: true,
+            uncommon: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            vectors: true,
+            uncommon: true,
+            devices: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            legacy: true,
+            devices: true,
             ..PLAIN
         },
     ]
@@ -870,6 +908,51 @@ impl Generator<'_> {
         }
     }
 
+    /// Loads of the program's own bytes through rip, which are data in a page of code, `rorx`,
+    /// double shifts by a constant, and fences.
+    fn uncommon(&mut self) -> Option<Vec<u8>> {
+        const RIP_RELATIVE: u8 = 0x05;
+        let word: &[u8] = if self.chance(12) { &[0x66] } else { &[] };
+        let reg = self.register();
+        match self.rng.below(10) {
+            0..=4 if !self.config.legacy => {
+                let opcode: &[u8] = self.rng.pick(&[
+                    &[0x8b][..],   // mov
+                    &[0x8a],       // mov r8
+                    &[0x03],       // add
+                    &[0x13],       // adc
+                    &[0x3b],       // cmp
+                    &[0x63],       // movsxd
+                    &[0x0f, 0xb6], // movzx
+                    &[0x0f, 0xaf], // imul
+                    &[0x0f, 0xa3], // bt
+                    &[0x0f, 0x10], // movups
+                ]);
+                let displacement = if self.chance(50) {
+                    self.rng.below(64) as i32 * 8
+                } else {
+                    self.rng.below(2000) as i32 - 100
+                };
+                let rex = 0x40 | (reg >> 3) << 2 | (self.rng.below(2) as u8) << 3;
+                let operand = [(reg & 7) << 3 | RIP_RELATIVE];
+                Some([&[rex], opcode, &operand, &displacement.to_le_bytes()].concat())
+            }
+            0..=6 => {
+                // rorx names no second source: any other VEX.vvvv is #UD
+                const NO_SOURCE: u8 = 0xf << 3;
+                let mut code = self.vex(3, 0xf0, 3, reg, Some(false), 25)?;
+                code[2] |= NO_SOURCE;
+                Some(code)
+            }
+            7 | 8 => {
+                let opcode = *self.rng.pick(&[0xa4u8, 0xac]);
+                self.legacy_encoded(word, &[0x0f, opcode], reg, 50, 15)
+            }
+            // lfence, mfence, sfence
+            _ => Some(vec![0x0f, 0xae, *self.rng.pick(&[0xe8u8, 0xf0, 0xf8])]),
+        }
+    }
+
     /// `pushf`, an edit of the image, `popf`: the ways DF and AC change besides cld/std and
     /// stac/clac. TF and IF stay clear.
     fn popf_edit(&mut self) -> Vec<u8> {
@@ -1258,6 +1341,12 @@ impl Generator<'_> {
 
     fn instruction(&mut self) -> Vec<u8> {
         loop {
+            if self.config.uncommon
+                && self.chance(10)
+                && let Some(bytes) = self.uncommon()
+            {
+                return bytes;
+            }
             let choice = self.rng.below(100);
             if self.config.vectors && choice < 45 {
                 if self.chance(if self.config.floats { 10 } else { 4 }) {
@@ -1587,7 +1676,16 @@ impl Machine {
                 flags |= PTE_U;
             }
         }
-        let entry = (WINDOW_PHYS + frame * PAGE) | flags;
+        let mut entry = (WINDOW_PHYS + frame * PAGE) | flags;
+        if config.devices && DEVICE_PAGES.contains(&page) {
+            entry = APIC_BASE | PTE_P | PTE_ACCESSED | PTE_DIRTY;
+            if page != DEVICE_PAGES[DEVICE_PAGES.len() - 1] {
+                entry |= PTE_W;
+            }
+            if config.user {
+                entry |= PTE_U;
+            }
+        }
         if config.legacy {
             self.harness
                 .write(self.table + page * 4, &(entry as u32).to_le_bytes());
@@ -1603,6 +1701,33 @@ impl Machine {
         } else {
             self.harness.read_u64(self.table + page * 8)
         }
+    }
+
+    /// Puts the APIC back as it was for the first program and starts its timer, which counts
+    /// guest time by the instruction from here. Its interrupt stays masked.
+    fn arm_timer(&mut self) {
+        let now = self.harness.cpu.now_ns();
+        let mut devices = self.harness.cpu.dev.lock();
+        let apic = devices.lapic_mut();
+        apic.init_reset();
+        for (register, value) in [
+            (APIC_ID, 0),
+            (APIC_TIMER_DIVIDE, APIC_DIVIDE_BY_1),
+            (APIC_TIMER_INITIAL, u32::MAX),
+        ] {
+            apic.write_register(register, value, now).unwrap();
+        }
+    }
+
+    /// Every register of the APIC, for programs that write them.
+    fn apic_registers(&self) -> Vec<Option<u32>> {
+        let now = self.harness.cpu.now_ns();
+        let mut devices = self.harness.cpu.dev.lock();
+        let apic = devices.lapic_mut();
+        APIC_PAGE_REGISTERS
+            .step_by(APIC_REGISTER_STRIDE)
+            .map(|register| apic.read_register(register, now))
+            .collect()
     }
 
     fn fill_window(&mut self, seed: u64) {
@@ -1629,6 +1754,11 @@ impl Machine {
             })
             .collect();
         let pointer = |rng: &mut Rng| {
+            if config.devices && rng.below(3) == 0 {
+                let register = *rng.pick(&[APIC_TIMER_CURRENT, APIC_TIMER_INITIAL]) as u64;
+                let byte = if rng.below(2) == 0 { 0 } else { rng.below(8) };
+                return WINDOW + *rng.pick(&DEVICE_PAGES) * PAGE + register + byte;
+            }
             let page = if rng.below(12) == 0 {
                 rng.below(WINDOW_PAGES)
             } else {
@@ -1641,6 +1771,9 @@ impl Machine {
             };
             window + page * PAGE + page_offset(rng)
         };
+        if config.devices {
+            self.arm_timer();
+        }
         if config.legacy {
             if user {
                 enter_ring3(&mut self.harness, 0);
@@ -1838,6 +1971,12 @@ impl Lockstep {
                 "cr2: jit {:#x}, interpreter {:#x}",
                 jit.cpu.cr2, interpreter.cpu.cr2
             ));
+        }
+        if self.config.devices {
+            let (ours, oracle) = (self.jit.apic_registers(), self.interpreter.apic_registers());
+            if ours != oracle {
+                return Some(format!("APIC: jit {ours:x?}, interpreter {oracle:x?}"));
+            }
         }
         let table = self.interpreter.table;
         let ranges = [
@@ -2217,6 +2356,9 @@ fuzz_tests! {
     flat_32_bit_float_programs => 9,
     programs_of_vector_sequences_at_both_privileges => 10,
     flat_32_bit_programs_of_vector_sequences => 11,
+    programs_with_uncommon_instructions => 12,
+    programs_with_device_pages_at_both_privileges => 13,
+    flat_32_bit_programs_with_device_pages => 14,
 }
 
 #[test]
@@ -2255,8 +2397,9 @@ fn programs_of_flag_instructions_without_bit_count_instructions() {
 /// Runs until `UEMULATOR_FUZZ_SECONDS` have passed, from `UEMULATOR_FUZZ_SEED` on (in millions),
 /// printing every failure; `UEMULATOR_FUZZ_CONFIG` keeps to one of `CONFIGS`, and
 /// `UEMULATOR_FUZZ_ORDERED=1`, `UEMULATOR_FUZZ_FLAGS=1` and `UEMULATOR_FUZZ_SEQUENCES=1` set
-/// `Config::ordered`, `Config::flags` and, where there are vectors, `Config::sequences`. `UEMULATOR_FUZZ_WITHOUT_CSSC=1` is for
-/// `without_bit_count_instructions`.
+/// `Config::ordered`, `Config::flags` and, where there are vectors, `Config::sequences`.
+/// `UEMULATOR_FUZZ_UNCOMMON=1` and `UEMULATOR_FUZZ_DEVICES=1` set the fields of those names.
+/// `UEMULATOR_FUZZ_WITHOUT_CSSC=1` is for `without_bit_count_instructions`.
 #[test]
 #[ignore = "runs for as long as UEMULATOR_FUZZ_SECONDS says"]
 fn hunt() {
@@ -2277,6 +2420,8 @@ fn run_hunt() {
     let ordered = setting("UEMULATOR_FUZZ_ORDERED").is_some_and(|value| value != 0);
     let flags = setting("UEMULATOR_FUZZ_FLAGS").is_some_and(|value| value != 0);
     let sequences = setting("UEMULATOR_FUZZ_SEQUENCES").is_some_and(|value| value != 0);
+    let uncommon = setting("UEMULATOR_FUZZ_UNCOMMON").is_some_and(|value| value != 0);
+    let devices = setting("UEMULATOR_FUZZ_DEVICES").is_some_and(|value| value != 0);
     let mut seed = setting("UEMULATOR_FUZZ_SEED").unwrap_or(0) * SEEDS_PER_START;
     let _guard = super::serialize_jit_tests();
     let started = std::time::Instant::now();
@@ -2289,6 +2434,8 @@ fn run_hunt() {
                 ordered,
                 flags,
                 sequences: config.sequences || (sequences && config.vectors),
+                uncommon: config.uncommon || uncommon,
+                devices: config.devices || devices,
                 ..config
             };
             if only.is_some_and(|only| only != index) {
