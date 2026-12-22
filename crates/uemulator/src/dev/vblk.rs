@@ -287,10 +287,6 @@ impl VirtioDev for VirtioBlk {
         self.disk.set_notifier(notifier);
     }
 
-    fn settle_disk(&mut self) {
-        self.disk.settle();
-    }
-
     /// The driver may reuse the rings and the buffers once the reset is done, so the requests
     /// still on the worker run to their end first and are forgotten.
     fn reset(&mut self) {
@@ -1369,7 +1365,7 @@ mod tests {
         assert_eq!(rig.status_of(FLUSH_HEAD), STATUS_SENTINEL);
         assert_eq!(used_idx(&rig.ram, USED), 0);
         gate.send(()).unwrap();
-        rig.dev.settle_disk();
+        rig.dev.disk.settle();
         assert!(rig.poll());
         assert_eq!(used_idx(&rig.ram, USED), 3);
         for (slot, head, len) in [(0, FLUSH_HEAD, 1), (1, WRITE_HEAD, 1), (2, READ_HEAD, 513)] {

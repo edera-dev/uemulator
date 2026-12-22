@@ -220,7 +220,11 @@ impl SegmentAgent {
             return;
         };
         // Presence is what agents say to each other: a guest's would plant leases in other tabs.
-        if is_group(&ethernet.src) || ethernet.ethertype == ETHERTYPE_PRESENCE {
+        // So would a DHCP answer from the server's address (`deliver_to_guest`).
+        if is_group(&ethernet.src)
+            || ethernet.src == SERVER_MAC
+            || ethernet.ethertype == ETHERTYPE_PRESENCE
+        {
             return;
         }
         self.observe_guest_address(&ethernet.src, ethernet.ethertype, ethernet.payload, now_ms);
@@ -372,9 +376,12 @@ impl SegmentAgent {
         }
     }
 
-    /// Hands a frame to the guest, noting what a DHCP server told it.
+    /// Hands a frame to the guest, noting what the segment's DHCP server told it. Only that one:
+    /// agents drop frames their guests send from `SERVER_MAC`, so a guest cannot answer as it.
     fn deliver_to_guest(&mut self, frame: Vec<u8>) {
-        if let Some(reply) = dhcp_reply(&frame) {
+        if parse_ethernet(&frame).is_some_and(|ethernet| ethernet.src == SERVER_MAC)
+            && let Some(reply) = dhcp_reply(&frame)
+        {
             match reply.kind {
                 DHCP_ACK if usable(reply.yiaddr) => self.claim(reply.chaddr, reply.yiaddr),
                 DHCP_NAK if self.claims.remove(&reply.chaddr).is_some() => {
