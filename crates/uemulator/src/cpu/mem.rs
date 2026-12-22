@@ -1941,6 +1941,20 @@ impl Cpu {
     /// Decodes the instruction at `rip`, through the decode cache. Marks the page(s) it was
     /// read from as holding code so later stores invalidate the cache.
     pub fn fetch_decode(&mut self) -> ExecResult<Insn> {
+        loop {
+            // `mark_code` can wait for another vCPU's INVLPGB of the page just translated.
+            let shootdowns = self.shootdowns_taken;
+            let cr2 = self.cr2;
+            let fetched = self.fetch_decode_once();
+            if self.shootdowns_taken == shootdowns {
+                return fetched;
+            }
+            // Of a fault that may be none now.
+            self.cr2 = cr2;
+        }
+    }
+
+    fn fetch_decode_once(&mut self) -> ExecResult<Insn> {
         let rip = self.fetch_linear()?;
         let mode = self.code_mode();
         let pa = self.translate(rip, AccessKind::Exec, false)?;
@@ -1962,6 +1976,10 @@ impl Cpu {
         }
         // Flag the page before reading it: see `mark_code`.
         self.mark_code(pa);
+        #[cfg(test)]
+        if let Some(hook) = AFTER_FETCH_MARK.take() {
+            hook(self);
+        }
         buf[..len].copy_from_slice(&self.ram[start..start + len]);
         match decode::decode_in_mode(&buf[..len], mode) {
             Ok(insn) => {
@@ -2013,6 +2031,13 @@ impl Cpu {
         }
         Ok(insn)
     }
+}
+
+// What another vCPU does while `mark_code` waits for it, for tests.
+#[cfg(test)]
+thread_local! {
+    pub(super) static AFTER_FETCH_MARK: core::cell::Cell<Option<fn(&mut Cpu)>> =
+        const { core::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

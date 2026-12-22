@@ -8,7 +8,7 @@
 //! the flushes of a slot's data, displaced and exec entry and of the return rings
 //! (`Cpu::invlpg`), `Gen::zero_translations`, the validity bytes and unlinking
 //! (`Jit::invalidate_page`), `Cpu::with_generated_code_unused` and what it asks of the others,
-//! `Cpu::revoke_all_write_tags`.
+//! the block exit INVLPGB asks for (`Cpu::apply_shootdown`), `Cpu::revoke_all_write_tags`.
 
 use super::smp_litmus::stress;
 use super::smp_tests::{assert_thread_shutdown, place, program, start_in_long_mode};
@@ -450,6 +450,39 @@ const DIRTYING: &[u8] = &[
     0x00, 0x00, 0x49, 0x81, 0xc7, 0x00, 0x10, 0x00, 0x00, 0x4c, 0x39, 0xcb, 0x0f, 0x82, 0xb1, 0xfe,
     0xff, 0xff, 0x49, 0xff, 0xc0, 0xe9, 0xa6, 0xfe, 0xff, 0xff,
 ];
+// The code page of `a_block_that_waits_while_its_page_is_remapped_goes_on_in_the_new_one`: waits for the others in a split lock and in a MOVDIR64B,
+// and after each reads `SEQUENCE` and then its page's own number, which must not be older. r13
+// counts the locks.
+// mov ecx, 8; 1: lock inc dword ptr [r14 + 0x3e]; inc r13; mov rdi, [0x600000]; mov edx,
+// 0x11111111; test dil, 1; jnz 2f; cmp rdi, [0x600080]; je 3f; mov eax, edi; shr eax, 1; and
+// eax, 1; inc eax; cmp eax, edx; je 2f; cmp rdi, [0x600000]; jne 2f; inc qword ptr [r14 + 8];
+// mov [r14 + 16], rdi; mov [r14 + 24], rdx; 2: lea rax, [r14 + 0xc0]; movdir64b rax, [rsi]; mov
+// rdi, [0x600000]; mov edx, 0x11111111; test dil, 1; jnz 2f; cmp rdi, [0x600080]; je 3f; mov
+// eax, edi; shr eax, 1; and eax, 1; inc eax; cmp eax, edx; je 2f; cmp rdi, [0x600000]; jne 2f;
+// inc qword ptr [r14 + 8]; mov [r14 + 16], rdi; mov [r14 + 24], rdx; 2: dec ecx; jnz 1b; 3: ret
+const WAITING: &[u8] = &[
+    0xb9, 0x08, 0x00, 0x00, 0x00, 0xf0, 0x41, 0xff, 0x46, 0x3e, 0x49, 0xff, 0xc5, 0x48, 0x8b, 0x3c,
+    0x25, 0x00, 0x00, 0x60, 0x00, 0xba, 0x11, 0x11, 0x11, 0x11, 0x40, 0xf6, 0xc7, 0x01, 0x75, 0x2d,
+    0x48, 0x3b, 0x3c, 0x25, 0x80, 0x00, 0x60, 0x00, 0x74, 0x77, 0x89, 0xf8, 0xd1, 0xe8, 0x83, 0xe0,
+    0x01, 0xff, 0xc0, 0x39, 0xd0, 0x74, 0x16, 0x48, 0x3b, 0x3c, 0x25, 0x00, 0x00, 0x60, 0x00, 0x75,
+    0x0c, 0x49, 0xff, 0x46, 0x08, 0x49, 0x89, 0x7e, 0x10, 0x49, 0x89, 0x56, 0x18, 0x49, 0x8d, 0x86,
+    0xc0, 0x00, 0x00, 0x00, 0x66, 0x0f, 0x38, 0xf8, 0x06, 0x48, 0x8b, 0x3c, 0x25, 0x00, 0x00, 0x60,
+    0x00, 0xba, 0x11, 0x11, 0x11, 0x11, 0x40, 0xf6, 0xc7, 0x01, 0x75, 0x2d, 0x48, 0x3b, 0x3c, 0x25,
+    0x80, 0x00, 0x60, 0x00, 0x74, 0x2b, 0x89, 0xf8, 0xd1, 0xe8, 0x83, 0xe0, 0x01, 0xff, 0xc0, 0x39,
+    0xd0, 0x74, 0x16, 0x48, 0x3b, 0x3c, 0x25, 0x00, 0x00, 0x60, 0x00, 0x75, 0x0c, 0x49, 0xff, 0x46,
+    0x08, 0x49, 0x89, 0x7e, 0x10, 0x49, 0x89, 0x56, 0x18, 0xff, 0xc9, 0x0f, 0x85, 0x64, 0xff, 0xff,
+    0xff, 0xc3,
+];
+// Calls it, and compares r13 with the memory the locks counted in.
+// xor r13d, r13d; 9: mov r8, [0x600000]; cmp r8, [0x600080]; je 7f; call r15; cmp [r14 + 0x3e],
+// r13d; je 1f; inc qword ptr [r14 + 8]; mov [r14 + 24], r13; 1: inc qword ptr [r14]; jmp 9b; 7:
+// ud2
+const CALLING_WAITING: &[u8] = &[
+    0x45, 0x31, 0xed, 0x4c, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x60, 0x00, 0x4c, 0x3b, 0x04, 0x25, 0x80,
+    0x00, 0x60, 0x00, 0x74, 0x16, 0x41, 0xff, 0xd7, 0x45, 0x39, 0x6e, 0x3e, 0x74, 0x08, 0x49, 0xff,
+    0x46, 0x08, 0x4d, 0x89, 0x6e, 0x18, 0x49, 0xff, 0x06, 0xeb, 0xd8, 0x0f, 0x0b,
+];
+
 // Locks a doubleword split over two cache lines, its own, until 0x600300 is set, and leaves how often in [r14].
 // 1: lock inc dword ptr [r14 + 0x3e]; inc r13; cmp dword ptr [0x600300], 0; je 1b; mov [r14],
 // r13; lock inc dword ptr [0x600304]; cli; hlt
@@ -706,6 +739,50 @@ fn assert_page_tables_held(run: &ThreadRun, cache: CodeCache, what: &str) {
 
 const FLUSHES: [(&str, &[u8]); 2] = [("IPI", FLUSH_BY_IPI), ("INVLPGB", FLUSH_BY_INVLPGB)];
 
+/// Goes on mapping the three pages to one physical page and then another, with each kind of
+/// flush, while `worker` runs with `code` (its `PLACEHOLDER`s the version of the page) in the
+/// third.
+fn remap_pages(worker: &[u8], code: &[u8], jit: bool) {
+    let frame = |page: u64, version: u64| FRAMES + (2 * page + version) * PAGE;
+    // The workers expect these versions of the three pages in `state`.
+    let versions = |state: u64| [state & 1, state >> 1, state & 1];
+    let states = || {
+        [0, 1, 2, 3].map(|state| {
+            let [first, second, code] = versions(state);
+            State {
+                entries: [frame(0, first), frame(1, second), frame(2, code)]
+                    .map(|frame| frame | PTE_PRESENT_WRITABLE_USER),
+                guarded: vec![frame(0, 1 - first), frame(1, 1 - second)],
+                allowed: 0,
+            }
+        })
+    };
+    let set_up_frames = |cpu: &mut Cpu| {
+        const PLACEHOLDER: [u8; 4] = [0x11; 4];
+        for version in [0, 1] {
+            let own = version as u32 + 1;
+            for page in [0, 1] {
+                fill(cpu, frame(page, version), STORED_HALF, own as u64);
+            }
+            let mut code = code.to_vec();
+            while let Some(at) = code.windows(4).position(|bytes| bytes == PLACEHOLDER) {
+                code[at..at + 4].copy_from_slice(&own.to_le_bytes());
+            }
+            place(cpu, frame(2, version), &code);
+        }
+    };
+    for (name, flush) in FLUSHES {
+        for cache in CODE_CACHES {
+            if !jit && cache != CodeCache::Roomy {
+                continue;
+            }
+            let what = format!("{name}, {cache:?}, jit {jit}");
+            let run = change_page_tables(worker, states(), set_up_frames, flush, cache, jit);
+            assert_page_tables_held(&run, cache, &what);
+        }
+    }
+}
+
 /// Flushes and evictions while the other vCPUs do nothing but split locks, so that some of them
 /// wait for each other inside a block at any time: the code cache is still emptied, again and
 /// again, and every lock has run exactly once.
@@ -760,46 +837,15 @@ fn the_code_cache_is_emptied_while_others_keep_waiting_in_helpers() {
 /// its return ring.
 #[test]
 fn a_remapped_page_is_gone_from_other_vcpus_after_the_flush() {
-    stress(|jit| {
-        let frame = |page: u64, version: u64| FRAMES + (2 * page + version) * PAGE;
-        // `REMAPPED` expects these versions of the three pages in `state`.
-        let versions = |state: u64| [state & 1, state >> 1, state & 1];
-        let states = || {
-            [0, 1, 2, 3].map(|state| {
-                let [first, second, code] = versions(state);
-                State {
-                    entries: [frame(0, first), frame(1, second), frame(2, code)]
-                        .map(|frame| frame | PTE_PRESENT_WRITABLE_USER),
-                    guarded: vec![frame(0, 1 - first), frame(1, 1 - second)],
-                    allowed: 0,
-                }
-            })
-        };
-        let set_up_frames = |cpu: &mut Cpu| {
-            const PLACEHOLDER: [u8; 4] = [0x11; 4];
-            for version in [0, 1] {
-                let own = version as u32 + 1;
-                for page in [0, 1] {
-                    fill(cpu, frame(page, version), STORED_HALF, own as u64);
-                }
-                let mut code = CALLED.to_vec();
-                while let Some(at) = code.windows(4).position(|bytes| bytes == PLACEHOLDER) {
-                    code[at..at + 4].copy_from_slice(&own.to_le_bytes());
-                }
-                place(cpu, frame(2, version), &code);
-            }
-        };
-        for (name, flush) in FLUSHES {
-            for cache in CODE_CACHES {
-                if !jit && cache != CodeCache::Roomy {
-                    continue;
-                }
-                let what = format!("{name}, {cache:?}, jit {jit}");
-                let run = change_page_tables(REMAPPED, states(), set_up_frames, flush, cache, jit);
-                assert_page_tables_held(&run, cache, &what);
-            }
-        }
-    });
+    stress(|jit| remap_pages(REMAPPED, CALLED, jit));
+}
+
+/// A vCPU that waits for the others in the middle of a block, in a split lock or a MOVDIR64B,
+/// while one of them maps the block's own page elsewhere: once TLBSYNC is done it runs the new
+/// page, not the rest of the block, and the instruction that waited has run exactly once.
+#[test]
+fn a_block_that_waits_while_its_page_is_remapped_goes_on_in_the_new_one() {
+    stress(|jit| remap_pages(CALLING_WAITING, WAITING, jit));
 }
 
 /// The same with rights: writable to read-only to supervisor to nothing and back, for two pages

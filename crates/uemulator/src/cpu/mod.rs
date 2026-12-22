@@ -791,6 +791,11 @@ pub(crate) struct Cpu {
     pub tlb_shootdown_epoch: u64,
     #[snapshot(skip)]
     pub tlb_shootdown_seen: u64,
+    /// INVLPGBs that dropped translations of this vCPU, its own and those of others. Whatever
+    /// waits for other vCPUs between a translation and its use compares this: once the sender's
+    /// TLBSYNC is done the old page may be anything.
+    #[snapshot(skip)]
+    pub shootdowns_taken: u64,
     /// MSRs that are only stored: a read returns the last write and writes are accepted.
     /// An MSR that is neither handled in `rdmsr`/`wrmsr` nor listed here raises #GP, which
     /// the kernel's `rdmsr_safe` probing depends on. Seeded in `Cpu::new`.
@@ -1324,6 +1329,7 @@ impl Cpu {
             debug: Default::default(),
             tlb_shootdown_epoch: 0,
             tlb_shootdown_seen: 0,
+            shootdowns_taken: 0,
             msr_misc: [
                 (MSR_UCODE_REV, UCODE_REV_TURIN),
                 (mca::MSR_HWCR, HWCR_INITIAL),

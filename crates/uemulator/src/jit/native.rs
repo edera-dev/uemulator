@@ -1133,10 +1133,24 @@ impl Jit {
     ///
     /// `key_addr` is the physical address with the code tag of the JIT mode to compile for ORed in
     /// (`Cpu::code_tag`, 0 for 64-bit code without a shadow stack).
-    pub fn translate(&mut self, cpu: &mut Cpu, rip: u64, key_addr: u64) -> Result<u64, Exception> {
-        let phys_addr = key_addr & !CODE_TAG_MASK;
-        let mode = JitMode::from_code_tag(key_addr & CODE_TAG_MASK).code_mode();
+    ///
+    /// An INVLPGB by one of the vCPUs it waits for can map `rip` elsewhere. The block returned is
+    /// always that of the page `rip` is in now.
+    pub fn translate(
+        &mut self,
+        cpu: &mut Cpu,
+        rip: u64,
+        mut key_addr: u64,
+    ) -> Result<u64, Exception> {
+        let tag = key_addr & CODE_TAG_MASK;
+        let mode = JitMode::from_code_tag(tag).code_mode();
+        let mut shootdowns = cpu.shootdowns_taken;
         loop {
+            if cpu.shootdowns_taken != shootdowns {
+                shootdowns = cpu.shootdowns_taken;
+                key_addr = cpu.translate(rip, AccessKind::Exec, false)? | tag;
+            }
+            let phys_addr = key_addr & !CODE_TAG_MASK;
             // Code can only execute from RAM; reported as a not-present fetch fault.
             if !cpu.ram.contains(phys_addr, 1) {
                 return Err(cpu.page_fault(rip, AccessKind::Exec, cpu.cpl == 3, false, false));
@@ -1150,7 +1164,15 @@ impl Jit {
                 hook(cpu);
             }
             let generation = self.shared.invalidations.load(Ordering::Acquire);
-            let decoded = decode_block(cpu, rip, phys_addr, mode)?;
+            let cr2 = cpu.cr2;
+            let decoded = decode_block(cpu, rip, phys_addr, mode);
+            // Also an instruction across two pages was then not read from `phys_addr`: it must
+            // not be registered there.
+            if cpu.shootdowns_taken != shootdowns {
+                cpu.cr2 = cr2;
+                continue;
+            }
+            let decoded = decoded?;
             // The persistent cache's key: the bytes just decoded, copied before the generation
             // check in `install`, which throws the decode away if any of them was written since.
             self.guest_bytes.clear();
@@ -3960,6 +3982,53 @@ mod tests {
             "the stale decode was kept"
         );
         assert_eq!(redecodes, 1);
+    }
+
+    /// Another vCPU's INVLPGB maps the page elsewhere while `translate` waits: the block is that
+    /// of the new page, and an instruction across two pages, which is read through the page
+    /// tables, is not registered as the old page's.
+    #[test]
+    fn a_page_remapped_while_translate_waits_is_not_what_runs() {
+        use crate::cpu::test_support::{PTE_PRESENT_WRITABLE_USER, PageTables, write_pte};
+        const VIRTUAL: u64 = 0x2000_0003_5000;
+        const OLD_PAGE: u64 = SCRATCH + 0x4000;
+        const NEW_PAGE: u64 = SCRATCH + 0x8000;
+        const NEXT_PAGE: u64 = SCRATCH + 0xc000;
+        const HLT: u8 = 0xf4;
+        let _guard = serialize_jit_tests();
+        for offset in [0, PAGE_SIZE - 2] {
+            let mut cpu = cpu_running(&[HLT]);
+            let mut tables = PageTables::new(&mut cpu);
+            let flags = PTE_PRESENT_WRITABLE_USER;
+            tables.map_4k(&mut cpu, VIRTUAL + PAGE_SIZE, NEXT_PAGE, flags);
+            let entry = tables.map_4k(&mut cpu, VIRTUAL, OLD_PAGE, flags);
+            for (page, value) in [(OLD_PAGE, 1), (NEW_PAGE, REWRITTEN_IMMEDIATE)] {
+                let mut code = [0xb8, value, 0, 0, 0, HLT];
+                if offset != 0 {
+                    code[2..].fill(0);
+                }
+                let at = (page + offset) as usize;
+                cpu.ram[at..at + code.len()].copy_from_slice(&code);
+            }
+            cpu.ram[NEXT_PAGE as usize..][..4].copy_from_slice(&[0, 0, 0, HLT]);
+            cpu.jit = Some(Box::new(new_unchained_jit()));
+            cpu.rip = VIRTUAL + offset;
+            AFTER_MARK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |cpu: &mut Cpu| {
+                    write_pte(cpu, entry, NEW_PAGE | flags);
+                    cpu.take_shootdown_of(VIRTUAL);
+                }));
+            });
+            cpu.step_block().unwrap();
+            assert_eq!(cpu.gpr[0], REWRITTEN_IMMEDIATE as u64, "at {offset:#x}");
+            let state = cpu.jit.as_ref().unwrap().state();
+            assert!(
+                state
+                    .blocks
+                    .iter()
+                    .all(|block| block.key.0 & !PAGE_MASK == NEW_PAGE)
+            );
+        }
     }
 
     /// The case that let stale code run for good before the flag check existed: `mark_code` finds
