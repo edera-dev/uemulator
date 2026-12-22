@@ -1421,6 +1421,58 @@ impl Asm {
             Writes::Nothing,
         );
     }
+    /// `ldr`/`str` of q register `vt` at `[rn, rm]`.
+    pub fn ldr_q_r(&mut self, vt: u32, rn: u32, rm: u32) {
+        self.put(
+            0x3ce0_6800 | rm << RM_SHIFT | rn << RN_SHIFT | vt,
+            Writes::Nothing,
+        );
+    }
+    pub fn str_q_r(&mut self, vt: u32, rn: u32, rm: u32) {
+        self.put(
+            0x3ca0_6800 | rm << RM_SHIFT | rn << RN_SHIFT | vt,
+            Writes::Nothing,
+        );
+    }
+    /// `stp qt, qt2, [rn, #imm]`: `imm` a multiple of 16 in -1024..=1008.
+    pub fn stp_q(&mut self, vt: u32, vt2: u32, rn: u32, imm: i32) {
+        const RT2_SHIFT: u32 = 10;
+        const IMM7_SHIFT: u32 = 15;
+        const IMM7_MASK: u32 = 0x7f;
+        let scaled = imm / VECTOR_BYTES as i32;
+        assert!(imm % VECTOR_BYTES as i32 == 0 && (-64..64).contains(&scaled));
+        self.put(
+            0xad00_0000
+                | (scaled as u32 & IMM7_MASK) << IMM7_SHIFT
+                | vt2 << RT2_SHIFT
+                | rn << RN_SHIFT
+                | vt,
+            Writes::Nothing,
+        );
+    }
+    /// `stp`/`ldp` of two d registers, `imm` a multiple of 8 in -512..=504.
+    pub fn stp_d(&mut self, vt: u32, vt2: u32, rn: u32, imm: i32) {
+        const RT2_SHIFT: u32 = 10;
+        self.put(
+            0x6d00_0000 | Self::pair_imm7(imm) | vt2 << RT2_SHIFT | rn << RN_SHIFT | vt,
+            Writes::Nothing,
+        );
+    }
+    pub fn ldp_d(&mut self, vt: u32, vt2: u32, rn: u32, imm: i32) {
+        const RT2_SHIFT: u32 = 10;
+        self.put(
+            0x6d40_0000 | Self::pair_imm7(imm) | vt2 << RT2_SHIFT | rn << RN_SHIFT | vt,
+            Writes::Nothing,
+        );
+    }
+    /// `dup vd.<T>, vn.<T>[index]`: element `index` of `1 << size` bytes in every element.
+    pub fn dup_element(&mut self, size: u32, vd: u32, vn: u32, index: u32) {
+        assert!(size <= 3 && index < VECTOR_BYTES >> size);
+        self.put(
+            0x4e00_0400 | Self::element_imm5(size, index) | vn << RN_SHIFT | vd,
+            Writes::Nothing,
+        );
+    }
     fn q_offset(off: u32) -> u32 {
         assert!(
             off.is_multiple_of(VECTOR_BYTES) && off / VECTOR_BYTES <= IMM12_MASK,

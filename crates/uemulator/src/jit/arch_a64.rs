@@ -98,13 +98,12 @@ fn reload_pinned(asm: &mut Asm) {
         asm.ldp_off(host, host + 1, CPU, offset);
     }
     // In tests, every call out of block code wipes the vector registers the calling convention
-    // lets Rust clobber, so code that keeps something there across a call (the block's vector
+    // lets Rust clobber (of v8..v15 the high halves), so code that keeps something there across a call (the block's vector
     // cache, `emit::VectorCache`) fails at once instead of only when the helper happens to use
     // them.
     #[cfg(test)]
     {
-        const CALLER_SAVED_VECTORS: core::ops::RangeInclusive<u32> = 16..=31;
-        for register in CALLER_SAVED_VECTORS {
+        for register in (8..=15).chain(16..=31) {
             asm.vec_zero(register);
         }
     }
@@ -125,7 +124,7 @@ const _: () = assert!(ICOUNT == FRAME_POINTER);
 /// 16-byte aligned frame: fp/lr, then the callee-saved registers the blocks use. Those are x19 and
 /// x20 (`CPU`, `TLB_BASE`), x21 (`PAGE_BASE`), x22, x23, x27 and x28 (guest r12..r15), x24..x26
 /// (values that must survive a slow-path helper call), then the slots below.
-const FRAME_SIZE: i32 = 160;
+const FRAME_SIZE: i32 = 224;
 const SAVE_X21: u32 = 88;
 /// The jump cache of the vCPU running the block, which the run loop passes to the trampoline: the
 /// code (and so the chain stub) is shared by every vCPU, the cache is not.
@@ -147,7 +146,14 @@ const THUNK_ADDRESS_SLOT: u32 = 128;
 const THUNK_NZCV_SLOT: u32 = 136;
 const THUNK_INFO_SLOT: u32 = 144;
 const STUB_RETURN_SLOT: u32 = 152;
-const _: () = assert!(STUB_RETURN_SLOT as i32 + 8 <= FRAME_SIZE && FRAME_SIZE % 16 == 0);
+/// d8..d15, which the vector cache uses (`emit::VECTOR_CACHE_REGISTERS`) and Rust expects back.
+const SAVE_VECTORS: i32 = 160;
+const SAVED_VECTORS: [u32; 4] = [8, 10, 12, 14];
+const _: () = assert!(
+    STUB_RETURN_SLOT as i32 + 8 <= SAVE_VECTORS
+        && SAVE_VECTORS + 16 * SAVED_VECTORS.len() as i32 <= FRAME_SIZE
+        && FRAME_SIZE % 16 == 0
+);
 
 /// Builds `extern "C" fn(cpu: *mut Cpu, block: u64, jump_cache: u64, valid: u64,
 /// return_stack: u64) -> u64` (the call in `Cpu::step_block`).
@@ -163,6 +169,10 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     asm.stp_off(26, 27, a64::SP, SAVE_X26_X27);
     asm.str(28, a64::SP, SAVE_X28 as u32);
     asm.str(PAGE_BASE, a64::SP, SAVE_X21);
+    for (pair, register) in SAVED_VECTORS.into_iter().enumerate() {
+        let offset = SAVE_VECTORS + 16 * pair as i32;
+        asm.stp_d(register, register + 1, a64::SP, offset);
+    }
     asm.str(JUMP_CACHE_ARGUMENT, a64::SP, JUMP_CACHE_SLOT);
     asm.str(VALID_ARGUMENT, a64::SP, VALID_SLOT);
     asm.str(RETURN_STACK_ARGUMENT, a64::SP, RETURN_STACK_SLOT);
@@ -193,6 +203,10 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     let exit_ok = asm.here();
     spill_pinned(&mut asm);
     asm.bind(restore);
+    for (pair, register) in SAVED_VECTORS.into_iter().enumerate() {
+        let offset = SAVE_VECTORS + 16 * pair as i32;
+        asm.ldp_d(register, register + 1, a64::SP, offset);
+    }
     asm.ldr(PAGE_BASE, a64::SP, SAVE_X21);
     asm.ldr(28, a64::SP, SAVE_X28 as u32);
     asm.ldp_off(26, 27, a64::SP, SAVE_X26_X27);
