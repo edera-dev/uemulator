@@ -110,11 +110,12 @@ pub(crate) fn fingerprint() -> u64 {
 fn alloc_format(build: &str) -> String {
     #[cfg(target_arch = "aarch64")]
     let features = format!(
-        "aarch64 rcpc={} lse={} lse2={} aes={} crc32={}",
+        "aarch64 rcpc={} lse={} lse2={} aes={} sha3={} crc32={}",
         super::emit::host_has_rcpc(),
         super::emit::host_has_lse(),
         super::emit::host_has_lse2(),
         super::emit::host_has_aes(),
+        super::emit::host_has_sha3(),
         super::emit::host_has_crc32(),
     );
     #[cfg(target_arch = "x86_64")]

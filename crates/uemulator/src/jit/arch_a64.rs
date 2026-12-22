@@ -981,7 +981,6 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     ] {
         symbols.extend(table.iter().map(|stub| stub.address()));
     }
-    symbols.extend(super::helpers::relocation_statics());
     symbols
 }
 

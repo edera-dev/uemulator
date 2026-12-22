@@ -66,7 +66,6 @@ use super::native::{
 use super::probe_groups::{self, AddressKey, Group, GuestAddress};
 #[cfg(jit_profile)]
 use super::profile::{BlockProfile, Role};
-use super::reloc::RelocTarget;
 use super::transitions::{self, ExitSource, Transition};
 use super::vector::{
     AESDEC_OPCODE, AESENC_OPCODE, AESENCLAST_OPCODE, CompareRelation, ConvertForm, ConvertOp,
@@ -90,7 +89,7 @@ use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE};
 use crate::cpu::{
     Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_FS, SEG_GS, SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE,
-    TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
+    TLB_EXEC_OFFSET, TLB_TAG_READ_ONLY, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
 // Byte offsets into the `#[repr(C)]` `Cpu` and `TlbEntry`, burned into the generated code.
@@ -131,9 +130,6 @@ const OPMASK_SIZE: u32 = size_of::<u64>() as u32;
 const OPMASK_REGISTER_MASK: u8 = 7;
 /// 128-bit lanes of a 512-bit vector register.
 const VECTOR_LANES: u32 = 4;
-/// `OPMASK_EXPANSION` rows are 256 `u64`s apart: the shift that turns a table row index into
-/// the byte offset.
-const OPMASK_EXPANSION_SHIFT: u32 = 3;
 /// The vpcmp immediate's predicates (SDM table of VPCMP).
 const VPCMP_EQUAL: u8 = 0;
 const VPCMP_LESS: u8 = 1;
@@ -154,17 +150,22 @@ const _: () =
 const _: () = assert!(offset_of!(Cpu, opmask) + size_of::<[u64; 8]>() < 4096 * size_of::<u64>());
 const XMM_SIZE: u32 = size_of::<u128>() as u32;
 const XMM_HALF: u32 = XMM_SIZE / 2;
-/// Legacy-SSE 128-bit memory operands of movaps/movdqa and friends must be aligned to this.
-const VECTOR_ALIGNMENT: u64 = XMM_SIZE as u64;
 /// Host vector registers of an inline vector instruction: the guest destination (also the result)
 /// and the source operand.
 const VECTOR_DST: u32 = 0;
 const VECTOR_SRC: u32 = 1;
 /// A third host vector register for the sequences that need a zero or an index vector.
 const VECTOR_TEMPORARY: u32 = 2;
-/// The element of an EVEX.b broadcast memory operand in every element (`Gen::evex`), clear of
-/// the operands, the masked commit's v2 and v3, the results in v4..v7 and the vector cache.
-const BROADCAST_ELEMENT: u32 = 16;
+/// Where the lane engine's memory operand waits, 16 bytes a register; a broadcast element fills
+/// the first. Free of the float checks' registers, which the integer forms do not use, and of
+/// v0..v7.
+const MEMORY_LANES: [u32; VECTOR_LANES as usize] = [16, 17, 18, 19];
+/// Where the lane engine computes results it cannot put in the destination's slots yet.
+const FOUR_RESULTS: [u32; VECTOR_LANES as usize] = [4, 5, 6, 7];
+/// The write mask while a masked instruction commits (`Gen::begin_masked_write`), and the bits of
+/// it one lane of words needs. The latter is a float check's, which are over by then.
+const OPMASK_BITS: u32 = 3;
+const OPMASK_LANE_BITS: u32 = 21;
 /// Host vector registers of the floating-point domain checks (`Gen::begin_float_checks`), past
 /// the operands, the masked commit's v2 and v3 and the results in v4..v7, below the vector
 /// cache: the bounds, the refused elements so far, and scratch.
@@ -499,6 +500,37 @@ struct LaneState {
     zero: u128,
     /// The lanes of `zero` that are not zero in `Cpu` yet.
     zero_unwritten: u128,
+    sha256: Option<Sha256State>,
+}
+
+/// The two xmm registers with a SHA-256 state (`sha256rnds2 cdgh, abef`) while they stay in the
+/// host's order, in slots keyed by `SHA256_LANES`, from one group of rounds to the next: x86
+/// has A, B, E and F in one register and C, D, G and H in the other, both from the top, where
+/// the host wants A..D and E..H from the bottom. Neither register has a slot or a value in
+/// `Cpu` meanwhile. `Gen::settle_sha256` puts them back before anything else uses them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sha256State {
+    cdgh: u8,
+    abef: u8,
+    /// Between the two `sha256rnds2` of four rounds: `Sha256Lane::Abcd` and `Efgh` are the state
+    /// after all four, whose C, D, G and H are the first one's result already, but `abef` is
+    /// still that of the state before, in the other two.
+    halfway: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Sha256Lane {
+    Abcd,
+    Efgh,
+    AbcdBefore,
+    EfghBefore,
+}
+const SHA256_LANES: u32 = CONSTANT_LANES - 0x10;
+
+impl Sha256Lane {
+    fn offset(self) -> u32 {
+        SHA256_LANES + self as u32
+    }
 }
 
 /// The bit of a lane in `LaneState::zero`: the 128 lanes of zmm0-31, in the order they have in
@@ -512,6 +544,27 @@ fn zero_lane_bit(offset: u32) -> Option<u128> {
     let lane = offset.checked_sub(XMM_OFFSET)? / XMM_SIZE;
     (lane < u128::BITS).then(|| 1 << lane)
 }
+
+/// Vectors the generator needs again and again, which take a slot like a guest lane: the slot
+/// is keyed by `CONSTANT_LANES` plus the constant, is never dirty and is filled by
+/// `Gen::load_constant`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VectorConstant {
+    Zero,
+    /// 0x8f in every byte: ANDed with pshufb's indices it keeps the bit that zeroes a byte and
+    /// the index, so that `tbl`, which gives 0 past 15, does the same.
+    ShuffleIndex,
+    /// Bit `k % 8` in byte `k`, for gathering byte masks and spreading opmasks.
+    ByteBits,
+}
+const VECTOR_CONSTANTS: [VectorConstant; 3] = [
+    VectorConstant::Zero,
+    VectorConstant::ShuffleIndex,
+    VectorConstant::ByteBits,
+];
+/// Past every offset `vector_lane_offset` gives.
+const CONSTANT_LANES: u32 = 0xfff0;
+const _: () = assert!(SHA256_LANES > XMM_OFFSET + u128::BITS * XMM_SIZE);
 
 impl LaneState {
     fn slot_of(&self, offset: u32) -> Option<usize> {
@@ -550,6 +603,7 @@ impl LaneState {
     /// either way has it so (storing a clean slot again is harmless), and lanes zero on both.
     /// What a way in has unwritten beyond that it must store (`left_behind`).
     fn meet(self, other: LaneState) -> LaneState {
+        debug_assert!(self.sha256.is_none() && other.sha256.is_none());
         let mut met = self;
         met.dirty |= other.dirty;
         for (slot, held) in met.slots.iter_mut().enumerate() {
@@ -578,7 +632,7 @@ impl LaneState {
     }
 
     fn all_written(&self) -> bool {
-        self.dirty == 0 && self.zero_unwritten == 0
+        self.dirty == 0 && self.zero_unwritten == 0 && self.sha256.is_none()
     }
 
     fn mark_written(&mut self) {
@@ -839,6 +893,422 @@ enum FlagOperand {
     CarryOfOldRecord,
 }
 
+/// An entry of `Gen::shuffle_bytes`' table that is a zero byte: the first of a third source, all
+/// zero, whose other bytes would do as well.
+const SHUFFLED_ZERO: u8 = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pairing {
+    Zip1,
+    Zip2,
+    Uzp1,
+    Uzp2,
+    Trn1,
+    Trn2,
+}
+
+impl Pairing {
+    fn base(self) -> u32 {
+        match self {
+            Pairing::Zip1 => VEC_ZIP1,
+            Pairing::Zip2 => VEC_ZIP2,
+            Pairing::Uzp1 => VEC_UZP1,
+            Pairing::Uzp2 => VEC_UZP2,
+            Pairing::Trn1 => VEC_TRN1,
+            Pairing::Trn2 => VEC_TRN2,
+        }
+    }
+}
+
+/// The byte rearrangements one host instruction does (`Copy` none, if in place). Sources are 0
+/// and 1, the operands of `Gen::shuffle_bytes`, and 2, zero. Sizes are log2 of the bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Permute {
+    Copy(u8),
+    /// `ext`: the bytes of `high:low` from `count` on.
+    Extract {
+        low: u8,
+        high: u8,
+        count: u8,
+    },
+    /// `zip`, `uzp`, `trn`: elements of `a` and `b`, one from each in turn or half from each.
+    Pair {
+        pairing: Pairing,
+        size: u8,
+        a: u8,
+        b: u8,
+    },
+    Duplicate {
+        size: u8,
+        from: u8,
+        element: u8,
+    },
+    /// `rev16`, `rev32`, `rev64`: the elements of each container turned around.
+    Reverse {
+        container: u8,
+        size: u8,
+        from: u8,
+    },
+}
+
+impl Permute {
+    /// The source and its byte that byte `k` of the result is.
+    fn entry(self, k: u8) -> (u8, u8) {
+        const BYTES: u8 = XMM_SIZE as u8;
+        match self {
+            Permute::Copy(from) => (from, k),
+            Permute::Extract { low, high, count } => {
+                let byte = k + count;
+                (if byte < BYTES { low } else { high }, byte % BYTES)
+            }
+            Permute::Pair {
+                pairing,
+                size,
+                a,
+                b,
+            } => {
+                let element = k >> size;
+                let half = BYTES >> size >> 1;
+                let (second, from) = match pairing {
+                    Pairing::Zip1 => (element % 2, element / 2),
+                    Pairing::Zip2 => (element % 2, element / 2 + half),
+                    Pairing::Uzp1 => (element / half, 2 * (element % half)),
+                    Pairing::Uzp2 => (element / half, 2 * (element % half) + 1),
+                    Pairing::Trn1 => (element % 2, element & !1),
+                    Pairing::Trn2 => (element % 2, element | 1),
+                };
+                let within = k & ((1 << size) - 1);
+                (if second == 0 { a } else { b }, (from << size) | within)
+            }
+            Permute::Duplicate {
+                size,
+                from,
+                element,
+            } => (from, (element << size) | k & ((1 << size) - 1)),
+            Permute::Reverse {
+                container,
+                size,
+                from,
+            } => (from, k ^ (((1 << (container - size)) - 1) << size)),
+        }
+    }
+
+    fn gives(self, k: u8, wanted: u8) -> bool {
+        let (source, byte) = self.entry(k);
+        if source * XMM_SIZE as u8 >= SHUFFLED_ZERO {
+            wanted == SHUFFLED_ZERO
+        } else {
+            wanted == source * XMM_SIZE as u8 + byte
+        }
+    }
+
+    /// The one-instruction rearrangement that is `table`, whose zero bytes are `SHUFFLED_ZERO`.
+    fn of(table: &[u8; XMM_SIZE as usize]) -> Option<Permute> {
+        const PAIRINGS: [Pairing; 6] = [
+            Pairing::Zip1,
+            Pairing::Zip2,
+            Pairing::Uzp1,
+            Pairing::Uzp2,
+            Pairing::Trn1,
+            Pairing::Trn2,
+        ];
+        const BYTES: u8 = XMM_SIZE as u8;
+        let source = |entry: u8| entry / BYTES;
+        let matches = |permute: Permute| (0u8..).zip(table).all(|(k, &e)| permute.gives(k, e));
+        let first = source(table[0]);
+        if matches(Permute::Copy(first)) {
+            return Some(Permute::Copy(first));
+        }
+        // The first and last byte name `ext`'s sources; where one is zero the other has the
+        // count.
+        let last = source(table[15]);
+        let count = if table[0] < SHUFFLED_ZERO {
+            table[0] % BYTES
+        } else {
+            (table[15] % BYTES + 1) % BYTES
+        };
+        let extract = Permute::Extract {
+            low: first,
+            high: last,
+            count,
+        };
+        if count != 0 && matches(extract) {
+            return Some(extract);
+        }
+        for size in 0..4 {
+            let duplicate = Permute::Duplicate {
+                size,
+                from: first,
+                element: (table[0] % BYTES) >> size,
+            };
+            if matches(duplicate) {
+                return Some(duplicate);
+            }
+            for container in size + 1..4 {
+                let reverse = Permute::Reverse {
+                    container,
+                    size,
+                    from: first,
+                };
+                if matches(reverse) {
+                    return Some(reverse);
+                }
+            }
+            for pairing in PAIRINGS {
+                // The second source starts with element 1, or for uzp with the upper half.
+                let second = match pairing {
+                    Pairing::Uzp1 | Pairing::Uzp2 => 8,
+                    _ => 1 << size,
+                };
+                let pair = Permute::Pair {
+                    pairing,
+                    size,
+                    a: first,
+                    b: source(table[second]),
+                };
+                if matches(pair) {
+                    return Some(pair);
+                }
+            }
+        }
+        None
+    }
+
+    /// A rearrangement and an `ins` that make `table`: the insert's element size, its index in
+    /// the result and the table entry of its first byte. Inserts come from sources 0 and 1.
+    fn with_insert(table: &[u8; XMM_SIZE as usize]) -> Option<(Permute, u32, u32, u8)> {
+        const BYTES: usize = XMM_SIZE as usize;
+        // Leave one element out: what it was does not matter to the rest, so try what each
+        // rearrangement of the others would put there.
+        let whole = |size: usize, start: usize| {
+            let from = table[start];
+            let bytes = &table[start..start + (1 << size)];
+            (from < SHUFFLED_ZERO
+                && (from as usize).is_multiple_of(1 << size)
+                && (from..).zip(bytes).all(|(entry, &have)| entry == have))
+            .then_some(from)
+        };
+        let mut candidates: Vec<Permute> = Vec::with_capacity(32);
+        candidates.extend([Permute::Copy(0), Permute::Copy(1)]);
+        const DWORD: usize = 4;
+        let dwords = (0..BYTES)
+            .step_by(DWORD)
+            .all(|start| whole(2, start).is_some());
+        if dwords {
+            // Only shuffles of dwords are worth a longer search.
+            for (a, b) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                candidates.extend([4, 8, 12].map(|count| Permute::Extract {
+                    low: a,
+                    high: b,
+                    count,
+                }));
+                for size in [2, 3] {
+                    candidates.extend(
+                        [
+                            Pairing::Zip1,
+                            Pairing::Zip2,
+                            Pairing::Uzp1,
+                            Pairing::Uzp2,
+                            Pairing::Trn1,
+                            Pairing::Trn2,
+                        ]
+                        .map(|pairing| Permute::Pair {
+                            pairing,
+                            size,
+                            a,
+                            b,
+                        }),
+                    );
+                }
+            }
+            for from in [0, 1] {
+                candidates.extend((0..4).map(|element| Permute::Duplicate {
+                    size: 2,
+                    from,
+                    element,
+                }));
+                candidates.push(Permute::Reverse {
+                    container: 3,
+                    size: 2,
+                    from,
+                });
+            }
+        }
+        for permute in candidates {
+            let wrong = |k: &usize| !permute.gives(*k as u8, table[*k]);
+            let (Some(lowest), Some(highest)) =
+                ((0..BYTES).find(wrong), (0..BYTES).rev().find(wrong))
+            else {
+                continue;
+            };
+            for size in 0..4 {
+                if lowest >> size == highest >> size {
+                    let start = lowest >> size << size;
+                    if let Some(from) = whole(size, start) {
+                        return Some((permute, size as u32, (start >> size) as u32, from));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The two-operand bitwise instructions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BitOp {
+    And,
+    Or,
+    Xor,
+    /// `x & !y`.
+    AndNot,
+    /// `x | !y`.
+    OrNot,
+}
+
+impl BitOp {
+    const ALL: [BitOp; 5] = [
+        BitOp::And,
+        BitOp::Or,
+        BitOp::Xor,
+        BitOp::AndNot,
+        BitOp::OrNot,
+    ];
+
+    fn base(self) -> u32 {
+        match self {
+            BitOp::And => VEC_AND,
+            BitOp::Or => VEC_ORR,
+            BitOp::Xor => VEC_EOR,
+            BitOp::AndNot => VEC_BIC,
+            BitOp::OrNot => VEC_ORN,
+        }
+    }
+
+    fn table(self, x: u8, y: u8) -> u8 {
+        match self {
+            BitOp::And => x & y,
+            BitOp::Or => x | y,
+            BitOp::Xor => x ^ y,
+            BitOp::AndNot => x & !y,
+            BitOp::OrNot => x | !y,
+        }
+    }
+}
+
+/// `op` of two of a ternary function's operands, which are 0 (A), 1 (B) and 2 (C).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BitStep {
+    op: BitOp,
+    x: u8,
+    y: u8,
+}
+
+/// Host instructions for a vpternlog truth table (`Gen::ternary_logic`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TernaryPlan {
+    /// A function of B and C (`Gen::two_input_logic`).
+    WithoutFirst(u8),
+    One(BitStep),
+    /// The bits of `set` where `by` is set, of `clear` elsewhere.
+    Select {
+        by: u8,
+        set: u8,
+        clear: u8,
+    },
+    /// FEAT_SHA3's `eor3`, and `bcax`: `flipped ^ (kept & !cleared)`.
+    Xor3,
+    XorAndNot {
+        flipped: u8,
+        kept: u8,
+        cleared: u8,
+    },
+    /// `second` of `first`'s result and `other`, or the other way round.
+    Two {
+        first: BitStep,
+        second: BitOp,
+        other: u8,
+        other_first: bool,
+    },
+    /// Two functions of B and C, chosen between by A.
+    Split {
+        where_set: u8,
+        where_clear: u8,
+    },
+}
+
+impl TernaryPlan {
+    fn of(table: u8, sha3: bool) -> TernaryPlan {
+        /// The truth tables of A, B and C themselves.
+        const OPERANDS: [u8; 3] = [0xf0, 0xcc, 0xaa];
+        const ORDERS: [[u8; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        const NIBBLE_BITS: u32 = 4;
+        let (where_set, where_clear) = (table >> NIBBLE_BITS, table & 0xf);
+        if where_set == where_clear {
+            return TernaryPlan::WithoutFirst(where_set);
+        }
+        let of = |operand: u8| OPERANDS[operand as usize];
+        for [x, y, z] in ORDERS {
+            for op in BitOp::ALL {
+                if op.table(of(x), of(y)) == table {
+                    return TernaryPlan::One(BitStep { op, x, y });
+                }
+            }
+            if of(x) & of(y) | !of(x) & of(z) == table {
+                return TernaryPlan::Select {
+                    by: x,
+                    set: y,
+                    clear: z,
+                };
+            }
+            if sha3 && of(x) ^ (of(y) & !of(z)) == table {
+                return TernaryPlan::XorAndNot {
+                    flipped: x,
+                    kept: y,
+                    cleared: z,
+                };
+            }
+        }
+        if sha3 && of(0) ^ of(1) ^ of(2) == table {
+            return TernaryPlan::Xor3;
+        }
+        for [x, y, other] in ORDERS {
+            for op in BitOp::ALL {
+                let between = op.table(of(x), of(y));
+                for second in BitOp::ALL {
+                    let first = BitStep { op, x, y };
+                    for other_first in [false, true] {
+                        let result = if other_first {
+                            second.table(of(other), between)
+                        } else {
+                            second.table(between, of(other))
+                        };
+                        if result == table {
+                            return TernaryPlan::Two {
+                                first,
+                                second,
+                                other,
+                                other_first,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        TernaryPlan::Split {
+            where_set,
+            where_clear,
+        }
+    }
+}
+
 /// Where a deferred record's result (`lazy_dst`) is: in a register, or to be worked out again
 /// from the operands of a `cmp` (`Sub`) or `test` (`And`), which keep no result.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -960,6 +1430,21 @@ pub(crate) fn host_has_aes() -> bool {
     #[cfg(all(target_arch = "aarch64", not(freestanding)))]
     {
         std::arch::is_aarch64_feature_detected!("aes")
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(freestanding))))]
+    {
+        false
+    }
+}
+
+/// The host has the vector instructions of FEAT_SHA3: `eor3`, `bcax`, `xar`.
+pub(crate) fn host_has_sha3() -> bool {
+    if cfg!(target_feature = "sha3") {
+        return true;
+    }
+    #[cfg(all(target_arch = "aarch64", not(freestanding)))]
+    {
+        std::arch::is_aarch64_feature_detected!("sha3")
     }
     #[cfg(not(all(target_arch = "aarch64", not(freestanding))))]
     {
@@ -1296,6 +1781,8 @@ pub(crate) struct Gen<'a> {
     insns: &'a [Insn],
     slow_paths: Vec<SlowPath>,
     /// For each slow path, what it has to check before it resumes.
+    /// The host has `eor3` and `bcax` (`host_has_sha3`).
+    sha3: bool,
     slow_path_assumptions: Vec<Assumptions>,
     /// What the instruction being lowered checked on its fast path and later code relies on.
     assumptions: Assumptions,
@@ -1441,6 +1928,7 @@ impl<'a> Gen<'a> {
             addrs,
             insns,
             slow_paths: Vec::new(),
+            sha3: host_has_sha3(),
             slow_path_assumptions: Vec::new(),
             assumptions: Assumptions::default(),
             float_checks: Vec::new(),
@@ -2411,6 +2899,41 @@ impl<'a> Gen<'a> {
         self.asm.leave_role(outer);
     }
 
+    /// `tlb_probe` for a vector access that faults when `ADDRESS` is not a multiple of its
+    /// `bytes` (a power of two): one compare sends that to `slow` too. An aligned access cannot
+    /// cross a page, so the address itself stands for its last byte.
+    fn tlb_probe_aligned(&mut self, bytes: u32, tag_offset: u32, slow: Label) {
+        const _: () = assert!(
+            (TLB_TAG_READ_ONLY | TLB_TAG_SHADOW_STACK) & (VECTOR_LANES * XMM_SIZE - 1) as u64 == 0
+        );
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Probe);
+        let (entry, tag, difference) = (SCRATCH_A, SCRATCH_A, SCRATCH_C);
+        let page_and_alignment = !PAGE_MASK | (bytes as u64 - 1);
+        self.asm.ubfx(
+            entry,
+            ADDRESS,
+            PAGE_SHIFT,
+            TLB_ENTRIES_PER_MODE.trailing_zeros(),
+            true,
+        );
+        self.asm.add_lsl(entry, TLB_BASE, entry, TLB_ENTRY_SHIFT);
+        self.asm
+            .ldp_off(tag, SCRATCH_B, entry, TLB_TAG_OFFSET as i32);
+        if tag_offset == TLB_TAG_READ_OFFSET {
+            // Any rights bits let a read through; the mask leaves them out.
+            self.asm.eor(difference, tag, ADDRESS, true);
+            self.and_constant(difference, difference, page_and_alignment);
+        } else {
+            // The tag of a page that takes stores has no bit below the page.
+            self.and_constant(difference, ADDRESS, page_and_alignment);
+            self.asm.eor(difference, tag, difference, true);
+        }
+        self.asm.cbnz(difference, slow, true);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
+    }
+
     /// The end of `tlb_probe_tagged`: under `ordered_memory`, the accesses `ldar`/`stlr` cannot
     /// make at the address in `address` go to `slow`.
     fn tlb_probe_alignment(&mut self, address: u32, size: u8, slow: Label) {
@@ -3260,7 +3783,11 @@ impl<'a> Gen<'a> {
                 let offset = lanes.slots[slot].expect("a dirty slot holds a lane");
                 (offset as u32, VECTOR_CACHE_REGISTERS[slot])
             })
+            .filter(|&(offset, _)| offset < SHA256_LANES)
             .collect();
+        if let Some(state) = lanes.sha256 {
+            self.write_back_sha256(lanes, state);
+        }
         if lanes.zero_unwritten != 0 {
             self.asm.vec_zero(VECTOR_TEMPORARY);
             stores.extend(
@@ -3330,10 +3857,14 @@ impl<'a> Gen<'a> {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::VectorMove);
         for (slot, offset) in lanes.slots.into_iter().enumerate() {
-            if let Some(offset) = offset {
-                self.asm
-                    .ldr_q(VECTOR_CACHE_REGISTERS[slot], CPU, offset as u32);
+            if let Some(offset) = offset
+                && !(SHA256_LANES..CONSTANT_LANES).contains(&(offset as u32))
+            {
+                self.load_slot(VECTOR_CACHE_REGISTERS[slot], offset as u32);
             }
+        }
+        if let Some(state) = lanes.sha256 {
+            self.reload_sha256(lanes, state);
         }
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
@@ -3341,6 +3872,7 @@ impl<'a> Gen<'a> {
 
     /// Makes `Cpu` hold every vector lane, on the way the block goes on: the slots stay.
     fn flush_vectors(&mut self) {
+        self.settle_sha256();
         let lanes = self.vector_cache.lanes;
         self.write_back_lanes(&lanes);
         self.vector_cache.lanes.mark_written();
@@ -3353,14 +3885,162 @@ impl<'a> Gen<'a> {
         self.vector_cache.clear();
     }
 
+    /// The parts of a SHA-256 state (`Sha256State`) that are not in `Cpu`: each lane there and
+    /// the host's halves it is made of, `efgh` and `abcd`, and whether of their upper halves.
+    /// Halfway through four rounds the second `sha256rnds2`'s result is one of them.
+    fn sha256_parts(
+        lanes: &LaneState,
+        state: Sha256State,
+    ) -> impl Iterator<Item = (u32, u32, u32, bool)> {
+        let register = |lane: Sha256Lane| {
+            let slot = lanes.slot_of(lane.offset()).expect("the state's slots");
+            VECTOR_CACHE_REGISTERS[slot]
+        };
+        let xmm = |register: u8| XMM_OFFSET + XMM_SIZE * register as u32;
+        let (abcd, efgh) = (register(Sha256Lane::Abcd), register(Sha256Lane::Efgh));
+        let cdgh = (xmm(state.cdgh), efgh, abcd, true);
+        let (abef, next) = if state.halfway {
+            let abcd_before = register(Sha256Lane::AbcdBefore);
+            let efgh_before = register(Sha256Lane::EfghBefore);
+            (
+                (xmm(state.abef), efgh_before, abcd_before, false),
+                Some((SHA256_NEXT_ROUNDS_OFFSET, efgh, abcd, false)),
+            )
+        } else {
+            ((xmm(state.abef), efgh, abcd, false), None)
+        };
+        [cdgh, abef].into_iter().chain(next)
+    }
+
+    /// `out` = the guest's register made of one half each of `efgh` and `abcd`.
+    fn guest_sha256_half(&mut self, out: u32, efgh: u32, abcd: u32, upper: bool) {
+        const DWORD_LOG2: u32 = 2;
+        const QWORD_LOG2: u32 = 3;
+        let zip = if upper { VEC_ZIP2 } else { VEC_ZIP1 };
+        self.asm.vec_op(zip, QWORD_LOG2, out, efgh, abcd);
+        self.asm.vec_unary(VEC_REV64, DWORD_LOG2, out, out);
+    }
+
+    /// `write_back_lanes` for the SHA-256 state.
+    fn write_back_sha256(&mut self, lanes: &LaneState, state: Sha256State) {
+        for (offset, efgh, abcd, upper) in Self::sha256_parts(lanes, state) {
+            self.guest_sha256_half(VECTOR_TEMPORARY, efgh, abcd, upper);
+            self.asm.str_q(VECTOR_TEMPORARY, CPU, offset);
+        }
+    }
+
+    /// `reload_lanes` for the SHA-256 state, which `write_back_sha256` stored.
+    fn reload_sha256(&mut self, lanes: &LaneState, state: Sha256State) {
+        const DWORD_LOG2: u32 = 2;
+        const QWORD_LOG2: u32 = 3;
+        let mut parts = Self::sha256_parts(lanes, state);
+        let (cdgh, abef) = (parts.next(), parts.next());
+        // Halfway, the state after the four rounds has the next result for its `abef`.
+        let (Some((cdgh, efgh, abcd, _)), Some(before)) = (cdgh, abef) else {
+            return;
+        };
+        let next = parts.next();
+        let abef = next.map_or(before.0, |next| next.0);
+        self.asm.ldr_q(efgh, CPU, cdgh);
+        self.asm.ldr_q(abcd, CPU, abef);
+        self.asm.vec_unary(VEC_REV64, DWORD_LOG2, efgh, efgh);
+        self.asm.vec_unary(VEC_REV64, DWORD_LOG2, abcd, abcd);
+        self.asm
+            .vec_op(VEC_ZIP2, QWORD_LOG2, VECTOR_TEMPORARY, abcd, efgh);
+        self.asm.vec_op(VEC_ZIP1, QWORD_LOG2, efgh, abcd, efgh);
+        self.asm
+            .vec_op(VEC_ORR, 0, abcd, VECTOR_TEMPORARY, VECTOR_TEMPORARY);
+        if next.is_some() {
+            // Only the lower halves are ever used again.
+            let (abef, efgh, abcd, _) = before;
+            self.asm.ldr_q(abcd, CPU, abef);
+            self.asm.vec_unary(VEC_REV64, DWORD_LOG2, abcd, abcd);
+            self.asm.vec_op(VEC_ZIP1, QWORD_LOG2, efgh, abcd, abcd);
+            self.asm.vec_op(VEC_ZIP2, QWORD_LOG2, abcd, abcd, abcd);
+        }
+    }
+
+    /// Puts a SHA-256 state kept in the host's order back into slots of the guest's registers.
+    /// Not between an instruction's branches to its slow path, which stores the slots as they
+    /// were when it was registered (`SlowPath::lanes`).
+    fn settle_sha256(&mut self) {
+        let Some(state) = self.vector_cache.lanes.sha256 else {
+            return;
+        };
+        let lanes = self.vector_cache.lanes;
+        let mut parts = Self::sha256_parts(&lanes, state);
+        let (cdgh, abef, next) = (parts.next(), parts.next(), parts.next());
+        // Each result takes a slot no later one is made from.
+        let rename = |this: &mut Self, from: Sha256Lane, to: u32| {
+            let slot = lanes.slot_of(from.offset()).expect("the state's slots");
+            this.vector_cache.lanes.slots[slot] = Some(to as u16);
+            VECTOR_CACHE_REGISTERS[slot]
+        };
+        if let (Some((offset, efgh, abcd, upper)), Some(abef)) = (cdgh, abef) {
+            self.guest_sha256_half(VECTOR_TEMPORARY, efgh, abcd, upper);
+            if let Some((next_offset, efgh, abcd, upper)) = next {
+                let out = rename(self, Sha256Lane::Abcd, next_offset);
+                self.guest_sha256_half(out, efgh, abcd, upper);
+                let out = rename(self, Sha256Lane::AbcdBefore, abef.0);
+                self.guest_sha256_half(out, abef.1, abef.2, abef.3);
+            } else {
+                let out = rename(self, Sha256Lane::Abcd, abef.0);
+                self.guest_sha256_half(out, abef.1, abef.2, abef.3);
+            }
+            let out = rename(self, Sha256Lane::Efgh, offset);
+            self.asm
+                .vec_op(VEC_ORR, 0, out, VECTOR_TEMPORARY, VECTOR_TEMPORARY);
+        }
+        self.vector_cache
+            .lanes
+            .forget(Sha256Lane::EfghBefore.offset());
+        self.vector_cache.lanes.sha256 = None;
+    }
+
+    /// Instruction `index` neither uses the registers of a SHA-256 state kept in the host's
+    /// order nor goes anywhere in the block but on, so the state can stay: as long as no field
+    /// of its ModRM is their number, whatever kind of register that names. The rounds that go on
+    /// from the state count too.
+    fn leaves_sha256(&self, index: usize, state: Sha256State) -> bool {
+        let insn = &self.insns[index];
+        let is_register = insn.md == MODRM_MOD_REGISTER;
+        if self.plan.joins[index] || ends_block(insn) || is_conditional_branch(insn) {
+            return false;
+        }
+        if is_register
+            && whole_vector(insn).is_some_and(|form| form.op == WholeVectorOp::Sha256Rounds2)
+        {
+            let expected = if state.halfway {
+                (state.abef, state.cdgh)
+            } else {
+                (state.cdgh, state.abef)
+            };
+            if (insn.reg, insn.rm) == expected {
+                return state.halfway
+                    || super::vector::next_sha256_rounds(self.insns, index, |k| {
+                        self.plan.joins[k]
+                    })
+                    .is_some();
+            }
+        }
+        let is_state = |register: u8| register == state.cdgh || register == state.abef;
+        !insn.vex && !insn.evex && !is_state(insn.reg) && !(is_register && is_state(insn.rm))
+    }
+
     /// Starts instruction `index`, which uses vector registers: its operands' slots become the
     /// most recently used, and if the operands without one need more slots than are empty or
     /// clean, the oldest dirty ones are stored now. After this no dirty slot is reused while the
     /// instruction reads its operands, so its slow path, whose branch may come after any of the
     /// loads, finds the unwritten lanes of `SlowPath::lanes` where they were.
     fn make_room(&mut self, index: u32) {
-        /// xmm0 as an implicit operand and the scratch lane of `sha256_rounds`.
-        const IMPLICIT_LANES: u32 = 2;
+        /// xmm0 as an implicit operand and the scratch lane of `sha256_rounds`, or constants.
+        const IMPLICIT_LANES: u32 = VECTOR_CONSTANTS.len() as u32;
+        // The slots of a SHA-256 state cannot be stored one by one.
+        const FEW_CLEAN_SLOTS: u32 = IMPLICIT_LANES + 3;
+        let dirty = self.vector_cache.lanes.dirty.count_ones();
+        if dirty + FEW_CLEAN_SLOTS > VECTOR_CACHE_SLOTS as u32 {
+            self.settle_sha256();
+        }
         let insn = &self.insns[index as usize];
         let lanes = if insn.evex {
             VECTOR_LANES
@@ -3428,20 +4108,46 @@ impl<'a> Gen<'a> {
         (slot, held.is_some())
     }
 
+    /// `register` = the lane or constant a slot is keyed by.
+    fn load_slot(&mut self, register: u32, offset: u32) {
+        match offset.checked_sub(CONSTANT_LANES) {
+            Some(constant) => self.load_constant(register, VECTOR_CONSTANTS[constant as usize]),
+            None => self.asm.ldr_q(register, CPU, offset),
+        }
+    }
+
+    fn load_constant(&mut self, register: u32, constant: VectorConstant) {
+        const SHUFFLE_INDEX_BITS: u8 = 0x8f;
+        const BYTE_BITS: u64 = 0x8040_2010_0804_0201;
+        match constant {
+            VectorConstant::Zero => self.asm.vec_zero(register),
+            VectorConstant::ShuffleIndex => self.asm.vec_splat_byte(register, SHUFFLE_INDEX_BITS),
+            VectorConstant::ByteBits => {
+                let literal = self.asm.literal_pair(BYTE_BITS, BYTE_BITS);
+                self.asm.ldr_q_literal(register, literal);
+            }
+        }
+    }
+
+    /// A host vector register that holds `constant`, to read only.
+    fn constant(&mut self, constant: VectorConstant) -> u32 {
+        self.lane_source(CONSTANT_LANES + constant as u32)
+    }
+
     /// The host vector register that holds the guest lane at `Cpu` offset `offset`, its cache
-    /// slot (loaded first if need be), for an operand the instruction only reads. It stays
-    /// valid until the instruction writes the lane, or has used `VECTOR_CACHE_SLOTS` others.
+    /// slot (loaded first if need be; a lane known to be zero may share the constant's), for an
+    /// operand the instruction only reads. It stays valid until the instruction writes the lane,
+    /// or has used `VECTOR_CACHE_SLOTS` others.
     fn lane_source(&mut self, offset: u32) -> u32 {
+        if self.vector_cache.lanes.is_zero(offset) && self.vector_cache.slot_of(offset).is_none() {
+            return self.constant(VectorConstant::Zero);
+        }
         let (slot, held) = self.claim_slot(offset);
         let register = VECTOR_CACHE_REGISTERS[slot];
         if !held {
             #[cfg(jit_profile)]
             let outer = self.asm.enter_role(Role::VectorMove);
-            if self.vector_cache.lanes.is_zero(offset) {
-                self.asm.vec_zero(register);
-            } else {
-                self.asm.ldr_q(register, CPU, offset);
-            }
+            self.load_slot(register, offset);
             #[cfg(jit_profile)]
             self.asm.leave_role(outer);
         }
@@ -3482,6 +4188,15 @@ impl<'a> Gen<'a> {
         }
         lanes.dirty |= 1 << slot;
         VECTOR_CACHE_REGISTERS[slot]
+    }
+
+    fn forget_facts(&mut self, register: u8) {
+        if let Some(facts) = self
+            .vector_cache
+            .facts_of(vector_lane_offset(register, 0) as u32)
+        {
+            *facts = ElementFacts::default();
+        }
     }
 
     /// The guest lane at `Cpu` offset `offset` = host vector register `v`. `lane_destination`
@@ -6552,8 +7267,8 @@ impl<'a> Gen<'a> {
             }
             // The value is zero-extended and `fmov` zeroes the rest of the lane. In one store: a
             // later read of the lane from two would wait for both.
-            self.asm.fmov_d_x(VECTOR_DST, VALUE);
-            self.store_lane(VECTOR_DST, xmm);
+            let destination = self.lane_destination(xmm);
+            self.asm.fmov_d_x(destination, VALUE);
             self.lane_zero_above(xmm, size == 8);
         } else {
             let source = self.lane_source(xmm);
@@ -8394,28 +9109,91 @@ impl<'a> Gen<'a> {
         next_rip: u64,
         slow: Label,
     ) {
+        self.vector_memory(insn, bytes, aligned, write, next_rip, slow);
+        self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
+    }
+
+    /// `evex_memory`, but the host address is `ADDRESS + SCRATCH_B`.
+    fn vector_memory(
+        &mut self,
+        insn: &Insn,
+        bytes: u32,
+        aligned: bool,
+        write: bool,
+        next_rip: u64,
+        slow: Label,
+    ) {
         let mut insn = *insn;
         if insn.evex_disp8 {
             insn.disp *= bytes as i64;
         }
         self.effective_address(&insn, next_rip, ADDRESS);
-        if aligned {
-            self.and_constant(SCRATCH_A, ADDRESS, bytes as u64 - 1);
-            self.asm.cbnz(SCRATCH_A, slow, true);
-        }
         let tag = if write {
             TLB_TAG_WRITE_OFFSET
         } else {
             TLB_TAG_READ_OFFSET
         };
+        if aligned {
+            self.tlb_probe_aligned(bytes, tag, slow);
+            return;
+        }
         self.tlb_probe(bytes as u8, tag, slow);
-        self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
     }
 
-    /// Per byte, `predicate` (the vpcmp immediate: eq, lt, le, false, ne, nlt, nle, true) of v0
-    /// against v1 into v0, all ones where it holds.
-    fn compare_bytes(&mut self, signed: bool, predicate: u8) {
-        self.compare_elements(0, signed, predicate, VECTOR_DST, VECTOR_DST, VECTOR_SRC);
+    /// Reads the `bytes` at `ADDRESS + SCRATCH_B` (`vector_memory`) into `targets`, one host
+    /// vector register per 16 bytes, or zero-extended into the first when they are fewer.
+    fn read_vector(&mut self, bytes: u32, targets: &[u32]) {
+        if bytes <= XMM_SIZE {
+            self.asm
+                .ldr_vector_r(bytes.trailing_zeros(), targets[0], ADDRESS, SCRATCH_B);
+        } else {
+            self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
+            for (pair, targets) in targets[..(bytes / XMM_SIZE) as usize].chunks(2).enumerate() {
+                let offset = 2 * XMM_SIZE * pair as u32;
+                if let (&[low, high], false) = (targets, self.ordered_memory) {
+                    self.asm.ldp_q(low, high, SCRATCH_B, offset as i32);
+                    continue;
+                }
+                // x86 processors with AVX make each aligned 16 bytes atomic, which `ldr` of a q
+                // register does and `ldp` of two is not promised to.
+                for (lane, &target) in targets.iter().enumerate() {
+                    self.asm
+                        .ldr_q(target, SCRATCH_B, offset + XMM_SIZE * lane as u32);
+                }
+            }
+        }
+        if self.ordered_memory {
+            // Loads are acquires (see `ordered_memory`); `ldar` has no 128-bit form and takes no
+            // unaligned address.
+            self.asm.dmb_ishld();
+        }
+    }
+
+    /// Writes `sources`, 16 bytes each, to `ADDRESS + SCRATCH_B` (`vector_memory`).
+    fn write_vector(&mut self, sources: &[u32]) {
+        if self.ordered_memory {
+            // A release (see `ordered_memory`) that, unlike `stlr`, takes the unaligned vectors
+            // glibc stores.
+            self.asm.dmb_ish();
+        }
+        if let &[source] = sources {
+            self.asm
+                .str_vector_r(XMM_SIZE.trailing_zeros(), source, ADDRESS, SCRATCH_B);
+            return;
+        }
+        self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
+        for (pair, sources) in sources.chunks(2).enumerate() {
+            let offset = 2 * XMM_SIZE * pair as u32;
+            if let (&[low, high], false) = (sources, self.ordered_memory) {
+                self.asm.stp_q(low, high, SCRATCH_B, offset as i32);
+                continue;
+            }
+            // Atomic like the loads (`read_vector`).
+            for (lane, &source) in sources.iter().enumerate() {
+                self.asm
+                    .str_q(source, SCRATCH_B, offset + XMM_SIZE * lane as u32);
+            }
+        }
     }
 
     /// `out` = `predicate` (as for `compare_bytes`) of `a` against `b`, elements of
@@ -8451,14 +9229,71 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// The sign bit of every element of `input` (elements of `1 << element_log2` bytes, so 16,
-    /// 8, 4 or 2 of them) as consecutive bits, into bits `elements * lane..` of x0: x0 is set by
-    /// lane 0 and added to by the rest. Clobbers `VECTOR_DST`, `VALUE` and `SCRATCH_A`.
+    /// The sign bit of every element of `inputs` (elements of `1 << element_log2` bytes, one
+    /// input per 128-bit lane) as consecutive bits of x0, zero-extended. With `masks` every
+    /// element is all ones or zero. Clobbers `VALUE`, `SCRATCH_A` and v4..v7; `inputs` may be
+    /// v4..v7 and stay as they are otherwise.
+    fn gather_signs(&mut self, inputs: &[u32], element_log2: u32, masks: bool) {
+        const FOLDED: [u32; VECTOR_LANES as usize] = [4, 5, 6, 7];
+        if let &[input] = inputs {
+            self.gather_lane_signs(input, element_log2);
+            return;
+        }
+        let elements = inputs.len() as u32 * (XMM_SIZE >> element_log2);
+        let mut lanes = [0; VECTOR_LANES as usize];
+        lanes[..inputs.len()].copy_from_slice(inputs);
+        let mut count = inputs.len();
+        // The high half of each element, which has its sign, until they are bytes.
+        for size in (0..element_log2).rev() {
+            let halved = count.div_ceil(2);
+            for k in 0..halved {
+                let (low, high) = (lanes[2 * k], lanes[(2 * k + 1).min(count - 1)]);
+                self.asm.vec_op(VEC_UZP2, size, FOLDED[k], low, high);
+                lanes[k] = FOLDED[k];
+            }
+            count = halved;
+        }
+        let bits = self.constant(VectorConstant::ByteBits);
+        for k in 0..count {
+            let mut mask = lanes[k];
+            if !masks {
+                self.asm.vec_unary(VEC_CMLT_ZERO, 0, FOLDED[k], mask);
+                mask = FOLDED[k];
+            }
+            self.asm.vec_op(VEC_AND, 0, FOLDED[k], mask, bits);
+        }
+        // Sums of eight neighbours, each a different bit, are the mask's bytes.
+        if elements <= u8::BITS {
+            self.asm.addv_8b(FOLDED[0], FOLDED[0]);
+            self.asm.umov_byte(0, FOLDED[0], 0);
+            if elements < u8::BITS {
+                // Narrowing repeated them.
+                self.asm.ubfx(0, 0, 0, elements, false);
+            }
+            return;
+        }
+        for _ in 0..u8::BITS.trailing_zeros() {
+            let halved = count.div_ceil(2);
+            for k in 0..halved {
+                let (low, high) = (FOLDED[2 * k], FOLDED[(2 * k + 1).min(count - 1)]);
+                self.asm.vec_op(VEC_ADDP, 0, FOLDED[k], low, high);
+            }
+            count = halved;
+        }
+        const WORD_LOG2: u32 = 1;
+        match elements {
+            u64::BITS => self.asm.fmov_general_from_vector(0, FOLDED[0], true),
+            u32::BITS => self.asm.fmov_general_from_vector(0, FOLDED[0], false),
+            _ => self.asm.umov_general(0, FOLDED[0], WORD_LOG2, 0),
+        }
+    }
+
+    /// `gather_signs` of one lane. Clobbers `VECTOR_DST`.
     ///
     /// Each element's sign moves to its bit 0, then each pair of neighbors folds into the wider
     /// element above (`usra` by the narrower width minus one bit position each round), until a
     /// 64-bit half holds its elements' bits in its low byte.
-    fn gather_element_signs(&mut self, input: u32, element_log2: u32, lane: u32) {
+    fn gather_lane_signs(&mut self, input: u32, element_log2: u32) {
         let element_bits = u8::BITS << element_log2;
         let bits_per_half = XMM_HALF >> element_log2;
         self.asm
@@ -8471,37 +9306,69 @@ impl<'a> Gen<'a> {
         }
         self.asm.umov_byte(VALUE, VECTOR_DST, 0);
         self.asm.umov_byte(SCRATCH_A, VECTOR_DST, XMM_HALF);
-        self.asm.add_lsl(VALUE, VALUE, SCRATCH_A, bits_per_half);
-        if lane == 0 {
-            self.asm.mov(0, VALUE);
-        } else {
-            self.asm.add_lsl(0, 0, VALUE, 2 * bits_per_half * lane);
+        self.asm.add_lsl(0, VALUE, SCRATCH_A, bits_per_half);
+    }
+
+    /// Loads the write mask register of `insn` for `commit_vector_lane_from`, which spreads its
+    /// bits over elements of `1 << element_log2` bytes: into the low bytes of v3, repeated in
+    /// every element when one is wide enough for all the bits.
+    fn begin_masked_write(&mut self, insn: &Insn, element_log2: u32) {
+        const QUADWORD_LOG2: u32 = 3;
+        const DWORD_LOG2: u32 = 2;
+        self.asm.ldr_vector_scalar(
+            QUADWORD_LOG2,
+            OPMASK_BITS,
+            CPU,
+            OPMASK_OFFSET + OPMASK_SIZE * insn.evex_mask as u32,
+        );
+        if element_log2 >= DWORD_LOG2 {
+            self.asm
+                .dup_element(element_log2, OPMASK_BITS, OPMASK_BITS, 0);
         }
     }
 
-    /// Loads the write mask register of `insn` into x0 and the address of the expansion table for
-    /// `element_log2` into x1, for `commit_vector_lane`.
-    fn begin_masked_write(&mut self, insn: &Insn, element_log2: u32) {
+    /// `select` = all ones in the elements of 128-bit `lane` whose bit of the write mask is set
+    /// (`begin_masked_write` came first), zero in the others.
+    fn select_masked_elements(&mut self, select: u32, element_log2: u32, lane: u32) {
+        const WORD_LOG2: u32 = 1;
+        let elements = XMM_SIZE >> element_log2;
+        let first_bit = lane * elements;
+        let element_bits = u8::BITS << element_log2;
+        // What each element tests: its own bit, in the element of `OPMASK_BITS` it is compared
+        // with.
+        let (tested, bit_base) = match element_log2 {
+            // The mask's byte `first_bit / 8` in the low eight bytes, the next in the others.
+            0 => {
+                let low = first_bit as u64 / 8 * 0x0101_0101_0101_0101;
+                let literal = self.asm.literal_pair(low, low + 0x0101_0101_0101_0101);
+                self.asm.ldr_q_literal(select, literal);
+                self.asm.tbl(select, OPMASK_BITS, select);
+                let bits = self.constant(VectorConstant::ByteBits);
+                self.asm.vec_op(VEC_CMTST, 0, select, select, bits);
+                return;
+            }
+            WORD_LOG2 => {
+                self.asm
+                    .dup_element(WORD_LOG2, OPMASK_LANE_BITS, OPMASK_BITS, first_bit / 16);
+                (OPMASK_LANE_BITS, first_bit % 16)
+            }
+            _ => (OPMASK_BITS, first_bit),
+        };
+        let mut bits = 0u128;
+        for element in 0..elements {
+            bits |= 1 << (element * element_bits + bit_base + element);
+        }
+        let literal = self.asm.literal_pair(bits as u64, (bits >> 64) as u64);
+        self.asm.ldr_q_literal(select, literal);
         self.asm
-            .ldr(0, CPU, OPMASK_OFFSET + OPMASK_SIZE * insn.evex_mask as u32);
-        // A host address, so a literal the persistent cache can relocate (`jit/reloc.rs`).
-        let table = OPMASK_EXPANSION[element_log2 as usize].as_ptr() as u64;
-        let literal = self
-            .asm
-            .literal_relocated(table, RelocTarget::Address(table));
-        self.asm.ldr_literal(1, literal);
+            .vec_op(VEC_CMTST, element_log2, select, select, tested);
     }
 
-    /// Stores the lane in v0 to lane `lane` of vector register `register`, under the write mask
-    /// when the instruction has one (`begin_masked_write` came first): elements whose mask bit is
-    /// clear keep the old value, or become zero with EVEX.z. The mask bits of the lane are turned
-    /// into an all-ones-or-zero vector half by half through `OPMASK_EXPANSION`.
-    fn commit_vector_lane(&mut self, insn: &Insn, element_log2: u32, register: u8, lane: u32) {
-        self.commit_vector_lane_from(VECTOR_DST, insn, element_log2, register, lane);
-    }
-
-    /// `commit_vector_lane` of host vector register `value` (any but v2 and v3, which the masked
-    /// path uses).
+    /// Stores the lane in host vector register `value` to lane `lane` of vector register
+    /// `register`, under the write mask when the instruction has one (`begin_masked_write` came
+    /// first): elements whose mask bit is clear keep the old value, or become zero with EVEX.z.
+    /// `value` is not one the masked path uses (v2, v3, `OPMASK_LANE_BITS`); unmasked it may be
+    /// the lane's own slot, from `lane_destination`.
     fn commit_vector_lane_from(
         &mut self,
         value: u32,
@@ -8510,38 +9377,80 @@ impl<'a> Gen<'a> {
         register: u8,
         lane: u32,
     ) {
+        const SELECT: u32 = VECTOR_TEMPORARY;
         let offset = vector_lane_offset(register, lane) as u32;
         if insn.evex_mask == 0 {
             self.store_lane(value, offset);
             return;
         }
-        let (select, old) = (2, 3);
-        let bits_per_half = 8 >> element_log2;
-        let elements_per_lane = 16 >> element_log2;
-        let halves = [VALUE, SCRATCH_C];
-        for (half, register) in halves.into_iter().enumerate() {
-            let shift = lane * elements_per_lane + half as u32 * bits_per_half;
-            self.asm.ubfx(SCRATCH_A, 0, shift, bits_per_half, true);
-            self.asm
-                .add_lsl(SCRATCH_A, 1, SCRATCH_A, OPMASK_EXPANSION_SHIFT);
-            self.asm.ldr(register, SCRATCH_A, 0);
-        }
-        self.asm.fmov_d_x(select, VALUE);
-        self.asm.ins_d1(select, SCRATCH_C);
+        self.select_masked_elements(SELECT, element_log2, lane);
         if insn.evex_zeroing {
-            self.asm.vec_op(VEC_AND, 0, value, value, select);
-            self.store_lane(value, offset);
+            let destination = self.lane_destination(offset);
+            self.asm.vec_op(VEC_AND, 0, destination, value, SELECT);
         } else {
-            self.load_lane(old, offset);
-            self.asm.vec_op(VEC_BSL, 0, select, value, old);
-            self.store_lane(select, offset);
+            let destination = self.lane_in_place(offset);
+            self.asm.vec_op(VEC_BIT, 0, destination, value, SELECT);
         }
     }
 
-    /// `v0 = v0 op v1` lane by lane (`VectorOp`, lanes of `1 << lane_log2` bytes); v2 and v3 are
-    /// scratch.
-    fn lane_alu(&mut self, op: VectorOp, lane_log2: u32) {
-        let (a, b) = (VECTOR_DST, VECTOR_SRC);
+    /// `lane_destination` for an instruction that changes part of the lane: the register holds
+    /// the old value.
+    fn lane_in_place(&mut self, offset: u32) -> u32 {
+        let old = self.lane_source(offset);
+        let destination = self.lane_destination(offset);
+        self.copy_vector(destination, old);
+        destination
+    }
+
+    /// Where to compute lane `lane` of vector register `register` in one or more host
+    /// instructions: the lane's own slot, or `temporary` when a write mask chooses elements of
+    /// the result, or when the slot is one of `sources`, which the instructions read after
+    /// writing the result. `commit_vector_lane_from` finishes either.
+    fn lane_result(
+        &mut self,
+        insn: &Insn,
+        register: u8,
+        lane: u32,
+        sources: &[u32],
+        temporary: u32,
+    ) -> u32 {
+        if insn.evex_mask != 0 {
+            return temporary;
+        }
+        let destination = self.lane_destination(vector_lane_offset(register, lane) as u32);
+        if sources.contains(&destination) {
+            temporary
+        } else {
+            destination
+        }
+    }
+
+    /// The registers of the first `lanes` lanes of a vector register, to read (`lane_source`).
+    fn lane_sources(&mut self, register: u8, lanes: u32) -> [u32; VECTOR_LANES as usize] {
+        core::array::from_fn(|lane| {
+            if lane < lanes as usize {
+                self.lane_source(vector_lane_offset(register, lane as u32) as u32)
+            } else {
+                0
+            }
+        })
+    }
+
+    /// The registers to write the first `lanes` lanes of a vector register to
+    /// (`lane_destination`).
+    fn lane_destinations(&mut self, register: u8, lanes: u32) -> [u32; VECTOR_LANES as usize] {
+        core::array::from_fn(|lane| {
+            if lane < lanes as usize {
+                self.lane_destination(vector_lane_offset(register, lane as u32) as u32)
+            } else {
+                0
+            }
+        })
+    }
+
+    /// `out = a op b` lane by lane (`VectorOp`, lanes of `1 << lane_log2` bytes). `out` may be
+    /// `a` or `b`, which otherwise keep their values; v2 and v3 are scratch.
+    fn lane_alu(&mut self, op: VectorOp, lane_log2: u32, out: u32, a: u32, b: u32) {
         let (low, high) = (2, 3);
         let simple = |base| Some((base, lane_log2));
         let three_same = match op {
@@ -8565,12 +9474,12 @@ impl<'a> Gen<'a> {
             _ => None,
         };
         if let Some((base, size)) = three_same {
-            self.asm.vec_op(base, size, a, a, b);
+            self.asm.vec_op(base, size, out, a, b);
             return;
         }
         match op {
             // bic computes its first operand & !second: second & !first
-            VectorOp::AndNot => self.asm.vec_op(VEC_BIC, 0, a, b, a),
+            VectorOp::AndNot => self.asm.vec_op(VEC_BIC, 0, out, b, a),
             VectorOp::MultiplyHighSigned | VectorOp::MultiplyHighUnsigned => {
                 // 32-bit products of the low and high four words, then their high halves
                 let multiply = if op == VectorOp::MultiplyHighSigned {
@@ -8580,7 +9489,7 @@ impl<'a> Gen<'a> {
                 };
                 self.asm.vec_op(multiply, 1, low, a, b);
                 self.asm.vec_op(multiply | VEC_HIGH_HALF, 1, high, a, b);
-                self.asm.vec_op(VEC_UZP2, 1, a, low, high);
+                self.asm.vec_op(VEC_UZP2, 1, out, low, high);
             }
             VectorOp::MultiplyEvenUnsigned | VectorOp::MultiplyEvenSigned => {
                 // the low dword of each quadword, multiplied into the quadword
@@ -8591,24 +9500,17 @@ impl<'a> Gen<'a> {
                 };
                 self.asm.vec_unary(VEC_XTN, 2, low, a);
                 self.asm.vec_unary(VEC_XTN, 2, high, b);
-                self.asm.vec_op(multiply, 2, a, low, high);
+                self.asm.vec_op(multiply, 2, out, low, high);
             }
             VectorOp::MultiplyAddWords => {
                 self.asm.vec_op(VEC_SMULL, 1, low, a, b);
                 self.asm.vec_op(VEC_SMULL | VEC_HIGH_HALF, 1, high, a, b);
-                self.asm.vec_op(VEC_ADDP, 2, a, low, high);
+                self.asm.vec_op(VEC_ADDP, 2, out, low, high);
             }
             VectorOp::ShuffleBytes => {
-                // x86 zeroes a byte whose index has bit 7 set and otherwise uses bits 3:0; `tbl`
-                // zeroes any index past 15. Masking the indices with 0x8f gives both: one with
-                // bit 7 set stays at 128 or more.
-                const SHUFFLE_INDEX_BITS: u64 = 0x8f8f_8f8f_8f8f_8f8f;
-                let literal = self
-                    .asm
-                    .literal_pair(SHUFFLE_INDEX_BITS, SHUFFLE_INDEX_BITS);
-                self.asm.ldr_q_literal(low, literal);
-                self.asm.vec_op(VEC_AND, 0, low, b, low);
-                self.asm.tbl(a, a, low);
+                let kept = self.constant(VectorConstant::ShuffleIndex);
+                self.asm.vec_op(VEC_AND, 0, low, b, kept);
+                self.asm.tbl(out, a, low);
             }
             VectorOp::PackSigned | VectorOp::PackUnsigned => {
                 let narrow = if op == VectorOp::PackSigned {
@@ -8616,111 +9518,118 @@ impl<'a> Gen<'a> {
                 } else {
                     VEC_SQXTUN
                 };
+                // The first half is written before `b` is read.
+                let packed = if out == b { low } else { out };
                 // the size is the narrowed lane's
-                self.asm.vec_unary(narrow, lane_log2 - 1, low, a);
+                self.asm.vec_unary(narrow, lane_log2 - 1, packed, a);
                 self.asm
-                    .vec_unary(narrow | VEC_HIGH_HALF, lane_log2 - 1, low, b);
-                self.asm.vec_op(VEC_ORR, 0, a, low, low);
+                    .vec_unary(narrow | VEC_HIGH_HALF, lane_log2 - 1, packed, b);
+                self.copy_vector(out, packed);
             }
             _ => unreachable!("{op:?} is not a lane operation"),
         }
     }
 
-    /// Loads 128-bit lane `source.lane` of an operand of a lane-engine instruction into host
-    /// vector register `v`: a register (`EvexForm::first`, or ModRM.rm) or the memory operand
-    /// `evex_memory` put in `SCRATCH_B`, whose `memory_bytes` below 16 are read alone and
-    /// zero-extended; with `broadcast`, the element `BROADCAST_ELEMENT` already holds in every
-    /// element.
-    fn load_operand_lane(
+    /// The host vector register that holds 128-bit lane `source.lane` of an operand of a
+    /// lane-engine instruction, to read: a register's slot (`EvexForm::first`, or ModRM.rm) or
+    /// the memory operand in `MEMORY_LANES`, whose first register stands for them all with
+    /// `broadcast`.
+    fn operand_lane(
         &mut self,
-        v: u32,
         insn: &Insn,
         form: &EvexForm,
         source: ShuffleSource,
         broadcast: bool,
-    ) {
-        let lane = source.lane as u32;
-        match source.operand {
-            ShuffleOperand::First => {
-                self.load_lane(v, vector_lane_offset(form.first(insn), lane) as u32);
-            }
-            ShuffleOperand::Second if insn.md == MODRM_MOD_REGISTER => {
-                self.load_lane(v, vector_lane_offset(insn.rm, lane) as u32);
-            }
-            ShuffleOperand::Second if broadcast => {
-                self.asm
-                    .vec_op(VEC_ORR, 0, v, BROADCAST_ELEMENT, BROADCAST_ELEMENT);
-            }
-            ShuffleOperand::Second if form.memory_bytes < XMM_SIZE => {
-                self.asm
-                    .ldr_vector_scalar(form.memory_bytes.trailing_zeros(), v, SCRATCH_B, 0);
-            }
-            ShuffleOperand::Second => self.asm.ldr_q(v, SCRATCH_B, lane * XMM_SIZE),
-        }
+    ) -> u32 {
+        let register = match source.operand {
+            ShuffleOperand::First => form.first(insn),
+            ShuffleOperand::Second if insn.md == MODRM_MOD_REGISTER => insn.rm,
+            ShuffleOperand::Second if broadcast => return MEMORY_LANES[0],
+            ShuffleOperand::Second => return MEMORY_LANES[source.lane as usize],
+        };
+        self.lane_source(vector_lane_offset(register, source.lane as u32) as u32)
     }
 
-    /// The shuffles, shifts by an immediate and absolute values of the lane engine: every lane
-    /// is computed into v4..v7 before any is written, because the cross-lane shuffles
-    /// (vpermq, vperm2i128, vinserti128) may read a lane of the destination after another lane
-    /// of it would have been written.
+    /// The shuffles, shifts by an immediate and absolute values of the lane engine. Every lane is
+    /// computed straight into its slot, unless a later lane reads one that would be overwritten
+    /// (the cross-lane vpermq, vperm2i128, vinserti128) or a write mask applies: then all are
+    /// computed into v4..v7 first.
     fn lane_rearrange(&mut self, insn: &Insn, form: &EvexForm, lanes: u32, broadcast: bool) {
-        const RESULT_FIRST: u32 = 4;
-        let second = |lane: u32| ShuffleSource {
-            operand: ShuffleOperand::Second,
-            lane: lane as u8,
+        let destination = form.destination(insn);
+        let sources = |lane: u32| match form.kind {
+            EvexKind::Shuffle(Shuffle { sources, .. }) => sources[lane as usize],
+            _ => {
+                [ShuffleSource {
+                    operand: ShuffleOperand::Second,
+                    lane: lane as u8,
+                }; 2]
+            }
         };
+        let is_destination = |operand: ShuffleOperand| match operand {
+            ShuffleOperand::First => form.first(insn) == destination,
+            ShuffleOperand::Second => insn.md == MODRM_MOD_REGISTER && insn.rm == destination,
+        };
+        let in_place = insn.evex_mask == 0
+            && (0..lanes).all(|lane| {
+                sources(lane)
+                    .iter()
+                    .all(|source| source.lane as u32 >= lane || !is_destination(source.operand))
+            });
+        let mut results = FOUR_RESULTS;
         for lane in 0..lanes {
-            let result = RESULT_FIRST + lane;
+            let [first, other] = sources(lane);
+            let first = self.operand_lane(insn, form, first, broadcast);
+            let other = self.operand_lane(insn, form, other, broadcast);
+            let result = &mut results[lane as usize];
+            if in_place {
+                *result = self.lane_destination(vector_lane_offset(destination, lane) as u32);
+            }
+            let result = *result;
             match form.kind {
-                EvexKind::Shuffle(Shuffle { sources, tables }) => {
-                    let [first, other] = sources[lane as usize];
-                    self.load_operand_lane(VECTOR_DST, insn, form, first, broadcast);
-                    if other != first {
-                        self.load_operand_lane(VECTOR_SRC, insn, form, other, broadcast);
-                    } else {
-                        self.asm
-                            .vec_op(VEC_ORR, 0, VECTOR_SRC, VECTOR_DST, VECTOR_DST);
+                EvexKind::Shuffle(shuffle) => {
+                    if lane > 0
+                        && shuffle.sources[0] == shuffle.sources[lane as usize]
+                        && shuffle.tables[0] == shuffle.tables[lane as usize]
+                    {
+                        self.copy_vector(result, results[0]);
+                        continue;
                     }
-                    let table = tables[lane as usize];
-                    let low = u64::from_le_bytes(table[..8].try_into().unwrap());
-                    let high = u64::from_le_bytes(table[8..].try_into().unwrap());
-                    let literal = self.asm.literal_pair(low, high);
-                    self.asm.ldr_q_literal(2, literal);
-                    self.asm.tbl2(result, VECTOR_DST, 2);
+                    let mut table = shuffle.tables[lane as usize];
+                    if insn.md != MODRM_MOD_REGISTER && form.memory_bytes < XMM_SIZE {
+                        // The load cleared what is past the operand, as the table asks for with
+                        // explicit zeros: name them alike.
+                        for (byte, entry) in table.iter_mut().enumerate() {
+                            if *entry >= 2 * XMM_SIZE as u8 && byte as u32 >= form.memory_bytes {
+                                *entry = XMM_SIZE as u8 + byte as u8;
+                            }
+                        }
+                    }
+                    self.shuffle_bytes(result, first, other, table);
                 }
                 EvexKind::Shift {
                     shift,
                     element_log2,
                     count,
                 } => {
-                    self.load_operand_lane(VECTOR_SRC, insn, form, second(lane), broadcast);
                     let bits = 8 << element_log2;
                     let count = count as u32;
                     match shift {
-                        ElementShift::Left => self.asm.vec_shl(result, VECTOR_SRC, bits, count),
-                        ElementShift::RightLogical => {
-                            self.asm.vec_ushr(result, VECTOR_SRC, bits, count)
-                        }
+                        ElementShift::Left => self.asm.vec_shl(result, other, bits, count),
+                        ElementShift::RightLogical => self.asm.vec_ushr(result, other, bits, count),
                         ElementShift::RightArithmetic => {
-                            self.asm.vec_sshr(result, VECTOR_SRC, bits, count)
+                            self.asm.vec_sshr(result, other, bits, count)
                         }
                     }
                 }
                 EvexKind::Absolute { lane_log2 } => {
-                    self.load_operand_lane(VECTOR_SRC, insn, form, second(lane), broadcast);
-                    self.asm.vec_unary(VEC_ABS, lane_log2, result, VECTOR_SRC);
+                    self.asm.vec_unary(VEC_ABS, lane_log2, result, other);
                 }
                 _ => unreachable!("not a rearranging lane form"),
             }
         }
-        if insn.md != MODRM_MOD_REGISTER && self.ordered_memory {
-            // Loads are acquires (see `ordered_memory`); `ldar` has no 128-bit form.
-            self.asm.dmb_ishld();
-        }
-        let destination = form.destination(insn);
         for lane in 0..lanes {
             self.commit_vector_lane_from(
-                RESULT_FIRST + lane,
+                results[lane as usize],
                 insn,
                 form.element_log2,
                 destination,
@@ -8729,16 +9638,169 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// An inline AVX or AVX-512 instruction (`EvexForm`): whole 128, 256 or 512-bit vectors processed
-    /// one 128-bit lane at a time through v0 and v1, loaded from and stored to `Cpu` per lane, so
-    /// nothing lives in host vector registers across instructions. A memory operand that is
+    /// Byte `k` of `out` = byte `table[k]` of the 32 bytes `second:first` (`first` low), or zero
+    /// past 31: one host instruction when there is one for it (`Permute`), else one and an
+    /// insert, a select or a table lookup. `out` may be `first` or `second`, which otherwise
+    /// keep their values; `VECTOR_DST`, `VECTOR_SRC` and `VECTOR_TEMPORARY` are scratch.
+    fn shuffle_bytes(&mut self, out: u32, first: u32, second: u32, table: [u8; 16]) {
+        const DWORD_LOG2: u32 = 2;
+        const QWORD_LOG2: u32 = 3;
+        let table = table.map(|entry| {
+            if entry >= SHUFFLED_ZERO {
+                SHUFFLED_ZERO
+            } else if first == second {
+                entry % XMM_SIZE as u8
+            } else {
+                entry
+            }
+        });
+        let sources = [first, second];
+        if table == [SHUFFLED_ZERO; 16] {
+            self.asm.vec_zero(out);
+            return;
+        }
+        if let Some(permute) = Permute::of(&table) {
+            self.permute(out, permute, sources);
+            return;
+        }
+        // The low 4 or 8 bytes of a source alone: a scalar move clears the rest.
+        for size in [DWORD_LOG2, QWORD_LOG2] {
+            let source = table[0] / XMM_SIZE as u8;
+            if table.iter().enumerate().all(|(byte, &entry)| {
+                if byte < 1 << size {
+                    entry == source * XMM_SIZE as u8 + byte as u8
+                } else {
+                    entry == SHUFFLED_ZERO
+                }
+            }) {
+                self.asm
+                    .fmov_scalar(out, sources[source as usize], size == QWORD_LOG2);
+                return;
+            }
+        }
+        if let Some((permute, size, element, from)) = Permute::with_insert(&table) {
+            let from_register = sources[from as usize / XMM_SIZE as usize];
+            let mut index = (from as u32 % XMM_SIZE) >> size;
+            let keeps = matches!(permute, Permute::Copy(source) if sources[source as usize] == out);
+            let mut built = out;
+            if from_register == out && !keeps {
+                // The permute overwrites what the insert reads, but may have put it elsewhere.
+                let copy = (0..XMM_SIZE >> size)
+                    .find(|&other| other != element && table[(other as usize) << size] == from);
+                match copy {
+                    Some(copy) => index = copy,
+                    None => built = VECTOR_TEMPORARY,
+                }
+            }
+            self.permute(built, permute, sources);
+            self.asm
+                .ins_element(size, built, element, from_register, index);
+            self.copy_vector(out, built);
+            return;
+        }
+        let literal = |this: &mut Self, register: u32, bytes: [u8; 16]| {
+            let bits = u128::from_le_bytes(bytes);
+            let literal = this.asm.literal_pair(bits as u64, (bits >> 64) as u64);
+            this.asm.ldr_q_literal(register, literal);
+        };
+        let is_blend = (0u8..)
+            .zip(&table)
+            .all(|(byte, &entry)| entry != SHUFFLED_ZERO && entry % XMM_SIZE as u8 == byte);
+        if is_blend {
+            let from_second = table.map(|entry| if entry < XMM_SIZE as u8 { 0 } else { u8::MAX });
+            if out == first {
+                literal(self, VECTOR_TEMPORARY, from_second);
+                self.asm.vec_op(VEC_BIT, 0, out, second, VECTOR_TEMPORARY);
+            } else if out == second {
+                literal(self, VECTOR_TEMPORARY, from_second);
+                self.asm.vec_op(VEC_BIF, 0, out, first, VECTOR_TEMPORARY);
+            } else {
+                literal(self, out, from_second);
+                self.asm.vec_op(VEC_BSL, 0, out, second, first);
+            }
+            return;
+        }
+        let one_source = |source: u8| {
+            table
+                .iter()
+                .all(|&entry| entry == SHUFFLED_ZERO || entry / XMM_SIZE as u8 == source)
+        };
+        if let Some(source) = (0..2).find(|&source| one_source(source)) {
+            let indices = table.map(|entry| {
+                if entry == SHUFFLED_ZERO {
+                    entry
+                } else {
+                    entry % XMM_SIZE as u8
+                }
+            });
+            literal(self, VECTOR_TEMPORARY, indices);
+            self.asm
+                .tbl(out, sources[source as usize], VECTOR_TEMPORARY);
+            return;
+        }
+        literal(self, VECTOR_TEMPORARY, table);
+        self.copy_vector(VECTOR_DST, first);
+        self.copy_vector(VECTOR_SRC, second);
+        self.asm.tbl2(out, VECTOR_DST, VECTOR_TEMPORARY);
+    }
+
+    fn permute(&mut self, out: u32, permute: Permute, sources: [u32; 2]) {
+        let source = |this: &mut Self, source: u8| match sources.get(source as usize) {
+            Some(&register) => register,
+            None => this.constant(VectorConstant::Zero),
+        };
+        match permute {
+            Permute::Copy(from) => {
+                let from = source(self, from);
+                self.copy_vector(out, from);
+            }
+            Permute::Extract { low, high, count } => {
+                let (low, high) = (source(self, low), source(self, high));
+                self.asm.ext_16b(out, low, high, count as u32);
+            }
+            Permute::Pair {
+                pairing,
+                size,
+                a,
+                b,
+            } => {
+                let (a, b) = (source(self, a), source(self, b));
+                self.asm.vec_op(pairing.base(), size as u32, out, a, b);
+            }
+            Permute::Duplicate {
+                size,
+                from,
+                element,
+            } => {
+                let from = source(self, from);
+                self.asm.dup_element(size as u32, out, from, element as u32);
+            }
+            Permute::Reverse {
+                container,
+                size,
+                from,
+            } => {
+                let base = match container {
+                    3 => VEC_REV64,
+                    2 => VEC_REV32,
+                    _ => VEC_REV16,
+                };
+                let from = source(self, from);
+                self.asm.vec_unary(base, size as u32, out, from);
+            }
+        }
+    }
+
+    /// An inline SSE, AVX or AVX-512 instruction (`EvexForm`): whole 128, 256 or 512-bit vectors
+    /// processed one 128-bit lane at a time, from the slots of the operands' lanes to the slots
+    /// of the destination's (`VectorCache`). A memory operand that is
     /// misaligned (for the aligned moves), misses the TLB or crosses a page, and a failing gate,
     /// run the instruction in the interpreter, which also owns every fault and the partial-write
     /// rules. A masked load reads the whole vector inside the page the TLB vouches for, which
     /// cannot fault, so the elements the mask drops are read and discarded. With `broadcast`
     /// (`vector::evex_broadcast_form`, whose `memory_bytes` is the element) the memory operand
     /// is that one element of `1 << broadcast` bytes, read once into every element of
-    /// `BROADCAST_ELEMENT`. Returns whether the instruction stores to memory.
+    /// `MEMORY_LANES[0]`. Returns whether the instruction stores to memory.
     fn evex(
         &mut self,
         insn: &Insn,
@@ -8749,40 +9811,33 @@ impl<'a> Gen<'a> {
         rip: u64,
     ) -> bool {
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
-        let memory_operand = |this: &mut Self| {
-            this.evex_memory(
-                insn,
-                form.memory_bytes,
-                form.aligned_memory(),
-                false,
-                next_rip,
-                slow,
-            );
-            if let Some(element_log2) = broadcast {
-                this.asm.ld1r(element_log2, BROADCAST_ELEMENT, SCRATCH_B);
-            }
-        };
+        let memory = insn.md != MODRM_MOD_REGISTER;
         let lanes = form.bytes / XMM_SIZE;
-        let lane_offset = |register: u8, lane: u32| vector_lane_offset(register, lane) as u32;
+        let masked = insn.evex_mask != 0;
+        let opmask =
+            |register: u8| OPMASK_OFFSET + OPMASK_SIZE * (register & OPMASK_REGISTER_MASK) as u32;
         let mut is_store = false;
-        let writes_vector = matches!(
-            form.kind,
-            EvexKind::Alu { .. }
-                | EvexKind::Move { .. }
-                | EvexKind::BroadcastGeneral
-                | EvexKind::Shuffle(_)
-                | EvexKind::Shift { .. }
-                | EvexKind::Absolute { .. }
-        );
-        let memory_store = matches!(form.kind, EvexKind::Move { load: false, .. })
-            && insn.md != MODRM_MOD_REGISTER;
-        if writes_vector && !memory_store && insn.evex_mask != 0 {
-            self.begin_masked_write(insn, form.element_log2);
+        if memory && !matches!(form.kind, EvexKind::Move { .. }) {
+            if let Some(element_log2) = broadcast {
+                self.broadcast_or_vector_memory(
+                    insn,
+                    true,
+                    element_log2,
+                    form.memory_bytes,
+                    MEMORY_LANES,
+                    next_rip,
+                    slow,
+                );
+            } else {
+                let aligned = form.aligned_memory();
+                self.vector_memory(insn, form.memory_bytes, aligned, false, next_rip, slow);
+                self.read_vector(form.memory_bytes, &MEMORY_LANES);
+            }
         }
         match form.kind {
             EvexKind::Shuffle(_) | EvexKind::Shift { .. } | EvexKind::Absolute { .. } => {
-                if insn.md != MODRM_MOD_REGISTER {
-                    memory_operand(self);
+                if masked {
+                    self.begin_masked_write(insn, form.element_log2);
                 }
                 self.lane_rearrange(insn, &form, lanes, broadcast.is_some());
                 if !form.keeps_upper_lanes() {
@@ -8790,187 +9845,117 @@ impl<'a> Gen<'a> {
                 }
             }
             EvexKind::MaskToGeneral { bits } => {
-                self.asm.ldr(
-                    VALUE,
-                    CPU,
-                    OPMASK_OFFSET + OPMASK_SIZE * (insn.rm & OPMASK_REGISTER_MASK) as u32,
-                );
+                self.asm.ldr(VALUE, CPU, opmask(insn.rm));
                 if bits < u64::BITS {
                     self.and_constant(VALUE, VALUE, (1 << bits) - 1);
                 }
-                self.write_reg(
-                    insn.reg,
-                    false,
-                    if bits == u64::BITS { 8 } else { 4 },
-                    VALUE,
-                );
+                let size = if bits == u64::BITS { 8 } else { 4 };
+                self.write_reg(insn.reg, false, size, VALUE);
             }
             EvexKind::GeneralToMask { bits } => {
                 self.read_reg(VALUE, insn.rm & GENERAL_REGISTER_MASK, false);
                 if bits < u64::BITS {
                     self.and_constant(VALUE, VALUE, (1 << bits) - 1);
                 }
-                self.asm.str(
-                    VALUE,
-                    CPU,
-                    OPMASK_OFFSET + OPMASK_SIZE * (insn.reg & OPMASK_REGISTER_MASK) as u32,
-                );
+                self.asm.str(VALUE, CPU, opmask(insn.reg));
             }
             EvexKind::BroadcastGeneral => {
-                // The element in every element of v1, copied to v0 for each commit (a zeroing
-                // commit ANDs v0 in place). `dup` ignores the register bits above the element.
+                // `dup` ignores the register bits above the element.
                 self.read_reg(VALUE, insn.rm & GENERAL_REGISTER_MASK, false);
-                self.asm
-                    .vec_dup_general(VECTOR_SRC, VALUE, form.element_log2);
+                let first = self.lane_result(insn, insn.reg, 0, &[], VECTOR_DST);
+                self.asm.vec_dup_general(first, VALUE, form.element_log2);
+                if masked {
+                    self.begin_masked_write(insn, form.element_log2);
+                }
                 for lane in 0..lanes {
-                    self.asm
-                        .vec_op(VEC_ORR, 0, VECTOR_DST, VECTOR_SRC, VECTOR_SRC);
-                    self.commit_vector_lane(insn, form.element_log2, insn.reg, lane);
+                    self.commit_vector_lane_from(first, insn, form.element_log2, insn.reg, lane);
                 }
                 self.zero_vector_lanes(insn.reg, lanes);
             }
             EvexKind::MoveMaskBytes => {
-                // As for `vector_alu`'s pmovmskb, 16 bits per lane, gathered in x0.
-                for lane in 0..lanes {
-                    self.load_lane(VECTOR_SRC, lane_offset(insn.rm, lane));
-                    self.asm.vec_ushr(VECTOR_SRC, VECTOR_SRC, 8, 7);
-                    self.asm.vec_usra(VECTOR_SRC, VECTOR_SRC, 16, 7);
-                    self.asm.vec_usra(VECTOR_SRC, VECTOR_SRC, 32, 14);
-                    self.asm.vec_usra(VECTOR_SRC, VECTOR_SRC, 64, 28);
-                    self.asm.umov_byte(VALUE, VECTOR_SRC, 0);
-                    self.asm.umov_byte(SCRATCH_A, VECTOR_SRC, XMM_HALF);
-                    self.asm.add_lsl(VALUE, VALUE, SCRATCH_A, u8::BITS);
-                    if lane == 0 {
-                        self.asm.mov(0, VALUE);
-                    } else {
-                        self.asm.add_lsl(0, 0, VALUE, LANE_BYTE_MASK_BITS * lane);
-                    }
-                }
+                let sources = self.lane_sources(insn.rm, lanes);
+                self.gather_signs(&sources[..lanes as usize], 0, false);
                 self.write_reg(insn.reg, false, 4, 0);
             }
             EvexKind::Move { load, aligned } => {
-                if insn.md == MODRM_MOD_REGISTER {
+                let count = lanes as usize;
+                if memory && !load {
+                    self.vector_memory(insn, form.bytes, aligned, true, next_rip, slow);
+                    let sources = self.lane_sources(insn.reg, lanes);
+                    self.write_vector(&sources[..count]);
+                    is_store = true;
+                } else {
                     let (from, to) = if load {
                         (insn.rm, insn.reg)
                     } else {
                         (insn.reg, insn.rm)
                     };
-                    for lane in 0..lanes {
-                        self.load_lane(VECTOR_DST, lane_offset(from, lane));
-                        self.commit_vector_lane(insn, form.element_log2, to, lane);
+                    let sources = if memory {
+                        self.vector_memory(insn, form.bytes, aligned, false, next_rip, slow);
+                        let targets = if masked {
+                            MEMORY_LANES
+                        } else {
+                            self.lane_destinations(to, lanes)
+                        };
+                        self.read_vector(form.bytes, &targets[..count]);
+                        targets
+                    } else {
+                        self.lane_sources(from, lanes)
+                    };
+                    if masked {
+                        self.begin_masked_write(insn, form.element_log2);
+                    }
+                    for (lane, source) in (0..lanes).zip(sources) {
+                        self.commit_vector_lane_from(source, insn, form.element_log2, to, lane);
                     }
                     self.zero_vector_lanes(to, lanes);
-                } else if load {
-                    self.evex_memory(insn, form.bytes, aligned, false, next_rip, slow);
-                    for lane in 0..lanes {
-                        self.asm.ldr_q(VECTOR_DST, SCRATCH_B, lane * XMM_SIZE);
-                        self.commit_vector_lane(insn, form.element_log2, insn.reg, lane);
-                    }
-                    if self.ordered_memory {
-                        // Loads are acquires (see `ordered_memory`); `ldar` has no 128-bit form.
-                        self.asm.dmb_ishld();
-                    }
-                    self.zero_vector_lanes(insn.reg, lanes);
-                } else {
-                    self.evex_memory(insn, form.bytes, aligned, true, next_rip, slow);
-                    if self.ordered_memory {
-                        // A release (see `ordered_memory`) that, unlike `stlr`, takes the
-                        // unaligned vectors glibc stores.
-                        self.asm.dmb_ish();
-                    }
-                    for lane in 0..lanes {
-                        let source = self.lane_source(lane_offset(insn.reg, lane));
-                        self.asm.str_q(source, SCRATCH_B, lane * XMM_SIZE);
-                    }
-                    is_store = true;
                 }
             }
-            EvexKind::Alu { .. }
-            | EvexKind::CompareEqualBytes
+            EvexKind::Alu { op, lane_log2 } => {
+                let mut results = [0; VECTOR_LANES as usize];
+                for lane in 0..lanes {
+                    let [a, b] = self.lane_operands(insn, &form, lane, broadcast.is_some());
+                    let temporary = FOUR_RESULTS[lane as usize];
+                    let result = self.lane_result(insn, insn.reg, lane, &[], temporary);
+                    self.lane_alu(op, lane_log2, result, a, b);
+                    results[lane as usize] = result;
+                }
+                // After the last operation, whose scratch registers the write mask takes.
+                if masked {
+                    self.begin_masked_write(insn, form.element_log2);
+                }
+                for (lane, result) in (0..lanes).zip(results) {
+                    self.commit_vector_lane_from(result, insn, form.element_log2, insn.reg, lane);
+                }
+                if !form.keeps_upper_lanes() {
+                    self.zero_vector_lanes(insn.reg, lanes);
+                }
+            }
+            EvexKind::CompareEqualBytes
             | EvexKind::TestBytes
             | EvexKind::TestNotBytes
             | EvexKind::CompareBytes { .. } => {
-                let memory = insn.md != MODRM_MOD_REGISTER;
-                if memory {
-                    memory_operand(self);
-                }
                 for lane in 0..lanes {
-                    // v0 = vvvv (ModRM.reg for legacy SSE), v1 = r/m, as the guest names them
-                    self.load_lane(VECTOR_DST, lane_offset(form.first(insn), lane));
-                    if memory && broadcast.is_some() {
-                        self.asm.vec_op(
-                            VEC_ORR,
-                            0,
-                            VECTOR_SRC,
-                            BROADCAST_ELEMENT,
-                            BROADCAST_ELEMENT,
-                        );
-                    } else if memory {
-                        self.asm.ldr_q(VECTOR_SRC, SCRATCH_B, lane * XMM_SIZE);
-                    } else {
-                        self.load_lane(VECTOR_SRC, lane_offset(insn.rm, lane));
-                    }
+                    let [a, b] = self.lane_operands(insn, &form, lane, broadcast.is_some());
+                    let out = FOUR_RESULTS[lane as usize];
                     match form.kind {
-                        EvexKind::Alu { op, lane_log2 } => {
-                            self.lane_alu(op, lane_log2);
-                            self.commit_vector_lane(insn, form.element_log2, insn.reg, lane);
+                        EvexKind::CompareEqualBytes => self.asm.vec_op(VEC_CMEQ, 0, out, a, b),
+                        EvexKind::CompareBytes { signed, predicate } => {
+                            self.compare_elements(0, signed, predicate, out, a, b)
                         }
+                        EvexKind::TestBytes => self.asm.vec_op(VEC_CMTST, 0, out, a, b),
                         _ => {
-                            match form.kind {
-                                EvexKind::CompareEqualBytes => self
-                                    .asm
-                                    .vec_op(VEC_CMEQ, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
-                                EvexKind::CompareBytes { signed, predicate } => {
-                                    self.compare_bytes(signed, predicate)
-                                }
-                                EvexKind::TestBytes => self
-                                    .asm
-                                    .vec_op(VEC_CMTST, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC),
-                                _ => {
-                                    self.asm
-                                        .vec_op(VEC_CMTST, 0, VECTOR_DST, VECTOR_DST, VECTOR_SRC);
-                                    self.asm.vec_op(VEC_NOT, 0, VECTOR_DST, VECTOR_DST, 0);
-                                }
-                            }
-                            // The sign bit of every byte, gathered as for pmovmskb (see
-                            // `vector_alu`), into bits 16 * lane.. of x0.
-                            self.asm.vec_ushr(VECTOR_DST, VECTOR_DST, 8, 7);
-                            self.asm.vec_usra(VECTOR_DST, VECTOR_DST, 16, 7);
-                            self.asm.vec_usra(VECTOR_DST, VECTOR_DST, 32, 14);
-                            self.asm.vec_usra(VECTOR_DST, VECTOR_DST, 64, 28);
-                            self.asm.umov_byte(VALUE, VECTOR_DST, 0);
-                            self.asm.umov_byte(SCRATCH_A, VECTOR_DST, XMM_HALF);
-                            self.asm.add_lsl(VALUE, VALUE, SCRATCH_A, u8::BITS);
-                            if lane == 0 {
-                                self.asm.mov(0, VALUE);
-                            } else {
-                                self.asm.add_lsl(0, 0, VALUE, LANE_BYTE_MASK_BITS * lane);
-                            }
+                            self.asm.vec_op(VEC_CMTST, 0, out, a, b);
+                            self.asm.vec_unary(VEC_NOT, 0, out, out);
                         }
                     }
                 }
-                if memory && self.ordered_memory {
-                    self.asm.dmb_ishld();
+                self.gather_signs(&FOUR_RESULTS[..lanes as usize], 0, true);
+                if masked {
+                    self.asm.ldr(SCRATCH_A, CPU, opmask(insn.evex_mask));
+                    self.asm.and(0, 0, SCRATCH_A, true);
                 }
-                if matches!(form.kind, EvexKind::Alu { .. }) {
-                    if !form.keeps_upper_lanes() {
-                        self.zero_vector_lanes(insn.reg, lanes);
-                    }
-                } else {
-                    if insn.evex_mask != 0 {
-                        self.asm.ldr(
-                            SCRATCH_A,
-                            CPU,
-                            OPMASK_OFFSET + OPMASK_SIZE * insn.evex_mask as u32,
-                        );
-                        self.asm.and(0, 0, SCRATCH_A, true);
-                    }
-                    self.asm.str(
-                        0,
-                        CPU,
-                        OPMASK_OFFSET + OPMASK_SIZE * (insn.reg & OPMASK_REGISTER_MASK) as u32,
-                    );
-                }
+                self.asm.str(0, CPU, opmask(insn.reg));
             }
         }
         self.asm.bind(resume);
@@ -8979,9 +9964,23 @@ impl<'a> Gen<'a> {
         is_store
     }
 
-    /// The memory operand of an EVEX instruction that may broadcast: with `broadcast` one
-    /// element of `1 << element_log2` bytes (its disp8 scaled by that) read into every element
-    /// of `VECTOR_SRC`, else `bytes` bytes at `SCRATCH_B`, which the caller loads.
+    /// Both operands' 128-bit `lane` (`operand_lane`).
+    fn lane_operands(
+        &mut self,
+        insn: &Insn,
+        form: &EvexForm,
+        lane: u32,
+        broadcast: bool,
+    ) -> [u32; 2] {
+        [ShuffleOperand::First, ShuffleOperand::Second].map(|operand| {
+            let lane = lane as u8;
+            self.operand_lane(insn, form, ShuffleSource { operand, lane }, broadcast)
+        })
+    }
+
+    /// The memory operand of an EVEX instruction that may broadcast, into `targets`: with
+    /// `broadcast` one element of `1 << element_log2` bytes (its disp8 scaled by that) into every
+    /// element of the first, else `bytes` bytes. Returns the register each lane of it is in.
     #[allow(clippy::too_many_arguments)]
     fn broadcast_or_vector_memory(
         &mut self,
@@ -8989,28 +9988,35 @@ impl<'a> Gen<'a> {
         broadcast: bool,
         element_log2: u32,
         bytes: u32,
+        targets: [u32; VECTOR_LANES as usize],
         next_rip: u64,
         slow: Label,
-    ) {
+    ) -> [u32; VECTOR_LANES as usize] {
         if broadcast {
             self.evex_memory(insn, 1 << element_log2, false, false, next_rip, slow);
-            self.asm.ld1r(element_log2, VECTOR_SRC, SCRATCH_B);
+            self.asm.ld1r(element_log2, targets[0], SCRATCH_B);
+            if self.ordered_memory {
+                self.asm.dmb_ishld();
+            }
+            [targets[0]; VECTOR_LANES as usize]
         } else {
-            self.evex_memory(insn, bytes, false, false, next_rip, slow);
+            self.vector_memory(insn, bytes, false, false, next_rip, slow);
+            self.read_vector(bytes, &targets);
+            targets
         }
     }
 
-    /// The second operand's 128-bit `lane` of an EVEX instruction whose first operand is vvvv:
-    /// ModRM.rm's lane where it lives, the broadcast element (`broadcast_or_vector_memory` put
-    /// it in `VECTOR_SRC`) or the lane read from memory into `VECTOR_SRC`. Read only.
-    fn second_operand_lane(&mut self, insn: &Insn, broadcast: bool, lane: u32) -> u32 {
-        if insn.md == MODRM_MOD_REGISTER {
-            self.lane_source(vector_lane_offset(insn.rm, lane) as u32)
-        } else {
-            if !broadcast {
-                self.asm.ldr_q(VECTOR_SRC, SCRATCH_B, lane * XMM_SIZE);
-            }
-            VECTOR_SRC
+    /// The second operand's 128-bit `lane` of an EVEX instruction whose first operand is vvvv, to
+    /// read: ModRM.rm's lane where it lives, or `memory`'s.
+    fn second_operand_lane(
+        &mut self,
+        insn: &Insn,
+        memory: Option<[u32; VECTOR_LANES as usize]>,
+        lane: u32,
+    ) -> u32 {
+        match memory {
+            Some(lanes) => lanes[lane as usize],
+            None => self.lane_source(vector_lane_offset(insn.rm, lane) as u32),
         }
     }
 
@@ -9033,9 +10039,24 @@ impl<'a> Gen<'a> {
         let lanes = form.bytes / XMM_SIZE;
         let size = form.element_log2;
         let memory = insn.md != MODRM_MOD_REGISTER;
-        if memory {
-            self.broadcast_or_vector_memory(insn, form.broadcast, size, form.bytes, next_rip, slow);
-        }
+        // The float checks have `MEMORY_LANES`. A lane's result may replace its operand, but not
+        // one all lanes share.
+        let targets = if form.broadcast {
+            [VECTOR_SRC; VECTOR_LANES as usize]
+        } else {
+            FOUR_RESULTS
+        };
+        let second = memory.then(|| {
+            self.broadcast_or_vector_memory(
+                insn,
+                form.broadcast,
+                size,
+                form.bytes,
+                targets,
+                next_rip,
+                slow,
+            )
+        });
         let float = matches!(form.predicate, MaskPredicate::Float(_));
         let double = size == 3;
         if float {
@@ -9043,8 +10064,8 @@ impl<'a> Gen<'a> {
         }
         for lane in 0..lanes {
             let a = self.lane_source(vector_lane_offset(insn.vex_v, lane) as u32);
-            let b = self.second_operand_lane(insn, form.broadcast, lane);
-            let out = VECTOR_DST;
+            let b = self.second_operand_lane(insn, second, lane);
+            let out = FOUR_RESULTS[lane as usize];
             match form.predicate {
                 MaskPredicate::Integer { signed, predicate } => {
                     self.compare_elements(size, signed, predicate, out, a, b)
@@ -9081,7 +10102,6 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
-            self.gather_element_signs(out, size, lane);
         }
         if float {
             self.asm.umaxv_bytes(FLOAT_REFUSED, FLOAT_REFUSED);
@@ -9089,10 +10109,7 @@ impl<'a> Gen<'a> {
                 .fmov_general_from_vector(SCRATCH_A, FLOAT_REFUSED, false);
             self.asm.cbnz(SCRATCH_A, slow, true);
         }
-        if memory && self.ordered_memory {
-            // An acquire, as for the other vector loads (see `ordered_memory`).
-            self.asm.dmb_ishld();
-        }
+        self.gather_signs(&FOUR_RESULTS[..lanes as usize], size, true);
         if insn.evex_mask != 0 {
             self.asm.ldr(
                 SCRATCH_A,
@@ -9111,7 +10128,7 @@ impl<'a> Gen<'a> {
     }
 
     /// `out` = the bitwise function of `b` and `c` whose truth table is the low four bits of
-    /// `table`, bit `(b << 1) | c` (a quarter of a vpternlog immediate). `out` is neither.
+    /// `table`, bit `(b << 1) | c` (half of a vpternlog immediate). `out` may be either.
     fn two_input_logic(&mut self, table: u8, out: u32, b: u32, c: u32) {
         const NONE: u8 = 0x0;
         const NOR: u8 = 0x1;
@@ -9161,10 +10178,7 @@ impl<'a> Gen<'a> {
 
     /// vpternlogd/q (`TernaryLogicForm`): the immediate is a truth table indexed by
     /// `(A << 2) | (B << 1) | C`, A the destination's old bit, B vvvv's, C ModRM.rm's (or
-    /// memory, or the broadcast element). Split on A: its high nibble is a function of B and C
-    /// where A is set, its low nibble where it is clear, each one or two instructions
-    /// (`two_input_logic`), and `bit` picks between them by A. Every lane is computed before
-    /// the first is written, since the destination is an operand.
+    /// memory, or the broadcast element), which `TernaryPlan` finds host instructions for.
     fn ternary_logic(
         &mut self,
         insn: &Insn,
@@ -9173,42 +10187,101 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) {
-        const RESULT_FIRST: u32 = 4;
-        const NIBBLE_BITS: u32 = 4;
         let (slow, resume) = self.evex_entry(VectorGate::Avx512, insn_index, rip);
         let lanes = form.bytes / XMM_SIZE;
-        let memory = insn.md != MODRM_MOD_REGISTER;
-        if memory {
+        let memory = (insn.md != MODRM_MOD_REGISTER).then(|| {
             self.broadcast_or_vector_memory(
                 insn,
                 form.broadcast,
                 form.element_log2,
                 form.bytes,
+                MEMORY_LANES,
                 next_rip,
                 slow,
-            );
-        }
-        let where_set = form.table >> NIBBLE_BITS;
-        let where_clear = form.table & ((1 << NIBBLE_BITS) - 1);
+            )
+        });
+        let plan = TernaryPlan::of(form.table, self.sha3);
+        let mut results = FOUR_RESULTS;
         for lane in 0..lanes {
-            let result = RESULT_FIRST + lane;
-            let a = self.lane_source(vector_lane_offset(insn.reg, lane) as u32);
+            let offset = vector_lane_offset(insn.reg, lane) as u32;
             let b = self.lane_source(vector_lane_offset(insn.vex_v, lane) as u32);
-            let c = self.second_operand_lane(insn, form.broadcast, lane);
-            self.two_input_logic(where_clear, result, b, c);
-            if where_set != where_clear {
-                self.two_input_logic(where_set, VECTOR_TEMPORARY, b, c);
-                // result = a ? where_set : where_clear
-                self.asm.vec_op(VEC_BIT, 0, result, VECTOR_TEMPORARY, a);
+            let c = self.second_operand_lane(insn, memory, lane);
+            let a = if insn.evex_mask == 0 {
+                self.lane_in_place(offset)
+            } else {
+                self.lane_source(offset)
+            };
+            let result = &mut results[lane as usize];
+            if insn.evex_mask == 0 && !matches!(plan, TernaryPlan::Split { .. }) {
+                *result = a;
             }
+            let result = *result;
+            self.ternary_lane(plan, result, [a, b, c]);
         }
-        self.commit_results(insn, memory, form.element_log2, lanes, false);
+        self.commit_results(insn, form.element_log2, lanes, results, false);
         self.asm.bind(resume);
         self.live = None;
     }
 
+    /// `out` = the function `plan` was made for of `operands` A, B and C. `out` may be one of
+    /// them, except for a `Split`.
+    fn ternary_lane(&mut self, plan: TernaryPlan, out: u32, operands: [u32; 3]) {
+        let [a, b, c] = operands;
+        let operand = |index: u8| operands[index as usize];
+        match plan {
+            TernaryPlan::WithoutFirst(table) => self.two_input_logic(table, out, b, c),
+            TernaryPlan::Select { by, set, clear } => {
+                let (by, set, clear) = (operand(by), operand(set), operand(clear));
+                if out == clear {
+                    self.asm.vec_op(VEC_BIT, 0, out, set, by);
+                } else if out == set {
+                    self.asm.vec_op(VEC_BIF, 0, out, clear, by);
+                } else {
+                    self.copy_vector(out, by);
+                    self.asm.vec_op(VEC_BSL, 0, out, set, clear);
+                }
+            }
+            TernaryPlan::Xor3 => self.asm.eor3(out, a, b, c),
+            TernaryPlan::XorAndNot {
+                flipped,
+                kept,
+                cleared,
+            } => self
+                .asm
+                .bcax(out, operand(flipped), operand(kept), operand(cleared)),
+            TernaryPlan::One(step) => {
+                self.asm
+                    .vec_op(step.op.base(), 0, out, operand(step.x), operand(step.y));
+            }
+            TernaryPlan::Two {
+                first,
+                second,
+                other,
+                other_first,
+            } => {
+                let between = VECTOR_TEMPORARY;
+                let (x, y) = (operand(first.x), operand(first.y));
+                self.asm.vec_op(first.op.base(), 0, between, x, y);
+                let (x, y) = if other_first {
+                    (operand(other), between)
+                } else {
+                    (between, operand(other))
+                };
+                self.asm.vec_op(second.base(), 0, out, x, y);
+            }
+            TernaryPlan::Split {
+                where_set,
+                where_clear,
+            } => {
+                self.two_input_logic(where_clear, out, b, c);
+                self.two_input_logic(where_set, VECTOR_TEMPORARY, b, c);
+                self.asm.vec_op(VEC_BIT, 0, out, VECTOR_TEMPORARY, a);
+            }
+        }
+    }
+
     /// AES-NI and PCLMULQDQ (`CryptoForm`) on the host's FEAT_AES and FEAT_PMULL
-    /// (`host_has_aes`), every 128-bit lane computed into v4.. before any is written. aarch64
+    /// (`host_has_aes`), lane by lane. aarch64
     /// cuts the AES round elsewhere than x86: `aese` adds the key first and then does SubBytes
     /// and ShiftRows, MixColumns being a separate `aesmc`, where aesenc does ShiftRows, SubBytes
     /// and MixColumns and adds the key last. So every round runs `aese`/`aesd` on a zero key and
@@ -9218,9 +10291,6 @@ impl<'a> Gen<'a> {
     /// pclmulqdq is `pmull` of the low quadwords or `pmull2` of the high ones, with `ext`
     /// bringing one operand's high quadword down when the selector mixes them.
     fn crypto(&mut self, insn: &Insn, form: CryptoForm, next_rip: u64, insn_index: u32, rip: u64) {
-        const RESULT_FIRST: u32 = 4;
-        // Free without a write mask (which only the masked commit uses v3 for).
-        const ZERO_KEY: u32 = 3;
         const ROUND_CONSTANT: u32 = VECTOR_DST;
         const KEY_ASSIST_TABLE: u32 = VECTOR_TEMPORARY;
         const FIRST_HIGH_QUADWORD: u8 = 1 << 0;
@@ -9232,15 +10302,15 @@ impl<'a> Gen<'a> {
         const ROUND_CONSTANT_SHIFT: u32 = 32;
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         let legacy = form.gate == VectorGate::Sse;
-        let memory = insn.md != MODRM_MOD_REGISTER;
-        if memory {
-            self.evex_memory(insn, form.lanes * XMM_SIZE, legacy, false, next_rip, slow);
-        }
+        let memory = (insn.md != MODRM_MOD_REGISTER).then(|| {
+            let bytes = form.lanes * XMM_SIZE;
+            self.vector_memory(insn, bytes, legacy, false, next_rip, slow);
+            self.read_vector(bytes, &MEMORY_LANES);
+            MEMORY_LANES
+        });
         let first = if legacy { insn.reg } else { insn.vex_v };
         match form.op {
-            CryptoOp::Round(_) => self.asm.vec_zero(ZERO_KEY),
             CryptoOp::KeyGenerationAssist(constant) => {
-                self.asm.vec_zero(ZERO_KEY);
                 self.asm.mov_imm(VALUE, KEY_ASSIST_INDICES as u64);
                 self.asm.fmov_d_x(KEY_ASSIST_TABLE, VALUE);
                 self.asm
@@ -9251,19 +10321,28 @@ impl<'a> Gen<'a> {
                 self.asm
                     .vec_dup_general(ROUND_CONSTANT, VALUE, QUADWORD_LOG2);
             }
-            CryptoOp::InverseMixColumns | CryptoOp::CarrylessMultiply(_) => {}
+            CryptoOp::Round(_) | CryptoOp::InverseMixColumns | CryptoOp::CarrylessMultiply(_) => {}
         }
+        let mut results = FOUR_RESULTS;
         for lane in 0..form.lanes {
-            let result = RESULT_FIRST + lane;
-            let second = self.second_operand_lane(insn, false, lane);
+            let second = self.second_operand_lane(insn, memory, lane);
+            let state = self.lane_source(vector_lane_offset(first, lane) as u32);
+            let zero_key = self.constant(VectorConstant::Zero);
+            let read_late = if matches!(form.op, CryptoOp::Round(_)) {
+                second
+            } else {
+                zero_key
+            };
+            let result = &mut results[lane as usize];
+            *result = self.lane_result(insn, insn.reg, lane, &[read_late], *result);
+            let result = *result;
             match form.op {
                 CryptoOp::Round(opcode) => {
-                    let state = self.lane_source(vector_lane_offset(first, lane) as u32);
-                    self.asm.vec_op(VEC_ORR, 0, result, state, state);
+                    self.copy_vector(result, state);
                     if matches!(opcode, AESENC_OPCODE | AESENCLAST_OPCODE) {
-                        self.asm.aese(result, ZERO_KEY);
+                        self.asm.aese(result, zero_key);
                     } else {
-                        self.asm.aesd(result, ZERO_KEY);
+                        self.asm.aesd(result, zero_key);
                     }
                     match opcode {
                         AESENC_OPCODE => self.asm.aesmc(result, result),
@@ -9274,13 +10353,12 @@ impl<'a> Gen<'a> {
                 }
                 CryptoOp::InverseMixColumns => self.asm.aesimc(result, second),
                 CryptoOp::KeyGenerationAssist(_) => {
-                    self.asm.vec_op(VEC_ORR, 0, result, second, second);
-                    self.asm.aese(result, ZERO_KEY);
+                    self.copy_vector(result, second);
+                    self.asm.aese(result, zero_key);
                     self.asm.tbl(result, result, KEY_ASSIST_TABLE);
                     self.asm.vec_op(VEC_EOR, 0, result, result, ROUND_CONSTANT);
                 }
                 CryptoOp::CarrylessMultiply(selector) => {
-                    let state = self.lane_source(vector_lane_offset(first, lane) as u32);
                     let first_high = selector & FIRST_HIGH_QUADWORD != 0;
                     let second_high = selector & SECOND_HIGH_QUADWORD != 0;
                     if first_high == second_high {
@@ -9300,34 +10378,28 @@ impl<'a> Gen<'a> {
             }
         }
         // No write mask (`crypto_form`), so the element size does not matter.
-        self.commit_results(insn, memory, 0, form.lanes, legacy);
+        self.commit_results(insn, 0, form.lanes, results, legacy);
         self.asm.bind(resume);
         self.live = None;
     }
 
-    /// Writes the results of a lane engine instruction from v4.. to vector register ModRM.reg
-    /// under the write mask (elements of `1 << element_log2` bytes), clearing the rest of the
-    /// register unless `keeps_upper_lanes` (legacy SSE), with the acquire barrier a memory operand
-    /// needs first. Every check that could send the instruction to the interpreter must already
-    /// have been made.
+    /// Writes the results of a lane engine instruction from `results` to vector register
+    /// ModRM.reg under the write mask (elements of `1 << element_log2` bytes), clearing the rest
+    /// of the register unless `keeps_upper_lanes` (legacy SSE). Every check that could send the
+    /// instruction to the interpreter must already have been made.
     fn commit_results(
         &mut self,
         insn: &Insn,
-        memory: bool,
         element_log2: u32,
         lanes: u32,
+        results: [u32; VECTOR_LANES as usize],
         keeps_upper_lanes: bool,
     ) {
-        const RESULT_FIRST: u32 = 4;
-        if memory && self.ordered_memory {
-            // An acquire, as for the other vector loads (see `ordered_memory`).
-            self.asm.dmb_ishld();
-        }
         if insn.evex_mask != 0 {
             self.begin_masked_write(insn, element_log2);
         }
-        for lane in 0..lanes {
-            self.commit_vector_lane_from(RESULT_FIRST + lane, insn, element_log2, insn.reg, lane);
+        for (lane, result) in (0..lanes).zip(results) {
+            self.commit_vector_lane_from(result, insn, element_log2, insn.reg, lane);
         }
         if !keeps_upper_lanes {
             self.zero_vector_lanes(insn.reg, lanes);
@@ -9348,23 +10420,32 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) {
-        const RESULT_FIRST: u32 = 4;
         /// `width - 1` in every element.
         const LARGEST_COUNT: u32 = 3;
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         let size = form.element_log2;
         let lanes = form.bytes / XMM_SIZE;
-        let memory = insn.md != MODRM_MOD_REGISTER;
-        if memory {
-            self.broadcast_or_vector_memory(insn, form.broadcast, size, form.bytes, next_rip, slow);
-        }
+        let memory = (insn.md != MODRM_MOD_REGISTER).then(|| {
+            self.broadcast_or_vector_memory(
+                insn,
+                form.broadcast,
+                size,
+                form.bytes,
+                MEMORY_LANES,
+                next_rip,
+                slow,
+            )
+        });
         let element_bits = u8::BITS << size;
         self.asm.mov_imm(VALUE, element_bits as u64 - 1);
         self.asm.vec_dup_general(LARGEST_COUNT, VALUE, size);
+        let mut results = FOUR_RESULTS;
         for lane in 0..lanes {
-            let result = RESULT_FIRST + lane;
             let value = self.lane_source(vector_lane_offset(insn.vex_v, lane) as u32);
-            let counts = self.second_operand_lane(insn, form.broadcast, lane);
+            let counts = self.second_operand_lane(insn, memory, lane);
+            let result = &mut results[lane as usize];
+            *result = self.lane_result(insn, insn.reg, lane, &[value, counts], *result);
+            let result = *result;
             let too_far = VECTOR_DST;
             match form.shift {
                 ElementShift::Left => self.asm.vec_op(VEC_USHL, size, result, value, counts),
@@ -9390,7 +10471,7 @@ impl<'a> Gen<'a> {
                 self.asm.vec_op(VEC_BIC, 0, result, result, too_far);
             }
         }
-        self.commit_results(insn, memory, size, lanes, false);
+        self.commit_results(insn, size, lanes, results, false);
         self.asm.bind(resume);
         self.live = None;
     }
@@ -9398,50 +10479,47 @@ impl<'a> Gen<'a> {
     /// pmovzx/pmovsx (`ExtendForm`): result lane `n` widens source bytes
     /// `n * 16 / ratio..`, brought to the bottom of a register with `ext` and widened by
     /// `ushll`/`sshll` once per doubling. The source is ModRM.rm's low lanes or
-    /// `ExtendForm::source_bytes` of memory, read whole before anything is written (the source
-    /// may be the destination).
+    /// `ExtendForm::source_bytes` of memory. The last lane comes first: the source may be the
+    /// destination, and no lane reads one above it.
     fn extend(&mut self, insn: &Insn, form: ExtendForm, next_rip: u64, insn_index: u32, rip: u64) {
-        const RESULT_FIRST: u32 = 4;
-        // The memory source's two 16-byte pieces (32 bytes for a 512-bit vpmovzxbw).
-        const MEMORY_PIECES: [u32; 2] = [VECTOR_SRC, VECTOR_TEMPORARY];
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         let lanes = form.bytes / XMM_SIZE;
         let source_bytes = form.source_bytes();
         let per_lane = XMM_SIZE >> form.ratio_log2();
         let memory = insn.md != MODRM_MOD_REGISTER;
         if memory {
-            self.evex_memory(insn, source_bytes, false, false, next_rip, slow);
-            if source_bytes < XMM_SIZE {
-                self.asm
-                    .ldr_vector_scalar(source_bytes.trailing_zeros(), VECTOR_SRC, SCRATCH_B, 0);
-            } else {
-                for piece in 0..source_bytes / XMM_SIZE {
-                    self.asm
-                        .ldr_q(MEMORY_PIECES[piece as usize], SCRATCH_B, piece * XMM_SIZE);
-                }
-            }
+            self.vector_memory(insn, source_bytes, false, false, next_rip, slow);
+            self.read_vector(source_bytes, &MEMORY_LANES);
         }
-        for lane in 0..lanes {
-            let result = RESULT_FIRST + lane;
+        let mut results = FOUR_RESULTS;
+        for lane in (0..lanes).rev() {
             let start = lane * per_lane;
             let (piece, offset) = (start / XMM_SIZE, start % XMM_SIZE);
-            let source = if memory {
-                MEMORY_PIECES[piece as usize]
+            let mut from = if memory {
+                MEMORY_LANES[piece as usize]
             } else {
                 self.lane_source(vector_lane_offset(insn.rm, piece) as u32)
             };
-            let mut from = source;
-            if offset != 0 {
-                self.asm.ext_16b(result, source, source, offset);
+            let result = &mut results[lane as usize];
+            *result = self.lane_result(insn, insn.reg, lane, &[], *result);
+            let result = *result;
+            let upper = offset == XMM_HALF;
+            if offset != 0 && !upper {
+                self.asm.ext_16b(result, from, from, offset);
                 from = result;
             }
             for step in 0..form.ratio_log2() {
-                self.asm
-                    .vec_extend_long(form.signed, form.from_log2 + step, false, result, from);
+                self.asm.vec_extend_long(
+                    form.signed,
+                    form.from_log2 + step,
+                    upper && step == 0,
+                    result,
+                    from,
+                );
                 from = result;
             }
         }
-        self.commit_results(insn, memory, form.to_log2, lanes, form.legacy());
+        self.commit_results(insn, form.to_log2, lanes, results, form.legacy());
         self.asm.bind(resume);
         self.live = None;
     }
@@ -9474,11 +10552,9 @@ impl<'a> Gen<'a> {
             );
         }
         if form.insert {
-            if let (false, Some(element)) = (memory, form.vector_element) {
-                // insertps from a register: before the destination lane is loaded, since
-                // ModRM.rm may be the destination
-                let source = self.lane_source(vector_lane_offset(insn.rm, 0) as u32);
-                self.asm.umov_general(VALUE, source, DWORDS, element);
+            let register_source = (!memory).then_some(form.vector_element).flatten();
+            if register_source.is_some() {
+                // insertps from a register, below
             } else if !memory {
                 self.load_gpr(VALUE, insn.rm & GENERAL_REGISTER_MASK);
             } else if self.ordered_memory {
@@ -9491,17 +10567,32 @@ impl<'a> Gen<'a> {
                     _ => self.asm.ldr(VALUE, SCRATCH_B, 0),
                 }
             }
-            if form.zero_rest {
-                self.asm.vec_zero(VECTOR_DST);
+            let inserted =
+                register_source.map(|_| self.lane_source(vector_lane_offset(insn.rm, 0) as u32));
+            let written = vector_lane_offset(insn.reg, 0) as u32;
+            let old = if form.zero_rest {
+                self.constant(VectorConstant::Zero)
             } else {
-                self.load_lane(VECTOR_DST, vector);
+                self.lane_source(vector)
+            };
+            let destination = self.lane_destination(written);
+            if let (Some(element), Some(inserted)) = (register_source, inserted) {
+                let mut from = inserted;
+                if inserted == destination && old != destination {
+                    from = VECTOR_TEMPORARY;
+                    self.copy_vector(from, inserted);
+                }
+                self.copy_vector(destination, old);
+                self.asm
+                    .ins_element(DWORDS, destination, form.index, from, element);
+            } else {
+                self.copy_vector(destination, old);
+                self.asm
+                    .ins_general(destination, VALUE, form.element_log2, form.index);
             }
-            self.asm
-                .ins_general(VECTOR_DST, VALUE, form.element_log2, form.index);
             for element in (0..4).filter(|element| form.zero_mask >> element & 1 != 0) {
-                self.asm.ins_general(VECTOR_DST, XZR, DWORDS, element);
+                self.asm.ins_general(destination, XZR, DWORDS, element);
             }
-            self.store_lane(VECTOR_DST, vector_lane_offset(insn.reg, 0) as u32);
             if !form.legacy() {
                 self.zero_vector_lanes(insn.reg, 1);
             }
@@ -9541,10 +10632,9 @@ impl<'a> Gen<'a> {
         const DOUBLES: u32 = 3;
         let (_, resume) = self.evex_entry(form.gate, insn_index, rip);
         let element_log2 = if form.double { DOUBLES } else { SINGLES };
-        for lane in 0..form.bytes / XMM_SIZE {
-            let source = self.lane_source(vector_lane_offset(insn.rm, lane) as u32);
-            self.gather_element_signs(source, element_log2, lane);
-        }
+        let lanes = form.bytes / XMM_SIZE;
+        let sources = self.lane_sources(insn.rm, lanes);
+        self.gather_signs(&sources[..lanes as usize], element_log2, false);
         self.write_reg(insn.reg, false, 4, 0);
         self.asm.bind(resume);
         self.live = None;
@@ -10511,32 +11601,21 @@ impl<'a> Gen<'a> {
             self.live = None;
             return false;
         }
-        self.effective_address(insn, next_rip, ADDRESS);
-        if form.aligned {
-            self.and_constant(SCRATCH_A, ADDRESS, VECTOR_ALIGNMENT - 1);
-            self.asm.cbnz(SCRATCH_A, slow, true);
-        }
-        let tag = if memory_is_store {
-            TLB_TAG_WRITE_OFFSET
-        } else {
-            TLB_TAG_READ_OFFSET
-        };
-        self.tlb_probe(XMM_SIZE as u8, tag, slow);
+        self.vector_memory(
+            insn,
+            XMM_SIZE,
+            form.aligned,
+            memory_is_store,
+            next_rip,
+            slow,
+        );
         let register = xmm(insn.reg);
         if memory_is_store {
             let source = self.lane_source(register);
-            if self.ordered_memory {
-                // A release at any alignment (see `ordered_memory`).
-                self.asm.dmb_ish();
-            }
-            self.asm.str_q_r(source, ADDRESS, SCRATCH_B);
+            self.write_vector(&[source]);
         } else {
             let destination = self.lane_destination(register);
-            self.asm.ldr_q_r(destination, ADDRESS, SCRATCH_B);
-            if self.ordered_memory {
-                // An acquire at any alignment (see `ordered_memory`).
-                self.asm.dmb_ishld();
-            }
+            self.read_vector(XMM_SIZE, &[destination]);
         }
         self.asm.bind(resume);
         // The slow path's call clobbered host NZCV.
@@ -10559,60 +11638,31 @@ impl<'a> Gen<'a> {
         let (slow, resume) = self.sse_entry(insn_index, rip);
         let xmm = |reg: u8| XMM_OFFSET + XMM_SIZE * reg as u32;
         if form.op == VectorOp::MoveMask {
-            // The sign bit of every byte, gathered by the `sse2neon` sequence: shift each bit 7
-            // down to bit 0 of its byte, then fold neighbouring bytes, words and dwords together
-            // so each byte of the low and of the high half ends up holding its half's eight bits.
             let source = self.lane_source(xmm(insn.rm));
-            self.asm.vec_ushr(VECTOR_SRC, source, 8, 7);
-            self.asm.vec_usra(VECTOR_SRC, VECTOR_SRC, 16, 7);
-            self.asm.vec_usra(VECTOR_SRC, VECTOR_SRC, 32, 14);
-            self.asm.vec_usra(VECTOR_SRC, VECTOR_SRC, 64, 28);
-            self.asm.umov_byte(VALUE, VECTOR_SRC, 0);
-            self.asm.umov_byte(SCRATCH_A, VECTOR_SRC, XMM_HALF);
-            self.asm.add_lsl(VALUE, VALUE, SCRATCH_A, u8::BITS);
-            self.write_reg(insn.reg, false, 4, VALUE);
+            self.gather_signs(&[source], 0, false);
+            self.write_reg(insn.reg, false, 4, 0);
             self.asm.bind(resume);
             self.live = None;
             return false;
         }
-        // Operands straight from their cache slots, read before the result is stored.
-        let mut operands = (self.lane_source(xmm(insn.reg)), VECTOR_SRC);
-        if insn.md == MODRM_MOD_REGISTER {
-            operands.1 = self.lane_source(xmm(insn.rm));
-        } else {
-            self.effective_address(insn, next_rip, ADDRESS);
-            // Every legacy-SSE form of these instructions needs a 16-byte aligned memory operand.
-            self.and_constant(SCRATCH_A, ADDRESS, VECTOR_ALIGNMENT - 1);
-            self.asm.cbnz(SCRATCH_A, slow, true);
-            self.tlb_probe(XMM_SIZE as u8, TLB_TAG_READ_OFFSET, slow);
-            self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
-            self.asm.ldr_q(VECTOR_SRC, SCRATCH_B, 0);
-            if self.ordered_memory {
-                // Loads are acquires (see `ordered_memory`); `ldar` has no 128-bit form.
-                self.asm.dmb_ishld();
-            }
-        }
-        let lane = form.lane_log2;
-        let (destination, source) = operands;
-        let (base, size, first, second) = match form.op {
-            VectorOp::And => (VEC_AND, 0, destination, source),
-            // bic computes its first operand & !second: src & !dst
-            VectorOp::AndNot => (VEC_BIC, 0, source, destination),
-            VectorOp::Or => (VEC_ORR, 0, destination, source),
-            VectorOp::Xor => (VEC_EOR, 0, destination, source),
-            VectorOp::CompareEqual => (VEC_CMEQ, lane, destination, source),
-            VectorOp::MinUnsigned => (VEC_UMIN, 0, destination, source),
-            VectorOp::MaxUnsigned => (VEC_UMAX, 0, destination, source),
-            VectorOp::Add => (VEC_ADD, lane, destination, source),
-            VectorOp::Subtract => (VEC_SUB, lane, destination, source),
-            VectorOp::MoveMask => unreachable!("handled above"),
-            _ => unreachable!("not a `vector_alu` operation"),
-        };
-        self.asm.vec_op(base, size, VECTOR_DST, first, second);
-        self.store_lane(VECTOR_DST, xmm(insn.reg));
+        let first = self.lane_source(xmm(insn.reg));
+        let second = self.aligned_operand(insn, next_rip, slow);
+        let destination = self.lane_destination(xmm(insn.reg));
+        self.lane_alu(form.op, form.lane_log2, destination, first, second);
         self.asm.bind(resume);
         self.live = None;
         false
+    }
+
+    /// The second operand of a legacy SSE instruction, to read: xmm ModRM.rm's slot, or the 16
+    /// bytes of memory, which must be aligned (else the interpreter raises #GP), in `VECTOR_SRC`.
+    fn aligned_operand(&mut self, insn: &Insn, next_rip: u64, slow: Label) -> u32 {
+        if insn.md == MODRM_MOD_REGISTER {
+            return self.lane_source(vector_lane_offset(insn.rm, 0) as u32);
+        }
+        self.vector_memory(insn, XMM_SIZE, true, false, next_rip, slow);
+        self.read_vector(XMM_SIZE, &[VECTOR_SRC]);
+        VECTOR_SRC
     }
 
     /// An `MmxForm`. The mm registers are the low 8 bytes of the 10-byte `Cpu::st` entries,
@@ -10703,7 +11753,7 @@ impl<'a> Gen<'a> {
                 load_source(self, SCRATCH_A);
                 self.asm.fmov_d_x(VECTOR_DST, VALUE);
                 self.asm.fmov_d_x(VECTOR_SRC, SCRATCH_A);
-                self.lane_alu(alu.op, alu.lane_log2);
+                self.lane_alu(alu.op, alu.lane_log2, VECTOR_DST, VECTOR_DST, VECTOR_SRC);
                 self.asm.fmov_general_from_vector(VALUE, VECTOR_DST, true);
                 written = Some(insn.reg);
             }
@@ -10768,33 +11818,34 @@ impl<'a> Gen<'a> {
         let xmm = XMM_OFFSET + XMM_SIZE * insn.rm as u32;
         let count = count as u32;
         if shift.clears(count as u8) {
-            self.asm.vec_zero(VECTOR_DST);
-            self.store_lane(VECTOR_DST, xmm);
+            self.vector_cache.lanes.set_zero(xmm);
+            if let Some(facts) = self.vector_cache.facts_of(xmm) {
+                *facts = ElementFacts::default();
+            }
         } else if count != 0 {
             let source = self.lane_source(xmm);
-            self.asm.vec_op(VEC_ORR, 0, VECTOR_SRC, source, source);
+            let zero = match shift {
+                VectorShift::RightBytes | VectorShift::LeftBytes => {
+                    self.constant(VectorConstant::Zero)
+                }
+                _ => source,
+            };
+            let destination = self.lane_destination(xmm);
             match shift {
                 VectorShift::RightQuadwords => {
-                    self.asm
-                        .vec_ushr(VECTOR_DST, VECTOR_SRC, QUADWORD_BITS, count)
+                    self.asm.vec_ushr(destination, source, QUADWORD_BITS, count)
                 }
                 VectorShift::LeftQuadwords => {
-                    self.asm
-                        .vec_shl(VECTOR_DST, VECTOR_SRC, QUADWORD_BITS, count)
+                    self.asm.vec_shl(destination, source, QUADWORD_BITS, count)
                 }
                 // bytes count..16 of the source, then zeros
-                VectorShift::RightBytes => {
-                    self.asm.vec_zero(VECTOR_DST);
-                    self.asm.ext_16b(VECTOR_DST, VECTOR_SRC, VECTOR_DST, count);
-                }
+                VectorShift::RightBytes => self.asm.ext_16b(destination, source, zero, count),
                 // `count` zero bytes, then bytes 0..16 - count of the source
                 VectorShift::LeftBytes => {
-                    self.asm.vec_zero(VECTOR_DST);
                     self.asm
-                        .ext_16b(VECTOR_DST, VECTOR_DST, VECTOR_SRC, XMM_SIZE - count);
+                        .ext_16b(destination, zero, source, XMM_SIZE - count)
                 }
             }
-            self.store_lane(VECTOR_DST, xmm);
         }
         self.asm.bind(resume);
         self.live = None;
@@ -10822,9 +11873,8 @@ impl<'a> Gen<'a> {
             }
         } else {
             let source = self.lane_source(xmm(insn.reg));
-            self.asm.vec_zero(VECTOR_DST);
-            self.asm.insert_low_element(VECTOR_DST, source, true);
-            self.store_lane(VECTOR_DST, xmm(insn.rm));
+            let destination = self.lane_destination(xmm(insn.rm));
+            self.asm.fmov_scalar(destination, source, true);
             self.lane_zero_above(xmm(insn.rm), true);
         }
         self.asm.bind(resume);
@@ -10887,8 +11937,9 @@ impl<'a> Gen<'a> {
             // read of it wait for both stores.
             let destination = xmm(insn.reg);
             if form.zero_rest {
+                let whole = self.lane_destination(destination);
                 self.asm
-                    .ldr_vector_scalar(bytes.trailing_zeros(), VECTOR_DST, SCRATCH_B, 0);
+                    .ldr_vector_scalar(bytes.trailing_zeros(), whole, SCRATCH_B, 0);
             } else {
                 load(self, VALUE, SCRATCH_B, 0);
             }
@@ -10898,11 +11949,10 @@ impl<'a> Gen<'a> {
             }
             if !form.zero_rest {
                 const QWORD_LOG2: u32 = 3;
-                self.load_lane(VECTOR_DST, destination);
                 let index = form.offset as u32 / XMM_HALF;
-                self.asm.ins_general(VECTOR_DST, VALUE, QWORD_LOG2, index);
+                let lane = self.lane_in_place(destination);
+                self.asm.ins_general(lane, VALUE, QWORD_LOG2, index);
             }
-            self.store_lane(VECTOR_DST, destination);
             if form.zero_rest {
                 self.lane_zero_above(destination, double);
             }
@@ -10923,12 +11973,12 @@ impl<'a> Gen<'a> {
                     .facts_of(xmm(to))
                     .is_some_and(|facts| facts.zero_above(double));
             if form.zero_rest {
-                self.asm.vec_zero(VECTOR_DST);
+                let destination = self.lane_destination(xmm(to));
+                self.asm.fmov_scalar(destination, source, double);
             } else {
-                self.load_lane(VECTOR_DST, xmm(to));
+                let destination = self.lane_in_place(xmm(to));
+                self.asm.insert_low_element(destination, source, double);
             }
-            self.asm.insert_low_element(VECTOR_DST, source, double);
-            self.store_lane(VECTOR_DST, xmm(to));
             if let Some(facts) = self.vector_cache.facts_of(xmm(to)) {
                 *facts = ElementFacts {
                     single_not_denormal: known && !double,
@@ -10961,18 +12011,12 @@ impl<'a> Gen<'a> {
         const PACKED_ARGUMENT: u32 = 1;
         const SOURCE_LOW_ARGUMENT: u32 = 2;
         const SOURCE_HIGH_ARGUMENT: u32 = 3;
-        const REGISTER_BYTES: u32 = XMM_SIZE;
         let (slow, resume) = self.sse_entry(insn_index, rip);
         let xmm = |reg: u8| XMM_OFFSET + XMM_SIZE * reg as u32;
         let is_register = insn.md == MODRM_MOD_REGISTER;
         if !is_register {
-            // Leaves the host address of the operand in SCRATCH_B.
-            self.effective_address(insn, next_rip, ADDRESS);
             // Every one of these needs a 16-byte aligned memory operand (legacy SSE).
-            self.and_constant(SCRATCH_A, ADDRESS, VECTOR_ALIGNMENT - 1);
-            self.asm.cbnz(SCRATCH_A, slow, true);
-            self.tlb_probe(XMM_SIZE as u8, TLB_TAG_READ_OFFSET, slow);
-            self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
+            self.vector_memory(insn, XMM_SIZE, true, false, next_rip, slow);
         }
         let native = matches!(
             form.op,
@@ -10992,6 +12036,7 @@ impl<'a> Gen<'a> {
                 self.asm
                     .ldr(SOURCE_HIGH_ARGUMENT, CPU, xmm(insn.rm) + XMM_HALF);
             } else {
+                self.asm.add(SCRATCH_B, ADDRESS, SCRATCH_B, true);
                 self.asm
                     .ldp_off(SOURCE_LOW_ARGUMENT, SOURCE_HIGH_ARGUMENT, SCRATCH_B, 0);
                 if self.ordered_memory {
@@ -11009,6 +12054,25 @@ impl<'a> Gen<'a> {
         if form.op == WholeVectorOp::Sha256Rounds2
             && self.next_sha256_rounds.take() == Some(insn_index as usize)
         {
+            if let Some(state) = &mut self.vector_cache.lanes.sha256 {
+                // The state after both halves is the one the slots have; only the old one goes.
+                state.halfway = false;
+                for lane in [Sha256Lane::AbcdBefore, Sha256Lane::EfghBefore] {
+                    self.vector_cache.lanes.forget(lane.offset());
+                }
+                self.forget_facts(insn.reg);
+                if cfg!(test) {
+                    // For the test that looks there to see that the rounds were computed ahead.
+                    let abcd = self.lane_source(Sha256Lane::Abcd.offset());
+                    let efgh = self.lane_source(Sha256Lane::Efgh.offset());
+                    self.guest_sha256_half(VECTOR_TEMPORARY, efgh, abcd, false);
+                    self.asm
+                        .str_q(VECTOR_TEMPORARY, CPU, SHA256_NEXT_ROUNDS_OFFSET);
+                }
+                self.asm.bind(resume);
+                self.live = None;
+                return false;
+            }
             let result = self.lane_source(SHA256_NEXT_ROUNDS_OFFSET);
             self.store_lane(result, xmm(insn.reg));
             // Nothing reads the scratch lane again, so it need not reach `Cpu`; but a test looks
@@ -11020,157 +12084,139 @@ impl<'a> Gen<'a> {
             self.live = None;
             return false;
         }
-        // Copies out of the cache: the forms below write both.
-        self.load_lane(VECTOR_DST, xmm(insn.reg));
-        if is_register {
-            self.load_lane(VECTOR_SRC, xmm(insn.rm));
-        } else {
-            self.asm.ldr_q(VECTOR_SRC, SCRATCH_B, 0);
-            if self.ordered_memory {
-                self.asm.dmb_ishld();
-            }
+        if !is_register {
+            self.read_vector(XMM_SIZE, &[VECTOR_SRC]);
         }
+        if form.op == WholeVectorOp::Sha256Rounds2 {
+            self.sha256_rounds(insn, insn_index as usize);
+            self.asm.bind(resume);
+            self.live = None;
+            return false;
+        }
+        let first = self.lane_source(xmm(insn.reg));
+        let second = if is_register {
+            self.lane_source(xmm(insn.rm))
+        } else {
+            VECTOR_SRC
+        };
+        let result;
         match form.op {
-            WholeVectorOp::AlignRight => {
-                // `dst:src` shifted right by `count` bytes: ext's `vm:vn` with vn the low half.
-                let count = form.imm as u32;
-                if count < REGISTER_BYTES {
-                    self.asm.ext_16b(VECTOR_DST, VECTOR_SRC, VECTOR_DST, count);
-                } else if count < 2 * REGISTER_BYTES {
-                    self.asm.vec_zero(VECTOR_TEMPORARY);
-                    self.asm.ext_16b(
-                        VECTOR_DST,
-                        VECTOR_DST,
-                        VECTOR_TEMPORARY,
-                        count - REGISTER_BYTES,
-                    );
+            WholeVectorOp::AlignRight | WholeVectorOp::ShuffleDwords => {
+                let shuffle = if form.op == WholeVectorOp::AlignRight {
+                    super::vector::align_right(form.imm)
                 } else {
-                    self.asm.vec_zero(VECTOR_DST);
-                }
-            }
-            WholeVectorOp::ShuffleDwords => {
-                self.shuffle_dwords(VECTOR_DST, VECTOR_SRC, form.imm);
+                    super::vector::shuffle_dwords(form.imm)
+                };
+                result = self.lane_destination(xmm(insn.reg));
+                self.shuffle_bytes(result, first, second, shuffle.tables[0]);
             }
             WholeVectorOp::ShuffleBytes => {
-                // tbl gives 0 for an index past 15, so keeping the top bit (pshufb's zeroing bit)
-                // and the low four makes it pshufb.
-                const ZEROING_AND_INDEX_BITS: u8 = 0x8f;
-                self.asm
-                    .vec_splat_byte(VECTOR_TEMPORARY, ZEROING_AND_INDEX_BITS);
-                self.asm
-                    .vec_op(VEC_AND, 0, VECTOR_SRC, VECTOR_SRC, VECTOR_TEMPORARY);
-                self.asm.tbl(VECTOR_DST, VECTOR_DST, VECTOR_SRC);
+                result = self.lane_destination(xmm(insn.reg));
+                self.lane_alu(VectorOp::ShuffleBytes, 0, result, first, second);
             }
-            WholeVectorOp::Sha256Rounds2 => self.sha256_rounds(insn_index as usize),
-            WholeVectorOp::Sha256Message1 => self.asm.sha256su0(VECTOR_DST, VECTOR_SRC),
+            WholeVectorOp::Sha256Message1 => {
+                result = self.lane_in_place(xmm(insn.reg));
+                self.asm.sha256su0(result, second);
+            }
             WholeVectorOp::Sha256Message2 => {
                 // sha256su1 also adds W[t-7] from its middle operand and lane 0 of its last one;
                 // sha256msg2 leaves that to software, so both are zero.
+                let zero = self.constant(VectorConstant::Zero);
+                self.copy_vector(VECTOR_SRC, second);
                 self.asm.clear_low_dword(VECTOR_SRC);
-
-                self.asm.vec_zero(VECTOR_TEMPORARY);
-                self.asm.sha256su1(VECTOR_DST, VECTOR_TEMPORARY, VECTOR_SRC);
+                result = self.lane_in_place(xmm(insn.reg));
+                self.asm.sha256su1(result, zero, VECTOR_SRC);
             }
             _ => unreachable!("only the native forms get here"),
         }
-        self.store_lane(VECTOR_DST, xmm(insn.reg));
+        self.store_lane(result, xmm(insn.reg));
         self.asm.bind(resume);
         self.live = None;
         false
     }
 
-    /// Dword `k` of `vd` = dword `order[2k+1:2k]` of `vn` (pshufd), `vd` not being `vn`: the
-    /// one-instruction permute that gets the most dwords right, then an insert for each other
-    /// one. At most three instructions, and no index vector to load as `tbl` would need.
-    fn shuffle_dwords(&mut self, vd: u32, vn: u32, order: u8) {
-        const DWORDS: usize = 4;
-        const DWORD_BYTES: u32 = 4;
-        const DWORD_LOG2: u32 = 2;
-        const QWORD_LOG2: u32 = 3;
-        const SELECTOR_BITS: usize = 2;
-        const SELECTOR_MASK: u8 = 3;
-        #[derive(Clone, Copy)]
-        enum Permute {
-            Rotate(u32),
-            Duplicate(u32),
-            Pair(u32, u32),
-            SwapInHalves,
-        }
-        const PERMUTES: [([u32; DWORDS], Permute); 17] = [
-            ([0, 1, 2, 3], Permute::Rotate(0)),
-            ([1, 2, 3, 0], Permute::Rotate(1)),
-            ([2, 3, 0, 1], Permute::Rotate(2)),
-            ([3, 0, 1, 2], Permute::Rotate(3)),
-            ([0, 0, 0, 0], Permute::Duplicate(0)),
-            ([1, 1, 1, 1], Permute::Duplicate(1)),
-            ([2, 2, 2, 2], Permute::Duplicate(2)),
-            ([3, 3, 3, 3], Permute::Duplicate(3)),
-            ([0, 0, 1, 1], Permute::Pair(VEC_ZIP1, DWORD_LOG2)),
-            ([2, 2, 3, 3], Permute::Pair(VEC_ZIP2, DWORD_LOG2)),
-            ([0, 0, 2, 2], Permute::Pair(VEC_TRN1, DWORD_LOG2)),
-            ([1, 1, 3, 3], Permute::Pair(VEC_TRN2, DWORD_LOG2)),
-            ([0, 2, 0, 2], Permute::Pair(VEC_UZP1, DWORD_LOG2)),
-            ([1, 3, 1, 3], Permute::Pair(VEC_UZP2, DWORD_LOG2)),
-            ([0, 1, 0, 1], Permute::Pair(VEC_ZIP1, QWORD_LOG2)),
-            ([2, 3, 2, 3], Permute::Pair(VEC_ZIP2, QWORD_LOG2)),
-            ([1, 0, 3, 2], Permute::SwapInHalves),
-        ];
-        let wanted: [u32; DWORDS] =
-            core::array::from_fn(|k| (order >> (SELECTOR_BITS * k) & SELECTOR_MASK) as u32);
-        let right = |have: &[u32; DWORDS]| (0..DWORDS).filter(|&k| have[k] == wanted[k]).count();
-        let (have, permute) = PERMUTES
-            .into_iter()
-            .max_by_key(|(have, _)| right(have))
-            .unwrap();
-        match permute {
-            Permute::Rotate(0) => self.asm.vec_op(VEC_ORR, 0, vd, vn, vn),
-            Permute::Rotate(by) => self.asm.ext_16b(vd, vn, vn, by * DWORD_BYTES),
-            Permute::Duplicate(index) => self.asm.dup_dword(vd, vn, index),
-            Permute::Pair(base, size) => self.asm.vec_op(base, size, vd, vn, vn),
-            Permute::SwapInHalves => self.asm.vec_unary(VEC_REV64, DWORD_LOG2, vd, vn),
-        }
-        for k in 0..DWORDS {
-            if have[k] != wanted[k] {
-                self.asm.insert_dword(vd, k as u32, vn, wanted[k]);
-            }
-        }
-    }
-
-    /// `VECTOR_DST` = sha256rnds2 of `VECTOR_DST` (C, D, G, H from the top), `VECTOR_SRC` (A, B,
-    /// E, F) and the guest's xmm0. The host's `sha256h`/`sha256h2` do four rounds, after which C,
-    /// D, G and H are the A, B, E and F of two rounds earlier: the result, whatever schedule words
-    /// rounds 2 and 3 used. Those are the upper half of xmm0, and with the right ones in it the
-    /// four-round A, B, E and F are the result of the guest's next sha256rnds2, which keeps the
-    /// dependency chain through the state (what bounds SHA-256's speed) half as long. If the
-    /// block goes on to it, that result waits in a scratch lane of `Cpu`, where the vector cache
-    /// holds it like a guest lane. Only a register form does this: the interpreter can run a
-    /// memory one, on a TLB miss, and come back without having written the scratch lane (a
-    /// register form's only fallback is the SSE gate, which raises).
-    fn sha256_rounds(&mut self, index: usize) {
+    /// The register form of `sha256rnds2` (`Sha256Rounds2`) or the memory one, whose operand is
+    /// in `VECTOR_SRC`. The host's `sha256h`/`sha256h2` do four rounds, after which C, D, G and H
+    /// are the A, B, E and F of two rounds earlier: the result, whatever schedule words rounds 2
+    /// and 3 used. Those are the upper half of xmm0, and with the right ones in it the four-round
+    /// A, B, E and F are the result of the guest's next sha256rnds2, which keeps the dependency
+    /// chain through the state (what bounds SHA-256's speed) half as long. If the block goes on
+    /// to it, the state stays in the host's order (`Sha256State`), in which the next four rounds
+    /// may find it again. Only a register form does this: the interpreter can run a memory one,
+    /// on a TLB miss, and come back without having written the lane the next result has in `Cpu`
+    /// (a register form's only fallback is the SSE gate, which raises).
+    fn sha256_rounds(&mut self, insn: &Insn, index: usize) {
         const DWORD_LOG2: u32 = 2;
         const QWORD_LOG2: u32 = 3;
         const ABCD: u32 = 3;
         const EFGH: u32 = 4;
-        const EFGH_BEFORE: u32 = 5;
+        const ABCD_BEFORE: u32 = 5;
+        const EFGH_BEFORE: u32 = 6;
+        let xmm = |register: u8| vector_lane_offset(register, 0) as u32;
         let next = super::vector::next_sha256_rounds(self.insns, index, |k| self.plan.joins[k]);
-        let schedule = self.lane_source(XMM_OFFSET);
-        let asm = &mut self.asm;
-        // The host wants A in lane 0 where x86 has it on top.
-        asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_DST, VECTOR_DST);
-        asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_SRC, VECTOR_SRC);
-        asm.vec_op(VEC_ZIP2, QWORD_LOG2, ABCD, VECTOR_SRC, VECTOR_DST);
-        asm.vec_op(VEC_ZIP1, QWORD_LOG2, EFGH, VECTOR_SRC, VECTOR_DST);
-        asm.vec_op(VEC_ORR, 0, EFGH_BEFORE, EFGH, EFGH);
-        asm.sha256_four_rounds(true, EFGH, ABCD, schedule);
-        asm.sha256_four_rounds(false, ABCD, EFGH_BEFORE, schedule);
-        asm.vec_op(VEC_ZIP2, QWORD_LOG2, VECTOR_DST, EFGH, ABCD);
-        asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_DST, VECTOR_DST);
-        if next.is_some() {
-            asm.vec_op(VEC_ZIP1, QWORD_LOG2, VECTOR_TEMPORARY, EFGH, ABCD);
-            asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_TEMPORARY, VECTOR_TEMPORARY);
-            self.store_lane(VECTOR_TEMPORARY, SHA256_NEXT_ROUNDS_OFFSET);
-        }
         self.next_sha256_rounds = next;
+        let schedule = self.lane_source(XMM_OFFSET);
+        let kept = self.vector_cache.lanes.sha256.is_some();
+        if !kept {
+            let cdgh = self.lane_source(xmm(insn.reg));
+            let abef = if insn.md == MODRM_MOD_REGISTER {
+                self.lane_source(xmm(insn.rm))
+            } else {
+                VECTOR_SRC
+            };
+            self.asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_DST, cdgh);
+            self.asm.vec_unary(VEC_REV64, DWORD_LOG2, VECTOR_SRC, abef);
+        }
+        let mut registers = [ABCD, EFGH, ABCD_BEFORE, EFGH_BEFORE];
+        if next.is_some() {
+            let lanes = &mut self.vector_cache.lanes;
+            // An older result there would be stored over the one `write_back_sha256` stores.
+            lanes.forget(SHA256_NEXT_ROUNDS_OFFSET);
+            if kept {
+                for (from, to) in [
+                    (Sha256Lane::Abcd, Sha256Lane::AbcdBefore),
+                    (Sha256Lane::Efgh, Sha256Lane::EfghBefore),
+                ] {
+                    let slot = lanes.slot_of(from.offset()).expect("the state's slots");
+                    lanes.slots[slot] = Some(to.offset() as u16);
+                }
+            } else {
+                lanes.forget(xmm(insn.reg));
+                lanes.forget(xmm(insn.rm));
+            }
+            lanes.sha256 = Some(Sha256State {
+                cdgh: insn.reg,
+                abef: insn.rm,
+                halfway: true,
+            });
+            registers = [
+                Sha256Lane::Abcd,
+                Sha256Lane::Efgh,
+                Sha256Lane::AbcdBefore,
+                Sha256Lane::EfghBefore,
+            ]
+            .map(|lane| self.lane_destination(lane.offset()));
+            self.forget_facts(insn.reg);
+        }
+        let [abcd, efgh, abcd_before, efgh_before] = registers;
+        if !kept {
+            // The host wants A in lane 0 where x86 has it on top.
+            let (abef, cdgh) = (VECTOR_SRC, VECTOR_DST);
+            self.asm
+                .vec_op(VEC_ZIP2, QWORD_LOG2, abcd_before, abef, cdgh);
+            self.asm
+                .vec_op(VEC_ZIP1, QWORD_LOG2, efgh_before, abef, cdgh);
+        }
+        self.copy_vector(abcd, abcd_before);
+        self.copy_vector(efgh, efgh_before);
+        self.asm
+            .sha256_four_rounds(true, efgh, abcd_before, schedule);
+        self.asm
+            .sha256_four_rounds(false, abcd, efgh_before, schedule);
+        if next.is_none() {
+            let result = self.lane_destination(xmm(insn.reg));
+            self.guest_sha256_half(result, efgh, abcd, true);
+        }
     }
 
     /// Compiles the whole block. `rips[k]` is the offset in the block's page of instruction `k`
@@ -11203,6 +12249,11 @@ impl<'a> Gen<'a> {
             }
             let rip = rips[index];
             let next_rip = blocks::next_rip(self.insns, rips, index);
+            if let Some(state) = self.vector_cache.lanes.sha256
+                && !self.leaves_sha256(index, state)
+            {
+                self.settle_sha256();
+            }
             if self.plan.joins[index] {
                 self.enter_join(index);
             }
@@ -12169,5 +13220,95 @@ mod tests {
             .map(|&register| 0x1111_0000 + register as u64)
             .sum();
         assert_eq!(function(0x7000), expected);
+    }
+
+    /// What `Permute` says each host instruction does is what `Gen::shuffle_bytes` relies on, so
+    /// a table it matches must be the table; the differential corpus runs the instructions.
+    #[test]
+    fn permutes_give_the_tables_they_are_found_for() {
+        let mut state = 1u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        let mut found = [0; 2];
+        for _ in 0..200_000 {
+            // Whole elements of either source or zero, as the shuffles have.
+            let size = next() % 4;
+            let elements: [u8; 16] = core::array::from_fn(|_| (next() % (40 >> size)) as u8);
+            let table: [u8; 16] = core::array::from_fn(|byte| {
+                let within = byte & ((1 << size) - 1);
+                (elements[byte >> size] << size | within as u8).min(SHUFFLED_ZERO)
+            });
+            if let Some(permute) = Permute::of(&table) {
+                found[0] += 1;
+                for (byte, &entry) in table.iter().enumerate() {
+                    assert!(permute.gives(byte as u8, entry), "{table:?} {permute:?}");
+                }
+            } else if let Some((permute, size, element, from)) = Permute::with_insert(&table) {
+                found[1] += 1;
+                for (byte, &entry) in table.iter().enumerate() {
+                    if byte as u32 >> size == element {
+                        assert_eq!(entry as usize, from as usize + byte % (1 << size));
+                    } else {
+                        assert!(permute.gives(byte as u8, entry), "{table:?} {permute:?}");
+                    }
+                }
+            }
+        }
+        assert!(found[0] > 100 && found[1] > 100, "{found:?}");
+    }
+
+    /// The other host's plans too: `eor3` and `bcax` are only planned where they exist.
+    #[test]
+    fn ternary_plans_compute_their_truth_tables() {
+        const OPERANDS: [u8; 3] = [0xf0, 0xcc, 0xaa];
+        let half = |table: u8, b: u8, c: u8| {
+            (0..8).fold(0, |bits, k| {
+                let index = (b >> k & 1) << 1 | c >> k & 1;
+                bits | (table >> index & 1) << k
+            })
+        };
+        let [a, b, c] = OPERANDS;
+        let of = |operand: u8| OPERANDS[operand as usize];
+        for sha3 in [false, true] {
+            for table in 0..=u8::MAX {
+                let plan = TernaryPlan::of(table, sha3);
+                let value = match plan {
+                    TernaryPlan::WithoutFirst(table) => half(table, b, c),
+                    TernaryPlan::One(step) => step.op.table(of(step.x), of(step.y)),
+                    TernaryPlan::Select { by, set, clear } => {
+                        of(by) & of(set) | !of(by) & of(clear)
+                    }
+                    TernaryPlan::Xor3 => a ^ b ^ c,
+                    TernaryPlan::XorAndNot {
+                        flipped,
+                        kept,
+                        cleared,
+                    } => of(flipped) ^ (of(kept) & !of(cleared)),
+                    TernaryPlan::Two {
+                        first,
+                        second,
+                        other,
+                        other_first,
+                    } => {
+                        let between = first.op.table(of(first.x), of(first.y));
+                        if other_first {
+                            second.table(of(other), between)
+                        } else {
+                            second.table(between, of(other))
+                        }
+                    }
+                    TernaryPlan::Split {
+                        where_set,
+                        where_clear,
+                    } => a & half(where_set, b, c) | !a & half(where_clear, b, c),
+                };
+                assert_eq!(value, table, "{plan:?}");
+                assert!(sha3 || !matches!(plan, TernaryPlan::Xor3 | TernaryPlan::XorAndNot { .. }));
+            }
+        }
     }
 }

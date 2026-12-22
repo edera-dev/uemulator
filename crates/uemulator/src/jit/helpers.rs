@@ -1355,7 +1355,7 @@ pub(crate) const PSHIFT_QUADWORD_IMMEDIATE: u16 = 0x173;
 ))]
 pub(crate) const MOVQ_STORE: u16 = 0x1d6;
 /// Bits of a byte mask (pmovmskb, a byte compare into an opmask) that one 128-bit lane gives.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) const LANE_BYTE_MASK_BITS: u32 = 16;
 
 /// `Some((shift, count))` for `66 0f 73 /2, /3, /6, /7 ib` on an xmm register: the forms
@@ -2058,8 +2058,8 @@ pub(crate) fn evex_form(insn: &Insn) -> Option<EvexForm> {
 
 /// `OPMASK_EXPANSION[log2][bits]`: eight bytes of a vector register whose `8 >> log2` elements of
 /// `1 << log2` bytes are all ones where the matching bit of `bits` is set, zero elsewhere.
-/// The generators turn the write mask of an element size into a vector mask half by half.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+/// The x86-64 generator turns the write mask of an element size into a vector mask half by half.
+#[cfg(target_arch = "x86_64")]
 pub(crate) static OPMASK_EXPANSION: [[u64; OPMASK_EXPANSION_ENTRIES]; 4] = {
     let mut table = [[0u64; OPMASK_EXPANSION_ENTRIES]; 4];
     let mut log2 = 0;
@@ -2088,12 +2088,12 @@ pub(crate) static OPMASK_EXPANSION: [[u64; OPMASK_EXPANSION_ENTRIES]; 4] = {
     }
     table
 };
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) const OPMASK_EXPANSION_ENTRIES: usize = 256;
 
 /// The statics generated code addresses directly, for the persistent cache's relocations
 /// (`arch::relocation_symbols`).
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn relocation_statics() -> impl Iterator<Item = u64> {
     OPMASK_EXPANSION.iter().map(|row| row.as_ptr() as u64)
 }

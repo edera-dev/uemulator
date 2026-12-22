@@ -2,7 +2,9 @@
 //! extensions, pshufd, palignr and pshufb, in register and memory forms, every immediate, the faults the
 //! interpreter fallback raises, and the SHA-1 and SHA-256 block loops firmware hashes with.
 
+use super::diff_evex::CR4_OSXSAVE;
 use super::diff_tests::*;
+use crate::cpu::xsave::XCR0_SUPPORTED;
 use crate::testkit::*;
 
 const CR0_TS: u64 = 1 << 3;
@@ -368,6 +370,18 @@ const BETWEEN_ROUNDS: [&[u8]; 14] = [
     &[0x66, 0x45, 0x0f, 0xfe, 0xfe],                   // paddd xmm15, xmm14
 ];
 
+/// Instructions that read or write xmm1 or xmm2, the state, or name them in a field.
+const STATE_USERS: [&[u8]; 8] = [
+    &[0x66, 0x0f, 0xfe, 0xcd],       // paddd xmm1, xmm5
+    &[0x66, 0x0f, 0x6f, 0xfa],       // movdqa xmm7, xmm2
+    &[0xf3, 0x0f, 0x7f, 0x0e],       // movdqu [rsi], xmm1
+    &[0xc5, 0xe9, 0xfe, 0xd9],       // vpaddd xmm3, xmm2, xmm1
+    &[0xc5, 0xfc, 0x77],             // vzeroall
+    &[0x66, 0x0f, 0x7e, 0xc8],       // movd eax, xmm1
+    &[0x74, 0x03, 0x0f, 0x28, 0xf9], // jz 1f; movaps xmm7, xmm1; 1:
+    &[0xeb, 0x00],                   // jmp 1f; 1:
+];
+
 /// Instructions after which the four rounds are no longer what the second sha256rnds2 computes,
 /// or that the generator does not look past.
 const ROUNDS_BREAKERS: [&[u8]; 14] = [
@@ -413,8 +427,21 @@ fn four_rounds_in_two_halves_match_the_interpreter() {
                 }
             }
             code.extend(NEXT_ROUNDS);
+            // The aarch64 generator keeps the state in the host's order until something else
+            // uses it or the next four rounds go on from it.
+            for _ in 0..random(4) {
+                code.extend(BETWEEN_ROUNDS[random(BETWEEN_ROUNDS.len())]);
+            }
+            if random(4) == 0 {
+                code.extend(STATE_USERS[random(STATE_USERS.len())]);
+            }
         }
-        check_with(&with_hlt(code), sse_setup);
+        check_with(&with_hlt(code), |harness| {
+            sse_setup(harness);
+            // For the VEX ones of `STATE_USERS`.
+            harness.cpu.cr4 |= CR4_OSXSAVE;
+            harness.cpu.xcr0 = XCR0_SUPPORTED;
+        });
     }
 }
 

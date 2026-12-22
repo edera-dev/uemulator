@@ -115,8 +115,12 @@ pub const FP_MADD: u32 = 0x1f00_0000;
 pub const FP_MSUB: u32 = 0x1f00_8000;
 pub const FP_NMADD: u32 = 0x1f20_0000;
 pub const FP_NMSUB: u32 = 0x1f20_8000;
-/// Reverses the lanes inside each 64-bit half (`vec_unary`).
+/// Reverses the lanes inside each 64-bit half (`vec_unary`), 32-bit or 16-bit element.
 pub const VEC_REV64: u32 = 0x4e20_0800;
+pub const VEC_REV32: u32 = 0x6e20_0800;
+pub const VEC_REV16: u32 = 0x4e20_1800;
+/// `cmlt vd, vn, #0` for `Asm::vec_unary`: the sign of each lane in all its bits.
+pub const VEC_CMLT_ZERO: u32 = 0x4e20_a800;
 /// The low halves of `vn` and `vm` interleaved, a lane of `vn` first (punpckl*).
 pub const VEC_ZIP1: u32 = 0x4e00_3800;
 /// Widening multiplies of the low half of `vn` and `vm` into lanes twice as wide (`size` the
@@ -172,6 +176,8 @@ pub const VEC_ORN: u32 = 0x4ee0_1c00;
 /// `bit vd.16b, vn.16b, vm.16b`: the bits of `vn` where `vm` is set, `vd`'s own elsewhere
 /// (`vm ? vn : vd`, unlike `VEC_BSL` the mask is not the destination).
 pub const VEC_BIT: u32 = 0x6ea0_1c00;
+/// `bif vd.16b, vn.16b, vm.16b`: `vm ? vd : vn`.
+pub const VEC_BIF: u32 = 0x6ee0_1c00;
 /// Shifts of each lane of `vn` by the signed low byte of the same lane of `vm`: left when it is
 /// positive, right (logical for `USHL`, arithmetic for `SSHL`) when negative.
 pub const VEC_USHL: u32 = 0x6e20_4400;
@@ -1474,21 +1480,40 @@ impl Asm {
             Writes::Nothing,
         );
     }
-    /// `ldr`/`str` of q register `vt` at `[rn, rm]`.
-    pub fn ldr_q_r(&mut self, vt: u32, rn: u32, rm: u32) {
+    /// `ldr`/`str` of `1 << log2` bytes (0..=4) of vector register `vt` at `[rn, rm]`; a load
+    /// zeroes the rest.
+    pub fn ldr_vector_r(&mut self, log2: u32, vt: u32, rn: u32, rm: u32) {
         self.put(
-            0x3ce0_6800 | rm << RM_SHIFT | rn << RN_SHIFT | vt,
+            0x3c60_6800 | Self::vector_access_size(log2) | rm << RM_SHIFT | rn << RN_SHIFT | vt,
             Writes::Nothing,
         );
     }
-    pub fn str_q_r(&mut self, vt: u32, rn: u32, rm: u32) {
+    pub fn str_vector_r(&mut self, log2: u32, vt: u32, rn: u32, rm: u32) {
         self.put(
-            0x3ca0_6800 | rm << RM_SHIFT | rn << RN_SHIFT | vt,
+            0x3c20_6800 | Self::vector_access_size(log2) | rm << RM_SHIFT | rn << RN_SHIFT | vt,
             Writes::Nothing,
         );
+    }
+    fn vector_access_size(log2: u32) -> u32 {
+        const SIZE_SHIFT: u32 = 30;
+        const WHOLE_REGISTER: u32 = 1 << 23;
+        assert!(log2 <= 4);
+        if log2 == 4 {
+            WHOLE_REGISTER
+        } else {
+            log2 << SIZE_SHIFT
+        }
+    }
+    /// `ldp qt, qt2, [rn, #imm]`, `imm` as for `stp_q`.
+    pub fn ldp_q(&mut self, vt: u32, vt2: u32, rn: u32, imm: i32) {
+        const LOAD: u32 = 1 << 22;
+        self.q_pair(LOAD, vt, vt2, rn, imm);
     }
     /// `stp qt, qt2, [rn, #imm]`: `imm` a multiple of 16 in -1024..=1008.
     pub fn stp_q(&mut self, vt: u32, vt2: u32, rn: u32, imm: i32) {
+        self.q_pair(0, vt, vt2, rn, imm);
+    }
+    fn q_pair(&mut self, load: u32, vt: u32, vt2: u32, rn: u32, imm: i32) {
         const RT2_SHIFT: u32 = 10;
         const IMM7_SHIFT: u32 = 15;
         const IMM7_MASK: u32 = 0x7f;
@@ -1496,10 +1521,45 @@ impl Asm {
         assert!(imm % VECTOR_BYTES as i32 == 0 && (-64..64).contains(&scaled));
         self.put(
             0xad00_0000
+                | load
                 | (scaled as u32 & IMM7_MASK) << IMM7_SHIFT
                 | vt2 << RT2_SHIFT
                 | rn << RN_SHIFT
                 | vt,
+            Writes::Nothing,
+        );
+    }
+    /// `ins vd.<T>[index], vn.<T>[from]`: one element of `1 << size` bytes, the rest of `vd` kept.
+    pub fn ins_element(&mut self, size: u32, vd: u32, index: u32, vn: u32, from: u32) {
+        const IMM4_SHIFT: u32 = 11;
+        assert!(size <= 3 && index < VECTOR_BYTES >> size && from < VECTOR_BYTES >> size);
+        self.put(
+            0x6e00_0400
+                | Self::element_imm5(size, index)
+                | (from << size) << IMM4_SHIFT
+                | vn << RN_SHIFT
+                | vd,
+            Writes::Nothing,
+        );
+    }
+    /// `fmov dd, dn` (`double`) or `fmov sd, sn`: the low element of `vn`, the rest of `vd`
+    /// zeroed.
+    pub fn fmov_scalar(&mut self, vd: u32, vn: u32, double: bool) {
+        let base = if double { 0x1e60_4000 } else { 0x1e20_4000 };
+        self.put(base | vn << RN_SHIFT | vd, Writes::Nothing);
+    }
+    /// FEAT_SHA3's `eor3 vd.16b, vn.16b, vm.16b, va.16b`: `vn ^ vm ^ va`.
+    pub fn eor3(&mut self, vd: u32, vn: u32, vm: u32, va: u32) {
+        self.four_registers(0xce00_0000, vd, vn, vm, va);
+    }
+    /// FEAT_SHA3's `bcax vd.16b, vn.16b, vm.16b, va.16b`: `vn ^ (vm & !va)`.
+    pub fn bcax(&mut self, vd: u32, vn: u32, vm: u32, va: u32) {
+        self.four_registers(0xce20_0000, vd, vn, vm, va);
+    }
+    fn four_registers(&mut self, base: u32, vd: u32, vn: u32, vm: u32, va: u32) {
+        const RA_SHIFT: u32 = 10;
+        self.put(
+            base | vm << RM_SHIFT | va << RA_SHIFT | vn << RN_SHIFT | vd,
             Writes::Nothing,
         );
     }

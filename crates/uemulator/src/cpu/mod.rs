@@ -472,15 +472,19 @@ pub(crate) const LARGE_PAGE_EMPTY: LargePage = LargePage {
 /// What `Cpu::tlb_view` shows for a kind of access the entry does not allow.
 #[cfg(test)]
 pub(crate) const TLB_TAG_INVALID: u64 = u64::MAX;
-/// Low bit of a data tag (`TlbEntry`) whose page is a shadow-stack page (`cet.rs`) of the TLB
+/// Rights bit of a data tag (`TlbEntry`) whose page is a shadow-stack page (`cet.rs`) of the TLB
 /// half's privilege, RAM-backed and holding no translated code. Ordinary stores compare the tag
 /// with a page-aligned address, which never has the bit, so they miss and walk into the #PF a
 /// read-only page gives; shadow-stack pushes and pops (including the JIT's inline `call` and
 /// `ret`) compare with the page plus this bit and skip the walk. Ordinary reads ignore it: a
 /// shadow-stack page is readable at the privilege that fills it.
-pub(crate) const TLB_TAG_SHADOW_STACK: u64 = 1;
-/// Low bit of a data tag whose page reads may use but stores may not.
-pub(crate) const TLB_TAG_READ_ONLY: u64 = 2;
+///
+/// Both rights bits are the top ones of the page offset: the aarch64 JIT finds a vector load
+/// misaligned with the same compare as a tag of another page (`Gen::tlb_probe_aligned`), whose
+/// mask covers the page and the low bits an aligned address has clear, and must miss these.
+pub(crate) const TLB_TAG_SHADOW_STACK: u64 = PAGE_SIZE >> 1;
+/// Rights bit of a data tag whose page reads may use but stores may not.
+pub(crate) const TLB_TAG_READ_ONLY: u64 = PAGE_SIZE >> 2;
 
 /// `Cpu::tlb_view`: the old three-tag shape of a slot, for tests.
 #[cfg(test)]

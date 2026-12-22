@@ -160,6 +160,9 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
     // 16-byte aligned operands inside the memory `fill` writes.
     let memory = Rm::Memory(16 * rng.below(15) as u8);
     let either = if rng.below(4) == 0 { memory } else { register };
+    if rng.below(4) == 0 {
+        return lane_form(rng);
+    }
     match rng.below(75) {
         // the lane engine
         0 => legacy(Some(0x66), &[0xfe], reg, either, None), // paddd
@@ -399,6 +402,105 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
             Rm::Memory(1 + 16 * rng.below(14) as u8),
             None,
         ), // movdqu, unaligned
+    }
+}
+
+/// A random integer, shuffle or move instruction of the lane engine, with any registers equal:
+/// the destination is computed in place, so the order operands are read in matters.
+fn lane_form(rng: &mut Rng) -> Vec<u8> {
+    /// 66 0F opcodes with two vector operands and no immediate: unpacks, packs and arithmetic.
+    const TWO_OPERANDS: &[u8] = &[
+        0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x74,
+        0x75, 0x76, 0xd4, 0xd5, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe3, 0xe4,
+        0xe5, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf4, 0xf5, 0xf8, 0xf9, 0xfa, 0xfb,
+        0xfc, 0xfd, 0xfe, 0x14, 0x15, 0x54, 0x55, 0x56, 0x57,
+    ];
+    /// The same in map 0F38: pshufb, pmuldq, the minima, maxima, pmulld, packusdw, AES rounds.
+    const TWO_OPERANDS_0F38: &[u8] = &[
+        0x00, 0x28, 0x29, 0x2b, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0xdc, 0xdd,
+        0xde, 0xdf,
+    ];
+    let reg = rng.below(16) as u8;
+    let register = Rm::Register(rng.below(16) as u8);
+    let either = if rng.below(4) == 0 {
+        Rm::Memory(16 * rng.below(15) as u8)
+    } else {
+        register
+    };
+    let general = rng.below(3) as u8;
+    let length = rng.below(3) as u8;
+    let imm = Some(rng.next() as u8);
+    let vvvv = rng.below(16) as u8;
+    let low = rng.below(8) as u8;
+    match rng.below(18) {
+        0 | 1 => legacy(Some(0x66), &[*rng.pick(TWO_OPERANDS)], reg, either, None),
+        2 => legacy(
+            Some(0x66),
+            &[0x38, *rng.pick(TWO_OPERANDS_0F38)],
+            reg,
+            either,
+            None,
+        ),
+        3 => legacy(None, &[0xc6], reg, either, imm), // shufps
+        4 => legacy(Some(0x66), &[0xc6], reg, either, imm), // shufpd
+        5 => {
+            let prefix = *rng.pick(&[0xf2, 0xf3, 0x66]);
+            legacy(Some(prefix), &[0x70], reg, either, imm) // pshuflw, pshufhw, pshufd
+        }
+        6 => legacy(None, &[*rng.pick(&[0x12, 0x16])], reg, register, None), // movhlps, movlhps
+        7 => legacy(
+            Some(0x66),
+            &[0x3a, 0x44],
+            reg,
+            either,
+            Some(0x11 & rng.next() as u8),
+        ),
+        8 | 9 => vex(
+            1,
+            rng.below(2) == 0,
+            *rng.pick(TWO_OPERANDS),
+            reg,
+            vvvv,
+            low,
+        ),
+        10 => vex(1, true, 0xd7, general, 0, low), // vpmovmskb r32, ymm
+        11 => vex(rng.below(2) as u8, true, 0x50, general, 0, low), // vmovmskps/pd r32, ymm
+        12 => {
+            let opcode = *rng.pick(&[0xfc, 0xfd, 0xf8, 0xd5, 0x60, 0x69, 0x63, 0x00]);
+            let map = if opcode == 0 { 2 } else { 1 };
+            evex(evex_operands(rng, map, false, length, opcode)) // bytes and words, masked
+        }
+        13 => evex(Evex {
+            vvvv: 0,
+            imm,
+            ..evex_operands(rng, 1, false, length, 0x70)
+        }), // vpshufd
+        14 => evex(Evex {
+            vvvv: 0,
+            imm,
+            ..evex_operands(rng, 3, true, 1 + length % 2, 0x00)
+        }), // vpermq by an immediate
+        15 => {
+            let wide = rng.below(2) == 0;
+            evex(Evex {
+                imm,
+                ..evex_operands(rng, 3, wide, 1 + length % 2, 0x43)
+            }) // vshufi32x4, vshufi64x2
+        }
+        16 => {
+            let wide = rng.below(2) == 0;
+            evex(Evex {
+                vvvv: 0,
+                pp: *rng.pick(&[1, 2, 3]),
+                ..evex_operands(rng, 1, wide, length, 0x6f)
+            }) // vmovdqa32/64, vmovdqu8/16/32/64 loads
+        }
+        _ => evex(Evex {
+            reg: 1 + rng.below(7) as u8,
+            zeroing: false,
+            imm: Some(rng.below(8) as u8),
+            ..evex_operands(rng, 3, false, length, 0x3e + low % 2)
+        }), // vpcmpub, vpcmpb
     }
 }
 
