@@ -9,8 +9,6 @@
 //! Known limits:
 //! - rcpps/rsqrtps (and the scalar forms) return the correctly rounded result, where hardware
 //!   returns an approximation with ~12 bits, so low mantissa bits differ.
-//! - Tininess is detected after rounding to the subnormal grid (see `round_pack`), which differs
-//!   from x86 only for values within half a subnormal ulp of the smallest normal number.
 //! - A NaN operand hides a subnormal one's denormal flag, and conversions to integer never raise
 //!   it, as on hardware (QEMU differs).
 //! - SSE3 and later live in `sse_ext.rs` (a child module).
@@ -376,9 +374,9 @@ pub(super) fn split_significand(significand: u128, shift: u32) -> (u128, u128, u
 /// Rounds `significand` x 2^(exponent - 126) to `format` under the current rounding mode and
 /// returns the packed result, raising overflow, underflow and precision as needed. The caller
 /// guarantees bit 126 is set and that bit 0 carries the sticky of anything below it.
-/// Tininess is detected after rounding as on x86, with one simplification: rounding is done to the
-/// subnormal grid, so a value that only rounds up to the smallest normal number there is treated
-/// as not tiny. FTZ (with underflow masked) replaces any tiny result, even an exact one, by a
+/// Tininess is detected after rounding with an unbounded exponent, as on x86 (SDM vol. 1,
+/// 4.9.1.5): a value whose coarser subnormal grid alone rounds it up to the smallest normal is
+/// still tiny. FTZ (with underflow masked) replaces any tiny result, even an exact one, by a
 /// signed zero and reports underflow and precision, as hardware does.
 fn round_pack(
     env: &mut FpEnv,
@@ -405,7 +403,8 @@ fn round_pack(
         env.flags |= FLAG_PRECISION;
     }
     if in_subnormal_range {
-        let tiny = kept < (1 << fraction_bits);
+        let tiny = kept < (1 << fraction_bits)
+            || !reaches_smallest_normal(env.rounding, format, sign, exponent, significand);
         if tiny {
             if env.flush_to_zero && env.underflow_masked {
                 env.flags |= FLAG_UNDERFLOW | FLAG_PRECISION;
@@ -438,6 +437,23 @@ fn round_pack(
     }
     let exponent_field = (exponent + format.bias()) as u64;
     sign_bits | (exponent_field << fraction_bits) | (kept & format.fraction_mask())
+}
+
+/// Whether a value below the smallest normal number of `format` (`round_pack`'s arguments) still
+/// reaches it when it is rounded to the format's full precision, as if the exponent had no lower
+/// bound.
+fn reaches_smallest_normal(
+    rounding: u32,
+    format: Format,
+    sign: bool,
+    exponent: i32,
+    significand: u128,
+) -> bool {
+    let (kept, remainder, half) =
+        split_significand(significand, WIDE_LEADING_BIT - format.fraction_bits);
+    exponent == format.min_exponent() - 1
+        && rounds_up(rounding, sign, kept, remainder, half)
+        && (kept + 1) >> (format.fraction_bits + 1) != 0
 }
 
 fn invalid(env: &mut FpEnv, format: Format) -> u64 {
@@ -4923,6 +4939,49 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn a_result_only_the_subnormal_grid_rounds_up_to_the_smallest_normal_is_tiny() {
+        // (1 - 2^-24) * 2^-126 is a 24-bit significand below the smallest normal: rounding it
+        // with an unbounded exponent changes nothing, so it is tiny, and the subnormal grid is
+        // too coarse for it by one bit.
+        const ONE_MINUS_HALF_ULP: u32 = 0x3f7f_ffff;
+        let mut env = FpEnv::new(MXCSR_RESET);
+        assert_eq!(
+            single(
+                &mut env,
+                Arithmetic::Multiply,
+                MIN_NORMAL_SINGLE,
+                ONE_MINUS_HALF_ULP
+            ),
+            MIN_NORMAL_SINGLE
+        );
+        assert_eq!(env.flags, FLAG_UNDERFLOW | FLAG_PRECISION);
+        let mut env = FpEnv::new(MXCSR_RESET | MXCSR_FTZ);
+        assert_eq!(
+            single(
+                &mut env,
+                Arithmetic::Multiply,
+                MIN_NORMAL_SINGLE,
+                ONE_MINUS_HALF_ULP
+            ),
+            0
+        );
+        assert_eq!(env.flags, FLAG_UNDERFLOW | FLAG_PRECISION);
+        // (1 + 2^-23) * (1 - 2^-23) = 1 - 2^-46 needs more than 24 bits and rounds up to the
+        // smallest normal at full precision too: not tiny.
+        let mut env = FpEnv::new(MXCSR_RESET | MXCSR_FTZ);
+        assert_eq!(
+            single(
+                &mut env,
+                Arithmetic::Multiply,
+                MIN_NORMAL_SINGLE + 1,
+                0x3f7f_fffe
+            ),
+            MIN_NORMAL_SINGLE
+        );
+        assert_eq!(env.flags, FLAG_PRECISION);
     }
 
     #[test]

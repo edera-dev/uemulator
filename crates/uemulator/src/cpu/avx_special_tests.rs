@@ -1197,6 +1197,14 @@ fn fma_nan_and_special_operand_rules() {
     let inf = f32::INFINITY.to_bits();
     let (value, flags) = scalar(one, 0, inf);
     assert_eq!((value, flags & MXCSR_INVALID), (DEFAULT_NAN, MXCSR_INVALID));
+    // An invalid operation hides the DE of the denormal operand beside it (SDM vol. 1, table
+    // 4-11), as a NaN operand does.
+    let denormal = f32::from_bits(1).to_bits();
+    assert_eq!(scalar(denormal, 0, inf), (DEFAULT_NAN, MXCSR_INVALID));
+    assert_eq!(
+        scalar(f32::NEG_INFINITY.to_bits(), denormal, inf),
+        (DEFAULT_NAN, MXCSR_INVALID)
+    );
     // inf - inf is invalid, inf + inf is inf
     assert_eq!(scalar(f32::NEG_INFINITY.to_bits(), one, inf).0, DEFAULT_NAN);
     assert_eq!(scalar(inf, one, inf).0, inf);
