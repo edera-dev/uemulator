@@ -1,16 +1,17 @@
 //! The displaced TLB entries (`TLB_DISPLACED_OFFSET`): what a page pushed out of its slot may still
 //! be used for, and that everything that takes a translation or a right away from a data entry
 //! takes it from the displaced one too. A stale one hands the guest memory it no longer maps.
-//! Generated code uses them through `arch_a64::displaced_access` (`jit/diff_memory.rs`); vCPUs
+//! Generated code uses them through `arch_a64::displaced_access` and
+//! `arch_a64::displaced_probe` (`jit/diff_memory.rs`); vCPUs
 //! that invalidate each other's are in `smp_tests.rs`, SVM's parked TLB in `svm.rs`.
 
 use super::cet::{CET_SH_STK_EN, CET_WR_SHSTK_EN, CR4_CET};
 use super::mem::{AccessKind, tlb_data_index, tlb_displaced_index, tlb_slot};
-use super::sys::{CR3_NO_FLUSH, CR4_PCIDE, CR4_PGE, CR4_PKE, CR4_SMAP};
+use super::sys::{CR3_NO_FLUSH, CR4_OSFXSR, CR4_PCIDE, CR4_PGE, CR4_PKE, CR4_SMAP};
 use super::test_support::*;
 use super::*;
 use crate::testkit::{
-    CODE_BASE, HLT, Harness, R9, R10, RAX, RCX, RDI, RDX, RSI, RSP, SCRATCH, Stop,
+    CODE_BASE, HLT, Harness, R8, R9, R10, RAX, RCX, RDI, RDX, RSI, RSP, SCRATCH, Stop,
 };
 
 const VA: u64 = 0x0000_7f12_3456_0000;
@@ -334,6 +335,34 @@ const READ_IN_TURNS: [u8; 6] = [0x48, 0x8b, 0x0f, 0x48, 0x8b, 0x1e];
 /// mov rcx, [rdi]
 const READ_AGAIN: [u8; 3] = [0x48, 0x8b, 0x0f];
 
+/// mov rdi, r8, the same address: ends the use of a probe made through rdi, so that the next access
+/// makes its own.
+const NEW_PROBE: [u8; 3] = [0x4c, 0x89, 0xc7];
+/// `READ_AGAIN`, and the ways that go through `arch_a64::displaced_probe`: loads that share a
+/// probe, a vector's, a stack run.
+const READS_AGAIN: [&[u8]; 4] = [
+    &READ_AGAIN,
+    // mov rcx, [rdi]; mov rax, [rdi+8]; mov rdx, [rdi+16]
+    &[
+        0x48, 0x8b, 0x0f, 0x48, 0x8b, 0x47, 0x08, 0x48, 0x8b, 0x57, 0x10,
+    ],
+    // movdqu xmm0, [rdi]; movq rcx, xmm0
+    &[0xf3, 0x0f, 0x6f, 0x07, 0x66, 0x48, 0x0f, 0x7e, 0xc1],
+    // mov rsp, rdi; pop rcx; pop rax; pop rdx
+    &[0x48, 0x89, 0xfc, 0x59, 0x58, 0x5a],
+];
+/// The same for stores to `VA`.
+const WRITES: [&[u8]; 4] = [
+    &WRITE_VA,
+    // mov rcx, [rdi]; mov [rdi+8], rcx; mov [rdi+16], rcx
+    &[
+        0x48, 0x8b, 0x0f, 0x48, 0x89, 0x4f, 0x08, 0x48, 0x89, 0x4f, 0x10,
+    ],
+    // movups [rdi], xmm0
+    &[0x0f, 0x11, 0x07],
+    // lea rsp, [rdi+24]; push rcx; push rcx; push rcx
+    &[0x48, 0x8d, 0x67, 0x18, 0x51, 0x51, 0x51],
+];
 /// mov [rdi], rcx
 const WRITE_VA: [u8; 3] = [0x48, 0x89, 0x0f];
 const PF_PRESENT: u32 = 1;
@@ -364,8 +393,10 @@ fn program(code: &[&[u8]], flags: u64, jit: bool) -> Option<(Harness, PageTables
     h.write_u64(PA, OLD_VALUE);
     h.write_u64(NEW_PA, NEW_VALUE);
     h.cpu.gpr[RDI] = VA;
+    h.cpu.gpr[R8] = VA;
     h.cpu.gpr[RSI] = RIVAL;
     h.cpu.gpr[RSP] = LOW_PAGE + PAGE;
+    h.cpu.cr4 |= CR4_OSFXSR;
     (!jit || h.enable_jit()).then_some((h, tables))
 }
 
@@ -425,9 +456,12 @@ fn every_flushing_instruction_reaches_a_displaced_page() {
         ),
         ("cr0.wp", &TO_CR0, |cpu| cpu.cr0 ^ CR0_WP, FULL, true),
     ];
+    let runs = cases
+        .iter()
+        .flat_map(|case| READS_AGAIN.map(|read| (*case, read)));
     for jit in [false, true] {
-        for (name, flush, operand, flags, flushed) in cases {
-            let code: [&[u8]; 5] = [&READ_IN_TURNS, &WRITE_ENTRY, flush, &READ_AGAIN, &[HLT]];
+        for ((name, flush, operand, flags, flushed), read) in runs.clone() {
+            let code: [&[u8]; 5] = [&READ_IN_TURNS, &WRITE_ENTRY, flush, read, &[HLT]];
             let Some((mut h, mut tables)) = program(&code, flags, jit) else {
                 continue;
             };
@@ -442,7 +476,7 @@ fn every_flushing_instruction_reaches_a_displaced_page() {
             h.cpu.gpr[RAX] = operand(&mut h.cpu);
             h.run_to_halt();
             let expected = if flushed { NEW_VALUE } else { OLD_VALUE };
-            assert_eq!(h.cpu.gpr[RCX], expected, "{name}, jit {jit}");
+            assert_eq!(h.cpu.gpr[RCX], expected, "{name}, {read:02x?}, jit {jit}");
         }
     }
 }
@@ -450,18 +484,131 @@ fn every_flushing_instruction_reaches_a_displaced_page() {
 /// Stores the kernel made with CR0.WP clear must not leave a write right behind for when it is set.
 #[test]
 fn setting_write_protect_takes_a_displaced_write_right() {
-    /// mov [rdi], rcx; mov [rsi], rcx; mov cr0, rax; mov [rdi], rcx; hlt
-    const CODE: [u8; 13] = [
-        0x48, 0x89, 0x0f, 0x48, 0x89, 0x0e, 0x0f, 0x22, 0xc0, 0x48, 0x89, 0x0f, 0xf4,
-    ];
-    for jit in [false, true] {
-        let Some((mut h, _tables)) = program(&[&CODE], PTE_P, jit) else {
+    /// mov [rdi], rcx; mov [rsi], rcx; mov cr0, rax
+    const SETUP: [u8; 9] = [0x48, 0x89, 0x0f, 0x48, 0x89, 0x0e, 0x0f, 0x22, 0xc0];
+    for (jit, write) in [false, true]
+        .map(|jit| WRITES.map(|write| (jit, write)))
+        .concat()
+    {
+        let Some((mut h, _tables)) = program(&[&SETUP, write, &[HLT]], PTE_P, jit) else {
             continue;
         };
         h.cpu.gpr[RAX] = h.cpu.cr0 | CR0_WP;
         h.cpu.cr0 &= !CR0_WP;
         let stop = h.run(100);
-        assert_eq!(stop, page_fault(PF_PRESENT | PF_WRITE), "jit {jit}");
+        assert_eq!(
+            stop,
+            page_fault(PF_PRESENT | PF_WRITE),
+            "{write:02x?}, jit {jit}"
+        );
+    }
+}
+
+/// A page only read so far has a displaced entry that lets no store through: each store finds the
+/// right by a walk, and a page without it faults.
+#[test]
+fn a_displaced_page_that_was_only_read_takes_no_store() {
+    for (jit, write) in [false, true]
+        .map(|jit| WRITES.map(|write| (jit, write)))
+        .concat()
+    {
+        for (flags, expected) in [
+            (PTE_P, page_fault(PF_PRESENT | PF_WRITE)),
+            (PTE_P | PTE_W, Stop::Halted),
+        ] {
+            let code: [&[u8]; 4] = [&READ_IN_TURNS, &NEW_PROBE, write, &[HLT]];
+            let Some((mut h, tables)) = program(&code, flags, jit) else {
+                continue;
+            };
+            h.cpu.cr0 |= CR0_WP;
+            let stop = h.run(100);
+            assert_eq!(stop, expected, "{write:02x?}, jit {jit}");
+            let entry = h.read_u64(tables.entry_address(&h.cpu, VA, 0));
+            let dirty = entry & PTE_D != 0;
+            assert_eq!(dirty, stop == Stop::Halted, "{write:02x?}, jit {jit}");
+        }
+    }
+}
+
+/// A range that starts in a displaced page and ends in the next one, which is elsewhere in memory,
+/// is no hit, though the entry has the page of its first byte.
+#[test]
+fn a_range_that_leaves_a_displaced_page_is_no_hit() {
+    const NEXT_PA: u64 = SCRATCH + 11 * PAGE;
+    /// What follows the page in physical memory, which the guest must not reach.
+    const UNRELATED: u64 = 0xbad;
+    const BEFORE_END: u64 = PAGE - 8;
+    let values = [OLD_VALUE, NEW_VALUE, 0x3333];
+    let places = [PA + BEFORE_END, NEXT_PA, NEXT_PA + 8];
+    let reads: [&[u8]; 3] = [
+        // mov rcx, [rdi]; mov rax, [rdi+8]; mov rdx, [rdi+16]
+        &[
+            0x48, 0x8b, 0x0f, 0x48, 0x8b, 0x47, 0x08, 0x48, 0x8b, 0x57, 0x10,
+        ],
+        // movdqu xmm0, [rdi]; movq rcx, xmm0; pshufd xmm0, xmm0, 0xee; movq rax, xmm0; mov rdx, [rdi+16]
+        &[
+            0xf3, 0x0f, 0x6f, 0x07, 0x66, 0x48, 0x0f, 0x7e, 0xc1, 0x66, 0x0f, 0x70, 0xc0, 0xee,
+            0x66, 0x48, 0x0f, 0x7e, 0xc0, 0x48, 0x8b, 0x57, 0x10,
+        ],
+        // mov rsp, rdi; pop rcx; pop rax; pop rdx
+        &[0x48, 0x89, 0xfc, 0x59, 0x58, 0x5a],
+    ];
+    let writes: [&[u8]; 3] = [
+        // mov [rdi], rcx; mov [rdi+8], rax; mov [rdi+16], rdx
+        &[
+            0x48, 0x89, 0x0f, 0x48, 0x89, 0x47, 0x08, 0x48, 0x89, 0x57, 0x10,
+        ],
+        // movq xmm0, rcx; movq xmm1, rax; punpcklqdq xmm0, xmm1; movdqu [rdi], xmm0; mov [rdi+16], rdx
+        &[
+            0x66, 0x48, 0x0f, 0x6e, 0xc1, 0x66, 0x48, 0x0f, 0x6e, 0xc8, 0x66, 0x0f, 0x6c, 0xc1,
+            0xf3, 0x0f, 0x7f, 0x07, 0x48, 0x89, 0x57, 0x10,
+        ],
+        // lea rsp, [rdi+24]; push rdx; push rax; push rcx
+        &[0x48, 0x8d, 0x67, 0x18, 0x52, 0x50, 0x51],
+    ];
+    for jit in [false, true] {
+        for (stores, access) in reads
+            .map(|read| (false, read))
+            .into_iter()
+            .chain(writes.map(|write| (true, write)))
+        {
+            // The first two touch `VA` and `RIVAL` only: one mov each, a store for the store's
+            // rights.
+            let warm: &[u8] = if stores {
+                &[0x48, 0x89, 0x0f, 0x48, 0x89, 0x0e]
+            } else {
+                &READ_IN_TURNS
+            };
+            let Some((mut h, mut tables)) = program(&[warm, &NEW_PROBE, access, &[HLT]], FULL, jit)
+            else {
+                continue;
+            };
+            tables.map_4k(&mut h.cpu, VA + PAGE, NEXT_PA, FULL);
+            h.cpu.gpr[RDI] = VA + BEFORE_END;
+            h.cpu.gpr[R8] = VA + BEFORE_END;
+            h.write_u64(PA + PAGE, UNRELATED);
+            h.write_u64(PA + PAGE + 8, UNRELATED);
+            let registers = [RCX, RAX, RDX];
+            for ((value, place), register) in values.into_iter().zip(places).zip(registers) {
+                if stores {
+                    h.cpu.gpr[register] = value;
+                } else {
+                    h.write_u64(place, value);
+                }
+            }
+            h.run_to_halt();
+            assert_eq!(
+                registers.map(|register| h.cpu.gpr[register]),
+                values,
+                "{access:02x?}, jit {jit}"
+            );
+            assert_eq!(
+                places.map(|place| h.read_u64(place)),
+                values,
+                "{access:02x?}, jit {jit}"
+            );
+            assert_eq!(h.read_u64(PA + PAGE), UNRELATED, "{access:02x?}, jit {jit}");
+        }
     }
 }
 

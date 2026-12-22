@@ -67,6 +67,8 @@ pub(crate) fn check_host_float_mode(_cpu: &Cpu) {
 /// `rip` is set first because `Cpu::exec` computes the next rip from `cpu.rip`; on success exec
 /// leaves `cpu.rip` at the next instruction (or the branch target), so the caller stores nothing.
 pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u64 {
+    #[cfg(test)]
+    SLOW_ACCESSES.set(SLOW_ACCESSES.get() + 1);
     check_host_float_mode(cpu);
     cpu.rip = rip;
     if let Some(histogram) = cpu.helper_histogram.as_mut() {
@@ -253,7 +255,8 @@ pub(crate) extern "C" fn helper_sti(cpu: &mut Cpu, ends_block: u64) -> u64 {
 
 #[cfg(test)]
 std::thread_local! {
-    /// How often this thread's generated code came to Rust for a memory access.
+    /// How often this thread's generated code came to Rust for a memory access, or for an
+    /// instruction it left to the interpreter.
     pub(crate) static SLOW_ACCESSES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 

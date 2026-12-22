@@ -707,8 +707,22 @@ fn eight_pages_sharing_one_tlb_slot_are_accessed_round_robin() {
 /// `arch_a64::displaced_access`. Aligned, misaligned and across pages, ordered too.
 #[test]
 fn pages_of_one_slot_used_in_turns_agree_at_every_width() {
+    check_turns(&TURNS_AT_EVERY_WIDTH);
+}
+
+/// Loads and stores that share a probe, vectors and a stack run, whose misses go through
+/// `arch_a64::displaced_probe`.
+#[test]
+fn pages_of_one_slot_used_in_turns_agree_behind_shared_probes() {
+    check_turns(&TURNS_BEHIND_SHARED_PROBES);
+}
+
+#[track_caller]
+fn check_turns(code: &[u8]) {
     for ordered in [false, true] {
-        for offset in [0x100, 0x101, 0xfe4, 0xfe7, 0xffd] {
+        for offset in [
+            0x100, 0x101, 0x104, 0xfb8, 0xfc0, 0xfd0, 0xfe4, 0xfe7, 0xff8, 0xffd,
+        ] {
             let setup = |harness: &mut Harness| {
                 conflict_window_setup(harness);
                 // Every byte negative and unlike its neighbours, for the sign extensions.
@@ -720,11 +734,13 @@ fn pages_of_one_slot_used_in_turns_agree_at_every_width() {
                 }
                 harness.cpu.gpr[RSI] = CONFLICT_WINDOW + offset;
                 harness.cpu.gpr[RDI] = CONFLICT_WINDOW + TLB_SLOT_STRIDE + offset;
-                harness.cpu.gpr[RSP] = CONFLICT_WINDOW + 2 * TLB_SLOT_STRIDE + 0x800;
+                // The offsets near the page's end put the pushes across it too.
+                harness.cpu.gpr[RSP] = CONFLICT_WINDOW + 2 * TLB_SLOT_STRIDE + (offset | 0x10);
+                harness.cpu.cr4 |= crate::cpu::sys::CR4_OSFXSR;
                 harness.cpu.ordered_memory = ordered;
             };
             let run = |jit: bool| {
-                let mut harness = Harness::new(&TURNS_AT_EVERY_WIDTH);
+                let mut harness = Harness::new(code);
                 setup(&mut harness);
                 if jit {
                     if !harness.enable_jit() {
@@ -1161,8 +1177,34 @@ const TURNS_AT_EVERY_WIDTH: [u8; 108] = [
     0x4c, 0x01, 0xf3, 0x4c, 0x01, 0xfb, 0x41, 0xff, 0xc9, 0x75, 0x9b, 0xf4,
 ];
 
-/// The aarch64 thunks serve a displaced page themselves (`arch_a64::displaced_access`): Rust sees
-/// the walks that fill the entries and one access in `TLB_DISPLACED_HITS_PER_SWAP`, no more.
+// mov r9d, 100
+// 1:
+// mov rax, [rsi]; mov rcx, [rsi+8]; add rbx, [rsi+16]
+// mov [rdi], rax; mov [rdi+8], ecx; add [rdi+16], rbx
+// movups xmm0, [rsi+32]; paddq xmm1, xmm0
+// movups [rdi+32], xmm1; movups xmm2, [rdi+40]
+// pxor xmm3, xmm2; movups [rsi+48], xmm3
+// movsd xmm4, [rdi+64]; movq [rsi+64], xmm4
+// push rax; push rbx; push rcx
+// mov r10, [rsi+24]; mov r11, [rdi+24]
+// pop r12; pop r13; pop r14
+// add rbx, r10; add rbx, r11; add rbx, r12; add rbx, r13; add rbx, r14
+// dec r9d
+// jnz 1b
+// hlt
+const TURNS_BEHIND_SHARED_PROBES: [u8; 99] = [
+    0x41, 0xb9, 0x64, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x06, 0x48, 0x8b, 0x4e, 0x08, 0x48, 0x03, 0x5e,
+    0x10, 0x48, 0x89, 0x07, 0x89, 0x4f, 0x08, 0x48, 0x01, 0x5f, 0x10, 0x0f, 0x10, 0x46, 0x20, 0x66,
+    0x0f, 0xd4, 0xc8, 0x0f, 0x11, 0x4f, 0x20, 0x0f, 0x10, 0x57, 0x28, 0x66, 0x0f, 0xef, 0xda, 0x0f,
+    0x11, 0x5e, 0x30, 0xf2, 0x0f, 0x10, 0x67, 0x40, 0x66, 0x0f, 0xd6, 0x66, 0x40, 0x50, 0x53, 0x51,
+    0x4c, 0x8b, 0x56, 0x18, 0x4c, 0x8b, 0x5f, 0x18, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x4c, 0x01,
+    0xd3, 0x4c, 0x01, 0xdb, 0x4c, 0x01, 0xe3, 0x4c, 0x01, 0xeb, 0x4c, 0x01, 0xf3, 0x41, 0xff, 0xc9,
+    0x75, 0xa4, 0xf4,
+];
+
+/// Generated code serves a displaced page itself on aarch64 (`arch_a64::displaced_access` for one
+/// access, `arch_a64::displaced_probe` for a probe that several share or a vector's): Rust sees
+/// the walks that fill the entries and one probe in `TLB_DISPLACED_HITS_PER_SWAP`, no more.
 #[cfg(all(feature = "jit", target_arch = "aarch64"))]
 #[test]
 fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
@@ -1170,7 +1212,7 @@ fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
     const ITERATIONS: u64 = 3200;
     /// xchg rsi, rdi; dec edx; jnz to the start of the loop
     const TURN: [u8; 5] = [0x48, 0x87, 0xfe, 0xff, 0xca];
-    let accesses: [(&str, &[u8]); 9] = [
+    let accesses: [(&str, &[u8]); 16] = [
         ("load 1", &[0x8a, 0x07]),
         ("load 2", &[0x66, 0x8b, 0x07]),
         ("load 4", &[0x8b, 0x07]),
@@ -1180,6 +1222,30 @@ fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
         ("store 8", &[0x48, 0x89, 0x07]),
         ("push", &[0x48, 0x89, 0xfc, 0x50]),
         ("pop", &[0x48, 0x89, 0xfc, 0x58]),
+        // movaps xmm0, [rdi]; movups xmm0, [rdi+4]; movaps [rdi], xmm0; paddd xmm0, [rdi]
+        ("vector load", &[0x0f, 0x28, 0x07]),
+        ("unaligned vector load", &[0x0f, 0x10, 0x47, 0x04]),
+        ("vector store", &[0x0f, 0x29, 0x07]),
+        ("vector operand", &[0x66, 0x0f, 0xfe, 0x07]),
+        // mov rax, [rdi]; mov rcx, [rdi+8]; mov rbx, [rdi+16]
+        (
+            "loads that share a probe",
+            &[
+                0x48, 0x8b, 0x07, 0x48, 0x8b, 0x4f, 0x08, 0x48, 0x8b, 0x5f, 0x10,
+            ],
+        ),
+        // mov [rdi], rax; mov [rdi+8], rcx; mov rbx, [rdi+16]
+        (
+            "stores that share a probe",
+            &[
+                0x48, 0x89, 0x07, 0x48, 0x89, 0x4f, 0x08, 0x48, 0x8b, 0x5f, 0x10,
+            ],
+        ),
+        // mov rsp, rdi; push rax; push rbx; push rcx; pop rcx; pop rbx; pop rax
+        (
+            "stack run",
+            &[0x48, 0x89, 0xfc, 0x50, 0x53, 0x51, 0x59, 0x5b, 0x58],
+        ),
     ];
     for (name, access) in accesses {
         let mut code = [access, &TURN].concat();
@@ -1192,6 +1258,7 @@ fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
         harness.cpu.gpr[RSI] = CONFLICT_WINDOW + 0x100;
         harness.cpu.gpr[RDI] = CONFLICT_WINDOW + TLB_SLOT_STRIDE + 0x100;
         harness.cpu.gpr[RDX] = ITERATIONS;
+        harness.cpu.cr4 |= crate::cpu::sys::CR4_OSFXSR;
         SLOW_ACCESSES.set(0);
         harness.run_to_halt();
         let in_rust = SLOW_ACCESSES.get();

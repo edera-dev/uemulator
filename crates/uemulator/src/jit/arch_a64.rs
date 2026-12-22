@@ -369,6 +369,9 @@ pub(crate) fn prologue(base: u64) -> Prologue {
                 disarm,
             )
         }),
+        displaced_probe: [false, true].map(|stores| {
+            core::array::from_fn(|shift| displaced_probe(&mut asm, stores, 1 << shift))
+        }),
     };
     asm.finish();
     Prologue {
@@ -1053,10 +1056,6 @@ fn extend_result(asm: &mut Asm, access: Access, from: u32) {
 /// entries. The thunks do not know whether the block orders its
 /// accesses, so these always are (`ldar`, `stlr`), which wants them aligned.
 fn displaced_access(asm: &mut Asm, access: Access) {
-    const TLB_ENTRY_SHIFT: u32 = core::mem::size_of::<TlbEntry>().trailing_zeros();
-    const DISPLACED_PAGES: u32 = (TLB_DISPLACED_OFFSET >> 12) as u32;
-    const _: () = assert!(TLB_DISPLACED_OFFSET.is_multiple_of(1 << 12) && DISPLACED_PAGES < 4096);
-    const HITS_LEFT: u32 = offset_of!(Cpu, tlb_displaced_hits_left) as u32;
     let (tag, addend, scratch) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
     let (size, stores) = match access {
         Access::Load { size, .. } => (size, false),
@@ -1065,16 +1064,7 @@ fn displaced_access(asm: &mut Asm, access: Access) {
         Access::StoreStack { size } => (size, true),
     };
     let miss = asm.label();
-    asm.ubfx(
-        tag,
-        ADDRESS,
-        PAGE_SHIFT,
-        TLB_ENTRIES_PER_MODE.trailing_zeros(),
-        true,
-    );
-    asm.add_lsl(tag, TLB_BASE, tag, TLB_ENTRY_SHIFT);
-    asm.add_imm_lsl12(tag, tag, DISPLACED_PAGES);
-    asm.ldp_off(tag, addend, tag, 0);
+    load_displaced_entry(asm, tag, addend, ADDRESS);
     // An aligned access is all in one page, so its start is enough.
     if stores {
         let encodable = asm.and_imm(scratch, ADDRESS, !PAGE_OFFSET_MASK, true);
@@ -1090,10 +1080,7 @@ fn displaced_access(asm: &mut Asm, access: Access) {
         assert!(encodable);
         asm.cbnz(scratch, miss, true);
     }
-    asm.ldr(scratch, CPU, HITS_LEFT);
-    asm.sub_imm(scratch, scratch, 1, true);
-    asm.cbz(scratch, miss, true);
-    asm.str(scratch, CPU, HITS_LEFT);
+    count_displaced_hit(asm, scratch, miss);
     asm.add(addend, addend, ADDRESS, true);
     if stores {
         asm.stlr(VALUE, addend, size);
@@ -1103,6 +1090,65 @@ fn displaced_access(asm: &mut Asm, access: Access) {
     }
     asm.ret();
     asm.bind(miss);
+}
+
+/// `tag` and `addend` = the displaced entry of the slot of the address in `address`, which may be
+/// `tag`.
+fn load_displaced_entry(asm: &mut Asm, tag: u32, addend: u32, address: u32) {
+    const TLB_ENTRY_SHIFT: u32 = core::mem::size_of::<TlbEntry>().trailing_zeros();
+    const DISPLACED_PAGES: u32 = (TLB_DISPLACED_OFFSET >> 12) as u32;
+    const _: () = assert!(TLB_DISPLACED_OFFSET.is_multiple_of(1 << 12) && DISPLACED_PAGES < 4096);
+    asm.ubfx(
+        tag,
+        address,
+        PAGE_SHIFT,
+        TLB_ENTRIES_PER_MODE.trailing_zeros(),
+        true,
+    );
+    asm.add_lsl(tag, TLB_BASE, tag, TLB_ENTRY_SHIFT);
+    asm.add_imm_lsl12(tag, tag, DISPLACED_PAGES);
+    asm.ldp_off(tag, addend, tag, 0);
+}
+
+/// Branches to `swap`, for Rust to swap the slot's entries, when this hit is the
+/// `TLB_DISPLACED_HITS_PER_SWAP`th.
+fn count_displaced_hit(asm: &mut Asm, scratch: u32, swap: a64::Label) {
+    const HITS_LEFT: u32 = offset_of!(Cpu, tlb_displaced_hits_left) as u32;
+    asm.ldr(scratch, CPU, HITS_LEFT);
+    asm.sub_imm(scratch, scratch, 1, true);
+    asm.cbz(scratch, swap, true);
+    asm.str(scratch, CPU, HITS_LEFT);
+}
+
+/// The lookup of `Gen::probe_page` in the slot's displaced entry, for a probe that missed the
+/// other one. In: the address whose slot it is in `SCRATCH_A`, and in `SCRATCH_C` the one the tag
+/// must name the page of, a multiple of `alignment`. Out: zero in `SCRATCH_C` and the addend in
+/// `SCRATCH_B`, or anything else in `SCRATCH_C`. Touches nothing but these and the link register.
+///
+/// Unlike a hit, a swap that is due is a miss: the accesses then go through a thunk or the
+/// interpreter, which reach `Cpu::displaced_hit`.
+fn displaced_probe(asm: &mut Asm, stores: bool, alignment: u64) -> Stub {
+    let (tag, addend, page) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
+    let compared_bits = !PAGE_OFFSET_MASK | (alignment - 1);
+    let start = asm.here();
+    let (miss, swap) = (asm.label(), asm.label());
+    load_displaced_entry(asm, tag, addend, tag);
+    // A read ignores the tag's rights bits, a write wants them clear.
+    if stores {
+        assert!(asm.and_imm(page, page, compared_bits, true));
+        asm.eor(page, tag, page, true);
+    } else {
+        asm.eor(page, tag, page, true);
+        assert!(asm.and_imm(page, page, compared_bits, true));
+    }
+    asm.cbnz(page, miss, true);
+    count_displaced_hit(asm, tag, swap);
+    asm.bind(miss);
+    asm.ret();
+    asm.bind(swap);
+    asm.mov_imm(page, 1);
+    asm.ret();
+    Stub(start)
 }
 
 /// Registers of the chain stub's calling convention (see `Gen::chain_exit`): the block
@@ -1443,6 +1489,8 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     symbols.push(addrs.arm_float.address());
     symbols.push(addrs.load_stack[stack_slot_index(4)].address());
     symbols.push(addrs.store_stack[stack_slot_index(4)].address());
+    let displaced_probes = addrs.displaced_probe.iter().flatten();
+    symbols.extend(displaced_probes.map(|stub| stub.address()));
     symbols
 }
 
