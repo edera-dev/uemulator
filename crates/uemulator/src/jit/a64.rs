@@ -354,6 +354,11 @@ pub(crate) fn encode_bitmask(val: u64, is64: bool) -> Option<u32> {
     Some((n << 12) | (immr << 6) | (size_prefixed_imms & 0x3f))
 }
 
+/// Whether `value` is an immediate of the logic instructions at this width.
+pub(super) fn is_bitmask_immediate(value: u64, is64: bool) -> bool {
+    encode_bitmask(value, is64).is_some()
+}
+
 impl Asm {
     /// What the instructions emitted until `leave_role` are for (`jit/profile.rs`).
     #[cfg(jit_profile)]
@@ -871,6 +876,20 @@ impl Asm {
         self.addsub_imm(0x7100_0000, rd, rn, imm, is64);
     }
 
+    /// `adds` or `subs rd, rn, #imm`, the 12-bit immediate shifted left by 12 or not.
+    pub fn add_sub_flags_imm(
+        &mut self,
+        subtract: bool,
+        rd: u32,
+        rn: u32,
+        imm: u32,
+        shifted_by_12: bool,
+        is64: bool,
+    ) {
+        let op = if subtract { 0x7100_0000 } else { 0x3100_0000 };
+        self.addsub_imm(op | (shifted_by_12 as u32) << 22, rd, rn, imm, is64);
+    }
+
     fn reg3(&mut self, op: u32, rd: u32, rn: u32, rm: u32, is64: bool) {
         let sf = if is64 { SF } else { 0 };
         self.put(
@@ -910,6 +929,34 @@ impl Asm {
     }
     pub fn eor(&mut self, rd: u32, rn: u32, rm: u32, is64: bool) {
         self.reg3(0x4a00_0000, rd, rn, rm, is64);
+    }
+    /// `rd = rn & !rm`.
+    pub fn bic(&mut self, rd: u32, rn: u32, rm: u32, is64: bool) {
+        self.reg3(0x0a20_0000, rd, rn, rm, is64);
+    }
+    /// `bic` that sets N and Z from the result and clears C and V.
+    pub fn bics(&mut self, rd: u32, rn: u32, rm: u32, is64: bool) {
+        self.reg3(0x6a20_0000, rd, rn, rm, is64);
+    }
+    /// `orn rd, xzr, rm`: rd = !rm.
+    pub fn mvn(&mut self, rd: u32, rm: u32, is64: bool) {
+        self.reg3(0x2a20_0000, rd, XZR, rm, is64);
+    }
+    /// Full 64-bit products of two W registers, zero- and sign-extended.
+    pub fn umull(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.reg3(0x9ba0_7c00, rd, rn, rm, false);
+    }
+    pub fn smull(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.reg3(0x9b20_7c00, rd, rn, rm, false);
+    }
+    /// 64-bit `cmp rn, rm, asr #63`: rn against the sign of rm.
+    pub fn cmp_sign(&mut self, rn: u32, rm: u32) {
+        const ASR: u32 = 2 << 22;
+        self.reg3(0x6b00_0000 | ASR | 63 << IMM6_SHIFT, XZR, rn, rm, true);
+    }
+    /// `cmp xn, wm, sxtw`.
+    pub fn cmp_sxtw(&mut self, rn: u32, rm: u32) {
+        self.reg3(0x6b20_c000, XZR, rn, rm, true);
     }
     /// High 64 bits of the signed 128-bit product.
     pub fn smulh(&mut self, rd: u32, rn: u32, rm: u32) {
@@ -1036,6 +1083,16 @@ impl Asm {
         self.logic_imm(0x1200_0000, rd, rn, imm, is64)
     }
 
+    /// The other bitmask-immediate operations; see `logic_imm` for the meaning of the result.
+    #[must_use]
+    pub fn ands_imm(&mut self, rd: u32, rn: u32, imm: u64, is64: bool) -> bool {
+        self.logic_imm(0x7200_0000, rd, rn, imm, is64)
+    }
+    #[must_use]
+    pub fn eor_imm(&mut self, rd: u32, rn: u32, imm: u64, is64: bool) -> bool {
+        self.logic_imm(0x5200_0000, rd, rn, imm, is64)
+    }
+
     /// `tst rn, #imm`: NZCV from `rn & imm`, `imm` being a valid bitmask immediate.
     pub fn tst_imm(&mut self, rn: u32, imm: u64, is64: bool) {
         assert!(self.logic_imm(0x7200_0000, XZR, rn, imm, is64));
@@ -1128,6 +1185,14 @@ impl Asm {
     pub fn bfi(&mut self, rd: u32, rn: u32, lsb: u32, width: u32, is64: bool) {
         let last_bit = if is64 { XREG_BITS - 1 } else { WREG_BITS - 1 };
         self.bfm(rd, rn, (last_bit + 1 - lsb) & last_bit, width - 1, is64);
+    }
+
+    /// `csinv rd, xzr, xzr, !cond`: rd = cond ? -1 : 0.
+    pub fn csetm(&mut self, rd: u32, cond: u32) {
+        self.put(
+            0xda9f_03e0 | ((cond ^ 1) << COND_SHIFT) | rd,
+            Writes::Gp(rd),
+        );
     }
 
     /// `bfxil rd, rn, #lsb, #width`: the field of `rn` at `lsb` into the low bits of `rd`, keeping

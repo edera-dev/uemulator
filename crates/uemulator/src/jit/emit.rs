@@ -1347,7 +1347,47 @@ impl PendingFlags {
 #[derive(Clone, Copy)]
 enum InPlaceOperand {
     Register(u32),
-    Imm12(u32),
+    /// Of add, sub or cmp: `add_sub_immediate`.
+    AddSub(AddSubImmediate),
+    /// Of the logic instructions: a bitmask immediate.
+    Bitmask(u64),
+}
+
+/// A constant as the 12-bit immediate of an `adds` or `subs`.
+#[derive(Clone, Copy)]
+struct AddSubImmediate {
+    /// The negated constant is encoded, for the opposite instruction. `subs rd, rn, #n` adds
+    /// `!n` and one, so for a nonzero n it leaves the same carry and overflow as the `adds` of
+    /// `-n` it stands for, and the other way round.
+    negated: bool,
+    imm12: u32,
+    shifted_by_12: bool,
+}
+
+/// `constant`, truncated to the width, in the form `adds` and `subs` take, if it has one.
+fn add_sub_immediate(constant: u64, is64: bool) -> Option<AddSubImmediate> {
+    const LIMIT: u64 = IMM12_LIMIT as u64;
+    let negative = if is64 {
+        constant.wrapping_neg()
+    } else {
+        (constant as u32).wrapping_neg() as u64
+    };
+    [(false, constant), (true, negative)]
+        .into_iter()
+        .find_map(|(negated, value)| {
+            if value < LIMIT {
+                Some((negated, value, false))
+            } else if value < LIMIT * LIMIT && value.is_multiple_of(LIMIT) {
+                Some((negated, value / LIMIT, true))
+            } else {
+                None
+            }
+        })
+        .map(|(negated, imm12, shifted_by_12)| AddSubImmediate {
+            negated,
+            imm12: imm12 as u32,
+            shifted_by_12,
+        })
 }
 
 /// The pinned host register of a register destination that is not a high byte.
@@ -3096,12 +3136,6 @@ impl<'a> Gen<'a> {
         self.store_access_with(VALUE, 8, insn_index, rip, true, false);
     }
 
-    /// `mem_store` for a read-modify-write instruction: x0 (result) and x1 (second operand) are
-    /// still wanted afterwards to record the flags, so a slow-path store keeps them.
-    fn mem_store_keeping_operands(&mut self, size: u8, insn_index: u32, rip: u64) {
-        self.store_access_with(VALUE, size, insn_index, rip, false, true);
-    }
-
     fn store_access_with(
         &mut self,
         value: u32,
@@ -4688,6 +4722,17 @@ impl<'a> Gen<'a> {
     /// cleared), and `inc`/`dec` take their carry-in from the materialised flags, not from the
     /// previous `lazy_src` (`diff_flags` checks all consumers).
     fn store_lazy(&mut self, lazy_op: LazyFlagsOp, operand_size: u8) {
+        self.store_lazy_from(lazy_op, operand_size, 0, 1);
+    }
+
+    /// `store_lazy` with the result and the second operand in any registers but `SCRATCH_B`.
+    fn store_lazy_from(
+        &mut self,
+        lazy_op: LazyFlagsOp,
+        operand_size: u8,
+        result: u32,
+        source: u32,
+    ) {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::FlagRecord);
         // A deferred record of an earlier instruction is replaced as a whole.
@@ -4697,14 +4742,18 @@ impl<'a> Gen<'a> {
             (lazy_op as u32 | (operand_size as u32) << LAZY_SIZE_SHIFT) as u64,
         );
         self.asm.strh(SCRATCH_B, CPU, LAZY_OP_OFFSET);
-        self.asm.str(0, CPU, LAZY_DST_OFFSET);
-        self.asm.str(1, CPU, LAZY_SRC_OFFSET);
+        self.asm.str(result, CPU, LAZY_DST_OFFSET);
+        self.asm.str(source, CPU, LAZY_SRC_OFFSET);
         #[cfg(jit_profile)]
         self.asm.leave_role(outer);
     }
 
     /// `store_lazy` for an instruction whose result the host NZCV flags also mirror.
     fn store_lazy_op(&mut self, kind: FlagKind, operand_size: u8) {
+        self.store_lazy_op_from(kind, operand_size, 0, 1);
+    }
+
+    fn store_lazy_op_from(&mut self, kind: FlagKind, operand_size: u8, result: u32, source: u32) {
         let lazy_op = match kind {
             FlagKind::Add => LazyFlagsOp::Add,
             FlagKind::Sub => LazyFlagsOp::Sub,
@@ -4730,7 +4779,7 @@ impl<'a> Gen<'a> {
                 source,
             });
         } else {
-            self.store_lazy(lazy_op, operand_size);
+            self.store_lazy_from(lazy_op, operand_size, result, source);
             if matches!(kind, FlagKind::Adc | FlagKind::Sbb) {
                 // The carry-in, which `Gen::alu` parked in `SAVED_EXTRA`.
                 self.asm.str(SAVED_EXTRA, CPU, LAZY_SRC2_OFFSET);
@@ -5000,6 +5049,9 @@ impl<'a> Gen<'a> {
         if !carry_in && self.alu_in_place(alu_op, dst, src, size) {
             return false;
         }
+        if !carry_in && size >= 4 {
+            return self.alu_wide(insn, alu_op, dst, src, size, next_rip, insn_index, rip);
+        }
         if carry_in && self.live.is_none() {
             self.carry_from_lazy_record();
         }
@@ -5120,13 +5172,98 @@ impl<'a> Gen<'a> {
         stored
     }
 
+    /// `alu` for the other 32- and 64-bit instructions without a carry-in: one operand is in
+    /// memory, or a register is not pinned, or the record cannot be deferred. Pinned registers
+    /// are still operated on in place.
+    #[allow(clippy::too_many_arguments)]
+    fn alu_wide(
+        &mut self,
+        insn: &Insn,
+        alu_op: u8,
+        dst: Dst,
+        src: Src,
+        size: u8,
+        next_rip: u64,
+        insn_index: u32,
+        rip: u64,
+    ) -> bool {
+        let is64 = size == 8;
+        let memory = match (dst, src) {
+            (Dst::Mem, _) => Some(0),
+            (_, Src::Mem) => Some(1),
+            _ => None,
+        };
+        // First, because its slow path clobbers every scratch register.
+        if let Some(loaded) = memory {
+            self.load_operand(insn, next_rip, loaded, size, insn_index, rip);
+        }
+        let first = match dst {
+            Dst::Reg(reg, _) => self.gpr_source(reg, 0),
+            Dst::Mem => 0,
+        };
+        let mut second = match src {
+            Src::Reg(reg, _) => self.gpr_source(reg, 1),
+            Src::Imm(immediate) => self.immediate_source(immediate, 1),
+            Src::Mem => 1,
+        };
+        let keeps_result = !matches!(alu_op, ALU_CMP | ALU_TEST);
+        let result = match dst {
+            Dst::Reg(reg, _) if keeps_result => {
+                // Nothing can fault any more, and the new record replaces the old one.
+                self.pending_flags = None;
+                pinned_host(reg).unwrap_or(0)
+            }
+            _ => 0,
+        };
+        if second == result {
+            // `add r, r`: the record needs the old value.
+            self.asm.mov(1, second);
+            second = 1;
+        }
+        let same_register = matches!((dst, src), (Dst::Reg(a, _), Src::Reg(b, _)) if a == b);
+        self.asm.write_pinned(|asm| match alu_op {
+            ALU_ADD => asm.adds(result, first, second, is64),
+            ALU_SUB | ALU_CMP => asm.subs(result, first, second, is64),
+            ALU_AND | ALU_TEST => asm.ands(result, first, second, is64),
+            // The zeroing idiom: see `alu`.
+            ALU_XOR if same_register => asm.ands(result, XZR, XZR, is64),
+            _ => {
+                // These set no flags.
+                if alu_op == ALU_OR {
+                    asm.orr(result, first, second, is64);
+                } else {
+                    asm.eor(result, first, second, is64);
+                }
+                asm.tst(result, result, is64);
+            }
+        });
+        let kind = match alu_op {
+            ALU_ADD => FlagKind::Add,
+            ALU_SUB | ALU_CMP => FlagKind::Sub,
+            _ => FlagKind::Logic,
+        };
+        let stored = match dst {
+            Dst::Reg(reg, _) if keeps_result => {
+                self.finish_gpr(reg, result);
+                if kind == FlagKind::Logic && result != 0 {
+                    // Only the result matters to a logic record, and that stays where it is.
+                    self.defer_flag_record =
+                        Some((PendingResult::Host(result), FlagOperand::Host(XZR)));
+                }
+                false
+            }
+            Dst::Mem if keeps_result => self.store_dst(dst, size, true, insn_index, rip),
+            _ => false,
+        };
+        self.store_lazy_op_from(kind, size, result, second);
+        stored
+    }
+
     /// `alu` for a 32- or 64-bit instruction whose record can be deferred (`deferrable_record`:
     /// pinned registers and constants only): the operation runs on the pinned registers
     /// themselves, with no copies through x0 and x1. A 32-bit W-form result zero-extends into
     /// the pinned register as x86 does. The host flags come out exactly as `alu`'s do (`live`
-    /// relies on that), which is why an immediate is used in place only as an unshifted
-    /// `adds`/`subs` immediate of the same value: `adds w, w, #-1` and `subs w, w, #1` give the
-    /// same result but not the same carry. Returns false, emitting nothing, for anything else.
+    /// relies on that; see `AddSubImmediate` for a negated immediate). Returns false, emitting nothing, for anything else.
     fn alu_in_place(&mut self, alu_op: u8, dst: Dst, src: Src, size: u8) -> bool {
         if size < 4 {
             return false;
@@ -5143,15 +5280,15 @@ impl<'a> Gen<'a> {
                 Some(host) => InPlaceOperand::Register(host),
                 None => return false,
             },
-            Src::Imm(immediate)
-                if matches!(alu_op, ALU_ADD | ALU_SUB | ALU_CMP)
-                    && immediate < IMM12_LIMIT as u64 =>
-            {
-                InPlaceOperand::Imm12(immediate as u32)
-            }
             Src::Imm(immediate) => {
-                self.asm.mov_imm(1, immediate);
-                InPlaceOperand::Register(1)
+                let arithmetic = matches!(alu_op, ALU_ADD | ALU_SUB | ALU_CMP);
+                match add_sub_immediate(immediate, is64) {
+                    Some(encoded) if arithmetic => InPlaceOperand::AddSub(encoded),
+                    _ if !arithmetic && is_bitmask_immediate(immediate, is64) => {
+                        InPlaceOperand::Bitmask(immediate)
+                    }
+                    _ => InPlaceOperand::Register(self.immediate_source(immediate, 1)),
+                }
             }
             _ => return false,
         };
@@ -5159,72 +5296,59 @@ impl<'a> Gen<'a> {
         // Register-only: nothing can fault before the new record replaces the old one.
         self.pending_flags = None;
         let kind = match alu_op {
-            ALU_CMP | ALU_TEST => {
-                match (alu_op, operand) {
-                    (ALU_CMP, InPlaceOperand::Imm12(value)) => {
-                        self.asm.cmp_imm(dst_host, value, is64)
-                    }
-                    (ALU_CMP, InPlaceOperand::Register(rm)) => self.asm.cmp(dst_host, rm, is64),
-                    (_, InPlaceOperand::Register(rm)) => self.asm.tst(dst_host, rm, is64),
-                    (_, InPlaceOperand::Imm12(_)) => unreachable!("test takes no imm12"),
-                }
-                if alu_op == ALU_CMP {
-                    FlagKind::Sub
-                } else {
-                    FlagKind::Logic
-                }
-            }
-            ALU_SUB | ALU_XOR if same_register => {
-                // The zeroing idiom: see `alu` (F-735) for why not from the register itself.
-                // `subs` of xzr from itself sets C (no borrow) as `subs r, r, r` would.
-                if alu_op == ALU_SUB {
-                    self.asm
-                        .write_pinned(|asm| asm.subs(dst_host, XZR, XZR, is64));
-                    FlagKind::Sub
-                } else {
-                    self.asm
-                        .write_pinned(|asm| asm.ands(dst_host, XZR, XZR, is64));
-                    FlagKind::Logic
-                }
-            }
-            _ => {
-                self.asm.write_pinned(|asm| match (alu_op, operand) {
-                    (ALU_ADD, InPlaceOperand::Imm12(value)) => {
-                        asm.adds_imm(dst_host, dst_host, value, is64)
-                    }
-                    (ALU_SUB, InPlaceOperand::Imm12(value)) => {
-                        asm.subs_imm(dst_host, dst_host, value, is64)
-                    }
-                    (ALU_ADD, InPlaceOperand::Register(rm)) => {
-                        asm.adds(dst_host, dst_host, rm, is64)
-                    }
-                    (ALU_SUB, InPlaceOperand::Register(rm)) => {
-                        asm.subs(dst_host, dst_host, rm, is64)
-                    }
-                    (ALU_AND, InPlaceOperand::Register(rm)) => {
-                        asm.ands(dst_host, dst_host, rm, is64)
-                    }
-                    (ALU_OR, InPlaceOperand::Register(rm)) => asm.orr(dst_host, dst_host, rm, is64),
-                    (ALU_XOR, InPlaceOperand::Register(rm)) => {
-                        asm.eor(dst_host, dst_host, rm, is64)
-                    }
-                    _ => unreachable!("only add, sub and cmp take an imm12"),
-                });
-                match alu_op {
-                    ALU_ADD => FlagKind::Add,
-                    ALU_SUB => FlagKind::Sub,
-                    _ => {
-                        if alu_op != ALU_AND {
-                            // `orr` and `eor` set no flags.
-                            self.asm.tst(dst_host, dst_host, is64);
-                        }
-                        FlagKind::Logic
-                    }
-                }
-            }
+            ALU_ADD => FlagKind::Add,
+            ALU_SUB | ALU_CMP => FlagKind::Sub,
+            _ => FlagKind::Logic,
         };
+        // cmp and test keep no result.
+        let rd = if matches!(alu_op, ALU_CMP | ALU_TEST) {
+            XZR
+        } else {
+            dst_host
+        };
+        self.asm.write_pinned(|asm| match (alu_op, operand) {
+            // The zeroing idiom: see `alu` (F-735) for why not from the register itself.
+            // `subs` of xzr from itself sets C (no borrow) as `subs r, r, r` would.
+            (ALU_SUB, _) if same_register => asm.subs(rd, XZR, XZR, is64),
+            (ALU_XOR, _) if same_register => asm.ands(rd, XZR, XZR, is64),
+            (_, InPlaceOperand::AddSub(immediate)) => {
+                let subtract = (alu_op != ALU_ADD) != immediate.negated;
+                asm.add_sub_flags_imm(
+                    subtract,
+                    rd,
+                    dst_host,
+                    immediate.imm12,
+                    immediate.shifted_by_12,
+                    is64,
+                );
+            }
+            (ALU_ADD, InPlaceOperand::Register(rm)) => asm.adds(rd, dst_host, rm, is64),
+            (ALU_SUB | ALU_CMP, InPlaceOperand::Register(rm)) => asm.subs(rd, dst_host, rm, is64),
+            (ALU_OR, InPlaceOperand::Register(rm)) => asm.orr(rd, dst_host, rm, is64),
+            (ALU_XOR, InPlaceOperand::Register(rm)) => asm.eor(rd, dst_host, rm, is64),
+            (_, InPlaceOperand::Register(rm)) => asm.ands(rd, dst_host, rm, is64),
+            (_, InPlaceOperand::Bitmask(mask)) => {
+                let encoded = match alu_op {
+                    ALU_OR => {
+                        asm.orr_imm(rd, dst_host, mask, is64);
+                        true
+                    }
+                    ALU_XOR => asm.eor_imm(rd, dst_host, mask, is64),
+                    _ => asm.ands_imm(rd, dst_host, mask, is64),
+                };
+                debug_assert!(encoded, "checked by is_bitmask_immediate");
+            }
+        });
+        // `orr` and `eor` set no flags; nothing asks for ones that are overwritten first.
+        let unset = matches!(alu_op, ALU_OR | ALU_XOR) && !(alu_op == ALU_XOR && same_register);
+        if unset && !self.skip_flag_record {
+            self.asm.tst(dst_host, dst_host, is64);
+        }
         self.defer_flag_record = Some(deferral);
         self.store_lazy_op(kind, size);
+        if unset && self.skip_flag_record {
+            self.live = None;
+        }
         true
     }
 
@@ -5443,9 +5567,23 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) -> bool {
+        if let Dst::Reg(reg, high) = dst {
+            let source = self.gpr_source(reg, VALUE);
+            // A narrow `not` flips its bits in place and leaves the others.
+            let lsb = if high { HIGH_BYTE_SHIFT } else { 0 };
+            let flipped = crate::cpu::flags::mask(size) << lsb;
+            self.define_gpr(reg, |asm, rd| {
+                if size >= 4 {
+                    asm.mvn(rd, source, size == 8);
+                } else {
+                    let encodable = asm.eor_imm(rd, source, flipped, true);
+                    debug_assert!(encodable, "a run of ones");
+                }
+            });
+            return false;
+        }
         self.load_dst(insn, dst, 0, size, next_rip, insn_index, rip);
-        self.asm.mov_imm(1, crate::cpu::flags::mask(size));
-        self.asm.eor(0, 0, 1, size == 8);
+        self.asm.mvn(0, 0, size == 8);
         self.store_dst(dst, size, false, insn_index, rip)
     }
 
@@ -5581,47 +5719,47 @@ impl<'a> Gen<'a> {
     /// come from the truncated product and CF = OF is set when the full product does not fit:
     /// `LazyFlagsOp::SzpCfOf` with both bits equal.
     fn imul(&mut self, insn: &Insn, size: u8, next_rip: u64, insn_index: u32, rip: u64) {
-        if insn.op == 0x1af {
-            match Self::rm_src(insn, size) {
-                Src::Reg(reg, _) => self.load_gpr(1, reg),
-                _ => {
-                    self.load_operand(insn, next_rip, 1, size, insn_index, rip);
-                }
+        let is64 = size == 8;
+        let two_operand = insn.op == 0x1af;
+        let scratch = if two_operand { 1 } else { 0 };
+        let first = match Self::rm_src(insn, size) {
+            Src::Reg(reg, _) => self.gpr_source(reg, scratch),
+            _ => {
+                self.load_operand(insn, next_rip, scratch, size, insn_index, rip);
+                scratch
             }
-            self.load_gpr(0, insn.reg);
+        };
+        let second = if two_operand {
+            self.gpr_source(insn.reg, 0)
         } else {
-            match Self::rm_src(insn, size) {
-                Src::Reg(reg, _) => self.load_gpr(0, reg),
-                _ => {
-                    self.load_operand(insn, next_rip, 0, size, insn_index, rip);
-                }
-            }
             self.asm.mov_imm(1, Self::immediate_for(size, insn.imm));
-        }
-        let (product, check) = (SCRATCH_A, SCRATCH_B);
-        if size == 8 {
-            self.asm.mul(product, 0, 1, true);
-            self.asm.smulh(check, 0, 1);
-            self.asm.asr_imm(SCRATCH_C, product, 63);
-            self.asm.cmp(check, SCRATCH_C, true);
-        } else {
-            self.asm.sxtw(0, 0);
-            self.asm.sxtw(1, 1);
-            self.asm.mul(product, 0, 1, true);
-            self.asm.sxtw(check, product);
-            self.asm.cmp(product, check, true);
-        }
-        // CF = OF = (the product does not fit): x1 = 3 or 0 for `store_lazy`.
-        self.asm.mov_imm(SCRATCH_C, 3);
-        self.asm.csel(1, SCRATCH_C, XZR, NE);
-        if size == 8 {
-            self.asm.mov(0, product);
-        } else {
-            self.asm.uxtw(0, product);
-        }
-        self.store_gpr(insn.reg, 0);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, size);
+            1
+        };
+        // Nothing can fault any more, and this replaces the whole record.
+        self.pending_flags = None;
         self.live = None;
+        let target = self.gpr_target(insn.reg);
+        if flags_dead_after(self.insns, insn_index as usize) {
+            self.asm
+                .write_pinned(|asm| asm.mul(target, first, second, is64));
+            self.finish_gpr(insn.reg, target);
+            return;
+        }
+        let check = SCRATCH_A;
+        if is64 {
+            self.asm.smulh(check, first, second);
+            self.asm
+                .write_pinned(|asm| asm.mul(target, first, second, true));
+            self.asm.cmp_sign(check, target);
+        } else {
+            self.asm.smull(check, first, second);
+            self.asm.write_pinned(|asm| asm.uxtw(target, check));
+            self.asm.cmp_sxtw(check, check);
+        }
+        self.finish_gpr(insn.reg, target);
+        // CF = OF = (the product does not fit): the record reads bits 0 and 1.
+        self.asm.csetm(1, NE);
+        self.store_lazy_from(LazyFlagsOp::SzpCfOf, size, target, 1);
     }
 
     /// `shld`/`shrd r/m, r, imm8` at 32 and 64 bits with a count of 1 to the width minus 1 (a
@@ -5715,61 +5853,80 @@ impl<'a> Gen<'a> {
     /// SF/ZF/PF from the low half: `LazyFlagsOp::SzpCfOf`, as `Cpu::mul_div` leaves them.
     fn mul_wide(&mut self, insn: &Insn, signed: bool, next_rip: u64, insn_index: u32, rip: u64) {
         let is64 = insn.opsize == 8;
-        let (low, high, check) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
-        self.bmi_source(insn, next_rip, insn_index, rip);
-        self.load_gpr(1, RAX);
-        if is64 {
-            self.asm.mul(low, 0, 1, true);
-            if signed {
-                self.asm.smulh(high, 0, 1);
-                self.asm.asr_imm(check, low, 63);
-                self.asm.cmp(high, check, true);
-            } else {
-                self.asm.umulh(high, 0, 1);
-                self.asm.cmp_imm(high, 0, true);
-            }
-        } else {
-            // Two 32-bit operands extended to 64 bits multiply exactly in 64 bits.
-            if signed {
-                self.asm.sxtw(0, 0);
-                self.asm.sxtw(1, 1);
-            } else {
-                self.asm.uxtw(0, 0);
-                self.asm.uxtw(1, 1);
-            }
-            self.asm.mul(low, 0, 1, true);
-            self.asm.ubfx(high, low, 32, 32, true);
-            if signed {
-                self.asm.sxtw(check, low);
-                self.asm.cmp(low, check, true);
-            } else {
-                self.asm.cmp_imm(high, 0, true);
-            }
-            self.asm.uxtw(low, low);
-        }
-        // x1 = 3 (CF and OF) or 0 for `store_lazy`
-        self.asm.mov_imm(check, 3);
-        self.asm.csel(1, check, XZR, NE);
-        self.store_gpr(RAX, low);
-        self.store_gpr(RDX, high);
-        self.asm.mov(0, low);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, insn.opsize);
+        let (product, high) = (SCRATCH_A, SCRATCH_C);
+        let first = self.bmi_source(insn, next_rip, insn_index, rip);
+        let second = self.gpr_source(RAX, 1);
+        self.pending_flags = None;
         self.live = None;
+        let dead = flags_dead_after(self.insns, insn_index as usize);
+        if is64 {
+            // rdx may be the operand, which the low half still needs.
+            let straight = dead && pinned_host(RDX) != Some(first);
+            let half = |asm: &mut Asm, rd: u32| {
+                if signed {
+                    asm.smulh(rd, first, second);
+                } else {
+                    asm.umulh(rd, first, second);
+                }
+            };
+            if straight {
+                self.define_gpr(RDX, half);
+                self.define_gpr(RAX, |asm, rd| asm.mul(rd, first, second, true));
+                return;
+            }
+            half(&mut self.asm, high);
+            self.define_gpr(RAX, |asm, rd| asm.mul(rd, first, second, true));
+            self.define_gpr(RDX, |asm, rd| asm.mov(rd, high));
+        } else {
+            // Two 32-bit operands multiply exactly in 64 bits.
+            if signed {
+                self.asm.smull(product, first, second);
+            } else {
+                self.asm.umull(product, first, second);
+            }
+            self.define_gpr(RAX, |asm, rd| asm.uxtw(rd, product));
+            self.define_gpr(RDX, |asm, rd| asm.lsr_imm(rd, product, 32));
+        }
+        if dead {
+            return;
+        }
+        let low = self.gpr_source(RAX, 0);
+        match (is64, signed) {
+            (true, true) => self.asm.cmp_sign(high, low),
+            (true, false) => self.asm.cmp_imm(high, 0, true),
+            (false, true) => self.asm.cmp_sxtw(product, product),
+            (false, false) => {
+                self.asm.lsr_imm(high, product, 32);
+                self.asm.cmp_imm(high, 0, true);
+            }
+        }
+        // CF = OF: the record reads bits 0 and 1.
+        self.asm.csetm(1, NE);
+        self.store_lazy_from(LazyFlagsOp::SzpCfOf, insn.opsize, low, 1);
     }
 
-    /// Loads the r/m operand of a VEX BMI instruction into x0 (a 32-bit operation reads only the
-    /// low half). The memory operand comes first: its slow path calls a helper that clobbers
-    /// every scratch register.
-    fn bmi_source(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
+    /// The register holding the r/m operand of a multiply or a VEX BMI instruction: the guest
+    /// register's own, or x0 with the bits above a memory operand clear (above a 32-bit register
+    /// operand they are whatever it holds). The memory operand comes first: its slow path calls a
+    /// helper that clobbers every scratch register.
+    fn bmi_source(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) -> u32 {
         if insn.md == MODRM_MOD_REGISTER {
-            self.load_gpr(0, insn.rm);
-        } else {
-            self.load_operand(insn, next_rip, 0, insn.opsize, insn_index, rip);
+            return self.gpr_source(insn.rm, 0);
+        }
+        self.load_operand(insn, next_rip, 0, insn.opsize, insn_index, rip);
+        0
+    }
+
+    /// `bmi_source` copied to x0, for a lowering that changes it.
+    fn bmi_source_copy(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
+        let source = self.bmi_source(insn, next_rip, insn_index, rip);
+        if source != 0 {
+            self.asm.mov(0, source);
         }
     }
 
-    /// shlx/shrx/sarx: ModRM.reg = r/m shifted by the count in vvvv, modulo the width. No flags,
-    /// so the host flags stay as they are.
+    /// shlx/shrx/sarx: ModRM.reg = r/m shifted by the count in vvvv, modulo the width, which is
+    /// how the host's variable shifts read it. No flags, so the host flags stay as they are.
     fn bmi_shift(
         &mut self,
         insn: &Insn,
@@ -5779,15 +5936,13 @@ impl<'a> Gen<'a> {
         rip: u64,
     ) {
         let is64 = insn.opsize == 8;
-        self.bmi_source(insn, next_rip, insn_index, rip);
-        self.load_gpr(1, insn.vex_v);
-        assert!(self.asm.and_imm(1, 1, 8 * insn.opsize as u64 - 1, true));
-        match kind {
-            ShiftKind::Shl => self.asm.lslv(0, 0, 1, is64),
-            ShiftKind::Shr => self.asm.lsrv(0, 0, 1, is64),
-            ShiftKind::Sar => self.asm.asrv(0, 0, 1, is64),
-        }
-        self.store_gpr(insn.reg, 0);
+        let value = self.bmi_source(insn, next_rip, insn_index, rip);
+        let count = self.gpr_source(insn.vex_v, 1);
+        self.define_gpr(insn.reg, |asm, rd| match kind {
+            ShiftKind::Shl => asm.lslv(rd, value, count, is64),
+            ShiftKind::Shr => asm.lsrv(rd, value, count, is64),
+            ShiftKind::Sar => asm.asrv(rd, value, count, is64),
+        });
     }
 
     /// bzhi: ModRM.reg = r/m with the bits from index (vvvv bits 7:0) up cleared; an index at or
@@ -5795,22 +5950,22 @@ impl<'a> Gen<'a> {
     /// `LazyFlagsOp::SzpCfOf` with CF in the packed word.
     fn bzhi(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
         let is64 = insn.opsize == 8;
-        let (mask, all_ones) = (2, 3);
-        self.bmi_source(insn, next_rip, insn_index, rip);
-        self.load_gpr(1, insn.vex_v);
-        self.asm.uxtb(1, 1);
-        // mask = (1 << index) - 1, or all ones when the index is out of range: the host shifts
-        // only by index modulo 64 there, which the compare discards.
-        self.asm.mov_imm(mask, 1);
-        self.asm.lslv(mask, mask, 1, true);
-        self.asm.sub_imm(mask, mask, 1, true);
+        let cleared = SCRATCH_A;
+        let value = self.bmi_source(insn, next_rip, insn_index, rip);
+        let index = self.gpr_source(insn.vex_v, 1);
+        self.asm.uxtb(1, index);
+        // All ones from the index up, or nothing when it is out of range: the host shifts by the
+        // index modulo 64 there.
+        self.asm.mov_imm(cleared, u64::MAX);
+        self.asm.lslv(cleared, cleared, 1, true);
         self.asm.cmp_imm(1, 8 * insn.opsize as u32, false);
-        self.asm.mov_imm(all_ones, u64::MAX);
-        self.asm.csel(mask, all_ones, mask, CS);
-        self.asm.and(0, 0, mask, is64);
+        self.asm.csel(cleared, XZR, cleared, CS);
+        let target = self.gpr_target(insn.reg);
+        self.asm
+            .write_pinned(|asm| asm.bic(target, value, cleared, is64));
+        self.finish_gpr(insn.reg, target);
         self.asm.cset(1, CS);
-        self.store_gpr(insn.reg, 0);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, insn.opsize);
+        self.store_lazy_from(LazyFlagsOp::SzpCfOf, insn.opsize, target, 1);
         self.live = None;
     }
 
@@ -5818,24 +5973,27 @@ impl<'a> Gen<'a> {
     /// stay as they are. A 32-bit `ror` writes a W register, which zero-extends as x86 does.
     fn rorx(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
         let is64 = insn.opsize == 8;
-        self.bmi_source(insn, next_rip, insn_index, rip);
+        let value = self.bmi_source(insn, next_rip, insn_index, rip);
         let count = insn.imm as u32 & (8 * insn.opsize as u32 - 1);
-        self.asm.ror_imm(0, 0, count, is64);
-        self.store_gpr(insn.reg, 0);
+        self.define_gpr(insn.reg, |asm, rd| asm.ror_imm(rd, value, count, is64));
     }
 
-    /// andn: ModRM.reg = r/m & !vvvv, flags from the result with CF and OF clear.
+    /// andn: ModRM.reg = r/m & !vvvv, flags from the result with CF and OF clear, as `and` leaves
+    /// them.
     fn andn(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
         let is64 = insn.opsize == 8;
-        self.bmi_source(insn, next_rip, insn_index, rip);
-        self.load_gpr(1, insn.vex_v);
-        self.asm.mov_imm(2, u64::MAX);
-        self.asm.eor(1, 1, 2, true);
-        self.asm.and(0, 0, 1, is64);
-        self.store_gpr(insn.reg, 0);
-        self.asm.mov_imm(1, 0);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, insn.opsize);
-        self.live = None;
+        let value = self.bmi_source(insn, next_rip, insn_index, rip);
+        let inverted = self.gpr_source(insn.vex_v, 1);
+        // Nothing can fault any more, and this replaces the whole record.
+        self.pending_flags = None;
+        let target = self.gpr_target(insn.reg);
+        self.asm
+            .write_pinned(|asm| asm.bics(target, value, inverted, is64));
+        self.finish_gpr(insn.reg, target);
+        if pinned_host(insn.reg).is_some() {
+            self.defer_flag_record = Some((PendingResult::Host(target), FlagOperand::Host(XZR)));
+        }
+        self.store_lazy_op_from(FlagKind::Logic, insn.opsize, target, XZR);
     }
 
     /// What `memory_rmw` does for `insn`, if it is one of the read-modify-writes it handles (at
@@ -7105,8 +7263,7 @@ impl<'a> Gen<'a> {
                 // A slow-path store keeps x0 and x1, so the carry rides in x1.
                 self.asm.mov(bit, carry);
                 // Not `store_dst`: a register offset moved the address off the operand's.
-                self.asm.mov(VALUE, value);
-                self.mem_store_keeping_operands(size, insn_index, rip);
+                self.store_access_with(value, size, insn_index, rip, false, true);
                 stored = true;
                 self.asm.mov(carry, bit);
             } else {
@@ -7154,22 +7311,32 @@ impl<'a> Gen<'a> {
     /// untouched (so is the host NZCV: `live` stays as it is). The high half is written last, so
     /// it wins when both name the same register, as on hardware.
     fn mulx(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
-        let (low, high) = (2, 3);
-        self.bmi_source(insn, next_rip, insn_index, rip);
-        self.load_gpr(1, RDX);
-        if insn.opsize == 8 {
-            self.asm.mul(low, 0, 1, true);
-            self.asm.umulh(high, 0, 1);
-        } else {
-            // Two zero-extended 32-bit operands multiply exactly in 64 bits.
-            self.asm.uxtw(0, 0);
-            self.asm.uxtw(1, 1);
-            self.asm.mul(low, 0, 1, true);
-            self.asm.lsr_imm(high, low, 32);
-            self.asm.uxtw(low, low);
+        let scratch = SCRATCH_A;
+        let first = self.bmi_source(insn, next_rip, insn_index, rip);
+        let second = self.gpr_source(RDX, 1);
+        // The high half goes last: it wins when both destinations are one register.
+        let (low, high) = (insn.vex_v, insn.reg);
+        if insn.opsize != 8 {
+            self.asm.umull(scratch, first, second);
+            self.define_gpr(low, |asm, rd| asm.uxtw(rd, scratch));
+            self.define_gpr(high, |asm, rd| asm.lsr_imm(rd, scratch, 32));
+            return;
         }
-        self.store_gpr(insn.vex_v, low);
-        self.store_gpr(insn.reg, high);
+        let overwrites_operand =
+            |reg: u8| pinned_host(reg).is_some_and(|host| host == first || host == second);
+        if low == high {
+            self.define_gpr(high, |asm, rd| asm.umulh(rd, first, second));
+        } else if !overwrites_operand(low) {
+            self.define_gpr(low, |asm, rd| asm.mul(rd, first, second, true));
+            self.define_gpr(high, |asm, rd| asm.umulh(rd, first, second));
+        } else if !overwrites_operand(high) {
+            self.define_gpr(high, |asm, rd| asm.umulh(rd, first, second));
+            self.define_gpr(low, |asm, rd| asm.mul(rd, first, second, true));
+        } else {
+            self.asm.umulh(scratch, first, second);
+            self.define_gpr(low, |asm, rd| asm.mul(rd, first, second, true));
+            self.define_gpr(high, |asm, rd| asm.mov(rd, scratch));
+        }
     }
 
     /// Makes `Cpu::eflags` hold the arithmetic flags (`helper_materialize_flags`), unless they
@@ -7295,22 +7462,26 @@ impl<'a> Gen<'a> {
     /// source is zero (blsr, blsmsk) or not zero (blsi).
     fn lowest_set_bit(&mut self, insn: &Insn, group: u8, next_rip: u64, insn_index: u32, rip: u64) {
         let is64 = insn.opsize == 8;
-        self.bmi_source(insn, next_rip, insn_index, rip);
-        self.asm.cmp_imm(0, 0, is64);
+        let neighbor = SCRATCH_A;
+        let source = self.bmi_source(insn, next_rip, insn_index, rip);
+        self.asm.cmp_imm(source, 0, is64);
         self.asm
             .cset(1, if group == BMI_GROUP_BLSI { NE } else { EQ });
         if group == BMI_GROUP_BLSI {
-            self.asm.sub(2, XZR, 0, is64);
+            self.asm.sub(neighbor, XZR, source, is64);
         } else {
-            self.asm.sub_imm(2, 0, 1, is64);
+            self.asm.sub_imm(neighbor, source, 1, is64);
         }
-        if group == BMI_GROUP_BLSMSK {
-            self.asm.eor(0, 0, 2, is64);
-        } else {
-            self.asm.and(0, 0, 2, is64);
-        }
-        self.store_gpr(insn.vex_v, 0);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, insn.opsize);
+        let target = self.gpr_target(insn.vex_v);
+        self.asm.write_pinned(|asm| {
+            if group == BMI_GROUP_BLSMSK {
+                asm.eor(target, source, neighbor, is64);
+            } else {
+                asm.and(target, source, neighbor, is64);
+            }
+        });
+        self.finish_gpr(insn.vex_v, target);
+        self.store_lazy_from(LazyFlagsOp::SzpCfOf, insn.opsize, target, 1);
         self.live = None;
     }
 
@@ -7322,7 +7493,7 @@ impl<'a> Gen<'a> {
     fn bit_scan(&mut self, insn: &Insn, scan: BitScan, next_rip: u64, insn_index: u32, rip: u64) {
         let is64 = insn.opsize == 8;
         let (index, old_destination) = (2, 3);
-        self.bmi_source(insn, next_rip, insn_index, rip);
+        self.bmi_source_copy(insn, next_rip, insn_index, rip);
         if !is64 {
             self.asm.uxtw(0, 0);
         }
@@ -7366,15 +7537,15 @@ impl<'a> Gen<'a> {
         } else {
             insn.opsize
         };
-        if insn.md == MODRM_MOD_REGISTER {
+        let value = if insn.md == MODRM_MOD_REGISTER {
             let (reg, high) = Self::named_register(insn, insn.rm, size);
-            self.read_reg(0, reg, high);
+            self.reg_source(reg, high, 0)
         } else {
             self.load_operand(insn, next_rip, 0, size, insn_index, rip);
-        }
-        self.load_gpr(1, insn.reg);
-        self.asm.crc32c(1, 1, 0, size);
-        self.store_gpr(insn.reg, 1);
+            0
+        };
+        let accumulator = self.gpr_source(insn.reg, 1);
+        self.define_gpr(insn.reg, |asm, rd| asm.crc32c(rd, accumulator, value, size));
     }
 
     /// popcnt of a 32- or 64-bit operand. aarch64 has no general-register popcount before
@@ -7384,7 +7555,7 @@ impl<'a> Gen<'a> {
     /// kortest; nothing needs materializing first, since all of them are replaced.
     fn popcnt(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
         let (count, zero, flags) = (ADDRESS, SCRATCH_A, SCRATCH_B);
-        self.bmi_source(insn, next_rip, insn_index, rip);
+        self.bmi_source_copy(insn, next_rip, insn_index, rip);
         match insn.opsize {
             2 => self.asm.uxth(0, 0),
             4 => self.asm.uxtw(0, 0),
@@ -7417,13 +7588,13 @@ impl<'a> Gen<'a> {
     /// more keeps everything; the host shifts modulo 64, so both are selected in after. Only ZF
     /// can be set.
     fn bextr(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) {
-        let (control, start, length, mask, all_ones) =
-            (1, ADDRESS, SCRATCH_A, SCRATCH_B, SCRATCH_C);
-        self.bmi_source(insn, next_rip, insn_index, rip);
-        if insn.opsize != 8 {
-            self.asm.uxtw(0, 0);
+        let (start, length, cleared) = (ADDRESS, SCRATCH_A, SCRATCH_B);
+        let mut value = self.bmi_source(insn, next_rip, insn_index, rip);
+        if insn.opsize != 8 && value != 0 {
+            self.asm.uxtw(0, value);
+            value = 0;
         }
-        self.load_gpr(control, insn.vex_v);
+        let control = self.gpr_source(insn.vex_v, 1);
         self.asm.uxtb(start, control);
         self.asm.ubfx(
             length,
@@ -7432,16 +7603,14 @@ impl<'a> Gen<'a> {
             BEXTR_FIELD_MASK.count_ones(),
             false,
         );
-        self.asm.lsrv(0, 0, start, true);
+        self.asm.lsrv(0, value, start, true);
         self.asm.cmp_imm(start, 8 * insn.opsize as u32, false);
         self.asm.csel(0, XZR, 0, CS);
-        self.asm.mov_imm(mask, 1);
-        self.asm.lslv(mask, mask, length, true);
-        self.asm.sub_imm(mask, mask, 1, true);
+        self.asm.mov_imm(cleared, u64::MAX);
+        self.asm.lslv(cleared, cleared, length, true);
         self.asm.cmp_imm(length, u64::BITS, false);
-        self.asm.mov_imm(all_ones, u64::MAX);
-        self.asm.csel(mask, all_ones, mask, CS);
-        self.asm.and(0, 0, mask, true);
+        self.asm.csel(cleared, XZR, cleared, CS);
+        self.asm.bic(0, 0, cleared, true);
         self.store_gpr(insn.reg, 0);
         self.only_zero_flag(0, start, length);
     }
@@ -8052,8 +8221,8 @@ impl<'a> Gen<'a> {
                 let (first, first_high) = Self::named_register(&insn, insn.reg, 1);
                 let (second, second_high) = Self::named_register(&insn, insn.rm, 1);
                 self.read_reg(0, first, first_high);
-                self.read_reg(1, second, second_high);
-                self.write_reg(first, first_high, 1, 1);
+                let incoming = self.reg_source(second, second_high, 1);
+                self.write_reg(first, first_high, 1, incoming);
                 self.write_reg(second, second_high, 1, 0);
             }
             // xchg r, r (87 register form) and xchg rax, r (91..97, or 90 with REX.B) at 32 and
@@ -8068,14 +8237,19 @@ impl<'a> Gen<'a> {
                 } else {
                     (RAX, opcode_register(&insn))
                 };
-                self.load_gpr(0, first);
-                self.load_gpr(1, second);
+                let outgoing = self.gpr_source(first, 0);
+                let incoming = self.gpr_source(second, 1);
                 if operand_size == 4 {
-                    self.asm.uxtw(0, 0);
-                    self.asm.uxtw(1, 1);
+                    self.asm.uxtw(0, outgoing);
+                    self.define_gpr(first, |asm, rd| asm.uxtw(rd, incoming));
+                    self.store_gpr(second, 0);
+                } else if first != second {
+                    if outgoing != 0 {
+                        self.asm.mov(0, outgoing);
+                    }
+                    self.store_gpr(first, incoming);
+                    self.store_gpr(second, 0);
                 }
-                self.store_gpr(first, 1);
-                self.store_gpr(second, 0);
             }
             // group 3 /4 mul and /5 imul r/m, one operand, at 32 and 64 bits
             0xf7 if wide_operand && plain && matches!(insn.reg & 7, 4 | 5) => {
@@ -8293,23 +8467,36 @@ impl<'a> Gen<'a> {
             // keeps bits 63:16 either way (`write_reg` merges the low word of the pick).
             0x140..=0x14f if wide_operand || word_operand => {
                 let condition = self.host_condition((insn.op & 15) as u8);
-                match Self::rm_src(&insn, operand_size) {
-                    Src::Reg(reg, _) => self.load_gpr(VALUE, reg),
+                let moved = match Self::rm_src(&insn, operand_size) {
+                    Src::Reg(reg, _) => self.gpr_source(reg, VALUE),
                     _ => {
                         self.load_operand(&insn, next_rip, VALUE, operand_size, insn_index, rip);
+                        VALUE
                     }
+                };
+                let kept = self.gpr_source(insn.reg, 0);
+                let is64 = operand_size != 4;
+                let select = |asm: &mut Asm, rd: u32| {
+                    let picked = match condition {
+                        CondMap::Cond(condition) => {
+                            asm.csel_sized(rd, moved, kept, condition, is64);
+                            return;
+                        }
+                        CondMap::Always => moved,
+                        CondMap::Never => kept,
+                    };
+                    if is64 {
+                        asm.mov(rd, picked);
+                    } else {
+                        asm.uxtw(rd, picked);
+                    }
+                };
+                if operand_size == 2 {
+                    select(&mut self.asm, VALUE);
+                    self.write_reg(insn.reg, false, 2, VALUE);
+                } else {
+                    self.define_gpr(insn.reg, select);
                 }
-                self.load_gpr(0, insn.reg);
-                if operand_size == 4 {
-                    self.asm.uxtw(VALUE, VALUE);
-                    self.asm.uxtw(0, 0);
-                }
-                match condition {
-                    CondMap::Cond(condition) => self.asm.csel(0, VALUE, 0, condition),
-                    CondMap::Always => self.asm.mov(0, VALUE),
-                    CondMap::Never => {}
-                }
-                self.write_reg(insn.reg, false, operand_size, 0);
             }
             // imul r, r/m and imul r, r/m, imm at 32 and 64 bits
             0x1af | 0x69 | 0x6b if wide_operand => {
@@ -12339,7 +12526,18 @@ impl<'a> Gen<'a> {
 fn keeps_pending_flags(insn: &Insn) -> bool {
     const ALU_ADC_ROW: u8 = 2;
     const ALU_SBB_ROW: u8 = 3;
-    if insn.lock || insn.rep != 0 {
+    if insn.lock {
+        return false;
+    }
+    if insn.vex {
+        // shlx and its kin, rorx and mulx, and andn, which replaces the record
+        return match insn.op {
+            VEX_BMI_SHIFT_OR_BEXTR => insn.rep != 0 || insn.p66,
+            VEX_BMI_RORX | VEX_BMI_MULX | VEX_BMI_ANDN => true,
+            _ => false,
+        };
+    }
+    if insn.rep != 0 {
         return false;
     }
     let group_row = insn.reg & 7;
@@ -12349,8 +12547,12 @@ fn keeps_pending_flags(insn: &Insn) -> bool {
         }
         0x80 | 0x81 | 0x83 => !matches!(group_row, ALU_ADC_ROW | ALU_SBB_ROW),
         0x84 | 0x85 | 0xa8 | 0xa9 => true,
-        // test r/m, imm
-        0xf6 | 0xf7 => group_row <= 1,
+        // test r/m, imm and not
+        0xf6 | 0xf7 => group_row <= 2,
+        // imul r, r/m, which replaces the record, cdqe, cqo and bswap
+        0x1af | 0x69 | 0x6b | 0x98 | 0x99 | 0x1c8..=0x1cf => true,
+        // cmovcc and setcc read the host flags, or flush the record first (`host_condition`)
+        0x140..=0x14f | 0x190..=0x19f => true,
         // inc, dec
         0xfe | 0xff => group_row <= 1,
         0x88..=0x8b | 0x8d | 0xb0..=0xbf | 0x50..=0x5f | 0x63 | 0x90 => true,
@@ -12926,6 +13128,49 @@ mod tests {
         ];
         for (name, bytes) in forms {
             assert_eq!(host_instructions(bytes), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn register_operations_without_flags_are_one_instruction() {
+        let forms: [(&str, &[u8]); 9] = [
+            ("not rax", &[0x48, 0xf7, 0xd0]),
+            ("not eax", &[0xf7, 0xd0]),
+            ("not ax", &[0x66, 0xf7, 0xd0]),
+            ("not ah", &[0xf6, 0xd4]),
+            ("shlx rax, rcx, rdx", &[0xc4, 0xe2, 0xe9, 0xf7, 0xc1]),
+            ("sarx eax, ecx, edx", &[0xc4, 0xe2, 0x6a, 0xf7, 0xc1]),
+            ("rorx rax, rcx, 41", &[0xc4, 0xe3, 0xfb, 0xf0, 0xc1, 41]),
+            ("rorx eax, ecx, 7", &[0xc4, 0xe3, 0x7b, 0xf0, 0xc1, 7]),
+            ("crc32 rax, rcx", &[0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xc1]),
+        ];
+        for (name, bytes) in forms {
+            assert_eq!(host_instructions(bytes), 1, "{name}");
+        }
+        assert_eq!(
+            host_instructions(&[0xc4, 0xe2, 0xf3, 0xf6, 0xc6]),
+            2,
+            "mulx"
+        );
+    }
+
+    /// Each encodable constant gives the carry and overflow of the instruction it stands for.
+    #[test]
+    fn add_sub_immediates_cover_negated_and_shifted_constants() {
+        let encoded = |constant: u64, is64: bool| {
+            add_sub_immediate(constant, is64)
+                .map(|immediate| (immediate.negated, immediate.imm12, immediate.shifted_by_12))
+        };
+        assert_eq!(encoded(0, true), Some((false, 0, false)));
+        assert_eq!(encoded(0xfff, true), Some((false, 0xfff, false)));
+        assert_eq!(encoded(0x1000, true), Some((false, 1, true)));
+        assert_eq!(encoded(0xff_f000, false), Some((false, 0xfff, true)));
+        assert_eq!(encoded(-8i64 as u64, true), Some((true, 8, false)));
+        assert_eq!(encoded(-8i32 as u32 as u64, false), Some((true, 8, false)));
+        assert_eq!(encoded(-0x1000i64 as u64, true), Some((true, 1, true)));
+        assert_eq!(encoded(-8i32 as u32 as u64, true), None);
+        for constant in [0x1001, 0x100_0000, i64::MIN as u64] {
+            assert_eq!(encoded(constant, true), None);
         }
     }
 

@@ -357,3 +357,318 @@ fn moves_of_an_immediate() {
         }
     }
 }
+
+/// A VEX-encoded BMI instruction on general registers.
+#[derive(Clone, Copy, Debug)]
+struct VexForm {
+    map: u8,
+    /// 0 none, 1 = 66, 2 = F3, 3 = F2.
+    prefix: u8,
+    opcode: u8,
+    immediate: Option<u8>,
+}
+
+impl VexForm {
+    fn encode(&self, wide: bool, reg: u8, vvvv: u8, rm: Operand) -> Vec<u8> {
+        // The same ModRM, SIB and displacement as a legacy form, whose REX bits move to the prefix.
+        let legacy = form(&[], wide, &[0]).encode(reg, rm);
+        let rex = legacy[0];
+        let extensions = (rex & 4) << 5 | (rex & 2) << 5 | (rex & 1) << 5;
+        let mut code = vec![
+            0xc4,
+            (!extensions & 0xe0) | self.map,
+            (wide as u8) << 7 | (!vvvv & 15) << 3 | self.prefix,
+            self.opcode,
+        ];
+        code.extend_from_slice(&legacy[2..]);
+        code.extend(self.immediate);
+        code
+    }
+}
+
+const fn vex(map: u8, prefix: u8, opcode: u8) -> VexForm {
+    VexForm {
+        map,
+        prefix,
+        opcode,
+        immediate: None,
+    }
+}
+
+const ANDN: VexForm = vex(2, 0, 0xf2);
+/// shlx, sarx, shrx, bextr, bzhi, andn and mulx.
+const VEX_THREE_OPERANDS: [VexForm; 7] = [
+    vex(2, 1, 0xf7),
+    vex(2, 2, 0xf7),
+    vex(2, 3, 0xf7),
+    vex(2, 0, 0xf7),
+    vex(2, 0, 0xf5),
+    ANDN,
+    vex(2, 3, 0xf6),
+];
+
+/// Register values whose products fit and whose shift counts and bit fields are in range, where
+/// `seed_registers_and_memory` has large ones.
+fn seed_small_values(harness: &mut Harness) {
+    seed_registers_and_memory(harness);
+    for (register, value) in [
+        (0, 0x1234),
+        (1, 5),
+        (2, 7),
+        (3, 0x803),
+        (9, 33),
+        (13, u64::MAX),
+    ] {
+        harness.cpu.gpr[register] = value;
+    }
+}
+
+/// Runs `op` after an add whose flag record names `named`, then stores every register it may have
+/// written and the flags.
+#[track_caller]
+fn check_after_a_record_of(named: u8, op: &[u8]) {
+    let mut code = ADD_64.between(named, RBX_REGISTER);
+    code.extend_from_slice(op);
+    code.extend(FLAGS_TO_R8);
+    code.push(HLT);
+    check_with(&code, seed_registers_and_memory);
+    check_with(&code, seed_small_values);
+}
+
+#[test]
+fn bmi_over_every_aliasing_of_its_operands() {
+    for op in VEX_THREE_OPERANDS {
+        for wide in [false, true] {
+            for dst in REGISTERS {
+                for vvvv in REGISTERS {
+                    for source in REGISTERS.into_iter().chain([2]) {
+                        let code = op.encode(wide, dst, vvvv, Operand::Register(source));
+                        check_after_a_record_of(dst, &code);
+                    }
+                    let code = op.encode(wide, dst, vvvv, at(RDI_REGISTER, 0x18));
+                    check_after_a_record_of(vvvv, &code);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rorx_and_the_lowest_set_bit_group_in_the_destination() {
+    for wide in [false, true] {
+        for dst in REGISTERS {
+            for source in REGISTERS {
+                for immediate in [0, 1, 31, 32, 41, 63, 0xff] {
+                    let rorx = VexForm {
+                        immediate: Some(immediate),
+                        ..vex(3, 3, 0xf0)
+                    };
+                    check_after_a_record_of(
+                        dst,
+                        &rorx.encode(wide, dst, 0, Operand::Register(source)),
+                    );
+                }
+                // blsr, blsmsk and blsi
+                for row in 1..=3 {
+                    let code = vex(2, 0, 0xf3).encode(wide, row, dst, Operand::Register(source));
+                    check_after_a_record_of(dst, &code);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multiplies_over_every_aliasing_of_their_operands() {
+    for wide in [false, true] {
+        for source in REGISTERS.into_iter().chain([2]) {
+            // mul and imul of rax, with the flags read and then overwritten.
+            for row in [4, 5] {
+                let code = form(&[], wide, &[0xf7]).encode(row, Operand::Register(source));
+                check_after_a_record_of(2, &code);
+                let mut dead = code;
+                dead.extend(ADD_64.between(6, RBX_REGISTER));
+                check_after_a_record_of(0, &dead);
+            }
+            for dst in REGISTERS {
+                let mut forms = vec![
+                    form(&[], wide, &[0x0f, 0xaf]).encode(dst, Operand::Register(source)),
+                    form(&[], wide, &[0x0f, 0xaf]).encode(dst, at(RDI_REGISTER, 0x18)),
+                ];
+                for immediate in [0, 3, -3, 0x7fff_ffff] {
+                    let mut code = form(&[], wide, &[0x69]).encode(dst, Operand::Register(source));
+                    code.extend(i32::to_le_bytes(immediate));
+                    forms.push(code);
+                }
+                for code in forms {
+                    check_after_a_record_of(dst, &code);
+                    let mut dead = code;
+                    dead.extend(ADD_64.between(6, RBX_REGISTER));
+                    check_after_a_record_of(dst, &dead);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn not_xchg_bswap_and_crc32_in_place() {
+    let sizes = [
+        form(&[], true, &[0xf7]),
+        form(&[], false, &[0xf7]),
+        form(&[0x66], false, &[0xf7]),
+        form(&[], false, &[0xf6]),
+        no_rex(&[0xf6]),
+    ];
+    for op in sizes {
+        // 5 without REX is ch
+        for register in REGISTERS.into_iter().chain([5]) {
+            check_after_a_record_of(register, &op.encode(2, Operand::Register(register)));
+        }
+    }
+    let exchanges = [
+        form(&[], true, &[0x87]),
+        form(&[], false, &[0x87]),
+        form(&[0x66], false, &[0x87]),
+        form(&[], false, &[0x86]),
+        no_rex(&[0x86]),
+        // crc32 r, r/m8 and r/m32 or r/m64
+        form(&[0xf2], false, &[0x0f, 0x38, 0xf0]),
+        form(&[0xf2], false, &[0x0f, 0x38, 0xf1]),
+        form(&[0xf2], true, &[0x0f, 0x38, 0xf1]),
+    ];
+    for op in exchanges {
+        for first in REGISTERS.into_iter().chain([5]) {
+            for second in REGISTERS.into_iter().chain([4, 5]) {
+                if op.wide && [first, second].contains(&RSP_REGISTER) {
+                    continue;
+                }
+                if op.opcode == [0x87] && second == RSP_REGISTER {
+                    continue;
+                }
+                check_after_a_record_of(first, &op.encode(first, Operand::Register(second)));
+            }
+        }
+    }
+    for register in REGISTERS {
+        for wide in [false, true] {
+            let rex = 0x40 | (wide as u8) << 3 | register >> 3;
+            check_after_a_record_of(register, &[rex, 0x0f, 0xc8 | register & 7]);
+        }
+    }
+}
+
+/// The immediates `adds`, `subs` and the logic instructions encode, negated and shifted, and ones
+/// they do not, with every flag compared.
+#[test]
+fn arithmetic_with_an_immediate() {
+    const VALUES: [i32; 18] = [
+        0,
+        1,
+        -1,
+        2,
+        -2,
+        0xff,
+        0xfff,
+        -0xfff,
+        0x1000,
+        -0x1000,
+        0x1001,
+        0xff_f000,
+        -0xff_f000,
+        0x100_0000,
+        0xff00,
+        0x1234_5678,
+        i32::MAX,
+        i32::MIN,
+    ];
+    for wide in [false, true] {
+        for register in REGISTERS {
+            for value in VALUES {
+                // add, or, and, sub, xor and cmp, then test
+                for (opcode, row) in [
+                    (&[0x81u8], 0),
+                    (&[0x81], 1),
+                    (&[0x81], 4),
+                    (&[0x81], 5),
+                    (&[0x81], 6),
+                    (&[0x81], 7),
+                    (&[0xf7], 0),
+                ] {
+                    let mut code = form(&[], wide, opcode).encode(row, Operand::Register(register));
+                    code.extend(value.to_le_bytes());
+                    code.extend(FLAGS_TO_R8);
+                    code.push(HLT);
+                    check_with(&code, seed_registers_and_memory);
+                    // The boundaries of the carry and the overflow.
+                    for start in [0, value as i64 as u64, (value as i64 as u64).wrapping_neg()] {
+                        check_with(&code, |harness| {
+                            seed_registers_and_memory(harness);
+                            harness.cpu.gpr[register as usize] = start;
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `op r, m`, `op m, r` and `op m, imm`, inline and through the slow path, and faulting with an
+/// earlier record pending.
+#[test]
+fn arithmetic_with_a_memory_operand() {
+    // add, or, and, sub, xor, cmp in the r, r/m form; the r/m, r form is two below
+    for opcode in [0x03u8, 0x0b, 0x23, 0x2b, 0x33, 0x3b] {
+        let load: &'static [u8] = Box::leak(Box::new([opcode]));
+        let store: &'static [u8] = Box::leak(Box::new([opcode - 2]));
+        for wide in [false, true] {
+            for register in REGISTERS {
+                let mut code = ADD_64.between(register, RBX_REGISTER);
+                for slot in [0x10, 0x18] {
+                    code.extend(form(&[], wide, load).encode(register, at(RDI_REGISTER, slot)));
+                    code.extend(form(&[], wide, store).encode(register, at(RDI_REGISTER, slot)));
+                    let row = opcode >> 3;
+                    code.extend(form(&[], wide, &[0x83]).encode(row, at(RDI_REGISTER, slot)));
+                    code.push(0);
+                }
+                code.extend(FLAGS_TO_R8);
+                code.push(HLT);
+                check_orderings(&code, seed_registers_and_memory, Stop::Halted);
+                for operation in [load, store] {
+                    let mut code = ADD_64.between(register, RBX_REGISTER);
+                    code.extend(form(&[], wide, operation).encode(register, at(R15_REGISTER, 0)));
+                    code.push(HLT);
+                    let setup = |harness: &mut Harness| {
+                        seed_registers_and_memory(harness);
+                        harness.cpu.gpr[R15_REGISTER as usize] = NON_CANONICAL;
+                    };
+                    check_orderings(&code, setup, fault(GENERAL_PROTECTION, Some(0)));
+                }
+            }
+        }
+    }
+}
+
+/// A multiply or BMI source that faults leaves both destinations and the record alone.
+#[test]
+fn a_faulting_source_changes_nothing() {
+    for dst in REGISTERS {
+        let source = at(R15_REGISTER, 0);
+        let mut forms: Vec<Vec<u8>> = VEX_THREE_OPERANDS
+            .iter()
+            .map(|op| op.encode(true, dst, 1, source))
+            .collect();
+        forms.push(form(&[], true, &[0x0f, 0xaf]).encode(dst, source));
+        forms.push(form(&[], true, &[0xf7]).encode(4, source));
+        for op in forms {
+            let mut code = ADD_64.between(dst, RBX_REGISTER);
+            code.extend(op);
+            code.push(HLT);
+            let setup = |harness: &mut Harness| {
+                seed_registers_and_memory(harness);
+                harness.cpu.gpr[R15_REGISTER as usize] = NON_CANONICAL;
+            };
+            check_orderings(&code, setup, fault(GENERAL_PROTECTION, Some(0)));
+        }
+    }
+}
