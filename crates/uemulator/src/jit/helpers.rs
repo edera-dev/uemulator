@@ -1015,8 +1015,40 @@ fn writes_all_flags(insn: &Insn) -> bool {
         0x84 | 0x85 | 0xa8 | 0xa9 => register_form,
         // group 3: /0 and /1 are test r/m,imm
         0xf6 | 0xf7 => register_form && insn.reg & 7 <= 1,
+        // shl, shr and sar by an immediate or 1; a count of zero after masking writes no flags
+        0xc0 | 0xc1 | 0xd0 | 0xd1 => {
+            register_form
+                && insn.reg & 7 >= 4
+                && (insn.op >= 0xd0 || insn.imm & if insn.opsize == 8 { 63 } else { 31 } != 0)
+        }
+        // popcnt (without F3 it is #UD); tzcnt, lzcnt, bsf and bsr
+        0x1b8 => register_form && insn.rep == 1,
+        0x1bc | 0x1bd => register_form && insn.rep < 2,
+        // imul r, r/m and imul r, r/m, imm
+        0x69 | 0x6b | 0x1af => register_form,
         _ => false,
     }
+}
+
+/// The condition codes, as a bit set, that jcc, setcc and cmovcc test on the flags instruction
+/// `index` leaves, up to the first instruction that is none of those or a move. A guide to what is
+/// worth having in the host flags, not a promise: a branch's target may test another.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn conditions_read(insns: &[Insn], index: usize) -> u16 {
+    let mut read = 0;
+    for insn in &insns[index + 1..] {
+        match insn.op {
+            0x70..=0x7f | 0x140..=0x14f | 0x180..=0x18f | 0x190..=0x19f => {
+                read |= 1 << (insn.op & 0xf);
+            }
+            0x50..=0x5f | 0x88..=0x8b | 0xc6 | 0xc7 | 0x1b6 | 0x1b7 | 0x1be | 0x1bf => {}
+            _ if leaves_flags_alone(insn) => {}
+            // Whatever is at the target.
+            0xe9 | 0xeb => return u16::MAX,
+            _ => break,
+        }
+    }
+    read
 }
 
 /// Register-only instructions that neither read nor write flags and cannot fault.

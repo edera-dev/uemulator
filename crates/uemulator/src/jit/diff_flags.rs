@@ -1039,3 +1039,544 @@ fn an_inc_or_dec_keeps_the_carry_it_found_wherever_that_was() {
         }
     }
 }
+
+/// Shifts and rotates of pinned registers run on the register itself, with the record worked out
+/// from a saved operand only when something reads it, and with the host flags set for the
+/// condition that comes next: every kind and count form, over what can come between the shift and
+/// a reader (moves, another shift, a new cl, the end of the block, a fault), and every condition.
+#[test]
+fn shift_flags_reach_every_reader_from_a_pending_record() {
+    #[rustfmt::skip]
+    let shifts: &[&[u8]] = &[
+        &[0xd1, 0xe2],             // shl edx, 1
+        &[0x48, 0xd1, 0xe2],       // shl rdx, 1
+        &[0xc1, 0xe2, 0x07],       // shl edx, 7
+        &[0x48, 0xc1, 0xe2, 0x3f], // shl rdx, 63
+        &[0xc1, 0xea, 0x1f],       // shr edx, 31
+        &[0x48, 0xd1, 0xea],       // shr rdx, 1
+        &[0x48, 0xc1, 0xfa, 0x09], // sar rdx, 9
+        &[0xd1, 0xfa],             // sar edx, 1
+        &[0xd3, 0xe2],             // shl edx, cl
+        &[0x48, 0xd3, 0xe2],       // shl rdx, cl
+        &[0x48, 0xd3, 0xea],       // shr rdx, cl
+        &[0xd3, 0xfa],             // sar edx, cl
+        &[0xd3, 0xe1],             // shl ecx, cl
+        &[0x49, 0xc1, 0xec, 0x04], // shr r12, 4
+        &[0x49, 0xd3, 0xe0],       // shl r8, cl
+        &[0xc0, 0xea, 0x03],       // shr dl, 3
+        &[0xc1, 0x23, 0x05],       // shl dword [rbx], 5
+        &[0xd3, 0x3b],             // sar dword [rbx], cl
+        &[0xc1, 0xc2, 0x05],       // rol edx, 5
+        &[0x48, 0xc1, 0xca, 0x0d], // ror rdx, 13
+        &[0xd3, 0xc2],             // rol edx, cl
+        &[0x48, 0xd3, 0xca],       // ror rdx, cl
+        &[0xc0, 0xc2, 0x03],       // rol dl, 3
+    ];
+    #[rustfmt::skip]
+    let gaps: &[&[u8]] = &[
+        &[],
+        &[0x48, 0x89, 0xd6],       // mov rsi, rdx
+        &[0x48, 0x8b, 0x33],       // mov rsi, [rbx]
+        &[0xb9, 3, 0, 0, 0],       // mov ecx, 3
+        &[0xba, 3, 0, 0, 0],       // mov edx, 3
+        &[0xc1, 0xe2, 0x02],       // shl edx, 2
+        &[0xd3, 0xea],             // shr edx, cl
+        &[0xff, 0xca],             // dec edx
+        &[0x31, 0xc2],             // xor edx, eax
+        &[0xeb, 0x00],             // jmp +0
+        &[0x48, 0x8b, 0x37],       // mov rsi, [rdi] (faults)
+    ];
+    let mut readers: Vec<Vec<u8>> = vec![
+        vec![0x9c, 0x5e],       // pushfq; pop rsi
+        vec![0x48, 0x11, 0xd8], // adc rax, rbx
+    ];
+    for condition in 0..16 {
+        readers.push(vec![0x70 | condition, 0x01, 0xf4]); // jcc +1 over hlt
+    }
+    // setnc dl; cmovb eax, edx
+    readers.push(vec![0x0f, 0x93, 0xc2, 0x0f, 0x42, 0xc2]);
+    const UNMAPPED: u64 = 0x1_0000_0000;
+    for shift in shifts {
+        for gap in gaps {
+            for reader in &readers {
+                // cmp rax, rbx; shift; gap; reader; pushfq; pop rbp; hlt
+                let code = [
+                    &[0x48, 0x39, 0xd8][..],
+                    shift,
+                    gap,
+                    reader,
+                    &[0x9c, 0x5d, 0xf4][..],
+                ]
+                .concat();
+                for (value, count) in [
+                    (0x8000_0001_c000_0003u64, 0u64),
+                    (0x7fff_fffe_7fff_ffff, 1),
+                    (0x0123_4567_89ab_cdef, 0x2c),
+                ] {
+                    let result = run_serialized(&code, |harness| {
+                        seed_registers_and_memory(harness);
+                        harness.cpu.gpr[RDX] = value;
+                        harness.cpu.gpr[RCX] = count;
+                        harness.cpu.gpr[RDI] = UNMAPPED;
+                    });
+                    if let Some(difference) = difference_in(&result, HOT_RAM) {
+                        panic!("{code:02x?} rdx={value:#x} rcx={count:#x}: {difference}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs producer, gap, reader, `pushfq; pop rbp; hlt` for every combination on every
+/// `(rax, rcx, rdx)`, with rbx at the scratch data, r13 at an operand that crosses a page (so its
+/// accesses take the interpreter fallback and come back) and rdi at an address with no page.
+/// Every reader follows a producer directly; after the other gaps, and with many producers, a
+/// share of them that shifts from one producer to the next.
+fn check_flag_paths(
+    producers: &[&[u8]],
+    gaps: &[&[u8]],
+    readers: &[Vec<u8>],
+    operands: &[(u64, u64, u64)],
+) {
+    const UNMAPPED: u64 = 0x1_0000_0000;
+    const PAGE: u64 = 0x1000;
+    /// A program costs far more on the WebAssembly backend and under Rosetta than natively.
+    const MANY_PRODUCERS: usize = 64;
+    for (producer_index, producer) in producers.iter().enumerate() {
+        for (gap_index, gap) in gaps.iter().enumerate() {
+            let stride = match (gap_index, producers.len()) {
+                (_, MANY_PRODUCERS..) => 8.min(readers.len()),
+                (0, _) => 1,
+                _ => 4,
+            };
+            let first = (producer_index + gap_index) % stride;
+            for reader in readers.iter().skip(first).step_by(stride) {
+                let code = [*producer, *gap, &reader[..], &[0x9c, 0x5d, 0xf4]].concat();
+                for &(rax, rcx, rdx) in operands {
+                    let result = run_serialized(&code, |harness| {
+                        seed_registers_and_memory(harness);
+                        harness.cpu.gpr[RAX] = rax;
+                        harness.cpu.gpr[RCX] = rcx;
+                        harness.cpu.gpr[RDX] = rdx;
+                        harness.cpu.gpr[RDI] = UNMAPPED;
+                        let data = harness.cpu.gpr[RBX];
+                        harness.write(data, &rcx.to_le_bytes());
+                        harness.cpu.gpr[13] = (data | (PAGE - 1)) - 2;
+                    });
+                    if let Some(difference) = difference_in(&result, HOT_RAM) {
+                        panic!("{code:02x?} rax={rax:#x} rcx={rcx:#x} rdx={rdx:#x}: {difference}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every jcc over a hlt, setcc and cmovcc, a second jcc after the first, and the readers of CF.
+fn every_condition() -> Vec<Vec<u8>> {
+    let mut readers: Vec<Vec<u8>> = (0..16u8)
+        .map(|condition| vec![0x70 | condition, 0x01, 0xf4])
+        .collect();
+    readers.push(vec![0x72, 0x03, 0x7c, 0x01, 0xf4]); // jb +3; jl +1; hlt
+    readers.push(vec![0x0f, 0x97, 0xc1, 0x0f, 0x4c, 0xf0]); // seta cl; cmovl esi, eax
+    readers.push(vec![0x0f, 0x92, 0x03, 0x48, 0x0f, 0x44, 0x33]); // setb [rbx]; cmove rsi, [rbx]
+    readers.push(vec![0x48, 0x11, 0xf6]); // adc rsi, rsi
+    readers.push(vec![0xff, 0xce]); // dec esi
+    readers
+}
+
+/// What can come between a flag writer and a reader without touching the flags: nothing, moves
+/// that overwrite the operands, a store over the memory operand, vector instructions whose
+/// interpreter fallback is and is not taken, the end of the block, a fault.
+#[rustfmt::skip]
+const FLAG_KEEPING_GAPS: &[&[u8]] = &[
+    &[],
+    &[0xb8, 7, 0, 0, 0, 0xb9, 9, 0, 0, 0],       // mov eax, 7; mov ecx, 9
+    &[0x48, 0x89, 0x13, 0x48, 0x8b, 0x33],       // mov [rbx], rdx; mov rsi, [rbx]
+    &[0x0f, 0x10, 0x03, 0x0f, 0x11, 0x43, 0x20], // movups xmm0, [rbx]; movups [rbx + 32], xmm0
+    &[0x41, 0x0f, 0x10, 0x45, 0x00],             // movups xmm0, [r13]
+    &[0x66, 0x0f, 0xfe, 0xc1, 0x48, 0x98],       // paddd xmm0, xmm1; cdqe
+    &[0xeb, 0x00],                               // jmp +0
+    &[0x48, 0x8b, 0x37],                         // mov rsi, [rdi]
+    &[0x0f, 0x10, 0x07],                         // movups xmm0, [rdi]
+];
+
+const COMPARED: &[(u64, u64, u64)] = &[
+    (0, 0, 0),
+    (0xffff_ffff_ffff_ff80, 0x7f, 1),
+    (0x1234_8000_7fff_8000, 0xffff_ffff_8000_7fff, 0x80),
+    (0x8000_0000_0000_0001, 0x7fff_ffff_ffff_ffff, 5),
+];
+
+#[test]
+fn compares_reach_every_reader_wherever_their_operands_are() {
+    #[rustfmt::skip]
+    let compares: &[&[u8]] = &[
+        &[0x38, 0xc8],                         // cmp al, cl
+        &[0x66, 0x39, 0xc8],                   // cmp ax, cx
+        &[0x39, 0xc8],                         // cmp eax, ecx
+        &[0x48, 0x39, 0xc8],                   // cmp rax, rcx
+        &[0x38, 0xe1],                         // cmp cl, ah
+        &[0x41, 0x38, 0xc4],                   // cmp r12b, al
+        &[0x41, 0x38, 0xc0],                   // cmp r8b, al
+        &[0x80, 0x3b, 0x00],                   // cmp byte [rbx], 0
+        &[0x80, 0x3b, 0x7f],                   // cmp byte [rbx], 0x7f
+        &[0x80, 0x3b, 0x80],                   // cmp byte [rbx], 0x80
+        &[0x66, 0x81, 0x3b, 0xff, 0x7f],       // cmp word [rbx], 0x7fff
+        &[0x83, 0x3b, 0xff],                   // cmp dword [rbx], -1
+        &[0x48, 0x83, 0x3b, 0x80],             // cmp qword [rbx], -128
+        &[0x38, 0x03],                         // cmp [rbx], al
+        &[0x3a, 0x03],                         // cmp al, [rbx]
+        &[0x66, 0x3b, 0x03],                   // cmp ax, [rbx]
+        &[0x3b, 0x03],                         // cmp eax, [rbx]
+        &[0x48, 0x39, 0x03],                   // cmp [rbx], rax
+        &[0x3c, 0x00],                         // cmp al, 0
+        &[0x3c, 0x80],                         // cmp al, 0x80
+        &[0x3d, 0x80, 0xff, 0xff, 0xff],       // cmp eax, -128
+        &[0x3d, 0x00, 0x00, 0x00, 0x80],       // cmp eax, 0x80000000
+        &[0x48, 0x3d, 0xff, 0xff, 0xff, 0x7f], // cmp rax, 0x7fffffff
+        &[0x84, 0xc0],                         // test al, al
+        &[0x84, 0xc8],                         // test al, cl
+        &[0x84, 0xe4],                         // test ah, ah
+        &[0x66, 0x85, 0xc0],                   // test ax, ax
+        &[0x85, 0xc0],                         // test eax, eax
+        &[0xa8, 0x01],                         // test al, 1
+        &[0xa8, 0x81],                         // test al, 0x81
+        &[0xa9, 0x05, 0x00, 0x00, 0x00],       // test eax, 5
+        &[0x48, 0xa9, 0, 0, 0, 0x80],          // test rax, -0x80000000
+        &[0xa9, 0, 0, 0, 0],                   // test eax, 0
+        &[0xf6, 0x03, 0x80],                   // test byte [rbx], 0x80
+        &[0xf6, 0x03, 0x04],                   // test byte [rbx], 4
+        &[0x84, 0x03],                         // test [rbx], al
+        &[0x48, 0x85, 0x03],                   // test [rbx], rax
+        &[0x3b, 0x07],                         // cmp eax, [rdi] (faults)
+    ];
+    check_flag_paths(compares, FLAG_KEEPING_GAPS, &every_condition(), COMPARED);
+}
+
+#[test]
+fn alu_flags_reach_every_reader_from_memory_and_constant_operands() {
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0x03, 0x03],                         // add eax, [rbx]
+        &[0x48, 0x2b, 0x03],                   // sub rax, [rbx]
+        &[0x23, 0x03],                         // and eax, [rbx]
+        &[0x48, 0x0b, 0x03],                   // or rax, [rbx]
+        &[0x33, 0x03],                         // xor eax, [rbx]
+        &[0x02, 0x03],                         // add al, [rbx]
+        &[0x66, 0x2b, 0x03],                   // sub ax, [rbx]
+        &[0x4c, 0x03, 0x03],                   // add r8, [rbx]
+        &[0x48, 0x33, 0x1b],                   // xor rbx, [rbx]
+        &[0x03, 0x03, 0x2b, 0x43, 0x08],       // add eax, [rbx]; sub eax, [rbx + 8]
+        &[0x83, 0xc0, 0xff],                   // add eax, -1
+        &[0x48, 0x83, 0xc0, 0x80],             // add rax, -128
+        &[0x48, 0x83, 0xe8, 0x80],             // sub rax, -128
+        &[0x83, 0xe8, 0xff],                   // sub eax, -1
+        &[0x05, 0x00, 0x00, 0x00, 0x80],       // add eax, 0x80000000
+        &[0x83, 0xe0, 0xf0],                   // and eax, -16
+        &[0x48, 0x83, 0xe0, 0xf8],             // and rax, -8
+        &[0x48, 0x25, 0x05, 0x10, 0x00, 0x00], // and rax, 0x1005
+        &[0x83, 0xe0, 0x00],                   // and eax, 0
+        &[0x83, 0xc8, 0xff],                   // or eax, -1
+        &[0x0d, 0x00, 0x00, 0x00, 0x80],       // or eax, 0x80000000
+        &[0x83, 0xf0, 0x01],                   // xor eax, 1
+        &[0x48, 0x83, 0xf0, 0xff],             // xor rax, -1
+        &[0x09, 0xc8],                         // or eax, ecx
+        &[0x48, 0x31, 0xc8],                   // xor rax, rcx
+        &[0x03, 0x07],                         // add eax, [rdi] (faults)
+    ];
+    check_flag_paths(writers, FLAG_KEEPING_GAPS, &every_condition(), COMPARED);
+}
+
+/// A chain of adcx and adox keeps both carries in host registers: between them mulx, moves and
+/// loads, one that takes the interpreter fallback and one that faults, and after them every
+/// reader. Both carries start set and clear.
+#[test]
+fn adcx_and_adox_chains_leave_their_carries_to_every_reader() {
+    #[rustfmt::skip]
+    let starts: &[&[u8]] = &[
+        &[0x31, 0xf6],             // xor esi, esi
+        &[0x48, 0x01, 0xc8],       // add rax, rcx
+        &[0x48, 0x39, 0xc8],       // cmp rax, rcx
+        &[0xff, 0xc6],             // inc esi
+        &[0xd1, 0xe0],             // shl eax, 1
+    ];
+    #[rustfmt::skip]
+    let links: &[&[u8]] = &[
+        &[],
+        &[0xc4, 0x62, 0xf3, 0xf6, 0x03],       // mulx r8, rcx, [rbx]
+        &[0xc4, 0x42, 0xfb, 0xf6, 0x45, 0x00], // mulx r8, rax, [r13]
+        &[0x48, 0x89, 0xc6],                   // mov rsi, rax
+        &[0x48, 0x8b, 0x37],                   // mov rsi, [rdi]
+        &[0x01, 0x03],                         // add [rbx], eax
+        &[0xeb, 0x00],                         // jmp +0
+    ];
+    #[rustfmt::skip]
+    let chains: &[(&[u8], &[u8])] = &[
+        // adcx rax, rcx; adox rdx, rcx
+        (&[0x66, 0x48, 0x0f, 0x38, 0xf6, 0xc1], &[0xf3, 0x48, 0x0f, 0x38, 0xf6, 0xd1]),
+        // adox r8, rax; adox r8, [rbx]
+        (&[0xf3, 0x4c, 0x0f, 0x38, 0xf6, 0xc0], &[0xf3, 0x4c, 0x0f, 0x38, 0xf6, 0x03]),
+        // adcx eax, ecx; adcx eax, eax
+        (&[0x66, 0x0f, 0x38, 0xf6, 0xc1], &[0x66, 0x0f, 0x38, 0xf6, 0xc0]),
+    ];
+    let mut producers: Vec<Vec<u8>> = Vec::new();
+    for start in starts {
+        for link in links {
+            for (first, second) in chains {
+                producers.push([*start, first, link, second, first, second].concat());
+            }
+        }
+    }
+    let producers: Vec<&[u8]> = producers.iter().map(|code| &code[..]).collect();
+    let operands = [
+        (u64::MAX, 1, u64::MAX),
+        (1, u64::MAX, 0),
+        (0x8000_0000, 0x8000_0000, 0xffff_ffff),
+    ];
+    check_flag_paths(
+        &producers,
+        &[&[], &[0x0f, 0x10, 0x03]],
+        &every_condition(),
+        &operands,
+    );
+}
+
+#[test]
+fn multiplies_and_negations_reach_every_reader_from_a_pending_record() {
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0x0f, 0xaf, 0xc1],                         // imul eax, ecx
+        &[0x48, 0x0f, 0xaf, 0xc1],                   // imul rax, rcx
+        &[0x48, 0x0f, 0xaf, 0xc0],                   // imul rax, rax
+        &[0x0f, 0xaf, 0x03],                         // imul eax, [rbx]
+        &[0x48, 0x0f, 0xaf, 0x03],                   // imul rax, [rbx]
+        &[0x4c, 0x0f, 0xaf, 0xc0],                   // imul r8, rax
+        &[0x4c, 0x0f, 0xaf, 0xe0],                   // imul r12, rax
+        &[0x6b, 0xc8, 0x7f],                         // imul ecx, eax, 127
+        &[0x48, 0x6b, 0xc0, 0xff],                   // imul rax, rax, -1
+        &[0x48, 0x69, 0x0b, 0x00, 0x00, 0x00, 0x80], // imul rcx, [rbx], -0x80000000
+        &[0x66, 0x0f, 0xaf, 0xc1],                   // imul ax, cx
+        &[0x0f, 0xaf, 0xc1, 0x0f, 0xaf, 0xc2],       // imul eax, ecx; imul eax, edx
+        &[0x01, 0xc8, 0x0f, 0xaf, 0x07],             // add eax, ecx; imul eax, [rdi] (faults)
+        &[0xf7, 0xd8],                               // neg eax
+        &[0x48, 0xf7, 0xd8],                         // neg rax
+        &[0x49, 0xf7, 0xdc],                         // neg r12
+        &[0xf6, 0xdc],                               // neg ah
+        &[0xf7, 0x1b],                               // neg dword [rbx]
+    ];
+    let mut operands = COMPARED.to_vec();
+    operands.extend([
+        (0x7fff_ffff, 1, 0),
+        (0xffff_ffff_8000_0000, 1, 0),
+        (0x10_0000, 0x1000, 0xffff_ffff),
+        (1 << 62, 2, 0),
+        (i64::MIN as u64, u64::MAX, 0),
+    ]);
+    check_flag_paths(writers, FLAG_KEEPING_GAPS, &every_condition(), &operands);
+}
+
+/// The carry goes to adc and sbb from the host flags in either sense, from an inc's record, and
+/// from a record in `Cpu`; theirs goes on to the next one, across instructions that keep the
+/// carry-in where the pending record names it, and to every reader.
+#[test]
+fn adc_and_sbb_chains_match_the_interpreter() {
+    #[rustfmt::skip]
+    let carries: &[&[u8]] = &[
+        &[0x48, 0x01, 0xc8],             // add rax, rcx
+        &[0x48, 0x39, 0xc8],             // cmp rax, rcx
+        &[0x38, 0xc8],                   // cmp al, cl
+        &[0x48, 0x85, 0xc0],             // test rax, rax
+        &[0x48, 0x01, 0xc8, 0xff, 0xc6], // add rax, rcx; inc esi
+        &[0x48, 0xd1, 0xe0],             // shl rax, 1
+        &[0x48, 0x0f, 0xaf, 0xc1],       // imul rax, rcx
+        &[0x39, 0xc8, 0xeb, 0x00],       // cmp eax, ecx; jmp +0
+        &[0xf9],                         // stc
+    ];
+    #[rustfmt::skip]
+    let users: &[&[u8]] = &[
+        &[0x48, 0x11, 0xca],             // adc rdx, rcx
+        &[0x11, 0xca],                   // adc edx, ecx
+        &[0x48, 0x19, 0xca],             // sbb rdx, rcx
+        &[0x19, 0xca],                   // sbb edx, ecx
+        &[0x48, 0x11, 0xd2],             // adc rdx, rdx
+        &[0x48, 0x19, 0xd2],             // sbb rdx, rdx
+        &[0x19, 0xd2],                   // sbb edx, edx
+        &[0x48, 0x83, 0xd2, 0x00],       // adc rdx, 0
+        &[0x48, 0x83, 0xda, 0xff],       // sbb rdx, -1
+        &[0x81, 0xda, 0, 0, 0, 0x80],    // sbb edx, 0x80000000
+        &[0x48, 0x13, 0x13],             // adc rdx, [rbx]
+        &[0x1b, 0x13],                   // sbb edx, [rbx]
+        &[0x49, 0x13, 0x55, 0x00],       // adc rdx, [r13] (crosses a page)
+        &[0x48, 0x13, 0x17],             // adc rdx, [rdi] (faults)
+        &[0x49, 0x11, 0xc8],             // adc r8, rcx
+        &[0x4c, 0x11, 0xc2],             // adc rdx, r8
+        &[0x49, 0x19, 0xcc],             // sbb r12, rcx
+        &[0x10, 0xca],                   // adc dl, cl
+        &[0x66, 0x19, 0xca],             // sbb dx, cx
+        &[0x48, 0x11, 0x13],             // adc [rbx], rdx
+        &[0x83, 0x1b, 0x01],             // sbb dword [rbx], 1
+    ];
+    #[rustfmt::skip]
+    let nexts: &[&[u8]] = &[
+        &[],
+        &[0x48, 0x11, 0xce],             // adc rsi, rcx
+        &[0x48, 0x1b, 0x73, 0x08],       // sbb rsi, [rbx + 8]
+        &[0x89, 0xc2, 0x48, 0x8b, 0x37], // mov edx, eax; mov rsi, [rdi] (faults)
+        &[0x48, 0x01, 0x03],             // add [rbx], rax
+        &[0xd3, 0xe6],                   // shl esi, cl
+        &[0x66, 0x48, 0x0f, 0x38, 0xf6, 0xf0], // adcx rsi, rax
+    ];
+    let chain = |parts: [&[u8]; 3]| parts.concat();
+    let producers: Vec<Vec<u8>> = carries
+        .iter()
+        .flat_map(|&carry| {
+            users
+                .iter()
+                .flat_map(move |&user| nexts.iter().map(move |&next| chain([carry, user, next])))
+        })
+        .collect();
+    let producers: Vec<&[u8]> = producers.iter().map(|code| &code[..]).collect();
+    // One reader of each flag, and none.
+    #[rustfmt::skip]
+    let readers: Vec<Vec<u8>> = vec![
+        vec![],
+        vec![0x72, 0x01, 0xf4],                               // jb +1; hlt
+        vec![0x7e, 0x01, 0xf4],                               // jle +1; hlt
+        vec![0x0f, 0x97, 0xc1, 0x0f, 0x40, 0xf0],             // seta cl; cmovo esi, eax
+    ];
+    check_flag_paths(&producers, &[&[], &[0xeb, 0x00]], &readers, COMPARED);
+}
+
+#[test]
+fn counts_and_narrow_shifts_reach_every_reader_from_a_pending_record() {
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0xf3, 0x0f, 0xb8, 0xc1],             // popcnt eax, ecx
+        &[0xf3, 0x48, 0x0f, 0xb8, 0xc0],       // popcnt rax, rax
+        &[0xf3, 0x48, 0x0f, 0xb8, 0x03],       // popcnt rax, [rbx]
+        &[0xf3, 0x4c, 0x0f, 0xb8, 0xc0],       // popcnt r8, rax
+        &[0x66, 0xf3, 0x0f, 0xb8, 0xc1],       // popcnt ax, cx
+        &[0xf3, 0x0f, 0xbc, 0xc1],             // tzcnt eax, ecx
+        &[0xf3, 0x48, 0x0f, 0xbc, 0xc0],       // tzcnt rax, rax
+        &[0xf3, 0x48, 0x0f, 0xbd, 0xc1],       // lzcnt rax, rcx
+        &[0xf3, 0x0f, 0xbd, 0x03],             // lzcnt eax, [rbx]
+        &[0x0f, 0xbc, 0xc1],                   // bsf eax, ecx
+        &[0x48, 0x0f, 0xbc, 0xc0],             // bsf rax, rax
+        &[0x48, 0x0f, 0xbc, 0x03],             // bsf rax, [rbx]
+        &[0x0f, 0xbd, 0xc1],                   // bsr eax, ecx
+        &[0x48, 0x0f, 0xbd, 0xd0],             // bsr rdx, rax
+        &[0x4c, 0x0f, 0xbd, 0xc1],             // bsr r8, rcx
+        &[0x49, 0x0f, 0xbd, 0xc0],             // bsr rax, r8
+        &[0xc4, 0xe2, 0x70, 0xf2, 0xc2],       // andn eax, ecx, edx
+        &[0xc4, 0xe2, 0xf8, 0xf2, 0x03],       // andn rax, rax, [rbx]
+        &[0xd0, 0xe8],                         // shr al, 1
+        &[0xc0, 0xe9, 0x04],                   // shr cl, 4
+        &[0xc0, 0xe0, 0x07],                   // shl al, 7
+        &[0xd0, 0xf8],                         // sar al, 1
+        &[0x41, 0xc0, 0xfc, 0x03],             // sar r12b, 3
+        &[0xd0, 0xec],                         // shr ah, 1
+        &[0x66, 0xc1, 0xe8, 0x05],             // shr ax, 5
+        &[0x66, 0xd1, 0xe0],                   // shl ax, 1
+        &[0x66, 0xc1, 0xf9, 0x0f],             // sar cx, 15
+        &[0xc0, 0x2b, 0x02],                   // shr byte [rbx], 2
+        &[0x01, 0xc8, 0xf3, 0x0f, 0xb8, 0x07], // add eax, ecx; popcnt eax, [rdi] (faults)
+        &[0x01, 0xc8, 0x0f, 0xbc, 0x07],       // add eax, ecx; bsf eax, [rdi] (faults)
+    ];
+    check_flag_paths(writers, FLAG_KEEPING_GAPS, &every_condition(), COMPARED);
+}
+
+/// bt and its writing forms replace CF alone: what is before them decides every other flag.
+#[test]
+fn bit_tests_keep_the_other_flags_from_every_record() {
+    #[rustfmt::skip]
+    let before: &[&[u8]] = &[
+        &[],
+        &[0x01, 0xc8],                         // add eax, ecx
+        &[0x48, 0x39, 0xc8],                   // cmp rax, rcx
+        &[0xff, 0xc8],                         // dec eax
+        &[0x48, 0x19, 0xc8],                   // sbb rax, rcx
+        &[0x0f, 0xaf, 0xc1],                   // imul eax, ecx
+        &[0xd1, 0xe0],                         // shl eax, 1
+        &[0x66, 0x48, 0x0f, 0x38, 0xf6, 0xf0], // adcx rsi, rax
+    ];
+    #[rustfmt::skip]
+    let tests: &[&[u8]] = &[
+        &[0x0f, 0xba, 0xe0, 0x1f],             // bt eax, 31
+        &[0x48, 0x0f, 0xba, 0xe0, 0x3f],       // bt rax, 63
+        &[0x66, 0x0f, 0xba, 0xe0, 0x0f],       // bt ax, 15
+        &[0x0f, 0xa3, 0xc8],                   // bt eax, ecx
+        &[0x48, 0x0f, 0xa3, 0xc8],             // bt rax, rcx
+        &[0x66, 0x0f, 0xa3, 0xc8],             // bt ax, cx
+        &[0x4c, 0x0f, 0xa3, 0xc0],             // bt rax, r8
+        &[0x0f, 0xba, 0x23, 0x07],             // bt dword [rbx], 7
+        &[0x66, 0x0f, 0xba, 0x23, 0x0f],       // bt word [rbx], 15
+        &[0x0f, 0xa3, 0x0b],                   // bt [rbx], ecx
+        &[0x0f, 0xba, 0x27, 0x07],             // bt dword [rdi], 7 (faults)
+        &[0x0f, 0xba, 0xe8, 0x05],             // bts eax, 5
+        &[0x48, 0x0f, 0xba, 0xe8, 0x3f],       // bts rax, 63
+        &[0x48, 0x0f, 0xb3, 0xc8],             // btr rax, rcx
+        &[0x0f, 0xba, 0xf0, 0x1f],             // btr eax, 31
+        &[0x0f, 0xbb, 0xc8],                   // btc eax, ecx
+        &[0x48, 0x0f, 0xbb, 0xc0],             // btc rax, rax
+        &[0x66, 0x0f, 0xab, 0xc8],             // bts ax, cx
+        &[0x49, 0x0f, 0xba, 0xe8, 0x01],       // bts r8, 1
+    ];
+    #[rustfmt::skip]
+    let nexts: &[&[u8]] = &[
+        &[],
+        &[0x01, 0xc8],                         // add eax, ecx
+        &[0xff, 0xc6],                         // inc esi
+        &[0x48, 0x11, 0xce],                   // adc rsi, rcx
+        &[0xd3, 0xe6],                         // shl esi, cl
+        &[0x48, 0x8b, 0x37],                   // mov rsi, [rdi] (faults)
+    ];
+    let mut producers = Vec::new();
+    for before in before {
+        for test in tests {
+            for next in nexts {
+                producers.push([*before, *test, *next].concat());
+            }
+        }
+    }
+    let producers: Vec<&[u8]> = producers.iter().map(|code| &code[..]).collect();
+    check_flag_paths(
+        &producers,
+        &[&[], &[0xeb, 0x00]],
+        &every_condition(),
+        COMPARED,
+    );
+}
+
+/// A run of pushes and pops behind one probe (`stack_run`) uses registers that a pending record
+/// may sit in. A push and pop first put the stack's page in the TLB: without it every run would
+/// take its fallback, as the one on a misaligned stack does.
+#[test]
+fn stack_runs_keep_the_flags_of_every_record_before_them() {
+    #[rustfmt::skip]
+    let producers: &[&[u8]] = &[
+        &[0x48, 0x39, 0xc8],                   // cmp rax, rcx
+        &[0x48, 0x03, 0x03],                   // add rax, [rbx]
+        &[0xff, 0xc8],                         // dec eax
+        &[0x48, 0xd3, 0xe0],                   // shl rax, cl
+        &[0x48, 0x0f, 0xaf, 0xc1],             // imul rax, rcx
+        &[0x48, 0x39, 0xc8, 0x48, 0x11, 0xca], // cmp rax, rcx; adc rdx, rcx
+        &[0x48, 0x39, 0xc8, 0x48, 0x19, 0xd2], // cmp rax, rcx; sbb rdx, rdx
+        &[0x48, 0x0f, 0xa3, 0xc8],             // bt rax, rcx
+        &[0x0f, 0xbb, 0xca],                   // btc edx, ecx
+        &[0x66, 0x48, 0x0f, 0x38, 0xf6, 0xf0], // adcx rsi, rax
+    ];
+    #[rustfmt::skip]
+    let runs: &[&[u8]] = &[
+        &[0x50, 0x41, 0x58],                                     // push rax; pop r8
+        &[0x50, 0x51, 0x89, 0xd0, 0x59, 0x5e],                   // push rax; push rcx; mov eax, edx; pop rcx; pop rsi
+        &[0x48, 0x8d, 0x64, 0x24, 0xfd, 0x50, 0x51, 0x59, 0x5e], // lea rsp, [rsp - 3]; push rax; push rcx; pop rcx; pop rsi
+    ];
+    let producers: Vec<Vec<u8>> = producers
+        .iter()
+        .map(|producer| [&[0x53, 0x5b], *producer].concat()) // push rbx; pop rbx
+        .collect();
+    let producers: Vec<&[u8]> = producers.iter().map(|code| &code[..]).collect();
+    check_flag_paths(&producers, runs, &every_condition(), COMPARED);
+}

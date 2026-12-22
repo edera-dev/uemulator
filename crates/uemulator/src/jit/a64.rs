@@ -311,6 +311,25 @@ pub(crate) enum AtomicOp {
     Set = 3,
 }
 
+/// Whether an instruction the encoders here make writes NZCV. A `bl` is not one: what a callee
+/// leaves is not in its encoding.
+pub(crate) fn writes_nzcv(word: u32) -> bool {
+    /// adds/subs (immediate); adds/subs (register); ands (immediate); ands/bics (register);
+    /// adcs/sbcs, rmif and setf; ccmp/ccmn; fcmp; fccmp; msr nzcv
+    const WRITERS: [(u32, u32); 9] = [
+        (0x3f00_0000, 0x3100_0000),
+        (0x3f00_0000, 0x2b00_0000),
+        (0x7f80_0000, 0x7200_0000),
+        (0x7f00_0000, 0x6a00_0000),
+        (0x3fe0_0000, 0x3a00_0000),
+        (0x3fe0_0000, 0x3a40_0000),
+        (0xff20_fc07, 0x1e20_2000),
+        (0xff20_0c00, 0x1e20_0400),
+        (0xffff_ffe0, 0xd51b_4200),
+    ];
+    WRITERS.iter().any(|&(mask, value)| word & mask == value)
+}
+
 /// The general registers an encoded instruction writes, which every encoder must declare when it
 /// hands its word to `Asm::put`: that is how `reserved` registers are kept from being used as
 /// scratch. An encoder added without thinking about it cannot compile without picking one.
@@ -1128,11 +1147,32 @@ impl Asm {
         self.reg3(0x0b00_0000 | shift << IMM6_SHIFT, rd, rn, rm, is64);
     }
 
+    /// 64-bit `sub rd, rn, rm, asr #shift`.
+    pub fn sub_asr(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        const ASR: u32 = 2 << 22;
+        self.reg3(0x4b00_0000 | ASR | shift << IMM6_SHIFT, rd, rn, rm, true);
+    }
+
+    /// 64-bit `sub rd, rn, w<rm>, sxtw`. Register 31 is sp here as `rd` and `rn`.
+    pub fn sub_sxtw(&mut self, rd: u32, rn: u32, rm: u32) {
+        const SXTW: u32 = 6 << 13;
+        self.reg3(0x4b20_0000 | SXTW, rd, rn, rm, true);
+    }
+
     pub fn cmp(&mut self, rn: u32, rm: u32, is64: bool) {
         self.subs(XZR, rn, rm, is64);
     }
     pub fn cmp_imm(&mut self, rn: u32, imm: u32, is64: bool) {
         self.subs_imm(XZR, rn, imm, is64);
+    }
+    /// `cmp wn, wm, uxtb` or `uxth`: the zero-extended low `size` (1 or 2) bytes of `rm`.
+    pub fn cmp_extended(&mut self, rn: u32, rm: u32, size: u8) {
+        const OPTION_SHIFT: u32 = 13;
+        debug_assert!(size == 1 || size == 2);
+        self.put(
+            0x6b20_001f | rm << RM_SHIFT | (size as u32 - 1) << OPTION_SHIFT | rn << RN_SHIFT,
+            Writes::Nothing,
+        );
     }
     pub fn tst(&mut self, rn: u32, rm: u32, is64: bool) {
         self.ands(XZR, rn, rm, is64);
@@ -1161,7 +1201,7 @@ impl Asm {
         self.logic_imm(0x1200_0000, rd, rn, imm, is64)
     }
 
-    /// The other bitmask-immediate operations; see `logic_imm` for the meaning of the result.
+    /// `ands rd, rn, #imm`, with `and_imm`'s contract.
     #[must_use]
     pub fn ands_imm(&mut self, rd: u32, rn: u32, imm: u64, is64: bool) -> bool {
         self.logic_imm(0x7200_0000, rd, rn, imm, is64)
@@ -1914,6 +1954,46 @@ impl Asm {
         self.put(base | vn << RN_SHIFT | vd, Writes::Nothing);
     }
 
+    /// Counts the ones of `rn` (FEAT_CSSC: `host_has_cssc`).
+    pub fn cnt(&mut self, rd: u32, rn: u32, is64: bool) {
+        let sf = if is64 { SF } else { 0 };
+        self.put(sf | 0x5ac0_1c00 | rn << RN_SHIFT | rd, Writes::Gp(rd));
+    }
+
+    /// Counts the zeros below the lowest one of `rn` (FEAT_CSSC: `host_has_cssc`).
+    pub fn ctz(&mut self, rd: u32, rn: u32, is64: bool) {
+        let sf = if is64 { SF } else { 0 };
+        self.put(sf | 0x5ac0_1800 | rn << RN_SHIFT | rd, Writes::Gp(rd));
+    }
+
+    /// `cmn wzr, rm, lsl #shift`: N and Z of the low bits of `rm`, moved to the top.
+    pub fn test_shifted_word(&mut self, rm: u32, shift: u32) {
+        const ADDS_W_LSL: u32 = 0x2b00_0000;
+        const AMOUNT_SHIFT: u32 = 10;
+        self.put(
+            ADDS_W_LSL | rm << RM_SHIFT | shift << AMOUNT_SHIFT | XZR << RN_SHIFT | XZR,
+            Writes::Nothing,
+        );
+    }
+
+    /// `cmp rn, wm, sxtw`: Z when `rn` is its low word `wm` sign-extended.
+    pub fn cmp_sign_extended_word(&mut self, rn: u32, rm: u32) {
+        const SUBS_SXTW: u32 = 0xeb20_c000;
+        self.put(
+            SUBS_SXTW | rm << RM_SHIFT | rn << RN_SHIFT | XZR,
+            Writes::Nothing,
+        );
+    }
+
+    /// `cmp rn, rm, asr #63`: Z when `rn` is all copies of the sign of `rm`.
+    pub fn cmp_sign_of(&mut self, rn: u32, rm: u32) {
+        const SUBS_ASR_63: u32 = 0xeb80_fc00;
+        self.put(
+            SUBS_ASR_63 | rm << RM_SHIFT | rn << RN_SHIFT | XZR,
+            Writes::Nothing,
+        );
+    }
+
     /// `fcmp sn, sm` (`double` false) or `fcmp dn, dm`: NZCV from comparing the low elements.
     pub fn fcmp_scalar(&mut self, vn: u32, vm: u32, double: bool) {
         let base = if double { 0x1e60_2000 } else { 0x1e20_2000 };
@@ -2269,6 +2349,111 @@ mod tests {
         let fun: extern "C" fn(u64, u64) -> u64 =
             unsafe { core::mem::transmute(m.base() as usize) };
         fun(a0, a1)
+    }
+
+    /// llvm-mc: smull x0, w8, w9; cmp x0, w8, sxtw; cmp x0, x8, asr #63
+    #[test]
+    fn product_checks_encode() {
+        let mut a = Asm::new(0);
+        a.smull(0, 8, 9);
+        a.cmp_sign_extended_word(0, 8);
+        a.cmp_sign_of(0, 8);
+        assert_eq!(a.code, [0x9b29_7d00, 0xeb28_c01f, 0xeb88_fc1f]);
+    }
+
+    /// llvm-mc: cnt x0, x8; cnt w0, w8; ctz x0, x8; ctz w0, w8; bics x0, x8, x9;
+    /// bic w0, w8, w9; cmn wzr, w8, lsl #24
+    #[test]
+    fn bit_count_and_clear_forms_encode() {
+        let mut a = Asm::new(0);
+        a.cnt(0, 8, true);
+        a.cnt(0, 8, false);
+        a.ctz(0, 8, true);
+        a.ctz(0, 8, false);
+        a.bics(0, 8, 9, true);
+        a.bic(0, 8, 9, false);
+        a.test_shifted_word(8, 24);
+        assert_eq!(
+            a.code,
+            [
+                0xdac0_1d00,
+                0x5ac0_1d00,
+                0xdac0_1900,
+                0x5ac0_1900,
+                0xea29_0100,
+                0x0a29_0100,
+                0x2b08_63ff
+            ]
+        );
+    }
+
+    #[test]
+    fn the_flag_setting_encodings_are_recognised() {
+        type Emit = fn(&mut Asm);
+        let writers: [Emit; 14] = [
+            |a| a.adds_imm(0, 1, 5, true),
+            |a| a.subs_imm(8, 8, 1, false),
+            |a| a.cmp_imm(3, 1, true),
+            |a| a.adds(0, 1, 2, false),
+            |a| a.subs(0, 1, 2, true),
+            |a| a.cmp_extended(0, 1, 1),
+            |a| a.ands(0, 1, 2, true),
+            |a| a.tst_imm(0, 0xff, false),
+            |a| a.adcs(0, 1, 2, true),
+            |a| a.sbcs(0, 1, 2, false),
+            |a| a.msr_nzcv(5),
+            |a| a.fcmp_scalar(1, 2, false),
+            |a| a.fcmp_scalar(1, 2, true),
+            |a| assert!(a.ands_imm(1, 1, 1, true)),
+        ];
+        for (index, emit) in writers.iter().enumerate() {
+            let mut a = Asm::new(0);
+            emit(&mut a);
+            assert!(
+                writes_nzcv(a.code[0]),
+                "writer {index}: {:#010x}",
+                a.code[0]
+            );
+        }
+        let others: [Emit; 16] = [
+            |a| a.add_imm(0, 1, 5, true),
+            |a| a.sub_imm(0, 1, 5, false),
+            |a| a.add(0, 1, 2, true),
+            |a| a.sub(0, 1, 2, false),
+            |a| a.and(0, 1, 2, true),
+            |a| a.orr(0, 1, 2, true),
+            |a| a.eor(0, 1, 2, false),
+            |a| a.cset(0, EQ),
+            |a| a.csel(0, 1, 2, EQ),
+            |a| a.mrs_nzcv(0),
+            |a| a.ldr(0, 1, 8),
+            |a| a.ldp_off(0, 1, 2, 16),
+            |a| a.mov_imm(0, 0x1234),
+            |a| a.ldr_q(16, 19, 0x100),
+            |a| a.vec_op(VEC_ORR, 0, 1, 2, 3),
+            |a| assert!(a.and_imm(1, 1, 1, true)),
+        ];
+        for (index, emit) in others.iter().enumerate() {
+            let mut a = Asm::new(0);
+            emit(&mut a);
+            assert!(
+                !writes_nzcv(a.code[0]),
+                "other {index}: {:#010x}",
+                a.code[0]
+            );
+        }
+    }
+
+    /// llvm-mc: cmp w0, w8, uxtb; cmp w1, w15, uxth; ands w8, w8, #0xff; ands x9, x10, #0xff00
+    #[test]
+    fn narrow_compares_and_ands_encode_like_the_assembler() {
+        let mut a = Asm::new(0);
+        a.cmp_extended(0, 8, 1);
+        a.cmp_extended(1, 15, 2);
+        assert!(a.ands_imm(8, 8, 0xff, false));
+        assert!(a.ands_imm(9, 10, 0xff00, true));
+        assert!(!a.ands_imm(9, 10, 0, true));
+        assert_eq!(a.code, [0x6b28_001f, 0x6b2f_203f, 0x7200_1d08, 0xf278_1d49]);
     }
 
     /// llvm-mc: tbz w1, #0, .+8; tbnz w17, #31, .+4; tbnz x3, #63, .-8
@@ -3357,6 +3542,10 @@ fn shifted_and_extended_flag_setters_match_the_assembler() {
 fn shifted_register_add_matches_the_assembler() {
     let cases: &[EncodeCase] = &[
         ("add x0, x1, x7, lsl #0", |a| { a.add_lsl(0, 1, 7, 0); }, &[0x8b070020]),
+        ("sub x30, x30, x11, asr #63", |a| { a.sub_asr(30, 30, 11, 63); }, &[0xcb8bffde]),
+        ("sub x2, x3, x7, asr #1", |a| { a.sub_asr(2, 3, 7, 1); }, &[0xcb870462]),
+        ("sub x30, x30, w11, sxtw", |a| { a.sub_sxtw(30, 30, 11); }, &[0xcb2bc3de]),
+        ("sub x5, x6, w28, sxtw", |a| { a.sub_sxtw(5, 6, 28); }, &[0xcb3cc0c5]),
         ("add x2, x3, x7, lsl #4", |a| { a.add_lsl(2, 3, 7, 4); }, &[0x8b071062]),
         ("add x28, x29, x7, lsl #63", |a| { a.add_lsl(28, 29, 7, 63); }, &[0x8b07ffbc]),
         ("add x5, x6, x7, lsl #1", |a| { a.add_lsl(5, 6, 7, 1); }, &[0x8b0704c5]),
