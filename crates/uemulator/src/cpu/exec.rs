@@ -603,7 +603,10 @@ impl Cpu {
             if state == Rmw::NeedsExclusive {
                 // Split locks and misaligned operands: no host atomic exists, so stop everyone
                 // else and do it with plain accesses. `Plain` keeps `exec` from taking this
-                // path again from inside the section, which would wait for itself.
+                // path again from inside the section, which would wait for itself. No test on an
+                // Apple core notices the barrier gone: `with_exclusive` ends in an atomic add,
+                // which with LSE is a full barrier itself. As a load/store-exclusive pair, on an
+                // older host, it is not.
                 return self.with_exclusive(|cpu| {
                     cpu.rmw = Rmw::Plain;
                     let result = cpu.exec(i);
