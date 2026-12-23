@@ -2540,10 +2540,9 @@ mod tests {
                     .iter()
                     .copied()
                     .filter(|word| *word & PAIR_OFFSET_MASK == pattern)
-                    // The TLB probe's `ldp` of a tag and addend, off the entry address.
+                    // The TLB probe's `ldp` of a tag and addend, off the stack entry's address.
                     .filter(|word| {
-                        *word >> BASE_REGISTER_SHIFT & REGISTER_MASK
-                            != super::super::emit::SCRATCH_A
+                        *word >> BASE_REGISTER_SHIFT & REGISTER_MASK != super::super::emit::TLB_BASE
                     })
                     .count()
             };
