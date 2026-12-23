@@ -6,6 +6,7 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+use super::recorder::{Interrupted, Recorder, Role};
 use super::reloc::{Reloc, RelocEncoding, RelocTarget};
 
 pub const RAX: u8 = 0;
@@ -504,6 +505,8 @@ pub struct Asm {
     pinned_write_allowed: bool,
     /// Every host general register written so far, as a mask.
     pub written: u16,
+    /// What the `jit-profile` feature notes; empty without it.
+    pub recorder: Recorder,
 }
 
 impl Asm {
@@ -520,6 +523,7 @@ impl Asm {
             reserved_slots: Vec::new(),
             pinned_write_allowed: false,
             written: 0,
+            recorder: Recorder::default(),
         }
     }
 
@@ -589,6 +593,55 @@ impl Asm {
                 "block code may only call Rust through a spilling prologue stub (Gen::call)"
             );
         }
+    }
+
+    /// What the instructions emitted until `leave_role` are for (`jit/profile.rs`).
+    #[inline]
+    pub fn enter_role(&mut self, role: Role) -> Role {
+        self.recorder.enter_role(self.code.len(), role)
+    }
+
+    #[inline]
+    pub fn leave_role(&mut self, outer: Role) {
+        self.recorder.leave_role(self.code.len(), outer);
+    }
+
+    /// With the `jit-profile` feature, counts the executions of the code from here to the next
+    /// `count_from` or `count_end`: that of guest instruction `insn`, or an out-of-line `tail`.
+    /// Leaves every register and the host flags alone. Nothing without the feature.
+    #[cfg_attr(not(jit_profile), inline, allow(unused_variables))]
+    pub fn count_from(&mut self, insn: Option<usize>, tail: &'static str) {
+        #[cfg(jit_profile)]
+        if let Some((counter, address)) = self.recorder.claim_counter(self.code.len()) {
+            self.push(RAX);
+            self.push(RCX);
+            self.mov_imm(RCX, address);
+            self.ld(RAX, mem(RCX, 0));
+            self.lea(RAX, mem(RAX, 1));
+            self.st(mem(RCX, 0), RAX, 8);
+            self.pop(RCX);
+            self.pop(RAX);
+            self.recorder.begin(insn, tail, counter, self.code.len());
+        }
+    }
+
+    /// `count_from` for code an instruction usually jumps over, just after the jump;
+    /// `resume_count` at the jump's target goes on with the instruction's own span.
+    #[inline]
+    pub fn count_arm(&mut self, tail: &'static str) -> Interrupted {
+        let interrupted = self.recorder.interrupt();
+        self.count_from(None, tail);
+        interrupted
+    }
+
+    #[inline]
+    pub fn resume_count(&mut self, interrupted: Interrupted) {
+        self.recorder.resume(interrupted, self.code.len());
+    }
+
+    #[inline]
+    pub fn count_end(&mut self) {
+        self.recorder.end(self.code.len());
     }
 
     pub fn here(&self) -> u64 {
