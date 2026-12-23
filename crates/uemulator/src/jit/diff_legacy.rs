@@ -396,6 +396,29 @@ fn an_fs_operand_near_its_limit_keeps_the_flags_for_the_jcc() {
     check_with(&code, flat_small_fs);
 }
 
+/// The same byte offsets, with the instruction that takes the interpreter writing the flags itself:
+/// what the inline path would have left for later must not replace the interpreter's.
+#[test]
+fn flags_of_an_fs_operand_near_its_limit_are_the_interpreters() {
+    // mov al, 5; cmp al, fs:[0xffd]; hlt
+    let compare = [0xb0, 0x05, 0x64, 0x3a, 0x05, 0xfd, 0x0f, 0x00, 0x00, 0xf4];
+    // mov al, 5; test fs:[0xffe], al; setz bl; hlt
+    let test = [
+        0xb0, 0x05, 0x64, 0x84, 0x05, 0xfe, 0x0f, 0x00, 0x00, 0x0f, 0x94, 0xc3, 0xf4,
+    ];
+    // stc; mov eax, 0x7fffffff; adc al, fs:[0xfff]; jo 1f; mov esi, 1; 1: hlt
+    let add_with_carry = [
+        0xf9, 0xb8, 0xff, 0xff, 0xff, 0x7f, 0x64, 0x12, 0x05, 0xff, 0x0f, 0x00, 0x00, 0x70, 0x05,
+        0xbe, 0x01, 0x00, 0x00, 0x00, 0xf4,
+    ];
+    for code in [&compare[..], &test, &add_with_carry] {
+        check_with(code, flat_small_fs);
+    }
+    // cmp dword ptr fs:[0x10], 0x58; hlt: a read-only segment is never inline.
+    let read_only = [0x64, 0x83, 0x3d, 0x10, 0x00, 0x00, 0x00, 0x58, 0xf4];
+    check_with(&read_only, flat_read_only_fs);
+}
+
 /// A dword straddling FS's limit is #GP; a byte in the last 3 bytes is fine (through the
 /// interpreter); a read-only FS takes loads and refuses stores; a null FS refuses both.
 #[test]
