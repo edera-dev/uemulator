@@ -260,7 +260,8 @@ impl Machine {
 
     /// Whether an entry has changed since `before`, but not to what a `remap` or `remap_code` of
     /// the program at `address` or its twin writes there: a wild store did it, or a store into the
-    /// program changed the item first. Nothing need have invalidated the page then.
+    /// program changed the item first, in either copy: which one ran is not known. Nothing need
+    /// have invalidated the page then.
     pub(super) fn has_stray_mapping(
         &self,
         before: &[(u64, u64)],
@@ -274,17 +275,19 @@ impl Machine {
         if changed.peek().is_none() {
             return false;
         }
-        let intact = |address: u64, code: &[u8]| {
+        let (mut meant, mut damaged) = (Vec::new(), Vec::new());
+        let mut sort = |address: u64, code: &[u8]| {
             let now = self.harness.read(address, code.len());
-            let remappings =
-                remappings(code).filter(|(range, _)| now[range.clone()] == code[range.clone()]);
-            remappings.map(|(_, mapping)| mapping).collect::<Vec<_>>()
+            for (range, mapping) in remappings(code) {
+                let intact = now[range.clone()] == code[range];
+                if intact { &mut meant } else { &mut damaged }.push(mapping);
+            }
         };
-        let mut meant = intact(address, code);
+        sort(address, code);
         if let Some(twin) = twin {
-            meant.extend(intact(address + TWIN_DISTANCE, twin));
+            sort(address + TWIN_DISTANCE, twin);
         }
-        changed.any(|mapping| !meant.contains(mapping))
+        changed.any(|mapping| !meant.contains(mapping) || damaged.contains(mapping))
     }
 
     /// Undoes what a program may have done to the system in the round before.
@@ -307,16 +310,24 @@ impl Machine {
         for index in 0..6 {
             cpu.seg[index] = Default::default();
         }
-        let (code, stack) = if user {
-            (USER_CS, USER_DS)
-        } else {
-            (KERNEL_CS, KERNEL_DS)
-        };
-        cpu.seg[SEG_CS] = cpu.load_desc_seg(code, true).unwrap();
-        cpu.seg[SEG_SS] = cpu.load_desc_seg(stack, true).unwrap();
+        self.privileges = [(KERNEL_CS, KERNEL_DS), (USER_CS, USER_DS)].map(|(code, stack)| {
+            let code = cpu.load_desc_seg(code, true).unwrap();
+            (code, cpu.load_desc_seg(stack, true).unwrap())
+        });
+        (cpu.seg[SEG_CS], cpu.seg[SEG_SS]) = self.privileges[user as usize];
         cpu.set_cpl(if user { 3 } else { 0 });
         cpu.lstar = handler(rng.below(SYSTEM_CALLS.len() as u64) as usize);
         cpu.kgsbase = SYSTEM + PER_CPU;
+    }
+
+    /// Has the program start over at `start`, for `Config::repeats`: flushes nothing.
+    pub(super) fn start_again(&mut self, start: u64, registers: [u64; 16], user: bool) {
+        let cpu = &mut self.harness.cpu;
+        cpu.halted = false;
+        cpu.rip = start;
+        cpu.gpr = registers;
+        (cpu.seg[SEG_CS], cpu.seg[SEG_SS]) = self.privileges[user as usize];
+        cpu.set_cpl(if user { 3 } else { 0 });
     }
 
     /// What `Snapshot` leaves out.
@@ -474,7 +485,8 @@ impl Generator<'_> {
             13..=16 => Item::RemapCode {
                 page: self.rng.below(PAGES_OF_CODE) as u8,
                 twin: self.chance(60),
-                user: self.config.user,
+                // For the supervisor alone, a jump that is good at CPL 0 faults at CPL 3.
+                user: self.config.user && !(self.config.repeats && self.chance(30)),
             },
             17..=20 => Item::Raw(self.remap_window()),
             21..=24 => Item::Detour {
