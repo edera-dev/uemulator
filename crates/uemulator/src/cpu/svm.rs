@@ -5547,6 +5547,49 @@ mod tests {
         }
     }
 
+    /// A call through memory writes the shadow stack first and, if that faults, looks whether the
+    /// ordinary push faults too, which comes first. When the shadow stack's is a nested fault and
+    /// the push's is the guest's own, only the guest's happens: no exit may be left over from the
+    /// other, to be taken in the middle of the guest's handler.
+    #[test]
+    fn a_call_whose_push_faults_asks_for_no_exit_for_its_shadow_stack() {
+        // call [rbx]
+        const CALL_THROUGH_MEMORY: &[u8] = &[0xff, 0x13];
+        let mut h = nested_shadow_stack_rig(CALL_THROUGH_MEMORY);
+        h.write_u64(SCRATCH, GUEST_CODE);
+        h.cpu.gpr[RBX] = SCRATCH;
+        put(&mut h, SAVE_RSP, 8, UNMAPPED);
+        h.write_u64(NPT + 0x3000, 0);
+        enter_guest(&mut h);
+        assert!(matches!(
+            h.cpu.step(),
+            Err(Exception::Fault { vector: 14, .. })
+        ));
+        assert_eq!(h.cpu.cr2, UNMAPPED - 8);
+        h.cpu.assert_no_vmexit_was_lost();
+    }
+
+    /// The other way round: the push's nested fault wins, and the guest finds its CR2 as it was.
+    #[test]
+    fn a_call_whose_push_exits_leaves_no_trace_of_its_shadow_stacks_fault() {
+        const CALL_THROUGH_MEMORY: &[u8] = &[0xff, 0x13];
+        const GUEST_CR2: u64 = 0x1234;
+        let mut h = nested_shadow_stack_rig(CALL_THROUGH_MEMORY);
+        let entry = guest_leaf_of_the_remapped_page(&h);
+        let leaf = h.read_u64(entry);
+        h.write_u64(entry, leaf | GUEST_WRITABLE);
+        h.write_u64(NPT + 0x3000, 0);
+        h.write_u64(SCRATCH, GUEST_CODE);
+        h.cpu.gpr[RBX] = SCRATCH;
+        put(&mut h, SAVE_RSP, 8, NESTED_REMAPPED_GPA + 0x100);
+        put(&mut h, SAVE_SSP, 8, UNMAPPED);
+        put(&mut h, SAVE_CR2, 8, GUEST_CR2);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF);
+        assert_eq!(get(&h, VMCB_EXITINFO2, 8), NESTED_REMAPPED_GPA + 0x100 - 8);
+        assert_eq!(get(&h, SAVE_CR2, 8), GUEST_CR2);
+    }
+
     /// The guest's own tables come first (APM Vol. 2 15.25.6): a shadow stack on an ordinary page
     /// is the guest's #PF whatever the nested tables say of the page.
     #[test]
