@@ -313,6 +313,8 @@ fn within_4gib(
         (AccessKind::Operand, Ok(insn)) if insn.ss_default => SEG_SS,
         (AccessKind::Operand, _) => SEG_DS,
     };
+    // Of the decode, if the code page went away meanwhile: the segment fault is what counts.
+    cpu.drop_vmexit_request();
     match segment {
         SEG_FS | SEG_GS => Ok(()),
         SEG_SS => Err(Exception::stack_fault(0)),
@@ -339,7 +341,11 @@ fn load_fault(cpu: &mut Cpu, linear_addr: u64, size: u8, exception: Exception) -
         Ok(insn) if Cpu::is_memory_read_modify_write(&insn) => {
             cpu.write_intent_fault(linear_addr, size, exception)
         }
-        _ => exception,
+        Ok(_) => exception,
+        Err(_) => {
+            cpu.drop_vmexit_request();
+            exception
+        }
     }
 }
 

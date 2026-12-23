@@ -563,7 +563,10 @@ impl Cpu {
                 let v = self.gpr[gpr] & width;
                 match register {
                     0 => self.write_cr0(v)?,
-                    2 => self.cr2 = v,
+                    2 => {
+                        self.cr2 = v;
+                        self.svm_note_guest_cr2();
+                    }
                     3 => self.write_cr3(v)?,
                     4 => {
                         // PAE cannot be turned off under IA-32e paging, nor LA57 changed. PCIDE

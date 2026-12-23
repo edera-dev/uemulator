@@ -246,8 +246,7 @@ pub(super) const PAGE_BASE: u32 = 21;
 /// for as long as generated code runs, across chained and linked blocks: the trampoline loads
 /// them, and every way out of generated code (the exit stubs, every helper stub and memory
 /// thunk, see `Stub`) stores them back to `Cpu::gpr` first, and the stubs that return reload
-/// them, since the helper may have changed them (the interpreter; `Cpu::vmexit` inside a
-/// slow-path access rewrites rsp and rax). So it makes no difference that x8..x15 and x17 are
+/// them, since the helper may have changed them (the interpreter does). So it makes no difference that x8..x15 and x17 are
 /// caller-saved. What is left is x0..x7, x16 and x30 for scratch, and x18, which the platform
 /// owns on macOS and Windows. The assembler refuses to let block code write them except through `load_gpr`/`store_gpr`/`write_reg`
 /// (`Asm::reserve`), or touch their `Cpu::gpr` slots (`Asm::reserve_slots`), and refuses

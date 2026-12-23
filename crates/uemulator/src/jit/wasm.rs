@@ -1385,13 +1385,15 @@ impl Jit {
         if self.shared.valid[(block & SLOT_BLOCK_MASK) as usize].load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let next_page = cpu
-            .translate(
-                (rip & !PAGE_MASK).wrapping_add(PAGE_SIZE),
-                AccessKind::Exec,
-                false,
-            )
-            .ok()?;
+        let Ok(next_page) = cpu.translate(
+            (rip & !PAGE_MASK).wrapping_add(PAGE_SIZE),
+            AccessKind::Exec,
+            false,
+        ) else {
+            // Decoding the instruction again meets the same fault and reports it.
+            cpu.drop_vmexit_request();
+            return None;
+        };
         ((next_page >> PAGE_SHIFT) == block >> SLOT_BLOCK_BITS).then_some(slot as u64)
     }
 

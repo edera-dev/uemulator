@@ -463,7 +463,7 @@ impl Cpu {
         if let Some(hit) = self.large_page_lookup(linear, access, user) {
             return Ok(hit);
         }
-        match self.paging_mode() {
+        let result = match self.paging_mode() {
             // Linear is guest-physical; a nested-paging guest's addresses still go through nCR3.
             PagingMode::Off => {
                 let (page_pa, nested) =
@@ -475,7 +475,8 @@ impl Cpu {
             }
             PagingMode::Legacy => self.walk_legacy(linear, access, user),
             mode => self.walk_wide(linear, access, user, mode == PagingMode::Pae),
-        }
+        };
+        result.map_err(|error| self.nested_fault_at(error, linear & PAGE_OFFSET_MASK))
     }
 
     /// The cached large leaf holding `linear`, as `walk` would return it, unless the access must
@@ -2022,6 +2023,7 @@ impl Cpu {
             }
             // Of a fault that may be none now.
             self.cr2 = cr2;
+            self.drop_vmexit_request();
         }
     }
 

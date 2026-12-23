@@ -335,7 +335,7 @@ impl Cpu {
     }
 
     fn avic_fault(&mut self, offset: u64, write: bool) -> Exception {
-        self.vmexit(VMEXIT_AVIC_NOACCEL, Self::noaccel_info(offset, write), 0, 0)
+        self.request_vmexit(VMEXIT_AVIC_NOACCEL, Self::noaccel_info(offset, write), 0, 0)
     }
 
     /// A guest load from its APIC BAR page.

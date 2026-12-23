@@ -6,6 +6,8 @@ use super::{
 use crate::machine::ExitReason;
 
 pub(crate) const VECTOR_DIVIDE_ERROR: u8 = 0;
+pub(crate) const VECTOR_BREAKPOINT: u8 = 3;
+pub(crate) const VECTOR_OVERFLOW: u8 = 4;
 pub(crate) const VECTOR_INVALID_OPCODE: u8 = 6;
 pub(crate) const VECTOR_DEVICE_NOT_AVAILABLE: u8 = 7;
 pub(crate) const VECTOR_DOUBLE_FAULT: u8 = 8;
@@ -65,9 +67,16 @@ pub(crate) enum Exception {
     },
     /// Not a guest exception: ends the run loop with this reason.
     Exit(ExitReason),
-    /// An SVM #VMEXIT already switched the CPU back to the host: the instruction that raised it is
-    /// fully accounted for and nothing is delivered.
-    Vmexit,
+    /// The guest's instruction or memory access ends in an SVM #VMEXIT. The CPU still has the
+    /// guest's state, so that whoever passes this on can take back what the instruction did so
+    /// far, as for a fault: `Cpu::vmexit` runs once nobody has anything left to take back
+    /// (`Cpu::after_step`, `Cpu::deliver_until_handled`).
+    Vmexit {
+        code: u64,
+        info1: u64,
+        info2: u64,
+        next_rip: u64,
+    },
     /// A locked read-modify-write lost its compare-and-swap to another vCPU, or its operand needs
     /// the other vCPUs stopped. `Cpu::exec` catches it, puts the registers back and runs the
     /// instruction again; it never reaches the run loop.
@@ -197,33 +206,72 @@ impl Cpu {
         // Generated code's popf may just have cleared AC, and an interrupt or NMI is delivered
         // before the next `dispatch_step`: with a stale entry its frame could go to a user page.
         self.forget_ac_translations();
+        let exit = self.deliver_until_handled(vector, error_code, software, first_is_exception);
+        if matches!(exit, Some(ExitReason::TripleFault)) && self.svm_shutdown_exit() {
+            return None;
+        }
+        exit
+    }
+
+    fn deliver_until_handled(
+        &mut self,
+        vector: u8,
+        error_code: Option<u32>,
+        software: bool,
+        first_is_exception: bool,
+    ) -> Option<ExitReason> {
         let (mut vector, mut error_code, mut software) = (vector, error_code, software);
         // Taken unconditionally so a value left by an instruction whose fault was never
         // delivered cannot rewind a later delivery.
-        let software_interrupt_start = self.software_interrupt_start.take();
+        // `vmrun` injects `int3` and `into` as exceptions.
+        let breakpoint_or_overflow = matches!(vector, VECTOR_BREAKPOINT | VECTOR_OVERFLOW);
+        let software_interrupt_start = self
+            .software_interrupt_start
+            .take()
+            .filter(|_| software || (first_is_exception && breakpoint_or_overflow));
+        let one_byte =
+            software_interrupt_start.is_some_and(|start| self.rip.wrapping_sub(start) == 1);
         let mut class = if first_is_exception {
             fault_class(vector)
         } else {
             FaultClass::Benign
         };
         for _ in 0..MAX_DELIVERY_ATTEMPTS {
-            match self.deliver(vector, error_code, software) {
-                Ok(()) => return None,
+            self.svm_note_guest_cr2();
+            // No exception uses vector 2, so a hardware event there is an NMI. `int3` and `into`,
+            // one byte long, are exceptions to SVM.
+            let kind = if software && !(breakpoint_or_overflow && one_byte) {
+                super::svm::EVENT_TYPE_SOFTWARE
+            } else if vector == super::NMI_VECTOR {
+                super::svm::EVENT_TYPE_NMI
+            } else if class != FaultClass::Benign || first_is_exception {
+                super::svm::EVENT_TYPE_EXCEPTION
+            } else {
+                super::svm::EVENT_TYPE_INTERRUPT
+            };
+            let result = self.deliver(vector, error_code, software);
+            // Whatever comes instead of the handler finds the CPU on the `int` instruction.
+            if result.is_err()
+                && let Some(start) = software_interrupt_start
+            {
+                self.rip = start;
+            }
+            // An exit during the delivery reports the event to the hypervisor, which injects it
+            // again.
+            match result {
+                Ok(()) => {
+                    self.interrupt_shadow = false;
+                    return None;
+                }
                 Err(Exception::Exit(reason)) => return Some(reason),
-                // a nested-paging fault while delivering switched to the host already; the event
-                // being delivered is reported to the hypervisor so it can inject it again
                 Err(Exception::AtomicRetry) => unreachable!("exec retries locked instructions"),
-                Err(Exception::Vmexit) => {
-                    // No exception uses vector 2, so a hardware event there is an NMI.
-                    let kind = if software {
-                        super::svm::EVENT_TYPE_SOFTWARE
-                    } else if vector == super::NMI_VECTOR {
-                        super::svm::EVENT_TYPE_NMI
-                    } else if class != FaultClass::Benign || first_is_exception {
-                        super::svm::EVENT_TYPE_EXCEPTION
-                    } else {
-                        super::svm::EVENT_TYPE_INTERRUPT
-                    };
+                Err(Exception::Vmexit {
+                    code,
+                    info1,
+                    info2,
+                    next_rip,
+                }) => {
+                    self.vmexit(code, info1, info2, next_rip);
                     self.svm_event_in_flight(vector, error_code, kind);
                     return None;
                 }
@@ -232,11 +280,14 @@ impl Cpu {
                     error_code: nested_error,
                     ..
                 }) => {
+                    // The hypervisor sees the second exception before the two become a double
+                    // fault or a shutdown.
+                    if self.svm_exception_exit(nested_vector, nested_error, false) {
+                        self.svm_event_in_flight(vector, error_code, kind);
+                        return None;
+                    }
                     if vector == VECTOR_DOUBLE_FAULT {
                         return Some(ExitReason::TripleFault);
-                    }
-                    if software && let Some(start) = software_interrupt_start {
-                        self.rip = start;
                     }
                     software = false;
                     let nested_class = fault_class(nested_vector);
@@ -244,6 +295,9 @@ impl Cpu {
                         vector = VECTOR_DOUBLE_FAULT;
                         error_code = Some(0);
                         class = FaultClass::Benign;
+                        if self.svm_exception_exit(vector, error_code, false) {
+                            return None;
+                        }
                     } else {
                         vector = nested_vector;
                         error_code = nested_error;
@@ -872,7 +926,6 @@ mod tests {
         #[test]
         fn a_fault_pushes_rf_set_and_traps_and_interrupts_push_it_as_it_was() {
             const VECTOR_DEBUG: u8 = 1;
-            const VECTOR_BREAKPOINT: u8 = 3;
             for (vector, error_code, software, rf) in [
                 (VECTOR_GENERAL_PROTECTION, Some(0), false, RF),
                 (VECTOR_PAGE_FAULT, Some(0), false, RF),
