@@ -44,7 +44,6 @@ pub(crate) struct BootFramebuffer {
     display: DisplayHandle,
     /// Guest time of the last scan; `None` until the first.
     last_scan: Option<u64>,
-    row: Vec<u8>,
 }
 
 impl BootFramebuffer {
@@ -53,7 +52,6 @@ impl BootFramebuffer {
             region,
             display,
             last_scan: None,
-            row: vec![0; region.stride()],
         }
     }
 
@@ -74,24 +72,25 @@ impl BootFramebuffer {
         }
         self.last_scan = Some(now);
         let region = self.region;
-        let row = &mut self.row;
         self.display
             .publish(region.width, region.height, |screen, stride| {
                 let mut changed: Option<(u32, u32)> = None;
                 for line in 0..region.height {
                     let address = region.base + line as u64 * region.stride() as u64;
-                    if !mem.read_raw(address, row) {
+                    let target = line as usize * stride;
+                    let shown = &mut screen[target..target + region.stride()];
+                    // Compared in place: most scans find nothing new, and copying every row out
+                    // first cost as much as the comparison.
+                    if mem.equals_raw(address, shown) {
+                        continue;
+                    }
+                    if !mem.read_raw(address, shown) {
                         break;
                     }
-                    let target = line as usize * stride;
-                    let shown = &mut screen[target..target + row.len()];
-                    if shown != row.as_slice() {
-                        shown.copy_from_slice(row);
-                        changed = Some(match changed {
-                            Some((first, _)) => (first, line),
-                            None => (line, line),
-                        });
-                    }
+                    changed = Some(match changed {
+                        Some((first, _)) => (first, line),
+                        None => (line, line),
+                    });
                 }
                 changed.map(|(first, last)| Rect {
                     x: 0,
