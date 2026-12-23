@@ -542,8 +542,17 @@ pub(crate) fn compile_block(
     let mut generator = Gen::new(addr, addrs, insns);
     generator.ordered_memory = ordered;
     generator.resolve = resolve;
+    #[cfg(jit_profile)]
+    {
+        generator.a.recorder.profile = Some(super::profile::BlockProfile::for_block(insns, rips));
+    }
     generator.compile(rips, end_rip);
     CompiledBlock {
+        #[cfg(jit_profile)]
+        profile: generator
+            .a
+            .recorder
+            .finish(&generator.a.code, host_instruction_length),
         code: generator.a.code,
         inlined: generator.inlined,
         body_offset: generator.body_offset,
@@ -551,6 +560,16 @@ pub(crate) fn compile_block(
         flag_records_skipped: generator.flag_records_skipped,
         relocs: generator.a.relocs,
     }
+}
+
+/// `Recorder::finish`'s `measure`. The guest decoder reads the host's instructions as well.
+#[cfg(jit_profile)]
+fn host_instruction_length(code: &[u8]) -> Option<(usize, bool)> {
+    use crate::cpu::decode::{CodeMode, decode_in_mode};
+    const MAX_INSTRUCTION_BYTES: usize = 15;
+    let code = &code[..code.len().min(MAX_INSTRUCTION_BYTES)];
+    let insn = decode_in_mode(code, CodeMode::Long64).ok()?;
+    Some((insn.len as usize, true))
 }
 
 const JMP_REL32_BYTES: i64 = 5;

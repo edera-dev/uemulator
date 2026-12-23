@@ -9,6 +9,10 @@ edition.workspace = true
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Wasm operators per guest instruction (`jit/profile.rs`): hack/perf/jit/expansion.py on the module.
+jit-profile = ["uemulator/jit-profile"]
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `jit` is the WebAssembly JIT: blocks become modules the page instantiates (www/jit_host.js).
 uemulator = { path = "../uemulator", default-features = false, features = ["jit"] }

@@ -1926,3 +1926,65 @@ fn bare_string_instructions_run_without_the_interpreter() {
     let forms: Vec<&[u8]> = BARE_STRINGS.iter().map(|(_, code)| *code).collect();
     assert_lowered_after(STRING_POINTERS, &forms);
 }
+
+/// The 8- and 16-bit multiplies: every destination form, ah..bh and the accumulator as the operand,
+/// memory, and readers of all the flags, over products that fit and that do not.
+const NARROW_MULTIPLIES: &[(&str, &[u8])] = &[
+    ("mul bl", &[0xf6, 0xe3]),
+    ("mul al", &[0xf6, 0xe0]),
+    ("mul ah", &[0xf6, 0xe4]),
+    ("mul sil", &[0x40, 0xf6, 0xe6]),
+    ("imul ch", &[0xf6, 0xed]),
+    ("imul r9b", &[0x41, 0xf6, 0xe9]),
+    ("mul byte [rbx]", &[0xf6, 0x23]),
+    ("imul byte [rbx+3]", &[0xf6, 0x6b, 0x03]),
+    ("mul cx", &[0x66, 0xf7, 0xe1]),
+    ("mul dx", &[0x66, 0xf7, 0xe2]),
+    ("imul dx", &[0x66, 0xf7, 0xea]),
+    ("imul r10w", &[0x66, 0x41, 0xf7, 0xea]),
+    ("mul word [rbx+2]", &[0x66, 0xf7, 0x63, 0x02]),
+    ("imul word [rbx]", &[0x66, 0xf7, 0x2b]),
+    ("imul dx, r9w", &[0x66, 0x41, 0x0f, 0xaf, 0xd1]),
+    ("imul ax, [rbx]", &[0x66, 0x0f, 0xaf, 0x03]),
+    ("imul cx, dx, 0x1234", &[0x66, 0x69, 0xca, 0x34, 0x12]),
+    ("imul r8w, [rbx], -3", &[0x66, 0x44, 0x6b, 0x03, 0xfd]),
+];
+
+#[test]
+fn narrow_multiplies_match_the_interpreter() {
+    // mov eax, imm32; mov ecx, imm32; mov edx, imm32
+    const PRODUCTS: [[u32; 3]; 4] = [
+        [0x0000_0003, 0x0005_0505, 0x0007_0007],
+        [0xffff_ff80, 0x1234_ff7f, 0x0000_8000],
+        [0x5555_8080, 0x0000_80ff, 0xffff_ffff],
+        [0x0000_1000, 0x0000_0010, 0x0000_0000],
+    ];
+    // seto r11b; setc r12b; sets r13b; setz r14b; setp r15b; pushfq; pop rsi
+    const READ_FLAGS: &[u8] = &[
+        0x41, 0x0f, 0x90, 0xc3, 0x41, 0x0f, 0x92, 0xc4, 0x41, 0x0f, 0x98, 0xc5, 0x41, 0x0f, 0x94,
+        0xc6, 0x41, 0x0f, 0x9a, 0xc7, 0x9c, 0x5e,
+    ];
+    for (name, multiply) in NARROW_MULTIPLIES {
+        for [eax, ecx, edx] in PRODUCTS {
+            let mut code = Vec::new();
+            for (opcode, value) in [(0xb8, eax), (0xb9, ecx), (0xba, edx)] {
+                code.push(opcode);
+                code.extend(value.to_le_bytes());
+            }
+            // A cmp whose record may still be deferred when the multiply replaces it.
+            code.extend([0x48, 0x39, 0xc8]);
+            code.extend(*multiply);
+            let with_flags = [&code[..], READ_FLAGS].concat();
+            // xor ecx, ecx: the multiply's flags are dead.
+            let without_flags = [&code[..], &[0x31, 0xc9]].concat();
+            run_table(&[(name, &with_flags), (name, &without_flags)]);
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn narrow_multiplies_are_lowered() {
+    let forms: Vec<&[u8]> = NARROW_MULTIPLIES.iter().map(|(_, code)| *code).collect();
+    assert_lowered(&forms);
+}

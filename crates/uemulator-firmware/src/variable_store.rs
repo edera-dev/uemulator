@@ -126,6 +126,15 @@ impl Store for RamStore {
     fn set(&mut self, key: &[u8], value: &[u8]) -> bool {
         let existing = self.find(key);
         let needed = key.len() + value.len();
+        // Checked before anything moves: `compact` overwrites the entry being replaced, so there
+        // is no going back to the old value after it.
+        let kept: usize = (self.slots.iter().enumerate())
+            .filter(|(index, slot)| slot.used && Some(*index) != existing)
+            .map(|(_, slot)| slot.key_length as usize + slot.value_length as usize)
+            .sum();
+        if key.len() > u16::MAX as usize || kept + needed > ARENA_BYTES {
+            return false;
+        }
         // Release the old entry first so replacing a big value does not need room for both.
         if let Some(index) = existing {
             self.slots[index].used = false;
@@ -134,11 +143,8 @@ impl Store for RamStore {
         if self.used + needed > ARENA_BYTES {
             self.compact();
         }
-        let Some(index) = free_slot.filter(|_| self.used + needed <= ARENA_BYTES) else {
-            // Out of room: the old value stays, as if the write never happened.
-            if let Some(index) = existing {
-                self.slots[index].used = true;
-            }
+        // Every slot taken. Not when replacing: that has just freed one.
+        let Some(index) = free_slot else {
             return false;
         };
         let at = self.used;
@@ -346,6 +352,11 @@ impl<P: Store> Variables<P> {
             return Err(VariableError::InvalidParameter);
         }
         if runtime && attributes & RUNTIME_ACCESS == 0 {
+            return Err(VariableError::InvalidParameter);
+        }
+        // Nor may they replace one: shim trusts its boot-services-only variables (MokList)
+        // because the OS cannot write them. EDK2 answers the same.
+        if existing.is_some() && existing_parts.is_none() {
             return Err(VariableError::InvalidParameter);
         }
         let mut combined = Vec::new();
@@ -685,7 +696,10 @@ impl<P: Store> Variables<P> {
                 used += self
                     .load(&key)
                     .map_or(0, |(_, value)| (key.len() + value.len()) as u64);
-                after = key;
+                // Copied, not moved: `key` is then the newest allocation when it is dropped, and
+                // the runtime arena takes it back (`runtime_arena.rs`).
+                after.clear();
+                after.extend_from_slice(&key);
             }
         }
         (
@@ -963,6 +977,73 @@ mod tests {
         assert_eq!(total, STORAGE_BYTES);
         assert!(remaining < remaining_empty - 1000);
         assert_eq!(maximum, MAX_VARIABLE_BYTES as u64);
+    }
+
+    #[test]
+    fn a_value_too_big_for_the_ram_store_leaves_the_old_one_whole() {
+        let mut store = Box::new(RamStore::new());
+        let chunk = vec![0x55u8; 64 * 1024 - 8];
+        assert!(store.set(b"var/gone", &chunk));
+        assert!(store.set(b"var/kept", b"the old value"));
+        assert!(store.set(b"var/a", &chunk));
+        // The hole this leaves is what makes the next write compact.
+        assert!(store.delete(b"var/gone"));
+        assert!(!store.set(b"var/kept", &vec![1; 150 * 1024]));
+        assert_eq!(store.get(b"var/kept").unwrap(), b"the old value");
+        assert_eq!(store.get(b"var/a").unwrap(), chunk);
+        assert!(store.set(b"var/b", &chunk));
+        assert_eq!(store.get(b"var/kept").unwrap(), b"the old value");
+    }
+
+    #[test]
+    fn a_name_too_long_for_a_slot_is_refused() {
+        let mut store = Box::new(RamStore::new());
+        let key = vec![b'k'; u16::MAX as usize + 1];
+        assert!(!store.set(&key, b"x"));
+    }
+
+    /// Shim keeps the machine owner's keys in a variable the OS must not reach (`MokList`).
+    #[test]
+    fn runtime_callers_cannot_replace_a_boot_service_variable() {
+        let mut variables = variables();
+        let boot_only = NON_VOLATILE | BOOTSERVICE_ACCESS;
+        variables
+            .set(&name("Owner"), &CUSTOM, boot_only, b"keys", false)
+            .unwrap();
+        assert_eq!(
+            variables.set(&name("Owner"), &CUSTOM, NV_BS_RT, b"other", true),
+            Err(VariableError::InvalidParameter)
+        );
+        assert_eq!(
+            variables.get(&name("Owner"), &CUSTOM, false),
+            Ok((boot_only, b"keys".to_vec()))
+        );
+    }
+
+    /// Linux asks for the free space before every write, so a store the guest filled must not
+    /// make that call run the firmware out of memory.
+    #[test]
+    fn a_full_store_is_walked_within_the_runtime_arena() {
+        for value_bytes in [8, 1000, MAX_VARIABLE_BYTES] {
+            let mut variables = variables();
+            let mut stored = 0;
+            for index in 0.. {
+                let name = name(&format!("Variable{index:05}"));
+                variables
+                    .set(&name, &CUSTOM, NV_BS_RT, &vec![1; value_bytes], false)
+                    .unwrap();
+                stored += key_for(&name, &CUSTOM).len() + 4 + value_bytes;
+                if stored as u64 > STORAGE_BYTES {
+                    break;
+                }
+            }
+            let mut remaining = None;
+            assert!(
+                crate::runtime_arena::testing::fits(|| remaining = Some(variables.info().1)),
+                "{value_bytes}-byte values"
+            );
+            assert_eq!(remaining, Some(0));
+        }
     }
 
     #[test]

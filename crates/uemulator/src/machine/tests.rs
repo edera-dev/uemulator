@@ -3477,6 +3477,59 @@ mod cpus {
         assert_eq!(run.exit, ExitReason::Stopped);
     }
 
+    /// Tells when it is dropped.
+    struct DropFlagDisk(Arc<AtomicBool>);
+
+    impl Drop for DropFlagDisk {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl crate::disk::BlockBackend for DropFlagDisk {
+        fn len(&self) -> u64 {
+            1 << 20
+        }
+        fn read_at(&mut self, _offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            buf.fill(0);
+            Ok(())
+        }
+        fn write_at(&mut self, _offset: u64, _data: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `quick bootstrap` boots the installed disk in the process that ran the installer, whose
+    /// console and stop handle other threads still hold: the disk must be closed, or the second
+    /// machine finds its image claimed.
+    #[test]
+    fn the_disks_are_closed_when_wait_returns() {
+        for threads in [false, true] {
+            let closed = Arc::new(AtomicBool::new(false));
+            let config = MachineConfig::new()
+                .kernel(fake_bzimage(&start_the_second_cpu()))
+                .memory_mib(64)
+                .rng(false)
+                .jit(JitMode::Off)
+                .reboot(false)
+                .cpus(2)
+                .disk(Disk::from_backend(DropFlagDisk(closed.clone())));
+            let config = if threads {
+                on_threads(config)
+            } else {
+                config.clock(ClockMode::Virtual)
+            };
+            let mut machine = EmulatedMachine::new(config).unwrap();
+            let _held = (machine.console(), machine.stop_handle());
+            machine.start().unwrap();
+            assert_eq!(machine.wait(), ExitReason::Reset);
+            assert!(closed.load(Ordering::SeqCst), "threads: {threads}");
+        }
+    }
+
     #[test]
     fn a_reboot_joins_every_thread_and_brings_every_cpu_back_to_power_on() {
         // The same, with a thread per vCPU: the guest resets, every thread must end, and the
