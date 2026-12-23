@@ -82,8 +82,7 @@ impl Cpu {
         {
             return Err(Exception::general_protection(0));
         }
-        self.arm_monitor();
-        Ok(())
+        self.arm_monitor()
     }
 
     /// 0F 01 FA without a prefix (AMD): MONITOR at any CPL. ECX (extensions) must be zero; EDX
@@ -92,28 +91,32 @@ impl Cpu {
         if self.gpr[RCX] != MONITOR_NO_EXTENSIONS {
             return Err(Exception::general_protection(0));
         }
-        self.arm_monitor();
-        Ok(())
+        self.arm_monitor()
     }
 
-    fn arm_monitor(&mut self) {
-        self.monitor_address = self.gpr[RAX];
+    /// The address is checked as a byte load is, so it faults like one.
+    fn arm_monitor(&mut self) -> ExecResult<()> {
+        let offset = if self.is_long64() {
+            self.gpr[RAX]
+        } else {
+            self.gpr[RAX] as u32 as u64
+        };
+        let linear = self.segment_access(super::SEG_DS, offset, 1, false)?;
+        let physical = self.translate(linear, super::mem::AccessKind::Read, false)?;
+        self.monitor_address = linear;
         self.monitor_armed = true;
         if self.multi {
             // The line is armed here, not at MWAIT: a store between the two must make MWAIT
             // return at once, or a vCPU that was handed work in that window sleeps through it.
-            self.monitor_snapshot = self.snapshot_monitored_line();
+            self.monitor_snapshot = self.snapshot_monitored_line(physical);
         }
+        Ok(())
     }
 
     /// The monitored line and its contents, so a store to it by another vCPU (or a device) can
     /// be told from nothing having happened: that is how a remote CPU hands work to an idle one
-    /// without an IPI (the kernel's idle loop polls a flag with MONITOR/MWAIT). An address that
-    /// does not translate is not watched: only interrupts wake it.
-    fn snapshot_monitored_line(&mut self) -> Option<(u64, [u8; MONITOR_WATCH_BYTES])> {
-        let physical = self
-            .translate(self.monitor_address, super::mem::AccessKind::Read, true)
-            .ok()?;
+    /// without an IPI (the kernel's idle loop polls a flag with MONITOR/MWAIT). Only RAM is watched.
+    fn snapshot_monitored_line(&self, physical: u64) -> Option<(u64, [u8; MONITOR_WATCH_BYTES])> {
         let line = physical & !(MONITOR_WATCH_BYTES as u64 - 1);
         let contents = self.ram.slice(line, MONITOR_WATCH_BYTES)?;
         Some((line, contents.try_into().unwrap()))

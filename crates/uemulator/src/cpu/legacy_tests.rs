@@ -1737,3 +1737,20 @@ fn a_faulting_string_input_leaves_the_device_alone() {
     devices.io_in(PIT_CHANNEL_0, 1, now);
     assert_eq!(devices.io_in(PIT_CHANNEL_0, 1, now), COUNT_HIGH);
 }
+
+/// MONITOR checks its address as a byte load does (SDM vol. 2, MONITOR).
+#[test]
+fn monitor_of_an_unmapped_address_is_a_page_fault() {
+    for (code, name) in [
+        ([0x0f, 0x01, 0xc8], "monitor"),
+        ([0x0f, 0x01, 0xfa], "monitorx"),
+    ] {
+        let mut h = paged(&code);
+        h.cpu.gpr[RAX] = UNMAPPED;
+        h.cpu.gpr[RCX] = 0;
+        h.cpu.gpr[RDX] = 0;
+        assert_eq!(prot_fault(&mut h), NOT_PRESENT_READ, "{name}");
+        assert_eq!(h.cpu.cr2, UNMAPPED, "{name}");
+        assert!(!h.cpu.monitor_armed, "{name}");
+    }
+}

@@ -3863,6 +3863,24 @@ mod tests {
         h
     }
 
+    /// With several vCPUs MONITOR reads the line it arms; a nested fault on it has already
+    /// left the guest.
+    #[test]
+    fn monitor_of_an_unmapped_nested_page_exits() {
+        // mov eax, 0x800000; xor ecx, ecx; xor edx, edx; monitorx; cpuid
+        const GUEST: &[u8] = &[
+            0xb8, 0, 0, 0x80, 0, 0x31, 0xc9, 0x31, 0xd2, 0x0f, 0x01, 0xfa, 0x0f, 0xa2,
+        ];
+        for multi in [false, true] {
+            let mut h = nested_rig(GUEST);
+            h.write_u64(NPT + 0x3000, 0);
+            h.cpu.multi = multi;
+            run(&mut h);
+            assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF, "multi {multi}");
+            assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE + 9, "multi {multi}");
+        }
+    }
+
     #[test]
     fn nested_paging_remaps_guest_physical_addresses() {
         // mov rax, [0x800000]; cpuid : the guest's identity-mapped page 0x800000 is guest-physical
