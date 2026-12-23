@@ -260,7 +260,8 @@ impl Machine {
 
     /// Whether an entry has changed since `before`, but not to what a `remap` or `remap_code` of
     /// the program at `address` or its twin writes there: a wild store did it, or a store into the
-    /// program changed the item first. Nothing need have invalidated the page then.
+    /// program changed the item first, in either copy: which one ran is not known. Nothing need
+    /// have invalidated the page then.
     pub(super) fn has_stray_mapping(
         &self,
         before: &[(u64, u64)],
@@ -274,17 +275,19 @@ impl Machine {
         if changed.peek().is_none() {
             return false;
         }
-        let intact = |address: u64, code: &[u8]| {
+        let (mut meant, mut damaged) = (Vec::new(), Vec::new());
+        let mut sort = |address: u64, code: &[u8]| {
             let now = self.harness.read(address, code.len());
-            let remappings =
-                remappings(code).filter(|(range, _)| now[range.clone()] == code[range.clone()]);
-            remappings.map(|(_, mapping)| mapping).collect::<Vec<_>>()
+            for (range, mapping) in remappings(code) {
+                let intact = now[range.clone()] == code[range];
+                if intact { &mut meant } else { &mut damaged }.push(mapping);
+            }
         };
-        let mut meant = intact(address, code);
+        sort(address, code);
         if let Some(twin) = twin {
-            meant.extend(intact(address + TWIN_DISTANCE, twin));
+            sort(address + TWIN_DISTANCE, twin);
         }
-        changed.any(|mapping| !meant.contains(mapping))
+        changed.any(|mapping| !meant.contains(mapping) || damaged.contains(mapping))
     }
 
     /// Undoes what a program may have done to the system in the round before.
