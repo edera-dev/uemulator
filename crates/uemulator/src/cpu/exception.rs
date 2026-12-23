@@ -194,6 +194,9 @@ impl Cpu {
         software: bool,
         first_is_exception: bool,
     ) -> Option<ExitReason> {
+        // Generated code's popf may just have cleared AC, and an interrupt or NMI is delivered
+        // before the next `dispatch_step`: with a stale entry its frame could go to a user page.
+        self.forget_ac_translations();
         let (mut vector, mut error_code, mut software) = (vector, error_code, software);
         // Taken unconditionally so a value left by an instruction whose fault was never
         // delivered cannot rewind a later delivery.
