@@ -175,12 +175,22 @@ fn open_chain(
     read_only: bool,
     depth: usize,
 ) -> Result<Box<dyn BlockBackend>, String> {
+    open_copy(location, location, read_only, depth)
+}
+
+/// The image at `file`, with a relative base looked up from `location`.
+fn open_copy(
+    file: &Location,
+    location: &Location,
+    read_only: bool,
+    depth: usize,
+) -> Result<Box<dyn BlockBackend>, String> {
     if depth > MAX_CHAIN_DEPTH {
         return Err(format!(
             "more than {MAX_CHAIN_DEPTH} bases; is there a loop?"
         ));
     }
-    let mut storage = open_storage(location, read_only)?;
+    let mut storage = open_storage(file, read_only)?;
     let info = Udisk::probe(&mut *storage).map_err(|e| e.to_string())?;
     let Some(info) = info else {
         return Ok(Box::new(RawImage::new(storage)));
@@ -241,9 +251,11 @@ pub fn create_udisk(
     }
 }
 
-/// The first `len` bytes of a disk image, through its format.
-pub fn read_start(path: &Path, len: u64) -> Result<Vec<u8>, String> {
-    let mut disk = open_disk(&Location::File(path.to_path_buf()), true)
+/// The first `len` bytes of a disk image, through its format. `path` is the image or a copy of
+/// it kept elsewhere; an overlay's base is relative to where the image itself is, `image`.
+pub fn read_start(path: &Path, image: &Path, len: u64) -> Result<Vec<u8>, String> {
+    let location = |path: &Path| Location::File(path.to_path_buf());
+    let mut disk = open_copy(&location(path), &location(image), true, 0)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut start = vec![0; len.min(disk.len()) as usize];
     disk.read_at(0, &mut start)

@@ -9,7 +9,7 @@
 //! les/lds), and the segment loads.
 
 use super::decode::{CodeMode, Insn, NO_SEG};
-use super::exception::Exception;
+use super::exception::{Exception, VECTOR_OVERFLOW};
 use super::exec::{Loc, address_mask};
 use super::flags::*;
 use super::mem::AccessKind;
@@ -28,7 +28,6 @@ const WORD_MASK: u64 = 0xffff;
 const DWORD_MASK: u64 = 0xffff_ffff;
 const ENTER_LEVEL_MASK: u16 = 31;
 const VECTOR_BOUND_RANGE: u8 = 5;
-const VECTOR_OVERFLOW: u8 = 4;
 /// Registers pusha stores, in push order; popa reads them back in reverse and skips SP.
 const PUSHA_ORDER: [usize; 8] = [
     GPR_RAX, GPR_RCX, GPR_RDX, GPR_RBX, GPR_RSP, GPR_RBP, 6, GPR_RDI,

@@ -263,8 +263,13 @@ impl Harness {
                     };
                 }
                 Err(Exception::Exit(reason)) => return Stop::Exit(format!("{reason:?}")),
-                // an SVM #VMEXIT switched back to the host; execution simply continues there
-                Err(Exception::Vmexit) => {}
+                // execution simply continues in the host
+                Err(Exception::Vmexit {
+                    code,
+                    info1,
+                    info2,
+                    next_rip,
+                }) => self.cpu.vmexit(code, info1, info2, next_rip),
                 Err(Exception::AtomicRetry) => unreachable!("exec retries locked instructions"),
             }
         }

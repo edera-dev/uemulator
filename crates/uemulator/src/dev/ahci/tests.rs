@@ -258,6 +258,7 @@ fn dma_writes_and_reads_scatter_over_several_prds() {
     let drive = rig.ahci.ports[DISK_PORT].drive.as_mut().unwrap();
     drive
         .disk
+        .disk()
         .backend
         .read_at(5 * ATA_SECTOR_BYTES as u64, &mut on_disk)
         .unwrap();
@@ -491,6 +492,128 @@ fn issued_commands_wait_for_the_port_to_start() {
         0,
         "PxCI ignores writes while stopped"
     );
+}
+
+fn worker_rig() -> (
+    Rig,
+    std::sync::mpsc::Sender<()>,
+    std::sync::Arc<std::sync::Mutex<Vec<DiskOperation>>>,
+) {
+    let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(64 * ATA_SECTOR_BYTES);
+    let mut rig = Rig {
+        ram: vec![0; RAM_BYTES],
+        ahci: Ahci::new(vec![disk], Vec::new()),
+    };
+    rig.ahci.set_disk_notifier(Some(std::sync::Arc::new(|| {})));
+    rig.start(DISK_PORT);
+    rig.write_port(DISK_PORT, PORT_IE, INTERRUPT_REGISTER_FIS);
+    rig.write(REG_GHC, GHC_INTERRUPT_ENABLE);
+    (rig, gate, log)
+}
+
+#[test]
+fn a_flush_on_the_worker_keeps_the_port_busy_and_the_commands_behind_it_wait() {
+    let (mut rig, gate, log) = worker_rig();
+    rig.prepare(
+        DISK_PORT,
+        0,
+        command_fis(CMD_FLUSH_CACHE_EXT, 0, 0),
+        None,
+        &[],
+    );
+    rig.prepare(
+        DISK_PORT,
+        1,
+        command_fis(CMD_READ_DMA_EXT, 0, 1),
+        None,
+        &[(DATA, ATA_SECTOR_BYTES as u32)],
+    );
+    rig.issue(DISK_PORT, 0);
+    rig.issue(DISK_PORT, 1);
+    rig.ahci.complete_flushes(&mut test_mem(&mut rig.ram));
+    assert_eq!(rig.read_port(DISK_PORT, PORT_CI), 0b11);
+    assert_ne!(rig.read_port(DISK_PORT, PORT_TFD) & STATUS_BUSY as u32, 0);
+    assert!(!rig.ahci.interrupt_asserted());
+    assert!(log.lock().unwrap().is_empty());
+    gate.send(()).unwrap();
+    // Ending the worker waits for it, as the end of a run does.
+    rig.ahci.set_disk_notifier(None);
+    rig.ahci.complete_flushes(&mut test_mem(&mut rig.ram));
+    assert_eq!(rig.read_port(DISK_PORT, PORT_CI), 0);
+    assert_eq!(rig.read_port(DISK_PORT, PORT_TFD) & STATUS_BUSY as u32, 0);
+    assert!(rig.ahci.interrupt_asserted());
+    assert_eq!(
+        *log.lock().unwrap(),
+        [DiskOperation::Flush, DiskOperation::Read]
+    );
+}
+
+#[test]
+fn stopping_the_port_or_resetting_the_controller_forgets_a_flush_on_the_worker() {
+    for reset in [false, true] {
+        let (mut rig, gate, log) = worker_rig();
+        rig.prepare(
+            DISK_PORT,
+            0,
+            command_fis(CMD_FLUSH_CACHE_EXT, 0, 0),
+            None,
+            &[],
+        );
+        rig.issue(DISK_PORT, 0);
+        gate.send(()).unwrap();
+        if reset {
+            rig.write(REG_GHC, GHC_RESET);
+        } else {
+            rig.write_port(DISK_PORT, PORT_CMD, CMD_FIS_RECEIVE);
+        }
+        assert_eq!(
+            log.lock().unwrap().len(),
+            1,
+            "it ran before the write returned"
+        );
+        rig.ahci.complete_flushes(&mut test_mem(&mut rig.ram));
+        assert_eq!(rig.read_port(DISK_PORT, PORT_IS), 0);
+        assert_eq!(rig.read_port(DISK_PORT, PORT_CI), 0);
+    }
+}
+
+/// More than one chunk each way through the kept transfer buffer, then a short read, which must
+/// not see what the buffer held.
+#[test]
+fn a_transfer_longer_than_the_buffer_moves_whole_and_a_short_one_after_it_is_exact() {
+    const SECTORS: usize = (2 * CHUNK_BYTES + CHUNK_BYTES / 2) / ATA_SECTOR_BYTES;
+    const BYTES: usize = SECTORS * ATA_SECTOR_BYTES;
+    const BACK: u64 = DATA + BYTES as u64 + 512;
+    let mut rig = Rig {
+        ram: vec![0; 2 * BYTES + (1 << 20)],
+        ahci: Ahci::new(vec![Disk::memory(vec![0xee; BYTES + 512])], Vec::new()),
+    };
+    rig.start(DISK_PORT);
+    // Not repeating at the chunk's size, so a chunk in the wrong place shows.
+    let payload: Vec<u8> = (0..BYTES).map(|index| (index % 251) as u8).collect();
+    rig.put(DATA, &payload);
+    for (slot, command, address) in [(0, CMD_WRITE_DMA_EXT, DATA), (1, CMD_READ_DMA_EXT, BACK)] {
+        rig.prepare(
+            DISK_PORT,
+            slot,
+            command_fis(command, 0, SECTORS as u16),
+            None,
+            &[(address, BYTES as u32)],
+        );
+        rig.issue(DISK_PORT, slot);
+        assert_eq!(rig.byte_count(DISK_PORT, slot), BYTES as u32);
+    }
+    assert!(rig.get(BACK, BYTES) == payload);
+    rig.prepare(
+        DISK_PORT,
+        2,
+        command_fis(CMD_READ_DMA_EXT, SECTORS as u64, 1),
+        None,
+        &[(BACK, ATA_SECTOR_BYTES as u32)],
+    );
+    rig.issue(DISK_PORT, 2);
+    assert_eq!(rig.get(BACK, 512), [0xee; 512]);
+    assert_eq!(rig.get(BACK + 512, 16), &payload[512..528]);
 }
 
 #[test]

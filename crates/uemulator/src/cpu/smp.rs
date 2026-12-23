@@ -170,6 +170,12 @@ impl Smp {
             cpu.mwait_watch = None;
             return true;
         }
+        // The halted vCPU has no RAM of its own to look in (`swap_shared`).
+        if let Some(page) = cpu.avic_page_open_to_interrupts()
+            && self.cpus[self.active].avic_page_has_interrupt(page)
+        {
+            return true;
+        }
         let dev = &mut self.cpus[self.active].dev.lock();
         if waiting_for_start {
             // Only a start-up (or another INIT) leaves this state; interrupts and NMIs are held.

@@ -62,13 +62,13 @@ use super::arch::{
     CARRY_SLOT, FALLBACK_NZCV_SLOT, MEMORY_OPERAND_SLOT, OVERFLOW_SLOT, SHIFT_OPERAND_SLOT,
     STUB_SCRATCH_SLOT,
 };
-use super::blocks::{self, RegionPlan};
+use super::blocks::{self, RegionPlan, emptied};
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
     Dst, Lower, Lowering, NarrowMultiply, Product, Src,
 };
-use super::native::{LinkEntry, LinkSite, RETURN_RING_ENTRIES, ResolveTarget};
+use super::native::{CompiledBlock, LinkEntry, LinkSite, RETURN_RING_ENTRIES, ResolveTarget};
 use super::probe_groups::{self, AddressKey, GuestAddress};
 #[cfg(jit_profile)]
 use super::profile::{BlockProfile, Role};
@@ -246,8 +246,7 @@ pub(super) const PAGE_BASE: u32 = 21;
 /// for as long as generated code runs, across chained and linked blocks: the trampoline loads
 /// them, and every way out of generated code (the exit stubs, every helper stub and memory
 /// thunk, see `Stub`) stores them back to `Cpu::gpr` first, and the stubs that return reload
-/// them, since the helper may have changed them (the interpreter; `Cpu::vmexit` inside a
-/// slow-path access rewrites rsp and rax). So it makes no difference that x8..x15 and x17 are
+/// them, since the helper may have changed them (the interpreter does). So it makes no difference that x8..x15 and x17 are
 /// caller-saved. What is left is x0..x7, x16 and x30 for scratch, and x18, which the platform
 /// owns on macOS and Windows. The assembler refuses to let block code write them except through `load_gpr`/`store_gpr`/`write_reg`
 /// (`Asm::reserve`), or touch their `Cpu::gpr` slots (`Asm::reserve_slots`), and refuses
@@ -927,6 +926,12 @@ enum SpanCheck {
     Nothing,
 }
 
+/// The key of the addresses that go through the stack entry (`Gen::probe_stack_entry`).
+const STACK: AddressKey = AddressKey::Registers {
+    base: Some(RSP),
+    index: None,
+};
+
 type Translations = [Option<Translation>; TRANSLATION_HOSTS.len()];
 
 /// The data half of a guest access.
@@ -982,7 +987,8 @@ struct UnmergedAccess {
 }
 
 /// A probe that goes on to the slot's displaced entry (`TLB_DISPLACED_OFFSET`) when it misses
-/// (`Gen::probe_either_page`), out of line.
+/// (`Gen::probe_either_page`), or from the stack entry to the slot's (`Gen::probe_stack_entry`),
+/// out of line.
 struct DisplacedProbe {
     entry: Label,
     /// Right after the inline probe, whose results a hit has: the addend in `SCRATCH_B`.
@@ -993,6 +999,7 @@ struct DisplacedProbe {
     offset: i64,
     stores: bool,
     alignment: u64,
+    stack_entry: bool,
 }
 
 /// For `Gen::check_lane_writes`: from `at` on a slot holds a new value of its lane, and how many
@@ -2004,8 +2011,8 @@ struct StackFallback {
     entry: Label,
     resume: Label,
     index: usize,
-    /// Of each instruction, and the end of the last one.
-    rips: Vec<u64>,
+    /// How many the run has.
+    instructions: usize,
     pending_flags: Option<PendingFlags>,
     live: Option<LiveFlags>,
     prepaid_insns: u32,
@@ -2075,6 +2082,8 @@ pub(crate) struct Addrs {
     /// `arch_a64::displaced_probe` for a load's probe and a store's, by the logarithm of the
     /// alignment it checks.
     pub displaced_probe: [[Stub; PROBE_ALIGNMENTS]; 2],
+    /// `arch_a64::stack_refill`, likewise.
+    pub stack_refill: [[Stub; PROBE_ALIGNMENTS]; 2],
 }
 
 /// How many alignments a probe can ask for: powers of two up to a zmm register's size.
@@ -2193,6 +2202,44 @@ impl JoinState {
             vex_gated: self.vex_gated && other.vex_gated,
             float_armed: self.float_armed && other.float_armed,
         }
+    }
+}
+
+/// The lists a block is generated in, kept by a `Jit` handle from one block to the next: a block
+/// fills about twenty, and allocating and freeing them was a fifth of the time translation took.
+/// They are empty between blocks, so a block's code does not depend on the ones before it.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    asm: Asm,
+    /// `CompiledBlock::code`.
+    pub code: Vec<u8>,
+    plan: RegionPlan,
+    slow_paths: Vec<SlowPath>,
+    slow_path_assumptions: Vec<Assumptions>,
+    float_checks: Vec<FloatCheck>,
+    unmerged_accesses: Vec<UnmergedAccess>,
+    displaced_probes: Vec<DisplacedProbe>,
+    unmerged_assumptions: Vec<Assumptions>,
+    rips: Vec<u64>,
+    smc_exits: Vec<(Label, u32, u64, Option<PendingFlags>, LaneState)>,
+    side_exits: Vec<SideExit>,
+    stack_fallbacks: Vec<StackFallback>,
+    joins: Vec<Option<(Label, u32, bool, LaneState)>>,
+    loop_misses: Vec<(Label, LaneState)>,
+    internal_branches: Vec<InternalBranch>,
+    links: Vec<LinkSite>,
+    cross_page_words: Vec<(usize, Label)>,
+    return_landings: Vec<(Label, u64)>,
+    flag_record_needed: Vec<bool>,
+    float_gates: Vec<(Label, Label)>,
+}
+
+impl Scratch {
+    /// Takes back the lists of a block that is installed.
+    pub fn reclaim(&mut self, block: CompiledBlock) {
+        self.code = emptied(block.code);
+        self.links = emptied(block.links);
+        self.asm.relocs = emptied(block.relocs);
     }
 }
 
@@ -2368,8 +2415,40 @@ fn exponent_mask(double: bool) -> u64 {
 const SCALAR_RESULT: u32 = 4;
 
 impl<'a> Gen<'a> {
+    #[cfg(test)]
     pub fn new(base: u64, addrs: &'a Addrs, insns: &'a [Insn]) -> Self {
-        let mut asm = Asm::new(base);
+        Gen::reusing(base, addrs, insns, Scratch::default())
+    }
+
+    /// Gives the lists back for the next block.
+    pub fn into_scratch(self) -> Scratch {
+        Scratch {
+            code: Vec::new(),
+            asm: self.asm.restart(0),
+            plan: self.plan,
+            slow_paths: emptied(self.slow_paths),
+            slow_path_assumptions: emptied(self.slow_path_assumptions),
+            float_checks: emptied(self.float_checks),
+            unmerged_accesses: emptied(self.unmerged_accesses),
+            displaced_probes: emptied(self.displaced_probes),
+            unmerged_assumptions: emptied(self.unmerged_assumptions),
+            rips: emptied(self.rips),
+            smc_exits: emptied(self.smc_exits),
+            side_exits: emptied(self.side_exits),
+            stack_fallbacks: emptied(self.stack_fallbacks),
+            joins: emptied(self.joins),
+            loop_misses: emptied(self.loop_misses),
+            internal_branches: emptied(self.internal_branches),
+            links: emptied(self.links),
+            cross_page_words: emptied(self.cross_page_words),
+            return_landings: emptied(self.return_landings),
+            flag_record_needed: emptied(self.flag_record_needed),
+            float_gates: emptied(self.float_gates),
+        }
+    }
+
+    pub fn reusing(base: u64, addrs: &'a Addrs, insns: &'a [Insn], scratch: Scratch) -> Self {
+        let mut asm = scratch.asm.restart(base);
         asm.reserve(PINNED_HOST_MASK);
         asm.reserve_slots(
             CPU,
@@ -2381,32 +2460,32 @@ impl<'a> Gen<'a> {
             asm,
             addrs,
             insns,
-            slow_paths: Vec::new(),
+            slow_paths: scratch.slow_paths,
             sha3: host_has_sha3(),
-            slow_path_assumptions: Vec::new(),
+            slow_path_assumptions: scratch.slow_path_assumptions,
             assumptions: Assumptions::default(),
-            float_checks: Vec::new(),
+            float_checks: scratch.float_checks,
             vector_cache: VectorCache::default(),
             translations: Default::default(),
             translations_calls: 0,
             written_this_instruction: 0,
             translation_hosts_used: 0,
-            unmerged_accesses: Vec::new(),
-            displaced_probes: Vec::new(),
+            unmerged_accesses: scratch.unmerged_accesses,
+            displaced_probes: scratch.displaced_probes,
             #[cfg(test)]
             lane_writes: Vec::new(),
-            unmerged_assumptions: Vec::new(),
-            rips: Vec::new(),
-            smc_exits: Vec::new(),
-            stack_fallbacks: Vec::new(),
-            side_exits: Vec::new(),
-            plan: RegionPlan::default(),
-            joins: Vec::new(),
+            unmerged_assumptions: scratch.unmerged_assumptions,
+            rips: scratch.rips,
+            smc_exits: scratch.smc_exits,
+            stack_fallbacks: scratch.stack_fallbacks,
+            side_exits: scratch.side_exits,
+            plan: scratch.plan,
+            joins: scratch.joins,
             first_join: 0,
             later_rounds: None,
-            loop_misses: Vec::new(),
+            loop_misses: scratch.loop_misses,
             ends_vector_loop: false,
-            internal_branches: Vec::new(),
+            internal_branches: scratch.internal_branches,
             pending_flags: None,
             defer_flag_record: None,
             live: None,
@@ -2420,11 +2499,11 @@ impl<'a> Gen<'a> {
             entry_rip: 0,
             body_offset: 0,
             link_entry_miss: None,
-            links: Vec::new(),
+            links: scratch.links,
             resolve: &|_| None,
-            cross_page_words: Vec::new(),
-            return_landings: Vec::new(),
-            flag_record_needed: flag_record_needed(insns),
+            cross_page_words: scratch.cross_page_words,
+            return_landings: scratch.return_landings,
+            flag_record_needed: flag_record_needed(insns, scratch.flag_record_needed),
             skip_flag_record: false,
             no_record_store: false,
             flag_records_skipped: 0,
@@ -2436,7 +2515,7 @@ impl<'a> Gen<'a> {
             lse: false,
             host_float: false,
             float_armed: false,
-            float_gates: Vec::new(),
+            float_gates: scratch.float_gates,
             legacy32: insns
                 .first()
                 .is_some_and(|insn| insn.mode != CodeMode::Long64),
@@ -3700,23 +3779,80 @@ impl<'a> Gen<'a> {
             offset,
             stores: tag_offset == TLB_TAG_WRITE_OFFSET,
             alignment,
+            stack_entry: false,
         });
     }
 
-    /// The out-of-line halves of `probe_either_page` and `stack_probe`.
+    /// `probe_either_page` with the half's stack entry (`TLB_HEADER_ENTRIES`) in place of a slot,
+    /// for a range that starts at an address made from rsp. The entry lets loads and stores
+    /// through alike; what is not in it is looked for in the slot, out of line, and copied there
+    /// if stores may use it. `alignment` is asked of `start`, and `offset` is not negative.
+    /// Clobbers `FLUSH_SCRATCH` as well.
+    fn probe_stack_entry(
+        &mut self,
+        start: u32,
+        offset: i64,
+        stores: bool,
+        miss: Label,
+        alignment: u64,
+    ) {
+        const STACK_ENTRY: i32 = -(size_of::<TlbEntry>() as i32);
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Probe);
+        let (tag, addend, different) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
+        self.asm.ldp_off(tag, addend, TLB_BASE, STACK_ENTRY);
+        if offset == 0 {
+            self.asm.eor_lsr(different, tag, start, PAGE_SHIFT);
+        } else {
+            // Both ends: no slot says which page the start is in.
+            self.add_displacement(different, start, offset, different);
+            self.asm.eor_lsr(different, tag, different, PAGE_SHIFT);
+            self.asm.eor_lsr(tag, tag, start, PAGE_SHIFT);
+            self.asm.orr(different, different, tag, true);
+        }
+        if alignment > 1 {
+            // The bits that have to be zero, at the top, where a page number has none.
+            let to_the_top = u64::BITS - alignment.trailing_zeros();
+            self.asm.orr_lsl(different, different, start, to_the_top);
+        }
+        let (entry, hit) = (self.asm.label(), self.asm.label());
+        self.asm.cbnz(different, entry, true);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
+        self.asm.bind(hit);
+        self.displaced_probes.push(DisplacedProbe {
+            entry,
+            hit,
+            miss,
+            start,
+            offset,
+            stores,
+            alignment,
+            stack_entry: true,
+        });
+    }
+
+    /// The out-of-line halves of `probe_either_page` and `probe_stack_entry`.
     fn emit_displaced_probes(&mut self) {
-        for probe in core::mem::take(&mut self.displaced_probes) {
+        let mut displaced_probes = core::mem::take(&mut self.displaced_probes);
+        for probe in displaced_probes.drain(..) {
             self.asm.bind(probe.entry);
             #[cfg(jit_profile)]
             self.profile_begin(None, "displaced probe");
             self.asm.mov(SCRATCH_A, probe.start);
             self.add_displacement(SCRATCH_C, probe.start, probe.offset, SCRATCH_C);
-            let stubs = &self.addrs.displaced_probe[probe.stores as usize];
+            let stubs = if probe.stack_entry {
+                &self.addrs.stack_refill
+            } else {
+                &self.addrs.displaced_probe
+            };
+            let stubs = &stubs[probe.stores as usize];
             let stub = stubs[probe.alignment.trailing_zeros() as usize];
             self.asm.bl_leaf(stub.address());
             self.asm.cbnz(SCRATCH_C, probe.miss, true);
             self.asm.b(probe.hit);
         }
+        self.displaced_probes = displaced_probes;
     }
 
     /// The end of `tlb_probe_tagged`: under `ordered_memory`, the accesses `ldar`/`stlr` cannot
@@ -3861,6 +3997,7 @@ impl<'a> Gen<'a> {
             size,
             SpanCheck::Whole,
             stack,
+            stack,
             insn_index,
             rip,
         );
@@ -3889,13 +4026,15 @@ impl<'a> Gen<'a> {
             size,
             SpanCheck::Whole,
             stack,
+            stack,
             insn_index,
             rip,
         );
     }
 
     /// One access at the guest address in host register `address` (`ADDRESS` or a pinned guest
-    /// register), behind a probe of its own.
+    /// register), behind a probe of its own, of the stack entry if `stack_entry`. `stack` marks an
+    /// implicit stack access, whose address is a multiple of the size but for odd code.
     #[allow(clippy::too_many_arguments)]
     fn single_access(
         &mut self,
@@ -3904,6 +4043,7 @@ impl<'a> Gen<'a> {
         size: u8,
         check: SpanCheck,
         stack: bool,
+        stack_entry: bool,
         insn_index: u32,
         rip: u64,
     ) {
@@ -3919,7 +4059,15 @@ impl<'a> Gen<'a> {
             slow,
         } = transfer
         {
-            let host = self.single_host_address(address, check, size, stores, alignment, slow);
+            let host = self.single_host_address(
+                address,
+                check,
+                size,
+                stores,
+                alignment,
+                stack_entry,
+                slow,
+            );
             self.finish_host_address(host);
             return;
         }
@@ -3946,9 +4094,18 @@ impl<'a> Gen<'a> {
                 },
             ),
         };
-        self.probe_page(address, address, last, tag, entry, 0, 1);
-        if check == SpanCheck::Whole {
-            self.tlb_probe_alignment(address, size, entry);
+        let stores = transfer.stores();
+        if stack_entry && stack {
+            self.probe_stack_entry(address, 0, stores, entry, size as u64);
+        } else {
+            if stack_entry {
+                self.probe_stack_entry(address, last, stores, entry, 1);
+            } else {
+                self.probe_page(address, address, last, tag, entry, 0, 1);
+            }
+            if check == SpanCheck::Whole {
+                self.tlb_probe_alignment(address, size, entry);
+            }
         }
         self.probed_transfer(address, transfer, size);
         self.asm.bind(resume);
@@ -4071,10 +4228,6 @@ impl<'a> Gen<'a> {
     }
 
     fn span_check(&self, address: GuestAddress, transfer: &Transfer, size: u8) -> SpanCheck {
-        const STACK: AddressKey = AddressKey::Registers {
-            base: Some(RSP),
-            index: None,
-        };
         let naturally_placed = address.displacement.rem_euclid(size as i64) == 0;
         let host_address = matches!(transfer, Transfer::HostAddress { .. });
         if size == 1 {
@@ -4199,7 +4352,8 @@ impl<'a> Gen<'a> {
             return self.guest_access(address, transfer, size, false, insn_index, rip);
         }
         self.effective_address(insn, next_rip, ADDRESS);
-        self.single_host_address(ADDRESS, SpanCheck::Whole, size, stores, alignment, slow)
+        let check = SpanCheck::Whole;
+        self.single_host_address(ADDRESS, check, size, stores, alignment, false, slow)
     }
 
     /// Puts all of `host` in `SCRATCH_B`.
@@ -4210,6 +4364,7 @@ impl<'a> Gen<'a> {
     }
 
     /// Probes for the guest address in `address` alone; a miss or a misaligned one goes to `slow`.
+    #[allow(clippy::too_many_arguments)]
     fn single_host_address(
         &mut self,
         address: u32,
@@ -4217,6 +4372,7 @@ impl<'a> Gen<'a> {
         size: u8,
         stores: bool,
         alignment: u64,
+        stack_entry: bool,
         slow: Label,
     ) -> HostAddress {
         let tag = if stores {
@@ -4234,7 +4390,11 @@ impl<'a> Gen<'a> {
             last == 0 || alignment == 1,
             "the compare is with the last byte"
         );
-        self.probe_either_page(address, last, tag, slow, alignment);
+        if stack_entry {
+            self.probe_stack_entry(address, last, stores, slow, alignment);
+        } else {
+            self.probe_either_page(address, last, tag, slow, alignment);
+        }
         HostAddress::Sum(address)
     }
 
@@ -4284,17 +4444,34 @@ impl<'a> Gen<'a> {
                 None => {
                     let register = self.address_register(address);
                     let check = self.span_check(address, &transfer, size);
+                    let stack_entry = address.key == STACK;
                     if let Transfer::HostAddress {
                         stores,
                         alignment,
                         slow,
                     } = transfer
                     {
-                        return self
-                            .single_host_address(register, check, size, stores, alignment, slow);
+                        return self.single_host_address(
+                            register,
+                            check,
+                            size,
+                            stores,
+                            alignment,
+                            stack_entry,
+                            slow,
+                        );
                     }
                     if check != SpanCheck::Aligned {
-                        self.single_access(register, transfer, size, check, stack, insn_index, rip);
+                        self.single_access(
+                            register,
+                            transfer,
+                            size,
+                            check,
+                            stack,
+                            stack_entry,
+                            insn_index,
+                            rip,
+                        );
                         return HostAddress::Whole;
                     }
                     let tag = if transfer.stores() {
@@ -4302,7 +4479,12 @@ impl<'a> Gen<'a> {
                     } else {
                         TLB_TAG_READ_OFFSET
                     };
-                    self.probe_page(register, register, 0, tag, entry, 0, size as u64);
+                    if stack_entry {
+                        let stores = transfer.stores();
+                        self.probe_stack_entry(register, 0, stores, entry, size as u64);
+                    } else {
+                        self.probe_page(register, register, 0, tag, entry, 0, size as u64);
+                    }
                     self.probed_transfer(register, transfer, size);
                     let resume = self.asm.label();
                     self.asm.bind(resume);
@@ -4487,7 +4669,11 @@ impl<'a> Gen<'a> {
         } else {
             TLB_TAG_READ_OFFSET
         };
-        self.probe_either_page(start, other_end, tag, miss, alignment);
+        if key == STACK && other_end >= 0 {
+            self.probe_stack_entry(start, other_end, writable, miss, alignment);
+        } else {
+            self.probe_either_page(start, other_end, tag, miss, alignment);
+        }
         self.asm.add(host, start, SCRATCH_B, true);
         self.asm.written &= !(1 << host);
         self.translation_hosts_used |= 1 << host;
@@ -4589,8 +4775,8 @@ impl<'a> Gen<'a> {
     /// The accesses whose translation is zero, each with its own probe. Adds slow paths.
     fn emit_unmerged_accesses(&mut self) {
         let assumptions = core::mem::take(&mut self.unmerged_assumptions);
-        let accesses = core::mem::take(&mut self.unmerged_accesses);
-        for (index, unmerged) in accesses.into_iter().enumerate() {
+        let mut accesses = core::mem::take(&mut self.unmerged_accesses);
+        for (index, unmerged) in accesses.drain(..).enumerate() {
             self.asm.bind(unmerged.entry);
             #[cfg(jit_profile)]
             self.profile_begin(None, "unmerged access");
@@ -4607,6 +4793,9 @@ impl<'a> Gen<'a> {
                 unmerged.size,
                 SpanCheck::Whole,
                 unmerged.stack,
+                // The stack entry has been tried, or the range is in two pages, and its accesses
+                // would take turns at the entry.
+                false,
                 unmerged.insn_index,
                 unmerged.rip,
             );
@@ -4625,6 +4814,8 @@ impl<'a> Gen<'a> {
                 assumptions.get(index).copied().unwrap_or_default(),
             );
         }
+        self.unmerged_accesses = accesses;
+        self.unmerged_assumptions = assumptions;
         self.pending_flags = None;
         self.vector_cache.lanes = LaneState::default();
     }
@@ -5435,18 +5626,23 @@ impl<'a> Gen<'a> {
         // The same goes for the vector lanes: `vector_cache` is empty from here on but for the
         // paths that set it.
         self.vector_cache.lanes = LaneState::default();
-        for (landing, next_rip) in core::mem::take(&mut self.return_landings) {
+        let mut return_landings = core::mem::take(&mut self.return_landings);
+        for (landing, next_rip) in return_landings.drain(..) {
             self.asm.bind(landing);
             self.pending_flags = None;
             #[cfg(jit_profile)]
             self.profile_begin(None, "return landing");
             self.return_landing(next_rip);
         }
-        for fallback in core::mem::take(&mut self.stack_fallbacks) {
+        self.return_landings = return_landings;
+        let mut stack_fallbacks = core::mem::take(&mut self.stack_fallbacks);
+        for fallback in stack_fallbacks.drain(..) {
             self.stack_fallback(fallback);
         }
+        self.stack_fallbacks = stack_fallbacks;
         // NZCV is left alone: the join may expect the host flags as the branch left them.
-        for branch in core::mem::take(&mut self.internal_branches) {
+        let mut internal_branches = core::mem::take(&mut self.internal_branches);
+        for branch in internal_branches.drain(..) {
             self.asm.bind(branch.label);
             #[cfg(jit_profile)]
             self.profile_begin(None, "internal branch");
@@ -5479,9 +5675,10 @@ impl<'a> Gen<'a> {
             }
             self.asm.b(join);
         }
-        let side_exits = core::mem::take(&mut self.side_exits);
+        self.internal_branches = internal_branches;
+        let mut side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
-        for exit in side_exits {
+        for exit in side_exits.drain(..) {
             self.asm.bind(exit.label);
             self.pending_flags = exit.flags;
             #[cfg(jit_profile)]
@@ -5501,9 +5698,10 @@ impl<'a> Gen<'a> {
             self.count_exit(ExitSource::Branch, exit.next_rip, exit.target);
             self.chain_to(exit.target, exit.retired);
         }
+        self.side_exits = side_exits;
         self.prepaid_insns = prepaid_at_end;
-        let smc_exits = core::mem::take(&mut self.smc_exits);
-        for (exit, insn_index, next_rip, flags, lanes) in smc_exits {
+        let mut smc_exits = core::mem::take(&mut self.smc_exits);
+        for (exit, insn_index, next_rip, flags, lanes) in smc_exits.drain(..) {
             self.asm.bind(exit);
             self.pending_flags = flags;
             #[cfg(jit_profile)]
@@ -5513,7 +5711,9 @@ impl<'a> Gen<'a> {
             self.set_rip(next_rip);
             self.exit_ok(insn_index + 1);
         }
-        for (miss, lanes) in core::mem::take(&mut self.loop_misses) {
+        self.smc_exits = smc_exits;
+        let mut loop_misses = core::mem::take(&mut self.loop_misses);
+        for (miss, lanes) in loop_misses.drain(..) {
             self.asm.bind(miss);
             #[cfg(jit_profile)]
             self.profile_begin(None, "loop miss");
@@ -5523,6 +5723,7 @@ impl<'a> Gen<'a> {
             self.set_rip(self.entry_rip);
             self.exit_ok(1);
         }
+        self.loop_misses = loop_misses;
         if let Some(miss) = self.link_entry_miss.take() {
             self.asm.bind(miss);
             self.asm.sub_imm(ICOUNT, ICOUNT, 1, true);
@@ -5534,28 +5735,32 @@ impl<'a> Gen<'a> {
         }
         #[cfg(jit_profile)]
         self.profile_end();
-        for (entry, resume) in core::mem::take(&mut self.float_gates) {
+        let mut float_gates = core::mem::take(&mut self.float_gates);
+        for (entry, resume) in float_gates.drain(..) {
             self.asm.bind(entry);
             #[cfg(jit_profile)]
             self.profile_begin(None, "float arming");
             self.asm.bl_stub(self.addrs.arm_float.address());
             self.asm.b(resume);
         }
+        self.float_gates = float_gates;
         #[cfg(jit_profile)]
         self.profile_end();
         self.asm.written = 0;
-        for check in core::mem::take(&mut self.float_checks) {
+        let mut float_checks = core::mem::take(&mut self.float_checks);
+        for check in float_checks.drain(..) {
             self.float_check(check);
         }
+        self.float_checks = float_checks;
         // They come back into the block without saying so.
         debug_assert_eq!(self.asm.written & self.translation_hosts_used, 0);
         self.emit_unmerged_accesses();
         self.emit_displaced_probes();
         #[cfg(jit_profile)]
         self.profile_end();
-        let slow_paths = core::mem::take(&mut self.slow_paths);
+        let mut slow_paths = core::mem::take(&mut self.slow_paths);
         let assumptions = core::mem::take(&mut self.slow_path_assumptions);
-        for (index, slow) in slow_paths.into_iter().enumerate() {
+        for (index, slow) in slow_paths.drain(..).enumerate() {
             let assumed = assumptions.get(index).copied().unwrap_or_default();
             self.asm.bind(slow.entry);
             #[cfg(jit_profile)]
@@ -5678,10 +5883,14 @@ impl<'a> Gen<'a> {
             self.reload_lanes(&slow.resume_lanes);
             self.asm.b(slow.resume);
         }
+        self.slow_paths = slow_paths;
+        self.slow_path_assumptions = assumptions;
         self.asm.finish();
-        for (link, word) in core::mem::take(&mut self.cross_page_words) {
+        let mut cross_page_words = core::mem::take(&mut self.cross_page_words);
+        for (link, word) in cross_page_words.drain(..) {
             self.links[link].word_offset = self.asm.label_offset(word);
         }
+        self.cross_page_words = cross_page_words;
     }
 
     /// Ends an interpreter fallback that succeeded: on to `resume` when what the code there
@@ -6206,6 +6415,7 @@ impl<'a> Gen<'a> {
                         transfer,
                         size,
                         SpanCheck::Whole,
+                        false,
                         false,
                         insn_index,
                         rip,
@@ -11387,12 +11597,12 @@ impl<'a> Gen<'a> {
     /// a fault in the middle is reported at its instruction with the earlier ones done, and a
     /// push into code leaves the block after it. The fast path never writes a page holding code
     /// (those miss the write tag).
-    fn stack_run(&mut self, index: usize, run: StackRun, rips: Vec<u64>) {
+    fn stack_run(&mut self, index: usize, run: StackRun) {
         let fallback = StackFallback {
             entry: self.asm.label(),
             resume: self.asm.label(),
             index,
-            rips,
+            instructions: run.instructions,
             pending_flags: self.pending_flags,
             live: self.live,
             prepaid_insns: self.prepaid_insns,
@@ -11412,7 +11622,9 @@ impl<'a> Gen<'a> {
                 .sub_imm(ADDRESS, start, run.low.unsigned_abs() as u32, true);
             ADDRESS
         };
-        self.stack_probe(address, run.span as u32, run.stores, fallback.entry);
+        // From the first slot to the last. A stack is aligned; what is not is only slower.
+        let to_last = run.span - SLOT;
+        self.probe_stack_entry(address, to_last, run.stores, fallback.entry, SLOT as u64);
         let mut cursor = StackCursor {
             host: StackHost::Sum(address, SCRATCH_B),
             low: run.low,
@@ -11426,7 +11638,7 @@ impl<'a> Gen<'a> {
             self.asm.add(SAVED_EXTRA, address, SCRATCH_B, true);
             cursor.host = StackHost::Base(SAVED_EXTRA);
         }
-        for (step, at) in (index..index + run.instructions).enumerate() {
+        for at in index..index + run.instructions {
             let insn = self.insns[at];
             match stack_step(&insn).expect("a run holds only its own steps") {
                 StackStep::PushRegister(register) => {
@@ -11471,8 +11683,10 @@ impl<'a> Gen<'a> {
                     if stack_run::mentions(&insn, RSP) {
                         self.apply_stack_offset(&mut cursor);
                     }
-                    self.current = (at as u32, fallback.rips[step]);
-                    let inline = self.try_inline(at, fallback.rips[step], fallback.rips[step + 1]);
+                    let rip = self.rips[at];
+                    self.current = (at as u32, rip);
+                    let inline =
+                        self.try_inline(at, rip, blocks::next_rip(self.insns, &self.rips, at));
                     debug_assert!(inline, "register instructions of a run always lower");
                     continue;
                 }
@@ -11487,63 +11701,6 @@ impl<'a> Gen<'a> {
             pending_at_resume: self.pending_flags,
             live_at_resume: self.live,
             ..fallback
-        });
-    }
-
-    /// `tlb_probe` for `span` bytes of whole slots at the address in `address`, a register it
-    /// keeps, leaving the addend in `SCRATCH_B`. A store's compare takes the start of the last
-    /// slot with its low three bits, so that one `and` and one compare find a slot off its
-    /// alignment as well as another page: a stack is aligned, and what is not is only slower.
-    /// No tag has any of those bits set (`TLB_TAG_SHADOW_STACK`).
-    fn stack_probe(&mut self, address: u32, span: u32, stores: bool, miss: Label) {
-        const SLOT_MASK: u64 = SLOT as u64 - 1;
-        const { assert!((TLB_TAG_SHADOW_STACK | TLB_TAG_READ_ONLY) & SLOT_MASK == 0) };
-        let displaced = self.asm.label();
-        #[cfg(jit_profile)]
-        let outer = self.asm.enter_role(Role::Probe);
-        let (entry, tag, addend, last) = (SCRATCH_A, SCRATCH_A, SCRATCH_B, SCRATCH_C);
-        self.asm.ubfx(
-            entry,
-            address,
-            PAGE_SHIFT,
-            TLB_ENTRIES_PER_MODE.trailing_zeros(),
-            true,
-        );
-        self.asm.add_lsl(entry, TLB_BASE, entry, TLB_ENTRY_SHIFT);
-        self.asm.ldp_off(tag, addend, entry, TLB_TAG_OFFSET as i32);
-        if stores {
-            let slot = if span == SLOT as u32 {
-                address
-            } else {
-                self.asm.add_imm(last, address, span - SLOT as u32, true);
-                last
-            };
-            self.and_constant(last, slot, !PAGE_MASK | SLOT_MASK);
-            self.asm.eor(last, tag, last, true);
-        } else {
-            if self.ordered_memory {
-                // `ldapr` takes aligned slots only. (Not tested with the page: a read ignores
-                // the tag's rights bits, which are the low ones.)
-                self.and_constant(last, address, SLOT_MASK);
-                self.asm.cbnz(last, miss, true);
-            }
-            self.asm.add_imm(last, address, span - 1, true);
-            self.asm.eor(last, tag, last, true);
-            self.asm.lsr_imm(last, last, PAGE_SHIFT);
-        }
-        self.asm.cbnz(last, displaced, true);
-        #[cfg(jit_profile)]
-        self.asm.leave_role(outer);
-        let hit = self.asm.label();
-        self.asm.bind(hit);
-        self.displaced_probes.push(DisplacedProbe {
-            entry: displaced,
-            hit,
-            miss,
-            start: address,
-            offset: (span - SLOT as u32) as i64,
-            stores,
-            alignment: SLOT as u64,
         });
     }
 
@@ -11700,10 +11857,11 @@ impl<'a> Gen<'a> {
         self.translations = Default::default();
         let written = core::mem::take(&mut self.asm.written);
         let lanes = core::mem::replace(&mut self.vector_cache.lanes, fallback.lanes);
-        for (step, range) in fallback.rips.windows(2).enumerate() {
-            let index = fallback.index + step;
-            self.current = (index as u32, range[0]);
-            let inline = self.try_inline(index, range[0], range[1]);
+        for index in fallback.index..fallback.index + fallback.instructions {
+            let rip = self.rips[index];
+            self.current = (index as u32, rip);
+            let next_rip = blocks::next_rip(self.insns, &self.rips, index);
+            let inline = self.try_inline(index, rip, next_rip);
             debug_assert!(inline, "a run's instructions always lower alone");
             let assumptions = Assumptions {
                 float_armed: fallback.float_armed,
@@ -15020,11 +15178,11 @@ impl<'a> Gen<'a> {
     pub fn compile(&mut self, rips: &[u64], end_rip: u64) {
         let count = self.insns.len();
         self.entry_rip = rips[0];
-        self.plan = RegionPlan::of(self.insns, rips);
-        self.joins = vec![None; count];
+        self.plan.set(self.insns, rips);
+        self.joins.resize(count, None);
         self.asm.expect_instructions(count);
         self.slow_paths.reserve(count);
-        self.rips = rips.to_vec();
+        self.rips.extend_from_slice(rips);
         #[cfg(jit_profile)]
         self.profile_begin(None, "link entry");
         if self.addrs.chain != 0 {
@@ -15142,13 +15300,7 @@ impl<'a> Gen<'a> {
                 }
             }
             if let Some(run) = stack_run::stack_run(self.insns, &self.plan, index) {
-                let mut run_rips = rips[index..index + run.instructions].to_vec();
-                run_rips.push(blocks::next_rip(
-                    self.insns,
-                    rips,
-                    index + run.instructions - 1,
-                ));
-                self.stack_run(index, run, run_rips);
+                self.stack_run(index, run);
                 // General registers and the stack only, and no slow path of its own.
                 self.after_instruction(index, run.instructions);
                 let held = self.held_translations();
@@ -15949,6 +16101,7 @@ mod tests {
         store: [Stub::DUMMY; 4],
         store_stack: [Stub::DUMMY; 2],
         displaced_probe: [[Stub::DUMMY; PROBE_ALIGNMENTS]; 2],
+        stack_refill: [[Stub::DUMMY; PROBE_ALIGNMENTS]; 2],
         arm_float: Stub::DUMMY,
     };
 

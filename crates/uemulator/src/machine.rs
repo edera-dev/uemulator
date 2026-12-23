@@ -68,12 +68,12 @@ pub enum JitMode {
 pub enum ClockMode {
     /// Guest time is the instruction count (one nanosecond each) plus the time skipped while
     /// halted: with a timer pending the clock jumps straight to its deadline, with none it stands
-    /// still while the host naps 1 ms per idle poll. Runs are deterministic, which tests and `verify_jit` need.
+    /// still while the host waits for input. Runs are deterministic, which tests and `verify_jit` need.
     Virtual,
     /// Guest time is the host's monotonic clock, as in QEMU without `-icount`: the TSC, the
     /// timers and the RTC advance with the wall clock whatever the emulation speed, and a halted
-    /// guest really waits (up to 2 ms per sleep, so the stop flag and host console stay
-    /// responsive; a freestanding host's poll hook does the waiting). Not deterministic. Ignored
+    /// guest really waits (asleep until the deadline, or input or a stop from the
+    /// host; a freestanding host's poll hook does the waiting). Not deterministic. Ignored
     /// on UEFI, and on a freestanding host without `MachineConfig::host_clock`, where the clock
     /// stays virtual, and under `verify_jit`.
     #[default]
@@ -853,7 +853,8 @@ impl MachineConfig {
 }
 
 /// Cloneable, thread-safe way to end a running machine. The vCPU polls the flag at its event
-/// ticks and while idle, so `wait()` returns `Stopped` shortly after, not instantly.
+/// ticks and when it wakes from idling, so `wait()` returns `Stopped` shortly after, not
+/// instantly.
 #[derive(Clone)]
 pub struct StopHandle {
     stop: Arc<AtomicBool>,
@@ -882,6 +883,8 @@ struct HostRequests {
     /// No checkpoint can be taken: the machine ended, or it runs `verify_jit` or a BIOS disk
     /// boot. Requests are answered at once.
     closed: AtomicBool,
+    /// Wakes the thread that runs the devices and watches `stop`, while there is a run.
+    wake_run: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl HostRequests {
@@ -889,6 +892,13 @@ impl HostRequests {
         // Before the stop: the run must see why once it notices the stop.
         self.ended.store(true, Ordering::SeqCst);
         stop.store(true, Ordering::SeqCst);
+        self.wake_run();
+    }
+
+    fn wake_run(&self) {
+        if let Some(wake) = &*self.wake_run.lock().unwrap() {
+            wake();
+        }
     }
 
     /// Answers every pending checkpoint with `why`.
@@ -965,6 +975,7 @@ impl StopHandle {
                     done: Box::new(done),
                 });
                 self.stop.store(true, Ordering::SeqCst);
+                self.requests.wake_run();
                 return;
             }
         }
@@ -1011,6 +1022,8 @@ struct Vcpu {
     suspend_to: Option<Box<dyn SnapshotSink>>,
     /// Taken by the first run: a reboot after resuming boots afresh.
     resume_from: Vec<Box<dyn SnapshotSource>>,
+    /// Only load `resume_from`, for `EmulatedMachine::check_resume`; nothing runs.
+    check_resume: bool,
     check_dirty_tracking: bool,
     /// The GDB stub's side of the vCPUs; every `Cpu` of every boot gets it.
     debugger: Option<Arc<crate::gdb::DebugLink>>,
@@ -1630,7 +1643,22 @@ impl Vcpu {
             let thread = std::thread::current();
             net.set_device_waker(Some(Arc::new(move || thread.unpark())));
         }
-        // The same for keystrokes and pointer moves.
+        // The same for a stop, and for the consoles' input and size.
+        #[cfg(not(freestanding))]
+        let consoles: Vec<ConsoleHandle> = core::iter::once(&self.uart_console)
+            .chain(&self.devcfg.virtio_consoles)
+            .cloned()
+            .collect();
+        #[cfg(not(freestanding))]
+        {
+            let thread = std::thread::current();
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || thread.unpark());
+            for console in &consoles {
+                console.set_device_waker(Some(wake.clone()));
+            }
+            *self.requests.wake_run.lock().unwrap() = Some(wake);
+        }
+        // And for keystrokes and pointer moves.
         #[cfg(not(freestanding))]
         let input = self.devcfg.input.clone();
         #[cfg(not(freestanding))]
@@ -1741,7 +1769,12 @@ impl Vcpu {
                     vec![cpu]
                 };
                 let mut sources = core::mem::take(&mut self.resume_from);
-                let resumed = if sources.is_empty() {
+                let resumed = if self.check_resume {
+                    Err(match suspend::load(&mut cpus, &mut sources) {
+                        Ok(_) => ExitReason::Stopped,
+                        Err(error) => ExitReason::ResumeFailed(error.to_string()),
+                    })
+                } else if sources.is_empty() {
                     Ok(())
                 } else {
                     match suspend::restore(&mut cpus, threaded, &mut sources) {
@@ -1843,6 +1876,13 @@ impl Vcpu {
             self.debug || matches!(reason, ExitReason::TripleFault | ExitReason::Internal(_)),
         ) {
             l(&format!("{vcpu_summary}{}", cpu.dump()));
+        }
+        #[cfg(not(freestanding))]
+        {
+            for console in &consoles {
+                console.set_device_waker(None);
+            }
+            *self.requests.wake_run.lock().unwrap() = None;
         }
         #[cfg(not(freestanding))]
         for net in &nets {
@@ -2378,6 +2418,7 @@ impl EmulatedMachine {
                 requests: requests.clone(),
                 suspend_to: cfg.suspend_to,
                 resume_from: cfg.resume_from,
+                check_resume: false,
                 check_dirty_tracking: cfg.check_dirty_tracking,
                 debugger: debugger.clone(),
             }),
@@ -2455,6 +2496,26 @@ impl EmulatedMachine {
     /// `StopHandle::suspend`.
     pub fn suspend(&self) {
         self.stop_handle().suspend();
+    }
+
+    /// Reads the snapshots of `MachineConfig::resume_from` as `start` would, runs nothing and
+    /// throws the machine away: `Stopped` when it would resume, else `ResumeFailed` and why. The
+    /// snapshots are kept (no `SnapshotSource::finish`).
+    ///
+    /// For a host that has to replace the machine's disks before it can resume: a snapshot of
+    /// another build is only found out by reading it. The disks' contents do not matter here, so
+    /// they can be stand-ins.
+    pub fn check_resume(mut self) -> ExitReason {
+        let Some(mut vcpu) = self.vcpu.take() else {
+            return ExitReason::Internal("the machine was already started".into());
+        };
+        vcpu.check_resume = true;
+        // Not this machine's to write, and its dump is of no run.
+        vcpu.jit_cache = None;
+        vcpu.debug = false;
+        // `run_once` takes a `Stopped` without it for a checkpoint request.
+        self.stop();
+        vcpu.run()
     }
 
     /// Hosted: spawns the vCPU thread and returns. UEFI has no threads, so this only marks the

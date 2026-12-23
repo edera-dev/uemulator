@@ -9,9 +9,9 @@
 //! predecessor wrote (linked exits and the chain stub).
 //!
 //! Such a backend must also write registers back before the slow-path load and store helpers,
-//! not only before `helper_exec`, and reload them after even when the helper failed: a nested
-//! page fault in an SVM guest is a #VMEXIT taken inside the helper (`Cpu::vmexit`), which saves
-//! the guest's rsp and rax to the VMCB and loads the host's into `Cpu::gpr`. That case is
+//! not only before `helper_exec`: a nested page fault in an SVM guest is a #VMEXIT
+//! (`Exception::Vmexit`), which the run loop takes once the block has returned and which saves
+//! the guest's rsp and rax from `Cpu::gpr` to the VMCB. That case is
 //! `cpu/svm.rs`'s `a_nested_fault_in_the_middle_of_a_block_saves_the_guest_and_restores_the_host`,
 //! which runs on the JIT too.
 

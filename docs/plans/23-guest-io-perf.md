@@ -1,6 +1,6 @@
 # Guest-visible performance: syscalls, memory, disk, network
 
-**Status:** implemented: two rounds of measurements and fixes, a third that checks the move of usernet's protocol code into the library, a fourth with scaled TCP windows, a fifth on the kernel's entry and exit instructions, and a sixth for disk I/O with several vCPUs; "What bounds the rest, and what is left" lists the open items.
+**Status:** implemented: two rounds of measurements and fixes, a third that checks the move of usernet's protocol code into the library, a fourth with scaled TCP windows, a fifth on the kernel's entry and exit instructions, a sixth for disk I/O with several vCPUs, and a seventh for NVMe, SATA, udisk images, the serial console and idle guests; "What bounds the rest, and what is left" lists the open items.
 
 Round 1 (2026-10-31). Measured from inside an Alpine guest (`quick create perf-test --install alpine`, installed to disk, logs in as root by itself) with the tools in `hack/perf/guest/`:
 
@@ -183,7 +183,37 @@ Looked at and left:
 - With four readers about half of the vCPU threads' time goes to yielding for the device lock (`sample`: 48% in `swtch_pri`, 5 to 7% in `pread`). The lock is held across the `pread`; running reads outside it is the next step for parallel I/O.
 - `fault`, `fork` and `exec` in parallel scale badly, and their yields come from the guest's `pause`: it contends for its own kernel locks (lruvec, zone, run queue). Parallel `exec` also shows 5 to 8% parked in the JIT cache's mutex, which `Jit::lookup` takes at every jump-cache miss.
 - Misaligned accesses that cross 16 bytes cost about 3.4 times as much per thread with several vCPUs as with one, because ordered memory sends them through the slow path (aarch64).
-- NVMe disks got the same flush worker and quiet doorbell, checked by unit tests only: the benchmark guest has no NVMe driver.
+- NVMe disks got the same flush worker and quiet doorbell, checked by unit tests only: the benchmark guest has no NVMe driver (round 7's has).
+
+## Round 7: NVMe, SATA, udisk images, the serial console and idle guests (2026-12-23)
+
+`hack/perf/guest/disk.py` boots a small Alpine kernel with the modules of all three controllers and runs `ubench blockdev` on the bare device, per bus and image format, interleaving binaries. It also reads the host's side of each run from the kernel (`hack/perf/hostcounters.py`): CPU time, instructions and wake-ups. `--idle SECONDS` and `--serial KIB` measure a sleeping guest and one that writes to its serial console.
+
+What changed:
+
+- **One host read or write per contiguous run.** A udisk image served every 64 KiB cluster with a `pread` or `pwrite` of its own, and copied what it wrote into a zeroed buffer first. Clusters that lie side by side in the file, as those of a disk written front to back do, are now one call (`Run` in `disk/udisk.rs`), straight from the request's buffer. The map learns of new sub-blocks after all of a request's data is stored.
+- **One drive flush per guest flush.** A flush with new map pages flushed the drive twice, once to put the data before the map and once for the map. Only the order matters in the middle, so it is a write barrier now (`ImageStorage::write_barrier`, `F_BARRIERFSYNC` on macOS; a full sync elsewhere), and the one flush at the end makes both durable before the guest hears of it. A flush of a file that has not been written since its last successful sync does nothing.
+- **SATA** moved 64 KiB at a time through a buffer allocated per command: up to 1 MiB now, through a kept one. Its flush runs on the disk's worker like the others', and its registers do not wake the device thread.
+- **NVMe** read PRP lists an entry at a time, copied each 4 KiB page on its own and zeroed its buffer when requests grew: a page of entries per read, adjacent pages joined, no zeroing.
+- **The CLI wrote the serial console a byte at a time**, a `write(2)` per character on the vCPU under the device lock. A thread writes it now (`console_writer.rs`), gathering for 1 ms after each write; a terminal that is too slow holds the guest back once 1 MiB waits.
+- **An idle guest woke the host 500 (one vCPU) or 1000 times a second** to look for console input and the stop flag. Both wake the sleeper now ("The device thread" in plan 22), which looks up every 10 ms.
+- **The boot framebuffer's scan** compares rows in place instead of copying each out first.
+
+Host cost of the runs, counted on a busy machine (`blockdev` one round, the serial console three and two, idle two; instructions vary by about 1% but for the idle guest). The fsync rates are times and only rough:
+
+| | base | new | |
+|---|---:|---:|---:|
+| `blockdev` on udisk, virtio, Ginstructions | 18.5 | 16.6 | 0.90x |
+| `blockdev` on udisk, NVMe | 18.3 | 16.5 | 0.90x |
+| `blockdev` on udisk, SATA | 21.1 | 18.7 | 0.89x |
+| `blockdev` on raw, virtio / NVMe / SATA | 17.0 / 16.6 / 20.0 | 16.8 / 16.7 / 18.9 | 0.99x / 1.00x / 0.95x |
+| fsync after a new block, udisk, per second: virtio / NVMe / SATA | 140 / 132 / 141 | 203 / 219 / 234 | 1.5-1.7x |
+| 1 MiB to the serial console, one vCPU: Ginstructions, CPU ms | 11.3, 1079 | 8.0, 538 | 0.71x, 0.50x |
+| the same, four vCPUs | 11.4, 1379 | 7.7, 1004 | 0.68x, 0.73x |
+| 10 s idle, one vCPU: CPU ms, wake-ups | 118, 3692 | 86, 1128 | 0.72x, 0.31x |
+| 10 s idle, four vCPUs: CPU ms, wake-ups | 203, 8324 | 101, 1650 | 0.50x, 0.20x |
+
+Looked at and left: NVMe on a raw image already cost what virtio does (the PRP change does not show in its count). SATA has INTx only and no NCQ, so it stays a little behind. IDE flushes in place.
 
 ## What bounds the rest, and what is left
 
