@@ -1878,6 +1878,15 @@ impl Cpu {
             .map_err(stack_fault_for_non_canonical)
     }
 
+    /// The fault `write_stack` would raise, without the store.
+    pub(super) fn check_stack_store(&mut self, linear: u64, size: u8) -> ExecResult<()> {
+        for byte in [linear, linear.wrapping_add(size as u64 - 1)] {
+            self.translate(byte, AccessKind::Write, false)
+                .map_err(stack_fault_for_non_canonical)?;
+        }
+        Ok(())
+    }
+
     /// Access by the CPU itself (see `translate`), independent of CPL.
     pub fn read_sys(&mut self, linear: u64, size: u8) -> ExecResult<u64> {
         self.mem_read(linear, size, true)

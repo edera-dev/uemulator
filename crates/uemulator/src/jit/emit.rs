@@ -4642,8 +4642,18 @@ impl<'a> Gen<'a> {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::ShadowStack);
         let fallback = self.shadow_stack_fallback(insn_index, rip);
-        self.rip_to(VALUE, return_rip);
         self.asm.mov(0, ADDRESS);
+        self.shadow_stack_entry(return_rip, fallback);
+        self.asm.str(ADDRESS, CPU, SSP_OFFSET);
+        self.asm.mov(ADDRESS, 0);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
+    }
+
+    /// Stores `return_rip` in the shadow-stack entry below SSP, and leaves SSP alone. The entry's
+    /// address goes to `ADDRESS`, the return address to `VALUE`.
+    fn shadow_stack_entry(&mut self, return_rip: u64, fallback: Label) {
+        self.rip_to(VALUE, return_rip);
         self.asm.ldr(ADDRESS, CPU, SSP_OFFSET);
         self.asm.sub_imm(ADDRESS, ADDRESS, SHADOW_STACK_ENTRY, true);
         self.tlb_probe_tagged(8, TLB_TAG_WRITE_OFFSET, fallback, TLB_TAG_SHADOW_STACK);
@@ -4653,10 +4663,42 @@ impl<'a> Gen<'a> {
         } else {
             self.asm.str_r(VALUE, ADDRESS, SCRATCH_B, 8);
         }
-        self.asm.str(ADDRESS, CPU, SSP_OFFSET);
-        self.asm.mov(ADDRESS, 0);
-        #[cfg(jit_profile)]
-        self.asm.leave_role(outer);
+    }
+
+    /// Both pushes of a near call that read its target from memory, up to the write of rsp, whose
+    /// value it leaves in `ADDRESS`. The return address may go over the operand
+    /// (`call [rsp - 8]`), and the interpreter, or the guest after a fault, starts the call again:
+    /// so the shadow stack goes first, and is not in use until SSP moves
+    /// (`Cpu::push_return_address_past_operand`, which does the same).
+    fn push_past_operand(&mut self, return_rip: u64, insn_index: u32, rip: u64) {
+        if self.shadow_stack {
+            #[cfg(jit_profile)]
+            let outer = self.asm.enter_role(Role::ShadowStack);
+            let fallback = self.shadow_stack_fallback(insn_index, rip);
+            self.shadow_stack_entry(return_rip, fallback);
+            #[cfg(jit_profile)]
+            self.asm.leave_role(outer);
+        }
+        self.return_slot_address();
+        self.rip_to(VALUE, return_rip);
+        self.stack_store_slot(insn_index, rip);
+        if self.shadow_stack {
+            #[cfg(jit_profile)]
+            let outer = self.asm.enter_role(Role::ShadowStack);
+            self.asm.ldr(SCRATCH_A, CPU, SSP_OFFSET);
+            self.asm
+                .sub_imm(SCRATCH_A, SCRATCH_A, SHADOW_STACK_ENTRY, true);
+            self.asm.str(SCRATCH_A, CPU, SSP_OFFSET);
+            #[cfg(jit_profile)]
+            self.asm.leave_role(outer);
+        }
+    }
+
+    /// `ADDRESS` = where a near call stores its return address, the new rsp.
+    fn return_slot_address(&mut self) {
+        self.load_gpr(ADDRESS, RSP);
+        self.asm.sub_imm(ADDRESS, ADDRESS, self.stack_slot(), true);
+        self.wrap_to_32_bits(ADDRESS);
     }
 
     /// The shadow-stack half of a near `ret` whose target is in x1: pops the shadow stack's copy
@@ -10771,12 +10813,14 @@ impl<'a> Gen<'a> {
                         // The target is read before the push, so `call [rsp + n]` sees the old
                         // rsp. It waits in `SAVED_EXTRA`, which nothing below touches.
                         self.asm.mov(SAVED_EXTRA, VALUE);
-                        self.load_gpr(ADDRESS, RSP);
-                        self.asm.sub_imm(ADDRESS, ADDRESS, slot, true);
-                        self.wrap_to_32_bits(ADDRESS);
-                        self.rip_to(VALUE, next_rip);
-                        self.stack_store_slot(insn_index, rip);
-                        self.shadow_stack_push(next_rip, insn_index, rip);
+                        if insn.is_call_through_memory() {
+                            self.push_past_operand(next_rip, insn_index, rip);
+                        } else {
+                            self.return_slot_address();
+                            self.rip_to(VALUE, next_rip);
+                            self.stack_store_slot(insn_index, rip);
+                            self.shadow_stack_push(next_rip, insn_index, rip);
+                        }
                         self.store_gpr(RSP, ADDRESS);
                         self.push_return(next_rip);
                         self.asm.mov(1, SAVED_EXTRA);
@@ -11112,10 +11156,7 @@ impl<'a> Gen<'a> {
             // call rel32. The block ends here, so no `smc_check` is needed after the push: the chain
             // stub looks at `block_exit_requested` itself.
             0xe8 if !(self.legacy32 && insn.p66) => {
-                let slot = self.stack_slot();
-                self.load_gpr(ADDRESS, RSP);
-                self.asm.sub_imm(ADDRESS, ADDRESS, slot, true);
-                self.wrap_to_32_bits(ADDRESS);
+                self.return_slot_address();
                 self.rip_to(VALUE, next_rip);
                 self.stack_store_slot(insn_index, rip);
                 // `call` to the next instruction (getting rip) leaves the shadow stack alone.

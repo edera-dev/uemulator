@@ -7565,6 +7565,11 @@ impl<'a> Gen<'a> {
     /// checked `legacy_shadow_stack_guard` instead.
     fn push_return_address(&mut self, index: u32, rip: u64, shadow: bool) {
         let slot = self.stack_slot();
+        if !self.legacy32 && self.insns[index as usize].is_call_through_memory() {
+            self.push_past_operand(index, rip);
+            self.set_rsp_from_address(0);
+            return;
+        }
         self.stack_address(-slot);
         self.stack_store(VALUE, index, rip);
         if shadow && !self.legacy32 {
@@ -7598,6 +7603,20 @@ impl<'a> Gen<'a> {
             .begin_if(BLOCK_VOID);
         let arm = self.c.count_arm("shadow stack");
         self.c.local_get(ADDR).local_set(SCRATCH_B);
+        self.shadow_stack_entry(index, rip);
+        self.c
+            .local_get(CPU)
+            .local_get(ADDR)
+            .mem(op::I64_STORE, SSP);
+        self.c.local_get(SCRATCH_B).local_set(ADDR);
+        self.c.resume_count(arm);
+        self.end();
+        self.c.leave_role(outer);
+    }
+
+    /// Stores local `VALUE` in the shadow-stack entry below SSP, whose address it leaves in `ADDR`,
+    /// and leaves SSP alone.
+    fn shadow_stack_entry(&mut self, index: u32, rip: u64) {
         self.c
             .local_get(CPU)
             .mem(op::I64_LOAD, SSP)
@@ -7608,17 +7627,36 @@ impl<'a> Gen<'a> {
         self.c.begin_if(BLOCK_VOID);
         self.host_address();
         self.c.local_get(VALUE).mem(op::I64_STORE, 0);
-        self.c
-            .local_get(CPU)
-            .local_get(ADDR)
-            .mem(op::I64_STORE, SSP);
         self.c.op(op::ELSE);
         self.leave_through_interpreter(index, rip);
         self.end();
-        self.c.local_get(SCRATCH_B).local_set(ADDR);
+    }
+
+    /// Both pushes of a near call that read its target from memory, of local `VALUE`, up to the
+    /// write of rsp, whose value it leaves in `ADDR`; see `push_past_operand` in `emit.rs`. The
+    /// store is emitted twice so that code without a shadow stack still pays for one test.
+    fn push_past_operand(&mut self, index: u32, rip: u64) {
+        let slot = self.stack_slot();
+        self.c
+            .local_get(CPU)
+            .mem(op::I32_LOAD8_U, SHADOW_STACK_ON)
+            .begin_if(BLOCK_VOID);
+        let arm = self.c.count_arm("shadow stack");
+        self.shadow_stack_entry(index, rip);
+        self.stack_address(-slot);
+        self.stack_store(VALUE, index, rip);
+        self.c
+            .local_get(CPU)
+            .local_get(CPU)
+            .mem(op::I64_LOAD, SSP)
+            .i64_const(SHADOW_STACK_ENTRY)
+            .op(op::I64_SUB)
+            .mem(op::I64_STORE, SSP);
         self.c.resume_count(arm);
+        self.c.op(op::ELSE);
+        self.stack_address(-slot);
+        self.stack_store(VALUE, index, rip);
         self.end();
-        self.c.leave_role(outer);
     }
 
     /// The shadow-stack half of a near `ret` whose target is in local `VALUE`: pops the shadow

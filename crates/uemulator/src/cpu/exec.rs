@@ -2110,7 +2110,11 @@ impl Cpu {
                     GROUP5_CALL_NEAR if op == 0xff => {
                         // The target is read before the push so `call [rsp+x]` sees the old GPR_RSP.
                         let target = self.load_operand(loc, 8, i)?;
-                        self.push_return_address(8, next, true)?;
+                        if i.is_call_through_memory() {
+                            self.push_return_address_past_operand(8, next)?;
+                        } else {
+                            self.push_return_address(8, next, true)?;
+                        }
                         self.rip = target;
                         return Ok(());
                     }

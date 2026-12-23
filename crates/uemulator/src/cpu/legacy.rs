@@ -95,9 +95,13 @@ impl Cpu {
         let osz = i.opsize;
         let saved_rsp = self.gpr[GPR_RSP];
         let saved_ssp = self.cet.ssp;
-        let result = self
-            .push_return_address(osz, next & mask(osz), shadow)
-            .and_then(|()| self.branch_near(i, target));
+        let return_address = next & mask(osz);
+        let pushed = if i.is_call_through_memory() {
+            self.push_return_address_past_operand(osz, return_address)
+        } else {
+            self.push_return_address(osz, return_address, shadow)
+        };
+        let result = pushed.and_then(|()| self.branch_near(i, target));
         if result.is_err() {
             self.gpr[GPR_RSP] = saved_rsp;
             self.cet.ssp = saved_ssp;
