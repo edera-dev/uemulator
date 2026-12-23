@@ -8,7 +8,6 @@
 
 use super::diff_evex::{CR4_OSFXSR, CR4_OSXSAVE, run_table, setup, warmed};
 use super::diff_tests::*;
-use crate::testkit::{Harness, RDX};
 
 #[test]
 fn vex_whole_vector_moves_match_the_interpreter() {
@@ -457,6 +456,7 @@ fn misaligned_vmovdqa_faults_wherever_the_ram_is() {
 #[test]
 fn aligned_vector_operands_stay_in_generated_code_wherever_the_ram_is() {
     use super::helpers::SLOW_ACCESSES;
+    use crate::testkit::{Harness, RDX};
     const ITERATIONS: u64 = 1000;
     const FIRST_TOUCHES: u64 = 8;
     // vmovdqa ymm4, [rbx+32]; vmovdqa [rbx+32], ymm4; vmovdqa xmm6, [rbx+16];

@@ -380,6 +380,7 @@ mod x87_common {
 
     /// What musl makes of a small number: fild dword [rbx]; fild qword [rbx]; fmulp;
     /// fstp qword [rbx]. The tests above pass as well if `x87_common` takes nothing.
+    #[cfg(feature = "jit")]
     #[test]
     fn the_common_forms_take_the_short_path() {
         let forms: [&[u8]; 6] = [

@@ -3521,7 +3521,7 @@ impl<'a> Gen<'a> {
     /// ESI/EDI move by the element size, backwards with EFLAGS.DF set (read at run time: `cld`
     /// and `std` do not end a block, and a block runs under either), and wrap at 4 GiB. cmps and
     /// scas record `Sub` flags of the source (or the accumulator) minus the destination, as
-    /// the interpreter's `string_op_legacy` does.
+    /// the interpreter's `string_iterations_legacy` does.
     /// Returns whether it stored.
     fn legacy_string(&mut self, insn: &Insn, insn_index: u32, rip: u64) -> bool {
         let op = insn.op;
@@ -8241,7 +8241,7 @@ impl<'a> Gen<'a> {
     /// than the page holds go whole to `helper_exec` (`Cpu::rep_bulk`). All or nothing keeps
     /// the interpreter's `REP_BYTES_PER_SLICE` slices where they would be without the JIT, which
     /// `--verify` compares block by block. Each element is one iteration in `icount` and
-    /// `pmu.unretired`, as `Cpu::string_op` counts them. With threads the loop is plain
+    /// `pmu.unretired`, as `Cpu::string_iterations` counts them. With threads the loop is plain
     /// loads and stores after a `dmb ish`, like a vector store: x86 orders the string's stores
     /// after earlier ones but not among themselves.
     fn rep_string(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
@@ -8363,7 +8363,7 @@ impl<'a> Gen<'a> {
     /// in the current destination page (and source page), up to ECX of them. When the scan
     /// stops on its own, because the compare ended it (ZF clear for repe, set for repne) or ECX
     /// ran out, ESI, EDI and ECX move by the elements compared, `Sub` flags of the last pair are
-    /// recorded and the elements go into `icount` and `pmu.unretired`, as `string_op_legacy`
+    /// recorded and the elements go into `icount` and `pmu.unretired`, as `string_iterations_legacy`
     /// does. When it would leave a page first, nothing has changed and the whole instruction goes
     /// to `helper_exec`: the reads have no side effects, so the scan is simply thrown away. A
     /// page holds at most `PAGE_SIZE` elements, never more than the interpreter's

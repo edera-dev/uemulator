@@ -5716,7 +5716,7 @@ impl<'a> Gen<'a> {
     /// seen (`Cpu::translate`). DF set, a TLB miss, or more elements than the page holds go whole
     /// to `helper_exec`, so the interpreter's slices stay where they would be (the aarch64
     /// `Gen::rep_string` says why). Each element is one iteration in `icount` and `pmu.unretired`,
-    /// as `Cpu::string_op` counts them. Uses the fused-flag locals, so the flags are flushed.
+    /// as `Cpu::string_iterations` counts them. Uses the fused-flag locals, so the flags are flushed.
     fn rep_string(&mut self, insn: &Insn, index: u32, rip: u64) {
         let size = string_element_size(insn);
         let shift = size.trailing_zeros() as i64;

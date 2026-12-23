@@ -268,7 +268,7 @@ const REP_STOS_PAGE_LOOP: &[u8] = &[
     0xaa, 0x4c, 0x89, 0xc1, 0x48, 0x83, 0xc3, 0x01, 0x48, 0xff, 0xc9, 0x75, 0xe3, 0xf4,
 ];
 
-// 192 bytes across a page boundary, which the inline loop leaves to `string_op`:
+// 192 bytes across a page boundary, which the inline loop leaves to `string_iterations`:
 // 1: lea rdi, [rsi + 0xfa0]; mov r8, rcx; mov ecx, 24; rep stosq; mov rcx, r8; add rbx, 1
 // dec rcx; jnz 1b; hlt
 const REP_STOS_CROSSING_LOOP: &[u8] = &[
