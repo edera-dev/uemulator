@@ -464,6 +464,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
         fn a_blocked_receiver_wakes_when_the_guest_sends() {
             let net = NetHandle::default();
             let receiver = {
@@ -475,6 +476,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
         fn one_wakeup_serves_one_frame_when_two_receivers_wait() {
             let net = NetHandle::default();
             let spawn_receiver = |net: NetHandle| {
@@ -565,6 +567,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
         fn a_producing_guest_thread_and_a_receiving_host_thread_exchange_every_frame() {
             const TOTAL: usize = 500;
             let net = NetHandle::default();
@@ -588,6 +591,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
         fn a_host_thread_sending_and_a_guest_thread_receiving_exchange_every_frame() {
             const TOTAL: usize = 500;
             let net = NetHandle::default();

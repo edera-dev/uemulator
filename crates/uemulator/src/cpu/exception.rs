@@ -32,6 +32,9 @@ pub(crate) struct SoftwareInterrupt {
 const IDT_ENTRY_BYTES: u64 = 16;
 /// Error codes for faults caused by an IDT entry are `vector * 8` with this bit (IDT) set.
 const IDT_ERROR_CODE_FLAG: u32 = 2;
+/// EXT: the fault came up while delivering an event that no `int n`, `int3` or `into` asked for
+/// (SDM vol. 2, INT n, whose pseudocode has EXT in every error code of its #GP, #SS, #NP and #TS).
+const EXTERNAL_ERROR_CODE_FLAG: u32 = 1;
 /// Clears the RPL bits of a selector, leaving index and table indicator, which is the form that
 /// segment-related error codes use.
 const SELECTOR_ERROR_CODE_MASK: u16 = 0xfffc;
@@ -297,6 +300,8 @@ impl Cpu {
                     error_code: nested_error,
                     ..
                 }) => {
+                    let nested_error =
+                        Self::nested_error_code(nested_vector, nested_error, software);
                     // The hypervisor sees the second exception before the two become a double
                     // fault or a shutdown.
                     if self.svm_exception_exit(nested_vector, nested_error, false) {
@@ -325,6 +330,21 @@ impl Cpu {
             }
         }
         Some(ExitReason::TripleFault)
+    }
+
+    /// The error code of a fault that delivering an event raised; `software` as for `deliver`.
+    fn nested_error_code(vector: u8, error_code: Option<u32>, software: bool) -> Option<u32> {
+        let has_ext = matches!(
+            vector,
+            VECTOR_INVALID_TSS
+                | VECTOR_SEGMENT_NOT_PRESENT
+                | VECTOR_STACK_FAULT
+                | VECTOR_GENERAL_PROTECTION
+        );
+        if software || !has_ext {
+            return error_code;
+        }
+        error_code.map(|code| code | EXTERNAL_ERROR_CODE_FLAG)
     }
 
     /// 64-bit-mode interrupt/trap gate delivery. Nothing is committed (RSP, CS, SS, RIP, flags)
@@ -577,6 +597,56 @@ mod tests {
         ] {
             let upper = flags | PTE_U;
             tables.map(&mut h.cpu, page, page, &[upper, upper, upper, flags]);
+        }
+    }
+
+    /// SDM vol. 3, 4.6.1 and APM vol. 2, 5.6.6: AC lets the kernel's own accesses to user pages
+    /// through, not the processor's to the tables, nor its pushes from ring 3.
+    #[test]
+    fn ac_does_not_lift_smap_for_the_processors_own_accesses() {
+        const VECTOR: u8 = 0x20;
+        const DENIED_READ: u32 = PF_P;
+        const DENIED_WRITE: u32 = PF_P | PF_W;
+        let stack_page = RSP0 - PAGE;
+        for from_user in [true, false] {
+            for cached in [false, true] {
+                for (user_page, denied) in [
+                    (IDT_BASE, Some(DENIED_READ)),
+                    (GDT_BASE, Some(DENIED_READ)),
+                    (TSS_BASE, from_user.then_some(DENIED_READ)),
+                    (stack_page, from_user.then_some(DENIED_WRITE)),
+                ] {
+                    let mut h = if from_user { user_base() } else { base() };
+                    let mut tables = PageTables::new(&mut h.cpu);
+                    for page in [IDT_BASE, GDT_BASE, TSS_BASE, stack_page] {
+                        let leaf =
+                            SUPERVISOR_ONLY_FLAGS | if page == user_page { PTE_U } else { 0 };
+                        let upper = SUPERVISOR_ONLY_FLAGS | PTE_U;
+                        tables.map(&mut h.cpu, page, page, &[upper, upper, upper, leaf]);
+                    }
+                    h.cpu.cr4 |= crate::cpu::sys::CR4_SMAP;
+                    h.cpu.eflags |= AC;
+                    if !from_user {
+                        h.cpu.gpr[GPR_RSP] = RSP0;
+                    }
+                    if cached {
+                        let cpl = h.cpu.cpl;
+                        h.cpu.set_cpl(0);
+                        let value = h.cpu.read(user_page, 8).unwrap();
+                        h.cpu.write(user_page, 8, value).unwrap();
+                        h.cpu.set_cpl(cpl);
+                    }
+                    let result = h.cpu.deliver(VECTOR, None, false);
+                    let case = format!("{user_page:#x}, ring 3 {from_user}, cached {cached}");
+                    match denied {
+                        Some(code) => {
+                            assert_eq!(fault_of(result), (VECTOR_PAGE_FAULT, Some(code)), "{case}");
+                            assert_eq!(h.cpu.cr2 & !(PAGE - 1), user_page, "{case}");
+                        }
+                        None => result.expect(&case),
+                    }
+                }
+            }
         }
     }
 
@@ -1996,12 +2066,9 @@ mod tests {
         fn benign_exceptions_are_followed_serially_by_whatever_faults() {
             for first in [1u8, 3, 4, 6, 7, 9, 16, 32, 128, 255] {
                 for how in ALL_BREAKS {
-                    check_pair(
-                        first,
-                        how,
-                        nested_vector(how),
-                        nested_error_code(how, first),
-                    );
+                    let nested = nested_vector(how);
+                    let ext = (nested != VECTOR_PAGE_FAULT) as u32;
+                    check_pair(first, how, nested, nested_error_code(how, first) | ext);
                 }
             }
         }
@@ -2214,12 +2281,25 @@ mod tests {
         }
 
         #[test]
+        fn the_nested_fault_has_the_ext_bit_unless_a_program_asked_for_the_event() {
+            for (software, ext) in [(true, 0), (false, 1)] {
+                let mut h = broken(0x41, Break::NotPresent);
+                assert!(h.cpu.deliver_event(0x41, None, software).is_none());
+                assert_eq!(h.cpu.rip, handler_for(VECTOR_SEGMENT_NOT_PRESENT));
+                assert_eq!(pushed_error_code(&h), (idt_error_code(0x41) | ext) as u64);
+            }
+            let mut h = broken(0x41, Break::NotPresent);
+            assert!(h.cpu.deliver_hardware_interrupt(0x41).is_none());
+            assert_eq!(pushed_error_code(&h), (idt_error_code(0x41) | 1) as u64);
+        }
+
+        #[test]
         fn the_nested_fault_replaces_the_original_error_code() {
             // Benign first vector 3 with a broken gate: the #GP's code, not the original, is pushed.
             let mut h = broken(3, Break::InvalidType);
             h.cpu.deliver_event(3, Some(0x1234), false);
             assert_eq!(h.cpu.rip, handler_for(VECTOR_GENERAL_PROTECTION));
-            assert_eq!(pushed_error_code(&h), idt_error_code(3) as u64);
+            assert_eq!(pushed_error_code(&h), (idt_error_code(3) | 1) as u64);
         }
 
         #[test]
