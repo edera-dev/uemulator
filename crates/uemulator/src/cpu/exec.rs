@@ -108,6 +108,7 @@ const GROUP3_DIV: u8 = 6;
 const GROUP5_INC: u8 = 0;
 const GROUP5_DEC: u8 = 1;
 const GROUP5_CALL_NEAR: u8 = 2;
+const GROUP5_CALL_FAR: u8 = 3;
 const GROUP5_JMP_NEAR: u8 = 4;
 const GROUP5_JMP_FAR: u8 = 5;
 const GROUP5_PUSH: u8 = 6;
@@ -1425,30 +1426,25 @@ impl Cpu {
         }
     }
 
-    /// 64-bit iretq: pops RIP, CS, RFLAGS, RSP, SS (always all five in 64-bit mode). Only the
-    /// 8-byte operand size is implemented. Every check is made before any state changes, so a
-    /// fault leaves CS, SS, CPL, RSP, RIP and the flags as they were. The SS checks are made
-    /// against the CPL being returned to.
+    /// `iret` in 64-bit mode: pops RIP, CS, RFLAGS, RSP, SS (always all five there). Every check is
+    /// made before any state changes, so a fault leaves CS, SS, CPL, RSP, RIP and the flags as
+    /// they were. The SS checks are made against the CPL being returned to.
     fn iretq(&mut self, i: &Insn) -> ExecResult<()> {
-        const FRAME_CS: u64 = 8;
-        const FRAME_RFLAGS: u64 = 16;
-        const FRAME_RSP: u64 = 24;
-        const FRAME_SS: u64 = 32;
-        if i.opsize != 8 {
-            return Err(Exception::invalid_opcode());
-        }
         // A return from a nested task, and long mode has no task switches (SDM vol. 2, IRET).
         if self.eflags & NT != 0 {
             return Err(Exception::general_protection(0));
         }
+        let size = i.opsize;
         let sp = self.gpr[GPR_RSP];
-        let rip = self.read_stack(sp, 8)?;
-        let cs = self.read_stack(sp.wrapping_add(FRAME_CS), 8)? as u16;
-        let new_rflags = self.read_stack(sp.wrapping_add(FRAME_RFLAGS), 8)?;
+        // The frame: rip, cs, rflags, rsp, ss, each of the operand size.
+        let slot = |index: u64| sp.wrapping_add(index * size as u64);
+        let rip = self.read_stack(sp, size)?;
+        let cs = self.read_stack(slot(1), size)? as u16;
+        let new_rflags = self.read_stack(slot(2), size)?;
         let new_cs = self.checked_return_code_seg(cs)?;
         Self::check_compatibility_target(&new_cs, rip)?;
-        let new_rsp = self.read_stack(sp.wrapping_add(FRAME_RSP), 8)?;
-        let ss = self.read_stack(sp.wrapping_add(FRAME_SS), 8)? as u16;
+        let new_rsp = self.read_stack(slot(3), size)?;
+        let ss = self.read_stack(slot(4), size)? as u16;
         let new_cpl = (cs & SELECTOR_RPL_MASK) as u8;
         let new_ss = self.checked_data_seg(SEG_SS, ss, new_cpl)?;
         let mut returning_to = new_cs;
@@ -1464,7 +1460,8 @@ impl Cpu {
         // VIP only change from ring 0. RF is loaded too (popf never loads it): a #DB handler sets
         // it in the frame to step over the instruction breakpoint it returns to.
         let loadable =
-            self.loadable_eflags(old_cpl) | RF | if old_cpl == 0 { VIF | VIP } else { 0 };
+            (self.loadable_eflags(old_cpl) | RF | if old_cpl == 0 { VIF | VIP } else { 0 })
+                & mask(size);
         let current = self.eflags_full();
         self.eflags = ((current & !loadable) | (new_rflags & loadable)) | RESERVED_ONE;
         self.lazy_op = LazyFlagsOp::Eflags;
@@ -1476,22 +1473,17 @@ impl Cpu {
         Ok(())
     }
 
-    /// Far return (0xca/0xcb) with `imm` extra bytes released after CS. Only the 8-byte operand
-    /// size (REX.W) is implemented. For a return to an outer ring RSP:SS sit above the released
-    /// bytes, and the bytes are released from the new stack as well. Validation comes before any
-    /// state change, as for `iretq`.
+    /// Far return (0xca/0xcb) with `imm` extra bytes released after CS. For a return to an outer
+    /// ring RSP:SS sit above the released bytes, and the bytes are released from the new stack as
+    /// well. Validation comes before any state change, as for `iretq`.
     fn far_return(&mut self, i: &Insn, imm: u64) -> ExecResult<()> {
-        // Frame: rip, cs, `imm` released bytes, then (outer-ring returns only) rsp and ss.
-        // FRAME_RSP and FRAME_SS are offsets from RSP before `imm` is added.
-        const FRAME_CS: u64 = 8;
-        const FRAME_RSP: u64 = 16;
-        const FRAME_SS: u64 = 24;
-        if i.opsize != 8 {
-            return Err(Exception::invalid_opcode());
-        }
+        let size = i.opsize;
+        // Frame: rip, cs, `imm` released bytes, then (outer-ring returns only) rsp and ss, each
+        // but the released bytes of the operand size.
         let sp = self.gpr[GPR_RSP];
-        let rip = self.read_stack(sp, 8)?;
-        let cs = self.read_stack(sp.wrapping_add(FRAME_CS), 8)? as u16;
+        let slot = |index: u64| sp.wrapping_add(index * size as u64);
+        let rip = self.read_stack(sp, size)?;
+        let cs = self.read_stack(slot(1), size)? as u16;
         let new_cs = self.checked_return_code_seg(cs)?;
         Self::check_compatibility_target(&new_cs, rip)?;
         let new_cpl = (cs & SELECTOR_RPL_MASK) as u8;
@@ -1500,10 +1492,10 @@ impl Cpu {
         if new_cpl == self.cpl {
             self.cet.ssp = self.shadow_stack_return(new_cpl, &returning_to, rip, false)?;
             self.seg[SEG_CS] = new_cs;
-            self.gpr[GPR_RSP] = sp.wrapping_add(FRAME_RSP).wrapping_add(imm);
+            self.gpr[GPR_RSP] = slot(2).wrapping_add(imm);
         } else {
-            let new_rsp = self.read_stack(sp.wrapping_add(FRAME_RSP).wrapping_add(imm), 8)?;
-            let ss = self.read_stack(sp.wrapping_add(FRAME_SS).wrapping_add(imm), 8)? as u16;
+            let new_rsp = self.read_stack(slot(2).wrapping_add(imm), size)?;
+            let ss = self.read_stack(slot(3).wrapping_add(imm), size)? as u16;
             let new_ss = self.checked_data_seg(SEG_SS, ss, new_cpl)?;
             self.cet.ssp = self.shadow_stack_return(new_cpl, &returning_to, rip, false)?;
             self.seg[SEG_CS] = new_cs;
@@ -2089,7 +2081,7 @@ impl Cpu {
             // cld / std
             0xfc => self.eflags &= !DF,
             0xfd => self.eflags |= DF,
-            // group 4/5: inc, dec, call, jmp, push (far call is not implemented in 64-bit mode)
+            // group 4/5: inc, dec, call, jmp, push
             0xfe | 0xff => {
                 let size = if op == 0xfe { 1 } else { osz };
                 let loc = self.modrm_location(i, next)?;
@@ -2122,8 +2114,8 @@ impl Cpu {
                         self.rip = self.load_operand(loc, 8, i)?;
                         return Ok(());
                     }
-                    GROUP5_JMP_FAR if op == 0xff => {
-                        // m16:32 even with REX.W: AMD has no m16:64 form of the far jump
+                    GROUP5_CALL_FAR | GROUP5_JMP_FAR if op == 0xff => {
+                        // m16:32 even with REX.W: AMD has no m16:64 form of the far jump or call
                         // (APM 3, JMP (Far)), and the modeled CPU is AMD. A 16-bit operand
                         // size stays m16:16.
                         let mut far = *i;
@@ -8171,10 +8163,8 @@ mod exec_tests {
     }
 
     #[test]
-    fn far_indirect_call_and_odd_group_5_and_4_forms_are_undefined() {
-        // The far indirect jump is implemented (`far_jump_through_memory_*`).
+    fn odd_group_5_and_4_forms_are_undefined() {
         for snippet in [
-            code::CALL_FAR_IND,
             code::GROUP5_REG7,
             code::GROUP4_CALL,
             code::GROUP4_PUSH,
@@ -11480,13 +11470,15 @@ mod exec_tests {
         );
     }
 
-    /// Runs `code`, a far jump through the m16:32 pointer at DATA, and returns the CPU after it.
+    /// Runs `code`, a far jump or call through the m16:32 pointer at DATA, and returns the CPU
+    /// after it.
     #[track_caller]
     fn run_far_jump(code: &[u8], selector: u16, landing: u64) -> Pair {
         let mut pair = Pair::new(code);
         let stop = pair.run_for(1, |h| {
             enter_cpl(h, 0);
             h.cpu.gpr[RSI] = DATA;
+            h.cpu.gpr[RDX] = DATA;
             put_words(h, DATA, &[landing | ((selector as u64) << 32)]);
         });
         assert_eq!(stop, Stop::Limit, "{}", pair.cpu().dump_regs());
@@ -11509,6 +11501,17 @@ mod exec_tests {
         let cpu = pair.cpu();
         assert_eq!(cpu.seg[SEG_CS].sel, SEL_CODE32);
         assert_eq!(cpu.code_mode(), CodeMode::Bits32);
+    }
+
+    #[test]
+    fn far_call_through_memory_in_64_bit_mode_pushes_a_32_bit_frame() {
+        let pair = run_far_jump(code::CALL_FAR_IND, SEL_CONFORMING_DPL0, CODE_BASE + 2);
+        let cpu = pair.cpu();
+        assert_eq!(cpu.rip, CODE_BASE + 2);
+        assert_eq!(cpu.seg[SEG_CS].sel, SEL_CONFORMING_DPL0);
+        assert_eq!(cpu.gpr[RSP], STACK_TOP - 8);
+        let frame = pair.interp.read_u64(STACK_TOP - 8);
+        assert_eq!(frame, (CODE_BASE + 2) | (SEL_KCODE as u64) << 32);
     }
 
     #[test]
@@ -11685,11 +11688,62 @@ mod exec_tests {
         assert_eq!(pair.reg(RSP), NEW_RSP + 16);
     }
 
+    /// `iret` and `lret` without REX.W, as assemblers write them for 64-bit code too: a frame of
+    /// dwords, or of words with a 66 prefix, and still RSP and SS in every `iret` frame.
     #[test]
-    fn iret_and_far_return_without_rex_w_are_not_implemented() {
-        for snippet in [code::IRETD, code::RETF_32] {
-            let (_, stop) = run_regs_stop(snippet, &[]);
-            assert_eq!(stop, ud(), "{snippet:02x?}");
+    fn iret_and_far_return_without_rex_w_pop_a_narrower_frame() {
+        const LANDING_16: u64 = 0x5678;
+        let frame = |h: &mut Harness, size: usize, words: &[u64]| {
+            h.cpu.gpr[RSP] = FRAME;
+            for (index, word) in words.iter().enumerate() {
+                h.write(FRAME + (index * size) as u64, &word.to_le_bytes()[..size]);
+            }
+        };
+        for (snippet, size) in [(&[0xcf_u8][..], 4_usize), (&[0x66, 0xcf], 2)] {
+            let landing = if size == 4 { LANDING } else { LANDING_16 };
+            let mut pair = Pair::new(snippet);
+            let stop = pair.run_for(1, |h| {
+                enter_cpl(h, 0);
+                let (cs, ss) = ((SEL_UCODE | 3) as u64, (SEL_UDATA | 3) as u64);
+                h.cpu.eflags = RESERVED_ONE | EFLAGS_ID;
+                frame(h, size, &[landing, cs, RFLAGS_IMAGE | IF, 0x7ff0, ss]);
+            });
+            assert_eq!(stop, Stop::Limit, "{snippet:02x?}");
+            assert_eq!(pair.cpu().rip, landing, "{snippet:02x?}");
+            assert_eq!(pair.cpu().cpl, 3, "{snippet:02x?}");
+            assert_eq!(pair.reg(RSP), 0x7ff0, "{snippet:02x?}");
+            assert_eq!(pair.cpu().seg[SEG_SS].sel, SEL_UDATA | 3, "{snippet:02x?}");
+            let flags = pair.cpu().eflags_full();
+            assert_eq!(flags & IF, IF, "{snippet:02x?}");
+            let id = if size == 2 { EFLAGS_ID } else { 0 };
+            assert_eq!(flags & EFLAGS_ID, id, "{snippet:02x?}");
+        }
+        for (snippet, size, outer) in [
+            (&[0xcb_u8][..], 4_usize, false),
+            (&[0xcb], 4, true),
+            (&[0xca, 0x10, 0x00], 4, false),
+            (&[0x66, 0xcb], 2, false),
+        ] {
+            let landing = if size == 4 { LANDING } else { LANDING_16 };
+            let released = if snippet[0] == 0xca { 16 } else { 0 };
+            let mut pair = Pair::new(snippet);
+            let stop = pair.run_for(1, |h| {
+                enter_cpl(h, 0);
+                let (cs, ss) = if outer {
+                    (SEL_UCODE | 3, SEL_UDATA | 3)
+                } else {
+                    (SEL_KCODE, SEL_KDATA)
+                };
+                frame(h, size, &[landing, cs as u64, 0x7ff0, ss as u64]);
+            });
+            assert_eq!(stop, Stop::Limit, "{snippet:02x?}");
+            assert_eq!(pair.cpu().rip, landing, "{snippet:02x?}");
+            let rsp = if outer {
+                0x7ff0
+            } else {
+                FRAME + 2 * size as u64 + released
+            };
+            assert_eq!(pair.reg(RSP), rsp, "{snippet:02x?}");
         }
     }
 
@@ -18114,12 +18168,6 @@ mod code {
     // rex64 retf 16
     // hlt
     pub(super) const RETFQ_IMM: &[u8] = &[0x48, 0xca, 0x10, 0x00, 0xf4];
-    // iretd
-    // hlt
-    pub(super) const IRETD: &[u8] = &[0xcf, 0xf4];
-    // retf
-    // hlt
-    pub(super) const RETF_32: &[u8] = &[0xcb, 0xf4];
     // mov rax, [rbx]
     // hlt
     pub(super) const MOV_RAX_MEM_RBX: &[u8] = &[0x48, 0x8b, 0x03, 0xf4];
