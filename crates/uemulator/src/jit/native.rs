@@ -226,7 +226,7 @@ pub(crate) enum LinkEntry {
     /// Past them; see `LinkSite::entry`.
     Body,
     /// The target is the block the slot is in, at this offset, where it expects the vector
-    /// registers of its last round in host registers (`emit::Gen::vector_loop`). Another block at the same
+    /// registers of its last round in host registers (`Gen::vector_loop`). Another block at the same
     /// address expects nothing there, so once taken out such a link never comes back.
     Loop(u32),
 }
@@ -3216,7 +3216,7 @@ mod tests {
             let mut links = state.incoming.values().flatten();
             links.any(|site| matches!(site.entry, LinkEntry::Loop(_)))
         };
-        assert_eq!(has_vector_loop, cfg!(target_arch = "aarch64"));
+        assert!(has_vector_loop);
         let (mut ram, code_pages) = (cpu.ram.clone(), cpu.page_has_code.clone());
         std::thread::scope(|scope| {
             scope.spawn(move || {

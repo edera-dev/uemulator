@@ -181,8 +181,9 @@ impl Gen<'_> {
         if matches!(form.op, FloatOp::Fused { .. }) {
             let first = self.lane_source(vector_lane_offset(insn.vex_v, lane) as i32);
             let held = self.lane_source(destination);
+            let out = self.lane_destination(destination);
+            debug_assert_eq!(out, held);
             self.fused(insn, form, held, first, second);
-            self.lane_written(destination);
             return;
         }
         let first = if form.op == FloatOp::SquareRoot && !form.scalar {
@@ -192,7 +193,6 @@ impl Gen<'_> {
         };
         let out = self.lane_destination(destination);
         self.host_float_operation(insn, form, out, first, second);
-        self.lane_written(destination);
     }
 
     /// `out` = `form` of `first` (not read by a packed square root) and `second`.
@@ -452,8 +452,6 @@ impl Gen<'_> {
     ) {
         self.arm_float();
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
-        // The compare touches only `Cpu`'s flags.
-        self.uses_vector_cache = true;
         let double = form.double;
         let wide = form.integer_bytes == 8;
         let from_integer = form.op == ScalarFloatOp::FromInteger;
@@ -519,7 +517,6 @@ impl Gen<'_> {
                     let opcode = OPCODE_FLOAT_CONVERT_PRECISION;
                     self.float_operation(shape, opcode, None, out, first, source);
                 }
-                self.lane_written(destination);
                 if !form.legacy() {
                     self.zero_vector_lanes(insn.reg, 1);
                 }
@@ -603,7 +600,6 @@ impl Gen<'_> {
                 };
                 let out = self.lane_destination(destination);
                 self.float_unary(shape, opcode, out, source);
-                self.lane_written(destination);
             } else if form.op.narrows() {
                 let low = source_lane(self, lane * 2);
                 self.float_unary(shape, opcode, RESULT, low);
@@ -617,7 +613,6 @@ impl Gen<'_> {
                 let source = source_lane(self, lane);
                 let out = self.lane_destination(destination);
                 self.float_unary(shape, opcode, out, source);
-                self.lane_written(destination);
             }
         }
         if !form.legacy() {

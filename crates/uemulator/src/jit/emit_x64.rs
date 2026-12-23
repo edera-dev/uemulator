@@ -63,6 +63,12 @@ use crate::cpu::{
 };
 
 mod host_float;
+mod lanes;
+
+pub(crate) use lanes::{PRESERVES_VECTOR_CACHE, VECTOR_CACHE_FIRST, VECTOR_CACHE_SLOTS};
+use lanes::{LaneState, VectorCache};
+#[cfg(test)]
+use lanes::LaneWrite;
 
 // Offsets into `Cpu` baked into generated code. They come from `offset_of!`, so they always match
 // the compiled layout; what has to stay true is the shape of the `#[repr(C)]` `Cpu` and `TlbEntry`:
@@ -749,99 +755,6 @@ const PARK_BYTES: i32 = REP_DESTINATION_SLOT + 16 - SAVED_ADDR_SLOT;
 pub(crate) const VECTOR_CACHE_SAVE_SLOT: i32 = SAVED_ADDR_SLOT + PARK_BYTES;
 const VECTOR_CACHE_SAVE_BYTES: i32 = XMM_SIZE * VECTOR_CACHE_SLOTS as i32;
 const _: () = assert!(FRAME % 16 == 8);
-/// Win64 (and UEFI, which uses it) makes xmm6-15 callee-saved, so the trampoline saves and
-/// restores them around block code; System V lets any call clobber them. Inside block code the
-/// rule is the same on both: every call out clobbers them (see `VectorCache`).
-pub(crate) const PRESERVES_VECTOR_CACHE: bool =
-    cfg!(any(target_os = "windows", target_os = "uefi"));
-/// `VectorCache` slot `i` is host xmm(`VECTOR_CACHE_FIRST` + i): xmm6-15, which nothing else in
-/// this backend uses (the vector paths keep to xmm0-5).
-pub(crate) const VECTOR_CACHE_FIRST: u8 = 6;
-pub(crate) const VECTOR_CACHE_SLOTS: usize = 10;
-
-/// Guest vector lanes kept in host registers across the instructions of a block, as `emit.rs`'s
-/// `VectorCache` on aarch64 (`docs/plans/39-vector-jit.md`): slot `i` is
-/// xmm(`VECTOR_CACHE_FIRST` + i) and holds the 128-bit lane of `Cpu` at `offsets[i]`
-/// (`vector_lane_offset`). It is write-through: every store of a lane goes to `Cpu` as well, so
-/// memory is always current and block exits, faults and the interpreter need nothing, and a
-/// read of `Cpu` directly is never stale. What the cache must get right is never reading a
-/// stale slot:
-/// - a lane written to `Cpu` other than through `Gen::store_lane` must be forgotten
-///   (`Gen::forget_lane`, as `zero_vector_lanes` does);
-/// - an instruction that does not use the cache and may write vector state, and any call out
-///   of block code, empties it (`Gen::after_instruction`). The calling conventions differ
-///   (System V clobbers xmm6-15, Win64 preserves them), but a helper may write `Cpu`'s vector
-///   registers either way, so the rule is the same on every host;
-/// - a slow path reloads every slot after its call, from `Cpu`, before it resumes.
-///
-/// The cache lives only within one block and is empty at its start.
-///
-/// Slots stay 128 bits on AVX2 and AVX-512 hosts too, and the wide lowerings (`Gen::wide`)
-/// assemble a ymm from two of them, or from a slot and `Cpu`, with vinserti128. Guest ymm and
-/// zmm registers 0-15 are not contiguous in `Cpu` (`xmm`, `ymm_hi` and `zmm_hi` are separate
-/// arrays), so a slot keyed by whole register would need its own write-through and forget
-/// rules per width, and every 128-bit instruction, still the bulk of guest vector code, would
-/// have to split it again. Keeping slots to xmm6-15's low halves also keeps Win64 and UEFI
-/// simple: only those halves are callee-saved, which the trampoline saves already, and the
-/// upper halves the wide code dirties are all volatile.
-#[derive(Clone, Copy, Default)]
-struct VectorCache {
-    offsets: [Option<i32>; VECTOR_CACHE_SLOTS],
-    last_used: [u32; VECTOR_CACHE_SLOTS],
-    clock: u32,
-}
-
-impl VectorCache {
-    /// The slots both caches hold for the same lane. The cache is write-through, so a slot that
-    /// both ways into a join hold is right on each: it holds that way's value of the lane.
-    fn meet(self, other: VectorCache) -> VectorCache {
-        let mut met = self;
-        for (slot, held) in met.offsets.iter_mut().enumerate() {
-            if *held != other.offsets[slot] {
-                *held = None;
-            }
-        }
-        met
-    }
-
-    fn slot_of(&self, offset: i32) -> Option<usize> {
-        self.offsets.iter().position(|&held| held == Some(offset))
-    }
-
-    fn touch(&mut self, slot: usize) {
-        self.clock += 1;
-        self.last_used[slot] = self.clock;
-    }
-
-    /// The slot for `offset`: the one holding it, else an empty one, else the least recently
-    /// used (nothing to write back: memory is current).
-    fn claim(&mut self, offset: i32) -> usize {
-        let slot = self.slot_of(offset).unwrap_or_else(|| {
-            self.offsets
-                .iter()
-                .position(Option::is_none)
-                .unwrap_or_else(|| {
-                    (0..VECTOR_CACHE_SLOTS)
-                        .min_by_key(|&slot| self.last_used[slot])
-                        .unwrap()
-                })
-        });
-        self.offsets[slot] = Some(offset);
-        self.touch(slot);
-        slot
-    }
-
-    fn forget(&mut self, offset: i32) {
-        if let Some(slot) = self.slot_of(offset) {
-            self.offsets[slot] = None;
-        }
-    }
-
-    fn clear(&mut self) {
-        self.offsets = [None; VECTOR_CACHE_SLOTS];
-    }
-}
-
 const _: () = assert!(
     PAGE_BASE_SLOT >= OUT + 8
         && VALID_SLOT + 8 <= CARRY_IN_SLOT
@@ -969,6 +882,10 @@ struct Slow {
     /// Guest rip of that instruction, stored to `Cpu::rip` before the helper runs because
     /// `helper_load_via_out`/`helper_store_x64` do not set it.
     rip: u64,
+    /// The vector lanes where the path branches off, which it stores before its call.
+    lanes: LaneState,
+    /// What it loads again before it resumes.
+    resume_lanes: LaneState,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1136,6 +1053,22 @@ pub(crate) struct Addrs {
     pub arm_float: u64,
 }
 
+/// The taken side of a conditional branch before the last instruction, emitted out of line by
+/// `emit_slows`, with the generator's state at the branch.
+struct SideExit {
+    label: Label,
+    target: u64,
+    /// The rip after the branch.
+    next: u64,
+    retired: u32,
+    prepaid: u32,
+    flags: Option<PendingFlags>,
+    lanes: LaneState,
+    /// For a branch back to the block's start with vector lanes in slots (`Gen::vector_loop`):
+    /// what the generator knows there.
+    loop_state: Option<JoinState>,
+}
+
 /// A branch into the region, for `emit_slows` to finish (`Gen::internal_branch`).
 struct InternalBranch {
     label: Label,
@@ -1162,6 +1095,29 @@ struct JoinState {
 }
 
 impl JoinState {
+    /// Whether code generated from this state is right to enter in the state `other`, once
+    /// `Gen::match_lanes` made the slots the same. Every field is named, so that one added later
+    /// is decided on here too.
+    fn fits(&self, other: &JoinState) -> bool {
+        let &JoinState {
+            // `Gen::vector_loop` starts without these.
+            live: _,
+            pending_flags: _,
+            sse_gated,
+            mmx_gated,
+            evex_gated,
+            vex_gated,
+            float_armed,
+            vector_cache,
+        } = self;
+        sse_gated <= other.sse_gated
+            && mmx_gated <= other.mmx_gated
+            && evex_gated <= other.evex_gated
+            && vex_gated <= other.vex_gated
+            && float_armed <= other.float_armed
+            && vector_cache.fits(&other.vector_cache)
+    }
+
     fn meet(self, other: JoinState) -> JoinState {
         JoinState {
             live: self.live && other.live,
@@ -1186,23 +1142,28 @@ pub(crate) struct Gen<'a> {
     insns: &'a [Insn],
     slows: Vec<Slow>,
     /// Out-of-line `(label, insn_index, next rip)` exits taken when a store requested a block exit.
-    /// With the deferred flag record where it branches off.
-    smc: Vec<(Label, u32, u64, Option<PendingFlags>)>,
-    /// Taken sides of conditional branches before the last instruction, emitted out of line
-    /// by `emit_slows`: (label, target, rip after the branch, retired, `prepaid_insns` at the
-    /// branch, the deferred flag record there).
-    side_exits: Vec<(Label, u64, u64, u32, u32, Option<PendingFlags>)>,
+    /// With the deferred flag record and the vector lanes where it branches off.
+    smc: Vec<(Label, u32, u64, Option<PendingFlags>, LaneState)>,
+    side_exits: Vec<SideExit>,
+    /// The block's last instruction is a branch that `vector_loop` can keep something across, so
+    /// its taken side is a `SideExit` too.
+    ends_vector_loop: bool,
+    /// In the second copy of a block's body (`vector_loop`): where it starts, and the state it
+    /// was generated from.
+    later_rounds: Option<(Label, JoinState)>,
+    /// Failed checks between two rounds of the loop, with the lanes to store.
+    loop_misses: Vec<(Label, LaneState)>,
     /// The block's internal branches and joins (`blocks::RegionPlan`), set by `compile`.
     plan: RegionPlan,
-    /// The label of each join, the `prepaid_insns` it starts with and whether it keeps the
-    /// deferred flag record its ways in agree on, once `compile` reached it.
-    joins: Vec<Option<(Label, u32, bool)>>,
+    /// The label of each join, the `prepaid_insns` it starts with, whether it keeps the
+    /// deferred flag record its ways in agree on, and the vector lanes it keeps, once
+    /// `compile_body` reached it; twice the block's instructions, for `vector_loop`'s second copy.
+    joins: Vec<Option<(Label, u32, bool, LaneState)>>,
+    /// What to add to an instruction's index for `joins` and `internal_branches`: 0, or the
+    /// number of instructions in the second copy.
+    first_join: usize,
     /// Internal branches, emitted out of line by `emit_slows` (`Gen::internal_branch`).
     internal_branches: Vec<InternalBranch>,
-    /// `calls` when the instruction being lowered began: a branch of one that called out
-    /// (`jcc`'s condition helper) takes an empty vector cache to its join, since the call
-    /// clobbered the cache's registers and `after_instruction` empties it only afterwards.
-    calls_before_instruction: u32,
     /// Host flags currently equal the guest flags (set by the last inlined flag-setting
     /// instruction). Every instruction that emits code which may clobber them must clear this;
     /// the memory access paths do it in `tlb_probe`.
@@ -1254,16 +1215,9 @@ pub(crate) struct Gen<'a> {
     skip_flag_record: bool,
     /// Flag records left out, for `JitStats`.
     pub flag_records_skipped: u32,
-    /// Calls this block's code has made so far (`Gen::call`), so `after_instruction` can tell an
-    /// instruction that called out: a call clobbers the `VectorCache` registers.
-    calls: u32,
-    /// For each entry of `slows`, the vector cache's slots at its resume point, which it reloads
-    /// after its call (see `VectorCache`).
-    slow_reloads: Vec<[Option<i32>; VECTOR_CACHE_SLOTS]>,
     vector_cache: VectorCache,
-    /// Set by an instruction compiled through the cache (`load_lane`, `lane_source`,
-    /// `store_lane`), which keeps it consistent itself.
-    uses_vector_cache: bool,
+    #[cfg(test)]
+    lane_writes: Vec<LaneWrite>,
     /// The instruction being lowered runs two 128-bit lanes at a time through VEX.256 host
     /// instructions (`Gen::begin_wide`): every vector instruction it emits must be VEX or
     /// EVEX, since a legacy SSE one with dirty upper halves costs a state transition (or a
@@ -1347,8 +1301,11 @@ impl<'a> Gen<'a> {
             side_exits: Vec::new(),
             plan: RegionPlan::default(),
             joins: Vec::new(),
+            first_join: 0,
+            ends_vector_loop: false,
+            later_rounds: None,
+            loop_misses: Vec::new(),
             internal_branches: Vec::new(),
-            calls_before_instruction: 0,
             live: false,
             sse_gated: false,
             mmx_gated: false,
@@ -1369,10 +1326,9 @@ impl<'a> Gen<'a> {
             flag_record_needed: flag_record_needed(insns),
             skip_flag_record: false,
             flag_records_skipped: 0,
-            calls: 0,
-            slow_reloads: Vec::new(),
             vector_cache: VectorCache::default(),
-            uses_vector_cache: false,
+            #[cfg(test)]
+            lane_writes: Vec::new(),
             wide: false,
             uppers_dirty: false,
             pending_flags: None,
@@ -1391,7 +1347,9 @@ impl<'a> Gen<'a> {
     /// Calls a Rust helper through the `pinned_call` stub, which stores the pinned guest
     /// registers to `Cpu` first and loads them back after it: the helper may read them (the
     /// interpreter), or change them (a slow-path access whose nested page fault is a #VMEXIT
-    /// that replaces rsp and rax, `cpu/svm.rs`).
+    /// that replaces rsp and rax, `cpu/svm.rs`). The vector lanes are stored before and loaded
+    /// after it, so for a helper that writes vector registers `forget_vector_registers` has to
+    /// come first.
     fn call(&mut self, addr: u64) {
         self.call_with(addr, true);
     }
@@ -1409,6 +1367,8 @@ impl<'a> Gen<'a> {
             self.a.vzeroupper();
             self.uppers_dirty = false;
         }
+        let lanes = self.vector_cache.lanes;
+        self.write_back_lanes(&lanes);
         self.a
             .mov_imm64_relocated(CALL_TARGET, addr, RelocTarget::Address(addr));
         if spills {
@@ -1416,7 +1376,6 @@ impl<'a> Gen<'a> {
         } else {
             self.a.call_reg(CALL_TARGET);
         }
-        self.calls += 1;
         // In tests every call wipes the `VectorCache` registers, as System V allows, so code
         // that keeps a lane there across a call fails at once on every host, not only when the
         // helper happens to use them.
@@ -1425,6 +1384,7 @@ impl<'a> Gen<'a> {
             let register = VECTOR_CACHE_FIRST + slot;
             self.a.xmm_op(OPCODE_PXOR, register, register);
         }
+        self.reload_lanes(&lanes);
     }
 
     /// Stores a deferred flag record (`pending_flags`) into `Cpu`, as `store_lazy` would have.
@@ -1476,80 +1436,6 @@ impl<'a> Gen<'a> {
         {
             self.flush_flags();
         }
-    }
-
-    /// Loads the slots of `reload` from `Cpu`, after a call that clobbered them (`VectorCache`).
-    /// Leaves host flags alone.
-    fn reload_vector_cache(&mut self, reload: [Option<i32>; VECTOR_CACHE_SLOTS]) {
-        for (slot, offset) in reload.into_iter().enumerate() {
-            if let Some(offset) = offset {
-                self.a
-                    .xmm_ld(VECTOR_CACHE_FIRST + slot as u8, mem(CPU, offset));
-            }
-        }
-    }
-
-    /// Host xmm register `x` = the guest lane at `Cpu` offset `offset`, from its slot or from
-    /// memory (which then fills a slot). `x` may then be changed.
-    fn load_lane(&mut self, x: u8, offset: i32) {
-        self.uses_vector_cache = true;
-        if let Some(slot) = self.vector_cache.slot_of(offset) {
-            self.vector_cache.touch(slot);
-            self.lane_copy(x, VECTOR_CACHE_FIRST + slot as u8);
-            return;
-        }
-        let held = VECTOR_CACHE_FIRST + self.vector_cache.claim(offset) as u8;
-        self.lane_load(held, mem(CPU, offset));
-        self.lane_copy(x, held);
-    }
-
-    /// The host xmm register that holds the guest lane at `Cpu` offset `offset`, its cache slot
-    /// (loaded first if need be), for an operand the instruction only reads: never write it. It
-    /// stays valid until `VECTOR_CACHE_SLOTS` other lanes have been claimed (least recently used
-    /// eviction).
-    fn lane_source(&mut self, offset: i32) -> u8 {
-        self.uses_vector_cache = true;
-        let missing = self.vector_cache.slot_of(offset).is_none();
-        let held = VECTOR_CACHE_FIRST + self.vector_cache.claim(offset) as u8;
-        if missing {
-            self.lane_load(held, mem(CPU, offset));
-        }
-        held
-    }
-
-    /// The guest lane at `Cpu` offset `offset` = host xmm register `x`, in memory and in a slot.
-    fn store_lane(&mut self, x: u8, offset: i32) {
-        self.uses_vector_cache = true;
-        self.lane_store(mem(CPU, offset), x);
-        let held = VECTOR_CACHE_FIRST + self.vector_cache.claim(offset) as u8;
-        self.lane_copy(held, x);
-    }
-
-    /// The host register to compute the guest lane at `Cpu` offset `offset` in, its cache slot,
-    /// whose old value is only there if an operand has loaded it. `lane_written` has to follow
-    /// before anything else claims a slot.
-    fn lane_destination(&mut self, offset: i32) -> u8 {
-        self.uses_vector_cache = true;
-        VECTOR_CACHE_FIRST + self.vector_cache.claim(offset) as u8
-    }
-
-    /// The slot of the guest lane at `offset` has its new value.
-    fn lane_written(&mut self, offset: i32) {
-        let slot = self.vector_cache.slot_of(offset).unwrap();
-        self.lane_store(mem(CPU, offset), VECTOR_CACHE_FIRST + slot as u8);
-    }
-
-    /// For a lane written to `Cpu` without `store_lane`.
-    fn forget_lane(&mut self, offset: i32) {
-        self.vector_cache.forget(offset);
-    }
-
-    /// For an instruction that writes the guest lane at `offset` in `Cpu` with general
-    /// registers: drops that lane's slot and keeps the rest of the cache, which an instruction
-    /// that does not say what it writes would empty (`after_instruction`).
-    fn lane_written_in_memory(&mut self, offset: i32) {
-        self.uses_vector_cache = true;
-        self.forget_lane(offset);
     }
 
     /// `x = s` for a 128-bit lane: movdqa, or VEX.128 vmovdqu inside a wide instruction (which
@@ -1668,52 +1554,6 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// ymm `y` = the guest lanes at `Cpu` offsets `low` and `high` (`wide` only), from their
-    /// cache slots where they have one. A miss does not fill a slot: nothing claims one, so the
-    /// slots another operand of the instruction is still reading stay put.
-    fn load_lane_pair(&mut self, y: u8, low: i32, high: i32) {
-        debug_assert!(self.wide);
-        self.uses_vector_cache = true;
-        let low_register = match self.vector_cache.slot_of(low) {
-            Some(slot) => {
-                self.vector_cache.touch(slot);
-                VECTOR_CACHE_FIRST + slot as u8
-            }
-            None => {
-                self.lane_load(y, mem(CPU, low));
-                y
-            }
-        };
-        match self.vector_cache.slot_of(high) {
-            Some(slot) => {
-                self.vector_cache.touch(slot);
-                let held = VECTOR_CACHE_FIRST + slot as u8;
-                self.a
-                    .vex_rri(VEX_INSERTI128, true, y, low_register, held, UPPER_LANE);
-            }
-            None => self.a.vex_rmi(
-                VEX_INSERTI128,
-                true,
-                y,
-                low_register,
-                mem(CPU, high),
-                UPPER_LANE,
-            ),
-        }
-    }
-
-    /// The guest lanes at `Cpu` offsets `low` and `high` = the halves of ymm `y` (`wide`
-    /// only), in memory and in slots, as `store_lane`.
-    fn store_lane_pair(&mut self, y: u8, low: i32, high: i32) {
-        debug_assert!(self.wide);
-        self.store_lane(y, low);
-        self.a
-            .vex_rmi(VEX_EXTRACTI128, true, y, 0, mem(CPU, high), UPPER_LANE);
-        let held = VECTOR_CACHE_FIRST + self.vector_cache.claim(high) as u8;
-        self.a
-            .vex_rri(VEX_EXTRACTI128, true, y, 0, held, UPPER_LANE);
-    }
-
     /// Host xmm (or, `wide`, ymm) `x` = lane `lane` (and the next) of guest vector register
     /// `register`.
     fn load_lanes(&mut self, x: u8, register: u8, lane: u32) {
@@ -1759,18 +1599,15 @@ impl<'a> Gen<'a> {
         self.commit_vector_lane_from(HOST_XMM_HIGH_LANE, insn, element_log2, register, lane + 1);
     }
 
-    /// Keeps the vector cache right after instruction `index`, whose code began when the block
-    /// had made `calls_before` calls, and gives the slow paths it added the slots to reload.
-    fn after_instruction(&mut self, index: usize, calls_before: u32) {
+    /// Gives the slow paths added since `first_slow` the slots to reload: what the code after the
+    /// instruction has in them.
+    fn after_instruction(&mut self, first_slow: usize) {
         debug_assert!(!self.wide && !self.uppers_dirty);
-        let uses_cache = core::mem::take(&mut self.uses_vector_cache);
-        if self.calls != calls_before
-            || !(uses_cache || super::vector::leaves_vector_registers_alone(&self.insns[index]))
-        {
-            self.vector_cache.clear();
+        for slow in &mut self.slows[first_slow..] {
+            if matches!(slow.kind, SlowKind::Exec { .. }) {
+                slow.resume_lanes = self.vector_cache.lanes;
+            }
         }
-        let snapshot = self.vector_cache.offsets;
-        self.slow_reloads.resize(self.slows.len(), snapshot);
     }
 
     /// `dest = page base + rip`, where `rip` is the offset in the block's page that blocks carry
@@ -1796,6 +1633,7 @@ impl<'a> Gen<'a> {
     /// Leave the block normally having retired `retired` instructions.
     fn exit_ok(&mut self, retired: u32) {
         self.flush_flags();
+        self.write_back_current_lanes();
         self.a.mov_imm(ACC, (retired as u64) << EXIT_COUNT_SHIFT);
         self.a.jmp_abs(self.addrs.exit_ok);
     }
@@ -1819,15 +1657,8 @@ impl<'a> Gen<'a> {
             self.exit_ok(retired);
             return;
         }
-        let owed = retired - self.prepaid_insns;
-        self.a.ld(ACC, mem(CPU, ICOUNT));
-        self.a.alu_ri(ADD, ACC, owed as i32, true);
-        self.a.st(mem(CPU, ICOUNT), ACC, 8);
-        if self.prepaid_insns > 0 {
-            // The next block's own accounting must not subtract this block's prepayment.
-            self.a.mov_imm(SCRATCH_D, 0);
-            self.a.st(mem(CPU, PREPAID_ICOUNT), SCRATCH_D, 8);
-        }
+        self.write_back_current_lanes();
+        self.pay_icount(retired);
         if let Some(target) = target {
             self.fixed_exit(target);
         }
@@ -1839,6 +1670,26 @@ impl<'a> Gen<'a> {
             Some(_) => Transition::StubCrossPage,
         });
         self.a.jmp_abs(self.addrs.chain);
+    }
+
+    /// Adds what the block owes when it chains after `retired` instructions to `icount`, and
+    /// leaves the sum in `ACC`. Clobbers the host flags.
+    fn pay_icount(&mut self, retired: u32) {
+        let owed = retired - self.prepaid_insns;
+        self.a.ld(ACC, mem(CPU, ICOUNT));
+        self.a.alu_ri(ADD, ACC, owed as i32, true);
+        self.a.st(mem(CPU, ICOUNT), ACC, 8);
+        if self.prepaid_insns > 0 {
+            // The next block's own accounting must not subtract this block's prepayment.
+            self.a.mov_imm(SCRATCH_D, 0);
+            self.a.st(mem(CPU, PREPAID_ICOUNT), SCRATCH_D, 8);
+        }
+    }
+
+    /// `write_back_lanes` of the lanes now: for an exit, whose path may be one of several.
+    fn write_back_current_lanes(&mut self) {
+        let lanes = self.vector_cache.lanes;
+        self.write_back_lanes(&lanes);
     }
 
     /// One more of `kind` (`jit::transitions`), with the `jit-stats` feature; nothing without.
@@ -1869,7 +1720,7 @@ impl<'a> Gen<'a> {
     /// and rdi are free at an exit, as for the chain stub.
     fn fixed_exit(&mut self, target: u64) {
         if target >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
-            self.link_slot(target, None);
+            self.link_slot(target, None, None);
             return;
         }
         if self.addrs.chain == 0 {
@@ -1903,7 +1754,7 @@ impl<'a> Gen<'a> {
         self.a.alu_rr(CMP, entry, expected, true);
         self.a.jcc(NE, elsewhere);
         self.a.st(mem(RSP, PAGE_BASE_SLOT), page, 8);
-        self.link_slot(target, resolved.map(|resolved| resolved.phys_page));
+        self.link_slot(target, resolved.map(|resolved| resolved.phys_page), None);
         if let Some(link) = self.links.last_mut() {
             link.word_offset = Some(word_offset);
         }
@@ -1914,7 +1765,9 @@ impl<'a> Gen<'a> {
     /// exists, when `target_rip` is in this block's page; see `emit.rs`. It sits right before the
     /// `jmp chain`, so while it is unpatched (a jump to the next instruction) the stub path runs.
     /// The displacement is padded to a 4-byte boundary so one store replaces it.
-    fn link_slot(&mut self, target_rip: u64, phys_page: Option<u64>) {
+    /// `entry` is where it lands in that block, None for past or at its checks as the target
+    /// allows.
+    fn link_slot(&mut self, target_rip: u64, phys_page: Option<u64>, entry: Option<LinkEntry>) {
         if self.addrs.chain == 0 {
             return;
         }
@@ -1928,14 +1781,16 @@ impl<'a> Gen<'a> {
             phys_page,
             // Only a same-page target the slot names by offset (a landing passes its page,
             // and an unresolved cross-page target has none yet but another page).
-            entry: if phys_page.is_none()
-                && target_rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT
-                && target_rip > self.entry_rip
-            {
-                LinkEntry::Body
-            } else {
-                LinkEntry::Checked
-            },
+            entry: entry.unwrap_or(
+                if phys_page.is_none()
+                    && target_rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT
+                    && target_rip > self.entry_rip
+                {
+                    LinkEntry::Body
+                } else {
+                    LinkEntry::Checked
+                },
+            ),
         });
         self.a.code.extend_from_slice(&LINK_JMP);
     }
@@ -1945,12 +1800,17 @@ impl<'a> Gen<'a> {
     fn link_entry(&mut self) {
         let miss = self.a.label();
         self.a.ld(ACC, mem(CPU, ICOUNT));
+        self.entry_checks(miss);
+        self.link_entry_miss = Some(miss);
+    }
+
+    /// `ACC` holds `icount`.
+    fn entry_checks(&mut self, miss: Label) {
         self.a.ld(SCRATCH_A, mem(CPU, NEXT_EVENT));
         self.a.alu_rr(CMP, ACC, SCRATCH_A, true);
         self.a.jcc(AE, miss);
         self.a.cmp_m8_imm(mem(CPU, BLOCK_EXIT_REQUESTED), 0);
         self.a.jcc(NE, miss);
-        self.link_entry_miss = Some(miss);
     }
 
     /// `chain_exit` to a fixed guest address.
@@ -1963,6 +1823,7 @@ impl<'a> Gen<'a> {
     /// instruction's block index in rcx.
     fn fail_exit(&mut self, insn_index: u32) {
         self.flush_flags();
+        self.write_back_current_lanes();
         self.a.mov_imm(OPERAND, insn_index as u64);
         self.a.jmp_abs(self.addrs.exit_fail);
     }
@@ -1971,6 +1832,7 @@ impl<'a> Gen<'a> {
     fn helper(&mut self, insn_index: usize, rip: u64, terminal: bool) {
         let insn = &self.insns[insn_index] as *const Insn as u64;
         self.prepay(insn_index);
+        self.forget_vector_registers();
         self.a.mov_rr(ARGS[0], CPU, true);
         self.a
             .mov_imm64_relocated(ARGS[1], insn, RelocTarget::Insn(insn_index as u32));
@@ -2146,6 +2008,8 @@ impl<'a> Gen<'a> {
         self.a.bind(resume);
         self.slows.push(Slow {
             flags: self.pending_flags,
+            lanes: self.vector_cache.lanes,
+            resume_lanes: self.vector_cache.lanes,
             slow,
             resume,
             kind: SlowKind::Ld {
@@ -2185,6 +2049,8 @@ impl<'a> Gen<'a> {
         self.a.bind(resume);
         self.slows.push(Slow {
             flags: self.pending_flags,
+            lanes: self.vector_cache.lanes,
+            resume_lanes: self.vector_cache.lanes,
             slow,
             resume,
             kind: SlowKind::St {
@@ -2247,6 +2113,8 @@ impl<'a> Gen<'a> {
         let resume = self.a.label();
         self.slows.push(Slow {
             flags: self.pending_flags,
+            lanes: self.vector_cache.lanes,
+            resume_lanes: self.vector_cache.lanes,
             slow,
             resume,
             kind: SlowKind::ExecAndLeave {
@@ -2264,7 +2132,13 @@ impl<'a> Gen<'a> {
         let exit = self.a.label();
         self.a.cmp_m8_imm(mem(CPU, BLOCK_EXIT_REQUESTED), 0);
         self.a.jcc(NE, exit);
-        self.smc.push((exit, insn_index, next, self.pending_flags));
+        self.smc.push((
+            exit,
+            insn_index,
+            next,
+            self.pending_flags,
+            self.vector_cache.lanes,
+        ));
         self.live = false;
     }
 
@@ -2278,11 +2152,17 @@ impl<'a> Gen<'a> {
     /// on `dst`, for loads, and `ACC`/`OPERAND` for a preserving store) surviving a memory
     /// access.
     fn emit_slows(&mut self) {
+        #[cfg(test)]
+        self.check_lane_writes();
+        // Each path below has the lanes of the place it branched off at.
+        self.vector_cache = VectorCache::default();
         // Only `lea` and moves: the join may expect the host flags as the branch left them.
         for branch in core::mem::take(&mut self.internal_branches) {
             self.a.bind(branch.label);
-            let (join, join_prepaid, keeps_record) =
+            let (join, join_prepaid, keeps_record, join_lanes) =
                 self.joins[branch.target].expect("a join after its branch");
+            let lanes = branch.state.vector_cache.lanes.left_behind(&join_lanes);
+            self.write_back_lanes(&lanes);
             if !keeps_record {
                 self.pending_flags = branch.state.pending_flags;
                 self.flush_flags();
@@ -2308,28 +2188,42 @@ impl<'a> Gen<'a> {
         }
         let side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
-        for (label, target, next, retired, prepaid, flags) in side_exits {
-            self.a.bind(label);
-            self.pending_flags = flags;
+        for exit in side_exits {
+            self.a.bind(exit.label);
+            self.pending_flags = exit.flags;
             // Pay as the branch would have: helpers after it may have prepaid more.
-            self.prepaid_insns = prepaid;
-            self.count_exit(ExitSource::Branch, next, target);
-            self.chain_to(target, retired);
+            self.prepaid_insns = exit.prepaid;
+            self.count_exit(ExitSource::Branch, exit.next, exit.target);
+            if let Some((start, expected)) = self.later_rounds
+                && let Some(state) = exit.loop_state
+                && expected.fits(&state)
+            {
+                self.flush_flags();
+                self.next_round(&exit, start, &expected.vector_cache.lanes);
+                continue;
+            }
+            self.write_back_lanes(&exit.lanes);
+            self.chain_to(exit.target, exit.retired);
         }
         self.prepaid_insns = prepaid_at_end;
         let smc = core::mem::take(&mut self.smc);
-        for (label, insn_index, next, flags) in smc {
+        for (label, insn_index, next, flags, lanes) in smc {
             self.a.bind(label);
             self.pending_flags = flags;
+            self.write_back_lanes(&lanes);
             self.set_rip(next);
             self.exit_ok(insn_index + 1);
         }
         // The block's own exits stored whatever was pending at its end.
         self.pending_flags = None;
-        if let Some(miss) = self.link_entry_miss.take() {
+        let loop_misses = core::mem::take(&mut self.loop_misses);
+        let entry_miss = self.link_entry_miss.take();
+        let entry_miss = entry_miss.map(|miss| (miss, LaneState::default()));
+        for (miss, lanes) in loop_misses.into_iter().chain(entry_miss) {
             // Give back the pre-charge and return to the run loop at this block's first
             // instruction, as the stub's miss path does.
             self.a.bind(miss);
+            self.write_back_lanes(&lanes);
             self.a.ld(ACC, mem(CPU, ICOUNT));
             self.a.alu_ri(SUB, ACC, 1, true);
             self.a.st(mem(CPU, ICOUNT), ACC, 8);
@@ -2347,14 +2241,13 @@ impl<'a> Gen<'a> {
             self.a.jmp(resume);
         }
         let slows = core::mem::take(&mut self.slows);
-        let reloads = core::mem::take(&mut self.slow_reloads);
-        for (index, slow) in slows.into_iter().enumerate() {
-            let reload = reloads.get(index).copied().unwrap_or_default();
+        for slow in slows {
             self.a.bind(slow.slow);
             // Stored before anything can fault or read it; the inline code it resumes still
             // has it pending, which costs one more store at worst.
             self.pending_flags = slow.flags;
             self.flush_flags();
+            self.write_back_lanes(&slow.lanes);
             if let SlowKind::ExecAndLeave { prepaid_insns } = slow.kind {
                 // The block ends here and the exit reads `prepaid_icount` at run time, so the
                 // prepayment can stay.
@@ -2389,7 +2282,7 @@ impl<'a> Gen<'a> {
                     .mov_imm64_relocated(ARGS[1], insn, RelocTarget::Insn(slow.insn_index));
                 self.rip_to(ARGS[2], slow.rip);
                 self.call(self.addrs.exec);
-                self.reload_vector_cache(reload);
+                self.reload_lanes(&slow.resume_lanes);
                 self.a.test_rr(ACC, ACC, true);
                 if owed == 0 {
                     self.a.jcc(E, slow.resume);
@@ -2469,7 +2362,7 @@ impl<'a> Gen<'a> {
                 }
             }
             self.a.ld(ADDR, mem(RSP, SAVED_ADDR_SLOT));
-            self.reload_vector_cache(reload);
+            self.reload_lanes(&slow.resume_lanes);
             self.a.jmp(slow.resume);
             self.a.bind(fail);
             self.fail_exit(slow.insn_index);
@@ -3728,6 +3621,8 @@ impl<'a> Gen<'a> {
         let resume = self.a.label();
         self.slows.push(Slow {
             flags: self.pending_flags,
+            lanes: self.vector_cache.lanes,
+            resume_lanes: self.vector_cache.lanes,
             slow,
             resume,
             kind: SlowKind::Exec {
@@ -4052,19 +3947,20 @@ impl<'a> Gen<'a> {
             } else {
                 self.read_reg(VALUE, insn.rm, false, size);
             }
-            self.a.st(mem(CPU, xmm), VALUE, 8);
-            self.a.mov_imm(VALUE, 0);
-            self.a.st(mem(CPU, xmm + XMM_HALF), VALUE, 8);
-            self.lane_written_in_memory(xmm);
+            let destination = self.lane_destination(xmm);
+            self.a.movq_xmm_gpr(destination, VALUE);
         } else {
-            self.a.ld_ext(VALUE, mem(CPU, xmm), size, false);
+            let source = self.lane_source(xmm);
+            if size == 8 {
+                self.a.movq_gpr_xmm(VALUE, source);
+            } else {
+                self.a.movd_gpr_xmm(VALUE, source);
+            }
             if memory {
                 self.a.st(mem_idx(ADDR, SCRATCH_B, 0, 0), VALUE, size);
             } else {
                 self.write_reg(insn.rm, false, size, VALUE);
             }
-            // Reads the xmm register from memory, which the cache keeps current.
-            self.uses_vector_cache = true;
         }
         self.a.bind(resume);
         self.live = false;
@@ -4621,14 +4517,19 @@ impl<'a> Gen<'a> {
             return;
         }
         if !last {
-            self.side_exits.push((
-                taken,
+            let loop_state = self
+                .is_vector_loop_branch(target)
+                .then(|| self.join_state());
+            self.side_exits.push(SideExit {
+                label: taken,
                 target,
                 next,
                 retired,
-                self.prepaid_insns,
-                self.pending_flags,
-            ));
+                prepaid: self.prepaid_insns,
+                flags: self.pending_flags,
+                lanes: self.vector_cache.lanes,
+                loop_state,
+            });
             return;
         }
         self.count_exit(ExitSource::FallThrough, next, next);
@@ -4644,8 +4545,8 @@ impl<'a> Gen<'a> {
     fn internal_branch(&mut self, label: Label, index: usize, target: usize) {
         self.internal_branches.push(InternalBranch {
             label,
-            index,
-            target,
+            index: index + self.first_join,
+            target: target + self.first_join,
             prepaid_insns: self.prepaid_insns,
             state: self.join_state(),
         });
@@ -4661,11 +4562,7 @@ impl<'a> Gen<'a> {
             evex_gated: self.evex_gated,
             vex_gated: self.vex_gated,
             float_armed: self.float_armed,
-            vector_cache: if self.calls == self.calls_before_instruction {
-                self.vector_cache
-            } else {
-                VectorCache::default()
-            },
+            vector_cache: self.vector_cache,
         }
     }
 
@@ -4688,7 +4585,12 @@ impl<'a> Gen<'a> {
         let falls_into = self.plan.falls_into[index];
         let mut prepaid = if falls_into { self.prepaid_insns } else { 0 };
         let mut state = falls_into.then(|| self.join_state());
-        for branch in self.internal_branches.iter().filter(|b| b.target == index) {
+        let target = index + self.first_join;
+        for branch in self
+            .internal_branches
+            .iter()
+            .filter(|b| b.target == target)
+        {
             prepaid = prepaid.max(branch.prepaid_insns);
             state = Some(state.map_or(branch.state, |state| state.meet(branch.state)));
         }
@@ -4702,12 +4604,26 @@ impl<'a> Gen<'a> {
             // Its `add` clobbered the host flags.
             state.live = false;
         }
+        if falls_into {
+            let lanes = self.vector_cache.lanes;
+            self.write_back_lanes(&lanes.left_behind(&state.vector_cache.lanes));
+        }
         let label = self.a.label();
         self.a.bind(label);
-        self.joins[index] = Some((label, prepaid, state.pending_flags.is_some()));
+        self.joins[target] = Some((
+            label,
+            prepaid,
+            state.pending_flags.is_some(),
+            state.vector_cache.lanes,
+        ));
         self.prepaid_insns = prepaid;
         self.pending_flags = state.pending_flags;
         self.live = state.live;
+        self.take_checked_state(&state);
+    }
+
+    /// Goes on from what `state` says about vector registers and the checks they need.
+    fn take_checked_state(&mut self, state: &JoinState) {
         self.sse_gated = state.sse_gated;
         self.mmx_gated = state.mmx_gated;
         self.evex_gated = state.evex_gated;
@@ -4828,8 +4744,6 @@ impl<'a> Gen<'a> {
                 for register in 0..VZERO_REGISTERS {
                     self.zero_vector_lanes(register, from);
                 }
-                // `zero_vector_lanes` forgot every lane it zeroed; the rest stay.
-                self.uses_vector_cache = true;
                 self.a.bind(resume);
                 self.live = false;
             }
@@ -5433,7 +5347,7 @@ impl<'a> Gen<'a> {
             // jcc rel8 / rel32
             0x70..=0x7f | 0x180..=0x18f => {
                 let target = next.wrapping_add(insn.imm as u64);
-                let last = index + 1 == self.insns.len();
+                let last = index + 1 == self.insns.len() && !self.ends_vector_loop;
                 self.jcc((insn.op & 15) as u8, target, next, retired, last);
                 self.inlined += 1;
                 return true;
@@ -5441,7 +5355,7 @@ impl<'a> Gen<'a> {
             // jrcxz rel8, or jecxz with 67
             JRCXZ => {
                 let target = next.wrapping_add(insn.imm as u64);
-                let last = index + 1 == self.insns.len();
+                let last = index + 1 == self.insns.len() && !self.ends_vector_loop;
                 self.jrcxz(&insn, target, next, retired, last);
                 self.inlined += 1;
                 return true;
@@ -5731,6 +5645,7 @@ impl<'a> Gen<'a> {
     /// CR0.TS), jumping to the fallback so the interpreter raises the exception. Returns the
     /// fallback's entry and the label to bind where the inline code ends.
     fn sse_entry(&mut self, insn_index: u32, rip: u64) -> (Label, Label) {
+        self.make_room(insn_index);
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         if !self.sse_gated {
             self.sse_gated = true;
@@ -5755,6 +5670,9 @@ impl<'a> Gen<'a> {
     fn evex_entry(&mut self, gate: VectorGate, insn_index: u32, rip: u64) -> (Label, Label) {
         if gate == VectorGate::Sse {
             return self.sse_entry(insn_index, rip);
+        }
+        if gate != VectorGate::Mmx {
+            self.make_room(insn_index);
         }
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         if gate == VectorGate::Mmx {
@@ -5788,19 +5706,6 @@ impl<'a> Gen<'a> {
             self.a.jcc(NE, slow);
         }
         (slow, resume)
-    }
-
-    /// Zeroes the 128-bit lanes `from..4` of vector register `register`: every VEX or EVEX write
-    /// of a vector shorter than 512 bits clears the rest of the register. Needs `HOST_XMM_ZERO`.
-    fn zero_vector_lanes(&mut self, register: u8, from: u32) {
-        if from < VECTOR_LANES {
-            self.a.xmm_op(OPCODE_PXOR, HOST_XMM_ZERO, HOST_XMM_ZERO);
-        }
-        for lane in from..VECTOR_LANES {
-            let offset = vector_lane_offset(register, lane) as i32;
-            self.forget_lane(offset);
-            self.a.xmm_st(mem(CPU, offset), HOST_XMM_ZERO);
-        }
     }
 
     /// Leaves `ADDR` (the guest address) and `SCRATCH_B` (its TLB addend) set up for the memory
@@ -6361,9 +6266,6 @@ impl<'a> Gen<'a> {
         const SOURCE: u8 = HOST_XMM_SRC;
         const BELOW_OR_EQUAL: u8 = 6;
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
-        // Operands are read from `Cpu`, which the cache keeps current, and the one lane written
-        // goes through `store_lane` (the rest through `zero_vector_lanes`).
-        self.uses_vector_cache = true;
         let memory = insn.md != MODRM_MOD_REGISTER;
         let double = form.double;
         let wide = form.integer_bytes == 8;
@@ -6382,8 +6284,8 @@ impl<'a> Gen<'a> {
         } else if form.op == ScalarFloatOp::FromInteger {
             self.read_reg(VALUE, insn.rm & GENERAL_REGISTER_MASK, false, source_bytes);
         } else {
-            let offset = vector_lane_offset(insn.rm, 0) as i32;
-            self.a.ld_ext(VALUE, mem(CPU, offset), source_bytes, false);
+            let source = self.lane_in_memory(vector_lane_offset(insn.rm, 0) as i32);
+            self.a.ld_ext(VALUE, source, source_bytes, false);
         }
         let move_to_xmm = |this: &mut Self, x: u8, r: u8, double: bool| {
             if double {
@@ -6396,9 +6298,8 @@ impl<'a> Gen<'a> {
             ScalarFloatOp::Compare { .. } => {
                 // Both ordinary, so ordered: only ZF (equal) and CF (less) can be set, and
                 // comis and ucomis differ only on NaNs.
-                let first = vector_lane_offset(insn.reg, 0) as i32;
-                self.a
-                    .ld_ext(SCRATCH_C, mem(CPU, first), source_bytes, false);
+                let first = self.lane_in_memory(vector_lane_offset(insn.reg, 0) as i32);
+                self.a.ld_ext(SCRATCH_C, first, source_bytes, false);
                 self.refuse_unless_ordinary(VALUE, double, false, slow);
                 self.refuse_unless_ordinary(SCRATCH_C, double, false, slow);
                 move_to_xmm(self, RESULT, SCRATCH_C, double);
@@ -6680,6 +6581,13 @@ impl<'a> Gen<'a> {
             }
             _ => {}
         };
+        if !memory && form.op.widens() {
+            // Read by halves below.
+            self.lane_in_memory(vector_lane_offset(insn.rm, 0) as i32);
+            if form.source_bytes > XMM_SIZE as u32 {
+                self.lane_in_memory(vector_lane_offset(insn.rm, 1) as i32);
+            }
+        }
         let source_piece = |index: u32, bytes: u32| {
             if memory {
                 mem_idx(ADDR, SCRATCH_B, 0, (index * bytes) as i32)
@@ -6991,8 +6899,8 @@ impl<'a> Gen<'a> {
             // the instruction down the checked path, which decides as it would have without this
             // one. The host flags are cleared first, or every later instruction would refuse too.
             // The fast path only read cache slots, at most two per lane, fewer than the cache
-            // holds, so it evicted none the checked path reads: every slot that path finds in
-            // `entry_cache` still holds its lane.
+            // holds, and `make_room` left as many clean, so it took none from a lane the checked
+            // path reads: every slot that path finds in `entry_cache` still holds its lane.
             const _: () = assert!(2 * VECTOR_LANES as usize <= VECTOR_CACHE_SLOTS);
             self.a.bind(flags_slow);
             self.clear_host_flags();
@@ -7001,7 +6909,7 @@ impl<'a> Gen<'a> {
                 self.require_host_exact_mxcsr(slow);
             }
             self.float_vector_lanes(insn, form, memory, memory_bytes, true, slow);
-            debug_assert!(self.vector_cache.offsets == computed_cache.offsets);
+            debug_assert!(self.vector_cache.lanes == computed_cache.lanes);
             self.a.bind(computed);
         } else {
             self.float_vector_lanes(insn, form, memory, memory_bytes, true, slow);
@@ -7661,19 +7569,13 @@ impl<'a> Gen<'a> {
             self.ea(insn, next);
             self.tlb_probe(QUADWORD_BYTES, TLB_TAG_WRITE, slow);
             self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
-            self.a.ld(VALUE, mem(CPU, xmm(insn.reg)));
-            self.a
-                .st(mem_idx(ADDR, SCRATCH_B, 0, 0), VALUE, QUADWORD_BYTES);
+            let source = self.lane_source(xmm(insn.reg));
+            self.a.movq_mem_xmm(mem_idx(ADDR, SCRATCH_B, 0, 0), source);
         } else {
-            self.a.ld(VALUE, mem(CPU, xmm(insn.reg)));
-            self.a.st(mem(CPU, xmm(insn.rm)), VALUE, QUADWORD_BYTES);
-            self.a.mov_imm(VALUE, 0);
-            self.a
-                .st(mem(CPU, xmm(insn.rm) + XMM_HALF), VALUE, QUADWORD_BYTES);
-            self.lane_written_in_memory(xmm(insn.rm));
+            let source = self.lane_source(xmm(insn.reg));
+            let destination = self.lane_destination(xmm(insn.rm));
+            self.a.movq_xmm_xmm(destination, source);
         }
-        // The memory form only reads xmm `reg`, from memory, which the cache keeps current.
-        self.uses_vector_cache = true;
         self.a.bind(resume);
         self.live = false;
         memory
@@ -7787,8 +7689,6 @@ impl<'a> Gen<'a> {
         self.a.st(mem(CPU, FSW), SCRATCH_A, 2);
         self.a.mov_imm(SCRATCH_A, ALL_X87_REGISTERS_VALID);
         self.a.st(mem(CPU, FTW), SCRATCH_A, 2);
-        // No xmm register changes.
-        self.uses_vector_cache = true;
         self.a.bind(resume);
         self.live = false;
         stores
@@ -7809,7 +7709,6 @@ impl<'a> Gen<'a> {
         let xmm = |reg: u8| XMM + XMM_SIZE * reg as i32;
         let memory = insn.md != MODRM_MOD_REGISTER;
         let bytes = form.bytes;
-        let part = mem(CPU, xmm(insn.reg) + form.offset as i32);
         if memory {
             let tag = if form.from_register {
                 TLB_TAG_WRITE
@@ -7820,55 +7719,54 @@ impl<'a> Gen<'a> {
             self.tlb_probe(bytes, tag, slow);
             self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
         }
-        let other = if memory {
-            mem_idx(ADDR, SCRATCH_B, 0, 0)
-        } else {
-            mem(CPU, xmm(insn.rm))
-        };
-        if form.from_register {
-            self.a.ld_ext(VALUE, part, bytes, false);
-            self.a.st(other, VALUE, bytes);
-            if !memory {
-                self.lane_written_in_memory(xmm(insn.rm));
+        let other = mem_idx(ADDR, SCRATCH_B, 0, 0);
+        let register = xmm(insn.reg);
+        if memory && form.from_register {
+            let source = self.lane_source(register);
+            match (form.offset, bytes) {
+                (0, 4) => self.a.movd_mem_xmm(other, source),
+                (0, _) => self.a.movq_mem_xmm(other, source),
+                _ => self.a.movhpd_mem_xmm(other, source),
             }
         } else if memory && form.zero_rest {
-            // movss, movsd and movq from memory: one host load straight into the register, which
-            // goes to `Cpu` and a cache slot in one 16-byte store. Writing the halves of the
-            // slot with general registers would make the next read of the register (a 16-byte
-            // load) wait on a failed store forward.
+            // movss, movsd and movq from memory: one host load straight into the register.
+            let destination = self.lane_destination(register);
             if bytes == 8 {
-                self.a.movq_xmm_mem(HOST_XMM_DST, other);
+                self.a.movq_xmm_mem(destination, other);
             } else {
-                self.a.movd_xmm_mem(HOST_XMM_DST, other);
+                self.a.movd_xmm_mem(destination, other);
             }
-            self.store_lane(HOST_XMM_DST, xmm(insn.reg));
-        } else if !memory && !form.zero_rest {
-            // movss and movsd between registers merge element 0 into the destination: the
-            // host's own on cached copies.
-            let source = self.lane_source(xmm(insn.rm));
-            self.load_lane(HOST_XMM_DST, xmm(insn.reg));
-            self.a.float_op(
-                FloatShape::new(bytes == 8, true),
-                OPCODE_FLOAT_MOVE_LOW,
-                HOST_XMM_DST,
-                source,
-            );
-            self.store_lane(HOST_XMM_DST, xmm(insn.reg));
+        } else if memory {
+            // movlps/movlpd and movhps/movhpd: half of the register.
+            self.lane_source(register);
+            let destination = self.lane_destination(register);
+            self.a.movq_xmm_mem(HOST_XMM_SRC, other);
+            if form.offset == 0 {
+                let shape = FloatShape::ScalarDouble;
+                self.a
+                    .float_op(shape, OPCODE_FLOAT_MOVE_LOW, destination, HOST_XMM_SRC);
+            } else {
+                self.a.xmm_op(OPCODE_PUNPCKLQDQ, destination, HOST_XMM_SRC);
+            }
         } else {
-            self.a.ld_ext(VALUE, other, bytes, false);
-            if form.zero_rest {
-                // The value is zero-extended to 8 bytes, so one quadword store clears the rest
-                // of the low half too.
-                self.a.st(part, VALUE, 8);
-                self.a.mov_imm(VALUE, 0);
-                self.a.st(mem(CPU, xmm(insn.reg) + XMM_HALF), VALUE, 8);
+            let (from, to) = if form.from_register {
+                (register, xmm(insn.rm))
             } else {
-                self.a.st(part, VALUE, bytes);
+                (xmm(insn.rm), register)
+            };
+            let source = self.lane_source(from);
+            if form.zero_rest {
+                let destination = self.lane_destination(to);
+                self.a.movq_xmm_xmm(destination, source);
+            } else {
+                // movss and movsd between registers merge element 0 into the destination.
+                self.lane_source(to);
+                let destination = self.lane_destination(to);
+                let shape = FloatShape::new(bytes == 8, true);
+                self.a
+                    .float_op(shape, OPCODE_FLOAT_MOVE_LOW, destination, source);
             }
-            self.lane_written_in_memory(xmm(insn.reg));
         }
-        // Reads of xmm registers come from memory, which the cache keeps current.
-        self.uses_vector_cache = true;
         self.a.bind(resume);
         self.live = false;
         memory && form.from_register
@@ -7958,6 +7856,7 @@ impl<'a> Gen<'a> {
             );
             self.store_lane(DESTINATION, xmm(insn.reg));
         } else {
+            self.forget_vector_registers();
             let source_high = source.plus(half);
             // Loaded into registers that are not the first two arguments on either ABI, then
             // moved into the last two (on SysV those are rdx, the guest address, and rcx).
@@ -8293,6 +8192,12 @@ impl<'a> Gen<'a> {
         self.a
             .mov_imm(LARGEST_COUNT, ((u8::BITS << size) - 1) as u64);
         self.a.mov_imm(ZERO, 0);
+        for lane in 0..form.bytes / XMM_SIZE as u32 {
+            self.lane_in_memory(vector_lane_offset(insn.vex_v, lane) as i32);
+            if !memory {
+                self.lane_in_memory(vector_lane_offset(insn.rm, lane) as i32);
+            }
+        }
         for element in 0..form.bytes >> size {
             let byte = element << size;
             let (lane, within) = (byte / XMM_SIZE as u32, (byte % XMM_SIZE as u32) as i32);
@@ -8809,14 +8714,21 @@ impl<'a> Gen<'a> {
 
     /// `rips[k]` is the guest rip of instruction `k`; `end_rip` is the rip after the last one.
     pub fn compile(&mut self, rips: &[u64], end_rip: u64) {
-        let count = self.insns.len();
         self.entry_rip = rips[0];
         self.plan = RegionPlan::of(self.insns, rips);
-        self.joins = vec![None; count];
+        self.joins = vec![None; 2 * self.insns.len()];
         if self.addrs.chain != 0 {
             self.link_entry();
         }
         self.body_offset = (self.a.here() - self.a.base()) as u32;
+        self.compile_body(rips, end_rip);
+        self.vector_loop(rips, end_rip);
+        self.emit_slows();
+    }
+
+    /// Generates every instruction once, up to and with the block's last exit.
+    fn compile_body(&mut self, rips: &[u64], end_rip: u64) {
+        let count = self.insns.len();
         for index in 0..count {
             let rip = rips[index];
             let next = blocks::next_rip(self.insns, rips, index);
@@ -8824,22 +8736,30 @@ impl<'a> Gen<'a> {
                 self.enter_join(index);
             }
             let terminal = ends_block(&self.insns[index]);
+            let conditional = is_conditional_branch(&self.insns[index]);
+            self.ends_vector_loop = conditional
+                && index + 1 == count
+                && self.is_vector_loop_branch(next.wrapping_add(self.insns[index].imm as u64));
+            let runs_on = conditional && (index + 1 < count || self.ends_vector_loop);
             if !keeps_pending_flags(&self.insns[index]) {
                 self.flush_flags();
             }
-            let calls_before = self.calls;
-            self.calls_before_instruction = calls_before;
+            if terminal && !runs_on {
+                self.flush_vectors();
+                if self.plan.targets[index].is_none() {
+                    // Nothing after it to keep the slots for.
+                    self.vector_cache = VectorCache::default();
+                }
+            }
+            let first_slow = self.slows.len();
             let inline = self.try_inline(index, rip, next);
             if !inline {
                 self.helper(index, rip, terminal);
             }
-            self.after_instruction(index, calls_before);
+            self.after_instruction(first_slow);
             if inline {
-                if is_inline_terminator(&self.insns[index])
-                    && !(is_conditional_branch(&self.insns[index]) && index + 1 < count)
-                {
+                if is_inline_terminator(&self.insns[index]) && !runs_on {
                     if index + 1 == count {
-                        self.emit_slows();
                         return;
                     }
                     // The rest of the region is reached by its internal branches.
@@ -8852,20 +8772,18 @@ impl<'a> Gen<'a> {
                     self.set_rip(next);
                     self.exit_ok(index as u32 + 1);
                     if index + 1 == count {
-                        self.emit_slows();
                         return;
                     }
                 }
                 continue;
             }
             if terminal && index + 1 == count {
-                self.emit_slows();
                 return;
             }
         }
+        self.flush_vectors();
         self.count_exit(ExitSource::FallThrough, end_rip, end_rip);
         self.chain_to(end_rip, count as u32);
-        self.emit_slows();
     }
 }
 
@@ -9049,7 +8967,7 @@ mod tests {
             for _ in 0..padding {
                 generator.a.code.push(0x90);
             }
-            generator.link_slot(0x10, None);
+            generator.link_slot(0x10, None, None);
             let site = generator.links[0].code_offset as u64;
             assert_eq!(
                 (memory.base() + padding + site + 1) % 4,

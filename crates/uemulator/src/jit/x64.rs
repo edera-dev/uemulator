@@ -225,6 +225,8 @@ const MANDATORY_PREFIX_F2: u8 = 0xf2;
 const OPCODE_MOVD_XMM: u8 = 0x6e;
 /// `f3 0f 7e`: movq xmm, xmm/m64 (the high quadword cleared).
 const OPCODE_MOVQ_XMM_LOAD: u8 = 0x7e;
+const OPCODE_MOVQ_XMM_STORE: u8 = 0xd6;
+const OPCODE_MOVHPD_STORE: u8 = 0x17;
 const OPERAND_SIZE_PREFIX: u8 = 0x66;
 /// Bytes of a `literal16` constant, which is placed at a multiple of its size: a legacy-SSE
 /// memory operand such as pshufb's faults unless 16-byte aligned.
@@ -527,6 +529,21 @@ impl Asm {
 
     pub fn bind(&mut self, label: Label) {
         self.labels[label.0] = Some(self.code.len());
+    }
+
+    /// The byte offset `label` is bound to.
+    pub fn label_offset(&self, label: Label) -> Option<u32> {
+        self.labels[label.0].map(|offset| offset as u32)
+    }
+
+    /// The byte offset of the last branch to `label` so far, if any.
+    #[cfg(test)]
+    pub fn last_branch_to(&self, label: Label) -> Option<usize> {
+        let branches = self.fixups.iter().rev();
+        branches
+            .filter(|&&(_, target)| target == label.0)
+            .map(|&(at, _)| at)
+            .next()
     }
 
     /// Places the constants not yet placed (`literal16`) after the code, then patches every label
@@ -1221,6 +1238,26 @@ impl Asm {
     /// `movq xmm, m64`: the quadword zero-extended to the whole register.
     pub fn movq_xmm_mem(&mut self, x: u8, m: Mem) {
         self.sse_rm(MANDATORY_PREFIX_F3, OPCODE_MOVQ_XMM_LOAD, x, m);
+    }
+
+    /// `movq xmm, xmm`: the low quadword, zero-extended.
+    pub fn movq_xmm_xmm(&mut self, d: u8, s: u8) {
+        self.sse_rr(MANDATORY_PREFIX_F3, OPCODE_MOVQ_XMM_LOAD, d, s);
+    }
+
+    /// `movd m32, xmm`: the low dword.
+    pub fn movd_mem_xmm(&mut self, m: Mem, x: u8) {
+        self.sse_rm(OPERAND_SIZE_PREFIX, OPCODE_MOVD_FROM_XMM, x, m);
+    }
+
+    /// `movq m64, xmm`: the low quadword.
+    pub fn movq_mem_xmm(&mut self, m: Mem, x: u8) {
+        self.sse_rm(OPERAND_SIZE_PREFIX, OPCODE_MOVQ_XMM_STORE, x, m);
+    }
+
+    /// `movhpd m64, xmm`: the high quadword.
+    pub fn movhpd_mem_xmm(&mut self, m: Mem, x: u8) {
+        self.sse_rm(OPERAND_SIZE_PREFIX, OPCODE_MOVHPD_STORE, x, m);
     }
 
     /// The mandatory prefix comes before REX.
@@ -5025,6 +5062,10 @@ fn float_forms_match_the_assembler() {
         ("divsd xmm2, xmm1", |a| { a.float_op(FloatShape::ScalarDouble, OPCODE_FLOAT_DIVIDE, 2, 1); }, &[0xf2, 0x0f, 0x5e, 0xd1]),
         ("minps xmm2, xmm1", |a| { a.float_op(FloatShape::PackedSingle, OPCODE_FLOAT_MINIMUM, 2, 1); }, &[0x0f, 0x5d, 0xd1]),
         ("maxpd xmm2, xmm1", |a| { a.float_op(FloatShape::PackedDouble, OPCODE_FLOAT_MAXIMUM, 2, 1); }, &[0x66, 0x0f, 0x5f, 0xd1]),
+        ("movq xmm12, xmm3", |a| { a.movq_xmm_xmm(12, 3); }, &[0xf3, 0x44, 0x0f, 0x7e, 0xe3]),
+        ("movd [rdx+rdi], xmm9", |a| { a.movd_mem_xmm(mem_idx(RDX, RDI, 0, 0), 9); }, &[0x66, 0x44, 0x0f, 0x7e, 0x0c, 0x3a]),
+        ("movq [rdx+rdi], xmm9", |a| { a.movq_mem_xmm(mem_idx(RDX, RDI, 0, 0), 9); }, &[0x66, 0x44, 0x0f, 0xd6, 0x0c, 0x3a]),
+        ("movhpd [rdx+rdi], xmm9", |a| { a.movhpd_mem_xmm(mem_idx(RDX, RDI, 0, 0), 9); }, &[0x66, 0x44, 0x0f, 0x17, 0x0c, 0x3a]),
         ("movss xmm4, xmm2", |a| { a.float_op(FloatShape::ScalarSingle, OPCODE_FLOAT_MOVE_LOW, 4, 2); }, &[0xf3, 0x0f, 0x10, 0xe2]),
         ("movsd xmm4, xmm2", |a| { a.float_op(FloatShape::ScalarDouble, OPCODE_FLOAT_MOVE_LOW, 4, 2); }, &[0xf2, 0x0f, 0x10, 0xe2]),
         ("vfmadd231ps xmm2, xmm4, xmm1", |a| { a.fma231(OPCODE38_FMADD231_PACKED, false, false, 2, 4, 1); }, &[0xc4, 0xe2, 0x59, 0xb8, 0xd1]),

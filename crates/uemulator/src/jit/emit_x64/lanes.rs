@@ -1,0 +1,564 @@
+//! Guest vector registers in host ones within a block (`VectorCache`), as `emit.rs` keeps them on
+//! aarch64 (`docs/plans/39-vector-jit.md`), and the second copy of a block that loops to itself.
+
+use super::*;
+
+/// Win64 (and UEFI, which uses it) makes xmm6-15 callee-saved, so the trampoline saves and
+/// restores them around block code; System V lets any call clobber them. Inside block code the
+/// rule is the same on both: every call out clobbers them (see `LaneState`).
+pub(crate) const PRESERVES_VECTOR_CACHE: bool =
+    cfg!(any(target_os = "windows", target_os = "uefi"));
+/// `VectorCache` slot `i` is host xmm(`VECTOR_CACHE_FIRST` + i): xmm6-15, which nothing else in
+/// this backend uses (the vector paths keep to xmm0-5).
+pub(crate) const VECTOR_CACHE_FIRST: u8 = 6;
+pub(crate) const VECTOR_CACHE_SLOTS: usize = 10;
+
+/// Where the guest's vector lanes are at one point of a block: slot `i` is
+/// xmm(`VECTOR_CACHE_FIRST` + i) and holds the 128-bit lane at `Cpu` offset `slots[i]`
+/// (`vector_lane_offset`). The cache is write-back: a lane an instruction wrote stays in its slot
+/// (`dirty`), or is only known to be zero (`zero_unwritten`), and `Cpu` holds an old value until
+/// `Gen::write_back_lanes`. So:
+/// - block code reaches the vector registers only through `lane_source`, `load_lane`,
+///   `store_lane`, `lane_destination`, `zero_vector_lanes` and the pair forms of these, or at
+///   their `Cpu` offsets through `lane_in_memory`;
+/// - whatever leaves the block or calls Rust stores the unwritten lanes first: `call_with`,
+///   `helper`, `exit_ok`, `chain_exit_to`, `fail_exit`, the flush `compile_body` puts before an
+///   instruction that ends the block, and every out-of-line path, which carries the state of the
+///   place it branched off at;
+/// - an instruction's slow path runs it again in the interpreter, so where it branches off the
+///   registers must still hold what `Cpu` lacks: no dirty slot is reused before the last such
+///   branch (`Gen::make_room`), and nothing is written before it (`check_lane_writes`);
+/// - any call out of block code clobbers the slots, so whatever goes on after one loads them
+///   again from `Cpu` (`reload_lanes`).
+///
+/// Slots stay 128 bits on AVX2 and AVX-512 hosts too, and the wide lowerings (`Gen::wide`)
+/// assemble a ymm from two of them with vinserti128. Win64 and UEFI preserve only xmm6-15's low
+/// halves, which the trampoline saves; the upper halves the wide code dirties are volatile.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct LaneState {
+    slots: [Option<i32>; VECTOR_CACHE_SLOTS],
+    /// One bit per slot: `Cpu` lacks its value.
+    dirty: u32,
+    /// One bit per lane (`zero_lane_bit`): it is zero, whichever path ran. A lane that is has no
+    /// dirty slot; it may have a clean one, holding the zero.
+    zero: u128,
+    /// The lanes of `zero` that are not zero in `Cpu` yet.
+    zero_unwritten: u128,
+}
+
+/// The bit of a lane in `LaneState::zero`: the 128 lanes of zmm0-31, in the order they have in
+/// `Cpu`.
+fn zero_lane_bit(offset: i32) -> u128 {
+    const YMM_HI: i32 = offset_of!(Cpu, ymm_hi) as i32;
+    const ZMM_HI: i32 = offset_of!(Cpu, zmm_hi) as i32;
+    const _: () = assert!(
+        ZMM_HI == YMM_HI + 16 * XMM_SIZE
+            && YMM_HI == XMM + 16 * XMM_SIZE
+            && offset_of!(Cpu, zmm_extra) as i32 == ZMM_HI + 32 * XMM_SIZE
+    );
+    1 << ((offset - XMM) / XMM_SIZE)
+}
+
+impl LaneState {
+    fn slot_of(&self, offset: i32) -> Option<usize> {
+        self.slots.iter().position(|&held| held == Some(offset))
+    }
+
+    fn is_dirty(&self, slot: usize) -> bool {
+        self.dirty >> slot & 1 != 0
+    }
+
+    fn is_zero(&self, offset: i32) -> bool {
+        self.zero & zero_lane_bit(offset) != 0
+    }
+
+    /// The lane at `offset` gets a new value, not yet in a slot.
+    fn forget(&mut self, offset: i32) {
+        if let Some(slot) = self.slot_of(offset) {
+            self.slots[slot] = None;
+            self.dirty &= !(1 << slot);
+        }
+        self.forget_zero(offset);
+    }
+
+    fn forget_zero(&mut self, offset: i32) {
+        self.zero &= !zero_lane_bit(offset);
+        self.zero_unwritten &= !zero_lane_bit(offset);
+    }
+
+    /// The lane at `offset` becomes zero.
+    fn set_zero(&mut self, offset: i32) {
+        if !self.is_zero(offset) {
+            self.forget(offset);
+            self.zero |= zero_lane_bit(offset);
+            self.zero_unwritten |= zero_lane_bit(offset);
+        }
+    }
+
+    /// What a join may rely on: slots that hold the same lane on both ways in, unwritten if
+    /// either way has it so (storing a clean slot again is harmless), and lanes zero on both.
+    /// What a way in has unwritten beyond that it must store (`left_behind`).
+    fn meet(self, other: LaneState) -> LaneState {
+        let mut met = self;
+        met.dirty |= other.dirty;
+        for (slot, held) in met.slots.iter_mut().enumerate() {
+            if *held != other.slots[slot] {
+                *held = None;
+            }
+            if held.is_none() {
+                met.dirty &= !(1 << slot);
+            }
+        }
+        met.zero &= other.zero;
+        met.zero_unwritten = (self.zero_unwritten | other.zero_unwritten) & met.zero;
+        met
+    }
+
+    /// The unwritten lanes of this state that `join`, a `meet` it was part of, does not carry.
+    pub(super) fn left_behind(self, join: &LaneState) -> LaneState {
+        let mut left = self;
+        for slot in 0..VECTOR_CACHE_SLOTS {
+            if self.slots[slot] == join.slots[slot] {
+                left.dirty &= !(1 << slot);
+            }
+        }
+        left.zero_unwritten &= !join.zero;
+        left
+    }
+
+    fn all_written(&self) -> bool {
+        self.dirty == 0 && self.zero_unwritten == 0
+    }
+
+    /// Whether the slots or what is known to be zero could save the next round of a loop
+    /// anything.
+    fn holds_something(&self) -> bool {
+        self.zero != 0 || self.slots.iter().any(Option::is_some)
+    }
+
+}
+
+/// `LaneState` and the order its slots were used in.
+#[derive(Clone, Copy, Default)]
+pub(super) struct VectorCache {
+    pub lanes: LaneState,
+    last_used: [u32; VECTOR_CACHE_SLOTS],
+    clock: u32,
+}
+
+impl VectorCache {
+    pub(super) fn meet(self, other: VectorCache) -> VectorCache {
+        VectorCache {
+            lanes: self.lanes.meet(other.lanes),
+            ..self
+        }
+    }
+
+    /// Whether code generated from this state is right to enter in the state `other` once
+    /// `Gen::match_lanes` made the slots the same.
+    pub(super) fn fits(&self, other: &VectorCache) -> bool {
+        self.lanes.zero & !other.lanes.zero == 0
+    }
+
+    fn touch(&mut self, slot: usize) {
+        self.clock += 1;
+        self.last_used[slot] = self.clock;
+    }
+
+    /// The slot to give to a new lane: an empty one, else the least recently used of those
+    /// `Cpu` has too, else the least recently used of all.
+    fn victim(&self) -> usize {
+        let oldest = |dirty: bool| {
+            (0..VECTOR_CACHE_SLOTS)
+                .filter(|&slot| self.lanes.is_dirty(slot) == dirty)
+                .min_by_key(|&slot| self.last_used[slot])
+        };
+        let empty = self.lanes.slots.iter().position(Option::is_none);
+        empty
+            .or_else(|| oldest(false))
+            .or_else(|| oldest(true))
+            .unwrap()
+    }
+}
+
+/// Where code wrote a slot, for `check_lane_writes`.
+#[cfg(test)]
+pub(super) struct LaneWrite {
+    at: usize,
+    slot: usize,
+    /// How many slow paths there were: later ones carry the new value.
+    slow_paths: usize,
+}
+
+impl Gen<'_> {
+    /// Stores the unwritten lanes of `lanes` to `Cpu`. Changes nothing the generator knows, so it
+    /// also serves paths taken only sometimes. Leaves the host flags alone; clobbers
+    /// `HOST_XMM_ZERO`.
+    pub(super) fn write_back_lanes(&mut self, lanes: &LaneState) {
+        for slot in 0..VECTOR_CACHE_SLOTS {
+            if lanes.is_dirty(slot) {
+                let offset = lanes.slots[slot].expect("a dirty slot holds a lane");
+                self.a
+                    .xmm_st(mem(CPU, offset), VECTOR_CACHE_FIRST + slot as u8);
+            }
+        }
+        if lanes.zero_unwritten == 0 {
+            return;
+        }
+        self.a.xmm_op(OPCODE_PXOR, HOST_XMM_ZERO, HOST_XMM_ZERO);
+        for lane in 0..u128::BITS as i32 {
+            if lanes.zero_unwritten >> lane & 1 != 0 {
+                self.a
+                    .xmm_st(mem(CPU, XMM + XMM_SIZE * lane), HOST_XMM_ZERO);
+            }
+        }
+    }
+
+    /// Loads the slots of `lanes` from `Cpu`, after a call that clobbered them. Leaves the host
+    /// flags alone.
+    pub(super) fn reload_lanes(&mut self, lanes: &LaneState) {
+        for (slot, offset) in lanes.slots.into_iter().enumerate() {
+            if let Some(offset) = offset {
+                self.a
+                    .xmm_ld(VECTOR_CACHE_FIRST + slot as u8, mem(CPU, offset));
+            }
+        }
+    }
+
+    /// Makes `Cpu` hold every vector lane, on the way the block goes on: the slots stay.
+    pub(super) fn flush_vectors(&mut self) {
+        let lanes = self.vector_cache.lanes;
+        self.write_back_lanes(&lanes);
+        self.vector_cache.lanes.dirty = 0;
+        self.vector_cache.lanes.zero_unwritten = 0;
+    }
+
+    /// `flush_vectors`, then an empty cache: for a call that may read and write any vector
+    /// register, which every way through the instruction must make.
+    pub(super) fn forget_vector_registers(&mut self) {
+        self.flush_vectors();
+        self.vector_cache = VectorCache::default();
+    }
+
+    /// Starts instruction `index`, which uses vector registers: its operands' slots become the
+    /// most recently used, and if the operands without one need more slots than are empty or
+    /// clean, the oldest dirty ones are stored now. After this no dirty slot is reused while the
+    /// instruction reads its operands, so its slow path, whose branch may come after any of the
+    /// loads, finds the unwritten lanes of `Slow::lanes` where they were.
+    pub(super) fn make_room(&mut self, index: u32) {
+        /// xmm0 as an implicit operand, and one so that a lane is not claimed over the operands
+        /// next to it.
+        const SPARE_LANES: u32 = 2;
+        let insn = &self.insns[index as usize];
+        let lanes = if insn.evex {
+            VECTOR_LANES
+        } else if insn.vex_l {
+            2
+        } else {
+            1
+        };
+        let registers = [
+            Some(insn.reg),
+            (insn.md == MODRM_MOD_REGISTER).then_some(insn.rm),
+            (insn.vex || insn.evex).then_some(insn.vex_v),
+        ];
+        // Of the slots that are not dirty: those the operands lack, and those of clean operands.
+        let mut wanted = SPARE_LANES;
+        for register in registers.into_iter().flatten() {
+            for lane in 0..lanes {
+                let offset = vector_lane_offset(register, lane) as i32;
+                match self.vector_cache.lanes.slot_of(offset) {
+                    Some(slot) => {
+                        self.vector_cache.touch(slot);
+                        wanted += !self.vector_cache.lanes.is_dirty(slot) as u32;
+                    }
+                    None => wanted += 1,
+                }
+            }
+        }
+        let free = VECTOR_CACHE_SLOTS as u32 - self.vector_cache.lanes.dirty.count_ones();
+        for _ in free..wanted {
+            let oldest = (0..VECTOR_CACHE_SLOTS)
+                .filter(|&slot| self.vector_cache.lanes.is_dirty(slot))
+                .min_by_key(|&slot| self.vector_cache.last_used[slot]);
+            let Some(slot) = oldest else { break };
+            self.write_back_slot(slot);
+        }
+    }
+
+    fn write_back_slot(&mut self, slot: usize) {
+        let offset = self.vector_cache.lanes.slots[slot].expect("a dirty slot holds a lane");
+        self.lane_store(mem(CPU, offset), VECTOR_CACHE_FIRST + slot as u8);
+        self.vector_cache.lanes.dirty &= !(1 << slot);
+    }
+
+    /// The slot of the lane at `offset`, one taken from another lane if it has none, and whether
+    /// it holds the lane's value.
+    fn claim_slot(&mut self, offset: i32) -> (usize, bool) {
+        let held = self.vector_cache.lanes.slot_of(offset);
+        let slot = held.unwrap_or_else(|| {
+            let slot = self.vector_cache.victim();
+            // Otherwise the instruction's slow path would store the wrong lane.
+            debug_assert!(
+                !self.vector_cache.lanes.is_dirty(slot),
+                "make_room left no clean slot"
+            );
+            if self.vector_cache.lanes.is_dirty(slot) {
+                self.write_back_slot(slot);
+            }
+            self.vector_cache.lanes.slots[slot] = Some(offset);
+            slot
+        });
+        self.vector_cache.touch(slot);
+        (slot, held.is_some())
+    }
+
+    /// The host xmm register that holds the guest lane at `Cpu` offset `offset`, its cache slot
+    /// (loaded first if need be), for an operand the instruction only reads: never write it. It
+    /// stays valid until the instruction writes the lane, or has used `VECTOR_CACHE_SLOTS`
+    /// others.
+    pub(super) fn lane_source(&mut self, offset: i32) -> u8 {
+        let (slot, held) = self.claim_slot(offset);
+        let register = VECTOR_CACHE_FIRST + slot as u8;
+        if !held {
+            if self.vector_cache.lanes.is_zero(offset) {
+                self.lane_zero(register);
+            } else {
+                self.lane_load(register, mem(CPU, offset));
+            }
+        }
+        register
+    }
+
+    /// Host xmm register `x` = the guest lane at `Cpu` offset `offset`, a copy to change.
+    pub(super) fn load_lane(&mut self, x: u8, offset: i32) {
+        let source = self.lane_source(offset);
+        self.lane_copy(x, source);
+    }
+
+    /// The host register the instruction being lowered must write the new value of the guest lane
+    /// at `Cpu` offset `offset` to, all 128 bits: its cache slot, which is an operand's too if the
+    /// instruction reads the same lane. Only after the last branch to the instruction's slow path
+    /// and the last read of the lane's old value, except by the host instruction that writes it.
+    pub(super) fn lane_destination(&mut self, offset: i32) -> u8 {
+        let (slot, _) = self.claim_slot(offset);
+        self.vector_cache.lanes.forget_zero(offset);
+        self.vector_cache.lanes.dirty |= 1 << slot;
+        #[cfg(test)]
+        self.lane_writes.push(LaneWrite {
+            at: self.a.code.len(),
+            slot,
+            slow_paths: self.slows.len(),
+        });
+        VECTOR_CACHE_FIRST + slot as u8
+    }
+
+    /// The guest lane at `Cpu` offset `offset` = host xmm register `x`. `lane_destination` saves
+    /// the copy where the result can be computed in place.
+    pub(super) fn store_lane(&mut self, x: u8, offset: i32) {
+        let destination = self.lane_destination(offset);
+        self.lane_copy(destination, x);
+    }
+
+    /// The guest lane at `Cpu` offset `offset` in `Cpu`, up to date, for code that reads parts of
+    /// it with general registers.
+    pub(super) fn lane_in_memory(&mut self, offset: i32) -> Mem {
+        if let Some(slot) = self.vector_cache.lanes.slot_of(offset)
+            && self.vector_cache.lanes.is_dirty(slot)
+        {
+            self.write_back_slot(slot);
+        }
+        let zero = zero_lane_bit(offset);
+        if self.vector_cache.lanes.zero_unwritten & zero != 0 {
+            self.lane_zero(HOST_XMM_ZERO);
+            self.lane_store(mem(CPU, offset), HOST_XMM_ZERO);
+            self.vector_cache.lanes.zero_unwritten &= !zero;
+        }
+        mem(CPU, offset)
+    }
+
+    fn lane_zero(&mut self, x: u8) {
+        if self.wide {
+            self.a
+                .vex_rr(VexOp::sse2(OPCODE_PXOR), false, x, x, x);
+        } else {
+            self.a.xmm_op(OPCODE_PXOR, x, x);
+        }
+    }
+
+    /// ymm `y` = the guest lanes at `Cpu` offsets `low` and `high` (`wide` only), from their
+    /// cache slots where they have one. A miss does not fill a slot: nothing claims one, so the
+    /// slots another operand of the instruction is still reading stay put.
+    pub(super) fn load_lane_pair(&mut self, y: u8, low: i32, high: i32) {
+        debug_assert!(self.wide);
+        let slot_register = |this: &mut Self, offset: i32| {
+            let slot = this.vector_cache.lanes.slot_of(offset)?;
+            this.vector_cache.touch(slot);
+            Some(VECTOR_CACHE_FIRST + slot as u8)
+        };
+        let low_register = slot_register(self, low).unwrap_or_else(|| {
+            if self.vector_cache.lanes.is_zero(low) {
+                self.lane_zero(y);
+            } else {
+                self.lane_load(y, mem(CPU, low));
+            }
+            y
+        });
+        if self.vector_cache.lanes.is_zero(high) {
+            // VEX.128 clears the upper half.
+            self.lane_copy(y, low_register);
+        } else if let Some(held) = slot_register(self, high) {
+            self.a
+                .vex_rri(VEX_INSERTI128, true, y, low_register, held, UPPER_LANE);
+        } else {
+            let high = mem(CPU, high);
+            self.a
+                .vex_rmi(VEX_INSERTI128, true, y, low_register, high, UPPER_LANE);
+        }
+    }
+
+    /// The guest lanes at `Cpu` offsets `low` and `high` = the halves of ymm `y` (`wide` only).
+    pub(super) fn store_lane_pair(&mut self, y: u8, low: i32, high: i32) {
+        debug_assert!(self.wide);
+        self.store_lane(y, low);
+        let held = self.lane_destination(high);
+        self.a
+            .vex_rri(VEX_EXTRACTI128, true, y, 0, held, UPPER_LANE);
+    }
+
+    /// Zeroes the 128-bit lanes `from..4` of vector register `register`: every VEX or EVEX write
+    /// of a vector shorter than 512 bits clears the rest of the register.
+    pub(super) fn zero_vector_lanes(&mut self, register: u8, from: u32) {
+        for lane in from..VECTOR_LANES {
+            let offset = vector_lane_offset(register, lane) as i32;
+            self.vector_cache.lanes.set_zero(offset);
+        }
+    }
+
+    /// Whether the generator is at a branch back to the block's start, `target`, that
+    /// `vector_loop` can keep something across. Never without chaining, where one block is one
+    /// step (`--verify`).
+    pub(super) fn is_vector_loop_branch(&self, target: u64) -> bool {
+        self.addrs.chain != 0
+            && target == self.entry_rip
+            && self.vector_cache.lanes.holds_something()
+    }
+
+    /// If the block just generated branches back to its own start with vector lanes in slots,
+    /// generates it a second time from the state at that branch, for all rounds of the loop but
+    /// the first: what the first left in the slots stays there, and the state gates it passed
+    /// and the lanes it zeroed need no second look. The loop stores its registers only where it
+    /// leaves.
+    ///
+    /// The first copy is the only way in, so nothing has to establish that state but the branch
+    /// itself. Whatever leaves the generated code in the middle of the loop comes back to the
+    /// first copy.
+    pub(super) fn vector_loop(&mut self, rips: &[u64], end_rip: u64) {
+        let Some(first) = self
+            .side_exits
+            .iter()
+            .position(|exit| exit.loop_state.is_some())
+        else {
+            return;
+        };
+        let exit = self.side_exits.remove(first);
+        let state = exit.loop_state.expect("just found");
+        self.a.bind(exit.label);
+        self.vector_cache = VectorCache::default();
+        self.pending_flags = exit.flags;
+        self.flush_flags();
+        self.prepaid_insns = exit.prepaid;
+        self.pay_icount(exit.retired);
+        self.count_exit(ExitSource::Branch, exit.next, exit.target);
+        self.loop_checks(exit.lanes);
+        let start = self.a.label();
+        self.a.bind(start);
+
+        self.prepaid_insns = 0;
+        self.first_join = self.insns.len();
+        self.live = false;
+        self.take_checked_state(&state);
+        self.later_rounds = Some((start, state));
+        // The statistics count guest instructions, not copies.
+        let counted = (self.inlined, self.flag_records_skipped);
+        self.compile_body(rips, end_rip);
+        (self.inlined, self.flag_records_skipped) = counted;
+    }
+
+    /// `link_entry` for a branch back to the start that keeps `lanes` in their slots, with
+    /// `icount` just paid and in `ACC`.
+    fn loop_checks(&mut self, lanes: LaneState) {
+        let miss = self.a.label();
+        self.entry_checks(miss);
+        self.loop_misses.push((miss, lanes));
+    }
+
+    /// The taken side of a branch back to the start, `exit`, once its flag record is stored: on
+    /// to `start`, which expects `lanes`.
+    ///
+    /// Through a link slot, which `Jit::install` fills in at once, and not a plain branch:
+    /// another vCPU that writes to this code sets nothing this one looks at, but takes the
+    /// links into the block out, and the loop then leaves through the chain stub.
+    pub(super) fn next_round(&mut self, exit: &SideExit, start: Label, lanes: &LaneState) {
+        self.pay_icount(exit.retired);
+        self.loop_checks(exit.lanes);
+        self.match_lanes(&exit.lanes, lanes);
+        let start = self.a.label_offset(start).expect("bound before its loop");
+        self.link_slot(exit.target, None, Some(LinkEntry::Loop(start)));
+        self.write_back_lanes(lanes);
+        self.rip_to(OPERAND, exit.target);
+        self.count_transition(Transition::StubSamePage);
+        self.a.ld(ACC, mem(CPU, ICOUNT));
+        self.a.jmp_abs(self.addrs.chain);
+    }
+
+    /// Brings the slots and `Cpu` from the state `from` to `to`, whose zero lanes are all zero in
+    /// `from` too (`JoinState::fits`). Every value that has to move goes through `Cpu`.
+    fn match_lanes(&mut self, from: &LaneState, to: &LaneState) {
+        let mut left = *from;
+        for slot in 0..VECTOR_CACHE_SLOTS {
+            // A slot `to` has as clean must be in `Cpu`: nothing after this stores it.
+            if from.slots[slot] == to.slots[slot] && to.is_dirty(slot) {
+                left.dirty &= !(1 << slot);
+            }
+        }
+        left.zero_unwritten &= !to.zero_unwritten;
+        self.write_back_lanes(&left);
+        for (slot, &wanted) in to.slots.iter().enumerate() {
+            if let Some(offset) = wanted
+                && from.slots[slot] != wanted
+            {
+                let register = VECTOR_CACHE_FIRST + slot as u8;
+                if from.is_zero(offset) {
+                    self.lane_zero(register);
+                } else {
+                    self.a.xmm_ld(register, mem(CPU, offset));
+                }
+            }
+        }
+    }
+
+    /// Panics if a slow path stores a slot that has a later value where the path branches off:
+    /// `lane_destination` before the last branch to the instruction's slow path. The interpreter
+    /// would read, and a fault leave, the new value for the old. In the test build only, for
+    /// every block a test compiles: the wrong path itself is rarely taken.
+    #[cfg(test)]
+    pub(super) fn check_lane_writes(&self) {
+        for (index, slow) in self.slows.iter().enumerate() {
+            let Some(branch) = self.a.last_branch_to(slow.slow) else {
+                continue;
+            };
+            for write in &self.lane_writes {
+                assert!(
+                    write.slow_paths <= index
+                        || write.at > branch
+                        || !slow.lanes.is_dirty(write.slot),
+                    "the instruction at {:#x} writes the lane of slot {} before its last \
+                     branch to a slow path",
+                    slow.rip,
+                    write.slot
+                );
+            }
+        }
+    }
+}
