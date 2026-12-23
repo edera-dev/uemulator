@@ -11514,6 +11514,27 @@ mod exec_tests {
         assert_eq!(frame, (CODE_BASE + 2) | (SEL_KCODE as u64) << 32);
     }
 
+    /// There is no task switching in long mode, neither through a TSS (type 9 is a 64-bit one) nor
+    /// a task gate.
+    #[test]
+    fn task_switches_are_general_protection_faults_in_long_mode() {
+        const TYPE_TSS_AVAILABLE: u8 = 9;
+        const TYPE_TASK_GATE: u8 = 5;
+        for system_type in [TYPE_TSS_AVAILABLE, TYPE_TASK_GATE] {
+            assert_fault_changes_nothing(
+                code::LJMP_INDIRECT,
+                |h| {
+                    enter_cpl(h, 0);
+                    let descriptor = h.cpu.gdtr.base + SEL_SYSTEM as u64;
+                    h.write(descriptor + 5, &[0x80 | system_type]);
+                    h.cpu.gpr[RSI] = DATA;
+                    put_words(h, DATA, &[CODE_BASE | ((SEL_SYSTEM as u64) << 32)]);
+                },
+                gp(selector_code(SEL_SYSTEM)),
+            );
+        }
+    }
+
     #[test]
     fn far_jump_with_rex_w_still_reads_m16_32_as_amd_does() {
         let pair = run_far_jump(code::LJMP_INDIRECT_REX_W, SEL_KCODE, CODE_BASE + 3);
