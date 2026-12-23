@@ -905,7 +905,10 @@ impl Transfer {
     /// Where the next byte goes and how much room its entry has left.
     fn current(&self, mem: &GuestMem) -> Option<(u64, usize)> {
         let (address, length, _) = self.prdt.entry(self.index, mem)?;
-        Some((address + self.offset as u64, length - self.offset))
+        // The transfer's own data may have rewritten the entry it is in: one that is now shorter
+        // than what went into it is full.
+        let room = length.saturating_sub(self.offset);
+        Some((address.wrapping_add(self.offset as u64), room))
     }
 
     fn advance(&mut self, size: usize, room: usize, mem: &GuestMem) {

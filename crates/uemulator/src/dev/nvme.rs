@@ -930,9 +930,10 @@ impl Nvme {
             IO_DATASET_MANAGEMENT => return done(Status::SUCCESS),
             _ => return done(Status::INVALID_OPCODE),
         };
-        let length = match operation {
-            DiskOperation::Flush => 0,
-            _ => bytes as usize,
+        // A flush has no block address: those dwords are reserved, and nothing checked them.
+        let (offset, length) = match operation {
+            DiskOperation::Flush => (0, 0),
+            _ => (first * LBA_BYTES, bytes as usize),
         };
         let on_worker = self.disk.wants_worker(operation, length);
         let mut buffer = if on_worker {
@@ -951,7 +952,6 @@ impl Nvme {
             self.keep_scratch(buffer);
             return done(Status::DATA_TRANSFER_ERROR);
         }
-        let offset = first * LBA_BYTES;
         if on_worker {
             let command = QueuedCommand {
                 submission_queue: queue,

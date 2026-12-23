@@ -8850,7 +8850,7 @@ impl Lower for Gen<'_> {
         rip: u64,
     ) {
         let NarrowMultiply { size, signed, .. } = multiply;
-        let bits = 8 * size as u8;
+        let bits = 8 * size;
         let (factor, other, overflow) = (ACC, OPERAND, SCRATCH_C);
         match multiply.factor {
             Src::Reg(reg, high) => self.read_reg_extended(factor, reg, high, size, signed),

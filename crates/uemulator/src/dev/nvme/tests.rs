@@ -372,6 +372,7 @@ fn bad_io_commands_fail_with_their_statuses() {
     );
     assert_eq!(wrong_namespace.status, Status::INVALID_NAMESPACE);
     assert_eq!(rig.io(IO_FLUSH, 0, 1, 0, 0), Status::SUCCESS);
+    assert_eq!(rig.io(IO_FLUSH, u64::MAX, 1, 0, 0), Status::SUCCESS);
     assert_eq!(
         rig.io(IO_DATASET_MANAGEMENT, 0, 1, DATA, 0),
         Status::SUCCESS
