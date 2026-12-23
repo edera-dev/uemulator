@@ -1712,3 +1712,28 @@ fn mov_to_debug_registers_ignores_the_upper_halves_outside_64_bit_mode() {
     halted(&mut h);
     assert_eq!(h.cpu.dr[7], 0x400, "compatibility mode");
 }
+
+/// A string input whose store faults must not have read the port: a device that hands out its
+/// data once (an IDE data register, a UART) would lose it.
+#[test]
+fn a_faulting_string_input_leaves_the_device_alone() {
+    const PIT_CHANNEL_0: u16 = 0x40;
+    const PIT_COMMAND: u16 = 0x43;
+    const COUNT_HIGH: u32 = 0x12;
+    let mut h = Harness::new(&[0x6c, HLT]);
+    let now = h.cpu.now_ns();
+    {
+        let mut devices = h.cpu.dev.lock();
+        // Channel 0, low then high byte, mode 2; then latch the count.
+        devices.io_out(PIT_COMMAND, 1, 0x34, now);
+        devices.io_out(PIT_CHANNEL_0, 1, 0xff, now);
+        devices.io_out(PIT_CHANNEL_0, 1, COUNT_HIGH, now);
+        devices.io_out(PIT_COMMAND, 1, 0, now);
+    }
+    h.cpu.gpr[RDX] = PIT_CHANNEL_0 as u64;
+    h.cpu.gpr[RDI] = 0x40_0000_0000;
+    assert_eq!(prot_fault(&mut h), (14, Some(2)));
+    let mut devices = h.cpu.dev.lock();
+    devices.io_in(PIT_CHANNEL_0, 1, now);
+    assert_eq!(devices.io_in(PIT_CHANNEL_0, 1, now), COUNT_HIGH);
+}
