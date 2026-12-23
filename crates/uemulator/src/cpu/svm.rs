@@ -2281,8 +2281,12 @@ impl Cpu {
     fn svm_checks_before_intercept(&mut self, i: &Insn) -> ExecResult<()> {
         let reg = (i.reg & 7) as u32;
         match i.op {
-            // hlt, invd, wbinvd, wrmsr, rdmsr, clts, mov to and from CR and DR
-            0xf4 | 0x108 | 0x109 | 0x130 | 0x132 | 0x106 | 0x120..=0x123 => self.need_cpl0(),
+            // hlt, invd, wbinvd, wrmsr, rdmsr, clts, mov to and from CR; mov to and from DR
+            0xf4 | 0x108 | 0x109 | 0x130 | 0x132 | 0x106 | 0x120 | 0x122 => self.need_cpl0(),
+            0x121 | 0x123 => {
+                self.need_cpl0()?;
+                self.checked_debug_register(i).map(|_| ())
+            }
             0x131 => self.time_stamp_check(),
             0x133 => self.performance_counter_check(),
             0xe4..=0xe7 | 0xec..=0xef | 0x6c..=0x6f => {
@@ -5640,6 +5644,40 @@ mod tests {
         run(&mut h);
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_EXCEPTION + 4);
         assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE);
+    }
+
+    /// APM Vol. 2 table 15-7: a DR move's exceptions come before its intercept. Without that a
+    /// hypervisor that performs the move for the guest skips the guest's own general detect.
+    #[test]
+    fn a_debug_register_moves_faults_come_before_its_intercept() {
+        const CR4_DE: u64 = 1 << 3;
+        const GENERAL_DETECT: u64 = 1 << 13;
+        const READ_DR6: [u8; 3] = [0x0f, 0x21, 0xf0];
+        const WRITE_DR7: [u8; 3] = [0x0f, 0x23, 0xf8];
+        const READ_DR4: [u8; 3] = [0x0f, 0x21, 0xe0];
+        let exit_of = |code: &[u8], dr7: u64, cr4: u64, rax: u64| {
+            let mut h = rig(code);
+            put(&mut h, VMCB_INTERCEPT_DR, 4, 0xffff_ffff);
+            put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 0xffff_ffff);
+            put(&mut h, SAVE_DR7, 8, dr7 | 1 << 10);
+            put(&mut h, SAVE_RAX, 8, rax);
+            let guest_cr4 = get(&h, SAVE_CR4, 8);
+            put(&mut h, SAVE_CR4, 8, guest_cr4 | cr4);
+            run(&mut h);
+            get(&h, VMCB_EXITCODE, 8)
+        };
+        assert_eq!(exit_of(&READ_DR6, 0, 0, 0), VMEXIT_DR_READ + 6);
+        assert_eq!(
+            exit_of(&READ_DR6, GENERAL_DETECT, 0, 0),
+            VMEXIT_EXCEPTION + 1
+        );
+        assert_eq!(
+            exit_of(&WRITE_DR7, GENERAL_DETECT, 0, 0),
+            VMEXIT_EXCEPTION + 1
+        );
+        assert_eq!(exit_of(&WRITE_DR7, 0, 0, 1 << 32), VMEXIT_EXCEPTION + 13);
+        assert_eq!(exit_of(&READ_DR4, 0, 0, 0), VMEXIT_DR_READ + 4);
+        assert_eq!(exit_of(&READ_DR4, 0, CR4_DE, 0), VMEXIT_EXCEPTION + 6);
     }
 
     #[test]
