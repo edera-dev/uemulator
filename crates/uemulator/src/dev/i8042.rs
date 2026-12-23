@@ -162,6 +162,9 @@ pub(crate) const MOUSE_BUTTON_MIDDLE: u8 = 1 << 2;
 /// Bytes a device will hold for the guest before it drops input: a key press is at most six
 /// bytes (Pause), so this is several dozen keys of slack.
 const DEVICE_QUEUE_LIMIT: usize = 256;
+/// The same for answers to commands: more, so that a queue full of input still takes them, but not
+/// without end for a guest that sends commands and reads nothing.
+const REPLY_QUEUE_LIMIT: usize = 2 * DEVICE_QUEUE_LIMIT;
 
 /// Prefix of the keys the AT keyboard added (cursor block, right Ctrl and Alt...).
 const EXTENDED_PREFIX: u8 = 0xe0;
@@ -788,7 +791,7 @@ impl I8042 {
     }
 
     fn reply(&mut self, byte: u8) {
-        self.controller_queue.push_back(byte);
+        self.push(Source::Controller, &[byte]);
     }
 
     fn push(&mut self, source: Source, bytes: &[u8]) {
@@ -797,7 +800,9 @@ impl I8042 {
             Source::Keyboard => &mut self.keyboard_queue,
             Source::Mouse => &mut self.mouse_queue,
         };
-        queue.extend(bytes);
+        if queue.len() + bytes.len() <= REPLY_QUEUE_LIMIT {
+            queue.extend(bytes);
+        }
     }
 
     /// Moves the next waiting byte into an empty output buffer.
@@ -1136,5 +1141,24 @@ mod tests {
         let bytes = read_all(&mut controller);
         assert_eq!(bytes.len(), 6);
         assert_eq!(bytes[1] as i8 as i32 + bytes[4] as i8 as i32 + 256, 300);
+    }
+
+    /// A guest that sends commands and never reads the replies must not grow host memory.
+    #[test]
+    fn replies_nobody_reads_are_bounded() {
+        let mut controller = I8042::new();
+        for _ in 0..10_000 {
+            controller.write(STATUS_COMMAND_PORT, CMD_READ_COMMAND_BYTE);
+            controller.write(DATA_PORT, KEYBOARD_IDENTIFY);
+            controller.write(STATUS_COMMAND_PORT, CMD_WRITE_TO_AUX);
+            controller.write(DATA_PORT, MOUSE_IDENTIFY);
+        }
+        for queue in [
+            &controller.controller_queue,
+            &controller.keyboard_queue,
+            &controller.mouse_queue,
+        ] {
+            assert!(queue.len() <= 2 * DEVICE_QUEUE_LIMIT, "{}", queue.len());
+        }
     }
 }

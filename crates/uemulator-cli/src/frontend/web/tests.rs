@@ -70,6 +70,24 @@ fn a_closed_connection_is_no_request_and_a_cut_one_is_an_error() {
     assert!(read_request(&mut Cursor::new(endless.as_bytes())).is_err());
 }
 
+/// Any local program can connect: a line that never ends must not be read into memory whole.
+#[test]
+fn a_request_line_without_an_end_is_cut_off_at_the_head_limit() {
+    struct Endless {
+        read: usize,
+    }
+    impl std::io::Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(self.read < 4 * MAX_REQUEST_HEAD, "read without a limit");
+            buf.fill(b'a');
+            self.read += buf.len();
+            Ok(buf.len())
+        }
+    }
+    let mut client = std::io::BufReader::new(Endless { read: 0 });
+    assert!(read_request(&mut client).is_err());
+}
+
 #[test]
 fn the_page_the_screenshot_and_the_socket_are_the_only_routes() {
     assert_eq!(

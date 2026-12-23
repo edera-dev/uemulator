@@ -22,6 +22,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 /// the worker instead, so a guest cannot make the host hold a copy of every ring's worth of
 /// maximal writes.
 const MAX_QUEUED_BYTES: usize = 64 << 20;
+/// The same for jobs without data: nothing else bounds the flushes of a guest that reuses its
+/// descriptors without waiting for the completions.
+const MAX_QUEUED_JOBS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiskOperation {
@@ -150,7 +153,9 @@ impl<T: Send + 'static> DiskPort<T> {
         if operation != DiskOperation::Flush && self.outstanding == 0 {
             return false;
         }
-        if self.queued_bytes.saturating_add(bytes) > MAX_QUEUED_BYTES {
+        if self.queued_bytes.saturating_add(bytes) > MAX_QUEUED_BYTES
+            || self.outstanding + self.finished.len() >= MAX_QUEUED_JOBS
+        {
             self.settle();
             return false;
         }
@@ -464,6 +469,30 @@ pub(crate) mod tests {
         );
         assert_eq!(*rig.log.lock().unwrap(), [DiskOperation::Flush]);
         assert!(rig.port.take_finished().is_some(), "still to be completed");
+    }
+
+    #[test]
+    fn a_guest_that_keeps_flushing_does_not_grow_the_queue_without_bound() {
+        const FLUSHES: usize = 5000;
+        const PLENTY: usize = 2048;
+        let mut rig = rig();
+        let mut waiting = 0;
+        for request in 0..FLUSHES {
+            rig.gate.send(()).unwrap();
+            if rig.port.wants_worker(DiskOperation::Flush, 0) {
+                rig.port.submit(DiskJob::new(
+                    DiskOperation::Flush,
+                    0,
+                    Vec::new(),
+                    request as u32,
+                ));
+                waiting += 1;
+            }
+        }
+        assert!(waiting < PLENTY, "{waiting} jobs waiting");
+        rig.port.settle();
+        let taken = core::iter::from_fn(|| rig.port.take_finished()).count();
+        assert_eq!(taken, waiting);
     }
 
     #[test]
