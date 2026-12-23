@@ -314,7 +314,7 @@ impl Cpu {
                 // its own.
                 self.cr2 = cr2;
                 self.drop_vmexit_request();
-                self.check_push(size)?;
+                self.check_push(size, 1)?;
                 self.shadow_stack_call(value)?
             }
         };
@@ -323,12 +323,13 @@ impl Cpu {
         Ok(())
     }
 
-    /// The fault a push of `size` bytes would raise.
-    fn check_push(&mut self, size: u8) -> ExecResult<()> {
+    /// The fault the `count`th of several pushes of `size` bytes would raise.
+    pub(super) fn check_push(&mut self, size: u8, count: u64) -> ExecResult<()> {
+        let pushed = size as u64 * count;
         let linear = if self.is_long64() {
-            self.gpr[GPR_RSP].wrapping_sub(size as u64)
+            self.gpr[GPR_RSP].wrapping_sub(pushed)
         } else {
-            let sp = self.stack_pointer().wrapping_sub(size as u64) & self.stack_mask();
+            let sp = self.stack_pointer().wrapping_sub(pushed) & self.stack_mask();
             self.stack_linear(sp, size, true)?
         };
         self.check_stack_store(linear, size)
