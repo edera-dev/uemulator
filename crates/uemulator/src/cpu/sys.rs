@@ -2731,6 +2731,29 @@ mod sys_tests {
             assert_eq!(h.cpu.rip, CODE_BASE + 7);
         }
 
+        /// An interrupt taken right after popf cleared AC, before the next step.
+        #[test]
+        fn a_cached_user_page_translation_cannot_outlive_ac_for_an_interrupt_frame() {
+            const VECTOR: u8 = 0x40;
+            // stac; mov rax,[rsi]; hlt
+            const STAC_LOAD_HLT: &[u8] = &[0x0f, 0x01, 0xcb, 0x48, 0x8b, 0x06, 0xf4];
+            for hardware in [true, false] {
+                let (mut h, stop) = run_with(STAC_LOAD_HLT, smap_kernel);
+                assert_eq!(stop, Stop::Halted);
+                assert_eq!(supervisor_slot(&h, DATA).tag_r, DATA);
+                h.cpu.eflags &= !AC_BIT;
+                // With no IDT nothing is delivered, but the entry must be gone before a push
+                // could be.
+                h.cpu.idtr.limit = 0;
+                let _ = if hardware {
+                    h.cpu.deliver_hardware_interrupt(VECTOR)
+                } else {
+                    h.cpu.deliver_event(crate::cpu::NMI_VECTOR, None, false)
+                };
+                assert_ne!(supervisor_slot(&h, DATA).tag_r, DATA);
+            }
+        }
+
         #[test]
         fn stac_and_clac_are_ud_outside_cpl0() {
             for code in [STAC, CLAC] {
