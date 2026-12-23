@@ -152,6 +152,8 @@ struct Config {
     /// Runs as an SVM guest whose nested pages miss rights (`guest.rs`).
     guest: bool,
     /// Only the JIT's machine is a guest, which must make no difference.
+    /// One it may make, so rare that nothing looks for it: a `rep stos` that has overwritten
+    /// itself is fetched again after a #VMEXIT, and without one runs to its end.
     transparent: bool,
     /// `system` programs also return and call with the frames of `system::far_transfer`.
     far_transfers: bool,
