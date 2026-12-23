@@ -2566,14 +2566,14 @@ pub(crate) mod fuzz_support {
     /// The instructions `Cpu::enter_guest_as_it_is` intercepts, all with a `next_rip`.
     const INTERCEPTS: u32 =
         INTERCEPT_RDTSC | INTERCEPT_PUSHF | INTERCEPT_POPF | INTERCEPT_CPUID | INTERCEPT_PAUSE;
-    /// Those of SVM itself, which code that changed itself can come to have.
+    /// Those of SVM itself, which code that changed itself can come to have. Not skinit, #UD
+    /// without the intercept: its CPL check comes before that and would make it #GP.
     const SVM_INTERCEPTS: u32 = INTERCEPT_VMRUN
         | INTERCEPT_VMMCALL
         | INTERCEPT_VMLOAD
         | INTERCEPT_VMSAVE
         | INTERCEPT_STGI
-        | INTERCEPT_CLGI
-        | INTERCEPT_SKINIT;
+        | INTERCEPT_CLGI;
     /// In `VMCB_INTERCEPT5`, the upper half of the same quadword.
     const BROADCAST_INTERCEPTS: u32 = INTERCEPT_INVLPGB | INTERCEPT_TLBSYNC;
 
