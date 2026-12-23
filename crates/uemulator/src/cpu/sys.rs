@@ -1343,8 +1343,8 @@ impl Cpu {
                     4 => self.read(addr.wrapping_add(2), 4)?,
                     _ => self.read(addr.wrapping_add(2), 4)? & TABLE_BASE_24_MASK,
                 };
-                // As AMD's manual (APM vol. 3, LGDT and LIDT) and KVM have it; the SDM only names
-                // a non-canonical memory operand.
+                // APM vol. 2, Table 8-6, and KVM (`em_lgdt_lidt`), whose error code is 0; the SDM
+                // only names a non-canonical memory operand.
                 if !is_canonical(base) {
                     return Err(Exception::general_protection(0));
                 }
@@ -2782,7 +2782,7 @@ mod sys_tests {
             assert_eq!(h.cpu.rip, CODE_BASE + 7);
         }
 
-        /// #GP(0), as in AMD's manual (APM vol. 3, LGDT and LIDT) and KVM.
+        /// #GP(0), as in APM vol. 2, Table 8-6, and KVM.
         #[test]
         fn a_non_canonical_table_base_does_not_load() {
             const NON_CANONICAL: u64 = 1 << 63;
