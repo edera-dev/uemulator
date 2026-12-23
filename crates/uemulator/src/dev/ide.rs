@@ -91,6 +91,8 @@ enum Media {
 struct IdeDrive {
     disk: Disk,
     media: Media,
+    /// Among the disks, or among the CD-ROMs.
+    index: usize,
     /// READ/WRITE MULTIPLE's block size (SET MULTIPLE; 0 refuses them). Reset makes it the
     /// largest, as QEMU does: some BIOSes and drivers use READ MULTIPLE without setting it.
     multiple_sectors: u16,
@@ -131,6 +133,9 @@ struct Channel {
     /// The line level as last driven, so a change is reported once.
     line_high: bool,
     transfer: Transfer,
+    /// The device `transfer` belongs to. The guest may select the other one in the middle of it, or
+    /// one that is not there; the data register is then that device's, which has nothing to move.
+    transfer_device: usize,
     buffer: Vec<u8>,
     position: usize,
     /// Of an ATA or ATAPI read or write: the next sector, and how many are left after the block
@@ -162,6 +167,7 @@ impl Channel {
             interrupt_pending: false,
             line_high: false,
             transfer: Transfer::None,
+            transfer_device: 0,
             buffer: Vec::new(),
             position: 0,
             next_sector: 0,
@@ -359,6 +365,7 @@ impl Channel {
         let atapi = drive.is_atapi();
         // A new command ends whatever transfer the last one left.
         self.end_transfer();
+        self.transfer_device = self.selected();
         if atapi {
             self.atapi_ata_command(command);
             return;
@@ -366,7 +373,12 @@ impl Channel {
         match command {
             CMD_IDENTIFY => {
                 let drive = self.drive().unwrap();
-                let data = identify_disk(drive.sectors(), drive.multiple_sectors, Link::Parallel);
+                let data = identify_disk(
+                    drive.sectors(),
+                    drive.multiple_sectors,
+                    drive.index,
+                    Link::Parallel,
+                );
                 self.start_buffered(Transfer::Identify, data);
             }
             CMD_READ_SECTORS | CMD_READ_SECTORS_NO_RETRY => {
@@ -454,7 +466,7 @@ impl Channel {
     fn atapi_ata_command(&mut self, command: u8) {
         match command {
             CMD_IDENTIFY_PACKET => {
-                let data = identify_packet_device(Link::Parallel);
+                let data = identify_packet_device(self.drive().unwrap().index, Link::Parallel);
                 self.start_buffered(Transfer::Identify, data);
             }
             CMD_PACKET => {
@@ -603,7 +615,7 @@ impl Channel {
         if !matches!(
             self.transfer,
             Transfer::AtaRead | Transfer::AtapiRead | Transfer::AtapiBuffered | Transfer::Identify
-        ) || self.drive().is_none()
+        ) || self.selected() != self.transfer_device
         {
             return FLOATING_BUS;
         }
@@ -628,7 +640,9 @@ impl Channel {
     }
 
     fn write_data(&mut self, bytes: usize, value: u32) {
-        if !matches!(self.transfer, Transfer::AtaWrite | Transfer::Packet) {
+        if !matches!(self.transfer, Transfer::AtaWrite | Transfer::Packet)
+            || self.selected() != self.transfer_device
+        {
             return;
         }
         for index in 0..bytes {
@@ -826,17 +840,20 @@ impl Ide {
         let attached = disks
             .into_iter()
             .zip(disk_positions)
-            .map(|(disk, position)| (disk, Media::Disk, position))
+            .enumerate()
+            .map(|(index, (disk, position))| (disk, Media::Disk, index, position))
             .chain(
                 cdroms
                     .into_iter()
                     .zip(cdrom_positions)
-                    .map(|(disk, position)| (disk, Media::Cdrom, position)),
+                    .enumerate()
+                    .map(|(index, (disk, position))| (disk, Media::Cdrom, index, position)),
             );
-        for (disk, media, position) in attached {
+        for (disk, media, index, position) in attached {
             drives[position.channel][position.device] = Some(IdeDrive {
                 disk,
                 media,
+                index,
                 multiple_sectors: MAX_MULTIPLE_SECTORS,
                 sense: (0, 0),
             });

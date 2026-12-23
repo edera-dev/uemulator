@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::handoff::{Handoff, RAM_USABLE};
 use crate::memory_map::{MemoryMap, PAGE_SIZE};
+use crate::runtime_arena::{Bump, RUNTIME_ARENA_BYTES};
 use crate::sync::Global;
 use crate::uefi::memory_attribute::{RUNTIME, UNCACHEABLE, WRITE_BACK};
 use crate::uefi::memory_type::*;
@@ -54,11 +55,10 @@ static POOLS: Global<Pools> = Global::new(Pools {
 });
 
 static RUNTIME_MODE: AtomicBool = AtomicBool::new(false);
-const RUNTIME_ARENA_BYTES: usize = 1 << 20;
 #[repr(align(4096))]
 struct Arena([u8; RUNTIME_ARENA_BYTES]);
 static RUNTIME_ARENA: Global<Arena> = Global::new(Arena([0; RUNTIME_ARENA_BYTES]));
-static RUNTIME_USED: AtomicUsize = AtomicUsize::new(0);
+static RUNTIME_BUMP: Global<Bump> = Global::new(Bump::new());
 
 /// Heap for the few allocations made before the memory map exists (parsing the handoff page
 /// allocates). Bump-only; its pointers are recognised by address and never freed.
@@ -245,7 +245,7 @@ pub fn publish_attributes_table() {
 
 pub fn enter_runtime_mode() {
     RUNTIME_MODE.store(true, Ordering::SeqCst);
-    RUNTIME_USED.store(0, Ordering::SeqCst);
+    RUNTIME_BUMP.get().rewind();
 }
 
 pub fn in_runtime_mode() -> bool {
@@ -256,7 +256,7 @@ pub fn in_runtime_mode() -> bool {
 /// call allocated is dead, because the services are not re-entrant.
 pub fn rewind_runtime_arena() {
     if in_runtime_mode() {
-        RUNTIME_USED.store(0, Ordering::SeqCst);
+        RUNTIME_BUMP.get().rewind();
     }
 }
 
@@ -499,18 +499,12 @@ unsafe impl GlobalAlloc for Heap {
             return unsafe { arena.0.as_mut_ptr().add(start) };
         }
         if in_runtime_mode() {
-            let arena = RUNTIME_ARENA.get();
-            let align = layout.align().max(POOL_ALIGNMENT);
-            let start = round_up(
-                RUNTIME_USED.load(Ordering::SeqCst) + arena.0.as_ptr() as usize,
-                align,
-            ) - arena.0.as_ptr() as usize;
-            let end = start + layout.size();
-            if end > RUNTIME_ARENA_BYTES {
-                return ptr::null_mut();
-            }
-            RUNTIME_USED.store(end, Ordering::SeqCst);
-            return unsafe { arena.0.as_mut_ptr().add(start) };
+            let base = RUNTIME_ARENA.get().0.as_mut_ptr();
+            let layout = layout.align_to(POOL_ALIGNMENT).unwrap_or(layout);
+            return match RUNTIME_BUMP.get().allocate(base as usize, layout) {
+                Some(address) => address as *mut u8,
+                None => ptr::null_mut(),
+            };
         }
         if layout.align() > POOL_ALIGNMENT {
             return match allocate_zeroed_pages(
@@ -526,7 +520,12 @@ unsafe impl GlobalAlloc for Heap {
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         let bootstrap = BOOTSTRAP.get().0.as_ptr_range();
-        if in_runtime_mode() || bootstrap.contains(&(pointer as *const u8)) {
+        if in_runtime_mode() {
+            let base = RUNTIME_ARENA.get().0.as_ptr() as usize;
+            (RUNTIME_BUMP.get()).release(base, pointer as usize, layout.size());
+            return;
+        }
+        if bootstrap.contains(&(pointer as *const u8)) {
             return;
         }
         if layout.align() > POOL_ALIGNMENT {

@@ -249,6 +249,18 @@ On aarch64 whether a shadow stack is in use is part of a block's key (`SHADOW_ST
 
 The shadow-stack access goes through the soft TLB: a shadow-stack page of the TLB half's privilege, RAM-backed and without translated code, gets the tag `page | TLB_TAG_SHADOW_STACK`, filled by `Cpu::shadow_stack_translate`. Ordinary stores compare with the page-aligned address and always miss it, so they still walk into the #PF a read-only page gives; the inline probe adds the bit before comparing. A miss, or a return address the shadow stack does not hold, runs the whole instruction again in the interpreter (`SlowAccess::ExecAndLeave`) and leaves the block at the target it set: the interpreter walks, faults (#PF with the shadow-stack bit) or raises #CP. That is correct only because the inline code commits nothing before it: the shadow-stack part sits after the ordinary stack access and before rsp and SSP are written. `call` to the next instruction (displacement 0) does not touch the shadow stack, as the architecture says. The differential cases are `cpu/cet_tests.rs`, module `jit`.
 
+## Counting what generated code costs (`jit-profile`)
+
+A build with `--features jit-profile` counts how often each guest instruction's code and each out-of-line path runs, and `--debug` prints it for `hack/perf/jit/expansion.py` (`jit/profile.rs`). On aarch64 `emit.rs` drives `BlockProfile` itself. On x86-64 and WebAssembly the assemblers do (`Asm` in `x64.rs`, `Code` in `wasm_encode.rs`, over `jit/recorder.rs`), and the calls do nothing without the feature, so a generator needs no `cfg`:
+
+- `count_from(insn, tail)` starts the code of a guest instruction or of a path of its own (`"slow path"`, `"side exit"`). Give a new out-of-line path one, just after its label is bound.
+- `count_arm(tail)` and `resume_count` bracket code in the middle of an instruction that usually does not run: a wasm slow path sits in an `else` or an `if`, and its size would otherwise count every time.
+- `enter_role` and `leave_role` say what the code between them is for. A return between the two needs a `leave_role` too.
+
+A count is per stretch of code, not per host instruction: what a stretch jumps over inside itself counts as run unless it is an arm. The x86-64 carry rebuild before an `inc` or `dec` is such a case, and reads higher than what executes.
+
+Host instructions are split after the fact: x86-64 code by the guest decoder, wasm by `wasm_encode::measure_operator`. A wasm operator that function does not know panics the profile build; add it there. Wasm counts are operators, not host instructions, and leave out `block`, `loop`, `else` and `end`.
+
 ## Fallback behavior
 
 Any instruction the JIT cannot lower → a call to `helper_exec`, which runs the interpreter on it, so coverage grows incrementally; the differential harness (08) reports inlined against total instructions (`stats.inlined`).
