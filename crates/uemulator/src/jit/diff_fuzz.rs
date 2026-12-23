@@ -34,6 +34,7 @@ use crate::cpu::{SEG_FS, SEG_GS};
 use crate::testkit::*;
 use std::collections::VecDeque;
 
+mod guest;
 mod memory;
 #[cfg(all(target_arch = "x86_64", unix))]
 mod native;
@@ -146,11 +147,17 @@ struct Config {
     /// Runs of accesses through rsp and pointers to pages that share a TLB slot, with changes to
     /// the pages in between (`memory.rs`).
     memory: bool,
+    /// Runs as an SVM guest whose nested pages miss rights (`guest.rs`).
+    guest: bool,
+    /// Only the JIT's machine is a guest, which must make no difference.
+    transparent: bool,
+    /// `system` programs also return and call with the frames of `system::far_transfer`.
+    far_transfers: bool,
 }
 
 /// A (configuration, seed) names a program in reports: add configurations at the end, and draw
 /// nothing more from the random numbers of the ones there are.
-const CONFIGS: [Config; 32] = {
+const CONFIGS: [Config; 44] = {
     const PLAIN: Config = Config {
         legacy: false,
         smap: false,
@@ -168,6 +175,9 @@ const CONFIGS: [Config; 32] = {
         system: false,
         rare_forms: false,
         memory: false,
+        guest: false,
+        transparent: false,
+        far_transfers: false,
     };
     [
         PLAIN,
@@ -350,6 +360,95 @@ const CONFIGS: [Config; 32] = {
             devices: true,
             vectors: true,
             ordered: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            memory: true,
+            vectors: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            shapes: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            legacy: true,
+            shapes: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            shadow_stack: true,
+            shapes: true,
+            smap: true,
+            ..PLAIN
+        },
+        Config {
+            far_transfers: true,
+            system: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            far_transfers: true,
+            system: true,
+            shapes: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            system: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            system: true,
+            memory: true,
+            shapes: true,
+            vectors: true,
+            far_transfers: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            transparent: true,
+            system: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            transparent: true,
+            memory: true,
+            shadow_stack: true,
+            smap: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            transparent: true,
+            legacy: true,
+            shapes: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            transparent: true,
+            system: true,
+            memory: true,
+            shapes: true,
+            vectors: true,
+            far_transfers: true,
             ..PLAIN
         },
     ]
@@ -1302,6 +1401,13 @@ impl Generator<'_> {
             // Whole pages, for the copies over several of them.
             _ => self.rng.below(5) * PAGE / if opcode & 1 == 0 { 1 } else { 8 },
         } as u32;
+        // `Config::transparent` counts instructions, and one more for each part the interpreter does
+        // a long one in; an exit moves where those end.
+        let count = if self.config.transparent && self.config.legacy {
+            count.min(PAGE as u32)
+        } else {
+            count
+        };
         code.push(0xb9);
         code.extend(count.to_le_bytes());
         if self.chance(15) {
@@ -1949,6 +2055,10 @@ struct Machine {
     table: u64,
     /// `Cpu::cr3` of every round.
     page_tables: u64,
+    /// The descriptor tables and handlers of `system.rs`, for every round.
+    system_image: Vec<u8>,
+    /// The end of the last `int n` or `int3` delivered.
+    after_interrupt: u64,
 }
 
 impl Machine {
@@ -1975,9 +2085,14 @@ impl Machine {
             harness,
             table,
             page_tables,
+            system_image: Vec::new(),
+            after_interrupt: 0,
         };
         if config.system {
             machine.install_system(config);
+        }
+        if config.guest {
+            machine.install_guest();
         }
         let mut rng = Rng(seed | 1);
         for page in 0..WINDOW_PAGES {
@@ -2274,6 +2389,9 @@ struct Lockstep {
     /// The registers the last round began with.
     round_start: String,
     describe_rounds: bool,
+    /// An exit the harness has no answer to (`Machine::handle_exit`) ended `Config::transparent`'s
+    /// comparison for this program.
+    gave_up: bool,
     coverage: Coverage,
 }
 
@@ -2288,6 +2406,9 @@ struct Coverage {
     protection_faults: u64,
     invalid_opcodes: u64,
     other_faults: u64,
+    vm_exits: u64,
+    /// Of `vm_exits`, those from the middle of an event's delivery.
+    delivery_exits: u64,
     instructions: u64,
 }
 
@@ -2320,6 +2441,7 @@ impl Lockstep {
             jit,
             round_start: String::new(),
             describe_rounds: false,
+            gave_up: false,
             coverage: Coverage::default(),
         })
     }
@@ -2352,6 +2474,9 @@ impl Lockstep {
             ("page table", table, PAGE),
             ("code", slot_address, CODE_SLOT_BYTES),
         ];
+        if self.config.guest && !self.config.transparent {
+            ranges.extend(guest::CHANGING_MEMORY);
+        }
         if self.config.system {
             ranges.extend(system::changing_memory(slot_address));
             let (ours, oracle) = (
@@ -2378,10 +2503,22 @@ impl Lockstep {
     }
 
     /// Interrupts both; `Some` if the round is over, with the difference if there is one.
-    fn interrupt(&mut self, vector: u8, software: bool) -> Option<Option<String>> {
-        let ends = self
+    fn interrupt(
+        &mut self,
+        vector: u8,
+        software: bool,
+        slot_address: u64,
+        rng: &mut Rng,
+    ) -> Option<Option<String>> {
+        let mut ends = self
             .both()
             .map(|machine| machine.interrupt(vector, software));
+        if self.config.transparent && !self.settle(slot_address, rng) {
+            if self.gave_up {
+                return Some(None);
+            }
+            ends[1] = Some(guest::TRIPLE_FAULT.into());
+        }
         let [oracle, ours] = &ends;
         if ours != oracle {
             return Some(Some(format!(
@@ -2403,6 +2540,11 @@ impl Lockstep {
         let config = self.config;
         let mut rng = Rng(plan.seed ^ 0xc3c3_3c3c | 1);
         rng.next();
+        if config.guest {
+            for machine in self.both() {
+                machine.leave_guest();
+            }
+        }
         if plan.index != 0 && rng.below(5) == 0 {
             let page = rng.below(WINDOW_PAGES);
             let frame = rng.below(WINDOW_PAGES - SHADOW_PAGES);
@@ -2434,6 +2576,12 @@ impl Lockstep {
                 machine.write_code(slot_address + offset + system::TWIN_DISTANCE, twin);
             }
             machine.begin_round(config, roles, base, plan.seed);
+            if config.guest && !config.transparent {
+                machine.enter_guest(config, slot_address, plan.seed);
+            }
+        }
+        if config.transparent {
+            self.jit.enter_guest(config, slot_address, plan.seed);
         }
         self.round_start = if self.describe_rounds {
             self.interpreter.harness.cpu.dump_regs()
@@ -2453,7 +2601,10 @@ impl Lockstep {
                 ROUND_BUDGET - used
             };
             let from = self.interpreter.harness.cpu.rip;
-            let stop = self.jit.harness.run(budget);
+            let stop = self.run_jit(slot_address, budget, &mut rng);
+            if self.gave_up {
+                return None;
+            }
             let retired = self
                 .jit
                 .harness
@@ -2506,13 +2657,27 @@ impl Lockstep {
                 starts.contains(&(at as usize))
             };
             match stop {
+                Stop::Halted if config.guest && !self.jit.harness.cpu.runs_guest() => {
+                    let seed = rng.next();
+                    let coverage = &mut self.coverage;
+                    let entered =
+                        self.interpreter
+                            .handle_exit(config, slot_address, seed, coverage);
+                    let ours = &mut Coverage::default();
+                    if self.jit.handle_exit(config, slot_address, seed, ours) != entered {
+                        return Some("only one guest was shut down".into());
+                    }
+                    if !entered {
+                        break;
+                    }
+                }
                 Stop::Halted | Stop::Exit(_) => break,
                 Stop::Fault {
                     vector,
                     software: true,
                     ..
                 } if config.system => {
-                    if let Some(end) = self.interrupt(vector, true) {
+                    if let Some(end) = self.interrupt(vector, true, slot_address, &mut rng) {
                         return end;
                     }
                 }
@@ -2520,7 +2685,7 @@ impl Lockstep {
                 Stop::Limit if config.system && in_program(&self.interpreter) => {
                     if rng.below(2) == 0 {
                         let vector = system::random_interrupt(&mut rng);
-                        if let Some(end) = self.interrupt(vector, false) {
+                        if let Some(end) = self.interrupt(vector, false, slot_address, &mut rng) {
                             return end;
                         }
                     }
@@ -2530,6 +2695,23 @@ impl Lockstep {
                     vector: VECTOR_DEBUG,
                     ..
                 } => break,
+                Stop::Fault {
+                    vector, error_code, ..
+                } if config.guest && config.system && rng.below(3) == 0 => {
+                    let mut ends = self.both().map(|machine| machine.fault(vector, error_code));
+                    if config.transparent && !self.settle(slot_address, &mut rng) {
+                        if self.gave_up {
+                            return None;
+                        }
+                        ends[1] = Some(guest::TRIPLE_FAULT.into());
+                    }
+                    if ends[0] != ends[1] {
+                        return Some(format!("fault {vector:#x}: interpreter and jit {ends:?}"));
+                    }
+                    if ends[0].is_some() {
+                        break;
+                    }
+                }
                 Stop::Fault { .. } => {
                     let at = self.interpreter.harness.cpu.rip.wrapping_sub(base);
                     let next = starts.iter().find(|&&start| start as u64 > at);
@@ -2540,7 +2722,9 @@ impl Lockstep {
                             }
                             if config.system && rng.below(4) == 0 {
                                 let vector = system::random_interrupt(&mut rng);
-                                if let Some(end) = self.interrupt(vector, false) {
+                                if let Some(end) =
+                                    self.interrupt(vector, false, slot_address, &mut rng)
+                                {
                                     return end;
                                 }
                             }
@@ -2651,6 +2835,7 @@ impl Case {
         for machine in lockstep.both() {
             machine.fill_window(self.seed);
         }
+        lockstep.gave_up = false;
         rounds.iter().find_map(|&index| {
             let plan = RoundPlan {
                 index,
@@ -2660,7 +2845,21 @@ impl Case {
                     .wrapping_add(index.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
                 deadlines,
             };
-            lockstep.round(&self.program, &self.roles, slot_address, self.offset, &plan)
+            // An assertion in either engine is a failure like any other, to be reduced. (Where a
+            // panic aborts, as in WebAssembly, it ends the run.)
+            if lockstep.gave_up {
+                return None;
+            }
+            let round = std::panic::AssertUnwindSafe(|| {
+                lockstep.round(&self.program, &self.roles, slot_address, self.offset, &plan)
+            });
+            std::panic::catch_unwind(round).unwrap_or_else(|panic| {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+                Some(format!("panicked: {}", message.unwrap_or_default()))
+            })
         })
     }
 
@@ -2736,6 +2935,12 @@ fn run_batch(config: Config, first: u64, count: u64, report: bool) -> Option<Str
     let mut probe = Probe::new(config);
     let rounds: Vec<u64> = (0..ROUNDS).collect();
     for index in 0..count {
+        // Its machines have gone different ways.
+        if lockstep.gave_up {
+            let coverage = std::mem::take(&mut lockstep.coverage);
+            lockstep = Lockstep::new(config, MACHINE_SEED)?;
+            lockstep.coverage = coverage;
+        }
         let case = Case::new(config, first + index, index % CODE_SLOTS, &mut probe);
         if let Some(difference) = case.run(&mut lockstep, &rounds, true) {
             drop(lockstep);
@@ -2795,6 +3000,13 @@ fuzz_tests! {
     memory_programs_with_remapped_pages_at_both_privileges => 26,
     memory_programs_under_smap => 28,
     flat_32_bit_memory_programs_at_both_privileges => 29,
+    memory_programs_in_a_guest_at_both_privileges => 32,
+    shaped_flat_32_bit_vector_programs_in_a_guest => 34,
+    shaped_programs_under_smap_with_shadow_stacks_in_a_guest => 35,
+    programs_with_far_transfers_at_both_privileges => 36,
+    programs_with_interrupts_in_a_guest_at_both_privileges => 38,
+    programs_with_interrupts_that_must_not_notice_a_hypervisor => 40,
+    memory_programs_with_shadow_stacks_that_must_not_notice_a_hypervisor => 41,
 }
 
 #[test]
@@ -2858,7 +3070,9 @@ fn run_hunt() {
     let sequences = setting("UEMULATOR_FUZZ_SEQUENCES").is_some_and(|value| value != 0);
     let uncommon = setting("UEMULATOR_FUZZ_UNCOMMON").is_some_and(|value| value != 0);
     let devices = setting("UEMULATOR_FUZZ_DEVICES").is_some_and(|value| value != 0);
-    let mut seed = setting("UEMULATOR_FUZZ_SEED").unwrap_or(0) * SEEDS_PER_START;
+    // The offset, a multiple of `CODE_SLOTS`, goes straight to the batch with a reported seed.
+    let mut seed = setting("UEMULATOR_FUZZ_SEED").unwrap_or(0) * SEEDS_PER_START
+        + setting("UEMULATOR_FUZZ_OFFSET").unwrap_or(0) / CODE_SLOTS * CODE_SLOTS;
     let _guard = super::serialize_jit_tests();
     let started = std::time::Instant::now();
     let mut failures = 0;
