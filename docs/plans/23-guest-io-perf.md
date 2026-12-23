@@ -199,7 +199,7 @@ What changed:
 - **An idle guest woke the host 500 (one vCPU) or 1000 times a second** to look for console input and the stop flag. Both wake the sleeper now ("The device thread" in plan 22), which looks up every 10 ms.
 - **The boot framebuffer's scan** compares rows in place instead of copying each out first.
 
-- **Reads and writes leave the device lock** (virtio and NVMe): the vCPU that rang the doorbell runs them between two holds of it (`dev/disk_port.rs`, and plan 22). The numbers are under "The device lock across a read" below.
+- **Reads and writes leave the device lock** while they are slow (virtio and NVMe): the vCPU that rang the doorbell runs them between two holds of it (`dev/disk_port.rs`, and plan 22). The numbers are under "The device lock across a read" below.
 
 Timed on a quiet machine, medians of three rounds, before the last item (`disk.py`, one vCPU):
 
@@ -231,7 +231,25 @@ Raw images on virtio and NVMe, sequential reads and fsync after an overwrite are
 
 A computing vCPU takes the lock about 5000 times a second for its timer. The lock is not fair, so one that waited behind an uncached read often lost the next race too: NVMe's mean wait was 1.1 ms, a dozen reads. Reads of one disk still go one at a time (its mutex), so uncached reads per second did not rise.
 
-A lone reader pays nothing that shows: `blockdev` with four vCPUs executes 1.00x (virtio) and 0.96x (NVMe) the host instructions. What this does to throughput has not been timed on a quiet machine.
+Those counts are of the first version, which took every read and write out of the lock. On a quiet machine it did nothing for a disk the host has cached, and cost a little (medians of three rounds):
+
+| cached, raw | in place | off the lock | |
+|---|---:|---:|---:|
+| two vCPUs reading beside two computing, IOPS: virtio / NVMe | 254714 / 274939 | 257623 / 270551 | 1.01x / 0.98x |
+| the computing ones, million loops per second | 2015 / 2016 | 2022 / 2017 | 1.00x / 1.00x |
+| `blockdev`, four vCPUs, random read 4 KiB | 206821 / 244267 | 208090 / 229740 | 1.01x / 0.94x |
+| the same, random write 4 KiB | 164777 / 176898 | 158586 / 170478 | 0.96x / 0.96x |
+| `blockdev`, one vCPU | | | 0.99-1.03x |
+
+So a request leaves the lock only while the disk's recent ones were slow (`SLOW_REQUEST`, 10 us).
+
+With the disk file uncached the difference is large. `disk.py --shared` also has the computing vCPUs time a 1 ms timer (`timer lateness`). One run on a busy machine, so only the size of it counts; "now" is the version that leaves the lock while requests are slow:
+
+| uncached, raw | in place | now |
+|---|---:|---:|
+| the computing vCPUs, million loops per second: virtio / NVMe | 363 / 1204 | 1803 / 1776 |
+| a timer's mean lateness, us | 2301 / 264 | 17 / 20 |
+| the readers, IOPS | 9521 / 10572 | 10910 / 10615 |
 
 Looked at and left: NVMe on a raw image already cost what virtio does (the PRP change does not show in its count). SATA has INTx only and no NCQ, so it stays a little behind. IDE flushes in place.
 

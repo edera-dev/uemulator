@@ -4371,6 +4371,7 @@ mod tests {
     /// flush is done when it is, not before, without waiting for the device thread's next
     /// scheduled tick.
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn a_flush_leaves_the_device_lock_free_and_wakes_the_device_thread_when_done() {
         use std::time::{Duration, Instant};
         const FAR_LONGER_THAN_A_WAKE_UP: Duration = Duration::from_secs(20);
@@ -4405,6 +4406,7 @@ mod tests {
 
     /// The end of a run: what is on the worker reaches the guest's memory before a snapshot.
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn settling_the_disks_and_one_tick_complete_every_request() {
         let (disk, gate, _log) = disk_port::tests::gated_disk(4096);
         let (handle, _links, mut ram) = threaded_disk(disk, 2, false);
@@ -4600,6 +4602,7 @@ mod tests {
     /// A read of an uncached block takes the host a tenth of a millisecond, and every timer
     /// interrupt of the other vCPUs needs the lock.
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn a_vcpus_disk_read_leaves_the_device_lock_free_and_is_complete_when_its_doorbell_is() {
         use std::sync::{Mutex, mpsc};
         use std::time::Duration;

@@ -678,6 +678,7 @@ fn doorbells_before_ready_or_past_the_queue_are_ignored() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn a_flush_on_the_worker_completes_after_the_disk_flushed_and_in_submission_order() {
     let (disk, gate, _log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
     let mut rig = Rig::with_io_queues_on(disk);
@@ -737,6 +738,7 @@ fn a_vcpu_that_runs_its_own_reads_gets_them_completed_afterwards() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn a_controller_reset_forgets_the_commands_on_the_worker() {
     let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
     let mut rig = Rig::with_io_queues_on(disk);
@@ -753,6 +755,7 @@ fn a_controller_reset_forgets_the_commands_on_the_worker() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn a_finished_command_waits_for_room_in_a_full_completion_queue() {
     let (disk, gate, _log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
     let mut rig = Rig::with_io_queues_on(disk);
@@ -825,6 +828,7 @@ fn a_write_with_force_unit_access_or_no_write_cache_flushes_before_it_completes(
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn a_write_with_force_unit_access_does_its_flush_on_the_worker() {
     let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
     let mut rig = Rig::with_io_queues_on(disk);
@@ -846,6 +850,7 @@ fn a_write_with_force_unit_access_does_its_flush_on_the_worker() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn a_recreated_submission_queue_gets_no_completion_of_its_predecessors_commands() {
     let (disk, gate, _log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
     let mut rig = Rig::with_io_queues_on(disk);

@@ -651,6 +651,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn a_flush_does_not_hold_the_submitter_and_later_jobs_follow_it() {
         let mut rig = rig();
         assert!(!rig.port.queues(DiskOperation::Write, 512));
@@ -783,6 +784,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_disk_that_is_quick_again_is_served_in_place_again() {
+        // The host can stall any one of them for longer than `SLOW_REQUEST`, but not so many.
+        const PLENTY: u32 = 100_000;
+        let mut port = DiskPort::new(Disk::memory(vec![0; 4096]));
+        let caller = Arc::new(DoorbellCaller::default());
+        port.set_notifier(Some(Arc::new(|| {})));
+        port.set_doorbell_caller(caller.clone());
+        port.have_been_slow();
+        caller.set_runs_jobs(true);
+        let in_place_again = (0..PLENTY).any(|request| {
+            if !port.queues(DiskOperation::Read, 512) {
+                return true;
+            }
+            port.submit(DiskJob::new(DiskOperation::Read, 0, vec![0; 512], request));
+            port.take_caller_jobs().unwrap()();
+            port.take_finished().unwrap();
+            false
+        });
+        assert!(in_place_again);
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn a_vcpu_gets_no_flush_and_nothing_that_would_wait_for_the_worker() {
         let (mut rig, caller) = rig_with_a_caller();
         assert!(rig.port.queues(DiskOperation::DurableWrite, 512));
@@ -809,6 +833,7 @@ pub(crate) mod tests {
 
     /// What a device reset relies on: no late write to the disk or to guest memory.
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn settling_waits_for_the_jobs_a_vcpu_has_taken_and_runs_those_it_has_not() {
         let (mut rig, _caller) = rig_with_a_caller();
         rig.port.submit(write_job(1));
@@ -829,6 +854,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn an_abandoned_job_has_run_but_is_never_handed_back() {
         let mut rig = rig();
         rig.port
@@ -842,6 +868,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn dropping_the_port_first_runs_what_it_was_given() {
         let mut rig = rig();
         rig.port
@@ -854,6 +881,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn more_data_than_the_limit_waits_for_the_worker_instead_of_queueing() {
         let mut rig = rig();
         rig.port
@@ -889,6 +917,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs unwinding")]
     fn a_backend_that_panics_fails_the_job_and_the_next_one_runs() {
         struct Panics;
         impl BlockBackend for Panics {

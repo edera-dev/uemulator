@@ -1372,6 +1372,7 @@ mod tests {
     const READ_HEAD: u16 = 8;
 
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn a_flush_on_the_worker_completes_only_once_the_disk_has_flushed() {
         let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(4096);
         let mut rig = Rig::new(disk);
@@ -1400,6 +1401,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn a_reset_with_a_request_on_the_worker_leaves_guest_memory_alone_afterwards() {
         let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(4096);
         let mut rig = Rig::new(disk);
