@@ -713,15 +713,26 @@ fn change_page_tables(
     run
 }
 
-/// With a small code cache a worker may translate all the time and never see the same page tables
+/// Runs `run` and checks what the workers noted, again if one of them has checked nothing: all
+/// the changes can take a few milliseconds, in which a busy host need not run every thread. With
+/// a small code cache a worker may translate all the time and never see the same page tables
 /// before and after a round.
-fn assert_page_tables_held(run: &ThreadRun, cache: CodeCache, what: &str) {
+fn check_page_tables(cache: CodeCache, what: &str, run: impl Fn() -> ThreadRun) {
+    const ATTEMPTS: usize = 20;
+    for _ in 0..ATTEMPTS {
+        let run = run();
+        assert_page_tables_held(&run, what);
+        let checked = |worker| run.read_u64(notes(worker)) > 0;
+        if cache != CodeCache::Roomy || (0..REMAPPERS).all(checked) {
+            return;
+        }
+    }
+    panic!("{what}: a worker checked nothing in {ATTEMPTS} runs");
+}
+
+fn assert_page_tables_held(run: &ThreadRun, what: &str) {
     for worker in 0..REMAPPERS {
         let note = |index: u64| run.read_u64(notes(worker) + 8 * index);
-        assert!(
-            note(0) > 0 || cache != CodeCache::Roomy,
-            "{what}: worker {worker} checked nothing"
-        );
         assert_eq!(
             note(1),
             0,
@@ -781,9 +792,9 @@ fn remap_pages(worker: &[u8], code: &[u8], changes: u64, jit: bool) {
                 continue;
             }
             let what = format!("{name}, {cache:?}, jit {jit}");
-            let run =
-                change_page_tables(worker, states(), set_up_frames, flush, changes, cache, jit);
-            assert_page_tables_held(&run, cache, &what);
+            check_page_tables(cache, &what, || {
+                change_page_tables(worker, states(), set_up_frames, flush, changes, cache, jit)
+            });
         }
     }
 }
@@ -893,8 +904,9 @@ fn rights_taken_from_a_page_are_gone_from_other_vcpus_after_the_flush() {
         for (name, flush) in FLUSHES {
             let what = format!("{name}, jit {jit}");
             let cache = CodeCache::Roomy;
-            let run = change_page_tables(TRYING, states(), |_| {}, flush, CHANGES_MADE, cache, jit);
-            assert_page_tables_held(&run, cache, &what);
+            check_page_tables(cache, &what, || {
+                change_page_tables(TRYING, states(), |_| {}, flush, CHANGES_MADE, cache, jit)
+            });
         }
     });
 }
