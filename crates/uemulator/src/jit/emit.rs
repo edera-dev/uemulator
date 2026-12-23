@@ -15124,7 +15124,12 @@ impl<'a> Gen<'a> {
             self.no_record_store = false;
             if let Some(resume) = self.segment_resume.take() {
                 assert!(inline, "a declined form emitted a segment check");
-                // The interpreter fallback comes back here, with no host flags.
+                // The interpreter fallback comes back here, with no host flags. It has stored the
+                // instruction's flags, which a record still pending here would replace with one
+                // made of registers it left something else in.
+                if !neither_reads_nor_writes_flags(&self.insns[index]) {
+                    self.flush_flags();
+                }
                 self.asm.bind(resume);
                 self.live = None;
             } else if let Some((live, marks)) = kept_flags.filter(|_| inline) {
