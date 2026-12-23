@@ -47,10 +47,16 @@ fn assert_same_fault_address(result: &Differential, address: u64) {
     }
 }
 
-/// Runs `body` twice with rsi (and r14) at `WARM_ADDRESS` and twice at `address`, also with the
-/// ordered accesses of a guest with several vCPUs.
 #[track_caller]
 fn check_body(body: &[u8], address: u64) {
+    check_body_with(body, address, |_| {});
+}
+
+/// Runs `body` twice with rsi (and r14) at `WARM_ADDRESS` and twice at `address`, also with the
+/// ordered accesses of a guest with several vCPUs. `prepare` has the last word on the state it
+/// starts from.
+#[track_caller]
+fn check_body_with(body: &[u8], address: u64, prepare: impl Fn(&mut Harness)) {
     let mut code = [&LOOP_HEAD[..], body, &LOOP_TAIL[..]].concat();
     let back = LOOP_START as i64 - (code.len() + REL32_BYTES) as i64;
     code.extend_from_slice(&(back as i32).to_le_bytes());
@@ -63,6 +69,7 @@ fn check_body(body: &[u8], address: u64) {
         harness.cpu.gpr[R14] = WARM_ADDRESS;
         harness.cpu.gpr[R13] = address;
         harness.cpu.gpr[R15] = OTHER_BUFFER;
+        prepare(harness);
     };
     let mut result = run_serialized(&code, setup);
     if let Some(difference) = difference_in(&result, HOT_RAM) {
@@ -271,4 +278,75 @@ fn a_store_of_a_group_still_sees_a_code_page() {
         harness.cpu.gpr[10] = 0;
     });
     assert_eq!(result.interpreter.cpu.gpr[10], 0x101 + 0x102 + 0x103);
+}
+
+// What a probe shared by a group established must not outlive an instruction that went to Rust
+// and came back into the block.
+
+/// `paddb xmm0,[rsi]; movaps [rsi+16],xmm0; movaps xmm1,[rsi+32]`
+const AN_OPERAND_THEN_ALIGNED_MOVES: [u8; 12] = [
+    0x66, 0x0f, 0xfc, 0x06, 0x0f, 0x29, 0x46, 0x10, 0x0f, 0x28, 0x4e, 0x20,
+];
+/// `mov rax,[rsi]; paddd xmm0,[rsi+16]; mov [rsi+8],rax; movaps xmm1,[rsi+32]; movaps [rsi+48],xmm0`
+const AN_OPERAND_AMONG_SCALARS: [u8; 20] = [
+    0x48, 0x8b, 0x06, 0x66, 0x0f, 0xfe, 0x46, 0x10, 0x48, 0x89, 0x46, 0x08, 0x0f, 0x28, 0x4e, 0x20,
+    0x0f, 0x29, 0x46, 0x30,
+];
+/// `movups xmm1,[rsi]; pxor xmm1,[rsi+16]; por xmm1,[rsi+32]; movntdq [rsi+48],xmm1`
+const TWO_OPERANDS_THEN_AN_ALIGNED_STORE: [u8; 18] = [
+    0x0f, 0x10, 0x0e, 0x66, 0x0f, 0xef, 0x4e, 0x10, 0x66, 0x0f, 0xeb, 0x4e, 0x20, 0x66, 0x0f, 0xe7,
+    0x4e, 0x30,
+];
+
+/// With MXCSR.MM the interpreter runs a misaligned operand and the block goes on: that says
+/// nothing about the alignment of the moves after it, which are #GP all the same.
+#[test]
+fn a_misaligned_operand_that_mm_allows_leaves_the_alignment_unknown() {
+    const MXCSR_MISALIGNED: u32 = 1 << 17;
+    for body in [
+        &AN_OPERAND_THEN_ALIGNED_MOVES[..],
+        &AN_OPERAND_AMONG_SCALARS,
+        &TWO_OPERANDS_THEN_AN_ALIGNED_STORE,
+    ] {
+        for offset in [0x400, 0x401, 0x408, 0xfc8, 0xfe8] {
+            check_body_with(body, RW_AFTER_READ_ONLY + offset, |harness| {
+                harness.cpu.mxcsr |= MXCSR_MISALIGNED;
+            });
+        }
+    }
+}
+
+/// Loads and stores of a device between those of a group, and a group in the device's page.
+#[test]
+fn a_device_access_among_those_of_a_group() {
+    const TASK_PRIORITY: u64 = 0xfee0_0080;
+    // mov rax,[rsi]; mov rcx,[rsi+8]; mov edx,[r15]; mov [rsi+16],rax; mov rbx,[rsi+8]
+    // mov [r15],edx; mov [rsi+24],rcx; mov r8,[rsi+16]
+    let around = [
+        0x48, 0x8b, 0x06, 0x48, 0x8b, 0x4e, 0x08, 0x41, 0x8b, 0x17, 0x48, 0x89, 0x46, 0x10, 0x48,
+        0x8b, 0x5e, 0x08, 0x41, 0x89, 0x17, 0x48, 0x89, 0x4e, 0x18, 0x4c, 0x8b, 0x46, 0x10,
+    ];
+    for page in LAYOUT_PAGES {
+        for offset in [0, 0x400, 0xfe8, 0xff4] {
+            check_body_with(&around, page + offset, |harness| {
+                harness.cpu.gpr[R15] = TASK_PRIORITY;
+            });
+        }
+    }
+    // mov eax,[rsi]; mov ecx,[rsi+16]; add edx,[rsi]; mov ebx,[rsi+16]
+    let inside = [0x8b, 0x06, 0x8b, 0x4e, 0x10, 0x03, 0x16, 0x8b, 0x5e, 0x10];
+    check_body(&inside, TASK_PRIORITY);
+}
+
+/// Every store of the group takes its slow path and comes back, for it changes no code.
+#[test]
+fn a_group_in_a_page_with_other_code() {
+    const FREE_IN_CODE_PAGE: u64 = (CODE_BASE & !0xfff) + 0xe00;
+    // mov [rsi],rax; mov rcx,[rsi+8]; mov [rsi+16],rcx; add [rsi+24],rcx; mov rdx,[rsi+16]
+    // movups [rsi+32],xmm1; push rdx; pop rbx; mov [rsi+48],rbx
+    let body = [
+        0x48, 0x89, 0x06, 0x48, 0x8b, 0x4e, 0x08, 0x48, 0x89, 0x4e, 0x10, 0x48, 0x01, 0x4e, 0x18,
+        0x48, 0x8b, 0x56, 0x10, 0x0f, 0x11, 0x4e, 0x20, 0x52, 0x5b, 0x48, 0x89, 0x5e, 0x30,
+    ];
+    check_body(&body, FREE_IN_CODE_PAGE);
 }

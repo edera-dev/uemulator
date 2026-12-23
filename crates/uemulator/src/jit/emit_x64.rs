@@ -1010,6 +1010,10 @@ struct UnmergedAccess {
     slow: Label,
     /// The slot whose shared probe missed, which must become zero.
     missed: Option<usize>,
+    /// The alignment the inline code takes as known from an earlier access and does not check.
+    /// That access may have been misaligned all the same: with MXCSR.MM the interpreter runs it
+    /// and comes back into the block.
+    assumed_alignment: i32,
 }
 
 /// A stack run lowered again instruction by instruction, for when its probe missed
@@ -2348,6 +2352,8 @@ impl<'a> Gen<'a> {
                     if let Some(held) = &mut self.translations[translation] {
                         held.alignment = alignment;
                     }
+                } else if let Some(access) = self.unmerged_accesses.last_mut() {
+                    access.assumed_alignment = alignment;
                 }
                 return mem(ADDR, offset);
             }
@@ -2410,6 +2416,7 @@ impl<'a> Gen<'a> {
             offset,
             slow,
             missed,
+            assumed_alignment: 1,
         });
         Some((slot, offset))
     }
@@ -2733,6 +2740,11 @@ impl<'a> Gen<'a> {
             let address = self.linear_address(access.address);
             let host = self.tlb_probe(address, access.size, access.kind, access.slow);
             self.a.lea(ADDR, host.plus(-access.offset));
+            if access.assumed_alignment > 1 {
+                // The offset is a multiple too.
+                self.a.test_ri(ADDR, access.assumed_alignment - 1, false);
+                self.a.jcc(NE, access.slow);
+            }
             self.a.jmp(access.resume);
         }
     }
