@@ -1140,6 +1140,56 @@ impl Cpu {
         Ok(elements)
     }
 
+    /// A forward `rep stos` of one repeated byte that is short but not for the JIT's inline loop:
+    /// across a page boundary, or to a page whose translation another one displaced
+    /// (`displaced_hit`). musl's memset is one, and its stack and data share TLB slots, so a shell
+    /// does both by the million. False, with nothing written, when it is over `longest` bytes,
+    /// needs a page walk or a store that is not plain, for `string_op` to do from the start.
+    #[cfg(feature = "jit")]
+    pub(crate) fn rep_stos_short(&mut self, i: &Insn, next: u64, longest: u64) -> bool {
+        let size = if i.op & 1 == 0 { 1 } else { i.opsize as u64 };
+        let (count, start) = (self.gpr[GPR_RCX], self.gpr[GPR_RDI]);
+        let value = self.read_gpr(0, size as u8, true);
+        let byte = value as u8;
+        if count == 0
+            || count > longest / size
+            || value != u64::from_le_bytes([byte; 8]) & mask(size as u8)
+            || self.eflags & DF != 0
+            || self.debug.watch_accesses
+        {
+            return false;
+        }
+        let bytes = count * size;
+        let first_bytes = bytes.min(PAGE_SIZE - (start & PAGE_OFFSET_MASK));
+        let Some(first) = self.cached_store_address(start) else {
+            return false;
+        };
+        let second = if first_bytes < bytes {
+            let Some(second) = self.cached_store_address(start.wrapping_add(first_bytes)) else {
+                return false;
+            };
+            Some(second)
+        } else {
+            None
+        };
+        if self.ordered_memory {
+            fence(Ordering::Release);
+        }
+        // SAFETY: a TLB hit for a store is a page of RAM, and neither run leaves its page.
+        unsafe {
+            core::ptr::write_bytes(first as *mut u8, byte, first_bytes as usize);
+            if let Some(second) = second {
+                core::ptr::write_bytes(second as *mut u8, byte, (bytes - first_bytes) as usize);
+            }
+        }
+        self.gpr[GPR_RDI] = start.wrapping_add(bytes);
+        self.gpr[GPR_RCX] = 0;
+        self.icount += count;
+        self.pmu.unretired += count;
+        self.rip = next;
+        true
+    }
+
     /// How many bytes past `dst_linear` (and `src_linear`, for a copy) `rep_bulk` may take in the
     /// same host copy: whole pages, at most `limit` bytes, while both continue at the next host
     /// address (guest-physically contiguous RAM, as the guest kernel's huge pages and fresh

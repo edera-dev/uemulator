@@ -74,6 +74,52 @@ fn two_pages_of_one_slot_are_both_held() {
     }
 }
 
+/// The JIT's helper for the fills its inline loop leaves (`rep_stos_short`): both translations
+/// from the TLB, one of them displaced, and nothing done when one of them needs a walk.
+#[test]
+#[cfg(feature = "jit")]
+fn a_short_fill_uses_displaced_pages_and_leaves_misses_alone() {
+    const REP_STOSQ: &[u8] = &[0xf3, 0x48, 0xab];
+    const COUNT: u64 = 3;
+    const BYTES: u64 = COUNT * 8;
+    const FILL: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+    let insn = decode::decode(REP_STOSQ).unwrap();
+    let next = CODE_BASE + REP_STOSQ.len() as u64;
+    let start = VA + PAGE - 12;
+    let run = |h: &mut Harness| {
+        h.cpu.gpr[RDI] = start;
+        h.cpu.gpr[RCX] = COUNT;
+        h.cpu.gpr[RAX] = FILL;
+        h.cpu.rep_stos_short(&insn, next, BYTES)
+    };
+    let (mut h, mut tables) = displaced([FULL; 3]);
+    tables.map(&mut h.cpu, VA + PAGE, NEW_PA, &[FULL; 4]);
+    assert!(!run(&mut h), "the second page is not in the TLB");
+    assert_eq!((h.cpu.gpr[RDI], h.cpu.gpr[RCX]), (start, COUNT));
+    assert_eq!(h.cpu.ram[(PA + PAGE - 12) as usize], 0);
+    touch(&mut h, VA + PAGE, AccessKind::Write);
+    let icount = h.cpu.icount;
+    assert!(run(&mut h));
+    assert_eq!((h.cpu.gpr[RDI], h.cpu.gpr[RCX]), (start + BYTES, 0));
+    assert_eq!((h.cpu.icount - icount, h.cpu.rip), (COUNT, next));
+    let first = (PA + PAGE - 13) as usize;
+    assert_eq!(
+        h.cpu.ram[first..first + 13],
+        [[0].as_slice(), &[0x5a; 12]].concat()[..]
+    );
+    let second = NEW_PA as usize;
+    assert_eq!(
+        h.cpu.ram[second..second + 13],
+        [[0x5a; 12].as_slice(), &[0]].concat()[..]
+    );
+    h.cpu.gpr[RAX] = 1;
+    h.cpu.gpr[RCX] = COUNT;
+    assert!(
+        !h.cpu.rep_stos_short(&insn, next, BYTES),
+        "not one repeated byte"
+    );
+}
+
 #[test]
 fn a_displaced_page_in_use_comes_back_to_the_data_entry() {
     let (mut h, _tables) = displaced([FULL; 3]);

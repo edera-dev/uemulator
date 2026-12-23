@@ -726,7 +726,13 @@ fn rep_movs_and_stos_match_over_sizes_counts_and_placements() {
         (0x1000, 0x1001),
         (0x3000, 0x2ff9),
     ];
-    for (name, form) in FORMS {
+    // `Cpu::rep_stos_short` takes only a repeated byte.
+    const FILLS: [u64; 2] = [0x1122_3344_5566_7788, 0x5a5a_5a5a_5a5a_5a5a];
+    let runs = FORMS.iter().flat_map(|&(name, form)| {
+        let fills = if name.contains("stos") { 2 } else { 1 };
+        FILLS[..fills].iter().map(move |&fill| (name, form, fill))
+    });
+    for (name, form, fill) in runs {
         for count in COUNTS {
             for (destination, source) in PLACEMENTS {
                 let setup = [
@@ -736,8 +742,9 @@ fn rep_movs_and_stos_match_over_sizes_counts_and_placements() {
                     &source.to_le_bytes(),
                     &[0xb9],
                     &count.to_le_bytes(),
-                    // mov rax, 0x1122334455667788
-                    &[0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
+                    // mov rax, fill
+                    &[0x48, 0xb8],
+                    &fill.to_le_bytes(),
                 ]
                 .concat();
                 let code = [&setup[..], form, &setup, form, &[0xf4]].concat();
