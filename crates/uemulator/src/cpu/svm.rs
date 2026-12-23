@@ -1388,10 +1388,9 @@ impl Cpu {
         if event & EVENTINJ_VALID != 0 {
             // `int n`, `int3` and `into` return to the nRIP the hypervisor gives; RIP is on the
             // instruction, where an exit during the delivery leaves it.
-            if event_type == EVENT_TYPE_SOFTWARE
-                || (event_type == EVENT_TYPE_EXCEPTION
-                    && matches!(vector, VECTOR_BREAKPOINT | VECTOR_OVERFLOW))
-            {
+            let breakpoint_or_overflow = event_type == EVENT_TYPE_EXCEPTION
+                && matches!(vector, VECTOR_BREAKPOINT | VECTOR_OVERFLOW);
+            if event_type == EVENT_TYPE_SOFTWARE || breakpoint_or_overflow {
                 self.software_interrupt = Some(SoftwareInterrupt {
                     start: self.rip,
                     int_n: event_type == EVENT_TYPE_SOFTWARE,
@@ -1401,7 +1400,10 @@ impl Cpu {
             let reason = match event_type {
                 EVENT_TYPE_INTERRUPT => self.deliver_hardware_interrupt(vector),
                 EVENT_TYPE_NMI => self.deliver_virtual_nmi(),
-                EVENT_TYPE_EXCEPTION => self.deliver_event(vector, error_code, false),
+                // `int3` and `into` have the gate's DPL checked (APM vol. 2, 15.20).
+                EVENT_TYPE_EXCEPTION => {
+                    self.deliver_event(vector, error_code, breakpoint_or_overflow)
+                }
                 EVENT_TYPE_SOFTWARE => self.deliver_event(vector, None, true),
                 _ => None,
             };
@@ -7002,6 +7004,36 @@ mod tests {
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_EXCEPTION + 3);
         assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE + 1);
         assert_eq!(get(&h, VMCB_NEXT_RIP, 8), GUEST_CODE + 2);
+    }
+
+    /// APM vol. 2, 15.20: injecting vector 3 or 4 as an exception is `int3` or `into`, whose gate
+    /// has to let the guest's CPL in.
+    #[test]
+    fn an_injected_int3_or_into_checks_the_gates_dpl() {
+        const GATE_DPL_3: u8 = 3 << 5;
+        for vector in [3u8, 4] {
+            for dpl3 in [false, true] {
+                let mut h = rig_with_handler(ASM_HLT, ASM_CPUID, &[vector]);
+                if dpl3 {
+                    let attributes = IDT + vector as u64 * 16 + 5;
+                    let value = h.read(attributes, 1)[0];
+                    h.write(attributes, &[value | GATE_DPL_3]);
+                }
+                put(&mut h, SAVE_CPL, 1, 3);
+                // No TSS: past the gate, the delivery ends in #TS.
+                put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 1 << 13 | 1 << 10);
+                let event = EVENTINJ_VALID | (EVENT_TYPE_EXCEPTION << EVENTINJ_TYPE_SHIFT);
+                put(&mut h, VMCB_EVENTINJ, 4, (event | vector as u32) as u64);
+                run(&mut h);
+                let (exit, error_code) = if dpl3 {
+                    (VMEXIT_EXCEPTION + 10, 0)
+                } else {
+                    (VMEXIT_EXCEPTION + 13, vector as u64 * 8 + 2)
+                };
+                assert_eq!(get(&h, VMCB_EXITCODE, 8), exit, "{vector} {dpl3}");
+                assert_eq!(get(&h, VMCB_EXITINFO1, 8), error_code, "{vector} {dpl3}");
+            }
+        }
     }
 
     /// What an injected `int n`, `int3` or `into` pushes is the VMCB's nRIP: the hypervisor leaves
