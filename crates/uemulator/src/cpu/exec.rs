@@ -3,7 +3,7 @@ use super::decode::*;
 use super::exception::{Exception, VECTOR_SEGMENT_NOT_PRESENT, VECTOR_STACK_FAULT};
 use super::flags::*;
 use super::mem::AccessKind;
-use super::sys::{CR0_TS, CR4_TSD};
+use super::sys::CR0_TS;
 use super::*;
 
 // Indices into `Cpu::gpr` (architectural register numbers); GPR_RSP and GPR_RSI come from mod.rs.
@@ -2289,9 +2289,7 @@ impl Cpu {
             0x2f5 if i.rep == 0 && i.p66 => self.write_shadow_stack_operand(i, next, true)?,
             // rdtsc
             0x131 => {
-                if self.cr4 & CR4_TSD != 0 && self.cpl != 0 {
-                    return Err(Exception::general_protection(0));
-                }
+                self.time_stamp_check()?;
                 let t = self.tsc();
                 self.set_edx_eax(t);
             }
@@ -14982,7 +14980,7 @@ mod exec_tests {
             let stop = pair.run(|h| {
                 enter_cpl(h, cpl);
                 if tsd {
-                    h.cpu.cr4 |= CR4_TSD;
+                    h.cpu.cr4 |= crate::cpu::sys::CR4_TSD;
                 }
             });
             // An allowed rdtsc runs on to the ud2 behind it; a denied one faults itself.

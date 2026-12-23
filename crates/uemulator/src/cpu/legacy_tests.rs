@@ -1681,3 +1681,184 @@ fn an_inner_stack_can_be_an_expand_down_segment() {
         }
     }
 }
+
+/// Nothing is mapped here in the tests below that turn paging on.
+const UNMAPPED: u64 = 0x4000_0000;
+const NOT_PRESENT_READ: (u8, Option<u32>) = (14, Some(0));
+
+/// `protected32` with 32-bit paging, everything up to `UNMAPPED` that is RAM identity-mapped.
+fn paged(code: &[u8]) -> Harness {
+    const IDENTITY_MIB: u64 = 32;
+    let mut h = prot(code);
+    let mut tables = super::test_support::LegacyTables::new(&mut h.cpu);
+    tables.identity_map(&mut h.cpu, IDENTITY_MIB);
+    h
+}
+
+/// A 32-bit TSS image entering `HANDLER` with flat segments.
+fn task_image(cr3: u64, cs: u16, ldt: u16) -> [u8; 0x68] {
+    let mut tss = [0u8; 0x68];
+    let mut put = |offset: usize, value: u32| {
+        tss[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put(28, cr3 as u32);
+    put(32, HANDLER as u32);
+    put(36, 2);
+    put(56, KERNEL_STACK as u32);
+    for offset in [72, 80, 84] {
+        put(offset, LEGACY_DS as u32);
+    }
+    put(76, cs as u32);
+    put(96, ldt as u32);
+    tss
+}
+
+/// ljmp LEGACY_SECOND_TSS:0
+const JUMP_TO_SECOND_TASK: [u8; 7] = [0xea, 0, 0, 0, 0, LEGACY_SECOND_TSS as u8, 0];
+
+/// A descriptor table that is not mapped is a page fault the guest can repair, whatever fault a
+/// bad descriptor would be.
+#[test]
+fn an_unmapped_descriptor_table_is_a_page_fault_not_an_invalid_tss() {
+    let mut h = paged(&[0xcf]);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    h.write(LEGACY_TSS_BASE, &LEGACY_SECOND_TSS.to_le_bytes());
+    h.cpu.eflags |= flags::NT;
+    h.cpu.gdtr.base = UNMAPPED;
+    assert_eq!(prot_fault(&mut h), NOT_PRESENT_READ, "iret to a task");
+    assert_eq!(h.cpu.cr2, UNMAPPED + LEGACY_SECOND_TSS as u64);
+
+    const FIRST_LDT_SELECTOR: u16 = 0xc;
+    let mut h = paged(&JUMP_TO_SECOND_TASK);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    let ldt = super::test_support::descriptor(UNMAPPED as u32, 0xff, 0x82, 0);
+    set_descriptor(&mut h, LEGACY_LDT, ldt);
+    let image = task_image(h.cpu.cr3, FIRST_LDT_SELECTOR, LEGACY_LDT);
+    h.write(LEGACY_SECOND_TSS_BASE, &image);
+    assert_eq!(prot_fault(&mut h), NOT_PRESENT_READ, "the new task's CS");
+    assert_eq!(h.cpu.cr2, UNMAPPED + 8);
+
+    let mut h = paged(&[HLT]);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, FIRST_LDT_SELECTOR);
+    h.cpu.ldtr = seg_from_descriptor(LEGACY_LDT, ldt);
+    set_idt_gate(&mut h, 0x30, LEGACY_CS, HANDLER as u32, 0xee);
+    set_idt_gate(&mut h, 14, LEGACY_SECOND_TSS, 0, 0x85);
+    let image = task_image(h.cpu.cr3, LEGACY_CS, 0);
+    h.write(LEGACY_SECOND_TSS_BASE, &image);
+    h.write(HANDLER, &[HLT]);
+    h.write(RING3_CODE, &[0xcd, 0x30]);
+    enter_ring3(&mut h, RING3_STACK);
+    h.cpu.rip = RING3_CODE;
+    halted(&mut h);
+    assert_eq!(h.cpu.tr.sel, LEGACY_SECOND_TSS, "the inner stack segment");
+    assert_eq!(h.cpu.cr2, UNMAPPED + 8);
+}
+
+/// A task switch loads CR3 as a mov does: the PAE PDPT entries with it.
+#[test]
+fn a_task_switch_loads_the_pdpt_entries_of_the_new_page_tables() {
+    const GIB: u64 = 1 << 30;
+    const PRESENT_WRITABLE_LARGE: u64 = 0x83;
+    let mut h = prot(&JUMP_TO_SECOND_TASK);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    let mut tables = super::test_support::PaeTables::new(&mut h.cpu);
+    tables.identity_map(&mut h.cpu, 32);
+    tables.latch(&mut h.cpu);
+    let second_pdpt = tables.alloc(&mut h.cpu);
+    let directory = tables.alloc(&mut h.cpu);
+    let low = h.read_u64(tables.pdpt);
+    h.write_u64(second_pdpt, low);
+    h.write_u64(second_pdpt + 8, directory | 1);
+    h.write_u64(directory, 0x60_0000 | PRESENT_WRITABLE_LARGE);
+    h.write_u64(DATA, 0x1234_5678);
+    h.write(
+        LEGACY_SECOND_TSS_BASE,
+        &task_image(second_pdpt, LEGACY_CS, 0),
+    );
+    let alias = (GIB + DATA - 0x60_0000) as u32;
+    let mut handler = vec![0xa1];
+    handler.extend(alias.to_le_bytes());
+    handler.push(HLT);
+    h.write(HANDLER, &handler);
+    halted(&mut h);
+    assert_eq!(h.cpu.gpr[RAX], 0x1234_5678);
+    assert_eq!(h.cpu.cr3, second_pdpt);
+}
+
+/// SDM vol. 3 18.2.4: a task switch clears L0-L3, so a debugger's breakpoints stay in its task.
+#[test]
+fn a_task_switch_clears_the_local_breakpoint_enables() {
+    let mut h = prot(&JUMP_TO_SECOND_TASK);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    h.write(LEGACY_SECOND_TSS_BASE, &task_image(0, LEGACY_CS, 0));
+    h.write(HANDLER, &[HLT]);
+    h.cpu.dr[0] = HANDLER;
+    h.cpu.write_debug_register(7, 0x455).unwrap();
+    h.cpu.write_debug_register(3, 0x1000).unwrap();
+    assert_eq!(h.run(100), Stop::Halted);
+    assert_eq!(h.cpu.dr[7], 0x400);
+}
+
+/// Outside 64-bit mode a mov to a debug or control register takes the low 32 bits of the
+/// register: what 64-bit code left above them is not there.
+#[test]
+fn mov_to_debug_registers_ignores_the_upper_halves_outside_64_bit_mode() {
+    // mov dr7, eax; mov dr0, eax; mov ebx, dr0; hlt
+    let code = [0x0f, 0x23, 0xf8, 0x0f, 0x23, 0xc0, 0x0f, 0x21, 0xc3, HLT];
+    let mut h = prot(&code);
+    h.cpu.gpr[RAX] = 0xffff_ffff_0000_0400;
+    halted(&mut h);
+    assert_eq!(h.cpu.dr[7], 0x400);
+    assert_eq!(h.cpu.dr[0], 0x400);
+
+    let mut h = Harness::new(&[]);
+    h.write(CODE_BASE, &code);
+    install_legacy_gdt(&mut h);
+    h.cpu.seg[SEG_CS] = flat_segment(LEGACY_COMPAT_CS, 0x9a, 0xc);
+    h.cpu.set_cpl(0);
+    h.cpu.gpr[RAX] = 0xffff_ffff_0000_0400;
+    halted(&mut h);
+    assert_eq!(h.cpu.dr[7], 0x400, "compatibility mode");
+}
+
+/// A string input whose store faults must not have read the port: a device that hands out its
+/// data once (an IDE data register, a UART) would lose it.
+#[test]
+fn a_faulting_string_input_leaves_the_device_alone() {
+    const PIT_CHANNEL_0: u16 = 0x40;
+    const PIT_COMMAND: u16 = 0x43;
+    const COUNT_HIGH: u32 = 0x12;
+    let mut h = Harness::new(&[0x6c, HLT]);
+    let now = h.cpu.now_ns();
+    {
+        let mut devices = h.cpu.dev.lock();
+        // Channel 0, low then high byte, mode 2; then latch the count.
+        devices.io_out(PIT_COMMAND, 1, 0x34, now);
+        devices.io_out(PIT_CHANNEL_0, 1, 0xff, now);
+        devices.io_out(PIT_CHANNEL_0, 1, COUNT_HIGH, now);
+        devices.io_out(PIT_COMMAND, 1, 0, now);
+    }
+    h.cpu.gpr[RDX] = PIT_CHANNEL_0 as u64;
+    h.cpu.gpr[RDI] = 0x40_0000_0000;
+    assert_eq!(prot_fault(&mut h), (14, Some(2)));
+    let mut devices = h.cpu.dev.lock();
+    devices.io_in(PIT_CHANNEL_0, 1, now);
+    assert_eq!(devices.io_in(PIT_CHANNEL_0, 1, now), COUNT_HIGH);
+}
+
+/// MONITOR checks its address as a byte load does (SDM vol. 2, MONITOR).
+#[test]
+fn monitor_of_an_unmapped_address_is_a_page_fault() {
+    for (code, name) in [
+        ([0x0f, 0x01, 0xc8], "monitor"),
+        ([0x0f, 0x01, 0xfa], "monitorx"),
+    ] {
+        let mut h = paged(&code);
+        h.cpu.gpr[RAX] = UNMAPPED;
+        h.cpu.gpr[RCX] = 0;
+        h.cpu.gpr[RDX] = 0;
+        assert_eq!(prot_fault(&mut h), NOT_PRESENT_READ, "{name}");
+        assert_eq!(h.cpu.cr2, UNMAPPED, "{name}");
+        assert!(!h.cpu.monitor_armed, "{name}");
+    }
+}

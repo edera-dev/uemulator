@@ -904,10 +904,11 @@ impl Cpu {
         let mut raw = [0u8; 10];
         if address.is_multiple_of(EXTENDED_ALIGNMENT) {
             raw[..8].copy_from_slice(&self.read(address, 8)?.to_le_bytes());
-            raw[8..].copy_from_slice(&(self.read(address + 8, 2)? as u16).to_le_bytes());
+            raw[8..]
+                .copy_from_slice(&(self.read(address.wrapping_add(8), 2)? as u16).to_le_bytes());
         } else {
             for (offset, byte) in raw.iter_mut().enumerate() {
-                *byte = self.read(address + offset as u64, 1)? as u8;
+                *byte = self.read(address.wrapping_add(offset as u64), 1)? as u8;
             }
         }
         Ok(raw)
@@ -921,10 +922,10 @@ impl Cpu {
                 significand,
             } = Extended::from_bytes(raw);
             self.write(address, 8, significand)?;
-            return self.write(address + 8, 2, sign_exponent as u64);
+            return self.write(address.wrapping_add(8), 2, sign_exponent as u64);
         }
         for (offset, byte) in raw.iter().enumerate() {
-            self.write(address + offset as u64, 1, *byte as u64)?;
+            self.write(address.wrapping_add(offset as u64), 1, *byte as u64)?;
         }
         Ok(())
     }
@@ -1039,7 +1040,7 @@ impl Cpu {
                 4 => {
                     let mut bcd = [0u8; BCD_BYTES];
                     for (offset, byte) in bcd.iter_mut().enumerate() {
-                        *byte = self.read(a + offset as u64, 1)? as u8;
+                        *byte = self.read(a.wrapping_add(offset as u64), 1)? as u8;
                     }
                     self.x87_load(env, |_| Extended::from_bytes(bcd_to_ext(bcd)));
                 }
@@ -1050,7 +1051,7 @@ impl Cpu {
                     };
                     if env.proceeds() {
                         for (offset, byte) in bcd.iter().enumerate() {
-                            self.write(a + offset as u64, 1, *byte as u64)?;
+                            self.write(a.wrapping_add(offset as u64), 1, *byte as u64)?;
                         }
                         self.fpop();
                     }
@@ -1100,11 +1101,11 @@ impl Cpu {
     fn fnstenv(&mut self, a: u64, word: u8) -> ExecResult<()> {
         let step = word as u64;
         self.write(a, word, self.fcw as u64)?;
-        self.write(a + ENV_FSW_INDEX * step, word, self.fsw as u64)?;
+        self.write(a.wrapping_add(ENV_FSW_INDEX * step), word, self.fsw as u64)?;
         let tag_word = self.full_tag();
-        self.write(a + ENV_FTW_INDEX * step, word, tag_word as u64)?;
+        self.write(a.wrapping_add(ENV_FTW_INDEX * step), word, tag_word as u64)?;
         for index in ENV_POINTER_FIRST_INDEX..ENV_WORDS {
-            self.write(a + index * step, word, 0)?;
+            self.write(a.wrapping_add(index * step), word, 0)?;
         }
         // fnstenv masks all exceptions after saving the environment, so nothing is pending any
         // more (the image keeps ES; loading it back makes the exception pending again).
@@ -1116,9 +1117,13 @@ impl Cpu {
     /// Only a 2-bit "empty or not" distinction survives into `ftw`.
     fn fldenv(&mut self, a: u64, word: u8) -> ExecResult<()> {
         let step = word as u64;
-        self.fcw = self.read(a, 2)? as u16;
-        self.fsw = self.read(a + ENV_FSW_INDEX * step, 2)? as u16;
-        let tag_word = self.read(a + ENV_FTW_INDEX * step, 2)? as u16;
+        // Read whole first: a new status word with an unmasked exception would turn the restart
+        // after a page fault in the rest of the image into #MF.
+        let fcw = self.read(a, 2)? as u16;
+        let fsw = self.read(a.wrapping_add(ENV_FSW_INDEX * step), 2)? as u16;
+        let tag_word = self.read(a.wrapping_add(ENV_FTW_INDEX * step), 2)? as u16;
+        self.fcw = fcw;
+        self.fsw = fsw;
         self.ftw = (0..STACK_DEPTH)
             .filter(|physical| (tag_word >> (2 * physical)) & 3 != TAG_EMPTY)
             .fold(0, |mask, physical| mask | (1 << physical));
@@ -1129,13 +1134,18 @@ impl Cpu {
     }
 
     fn fnsave(&mut self, a: u64, word: u8) -> ExecResult<()> {
+        let registers = a.wrapping_add(ENV_WORDS * word as u64);
+        // `fnstenv` masks the exceptions, so a fault on the registers after it would have the
+        // restarted instruction save the changed control word.
+        self.translate(a, mem::AccessKind::Write, false)?;
+        let last = registers.wrapping_add(STACK_DEPTH as u64 * EXT_REG_SIZE - 1);
+        self.translate(last, mem::AccessKind::Write, false)?;
         self.fnstenv(a, word)?;
-        let registers = a + ENV_WORDS * word as u64;
         for stack_pos in 0..STACK_DEPTH {
             let raw = self.st_raw(stack_pos);
             for (offset, byte) in raw.iter().enumerate() {
-                let at = registers + stack_pos as u64 * EXT_REG_SIZE + offset as u64;
-                self.write(at, 1, *byte as u64)?;
+                let at = stack_pos as u64 * EXT_REG_SIZE + offset as u64;
+                self.write(registers.wrapping_add(at), 1, *byte as u64)?;
             }
         }
         // fnsave reinitialises the FPU, same state as fninit
@@ -1146,24 +1156,26 @@ impl Cpu {
     }
 
     fn frstor(&mut self, a: u64, word: u8) -> ExecResult<()> {
-        self.fldenv(a, word)?;
-        let registers = a + ENV_WORDS * word as u64;
-        for stack_pos in 0..STACK_DEPTH {
-            let mut raw = [0u8; 10];
+        let registers = a.wrapping_add(ENV_WORDS * word as u64);
+        let mut image = [[0u8; EXT_REG_SIZE as usize]; STACK_DEPTH];
+        for (stack_pos, raw) in image.iter_mut().enumerate() {
             for (offset, byte) in raw.iter_mut().enumerate() {
-                let at = registers + stack_pos as u64 * EXT_REG_SIZE + offset as u64;
-                *byte = self.read(at, 1)? as u8;
+                let at = stack_pos as u64 * EXT_REG_SIZE + offset as u64;
+                *byte = self.read(registers.wrapping_add(at), 1)? as u8;
             }
+        }
+        self.fldenv(a, word)?;
+        for (stack_pos, raw) in image.into_iter().enumerate() {
             let physical = (self.top() + stack_pos) & STACK_MASK;
             self.st[physical] = raw;
         }
         Ok(())
     }
 
-    /// #GP(0) unless the 512-byte area is 16-byte aligned, checked on the linear address before
+    /// #GP(0) unless the 512-byte area is 16-byte aligned (or if it wraps), checked on the linear address before
     /// anything is read or written.
     pub(super) fn check_fxsave_alignment(&self, a: u64) -> ExecResult<()> {
-        if a & (FXSAVE_ALIGNMENT - 1) != 0 {
+        if a & (FXSAVE_ALIGNMENT - 1) != 0 || a.checked_add(FXSAVE_AREA_SIZE - 1).is_none() {
             return Err(Exception::general_protection(0));
         }
         Ok(())
@@ -4292,6 +4304,41 @@ mod fpu_tests {
                     h.cpu.fcw, 0x0340,
                     "the masks are set only after the image was stored"
                 );
+            }
+        }
+    }
+
+    mod state_images_across_a_page_fault {
+        use super::*;
+
+        /// Unmasked invalid operation.
+        const FCW_INVALID_UNMASKED: u16 = 0x037e;
+        /// The image's registers cross into the unmapped region.
+        const IMAGE: u64 = UNMAPPED_REGION - 60;
+
+        #[test]
+        fn a_faulting_fnsave_leaves_the_control_word_to_save_again() {
+            let (h, stop) = run_with(&program(&[&[0xdd, 0x37]]), |h| {
+                unmap_region(h, UNMAPPED_REGION);
+                h.cpu.gpr[RDI] = IMAGE;
+                h.cpu.fcw = FCW_INVALID_UNMASKED;
+            });
+            assert_eq!(stop, fault(VECTOR_PAGE_FAULT, Some(2)));
+            assert_eq!(h.cpu.fcw, FCW_INVALID_UNMASKED);
+        }
+
+        #[test]
+        fn a_faulting_frstor_or_fldenv_loads_nothing() {
+            // frstor [rsi] with the registers unmapped; fldenv [rsi] with the tag word unmapped
+            for (code, image) in [([0xdd, 0x26], IMAGE), ([0xd9, 0x26], UNMAPPED_REGION - 8)] {
+                let (h, stop) = run_with(&program(&[&code]), |h| {
+                    h.write(image, &(FCW_INVALID_UNMASKED as u32).to_le_bytes());
+                    h.write(image + 4, &1u32.to_le_bytes());
+                    unmap_region(h, UNMAPPED_REGION);
+                    h.cpu.gpr[RSI] = image;
+                });
+                assert_eq!(stop, page_fault_not_present_read(), "{code:x?}");
+                assert_eq!((h.cpu.fcw, h.cpu.fsw), (0x037f, 0), "{code:x?}");
             }
         }
     }
