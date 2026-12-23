@@ -10,7 +10,7 @@ use alloc::collections::BTreeSet;
 
 use super::{BlockBackend, ImageStorage, io};
 
-const MAGIC: &[u8; 8] = b"UEMUDISK";
+pub(super) const MAGIC: &[u8; 8] = b"UEMUDISK";
 const VERSION: u32 = 1;
 const HEADER_BYTES: usize = 4096;
 

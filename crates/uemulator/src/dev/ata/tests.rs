@@ -96,8 +96,8 @@ fn a_disc_past_a_cds_size_is_a_dvd_in_its_profile_and_structures() {
 fn identify_offers_dma_and_a_sata_link_only_on_a_serial_link() {
     const DMA_SUPPORTED: u16 = 1 << 8;
     const NCQ: u16 = 1 << 8;
-    let parallel = identify_disk(1 << 20, MAX_MULTIPLE_SECTORS, Link::Parallel);
-    let serial = identify_disk(1 << 20, MAX_MULTIPLE_SECTORS, Link::Serial);
+    let parallel = identify_disk(1 << 20, MAX_MULTIPLE_SECTORS, 0, Link::Parallel);
+    let serial = identify_disk(1 << 20, MAX_MULTIPLE_SECTORS, 0, Link::Serial);
     assert_eq!(word(&parallel, 49) & DMA_SUPPORTED, 0);
     assert_eq!(word(&parallel, 76), 0);
     assert_ne!(word(&serial, 49) & DMA_SUPPORTED, 0);
@@ -107,6 +107,6 @@ fn identify_offers_dma_and_a_sata_link_only_on_a_serial_link() {
         word(&serial, 100) as u64 | (word(&serial, 101) as u64) << 16,
         1 << 20
     );
-    let packet_device = identify_packet_device(Link::Serial);
+    let packet_device = identify_packet_device(0, Link::Serial);
     assert_ne!(word(&packet_device, 49) & DMA_SUPPORTED, 0);
 }

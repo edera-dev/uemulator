@@ -1184,6 +1184,9 @@ canvas.addEventListener("mousemove", (event) => {
   if (!pendingMove) requestAnimationFrame(flushMove);
   pendingMove = pointerPosition(event);
 });
+// A drag that leaves the canvas still moves and ends here: without the capture the release goes to
+// whatever is under the pointer, and the guest's button stays down.
+canvas.addEventListener("pointerdown", (event) => canvas.setPointerCapture(event.pointerId));
 canvas.addEventListener("mousedown", (event) => {
   canvas.focus();
   pendingMove = null;
