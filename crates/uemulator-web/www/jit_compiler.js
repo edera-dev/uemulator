@@ -25,11 +25,14 @@ const NULL_CPU = 0;
 // once a block is compiled this thread, when it has nothing to compile, uses up most of the
 // budget with runs that only enter and leave it; the emulator's own runs of the block then use
 // up the rest. How much a run takes is the size of the block's baseline code, which nothing here
-// can see: about BASELINE_BYTES_PER_BODY_BYTE times its bytecode. Being off by a third either way
-// is harmless: the block is optimized at once, or somewhat later.
+// can see; `baselineSize` fits the 25,000 blocks of an Alpine boot on arm64, nine in ten of them
+// within 19%. A wrong guess is harmless: the block is optimized at once, or somewhat later.
 const TIERING_BUDGET = 13_000_000;
-const BUDGET_LEFT = 1_000_000;
-const BASELINE_BYTES_PER_BODY_BYTE = 1.6;
+const BUDGET_LEFT = 3_000_000;
+const baselineSize = (bodySize) => 3.25 * bodySize + 390;
+// Blocks waiting to be warmed up, at most: each keeps its module alive. The newest go first, since
+// the oldest have had the most time to warm up by themselves.
+const MAX_COLD = 4096;
 
 // `(module (import "env" "blocks" (table 1 funcref))
 //    (func (export "run") (param $count i32)
@@ -97,7 +100,7 @@ export function runJitCompiler(buffer) {
   const { run } = new WebAssembly.Instance(new WebAssembly.Module(RUNNER), { env: { blocks: running } }).exports;
   const kept = new Array(KEEP_MODULES);
   // Compiled blocks not warmed up yet, with the sizes of their bodies.
-  let cold = [];
+  const cold = [];
   let compiled = 0;
   let read = Atomics.load(header, QUEUE.READ);
   Atomics.store(header, QUEUE.STARTED, 1);
@@ -107,7 +110,7 @@ export function runJitCompiler(buffer) {
       const next = cold.pop();
       if (next) {
         running.set(0, next.block);
-        run(Math.ceil((TIERING_BUDGET - BUDGET_LEFT) / (next.size * BASELINE_BYTES_PER_BODY_BYTE)));
+        run(Math.ceil((TIERING_BUDGET - BUDGET_LEFT) / baselineSize(next.size)));
       } else {
         Atomics.wait(header, QUEUE.WRITE, write);
       }
@@ -131,6 +134,7 @@ export function runJitCompiler(buffer) {
         block(NULL_CPU);
         cold.push({ block, size: sizes[index] });
       });
+      if (cold.length > MAX_COLD) cold.splice(0, cold.length - MAX_COLD / 2);
       kept[compiled % KEEP_MODULES] = module;
     } catch {
       // The emulator's thread will find out for itself, and interpret these blocks.

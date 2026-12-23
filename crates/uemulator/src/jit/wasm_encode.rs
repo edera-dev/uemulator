@@ -355,9 +355,21 @@ pub(crate) fn leb_i64(out: &mut Vec<u8>, mut value: i64) {
 #[derive(Default)]
 pub(crate) struct Code {
     pub bytes: Vec<u8>,
-    /// Structured constructs (`block`, `if`, `loop`) open at the end of `bytes`, for branch
-    /// label depths (`Code::depth`).
-    depth: u32,
+    /// Structured constructs (`block`, `if`, `loop`) open at the end of `bytes`, outermost first:
+    /// the position of an `if`'s opcode and whether its `else` has begun, or `None` for the others.
+    open: Vec<Option<(u32, bool)>>,
+    /// Which way branches usually go, in the order they were found out (`mark_cold`).
+    pub hints: Vec<BranchHint>,
+}
+
+/// Which way the `if` or `br_if` whose opcode is at `position` in a function's `Code::bytes`
+/// usually goes: `likely` when its condition usually holds. Only a hint, which an engine may ignore
+/// (the branch hinting proposal, on by default in V8): V8's optimizing compiler moves the other way
+/// out of line and spills registers there rather than on the way every run takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BranchHint {
+    pub position: u32,
+    pub likely: bool,
 }
 
 impl Code {
@@ -365,7 +377,11 @@ impl Code {
         self.bytes.push(opcode);
         if opcode == op::END {
             // The function's own `end` closes nothing that was opened here.
-            self.depth = self.depth.saturating_sub(1);
+            self.open.pop();
+        } else if opcode == op::ELSE
+            && let Some(Some((_, in_else))) = self.open.last_mut()
+        {
+            *in_else = true;
         }
         self
     }
@@ -373,7 +389,21 @@ impl Code {
     /// How many `block`/`if`/`loop` constructs are open: a `br` to the construct opened when
     /// this was `d` takes the label `depth() - d`.
     pub fn depth(&self) -> u32 {
-        self.depth
+        self.open.len() as u32
+    }
+
+    /// Says that the code from here to the end of the innermost `if`'s (or `else`'s) arm rarely
+    /// runs: hints that `if` the other way. Nothing outside of one.
+    pub fn mark_cold(&mut self) -> &mut Self {
+        if let Some(&Some((position, in_else))) = self.open.last()
+            && !self.hints.iter().any(|hint| hint.position == position)
+        {
+            self.hints.push(BranchHint {
+                position,
+                likely: in_else,
+            });
+        }
+        self
     }
 
     pub fn i32_const(&mut self, value: i32) -> &mut Self {
@@ -416,17 +446,17 @@ impl Code {
     }
 
     pub fn begin_if(&mut self, block_type: u8) -> &mut Self {
+        self.open.push(Some((self.bytes.len() as u32, false)));
         self.bytes.push(op::IF);
         self.bytes.push(block_type);
-        self.depth += 1;
         self
     }
 
     /// `loop`: a `br` to it goes back to its start.
     pub fn begin_loop(&mut self, block_type: u8) -> &mut Self {
+        self.open.push(None);
         self.bytes.push(op::LOOP);
         self.bytes.push(block_type);
-        self.depth += 1;
         self
     }
 
@@ -525,9 +555,9 @@ impl Code {
 
     /// `block` with no result; `br_if(0)` inside it leaves it.
     pub fn begin_block(&mut self) -> &mut Self {
+        self.open.push(None);
         self.bytes.push(op::BLOCK);
         self.bytes.push(BLOCK_VOID);
-        self.depth += 1;
         self
     }
 
@@ -535,6 +565,15 @@ impl Code {
         self.bytes.push(op::BR_IF);
         leb_u32(&mut self.bytes, label);
         self
+    }
+
+    /// `br_if`, rarely taken.
+    pub fn br_if_unlikely(&mut self, label: u32) -> &mut Self {
+        self.hints.push(BranchHint {
+            position: self.bytes.len() as u32,
+            likely: false,
+        });
+        self.br_if(label)
     }
 
     /// Starts a block function whose parameter `cpu` is null only when the compile worker warms
@@ -546,7 +585,7 @@ impl Code {
         self.begin_block()
             .local_get(cpu)
             .op(op::I32_EQZ)
-            .br_if(0)
+            .br_if_unlikely(0)
     }
 
     /// Ends the function `enter_unless_warming` started, after the `end` of its body, which
@@ -628,6 +667,7 @@ const FUNCTION_TYPES: [(&[u8], &[u8]); 6] = [
     (&[I32, I32], &[I64]),
 ];
 
+const SECTION_CUSTOM: u8 = 0;
 const SECTION_TYPE: u8 = 1;
 const SECTION_IMPORT: u8 = 2;
 const SECTION_FUNCTION: u8 = 3;
@@ -647,6 +687,9 @@ fn name(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(text.as_bytes());
 }
 
+/// The custom section of the branch hinting proposal; it has to come before the code section.
+const BRANCH_HINTS_NAME: &str = "metadata.code.branch_hint";
+
 fn section(module: &mut Vec<u8>, id: u8, contents: &[u8]) {
     module.push(id);
     leb_u32(module, contents.len() as u32);
@@ -659,6 +702,7 @@ fn section(module: &mut Vec<u8>, id: u8, contents: &[u8]) {
 pub(crate) struct Function<'a> {
     pub type_index: u32,
     pub code: &'a [u8],
+    pub hints: &'a [BranchHint],
     pub i32_locals: u32,
     pub i64_locals: u32,
     pub v128_locals: u32,
@@ -722,6 +766,7 @@ pub(crate) fn table_module_of_type(
     table_module(&[Function {
         type_index: function_type,
         code,
+        hints: &[],
         i32_locals,
         i64_locals,
         v128_locals: 0,
@@ -763,7 +808,9 @@ fn module(functions: &[Function], import_section: &[u8], imported_functions: u32
 
     let mut code_section = Vec::new();
     leb_u32(&mut code_section, functions.len() as u32);
-    for function in functions {
+    let mut hinted = Vec::new();
+    let mut hinted_functions = 0;
+    for (index, function) in functions.iter().enumerate() {
         let mut body = Vec::new();
         let local_groups = [
             (function.i32_locals, I32),
@@ -779,12 +826,37 @@ fn module(functions: &[Function], import_section: &[u8], imported_functions: u32
             leb_u32(&mut body, *count);
             body.push(*ty);
         }
+        if !function.hints.is_empty() {
+            hinted_functions += 1;
+            leb_u32(&mut hinted, imported_functions + index as u32);
+            push_hints(&mut hinted, function.hints, body.len() as u32);
+        }
         body.extend_from_slice(function.code);
         leb_u32(&mut code_section, body.len() as u32);
         code_section.extend_from_slice(&body);
     }
+    if hinted_functions > 0 {
+        let mut contents = Vec::new();
+        name(&mut contents, BRANCH_HINTS_NAME);
+        leb_u32(&mut contents, hinted_functions);
+        contents.extend_from_slice(&hinted);
+        section(&mut module, SECTION_CUSTOM, &contents);
+    }
     section(&mut module, SECTION_CODE, &code_section);
     module
+}
+
+/// One function's branch hints, by position as the format wants them; positions count from the
+/// start of its body, whose local declarations take `locals_len` bytes.
+fn push_hints(out: &mut Vec<u8>, hints: &[BranchHint], locals_len: u32) {
+    let mut hints = hints.to_vec();
+    hints.sort_unstable_by_key(|hint| hint.position);
+    leb_u32(out, hints.len() as u32);
+    for hint in hints {
+        leb_u32(out, locals_len + hint.position);
+        // the hint's size in bytes, then the hint
+        out.extend_from_slice(&[1, hint.likely as u8]);
+    }
 }
 
 #[cfg(test)]
@@ -851,6 +923,7 @@ mod tests {
         let function = Function {
             type_index: BLOCK_TYPE,
             code,
+            hints: &[],
             i32_locals,
             i64_locals,
             v128_locals: 0,
@@ -929,6 +1002,37 @@ mod tests {
     }
 
     #[test]
+    fn branch_hints_name_the_opcode_counted_from_the_start_of_the_body() {
+        let mut code = Code::default();
+        code.local_get(0).br_if_unlikely(0); // the br_if at 2
+        code.local_get(0).begin_if(BLOCK_VOID); // the if at 6
+        code.begin_block().mark_cold().op(op::END); // not an if's arm
+        code.op(op::ELSE).mark_cold().mark_cold().op(op::END);
+        code.local_get(0).begin_if(BLOCK_VOID).mark_cold(); // the if at 15
+        code.op(op::END).op(op::END).mark_cold();
+        let hint = |position, likely| BranchHint { position, likely };
+        assert_eq!(code.hints, [hint(2, false), hint(6, true), hint(15, false)]);
+        let functions = [&[][..], &code.hints].map(|hints| Function {
+            type_index: BLOCK_TYPE,
+            code: &code.bytes,
+            hints,
+            i32_locals: 2,
+            i64_locals: 0,
+            v128_locals: 0,
+        });
+        let module = module_of_functions(&functions, &Calls::Table([0; import::COUNT]));
+        let sections = sections(&module);
+        assert_eq!(sections[sections.len() - 1].0, SECTION_CODE);
+        let (id, contents) = sections[sections.len() - 2];
+        assert_eq!(id, SECTION_CUSTOM);
+        let mut expected = Vec::new();
+        name(&mut expected, "metadata.code.branch_hint");
+        // one function, number 1, three hints, past three bytes of local declarations
+        expected.extend_from_slice(&[1, 1, 3, 5, 1, 0, 9, 1, 1, 18, 1, 0]);
+        assert_eq!(contents, expected);
+    }
+
+    #[test]
     fn a_module_of_several_functions_exports_each_under_its_index() {
         let bodies: [&[u8]; 3] = [
             &[op::END],
@@ -941,6 +1045,7 @@ mod tests {
             .map(|(i, code)| Function {
                 type_index: if i == 1 { LINK_TYPE } else { BLOCK_TYPE },
                 code,
+                hints: &[],
                 i32_locals: i as u32,
                 i64_locals: 0,
                 v128_locals: 0,
@@ -1046,6 +1151,7 @@ mod tests {
         let function = Function {
             type_index: BLOCK_TYPE,
             code: &[op::END],
+            hints: &[],
             i32_locals: 0,
             i64_locals: 0,
             v128_locals: 0,
@@ -1123,6 +1229,7 @@ mod tests {
         let function = Function {
             type_index: BLOCK_TYPE,
             code: &[op::END],
+            hints: &[],
             i32_locals: 0,
             i64_locals: 1,
             v128_locals: 3,

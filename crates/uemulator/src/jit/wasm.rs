@@ -71,6 +71,9 @@ unsafe extern "C" {
     /// holds it: block modules then import it, for direct linked exits
     /// (`wasm_encode::module_of_functions`).
     fn host_jit_table_imports_freed() -> i32;
+    /// Nonzero if the host has a compile worker, which warms the blocks it compiles up
+    /// (`Code::enter_unless_warming`).
+    fn host_jit_compile_worker() -> i32;
     /// Hands a copy of the module to the host's compile worker and returns a ticket, or -1 when
     /// there is no compile worker or it has no room: the module is then compiled at once.
     fn host_jit_submit(ptr: *const u8, len: usize) -> i32;
@@ -212,6 +215,7 @@ fn probe_module(code: &[u8]) -> Vec<u8> {
     let function = wasm_encode::Function {
         type_index: wasm_encode::BLOCK_TYPE,
         code,
+        hints: &[],
         i32_locals: 0,
         i64_locals: 0,
         v128_locals: 0,
@@ -252,6 +256,7 @@ fn addrs(shared: &SharedJit) -> Addrs {
         chain_link: shared.chain_link_slot,
         valid: shared.valid.as_ptr() as usize as u32,
         simd: shared.simd,
+        warmable: shared.warmable,
         crc32c_tables: crate::cpu::crc32c_tables().as_ptr() as usize as u32,
     }
 }
@@ -438,6 +443,9 @@ struct SharedJit {
     calls: Calls,
     /// The host compiles fixed-width SIMD (`probe_simd`).
     simd: bool,
+    /// Blocks get the way through that the compile worker warms them up by
+    /// (`Code::enter_unless_warming`). Without a worker it would only cost every block a branch.
+    warmable: bool,
     /// Counts `invalidate_page` calls: a translation decodes outside the lock, so it compares this
     /// before and after to see a write to a page it read (see `native.rs`).
     invalidations: AtomicU64,
@@ -1111,6 +1119,9 @@ impl Jit {
             dispatch_slot,
             calls,
             simd: probe_simd(),
+            // Always in tests, so that the corpus runs blocks as V8 gets them.
+            // SAFETY: returns a plain integer.
+            warmable: cfg!(test) || unsafe { host_jit_compile_worker() } != 0,
             invalidations: AtomicU64::new(0),
             out: Box::new(AtomicU64::new(0)),
             block_calls: AtomicU64::new(0),
@@ -2216,6 +2227,54 @@ mod tests {
         );
         assert_ne!(Some(body), old_body);
         assert_eq!(jit.link_cells(setup)[0], (body, jit.slot_of(body)));
+    }
+
+    /// The bytes of the `Cpu`, but for the padding, which nothing defines.
+    fn memory_of<T>(value: &T) -> Vec<u8> {
+        let bytes = core::ptr::from_ref(value).cast::<u8>();
+        (0..size_of::<T>())
+            // SAFETY: in bounds, and wasm memory has no uninitialized bytes to the engine; the
+            // volatile read keeps the compiler from reasoning about padding.
+            .map(|offset| unsafe { bytes.add(offset).read_volatile() })
+            .collect()
+    }
+
+    /// What the compile worker does to a block to have V8 optimize it (`www/jit_compiler.js`)
+    /// changes nothing. The worker even does it against a memory of its own; here the block could
+    /// reach the machine.
+    #[test]
+    fn warming_a_block_up_touches_nothing() {
+        const RUNS: usize = 5000;
+        let mut harness = Harness::new(&PATCH_THEN_JUMP);
+        assert!(harness.enable_jit());
+        harness.run(100);
+        let jit = harness.cpu.jit.as_ref().unwrap().sibling();
+        let state = |harness: &Harness| {
+            let cells: Vec<_> = (0..jit.block_count() as u32)
+                .map(|index| jit.link_cells(index))
+                .collect();
+            let valid: Vec<u8> = (jit.shared.valid.iter())
+                .map(|flag| flag.load(Ordering::Relaxed))
+                .collect();
+            let page = harness.cpu.ram.slice(CODE_BASE & !PAGE_MASK, PAGE_SIZE as usize);
+            let out = jit.shared.out.load(Ordering::Relaxed);
+            (memory_of(&harness.cpu), page.unwrap().to_vec(), cells, valid, out)
+        };
+        let before = state(&harness);
+        let slots: Vec<u32> = (jit.shared.lock().blocks.iter())
+            .map(|block| block.slot)
+            .filter(|&slot| slot != 0)
+            .collect();
+        assert!(slots.len() >= 2, "blocks to warm up: {}", slots.len());
+        for slot in slots {
+            // SAFETY: the slot holds a live block, and `warmable` is on in tests.
+            let block: extern "C" fn(*mut Cpu) -> u64 =
+                unsafe { core::mem::transmute(slot as usize) };
+            for _ in 0..RUNS {
+                assert_eq!(block(core::ptr::null_mut()), 0);
+            }
+        }
+        assert!(before == state(&harness), "a warm-up run changed something");
     }
 
     // mov ecx, 3; xor eax, eax; again: mov dl, cl; mov [rip + tgt + 2], dl; jmp tgt;

@@ -57,7 +57,7 @@ use super::vector::{
     ternary_logic_form, variable_shift_form,
 };
 use super::wasm_encode::{
-    BLOCK_I64, BLOCK_TYPE, BLOCK_VOID, Calls, Code, Function, LINK_TYPE, import, op, simd,
+    BLOCK_I64, BLOCK_TYPE, BLOCK_VOID, BranchHint, Calls, Code, Function, LINK_TYPE, import, op, simd,
     table_module_of_type,
 };
 use crate::cpu::cet::Cet;
@@ -369,6 +369,9 @@ pub(crate) struct Addrs {
     pub valid: u32,
     /// The host compiles fixed-width SIMD, which the vector lowerings other than moves need.
     pub simd: bool,
+    /// Blocks start with the way out that the compile worker warms them up by
+    /// (`Code::enter_unless_warming`).
+    pub warmable: bool,
     /// Address of the CRC-32C slicing-by-4 tables (`cpu::crc32c_tables`, 1 KiB each, the byte
     /// table first) that crc32 looks bytes up in.
     pub crc32c_tables: u32,
@@ -405,6 +408,8 @@ pub(crate) struct CompiledBlock {
     /// The block's function body, a `BLOCK_TYPE` function with `I32_LOCALS` and `I64_LOCALS`
     /// (`function`); `wasm_encode::module_of_functions` wraps one or several in a module.
     pub code: Vec<u8>,
+    /// Which way the branches in `code` usually go.
+    pub hints: Vec<BranchHint>,
     /// Guest instructions lowered inline.
     pub inlined: u32,
     /// Flag records the block leaves out because a later instruction overwrites them.
@@ -1102,17 +1107,17 @@ impl<'a> Gen<'a> {
             .local_get(CPU)
             .mem(op::I64_LOAD, NEXT_EVENT)
             .op(op::I64_GE_U)
-            .br_if(0);
+            .br_if_unlikely(0);
         self.c
             .local_get(CPU)
             .mem(op::I32_LOAD8_U, BLOCK_EXIT_REQUESTED)
-            .br_if(0);
+            .br_if_unlikely(0);
         self.c
             .i32_const(cell as i32)
             .mem(op::I32_LOAD, LINK_CELL_BLOCK)
             .mem(op::I32_LOAD8_U, self.addrs.valid)
             .op(op::I32_EQZ)
-            .br_if(0);
+            .br_if_unlikely(0);
         self.c
             .local_get(CPU)
             .i32_const(cell as i32)
@@ -1155,11 +1160,11 @@ impl<'a> Gen<'a> {
             .local_get(CPU)
             .mem(op::I64_LOAD, NEXT_EVENT)
             .op(op::I64_GE_U)
-            .br_if(0);
+            .br_if_unlikely(0);
         self.c
             .local_get(CPU)
             .mem(op::I32_LOAD8_U, BLOCK_EXIT_REQUESTED)
-            .br_if(0);
+            .br_if_unlikely(0);
         let label = self.c.depth() - loop_depth;
         self.c.br(label);
         self.end();
@@ -1212,6 +1217,7 @@ impl<'a> Gen<'a> {
     /// With the helper status in `STATUS` non-zero, leaves the block reporting `insn_index`
     /// instructions retired (one more for `STATUS_EXIT_REQUESTED`, which retires the instruction).
     fn fail_exit(&mut self, insn_index: u32, status_can_request_exit: bool) {
+        self.c.mark_cold();
         if status_can_request_exit {
             self.c
                 .local_get(STATUS)
@@ -1286,6 +1292,7 @@ impl<'a> Gen<'a> {
     /// which `helper` would advance for good. Here the clock is prepaid only for the call and
     /// handed back after it, so the code after the merge sees the same `icount` on both paths.
     fn helper_in_branch(&mut self, insn_index: usize, rip: u64) {
+        self.c.mark_cold();
         self.materialize_flags();
         let insn = &self.insns[insn_index] as *const Insn as usize as i32;
         let owed = insn_index as u32 - self.prepaid_insns;
@@ -4055,6 +4062,7 @@ impl<'a> Gen<'a> {
     /// `rip`, and where in the block the access is, for the device clock
     /// (`Cpu::slow_access_insn`, index + 1; the helper clears it).
     fn prepare_slow_access(&mut self, insn_index: u32, rip: u64) {
+        self.c.mark_cold();
         self.store_rip(rip);
         self.store_cpu_u64(SLOW_ACCESS_INSN, insn_index as u64 + 1);
     }
@@ -9025,6 +9033,7 @@ impl CompiledBlock {
         Function {
             type_index: BLOCK_TYPE,
             code: &self.code,
+            hints: &self.hints,
             i32_locals: I32_LOCALS,
             i64_locals: I64_LOCALS,
             v128_locals: self.v128_locals,
@@ -9042,11 +9051,16 @@ pub(crate) fn compile_block(
     link_cells: u32,
 ) -> CompiledBlock {
     let mut generator = Gen::new(addrs, insns, link_cells, link_cells_for(insns));
-    generator.c.enter_unless_warming(CPU);
+    if addrs.warmable {
+        generator.c.enter_unless_warming(CPU);
+    }
     generator.compile(rips, end_rip);
-    generator.c.end_of_warming();
+    if addrs.warmable {
+        generator.c.end_of_warming();
+    }
     CompiledBlock {
         code: generator.c.bytes,
+        hints: generator.c.hints,
         inlined: generator.inlined,
         flag_records_skipped: generator.flag_records_skipped,
         v128_locals: if generator.vector_locals {

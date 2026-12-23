@@ -165,6 +165,11 @@ export function createJitHost() {
     host_jit_chaining() {
       return chaining ? 1 : 0;
     },
+    // Whether modules go to a compile worker, which warms the blocks up (jit_compiler.js). Asked
+    // once, before the machine runs; the worker may start later.
+    host_jit_compile_worker() {
+      return queue ? 1 : 0;
+    },
     // Copies the module into the compile queue. Returns its ticket, or -1 when there is no
     // worker (yet) or no room: the library then compiles it at once.
     host_jit_submit(ptr, len) {
