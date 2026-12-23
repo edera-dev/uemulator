@@ -838,7 +838,7 @@ impl Cpu {
         if attention & ATTENTION_NMI != 0 {
             return true;
         }
-        if attention & ATTENTION_IRQ != 0 && self.eflags & flags::IF != 0 && self.svm.gif {
+        if attention & ATTENTION_IRQ != 0 && self.interrupts_end_a_halt() && self.svm.gif {
             return true;
         }
         self.mwait_watch.is_some_and(|(line, contents)| {
@@ -855,7 +855,7 @@ impl Cpu {
         let links = self.links();
         let link = &links.links[self.cpu_index as usize];
         link.wakeable.store(
-            !self.wait_for_sipi && self.eflags & flags::IF != 0 && self.svm.gif,
+            !self.wait_for_sipi && self.interrupts_end_a_halt() && self.svm.gif,
             Ordering::SeqCst,
         );
         link.halted.store(true, Ordering::SeqCst);

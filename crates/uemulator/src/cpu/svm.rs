@@ -1734,6 +1734,21 @@ impl Cpu {
         ))
     }
 
+    /// Whether a physical interrupt can be taken, an interrupt shadow aside. In a guest with
+    /// V_INTR_MASKING the mask is the host's IF at VMRUN, and the guest's own IF holds back only
+    /// its virtual interrupts (APM Vol. 2 15.21.1).
+    pub(super) fn physical_interrupts_enabled(&self) -> bool {
+        match &self.svm.guest {
+            Some(guest) if guest.interrupt_masking => guest.host.eflags & IF != 0,
+            _ => self.eflags & IF != 0,
+        }
+    }
+
+    /// Whether an interrupt, physical or virtual, can end a halt.
+    pub(super) fn interrupts_end_a_halt(&self) -> bool {
+        self.eflags & IF != 0 || self.physical_interrupts_enabled()
+    }
+
     /// Housekeeping before each guest instruction: physical NMIs and interrupts (the NMI and INTR
     /// intercepts) and virtual interrupts. Returns true when a #VMEXIT happened.
     ///
@@ -1763,7 +1778,12 @@ impl Cpu {
         let Some(guest) = &self.svm.guest else {
             return false;
         };
-        if self.dev.lock().interrupt_pending() && guest.intercept3 & INTERCEPT_INTR != 0 {
+        // A masked interrupt stays pending in the APIC.
+        if guest.intercept3 & INTERCEPT_INTR != 0
+            && self.physical_interrupts_enabled()
+            && (guest.interrupt_masking || !self.interrupt_shadow)
+            && self.dev.lock().interrupt_pending()
+        {
             let next = self.rip;
             self.vmexit(VMEXIT_INTR, 0, 0, next);
             return true;
@@ -2572,7 +2592,8 @@ mod tests {
                 BeforeStep::Exit(reason) => panic!("machine exit: {reason:?}"),
                 BeforeStep::Idled => continue,
                 BeforeStep::Execute => {}
-                BeforeStep::Yield | BeforeStep::Halted => unreachable!("one vCPU"),
+                BeforeStep::Yield => continue,
+                BeforeStep::Halted => unreachable!("one vCPU"),
                 BeforeStep::Debug(_) => unreachable!("no debugger"),
             }
             // as in `Cpu::run`: the shadow of `sti`/`mov ss` covers exactly one instruction
@@ -3349,6 +3370,7 @@ mod tests {
             4,
             (INTERCEPT_CPUID | INTERCEPT_INTR) as u64,
         );
+        put(&mut h, SAVE_RFLAGS, 8, RESERVED_ONE | IF);
         h.cpu.dev.pic.raise(1);
         run(&mut h);
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_INTR);
@@ -5777,6 +5799,41 @@ mod tests {
             put(&mut h, SAVE_RFLAGS, 8, flags | RESERVED_ONE);
             run(&mut h);
             assert_eq!(get(&h, VMCB_EXITCODE, 8), expected, "flags {flags:#x}");
+        }
+    }
+
+    /// APM 15.13.1: what masks a physical interrupt while a guest runs is the host's RFLAGS.IF
+    /// under V_INTR_MASKING and the guest's own without it, and a masked one does not exit.
+    #[test]
+    fn a_masked_physical_interrupt_does_not_exit() {
+        for (masking, host_if, guest_if, exits) in [
+            (true, true, false, true),
+            (true, false, true, false),
+            (false, false, true, true),
+            (false, true, false, false),
+        ] {
+            let mut h = rig(&[0x90, 0x0f, 0xa2]);
+            init_pic(&mut h);
+            let intercepts = INTERCEPT_CPUID | INTERCEPT_INTR;
+            put(&mut h, VMCB_INTERCEPT3, 4, intercepts as u64);
+            let flag = |set: bool| if set { IF } else { 0 };
+            put(&mut h, SAVE_RFLAGS, 8, RESERVED_ONE | flag(guest_if));
+            put(
+                &mut h,
+                VMCB_V_INTR,
+                8,
+                if masking { V_INTR_MASKING } else { 0 },
+            );
+            h.cpu.eflags = RESERVED_ONE | flag(host_if);
+            enter_guest(&mut h);
+            h.cpu.dev.pic.raise(1);
+            run(&mut h);
+            let expected = if exits { VMEXIT_INTR } else { VMEXIT_CPUID };
+            assert_eq!(
+                get(&h, VMCB_EXITCODE, 8),
+                expected,
+                "masking {masking}, host IF {host_if}, guest IF {guest_if}"
+            );
         }
     }
 }

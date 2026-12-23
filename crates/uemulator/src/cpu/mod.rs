@@ -1756,7 +1756,7 @@ impl Cpu {
                 return BeforeStep::Exit(reason);
             }
         }
-        if self.eflags & flags::IF != 0
+        if self.physical_interrupts_enabled()
             && self.svm.gif
             && !self.interrupt_shadow
             && !self.gdb_holds_interrupts()
@@ -1779,7 +1779,7 @@ impl Cpu {
             if self.multi {
                 return BeforeStep::Halted;
             }
-            let may_wake = self.eflags & flags::IF != 0 || self.dev.lock().nmi_pending();
+            let may_wake = self.interrupts_end_a_halt() || self.dev.lock().nmi_pending();
             return match self.idle(may_wake) {
                 Some(reason) => BeforeStep::Exit(reason),
                 None => BeforeStep::Idled,
