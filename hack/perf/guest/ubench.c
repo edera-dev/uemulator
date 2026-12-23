@@ -10,6 +10,7 @@
  * follows the host's on the realtime clock (the default).
  */
 #define _GNU_SOURCE
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,6 +111,60 @@ static void bench_blockdev(const char *path) {
     close(fd);
 }
 
+/* How late a 1 ms timer's signal reaches a CPU that computes. */
+static double timer_due, late_sum, late_max; static long late_count; static timer_t lateness_timer;
+static void on_timer(int signal) {
+    (void)signal; double late = now() - timer_due;
+    late_sum += late; late_count++; if (late > late_max) late_max = late;
+    timer_due += 1e-3 * (1 + timer_getoverrun(lateness_timer));
+}
+static void start_timer(void) {
+    struct sigaction action = { .sa_handler = on_timer, .sa_flags = SA_RESTART }; sigaction(SIGALRM, &action, NULL);
+    struct sigevent event = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGALRM };
+    timer_create(CLOCK_MONOTONIC, &event, &lateness_timer);
+    struct itimerspec at = { .it_interval = { 0, 1000000 } }; clock_gettime(CLOCK_MONOTONIC, &at.it_value);
+    at.it_value.tv_sec++; timer_due = at.it_value.tv_sec + at.it_value.tv_nsec * 1e-9;
+    timer_settime(lateness_timer, TIMER_ABSTIME, &at, NULL);
+}
+
+/* Two CPUs read random blocks of `bs` bytes while two others compute, each pinned to its own: what
+ * the readers cost the others, through whatever the emulator makes its vCPUs share. */
+static void bench_shared(const char *path, size_t bs, double seconds) {
+    enum { CHILDREN = 4, READERS = 2 };
+    size_t span = 256 << 20; char *buf = aligned_alloc(4096, 1 << 20); memset(buf, 0x5a, 1 << 20);
+    int fd = open(path, O_RDWR | O_DIRECT); if (fd < 0) { perror("open"); return; }
+    for (size_t at = 0; at < span; at += 1 << 20) if (pwrite(fd, buf, 1 << 20, at) != 1 << 20) { perror("write"); return; }
+    fsync(fd);
+    struct { int reader; long done, timers; double late_sum, late_max; } result;
+    int results[2]; if (pipe(results)) return;
+    for (int i = 0; i < CHILDREN; i++) {
+        if (fork()) continue;
+        unsigned long cpus = 1ul << i; syscall(SYS_sched_setaffinity, 0, sizeof cpus, &cpus);
+        long done = 0; unsigned s = i + 1; volatile unsigned sink;
+        if (i >= READERS) start_timer();
+        for (double end = now() + seconds; now() < end; done++) {
+            if (i < READERS) { s = s * 1103515245 + 12345; if (pread(fd, buf, bs, (off_t)(s / 65536 * 7 % (span / bs)) * bs) != (ssize_t)bs) { perror("pread"); break; } }
+            else { for (int k = 0; k < 1000000; k++) s = s * 1103515245 + 12345; sink = s; }
+        }
+        (void)sink; signal(SIGALRM, SIG_IGN);
+        memset(&result, 0, sizeof result); result.reader = i < READERS; result.done = done;
+        result.timers = late_count; result.late_sum = late_sum; result.late_max = late_max;
+        write(results[1], &result, sizeof result); _exit(0);
+    }
+    long total[2] = { 0, 0 };
+    for (int i = 0; i < CHILDREN; i++) {
+        if (read(results[0], &result, sizeof result) != sizeof result) continue;
+        total[result.reader] += result.done; late_sum += result.late_sum; late_count += result.timers;
+        if (result.late_max > late_max) late_max = result.late_max;
+    }
+    while (wait(NULL) > 0) {}
+    report("reads beside computing", total[1] / seconds, "IOPS");
+    report("computing beside reads", total[0] / seconds, "Mloops/s");
+    report("timer lateness mean", late_sum / late_count * 1e9, "ns");
+    report("timer lateness max", late_max * 1e6, "us");
+    close(fd);
+}
+
 static int dial(const char *ip, int port) {
     int s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
     inet_pton(AF_INET, ip, &a.sin_addr);
@@ -180,6 +235,7 @@ int main(int argc, char **argv) {
     if (!strcmp(what, "all") || !strcmp(what, "mem")) { bench_mem(4096, 200000, "4K"); bench_mem(64 << 10, 20000, "64K"); bench_mem(64 << 20, 10, "64M"); }
     if (!strcmp(what, "all") || !strcmp(what, "disk")) bench_disk(argc > 2 ? argv[2] : "/root/bench.dat", 512);
     if (!strcmp(what, "blockdev") && argc > 2) bench_blockdev(argv[2]);
+    if (!strcmp(what, "shared") && argc > 4) bench_shared(argv[2], atol(argv[3]), atof(argv[4]));
     if (!strcmp(what, "randread")) {
         const char *path = argc > 2 ? argv[2] : "/root/bench.dat";
         int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_DIRECT, 0644); char *buf = aligned_alloc(4096, 1 << 20); memset(buf, 1, 1 << 20);

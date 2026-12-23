@@ -530,6 +530,7 @@ fn worker_rig() -> (
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn a_flush_on_the_worker_keeps_the_port_busy_and_the_commands_behind_it_wait() {
     let (mut rig, gate, log) = worker_rig();
     rig.prepare(
@@ -567,6 +568,7 @@ fn a_flush_on_the_worker_keeps_the_port_busy_and_the_commands_behind_it_wait() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn stopping_the_port_or_resetting_the_controller_forgets_a_flush_on_the_worker() {
     for reset in [false, true] {
         let (mut rig, gate, log) = worker_rig();
