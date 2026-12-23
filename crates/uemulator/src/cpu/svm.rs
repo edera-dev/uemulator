@@ -1288,7 +1288,10 @@ impl Cpu {
         self.dr[6] = guest_dr6;
         self.dr[7] = guest_dr7;
         let rflags = self.vmcb_read(vmcb, SAVE_RFLAGS, 8);
-        self.eflags = (rflags & !(VM | RF)) | RESERVED_ONE;
+        // RF as well: a guest entered at the instruction its breakpoint handler returned to must
+        // not take that breakpoint again. VM means nothing outside protected mode or under LMA.
+        let virtual_8086 = guest_cr0 & CR0_PE != 0 && self.efer & EFER_LMA == 0;
+        self.eflags = (rflags & !if virtual_8086 { 0 } else { VM }) | RESERVED_ONE;
         self.lazy_op = LazyFlagsOp::Eflags;
         self.rip = self.vmcb_read(vmcb, SAVE_RIP, 8);
         self.gpr[GPR_RSP] = self.vmcb_read(vmcb, SAVE_RSP, 8);
@@ -5741,5 +5744,39 @@ mod tests {
         run(&mut h);
         assert_eq!(exit(&h), (VMEXIT_INVPCID, SCRATCH, 2));
         assert_eq!(get(&h, VMCB_NEXT_RIP, 8), GUEST_CODE + 5);
+    }
+
+    /// VMRUN loads the VMCB's RFLAGS whole: a guest that exited in virtual-8086 mode goes back to
+    /// it, and one resumed with RF set gets past its instruction breakpoint.
+    #[test]
+    fn vmrun_loads_the_vm_and_rf_flags() {
+        // mov ax, 0x1234; mov ds, ax; cpuid
+        let mut h = rig(&[]);
+        h.write(0x7c00, &[0xb8, 0x34, 0x12, 0x8e, 0xd8, 0x0f, 0xa2]);
+        set_guest_mode(&mut h, 0, CR0_PE, 0, 0, 0);
+        let segment = crate::cpu::modes::real_mode_segment(0, USER_CPL);
+        for offset in [SAVE_ES, SAVE_CS, SAVE_SS, SAVE_DS] {
+            put_segment(&mut h, offset, segment);
+        }
+        put(&mut h, SAVE_CPL, 1, USER_CPL as u64);
+        put(&mut h, SAVE_RFLAGS, 8, VM | RESERVED_ONE);
+        put(&mut h, SAVE_RIP, 8, 0x7c00);
+        put(&mut h, SAVE_RSP, 8, 0x7000);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
+        assert_ne!(get(&h, SAVE_RFLAGS, 8) & VM, 0);
+        assert_eq!(get(&h, SAVE_DS + SEGMENT_BASE, 8), 0x1_2340);
+        assert_eq!(h.cpu.eflags & VM, 0);
+
+        const DEBUG_EXIT: u64 = VMEXIT_EXCEPTION + 1;
+        for (flags, expected) in [(0, DEBUG_EXIT), (RF, VMEXIT_CPUID)] {
+            let mut h = rig(&[0x90, 0x0f, 0xa2]);
+            put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 1 << 1);
+            h.cpu.dr[0] = GUEST_CODE;
+            put(&mut h, SAVE_DR7, 8, 0x402);
+            put(&mut h, SAVE_RFLAGS, 8, flags | RESERVED_ONE);
+            run(&mut h);
+            assert_eq!(get(&h, VMCB_EXITCODE, 8), expected, "flags {flags:#x}");
+        }
     }
 }
