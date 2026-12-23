@@ -1156,6 +1156,35 @@ mod raw {
         assert_eq!(storage.bytes().len(), 4096, "never grows");
     }
 
+    /// The next open probes the image again: a guest that could make its raw disk a udisk would
+    /// name any host file as the base, and read it.
+    #[test]
+    fn a_guest_cannot_turn_its_raw_disk_into_a_udisk() {
+        let mut overlay = Shared::default();
+        let base = Box::new(RawImage::new(vec![0; 1 << 20]));
+        let options = UdiskOptions::new(1 << 20, [1; 16]).backing_locator("/etc/passwd");
+        Udisk::create(overlay.clone(), &options, Some(base)).unwrap();
+        let header = overlay.bytes()[..512].to_vec();
+        assert!(Udisk::probe(&mut overlay).unwrap().is_some());
+
+        let storage = Shared::with_bytes(vec![0; 1 << 20]);
+        let mut raw = RawImage::new(storage.clone());
+        assert_eq!(
+            kind(raw.write_at(0, &header)),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(storage.bytes()[..512], [0; 512]);
+        // Not in pieces either, in any order.
+        raw.write_at(4, &header[4..]).unwrap();
+        assert_eq!(
+            kind(raw.write_at(0, &header[..4])),
+            io::ErrorKind::PermissionDenied
+        );
+        raw.write_at(512, &header).unwrap();
+        raw.write_at(0, &[7; 512]).unwrap();
+        assert_eq!(Udisk::probe(&mut storage.clone()).unwrap(), None);
+    }
+
     #[test]
     fn a_raw_image_over_read_only_storage_is_read_only() {
         let mut raw = RawImage::new(Shared::with_bytes(vec![3; 512]).as_read_only());

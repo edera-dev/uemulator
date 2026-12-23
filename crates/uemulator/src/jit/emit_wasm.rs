@@ -38,7 +38,7 @@ use super::blocks::{self, RegionPlan, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLE
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
-    Dst, Lower, Lowering, Src,
+    Dst, Lower, Lowering, NarrowMultiply, Product, Src,
 };
 use super::recorder::Role;
 use super::transitions::{self, ExitSource, Transition};
@@ -7914,7 +7914,8 @@ impl<'a> Gen<'a> {
             KORTEST | KTEST if insn.vex && insn.rep == 0 && !insn.vex_l && !is_mem => {
                 self.opmask_test(&insn, insn.op == KORTEST, index, rip);
             }
-            // add/or/adc/sbb/and/sub/xor/cmp and test (`lower::Lowering::Alu`)
+            // add/or/adc/sbb/and/sub/xor/cmp and test (`Lowering::Alu`), 8- and
+            // 16-bit mul and imul (`Lowering::NarrowMultiply`)
             _ if Lowering::of(&insn).is_some() => {
                 let Some(stored) = lower::emit(self, &insn, next, k, rip) else {
                     return false;
@@ -9393,7 +9394,7 @@ pub(crate) fn compile_dispatch() -> Vec<u8> {
 impl Lower for Gen<'_> {
     fn accepts(&self, lowering: &Lowering) -> bool {
         match lowering {
-            Lowering::Alu(_) => true,
+            Lowering::Alu(_) | Lowering::NarrowMultiply(_) => true,
         }
     }
 
@@ -9401,6 +9402,77 @@ impl Lower for Gen<'_> {
         Gen::alu(
             self, insn, alu.op, alu.dst, alu.src, alu.size, next, index, rip,
         )
+    }
+
+    fn narrow_multiply(
+        &mut self,
+        insn: &Insn,
+        multiply: NarrowMultiply,
+        next: u64,
+        index: u32,
+        rip: u64,
+    ) {
+        let NarrowMultiply { size, signed, .. } = multiply;
+        let bits = 8 * size as i64;
+        // The value on the stack, zero-extended, to the extension the multiply needs.
+        let extend = |c: &mut Code| {
+            match (signed, size) {
+                (false, _) => c,
+                (true, 1) => c.op(op::I64_EXTEND8_S),
+                (true, _) => c.op(op::I64_EXTEND16_S),
+            };
+        };
+        match multiply.factor {
+            Src::Reg(reg, high) => self.read_reg(reg, high, size),
+            _ => {
+                self.ea(insn, next);
+                self.mem_load(size, false, index, rip, false);
+            }
+        }
+        extend(&mut self.c);
+        match multiply.other {
+            Src::Reg(reg, high) => {
+                self.read_reg(reg, high, size);
+                extend(&mut self.c);
+            }
+            Src::Imm(value) => {
+                self.c.i64_const(value as i64);
+            }
+            Src::Mem => unreachable!("only the first factor is in memory"),
+        }
+        self.c.op(op::I64_MUL).local_set(RES);
+        match (multiply.product, size) {
+            (Product::Low(reg), _) => self.write_reg(reg, false, size, RES),
+            // AX is written as one word: AL and AH of the product are where they belong.
+            (Product::Accumulator, 1) => self.write_reg(GUEST_RAX, false, 2, RES),
+            (Product::Accumulator, _) => {
+                self.write_reg(GUEST_RAX, false, 2, RES);
+                self.c
+                    .local_get(RES)
+                    .i64_const(bits)
+                    .op(op::I64_SHR_U)
+                    .local_set(VALUE);
+                self.write_reg(GUEST_RDX, false, 2, VALUE);
+            }
+        }
+        self.flags = None;
+        if flags_dead_after(self.insns, index as usize) {
+            return;
+        }
+        // CF = OF = 3 when the product is not its own low half extended.
+        self.c.local_get(RES).local_get(RES);
+        if signed {
+            extend(&mut self.c);
+        } else {
+            self.mask_to(size);
+        }
+        self.c
+            .op(op::I64_NE)
+            .op(op::I64_EXTEND_I32_U)
+            .i64_const(CF_AND_OF)
+            .op(op::I64_MUL)
+            .local_set(SCRATCH_B);
+        self.store_lazy(LazyFlagsOp::SzpCfOf, size, SCRATCH_B);
     }
 }
 

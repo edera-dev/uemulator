@@ -406,12 +406,12 @@ pub struct HardwareArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub vga: Option<bool>,
-    /// What the disks and CD-ROMs are attached to: virtio or ide [default: virtio]
+    /// What the disks and CD-ROMs are attached to [default: virtio]
     #[arg(long, value_enum, value_name = "BUS")]
     pub disk_bus: Option<DiskBus>,
     /// Add a TPM 2.0 (CRB interface, ACPI TPM2 table). The UEFI firmware measures the boot into
-    /// it and hands the event log to the OS; it does PCRs, hashing and random numbers, not keys
-    /// or sealing. `--tpm=false` takes it out again
+    /// it and hands the event log to the OS. Its keys and what the guest seals live in the machine's
+    /// `nvram.kv`. `--tpm=false` takes it out again
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub tpm: Option<bool>,

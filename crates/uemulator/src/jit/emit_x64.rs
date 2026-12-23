@@ -33,7 +33,7 @@ use super::blocks::{self, RegionPlan};
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
-    Dst, Lower, Lowering, Src,
+    Dst, Lower, Lowering, NarrowMultiply, Product, Src,
 };
 use super::native::{LinkEntry, LinkSite, ResolveTarget};
 use super::recorder::Role;
@@ -4774,7 +4774,8 @@ impl<'a> Gen<'a> {
             0x1c7 if is_mem && insn.reg & 7 == 1 && osz == 8 && !insn.addr32 => {
                 store = self.cmpxchg16b(&insn, next, insn_index, rip);
             }
-            // add/or/adc/sbb/and/sub/xor/cmp and test (`lower::Lowering::Alu`)
+            // add/or/adc/sbb/and/sub/xor/cmp and test (`Lowering::Alu`), 8- and
+            // 16-bit mul and imul (`Lowering::NarrowMultiply`)
             _ if Lowering::of(&insn).is_some() => {
                 let Some(stored) = lower::emit(self, &insn, next, insn_index, rip) else {
                     return false;
@@ -8529,7 +8530,7 @@ impl<'a> Gen<'a> {
 impl Lower for Gen<'_> {
     fn accepts(&self, lowering: &Lowering) -> bool {
         match lowering {
-            Lowering::Alu(_) => true,
+            Lowering::Alu(_) | Lowering::NarrowMultiply(_) => true,
         }
     }
 
@@ -8537,6 +8538,57 @@ impl Lower for Gen<'_> {
         Gen::alu(
             self, insn, alu.op, alu.dst, alu.src, alu.size, next, index, rip,
         )
+    }
+
+    fn narrow_multiply(
+        &mut self,
+        insn: &Insn,
+        multiply: NarrowMultiply,
+        next: u64,
+        index: u32,
+        rip: u64,
+    ) {
+        let NarrowMultiply { size, signed, .. } = multiply;
+        let bits = 8 * size as u8;
+        let (factor, other, overflow) = (ACC, OPERAND, SCRATCH_C);
+        match multiply.factor {
+            Src::Reg(reg, high) => self.read_reg_extended(factor, reg, high, size, signed),
+            _ => {
+                self.ea(insn, next);
+                self.mem_load(factor, size, signed, index, rip);
+            }
+        }
+        match multiply.other {
+            Src::Reg(reg, high) => self.read_reg_extended(other, reg, high, size, signed),
+            Src::Imm(value) => self.a.mov_imm(other, value),
+            Src::Mem => unreachable!("only the first factor is in memory"),
+        }
+        self.a.imul_rr(factor, other, false);
+        // These flags replace a deferred record whole.
+        self.pending_flags = None;
+        match (multiply.product, size) {
+            (Product::Low(reg), _) => self.write_reg(reg, false, size, factor),
+            // AX is written as one word: AL and AH of the product are where they belong.
+            (Product::Accumulator, 1) => self.write_reg(GUEST_RAX, false, 2, factor),
+            (Product::Accumulator, _) => {
+                self.write_reg(GUEST_RAX, false, 2, factor);
+                self.a.mov_rr(other, factor, false);
+                self.a.shift_ri(SHR, other, bits, false);
+                self.write_reg(GUEST_RDX, false, 2, other);
+            }
+        }
+        self.live = false;
+        if flags_dead_after(self.insns, index as usize) {
+            return;
+        }
+        // CF = OF = the product is not its own low half extended.
+        self.a.ext_rr(other, factor, size, signed);
+        self.a.alu_rr(CMP, other, factor, false);
+        self.a.setcc(NE, overflow);
+        self.a.ext_rr(overflow, overflow, 1, false);
+        self.a.mov_imm(OPERAND, IMUL_OVERFLOW_FLAGS as u64);
+        self.a.imul_rr(OPERAND, overflow, false);
+        self.store_lazy(LazyFlagsOp::SzpCfOf, size);
     }
 }
 

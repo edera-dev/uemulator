@@ -55,8 +55,9 @@ pub fn home() -> Result<PathBuf, String> {
 }
 
 fn home_from(env: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
-    if let Some(dir) = env("UEMULATOR_HOME") {
-        return Ok(dir.into());
+    // Absolute, because machine.toml keeps paths under it and is read from other directories.
+    if let Some(dir) = env("UEMULATOR_HOME").filter(|dir| !dir.is_empty()) {
+        return std::path::absolute(&dir).map_err(|e| format!("UEMULATOR_HOME {dir}: {e}"));
     }
     let home = env("HOME").ok_or_else(|| "HOME not set".to_string())?;
     Ok(Path::new(&home).join(".uemulator"))
@@ -1249,6 +1250,22 @@ mod tests {
         assert_eq!(home_from(env_of(&env)).unwrap(), PathBuf::from("/data/emu"));
     }
 
+    /// `machine.toml` keeps the paths of the disks made under the home, so a relative one would
+    /// boot only from the directory the machine was created in.
+    #[test]
+    fn a_relative_home_is_made_absolute_and_an_empty_one_is_unset() {
+        let env = [("UEMULATOR_HOME", "scratch/emu"), ("HOME", "/home/me")];
+        assert_eq!(
+            home_from(env_of(&env)).unwrap(),
+            std::env::current_dir().unwrap().join("scratch/emu")
+        );
+        let env = [("UEMULATOR_HOME", ""), ("HOME", "/home/me")];
+        assert_eq!(
+            home_from(env_of(&env)).unwrap(),
+            PathBuf::from("/home/me/.uemulator")
+        );
+    }
+
     #[test]
     fn home_falls_back_to_dot_uemulator_under_home() {
         let env = [("HOME", "/home/me")];
@@ -1265,8 +1282,13 @@ mod tests {
 
     #[test]
     fn uemulator_home_works_without_home() {
-        let env = [("UEMULATOR_HOME", "C:\\emu")];
-        assert_eq!(home_from(env_of(&env)).unwrap(), PathBuf::from("C:\\emu"));
+        let dir = if cfg!(windows) {
+            "C:\\emu"
+        } else {
+            "/data/emu"
+        };
+        let env = [("UEMULATOR_HOME", dir)];
+        assert_eq!(home_from(env_of(&env)).unwrap(), PathBuf::from(dir));
     }
 
     #[test]
