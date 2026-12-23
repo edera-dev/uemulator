@@ -875,8 +875,9 @@ struct Translation {
     /// The probe was a store's. A load's does not see read-only pages, code pages and pages
     /// the dirty log watches, all of which a store must miss.
     writable: bool,
-    /// What the host address in the register was found to be a multiple of. It is that of the
-    /// guest address too, up to a page.
+    /// What `key + origin`, the guest address, was found to be a multiple of. The host address in
+    /// the register is one too up to 16, all that the allocator aligns guest RAM to; the ordered
+    /// and exclusive accesses rely on that.
     alignment: u64,
     /// What is left of `probe_groups::Group::reuse`, to pick which one to give up.
     expected_uses: u32,
@@ -4392,12 +4393,34 @@ impl<'a> Gen<'a> {
         HostAddress::Sum(address)
     }
 
-    /// Branches to `slow` unless `register` is a multiple of `alignment`. Clobbers `SCRATCH_A`.
-    fn check_alignment(&mut self, register: u32, alignment: u64, slow: Label) {
-        if alignment > 1 {
-            self.and_constant(SCRATCH_A, register, alignment - 1);
-            self.asm.cbnz(SCRATCH_A, slow, true);
-        }
+    /// Branches to `slow` unless `address` is a multiple of `alignment`, a power of two up to a zmm
+    /// register's size: the guest address, for the host's may not be when it is
+    /// (`Translation::alignment`). Clobbers `SCRATCH_A`.
+    fn require_alignment(&mut self, address: GuestAddress, alignment: u64, slow: Label) {
+        let displacement = address.displacement & (alignment as i64 - 1);
+        let low = match address.key {
+            // The block's page is aligned to more than any operand.
+            AddressKey::Page
+            | AddressKey::Registers {
+                base: None,
+                index: None,
+            } => {
+                if displacement != 0 {
+                    self.asm.b(slow);
+                }
+                return;
+            }
+            AddressKey::Registers {
+                base: Some(base),
+                index: None,
+            } if displacement == 0 => pinned_host(base),
+            key => {
+                self.compute_address(GuestAddress { key, displacement }, SCRATCH_A);
+                SCRATCH_A
+            }
+        };
+        self.and_constant(SCRATCH_A, low, alignment - 1);
+        self.asm.cbnz(SCRATCH_A, slow, true);
     }
 
     /// One guest access, through a translation the block holds, or with a probe that makes one
@@ -4513,13 +4536,14 @@ impl<'a> Gen<'a> {
             } => {
                 #[cfg(jit_profile)]
                 let outer = self.asm.enter_role(Role::Probe);
-                self.add_displacement(SCRATCH_B, host, offset, SCRATCH_B);
-                if offset & (alignment as i64 - 1) != 0 {
-                    self.check_alignment(SCRATCH_B, alignment, slow);
-                } else if translation.alignment < alignment {
-                    self.check_alignment(host, alignment, slow);
-                    translation.alignment = alignment;
+                let whole = offset & (alignment as i64 - 1) == 0;
+                if !whole || translation.alignment < alignment {
+                    self.require_alignment(address, alignment, slow);
+                    if whole {
+                        translation.alignment = alignment;
+                    }
                 }
+                self.add_displacement(SCRATCH_B, host, offset, SCRATCH_B);
                 #[cfg(jit_profile)]
                 self.asm.leave_role(outer);
             }
@@ -9196,8 +9220,7 @@ impl<'a> Gen<'a> {
     /// cmpxchg16b: rdx:rax against the 16 aligned bytes; equal, they become rcx:rbx and ZF is
     /// set, else rdx:rax takes them and ZF is clear (the only flag that changes, so the flags
     /// are materialized first). Exclusive pair accesses with threads, as `memory_rmw`; a
-    /// misaligned operand (#GP) and a TLB miss go to the interpreter, and so does one that only
-    /// host memory has misaligned.
+    /// misaligned operand (#GP) and a TLB miss go to the interpreter.
     fn cmpxchg16b(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) -> bool {
         const OPERAND_BYTES: u8 = 16;
         // The guest registers are read straight from their pinned host registers.
@@ -9215,11 +9238,6 @@ impl<'a> Gen<'a> {
         self.asm.cbnz(SCRATCH_A, slow, true);
         self.tlb_probe(OPERAND_BYTES, TLB_TAG_WRITE_OFFSET, slow);
         self.asm.add(host, ADDRESS, host, true);
-        if self.ordered_memory {
-            // Guest RAM may start 8 bytes off, where the host's atomics fault.
-            self.and_constant(SCRATCH_A, host, OPERAND_BYTES as u64 - 1);
-            self.asm.cbnz(SCRATCH_A, slow, true);
-        }
         if self.ordered_memory && self.lse {
             self.cmpxchg16b_lse(host);
             self.asm.bind(resume);

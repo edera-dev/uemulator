@@ -350,7 +350,7 @@ fn a_misaligned_operand_that_mm_allows_leaves_the_alignment_unknown() {
         &TWO_OPERANDS_THEN_AN_ALIGNED_STORE,
     ] {
         for offset in [0x400, 0x401, 0x408, 0xfc8, 0xfe8] {
-            for ram_offset in [0, 8] {
+            for ram_offset in RAM_PAGE_OFFSETS {
                 check_body_with(body, RW_AFTER_READ_ONLY + offset, |harness| {
                     harness.cpu.mxcsr |= MXCSR_MISALIGNED;
                     harness.place_ram_at_page_offset(ram_offset);
@@ -363,9 +363,19 @@ fn a_misaligned_operand_that_mm_allows_leaves_the_alignment_unknown() {
 // The allocator need not align guest RAM to a page: what an address is a multiple of and how far
 // it is from the end of its page are the guest address's, never the host's.
 
-const RAM_PAGE_OFFSETS: [usize; 4] = [0, 8, 16, 32];
-/// Aligned operands of a group, for an rsi that is a multiple of 16.
-const ALIGNED_OPERANDS: [&[u8]; 6] = [
+/// Real allocators give 16 bytes, which the ordered accesses of the aarch64 blocks need.
+const RAM_PAGE_OFFSETS: [usize; 4] = if cfg!(target_arch = "aarch64") {
+    [0, 16, 32, 48]
+} else {
+    [0, 8, 16, 32]
+};
+/// Aligned operands of a group, for an rsi that is a multiple of 32.
+const ALIGNED_OPERANDS: [&[u8]; 7] = [
+    // mov rax,[rsi+8]; vmovdqa ymm1,[rsi]; vmovdqa ymm2,[rsi+64]; vmovdqa [rsi+32],ymm1
+    &[
+        0x48, 0x8b, 0x46, 0x08, 0xc5, 0xfd, 0x6f, 0x0e, 0xc5, 0xfd, 0x6f, 0x56, 0x40, 0xc5, 0xfd,
+        0x7f, 0x4e, 0x20,
+    ],
     &AN_OPERAND_THEN_ALIGNED_MOVES,
     &AN_OPERAND_AMONG_SCALARS,
     // mov rax,[rsi+8]; movaps xmm0,[rsi+16]; movaps [rsi+32],xmm0; paddd xmm0,[rsi+48]
@@ -392,9 +402,10 @@ const ALIGNED_OPERANDS: [&[u8]; 6] = [
 #[test]
 fn aligned_operands_of_a_group_fault_alike_wherever_the_ram_is() {
     for body in ALIGNED_OPERANDS {
-        for offset in [0x400, 0x401, 0x408, 0xfc8] {
+        for offset in [0x400, 0x401, 0x408, 0x410, 0xfc8] {
             for ram_offset in RAM_PAGE_OFFSETS {
-                check_body_with(body, RW_AFTER_READ_ONLY + offset, |harness| {
+                // The warm rounds' page: a miss would have the operand probe, and check, alone.
+                check_body_with(body, RW_BEFORE_UNMAPPED + offset, |harness| {
                     harness.place_ram_at_page_offset(ram_offset);
                 });
             }
@@ -423,7 +434,8 @@ fn aligned_operands_of_a_group_stay_in_generated_code_wherever_the_ram_is() {
         for ram_offset in RAM_PAGE_OFFSETS {
             let mut harness = Harness::new(&code);
             layout_setup(&mut harness);
-            harness.cpu.cr4 |= CR4_OSFXSR;
+            harness.cpu.cr4 |= CR4_OSFXSR | CR4_OSXSAVE;
+            harness.cpu.xcr0 = XCR0_SUPPORTED;
             harness.cpu.gpr[RSI] = WARM_ADDRESS;
             harness.cpu.gpr[R9] = ITERATIONS;
             harness.place_ram_at_page_offset(ram_offset);
