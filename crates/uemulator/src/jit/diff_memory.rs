@@ -10,7 +10,7 @@ use crate::testkit::*;
 const PAGE_BYTES: u64 = 4096;
 const PTE_PRESENT: u64 = 1;
 const PTE_WRITABLE: u64 = 2;
-const CR0_WRITE_PROTECT: u64 = 1 << 16;
+pub(super) const CR0_WRITE_PROTECT: u64 = 1 << 16;
 /// A page table (free RAM) that maps the 2 MiB around `SCRATCH` with 4 KiB pages, so single pages
 /// can be made absent or read-only. `boot::load` identity-maps everything with 2 MiB pages.
 const PAGE_TABLE: u64 = 0x30_0000;
@@ -23,7 +23,7 @@ const HUGE_PAGE_SHIFT: u32 = 21;
 pub(super) const RW_BEFORE_UNMAPPED: u64 = SCRATCH + 0x10_000;
 const UNMAPPED: u64 = SCRATCH + 0x11_000;
 const RW_AFTER_UNMAPPED: u64 = SCRATCH + 0x12_000;
-const READ_ONLY: u64 = SCRATCH + 0x13_000;
+pub(super) const READ_ONLY: u64 = SCRATCH + 0x13_000;
 pub(super) const RW_AFTER_READ_ONLY: u64 = SCRATCH + 0x14_000;
 pub(super) const LAYOUT_PAGES: [u64; 5] = [
     RW_BEFORE_UNMAPPED,
