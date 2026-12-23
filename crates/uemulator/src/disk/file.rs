@@ -9,8 +9,16 @@ struct SyncedFile {
     file: File,
     /// True from the start: whoever wrote the file before may not have synced it.
     unsynced: bool,
+    /// A sync failed. The host kernel may have dropped the pages it could not write and forgotten
+    /// about them, so the next sync can succeed with their data gone (Linux clears the error once
+    /// it is reported): no later one says that the data is safe. QEMU's `file-posix.c` does the
+    /// same (`page_cache_inconsistent`).
+    lost_writes: bool,
     #[cfg(test)]
     syncs: u32,
+    /// Makes the next sync fail, once.
+    #[cfg(test)]
+    fail_next_sync: bool,
 }
 
 impl SyncedFile {
@@ -18,8 +26,11 @@ impl SyncedFile {
         SyncedFile {
             file,
             unsynced: true,
+            lost_writes: false,
             #[cfg(test)]
             syncs: 0,
+            #[cfg(test)]
+            fail_next_sync: false,
         }
     }
 
@@ -33,6 +44,7 @@ impl SyncedFile {
     /// unmount, and `F_FULLFSYNC` empties the drive's whole cache each time, so a flush with
     /// nothing behind it is left out, as QEMU does (`bdrv_co_flush`'s `flushed_gen`).
     fn sync(&mut self) -> io::Result<()> {
+        self.check_lost_writes()?;
         if !self.unsynced {
             return Ok(());
         }
@@ -40,15 +52,33 @@ impl SyncedFile {
         {
             self.syncs += 1;
         }
-        self.file.sync_data()?;
+        self.sync_file().inspect_err(|_| self.lost_writes = true)?;
         self.unsynced = false;
         Ok(())
+    }
+
+    fn sync_file(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if core::mem::take(&mut self.fail_next_sync) {
+            return Err(io::Error::other("injected"));
+        }
+        self.file.sync_data()
+    }
+
+    fn check_lost_writes(&self) -> io::Result<()> {
+        match self.lost_writes {
+            true => Err(io::Error::other(
+                "an earlier sync of this file failed, so writes may be lost",
+            )),
+            false => Ok(()),
+        }
     }
 
     /// Orders the writes so far before later ones. `F_BARRIERFSYNC` does that without waiting
     /// for the drive to empty its cache, which `sync_data`'s `F_FULLFSYNC` does; file systems
     /// without it (anything but APFS and HFS+) get the sync.
     fn barrier(&mut self) -> io::Result<()> {
+        self.check_lost_writes()?;
         #[cfg(all(target_vendor = "apple", feature = "jit"))]
         if self.unsynced {
             use std::os::fd::AsRawFd;
@@ -65,6 +95,7 @@ impl SyncedFile {
                 .raw_os_error()
                 .is_some_and(|code| unsupported.contains(&code))
             {
+                self.lost_writes = true;
                 return Err(error);
             }
         }
@@ -267,6 +298,22 @@ impl ImageStorage for ImageFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_a_failed_sync_no_flush_or_barrier_says_that_the_data_is_safe() {
+        let path = std::env::temp_dir().join(format!("uemulator-lost-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut image = ImageFile::create(&path).unwrap();
+        image.write_at(0, &[1; 512]).unwrap();
+        image.file.fail_next_sync = true;
+        assert!(image.flush().is_err());
+        assert!(image.flush().is_err(), "the retry");
+        image.write_at(0, &[2; 512]).unwrap();
+        assert!(image.write_barrier().is_err());
+        assert!(image.flush().is_err());
+        drop(image);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn a_flush_syncs_the_file_once_per_batch_of_writes_and_a_barrier_does_not_count() {
