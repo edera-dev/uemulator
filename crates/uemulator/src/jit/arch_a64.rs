@@ -135,7 +135,10 @@ fn reload_pinned(asm: &mut Asm) {
 }
 
 fn bytes(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    // The host is little-endian too, so the words' bytes are in order already.
+    const _: () = assert!(cfg!(target_endian = "little"));
+    // SAFETY: any initialized word is four bytes.
+    unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, size_of_val(words)) }.to_vec()
 }
 
 const JUMP_CACHE_ARGUMENT: u32 = 2;

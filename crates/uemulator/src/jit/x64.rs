@@ -511,6 +511,16 @@ impl Asm {
         }
     }
 
+    /// Makes room for what a block of `count` guest instructions usually takes, all at once.
+    pub fn expect_instructions(&mut self, count: usize) {
+        const USUAL_BYTES: usize = 96;
+        const USUAL_LABELS: usize = 4;
+        self.code.reserve(count * USUAL_BYTES);
+        self.labels.reserve(count * USUAL_LABELS);
+        self.fixups.reserve(count * USUAL_LABELS);
+        self.relocs.reserve(count);
+    }
+
     pub fn here(&self) -> u64 {
         self.base + self.code.len() as u64
     }

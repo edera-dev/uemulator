@@ -445,6 +445,18 @@ impl Asm {
         }
     }
 
+    /// Makes room for what a block of `count` guest instructions usually takes, all at once:
+    /// growing the lists step by step was a twentieth of a kernel boot.
+    pub fn expect_instructions(&mut self, count: usize) {
+        const USUAL_WORDS: usize = 24;
+        const USUAL_LABELS: usize = 4;
+        self.code.reserve(count * USUAL_WORDS);
+        self.labels.reserve(count * USUAL_LABELS);
+        self.fixes.reserve(count * USUAL_LABELS);
+        self.pool.reserve(count);
+        self.relocs.reserve(count);
+    }
+
     /// Makes writes to the registers in `mask` a bug (see `put`). Block code only.
     pub fn reserve(&mut self, mask: u32) {
         self.reserved = mask;

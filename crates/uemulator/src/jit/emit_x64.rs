@@ -8703,6 +8703,7 @@ impl<'a> Gen<'a> {
         self.entry_rip = rips[0];
         self.plan = RegionPlan::of(self.insns, rips);
         self.joins = vec![None; count];
+        self.a.expect_instructions(count);
         if self.addrs.chain != 0 {
             self.link_entry();
         }

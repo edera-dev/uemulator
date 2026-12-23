@@ -115,7 +115,8 @@ impl ExecMem {
     }
 
     /// Replaces one aligned 64-bit data word inside generated code (a cross-page link's expected
-    /// host page) with a single atomic store, as `write_word` does for an instruction.
+    /// host page) with a single atomic store. No instruction cache flush: generated code loads
+    /// it, never runs it.
     pub fn write_u64(&self, offset: usize, value: u64) {
         assert!(
             offset.is_multiple_of(core::mem::size_of::<u64>())
@@ -130,7 +131,6 @@ impl ExecMem {
             let _writable = self.writable();
             core::sync::atomic::AtomicU64::from_ptr(target)
                 .store(value, core::sync::atomic::Ordering::Release);
-            imp::flush(target as *mut u8, core::mem::size_of::<u64>());
         }
     }
 
