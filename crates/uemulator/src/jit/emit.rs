@@ -927,6 +927,12 @@ enum SpanCheck {
     Nothing,
 }
 
+/// The key of the addresses that go through the stack entry (`Gen::probe_stack_entry`).
+const STACK: AddressKey = AddressKey::Registers {
+    base: Some(RSP),
+    index: None,
+};
+
 type Translations = [Option<Translation>; TRANSLATION_HOSTS.len()];
 
 /// The data half of a guest access.
@@ -982,7 +988,8 @@ struct UnmergedAccess {
 }
 
 /// A probe that goes on to the slot's displaced entry (`TLB_DISPLACED_OFFSET`) when it misses
-/// (`Gen::probe_either_page`), out of line.
+/// (`Gen::probe_either_page`), or from the stack entry to the slot's (`Gen::probe_stack_entry`),
+/// out of line.
 struct DisplacedProbe {
     entry: Label,
     /// Right after the inline probe, whose results a hit has: the addend in `SCRATCH_B`.
@@ -993,6 +1000,7 @@ struct DisplacedProbe {
     offset: i64,
     stores: bool,
     alignment: u64,
+    stack_entry: bool,
 }
 
 /// For `Gen::check_lane_writes`: from `at` on a slot holds a new value of its lane, and how many
@@ -2075,6 +2083,8 @@ pub(crate) struct Addrs {
     /// `arch_a64::displaced_probe` for a load's probe and a store's, by the logarithm of the
     /// alignment it checks.
     pub displaced_probe: [[Stub; PROBE_ALIGNMENTS]; 2],
+    /// `arch_a64::stack_refill`, likewise.
+    pub stack_refill: [[Stub; PROBE_ALIGNMENTS]; 2],
 }
 
 /// How many alignments a probe can ask for: powers of two up to a zmm register's size.
@@ -3700,10 +3710,60 @@ impl<'a> Gen<'a> {
             offset,
             stores: tag_offset == TLB_TAG_WRITE_OFFSET,
             alignment,
+            stack_entry: false,
         });
     }
 
-    /// The out-of-line halves of `probe_either_page` and `stack_probe`.
+    /// `probe_either_page` with the half's stack entry (`TLB_HEADER_ENTRIES`) in place of a slot,
+    /// for a range that starts at an address made from rsp. The entry lets loads and stores
+    /// through alike; what is not in it is looked for in the slot, out of line, and copied there
+    /// if stores may use it. `alignment` is asked of `start`, and `offset` is not negative.
+    /// Clobbers `FLUSH_SCRATCH` as well.
+    fn probe_stack_entry(
+        &mut self,
+        start: u32,
+        offset: i64,
+        stores: bool,
+        miss: Label,
+        alignment: u64,
+    ) {
+        const STACK_ENTRY: i32 = -(size_of::<TlbEntry>() as i32);
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Probe);
+        let (tag, addend, different) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
+        self.asm.ldp_off(tag, addend, TLB_BASE, STACK_ENTRY);
+        if offset == 0 {
+            self.asm.eor_lsr(different, tag, start, PAGE_SHIFT);
+        } else {
+            // Both ends: no slot says which page the start is in.
+            self.add_displacement(different, start, offset, different);
+            self.asm.eor_lsr(different, tag, different, PAGE_SHIFT);
+            self.asm.eor_lsr(tag, tag, start, PAGE_SHIFT);
+            self.asm.orr(different, different, tag, true);
+        }
+        if alignment > 1 {
+            // The bits that have to be zero, at the top, where a page number has none.
+            let to_the_top = u64::BITS - alignment.trailing_zeros();
+            self.asm.orr_lsl(different, different, start, to_the_top);
+        }
+        let (entry, hit) = (self.asm.label(), self.asm.label());
+        self.asm.cbnz(different, entry, true);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
+        self.asm.bind(hit);
+        self.displaced_probes.push(DisplacedProbe {
+            entry,
+            hit,
+            miss,
+            start,
+            offset,
+            stores,
+            alignment,
+            stack_entry: true,
+        });
+    }
+
+    /// The out-of-line halves of `probe_either_page` and `probe_stack_entry`.
     fn emit_displaced_probes(&mut self) {
         for probe in core::mem::take(&mut self.displaced_probes) {
             self.asm.bind(probe.entry);
@@ -3711,7 +3771,12 @@ impl<'a> Gen<'a> {
             self.profile_begin(None, "displaced probe");
             self.asm.mov(SCRATCH_A, probe.start);
             self.add_displacement(SCRATCH_C, probe.start, probe.offset, SCRATCH_C);
-            let stubs = &self.addrs.displaced_probe[probe.stores as usize];
+            let stubs = if probe.stack_entry {
+                &self.addrs.stack_refill
+            } else {
+                &self.addrs.displaced_probe
+            };
+            let stubs = &stubs[probe.stores as usize];
             let stub = stubs[probe.alignment.trailing_zeros() as usize];
             self.asm.bl_leaf(stub.address());
             self.asm.cbnz(SCRATCH_C, probe.miss, true);
@@ -3861,6 +3926,7 @@ impl<'a> Gen<'a> {
             size,
             SpanCheck::Whole,
             stack,
+            stack,
             insn_index,
             rip,
         );
@@ -3889,13 +3955,15 @@ impl<'a> Gen<'a> {
             size,
             SpanCheck::Whole,
             stack,
+            stack,
             insn_index,
             rip,
         );
     }
 
     /// One access at the guest address in host register `address` (`ADDRESS` or a pinned guest
-    /// register), behind a probe of its own.
+    /// register), behind a probe of its own, of the stack entry if `stack_entry`. `stack` marks an
+    /// implicit stack access, whose address is a multiple of the size but for odd code.
     #[allow(clippy::too_many_arguments)]
     fn single_access(
         &mut self,
@@ -3904,6 +3972,7 @@ impl<'a> Gen<'a> {
         size: u8,
         check: SpanCheck,
         stack: bool,
+        stack_entry: bool,
         insn_index: u32,
         rip: u64,
     ) {
@@ -3919,7 +3988,15 @@ impl<'a> Gen<'a> {
             slow,
         } = transfer
         {
-            let host = self.single_host_address(address, check, size, stores, alignment, slow);
+            let host = self.single_host_address(
+                address,
+                check,
+                size,
+                stores,
+                alignment,
+                stack_entry,
+                slow,
+            );
             self.finish_host_address(host);
             return;
         }
@@ -3946,9 +4023,18 @@ impl<'a> Gen<'a> {
                 },
             ),
         };
-        self.probe_page(address, address, last, tag, entry, 0, 1);
-        if check == SpanCheck::Whole {
-            self.tlb_probe_alignment(address, size, entry);
+        let stores = transfer.stores();
+        if stack_entry && stack {
+            self.probe_stack_entry(address, 0, stores, entry, size as u64);
+        } else {
+            if stack_entry {
+                self.probe_stack_entry(address, last, stores, entry, 1);
+            } else {
+                self.probe_page(address, address, last, tag, entry, 0, 1);
+            }
+            if check == SpanCheck::Whole {
+                self.tlb_probe_alignment(address, size, entry);
+            }
         }
         self.probed_transfer(address, transfer, size);
         self.asm.bind(resume);
@@ -4071,10 +4157,6 @@ impl<'a> Gen<'a> {
     }
 
     fn span_check(&self, address: GuestAddress, transfer: &Transfer, size: u8) -> SpanCheck {
-        const STACK: AddressKey = AddressKey::Registers {
-            base: Some(RSP),
-            index: None,
-        };
         let naturally_placed = address.displacement.rem_euclid(size as i64) == 0;
         let host_address = matches!(transfer, Transfer::HostAddress { .. });
         if size == 1 {
@@ -4199,7 +4281,8 @@ impl<'a> Gen<'a> {
             return self.guest_access(address, transfer, size, false, insn_index, rip);
         }
         self.effective_address(insn, next_rip, ADDRESS);
-        self.single_host_address(ADDRESS, SpanCheck::Whole, size, stores, alignment, slow)
+        let check = SpanCheck::Whole;
+        self.single_host_address(ADDRESS, check, size, stores, alignment, false, slow)
     }
 
     /// Puts all of `host` in `SCRATCH_B`.
@@ -4210,6 +4293,7 @@ impl<'a> Gen<'a> {
     }
 
     /// Probes for the guest address in `address` alone; a miss or a misaligned one goes to `slow`.
+    #[allow(clippy::too_many_arguments)]
     fn single_host_address(
         &mut self,
         address: u32,
@@ -4217,6 +4301,7 @@ impl<'a> Gen<'a> {
         size: u8,
         stores: bool,
         alignment: u64,
+        stack_entry: bool,
         slow: Label,
     ) -> HostAddress {
         let tag = if stores {
@@ -4234,7 +4319,11 @@ impl<'a> Gen<'a> {
             last == 0 || alignment == 1,
             "the compare is with the last byte"
         );
-        self.probe_either_page(address, last, tag, slow, alignment);
+        if stack_entry {
+            self.probe_stack_entry(address, last, stores, slow, alignment);
+        } else {
+            self.probe_either_page(address, last, tag, slow, alignment);
+        }
         HostAddress::Sum(address)
     }
 
@@ -4284,17 +4373,34 @@ impl<'a> Gen<'a> {
                 None => {
                     let register = self.address_register(address);
                     let check = self.span_check(address, &transfer, size);
+                    let stack_entry = address.key == STACK;
                     if let Transfer::HostAddress {
                         stores,
                         alignment,
                         slow,
                     } = transfer
                     {
-                        return self
-                            .single_host_address(register, check, size, stores, alignment, slow);
+                        return self.single_host_address(
+                            register,
+                            check,
+                            size,
+                            stores,
+                            alignment,
+                            stack_entry,
+                            slow,
+                        );
                     }
                     if check != SpanCheck::Aligned {
-                        self.single_access(register, transfer, size, check, stack, insn_index, rip);
+                        self.single_access(
+                            register,
+                            transfer,
+                            size,
+                            check,
+                            stack,
+                            stack_entry,
+                            insn_index,
+                            rip,
+                        );
                         return HostAddress::Whole;
                     }
                     let tag = if transfer.stores() {
@@ -4302,7 +4408,12 @@ impl<'a> Gen<'a> {
                     } else {
                         TLB_TAG_READ_OFFSET
                     };
-                    self.probe_page(register, register, 0, tag, entry, 0, size as u64);
+                    if stack_entry {
+                        let stores = transfer.stores();
+                        self.probe_stack_entry(register, 0, stores, entry, size as u64);
+                    } else {
+                        self.probe_page(register, register, 0, tag, entry, 0, size as u64);
+                    }
                     self.probed_transfer(register, transfer, size);
                     let resume = self.asm.label();
                     self.asm.bind(resume);
@@ -4487,7 +4598,11 @@ impl<'a> Gen<'a> {
         } else {
             TLB_TAG_READ_OFFSET
         };
-        self.probe_either_page(start, other_end, tag, miss, alignment);
+        if key == STACK && other_end >= 0 {
+            self.probe_stack_entry(start, other_end, writable, miss, alignment);
+        } else {
+            self.probe_either_page(start, other_end, tag, miss, alignment);
+        }
         self.asm.add(host, start, SCRATCH_B, true);
         self.asm.written &= !(1 << host);
         self.translation_hosts_used |= 1 << host;
@@ -4607,6 +4722,9 @@ impl<'a> Gen<'a> {
                 unmerged.size,
                 SpanCheck::Whole,
                 unmerged.stack,
+                // The stack entry has been tried, or the range is in two pages, and its accesses
+                // would take turns at the entry.
+                false,
                 unmerged.insn_index,
                 unmerged.rip,
             );
@@ -6206,6 +6324,7 @@ impl<'a> Gen<'a> {
                         transfer,
                         size,
                         SpanCheck::Whole,
+                        false,
                         false,
                         insn_index,
                         rip,
@@ -11412,7 +11531,9 @@ impl<'a> Gen<'a> {
                 .sub_imm(ADDRESS, start, run.low.unsigned_abs() as u32, true);
             ADDRESS
         };
-        self.stack_probe(address, run.span as u32, run.stores, fallback.entry);
+        // From the first slot to the last. A stack is aligned; what is not is only slower.
+        let to_last = run.span - SLOT;
+        self.probe_stack_entry(address, to_last, run.stores, fallback.entry, SLOT as u64);
         let mut cursor = StackCursor {
             host: StackHost::Sum(address, SCRATCH_B),
             low: run.low,
@@ -11487,63 +11608,6 @@ impl<'a> Gen<'a> {
             pending_at_resume: self.pending_flags,
             live_at_resume: self.live,
             ..fallback
-        });
-    }
-
-    /// `tlb_probe` for `span` bytes of whole slots at the address in `address`, a register it
-    /// keeps, leaving the addend in `SCRATCH_B`. A store's compare takes the start of the last
-    /// slot with its low three bits, so that one `and` and one compare find a slot off its
-    /// alignment as well as another page: a stack is aligned, and what is not is only slower.
-    /// No tag has any of those bits set (`TLB_TAG_SHADOW_STACK`).
-    fn stack_probe(&mut self, address: u32, span: u32, stores: bool, miss: Label) {
-        const SLOT_MASK: u64 = SLOT as u64 - 1;
-        const { assert!((TLB_TAG_SHADOW_STACK | TLB_TAG_READ_ONLY) & SLOT_MASK == 0) };
-        let displaced = self.asm.label();
-        #[cfg(jit_profile)]
-        let outer = self.asm.enter_role(Role::Probe);
-        let (entry, tag, addend, last) = (SCRATCH_A, SCRATCH_A, SCRATCH_B, SCRATCH_C);
-        self.asm.ubfx(
-            entry,
-            address,
-            PAGE_SHIFT,
-            TLB_ENTRIES_PER_MODE.trailing_zeros(),
-            true,
-        );
-        self.asm.add_lsl(entry, TLB_BASE, entry, TLB_ENTRY_SHIFT);
-        self.asm.ldp_off(tag, addend, entry, TLB_TAG_OFFSET as i32);
-        if stores {
-            let slot = if span == SLOT as u32 {
-                address
-            } else {
-                self.asm.add_imm(last, address, span - SLOT as u32, true);
-                last
-            };
-            self.and_constant(last, slot, !PAGE_MASK | SLOT_MASK);
-            self.asm.eor(last, tag, last, true);
-        } else {
-            if self.ordered_memory {
-                // `ldapr` takes aligned slots only. (Not tested with the page: a read ignores
-                // the tag's rights bits, which are the low ones.)
-                self.and_constant(last, address, SLOT_MASK);
-                self.asm.cbnz(last, miss, true);
-            }
-            self.asm.add_imm(last, address, span - 1, true);
-            self.asm.eor(last, tag, last, true);
-            self.asm.lsr_imm(last, last, PAGE_SHIFT);
-        }
-        self.asm.cbnz(last, displaced, true);
-        #[cfg(jit_profile)]
-        self.asm.leave_role(outer);
-        let hit = self.asm.label();
-        self.asm.bind(hit);
-        self.displaced_probes.push(DisplacedProbe {
-            entry: displaced,
-            hit,
-            miss,
-            start: address,
-            offset: (span - SLOT as u32) as i64,
-            stores,
-            alignment: SLOT as u64,
         });
     }
 
@@ -15946,6 +16010,7 @@ mod tests {
         store: [Stub::DUMMY; 4],
         store_stack: [Stub::DUMMY; 2],
         displaced_probe: [[Stub::DUMMY; PROBE_ALIGNMENTS]; 2],
+        stack_refill: [[Stub::DUMMY; PROBE_ALIGNMENTS]; 2],
         arm_float: Stub::DUMMY,
     };
 

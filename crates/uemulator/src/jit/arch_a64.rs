@@ -372,6 +372,8 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         displaced_probe: [false, true].map(|stores| {
             core::array::from_fn(|shift| displaced_probe(&mut asm, stores, 1 << shift))
         }),
+        stack_refill: [false, true]
+            .map(|stores| core::array::from_fn(|shift| stack_refill(&mut asm, stores, 1 << shift))),
     };
     asm.finish();
     Prologue {
@@ -1151,6 +1153,59 @@ fn displaced_probe(asm: &mut Asm, stores: bool, alignment: u64) -> Stub {
     Stub(start)
 }
 
+/// Where a probe of the stack entry (`Gen::probe_stack_entry`) goes that missed: looks for the
+/// range in the slot's data and displaced entries, and copies one that lets stores through to the
+/// stack entry, for the next. In: the range's start in `SCRATCH_A` and its last access's in
+/// `SCRATCH_C`, both multiples of `alignment` or neither. Out: as `displaced_probe`, and it touches
+/// no more than that either.
+fn stack_refill(asm: &mut Asm, stores: bool, alignment: u64) -> Stub {
+    const STACK_ENTRY: i32 = -(core::mem::size_of::<TlbEntry>() as i32);
+    const TLB_ENTRY_SHIFT: u32 = core::mem::size_of::<TlbEntry>().trailing_zeros();
+    const SLOT_BITS: u32 = TLB_ENTRIES_PER_MODE.trailing_zeros();
+    let (tag, addend, page) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
+    let start = asm.here();
+    let (miss, copy, hit) = (asm.label(), asm.label(), asm.label());
+    // In two pages.
+    asm.eor(tag, tag, page, true);
+    asm.lsr_imm(tag, tag, PAGE_SHIFT);
+    asm.cbnz(tag, miss, true);
+    if alignment > 1 {
+        assert!(asm.and_imm(tag, page, alignment - 1, true));
+        asm.cbnz(tag, miss, true);
+    }
+    // The page's number from here on.
+    asm.lsr_imm(page, page, PAGE_SHIFT);
+    asm.ubfx(tag, page, 0, SLOT_BITS, true);
+    asm.add_lsl(tag, TLB_BASE, tag, TLB_ENTRY_SHIFT);
+    asm.ldp_off(tag, addend, tag, 0);
+    asm.eor_lsl(tag, tag, page, PAGE_SHIFT);
+    asm.cbz(tag, copy, true);
+    if !stores {
+        // Rights bits alone do not stop a load, but such an entry is not for the stack's.
+        asm.lsr_imm(tag, tag, PAGE_SHIFT);
+        asm.cbz(tag, hit, true);
+    }
+    asm.lsl_imm(tag, page, PAGE_SHIFT);
+    load_displaced_entry(asm, tag, addend, tag);
+    asm.eor_lsl(tag, tag, page, PAGE_SHIFT);
+    asm.cbz(tag, copy, true);
+    if !stores {
+        asm.lsr_imm(tag, tag, PAGE_SHIFT);
+        asm.cbnz(tag, miss, true);
+        count_displaced_hit(asm, tag, miss);
+        asm.b(hit);
+    }
+    asm.bind(miss);
+    asm.mov_imm(page, 1);
+    asm.ret();
+    asm.bind(copy);
+    asm.stp_off(page, addend, TLB_BASE, STACK_ENTRY);
+    asm.bind(hit);
+    asm.mov(page, a64::XZR);
+    asm.ret();
+    Stub(start)
+}
+
 /// Registers of the chain stub's calling convention (see `Gen::chain_exit`): the block
 /// has paid `ICOUNT`, and x1 holds the guest rip to continue at.
 const CHAIN_RIP: u32 = 1;
@@ -1497,7 +1552,8 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     symbols.push(addrs.arm_float.address());
     symbols.push(addrs.load_stack[stack_slot_index(4)].address());
     symbols.push(addrs.store_stack[stack_slot_index(4)].address());
-    let displaced_probes = addrs.displaced_probe.iter().flatten();
+    let displaced_probes = addrs.displaced_probe.iter().chain(&addrs.stack_refill);
+    let displaced_probes = displaced_probes.flatten();
     symbols.extend(displaced_probes.map(|stub| stub.address()));
     symbols
 }

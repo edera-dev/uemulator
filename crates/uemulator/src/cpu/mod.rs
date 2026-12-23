@@ -576,7 +576,7 @@ pub(crate) const TLB_INDEX_BITS: usize = 12;
 pub(crate) const TLB_ENTRIES_PER_MODE: usize = 1 << TLB_INDEX_BITS;
 /// Bytes from a slot's data entry to its exec entry in `Cpu::tlb`: each half is the data
 /// entries, the exec entries and the displaced data entries, so the offsets are the same in both
-/// halves.
+/// halves (`tlb_active_base` is the first data entry's address).
 pub(crate) const TLB_EXEC_OFFSET: usize = TLB_ENTRIES_PER_MODE * core::mem::size_of::<TlbEntry>();
 /// Bytes from a slot's data entry to its displaced one: the data entry another page last pushed
 /// out of the slot (`Cpu::fill_tlb`). The inline probes never look there, only what they miss to
@@ -585,10 +585,27 @@ pub(crate) const TLB_EXEC_OFFSET: usize = TLB_ENTRIES_PER_MODE * core::mem::size
 /// stack and libc's data of a small static-PIE or musl program with address randomization off
 /// (0x7fffffffe000 and 0x7ffff7ffe000), 377 million walks in one shell loop.
 pub(crate) const TLB_DISPLACED_OFFSET: usize = 2 * TLB_EXEC_OFFSET;
+/// Entries in front of each half's data entries, one cache line. The last is the half's stack
+/// entry, the others are unused.
+///
+/// The stack entry is a translation of its own for what goes through rsp in generated code: that
+/// probe needs no slot, and the stack's page competes with no other for one. Only the aarch64
+/// backend uses it. It is a copy of a data or displaced entry that lets stores through
+/// (`arch_a64::stack_refill`), and its tag is the page's number, not its address, so that one
+/// instruction compares it (`EMPTY_STACK_ENTRY` is no page's). Everything that empties entries or
+/// takes the write right from them has to empty it (`empty_stack_entries`).
+pub(crate) const TLB_HEADER_ENTRIES: usize = 4;
+pub(crate) const TLB_HEADER_BYTES: usize = TLB_HEADER_ENTRIES * core::mem::size_of::<TlbEntry>();
+pub(crate) const EMPTY_STACK_ENTRY: TlbEntry = TlbEntry {
+    tag: u64::MAX,
+    addend: 0,
+};
 /// Bytes of one privilege's half of `Cpu::tlb`.
-pub(crate) const TLB_HALF_BYTES: usize = 3 * TLB_EXEC_OFFSET;
-/// Entries in `Cpu::tlb`: data, exec and displaced data, for each privilege.
-pub(crate) const TLB_LEN: usize = 6 * TLB_ENTRIES_PER_MODE;
+pub(crate) const TLB_HALF_BYTES: usize = TLB_HEADER_BYTES + 3 * TLB_EXEC_OFFSET;
+/// Entries of one privilege's half of `Cpu::tlb`: the header, data, exec and displaced data.
+pub(crate) const TLB_HALF_ENTRIES: usize = TLB_HEADER_ENTRIES + 3 * TLB_ENTRIES_PER_MODE;
+#[cfg(test)]
+pub(crate) const TLB_LEN: usize = 2 * TLB_HALF_ENTRIES;
 /// How many accesses displaced entries serve in a row before one changes places with its slot's
 /// data entry. Of two pages in use at once one is then nearly always in the fast place, which
 /// swapping every time would not give, and a page in use pushed out by one that is not soon comes
@@ -597,7 +614,11 @@ pub(crate) const TLB_DISPLACED_HITS_PER_SWAP: u64 = 32;
 
 /// A fresh `Cpu::tlb` (or SVM's parked one), every entry empty.
 pub(crate) fn empty_tlb() -> Vec<TlbEntry> {
-    (0..TLB_LEN).map(TlbEntry::empty).collect()
+    let half = || {
+        let header = core::iter::repeat_n(EMPTY_STACK_ENTRY, TLB_HEADER_ENTRIES);
+        header.chain((0..3 * TLB_ENTRIES_PER_MODE).map(TlbEntry::empty))
+    };
+    half().chain(half()).collect()
 }
 
 /// Length of `Cpu::tlb_filled`: a bit for each slot of both halves.
@@ -866,7 +887,8 @@ pub(crate) struct Cpu {
     /// Host address of `ram[0]`.
     #[snapshot(skip)]
     pub ram_base: u64,
-    /// Two halves, supervisor then user, each `TLB_ENTRIES_PER_MODE` data entries, as many exec
+    /// Two halves, supervisor then user, each a header with the stack entry
+    /// (`TLB_HEADER_ENTRIES`), `TLB_ENTRIES_PER_MODE` data entries, as many exec
     /// entries and as many displaced data entries (`TlbEntry`, `TLB_EXEC_OFFSET`,
     /// `TLB_DISPLACED_OFFSET`). Fixed size, so its address is stable for `tlb_active_base`.
     /// Indexed through `tlb_data_index`/`tlb_exec_index`/`tlb_displaced_index` by slot.
@@ -1478,11 +1500,15 @@ impl Cpu {
         cpu
     }
 
+    /// The address of the first data entry of one half of `tlb`.
+    pub(crate) fn tlb_half_base(&self, user: bool) -> u64 {
+        self.tlb.as_ptr() as u64 + TLB_HEADER_BYTES as u64 + user as u64 * TLB_HALF_BYTES as u64
+    }
+
     /// Switches the privilege level and the TLB half that goes with it.
     pub fn set_cpl(&mut self, cpl: u8) {
         self.cpl = cpl;
-        self.tlb_active_base =
-            self.tlb.as_ptr() as u64 + (cpl == USER_CPL) as u64 * TLB_HALF_BYTES as u64;
+        self.tlb_active_base = self.tlb_half_base(cpl == USER_CPL);
         self.pmu_mode_changed();
     }
 
@@ -2610,7 +2636,7 @@ mod cpu_tests {
         fn ram_base_and_the_supervisor_tlb_half_point_into_owned_buffers() {
             let h = harness();
             assert_eq!(h.cpu.ram_base, h.cpu.ram.as_ptr() as u64);
-            assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb.as_ptr() as u64);
+            assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb_half_base(false));
             assert_eq!(h.cpu.ram.len(), crate::testkit::HARNESS_RAM_BYTES);
         }
 
