@@ -43,7 +43,7 @@ use super::blocks::{
     PAGE_SHIFT, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG, decode_block,
     jump_cache_hash,
 };
-use super::emit_wasm::{self, Addrs, ChainTables, LINK_CELL_SIZE, link_cells_for};
+use super::emit_wasm::{self, Addrs, ChainTables, FusedHost, LINK_CELL_SIZE, link_cells_for};
 use super::helpers;
 use super::wasm_encode::{self, Calls, Code, ImportSlots, op};
 use crate::cpu::Cpu;
@@ -243,6 +243,93 @@ fn probe_simd() -> bool {
     })
 }
 
+/// Makes every `Jit` built after it compute FMAs as on an engine whose relaxed_madd rounds twice.
+#[cfg(test)]
+pub(crate) static EMULATE_FUSED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// How FMAs are computed: whether relaxed_madd and relaxed_nmadd exist here and round once, by
+/// running them where that shows. The specification leaves the choice to the engine but fixes it
+/// for the whole execution environment, so it holds for all code compiled later. The operands
+/// come from memory, where no engine folds them.
+fn probe_fused() -> FusedHost {
+    use wasm_encode::simd;
+    const SINGLE_STEP: f32 = 1.0 / (1 << 12) as f32;
+    const DOUBLE_STEP: f64 = 1.0 / (1 << 27) as f64;
+    // (1 + s)^2 - (1 + 2s) is s^2, which rounding the square first loses
+    let singles = [1.0 + SINGLE_STEP, 1.0 + 2.0 * SINGLE_STEP].map(|x| [x; 4]);
+    let doubles = [1.0 + DOUBLE_STEP, 1.0 + 2.0 * DOUBLE_STEP].map(|x| [x; 2]);
+    let single_square = (SINGLE_STEP * SINGLE_STEP).to_bits();
+    let double_square = (DOUBLE_STEP * DOUBLE_STEP).to_bits();
+    #[cfg(test)]
+    if EMULATE_FUSED.load(Ordering::Relaxed) {
+        return FusedHost::Emulated;
+    }
+    let mut code = Code::default();
+    for (operands, negate, forms, equal, bits) in [
+        (
+            singles.each_ref().map(|x| x.as_ptr() as usize as u32),
+            simd::F32X4_NEG,
+            [simd::F32X4_RELAXED_MADD, simd::F32X4_RELAXED_NMADD],
+            simd::I32X4_EQ,
+            [single_square; 4],
+        ),
+        (
+            doubles.each_ref().map(|x| x.as_ptr() as usize as u32),
+            simd::F64X2_NEG,
+            [simd::F64X2_RELAXED_MADD, simd::F64X2_RELAXED_NMADD],
+            simd::I64X2_EQ,
+            [
+                double_square as u32,
+                (double_square >> u32::BITS) as u32,
+                double_square as u32,
+                (double_square >> u32::BITS) as u32,
+            ],
+        ),
+    ] {
+        let [factor, addend] = operands;
+        let expected = bits
+            .iter()
+            .rev()
+            .fold(0, |value, &dword| value << u32::BITS | dword as u128);
+        for (form, negated) in forms.into_iter().zip([false, true]) {
+            for _ in 0..2 {
+                code.i32_const(0).simd_mem(simd::V128_LOAD, factor);
+            }
+            code.i32_const(0).simd_mem(simd::V128_LOAD, addend);
+            // madd: s^2 = x * x + -y; nmadd: -s^2 = -(x * x) + y
+            if !negated {
+                code.simd(negate);
+            }
+            code.simd(form);
+            if negated {
+                code.simd(negate);
+            }
+            code.v128_const(expected).simd(equal);
+        }
+    }
+    code.simd(simd::V128_AND)
+        .simd(simd::V128_AND)
+        .simd(simd::V128_AND)
+        .simd(simd::I32X4_ALL_TRUE)
+        .op(op::I64_EXTEND_I32_U)
+        .op(op::END);
+    let fused = compile_module(&probe_module(&code.bytes)).is_some_and(|slot| {
+        // SAFETY: the slot holds the `(cpu) -> i64` function just compiled, which reads only the
+        // arrays above.
+        let function: extern "C" fn(*mut Cpu) -> u64 =
+            unsafe { core::mem::transmute(slot as usize) };
+        let result = function(core::ptr::null_mut());
+        release_slot(slot);
+        result == 1
+    });
+    if fused {
+        FusedHost::Relaxed
+    } else {
+        FusedHost::Emulated
+    }
+}
+
 /// A function pointer on wasm32 is an index into the function table, which is how generated
 /// code names the helpers.
 fn addrs(shared: &SharedJit) -> Addrs {
@@ -253,6 +340,7 @@ fn addrs(shared: &SharedJit) -> Addrs {
         chain_link: shared.chain_link_slot,
         valid: shared.valid.as_ptr() as usize as u32,
         simd: shared.simd,
+        fused: shared.fused,
         crc32c_tables: crate::cpu::crc32c_tables().as_ptr() as usize as u32,
     }
 }
@@ -440,6 +528,8 @@ struct SharedJit {
     calls: Calls,
     /// The host compiles fixed-width SIMD (`probe_simd`).
     simd: bool,
+    /// `probe_fused`.
+    fused: FusedHost,
     /// Counts `invalidate_page` calls: a translation decodes outside the lock, so it compares this
     /// before and after to see a write to a page it read (see `native.rs`).
     invalidations: AtomicU64,
@@ -1119,6 +1209,7 @@ impl Jit {
             dispatch_slot,
             calls,
             simd: probe_simd(),
+            fused: probe_fused(),
             invalidations: AtomicU64::new(0),
             out: Box::new(AtomicU64::new(0)),
             block_calls: AtomicU64::new(0),
