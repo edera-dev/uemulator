@@ -15,6 +15,7 @@ const DEFAULT_ROWS: u16 = 25;
 
 /// Push-style output callback, see `ConsoleHandle::on_output`.
 type Sink = Box<dyn Fn(&[u8]) + Send>;
+type Notify = Arc<dyn Fn() + Send + Sync>;
 
 struct ConsoleState {
     /// Guest to host (serial TX / virtio-console transmit).
@@ -28,6 +29,8 @@ struct ConsoleState {
     /// Set by `resize`, cleared by `take_size_change`, so the virtio-console device reports each
     /// change to the guest once.
     size_dirty: bool,
+    /// Wakes the thread that runs the devices, which may be asleep: there is input or a new size.
+    wake_devices: Option<Notify>,
 }
 
 impl Default for ConsoleState {
@@ -39,6 +42,7 @@ impl Default for ConsoleState {
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
             size_dirty: false,
+            wake_devices: None,
         }
     }
 }
@@ -59,8 +63,25 @@ impl ConsoleHandle {
 
     /// Host to guest.
     pub fn write(&self, bytes: &[u8]) {
-        let mut state = self.inner.0.lock().unwrap();
-        state.rx.extend(bytes);
+        let wake = {
+            let mut state = self.inner.0.lock().unwrap();
+            state.rx.extend(bytes);
+            state.wake_devices.clone()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    /// See `ConsoleState::wake_devices`. A freestanding host has no thread to wake.
+    #[cfg(not(freestanding))]
+    pub(crate) fn set_device_waker(&self, wake: Option<Notify>) {
+        self.inner.0.lock().unwrap().wake_devices = wake;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_device_waker(&self) -> bool {
+        self.inner.0.lock().unwrap().wake_devices.is_some()
     }
 
     /// Guest to host. Without a timeout it never blocks. With one, waits once for output if none is queued, so it can return 0
@@ -82,11 +103,18 @@ impl ConsoleHandle {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
-        let mut state = self.inner.0.lock().unwrap();
-        if (state.cols, state.rows) != (cols, rows) {
+        let wake = {
+            let mut state = self.inner.0.lock().unwrap();
+            if (state.cols, state.rows) == (cols, rows) {
+                return;
+            }
             state.cols = cols;
             state.rows = rows;
             state.size_dirty = true;
+            state.wake_devices.clone()
+        };
+        if let Some(wake) = wake {
+            wake();
         }
     }
 
@@ -704,6 +732,25 @@ mod tests {
             writer.join().unwrap();
             let expected: Vec<u8> = (0..TOTAL).map(|index| (index % 251) as u8).collect();
             assert_eq!(received, expected);
+        }
+
+        #[test]
+        fn input_and_a_new_size_wake_the_devices_once_they_can_be_seen() {
+            let console = ConsoleHandle::default();
+            let probe = console.clone();
+            let seen = Arc::new(StdMutex::new(Vec::new()));
+            let log = seen.clone();
+            // Asking inside the notifier proves that the lock is released.
+            console.set_device_waker(Some(Arc::new(move || {
+                log.lock().unwrap().push((probe.has_input(), probe.size()));
+            })));
+            console.resize(100, 40);
+            console.resize(100, 40);
+            console.write(b"x");
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [(false, (100, 40)), (true, (100, 40))]
+            );
         }
 
         #[test]

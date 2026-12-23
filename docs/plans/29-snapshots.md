@@ -20,7 +20,7 @@ A stopped machine's guest-visible state, written to a host sink as one stream (`
 6. RAM in groups of 64 pages, each a bitmap of the non-zero pages (in a delta, of the pages written since the parent) followed by those pages, each one repeated byte, compressed, or raw (format 1 wrote them raw: an idle 512 MiB Alpine guest was about 80 MB).
 7. A CRC-32 of everything before it (`snapshot::Writer::finish`).
 
-The encoding is explicit little-endian with fixed widths, `usize` as `u64`, so wasm32 and 64-bit hosts read each other's. Each saved struct and enum writes a 32-bit tag hashed from its name and saved field names: a snapshot from a build whose layout differs fails at the first changed type ("X is laid out differently: it comes from another build"). Snapshots are meant to resume in the build that wrote them; the app's two engines come from one commit.
+The encoding is explicit little-endian with fixed widths, `usize` as `u64`, so wasm32 and 64-bit hosts read each other's. Each saved struct and enum writes a 32-bit tag hashed from its name and saved field names: a snapshot from a build whose layout differs fails at the first changed type ("X is laid out differently: it comes from another build"). So a build that adds or removes a saved field anywhere (`Queue::next_used` was one) refuses every older snapshot of a machine with that device: `ResumeFailed`, nothing run, the snapshot neither changed nor deleted, and the build that wrote it can still resume it (`a_snapshot_with_an_older_layout_is_refused_and_kept`). There is no conversion. Snapshots are meant to resume in the build that wrote them; the app's two engines come from one commit.
 
 ## How state is saved: `#[derive(Snapshot)]`
 

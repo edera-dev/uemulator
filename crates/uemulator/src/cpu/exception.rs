@@ -501,7 +501,6 @@ impl Cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::TLB_HALF_BYTES;
     use crate::cpu::test_support::*;
     use crate::testkit::{HLT, Harness, STACK_TOP};
 
@@ -1455,10 +1454,9 @@ mod tests {
         #[test]
         fn privilege_change_switches_the_tlb_half() {
             let mut h = user_base();
-            let user_half = h.cpu.tlb.as_ptr() as u64 + TLB_HALF_BYTES as u64;
-            assert_eq!(h.cpu.tlb_active_base, user_half);
+            assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb_half_base(true));
             h.cpu.deliver_event(0x20, None, false);
-            assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb.as_ptr() as u64);
+            assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb_half_base(false));
         }
 
         #[test]
@@ -1540,10 +1538,7 @@ mod tests {
                 "SS is not replaced without a stack switch"
             );
             assert_eq!(h.cpu.seg[SEG_CS].sel, CONFORMING_CS_DPL0 | 3);
-            assert_eq!(
-                h.cpu.tlb_active_base,
-                h.cpu.tlb.as_ptr() as u64 + TLB_HALF_BYTES as u64
-            );
+            assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb_half_base(true));
         }
 
         #[test]

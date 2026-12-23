@@ -657,6 +657,25 @@ impl State {
 
     /// Points the slot at `destination`'s block, if the jump reaches. Returns whether it did.
     fn patch_link(&mut self, shared: &SharedJit, site: &LinkedSite, destination: u32) -> bool {
+        let Some(word) = self.record_link(shared, site, destination) else {
+            return false;
+        };
+        shared
+            .exec_mem
+            .write_word(site.exec_offset + arch::LINK_WORD_OFFSET, word);
+        self.code_writes += 1;
+        true
+    }
+
+    /// Enters the link from `site` to `destination`'s block in the tables and returns the word
+    /// that makes it, for the caller to put in the slot; `None`, with nothing entered, when the
+    /// jump does not reach.
+    fn record_link(
+        &mut self,
+        shared: &SharedJit,
+        site: &LinkedSite,
+        destination: u32,
+    ) -> Option<u32> {
         let slot_addr = shared.exec_mem.base() + site.exec_offset as u64;
         let block = &self.blocks[destination as usize];
         let link_addr = match site.entry {
@@ -666,19 +685,15 @@ impl State {
         };
         let Some(word) = arch::link_word(slot_addr, link_addr) else {
             self.stats.out_of_reach += 1;
-            return false;
+            return None;
         };
-        shared
-            .exec_mem
-            .write_word(site.exec_offset + arch::LINK_WORD_OFFSET, word);
-        self.code_writes += 1;
         self.incoming
             .entry(destination)
             .or_default()
             .push(site.clone());
         self.stats.linked += 1;
         self.stats.cross_page_linked += site.cross_page as u64;
-        true
+        Some(word)
     }
 
     /// Drops every block and rewinds the bump pointer, keeping the prologue. No generated code may
@@ -1418,12 +1433,6 @@ impl Jit {
         state.stats.flag_records_skipped += compiled.flag_records_skipped as u64;
         state.stats.total += insns.len() as u64;
         let block_offset = state.used_bytes;
-        // One lift of write protection for the block and every link patch below; it must drop
-        // before `state` releases the lock (see `invalidate_page`).
-        let _writable = shared.exec_mem.writable();
-        shared.exec_mem.write_bytes(block_offset, &compiled.code);
-        state.code_writes += 1;
-        state.used_bytes += compiled.code.len();
         let link_addr = code_addr;
         let code_addr = link_addr + compiled.body_offset as u64;
         let block = Block {
@@ -1444,18 +1453,17 @@ impl Jit {
         };
         state.block_map.insert(key, index);
         state.segment_blocks[segment].push(index);
-        shared.valid[index as usize].store(1, Ordering::Release);
+        let mut code = compiled.code;
         // A direct jump skips the chain stub's TLB probe and key check. That is sound within a
         // page: the destination is in the page the jumping block was entered through. A cross-page
         // exit probes the TLB itself and takes its slot only when the target page maps to the
         // physical page it was linked for (`LinkSite::phys_page`). A block that straddles a page
         // is never linked, in either direction: it is keyed by a second page that only the
         // translating address space is known to map there.
+        //
+        // The block's own slots are filled in before its code is written: patching them
+        // afterwards would cost an instruction cache flush each.
         if !crosses_page {
-            for site in state.pending.remove(&phys_addr).unwrap_or_default() {
-                state.patch_link(&shared, &site, index);
-            }
-            self.link_unresolved(&mut state, rip, phys_addr, index);
             let page_base = phys_addr & !PAGE_MASK & !CODE_TAG_MASK;
             for link in compiled.links {
                 if let (Some(word_offset), None) = (link.word_offset, link.phys_page) {
@@ -1478,17 +1486,37 @@ impl Jit {
                     cross_page: link.word_offset.is_some(),
                     entry: link.entry,
                 };
-                if let LinkEntry::Loop(_) = link.entry {
-                    state.patch_link(&shared, &site, index);
-                    continue;
-                }
-                match state.block_map.get(&(destination, NO_SECOND_PAGE)).copied() {
+                let target = match link.entry {
+                    LinkEntry::Loop(_) => Some(index),
+                    _ => state.block_map.get(&(destination, NO_SECOND_PAGE)).copied(),
+                };
+                match target {
                     Some(target) => {
-                        state.patch_link(&shared, &site, target);
+                        if let Some(word) = state.record_link(&shared, &site, target) {
+                            let start = link.code_offset as usize + arch::LINK_WORD_OFFSET;
+                            code[start..start + size_of::<u32>()]
+                                .copy_from_slice(&word.to_le_bytes());
+                        }
                     }
                     None => state.pending.entry(destination).or_default().push(site),
                 }
             }
+        }
+        // One lift of write protection for the block and every link patch below; it must drop
+        // before `state` releases the lock (see `invalidate_page`).
+        let _writable = shared.exec_mem.writable();
+        shared.exec_mem.write_bytes(block_offset, &code);
+        state.code_writes += 1;
+        state.used_bytes += code.len();
+        // After the code only as a precaution: nobody has the block's address before `install`
+        // lets go of the lock it was entered in the tables under.
+        shared.valid[index as usize].store(1, Ordering::Release);
+        // Only now that the code is there: other vCPUs may be running the slots that wait for it.
+        if !crosses_page {
+            for site in state.pending.remove(&phys_addr).unwrap_or_default() {
+                state.patch_link(&shared, &site, index);
+            }
+            self.link_unresolved(&mut state, rip, phys_addr, index);
         }
         // The bytes from the entry to `end_rip`, into the second page for a straddling
         // instruction. A region's gaps (bytes a followed jmp skipped, `blocks::decode_block`) are
@@ -2515,10 +2543,9 @@ mod tests {
                     .iter()
                     .copied()
                     .filter(|word| *word & PAIR_OFFSET_MASK == pattern)
-                    // The TLB probe's `ldp` of a tag and addend, off the entry address.
+                    // The TLB probe's `ldp` of a tag and addend, off the stack entry's address.
                     .filter(|word| {
-                        *word >> BASE_REGISTER_SHIFT & REGISTER_MASK
-                            != super::super::emit::SCRATCH_A
+                        *word >> BASE_REGISTER_SHIFT & REGISTER_MASK != super::super::emit::TLB_BASE
                     })
                     .count()
             };
@@ -3518,6 +3545,32 @@ mod tests {
         assert_eq!(cpu.gpr[1], 0);
         assert_eq!(cpu.icount, COUNTDOWN_LOOP_INSNS);
         assert!(cpu.jit.as_ref().unwrap().stats().linked >= 1);
+    }
+
+    /// `install` puts a new block's own links into its code before it writes it. Without the jump
+    /// in the slot the guest still runs right, only through the chain stub.
+    #[test]
+    fn a_new_block_jumps_straight_to_a_successor_that_exists_already() {
+        let _guard = serialize_jit_tests();
+        // mov eax, 7; hlt; entry: sub ecx, 1; jnz the mov; hlt
+        const CODE: [u8; 12] = [
+            0xb8, 0x07, 0x00, 0x00, 0x00, 0xf4, 0x83, 0xe9, 0x01, 0x75, 0xf5, 0xf4,
+        ];
+        const ENTRY: u64 = CODE_BASE + 6;
+        let mut cpu = cpu_running(&CODE);
+        cpu.jit = Some(Box::new(new_jit()));
+        cpu.next_event = u64::MAX;
+        steps_to_halt(&mut cpu);
+        assert_eq!(cpu.jit.as_ref().unwrap().stats().linked, 0);
+        for new in [true, false] {
+            cpu.jit.as_mut().unwrap().clear_jump_cache();
+            cpu.halted = false;
+            cpu.rip = ENTRY;
+            (cpu.gpr[0], cpu.gpr[1]) = (0, 2);
+            assert_eq!(steps_to_halt(&mut cpu), 1, "new: {new}");
+            assert_eq!((cpu.gpr[0], cpu.gpr[1]), (7, 1));
+        }
+        assert_eq!(cpu.jit.as_ref().unwrap().stats().linked, 1);
     }
 
     #[test]

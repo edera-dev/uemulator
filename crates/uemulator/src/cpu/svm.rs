@@ -837,7 +837,7 @@ impl ParkedTlb {
         (&mut self.entries, &self.filled)
     }
 
-    fn empty() -> Box<Self> {
+    pub(super) fn empty() -> Box<Self> {
         Box::new(ParkedTlb {
             entries: super::empty_tlb(),
             filled: vec![0; TLB_FILLED_WORDS],
@@ -2636,6 +2636,50 @@ mod tests {
         h.cpu.leave_guest_tlb(space);
         h.cpu.enter_guest_tlb(space, TLB_CONTROL_FLUSH_ALL);
         assert!(!displaced(&h));
+    }
+
+    /// So does the stack entry (`TLB_HEADER_ENTRIES`), and a write right that goes away while it is
+    /// parked goes from it too.
+    #[test]
+    fn the_stack_entry_is_parked_with_its_tlb() {
+        const HOSTS: TlbEntry = TlbEntry { tag: 5, addend: 0 };
+        let stack = crate::cpu::mem::tlb_stack_index(false);
+        let space = GuestAddressSpace {
+            asid: 1,
+            nested_cr3: None,
+            nested_walk_controls: 0,
+            cr0: 0,
+            cr3: 0,
+            cr4: 0,
+            efer: 0,
+        };
+        for revoked in [false, true] {
+            let mut h = Harness::new(&[0xf4]);
+            h.cpu.tlb[stack] = HOSTS;
+            h.cpu.enter_guest_tlb(space, TLB_CONTROL_NOTHING);
+            assert_eq!(
+                h.cpu.tlb[stack], EMPTY_STACK_ENTRY,
+                "the guest got the host's"
+            );
+            h.cpu.tlb[stack] = TlbEntry { tag: 6, addend: 0 };
+            if revoked {
+                h.cpu.revoke_all_write_tags();
+            }
+            h.cpu.leave_guest_tlb(space);
+            let expected = if revoked { EMPTY_STACK_ENTRY } else { HOSTS };
+            assert_eq!(h.cpu.tlb[stack], expected, "revoked {revoked}");
+            h.cpu.enter_guest_tlb(space, TLB_CONTROL_FLUSH_ALL);
+            assert_eq!(h.cpu.tlb[stack], EMPTY_STACK_ENTRY, "TLB_CONTROL");
+        }
+        // Made under EFLAGS.AC, parked, and AC is clear when it comes back.
+        let mut h = Harness::new(&[0xf4]);
+        h.cpu.tlb[stack] = HOSTS;
+        h.cpu.tlb_holds_ac_translations = true;
+        h.cpu.enter_guest_tlb(space, TLB_CONTROL_NOTHING);
+        h.cpu.leave_guest_tlb(space);
+        assert_eq!(h.cpu.tlb[stack], HOSTS);
+        h.cpu.forget_ac_translations();
+        assert_eq!(h.cpu.tlb[stack], EMPTY_STACK_ENTRY, "AC");
     }
 
     fn under_jit(test: fn()) {

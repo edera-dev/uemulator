@@ -1,6 +1,7 @@
 mod args;
 mod bootstrap;
 mod checkpoints;
+mod console_writer;
 mod firmware;
 mod frontend;
 mod gpu;

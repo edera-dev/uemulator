@@ -144,11 +144,28 @@ pub(crate) fn tlb_slot(linear: u64, user: bool) -> usize {
         | ((linear >> PAGE_SHIFT) as usize & (TLB_ENTRIES_PER_MODE - 1))
 }
 
-/// Where a slot's data entry is in `Cpu::tlb`: the user half starts after the supervisor's data
-/// and exec entries.
+/// Where a slot's data entry is in `Cpu::tlb`: the user half starts after the whole supervisor's.
 #[inline]
 pub(crate) fn tlb_data_index(slot: usize) -> usize {
-    slot + (slot & !(TLB_ENTRIES_PER_MODE - 1)) * (TLB_HALF_BYTES / TLB_EXEC_OFFSET - 1)
+    TLB_HEADER_ENTRIES
+        + (slot >> TLB_INDEX_BITS) * TLB_HALF_ENTRIES
+        + (slot & (TLB_ENTRIES_PER_MODE - 1))
+}
+
+/// Where a half's stack entry is in `Cpu::tlb` (`TLB_HEADER_ENTRIES`): right before its data
+/// entries.
+#[inline]
+pub(crate) fn tlb_stack_index(user: bool) -> usize {
+    user as usize * TLB_HALF_ENTRIES + TLB_HEADER_ENTRIES - 1
+}
+
+/// Empties the stack entries of both halves of `tlb`. The next access through one copies what the
+/// other entries still allow, so doing it once too often costs little.
+#[inline]
+pub(super) fn empty_stack_entries(tlb: &mut [TlbEntry]) {
+    for user in [false, true] {
+        tlb[tlb_stack_index(user)] = EMPTY_STACK_ENTRY;
+    }
 }
 
 /// Where a slot's exec entry is in `Cpu::tlb`: `TLB_EXEC_OFFSET` bytes past its data entry.
@@ -1229,6 +1246,7 @@ impl Cpu {
 
     fn empty_tlb_slots(&mut self, including_global: bool) {
         self.forget_returns();
+        empty_stack_entries(&mut self.tlb);
         let mut large_left = 0;
         for (word_index, ((filled_word, global_word), large_word)) in self
             .tlb_filled
@@ -1288,6 +1306,7 @@ impl Cpu {
             return;
         }
         self.tlb_holds_ac_translations = false;
+        empty_stack_entries(&mut self.tlb);
         let mut words = core::mem::take(&mut self.tlb_needs_ac_words);
         while words != 0 {
             let word_index = words.trailing_zeros() as usize;
@@ -1405,6 +1424,11 @@ impl Cpu {
             *displaced = TlbEntry::empty(slot);
         }
         let shared = displaced.page().is_some();
+        // A copy of the page's older rights.
+        let stack = &mut self.tlb[tlb_stack_index(slot >= TLB_ENTRIES_PER_MODE)];
+        if stack.tag == page >> PAGE_SHIFT {
+            *stack = EMPTY_STACK_ENTRY;
+        }
         self.tlb[tlb_data_index(slot)] = data;
         self.tlb[tlb_exec_index(slot)] = exec;
         let word = slot / u64::BITS as usize;
@@ -1451,6 +1475,7 @@ impl Cpu {
         } else {
             self.returns_outdated = true;
         }
+        empty_stack_entries(&mut self.tlb);
         let slot = tlb_slot(linear, false);
         self.empty_tlb_slot(slot);
         self.empty_tlb_slot(TLB_ENTRIES_PER_MODE + slot);
@@ -1716,7 +1741,8 @@ impl Cpu {
 
     /// Visits every data entry `flush_tlb` would empty, in the running TLB and the parked one: the
     /// others are empty. The TLB is too big to scan whole at every page that gains code. Exec
-    /// entries are left out: what visitors change is whether stores go through.
+    /// entries are left out: what visitors change is whether stores go through. The stack entries,
+    /// which let stores through and are copies of what is visited, are emptied.
     pub(super) fn for_each_filled_tlb_entry(&mut self, mut visit: impl FnMut(&mut TlbEntry)) {
         let parked = self
             .svm
@@ -1724,6 +1750,7 @@ impl Cpu {
             .as_deref_mut()
             .map(|parked| parked.entries_and_filled());
         for (entries, filled) in core::iter::once((&mut self.tlb, &self.tlb_filled)).chain(parked) {
+            empty_stack_entries(entries);
             for (word_index, word) in filled.iter().enumerate() {
                 let mut bits = *word;
                 while bits != 0 {
@@ -3230,9 +3257,7 @@ mod tests {
             h.cpu.translate(VA, AccessKind::Read, false).unwrap();
             h.cpu.flush_tlb();
             assert_eq!(h.cpu.tlb.len(), TLB_LEN);
-            for (index, entry) in h.cpu.tlb.iter().enumerate() {
-                assert_eq!(*entry, TlbEntry::empty(index));
-            }
+            assert_eq!(h.cpu.tlb, crate::cpu::empty_tlb());
         }
 
         #[test]
@@ -3311,7 +3336,7 @@ mod tests {
         #[test]
         fn set_cpl_switches_the_active_tlb_half() {
             let mut h = harness();
-            let base = h.cpu.tlb.as_ptr() as u64;
+            let base = h.cpu.tlb_half_base(false);
             let half = TLB_HALF_BYTES as u64;
             assert_eq!(h.cpu.tlb_active_base, base);
             h.cpu.set_cpl(3);
