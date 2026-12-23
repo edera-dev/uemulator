@@ -461,7 +461,7 @@ struct SharedJit {
     calls: Calls,
     /// The host compiles fixed-width SIMD (`probe_simd`).
     simd: bool,
-    /// Blocks get the way through that the compile worker warms them up by
+    /// Blocks get the way out that the compile worker warms them up by
     /// (`Code::enter_unless_warming`). Without a worker it would only cost every block a branch.
     warmable: AtomicBool,
     /// Counts `invalidate_page` calls: a translation decodes outside the lock, so it compares this
@@ -1150,7 +1150,6 @@ impl Jit {
             dispatch_slot,
             calls,
             simd: probe_simd(),
-            // Always in tests, so that the corpus runs blocks as V8 gets them.
             // SAFETY: returns a plain integer.
             warmable: AtomicBool::new(unsafe { host_jit_compile_worker() } != 0),
             invalidations: AtomicU64::new(0),

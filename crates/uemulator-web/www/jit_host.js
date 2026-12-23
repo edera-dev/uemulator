@@ -37,10 +37,10 @@ function slotImports(table) {
 }
 
 // The compile queue: a SharedArrayBuffer of `QUEUE_HEADER_WORDS` Int32 words, the block states
-// (`BLOCK_STATE`) and a byte ring of modules the worker reads in order. Each record is its length (an Int32) and its bytes,
-// padded to 4; a length of `QUEUE_WRAP` sends the reader back to the ring's start. The writer
-// never fills the ring completely (`WRITE == READ` means empty), and a module that does not fit
-// is compiled by the emulator's thread instead.
+// (`BLOCK_STATE`) and a byte ring of modules the worker reads in order. Each record is its length
+// (an Int32) and its bytes, padded to 4; a length of `QUEUE_WRAP` sends the reader back to the
+// ring's start. The writer never fills the ring completely (`WRITE == READ` means empty), and a
+// module that does not fit is compiled by the emulator's thread instead.
 export const QUEUE = {
   // Ring offset where the next record goes.
   WRITE: 0,
