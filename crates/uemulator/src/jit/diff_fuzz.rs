@@ -34,6 +34,7 @@ use crate::cpu::{SEG_FS, SEG_GS};
 use crate::testkit::*;
 use std::collections::VecDeque;
 
+mod memory;
 #[cfg(all(target_arch = "x86_64", unix))]
 mod native;
 mod shapes;
@@ -57,6 +58,8 @@ const CR4_SMAP: u64 = 1 << 21;
 /// addressing.
 const WINDOW: u64 = 0x4000_0000;
 const WINDOW_AGAIN: u64 = WINDOW + crate::cpu::TLB_ENTRIES_PER_MODE as u64 * PAGE;
+/// And a third time, with `Config::memory`: a slot has room for two pages.
+const WINDOW_THIRD: u64 = WINDOW + 2 * (WINDOW_AGAIN - WINDOW);
 const WINDOW_PAGES: u64 = 64;
 /// The physical pages the window maps, and its page table in 64-bit mode.
 const WINDOW_PHYS: u64 = 0x60_0000;
@@ -140,11 +143,14 @@ struct Config {
     system: bool,
     /// Many instructions in the encodings random bits seldom make (`Generator::rare_form`).
     rare_forms: bool,
+    /// Runs of accesses through rsp and pointers to pages that share a TLB slot, with changes to
+    /// the pages in between (`memory.rs`).
+    memory: bool,
 }
 
 /// A (configuration, seed) names a program in reports: add configurations at the end, and draw
 /// nothing more from the random numbers of the ones there are.
-const CONFIGS: [Config; 26] = {
+const CONFIGS: [Config; 32] = {
     const PLAIN: Config = Config {
         legacy: false,
         smap: false,
@@ -161,6 +167,7 @@ const CONFIGS: [Config; 26] = {
         segments: false,
         system: false,
         rare_forms: false,
+        memory: false,
     };
     [
         PLAIN,
@@ -306,6 +313,45 @@ const CONFIGS: [Config; 26] = {
             smap: true,
             ..PLAIN
         },
+        Config {
+            memory: true,
+            system: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            memory: true,
+            system: true,
+            smap: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            memory: true,
+            smap: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            memory: true,
+            legacy: true,
+            vectors: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            memory: true,
+            shadow_stack: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            memory: true,
+            devices: true,
+            vectors: true,
+            ordered: true,
+            ..PLAIN
+        },
     ]
 };
 
@@ -350,6 +396,14 @@ enum Item {
         target: usize,
         value: u32,
         byte: bool,
+        through_alias: bool,
+    },
+    /// `Patch` through rsp, which `register` keeps meanwhile.
+    StackPatch {
+        target: usize,
+        value: u32,
+        access: memory::StackAccess,
+        register: u8,
         through_alias: bool,
     },
     /// Points a page of the program in the alias mapping at the original or the twin
@@ -414,6 +468,19 @@ impl Program {
         let absolute = |target: usize| -> u32 {
             place.map_or(0, |(_, starts, base)| (base + starts[target] as u64) as u32)
         };
+        // The address of the last `width` bytes of `target` in the mapping the code runs at, or in
+        // the other one.
+        let last_bytes = |target: usize, width: usize, through_alias: bool| -> u64 {
+            place.map_or(0, |(_, starts, base)| {
+                let here = base + starts[target + 1] as u64 - width as u64;
+                let other = if here >= CODE_ALIAS {
+                    here - CODE_ALIAS + CODE_AREA
+                } else {
+                    here - CODE_AREA + CODE_ALIAS
+                };
+                if through_alias { other } else { here }
+            })
+        };
         let with = |opcode: &[u8], tail: &[u8]| [opcode, tail].concat();
         // `transfer` behind an instruction that loads the address of `target` into `register`.
         let through_register = |target: usize, register: u8, transfer: &[u8]| {
@@ -477,6 +544,16 @@ impl Program {
                 let base = place.map_or(CODE_AREA, |(_, _, base)| base);
                 system::remap_code(base, page, twin, user)
             }
+            Item::StackPatch {
+                target,
+                value,
+                access,
+                register,
+                through_alias,
+            } => {
+                let immediate = last_bytes(target, 4, through_alias);
+                access.encode(self.legacy, register, immediate, value)
+            }
             Item::Patch {
                 target,
                 value,
@@ -488,16 +565,7 @@ impl Program {
                 let immediate = &value.to_le_bytes()[..width];
                 let patched = |starts: &Vec<usize>| starts[target + 1] as i64 - width as i64;
                 if self.legacy || through_alias {
-                    // The address in the mapping the code runs at, or in the other one.
-                    let address = place.map_or(0, |(_, starts, base)| {
-                        let here = base.wrapping_add_signed(patched(starts));
-                        let other = if here >= CODE_ALIAS {
-                            here - CODE_ALIAS + CODE_AREA
-                        } else {
-                            here - CODE_AREA + CODE_ALIAS
-                        };
-                        if through_alias { other } else { here }
-                    }) as u32;
+                    let address = last_bytes(target, width, through_alias) as u32;
                     let form: &[u8] = if self.legacy { &[0x05] } else { &[0x04, 0x25] };
                     [&[opcode], form, &address.to_le_bytes(), immediate].concat()
                 } else {
@@ -1566,6 +1634,8 @@ impl Generator<'_> {
                 self.pending = self.sequence();
             } else if self.config.shapes && self.chance(45) {
                 self.pending = self.shape();
+            } else if self.config.memory && self.chance(55) {
+                self.pending = self.memory_run();
             }
         }
         if self.pending.is_empty() || self.chance(8) {
@@ -1665,7 +1735,7 @@ impl Generator<'_> {
         } else {
             0
         };
-        if self.config.sequences || self.config.shapes {
+        if self.config.sequences || self.config.shapes || self.config.memory {
             if index == start {
                 // Not from one function into the next.
                 self.pending.clear();
@@ -1681,6 +1751,9 @@ impl Generator<'_> {
         if self.config.system && self.chance(14) {
             let target = ahead(self, 6);
             return self.system_item(target);
+        }
+        if self.config.memory && self.chance(5) {
+            return self.stack_patch();
         }
         match self.rng.below(100) {
             0..=15 => Item::Jcc {
@@ -1761,7 +1834,7 @@ impl Generator<'_> {
             .filter(|&index| matches!(&items[index], Item::Raw(bytes) if is_patchable(bytes)))
             .collect();
         for item in &mut items {
-            if let Item::Patch { target, .. } = item {
+            if let Item::Patch { target, .. } | Item::StackPatch { target, .. } = item {
                 if patchable.is_empty() {
                     *item = Item::Raw(self.patchable());
                 } else {
@@ -1874,13 +1947,15 @@ struct Machine {
     harness: Harness,
     /// Address of the window's first page-table entry.
     table: u64,
+    /// `Cpu::cr3` of every round.
+    page_tables: u64,
 }
 
 impl Machine {
     fn new(config: Config, seed: u64) -> Machine {
         let mut harness = Harness::new(&[HLT]);
         let table = if config.legacy {
-            Self::legacy_tables(&mut harness)
+            Self::legacy_tables(&mut harness, config)
         } else {
             Self::long_tables(&mut harness, config)
         };
@@ -1895,7 +1970,12 @@ impl Machine {
             harness.cpu.cet.s_cet = CET_SH_STK_EN;
             harness.cpu.cet.u_cet = CET_SH_STK_EN;
         }
-        let mut machine = Machine { harness, table };
+        let page_tables = harness.cpu.cr3;
+        let mut machine = Machine {
+            harness,
+            table,
+            page_tables,
+        };
         if config.system {
             machine.install_system(config);
         }
@@ -1940,7 +2020,10 @@ impl Machine {
             assert_ne!(value & PTE_P, 0, "the boot map covers the window's GiB");
             harness.write_u64(upper, value | PTE_U);
         }
-        for window in [WINDOW, WINDOW_AGAIN] {
+        for window in [WINDOW, WINDOW_AGAIN, WINDOW_THIRD] {
+            if window == WINDOW_THIRD && !config.memory {
+                continue;
+            }
             assert_eq!(window % PDE_SPAN, 0);
             let pde = entry(harness, pdpte, window, 21);
             harness.write_u64(pde, WINDOW_TABLE | PTE_P | PTE_W | PTE_U);
@@ -1951,7 +2034,7 @@ impl Machine {
         WINDOW_TABLE
     }
 
-    fn legacy_tables(harness: &mut Harness) -> u64 {
+    fn legacy_tables(harness: &mut Harness, config: Config) -> u64 {
         enter_protected32(harness);
         let mut tables = LegacyTables::new(&mut harness.cpu);
         let flags = PTE_P | PTE_W | PTE_U;
@@ -1959,11 +2042,15 @@ impl Machine {
             tables.map_4m(&mut harness.cpu, linear, linear, flags);
         }
         let table = tables.map_4k(&mut harness.cpu, WINDOW, WINDOW_PHYS, flags, flags);
-        // The second mapping shares the first one's page table.
+        // The other mappings share the first one's page table.
         let first = tables.directory_entry_address(WINDOW) as usize;
-        let again = tables.directory_entry_address(WINDOW_AGAIN) as usize;
         let entry = harness.read(first as u64, 4);
-        harness.write(again as u64, &entry);
+        for window in [WINDOW_AGAIN, WINDOW_THIRD] {
+            if window == WINDOW_AGAIN || config.memory {
+                let again = tables.directory_entry_address(window) as usize;
+                harness.write(again as u64, &entry);
+            }
+        }
         assert_eq!(CODE_AREA % FOUR_MIB, 0);
         tables.map_4m(&mut harness.cpu, CODE_ALIAS, CODE_AREA, flags);
         table
@@ -2705,6 +2792,9 @@ fuzz_tests! {
     programs_with_interrupts_and_remapped_pages => 21,
     shaped_vector_programs_with_interrupts_at_both_privileges => 22,
     shaped_programs_with_interrupts_under_smap => 23,
+    memory_programs_with_remapped_pages_at_both_privileges => 26,
+    memory_programs_under_smap => 28,
+    flat_32_bit_memory_programs_at_both_privileges => 29,
 }
 
 #[test]

@@ -53,16 +53,16 @@ const LOCKABLE: [(&[u8], Option<u8>); 27] = [
 
 /// A memory operand spelled out, where `Generator::modrm` picks one at random.
 #[derive(Clone, Copy)]
-struct Address {
-    base: u8,
+pub(super) struct Address {
+    pub(super) base: u8,
     /// The index register and the scale's exponent.
-    index: Option<(u8, u8)>,
-    displacement: i32,
+    pub(super) index: Option<(u8, u8)>,
+    pub(super) displacement: i32,
 }
 
 impl Address {
     /// The REX bits and the ModRM, SIB and displacement bytes, with `reg` in the register field.
-    fn encode(self, reg: u8) -> (u8, Vec<u8>) {
+    pub(super) fn encode(self, reg: u8) -> (u8, Vec<u8>) {
         let base = self.base & 7;
         let short = i8::try_from(self.displacement).is_ok();
         let mode = match (self.displacement, short) {
@@ -88,7 +88,7 @@ impl Address {
 }
 
 /// `[prefixes] [REX] opcode modrm immediate` on a spelled-out memory operand.
-fn access(
+pub(super) fn access(
     prefixes: &[u8],
     wide: bool,
     opcode: &[u8],
@@ -112,7 +112,7 @@ fn on_register(opcode: u8, modrm: u8, register: u8, immediate: &[u8]) -> Vec<u8>
         .collect()
 }
 
-fn load_immediate(register: u8, value: u32) -> Vec<u8> {
+pub(super) fn load_immediate(register: u8, value: u32) -> Vec<u8> {
     let rex = (register >= 8).then_some(0x41);
     rex.into_iter()
         .chain([0xb8 | register & 7])
@@ -139,7 +139,7 @@ impl Generator<'_> {
         self.rng.below(if self.config.legacy { 8 } else { 16 }) as u8
     }
 
-    fn filler(&mut self) -> Step {
+    pub(super) fn filler(&mut self) -> Step {
         Step::Code(self.instruction())
     }
 
@@ -310,7 +310,7 @@ impl Generator<'_> {
     }
 
     /// add, sub, lea, inc or dec of a pointer by a little.
-    fn pointer_step(&mut self, base: u8) -> Vec<u8> {
+    pub(super) fn pointer_step(&mut self, base: u8) -> Vec<u8> {
         let amount = match self.rng.below(4) {
             0 => self.rng.next() as i8,
             1 => -8 * (1 + self.rng.below(8) as i8),
@@ -337,7 +337,7 @@ impl Generator<'_> {
         }
     }
 
-    fn access_at(&mut self, address: Address) -> Vec<u8> {
+    pub(super) fn access_at(&mut self, address: Address) -> Vec<u8> {
         let long = !self.config.legacy;
         if self.config.vectors && self.chance(35) {
             return self.vector_access_at(address);
@@ -434,7 +434,7 @@ impl Generator<'_> {
     }
 
     /// A jcc over the next few items.
-    fn skip(&mut self, most: u64) -> Step {
+    pub(super) fn skip(&mut self, most: u64) -> Step {
         Step::Skip {
             condition: self.rng.below(16) as u8,
             count: 1 + self.rng.below(most) as usize,
@@ -499,7 +499,7 @@ impl Generator<'_> {
     }
 
     /// An instruction that neither reads nor writes the arithmetic flags.
-    fn neutral(&mut self) -> Vec<u8> {
+    pub(super) fn neutral(&mut self) -> Vec<u8> {
         let reg = self.register();
         let word: &[u8] = if self.chance(6) { WORD } else { &[] };
         loop {
@@ -714,7 +714,7 @@ impl Generator<'_> {
 
     /// Calls that never return and returns nobody called: `call` to the next instruction and
     /// over one, whose return address is popped, dropped or returned to.
-    fn calls_and_pops(&mut self) -> Vec<Step> {
+    pub(super) fn calls_and_pops(&mut self) -> Vec<Step> {
         let register = self.rng.pick(&self.roles.data) & 7;
         let register = if register == RSP_NUMBER { 0 } else { register };
         let over = self.rng.below(2) as u8;

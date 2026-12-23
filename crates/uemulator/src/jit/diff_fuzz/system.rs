@@ -212,10 +212,6 @@ impl Machine {
         }
 
         let cpu = &mut h.cpu;
-        cpu.gdtr.base = SYSTEM + DESCRIPTORS;
-        cpu.gdtr.limit = TASK_SELECTOR + 15;
-        cpu.idtr.base = SYSTEM + GATES;
-        cpu.idtr.limit = PAGE as u16 - 1;
         cpu.tr.sel = TASK_SELECTOR;
         cpu.tr.base = task_base;
         cpu.tr.limit = TASK_LIMIT;
@@ -241,6 +237,12 @@ impl Machine {
         self.reset_alias(config);
         let cpu = &mut self.harness.cpu;
         cpu.cr0 &= !CR0_TASK_SWITCHED;
+        // A store into the code can leave a `mov cr3` or `lgdt` of anything.
+        cpu.cr3 = self.page_tables;
+        cpu.gdtr.base = SYSTEM + DESCRIPTORS;
+        cpu.gdtr.limit = TASK_SELECTOR + 15;
+        cpu.idtr.base = SYSTEM + GATES;
+        cpu.idtr.limit = PAGE as u16 - 1;
         cpu.set_cpl(0);
         cpu.flush_tlb();
         for index in 0..6 {
@@ -361,6 +363,13 @@ fn invlpg(page: u32) -> Vec<u8> {
     code
 }
 
+/// Window page `page` in the two mappings every program has, whose entry is one.
+pub(super) fn invalidate_window(page: u64) -> Vec<u8> {
+    [WINDOW, WINDOW_AGAIN]
+        .map(|window| invlpg((window + page * PAGE) as u32))
+        .concat()
+}
+
 impl Generator<'_> {
     pub(super) fn system_item(&mut self, target: usize) -> Item {
         const PAGES_OF_CODE: u64 = 2;
@@ -389,6 +398,10 @@ impl Generator<'_> {
     fn remap_window(&mut self) -> Vec<u8> {
         let page = self.rng.below(WINDOW_PAGES - SHADOW_PAGES);
         let frame = self.rng.below(WINDOW_PAGES - SHADOW_PAGES);
+        self.remap(page, frame)
+    }
+
+    pub(super) fn remap(&mut self, page: u64, frame: u64) -> Vec<u8> {
         let mut flags = *self.rng.pick(&[
             PTE_P | PTE_W | PTE_U,
             PTE_P | PTE_W | PTE_U,
@@ -403,9 +416,12 @@ impl Generator<'_> {
         let value = (WINDOW_PHYS + frame * PAGE) | flags;
         [
             change_entry(window_entry(page), value as u32),
-            // The mapping `WINDOW_AGAIN` has the same entry.
-            invlpg((WINDOW + page * PAGE) as u32),
-            invlpg((WINDOW_AGAIN + page * PAGE) as u32),
+            invalidate_window(page),
+            if self.config.memory {
+                invlpg((WINDOW_THIRD + page * PAGE) as u32)
+            } else {
+                Vec::new()
+            },
         ]
         .concat()
     }
