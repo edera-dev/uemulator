@@ -1810,9 +1810,7 @@ impl Cpu {
             let _ = self.deliver_virtual_nmi();
             return false;
         }
-        if virtual_gif
-            && guest.avic.is_some()
-            && self.eflags & IF != 0
+        if self.avic_page_open_to_interrupts().is_some()
             && !self.interrupt_shadow
             && let Some(vector) = self.avic_accept_interrupt()
         {
@@ -5250,6 +5248,100 @@ mod tests {
             );
             run(&mut h);
             assert_eq!(get(&h, VMCB_EXITCODE, 8), exit_code, "priority {priority}");
+        }
+    }
+
+    /// Another vCPU's interrupt ends the `hlt` of a guest with AVIC, through the doorbell MSR or an
+    /// IPI from its own guest, although the halted vCPU's host has physical interrupts masked.
+    #[test]
+    fn an_avic_doorbell_ends_a_guests_halt() {
+        use crate::cpu::smp_tests::start_in_long_mode;
+        use crate::testkit::{run_smp_with, run_threads_with};
+        const VECTOR: u8 = 0x46;
+        const READY: u64 = 0x1000;
+        const NOTE: u64 = 0x1008;
+        const SENDER_CODE: u64 = 0x3e_0000;
+        const SENDER_VMCB: u64 = 0x3e_8000;
+        const SENDER_STACK: u64 = 0x3e_f000;
+        // mov byte [address], 1
+        let note = |address: u64| {
+            let address = (address as u32).to_le_bytes();
+            [&[0xc6, 0x04, 0x25][..], &address, &[1]].concat()
+        };
+        // sti; hlt after the note; the handler leaves another and exits
+        let halting = [note(READY), vec![0xfb, 0xf4, 0x0f, 0xa2]].concat();
+        let handler = [note(NOTE), ASM_CPUID.to_vec()].concat();
+        // wait: pause; cmp byte [READY], 0; je wait; mov ecx, 2000000; l: dec ecx; jnz l, for the
+        // other thread to be asleep
+        let ready = (READY as u32).to_le_bytes();
+        let wait = [
+            &[0xf3, 0x90, 0x80, 0x3c, 0x25][..],
+            &ready,
+            &[
+                0, 0x74, 0xf4, 0xb9, 0x80, 0x84, 0x1e, 0, 0xff, 0xc9, 0x75, 0xfc,
+            ],
+        ]
+        .concat();
+        for through_ipi in [false, true] {
+            let mut h = avic_rig(&halting, &handler, &[VECTOR], false);
+            put(&mut h, VMCB_INTERCEPT3, 4, INTERCEPT_CPUID as u64);
+            let sender = if through_ipi {
+                let vmcb = h.read(VMCB, PAGE_SIZE as usize);
+                h.write(SENDER_VMCB, &vmcb);
+                h.write_u64(SENDER_VMCB + SAVE_RIP, SENDER_CODE + 0x100);
+                h.write_u64(SENDER_VMCB + VMCB_AVIC_BACKING_PAGE, TARGET_BACKING);
+                let entry = BACKING | PHYSICAL_ENTRY_VALID | PHYSICAL_ENTRY_IS_RUNNING;
+                h.write_u64(PHYSICAL_TABLE + TARGET_INDEX * 8, entry);
+                let guest = [
+                    wait.clone(),
+                    apic_store(APIC_ICR_HIGH, (TARGET_INDEX as u32) << 24),
+                    apic_store(APIC_ICR_LOW, VECTOR as u32),
+                    ASM_CPUID.to_vec(),
+                ]
+                .concat();
+                h.write(SENDER_CODE + 0x100, &guest);
+                HOST_CODE.to_vec()
+            } else {
+                // lock or dword [IRR word], bit; mov ecx, MSR; xor eax, eax; xor edx, edx; wrmsr;
+                // hlt
+                let word = BACKING + APIC_IRR + (VECTOR as u64 / 32) * 0x10;
+                [
+                    wait.clone(),
+                    vec![0xf0, 0x81, 0x0c, 0x25],
+                    (word as u32).to_le_bytes().to_vec(),
+                    (1u32 << (VECTOR % 32)).to_le_bytes().to_vec(),
+                    vec![0xb9],
+                    MSR_AVIC_DOORBELL.to_le_bytes().to_vec(),
+                    vec![0x31, 0xc0, 0x31, 0xd2, 0x0f, 0x30, 0xf4],
+                ]
+                .concat()
+            };
+            h.write(SENDER_CODE, &sender);
+            for (threads, jit) in [(false, false), (false, true), (true, false), (true, true)] {
+                let setup = |cpu: &mut Cpu| {
+                    let size = cpu.ram.len();
+                    cpu.ram[0..size].copy_from_slice(&h.cpu.ram[0..size]);
+                    cpu.efer |= EFER_SVME;
+                    cpu.gpr[RAX] = VMCB;
+                };
+                let prepare = |cpus: &mut [Cpu]| {
+                    let (first, others) = cpus.split_first_mut().unwrap();
+                    start_in_long_mode(&mut others[0], first, SENDER_CODE, SENDER_STACK);
+                    others[0].gpr[RAX] = SENDER_VMCB;
+                };
+                let context = format!("ipi {through_ipi}, threads {threads}, jit {jit}");
+                let (exit, note) = if threads {
+                    let run = run_threads_with(HOST_CODE, 2, jit, setup, prepare);
+                    let note = run.read(NOTE, 1)[0];
+                    (run.exit, note)
+                } else {
+                    let run = run_smp_with(HOST_CODE, 2, jit, setup, prepare);
+                    let note = run.read(NOTE, 1)[0];
+                    (run.exit, note)
+                };
+                assert_eq!(note, 1, "{context}: the guest slept on, {exit:?}");
+                assert!(matches!(exit, ExitReason::Shutdown), "{context}: {exit:?}");
+            }
         }
     }
 

@@ -9,8 +9,8 @@
 //! through the MSRs 0x800-0x8FF the MSR permission map lets through, with x2AVIC.
 //!
 //! Interrupts are evaluated from the backing page at every guest instruction boundary (JIT block
-//! boundary under the JIT), which covers what a doorbell would trigger: the doorbell MSR is
-//! accepted and does nothing more.
+//! boundary under the JIT), so the doorbell only has to get a halted vCPU to look: threads are
+//! woken (`Cpu::ring_avic_doorbell`), the time-sharing scheduler reads the page.
 
 use super::*;
 use crate::snapshot::Snapshot;
@@ -30,8 +30,9 @@ pub(super) const X2AVIC_ENABLE: u64 = 1 << 30;
 pub(super) const V_INTR_MASKING: u64 = 1 << 24;
 
 /// Physical APIC id table entries (8 bytes): the backing page of the vCPU with that guest APIC
-/// id, whether it is in guest mode now (a doorbell reaches it), and whether the entry is in use.
+/// id, the host APIC id it runs on, whether it is in guest mode now (a doorbell reaches it), and whether the entry is in use.
 pub(super) const PHYSICAL_ENTRY_BACKING_PAGE_MASK: u64 = 0x000f_ffff_ffff_f000;
+pub(super) const PHYSICAL_ENTRY_HOST_ID_MASK: u64 = 0xfff;
 pub(super) const PHYSICAL_ENTRY_IS_RUNNING: u64 = 1 << 62;
 pub(super) const PHYSICAL_ENTRY_VALID: u64 = 1 << 63;
 pub(super) const PHYSICAL_ENTRY_BYTES: u64 = 8;
@@ -233,24 +234,34 @@ impl Cpu {
 
     /// The highest vector set in the 256-bit register at `base` of this vCPU's backing page.
     fn highest_vector(&mut self, base: u64) -> Option<u8> {
+        let page = self.avic().map_or(0, |avic| avic.backing_page);
+        self.highest_vector_in(page, base)
+    }
+
+    fn highest_vector_in(&mut self, page: u64, base: u64) -> Option<u8> {
         (0..APIC_VECTOR_WORDS).rev().find_map(|word| {
-            let bits = self.backing_read(base + word * APIC_REGISTER_STRIDE);
+            let bits = self.phys_read(page + base + word * APIC_REGISTER_STRIDE, 4) as u32;
             (bits != 0).then(|| (word * 32) as u8 + (31 - bits.leading_zeros()) as u8)
         })
     }
 
-    /// PPR from TPR and the highest in-service vector (SDM 12.8.3.1), kept in the backing page
-    /// where the guest reads it.
-    fn avic_update_ppr(&mut self) -> u32 {
-        let tpr = self.backing_read(APIC_TPR) & 0xff;
+    /// PPR from TPR and the highest in-service vector (SDM 12.8.3.1) of a backing page.
+    fn ppr_of(&mut self, page: u64) -> u32 {
+        let tpr = self.phys_read(page + APIC_TPR, 4) as u32 & 0xff;
         let in_service = self
-            .highest_vector(APIC_ISR)
+            .highest_vector_in(page, APIC_ISR)
             .map_or(0, |vector| vector as u32 & PRIORITY_CLASS_MASK);
-        let ppr = if tpr & PRIORITY_CLASS_MASK >= in_service {
+        if tpr & PRIORITY_CLASS_MASK >= in_service {
             tpr
         } else {
             in_service
-        };
+        }
+    }
+
+    /// The PPR kept in the backing page, where the guest reads it.
+    fn avic_update_ppr(&mut self) -> u32 {
+        let page = self.avic().map_or(0, |avic| avic.backing_page);
+        let ppr = self.ppr_of(page);
         self.backing_write(APIC_PPR, ppr);
         ppr
     }
@@ -270,6 +281,26 @@ impl Cpu {
     pub(crate) fn avic_window_address(&self, address: u64) -> u64 {
         let page = self.avic().map_or(0, |avic| avic.backing_page);
         page + (address & (PAGE_SIZE - 1))
+    }
+
+    /// The backing page of a guest whose IF and virtual GIF let it take AVIC interrupts. Those of
+    /// the host play no part: a masked host still has its guest woken from `hlt`.
+    pub(in crate::cpu) fn avic_page_open_to_interrupts(&self) -> Option<u64> {
+        let guest = self.svm.guest.as_ref()?;
+        let open = guest.virtual_gif.unwrap_or(true) && self.eflags & IF != 0;
+        guest
+            .avic
+            .as_ref()
+            .filter(|_| open)
+            .map(|avic| avic.backing_page)
+    }
+
+    /// Whether `page`, any vCPU's backing page, has an interrupt above its PPR.
+    pub(in crate::cpu) fn avic_page_has_interrupt(&mut self, page: u64) -> bool {
+        let Some(vector) = self.highest_vector_in(page, APIC_IRR) else {
+            return false;
+        };
+        vector as u32 & PRIORITY_CLASS_MASK > self.ppr_of(page) & PRIORITY_CLASS_MASK
     }
 
     /// The interrupt the backing page has for the guest now, if its priority beats PPR; accepting
@@ -545,6 +576,9 @@ impl Cpu {
             let page = entry & PHYSICAL_ENTRY_BACKING_PAGE_MASK;
             let (irr, bit) = vector_bit(page + APIC_IRR, vector as u8);
             self.update_vector_word(irr, bit, 0);
+            if entry & PHYSICAL_ENTRY_IS_RUNNING != 0 {
+                self.ring_avic_doorbell(entry & PHYSICAL_ENTRY_HOST_ID_MASK);
+            }
         }
         if let Some(&(index, _)) = targets
             .iter()

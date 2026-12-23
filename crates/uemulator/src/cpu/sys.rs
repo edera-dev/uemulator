@@ -475,7 +475,7 @@ impl Cpu {
             super::svm::MSR_SVM_KEY => self.svm.write_key(v),
             // Write-only (a read is #GP). It would make the vCPU with that host APIC id look at
             // its backing page; a vCPU in an AVIC guest looks at every boundary anyway.
-            super::svm::MSR_AVIC_DOORBELL => {}
+            super::svm::MSR_AVIC_DOORBELL => self.ring_avic_doorbell(v & DWORD_MASK),
             super::svm::MSR_TSC_RATIO => self.svm.write_tsc_ratio(v)?,
             super::svm::MSR_LAST_BRANCH_FROM_IP..=super::svm::MSR_LAST_EXCEPTION_TO_IP => {
                 return Err(Exception::general_protection(0));
