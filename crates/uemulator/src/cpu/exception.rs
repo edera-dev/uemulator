@@ -177,14 +177,6 @@ impl Cpu {
         error_code: Option<u32>,
         software: bool,
     ) -> Option<ExitReason> {
-        // A fault-class exception pushes RF set, so the instruction it returns to does not hit
-        // its instruction breakpoint a second time (SDM 18.3.1.1; KVM's `inject_pending_event`
-        // does the same for what it injects). #DB is not one: an instruction breakpoint leaves RF
-        // to the handler.
-        if !software && sets_resume_flag(vector) {
-            self.materialize_lazy_flags();
-            self.eflags |= RF;
-        }
         if self.pmu.precise {
             let source = self.pmu_event_delivering();
             let exit = self.deliver_chain(vector, error_code, software, !software);
@@ -244,19 +236,37 @@ impl Cpu {
         } else {
             FaultClass::Benign
         };
+        // For a hypervisor. `int3` and `into` are exceptions there, `int n` is not (APM Vol. 2
+        // 15.7.2).
+        let int_n = software && software_interrupt.is_none_or(|interrupt| interrupt.int_n);
+        let mut kind = if int_n {
+            super::svm::EVENT_TYPE_SOFTWARE
+        } else if vector == super::NMI_VECTOR {
+            // No exception uses vector 2, so a hardware event there is an NMI.
+            super::svm::EVENT_TYPE_NMI
+        } else if software || first_is_exception {
+            super::svm::EVENT_TYPE_EXCEPTION
+        } else {
+            super::svm::EVENT_TYPE_INTERRUPT
+        };
         for _ in 0..MAX_DELIVERY_ATTEMPTS {
             self.svm_note_guest_cr2();
-            // No exception uses vector 2, so a hardware event there is an NMI.
-            let kind = if software && software_interrupt.is_none_or(|interrupt| interrupt.int_n) {
-                super::svm::EVENT_TYPE_SOFTWARE
-            } else if vector == super::NMI_VECTOR {
-                super::svm::EVENT_TYPE_NMI
-            } else if class != FaultClass::Benign || first_is_exception {
-                super::svm::EVENT_TYPE_EXCEPTION
-            } else {
-                super::svm::EVENT_TYPE_INTERRUPT
-            };
+            // A fault-class exception pushes RF set, so the instruction it returns to does not hit
+            // its instruction breakpoint a second time (SDM 18.3.1.1; KVM's `inject_pending_event`
+            // does the same for what it injects). #DB is not one: an instruction breakpoint leaves
+            // RF to the handler.
+            let sets_rf = kind == super::svm::EVENT_TYPE_EXCEPTION
+                && sets_resume_flag(vector)
+                && self.eflags & RF == 0;
+            if sets_rf {
+                self.materialize_lazy_flags();
+                self.eflags |= RF;
+            }
             let result = self.deliver(vector, error_code, software);
+            // Only the frame's: a #DF that follows, and a hypervisor, see the program's.
+            if sets_rf && result.is_err() {
+                self.eflags &= !RF;
+            }
             // Whatever comes instead of the handler finds the CPU on the `int` instruction.
             if result.is_err()
                 && let Some(SoftwareInterrupt { start, .. }) = software_interrupt
@@ -297,6 +307,7 @@ impl Cpu {
                         return Some(ExitReason::TripleFault);
                     }
                     software = false;
+                    kind = super::svm::EVENT_TYPE_EXCEPTION;
                     let nested_class = fault_class(nested_vector);
                     if escalates_to_double_fault(class, nested_class) {
                         vector = VECTOR_DOUBLE_FAULT;
@@ -1991,6 +2002,48 @@ mod tests {
                         nested_vector(how),
                         nested_error_code(how, first),
                     );
+                }
+            }
+        }
+
+        /// The fault returns to the interrupted instruction or the `int n`, which must not hit its
+        /// instruction breakpoint again. The other frames have the RF of the program: a #DF is an
+        /// abort, and an interrupt is no fault even with the vector of one (SDM 18.3.1.1).
+        #[test]
+        fn only_a_faults_own_frame_has_rf_set() {
+            const INTERRUPT: u8 = 0x20;
+            for guest_rf in [0, RF] {
+                let pushed = |h: &mut Harness, vector: u8, hardware: bool, error_code: bool| {
+                    h.cpu.eflags |= guest_rf;
+                    let result = if hardware {
+                        h.cpu.deliver_hardware_interrupt(vector)
+                    } else {
+                        let software = vector == INTERRUPT;
+                        let code = (!software).then_some(0);
+                        h.cpu.deliver_event(vector, code, software)
+                    };
+                    assert!(result.is_none(), "{result:?}");
+                    read_frame(h, h.cpu.gpr[GPR_RSP], error_code).rflags & RF
+                };
+                for hardware in [false, true] {
+                    assert_eq!(pushed(&mut base(), INTERRUPT, hardware, false), guest_rf);
+                }
+                assert_eq!(
+                    pushed(&mut base(), VECTOR_GENERAL_PROTECTION, true, false),
+                    guest_rf
+                );
+                for how in ALL_BREAKS {
+                    for hardware in [false, true] {
+                        let mut h = broken(INTERRUPT, how);
+                        assert_eq!(pushed(&mut h, INTERRUPT, hardware, true), RF, "{how:?}");
+                    }
+                    let mut h = broken(VECTOR_PAGE_FAULT, how);
+                    assert_eq!(
+                        pushed(&mut h, VECTOR_PAGE_FAULT, false, true),
+                        guest_rf,
+                        "{how:?}"
+                    );
+                    assert_eq!(h.cpu.rip, handler_for(VECTOR_DOUBLE_FAULT));
                 }
             }
         }

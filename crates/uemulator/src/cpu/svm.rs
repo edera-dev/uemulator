@@ -6700,14 +6700,20 @@ mod tests {
     /// fault the double fault's empty gate is a shutdown.
     #[test]
     fn an_exit_while_a_double_fault_is_delivered_reports_the_double_fault() {
+        // mov rax, [non-canonical]
+        double_fault_whose_delivery_exits(&[0x48, 0xa1, 0, 0, 0, 0, 0, 0, 0, 0x80]);
+        // int 0x30: an interrupt came first, but what is reported is an exception
+        double_fault_whose_delivery_exits(&[0xcd, 0x30]);
+    }
+
+    fn double_fault_whose_delivery_exits(code: &[u8]) {
         const DOUBLE_FAULT: u64 = 8;
         const GENERAL_PROTECTION: u64 = 13;
         // The gate of vector 8 is on the page that can be unmapped, that of 13 on the next. Both
         // are empty: #GP, then #NP for its gate.
         const TABLE: u64 = NESTED_REMAPPED_GPA + PAGE_SIZE - 0xa0;
         for mapped in [false, true] {
-            // mov rax, [non-canonical]
-            let mut h = nested_rig(&[0x48, 0xa1, 0, 0, 0, 0, 0, 0, 0, 0x80]);
+            let mut h = nested_rig(code);
             h.write(NESTED_REMAPPED_HPA, &[0; PAGE_SIZE as usize]);
             h.write(NESTED_REMAPPED_GPA + PAGE_SIZE, &[0; PAGE_SIZE as usize]);
             if !mapped {
@@ -6844,6 +6850,59 @@ mod tests {
             SOFTWARE_INTERRUPT_0X30 as u64
         );
         assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE);
+    }
+
+    /// `int3` is an exception. Injected again as an interrupt it would return to itself.
+    #[test]
+    fn an_exit_while_int3_is_delivered_reports_an_exception() {
+        const BREAKPOINT: u32 = EVENTINJ_VALID | (EVENT_TYPE_EXCEPTION << EVENTINJ_TYPE_SHIFT) | 3;
+        let mut h = nested_rig(&[0xcc]);
+        let cs = h.cpu.seg[SEG_CS].sel;
+        install_idt_gate(&mut h, 3, GUEST_CODE + 0x100, cs);
+        put(&mut h, SAVE_IDTR + SEGMENT_LIMIT, 4, 0xfff);
+        put(&mut h, SAVE_IDTR + SEGMENT_BASE, 8, IDT);
+        h.write_u64(NPT + 0x3000, 0);
+        put(&mut h, SAVE_RSP, 8, NESTED_REMAPPED_GPA + 0x800);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF);
+        assert_eq!(get(&h, VMCB_EXIT_INT_INFO, 4), BREAKPOINT as u64);
+        assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE);
+    }
+
+    #[test]
+    fn an_exit_while_a_fault_is_delivered_reports_its_error_code_if_it_has_one() {
+        const ABSENT_GATE: u32 = 0x30;
+        const IDT_FLAG: u32 = 2;
+        // ud2; mov rax, [non-canonical]; int 0x30, whose gate is not present
+        let codes: [(&[u8], u32, Option<u32>); 3] = [
+            (&[0x0f, 0x0b], 6, None),
+            (&[0x48, 0xa1, 0, 0, 0, 0, 0, 0, 0, 0x80], 13, Some(0)),
+            (&[0xcd, 0x30], 11, Some(ABSENT_GATE * 8 + IDT_FLAG)),
+        ];
+        for (code, vector, error_code) in codes {
+            let mut h = nested_rig(code);
+            let cs = h.cpu.seg[SEG_CS].sel;
+            install_idt_gate(&mut h, vector as u8, GUEST_CODE + 0x100, cs);
+            install_idt_gate(&mut h, ABSENT_GATE as u8, GUEST_CODE + 0x100, cs);
+            const PRESENT: u8 = 0x80;
+            let attributes = IDT + ABSENT_GATE as u64 * 16 + 5;
+            let present = h.read(attributes, 1)[0];
+            h.write(attributes, &[present & !PRESENT]);
+            put(&mut h, SAVE_IDTR + SEGMENT_LIMIT, 4, 0xfff);
+            put(&mut h, SAVE_IDTR + SEGMENT_BASE, 8, IDT);
+            h.write_u64(NPT + 0x3000, 0);
+            put(&mut h, SAVE_RSP, 8, NESTED_REMAPPED_GPA + 0x800);
+            run(&mut h);
+            assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF, "{vector}");
+            let mut info = EVENTINJ_VALID | (EVENT_TYPE_EXCEPTION << EVENTINJ_TYPE_SHIFT) | vector;
+            if let Some(error_code) = error_code {
+                info |= EVENTINJ_ERROR_VALID;
+                assert_eq!(get(&h, VMCB_EXIT_INT_INFO_ERROR, 4), error_code as u64);
+            }
+            assert_eq!(get(&h, VMCB_EXIT_INT_INFO, 4), info as u64, "{vector}");
+            assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE);
+            assert_eq!(get(&h, SAVE_RFLAGS, 8) & RF, 0, "RF is only the frame's");
+        }
     }
 
     /// An intercepted `int3` leaves RIP on it: a debugger stub in the hypervisor looks its
