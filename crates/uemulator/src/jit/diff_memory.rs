@@ -363,6 +363,29 @@ fn a_write_to_a_read_only_page_succeeds_when_cr0_wp_is_clear() {
     );
 }
 
+/// A page table entry gains the right to write and another frame, without INVLPG: the TLB still has
+/// the old one until a store walks. The loads around it share a probe, whose host address the
+/// second one must not use any more.
+#[test]
+fn a_walk_for_a_store_moves_the_page_under_a_shared_probe() {
+    // mov rax, [rdi] (fills the TLB entry, which a shared probe has to find); mov rax, [rsi]
+    // mov [rbx], rcx; mov [rdi+8], rdx; mov r8, [rsi+8]; hlt
+    const REMAP_BETWEEN_LOADS: [u8; 18] = [
+        0x48, 0x8b, 0x07, 0x48, 0x8b, 0x06, 0x48, 0x89, 0x0b, 0x48, 0x89, 0x57, 0x08, 0x4c, 0x8b,
+        0x46, 0x08, 0xf4,
+    ];
+    const STORED: u64 = 0x0123_4567_89ab_cdef;
+    let result = check_with(&REMAP_BETWEEN_LOADS, |harness| {
+        layout_setup(harness);
+        harness.cpu.gpr[RSI] = READ_ONLY + 0x40;
+        harness.cpu.gpr[RDI] = READ_ONLY + 0x40;
+        harness.cpu.gpr[RBX] = pte_address(READ_ONLY) as u64;
+        harness.cpu.gpr[RCX] = RW_AFTER_READ_ONLY | PTE_PRESENT | PTE_WRITABLE;
+        harness.cpu.gpr[RDX] = STORED;
+    });
+    assert_eq!(result.interpreter.cpu.gpr[8], STORED);
+}
+
 const SEED_RAX: u64 = 0x8899_aabb_ccdd_eeff;
 
 /// The WebAssembly generator keeps the last flag writer's record pending and stores it only on
