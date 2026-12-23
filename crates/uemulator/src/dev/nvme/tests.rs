@@ -738,6 +738,41 @@ fn a_vcpu_that_runs_its_own_reads_gets_them_completed_afterwards() {
 }
 
 #[test]
+fn a_disk_error_off_the_lock_is_the_commands_status() {
+    for (opcode, error) in [
+        (IO_READ, Status::UNRECOVERED_READ_ERROR),
+        (IO_WRITE, Status::WRITE_FAULT),
+    ] {
+        let mut rig = Rig::with_io_queues_on(Disk::from_backend(
+            crate::dev::disk_port::tests::FailsOnce {
+                panics: false,
+                failed: false,
+            },
+        ));
+        let caller = std::sync::Arc::new(crate::dev::disk_port::DoorbellCaller::default());
+        let port = rig.nvme.disk_port();
+        port.set_notifier(Some(std::sync::Arc::new(|| {})));
+        port.set_doorbell_caller(caller.clone());
+        port.have_been_slow();
+        caller.set_runs_jobs(true);
+        for status in [error, Status::SUCCESS] {
+            let command = Command {
+                opcode,
+                namespace: NAMESPACE_ID,
+                prp1: 0x2_0000,
+                ..Command::default()
+            };
+            let command_id = rig.submit(IO_QUEUE, &command);
+            rig.nvme.disk_port().take_caller_jobs().unwrap()();
+            rig.complete_disk_jobs();
+            let completion = rig.completion(IO_QUEUE).expect("completed");
+            assert_eq!(completion.command_id, command_id);
+            assert_eq!(completion.status, status);
+        }
+    }
+}
+
+#[test]
 #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn a_controller_reset_forgets_the_commands_on_the_worker() {
     let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);

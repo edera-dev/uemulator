@@ -821,6 +821,86 @@ pub(crate) mod tests {
         assert_eq!(rig.log.lock().unwrap().len(), 2);
     }
 
+    /// A flush covers the writes that had completed when it was submitted (virtio 1.2, 5.2.6.2;
+    /// NVMe's Flush says the same), so it does not wait for one that is still with its vCPU.
+    #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
+    fn a_flush_passes_a_write_that_has_not_completed_and_the_next_one_covers_it() {
+        let (mut rig, _caller) = rig_with_a_caller();
+        rig.port.submit(write_job(1));
+        let run = rig.port.take_caller_jobs().unwrap();
+        let flush = |request| DiskJob::new(DiskOperation::Flush, 0, Vec::new(), request);
+        rig.port.submit(flush(2));
+        rig.gate.send(()).unwrap();
+        let passed = std::iter::from_fn(|| {
+            std::thread::yield_now();
+            Some(rig.port.take_finished())
+        });
+        assert_eq!(passed.flatten().next().unwrap().request, 2);
+        run();
+        rig.port.submit(flush(3));
+        rig.gate.send(()).unwrap();
+        rig.port.settle();
+        assert_eq!(
+            *rig.log.lock().unwrap(),
+            [
+                DiskOperation::Flush,
+                DiskOperation::Write,
+                DiskOperation::Flush
+            ]
+        );
+    }
+
+    /// Fails or panics on its first request and serves the others.
+    pub(crate) struct FailsOnce {
+        pub panics: bool,
+        pub failed: bool,
+    }
+
+    impl FailsOnce {
+        fn serve(&mut self) -> io::Result<()> {
+            if core::mem::replace(&mut self.failed, true) {
+                return Ok(());
+            }
+            assert!(!self.panics, "the embedder's bug");
+            Err(io::Error::other("injected"))
+        }
+    }
+
+    impl BlockBackend for FailsOnce {
+        fn len(&self) -> u64 {
+            1 << 16
+        }
+        fn read_at(&mut self, _: u64, _: &mut [u8]) -> io::Result<()> {
+            self.serve()
+        }
+        fn write_at(&mut self, _: u64, _: &[u8]) -> io::Result<()> {
+            self.serve()
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs unwinding")]
+    fn a_panic_under_a_vcpu_fails_the_one_request() {
+        let mut port = DiskPort::new(Disk::from_backend(FailsOnce {
+            panics: true,
+            failed: false,
+        }));
+        let caller = Arc::new(DoorbellCaller::default());
+        port.set_notifier(Some(Arc::new(|| {})));
+        port.set_doorbell_caller(caller.clone());
+        port.have_been_slow();
+        caller.set_runs_jobs(true);
+        port.submit(write_job(1));
+        port.submit(write_job(2));
+        port.take_caller_jobs().unwrap()();
+        assert!(!port.take_finished().unwrap().succeeded);
+        assert!(port.take_finished().unwrap().succeeded);
+    }
+
     #[test]
     fn a_doorbell_leaves_its_vcpu_only_so_much_data() {
         let (mut rig, _caller) = rig_with_a_caller();

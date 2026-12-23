@@ -243,16 +243,29 @@ Those counts are of the first version, which took every read and write out of th
 
 So a request leaves the lock only while the disk's recent ones were slow (`SLOW_REQUEST`, 10 us).
 
-With the disk file uncached, `disk.py --shared` also has the computing vCPUs time a 1 ms timer (`timer lateness`). Two runs of one round each, both on a machine busy with builds, so this is not a timing to rely on; "now" is the version that leaves the lock while requests are slow. virtio gained in both, NVMe clearly in only one:
+On a quiet machine (medians, raw images; "every request" is the first version, "while slow" the one kept). `disk.py --shared` also has the computing vCPUs time a 1 ms timer, "lateness" below:
 
-| uncached, raw | run 1: in place | now | run 2: in place | now |
+| uncached, two vCPUs reading beside two computing, three rounds | in place | every request | while slow | kept against in place |
 |---|---:|---:|---:|---:|
-| virtio: computing vCPUs, million loops per second | 492 | 1797 | 363 | 1803 |
-| virtio: a timer's mean lateness, us | 2493 | 17 | 2301 | 17 |
-| virtio: the readers, IOPS | 10017 | 10791 | 9521 | 10910 |
-| NVMe: computing vCPUs, million loops per second | 1186 | 1346 | 1204 | 1776 |
-| NVMe: a timer's mean lateness, us | 235 | 287 | 264 | 20 |
-| NVMe: the readers, IOPS | 10724 | 9938 | 10572 | 10615 |
+| virtio: 4 KiB reads per second | 13427 | 14463 | 14471 | 1.08x |
+| virtio: computing, million loops per second | 1704 | 2008 | 2010 | 1.18x |
+| virtio: a timer's lateness, mean us / max us | 108.5 / 1266 | 6.8 / 795 | 5.7 / 775 | |
+| virtio: host CPU, ms | 18369 | 13528 | 13536 | 0.74x |
+| NVMe: 4 KiB reads per second | 13536 | 14678 | 14625 | 1.08x |
+| NVMe: computing, million loops per second | 1691 | 2016 | 2016 | 1.19x |
+| NVMe: a timer's lateness, mean us / max us | 103.3 / 1242 | 5.9 / 908 | 5.3 / 803 | |
+| NVMe: host CPU, ms | 18293 | 13449 | 13449 | 0.74x |
+
+| cached, `blockdev`, four vCPUs, four rounds | in place | every request | while slow | kept against in place |
+|---|---:|---:|---:|---:|
+| virtio: random 4 KiB reads per second | 208821 | 204171 | 210899 | 1.01x |
+| virtio: random 4 KiB writes per second | 159565 | 155403 | 157866 | 0.99x |
+| NVMe: random 4 KiB reads per second | 234674 | 219770 | 234464 | 1.00x |
+| NVMe: random 4 KiB writes per second | 172520 | 167359 | 169210 | 0.98x |
+
+The cached rows' ranges overlap between "in place" and "while slow"; sequential transfers were 0.97-1.16x with ranges wider than that.
+
+What leaving the lock changes for the guest, all of it allowed: a flush does not wait for a write that has not completed yet, because it covers those that had when it was submitted (virtio 1.2, 5.2.6.2, and NVMe's Flush; QEMU does the same), and two disks on one raw file, which the CLI refuses (`ImageFile::claim`) but `Disk::open` does not, now reach it at the same time. A disk error, or a panic in an embedder's disk, is the status of that one request.
 
 Looked at and left: NVMe on a raw image already cost what virtio does (the PRP change does not show in its count). SATA has INTx only and no NCQ, so it stays a little behind. IDE flushes in place.
 

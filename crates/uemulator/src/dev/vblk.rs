@@ -1401,6 +1401,31 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_error_off_the_lock_is_the_requests_status() {
+        for operation in [REQUEST_IN, REQUEST_OUT] {
+            let mut rig = Rig::new(Disk::from_backend(
+                crate::dev::disk_port::tests::FailsOnce {
+                    panics: false,
+                    failed: false,
+                },
+            ));
+            let caller = Arc::new(DoorbellCaller::default());
+            rig.dev.set_disk_notifier(Some(Arc::new(|| {})));
+            rig.dev.set_doorbell_caller(caller.clone());
+            rig.dev.disk.have_been_slow();
+            caller.set_runs_jobs(true);
+            for (head, status) in [(WRITE_HEAD, STATUS_IOERR), (READ_HEAD, STATUS_OK)] {
+                assert!(!rig.submit(head, operation, Some((SMALL_DATA_IN, 512))));
+                rig.dev.take_caller_jobs().unwrap()();
+                assert!(rig.poll());
+                assert_eq!(rig.status_of(head), status);
+            }
+            assert_eq!(used_idx(&rig.ram, USED), 2);
+            assert_eq!(used_entry(&rig.ram, USED, 0), (WRITE_HEAD as u32, 1));
+        }
+    }
+
+    #[test]
     #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn a_reset_with_a_request_on_the_worker_leaves_guest_memory_alone_afterwards() {
         let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(4096);
