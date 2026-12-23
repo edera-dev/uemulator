@@ -8,6 +8,7 @@ use super::flags::*;
 use super::legacy::selector_is_null;
 use super::legacy_flow::TaskSwitchSource;
 use super::modes::real_mode_segment;
+use super::sys::DR7;
 use super::*;
 
 const SELECTOR_RPL_MASK: u16 = 3;
@@ -33,6 +34,8 @@ const TSS_LDT: u64 = 96;
 const TSS_TRAP_WORD: u64 = 100;
 const TSS_TRAP_BIT: u64 = 1;
 const TSS_MIN_LIMIT: u64 = 0x67;
+/// DR7 bits L0-L3.
+const DR7_LOCAL_ENABLES: u64 = 0x55;
 /// TSS segment slots in memory order.
 const TSS_SEGMENT_ORDER: [usize; 6] = [SEG_ES, SEG_CS, SEG_SS, SEG_DS, SEG_FS, SEG_GS];
 
@@ -180,6 +183,8 @@ impl Cpu {
         loaded_tss.flags |= TSS_BUSY_BIT as u32;
         self.tr = loaded_tss;
         self.cr0 |= super::sys::CR0_TS;
+        // A task's own breakpoints end with it (SDM Vol. 3B 18.2.4, L0-L3).
+        self.dr[DR7] &= !DR7_LOCAL_ENABLES;
         if self.cr0 & CR0_PG != 0 {
             // As a MOV to CR3: PAE paging reads the PDPTEs of the new tables, even for the same CR3.
             let changed = self.cr3 != incoming_cr3;

@@ -1662,3 +1662,17 @@ fn a_task_switch_loads_the_pdpt_entries_of_the_new_page_tables() {
     assert_eq!(h.cpu.gpr[RAX], 0x1234_5678);
     assert_eq!(h.cpu.cr3, second_pdpt);
 }
+
+/// SDM vol. 3 18.2.4: a task switch clears L0-L3, so a debugger's breakpoints stay in its task.
+#[test]
+fn a_task_switch_clears_the_local_breakpoint_enables() {
+    let mut h = prot(&JUMP_TO_SECOND_TASK);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    h.write(LEGACY_SECOND_TSS_BASE, &task_image(0, LEGACY_CS, 0));
+    h.write(HANDLER, &[HLT]);
+    h.cpu.dr[0] = HANDLER;
+    h.cpu.write_debug_register(7, 0x455).unwrap();
+    h.cpu.write_debug_register(3, 0x1000).unwrap();
+    assert_eq!(h.run(100), Stop::Halted);
+    assert_eq!(h.cpu.dr[7], 0x400);
+}
