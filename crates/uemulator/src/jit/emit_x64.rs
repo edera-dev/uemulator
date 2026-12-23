@@ -2751,8 +2751,9 @@ impl<'a> Gen<'a> {
     }
 
     /// `tlb_probe` of the address in `ADDR` that makes it the host pointer. For lowerings that
-    /// need `SCRATCH_A` or every register they can get, and have an `exec_fallback` for `slow`: the guest address is
-    /// gone afterwards. The host pointer has the guest address's offset in its page.
+    /// need `SCRATCH_A` or every register they can get, and have an `exec_fallback` for `slow`:
+    /// the guest address is gone afterwards. The host pointer has the guest address's offset in
+    /// its page.
     fn host_probe(&mut self, size: u8, kind: i32, slow: Label) {
         let outer = self.a.enter_role(Role::Probe);
         let entry = self.tlb_entry(LinearAddress::COMPUTED, size as i32, kind, slow);
@@ -9574,7 +9575,7 @@ impl Lower for Gen<'_> {
         rip: u64,
     ) {
         let NarrowMultiply { size, signed, .. } = multiply;
-        let bits = 8 * size as u8;
+        let bits = 8 * size;
         let (factor, other, overflow) = (ACC, OPERAND, SCRATCH_C);
         match multiply.factor {
             Src::Reg(reg, high) => self.read_reg_extended(factor, reg, high, size, signed),
