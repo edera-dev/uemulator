@@ -19,7 +19,8 @@
 //!   the exec TLB, the jump cache, the block's validity) and tail-calls the successor, or returns
 //!   to the run loop. An exit to a fixed address in the block's own page goes through a link
 //!   cell instead (`Gen::linked_exit`): once the stub has found the successor it is tail-called
-//!   directly from there. Every other way out stores `Cpu::rip` and returns
+//!   directly from there. An exit to anywhere else looks for it in the jump targets first
+//!   (`Gen::chain_exit`). Every other way out stores `Cpu::rip` and returns
 //!   `retired << 8 | status`, and so does every exit when chaining is off (`Addrs::chain == 0`,
 //!   the lockstep verifier).
 //! - The slow path of a memory access follows its fast one (`Gen::begin_access`), as wasm has no
@@ -94,6 +95,7 @@ const RAM_BASE: u32 = offset_of!(Cpu, ram_base) as u32;
 const CHAIN_PHYS_BIAS: u32 = offset_of!(Cpu, chain_phys_bias) as u32;
 const BLOCK_EXIT_REQUESTED: u32 = offset_of!(Cpu, block_exit_requested) as u32;
 const SLOW_ACCESS_INSN: u32 = offset_of!(Cpu, slow_access_insn) as u32;
+const JUMP_STAMP: u32 = offset_of!(Cpu, jump_stamp) as u32;
 /// `tlb_active_base` is a `u64` holding a 32-bit address here; the low word is the address.
 const TLB_ACTIVE_BASE: u32 = offset_of!(Cpu, tlb_active_base) as u32;
 const LAZY_OP: u32 = offset_of!(Cpu, lazy_op) as u32;
@@ -241,6 +243,8 @@ const RES: u32 = 10;
 const STATUS: u32 = 11;
 const SCRATCH: u32 = 12;
 const SCRATCH_B: u32 = 13;
+/// Where an exit goes (`Gen::chain_exit`), when no helper's status can matter any more.
+const EXIT_RIP: u32 = STATUS;
 /// The carry-in of an inc/dec, which keep CF and record it in `lazy_src`.
 const CARRY: u32 = 14;
 const I64_LOCALS: u32 = 10;
@@ -368,8 +372,8 @@ pub(crate) struct Addrs {
     /// Table slot of the chain stub that also fills a link cell (`compile_chain_stub`), or 0
     /// when exits are not linked.
     pub chain_link: u32,
-    /// Address of `SharedJit::valid`, the per-block validity bytes a linked exit checks.
-    pub valid: u32,
+    /// Address of the jump targets (`wasm::JumpTargets`), or 0 when exits do not look there.
+    pub jump_targets: u32,
     /// The host compiles fixed-width SIMD, which the vector lowerings other than moves need.
     pub simd: bool,
     /// Address of the CRC-32C slicing-by-4 tables (`cpu::crc32c_tables`, 1 KiB each, the byte
@@ -377,13 +381,45 @@ pub(crate) struct Addrs {
     pub crc32c_tables: u32,
 }
 
+/// The jump targets: a direct-mapped table from guest rip to the block last entered there, which
+/// the exits that cannot be linked (indirect ones, and those to other pages) look in themselves
+/// before they ask the chain stub (`Gen::chain_exit`). An entry is the rip, then a word that is
+/// the block's table slot with the stamp (`Cpu::jump_stamp`) it was made under above it: exact
+/// for as long as that stamp stands, without a look at the exec TLB or the block's validity.
+/// Only the chain stub makes entries, after its full hit path.
+const JUMP_TARGET_RIP: u32 = 0;
+const JUMP_TARGET_WORD: u32 = 8;
+pub(crate) const JUMP_TARGET_SHIFT: u32 = 4;
+pub(crate) const JUMP_TARGET_BITS: u32 = 12;
+/// The bits of an entry's word below the stamp.
+pub(crate) const JUMP_TARGET_SLOT_BITS: u32 = 24;
+
+/// Leaves the address of the jump target entry for the guest address in `rip` in `entry`.
+fn jump_target_entry(c: &mut Code, jump_targets: u32, rip: u32, entry: u32) {
+    // The page's low bits over the offset in it.
+    c.local_get(rip)
+        .op(op::I32_WRAP_I64)
+        .local_tee(entry)
+        .local_get(entry)
+        .i32_const(JUMP_TARGET_BITS as i32)
+        .op(op::I32_SHR_U)
+        .op(op::I32_XOR)
+        .i32_const((1 << JUMP_TARGET_BITS) - 1)
+        .op(op::I32_AND)
+        .i32_const(JUMP_TARGET_SHIFT as i32)
+        .op(op::I32_SHL)
+        .i32_const(jump_targets as i32)
+        .op(op::I32_ADD)
+        .local_set(entry);
+}
+
 /// A link cell: where a block's exit to a fixed address in its own page remembers the block it
 /// leads to, so the next time it can tail-call it directly instead of going through the chain
 /// stub. The block index sits at offset 0 and the table slot at offset 4 (one little-endian
-/// `u64` on the Rust side, `wasm::Block::_links`). Only the linking stub writes a cell, and only
-/// after its full hit path; a cell is trusted as long as the block it names is valid, which is
-/// enough because cells belong to their block and are freed with it at a flush, the only time
-/// block indices are reused.
+/// `u64` on the Rust side, `wasm::Block::_links`); slot 0, the null function, is an empty cell.
+/// Only the linking stub writes a cell, and only after its full hit path. A cell is trusted for as
+/// long as its own block is valid: the block it names decoded from the same page, and a page's
+/// blocks are dropped together.
 pub(crate) const LINK_CELL_BLOCK: u32 = 0;
 pub(crate) const LINK_CELL_SLOT: u32 = 4;
 pub(crate) const LINK_CELL_SIZE: u32 = 8;
@@ -1133,16 +1169,18 @@ impl<'a> Gen<'a> {
             self.c.leave_role(outer);
             return;
         }
-        self.store_rip(rip);
+        self.c.local_get(CPU);
+        self.rip_to(rip);
+        self.c.local_tee(EXIT_RIP).mem(op::I64_STORE, RIP);
         match self.next_link_cell(rip) {
             Some(cell) => self.linked_exit(cell, retired),
             None => {
-                self.count_transition(if rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
+                let kind = if rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
                     Transition::StubSamePage
                 } else {
                     Transition::StubCrossPage
-                });
-                self.chain_exit(retired)
+                };
+                self.chain_exit(kind, retired);
             }
         }
         self.c.leave_role(outer);
@@ -1182,16 +1220,11 @@ impl<'a> Gen<'a> {
         Some(cell)
     }
 
-    /// `chain_exit` through link cell `cell`, with `Cpu::rip` stored: the event budget and
-    /// `block_exit_requested` checks the stub would make (in that order: a store of this very
-    /// block may have invalidated the target), then the cell's block, if still valid, is
-    /// tail-called directly. Otherwise the linking stub runs the full lookup and, on a hit,
-    /// fills the cell for next time.
-    ///
-    /// The valid byte is checked before the slot is used: an empty cell names the sentinel
-    /// block `wasm::NO_BLOCK`, never valid, and holds slot 0, the null function, which traps.
-    fn linked_exit(&mut self, cell: u32, retired: u32) {
-        let outer = self.c.enter_role(Role::Exit);
+    /// Pays `icount` for an exit after `retired` instructions, the successor's first included, and
+    /// opens a wasm `block` around the way straight to the successor, which the caller ends in
+    /// front of its stub call: the event budget and `block_exit_requested` checks the stub would
+    /// make leave it (in that order: a store of this very block may have invalidated the target).
+    fn pay_and_check(&mut self, retired: u32) {
         let owed = retired - self.prepaid_insns;
         self.c
             .local_get(CPU)
@@ -1202,6 +1235,7 @@ impl<'a> Gen<'a> {
             .local_tee(SCRATCH)
             .mem(op::I64_STORE, ICOUNT);
         if self.prepaid_insns > 0 {
+            // The next block's own accounting must not subtract this block's prepayment.
             self.store_cpu_u64(PREPAID_ICOUNT, 0);
         }
         self.c.begin_block();
@@ -1215,20 +1249,34 @@ impl<'a> Gen<'a> {
             .local_get(CPU)
             .mem(op::I32_LOAD8_U, BLOCK_EXIT_REQUESTED)
             .br_if(0);
-        self.c
-            .i32_const(cell as i32)
-            .mem(op::I32_LOAD, LINK_CELL_BLOCK)
-            .mem(op::I32_LOAD8_U, self.addrs.valid)
-            .op(op::I32_EQZ)
-            .br_if(0);
-        self.c
-            .local_get(CPU)
-            .i32_const(cell as i32)
-            .mem(op::I32_LOAD, LINK_CELL_SLOT);
+    }
+
+    /// Tail-calls the block in the table slot on the stack, with the `Cpu` below it.
+    fn call_slot(&mut self) {
         match self.addrs.calls {
             Calls::Table(_) => self.c.return_call_indirect(BLOCK_TYPE),
             Calls::Imported(_) => self.c.return_call(import::DISPATCH),
         };
+    }
+
+    /// The exit through link cell `cell`, with `Cpu::rip` stored: a tail call of the block in it,
+    /// or else of the linking stub, which runs the full lookup and, on a hit, fills the cell for
+    /// next time.
+    ///
+    /// The block in the cell needs no validity check: it decoded from the page this one did, and
+    /// a page's blocks are dropped together (`wasm::State::invalidate_blocks_of`). A write that
+    /// drops them while this block runs sets `block_exit_requested`.
+    fn linked_exit(&mut self, cell: u32, retired: u32) {
+        let outer = self.c.enter_role(Role::Exit);
+        self.pay_and_check(retired);
+        self.c
+            .i32_const(cell as i32)
+            .mem(op::I32_LOAD, LINK_CELL_SLOT)
+            .local_tee(SLOT)
+            .op(op::I32_EQZ)
+            .br_if(0);
+        self.c.local_get(CPU).local_get(SLOT);
+        self.call_slot();
         self.end();
         self.c
             .local_get(CPU)
@@ -1284,41 +1332,58 @@ impl<'a> Gen<'a> {
     fn chain_to_local(&mut self, target: u32, retired: u32) {
         let outer = self.c.enter_role(Role::Exit);
         self.count_transition(Transition::Indirect);
-        self.count_transition(Transition::StubIndirect);
         self.materialize_flags();
         self.c
             .local_get(CPU)
             .local_get(target)
+            .local_tee(EXIT_RIP)
             .mem(op::I64_STORE, RIP);
-        self.chain_exit(retired);
+        self.chain_exit(Transition::StubIndirect, retired);
         self.c.leave_role(outer);
     }
 
-    /// Leaves for the block at `Cpu::rip`, with `retired` instructions done. With chaining that
-    /// is a tail call to the stub, which wants `icount` as just stored and already including the
-    /// successor's first instruction (see `compile_chain_stub`): the block pays for its own
-    /// instructions except those paid ahead of a helper, plus that one (the run loop's charge for
-    /// this block's first instruction stands in for the successor's). Without chaining it returns
-    /// to the run loop.
-    fn chain_exit(&mut self, retired: u32) {
+    /// Leaves for the block at `Cpu::rip`, which is in `EXIT_RIP` too, with `retired` instructions
+    /// done. With chaining that is a tail call of the block the jump targets have for that rip,
+    /// else (counted as `stub_kind`) of the stub, which wants `icount` as just stored and already
+    /// including the successor's first instruction (see `compile_chain_stub`): the block pays for
+    /// its own instructions except those paid ahead of a helper, plus that one (the run loop's
+    /// charge for this block's first instruction stands in for the successor's). Without chaining
+    /// it returns to the run loop.
+    fn chain_exit(&mut self, stub_kind: Transition, retired: u32) {
         let outer = self.c.enter_role(Role::Exit);
         if self.addrs.chain == 0 {
             self.exit_ok(retired);
             self.c.leave_role(outer);
             return;
         }
-        let owed = retired - self.prepaid_insns;
-        self.c
-            .local_get(CPU)
-            .local_get(CPU)
-            .mem(op::I64_LOAD, ICOUNT)
-            .i64_const(owed as i64)
-            .op(op::I64_ADD)
-            .mem(op::I64_STORE, ICOUNT);
-        if self.prepaid_insns > 0 {
-            // The next block's own accounting must not subtract this block's prepayment.
-            self.store_cpu_u64(PREPAID_ICOUNT, 0);
+        self.pay_and_check(retired);
+        if self.addrs.jump_targets != 0 {
+            jump_target_entry(&mut self.c, self.addrs.jump_targets, EXIT_RIP, SLOT);
+            self.c
+                .local_get(SLOT)
+                .mem(op::I64_LOAD, JUMP_TARGET_RIP)
+                .local_get(EXIT_RIP)
+                .op(op::I64_NE)
+                .br_if(0);
+            // Under the same stamp this leaves the slot; any other leaves bits above it.
+            self.c
+                .local_get(SLOT)
+                .mem(op::I64_LOAD, JUMP_TARGET_WORD)
+                .local_get(CPU)
+                .mem(op::I64_LOAD, JUMP_STAMP)
+                .op(op::I64_XOR)
+                .local_tee(SCRATCH)
+                .i64_const(1 << JUMP_TARGET_SLOT_BITS)
+                .op(op::I64_GE_U)
+                .br_if(0);
+            self.c
+                .local_get(CPU)
+                .local_get(SCRATCH)
+                .op(op::I32_WRAP_I64);
+            self.call_slot();
         }
+        self.end();
+        self.count_transition(stub_kind);
         self.c
             .local_get(CPU)
             .return_call_import(import::CHAIN, &self.addrs.calls);
@@ -1376,8 +1441,11 @@ impl<'a> Gen<'a> {
         if terminal && chains_after(&self.insns[insn_index]) {
             // `exec` left the target in `Cpu::rip`; the next block loads its own TLB base.
             self.count_transition(Transition::Indirect);
-            self.count_transition(Transition::StubIndirect);
-            self.chain_exit(insn_index as u32 + 1);
+            self.c
+                .local_get(CPU)
+                .mem(op::I64_LOAD, RIP)
+                .local_set(EXIT_RIP);
+            self.chain_exit(Transition::StubIndirect, insn_index as u32 + 1);
         } else if terminal {
             self.exit_ok(insn_index as u32 + 1);
         }
@@ -9722,6 +9790,8 @@ fn straddler_check(
 pub(crate) struct ChainTables {
     pub jump_cache: u32,
     pub valid: u32,
+    /// `Addrs::jump_targets`.
+    pub jump_targets: u32,
     /// log2 of the size of one jump cache entry, and the offsets of its fields.
     pub entry_shift: u32,
     pub entry_phys: u32,
@@ -9873,6 +9943,21 @@ pub(crate) fn compile_chain_stub(tables: &ChainTables, link: bool) -> Vec<u8> {
             .local_get(block_slot)
             .mem(op::I32_STORE, LINK_CELL_SLOT);
         c.op(op::END);
+    }
+    if !link && tables.jump_targets != 0 {
+        // The next exit to here finds it by itself. A straddler too: whatever changes its second
+        // page's mapping changes the stamp.
+        jump_target_entry(&mut c, tables.jump_targets, stub_rip, tlb_entry);
+        c.local_get(tlb_entry)
+            .local_get(stub_rip)
+            .mem(op::I64_STORE, JUMP_TARGET_RIP);
+        c.local_get(tlb_entry)
+            .local_get(CPU)
+            .mem(op::I64_LOAD, JUMP_STAMP)
+            .local_get(block_slot)
+            .op(op::I64_EXTEND_I32_U)
+            .op(op::I64_OR)
+            .mem(op::I64_STORE, JUMP_TARGET_WORD);
     }
     count_transition(&mut c, Transition::StubHit);
     c.local_get(CPU)
