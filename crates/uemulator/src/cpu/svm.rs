@@ -1877,9 +1877,7 @@ impl Cpu {
     /// IDT (`before_step`), which is what hardware does, and which a hypervisor that always sets
     /// the intercept (KVM, Xen) never expects.
     pub(crate) fn svm_before_step(&mut self) -> Option<ExitReason> {
-        let Some(guest) = self.svm.guest.as_deref_mut() else {
-            return None;
-        };
+        let guest = self.svm.guest.as_deref_mut()?;
         // One that something dropped on the way here. The instruction went on without the access
         // that faulted, but the hypervisor still hears of it.
         if let Some(exit) = guest.requested_exit.take() {
@@ -6402,7 +6400,7 @@ mod tests {
             assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF);
             let gate = TABLE + DOUBLE_FAULT * 16;
             assert!(gate < NESTED_REMAPPED_GPA + PAGE_SIZE);
-            assert!(TABLE + GENERAL_PROTECTION * 16 >= NESTED_REMAPPED_GPA + PAGE_SIZE);
+            const { assert!(TABLE + GENERAL_PROTECTION * 16 >= NESTED_REMAPPED_GPA + PAGE_SIZE) };
             assert_eq!(get(&h, VMCB_EXITINFO2, 8), gate);
             let kind = (EVENT_TYPE_EXCEPTION << EVENTINJ_TYPE_SHIFT) as u64;
             assert_eq!(
