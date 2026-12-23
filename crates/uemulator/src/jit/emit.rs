@@ -66,7 +66,7 @@ use super::blocks::{self, RegionPlan};
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
-    Dst, Lower, Lowering, Src,
+    Dst, Lower, Lowering, NarrowMultiply, Product, Src,
 };
 use super::native::{LinkEntry, LinkSite, RETURN_RING_ENTRIES, ResolveTarget};
 use super::probe_groups::{self, AddressKey, GuestAddress};
@@ -10242,7 +10242,8 @@ impl<'a> Gen<'a> {
         let first_slow = self.slow_paths.len();
         let first_unmerged = self.unmerged_accesses.len();
         match insn.op {
-            // add/or/adc/sbb/and/sub/xor/cmp and test (`lower::Lowering::Alu`)
+            // add/or/adc/sbb/and/sub/xor/cmp and test (`Lowering::Alu`), 8- and
+            // 16-bit mul and imul (`Lowering::NarrowMultiply`)
             _ if Lowering::of(&insn).is_some() => {
                 let Some(stored) = lower::emit(self, &insn, next_rip, insn_index, rip) else {
                     return false;
@@ -15255,7 +15256,7 @@ fn neither_reads_nor_writes_flags(insn: &Insn) -> bool {
 impl Lower for Gen<'_> {
     fn accepts(&self, lowering: &Lowering) -> bool {
         match lowering {
-            Lowering::Alu(_) => true,
+            Lowering::Alu(_) | Lowering::NarrowMultiply(_) => true,
         }
     }
 
@@ -15263,6 +15264,68 @@ impl Lower for Gen<'_> {
         Gen::alu(
             self, insn, alu.op, alu.dst, alu.src, alu.size, next, index, rip,
         )
+    }
+
+    fn narrow_multiply(
+        &mut self,
+        insn: &Insn,
+        multiply: NarrowMultiply,
+        next: u64,
+        index: u32,
+        rip: u64,
+    ) {
+        let NarrowMultiply { size, signed, .. } = multiply;
+        let bits = 8 * size as u32;
+        let (factor, other, product) = (0, SCRATCH_A, SCRATCH_C);
+        let extension = if signed {
+            Extension::SignTo64
+        } else {
+            Extension::Zero
+        };
+        let extend = |asm: &mut Asm, rd: u32, reg: u8, high: bool| {
+            let lsb = if high { HIGH_BYTE_SHIFT } else { 0 };
+            if signed {
+                asm.sbfx(rd, pinned_host(reg), lsb, bits);
+            } else {
+                asm.ubfx(rd, pinned_host(reg), lsb, bits, false);
+            }
+        };
+        match multiply.factor {
+            Src::Reg(reg, high) => extend(&mut self.asm, factor, reg, high),
+            _ => self.load_operand_extended(insn, next, factor, size, extension, index, rip),
+        }
+        match multiply.other {
+            Src::Reg(reg, high) => extend(&mut self.asm, other, reg, high),
+            Src::Imm(value) => self.asm.mov_imm(other, value),
+            Src::Mem => unreachable!("only the first factor is in memory"),
+        }
+        self.asm.mul(product, factor, other, false);
+        // These flags replace a deferred record whole.
+        self.pending_flags = None;
+        self.live = None;
+        match (multiply.product, size) {
+            (Product::Low(reg), _) => self.write_reg(reg, false, size, product),
+            // AX is written as one word: AL and AH of the product are where they belong.
+            (Product::Accumulator, 1) => self.write_reg(RAX, false, 2, product),
+            (Product::Accumulator, _) => {
+                self.write_reg(RAX, false, 2, product);
+                self.asm.lsr_imm_sized(factor, product, bits, false);
+                self.write_reg(RDX, false, 2, factor);
+            }
+        }
+        if flags_dead_after(self.insns, index as usize) {
+            return;
+        }
+        let low = other;
+        if signed {
+            self.asm.sbfx(low, product, 0, bits);
+        } else {
+            self.asm.ubfx(low, product, 0, bits, false);
+        }
+        self.asm.cmp(low, product, false);
+        // CF = OF: the record reads bits 0 and 1.
+        self.asm.csetm(1, NE);
+        self.store_lazy_from(LazyFlagsOp::SzpCfOf, size, low, 1);
     }
 }
 
