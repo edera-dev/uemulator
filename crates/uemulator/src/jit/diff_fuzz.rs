@@ -2421,10 +2421,20 @@ struct RoundPlan {
 }
 
 impl Lockstep {
-    /// `None` on a host without a JIT.
+    /// Machines for the batch of the program `seed`; `None` on a host without a JIT.
     fn new(config: Config, seed: u64) -> Option<Lockstep> {
-        let mut interpreter = Machine::new(config, seed);
-        let mut jit = Machine::new(config, seed);
+        /// Where the JIT's RAM starts in a host page: WebAssembly's allocator promises 8 bytes,
+        /// a native mapping whole pages, of which cmpxchg16b needs 16.
+        const RAM_PAGE_OFFSETS: [usize; 4] = if cfg!(target_arch = "wasm32") {
+            [0, 8, 16, 40]
+        } else {
+            [0, 16, 32, 48]
+        };
+        let mut interpreter = Machine::new(config, MACHINE_SEED);
+        let mut jit = Machine::new(config, MACHINE_SEED);
+        let batch = (seed / CODE_SLOTS) as usize;
+        let offset = RAM_PAGE_OFFSETS[batch % RAM_PAGE_OFFSETS.len()];
+        jit.harness.place_ram_at_page_offset(offset);
         if !jit.harness.enable_jit() {
             return None;
         }
@@ -2864,7 +2874,7 @@ impl Case {
     }
 
     fn run_alone(&self, rounds: &[u64], deadlines: bool) -> Option<String> {
-        let mut lockstep = Lockstep::new(self.config, MACHINE_SEED)?;
+        let mut lockstep = Lockstep::new(self.config, self.seed)?;
         lockstep.describe_rounds = true;
         let difference = self.run(&mut lockstep, rounds, deadlines)?;
         Some(format!("{difference}\nstart {}", lockstep.round_start))
@@ -2931,14 +2941,14 @@ const MACHINE_SEED: u64 = 0x1357_9bdf;
 
 /// Runs programs `first..first + count` of `config`; returns the first failure.
 fn run_batch(config: Config, first: u64, count: u64, report: bool) -> Option<String> {
-    let mut lockstep = Lockstep::new(config, MACHINE_SEED)?;
+    let mut lockstep = Lockstep::new(config, first)?;
     let mut probe = Probe::new(config);
     let rounds: Vec<u64> = (0..ROUNDS).collect();
     for index in 0..count {
         // Its machines have gone different ways.
         if lockstep.gave_up {
             let coverage = std::mem::take(&mut lockstep.coverage);
-            lockstep = Lockstep::new(config, MACHINE_SEED)?;
+            lockstep = Lockstep::new(config, first)?;
             lockstep.coverage = coverage;
         }
         let case = Case::new(config, first + index, index % CODE_SLOTS, &mut probe);

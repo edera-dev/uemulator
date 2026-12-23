@@ -386,6 +386,45 @@ fn a_walk_for_a_store_moves_the_page_under_a_shared_probe() {
     assert_eq!(result.interpreter.cpu.gpr[8], STORED);
 }
 
+/// mulx writes two registers, by a path of its own in the generators. An address through either is
+/// a new one, which a host address held for the old value must not serve.
+#[test]
+fn an_address_register_written_by_mulx_is_a_new_address() {
+    const OLD: u64 = RW_BEFORE_UNMAPPED + 0x40;
+    const NEW: u64 = RW_AFTER_UNMAPPED + 0x40;
+    // (mulx, rdx, r10): the half of the product that goes to rbx is NEW.
+    let cases: [([u8; 5], u64, u64); 4] = [
+        // mulx rbx, r9, r10
+        ([0xc4, 0xc2, 0xb3, 0xf6, 0xda], 1 << 32, NEW << 32),
+        // mulx r9, rbx, r10
+        ([0xc4, 0x42, 0xe3, 0xf6, 0xca], 1, NEW),
+        // mulx ebx, r9d, r10d
+        ([0xc4, 0xc2, 0x33, 0xf6, 0xda], 1 << 31, NEW << 1),
+        // mulx r9d, ebx, r10d
+        ([0xc4, 0x42, 0x63, 0xf6, 0xca], 1, NEW),
+    ];
+    for (mulx, multiplicand, multiplier) in cases {
+        // mov rax, [rdi] (fills the TLB entry, which a shared probe has to find)
+        // mov rax, [rbx]; mov rcx, [rbx+8]; mulx; mov r8, [rbx]; hlt
+        let code = [
+            &[0x48, 0x8b, 0x07, 0x48, 0x8b, 0x03, 0x48, 0x8b, 0x4b, 0x08][..],
+            &mulx,
+            &[0x4c, 0x8b, 0x03, 0xf4],
+        ]
+        .concat();
+        let result = check_with(&code, |harness| {
+            layout_setup(harness);
+            harness.cpu.gpr[RDI] = OLD;
+            harness.cpu.gpr[RBX] = OLD;
+            harness.cpu.gpr[RDX] = multiplicand;
+            harness.cpu.gpr[10] = multiplier;
+        });
+        let cpu = &result.interpreter.cpu;
+        assert_eq!(cpu.gpr[RBX], NEW);
+        assert_ne!(cpu.gpr[8], cpu.gpr[RAX]);
+    }
+}
+
 const SEED_RAX: u64 = 0x8899_aabb_ccdd_eeff;
 
 /// The WebAssembly generator keeps the last flag writer's record pending and stores it only on
