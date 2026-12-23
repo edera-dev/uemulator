@@ -5,8 +5,10 @@
 //! with the IDE controller.
 //!
 //! A command runs when the driver sets its bit in PxCI with the port started, on the vCPU that
-//! wrote it, as NVMe's run at the doorbell: nothing is in flight between register writes, so
-//! commands complete in slot order and a snapshot holds no command state. No NCQ (IDENTIFY does
+//! wrote it, as NVMe's run at the doorbell: nothing but a flush is in flight between register
+//! writes, so commands complete in slot order and a snapshot holds no command state. With a
+//! thread per vCPU a flush runs on the disk's worker (`disk_port.rs`), its port busy and its bit
+//! in PxCI set until `complete_flushes`. No NCQ (IDENTIFY does
 //! not offer it), no port multipliers, no staggered spin-up, INTx only.
 //!
 //! Registers and structures follow AHCI 1.3.1; which FIS a command's result lands in follows the
@@ -19,6 +21,7 @@ use crate::prelude::*;
 use crate::snapshot::Snapshot;
 
 use super::ata::*;
+use super::disk_port::{DiskJob, DiskOperation, DiskPort, JobNotifier};
 use super::guestmem::GuestMem;
 
 pub(crate) mod function;
@@ -130,29 +133,67 @@ const CONTROL_SOFT_RESET: u8 = 0x04;
 const DEVICE_LBA: u8 = 0x40;
 
 /// Data moves between the disk and the PRDT through a buffer of this size, so a PRDT that
-/// describes gigabytes never makes the host allocate them.
-const CHUNK_BYTES: usize = 64 * 1024;
+/// describes gigabytes never makes the host allocate them. Linux's largest request is about this.
+const CHUNK_BYTES: usize = 1 << 20;
 
 /// What a device holds: its storage and what its commands left behind.
 #[derive(Snapshot)]
 struct AhciDrive {
     #[snapshot(skip)]
-    disk: Disk,
+    disk: DiskPort<()>,
     atapi: bool,
+    /// Among the disks, or among the CD/DVD drives.
+    #[snapshot(skip)]
+    index: usize,
     /// READ/WRITE MULTIPLE's block size; it only matters to IDENTIFY word 59 here.
     multiple_sectors: u16,
     /// The last packet command's sense: key, additional sense code.
     sense: (u8, u8),
+    /// The transfer buffer, kept between commands and grown to the largest piece so far.
+    #[snapshot(skip)]
+    scratch: Vec<u8>,
 }
 
 impl AhciDrive {
+    /// The first `size` bytes of the transfer buffer, with whatever it last held, and the disk.
+    fn buffer(&mut self, size: usize) -> (&mut [u8], &DiskPort<()>) {
+        if self.scratch.len() < size {
+            self.scratch.resize(size, 0);
+        }
+        (&mut self.scratch[..size], &self.disk)
+    }
+
+    /// Reads `left` bytes at `offset` of the disk into the PRDT. False when the disk fails.
+    fn read_to_guest(
+        &mut self,
+        mut offset: u64,
+        mut left: usize,
+        transfer: &mut Transfer,
+        mem: &mut GuestMem,
+    ) -> bool {
+        while left > 0 {
+            let size = left.min(CHUNK_BYTES);
+            let (buffer, disk) = self.buffer(size);
+            if disk.disk().backend.read_at(offset, buffer).is_err() {
+                return false;
+            }
+            // A PRDT shorter than the command: the rest is never sent.
+            if transfer.scatter(buffer, mem) < size {
+                break;
+            }
+            offset += size as u64;
+            left -= size;
+        }
+        true
+    }
+
     fn sectors(&self) -> u64 {
         let bytes = if self.atapi {
             CD_SECTOR_BYTES
         } else {
             ATA_SECTOR_BYTES
         };
-        self.disk.backend.len() / bytes as u64
+        self.disk.capacity() / bytes as u64
     }
 
     fn signature(&self) -> u32 {
@@ -182,6 +223,10 @@ struct Port {
     /// A command failed: the HBA fetches nothing more until the driver stops the port
     /// (AHCI 1.3.1 6.2.2.1).
     halted: bool,
+    /// The slot whose flush the disk's worker has: the port runs nothing else until it is back.
+    /// Never set in a snapshot, which is taken with the disks settled.
+    #[snapshot(skip)]
+    flushing: Option<usize>,
     /// Soft reset asserted by a control FIS, until one clears it.
     in_soft_reset: bool,
 }
@@ -234,6 +279,8 @@ enum Ending {
     PioSetup(TaskFile),
     /// No FIS: a control FIS asserting soft reset.
     Silent,
+    /// The disk's worker has it.
+    Pending,
 }
 
 impl Port {
@@ -252,6 +299,7 @@ impl Port {
             error: 0,
             commands_issued: 0,
             halted: false,
+            flushing: None,
             in_soft_reset: false,
         };
         port.link_up();
@@ -353,6 +401,7 @@ impl Port {
         }
         if was_started && !self.started() {
             // Stopping the port drops every issued command (AHCI 1.3.1 3.3.14).
+            self.abandon_flush();
             self.commands_issued = 0;
             self.halted = false;
             self.command &= !(0x1f << CMD_CURRENT_SLOT_SHIFT);
@@ -373,17 +422,58 @@ impl Port {
 
     /// Runs every issued command, lowest slot first, until none is left or one fails.
     fn run(&mut self, mem: &mut GuestMem) {
-        while !self.halted && self.commands_issued != 0 && self.started() {
+        while !self.halted && self.flushing.is_none() && self.commands_issued != 0 && self.started()
+        {
             let slot = self.commands_issued.trailing_zeros() as usize;
             self.command = (self.command & !(0x1f << CMD_CURRENT_SLOT_SHIFT))
                 | (slot as u32) << CMD_CURRENT_SLOT_SHIFT;
             let failed = self.execute(slot, mem);
-            if failed {
-                self.halted = true;
-                self.interrupt_status |= INTERRUPT_TASK_FILE_ERROR;
-                return;
+            if self.flushing.is_none() {
+                self.complete(slot, failed);
             }
+        }
+    }
+
+    /// Takes a command that has run off PxCI, or halts the port on its error.
+    fn complete(&mut self, slot: usize, failed: bool) {
+        if failed {
+            self.halted = true;
+            self.interrupt_status |= INTERRUPT_TASK_FILE_ERROR;
+        } else {
             self.commands_issued &= !(1 << slot);
+        }
+    }
+
+    /// Ends the flush the disk's worker has run, if it has, and goes on with the commands that
+    /// waited behind it.
+    fn complete_flush(&mut self, mem: &mut GuestMem) {
+        if self.flushing.is_none() {
+            return;
+        }
+        let finished = self
+            .drive
+            .as_mut()
+            .and_then(|drive| drive.disk.take_finished());
+        let (Some(job), Some(slot)) = (finished, self.flushing) else {
+            return;
+        };
+        self.flushing = None;
+        let result = if job.succeeded {
+            TaskFile::ok()
+        } else {
+            TaskFile::abort()
+        };
+        let failed = self.end(Ending::Register(result), 0, mem);
+        self.complete(slot, failed);
+        self.run(mem);
+    }
+
+    /// The driver drops the commands it issued: the flush runs to its end, and nobody hears.
+    fn abandon_flush(&mut self) {
+        if self.flushing.take().is_some()
+            && let Some(drive) = &mut self.drive
+        {
+            drive.disk.abandon();
         }
     }
 
@@ -421,8 +511,17 @@ impl Port {
         if interrupt {
             self.interrupt_status |= INTERRUPT_DESCRIPTOR;
         }
+        if matches!(ending, Ending::Pending) {
+            self.flushing = Some(slot);
+            self.task_file |= STATUS_BUSY as u32;
+        }
+        self.end(ending, moved, mem)
+    }
+
+    /// What a command leaves in the port and the received FIS area. True when it failed.
+    fn end(&mut self, ending: Ending, moved: usize, mem: &mut GuestMem) -> bool {
         match ending {
-            Ending::Silent => false,
+            Ending::Silent | Ending::Pending => false,
             Ending::Register(result) | Ending::PioSetup(result)
                 if result.status & STATUS_ERR != 0 =>
             {
@@ -537,7 +636,12 @@ impl Port {
         }
         match command {
             CMD_IDENTIFY => {
-                let data = identify_disk(drive.sectors(), drive.multiple_sectors, Link::Serial);
+                let data = identify_disk(
+                    drive.sectors(),
+                    drive.multiple_sectors,
+                    drive.index,
+                    Link::Serial,
+                );
                 transfer.scatter(&data, mem);
                 Ending::PioSetup(TaskFile::ok())
             }
@@ -572,15 +676,26 @@ impl Port {
                 drive.multiple_sectors = count;
                 Ending::Register(TaskFile::ok())
             }
-            CMD_FLUSH_CACHE | CMD_FLUSH_CACHE_EXT => match drive.disk.backend.flush() {
-                Ok(()) => Ending::Register(TaskFile::ok()),
-                Err(_) => Ending::Register(TaskFile::abort()),
-            },
+            CMD_FLUSH_CACHE | CMD_FLUSH_CACHE_EXT => {
+                if drive.disk.wants_worker(DiskOperation::Flush, 0) {
+                    let job = DiskJob::new(DiskOperation::Flush, 0, Vec::new(), ());
+                    drive.disk.submit(job);
+                    return Ending::Pending;
+                }
+                let flushed = drive.disk.disk().backend.flush();
+                match flushed {
+                    Ok(()) => Ending::Register(TaskFile::ok()),
+                    Err(_) => Ending::Register(TaskFile::abort()),
+                }
+            }
             CMD_CHECK_POWER_MODE => Ending::Register(TaskFile {
                 count: POWER_MODE_ACTIVE as u16,
                 ..TaskFile::ok()
             }),
             CMD_EXECUTE_DIAGNOSTIC => Ending::Register(TaskFile::signature(drive.signature())),
+            CMD_SET_FEATURES if fis[3] == FEATURE_DISABLE_WRITE_CACHE => {
+                Ending::Register(TaskFile::abort())
+            }
             CMD_RECALIBRATE_FIRST..=CMD_RECALIBRATE_LAST
             | CMD_SEEK
             | CMD_INITIALIZE_DEVICE_PARAMETERS
@@ -605,7 +720,7 @@ fn atapi_command(
 ) -> Ending {
     match command {
         CMD_IDENTIFY_PACKET => {
-            transfer.scatter(&identify_packet_device(Link::Serial), mem);
+            transfer.scatter(&identify_packet_device(drive.index, Link::Serial), mem);
             Ending::PioSetup(TaskFile::ok())
         }
         CMD_PACKET => packet_ending(drive, packet, transfer, mem),
@@ -663,25 +778,9 @@ fn packet_ending(
             transfer.scatter(&data, mem);
         }
         PacketOutcome::Read { lba, sectors } => {
-            let mut buffer = vec![0u8; CHUNK_BYTES];
-            let mut offset = lba * CD_SECTOR_BYTES as u64;
-            let mut left = sectors as usize * CD_SECTOR_BYTES;
-            while left > 0 {
-                let size = left.min(CHUNK_BYTES);
-                if drive
-                    .disk
-                    .backend
-                    .read_at(offset, &mut buffer[..size])
-                    .is_err()
-                {
-                    return check(drive, SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT);
-                }
-                // A PRDT shorter than the command: the rest is never sent.
-                if transfer.scatter(&buffer[..size], mem) < size {
-                    break;
-                }
-                offset += size as u64;
-                left -= size;
+            let offset = lba * CD_SECTOR_BYTES as u64;
+            if !drive.read_to_guest(offset, sectors as usize * CD_SECTOR_BYTES, transfer, mem) {
+                return check(drive, SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT);
             }
         }
         PacketOutcome::Check { key, additional } => return check(drive, key, additional),
@@ -703,25 +802,9 @@ fn disk_read(
     {
         return Ending::Register(TaskFile::abort());
     }
-    let mut buffer = vec![0u8; CHUNK_BYTES];
-    let mut offset = sector * ATA_SECTOR_BYTES as u64;
-    let mut left = count as usize * ATA_SECTOR_BYTES;
-    while left > 0 {
-        let size = left.min(CHUNK_BYTES);
-        if drive
-            .disk
-            .backend
-            .read_at(offset, &mut buffer[..size])
-            .is_err()
-        {
-            return Ending::Register(TaskFile::abort());
-        }
-        // A PRDT shorter than the command: the rest is never sent.
-        if transfer.scatter(&buffer[..size], mem) < size {
-            break;
-        }
-        offset += size as u64;
-        left -= size;
+    let bytes = count as usize * ATA_SECTOR_BYTES;
+    if !drive.read_to_guest(sector * ATA_SECTOR_BYTES as u64, bytes, transfer, mem) {
+        return Ending::Register(TaskFile::abort());
     }
     Ending::Register(TaskFile::ok())
 }
@@ -733,24 +816,29 @@ fn disk_write(
     transfer: &mut Transfer,
     mem: &mut GuestMem,
 ) -> Ending {
-    if drive.disk.backend.read_only()
+    if drive.disk.read_only()
         || sector
             .checked_add(count as u64)
             .is_none_or(|end| end > drive.sectors())
     {
         return Ending::Register(TaskFile::abort());
     }
-    let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut offset = sector * ATA_SECTOR_BYTES as u64;
     let mut left = count as usize * ATA_SECTOR_BYTES;
     while left > 0 {
         let size = left.min(CHUNK_BYTES);
-        let got = transfer.gather(&mut buffer[..size], mem);
+        let (buffer, disk) = drive.buffer(size);
+        let got = transfer.gather(buffer, mem);
         // A PRDT shorter than the command: the rest is never sent.
         if got == 0 {
             break;
         }
-        if drive.disk.backend.write_at(offset, &buffer[..got]).is_err() {
+        if disk
+            .disk()
+            .backend
+            .write_at(offset, &buffer[..got])
+            .is_err()
+        {
             return Ending::Register(TaskFile::abort());
         }
         offset += got as u64;
@@ -782,11 +870,14 @@ impl Prdt {
             return None;
         }
         let at = self.base + index as u64 * PRD_BYTES;
-        let low = mem.try_read_u32(at)?;
-        let high = mem.try_read_u32(at + 4)?;
-        let control = mem.try_read_u32(at + 12)?;
+        let mut entry = [0u8; PRD_BYTES as usize];
+        if !mem.read(at, &mut entry) {
+            return None;
+        }
+        let address = u64::from_le_bytes(entry[..8].try_into().unwrap());
+        let control = u32::from_le_bytes(entry[12..].try_into().unwrap());
         Some((
-            low as u64 | (high as u64) << 32,
+            address,
             (control & PRD_BYTE_COUNT_MASK) as usize + 1,
             control & PRD_INTERRUPT != 0,
         ))
@@ -817,7 +908,10 @@ impl Transfer {
     /// Where the next byte goes and how much room its entry has left.
     fn current(&self, mem: &GuestMem) -> Option<(u64, usize)> {
         let (address, length, _) = self.prdt.entry(self.index, mem)?;
-        Some((address + self.offset as u64, length - self.offset))
+        // The transfer's own data may have rewritten the entry it is in: one that is now shorter
+        // than what went into it is full.
+        let room = length.saturating_sub(self.offset);
+        Some((address.wrapping_add(self.offset as u64), room))
     }
 
     fn advance(&mut self, size: usize, room: usize, mem: &GuestMem) {
@@ -885,14 +979,22 @@ impl Ahci {
     pub fn new(disks: Vec<Disk>, cdroms: Vec<Disk>) -> Self {
         let mut drives: Vec<Option<AhciDrive>> = disks
             .into_iter()
-            .map(|disk| (disk, false))
-            .chain(cdroms.into_iter().map(|disk| (disk, true)))
-            .map(|(disk, atapi)| {
+            .enumerate()
+            .map(|(index, disk)| (disk, index, false))
+            .chain(
+                cdroms
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, disk)| (disk, index, true)),
+            )
+            .map(|(disk, index, atapi)| {
                 Some(AhciDrive {
-                    disk,
+                    disk: DiskPort::new(disk),
                     atapi,
+                    index,
                     multiple_sectors: MAX_MULTIPLE_SECTORS,
                     sense: (0, 0),
+                    scratch: Vec::new(),
                 })
             })
             .collect();
@@ -909,6 +1011,7 @@ impl Ahci {
         self.host_control = GHC_AHCI_ENABLE;
         self.interrupt_status = 0;
         for port in &mut self.ports {
+            port.abandon_flush();
             *port = Port::new(port.drive.take());
         }
     }
@@ -961,6 +1064,21 @@ impl Ahci {
         self.update_interrupts();
     }
 
+    /// See `disk_port.rs`: with a notifier, flushes run on the disks' workers.
+    pub fn set_disk_notifier(&mut self, notifier: Option<JobNotifier>) {
+        for drive in self.ports.iter_mut().filter_map(|port| port.drive.as_mut()) {
+            drive.disk.set_notifier(notifier.clone());
+        }
+    }
+
+    /// Completes the flushes the disks' workers have run.
+    pub fn complete_flushes(&mut self, mem: &mut GuestMem) {
+        for port in &mut self.ports {
+            port.complete_flush(mem);
+        }
+        self.update_interrupts();
+    }
+
     fn drives(&self, atapi: bool) -> impl Iterator<Item = &AhciDrive> {
         self.ports
             .iter()
@@ -983,7 +1101,7 @@ impl Ahci {
             .iter_mut()
             .filter_map(|port| port.drive.as_mut())
             .filter(|drive| !drive.atapi)
-            .map(|drive| drive.disk.backend.as_mut() as &mut dyn crate::disk::BlockBackend)
+            .filter_map(|drive| drive.disk.backend_mut())
     }
 
     /// The `index`-th disk's or CD's storage, for the BIOS.
@@ -998,7 +1116,7 @@ impl Ahci {
             .filter_map(|port| port.drive.as_mut())
             .filter(|drive| drive.atapi == atapi)
             .nth(index)
-            .map(|drive| drive.disk.backend.as_mut() as &mut dyn crate::disk::BlockBackend)
+            .and_then(|drive| drive.disk.backend_mut())
     }
 
     pub fn flush_storage(&mut self) -> Result<(), String> {
@@ -1006,6 +1124,7 @@ impl Ahci {
             if !drive.atapi {
                 drive
                     .disk
+                    .disk()
                     .backend
                     .flush()
                     .map_err(|error| format!("SATA disk: {error}"))?;
@@ -1018,11 +1137,8 @@ impl Ahci {
     pub fn into_disks(self) -> (Vec<Disk>, Vec<Disk>) {
         let (mut disks, mut cdroms) = (Vec::new(), Vec::new());
         for drive in self.ports.into_iter().filter_map(|port| port.drive) {
-            if drive.atapi {
-                cdroms.push(drive.disk);
-            } else {
-                disks.push(drive.disk);
-            }
+            let list = if drive.atapi { &mut cdroms } else { &mut disks };
+            list.extend(drive.disk.into_disk());
         }
         (disks, cdroms)
     }

@@ -6,6 +6,8 @@
 
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+#[cfg(target_arch = "wasm32")]
+use super::recorder::{Interrupted, Recorder, Role};
 #[cfg(freestanding)]
 use crate::prelude::*;
 
@@ -14,8 +16,9 @@ pub(crate) const I64: u8 = 0x7e;
 /// Only in functions that use SIMD: an engine without it refuses a module that declares one.
 pub(crate) const V128: u8 = 0x7b;
 
-/// Block types of `if`: no result, or one i64.
+/// Block types of `if` and `block`: no result, or one i32 or i64.
 pub(crate) const BLOCK_VOID: u8 = 0x40;
+pub(crate) const BLOCK_I32: u8 = I32;
 pub(crate) const BLOCK_I64: u8 = I64;
 
 /// Opcodes (WebAssembly core spec, "Binary Format: Instructions"), named as in the text format.
@@ -81,6 +84,7 @@ pub(crate) mod op {
     pub const I32_CTZ: u8 = 0x68;
     pub const I32_ADD: u8 = 0x6a;
     pub const I32_MUL: u8 = 0x6c;
+    pub const I32_SUB: u8 = 0x6b;
     pub const I32_AND: u8 = 0x71;
     pub const I32_OR: u8 = 0x72;
     pub const I32_XOR: u8 = 0x73;
@@ -355,21 +359,133 @@ pub(crate) fn leb_i64(out: &mut Vec<u8>, mut value: i64) {
 #[derive(Default)]
 pub(crate) struct Code {
     pub bytes: Vec<u8>,
-    /// Structured constructs (`block`, `if`, `loop`) open at the end of `bytes`, outermost first:
-    /// the position of an `if`'s opcode and whether its `else` has begun, or `None` for the others.
-    open: Vec<Option<(u32, bool)>>,
-    /// Which way branches usually go, in the order they were found out (`mark_cold`).
+    /// Structured constructs (`block`, `if`, `loop`) open at the end of `bytes`, for branch
+    /// label depths (`Code::depth`).
+    depth: u32,
     pub hints: Vec<BranchHint>,
+    /// What the `jit-profile` feature notes; empty without it.
+    #[cfg(target_arch = "wasm32")]
+    pub recorder: Recorder,
 }
 
-/// Which way the `if` or `br_if` whose opcode is at `position` in a function's `Code::bytes`
-/// usually goes: `likely` when its condition usually holds. Only a hint, which an engine may ignore
-/// (the branch hinting proposal, on by default in V8): V8's optimizing compiler moves the other way
-/// out of line and spills registers there rather than on the way every run takes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Which way a conditional branch of a function nearly always goes, for the engine's optimizing
+/// compiler (the branch hinting proposal, on in V8 since 13.x): the other side then goes out of
+/// line, and what lives across a call there is spilled there, not on the way everything takes.
+/// An engine that does not know the section skips it.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct BranchHint {
-    pub position: u32,
+    /// Offset of the `if` or `br_if` in `Code::bytes`.
+    pub at: u32,
+    /// The condition is nearly always not zero, rather than zero.
     pub likely: bool,
+}
+
+/// What the `jit-profile` feature counts (`jit/profile.rs`); nothing without it.
+#[cfg(target_arch = "wasm32")]
+impl Code {
+    /// What the operators emitted until `leave_role` are for.
+    #[inline]
+    pub fn enter_role(&mut self, role: Role) -> Role {
+        self.recorder.enter_role(self.bytes.len(), role)
+    }
+
+    #[inline]
+    pub fn leave_role(&mut self, outer: Role) {
+        self.recorder.leave_role(self.bytes.len(), outer);
+    }
+
+    /// Counts the executions of the code from here to the next `count_from` or `count_end`:
+    /// that of guest instruction `insn`, or an exit or slow path, `tail`. Needs nothing of the
+    /// operand stack, so it may go anywhere.
+    #[cfg_attr(not(jit_profile), inline, allow(unused_variables))]
+    pub fn count_from(&mut self, insn: Option<usize>, tail: &'static str) {
+        #[cfg(jit_profile)]
+        if let Some((counter, address)) = self.recorder.claim_counter(self.bytes.len()) {
+            self.i32_const(address as i32)
+                .i32_const(address as i32)
+                .mem(op::I64_LOAD, 0)
+                .i64_const(1)
+                .op(op::I64_ADD)
+                .mem(op::I64_STORE, 0);
+            self.recorder.begin(insn, tail, counter, self.bytes.len());
+        }
+    }
+
+    /// `count_from` for a rarely taken arm in the middle of an instruction's code, just after
+    /// the `if` or `else` that opens it; `resume_count` goes on with the instruction's own span
+    /// after the arm.
+    #[inline]
+    pub fn count_arm(&mut self, tail: &'static str) -> Interrupted {
+        let interrupted = self.recorder.interrupt();
+        self.count_from(None, tail);
+        interrupted
+    }
+
+    #[inline]
+    pub fn resume_count(&mut self, interrupted: Interrupted) {
+        self.recorder.resume(interrupted, self.bytes.len());
+    }
+}
+
+/// The length of the operator `code` starts with, and whether `jit-profile` counts it: not the
+/// structure an engine makes no code of. `None` for an operator nothing here emits yet, which
+/// belongs in this table then.
+#[cfg(any(test, jit_profile))]
+pub(crate) fn measure_operator(code: &[u8]) -> Option<(usize, bool)> {
+    let leb = |at: usize| Some(at + 1 + code[at..].iter().position(|byte| byte & 0x80 == 0)?);
+    let counted = !matches!(
+        *code.first()?,
+        op::BLOCK | op::LOOP | op::ELSE | op::END | 0x01
+    );
+    let length = match code[0] {
+        // `block`, `loop` and `if` with a one-byte block type.
+        0x02..=0x04 => 2,
+        // br, br_if, call, return_call; locals and globals; constants
+        0x0c | 0x0d | 0x10 | 0x12 | 0x20..=0x24 | 0x41 | 0x42 => leb(1)?,
+        // br_table: a count, that many labels and the default
+        0x0e => {
+            let (mut at, labels) = (leb(1)?, code.get(1).filter(|&&count| count < 0x80)?);
+            for _ in 0..=*labels {
+                at = leb(at)?;
+            }
+            at
+        }
+        0x11 | 0x13 | 0x28..=0x3e => leb(leb(1)?)?,
+        0x43 => 5,
+        0x44 => 9,
+        // The saturating truncations, memory.copy and memory.fill.
+        0xfc => match code.get(1)? {
+            0..=7 => 2,
+            10 => 4,
+            11 => 3,
+            _ => return None,
+        },
+        op::SIMD_PREFIX => {
+            let after = leb(1)?;
+            let low = (code[1] & 0x7f) as u32;
+            let opcode = match code[1..after] {
+                [_] => low,
+                [_, high] => low | (high as u32) << 7,
+                _ => return None,
+            };
+            match opcode {
+                0x00..=0x0b | 0x5c | 0x5d => leb(leb(after)?)?,
+                simd::V128_CONST | simd::I8X16_SHUFFLE => after + 16,
+                0x15..=0x22 => after + 1,
+                // Loads and stores of one lane: a memarg, then the lane.
+                0x54..=0x5b => leb(leb(after)?)? + 1,
+                _ => after,
+            }
+        }
+        // Atomics: only the fence has no memarg.
+        0xfe => match code.get(1)? {
+            0x03 => 3,
+            _ => leb(leb(leb(1)?)?)?,
+        },
+        0x00 | 0x01 | 0x05 | 0x0b | 0x0f | 0x1a | 0x1b | 0x45..=0xc4 => 1,
+        _ => return None,
+    };
+    (length <= code.len()).then_some((length, counted))
 }
 
 impl Code {
@@ -377,11 +493,7 @@ impl Code {
         self.bytes.push(opcode);
         if opcode == op::END {
             // The function's own `end` closes nothing that was opened here.
-            self.open.pop();
-        } else if opcode == op::ELSE
-            && let Some(Some((_, in_else))) = self.open.last_mut()
-        {
-            *in_else = true;
+            self.depth = self.depth.saturating_sub(1);
         }
         self
     }
@@ -389,21 +501,7 @@ impl Code {
     /// How many `block`/`if`/`loop` constructs are open: a `br` to the construct opened when
     /// this was `d` takes the label `depth() - d`.
     pub fn depth(&self) -> u32 {
-        self.open.len() as u32
-    }
-
-    /// Says that the code from here to the end of the innermost `if`'s (or `else`'s) arm rarely
-    /// runs: hints that `if` the other way. Nothing outside of one.
-    pub fn mark_cold(&mut self) -> &mut Self {
-        if let Some(&Some((position, in_else))) = self.open.last()
-            && !self.hints.iter().any(|hint| hint.position == position)
-        {
-            self.hints.push(BranchHint {
-                position,
-                likely: in_else,
-            });
-        }
-        self
+        self.depth
     }
 
     pub fn i32_const(&mut self, value: i32) -> &mut Self {
@@ -446,17 +544,27 @@ impl Code {
     }
 
     pub fn begin_if(&mut self, block_type: u8) -> &mut Self {
-        self.open.push(Some((self.bytes.len() as u32, false)));
         self.bytes.push(op::IF);
         self.bytes.push(block_type);
+        self.depth += 1;
+        self
+    }
+
+    /// Says of the `if` or `br_if` emitted next that its condition nearly always holds, or
+    /// (`likely` false) that it hardly ever does (`BranchHint`).
+    pub fn hint(&mut self, likely: bool) -> &mut Self {
+        self.hints.push(BranchHint {
+            at: self.bytes.len() as u32,
+            likely,
+        });
         self
     }
 
     /// `loop`: a `br` to it goes back to its start.
     pub fn begin_loop(&mut self, block_type: u8) -> &mut Self {
-        self.open.push(None);
         self.bytes.push(op::LOOP);
         self.bytes.push(block_type);
+        self.depth += 1;
         self
     }
 
@@ -555,9 +663,13 @@ impl Code {
 
     /// `block` with no result; `br_if(0)` inside it leaves it.
     pub fn begin_block(&mut self) -> &mut Self {
-        self.open.push(None);
+        self.begin_block_of(BLOCK_VOID)
+    }
+
+    pub fn begin_block_of(&mut self, block_type: u8) -> &mut Self {
         self.bytes.push(op::BLOCK);
-        self.bytes.push(BLOCK_VOID);
+        self.bytes.push(block_type);
+        self.depth += 1;
         self
     }
 
@@ -565,15 +677,6 @@ impl Code {
         self.bytes.push(op::BR_IF);
         leb_u32(&mut self.bytes, label);
         self
-    }
-
-    /// `br_if`, rarely taken.
-    pub fn br_if_unlikely(&mut self, label: u32) -> &mut Self {
-        self.hints.push(BranchHint {
-            position: self.bytes.len() as u32,
-            likely: false,
-        });
-        self.br_if(label)
     }
 
     /// Starts a block function whose parameter `cpu` is null only when the compile worker warms
@@ -585,7 +688,8 @@ impl Code {
         self.begin_block()
             .local_get(cpu)
             .op(op::I32_EQZ)
-            .br_if_unlikely(0)
+            .hint(false)
+            .br_if(0)
     }
 
     /// Ends the function `enter_unless_warming` started, after the `end` of its body, which
@@ -630,13 +734,15 @@ pub(crate) mod import {
     pub const CHAIN_LINK: u32 = 13;
     /// `emit_wasm::compile_dispatch`: tail-calls the block in a table slot, for link cells.
     pub const DISPATCH: u32 = 14;
-    pub const COUNT: usize = 15;
+    /// `helpers::helper_tlb_entry`: the TLB entry an inline probe did not find.
+    pub const TLB_ENTRY: u32 = 15;
+    pub const COUNT: usize = 16;
 }
 
 /// The type of each `import`, by index.
 const IMPORT_TYPES: [u32; import::COUNT] = [
     EXEC_TYPE, LOAD_TYPE, STORE_TYPE, LOAD_TYPE, STORE_TYPE, COND_TYPE, COND_TYPE, STORE_TYPE,
-    COND_TYPE, COND_TYPE, COND_TYPE, COND_TYPE, BLOCK_TYPE, LINK_TYPE, LINK_TYPE,
+    COND_TYPE, COND_TYPE, COND_TYPE, COND_TYPE, BLOCK_TYPE, LINK_TYPE, LINK_TYPE, EXEC_TYPE,
 ];
 
 /// The table slot of each `import`, by index.
@@ -686,9 +792,6 @@ fn name(out: &mut Vec<u8>, text: &str) {
     leb_u32(out, text.len() as u32);
     out.extend_from_slice(text.as_bytes());
 }
-
-/// The custom section of the branch hinting proposal; it has to come before the code section.
-const BRANCH_HINTS_NAME: &str = "metadata.code.branch_hint";
 
 fn section(module: &mut Vec<u8>, id: u8, contents: &[u8]) {
     module.push(id);
@@ -808,8 +911,12 @@ fn module(functions: &[Function], import_section: &[u8], imported_functions: u32
 
     let mut code_section = Vec::new();
     leb_u32(&mut code_section, functions.len() as u32);
-    let mut hinted = Vec::new();
-    let mut hinted_functions = 0;
+    let mut hint_section = Vec::new();
+    name(&mut hint_section, "metadata.code.branch_hint");
+    let hinted = functions
+        .iter()
+        .filter(|function| !function.hints.is_empty());
+    leb_u32(&mut hint_section, hinted.count() as u32);
     for (index, function) in functions.iter().enumerate() {
         let mut body = Vec::new();
         let local_groups = [
@@ -827,36 +934,24 @@ fn module(functions: &[Function], import_section: &[u8], imported_functions: u32
             body.push(*ty);
         }
         if !function.hints.is_empty() {
-            hinted_functions += 1;
-            leb_u32(&mut hinted, imported_functions + index as u32);
-            push_hints(&mut hinted, function.hints, body.len() as u32);
+            leb_u32(&mut hint_section, imported_functions + index as u32);
+            leb_u32(&mut hint_section, function.hints.len() as u32);
+            for hint in function.hints {
+                // From the start of the body, the locals' declarations included.
+                leb_u32(&mut hint_section, body.len() as u32 + hint.at);
+                hint_section.extend_from_slice(&[1, hint.likely as u8]);
+            }
         }
         body.extend_from_slice(function.code);
         leb_u32(&mut code_section, body.len() as u32);
         code_section.extend_from_slice(&body);
     }
-    if hinted_functions > 0 {
-        let mut contents = Vec::new();
-        name(&mut contents, BRANCH_HINTS_NAME);
-        leb_u32(&mut contents, hinted_functions);
-        contents.extend_from_slice(&hinted);
-        section(&mut module, SECTION_CUSTOM, &contents);
+    if functions.iter().any(|function| !function.hints.is_empty()) {
+        // It belongs right before the code section.
+        section(&mut module, SECTION_CUSTOM, &hint_section);
     }
     section(&mut module, SECTION_CODE, &code_section);
     module
-}
-
-/// One function's branch hints, by position as the format wants them; positions count from the
-/// start of its body, whose local declarations take `locals_len` bytes.
-fn push_hints(out: &mut Vec<u8>, hints: &[BranchHint], locals_len: u32) {
-    let mut hints = hints.to_vec();
-    hints.sort_unstable_by_key(|hint| hint.position);
-    leb_u32(out, hints.len() as u32);
-    for hint in hints {
-        leb_u32(out, locals_len + hint.position);
-        // the hint's size in bytes, then the hint
-        out.extend_from_slice(&[1, hint.likely as u8]);
-    }
 }
 
 #[cfg(test)]
@@ -999,37 +1094,6 @@ mod tests {
                 return (value, at);
             }
         }
-    }
-
-    #[test]
-    fn branch_hints_name_the_opcode_counted_from_the_start_of_the_body() {
-        let mut code = Code::default();
-        code.local_get(0).br_if_unlikely(0); // the br_if at 2
-        code.local_get(0).begin_if(BLOCK_VOID); // the if at 6
-        code.begin_block().mark_cold().op(op::END); // not an if's arm
-        code.op(op::ELSE).mark_cold().mark_cold().op(op::END);
-        code.local_get(0).begin_if(BLOCK_VOID).mark_cold(); // the if at 15
-        code.op(op::END).op(op::END).mark_cold();
-        let hint = |position, likely| BranchHint { position, likely };
-        assert_eq!(code.hints, [hint(2, false), hint(6, true), hint(15, false)]);
-        let functions = [&[][..], &code.hints].map(|hints| Function {
-            type_index: BLOCK_TYPE,
-            code: &code.bytes,
-            hints,
-            i32_locals: 2,
-            i64_locals: 0,
-            v128_locals: 0,
-        });
-        let module = module_of_functions(&functions, &Calls::Table([0; import::COUNT]));
-        let sections = sections(&module);
-        assert_eq!(sections[sections.len() - 1].0, SECTION_CODE);
-        let (id, contents) = sections[sections.len() - 2];
-        assert_eq!(id, SECTION_CUSTOM);
-        let mut expected = Vec::new();
-        name(&mut expected, "metadata.code.branch_hint");
-        // one function, number 1, three hints, past three bytes of local declarations
-        expected.extend_from_slice(&[1, 1, 3, 5, 1, 0, 9, 1, 1, 18, 1, 0]);
-        assert_eq!(contents, expected);
     }
 
     #[test]
@@ -1239,6 +1303,31 @@ mod tests {
     }
 
     #[test]
+    fn branch_hints_go_right_before_the_code_with_offsets_into_the_body() {
+        let mut code = Code::default();
+        code.i32_const(1).hint(true).begin_if(BLOCK_VOID);
+        code.op(op::END).op(op::END);
+        let function = Function {
+            type_index: BLOCK_TYPE,
+            code: &code.bytes,
+            hints: &code.hints,
+            i32_locals: 0,
+            i64_locals: 1,
+            v128_locals: 0,
+        };
+        let module = module_of_functions(&[function], &Calls::Table([0; import::COUNT]));
+        let sections = sections(&module);
+        let position = sections.iter().position(|(id, _)| *id == SECTION_CUSTOM);
+        let hints = position.expect("a hint section");
+        assert_eq!(sections[hints + 1].0, SECTION_CODE);
+        let mut expected = Vec::new();
+        name(&mut expected, "metadata.code.branch_hint");
+        // one function, number 0, one hint: 3 bytes of locals and 2 of i32.const before the if
+        expected.extend_from_slice(&[1, 0, 1, 5, 1, 1]);
+        assert_eq!(sections[hints].1, expected);
+    }
+
+    #[test]
     fn extract_lane_takes_its_lane_as_a_byte() {
         let mut code = Code::default();
         code.extract_lane(simd::I64X2_EXTRACT_LANE, 1)
@@ -1248,6 +1337,67 @@ mod tests {
 
     /// The SIMD opcodes past 0x7f take two LEB128 bytes after the prefix (the spec's binary
     /// format lists each as `0xFD` then its number as u32).
+    #[test]
+    fn every_kind_of_operator_has_its_length() {
+        const OFFSET: u32 = 0x1234;
+        let slots = [0x4321; import::COUNT];
+        type Emit = Box<dyn Fn(&mut Code)>;
+        let operators: Vec<(Emit, bool)> = vec![
+            (Box::new(|c| _ = c.begin_block()), false),
+            (Box::new(|c| _ = c.begin_loop(BLOCK_I64)), false),
+            (Box::new(|c| _ = c.begin_if(BLOCK_I64)), true),
+            (Box::new(|c| _ = c.op(op::ELSE)), false),
+            (Box::new(|c| _ = c.op(op::END)), false),
+            (Box::new(|c| _ = c.op(op::I64_ADD)), true),
+            (Box::new(|c| _ = c.op(op::RETURN)), true),
+            (Box::new(|c| _ = c.br(1)), true),
+            (Box::new(|c| _ = c.br_if(200)), true),
+            (Box::new(|c| _ = c.call(3)), true),
+            (Box::new(|c| _ = c.return_call(300)), true),
+            (Box::new(|c| _ = c.call_indirect(EXEC_TYPE)), true),
+            (Box::new(|c| _ = c.return_call_indirect(BLOCK_TYPE)), true),
+            (Box::new(|c| _ = c.local_get(5)), true),
+            (Box::new(|c| _ = c.local_tee(500)), true),
+            (Box::new(|c| _ = c.i32_const(-77777)), true),
+            (Box::new(|c| _ = c.i64_const(i64::MIN)), true),
+            (Box::new(|c| _ = c.mem(op::I64_LOAD, OFFSET)), true),
+            (Box::new(|c| _ = c.mem(op::I32_STORE16, 0)), true),
+            (Box::new(|c| _ = c.v128_const(1 << 90)), true),
+            (Box::new(|c| _ = c.shuffle([9; 16])), true),
+            (
+                Box::new(|c| _ = c.extract_lane(simd::I64X2_EXTRACT_LANE, 1)),
+                true,
+            ),
+            (Box::new(|c| _ = c.simd_mem(simd::V128_STORE, OFFSET)), true),
+            (
+                Box::new(|c| _ = c.simd_mem(simd::V128_LOAD64_ZERO, OFFSET)),
+                true,
+            ),
+            (Box::new(|c| _ = c.simd(simd::V128_XOR)), true),
+            (
+                Box::new(|c| _ = c.simd(simd::I32X4_TRUNC_SAT_F64X2_S_ZERO)),
+                true,
+            ),
+        ];
+        for (index, (emit, counted)) in operators.iter().enumerate() {
+            let mut code = Code::default();
+            emit(&mut code);
+            let length = code.bytes.len();
+            // What follows must not matter.
+            code.bytes.extend_from_slice(&[0xff; 20]);
+            assert_eq!(
+                measure_operator(&code.bytes),
+                Some((length, *counted)),
+                "operator {index}"
+            );
+        }
+        let mut call = Code::default();
+        call.call_import(import::LOAD, &Calls::Table(slots));
+        let (constant, _) = measure_operator(&call.bytes).unwrap();
+        let (indirect, _) = measure_operator(&call.bytes[constant..]).unwrap();
+        assert_eq!(constant + indirect, call.bytes.len());
+    }
+
     #[test]
     fn simd_opcodes_are_prefixed_and_leb128_encoded() {
         let mut code = Code::default();

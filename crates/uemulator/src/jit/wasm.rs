@@ -283,6 +283,7 @@ fn import_slots(chain: u32, chain_link: u32, dispatch: u32) -> ImportSlots {
     slots[import::CHAIN as usize] = chain;
     slots[import::CHAIN_LINK as usize] = chain_link;
     slots[import::DISPATCH as usize] = dispatch;
+    slots[import::TLB_ENTRY as usize] = slot(helpers::helper_tlb_entry as *const ());
     slots
 }
 
@@ -499,6 +500,12 @@ struct State {
     /// that order).
     in_flight: VecDeque<Batch>,
     next_serial: u64,
+    /// Every block compiled, dead ones too: its counters stay readable.
+    #[cfg(jit_profile)]
+    profiles: Vec<super::profile::BlockProfile>,
+    /// The bytes of the block being translated (`BlockProfile::guest`).
+    #[cfg(jit_profile)]
+    profile_guest: Vec<u8>,
     stats: JitStats,
 }
 
@@ -1153,10 +1160,19 @@ impl Jit {
                 queued: Vec::new(),
                 in_flight: VecDeque::new(),
                 next_serial: 0,
+                #[cfg(jit_profile)]
+                profiles: Vec::new(),
+                #[cfg(jit_profile)]
+                profile_guest: Vec::new(),
                 stats: JitStats::default(),
             }),
         });
         Some(Jit { shared })
+    }
+
+    #[cfg(jit_profile)]
+    pub fn profile_report(&self) -> String {
+        super::profile::report(&self.shared.lock().profiles)
     }
 
     /// Another vCPU's handle on the same cache: its blocks, its jump cache and its invalidations.
@@ -1379,13 +1395,15 @@ impl Jit {
         if self.shared.valid[(block & SLOT_BLOCK_MASK) as usize].load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let next_page = cpu
-            .translate(
-                (rip & !PAGE_MASK).wrapping_add(PAGE_SIZE),
-                AccessKind::Exec,
-                false,
-            )
-            .ok()?;
+        let Ok(next_page) = cpu.translate(
+            (rip & !PAGE_MASK).wrapping_add(PAGE_SIZE),
+            AccessKind::Exec,
+            false,
+        ) else {
+            // Decoding the instruction again meets the same fault and reports it.
+            cpu.drop_vmexit_request();
+            return None;
+        };
         ((next_page >> PAGE_SHIFT) == block >> SLOT_BLOCK_BITS).then_some(slot as u64)
     }
 
@@ -1523,7 +1541,17 @@ impl Jit {
             // before the bytes are read.
             cpu.mark_code(code_addr);
             let generation = self.shared.invalidations.load(Ordering::Acquire);
-            let decoded = decode_block(cpu, rip, code_addr, mode)?;
+            let mut decoded = Decoded::default();
+            decode_block(cpu, rip, code_addr, mode, &mut decoded)?;
+            #[cfg(jit_profile)]
+            {
+                let length = decoded.end_rip - (rip & PAGE_MASK);
+                self.shared.lock().profile_guest = if decoded.crosses_page {
+                    Vec::new()
+                } else {
+                    cpu.ram[code_addr as usize..(code_addr + length) as usize].to_vec()
+                };
+            }
             // Read before `install`, which may run a module whose code writes this page.
             let key = persistent_key(cpu, phys_addr);
             match self.install(decoded, rip, phys_addr, generation, &cpu.page_has_code) {
@@ -1629,6 +1657,15 @@ impl Jit {
                 links.as_ptr() as usize as u32
             },
         );
+        #[cfg(jit_profile)]
+        let compiled = {
+            let mut compiled = compiled;
+            if let Some(mut profile) = compiled.profile.take() {
+                profile.guest = core::mem::take(&mut state.profile_guest);
+                state.profiles.push(profile);
+            }
+            compiled
+        };
         // The function body names the link cells and decoded instructions by their addresses in
         // linear memory, which a change to the generator does not move.
         #[cfg(test)]

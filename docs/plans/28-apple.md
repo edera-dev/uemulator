@@ -78,7 +78,7 @@ A `WKWebView` that sits in the view hierarchy, 1×1 with opacity 0 (M0 boots in 
 
 `ua_start` spawns the machine through the library's normal hosted path (`std`, threads, `SmpMode::Threads`). Callbacks fire on the emulator threads, and Swift hops them to the main actor in batches (console every 16 ms like `worker.js`); the screen and cursor are polled by a 60 Hz timer on the main run loop ("M3 as built"), not a display link. On iOS, iPadOS, tvOS and visionOS `ExecMem::new` refuses without mapping anything (`sys.rs`), the probe fails, and `ua_create` builds the machine again interpreted. Calling into a mapping to find out is not safe there ("WebKitEngine on devices"). The engine reports "interpreted" so the UI can say so.
 
-There is no scheme handler on this engine: disks are opened directly through the library's own file-backed raw/udisk code, the same as the CLI.
+There is no scheme handler on this engine: disks are opened directly through the library's own file-backed raw/udisk code, the same as the CLI. Writable ones are claimed as the CLI claims them, and `ua_create` fails at once if another machine has one. `NativeEngine` destroys a stopped machine on a background queue, so a start waits for that first, in the `.starting` state. The files the WebKit engine serves (`Loopback.swift`) are not claimed.
 
 ## The SwiftUI app
 

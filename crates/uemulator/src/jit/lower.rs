@@ -16,6 +16,7 @@
 
 use super::helpers::plain_address_size;
 use crate::cpu::decode::Insn;
+use crate::cpu::{SEG_FS, SEG_GS};
 
 /// ModRM `mod` of a register operand.
 const MODRM_MOD_REGISTER: u8 = 3;
@@ -136,6 +137,71 @@ pub(crate) struct Alu {
     pub src: Src,
 }
 
+/// Where a `NarrowMultiply` puts its product.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Product {
+    /// The whole product: AX for bytes, DX:AX for words.
+    Accumulator,
+    /// The low word, in this register (imul r16, r/m16 and imul r16, r/m16, imm).
+    Low(u8),
+}
+
+/// mul and imul of 8- and 16-bit operands: `factor * other`, both `signed` or not. Only `factor`
+/// can be in memory, so reading it first is the one thing that can fault. CF = OF = the product
+/// does not fit the operand size, SF, ZF and PF from its low half (`Cpu::mul_div`), which is a
+/// `LazyFlagsOp::SzpCfOf` record.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct NarrowMultiply {
+    pub size: u8,
+    pub signed: bool,
+    pub factor: Src,
+    pub other: Src,
+    pub product: Product,
+}
+
+impl NarrowMultiply {
+    fn of(insn: &Insn) -> Option<NarrowMultiply> {
+        const GROUP3_MUL: u8 = 4;
+        const GROUP3_IMUL: u8 = 5;
+        let word = insn.opsize == 2;
+        let (size, signed, other, product) = match (insn.op, insn.reg & 7) {
+            (0xf6, row @ (GROUP3_MUL | GROUP3_IMUL)) => (
+                1,
+                row == GROUP3_IMUL,
+                Src::Reg(GUEST_RAX, false),
+                Product::Accumulator,
+            ),
+            (0xf7, row @ (GROUP3_MUL | GROUP3_IMUL)) if word => (
+                2,
+                row == GROUP3_IMUL,
+                Src::Reg(GUEST_RAX, false),
+                Product::Accumulator,
+            ),
+            (0x1af, _) if word => (2, true, reg_src(insn, 2), Product::Low(insn.reg)),
+            (0x69 | 0x6b, _) if word => (
+                2,
+                true,
+                Src::Imm(insn.imm as i16 as i64 as u64),
+                Product::Low(insn.reg),
+            ),
+            _ => return None,
+        };
+        Some(NarrowMultiply {
+            size,
+            signed,
+            factor: rm_src(insn, size),
+            other,
+            product,
+        })
+    }
+}
+
+/// ES, CS, SS and DS bases are zero in 64-bit mode (the interpreter's `Cpu::linear_address` ignores them
+/// too), so only FS and GS add a base.
+pub(crate) fn has_segment_base(insn: &Insn) -> bool {
+    insn.seg == SEG_FS as u8 || insn.seg == SEG_GS as u8
+}
+
 /// A form the shared layer recognizes, described for the generators.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Lowering {
@@ -143,6 +209,7 @@ pub(crate) enum Lowering {
     /// (`80`, `81`, `83`), and test r/m, r and al/eax, imm (`84`, `85`, `a8`, `a9`), without
     /// LOCK (those are `Gen::memory_rmw`'s on each backend).
     Alu(Alu),
+    NarrowMultiply(NarrowMultiply),
 }
 
 impl Lowering {
@@ -199,7 +266,7 @@ impl Lowering {
                     src,
                 }
             }
-            _ => return None,
+            _ => return NarrowMultiply::of(insn).map(Lowering::NarrowMultiply),
         };
         Some(Lowering::Alu(alu))
     }
@@ -215,6 +282,15 @@ pub(crate) trait Lower {
     fn accepts(&self, lowering: &Lowering) -> bool;
 
     fn alu(&mut self, insn: &Insn, alu: Alu, next: u64, index: u32, rip: u64) -> bool;
+
+    fn narrow_multiply(
+        &mut self,
+        insn: &Insn,
+        multiply: NarrowMultiply,
+        next: u64,
+        index: u32,
+        rip: u64,
+    );
 }
 
 /// Emits `insn` through `generator` if it is a form `Lowering::of` recognizes: `Some` with
@@ -233,5 +309,9 @@ pub(crate) fn emit<G: Lower>(
     }
     Some(match lowering {
         Lowering::Alu(alu) => generator.alu(insn, alu, next, index, rip),
+        Lowering::NarrowMultiply(multiply) => {
+            generator.narrow_multiply(insn, multiply, next, index, rip);
+            false
+        }
     })
 }

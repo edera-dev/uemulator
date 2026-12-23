@@ -10,7 +10,7 @@ use crate::testkit::*;
 const PAGE_BYTES: u64 = 4096;
 const PTE_PRESENT: u64 = 1;
 const PTE_WRITABLE: u64 = 2;
-const CR0_WRITE_PROTECT: u64 = 1 << 16;
+pub(super) const CR0_WRITE_PROTECT: u64 = 1 << 16;
 /// A page table (free RAM) that maps the 2 MiB around `SCRATCH` with 4 KiB pages, so single pages
 /// can be made absent or read-only. `boot::load` identity-maps everything with 2 MiB pages.
 const PAGE_TABLE: u64 = 0x30_0000;
@@ -23,7 +23,7 @@ const HUGE_PAGE_SHIFT: u32 = 21;
 pub(super) const RW_BEFORE_UNMAPPED: u64 = SCRATCH + 0x10_000;
 const UNMAPPED: u64 = SCRATCH + 0x11_000;
 const RW_AFTER_UNMAPPED: u64 = SCRATCH + 0x12_000;
-const READ_ONLY: u64 = SCRATCH + 0x13_000;
+pub(super) const READ_ONLY: u64 = SCRATCH + 0x13_000;
 pub(super) const RW_AFTER_READ_ONLY: u64 = SCRATCH + 0x14_000;
 pub(super) const LAYOUT_PAGES: [u64; 5] = [
     RW_BEFORE_UNMAPPED,
@@ -361,6 +361,29 @@ fn a_write_to_a_read_only_page_succeeds_when_cr0_wp_is_clear() {
         SEED_RAX,
         "supervisor writes ignore the read-only bit without CR0.WP"
     );
+}
+
+/// A page table entry gains the right to write and another frame, without INVLPG: the TLB still has
+/// the old one until a store walks. The loads around it share a probe, whose host address the
+/// second one must not use any more.
+#[test]
+fn a_walk_for_a_store_moves_the_page_under_a_shared_probe() {
+    // mov rax, [rdi] (fills the TLB entry, which a shared probe has to find); mov rax, [rsi]
+    // mov [rbx], rcx; mov [rdi+8], rdx; mov r8, [rsi+8]; hlt
+    const REMAP_BETWEEN_LOADS: [u8; 18] = [
+        0x48, 0x8b, 0x07, 0x48, 0x8b, 0x06, 0x48, 0x89, 0x0b, 0x48, 0x89, 0x57, 0x08, 0x4c, 0x8b,
+        0x46, 0x08, 0xf4,
+    ];
+    const STORED: u64 = 0x0123_4567_89ab_cdef;
+    let result = check_with(&REMAP_BETWEEN_LOADS, |harness| {
+        layout_setup(harness);
+        harness.cpu.gpr[RSI] = READ_ONLY + 0x40;
+        harness.cpu.gpr[RDI] = READ_ONLY + 0x40;
+        harness.cpu.gpr[RBX] = pte_address(READ_ONLY) as u64;
+        harness.cpu.gpr[RCX] = RW_AFTER_READ_ONLY | PTE_PRESENT | PTE_WRITABLE;
+        harness.cpu.gpr[RDX] = STORED;
+    });
+    assert_eq!(result.interpreter.cpu.gpr[8], STORED);
 }
 
 const SEED_RAX: u64 = 0x8899_aabb_ccdd_eeff;
@@ -1212,14 +1235,20 @@ const TURNS_BEHIND_SHARED_PROBES: [u8; 99] = [
 
 /// Generated code serves a displaced page itself on aarch64 (`arch_a64::displaced_access` for one
 /// access, `arch_a64::displaced_probe` for a probe that several share or a vector's): Rust sees
-/// the walks that fill the entries and one probe in `TLB_DISPLACED_HITS_PER_SWAP`, no more.
-#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+/// the walks that fill the entries and one probe in `TLB_DISPLACED_HITS_PER_SWAP`, no more. The
+/// WebAssembly blocks have `helper_tlb_entry` find it, which swaps too, and come to the slow path
+/// for the walks alone.
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "wasm32")))]
 #[test]
 fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
     use super::helpers::SLOW_ACCESSES;
+    use crate::cpu::mem::tlb_slot;
+    #[cfg(target_arch = "aarch64")]
+    use crate::cpu::mem::tlb_stack_index;
     const ITERATIONS: u64 = 3200;
     /// xchg rsi, rdi; dec edx; jnz to the start of the loop
     const TURN: [u8; 5] = [0x48, 0x87, 0xfe, 0xff, 0xca];
+    const MOV_RSP_RDI: [u8; 3] = [0x48, 0x89, 0xfc];
     let accesses: [(&str, &[u8]); 16] = [
         ("load 1", &[0x8a, 0x07]),
         ("load 2", &[0x66, 0x8b, 0x07]),
@@ -1267,14 +1296,51 @@ fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
         harness.cpu.gpr[RDI] = CONFLICT_WINDOW + TLB_SLOT_STRIDE + 0x100;
         harness.cpu.gpr[RDX] = ITERATIONS;
         harness.cpu.cr4 |= crate::cpu::sys::CR4_OSFXSR;
+        let pages = [RSI, RDI].map(|register| harness.cpu.gpr[register]);
+        assert_eq!(tlb_slot(pages[0], false), tlb_slot(pages[1], false));
+        let through_rsp = access.starts_with(&MOV_RSP_RDI);
+        if through_rsp {
+            // Only a page that stores may use gets the stack entry, and pops would never ask.
+            for page in pages {
+                harness.cpu.write(page, 8, 0).unwrap();
+            }
+        }
         SLOW_ACCESSES.set(0);
+        #[cfg(target_arch = "wasm32")]
+        super::helpers::TLB_ENTRY_CALLS.set(0);
         harness.run_to_halt();
         let in_rust = SLOW_ACCESSES.get();
-        let swaps = ITERATIONS / 2 / crate::cpu::TLB_DISPLACED_HITS_PER_SWAP;
-        // Some swaps, or the pages never shared a slot at all.
-        assert!(
-            (swaps / 2..=swaps + 8).contains(&in_rust),
-            "{name}: {in_rust} of {ITERATIONS} accesses went through Rust, {swaps} swaps expected"
-        );
+        #[cfg(target_arch = "wasm32")]
+        {
+            const FIRST_TOUCHES: u64 = 8;
+            let _ = through_rsp;
+            let found = super::helpers::TLB_ENTRY_CALLS.get();
+            assert!(
+                in_rust <= FIRST_TOUCHES && found >= ITERATIONS / 4,
+                "{name}: {in_rust} of {ITERATIONS} accesses took the slow path, {found} \
+                 looked for a displaced entry"
+            );
+            continue;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let swaps = ITERATIONS / 2 / crate::cpu::TLB_DISPLACED_HITS_PER_SWAP;
+            // What goes through rsp copies either page's entry to the stack's, without a swap; the
+            // rest swaps, or it never used the displaced entry at all.
+            let expected = if through_rsp {
+                let held = harness.cpu.tlb[tlb_stack_index(false)];
+                assert!(
+                    pages.contains(&(held.tag << 12 | 0x100)),
+                    "{name}: the stack entry has {held:x?}"
+                );
+                0..=8
+            } else {
+                swaps / 2..=swaps + 8
+            };
+            assert!(
+                expected.contains(&in_rust),
+                "{name}: {in_rust} of {ITERATIONS} accesses went through Rust, {swaps} swaps expected"
+            );
+        }
     }
 }

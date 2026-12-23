@@ -55,8 +55,9 @@ pub fn home() -> Result<PathBuf, String> {
 }
 
 fn home_from(env: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
-    if let Some(dir) = env("UEMULATOR_HOME") {
-        return Ok(dir.into());
+    // Absolute, because machine.toml keeps paths under it and is read from other directories.
+    if let Some(dir) = env("UEMULATOR_HOME").filter(|dir| !dir.is_empty()) {
+        return std::path::absolute(&dir).map_err(|e| format!("UEMULATOR_HOME {dir}: {e}"));
     }
     let home = env("HOME").ok_or_else(|| "HOME not set".to_string())?;
     Ok(Path::new(&home).join(".uemulator"))
@@ -635,8 +636,9 @@ pub fn with_distro_defaults(mut settings: Settings, distro: Distro) -> Settings 
 const BLANK_CHECK_BYTES: u64 = 32 * 1024;
 
 /// Read through the image's format: a udisk image's header is never zero, its guest bytes are.
-fn disk_is_blank(path: &Path) -> Result<bool, String> {
-    let start = images::read_start(path, BLANK_CHECK_BYTES)?;
+/// `copy` is the disk `path` or a checkpoint's copy of it.
+fn disk_is_blank(copy: &Path, path: &Path) -> Result<bool, String> {
+    let start = images::read_start(copy, path, BLANK_CHECK_BYTES)?;
     Ok(start.iter().all(|byte| *byte == 0))
 }
 
@@ -691,11 +693,9 @@ pub fn boot_settings(
 /// A boot of a saved machine with this command line's overrides, which are not saved. Missing
 /// installer artifacts (never fetched, or thrown away by `reinstall`) are fetched first.
 ///
-/// `resume_from` a checkpoint puts its disks and nvram back first, once its chain is found to be
-/// whole and after the caller's `run::refuse_runtime_conflicts` (the caller then sets
-/// `RuntimeArgs::checkpoint_files_restored`): the choice between installer and disk is the one
-/// the machine's next reboot makes, so it must look at the disk the resumed guest has, not the
-/// one it was resumed over.
+/// Resuming a checkpoint, the choice between installer and disk is the one the machine's next
+/// reboot makes, so it looks at the disk the resumed guest has, which is the checkpoint's copy:
+/// the run puts it back only once the library has accepted the snapshot (`run::go_back`).
 pub fn prepare_boot(
     machine: &Machine,
     hardware: &HardwareArgs,
@@ -708,14 +708,12 @@ pub fn prepare_boot(
     let mut settings = boot_settings(machine, hardware, linux, remove)?;
     settings.jit_cache_file = Some(machine.jit_cache_path());
     let nvram = (machine.firmware == Firmware::Uefi).then(|| machine.nvram_path());
-    // Every refusal that does not need the restored disk comes before the restore, which
-    // replaces the live disks: a resume that fails after it has thrown away their writes since
-    // the checkpoint for nothing. The run's own refusals (`run::refuse_runtime_conflicts`, and
-    // `run::refuse_gpu_conflicts` on `boot_settings`) the caller has made already; `run::build_config` opens the chain again for the resume itself.
     let hypervisor = boot_hypervisor(machine, &linux.hypervisor, remove.remove_hypervisor)?;
-    if let Some(checkpoint) = resume_from.filter(|path| checkpoints::is_checkpoint(path)) {
+    let files = machine_files(&settings, nvram.as_deref());
+    let checkpoint = resume_from.filter(|path| checkpoints::is_checkpoint(path));
+    if let Some(checkpoint) = checkpoint {
         checkpoints::sources(checkpoint)?;
-        machine_files(&settings, nvram.as_deref()).restore_from(checkpoint)?;
+        files.check_copies(checkpoint)?;
     }
     let installed = match (
         boot_from.unwrap_or(machine.boot_from),
@@ -727,7 +725,10 @@ pub fn prepare_boot(
         _ if machine.install.is_none() => true,
         (BootSource::Installer, _) => false,
         (BootSource::Auto, first) => match first {
-            Some(disk) => !disk_is_blank(&disk.path)?,
+            Some(disk) => {
+                let copy = checkpoint.map(|checkpoint| files.as_of(checkpoint, &disk.path));
+                !disk_is_blank(copy.as_deref().unwrap_or(&disk.path), &disk.path)?
+            }
             None => false,
         },
         (BootSource::Disk, Some(_)) => true,
@@ -1249,6 +1250,22 @@ mod tests {
         assert_eq!(home_from(env_of(&env)).unwrap(), PathBuf::from("/data/emu"));
     }
 
+    /// `machine.toml` keeps the paths of the disks made under the home, so a relative one would
+    /// boot only from the directory the machine was created in.
+    #[test]
+    fn a_relative_home_is_made_absolute_and_an_empty_one_is_unset() {
+        let env = [("UEMULATOR_HOME", "scratch/emu"), ("HOME", "/home/me")];
+        assert_eq!(
+            home_from(env_of(&env)).unwrap(),
+            std::env::current_dir().unwrap().join("scratch/emu")
+        );
+        let env = [("UEMULATOR_HOME", ""), ("HOME", "/home/me")];
+        assert_eq!(
+            home_from(env_of(&env)).unwrap(),
+            PathBuf::from("/home/me/.uemulator")
+        );
+    }
+
     #[test]
     fn home_falls_back_to_dot_uemulator_under_home() {
         let env = [("HOME", "/home/me")];
@@ -1265,8 +1282,13 @@ mod tests {
 
     #[test]
     fn uemulator_home_works_without_home() {
-        let env = [("UEMULATOR_HOME", "C:\\emu")];
-        assert_eq!(home_from(env_of(&env)).unwrap(), PathBuf::from("C:\\emu"));
+        let dir = if cfg!(windows) {
+            "C:\\emu"
+        } else {
+            "/data/emu"
+        };
+        let env = [("UEMULATOR_HOME", dir)];
+        assert_eq!(home_from(env_of(&env)).unwrap(), PathBuf::from(dir));
     }
 
     #[test]
@@ -2096,6 +2118,10 @@ mod tests {
         disk.flush().unwrap();
     }
 
+    fn blank(path: &Path) -> bool {
+        disk_is_blank(path, path).unwrap()
+    }
+
     /// The size the guest sees, whatever the image's format.
     fn disk_size(path: &Path) -> u64 {
         images::open_disk(&images::Location::File(path.to_path_buf()), true)
@@ -2148,7 +2174,7 @@ mod tests {
             let mut bytes = vec![0u8; 3 * BLANK_CHECK_BYTES as usize];
             bytes[offset] = 1;
             fs::write(&path, bytes).unwrap();
-            disk_is_blank(&path).unwrap()
+            blank(&path)
         };
         assert!(!with_byte_at(0));
         assert!(!with_byte_at(BLANK_CHECK_BYTES as usize - 1));
@@ -2157,15 +2183,12 @@ mod tests {
             "past the first 32 KiB is not looked at"
         );
         fs::write(&path, vec![0u8; 100]).unwrap();
-        assert!(
-            disk_is_blank(&path).unwrap(),
-            "a short file of zeros is blank"
-        );
+        assert!(blank(&path), "a short file of zeros is blank");
         fs::write(&path, b"").unwrap();
-        assert!(disk_is_blank(&path).unwrap());
+        assert!(blank(&path));
         fs::write(&path, [0, 0, 7]).unwrap();
-        assert!(!disk_is_blank(&path).unwrap());
-        let error = disk_is_blank(&dir.path().join("missing.img")).unwrap_err();
+        assert!(!blank(&path));
+        let error = disk_is_blank(&dir.path().join("missing.img"), &path).unwrap_err();
         assert!(error.starts_with("open "), "{error}");
     }
 
@@ -2174,15 +2197,12 @@ mod tests {
         let dir = TempDir::new("machines-blank-udisk");
         let path = dir.path().join("d.udisk");
         create_disk_image(&path, 1).unwrap();
-        assert!(
-            disk_is_blank(&path).unwrap(),
-            "the header is not the guest's data"
-        );
+        assert!(blank(&path), "the header is not the guest's data");
         let mut disk = images::open_disk(&images::Location::File(path.clone()), false).unwrap();
         disk.write_at(BLANK_CHECK_BYTES - 1, &[1]).unwrap();
         disk.flush().unwrap();
         drop(disk);
-        assert!(!disk_is_blank(&path).unwrap());
+        assert!(!blank(&path));
     }
 
     #[test]
@@ -2253,7 +2273,7 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(
-            !disk_is_blank(&machine.settings.disks[0].path).unwrap(),
+            !blank(&machine.settings.disks[0].path),
             "the install written since the checkpoint is still there"
         );
     }
@@ -2290,7 +2310,67 @@ mod tests {
         .unwrap();
         // A guest reboot after the resume goes where the resumed guest expects: the installer.
         assert_eq!(launch.source, BootSource::Installer);
-        assert!(disk_is_blank(&machine.settings.disks[0].path).unwrap());
+        assert!(
+            !blank(&machine.settings.disks[0].path),
+            "looking at the checkpoint's disk does not put it back"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_of_another_build_leaves_the_disk_and_the_nvram_alone() {
+        let home = TempDir::new("machines-other-build");
+        let machine = create_machine(home.path(), &[]);
+        finish_install(&machine);
+        let checkpoint = home.path().join("0001.checkpoint");
+        let resume = [
+            "uemulator",
+            "quick",
+            "boot",
+            "m",
+            "--resume-from",
+            &checkpoint.to_string_lossy(),
+        ];
+        let mut runtime = match parse_cli(resume).unwrap().cmd {
+            Cmd::Quick {
+                cmd: QuickCmd::Boot { runtime, .. },
+            } => runtime,
+            _ => unreachable!(),
+        };
+        runtime.resume_from = None;
+        let settings = launch(&machine, None).unwrap().settings;
+        let nvram = machine.nvram_path();
+        crate::run::write_test_checkpoint(&checkpoint, &settings, &runtime, &nvram);
+        crate::test_support::change_snapshot_layout(&checkpoint);
+        let disk = &machine.settings.disks[0].path;
+        let mut image = images::open_disk(&images::Location::File(disk.clone()), false).unwrap();
+        image.write_at(1 << 20, b"written since").unwrap();
+        image.flush().unwrap();
+        drop(image);
+        fs::write(&nvram, b"written since").unwrap();
+        let now = fs::read(disk).unwrap();
+
+        let home_text = home.path().to_string_lossy();
+        let _environment = EnvGuard::set(&[("UEMULATOR_HOME", Some(&home_text))]);
+        let reason = crate::execute(parse_cli(resume).unwrap()).unwrap();
+        let Some(uemulator::ExitReason::ResumeFailed(why)) = reason else {
+            panic!("{reason:?}");
+        };
+        assert!(why.contains("it comes from another build"), "{why}");
+        assert!(fs::read(disk).unwrap() == now, "the disk was replaced");
+        assert_eq!(fs::read(&nvram).unwrap(), b"written since");
+    }
+
+    #[test]
+    fn a_checkpoints_overlay_is_looked_at_over_the_machines_base() {
+        let directory = TempDir::new("machines-overlay-copy");
+        let path = |name: &str| directory.path().join(name);
+        fs::write(path("base.img"), vec![1u8; 1 << 20]).unwrap();
+        let overlay = path("overlay.udisk");
+        images::create_udisk(&overlay, None, Some("base.img"), None).unwrap();
+        fs::create_dir(path("checkpoints")).unwrap();
+        let copy = path("checkpoints").join("0001.disk-0");
+        fs::copy(&overlay, &copy).unwrap();
+        assert!(!disk_is_blank(&copy, &overlay).unwrap());
     }
 
     #[test]

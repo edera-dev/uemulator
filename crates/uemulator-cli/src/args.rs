@@ -406,12 +406,12 @@ pub struct HardwareArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub vga: Option<bool>,
-    /// What the disks and CD-ROMs are attached to: virtio or ide [default: virtio]
+    /// What the disks and CD-ROMs are attached to [default: virtio]
     #[arg(long, value_enum, value_name = "BUS")]
     pub disk_bus: Option<DiskBus>,
     /// Add a TPM 2.0 (CRB interface, ACPI TPM2 table). The UEFI firmware measures the boot into
-    /// it and hands the event log to the OS; it does PCRs, hashing and random numbers, not keys
-    /// or sealing. `--tpm=false` takes it out again
+    /// it and hands the event log to the OS. Its keys and what the guest seals live in the machine's
+    /// `nvram.kv`. `--tpm=false` takes it out again
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = BOOL_FLAG_DEFAULT,
         value_name = "BOOL")]
     pub tpm: Option<bool>,
@@ -743,11 +743,6 @@ pub struct RuntimeArgs {
     /// guest then writes its disks and the file no longer matches them
     #[arg(long, value_name = "FILE")]
     pub resume_from: Option<std::path::PathBuf>,
-    /// Set by `quick boot`, which puts a checkpoint's disks and nvram back itself before it
-    /// looks at the disk to choose between the installer and the install: the run must not
-    /// copy them a second time.
-    #[arg(skip)]
-    pub checkpoint_files_restored: bool,
     /// Set by `quick bootstrap` for its installer run: the console sink feeds it, and it records
     /// whether the installer's completion marker showed up. The run goes on regardless; the run
     /// loop reads it after the reset to choose between booting the disk and an error.

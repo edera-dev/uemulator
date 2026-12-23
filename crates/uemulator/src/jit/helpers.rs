@@ -85,6 +85,42 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
             }
         };
     }
+    // x87 comes first and skips `Cpu::exec`'s prologue for the reason the float arithmetic below
+    // does (musl's number conversions are long double arithmetic). It changes neither AC nor
+    // anything the checks after `exec` look at, but for the code page a store may hit. A lock
+    // prefix is `Cpu::exec`'s.
+    const X87_ESCAPES: core::ops::RangeInclusive<u16> = 0xd8..=0xdf;
+    if X87_ESCAPES.contains(&insn.op)
+        && insn.mode == CodeMode::Long64
+        && !insn.lock
+        && cpu.svm.guest.is_none()
+    {
+        let next = rip.wrapping_add(insn.len as u64);
+        let outcome = match cpu.x87_common(insn, next) {
+            Some(outcome) => outcome,
+            None => cpu.x87(insn, next),
+        };
+        return match outcome {
+            Ok(()) if cpu.block_exit_requested => STATUS_EXIT_REQUESTED,
+            Ok(()) => STATUS_OK,
+            Err(exception) => {
+                cpu.pending = Some(exception);
+                STATUS_EXCEPTION
+            }
+        };
+    }
+    if matches!(insn.op, 0xaa | 0xab)
+        && inline_rep_string(insn)
+        && insn.mode == CodeMode::Long64
+        && cpu.svm.guest.is_none()
+        && cpu.rep_stos_short(
+            insn,
+            rip.wrapping_add(insn.len as u64),
+            INLINE_REP_MAX_BYTES,
+        )
+    {
+        return STATUS_OK;
+    }
     // The register forms of the float arithmetic skip `Cpu::exec`'s prologue, which is most of
     // their cost once the lanes run on the host (`docs/plans/31-host-fpu.md`). What the prologue
     // does that they need is the SVM intercept check and the legacy-mode decode, hence the two
@@ -102,21 +138,7 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
             }
         };
     }
-    // x87 skips it for the same reason (musl's number conversions are long double arithmetic),
-    // but its stores need the checks after the instruction, and a lock prefix `Cpu::exec`.
-    const X87_ESCAPES: core::ops::RangeInclusive<u16> = 0xd8..=0xdf;
-    let result = if insn.mode == CodeMode::Long64
-        && X87_ESCAPES.contains(&insn.op)
-        && !insn.lock
-        && cpu.svm.guest.is_none()
-    {
-        let result = cpu.x87(insn, rip.wrapping_add(insn.len as u64));
-        cpu.forget_ac_translations();
-        result
-    } else {
-        cpu.exec(insn)
-    };
-    match result {
+    match cpu.exec(insn) {
         Ok(()) => {
             // An instruction that set TF, RF, DR7 or DEBUGCTL hands the rest to `step_debug`:
             // generated code never checks for breakpoints. A rep string instruction that stopped
@@ -258,6 +280,10 @@ std::thread_local! {
     /// How often this thread's generated code came to Rust for a memory access, or for an
     /// instruction it left to the interpreter.
     pub(crate) static SLOW_ACCESSES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    /// Probes that went on to `helper_tlb_entry`.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) static TLB_ENTRY_CALLS: core::cell::Cell<u64> =
+        const { core::cell::Cell::new(0) };
 }
 
 /// Runs a slow-path memory access with `Cpu::slow_access_insn` set by the thunk, and clears it
@@ -309,6 +335,8 @@ fn within_4gib(
         (AccessKind::Operand, Ok(insn)) if insn.ss_default => SEG_SS,
         (AccessKind::Operand, _) => SEG_DS,
     };
+    // Of the decode, if the code page went away meanwhile: the segment fault is what counts.
+    cpu.drop_vmexit_request();
     match segment {
         SEG_FS | SEG_GS => Ok(()),
         SEG_SS => Err(Exception::stack_fault(0)),
@@ -335,7 +363,11 @@ fn load_fault(cpu: &mut Cpu, linear_addr: u64, size: u8, exception: Exception) -
         Ok(insn) if Cpu::is_memory_read_modify_write(&insn) => {
             cpu.write_intent_fault(linear_addr, size, exception)
         }
-        _ => exception,
+        Ok(_) => exception,
+        Err(_) => {
+            cpu.drop_vmexit_request();
+            exception
+        }
     }
 }
 
@@ -527,6 +559,24 @@ pub(crate) extern "C" fn helper_store_x64(
             STATUS_EXCEPTION
         }
     }
+}
+
+/// Set in `helper_tlb_entry`'s `access` for a store.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const TLB_ENTRY_STORES: u32 = 1 << 16;
+
+/// Where a WebAssembly block looks when its inline probe misses: the address of the TLB entry,
+/// data or displaced (`TLB_DISPLACED_OFFSET`), that lets an access to the bytes from `linear` to
+/// `linear` plus the low half of `access` through, or 0 when none does or they cross a page. The
+/// counterpart of `arch_a64::displaced_probe`, in Rust because a call into this module costs a
+/// block the same as one to a generated stub would.
+#[cfg(target_arch = "wasm32")]
+pub(crate) extern "C" fn helper_tlb_entry(cpu: &mut Cpu, access: u32, linear: u64) -> u64 {
+    #[cfg(test)]
+    TLB_ENTRY_CALLS.set(TLB_ENTRY_CALLS.get() + 1);
+    let last = linear.wrapping_add((access & (TLB_ENTRY_STORES - 1)) as u64);
+    cpu.tlb_entry_for(linear, last, access & TLB_ENTRY_STORES != 0)
+        .map_or(0, |entry| entry as usize as u64)
 }
 
 /// Evaluates condition code `cc` (low four bits of the Jcc/SETcc/CMOVcc opcode) against the
@@ -1000,9 +1050,12 @@ pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
 ///
 /// The native generators ask this; the WebAssembly one defers every record it can instead
 /// (`emit_wasm::Gen::pending_record`).
+///
+/// `needed` is a spare list, whose contents are dropped.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn flag_record_needed(insns: &[Insn]) -> Vec<bool> {
-    let mut needed = vec![true; insns.len()];
+pub(crate) fn flag_record_needed(insns: &[Insn], mut needed: Vec<bool>) -> Vec<bool> {
+    needed.clear();
+    needed.resize(insns.len(), true);
     let mut live = true;
     for (index, insn) in insns.iter().enumerate().rev() {
         if writes_all_flags(insn) {
@@ -2784,7 +2837,7 @@ mod tests {
         const HLT: [u8; 1] = [0xf4];
 
         fn needed(parts: &[&[u8]]) -> Vec<bool> {
-            flag_record_needed(&decode_all(&parts.concat()))
+            flag_record_needed(&decode_all(&parts.concat()), Vec::new())
         }
 
         #[test]

@@ -132,22 +132,31 @@ impl Cpu {
             || self.gdb.armed
     }
 
-    /// One step of the run loop: a JIT block where one may run (`Cpu::uses_jit`), else one
-    /// interpreted instruction, through `step_debug` when it may raise a #DB.
     /// `dispatch_step` for the instruction in the shadow of `sti` or `mov ss`: it runs alone,
     /// never at the head of a JIT block, so the run loop looks for an interrupt right after it.
     /// A block would run on past the end of the shadow, and a loop like iPXE's
     /// `sti; nop; nop; cli` (the only window it gives the timer) would never take one. QEMU ends
     /// the TB after the instruction following `sti` for the same reason.
     pub(crate) fn dispatch_shadowed_step(&mut self) -> ExecResult<()> {
-        if self.debug_slow_path() {
+        self.assert_no_vmexit_was_lost();
+        let result = if self.debug_slow_path() {
             self.step_debug()
         } else {
             self.step()
+        };
+        // An instruction that leaves an SVM guest runs again, or the hypervisor completes it: until
+        // then the shadow is still there and belongs in the VMCB. `deliver_until_handled` ends it
+        // when the guest takes the fault itself.
+        if result.is_err() && self.svm.guest.is_some() {
+            self.interrupt_shadow = true;
         }
+        result
     }
 
+    /// One step of the run loop: a JIT block where one may run (`Cpu::uses_jit`), else one
+    /// interpreted instruction, through `step_debug` when it may raise a #DB.
     pub(crate) fn dispatch_step(&mut self) -> ExecResult<()> {
+        self.assert_no_vmexit_was_lost();
         self.forget_ac_translations();
         if self.debug_slow_path() {
             self.step_debug()

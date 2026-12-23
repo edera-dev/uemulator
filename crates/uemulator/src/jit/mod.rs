@@ -14,7 +14,7 @@ pub(crate) mod a64;
 mod arch;
 #[cfg(all(feature = "jit", target_arch = "aarch64"))]
 mod emit;
-#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "wasm32")))]
 mod probe_groups;
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -67,9 +67,14 @@ mod native;
 mod persist;
 #[cfg(jit_profile)]
 pub(crate) mod profile;
+#[cfg(any(
+    jit_profile,
+    all(feature = "jit", any(target_arch = "x86_64", target_arch = "wasm32"))
+))]
+mod recorder;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod reloc;
-#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "wasm32")))]
 mod stack_run;
 #[cfg(all(
     feature = "jit",

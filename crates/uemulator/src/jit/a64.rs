@@ -11,6 +11,8 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+use super::blocks::emptied;
+
 #[cfg(jit_profile)]
 use super::profile::Role;
 use super::reloc::{Reloc, RelocEncoding, RelocTarget};
@@ -404,6 +406,12 @@ pub(super) fn is_bitmask_immediate(value: u64, is64: bool) -> bool {
     encode_bitmask(value, is64).is_some()
 }
 
+impl Default for Asm {
+    fn default() -> Asm {
+        Asm::new(0)
+    }
+}
+
 impl Asm {
     /// What the instructions emitted until `leave_role` are for (`jit/profile.rs`).
     #[cfg(jit_profile)]
@@ -443,6 +451,31 @@ impl Asm {
             far_test_branches: false,
             reserved_slots: Vec::new(),
         }
+    }
+
+    /// An assembler for code at `base` with nothing of this one but the memory of its lists.
+    pub fn restart(self, base: u64) -> Asm {
+        Asm {
+            code: emptied(self.code),
+            labels: emptied(self.labels),
+            fixes: emptied(self.fixes),
+            pool: emptied(self.pool),
+            relocs: emptied(self.relocs),
+            reserved_slots: emptied(self.reserved_slots),
+            ..Asm::new(base)
+        }
+    }
+
+    /// Makes room for what a block of `count` guest instructions usually takes, all at once:
+    /// growing the lists step by step was a twentieth of a kernel boot.
+    pub fn expect_instructions(&mut self, count: usize) {
+        const USUAL_WORDS: usize = 24;
+        const USUAL_LABELS: usize = 4;
+        self.code.reserve(count * USUAL_WORDS);
+        self.labels.reserve(count * USUAL_LABELS);
+        self.fixes.reserve(count * USUAL_LABELS);
+        self.pool.reserve(count);
+        self.relocs.reserve(count);
     }
 
     /// Makes writes to the registers in `mask` a bug (see `put`). Block code only.
@@ -609,7 +642,8 @@ impl Asm {
         if self.code.len() % 2 == 1 {
             self.put(NOP_WORD, Writes::Nothing);
         }
-        for (label, value, target) in core::mem::take(&mut self.pool) {
+        let mut pool = core::mem::take(&mut self.pool);
+        for (label, value, target) in pool.drain(..) {
             if let Some(label) = label {
                 self.bind(label);
             }
@@ -623,6 +657,7 @@ impl Asm {
             self.put(value as u32, Writes::Nothing);
             self.put((value >> 32) as u32, Writes::Nothing);
         }
+        self.pool = pool;
     }
 
     /// A 64-bit constant stored after the code; the label addresses it for `adr` and
@@ -1009,6 +1044,19 @@ impl Asm {
     }
     pub fn eor(&mut self, rd: u32, rn: u32, rm: u32, is64: bool) {
         self.reg3(0x4a00_0000, rd, rn, rm, is64);
+    }
+    /// 64-bit `eor rd, rn, rm, lsr #shift`.
+    pub fn eor_lsr(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        const LSR: u32 = 1 << 22;
+        self.reg3(0x4a00_0000 | LSR | shift << IMM6_SHIFT, rd, rn, rm, true);
+    }
+    /// 64-bit `eor rd, rn, rm, lsl #shift`.
+    pub fn eor_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        self.reg3(0x4a00_0000 | shift << IMM6_SHIFT, rd, rn, rm, true);
+    }
+    /// 64-bit `orr rd, rn, rm, lsl #shift`.
+    pub fn orr_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        self.reg3(0x2a00_0000 | shift << IMM6_SHIFT, rd, rn, rm, true);
     }
     /// `rd = rn & !rm`.
     pub fn bic(&mut self, rd: u32, rn: u32, rm: u32, is64: bool) {
@@ -3541,6 +3589,9 @@ fn shifted_and_extended_flag_setters_match_the_assembler() {
 #[test]
 fn shifted_register_add_matches_the_assembler() {
     let cases: &[EncodeCase] = &[
+        ("eor x5, x3, x2, lsr #12", |a| { a.eor_lsr(5, 3, 2, 12); }, &[0xca423065]),
+        ("eor x3, x3, x5, lsl #12", |a| { a.eor_lsl(3, 3, 5, 12); }, &[0xca053063]),
+        ("orr x5, x5, x2, lsl #61", |a| { a.orr_lsl(5, 5, 2, 61); }, &[0xaa02f4a5]),
         ("add x0, x1, x7, lsl #0", |a| { a.add_lsl(0, 1, 7, 0); }, &[0x8b070020]),
         ("sub x30, x30, x11, asr #63", |a| { a.sub_asr(30, 30, 11, 63); }, &[0xcb8bffde]),
         ("sub x2, x3, x7, asr #1", |a| { a.sub_asr(2, 3, 7, 1); }, &[0xcb870462]),

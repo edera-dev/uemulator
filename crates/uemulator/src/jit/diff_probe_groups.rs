@@ -22,6 +22,10 @@ const LOOP_START: usize = 6;
 const LOOP_TAIL: [u8; 16] = [
     0x41, 0xff, 0xc9, 0x41, 0x83, 0xf9, 0x02, 0x4d, 0x0f, 0x44, 0xf5, 0x45, 0x85, 0xc9, 0x0f, 0x85,
 ];
+/// Where a loop over rsp has its `mov rsp, r14`, after the cmove: a block that starts with the
+/// body then starts with the rsp the body has.
+const TAIL_AFTER_CMOVE: usize = 11;
+const MOV_RSP_R14: [u8; 3] = [0x4c, 0x89, 0xf4];
 const REL32_BYTES: usize = 4;
 const HLT: u8 = 0xf4;
 
@@ -51,7 +55,34 @@ fn assert_same_fault_address(result: &Differential, address: u64) {
 /// ordered accesses of a guest with several vCPUs.
 #[track_caller]
 fn check_body(body: &[u8], address: u64) {
-    let mut code = [&LOOP_HEAD[..], body, &LOOP_TAIL[..]].concat();
+    check_body_with(body, address, |_| {});
+}
+
+/// `check_body` after `prepare` on each CPU.
+#[track_caller]
+fn check_body_with(body: &[u8], address: u64, prepare: impl Fn(&mut Harness)) {
+    let looped = [&LOOP_HEAD[..], body, &LOOP_TAIL[..]].concat();
+    check_loop(looped, RSI, WARM_ADDRESS, address, prepare);
+}
+
+/// `check_body` through rsp, whose probes are the stack entry's (`Gen::probe_stack_entry`),
+/// starting at either address.
+#[track_caller]
+fn check_stack_body(body: &[u8], address: u64) {
+    let (step, back) = LOOP_TAIL.split_at(TAIL_AFTER_CMOVE);
+    let looped = [&LOOP_HEAD[..LOOP_START], body, step, &MOV_RSP_R14, back].concat();
+    check_loop(looped.clone(), RSP, WARM_ADDRESS, address, |_| {});
+    check_loop(looped, RSP, address, WARM_ADDRESS, |_| {});
+}
+
+#[track_caller]
+fn check_loop(
+    mut code: Vec<u8>,
+    base: usize,
+    first: u64,
+    address: u64,
+    prepare: impl Fn(&mut Harness),
+) {
     let back = LOOP_START as i64 - (code.len() + REL32_BYTES) as i64;
     code.extend_from_slice(&(back as i32).to_le_bytes());
     code.push(HLT);
@@ -59,10 +90,11 @@ fn check_body(body: &[u8], address: u64) {
         layout_setup(harness);
         harness.cpu.cr4 |= CR4_OSFXSR | CR4_OSXSAVE;
         harness.cpu.xcr0 = XCR0_SUPPORTED;
-        harness.cpu.gpr[RSI] = WARM_ADDRESS;
-        harness.cpu.gpr[R14] = WARM_ADDRESS;
+        harness.cpu.gpr[base] = first;
+        harness.cpu.gpr[R14] = first;
         harness.cpu.gpr[R13] = address;
         harness.cpu.gpr[R15] = OTHER_BUFFER;
+        prepare(harness);
     };
     let mut result = run_serialized(&code, setup);
     if let Some(difference) = difference_in(&result, HOT_RAM) {
@@ -105,12 +137,15 @@ fn check_body(body: &[u8], address: u64) {
 
 macro_rules! bodies {
     ($($(#[$attribute:meta])* $name:ident => $body:expr,)*) => {
+        bodies! { check_body: $($(#[$attribute])* $name => $body,)* }
+    };
+    ($check:ident: $($(#[$attribute:meta])* $name:ident => $body:expr,)*) => {
         $($(#[$attribute])*
         #[test]
         fn $name() {
             for page in LAYOUT_PAGES {
                 for offset in OFFSETS {
-                    check_body(&$body, page + offset);
+                    $check(&$body, page + offset);
                 }
             }
         })*
@@ -246,6 +281,19 @@ const RIP_RELATIVE_LOADS: [u8; 47] = [
     0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
 ];
 
+bodies! {
+    check_stack_body:
+    /// `mov rax,[rsp]; mov [rsp+16],rcx; mov dl,[rsp+40]; mov [rsp+100],rdi`
+    a_frame_of_loads_and_stores_shares_a_probe => [0x48, 0x8b, 0x04, 0x24, 0x48, 0x89, 0x4c, 0x24, 0x10, 0x8a, 0x54, 0x24, 0x28, 0x48, 0x89, 0x7c, 0x24, 0x64],
+    /// `movups xmm0,[rsp+8]; movups [rsp+24],xmm0; mov rax,[rsp+32]; mov rcx,[rsp+48]`
+    vectors_in_a_frame_share_a_probe => [0x0f, 0x10, 0x44, 0x24, 0x08, 0x0f, 0x11, 0x44, 0x24, 0x18, 0x48, 0x8b, 0x44, 0x24, 0x20, 0x48, 0x8b, 0x4c, 0x24, 0x30],
+    /// `push rcx; push rdx; sub rsp,48; mov [rsp+8],rax; mov rdi,[rsp+56]; add rsp,48; pop rdx;
+    /// pop rcx`
+    a_call_frame_with_its_pushes => [0x51, 0x52, 0x48, 0x83, 0xec, 0x30, 0x48, 0x89, 0x44, 0x24, 0x08, 0x48, 0x8b, 0x7c, 0x24, 0x38, 0x48, 0x83, 0xc4, 0x30, 0x5a, 0x59],
+    /// `push rcx; push rdx; push rbx; push rdi; pop rdi; pop rbx; pop rdx; pop rcx`
+    pushes_and_pops_around_the_end_of_a_page => [0x51, 0x52, 0x53, 0x57, 0x5f, 0x5b, 0x5a, 0x59],
+}
+
 #[test]
 fn rip_relative_loads_share_a_probe() {
     let result = check(&RIP_RELATIVE_LOADS);
@@ -268,4 +316,50 @@ fn a_store_of_a_group_still_sees_a_code_page() {
         harness.cpu.gpr[10] = 0;
     });
     assert_eq!(result.interpreter.cpu.gpr[10], 0x101 + 0x102 + 0x103);
+}
+
+/// An access that fails the group's checks may still succeed on the slow path, after which the
+/// block goes on: what a probe that passed would have proved (the alignment, the right to store, a
+/// host address) must not be taken as known by the accesses after it.
+#[test]
+fn an_access_the_slow_path_completes_proves_nothing_to_its_group() {
+    const MXCSR_DEFAULT: u32 = 0x1f80;
+    /// AMD's misaligned mode: only the moves that ask for alignment still fault.
+    const MXCSR_MM: u32 = 1 << 17;
+    const HPET_TIMER_0: u64 = crate::dev::hpet::HPET_BASE + 0x100;
+    const NO_RAM: u64 = 0x2000_0000;
+    // paddb xmm0, [rsi]; mov rax, [rsi+8]; mov [rsi+0x20], rax; mov cl, [rsi+0x2f]
+    // movups xmm1, [rsi+0x18]; movups [rsi+0x30], xmm1; mov edx, [rsi+0x34]; movaps xmm2, [rsi]
+    // movaps [rsi+0x40], xmm2; mov rbx, [rsi+0x40]
+    const ALIGNED_LATER: [u8; 37] = [
+        0x66, 0x0f, 0xfc, 0x06, 0x48, 0x8b, 0x46, 0x08, 0x48, 0x89, 0x46, 0x20, 0x8a, 0x4e, 0x2f,
+        0x0f, 0x10, 0x4e, 0x18, 0x0f, 0x11, 0x4e, 0x30, 0x8b, 0x56, 0x34, 0x0f, 0x28, 0x16, 0x0f,
+        0x29, 0x56, 0x40, 0x48, 0x8b, 0x5e, 0x40,
+    ];
+    // mov rax, [rsi]; mov ecx, [rsi+0x10]; mov [rsi+0x40], edx; mov ebx, [rsi+0x40]
+    // movups xmm0, [rsi]; mov edi, [rsi+4]
+    const STORE_IN_THE_MIDDLE: [u8; 18] = [
+        0x48, 0x8b, 0x06, 0x8b, 0x4e, 0x10, 0x89, 0x56, 0x40, 0x8b, 0x5e, 0x40, 0x0f, 0x10, 0x06,
+        0x8b, 0x7e, 0x04,
+    ];
+    for body in [&ALIGNED_LATER[..], &STORE_IN_THE_MIDDLE] {
+        for address in [
+            WARM_ADDRESS,
+            // Supervisor stores go through without CR0.WP, but no TLB entry says so.
+            READ_ONLY + 0x800,
+            // The page of the block itself.
+            CODE_BASE + 0x400,
+            HPET_TIMER_0,
+            NO_RAM,
+        ] {
+            for misaligned in [0, 1] {
+                for mxcsr in [MXCSR_DEFAULT, MXCSR_DEFAULT | MXCSR_MM] {
+                    check_body_with(body, address + misaligned, |harness| {
+                        harness.cpu.cr0 &= !CR0_WRITE_PROTECT;
+                        harness.cpu.mxcsr = mxcsr;
+                    });
+                }
+            }
+        }
+    }
 }

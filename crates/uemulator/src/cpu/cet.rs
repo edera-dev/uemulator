@@ -296,6 +296,44 @@ impl Cpu {
         Ok(())
     }
 
+    /// `push_return_address` for a call that reads its target from memory. The return address may
+    /// go over the operand (`call [rsp - 8]`), so nothing may be left stored when the shadow
+    /// stack faults: the handler maps the page and the call starts again, reading its target. The
+    /// shadow stack's entry is written first, which no one sees while SSP is above it. If both
+    /// pushes fault, the ordinary one's fault wins: it comes first (SDM vol. 2, CALL).
+    pub(super) fn push_return_address_past_operand(
+        &mut self,
+        size: u8,
+        value: u64,
+    ) -> ExecResult<()> {
+        let cr2 = self.cr2;
+        let ssp = match self.shadow_stack_call(value) {
+            Ok(ssp) => ssp,
+            Err(_) => {
+                // Nothing of this fault may be left, CR2 or a requested #VMEXIT, if the push has
+                // its own.
+                self.cr2 = cr2;
+                self.drop_vmexit_request();
+                self.check_push(size)?;
+                self.shadow_stack_call(value)?
+            }
+        };
+        self.push(size, value)?;
+        self.cet.ssp = ssp;
+        Ok(())
+    }
+
+    /// The fault a push of `size` bytes would raise.
+    fn check_push(&mut self, size: u8) -> ExecResult<()> {
+        let linear = if self.is_long64() {
+            self.gpr[GPR_RSP].wrapping_sub(size as u64)
+        } else {
+            let sp = self.stack_pointer().wrapping_sub(size as u64) & self.stack_mask();
+            self.stack_linear(sp, size, true)?
+        };
+        self.check_stack_store(linear, size)
+    }
+
     /// Pushes the CS, linear return address and SSP frame of a far call or event delivery onto
     /// the shadow stack at `ssp`, first padding it to 8 bytes with a zero dword.
     fn shadow_push_frame(

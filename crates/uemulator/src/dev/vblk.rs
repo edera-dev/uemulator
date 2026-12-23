@@ -109,6 +109,19 @@ impl VirtioBlk {
         self
     }
 
+    /// The disk's position among the machine's, for an identifier of its own: udev names disks by
+    /// it (`/dev/disk/by-id`), and with one identifier for all only one of them gets the name. The
+    /// first keeps the bare one, which installed guests may refer to it by.
+    pub fn with_index(mut self, index: usize) -> Self {
+        if index > 0 {
+            let id = format!("{}-{}", String::from_utf8_lossy(ID_STRING), index + 1);
+            let length = id.len().min(ID_BYTES);
+            self.id = [0; ID_BYTES];
+            self.id[..length].copy_from_slice(&id.as_bytes()[..length]);
+        }
+        self
+    }
+
     fn capacity(&self) -> u64 {
         self.disk.capacity() / SECTOR_SIZE
     }
@@ -230,14 +243,7 @@ impl VirtioBlk {
                         .submit(DiskJob::new(operation, offset, data, request));
                     return None;
                 } else {
-                    let result = {
-                        let backend = &mut self.disk.disk().backend;
-                        match operation {
-                            DiskOperation::Read => backend.read_at(offset, buf),
-                            DiskOperation::Write => backend.write_at(offset, buf),
-                            DiskOperation::Flush => backend.flush(),
-                        }
-                    };
+                    let result = operation.run(self.disk.disk().backend.as_mut(), offset, buf);
                     let answer = Self::transfer_in(mem, chain, operation, result.is_ok(), buf);
                     self.scratch = data;
                     answer
@@ -262,7 +268,7 @@ impl VirtioBlk {
                 let whole = written == data.len();
                 (if whole { STATUS_OK } else { STATUS_IOERR }, written)
             }
-            DiskOperation::Write | DiskOperation::Flush => (STATUS_OK, 0),
+            _ => (STATUS_OK, 0),
         }
     }
 
@@ -801,6 +807,21 @@ mod tests {
         let mut expected = [0u8; ID_BYTES];
         expected[..ID_STRING.len()].copy_from_slice(ID_STRING);
         assert_eq!(rig.data_in(ID_BYTES), &expected);
+    }
+
+    #[test]
+    fn each_disk_has_an_identifier_of_its_own() {
+        let identifier = |index| {
+            let mut rig = Rig::memory(4096);
+            rig.dev = rig.dev.with_index(index);
+            rig.run(REQUEST_GET_ID, 0, 0, ID_BYTES);
+            let id = rig.data_in(ID_BYTES).to_vec();
+            String::from_utf8(id.into_iter().take_while(|&byte| byte != 0).collect()).unwrap()
+        };
+        // The first disk's is in the boot loader settings of installed systems.
+        assert_eq!(identifier(0), "uemulator");
+        assert_eq!(identifier(1), "uemulator-2");
+        assert_eq!(identifier(25), "uemulator-26");
     }
 
     #[test]

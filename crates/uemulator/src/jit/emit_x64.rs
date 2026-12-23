@@ -29,13 +29,14 @@
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
-use super::blocks::{self, RegionPlan};
+use super::blocks::{self, RegionPlan, emptied};
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
-    Dst, Lower, Lowering, Src,
+    Dst, Lower, Lowering, NarrowMultiply, Product, Src, has_segment_base,
 };
-use super::native::{LinkEntry, LinkSite, ResolveTarget};
+use super::native::{CompiledBlock, LinkEntry, LinkSite, ResolveTarget};
+use super::recorder::Role;
 use super::reloc::RelocTarget;
 use super::transitions::{self, ExitSource, Transition};
 use super::vector::{
@@ -58,7 +59,7 @@ use crate::cpu::flags::{
 use crate::cpu::sys::{CR8_MASK, CR8_TPR_SHIFT};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{
-    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, SEG_FS, SEG_GS, Seg, TLB_ENTRIES_PER_MODE,
+    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, SEG_GS, Seg, TLB_ENTRIES_PER_MODE,
     TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
@@ -1149,6 +1150,32 @@ impl JoinState {
     }
 }
 
+/// The lists a block is generated in, kept by a `Jit` handle from one block to the next: a block
+/// fills about twenty, and allocating and freeing them was a fifth of the time translation took.
+/// They are empty between blocks, so a block's code does not depend on the ones before it.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    asm: Asm,
+    plan: RegionPlan,
+    slows: Vec<Slow>,
+    smc: Vec<(Label, u32, u64, Option<PendingFlags>)>,
+    side_exits: Vec<(Label, u64, u64, u32, u32, Option<PendingFlags>)>,
+    joins: Vec<Option<(Label, u32, bool)>>,
+    internal_branches: Vec<InternalBranch>,
+    links: Vec<LinkSite>,
+    flag_record_needed: Vec<bool>,
+    slow_reloads: Vec<[Option<i32>; VECTOR_CACHE_SLOTS]>,
+}
+
+impl Scratch {
+    /// Takes back the lists of a block that is installed.
+    pub fn reclaim(&mut self, block: CompiledBlock) {
+        self.asm.code = emptied(block.code);
+        self.links = emptied(block.links);
+        self.asm.relocs = emptied(block.relocs);
+    }
+}
+
 pub(crate) struct Gen<'a> {
     pub a: Asm,
     addrs: &'a Addrs,
@@ -1282,10 +1309,6 @@ fn opcode_register(insn: &Insn) -> u8 {
     (insn.op as u8 & OPCODE_REG_MASK) | ((insn.rex & GUEST_REX_B) << REX_B_REG_SHIFT)
 }
 
-fn has_fs_gs_override(insn: &Insn) -> bool {
-    matches!(insn.seg as usize, SEG_FS | SEG_GS)
-}
-
 /// Memory slot of a guest register that is not pinned, or of its bits 15:8 for ah/ch/dh/bh.
 /// Block code goes through `read_reg`/`write_reg` instead; the slot of a pinned register is
 /// stale while a block runs.
@@ -1298,17 +1321,38 @@ fn register_slot(reg: u8, high: bool) -> Mem {
 }
 
 impl<'a> Gen<'a> {
+    #[cfg(test)]
     pub fn new(base: u64, addrs: &'a Addrs, insns: &'a [Insn]) -> Self {
+        Gen::reusing(base, addrs, insns, Scratch::default())
+    }
+
+    /// Gives the lists back for the next block.
+    pub fn into_scratch(self) -> Scratch {
+        Scratch {
+            asm: self.a.restart(0),
+            plan: self.plan,
+            slows: emptied(self.slows),
+            smc: emptied(self.smc),
+            side_exits: emptied(self.side_exits),
+            joins: emptied(self.joins),
+            internal_branches: emptied(self.internal_branches),
+            links: emptied(self.links),
+            flag_record_needed: emptied(self.flag_record_needed),
+            slow_reloads: emptied(self.slow_reloads),
+        }
+    }
+
+    pub fn reusing(base: u64, addrs: &'a Addrs, insns: &'a [Insn], scratch: Scratch) -> Self {
         Gen {
-            a: Asm::new(base),
+            a: scratch.asm.restart(base),
             addrs,
             insns,
-            slows: Vec::new(),
-            smc: Vec::new(),
-            side_exits: Vec::new(),
-            plan: RegionPlan::default(),
-            joins: Vec::new(),
-            internal_branches: Vec::new(),
+            slows: scratch.slows,
+            smc: scratch.smc,
+            side_exits: scratch.side_exits,
+            plan: scratch.plan,
+            joins: scratch.joins,
+            internal_branches: scratch.internal_branches,
             calls_before_instruction: 0,
             live: false,
             sse_gated: false,
@@ -1320,14 +1364,14 @@ impl<'a> Gen<'a> {
             entry_rip: 0,
             body_offset: 0,
             link_entry_miss: None,
-            links: Vec::new(),
+            links: scratch.links,
             resolve: &|_| None,
             ordered_memory: false,
-            flag_record_needed: flag_record_needed(insns),
+            flag_record_needed: flag_record_needed(insns, scratch.flag_record_needed),
             skip_flag_record: false,
             flag_records_skipped: 0,
             calls: 0,
-            slow_reloads: Vec::new(),
+            slow_reloads: scratch.slow_reloads,
             vector_cache: VectorCache::default(),
             uses_vector_cache: false,
             wide: false,
@@ -1347,8 +1391,7 @@ impl<'a> Gen<'a> {
 
     /// Calls a Rust helper through the `pinned_call` stub, which stores the pinned guest
     /// registers to `Cpu` first and loads them back after it: the helper may read them (the
-    /// interpreter), or change them (a slow-path access whose nested page fault is a #VMEXIT
-    /// that replaces rsp and rax, `cpu/svm.rs`).
+    /// interpreter), or change them.
     fn call(&mut self, addr: u64) {
         self.call_with(addr, true);
     }
@@ -1391,6 +1434,7 @@ impl<'a> Gen<'a> {
         let Some(pending) = self.pending_flags.take() else {
             return;
         };
+        let outer = self.a.enter_role(Role::FlagRecord);
         self.a.st_imm16(
             mem(CPU, LAZY_OP),
             (pending.lazy_op as u32 | (pending.size as u32) << LAZY_SIZE_SHIFT) as u16,
@@ -1422,6 +1466,7 @@ impl<'a> Gen<'a> {
             }
         };
         self.a.st(mem(CPU, LAZY_SRC), source, 8);
+        self.a.leave_role(outer);
     }
 
     /// Stores the deferred flag record if it names pinned host register `host`, which is about
@@ -1438,12 +1483,14 @@ impl<'a> Gen<'a> {
     /// Loads the slots of `reload` from `Cpu`, after a call that clobbered them (`VectorCache`).
     /// Leaves host flags alone.
     fn reload_vector_cache(&mut self, reload: [Option<i32>; VECTOR_CACHE_SLOTS]) {
+        let outer = self.a.enter_role(Role::VectorMove);
         for (slot, offset) in reload.into_iter().enumerate() {
             if let Some(offset) = offset {
                 self.a
                     .xmm_ld(VECTOR_CACHE_FIRST + slot as u8, mem(CPU, offset));
             }
         }
+        self.a.leave_role(outer);
     }
 
     /// Host xmm register `x` = the guest lane at `Cpu` offset `offset`, from its slot or from
@@ -1498,29 +1545,35 @@ impl<'a> Gen<'a> {
     /// `x = s` for a 128-bit lane: movdqa, or VEX.128 vmovdqu inside a wide instruction (which
     /// also clears the upper half of `x`'s ymm: nothing keeps anything there).
     fn lane_copy(&mut self, x: u8, s: u8) {
+        let outer = self.a.enter_role(Role::VectorMove);
         if self.wide {
             self.a.vex_rr(VEX_MOVDQU_LOAD, false, x, 0, s);
         } else {
             self.a.xmm_op(OPCODE_MOVDQA, x, s);
         }
+        self.a.leave_role(outer);
     }
 
     /// `lane_copy` from memory.
     fn lane_load(&mut self, x: u8, m: Mem) {
+        let outer = self.a.enter_role(Role::VectorMove);
         if self.wide {
             self.a.vex_rm(VEX_MOVDQU_LOAD, false, x, 0, m);
         } else {
             self.a.xmm_ld(x, m);
         }
+        self.a.leave_role(outer);
     }
 
     /// `lane_copy` to memory.
     fn lane_store(&mut self, m: Mem, x: u8) {
+        let outer = self.a.enter_role(Role::VectorMove);
         if self.wide {
             self.a.vex_rm(VEX_MOVDQU_STORE, false, x, 0, m);
         } else {
             self.a.xmm_st(m, x);
         }
+        self.a.leave_role(outer);
     }
 
     /// Whether an instruction over `lanes` 128-bit lanes may run a pair of them at a time
@@ -1738,9 +1791,11 @@ impl<'a> Gen<'a> {
 
     /// Leave the block normally having retired `retired` instructions.
     fn exit_ok(&mut self, retired: u32) {
+        let outer = self.a.enter_role(Role::Exit);
         self.flush_flags();
         self.a.mov_imm(ACC, (retired as u64) << EXIT_COUNT_SHIFT);
         self.a.jmp_abs(self.addrs.exit_ok);
+        self.a.leave_role(outer);
     }
 
     /// Ends the block by continuing at the guest address in `OPERAND` (rcx), with `retired`
@@ -1756,10 +1811,12 @@ impl<'a> Gen<'a> {
 
     /// `chain_exit`; with a fixed `target` the exit also gets a link slot (`link_slot`).
     fn chain_exit_to(&mut self, retired: u32, target: Option<u64>) {
+        let outer = self.a.enter_role(Role::Exit);
         self.flush_flags();
         if self.addrs.chain == 0 {
             self.a.st(mem(CPU, RIP), OPERAND, 8);
             self.exit_ok(retired);
+            self.a.leave_role(outer);
             return;
         }
         let owed = retired - self.prepaid_insns;
@@ -1782,6 +1839,7 @@ impl<'a> Gen<'a> {
             Some(_) => Transition::StubCrossPage,
         });
         self.a.jmp_abs(self.addrs.chain);
+        self.a.leave_role(outer);
     }
 
     /// One more of `kind` (`jit::transitions`), with the `jit-stats` feature; nothing without.
@@ -1886,6 +1944,7 @@ impl<'a> Gen<'a> {
     /// The checks `chain_stub` does before it jumps into a block, for a block reached by a direct
     /// link: see `emit.rs`.
     fn link_entry(&mut self) {
+        let outer = self.a.enter_role(Role::Exit);
         let miss = self.a.label();
         self.a.ld(ACC, mem(CPU, ICOUNT));
         self.a.ld(SCRATCH_A, mem(CPU, NEXT_EVENT));
@@ -1894,26 +1953,32 @@ impl<'a> Gen<'a> {
         self.a.cmp_m8_imm(mem(CPU, BLOCK_EXIT_REQUESTED), 0);
         self.a.jcc(NE, miss);
         self.link_entry_miss = Some(miss);
+        self.a.leave_role(outer);
     }
 
     /// `chain_exit` to a fixed guest address.
     fn chain_to(&mut self, rip: u64, retired: u32) {
+        let outer = self.a.enter_role(Role::Exit);
         self.rip_to(OPERAND, rip);
         self.chain_exit_to(retired, Some(rip));
+        self.a.leave_role(outer);
     }
 
     /// Leave the block because the status in rax is non-zero; the epilogue wants the failing
     /// instruction's block index in rcx.
     fn fail_exit(&mut self, insn_index: u32) {
+        let outer = self.a.enter_role(Role::Exit);
         self.flush_flags();
         self.a.mov_imm(OPERAND, insn_index as u64);
         self.a.jmp_abs(self.addrs.exit_fail);
+        self.a.leave_role(outer);
     }
 
     /// Run instruction `insn_index` through the interpreter. `terminal` ends the block after it.
     fn helper(&mut self, insn_index: usize, rip: u64, terminal: bool) {
         let insn = &self.insns[insn_index] as *const Insn as u64;
         self.prepay(insn_index);
+        let outer = self.a.enter_role(Role::Interpreter);
         self.a.mov_rr(ARGS[0], CPU, true);
         self.a
             .mov_imm64_relocated(ARGS[1], insn, RelocTarget::Insn(insn_index as u32));
@@ -1924,6 +1989,7 @@ impl<'a> Gen<'a> {
         self.a.jcc(E, ok);
         self.fail_exit(insn_index as u32);
         self.a.bind(ok);
+        self.a.leave_role(outer);
         if terminal && chains_after(&self.insns[insn_index]) {
             // The instruction may have changed the privilege level, which picks the TLB half.
             self.a.ld(TLB_BASE, mem(CPU, TLB_ACTIVE_BASE));
@@ -1938,6 +2004,7 @@ impl<'a> Gen<'a> {
     /// Adds the instructions before `insn_index` to `Cpu::icount` ahead of something that reads
     /// the clock in the middle of the block (an interpreter helper, rdtsc).
     fn prepay(&mut self, insn_index: usize) {
+        let outer = self.a.enter_role(Role::Exit);
         // The run loop already counted one instruction for the block. The interpreter may read
         // guest time (rdtsc, port I/O, a device load), which derives from `icount`, so add the
         // ones before this now and tell `step_block` through `prepaid_icount` not to count them
@@ -1953,6 +2020,7 @@ impl<'a> Gen<'a> {
             self.a.st(mem(CPU, PREPAID_ICOUNT), SCRATCH_D, 8);
             self.prepaid_insns = insn_index as u32;
         }
+        self.a.leave_role(outer);
     }
 
     /// `prepay` for an out-of-line path entered with `prepaid_insns` already paid: charges the
@@ -1974,6 +2042,7 @@ impl<'a> Gen<'a> {
     /// Guest linear address of `insn`'s memory operand into `ADDR`. Only lea and moves here: the
     /// effective address must not disturb live host flags.
     fn ea(&mut self, insn: &Insn, next: u64) {
+        let outer = self.a.enter_role(Role::Address);
         let disp = insn.disp as i32;
         if insn.rip_rel {
             self.rip_to(ADDR, next.wrapping_add(insn.disp as u64));
@@ -2009,18 +2078,21 @@ impl<'a> Gen<'a> {
             self.a.mov_imm(ADDR, insn.disp as u64);
         }
         // In 64-bit mode only the FS and GS bases apply; other overrides are ignored.
-        if has_fs_gs_override(insn) {
+        if has_segment_base(insn) {
             self.a
                 .ld(SCRATCH_A, mem(CPU, SEG_BASE + SEG_SIZE * insn.seg as i32));
             self.a.lea(ADDR, mem_idx(ADDR, SCRATCH_A, 0, 0));
         }
+        self.a.leave_role(outer);
     }
 
     /// Inline mirror of the fast path in `Cpu::mem_read`/`mem_write`. Jumps to `slow` on a miss;
     /// on a hit falls through with `SCRATCH_A` pointing at the TLB entry. Clobbers host flags.
     /// `kind` is `TLB_TAG_READ` or `TLB_TAG_WRITE`.
     fn tlb_probe(&mut self, size: u8, kind: i32, slow: Label) {
+        let outer = self.a.enter_role(Role::Probe);
         self.tlb_probe_tagged(size, kind, slow, 0);
+        self.a.leave_role(outer);
     }
 
     /// `tlb_probe` for a store whose tag is the page plus `tag_bits` (`TLB_TAG_SHADOW_STACK`).
@@ -2081,9 +2153,11 @@ impl<'a> Gen<'a> {
     ) {
         let slow = self.a.label();
         let resume = self.a.label();
+        let outer = self.a.enter_role(Role::Probe);
         self.tlb_probe(size, TLB_TAG_READ, slow);
         // The addend turns a guest linear address into a host pointer: host = la + addend.
         self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
+        self.a.leave_role(outer);
         self.a
             .ld_ext(dst, mem_idx(ADDR, SCRATCH_B, 0, 0), size, signed);
         self.a.bind(resume);
@@ -2122,8 +2196,10 @@ impl<'a> Gen<'a> {
     fn store_access(&mut self, size: u8, insn_index: u32, rip: u64, stack: bool, preserve: bool) {
         let slow = self.a.label();
         let resume = self.a.label();
+        let outer = self.a.enter_role(Role::Probe);
         self.tlb_probe(size, TLB_TAG_WRITE, slow);
         self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
+        self.a.leave_role(outer);
         self.a.st(mem_idx(ADDR, SCRATCH_B, 0, 0), VALUE, size);
         self.a.bind(resume);
         self.slows.push(Slow {
@@ -2145,32 +2221,74 @@ impl<'a> Gen<'a> {
     /// fallback are explained at `shadow_stack_push` in `emit.rs`. Emit after the ordinary push's
     /// store and before rsp is written. Keeps `ADDR` (through `SCRATCH_D`).
     fn shadow_stack_push(&mut self, return_rip: u64, insn_index: u32, rip: u64) {
+        let outer = self.a.enter_role(Role::ShadowStack);
         let skip = self.a.label();
         let fallback = self.shadow_stack_fallback(insn_index, rip);
         self.a.cmp_m8_imm(mem(CPU, SHADOW_STACK_ON), 0);
         self.a.jcc(E, skip);
+        let arm = self.a.count_arm("shadow stack");
         // The ordinary push's slow path clobbers `VALUE`.
-        self.rip_to(VALUE, return_rip);
         self.a.mov_rr(SCRATCH_D, ADDR, true);
+        self.shadow_stack_entry(return_rip, fallback);
+        self.a.st(mem(CPU, SSP), ADDR, 8);
+        self.a.mov_rr(ADDR, SCRATCH_D, true);
+        self.a.bind(skip);
+        self.a.resume_count(arm);
+        self.a.leave_role(outer);
+        self.live = false;
+    }
+
+    /// Stores `return_rip` in the shadow-stack entry below SSP, and leaves SSP alone. The entry's
+    /// address goes to `ADDR`, the return address to `VALUE`.
+    fn shadow_stack_entry(&mut self, return_rip: u64, fallback: Label) {
+        self.rip_to(VALUE, return_rip);
         self.a.ld(ADDR, mem(CPU, SSP));
         self.a.lea(ADDR, mem(ADDR, -SHADOW_STACK_ENTRY));
         self.tlb_probe_tagged(8, TLB_TAG_WRITE, fallback, TLB_TAG_SHADOW_STACK);
         self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
         self.a.st(mem_idx(ADDR, SCRATCH_B, 0, 0), VALUE, 8);
-        self.a.st(mem(CPU, SSP), ADDR, 8);
-        self.a.mov_rr(ADDR, SCRATCH_D, true);
-        self.a.bind(skip);
+    }
+
+    /// Both pushes of a near call that read its target from memory, up to the write of rsp, whose
+    /// value it leaves in `ADDR`; see `push_past_operand` in `emit.rs`. The store is emitted twice
+    /// so that code without a shadow stack still pays for one test.
+    fn push_past_operand(&mut self, return_rip: u64, insn_index: u32, rip: u64) {
+        let (plain, done) = (self.a.label(), self.a.label());
+        let fallback = self.shadow_stack_fallback(insn_index, rip);
+        self.a.cmp_m8_imm(mem(CPU, SHADOW_STACK_ON), 0);
+        self.a.jcc(E, plain);
+        let arm = self.a.count_arm("shadow stack");
+        self.shadow_stack_entry(return_rip, fallback);
+        self.store_return_address(return_rip, insn_index, rip);
+        self.a.ld(SCRATCH_A, mem(CPU, SSP));
+        self.a.lea(SCRATCH_A, mem(SCRATCH_A, -SHADOW_STACK_ENTRY));
+        self.a.st(mem(CPU, SSP), SCRATCH_A, 8);
+        self.a.jmp(done);
+        self.a.resume_count(arm);
+        self.a.bind(plain);
+        self.store_return_address(return_rip, insn_index, rip);
+        self.a.bind(done);
         self.live = false;
+    }
+
+    /// A near call's ordinary push, up to the write of rsp, whose value it leaves in `ADDR`.
+    fn store_return_address(&mut self, return_rip: u64, insn_index: u32, rip: u64) {
+        self.ld_gpr(ADDR, GUEST_RSP);
+        self.a.lea(ADDR, mem(ADDR, -PUSH_POP_SIZE));
+        self.rip_to(VALUE, return_rip);
+        self.stack_store(insn_index, rip);
     }
 
     /// The shadow-stack half of a near `ret` whose target is in `VALUE`: pops the shadow stack's
     /// copy and compares, leaving a mismatch (#CP) to the interpreter like a TLB miss. Keeps
     /// `ADDR` and `VALUE`.
     fn shadow_stack_pop(&mut self, insn_index: u32, rip: u64) {
+        let outer = self.a.enter_role(Role::ShadowStack);
         let skip = self.a.label();
         let fallback = self.shadow_stack_fallback(insn_index, rip);
         self.a.cmp_m8_imm(mem(CPU, SHADOW_STACK_ON), 0);
         self.a.jcc(E, skip);
+        let arm = self.a.count_arm("shadow stack");
         self.a.mov_rr(SCRATCH_D, ADDR, true);
         self.a.ld(ADDR, mem(CPU, SSP));
         self.tlb_probe_tagged(8, TLB_TAG_WRITE, fallback, TLB_TAG_SHADOW_STACK);
@@ -2182,6 +2300,8 @@ impl<'a> Gen<'a> {
         self.a.st(mem(CPU, SSP), ADDR, 8);
         self.a.mov_rr(ADDR, SCRATCH_D, true);
         self.a.bind(skip);
+        self.a.resume_count(arm);
+        self.a.leave_role(outer);
         self.live = false;
     }
 
@@ -2204,11 +2324,13 @@ impl<'a> Gen<'a> {
     /// After a store: if it invalidated translated code (`Cpu::code_written` sets
     /// `block_exit_requested`), leave the block so the rest of it does not run from stale code.
     fn smc_check(&mut self, insn_index: u32, next: u64) {
+        let outer = self.a.enter_role(Role::CodeCheck);
         let exit = self.a.label();
         self.a.cmp_m8_imm(mem(CPU, BLOCK_EXIT_REQUESTED), 0);
         self.a.jcc(NE, exit);
         self.smc.push((exit, insn_index, next, self.pending_flags));
         self.live = false;
+        self.a.leave_role(outer);
     }
 
     /// Emit everything deferred out of line, then resolve labels. Must be the last thing emitted
@@ -2222,8 +2344,10 @@ impl<'a> Gen<'a> {
     /// access.
     fn emit_slows(&mut self) {
         // Only `lea` and moves: the join may expect the host flags as the branch left them.
-        for branch in core::mem::take(&mut self.internal_branches) {
+        let mut internal_branches = core::mem::take(&mut self.internal_branches);
+        for branch in internal_branches.drain(..) {
             self.a.bind(branch.label);
+            self.a.count_from(None, "internal branch");
             let (join, join_prepaid, keeps_record) =
                 self.joins[branch.target].expect("a join after its branch");
             if !keeps_record {
@@ -2249,41 +2373,48 @@ impl<'a> Gen<'a> {
             }
             self.a.jmp(join);
         }
-        let side_exits = core::mem::take(&mut self.side_exits);
+        self.internal_branches = internal_branches;
+        let mut side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
-        for (label, target, next, retired, prepaid, flags) in side_exits {
+        for (label, target, next, retired, prepaid, flags) in side_exits.drain(..) {
             self.a.bind(label);
+            self.a.count_from(None, "side exit");
             self.pending_flags = flags;
             // Pay as the branch would have: helpers after it may have prepaid more.
             self.prepaid_insns = prepaid;
             self.count_exit(ExitSource::Branch, next, target);
             self.chain_to(target, retired);
         }
+        self.side_exits = side_exits;
         self.prepaid_insns = prepaid_at_end;
-        let smc = core::mem::take(&mut self.smc);
-        for (label, insn_index, next, flags) in smc {
+        let mut smc = core::mem::take(&mut self.smc);
+        for (label, insn_index, next, flags) in smc.drain(..) {
             self.a.bind(label);
+            self.a.count_from(None, "code-check exit");
             self.pending_flags = flags;
             self.set_rip(next);
             self.exit_ok(insn_index + 1);
         }
+        self.smc = smc;
         // The block's own exits stored whatever was pending at its end.
         self.pending_flags = None;
         if let Some(miss) = self.link_entry_miss.take() {
             // Give back the pre-charge and return to the run loop at this block's first
             // instruction, as the stub's miss path does.
             self.a.bind(miss);
+            self.a.count_from(None, "link entry miss");
             self.a.ld(ACC, mem(CPU, ICOUNT));
             self.a.alu_ri(SUB, ACC, 1, true);
             self.a.st(mem(CPU, ICOUNT), ACC, 8);
             self.set_rip(self.entry_rip);
             self.exit_ok(1);
         }
-        let slows = core::mem::take(&mut self.slows);
+        let mut slows = core::mem::take(&mut self.slows);
         let reloads = core::mem::take(&mut self.slow_reloads);
-        for (index, slow) in slows.into_iter().enumerate() {
+        for (index, slow) in slows.drain(..).enumerate() {
             let reload = reloads.get(index).copied().unwrap_or_default();
             self.a.bind(slow.slow);
+            self.a.count_from(None, "slow path");
             // Stored before anything can fault or read it; the inline code it resumes still
             // has it pending, which costs one more store at worst.
             self.pending_flags = slow.flags;
@@ -2407,6 +2538,9 @@ impl<'a> Gen<'a> {
             self.a.bind(fail);
             self.fail_exit(slow.insn_index);
         }
+        self.slows = slows;
+        self.slow_reloads = reloads;
+        self.a.count_end();
         self.a.finish();
     }
 
@@ -2419,6 +2553,7 @@ impl<'a> Gen<'a> {
     /// consumer). Does not touch host flags, and does not claim they are live: see
     /// `store_lazy_op`.
     fn store_lazy(&mut self, op: LazyFlagsOp, size: u8) {
+        let outer = self.a.enter_role(Role::FlagRecord);
         // A deferred record of an earlier instruction is replaced as a whole.
         self.pending_flags = None;
         self.a.st_imm16(
@@ -2427,6 +2562,7 @@ impl<'a> Gen<'a> {
         );
         self.a.st(mem(CPU, LAZY_DST), ACC, 8);
         self.a.st(mem(CPU, LAZY_SRC), OPERAND, 8);
+        self.a.leave_role(outer);
     }
 
     /// `store_lazy` for an instruction whose result the host flags also mirror. `stored` says the
@@ -2487,6 +2623,7 @@ impl<'a> Gen<'a> {
 
     /// `read_reg`, sign-extending when `signed`.
     fn read_reg_extended(&mut self, rd: u8, reg: u8, high: bool, size: u8, signed: bool) {
+        let outer = self.a.enter_role(Role::Registers);
         match pinned_host(reg) {
             Some(host) if high => {
                 self.a.st(mem(RSP, HIGH_BYTE_SLOT), host, 8);
@@ -2496,6 +2633,7 @@ impl<'a> Gen<'a> {
             Some(host) => self.a.ext_rr(rd, host, size, signed),
             None => self.a.ld_ext(rd, register_slot(reg, high), size, signed),
         }
+        self.a.leave_role(outer);
     }
 
     /// Writes the low `size` bytes of `rs` to guest register `reg`: byte and word operands are
@@ -2505,6 +2643,7 @@ impl<'a> Gen<'a> {
         if let Some(host) = pinned_host(reg) {
             self.flush_flags_reading(host);
         }
+        let outer = self.a.enter_role(Role::Registers);
         match pinned_host(reg) {
             Some(host) if high => {
                 self.a.st(mem(RSP, HIGH_BYTE_SLOT), host, 8);
@@ -2524,6 +2663,7 @@ impl<'a> Gen<'a> {
                 if size >= 4 { 8 } else { size },
             ),
         }
+        self.a.leave_role(outer);
     }
 
     /// Loads the `size`-byte operand `dst` names into `rd`, zero-extended.
@@ -2708,6 +2848,7 @@ impl<'a> Gen<'a> {
     /// they are live, otherwise from `helper_cond` over the lazy flags (which leaves the host
     /// flags dead). `rd` must not be a register the helper call uses for arguments.
     fn condition_to_register(&mut self, cc: u8, rd: u8) {
+        let outer = self.a.enter_role(Role::FlagRead);
         if !self.live {
             self.flush_flags();
         }
@@ -2740,6 +2881,7 @@ impl<'a> Gen<'a> {
             self.a.mov_rr(rd, ACC, true);
             self.a.bind(done);
         }
+        self.a.leave_role(outer);
     }
 
     /// `inc`/`dec` of a register or memory operand. x86 leaves CF alone, so the lazy flags carry
@@ -3909,6 +4051,7 @@ impl<'a> Gen<'a> {
     /// already do (`lazy_op` is `Eflags`, 0, as after the previous adcx). Clobbers every
     /// caller-saved register and the host flags.
     fn materialize_flags(&mut self) {
+        let outer = self.a.enter_role(Role::FlagRead);
         self.flush_flags();
         let done = self.a.label();
         self.a
@@ -3919,6 +4062,7 @@ impl<'a> Gen<'a> {
         self.call_pure(self.addrs.materialize_flags);
         self.a.bind(done);
         self.live = false;
+        self.a.leave_role(outer);
     }
 
     /// adcx (`overflow` false) and adox: ModRM.reg += r/m + CF (OF), and only that flag takes
@@ -4352,6 +4496,7 @@ impl<'a> Gen<'a> {
     /// before it, so a counted loop such as AES-NI's `aesenc; dec; jnz`, whose vector work
     /// clobbers the host flags, would otherwise ask `helper_cond` for CF on every round.
     fn carry_from_simple_record(&mut self, rd: u8, not_simple: Label) {
+        let outer = self.a.enter_role(Role::FlagRead);
         const _: () = assert!(
             LazyFlagsOp::Dec as u8 == LazyFlagsOp::Inc as u8 + 1
                 && LazyFlagsOp::SzpCfOf as u8 == LazyFlagsOp::Inc as u8 + 2
@@ -4372,6 +4517,7 @@ impl<'a> Gen<'a> {
         self.a.ld(rd, mem(CPU, LAZY_SRC));
         self.a.alu_ri(AND, rd, 1, false);
         self.a.bind(done);
+        self.a.leave_role(outer);
     }
 
     /// What `helper_set_rotate_flags` does with the CF/OF bits in `OPERAND` (`CF_OF_MASK`),
@@ -4505,6 +4651,7 @@ impl<'a> Gen<'a> {
         if self.live {
             self.a.jcc(cc & 15, taken);
         } else {
+            let outer = self.a.enter_role(Role::FlagRead);
             self.count_transition(Transition::LazyCondition);
             let resume = self.a.label();
             let generic = self.a.label();
@@ -4529,6 +4676,7 @@ impl<'a> Gen<'a> {
             self.a.test_rr(ACC, ACC, true);
             self.a.jcc(NE, taken);
             self.a.bind(resume);
+            self.a.leave_role(outer);
         }
         self.branch_exits(taken, target, next, retired, last);
     }
@@ -4567,6 +4715,7 @@ impl<'a> Gen<'a> {
         self.count_exit(ExitSource::FallThrough, next, next);
         self.chain_to(next, retired);
         self.a.bind(taken);
+        self.a.count_from(None, "taken exit");
         self.count_exit(ExitSource::Branch, next, target);
         self.chain_to(target, retired);
     }
@@ -4772,7 +4921,8 @@ impl<'a> Gen<'a> {
             0x1c7 if is_mem && insn.reg & 7 == 1 && osz == 8 && !insn.addr32 => {
                 store = self.cmpxchg16b(&insn, next, insn_index, rip);
             }
-            // add/or/adc/sbb/and/sub/xor/cmp and test (`lower::Lowering::Alu`)
+            // add/or/adc/sbb/and/sub/xor/cmp and test (`Lowering::Alu`), 8- and
+            // 16-bit mul and imul (`Lowering::NarrowMultiply`)
             _ if Lowering::of(&insn).is_some() => {
                 let Some(stored) = lower::emit(self, &insn, next, insn_index, rip) else {
                     return false;
@@ -5134,11 +5284,12 @@ impl<'a> Gen<'a> {
                         // The target is read before the push, so `call [rsp + n]` sees the old
                         // rsp. It waits in the frame across the push's slow path.
                         self.a.st(mem(RSP, KEPT_SLOT), VALUE, 8);
-                        self.ld_gpr(ADDR, GUEST_RSP);
-                        self.a.lea(ADDR, mem(ADDR, -PUSH_POP_SIZE));
-                        self.rip_to(VALUE, next);
-                        self.stack_store(insn_index, rip);
-                        self.shadow_stack_push(next, insn_index, rip);
+                        if insn.is_call_through_memory() {
+                            self.push_past_operand(next, insn_index, rip);
+                        } else {
+                            self.store_return_address(next, insn_index, rip);
+                            self.shadow_stack_push(next, insn_index, rip);
+                        }
                         self.st_gpr(GUEST_RSP, ADDR);
                         self.a.ld(OPERAND, mem(RSP, KEPT_SLOT));
                         self.chain_exit(retired);
@@ -5190,7 +5341,7 @@ impl<'a> Gen<'a> {
             }
             // lea; `ea` would add a segment base, which lea must not
             0x8d if wide && is_mem => {
-                if has_fs_gs_override(&insn) {
+                if has_segment_base(&insn) {
                     return false;
                 }
                 self.ea(&insn, next);
@@ -5398,10 +5549,7 @@ impl<'a> Gen<'a> {
             // call rel32. The block ends here, so no `smc_check` is needed after the push: the
             // chain stub looks at `block_exit_requested` itself.
             0xe8 => {
-                self.ld_gpr(ADDR, GUEST_RSP);
-                self.a.lea(ADDR, mem(ADDR, -PUSH_POP_SIZE));
-                self.rip_to(VALUE, next);
-                self.stack_store(insn_index, rip);
+                self.store_return_address(next, insn_index, rip);
                 // `call` to the next instruction (getting rip) leaves the shadow stack alone.
                 if insn.imm != 0 {
                     self.shadow_stack_push(next, insn_index, rip);
@@ -8701,8 +8849,10 @@ impl<'a> Gen<'a> {
     pub fn compile(&mut self, rips: &[u64], end_rip: u64) {
         let count = self.insns.len();
         self.entry_rip = rips[0];
-        self.plan = RegionPlan::of(self.insns, rips);
-        self.joins = vec![None; count];
+        self.plan.set(self.insns, rips);
+        self.joins.resize(count, None);
+        self.a.expect_instructions(count);
+        self.a.count_from(None, "link entry");
         if self.addrs.chain != 0 {
             self.link_entry();
         }
@@ -8713,6 +8863,7 @@ impl<'a> Gen<'a> {
             if self.plan.joins[index] {
                 self.enter_join(index);
             }
+            self.a.count_from(Some(index), "");
             let terminal = ends_block(&self.insns[index]);
             if !keeps_pending_flags(&self.insns[index]) {
                 self.flush_flags();
@@ -8763,7 +8914,7 @@ impl<'a> Gen<'a> {
 impl Lower for Gen<'_> {
     fn accepts(&self, lowering: &Lowering) -> bool {
         match lowering {
-            Lowering::Alu(_) => true,
+            Lowering::Alu(_) | Lowering::NarrowMultiply(_) => true,
         }
     }
 
@@ -8771,6 +8922,57 @@ impl Lower for Gen<'_> {
         Gen::alu(
             self, insn, alu.op, alu.dst, alu.src, alu.size, next, index, rip,
         )
+    }
+
+    fn narrow_multiply(
+        &mut self,
+        insn: &Insn,
+        multiply: NarrowMultiply,
+        next: u64,
+        index: u32,
+        rip: u64,
+    ) {
+        let NarrowMultiply { size, signed, .. } = multiply;
+        let bits = 8 * size;
+        let (factor, other, overflow) = (ACC, OPERAND, SCRATCH_C);
+        match multiply.factor {
+            Src::Reg(reg, high) => self.read_reg_extended(factor, reg, high, size, signed),
+            _ => {
+                self.ea(insn, next);
+                self.mem_load(factor, size, signed, index, rip);
+            }
+        }
+        match multiply.other {
+            Src::Reg(reg, high) => self.read_reg_extended(other, reg, high, size, signed),
+            Src::Imm(value) => self.a.mov_imm(other, value),
+            Src::Mem => unreachable!("only the first factor is in memory"),
+        }
+        self.a.imul_rr(factor, other, false);
+        // These flags replace a deferred record whole.
+        self.pending_flags = None;
+        match (multiply.product, size) {
+            (Product::Low(reg), _) => self.write_reg(reg, false, size, factor),
+            // AX is written as one word: AL and AH of the product are where they belong.
+            (Product::Accumulator, 1) => self.write_reg(GUEST_RAX, false, 2, factor),
+            (Product::Accumulator, _) => {
+                self.write_reg(GUEST_RAX, false, 2, factor);
+                self.a.mov_rr(other, factor, false);
+                self.a.shift_ri(SHR, other, bits, false);
+                self.write_reg(GUEST_RDX, false, 2, other);
+            }
+        }
+        self.live = false;
+        if flags_dead_after(self.insns, index as usize) {
+            return;
+        }
+        // CF = OF = the product is not its own low half extended.
+        self.a.ext_rr(other, factor, size, signed);
+        self.a.alu_rr(CMP, other, factor, false);
+        self.a.setcc(NE, overflow);
+        self.a.ext_rr(overflow, overflow, 1, false);
+        self.a.mov_imm(OPERAND, IMUL_OVERFLOW_FLAGS as u64);
+        self.a.imul_rr(OPERAND, overflow, false);
+        self.store_lazy(LazyFlagsOp::SzpCfOf, size);
     }
 }
 

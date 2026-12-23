@@ -267,7 +267,11 @@ impl UsbDevice {
 
     fn control_out(&mut self, data: &[u8]) -> Handshake {
         match &mut self.control {
-            ControlStage::DataOut { received, .. } => {
+            ControlStage::DataOut { setup, received } => {
+                if received.len() + data.len() > setup.length as usize {
+                    self.control = ControlStage::Stalled;
+                    return Handshake::Stall;
+                }
                 received.extend_from_slice(data);
                 Handshake::Ack(data.to_vec())
             }

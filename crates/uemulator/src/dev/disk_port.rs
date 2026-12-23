@@ -22,13 +22,46 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 /// the worker instead, so a guest cannot make the host hold a copy of every ring's worth of
 /// maximal writes.
 const MAX_QUEUED_BYTES: usize = 64 << 20;
+/// The same for jobs without data: nothing else bounds the flushes of a guest that reuses its
+/// descriptors without waiting for the completions.
+const MAX_QUEUED_JOBS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiskOperation {
     /// Fills `DiskJob::data`.
     Read,
     Write,
+    /// A write that is durable when it completes: NVMe's Force Unit Access.
+    DurableWrite,
     Flush,
+}
+
+impl DiskOperation {
+    /// Fills `data` for a read, stores it for a write.
+    pub fn run(
+        self,
+        backend: &mut dyn BlockBackend,
+        offset: u64,
+        data: &mut [u8],
+    ) -> crate::disk::io::Result<()> {
+        match self {
+            DiskOperation::Read => backend.read_at(offset, data),
+            DiskOperation::Write => backend.write_at(offset, data),
+            DiskOperation::DurableWrite => {
+                backend.write_at(offset, data)?;
+                backend.flush()
+            }
+            DiskOperation::Flush => backend.flush(),
+        }
+    }
+
+    pub fn is_write(self) -> bool {
+        matches!(self, DiskOperation::Write | DiskOperation::DurableWrite)
+    }
+
+    fn flushes(self) -> bool {
+        matches!(self, DiskOperation::Flush | DiskOperation::DurableWrite)
+    }
 }
 
 /// One request, from the controller to the worker and back. `request` is what the controller
@@ -53,12 +86,10 @@ impl<T> DiskJob<T> {
     }
 
     fn run(&mut self, disk: &mut Disk) {
-        self.succeeded = match self.operation {
-            DiskOperation::Read => disk.backend.read_at(self.offset, &mut self.data),
-            DiskOperation::Write => disk.backend.write_at(self.offset, &self.data),
-            DiskOperation::Flush => disk.backend.flush(),
-        }
-        .is_ok();
+        self.succeeded = self
+            .operation
+            .run(disk.backend.as_mut(), self.offset, &mut self.data)
+            .is_ok();
     }
 }
 
@@ -147,10 +178,12 @@ impl<T: Send + 'static> DiskPort<T> {
             return false;
         }
         self.collect();
-        if operation != DiskOperation::Flush && self.outstanding == 0 {
+        if !operation.flushes() && self.outstanding == 0 {
             return false;
         }
-        if self.queued_bytes.saturating_add(bytes) > MAX_QUEUED_BYTES {
+        if self.queued_bytes.saturating_add(bytes) > MAX_QUEUED_BYTES
+            || self.outstanding + self.finished.len() >= MAX_QUEUED_JOBS
+        {
             self.settle();
             return false;
         }
@@ -221,6 +254,18 @@ impl<T: Send + 'static> DiskPort<T> {
     pub fn untake(&mut self, job: DiskJob<T>) {
         self.queued_bytes += job.data.len();
         self.finished.push_front(job);
+    }
+
+    /// Forgets the finished jobs `belongs` picks, whose completions have nobody to go to.
+    pub fn forget_finished(&mut self, belongs: impl Fn(&T) -> bool) {
+        let queued_bytes = &mut self.queued_bytes;
+        self.finished.retain(|job| {
+            let forgotten = belongs(&job.request);
+            if forgotten {
+                *queued_bytes -= job.data.len();
+            }
+            !forgotten
+        });
     }
 
     /// Waits until the worker has run everything it was given. The jobs still have to be
@@ -464,6 +509,30 @@ pub(crate) mod tests {
         );
         assert_eq!(*rig.log.lock().unwrap(), [DiskOperation::Flush]);
         assert!(rig.port.take_finished().is_some(), "still to be completed");
+    }
+
+    #[test]
+    fn a_guest_that_keeps_flushing_does_not_grow_the_queue_without_bound() {
+        const FLUSHES: usize = 5000;
+        const PLENTY: usize = 2048;
+        let mut rig = rig();
+        let mut waiting = 0;
+        for request in 0..FLUSHES {
+            rig.gate.send(()).unwrap();
+            if rig.port.wants_worker(DiskOperation::Flush, 0) {
+                rig.port.submit(DiskJob::new(
+                    DiskOperation::Flush,
+                    0,
+                    Vec::new(),
+                    request as u32,
+                ));
+                waiting += 1;
+            }
+        }
+        assert!(waiting < PLENTY, "{waiting} jobs waiting");
+        rig.port.settle();
+        let taken = core::iter::from_fn(|| rig.port.take_finished()).count();
+        assert_eq!(taken, waiting);
     }
 
     #[test]

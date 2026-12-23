@@ -34,6 +34,13 @@ use crate::cpu::{SEG_FS, SEG_GS};
 use crate::testkit::*;
 use std::collections::VecDeque;
 
+mod memory;
+#[cfg(all(target_arch = "x86_64", unix))]
+mod native;
+mod shapes;
+mod system;
+use shapes::Route;
+
 const PAGE: u64 = 4096;
 const PTE_ACCESSED: u64 = 1 << 5;
 const PTE_DIRTY: u64 = 1 << 6;
@@ -51,6 +58,8 @@ const CR4_SMAP: u64 = 1 << 21;
 /// addressing.
 const WINDOW: u64 = 0x4000_0000;
 const WINDOW_AGAIN: u64 = WINDOW + crate::cpu::TLB_ENTRIES_PER_MODE as u64 * PAGE;
+/// And a third time, with `Config::memory`: a slot has room for two pages.
+const WINDOW_THIRD: u64 = WINDOW + 2 * (WINDOW_AGAIN - WINDOW);
 const WINDOW_PAGES: u64 = 64;
 /// The physical pages the window maps, and its page table in 64-bit mode.
 const WINDOW_PHYS: u64 = 0x60_0000;
@@ -124,11 +133,24 @@ struct Config {
     uncommon: bool,
     /// Pages of the window are the local APIC, its timer counting (`Machine::arm_timer`).
     devices: bool,
+    /// Many instructions come in the runs of `shapes.rs`, and calls and jumps by its detours.
+    shapes: bool,
+    /// 32-bit code with FS and GS limits that some accesses exceed, and more accesses through
+    /// them. The other segments stay flat: with any other the JIT runs nothing.
+    segments: bool,
+    /// Interrupts, system calls, privileged instructions and pages that change (`system.rs`).
+    /// 64-bit code without shadow stacks only.
+    system: bool,
+    /// Many instructions in the encodings random bits seldom make (`Generator::rare_form`).
+    rare_forms: bool,
+    /// Runs of accesses through rsp and pointers to pages that share a TLB slot, with changes to
+    /// the pages in between (`memory.rs`).
+    memory: bool,
 }
 
 /// A (configuration, seed) names a program in reports: add configurations at the end, and draw
 /// nothing more from the random numbers of the ones there are.
-const CONFIGS: [Config; 15] = {
+const CONFIGS: [Config; 32] = {
     const PLAIN: Config = Config {
         legacy: false,
         smap: false,
@@ -141,6 +163,11 @@ const CONFIGS: [Config; 15] = {
         sequences: false,
         uncommon: false,
         devices: false,
+        shapes: false,
+        segments: false,
+        system: false,
+        rare_forms: false,
+        memory: false,
     };
     [
         PLAIN,
@@ -220,6 +247,111 @@ const CONFIGS: [Config; 15] = {
             devices: true,
             ..PLAIN
         },
+        Config {
+            shapes: true,
+            ..PLAIN
+        },
+        Config {
+            shapes: true,
+            vectors: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            shapes: true,
+            vectors: true,
+            smap: true,
+            shadow_stack: true,
+            ..PLAIN
+        },
+        Config {
+            shapes: true,
+            legacy: true,
+            vectors: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            shapes: true,
+            legacy: true,
+            segments: true,
+            ..PLAIN
+        },
+        Config {
+            shapes: true,
+            vectors: true,
+            devices: true,
+            ..PLAIN
+        },
+        Config {
+            system: true,
+            ..PLAIN
+        },
+        Config {
+            system: true,
+            shapes: true,
+            user: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            system: true,
+            shapes: true,
+            smap: true,
+            ..PLAIN
+        },
+        Config {
+            rare_forms: true,
+            vectors: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            rare_forms: true,
+            shapes: true,
+            vectors: true,
+            smap: true,
+            ..PLAIN
+        },
+        Config {
+            memory: true,
+            system: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            memory: true,
+            system: true,
+            smap: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            memory: true,
+            smap: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            memory: true,
+            legacy: true,
+            vectors: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            memory: true,
+            shadow_stack: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            memory: true,
+            devices: true,
+            vectors: true,
+            ordered: true,
+            ..PLAIN
+        },
     ]
 };
 
@@ -235,8 +367,9 @@ enum Item {
         target: usize,
         near: bool,
     },
-    /// `jrcxz`/`jecxz`; becomes nothing if the target is out of its reach.
-    JumpIfCountZero {
+    /// `jrcxz`/`jecxz`, or one of the `loop`s; becomes nothing if the target is out of its reach.
+    CountBranch {
+        opcode: u8,
         target: usize,
     },
     Jmp {
@@ -252,12 +385,33 @@ enum Item {
         register: u8,
         call: bool,
     },
+    /// Loads the address of `target` into a register and gets there by `route`.
+    Detour {
+        target: usize,
+        register: u8,
+        route: Route,
+    },
     /// Stores `value` over the last bytes of item `target` (its immediate, if it has one).
     Patch {
         target: usize,
         value: u32,
         byte: bool,
         through_alias: bool,
+    },
+    /// `Patch` through rsp, which `register` keeps meanwhile.
+    StackPatch {
+        target: usize,
+        value: u32,
+        access: memory::StackAccess,
+        register: u8,
+        through_alias: bool,
+    },
+    /// Points a page of the program in the alias mapping at the original or the twin
+    /// (`system::remap_code`).
+    RemapCode {
+        page: u8,
+        twin: bool,
+        user: bool,
     },
 }
 
@@ -285,7 +439,7 @@ impl Program {
                 let target = match item {
                     Item::Jcc { target, .. }
                     | Item::Jmp { target, .. }
-                    | Item::JumpIfCountZero { target } => *target,
+                    | Item::CountBranch { target, .. } => *target,
                     _ => continue,
                 };
                 let distance = starts[target] as i64 - starts[index + 1] as i64;
@@ -314,7 +468,36 @@ impl Program {
         let absolute = |target: usize| -> u32 {
             place.map_or(0, |(_, starts, base)| (base + starts[target] as u64) as u32)
         };
+        // The address of the last `width` bytes of `target` in the mapping the code runs at, or in
+        // the other one.
+        let last_bytes = |target: usize, width: usize, through_alias: bool| -> u64 {
+            place.map_or(0, |(_, starts, base)| {
+                let here = base + starts[target + 1] as u64 - width as u64;
+                let other = if here >= CODE_ALIAS {
+                    here - CODE_ALIAS + CODE_AREA
+                } else {
+                    here - CODE_AREA + CODE_ALIAS
+                };
+                if through_alias { other } else { here }
+            })
+        };
         let with = |opcode: &[u8], tail: &[u8]| [opcode, tail].concat();
+        // `transfer` behind an instruction that loads the address of `target` into `register`.
+        let through_register = |target: usize, register: u8, transfer: &[u8]| {
+            if self.legacy {
+                // mov r32, imm32
+                let load = with(&[0xb8 | register], &absolute(target).to_le_bytes());
+                with(&load, transfer)
+            } else {
+                // lea r64, [rip + disp]
+                let displacement = relative(target) + transfer.len() as i32;
+                let load = with(
+                    &[0x48, 0x8d, register << 3 | 5],
+                    &displacement.to_le_bytes(),
+                );
+                with(&load, transfer)
+            }
+        };
         match *item {
             Item::Nothing => vec![],
             Item::Raw(ref bytes) => bytes.clone(),
@@ -329,11 +512,11 @@ impl Program {
                     vec![0x70 | condition, relative(target) as u8]
                 }
             }
-            Item::JumpIfCountZero { target } => {
+            Item::CountBranch { opcode, target } => {
                 if long {
                     vec![]
                 } else {
-                    vec![0xe3, relative(target) as u8]
+                    vec![opcode, relative(target) as u8]
                 }
             }
             Item::Jmp { target, near } => {
@@ -350,19 +533,26 @@ impl Program {
                 call,
             } => {
                 let transfer = [0xff, if call { 0xd0 } else { 0xe0 } | register];
-                if self.legacy {
-                    // mov r32, imm32
-                    let load = with(&[0xb8 | register], &absolute(target).to_le_bytes());
-                    with(&load, &transfer)
-                } else {
-                    // lea r64, [rip + disp]
-                    let displacement = relative(target) + transfer.len() as i32;
-                    let load = with(
-                        &[0x48, 0x8d, register << 3 | 5],
-                        &displacement.to_le_bytes(),
-                    );
-                    with(&load, &transfer)
-                }
+                through_register(target, register, &transfer)
+            }
+            Item::Detour {
+                target,
+                register,
+                route,
+            } => through_register(target, register, &route.encode(self.legacy, register)),
+            Item::RemapCode { page, twin, user } => {
+                let base = place.map_or(CODE_AREA, |(_, _, base)| base);
+                system::remap_code(base, page, twin, user)
+            }
+            Item::StackPatch {
+                target,
+                value,
+                access,
+                register,
+                through_alias,
+            } => {
+                let immediate = last_bytes(target, 4, through_alias);
+                access.encode(self.legacy, register, immediate, value)
             }
             Item::Patch {
                 target,
@@ -375,16 +565,7 @@ impl Program {
                 let immediate = &value.to_le_bytes()[..width];
                 let patched = |starts: &Vec<usize>| starts[target + 1] as i64 - width as i64;
                 if self.legacy || through_alias {
-                    // The address in the mapping the code runs at, or in the other one.
-                    let address = place.map_or(0, |(_, starts, base)| {
-                        let here = base.wrapping_add_signed(patched(starts));
-                        let other = if here >= CODE_ALIAS {
-                            here - CODE_ALIAS + CODE_AREA
-                        } else {
-                            here - CODE_AREA + CODE_ALIAS
-                        };
-                        if through_alias { other } else { here }
-                    }) as u32;
+                    let address = last_bytes(target, width, through_alias) as u32;
                     let form: &[u8] = if self.legacy { &[0x05] } else { &[0x04, 0x25] };
                     [&[opcode], form, &address.to_le_bytes(), immediate].concat()
                 } else {
@@ -413,17 +594,30 @@ struct Generator<'a> {
     probe: &'a mut Probe,
     /// What is left of a sequence, for the next items.
     pending: VecDeque<Step>,
-    /// The item with the last `Step::LoopStart`.
-    loop_start: usize,
+    /// The items with a `Step::LoopStart` whose `Step::LoopEnd` is still to come.
+    loop_starts: Vec<usize>,
 }
 
-/// An item of a sequence (`Generator::sequence`).
+/// An item of a sequence (`Generator::sequence`, `Generator::shape`).
 enum Step {
     Code(Vec<u8>),
     /// The first instruction of a loop.
     LoopStart(Vec<u8>),
-    /// `jnz` to it.
-    LoopEnd,
+    /// The branch to it.
+    LoopEnd(Back),
+    /// A jcc over the next `count` items.
+    Skip {
+        condition: u8,
+        count: usize,
+    },
+}
+
+/// The branch at the end of a loop.
+enum Back {
+    /// A jcc.
+    Condition(u8),
+    /// `loop`, `loope` or `loopne`, by opcode.
+    Count(u8),
 }
 
 /// An interpreter that says whether an encoding is an instruction.
@@ -508,7 +702,7 @@ impl Generator<'_> {
             roles,
             probe,
             pending: VecDeque::new(),
-            loop_start: 0,
+            loop_starts: Vec::new(),
         }
     }
 
@@ -624,7 +818,7 @@ impl Generator<'_> {
     ) -> Option<Vec<u8>> {
         let (rex, operand) = self.modrm(reg, memory_percent);
         let mut bytes = Vec::new();
-        if self.chance(2) {
+        if self.chance(2) || (self.config.segments && self.chance(30)) {
             bytes.push(if self.chance(50) { 0x64 } else { 0x65 });
         }
         if self.chance(1) && !self.config.legacy {
@@ -951,6 +1145,122 @@ impl Generator<'_> {
             // lfence, mfence, sfence
             _ => Some(vec![0x0f, 0xae, *self.rng.pick(&[0xe8u8, 0xf0, 0xf8])]),
         }
+    }
+
+    /// Forms the generators lower and the rest of the mix makes one time in thousands, or never:
+    /// 64-bit immediates and accumulator forms, mask register moves and tests, and VEX and EVEX
+    /// instructions whose unused `vvvv` has to be all ones (`forms_never_generated` lists what
+    /// is still missing). 64-bit code only.
+    fn rare_form(&mut self) -> Option<Vec<u8>> {
+        const REX_W: u8 = 0x48;
+        const PREFIX_66: u8 = 1;
+        const MASK_OPCODES: [u8; 6] = [0x92, 0x93, 0x98, 0x99, 0x90, 0x44];
+        /// Maps 2 and 3, all with the 66 prefix.
+        const VEX_OPCODES: [(u8, &[u8]); 2] = [
+            (
+                2,
+                &[
+                    0x18, 0x19, 0x1c, 0x1d, 0x1e, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31,
+                    0x32, 0x33, 0x34, 0x35, 0x58, 0x59, 0x78, 0x79,
+                ],
+            ),
+            (
+                3,
+                &[
+                    0x04, 0x05, 0x06, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x20, 0x21, 0x22, 0x38,
+                    0x39, 0x46,
+                ],
+            ),
+        ];
+        const EVEX_OPCODES: [(u8, &[u8]); 3] = [
+            (
+                1,
+                &[
+                    0x10, 0x11, 0x12, 0x16, 0x5b, 0x6e, 0x6f, 0x6f, 0x70, 0x71, 0x7e, 0x7f, 0x7f,
+                ],
+            ),
+            (
+                2,
+                &[
+                    0x18, 0x19, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31, 0x32, 0x33, 0x34,
+                    0x35, 0x39, 0x45, 0x58, 0x59, 0x7a, 0x7b, 0x7c,
+                ],
+            ),
+            (
+                3,
+                &[
+                    0x04, 0x05, 0x0f, 0x14, 0x15, 0x16, 0x1f, 0x20, 0x22, 0x25, 0x39, 0x3b, 0x3f,
+                    0x44,
+                ],
+            ),
+        ];
+        let register = self.register();
+        let (low, rex_b) = (register & 7, register >> 3);
+        let bytes = match self.rng.below(16) {
+            0 => {
+                // movabs, half of them with a value that has a shorter encoding
+                let value = match self.rng.below(4) {
+                    0 => self.rng.below(256),
+                    1 => self.rng.next() as i32 as u64,
+                    _ => self.rng.next(),
+                };
+                let mut code = vec![REX_W | rex_b, 0xb8 | low];
+                code.extend(value.to_le_bytes());
+                return Some(code);
+            }
+            1 => {
+                // op rax, imm32 or test rax, imm32
+                let opcode = *self
+                    .rng
+                    .pick(&[0x05u8, 0x0d, 0x15, 0x1d, 0x25, 0x2d, 0x35, 0x3d, 0xa9]);
+                return self.cut(vec![REX_W, opcode]);
+            }
+            2 => return Some(vec![REX_W | rex_b, 0x90 | low]), // xchg rax, r
+            3 => return Some(vec![0x40 | rex_b, 0x0f, 0xc8 | low]), // bswap r32
+            4 => return self.legacy_encoded(&[0x66, 0xf2], &[0x0f, 0x38, 0xf1], register, 30, 40),
+            5 if self.chance(30) => return Some(vec![0xf3, 0x0f, 0x1e, 0xfa]), // endbr64
+            5 => {
+                let opcode = *self.rng.pick(&[0x0au8, 0x1a, 0x2a, 0x32]);
+                return self.legacy_encoded(&[], &[opcode], register, 0, 60);
+            }
+            6 | 7 => {
+                let opcode = *self.rng.pick(&MASK_OPCODES);
+                let prefix = self.rng.below(4) as u8;
+                self.vex(1, opcode, prefix, register, Some(false), 20)?
+            }
+            8..=10 => {
+                let (map, opcodes) = *self.rng.pick(&VEX_OPCODES);
+                let opcode = *self.rng.pick(opcodes);
+                let reg = self.vector_register();
+                self.vex(map, opcode, PREFIX_66, reg, None, 35)?
+            }
+            _ => {
+                let (map, opcodes) = *self.rng.pick(&EVEX_OPCODES);
+                let opcode = *self.rng.pick(opcodes);
+                let prefix = if map == 1 {
+                    self.rng.below(4) as u8
+                } else {
+                    PREFIX_66
+                };
+                self.evex(map, opcode, prefix)?
+            }
+        };
+        self.with_accepted_source(bytes)
+    }
+
+    /// A VEX or EVEX instruction, with its source register taken out if it may not have one.
+    fn with_accepted_source(&mut self, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+        const NO_SOURCE: u8 = 0xf << 3;
+        const EVEX_PREFIX: u8 = 0x62;
+        const NO_HIGH_SOURCE: u8 = 1 << 3;
+        if self.probe.accepts(&bytes) {
+            return Some(bytes);
+        }
+        bytes[2] |= NO_SOURCE;
+        if bytes[0] == EVEX_PREFIX {
+            bytes[3] |= NO_HIGH_SOURCE;
+        }
+        self.probe.accepts(&bytes).then_some(bytes)
     }
 
     /// `pushf`, an edit of the image, `popf`: the ways DF and AC change besides cld/std and
@@ -1313,14 +1623,20 @@ impl Generator<'_> {
         let mut steps = VecDeque::from([Step::Code([&set[..], &rounds.to_le_bytes()].concat())]);
         steps.extend(body.next().map(Step::LoopStart));
         steps.extend(body.map(Step::Code));
-        steps.push_back(Step::LoopEnd);
+        steps.push_back(Step::LoopEnd(Back::Condition(5)));
         steps
     }
 
     /// The next item of a sequence, now and then with something else between two of them.
-    fn sequence_item(&mut self, index: usize) -> Option<Item> {
-        if self.pending.is_empty() && self.chance(25) {
-            self.pending = self.sequence();
+    fn sequence_item(&mut self, index: usize, end: usize) -> Option<Item> {
+        if self.pending.is_empty() {
+            if self.config.sequences && self.chance(25) {
+                self.pending = self.sequence();
+            } else if self.config.shapes && self.chance(45) {
+                self.pending = self.shape();
+            } else if self.config.memory && self.chance(55) {
+                self.pending = self.memory_run();
+            }
         }
         if self.pending.is_empty() || self.chance(8) {
             return None;
@@ -1328,12 +1644,23 @@ impl Generator<'_> {
         Some(match self.pending.pop_front()? {
             Step::Code(bytes) => Item::Raw(bytes),
             Step::LoopStart(bytes) => {
-                self.loop_start = index;
+                self.loop_starts.push(index);
                 Item::Raw(bytes)
             }
-            Step::LoopEnd => Item::Jcc {
-                condition: 5,
-                target: self.loop_start,
+            Step::LoopEnd(back) => {
+                let target = self.loop_starts.pop()?;
+                match back {
+                    Back::Condition(condition) => Item::Jcc {
+                        condition,
+                        target,
+                        near: false,
+                    },
+                    Back::Count(opcode) => Item::CountBranch { opcode, target },
+                }
+            }
+            Step::Skip { condition, count } => Item::Jcc {
+                condition,
+                target: (index + 1 + count).min(end),
                 near: false,
             },
         })
@@ -1344,6 +1671,12 @@ impl Generator<'_> {
             if self.config.uncommon
                 && self.chance(10)
                 && let Some(bytes) = self.uncommon()
+            {
+                return bytes;
+            }
+            if self.config.rare_forms
+                && self.chance(45)
+                && let Some(bytes) = self.rare_form()
             {
                 return bytes;
             }
@@ -1402,25 +1735,34 @@ impl Generator<'_> {
         } else {
             0
         };
-        if self.config.sequences {
+        if self.config.sequences || self.config.shapes || self.config.memory {
             if index == start {
                 // Not from one function into the next.
                 self.pending.clear();
+                self.loop_starts.clear();
             }
-            if let Some(item) = self.sequence_item(index) {
+            if let Some(item) = self.sequence_item(index, end) {
                 return item;
             }
         }
         let ahead = |generator: &mut Self, reach: u64| {
             (index + 1 + generator.rng.below(reach) as usize).min(end)
         };
+        if self.config.system && self.chance(14) {
+            let target = ahead(self, 6);
+            return self.system_item(target);
+        }
+        if self.config.memory && self.chance(5) {
+            return self.stack_patch();
+        }
         match self.rng.below(100) {
             0..=15 => Item::Jcc {
                 condition: self.rng.below(16) as u8,
                 target: ahead(self, 9),
                 near: self.chance(10),
             },
-            16 => Item::JumpIfCountZero {
+            16 => Item::CountBranch {
+                opcode: 0xe3,
                 target: ahead(self, 9),
             },
             17..=19 => Item::Jmp {
@@ -1432,6 +1774,14 @@ impl Generator<'_> {
                 target: start + self.rng.below((index - start) as u64) as usize,
                 near: self.chance(10),
             },
+            22..=24 if self.config.shapes && self.chance(50) => {
+                let target = if index < functions[0] && self.chance(70) {
+                    *self.rng.pick(functions)
+                } else {
+                    ahead(self, 6)
+                };
+                self.detour(target)
+            }
             22 | 23 if index < functions[0] => Item::Call {
                 target: *self.rng.pick(functions),
             },
@@ -1471,7 +1821,12 @@ impl Generator<'_> {
             for index in start..start + FUNCTION_ITEMS {
                 items.push(self.body_item(index, start + FUNCTION_ITEMS, &functions));
             }
-            items.push(Item::Raw(vec![0xc3]));
+            let takes_arguments = self.config.shapes && self.chance(15);
+            items.push(Item::Raw(if takes_arguments {
+                vec![0xc2, 8 * self.rng.below(4) as u8, 0]
+            } else {
+                vec![0xc3]
+            }));
         }
         // A patch must land on an immediate: anywhere else it would make other instructions,
         // among them ones that reach devices or control registers.
@@ -1479,7 +1834,7 @@ impl Generator<'_> {
             .filter(|&index| matches!(&items[index], Item::Raw(bytes) if is_patchable(bytes)))
             .collect();
         for item in &mut items {
-            if let Item::Patch { target, .. } = item {
+            if let Item::Patch { target, .. } | Item::StackPatch { target, .. } = item {
                 if patchable.is_empty() {
                     *item = Item::Raw(self.patchable());
                 } else {
@@ -1533,6 +1888,34 @@ fn random_value(rng: &mut Rng) -> u64 {
     }
 }
 
+/// A 32-bit data segment that covers the window's addresses in part: up to a limit in it, or
+/// from one (an expand-down segment), some with a base that brings the limit off a page's edge.
+fn random_segment(rng: &mut Rng) -> crate::cpu::Seg {
+    const WRITABLE_DATA: u8 = 0x92;
+    const EXPAND_DOWN_DATA: u8 = 0x96;
+    const READ_ONLY_DATA: u8 = 0x90;
+    const BIG: u8 = 4;
+    const GRANULAR: u8 = 8;
+    let access = match rng.below(12) {
+        0..=7 => WRITABLE_DATA,
+        8..=10 => EXPAND_DOWN_DATA,
+        _ => READ_ONLY_DATA,
+    };
+    let selector = crate::cpu::legacy_support::LEGACY_DS;
+    let limit_page = (WINDOW / PAGE + rng.below(WINDOW_PAGES)) as u32;
+    let base = [0, 8, PAGE as u32, 0xffff_f000, 0x7_fff0][rng.below(5) as usize];
+    let descriptor = crate::cpu::test_support::descriptor(base, limit_page, access, BIG | GRANULAR);
+    let mut segment = crate::cpu::legacy_support::seg_from_descriptor(selector, descriptor);
+    if rng.below(4) == 0 {
+        // Off a page's edge, which a descriptor of a limit this large cannot say.
+        segment.limit = segment.limit.wrapping_sub(rng.below(PAGE) as u32);
+    }
+    if access != EXPAND_DOWN_DATA && rng.below(3) == 0 {
+        segment.limit = u32::MAX;
+    }
+    segment
+}
+
 /// A vector lane pair: random bits, or floats that make every kind of result.
 fn random_lane(rng: &mut Rng) -> u128 {
     const DOUBLES: [f64; 10] = [
@@ -1564,13 +1947,15 @@ struct Machine {
     harness: Harness,
     /// Address of the window's first page-table entry.
     table: u64,
+    /// `Cpu::cr3` of every round.
+    page_tables: u64,
 }
 
 impl Machine {
     fn new(config: Config, seed: u64) -> Machine {
         let mut harness = Harness::new(&[HLT]);
         let table = if config.legacy {
-            Self::legacy_tables(&mut harness)
+            Self::legacy_tables(&mut harness, config)
         } else {
             Self::long_tables(&mut harness, config)
         };
@@ -1585,7 +1970,15 @@ impl Machine {
             harness.cpu.cet.s_cet = CET_SH_STK_EN;
             harness.cpu.cet.u_cet = CET_SH_STK_EN;
         }
-        let mut machine = Machine { harness, table };
+        let page_tables = harness.cpu.cr3;
+        let mut machine = Machine {
+            harness,
+            table,
+            page_tables,
+        };
+        if config.system {
+            machine.install_system(config);
+        }
         let mut rng = Rng(seed | 1);
         for page in 0..WINDOW_PAGES {
             // Runs of pages contiguous in RAM and single ones, in a permutation of the frames.
@@ -1627,7 +2020,10 @@ impl Machine {
             assert_ne!(value & PTE_P, 0, "the boot map covers the window's GiB");
             harness.write_u64(upper, value | PTE_U);
         }
-        for window in [WINDOW, WINDOW_AGAIN] {
+        for window in [WINDOW, WINDOW_AGAIN, WINDOW_THIRD] {
+            if window == WINDOW_THIRD && !config.memory {
+                continue;
+            }
             assert_eq!(window % PDE_SPAN, 0);
             let pde = entry(harness, pdpte, window, 21);
             harness.write_u64(pde, WINDOW_TABLE | PTE_P | PTE_W | PTE_U);
@@ -1638,7 +2034,7 @@ impl Machine {
         WINDOW_TABLE
     }
 
-    fn legacy_tables(harness: &mut Harness) -> u64 {
+    fn legacy_tables(harness: &mut Harness, config: Config) -> u64 {
         enter_protected32(harness);
         let mut tables = LegacyTables::new(&mut harness.cpu);
         let flags = PTE_P | PTE_W | PTE_U;
@@ -1646,11 +2042,15 @@ impl Machine {
             tables.map_4m(&mut harness.cpu, linear, linear, flags);
         }
         let table = tables.map_4k(&mut harness.cpu, WINDOW, WINDOW_PHYS, flags, flags);
-        // The second mapping shares the first one's page table.
+        // The other mappings share the first one's page table.
         let first = tables.directory_entry_address(WINDOW) as usize;
-        let again = tables.directory_entry_address(WINDOW_AGAIN) as usize;
         let entry = harness.read(first as u64, 4);
-        harness.write(again as u64, &entry);
+        for window in [WINDOW_AGAIN, WINDOW_THIRD] {
+            if window == WINDOW_AGAIN || config.memory {
+                let again = tables.directory_entry_address(window) as usize;
+                harness.write(again as u64, &entry);
+            }
+        }
         assert_eq!(CODE_AREA % FOUR_MIB, 0);
         tables.map_4m(&mut harness.cpu, CODE_ALIAS, CODE_AREA, flags);
         table
@@ -1785,6 +2185,8 @@ impl Machine {
                 self.harness.cpu.seg[crate::cpu::SEG_CS] = flat_segment(cs, 0x9a, 0xc);
                 self.harness.cpu.set_cpl(0);
             }
+        } else if config.system {
+            self.begin_system_round(config, user, &mut rng);
         } else {
             self.harness.cpu.set_cpl(if user { 3 } else { 0 });
         }
@@ -1828,6 +2230,11 @@ impl Machine {
         cpu.ftw = 0;
         cpu.seg[SEG_FS].base = rng.below(3) * PAGE;
         cpu.seg[SEG_GS].base = rng.below(3) * 8;
+        if config.segments {
+            for index in [SEG_FS, SEG_GS] {
+                cpu.seg[index] = random_segment(&mut rng);
+            }
+        }
         // Whole: a stray popf can have set TF, which would single-step from then on.
         cpu.eflags = 0;
         cpu.set_eflags_arith(rng.next() & ARITH);
@@ -1940,11 +2347,21 @@ impl Lockstep {
             }
         }
         let table = self.interpreter.table;
-        let ranges = [
+        let mut ranges = vec![
             ("window", WINDOW_PHYS, WINDOW_PAGES * PAGE),
             ("page table", table, PAGE),
             ("code", slot_address, CODE_SLOT_BYTES),
         ];
+        if self.config.system {
+            ranges.extend(system::changing_memory(slot_address));
+            let (ours, oracle) = (
+                self.jit.system_registers(),
+                self.interpreter.system_registers(),
+            );
+            if ours != oracle {
+                return Some(format!("jit {ours:x?}, interpreter {oracle:x?}"));
+            }
+        }
         for (name, start, length) in ranges {
             let range = start as usize..(start + length) as usize;
             let (ours, oracle) = (&jit.cpu.ram[range.clone()], &interpreter.cpu.ram[range]);
@@ -1958,6 +2375,20 @@ impl Lockstep {
             }
         }
         None
+    }
+
+    /// Interrupts both; `Some` if the round is over, with the difference if there is one.
+    fn interrupt(&mut self, vector: u8, software: bool) -> Option<Option<String>> {
+        let ends = self
+            .both()
+            .map(|machine| machine.interrupt(vector, software));
+        let [oracle, ours] = &ends;
+        if ours != oracle {
+            return Some(Some(format!(
+                "interrupt {vector:#x}: jit {ours:?}, interpreter {oracle:?}"
+            )));
+        }
+        ours.is_some().then_some(None)
     }
 
     /// One round of the program at `slot_address + offset`.
@@ -1992,8 +2423,16 @@ impl Lockstep {
         let end = code.len();
         // For a program that runs off its end (a reduced one may).
         code.extend([HLT; TRAILING_HALTS]);
+        let twin = config.system.then(|| {
+            let (mut twin, _) = program.twin(plan.seed).assemble(base);
+            twin.extend([HLT; TRAILING_HALTS]);
+            twin
+        });
         for machine in self.both() {
             machine.write_code(slot_address + offset, &code);
+            if let Some(twin) = &twin {
+                machine.write_code(slot_address + offset + system::TWIN_DISTANCE, twin);
+            }
             machine.begin_round(config, roles, base, plan.seed);
         }
         self.round_start = if self.describe_rounds {
@@ -2062,8 +2501,30 @@ impl Lockstep {
                 } => &mut coverage.invalid_opcodes,
                 Stop::Fault { .. } => &mut coverage.other_faults,
             } += 1;
+            let in_program = |machine: &Machine| {
+                let at = machine.harness.cpu.rip.wrapping_sub(base);
+                starts.contains(&(at as usize))
+            };
             match stop {
                 Stop::Halted | Stop::Exit(_) => break,
+                Stop::Fault {
+                    vector,
+                    software: true,
+                    ..
+                } if config.system => {
+                    if let Some(end) = self.interrupt(vector, true) {
+                        return end;
+                    }
+                }
+                // Only between items: one of them must not be interrupted halfway (`system.rs`).
+                Stop::Limit if config.system && in_program(&self.interpreter) => {
+                    if rng.below(2) == 0 {
+                        let vector = system::random_interrupt(&mut rng);
+                        if let Some(end) = self.interrupt(vector, false) {
+                            return end;
+                        }
+                    }
+                }
                 Stop::Limit => {}
                 Stop::Fault {
                     vector: VECTOR_DEBUG,
@@ -2076,6 +2537,12 @@ impl Lockstep {
                         Some(&next) if next < end && rng.below(4) != 0 => {
                             for machine in self.both() {
                                 machine.harness.cpu.rip = base + next as u64;
+                            }
+                            if config.system && rng.below(4) == 0 {
+                                let vector = system::random_interrupt(&mut rng);
+                                if let Some(end) = self.interrupt(vector, false) {
+                                    return end;
+                                }
                             }
                         }
                         _ => break,
@@ -2132,7 +2599,7 @@ fn describe(ours: &Snapshot, oracle: &Snapshot) -> String {
     }
     let rest = |state: &Snapshot| {
         format!(
-            "rip {:#x} eflags {:#x} k {:x?} mxcsr {:#x} icount {} ssp {:#x} x87 {:x?} {:x} {:x} cpl {}",
+            "rip {:#x} eflags {:#x} k {:x?} mxcsr {:#x} icount {} ssp {:#x} x87 {:x?} {:x} {:x} {:x} cpl {}",
             state.rip,
             state.eflags,
             state.opmask,
@@ -2140,6 +2607,7 @@ fn describe(ours: &Snapshot, oracle: &Snapshot) -> String {
             state.icount,
             state.ssp,
             state.st,
+            state.fcw,
             state.fsw,
             state.ftw,
             state.cpl
@@ -2315,6 +2783,18 @@ fuzz_tests! {
     programs_with_uncommon_instructions => 12,
     programs_with_device_pages_at_both_privileges => 13,
     flat_32_bit_programs_with_device_pages => 14,
+    shaped_programs => 15,
+    shaped_vector_programs_at_both_privileges => 16,
+    shaped_vector_programs_under_smap_with_shadow_stacks => 17,
+    shaped_flat_32_bit_vector_programs_at_both_privileges => 18,
+    shaped_flat_32_bit_programs_with_segment_limits => 19,
+    shaped_vector_programs_with_device_pages => 20,
+    programs_with_interrupts_and_remapped_pages => 21,
+    shaped_vector_programs_with_interrupts_at_both_privileges => 22,
+    shaped_programs_with_interrupts_under_smap => 23,
+    memory_programs_with_remapped_pages_at_both_privileges => 26,
+    memory_programs_under_smap => 28,
+    flat_32_bit_memory_programs_at_both_privileges => 29,
 }
 
 #[test]
@@ -2413,4 +2893,50 @@ fn run_hunt() {
     }
     println!("{programs} programs up to seed {seed}, {failures} failures");
     assert_eq!(failures, 0);
+}
+
+/// Prints the instruction forms the hardware corpus has and this backend lowers that no
+/// configuration ever generates: where the generators above are thin.
+#[test]
+#[ignore = "prints; for whoever extends the generators"]
+fn forms_never_generated() {
+    use crate::cpu::hwcorpus::{CORPORA, Census};
+    const PROGRAMS: u64 = 2_000;
+    let _guard = super::serialize_jit_tests();
+    let mut generated = std::collections::BTreeSet::new();
+    for config in CONFIGS {
+        let mut probe = Probe::new(config);
+        let mode = if config.legacy {
+            CodeMode::Bits32
+        } else {
+            CodeMode::Long64
+        };
+        for seed in 0..PROGRAMS {
+            let case = Case::new(config, seed, 0, &mut probe);
+            let (code, starts) = case.program.assemble(case.slot_address() + case.offset);
+            for item in starts.windows(2) {
+                let mut at = item[0];
+                while at < item[1] {
+                    let Ok(insn) = decode::decode_in_mode(&code[at..], mode) else {
+                        break;
+                    };
+                    generated.insert(insn.histogram_key());
+                    at += insn.len as usize;
+                }
+            }
+        }
+    }
+    let mut census = Census::default();
+    for corpus in CORPORA {
+        corpus.take_census(&mut census);
+    }
+    let mut missing = 0;
+    for (key, executed) in &census.executed {
+        let interpreted = census.interpreted.get(key).copied().unwrap_or(0);
+        if interpreted < *executed && !generated.contains(key) {
+            missing += 1;
+            println!("{}\t{}", decode::histogram_label(*key), census.example[key]);
+        }
+    }
+    println!("{missing} of {} forms", census.executed.len());
 }

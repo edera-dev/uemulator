@@ -155,7 +155,7 @@ impl Smp {
         if !cpu.halted {
             return true;
         }
-        let interrupts_enabled = cpu.eflags & flags::IF != 0 && cpu.svm.gif;
+        let interrupts_enabled = cpu.physical_interrupts_enabled() && cpu.svm.gif;
         let waiting_for_start = cpu.wait_for_sipi;
         let watch_fired = cpu.mwait_watch.is_some_and(|(line, contents)| {
             let line = line as usize;
@@ -168,6 +168,12 @@ impl Smp {
             let cpu = &mut self.cpus[index];
             cpu.halted = false;
             cpu.mwait_watch = None;
+            return true;
+        }
+        // The halted vCPU has no RAM of its own to look in (`swap_shared`).
+        if let Some(page) = cpu.avic_page_open_to_interrupts()
+            && self.cpus[self.active].avic_page_has_interrupt(page)
+        {
             return true;
         }
         let dev = &mut self.cpus[self.active].dev.lock();
@@ -185,7 +191,7 @@ impl Smp {
         let may_wake = self
             .cpus
             .iter()
-            .any(|cpu| !cpu.wait_for_sipi && cpu.eflags & flags::IF != 0)
+            .any(|cpu| !cpu.wait_for_sipi && cpu.physical_interrupts_enabled())
             || (0..self.cpus.len()).any(|index| self.held(index))
             || self.cpus[self.active].dev.lock().any_nmi_pending();
         self.cpus[self.active].idle(may_wake)

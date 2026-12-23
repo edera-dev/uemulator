@@ -74,6 +74,52 @@ fn two_pages_of_one_slot_are_both_held() {
     }
 }
 
+/// The JIT's helper for the fills its inline loop leaves (`rep_stos_short`): both translations
+/// from the TLB, one of them displaced, and nothing done when one of them needs a walk.
+#[test]
+#[cfg(feature = "jit")]
+fn a_short_fill_uses_displaced_pages_and_leaves_misses_alone() {
+    const REP_STOSQ: &[u8] = &[0xf3, 0x48, 0xab];
+    const COUNT: u64 = 3;
+    const BYTES: u64 = COUNT * 8;
+    const FILL: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+    let insn = decode::decode(REP_STOSQ).unwrap();
+    let next = CODE_BASE + REP_STOSQ.len() as u64;
+    let start = VA + PAGE - 12;
+    let run = |h: &mut Harness| {
+        h.cpu.gpr[RDI] = start;
+        h.cpu.gpr[RCX] = COUNT;
+        h.cpu.gpr[RAX] = FILL;
+        h.cpu.rep_stos_short(&insn, next, BYTES)
+    };
+    let (mut h, mut tables) = displaced([FULL; 3]);
+    tables.map(&mut h.cpu, VA + PAGE, NEW_PA, &[FULL; 4]);
+    assert!(!run(&mut h), "the second page is not in the TLB");
+    assert_eq!((h.cpu.gpr[RDI], h.cpu.gpr[RCX]), (start, COUNT));
+    assert_eq!(h.cpu.ram[(PA + PAGE - 12) as usize], 0);
+    touch(&mut h, VA + PAGE, AccessKind::Write);
+    let icount = h.cpu.icount;
+    assert!(run(&mut h));
+    assert_eq!((h.cpu.gpr[RDI], h.cpu.gpr[RCX]), (start + BYTES, 0));
+    assert_eq!((h.cpu.icount - icount, h.cpu.rip), (COUNT, next));
+    let first = (PA + PAGE - 13) as usize;
+    assert_eq!(
+        h.cpu.ram[first..first + 13],
+        [[0].as_slice(), &[0x5a; 12]].concat()[..]
+    );
+    let second = NEW_PA as usize;
+    assert_eq!(
+        h.cpu.ram[second..second + 13],
+        [[0x5a; 12].as_slice(), &[0]].concat()[..]
+    );
+    h.cpu.gpr[RAX] = 1;
+    h.cpu.gpr[RCX] = COUNT;
+    assert!(
+        !h.cpu.rep_stos_short(&insn, next, BYTES),
+        "not one repeated byte"
+    );
+}
+
 #[test]
 fn a_displaced_page_in_use_comes_back_to_the_data_entry() {
     let (mut h, _tables) = displaced([FULL; 3]);
@@ -332,6 +378,12 @@ const OLD_VALUE: u64 = 0x1111;
 const NEW_VALUE: u64 = 0x2222;
 /// mov rcx, [rdi]; mov rbx, [rsi]: `VA`, pushed out by `RIVAL`.
 const READ_IN_TURNS: [u8; 6] = [0x48, 0x8b, 0x0f, 0x48, 0x8b, 0x1e];
+/// mov rsp, rdi; pop rcx; push rcx; mov rsp, rdi; pop rcx: `VA` in the stack entry too
+/// (`TLB_HEADER_ENTRIES`), with generated code on aarch64. The push gives the page the write right
+/// it needs for that, the second pop finds it.
+const READ_THROUGH_RSP: [u8; 9] = [0x48, 0x89, 0xfc, 0x59, 0x51, 0x48, 0x89, 0xfc, 0x59];
+/// The ways into the TLB: `VA` displaced, or in the stack entry.
+const WARMS: [&[u8]; 2] = [&READ_IN_TURNS, &READ_THROUGH_RSP];
 /// mov rcx, [rdi]
 const READ_AGAIN: [u8; 3] = [0x48, 0x8b, 0x0f];
 
@@ -458,10 +510,11 @@ fn every_flushing_instruction_reaches_a_displaced_page() {
     ];
     let runs = cases
         .iter()
-        .flat_map(|case| READS_AGAIN.map(|read| (*case, read)));
+        .flat_map(|case| READS_AGAIN.map(|read| (*case, read)))
+        .flat_map(|(case, read)| WARMS.map(|warm| (case, read, warm)));
     for jit in [false, true] {
-        for ((name, flush, operand, flags, flushed), read) in runs.clone() {
-            let code: [&[u8]; 5] = [&READ_IN_TURNS, &WRITE_ENTRY, flush, read, &[HLT]];
+        for ((name, flush, operand, flags, flushed), read, warm) in runs.clone() {
+            let code: [&[u8]; 5] = [warm, &WRITE_ENTRY, flush, read, &[HLT]];
             let Some((mut h, mut tables)) = program(&code, flags, jit) else {
                 continue;
             };
@@ -476,7 +529,10 @@ fn every_flushing_instruction_reaches_a_displaced_page() {
             h.cpu.gpr[RAX] = operand(&mut h.cpu);
             h.run_to_halt();
             let expected = if flushed { NEW_VALUE } else { OLD_VALUE };
-            assert_eq!(h.cpu.gpr[RCX], expected, "{name}, {read:02x?}, jit {jit}");
+            assert_eq!(
+                h.cpu.gpr[RCX], expected,
+                "{name}, {warm:02x?}, {read:02x?}, jit {jit}"
+            );
         }
     }
 }
@@ -484,13 +540,18 @@ fn every_flushing_instruction_reaches_a_displaced_page() {
 /// Stores the kernel made with CR0.WP clear must not leave a write right behind for when it is set.
 #[test]
 fn setting_write_protect_takes_a_displaced_write_right() {
-    /// mov [rdi], rcx; mov [rsi], rcx; mov cr0, rax
-    const SETUP: [u8; 9] = [0x48, 0x89, 0x0f, 0x48, 0x89, 0x0e, 0x0f, 0x22, 0xc0];
-    for (jit, write) in [false, true]
-        .map(|jit| WRITES.map(|write| (jit, write)))
+    /// mov [rdi], rcx; mov [rsi], rcx
+    const STORES: [u8; 6] = [0x48, 0x89, 0x0f, 0x48, 0x89, 0x0e];
+    /// mov cr0, rax
+    const TO_CR0: [u8; 3] = [0x0f, 0x22, 0xc0];
+    let warms: [&[u8]; 2] = [&STORES, &READ_THROUGH_RSP];
+    for (jit, write, warm) in [false, true]
+        .map(|jit| WRITES.map(|write| warms.map(|warm| (jit, write, warm))))
+        .concat()
         .concat()
     {
-        let Some((mut h, _tables)) = program(&[&SETUP, write, &[HLT]], PTE_P, jit) else {
+        let code: [&[u8]; 4] = [warm, &TO_CR0, write, &[HLT]];
+        let Some((mut h, _tables)) = program(&code, PTE_P, jit) else {
             continue;
         };
         h.cpu.gpr[RAX] = h.cpu.cr0 | CR0_WP;
@@ -617,8 +678,11 @@ fn a_range_that_leaves_a_displaced_page_is_no_hit() {
 fn clac_ends_the_use_of_a_displaced_user_page() {
     const STAC: [u8; 3] = [0x0f, 0x01, 0xcb];
     const CLAC: [u8; 3] = [0x0f, 0x01, 0xca];
-    for jit in [false, true] {
-        let code: [&[u8]; 5] = [&STAC, &READ_IN_TURNS, &CLAC, &READ_AGAIN, &[HLT]];
+    /// pop rcx
+    const POP: [u8; 1] = [0x59];
+    let accesses: [(&[u8], &[u8]); 2] = [(&READ_IN_TURNS, &READ_AGAIN), (&READ_THROUGH_RSP, &POP)];
+    for (jit, (warm, again)) in [false, true].map(|jit| accesses.map(|a| (jit, a))).concat() {
+        let code: [&[u8]; 5] = [&STAC, warm, &CLAC, again, &[HLT]];
         let Some((mut h, _tables)) = program(&code, FULL, jit) else {
             continue;
         };
@@ -771,5 +835,254 @@ fn a_return_pops_from_a_displaced_shadow_stack_page() {
         h.run_to_halt();
         assert_eq!(h.cpu.cet.ssp, VA + SHADOW_STACK_OFFSET);
         assert_eq!(h.read_u64(PA + SHADOW_STACK_OFFSET - 8), CODE_BASE + 10);
+    }
+}
+
+/// The stack entry (`TLB_HEADER_ENTRIES`) on `VA`, by a push in generated code; `None` where the
+/// backend does not use it.
+fn stack_entry_on(flags: u64) -> Option<(Harness, PageTables)> {
+    if !cfg!(target_arch = "aarch64") {
+        return None;
+    }
+    let (mut h, tables) = program(&[&READ_THROUGH_RSP, &[HLT]], flags, true)?;
+    h.run_to_halt();
+    assert_eq!(stack_page(&h.cpu), Some(VA));
+    h.cpu.rip = CODE_BASE;
+    h.cpu.halted = false;
+    Some((h, tables))
+}
+
+fn stack_page(cpu: &Cpu) -> Option<u64> {
+    let entry = cpu.tlb[super::mem::tlb_stack_index(cpu.cpl == USER_CPL)];
+    (entry != EMPTY_STACK_ENTRY).then_some(entry.tag << PAGE_SHIFT)
+}
+
+#[test]
+fn whatever_takes_a_translation_or_the_write_right_empties_the_stack_entry() {
+    type Take = fn(&mut Cpu);
+    let takes: [(&str, Take); 11] = [
+        ("flush_tlb", |cpu| cpu.flush_tlb()),
+        ("non-global", |cpu| cpu.flush_tlb_non_global()),
+        ("cr3", |cpu| cpu.write_cr3(cpu.cr3).unwrap()),
+        ("pkru", |cpu| cpu.set_pkru(1)),
+        ("another vCPU's code", |cpu| {
+            cpu.page_has_code.set((PA >> PAGE_SHIFT) as usize, 1);
+            cpu.code_mark_epoch += 1;
+            cpu.revoke_stale_write_tags();
+        }),
+        ("invlpg", |cpu| cpu.invlpg(VA)),
+        // The page may be part of a large leaf.
+        ("invlpg elsewhere", |cpu| cpu.invlpg(VA + 9 * PAGE)),
+        ("mark_code", |cpu| cpu.mark_code(PA)),
+        ("dirty log", |cpu| {
+            cpu.page_has_code.dirty_log().arm([7; 16]);
+            cpu.revoke_all_write_tags();
+        }),
+        ("AC", |cpu| {
+            cpu.tlb_holds_ac_translations = true;
+            cpu.forget_ac_translations();
+        }),
+        // An older walk's rights.
+        ("a new walk", |cpu| {
+            let slot = tlb_slot(VA, false);
+            cpu.tlb[tlb_data_index(slot)] = TlbEntry::empty(slot);
+            cpu.translate(VA, AccessKind::Read, false).unwrap();
+        }),
+    ];
+    let mut kept = Vec::new();
+    for (name, take) in takes {
+        let Some((mut h, _tables)) = stack_entry_on(FULL) else {
+            return;
+        };
+        take(&mut h.cpu);
+        if stack_page(&h.cpu).is_some() {
+            kept.push(name);
+        }
+    }
+    assert!(kept.is_empty(), "the entry survived {kept:?}");
+}
+
+/// popf in generated code leaves AC clear with the translations made under it still held, and an
+/// interrupt can be delivered before the next step: its frame must fault on the user page, and
+/// the handler must not find the page in the stack entry.
+#[test]
+fn an_interrupt_frame_does_not_go_to_a_user_page_held_since_ac_was_set() {
+    const STAC: [u8; 3] = [0x0f, 0x01, 0xcb];
+    const VECTOR: u8 = 0x40;
+    const FRAME_TOP: u64 = 0x100;
+    for jit in [false, true] {
+        let code: [&[u8]; 3] = [&STAC, &READ_THROUGH_RSP, &[HLT]];
+        let Some((mut h, mut tables)) = program(&code, FULL, jit) else {
+            continue;
+        };
+        install_idt(&mut h);
+        for page in [IDT_BASE, GDT_BASE] {
+            tables.map(&mut h.cpu, page, page, &[FULL, FULL, FULL, PTE_P | PTE_W]);
+        }
+        h.cpu.cr4 |= CR4_SMAP;
+        h.run_to_halt();
+        if jit && cfg!(target_arch = "aarch64") {
+            assert_eq!(stack_page(&h.cpu), Some(VA));
+        }
+        h.cpu.eflags &= !flags::AC;
+        h.cpu.gpr[RSP] = VA + FRAME_TOP;
+        let before = h.read_u64(PA + FRAME_TOP - 8);
+        // The page fault cannot push its frame either: a triple fault.
+        let exit = h.cpu.deliver_hardware_interrupt(VECTOR);
+        assert!(exit.is_some(), "jit {jit}: the frame was pushed");
+        assert_eq!(h.cpu.cr2, VA + FRAME_TOP - 8, "jit {jit}");
+        assert_eq!(h.read_u64(PA + FRAME_TOP - 8), before, "jit {jit}");
+        assert_eq!(stack_page(&h.cpu), None, "jit {jit}");
+    }
+}
+
+/// SVM's parked TLB comes back with its stack entry, so a right is taken from that one too.
+#[test]
+fn a_page_that_becomes_code_empties_the_parked_stack_entry() {
+    let Some((mut h, _tables)) = stack_entry_on(FULL) else {
+        return;
+    };
+    let mut parked = super::svm::ParkedTlb::empty();
+    core::mem::swap(&mut parked.entries, &mut h.cpu.tlb);
+    h.cpu.svm.parked_tlb = Some(parked);
+    h.cpu.mark_code(PA);
+    let parked = h.cpu.svm.parked_tlb.take().unwrap();
+    assert_eq!(
+        parked.entries[super::mem::tlb_stack_index(false)],
+        EMPTY_STACK_ENTRY
+    );
+}
+
+#[test]
+fn the_kernels_stack_entry_does_not_serve_the_user() {
+    let Some((mut h, mut tables)) = stack_entry_on(PTE_P | PTE_W) else {
+        return;
+    };
+    let user_code = PTE_P | PTE_U;
+    tables.map(
+        &mut h.cpu,
+        CODE_BASE,
+        CODE_BASE,
+        &[FULL, FULL, FULL, user_code],
+    );
+    h.cpu.flush_tlb();
+    h.run_to_halt();
+    assert_eq!(stack_page(&h.cpu), Some(VA));
+    h.cpu.halted = false;
+    h.cpu.set_cpl(USER_CPL);
+    h.cpu.rip = CODE_BASE;
+    assert_eq!(h.run(100), page_fault(PF_PRESENT | PF_USER));
+}
+
+/// A shadow-stack page can be read through rsp, but the entry it is read through is not the
+/// stack's: a push still faults.
+#[test]
+fn a_shadow_stack_page_does_not_get_the_stack_entry() {
+    for jit in [false, true] {
+        // mov rsp, rdi; pop rbx; pop rbx; push rbx
+        let through_rsp = [0x48, 0x89, 0xfc, 0x5b, 0x90, 0x5b, 0x90, 0x53];
+        let code: [&[u8]; 3] = [&SHADOW_STORE_THEN_RIVAL, &through_rsp, &[HLT]];
+        let Some((mut h, _tables)) = shadow_stack_program(&code, jit) else {
+            continue;
+        };
+        assert_eq!(h.run(100), page_fault(PF_PRESENT | PF_WRITE), "jit {jit}");
+        assert_ne!(stack_page(&h.cpu), Some(VA));
+    }
+}
+
+/// Accesses through rsp around the end of a page, with either page in the stack entry, or
+/// neither: the two are not neighbours in memory, and what is must stay as it was.
+#[test]
+fn accesses_across_the_stack_entrys_page_are_split() {
+    const NEXT_PA: u64 = SCRATCH + 11 * PAGE;
+    const WINDOW: u64 = 32;
+    let accesses: [&[u8]; 13] = [
+        &[0x8a, 0x04, 0x24],             // mov al, [rsp]
+        &[0x88, 0x0c, 0x24],             // mov [rsp], cl
+        &[0x48, 0x8b, 0x04, 0x24],       // mov rax, [rsp]
+        &[0x48, 0x89, 0x0c, 0x24],       // mov [rsp], rcx
+        &[0x48, 0x8b, 0x44, 0x24, 0x05], // mov rax, [rsp+5]
+        &[0x89, 0x4c, 0x24, 0x03],       // mov [rsp+3], ecx
+        &[0x0f, 0x10, 0x04, 0x24],       // movups xmm0, [rsp]
+        &[0x0f, 0x11, 0x4c, 0x24, 0x04], // movups [rsp+4], xmm1
+        &[0x51],                         // push rcx
+        &[0x58],                         // pop rax
+        &[0x51, 0x52, 0x51],             // push rcx; push rdx; push rcx
+        &[0x58, 0x5a, 0x5b],             // pop rax; pop rdx; pop rbx
+        // mov rax, [rsp]; mov [rsp+8], rcx; mov rdx, [rsp+16]
+        &[
+            0x48, 0x8b, 0x04, 0x24, 0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x8b, 0x54, 0x24, 0x10,
+        ],
+    ];
+    // mov rsp, rbp; push rbx; mov rsp, rdi
+    const TOUCH: [u8; 7] = [0x48, 0x89, 0xec, 0x53, 0x48, 0x89, 0xfc];
+    for (access, ordered) in accesses.iter().flat_map(|&a| [(a, false), (a, true)]) {
+        for start in VA + PAGE - WINDOW..VA + PAGE + WINDOW {
+            for touched in [VA + 0x100, VA + PAGE + 0x100] {
+                let run = |jit: bool| {
+                    // Past the exit of the block the touch is in, so that it is in the entry.
+                    let code: [&[u8]; 4] = [&TOUCH, &[0xeb, 0x00], access, &[HLT]];
+                    let (mut h, mut tables) = program(&code, FULL, false).unwrap();
+                    tables.map_4k(&mut h.cpu, VA + PAGE, NEXT_PA, FULL);
+                    for (index, page) in [PA, PA + PAGE, NEXT_PA - PAGE, NEXT_PA].iter().enumerate()
+                    {
+                        for (at, byte) in h.cpu.ram[*page as usize..][..PAGE as usize]
+                            .iter_mut()
+                            .enumerate()
+                        {
+                            *byte = (index * 50 + at * 7) as u8;
+                        }
+                    }
+                    h.cpu.gpr[RDI] = start;
+                    h.cpu.gpr[crate::testkit::RBP] = touched;
+                    h.cpu.gpr[RCX] = 0x0102_0304_0506_0708;
+                    h.cpu.gpr[RDX] = 0x1112_1314_1516_1718;
+                    h.cpu.ordered_memory = ordered;
+                    if jit {
+                        if !h.enable_jit() {
+                            return None;
+                        }
+                        h.cpu.jit.as_mut().unwrap().set_ordered_memory(ordered);
+                    }
+                    h.run_to_halt();
+                    let memory = h.cpu.ram[SCRATCH as usize..][..12 * PAGE as usize].to_vec();
+                    let xmm = h.cpu.xmm;
+                    Some((h.cpu.gpr, xmm, memory))
+                };
+                let expected = run(false).unwrap();
+                let Some(actual) = run(true) else {
+                    return;
+                };
+                assert!(
+                    actual == expected,
+                    "{access:02x?} at {start:#x}, {touched:#x} touched, ordered {ordered}"
+                );
+            }
+        }
+    }
+}
+
+/// An empty stack entry is no page's, whatever is in rsp.
+#[test]
+fn an_empty_stack_entry_misses_every_address() {
+    // pop rax; hlt
+    for rsp in [
+        0,
+        7,
+        1 << 47,
+        1 << 63,
+        u64::MAX << 12,
+        u64::MAX - 7,
+        u64::MAX,
+        u64::MAX >> 12,
+    ] {
+        let run = |jit: bool| {
+            let (mut h, _tables) = program(&[&[0x58, HLT]], FULL, jit)?;
+            h.cpu.gpr[RSP] = rsp;
+            Some(h.run(100))
+        };
+        let expected = run(false).unwrap();
+        assert_ne!(expected, Stop::Halted);
+        assert!(run(true).is_none_or(|stop| stop == expected), "{rsp:#x}");
     }
 }

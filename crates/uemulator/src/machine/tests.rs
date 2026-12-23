@@ -1954,6 +1954,56 @@ mod lifecycle {
         first.stop();
     }
 
+    /// The thread that runs the devices sleeps through a guest's idle time: a stop and console
+    /// input have to wake it.
+    #[test]
+    fn a_running_machine_can_be_woken_by_a_stop_and_every_console_until_it_ends() {
+        for cpus in [1, 2] {
+            let mut machine = EmulatedMachine::new(
+                MachineConfig::new()
+                    .reboot(false)
+                    .kernel(fake_bzimage(&SPIN))
+                    .memory_mib(64)
+                    .cpus(cpus)
+                    .console(ConsoleKind::Serial)
+                    .console(ConsoleKind::Virtio),
+            )
+            .unwrap();
+            let handle = machine.stop_handle();
+            let consoles = machine.consoles().to_vec();
+            let armed = || {
+                let run = handle.requests.wake_run.lock().unwrap().is_some();
+                (run, consoles.iter().all(ConsoleHandle::has_device_waker))
+            };
+            machine.start().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while armed() != (true, true) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            machine.stop();
+            assert_eq!(machine.wait(), ExitReason::Stopped);
+            assert_eq!(armed(), (false, false));
+        }
+    }
+
+    #[test]
+    fn a_stop_and_a_checkpoint_request_wake_the_run() {
+        let machine = new_machine(&SPIN);
+        let handle = machine.stop_handle();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = wakes.clone();
+        *handle.requests.wake_run.lock().unwrap() = Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        handle.stop();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        handle.suspend();
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        handle.checkpoint(crate::MemorySnapshot::default(), |_| {});
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+    }
+
     #[test]
     fn a_stop_handle_stops_a_running_guest_from_another_thread() {
         for jit in auto_and_off() {
@@ -3475,6 +3525,59 @@ mod cpus {
         );
         assert_eq!(run.text(), "");
         assert_eq!(run.exit, ExitReason::Stopped);
+    }
+
+    /// Tells when it is dropped.
+    struct DropFlagDisk(Arc<AtomicBool>);
+
+    impl Drop for DropFlagDisk {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl crate::disk::BlockBackend for DropFlagDisk {
+        fn len(&self) -> u64 {
+            1 << 20
+        }
+        fn read_at(&mut self, _offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            buf.fill(0);
+            Ok(())
+        }
+        fn write_at(&mut self, _offset: u64, _data: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `quick bootstrap` boots the installed disk in the process that ran the installer, whose
+    /// console and stop handle other threads still hold: the disk must be closed, or the second
+    /// machine finds its image claimed.
+    #[test]
+    fn the_disks_are_closed_when_wait_returns() {
+        for threads in [false, true] {
+            let closed = Arc::new(AtomicBool::new(false));
+            let config = MachineConfig::new()
+                .kernel(fake_bzimage(&start_the_second_cpu()))
+                .memory_mib(64)
+                .rng(false)
+                .jit(JitMode::Off)
+                .reboot(false)
+                .cpus(2)
+                .disk(Disk::from_backend(DropFlagDisk(closed.clone())));
+            let config = if threads {
+                on_threads(config)
+            } else {
+                config.clock(ClockMode::Virtual)
+            };
+            let mut machine = EmulatedMachine::new(config).unwrap();
+            let _held = (machine.console(), machine.stop_handle());
+            machine.start().unwrap();
+            assert_eq!(machine.wait(), ExitReason::Reset);
+            assert!(closed.load(Ordering::SeqCst), "threads: {threads}");
+        }
     }
 
     #[test]
