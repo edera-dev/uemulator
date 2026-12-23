@@ -2422,6 +2422,8 @@ pub(crate) struct Gen<'a> {
     flag_record_replaced: Vec<bool>,
     /// The instruction being lowered has a dead flag record, which `store_lazy_op` leaves out.
     skip_flag_record: bool,
+    /// Lowering a stack run or its fallback, which `release_host` has to treat alike.
+    in_stack_run: bool,
     /// The instruction being lowered must not call out with a record pending (`call`).
     no_record_store: bool,
     /// Flag records left out, for `JitStats`.
@@ -2573,6 +2575,7 @@ impl<'a> Gen<'a> {
             flag_record_needed: flag_record_needed(insns, scratch.flag_record_needed),
             flag_record_replaced: scratch.flag_record_replaced,
             skip_flag_record: false,
+            in_stack_run: false,
             no_record_store: false,
             flag_records_skipped: 0,
             ordered_memory: false,
@@ -3047,7 +3050,9 @@ impl<'a> Gen<'a> {
     /// out-of-line paths until then. Otherwise the record is stored.
     ///
     /// It is stored too between a branch to a slow path and the place that path comes back to:
-    /// the path stored the record before its call, and does not pass the store to the frame.
+    /// the path stored the record before its call, and does not pass the store to the frame. And in
+    /// a stack run, whose fast path and fallback come back together with one record pending but
+    /// write their registers at different points, with different slow paths open.
     fn release_host(&mut self, host: u32) {
         let Some(pending) = self.pending_flags.filter(|pending| pending.reads(host)) else {
             return;
@@ -3055,6 +3060,7 @@ impl<'a> Gen<'a> {
         let skipped_by_a_slow_path =
             (self.slow_paths.iter()).any(|path| self.asm.label_offset(path.resume).is_none());
         if !skipped_by_a_slow_path
+            && !self.in_stack_run
             && self.flag_record_replaced[self.current.0 as usize]
             && let Some((saved, stores)) = pending.without(host)
         {
@@ -11800,6 +11806,7 @@ impl<'a> Gen<'a> {
         // From the first slot to the last. A stack is aligned; what is not is only slower.
         let to_last = run.span - SLOT;
         self.probe_stack_entry(address, to_last, run.stores, fallback.entry, SLOT as u64);
+        self.in_stack_run = true;
         let mut cursor = StackCursor {
             host: StackHost::Sum(address, SCRATCH_B),
             low: run.low,
@@ -11815,8 +11822,6 @@ impl<'a> Gen<'a> {
         }
         for at in index..index + run.instructions {
             let insn = self.insns[at];
-            // `release_host` goes by it, and has to decide as in the fallback.
-            self.current = (at as u32, self.rips[at]);
             match stack_step(&insn).expect("a run holds only its own steps") {
                 StackStep::PushRegister(register) => {
                     cursor.offset -= SLOT;
@@ -11872,6 +11877,7 @@ impl<'a> Gen<'a> {
         }
         self.finish_held_access(&mut cursor);
         self.apply_stack_offset(&mut cursor);
+        self.in_stack_run = false;
         debug_assert_eq!(self.slow_paths.len(), slow_paths, "a run has no slow path");
         self.asm.bind(fallback.resume);
         self.stack_fallbacks.push(StackFallback {
@@ -12034,6 +12040,7 @@ impl<'a> Gen<'a> {
         self.translations = Default::default();
         let written = core::mem::take(&mut self.asm.written);
         let lanes = core::mem::replace(&mut self.vector_cache.lanes, fallback.lanes);
+        self.in_stack_run = true;
         for index in fallback.index..fallback.index + fallback.instructions {
             let rip = self.rips[index];
             self.current = (index as u32, rip);
@@ -12047,16 +12054,16 @@ impl<'a> Gen<'a> {
             self.slow_path_assumptions
                 .resize(self.slow_paths.len(), assumptions);
         }
+        self.in_stack_run = false;
         if fallback.pending_at_resume.is_none() {
             self.flush_flags();
         } else if cfg!(test) {
-            // A register the fallback saved may still be named at `resume`: rsp, when a run's
-            // pushes and pops cancel out and the fast path never writes it.
+            // What the record at `resume` has in the frame was put there before the run.
             let saved = |flags: Option<PendingFlags>| flags.map_or(0, |flags| flags.saved_slots());
             assert_eq!(
-                saved(fallback.pending_at_resume) & !saved(self.pending_flags),
+                saved(fallback.pending_at_resume) & !saved(fallback.pending_flags),
                 0,
-                "a stack run's fallback left out part of the flag record"
+                "a stack run saved part of the flag record"
             );
         }
         self.pending_flags = None;

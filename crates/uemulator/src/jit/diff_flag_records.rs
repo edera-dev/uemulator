@@ -4,6 +4,7 @@
 //! where an interrupt would push them, and a fault between two writers.
 
 use super::diff_tests::*;
+use crate::cpu::cet::{CET_SH_STK_EN, CR4_CET};
 use crate::testkit::*;
 
 const JNZ: u8 = 0x5;
@@ -221,6 +222,10 @@ fn a_fault_after_a_stack_run_overwrote_the_result_shows_its_flags() {
         &[0x48, 0x39, 0xc8],       // cmp rax, rcx
         &[0x48, 0xc1, 0xe0, 0x03], // shl rax, 3
         &[0x48, 0xff, 0xc8],       // dec rax
+        &[0x48, 0x1b, 0x03],       // sbb rax, [rbx]
+        &[0x48, 0x03, 0x03],       // add rax, [rbx]
+        &[0x48, 0x3b, 0x03],       // cmp rax, [rbx]
+        &[0x48, 0x3b, 0x23],       // cmp rsp, [rbx]
     ];
     #[rustfmt::skip]
     let runs: &[&[u8]] = &[
@@ -237,13 +242,15 @@ fn a_fault_after_a_stack_run_overwrote_the_result_shows_its_flags() {
             // The first compare leaves an eax with other flags where the frame would hold the
             // writer's register.
             //   mov eax, 0x80000005; cmp eax, ecx; mov eax, 1; mov rdx, [rbx]; <writer>; <run>;
-            //   mov rdx, [r13] (faults); add rdx, rdx; hlt
+            //   mov rdx, [r13] (faults); add rdx, rdx; call $+6; hlt; hlt
             let code = [
                 &[0xb8, 0x05, 0, 0, 0x80, 0x39, 0xc8, 0xb8, 1, 0, 0, 0][..],
                 &[0x48, 0x8b, 0x13],
                 writer,
                 run,
-                &[0x49, 0x8b, 0x55, 0x00, 0x48, 0x01, 0xd2, HLT],
+                &[
+                    0x49, 0x8b, 0x55, 0x00, 0x48, 0x01, 0xd2, 0xe8, 1, 0, 0, 0, HLT, HLT,
+                ],
             ]
             .concat();
             run_checked(&code, |harness| {
@@ -251,6 +258,10 @@ fn a_fault_after_a_stack_run_overwrote_the_result_shows_its_flags() {
                 harness.cpu.gpr[RCX] = 0x8000_0001;
                 // Not canonical.
                 harness.cpu.gpr[R13] = 1 << 63;
+                // The call's out-of-line path, with a shadow stack, never comes back. (`call $+5`
+                // has none: it does not push on the shadow stack.)
+                harness.cpu.cr4 |= CR4_CET;
+                harness.cpu.cet.s_cet = CET_SH_STK_EN;
             });
         }
     }
