@@ -693,7 +693,7 @@ impl PciHost {
         }
     }
 
-    /// Lets the virtio and NVMe disks run slow requests on worker threads, which call `notifier`
+    /// Lets the disks (but IDE ones) run slow requests on worker threads, which call `notifier`
     /// when `poll_collecting` has one to complete; `None` ends the workers. Not a virtio disk
     /// whose doorbells are deferred: its backend may only be called from the device thread.
     pub fn set_disk_notifier(&mut self, notifier: Option<JobNotifier>) {
@@ -706,6 +706,9 @@ impl PciHost {
                 .controller()
                 .disk_port()
                 .set_notifier(notifier.clone());
+        }
+        if let Some(ahci) = &mut self.ahci {
+            ahci.controller().set_disk_notifier(notifier);
         }
     }
 
@@ -1336,7 +1339,8 @@ impl PciHost {
     }
 
     /// Whether a write to `phys_addr` rings a disk's doorbell, which the write itself serves to the
-    /// end: the data is transferred, the completion posted and the interrupt sent.
+    /// end: the data is transferred, the completion posted and the interrupt sent. That is so of
+    /// every AHCI register; its driver writes four of them per command.
     pub fn serves_doorbell_inline(&self, phys_addr: u64) -> bool {
         self.funcs
             .iter()
@@ -1347,6 +1351,10 @@ impl PciHost {
                 .iter()
                 .find_map(|nvme| nvme.decodes(phys_addr))
                 .is_some_and(Nvme::is_doorbell)
+            || self
+                .ahci
+                .as_ref()
+                .is_some_and(|ahci| ahci.decodes(phys_addr).is_some())
     }
 
     /// None if the EHCI BAR does not decode `phys_addr`.
@@ -1454,7 +1462,9 @@ impl PciHost {
         raise: &mut Vec<u8>,
         messages: &mut Vec<InterruptRequest>,
     ) {
-        let PciHost { funcs, iommu, .. } = self;
+        let PciHost {
+            funcs, ahci, iommu, ..
+        } = self;
         for f in funcs {
             let interrupted = match iommu {
                 Some(iommu) => mem.with_dma(iommu, f.devfn as u16, |mem| f.transport.poll(mem)),
@@ -1474,6 +1484,15 @@ impl PciHost {
             };
             raise.extend(line);
             collect_nvme_messages(function, messages);
+        }
+        if let Some(function) = ahci {
+            let line = match iommu {
+                Some(iommu) => {
+                    mem.with_dma(iommu, function.devfn() as u16, |mem| function.poll(mem))
+                }
+                None => function.poll(mem),
+            };
+            raise.extend(line);
         }
         for function in &mut self.e1000e {
             let line = match iommu {

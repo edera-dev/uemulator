@@ -114,8 +114,11 @@ impl ExecMem {
         }
     }
 
-    /// Replaces one aligned 64-bit data word inside generated code (a cross-page link's expected
-    /// host page) with a single atomic store, as `write_word` does for an instruction.
+    /// Replaces one aligned 64-bit word inside generated code (a cross-page link's expected host
+    /// page) with a single atomic store. On aarch64 generated code loads the word, so the
+    /// instruction cache need not hear of it. On x86-64 it is the immediate of a `movabs`, which
+    /// is code: native caches are coherent, but Rosetta has to be told that its translation of
+    /// it is stale, or the link would never be taken.
     pub fn write_u64(&self, offset: usize, value: u64) {
         assert!(
             offset.is_multiple_of(core::mem::size_of::<u64>())
@@ -130,6 +133,7 @@ impl ExecMem {
             let _writable = self.writable();
             core::sync::atomic::AtomicU64::from_ptr(target)
                 .store(value, core::sync::atomic::Ordering::Release);
+            #[cfg(not(target_arch = "aarch64"))]
             imp::flush(target as *mut u8, core::mem::size_of::<u64>());
         }
     }

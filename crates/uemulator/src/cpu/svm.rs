@@ -13,7 +13,7 @@
 //! executes `vmrun` is not supported (it is intercepted like any other VMRUN, and without that
 //! intercept the instruction is #UD).
 
-use super::decode::Insn;
+use super::decode::{Insn, NO_SEG};
 use super::exception::Exception;
 use super::flags::*;
 use super::mem::AccessKind;
@@ -73,14 +73,19 @@ const VMCB_PAUSE_FILTER_COUNT: u64 = 0x3e;
 const VMCB_INTERCEPT5: u64 = 0x14;
 const INTERCEPT_INVLPGB: u32 = 1 << 0;
 const INTERCEPT_INVLPGB_ILLEGAL: u32 = 1 << 1;
+const INTERCEPT_INVPCID: u32 = 1 << 2;
 const INTERCEPT_MCOMMIT: u32 = 1 << 3;
 const INTERCEPT_TLBSYNC: u32 = 1 << 4;
 const VMEXIT_INVLPGB: u64 = 0xa0;
 const VMEXIT_INVLPGB_ILLEGAL: u64 = 0xa1;
+const VMEXIT_INVPCID: u64 = 0xa2;
 const VMEXIT_MCOMMIT: u64 = 0xa3;
 const VMEXIT_TLBSYNC: u64 = 0xa4;
 const VMCB_IOPM_BASE: u64 = 0x40;
 const VMCB_MSRPM_BASE: u64 = 0x48;
+const IOPM_BYTES: u64 = 3 * PAGE_SIZE;
+const MSRPM_BYTES: u64 = 2 * PAGE_SIZE;
+const PHYSICAL_ADDRESS_LIMIT: u64 = 1 << super::sys::PHYSICAL_ADDRESS_BITS;
 const VMCB_TSC_OFFSET: u64 = 0x50;
 const VMCB_ASID: u64 = 0x58;
 /// One byte: which translations VMRUN flushes before it starts the guest (APM 15.16.1).
@@ -278,7 +283,11 @@ const IOIO_REP: u64 = 1 << 3;
 const IOIO_SIZE_8: u64 = 1 << 4;
 const IOIO_SIZE_16: u64 = 1 << 5;
 const IOIO_SIZE_32: u64 = 1 << 6;
+const IOIO_ADDRESS_16: u64 = 1 << 7;
+const IOIO_ADDRESS_32: u64 = 1 << 8;
 const IOIO_ADDRESS_64: u64 = 1 << 9;
+/// The segment of a string instruction's memory side, as an index into `Cpu::seg`.
+const IOIO_SEGMENT_SHIFT: u32 = 10;
 const IOIO_PORT_SHIFT: u32 = 16;
 
 /// The I/O permission map covers ports 0..=0xffff, one bit each.
@@ -818,7 +827,7 @@ impl ParkedTlb {
         (&mut self.entries, &self.filled)
     }
 
-    fn empty() -> Box<Self> {
+    pub(super) fn empty() -> Box<Self> {
         Box::new(ParkedTlb {
             entries: super::empty_tlb(),
             filled: vec![0; TLB_FILLED_WORDS],
@@ -1159,6 +1168,9 @@ impl Cpu {
         let guest_s_cet = self.vmcb_read(vmcb, SAVE_S_CET, 8);
         let asid = self.vmcb_read(vmcb, VMCB_ASID, 4);
         let cs = self.vmcb_segment(vmcb, SAVE_CS);
+        // The low bits of a permission map's address are ignored.
+        let iopm = self.vmcb_read(vmcb, VMCB_IOPM_BASE, 8) & !(PAGE_SIZE - 1);
+        let msrpm = self.vmcb_read(vmcb, VMCB_MSRPM_BASE, 8) & !(PAGE_SIZE - 1);
         let long_mode_paging = guest_efer & EFER_LME != 0 && guest_cr0 & CR0_PG_BIT != 0;
         // Consistency checks (APM 15.5.1).
         let invalid = guest_efer & EFER_SVME == 0
@@ -1173,6 +1185,8 @@ impl Cpu {
             || guest_dr7 & DR_HIGH_BITS != 0
             || intercept4 & INTERCEPT_VMRUN == 0
             || asid == 0
+            || iopm > PHYSICAL_ADDRESS_LIMIT - IOPM_BYTES
+            || msrpm > PHYSICAL_ADDRESS_LIMIT - MSRPM_BYTES
             || (long_mode_paging
                 && (guest_cr0 & CR0_PE_BIT == 0
                     || guest_cr4 & CR4_PAE == 0
@@ -1229,8 +1243,8 @@ impl Cpu {
             intercept3,
             intercept4,
             intercept5: self.vmcb_read(vmcb, VMCB_INTERCEPT5, 4) as u32,
-            iopm: self.vmcb_read(vmcb, VMCB_IOPM_BASE, 8),
-            msrpm: self.vmcb_read(vmcb, VMCB_MSRPM_BASE, 8),
+            iopm,
+            msrpm,
             tsc_offset: self.vmcb_read(vmcb, VMCB_TSC_OFFSET, 8),
             nested_cr3: nested.then(|| self.vmcb_read(vmcb, VMCB_N_CR3, 8)),
             nested_walk_controls: if nested {
@@ -1286,7 +1300,10 @@ impl Cpu {
         self.dr[6] = guest_dr6;
         self.dr[7] = guest_dr7;
         let rflags = self.vmcb_read(vmcb, SAVE_RFLAGS, 8);
-        self.eflags = (rflags & !(VM | RF)) | RESERVED_ONE;
+        // RF as well: a guest entered at the instruction its breakpoint handler returned to must
+        // not take that breakpoint again. VM means nothing outside protected mode or under LMA.
+        let virtual_8086 = guest_cr0 & CR0_PE != 0 && self.efer & EFER_LMA == 0;
+        self.eflags = (rflags & !if virtual_8086 { 0 } else { VM }) | RESERVED_ONE;
         self.lazy_op = LazyFlagsOp::Eflags;
         self.rip = self.vmcb_read(vmcb, SAVE_RIP, 8);
         self.gpr[GPR_RSP] = self.vmcb_read(vmcb, SAVE_RSP, 8);
@@ -1729,6 +1746,17 @@ impl Cpu {
         ))
     }
 
+    /// Whether a physical interrupt can be taken, an interrupt shadow aside. In a guest with
+    /// V_INTR_MASKING the mask is the host's IF at VMRUN, and the guest's own IF holds back only
+    /// its virtual interrupts (APM Vol. 2 15.21.1). Also whether one ends a halt: a masked one
+    /// must not, or the vCPU would find it pending, not take it and look again for ever.
+    pub(super) fn physical_interrupts_enabled(&self) -> bool {
+        match &self.svm.guest {
+            Some(guest) if guest.interrupt_masking => guest.host.eflags & IF != 0,
+            _ => self.eflags & IF != 0,
+        }
+    }
+
     /// Housekeeping before each guest instruction: physical NMIs and interrupts (the NMI and INTR
     /// intercepts) and virtual interrupts. Returns true when a #VMEXIT happened.
     ///
@@ -1758,7 +1786,12 @@ impl Cpu {
         let Some(guest) = &self.svm.guest else {
             return false;
         };
-        if self.dev.lock().interrupt_pending() && guest.intercept3 & INTERCEPT_INTR != 0 {
+        // A masked interrupt stays pending in the APIC.
+        if guest.intercept3 & INTERCEPT_INTR != 0
+            && self.physical_interrupts_enabled()
+            && (guest.interrupt_masking || !self.interrupt_shadow)
+            && self.dev.lock().interrupt_pending()
+        {
             let next = self.rip;
             self.vmexit(VMEXIT_INTR, 0, 0, next);
             return true;
@@ -1777,9 +1810,7 @@ impl Cpu {
             let _ = self.deliver_virtual_nmi();
             return false;
         }
-        if virtual_gif
-            && guest.avic.is_some()
-            && self.eflags & IF != 0
+        if self.avic_page_open_to_interrupts().is_some()
             && !self.interrupt_shadow
             && let Some(vector) = self.avic_accept_interrupt()
         {
@@ -1946,7 +1977,23 @@ impl Cpu {
                                 2 => IOIO_SIZE_16,
                                 _ => IOIO_SIZE_32,
                             }
-                            | IOIO_ADDRESS_64;
+                            | if i.addr16 {
+                                IOIO_ADDRESS_16
+                            } else if i.addr32 {
+                                IOIO_ADDRESS_32
+                            } else {
+                                IOIO_ADDRESS_64
+                            }
+                            | if string {
+                                let segment = match (input, i.seg) {
+                                    (true, _) => SEG_ES,
+                                    (false, NO_SEG) => SEG_DS,
+                                    (false, overridden) => overridden as usize,
+                                };
+                                (segment as u64) << IOIO_SEGMENT_SHIFT
+                            } else {
+                                0
+                            };
                         Some((VMEXIT_IOIO, info1, next))
                     } else {
                         None
@@ -1983,6 +2030,16 @@ impl Cpu {
                 i.rm as u64 & ACCESS_GPR_MASK,
                 0,
             )),
+            // decode assists: the descriptor's linear address and the type
+            0x282 if i.p66 && self.svm_intercepts_invpcid() => {
+                self.need_cpl0()?;
+                match self.modrm_location(i, next)? {
+                    super::exec::Loc::Mem(linear) => {
+                        Some((VMEXIT_INVPCID, linear, self.gpr[i.reg as usize]))
+                    }
+                    _ => None,
+                }
+            }
             // clts writes CR0 (only TS, which the selective intercept ignores)
             0x106 => simple(VMEXIT_CR_WRITE, cr_bits & CR_INTERCEPT_CR0_WRITE != 0),
             // smsw reads CR0, lmsw writes it (MP, EM, TS, and PE only upwards); neither names a GPR
@@ -1993,6 +2050,7 @@ impl Cpu {
                 if cr_bits & CR_INTERCEPT_CR0_WRITE != 0 {
                     Some((VMEXIT_CR_WRITE, 0, 0))
                 } else if v3 & INTERCEPT_CR0_SELECTIVE_WRITE != 0 {
+                    self.need_cpl0()?;
                     let location = self.modrm_location(i, next)?;
                     let msw = self.load_operand(location, 2, i)?;
                     let loaded =
@@ -2068,8 +2126,68 @@ impl Cpu {
             _ => None,
         };
         match hit {
-            Some((code, info1, info2)) => Err(self.vmexit(code, info1, info2, next)),
+            Some((code, info1, info2)) => {
+                self.svm_checks_before_intercept(i)?;
+                Err(self.vmexit(code, info1, info2, next))
+            }
             None => Ok(()),
+        }
+    }
+
+    fn svm_intercepts_invpcid(&self) -> bool {
+        self.svm
+            .guest
+            .as_ref()
+            .is_some_and(|guest| guest.intercept5 & INTERCEPT_INVPCID != 0)
+    }
+
+    /// The faults an intercepted instruction takes instead of exiting. Hypervisors rely on them:
+    /// KVM performs an intercepted wrmsr or hlt without looking at the guest's CPL. The
+    /// instructions not listed exit first (APM Vol. 2 table 15-7, and the `PRE_EX` entries of
+    /// KVM's `x86_intercept_map`): pushf, popf, iret, int, cpuid, pause, vmmcall.
+    fn svm_checks_before_intercept(&mut self, i: &Insn) -> ExecResult<()> {
+        let reg = (i.reg & 7) as u32;
+        match i.op {
+            // hlt, invd, wbinvd, wrmsr, rdmsr, clts, mov to and from CR and DR
+            0xf4 | 0x108 | 0x109 | 0x130 | 0x132 | 0x106 | 0x120..=0x123 => self.need_cpl0(),
+            0x131 => self.time_stamp_check(),
+            0x133 => self.performance_counter_check(),
+            0xe4..=0xe7 | 0xec..=0xef | 0x6c..=0x6f => {
+                let port = if matches!(i.op, 0xe4..=0xe7) {
+                    i.imm as u8 as u16
+                } else {
+                    self.gpr[RDX] as u16
+                };
+                let size = match (i.op & 1 == 0, i.opsize) {
+                    (true, _) => 1,
+                    (false, 2) => 2,
+                    (false, _) => 4,
+                };
+                self.check_io_permission(port, size)
+            }
+            // sldt, str; lldt, ltr
+            0x100 if self.cr0 & CR0_PE == 0 || self.eflags & VM != 0 => {
+                Err(Exception::invalid_opcode())
+            }
+            0x100 if reg < 2 => self.umip_check(),
+            0x100 => self.need_cpl0(),
+            0x101 if reg == GROUP7_SMSW => self.umip_check(),
+            0x101 if reg == GROUP7_LMSW => self.need_cpl0(),
+            // sgdt, sidt; lgdt, lidt, invlpg
+            0x101 if i.md != 3 && reg < 2 => self.umip_check(),
+            0x101 if i.md != 3 => self.need_cpl0(),
+            0x101 => match i.modrm {
+                // monitor, mwait
+                0xc8 | 0xc9 => self.need_cpl0(),
+                // xsetbv exits before its CPL check, but not before CR4.OSXSAVE is looked at
+                0xd1 if self.cr4 & super::sys::CR4_OSXSAVE == 0 => Err(Exception::invalid_opcode()),
+                // the SVM instructions but vmmcall
+                0xd8 | 0xda..=0xdf => self.svm_instruction_checks(),
+                0xf9 => self.time_stamp_check(),
+                super::invlpgb::MODRM_INVLPGB | super::invlpgb::MODRM_TLBSYNC => self.need_cpl0(),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
         }
     }
 }
@@ -2410,6 +2528,50 @@ mod tests {
         assert!(!displaced(&h));
     }
 
+    /// So does the stack entry (`TLB_HEADER_ENTRIES`), and a write right that goes away while it is
+    /// parked goes from it too.
+    #[test]
+    fn the_stack_entry_is_parked_with_its_tlb() {
+        const HOSTS: TlbEntry = TlbEntry { tag: 5, addend: 0 };
+        let stack = crate::cpu::mem::tlb_stack_index(false);
+        let space = GuestAddressSpace {
+            asid: 1,
+            nested_cr3: None,
+            nested_walk_controls: 0,
+            cr0: 0,
+            cr3: 0,
+            cr4: 0,
+            efer: 0,
+        };
+        for revoked in [false, true] {
+            let mut h = Harness::new(&[0xf4]);
+            h.cpu.tlb[stack] = HOSTS;
+            h.cpu.enter_guest_tlb(space, TLB_CONTROL_NOTHING);
+            assert_eq!(
+                h.cpu.tlb[stack], EMPTY_STACK_ENTRY,
+                "the guest got the host's"
+            );
+            h.cpu.tlb[stack] = TlbEntry { tag: 6, addend: 0 };
+            if revoked {
+                h.cpu.revoke_all_write_tags();
+            }
+            h.cpu.leave_guest_tlb(space);
+            let expected = if revoked { EMPTY_STACK_ENTRY } else { HOSTS };
+            assert_eq!(h.cpu.tlb[stack], expected, "revoked {revoked}");
+            h.cpu.enter_guest_tlb(space, TLB_CONTROL_FLUSH_ALL);
+            assert_eq!(h.cpu.tlb[stack], EMPTY_STACK_ENTRY, "TLB_CONTROL");
+        }
+        // Made under EFLAGS.AC, parked, and AC is clear when it comes back.
+        let mut h = Harness::new(&[0xf4]);
+        h.cpu.tlb[stack] = HOSTS;
+        h.cpu.tlb_holds_ac_translations = true;
+        h.cpu.enter_guest_tlb(space, TLB_CONTROL_NOTHING);
+        h.cpu.leave_guest_tlb(space);
+        assert_eq!(h.cpu.tlb[stack], HOSTS);
+        h.cpu.forget_ac_translations();
+        assert_eq!(h.cpu.tlb[stack], EMPTY_STACK_ENTRY, "AC");
+    }
+
     fn under_jit(test: fn()) {
         USE_JIT.with(|flag| flag.set(true));
         test();
@@ -2499,7 +2661,8 @@ mod tests {
                 BeforeStep::Exit(reason) => panic!("machine exit: {reason:?}"),
                 BeforeStep::Idled => continue,
                 BeforeStep::Execute => {}
-                BeforeStep::Yield | BeforeStep::Halted => unreachable!("one vCPU"),
+                BeforeStep::Yield => continue,
+                BeforeStep::Halted => unreachable!("one vCPU"),
                 BeforeStep::Debug(_) => unreachable!("no debugger"),
             }
             // as in `Cpu::run`: the shadow of `sti`/`mov ss` covers exactly one instruction
@@ -2649,6 +2812,8 @@ mod tests {
             let mut h = rig(code);
             put(&mut h, VMCB_INTERCEPT3, 4, v3 as u64);
             put(&mut h, VMCB_INTERCEPT4, 4, (INTERCEPT_VMRUN | v4) as u64);
+            let cr4 = get(&h, SAVE_CR4, 8);
+            put(&mut h, SAVE_CR4, 8, cr4 | crate::cpu::sys::CR4_OSXSAVE);
             run(&mut h);
             assert_eq!(get(&h, VMCB_EXITCODE, 8), expected, "{code:02x?}");
             assert_eq!(
@@ -2905,6 +3070,9 @@ mod tests {
     fn an_inconsistent_vmcb_is_vmexit_invalid_and_the_host_carries_on() {
         consistency_failure(|h| put(h, SAVE_EFER, 8, EFER_LME | EFER_LMA)); // SVME clear
         consistency_failure(|h| put(h, VMCB_ASID, 4, 0));
+        // a permission map that ends beyond physical memory's limit
+        consistency_failure(|h| put(h, VMCB_IOPM_BASE, 8, (1 << 52) - 0x2000));
+        consistency_failure(|h| put(h, VMCB_MSRPM_BASE, 8, (1 << 52) - 0x1000));
         consistency_failure(|h| put(h, VMCB_INTERCEPT4, 4, 0)); // VMRUN not intercepted
         consistency_failure(|h| put(h, SAVE_CR0, 8, 1 << 32));
         consistency_failure(|h| {
@@ -3274,6 +3442,7 @@ mod tests {
             4,
             (INTERCEPT_CPUID | INTERCEPT_INTR) as u64,
         );
+        put(&mut h, SAVE_RFLAGS, 8, RESERVED_ONE | IF);
         h.cpu.dev.pic.raise(1);
         run(&mut h);
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_INTR);
@@ -3861,6 +4030,24 @@ mod tests {
         put(&mut h, VMCB_N_CR3, 8, NPT);
         put(&mut h, SAVE_G_PAT, 8, 0x0007_0406_0007_0406);
         h
+    }
+
+    /// With several vCPUs MONITOR reads the line it arms; a nested fault on it has already
+    /// left the guest.
+    #[test]
+    fn monitor_of_an_unmapped_nested_page_exits() {
+        // mov eax, 0x800000; xor ecx, ecx; xor edx, edx; monitorx; cpuid
+        const GUEST: &[u8] = &[
+            0xb8, 0, 0, 0x80, 0, 0x31, 0xc9, 0x31, 0xd2, 0x0f, 0x01, 0xfa, 0x0f, 0xa2,
+        ];
+        for multi in [false, true] {
+            let mut h = nested_rig(GUEST);
+            h.write_u64(NPT + 0x3000, 0);
+            h.cpu.multi = multi;
+            run(&mut h);
+            assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF, "multi {multi}");
+            assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE + 9, "multi {multi}");
+        }
     }
 
     #[test]
@@ -5064,6 +5251,100 @@ mod tests {
         }
     }
 
+    /// Another vCPU's interrupt ends the `hlt` of a guest with AVIC, through the doorbell MSR or an
+    /// IPI from its own guest, although the halted vCPU's host has physical interrupts masked.
+    #[test]
+    fn an_avic_doorbell_ends_a_guests_halt() {
+        use crate::cpu::smp_tests::start_in_long_mode;
+        use crate::testkit::{run_smp_with, run_threads_with};
+        const VECTOR: u8 = 0x46;
+        const READY: u64 = 0x1000;
+        const NOTE: u64 = 0x1008;
+        const SENDER_CODE: u64 = 0x3e_0000;
+        const SENDER_VMCB: u64 = 0x3e_8000;
+        const SENDER_STACK: u64 = 0x3e_f000;
+        // mov byte [address], 1
+        let note = |address: u64| {
+            let address = (address as u32).to_le_bytes();
+            [&[0xc6, 0x04, 0x25][..], &address, &[1]].concat()
+        };
+        // sti; hlt after the note; the handler leaves another and exits
+        let halting = [note(READY), vec![0xfb, 0xf4, 0x0f, 0xa2]].concat();
+        let handler = [note(NOTE), ASM_CPUID.to_vec()].concat();
+        // wait: pause; cmp byte [READY], 0; je wait; mov ecx, 2000000; l: dec ecx; jnz l, for the
+        // other thread to be asleep
+        let ready = (READY as u32).to_le_bytes();
+        let wait = [
+            &[0xf3, 0x90, 0x80, 0x3c, 0x25][..],
+            &ready,
+            &[
+                0, 0x74, 0xf4, 0xb9, 0x80, 0x84, 0x1e, 0, 0xff, 0xc9, 0x75, 0xfc,
+            ],
+        ]
+        .concat();
+        for through_ipi in [false, true] {
+            let mut h = avic_rig(&halting, &handler, &[VECTOR], false);
+            put(&mut h, VMCB_INTERCEPT3, 4, INTERCEPT_CPUID as u64);
+            let sender = if through_ipi {
+                let vmcb = h.read(VMCB, PAGE_SIZE as usize);
+                h.write(SENDER_VMCB, &vmcb);
+                h.write_u64(SENDER_VMCB + SAVE_RIP, SENDER_CODE + 0x100);
+                h.write_u64(SENDER_VMCB + VMCB_AVIC_BACKING_PAGE, TARGET_BACKING);
+                let entry = BACKING | PHYSICAL_ENTRY_VALID | PHYSICAL_ENTRY_IS_RUNNING;
+                h.write_u64(PHYSICAL_TABLE + TARGET_INDEX * 8, entry);
+                let guest = [
+                    wait.clone(),
+                    apic_store(APIC_ICR_HIGH, (TARGET_INDEX as u32) << 24),
+                    apic_store(APIC_ICR_LOW, VECTOR as u32),
+                    ASM_CPUID.to_vec(),
+                ]
+                .concat();
+                h.write(SENDER_CODE + 0x100, &guest);
+                HOST_CODE.to_vec()
+            } else {
+                // lock or dword [IRR word], bit; mov ecx, MSR; xor eax, eax; xor edx, edx; wrmsr;
+                // hlt
+                let word = BACKING + APIC_IRR + (VECTOR as u64 / 32) * 0x10;
+                [
+                    wait.clone(),
+                    vec![0xf0, 0x81, 0x0c, 0x25],
+                    (word as u32).to_le_bytes().to_vec(),
+                    (1u32 << (VECTOR % 32)).to_le_bytes().to_vec(),
+                    vec![0xb9],
+                    MSR_AVIC_DOORBELL.to_le_bytes().to_vec(),
+                    vec![0x31, 0xc0, 0x31, 0xd2, 0x0f, 0x30, 0xf4],
+                ]
+                .concat()
+            };
+            h.write(SENDER_CODE, &sender);
+            for (threads, jit) in [(false, false), (false, true), (true, false), (true, true)] {
+                let setup = |cpu: &mut Cpu| {
+                    let size = cpu.ram.len();
+                    cpu.ram[0..size].copy_from_slice(&h.cpu.ram[0..size]);
+                    cpu.efer |= EFER_SVME;
+                    cpu.gpr[RAX] = VMCB;
+                };
+                let prepare = |cpus: &mut [Cpu]| {
+                    let (first, others) = cpus.split_first_mut().unwrap();
+                    start_in_long_mode(&mut others[0], first, SENDER_CODE, SENDER_STACK);
+                    others[0].gpr[RAX] = SENDER_VMCB;
+                };
+                let context = format!("ipi {through_ipi}, threads {threads}, jit {jit}");
+                let (exit, note) = if threads {
+                    let run = run_threads_with(HOST_CODE, 2, jit, setup, prepare);
+                    let note = run.read(NOTE, 1)[0];
+                    (run.exit, note)
+                } else {
+                    let run = run_smp_with(HOST_CODE, 2, jit, setup, prepare);
+                    let note = run.read(NOTE, 1)[0];
+                    (run.exit, note)
+                };
+                assert_eq!(note, 1, "{context}: the guest slept on, {exit:?}");
+                assert!(matches!(exit, ExitReason::Shutdown), "{context}: {exit:?}");
+            }
+        }
+    }
+
     #[test]
     fn the_avic_doorbell_is_write_only() {
         let mut h = rig(ASM_HLT);
@@ -5528,5 +5809,345 @@ mod tests {
             run(&mut h);
             assert_eq!(get(&h, VMCB_EXITCODE, 8), expected, "{controls:#x}");
         }
+    }
+
+    /// Every bit of the I/O and MSR permission maps, and every CR and DR access.
+    fn intercept_everything(h: &mut Harness) {
+        put(h, VMCB_IOPM_BASE, 8, IOPM);
+        h.write(IOPM, &[0xff; 0x3000]);
+        put(h, VMCB_MSRPM_BASE, 8, MSRPM);
+        h.write(MSRPM, &[0xff; 0x2000]);
+        put(h, VMCB_INTERCEPT_CR, 4, u32::MAX as u64);
+        put(h, VMCB_INTERCEPT_DR, 4, u32::MAX as u64);
+        put(h, VMCB_INTERCEPT_EXCEPTIONS, 4, u32::MAX as u64);
+        let not_events = INTERCEPT_INTR | INTERCEPT_NMI | INTERCEPT_VINTR;
+        put(h, VMCB_INTERCEPT3, 4, !not_events as u64);
+        put(h, VMCB_INTERCEPT4, 4, u32::MAX as u64);
+        put(h, VMCB_INTERCEPT5, 4, u32::MAX as u64);
+    }
+
+    /// APM table 15-7: an instruction that is a fault at CPL 3 faults there, intercepted or not. A
+    /// hypervisor handles the exit as the guest kernel's doing: KVM would load CR4 or write an MSR
+    /// for a guest process.
+    #[test]
+    fn a_privileged_instruction_faults_in_guest_user_mode_before_its_intercept() {
+        const UD: u64 = 6;
+        const GP: u64 = 13;
+        let with_modrm_disp32 = |opcode: &[u8], reg: u8| {
+            let mut code = opcode.to_vec();
+            code.extend([reg << 3 | 5, 0, 0, 0, 0]);
+            code
+        };
+        let group6 = |reg| with_modrm_disp32(&[0x0f, 0x00], reg);
+        let group7 = |reg| with_modrm_disp32(&[0x0f, 0x01], reg);
+        let cases = [
+            (vec![0xf4], GP),
+            (vec![0x0f, 0x22, 0xe0], GP),             // mov cr4, rax
+            (vec![0x0f, 0x20, 0xc0], GP),             // mov rax, cr0
+            (vec![0x0f, 0x23, 0xf8], GP),             // mov dr7, rax
+            (vec![0x0f, 0x21, 0xf0], GP),             // mov rax, dr6
+            (vec![0x0f, 0x06], GP),                   // clts
+            (vec![0x0f, 0x08], GP),                   // invd
+            (vec![0x0f, 0x09], GP),                   // wbinvd
+            (vec![0x0f, 0x30], GP),                   // wrmsr
+            (vec![0x0f, 0x32], GP),                   // rdmsr
+            (vec![0xec], GP),                         // in al, dx
+            (vec![0xe6, 0x80], GP),                   // out 0x80, al
+            (vec![0x6e], GP),                         // outsb
+            (vec![0x0f, 0x31], GP),                   // rdtsc, with CR4.TSD
+            (vec![0x0f, 0x01, 0xf9], GP),             // rdtscp
+            (vec![0x0f, 0x33], GP),                   // rdpmc, without CR4.PCE
+            (vec![0x0f, 0x01, 0xc8], GP),             // monitor
+            (vec![0x0f, 0x01, 0xc9], GP),             // mwait
+            (vec![0x0f, 0x01, 0xd1], UD),             // xsetbv, without CR4.OSXSAVE
+            (vec![0x0f, 0x01, 0xd8], GP),             // vmrun
+            (vec![0x0f, 0x01, 0xda], GP),             // vmload
+            (vec![0x0f, 0x01, 0xdb], GP),             // vmsave
+            (vec![0x0f, 0x01, 0xdc], GP),             // stgi
+            (vec![0x0f, 0x01, 0xdd], GP),             // clgi
+            (vec![0x0f, 0x01, 0xdf], GP),             // invlpga
+            (vec![0x0f, 0x01, 0xe0], GP),             // smsw eax, with CR4.UMIP
+            (vec![0x0f, 0x01, 0xf0], GP),             // lmsw ax
+            (vec![0x66, 0x0f, 0x38, 0x82, 0x00], GP), // invpcid rax, [rax]
+            (group6(0), GP),
+            (group6(1), GP),
+            (group6(2), GP),
+            (group6(3), GP),
+            (group7(0), GP),
+            (group7(1), GP),
+            (group7(2), GP),
+            (group7(3), GP),
+            (group7(7), GP),
+        ];
+        for (code, vector) in cases {
+            let (mut h, ()) = rig_prepared(
+                &code,
+                crate::cpu::legacy_support::make_identity_map_user_accessible,
+            );
+            intercept_everything(&mut h);
+            put(&mut h, SAVE_CPL, 1, USER_CPL as u64);
+            let cr4 = get(&h, SAVE_CR4, 8) & !crate::cpu::sys::CR4_OSXSAVE;
+            let checked = crate::cpu::sys::CR4_TSD | crate::cpu::sys::CR4_UMIP;
+            put(&mut h, SAVE_CR4, 8, cr4 | checked);
+            run(&mut h);
+            assert_eq!(
+                get(&h, VMCB_EXITCODE, 8),
+                VMEXIT_EXCEPTION + vector,
+                "{code:02x?}"
+            );
+            assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE);
+        }
+    }
+
+    /// These exit whatever the privilege (APM table 15-7: the intercept comes before the
+    /// exceptions).
+    #[test]
+    fn flag_and_interrupt_instructions_exit_from_guest_user_mode() {
+        for (code, expected) in [
+            (&[0x9c][..], VMEXIT_PUSHF),
+            (&[0x9d], VMEXIT_POPF),
+            (&[0xcf], VMEXIT_IRET),
+            (&[0xcd, 0x80], VMEXIT_INT),
+            (&[0x0f, 0x01, 0xd9], VMEXIT_VMMCALL),
+            (&[0x0f, 0xa2], VMEXIT_CPUID),
+        ] {
+            let (mut h, ()) = rig_prepared(
+                code,
+                crate::cpu::legacy_support::make_identity_map_user_accessible,
+            );
+            intercept_everything(&mut h);
+            put(&mut h, SAVE_CPL, 1, USER_CPL as u64);
+            run(&mut h);
+            assert_eq!(get(&h, VMCB_EXITCODE, 8), expected, "{code:02x?}");
+        }
+    }
+
+    /// KVM without nested paging keeps its shadow page tables in step by intercepting invpcid.
+    #[test]
+    fn invpcid_exits_with_its_descriptor_address_and_type() {
+        let mut h = rig(&[0x66, 0x0f, 0x38, 0x82, 0x03]); // invpcid rax, [rbx]
+        put(&mut h, VMCB_INTERCEPT5, 4, INTERCEPT_INVPCID as u64);
+        put(&mut h, SAVE_RAX, 8, 2);
+        h.cpu.gpr[RBX] = SCRATCH;
+        run(&mut h);
+        assert_eq!(exit(&h), (VMEXIT_INVPCID, SCRATCH, 2));
+        assert_eq!(get(&h, VMCB_NEXT_RIP, 8), GUEST_CODE + 5);
+    }
+
+    /// A physical interrupt the host has masked leaves a halted guest halted, though the guest's
+    /// own IF is set. Nothing else can wake this one, so the machine ends as for `cli; hlt`.
+    #[test]
+    fn a_masked_physical_interrupt_does_not_end_a_guests_halt() {
+        const MORE_THAN_THE_GUEST_NEEDS: usize = 100;
+        let mut h = rig(&[0xf4, 0x0f, 0xa2]);
+        init_pic(&mut h);
+        let intercepts = INTERCEPT_CPUID | INTERCEPT_INTR;
+        put(&mut h, VMCB_INTERCEPT3, 4, intercepts as u64);
+        put(&mut h, VMCB_V_INTR, 8, V_INTR_MASKING);
+        put(&mut h, SAVE_RFLAGS, 8, RESERVED_ONE | IF);
+        h.cpu.eflags = RESERVED_ONE;
+        enter_guest(&mut h);
+        h.cpu.dev.pic.raise(1);
+        let exit = (0..MORE_THAN_THE_GUEST_NEEDS).find_map(|_| match h.cpu.before_step() {
+            BeforeStep::Exit(reason) => Some(reason),
+            BeforeStep::Execute => {
+                let result = h.cpu.dispatch_step();
+                h.cpu.after_step(result)
+            }
+            _ => None,
+        });
+        assert!(matches!(exit, Some(ExitReason::Shutdown)), "{exit:?}");
+        assert!(h.cpu.halted && h.cpu.svm.guest.is_some());
+        assert!(!h.cpu.wake_condition(crate::cpu::vcpus::ATTENTION_IRQ));
+    }
+
+    /// SLDT, STR, LLDT and LTR do not exist in real and virtual-8086 mode: #UD, whatever is
+    /// intercepted.
+    #[test]
+    fn system_segment_instructions_are_undefined_before_their_intercept_without_segments() {
+        const UD: u64 = 6;
+        for (cr0, flags) in [(0, 0), (CR0_PE, VM)] {
+            let cpl = if flags == VM { USER_CPL } else { 0 };
+            for reg in 0..4 {
+                let mut h = rig(&[]);
+                h.write(0x7c00, &[0x0f, 0x00, 0xc0 | reg << 3]);
+                intercept_everything(&mut h);
+                set_guest_mode(&mut h, 0, cr0, 0, 0, 0);
+                let segment = crate::cpu::modes::real_mode_segment(0, cpl);
+                for offset in [SAVE_ES, SAVE_CS, SAVE_SS, SAVE_DS] {
+                    put_segment(&mut h, offset, segment);
+                }
+                put(&mut h, SAVE_CPL, 1, cpl as u64);
+                put(&mut h, SAVE_RFLAGS, 8, flags | RESERVED_ONE);
+                put(&mut h, SAVE_RIP, 8, 0x7c00);
+                run(&mut h);
+                assert_eq!(
+                    get(&h, VMCB_EXITCODE, 8),
+                    VMEXIT_EXCEPTION + UD,
+                    "0f 00 /{reg}, flags {flags:#x}"
+                );
+            }
+        }
+    }
+
+    /// VMRUN loads the VMCB's RFLAGS whole: a guest that exited in virtual-8086 mode goes back to
+    /// it, and one resumed with RF set gets past its instruction breakpoint.
+    #[test]
+    fn vmrun_loads_the_vm_and_rf_flags() {
+        // mov ax, 0x1234; mov ds, ax; cpuid
+        let mut h = rig(&[]);
+        h.write(0x7c00, &[0xb8, 0x34, 0x12, 0x8e, 0xd8, 0x0f, 0xa2]);
+        set_guest_mode(&mut h, 0, CR0_PE, 0, 0, 0);
+        let segment = crate::cpu::modes::real_mode_segment(0, USER_CPL);
+        for offset in [SAVE_ES, SAVE_CS, SAVE_SS, SAVE_DS] {
+            put_segment(&mut h, offset, segment);
+        }
+        put(&mut h, SAVE_CPL, 1, USER_CPL as u64);
+        put(&mut h, SAVE_RFLAGS, 8, VM | RESERVED_ONE);
+        put(&mut h, SAVE_RIP, 8, 0x7c00);
+        put(&mut h, SAVE_RSP, 8, 0x7000);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
+        assert_ne!(get(&h, SAVE_RFLAGS, 8) & VM, 0);
+        assert_eq!(get(&h, SAVE_DS + SEGMENT_BASE, 8), 0x1_2340);
+        assert_eq!(h.cpu.eflags & VM, 0);
+
+        const DEBUG_EXIT: u64 = VMEXIT_EXCEPTION + 1;
+        for (flags, expected) in [(0, DEBUG_EXIT), (RF, VMEXIT_CPUID)] {
+            let mut h = rig(&[0x90, 0x0f, 0xa2]);
+            put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 1 << 1);
+            h.cpu.dr[0] = GUEST_CODE;
+            put(&mut h, SAVE_DR7, 8, 0x402);
+            put(&mut h, SAVE_RFLAGS, 8, flags | RESERVED_ONE);
+            run(&mut h);
+            assert_eq!(get(&h, VMCB_EXITCODE, 8), expected, "flags {flags:#x}");
+        }
+    }
+
+    /// APM 15.13.1: what masks a physical interrupt while a guest runs is the host's RFLAGS.IF
+    /// under V_INTR_MASKING and the guest's own without it, and a masked one does not exit.
+    #[test]
+    fn a_masked_physical_interrupt_does_not_exit() {
+        for (masking, host_if, guest_if, exits) in [
+            (true, true, false, true),
+            (true, false, true, false),
+            (false, false, true, true),
+            (false, true, false, false),
+        ] {
+            let mut h = rig(&[0x90, 0x0f, 0xa2]);
+            init_pic(&mut h);
+            let intercepts = INTERCEPT_CPUID | INTERCEPT_INTR;
+            put(&mut h, VMCB_INTERCEPT3, 4, intercepts as u64);
+            let flag = |set: bool| if set { IF } else { 0 };
+            put(&mut h, SAVE_RFLAGS, 8, RESERVED_ONE | flag(guest_if));
+            put(
+                &mut h,
+                VMCB_V_INTR,
+                8,
+                if masking { V_INTR_MASKING } else { 0 },
+            );
+            h.cpu.eflags = RESERVED_ONE | flag(host_if);
+            enter_guest(&mut h);
+            h.cpu.dev.pic.raise(1);
+            run(&mut h);
+            let expected = if exits { VMEXIT_INTR } else { VMEXIT_CPUID };
+            assert_eq!(
+                get(&h, VMCB_EXITCODE, 8),
+                expected,
+                "masking {masking}, host IF {host_if}, guest IF {guest_if}"
+            );
+        }
+    }
+
+    /// EXITINFO1 of a string I/O exit names the address size and the segment of the memory side.
+    #[test]
+    fn a_string_io_exit_reports_its_address_size_and_segment() {
+        const ES: u64 = 0;
+        const DS: u64 = 3;
+        const GS: u64 = 5;
+        for (code, address_size, segment) in [
+            (&[0x6c][..], IOIO_ADDRESS_64, ES),
+            (&[0x67, 0x6c], IOIO_ADDRESS_32, ES),
+            (&[0x6e], IOIO_ADDRESS_64, DS),
+            (&[0x65, 0x6e], IOIO_ADDRESS_64, GS),
+        ] {
+            let mut h = rig(code);
+            intercept_everything(&mut h);
+            run(&mut h);
+            let (exit_code, info, _) = exit(&h);
+            assert_eq!(exit_code, VMEXIT_IOIO);
+            let sizes = IOIO_ADDRESS_16 | IOIO_ADDRESS_32 | IOIO_ADDRESS_64;
+            assert_eq!(info & sizes, address_size, "{code:02x?}");
+            assert_eq!(info >> IOIO_SEGMENT_SHIFT & 7, segment, "{code:02x?}");
+        }
+    }
+
+    /// Whatever a hypervisor puts in a VMCB and its guest then runs, the library must not panic.
+    #[test]
+    fn random_vmcbs_never_panic() {
+        use crate::cpu::random_tests::{Random, cases};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        const DEFAULT_CASES: u64 = 300;
+        const INSTRUCTIONS_PER_CASE: u64 = 150;
+        const FIELDS: [u64; 24] = [
+            VMCB_INTERCEPT_CR,
+            VMCB_INTERCEPT_EXCEPTIONS,
+            VMCB_INTERCEPT3,
+            VMCB_INTERCEPT4,
+            VMCB_INTERCEPT5,
+            VMCB_IOPM_BASE,
+            VMCB_MSRPM_BASE,
+            VMCB_NP_ENABLE,
+            VMCB_N_CR3,
+            avic::VMCB_AVIC_BACKING_PAGE,
+            avic::VMCB_AVIC_PHYSICAL_TABLE,
+            avic::VMCB_AVIC_APIC_BAR,
+            VMCB_EVENTINJ,
+            VMCB_V_INTR,
+            SAVE_RIP,
+            SAVE_RSP,
+            SAVE_RFLAGS,
+            SAVE_CR3,
+            SAVE_CR4,
+            SAVE_CR0,
+            SAVE_IDTR + SEGMENT_BASE,
+            SAVE_GDTR + SEGMENT_BASE,
+            SAVE_TR + SEGMENT_BASE,
+            SAVE_FS + SEGMENT_BASE,
+        ];
+        /// V_IRQ, V_GIF, V_NMI, V_NMI_MASK, V_INTR_MASKING, V_GIF enable, x2AVIC, AVIC.
+        const V_INTR_BITS: [u64; 8] = [8, 9, 11, 12, 24, 25, 30, 31];
+        let (cases, seed) = cases(DEFAULT_CASES);
+        let mut random = Random::new(seed);
+        let mut failed = 0;
+        for case in 0..cases {
+            let mut h = rig(&random.code());
+            let mut fields = Vec::new();
+            for _ in 0..random.below(5) {
+                let field = FIELDS[random.below(FIELDS.len() as u64) as usize];
+                let value = match field {
+                    VMCB_V_INTR => V_INTR_BITS
+                        .iter()
+                        .fold(0, |bits, bit| bits | random.below(2) << bit),
+                    VMCB_NP_ENABLE => random.below(1 << 6),
+                    SAVE_CR0 | SAVE_CR4 => get(&h, field, 8) ^ 1 << random.below(25),
+                    _ => random.value(),
+                };
+                let size = if field < VMCB_IOPM_BASE { 4 } else { 8 };
+                put(&mut h, field, size, value);
+                fields.push((field, value));
+            }
+            for register in 1..h.cpu.gpr.len() {
+                h.cpu.gpr[register] = random.value();
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                h.run(INSTRUCTIONS_PER_CASE);
+            }));
+            if outcome.is_err() {
+                println!("case {case}: {fields:x?}");
+                failed += 1;
+            }
+        }
+        assert_eq!(failed, 0);
     }
 }

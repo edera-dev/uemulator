@@ -372,6 +372,7 @@ fn bad_io_commands_fail_with_their_statuses() {
     );
     assert_eq!(wrong_namespace.status, Status::INVALID_NAMESPACE);
     assert_eq!(rig.io(IO_FLUSH, 0, 1, 0, 0), Status::SUCCESS);
+    assert_eq!(rig.io(IO_FLUSH, u64::MAX, 1, 0, 0), Status::SUCCESS);
     assert_eq!(
         rig.io(IO_DATASET_MANAGEMENT, 0, 1, DATA, 0),
         Status::SUCCESS
@@ -758,4 +759,52 @@ fn flush_command() -> Command {
         namespace: NAMESPACE_ID,
         ..Command::default()
     }
+}
+
+#[test]
+fn a_prp_list_joins_adjacent_pages_and_follows_its_chain_entry() {
+    let mut ram = vec![0u8; 1 << 20];
+    let mut put = |at: u64, pointer: u64| {
+        ram[at as usize..at as usize + 8].copy_from_slice(&pointer.to_le_bytes())
+    };
+    // The list starts two entries before its page's end: one page, then the next list page.
+    const LIST: u64 = 0x2000 - 2 * PRP_BYTES;
+    const NEXT_LIST: u64 = 0x5000;
+    put(LIST, 0x1_1000);
+    put(LIST + PRP_BYTES, NEXT_LIST);
+    for (index, page) in [0x1_2000u64, 0x1_3000, 0x3_0000].iter().enumerate() {
+        put(NEXT_LIST + index as u64 * PRP_BYTES, *page);
+    }
+    let mem = test_mem(&mut ram);
+    let segments = prp_segments(&mem, 0x1_0000, LIST, 4 * PAGE_BYTES + 512).ok();
+    assert_eq!(segments, Some(vec![(0x1_0000, 4 * 4096), (0x3_0000, 512)]));
+    // Exactly as many pages as the rest of the page has entries: the last one is data.
+    let segments = prp_segments(&mem, 0x1_0000, LIST, 3 * PAGE_BYTES).ok();
+    assert_eq!(
+        segments,
+        Some(vec![(0x1_0000, 2 * 4096), (NEXT_LIST, 4096)])
+    );
+    // Pages at the very top of the address space do not wrap around into page 0.
+    let mut ram = vec![0u8; 0x3000];
+    ram[0x1000..0x1008].copy_from_slice(&(u64::MAX - 4095).to_le_bytes());
+    let mem = test_mem(&mut ram);
+    let segments = prp_segments(&mem, 0x2000, 0x1000, 3 * PAGE_BYTES).ok();
+    assert_eq!(
+        segments,
+        Some(vec![(0x2000, 4096), (u64::MAX - 4095, 4096), (0, 4096)])
+    );
+}
+
+#[test]
+fn a_short_command_after_a_long_one_moves_only_its_own_bytes() {
+    let mut rig = Rig::with_io_queues();
+    rig.ram[DATA as usize..DATA as usize + 8192].fill(0x11);
+    assert_eq!(rig.io(IO_WRITE, 0, 16, DATA, DATA + 4096), Status::SUCCESS);
+    rig.ram[DATA as usize..DATA as usize + 512].fill(0x22);
+    assert_eq!(rig.io(IO_WRITE, 4, 1, DATA, 0), Status::SUCCESS);
+    assert_eq!(rig.io(IO_WRITE_ZEROES, 5, 1, 0, 0), Status::SUCCESS);
+    rig.ram[DATA as usize..DATA as usize + 8192].fill(0x33);
+    assert_eq!(rig.io(IO_READ, 3, 4, DATA, 0), Status::SUCCESS);
+    let sectors: Vec<u8> = rig.bytes(DATA, 2560).iter().copied().step_by(512).collect();
+    assert_eq!(sectors, [0x11, 0x22, 0, 0x11, 0x33]);
 }

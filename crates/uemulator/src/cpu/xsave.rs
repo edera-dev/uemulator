@@ -265,7 +265,12 @@ impl Cpu {
         if self.cr0 & CR0_TS != 0 {
             return Err(Exception::device_not_available());
         }
-        if address & (XSAVE_ALIGNMENT - 1) != 0 {
+        // An area that wraps at the top of the address space is refused, so the offsets into it
+        // cannot overflow. The standard format is the larger one: it has gaps.
+        let fits = address
+            .checked_add(enabled_area_size(XCR0_SUPPORTED) as u64)
+            .is_some();
+        if address & (XSAVE_ALIGNMENT - 1) != 0 || !fits {
             return Err(Exception::general_protection(0));
         }
         let mask = (self.gpr[RDX] << 32) | (self.gpr[RAX] & 0xffff_ffff);

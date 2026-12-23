@@ -4,7 +4,8 @@
  *
  *   x86_64-linux-musl-gcc -O2 -static -o target/perf-guest/ubench hack/perf/guest/ubench.c
  *
- * `ubench [all|sys|mem|disk|net|netmany|netrr|randread] [path or host]`; `net` needs `netsrv.py` on the host.
+ * `ubench [all|sys|mem|disk|blockdev|net|netmany|netrr|randread] [path or host]`; `net` needs `netsrv.py` on
+ * the host, and `blockdev DEVICE` (disk.py runs it) overwrites the disk it is given.
  * Every line is `name value unit`, which `ab.py` collects. Times are the guest's own clock, which
  * follows the host's on the realtime clock (the default).
  */
@@ -76,6 +77,39 @@ static void bench_disk(const char *path, size_t total_mb) {
     close(fd); unlink(path);
 }
 
+/* A whole block device without a file system, so the host side is as large a part as it gets. The
+ * first pass writes blocks the image has never held, which is where a udisk image allocates. */
+static void bench_blockdev(const char *path) {
+    size_t bs = 1 << 20, mb = 256; char *buf = aligned_alloc(4096, bs); memset(buf, 0x5a, bs);
+    int fd = open(path, O_RDWR | O_DIRECT); if (fd < 0) { perror("open"); return; }
+    for (int pass = 0; pass < 2; pass++) {
+        double t = now();
+        for (size_t i = 0; i < mb; i++) if (pwrite(fd, buf, bs, i << 20) != (ssize_t)bs) { perror("write"); return; }
+        report(pass ? "seq overwrite 1M" : "seq first write 1M", mb / (now() - t), "MB/s");
+    }
+    fsync(fd);
+    double t = now();
+    for (size_t i = 0; i < 4 * mb; i++) if (pread(fd, buf, bs, (i % mb) << 20) != (ssize_t)bs) { perror("read"); return; }
+    report("seq read 1M", 4 * mb / (now() - t), "MB/s");
+    long blocks = mb * 256, n = 40000; unsigned s = 12345;
+    t = now();
+    for (long i = 0; i < n; i++) { s = s * 1103515245 + 12345; if (pread(fd, buf, 4096, (off_t)(s / 65536 * 7 % blocks) * 4096) != 4096) { perror("pread"); return; } }
+    report("rand read 4K", n / (now() - t), "IOPS");
+    memset(buf, 0x5a, bs); t = now();
+    for (long i = 0; i < n; i++) { s = s * 1103515245 + 12345; if (pwrite(fd, buf, 4096, (off_t)(s / 65536 * 7 % blocks) * 4096) != 4096) { perror("pwrite"); return; } }
+    report("rand write 4K", n / (now() - t), "IOPS");
+    memset(buf, 0, bs); t = now();
+    for (size_t i = 0; i < mb; i++) if (pwrite(fd, buf, bs, (off_t)(mb + i) << 20) != (ssize_t)bs) { perror("write"); return; }
+    report("seq zero write 1M", mb / (now() - t), "MB/s");
+    memset(buf, 0x5a, bs); fsync(fd); t = now();
+    for (long i = 0; i < 100; i++) { pwrite(fd, buf, 4096, (off_t)(2 * mb + i) << 20); fsync(fd); }
+    report("fsync after a new block", 100 / (now() - t), "per_s");
+    t = now();
+    for (long i = 0; i < 100; i++) { pwrite(fd, buf, 4096, (off_t)(2 * mb + i) << 20); fsync(fd); }
+    report("fsync after an overwrite", 100 / (now() - t), "per_s");
+    close(fd);
+}
+
 static int dial(const char *ip, int port) {
     int s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
     inet_pton(AF_INET, ip, &a.sin_addr);
@@ -145,6 +179,7 @@ int main(int argc, char **argv) {
     if (!strcmp(what, "all") || !strcmp(what, "sys")) bench_syscall(2000000);
     if (!strcmp(what, "all") || !strcmp(what, "mem")) { bench_mem(4096, 200000, "4K"); bench_mem(64 << 10, 20000, "64K"); bench_mem(64 << 20, 10, "64M"); }
     if (!strcmp(what, "all") || !strcmp(what, "disk")) bench_disk(argc > 2 ? argv[2] : "/root/bench.dat", 512);
+    if (!strcmp(what, "blockdev") && argc > 2) bench_blockdev(argv[2]);
     if (!strcmp(what, "randread")) {
         const char *path = argc > 2 ? argv[2] : "/root/bench.dat";
         int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_DIRECT, 0644); char *buf = aligned_alloc(4096, 1 << 20); memset(buf, 1, 1 << 20);

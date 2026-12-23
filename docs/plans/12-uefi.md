@@ -21,7 +21,7 @@ The switch is `cfg(freestanding)` (set by `crates/uemulator/build.rs` for UEFI a
 - The freestanding `Condvar` never blocks; with the embedder's threads its immediate return is a spurious wakeup, which every caller handles, so a wait spins.
 - `MachineConfig::code_memory` takes the JIT's code buffer from the embedder (a `CodeMemory`: base and size of read-write-execute memory), since a freestanding library cannot map any.
 - `MachineConfig::deferred_device_kicks` makes a virtio doorbell only record the kick; the device thread runs it on its next tick (`Transport::deferred_kicks`). The UEFI app needs it because the vCPUs run on processors that may not call the firmware, and the disks and NIC are firmware protocols.
-- `MachineConfig::poll(|console, idle| ..)` is called every `EVENT_INTERVAL` instructions and, with `idle = true`, whenever the guest is halted with nothing scheduled. A single-threaded host uses it to move console bytes and to wait.
+- `MachineConfig::poll(|console, idle| ..)` is called every `EVENT_INTERVAL` instructions (on the realtime clock with each device tick, every 20 us or so) and, with `idle = true`, whenever the guest is halted with nothing scheduled. A single-threaded host uses it to move console bytes and to wait.
 - The RTC starts at `unix_time` (the app reads the firmware clock); there is no `SystemTime`. `ClockMode::Realtime` is ignored, the clock stays virtual.
 - `HashMap` and `HashSet` in the CPU became `BTreeMap` and `BTreeSet` (the JIT's block map, `jit/native.rs`, is not built freestanding and keeps `HashMap`).
 

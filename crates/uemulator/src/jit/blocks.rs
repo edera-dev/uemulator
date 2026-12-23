@@ -240,8 +240,10 @@ pub(super) fn decode_block(
     mode: CodeMode,
 ) -> Result<Decoded, Exception> {
     let bytes_left_in_page = (PAGE_SIZE - (phys_addr & PAGE_MASK)) as usize;
-    let mut insns: Vec<Insn> = Vec::new();
-    let mut insn_rips: Vec<u64> = Vec::new();
+    /// Enough for most blocks: growing the lists step by step cost more than decoding.
+    const USUAL_INSNS: usize = 16;
+    let mut insns: Vec<Insn> = Vec::with_capacity(USUAL_INSNS);
+    let mut insn_rips: Vec<u64> = Vec::with_capacity(USUAL_INSNS);
     let entry_rip = rip & PAGE_MASK;
     let mut offset = 0usize;
     let mut crosses_page = false;
