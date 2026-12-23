@@ -70,13 +70,11 @@ use crate::cpu::{
 const GPR: i32 = offset_of!(Cpu, gpr) as i32;
 const GPR_SIZE: i32 = size_of::<u64>() as i32;
 const RIP: i32 = offset_of!(Cpu, rip) as i32;
-const ICOUNT: i32 = offset_of!(Cpu, icount) as i32;
 /// `Cpu::pmu.unretired`: the iterations of a repeated string instruction count in `icount`
 /// without retiring an instruction each.
 const PMU_UNRETIRED: i32 =
     (offset_of!(Cpu, pmu) + offset_of!(crate::cpu::pmu::Pmu, unretired)) as i32;
 const BLOCK_EXIT_REQUESTED: i32 = offset_of!(Cpu, block_exit_requested) as i32;
-const NEXT_EVENT: i32 = offset_of!(Cpu, next_event) as i32;
 /// A link slot: `jmp rel32` to the very next instruction, until `Jit` points it at a successor
 /// block. The jump is always there and only its 32-bit displacement is rewritten, in one aligned
 /// atomic store (`ExecMem::write_word`), because another vCPU may be executing the slot while it
@@ -688,10 +686,16 @@ pub(crate) const VALID_SLOT: i32 = 56;
 /// recorded, in `LAZY_SRC2`, once the store succeeded) and of an inc/dec with a memory
 /// operand, and the condition of a cmov with a memory source.
 const CARRY_IN_SLOT: i32 = 64;
+/// `Cpu::icount` less `Cpu::icount_limit` while block code runs: not negative means the deadline
+/// has passed or the block was asked to leave, so one look at the sign answers both. Kept here
+/// and not in `Cpu` for the short encoding. `Cpu::icount` is stale meanwhile; `arch_x64` stores
+/// it before anything in Rust that can read guest time and works this out again after it
+/// (`store_icount`, `load_icount`). A helper reached through `call_pure` sees neither.
+pub(crate) const ICOUNT_SLOT: i32 = 72;
 /// Where `Gen::lane_rearrange` keeps the 128-bit lanes of a result while it still reads lanes of
 /// the destination (vpermq ymm1, ymm1): one per lane of a zmm. Only the host xmm registers below
 /// xmm6 are free to clobber on every ABI (Win64 and UEFI preserve xmm6-15), too few to hold them.
-const LANE_STAGING_SLOT: i32 = 72;
+const LANE_STAGING_SLOT: i32 = 80;
 /// Where `Gen::refuse_new_host_flags` stores the host's MXCSR to read its flags. Only
 /// `adc`/`sbb` use the slot otherwise, and each instruction is done with it before the next
 /// begins.
@@ -720,7 +724,7 @@ const HIGH_BYTE_SLOT: i32 = KEPT_SLOT + 8;
 const REP_DESTINATION_SLOT: i32 = HIGH_BYTE_SLOT + 8;
 /// The guest register in host rdi while `rep_string` runs the host's string instruction.
 const REP_SAVED_RDI_SLOT: i32 = REP_DESTINATION_SLOT + 8;
-const PARK_BYTES: i32 = REP_SAVED_RDI_SLOT + 8 - SAVED_ADDR_SLOT;
+const PARK_BYTES: i32 = REP_SAVED_RDI_SLOT + 16 - SAVED_ADDR_SLOT;
 /// Where the trampoline keeps the caller's xmm6-15 on hosts whose ABI preserves them
 /// (`PRESERVES_VECTOR_CACHE`), which block code uses for `VectorCache`.
 pub(crate) const VECTOR_CACHE_SAVE_SLOT: i32 = SAVED_ADDR_SLOT + PARK_BYTES;
@@ -1768,8 +1772,8 @@ impl<'a> Gen<'a> {
     }
 
     /// Ends the block by continuing at the guest address in `OPERAND` (rcx), with `retired`
-    /// instructions done. With chaining that is a jump through the chain stub, which wants rax =
-    /// `icount` as just stored and already including the successor's first instruction (see
+    /// instructions done. With chaining that is a jump through the chain stub, which wants the
+    /// count to include the successor's first instruction already (see
     /// `arch_x64::chain_stub`): the block pays for its own instructions except those paid ahead
     /// of a helper, plus that one. Without chaining it stores rip and returns to the run loop.
     /// Clobbers the host flags, so conditional exits call it only after the branch.
@@ -1787,13 +1791,10 @@ impl<'a> Gen<'a> {
             return;
         }
         let owed = retired - self.prepaid_insns;
-        self.a.ld(ACC, mem(CPU, ICOUNT));
-        self.a.alu_ri(ADD, ACC, owed as i32, true);
-        self.a.st(mem(CPU, ICOUNT), ACC, 8);
+        self.a.alu_mi(ADD, mem(RSP, ICOUNT_SLOT), owed as i32);
         if self.prepaid_insns > 0 {
             // The next block's own accounting must not subtract this block's prepayment.
-            self.a.mov_imm(SCRATCH_A, 0);
-            self.a.st(mem(CPU, PREPAID_ICOUNT), SCRATCH_A, 8);
+            self.a.st_imm(mem(CPU, PREPAID_ICOUNT), 0);
         }
         if let Some(target) = target {
             self.fixed_exit(target);
@@ -1911,12 +1912,8 @@ impl<'a> Gen<'a> {
     /// link: see `emit.rs`.
     fn link_entry(&mut self) {
         let miss = self.a.label();
-        self.a.ld(ACC, mem(CPU, ICOUNT));
-        self.a.ld(SCRATCH_A, mem(CPU, NEXT_EVENT));
-        self.a.alu_rr(CMP, ACC, SCRATCH_A, true);
-        self.a.jcc(AE, miss);
-        self.a.cmp_m8_imm(mem(CPU, BLOCK_EXIT_REQUESTED), 0);
-        self.a.jcc(NE, miss);
+        self.a.alu_mi(CMP, mem(RSP, ICOUNT_SLOT), 0);
+        self.a.jcc(NS, miss);
         self.link_entry_miss = Some(miss);
     }
 
@@ -1970,11 +1967,8 @@ impl<'a> Gen<'a> {
             // Pay only for the instructions executed since the last payment and record the
             // running total in `prepaid_icount`; see the same code in `emit.rs`.
             let owed = insn_index as u32 - self.prepaid_insns;
-            self.a.ld(SCRATCH_A, mem(CPU, ICOUNT));
-            self.a.alu_ri(ADD, SCRATCH_A, owed as i32, true);
-            self.a.st(mem(CPU, ICOUNT), SCRATCH_A, 8);
-            self.a.mov_imm(SCRATCH_A, insn_index as u64);
-            self.a.st(mem(CPU, PREPAID_ICOUNT), SCRATCH_A, 8);
+            self.a.alu_mi(ADD, mem(RSP, ICOUNT_SLOT), owed as i32);
+            self.a.st_imm(mem(CPU, PREPAID_ICOUNT), insn_index as i32);
             self.prepaid_insns = insn_index as u32;
         }
     }
@@ -1986,11 +1980,8 @@ impl<'a> Gen<'a> {
     fn prepay_on_slow_path(&mut self, insn_index: u32, prepaid_insns: u32) -> u32 {
         let owed = insn_index - prepaid_insns;
         if owed > 0 {
-            self.a.ld(SCRATCH_A, mem(CPU, ICOUNT));
-            self.a.alu_ri(ADD, SCRATCH_A, owed as i32, true);
-            self.a.st(mem(CPU, ICOUNT), SCRATCH_A, 8);
-            self.a.mov_imm(SCRATCH_A, insn_index as u64);
-            self.a.st(mem(CPU, PREPAID_ICOUNT), SCRATCH_A, 8);
+            self.a.alu_mi(ADD, mem(RSP, ICOUNT_SLOT), owed as i32);
+            self.a.st_imm(mem(CPU, PREPAID_ICOUNT), insn_index as i32);
         }
         owed
     }
@@ -2258,13 +2249,12 @@ impl<'a> Gen<'a> {
             let skipped = (branch.target - branch.index - 1) as i32;
             let adjustment = join_prepaid as i32 - branch.prepaid_insns as i32 - skipped;
             if adjustment != 0 {
-                self.a.ld(SCRATCH_A, mem(CPU, ICOUNT));
+                self.a.ld(SCRATCH_A, mem(RSP, ICOUNT_SLOT));
                 self.a.lea(SCRATCH_A, mem(SCRATCH_A, adjustment));
-                self.a.st(mem(CPU, ICOUNT), SCRATCH_A, 8);
+                self.a.st(mem(RSP, ICOUNT_SLOT), SCRATCH_A, 8);
             }
             if join_prepaid != branch.prepaid_insns {
-                self.a.mov_imm(SCRATCH_A, join_prepaid as u64);
-                self.a.st(mem(CPU, PREPAID_ICOUNT), SCRATCH_A, 8);
+                self.a.st_imm(mem(CPU, PREPAID_ICOUNT), join_prepaid as i32);
             }
             if self.addrs.chain == 0 && skipped > 0 {
                 self.a.ld(SCRATCH_A, mem(CPU, REGION_SKIPPED));
@@ -2297,9 +2287,7 @@ impl<'a> Gen<'a> {
             // Give back the pre-charge and return to the run loop at this block's first
             // instruction, as the stub's miss path does.
             self.a.bind(miss);
-            self.a.ld(ACC, mem(CPU, ICOUNT));
-            self.a.alu_ri(SUB, ACC, 1, true);
-            self.a.st(mem(CPU, ICOUNT), ACC, 8);
+            self.a.alu_mi(SUB, mem(RSP, ICOUNT_SLOT), 1);
             self.set_rip(self.entry_rip);
             self.exit_ok(1);
         }
@@ -2351,11 +2339,9 @@ impl<'a> Gen<'a> {
                 } else {
                     let failed = self.a.label();
                     self.a.jcc(NE, failed);
-                    self.a.ld(SCRATCH_A, mem(CPU, ICOUNT));
-                    self.a.alu_ri(SUB, SCRATCH_A, owed as i32, true);
-                    self.a.st(mem(CPU, ICOUNT), SCRATCH_A, 8);
-                    self.a.mov_imm(SCRATCH_A, prepaid_insns as u64);
-                    self.a.st(mem(CPU, PREPAID_ICOUNT), SCRATCH_A, 8);
+                    self.a.alu_mi(SUB, mem(RSP, ICOUNT_SLOT), owed as i32);
+                    self.a
+                        .st_imm(mem(CPU, PREPAID_ICOUNT), prepaid_insns as i32);
                     self.a.jmp(slow.resume);
                     self.a.bind(failed);
                 }
@@ -3237,11 +3223,8 @@ impl<'a> Gen<'a> {
         }
         self.a.alu_rr(CMP, room, OPERAND, true);
         self.a.jcc(B, slow);
-        for counter in [ICOUNT, PMU_UNRETIRED] {
-            self.a.ld(SCRATCH_C, mem(CPU, counter));
-            self.a.alu_rr(ADD, SCRATCH_C, OPERAND, true);
-            self.a.st(mem(CPU, counter), SCRATCH_C, 8);
-        }
+        self.a.alu_mr(ADD, mem(RSP, ICOUNT_SLOT), OPERAND);
+        self.a.alu_mr(ADD, mem(CPU, PMU_UNRETIRED), OPERAND);
         self.a.mov_rr(elements, OPERAND, true);
         if copies {
             self.a.mov_rr(SCRATCH_A, ADDR, true);
