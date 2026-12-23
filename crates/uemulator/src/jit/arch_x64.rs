@@ -13,9 +13,7 @@ use super::transitions::{self, Transition};
 use super::x64::*;
 use crate::cpu::decode::Insn;
 use crate::cpu::flags::{ARITH, LazyFlagsOp};
-use crate::cpu::{
-    Cpu, TLB_DISPLACED_OFFSET, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry,
-};
+use crate::cpu::{Cpu, TLB_DISPLACED_OFFSET, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
