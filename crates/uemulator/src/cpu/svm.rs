@@ -2483,6 +2483,10 @@ impl Cpu {
                 };
             Err(cpu.request_vmexit(VMEXIT_NPF, info, guest_physical, 0))
         };
+        // A guest-physical address has up to 52 bits; four levels reach 48 of them.
+        if guest_physical >> (NPT_PAGE_SHIFT + NPT_INDEX_BITS * levels) != 0 {
+            return fault(self, false, false);
+        }
         let mut table = root & NPT_ADDRESS_MASK;
         let mut writable = true;
         let mut no_execute = false;
@@ -4430,6 +4434,23 @@ mod tests {
         run(&mut h);
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
         assert_eq!(get(&h, SAVE_RAX, 8), 0xfeed_face_cafe_beef);
+    }
+
+    /// Four levels translate 48 bits: the rest of a guest-physical address must not be dropped, or
+    /// it names another page.
+    #[test]
+    fn a_guest_physical_address_beyond_the_nested_tables_is_a_nested_page_fault() {
+        const BEYOND_FOUR_LEVELS: u64 = 1 << 48;
+        let mut h = nested_rig(&[0x0f, 0xa2]);
+        let table = get(&h, SAVE_CR3, 8) | BEYOND_FOUR_LEVELS;
+        put(&mut h, SAVE_CR3, 8, table);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF);
+        let address = get(&h, VMCB_EXITINFO2, 8);
+        assert_eq!(address & !(PAGE_SIZE - 1), table & NPT_ADDRESS_MASK);
+        let info = get(&h, VMCB_EXITINFO1, 8);
+        assert_eq!(info & (NPF_PRESENT | NPF_RESERVED), 0);
+        assert_ne!(info & NPF_GUEST_TABLE_WALK, 0);
     }
 
     #[test]
