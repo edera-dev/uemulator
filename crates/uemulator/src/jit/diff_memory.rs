@@ -1273,16 +1273,16 @@ const TURNS_BEHIND_SHARED_PROBES: [u8; 99] = [
 ];
 
 /// Generated code serves a displaced page itself on aarch64 (`arch_a64::displaced_access` for one
-/// access, `arch_a64::displaced_probe` for a probe that several share or a vector's): Rust sees
-/// the walks that fill the entries and one probe in `TLB_DISPLACED_HITS_PER_SWAP`, no more. The
-/// WebAssembly blocks have `helper_tlb_entry` find it, which swaps too, and come to the slow path
-/// for the walks alone.
-#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "wasm32")))]
+/// access, `arch_a64::displaced_probe` for a probe that several share or a vector's) and x86-64
+/// (`arch_x64::displaced_probe`): Rust sees the walks that fill the entries and one probe in
+/// `TLB_DISPLACED_HITS_PER_SWAP`, no more. The WebAssembly blocks have `helper_tlb_entry` find it,
+/// which swaps too, and come to the slow path for the walks alone.
+#[cfg(feature = "jit")]
 #[test]
 fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
     use super::helpers::SLOW_ACCESSES;
     use crate::cpu::mem::tlb_slot;
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(target_arch = "wasm32"))]
     use crate::cpu::mem::tlb_stack_index;
     const ITERATIONS: u64 = 3200;
     /// xchg rsi, rdi; dec edx; jnz to the start of the loop
@@ -1323,6 +1323,13 @@ fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
             &[0x48, 0x89, 0xfc, 0x50, 0x53, 0x51, 0x59, 0x5b, 0x58],
         ),
     ];
+    // lock add [rdi], eax; movd xmm0, [rdi]; movq [rdi], xmm0
+    #[cfg(target_arch = "x86_64")]
+    let accesses = accesses.into_iter().chain([
+        ("locked", &[0xf0, 0x01, 0x07][..]),
+        ("movd load", &[0x66, 0x0f, 0x6e, 0x07]),
+        ("movq store", &[0x66, 0x0f, 0xd6, 0x07]),
+    ]);
     for (name, access) in accesses {
         let mut code = [access, &TURN].concat();
         code.extend([0x75, (-(code.len() as i64 + 2)) as u8, 0xf4]);
@@ -1337,7 +1344,8 @@ fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
         harness.cpu.cr4 |= crate::cpu::sys::CR4_OSFXSR;
         let pages = [RSI, RDI].map(|register| harness.cpu.gpr[register]);
         assert_eq!(tlb_slot(pages[0], false), tlb_slot(pages[1], false));
-        let through_rsp = access.starts_with(&MOV_RSP_RDI);
+        // Only aarch64 has a stack entry in use.
+        let through_rsp = cfg!(target_arch = "aarch64") && access.starts_with(&MOV_RSP_RDI);
         if through_rsp {
             // Only a page that stores may use gets the stack entry, and pops would never ask.
             for page in pages {

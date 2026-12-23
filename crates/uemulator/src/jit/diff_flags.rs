@@ -1893,3 +1893,105 @@ fn runs_of_accesses_keep_the_flags_from_before_them() {
         }
     }
 }
+
+/// Records that name rsp, which the stack access after them moves: `(code, step of rsp)`.
+#[rustfmt::skip]
+const STACK_POINTER_RECORDS: &[(&[u8], i64)] = &[
+    (&[0x48, 0x83, 0xc4, 0x08], 8),     // add rsp, 8
+    (&[0x48, 0x83, 0xec, 0x40], -0x40), // sub rsp, 0x40
+    (&[0x48, 0x01, 0xcc], 0x18),        // add rsp, rcx
+    (&[0x48, 0x29, 0xcc], -0x18),       // sub rsp, rcx
+    (&[0x48, 0x39, 0xcc], 0),           // cmp rsp, rcx
+    (&[0x48, 0x85, 0xe4], 0),           // test rsp, rsp
+];
+
+/// Runs every record of `STACK_POINTER_RECORDS`, `access` with rsp (and rbp) at `stack`, one jcc
+/// of each pair of conditions and an add. The add replaces the record, so it is one worth
+/// deferring. The TLB is cold, so the access takes its slow path.
+fn check_stack_pointer_records(access: &[u8], stack: u64, faults: bool) {
+    use super::diff_memory::layout_setup;
+    const COUNT: u64 = 0x18;
+    let mut reader = Vec::new();
+    for condition in (0..16).step_by(2) {
+        // jcc +7; lea r9, [r9 + (1 << condition)]
+        reader.extend([0x70 | condition, 0x07, 0x4d, 0x8d, 0x89]);
+        reader.extend((1u32 << condition).to_le_bytes());
+    }
+    reader.extend([0x48, 0x01, 0xd8, HLT]); // add rax, rbx
+    for &(producer, step) in STACK_POINTER_RECORDS {
+        let code = [producer, access, &reader].concat();
+        for stale_flags in [0, ARITH] {
+            let result = run_serialized(&code, |harness| {
+                layout_setup(harness);
+                harness.cpu.gpr[RCX] = COUNT;
+                harness.cpu.gpr[RSP] = stack.wrapping_add_signed(-step);
+                harness.cpu.gpr[RBP] = stack;
+                harness.cpu.set_lazy_flags(LazyFlagsOp::Eflags, 8, 0, 0, 0);
+                harness.cpu.eflags = harness.cpu.eflags & !ARITH | stale_flags;
+            });
+            let context =
+                format!("{producer:02x?} then {access:02x?} at {stack:#x}, flags {stale_flags:#x}");
+            assert_eq!(
+                matches!(result.interpreter_stop, Stop::Fault { .. }),
+                faults,
+                "{context}: {:?}",
+                result.interpreter_stop
+            );
+            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                panic!("{context}: {difference}");
+            }
+        }
+    }
+}
+
+#[rustfmt::skip]
+const PUSHES: &[&[u8]] = &[
+    &[0x57],                         // push rdi
+    &[0x54],                         // push rsp
+    &[0x41, 0x54, 0x41, 0x55],       // push r12; push r13
+    &[0x6a, 0x05],                   // push 5
+    &[0xff, 0x33],                   // push qword [rbx]
+    &[0x9c],                         // pushfq
+    &[0xe8, 0x00, 0x00, 0x00, 0x00], // call +0
+    &[0xc8, 0x08, 0x00, 0x00],       // enter 8, 0
+    &[0x48, 0x89, 0x3c, 0x24],       // mov [rsp], rdi
+    &[0x48, 0x87, 0x24, 0x24],       // xchg [rsp], rsp
+    &[0x48, 0x01, 0x24, 0x24],       // add [rsp], rsp
+    &[0x48, 0x0f, 0xb1, 0x24, 0x24], // cmpxchg [rsp], rsp
+];
+#[rustfmt::skip]
+const POPS: &[&[u8]] = &[
+    &[0x5a],                   // pop rdx
+    &[0x5c],                   // pop rsp
+    &[0x41, 0x5c, 0x41, 0x5d], // pop r12; pop r13
+    &[0xc9],                   // leave
+    &[0x48, 0x8b, 0x24, 0x24], // mov rsp, [rsp]
+    &[0x48, 0x03, 0x24, 0x24], // add rsp, [rsp]
+];
+
+/// The fault's frame holds the flags of the instruction before the push.
+#[test]
+fn a_faulting_stack_access_reports_the_flags_of_the_rsp_arithmetic_before_it() {
+    use super::diff_memory::{READ_ONLY, RW_BEFORE_UNMAPPED};
+    const ABSENT: u64 = RW_BEFORE_UNMAPPED + 0x1000;
+    for push in PUSHES {
+        check_stack_pointer_records(push, READ_ONLY + 0x800, true);
+        check_stack_pointer_records(push, ABSENT + 0x800, true);
+    }
+    for pop in POPS {
+        check_stack_pointer_records(pop, ABSENT + 0x800, true);
+    }
+}
+
+/// A slow path that succeeds, in a page the TLB does not have and in the code's own, comes back
+/// with the flags the fast path would have.
+#[test]
+fn a_stack_access_on_its_slow_path_keeps_the_flags_of_the_rsp_arithmetic_before_it() {
+    use super::diff_memory::RW_AFTER_READ_ONLY;
+    const PAGE: u64 = 4096;
+    let own_page = (CODE_BASE & !(PAGE - 1)) + 0x800;
+    for access in PUSHES.iter().chain(POPS) {
+        check_stack_pointer_records(access, RW_AFTER_READ_ONLY + 0x800, false);
+        check_stack_pointer_records(access, own_page, false);
+    }
+}

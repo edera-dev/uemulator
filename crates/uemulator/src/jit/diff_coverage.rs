@@ -743,8 +743,24 @@ fn a_faulting_leave_matches_the_interpreter() {
 fn batch_two_forms_run_without_the_interpreter() {
     // leave runs once: a second one would pop from wherever the first left rbp.
     let mut forms: Vec<&[u8]> = MISC_INTEGER[1..].iter().map(|(_, code)| *code).collect();
-    forms.extend(BIT_TESTS[..9].iter().map(|(_, code)| *code));
+    const REGISTER_OFFSET_STORE: usize = 6;
+    forms.extend(
+        BIT_TESTS[..REGISTER_OFFSET_STORE]
+            .iter()
+            .map(|(_, code)| *code),
+    );
+    forms.extend(
+        BIT_TESTS[REGISTER_OFFSET_STORE + 1..9]
+            .iter()
+            .map(|(_, code)| *code),
+    );
     assert_lowered_after(&[], &[MISC_INTEGER[0].1, BIT_TESTS[9].1]);
+    // A read-modify-write whose probe misses is the interpreter's on x86-64, so this one stays in
+    // the page that is warm. mov esi, 40
+    assert_lowered_after(
+        &[0xbe, 0x28, 0x00, 0x00, 0x00],
+        &[BIT_TESTS[REGISTER_OFFSET_STORE].1],
+    );
     // div rcx with rdx = 0 and idiv rcx with rdx the sign of rax run inline; the repeated form
     // keeps them valid: cqo; idiv rcx and xor edx, edx; div rcx would each be two forms.
     assert_lowered(&forms);

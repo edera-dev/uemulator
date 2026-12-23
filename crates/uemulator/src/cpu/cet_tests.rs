@@ -956,7 +956,7 @@ mod jit {
     //! interpreter through `helper_exec`. Each case must leave the same state as the interpreter.
 
     use super::*;
-    use crate::testkit::{STACK_TOP, assert_jit_matches_interpreter, run_both};
+    use crate::testkit::{RSI, STACK_TOP, assert_jit_matches_interpreter, run_both};
 
     // mov ecx, 100; 1: call f; dec ecx; jnz 1b; hlt; f: call g; ret; g: endbr64; ret
     const NESTED_CALL_LOOP: &[u8] = &[
@@ -1091,6 +1091,37 @@ mod jit {
             h.write_u64(SCRATCH, CODE_BASE + INDIRECT_CALLS_TARGET);
             h.cpu.gpr[RAX] = SCRATCH;
         });
+    }
+
+    // mov ecx, 4; 1: mov rax, [rsp-8]; mov rdx, [rsp-24]; mov [rsp-16], rcx; call [rsi]
+    // mov rbx, [rsp-8]; mov r8, [rsp-16]; push rcx; pop r10; dec ecx; jnz 1b; hlt
+    // f: mov r9, [rsp]; push r9; pop r11; mov [rsp-16], r9; mov rdi, [rsp-16]; ret
+    const CALL_AMONG_STACK_ACCESSES: &[u8] = &[
+        0xb9, 0x04, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0x48, 0x8b, 0x54, 0x24, 0xe8,
+        0x48, 0x89, 0x4c, 0x24, 0xf0, 0xff, 0x16, 0x48, 0x8b, 0x5c, 0x24, 0xf8, 0x4c, 0x8b, 0x44,
+        0x24, 0xf0, 0x51, 0x41, 0x5a, 0xff, 0xc9, 0x75, 0xde, 0xf4, 0x4c, 0x8b, 0x0c, 0x24, 0x41,
+        0x51, 0x41, 0x5b, 0x4c, 0x89, 0x4c, 0x24, 0xf0, 0x48, 0x8b, 0x7c, 0x24, 0xf0, 0xc3,
+    ];
+    const CALL_AMONG_STACK_ACCESSES_TARGET: u64 = CODE_BASE + 40;
+
+    /// The call tests at run time whether a shadow stack is in use, and stores on both ways: what
+    /// the stack accesses around it share must hold on either. The second stack pointer has the
+    /// slots on two pages. The push overwrites the return address of the round before.
+    #[test]
+    fn stack_accesses_around_a_call_through_memory_match_with_and_without_a_shadow_stack() {
+        for stack in [STACK_TOP - 0x100, STACK_TOP - 0x1000 + 16] {
+            for shadow_stack in [false, true] {
+                assert_both_stop(CALL_AMONG_STACK_ACCESSES, Stop::Halted, |h| {
+                    kernel_setup(h);
+                    if !shadow_stack {
+                        h.cpu.cet.s_cet = 0;
+                    }
+                    h.cpu.gpr[GPR_RSP] = stack;
+                    h.cpu.gpr[RSI] = SCRATCH;
+                    h.write_u64(SCRATCH, CALL_AMONG_STACK_ACCESSES_TARGET);
+                });
+            }
+        }
     }
 
     // call qword ptr [rsp - 8]; hlt; g: ret. The return address goes over the operand.
