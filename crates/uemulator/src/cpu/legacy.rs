@@ -9,7 +9,7 @@
 //! les/lds), and the segment loads.
 
 use super::decode::{CodeMode, Insn, NO_SEG};
-use super::exception::{Exception, VECTOR_OVERFLOW};
+use super::exception::{Exception, SoftwareInterrupt, VECTOR_OVERFLOW};
 use super::exec::{Loc, address_mask};
 use super::flags::*;
 use super::mem::AccessKind;
@@ -317,7 +317,10 @@ impl Cpu {
             }
             0xce => {
                 if self.eflags_full() & OF != 0 {
-                    self.software_interrupt_start = Some(self.rip);
+                    self.software_interrupt = Some(SoftwareInterrupt {
+                        start: self.rip,
+                        int_n: false,
+                    });
                     self.rip = next;
                     return Err(Exception::Fault {
                         vector: VECTOR_OVERFLOW,

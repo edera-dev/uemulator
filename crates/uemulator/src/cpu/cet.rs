@@ -306,11 +306,16 @@ impl Cpu {
         size: u8,
         value: u64,
     ) -> ExecResult<()> {
+        let cr2 = self.cr2;
         let ssp = match self.shadow_stack_call(value) {
             Ok(ssp) => ssp,
-            Err(error) => {
+            Err(_) => {
+                // Nothing of this fault may be left, CR2 or a requested #VMEXIT, if the push has
+                // its own.
+                self.cr2 = cr2;
+                self.drop_vmexit_request();
                 self.check_push(size)?;
-                return Err(error);
+                self.shadow_stack_call(value)?
             }
         };
         self.push(size, value)?;
