@@ -442,7 +442,7 @@ const OPCODE_GROUP9: u8 = 0xc7;
 const GROUP9_CMPXCHG16B: u8 = 1;
 
 /// A memory operand `[base + index << scale + disp]`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Mem {
     base: u8,
     /// `(register, log2 scale)`.
@@ -479,7 +479,7 @@ pub fn mem_idx(base: u8, index: u8, scale: u8, disp: i32) -> Mem {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Label(usize);
 
 pub struct Asm {
@@ -854,6 +854,12 @@ impl Asm {
 
     pub fn st_imm16(&mut self, m: Mem, v: u16) {
         self.op_rm(true, false, false, &[0xc7], 0, m);
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// `mov m64, imm32`, which sign-extends the immediate.
+    pub fn st_imm32_sign_extended(&mut self, m: Mem, v: i32) {
+        self.op_rm(false, true, false, &[0xc7], 0, m);
         self.code.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -5598,6 +5604,7 @@ fn compare_and_immediate_store_to_memory_match_the_assembler() {
         ("cmp qword ptr [rbx + rcx*2 + 32], r9", |a| { a.cmp_mr(mem_idx(RBX, RCX, 1, 32), R9); }, &[0x4c, 0x39, 0x4c, 0x4b, 0x20]),
         ("cmp byte ptr [rax], 0", |a| { a.cmp_m8_imm(mem(RAX, 0), 0); }, &[0x80, 0x38, 0x00]),
         ("cmp byte ptr [rax], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, 0), 0x7f); }, &[0x80, 0x38, 0x7f]),
+        ("mov qword ptr [rsp + 128], 0", |a| { a.st_imm32_sign_extended(mem(RSP, 128), 0); }, &[0x48, 0xc7, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
         ("mov word ptr [rax], 0x1234", |a| { a.st_imm16(mem(RAX, 0), 0x1234); }, &[0x66, 0xc7, 0x00, 0x34, 0x12]),
         ("cmp byte ptr [rax - 305419896], 0", |a| { a.cmp_m8_imm(mem(RAX, -305419896), 0); }, &[0x80, 0xb8, 0x88, 0xa9, 0xcb, 0xed, 0x00]),
         ("cmp byte ptr [rax - 305419896], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, -305419896), 0x7f); }, &[0x80, 0xb8, 0x88, 0xa9, 0xcb, 0xed, 0x7f]),
