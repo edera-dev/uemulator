@@ -35,6 +35,8 @@ const MAX_QUEUE_ENTRIES: u32 = 1024;
 /// MDTS as a power of two of pages: 2^7 * 4 KiB = 512 KiB a command, which bounds the host
 /// buffer one command needs and the PRP list walk.
 const MDTS_PAGES_SHIFT: u8 = 7;
+/// One entry of a PRP list.
+const PRP_BYTES: u64 = 8;
 const MAX_TRANSFER_BYTES: u64 = PAGE_BYTES << MDTS_PAGES_SHIFT;
 
 /// BAR0: the registers, then the doorbells, then the MSI-X table and its pending bits.
@@ -934,17 +936,20 @@ impl Nvme {
             _ => (first * LBA_BYTES, bytes as usize),
         };
         let on_worker = self.disk.wants_worker(operation, length);
-        let mut data = if on_worker {
+        let mut buffer = if on_worker {
             vec![0; length]
         } else {
-            let mut data = core::mem::take(&mut self.scratch);
-            data.resize(length, 0);
-            data
+            core::mem::take(&mut self.scratch)
         };
+        // Grown, never shrunk. What it held before is left in it.
+        if buffer.len() < length {
+            buffer.resize(length, 0);
+        }
+        let data = &mut buffer[..length];
         if entry[0] == IO_WRITE_ZEROES {
             data.fill(0);
-        } else if operation == DiskOperation::Write && !gather(mem, &segments, &mut data) {
-            self.keep_scratch(data);
+        } else if operation == DiskOperation::Write && !gather(mem, &segments, data) {
+            self.keep_scratch(buffer);
             return done(Status::DATA_TRANSFER_ERROR);
         }
         if on_worker {
@@ -955,31 +960,32 @@ impl Nvme {
                 segments,
             };
             self.disk
-                .submit(DiskJob::new(operation, offset, data, command));
+                .submit(DiskJob::new(operation, offset, buffer, command));
             return None;
         }
         let result = {
             let backend = &mut self.disk.disk().backend;
             match operation {
-                DiskOperation::Read => backend.read_at(offset, &mut data),
-                DiskOperation::Write => backend.write_at(offset, &data),
+                DiskOperation::Read => backend.read_at(offset, data),
+                DiskOperation::Write => backend.write_at(offset, data),
                 DiskOperation::Flush => backend.flush(),
             }
         };
         let status = match (operation, result) {
-            (DiskOperation::Read, Ok(())) => scatter(mem, &segments, &data),
+            (DiskOperation::Read, Ok(())) => scatter(mem, &segments, data),
             (DiskOperation::Read, Err(_)) => Status::UNRECOVERED_READ_ERROR,
             (_, Ok(())) => Status::SUCCESS,
             (_, Err(_)) => Status::WRITE_FAULT,
         };
-        self.keep_scratch(data);
+        self.keep_scratch(buffer);
         done(status)
     }
 
-    /// Takes the buffer of a command served in place back for the next one.
-    fn keep_scratch(&mut self, data: Vec<u8>) {
-        if data.capacity() > self.scratch.capacity() {
-            self.scratch = data;
+    /// Takes the buffer of a command served in place back for the next one, unless Write Zeroes,
+    /// which MDTS does not bound, made it up to 32 MiB.
+    fn keep_scratch(&mut self, buffer: Vec<u8>) {
+        if buffer.len() as u64 <= MAX_TRANSFER_BYTES {
+            self.scratch = buffer;
         }
     }
 }
@@ -1073,25 +1079,36 @@ fn prp_segments(
         segments.push((prp2, remaining as usize));
         return Ok(segments);
     }
-    if !prp2.is_multiple_of(8) {
+    if !prp2.is_multiple_of(PRP_BYTES) {
         return Err(Status::PRP_OFFSET_INVALID);
     }
     let mut list = prp2;
     while remaining > 0 {
-        let entries = (PAGE_BYTES - list % PAGE_BYTES) / 8;
+        // The rest of the list's page, or as many entries as the transfer still needs.
+        let room = (PAGE_BYTES - list % PAGE_BYTES) / PRP_BYTES;
+        let entries = remaining.div_ceil(PAGE_BYTES).min(room);
+        let mut page = [0u8; PAGE_BYTES as usize];
+        let page = &mut page[..(entries * PRP_BYTES) as usize];
+        if !mem.read(list, page) {
+            return Err(Status::DATA_TRANSFER_ERROR);
+        }
         for index in 0..entries {
-            let pointer = mem
-                .try_read_u64(list + index * 8)
-                .ok_or(Status::DATA_TRANSFER_ERROR)?;
-            if pointer % PAGE_BYTES != 0 {
+            let pointer = qword(page, (index * PRP_BYTES) as usize);
+            if !pointer.is_multiple_of(PAGE_BYTES) {
                 return Err(Status::PRP_OFFSET_INVALID);
             }
-            if index == entries - 1 && remaining > PAGE_BYTES {
+            if index == room - 1 && remaining > PAGE_BYTES {
                 list = pointer;
                 break;
             }
             let length = remaining.min(PAGE_BYTES);
-            segments.push((pointer, length as usize));
+            match segments.last_mut() {
+                // Large folios and buffers in huge pages come as runs of adjacent pages.
+                Some((address, bytes)) if address.checked_add(*bytes as u64) == Some(pointer) => {
+                    *bytes += length as usize
+                }
+                _ => segments.push((pointer, length as usize)),
+            }
             remaining -= length;
             if remaining == 0 {
                 break;

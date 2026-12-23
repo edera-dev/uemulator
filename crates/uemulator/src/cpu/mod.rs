@@ -2116,16 +2116,18 @@ impl Cpu {
         }
     }
 
-    /// Lets the host clock run for up to `wait_ns` (realtime idle). A wait may end early, since
-    /// `idle` is called again until the deadline has passed.
-    fn wait_on_host(&mut self, wait_ns: u64) {
+    /// Lets the host clock run for up to `wait_ns` (realtime idle), or until host input when no
+    /// timer is set. A wait may end early, since `idle` is called again until the deadline has
+    /// passed.
+    fn wait_on_host(&mut self, wait_ns: Option<u64>) {
         #[cfg(not(freestanding))]
         {
-            // Short sleeps keep the stop flag and host console responsive. Parking, not
-            // sleeping: a frame from the host network unparks this thread (`NetHandle`), so a
-            // halted guest gets it now rather than at the end of the slice.
-            const MAX_SLEEP_NS: u64 = 2_000_000;
-            std::thread::park_timeout(std::time::Duration::from_nanos(wait_ns.min(MAX_SLEEP_NS)));
+            // Parking, not sleeping: a stop, console input or a frame from the host network
+            // unparks this thread (`Vcpu::run_once`), so a halted guest gets it now rather than
+            // at the end of the wait.
+            let polled = self.poll.is_some() || self.debugger.is_some();
+            let until_timer = wait_ns.map(std::time::Duration::from_nanos);
+            std::thread::park_timeout(vcpus::device_sleep(until_timer, polled));
         }
         #[cfg(freestanding)]
         {
@@ -2167,7 +2169,7 @@ impl Cpu {
             Some(deadline) => {
                 if deadline > now {
                     if self.wall_clock.is_some() {
-                        self.wait_on_host(deadline - now);
+                        self.wait_on_host(Some(deadline - now));
                     } else {
                         self.idle_skipped_ns += deadline - now;
                     }
@@ -2180,12 +2182,7 @@ impl Cpu {
                 if self.dev.lock().interrupt_pending() || self.dev.lock().nmi_pending() {
                     return None;
                 }
-                #[cfg(not(freestanding))]
-                std::thread::park_timeout(std::time::Duration::from_millis(1));
-                #[cfg(freestanding)]
-                if let Some(poll) = &self.poll {
-                    poll(true);
-                }
+                self.wait_on_host(None);
             }
         }
         if self.dev.lock().reset_requested {
@@ -3278,11 +3275,12 @@ mod cpu_tests {
         fn realtime_idle_sleeps_for_a_short_deadline_and_time_is_what_the_host_clock_says() {
             let mut h = with_idt();
             h.cpu.next_event = u64::MAX;
+            // Before the clock, which the deadline counts from.
+            let started = std::time::Instant::now();
             h.cpu.wall_clock = Some(WallClock::new(std_host_clock()));
             program_pit_channel0(&mut h.cpu, 100);
             let deadline = h.cpu.dev.next_deadline(0).unwrap();
             h.cpu.halted = true;
-            let started = std::time::Instant::now();
             assert!(matches!(h.cpu.before_step(), BeforeStep::Idled));
             assert!(started.elapsed() >= std::time::Duration::from_nanos(deadline));
             assert!(h.cpu.now_ns() >= deadline);
@@ -3293,8 +3291,7 @@ mod cpu_tests {
         }
 
         #[test]
-        fn realtime_idle_never_sleeps_longer_than_two_milliseconds_per_call() {
-            const MAX_SLEEP: std::time::Duration = std::time::Duration::from_millis(2);
+        fn realtime_idle_sleeps_in_slices_shorter_than_a_far_off_deadline() {
             let mut h = with_idt();
             h.cpu.next_event = u64::MAX;
             h.cpu.wall_clock = Some(WallClock::new(std_host_clock()));
@@ -3304,7 +3301,7 @@ mod cpu_tests {
             let started = std::time::Instant::now();
             assert!(matches!(h.cpu.before_step(), BeforeStep::Idled));
             assert!(
-                started.elapsed() < MAX_SLEEP * 10,
+                started.elapsed() < std::time::Duration::from_millis(50),
                 "{:?}",
                 started.elapsed()
             );
