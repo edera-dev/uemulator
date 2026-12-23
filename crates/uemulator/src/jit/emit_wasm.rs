@@ -403,6 +403,9 @@ pub(crate) struct Addrs {
     /// The host compiles fixed-width SIMD, which the vector lowerings other than moves need.
     pub simd: bool,
     pub fused: FusedHost,
+    /// Blocks start with the way out that the compile worker warms them up by
+    /// (`Code::enter_unless_warming`).
+    pub warmable: bool,
     /// Address of the CRC-32C slicing-by-4 tables (`cpu::crc32c_tables`, 1 KiB each, the byte
     /// table first) that crc32 looks bytes up in.
     pub crc32c_tables: u32,
@@ -1023,6 +1026,9 @@ impl<'a> Gen<'a> {
     fn finish(&mut self) {
         if self.self_loop.is_some() {
             self.end();
+            // Never reached, but to the validator the end of a loop without a result is, and the
+            // function owes an i64 there.
+            self.c.op(op::UNREACHABLE);
         }
         self.end();
     }
@@ -3061,8 +3067,6 @@ impl<'a> Gen<'a> {
         // Not `RES`: these leave the flags alone, and a condition after one may still read the
         // flags from `RES`.
         const RESULT: u32 = SCRATCH_B;
-        // Not `LHS`: the slow path, which may fault, stores the older flags from there.
-        const FIRST: u32 = SCRATCH_B;
         let double = form.double;
         let wide = form.integer_bytes == 8;
         let source_bytes = form.memory_bytes();
@@ -3120,10 +3124,10 @@ impl<'a> Gen<'a> {
                         },
                         vector_lane_offset(insn.reg, 0) as u32,
                     )
-                    .local_set(FIRST);
+                    .local_set(LHS);
                 let known = [
                     (VALUE, value_known),
-                    (FIRST, self.element_is_ordinary(insn.reg, double)),
+                    (LHS, self.element_is_ordinary(insn.reg, double)),
                 ];
                 self.c.i32_const(1);
                 for (local, _) in known.into_iter().filter(|(_, known)| !known) {
@@ -3252,7 +3256,7 @@ impl<'a> Gen<'a> {
                     .mem(op::I64_LOAD, EFLAGS)
                     .i64_const(!ARITH as i64)
                     .op(op::I64_AND);
-                self.push_float(FIRST, double);
+                self.push_float(LHS, double);
                 self.push_float(VALUE, double);
                 self.c
                     .op(equal)
@@ -3260,7 +3264,7 @@ impl<'a> Gen<'a> {
                     .i64_const(ZF.trailing_zeros() as i64)
                     .op(op::I64_SHL)
                     .op(op::I64_OR);
-                self.push_float(FIRST, double);
+                self.push_float(LHS, double);
                 self.push_float(VALUE, double);
                 self.c
                     .op(less)
@@ -8918,9 +8922,8 @@ impl<'a> Gen<'a> {
             && self.link_cells != 0
             && jumps_to(self.insns, rips, self.entry_rip)
         {
-            // Of type i64 like the function: every way out of the loop leaves the block, so
-            // its end is never reached, and the function's result type checks after it.
-            self.c.begin_loop(BLOCK_I64);
+            // Every way out of the loop leaves the block, so its end is never reached.
+            self.c.begin_loop(BLOCK_VOID);
             self.self_loop = Some(self.c.depth());
         }
         self.plan = RegionPlan::of(self.insns, rips);
@@ -9248,7 +9251,13 @@ pub(crate) fn compile_block(
     {
         generator.c.recorder.profile = Some(super::profile::BlockProfile::for_block(insns, rips));
     }
+    if addrs.warmable {
+        generator.c.enter_unless_warming(CPU);
+    }
     generator.compile(rips, end_rip);
+    if addrs.warmable {
+        generator.c.end_of_warming();
+    }
     CompiledBlock {
         #[cfg(jit_profile)]
         profile: generator

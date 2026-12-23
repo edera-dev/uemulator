@@ -11,7 +11,7 @@
 
 use super::diff_evex::{setup, warmed};
 use super::diff_tests::{self, HOT_RAM, Rng, difference_in};
-use crate::testkit::{Differential, Harness, Stop};
+use crate::testkit::{Differential, HLT, Harness, RAX, RDX, RSI, Stop};
 
 /// MXCSR values each case runs under: reset (PE clear), PE set and masked (the inline steady
 /// state), PE set but unmasked, PE set with rounding down, and PE set with DAZ and FTZ.
@@ -618,6 +618,8 @@ fn pending_flags_survive_every_way_out_of_a_float_instruction() {
     #[rustfmt::skip]
     const PRODUCERS: &[&[u8]] = &[
         &[0x48, 0x29, 0xf0],                   // sub rax, rsi
+        &[0x48, 0x39, 0xf0],                   // cmp rax, rsi
+        &[0x48, 0xd1, 0xe0],                   // shl rax, 1 (CF from the operand)
         &[0x48, 0x11, 0xf0],                   // adc rax, rsi
         &[0x85, 0xf0],                         // test eax, esi
         &[0x48, 0xff, 0xc6],                   // inc rsi (CF is older)

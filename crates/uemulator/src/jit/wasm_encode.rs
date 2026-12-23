@@ -22,10 +22,8 @@ pub(crate) const BLOCK_I32: u8 = I32;
 pub(crate) const BLOCK_I64: u8 = I64;
 
 /// Opcodes (WebAssembly core spec, "Binary Format: Instructions"), named as in the text format.
-/// There is no `loop` here, and block code must not get one without a look at
-/// `www/jit_compiler.js`: the compile worker runs every block once against a memory without the
-/// `Cpu` to make the engine compile it, which only ends because block code cannot loop.
 pub(crate) mod op {
+    pub const UNREACHABLE: u8 = 0x00;
     #[cfg(test)]
     pub const NOP: u8 = 0x01;
     pub const BLOCK: u8 = 0x02;
@@ -475,7 +473,7 @@ pub(crate) fn measure_operator(code: &[u8]) -> Option<(usize, bool)> {
     let leb = |at: usize| Some(at + 1 + code[at..].iter().position(|byte| byte & 0x80 == 0)?);
     let counted = !matches!(
         *code.first()?,
-        op::BLOCK | op::LOOP | op::ELSE | op::END | 0x01
+        op::UNREACHABLE | op::BLOCK | op::LOOP | op::ELSE | op::END | 0x01
     );
     let length = match code[0] {
         // `block`, `loop` and `if` with a one-byte block type.
@@ -717,6 +715,25 @@ impl Code {
         self.bytes.push(op::BR_IF);
         leb_u32(&mut self.bytes, label);
         self
+    }
+
+    /// Starts a block function whose parameter `cpu` is null only when the compile worker warms
+    /// it up (`www/jit_compiler.js`): it then goes straight to its end and returns 0. The worker
+    /// calls it so a few thousand times, which makes V8 optimize it after far fewer runs here.
+    /// The way out has to be at the very end (`end_of_warming`), whatever comes in between: V8
+    /// charges a run for the machine code between the function's start and where it returned.
+    pub fn enter_unless_warming(&mut self, cpu: u32) -> &mut Self {
+        self.begin_block()
+            .local_get(cpu)
+            .op(op::I32_EQZ)
+            .hint(false)
+            .br_if(0)
+    }
+
+    /// Ends the function `enter_unless_warming` started, after the `end` of its body, which
+    /// closed that one's `block` instead.
+    pub fn end_of_warming(&mut self) -> &mut Self {
+        self.i64_const(0).op(op::END)
     }
 }
 
