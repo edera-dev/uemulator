@@ -1343,6 +1343,40 @@ impl Cpu {
         Some(entry.addend)
     }
 
+    /// The entry that lets an access of the current privilege to every byte from `linear` to `last`
+    /// through, the slot's data entry or its displaced one (which may just have become the data
+    /// entry, as in `displaced_hit`). `None` across a page.
+    #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+    pub fn tlb_entry_for(
+        &mut self,
+        linear: u64,
+        last: u64,
+        stores: bool,
+    ) -> Option<*const TlbEntry> {
+        let page = linear & !PAGE_OFFSET_MASK;
+        if last & !PAGE_OFFSET_MASK != page {
+            return None;
+        }
+        let slot = tlb_slot(linear, self.cpl == USER_CPL);
+        let access = if stores {
+            AccessKind::Write
+        } else {
+            AccessKind::Read
+        };
+        let index = tlb_data_index(slot);
+        if self.tlb_hit(slot, page, access).is_some() {
+            return Some(&self.tlb[index]);
+        }
+        self.displaced_hit(slot, page, access)?;
+        let swapped = self.tlb_hit(slot, page, access).is_some();
+        let index = if swapped {
+            index
+        } else {
+            tlb_displaced_index(slot)
+        };
+        Some(&self.tlb[index])
+    }
+
     /// Slot `slot` as the three tags it stands for, `TLB_TAG_INVALID` for an access it does not
     /// let through: the write tag carries `TLB_TAG_SHADOW_STACK` for a shadow-stack page, as
     /// the shadow-stack probe compares it. The addend is the data entry's, else the exec one's.

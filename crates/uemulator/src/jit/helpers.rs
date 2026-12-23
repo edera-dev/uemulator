@@ -258,6 +258,10 @@ std::thread_local! {
     /// How often this thread's generated code came to Rust for a memory access, or for an
     /// instruction it left to the interpreter.
     pub(crate) static SLOW_ACCESSES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    /// Probes that went on to `helper_tlb_entry`.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) static TLB_ENTRY_CALLS: core::cell::Cell<u64> =
+        const { core::cell::Cell::new(0) };
 }
 
 /// Runs a slow-path memory access with `Cpu::slow_access_insn` set by the thunk, and clears it
@@ -527,6 +531,24 @@ pub(crate) extern "C" fn helper_store_x64(
             STATUS_EXCEPTION
         }
     }
+}
+
+/// Set in `helper_tlb_entry`'s `access` for a store.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const TLB_ENTRY_STORES: u32 = 1 << 16;
+
+/// Where a WebAssembly block looks when its inline probe misses: the address of the TLB entry,
+/// data or displaced (`TLB_DISPLACED_OFFSET`), that lets an access to the bytes from `linear` to
+/// `linear` plus the low half of `access` through, or 0 when none does or they cross a page. The
+/// counterpart of `arch_a64::displaced_probe`, in Rust because a call into this module costs a
+/// block the same as one to a generated stub would.
+#[cfg(target_arch = "wasm32")]
+pub(crate) extern "C" fn helper_tlb_entry(cpu: &mut Cpu, access: u32, linear: u64) -> u64 {
+    #[cfg(test)]
+    TLB_ENTRY_CALLS.set(TLB_ENTRY_CALLS.get() + 1);
+    let last = linear.wrapping_add((access & (TLB_ENTRY_STORES - 1)) as u64);
+    cpu.tlb_entry_for(linear, last, access & TLB_ENTRY_STORES != 0)
+        .map_or(0, |entry| entry as usize as u64)
 }
 
 /// Evaluates condition code `cc` (low four bits of the Jcc/SETcc/CMOVcc opcode) against the

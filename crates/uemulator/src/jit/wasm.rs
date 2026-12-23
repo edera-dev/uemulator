@@ -212,6 +212,7 @@ fn probe_module(code: &[u8]) -> Vec<u8> {
     let function = wasm_encode::Function {
         type_index: wasm_encode::BLOCK_TYPE,
         code,
+        hints: &[],
         i32_locals: 0,
         i64_locals: 0,
         v128_locals: 0,
@@ -278,6 +279,7 @@ fn import_slots(chain: u32, chain_link: u32, dispatch: u32) -> ImportSlots {
     slots[import::CHAIN as usize] = chain;
     slots[import::CHAIN_LINK as usize] = chain_link;
     slots[import::DISPATCH as usize] = dispatch;
+    slots[import::TLB_ENTRY as usize] = slot(helpers::helper_tlb_entry as *const ());
     slots
 }
 

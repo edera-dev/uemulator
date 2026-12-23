@@ -1212,8 +1212,10 @@ const TURNS_BEHIND_SHARED_PROBES: [u8; 99] = [
 
 /// Generated code serves a displaced page itself on aarch64 (`arch_a64::displaced_access` for one
 /// access, `arch_a64::displaced_probe` for a probe that several share or a vector's): Rust sees
-/// the walks that fill the entries and one probe in `TLB_DISPLACED_HITS_PER_SWAP`, no more.
-#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+/// the walks that fill the entries and one probe in `TLB_DISPLACED_HITS_PER_SWAP`, no more. The
+/// WebAssembly blocks have `helper_tlb_entry` find it, which swaps too, and come to the slow path
+/// for the walks alone.
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "wasm32")))]
 #[test]
 fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
     use super::helpers::SLOW_ACCESSES;
@@ -1268,13 +1270,29 @@ fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
         harness.cpu.gpr[RDX] = ITERATIONS;
         harness.cpu.cr4 |= crate::cpu::sys::CR4_OSFXSR;
         SLOW_ACCESSES.set(0);
+        #[cfg(target_arch = "wasm32")]
+        super::helpers::TLB_ENTRY_CALLS.set(0);
         harness.run_to_halt();
         let in_rust = SLOW_ACCESSES.get();
-        let swaps = ITERATIONS / 2 / crate::cpu::TLB_DISPLACED_HITS_PER_SWAP;
-        // Some swaps, or the pages never shared a slot at all.
-        assert!(
-            (swaps / 2..=swaps + 8).contains(&in_rust),
-            "{name}: {in_rust} of {ITERATIONS} accesses went through Rust, {swaps} swaps expected"
-        );
+        #[cfg(target_arch = "wasm32")]
+        {
+            const FIRST_TOUCHES: u64 = 8;
+            let found = super::helpers::TLB_ENTRY_CALLS.get();
+            assert!(
+                in_rust <= FIRST_TOUCHES && found >= ITERATIONS / 4,
+                "{name}: {in_rust} of {ITERATIONS} accesses took the slow path, {found} \
+                 looked for a displaced entry"
+            );
+            continue;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let swaps = ITERATIONS / 2 / crate::cpu::TLB_DISPLACED_HITS_PER_SWAP;
+            // Some swaps, or the pages never shared a slot at all.
+            assert!(
+                (swaps / 2..=swaps + 8).contains(&in_rust),
+                "{name}: {in_rust} of {ITERATIONS} accesses went through Rust, {swaps} swaps expected"
+            );
+        }
     }
 }
