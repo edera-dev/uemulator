@@ -24,9 +24,16 @@ fn check_every_stop(code: &[u8], setup: impl Fn(&mut Harness), rng: &mut Rng) {
         return;
     }
     for _ in 0..STOPS {
-        let stop = jit.run(1 + rng.below(60));
+        let limit = 1 + rng.below(60);
+        let stop = jit.run(limit);
         // A fault is not retired, but its attempt is counted.
         let behind = jit.cpu.icount - interpreter.cpu.icount;
+        // Only links forward skip the deadline check, so a run ends at the latest after going
+        // once more through the code, whose instructions have at least a byte each.
+        assert!(
+            behind <= limit + code.len() as u64,
+            "{behind} instructions with a deadline after {limit}: {code:02x?}"
+        );
         let expected = interpreter.run(behind);
         assert_eq!(stop, expected, "{code:02x?}");
         assert_eq!(jit.snapshot(), interpreter.snapshot(), "{code:02x?}");
