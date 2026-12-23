@@ -939,12 +939,23 @@ enum SlowKind {
     /// Nothing of the instruction is left after `resume`: if the store changed translated code,
     /// the block ends there, at `next_rip`.
     St {
+        value: StoredValue,
         size: u8,
         stack: bool,
         /// A push: what rsp moves by once the store succeeded.
         rsp_step: i32,
         next_rip: u64,
     },
+}
+
+/// What a store writes, the low bytes of it: nothing below looks at the rest, and a device never
+/// sees it (`Devices::mmio_write` drops it).
+#[derive(Clone, Copy)]
+enum StoredValue {
+    /// `VALUE` or the host register of a pinned guest register.
+    Register(u8),
+    /// Sign-extended to the access.
+    Immediate(i32),
 }
 
 /// Where an access goes.
@@ -3260,8 +3271,13 @@ impl<'a> Gen<'a> {
                     self.inlined += 1;
                 }
                 StackStep::Pop(register) => {
-                    self.a.ld(VALUE, slot(offset));
-                    self.st_gpr(register, VALUE);
+                    match self.gpr_target(register) {
+                        Some(target) => self.a.write_pinned(|a| a.ld(target, slot(offset))),
+                        None => {
+                            self.a.ld(VALUE, slot(offset));
+                            self.st_gpr(register, VALUE);
+                        }
+                    }
                     offset += stack_run::SLOT;
                     self.guest_written |= 1 << GUEST_RSP;
                     self.inlined += 1;
@@ -3603,25 +3619,57 @@ impl<'a> Gen<'a> {
         (slow, resume)
     }
 
-    /// Store the low `size` bytes of `VALUE` at `address`, the last thing the instruction does.
+    /// The low `size` bytes of guest register `reg` (bits 15:8 with `high`) for a store: its host
+    /// register if it has one, or `VALUE` after a load.
+    fn value_of(&mut self, reg: u8, high: bool, size: u8) -> StoredValue {
+        match pinned_host(reg) {
+            Some(host) if !high => StoredValue::Register(host),
+            _ => {
+                self.read_reg(VALUE, reg, high, size);
+                StoredValue::Register(VALUE)
+            }
+        }
+    }
+
+    /// `value` for a store of `size` bytes: `VALUE` holds it if the store has no immediate for it.
+    fn value_of_immediate(&mut self, value: u64, size: u8) -> StoredValue {
+        match Asm::immediate_for(value, size) {
+            Some(value) => StoredValue::Immediate(value),
+            None => {
+                self.a.mov_imm(VALUE, value);
+                StoredValue::Register(VALUE)
+            }
+        }
+    }
+
+    /// Store the low `size` bytes of `value` at `address`, the last thing the instruction does.
     /// The write tag is invalidated for pages holding translated code, so stores to code always
     /// miss and reach `Cpu::code_written`; only that path looks at `block_exit_requested`.
     fn mem_store(
         &mut self,
         address: OperandAddress,
+        value: StoredValue,
         size: u8,
         insn_index: u32,
         next: u64,
         rip: u64,
     ) {
-        self.store_access(address, size, insn_index, next, rip, false);
+        self.store_access(address, value, size, insn_index, next, rip, false);
     }
 
-    /// Pushes the quadword in `VALUE`, the last thing the instruction does. rsp moves only once
+    /// Pushes the quadword `value`, the last thing the instruction does. rsp moves only once
     /// the store succeeded.
-    fn push_value(&mut self, insn_index: u32, next: u64, rip: u64) {
+    fn push_value(&mut self, value: StoredValue, insn_index: u32, next: u64, rip: u64) {
         let slot = Self::stack_address(GUEST_RSP, -PUSH_POP_SIZE);
-        self.store_access(slot, PUSH_POP_SIZE as u8, insn_index, next, rip, true);
+        self.store_access(
+            slot,
+            value,
+            PUSH_POP_SIZE as u8,
+            insn_index,
+            next,
+            rip,
+            true,
+        );
     }
 
     /// Stores the return address in `VALUE` for a call, which moves rsp itself.
@@ -3632,9 +3680,11 @@ impl<'a> Gen<'a> {
         self.a.st(host, VALUE, PUSH_POP_SIZE as u8);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn store_access(
         &mut self,
         address: OperandAddress,
+        value: StoredValue,
         size: u8,
         insn_index: u32,
         next_rip: u64,
@@ -3643,6 +3693,7 @@ impl<'a> Gen<'a> {
     ) {
         let rsp_step = if push { -PUSH_POP_SIZE } else { 0 };
         let kind = SlowKind::St {
+            value,
             size,
             stack: push,
             rsp_step,
@@ -3650,7 +3701,10 @@ impl<'a> Gen<'a> {
         };
         let (slow, resume) = self.slow_path(kind, insn_index, rip);
         let host = self.probe_operand(address, size, TLB_TAG_WRITE, slow);
-        self.a.st(host, VALUE, size);
+        match value {
+            StoredValue::Register(value) => self.a.st(host, value, size),
+            StoredValue::Immediate(value) => self.a.st_imm_sized(host, value, size),
+        }
         if push {
             self.move_rsp(rsp_step);
         }
@@ -3939,14 +3993,19 @@ impl<'a> Gen<'a> {
                     self.zero_translations();
                 }
                 SlowKind::St {
+                    value,
                     size,
                     stack,
                     rsp_step,
                     next_rip,
                 } => {
                     self.a.mov_imm(ARGS[2], size as u64);
-                    if ARGS[3] != VALUE {
-                        self.a.mov_rr(ARGS[3], VALUE, true);
+                    match value {
+                        StoredValue::Register(value) if value == ARGS[3] => {}
+                        StoredValue::Register(value) => self.a.mov_rr(ARGS[3], value, true),
+                        StoredValue::Immediate(value) => {
+                            self.a.mov_imm(ARGS[3], value as i64 as u64)
+                        }
                     }
                     self.call(if stack {
                         self.addrs.st_stack
@@ -5531,7 +5590,7 @@ impl<'a> Gen<'a> {
         self.materialize_flags();
         self.a.ld(VALUE, mem(CPU, EFLAGS));
         self.a.alu_ri(AND, VALUE, !(PUSHF_CLEARED as i32), true);
-        self.push_value(insn_index, next, rip);
+        self.push_value(StoredValue::Register(VALUE), insn_index, next, rip);
         self.a.bind(resume);
         self.live = false;
     }
@@ -6817,7 +6876,7 @@ impl<'a> Gen<'a> {
                 self.a.ld_ext(VALUE, mem(CPU, selector), 2, false);
                 if is_mem {
                     let address = self.operand_address(&insn, next);
-                    self.mem_store(address, 2, insn_index, next, rip);
+                    self.mem_store(address, StoredValue::Register(VALUE), 2, insn_index, next, rip);
                 } else {
                     self.write_reg(insn.rm, false, osz.max(2), VALUE);
                 }
@@ -7140,9 +7199,9 @@ impl<'a> Gen<'a> {
                     let (src_reg, src_high) = Self::named_register(&insn, insn.reg, size);
                     match Self::rm_dst(&insn, size) {
                         Dst::Mem => {
-                            self.read_reg(VALUE, src_reg, src_high, size);
+                            let value = self.value_of(src_reg, src_high, size);
                             let address = self.operand_address(&insn, next);
-                            self.mem_store(address, size, insn_index, next, rip);
+                            self.mem_store(address, value, size, insn_index, next, rip);
                         }
                         Dst::Reg(reg, high) => self.copy_reg((reg, high), (src_reg, src_high), size),
                     }
@@ -7169,8 +7228,8 @@ impl<'a> Gen<'a> {
                 match Self::rm_dst(&insn, size) {
                     Dst::Mem => {
                         let address = self.operand_address(&insn, next);
-                        self.a.mov_imm(VALUE, v);
-                        self.mem_store(address, size, insn_index, next, rip);
+                        let value = self.value_of_immediate(v, size);
+                        self.mem_store(address, value, size, insn_index, next, rip);
                     }
                     Dst::Reg(reg, high) => self.set_reg(reg, high, size, v),
                 }
@@ -7205,7 +7264,7 @@ impl<'a> Gen<'a> {
                     Dst::Reg(reg, high) => self.write_reg(reg, high, 1, VALUE),
                     Dst::Mem => {
                         let address = self.operand_address(&insn, next);
-                        self.mem_store(address, 1, insn_index, next, rip);
+                        self.mem_store(address, StoredValue::Register(VALUE), 1, insn_index, next, rip);
                     }
                 }
             }
@@ -7315,7 +7374,7 @@ impl<'a> Gen<'a> {
                         return true;
                     }
                     _ => {
-                        self.push_value(insn_index, next, rip);
+                        self.push_value(StoredValue::Register(VALUE), insn_index, next, rip);
                     }
                 }
             }
@@ -7461,8 +7520,8 @@ impl<'a> Gen<'a> {
             // push r64. The register is read before rsp moves, so `push rsp` pushes the old value.
             0x50..=0x57 if !insn.p66 => {
                 let r = opcode_register(&insn);
-                self.ld_gpr(VALUE, r);
-                self.push_value(insn_index, next, rip);
+                let value = self.value_of(r, false, PUSH_POP_SIZE as u8);
+                self.push_value(value, insn_index, next, rip);
             }
             // swapgs, clac, stac and cli: the kernel's syscall entry and exit. Only CPL 0 is
             // lowered; anywhere else the interpreter raises the fault.
@@ -7473,16 +7532,24 @@ impl<'a> Gen<'a> {
             // push imm32 / imm8, sign-extended to 64 bits by the decoder. The kernel's syscall
             // and interrupt entries build their frames with these.
             0x68 | 0x6a if !insn.p66 && !insn.lock => {
-                self.a.mov_imm(VALUE, insn.imm as u64);
-                self.push_value(insn_index, next, rip);
+                let value = self.value_of_immediate(insn.imm as u64, PUSH_POP_SIZE as u8);
+                self.push_value(value, insn_index, next, rip);
             }
             // pop r64. The register is written last so `pop rsp` ends up with the popped value.
             0x58..=0x5f if !insn.p66 => {
                 let r = opcode_register(&insn);
                 let slot = Self::stack_address(GUEST_RSP, 0);
-                self.stack_load(slot, VALUE, insn_index, rip);
+                // pop rsp keeps the popped value, not the raised pointer.
+                let target = if r == GUEST_RSP {
+                    None
+                } else {
+                    self.gpr_target(r)
+                };
+                self.stack_load(slot, target.unwrap_or(VALUE), insn_index, rip);
                 self.move_rsp(PUSH_POP_SIZE);
-                self.st_gpr(r, VALUE);
+                if target.is_none() {
+                    self.st_gpr(r, VALUE);
+                }
             }
             // nop, prefetchw (0f 0d), and the 0f 18..1f hint/nop group: nothing to emit. 0x90
             // with REX.B is xchg r8, rax.

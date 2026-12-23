@@ -956,6 +956,13 @@ impl Asm {
         self.code.extend_from_slice(&v.to_le_bytes());
     }
 
+    /// `mov [m], v` of `size` bytes, with a `v` from `immediate_for`. Leaves the flags alone.
+    pub fn st_imm_sized(&mut self, m: Mem, v: i32, size: u8) {
+        let opcode = if size == 1 { 0xc6 } else { 0xc7 };
+        self.op_rm(size == 2, size == 8, false, &[opcode], 0, m);
+        self.immediate(v, size);
+    }
+
     pub fn st_imm16(&mut self, m: Mem, v: u16) {
         self.op_rm(true, false, false, &[0xc7], 0, m);
         self.code.extend_from_slice(&v.to_le_bytes());
@@ -5955,6 +5962,10 @@ fn compare_and_immediate_store_to_memory_match_the_assembler() {
         ("cmp byte ptr [rax], 0", |a| { a.cmp_m8_imm(mem(RAX, 0), 0); }, &[0x80, 0x38, 0x00]),
         ("cmp byte ptr [rax], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, 0), 0x7f); }, &[0x80, 0x38, 0x7f]),
         ("mov qword ptr [rsp + 128], 0", |a| { a.st_imm32_sign_extended(mem(RSP, 128), 0); }, &[0x48, 0xc7, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+        ("mov byte ptr [rsp + rcx], -2", |a| { a.st_imm_sized(mem_idx(RSP, RCX, 0, 0), -2, 1); }, &[0xc6, 0x04, 0x0c, 0xfe]),
+        ("mov word ptr [r15 - 8], 0x1234", |a| { a.st_imm_sized(mem(R15, -8), 0x1234, 2); }, &[0x66, 0x41, 0xc7, 0x47, 0xf8, 0x34, 0x12]),
+        ("mov dword ptr [r13], -2", |a| { a.st_imm_sized(mem(R13, 0), -2, 4); }, &[0x41, 0xc7, 0x45, 0x00, 0xfe, 0xff, 0xff, 0xff]),
+        ("mov qword ptr [rdx + r8*4 + 0x100], -2", |a| { a.st_imm_sized(mem_idx(RDX, R8, 2, 0x100), -2, 8); }, &[0x4a, 0xc7, 0x84, 0x82, 0x00, 0x01, 0x00, 0x00, 0xfe, 0xff, 0xff, 0xff]),
         ("mov word ptr [rax], 0x1234", |a| { a.st_imm16(mem(RAX, 0), 0x1234); }, &[0x66, 0xc7, 0x00, 0x34, 0x12]),
         ("cmp byte ptr [rax - 305419896], 0", |a| { a.cmp_m8_imm(mem(RAX, -305419896), 0); }, &[0x80, 0xb8, 0x88, 0xa9, 0xcb, 0xed, 0x00]),
         ("cmp byte ptr [rax - 305419896], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, -305419896), 0x7f); }, &[0x80, 0xb8, 0x88, 0xa9, 0xcb, 0xed, 0x7f]),

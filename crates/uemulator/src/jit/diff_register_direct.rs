@@ -320,6 +320,30 @@ fn stores_take_the_register_itself() {
     );
 }
 
+/// A device gets the value of a narrow store alone, not the rest of the register it came from: the
+/// I/O APIC takes the whole dword of a write to its window.
+#[test]
+fn a_narrow_store_to_a_device_has_no_upper_bits() {
+    /// mov ebx, 0xfec00000; mov dword [rbx], 0x10 (the low half of pin 0's redirection entry)
+    const SELECT_REDIRECTION: [u8; 11] = [
+        0xbb, 0x00, 0x00, 0xc0, 0xfe, 0xc7, 0x03, 0x10, 0x00, 0x00, 0x00,
+    ];
+    /// mov r8d, [rbx + 0x10]; hlt
+    const READ_BACK: [u8; 5] = [0x44, 0x8b, 0x43, 0x10, 0xf4];
+    const WINDOW: i32 = 0x10;
+    for op in [form(&[0x66], false, &[0x89]), form(&[], false, &[0x88])] {
+        for src in REGISTERS.into_iter().chain([RSP_REGISTER, RDI_REGISTER]) {
+            let mut code = SELECT_REDIRECTION.to_vec();
+            code.extend(op.encode(src, at(RBX_REGISTER, WINDOW)));
+            code.extend(READ_BACK);
+            let setup = |harness: &mut Harness| {
+                harness.cpu.gpr.fill(0xffff_ffff_ffff_0041);
+            };
+            check_orderings(&code, setup, Stop::Halted);
+        }
+    }
+}
+
 /// Constants of every shape the aarch64 backend has one instruction for, and neighbors that need
 /// two, at each operand size over a register a flag record names.
 #[test]
