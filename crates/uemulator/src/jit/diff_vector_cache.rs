@@ -12,6 +12,7 @@
 use super::diff_evex::warmed;
 use super::diff_float::{Operands, fill, host_compares_flag_denormals_beside_nans};
 use super::diff_tests::{HOT_RAM, Rng, difference_in, run_serialized};
+use crate::cpu::flags::{HOST_COMPARE_LESS_BIT, LazyFlagsOp};
 
 const SEQUENCES: u64 = 400;
 const LONGEST: u64 = 40;
@@ -824,7 +825,11 @@ fn a_vector_loop_counts_on_no_translation_of_the_round_before() {
 #[test]
 fn a_vector_loop_counts_on_no_flag_record_of_the_round_before() {
     const RCX: usize = 1;
+    const RSI: usize = 6;
+    const RDI: usize = 7;
     const ROUNDS: u64 = 12;
+    /// Added again and again, these carry and overflow in some rounds and not in others.
+    const ADDENDS: [(usize, u64); 2] = [(RSI, 0x6d2b_79f5), (RDI, 0x9e37_79b9)];
     const READERS: [(&str, &[u8]); 5] = [
         ("adc eax, eax", &[0x11, 0xc0]),
         ("inc eax; adc eax, eax", &[0xff, 0xc0, 0x11, 0xc0]),
@@ -832,12 +837,21 @@ fn a_vector_loop_counts_on_no_flag_record_of_the_round_before() {
         ("cmovb eax, ecx", &[0x0f, 0x42, 0xc1]),
         ("lahf; add eax, eax", &[0x9f, 0x01, 0xc0]),
     ];
-    const RECORDS: [(&str, &[u8]); 5] = [
+    const RECORDS: [(&str, &[u8]); 7] = [
         ("test cl, 1", &[0xf6, 0xc1, 0x01]),
         ("cmp ecx, 7", &[0x83, 0xf9, 0x07]),
         ("cmp cl, 50", &[0x80, 0xf9, 0x32]),
         ("sub dl, cl", &[0x28, 0xca]),
         ("dec edx", &[0xff, 0xca]),
+        // The chain's carries are in the frame, not in `Cpu`, until something stores them.
+        (
+            "adcx edx, edi; adox edx, esi",
+            &[0x66, 0x0f, 0x38, 0xf6, 0xd7, 0xf3, 0x0f, 0x38, 0xf6, 0xd6],
+        ),
+        (
+            "add edx, edi; adox edx, esi",
+            &[0x01, 0xfa, 0xf3, 0x0f, 0x38, 0xf6, 0xd6],
+        ),
     ];
     const PADDD_XMM1_XMM2: [u8; 4] = [0x66, 0x0f, 0xfe, 0xca];
     const SUB_ECX_1: [u8; 3] = [0x83, 0xe9, 0x01];
@@ -860,12 +874,40 @@ fn a_vector_loop_counts_on_no_flag_record_of_the_round_before() {
                 let result = run_serialized(&code, |harness| {
                     fill(harness, Operands::Ordinary, false, 1, MXCSR_RESET);
                     harness.cpu.gpr[RCX] = ROUNDS;
+                    for (register, value) in ADDENDS {
+                        harness.cpu.gpr[register] = value;
+                    }
                 });
                 assert_eq!(result.interpreter_stop, crate::testkit::Stop::Halted);
                 if let Some(difference) = difference_in(&result, HOT_RAM) {
                     panic!("{reader} after {first} or {second}: {difference}");
                 }
             }
+        }
+    }
+}
+
+/// An `inc` that keeps the carry of a record only Rust reads (`SlowKind::KeepCarry`), here one a
+/// snapshot brought from an aarch64 host, asks for it with the lanes in their slots.
+#[test]
+fn an_inc_that_asks_for_the_carry_keeps_the_lanes() {
+    // paddd xmm1, xmm2; pxor xmm3, xmm3; inc eax; paddd xmm1, xmm3; paddd xmm2, xmm1
+    // adc edx, edx; hlt
+    let code = [
+        0x66, 0x0f, 0xfe, 0xca, 0x66, 0x0f, 0xef, 0xdb, 0xff, 0xc0, 0x66, 0x0f, 0xfe, 0xcb, 0x66,
+        0x0f, 0xfe, 0xd1, 0x11, 0xd2, HLT,
+    ];
+    for less in [0, 1] {
+        let result = run_serialized(&code, |harness| {
+            fill(harness, Operands::Ordinary, false, 1, MXCSR_RESET);
+            let compared = less << HOST_COMPARE_LESS_BIT;
+            harness
+                .cpu
+                .set_lazy_flags(LazyFlagsOp::HostCompare, 8, compared, 0, 0);
+        });
+        assert_eq!(result.interpreter_stop, crate::testkit::Stop::Halted);
+        if let Some(difference) = difference_in(&result, HOT_RAM) {
+            panic!("less {less}: {difference}");
         }
     }
 }
