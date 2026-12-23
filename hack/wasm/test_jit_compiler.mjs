@@ -80,3 +80,25 @@ test("warming a block up on the worker does not touch the machine running it", a
     await worker.terminate();
   }
 });
+
+test("a module is ready only once the worker has finished it, also when the tickets wrap", () => {
+  const LAST_TICKET = 0x7fffffff;
+  for (const first of [0, 5, LAST_TICKET]) {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const jit = createJitHost();
+    jit.attach({ memory });
+    // No worker: this thread stands in for it.
+    const queue = createCompileQueue();
+    const header = new Int32Array(queue);
+    header[QUEUE.STARTED] = 1;
+    header[QUEUE.FINISHED] = first;
+    jit.useCompileQueue(queue);
+    const tickets = [jit.host.host_jit_submit(MODULE, 8), jit.host.host_jit_submit(MODULE, 8)];
+    const ready = () => tickets.map((ticket) => jit.host.host_jit_ready(ticket));
+    assert.deepEqual(ready(), [0, 0]);
+    Atomics.add(header, QUEUE.FINISHED, 1);
+    assert.deepEqual(ready(), [1, 0]);
+    Atomics.add(header, QUEUE.FINISHED, 1);
+    assert.deepEqual(ready(), [1, 1]);
+  }
+});

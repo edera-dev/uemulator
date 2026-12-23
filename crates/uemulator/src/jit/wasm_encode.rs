@@ -22,9 +22,6 @@ pub(crate) const BLOCK_I32: u8 = I32;
 pub(crate) const BLOCK_I64: u8 = I64;
 
 /// Opcodes (WebAssembly core spec, "Binary Format: Instructions"), named as in the text format.
-/// There is no `loop` here, and block code must not get one without a look at
-/// `www/jit_compiler.js`: the compile worker runs every block once against a memory without the
-/// `Cpu` to make the engine compile it, which only ends because block code cannot loop.
 pub(crate) mod op {
     #[cfg(test)]
     pub const NOP: u8 = 0x01;

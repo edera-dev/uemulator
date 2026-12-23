@@ -202,8 +202,10 @@ export function createJitHost() {
     host_jit_ready(ticket) {
       if (!queue) return 1;
       const finished = Atomics.load(queue.header, QUEUE.FINISHED);
-      // Both count up from 0 and wrap together; a ticket is done once it is behind `finished`.
-      if (((finished - ticket) & TICKET_MASK) - 1 < TICKET_MASK >>> 1) return 1;
+      // Both count up from 0 and wrap together; a ticket is done once it is behind `finished`. 0
+      // behind is the module the worker has now: taking it for done has this thread compile it too.
+      const behind = (finished - ticket) & TICKET_MASK;
+      if (behind !== 0 && behind <= TICKET_MASK >>> 1) return 1;
       return performance.now() - queue.submittedAt[ticket % SUBMIT_TIMES] > READY_TIMEOUT_MS ? 1 : 0;
     },
   };

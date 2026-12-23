@@ -2293,9 +2293,18 @@ mod tests {
             let valid: Vec<u8> = (jit.shared.valid.iter())
                 .map(|flag| flag.load(Ordering::Relaxed))
                 .collect();
-            let page = harness.cpu.ram.slice(CODE_BASE & !PAGE_MASK, PAGE_SIZE as usize);
+            let page = harness
+                .cpu
+                .ram
+                .slice(CODE_BASE & !PAGE_MASK, PAGE_SIZE as usize);
             let out = jit.shared.out.load(Ordering::Relaxed);
-            (memory_of(&harness.cpu), page.unwrap().to_vec(), cells, valid, out)
+            (
+                memory_of(&harness.cpu),
+                page.unwrap().to_vec(),
+                cells,
+                valid,
+                out,
+            )
         };
         let before = state(&harness);
         let slots: Vec<u32> = (jit.shared.lock().blocks.iter())
