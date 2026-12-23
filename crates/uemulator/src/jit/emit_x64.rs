@@ -935,6 +935,9 @@ enum SlowKind {
     /// interpreter does: the interpreter runs the whole instruction, leaving `Cpu::rip` at the
     /// next one or the target, and the block ends. `resume` is unused.
     ExecAndLeave { prepaid_insns: u32 },
+    /// Works out the CF of the record in `Cpu` and puts it where an inc or dec record has it
+    /// (`Gen::keep_recorded_carry`).
+    KeepCarry,
     Ld {
         dst: u8,
         size: u8,
@@ -3965,6 +3968,15 @@ impl<'a> Gen<'a> {
             // has it pending, which costs one more store at worst.
             self.pending_flags = slow.flags;
             self.flush_flags();
+            if let SlowKind::KeepCarry = slow.kind {
+                self.stored_flags = None;
+                self.live = false;
+                self.condition_to_register(CONDITION_BELOW as u8, VALUE);
+                self.a.st(mem(CPU, LAZY_SRC), VALUE, 8);
+                self.reload_vector_cache(reload);
+                self.a.jmp(slow.resume);
+                continue;
+            }
             if let SlowKind::ExecAndLeave { prepaid_insns } = slow.kind {
                 // The block ends here and the exit reads `prepaid_icount` at run time, so the
                 // prepayment can stay.
@@ -4024,7 +4036,7 @@ impl<'a> Gen<'a> {
             }
             let fail = self.a.label();
             match slow.kind {
-                SlowKind::Exec { .. } | SlowKind::ExecAndLeave { .. } => {
+                SlowKind::Exec { .. } | SlowKind::ExecAndLeave { .. } | SlowKind::KeepCarry => {
                     unreachable!("handled above")
                 }
                 SlowKind::Ld {
@@ -4736,7 +4748,7 @@ impl<'a> Gen<'a> {
             if memory || self.can_remake_host_flags(CF) {
                 carry = Some(self.begin_carry_in(memory));
             } else {
-                known_carry = Some(self.keep_recorded_carry());
+                known_carry = Some(self.keep_recorded_carry(insn_index, rip));
             }
         }
         // The guest register's low part, if that is the operand.
@@ -4791,23 +4803,29 @@ impl<'a> Gen<'a> {
     /// before, and nothing has to move. Another kind of record has its CF worked out here; that
     /// spoils it, which nothing sees: the inc or dec about to be emitted cannot fault and
     /// replaces the rest.
-    fn keep_recorded_carry(&mut self) -> FlagOperand {
+    fn keep_recorded_carry(&mut self, insn_index: u32, rip: u64) -> FlagOperand {
+        /// Whether `cmp byte [lazy_op], Inc` finds it less, as signed bytes.
+        const fn is_below_inc(op: LazyFlagsOp) -> bool {
+            (op as u8 as i8) < LazyFlagsOp::Inc as i8
+        }
         const _: () = assert!(
-            LazyFlagsOp::Dec as u8 == LazyFlagsOp::Inc as u8 + 1
-                && LazyFlagsOp::SzpCfOf as u8 == LazyFlagsOp::Inc as u8 + 2
-                && SZP_CF_OF_SRC_CF_BIT == 0
+            !is_below_inc(LazyFlagsOp::Inc)
+                && !is_below_inc(LazyFlagsOp::Dec)
+                && !is_below_inc(LazyFlagsOp::SzpCfOf)
+                && is_below_inc(LazyFlagsOp::Eflags)
+                && is_below_inc(LazyFlagsOp::Add)
+                && is_below_inc(LazyFlagsOp::Adc)
+                && is_below_inc(LazyFlagsOp::Sub)
+                && is_below_inc(LazyFlagsOp::Sbb)
+                && is_below_inc(LazyFlagsOp::Logic)
+                && is_below_inc(LazyFlagsOp::HostCompare)
         );
-        const CARRY_IN_SOURCE_KINDS: i32 = 3;
         self.flush_flags();
         let outer = self.a.enter_role(Role::FlagRead);
-        let kept = self.a.label();
-        self.a.ld_ext(ACC, mem(CPU, LAZY_OP), 1, false);
-        self.a.alu_ri(SUB, ACC, LazyFlagsOp::Inc as i32, false);
-        self.a.alu_ri(CMP, ACC, CARRY_IN_SOURCE_KINDS, false);
-        self.a.jcc(B, kept);
+        let (other, kept) = self.slow_path(SlowKind::KeepCarry, insn_index, rip);
+        self.a.cmp_m8_imm(mem(CPU, LAZY_OP), LazyFlagsOp::Inc as u8);
+        self.a.jcc(L, other);
         self.live = false;
-        self.condition_to_register(CONDITION_BELOW as u8, VALUE);
-        self.a.st(mem(CPU, LAZY_SRC), VALUE, 8);
         self.a.bind(kept);
         self.a.leave_role(outer);
         FlagOperand::KeptCarry
@@ -4926,10 +4944,14 @@ impl<'a> Gen<'a> {
                 self.shift_register(kind, host_op, reg, count as u8, size, insn_index, dead);
                 return;
             }
-            if dead && size >= 4 {
-                self.pending_flags = None;
-                self.stored_flags = None;
-                self.shift_register_by_cl(host_op, reg, size);
+            if size >= 4 {
+                if dead {
+                    self.pending_flags = None;
+                    self.stored_flags = None;
+                    self.shift_register_by_cl(host_op, reg, size);
+                } else {
+                    self.shift_register_by_cl_recording(kind, host_op, reg, size);
+                }
                 return;
             }
         }
@@ -5058,6 +5080,56 @@ impl<'a> Gen<'a> {
                 self.write_reg(reg, false, size, ACC);
             }
         }
+        self.live = false;
+    }
+
+    /// `shift_register_by_cl` with the flags: a `SzpCfOf` record, unless the count is zero, which
+    /// keeps the record before. Even then a 32-bit shift zero-extends, so the shift comes first.
+    /// OF is what `shift_out_to_scratch` describes.
+    fn shift_register_by_cl_recording(&mut self, kind: ShiftKind, host_op: u8, reg: u8, size: u8) {
+        self.flush_flags();
+        let is64 = size == 8;
+        let bits = 8 * size;
+        let (carry, overflow) = (SCRATCH_C, VALUE);
+        self.ld_gpr(OPERAND, GUEST_RCX);
+        let target = self.gpr_target(reg);
+        let result = target.unwrap_or(ACC);
+        if target.is_none() {
+            self.read_reg(ACC, reg, false, size);
+        }
+        if kind == ShiftKind::Shr {
+            self.a.mov_rr(overflow, result, is64);
+        }
+        self.a.mov_imm(carry, 0);
+        self.a.write_pinned(|a| a.shift_cl(host_op, result, is64));
+        self.a.setcc(B, carry);
+        if target.is_none() {
+            self.write_reg(reg, false, size, ACC);
+        }
+        let outer = self.a.enter_role(Role::FlagRecord);
+        let unchanged = self.a.label();
+        self.a.test_ri_sized(OPERAND, bits as i32 - 1, 1);
+        self.a.jcc(E, unchanged);
+        if kind != ShiftKind::Sar {
+            if kind == ShiftKind::Shl {
+                self.a.mov_rr(overflow, result, is64);
+            }
+            self.a.shift_ri(SHR, overflow, bits - 1, is64);
+            if kind == ShiftKind::Shl {
+                self.a.alu_rr(XOR, overflow, carry, false);
+            }
+            const _: () = assert!(SZP_CF_OF_SRC_CF_BIT == 0 && SZP_CF_OF_SRC_OF_BIT == 1);
+            self.a.lea(carry, mem_idx(carry, overflow, 1, 0));
+        }
+        self.a.st(mem(CPU, LAZY_SRC), carry, 8);
+        self.a.st(mem(CPU, LAZY_DST), result, 8);
+        self.a.st_imm16(
+            mem(CPU, LAZY_OP),
+            (LazyFlagsOp::SzpCfOf as u32 | (size as u32) << LAZY_SIZE_SHIFT) as u16,
+        );
+        self.a.bind(unchanged);
+        self.a.leave_role(outer);
+        self.stored_flags = None;
         self.live = false;
     }
 

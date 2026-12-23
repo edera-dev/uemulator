@@ -65,6 +65,7 @@ pub const AE: u8 = 3;
 pub const E: u8 = 4;
 pub const NE: u8 = 5;
 pub const NS: u8 = 9;
+pub const L: u8 = 12;
 pub const O: u8 = 0;
 
 const REGISTER_COUNT: u8 = 16;
