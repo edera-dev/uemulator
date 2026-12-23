@@ -189,7 +189,13 @@ impl Gen<'_> {
     /// Stores the unwritten lanes of `lanes` to `Cpu`. Changes nothing the generator knows, so it
     /// also serves paths taken only sometimes. Leaves the host flags alone; clobbers
     /// `HOST_XMM_ZERO`.
+    ///
+    /// Every exit, slow path and call of every block comes here, and most blocks have no vector
+    /// instruction: nothing to store has to cost nothing. So for `reload_lanes`.
     pub(super) fn write_back_lanes(&mut self, lanes: &LaneState) {
+        if lanes.dirty == 0 && lanes.zero_unwritten == 0 {
+            return;
+        }
         let outer = self.a.enter_role(Role::VectorMove);
         for slot in 0..VECTOR_CACHE_SLOTS {
             if lanes.is_dirty(slot) {
@@ -201,11 +207,12 @@ impl Gen<'_> {
         if lanes.zero_unwritten != 0 {
             self.a.xmm_op(OPCODE_PXOR, HOST_XMM_ZERO, HOST_XMM_ZERO);
         }
-        for lane in 0..u128::BITS as i32 {
-            if lanes.zero_unwritten >> lane & 1 != 0 {
-                self.a
-                    .xmm_st(mem(CPU, XMM + XMM_SIZE * lane), HOST_XMM_ZERO);
-            }
+        let mut unwritten = lanes.zero_unwritten;
+        while unwritten != 0 {
+            let lane = unwritten.trailing_zeros() as i32;
+            unwritten &= unwritten - 1;
+            self.a
+                .xmm_st(mem(CPU, XMM + XMM_SIZE * lane), HOST_XMM_ZERO);
         }
         self.a.leave_role(outer);
     }
@@ -213,6 +220,9 @@ impl Gen<'_> {
     /// Loads the slots of `lanes` from `Cpu`, after a call that clobbered them. Leaves the host
     /// flags alone.
     pub(super) fn reload_lanes(&mut self, lanes: &LaneState) {
+        if lanes.slots == LaneState::default().slots {
+            return;
+        }
         let outer = self.a.enter_role(Role::VectorMove);
         for (slot, offset) in lanes.slots.into_iter().enumerate() {
             if let Some(offset) = offset {
