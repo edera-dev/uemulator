@@ -28,6 +28,7 @@ mod mtrr;
 mod pci_access;
 mod pe;
 mod relocate;
+mod runtime_arena;
 mod secure_boot;
 mod smbios;
 mod sync;
