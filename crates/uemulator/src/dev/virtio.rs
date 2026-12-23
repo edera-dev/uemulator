@@ -1,9 +1,10 @@
-use super::disk_port::JobNotifier;
+use super::disk_port::{CallerJobs, DoorbellCaller, JobNotifier};
 use super::guestmem::GuestMem;
 use super::msix::{self, MsixEntry};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::snapshot::Snapshot;
+use crate::sync::Arc;
 
 /// Largest queue size offered. Must be a power of two: `push_used` and `pop` index the
 /// rings with `index % size` while the 16-bit indices wrap at 65536.
@@ -575,6 +576,15 @@ pub(crate) trait VirtioDev: Send + Snapshot {
     }
     /// Where a disk's slow requests may run (`DiskPort::set_notifier`). Only virtio-blk has one.
     fn set_disk_notifier(&mut self, _notifier: Option<JobNotifier>) {}
+    /// The three `DiskPort` functions a doorbell's vCPU runs its disk requests through. Only
+    /// virtio-blk has them.
+    fn set_doorbell_caller(&mut self, _caller: Arc<DoorbellCaller>) {}
+    fn take_caller_jobs(&mut self) -> Option<CallerJobs> {
+        None
+    }
+    fn has_finished_disk_jobs(&mut self) -> bool {
+        false
+    }
     /// Why the device's state cannot go into a snapshot, if it cannot: state that lives outside
     /// the emulator (a 3D renderer's contexts).
     fn snapshot_blocker(&self) -> Option<&'static str> {

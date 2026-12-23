@@ -1,10 +1,11 @@
-use super::disk_port::{DiskJob, DiskOperation, DiskPort, JobNotifier};
+use super::disk_port::{CallerJobs, DiskJob, DiskOperation, DiskPort, DoorbellCaller, JobNotifier};
 use super::guestmem::GuestMem;
 use super::virtio::{Chain, DEVICE_TYPE_BLOCK, Queue, VirtioDev};
 use crate::disk::Disk;
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::snapshot::Snapshot;
+use crate::sync::Arc;
 
 /// virtio-blk addresses the disk in 512-byte units regardless of `BLK_SIZE`.
 const SECTOR_SIZE: u64 = 512;
@@ -54,7 +55,7 @@ const MAX_REQUEST_BYTES: usize = 16 << 20;
 /// entry (a few hundred KiB in Linux), so a machine with more vCPUs than this shares them.
 const MAX_REQUEST_QUEUES: usize = 64;
 
-/// A request on the disk's worker: the chain to complete, and the queue it came from.
+/// A request that runs off the device lock: the chain to complete, and the queue it came from.
 struct QueuedRequest {
     queue: usize,
     chain: Chain,
@@ -82,10 +83,6 @@ pub(crate) struct VirtioBlk {
     /// Request queues. Not saved: it follows from the machine's vCPU count.
     #[snapshot(skip)]
     request_queues: usize,
-    /// Data of the request being served, kept between requests: a fresh zeroed buffer per
-    /// request cost as much host time as the read or write it carried.
-    #[snapshot(skip)]
-    scratch: Vec<u8>,
 }
 
 impl VirtioBlk {
@@ -96,7 +93,6 @@ impl VirtioBlk {
             disk: DiskPort::new(disk),
             id,
             request_queues: 1,
-            scratch: Vec::new(),
         }
     }
 
@@ -201,9 +197,9 @@ impl VirtioBlk {
         }
     }
 
-    /// Serves one request, or hands it to the disk's worker. Returns the number of bytes written
-    /// into the chain including the status byte (the used-ring `len`); `None` when the worker has
-    /// it and `poll` will complete it.
+    /// Serves one request, or gives it to the disk's port. Returns the number of bytes written
+    /// into the chain including the status byte (the used-ring `len`); `None` when the port has it
+    /// and `poll` will complete it.
     fn request(&mut self, mem: &mut GuestMem, queue: usize, chain: &mut Chain) -> Option<u32> {
         let (status, written) = match self.parse(mem, chain) {
             Request::Malformed => return Some(0),
@@ -213,25 +209,15 @@ impl VirtioBlk {
                 offset,
                 length,
             } => {
-                let on_worker = self.disk.wants_worker(operation, length);
-                let mut data = if on_worker {
-                    vec![0; length]
-                } else {
-                    core::mem::take(&mut self.scratch)
-                };
-                // Grown, never shrunk. What it held before is left in it.
-                if data.len() < length {
-                    data.resize(length, 0);
-                }
+                let queued = self.disk.queues(operation, length);
+                let mut data = self.disk.take_buffer(length);
                 let buf = &mut data[..length];
                 if operation == DiskOperation::Write
                     && chain.read_from(mem, REQUEST_HEADER_SIZE, buf) != length
                 {
-                    if !on_worker {
-                        self.scratch = data;
-                    }
+                    self.disk.keep_buffer(data);
                     (STATUS_IOERR, 0)
-                } else if on_worker {
+                } else if queued {
                     let request = QueuedRequest {
                         queue,
                         chain: Chain {
@@ -239,13 +225,13 @@ impl VirtioBlk {
                             segs: core::mem::take(&mut chain.segs),
                         },
                     };
-                    self.disk
-                        .submit(DiskJob::new(operation, offset, data, request));
+                    let job = DiskJob::new(operation, offset, data, request);
+                    self.disk.submit(job.with_length(length));
                     return None;
                 } else {
                     let result = operation.run(self.disk.disk().backend.as_mut(), offset, buf);
                     let answer = Self::transfer_in(mem, chain, operation, result.is_ok(), buf);
-                    self.scratch = data;
+                    self.disk.keep_buffer(data);
                     answer
                 }
             }
@@ -293,8 +279,20 @@ impl VirtioDev for VirtioBlk {
         self.disk.set_notifier(notifier);
     }
 
+    fn set_doorbell_caller(&mut self, caller: Arc<DoorbellCaller>) {
+        self.disk.set_doorbell_caller(caller);
+    }
+
+    fn take_caller_jobs(&mut self) -> Option<CallerJobs> {
+        self.disk.take_caller_jobs()
+    }
+
+    fn has_finished_disk_jobs(&mut self) -> bool {
+        self.disk.collects_finished()
+    }
+
     /// The driver may reuse the rings and the buffers once the reset is done, so the requests
-    /// still on the worker run to their end first and are forgotten.
+    /// still running run to their end first and are forgotten.
     fn reset(&mut self) {
         self.disk.abandon();
     }
@@ -340,7 +338,8 @@ impl VirtioDev for VirtioBlk {
         config.get(off).copied().unwrap_or(0)
     }
 
-    /// True of a request on the worker too: the worker wakes the device thread itself.
+    /// True of a queued request too: the worker wakes the device thread itself, and the vCPU
+    /// completes what it runs.
     fn kick_leaves_nothing_to_poll(&self) -> bool {
         true
     }
@@ -356,15 +355,16 @@ impl VirtioDev for VirtioBlk {
         any
     }
 
-    /// Completes what the disk's worker has run.
+    /// Completes what has run off the lock.
     fn poll(&mut self, queues: &mut [Queue], mem: &mut GuestMem) -> bool {
         let mut any = false;
         while let Some(job) = self.disk.take_finished() {
-            let QueuedRequest { queue, chain } = job.request;
+            let QueuedRequest { queue, chain } = &job.request;
             let (status, written) =
-                Self::transfer_in(mem, &chain, job.operation, job.succeeded, &job.data);
-            let len = Self::finish(mem, &chain, status, written);
-            queues[queue].push_used(mem, chain.head, len);
+                Self::transfer_in(mem, chain, job.operation, job.succeeded, job.bytes());
+            let len = Self::finish(mem, chain, status, written);
+            queues[*queue].push_used(mem, chain.head, len);
+            self.disk.keep_buffer(job.data);
             any = true;
         }
         any

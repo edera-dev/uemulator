@@ -1629,7 +1629,7 @@ impl Cpu {
     }
 
     /// Counterpart of `phys_read`; writes to unmapped space are dropped.
-    pub(super) fn phys_write(&mut self, pa: u64, size: u8, val: u64) {
+    pub(crate) fn phys_write(&mut self, pa: u64, size: u8, val: u64) {
         let pa = if pa & super::svm::AVIC_MMIO_WINDOW != 0 {
             self.avic_window_address(pa)
         } else {
@@ -1660,11 +1660,15 @@ impl Cpu {
                 let barrier = self.threads.as_ref().map(|t| &t.links.dma_in_flight);
                 let mut mem = GuestMem::for_pages(&mut self.ram, &self.page_has_code)
                     .with_code_write_barrier(barrier);
-                let handled = {
+                let (handled, disk_jobs) = {
                     let mut devices = self.dev.lock();
                     devices.set_time(now);
-                    devices.mmio_write(pa, size, val, &mut mem)
+                    devices.mmio_write_by_vcpu(pa, size, val, &mut mem)
                 };
+                if let Some(run) = disk_jobs {
+                    run();
+                    self.dev.lock().complete_disk_jobs(&mut mem);
+                }
                 if handled {
                     mem.code_pages_written
                 } else {

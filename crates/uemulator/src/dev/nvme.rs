@@ -276,7 +276,7 @@ fn done(status: Status) -> Outcome {
     Some((status, 0))
 }
 
-/// A command the disk's worker runs: where it came from, and where its data goes.
+/// A command that runs off the device lock: where it came from, and where its data goes.
 pub(crate) struct QueuedCommand {
     submission_queue: usize,
     command_id: u32,
@@ -304,9 +304,6 @@ pub(crate) struct Nvme {
     msix_control: u16,
     msix_table: Vec<MsixEntry>,
     messages: Vec<(u64, u32)>,
-    /// Data of the command being served, kept between commands so a read does not allocate.
-    #[snapshot(skip)]
-    scratch: Vec<u8>,
 }
 
 impl Nvme {
@@ -326,7 +323,6 @@ impl Nvme {
             msix_control: 0,
             msix_table: vec![MsixEntry::RESET; MSIX_VECTORS],
             messages: Vec::new(),
-            scratch: Vec::new(),
         }
     }
 
@@ -561,7 +557,7 @@ impl Nvme {
         }
     }
 
-    /// Posts the completions of the commands the disk's worker has run. One whose completion queue
+    /// Posts the completions of the commands that have run off the device lock. One whose completion queue
     /// is full waits for the driver to make room (its head doorbell comes back here); one whose
     /// queue is gone has nobody to tell.
     pub fn complete_disk_jobs(&mut self, mem: &mut GuestMem) {
@@ -581,7 +577,7 @@ impl Nvme {
                 None => continue,
             }
             let status = match (job.request.operation, job.succeeded) {
-                (DiskOperation::Read, true) => scatter(mem, &job.request.segments, &job.data),
+                (DiskOperation::Read, true) => scatter(mem, &job.request.segments, job.bytes()),
                 (DiskOperation::Read, false) => Status::UNRECOVERED_READ_ERROR,
                 (_, true) => Status::SUCCESS,
                 (_, false) => Status::WRITE_FAULT,
@@ -596,6 +592,7 @@ impl Nvme {
                 mem,
             );
             signalled[completion_index] = true;
+            self.disk.keep_buffer(job.data);
         }
         self.signal(&signalled);
     }
@@ -902,7 +899,7 @@ impl Nvme {
         }
     }
 
-    /// `None` when the disk's worker has the command and will complete it.
+    /// `None` when the disk's port has the command, which `complete_disk_jobs` will complete.
     fn io(&mut self, entry: &[u8], queue: usize, mem: &mut GuestMem) -> Outcome {
         if (dword(entry, 0) >> CDW0_PSDT_SHIFT) & CDW0_PSDT_MASK != 0 {
             return done(Status::INVALID_FIELD);
@@ -952,32 +949,24 @@ impl Nvme {
             DiskOperation::Write if durable => DiskOperation::DurableWrite,
             operation => operation,
         };
-        let on_worker = self.disk.wants_worker(operation, length);
-        let mut buffer = if on_worker {
-            vec![0; length]
-        } else {
-            core::mem::take(&mut self.scratch)
-        };
-        // Grown, never shrunk. What it held before is left in it.
-        if buffer.len() < length {
-            buffer.resize(length, 0);
-        }
+        let queued = self.disk.queues(operation, length);
+        let mut buffer = self.disk.take_buffer(length);
         let data = &mut buffer[..length];
         if entry[0] == IO_WRITE_ZEROES {
             data.fill(0);
         } else if operation.is_write() && !gather(mem, &segments, data) {
-            self.keep_scratch(buffer);
+            self.disk.keep_buffer(buffer);
             return done(Status::DATA_TRANSFER_ERROR);
         }
-        if on_worker {
+        if queued {
             let command = QueuedCommand {
                 submission_queue: queue,
                 command_id: dword(entry, 0) >> CDW0_COMMAND_ID_SHIFT,
                 operation,
                 segments,
             };
-            self.disk
-                .submit(DiskJob::new(operation, offset, buffer, command));
+            let job = DiskJob::new(operation, offset, buffer, command);
+            self.disk.submit(job.with_length(length));
             return None;
         }
         let result = operation.run(self.disk.disk().backend.as_mut(), offset, data);
@@ -987,16 +976,8 @@ impl Nvme {
             (_, Ok(())) => Status::SUCCESS,
             (_, Err(_)) => Status::WRITE_FAULT,
         };
-        self.keep_scratch(buffer);
+        self.disk.keep_buffer(buffer);
         done(status)
-    }
-
-    /// Takes the buffer of a command served in place back for the next one, unless Write Zeroes,
-    /// which MDTS does not bound, made it up to 32 MiB.
-    fn keep_scratch(&mut self, buffer: Vec<u8>) {
-        if buffer.len() as u64 <= MAX_TRANSFER_BYTES {
-            self.scratch = buffer;
-        }
     }
 }
 

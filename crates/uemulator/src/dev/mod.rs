@@ -47,6 +47,7 @@ use crate::sync::Arc;
 use acpi_pm::AcpiPm;
 use apic::{Interrupt, Ipi, Lapic};
 use bootfb::{BootFramebuffer, FramebufferRegion};
+use disk_port::{CallerJobs, DoorbellCaller};
 use guestmem::GuestMem;
 use hpet::{Hpet, HpetOutput};
 use ioapic::IoApic;
@@ -356,6 +357,9 @@ pub(crate) struct Devices {
     system_control_port_a: u8,
     reset_control: u8,
     pci: PciHost,
+    /// Shared with the disks in `pci`.
+    #[snapshot(skip)]
+    doorbell_caller: Arc<DoorbellCaller>,
     /// `DevConfig::i8042`.
     ps2: Option<i8042::Ps2>,
     /// `DevConfig::vga`.
@@ -629,6 +633,7 @@ impl Devices {
             .then(|| vga::Vga::new(Some(console.clone()), vga_display));
         let terminal_keyboard = (cfg.vga && cfg.i8042)
             .then(|| terminal_keyboard::TerminalKeyboard::new(console.clone()));
+        let doorbell_caller = Arc::new(DoorbellCaller::default());
         Devices {
             pic: Pics::default(),
             pit: Pit::new(),
@@ -652,7 +657,8 @@ impl Devices {
             system_control_port_a: 0,
             reset_control: 0,
             pci: {
-                let pci = PciHost::new(virtio_devices).with_nvme(nvme_disks);
+                let mut pci = PciHost::new(virtio_devices).with_nvme(nvme_disks);
+                pci.set_doorbell_caller(&doorbell_caller);
                 match ahci {
                     Some((disks, cdroms)) => pci.with_ahci(disks, cdroms),
                     None => pci,
@@ -663,6 +669,7 @@ impl Devices {
             .with_passthrough(cfg.passthrough)
             .with_ide(ide.is_some())
             .with_usb(cfg.usb, cfg.input),
+            doorbell_caller,
             cdroms,
             ide,
             vga,
@@ -1485,6 +1492,42 @@ impl Devices {
             iommu.service(mem);
         }
         self.route_iommu_msi(mem);
+    }
+
+    /// `mmio_write` for a caller that, once it has let go of the device lock, runs the disk jobs
+    /// it is given and then calls `complete_disk_jobs`, so that the other vCPUs do not wait for
+    /// the host's reads and writes. Nothing is left over for one that is interrupted in between:
+    /// `DiskPort::settle` waits for it.
+    pub fn mmio_write_by_vcpu(
+        &mut self,
+        phys_addr: u64,
+        size: u8,
+        val: u64,
+        mem: &mut GuestMem,
+    ) -> (bool, Option<CallerJobs>) {
+        self.doorbell_caller.set_runs_jobs(self.links.is_some());
+        let handled = self.mmio_write(phys_addr, size, val, mem);
+        self.doorbell_caller.set_runs_jobs(false);
+        let jobs = self
+            .doorbell_caller
+            .take_has_jobs()
+            .then(|| self.pci.take_caller_jobs())
+            .flatten();
+        (handled, jobs)
+    }
+
+    /// Completes the disk requests that have run off the lock.
+    pub fn complete_disk_jobs(&mut self, mem: &mut GuestMem) {
+        let mut raise = Vec::new();
+        let mut messages = Vec::new();
+        self.pci.complete_disk_jobs(mem, &mut raise, &mut messages);
+        for irq in raise {
+            self.pic.raise(irq);
+        }
+        self.update_pci_irqs();
+        self.deliver_messages(messages, mem);
+        self.route_iommu_msi(mem);
+        self.route_line_events_with(Some(mem));
     }
 
     fn deliver_messages(&mut self, messages: Vec<InterruptRequest>, mem: &dyn PhysRead) {
@@ -4431,18 +4474,42 @@ mod tests {
         assert!(!links.device_is_sleeping());
     }
 
+    const READ_SECTOR: usize = 512;
+    const READ_DATA: u64 = 0x1800;
+
+    /// Makes the request of `threaded_disk` a read of the disk's first sector to `READ_DATA`.
+    fn post_read(ram: &mut [u8]) {
+        use crate::dev::virtio::testutil::put_desc;
+        const REQUEST_READ: u8 = 0;
+        const DATA_DESCRIPTOR: u16 = 2;
+        const STATUS_DESCRIPTOR: u16 = 1;
+        ram[REQUEST as usize] = REQUEST_READ;
+        put_desc(
+            ram,
+            DESCRIPTORS,
+            0,
+            REQUEST,
+            16,
+            virtio::DESC_F_NEXT,
+            DATA_DESCRIPTOR,
+        );
+        put_desc(
+            ram,
+            DESCRIPTORS,
+            DATA_DESCRIPTOR,
+            READ_DATA,
+            READ_SECTOR as u32,
+            virtio::DESC_F_NEXT | virtio::DESC_F_WRITE,
+            STATUS_DESCRIPTOR,
+        );
+    }
+
     /// Were the flag raised only after the tick, what a vCPU does between the end of the tick and
     /// the flag would wait for the device thread's next scheduled tick.
     #[test]
     fn the_device_thread_counts_as_asleep_from_before_its_tick() {
         use crate::cpu::vcpus::VcpuLinks;
-        use crate::dev::virtio::testutil::put_desc;
         use std::sync::OnceLock;
-        const SECTOR: usize = 512;
-        const REQUEST_READ: u8 = 0;
-        const DATA: u64 = 0x1800;
-        const DATA_DESCRIPTOR: u16 = 2;
-        const STATUS_DESCRIPTOR: u16 = 1;
 
         #[derive(Default)]
         struct Seen {
@@ -4453,7 +4520,7 @@ mod tests {
         struct Observer(Arc<Seen>);
         impl crate::disk::BlockBackend for Observer {
             fn len(&self) -> u64 {
-                SECTOR as u64
+                READ_SECTOR as u64
             }
             fn read_at(&mut self, _offset: u64, _buf: &mut [u8]) -> std::io::Result<()> {
                 let sleeping = self.0.links.get().unwrap().device_is_sleeping();
@@ -4473,25 +4540,7 @@ mod tests {
         let (handle, links, mut ram) =
             threaded_disk(Disk::from_backend(Observer(seen.clone())), 1, true);
         assert!(seen.links.set(links.clone()).is_ok());
-        ram[REQUEST as usize] = REQUEST_READ;
-        put_desc(
-            &mut ram,
-            DESCRIPTORS,
-            0,
-            REQUEST,
-            16,
-            virtio::DESC_F_NEXT,
-            DATA_DESCRIPTOR,
-        );
-        put_desc(
-            &mut ram,
-            DESCRIPTORS,
-            DATA_DESCRIPTOR,
-            DATA,
-            SECTOR as u32,
-            virtio::DESC_F_NEXT | virtio::DESC_F_WRITE,
-            STATUS_DESCRIPTOR,
-        );
+        post_read(&mut ram);
         handle.lock().mmio_write(
             MMIO_BASE + virtio::NOTIFY_OFFSET,
             2,
@@ -4546,6 +4595,65 @@ mod tests {
         // Anything else still wakes it.
         handle.lock().io_out(POST_CODE_PORT, 1, 0, 0);
         assert!(!links.device_is_sleeping());
+    }
+
+    /// A read of an uncached block takes the host a tenth of a millisecond, and every timer
+    /// interrupt of the other vCPUs needs the lock.
+    #[test]
+    fn a_vcpus_disk_read_leaves_the_device_lock_free_and_is_complete_when_its_doorbell_is() {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+        const FAR_LONGER_THAN_A_LOCK_IS_HELD: Duration = Duration::from_secs(20);
+        const DISK_BYTE: u8 = 0x5a;
+
+        /// Its reads fail unless another thread can take the device lock meanwhile.
+        struct NeedsTheLock(Arc<Mutex<Option<handle::DevHandle>>>);
+        impl crate::disk::BlockBackend for NeedsTheLock {
+            fn len(&self) -> u64 {
+                READ_SECTOR as u64
+            }
+            fn read_at(&mut self, _offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let other = self.0.lock().unwrap().take().unwrap();
+                let (locked, was_locked) = mpsc::channel();
+                std::thread::spawn(move || {
+                    drop(other.lock());
+                    let _ = locked.send(());
+                });
+                buf.fill(DISK_BYTE);
+                was_locked
+                    .recv_timeout(FAR_LONGER_THAN_A_LOCK_IS_HELD)
+                    .map_err(std::io::Error::other)
+            }
+            fn write_at(&mut self, _offset: u64, _data: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let other = Arc::new(Mutex::new(None));
+        let disk = Disk::from_backend(NeedsTheLock(other.clone()));
+        let (handle, links, mut ram) = threaded_disk(disk, 2, false);
+        *other.lock().unwrap() = Some(handle.for_cpu(1));
+        post_read(&mut ram);
+        let mut harness = crate::testkit::Harness::new(&[0xf4]);
+        harness.cpu.ram[0..RAM_BYTES].copy_from_slice(&ram);
+        harness.cpu.dev = handle.for_cpu(0);
+        harness.cpu.attach_threads(links);
+        harness
+            .cpu
+            .phys_write(MMIO_BASE + virtio::NOTIFY_OFFSET, 2, 0);
+        let ram = &harness.cpu.ram[0..RAM_BYTES];
+        assert_eq!(ram[REQUEST_STATUS as usize], 0);
+        assert_eq!(virtio::testutil::used_idx(ram, USED), 1);
+        assert_eq!(
+            ram[READ_DATA as usize..][..READ_SECTOR],
+            [DISK_BYTE; READ_SECTOR]
+        );
+        let isr = handle.lock().mmio_read(MMIO_BASE + virtio::ISR_OFFSET, 1);
+        assert_eq!(isr, Some(1), "no interrupt");
+        handle.lock().detach_links();
     }
 
     #[test]
