@@ -3265,6 +3265,8 @@ impl<'a> Gen<'a> {
         let insn = &self.insns[index] as *const Insn as u64;
         self.prepay(index);
         self.forget_vector_registers();
+        #[cfg(jit_profile)]
+        let outer = self.asm.enter_role(Role::Interpreter);
         // helper_exec_pair(cpu, [insn, rip]) -> status
         let pair = self.asm.literal_pair_insn(insn, index as u32, rip);
         self.asm.mov(0, CPU);
@@ -3274,6 +3276,8 @@ impl<'a> Gen<'a> {
         self.asm.cbz(0, ok, true);
         self.fail_exit(index as u32);
         self.asm.bind(ok);
+        #[cfg(jit_profile)]
+        self.asm.leave_role(outer);
         if terminal && chains_after(&self.insns[index]) {
             // The instruction may have changed the privilege level, which picks the TLB half.
             self.asm.ldr(TLB_BASE, CPU, TLB_ACTIVE_BASE_OFFSET);

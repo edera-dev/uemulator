@@ -6,6 +6,8 @@
 
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+#[cfg(target_arch = "wasm32")]
+use super::recorder::{Interrupted, Recorder, Role};
 #[cfg(freestanding)]
 use crate::prelude::*;
 
@@ -358,6 +360,117 @@ pub(crate) struct Code {
     /// Structured constructs (`block`, `if`, `loop`) open at the end of `bytes`, for branch
     /// label depths (`Code::depth`).
     depth: u32,
+    /// What the `jit-profile` feature notes; empty without it.
+    #[cfg(target_arch = "wasm32")]
+    pub recorder: Recorder,
+}
+
+/// What the `jit-profile` feature counts (`jit/profile.rs`); nothing without it.
+#[cfg(target_arch = "wasm32")]
+impl Code {
+    /// What the operators emitted until `leave_role` are for.
+    #[inline]
+    pub fn enter_role(&mut self, role: Role) -> Role {
+        self.recorder.enter_role(self.bytes.len(), role)
+    }
+
+    #[inline]
+    pub fn leave_role(&mut self, outer: Role) {
+        self.recorder.leave_role(self.bytes.len(), outer);
+    }
+
+    /// Counts the executions of the code from here to the next `count_from` or `count_end`:
+    /// that of guest instruction `insn`, or an exit or slow path, `tail`. Needs nothing of the
+    /// operand stack, so it may go anywhere.
+    #[cfg_attr(not(jit_profile), inline, allow(unused_variables))]
+    pub fn count_from(&mut self, insn: Option<usize>, tail: &'static str) {
+        #[cfg(jit_profile)]
+        if let Some((counter, address)) = self.recorder.claim_counter(self.bytes.len()) {
+            self.i32_const(address as i32)
+                .i32_const(address as i32)
+                .mem(op::I64_LOAD, 0)
+                .i64_const(1)
+                .op(op::I64_ADD)
+                .mem(op::I64_STORE, 0);
+            self.recorder.begin(insn, tail, counter, self.bytes.len());
+        }
+    }
+
+    /// `count_from` for a rarely taken arm in the middle of an instruction's code, just after
+    /// the `if` or `else` that opens it; `resume_count` goes on with the instruction's own span
+    /// after the arm.
+    #[inline]
+    pub fn count_arm(&mut self, tail: &'static str) -> Interrupted {
+        let interrupted = self.recorder.interrupt();
+        self.count_from(None, tail);
+        interrupted
+    }
+
+    #[inline]
+    pub fn resume_count(&mut self, interrupted: Interrupted) {
+        self.recorder.resume(interrupted, self.bytes.len());
+    }
+}
+
+/// The length of the operator `code` starts with, and whether `jit-profile` counts it: not the
+/// structure an engine makes no code of. `None` for an operator nothing here emits yet, which
+/// belongs in this table then.
+#[cfg(any(test, jit_profile))]
+pub(crate) fn measure_operator(code: &[u8]) -> Option<(usize, bool)> {
+    let leb = |at: usize| Some(at + 1 + code[at..].iter().position(|byte| byte & 0x80 == 0)?);
+    let counted = !matches!(
+        *code.first()?,
+        op::BLOCK | op::LOOP | op::ELSE | op::END | 0x01
+    );
+    let length = match code[0] {
+        // `block`, `loop` and `if` with a one-byte block type.
+        0x02..=0x04 => 2,
+        // br, br_if, call, return_call; locals and globals; constants
+        0x0c | 0x0d | 0x10 | 0x12 | 0x20..=0x24 | 0x41 | 0x42 => leb(1)?,
+        // br_table: a count, that many labels and the default
+        0x0e => {
+            let (mut at, labels) = (leb(1)?, code.get(1).filter(|&&count| count < 0x80)?);
+            for _ in 0..=*labels {
+                at = leb(at)?;
+            }
+            at
+        }
+        0x11 | 0x13 | 0x28..=0x3e => leb(leb(1)?)?,
+        0x43 => 5,
+        0x44 => 9,
+        // The saturating truncations, memory.copy and memory.fill.
+        0xfc => match code.get(1)? {
+            0..=7 => 2,
+            10 => 4,
+            11 => 3,
+            _ => return None,
+        },
+        op::SIMD_PREFIX => {
+            let after = leb(1)?;
+            let low = (code[1] & 0x7f) as u32;
+            let opcode = match code[1..after] {
+                [_] => low,
+                [_, high] => low | (high as u32) << 7,
+                _ => return None,
+            };
+            match opcode {
+                0x00..=0x0b | 0x5c | 0x5d => leb(leb(after)?)?,
+                simd::V128_CONST | simd::I8X16_SHUFFLE => after + 16,
+                0x15..=0x22 => after + 1,
+                // Loads and stores of one lane: a memarg, then the lane.
+                0x54..=0x5b => leb(leb(after)?)? + 1,
+                _ => after,
+            }
+        }
+        // Atomics: only the fence has no memarg.
+        0xfe => match code.get(1)? {
+            0x03 => 3,
+            _ => leb(leb(leb(1)?)?)?,
+        },
+        0x00 | 0x01 | 0x05 | 0x0b | 0x0f | 0x1a | 0x1b | 0x45..=0xc4 => 1,
+        _ => return None,
+    };
+    (length <= code.len()).then_some((length, counted))
 }
 
 impl Code {
@@ -1123,6 +1236,67 @@ mod tests {
 
     /// The SIMD opcodes past 0x7f take two LEB128 bytes after the prefix (the spec's binary
     /// format lists each as `0xFD` then its number as u32).
+    #[test]
+    fn every_kind_of_operator_has_its_length() {
+        const OFFSET: u32 = 0x1234;
+        let slots = [0x4321; import::COUNT];
+        type Emit = Box<dyn Fn(&mut Code)>;
+        let operators: Vec<(Emit, bool)> = vec![
+            (Box::new(|c| _ = c.begin_block()), false),
+            (Box::new(|c| _ = c.begin_loop(BLOCK_I64)), false),
+            (Box::new(|c| _ = c.begin_if(BLOCK_I64)), true),
+            (Box::new(|c| _ = c.op(op::ELSE)), false),
+            (Box::new(|c| _ = c.op(op::END)), false),
+            (Box::new(|c| _ = c.op(op::I64_ADD)), true),
+            (Box::new(|c| _ = c.op(op::RETURN)), true),
+            (Box::new(|c| _ = c.br(1)), true),
+            (Box::new(|c| _ = c.br_if(200)), true),
+            (Box::new(|c| _ = c.call(3)), true),
+            (Box::new(|c| _ = c.return_call(300)), true),
+            (Box::new(|c| _ = c.call_indirect(EXEC_TYPE)), true),
+            (Box::new(|c| _ = c.return_call_indirect(BLOCK_TYPE)), true),
+            (Box::new(|c| _ = c.local_get(5)), true),
+            (Box::new(|c| _ = c.local_tee(500)), true),
+            (Box::new(|c| _ = c.i32_const(-77777)), true),
+            (Box::new(|c| _ = c.i64_const(i64::MIN)), true),
+            (Box::new(|c| _ = c.mem(op::I64_LOAD, OFFSET)), true),
+            (Box::new(|c| _ = c.mem(op::I32_STORE16, 0)), true),
+            (Box::new(|c| _ = c.v128_const(1 << 90)), true),
+            (Box::new(|c| _ = c.shuffle([9; 16])), true),
+            (
+                Box::new(|c| _ = c.extract_lane(simd::I64X2_EXTRACT_LANE, 1)),
+                true,
+            ),
+            (Box::new(|c| _ = c.simd_mem(simd::V128_STORE, OFFSET)), true),
+            (
+                Box::new(|c| _ = c.simd_mem(simd::V128_LOAD64_ZERO, OFFSET)),
+                true,
+            ),
+            (Box::new(|c| _ = c.simd(simd::V128_XOR)), true),
+            (
+                Box::new(|c| _ = c.simd(simd::I32X4_TRUNC_SAT_F64X2_S_ZERO)),
+                true,
+            ),
+        ];
+        for (index, (emit, counted)) in operators.iter().enumerate() {
+            let mut code = Code::default();
+            emit(&mut code);
+            let length = code.bytes.len();
+            // What follows must not matter.
+            code.bytes.extend_from_slice(&[0xff; 20]);
+            assert_eq!(
+                measure_operator(&code.bytes),
+                Some((length, *counted)),
+                "operator {index}"
+            );
+        }
+        let mut call = Code::default();
+        call.call_import(import::LOAD, &Calls::Table(slots));
+        let (constant, _) = measure_operator(&call.bytes).unwrap();
+        let (indirect, _) = measure_operator(&call.bytes[constant..]).unwrap();
+        assert_eq!(constant + indirect, call.bytes.len());
+    }
+
     #[test]
     fn simd_opcodes_are_prefixed_and_leb128_encoded() {
         let mut code = Code::default();
