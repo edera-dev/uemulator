@@ -712,16 +712,18 @@ fn rep_movs_and_stos_match_over_sizes_counts_and_placements() {
     ];
     // 64 quadwords fill `INLINE_REP_MAX_BYTES` exactly, 65 go past it.
     const COUNTS: [u32; 8] = [0, 1, 3, 17, 64, 65, 600, 5000];
-    // (destination, source) offsets from rbx; the copies 0, 7 and 8 bytes apart sit on either
-    // side of the inline loops' 8-byte steps.
-    const PLACEMENTS: [(i32, i32); 10] = [
+    // (destination, source) offsets from rbx, which is 0x100 into a page: 0x1ef8 and 0x1efd are 8
+    // and 3 bytes before the end of one. The copies 0, 7 and 8 bytes apart sit on either side of
+    // the inline loops' 8-byte steps.
+    const PLACEMENTS: [(i32, i32); 11] = [
         (0x1000, 0),
         (0x1000, 0x1000),
         (0x1007, 0x1000),
         (0x1008, 0x1000),
         (0x1001, 0x2003),
-        (0x1ff8, 0x10),
-        (0x1ffd, 0x20),
+        (0x1ef8, 0x10),
+        (0x1efd, 0x20),
+        (0x1000, 0x2efd),
         (0x1001, 0x1000),
         (0x1000, 0x1001),
         (0x3000, 0x2ff9),
