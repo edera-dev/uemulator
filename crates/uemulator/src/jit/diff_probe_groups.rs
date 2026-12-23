@@ -22,6 +22,10 @@ const LOOP_START: usize = 6;
 const LOOP_TAIL: [u8; 16] = [
     0x41, 0xff, 0xc9, 0x41, 0x83, 0xf9, 0x02, 0x4d, 0x0f, 0x44, 0xf5, 0x45, 0x85, 0xc9, 0x0f, 0x85,
 ];
+/// Where a loop over rsp has its `mov rsp, r14`, after the cmove: a block that starts with the
+/// body then starts with the rsp the body has.
+const TAIL_AFTER_CMOVE: usize = 11;
+const MOV_RSP_R14: [u8; 3] = [0x4c, 0x89, 0xf4];
 const REL32_BYTES: usize = 4;
 const HLT: u8 = 0xf4;
 
@@ -57,7 +61,28 @@ fn check_body(body: &[u8], address: u64) {
 /// `check_body` after `prepare` on each CPU.
 #[track_caller]
 fn check_body_with(body: &[u8], address: u64, prepare: impl Fn(&mut Harness)) {
-    let mut code = [&LOOP_HEAD[..], body, &LOOP_TAIL[..]].concat();
+    let looped = [&LOOP_HEAD[..], body, &LOOP_TAIL[..]].concat();
+    check_loop(looped, RSI, WARM_ADDRESS, address, prepare);
+}
+
+/// `check_body` through rsp, whose probes are the stack entry's (`Gen::probe_stack_entry`),
+/// starting at either address.
+#[track_caller]
+fn check_stack_body(body: &[u8], address: u64) {
+    let (step, back) = LOOP_TAIL.split_at(TAIL_AFTER_CMOVE);
+    let looped = [&LOOP_HEAD[..LOOP_START], body, step, &MOV_RSP_R14, back].concat();
+    check_loop(looped.clone(), RSP, WARM_ADDRESS, address, |_| {});
+    check_loop(looped, RSP, address, WARM_ADDRESS, |_| {});
+}
+
+#[track_caller]
+fn check_loop(
+    mut code: Vec<u8>,
+    base: usize,
+    first: u64,
+    address: u64,
+    prepare: impl Fn(&mut Harness),
+) {
     let back = LOOP_START as i64 - (code.len() + REL32_BYTES) as i64;
     code.extend_from_slice(&(back as i32).to_le_bytes());
     code.push(HLT);
@@ -65,8 +90,8 @@ fn check_body_with(body: &[u8], address: u64, prepare: impl Fn(&mut Harness)) {
         layout_setup(harness);
         harness.cpu.cr4 |= CR4_OSFXSR | CR4_OSXSAVE;
         harness.cpu.xcr0 = XCR0_SUPPORTED;
-        harness.cpu.gpr[RSI] = WARM_ADDRESS;
-        harness.cpu.gpr[R14] = WARM_ADDRESS;
+        harness.cpu.gpr[base] = first;
+        harness.cpu.gpr[R14] = first;
         harness.cpu.gpr[R13] = address;
         harness.cpu.gpr[R15] = OTHER_BUFFER;
         prepare(harness);
@@ -112,12 +137,15 @@ fn check_body_with(body: &[u8], address: u64, prepare: impl Fn(&mut Harness)) {
 
 macro_rules! bodies {
     ($($(#[$attribute:meta])* $name:ident => $body:expr,)*) => {
+        bodies! { check_body: $($(#[$attribute])* $name => $body,)* }
+    };
+    ($check:ident: $($(#[$attribute:meta])* $name:ident => $body:expr,)*) => {
         $($(#[$attribute])*
         #[test]
         fn $name() {
             for page in LAYOUT_PAGES {
                 for offset in OFFSETS {
-                    check_body(&$body, page + offset);
+                    $check(&$body, page + offset);
                 }
             }
         })*
@@ -252,6 +280,19 @@ const RIP_RELATIVE_LOADS: [u8; 47] = [
     0x00, 0x00, 0x00, 0x0f, 0xb7, 0x15, 0x08, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xe7, 0xf4, 0x88,
     0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
 ];
+
+bodies! {
+    check_stack_body:
+    /// `mov rax,[rsp]; mov [rsp+16],rcx; mov dl,[rsp+40]; mov [rsp+100],rdi`
+    a_frame_of_loads_and_stores_shares_a_probe => [0x48, 0x8b, 0x04, 0x24, 0x48, 0x89, 0x4c, 0x24, 0x10, 0x8a, 0x54, 0x24, 0x28, 0x48, 0x89, 0x7c, 0x24, 0x64],
+    /// `movups xmm0,[rsp+8]; movups [rsp+24],xmm0; mov rax,[rsp+32]; mov rcx,[rsp+48]`
+    vectors_in_a_frame_share_a_probe => [0x0f, 0x10, 0x44, 0x24, 0x08, 0x0f, 0x11, 0x44, 0x24, 0x18, 0x48, 0x8b, 0x44, 0x24, 0x20, 0x48, 0x8b, 0x4c, 0x24, 0x30],
+    /// `push rcx; push rdx; sub rsp,48; mov [rsp+8],rax; mov rdi,[rsp+56]; add rsp,48; pop rdx;
+    /// pop rcx`
+    a_call_frame_with_its_pushes => [0x51, 0x52, 0x48, 0x83, 0xec, 0x30, 0x48, 0x89, 0x44, 0x24, 0x08, 0x48, 0x8b, 0x7c, 0x24, 0x38, 0x48, 0x83, 0xc4, 0x30, 0x5a, 0x59],
+    /// `push rcx; push rdx; push rbx; push rdi; pop rdi; pop rbx; pop rdx; pop rcx`
+    pushes_and_pops_around_the_end_of_a_page => [0x51, 0x52, 0x53, 0x57, 0x5f, 0x5b, 0x5a, 0x59],
+}
 
 #[test]
 fn rip_relative_loads_share_a_probe() {
