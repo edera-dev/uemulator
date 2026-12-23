@@ -8718,9 +8718,8 @@ impl<'a> Gen<'a> {
             && self.link_cells != 0
             && jumps_to(self.insns, rips, self.entry_rip)
         {
-            // Of type i64 like the function: every way out of the loop leaves the block, so
-            // its end is never reached, and the function's result type checks after it.
-            self.c.begin_loop(BLOCK_I64);
+            // Every way out of the loop leaves the block, so its end is never reached.
+            self.c.begin_loop(BLOCK_VOID);
             self.self_loop = Some(self.c.depth());
         }
         self.plan = RegionPlan::of(self.insns, rips);
@@ -9043,7 +9042,9 @@ pub(crate) fn compile_block(
     link_cells: u32,
 ) -> CompiledBlock {
     let mut generator = Gen::new(addrs, insns, link_cells, link_cells_for(insns));
+    generator.c.enter_unless_warming(CPU);
     generator.compile(rips, end_rip);
+    generator.c.end_of_warming();
     CompiledBlock {
         code: generator.c.bytes,
         inlined: generator.inlined,

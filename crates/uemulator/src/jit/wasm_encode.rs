@@ -536,6 +536,24 @@ impl Code {
         leb_u32(&mut self.bytes, label);
         self
     }
+
+    /// Starts a block function whose parameter `cpu` is null only when the compile worker warms
+    /// it up (`www/jit_compiler.js`): it then goes straight to its end and returns 0. The worker
+    /// calls it so a few thousand times, which makes V8 optimize it after far fewer runs here.
+    /// The way out has to be at the very end (`end_of_warming`), whatever comes in between: V8
+    /// charges a run for the machine code between the function's start and where it returned.
+    pub fn enter_unless_warming(&mut self, cpu: u32) -> &mut Self {
+        self.begin_block()
+            .local_get(cpu)
+            .op(op::I32_EQZ)
+            .br_if(0)
+    }
+
+    /// Ends the function `enter_unless_warming` started, after the `end` of its body, which
+    /// closed that one's `block` instead.
+    pub fn end_of_warming(&mut self) -> &mut Self {
+        self.i64_const(0).op(op::END)
+    }
 }
 
 /// The function types every module declares, in this order; `emit_wasm.rs` names them by index.
