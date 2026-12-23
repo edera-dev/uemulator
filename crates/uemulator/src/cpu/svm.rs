@@ -73,10 +73,12 @@ const VMCB_PAUSE_FILTER_COUNT: u64 = 0x3e;
 const VMCB_INTERCEPT5: u64 = 0x14;
 const INTERCEPT_INVLPGB: u32 = 1 << 0;
 const INTERCEPT_INVLPGB_ILLEGAL: u32 = 1 << 1;
+const INTERCEPT_INVPCID: u32 = 1 << 2;
 const INTERCEPT_MCOMMIT: u32 = 1 << 3;
 const INTERCEPT_TLBSYNC: u32 = 1 << 4;
 const VMEXIT_INVLPGB: u64 = 0xa0;
 const VMEXIT_INVLPGB_ILLEGAL: u64 = 0xa1;
+const VMEXIT_INVPCID: u64 = 0xa2;
 const VMEXIT_MCOMMIT: u64 = 0xa3;
 const VMEXIT_TLBSYNC: u64 = 0xa4;
 const VMCB_IOPM_BASE: u64 = 0x40;
@@ -1983,6 +1985,16 @@ impl Cpu {
                 i.rm as u64 & ACCESS_GPR_MASK,
                 0,
             )),
+            // decode assists: the descriptor's linear address and the type
+            0x282 if i.p66 && self.svm_intercepts_invpcid() => {
+                self.need_cpl0()?;
+                match self.modrm_location(i, next)? {
+                    super::exec::Loc::Mem(linear) => {
+                        Some((VMEXIT_INVPCID, linear, self.gpr[i.reg as usize]))
+                    }
+                    _ => None,
+                }
+            }
             // clts writes CR0 (only TS, which the selective intercept ignores)
             0x106 => simple(VMEXIT_CR_WRITE, cr_bits & CR_INTERCEPT_CR0_WRITE != 0),
             // smsw reads CR0, lmsw writes it (MP, EM, TS, and PE only upwards); neither names a GPR
@@ -2071,6 +2083,13 @@ impl Cpu {
             Some((code, info1, info2)) => Err(self.vmexit(code, info1, info2, next)),
             None => Ok(()),
         }
+    }
+
+    fn svm_intercepts_invpcid(&self) -> bool {
+        self.svm
+            .guest
+            .as_ref()
+            .is_some_and(|guest| guest.intercept5 & INTERCEPT_INVPCID != 0)
     }
 }
 
@@ -5546,5 +5565,17 @@ mod tests {
             run(&mut h);
             assert_eq!(get(&h, VMCB_EXITCODE, 8), expected, "{controls:#x}");
         }
+    }
+
+    /// KVM without nested paging keeps its shadow page tables in step by intercepting invpcid.
+    #[test]
+    fn invpcid_exits_with_its_descriptor_address_and_type() {
+        let mut h = rig(&[0x66, 0x0f, 0x38, 0x82, 0x03]); // invpcid rax, [rbx]
+        put(&mut h, VMCB_INTERCEPT5, 4, INTERCEPT_INVPCID as u64);
+        put(&mut h, SAVE_RAX, 8, 2);
+        h.cpu.gpr[RBX] = SCRATCH;
+        run(&mut h);
+        assert_eq!(exit(&h), (VMEXIT_INVPCID, SCRATCH, 2));
+        assert_eq!(get(&h, VMCB_NEXT_RIP, 8), GUEST_CODE + 5);
     }
 }
