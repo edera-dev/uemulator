@@ -310,16 +310,24 @@ impl Machine {
         for index in 0..6 {
             cpu.seg[index] = Default::default();
         }
-        let (code, stack) = if user {
-            (USER_CS, USER_DS)
-        } else {
-            (KERNEL_CS, KERNEL_DS)
-        };
-        cpu.seg[SEG_CS] = cpu.load_desc_seg(code, true).unwrap();
-        cpu.seg[SEG_SS] = cpu.load_desc_seg(stack, true).unwrap();
+        self.privileges = [(KERNEL_CS, KERNEL_DS), (USER_CS, USER_DS)].map(|(code, stack)| {
+            let code = cpu.load_desc_seg(code, true).unwrap();
+            (code, cpu.load_desc_seg(stack, true).unwrap())
+        });
+        (cpu.seg[SEG_CS], cpu.seg[SEG_SS]) = self.privileges[user as usize];
         cpu.set_cpl(if user { 3 } else { 0 });
         cpu.lstar = handler(rng.below(SYSTEM_CALLS.len() as u64) as usize);
         cpu.kgsbase = SYSTEM + PER_CPU;
+    }
+
+    /// Has the program start over at `start`, for `Config::repeats`: flushes nothing.
+    pub(super) fn start_again(&mut self, start: u64, registers: [u64; 16], user: bool) {
+        let cpu = &mut self.harness.cpu;
+        cpu.halted = false;
+        cpu.rip = start;
+        cpu.gpr = registers;
+        (cpu.seg[SEG_CS], cpu.seg[SEG_SS]) = self.privileges[user as usize];
+        cpu.set_cpl(if user { 3 } else { 0 });
     }
 
     /// What `Snapshot` leaves out.
@@ -477,7 +485,8 @@ impl Generator<'_> {
             13..=16 => Item::RemapCode {
                 page: self.rng.below(PAGES_OF_CODE) as u8,
                 twin: self.chance(60),
-                user: self.config.user,
+                // For the supervisor alone, a jump that is good at CPL 0 faults at CPL 3.
+                user: self.config.user && !(self.config.repeats && self.chance(30)),
             },
             17..=20 => Item::Raw(self.remap_window()),
             21..=24 => Item::Detour {
