@@ -400,7 +400,7 @@ impl Gen<'_> {
         } else {
             Source::Register(self.lane_source(vector_lane_offset(insn.rm, 0) as i32))
         };
-        let mut live = false;
+        self.live = false;
         match form.op {
             ScalarFloatOp::Compare { signaling } => {
                 self.host_float_flags(insn, double, signaling, source);
@@ -408,7 +408,7 @@ impl Gen<'_> {
                 let reload = self.a.label();
                 self.slows.last_mut().unwrap().resume = reload;
                 self.flag_reloads.push((reload, resume));
-                live = true;
+                self.host_flags_now_hold(CONDITION_FLAGS);
             }
             ScalarFloatOp::ToInteger { truncate } => {
                 let opcode = if truncate {
@@ -456,7 +456,6 @@ impl Gen<'_> {
             }
         }
         self.a.bind(resume);
-        self.live = live;
     }
 
     /// ucomis (comis if `signaling`): the host's flags become the guest's, and `Cpu::eflags` gets

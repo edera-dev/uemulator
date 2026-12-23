@@ -794,6 +794,82 @@ fn a_fault_in_a_vector_loop_has_its_registers_in_cpu() {
     }
 }
 
+/// A page translation outlives the `add` to its base register, for addresses that much lower. The
+/// loop's later rounds make one more each and must not take a slot of the frame for the one it
+/// held a round before, which from the third round on it does not.
+#[test]
+fn a_vector_loop_counts_on_no_translation_of_the_round_before() {
+    const RBX: usize = 3;
+    // mov ecx, 6; 1: paddd xmm1, xmm2; add rax, [rbx - 16]; xor rdx, [rbx - 8]; add rax, [rbx];
+    // xor rdx, [rbx + 8]; add rbx, 16; sub ecx, 1; jnz 1b; hlt
+    let code = [
+        0xb9, 0x06, 0x00, 0x00, 0x00, 0x66, 0x0f, 0xfe, 0xca, 0x48, 0x03, 0x43, 0xf0, 0x48, 0x33,
+        0x53, 0xf8, 0x48, 0x03, 0x03, 0x48, 0x33, 0x53, 0x08, 0x48, 0x83, 0xc3, 0x10, 0x83, 0xe9,
+        0x01, 0x75, 0xe4, HLT,
+    ];
+    let result = run_serialized(&warmed(&code), |harness| {
+        fill(harness, Operands::Ordinary, false, 1, MXCSR_RESET);
+        harness.cpu.gpr[RBX] += 16;
+    });
+    assert_eq!(result.interpreter_stop, crate::testkit::Stop::Halted);
+    if let Some(difference) = difference_in(&result, HOT_RAM) {
+        panic!("{difference}");
+    }
+}
+
+/// Two branches back to the start leave different flag records for the first instruction of the
+/// next round, which reads the flags. The first branch is on parity, so that both are taken in
+/// turns: `dec edx` stays a known record up to there, and its carry is the low bit of what a
+/// `cmp` keeps its operand in.
+#[test]
+fn a_vector_loop_counts_on_no_flag_record_of_the_round_before() {
+    const RCX: usize = 1;
+    const ROUNDS: u64 = 12;
+    const READERS: [(&str, &[u8]); 5] = [
+        ("adc eax, eax", &[0x11, 0xc0]),
+        ("inc eax; adc eax, eax", &[0xff, 0xc0, 0x11, 0xc0]),
+        ("setb al; shl eax, 1", &[0x0f, 0x92, 0xc0, 0xd1, 0xe0]),
+        ("cmovb eax, ecx", &[0x0f, 0x42, 0xc1]),
+        ("lahf; add eax, eax", &[0x9f, 0x01, 0xc0]),
+    ];
+    const RECORDS: [(&str, &[u8]); 5] = [
+        ("test cl, 1", &[0xf6, 0xc1, 0x01]),
+        ("cmp ecx, 7", &[0x83, 0xf9, 0x07]),
+        ("cmp cl, 50", &[0x80, 0xf9, 0x32]),
+        ("sub dl, cl", &[0x28, 0xca]),
+        ("dec edx", &[0xff, 0xca]),
+    ];
+    const PADDD_XMM1_XMM2: [u8; 4] = [0x66, 0x0f, 0xfe, 0xca];
+    const SUB_ECX_1: [u8; 3] = [0x83, 0xe9, 0x01];
+    const JZ: u8 = 0x74;
+    const JNZ: u8 = 0x75;
+    const JP: u8 = 0x7a;
+    for (reader, reader_code) in READERS {
+        for (first, first_code) in RECORDS {
+            for (second, second_code) in RECORDS {
+                // 1: reader; paddd xmm1, xmm2; sub ecx, 1; jz 2f; first; jp 1b; second; jnz 1b
+                // 2: hlt
+                let mut code = [reader_code, &PADDD_XMM1_XMM2, &SUB_ECX_1].concat();
+                let branches = first_code.len() + second_code.len() + 4;
+                code.extend([JZ, branches as u8]);
+                for (record, branch) in [(first_code, JP), (second_code, JNZ)] {
+                    code.extend(record);
+                    code.extend([branch, (code.len() as u8 + 2).wrapping_neg()]);
+                }
+                code.push(HLT);
+                let result = run_serialized(&code, |harness| {
+                    fill(harness, Operands::Ordinary, false, 1, MXCSR_RESET);
+                    harness.cpu.gpr[RCX] = ROUNDS;
+                });
+                assert_eq!(result.interpreter_stop, crate::testkit::Stop::Halted);
+                if let Some(difference) = difference_in(&result, HOT_RAM) {
+                    panic!("{reader} after {first} or {second}: {difference}");
+                }
+            }
+        }
+    }
+}
+
 /// A store in a loop that patches the loop's own body, behind it or just ahead of it, while the
 /// slots hold what the rounds so far left in them.
 #[test]

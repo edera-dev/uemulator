@@ -470,6 +470,8 @@ impl Gen<'_> {
         self.prepaid_insns = 0;
         self.first_join = self.insns.len();
         self.live = false;
+        // The later rounds come with whatever record their own branch left.
+        self.stored_flags = None;
         self.take_checked_state(&state);
         // `JoinState::fits` does not compare them, so a round must not count on any.
         self.translations = Default::default();
@@ -481,7 +483,7 @@ impl Gen<'_> {
     }
 
     /// `link_entry` for a branch back to the start that keeps `lanes` in their slots, with
-    /// `icount` just paid and in `ACC`.
+    /// `icount` just paid.
     fn loop_checks(&mut self, lanes: LaneState) {
         let outer = self.a.enter_role(Role::Exit);
         let miss = self.a.label();
@@ -506,7 +508,6 @@ impl Gen<'_> {
         self.write_back_lanes(lanes);
         self.rip_to(OPERAND, exit.target);
         self.count_transition(Transition::StubSamePage);
-        self.a.ld(ACC, mem(CPU, ICOUNT));
         self.a.jmp_abs(self.addrs.chain);
         self.a.leave_role(outer);
     }
