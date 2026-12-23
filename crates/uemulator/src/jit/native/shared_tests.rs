@@ -445,11 +445,9 @@ fn invalidating_a_destination_through_another_handle_unlinks_every_slot_into_it(
     assert_eq!(first.link_state_len(), (1, LANDING_SLOTS));
     second.invalidate_page(CODE_BASE >> PAGE_SHIFT, &cpu.page_has_code);
     assert_eq!(first.stats().unlinked, 1);
-    assert_eq!(
-        first.link_state_len(),
-        (0, 1 + LANDING_SLOTS),
-        "waiting for the next translation"
-    );
+    // The call's block was in the page as well, so its slot does not wait to be linked again;
+    // `writing_the_target_page_unlinks_the_cross_page_links_into_it` has one that does.
+    assert_eq!(first.link_state_len(), (0, LANDING_SLOTS));
 }
 
 #[test]
