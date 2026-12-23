@@ -4431,6 +4431,123 @@ mod tests {
         assert!(!links.device_is_sleeping());
     }
 
+    /// Were the flag raised only after the tick, what a vCPU does between the end of the tick and
+    /// the flag would wait for the device thread's next scheduled tick.
+    #[test]
+    fn the_device_thread_counts_as_asleep_from_before_its_tick() {
+        use crate::cpu::vcpus::VcpuLinks;
+        use crate::dev::virtio::testutil::put_desc;
+        use std::sync::OnceLock;
+        const SECTOR: usize = 512;
+        const REQUEST_READ: u8 = 0;
+        const DATA: u64 = 0x1800;
+        const DATA_DESCRIPTOR: u16 = 2;
+        const STATUS_DESCRIPTOR: u16 = 1;
+
+        #[derive(Default)]
+        struct Seen {
+            links: OnceLock<Arc<VcpuLinks>>,
+            sleeping: OnceLock<bool>,
+        }
+        /// Records, when the tick reads it, whether a vCPU would find the device thread asleep.
+        struct Observer(Arc<Seen>);
+        impl crate::disk::BlockBackend for Observer {
+            fn len(&self) -> u64 {
+                SECTOR as u64
+            }
+            fn read_at(&mut self, _offset: u64, _buf: &mut [u8]) -> std::io::Result<()> {
+                let sleeping = self.0.links.get().unwrap().device_is_sleeping();
+                self.0.sleeping.set(sleeping).unwrap();
+                Ok(())
+            }
+            fn write_at(&mut self, _offset: u64, _data: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let seen = Arc::new(Seen::default());
+        // Deferred doorbells are served by the device thread's tick.
+        let (handle, links, mut ram) =
+            threaded_disk(Disk::from_backend(Observer(seen.clone())), 1, true);
+        assert!(seen.links.set(links.clone()).is_ok());
+        ram[REQUEST as usize] = REQUEST_READ;
+        put_desc(
+            &mut ram,
+            DESCRIPTORS,
+            0,
+            REQUEST,
+            16,
+            virtio::DESC_F_NEXT,
+            DATA_DESCRIPTOR,
+        );
+        put_desc(
+            &mut ram,
+            DESCRIPTORS,
+            DATA_DESCRIPTOR,
+            DATA,
+            SECTOR as u32,
+            virtio::DESC_F_NEXT | virtio::DESC_F_WRITE,
+            STATUS_DESCRIPTOR,
+        );
+        handle.lock().mmio_write(
+            MMIO_BASE + virtio::NOTIFY_OFFSET,
+            2,
+            0,
+            &mut test_mem(&mut ram),
+        );
+        assert_eq!(seen.sleeping.get(), None, "the doorbell was not deferred");
+        links.tick_before_sleep(&handle, 0, &mut test_mem(&mut ram));
+        assert_eq!(seen.sleeping.get(), Some(&true));
+    }
+
+    /// Linux's libahci reads and writes several port registers per request, all of them answered
+    /// in place: waking the device thread for each cost more than the request.
+    #[test]
+    fn ahci_registers_leave_the_device_thread_asleep() {
+        const HOST_CONTROL: u64 = 0x04;
+        const PORT_INTERRUPT_STATUS: u64 = 0x110;
+        const PORT_COMMAND_ISSUE: u64 = 0x138;
+        const POST_CODE_PORT: u16 = 0x80;
+        const AHCI_BAR: u32 = 0x24;
+        let mut dev = Devices::new(
+            ConsoleHandle::default(),
+            DevConfig {
+                disks: vec![Disk::memory(vec![0; 4096])],
+                disk_bus: DiskBus::Sata,
+                ..Default::default()
+            },
+        );
+        out(&mut dev, PCI_CONFIG_PORT_FIRST, 4, pci_address(1, AHCI_BAR));
+        let base = dev.io_in(0xcfc, 4, 0) as u64 & !0xf;
+        out(
+            &mut dev,
+            PCI_CONFIG_PORT_FIRST,
+            4,
+            pci_address(1, COMMAND_REGISTER),
+        );
+        out(&mut dev, 0xcfc, 2, MEMORY_SPACE_ENABLE);
+        let links = crate::cpu::vcpus::VcpuLinks::new(1);
+        let handle = handle::DevHandle::new(dev);
+        handle.lock().attach_links(links.clone());
+        handle.set_locking(true);
+        drop(handle.lock());
+        let mut ram = vec![0u8; RAM_BYTES];
+        links.set_device_sleeping();
+        for register in [HOST_CONTROL, PORT_INTERRUPT_STATUS, PORT_COMMAND_ISSUE] {
+            assert!(handle.lock().mmio_read(base + register, 4).is_some());
+            assert!(links.device_is_sleeping(), "read of {register:#x}");
+            let mut mem = test_mem(&mut ram);
+            assert!(handle.lock().mmio_write(base + register, 4, 0, &mut mem));
+            assert!(links.device_is_sleeping(), "write of {register:#x}");
+        }
+        // Anything else still wakes it.
+        handle.lock().io_out(POST_CODE_PORT, 1, 0, 0);
+        assert!(!links.device_is_sleeping());
+    }
+
     #[test]
     fn a_console_doorbell_wakes_the_device_thread_for_its_input() {
         let mut dev = bus_with_pci();

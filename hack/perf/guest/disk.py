@@ -9,7 +9,8 @@ VMLINUZ and MODLOOP are one Alpine release's `vmlinuz-virt` and `modloop-virt` (
 has the NVMe and SCSI disk drivers), BASE is any initramfs with busybox, such as the one
 hack/perf/tcg/image.py builds. `--idle SECONDS` runs no benchmark and measures what the emulator's
 process costs the host while the guest sleeps that long; `--serial KIB` the same while the guest
-writes that much to its serial console. SAMPLE=FILE profiles each boot into it
+writes that much to its serial console; `--shared BYTES` has two CPUs read blocks of that size while
+two others compute (give it `-- --cpus 4`). SAMPLE=FILE profiles each boot into it
 (SAMPLE_DELAY and SAMPLE_SECS seconds)."""
 import argparse
 import collections
@@ -66,6 +67,8 @@ def initramfs(args, out):
         work = "sleep %d" % args.idle
     elif args.serial:
         work = "yes 0123456789abcdefghijklmnopqrstuvwxyz | head -c %d; echo" % (args.serial << 10)
+    elif args.shared:
+        work = "/bench/ubench shared $disk %d 10" % args.shared
     with open(os.path.join(out, "tree", "init"), "w") as f:
         f.write(INIT % (" ".join(MODULES), work))
     os.chmod(os.path.join(out, "tree", "init"), 0o755)
@@ -141,6 +144,7 @@ def main():
     parser.add_argument("--format", default="raw,udisk")
     parser.add_argument("--idle", type=int, default=0)
     parser.add_argument("--serial", type=int, default=0)
+    parser.add_argument("--shared", type=int, default=0)
     parser.add_argument("binaries", nargs="+", metavar="NAME=BINARY")
     args = parser.parse_args(argv[:split])
     args.boot = argv[split + 1:]

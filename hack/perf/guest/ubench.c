@@ -110,6 +110,33 @@ static void bench_blockdev(const char *path) {
     close(fd);
 }
 
+/* Two CPUs read random blocks of `bs` bytes while two others compute, each pinned to its own: what
+ * the readers cost the others, through whatever the emulator makes its vCPUs share. */
+static void bench_shared(const char *path, size_t bs, double seconds) {
+    enum { CHILDREN = 4, READERS = 2 };
+    size_t span = 256 << 20; char *buf = aligned_alloc(4096, 1 << 20); memset(buf, 0x5a, 1 << 20);
+    int fd = open(path, O_RDWR | O_DIRECT); if (fd < 0) { perror("open"); return; }
+    for (size_t at = 0; at < span; at += 1 << 20) if (pwrite(fd, buf, 1 << 20, at) != 1 << 20) { perror("write"); return; }
+    fsync(fd);
+    int results[2]; if (pipe(results)) return;
+    for (int i = 0; i < CHILDREN; i++) {
+        if (fork()) continue;
+        unsigned long cpus = 1ul << i; syscall(SYS_sched_setaffinity, 0, sizeof cpus, &cpus);
+        long done[2] = { i < READERS, 0 }; unsigned s = i + 1; volatile unsigned sink;
+        for (double end = now() + seconds; now() < end; done[1]++) {
+            if (i < READERS) { s = s * 1103515245 + 12345; if (pread(fd, buf, bs, (off_t)(s / 65536 * 7 % (span / bs)) * bs) != (ssize_t)bs) { perror("pread"); break; } }
+            else { for (int k = 0; k < 1000000; k++) s = s * 1103515245 + 12345; sink = s; }
+        }
+        (void)sink; write(results[1], done, sizeof done); _exit(0);
+    }
+    long total[2] = { 0, 0 }, one[2];
+    for (int i = 0; i < CHILDREN; i++) if (read(results[0], one, sizeof one) == sizeof one) total[one[0]] += one[1];
+    while (wait(NULL) > 0) {}
+    report("reads beside computing", total[1] / seconds, "IOPS");
+    report("computing beside reads", total[0] / seconds, "Mloops/s");
+    close(fd);
+}
+
 static int dial(const char *ip, int port) {
     int s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
     inet_pton(AF_INET, ip, &a.sin_addr);
@@ -180,6 +207,7 @@ int main(int argc, char **argv) {
     if (!strcmp(what, "all") || !strcmp(what, "mem")) { bench_mem(4096, 200000, "4K"); bench_mem(64 << 10, 20000, "64K"); bench_mem(64 << 20, 10, "64M"); }
     if (!strcmp(what, "all") || !strcmp(what, "disk")) bench_disk(argc > 2 ? argv[2] : "/root/bench.dat", 512);
     if (!strcmp(what, "blockdev") && argc > 2) bench_blockdev(argv[2]);
+    if (!strcmp(what, "shared") && argc > 4) bench_shared(argv[2], atol(argv[3]), atof(argv[4]));
     if (!strcmp(what, "randread")) {
         const char *path = argc > 2 ? argv[2] : "/root/bench.dat";
         int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_DIRECT, 0644); char *buf = aligned_alloc(4096, 1 << 20); memset(buf, 1, 1 << 20);
