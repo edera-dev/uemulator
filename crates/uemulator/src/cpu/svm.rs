@@ -5680,6 +5680,7 @@ mod tests {
         a_debug_trap_held_back_by_mov_ss_does_not_reach_the_host,
         a_deferred_exit_leaves_nothing_of_a_32_bit_guest_in_the_host,
         decode_assists_describe_the_guests_instruction,
+        an_exit_in_an_interrupt_shadow_reports_the_shadow,
         a_shadow_stack_store_needs_a_writable_nested_page,
         a_shadow_stack_store_sets_the_nested_dirty_bit,
     );
@@ -6737,6 +6738,11 @@ mod tests {
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_EXCEPTION + 14);
         assert_eq!(get(&h, VMCB_INTERRUPT_SHADOW, 8), INTERRUPT_SHADOW);
         let mut h = rig(&[0xfb, 0x0f, 0xa2]);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
+        assert_eq!(get(&h, VMCB_INTERRUPT_SHADOW, 8), INTERRUPT_SHADOW);
+        // nop; mov ss, ax (16-bit selector 0); cpuid, with the mov inside a JIT block
+        let mut h = rig(&[0x90, 0x31, 0xc0, 0x8e, 0xd0, 0x0f, 0xa2]);
         run(&mut h);
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
         assert_eq!(get(&h, VMCB_INTERRUPT_SHADOW, 8), INTERRUPT_SHADOW);
