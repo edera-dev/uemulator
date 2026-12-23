@@ -4613,7 +4613,11 @@ mod tests {
                 READ_SECTOR as u64
             }
             fn read_at(&mut self, _offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
-                let other = self.0.lock().unwrap().take().unwrap();
+                let Some(other) = self.0.lock().unwrap().take() else {
+                    // The first read: slow enough for the next to leave the lock.
+                    std::thread::sleep(Duration::from_millis(1));
+                    return Ok(());
+                };
                 let (locked, was_locked) = mpsc::channel();
                 std::thread::spawn(move || {
                     drop(other.lock());
@@ -4635,18 +4639,25 @@ mod tests {
         let other = Arc::new(Mutex::new(None));
         let disk = Disk::from_backend(NeedsTheLock(other.clone()));
         let (handle, links, mut ram) = threaded_disk(disk, 2, false);
-        *other.lock().unwrap() = Some(handle.for_cpu(1));
         post_read(&mut ram);
         let mut harness = crate::testkit::Harness::new(&[0xf4]);
         harness.cpu.ram[0..RAM_BYTES].copy_from_slice(&ram);
         harness.cpu.dev = handle.for_cpu(0);
         harness.cpu.attach_threads(links);
-        harness
-            .cpu
-            .phys_write(MMIO_BASE + virtio::NOTIFY_OFFSET, 2, 0);
+        let doorbell = MMIO_BASE + virtio::NOTIFY_OFFSET;
+        harness.cpu.phys_write(doorbell, 2, 0);
+        *other.lock().unwrap() = Some(handle.for_cpu(1));
+        harness.cpu.ram[REQUEST_STATUS as usize] = NOT_ANSWERED;
+        virtio::testutil::post(
+            &mut harness.cpu.ram[0..RAM_BYTES],
+            AVAILABLE,
+            RING_ENTRIES,
+            0,
+        );
+        harness.cpu.phys_write(doorbell, 2, 0);
         let ram = &harness.cpu.ram[0..RAM_BYTES];
         assert_eq!(ram[REQUEST_STATUS as usize], 0);
-        assert_eq!(virtio::testutil::used_idx(ram, USED), 1);
+        assert_eq!(virtio::testutil::used_idx(ram, USED), 2);
         assert_eq!(
             ram[READ_DATA as usize..][..READ_SECTOR],
             [DISK_BYTE; READ_SECTOR]

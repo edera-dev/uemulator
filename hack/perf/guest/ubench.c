@@ -10,6 +10,7 @@
  * follows the host's on the realtime clock (the default).
  */
 #define _GNU_SOURCE
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,6 +111,22 @@ static void bench_blockdev(const char *path) {
     close(fd);
 }
 
+/* How late a 1 ms timer's signal reaches a CPU that computes. */
+static double timer_due, late_sum, late_max; static long late_count; static timer_t lateness_timer;
+static void on_timer(int signal) {
+    (void)signal; double late = now() - timer_due;
+    late_sum += late; late_count++; if (late > late_max) late_max = late;
+    timer_due += 1e-3 * (1 + timer_getoverrun(lateness_timer));
+}
+static void start_timer(void) {
+    struct sigaction action = { .sa_handler = on_timer, .sa_flags = SA_RESTART }; sigaction(SIGALRM, &action, NULL);
+    struct sigevent event = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGALRM };
+    timer_create(CLOCK_MONOTONIC, &event, &lateness_timer);
+    struct itimerspec at = { .it_interval = { 0, 1000000 } }; clock_gettime(CLOCK_MONOTONIC, &at.it_value);
+    at.it_value.tv_sec++; timer_due = at.it_value.tv_sec + at.it_value.tv_nsec * 1e-9;
+    timer_settime(lateness_timer, TIMER_ABSTIME, &at, NULL);
+}
+
 /* Two CPUs read random blocks of `bs` bytes while two others compute, each pinned to its own: what
  * the readers cost the others, through whatever the emulator makes its vCPUs share. */
 static void bench_shared(const char *path, size_t bs, double seconds) {
@@ -118,22 +135,33 @@ static void bench_shared(const char *path, size_t bs, double seconds) {
     int fd = open(path, O_RDWR | O_DIRECT); if (fd < 0) { perror("open"); return; }
     for (size_t at = 0; at < span; at += 1 << 20) if (pwrite(fd, buf, 1 << 20, at) != 1 << 20) { perror("write"); return; }
     fsync(fd);
+    struct { int reader; long done, timers; double late_sum, late_max; } result;
     int results[2]; if (pipe(results)) return;
     for (int i = 0; i < CHILDREN; i++) {
         if (fork()) continue;
         unsigned long cpus = 1ul << i; syscall(SYS_sched_setaffinity, 0, sizeof cpus, &cpus);
-        long done[2] = { i < READERS, 0 }; unsigned s = i + 1; volatile unsigned sink;
-        for (double end = now() + seconds; now() < end; done[1]++) {
+        long done = 0; unsigned s = i + 1; volatile unsigned sink;
+        if (i >= READERS) start_timer();
+        for (double end = now() + seconds; now() < end; done++) {
             if (i < READERS) { s = s * 1103515245 + 12345; if (pread(fd, buf, bs, (off_t)(s / 65536 * 7 % (span / bs)) * bs) != (ssize_t)bs) { perror("pread"); break; } }
             else { for (int k = 0; k < 1000000; k++) s = s * 1103515245 + 12345; sink = s; }
         }
-        (void)sink; write(results[1], done, sizeof done); _exit(0);
+        (void)sink; signal(SIGALRM, SIG_IGN);
+        memset(&result, 0, sizeof result); result.reader = i < READERS; result.done = done;
+        result.timers = late_count; result.late_sum = late_sum; result.late_max = late_max;
+        write(results[1], &result, sizeof result); _exit(0);
     }
-    long total[2] = { 0, 0 }, one[2];
-    for (int i = 0; i < CHILDREN; i++) if (read(results[0], one, sizeof one) == sizeof one) total[one[0]] += one[1];
+    long total[2] = { 0, 0 };
+    for (int i = 0; i < CHILDREN; i++) {
+        if (read(results[0], &result, sizeof result) != sizeof result) continue;
+        total[result.reader] += result.done; late_sum += result.late_sum; late_count += result.timers;
+        if (result.late_max > late_max) late_max = result.late_max;
+    }
     while (wait(NULL) > 0) {}
     report("reads beside computing", total[1] / seconds, "IOPS");
     report("computing beside reads", total[0] / seconds, "Mloops/s");
+    report("timer lateness mean", late_sum / late_count * 1e9, "ns");
+    report("timer lateness max", late_max * 1e6, "us");
     close(fd);
 }
 

@@ -7,9 +7,13 @@
 //! - A flush goes to the worker: `F_FULLFSYNC` takes milliseconds, which the vCPU that asked for
 //!   it can use too. So does everything that arrives while the worker has the disk, and the device
 //!   thread completes them (`Devices::tick`).
-//! - Reads and writes take microseconds, less than waking another thread. The vCPU whose doorbell
-//!   brought them runs them itself, between two holds of the lock: it collects them under the
-//!   first and completes them under the second (`DoorbellCaller`, `Cpu::phys_write`).
+//! - Reads and writes that go to the host's drive take tens of microseconds, about what waking
+//!   another thread does. The vCPU whose doorbell brought them runs them itself, between two holds
+//!   of the lock: it collects them under the first and completes them under the second
+//!   (`DoorbellCaller`, `Cpu::phys_write`).
+//! - One the host has cached takes a microsecond or two, and the second hold would cost more than
+//!   it saves. It is served in place, for as long as the disk's requests stay that quick
+//!   (`SLOW_REQUEST`).
 //!
 //! `docs/plans/23-guest-io-perf.md`, rounds 6 and 7, has what each was worth. Without threads
 //! everything runs in place.
@@ -20,6 +24,7 @@ use crate::prelude::*;
 use crate::sync::{Arc, Mutex, MutexGuard};
 use alloc::collections::VecDeque;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 
 #[cfg(not(freestanding))]
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -34,6 +39,12 @@ const MAX_QUEUED_JOBS: usize = 1024;
 /// Data one doorbell leaves for its vCPU to move off the lock, at most. What a longer batch has
 /// beyond it is served in place, through one buffer.
 const MAX_CALLER_BYTES: usize = 4 << 20;
+
+/// A request that takes this long is worth a second hold of the device lock (a few tenths of a
+/// microsecond). A cached 4 KiB takes 1 to 2 us, the same from an SSD about 80.
+const SLOW_REQUEST: Duration = Duration::from_micros(10);
+/// How many requests leave the lock after a slow one, should they all be quick.
+const REQUESTS_AFTER_SLOW: u32 = 16;
 
 /// Transfer buffers kept for the next requests: a fresh zeroed one per request cost as much host
 /// time as the read or write it carried. Larger ones than any driver's usual request are let go.
@@ -87,6 +98,8 @@ pub(crate) struct DiskJob<T> {
     pub data: Vec<u8>,
     pub length: usize,
     pub succeeded: bool,
+    /// How long the disk took.
+    duration: Duration,
     pub request: T,
 }
 
@@ -98,6 +111,7 @@ impl<T> DiskJob<T> {
             length: data.len(),
             data,
             succeeded: false,
+            duration: Duration::ZERO,
             request,
         }
     }
@@ -114,10 +128,10 @@ impl<T> DiskJob<T> {
 
     fn run(&mut self, disk: &mut Disk) {
         let data = &mut self.data[..self.length];
-        self.succeeded = self
-            .operation
-            .run(disk.backend.as_mut(), self.offset, data)
-            .is_ok();
+        let (result, duration) =
+            timed(|| self.operation.run(disk.backend.as_mut(), self.offset, data));
+        self.succeeded = result.is_ok();
+        self.duration = duration;
     }
 
     /// `run` on a thread that has to live on. The disk may be the embedder's code: a panic there
@@ -129,6 +143,18 @@ impl<T> DiskJob<T> {
         #[cfg(freestanding)]
         self.run(&mut lock(disk));
     }
+}
+
+/// A freestanding host has no clock here: every request counts as quick and stays in place.
+fn timed<R>(run: impl FnOnce() -> R) -> (R, Duration) {
+    #[cfg(not(freestanding))]
+    let started = std::time::Instant::now();
+    let result = run();
+    #[cfg(not(freestanding))]
+    let duration = started.elapsed();
+    #[cfg(freestanding)]
+    let duration = Duration::ZERO;
+    (result, duration)
 }
 
 /// Jobs a vCPU has taken out from under the device lock. It must call this, without the lock, and
@@ -189,6 +215,8 @@ pub(crate) struct DiskPort<T> {
     /// Jobs the worker has and has not handed back.
     outstanding: usize,
     caller: Arc<DoorbellCaller>,
+    /// Counts down from `REQUESTS_AFTER_SLOW`; at zero reads and writes are served in place.
+    leave_lock: u32,
     /// What the doorbell being served has brought for its vCPU, and how much data that is. Empty
     /// whenever the lock is free.
     for_caller: Vec<DiskJob<T>>,
@@ -214,6 +242,7 @@ impl<T: Send + 'static> DiskPort<T> {
             worker: None,
             outstanding: 0,
             caller: Arc::default(),
+            leave_lock: 0,
             for_caller: Vec::new(),
             for_caller_bytes: 0,
             with_callers: 0,
@@ -256,6 +285,37 @@ impl<T: Send + 'static> DiskPort<T> {
         lock(&self.disk)
     }
 
+    /// Runs a request here and now, under the device lock. For one `queues` did not want.
+    pub fn run_in_place(
+        &mut self,
+        operation: DiskOperation,
+        offset: u64,
+        data: &mut [u8],
+    ) -> crate::disk::io::Result<()> {
+        if self.notifier.is_none() {
+            return operation.run(self.disk().backend.as_mut(), offset, data);
+        }
+        let (result, duration) = {
+            let mut disk = self.disk();
+            timed(|| operation.run(disk.backend.as_mut(), offset, data))
+        };
+        self.note_duration(duration);
+        result
+    }
+
+    /// As after a slow request, which only a clock can tell.
+    #[cfg(test)]
+    pub fn have_been_slow(&mut self) {
+        self.note_duration(SLOW_REQUEST);
+    }
+
+    fn note_duration(&mut self, duration: Duration) {
+        self.leave_lock = match duration >= SLOW_REQUEST {
+            true => REQUESTS_AFTER_SLOW,
+            false => self.leave_lock.saturating_sub(1),
+        };
+    }
+
     /// The disk by unique reference, for the BIOS, which holds on to it across calls. `None`
     /// while a worker shares it; a machine with a BIOS has no vCPU threads.
     #[cfg(not(freestanding))]
@@ -268,7 +328,8 @@ impl<T: Send + 'static> DiskPort<T> {
     }
 
     /// Whether `operation` with `bytes` of data is to be `submit`ted, not run in place: it is slow,
-    /// or the worker has the disk and running it here would wait for that, or the vCPU runs it.
+    /// or the worker has the disk and running it here would wait for that, or the disk's requests
+    /// have been slow and the vCPU can run it.
     pub fn queues(&mut self, operation: DiskOperation, bytes: usize) -> bool {
         if self.notifier.is_none() {
             return false;
@@ -287,7 +348,8 @@ impl<T: Send + 'static> DiskPort<T> {
     }
 
     fn caller_takes(&self, bytes: usize) -> bool {
-        self.caller.runs_jobs.load(Ordering::Relaxed)
+        self.leave_lock != 0
+            && self.caller.runs_jobs.load(Ordering::Relaxed)
             && self.for_caller_bytes.saturating_add(bytes) <= MAX_CALLER_BYTES
     }
 
@@ -353,9 +415,12 @@ impl<T: Send + 'static> DiskPort<T> {
     /// Moves what the worker and the vCPUs have finished to `finished`, without waiting.
     fn collect(&mut self) {
         if self.with_callers != 0 {
-            let mut returned = self.from_callers.lock().unwrap();
+            let returned = core::mem::take(&mut *self.from_callers.lock().unwrap());
             self.with_callers -= returned.len();
-            self.finished.extend(returned.drain(..));
+            for job in returned {
+                self.note_duration(job.duration);
+                self.finished.push_back(job);
+            }
         }
         #[cfg(not(freestanding))]
         if let Some(worker) = &self.worker {
@@ -629,6 +694,7 @@ pub(crate) mod tests {
         let caller = Arc::new(DoorbellCaller::default());
         rig.port.set_doorbell_caller(caller.clone());
         caller.set_runs_jobs(true);
+        rig.port.have_been_slow();
         (rig, caller)
     }
 
@@ -663,6 +729,57 @@ pub(crate) mod tests {
         // Any other caller has its reads and writes served in place.
         caller.set_runs_jobs(false);
         assert!(!rig.port.queues(DiskOperation::Read, 512));
+    }
+
+    /// A second hold of the device lock costs a cached read more than it saves.
+    #[test]
+    fn requests_leave_the_lock_only_after_a_slow_one() {
+        const QUICK: Duration = Duration::from_micros(2);
+        let (mut rig, _caller) = rig_with_a_caller();
+        for _ in 0..REQUESTS_AFTER_SLOW {
+            assert!(rig.port.queues(DiskOperation::Read, 512));
+            rig.port.note_duration(QUICK);
+        }
+        assert!(!rig.port.queues(DiskOperation::Read, 512));
+        rig.port.note_duration(QUICK);
+        assert!(!rig.port.queues(DiskOperation::Read, 512));
+        rig.port.note_duration(SLOW_REQUEST);
+        assert!(rig.port.queues(DiskOperation::Read, 512));
+    }
+
+    /// Both ways a request can run say how long it took.
+    #[test]
+    fn slow_requests_keep_leaving_the_lock() {
+        struct Slow;
+        impl BlockBackend for Slow {
+            fn len(&self) -> u64 {
+                4096
+            }
+            fn read_at(&mut self, _: u64, _: &mut [u8]) -> io::Result<()> {
+                std::thread::sleep(SLOW_REQUEST);
+                Ok(())
+            }
+            fn write_at(&mut self, _: u64, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut port = DiskPort::new(Disk::from_backend(Slow));
+        let caller = Arc::new(DoorbellCaller::default());
+        port.set_notifier(Some(Arc::new(|| {})));
+        port.set_doorbell_caller(caller.clone());
+        caller.set_runs_jobs(true);
+        assert!(!port.queues(DiskOperation::Read, 512));
+        port.run_in_place(DiskOperation::Read, 0, &mut [0; 512])
+            .unwrap();
+        for request in 0..2 * REQUESTS_AFTER_SLOW {
+            assert!(port.queues(DiskOperation::Read, 512));
+            port.submit(DiskJob::new(DiskOperation::Read, 0, vec![0; 512], request));
+            port.take_caller_jobs().unwrap()();
+            assert!(port.take_finished().unwrap().succeeded);
+        }
     }
 
     #[test]

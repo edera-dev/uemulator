@@ -68,7 +68,7 @@ def initramfs(args, out):
     elif args.serial:
         work = "yes 0123456789abcdefghijklmnopqrstuvwxyz | head -c %d; echo" % (args.serial << 10)
     elif args.shared:
-        work = "/bench/ubench shared $disk %d 10" % args.shared
+        work = "/bench/ubench shared $disk %d 6" % args.shared
     with open(os.path.join(out, "tree", "init"), "w") as f:
         f.write(INIT % (" ".join(MODULES), work))
     os.chmod(os.path.join(out, "tree", "init"), 0o755)

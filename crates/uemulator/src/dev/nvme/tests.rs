@@ -713,6 +713,7 @@ fn a_vcpu_that_runs_its_own_reads_gets_them_completed_afterwards() {
     let port = rig.nvme.disk_port();
     port.set_notifier(Some(std::sync::Arc::new(|| {})));
     port.set_doorbell_caller(caller.clone());
+    port.have_been_slow();
     caller.set_runs_jobs(true);
     let command = Command {
         opcode: IO_READ,

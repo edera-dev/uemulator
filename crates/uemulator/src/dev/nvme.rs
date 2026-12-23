@@ -969,7 +969,7 @@ impl Nvme {
             self.disk.submit(job.with_length(length));
             return None;
         }
-        let result = operation.run(self.disk.disk().backend.as_mut(), offset, data);
+        let result = self.disk.run_in_place(operation, offset, data);
         let status = match (operation, result) {
             (DiskOperation::Read, Ok(())) => scatter(mem, &segments, data),
             (DiskOperation::Read, Err(_)) => Status::UNRECOVERED_READ_ERROR,

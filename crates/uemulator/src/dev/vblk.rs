@@ -229,7 +229,7 @@ impl VirtioBlk {
                     self.disk.submit(job.with_length(length));
                     return None;
                 } else {
-                    let result = operation.run(self.disk.disk().backend.as_mut(), offset, buf);
+                    let result = self.disk.run_in_place(operation, offset, buf);
                     let answer = Self::transfer_in(mem, chain, operation, result.is_ok(), buf);
                     self.disk.keep_buffer(data);
                     answer
