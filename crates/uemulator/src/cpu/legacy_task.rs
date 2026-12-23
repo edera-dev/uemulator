@@ -1,7 +1,9 @@
 //! Hardware task switching with 32-bit TSSes: `jmp`/`call` to a TSS or task gate, an interrupt
 //! through a task gate, and `iret` with EFLAGS.NT set. 16-bit TSSes are not switched to.
 
-use super::exception::{Exception, VECTOR_INVALID_TSS, VECTOR_SEGMENT_NOT_PRESENT};
+use super::exception::{
+    Exception, VECTOR_INVALID_TSS, VECTOR_PAGE_FAULT, VECTOR_SEGMENT_NOT_PRESENT,
+};
 use super::flags::*;
 use super::legacy::selector_is_null;
 use super::legacy_flow::TaskSwitchSource;
@@ -12,8 +14,6 @@ const SELECTOR_RPL_MASK: u16 = 3;
 const SELECTOR_ERROR_CODE_MASK: u16 = 0xfffc;
 const SELECTOR_OFFSET_MASK: u16 = 0xfff8;
 const SELECTOR_TI_LDT: u16 = 1 << 2;
-const WORD_MASK: u64 = 0xffff;
-const DWORD_MASK: u64 = 0xffff_ffff;
 const TSS_TYPE_SHIFT: u32 = 8;
 const TSS_TYPE_MASK: u32 = 0xf;
 const TSS_TYPE_32_AVAILABLE: u32 = 9;
@@ -40,6 +40,18 @@ fn type_of(seg: &Seg) -> u32 {
     (seg.flags >> TSS_TYPE_SHIFT) & TSS_TYPE_MASK
 }
 
+/// A descriptor that cannot be loaded for a new task or an inner stack is #TS, whatever the load
+/// itself would raise. A page fault on the table keeps its own vector, and a #VMEXIT has already
+/// switched to the hypervisor.
+pub(super) fn invalid_tss_unless_page_fault(error: Exception, selector: u16) -> Exception {
+    match error {
+        Exception::Fault { vector, .. } if vector != VECTOR_PAGE_FAULT => {
+            Cpu::tss_selector_fault(VECTOR_INVALID_TSS, selector)
+        }
+        other => other,
+    }
+}
+
 impl Cpu {
     fn tss_selector_fault(vector: u8, selector: u16) -> Exception {
         Exception::fault(vector, Some((selector & SELECTOR_ERROR_CODE_MASK) as u32))
@@ -52,7 +64,7 @@ impl Cpu {
         }
         let (lo, _) = self
             .read_desc(selector)
-            .map_err(|_| Self::tss_selector_fault(VECTOR_INVALID_TSS, selector))?;
+            .map_err(|error| invalid_tss_unless_page_fault(error, selector))?;
         let dword0 = lo as u32;
         let dword1 = (lo >> 32) as u32;
         let base = ((dword0 >> 16) | ((dword1 & 0xff) << 16) | (dword1 & 0xff00_0000)) as u64;
@@ -221,7 +233,7 @@ impl Cpu {
         let new_cpl = (code_selector & SELECTOR_RPL_MASK) as u8;
         let code = self
             .load_desc_seg(code_selector, false)
-            .map_err(|_| Self::tss_selector_fault(VECTOR_INVALID_TSS, code_selector))?;
+            .map_err(|error| invalid_tss_unless_page_fault(error, code_selector))?;
         if selector_is_null(code_selector) || !code.is_code() || !code.present() {
             return Err(Self::tss_selector_fault(VECTOR_INVALID_TSS, code_selector));
         }
@@ -235,20 +247,9 @@ impl Cpu {
             let selector = selectors[slot];
             let loaded = self
                 .checked_data_seg(register, selector, new_cpl)
-                .map_err(|error| match error {
-                    Exception::Fault {
-                        vector,
-                        error_code,
-                        software,
-                    } if vector != 14 => {
-                        let _ = (error_code, software);
-                        Self::tss_selector_fault(VECTOR_INVALID_TSS, selector)
-                    }
-                    other => other,
-                })?;
+                .map_err(|error| invalid_tss_unless_page_fault(error, selector))?;
             self.seg[register] = loaded;
         }
-        let _ = (WORD_MASK, DWORD_MASK);
         Ok(())
     }
 }

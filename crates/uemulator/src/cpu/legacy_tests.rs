@@ -1559,3 +1559,75 @@ fn an_inner_stack_can_be_an_expand_down_segment() {
         }
     }
 }
+
+/// Nothing is mapped here in the tests below that turn paging on.
+const UNMAPPED: u64 = 0x4000_0000;
+const NOT_PRESENT_READ: (u8, Option<u32>) = (14, Some(0));
+
+/// `protected32` with 32-bit paging, everything up to `UNMAPPED` that is RAM identity-mapped.
+fn paged(code: &[u8]) -> Harness {
+    const IDENTITY_MIB: u64 = 32;
+    let mut h = prot(code);
+    let mut tables = super::test_support::LegacyTables::new(&mut h.cpu);
+    tables.identity_map(&mut h.cpu, IDENTITY_MIB);
+    h
+}
+
+/// A 32-bit TSS image entering `HANDLER` with flat segments.
+fn task_image(cr3: u64, cs: u16, ldt: u16) -> [u8; 0x68] {
+    let mut tss = [0u8; 0x68];
+    let mut put = |offset: usize, value: u32| {
+        tss[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put(28, cr3 as u32);
+    put(32, HANDLER as u32);
+    put(36, 2);
+    put(56, KERNEL_STACK as u32);
+    for offset in [72, 80, 84] {
+        put(offset, LEGACY_DS as u32);
+    }
+    put(76, cs as u32);
+    put(96, ldt as u32);
+    tss
+}
+
+/// ljmp LEGACY_SECOND_TSS:0
+const JUMP_TO_SECOND_TASK: [u8; 7] = [0xea, 0, 0, 0, 0, LEGACY_SECOND_TSS as u8, 0];
+
+/// A descriptor table that is not mapped is a page fault the guest can repair, whatever fault a
+/// bad descriptor would be.
+#[test]
+fn an_unmapped_descriptor_table_is_a_page_fault_not_an_invalid_tss() {
+    let mut h = paged(&[0xcf]);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    h.write(LEGACY_TSS_BASE, &LEGACY_SECOND_TSS.to_le_bytes());
+    h.cpu.eflags |= flags::NT;
+    h.cpu.gdtr.base = UNMAPPED;
+    assert_eq!(prot_fault(&mut h), NOT_PRESENT_READ, "iret to a task");
+    assert_eq!(h.cpu.cr2, UNMAPPED + LEGACY_SECOND_TSS as u64);
+
+    const FIRST_LDT_SELECTOR: u16 = 0xc;
+    let mut h = paged(&JUMP_TO_SECOND_TASK);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    let ldt = super::test_support::descriptor(UNMAPPED as u32, 0xff, 0x82, 0);
+    set_descriptor(&mut h, LEGACY_LDT, ldt);
+    let image = task_image(h.cpu.cr3, FIRST_LDT_SELECTOR, LEGACY_LDT);
+    h.write(LEGACY_SECOND_TSS_BASE, &image);
+    assert_eq!(prot_fault(&mut h), NOT_PRESENT_READ, "the new task's CS");
+    assert_eq!(h.cpu.cr2, UNMAPPED + 8);
+
+    let mut h = paged(&[HLT]);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, FIRST_LDT_SELECTOR);
+    h.cpu.ldtr = seg_from_descriptor(LEGACY_LDT, ldt);
+    set_idt_gate(&mut h, 0x30, LEGACY_CS, HANDLER as u32, 0xee);
+    set_idt_gate(&mut h, 14, LEGACY_SECOND_TSS, 0, 0x85);
+    let image = task_image(h.cpu.cr3, LEGACY_CS, 0);
+    h.write(LEGACY_SECOND_TSS_BASE, &image);
+    h.write(HANDLER, &[HLT]);
+    h.write(RING3_CODE, &[0xcd, 0x30]);
+    enter_ring3(&mut h, RING3_STACK);
+    h.cpu.rip = RING3_CODE;
+    halted(&mut h);
+    assert_eq!(h.cpu.tr.sel, LEGACY_SECOND_TSS, "the inner stack segment");
+    assert_eq!(h.cpu.cr2, UNMAPPED + 8);
+}
