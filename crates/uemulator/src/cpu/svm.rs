@@ -1618,6 +1618,10 @@ impl Cpu {
         self.gpr[RAX] = host.rax;
         [self.cet.s_cet, self.cet.ssp, self.cet.isst_addr] = host.shadow_stack;
         self.interrupt_shadow = false;
+        // A debug trap the guest's `mov ss` or task switch still owed is lost, not the host's.
+        self.debug.deferred_bits = 0;
+        self.debug.deferred_ready = false;
+        self.debug.task_switch_trap = false;
         self.halted = false;
         self.svm.gif = false;
         self.leave_guest_tlb(space);
@@ -5489,6 +5493,7 @@ mod tests {
         a_nested_fault_on_a_fetch_exits_on_the_instruction,
         a_string_instruction_goes_on_after_a_nested_fault_part_way,
         an_exit_while_a_double_fault_is_delivered_reports_the_double_fault,
+        a_debug_trap_held_back_by_mov_ss_does_not_reach_the_host,
         a_deferred_exit_leaves_nothing_of_a_32_bit_guest_in_the_host,
         decode_assists_describe_the_guests_instruction,
     );
@@ -6362,6 +6367,21 @@ mod tests {
             );
             assert_eq!(get(&h, VMCB_EXIT_INT_INFO_ERROR, 4), 0);
         }
+    }
+
+    /// The single-step trap that `mov ss` holds back is the guest's: lost with the exit, as SVM
+    /// has nowhere to report it, and never the host's.
+    #[test]
+    fn a_debug_trap_held_back_by_mov_ss_does_not_reach_the_host() {
+        // mov ss, eax; cpuid
+        let mut h = rig(&[0x8e, 0xd0, 0x0f, 0xa2]);
+        let selector = h.cpu.seg[SEG_SS].sel;
+        put(&mut h, SAVE_RAX, 8, selector as u64);
+        put(&mut h, SAVE_RFLAGS, 8, RESERVED_ONE | TF);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
+        assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE + 2);
+        assert_eq!(h.cpu.rip, CODE_BASE + HOST_CODE.len() as u64);
     }
 
     /// The host goes on in its own mode and with nothing of the guest's: the code tag its blocks
