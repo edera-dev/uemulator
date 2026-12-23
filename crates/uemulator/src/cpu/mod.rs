@@ -186,6 +186,11 @@ const EVENT_INTERVAL: u64 = 4096;
 /// on it. Timers fire up to this much late; host input does not wait on it when the guest is
 /// halted (`idle` ticks on its own).
 const MIN_DEVICE_TICK_NS: u64 = 20_000;
+/// On the realtime clock, the most instructions between two `service_events`
+/// (`Cpu::instructions_until_tick`). It bounds how late a device tick can be when the guest turns
+/// from code the JIT runs at several instructions per nanosecond to code the interpreter needs
+/// ten or more nanoseconds for: a third of a millisecond at that speed.
+const MAX_EVENT_INTERVAL: u64 = 32_768;
 /// Vector of the non-maskable interrupt.
 const NMI_VECTOR: u8 = 2;
 
@@ -969,6 +974,9 @@ pub(crate) struct Cpu {
     /// Per CPU even when time-sharing: each CPU ticking on its own turn only ticks more often.
     #[snapshot(skip)]
     next_device_tick_ns: u64,
+    /// `icount` and guest time at the last `service_events` on the realtime clock.
+    #[snapshot(skip)]
+    last_event_check: (u64, u64),
     #[snapshot(skip)]
     pub stop: Arc<AtomicBool>,
     #[snapshot(skip)]
@@ -1409,6 +1417,7 @@ impl Cpu {
             #[cfg(all(feature = "jit", target_arch = "aarch64"))]
             icount_limit: 0,
             next_device_tick_ns: 0,
+            last_event_check: (0, 0),
             stop,
             log,
             poll: None,
@@ -1632,12 +1641,17 @@ impl Cpu {
             return None;
         }
         let now = self.now_ns();
+        let mut interval = EVENT_INTERVAL;
         if self.wall_clock.is_some() {
-            if now < self.next_device_tick_ns {
-                self.next_event = self.icount + EVENT_INTERVAL;
+            let tick_is_due = now >= self.next_device_tick_ns;
+            if tick_is_due {
+                self.next_device_tick_ns = now + MIN_DEVICE_TICK_NS;
+            }
+            interval = self.instructions_until_tick(now);
+            if !tick_is_due {
+                self.next_event = self.icount + interval;
                 return None;
             }
-            self.next_device_tick_ns = now + MIN_DEVICE_TICK_NS;
         }
         self.tick_devices(now);
         if self.dev.lock().reset_requested {
@@ -1646,8 +1660,29 @@ impl Cpu {
         if self.dev.lock().shutdown_requested() {
             return Some(ExitReason::Shutdown);
         }
-        self.next_event = self.icount + EVENT_INTERVAL;
+        self.next_event = self.icount + interval;
         None
+    }
+
+    /// How many instructions to run before the realtime clock is worth another look: half of
+    /// what the guest would get through by the next device tick at the speed it ran since the
+    /// last look, because the speed may drop. Leaving generated code and reading the clock every
+    /// `EVENT_INTERVAL`, up to twenty times per tick, cost a busy shell over 1%. Not for vCPUs
+    /// with a thread each: the interval bounds how long an IPI waits for them.
+    fn instructions_until_tick(&mut self, now: u64) -> u64 {
+        let (last_icount, last_ns) =
+            core::mem::replace(&mut self.last_event_check, (self.icount, now));
+        // The interval is also the quantum of vCPUs that share a thread.
+        if self.multi {
+            return EVENT_INTERVAL;
+        }
+        let ran = self.icount.saturating_sub(last_icount);
+        let elapsed = now.saturating_sub(last_ns);
+        let left = self.next_device_tick_ns.saturating_sub(now);
+        ran.saturating_mul(left / 2)
+            .checked_div(elapsed)
+            .unwrap_or(0)
+            .clamp(EVENT_INTERVAL, MAX_EVENT_INTERVAL)
     }
 
     fn pending_interrupt(&mut self) -> Option<u8> {
@@ -2884,6 +2919,34 @@ mod cpu_tests {
             assert_eq!(h.cpu.next_event, 777 + EVENT_INTERVAL);
             h.cpu.stop.store(true, Ordering::Relaxed);
             assert!(matches!(h.cpu.service_events(), Some(ExitReason::Stopped)));
+        }
+
+        #[test]
+        fn a_realtime_cpu_looks_at_the_clock_halfway_to_the_next_tick_at_its_recent_speed() {
+            let (mut h, now, _ticks) = realtime_harness_counting_ticks();
+            let mut interval_after = |instructions: u64, nanoseconds: u64| {
+                h.cpu.icount += instructions;
+                now.fetch_add(nanoseconds, Ordering::SeqCst);
+                assert!(h.cpu.service_events().is_none());
+                h.cpu.next_event - h.cpu.icount
+            };
+            assert_eq!(interval_after(0, 0), EVENT_INTERVAL);
+            // Two instructions per nanosecond, with 16,000 ns to the tick.
+            assert_eq!(interval_after(8_000, 4_000), 16_000);
+            // Slow code, and a guest too fast for the limit.
+            assert_eq!(interval_after(1_000, 10_000), EVENT_INTERVAL);
+            assert_eq!(interval_after(900_000, 10_000), MAX_EVENT_INTERVAL);
+        }
+
+        #[test]
+        fn vcpus_that_share_a_thread_keep_their_quantum_on_the_realtime_clock() {
+            let (mut h, now, _ticks) = realtime_harness_counting_ticks();
+            h.cpu.multi = true;
+            assert!(h.cpu.service_events().is_none());
+            h.cpu.icount += 8_000;
+            now.fetch_add(4_000, Ordering::SeqCst);
+            assert!(h.cpu.service_events().is_none());
+            assert_eq!(h.cpu.next_event, h.cpu.icount + EVENT_INTERVAL);
         }
 
         #[test]
