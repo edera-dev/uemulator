@@ -754,6 +754,14 @@ pub(crate) struct Cpu {
     #[cfg(all(feature = "jit", target_arch = "aarch64"))]
     #[snapshot(skip)]
     pub return_ring: u64,
+    /// What the jump targets generated code may use were made under (`jit::wasm::JumpTargets`),
+    /// and the generation in it, from 1.
+    #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+    #[snapshot(skip)]
+    pub jump_stamp: u64,
+    #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+    #[snapshot(skip)]
+    pub jump_generation: u32,
     /// Indexed by `SEG_*`.
     pub seg: [Seg; 6],
     pub gdtr: DescriptorTable,
@@ -1089,7 +1097,8 @@ pub(crate) struct Cpu {
     #[snapshot(skip)]
     pub in_generated_code: bool,
     /// Translations went while `jit` was away, as it is in `step_block` while it translates and
-    /// may wait for another vCPU's INVLPGB: the return rings must go once it is back.
+    /// may wait for another vCPU's INVLPGB: the return rings must go once it is back. On
+    /// WebAssembly: the generations of `jump_stamp` start over, and the jump targets must go.
     #[snapshot(skip)]
     pub returns_outdated: bool,
     /// Large leaves behind the soft TLB (see `LargePage`): 2 MiB ones at `large_page_slot`,
@@ -1473,6 +1482,10 @@ impl Cpu {
             #[cfg(all(feature = "jit", target_arch = "aarch64"))]
             return_ring: 0,
             chain_phys_bias: 0,
+            #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+            jump_stamp: 0,
+            #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+            jump_generation: 1,
             shadow_stack_on: false,
             host_float_armed: false,
             host_fpcr: 0,
@@ -1520,6 +1533,8 @@ impl Cpu {
     pub fn set_cpl(&mut self, cpl: u8) {
         self.cpl = cpl;
         self.tlb_active_base = self.tlb_half_base(cpl == USER_CPL);
+        #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+        self.renew_jump_stamp();
         self.pmu_mode_changed();
     }
 

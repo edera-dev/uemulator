@@ -610,6 +610,86 @@ fn exact_results_stay_in_generated_code_before_the_precision_flag() {
     }
 }
 
+/// A float instruction between one that writes flags and the jcc that reads them, where the exact
+/// result, the interpreter's (which may fault) or a budget that runs out ends the block: every
+/// way out hands over the flags from before it. Stopped after every few instructions.
+#[test]
+fn pending_flags_survive_every_way_out_of_a_float_instruction() {
+    #[rustfmt::skip]
+    const PRODUCERS: &[&[u8]] = &[
+        &[0x48, 0x29, 0xf0],                   // sub rax, rsi
+        &[0x48, 0x11, 0xf0],                   // adc rax, rsi
+        &[0x85, 0xf0],                         // test eax, esi
+        &[0x48, 0xff, 0xc6],                   // inc rsi (CF is older)
+        &[0x48, 0x01, 0xf0, 0x48, 0xd3, 0xe6], // add rax, rsi; shl rsi, cl
+        &[0x48, 0x0f, 0xba, 0xe6, 0x3f],       // bt rsi, 63
+    ];
+    #[rustfmt::skip]
+    const FLOATS: &[(&str, bool, &[u8])] = &[
+        ("addsd xmm1, xmm2", true, &[0xf2, 0x0f, 0x58, 0xca]),
+        ("mulsd xmm1, qword ptr [rbx+8]", true, &[0xf2, 0x0f, 0x59, 0x4b, 0x08]),
+        ("divpd xmm1, xmm2", true, &[0x66, 0x0f, 0x5e, 0xca]),
+        ("sqrtsd xmm1, xmm2", true, &[0xf2, 0x0f, 0x51, 0xca]),
+        ("addps xmm1, xmm2", false, &[0x0f, 0x58, 0xca]),
+        ("vfmadd231sd xmm1, xmm2, xmm3", true, &[0xc4, 0xe2, 0xe9, 0xb9, 0xcb]),
+        ("cvttsd2si edi, xmm1", true, &[0xf2, 0x0f, 0x2c, 0xf9]),
+        ("ucomisd xmm1, xmm2", true, &[0x66, 0x0f, 0x2e, 0xca]),
+    ];
+    /// Every exception unmasked.
+    const UNMASKED: u32 = 0;
+    const LONGEST_SLICE: u64 = 9;
+    let _guard = super::serialize_jit_tests();
+    for producer in PRODUCERS {
+        for (name, double, float) in FLOATS {
+            let body = [
+                producer,
+                *float,
+                &[0x76, 0x04],             // jbe +4
+                &[0x48, 0x8d, 0x52, 0x01], // lea rdx, [rdx + 1]
+                &[0x41, 0x0f, 0x98, 0xc0], // sets r8b
+                &[0xff, 0xc9],             // dec ecx
+            ]
+            .concat();
+            let mut code = vec![0xb9, 3, 0, 0, 0]; // mov ecx, 3
+            code.extend(&body);
+            code.extend([0x75, (body.len() as u8 + 2).wrapping_neg(), HLT]); // jnz body
+            for operands in [Operands::Ordinary, Operands::Exact, Operands::Edges] {
+                for mxcsr in MXCSRS.into_iter().chain([UNMASKED]) {
+                    for slice in 1..=LONGEST_SLICE {
+                        let start = || {
+                            let mut harness = Harness::new(&code);
+                            fill(&mut harness, operands, *double, slice, mxcsr);
+                            harness.cpu.gpr[RAX] = 0x8000_0000_0000_0001;
+                            harness.cpu.gpr[RDX] = 0;
+                            harness.cpu.gpr[RSI] = 0xc000_0000_0000_0003;
+                            harness
+                        };
+                        let (mut oracle, mut jit) = (start(), start());
+                        if !jit.enable_jit() {
+                            return;
+                        }
+                        loop {
+                            let stop = jit.run(slice);
+                            let behind = jit.cpu.icount - oracle.cpu.icount;
+                            let expected = oracle.run(behind);
+                            assert!(
+                                stop == expected && jit.snapshot() == oracle.snapshot(),
+                                "{producer:02x?}, `{name}`, {operands:?}, mxcsr {mxcsr:#x}, \
+                                 slices of {slice}: {stop:?}\n{}\ninterpreter: {expected:?}\n{}",
+                                jit.cpu.dump_regs(),
+                                oracle.cpu.dump_regs()
+                            );
+                            if stop != Stop::Limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Zero results that are exact by construction (`docs/plans/31-host-fpu.md`): a product with a
 /// zero factor, a zero dividend, the square root of a zero, a sum or difference that cancels.
 /// Windows 11 runs millions of them a second (mulps by a zero lane, subps of equal values).

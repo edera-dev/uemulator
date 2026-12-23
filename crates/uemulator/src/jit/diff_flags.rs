@@ -11,6 +11,7 @@
 use super::diff_tests::{
     HOT_RAM, check_hot_with, check_with, difference_in, run_serialized, seed_registers_and_memory,
 };
+use crate::cpu::flags::{ARITH, LazyFlagsOp};
 use crate::testkit::*;
 
 /// `(rax, rbx, rcx)` start values, most informative first: zero, carry and signed overflow at
@@ -98,7 +99,6 @@ fn run_light_matrix(producer: &[u8]) {
 /// an inline path must not take ZF or SF from it.
 #[test]
 fn every_consumer_reads_a_host_compare_record() {
-    use crate::cpu::flags::LazyFlagsOp;
     const NZCV_SHIFT: u32 = 28;
     // Arm ARM, FPCompare
     const RELATIONS: [(&str, u64); 4] = [
@@ -1653,6 +1653,280 @@ fn shifts_by_a_constant_that_masks_to_zero_keep_the_record_before_them() {
                         harness.cpu.gpr[RCX] = 0x7fff_ffff;
                         harness.cpu.gpr[RDX] = 0x8000_0001;
                     });
+                }
+            }
+        }
+    }
+}
+
+/// Two loops of blocks that all start by replacing the flags the block before them left, so a
+/// generator may leave the record out on the way from one to the next (`blocks::flag_dead_exits`),
+/// stopped after every few instructions. Wherever a run stops, as for an interrupt, the flags
+/// must be whole.
+#[test]
+fn flags_a_successor_replaces_are_whole_wherever_the_run_stops() {
+    #[rustfmt::skip]
+    const CODE: &[u8] = &[
+        0xb9, 0x18, 0, 0, 0,          // mov ecx, 24
+        0xeb, 0x17,                   // jmp first
+        0x48, 0x89, 0xc6,             // second: mov rsi, rax
+        0x48, 0x8d, 0x7e, 0x01,       // lea rdi, [rsi + 1]
+        0x48, 0x39, 0xce,             // cmp rsi, rcx
+        0x76, 0x04,                   // jbe third
+        0x48, 0x83, 0xc0, 0x33,       // add rax, 0x33
+        0x48, 0xd1, 0xea,             // third: shr rdx, 1
+        0xff, 0xc9,                   // dec ecx
+        0x74, 0x17,                   // jz done
+        0x48, 0x01, 0xc2,             // first: add rdx, rax
+        0x48, 0x0f, 0xaf, 0xc1,       // imul rax, rcx
+        0x70, 0xe0,                   // jo second
+        0x48, 0x0f, 0xba, 0xe0, 0x03, // bt rax, 3
+        0x48, 0x83, 0xdb, 0x00,       // sbb rbx, 0
+        0x48, 0x29, 0xd0,             // sub rax, rdx
+        0xeb, 0xd2,                   // jmp second
+        0xb9, 0x1e, 0, 0, 0,          // done: mov ecx, 30
+        0x48, 0x85, 0xc8,             // itself: test rax, rcx
+        0x48, 0x8d, 0x04, 0x48,       // lea rax, [rax + rcx * 2]
+        0x48, 0xd3, 0xe2,             // shl rdx, cl
+        0x83, 0xe9, 0x01,             // sub ecx, 1
+        0x75, 0xf1,                   // jnz itself
+        HLT,
+    ];
+    check_flags_wherever_the_run_stops(CODE);
+}
+
+/// The same for more exits than a block has link cells (`emit_wasm::link_cells_for`): the last ones
+/// find their target another way.
+#[test]
+fn flags_a_successor_replaces_are_whole_without_a_link() {
+    const EXITS: u8 = 11;
+    const TARGET_LENGTH: usize = 9;
+    const COMPARE_LENGTH: usize = 9;
+    // mov ecx, EXITS; jmp main
+    let mut code = vec![0xb9, EXITS, 0, 0, 0, 0xe9];
+    let targets = code.len() + 4;
+    let main = targets + EXITS as usize * TARGET_LENGTH;
+    let next = main + 2 + EXITS as usize * COMPARE_LENGTH;
+    let rel32 = |after: usize, to: usize| (to as i32 - after as i32).to_le_bytes();
+    code.extend(rel32(targets, main));
+    for exit in 0..EXITS {
+        // add rdx, exit; jmp next
+        code.extend([0x48, 0x83, 0xc2, exit, 0xe9]);
+        code.extend(rel32(code.len() + 4, next));
+    }
+    code.extend([0x89, 0xc8]); // main: mov eax, ecx
+    for exit in 0..EXITS {
+        // cmp eax, exit; je its target
+        code.extend([0x83, 0xf8, exit, 0x0f, 0x84]);
+        code.extend(rel32(
+            code.len() + 4,
+            targets + exit as usize * TARGET_LENGTH,
+        ));
+    }
+    // next: sub ecx, 1; jns main; hlt
+    code.extend([0x83, 0xe9, 0x01, 0x0f, 0x89]);
+    code.extend(rel32(code.len() + 4, main));
+    code.push(HLT);
+    check_flags_wherever_the_run_stops(&code);
+}
+
+fn check_flags_wherever_the_run_stops(code: &[u8]) {
+    let _guard = super::serialize_jit_tests();
+    for slice in 1..=23 {
+        let mut oracle = Harness::new(code);
+        let mut jit = Harness::new(code);
+        assert!(jit.enable_jit());
+        for harness in [&mut oracle, &mut jit] {
+            harness.cpu.gpr[RAX] = 0x1234_5678_9abc_def1;
+            harness.cpu.gpr[RDX] = 0x8000_0000_0000_0013;
+        }
+        loop {
+            let stop = jit.run(slice);
+            let behind = jit.cpu.icount - oracle.cpu.icount;
+            assert_eq!(oracle.run(behind), stop);
+            let (ours, expected) = (jit.snapshot(), oracle.snapshot());
+            assert!(
+                ours == expected,
+                "slices of {slice}, after {} instructions:\n{}\ninterpreter:\n{}",
+                jit.cpu.icount,
+                jit.cpu.dump_regs(),
+                oracle.cpu.dump_regs()
+            );
+            if stop == Stop::Halted {
+                break;
+            }
+            assert_eq!(stop, Stop::Limit);
+        }
+    }
+}
+
+/// Every instruction with a memory destination, after flags that only the block has so far. One
+/// that writes the block's own page leaves the block from the middle of its lowering and must
+/// have stored its own flags by then; one that faults must have left the flags from before it.
+#[test]
+fn memory_destinations_leave_whole_flags_on_every_way_out() {
+    use super::diff_memory::{RW_AFTER_READ_ONLY, layout_setup};
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0x48, 0x11, 0x0b],                  // adc qword [rbx], rcx
+        &[0x19, 0x0b],                        // sbb dword [rbx], ecx
+        &[0x00, 0x0b],                        // add byte [rbx], cl
+        &[0x48, 0x29, 0x0b],                  // sub qword [rbx], rcx
+        &[0x66, 0x21, 0x0b],                  // and word [rbx], cx
+        &[0x31, 0x0b],                        // xor dword [rbx], ecx
+        &[0x48, 0xff, 0x03],                  // inc qword [rbx]
+        &[0xff, 0x0b],                        // dec dword [rbx]
+        &[0xfe, 0x03],                        // inc byte [rbx]
+        &[0xf7, 0x1b],                        // neg dword [rbx]
+        &[0x48, 0xf7, 0x13],                  // not qword [rbx]
+        &[0xc1, 0x23, 0x03],                  // shl dword [rbx], 0x3
+        &[0x48, 0xd1, 0x2b],                  // shr qword [rbx]
+        &[0x66, 0xc1, 0x3b, 0x02],            // sar word [rbx], 0x2
+        &[0x48, 0xd3, 0x23],                  // shl qword [rbx], cl
+        &[0xd3, 0x2b],                        // shr dword [rbx], cl
+        &[0xd2, 0x3b],                        // sar byte [rbx], cl
+        &[0x48, 0xc1, 0x03, 0x05],            // rol qword [rbx], 0x5
+        &[0xd3, 0x0b],                        // ror dword [rbx], cl
+        &[0x66, 0xd3, 0x03],                  // rol word [rbx], cl
+        &[0xd0, 0x0b],                        // ror byte [rbx]
+        &[0x48, 0x0f, 0xa4, 0x13, 0x07],      // shld qword [rbx], rdx, 0x7
+        &[0x0f, 0xad, 0x13],                  // shrd dword [rbx], edx, cl
+        &[0x0f, 0xba, 0x2b, 0x09],            // bts dword [rbx], 0x9
+        &[0x48, 0x0f, 0xb3, 0x0b],            // btr qword [rbx], rcx
+        &[0x66, 0x0f, 0xba, 0x3b, 0x03],      // btc word [rbx], 0x3
+        &[0xf0, 0x48, 0x01, 0x0b], // lock add qword [rbx], rcx
+        &[0xf0, 0xff, 0x0b], // lock dec dword [rbx]
+        &[0xf0, 0x48, 0x0f, 0xc1, 0x0b], // lock xadd qword [rbx], rcx
+        &[0xf0, 0x48, 0x0f, 0xb1, 0x0b], // lock cmpxchg qword [rbx], rcx
+        &[0xf0, 0x0f, 0xba, 0x2b, 0x04], // lock bts dword [rbx], 0x4
+        &[0x48, 0x87, 0x0b],                  // xchg qword [rbx], rcx
+        &[0x48, 0x89, 0x0b],                  // mov qword [rbx], rcx
+    ];
+    #[rustfmt::skip]
+    let before: &[&[u8]] = &[
+        &[],
+        &[0x48, 0x01, 0xf0],                   // add rax, rsi
+        &[0x39, 0xf0],                         // cmp eax, esi
+        &[0x85, 0xf6],                         // test esi, esi
+        &[0x48, 0xff, 0xc6],                   // inc rsi (CF still in `Cpu`)
+        &[0x48, 0x0f, 0xaf, 0xc6],             // imul rax, rsi
+        &[0x48, 0xd3, 0xe6],                   // shl rsi, cl
+        &[0x48, 0x01, 0xf0, 0x48, 0xd3, 0xe6], // add rax, rsi; shl rsi, cl
+        &[0x48, 0x0f, 0xba, 0xe6, 0x3f],       // bt rsi, 63
+        &[0x48, 0x01, 0xf0, 0xd1, 0xc0],       // add rax, rsi; rol eax, 1
+    ];
+    const PAGE: u64 = 4096;
+    // In the page the code is in, past it.
+    let own_page = (CODE_BASE & !(PAGE - 1)) + 0x800;
+    let read_only = RW_AFTER_READ_ONLY - PAGE + 0x40;
+    const VALUE: u64 = 0x8000_0001_8001_ff81;
+    for writer in writers {
+        for producer in before {
+            let code = [producer, *writer, &[HLT]].concat();
+            for target in [own_page, read_only] {
+                for (count, stale_flags) in [(0, ARITH), (1, 0), (0x27, ARITH)] {
+                    let result = run_serialized(&code, |harness| {
+                        layout_setup(harness);
+                        harness.cpu.gpr[RAX] = VALUE;
+                        harness.cpu.gpr[RBX] = target;
+                        harness.cpu.gpr[RCX] = count;
+                        harness.cpu.gpr[RDX] = 0x0123_4567_89ab_cdef;
+                        harness.cpu.gpr[RSI] = 0x8000_0000_ffff_fff0;
+                        harness.cpu.set_lazy_flags(LazyFlagsOp::Eflags, 8, 0, 0, 0);
+                        harness.cpu.eflags = harness.cpu.eflags & !ARITH | stale_flags;
+                        harness.cpu.ram[target as usize..][..8]
+                            .copy_from_slice(&VALUE.to_le_bytes());
+                    });
+                    let context = format!(
+                        "{producer:02x?} then {writer:02x?} to {target:#x}, rcx {count:#x}, flags {stale_flags:#x}"
+                    );
+                    if target == own_page {
+                        assert_eq!(result.interpreter_stop, Stop::Halted, "{context}");
+                    } else {
+                        // The interpreter's cmpxchg stores nothing when the comparison fails.
+                        let compares = writer.contains(&0xb1);
+                        assert!(
+                            compares || matches!(result.interpreter_stop, Stop::Fault { .. }),
+                            "{context}: {:?}",
+                            result.interpreter_stop
+                        );
+                    }
+                    if let Some(difference) = difference_in(&result, HOT_RAM) {
+                        panic!("{context}: {difference}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Instructions that keep the flags the block has so far, in runs that share one page probe:
+/// each way out (a fault in the middle of the run, a store into the block's own page) hands them over, and a condition after the run still
+/// reads them.
+#[test]
+fn runs_of_accesses_keep_the_flags_from_before_them() {
+    use super::diff_memory::{RW_AFTER_READ_ONLY, layout_setup};
+    #[rustfmt::skip]
+    let runs: &[&[u8]] = &[
+        &[0x50, 0x53, 0x51, 0x5a],                                     // push rax; push rbx; push rcx; pop rdx
+        &[0x58, 0x5a, 0x59],                                           // pop rax; pop rdx; pop rcx
+        &[0x48, 0x89, 0x03, 0x48, 0x89, 0x4b, 0x08, 0x48, 0x8b, 0x13], // mov [rbx], rax; mov [rbx+8], rcx; mov rdx, [rbx]
+        &[0x48, 0x8b, 0x03, 0x48, 0x89, 0x4b, 0x08],                   // mov rax, [rbx]; mov [rbx+8], rcx
+        &[0x0f, 0x10, 0x03, 0x0f, 0x11, 0x43, 0x10],                   // movups xmm0, [rbx]; movups [rbx+16], xmm0
+        &[0xe8, 0x00, 0x00, 0x00, 0x00, 0x58],                         // call +0; pop rax
+    ];
+    #[rustfmt::skip]
+    let producers: &[&[u8]] = &[
+        &[0x48, 0x01, 0xf0],                   // add rax, rsi
+        &[0x48, 0x11, 0xf0],                   // adc rax, rsi
+        &[0x39, 0xf0],                         // cmp eax, esi
+        &[0x85, 0xf6],                         // test esi, esi
+        &[0x48, 0xff, 0xce],                   // dec rsi (CF still in `Cpu`)
+        &[0x48, 0xf7, 0xe6],                   // mul rsi
+        &[0x48, 0x01, 0xf0, 0x48, 0xd3, 0xe6], // add rax, rsi; shl rsi, cl
+        &[0x48, 0x0f, 0xba, 0xe6, 0x3f],       // bt rsi, 63
+        &[0x48, 0x01, 0xf0, 0xd1, 0xc0],       // add rax, rsi; rol eax, 1
+    ];
+    #[rustfmt::skip]
+    let readers: &[u8] = &[
+        0x40, 0x0f, 0x92, 0xc7, // setb dil
+        0x41, 0x0f, 0x9f, 0xc0, // setg r8b
+        0x41, 0x0f, 0x94, 0xc1, // sete r9b
+        HLT,
+    ];
+    const PAGE: u64 = 4096;
+    let own_page = (CODE_BASE & !(PAGE - 1)) + 0x800;
+    let targets = [
+        own_page,
+        RW_AFTER_READ_ONLY + 0x800,
+        // The run starts in a page it may write and goes on in the read-only one, or, going up,
+        // starts there.
+        RW_AFTER_READ_ONLY + 8,
+        RW_AFTER_READ_ONLY - 8,
+        // Up from a writable page into an absent one, and down from the absent one.
+        RW_AFTER_READ_ONLY - 3 * PAGE - 8,
+        RW_AFTER_READ_ONLY - 2 * PAGE - 8,
+    ];
+    for run in runs {
+        for producer in producers {
+            let code = [producer, *run, readers].concat();
+            for target in targets {
+                for (count, stale_flags) in [(0, ARITH), (5, 0)] {
+                    let result = run_serialized(&code, |harness| {
+                        layout_setup(harness);
+                        harness.cpu.gpr[RAX] = 0x8000_0001_8001_ff81;
+                        harness.cpu.gpr[RBX] = target;
+                        harness.cpu.gpr[RSP] = target;
+                        harness.cpu.gpr[RCX] = count;
+                        harness.cpu.gpr[RSI] = 0x8000_0000_ffff_fff0;
+                        harness.cpu.set_lazy_flags(LazyFlagsOp::Eflags, 8, 0, 0, 0);
+                        harness.cpu.eflags = harness.cpu.eflags & !ARITH | stale_flags;
+                    });
+                    if let Some(difference) = difference_in(&result, HOT_RAM) {
+                        panic!(
+                            "{producer:02x?} then {run:02x?} at {target:#x}, rcx {count:#x}, flags {stale_flags:#x}: {difference}"
+                        );
+                    }
                 }
             }
         }

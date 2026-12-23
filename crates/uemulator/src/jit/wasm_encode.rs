@@ -65,7 +65,9 @@ pub(crate) mod op {
     pub const I64_CONST: u8 = 0x42;
     pub const I32_EQZ: u8 = 0x45;
     pub const I32_NE: u8 = 0x47;
+    pub const I32_LT_S: u8 = 0x48;
     pub const I32_LT_U: u8 = 0x49;
+    pub const I32_LE_S: u8 = 0x4c;
     pub const I32_LE_U: u8 = 0x4d;
     pub const I32_GE_U: u8 = 0x4f;
     pub const I64_GE_U: u8 = 0x5a;
@@ -76,6 +78,7 @@ pub(crate) mod op {
     pub const I64_LT_U: u8 = 0x54;
     pub const I64_GT_U: u8 = 0x56;
     pub const I64_GE_S: u8 = 0x59;
+    pub const I64_LE_S: u8 = 0x57;
     pub const I64_LE_U: u8 = 0x58;
     /// The float compares are ordered: false with a NaN operand.
     pub const F32_EQ: u8 = 0x5b;
@@ -91,6 +94,7 @@ pub(crate) mod op {
     pub const I32_OR: u8 = 0x72;
     pub const I32_XOR: u8 = 0x73;
     pub const I32_SHL: u8 = 0x74;
+    pub const I32_SHR_S: u8 = 0x75;
     pub const I32_SHR_U: u8 = 0x76;
     pub const I32_ROTL: u8 = 0x77;
     pub const I32_ROTR: u8 = 0x78;
@@ -139,6 +143,8 @@ pub(crate) mod op {
     pub const F64_REINTERPRET_I64: u8 = 0xbf;
     pub const I64_EXTEND_I32_S: u8 = 0xac;
     pub const I64_EXTEND_I32_U: u8 = 0xad;
+    pub const I32_EXTEND8_S: u8 = 0xc0;
+    pub const I32_EXTEND16_S: u8 = 0xc1;
     pub const I64_EXTEND8_S: u8 = 0xc2;
     pub const I64_EXTEND16_S: u8 = 0xc3;
     pub const I64_EXTEND32_S: u8 = 0xc4;

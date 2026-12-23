@@ -424,6 +424,7 @@ impl Gen<'_> {
         let cache = self.vector_cache;
         self.commit_float(insn, form);
         self.vector_cache = cache;
+        // Not `flush_flags`: the main path still lacks the record.
         self.materialize_flags();
         self.store_rip(next);
         self.chain_exit(index as u32 + 1);
@@ -1051,7 +1052,8 @@ impl Gen<'_> {
     /// After the interpreter ran a float instruction on its slow path: leaves the block unless
     /// what the fast path would have established holds here too, for the block goes on without
     /// checking it again: `lanes` lanes of `register` ordinary, and with `checks_mxcsr` MXCSR as
-    /// in `mxcsr_exact`.
+    /// in `mxcsr_exact`. Only right after `helper_in_branch`, which has put the flags in `Cpu`,
+    /// where `chain_exit` needs them; float arithmetic leaves them alone.
     fn leave_unless_ordinary(
         &mut self,
         register: u8,

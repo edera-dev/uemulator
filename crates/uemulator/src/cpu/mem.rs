@@ -1260,7 +1260,8 @@ impl Cpu {
 
     /// Generated returns go to code in the page they were called from without a TLB check
     /// (`jit::native::ReturnRings`), so they are forgotten with the translations: here all of
-    /// them, for a flush or a change of TLB.
+    /// them, for a flush or a change of TLB. So are WebAssembly's jump targets
+    /// (`jit::wasm::JumpTargets`), which name blocks in any page.
     pub(crate) fn forget_returns(&mut self) {
         #[cfg(all(feature = "jit", target_arch = "aarch64"))]
         if let Some(jit) = &mut self.jit {
@@ -1268,6 +1269,8 @@ impl Cpu {
         } else {
             self.returns_outdated = true;
         }
+        #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+        self.forget_jump_targets();
     }
 
     fn empty_tlb_slots(&mut self, including_global: bool) {
@@ -1549,6 +1552,8 @@ impl Cpu {
         } else {
             self.returns_outdated = true;
         }
+        #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+        self.forget_jump_targets();
         empty_stack_entries(&mut self.tlb);
         let slot = tlb_slot(linear, false);
         self.empty_tlb_slot(slot);
