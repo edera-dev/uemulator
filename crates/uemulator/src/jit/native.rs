@@ -1505,6 +1505,8 @@ impl Jit {
         shared.exec_mem.write_bytes(block_offset, &code);
         state.code_writes += 1;
         state.used_bytes += code.len();
+        // After the code only as a precaution: nobody has the block's address before `install`
+        // lets go of the lock it was entered in the tables under.
         shared.valid[index as usize].store(1, Ordering::Release);
         // Only now that the code is there: other vCPUs may be running the slots that wait for it.
         if !crosses_page {
@@ -3541,6 +3543,32 @@ mod tests {
         assert_eq!(cpu.gpr[1], 0);
         assert_eq!(cpu.icount, COUNTDOWN_LOOP_INSNS);
         assert!(cpu.jit.as_ref().unwrap().stats().linked >= 1);
+    }
+
+    /// `install` puts a new block's own links into its code before it writes it. Without the jump
+    /// in the slot the guest still runs right, only through the chain stub.
+    #[test]
+    fn a_new_block_jumps_straight_to_a_successor_that_exists_already() {
+        let _guard = serialize_jit_tests();
+        // mov eax, 7; hlt; entry: sub ecx, 1; jnz the mov; hlt
+        const CODE: [u8; 12] = [
+            0xb8, 0x07, 0x00, 0x00, 0x00, 0xf4, 0x83, 0xe9, 0x01, 0x75, 0xf5, 0xf4,
+        ];
+        const ENTRY: u64 = CODE_BASE + 6;
+        let mut cpu = cpu_running(&CODE);
+        cpu.jit = Some(Box::new(new_jit()));
+        cpu.next_event = u64::MAX;
+        steps_to_halt(&mut cpu);
+        assert_eq!(cpu.jit.as_ref().unwrap().stats().linked, 0);
+        for new in [true, false] {
+            cpu.jit.as_mut().unwrap().clear_jump_cache();
+            cpu.halted = false;
+            cpu.rip = ENTRY;
+            (cpu.gpr[0], cpu.gpr[1]) = (0, 2);
+            assert_eq!(steps_to_halt(&mut cpu), 1, "new: {new}");
+            assert_eq!((cpu.gpr[0], cpu.gpr[1]), (7, 1));
+        }
+        assert_eq!(cpu.jit.as_ref().unwrap().stats().linked, 1);
     }
 
     #[test]
