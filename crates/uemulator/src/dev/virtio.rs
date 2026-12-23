@@ -363,6 +363,10 @@ impl Queue {
     /// the ring is long, head or `next` index out of range, descriptor loop, a malformed or
     /// unnegotiated indirect table, buffer outside RAM) is not worked around: the queue is
     /// marked `broken` and yields nothing from then on.
+    ///
+    /// Known limit: devices pop until the ring is empty, and nothing bounds how long a guest can
+    /// keep it from being empty. One whose DMA rewrites its own descriptors and available index,
+    /// or whose other vCPUs keep posting, keeps the kicking vCPU in the device that long.
     pub fn pop(&mut self, mem: &mut GuestMem) -> Option<Chain> {
         if !self.ready() || self.broken {
             return None;
