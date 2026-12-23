@@ -2292,7 +2292,6 @@ pub(crate) struct Scratch {
     cross_page_words: Vec<(usize, Label)>,
     return_landings: Vec<(Label, u64)>,
     flag_record_needed: Vec<bool>,
-    flag_record_replaced: Vec<bool>,
     float_gates: Vec<(Label, Label)>,
 }
 
@@ -2417,9 +2416,6 @@ pub(crate) struct Gen<'a> {
     return_landings: Vec<(Label, u64)>,
     /// Per instruction: must the lazy flags it sets be recorded (`helpers::flag_record_needed`).
     flag_record_needed: Vec<bool>,
-    /// Per instruction: a flag record pending there will most likely be replaced and not stored
-    /// (`flag_record_replaced`). Only a guess at what is cheaper.
-    flag_record_replaced: Vec<bool>,
     /// The instruction being lowered has a dead flag record, which `store_lazy_op` leaves out.
     skip_flag_record: bool,
     /// Lowering a stack run or its fallback, which `release_host` has to treat alike.
@@ -2511,7 +2507,6 @@ impl<'a> Gen<'a> {
             cross_page_words: emptied(self.cross_page_words),
             return_landings: emptied(self.return_landings),
             flag_record_needed: emptied(self.flag_record_needed),
-            flag_record_replaced: emptied(self.flag_record_replaced),
             float_gates: emptied(self.float_gates),
         }
     }
@@ -2573,7 +2568,6 @@ impl<'a> Gen<'a> {
             cross_page_words: scratch.cross_page_words,
             return_landings: scratch.return_landings,
             flag_record_needed: flag_record_needed(insns, scratch.flag_record_needed),
-            flag_record_replaced: scratch.flag_record_replaced,
             skip_flag_record: false,
             in_stack_run: false,
             no_record_store: false,
@@ -3058,10 +3052,10 @@ impl<'a> Gen<'a> {
             return;
         };
         let skipped_by_a_slow_path =
-            (self.slow_paths.iter()).any(|path| self.asm.label_offset(path.resume).is_none());
-        if !skipped_by_a_slow_path
-            && !self.in_stack_run
-            && self.flag_record_replaced[self.current.0 as usize]
+            || (self.slow_paths.iter()).any(|path| self.asm.label_offset(path.resume).is_none());
+        if !self.in_stack_run
+            && flag_record_replaced(self.insns, &self.plan, self.current.0 as usize)
+            && !skipped_by_a_slow_path()
             && let Some((saved, stores)) = pending.without(host)
         {
             #[cfg(jit_profile)]
@@ -15376,11 +15370,6 @@ impl<'a> Gen<'a> {
         self.asm.expect_instructions(count);
         self.slow_paths.reserve(count);
         self.rips.extend_from_slice(rips);
-        self.flag_record_replaced = flag_record_replaced(
-            self.insns,
-            &self.plan,
-            core::mem::take(&mut self.flag_record_replaced),
-        );
         #[cfg(jit_profile)]
         self.profile_begin(None, "link entry");
         if self.addrs.chain != 0 {
@@ -15569,20 +15558,27 @@ impl<'a> Gen<'a> {
     }
 }
 
-/// For each instruction, whether a flag record pending at it is replaced further down the block
-/// with nothing in between that stores it on the way there: a call, a join (whose other ways in
-/// mostly have another record), or an exit. The side exits before that store it if they are taken.
-fn flag_record_replaced(insns: &[Insn], plan: &RegionPlan, mut replaced: Vec<bool>) -> Vec<bool> {
-    replaced.clear();
-    replaced.resize(insns.len(), false);
-    let mut after = false;
-    for (index, insn) in insns.iter().enumerate().rev() {
+/// Whether a flag record pending at instruction `index` is replaced further down the block with
+/// nothing in between that stores it on the way there: a call, a join (whose other ways in mostly
+/// have another record), or an exit. The side exits before that store it if they are taken. Only
+/// a guess at what is cheaper.
+///
+/// Asked for the few registers a record is taken out of, and usually answered by the next
+/// instructions: working it out for every instruction of every block cost a boot 2%.
+fn flag_record_replaced(insns: &[Insn], plan: &RegionPlan, index: usize) -> bool {
+    for (at, insn) in insns.iter().enumerate().skip(index) {
+        if at > index && plan.joins[at] {
+            return false;
+        }
+        if replaces_all_flags(insn) {
+            return true;
+        }
         let runs_on = !ends_block(insn) || is_conditional_branch(insn);
-        after = replaces_all_flags(insn) || after && keeps_pending_flags(insn) && runs_on;
-        replaced[index] = after;
-        after &= !plan.joins[index];
+        if !runs_on || !keeps_pending_flags(insn) {
+            return false;
+        }
     }
-    replaced
+    false
 }
 
 /// call rel32 and r/m, ret and ret imm16.
@@ -15611,7 +15607,8 @@ fn keeps_pending_flags(insn: &Insn) -> bool {
     if insn.lock {
         return false;
     }
-    if is_float_operation(insn) {
+    // The one-byte opcodes, most of all code, have none: four decoders are too many to ask.
+    if insn.op > 0xff && is_float_operation(insn) {
         return true;
     }
     if insn.vex {
