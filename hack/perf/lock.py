@@ -72,9 +72,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=["work", "quiet"])
     parser.add_argument("--limit", type=int, default=900, help="seconds a quiet command may run")
-    parser.add_argument("command", nargs=argparse.REMAINDER)
-    args = parser.parse_args()
-    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    # Split by hand: argparse.REMAINDER would take a --limit after the mode for the command.
+    split = sys.argv.index("--") if "--" in sys.argv else len(sys.argv)
+    args = parser.parse_args(sys.argv[1:split])
+    command = sys.argv[split + 1:]
     if not command:
         parser.error("give a command after --")
     directory = lock_directory()
