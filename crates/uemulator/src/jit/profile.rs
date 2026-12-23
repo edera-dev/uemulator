@@ -147,13 +147,13 @@ impl BlockProfile {
         });
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "wasm32")]
     pub fn open_span(&self) -> Option<usize> {
         self.open
     }
 
     /// Starts a span that goes on with `span`, by the same counter.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "wasm32")]
     pub fn resume(&mut self, span: usize, at: usize) {
         let Span {
             insn,

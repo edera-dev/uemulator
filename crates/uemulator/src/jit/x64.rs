@@ -8,7 +8,7 @@ use crate::prelude::*;
 
 use super::blocks::emptied;
 
-use super::recorder::{Interrupted, Recorder, Role};
+use super::recorder::{Recorder, Role};
 use super::reloc::{Reloc, RelocEncoding, RelocTarget};
 
 pub const RAX: u8 = 0;
@@ -64,6 +64,7 @@ pub const B: u8 = 2;
 pub const AE: u8 = 3;
 pub const E: u8 = 4;
 pub const NE: u8 = 5;
+pub const S: u8 = 8;
 pub const NS: u8 = 9;
 pub const L: u8 = 12;
 pub const O: u8 = 0;
@@ -655,20 +656,6 @@ impl Asm {
             self.pop(RAX);
             self.recorder.begin(insn, tail, counter, self.code.len());
         }
-    }
-
-    /// `count_from` for code an instruction usually jumps over, just after the jump;
-    /// `resume_count` at the jump's target goes on with the instruction's own span.
-    #[inline]
-    pub fn count_arm(&mut self, tail: &'static str) -> Interrupted {
-        let interrupted = self.recorder.interrupt();
-        self.count_from(None, tail);
-        interrupted
-    }
-
-    #[inline]
-    pub fn resume_count(&mut self, interrupted: Interrupted) {
-        self.recorder.resume(interrupted, self.code.len());
     }
 
     #[inline]
@@ -1454,6 +1441,13 @@ impl Asm {
 
     /// Does not touch host flags, which is why the block generator computes effective addresses
     /// with it.
+    /// The address of `label`, rip-relative.
+    pub fn lea_label(&mut self, d: u8, label: Label) {
+        self.rex(true, d, 0, 0, false);
+        self.code.push(0x8d);
+        self.rip_relative(d, label);
+    }
+
     pub fn lea(&mut self, d: u8, m: Mem) {
         self.writes(d);
         self.op_rm(false, true, false, &[0x8d], d, m);
@@ -1984,6 +1978,11 @@ impl Asm {
 
     pub fn jmp_reg(&mut self, r: u8) {
         self.op_rr(false, false, false, &[0xff], 4, r);
+    }
+
+    /// `jmp qword [m]`. Leaves the flags alone.
+    pub fn jmp_mem(&mut self, m: Mem) {
+        self.op_rm(false, false, false, &[0xff], 4, m);
     }
 
     pub fn push(&mut self, r: u8) {
@@ -6066,6 +6065,39 @@ fn compare_and_immediate_store_to_memory_match_the_assembler() {
     ];
     check_encodings(cases);
 }
+
+    /// Immediate stores and arithmetic with a memory destination, and jmp through memory.
+#[rustfmt::skip]
+#[test]
+fn memory_destination_forms_and_indirect_jumps_match_the_assembler() {
+    let cases: &[EncodeCase] = &[
+        ("mov qword ptr [rsp + 72], 0", |a| { a.st_imm(mem(RSP, 72), 0); }, &[0x48, 0xc7, 0x44, 0x24, 0x48, 0x00, 0x00, 0x00, 0x00]),
+        ("mov qword ptr [r13 + 0x1234], -5", |a| { a.st_imm(mem(R13, 0x1234), -5); }, &[0x49, 0xc7, 0x85, 0x34, 0x12, 0x00, 0x00, 0xfb, 0xff, 0xff, 0xff]),
+        ("add qword ptr [rsp + 72], 7", |a| { a.alu_mi(ADD, mem(RSP, 72), 7); }, &[0x48, 0x83, 0x44, 0x24, 0x48, 0x07]),
+        ("sub qword ptr [rbx], 1", |a| { a.alu_mi(SUB, mem(RBX, 0), 1); }, &[0x48, 0x83, 0x2b, 0x01]),
+        ("cmp qword ptr [rsp + 72], 0", |a| { a.alu_mi(CMP, mem(RSP, 72), 0); }, &[0x48, 0x83, 0x7c, 0x24, 0x48, 0x00]),
+        ("add qword ptr [r12 + 0x1234], 0x12345", |a| { a.alu_mi(ADD, mem(R12, 0x1234), 0x12345); }, &[0x49, 0x81, 0x84, 0x24, 0x34, 0x12, 0x00, 0x00, 0x45, 0x23, 0x01, 0x00]),
+        ("add qword ptr [rsp + 72], rcx", |a| { a.alu_mr(ADD, mem(RSP, 72), RCX); }, &[0x48, 0x01, 0x4c, 0x24, 0x48]),
+        ("add qword ptr [rbx + 0x1234], r9", |a| { a.alu_mr(ADD, mem(RBX, 0x1234), R9); }, &[0x4c, 0x01, 0x8b, 0x34, 0x12, 0x00, 0x00]),
+        ("sub qword ptr [r13], r8", |a| { a.alu_mr(SUB, mem(R13, 0), R8); }, &[0x4d, 0x29, 0x45, 0x00]),
+        ("jmp qword ptr [rsi + rdx*2 + 8]", |a| { a.jmp_mem(mem_idx(RSI, RDX, 1, 8)); }, &[0xff, 0x64, 0x56, 0x08]),
+        ("jmp qword ptr [r8 + r9*2 + 8]", |a| { a.jmp_mem(mem_idx(R8, R9, 1, 8)); }, &[0x43, 0xff, 0x64, 0x48, 0x08]),
+        ("jmp qword ptr [rsp + 8]", |a| { a.jmp_mem(mem(RSP, 8)); }, &[0xff, 0x64, 0x24, 0x08]),
+    ];
+    check_encodings(cases);
+}
+
+    #[test]
+    fn a_label_is_loaded_rip_relative() {
+        let mut a = Asm::new(BASE_ADDRESS);
+        let target = a.label();
+        a.lea_label(R9, target);
+        a.ret();
+        a.bind(target);
+        a.finish();
+        // lea r9, [rip + 1]; ret
+        assert_eq!(a.code, [0x4c, 0x8d, 0x0d, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    }
 
     /// Mov, the six group-1 operations and test, 64- and 32-bit, with the corner registers.
 #[rustfmt::skip]

@@ -1306,7 +1306,7 @@ impl Cpu {
     /// (`jit::native::ReturnRings`), so they are forgotten with the translations: here all of
     /// them, for a flush or a change of TLB.
     pub(crate) fn forget_returns(&mut self) {
-        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if let Some(jit) = &mut self.jit {
             jit.forget_returns();
         } else {
@@ -1593,7 +1593,7 @@ impl Cpu {
             }
         }
         // By region, like the large-leaf entries below: the page may have been part of a leaf.
-        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if let Some(jit) = &mut self.jit {
             jit.forget_returns_near(linear, TLB_LARGE_REGION_SHIFT);
         } else {

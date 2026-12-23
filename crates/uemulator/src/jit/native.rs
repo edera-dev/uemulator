@@ -19,7 +19,6 @@ use super::helpers;
 use super::persist::{self, PersistentCache};
 use super::reloc::Reloc;
 use crate::cpu::Cpu;
-#[cfg(target_arch = "aarch64")]
 use crate::cpu::USER_CPL;
 use crate::cpu::decode::Insn;
 use crate::cpu::exception::Exception;
@@ -56,9 +55,9 @@ const _: () = assert!(MAX_BLOCKS as u64 <= 1 << SLOT_BLOCK_BITS);
 
 /// One slot of the direct-mapped jump cache. `#[repr(C)]` with a power-of-two size because the
 /// chain stub in `arch_*.rs` indexes the table and reads `rip`, `phys_addr` and `code_addr` at
-/// these offsets (`JUMP_ENTRY_*`). An empty slot has `code_addr == 0`, which the stub treats as
-/// a miss.
-#[derive(Clone, Copy, Default)]
+/// these offsets (`JUMP_ENTRY_*`). An empty slot has `code_addr == 0`, and a `phys_addr` no block
+/// has, tagged or not, so that comparing that is enough for a stub.
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct JumpEntry {
     pub rip: u64,
@@ -69,6 +68,17 @@ pub(crate) struct JumpEntry {
     /// stop being usable without finding them (the slot is keyed by virtual rip, the block by
     /// physical address).
     block: u64,
+}
+
+impl Default for JumpEntry {
+    fn default() -> JumpEntry {
+        JumpEntry {
+            rip: 0,
+            phys_addr: u64::MAX,
+            code_addr: 0,
+            block: 0,
+        }
+    }
 }
 
 // Read by the chain stubs in `arch_a64.rs` and `arch_x64.rs`.
@@ -82,22 +92,21 @@ pub(crate) const JUMP_ENTRY_BLOCK_OFFSET: u32 = core::mem::offset_of!(JumpEntry,
 /// the guest's stack (`Gen::return_entry`), so nothing has to keep a top, and a longjmp or a
 /// stack switch loses nothing. Slots this many apart share an entry, whose older return then
 /// takes the chain stub.
-#[cfg(target_arch = "aarch64")]
 pub(crate) const RETURN_RING_ENTRIES: usize = 256;
-#[cfg(target_arch = "aarch64")]
 const _: () = assert!(RETURN_RING_ENTRIES.is_power_of_two());
 
 /// One near call's guess at its return: the guest rip the call pushed, and where its block
 /// continues for it (`Gen::return_landing`).
-#[cfg(target_arch = "aarch64")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ReturnEntry {
     rip: u64,
     landing: u64,
 }
+/// Read by the x86-64 generator, which loads the two fields one by one.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const RETURN_LANDING_OFFSET: i32 = core::mem::offset_of!(ReturnEntry, landing) as i32;
 /// `Gen::return_entry` scales by it.
-#[cfg(target_arch = "aarch64")]
 const _: () = assert!(size_of::<ReturnEntry>() == 16);
 
 /// A handle's return rings, written only by generated code (`Gen::push_return`) and reset here.
@@ -118,7 +127,6 @@ const _: () = assert!(size_of::<ReturnEntry>() == 16);
 ///
 /// The code an entry names stays until a flush or its segment's eviction, which `Jit::sync` sees.
 /// No guest state is kept here, so a lost entry costs only the chain stub.
-#[cfg(target_arch = "aarch64")]
 struct ReturnRings {
     rings: Box<[[ReturnEntry; RETURN_RING_ENTRIES]; RETURN_RINGS]>,
     /// The one `Cpu::return_ring` points at.
@@ -129,7 +137,6 @@ struct ReturnRings {
 }
 
 /// What every entry in the rings was made for, besides what picks the ring.
-#[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct ReturnsMadeFor {
     /// `Cpu::code_tag` without `RING_CODE_TAGS`.
@@ -138,16 +145,11 @@ struct ReturnsMadeFor {
 }
 
 /// The bits of a code tag that pick a ring (`Cpu::set_code_tag`).
-#[cfg(target_arch = "aarch64")]
 const RING_CODE_TAGS: u64 = SHADOW_STACK_CODE_TAG;
-#[cfg(target_arch = "aarch64")]
 const RETURN_RINGS: usize = 4;
-#[cfg(target_arch = "aarch64")]
 const RETURN_RING_USER: usize = 1 << 0;
-#[cfg(target_arch = "aarch64")]
 const RETURN_RING_SHADOW_STACK: usize = 1 << 1;
 
-#[cfg(target_arch = "aarch64")]
 impl ReturnRings {
     fn new(chain_stub: u64) -> ReturnRings {
         let empty = ReturnEntry {
@@ -261,7 +263,8 @@ pub(crate) struct CompiledBlock {
     pub code: Vec<u8>,
     /// Guest instructions lowered inline.
     pub inlined: u32,
-    /// Offset of the entry the run loop and the chain stub use. Everything before it is the
+    /// Offset of the entry the run loop and the chain stub use. On x86-64 0: its links ask the
+    /// questions themselves (`emit_x64::Gen::link_slot`). On aarch64 everything before it is the
     /// `link_addr` entry's checks (`icount` against `next_event`, `block_exit_requested`), which
     /// those two callers have already done. A direct link enters at `link_addr` and so makes
     /// them, unless it cannot close a cycle (`LinkSite::entry`), which enters here too.
@@ -352,7 +355,6 @@ pub(crate) struct Jit {
     /// allocated once and never resized.
     jump_cache: Box<[JumpEntry]>,
     /// Emptied with the jump cache, wherever that is cleared: the landings live in blocks.
-    #[cfg(target_arch = "aarch64")]
     returns: ReturnRings,
     /// `SharedJit::epoch` when this handle last cleared its jump cache.
     seen_epoch: u64,
@@ -860,7 +862,6 @@ impl Jit {
             guest_bytes: Vec::new(),
             decoded: Decoded::default(),
             scratch: Default::default(),
-            #[cfg(target_arch = "aarch64")]
             returns: ReturnRings::new(shared.segment_addrs[0].chain),
             shared,
             jump_cache: vec![JumpEntry::default(); 1 << JUMP_CACHE_BITS].into_boxed_slice(),
@@ -868,13 +869,11 @@ impl Jit {
     }
 
     /// Empties the return rings (`ReturnRings`).
-    #[cfg(target_arch = "aarch64")]
     pub fn forget_returns(&mut self) {
         self.returns.forget_all(self.shared.segment_addrs[0].chain);
     }
 
     /// Empties the return rings of the rips that agree with `linear` above the low `shift` bits.
-    #[cfg(target_arch = "aarch64")]
     pub fn forget_returns_near(&mut self, linear: u64, shift: u32) {
         self.returns
             .forget(self.shared.segment_addrs[0].chain, |rip| {
@@ -929,6 +928,16 @@ impl Jit {
         self.shared.lock().stats
     }
 
+    /// Whether a call returning to `rip` is in one of this handle's return rings.
+    #[cfg(test)]
+    pub fn has_noted_return(&self, rip: u64) -> bool {
+        self.returns
+            .rings
+            .iter()
+            .flatten()
+            .any(|entry| entry.rip == rip)
+    }
+
     #[cfg(jit_profile)]
     pub fn profile_report(&self) -> String {
         super::profile::report(&self.shared.lock().profiles)
@@ -961,7 +970,6 @@ impl Jit {
         let epoch = self.shared.epoch.load(Ordering::Relaxed);
         if epoch != self.seen_epoch {
             self.jump_cache.fill(JumpEntry::default());
-            #[cfg(target_arch = "aarch64")]
             self.forget_returns();
             self.seen_epoch = epoch;
             // The flush rewrote addresses this core may still have fetched the old code of.
@@ -1735,7 +1743,6 @@ impl Cpu {
     /// before running blocks on another vCPU than the last (`step_block` always does).
     pub(crate) fn set_code_tag(&mut self, tag: u64) {
         self.chain_phys_bias = self.ram_base.wrapping_sub(tag);
-        #[cfg(target_arch = "aarch64")]
         if let Some(jit) = &mut self.jit {
             let made_for = ReturnsMadeFor {
                 code_tag: tag & !RING_CODE_TAGS,
@@ -1798,7 +1805,6 @@ impl Cpu {
         let enter = jit.enter_trampoline();
         let (jump_cache, valid) = (jit.jump_cache_base(), jit.valid_base());
         self.jit = Some(jit);
-        #[cfg(target_arch = "aarch64")]
         if core::mem::take(&mut self.returns_outdated) {
             self.forget_returns();
         }
@@ -3114,7 +3120,6 @@ mod tests {
     }
 
     /// `translate` can wait for other vCPUs, one of which may do INVLPGB meanwhile.
-    #[cfg(target_arch = "aarch64")]
     #[test]
     fn returns_are_forgotten_by_an_invlpg_that_comes_while_the_jit_is_away() {
         const SOMEWHERE: u64 = 0x1234;
@@ -3173,14 +3178,16 @@ mod tests {
         // mov ecx, 3; 1: dec ecx; jnz 1b; hlt
         const LOOP: [u8; 10] = [0xb9, 0x03, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xf4];
         // call f; hlt; f: ret (the landing's link to the hlt keeps the check, as the ring's
-        // lookup and jump have none of their own; and the call, which has to look for an exit
-        // request after its push, finds the deadline in the same bit)
+        // lookup and jump have none of their own; and on aarch64 the call, which has to look for
+        // an exit request after its push, finds the deadline in the same bit)
         const CALL_AND_RETURN: [u8; 7] = [0xe8, 0x01, 0x00, 0x00, 0x00, 0xf4, 0xc3];
+        let call_and_return_steps = if cfg!(target_arch = "aarch64") { 3 } else { 2 };
         let _guard = serialize_jit_tests();
-        let mut cases = vec![(&FORWARD_ONLY[..], 1), (&LOOP[..], 2)];
-        if cfg!(target_arch = "aarch64") {
-            cases.push((&CALL_AND_RETURN[..], 3));
-        }
+        let cases = [
+            (&FORWARD_ONLY[..], 1),
+            (&LOOP[..], 2),
+            (&CALL_AND_RETURN[..], call_and_return_steps),
+        ];
         for (code, steps_past_the_deadline) in cases {
             let mut cpu = cpu_running(code);
             cpu.jit = Some(Box::new(new_jit()));
@@ -3414,7 +3421,6 @@ mod tests {
 
     /// The return goes through the call's landing, which needs no jump cache: without it the
     /// ret would take the chain stub, miss, and come back to the run loop.
-    #[cfg(target_arch = "aarch64")]
     #[test]
     fn a_return_lands_through_the_return_stack_without_the_jump_cache() {
         let _guard = serialize_jit_tests();
@@ -3429,6 +3435,117 @@ mod tests {
         cpu.jit.as_mut().unwrap().clear_jump_cache();
         assert_eq!(steps_to_halt(&mut cpu), 1);
         assert_eq!(cpu.gpr[0], 15);
+    }
+
+    /// On aarch64 the call notes the address it pushed also when the push went through Rust, which leaves
+    /// nothing in the scratch registers: a wrong one would send some other ret to this landing.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_call_whose_push_missed_the_tlb_still_notes_its_return_address() {
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&CALL_AND_RETURN);
+        cpu.jit = Some(Box::new(new_jit()));
+        cpu.next_event = u64::MAX;
+        steps_to_halt(&mut cpu);
+        cpu.halted = false;
+        cpu.rip = CODE_BASE;
+        cpu.gpr[RSP_INDEX] = STACK_TOP;
+        cpu.gpr[0] = 0;
+        cpu.jit.as_mut().unwrap().clear_jump_cache();
+        cpu.flush_tlb();
+        assert_eq!(steps_to_halt(&mut cpu), 1);
+        assert_eq!(cpu.gpr[0], 15);
+    }
+
+    /// A CPU with a JIT and `pieces` of code (address, bytes).
+    fn cpu_with_code(pieces: &[(u64, &[u8])]) -> Cpu {
+        let mut harness = Harness::new(&[HLT]);
+        for (address, code) in pieces {
+            harness.write(*address, code);
+        }
+        let mut cpu = harness.cpu;
+        cpu.jit = Some(Box::new(new_jit()));
+        cpu.next_event = u64::MAX;
+        cpu
+    }
+
+    /// Runs from `rip` to the next `hlt` with an empty stack at `stack`.
+    fn run_from(cpu: &mut Cpu, rip: u64, stack: u64) {
+        cpu.halted = false;
+        cpu.rip = rip;
+        cpu.gpr[RSP_INDEX] = stack;
+        steps_to_halt(cpu);
+    }
+
+    /// The landing takes the page base back from the callee's page: once its link is patched,
+    /// nothing else does before the continuation works out an address from it.
+    #[test]
+    fn a_return_from_another_page_goes_on_with_its_own_page_base() {
+        const CALL: u64 = SCRATCH + 0x10;
+        const CALLEE: u64 = SCRATCH + PAGE_SIZE + 0x20;
+        // call rbx; lea rax, [rip]; hlt
+        const CALL_THEN_ADDRESS: &[u8] =
+            &[0xff, 0xd3, 0x48, 0x8d, 0x05, 0x00, 0x00, 0x00, 0x00, 0xf4];
+        const RET: &[u8] = &[0xc3];
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_with_code(&[(CALL, CALL_THEN_ADDRESS), (CALLEE, RET)]);
+        cpu.gpr[RBX] = CALLEE;
+        for run in 0..3 {
+            cpu.gpr[RAX] = 0;
+            run_from(&mut cpu, CALL, STACK_TOP);
+            assert_eq!(cpu.gpr[RAX], CALL + 9, "run {run}");
+        }
+    }
+
+    /// The continuation of a call that ends its page is in a page the call says nothing about, so
+    /// the landing leaves it to the chain stub. A link would go to the same offset of the call's
+    /// own page.
+    #[test]
+    fn a_return_to_a_call_that_ended_its_page_goes_to_the_next_page() {
+        const CALLEE: u64 = SCRATCH + 0x800;
+        const NEXT_PAGE: u64 = SCRATCH + PAGE_SIZE;
+        const CALL: u64 = NEXT_PAGE - 2;
+        let _guard = serialize_jit_tests();
+        // call rbx
+        let mut cpu = cpu_with_code(&[
+            (SCRATCH, &[HLT]),
+            (CALLEE, &[0xc3]),
+            (CALL, &[0xff, 0xd3]),
+            (NEXT_PAGE, &[0x90, HLT]),
+        ]);
+        cpu.gpr[RBX] = CALLEE;
+        run_from(&mut cpu, SCRATCH, STACK_TOP);
+        for run in 0..3 {
+            run_from(&mut cpu, CALL, STACK_TOP);
+            assert_eq!(cpu.rip, NEXT_PAGE + 2, "run {run}");
+        }
+    }
+
+    /// A push onto translated code asks the block to leave, and a link to the callee that is
+    /// already patched has to leave too: the callee may be what was overwritten.
+    #[test]
+    fn a_call_whose_push_hits_code_returns_to_the_run_loop() {
+        const CALL: u64 = SCRATCH + 0x10;
+        const CALLEE: u64 = SCRATCH + 0x40;
+        const OVERWRITTEN: u64 = SCRATCH + PAGE_SIZE;
+        let _guard = serialize_jit_tests();
+        // call rel32
+        let mut cpu = cpu_with_code(&[
+            (CALL, &[0xe8, 0x2b, 0x00, 0x00, 0x00]),
+            (CALLEE, &[HLT]),
+            (OVERWRITTEN, &[HLT]),
+        ]);
+        for _ in 0..3 {
+            run_from(&mut cpu, CALL, STACK_TOP);
+            assert_eq!(cpu.rip, CALLEE + 1);
+        }
+        run_from(&mut cpu, OVERWRITTEN, STACK_TOP);
+        cpu.halted = false;
+        cpu.rip = CALL;
+        cpu.gpr[RSP_INDEX] = OVERWRITTEN + 8;
+        step_once(&mut cpu);
+        assert!(!cpu.halted, "the callee ran without a look at the request");
+        assert_eq!(cpu.rip, CALLEE);
     }
 
     /// Flushes in the middle of a recursion take the blocks the ring's landings are in with
@@ -3455,11 +3572,9 @@ mod tests {
         assert!(cpu.jit.as_ref().unwrap().stats().resets > 1);
     }
 
-    #[cfg(target_arch = "aarch64")]
     const STALE_LANDING: u64 = 0xdead_0000;
 
     /// Entries in every ring of `jit` that still lead to `STALE_LANDING`.
-    #[cfg(target_arch = "aarch64")]
     fn stale_returns(jit: &Jit) -> usize {
         let entries = jit.returns.rings.iter().flatten();
         entries
@@ -3470,7 +3585,6 @@ mod tests {
     /// The rings' landings are in blocks a flush throws away, and the code that replaces them
     /// is not the same: a flush by any handle empties every handle's rings the next time it
     /// syncs, back to entries that all lead to the chain stub.
-    #[cfg(target_arch = "aarch64")]
     #[test]
     fn a_flush_by_another_handle_empties_the_return_rings() {
         let _guard = serialize_jit_tests();
@@ -3493,15 +3607,15 @@ mod tests {
 
     /// A landing does not look at the exec TLB, so what drops translations drops the entries,
     /// in the rings that are not selected too.
-    #[cfg(target_arch = "aarch64")]
     #[test]
     fn dropping_translations_drops_the_returns_through_them() {
         const FAR: u64 = CODE_BASE + (1 << 40);
         let _guard = serialize_jit_tests();
         type Drop = fn(&mut Cpu);
-        let drops: [(Drop, usize); 5] = [
+        let drops: [(Drop, usize); 6] = [
             (|cpu| cpu.flush_tlb(), 0),
             (|cpu| cpu.flush_tlb_non_global(), 0),
+            (|cpu| cpu.write_cr3(cpu.cr3).unwrap(), 0),
             (|cpu| cpu.invlpg(CODE_BASE), RETURN_RINGS),
             // Maybe the same large leaf.
             (|cpu| cpu.invlpg(CODE_BASE + 5 * PAGE_SIZE), RETURN_RINGS),
@@ -3528,7 +3642,6 @@ mod tests {
 
     /// Each privilege's calls are its own: a page user code calls from may not be executable by
     /// the supervisor, which would find out only at the TLB check a landing leaves out.
-    #[cfg(target_arch = "aarch64")]
     #[test]
     fn the_privilege_level_and_the_shadow_stack_pick_the_return_ring() {
         let _guard = serialize_jit_tests();
@@ -3550,7 +3663,6 @@ mod tests {
 
     /// A landing leads to blocks of its own code tag, so a tag bit either has rings of its own or
     /// empties them, also one that means nothing yet, and so does another vCPU's turn.
-    #[cfg(target_arch = "aarch64")]
     #[test]
     fn no_return_ring_outlives_a_change_of_code_tag_or_of_vcpu() {
         let _guard = serialize_jit_tests();
