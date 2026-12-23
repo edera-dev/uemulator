@@ -454,6 +454,7 @@ mod legacy_paging {
                                         AccessKind::Read => "read",
                                         AccessKind::Write => "write",
                                         AccessKind::Exec => "exec",
+                                        AccessKind::ShadowStackStore => "shadow-stack store",
                                     }
                                 );
                                 if denied {

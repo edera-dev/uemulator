@@ -875,14 +875,14 @@ pub(crate) struct Cpu {
     /// One-instruction interrupt inhibit after `mov ss` and after an `sti` that turned IF on.
     /// `run` clears it right after `before_step` has consulted it.
     pub interrupt_shadow: bool,
-    /// Where the `int n`, `int3` or `into` being delivered starts. Those advance `rip` past
+    /// The `int n`, `int3` or `into` being delivered. Those advance `rip` past
     /// themselves before delivery, since that is the return address the handler gets; a fault
     /// while delivering one is reported at the instruction instead (SDM 3A 6.12.1.1), which
     /// `deliver_chain` puts back from here. Windows' HAL depends on it: its #GP handler emulates
     /// `int n` in virtual-8086 mode by reading the opcode at the saved EIP. Set and consumed
     /// within one instruction, so not saved.
     #[snapshot(skip)]
-    pub software_interrupt_start: Option<u64>,
+    pub software_interrupt: Option<exception::SoftwareInterrupt>,
     /// `devices_waiting`'s last answer, with the `DevHandle::unlocked_acquisitions` it holds
     /// for: until some code takes the devices again it is still true.
     #[snapshot(skip)]
@@ -1398,7 +1398,7 @@ impl Cpu {
             st: [[0; 10]; 8],
             halted: false,
             interrupt_shadow: false,
-            software_interrupt_start: None,
+            software_interrupt: None,
             devices_waiting_as_of: None,
             ram,
             tlb: empty_tlb(),

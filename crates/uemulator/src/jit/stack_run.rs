@@ -1,5 +1,6 @@
-//! Runs of stack accesses the native generators lower behind one TLB probe
-//! (`Gen::stack_run`): which instructions belong to one, and the bytes it covers.
+//! Runs of stack accesses the generators lower behind one TLB probe (`Gen::stack_run` in `emit.rs`
+//! and `emit_x64.rs`, `emit_wasm::Gen::translation_slot`): which instructions belong to one, and
+//! the bytes it covers.
 
 use super::blocks::RegionPlan;
 use super::lower::{self, ALU_ADC, ALU_CMP, ALU_SBB, has_segment_base};
@@ -155,6 +156,7 @@ fn computes(insn: &Insn) -> Option<Option<u8>> {
 
 /// Whether a `StackStep::Compute` instruction may read or write `register`, going by every field
 /// that could name it (a high-byte register counts as the one it is part of).
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(super) fn mentions(insn: &Insn, register: u8) -> bool {
     [
         insn.reg,

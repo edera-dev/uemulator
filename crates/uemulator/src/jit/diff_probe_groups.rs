@@ -350,8 +350,129 @@ fn a_misaligned_operand_that_mm_allows_leaves_the_alignment_unknown() {
         &TWO_OPERANDS_THEN_AN_ALIGNED_STORE,
     ] {
         for offset in [0x400, 0x401, 0x408, 0xfc8, 0xfe8] {
-            check_body_with(body, RW_AFTER_READ_ONLY + offset, |harness| {
-                harness.cpu.mxcsr |= MXCSR_MISALIGNED;
+            for ram_offset in [0, 8] {
+                check_body_with(body, RW_AFTER_READ_ONLY + offset, |harness| {
+                    harness.cpu.mxcsr |= MXCSR_MISALIGNED;
+                    harness.place_ram_at_page_offset(ram_offset);
+                });
+            }
+        }
+    }
+}
+
+// The allocator need not align guest RAM to a page: what an address is a multiple of and how far
+// it is from the end of its page are the guest address's, never the host's.
+
+const RAM_PAGE_OFFSETS: [usize; 4] = [0, 8, 16, 32];
+/// Aligned operands of a group, for an rsi that is a multiple of 16.
+const ALIGNED_OPERANDS: [&[u8]; 6] = [
+    &AN_OPERAND_THEN_ALIGNED_MOVES,
+    &AN_OPERAND_AMONG_SCALARS,
+    // mov rax,[rsi+8]; movaps xmm0,[rsi+16]; movaps [rsi+32],xmm0; paddd xmm0,[rsi+48]
+    &[
+        0x48, 0x8b, 0x46, 0x08, 0x0f, 0x28, 0x46, 0x10, 0x0f, 0x29, 0x46, 0x20, 0x66, 0x0f, 0xfe,
+        0x46, 0x30,
+    ],
+    // mov rbx,rsi; movaps xmm0,[rbx+16]; movaps xmm1,[rbx+32]; movaps [rbx+48],xmm0
+    &[
+        0x48, 0x89, 0xf3, 0x0f, 0x28, 0x43, 0x10, 0x0f, 0x28, 0x4b, 0x20, 0x0f, 0x29, 0x43, 0x30,
+    ],
+    // mov ecx,16; movaps xmm0,[rsi+rcx]; movaps [rsi+rcx+16],xmm0; paddd xmm1,[rsi+rcx+32]
+    &[
+        0xb9, 0x10, 0x00, 0x00, 0x00, 0x0f, 0x28, 0x04, 0x0e, 0x0f, 0x29, 0x44, 0x0e, 0x10, 0x66,
+        0x0f, 0xfe, 0x4c, 0x0e, 0x20,
+    ],
+    // mov ecx,8; movaps xmm0,[rsi+rcx+8]; movaps [rsi+rcx+24],xmm0; mov rax,[rsi+rcx+32]
+    &[
+        0xb9, 0x08, 0x00, 0x00, 0x00, 0x0f, 0x28, 0x44, 0x0e, 0x08, 0x0f, 0x29, 0x44, 0x0e, 0x18,
+        0x48, 0x8b, 0x44, 0x0e, 0x20,
+    ],
+];
+
+#[test]
+fn aligned_operands_of_a_group_fault_alike_wherever_the_ram_is() {
+    for body in ALIGNED_OPERANDS {
+        for offset in [0x400, 0x401, 0x408, 0xfc8] {
+            for ram_offset in RAM_PAGE_OFFSETS {
+                check_body_with(body, RW_AFTER_READ_ONLY + offset, |harness| {
+                    harness.place_ram_at_page_offset(ram_offset);
+                });
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
+#[test]
+fn aligned_operands_of_a_group_stay_in_generated_code_wherever_the_ram_is() {
+    use super::helpers::SLOW_ACCESSES;
+    const ITERATIONS: u64 = 1000;
+    const FIRST_TOUCHES: u64 = 8;
+    const R9: usize = 9;
+    for body in ALIGNED_OPERANDS {
+        // dec r9d; jnz to the start
+        let mut code = [body, &[0x41, 0xff, 0xc9, 0x75]].concat();
+        code.extend([(-(code.len() as i64 + 1)) as u8, HLT]);
+        for ram_offset in RAM_PAGE_OFFSETS {
+            let mut harness = Harness::new(&code);
+            layout_setup(&mut harness);
+            harness.cpu.cr4 |= CR4_OSFXSR;
+            harness.cpu.gpr[RSI] = WARM_ADDRESS;
+            harness.cpu.gpr[R9] = ITERATIONS;
+            harness.place_ram_at_page_offset(ram_offset);
+            if !harness.enable_jit() {
+                return;
+            }
+            SLOW_ACCESSES.set(0);
+            harness.run_to_halt();
+            let in_rust = SLOW_ACCESSES.get();
+            assert!(
+                in_rust <= FIRST_TOUCHES,
+                "{body:02x?}, RAM {ram_offset} bytes into a page: {in_rust} accesses and \
+                 instructions left generated code in {ITERATIONS} iterations"
+            );
+        }
+    }
+}
+
+#[test]
+fn rep_strings_stop_at_the_end_of_the_guest_page_wherever_the_ram_is() {
+    for body in [
+        // mov rdi,rsi; mov ecx,32; rep stosb
+        &[0x48, 0x89, 0xf7, 0xb9, 0x20, 0x00, 0x00, 0x00, 0xf3, 0xaa][..],
+        // mov rdi,r15; mov ecx,32; rep movsb
+        &[0x4c, 0x89, 0xff, 0xb9, 0x20, 0x00, 0x00, 0x00, 0xf3, 0xa4],
+    ] {
+        for page in LAYOUT_PAGES {
+            for offset in [0xfe0, 0xfe8, 0xff0, 0xff8] {
+                for ram_offset in RAM_PAGE_OFFSETS {
+                    check_body_with(body, page + offset, |harness| {
+                        harness.place_ram_at_page_offset(ram_offset);
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// The host's 16-byte atomics fault on the RAM that is 8 bytes off.
+#[test]
+fn locked_instructions_match_wherever_the_ram_is() {
+    // lock add [rsi],rax; lock cmpxchg16b [rsi]; xchg [rsi+8],rdx
+    let body = [
+        0xf0, 0x48, 0x01, 0x06, 0xf0, 0x48, 0x0f, 0xc7, 0x0e, 0x48, 0x87, 0x56, 0x08,
+    ];
+    for offset in [0x400, 0x408, 0xff0] {
+        for ram_offset in RAM_PAGE_OFFSETS {
+            check_body_with(&body, RW_AFTER_READ_ONLY + offset, |harness| {
+                harness.place_ram_at_page_offset(ram_offset);
             });
         }
     }

@@ -169,7 +169,9 @@ typedef struct {
 } ua_config;
 
 // Builds a machine; it does not run until ua_start. The buffers are copied. On failure returns
-// NULL and writes a NUL-terminated message into `error` (truncated to `error_capacity`).
+// NULL and writes a NUL-terminated message into `error` (truncated to `error_capacity`). It fails
+// at once if another machine, in this process or not, has one of the writable disks: ua_destroy
+// lets go of them.
 ua_machine *ua_create(const ua_config *config, ua_output_fn output, ua_exit_fn exit, void *context,
                       char *error, size_t error_capacity);
 // 1 if the machine runs generated code, 0 if it interprets: UA_OPTION_JIT asks for the JIT, and a

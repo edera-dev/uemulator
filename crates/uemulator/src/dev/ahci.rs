@@ -693,6 +693,9 @@ impl Port {
                 ..TaskFile::ok()
             }),
             CMD_EXECUTE_DIAGNOSTIC => Ending::Register(TaskFile::signature(drive.signature())),
+            CMD_SET_FEATURES if fis[3] == FEATURE_DISABLE_WRITE_CACHE => {
+                Ending::Register(TaskFile::abort())
+            }
             CMD_RECALIBRATE_FIRST..=CMD_RECALIBRATE_LAST
             | CMD_SEEK
             | CMD_INITIALIZE_DEVICE_PARAMETERS

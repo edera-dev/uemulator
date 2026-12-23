@@ -287,6 +287,24 @@ fn dma_writes_and_reads_scatter_over_several_prds() {
 }
 
 #[test]
+fn turning_the_write_cache_off_is_refused_and_other_features_are_set() {
+    const SET_TRANSFER_MODE: u8 = 0x03;
+    for (feature, refused) in [
+        (FEATURE_DISABLE_WRITE_CACHE, true),
+        (SET_TRANSFER_MODE, false),
+    ] {
+        let mut rig = Rig::new();
+        rig.start(DISK_PORT);
+        let mut fis = command_fis(CMD_SET_FEATURES, 0, 0);
+        fis[3] = feature;
+        rig.prepare(DISK_PORT, 0, fis, None, &[]);
+        rig.issue(DISK_PORT, 0);
+        let status = rig.read_port(DISK_PORT, PORT_TFD);
+        assert_eq!(status & STATUS_ERR as u32 != 0, refused);
+    }
+}
+
+#[test]
 fn a_read_past_the_disk_fails_and_halts_the_port_until_it_is_stopped() {
     let mut rig = Rig::new();
     rig.start(DISK_PORT);

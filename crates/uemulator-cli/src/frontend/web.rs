@@ -330,6 +330,10 @@ fn route(request: &Request, allowed: &AllowedHosts) -> Route {
     }
 }
 
+/// The page passes keys and clicks to the guest, so no other site may put it in a frame and have
+/// the user type into it unawares.
+const NO_FRAMING: &str = "X-Frame-Options: DENY";
+
 fn write_response(
     stream: &mut impl Write,
     status: &str,
@@ -339,7 +343,7 @@ fn write_response(
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+         Cache-Control: no-store\r\n{NO_FRAMING}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)?;

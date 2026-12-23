@@ -9196,7 +9196,8 @@ impl<'a> Gen<'a> {
     /// cmpxchg16b: rdx:rax against the 16 aligned bytes; equal, they become rcx:rbx and ZF is
     /// set, else rdx:rax takes them and ZF is clear (the only flag that changes, so the flags
     /// are materialized first). Exclusive pair accesses with threads, as `memory_rmw`; a
-    /// misaligned operand (#GP) and a TLB miss go to the interpreter.
+    /// misaligned operand (#GP) and a TLB miss go to the interpreter, and so does one that only
+    /// host memory has misaligned.
     fn cmpxchg16b(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) -> bool {
         const OPERAND_BYTES: u8 = 16;
         // The guest registers are read straight from their pinned host registers.
@@ -9214,6 +9215,11 @@ impl<'a> Gen<'a> {
         self.asm.cbnz(SCRATCH_A, slow, true);
         self.tlb_probe(OPERAND_BYTES, TLB_TAG_WRITE_OFFSET, slow);
         self.asm.add(host, ADDRESS, host, true);
+        if self.ordered_memory {
+            // Guest RAM may start 8 bytes off, where the host's atomics fault.
+            self.and_constant(SCRATCH_A, host, OPERAND_BYTES as u64 - 1);
+            self.asm.cbnz(SCRATCH_A, slow, true);
+        }
         if self.ordered_memory && self.lse {
             self.cmpxchg16b_lse(host);
             self.asm.bind(resume);
@@ -15534,6 +15540,7 @@ mod tests {
     //! against a model of both flag definitions), the constant-mask fallback, and small decoders.
 
     use super::*;
+    use crate::cpu::SEG_FS;
     use crate::cpu::decode::NO_SEG;
     use crate::cpu::flags::{self, CF, OF, PF, SF, ZF};
     use crate::sys::ExecMem;
@@ -16040,7 +16047,7 @@ mod tests {
         for seg in [0u8, 1, 2, 3, NO_SEG] {
             assert!(!has_segment_base(&insn_with(0, 0, seg)), "seg {seg}");
         }
-        assert!(has_segment_base(&insn_with(0, 0, crate::cpu::SEG_FS as u8)));
+        assert!(has_segment_base(&insn_with(0, 0, SEG_FS as u8)));
         assert!(has_segment_base(&insn_with(0, 0, SEG_GS as u8)));
     }
 

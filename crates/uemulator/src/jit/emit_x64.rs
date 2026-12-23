@@ -978,7 +978,7 @@ struct Translation {
     /// The probe was a store's. A load's does not see read-only pages, code pages and pages
     /// the dirty log watches, all of which a store must miss.
     writable: bool,
-    /// What `key + low` was found to be a multiple of.
+    /// What `key + low`, the guest address, was found to be a multiple of.
     alignment: i32,
     /// What is left of `probe_groups::Group::reuse`, to pick which one to give up.
     expected_uses: u32,
@@ -2333,9 +2333,14 @@ impl<'a> Gen<'a> {
 
     /// The host register that holds guest register `reg`: its own, or `ADDR`, loaded with it.
     fn address_in_register(&mut self, reg: u8) -> u8 {
+        self.guest_register(reg, ADDR)
+    }
+
+    /// The host register that holds guest register `reg`: its own, or `spare`, loaded with it.
+    fn guest_register(&mut self, reg: u8, spare: u8) -> u8 {
         pinned_host(reg).unwrap_or_else(|| {
-            self.ld_gpr(ADDR, reg);
-            ADDR
+            self.ld_gpr(spare, reg);
+            spare
         })
     }
 
@@ -2394,16 +2399,10 @@ impl<'a> Gen<'a> {
             if let Some((translation, offset)) = self.translated_operand(address, size, kind, slow)
             {
                 let known = self.translations[translation].map_or(1, |held| held.alignment);
-                if offset % alignment != 0 {
-                    self.a.lea(ADDR, mem(ADDR, offset));
-                    self.a.test_ri(ADDR, alignment - 1, false);
-                    self.a.jcc(NE, slow);
-                    return mem(ADDR, 0);
-                }
-                if known < alignment {
-                    self.a.test_ri(ADDR, alignment - 1, false);
-                    self.a.jcc(NE, slow);
-                    if let Some(held) = &mut self.translations[translation] {
+                let whole = offset % alignment == 0;
+                if !whole || known < alignment {
+                    self.require_alignment(address, alignment, slow);
+                    if whole && let Some(held) = &mut self.translations[translation] {
                         held.alignment = alignment;
                     }
                 } else if let Some(access) = self.unmerged_accesses.last_mut() {
@@ -2419,6 +2418,53 @@ impl<'a> Gen<'a> {
         }
         self.host_probe(size, kind, slow);
         mem(ADDR, 0)
+    }
+
+    /// Jumps to `slow` unless `address` is a multiple of `alignment`, a power of two up to a zmm
+    /// register's size. It has to be the guest address: the allocator aligns guest RAM to 16 bytes
+    /// or less, so the host address has neither its low bits nor its offset in the page. Clobbers
+    /// `SCRATCH_A`, `SCRATCH_C` and the host flags.
+    fn require_alignment(&mut self, address: GuestAddress, alignment: i32, slow: Label) {
+        let low_bits = alignment - 1;
+        let displacement = address.displacement as i32 & low_bits;
+        let (base, index) = match address.key {
+            // The block's page is aligned to more than any operand.
+            AddressKey::Page
+            | AddressKey::Registers {
+                base: None,
+                index: None,
+            } => {
+                if displacement != 0 {
+                    self.a.jmp(slow);
+                }
+                return;
+            }
+            AddressKey::Registers { base, index } => (base, index),
+        };
+        self.live = false;
+        let outer = self.a.enter_role(Role::Address);
+        let base = base.map(|base| self.guest_register(base, SCRATCH_C));
+        let sum = match (base, index) {
+            (Some(base), None) if displacement == 0 => base,
+            (Some(base), None) => {
+                self.a.lea(SCRATCH_C, mem(base, displacement));
+                SCRATCH_C
+            }
+            (base, Some((index, scale))) => {
+                let index = self.guest_register(index, SCRATCH_A);
+                let base = base.unwrap_or_else(|| {
+                    self.a.mov_imm(SCRATCH_C, 0);
+                    SCRATCH_C
+                });
+                self.a
+                    .lea(SCRATCH_C, mem_idx(base, index, scale, displacement));
+                SCRATCH_C
+            }
+            (None, None) => unreachable!("decided above"),
+        };
+        self.a.test_ri(sum, low_bits, false);
+        self.a.jcc(NE, slow);
+        self.a.leave_role(outer);
     }
 
     /// An access through a translation held or made here: its slot, and the operand's offset from
@@ -2796,9 +2842,7 @@ impl<'a> Gen<'a> {
             let host = self.tlb_probe(address, access.size, access.kind, access.slow);
             self.a.lea(ADDR, host.plus(-access.offset));
             if access.assumed_alignment > 1 {
-                // The offset is a multiple too.
-                self.a.test_ri(ADDR, access.assumed_alignment - 1, false);
-                self.a.jcc(NE, access.slow);
+                self.require_alignment(access.address, access.assumed_alignment, access.slow);
             }
             self.a.jmp(access.resume);
         }
@@ -2820,8 +2864,8 @@ impl<'a> Gen<'a> {
 
     /// `tlb_probe` of the address in `ADDR` that makes it the host pointer. For lowerings that
     /// need `SCRATCH_A` or every register they can get, and have an `exec_fallback` for `slow`:
-    /// the guest address is gone afterwards. The host pointer has the guest address's offset in
-    /// its page.
+    /// the guest address is gone afterwards, and with it the operand's offset in its page and its
+    /// alignment, which the host pointer does not have (`require_alignment`).
     fn host_probe(&mut self, size: u8, kind: i32, slow: Label) {
         let outer = self.a.enter_role(Role::Probe);
         let entry = self.tlb_entry(LinearAddress::COMPUTED, size as i32, kind, slow);
@@ -4177,14 +4221,14 @@ impl<'a> Gen<'a> {
         self.a.jcc(NE, slow);
         // The room left in each page, in bytes, then in whole elements: rcx must fit.
         self.read_reg(ADDR, GUEST_RDI, false, 8);
+        self.page_room(room);
         self.host_probe(1, TLB_TAG_WRITE, slow);
         self.a.st(mem(RSP, REP_DESTINATION_SLOT), ADDR, 8);
-        self.page_room(room);
         if copies {
             self.read_reg(ADDR, GUEST_RSI, false, 8);
+            self.page_room(elements);
             self.host_probe(1, TLB_TAG_READ, slow);
             self.a.mov_rr(source, ADDR, true);
-            self.page_room(elements);
             self.a.alu_rr(CMP, elements, room, true);
             self.a.cmov_rr(B, room, elements, true);
         }
@@ -4228,7 +4272,7 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
-    /// The bytes from `ADDR` to the end of its page, into `dst`.
+    /// The bytes from the guest address in `ADDR` to the end of its page, into `dst`.
     fn page_room(&mut self, dst: u8) {
         const PAGE_BYTES: u64 = 1 << PAGE_SHIFT;
         self.a.mov_rr(SCRATCH_C, ADDR, true);
@@ -4585,7 +4629,8 @@ impl<'a> Gen<'a> {
     /// cmpxchg16b: rdx:rax against the 16 aligned bytes; equal, they become rcx:rbx and ZF is
     /// set, else rdx:rax takes them and ZF is clear (the only flag that changes, so the flags
     /// are materialized first). The host's own `lock cmpxchg16b` on the host address; a
-    /// misaligned operand (#GP) and a TLB miss go to the interpreter. The host instruction
+    /// misaligned operand (#GP) and a TLB miss go to the interpreter, and so does an aligned one
+    /// that is not in host memory, where the instruction would fault. The host instruction
     /// takes the new low half in rbx, which is `CPU`: the pointer waits in `SCRATCH_D` meanwhile,
     /// and nothing between the two moves may use `CPU`.
     fn cmpxchg16b(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
@@ -4597,6 +4642,8 @@ impl<'a> Gen<'a> {
         self.a.test_ri(ADDR, CMPXCHG16B_BYTES as i32 - 1, true);
         self.a.jcc(NE, slow);
         self.host_probe(CMPXCHG16B_BYTES, TLB_TAG_WRITE, slow);
+        self.a.test_ri(ADDR, CMPXCHG16B_BYTES as i32 - 1, false);
+        self.a.jcc(NE, slow);
         self.a.mov_rr(host, ADDR, true);
         self.ld_gpr(RAX, GUEST_RAX);
         self.ld_gpr(RDX, GUEST_RDX);

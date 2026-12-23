@@ -268,8 +268,13 @@ final class WebKitEngine: NSObject, MachineEngine {
     // and lose whatever the guest wrote since its last flush. The UI sees Stopped immediately; the
     // page goes when the worker says it exited, or after `drainTimeout`.
     func stop() {
+        let waiting = startAfterDrain != nil
         startAfterDrain = nil
-        guard active else { return }
+        guard active else {
+            // A start that waited for the last machine: the UI shows it as starting.
+            if waiting { onState?(.stopped("Stopped")) }
+            return
+        }
         active = false
         pendingBoot = nil
         reconnectTimer?.invalidate()

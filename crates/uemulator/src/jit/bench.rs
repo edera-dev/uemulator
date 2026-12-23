@@ -268,6 +268,14 @@ const REP_STOS_PAGE_LOOP: &[u8] = &[
     0xaa, 0x4c, 0x89, 0xc1, 0x48, 0x83, 0xc3, 0x01, 0x48, 0xff, 0xc9, 0x75, 0xe3, 0xf4,
 ];
 
+// 192 bytes across a page boundary, which the inline loop leaves to `string_op`:
+// 1: lea rdi, [rsi + 0xfa0]; mov r8, rcx; mov ecx, 24; rep stosq; mov rcx, r8; add rbx, 1
+// dec rcx; jnz 1b; hlt
+const REP_STOS_CROSSING_LOOP: &[u8] = &[
+    0x48, 0x8d, 0xbe, 0xa0, 0x0f, 0x00, 0x00, 0x49, 0x89, 0xc8, 0xb9, 0x18, 0x00, 0x00, 0x00, 0xf3,
+    0x48, 0xab, 0x4c, 0x89, 0xc1, 0x48, 0x83, 0xc3, 0x01, 0x48, 0xff, 0xc9, 0x75, 0xe2, 0xf4,
+];
+
 // Whole-page copies: 1: mov r9, rsi; lea rdi, [rsi + 0x2000]; mov r8, rcx; mov ecx, 4096
 // rep movsb; mov rsi, r9; mov rcx, r8; add rbx, 1; dec rcx; jnz 1b; hlt
 const REP_MOVS_PAGE_LOOP: &[u8] = &[
@@ -554,6 +562,16 @@ fn locked_ordered_loop() {
 #[ignore]
 fn rep_stos_page_loop() {
     bench("rep-stos-4k", REP_STOS_PAGE_LOOP, TIMED_ITERATIONS / 100);
+}
+
+#[test]
+#[ignore]
+fn rep_stos_crossing_loop() {
+    bench(
+        "rep-stos-cross",
+        REP_STOS_CROSSING_LOOP,
+        TIMED_ITERATIONS / 4,
+    );
 }
 
 #[test]
