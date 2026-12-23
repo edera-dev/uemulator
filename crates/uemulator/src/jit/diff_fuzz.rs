@@ -30,7 +30,7 @@ use crate::cpu::flags::{AC, ARITH, DF};
 use crate::cpu::legacy_support::{enter_protected32, enter_ring3};
 use crate::cpu::test_support::{FOUR_MIB, LegacyTables, PTE_P, PTE_U, PTE_W};
 use crate::cpu::xsave::{XCR0_AVX512, XCR0_SUPPORTED};
-use crate::cpu::{SEG_FS, SEG_GS};
+use crate::cpu::{SEG_FS, SEG_GS, Seg};
 use crate::testkit::*;
 use std::collections::VecDeque;
 
@@ -100,6 +100,8 @@ const VECTOR_DEBUG: u8 = 1;
 
 const ROUNDS: u64 = 12;
 const ROUND_BUDGET: u64 = 1500;
+/// How often a round starts its program again with `Config::repeats`.
+const REPEATS: u32 = 8;
 /// Stops of one round, after which it is over whatever is left of the budget.
 const MAX_STOPS: usize = 40;
 
@@ -153,11 +155,15 @@ struct Config {
     transparent: bool,
     /// `system` programs also return and call with the frames of `system::far_transfer`.
     far_transfers: bool,
+    /// Runs the program over and over in a round, with nothing flushed or rewritten in between,
+    /// at the addresses whose mapping it changes: what the JIT remembers of where jumps led is
+    /// still there when it goes stale. A store to code, or a flush, would have emptied it.
+    repeats: bool,
 }
 
 /// A (configuration, seed) names a program in reports: add configurations at the end, and draw
 /// nothing more from the random numbers of the ones there are.
-const CONFIGS: [Config; 44] = {
+const CONFIGS: [Config; 48] = {
     const PLAIN: Config = Config {
         legacy: false,
         smap: false,
@@ -178,6 +184,7 @@ const CONFIGS: [Config; 44] = {
         guest: false,
         transparent: false,
         far_transfers: false,
+        repeats: false,
     };
     [
         PLAIN,
@@ -449,6 +456,38 @@ const CONFIGS: [Config; 44] = {
             shapes: true,
             vectors: true,
             far_transfers: true,
+            ..PLAIN
+        },
+        Config {
+            repeats: true,
+            system: true,
+            shapes: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            repeats: true,
+            system: true,
+            shapes: true,
+            vectors: true,
+            far_transfers: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            repeats: true,
+            system: true,
+            shapes: true,
+            user: true,
+            guest: true,
+            transparent: true,
+            ..PLAIN
+        },
+        Config {
+            repeats: true,
+            system: true,
+            user: true,
+            guest: true,
             ..PLAIN
         },
     ]
@@ -1854,6 +1893,17 @@ impl Generator<'_> {
         let ahead = |generator: &mut Self, reach: u64| {
             (index + 1 + generator.rng.below(reach) as usize).min(end)
         };
+        if self.config.repeats && self.chance(12) {
+            return Item::Indirect {
+                target: if index < functions[0] {
+                    *self.rng.pick(functions)
+                } else {
+                    ahead(self, 6)
+                },
+                register: *self.rng.pick(&[0, 1, 2, 3, 6, 7]),
+                call: index < functions[0],
+            };
+        }
         if self.config.system && self.chance(14) {
             let target = ahead(self, 6);
             return self.system_item(target);
@@ -1903,7 +1953,7 @@ impl Generator<'_> {
             25 | 26 => Item::Raw(self.patchable()),
             // Few: a patch in a loop makes the JIT translate and link everything again each time
             // round, which is most of the run time.
-            27 if self.chance(40) => Item::Patch {
+            27 if self.chance(if self.config.repeats { 5 } else { 40 }) => Item::Patch {
                 // `program` picks one.
                 target: 0,
                 value: self.rng.next() as u32,
@@ -2057,6 +2107,8 @@ struct Machine {
     page_tables: u64,
     /// The descriptor tables and handlers of `system.rs`, for every round.
     system_image: Vec<u8>,
+    /// CS and SS of CPL 0 and 3, for `start_again`.
+    privileges: [(Seg, Seg); 2],
     /// The end of the last `int n` or `int3` delivered.
     after_interrupt: u64,
     /// The window page that the instruction bytes of an exit reached into, this round
@@ -2089,6 +2141,7 @@ impl Machine {
             table,
             page_tables,
             system_image: Vec::new(),
+            privileges: Default::default(),
             after_interrupt: 0,
             read_ahead: Vec::new(),
         };
@@ -2612,7 +2665,7 @@ impl Lockstep {
                 machine.harness.cpu.flush_tlb();
             }
         }
-        let code_base = if rng.below(3) == 0 {
+        let code_base = if rng.below(3) == 0 || config.repeats {
             CODE_ALIAS + (slot_address - CODE_AREA)
         } else {
             slot_address
@@ -2624,7 +2677,13 @@ impl Lockstep {
         // For a program that runs off its end (a reduced one may).
         code.extend([HLT; TRAILING_HALTS]);
         let twin = config.system.then(|| {
-            let (mut twin, _) = program.twin(plan.seed).assemble(base);
+            // The same one every round with `Config::repeats`, or writing it would drop its blocks.
+            let seed = if config.repeats {
+                slot_address
+            } else {
+                plan.seed
+            };
+            let (mut twin, _) = program.twin(seed).assemble(base);
             twin.extend([HLT; TRAILING_HALTS]);
             twin
         });
@@ -2647,6 +2706,8 @@ impl Lockstep {
             String::new()
         };
         self.coverage.rounds += 1;
+        let first_registers = self.interpreter.harness.cpu.gpr;
+        let mut repeats = if config.repeats { REPEATS } else { 0 };
         let begin = self.interpreter.harness.cpu.icount;
         for _ in 0..MAX_STOPS {
             let used = self.interpreter.harness.cpu.icount - begin;
@@ -2749,6 +2810,13 @@ impl Lockstep {
                         break;
                     }
                 }
+                Stop::Halted if repeats > 0 => {
+                    repeats -= 1;
+                    let user = config.user && rng.below(2) == 0;
+                    for machine in self.both() {
+                        machine.start_again(base, first_registers, user);
+                    }
+                }
                 Stop::Halted | Stop::Exit(_) => break,
                 Stop::Fault {
                     vector,
@@ -2805,6 +2873,13 @@ impl Lockstep {
                                 {
                                     return end;
                                 }
+                            }
+                        }
+                        _ if repeats > 0 => {
+                            repeats -= 1;
+                            let user = config.user && rng.below(2) == 0;
+                            for machine in self.both() {
+                                machine.start_again(base, first_registers, user);
                             }
                         }
                         _ => break,
@@ -3084,6 +3159,8 @@ fuzz_tests! {
     programs_with_interrupts_in_a_guest_at_both_privileges => 38,
     programs_with_interrupts_that_must_not_notice_a_hypervisor => 40,
     memory_programs_with_shadow_stacks_that_must_not_notice_a_hypervisor => 41,
+    repeated_programs_with_remapped_code_at_both_privileges => 44,
+    repeated_programs_that_must_not_notice_a_hypervisor => 46,
 }
 
 #[test]
