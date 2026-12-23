@@ -36,6 +36,17 @@ const PER_CPU: u64 = 4 * PAGE;
 const WINDOW_TABLE_PAGE: u64 = 5 * PAGE;
 const ALIAS_TABLE_PAGE: u64 = 6 * PAGE;
 
+/// Every page behind an event's delivery and a program's way through it.
+pub(super) const SYSTEM_PAGES: [u64; 7] = [
+    SYSTEM_PHYS,
+    SYSTEM_PHYS + GATES,
+    SYSTEM_PHYS + HANDLERS,
+    SYSTEM_PHYS + 3 * PAGE,
+    SYSTEM_PHYS + PER_CPU,
+    SYSTEM_TABLE,
+    ALIAS_TABLE,
+];
+
 /// The descriptor tables, task state and handlers. Only a wild store or stack changes them.
 const FIXED_BYTES: u64 = 3 * PAGE;
 /// The rest: stacks and `PER_CPU`.
@@ -292,9 +303,16 @@ impl Machine {
         ]
     }
 
+    /// Delivers a fault the program ran into; `Some` ends the run.
+    pub(super) fn fault(&mut self, vector: u8, error_code: Option<u32>) -> Option<String> {
+        let exit = self.harness.cpu.deliver_event(vector, error_code, false);
+        exit.map(|reason| format!("{reason:?}"))
+    }
+
     /// Delivers the interrupt or `int n` with this vector; `Some` ends the run.
     pub(super) fn interrupt(&mut self, vector: u8, software: bool) -> Option<String> {
         let cpu = &mut self.harness.cpu;
+        self.after_interrupt = cpu.rip;
         let exit = if software {
             cpu.deliver_event(vector, None, true)
         } else {

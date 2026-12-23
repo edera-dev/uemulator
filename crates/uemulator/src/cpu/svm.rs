@@ -2564,12 +2564,28 @@ pub(crate) mod fuzz_support {
     /// The instructions `Cpu::enter_guest_as_it_is` intercepts, all with a `next_rip`.
     const INTERCEPTS: u32 =
         INTERCEPT_RDTSC | INTERCEPT_PUSHF | INTERCEPT_POPF | INTERCEPT_CPUID | INTERCEPT_PAUSE;
+    /// Those of SVM itself, which code that changed itself can come to have.
+    const SVM_INTERCEPTS: u32 = INTERCEPT_VMRUN
+        | INTERCEPT_VMMCALL
+        | INTERCEPT_VMLOAD
+        | INTERCEPT_VMSAVE
+        | INTERCEPT_STGI
+        | INTERCEPT_CLGI
+        | INTERCEPT_SKINIT;
+    /// In `VMCB_INTERCEPT5`, the upper half of the same quadword.
+    const BROADCAST_INTERCEPTS: u32 = INTERCEPT_INVLPGB | INTERCEPT_TLBSYNC;
 
     impl Cpu {
         /// Goes on as a guest of the VMCB at `vmcb`, in the state the CPU is in, under the nested
-        /// tables at `nested_cr3`. After its #VMEXIT the host is at `host_rip`, with the same state
-        /// otherwise, at CPL 0.
-        pub(crate) fn enter_guest_as_it_is(&mut self, vmcb: u64, nested_cr3: u64, host_rip: u64) {
+        /// tables at `nested_cr3`, with `INTERCEPTS` or only what SVM's own instructions need. After its #VMEXIT the host is at
+        /// `host_rip`, with the same state otherwise, at CPL 0.
+        pub(crate) fn enter_guest_as_it_is(
+            &mut self,
+            vmcb: u64,
+            nested_cr3: u64,
+            intercepts: bool,
+            host_rip: u64,
+        ) {
             for (offset, index) in [
                 (SAVE_ES, SEG_ES),
                 (SAVE_CS, SEG_CS),
@@ -2601,18 +2617,35 @@ pub(crate) mod fuzz_support {
                 (SAVE_G_PAT, self.pat),
                 (VMCB_NP_ENABLE, NP_ENABLE),
                 (VMCB_N_CR3, nested_cr3),
-                (VMCB_INTERCEPT3, INTERCEPTS as u64),
-                (VMCB_INTERCEPT4, INTERCEPT_VMRUN as u64),
+                (
+                    VMCB_INTERCEPT3,
+                    if intercepts {
+                        INTERCEPTS as u64
+                    } else {
+                        INTERCEPT_INVLPGA as u64
+                    },
+                ),
+                (
+                    VMCB_INTERCEPT4,
+                    if intercepts {
+                        INTERCEPT_VMRUN as u64
+                    } else {
+                        SVM_INTERCEPTS as u64 | (BROADCAST_INTERCEPTS as u64) << 32
+                    },
+                ),
                 (VMCB_ASID, 1),
+                (VMCB_EVENTINJ, 0),
             ] {
                 self.vmcb_write(vmcb, offset, 8, value);
             }
             self.vmcb_write(vmcb, SAVE_CPL, 1, self.cpl as u64);
             self.set_cpl(0);
-            self.enter_guest_again(vmcb, true, host_rip);
+            assert!(self.enter_guest_again(vmcb, true, host_rip));
         }
 
-        pub(crate) fn enter_guest_again(&mut self, vmcb: u64, flush: bool, host_rip: u64) {
+        /// False if the event it injects shut the guest down. The guest may also be out again,
+        /// with the exit of that delivery.
+        pub(crate) fn enter_guest_again(&mut self, vmcb: u64, flush: bool, host_rip: u64) -> bool {
             let control = if flush {
                 TLB_CONTROL_FLUSH_GUEST
             } else {
@@ -2620,8 +2653,29 @@ pub(crate) mod fuzz_support {
             };
             self.vmcb_write(vmcb, VMCB_TLB_CONTROL, 1, control);
             self.gpr[RAX] = vmcb;
-            self.vmrun(host_rip).expect("a host may run a guest");
-            assert!(self.svm.guest.is_some(), "the VMCB is consistent");
+            self.vmcb_write(vmcb, VMCB_EXITCODE, 8, 0);
+            let shut_down = match self.vmrun(host_rip) {
+                Ok(()) => false,
+                Err(Exception::Exit(_)) => true,
+                Err(error) => panic!("a host may run a guest: {error:?}"),
+            };
+            let code = self.vmcb_read(vmcb, VMCB_EXITCODE, 8);
+            assert_ne!(code, VMEXIT_INVALID, "the VMCB is consistent");
+            !shut_down
+        }
+
+        /// Has the next entry inject the event whose delivery ended in the #VMEXIT, if one did.
+        /// `next_rip` is the end of the `int n` or `int3` if it was one: a hypervisor decodes it.
+        pub(crate) fn inject_event_in_flight(&mut self, vmcb: u64, next_rip: u64) -> bool {
+            let info = self.vmcb_read(vmcb, VMCB_EXIT_INT_INFO, 4) as u32;
+            if info & EVENTINJ_VALID == 0 {
+                return false;
+            }
+            let error = self.vmcb_read(vmcb, VMCB_EXIT_INT_INFO_ERROR, 4);
+            self.vmcb_write(vmcb, VMCB_EVENTINJ, 4, info as u64);
+            self.vmcb_write(vmcb, VMCB_EVENTINJ_ERROR, 4, error);
+            self.vmcb_write(vmcb, VMCB_NEXT_RIP, 8, next_rip);
+            true
         }
 
         pub(crate) fn runs_guest(&self) -> bool {
@@ -2632,6 +2686,16 @@ pub(crate) mod fuzz_support {
         pub(crate) fn nested_fault_address(&mut self, vmcb: u64) -> Option<u64> {
             (self.vmcb_read(vmcb, VMCB_EXITCODE, 8) == VMEXIT_NPF)
                 .then(|| self.vmcb_read(vmcb, VMCB_EXITINFO2, 8))
+        }
+
+        /// Whether the event of `enter_guest_again` did: there is no #VMEXIT then, as it is not
+        /// intercepted, and the exit code is the zero that wrote.
+        pub(crate) fn guest_was_shut_down(&mut self, vmcb: u64) -> bool {
+            self.vmcb_read(vmcb, VMCB_EXITCODE, 8) == 0
+        }
+
+        pub(crate) fn guest_rip(&mut self, vmcb: u64) -> u64 {
+            self.vmcb_read(vmcb, SAVE_RIP, 8)
         }
 
         /// Puts the guest after the instruction it left at.
