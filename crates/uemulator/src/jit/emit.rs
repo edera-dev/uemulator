@@ -10590,9 +10590,9 @@ impl<'a> Gen<'a> {
         }
         let state = state.unwrap_or_default();
         // Flags that are overwritten next need no record on any way in.
-        let flags_dead = flags_dead_from(self.insns, index);
+        let stores_no_record = state.pending_flags.is_some() || flags_dead_from(self.insns, index);
         if falls_into {
-            if state.pending_flags.is_none() && !flags_dead {
+            if !stores_no_record {
                 self.flush_flags();
             }
             if prepaid > self.prepaid_insns {
@@ -10615,12 +10615,8 @@ impl<'a> Gen<'a> {
         }
         let label = self.asm.label();
         self.asm.bind(label);
-        self.joins[index + self.first_join] = Some((
-            label,
-            prepaid,
-            state.pending_flags.is_some() || flags_dead,
-            state.vector_cache.lanes,
-        ));
+        self.joins[index + self.first_join] =
+            Some((label, prepaid, stores_no_record, state.vector_cache.lanes));
         self.prepaid_insns = prepaid;
         self.pending_flags = state.pending_flags;
         self.live = state.live;
@@ -15479,9 +15475,9 @@ impl<'a> Gen<'a> {
                 && self.is_vector_loop_branch(next_rip.wrapping_add(self.insns[index].imm as u64));
             let runs_on = conditional && (index + 1 < count || self.ends_vector_loop);
             // Direct branches store it themselves, on each way out that needs it.
-            let stores_flags = blocks::is_direct_branch(&self.insns[index]);
-            if !keeps_pending_flags(&self.insns[index]) && !stores_flags
-                || (terminal && !runs_on && !stores_flags)
+            if self.pending_flags.is_some()
+                && (terminal && !runs_on || !keeps_pending_flags(&self.insns[index]))
+                && !blocks::is_direct_branch(&self.insns[index])
             {
                 self.flush_flags();
             }
