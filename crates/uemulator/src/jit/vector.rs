@@ -1461,8 +1461,8 @@ pub(crate) fn evex_lane_form(insn: &Insn, bytes: u32) -> Option<EvexForm> {
             && register
         {
             let (element_log2, w) = match opcode {
-                0x78 => (0, None),
-                0x79 => (1, None),
+                0x78 => (0, Some(false)),
+                0x79 => (1, Some(false)),
                 0x58 | 0x18 => (2, Some(false)),
                 _ => (3, Some(true)),
             };
