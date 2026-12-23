@@ -1348,8 +1348,7 @@ impl<'a> Gen<'a> {
 
     /// Calls a Rust helper through the `pinned_call` stub, which stores the pinned guest
     /// registers to `Cpu` first and loads them back after it: the helper may read them (the
-    /// interpreter), or change them (a slow-path access whose nested page fault is a #VMEXIT
-    /// that replaces rsp and rax, `cpu/svm.rs`).
+    /// interpreter), or change them.
     fn call(&mut self, addr: u64) {
         self.call_with(addr, true);
     }

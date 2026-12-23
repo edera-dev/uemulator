@@ -990,8 +990,8 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64, arm_float: Stub, disarm:
         call_if_armed(asm, disarm);
         asm.mov_imm(CALL_TARGET, helper);
         asm.blr(CALL_TARGET);
-        // Before the status check: the fail path's exit stub stores them again, and a nested
-        // page fault taken as a #VMEXIT inside the helper changed rsp and rax in `Cpu`.
+        // Before the status check: the fail path's exit stub stores them again, and the call
+        // clobbered the caller-saved ones.
         reload_pinned(asm);
         asm.cbnz(LOAD_STATUS, fail, true);
         extend_result(asm, access, 0);

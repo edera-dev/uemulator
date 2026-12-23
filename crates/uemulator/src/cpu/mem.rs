@@ -1961,6 +1961,7 @@ impl Cpu {
             }
             // Of a fault that may be none now.
             self.cr2 = cr2;
+            self.drop_vmexit_request();
         }
     }
 

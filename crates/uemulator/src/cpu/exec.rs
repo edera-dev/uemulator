@@ -1,6 +1,8 @@
 use super::debug::{OP_SYSCALL, OP_SYSRET};
 use super::decode::*;
-use super::exception::{Exception, VECTOR_SEGMENT_NOT_PRESENT, VECTOR_STACK_FAULT};
+use super::exception::{
+    Exception, VECTOR_BREAKPOINT, VECTOR_SEGMENT_NOT_PRESENT, VECTOR_STACK_FAULT,
+};
 use super::flags::*;
 use super::mem::AccessKind;
 use super::sys::CR0_TS;
@@ -45,8 +47,6 @@ const REP_BYTES_PER_SLICE: u64 = 32768;
 /// more cycles in runs of up to `REP_BYTES_PER_SLICE` on an M5 Max, where macOS's `memset` alone
 /// is also slower at 16 KiB than at 4 KiB. x86-64 hosts gain from the runs.
 const FILLS_SPAN_PAGES: bool = !cfg!(all(target_arch = "aarch64", target_vendor = "apple"));
-
-const VECTOR_BREAKPOINT: u8 = 3;
 
 /// The low two bits of a selector are the RPL; the rest (index and TI) identify the descriptor.
 const SELECTOR_RPL_MASK: u16 = 3;

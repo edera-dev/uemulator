@@ -1711,6 +1711,7 @@ impl Cpu {
     /// Runs the per-step housekeeping: device/stop polling, interrupt delivery, halt handling.
     /// Interrupts are only taken here, i.e. at instruction (or JIT block) boundaries.
     fn before_step(&mut self) -> BeforeStep {
+        self.assert_no_vmexit_was_lost();
         if self.threads.is_some() {
             if let Some(reason) = self.thread_attention() {
                 return BeforeStep::Exit(reason);
@@ -1751,7 +1752,9 @@ impl Cpu {
         }
         // has_pending() is a cheap pre-check; pending_interrupt() does the acknowledge.
         // A guest may intercept physical interrupts (and takes its virtual ones) before the host does.
-        self.svm_before_step();
+        if let Some(reason) = self.svm_before_step() {
+            return BeforeStep::Exit(reason);
+        }
         if self.svm.gif && !self.gdb_holds_interrupts() && self.take_pending_nmi() {
             self.halted = false;
             if let Some(reason) = self.deliver_event(NMI_VECTOR, None, false) {
@@ -1806,13 +1809,18 @@ impl Cpu {
                 if self.svm_exception_exit(vector, error_code, software) {
                     return None;
                 }
-                match self.deliver_event(vector, error_code, software) {
-                    Some(ExitReason::TripleFault) if self.svm_shutdown_exit() => None,
-                    other => other,
-                }
+                self.deliver_event(vector, error_code, software)
             }
             Err(Exception::Exit(reason)) => Some(reason),
-            Err(Exception::Vmexit) => None,
+            Err(Exception::Vmexit {
+                code,
+                info1,
+                info2,
+                next_rip,
+            }) => {
+                self.vmexit(code, info1, info2, next_rip);
+                None
+            }
             Err(Exception::AtomicRetry) => Some(ExitReason::Internal(
                 "a locked instruction escaped its retry loop".into(),
             )),
@@ -4049,8 +4057,8 @@ mod cpu_tests {
 }
 
 /// Whether the JIT block and its interpreter replay ended the same way: both finished, both
-/// raised the same fault, both asked the machine to exit, or both took a #VMEXIT (the state the
-/// exit saved is compared separately).
+/// raised the same fault, both asked the machine to exit, or both end in the same #VMEXIT (which
+/// `after_step` takes, after the state of the two was compared).
 fn outcomes_agree(main: &ExecResult<()>, shadow: &ExecResult<()>) -> bool {
     match (main, shadow) {
         (Ok(()), Ok(())) => true,
@@ -4067,7 +4075,23 @@ fn outcomes_agree(main: &ExecResult<()>, shadow: &ExecResult<()>) -> bool {
             }),
         ) => main_vector == shadow_vector && main_error == shadow_error,
         (Err(Exception::Exit(_)), Err(Exception::Exit(_))) => true,
-        (Err(Exception::Vmexit), Err(Exception::Vmexit)) => true,
+        (
+            Err(Exception::Vmexit {
+                code,
+                info1,
+                info2,
+                next_rip,
+            }),
+            Err(Exception::Vmexit {
+                code: shadow_code,
+                info1: shadow_info1,
+                info2: shadow_info2,
+                next_rip: shadow_next_rip,
+            }),
+        ) => {
+            [code, info1, info2, next_rip]
+                == [shadow_code, shadow_info1, shadow_info2, shadow_next_rip]
+        }
         _ => false,
     }
 }
@@ -4077,12 +4101,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verify_accepts_two_vmexits_and_rejects_a_vmexit_against_success() {
-        assert!(outcomes_agree(
-            &Err(Exception::Vmexit),
-            &Err(Exception::Vmexit)
-        ));
-        assert!(!outcomes_agree(&Err(Exception::Vmexit), &Ok(())));
+    fn verify_accepts_two_equal_vmexits_and_rejects_a_vmexit_against_success() {
+        let vmexit = |code| {
+            Err(Exception::Vmexit {
+                code,
+                info1: 1,
+                info2: 2,
+                next_rip: 3,
+            })
+        };
+        assert!(outcomes_agree(&vmexit(0x72), &vmexit(0x72)));
+        assert!(!outcomes_agree(&vmexit(0x72), &vmexit(0x78)));
+        assert!(!outcomes_agree(&vmexit(0x72), &Ok(())));
     }
 
     #[test]
