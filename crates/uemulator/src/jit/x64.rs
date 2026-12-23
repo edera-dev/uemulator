@@ -61,6 +61,7 @@ pub const B: u8 = 2;
 pub const AE: u8 = 3;
 pub const E: u8 = 4;
 pub const NE: u8 = 5;
+pub const NS: u8 = 9;
 pub const O: u8 = 0;
 
 const REGISTER_COUNT: u8 = 16;
@@ -865,8 +866,8 @@ impl Asm {
         }
     }
 
-    /// Stores the quadword `v` sign-extended.
-    pub fn st_imm64(&mut self, m: Mem, v: i32) {
+    /// `mov qword [m], v`, `v` sign-extended. Leaves the flags alone.
+    pub fn st_imm(&mut self, m: Mem, v: i32) {
         self.op_rm(false, true, false, &[0xc7], 0, m);
         self.code.extend_from_slice(&v.to_le_bytes());
     }
@@ -1740,6 +1741,22 @@ impl Asm {
         self.writes(r);
         self.op_rr_sized(size, 0xc0, op, r);
         self.code.push(count);
+    }
+
+    /// 64-bit `op [m], imm`, encoded as `alu_ri`.
+    pub fn alu_mi(&mut self, op: u8, m: Mem, imm: i32) {
+        if let Ok(imm8) = i8::try_from(imm) {
+            self.op_rm(false, true, false, &[0x83], op, m);
+            self.code.push(imm8 as u8);
+        } else {
+            self.op_rm(false, true, false, &[0x81], op, m);
+            self.code.extend_from_slice(&imm.to_le_bytes());
+        }
+    }
+
+    /// 64-bit `op [m], r`.
+    pub fn alu_mr(&mut self, op: u8, m: Mem, r: u8) {
+        self.op_rm(false, true, false, &[op << 3 | 1], r, m);
     }
 
     /// 64-bit `op r, [m]` for ADD/OR/AND/SUB/XOR/CMP (the `op r, r/m` forms).
@@ -7999,7 +8016,7 @@ fn sized_unary_and_conditional_forms_match_the_assembler() {
         ("ror r12, 41", |a| a.shift_ri_sized(ROR, R12, 41, 8), &[0x49, 0xc1, 0xcc, 0x29]),
         ("setb byte ptr [rsp + 24]", |a| a.setcc_m(B, mem(RSP, 24)), &[0x0f, 0x92, 0x44, 0x24, 0x18]),
         ("lea r12d, [r13 + 4*r14 + 24]", |a| a.lea32(R12, mem_idx(R13, R14, 2, 24)), &[0x47, 0x8d, 0x64, 0xb5, 0x18]),
-        ("mov qword ptr [rbx + 24], -2", |a| a.st_imm64(mem(RBX, 24), -2), &[0x48, 0xc7, 0x43, 0x18, 0xfe, 0xff, 0xff, 0xff]),
+        ("mov qword ptr [rbx + 24], -2", |a| a.st_imm(mem(RBX, 24), -2), &[0x48, 0xc7, 0x43, 0x18, 0xfe, 0xff, 0xff, 0xff]),
         ("cqo", |a| a.cdq(true), &[0x48, 0x99]),
     ];
     check_encodings(cases);
