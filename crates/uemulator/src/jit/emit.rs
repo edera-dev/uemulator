@@ -15021,7 +15021,9 @@ impl<'a> Gen<'a> {
         let count = self.insns.len();
         self.entry_rip = rips[0];
         self.plan = RegionPlan::of(self.insns, rips);
-        self.joins = vec![None; 2 * count];
+        self.joins = vec![None; count];
+        self.asm.expect_instructions(count);
+        self.slow_paths.reserve(count);
         self.rips = rips.to_vec();
         #[cfg(jit_profile)]
         self.profile_begin(None, "link entry");
@@ -15083,6 +15085,7 @@ impl<'a> Gen<'a> {
 
         self.prepaid_insns = 0;
         self.first_join = self.insns.len();
+        self.joins.resize(2 * self.insns.len(), None);
         self.live = None;
         self.next_sha256_rounds = None;
         // Drops what was written and called up to here with them.
