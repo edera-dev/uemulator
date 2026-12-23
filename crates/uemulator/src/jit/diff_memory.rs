@@ -1217,9 +1217,11 @@ const TURNS_BEHIND_SHARED_PROBES: [u8; 99] = [
 #[test]
 fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
     use super::helpers::SLOW_ACCESSES;
+    use crate::cpu::mem::{tlb_slot, tlb_stack_index};
     const ITERATIONS: u64 = 3200;
     /// xchg rsi, rdi; dec edx; jnz to the start of the loop
     const TURN: [u8; 5] = [0x48, 0x87, 0xfe, 0xff, 0xca];
+    const MOV_RSP_RDI: [u8; 3] = [0x48, 0x89, 0xfc];
     let accesses: [(&str, &[u8]); 16] = [
         ("load 1", &[0x8a, 0x07]),
         ("load 2", &[0x66, 0x8b, 0x07]),
@@ -1267,13 +1269,33 @@ fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
         harness.cpu.gpr[RDI] = CONFLICT_WINDOW + TLB_SLOT_STRIDE + 0x100;
         harness.cpu.gpr[RDX] = ITERATIONS;
         harness.cpu.cr4 |= crate::cpu::sys::CR4_OSFXSR;
+        let pages = [RSI, RDI].map(|register| harness.cpu.gpr[register]);
+        assert_eq!(tlb_slot(pages[0], false), tlb_slot(pages[1], false));
+        let through_rsp = access.starts_with(&MOV_RSP_RDI);
+        if through_rsp {
+            // Only a page that stores may use gets the stack entry, and pops would never ask.
+            for page in pages {
+                harness.cpu.write(page, 8, 0).unwrap();
+            }
+        }
         SLOW_ACCESSES.set(0);
         harness.run_to_halt();
         let in_rust = SLOW_ACCESSES.get();
         let swaps = ITERATIONS / 2 / crate::cpu::TLB_DISPLACED_HITS_PER_SWAP;
-        // Some swaps, or the pages never shared a slot at all.
+        // What goes through rsp copies either page's entry to the stack's, without a swap; the
+        // rest swaps, or it never used the displaced entry at all.
+        let expected = if through_rsp {
+            let held = harness.cpu.tlb[tlb_stack_index(false)];
+            assert!(
+                pages.contains(&(held.tag << 12 | 0x100)),
+                "{name}: the stack entry has {held:x?}"
+            );
+            0..=8
+        } else {
+            swaps / 2..=swaps + 8
+        };
         assert!(
-            (swaps / 2..=swaps + 8).contains(&in_rust),
+            expected.contains(&in_rust),
             "{name}: {in_rust} of {ITERATIONS} accesses went through Rust, {swaps} swaps expected"
         );
     }

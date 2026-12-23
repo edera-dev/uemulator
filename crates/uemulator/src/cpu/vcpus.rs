@@ -39,9 +39,14 @@ const ATTENTION_EXIT: u32 = 1 << 5;
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
 const ATTENTION_REPLACE_CODE: u32 = 1 << 6;
 
-/// How long a halted vCPU or the device thread sleeps at most. It bounds how late the stop flag,
-/// host console input and anything that missed a wake-up gets noticed.
+/// How long a thread sleeps between looks at something that comes without a wake-up: a store to
+/// the line `mwait` watches, a debugger, an embedder's poll hook.
 const MAX_SLEEP: Duration = Duration::from_millis(1);
+/// How long the thread that runs the devices sleeps at most when it has no timer to fire. Host
+/// input, a stop and the vCPUs' device writes all wake it; what it does look for by itself are the
+/// framebuffers' changes (`bootfb::SCAN_INTERVAL_NS`, `vga::MIRROR_INTERVAL_NS`), which bound
+/// this from above. Every look costs a wake-up of an otherwise idle host CPU.
+const DEVICE_SLEEP: Duration = Duration::from_millis(10);
 /// How long a halted vCPU sleeps before looking again when nothing it waits for needs polling;
 /// every real wake-up comes with an explicit one, so this is only a safety net.
 const HALTED_SLEEP: Duration = Duration::from_millis(100);
@@ -63,6 +68,22 @@ const SPINS_BEFORE_YIELD: u32 = 64;
 /// Waiting iterations before a thread waiting out a debugger stop sleeps between looks: the
 /// stop lasts as long as the person at the debugger takes, and every other vCPU waits it out.
 const SPINS_BEFORE_SLEEP: u32 = 1024;
+
+/// How long the thread that runs the devices may sleep when their next timer is due in
+/// `until_timer`. Short of the timer when that is far off, for the reason `TIMER_PARK_PART` gives:
+/// the last stretch is slept in a wait too short to end late by much.
+pub(super) fn device_sleep(until_timer: Option<Duration>, polled: bool) -> Duration {
+    let longest = if polled { MAX_SLEEP } else { DEVICE_SLEEP };
+    match until_timer {
+        None => longest,
+        Some(until) if until <= MAX_SLEEP => until,
+        Some(until) => {
+            let nanos = u64::try_from(until.as_nanos()).unwrap_or(u64::MAX);
+            Duration::from_nanos(nanos / TIMER_PARK_PART.1 * TIMER_PARK_PART.0)
+                .clamp(MAX_SLEEP, longest)
+        }
+    }
+}
 
 /// Lets one thread wake another that sleeps with a timeout. Hosted: `park`/`unpark`. A
 /// freestanding host has no scheduler, so a wait is a spin and a wake is a no-op.
@@ -1156,6 +1177,9 @@ pub(crate) fn run_threaded(
             continue;
         }
         let now = wall.as_ref().map_or(0, WallClock::elapsed_ns);
+        // Before the tick, not after it: what a vCPU gives the devices once the tick has let go of
+        // their lock finds the flag up, and its wake-up ends the sleep below before it starts.
+        links.device_sleeping.store(true, Ordering::SeqCst);
         // A device can write code and then publish a used-ring entry in this tick. The barrier
         // stays up until the JIT and decode invalidations are visible, even though the device
         // lock is released before the JIT cache lock is taken.
@@ -1179,12 +1203,10 @@ pub(crate) fn run_threaded(
         } else if shutdown || links.all_dead() {
             links.request_exit(ExitReason::Shutdown);
         }
-        let sleep = deadline
-            .map(|at| Duration::from_nanos(at.saturating_sub(now)))
-            .map_or(MAX_SLEEP, |wait| wait.min(MAX_SLEEP));
-        links.device_sleeping.store(true, Ordering::SeqCst);
-        // Work that arrived between the tick above and the flag is picked up by the next pass:
-        // the sleep is short.
+        let sleep = device_sleep(
+            deadline.map(|at| Duration::from_nanos(at.saturating_sub(now))),
+            poll.is_some() || debugger.is_some(),
+        );
         if !links.exiting() {
             // A freestanding host cannot sleep a thread, but its poll hook can wait for it (the
             // same hook the single-threaded idle loop uses); without one, spin politely.
@@ -1397,6 +1419,20 @@ mod tests {
         now.store(due, Ordering::SeqCst);
         harness.cpu.dev.lock().tick_lapic_timer(0, due);
         assert!(halted.join().unwrap() < FAR_LONGER_THAN_A_WAKE_UP);
+    }
+
+    #[test]
+    fn the_device_sleep_ends_short_of_a_far_timer_and_looks_often_only_when_it_must() {
+        let ms = Duration::from_millis;
+        assert_eq!(device_sleep(None, false), DEVICE_SLEEP);
+        assert_eq!(device_sleep(None, true), MAX_SLEEP);
+        assert_eq!(device_sleep(Some(ms(8)), false), ms(6));
+        assert_eq!(device_sleep(Some(ms(8)), true), MAX_SLEEP);
+        assert_eq!(device_sleep(Some(ms(1000)), false), DEVICE_SLEEP);
+        assert_eq!(device_sleep(Some(Duration::MAX), false), DEVICE_SLEEP);
+        for until in [Duration::ZERO, Duration::from_micros(300), ms(1)] {
+            assert_eq!(device_sleep(Some(until), false), until);
+        }
     }
 
     #[test]

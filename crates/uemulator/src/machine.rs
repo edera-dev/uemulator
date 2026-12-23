@@ -68,12 +68,12 @@ pub enum JitMode {
 pub enum ClockMode {
     /// Guest time is the instruction count (one nanosecond each) plus the time skipped while
     /// halted: with a timer pending the clock jumps straight to its deadline, with none it stands
-    /// still while the host naps 1 ms per idle poll. Runs are deterministic, which tests and `verify_jit` need.
+    /// still while the host waits for input. Runs are deterministic, which tests and `verify_jit` need.
     Virtual,
     /// Guest time is the host's monotonic clock, as in QEMU without `-icount`: the TSC, the
     /// timers and the RTC advance with the wall clock whatever the emulation speed, and a halted
-    /// guest really waits (up to 2 ms per sleep, so the stop flag and host console stay
-    /// responsive; a freestanding host's poll hook does the waiting). Not deterministic. Ignored
+    /// guest really waits (asleep until the deadline, or input or a stop from the
+    /// host; a freestanding host's poll hook does the waiting). Not deterministic. Ignored
     /// on UEFI, and on a freestanding host without `MachineConfig::host_clock`, where the clock
     /// stays virtual, and under `verify_jit`.
     #[default]
@@ -853,7 +853,8 @@ impl MachineConfig {
 }
 
 /// Cloneable, thread-safe way to end a running machine. The vCPU polls the flag at its event
-/// ticks and while idle, so `wait()` returns `Stopped` shortly after, not instantly.
+/// ticks and when it wakes from idling, so `wait()` returns `Stopped` shortly after, not
+/// instantly.
 #[derive(Clone)]
 pub struct StopHandle {
     stop: Arc<AtomicBool>,
@@ -882,6 +883,8 @@ struct HostRequests {
     /// No checkpoint can be taken: the machine ended, or it runs `verify_jit` or a BIOS disk
     /// boot. Requests are answered at once.
     closed: AtomicBool,
+    /// Wakes the thread that runs the devices and watches `stop`, while there is a run.
+    wake_run: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl HostRequests {
@@ -889,6 +892,13 @@ impl HostRequests {
         // Before the stop: the run must see why once it notices the stop.
         self.ended.store(true, Ordering::SeqCst);
         stop.store(true, Ordering::SeqCst);
+        self.wake_run();
+    }
+
+    fn wake_run(&self) {
+        if let Some(wake) = &*self.wake_run.lock().unwrap() {
+            wake();
+        }
     }
 
     /// Answers every pending checkpoint with `why`.
@@ -965,6 +975,7 @@ impl StopHandle {
                     done: Box::new(done),
                 });
                 self.stop.store(true, Ordering::SeqCst);
+                self.requests.wake_run();
                 return;
             }
         }
@@ -1632,7 +1643,22 @@ impl Vcpu {
             let thread = std::thread::current();
             net.set_device_waker(Some(Arc::new(move || thread.unpark())));
         }
-        // The same for keystrokes and pointer moves.
+        // The same for a stop, and for the consoles' input and size.
+        #[cfg(not(freestanding))]
+        let consoles: Vec<ConsoleHandle> = core::iter::once(&self.uart_console)
+            .chain(&self.devcfg.virtio_consoles)
+            .cloned()
+            .collect();
+        #[cfg(not(freestanding))]
+        {
+            let thread = std::thread::current();
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || thread.unpark());
+            for console in &consoles {
+                console.set_device_waker(Some(wake.clone()));
+            }
+            *self.requests.wake_run.lock().unwrap() = Some(wake);
+        }
+        // And for keystrokes and pointer moves.
         #[cfg(not(freestanding))]
         let input = self.devcfg.input.clone();
         #[cfg(not(freestanding))]
@@ -1850,6 +1876,13 @@ impl Vcpu {
             self.debug || matches!(reason, ExitReason::TripleFault | ExitReason::Internal(_)),
         ) {
             l(&format!("{vcpu_summary}{}", cpu.dump()));
+        }
+        #[cfg(not(freestanding))]
+        {
+            for console in &consoles {
+                console.set_device_waker(None);
+            }
+            *self.requests.wake_run.lock().unwrap() = None;
         }
         #[cfg(not(freestanding))]
         for net in &nets {

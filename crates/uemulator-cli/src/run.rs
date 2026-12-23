@@ -14,6 +14,7 @@ use crate::args::{
     SmpArg,
 };
 use crate::checkpoints::{self, MachineFiles};
+use crate::console_writer::ConsoleWriter;
 use crate::frontend::web::WebViewer;
 use crate::frontend::{Frontend, Screen};
 use crate::gpu::GpuHost;
@@ -745,13 +746,13 @@ fn run_config(
         }
     });
     let marker_watch = runtime.marker_watch.clone();
+    let console_writer = ConsoleWriter::new(std::io::stdout()).map_err(|e| e.to_string())?;
+    let write_output = console_writer.sink();
     console.on_output(move |b| {
         if let Some(watch) = &marker_watch {
             watch.feed(b);
         }
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(b);
-        let _ = out.flush();
+        write_output(b);
     });
     // `stty -g` output is the exact setting string to hand back to `stty` on exit.
     let saved_tty = if tty { enter_raw_mode(stty) } else { None };
@@ -820,6 +821,8 @@ fn run_config(
     let started = machine.start().map_err(|e| e.to_string());
     let reason = started.map(|()| machine.wait());
     ended.store(true, Ordering::Release);
+    // The guest's last words come before anything said about its end.
+    drop(console_writer);
     // Restore before `reason?` so a failed start does not leave the terminal raw.
     if let Some(saved) = saved_tty {
         stty(&[&saved]);

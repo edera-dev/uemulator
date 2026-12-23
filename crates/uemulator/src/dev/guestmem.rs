@@ -274,6 +274,15 @@ impl<'a> GuestMem<'a> {
         read_slice(&self.ram, phys_addr, buf)
     }
 
+    /// Whether RAM at the physical address `phys_addr` holds exactly `bytes`. False outside RAM.
+    pub fn equals_raw(&self, phys_addr: u64, bytes: &[u8]) -> bool {
+        is_ram_range(self.ram.len() as u64, phys_addr, bytes.len() as u64)
+            && usize::try_from(phys_addr)
+                .ok()
+                .and_then(|start| self.ram.get(start..start.checked_add(bytes.len())?))
+                .is_some_and(|ram| ram == bytes)
+    }
+
     /// `write` without the IOMMU: `phys_addr` is a physical address.
     pub fn write_raw(&mut self, phys_addr: u64, data: &[u8]) -> bool {
         let Ok(start) = usize::try_from(phys_addr) else {
