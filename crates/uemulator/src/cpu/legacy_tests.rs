@@ -1690,3 +1690,25 @@ fn a_real_mode_far_transfer_beyond_the_limit_changes_nothing() {
         assert_eq!(h.cpu.gpr[RSP], REAL_STACK);
     }
 }
+
+/// Outside 64-bit mode a mov to a debug or control register takes the low 32 bits of the
+/// register: what 64-bit code left above them is not there.
+#[test]
+fn mov_to_debug_registers_ignores_the_upper_halves_outside_64_bit_mode() {
+    // mov dr7, eax; mov dr0, eax; mov ebx, dr0; hlt
+    let code = [0x0f, 0x23, 0xf8, 0x0f, 0x23, 0xc0, 0x0f, 0x21, 0xc3, HLT];
+    let mut h = prot(&code);
+    h.cpu.gpr[RAX] = 0xffff_ffff_0000_0400;
+    halted(&mut h);
+    assert_eq!(h.cpu.dr[7], 0x400);
+    assert_eq!(h.cpu.dr[0], 0x400);
+
+    let mut h = Harness::new(&[]);
+    h.write(CODE_BASE, &code);
+    install_legacy_gdt(&mut h);
+    h.cpu.seg[SEG_CS] = flat_segment(LEGACY_COMPAT_CS, 0x9a, 0xc);
+    h.cpu.set_cpl(0);
+    h.cpu.gpr[RAX] = 0xffff_ffff_0000_0400;
+    halted(&mut h);
+    assert_eq!(h.cpu.dr[7], 0x400, "compatibility mode");
+}

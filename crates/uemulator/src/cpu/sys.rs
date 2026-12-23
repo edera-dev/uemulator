@@ -21,6 +21,7 @@ pub(crate) const MSR_FS_BASE: u32 = 0xc000_0100;
 pub(crate) const MSR_GS_BASE: u32 = 0xc000_0101;
 pub(crate) const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
 pub(crate) const MSR_TSC_AUX: u32 = 0xc000_0103;
+const DWORD_MASK: u64 = 0xffff_ffff;
 /// The cache line size CLZERO clears, and leaf 1 EBX reports in units of 8 bytes.
 const CLZERO_LINE_BYTES: u64 = 64;
 /// IA32_XSS: which supervisor state components xsaves/xrstors handle (none here).
@@ -518,6 +519,13 @@ impl Cpu {
         const OP_MOV_TO_CR: u16 = 0x122;
         const CR8: usize = 8;
         self.need_cpl0()?;
+        // Outside 64-bit mode, compatibility mode included, the moves are 32 bits wide: a read
+        // clears the register's upper half and a write ignores it.
+        let width = if self.is_long64() {
+            u64::MAX
+        } else {
+            DWORD_MASK
+        };
         let register = i.reg as usize;
         let gpr = i.rm as usize;
         match i.op {
@@ -533,19 +541,10 @@ impl Cpu {
                     },
                     _ => return Err(Exception::invalid_opcode()),
                 };
-                // Outside IA-32e mode the access is 32 bits wide and clears the upper half.
-                self.gpr[gpr] = if self.efer & EFER_LMA != 0 {
-                    value
-                } else {
-                    value & 0xffff_ffff
-                };
+                self.gpr[gpr] = value & width;
             }
             OP_MOV_TO_CR => {
-                let v = if self.efer & EFER_LMA != 0 {
-                    self.gpr[gpr]
-                } else {
-                    self.gpr[gpr] & 0xffff_ffff
-                };
+                let v = self.gpr[gpr] & width;
                 match register {
                     0 => self.write_cr0(v)?,
                     2 => self.cr2 = v,
@@ -609,16 +608,12 @@ impl Cpu {
             OP_MOV_FROM_DR => {
                 let index = self.debug_register_index(register)?;
                 self.general_detect()?;
-                self.gpr[gpr] = if self.efer & EFER_LMA != 0 {
-                    self.dr[index]
-                } else {
-                    self.dr[index] & 0xffff_ffff
-                };
+                self.gpr[gpr] = self.dr[index] & width;
             }
             _ => {
                 let index = self.debug_register_index(register)?;
                 self.general_detect()?;
-                let v = self.gpr[gpr];
+                let v = self.gpr[gpr] & width;
                 self.write_debug_register(index, v)?;
                 self.serialize();
             }
