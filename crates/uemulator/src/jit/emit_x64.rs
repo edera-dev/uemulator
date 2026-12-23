@@ -1185,6 +1185,27 @@ impl PendingFlags {
         self.operands().contains(&FlagOperand::Guest(reg))
     }
 
+    /// The record with `FLAG_VALUE_SLOT` for guest register `reg`.
+    fn with_saved(self, reg: u8) -> Self {
+        let saved = |operand| {
+            if operand == FlagOperand::Guest(reg) {
+                FlagOperand::Saved
+            } else {
+                operand
+            }
+        };
+        PendingFlags {
+            result: match self.result {
+                PendingResult::Value(value) => PendingResult::Value(saved(value)),
+                PendingResult::Sub(first, second) => {
+                    PendingResult::Sub(saved(first), saved(second))
+                }
+            },
+            source: saved(self.source),
+            ..self
+        }
+    }
+
     fn names_scratch(&self) -> bool {
         self.operands()
             .iter()
@@ -1492,6 +1513,9 @@ pub(crate) struct Gen<'a> {
     slows: Vec<Slow>,
     /// Where `load_dst` found a memory operand, for `store_dst`.
     rmw_operand: Option<Mem>,
+    /// `slows.len()` when the instruction being lowered began, or nothing in a stack run
+    /// (`save_record_operand`).
+    slows_before_instruction: Option<usize>,
     /// Index of the instruction being lowered.
     lowering: usize,
     /// The page offset of each instruction.
@@ -1700,6 +1724,7 @@ impl<'a> Gen<'a> {
             insns,
             slows: scratch.slows,
             rmw_operand: None,
+            slows_before_instruction: None,
             lowering: 0,
             rips: scratch.rips,
             translations: Default::default(),
@@ -2021,12 +2046,41 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Guest register `reg` is about to be written: stores the deferred flag record if it names it.
+    /// Guest register `reg` is about to be written: stores the deferred flag record if it names it,
+    /// or that one operand of it.
     fn before_write(&mut self, reg: u8) {
         self.guest_written |= 1 << reg;
-        if self.pending_flags.is_some_and(|pending| pending.reads(reg)) {
+        if self.pending_flags.is_some_and(|pending| pending.reads(reg))
+            && !self.save_record_operand(reg)
+        {
             self.flush_flags();
         }
+    }
+
+    /// Puts what guest register `reg` holds in `FLAG_VALUE_SLOT` and has the deferred record name
+    /// that: one store for a record that most likely nothing needs. False, with nothing emitted,
+    /// where the whole record has to be stored. Clobbers what `flush_flags` may, but the host
+    /// flags.
+    ///
+    /// Not once the instruction has a slow path: that stores the record as it was and comes
+    /// back behind this store, to code that would then read the slot. For the same reason not in
+    /// a stack run, whose instructions run in another way out of line.
+    fn save_record_operand(&mut self, reg: u8) -> bool {
+        let Some(pending) = self.pending_flags else {
+            return false;
+        };
+        if self.slows_before_instruction != Some(self.slows.len())
+            || pending.operands().contains(&FlagOperand::Saved)
+            || !record_replaced_later(self.insns, self.lowering)
+        {
+            return false;
+        }
+        let outer = self.a.enter_role(Role::FlagRecord);
+        let value = self.guest_register(reg, RECORD_SCRATCH);
+        self.a.st(mem(RSP, FLAG_VALUE_SLOT), value, 8);
+        self.a.leave_role(outer);
+        self.pending_flags = Some(pending.with_saved(reg));
+        true
     }
 
     /// The host register guest register `reg` is pinned to, for an instruction that writes it
@@ -11067,7 +11121,9 @@ impl<'a> Gen<'a> {
             self.calls_before_instruction = calls_before;
             self.full_calls_before_instruction = self.full_calls;
             self.lowering = index;
+            self.slows_before_instruction = Some(self.slows.len());
             let inline = self.try_inline(index, rip, next);
+            self.slows_before_instruction = None;
             if !keeps_pending_flags(&self.insns[index]) {
                 self.stored_flags = None;
             }
