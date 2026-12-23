@@ -1537,6 +1537,10 @@ impl Devices {
             let lane = 8 * (phys_addr & APIC_REGISTER_LANE_MASK) as u32;
             return Some(register.checked_shr(lane).unwrap_or(0));
         }
+        // Its registers change nothing the device thread looks after, and an interrupt reads three.
+        if let Some(value) = self.pci.ahci_mmio_read(phys_addr, size) {
+            return Some(value);
+        }
         self.device_work = true;
         if self.ioapic.decodes(phys_addr) {
             self.route_line_events();
@@ -1561,9 +1565,6 @@ impl Devices {
             return Some(value as u64);
         }
         if let Some(value) = self.pci.nvme_mmio_read(phys_addr, size) {
-            return Some(value);
-        }
-        if let Some(value) = self.pci.ahci_mmio_read(phys_addr, size) {
             return Some(value);
         }
         if let Some(value) = self.pci.e1000e_mmio_read(phys_addr, size) {
