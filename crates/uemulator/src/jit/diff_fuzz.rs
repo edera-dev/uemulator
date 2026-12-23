@@ -2059,6 +2059,9 @@ struct Machine {
     system_image: Vec<u8>,
     /// The end of the last `int n` or `int3` delivered.
     after_interrupt: u64,
+    /// The window page that the instruction bytes of an exit reached into, this round
+    /// (`Lockstep::allow_read_ahead`).
+    read_ahead: Vec<u64>,
 }
 
 impl Machine {
@@ -2087,6 +2090,7 @@ impl Machine {
             page_tables,
             system_image: Vec::new(),
             after_interrupt: 0,
+            read_ahead: Vec::new(),
         };
         if config.system {
             machine.install_system(config);
@@ -2389,9 +2393,11 @@ struct Lockstep {
     /// The registers the last round began with.
     round_start: String,
     describe_rounds: bool,
-    /// An exit the harness has no answer to (`Machine::handle_exit`) ended `Config::transparent`'s
-    /// comparison for this program.
+    /// The engines may differ from here on, so the rest of the program says nothing: after an exit
+    /// the harness has no answer to (`run_jit`), or where they used a stale translation.
     gave_up: bool,
+    /// How far apart the clocks may be after the last `run_jit` (`cut_long_rep`).
+    clock_slack: u64,
     coverage: Coverage,
 }
 
@@ -2409,6 +2415,14 @@ struct Coverage {
     vm_exits: u64,
     /// Of `vm_exits`, those from the middle of an event's delivery.
     delivery_exits: u64,
+    /// Programs that `run_jit` gave up on, and differences dropped because of a page-table entry
+    /// changed without its `invlpg`. Either hides bugs if it is more than a tiny share.
+    given_up: u64,
+    stale_translations: u64,
+    /// Stops after such a change without a difference, where both TLBs were flushed.
+    stale_translations_flushed: u64,
+    /// Stops where the clocks differed by a tick a cut `rep` explains.
+    clock_differences: u64,
     instructions: u64,
 }
 
@@ -2452,6 +2466,7 @@ impl Lockstep {
             round_start: String::new(),
             describe_rounds: false,
             gave_up: false,
+            clock_slack: 0,
             coverage: Coverage::default(),
         })
     }
@@ -2460,7 +2475,38 @@ impl Lockstep {
         [&mut self.interpreter, &mut self.jit]
     }
 
-    fn compare(&self, slot_address: u64) -> Option<String> {
+    /// Runs the interpreter's machine for the `retired` ticks the JIT's took to `stop`. Where the
+    /// clocks may differ (`clock_slack`) it goes to the same state instead, if one is that near,
+    /// and takes over the JIT's clock.
+    fn run_interpreter(&mut self, retired: u64, stop: &Stop, slot_address: u64) -> Stop {
+        let slack = std::mem::take(&mut self.clock_slack);
+        if slack == 0 {
+            return self.interpreter.harness.run(retired);
+        }
+        let clock = self.jit.harness.cpu.icount;
+        let mut expected = self
+            .interpreter
+            .harness
+            .run(retired.saturating_sub(slack).max(1));
+        loop {
+            let ticks = self.interpreter.harness.cpu.icount;
+            if ticks.abs_diff(clock) <= slack && expected == *stop {
+                self.interpreter.harness.cpu.icount = clock;
+                if self.compare(slot_address).is_none() {
+                    self.coverage.clock_differences += (ticks != clock) as u64;
+                    return expected;
+                }
+                self.interpreter.harness.cpu.icount = ticks;
+            }
+            if expected != Stop::Limit || ticks >= clock + slack {
+                return expected;
+            }
+            expected = self.interpreter.harness.run(1);
+        }
+    }
+
+    fn compare(&mut self, slot_address: u64) -> Option<String> {
+        self.allow_read_ahead();
         let (jit, interpreter) = (&self.jit.harness, &self.interpreter.harness);
         let (ours, oracle) = (jit.snapshot(), interpreter.snapshot());
         if ours != oracle {
@@ -2553,6 +2599,7 @@ impl Lockstep {
         if config.guest {
             for machine in self.both() {
                 machine.leave_guest();
+                machine.read_ahead.clear();
             }
         }
         if plan.index != 0 && rng.below(5) == 0 {
@@ -2611,8 +2658,10 @@ impl Lockstep {
                 ROUND_BUDGET - used
             };
             let from = self.interpreter.harness.cpu.rip;
+            let mapped = config.system.then(|| self.interpreter.mappings());
             let stop = self.run_jit(slot_address, budget, &mut rng);
             if self.gave_up {
+                self.coverage.given_up += 1;
                 return None;
             }
             let retired = self
@@ -2627,14 +2676,32 @@ impl Lockstep {
                     retired as i64
                 ));
             }
-            let expected = self.interpreter.harness.run(retired);
+            let expected = self.run_interpreter(retired, &stop, slot_address);
+            // Without the `invlpg` of a `remap` either translation may be used (SDM 3A 4.10), and
+            // each engine's TLB holds what it happens to hold.
+            if mapped.is_some_and(|mapped| {
+                self.interpreter.has_stray_mapping(
+                    &mapped,
+                    slot_address + offset,
+                    &code,
+                    twin.as_deref(),
+                )
+            }) {
+                if stop != expected || self.compare(slot_address).is_some() {
+                    self.coverage.stale_translations += 1;
+                    self.gave_up = true;
+                    return None;
+                }
+                for machine in self.both() {
+                    machine.harness.cpu.flush_tlb();
+                }
+                self.coverage.stale_translations_flushed += 1;
+            }
             if stop != expected {
+                let difference = self.compare(slot_address).unwrap_or_default();
                 return Some(format!(
-                    "round {} from {from:#x}, {retired} instructions: jit {stop:?} at {:#x}, interpreter {expected:?} at {:#x}, {}",
-                    plan.index,
-                    self.jit.harness.cpu.rip,
-                    self.interpreter.harness.cpu.rip,
-                    self.compare(slot_address).unwrap_or_default(),
+                    "round {} from {from:#x}, {retired} instructions: jit {stop:?} at {:#x}, interpreter {expected:?} at {:#x}, {difference}",
+                    plan.index, self.jit.harness.cpu.rip, self.interpreter.harness.cpu.rip,
                 ));
             }
             if let Some(difference) = self.compare(slot_address) {
@@ -2940,8 +3007,9 @@ impl Case {
 const MACHINE_SEED: u64 = 0x1357_9bdf;
 
 /// Runs programs `first..first + count` of `config`; returns the first failure.
-fn run_batch(config: Config, first: u64, count: u64, report: bool) -> Option<String> {
+fn run_batch(config: Config, first: u64, count: u64, coverage: &mut Coverage) -> Option<String> {
     let mut lockstep = Lockstep::new(config, first)?;
+    lockstep.coverage = std::mem::take(coverage);
     let mut probe = Probe::new(config);
     let rounds: Vec<u64> = (0..ROUNDS).collect();
     for index in 0..count {
@@ -2953,14 +3021,12 @@ fn run_batch(config: Config, first: u64, count: u64, report: bool) -> Option<Str
         }
         let case = Case::new(config, first + index, index % CODE_SLOTS, &mut probe);
         if let Some(difference) = case.run(&mut lockstep, &rounds, true) {
+            *coverage = std::mem::take(&mut lockstep.coverage);
             drop(lockstep);
             return Some(case.reduce(difference));
         }
     }
-    if report {
-        let stats = lockstep.jit.harness.cpu.jit.as_ref().unwrap().stats();
-        println!("{config:?}\n  {:?}\n  {stats:?}", lockstep.coverage);
-    }
+    *coverage = lockstep.coverage;
     None
 }
 
@@ -2968,7 +3034,7 @@ fn run_batch(config: Config, first: u64, count: u64, report: bool) -> Option<Str
 fn check_config(config: Config) {
     const PROGRAMS: u64 = 48;
     let _guard = super::serialize_jit_tests();
-    if let Some(failure) = run_batch(config, 1, PROGRAMS, false) {
+    if let Some(failure) = run_batch(config, 1, PROGRAMS, &mut Coverage::default()) {
         panic!("{failure}");
     }
 }
@@ -3087,7 +3153,7 @@ fn run_hunt() {
     let started = std::time::Instant::now();
     let mut failures = 0;
     let mut programs = 0;
-    let first = seed;
+    let mut coverage: [Coverage; CONFIGS.len()] = std::array::from_fn(|_| Coverage::default());
     'hunt: loop {
         for (index, &config) in CONFIGS.iter().enumerate() {
             let config = Config {
@@ -3104,7 +3170,7 @@ fn run_hunt() {
             if started.elapsed().as_secs() >= seconds {
                 break 'hunt;
             }
-            if let Some(failure) = run_batch(config, seed, CODE_SLOTS, seed == first) {
+            if let Some(failure) = run_batch(config, seed, CODE_SLOTS, &mut coverage[index]) {
                 println!("FAILURE config {index}: {failure}\n");
                 failures += 1;
                 if failures >= MAX_FAILURES {
@@ -3114,6 +3180,11 @@ fn run_hunt() {
             programs += CODE_SLOTS;
         }
         seed += CODE_SLOTS;
+    }
+    for (index, coverage) in coverage.iter().enumerate() {
+        if coverage.rounds != 0 {
+            println!("config {index}: {coverage:?}");
+        }
     }
     println!("{programs} programs up to seed {seed}, {failures} failures");
     assert_eq!(failures, 0);

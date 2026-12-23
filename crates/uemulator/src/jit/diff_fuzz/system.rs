@@ -249,6 +249,44 @@ impl Machine {
         }
     }
 
+    /// The entries programs change, with where they are, without the bits the processor sets.
+    pub(super) fn mappings(&self) -> Vec<(u64, u64)> {
+        [(WINDOW_TABLE, WINDOW_PAGES), (ALIAS_TABLE, PDE_SPAN / PAGE)]
+            .into_iter()
+            .flat_map(|(table, entries)| (0..entries).map(move |index| table + index * 8))
+            .map(|entry| (entry, self.harness.read_u64(entry) & !SET_BY_PROCESSOR))
+            .collect()
+    }
+
+    /// Whether an entry has changed since `before`, but not to what a `remap` or `remap_code` of
+    /// the program at `address` or its twin writes there: a wild store did it, or a store into the
+    /// program changed the item first. Nothing need have invalidated the page then.
+    pub(super) fn has_stray_mapping(
+        &self,
+        before: &[(u64, u64)],
+        address: u64,
+        code: &[u8],
+        twin: Option<&[u8]>,
+    ) -> bool {
+        let now = self.mappings();
+        let changed = now.iter().zip(before).filter(|(now, before)| now != before);
+        let mut changed = changed.map(|(now, _)| now).peekable();
+        if changed.peek().is_none() {
+            return false;
+        }
+        let intact = |address: u64, code: &[u8]| {
+            let now = self.harness.read(address, code.len());
+            let remappings =
+                remappings(code).filter(|(range, _)| now[range.clone()] == code[range.clone()]);
+            remappings.map(|(_, mapping)| mapping).collect::<Vec<_>>()
+        };
+        let mut meant = intact(address, code);
+        if let Some(twin) = twin {
+            meant.extend(intact(address + TWIN_DISTANCE, twin));
+        }
+        changed.any(|mapping| !meant.contains(mapping))
+    }
+
     /// Undoes what a program may have done to the system in the round before.
     pub(super) fn begin_system_round(&mut self, config: Config, user: bool, rng: &mut Rng) {
         self.reset_alias(config);
@@ -378,16 +416,44 @@ pub(super) fn remap_code(base: u64, page: u8, twin: bool, user: bool) -> Vec<u8>
     [store, invlpg((CODE_ALIAS + index * PAGE) as u32)].concat()
 }
 
+/// Where `code` has a `change_entry` of a page table with its `invlpg`s, and the physical address
+/// and value (as in `Machine::mappings`) of the entry.
+fn remappings(code: &[u8]) -> impl Iterator<Item = (std::ops::Range<usize>, (u64, u64))> {
+    const STORE_BYTES: usize = 12;
+    const INVLPG_BYTES: usize = 8;
+    (0..code.len().saturating_sub(STORE_BYTES)).filter_map(|start| {
+        let operands = code[start..].strip_prefix(&STORE_IMMEDIATE)?;
+        let operand = |at: usize| u32::from_le_bytes(operands[at..at + 4].try_into().unwrap());
+        let offset = (operand(0) as u64).checked_sub(SYSTEM)?;
+        let entry = match offset & !(PAGE - 1) {
+            WINDOW_TABLE_PAGE => WINDOW_TABLE,
+            ALIAS_TABLE_PAGE => ALIAS_TABLE,
+            _ => return None,
+        } + offset % PAGE;
+        let mut end = start + STORE_BYTES;
+        while code[end..].starts_with(&INVLPG_ABSOLUTE) {
+            end += INVLPG_BYTES;
+        }
+        Some((start..end, (entry, operand(4) as u64 & !SET_BY_PROCESSOR)))
+    })
+}
+
+const SET_BY_PROCESSOR: u64 = PTE_ACCESSED | PTE_DIRTY;
+
+/// `mov qword [disp32], imm32` and `invlpg [disp32]` without their operands.
+const STORE_IMMEDIATE: [u8; 4] = [0x48, 0xc7, 0x04, 0x25];
+const INVLPG_ABSOLUTE: [u8; 4] = [0x0f, 0x01, 0x3c, 0x25];
+
 /// `mov qword [entry], value`
 fn change_entry(entry: u32, value: u32) -> Vec<u8> {
-    let mut code = vec![0x48, 0xc7, 0x04, 0x25];
+    let mut code = STORE_IMMEDIATE.to_vec();
     code.extend(entry.to_le_bytes());
     code.extend(value.to_le_bytes());
     code
 }
 
 fn invlpg(page: u32) -> Vec<u8> {
-    let mut code = vec![0x0f, 0x01, 0x3c, 0x25];
+    let mut code = INVLPG_ABSOLUTE.to_vec();
     code.extend(page.to_le_bytes());
     code
 }
