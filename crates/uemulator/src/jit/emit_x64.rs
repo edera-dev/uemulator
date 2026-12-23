@@ -2699,6 +2699,8 @@ impl<'a> Gen<'a> {
             self.flush_flags();
         }
         self.pending_flags = None;
+        // The next path writes its own lanes back; a call in it would store these again.
+        self.vector_cache = VectorCache::default();
         self.a.jmp(fallback.resume);
         self.prepaid_insns = prepaid;
         self.inlined = inlined;

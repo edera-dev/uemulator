@@ -326,8 +326,8 @@ impl Gen<'_> {
     }
 
     /// `source` as an operand legacy SSE takes: loaded into `HOST_XMM_SRC` when it is a vector in
-    /// memory. Even one the guest had to align: guest RAM need not start at a multiple of 16
-    /// bytes in the host (`Gen::require_alignment`), and the host would fault.
+    /// memory. Even one the guest had to align: generated code does not count on where guest RAM
+    /// starts in the host (`Gen::require_alignment`), and the host would fault.
     pub(super) fn packed_source(&mut self, source: Source) -> Source {
         match source {
             Source::Memory(m) if !self.addrs.vector_features.avx2 => {
