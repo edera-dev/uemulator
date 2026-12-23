@@ -391,6 +391,9 @@ pub(crate) struct Addrs {
     pub jump_targets: u32,
     /// The host compiles fixed-width SIMD, which the vector lowerings other than moves need.
     pub simd: bool,
+    /// Blocks start with the way out that the compile worker warms them up by
+    /// (`Code::enter_unless_warming`).
+    pub warmable: bool,
     /// Address of the CRC-32C slicing-by-4 tables (`cpu::crc32c_tables`, 1 KiB each, the byte
     /// table first) that crc32 looks bytes up in.
     pub crc32c_tables: u32,
@@ -961,6 +964,9 @@ impl<'a> Gen<'a> {
     fn finish(&mut self) {
         if self.self_loop.is_some() {
             self.end();
+            // Never reached, but to the validator the end of a loop without a result is, and the
+            // function owes an i64 there.
+            self.c.op(op::UNREACHABLE);
         }
         self.end();
     }
@@ -1811,9 +1817,8 @@ impl<'a> Gen<'a> {
     }
 
     /// Leaves the access just begun for its slow side unless the operand's guest address is a
-    /// multiple of `bytes`. The host address does not tell: the allocator aligns guest RAM to a few
-    /// bytes only (`Vec<u8>`), so there half the aligned operands can look misaligned, and the
-    /// misaligned ones that must raise #GP aligned.
+    /// multiple of `bytes`. Never the host address: it tells only while guest RAM starts a page of
+    /// the host (`GuestRam::zeroed`, but not every test), and a misaligned operand must raise #GP.
     fn require_alignment(&mut self, bytes: u32) {
         let low_bits = bytes as i64 - 1;
         match self.operand {
@@ -8954,9 +8959,8 @@ impl<'a> Gen<'a> {
             && self.link_cells != 0
             && jumps_to(self.insns, rips, self.entry_rip)
         {
-            // Of type i64 like the function: every way out of the loop leaves the block, so
-            // its end is never reached, and the function's result type checks after it.
-            self.c.begin_loop(BLOCK_I64);
+            // Every way out of the loop leaves the block, so its end is never reached.
+            self.c.begin_loop(BLOCK_VOID);
             self.self_loop = Some(self.c.depth());
         }
         self.plan = RegionPlan::of(self.insns, rips);
@@ -9290,7 +9294,13 @@ pub(crate) fn compile_block(
     {
         generator.c.recorder.profile = Some(super::profile::BlockProfile::for_block(insns, rips));
     }
+    if addrs.warmable {
+        generator.c.enter_unless_warming(CPU);
+    }
     generator.compile(rips, end_rip);
+    if addrs.warmable {
+        generator.c.end_of_warming();
+    }
     CompiledBlock {
         #[cfg(jit_profile)]
         profile: generator
