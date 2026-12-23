@@ -243,13 +243,16 @@ Those counts are of the first version, which took every read and write out of th
 
 So a request leaves the lock only while the disk's recent ones were slow (`SLOW_REQUEST`, 10 us).
 
-With the disk file uncached the difference is large. `disk.py --shared` also has the computing vCPUs time a 1 ms timer (`timer lateness`). One run on a busy machine, so only the size of it counts; "now" is the version that leaves the lock while requests are slow:
+With the disk file uncached, `disk.py --shared` also has the computing vCPUs time a 1 ms timer (`timer lateness`). Two runs of one round each, both on a machine busy with builds, so this is not a timing to rely on; "now" is the version that leaves the lock while requests are slow. virtio gained in both, NVMe clearly in only one:
 
-| uncached, raw | in place | now |
-|---|---:|---:|
-| the computing vCPUs, million loops per second: virtio / NVMe | 363 / 1204 | 1803 / 1776 |
-| a timer's mean lateness, us | 2301 / 264 | 17 / 20 |
-| the readers, IOPS | 9521 / 10572 | 10910 / 10615 |
+| uncached, raw | run 1: in place | now | run 2: in place | now |
+|---|---:|---:|---:|---:|
+| virtio: computing vCPUs, million loops per second | 492 | 1797 | 363 | 1803 |
+| virtio: a timer's mean lateness, us | 2493 | 17 | 2301 | 17 |
+| virtio: the readers, IOPS | 10017 | 10791 | 9521 | 10910 |
+| NVMe: computing vCPUs, million loops per second | 1186 | 1346 | 1204 | 1776 |
+| NVMe: a timer's mean lateness, us | 235 | 287 | 264 | 20 |
+| NVMe: the readers, IOPS | 10724 | 9938 | 10572 | 10615 |
 
 Looked at and left: NVMe on a raw image already cost what virtio does (the PRP change does not show in its count). SATA has INTx only and no NCQ, so it stays a little behind. IDE flushes in place.
 
