@@ -792,7 +792,9 @@ impl NestedLeafCache {
             .or_else(|| self.large.iter().find(covers))?;
         let rights = leaf.rights(supervisor);
         let allowed = match access {
-            super::mem::AccessKind::Write => rights.store,
+            super::mem::AccessKind::Write | super::mem::AccessKind::ShadowStackStore => {
+                rights.store
+            }
             super::mem::AccessKind::Exec => rights.fetch,
             super::mem::AccessKind::Read => true,
         };
@@ -1419,6 +1421,19 @@ impl Cpu {
             } if info1 & NPF_FINAL_ADDRESS != 0 => {
                 self.request_vmexit(VMEXIT_NPF, info1, info2 | offset, next_rip)
             }
+            other => other,
+        }
+    }
+
+    /// Notes in a nested fault that the access was one to a shadow stack.
+    pub(super) fn nested_shadow_stack_fault(&mut self, error: Exception) -> Exception {
+        match error {
+            Exception::Vmexit {
+                code: VMEXIT_NPF,
+                info1,
+                info2,
+                next_rip,
+            } => self.request_vmexit(VMEXIT_NPF, info1 | NPF_SHADOW_STACK, info2, next_rip),
             other => other,
         }
     }
@@ -2309,6 +2324,7 @@ const NPF_WRITE: u64 = 1 << 1;
 const NPF_USER: u64 = 1 << 2;
 const NPF_RESERVED: u64 = 1 << 3;
 const NPF_FETCH: u64 = 1 << 4;
+const NPF_SHADOW_STACK: u64 = 1 << 6;
 /// The fault happened on the final guest-physical address / while walking the guest's tables.
 const NPF_FINAL_ADDRESS: u64 = 1 << 32;
 const NPF_GUEST_TABLE_WALK: u64 = 1 << 33;
@@ -5462,6 +5478,89 @@ mod tests {
         }
     }
 
+    const GUEST_WRITABLE: u64 = 1 << 1;
+
+    /// Where the guest's 2 MiB page table entry for `NESTED_REMAPPED_GPA` is.
+    fn guest_leaf_of_the_remapped_page(h: &Harness) -> u64 {
+        const TABLE: u64 = 0x000f_ffff_ffff_f000;
+        let pdpt = h.read_u64(h.cpu.cr3 & TABLE) & TABLE;
+        (h.read_u64(pdpt) & TABLE) + (NESTED_REMAPPED_GPA >> 21) * 8
+    }
+
+    /// `nested_rig` whose guest has a kernel shadow stack, on the page the nested tables remap.
+    fn nested_shadow_stack_rig(code: &[u8]) -> Harness {
+        const ACCESSED_AND_DIRTY: u64 = 3 << 5;
+        let mut h = nested_rig(code);
+        let entry = guest_leaf_of_the_remapped_page(&h);
+        let leaf = h.read_u64(entry);
+        h.write_u64(entry, leaf & !GUEST_WRITABLE | ACCESSED_AND_DIRTY);
+        let (cr0, cr4) = (get(&h, SAVE_CR0, 8), get(&h, SAVE_CR4, 8));
+        put(&mut h, SAVE_CR0, 8, cr0 | CR0_WP);
+        put(&mut h, SAVE_CR4, 8, cr4 | super::super::cet::CR4_CET);
+        put(&mut h, SAVE_S_CET, 8, super::super::cet::CET_SH_STK_EN);
+        put(&mut h, SAVE_SSP, 8, NESTED_REMAPPED_GPA + 0x800);
+        h
+    }
+
+    /// incsspq rcx
+    const ASM_INCSSPQ_RCX: [u8; 5] = [0xf3, 0x48, 0x0f, 0xae, 0xe9];
+    /// call $+6; nop; cpuid (a call to the next instruction pushes nothing on a shadow stack)
+    const ASM_CALL_THEN_CPUID: [u8; 8] = [0xe8, 1, 0, 0, 0, 0x90, 0x0f, 0xa2];
+
+    /// A page is writable to the guest only if the nested tables say so too (APM Vol. 2 15.25.7),
+    /// which is how a hypervisor logs dirty pages: the shadow stacks among them.
+    #[test]
+    fn a_shadow_stack_store_needs_a_writable_nested_page() {
+        const READ_ONLY: u64 = NESTED_REMAPPED_HPA | 5;
+        // incsspq rcx (which reads the shadow stack); call $+6; nop; cpuid
+        let code = [&ASM_INCSSPQ_RCX[..], &ASM_CALL_THEN_CPUID].concat();
+        let mut h = nested_shadow_stack_rig(&code);
+        h.write_u64(NPT + 0x3000, READ_ONLY);
+        h.cpu.gpr[RCX] = 1;
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF);
+        assert_eq!(
+            get(&h, VMCB_EXITINFO1, 8),
+            NPF_PRESENT | NPF_WRITE | NPF_USER | NPF_SHADOW_STACK | NPF_FINAL_ADDRESS
+        );
+        assert_eq!(get(&h, VMCB_EXITINFO2, 8), NESTED_REMAPPED_GPA + 0x800);
+        assert_eq!(
+            get(&h, SAVE_RIP, 8),
+            GUEST_CODE + ASM_INCSSPQ_RCX.len() as u64
+        );
+        assert_eq!(get(&h, SAVE_RSP, 8), GUEST_STACK);
+    }
+
+    #[test]
+    fn a_shadow_stack_store_sets_the_nested_dirty_bit() {
+        const CLEAN: u64 = NESTED_REMAPPED_HPA | 7;
+        for (code, dirty) in [
+            ([&ASM_INCSSPQ_RCX[..], &[0x0f, 0xa2]].concat(), false),
+            ([&ASM_INCSSPQ_RCX[..], &ASM_CALL_THEN_CPUID].concat(), true),
+        ] {
+            let mut h = nested_shadow_stack_rig(&code);
+            h.write_u64(NPT + 0x3000, CLEAN);
+            h.cpu.gpr[RCX] = 1;
+            run(&mut h);
+            assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
+            assert_eq!(h.read_u64(NPT + 0x3000) & NPT_DIRTY != 0, dirty);
+        }
+    }
+
+    /// The guest's own tables come first (APM Vol. 2 15.25.6): a shadow stack on an ordinary page
+    /// is the guest's #PF whatever the nested tables say of the page.
+    #[test]
+    fn a_shadow_stack_store_to_an_ordinary_page_is_the_guests_fault() {
+        let mut h = nested_shadow_stack_rig(&ASM_CALL_THEN_CPUID);
+        h.write_u64(NPT + 0x3000, NESTED_REMAPPED_HPA | 5);
+        let entry = guest_leaf_of_the_remapped_page(&h);
+        let leaf = h.read_u64(entry);
+        h.write_u64(entry, leaf | GUEST_WRITABLE);
+        put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 1 << 14);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_EXCEPTION + 14);
+    }
+
     #[test]
     fn the_avic_doorbell_is_write_only() {
         let mut h = rig(ASM_HLT);
@@ -5538,6 +5637,8 @@ mod tests {
         a_debug_trap_held_back_by_mov_ss_does_not_reach_the_host,
         a_deferred_exit_leaves_nothing_of_a_32_bit_guest_in_the_host,
         decode_assists_describe_the_guests_instruction,
+        a_shadow_stack_store_needs_a_writable_nested_page,
+        a_shadow_stack_store_sets_the_nested_dirty_bit,
     );
     #[test]
     fn mcommit_exits_when_intercepted_and_is_ud_without_efer_mcommit_otherwise() {
