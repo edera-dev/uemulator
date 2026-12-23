@@ -12,6 +12,7 @@ use super::decode::{CodeMode, Insn, NO_SEG};
 use super::exception::Exception;
 use super::exec::{Loc, address_mask};
 use super::flags::*;
+use super::mem::AccessKind;
 use super::modes::real_mode_segment;
 use super::*;
 
@@ -736,6 +737,10 @@ impl Cpu {
             if input {
                 let destination = self.gpr[GPR_RDI] & amask;
                 let to = self.segment_access(SEG_ES, destination, size, true)?;
+                // Reading a port can take the byte from the device, so the store must not fault
+                // after it: the instruction would run again and lose data.
+                self.translate(to, AccessKind::Write, false)?;
+                self.translate(to.wrapping_add(size as u64 - 1), AccessKind::Write, false)?;
                 let value = self.dev.lock().io_in(port, size, now);
                 self.write(to, size, value as u64)?;
                 self.write_address_register(GPR_RDI, destination.wrapping_add(step), i);

@@ -9527,6 +9527,7 @@ impl<'a> Gen<'a> {
         self.plan = RegionPlan::of(self.insns, rips);
         self.rips = rips.to_vec();
         self.joins = vec![None; count];
+        self.a.expect_instructions(count);
         self.a.count_from(None, "link entry");
         if self.addrs.chain != 0 {
             self.link_entry();

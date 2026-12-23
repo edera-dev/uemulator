@@ -21,6 +21,7 @@ pub(crate) const MSR_FS_BASE: u32 = 0xc000_0100;
 pub(crate) const MSR_GS_BASE: u32 = 0xc000_0101;
 pub(crate) const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
 pub(crate) const MSR_TSC_AUX: u32 = 0xc000_0103;
+const DWORD_MASK: u64 = 0xffff_ffff;
 /// The cache line size CLZERO clears, and leaf 1 EBX reports in units of 8 bytes.
 const CLZERO_LINE_BYTES: u64 = 64;
 /// IA32_XSS: which supervisor state components xsaves/xrstors handle (none here).
@@ -282,6 +283,22 @@ impl Cpu {
         is_canonical_at(address, self.linear_address_bits())
     }
 
+    /// rdtsc and rdtscp: CPL 0 only under CR4.TSD.
+    pub(super) fn time_stamp_check(&self) -> ExecResult<()> {
+        if self.cr4 & CR4_TSD != 0 {
+            self.need_cpl0()?;
+        }
+        Ok(())
+    }
+
+    /// rdpmc: CPL 0 only without CR4.PCE.
+    pub(super) fn performance_counter_check(&self) -> ExecResult<()> {
+        if self.cr4 & CR4_PCE == 0 {
+            self.need_cpl0()?;
+        }
+        Ok(())
+    }
+
     /// #GP(0) unless CPL is 0.
     pub fn need_cpl0(&self) -> ExecResult<()> {
         if self.cpl != 0 {
@@ -518,6 +535,13 @@ impl Cpu {
         const OP_MOV_TO_CR: u16 = 0x122;
         const CR8: usize = 8;
         self.need_cpl0()?;
+        // Outside 64-bit mode, compatibility mode included, the moves are 32 bits wide: a read
+        // clears the register's upper half and a write ignores it.
+        let width = if self.is_long64() {
+            u64::MAX
+        } else {
+            DWORD_MASK
+        };
         let register = i.reg as usize;
         let gpr = i.rm as usize;
         match i.op {
@@ -533,19 +557,10 @@ impl Cpu {
                     },
                     _ => return Err(Exception::invalid_opcode()),
                 };
-                // Outside IA-32e mode the access is 32 bits wide and clears the upper half.
-                self.gpr[gpr] = if self.efer & EFER_LMA != 0 {
-                    value
-                } else {
-                    value & 0xffff_ffff
-                };
+                self.gpr[gpr] = value & width;
             }
             OP_MOV_TO_CR => {
-                let v = if self.efer & EFER_LMA != 0 {
-                    self.gpr[gpr]
-                } else {
-                    self.gpr[gpr] & 0xffff_ffff
-                };
+                let v = self.gpr[gpr] & width;
                 match register {
                     0 => self.write_cr0(v)?,
                     2 => self.cr2 = v,
@@ -609,16 +624,12 @@ impl Cpu {
             OP_MOV_FROM_DR => {
                 let index = self.debug_register_index(register)?;
                 self.general_detect()?;
-                self.gpr[gpr] = if self.efer & EFER_LMA != 0 {
-                    self.dr[index]
-                } else {
-                    self.dr[index] & 0xffff_ffff
-                };
+                self.gpr[gpr] = self.dr[index] & width;
             }
             _ => {
                 let index = self.debug_register_index(register)?;
                 self.general_detect()?;
-                let v = self.gpr[gpr];
+                let v = self.gpr[gpr] & width;
                 self.write_debug_register(index, v)?;
                 self.serialize();
             }
@@ -1270,9 +1281,7 @@ impl Cpu {
                 MODRM_SAVEPREVSSP if i.rep == REP_F3 => self.saveprevssp()?,
                 // Same CR4.TSD rule as rdtsc; ECX = IA32_TSC_AUX (zero-extended), EDX:EAX = TSC.
                 MODRM_RDTSCP => {
-                    if self.cr4 & CR4_TSD != 0 && self.cpl != 0 {
-                        return Err(Exception::general_protection(0));
-                    }
+                    self.time_stamp_check()?;
                     let tsc = self.tsc();
                     self.gpr[RAX] = tsc & 0xffff_ffff;
                     self.gpr[RDX] = tsc >> 32;
@@ -1375,7 +1384,8 @@ impl Cpu {
         } else {
             self.gpr[RAX]
         };
-        let line = self.linear_address(i, offset & !(CLZERO_LINE_BYTES - 1))?;
+        // A segment base need not be aligned: it is the linear address that is.
+        let line = self.linear_address(i, offset)? & !(CLZERO_LINE_BYTES - 1);
         self.translate(line, mem::AccessKind::Write, false)?;
         for qword in 0..CLZERO_LINE_BYTES / 8 {
             self.write(line + 8 * qword, 8, 0)?;
@@ -1428,9 +1438,7 @@ impl Cpu {
     /// it has enabled with this (also at shutdown, from `perf_reboot`), and `amd_uncore` its
     /// data-fabric and L3 counters.
     pub(super) fn rdpmc(&mut self) -> ExecResult<()> {
-        if self.cr4 & CR4_PCE == 0 && self.cpl != 0 {
-            return Err(Exception::general_protection(0));
-        }
+        self.performance_counter_check()?;
         let Some(value) = self.pmu_rdpmc(self.gpr[RCX] as u32) else {
             return Err(Exception::general_protection(0));
         };
@@ -5070,6 +5078,18 @@ mod sys_tests {
             assert_eq!(stop, general_protection(0));
             assert_eq!(h.cpu.rip, CODE_BASE + 3, "stopped at the hlt, after clzero");
             assert_eq!(h.read(DATA, 64), [0; 64]);
+        }
+
+        #[test]
+        fn clzero_aligns_the_linear_address_not_the_offset() {
+            // fs clzero; hlt
+            let h = run_ok(&[0x64, 0x0f, 0x01, 0xfc, 0xf4], |h| {
+                h.write(DATA, &[0xaa; 128]);
+                h.cpu.seg[SEG_FS].base = 0x20;
+                h.cpu.gpr[RAX] = DATA;
+            });
+            assert_eq!(h.read(DATA, 64), [0; 64]);
+            assert_eq!(h.read(DATA + 64, 64), [0xaa; 64]);
         }
 
         #[test]
