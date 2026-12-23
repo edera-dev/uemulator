@@ -1397,6 +1397,79 @@ fn adcx_and_adox_chains_leave_their_carries_to_every_reader() {
     );
 }
 
+/// Two flag writers in a row, where the second takes something from the first (a carry-in, the
+/// flags a count of zero keeps) or writes a register the first one's record names, on registers
+/// that are pinned to host registers and on some that are not on any backend.
+#[test]
+fn a_flag_writer_after_another_takes_its_carry_and_replaces_its_record() {
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0x48, 0x01, 0xc0],             // add rax, rax
+        &[0x4d, 0x01, 0xc9],             // add r9, r9
+        &[0x41, 0x29, 0xc1],             // sub r9d, eax
+        &[0x4c, 0x11, 0xc8],             // adc rax, r9
+        &[0x41, 0x19, 0xc9],             // sbb r9d, ecx
+        &[0x66, 0x11, 0xc0],             // adc ax, ax
+        &[0x10, 0xe1],                   // adc cl, ah
+        &[0x18, 0xc4],                   // sbb ah, al
+        &[0x48, 0x83, 0xd1, 0x00],       // adc rcx, 0
+        &[0x48, 0x13, 0x03],             // adc rax, [rbx]
+        &[0x11, 0x03],                   // adc [rbx], eax
+        &[0x48, 0x83, 0x1b, 0x01],       // sbb qword [rbx], 1
+        &[0x48, 0xff, 0xc0],             // inc rax
+        &[0x41, 0xff, 0xc9],             // dec r9d
+        &[0xfe, 0xcc],                   // dec ah
+        &[0xfe, 0x03],                   // inc byte [rbx]
+        &[0xd1, 0xe0],                   // shl eax, 1
+        &[0x48, 0xc1, 0xe0, 0x05],       // shl rax, 5
+        &[0x41, 0xc1, 0xe9, 0x03],       // shr r9d, 3
+        &[0xc0, 0xe8, 0x07],             // shr al, 7
+        &[0x66, 0xc1, 0xe0, 0x0f],       // shl ax, 15
+        &[0x49, 0xc1, 0xf9, 0x21],       // sar r9, 33
+        &[0xd3, 0xe8],                   // shr eax, cl
+        &[0xc1, 0xc0, 0x03],             // rol eax, 3
+        &[0x49, 0x0f, 0xaf, 0xc1],       // imul rax, r9
+        &[0x44, 0x6b, 0xc8, 0x11],       // imul r9d, eax, 17
+        &[0x49, 0xf7, 0xd9],             // neg r9
+        &[0xf7, 0xd8],                   // neg eax
+        &[0xf6, 0xdc],                   // neg ah
+        &[0x4c, 0x39, 0xc8],             // cmp rax, r9
+        &[0x41, 0x80, 0xf9, 0x80],       // cmp r9b, 0x80
+        &[0x4d, 0x85, 0xc9],             // test r9, r9
+        &[0x41, 0x85, 0xc1],             // test r9d, eax
+        &[0x3a, 0x23],                   // cmp ah, [rbx]
+        &[0x0f, 0x9f, 0xc0],             // setg al
+        &[0x41, 0x0f, 0x92, 0xc1],       // setb r9b
+        &[0x0f, 0x9d, 0xc4],             // setge ah
+        &[0x4c, 0x0f, 0x4f, 0xc8],       // cmovg r9, rax
+        &[0x41, 0x0f, 0x46, 0xc1],       // cmovbe eax, r9d
+        &[0x48, 0x0f, 0x42, 0x03],       // cmovb rax, [rbx]
+        &[0x66, 0x41, 0x0f, 0x48, 0xc1], // cmovs ax, r9w
+        &[0x0f, 0xc8],                   // bswap eax
+        &[0x48, 0x8d, 0x44, 0x88, 0x03], // lea rax, [rax + rcx * 4 + 3]
+    ];
+    let mut producers = Vec::new();
+    for first in writers {
+        for second in writers {
+            // mov r9, rdx
+            producers.push([&[0x49, 0x89, 0xd1][..], first, second].concat());
+        }
+    }
+    let producers: Vec<&[u8]> = producers.iter().map(|code| &code[..]).collect();
+    let mut readers = every_condition();
+    readers.push(vec![0x90]);
+    let operands = [
+        (0x8000_0000_8000_8080, 1, u64::MAX),
+        (0x7fff_ffff_ffff_ffff, 0x20, 0x7fff_ffff),
+    ];
+    check_flag_paths(
+        &producers,
+        &[&[], &[0x48, 0x8b, 0x37]], // mov rsi, [rdi] (faults)
+        &readers,
+        &operands,
+    );
+}
+
 #[test]
 fn multiplies_and_negations_reach_every_reader_from_a_pending_record() {
     #[rustfmt::skip]
