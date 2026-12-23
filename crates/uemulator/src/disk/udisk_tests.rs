@@ -14,6 +14,7 @@ const BASE_ID: [u8; 16] = *b"udisk-test-base!";
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Op {
     Write(u64, usize),
+    Barrier,
     Flush,
 }
 
@@ -61,6 +62,10 @@ impl ImageStorage for Shared {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.log.lock().unwrap().push(Op::Flush);
+        Ok(())
+    }
+    fn write_barrier(&mut self) -> io::Result<()> {
+        self.log.lock().unwrap().push(Op::Barrier);
         Ok(())
     }
     fn read_only(&self) -> bool {
@@ -457,6 +462,69 @@ mod reading_and_writing {
     }
 
     #[test]
+    fn a_request_over_clusters_that_lie_side_by_side_is_one_read_or_write() {
+        let storage = Shared::default();
+        let mut disk = Udisk::create(storage.clone(), &UdiskOptions::new(MIB, ID), None).unwrap();
+        storage.take_log();
+        let data = pattern(4 * CLUSTER, 3);
+        disk.write_at(0, &data).unwrap();
+        assert_eq!(
+            storage.take_log(),
+            vec![Op::Write(CLUSTER as u64, data.len())]
+        );
+        assert_eq!(read(&mut disk, 0, data.len()), data);
+        // Zeros in the middle are not stored, so what follows them is a write of its own.
+        let mut holed = pattern(3 * CLUSTER, 5);
+        holed[CLUSTER + SUB_BLOCK..2 * CLUSTER].fill(0);
+        disk.write_at(8 * CLUSTER as u64, &holed).unwrap();
+        assert_eq!(
+            storage.take_log(),
+            vec![
+                Op::Write(5 * CLUSTER as u64, CLUSTER + SUB_BLOCK),
+                Op::Write(7 * CLUSTER as u64, CLUSTER),
+            ]
+        );
+        assert_eq!(read(&mut disk, 8 * CLUSTER as u64, holed.len()), holed);
+        // Clusters written back to front are apart in the file, and still read in order.
+        disk.write_at(13 * CLUSTER as u64, &data[CLUSTER..2 * CLUSTER])
+            .unwrap();
+        disk.write_at(12 * CLUSTER as u64, &data[..CLUSTER])
+            .unwrap();
+        assert_eq!(
+            read(&mut disk, 12 * CLUSTER as u64, 2 * CLUSTER),
+            data[..2 * CLUSTER]
+        );
+    }
+
+    #[test]
+    fn a_write_that_fails_half_way_leaves_no_map_entry_for_what_was_not_stored() {
+        struct FailsAfter(Vec<u8>, u32);
+        impl ImageStorage for FailsAfter {
+            fn len(&self) -> u64 {
+                ImageStorage::len(&self.0)
+            }
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                ImageStorage::read_at(&mut self.0, offset, buf)
+            }
+            fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+                self.1 = self
+                    .1
+                    .checked_sub(1)
+                    .ok_or_else(|| io::Error::other("no space"))?;
+                ImageStorage::write_at(&mut self.0, offset, data)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        const WRITES_OF_CREATE: u32 = 2;
+        let storage = FailsAfter(Vec::new(), WRITES_OF_CREATE);
+        let mut disk = Udisk::create(storage, &UdiskOptions::new(MIB, ID), None).unwrap();
+        assert!(disk.write_at(0, &pattern(2 * CLUSTER, 1)).is_err());
+        assert_eq!(read(&mut disk, 0, 2 * CLUSTER), vec![0; 2 * CLUSTER]);
+    }
+
+    #[test]
     fn flush_makes_data_durable_before_writing_the_map() {
         let storage = Shared::default();
         let mut disk = Udisk::create(storage.clone(), &UdiskOptions::new(MIB, ID), None).unwrap();
@@ -469,7 +537,7 @@ mod reading_and_writing {
             storage.take_log(),
             vec![
                 Op::Write(CLUSTER as u64, SUB_BLOCK),
-                Op::Flush,
+                Op::Barrier,
                 Op::Write(4096, 16 * 8),
                 Op::Flush,
             ]

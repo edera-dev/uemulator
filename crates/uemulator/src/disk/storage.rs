@@ -14,9 +14,14 @@ pub trait ImageStorage: Send {
     /// Must fill `buf` completely or fail; reading past `len()` fails.
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()>;
-    /// Makes every completed write durable before returning: the udisk writer orders its map
-    /// updates on it.
+    /// Makes every completed write durable before returning.
     fn flush(&mut self) -> io::Result<()>;
+    /// Keeps every write completed so far ahead of every later one in reaching the medium,
+    /// without promising that any has: `flush` promises that, for all of them. Storage with no
+    /// cheaper way flushes.
+    fn write_barrier(&mut self) -> io::Result<()> {
+        self.flush()
+    }
     fn read_only(&self) -> bool {
         false
     }
@@ -37,6 +42,9 @@ impl<T: ImageStorage + ?Sized> ImageStorage for Box<T> {
     }
     fn flush(&mut self) -> io::Result<()> {
         (**self).flush()
+    }
+    fn write_barrier(&mut self) -> io::Result<()> {
+        (**self).write_barrier()
     }
     fn read_only(&self) -> bool {
         (**self).read_only()

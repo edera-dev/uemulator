@@ -163,8 +163,9 @@ a crash at any point leave a consistent image.
    before (zeros or the base) and stores the full sub-block. A write to a sub-block already in
    state data changes just the bytes written.
 3. **Map changes wait for a flush.** Changed map entries stay in memory. On a flush (the guest's
-   flush request, or closing the image) the writer, in this order: makes the data it wrote
-   durable (`fsync`), writes the changed map pages, and makes them durable.
+   flush request, or closing the image) the writer makes sure the data it wrote reaches the medium
+   before the map can (`fsync`, or a write barrier such as macOS's `F_BARRIERFSYNC`), writes the
+   changed map pages, and then makes everything durable before it reports the flush done.
 
 A crash before step 3 completes loses the writes since the last flush, which a guest that did not
 flush may not rely on, and may leave appended clusters that nothing points to; those cost space
