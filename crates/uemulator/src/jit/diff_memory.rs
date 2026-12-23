@@ -10,7 +10,7 @@ use crate::testkit::*;
 const PAGE_BYTES: u64 = 4096;
 const PTE_PRESENT: u64 = 1;
 const PTE_WRITABLE: u64 = 2;
-const CR0_WRITE_PROTECT: u64 = 1 << 16;
+pub(super) const CR0_WRITE_PROTECT: u64 = 1 << 16;
 /// A page table (free RAM) that maps the 2 MiB around `SCRATCH` with 4 KiB pages, so single pages
 /// can be made absent or read-only. `boot::load` identity-maps everything with 2 MiB pages.
 const PAGE_TABLE: u64 = 0x30_0000;
@@ -23,7 +23,7 @@ const HUGE_PAGE_SHIFT: u32 = 21;
 pub(super) const RW_BEFORE_UNMAPPED: u64 = SCRATCH + 0x10_000;
 const UNMAPPED: u64 = SCRATCH + 0x11_000;
 const RW_AFTER_UNMAPPED: u64 = SCRATCH + 0x12_000;
-const READ_ONLY: u64 = SCRATCH + 0x13_000;
+pub(super) const READ_ONLY: u64 = SCRATCH + 0x13_000;
 pub(super) const RW_AFTER_READ_ONLY: u64 = SCRATCH + 0x14_000;
 pub(super) const LAYOUT_PAGES: [u64; 5] = [
     RW_BEFORE_UNMAPPED,
@@ -1212,12 +1212,16 @@ const TURNS_BEHIND_SHARED_PROBES: [u8; 99] = [
 
 /// Generated code serves a displaced page itself on aarch64 (`arch_a64::displaced_access` for one
 /// access, `arch_a64::displaced_probe` for a probe that several share or a vector's): Rust sees
-/// the walks that fill the entries and one probe in `TLB_DISPLACED_HITS_PER_SWAP`, no more.
-#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+/// the walks that fill the entries and one probe in `TLB_DISPLACED_HITS_PER_SWAP`, no more. The
+/// WebAssembly blocks have `helper_tlb_entry` find it, which swaps too, and come to the slow path
+/// for the walks alone.
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "wasm32")))]
 #[test]
 fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
     use super::helpers::SLOW_ACCESSES;
-    use crate::cpu::mem::{tlb_slot, tlb_stack_index};
+    use crate::cpu::mem::tlb_slot;
+    #[cfg(target_arch = "aarch64")]
+    use crate::cpu::mem::tlb_stack_index;
     const ITERATIONS: u64 = 3200;
     /// xchg rsi, rdi; dec edx; jnz to the start of the loop
     const TURN: [u8; 5] = [0x48, 0x87, 0xfe, 0xff, 0xca];
@@ -1279,24 +1283,41 @@ fn two_pages_of_one_slot_used_in_turns_stay_in_generated_code() {
             }
         }
         SLOW_ACCESSES.set(0);
+        #[cfg(target_arch = "wasm32")]
+        super::helpers::TLB_ENTRY_CALLS.set(0);
         harness.run_to_halt();
         let in_rust = SLOW_ACCESSES.get();
-        let swaps = ITERATIONS / 2 / crate::cpu::TLB_DISPLACED_HITS_PER_SWAP;
-        // What goes through rsp copies either page's entry to the stack's, without a swap; the
-        // rest swaps, or it never used the displaced entry at all.
-        let expected = if through_rsp {
-            let held = harness.cpu.tlb[tlb_stack_index(false)];
+        #[cfg(target_arch = "wasm32")]
+        {
+            const FIRST_TOUCHES: u64 = 8;
+            let _ = through_rsp;
+            let found = super::helpers::TLB_ENTRY_CALLS.get();
             assert!(
-                pages.contains(&(held.tag << 12 | 0x100)),
-                "{name}: the stack entry has {held:x?}"
+                in_rust <= FIRST_TOUCHES && found >= ITERATIONS / 4,
+                "{name}: {in_rust} of {ITERATIONS} accesses took the slow path, {found} \
+                 looked for a displaced entry"
             );
-            0..=8
-        } else {
-            swaps / 2..=swaps + 8
-        };
-        assert!(
-            expected.contains(&in_rust),
-            "{name}: {in_rust} of {ITERATIONS} accesses went through Rust, {swaps} swaps expected"
-        );
+            continue;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let swaps = ITERATIONS / 2 / crate::cpu::TLB_DISPLACED_HITS_PER_SWAP;
+            // What goes through rsp copies either page's entry to the stack's, without a swap; the
+            // rest swaps, or it never used the displaced entry at all.
+            let expected = if through_rsp {
+                let held = harness.cpu.tlb[tlb_stack_index(false)];
+                assert!(
+                    pages.contains(&(held.tag << 12 | 0x100)),
+                    "{name}: the stack entry has {held:x?}"
+                );
+                0..=8
+            } else {
+                swaps / 2..=swaps + 8
+            };
+            assert!(
+                expected.contains(&in_rust),
+                "{name}: {in_rust} of {ITERATIONS} accesses went through Rust, {swaps} swaps expected"
+            );
+        }
     }
 }
