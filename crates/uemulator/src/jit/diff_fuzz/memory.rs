@@ -103,7 +103,7 @@ impl Generator<'_> {
             PTE_P | PTE_W
         };
         let usable: Vec<u64> = (0..WINDOW_PAGES - 1)
-            .filter(|&page| self.probe.0.page_flags(self.config, page) & needed == needed)
+            .filter(|&page| self.probe.machine.page_flags(self.config, page) & needed == needed)
             .collect();
         *self.rng.pick(&usable)
     }
