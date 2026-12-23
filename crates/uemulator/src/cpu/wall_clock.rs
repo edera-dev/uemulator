@@ -5,8 +5,8 @@ use crate::sync::{Arc, Mutex};
 
 /// The most guest time that passes between two reads of the clock. A longer gap means the host
 /// was not running the machine: Chrome froze the tab's workers, the laptop slept, a disk read
-/// from a URL blocked the thread. Every wait in the emulator is a millisecond or two (`wait_on_host`,
-/// `vcpus::MAX_SLEEP`, the page's idle hook), so a healthy machine reads the clock far more often
+/// from a URL blocked the thread. Every wait in the emulator is ten milliseconds or less
+/// (`vcpus::device_sleep`, the page's idle hook), so a healthy machine reads the clock far more often
 /// than this. Passing a stall on whole makes a busy Linux guest report a soft lockup or an RCU
 /// stall; QEMU likewise stops the guest clock while a VM is stopped.
 pub(crate) const MAX_HOST_GAP_NS: u64 = 100_000_000;

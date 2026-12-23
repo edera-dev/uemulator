@@ -1905,6 +1905,15 @@ const READ_THE_SLOT_RIVAL: [u8; 6] = [0x8b, 0x83, 0x00, 0x00, 0x00, 0x01];
 const _: () = assert!(SLOT_STRIDE == 0x100_0000);
 /// mov al, [CODE_PAGE_DATA + SLOT_STRIDE], which pushes the code page's entry out of its slot
 const READ_THE_CODE_PAGES_RIVAL: [u8; 7] = [0x8a, 0x04, 0x25, 0x00, 0x38, 0x00, 0x01];
+/// mov eax, [rsp], which `SHOOTDOWN_WORKER` does in place of `mov eax, [rbx]` to use the stack
+/// entry (`TLB_HEADER_ENTRIES`), and what puts the page there: mov [rsp], eax, which makes it
+/// writable, and another load, with mov rsp, rbx in between so that they do not share a probe.
+const READ_THROUGH_RSP: [u8; 3] = [0x8b, 0x04, 0x24];
+const FILL_THE_STACK_ENTRY: [u8; 15] = [
+    0x8b, 0x04, 0x24, 0x48, 0x89, 0xdc, 0x89, 0x04, 0x24, 0x48, 0x89, 0xdc, 0x8b, 0x04, 0x24,
+];
+/// Where the worker's two reads are.
+const SHOOTDOWN_WORKER_READS: [usize; 2] = [0, 32];
 /// Where `invlpgb; tlbsync` sit in `SHOOTDOWN_BSP`.
 const SHOOTDOWN_BSP_FLUSH: core::ops::Range<usize> = 15..21;
 
@@ -1920,9 +1929,17 @@ pub(super) fn leaf_entry(cpu: &Cpu, linear: u64) -> u64 {
     table + index(0)
 }
 
+/// Where the worker has the translation when it is flushed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum HeldIn {
+    ItsSlot,
+    /// Pushed out of the slot.
+    TheDisplacedEntry,
+    TheStackEntry,
+}
+
 /// Runs the shootdown on two threaded vCPUs and returns what the worker read after it.
-/// With `displaced` its translation has been pushed out of the TLB slot before the flush.
-fn worker_reads_after_a_remap(bsp_code: &[u8], displaced: bool, jit: bool) -> u32 {
+fn worker_reads_after_a_remap(bsp_code: &[u8], held: HeldIn, jit: bool) -> u32 {
     use super::test_support::PTE_PRESENT_WRITABLE_USER;
     let run = run_threads_with(
         bsp_code,
@@ -1930,7 +1947,12 @@ fn worker_reads_after_a_remap(bsp_code: &[u8], displaced: bool, jit: bool) -> u3
         jit,
         |cpu| {
             let mut worker = SHOOTDOWN_WORKER.to_vec();
-            if displaced {
+            if held == HeldIn::TheStackEntry {
+                let [first, second] = SHOOTDOWN_WORKER_READS;
+                worker.splice(second..second + 2, READ_THROUGH_RSP);
+                worker.splice(first..first + 2, FILL_THE_STACK_ENTRY);
+            }
+            if held == HeldIn::TheDisplacedEntry {
                 worker.splice(
                     SHOOTDOWN_WORKER_READ_ONCE..SHOOTDOWN_WORKER_READ_ONCE,
                     READ_THE_SLOT_RIVAL,
@@ -1958,7 +1980,11 @@ fn worker_reads_after_a_remap(bsp_code: &[u8], displaced: bool, jit: bool) -> u3
             bsp.gpr[crate::testkit::RCX] = 0;
             bsp.gpr[crate::testkit::RDX] = 0;
             let worker = &mut others[0];
-            start_in_long_mode(worker, bsp, STALE_WORKER_CODE, STALE_WORKER_STACKS + 0x1000);
+            let stack = match held {
+                HeldIn::TheStackEntry => SHOOTDOWN_VIRTUAL,
+                _ => STALE_WORKER_STACKS + 0x1000,
+            };
+            start_in_long_mode(worker, bsp, STALE_WORKER_CODE, stack);
             worker.gpr[crate::testkit::RBX] = SHOOTDOWN_VIRTUAL;
         },
     );
@@ -1975,16 +2001,20 @@ fn invlpgb_and_tlbsync_drop_another_running_vcpus_stale_translation() {
     both_engines(|jit| {
         let mut without_flush = SHOOTDOWN_BSP.to_vec();
         without_flush.splice(SHOOTDOWN_BSP_FLUSH, [0x90; 6]);
-        for displaced in [false, true] {
+        for held in [
+            HeldIn::ItsSlot,
+            HeldIn::TheDisplacedEntry,
+            HeldIn::TheStackEntry,
+        ] {
             assert_eq!(
-                worker_reads_after_a_remap(&without_flush, displaced, jit),
+                worker_reads_after_a_remap(&without_flush, held, jit),
                 SHOOTDOWN_OLD_VALUE,
-                "jit {jit}, displaced {displaced}: the worker's TLB really holds the old page"
+                "jit {jit}, {held:?}: the worker's TLB really holds the old page"
             );
             assert_eq!(
-                worker_reads_after_a_remap(&SHOOTDOWN_BSP, displaced, jit),
+                worker_reads_after_a_remap(&SHOOTDOWN_BSP, held, jit),
                 SHOOTDOWN_NEW_VALUE,
-                "jit {jit}, displaced {displaced}"
+                "jit {jit}, {held:?}"
             );
         }
     });

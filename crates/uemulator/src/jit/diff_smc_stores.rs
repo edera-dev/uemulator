@@ -496,3 +496,77 @@ fn every_store_into_the_running_code_takes_effect_at_the_next_instruction() {
 fn every_ordered_store_into_the_running_code_takes_effect_at_the_next_instruction() {
     check_every_store(true);
 }
+
+/// Two pages used in turns share a TLB slot, so the store reaches its page through the slot's
+/// displaced entry (`TLB_DISPLACED_OFFSET`). The page has no code when that entry is made, and is
+/// translated, by another mapping, before the next store: the entry must no longer let it through.
+/// The store is ahead of the call to the code, or in it just before the bytes it changes.
+#[test]
+fn a_displaced_entry_lets_no_store_into_a_page_translated_since() {
+    /// mov edx, [rdi]; mov [rdi], edx
+    const FIRST_STORE: [u8; 4] = [0x8b, 0x17, 0x89, 0x17];
+    /// again: mov [rsi], r8; add eax, ebp; movd xmm1, eax
+    const DISPLACE: [u8; 9] = [0x4c, 0x89, 0x06, 0x01, 0xe8, 0x66, 0x0f, 0x6e, 0xc8];
+    /// mov [rsi], r8; call rbx; dec ecx; jnz again; hlt, but for the distance
+    const CALL: [u8; 9] = [0x4c, 0x89, 0x06, 0xff, 0xd3, 0xff, 0xc9, 0x75, 0];
+    const HLT: u8 = 0xf4;
+    const RET: u8 = 0xc3;
+    const VICTIM_STORES: [&[u8]; 4] = [
+        // mov [rdi], eax
+        &[0x89, 0x07],
+        // add [rdi], ebp
+        &[0x01, 0x2f],
+        // lock add [rdi], ebp
+        &[0xf0, 0x01, 0x2f],
+        // movd [rdi], xmm1
+        &[0x66, 0x0f, 0x7e, 0x0f],
+    ];
+    const ITERATIONS: u64 = 20;
+    const IMMEDIATE_STEP: u64 = 1 << 24;
+    const VICTIM_PAGE: u64 = CODE_PAGE + PAGE;
+    const RIVAL_OF_ALIAS: u64 = CODE_ALIAS + crate::cpu::TLB_ENTRIES_PER_MODE as u64 * PAGE;
+    // The immediates are 2, 3 and so on.
+    const SUM: u64 = ITERATIONS * (ITERATIONS + 3) / 2;
+
+    for store in VICTIM_STORES {
+        for in_the_victim in [false, true] {
+            let (ahead, inside): (&[u8], &[u8]) = match in_the_victim {
+                false => (store, &[]),
+                true => (&[], store),
+            };
+            let mut code = [&FIRST_STORE[..], &DISPLACE, ahead, &CALL].concat();
+            let distance = FIRST_STORE.len() as i64 - code.len() as i64;
+            *code.last_mut().unwrap() = distance as u8;
+            code.push(HLT);
+            code.resize((VICTIM_PAGE - CODE_BASE) as usize, INT3);
+            code.extend(inside);
+            code.extend(OLD_VICTIM);
+            code.push(RET);
+            let setup = |harness: &mut Harness| {
+                harness.cpu.cr4 |= CR4_OSFXSR;
+                let mut tables = PageTables::new(&mut harness.cpu);
+                let stack = SAVED_RSP & !(PAGE - 1);
+                for (page, physical) in [
+                    (CODE_PAGE, CODE_PAGE),
+                    (VICTIM_PAGE, VICTIM_PAGE),
+                    (CODE_ALIAS, VICTIM_PAGE),
+                    (RIVAL_OF_ALIAS, NEW_BYTES),
+                    (stack, stack),
+                ] {
+                    tables.map_4k(&mut harness.cpu, page, physical, PTE_PRESENT_WRITABLE_USER);
+                }
+                let gpr = &mut harness.cpu.gpr;
+                gpr[RAX] = u32::from_le_bytes(OLD_VICTIM) as u64;
+                gpr[RCX] = ITERATIONS;
+                gpr[RBX] = VICTIM_PAGE;
+                gpr[RSP] = SAVED_RSP;
+                gpr[RBP] = IMMEDIATE_STEP;
+                gpr[RSI] = RIVAL_OF_ALIAS;
+                gpr[RDI] = CODE_ALIAS + inside.len() as u64;
+                gpr[R12] = 0;
+            };
+            let result = check_with(&code, setup);
+            assert_eq!(result.interpreter.cpu.gpr[R12], SUM, "{store:02x?}");
+        }
+    }
+}

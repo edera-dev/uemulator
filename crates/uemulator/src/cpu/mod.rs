@@ -583,7 +583,7 @@ pub(crate) const TLB_INDEX_BITS: usize = 12;
 pub(crate) const TLB_ENTRIES_PER_MODE: usize = 1 << TLB_INDEX_BITS;
 /// Bytes from a slot's data entry to its exec entry in `Cpu::tlb`: each half is the data
 /// entries, the exec entries and the displaced data entries, so the offsets are the same in both
-/// halves.
+/// halves (`tlb_active_base` is the first data entry's address).
 pub(crate) const TLB_EXEC_OFFSET: usize = TLB_ENTRIES_PER_MODE * core::mem::size_of::<TlbEntry>();
 /// Bytes from a slot's data entry to its displaced one: the data entry another page last pushed
 /// out of the slot (`Cpu::fill_tlb`). The inline probes never look there, only what they miss to
@@ -592,10 +592,27 @@ pub(crate) const TLB_EXEC_OFFSET: usize = TLB_ENTRIES_PER_MODE * core::mem::size
 /// stack and libc's data of a small static-PIE or musl program with address randomization off
 /// (0x7fffffffe000 and 0x7ffff7ffe000), 377 million walks in one shell loop.
 pub(crate) const TLB_DISPLACED_OFFSET: usize = 2 * TLB_EXEC_OFFSET;
+/// Entries in front of each half's data entries, one cache line. The last is the half's stack
+/// entry, the others are unused.
+///
+/// The stack entry is a translation of its own for what goes through rsp in generated code: that
+/// probe needs no slot, and the stack's page competes with no other for one. Only the aarch64
+/// backend uses it. It is a copy of a data or displaced entry that lets stores through
+/// (`arch_a64::stack_refill`), and its tag is the page's number, not its address, so that one
+/// instruction compares it (`EMPTY_STACK_ENTRY` is no page's). Everything that empties entries or
+/// takes the write right from them has to empty it (`empty_stack_entries`).
+pub(crate) const TLB_HEADER_ENTRIES: usize = 4;
+pub(crate) const TLB_HEADER_BYTES: usize = TLB_HEADER_ENTRIES * core::mem::size_of::<TlbEntry>();
+pub(crate) const EMPTY_STACK_ENTRY: TlbEntry = TlbEntry {
+    tag: u64::MAX,
+    addend: 0,
+};
 /// Bytes of one privilege's half of `Cpu::tlb`.
-pub(crate) const TLB_HALF_BYTES: usize = 3 * TLB_EXEC_OFFSET;
-/// Entries in `Cpu::tlb`: data, exec and displaced data, for each privilege.
-pub(crate) const TLB_LEN: usize = 6 * TLB_ENTRIES_PER_MODE;
+pub(crate) const TLB_HALF_BYTES: usize = TLB_HEADER_BYTES + 3 * TLB_EXEC_OFFSET;
+/// Entries of one privilege's half of `Cpu::tlb`: the header, data, exec and displaced data.
+pub(crate) const TLB_HALF_ENTRIES: usize = TLB_HEADER_ENTRIES + 3 * TLB_ENTRIES_PER_MODE;
+#[cfg(test)]
+pub(crate) const TLB_LEN: usize = 2 * TLB_HALF_ENTRIES;
 /// How many accesses displaced entries serve in a row before one changes places with its slot's
 /// data entry. Of two pages in use at once one is then nearly always in the fast place, which
 /// swapping every time would not give, and a page in use pushed out by one that is not soon comes
@@ -604,7 +621,11 @@ pub(crate) const TLB_DISPLACED_HITS_PER_SWAP: u64 = 32;
 
 /// A fresh `Cpu::tlb` (or SVM's parked one), every entry empty.
 pub(crate) fn empty_tlb() -> Vec<TlbEntry> {
-    (0..TLB_LEN).map(TlbEntry::empty).collect()
+    let half = || {
+        let header = core::iter::repeat_n(EMPTY_STACK_ENTRY, TLB_HEADER_ENTRIES);
+        header.chain((0..3 * TLB_ENTRIES_PER_MODE).map(TlbEntry::empty))
+    };
+    half().chain(half()).collect()
 }
 
 /// Length of `Cpu::tlb_filled`: a bit for each slot of both halves.
@@ -873,7 +894,8 @@ pub(crate) struct Cpu {
     /// Host address of `ram[0]`.
     #[snapshot(skip)]
     pub ram_base: u64,
-    /// Two halves, supervisor then user, each `TLB_ENTRIES_PER_MODE` data entries, as many exec
+    /// Two halves, supervisor then user, each a header with the stack entry
+    /// (`TLB_HEADER_ENTRIES`), `TLB_ENTRIES_PER_MODE` data entries, as many exec
     /// entries and as many displaced data entries (`TlbEntry`, `TLB_EXEC_OFFSET`,
     /// `TLB_DISPLACED_OFFSET`). Fixed size, so its address is stable for `tlb_active_base`.
     /// Indexed through `tlb_data_index`/`tlb_exec_index`/`tlb_displaced_index` by slot.
@@ -1489,11 +1511,15 @@ impl Cpu {
         cpu
     }
 
+    /// The address of the first data entry of one half of `tlb`.
+    pub(crate) fn tlb_half_base(&self, user: bool) -> u64 {
+        self.tlb.as_ptr() as u64 + TLB_HEADER_BYTES as u64 + user as u64 * TLB_HALF_BYTES as u64
+    }
+
     /// Switches the privilege level and the TLB half that goes with it.
     pub fn set_cpl(&mut self, cpl: u8) {
         self.cpl = cpl;
-        self.tlb_active_base =
-            self.tlb.as_ptr() as u64 + (cpl == USER_CPL) as u64 * TLB_HALF_BYTES as u64;
+        self.tlb_active_base = self.tlb_half_base(cpl == USER_CPL);
         self.pmu_mode_changed();
     }
 
@@ -1746,6 +1772,7 @@ impl Cpu {
     /// Runs the per-step housekeeping: device/stop polling, interrupt delivery, halt handling.
     /// Interrupts are only taken here, i.e. at instruction (or JIT block) boundaries.
     fn before_step(&mut self) -> BeforeStep {
+        self.assert_no_vmexit_was_lost();
         if self.threads.is_some() {
             if let Some(reason) = self.thread_attention() {
                 return BeforeStep::Exit(reason);
@@ -1786,7 +1813,9 @@ impl Cpu {
         }
         // has_pending() is a cheap pre-check; pending_interrupt() does the acknowledge.
         // A guest may intercept physical interrupts (and takes its virtual ones) before the host does.
-        self.svm_before_step();
+        if let Some(reason) = self.svm_before_step() {
+            return BeforeStep::Exit(reason);
+        }
         if self.svm.gif && !self.gdb_holds_interrupts() && self.take_pending_nmi() {
             self.halted = false;
             if let Some(reason) = self.deliver_event(NMI_VECTOR, None, false) {
@@ -1841,13 +1870,18 @@ impl Cpu {
                 if self.svm_exception_exit(vector, error_code, software) {
                     return None;
                 }
-                match self.deliver_event(vector, error_code, software) {
-                    Some(ExitReason::TripleFault) if self.svm_shutdown_exit() => None,
-                    other => other,
-                }
+                self.deliver_event(vector, error_code, software)
             }
             Err(Exception::Exit(reason)) => Some(reason),
-            Err(Exception::Vmexit) => None,
+            Err(Exception::Vmexit {
+                code,
+                info1,
+                info2,
+                next_rip,
+            }) => {
+                self.vmexit(code, info1, info2, next_rip);
+                None
+            }
             Err(Exception::AtomicRetry) => Some(ExitReason::Internal(
                 "a locked instruction escaped its retry loop".into(),
             )),
@@ -2090,16 +2124,18 @@ impl Cpu {
         }
     }
 
-    /// Lets the host clock run for up to `wait_ns` (realtime idle). A wait may end early, since
-    /// `idle` is called again until the deadline has passed.
-    fn wait_on_host(&mut self, wait_ns: u64) {
+    /// Lets the host clock run for up to `wait_ns` (realtime idle), or until host input when no
+    /// timer is set. A wait may end early, since `idle` is called again until the deadline has
+    /// passed.
+    fn wait_on_host(&mut self, wait_ns: Option<u64>) {
         #[cfg(not(freestanding))]
         {
-            // Short sleeps keep the stop flag and host console responsive. Parking, not
-            // sleeping: a frame from the host network unparks this thread (`NetHandle`), so a
-            // halted guest gets it now rather than at the end of the slice.
-            const MAX_SLEEP_NS: u64 = 2_000_000;
-            std::thread::park_timeout(std::time::Duration::from_nanos(wait_ns.min(MAX_SLEEP_NS)));
+            // Parking, not sleeping: a stop, console input or a frame from the host network
+            // unparks this thread (`Vcpu::run_once`), so a halted guest gets it now rather than
+            // at the end of the wait.
+            let polled = self.poll.is_some() || self.debugger.is_some();
+            let until_timer = wait_ns.map(std::time::Duration::from_nanos);
+            std::thread::park_timeout(vcpus::device_sleep(until_timer, polled));
         }
         #[cfg(freestanding)]
         {
@@ -2141,7 +2177,7 @@ impl Cpu {
             Some(deadline) => {
                 if deadline > now {
                     if self.wall_clock.is_some() {
-                        self.wait_on_host(deadline - now);
+                        self.wait_on_host(Some(deadline - now));
                     } else {
                         self.idle_skipped_ns += deadline - now;
                     }
@@ -2154,12 +2190,7 @@ impl Cpu {
                 if self.dev.lock().interrupt_pending() || self.dev.lock().nmi_pending() {
                     return None;
                 }
-                #[cfg(not(freestanding))]
-                std::thread::park_timeout(std::time::Duration::from_millis(1));
-                #[cfg(freestanding)]
-                if let Some(poll) = &self.poll {
-                    poll(true);
-                }
+                self.wait_on_host(None);
             }
         }
         if self.dev.lock().reset_requested {
@@ -2647,7 +2678,7 @@ mod cpu_tests {
         fn ram_base_and_the_supervisor_tlb_half_point_into_owned_buffers() {
             let h = harness();
             assert_eq!(h.cpu.ram_base, h.cpu.ram.as_ptr() as u64);
-            assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb.as_ptr() as u64);
+            assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb_half_base(false));
             assert_eq!(h.cpu.ram.len(), crate::testkit::HARNESS_RAM_BYTES);
         }
 
@@ -3252,11 +3283,12 @@ mod cpu_tests {
         fn realtime_idle_sleeps_for_a_short_deadline_and_time_is_what_the_host_clock_says() {
             let mut h = with_idt();
             h.cpu.next_event = u64::MAX;
+            // Before the clock, which the deadline counts from.
+            let started = std::time::Instant::now();
             h.cpu.wall_clock = Some(WallClock::new(std_host_clock()));
             program_pit_channel0(&mut h.cpu, 100);
             let deadline = h.cpu.dev.next_deadline(0).unwrap();
             h.cpu.halted = true;
-            let started = std::time::Instant::now();
             assert!(matches!(h.cpu.before_step(), BeforeStep::Idled));
             assert!(started.elapsed() >= std::time::Duration::from_nanos(deadline));
             assert!(h.cpu.now_ns() >= deadline);
@@ -3267,8 +3299,7 @@ mod cpu_tests {
         }
 
         #[test]
-        fn realtime_idle_never_sleeps_longer_than_two_milliseconds_per_call() {
-            const MAX_SLEEP: std::time::Duration = std::time::Duration::from_millis(2);
+        fn realtime_idle_sleeps_in_slices_shorter_than_a_far_off_deadline() {
             let mut h = with_idt();
             h.cpu.next_event = u64::MAX;
             h.cpu.wall_clock = Some(WallClock::new(std_host_clock()));
@@ -3278,7 +3309,7 @@ mod cpu_tests {
             let started = std::time::Instant::now();
             assert!(matches!(h.cpu.before_step(), BeforeStep::Idled));
             assert!(
-                started.elapsed() < MAX_SLEEP * 10,
+                started.elapsed() < std::time::Duration::from_millis(50),
                 "{:?}",
                 started.elapsed()
             );
@@ -4112,8 +4143,8 @@ mod cpu_tests {
 }
 
 /// Whether the JIT block and its interpreter replay ended the same way: both finished, both
-/// raised the same fault, both asked the machine to exit, or both took a #VMEXIT (the state the
-/// exit saved is compared separately).
+/// raised the same fault, both asked the machine to exit, or both end in the same #VMEXIT (which
+/// `after_step` takes, after the state of the two was compared).
 fn outcomes_agree(main: &ExecResult<()>, shadow: &ExecResult<()>) -> bool {
     match (main, shadow) {
         (Ok(()), Ok(())) => true,
@@ -4130,7 +4161,23 @@ fn outcomes_agree(main: &ExecResult<()>, shadow: &ExecResult<()>) -> bool {
             }),
         ) => main_vector == shadow_vector && main_error == shadow_error,
         (Err(Exception::Exit(_)), Err(Exception::Exit(_))) => true,
-        (Err(Exception::Vmexit), Err(Exception::Vmexit)) => true,
+        (
+            Err(Exception::Vmexit {
+                code,
+                info1,
+                info2,
+                next_rip,
+            }),
+            Err(Exception::Vmexit {
+                code: shadow_code,
+                info1: shadow_info1,
+                info2: shadow_info2,
+                next_rip: shadow_next_rip,
+            }),
+        ) => {
+            [code, info1, info2, next_rip]
+                == [shadow_code, shadow_info1, shadow_info2, shadow_next_rip]
+        }
         _ => false,
     }
 }
@@ -4140,12 +4187,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verify_accepts_two_vmexits_and_rejects_a_vmexit_against_success() {
-        assert!(outcomes_agree(
-            &Err(Exception::Vmexit),
-            &Err(Exception::Vmexit)
-        ));
-        assert!(!outcomes_agree(&Err(Exception::Vmexit), &Ok(())));
+    fn verify_accepts_two_equal_vmexits_and_rejects_a_vmexit_against_success() {
+        let vmexit = |code| {
+            Err(Exception::Vmexit {
+                code,
+                info1: 1,
+                info2: 2,
+                next_rip: 3,
+            })
+        };
+        assert!(outcomes_agree(&vmexit(0x72), &vmexit(0x72)));
+        assert!(!outcomes_agree(&vmexit(0x72), &vmexit(0x78)));
+        assert!(!outcomes_agree(&vmexit(0x72), &Ok(())));
     }
 
     #[test]

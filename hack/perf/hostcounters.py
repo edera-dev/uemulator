@@ -23,11 +23,25 @@ class RusageInfoV4(ctypes.Structure):
         billed_energy serviced_energy interval_max_phys_footprint runnable_time""".split()]
 
 
-def read(pid):
-    """(instructions, cycles) of `pid`, or None if it is gone or this is not macOS."""
+class MachTimebase(ctypes.Structure):
+    _fields_ = [("numerator", ctypes.c_uint32), ("denominator", ctypes.c_uint32)]
+
+
+def usage(pid):
+    """All of `pid`'s RusageInfoV4, with its user and system time added up as `cpu_seconds`; None if
+    it is gone or this is not macOS."""
     if not available():
         return None
-    info = RusageInfoV4()
-    if ctypes.CDLL(None).proc_pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(info)) != 0:
+    info, timebase, libc = RusageInfoV4(), MachTimebase(), ctypes.CDLL(None)
+    if libc.proc_pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(info)) != 0:
         return None
-    return info.instructions, info.cycles
+    # The times are in Mach absolute time units, not the nanoseconds the header suggests.
+    libc.mach_timebase_info(ctypes.byref(timebase))
+    info.cpu_seconds = (info.user_time + info.system_time) * timebase.numerator / timebase.denominator / 1e9
+    return info
+
+
+def read(pid):
+    """(instructions, cycles) of `pid`, or None if it is gone or this is not macOS."""
+    info = usage(pid)
+    return info and (info.instructions, info.cycles)

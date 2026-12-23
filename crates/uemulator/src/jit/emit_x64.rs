@@ -29,13 +29,13 @@
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
-use super::blocks::{self, RegionPlan};
+use super::blocks::{self, RegionPlan, emptied};
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
     Dst, Lower, Lowering, NarrowMultiply, Product, Src, has_segment_base,
 };
-use super::native::{LinkEntry, LinkSite, ResolveTarget};
+use super::native::{CompiledBlock, LinkEntry, LinkSite, ResolveTarget};
 use super::probe_groups::{self, AddressKey, GuestAddress};
 use super::recorder::Role;
 use super::reloc::RelocTarget;
@@ -1279,6 +1279,36 @@ impl JoinState {
     }
 }
 
+/// The lists a block is generated in, kept by a `Jit` handle from one block to the next: a block
+/// fills about twenty, and allocating and freeing them was a fifth of the time translation took.
+/// They are empty between blocks, so a block's code does not depend on the ones before it.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    asm: Asm,
+    plan: RegionPlan,
+    slows: Vec<Slow>,
+    rips: Vec<u64>,
+    unmerged_accesses: Vec<UnmergedAccess>,
+    stack_fallbacks: Vec<StackFallback>,
+    displaced_probes: Vec<DisplacedProbe>,
+    smc: Vec<(Label, u32, u64, Option<PendingFlags>)>,
+    side_exits: Vec<(Label, u64, u64, u32, u32, Option<PendingFlags>)>,
+    joins: Vec<Option<(Label, u32, bool)>>,
+    internal_branches: Vec<InternalBranch>,
+    links: Vec<LinkSite>,
+    flag_record_needed: Vec<bool>,
+    slow_reloads: Vec<[Option<i32>; VECTOR_CACHE_SLOTS]>,
+}
+
+impl Scratch {
+    /// Takes back the lists of a block that is installed.
+    pub fn reclaim(&mut self, block: CompiledBlock) {
+        self.asm.code = emptied(block.code);
+        self.links = emptied(block.links);
+        self.asm.relocs = emptied(block.relocs);
+    }
+}
+
 pub(crate) struct Gen<'a> {
     pub a: Asm,
     addrs: &'a Addrs,
@@ -1450,29 +1480,54 @@ fn register_slot(reg: u8, high: bool) -> Mem {
 }
 
 impl<'a> Gen<'a> {
+    #[cfg(test)]
     pub fn new(base: u64, addrs: &'a Addrs, insns: &'a [Insn]) -> Self {
+        Gen::reusing(base, addrs, insns, Scratch::default())
+    }
+
+    /// Gives the lists back for the next block.
+    pub fn into_scratch(self) -> Scratch {
+        Scratch {
+            asm: self.a.restart(0),
+            plan: self.plan,
+            slows: emptied(self.slows),
+            rips: emptied(self.rips),
+            unmerged_accesses: emptied(self.unmerged_accesses),
+            stack_fallbacks: emptied(self.stack_fallbacks),
+            displaced_probes: emptied(self.displaced_probes),
+            smc: emptied(self.smc),
+            side_exits: emptied(self.side_exits),
+            joins: emptied(self.joins),
+            internal_branches: emptied(self.internal_branches),
+            links: emptied(self.links),
+            flag_record_needed: emptied(self.flag_record_needed),
+            slow_reloads: emptied(self.slow_reloads),
+        }
+    }
+
+    pub fn reusing(base: u64, addrs: &'a Addrs, insns: &'a [Insn], scratch: Scratch) -> Self {
         Gen {
-            a: Asm::new(base),
+            a: scratch.asm.restart(base),
             addrs,
             insns,
-            slows: Vec::new(),
+            slows: scratch.slows,
             rmw_operand: None,
             lowering: 0,
-            rips: Vec::new(),
+            rips: scratch.rips,
             translations: Default::default(),
             translations_used: [false; TRANSLATIONS],
-            unmerged_accesses: Vec::new(),
-            stack_fallbacks: Vec::new(),
+            unmerged_accesses: scratch.unmerged_accesses,
+            stack_fallbacks: scratch.stack_fallbacks,
             keeps_translation_slots: false,
             guest_written: 0,
             full_calls: 0,
             full_calls_before_instruction: 0,
-            displaced_probes: Vec::new(),
-            smc: Vec::new(),
-            side_exits: Vec::new(),
-            plan: RegionPlan::default(),
-            joins: Vec::new(),
-            internal_branches: Vec::new(),
+            displaced_probes: scratch.displaced_probes,
+            smc: scratch.smc,
+            side_exits: scratch.side_exits,
+            plan: scratch.plan,
+            joins: scratch.joins,
+            internal_branches: scratch.internal_branches,
             calls_before_instruction: 0,
             live: false,
             sse_gated: false,
@@ -1484,14 +1539,14 @@ impl<'a> Gen<'a> {
             entry_rip: 0,
             body_offset: 0,
             link_entry_miss: None,
-            links: Vec::new(),
+            links: scratch.links,
             resolve: &|_| None,
             ordered_memory: false,
-            flag_record_needed: flag_record_needed(insns),
+            flag_record_needed: flag_record_needed(insns, scratch.flag_record_needed),
             skip_flag_record: false,
             flag_records_skipped: 0,
             calls: 0,
-            slow_reloads: Vec::new(),
+            slow_reloads: scratch.slow_reloads,
             vector_cache: VectorCache::default(),
             uses_vector_cache: false,
             wide: false,
@@ -1511,8 +1566,7 @@ impl<'a> Gen<'a> {
 
     /// Calls a Rust helper through the `pinned_call` stub, which stores the pinned guest
     /// registers to `Cpu` first and loads them back after it: the helper may read them (the
-    /// interpreter), or change them (a slow-path access whose nested page fault is a #VMEXIT
-    /// that replaces rsp and rax, `cpu/svm.rs`).
+    /// interpreter), or change them.
     fn call(&mut self, addr: u64) {
         self.call_with(addr, true);
     }
@@ -2730,7 +2784,8 @@ impl<'a> Gen<'a> {
     }
 
     fn emit_unmerged_accesses(&mut self) {
-        for access in core::mem::take(&mut self.unmerged_accesses) {
+        let mut unmerged_accesses = core::mem::take(&mut self.unmerged_accesses);
+        for access in unmerged_accesses.drain(..) {
             self.emit_displaced_probes(access.entry);
             self.a.bind(access.entry);
             self.a.count_from(None, "unmerged access");
@@ -2747,6 +2802,7 @@ impl<'a> Gen<'a> {
             }
             self.a.jmp(access.resume);
         }
+        self.unmerged_accesses = unmerged_accesses;
     }
 
     /// Inline mirror of the fast path in `Cpu::mem_read`/`mem_write`: on a hit in the slot's data
@@ -2840,12 +2896,13 @@ impl<'a> Gen<'a> {
     /// The ways to the displaced entries of the probes that miss to `slow`, which comes right
     /// after them. The probe left the slot in `SCRATCH_A` and a store's tag in `SCRATCH_C`.
     fn emit_displaced_probes(&mut self, slow: Label) {
-        let probes = core::mem::take(&mut self.displaced_probes);
-        let (missing_here, others): (Vec<_>, Vec<_>) =
-            probes.into_iter().partition(|probe| probe.miss == slow);
-        self.displaced_probes = others;
-        let count = missing_here.len();
-        for (index, probe) in missing_here.into_iter().enumerate() {
+        let mut probes = core::mem::take(&mut self.displaced_probes);
+        let mut left = probes.iter().filter(|probe| probe.miss == slow).count();
+        probes.retain(|probe| {
+            if probe.miss != slow {
+                return true;
+            }
+            left -= 1;
             self.a.bind(probe.entry);
             self.a.count_from(None, "displaced probe");
             if !probe.stores {
@@ -2858,10 +2915,12 @@ impl<'a> Gen<'a> {
             if probe.address != LinearAddress::COMPUTED {
                 self.a.lea(ADDR, probe.address.operand());
             }
-            if index + 1 < count {
+            if left > 0 {
                 self.a.jmp(slow);
             }
-        }
+            false
+        });
+        self.displaced_probes = probes;
     }
 
     /// Load `size` bytes at `address` into `dst`. A TLB miss runs the helper out of line, which
@@ -3115,7 +3174,8 @@ impl<'a> Gen<'a> {
     /// register: only a load's `dst` is there when the inline code goes on.
     fn emit_slows(&mut self) {
         // Only `lea` and moves: the join may expect the host flags as the branch left them.
-        for branch in core::mem::take(&mut self.internal_branches) {
+        let mut internal_branches = core::mem::take(&mut self.internal_branches);
+        for branch in internal_branches.drain(..) {
             self.a.bind(branch.label);
             self.a.count_from(None, "internal branch");
             let (join, join_prepaid, keeps_record) =
@@ -3143,9 +3203,10 @@ impl<'a> Gen<'a> {
             }
             self.a.jmp(join);
         }
-        let side_exits = core::mem::take(&mut self.side_exits);
+        self.internal_branches = internal_branches;
+        let mut side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
-        for (label, target, next, retired, prepaid, flags) in side_exits {
+        for (label, target, next, retired, prepaid, flags) in side_exits.drain(..) {
             self.a.bind(label);
             self.a.count_from(None, "side exit");
             self.pending_flags = flags;
@@ -3154,15 +3215,17 @@ impl<'a> Gen<'a> {
             self.count_exit(ExitSource::Branch, next, target);
             self.chain_to(target, retired);
         }
+        self.side_exits = side_exits;
         self.prepaid_insns = prepaid_at_end;
-        let smc = core::mem::take(&mut self.smc);
-        for (label, insn_index, next, flags) in smc {
+        let mut smc = core::mem::take(&mut self.smc);
+        for (label, insn_index, next, flags) in smc.drain(..) {
             self.a.bind(label);
             self.a.count_from(None, "code-check exit");
             self.pending_flags = flags;
             self.set_rip(next);
             self.exit_ok(insn_index + 1);
         }
+        self.smc = smc;
         // The block's own exits stored whatever was pending at its end.
         self.pending_flags = None;
         if let Some(miss) = self.link_entry_miss.take() {
@@ -3176,13 +3239,15 @@ impl<'a> Gen<'a> {
             self.set_rip(self.entry_rip);
             self.exit_ok(1);
         }
-        for fallback in core::mem::take(&mut self.stack_fallbacks) {
+        let mut stack_fallbacks = core::mem::take(&mut self.stack_fallbacks);
+        for fallback in stack_fallbacks.drain(..) {
             self.stack_fallback(fallback);
         }
+        self.stack_fallbacks = stack_fallbacks;
         self.emit_unmerged_accesses();
-        let slows = core::mem::take(&mut self.slows);
+        let mut slows = core::mem::take(&mut self.slows);
         let reloads = core::mem::take(&mut self.slow_reloads);
-        for (index, slow) in slows.into_iter().enumerate() {
+        for (index, slow) in slows.drain(..).enumerate() {
             let reload = reloads.get(index).copied().unwrap_or_default();
             self.emit_displaced_probes(slow.slow);
             self.a.bind(slow.slow);
@@ -3313,6 +3378,8 @@ impl<'a> Gen<'a> {
             self.fail_exit(slow.insn_index);
         }
         debug_assert!(self.displaced_probes.is_empty());
+        self.slows = slows;
+        self.slow_reloads = reloads;
         self.a.count_end();
         self.a.finish();
     }
@@ -9524,9 +9591,9 @@ impl<'a> Gen<'a> {
     pub fn compile(&mut self, rips: &[u64], end_rip: u64) {
         let count = self.insns.len();
         self.entry_rip = rips[0];
-        self.plan = RegionPlan::of(self.insns, rips);
-        self.rips = rips.to_vec();
-        self.joins = vec![None; count];
+        self.plan.set(self.insns, rips);
+        self.rips.extend_from_slice(rips);
+        self.joins.resize(count, None);
         self.a.expect_instructions(count);
         self.a.count_from(None, "link entry");
         if self.addrs.chain != 0 {

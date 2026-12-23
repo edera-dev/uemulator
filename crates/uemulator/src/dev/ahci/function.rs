@@ -180,6 +180,12 @@ impl AhciFunction {
         self.drive_line()
     }
 
+    /// Completes what the disks' workers have run. Returns the line to raise if INTx went up.
+    pub fn poll(&mut self, mem: &mut GuestMem) -> Option<u8> {
+        self.controller.complete_flushes(mem);
+        self.drive_line()
+    }
+
     /// Whether INTx is up, for the PIC's shared lines.
     pub fn line_asserted(&self) -> bool {
         self.command & COMMAND_INTX_DISABLE == 0 && self.controller.interrupt_asserted()

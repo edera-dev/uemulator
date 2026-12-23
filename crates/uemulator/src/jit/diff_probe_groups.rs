@@ -350,3 +350,49 @@ fn a_group_in_a_page_with_other_code() {
     ];
     check_body(&body, FREE_IN_CODE_PAGE);
 }
+
+/// An access that fails the group's checks may still succeed on the slow path, after which the
+/// block goes on: what a probe that passed would have proved (the alignment, the right to store, a
+/// host address) must not be taken as known by the accesses after it.
+#[test]
+fn an_access_the_slow_path_completes_proves_nothing_to_its_group() {
+    const MXCSR_DEFAULT: u32 = 0x1f80;
+    /// AMD's misaligned mode: only the moves that ask for alignment still fault.
+    const MXCSR_MM: u32 = 1 << 17;
+    const HPET_TIMER_0: u64 = crate::dev::hpet::HPET_BASE + 0x100;
+    const NO_RAM: u64 = 0x2000_0000;
+    // paddb xmm0, [rsi]; mov rax, [rsi+8]; mov [rsi+0x20], rax; mov cl, [rsi+0x2f]
+    // movups xmm1, [rsi+0x18]; movups [rsi+0x30], xmm1; mov edx, [rsi+0x34]; movaps xmm2, [rsi]
+    // movaps [rsi+0x40], xmm2; mov rbx, [rsi+0x40]
+    const ALIGNED_LATER: [u8; 37] = [
+        0x66, 0x0f, 0xfc, 0x06, 0x48, 0x8b, 0x46, 0x08, 0x48, 0x89, 0x46, 0x20, 0x8a, 0x4e, 0x2f,
+        0x0f, 0x10, 0x4e, 0x18, 0x0f, 0x11, 0x4e, 0x30, 0x8b, 0x56, 0x34, 0x0f, 0x28, 0x16, 0x0f,
+        0x29, 0x56, 0x40, 0x48, 0x8b, 0x5e, 0x40,
+    ];
+    // mov rax, [rsi]; mov ecx, [rsi+0x10]; mov [rsi+0x40], edx; mov ebx, [rsi+0x40]
+    // movups xmm0, [rsi]; mov edi, [rsi+4]
+    const STORE_IN_THE_MIDDLE: [u8; 18] = [
+        0x48, 0x8b, 0x06, 0x8b, 0x4e, 0x10, 0x89, 0x56, 0x40, 0x8b, 0x5e, 0x40, 0x0f, 0x10, 0x06,
+        0x8b, 0x7e, 0x04,
+    ];
+    for body in [&ALIGNED_LATER[..], &STORE_IN_THE_MIDDLE] {
+        for address in [
+            WARM_ADDRESS,
+            // Supervisor stores go through without CR0.WP, but no TLB entry says so.
+            READ_ONLY + 0x800,
+            // The page of the block itself.
+            CODE_BASE + 0x400,
+            HPET_TIMER_0,
+            NO_RAM,
+        ] {
+            for misaligned in [0, 1] {
+                for mxcsr in [MXCSR_DEFAULT, MXCSR_DEFAULT | MXCSR_MM] {
+                    check_body_with(body, address + misaligned, |harness| {
+                        harness.cpu.cr0 &= !CR0_WRITE_PROTECT;
+                        harness.cpu.mxcsr = mxcsr;
+                    });
+                }
+            }
+        }
+    }
+}

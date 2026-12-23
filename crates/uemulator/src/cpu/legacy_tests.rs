@@ -1821,6 +1821,20 @@ fn mov_to_debug_registers_ignores_the_upper_halves_outside_64_bit_mode() {
     assert_eq!(h.cpu.dr[7], 0x400, "compatibility mode");
 }
 
+/// SDM vol. 2, IRET: in IA-32e mode NT is a general protection fault, not a task to return to.
+#[test]
+fn iret_with_nt_set_is_a_general_protection_fault_in_compatibility_mode() {
+    let mut h = Harness::new(&[]);
+    h.write(CODE_BASE, &[0xcf]);
+    install_legacy_gdt(&mut h);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    h.write(LEGACY_TSS_BASE, &LEGACY_SECOND_TSS.to_le_bytes());
+    h.cpu.seg[SEG_CS] = flat_segment(LEGACY_COMPAT_CS, 0x9a, 0xc);
+    h.cpu.set_cpl(0);
+    h.cpu.eflags |= flags::NT;
+    assert_eq!(prot_fault(&mut h), (13, Some(0)));
+}
+
 /// A string input whose store faults must not have read the port: a device that hands out its
 /// data once (an IDE data register, a UART) would lose it.
 #[test]
