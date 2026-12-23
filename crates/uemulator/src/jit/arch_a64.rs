@@ -1506,7 +1506,7 @@ pub(crate) fn compile_block(
     }
     #[cfg(jit_profile)]
     {
-        generator.profile.code = bytes(&generator.asm.code);
+        generator.profile.code = bytes(&generator.asm.code).to_vec();
         generator.profile.host = core::mem::take(&mut generator.asm.roles)
             .into_iter()
             .enumerate()
