@@ -2996,22 +2996,57 @@ impl<'a> Gen<'a> {
         self.a.cmp_m8_imm(mem(CPU, SHADOW_STACK_ON), 0);
         self.a.jcc(E, skip);
         let arm = self.a.count_arm("shadow stack");
+        self.shadow_stack_entry(return_rip, fallback);
+        self.a.st(mem(CPU, SSP), ADDR, 8);
+        self.a.bind(skip);
+        self.a.resume_count(arm);
+        self.a.leave_role(outer);
+        self.live = false;
+    }
+
+    /// Stores `return_rip` in the shadow-stack entry below SSP, and leaves SSP alone. The entry's
+    /// address goes to `ADDR`, the return address to `VALUE`.
+    fn shadow_stack_entry(&mut self, return_rip: u64, fallback: Label) {
         self.rip_to(VALUE, return_rip);
         self.a.ld(ADDR, mem(CPU, SSP));
         self.a.lea(ADDR, mem(ADDR, -SHADOW_STACK_ENTRY));
         let entry = self.tlb_probe_tagged(
             LinearAddress::COMPUTED,
-            8,
+            SHADOW_STACK_ENTRY,
             TLB_TAG_WRITE,
             fallback,
             TLB_TAG_SHADOW_STACK,
         );
         self.a.ld(ADDEND, entry.plus(TLB_ADDEND));
         self.a.st(mem_idx(ADDR, ADDEND, 0, 0), VALUE, 8);
+    }
+
+    /// Both pushes of a near call that read its target from memory, whose operand the return
+    /// address may go over (`call [rsp - 8]`; see `push_past_operand` in `emit.rs`). The
+    /// interpreter starts the call again when a probe misses, so both come before either store.
+    /// Leaves rsp alone, and keeps `OPERAND`.
+    fn push_past_operand(&mut self, return_rip: u64, insn_index: u32, rip: u64) {
+        /// The host address of the ordinary slot, which no probe touches.
+        const SLOT: u8 = SCRATCH_D;
+        let fallback = self.exec_and_leave(insn_index, rip);
+        let slot = Self::stack_address(GUEST_RSP, -PUSH_POP_SIZE);
+        let host = self.probe_operand(slot, PUSH_POP_SIZE as u8, TLB_TAG_WRITE, fallback);
+        let outer = self.a.enter_role(Role::ShadowStack);
+        let (plain, done) = (self.a.label(), self.a.label());
+        self.a.cmp_m8_imm(mem(CPU, SHADOW_STACK_ON), 0);
+        self.a.jcc(E, plain);
+        let arm = self.a.count_arm("shadow stack");
+        self.a.lea(SLOT, host);
+        self.shadow_stack_entry(return_rip, fallback);
+        self.a.st(mem(SLOT, 0), VALUE, PUSH_POP_SIZE as u8);
         self.a.st(mem(CPU, SSP), ADDR, 8);
-        self.a.bind(skip);
+        self.a.jmp(done);
         self.a.resume_count(arm);
         self.a.leave_role(outer);
+        self.a.bind(plain);
+        self.rip_to(VALUE, return_rip);
+        self.a.st(host, VALUE, PUSH_POP_SIZE as u8);
+        self.a.bind(done);
         self.live = false;
     }
 
@@ -6008,9 +6043,13 @@ impl<'a> Gen<'a> {
                         // The target is read before the push, so `call [rsp + n]` sees the old
                         // rsp.
                         self.a.mov_rr(OPERAND, VALUE, true);
-                        self.rip_to(VALUE, next);
-                        self.store_return_address(insn_index, rip);
-                        self.shadow_stack_push(next, insn_index, rip);
+                        if insn.is_call_through_memory() {
+                            self.push_past_operand(next, insn_index, rip);
+                        } else {
+                            self.rip_to(VALUE, next);
+                            self.store_return_address(insn_index, rip);
+                            self.shadow_stack_push(next, insn_index, rip);
+                        }
                         self.move_rsp(-PUSH_POP_SIZE);
                         self.chain_exit(retired);
                         self.inlined += 1;

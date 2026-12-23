@@ -272,6 +272,50 @@ fn daa_and_aam_adjust_decimal_values() {
     assert_eq!(reg16(&h, RAX), 0x0205);
 }
 
+/// The pseudocode of SDM vol. 2, DAA and DAS, for every AL, AF and CF. daa ends with CF clear when the high digit needed
+/// no adjustment; das keeps the borrow of the low digit's.
+#[test]
+fn daa_and_das_follow_the_manual_for_every_input() {
+    const FLAGS: u64 = flags::CF | flags::AF;
+    for opcode in [0x27u8, 0x2f] {
+        let mut h = Harness::real(&[opcode, HLT]);
+        for al in 0..=0xffu8 {
+            for flags_before in [0, flags::CF, flags::AF, FLAGS] {
+                let (old_carry, old_aux) =
+                    (flags_before & flags::CF != 0, flags_before & flags::AF != 0);
+                let low = al & 0xf > 9 || old_aux;
+                let high = al > 0x99 || old_carry;
+                let (step, borrow) = if low {
+                    if opcode == 0x27 {
+                        (al.wrapping_add(6), false)
+                    } else {
+                        al.overflowing_sub(6)
+                    }
+                } else {
+                    (al, false)
+                };
+                let expected = match (high, opcode) {
+                    (false, _) => step,
+                    (true, 0x27) => step.wrapping_add(0x60),
+                    (true, _) => step.wrapping_sub(0x60),
+                };
+                h.cpu.halted = false;
+                h.cpu.rip = REAL_CODE;
+                h.cpu.gpr[RAX] = al as u64;
+                h.cpu.set_eflags_arith(flags_before);
+                h.run_to_halt();
+                let after = h.cpu.eflags_full();
+                let context = format!("{opcode:#x} al {al:#x} flags {flags_before:#x}");
+                assert_eq!(h.cpu.gpr[RAX], expected as u64, "{context}");
+                assert_eq!(after & flags::CF != 0, high || borrow, "CF: {context}");
+                assert_eq!(after & flags::AF != 0, low, "AF: {context}");
+                assert_eq!(after & flags::ZF != 0, expected == 0, "ZF: {context}");
+                assert_eq!(after & flags::SF != 0, expected >= 0x80, "SF: {context}");
+            }
+        }
+    }
+}
+
 #[test]
 fn loop_and_jcxz_count_in_cx() {
     let code = [
@@ -566,6 +610,68 @@ fn int_n_in_virtual_8086_mode_through_a_dpl0_gate_faults_at_the_int() {
         V86_IP as u64 + 6,
         "saved IP is the int 0x10"
     );
+}
+
+/// The vector whose handler `code` reaches from virtual-8086 mode at IOPL 0, where every IDT gate
+/// has DPL 3.
+fn vector_reached_from_v86_at_iopl_zero(code: &[u8]) -> u64 {
+    const OVERFLOW_SET: u32 = 1 << 11;
+    let mut h = prot(&[0xcf]);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    for vector in [3u8, 4, 13, 0x21] {
+        let handler = HANDLER + vector as u64 * 0x10;
+        set_idt_gate(&mut h, vector, LEGACY_CS, handler as u32, 0xee);
+        // mov bl, vector; hlt
+        h.write(handler, &[0xb3, vector, 0xf4]);
+    }
+    h.write(0x20000, code);
+    let eflags = flags::VM as u32 | 0x2 | OVERFLOW_SET;
+    let frame: [u32; 9] = [0, 0x2000, eflags, 0x1000, 0x3000, 0, 0, 0, 0];
+    let frame_base = 0x50_0000u64;
+    for (word, at) in frame.iter().zip((frame_base..).step_by(4)) {
+        h.write(at, &word.to_le_bytes());
+    }
+    h.cpu.gpr[RSP] = frame_base;
+    halted(&mut h);
+    h.cpu.gpr[RBX] & 0xff
+}
+
+/// SDM vol. 2, INT n/INTO/INT3/INT1: only `int n` is IOPL-sensitive.
+#[test]
+fn int3_and_into_do_not_need_iopl_three_in_virtual_8086_mode() {
+    assert_eq!(vector_reached_from_v86_at_iopl_zero(&[0xcc]), 3);
+    assert_eq!(vector_reached_from_v86_at_iopl_zero(&[0xce]), 4);
+    assert_eq!(vector_reached_from_v86_at_iopl_zero(&[0xcd, 0x21]), 13);
+    assert_eq!(vector_reached_from_v86_at_iopl_zero(&[0xcd, 0x03]), 13);
+}
+
+/// SDM vol. 2, real-address mode: far JMP's limit check, far CALL's check of the offset's upper
+/// half, and RET's exception list.
+#[test]
+fn a_real_mode_far_branch_past_64_kib_faults_with_nothing_changed() {
+    // jmp far, call far to 1000:00010000 with a 32-bit offset
+    for opcode in [0xeau8, 0x9a] {
+        let mut h = Harness::real(&[0x66, opcode, 0, 0, 1, 0, 0, 0x10]);
+        assert_eq!(h.run(10), gp_zero());
+        assert_eq!(h.cpu.seg[SEG_CS].sel, 0, "{opcode:#x}");
+        assert_eq!(h.cpu.rip, REAL_CODE, "{opcode:#x}");
+        assert_eq!(reg16(&h, RSP), REAL_STACK, "{opcode:#x}");
+    }
+    // push dword 1000h; push dword 10000h; retfd
+    let mut h = Harness::real(&[
+        0x66, 0x68, 0, 0x10, 0, 0, 0x66, 0x68, 0, 0, 1, 0, 0x66, 0xcb,
+    ]);
+    assert_eq!(h.run(10), gp_zero());
+    assert_eq!(h.cpu.seg[SEG_CS].sel, 0);
+    assert_eq!(reg16(&h, RSP), REAL_STACK - 8);
+}
+
+fn gp_zero() -> Stop {
+    Stop::Fault {
+        vector: 13,
+        error_code: Some(0),
+        software: false,
+    }
 }
 
 #[test]
@@ -998,6 +1104,22 @@ fn lar_with_an_unusable_selector_clears_zf_and_keeps_the_destination() {
 fn lar_is_undefined_in_real_mode() {
     let code = [0x0f, 0x02, 0xc3, 0xf4];
     assert_eq!(real_fault(&code), (6, None));
+}
+
+/// SDM vol. 2, SLDT, STR, LLDT, LTR, VERR/VERW: not recognized in real-address mode, #UD.
+#[test]
+fn system_segment_instructions_are_undefined_in_real_mode() {
+    // sldt ax; str ax; lldt ax; ltr ax; verr ax; verw ax
+    for modrm in [0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8] {
+        assert_eq!(real_fault(&[0x0f, 0x00, modrm, 0xf4]), (6, None));
+    }
+}
+
+/// SDM vol. 2, SWAPGS: #UD in every mode but 64-bit mode.
+#[test]
+fn swapgs_is_undefined_outside_64_bit_mode() {
+    let mut h = prot(&[0x0f, 0x01, 0xf8, 0xf4]);
+    assert!(matches!(h.run(1), Stop::Fault { vector: 6, .. }));
 }
 
 #[test]
