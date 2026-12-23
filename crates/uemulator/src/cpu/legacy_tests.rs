@@ -1106,6 +1106,22 @@ fn lar_is_undefined_in_real_mode() {
     assert_eq!(real_fault(&code), (6, None));
 }
 
+/// SDM vol. 2, SLDT, STR, LLDT, LTR, VERR/VERW: not recognized in real-address mode, #UD.
+#[test]
+fn system_segment_instructions_are_undefined_in_real_mode() {
+    // sldt ax; str ax; lldt ax; ltr ax; verr ax; verw ax
+    for modrm in [0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8] {
+        assert_eq!(real_fault(&[0x0f, 0x00, modrm, 0xf4]), (6, None));
+    }
+}
+
+/// SDM vol. 2, SWAPGS: #UD in every mode but 64-bit mode.
+#[test]
+fn swapgs_is_undefined_outside_64_bit_mode() {
+    let mut h = prot(&[0x0f, 0x01, 0xf8, 0xf4]);
+    assert!(matches!(h.run(1), Stop::Fault { vector: 6, .. }));
+}
+
 #[test]
 fn compatibility_mode_system_calls_enter_at_cstar_and_sysretl_returns() {
     let code = [

@@ -328,8 +328,9 @@ impl Cpu {
 
     /// Whether a leaf with these accumulated permissions refuses the access. Supervisor writes to
     /// read-only pages only fault with CR0.WP. SMEP/SMAP: a supervisor-mode access to a page that
-    /// is user-accessible at every level; SMAP is waived by EFLAGS.AC for explicit accesses, and
-    /// implicit ones (descriptor tables) are indistinguishable here and get the same waiver.
+    /// is user-accessible at every level; SMAP is waived by EFLAGS.AC for explicit accesses only
+    /// (SDM vol. 3, 4.6.1); implicit ones (descriptor tables, the TSS) are indistinguishable here
+    /// and get the same waiver.
     fn leaf_denied(
         &self,
         access: AccessKind,

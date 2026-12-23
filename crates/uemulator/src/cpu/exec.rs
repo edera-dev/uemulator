@@ -1437,6 +1437,10 @@ impl Cpu {
         if i.opsize != 8 {
             return Err(Exception::invalid_opcode());
         }
+        // A return from a nested task, and long mode has no task switches (SDM vol. 2, IRET).
+        if self.eflags & NT != 0 {
+            return Err(Exception::general_protection(0));
+        }
         let sp = self.gpr[GPR_RSP];
         let rip = self.read_stack(sp, 8)?;
         let cs = self.read_stack(sp.wrapping_add(FRAME_CS), 8)? as u16;
@@ -11609,6 +11613,18 @@ mod exec_tests {
             DF | TF | NT | AC | EFLAGS_ID | CF | OF
         );
         assert_eq!(f & RESERVED_ONE, RESERVED_ONE);
+    }
+
+    /// SDM vol. 2, IRET: #GP(0) in IA-32e mode.
+    #[test]
+    fn iretq_with_nested_task_set_is_general_protection() {
+        let mut pair = Pair::new(code::IRETQ);
+        let stop = pair.run_for(1, |h| {
+            enter_cpl(h, 0);
+            h.cpu.eflags = RESERVED_ONE | NT;
+            ReturnKind::Iretq.write_frame(h, SEL_KCODE, SEL_KDATA);
+        });
+        assert_eq!(stop, gp(0));
     }
 
     #[test]
