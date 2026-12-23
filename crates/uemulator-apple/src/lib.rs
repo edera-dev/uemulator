@@ -15,6 +15,7 @@ mod network;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use uemulator::{
     BlockBackend, ConsoleHandle, ConsoleKind, Cursor, Disk, DisplayHandle, DisplayMode,
@@ -360,15 +361,17 @@ impl Settings {
             mac[0] = LOCAL_UNICAST_MAC_PREFIX;
             config = config.net(mac);
         }
+        // Before the store: opening a disk waits for the machine that had it (`CLAIM_WAIT`), which
+        // is done with its store by then.
+        for (path, read_only) in &self.disks {
+            config = config.disk(open_disk(path, *read_only)?);
+        }
         if let Some(path) = &self.nvram_path {
             // Opened per machine build: `create`'s JIT fallback builds twice, and the store keeps
             // its file open, so the first build's copy is dropped before the second opens it.
             let store =
                 FileKeyValueStore::open(path).map_err(|e| Error::BadConfig(e.to_string()))?;
             config = config.key_value_store(store);
-        }
-        for (path, read_only) in &self.disks {
-            config = config.disk(open_disk(path, *read_only)?);
         }
         if let Some(path) = &self.suspend_path {
             config = config.suspend_to(FileSnapshotSink::new(path));
@@ -424,9 +427,29 @@ fn open_disk(path: &str, read_only: bool) -> Result<Disk, Error> {
     Ok(Disk::from_backend(open_backend(path, read_only)?))
 }
 
+/// How long `ua_create` waits for another machine to let go of a disk. The app starts a machine
+/// again while a background queue still destroys the last one, whose image is written until the
+/// end: two writers of one udisk image overwrite each other's clusters.
+const CLAIM_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const CLAIM_RETRY: Duration = Duration::from_millis(5);
+
+fn claim(file: &ImageFile) -> bool {
+    let started = Instant::now();
+    while !file.claim() {
+        if started.elapsed() > CLAIM_WAIT {
+            return false;
+        }
+        std::thread::sleep(CLAIM_RETRY);
+    }
+    true
+}
+
 fn open_backend(path: &str, read_only: bool) -> Result<Box<dyn BlockBackend>, Error> {
     let failed = |what: String| Error::BadConfig(format!("{path}: {what}"));
     let mut file = ImageFile::open(path, read_only).map_err(|e| failed(e.to_string()))?;
+    if !read_only && !claim(&file) {
+        return Err(failed("another running machine is using it".into()));
+    }
     let backend: Box<dyn BlockBackend> =
         match Udisk::probe(&mut file).map_err(|e| failed(e.to_string()))? {
             Some(info) if info.backing.is_some() => {
@@ -1327,6 +1350,52 @@ mod tests {
             unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
         );
         unsafe { ua_destroy(machine) };
+    }
+
+    #[test]
+    fn a_disk_belongs_to_one_machine_and_the_next_waits_for_it() {
+        let kernel = halting_kernel();
+        let file =
+            std::env::temp_dir().join(format!("uemulator-apple-claim-{}.img", std::process::id()));
+        std::fs::write(&file, vec![0u8; 1 << 20]).unwrap();
+        let path = CString::new(file.to_str().unwrap()).unwrap();
+        let disks = [DiskConfig {
+            path: path.as_ptr(),
+            read_only: 0,
+        }];
+        let mut config = config(&kernel);
+        config.disks = disks.as_ptr();
+        config.disk_count = disks.len();
+        let create = || {
+            let mut error = [0 as c_char; 256];
+            let machine = unsafe {
+                ua_create(
+                    &config,
+                    ignore_output,
+                    ignore_exit,
+                    std::ptr::null_mut(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            let error = unsafe { CStr::from_ptr(error.as_ptr()) };
+            (machine, error.to_string_lossy().into_owned())
+        };
+        let (first, error) = create();
+        assert!(!first.is_null(), "{error}");
+        let (second, error) = create();
+        assert!(second.is_null());
+        assert!(error.contains("another running machine"), "{error}");
+        let first = first as usize;
+        let destroyed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            unsafe { ua_destroy(first as *mut _) };
+        });
+        let (third, error) = create();
+        destroyed.join().unwrap();
+        assert!(!third.is_null(), "{error}");
+        unsafe { ua_destroy(third) };
+        std::fs::remove_file(&file).unwrap();
     }
 
     extern "C" fn count_packets(context: *mut c_void, _: *const u8, _: usize) {
