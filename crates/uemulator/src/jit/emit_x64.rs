@@ -734,6 +734,11 @@ const REP_SAVED_RDI_SLOT: i32 = REP_DESTINATION_SLOT + 8;
 /// the one before: an older one may still be stored from them on an earlier path.
 const FLAG_VALUE_SLOT: i32 = REP_SAVED_RDI_SLOT + 8;
 const FLAG_CARRY_SLOT: i32 = FLAG_VALUE_SLOT + 8;
+/// Where a chain of adcx and adox keeps CF and OF (`FlagOperand::SplitCarries`): bytes that are 0
+/// for a set flag and 1 for a clear one, so that `cmp byte [slot], 1` puts the flag in the host's
+/// CF with one load of the size it was stored with (a `bt` would load a dword around it and wait
+/// for the store).
+const SPLIT_CARRY_SLOTS: [i32; 2] = [FLAG_CARRY_SLOT, FLAG_CARRY_SLOT + 1];
 /// Where the trampoline keeps the caller's xmm6-15 on hosts whose ABI preserves them
 /// (`PRESERVES_VECTOR_CACHE`), which block code uses for `VectorCache`.
 pub(crate) const VECTOR_CACHE_SAVE_SLOT: i32 = FLAG_CARRY_SLOT + 16;
@@ -1136,6 +1141,9 @@ enum FlagOperand {
     },
     /// CF and OF of an imul, both the byte in `FLAG_CARRY_SLOT`.
     Overflow,
+    /// The whole record of a chain of adcx and adox: the flags in `Cpu::eflags` (the record there
+    /// is `Eflags`) but for CF and OF, which are in `SPLIT_CARRY_SLOTS`, complemented.
+    SplitCarries,
 }
 
 /// The result of a flag record: a value, or a cmp's difference, which is worked out when the
@@ -1193,10 +1201,11 @@ impl PendingFlags {
     fn flush_clobbers_host_flags(&self) -> bool {
         matches!(
             self.source,
-            FlagOperand::ShiftOut {
-                kind: ShiftKind::Shl | ShiftKind::Shr,
-                ..
-            }
+            FlagOperand::SplitCarries
+                | FlagOperand::ShiftOut {
+                    kind: ShiftKind::Shl | ShiftKind::Shr,
+                    ..
+                }
         ) || match self.result {
             PendingResult::Value(_) => false,
             PendingResult::Sub(first, second) => !difference_by_lea(first, second),
@@ -1237,6 +1246,17 @@ fn condition_reads(cc: u8) -> u64 {
 /// `write_reg`, and leave the block only through the exit functions, which store it. Adding an
 /// opcode here means checking its lowering for the same.
 fn keeps_pending_flags(insn: &Insn) -> bool {
+    // adcx and adox carry the record on (`FlagOperand::SplitCarries`); shlx and its kin, rorx and
+    // mulx leave the flags alone, and andn replaces them.
+    let carry_chain = insn.op == ADCX_ADOX && (insn.p66 || insn.rep == PREFIX_F3);
+    let moves = match insn.op {
+        VEX_BMI_SHIFT_OR_BEXTR => insn.rep != 0 || insn.p66,
+        VEX_BMI_RORX | VEX_BMI_MULX | VEX_BMI_ANDN => true,
+        _ => false,
+    };
+    if carry_chain || moves {
+        return true;
+    }
     if insn.lock || insn.rep != 0 {
         return false;
     }
@@ -1245,8 +1265,8 @@ fn keeps_pending_flags(insn: &Insn) -> bool {
         0x00..=0x3f if insn.op & 7 < 6 => true,
         0x80 | 0x81 | 0x83 => true,
         0x84 | 0x85 | 0xa8 | 0xa9 => true,
-        // test r/m, imm; not; neg
-        0xf6 | 0xf7 => group_row <= 3,
+        // test r/m, imm; not; neg; mul; imul
+        0xf6 | 0xf7 => group_row <= 5,
         // inc, dec
         0xfe | 0xff => group_row <= 1,
         // Shifts and rotates (rcl and rcr are the interpreter's)
@@ -1283,7 +1303,9 @@ fn record_replaced_later(insns: &[Insn], index: usize) -> bool {
             0x70..=0x7f | 0x180..=0x18f => {}
             // cmovcc and setcc read the record, or the host flags, without storing it.
             0x140..=0x14f | 0x190..=0x19f => {}
-            // The ALU group, test, neg, imul, inc and dec: every one replaces the record. adc,
+            // The first of a chain wants all flags in `Cpu`.
+            ADCX_ADOX => return false,
+            // The ALU group, test, neg, mul, imul, andn, inc and dec: every one replaces the record. adc,
             // sbb, inc and dec take the carry from it first.
             0x00..=0x3f
             | 0x80
@@ -1296,6 +1318,7 @@ fn record_replaced_later(insns: &[Insn], index: usize) -> bool {
             | 0x69
             | 0x6b
             | 0x1af
+            | VEX_BMI_ANDN
             | 0xfe
             | 0xff => return true,
             0xf6 | 0xf7 if insn.reg & 7 != 2 => return true,
@@ -1785,6 +1808,12 @@ impl<'a> Gen<'a> {
             self.live = false;
         }
         let outer = self.a.enter_role(Role::FlagRecord);
+        if pending.source == FlagOperand::SplitCarries {
+            self.store_split_carries();
+            self.stored_flags = Some((LazyFlagsOp::Eflags, pending.size));
+            self.a.leave_role(outer);
+            return;
+        }
         self.a.st_imm16(
             mem(CPU, LAZY_OP),
             (pending.lazy_op as u32 | (pending.size as u32) << LAZY_SIZE_SHIFT) as u16,
@@ -1810,6 +1839,20 @@ impl<'a> Gen<'a> {
         }
         self.stored_flags = Some((pending.lazy_op, pending.size));
         self.a.leave_role(outer);
+    }
+
+    /// Puts the flags of `FlagOperand::SplitCarries` back in `Cpu::eflags`. A slow path does this
+    /// and leaves the slots, which the inline code goes on with.
+    fn store_split_carries(&mut self) {
+        const OF_BIT: u8 = OF.trailing_zeros() as u8;
+        const _: () = assert!(CF == 1);
+        let [carry, overflow] = SPLIT_CARRY_SLOTS;
+        self.a.ld_ext(RECORD_SCRATCH, mem(RSP, overflow), 1, false);
+        self.a.shift_ri(SHL, RECORD_SCRATCH, OF_BIT, false);
+        self.a.alu_rm_sized(OR, RECORD_SCRATCH, mem(RSP, carry), 1);
+        // The complements: set both and take away what was clear.
+        self.a.alu_mi(OR, mem(CPU, EFLAGS), (CF | OF) as i32);
+        self.a.alu_mr(XOR, mem(CPU, EFLAGS), RECORD_SCRATCH);
     }
 
     /// Stores `operand`, of which the low `size` bytes count, in the quadword at `Cpu` offset
@@ -1850,7 +1893,7 @@ impl<'a> Gen<'a> {
                 );
                 RECORD_SCRATCH
             }
-            FlagOperand::KeptCarry | FlagOperand::ShiftOut { .. } => {
+            FlagOperand::KeptCarry | FlagOperand::ShiftOut { .. } | FlagOperand::SplitCarries => {
                 unreachable!("stored by flush_flags")
             }
         };
@@ -1935,7 +1978,8 @@ impl<'a> Gen<'a> {
             FlagOperand::Carry
             | FlagOperand::KeptCarry
             | FlagOperand::Overflow
-            | FlagOperand::ShiftOut { .. } => {
+            | FlagOperand::ShiftOut { .. }
+            | FlagOperand::SplitCarries => {
                 unreachable!("not an operand of an addition")
             }
         }
@@ -1967,7 +2011,8 @@ impl<'a> Gen<'a> {
             FlagOperand::Carry
             | FlagOperand::KeptCarry
             | FlagOperand::Overflow
-            | FlagOperand::ShiftOut { .. } => {
+            | FlagOperand::ShiftOut { .. }
+            | FlagOperand::SplitCarries => {
                 unreachable!("not an operand of an addition")
             }
         }
@@ -2035,6 +2080,15 @@ impl<'a> Gen<'a> {
             (None, Some((op, size))) => (op, size, None),
             (None, None) => return None,
         };
+        if pending.is_some_and(|pending| pending.source == FlagOperand::SplitCarries) {
+            if flags != CF {
+                return None;
+            }
+            if emit {
+                self.split_carry_to_host(false);
+            }
+            return Some(CF);
+        }
         if op == LazyFlagsOp::Eflags || op == LazyFlagsOp::HostCompare {
             return None;
         }
@@ -5144,21 +5198,40 @@ impl<'a> Gen<'a> {
     /// Loads the r/m operand of a VEX BMI instruction into `ACC`, zero-extended. The memory
     /// operand comes first: its slow path calls a helper that clobbers every scratch register.
     fn bmi_source(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
+        self.bmi_source_to(ACC, insn, next, insn_index, rip);
+    }
+
+    /// `bmi_source` into `result`, `ACC` or what `gpr_target` gave.
+    fn bmi_source_to(&mut self, result: u8, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
         if insn.md == MODRM_MOD_REGISTER {
-            self.read_reg(ACC, insn.rm, false, insn.opsize);
+            if pinned_host(insn.rm) != Some(result) {
+                self.in_place(|generator| {
+                    generator.read_reg(result, insn.rm, false, insn.opsize);
+                });
+            }
         } else {
             let address = self.operand_address(insn, next);
-            self.mem_load(address, ACC, insn.opsize, false, insn_index, rip);
+            self.mem_load(address, result, insn.opsize, false, insn_index, rip);
         }
     }
 
     /// shlx/shrx/sarx: ModRM.reg = r/m shifted by the count in vvvv, modulo the width, which is
     /// what the host shift by CL does. No flags.
     fn bmi_shift(&mut self, insn: &Insn, host_op: u8, next: u64, insn_index: u32, rip: u64) {
-        self.bmi_source(insn, next, insn_index, rip);
+        // The count is read after the source, whose slow path clobbers `OPERAND`.
+        let target = if insn.vex_v == insn.reg {
+            None
+        } else {
+            self.gpr_target(insn.reg)
+        };
+        let result = target.unwrap_or(ACC);
+        self.bmi_source_to(result, insn, next, insn_index, rip);
         self.ld_gpr(OPERAND, insn.vex_v);
-        self.a.shift_cl(host_op, ACC, insn.opsize == 8);
-        self.st_gpr(insn.reg, ACC);
+        self.a
+            .write_pinned(|a| a.shift_cl(host_op, result, insn.opsize == 8));
+        if target.is_none() {
+            self.st_gpr(insn.reg, ACC);
+        }
         // The shift clobbered the host flags.
         self.live = false;
     }
@@ -6000,14 +6073,12 @@ impl<'a> Gen<'a> {
 
     /// mulx: vvvv and ModRM.reg get the low and high halves of rdx times r/m, unsigned, guest
     /// flags untouched (the lazy record stays valid; only the host flags are lost). The host
-    /// `mul` leaves the halves in rax and rdx (`ADDR`, free once the operand is loaded). The high
+    /// `mul`, by rdx in its own register, leaves the halves in rax and rdx (`ADDR`, free once the operand is loaded). The high
     /// half is stored last, so it wins when both name the same register, as on hardware.
     fn mulx(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
-        let is64 = insn.opsize == 8;
         self.bmi_source(insn, next, insn_index, rip);
-        self.a.mov_rr(OPERAND, ACC, true);
-        self.ld_gpr(ACC, GUEST_RDX);
-        self.a.mul_r(OPERAND, is64);
+        let multiplier = self.guest_register(GUEST_RDX, OPERAND);
+        self.a.mul_r(multiplier, insn.opsize == 8);
         self.st_gpr(insn.vex_v, ACC);
         self.st_gpr(insn.reg, ADDR);
         self.live = false;
@@ -6030,10 +6101,16 @@ impl<'a> Gen<'a> {
         self.a.leave_role(outer);
     }
 
+    /// Puts the guest's CF, or OF with `overflow`, of a chain of adcx and adox in the host's CF.
+    fn split_carry_to_host(&mut self, overflow: bool) {
+        self.a
+            .cmp_m8_imm(mem(RSP, SPLIT_CARRY_SLOTS[overflow as usize]), 1);
+    }
+
     /// adcx (`overflow` false) and adox: ModRM.reg += r/m + CF (OF), and only that flag takes
-    /// the carry out, which the host `adc` leaves in its CF either way. With the flags in
-    /// `Cpu::eflags` the carry is a bit there; a chain of these (bignum code interleaves the
-    /// two) pays for materializing the flags once.
+    /// the carry out, which the host `adc` leaves in its CF either way. Bignum code interleaves
+    /// long chains of the two, so the two stay in the frame from one to the next
+    /// (`FlagOperand::SplitCarries`) and the flags are materialized once, before the first.
     fn add_carry_chain(
         &mut self,
         insn: &Insn,
@@ -6043,28 +6120,48 @@ impl<'a> Gen<'a> {
         rip: u64,
     ) {
         let size = if insn.opsize == 8 { 8 } else { 4 };
-        let flag = if overflow { OF } else { CF };
-        let bit = flag.trailing_zeros() as u8;
-        let (flags, carry_out) = (SCRATCH_C, VALUE);
-        self.materialize_flags();
-        if insn.md == MODRM_MOD_REGISTER {
-            self.read_reg(OPERAND, insn.rm, false, size);
+        let chained = self
+            .pending_flags
+            .is_some_and(|pending| pending.source == FlagOperand::SplitCarries);
+        if !chained {
+            self.materialize_flags();
+            let outer = self.a.enter_role(Role::FlagRead);
+            self.a.ld(RECORD_SCRATCH, mem(CPU, EFLAGS));
+            for (slot, flag) in SPLIT_CARRY_SLOTS.into_iter().zip([CF, OF]) {
+                self.a
+                    .bt_ri(RECORD_SCRATCH, flag.trailing_zeros() as u8, false);
+                self.a.setcc_m(AE, mem(RSP, slot));
+            }
+            self.a.leave_role(outer);
+            self.pending_flags = Some(PendingFlags {
+                lazy_op: LazyFlagsOp::Eflags,
+                size,
+                result: PendingResult::Value(FlagOperand::Imm(0)),
+                source: FlagOperand::SplitCarries,
+            });
+        }
+        let operand = if insn.md == MODRM_MOD_REGISTER {
+            FlagOperand::Guest(insn.rm)
         } else {
             let address = self.operand_address(insn, next);
             self.mem_load(address, OPERAND, size, false, insn_index, rip);
+            FlagOperand::Scratch(OPERAND)
+        };
+        let target = self.gpr_target(insn.reg);
+        let result = target.unwrap_or(ACC);
+        if target.is_none() {
+            self.read_reg(ACC, insn.reg, false, size);
         }
-        self.read_reg(ACC, insn.reg, false, size);
-        self.a.ld(flags, mem(CPU, EFLAGS));
-        self.a.bt_ri(flags, bit, true);
-        self.a.alu_rr_sized(ADC, ACC, OPERAND, size);
-        self.a.setcc(B, carry_out);
-        self.a.ext_rr(carry_out, carry_out, 1, false);
-        self.a.shift_ri(SHL, carry_out, bit, false);
-        self.a.alu_ri(AND, flags, !(flag as i32), true);
-        self.a.alu_rr(OR, flags, carry_out, true);
-        self.a.st(mem(CPU, EFLAGS), flags, 8);
-        // A 32-bit `adc` already zero-extended the sum.
-        self.write_reg(insn.reg, false, size, ACC);
+        self.split_carry_to_host(overflow);
+        // A 32-bit `adc` zero-extends the sum.
+        self.in_place(|generator| {
+            generator.alu_with_flag_operand(ADC, result, operand, size);
+        });
+        self.a
+            .setcc_m(AE, mem(RSP, SPLIT_CARRY_SLOTS[overflow as usize]));
+        if target.is_none() {
+            self.write_reg(insn.reg, false, size, ACC);
+        }
         self.live = false;
     }
 
@@ -6140,24 +6237,46 @@ impl<'a> Gen<'a> {
     /// `ror` stands in for the host's own rorx (BMI2, which this backend does not assume); a
     /// 32-bit one zero-extends as x86 does.
     fn rorx(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
-        self.bmi_source(insn, next, insn_index, rip);
+        let target = self.gpr_target(insn.reg);
+        let result = target.unwrap_or(ACC);
+        self.bmi_source_to(result, insn, next, insn_index, rip);
         let count = insn.imm as u8 & (8 * insn.opsize - 1);
-        self.a.shift_ri(ROR, ACC, count, insn.opsize == 8);
-        self.st_gpr(insn.reg, ACC);
+        self.a
+            .write_pinned(|a| a.shift_ri(ROR, result, count, insn.opsize == 8));
+        if target.is_none() {
+            self.st_gpr(insn.reg, ACC);
+        }
         // The rotate clobbered the host flags.
         self.live = false;
     }
 
     /// andn: ModRM.reg = r/m & !vvvv, flags from the result with CF and OF clear.
     fn andn(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
-        self.bmi_source(insn, next, insn_index, rip);
-        self.ld_gpr(OPERAND, insn.vex_v);
-        self.a.not_r(OPERAND, 8);
-        self.a.alu_rr(AND, ACC, OPERAND, insn.opsize == 8);
+        let is64 = insn.opsize == 8;
+        self.bmi_source_to(OPERAND, insn, next, insn_index, rip);
+        let dead = flags_dead_after(self.insns, insn_index as usize);
+        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        self.ld_gpr(ACC, insn.vex_v);
+        self.a.not_r(ACC, 8);
+        self.a.alu_rr(AND, ACC, OPERAND, is64);
+        // Nothing can fault any more, and this replaces the whole record.
+        self.pending_flags = None;
         self.st_gpr(insn.reg, ACC);
-        self.a.mov_imm(OPERAND, 0);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, insn.opsize);
-        self.live = false;
+        self.host_flags_now_hold(CONDITION_FLAGS);
+        self.record_flags(
+            dead,
+            replaced,
+            PendingFlags {
+                lazy_op: LazyFlagsOp::Logic,
+                size: insn.opsize,
+                result: PendingResult::Value(if pinned_host(insn.reg).is_some() || replaced {
+                    FlagOperand::Guest(insn.reg)
+                } else {
+                    FlagOperand::Scratch(ACC)
+                }),
+                source: FlagOperand::Imm(0),
+            },
+        );
     }
 
     /// blsr, blsmsk and blsi (`group` 1, 2 and 3): vvvv = r/m with its lowest set bit cleared,
@@ -6392,22 +6511,33 @@ impl<'a> Gen<'a> {
     fn mul_wide(&mut self, insn: &Insn, signed: bool, next: u64, insn_index: u32, rip: u64) {
         let is64 = insn.opsize == 8;
         self.bmi_source(insn, next, insn_index, rip);
-        self.a.mov_rr(OPERAND, ACC, true);
-        self.ld_gpr(ACC, GUEST_RAX);
+        let dead = flags_dead_after(self.insns, insn_index as usize);
+        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        // The product does not care which factor is in host rax.
+        let factor = self.guest_register(GUEST_RAX, OPERAND);
         if signed {
-            self.a.imul_r(OPERAND, is64);
+            self.a.imul_r(factor, is64);
         } else {
-            self.a.mul_r(OPERAND, is64);
+            self.a.mul_r(factor, is64);
         }
-        let overflow = SCRATCH_C;
-        self.a.setcc(O, overflow);
-        self.a.ext_rr(overflow, overflow, 1, false);
-        self.a.mov_imm(OPERAND, IMUL_OVERFLOW_FLAGS as u64);
-        self.a.imul_rr(OPERAND, overflow, false);
+        // Nothing can fault any more, and this replaces the whole record.
+        self.pending_flags = None;
+        if !dead {
+            self.a.setcc_m(O, mem(RSP, FLAG_CARRY_SLOT));
+        }
         self.st_gpr(GUEST_RAX, ACC);
         self.st_gpr(GUEST_RDX, ADDR);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, insn.opsize);
-        self.live = false;
+        self.host_flags_now_hold(CF | OF);
+        self.record_flags(
+            dead,
+            replaced,
+            PendingFlags {
+                lazy_op: LazyFlagsOp::SzpCfOf,
+                size: insn.opsize,
+                result: PendingResult::Value(FlagOperand::Guest(GUEST_RAX)),
+                source: FlagOperand::Overflow,
+            },
+        );
     }
 
     /// `imul r, r/m` and the three-operand `imul r, r/m, imm`, at 32 and 64 bits. The host
