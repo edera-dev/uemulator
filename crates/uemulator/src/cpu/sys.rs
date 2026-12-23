@@ -1347,7 +1347,8 @@ impl Cpu {
         } else {
             self.gpr[RAX]
         };
-        let line = self.linear_address(i, offset & !(CLZERO_LINE_BYTES - 1))?;
+        // A segment base need not be aligned: it is the linear address that is.
+        let line = self.linear_address(i, offset)? & !(CLZERO_LINE_BYTES - 1);
         self.translate(line, mem::AccessKind::Write, false)?;
         for qword in 0..CLZERO_LINE_BYTES / 8 {
             self.write(line + 8 * qword, 8, 0)?;
@@ -4976,6 +4977,18 @@ mod sys_tests {
             assert_eq!(stop, general_protection(0));
             assert_eq!(h.cpu.rip, CODE_BASE + 3, "stopped at the hlt, after clzero");
             assert_eq!(h.read(DATA, 64), [0; 64]);
+        }
+
+        #[test]
+        fn clzero_aligns_the_linear_address_not_the_offset() {
+            // fs clzero; hlt
+            let h = run_ok(&[0x64, 0x0f, 0x01, 0xfc, 0xf4], |h| {
+                h.write(DATA, &[0xaa; 128]);
+                h.cpu.seg[SEG_FS].base = 0x20;
+                h.cpu.gpr[RAX] = DATA;
+            });
+            assert_eq!(h.read(DATA, 64), [0; 64]);
+            assert_eq!(h.read(DATA + 64, 64), [0xaa; 64]);
         }
 
         #[test]
