@@ -35,19 +35,18 @@ use crate::jit_cache::{JitCacheStats, JitCacheStore};
 
 const MAGIC: [u8; 8] = *b"UEMJITC\0";
 /// Bumped whenever the record layout below changes.
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 const HEADER_BYTES: usize = 8 + 4 + 4 + 8 + 8 + 8 + 8;
 /// Before each record in the file: the run that last used it and the record's length.
 const ENTRY_PREFIX_BYTES: usize = 8;
 /// The fixed part of a record (see `RecordView::parse`).
 const RECORD_FIXED_BYTES: usize = 8 + 1 + 1 + 2 + 2 + 2 + 4 + 4 + 4 + 4 + 2 + 2;
-const LINK_BYTES: usize = 4 + 8 + 4 + 1 + 4;
+const LINK_BYTES: usize = 4 + 8 + 4 + 1 + 4 + 4;
 const RELOC_BYTES: usize = 4 + 1 + 1 + 4;
 const NO_WORD: u32 = u32::MAX;
 const ENTRY_CHECKED: u8 = 0;
 const ENTRY_BODY: u8 = 1;
 const ENTRY_LOOP: u8 = 2;
-const ENTRY_FLAGS_UNSTORED: u8 = 3;
 /// A block is placed at an address with the same remainder modulo this as when it was compiled:
 /// the x86-64 generator pads literals and link words to alignments up to 32 bytes from the
 /// address it compiles for.
@@ -159,6 +158,7 @@ pub(crate) struct StoredLink {
     pub target_rip: u64,
     pub word_offset: Option<u32>,
     pub entry: LinkEntry,
+    pub flags_unstored: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +227,7 @@ impl Record {
                 target_rip: link.target_rip,
                 word_offset: link.word_offset,
                 entry: link.entry,
+                flags_unstored: link.flags_unstored,
             });
         }
         Some(Record {
@@ -275,10 +276,10 @@ impl Record {
                 LinkEntry::Checked => (ENTRY_CHECKED, 0),
                 LinkEntry::Body => (ENTRY_BODY, 0),
                 LinkEntry::Loop(offset) => (ENTRY_LOOP, offset),
-                LinkEntry::FlagsUnstored => (ENTRY_FLAGS_UNSTORED, 0),
             };
             out.push(kind);
             out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&link.flags_unstored.unwrap_or(NO_WORD).to_le_bytes());
         }
         for reloc in &self.relocs {
             out.extend_from_slice(&reloc.offset.to_le_bytes());
@@ -331,11 +332,13 @@ impl Record {
             let entry = match (reader.u8()?, reader.u32()?) {
                 (ENTRY_CHECKED, 0) => LinkEntry::Checked,
                 (ENTRY_BODY, 0) => LinkEntry::Body,
-                (ENTRY_FLAGS_UNSTORED, 0) => LinkEntry::FlagsUnstored,
                 (ENTRY_LOOP, offset) if (offset as usize) < code_len => LinkEntry::Loop(offset),
                 _ => return None,
             };
-            if code_offset as usize + super::arch::LINK_WORD_OFFSET + 4 > code_len {
+            let unstored = reader.u32()?;
+            let flags_unstored = (unstored != NO_WORD).then_some(unstored);
+            let fits = |slot: u32| slot as usize + super::arch::LINK_WORD_OFFSET + 4 <= code_len;
+            if !fits(code_offset) || !flags_unstored.is_none_or(fits) {
                 return None;
             }
             let word_offset = (word != NO_WORD).then_some(word);
@@ -349,6 +352,7 @@ impl Record {
                 target_rip,
                 word_offset,
                 entry,
+                flags_unstored,
             });
         }
         let mut relocs = Vec::with_capacity(reloc_count);
@@ -457,6 +461,7 @@ impl Record {
                 word_offset: link.word_offset,
                 phys_page,
                 entry: link.entry,
+                flags_unstored: link.flags_unstored,
             });
         }
         Some(CompiledBlock {

@@ -1937,6 +1937,7 @@ impl<'a> Gen<'a> {
             } else {
                 LinkEntry::Checked
             },
+            flags_unstored: None,
         });
         self.a.code.extend_from_slice(&LINK_JMP);
     }

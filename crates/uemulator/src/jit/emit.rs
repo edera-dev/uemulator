@@ -3196,7 +3196,7 @@ impl<'a> Gen<'a> {
     /// page may map elsewhere in another, or after a remap, which the stub then handles.
     ///
     /// A flag record still pending is stored behind a first slot for successors that overwrite
-    /// the flags unread (`LinkEntry::FlagsUnstored`). That link lands past the entry checks, whose
+    /// the flags unread (`LinkSite::flags_unstored`). That link lands past the entry checks, whose
     /// miss would show the guest's flags to an interrupt, so a backward one makes them here.
     fn fixed_exit(&mut self, target: u64) {
         debug_assert!(self.vector_cache.lanes.all_written());
@@ -3205,12 +3205,14 @@ impl<'a> Gen<'a> {
         if target >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
             // A forward link needs no entry checks: a loop has a link back.
             let forward = target > self.entry_rip;
+            let mut flags_unstored = None;
             if self.pending_flags.is_some() {
                 let stored = self.asm.label();
                 if !forward {
                     self.entry_checks(stored);
                 }
-                self.link_slot(target, None, LinkEntry::FlagsUnstored);
+                flags_unstored = Some((self.asm.here() - self.asm.base()) as u32);
+                self.asm.nop();
                 self.asm.bind(stored);
                 #[cfg(jit_profile)]
                 self.profile_begin(None, "exit storing flags");
@@ -3222,6 +3224,9 @@ impl<'a> Gen<'a> {
                 LinkEntry::Checked
             };
             self.link_slot(target, None, entry);
+            if let Some(site) = self.links.last_mut() {
+                site.flags_unstored = flags_unstored;
+            }
             self.rip_to(1, target);
             self.count_transition(Transition::StubSamePage);
             self.asm.b_abs(self.addrs.chain);
@@ -3400,6 +3405,7 @@ impl<'a> Gen<'a> {
             word_offset: None,
             phys_page,
             entry,
+            flags_unstored: None,
         });
         self.asm.nop();
     }
