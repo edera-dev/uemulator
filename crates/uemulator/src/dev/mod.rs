@@ -562,8 +562,10 @@ impl Devices {
                 (None, Vec::new())
             }
             DiskBus::Virtio => {
-                for disk in cfg.disks {
-                    let block = VirtioBlk::new(disk).with_queue_per_cpu(cfg.cpus);
+                for (index, disk) in cfg.disks.into_iter().enumerate() {
+                    let block = VirtioBlk::new(disk)
+                        .with_queue_per_cpu(cfg.cpus)
+                        .with_index(index);
                     virtio_devices.push(Transport::new(Box::new(block)));
                 }
                 (None, cfg.cdroms)
