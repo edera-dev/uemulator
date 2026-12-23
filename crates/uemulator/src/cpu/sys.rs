@@ -21,6 +21,7 @@ pub(crate) const MSR_FS_BASE: u32 = 0xc000_0100;
 pub(crate) const MSR_GS_BASE: u32 = 0xc000_0101;
 pub(crate) const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
 pub(crate) const MSR_TSC_AUX: u32 = 0xc000_0103;
+const DWORD_MASK: u64 = 0xffff_ffff;
 /// The cache line size CLZERO clears, and leaf 1 EBX reports in units of 8 bytes.
 const CLZERO_LINE_BYTES: u64 = 64;
 /// IA32_XSS: which supervisor state components xsaves/xrstors handle (none here).
@@ -282,6 +283,22 @@ impl Cpu {
         is_canonical_at(address, self.linear_address_bits())
     }
 
+    /// rdtsc and rdtscp: CPL 0 only under CR4.TSD.
+    pub(super) fn time_stamp_check(&self) -> ExecResult<()> {
+        if self.cr4 & CR4_TSD != 0 {
+            self.need_cpl0()?;
+        }
+        Ok(())
+    }
+
+    /// rdpmc: CPL 0 only without CR4.PCE.
+    pub(super) fn performance_counter_check(&self) -> ExecResult<()> {
+        if self.cr4 & CR4_PCE == 0 {
+            self.need_cpl0()?;
+        }
+        Ok(())
+    }
+
     /// #GP(0) unless CPL is 0.
     pub fn need_cpl0(&self) -> ExecResult<()> {
         if self.cpl != 0 {
@@ -518,6 +535,13 @@ impl Cpu {
         const OP_MOV_TO_CR: u16 = 0x122;
         const CR8: usize = 8;
         self.need_cpl0()?;
+        // Outside 64-bit mode, compatibility mode included, the moves are 32 bits wide: a read
+        // clears the register's upper half and a write ignores it.
+        let width = if self.is_long64() {
+            u64::MAX
+        } else {
+            DWORD_MASK
+        };
         let register = i.reg as usize;
         let gpr = i.rm as usize;
         match i.op {
@@ -533,19 +557,10 @@ impl Cpu {
                     },
                     _ => return Err(Exception::invalid_opcode()),
                 };
-                // Outside IA-32e mode the access is 32 bits wide and clears the upper half.
-                self.gpr[gpr] = if self.efer & EFER_LMA != 0 {
-                    value
-                } else {
-                    value & 0xffff_ffff
-                };
+                self.gpr[gpr] = value & width;
             }
             OP_MOV_TO_CR => {
-                let v = if self.efer & EFER_LMA != 0 {
-                    self.gpr[gpr]
-                } else {
-                    self.gpr[gpr] & 0xffff_ffff
-                };
+                let v = self.gpr[gpr] & width;
                 match register {
                     0 => self.write_cr0(v)?,
                     2 => self.cr2 = v,
@@ -609,16 +624,12 @@ impl Cpu {
             OP_MOV_FROM_DR => {
                 let index = self.debug_register_index(register)?;
                 self.general_detect()?;
-                self.gpr[gpr] = if self.efer & EFER_LMA != 0 {
-                    self.dr[index]
-                } else {
-                    self.dr[index] & 0xffff_ffff
-                };
+                self.gpr[gpr] = self.dr[index] & width;
             }
             _ => {
                 let index = self.debug_register_index(register)?;
                 self.general_detect()?;
-                let v = self.gpr[gpr];
+                let v = self.gpr[gpr] & width;
                 self.write_debug_register(index, v)?;
                 self.serialize();
             }
@@ -793,7 +804,7 @@ impl Cpu {
             flags: SEG_FLAGS_CODE64,
         };
         self.seg[SEG_SS] = Seg {
-            sel: selector_base + 8,
+            sel: selector_base.wrapping_add(8),
             base: 0,
             limit: FLAT_LIMIT,
             flags: SEG_FLAGS_FLAT_DATA,
@@ -832,7 +843,7 @@ impl Cpu {
             flags: SEG_FLAGS_CODE32,
         };
         self.seg[SEG_SS] = Seg {
-            sel: selector + SYSENTER_STACK_OFFSET,
+            sel: selector.wrapping_add(SYSENTER_STACK_OFFSET),
             base: 0,
             limit: FLAT_LIMIT,
             flags: SEG_FLAGS_FLAT_DATA,
@@ -862,13 +873,13 @@ impl Cpu {
         let selector = cs as u16 & !SELECTOR_RPL_MASK;
         let user_ssp = self.shadow_stack_fast_return(false)?;
         self.seg[SEG_CS] = Seg {
-            sel: (selector + SYSEXIT_CODE_OFFSET) | SELECTOR_RPL_USER,
+            sel: selector.wrapping_add(SYSEXIT_CODE_OFFSET) | SELECTOR_RPL_USER,
             base: 0,
             limit: FLAT_LIMIT,
             flags: SEG_FLAGS_CODE32 | DESC_DPL_USER,
         };
         self.seg[SEG_SS] = Seg {
-            sel: (selector + SYSEXIT_STACK_OFFSET) | SELECTOR_RPL_USER,
+            sel: selector.wrapping_add(SYSEXIT_STACK_OFFSET) | SELECTOR_RPL_USER,
             base: 0,
             limit: FLAT_LIMIT,
             flags: USER_DATA_FLAGS,
@@ -892,7 +903,11 @@ impl Cpu {
         self.need_cpl0()?;
         let selector_base = (self.star >> STAR_SYSRET_SELECTOR_SHIFT) as u16 & !SELECTOR_RPL_MASK;
         let (code_selector, code_flags, target) = if i.opsize == 8 {
-            (selector_base + 16, USER_CODE64_FLAGS, self.gpr[RCX])
+            (
+                selector_base.wrapping_add(16),
+                USER_CODE64_FLAGS,
+                self.gpr[RCX],
+            )
         } else {
             (
                 selector_base,
@@ -909,7 +924,7 @@ impl Cpu {
             flags: code_flags,
         };
         self.seg[SEG_SS] = Seg {
-            sel: (selector_base + 8) | SELECTOR_RPL_USER,
+            sel: selector_base.wrapping_add(8) | SELECTOR_RPL_USER,
             base: 0,
             limit: FLAT_LIMIT,
             flags: USER_DATA_FLAGS,
@@ -966,8 +981,10 @@ impl Cpu {
             return Err(Exception::general_protection(0));
         }
         let mut seg = self.load_system_descriptor(sel, SYSTEM_TYPE_TSS64_AVAILABLE)?;
-        let high_dword_address =
-            self.gdtr.base + (sel & SELECTOR_OFFSET_MASK) as u64 + DESC_HIGH_DWORD_OFFSET;
+        let high_dword_address = self
+            .gdtr
+            .base
+            .wrapping_add((sel & SELECTOR_OFFSET_MASK) as u64 + DESC_HIGH_DWORD_OFFSET);
         // The write comes before the TR update so a faulting store leaves TR as it was.
         let high_dword = self.read_sys(high_dword_address, 4)?;
         self.write_sys(
@@ -1103,6 +1120,9 @@ impl Cpu {
     ) -> ExecResult<Option<(u32, u32)>> {
         const LAR_TYPES: [u32; 8] = [1, 2, 3, 4, 5, 9, 0xb, 0xc];
         const LSL_TYPES: [u32; 5] = [1, 2, 3, 9, 0xb];
+        /// 16-bit TSSs and call gates and the task gate, which IA-32e mode does not have (SDM
+        /// vol. 2, LAR and LSL).
+        const LEGACY_ONLY_TYPES: [u32; 4] = [1, 3, 4, 5];
         if selector & !SELECTOR_RPL_MASK == 0 {
             return Ok(None);
         }
@@ -1124,12 +1144,14 @@ impl Cpu {
         let privileged_enough =
             conforming_code || (dpl >= self.cpl && dpl >= (selector & SELECTOR_RPL_MASK) as u8);
         let type_field = (flags >> DESC_TYPE_SHIFT) & DESC_TYPE_MASK;
+        let type_exists = self.efer & EFER_LMA == 0 || !LEGACY_ONLY_TYPES.contains(&type_field);
         let type_ok = flags & SEG_NON_SYSTEM != 0
-            || if wants_limit {
-                LSL_TYPES.contains(&type_field)
-            } else {
-                LAR_TYPES.contains(&type_field)
-            };
+            || type_exists
+                && if wants_limit {
+                    LSL_TYPES.contains(&type_field)
+                } else {
+                    LAR_TYPES.contains(&type_field)
+                };
         if !privileged_enough || !type_ok {
             return Ok(None);
         }
@@ -1173,6 +1195,10 @@ impl Cpu {
         const GROUP7_RSTORSSP: u8 = 5;
         let reg = i.reg & 7;
         if i.op == OP_GROUP6 {
+            // Not recognized in real-address and virtual-8086 mode (SDM vol. 2, SLDT to VERW).
+            if self.cr0 & CR0_PE == 0 || self.eflags & VM != 0 {
+                return Err(Exception::invalid_opcode());
+            }
             let loc = self.modrm_location(i, next)?;
             // a register destination takes the operand size, memory is always 16 bits
             let size = if i.md == 3 { i.opsize } else { 2 };
@@ -1214,6 +1240,9 @@ impl Cpu {
         if i.md == 3 && reg != 4 && reg != 6 {
             match i.modrm {
                 MODRM_SWAPGS => {
+                    if !self.is_long64() {
+                        return Err(Exception::invalid_opcode());
+                    }
                     self.need_cpl0()?;
                     core::mem::swap(&mut self.seg[SEG_GS].base, &mut self.kgsbase);
                 }
@@ -1252,9 +1281,7 @@ impl Cpu {
                 MODRM_SAVEPREVSSP if i.rep == REP_F3 => self.saveprevssp()?,
                 // Same CR4.TSD rule as rdtsc; ECX = IA32_TSC_AUX (zero-extended), EDX:EAX = TSC.
                 MODRM_RDTSCP => {
-                    if self.cr4 & CR4_TSD != 0 && self.cpl != 0 {
-                        return Err(Exception::general_protection(0));
-                    }
+                    self.time_stamp_check()?;
                     let tsc = self.tsc();
                     self.gpr[RAX] = tsc & 0xffff_ffff;
                     self.gpr[RDX] = tsc >> 32;
@@ -1277,10 +1304,10 @@ impl Cpu {
                 let table = if reg == 0 { self.gdtr } else { self.idtr };
                 self.write(addr, 2, table.limit as u64)?;
                 match self.table_register_base_bytes(i) {
-                    8 => self.write(addr + 2, 8, table.base)?,
-                    4 => self.write(addr + 2, 4, table.base)?,
+                    8 => self.write(addr.wrapping_add(2), 8, table.base)?,
+                    4 => self.write(addr.wrapping_add(2), 4, table.base)?,
                     // 16-bit operand size stores a 24-bit base, with the top byte zero
-                    _ => self.write(addr + 2, 4, table.base & TABLE_BASE_24_MASK)?,
+                    _ => self.write(addr.wrapping_add(2), 4, table.base & TABLE_BASE_24_MASK)?,
                 }
             }
             // lgdt, lidt
@@ -1292,10 +1319,15 @@ impl Cpu {
                 };
                 let limit = self.read(addr, 2)? as u16;
                 let base = match self.table_register_base_bytes(i) {
-                    8 => self.read(addr + 2, 8)?,
-                    4 => self.read(addr + 2, 4)?,
-                    _ => self.read(addr + 2, 4)? & TABLE_BASE_24_MASK,
+                    8 => self.read(addr.wrapping_add(2), 8)?,
+                    4 => self.read(addr.wrapping_add(2), 4)?,
+                    _ => self.read(addr.wrapping_add(2), 4)? & TABLE_BASE_24_MASK,
                 };
+                // As AMD's manual (APM vol. 3, LGDT and LIDT) and KVM have it; the SDM only names
+                // a non-canonical memory operand.
+                if !is_canonical(base) {
+                    return Err(Exception::general_protection(0));
+                }
                 let table = DescriptorTable { base, limit };
                 if reg == 2 {
                     self.gdtr = table;
@@ -1352,7 +1384,8 @@ impl Cpu {
         } else {
             self.gpr[RAX]
         };
-        let line = self.linear_address(i, offset & !(CLZERO_LINE_BYTES - 1))?;
+        // A segment base need not be aligned: it is the linear address that is.
+        let line = self.linear_address(i, offset)? & !(CLZERO_LINE_BYTES - 1);
         self.translate(line, mem::AccessKind::Write, false)?;
         for qword in 0..CLZERO_LINE_BYTES / 8 {
             self.write(line + 8 * qword, 8, 0)?;
@@ -1405,9 +1438,7 @@ impl Cpu {
     /// it has enabled with this (also at shutdown, from `perf_reboot`), and `amd_uncore` its
     /// data-fabric and L3 counters.
     pub(super) fn rdpmc(&mut self) -> ExecResult<()> {
-        if self.cr4 & CR4_PCE == 0 && self.cpl != 0 {
-            return Err(Exception::general_protection(0));
-        }
+        self.performance_counter_check()?;
         let Some(value) = self.pmu_rdpmc(self.gpr[RCX] as u32) else {
             return Err(Exception::general_protection(0));
         };
@@ -2729,6 +2760,72 @@ mod sys_tests {
             h.cpu.halted = false;
             assert_eq!(h.run(1000), page_fault(1));
             assert_eq!(h.cpu.rip, CODE_BASE + 7);
+        }
+
+        /// #GP(0), as in AMD's manual (APM vol. 3, LGDT and LIDT) and KVM.
+        #[test]
+        fn a_non_canonical_table_base_does_not_load() {
+            const NON_CANONICAL: u64 = 1 << 63;
+            // lgdt [rsi]; lidt [rsi]
+            for code in [&[0x0f, 0x01, 0x16, 0xf4], &[0x0f, 0x01, 0x1e, 0xf4]] {
+                let h = assert_general_protection_zero(code, |h| {
+                    h.cpu.gpr[RSI] = DATA;
+                    h.write_u64(DATA + 2, NON_CANONICAL);
+                });
+                assert_ne!(h.cpu.gdtr.base, NON_CANONICAL);
+                assert_ne!(h.cpu.idtr.base, NON_CANONICAL);
+            }
+        }
+
+        /// IA-32e mode has no 16-bit TSS, 16-bit call gate or task gate (SDM vol. 2, LAR).
+        #[test]
+        fn lar_and_lsl_refuse_the_legacy_system_types_in_long_mode() {
+            const TABLE: u64 = DATA;
+            const PRESENT: u8 = 0x80;
+            // lar ebx, ax; hlt and lsl ebx, ax; hlt, on selector 8
+            for (opcode, valid) in [(0x02, &[2, 9, 0xb, 0xc][..]), (0x03, &[2, 9, 0xb])] {
+                for descriptor_type in 0..16u8 {
+                    let h = run_ok(&[0x0f, opcode, 0xd8, 0xf4], |h| {
+                        h.write(
+                            TABLE + 8,
+                            &descriptor(0x1000, 0x67, PRESENT | descriptor_type, 0),
+                        );
+                        h.cpu.gdtr = DescriptorTable {
+                            base: TABLE,
+                            limit: 31,
+                        };
+                        h.cpu.gpr[RAX] = 8;
+                    });
+                    assert_eq!(
+                        h.cpu.eflags_full() & ZF != 0,
+                        valid.contains(&descriptor_type),
+                        "0f {opcode:02x} on type {descriptor_type:#x}"
+                    );
+                }
+            }
+        }
+
+        /// An interrupt taken right after popf cleared AC, before the next step.
+        #[test]
+        fn a_cached_user_page_translation_cannot_outlive_ac_for_an_interrupt_frame() {
+            const VECTOR: u8 = 0x40;
+            // stac; mov rax,[rsi]; hlt
+            const STAC_LOAD_HLT: &[u8] = &[0x0f, 0x01, 0xcb, 0x48, 0x8b, 0x06, 0xf4];
+            for hardware in [true, false] {
+                let (mut h, stop) = run_with(STAC_LOAD_HLT, smap_kernel);
+                assert_eq!(stop, Stop::Halted);
+                assert_eq!(supervisor_slot(&h, DATA).tag_r, DATA);
+                h.cpu.eflags &= !AC_BIT;
+                // With no IDT nothing is delivered, but the entry must be gone before a push
+                // could be.
+                h.cpu.idtr.limit = 0;
+                let _ = if hardware {
+                    h.cpu.deliver_hardware_interrupt(VECTOR)
+                } else {
+                    h.cpu.deliver_event(crate::cpu::NMI_VECTOR, None, false)
+                };
+                assert_ne!(supervisor_slot(&h, DATA).tag_r, DATA);
+            }
         }
 
         #[test]
@@ -4981,6 +5078,18 @@ mod sys_tests {
             assert_eq!(stop, general_protection(0));
             assert_eq!(h.cpu.rip, CODE_BASE + 3, "stopped at the hlt, after clzero");
             assert_eq!(h.read(DATA, 64), [0; 64]);
+        }
+
+        #[test]
+        fn clzero_aligns_the_linear_address_not_the_offset() {
+            // fs clzero; hlt
+            let h = run_ok(&[0x64, 0x0f, 0x01, 0xfc, 0xf4], |h| {
+                h.write(DATA, &[0xaa; 128]);
+                h.cpu.seg[SEG_FS].base = 0x20;
+                h.cpu.gpr[RAX] = DATA;
+            });
+            assert_eq!(h.read(DATA, 64), [0; 64]);
+            assert_eq!(h.read(DATA + 64, 64), [0xaa; 64]);
         }
 
         #[test]

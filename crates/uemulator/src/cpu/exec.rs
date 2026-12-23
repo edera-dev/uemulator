@@ -3,7 +3,7 @@ use super::decode::*;
 use super::exception::{Exception, VECTOR_SEGMENT_NOT_PRESENT, VECTOR_STACK_FAULT};
 use super::flags::*;
 use super::mem::AccessKind;
-use super::sys::{CR0_TS, CR4_TSD};
+use super::sys::CR0_TS;
 use super::*;
 
 // Indices into `Cpu::gpr` (architectural register numbers); GPR_RSP and GPR_RSI come from mod.rs.
@@ -1487,6 +1487,10 @@ impl Cpu {
         if i.opsize != 8 {
             return Err(Exception::invalid_opcode());
         }
+        // A return from a nested task, and long mode has no task switches (SDM vol. 2, IRET).
+        if self.eflags & NT != 0 {
+            return Err(Exception::general_protection(0));
+        }
         let sp = self.gpr[GPR_RSP];
         let rip = self.read_stack(sp, 8)?;
         let cs = self.read_stack(sp.wrapping_add(FRAME_CS), 8)? as u16;
@@ -2156,7 +2160,11 @@ impl Cpu {
                     GROUP5_CALL_NEAR if op == 0xff => {
                         // The target is read before the push so `call [rsp+x]` sees the old GPR_RSP.
                         let target = self.load_operand(loc, 8, i)?;
-                        self.push_return_address(8, next, true)?;
+                        if i.is_call_through_memory() {
+                            self.push_return_address_past_operand(8, next)?;
+                        } else {
+                            self.push_return_address(8, next, true)?;
+                        }
                         self.rip = target;
                         return Ok(());
                     }
@@ -2331,9 +2339,7 @@ impl Cpu {
             0x2f5 if i.rep == 0 && i.p66 => self.write_shadow_stack_operand(i, next, true)?,
             // rdtsc
             0x131 => {
-                if self.cr4 & CR4_TSD != 0 && self.cpl != 0 {
-                    return Err(Exception::general_protection(0));
-                }
+                self.time_stamp_check()?;
                 let t = self.tsc();
                 self.set_edx_eax(t);
             }
@@ -11661,6 +11667,18 @@ mod exec_tests {
         assert_eq!(f & RESERVED_ONE, RESERVED_ONE);
     }
 
+    /// SDM vol. 2, IRET: #GP(0) in IA-32e mode.
+    #[test]
+    fn iretq_with_nested_task_set_is_general_protection() {
+        let mut pair = Pair::new(code::IRETQ);
+        let stop = pair.run_for(1, |h| {
+            enter_cpl(h, 0);
+            h.cpu.eflags = RESERVED_ONE | NT;
+            ReturnKind::Iretq.write_frame(h, SEL_KCODE, SEL_KDATA);
+        });
+        assert_eq!(stop, gp(0));
+    }
+
     #[test]
     fn iretq_and_far_return_near_the_top_of_the_address_space_wrap_instead_of_overflowing() {
         // The frame straddles 2^64: the last word is read from linear address 0.
@@ -15012,7 +15030,7 @@ mod exec_tests {
             let stop = pair.run(|h| {
                 enter_cpl(h, cpl);
                 if tsd {
-                    h.cpu.cr4 |= CR4_TSD;
+                    h.cpu.cr4 |= crate::cpu::sys::CR4_TSD;
                 }
             });
             // An allowed rdtsc runs on to the ud2 behind it; a denied one faults itself.

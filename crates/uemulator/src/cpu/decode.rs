@@ -152,6 +152,17 @@ const HISTOGRAM_OPSIZE_MASK: u64 = 0xff;
 ))]
 const GROUP_SELECTOR_MASK: u8 = 7;
 
+impl Insn {
+    /// A near `call` that reads its target from memory (`ff /2`): its push may overwrite the
+    /// operand (`Cpu::push_return_address_past_operand`).
+    pub(crate) fn is_call_through_memory(&self) -> bool {
+        const GROUP5: u16 = 0xff;
+        const GROUP5_CALL_NEAR: u8 = 2;
+        const MOD_REGISTER: u8 = 3;
+        self.op == GROUP5 && self.reg & 7 == GROUP5_CALL_NEAR && self.md != MOD_REGISTER
+    }
+}
+
 #[cfg(all(
     feature = "jit",
     any(

@@ -12,6 +12,7 @@ use super::decode::{CodeMode, Insn, NO_SEG};
 use super::exception::Exception;
 use super::exec::{Loc, address_mask};
 use super::flags::*;
+use super::mem::AccessKind;
 use super::modes::real_mode_segment;
 use super::*;
 
@@ -95,9 +96,13 @@ impl Cpu {
         let osz = i.opsize;
         let saved_rsp = self.gpr[GPR_RSP];
         let saved_ssp = self.cet.ssp;
-        let result = self
-            .push_return_address(osz, next & mask(osz), shadow)
-            .and_then(|()| self.branch_near(i, target));
+        let return_address = next & mask(osz);
+        let pushed = if i.is_call_through_memory() {
+            self.push_return_address_past_operand(osz, return_address)
+        } else {
+            self.push_return_address(osz, return_address, shadow)
+        };
+        let result = pushed.and_then(|()| self.branch_near(i, target));
         if result.is_err() {
             self.gpr[GPR_RSP] = saved_rsp;
             self.cet.ssp = saved_ssp;
@@ -541,7 +546,8 @@ impl Cpu {
         Ok(())
     }
 
-    /// daa / das (`subtract` selects das). SDM: the final CF depends only on the original AL and CF.
+    /// daa / das (`subtract` selects das). In the pseudocode of SDM vol. 2, DAA and DAS, daa's
+    /// final CF depends only on the original AL and CF, but das also keeps the borrow of the low digit's adjustment.
     fn decimal_adjust(&mut self, subtract: bool) {
         let flags = self.eflags_full();
         let original = self.gpr[GPR_RAX] & BYTE_MASK;
@@ -555,8 +561,8 @@ impl Cpu {
                 al.wrapping_add(BCD_ADJUST_LOW)
             } & BYTE_MASK;
         }
-        let carry = original > BCD_BYTE_LIMIT || old_carry;
-        if carry {
+        let adjust_high = original > BCD_BYTE_LIMIT || old_carry;
+        if adjust_high {
             al = if subtract {
                 al.wrapping_sub(BCD_ADJUST_HIGH)
             } else {
@@ -565,7 +571,8 @@ impl Cpu {
         }
         self.write_gpr(0, 1, true, al);
         let mut result = szp_flags(al, 1);
-        if carry {
+        let low_borrowed = subtract && aux && original < BCD_ADJUST_LOW;
+        if adjust_high || low_borrowed {
             result |= CF;
         }
         if aux {
@@ -730,6 +737,10 @@ impl Cpu {
             if input {
                 let destination = self.gpr[GPR_RDI] & amask;
                 let to = self.segment_access(SEG_ES, destination, size, true)?;
+                // Reading a port can take the byte from the device, so the store must not fault
+                // after it: the instruction would run again and lose data.
+                self.translate(to, AccessKind::Write, false)?;
+                self.translate(to.wrapping_add(size as u64 - 1), AccessKind::Write, false)?;
                 let value = self.dev.lock().io_in(port, size, now);
                 self.write(to, size, value as u64)?;
                 self.write_address_register(GPR_RDI, destination.wrapping_add(step), i);

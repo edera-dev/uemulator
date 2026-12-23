@@ -328,8 +328,9 @@ impl Cpu {
 
     /// Whether a leaf with these accumulated permissions refuses the access. Supervisor writes to
     /// read-only pages only fault with CR0.WP. SMEP/SMAP: a supervisor-mode access to a page that
-    /// is user-accessible at every level; SMAP is waived by EFLAGS.AC for explicit accesses, and
-    /// implicit ones (descriptor tables) are indistinguishable here and get the same waiver.
+    /// is user-accessible at every level; SMAP is waived by EFLAGS.AC for explicit accesses only
+    /// (SDM vol. 3, 4.6.1); implicit ones (descriptor tables, the TSS) are indistinguishable here
+    /// and get the same waiver.
     fn leaf_denied(
         &self,
         access: AccessKind,
@@ -1889,6 +1890,15 @@ impl Cpu {
     pub fn write_stack(&mut self, linear: u64, size: u8, val: u64) -> ExecResult<()> {
         self.write(linear, size, val)
             .map_err(stack_fault_for_non_canonical)
+    }
+
+    /// The fault `write_stack` would raise, without the store.
+    pub(super) fn check_stack_store(&mut self, linear: u64, size: u8) -> ExecResult<()> {
+        for byte in [linear, linear.wrapping_add(size as u64 - 1)] {
+            self.translate(byte, AccessKind::Write, false)
+                .map_err(stack_fault_for_non_canonical)?;
+        }
+        Ok(())
     }
 
     /// Access by the CPU itself (see `translate`), independent of CPL.
