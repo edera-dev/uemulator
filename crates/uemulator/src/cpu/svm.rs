@@ -2005,6 +2005,7 @@ impl Cpu {
                 if cr_bits & CR_INTERCEPT_CR0_WRITE != 0 {
                     Some((VMEXIT_CR_WRITE, 0, 0))
                 } else if v3 & INTERCEPT_CR0_SELECTIVE_WRITE != 0 {
+                    self.need_cpl0()?;
                     let location = self.modrm_location(i, next)?;
                     let msw = self.load_operand(location, 2, i)?;
                     let loaded =
@@ -2080,7 +2081,10 @@ impl Cpu {
             _ => None,
         };
         match hit {
-            Some((code, info1, info2)) => Err(self.vmexit(code, info1, info2, next)),
+            Some((code, info1, info2)) => {
+                self.svm_checks_before_intercept(i)?;
+                Err(self.vmexit(code, info1, info2, next))
+            }
             None => Ok(()),
         }
     }
@@ -2090,6 +2094,53 @@ impl Cpu {
             .guest
             .as_ref()
             .is_some_and(|guest| guest.intercept5 & INTERCEPT_INVPCID != 0)
+    }
+
+    /// The faults an intercepted instruction takes instead of exiting. Hypervisors rely on them:
+    /// KVM performs an intercepted wrmsr or hlt without looking at the guest's CPL. The
+    /// instructions not listed exit first (APM Vol. 2 table 15-7, and the `PRE_EX` entries of
+    /// KVM's `x86_intercept_map`): pushf, popf, iret, int, cpuid, pause, vmmcall.
+    fn svm_checks_before_intercept(&mut self, i: &Insn) -> ExecResult<()> {
+        let reg = (i.reg & 7) as u32;
+        match i.op {
+            // hlt, invd, wbinvd, wrmsr, rdmsr, clts, mov to and from CR and DR
+            0xf4 | 0x108 | 0x109 | 0x130 | 0x132 | 0x106 | 0x120..=0x123 => self.need_cpl0(),
+            0x131 => self.time_stamp_check(),
+            0x133 => self.performance_counter_check(),
+            0xe4..=0xe7 | 0xec..=0xef | 0x6c..=0x6f => {
+                let port = if matches!(i.op, 0xe4..=0xe7) {
+                    i.imm as u8 as u16
+                } else {
+                    self.gpr[RDX] as u16
+                };
+                let size = match (i.op & 1 == 0, i.opsize) {
+                    (true, _) => 1,
+                    (false, 2) => 2,
+                    (false, _) => 4,
+                };
+                self.check_io_permission(port, size)
+            }
+            // sldt, str; lldt, ltr
+            0x100 if reg < 2 => self.umip_check(),
+            0x100 => self.need_cpl0(),
+            0x101 if reg == GROUP7_SMSW => self.umip_check(),
+            0x101 if reg == GROUP7_LMSW => self.need_cpl0(),
+            // sgdt, sidt; lgdt, lidt, invlpg
+            0x101 if i.md != 3 && reg < 2 => self.umip_check(),
+            0x101 if i.md != 3 => self.need_cpl0(),
+            0x101 => match i.modrm {
+                // monitor, mwait
+                0xc8 | 0xc9 => self.need_cpl0(),
+                // xsetbv exits before its CPL check, but not before CR4.OSXSAVE is looked at
+                0xd1 if self.cr4 & super::sys::CR4_OSXSAVE == 0 => Err(Exception::invalid_opcode()),
+                // the SVM instructions but vmmcall
+                0xd8 | 0xda..=0xdf => self.svm_instruction_checks(),
+                0xf9 => self.time_stamp_check(),
+                super::invlpgb::MODRM_INVLPGB | super::invlpgb::MODRM_TLBSYNC => self.need_cpl0(),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
     }
 }
 
@@ -2668,6 +2719,8 @@ mod tests {
             let mut h = rig(code);
             put(&mut h, VMCB_INTERCEPT3, 4, v3 as u64);
             put(&mut h, VMCB_INTERCEPT4, 4, (INTERCEPT_VMRUN | v4) as u64);
+            let cr4 = get(&h, SAVE_CR4, 8);
+            put(&mut h, SAVE_CR4, 8, cr4 | crate::cpu::sys::CR4_OSXSAVE);
             run(&mut h);
             assert_eq!(get(&h, VMCB_EXITCODE, 8), expected, "{code:02x?}");
             assert_eq!(
@@ -5564,6 +5617,117 @@ mod tests {
             put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 1 << 6);
             run(&mut h);
             assert_eq!(get(&h, VMCB_EXITCODE, 8), expected, "{controls:#x}");
+        }
+    }
+
+    /// Every bit of the I/O and MSR permission maps, and every CR and DR access.
+    fn intercept_everything(h: &mut Harness) {
+        put(h, VMCB_IOPM_BASE, 8, IOPM);
+        h.write(IOPM, &[0xff; 0x3000]);
+        put(h, VMCB_MSRPM_BASE, 8, MSRPM);
+        h.write(MSRPM, &[0xff; 0x2000]);
+        put(h, VMCB_INTERCEPT_CR, 4, u32::MAX as u64);
+        put(h, VMCB_INTERCEPT_DR, 4, u32::MAX as u64);
+        put(h, VMCB_INTERCEPT_EXCEPTIONS, 4, u32::MAX as u64);
+        let not_events = INTERCEPT_INTR | INTERCEPT_NMI | INTERCEPT_VINTR;
+        put(h, VMCB_INTERCEPT3, 4, !not_events as u64);
+        put(h, VMCB_INTERCEPT4, 4, u32::MAX as u64);
+        put(h, VMCB_INTERCEPT5, 4, u32::MAX as u64);
+    }
+
+    /// APM table 15-7: an instruction that is a fault at CPL 3 faults there, intercepted or not. A
+    /// hypervisor handles the exit as the guest kernel's doing: KVM would load CR4 or write an MSR
+    /// for a guest process.
+    #[test]
+    fn a_privileged_instruction_faults_in_guest_user_mode_before_its_intercept() {
+        const UD: u64 = 6;
+        const GP: u64 = 13;
+        let with_modrm_disp32 = |opcode: &[u8], reg: u8| {
+            let mut code = opcode.to_vec();
+            code.extend([reg << 3 | 5, 0, 0, 0, 0]);
+            code
+        };
+        let group6 = |reg| with_modrm_disp32(&[0x0f, 0x00], reg);
+        let group7 = |reg| with_modrm_disp32(&[0x0f, 0x01], reg);
+        let cases = [
+            (vec![0xf4], GP),
+            (vec![0x0f, 0x22, 0xe0], GP),             // mov cr4, rax
+            (vec![0x0f, 0x20, 0xc0], GP),             // mov rax, cr0
+            (vec![0x0f, 0x23, 0xf8], GP),             // mov dr7, rax
+            (vec![0x0f, 0x21, 0xf0], GP),             // mov rax, dr6
+            (vec![0x0f, 0x06], GP),                   // clts
+            (vec![0x0f, 0x08], GP),                   // invd
+            (vec![0x0f, 0x09], GP),                   // wbinvd
+            (vec![0x0f, 0x30], GP),                   // wrmsr
+            (vec![0x0f, 0x32], GP),                   // rdmsr
+            (vec![0xec], GP),                         // in al, dx
+            (vec![0xe6, 0x80], GP),                   // out 0x80, al
+            (vec![0x6e], GP),                         // outsb
+            (vec![0x0f, 0x31], GP),                   // rdtsc, with CR4.TSD
+            (vec![0x0f, 0x01, 0xf9], GP),             // rdtscp
+            (vec![0x0f, 0x33], GP),                   // rdpmc, without CR4.PCE
+            (vec![0x0f, 0x01, 0xc8], GP),             // monitor
+            (vec![0x0f, 0x01, 0xc9], GP),             // mwait
+            (vec![0x0f, 0x01, 0xd1], UD),             // xsetbv, without CR4.OSXSAVE
+            (vec![0x0f, 0x01, 0xd8], GP),             // vmrun
+            (vec![0x0f, 0x01, 0xda], GP),             // vmload
+            (vec![0x0f, 0x01, 0xdb], GP),             // vmsave
+            (vec![0x0f, 0x01, 0xdc], GP),             // stgi
+            (vec![0x0f, 0x01, 0xdd], GP),             // clgi
+            (vec![0x0f, 0x01, 0xdf], GP),             // invlpga
+            (vec![0x0f, 0x01, 0xe0], GP),             // smsw eax, with CR4.UMIP
+            (vec![0x0f, 0x01, 0xf0], GP),             // lmsw ax
+            (vec![0x66, 0x0f, 0x38, 0x82, 0x00], GP), // invpcid rax, [rax]
+            (group6(0), GP),
+            (group6(1), GP),
+            (group6(2), GP),
+            (group6(3), GP),
+            (group7(0), GP),
+            (group7(1), GP),
+            (group7(2), GP),
+            (group7(3), GP),
+            (group7(7), GP),
+        ];
+        for (code, vector) in cases {
+            let (mut h, ()) = rig_prepared(
+                &code,
+                crate::cpu::legacy_support::make_identity_map_user_accessible,
+            );
+            intercept_everything(&mut h);
+            put(&mut h, SAVE_CPL, 1, USER_CPL as u64);
+            let cr4 = get(&h, SAVE_CR4, 8) & !crate::cpu::sys::CR4_OSXSAVE;
+            let checked = crate::cpu::sys::CR4_TSD | crate::cpu::sys::CR4_UMIP;
+            put(&mut h, SAVE_CR4, 8, cr4 | checked);
+            run(&mut h);
+            assert_eq!(
+                get(&h, VMCB_EXITCODE, 8),
+                VMEXIT_EXCEPTION + vector,
+                "{code:02x?}"
+            );
+            assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE);
+        }
+    }
+
+    /// These exit whatever the privilege (APM table 15-7: the intercept comes before the
+    /// exceptions).
+    #[test]
+    fn flag_and_interrupt_instructions_exit_from_guest_user_mode() {
+        for (code, expected) in [
+            (&[0x9c][..], VMEXIT_PUSHF),
+            (&[0x9d], VMEXIT_POPF),
+            (&[0xcf], VMEXIT_IRET),
+            (&[0xcd, 0x80], VMEXIT_INT),
+            (&[0x0f, 0x01, 0xd9], VMEXIT_VMMCALL),
+            (&[0x0f, 0xa2], VMEXIT_CPUID),
+        ] {
+            let (mut h, ()) = rig_prepared(
+                code,
+                crate::cpu::legacy_support::make_identity_map_user_accessible,
+            );
+            intercept_everything(&mut h);
+            put(&mut h, SAVE_CPL, 1, USER_CPL as u64);
+            run(&mut h);
+            assert_eq!(get(&h, VMCB_EXITCODE, 8), expected, "{code:02x?}");
         }
     }
 

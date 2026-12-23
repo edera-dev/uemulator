@@ -283,6 +283,22 @@ impl Cpu {
         is_canonical_at(address, self.linear_address_bits())
     }
 
+    /// rdtsc and rdtscp: CPL 0 only under CR4.TSD.
+    pub(super) fn time_stamp_check(&self) -> ExecResult<()> {
+        if self.cr4 & CR4_TSD != 0 {
+            self.need_cpl0()?;
+        }
+        Ok(())
+    }
+
+    /// rdpmc: CPL 0 only without CR4.PCE.
+    pub(super) fn performance_counter_check(&self) -> ExecResult<()> {
+        if self.cr4 & CR4_PCE == 0 {
+            self.need_cpl0()?;
+        }
+        Ok(())
+    }
+
     /// #GP(0) unless CPL is 0.
     pub fn need_cpl0(&self) -> ExecResult<()> {
         if self.cpl != 0 {
@@ -1247,9 +1263,7 @@ impl Cpu {
                 MODRM_SAVEPREVSSP if i.rep == REP_F3 => self.saveprevssp()?,
                 // Same CR4.TSD rule as rdtsc; ECX = IA32_TSC_AUX (zero-extended), EDX:EAX = TSC.
                 MODRM_RDTSCP => {
-                    if self.cr4 & CR4_TSD != 0 && self.cpl != 0 {
-                        return Err(Exception::general_protection(0));
-                    }
+                    self.time_stamp_check()?;
                     let tsc = self.tsc();
                     self.gpr[RAX] = tsc & 0xffff_ffff;
                     self.gpr[RDX] = tsc >> 32;
@@ -1401,9 +1415,7 @@ impl Cpu {
     /// it has enabled with this (also at shutdown, from `perf_reboot`), and `amd_uncore` its
     /// data-fabric and L3 counters.
     pub(super) fn rdpmc(&mut self) -> ExecResult<()> {
-        if self.cr4 & CR4_PCE == 0 && self.cpl != 0 {
-            return Err(Exception::general_protection(0));
-        }
+        self.performance_counter_check()?;
         let Some(value) = self.pmu_rdpmc(self.gpr[RCX] as u32) else {
             return Err(Exception::general_protection(0));
         };
