@@ -2983,8 +2983,8 @@ impl<'a> Gen<'a> {
         })
     }
 
-    /// The stack slot `offset` bytes from guest `register`, rsp or rbp.
-    fn stack_address(register: u8, offset: i32) -> OperandAddress {
+    /// The address `offset` bytes from what guest `register` holds.
+    fn register_address(register: u8, offset: i32) -> OperandAddress {
         OperandAddress::Guest(GuestAddress {
             key: AddressKey::Registers {
                 base: Some(register),
@@ -3771,7 +3771,7 @@ impl<'a> Gen<'a> {
     /// Pushes the quadword `value`, the last thing the instruction does. rsp moves only once
     /// the store succeeded.
     fn push_value(&mut self, value: StoredValue, insn_index: u32, next: u64, rip: u64) {
-        let slot = Self::stack_address(GUEST_RSP, -PUSH_POP_SIZE);
+        let slot = Self::register_address(GUEST_RSP, -PUSH_POP_SIZE);
         self.store_access(
             slot,
             value,
@@ -3786,7 +3786,7 @@ impl<'a> Gen<'a> {
     /// Stores the return address in `VALUE` for a call, which moves rsp itself.
     fn store_return_address(&mut self, insn_index: u32, rip: u64) {
         let slow = self.exec_and_leave(insn_index, rip);
-        let slot = Self::stack_address(GUEST_RSP, -PUSH_POP_SIZE);
+        let slot = Self::register_address(GUEST_RSP, -PUSH_POP_SIZE);
         let host = self.probe_operand(slot, PUSH_POP_SIZE as u8, TLB_TAG_WRITE, slow);
         self.a.st(host, VALUE, PUSH_POP_SIZE as u8);
     }
@@ -3866,7 +3866,7 @@ impl<'a> Gen<'a> {
         /// The host address of the ordinary slot, which no probe touches.
         const SLOT: u8 = ACC;
         let fallback = self.exec_and_leave(insn_index, rip);
-        let slot = Self::stack_address(GUEST_RSP, -PUSH_POP_SIZE);
+        let slot = Self::register_address(GUEST_RSP, -PUSH_POP_SIZE);
         let host = self.probe_operand(slot, PUSH_POP_SIZE as u8, TLB_TAG_WRITE, fallback);
         let outer = self.a.enter_role(Role::ShadowStack);
         let (plain, done) = (self.a.label(), self.a.label());
@@ -5391,104 +5391,81 @@ impl<'a> Gen<'a> {
 
     /// One movs, stos, lods, cmps or scas without a rep prefix in 64-bit code
     /// (`helpers::inline_long_string`): [rsi] is read and [rdi] written or read through the TLB,
-    /// then RSI/RDI move by the element size, backwards under EFLAGS.DF (read at run time: `cld`
-    /// and `std` do not end a block). Every access happens before either register moves, so a
-    /// fault leaves them as they were. cmps compares [rsi] with [rdi] and scas the accumulator
-    /// with [rdi], as a sub whose result is dropped; it runs last, so the host flags mirror the
-    /// guest's for a following jcc.
+    /// then RSI/RDI move up by the element size. Under EFLAGS.DF (read at run time: `cld` and
+    /// `std` do not end a block) the interpreter runs it. Every access happens before either
+    /// register moves, so a fault leaves them as they were. cmps compares [rsi] with [rdi] and
+    /// scas the accumulator with [rdi], as a sub whose result is dropped; it runs last, so the
+    /// host flags mirror the guest's for a following jcc.
     fn long_string(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
+        const _: () = assert!(pinned_host(GUEST_RSI).is_some() && pinned_host(GUEST_RDI).is_some());
         let size = string_element_size(insn);
-        let step = SCRATCH_C;
+        let source = Self::register_address(GUEST_RSI, 0);
+        let destination = Self::register_address(GUEST_RDI, 0);
         if matches!(insn.op, 0xa6 | 0xa7 | 0xae | 0xaf) {
+            // The interpreter's flags are not where the inline code has them: that way ends the
+            // block.
+            let backwards = self.exec_and_leave(insn_index, rip);
+            self.branch_if_backwards(backwards);
             let reads_source = matches!(insn.op, 0xa6 | 0xa7);
             if reads_source {
                 // The first operand waits in the frame while the second load's slow path
                 // clobbers the scratch registers.
-                self.read_reg(ADDR, GUEST_RSI, false, 8);
-                self.mem_load(
-                    OperandAddress::Computed,
-                    VALUE,
-                    size,
-                    false,
-                    insn_index,
-                    rip,
-                );
+                self.mem_load(source, VALUE, size, false, insn_index, rip);
                 self.a.st(mem(RSP, CARRY_IN_SLOT), VALUE, 8);
             }
-            self.read_reg(ADDR, GUEST_RDI, false, 8);
-            self.mem_load(
-                OperandAddress::Computed,
-                OPERAND,
-                size,
-                false,
-                insn_index,
-                rip,
-            );
+            self.mem_load(destination, OPERAND, size, false, insn_index, rip);
             if reads_source {
                 self.a.ld(ACC, mem(RSP, CARRY_IN_SLOT));
+                self.step_register(GUEST_RSI, size);
             } else {
                 self.read_reg(ACC, GUEST_RAX, false, size);
             }
-            self.advance_string_registers(size, reads_source, true, step);
+            self.step_register(GUEST_RDI, size);
             self.a.alu_rr_sized(SUB, ACC, OPERAND, size);
             self.store_lazy_op(LazyFlagsOp::Sub, size, false);
             return;
         }
-        let (moves, stores) = (
-            matches!(insn.op, 0xa4 | 0xa5),
-            matches!(insn.op, 0xaa | 0xab),
-        );
-        // A load whose store then missed must not be made twice (a device), so a fallback of
+        let stores = matches!(insn.op, 0xaa | 0xab);
+        // A load whose store then missed must not be made twice (a device), so the way out of
         // movs starts before both.
-        let fallback = (moves || stores).then(|| self.exec_fallback(insn_index, rip));
-        if let Some((slow, _)) = fallback {
-            if stores {
-                self.read_reg(VALUE, GUEST_RAX, false, size);
-            } else {
-                self.read_reg(ADDR, GUEST_RSI, false, 8);
-                let source = self.tlb_probe(LinearAddress::COMPUTED, size, TLB_TAG_READ, slow);
-                self.a.ld_ext(VALUE, source, size, false);
-            }
-            self.read_reg(ADDR, GUEST_RDI, false, 8);
-            let destination = self.tlb_probe(LinearAddress::COMPUTED, size, TLB_TAG_WRITE, slow);
-            self.a.st(destination, VALUE, size);
-        } else {
-            self.read_reg(ADDR, GUEST_RSI, false, 8);
-            self.mem_load(
-                OperandAddress::Computed,
-                VALUE,
-                size,
-                false,
-                insn_index,
-                rip,
-            );
+        let (slow, resume) = self.exec_fallback(insn_index, rip);
+        self.branch_if_backwards(slow);
+        if matches!(insn.op, 0xac | 0xad) {
+            self.mem_load(source, VALUE, size, false, insn_index, rip);
             self.write_reg(GUEST_RAX, false, size, VALUE);
+            self.step_register(GUEST_RSI, size);
+        } else {
+            let value = if stores {
+                self.guest_register(GUEST_RAX, VALUE)
+            } else {
+                let source = self.probe_operand(source, size, TLB_TAG_READ, slow);
+                self.a.ld_ext(VALUE, source, size, false);
+                VALUE
+            };
+            let destination = self.probe_operand(destination, size, TLB_TAG_WRITE, slow);
+            self.a.st(destination, value, size);
+            if !stores {
+                self.step_register(GUEST_RSI, size);
+            }
+            self.step_register(GUEST_RDI, size);
         }
-        self.advance_string_registers(size, !stores, moves || stores, step);
-        if let Some((_, resume)) = fallback {
-            self.a.bind(resume);
-        }
-        // The shifts and the arithmetic clobbered the host flags.
+        self.a.bind(resume);
         self.live = false;
     }
 
-    /// Moves RSI and/or RDI on by one element of `size` bytes, backwards under EFLAGS.DF, with
-    /// `step` as scratch; touches `SCRATCH_A` and the host flags, not `ACC`, `OPERAND` or `VALUE`.
-    fn advance_string_registers(&mut self, size: u8, source: bool, destination: bool, step: u8) {
-        // step = 2 * size * DF, subtracted after adding size
-        self.a.ld(step, mem(CPU, EFLAGS));
-        self.a.shift_ri(SHR, step, DF.trailing_zeros() as u8, true);
-        self.a.alu_ri(AND, step, 1, true);
+    /// To `backwards` if EFLAGS.DF is set.
+    fn branch_if_backwards(&mut self, backwards: Label) {
+        const DF_BYTE: i32 = DF.trailing_zeros() as i32 / 8;
         self.a
-            .shift_ri(SHL, step, size.trailing_zeros() as u8 + 1, true);
-        for (register, used) in [(GUEST_RSI, source), (GUEST_RDI, destination)] {
-            if used {
-                self.read_reg(SCRATCH_A, register, false, 8);
-                self.a.alu_ri(ADD, SCRATCH_A, size as i32, true);
-                self.a.alu_rr(SUB, SCRATCH_A, step, true);
-                self.write_reg(register, false, 8, SCRATCH_A);
-            }
-        }
+            .test_m8_imm(mem(CPU, EFLAGS + DF_BYTE), (DF >> (8 * DF_BYTE)) as u8);
+        self.a.jcc(NE, backwards);
+        self.live = false;
+    }
+
+    /// Moves guest register `reg`, a pinned one, up by `step`. Leaves the host flags alone.
+    fn step_register(&mut self, reg: u8, step: u8) {
+        let host = self.gpr_target(reg).expect("a pinned register");
+        self.a.write_pinned(|a| a.lea(host, mem(host, step as i32)));
     }
 
     /// `rep movs` and `rep stos` (`helpers::inline_rep_string`) whose rcx elements all lie in
@@ -7256,7 +7233,7 @@ impl<'a> Gen<'a> {
             // leave: rsp = rbp, then pop rbp. The load comes first, so a faulting one changes
             // neither register.
             0xc9 if !insn.p66 && !insn.lock => {
-                let address = Self::stack_address(GUEST_RBP, 0);
+                let address = Self::register_address(GUEST_RBP, 0);
                 self.stack_load(address, VALUE, insn_index, rip);
                 let frame = self.address_in_register(GUEST_RBP);
                 self.a.lea(ADDR, mem(frame, PUSH_POP_SIZE));
@@ -7794,7 +7771,7 @@ impl<'a> Gen<'a> {
             // pop r64. The register is written last so `pop rsp` ends up with the popped value.
             0x58..=0x5f if !insn.p66 => {
                 let r = opcode_register(&insn);
-                let slot = Self::stack_address(GUEST_RSP, 0);
+                let slot = Self::register_address(GUEST_RSP, 0);
                 // pop rsp keeps the popped value, not the raised pointer.
                 let target = if r == GUEST_RSP {
                     None
@@ -7868,7 +7845,7 @@ impl<'a> Gen<'a> {
             }
             // ret
             0xc3 => {
-                let slot = Self::stack_address(GUEST_RSP, 0);
+                let slot = Self::register_address(GUEST_RSP, 0);
                 self.stack_load(slot, VALUE, insn_index, rip);
                 self.shadow_stack_pop(insn_index, rip);
                 self.move_rsp(PUSH_POP_SIZE);

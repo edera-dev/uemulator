@@ -1875,6 +1875,12 @@ impl Asm {
         self.op_rm(false, true, false, &[0xff], 0, m);
     }
 
+    /// `test byte [m], v`.
+    pub fn test_m8_imm(&mut self, m: Mem, v: u8) {
+        self.op_rm(false, false, false, &[0xf6], UNARY_TEST, m);
+        self.code.push(v);
+    }
+
     pub fn cmp_m8_imm(&mut self, m: Mem, v: u8) {
         self.op_rm(false, false, false, &[0x80], CMP, m);
         self.code.push(v);
@@ -5960,6 +5966,8 @@ fn compare_and_immediate_store_to_memory_match_the_assembler() {
         ("cmp qword ptr [r15 + rbp*1], r9", |a| { a.cmp_mr(mem_idx(R15, RBP, 0, 0), R9); }, &[0x4d, 0x39, 0x0c, 0x2f]),
         ("cmp qword ptr [r15 + r12*1], r9", |a| { a.cmp_mr(mem_idx(R15, R12, 0, 0), R9); }, &[0x4f, 0x39, 0x0c, 0x27]),
         ("cmp qword ptr [rbx + rcx*2 + 32], r9", |a| { a.cmp_mr(mem_idx(RBX, RCX, 1, 32), R9); }, &[0x4c, 0x39, 0x4c, 0x4b, 0x20]),
+        ("test byte ptr [rbx + 0x101], 4", |a| { a.test_m8_imm(mem(RBX, 0x101), 4); }, &[0xf6, 0x83, 0x01, 0x01, 0x00, 0x00, 0x04]),
+        ("test byte ptr [r8], 0x80", |a| { a.test_m8_imm(mem(R8, 0), 0x80); }, &[0x41, 0xf6, 0x00, 0x80]),
         ("cmp byte ptr [rax], 0", |a| { a.cmp_m8_imm(mem(RAX, 0), 0); }, &[0x80, 0x38, 0x00]),
         ("cmp byte ptr [rax], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, 0), 0x7f); }, &[0x80, 0x38, 0x7f]),
         ("mov qword ptr [rsp + 128], 0", |a| { a.st_imm32_sign_extended(mem(RSP, 128), 0); }, &[0x48, 0xc7, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
