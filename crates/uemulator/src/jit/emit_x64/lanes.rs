@@ -126,10 +126,6 @@ impl LaneState {
         left
     }
 
-    fn all_written(&self) -> bool {
-        self.dirty == 0 && self.zero_unwritten == 0
-    }
-
     /// Whether the slots or what is known to be zero could save the next round of a loop
     /// anything.
     fn holds_something(&self) -> bool {

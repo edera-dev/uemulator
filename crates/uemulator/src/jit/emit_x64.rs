@@ -1503,15 +1503,6 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// `vector_op` for a `66 0f 38` instruction.
-    fn vector_op38(&mut self, opcode: u8, d: u8, s: u8) {
-        if self.wide {
-            self.a.vex_rr(VexOp::map38(opcode), true, d, d, s);
-        } else {
-            self.a.xmm_op38(opcode, d, s);
-        }
-    }
-
     /// `d = s` on a whole host register.
     fn vector_copy(&mut self, d: u8, s: u8) {
         if self.wide {

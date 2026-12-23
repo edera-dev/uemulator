@@ -147,12 +147,12 @@ fn every_form_matches_the_interpreter_on_all_pairs_of_edges() {
                 let output = |harness: &Harness| harness.read(SWEEP_OUTPUT + 32 * index as u64, 32);
                 let operands = &input[index * INPUT_BYTES..][..INPUT_BYTES];
                 let (mut from_jit, expected) = (output(jit), output(&result.interpreter));
-                let flags = |bytes: &[u8]| u32::from_le_bytes(bytes[MXCSR_BYTES].try_into().unwrap());
+                let flags =
+                    |bytes: &[u8]| u32::from_le_bytes(bytes[MXCSR_BYTES].try_into().unwrap());
                 let allowed = without_host_denormal_flag(name, flags(&from_jit), flags(&expected));
                 from_jit[MXCSR_BYTES].copy_from_slice(&allowed.to_le_bytes());
                 assert_eq!(
-                    from_jit,
-                    expected,
+                    from_jit, expected,
                     "`{name}`, mxcsr {mxcsr:#x}, operands {operands:02x?}: jit, interpreter"
                 );
             }

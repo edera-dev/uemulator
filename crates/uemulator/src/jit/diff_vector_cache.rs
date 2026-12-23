@@ -10,7 +10,7 @@
 //! interpreter mid-block (a slow path, which must reload the cache). Every sequence must leave
 //! the JIT's state equal to the interpreter's.
 use super::diff_evex::warmed;
-use super::diff_float::{Operands, fill};
+use super::diff_float::{Operands, fill, host_compares_flag_denormals_beside_nans};
 use super::diff_tests::{HOT_RAM, Rng, difference_in, run_serialized};
 
 const SEQUENCES: u64 = 400;
@@ -152,6 +152,19 @@ enum Rm {
     Memory(u8),
 }
 
+/// A compare's predicate below `predicates`, without the ordered and unordered ones (3 and 7, and
+/// 0x13 and 0x17) on a host that sets the wrong flags for them: a whole sequence's flags are
+/// compared, so no allowance for one instruction can be made afterwards.
+fn compare_predicate(rng: &mut Rng, predicates: u64) -> u8 {
+    const ORDERED_OR_NOT: u8 = 3;
+    let predicate = rng.below(predicates) as u8;
+    if predicate & ORDERED_OR_NOT == ORDERED_OR_NOT && host_compares_flag_denormals_beside_nans() {
+        predicate & !ORDERED_OR_NOT
+    } else {
+        predicate
+    }
+}
+
 fn instruction(rng: &mut Rng) -> Vec<u8> {
     let reg = rng.below(16) as u8;
     let other = rng.below(16) as u8;
@@ -180,7 +193,13 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
         11 => legacy(Some(0xf3), &[0x5c], reg, register, None), // subss
         12 => legacy(Some(0xf2), &[0x5f], reg, register, None), // maxsd
         13 => legacy(None, &[0x51], reg, register, None), // sqrtps
-        14 => legacy(None, &[0xc2], reg, register, Some(rng.below(8) as u8)), // cmpps
+        14 => legacy(
+            None,
+            &[0xc2],
+            reg,
+            register,
+            Some(compare_predicate(rng, 8)),
+        ), // cmpps
         15 => legacy(None, &[0x5b], reg, register, None), // cvtdq2ps
         16 => legacy(None, &[0x5a], reg, register, None), // cvtps2pd
         17 => legacy(Some(0xf3), &[0x5b], reg, register, None), // cvttps2dq
@@ -315,7 +334,7 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
             pp: 0,
             reg: low,
             zeroing: false,
-            imm: Some(rng.below(32) as u8),
+            imm: Some(compare_predicate(rng, 32)),
             ..evex_operands(rng, 1, false, 2, 0xc2)
         }), // vcmpps k, zmm, zmm/m512
         67 => evex(Evex {

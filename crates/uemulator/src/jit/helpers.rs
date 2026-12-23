@@ -69,7 +69,11 @@ pub(crate) fn check_host_float_mode(_cpu: &Cpu) {
         // SAFETY: writes the four bytes.
         unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &raw mut control, options(nostack)) };
         assert!(!_cpu.host_float_armed, "Rust runs while armed");
-        assert_eq!(control & !EXCEPTION_FLAGS, RESET, "Rust runs with the guest's MXCSR");
+        assert_eq!(
+            control & !EXCEPTION_FLAGS,
+            RESET,
+            "Rust runs with the guest's MXCSR"
+        );
     }
 }
 
