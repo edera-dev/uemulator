@@ -2556,6 +2556,156 @@ impl Cpu {
     }
 }
 
+/// For the JIT's fuzzer: any state can become a guest's.
+#[cfg(all(test, feature = "jit"))]
+pub(crate) mod fuzz_support {
+    use super::*;
+
+    /// The instructions `Cpu::enter_guest_as_it_is` intercepts, all with a `next_rip`.
+    const INTERCEPTS: u32 =
+        INTERCEPT_RDTSC | INTERCEPT_PUSHF | INTERCEPT_POPF | INTERCEPT_CPUID | INTERCEPT_PAUSE;
+    /// Those of SVM itself, which code that changed itself can come to have.
+    const SVM_INTERCEPTS: u32 = INTERCEPT_VMRUN
+        | INTERCEPT_VMMCALL
+        | INTERCEPT_VMLOAD
+        | INTERCEPT_VMSAVE
+        | INTERCEPT_STGI
+        | INTERCEPT_CLGI
+        | INTERCEPT_SKINIT;
+    /// In `VMCB_INTERCEPT5`, the upper half of the same quadword.
+    const BROADCAST_INTERCEPTS: u32 = INTERCEPT_INVLPGB | INTERCEPT_TLBSYNC;
+
+    impl Cpu {
+        /// Goes on as a guest of the VMCB at `vmcb`, in the state the CPU is in, under the nested
+        /// tables at `nested_cr3`, with `INTERCEPTS` or only what SVM's own instructions need.
+        /// After its #VMEXIT the host is at `host_rip`, with the same state otherwise, at CPL 0.
+        pub(crate) fn enter_guest_as_it_is(
+            &mut self,
+            vmcb: u64,
+            nested_cr3: u64,
+            intercepts: bool,
+            host_rip: u64,
+        ) {
+            for (offset, index) in [
+                (SAVE_ES, SEG_ES),
+                (SAVE_CS, SEG_CS),
+                (SAVE_SS, SEG_SS),
+                (SAVE_DS, SEG_DS),
+            ] {
+                let segment = self.seg[index];
+                self.vmcb_set_segment(vmcb, offset, &segment);
+            }
+            let (gdtr, idtr) = (self.gdtr, self.idtr);
+            self.vmcb_set_table(vmcb, SAVE_GDTR, &gdtr);
+            self.vmcb_set_table(vmcb, SAVE_IDTR, &idtr);
+            self.efer |= EFER_SVME;
+            for (offset, value) in [
+                (SAVE_EFER, self.efer),
+                (SAVE_CR0, self.cr0),
+                (SAVE_CR2, self.cr2),
+                (SAVE_CR3, self.cr3),
+                (SAVE_CR4, self.cr4),
+                (SAVE_DR6, self.dr[6]),
+                (SAVE_DR7, self.dr[7]),
+                (SAVE_RFLAGS, self.eflags_full()),
+                (SAVE_RIP, self.rip),
+                (SAVE_RSP, self.gpr[GPR_RSP]),
+                (SAVE_RAX, self.gpr[RAX]),
+                (SAVE_S_CET, self.cet.s_cet),
+                (SAVE_SSP, self.cet.ssp),
+                (SAVE_ISST_ADDR, self.cet.isst_addr),
+                (SAVE_G_PAT, self.pat),
+                (VMCB_NP_ENABLE, NP_ENABLE),
+                (VMCB_N_CR3, nested_cr3),
+                (
+                    VMCB_INTERCEPT3,
+                    if intercepts {
+                        INTERCEPTS as u64
+                    } else {
+                        INTERCEPT_INVLPGA as u64
+                    },
+                ),
+                (
+                    VMCB_INTERCEPT4,
+                    if intercepts {
+                        INTERCEPT_VMRUN as u64
+                    } else {
+                        SVM_INTERCEPTS as u64 | (BROADCAST_INTERCEPTS as u64) << 32
+                    },
+                ),
+                (VMCB_ASID, 1),
+                (VMCB_EVENTINJ, 0),
+            ] {
+                self.vmcb_write(vmcb, offset, 8, value);
+            }
+            self.vmcb_write(vmcb, SAVE_CPL, 1, self.cpl as u64);
+            self.set_cpl(0);
+            assert!(self.enter_guest_again(vmcb, true, host_rip));
+        }
+
+        /// False if the event it injects shut the guest down. The guest may also be out again,
+        /// with the exit of that delivery.
+        pub(crate) fn enter_guest_again(&mut self, vmcb: u64, flush: bool, host_rip: u64) -> bool {
+            let control = if flush {
+                TLB_CONTROL_FLUSH_GUEST
+            } else {
+                TLB_CONTROL_NOTHING
+            };
+            self.vmcb_write(vmcb, VMCB_TLB_CONTROL, 1, control);
+            self.gpr[RAX] = vmcb;
+            self.vmcb_write(vmcb, VMCB_EXITCODE, 8, 0);
+            let shut_down = match self.vmrun(host_rip) {
+                Ok(()) => false,
+                Err(Exception::Exit(_)) => true,
+                Err(error) => panic!("a host may run a guest: {error:?}"),
+            };
+            let code = self.vmcb_read(vmcb, VMCB_EXITCODE, 8);
+            assert_ne!(code, VMEXIT_INVALID, "the VMCB is consistent");
+            !shut_down
+        }
+
+        /// Has the next entry inject the event whose delivery ended in the #VMEXIT, if one did.
+        /// `next_rip` is the end of the `int n` or `int3` if it was one: a hypervisor decodes it.
+        pub(crate) fn inject_event_in_flight(&mut self, vmcb: u64, next_rip: u64) -> bool {
+            let info = self.vmcb_read(vmcb, VMCB_EXIT_INT_INFO, 4) as u32;
+            if info & EVENTINJ_VALID == 0 {
+                return false;
+            }
+            let error = self.vmcb_read(vmcb, VMCB_EXIT_INT_INFO_ERROR, 4);
+            self.vmcb_write(vmcb, VMCB_EVENTINJ, 4, info as u64);
+            self.vmcb_write(vmcb, VMCB_EVENTINJ_ERROR, 4, error);
+            self.vmcb_write(vmcb, VMCB_NEXT_RIP, 8, next_rip);
+            true
+        }
+
+        pub(crate) fn runs_guest(&self) -> bool {
+            self.svm.guest.is_some()
+        }
+
+        /// The guest-physical address the guest at `vmcb` left for a nested page fault on.
+        pub(crate) fn nested_fault_address(&mut self, vmcb: u64) -> Option<u64> {
+            (self.vmcb_read(vmcb, VMCB_EXITCODE, 8) == VMEXIT_NPF)
+                .then(|| self.vmcb_read(vmcb, VMCB_EXITINFO2, 8))
+        }
+
+        /// Whether the event of `enter_guest_again` did: there is no #VMEXIT then, as it is not
+        /// intercepted, and the exit code is the zero that wrote.
+        pub(crate) fn guest_was_shut_down(&mut self, vmcb: u64) -> bool {
+            self.vmcb_read(vmcb, VMCB_EXITCODE, 8) == 0
+        }
+
+        pub(crate) fn guest_rip(&mut self, vmcb: u64) -> u64 {
+            self.vmcb_read(vmcb, SAVE_RIP, 8)
+        }
+
+        /// Puts the guest after the instruction it left at.
+        pub(crate) fn skip_intercepted(&mut self, vmcb: u64) {
+            let next = self.vmcb_read(vmcb, VMCB_NEXT_RIP, 8);
+            self.vmcb_write(vmcb, SAVE_RIP, 8, next);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Host snippet: `vmrun; hlt`. The guest runs on the host's own page tables and GDT (the VMCB
@@ -6614,14 +6764,20 @@ mod tests {
     /// fault the double fault's empty gate is a shutdown.
     #[test]
     fn an_exit_while_a_double_fault_is_delivered_reports_the_double_fault() {
+        // mov rax, [non-canonical]
+        double_fault_whose_delivery_exits(&[0x48, 0xa1, 0, 0, 0, 0, 0, 0, 0, 0x80]);
+        // int 0x30: an interrupt came first, but what is reported is an exception
+        double_fault_whose_delivery_exits(&[0xcd, 0x30]);
+    }
+
+    fn double_fault_whose_delivery_exits(code: &[u8]) {
         const DOUBLE_FAULT: u64 = 8;
         const GENERAL_PROTECTION: u64 = 13;
         // The gate of vector 8 is on the page that can be unmapped, that of 13 on the next. Both
         // are empty: #GP, then #NP for its gate.
         const TABLE: u64 = NESTED_REMAPPED_GPA + PAGE_SIZE - 0xa0;
         for mapped in [false, true] {
-            // mov rax, [non-canonical]
-            let mut h = nested_rig(&[0x48, 0xa1, 0, 0, 0, 0, 0, 0, 0, 0x80]);
+            let mut h = nested_rig(code);
             h.write(NESTED_REMAPPED_HPA, &[0; PAGE_SIZE as usize]);
             h.write(NESTED_REMAPPED_GPA + PAGE_SIZE, &[0; PAGE_SIZE as usize]);
             if !mapped {
@@ -6758,6 +6914,59 @@ mod tests {
             SOFTWARE_INTERRUPT_0X30 as u64
         );
         assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE);
+    }
+
+    /// `int3` is an exception. Injected again as an interrupt it would return to itself.
+    #[test]
+    fn an_exit_while_int3_is_delivered_reports_an_exception() {
+        const BREAKPOINT: u32 = EVENTINJ_VALID | (EVENT_TYPE_EXCEPTION << EVENTINJ_TYPE_SHIFT) | 3;
+        let mut h = nested_rig(&[0xcc]);
+        let cs = h.cpu.seg[SEG_CS].sel;
+        install_idt_gate(&mut h, 3, GUEST_CODE + 0x100, cs);
+        put(&mut h, SAVE_IDTR + SEGMENT_LIMIT, 4, 0xfff);
+        put(&mut h, SAVE_IDTR + SEGMENT_BASE, 8, IDT);
+        h.write_u64(NPT + 0x3000, 0);
+        put(&mut h, SAVE_RSP, 8, NESTED_REMAPPED_GPA + 0x800);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF);
+        assert_eq!(get(&h, VMCB_EXIT_INT_INFO, 4), BREAKPOINT as u64);
+        assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE);
+    }
+
+    #[test]
+    fn an_exit_while_a_fault_is_delivered_reports_its_error_code_if_it_has_one() {
+        const ABSENT_GATE: u32 = 0x30;
+        const IDT_FLAG: u32 = 2;
+        // ud2; mov rax, [non-canonical]; int 0x30, whose gate is not present
+        let codes: [(&[u8], u32, Option<u32>); 3] = [
+            (&[0x0f, 0x0b], 6, None),
+            (&[0x48, 0xa1, 0, 0, 0, 0, 0, 0, 0, 0x80], 13, Some(0)),
+            (&[0xcd, 0x30], 11, Some(ABSENT_GATE * 8 + IDT_FLAG)),
+        ];
+        for (code, vector, error_code) in codes {
+            let mut h = nested_rig(code);
+            let cs = h.cpu.seg[SEG_CS].sel;
+            install_idt_gate(&mut h, vector as u8, GUEST_CODE + 0x100, cs);
+            install_idt_gate(&mut h, ABSENT_GATE as u8, GUEST_CODE + 0x100, cs);
+            const PRESENT: u8 = 0x80;
+            let attributes = IDT + ABSENT_GATE as u64 * 16 + 5;
+            let present = h.read(attributes, 1)[0];
+            h.write(attributes, &[present & !PRESENT]);
+            put(&mut h, SAVE_IDTR + SEGMENT_LIMIT, 4, 0xfff);
+            put(&mut h, SAVE_IDTR + SEGMENT_BASE, 8, IDT);
+            h.write_u64(NPT + 0x3000, 0);
+            put(&mut h, SAVE_RSP, 8, NESTED_REMAPPED_GPA + 0x800);
+            run(&mut h);
+            assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF, "{vector}");
+            let mut info = EVENTINJ_VALID | (EVENT_TYPE_EXCEPTION << EVENTINJ_TYPE_SHIFT) | vector;
+            if let Some(error_code) = error_code {
+                info |= EVENTINJ_ERROR_VALID;
+                assert_eq!(get(&h, VMCB_EXIT_INT_INFO_ERROR, 4), error_code as u64);
+            }
+            assert_eq!(get(&h, VMCB_EXIT_INT_INFO, 4), info as u64, "{vector}");
+            assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE);
+            assert_eq!(get(&h, SAVE_RFLAGS, 8) & RF, 0, "RF is only the frame's");
+        }
     }
 
     /// An intercepted `int3` leaves RIP on it: a debugger stub in the hypervisor looks its

@@ -3318,7 +3318,7 @@ impl<'a> Gen<'a> {
     /// rcx = 0 does nothing; DF set, a TLB miss, or more elements than the page holds or
     /// `INLINE_REP_MAX_BYTES` allows go whole to `helper_exec`, so the interpreter's slices stay
     /// where they would be (`Gen::rep_string` on aarch64 says why).
-    /// Each element is one iteration in `icount` and `pmu.unretired`, as `Cpu::string_op` counts.
+    /// Each element is one iteration in `icount` and `pmu.unretired`, as `Cpu::string_iterations` counts.
     /// The host string instruction uses rsi, rdi, rcx and rax, all scratch here
     /// (`SCRATCH_A`, `SCRATCH_B`, `OPERAND`, `ACC`), and generated code runs with DF clear.
     fn rep_string(&mut self, insn: &Insn, insn_index: u32, rip: u64) {

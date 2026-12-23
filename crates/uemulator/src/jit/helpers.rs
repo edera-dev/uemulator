@@ -142,7 +142,7 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
         Ok(()) => {
             // An instruction that set TF, RF, DR7 or DEBUGCTL hands the rest to `step_debug`:
             // generated code never checks for breakpoints. A rep string instruction that stopped
-            // after a slice of its iterations (`Cpu::string_op`) left `rip` on itself for the run
+            // after a slice of its iterations (`Cpu::string_iterations`) left `rip` on itself for the run
             // loop to service events and resume it; the block must not run on past it. An sti the
             // generators left to the interpreter opened a shadow only the run loop closes.
             if cpu.block_exit_requested
@@ -644,7 +644,7 @@ pub(crate) fn is_inline_terminator(insn: &Insn) -> bool {
 /// and writable), and a source with no segment base. The generated code runs the whole
 /// instruction when it fits in the current source and destination pages, forward only (DF = 0)
 /// and through TLB hits, and otherwise hands all of it to `helper_exec` (the interpreter's
-/// `string_op` or `string_op_legacy`). Its condition on the source excludes FS and GS (and CS,
+/// `string_iterations` or `string_iterations_legacy`). Its condition on the source excludes FS and GS (and CS,
 /// which may be execute-only outside 64-bit mode); the other bases are zero.
 pub(crate) fn inline_rep_string(insn: &Insn) -> bool {
     let copies = matches!(insn.op, 0xa4 | 0xa5);
