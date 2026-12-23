@@ -109,6 +109,8 @@ Measured alone on the machine (2026-12-23, Node 26, Apple Silicon, 18 cores, `ha
 
 So a boot pays for the warm-up with CPU time on other threads, 38% more cycles than before, and a guest that goes on starting programs gets it back. `BUDGET_LEFT` is the knob if battery life matters more. Two modules in flight instead of one gave nothing (`MAX_IN_FLIGHT`; it had been tuned with the ticket bug in place).
 
+`hack/web.sh` builds the page's modules in a cargo profile of their own, `web`: `release` with fat LTO and one codegen unit. Median of six rounds against `release`, both with the warm-up: boot 2.65 to 2.64 s, shell-fork-exec 5.84 to 5.73, shell-builtins 10.84 to 10.24 (212.7 to 195.2 Ginsn). A clean build of `uemulator-web` takes 53 s instead of 19 (the CPU time is the same), so everything else keeps `release`.
+
 ## Tests
 
 The library's suite runs on `wasm32-wasip1` under Node, so the JIT is exercised by the same differential corpus as the native backends (`jit/diff_*.rs`, `assert_jit_matches_interpreter`):
