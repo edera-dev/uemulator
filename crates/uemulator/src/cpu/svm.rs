@@ -13,7 +13,7 @@
 //! executes `vmrun` is not supported (it is intercepted like any other VMRUN, and without that
 //! intercept the instruction is #UD).
 
-use super::decode::Insn;
+use super::decode::{Insn, NO_SEG};
 use super::exception::Exception;
 use super::flags::*;
 use super::mem::AccessKind;
@@ -280,7 +280,11 @@ const IOIO_REP: u64 = 1 << 3;
 const IOIO_SIZE_8: u64 = 1 << 4;
 const IOIO_SIZE_16: u64 = 1 << 5;
 const IOIO_SIZE_32: u64 = 1 << 6;
+const IOIO_ADDRESS_16: u64 = 1 << 7;
+const IOIO_ADDRESS_32: u64 = 1 << 8;
 const IOIO_ADDRESS_64: u64 = 1 << 9;
+/// The segment of a string instruction's memory side, as an index into `Cpu::seg`.
+const IOIO_SEGMENT_SHIFT: u32 = 10;
 const IOIO_PORT_SHIFT: u32 = 16;
 
 /// The I/O permission map covers ports 0..=0xffff, one bit each.
@@ -1971,7 +1975,23 @@ impl Cpu {
                                 2 => IOIO_SIZE_16,
                                 _ => IOIO_SIZE_32,
                             }
-                            | IOIO_ADDRESS_64;
+                            | if i.addr16 {
+                                IOIO_ADDRESS_16
+                            } else if i.addr32 {
+                                IOIO_ADDRESS_32
+                            } else {
+                                IOIO_ADDRESS_64
+                            }
+                            | if string {
+                                let segment = match (input, i.seg) {
+                                    (true, _) => SEG_ES,
+                                    (false, NO_SEG) => SEG_DS,
+                                    (false, overridden) => overridden as usize,
+                                };
+                                (segment as u64) << IOIO_SEGMENT_SHIFT
+                            } else {
+                                0
+                            };
                         Some((VMEXIT_IOIO, info1, next))
                     } else {
                         None
@@ -5834,6 +5854,29 @@ mod tests {
                 expected,
                 "masking {masking}, host IF {host_if}, guest IF {guest_if}"
             );
+        }
+    }
+
+    /// EXITINFO1 of a string I/O exit names the address size and the segment of the memory side.
+    #[test]
+    fn a_string_io_exit_reports_its_address_size_and_segment() {
+        const ES: u64 = 0;
+        const DS: u64 = 3;
+        const GS: u64 = 5;
+        for (code, address_size, segment) in [
+            (&[0x6c][..], IOIO_ADDRESS_64, ES),
+            (&[0x67, 0x6c], IOIO_ADDRESS_32, ES),
+            (&[0x6e], IOIO_ADDRESS_64, DS),
+            (&[0x65, 0x6e], IOIO_ADDRESS_64, GS),
+        ] {
+            let mut h = rig(code);
+            intercept_everything(&mut h);
+            run(&mut h);
+            let (exit_code, info, _) = exit(&h);
+            assert_eq!(exit_code, VMEXIT_IOIO);
+            let sizes = IOIO_ADDRESS_16 | IOIO_ADDRESS_32 | IOIO_ADDRESS_64;
+            assert_eq!(info & sizes, address_size, "{code:02x?}");
+            assert_eq!(info >> IOIO_SEGMENT_SHIFT & 7, segment, "{code:02x?}");
         }
     }
 }
