@@ -11,8 +11,6 @@
 
 use super::guestmem::GuestMem;
 use crate::display::{BYTES_PER_PIXEL, DisplayHandle, Rect};
-#[cfg(freestanding)]
-use crate::prelude::*;
 
 /// How often the RAM is compared with the screen, in guest nanoseconds: 30 times a second, which
 /// is smooth for text and menus. A scan reads the whole framebuffer (4 MB at 1280x800), so much
