@@ -5680,6 +5680,27 @@ mod tests {
         assert_eq!(exit_of(&READ_DR4, 0, CR4_DE, 0), VMEXIT_EXCEPTION + 6);
     }
 
+    /// The hypervisor maps the page and the guest runs the call again: one branch, not two.
+    #[test]
+    fn a_branch_that_exits_is_counted_when_it_completes() {
+        const MSR_PERF_CTL0: u32 = 0xc001_0200;
+        const MSR_PERF_CTR0: u32 = 0xc001_0201;
+        const RETIRED_BRANCHES_EVERYWHERE: u64 = 0xc2 | 3 << 16 | 1 << 22;
+        let mut h = nested_rig(&ASM_CALL_THEN_CPUID);
+        put(&mut h, SAVE_RSP, 8, NESTED_REMAPPED_GPA + 0x800);
+        h.write_u64(NPT + 0x3000, 0);
+        h.cpu
+            .wrmsr(MSR_PERF_CTL0, RETIRED_BRANCHES_EVERYWHERE)
+            .unwrap();
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF);
+        assert_eq!(h.cpu.rdmsr(MSR_PERF_CTR0).unwrap(), 0);
+        h.write_u64(NPT + 0x3000, NESTED_REMAPPED_HPA | 7);
+        resume(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
+        assert_eq!(h.cpu.rdmsr(MSR_PERF_CTR0).unwrap(), 1);
+    }
+
     #[test]
     fn the_avic_doorbell_is_write_only() {
         let mut h = rig(ASM_HLT);
