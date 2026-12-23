@@ -1531,7 +1531,8 @@ impl Jit {
             // before the bytes are read.
             cpu.mark_code(code_addr);
             let generation = self.shared.invalidations.load(Ordering::Acquire);
-            let decoded = decode_block(cpu, rip, code_addr, mode)?;
+            let mut decoded = Decoded::default();
+            decode_block(cpu, rip, code_addr, mode, &mut decoded)?;
             #[cfg(jit_profile)]
             {
                 let length = decoded.end_rip - (rip & PAGE_MASK);

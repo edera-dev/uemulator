@@ -29,13 +29,13 @@
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
-use super::blocks::{self, RegionPlan};
+use super::blocks::{self, RegionPlan, emptied};
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
     Dst, Lower, Lowering, NarrowMultiply, Product, Src,
 };
-use super::native::{LinkEntry, LinkSite, ResolveTarget};
+use super::native::{CompiledBlock, LinkEntry, LinkSite, ResolveTarget};
 use super::recorder::Role;
 use super::reloc::RelocTarget;
 use super::transitions::{self, ExitSource, Transition};
@@ -1150,6 +1150,32 @@ impl JoinState {
     }
 }
 
+/// The lists a block is generated in, kept by a `Jit` handle from one block to the next: a block
+/// fills about twenty, and allocating and freeing them was a fifth of the time translation took.
+/// They are empty between blocks, so a block's code does not depend on the ones before it.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    asm: Asm,
+    plan: RegionPlan,
+    slows: Vec<Slow>,
+    smc: Vec<(Label, u32, u64, Option<PendingFlags>)>,
+    side_exits: Vec<(Label, u64, u64, u32, u32, Option<PendingFlags>)>,
+    joins: Vec<Option<(Label, u32, bool)>>,
+    internal_branches: Vec<InternalBranch>,
+    links: Vec<LinkSite>,
+    flag_record_needed: Vec<bool>,
+    slow_reloads: Vec<[Option<i32>; VECTOR_CACHE_SLOTS]>,
+}
+
+impl Scratch {
+    /// Takes back the lists of a block that is installed.
+    pub fn reclaim(&mut self, block: CompiledBlock) {
+        self.asm.code = emptied(block.code);
+        self.links = emptied(block.links);
+        self.asm.relocs = emptied(block.relocs);
+    }
+}
+
 pub(crate) struct Gen<'a> {
     pub a: Asm,
     addrs: &'a Addrs,
@@ -1299,17 +1325,38 @@ fn register_slot(reg: u8, high: bool) -> Mem {
 }
 
 impl<'a> Gen<'a> {
+    #[cfg(test)]
     pub fn new(base: u64, addrs: &'a Addrs, insns: &'a [Insn]) -> Self {
+        Gen::reusing(base, addrs, insns, Scratch::default())
+    }
+
+    /// Gives the lists back for the next block.
+    pub fn into_scratch(self) -> Scratch {
+        Scratch {
+            asm: self.a.restart(0),
+            plan: self.plan,
+            slows: emptied(self.slows),
+            smc: emptied(self.smc),
+            side_exits: emptied(self.side_exits),
+            joins: emptied(self.joins),
+            internal_branches: emptied(self.internal_branches),
+            links: emptied(self.links),
+            flag_record_needed: emptied(self.flag_record_needed),
+            slow_reloads: emptied(self.slow_reloads),
+        }
+    }
+
+    pub fn reusing(base: u64, addrs: &'a Addrs, insns: &'a [Insn], scratch: Scratch) -> Self {
         Gen {
-            a: Asm::new(base),
+            a: scratch.asm.restart(base),
             addrs,
             insns,
-            slows: Vec::new(),
-            smc: Vec::new(),
-            side_exits: Vec::new(),
-            plan: RegionPlan::default(),
-            joins: Vec::new(),
-            internal_branches: Vec::new(),
+            slows: scratch.slows,
+            smc: scratch.smc,
+            side_exits: scratch.side_exits,
+            plan: scratch.plan,
+            joins: scratch.joins,
+            internal_branches: scratch.internal_branches,
             calls_before_instruction: 0,
             live: false,
             sse_gated: false,
@@ -1321,14 +1368,14 @@ impl<'a> Gen<'a> {
             entry_rip: 0,
             body_offset: 0,
             link_entry_miss: None,
-            links: Vec::new(),
+            links: scratch.links,
             resolve: &|_| None,
             ordered_memory: false,
-            flag_record_needed: flag_record_needed(insns),
+            flag_record_needed: flag_record_needed(insns, scratch.flag_record_needed),
             skip_flag_record: false,
             flag_records_skipped: 0,
             calls: 0,
-            slow_reloads: Vec::new(),
+            slow_reloads: scratch.slow_reloads,
             vector_cache: VectorCache::default(),
             uses_vector_cache: false,
             wide: false,
@@ -2301,7 +2348,8 @@ impl<'a> Gen<'a> {
     /// access.
     fn emit_slows(&mut self) {
         // Only `lea` and moves: the join may expect the host flags as the branch left them.
-        for branch in core::mem::take(&mut self.internal_branches) {
+        let mut internal_branches = core::mem::take(&mut self.internal_branches);
+        for branch in internal_branches.drain(..) {
             self.a.bind(branch.label);
             self.a.count_from(None, "internal branch");
             let (join, join_prepaid, keeps_record) =
@@ -2329,9 +2377,10 @@ impl<'a> Gen<'a> {
             }
             self.a.jmp(join);
         }
-        let side_exits = core::mem::take(&mut self.side_exits);
+        self.internal_branches = internal_branches;
+        let mut side_exits = core::mem::take(&mut self.side_exits);
         let prepaid_at_end = self.prepaid_insns;
-        for (label, target, next, retired, prepaid, flags) in side_exits {
+        for (label, target, next, retired, prepaid, flags) in side_exits.drain(..) {
             self.a.bind(label);
             self.a.count_from(None, "side exit");
             self.pending_flags = flags;
@@ -2340,15 +2389,17 @@ impl<'a> Gen<'a> {
             self.count_exit(ExitSource::Branch, next, target);
             self.chain_to(target, retired);
         }
+        self.side_exits = side_exits;
         self.prepaid_insns = prepaid_at_end;
-        let smc = core::mem::take(&mut self.smc);
-        for (label, insn_index, next, flags) in smc {
+        let mut smc = core::mem::take(&mut self.smc);
+        for (label, insn_index, next, flags) in smc.drain(..) {
             self.a.bind(label);
             self.a.count_from(None, "code-check exit");
             self.pending_flags = flags;
             self.set_rip(next);
             self.exit_ok(insn_index + 1);
         }
+        self.smc = smc;
         // The block's own exits stored whatever was pending at its end.
         self.pending_flags = None;
         if let Some(miss) = self.link_entry_miss.take() {
@@ -2362,9 +2413,9 @@ impl<'a> Gen<'a> {
             self.set_rip(self.entry_rip);
             self.exit_ok(1);
         }
-        let slows = core::mem::take(&mut self.slows);
+        let mut slows = core::mem::take(&mut self.slows);
         let reloads = core::mem::take(&mut self.slow_reloads);
-        for (index, slow) in slows.into_iter().enumerate() {
+        for (index, slow) in slows.drain(..).enumerate() {
             let reload = reloads.get(index).copied().unwrap_or_default();
             self.a.bind(slow.slow);
             self.a.count_from(None, "slow path");
@@ -2491,6 +2542,8 @@ impl<'a> Gen<'a> {
             self.a.bind(fail);
             self.fail_exit(slow.insn_index);
         }
+        self.slows = slows;
+        self.slow_reloads = reloads;
         self.a.count_end();
         self.a.finish();
     }
@@ -8800,8 +8853,8 @@ impl<'a> Gen<'a> {
     pub fn compile(&mut self, rips: &[u64], end_rip: u64) {
         let count = self.insns.len();
         self.entry_rip = rips[0];
-        self.plan = RegionPlan::of(self.insns, rips);
-        self.joins = vec![None; count];
+        self.plan.set(self.insns, rips);
+        self.joins.resize(count, None);
         self.a.expect_instructions(count);
         self.a.count_from(None, "link entry");
         if self.addrs.chain != 0 {

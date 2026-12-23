@@ -6,6 +6,8 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+use super::blocks::emptied;
+
 use super::recorder::{Interrupted, Recorder, Role};
 use super::reloc::{Reloc, RelocEncoding, RelocTarget};
 
@@ -501,6 +503,12 @@ pub struct Asm {
     pub recorder: Recorder,
 }
 
+impl Default for Asm {
+    fn default() -> Asm {
+        Asm::new(0)
+    }
+}
+
 impl Asm {
     pub fn new(base: u64) -> Asm {
         Asm {
@@ -512,6 +520,19 @@ impl Asm {
             wide_literals: Vec::new(),
             relocs: Vec::new(),
             recorder: Recorder::default(),
+        }
+    }
+
+    /// An assembler for code at `base` with nothing of this one but the memory of its lists.
+    pub fn restart(self, base: u64) -> Asm {
+        Asm {
+            code: emptied(self.code),
+            labels: emptied(self.labels),
+            fixups: emptied(self.fixups),
+            literals: emptied(self.literals),
+            wide_literals: emptied(self.wide_literals),
+            relocs: emptied(self.relocs),
+            ..Asm::new(base)
         }
     }
 

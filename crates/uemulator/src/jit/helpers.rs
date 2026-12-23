@@ -1028,9 +1028,12 @@ pub(crate) fn legacy_inlinable(insn: &Insn) -> bool {
 ///
 /// The native generators ask this; the WebAssembly one defers every record it can instead
 /// (`emit_wasm::Gen::pending_record`).
+///
+/// `needed` is a spare list, whose contents are dropped.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn flag_record_needed(insns: &[Insn]) -> Vec<bool> {
-    let mut needed = vec![true; insns.len()];
+pub(crate) fn flag_record_needed(insns: &[Insn], mut needed: Vec<bool>) -> Vec<bool> {
+    needed.clear();
+    needed.resize(insns.len(), true);
     let mut live = true;
     for (index, insn) in insns.iter().enumerate().rev() {
         if writes_all_flags(insn) {
@@ -2812,7 +2815,7 @@ mod tests {
         const HLT: [u8; 1] = [0xf4];
 
         fn needed(parts: &[&[u8]]) -> Vec<bool> {
-            flag_record_needed(&decode_all(&parts.concat()))
+            flag_record_needed(&decode_all(&parts.concat()), Vec::new())
         }
 
         #[test]

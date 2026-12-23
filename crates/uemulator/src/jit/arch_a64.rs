@@ -30,7 +30,7 @@ use crate::cpu::{Cpu, TLB_DISPLACED_OFFSET, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSE
 /// to the entry address with one `add_imm_lsl12`.
 const TLB_EXEC_PAGES: u32 = (TLB_EXEC_OFFSET >> 12) as u32;
 
-pub(crate) use super::emit::Addrs;
+pub(crate) use super::emit::{Addrs, Scratch};
 
 /// The trampoline placed at the start of the code buffer, followed by the stubs and thunks
 /// every block reaches with a direct branch. See the module docs of `emit.rs`.
@@ -134,11 +134,11 @@ fn reload_pinned(asm: &mut Asm) {
     }
 }
 
-fn bytes(words: &[u32]) -> Vec<u8> {
+fn bytes(words: &[u32]) -> &[u8] {
     // The host is little-endian too, so the words' bytes are in order already.
     const _: () = assert!(cfg!(target_endian = "little"));
     // SAFETY: any initialized word is four bytes.
-    unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, size_of_val(words)) }.to_vec()
+    unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, size_of_val(words)) }
 }
 
 const JUMP_CACHE_ARGUMENT: u32 = 2;
@@ -380,7 +380,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     };
     asm.finish();
     Prologue {
-        code: bytes(&asm.code),
+        code: bytes(&asm.code).to_vec(),
         addrs,
     }
 }
@@ -1453,9 +1453,10 @@ pub(crate) fn compile_block(
     shadow_stack: bool,
     host_float: bool,
     resolve: ResolveTarget,
+    scratch: &mut Scratch,
 ) -> CompiledBlock {
-    let compile = |far_test_branches: bool| {
-        let mut generator = Gen::new(addr, addrs, insns);
+    let compile = |far_test_branches: bool, scratch: Scratch| {
+        let mut generator = Gen::reusing(addr, addrs, insns, scratch);
         generator.asm.far_test_branches = far_test_branches;
         generator.ordered_memory = ordered;
         generator.rcpc = ordered && host_has_rcpc();
@@ -1489,9 +1490,10 @@ pub(crate) fn compile_block(
     let far = FAR_TEST_BRANCHES.with(|far| far.get());
     #[cfg(not(test))]
     let far = false;
-    let mut generator = compile(far);
+    let mut code = core::mem::take(&mut scratch.code);
+    let mut generator = compile(far, core::mem::take(scratch));
     if generator.asm.test_branch_out_of_reach {
-        generator = compile(true);
+        generator = compile(true, generator.into_scratch());
         debug_assert!(
             !generator.asm.test_branch_out_of_reach,
             "a tbz without a long form"
@@ -1510,18 +1512,24 @@ pub(crate) fn compile_block(
             })
             .collect();
     }
-    CompiledBlock {
-        code: bytes(&generator.asm.code),
+    code.extend_from_slice(bytes(&generator.asm.code));
+    let compiled = CompiledBlock {
+        code,
         inlined: generator.inlined,
         body_offset: generator.body_offset,
-        links: generator.links,
+        links: core::mem::take(&mut generator.links),
         flag_records_skipped: generator.flag_records_skipped,
-        relocs: generator.asm.relocs,
+        relocs: core::mem::take(&mut generator.asm.relocs),
         #[cfg(test)]
         instruction_words: generator.asm.instruction_words,
         #[cfg(jit_profile)]
-        profile: Some(generator.profile),
-    }
+        profile: Some(core::mem::replace(
+            &mut generator.profile,
+            super::profile::BlockProfile::new(&[], &[], 0),
+        )),
+    };
+    *scratch = generator.into_scratch();
+    compiled
 }
 
 /// Every host address a block compiled against `addrs` may name in a relocation
