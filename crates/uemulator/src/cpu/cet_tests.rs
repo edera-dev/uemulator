@@ -956,7 +956,7 @@ mod jit {
     //! interpreter through `helper_exec`. Each case must leave the same state as the interpreter.
 
     use super::*;
-    use crate::testkit::{STACK_TOP, assert_jit_matches_interpreter, run_both};
+    use crate::testkit::{RSI, STACK_TOP, assert_jit_matches_interpreter, run_both};
 
     // mov ecx, 100; 1: call f; dec ecx; jnz 1b; hlt; f: call g; ret; g: endbr64; ret
     const NESTED_CALL_LOOP: &[u8] = &[
