@@ -19,6 +19,9 @@ pub trait Storage {
 const BOOT_SIGNATURE: [u8; 2] = [0x55, 0xaa];
 const SECTOR_BYTES_MAX: u32 = 4096;
 const DIRECTORY_ENTRY_BYTES: usize = 32;
+/// A directory has at most 65,536 entries (the FAT specification, 6). A chain that loops back on
+/// itself reaches this long before a volume's worth of clusters, which the heap may not have.
+const DIRECTORY_BYTES_MAX: usize = DIRECTORY_ENTRY_BYTES << 16;
 const FAT12_CLUSTER_LIMIT: u32 = 4085;
 const FAT16_CLUSTER_LIMIT: u32 = 65525;
 const FIRST_DATA_CLUSTER: u32 = 2;
@@ -292,16 +295,14 @@ impl<S: Storage> Volume<S> {
         }
         let mut bytes = Vec::new();
         let mut cluster = Some(directory);
-        let mut guard = 0;
         while let Some(current) = cluster {
             let offset = self.cluster_offset(current)?;
             let start = bytes.len();
-            bytes.resize(start + self.cluster_bytes as usize, 0);
-            self.storage.read(offset, &mut bytes[start..])?;
-            guard += 1;
-            if guard > self.cluster_count {
+            if start >= DIRECTORY_BYTES_MAX {
                 return Err(FatError::Corrupt);
             }
+            bytes.resize(start + self.cluster_bytes as usize, 0);
+            self.storage.read(offset, &mut bytes[start..])?;
             cluster = self.next_cluster(current)?;
         }
         Ok(bytes)
@@ -405,6 +406,10 @@ impl<S: Storage> Volume<S> {
             let position = offset + done as u64;
             let index = (position / self.cluster_bytes) as u32;
             let within = position % self.cluster_bytes;
+            // Only a chain that loops has more clusters than the volume.
+            if index >= self.cluster_count {
+                return Err(FatError::Corrupt);
+            }
             // The cursor only moves forward; a read before it restarts from the first cluster.
             if index < file.index {
                 file.index = 0;
@@ -1015,5 +1020,40 @@ mod tests {
         image.0[at..at + 2].copy_from_slice(&(looped[0] as u16).to_le_bytes());
         let mut volume = Volume::open(image).unwrap();
         assert_eq!(volume.list(looped[0]), Err(FatError::Corrupt));
+        let mut file = Cursor {
+            first_cluster: looped[0],
+            size: u32::MAX,
+            index: 0,
+            cluster: looped[0],
+        };
+        let past_the_volume = volume.total_bytes();
+        assert_eq!(
+            volume.read(&mut file, past_the_volume, &mut [0; 512]),
+            Err(FatError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn a_directory_that_loops_is_given_up_before_it_fills_the_heap() {
+        struct Counting(testing::Image, u64);
+        impl Storage for Counting {
+            fn read(&mut self, offset: u64, buffer: &mut [u8]) -> Result<(), FatError> {
+                self.1 += buffer.len() as u64;
+                self.0.read(offset, buffer)
+            }
+        }
+        let mut builder = Builder::new(Size::Fat32);
+        let looped = builder.allocate_chain(2);
+        let mut image = builder.finish();
+        let at = 32 * 512 + looped[1] as usize * 4;
+        image.0[at..at + 4].copy_from_slice(&looped[0].to_le_bytes());
+        let mut volume = Volume::open(Counting(image, 0)).unwrap();
+        assert_eq!(volume.list(looped[0]), Err(FatError::Corrupt));
+        let read = volume.storage.1;
+        assert!(
+            read < 2 * DIRECTORY_BYTES_MAX as u64,
+            "{read} bytes of a volume of {}",
+            volume.total_bytes()
+        );
     }
 }
