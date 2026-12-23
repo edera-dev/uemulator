@@ -1407,6 +1407,22 @@ impl Cpu {
         Ok(())
     }
 
+    /// The walk translates whole pages; a nested fault on the page an access ends at reports the
+    /// address in it (APM 15.25.6), `offset` into the page.
+    pub(super) fn nested_fault_at(&mut self, error: Exception, offset: u64) -> Exception {
+        match error {
+            Exception::Vmexit {
+                code: VMEXIT_NPF,
+                info1,
+                info2,
+                next_rip,
+            } if info1 & NPF_FINAL_ADDRESS != 0 => {
+                self.request_vmexit(VMEXIT_NPF, info1, info2 | offset, next_rip)
+            }
+            other => other,
+        }
+    }
+
     /// The exception that ends the guest run once the instruction or delivery that raised it has
     /// taken back what it did (`Exception::Vmexit`).
     pub(crate) fn request_vmexit(
@@ -4222,6 +4238,11 @@ mod tests {
             GUEST_CODE,
             "the access restarts after the host fixes the tables"
         );
+        // the offset in the page is part of the address
+        let mut h = nested_rig(&[0x48, 0xa1, 0x28, 1, 0x80, 0, 0, 0, 0, 0, 0x0f, 0xa2]);
+        h.write_u64(NPT + 0x3000, 0);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITINFO2, 8), NESTED_REMAPPED_GPA + 0x128);
         // a write to a read-only nested page is a protection fault with the write bit
         let mut h = nested_rig(&[0x48, 0xa3, 0, 0, 0x80, 0, 0, 0, 0, 0, 0x0f, 0xa2]); // mov [0x800000], rax
         h.write(NPT + 0x3000, &(NESTED_REMAPPED_HPA | 5).to_le_bytes()); // present, user, not writable
@@ -6333,7 +6354,7 @@ mod tests {
             let gate = TABLE + DOUBLE_FAULT * 16;
             assert!(gate < NESTED_REMAPPED_GPA + PAGE_SIZE);
             assert!(TABLE + GENERAL_PROTECTION * 16 >= NESTED_REMAPPED_GPA + PAGE_SIZE);
-            assert_eq!(get(&h, VMCB_EXITINFO2, 8), gate & !(PAGE_SIZE - 1));
+            assert_eq!(get(&h, VMCB_EXITINFO2, 8), gate);
             let kind = (EVENT_TYPE_EXCEPTION << EVENTINJ_TYPE_SHIFT) as u64;
             assert_eq!(
                 get(&h, VMCB_EXIT_INT_INFO, 4),
@@ -6378,11 +6399,11 @@ mod tests {
         let mut h = nested_rig(ASM_CPUID);
         h.write_u64(NPT + 0x3000, 0);
         enter_guest(&mut h);
-        assert!(h.cpu.read(NESTED_REMAPPED_GPA, 8).is_err());
+        assert!(h.cpu.read(NESTED_REMAPPED_GPA + 8, 8).is_err());
         assert!(h.cpu.svm_before_step().is_none());
         assert!(h.cpu.svm.guest.is_none());
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF);
-        assert_eq!(get(&h, VMCB_EXITINFO2, 8), NESTED_REMAPPED_GPA);
+        assert_eq!(get(&h, VMCB_EXITINFO2, 8), NESTED_REMAPPED_GPA + 8);
         assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE);
     }
 
