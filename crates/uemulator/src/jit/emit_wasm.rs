@@ -1747,14 +1747,39 @@ impl<'a> Gen<'a> {
                 .local_set(SLOT);
         }
         if aligned {
-            // The host address is the guest's up to a page.
-            self.c
-                .local_get(SLOT)
-                .i32_const(bytes as i32 - 1)
-                .op(op::I32_AND)
-                .op(op::I32_EQZ);
-            self.require();
+            self.require_alignment(bytes);
         }
+    }
+
+    /// Leaves the access just begun for its slow side unless the operand's guest address is a
+    /// multiple of `bytes`. The host address does not tell: the allocator aligns guest RAM to a few
+    /// bytes only (`Vec<u8>`), so there half the aligned operands can look misaligned, and the
+    /// misaligned ones that must raise #GP aligned.
+    fn require_alignment(&mut self, bytes: u32) {
+        let low_bits = bytes as i64 - 1;
+        match self.operand {
+            // Decided here: the block's page is aligned to more than any operand.
+            Some(GuestAddress {
+                key: AddressKey::Page,
+                displacement,
+            }) if displacement & low_bits == 0 => return,
+            Some(address) => self.push_address(match address.key {
+                AddressKey::Page => address,
+                AddressKey::Registers { .. } => GuestAddress {
+                    displacement: address.displacement & low_bits,
+                    ..address
+                },
+            }),
+            None => {
+                self.c.local_get(ADDR);
+            }
+        }
+        self.c
+            .op(op::I32_WRAP_I64)
+            .i32_const(low_bits as i32)
+            .op(op::I32_AND)
+            .op(op::I32_EQZ);
+        self.require();
     }
 
     /// Pushes 128-bit lane `lane` of the r/m operand: vector register `rm`, or the memory

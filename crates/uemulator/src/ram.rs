@@ -190,6 +190,25 @@ impl GuestRam {
         Some(copy)
     }
 
+    /// A copy whose byte 0 is `offset` bytes into a host page. The allocator promises no more than
+    /// a few bytes of alignment, and generated code must not count on what it happens to give.
+    #[cfg(test)]
+    pub fn copy_at_page_offset(&self, offset: usize) -> Self {
+        const HOST_PAGE_BYTES: usize = 4096;
+        let mut bytes = vec![0; self.len() + 2 * HOST_PAGE_BYTES];
+        let to_page = bytes.as_ptr().align_offset(HOST_PAGE_BYTES);
+        let start = to_page + offset;
+        bytes[start..start + self.len()].copy_from_slice(&self[0..]);
+        GuestRam {
+            block: Arc::new(RamBlock {
+                pointer: bytes[start..].as_mut_ptr(),
+                length: self.len(),
+                vga_window: AtomicBool::new(self.has_vga_window()),
+                backing: Backing::Allocated(bytes),
+            }),
+        }
+    }
+
     /// Host address of byte 0.
     pub fn base(&self) -> *mut u8 {
         self.block.pointer
