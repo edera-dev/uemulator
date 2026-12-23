@@ -207,6 +207,55 @@ fn a_fault_after_the_interpreter_overwrote_the_result_shows_its_flags() {
     }
 }
 
+/// A stack run and its out-of-line fallback meet with one record pending, so neither may leave it
+/// somewhere the other does not. The first pass through a block takes the fallback: nothing has
+/// put the stack in the TLB.
+#[test]
+fn a_fault_after_a_stack_run_overwrote_the_result_shows_its_flags() {
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0x48, 0x83, 0xc4, 0x08], // add rsp, 8
+        &[0x48, 0x39, 0xcc],       // cmp rsp, rcx
+        &[0x48, 0x39, 0xe1],       // cmp rcx, rsp
+        &[0x48, 0x01, 0xc8],       // add rax, rcx
+        &[0x48, 0x39, 0xc8],       // cmp rax, rcx
+        &[0x48, 0xc1, 0xe0, 0x03], // shl rax, 3
+        &[0x48, 0xff, 0xc8],       // dec rax
+    ];
+    #[rustfmt::skip]
+    let runs: &[&[u8]] = &[
+        &[0x58, 0x5a],                               // pop rax; pop rdx
+        &[0x5a, 0x58],                               // pop rdx; pop rax
+        &[0x58, 0x89, 0xf2, 0x5a],                   // pop rax; mov edx, esi; pop rdx
+        &[0x50, 0x52],                               // push rax; push rdx
+        &[0x50, 0x58],                               // push rax; pop rax
+        &[0x50, 0x51, 0x58, 0x5a],                   // push rax; push rcx; pop rax; pop rdx
+        &[0x58, 0x48, 0x01, 0xca, 0x48, 0x89, 0xf2, 0x5f], // pop rax; add rdx, rcx; mov rdx, rsi; pop rdi
+    ];
+    for writer in writers {
+        for run in runs {
+            // The first compare leaves an eax with other flags where the frame would hold the
+            // writer's register.
+            //   mov eax, 0x80000005; cmp eax, ecx; mov eax, 1; mov rdx, [rbx]; <writer>; <run>;
+            //   mov rdx, [r13] (faults); add rdx, rdx; hlt
+            let code = [
+                &[0xb8, 0x05, 0, 0, 0x80, 0x39, 0xc8, 0xb8, 1, 0, 0, 0][..],
+                &[0x48, 0x8b, 0x13],
+                writer,
+                run,
+                &[0x49, 0x8b, 0x55, 0x00, 0x48, 0x01, 0xd2, HLT],
+            ]
+            .concat();
+            run_checked(&code, |harness| {
+                seeded(harness);
+                harness.cpu.gpr[RCX] = 0x8000_0001;
+                // Not canonical.
+                harness.cpu.gpr[R13] = 1 << 63;
+            });
+        }
+    }
+}
+
 /// Loops of random flag writers, readers, moves and loads with branches over some of them, which
 /// end after `R15` rounds or at a load through a pointer that leaves memory.
 #[test]
