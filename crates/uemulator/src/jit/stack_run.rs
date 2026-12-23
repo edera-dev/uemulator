@@ -1,9 +1,8 @@
-//! Runs of stack accesses the aarch64 generator lowers behind one TLB probe
-//! (`emit::Gen::stack_run`): which instructions belong to one, and the bytes it covers.
+//! Runs of stack accesses the generators lower behind one TLB probe (`emit::Gen::stack_run`,
+//! `emit_wasm::Gen::translation_slot`): which instructions belong to one, and the bytes it covers.
 
 use super::blocks::RegionPlan;
-use super::emit::has_segment_base;
-use super::lower::{self, ALU_ADC, ALU_CMP, ALU_SBB};
+use super::lower::{self, ALU_ADC, ALU_CMP, ALU_SBB, has_segment_base};
 use crate::cpu::decode::{CodeMode, Insn};
 
 const RAX: u8 = 0;
@@ -156,6 +155,7 @@ fn computes(insn: &Insn) -> Option<Option<u8>> {
 
 /// Whether a `StackStep::Compute` instruction may read or write `register`, going by every field
 /// that could name it (a high-byte register counts as the one it is part of).
+#[cfg(any(test, target_arch = "aarch64"))]
 pub(super) fn mentions(insn: &Insn, register: u8) -> bool {
     [
         insn.reg,
