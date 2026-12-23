@@ -61,6 +61,7 @@ pub const B: u8 = 2;
 pub const AE: u8 = 3;
 pub const E: u8 = 4;
 pub const NE: u8 = 5;
+pub const NS: u8 = 9;
 pub const O: u8 = 0;
 
 const REGISTER_COUNT: u8 = 16;
@@ -768,6 +769,12 @@ impl Asm {
         }
     }
 
+    /// `mov qword [m], v`, `v` sign-extended. Leaves the flags alone.
+    pub fn st_imm(&mut self, m: Mem, v: i32) {
+        self.op_rm(false, true, false, &[0xc7], 0, m);
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
     pub fn st_imm16(&mut self, m: Mem, v: u16) {
         self.op_rm(true, false, false, &[0xc7], 0, m);
         self.code.extend_from_slice(&v.to_le_bytes());
@@ -1465,6 +1472,22 @@ impl Asm {
     pub fn shift_ri(&mut self, op: u8, r: u8, count: u8, w: bool) {
         self.op_rr(false, w, false, &[0xc1], op, r);
         self.code.push(count);
+    }
+
+    /// 64-bit `op [m], imm`, encoded as `alu_ri`.
+    pub fn alu_mi(&mut self, op: u8, m: Mem, imm: i32) {
+        if let Ok(imm8) = i8::try_from(imm) {
+            self.op_rm(false, true, false, &[0x83], op, m);
+            self.code.push(imm8 as u8);
+        } else {
+            self.op_rm(false, true, false, &[0x81], op, m);
+            self.code.extend_from_slice(&imm.to_le_bytes());
+        }
+    }
+
+    /// 64-bit `op [m], r`.
+    pub fn alu_mr(&mut self, op: u8, m: Mem, r: u8) {
+        self.op_rm(false, true, false, &[op << 3 | 1], r, m);
     }
 
     /// 64-bit `op r, [m]` for ADD/OR/AND/SUB/XOR/CMP (the `op r, r/m` forms).

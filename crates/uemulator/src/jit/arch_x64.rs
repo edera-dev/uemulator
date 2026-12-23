@@ -1,8 +1,8 @@
 use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 pub(crate) use super::emit_x64::Addrs;
 use super::emit_x64::{
-    CPU, FRAME, Gen, JUMP_CACHE_SLOT, PAGE_BASE_SLOT, PINNED, PRESERVES_VECTOR_CACHE, TLB_BASE,
-    VALID_SLOT, VECTOR_CACHE_FIRST, VECTOR_CACHE_SAVE_SLOT, VECTOR_CACHE_SLOTS, XMM_SIZE,
+    CPU, FRAME, Gen, ICOUNT_SLOT, JUMP_CACHE_SLOT, PAGE_BASE_SLOT, PINNED, PRESERVES_VECTOR_CACHE,
+    TLB_BASE, VALID_SLOT, VECTOR_CACHE_FIRST, VECTOR_CACHE_SAVE_SLOT, VECTOR_CACHE_SLOTS, XMM_SIZE,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -60,6 +60,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         }
     }
     a.mov_rr(CPU, ARGS[0], true);
+    load_icount(&mut a, 0);
     load_pinned(&mut a);
     a.st(mem(RSP, JUMP_CACHE_SLOT), ARGS[2], 8);
     a.st(mem(RSP, VALID_SLOT), ARGS[3], 8);
@@ -85,6 +86,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     // Every way out of generated code comes through here: `exit_fail` falls into it, and the
     // chain stub's miss path and the blocks' own exits jump to it.
     store_pinned(&mut a);
+    store_icount(&mut a, 0);
     if PRESERVES_VECTOR_CACHE {
         for slot in 0..VECTOR_CACHE_SLOTS {
             let (register, save) = vector_cache_save(slot);
@@ -246,6 +248,44 @@ fn store_pinned(a: &mut Asm) {
     }
 }
 
+/// `Cpu::icount_limit` is less than 2 to this. No machine lives to retire that many
+/// instructions, and with both below it the sign of `ICOUNT_SLOT` says which is larger, for a
+/// `next_event` of `u64::MAX` too.
+const ICOUNT_LIMIT_BITS: u8 = 62;
+/// `Cpu::icount_limit` once the block was asked to leave: minus 2^62, below any count. Not 0,
+/// which a count can be below in the first block or two of a vCPU: a jump inside a block takes
+/// what it skipped off the count before the block pays for what ran.
+const ICOUNT_LIMIT_EXIT_REQUESTED: u64 = (1u64 << ICOUNT_LIMIT_BITS).wrapping_neg();
+/// What the `call` that entered a stub pushed below the block's frame.
+const RETURN_ADDRESS_BYTES: i32 = 8;
+
+/// Stores `Cpu::icount` from `ICOUNT_SLOT`, with rsp `below` bytes under the block's frame. After
+/// `store_pinned`: uses pinned host registers, since the argument and result registers are taken.
+fn store_icount(a: &mut Asm, below: i32) {
+    let count = PINNED[0].1;
+    a.ld(count, mem(RSP, below + ICOUNT_SLOT));
+    a.alu_rm(ADD, count, mem(CPU, offset_of!(Cpu, icount_limit) as i32));
+    a.st(mem(CPU, offset_of!(Cpu, icount) as i32), count, 8);
+}
+
+/// The reverse, with a new `Cpu::icount_limit`: Rust may have moved the deadline, asked the block
+/// to stop or advanced the count (the interpreter's `rep`). Before `load_pinned`, for the same
+/// reason.
+fn load_icount(a: &mut Asm, below: i32) {
+    let (limit, other) = (PINNED[0].1, PINNED[1].1);
+    const UNUSED_BITS: u8 = u64::BITS as u8 - ICOUNT_LIMIT_BITS;
+    a.ld(limit, mem(CPU, offset_of!(Cpu, next_event) as i32));
+    a.shift_ri(SHL, limit, UNUSED_BITS, true);
+    a.shift_ri(SHR, limit, UNUSED_BITS, true);
+    a.mov_imm(other, ICOUNT_LIMIT_EXIT_REQUESTED);
+    a.cmp_m8_imm(mem(CPU, offset_of!(Cpu, block_exit_requested) as i32), 0);
+    a.cmov_rr(NE, limit, other, true);
+    a.st(mem(CPU, offset_of!(Cpu, icount_limit) as i32), limit, 8);
+    a.ld(other, mem(CPU, offset_of!(Cpu, icount) as i32));
+    a.alu_rr(SUB, other, limit, true);
+    a.st(mem(RSP, below + ICOUNT_SLOT), other, 8);
+}
+
 /// Stack bytes `pinned_call` reserves around its call: the 32 bytes of Win64 shadow space, plus
 /// 8 to bring rsp back to a multiple of 16 after the `call` that entered it (blocks call from
 /// an aligned rsp, see `emit_x64::FRAME`).
@@ -259,9 +299,11 @@ const PINNED_CALL_FRAME: i32 = 40;
 fn pinned_call(a: &mut Asm) -> u64 {
     let start = a.here();
     store_pinned(a);
+    store_icount(a, RETURN_ADDRESS_BYTES);
     a.alu_ri(SUB, RSP, PINNED_CALL_FRAME, true);
     a.call_reg(R11);
     a.alu_ri(ADD, RSP, PINNED_CALL_FRAME, true);
+    load_icount(a, RETURN_ADDRESS_BYTES);
     load_pinned(a);
     a.ret();
     start
@@ -274,11 +316,10 @@ const PAGE_BASE_MASK: i32 = !((1 << PAGE_SHIFT) - 1);
 /// Registers of the chain stub's calling convention (see `Gen::chain_exit`). The scratch
 /// registers are caller-saved on both ABIs and hold nothing a block needs across the jump;
 /// rbx and rbp (`CPU`, `TLB_BASE`) are read, never written.
-const CHAIN_ICOUNT: u8 = RAX;
 const CHAIN_RIP: u8 = RCX;
 
 /// Block-to-block transfer, the equivalent of QEMU's `lookup_and_goto_ptr`. Entered by a `jmp`
-/// with `rax` = `Cpu::icount` as just stored by the block (already charged for the first
+/// with `ICOUNT_SLOT` as just paid by the block (already charged for the first
 /// instruction of the successor, as `Cpu::run` does before `step_block`) and `rcx` = the guest
 /// rip to continue at. The stack is as the prologue left it, so a successor block starts exactly
 /// like one entered from `enter`.
@@ -287,7 +328,7 @@ const CHAIN_RIP: u8 = RCX;
 /// the run loop with `Cpu::rip` set, which then takes the normal path (event servicing,
 /// interrupts, page walk, translation):
 /// - `icount` has not reached `Cpu::next_event`, so the device tick and interrupt check the loop
-///   does at block boundaries are not starved;
+///   does at block boundaries are not starved (`ICOUNT_SLOT`'s sign, with the next one);
 /// - `block_exit_requested` is clear: a store of the block just left (for example the push of a
 ///   `call`) hit a page holding translated code, and the successor may be stale;
 /// - the exec TLB (the half `TLB_BASE` selects) has the page, so the
@@ -311,11 +352,8 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     let (entry, page, phys, slot, key) = (RDX, RSI, RDX, RSI, RDI);
     let (miss, other_block) = (a.label(), a.label());
     let start = a.here();
-    a.ld(entry, mem(CPU, offset_of!(Cpu, next_event) as i32));
-    a.alu_rr(CMP, CHAIN_ICOUNT, entry, true);
-    a.jcc(AE, miss);
-    a.cmp_m8_imm(mem(CPU, offset_of!(Cpu, block_exit_requested) as i32), 0);
-    a.jcc(NE, miss);
+    a.alu_mi(CMP, mem(RSP, ICOUNT_SLOT), 0);
+    a.jcc(NS, miss);
     a.mov_rr(entry, CHAIN_RIP, true);
     a.shift_ri(SHR, entry, TLB_SLOT_SHIFT, true);
     a.alu_ri(AND, entry, TLB_SLOT_BYTES_MASK, true);
@@ -356,8 +394,7 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     a.jmp_reg(key);
     a.bind(miss);
     count_transition(a, Transition::StubMiss);
-    a.alu_ri(SUB, CHAIN_ICOUNT, 1, true);
-    a.st(mem(CPU, offset_of!(Cpu, icount) as i32), CHAIN_ICOUNT, 8);
+    a.alu_mi(SUB, mem(RSP, ICOUNT_SLOT), 1);
     a.st(mem(CPU, offset_of!(Cpu, rip) as i32), CHAIN_RIP, 8);
     a.mov_imm(RAX, 1 << EXIT_COUNT_SHIFT);
     a.jmp_abs(exit_ok);
