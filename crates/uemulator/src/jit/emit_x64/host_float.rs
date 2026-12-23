@@ -28,13 +28,6 @@ const NOT_LESS_EQUAL: u8 = 6;
 const ORDERED: u8 = 7;
 const LEGACY_PREDICATES: u8 = 8;
 
-/// The second operand of a host instruction.
-#[derive(Clone, Copy)]
-pub(super) enum Source {
-    Register(u8),
-    Memory(Mem),
-}
-
 impl Gen<'_> {
     /// Makes sure the guest's MXCSR is the host's. Before anything of the instruction can branch
     /// to its slow path, or the code after it would not know: a helper called while armed comes
@@ -51,8 +44,7 @@ impl Gen<'_> {
     }
 
     /// `out = first op second` with `opcode` in the encoding of `shape`, and its imm8 if it has
-    /// one; `out` may be either operand. A scalar instruction keeps the rest of `first`. Without
-    /// AVX a packed operand in memory has to be aligned.
+    /// one (`vector_operation`). A scalar instruction keeps the rest of `first`.
     fn float_operation(
         &mut self,
         shape: FloatShape,
@@ -62,48 +54,13 @@ impl Gen<'_> {
         first: u8,
         second: Source,
     ) {
-        if self.addrs.vector_features.avx2 {
-            match second {
-                Source::Register(second) => {
-                    self.a.vex_rr(shape.vex(opcode), false, out, first, second)
-                }
-                Source::Memory(m) => self.a.vex_rm(shape.vex(opcode), false, out, first, m),
-            }
-        } else {
-            let overlaps =
-                out != first && matches!(second, Source::Register(second) if second == out);
-            let work = if overlaps { TEMPORARY } else { out };
-            if work != first {
-                self.a.xmm_op(OPCODE_MOVDQA, work, first);
-            }
-            match second {
-                Source::Register(second) => self.a.float_op(shape, opcode, work, second),
-                Source::Memory(m) => self.a.float_op_mem(shape, opcode, false, work, m),
-            }
-            if let Some(imm) = imm {
-                self.a.code.push(imm);
-            }
-            if overlaps {
-                self.a.xmm_op(OPCODE_MOVDQA, out, work);
-            }
-            return;
-        }
-        if let Some(imm) = imm {
-            self.a.code.push(imm);
-        }
+        self.vector_operation(shape.vex(opcode), imm, out, first, second);
     }
 
     /// `out = op source` for the instructions with one operand: packed square roots and the
     /// packed conversions.
     fn float_unary(&mut self, shape: FloatShape, opcode: u8, out: u8, source: Source) {
-        match (self.addrs.vector_features.avx2, source) {
-            (true, Source::Register(source)) => {
-                self.a.vex_rr(shape.vex(opcode), false, out, 0, source)
-            }
-            (true, Source::Memory(m)) => self.a.vex_rm(shape.vex(opcode), false, out, 0, m),
-            (false, Source::Register(source)) => self.a.float_op(shape, opcode, out, source),
-            (false, Source::Memory(m)) => self.a.float_op_mem(shape, opcode, false, out, m),
-        }
+        self.unary_operation(shape.vex(opcode), None, out, source);
     }
 
     /// `x` = the operand at `m`, as many bytes as an instruction of `shape` reads: only those are
@@ -113,18 +70,6 @@ impl Gen<'_> {
             FloatShape::ScalarSingle => self.a.movd_xmm_mem(x, m),
             FloatShape::ScalarDouble => self.a.movq_xmm_mem(x, m),
             _ => self.a.xmm_ld(x, m),
-        }
-    }
-
-    /// `source` as an operand legacy SSE takes: loaded into `HOST_XMM_SRC` when it is a vector in
-    /// memory that may not be aligned.
-    fn packed_source(&mut self, source: Source, aligned: bool) -> Source {
-        match source {
-            Source::Memory(m) if !aligned && !self.addrs.vector_features.avx2 => {
-                self.a.xmm_ld(HOST_XMM_SRC, m);
-                Source::Register(HOST_XMM_SRC)
-            }
-            source => source,
         }
     }
 
@@ -319,13 +264,7 @@ impl Gen<'_> {
     /// The predicates only VEX encodes, from the eight legacy ones, which differ in what they
     /// give for a NaN and in whether a quiet one raises invalid. Returns the register the result
     /// is in, whose elements above a scalar one are anything.
-    fn emulated_compare(
-        &mut self,
-        shape: FloatShape,
-        predicate: u8,
-        first: u8,
-        second: u8,
-    ) -> u8 {
+    fn emulated_compare(&mut self, shape: FloatShape, predicate: u8, first: u8, second: u8) -> u8 {
         const RESULT: u8 = 2;
         const OTHER: u8 = 3;
         const ORDERED_ELEMENTS: u8 = 4;
@@ -429,13 +368,7 @@ impl Gen<'_> {
     }
 
     /// `host_compare` of whole lanes into xmm0, for a compare into an opmask.
-    pub(super) fn mask_compare_lane(
-        &mut self,
-        double: bool,
-        predicate: u8,
-        first: u8,
-        second: u8,
-    ) {
+    pub(super) fn mask_compare_lane(&mut self, double: bool, predicate: u8, first: u8, second: u8) {
         let shape = FloatShape::new(double, false);
         let second = Source::Register(second);
         self.host_compare(shape, predicate, HOST_XMM_DST, first, second);
@@ -544,8 +477,7 @@ impl Gen<'_> {
         };
         self.float_unary(FloatShape::new(double, false), opcode, first, second);
         self.a.store_flags_byte(mem(CPU, EFLAGS));
-        self.a
-            .st_imm8(mem(CPU, LAZY_OP), LazyFlagsOp::Eflags as u8);
+        self.a.st_imm8(mem(CPU, LAZY_OP), LazyFlagsOp::Eflags as u8);
     }
 
     /// `Gen::float_convert` with the host armed. Where the element width changes, a source lane

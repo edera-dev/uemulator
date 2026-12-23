@@ -885,56 +885,35 @@ impl Asm {
         self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
     }
 
-    /// A legacy SSE instruction `d = d op s` between xmm registers in the guest's own encoding:
-    /// its mandatory prefix (66, f2, f3) if any, the map after `0f` (none, 38 or 3a, as the
-    /// `Insn::op` map number 1, 2 or 3), the opcode and the immediate if it has one. For forms
-    /// whose host instruction is exactly the guest's; the caller must know the host has it.
-    pub fn sse_guest_rr(
-        &mut self,
-        prefix: Option<u8>,
-        map: u8,
-        opcode: u8,
-        d: u8,
-        s: u8,
-        imm: Option<u8>,
-    ) {
-        const MAP_0F38: u8 = 2;
-        const MAP_0F3A: u8 = 3;
-        if let Some(prefix) = prefix {
-            self.code.push(prefix);
-        }
-        self.rex(false, d, 0, s, false);
-        self.code.push(TWO_BYTE_OPCODE);
-        match map {
-            MAP_0F38 => self.code.push(THREE_BYTE_OPCODE_38),
-            MAP_0F3A => self.code.push(THREE_BYTE_OPCODE_3A),
-            _ => {}
-        }
-        self.code.push(opcode);
+    /// The legacy SSE encoding of `op` between xmm registers, `d = d op s`, or `d = op s` for an
+    /// instruction of one operand. An imm8 is the caller's to push, and to know that the host has
+    /// the instruction.
+    pub fn legacy_rr(&mut self, op: VexOp, d: u8, s: u8) {
+        self.legacy_opcode(op, d, 0, s);
         self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
-        if let Some(imm) = imm {
-            self.code.push(imm);
-        }
     }
 
-    /// `66 0f 3a opcode /r ib` between xmm registers (pclmulqdq, aeskeygenassist).
-    pub fn xmm_op3a(&mut self, opcode: u8, d: u8, s: u8, imm: u8) {
-        self.code.push(OPERAND_SIZE_PREFIX);
-        self.rex(false, d, 0, s, false);
-        self.code
-            .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_3A, opcode]);
-        self.code
-            .extend_from_slice(&[MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7), imm]);
-    }
-
-    /// `xmm_op3a` with a memory source (insertps, which reads an m32).
-    pub fn xmm_op3a_mem(&mut self, opcode: u8, d: u8, m: Mem, imm: u8) {
-        self.code.push(OPERAND_SIZE_PREFIX);
-        self.rex(false, d, m.index.map_or(0, |i| i.0), m.base, false);
-        self.code
-            .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_3A, opcode]);
+    /// `legacy_rr` with the source in memory.
+    pub fn legacy_rm(&mut self, op: VexOp, d: u8, m: Mem) {
+        self.legacy_opcode(op, d, m.index.map_or(0, |i| i.0), m.base);
         self.modrm_mem(d, m);
-        self.code.push(imm);
+    }
+
+    fn legacy_opcode(&mut self, op: VexOp, reg: u8, index: u8, base: u8) {
+        self.code.extend(match op.prefix {
+            VexPrefix::None => None,
+            VexPrefix::Operand => Some(OPERAND_SIZE_PREFIX),
+            VexPrefix::RepeatF3 => Some(MANDATORY_PREFIX_F3),
+            VexPrefix::RepeatF2 => Some(MANDATORY_PREFIX_F2),
+        });
+        self.rex(op.w, reg, index, base, false);
+        self.code.push(TWO_BYTE_OPCODE);
+        self.code.extend(match op.map {
+            VexMap::Map0F => None,
+            VexMap::Map0F38 => Some(THREE_BYTE_OPCODE_38),
+            VexMap::Map0F3A => Some(THREE_BYTE_OPCODE_3A),
+        });
+        self.code.push(op.opcode);
     }
 
     /// `xmm_op38` with a memory source (pmovzx/pmovsx, which read only what they widen).
@@ -5206,10 +5185,10 @@ fn crypto_forms_match_the_assembler() {
         ("aesdec xmm10, xmm1", |a| { a.xmm_op38(AESDEC_OPCODE, 10, 1); }, &[0x66, 0x44, 0x0f, 0x38, 0xde, 0xd1]),
         ("aesdeclast xmm0, xmm15", |a| { a.xmm_op38(AESDECLAST_OPCODE, 0, 15); }, &[0x66, 0x41, 0x0f, 0x38, 0xdf, 0xc7]),
         ("aesimc xmm0, xmm6", |a| { a.xmm_op38(OPCODE38_AESIMC, 0, 6); }, &[0x66, 0x0f, 0x38, 0xdb, 0xc6]),
-        ("aeskeygenassist xmm0, xmm1, 0x36", |a| { a.xmm_op3a(OPCODE3A_AESKEYGENASSIST, 0, 1, 0x36); }, &[0x66, 0x0f, 0x3a, 0xdf, 0xc1, 0x36]),
-        ("aeskeygenassist xmm0, xmm12, 0", |a| { a.xmm_op3a(OPCODE3A_AESKEYGENASSIST, 0, 12, 0); }, &[0x66, 0x41, 0x0f, 0x3a, 0xdf, 0xc4, 0x00]),
-        ("pclmulqdq xmm0, xmm1, 0x11", |a| { a.xmm_op3a(OPCODE3A_PCLMULQDQ, 0, 1, 0x11); }, &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x11]),
-        ("pclmulqdq xmm0, xmm11, 0x10", |a| { a.xmm_op3a(OPCODE3A_PCLMULQDQ, 0, 11, 0x10); }, &[0x66, 0x41, 0x0f, 0x3a, 0x44, 0xc3, 0x10]),
+        ("aeskeygenassist xmm0, xmm1, 0x36", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_AESKEYGENASSIST), 0, 1); a.code.push(0x36); }, &[0x66, 0x0f, 0x3a, 0xdf, 0xc1, 0x36]),
+        ("aeskeygenassist xmm0, xmm12, 0", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_AESKEYGENASSIST), 0, 12); a.code.push(0); }, &[0x66, 0x41, 0x0f, 0x3a, 0xdf, 0xc4, 0x00]),
+        ("pclmulqdq xmm0, xmm1, 0x11", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_PCLMULQDQ), 0, 1); a.code.push(0x11); }, &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x11]),
+        ("pclmulqdq xmm0, xmm11, 0x10", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_PCLMULQDQ), 0, 11); a.code.push(0x10); }, &[0x66, 0x41, 0x0f, 0x3a, 0x44, 0xc3, 0x10]),
         ("vaesenc ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(AESENC_OPCODE), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdc, 0xc1]),
         ("vaesdeclast ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(AESDECLAST_OPCODE), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdf, 0xc1]),
         ("vpclmulqdq ymm0, ymm0, ymm1, 0x01", |a| { a.vex_rri(VexOp::map3a(OPCODE3A_PCLMULQDQ), true, 0, 0, 1, 0x01); }, &[0xc4, 0xe3, 0x7d, 0x44, 0xc1, 0x01]),
@@ -5237,8 +5216,8 @@ fn element_forms_match_the_assembler() {
         ("pmovsxdq xmm10, xmm1", |a| { a.xmm_op38(0x25, 10, 1); }, &[0x66, 0x44, 0x0f, 0x38, 0x25, 0xd1]),
         ("pmovzxbq xmm0, word ptr [rdx+rdi]", |a| { a.xmm_op38_mem(0x32, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0x66, 0x0f, 0x38, 0x32, 0x04, 0x3a]),
         ("pmovsxwd xmm0, qword ptr [rdx+rdi+8]", |a| { a.xmm_op38_mem(0x23, 0, mem_idx(RDX, RDI, 0, 8)); }, &[0x66, 0x0f, 0x38, 0x23, 0x44, 0x3a, 0x08]),
-        ("insertps xmm9, dword ptr [rax+rcx], 0x5a", |a| { a.xmm_op3a_mem(OPCODE3A_INSERTPS, 9, mem_idx(RAX, RCX, 0, 0), 0x5a); }, &[0x66, 0x44, 0x0f, 0x3a, 0x21, 0x0c, 0x08, 0x5a]),
-        ("insertps xmm0, xmm9, 0x9d", |a| { a.xmm_op3a(OPCODE3A_INSERTPS, 0, 9, 0x9d); }, &[0x66, 0x41, 0x0f, 0x3a, 0x21, 0xc1, 0x9d]),
+        ("insertps xmm9, dword ptr [rax+rcx], 0x5a", |a| { a.legacy_rm(VexOp::map3a(OPCODE3A_INSERTPS), 9, mem_idx(RAX, RCX, 0, 0)); a.code.push(0x5a); }, &[0x66, 0x44, 0x0f, 0x3a, 0x21, 0x0c, 0x08, 0x5a]),
+        ("insertps xmm0, xmm9, 0x9d", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_INSERTPS), 0, 9); a.code.push(0x9d); }, &[0x66, 0x41, 0x0f, 0x3a, 0x21, 0xc1, 0x9d]),
         ("vpternlogd xmm0, xmm9, xmm1, 0x96", |a| { a.ternary_logic(0, 9, 1, 0x96); }, &[0x62, 0xf3, 0x35, 0x08, 0x25, 0xc1, 0x96]),
         ("vpternlogd xmm10, xmm1, xmm15, 0xe8", |a| { a.ternary_logic(10, 1, 15, 0xe8); }, &[0x62, 0x53, 0x75, 0x08, 0x25, 0xd7, 0xe8]),
         ("vpbroadcastd ymm1, dword ptr [rdx+rdi]", |a| { a.vex_rm(VEX_PBROADCASTD, true, 1, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0xc4, 0xe2, 0x7d, 0x58, 0x0c, 0x3a]),

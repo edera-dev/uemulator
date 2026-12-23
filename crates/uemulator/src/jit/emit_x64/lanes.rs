@@ -135,7 +135,6 @@ impl LaneState {
     fn holds_something(&self) -> bool {
         self.zero != 0 || self.slots.iter().any(Option::is_some)
     }
-
 }
 
 /// `LaneState` and the order its slots were used in.
@@ -379,8 +378,7 @@ impl Gen<'_> {
 
     fn lane_zero(&mut self, x: u8) {
         if self.wide {
-            self.a
-                .vex_rr(VexOp::sse2(OPCODE_PXOR), false, x, x, x);
+            self.a.vex_rr(VexOp::sse2(OPCODE_PXOR), false, x, x, x);
         } else {
             self.a.xmm_op(OPCODE_PXOR, x, x);
         }
@@ -415,15 +413,6 @@ impl Gen<'_> {
             self.a
                 .vex_rmi(VEX_INSERTI128, true, y, low_register, high, UPPER_LANE);
         }
-    }
-
-    /// The guest lanes at `Cpu` offsets `low` and `high` = the halves of ymm `y` (`wide` only).
-    pub(super) fn store_lane_pair(&mut self, y: u8, low: i32, high: i32) {
-        debug_assert!(self.wide);
-        self.store_lane(y, low);
-        let held = self.lane_destination(high);
-        self.a
-            .vex_rri(VEX_EXTRACTI128, true, y, 0, held, UPPER_LANE);
     }
 
     /// Zeroes the 128-bit lanes `from..4` of vector register `register`: every VEX or EVEX write
