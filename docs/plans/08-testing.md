@@ -29,6 +29,13 @@ UEMULATOR_FUZZ_SECONDS=600 UEMULATOR_FUZZ_SEED=1 cargo test --release -p uemulat
 
 `UEMULATOR_FUZZ_SEED` is the starting seed in millions and `UEMULATOR_FUZZ_CONFIG` picks one configuration by index. It compares the two engines, so it cannot see a bug in code both share (`Cpu::rep_bulk`, the page walk), nor one that needs a second vCPU, an interrupt or a mode change.
 
+`cpu/random_tests.rs` looks for panics only: random instructions on random registers, tables and modes, and in `cpu/svm.rs` random VMCB fields. After a change to the interpreter run it for longer, with overflow checks to catch address arithmetic that wraps:
+
+```
+RUSTFLAGS="-C overflow-checks=on" UEMULATOR_RANDOM_CASES=150000 UEMULATOR_RANDOM_SEED=2 \
+  cargo test --release -p uemulator --lib -- random_instructions random_vmcbs
+```
+
 ## Hardware corpus
 
 `cpu/hwcorpus/`: 11,726 snippets and compiled C programs whose expected state was recorded on a real x86 CPU (`hack/hwcorpus/`), each replayed on the interpreter and the JIT. See 37.

@@ -45,6 +45,8 @@ mod pku;
 pub(crate) mod pmu;
 pub(crate) mod profile;
 mod protection;
+#[cfg(test)]
+mod random_tests;
 mod rdt;
 pub(crate) mod smp;
 #[cfg(all(test, not(target_arch = "wasm32")))]

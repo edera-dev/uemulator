@@ -5890,4 +5890,73 @@ mod tests {
             assert_eq!(info >> IOIO_SEGMENT_SHIFT & 7, segment, "{code:02x?}");
         }
     }
+
+    /// Whatever a hypervisor puts in a VMCB and its guest then runs, the library must not panic.
+    #[test]
+    fn random_vmcbs_never_panic() {
+        use crate::cpu::random_tests::{Random, cases};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        const DEFAULT_CASES: u64 = 300;
+        const INSTRUCTIONS_PER_CASE: u64 = 150;
+        const FIELDS: [u64; 24] = [
+            VMCB_INTERCEPT_CR,
+            VMCB_INTERCEPT_EXCEPTIONS,
+            VMCB_INTERCEPT3,
+            VMCB_INTERCEPT4,
+            VMCB_INTERCEPT5,
+            VMCB_IOPM_BASE,
+            VMCB_MSRPM_BASE,
+            VMCB_NP_ENABLE,
+            VMCB_N_CR3,
+            avic::VMCB_AVIC_BACKING_PAGE,
+            avic::VMCB_AVIC_PHYSICAL_TABLE,
+            avic::VMCB_AVIC_APIC_BAR,
+            VMCB_EVENTINJ,
+            VMCB_V_INTR,
+            SAVE_RIP,
+            SAVE_RSP,
+            SAVE_RFLAGS,
+            SAVE_CR3,
+            SAVE_CR4,
+            SAVE_CR0,
+            SAVE_IDTR + SEGMENT_BASE,
+            SAVE_GDTR + SEGMENT_BASE,
+            SAVE_TR + SEGMENT_BASE,
+            SAVE_FS + SEGMENT_BASE,
+        ];
+        /// V_IRQ, V_GIF, V_NMI, V_NMI_MASK, V_INTR_MASKING, V_GIF enable, x2AVIC, AVIC.
+        const V_INTR_BITS: [u64; 8] = [8, 9, 11, 12, 24, 25, 30, 31];
+        let (cases, seed) = cases(DEFAULT_CASES);
+        let mut random = Random::new(seed);
+        let mut failed = 0;
+        for case in 0..cases {
+            let mut h = rig(&random.code());
+            let mut fields = Vec::new();
+            for _ in 0..random.below(5) {
+                let field = FIELDS[random.below(FIELDS.len() as u64) as usize];
+                let value = match field {
+                    VMCB_V_INTR => V_INTR_BITS
+                        .iter()
+                        .fold(0, |bits, bit| bits | random.below(2) << bit),
+                    VMCB_NP_ENABLE => random.below(1 << 6),
+                    SAVE_CR0 | SAVE_CR4 => get(&h, field, 8) ^ 1 << random.below(25),
+                    _ => random.value(),
+                };
+                let size = if field < VMCB_IOPM_BASE { 4 } else { 8 };
+                put(&mut h, field, size, value);
+                fields.push((field, value));
+            }
+            for register in 1..h.cpu.gpr.len() {
+                h.cpu.gpr[register] = random.value();
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                h.run(INSTRUCTIONS_PER_CASE);
+            }));
+            if outcome.is_err() {
+                println!("case {case}: {fields:x?}");
+                failed += 1;
+            }
+        }
+        assert_eq!(failed, 0);
+    }
 }
