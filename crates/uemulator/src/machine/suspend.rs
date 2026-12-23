@@ -345,18 +345,44 @@ pub fn read_snapshot_info(source: &mut dyn SnapshotSource) -> Result<SnapshotInf
     Ok(read_header(&mut r)?.info)
 }
 
+/// What `load` read besides the state it put into the vCPUs and devices.
+pub(super) struct Loaded {
+    /// The last snapshot's header.
+    info: SnapshotInfo,
+    /// Whether the machine may take deltas against it: every snapshot of the chain is kept
+    /// (`SnapshotSource::retained`) and has an id.
+    parent_capable: bool,
+    guest_ns: u64,
+    rng_state: u64,
+}
+
 /// Loads a snapshot chain into `cpus`, a machine just built from the configuration the snapshots
-/// were taken with, before anything has run; `threaded` says whether it will run one thread per
-/// vCPU. `sources` is a full snapshot followed by deltas, each the child of the one before. On
-/// error the machine is half restored and must not run.
+/// were taken with, before anything has run, and makes it ready to run on; `threaded` says
+/// whether it will run one thread per vCPU. On error the machine is half restored and must not
+/// run.
 ///
-/// Returns the last snapshot's header, and whether the machine may take deltas against it: every
-/// snapshot of the chain is kept (`SnapshotSource::retained`) and has an id.
+/// Returns the last snapshot's header, and whether the machine may take deltas against it.
 pub(super) fn restore(
     cpus: &mut [Cpu],
     threaded: bool,
     sources: &mut [Box<dyn SnapshotSource>],
 ) -> Result<(SnapshotInfo, bool), SnapshotError> {
+    let loaded = load(cpus, sources)?;
+    settle(cpus, threaded, loaded.guest_ns, loaded.rng_state);
+    for source in sources.iter_mut() {
+        source.finish()?;
+    }
+    Ok((loaded.info, loaded.parent_capable))
+}
+
+/// Reads and checks a whole chain, a full snapshot followed by deltas, each the child of the one
+/// before. Everything that can refuse a snapshot is in here, and nothing the host could notice
+/// is: `EmulatedMachine::check_resume` stops after it, and a refusal added to `restore` instead
+/// would come after the CLI has replaced the machine's disks.
+pub(super) fn load(
+    cpus: &mut [Cpu],
+    sources: &mut [Box<dyn SnapshotSource>],
+) -> Result<Loaded, SnapshotError> {
     let mut previous: Option<SnapshotInfo> = None;
     let mut state = None;
     let mut parent_capable = true;
@@ -412,11 +438,12 @@ pub(super) fn restore(
     let (Some(info), Some((guest_ns, rng_state))) = (previous, state) else {
         return Err(error("no snapshot to resume from"));
     };
-    settle(cpus, threaded, guest_ns, rng_state);
-    for source in sources.iter_mut() {
-        source.finish()?;
-    }
-    Ok((info, parent_capable))
+    Ok(Loaded {
+        info,
+        parent_capable,
+        guest_ns,
+        rng_state,
+    })
 }
 
 fn load_ram(

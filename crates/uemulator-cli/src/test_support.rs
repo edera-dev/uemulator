@@ -131,3 +131,17 @@ pub fn snapshot_header(id: u8, parent: Option<u8>) -> Vec<u8> {
     header.extend_from_slice(&[parent.unwrap_or(0); 16]);
     header
 }
+
+/// Changes the layout tag of the first thing saved after the header, a vCPU: what a build whose
+/// `Cpu` has other fields writes.
+pub fn change_snapshot_layout(path: &Path) {
+    const LENGTH_BYTES: usize = 8;
+    const GUEST_TIME_BYTES: usize = 8;
+    let mut bytes = std::fs::read(path).unwrap();
+    let shape = snapshot_header(0, None).len();
+    let shape_bytes = u64::from_le_bytes(bytes[shape..][..LENGTH_BYTES].try_into().unwrap());
+    let processors = shape + LENGTH_BYTES + shape_bytes as usize + GUEST_TIME_BYTES;
+    assert_eq!(bytes[processors], 1, "not where the processor count is");
+    bytes[processors + LENGTH_BYTES] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+}
