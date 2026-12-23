@@ -479,6 +479,7 @@ fn the_server_serves_the_page() {
     stream.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.contains("Content-Type: text/html"));
+    assert!(response.contains("\r\nX-Frame-Options: DENY\r\n"));
     assert!(response.contains("<canvas"));
     assert!(response.contains(&format!("Content-Length: {}", VIEWER_PAGE.len())));
 }

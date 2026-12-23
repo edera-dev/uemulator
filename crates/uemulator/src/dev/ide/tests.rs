@@ -161,6 +161,21 @@ fn chs_addresses_use_the_identify_geometry() {
 }
 
 #[test]
+fn turning_the_write_cache_off_is_refused_and_other_features_are_set() {
+    const SET_TRANSFER_MODE: u8 = 0x03;
+    let mut ide = disk_and_cd();
+    let base = PRIMARY_COMMAND_BASE;
+    for (feature, refused) in [
+        (FEATURE_DISABLE_WRITE_CACHE, true),
+        (SET_TRANSFER_MODE, false),
+    ] {
+        ide.write(port(base, REG_ERROR_FEATURES), 1, feature as u32);
+        ide.write(port(base, REG_STATUS_COMMAND), 1, CMD_SET_FEATURES as u32);
+        assert_eq!(status(&mut ide, base) & STATUS_ERR != 0, refused);
+    }
+}
+
+#[test]
 fn read_multiple_ext_moves_blocks_of_the_multiple_count_through_32_bit_reads() {
     let mut ide = disk_and_cd();
     let base = PRIMARY_COMMAND_BASE;

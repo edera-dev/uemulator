@@ -476,6 +476,8 @@ pub(crate) fn refuse_gpu_conflicts(
     Ok(())
 }
 
+const BYTES_PER_MIB: usize = 1 << 20;
+
 /// Where this run keeps its persistent JIT cache and how big it may grow, if it has one: the
 /// `--jit-cache` file, else the named machine's; none with the JIT, the persistence or the size
 /// turned off.
@@ -490,7 +492,9 @@ pub(crate) fn jit_cache(
     let mib = settings
         .jit_cache_size
         .unwrap_or(uemulator::DEFAULT_JIT_CACHE_MIB);
-    (!settings.disable_jit && !settings.disable_jit_persist && mib > 0).then_some((path, mib << 20))
+    // Saturating: a size past what the host can count means no limit, not a small or empty cache.
+    (!settings.disable_jit && !settings.disable_jit_persist && mib > 0)
+        .then_some((path, mib.saturating_mul(BYTES_PER_MIB)))
 }
 
 /// The line printed when the machine ends: a guest power-off and a guest reset (only seen with
@@ -994,6 +998,14 @@ mod tests {
             ..machine.clone()
         };
         assert_eq!(super::jit_cache(&small, &runtime).unwrap().1, 16 << 20);
+        let boundless = Settings {
+            jit_cache_size: Some(1 << (usize::BITS - 20)),
+            ..machine.clone()
+        };
+        assert_eq!(
+            super::jit_cache(&boundless, &runtime).unwrap().1,
+            usize::MAX
+        );
     }
 
     #[test]

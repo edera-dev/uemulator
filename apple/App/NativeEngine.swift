@@ -109,6 +109,10 @@ final class NativeEngine: MachineEngine, @unchecked Sendable {
     private var machine: OpaquePointer?
     private var context: UnsafeMutableRawPointer?
     private var nextRunId = 0
+    // Stopped machines a background queue still destroys. They write their disks until the end,
+    // so the next one is only created once there are none: the library refuses a disk in use.
+    private var teardowns = 0
+    private var startAfterTeardown: MachineSettings?
 
     // Guarded by `lock`: shared with the vCPU and runner threads.
     private let lock = NSLock()
@@ -132,8 +136,18 @@ final class NativeEngine: MachineEngine, @unchecked Sendable {
 
     @MainActor
     func start(_ settings: MachineSettings) {
-        stop()
+        // No `.stopped` for the last machine: the UI would take it for the end of this run.
+        detach()
         onState?(.starting)
+        if teardowns > 0 {
+            startAfterTeardown = settings
+            return
+        }
+        begin(settings)
+    }
+
+    @MainActor
+    private func begin(_ settings: MachineSettings) {
         nextRunId += 1
         let runId = nextRunId
         let context = Unmanaged.passRetained(Run(engine: self, id: runId)).toOpaque()
@@ -217,10 +231,19 @@ final class NativeEngine: MachineEngine, @unchecked Sendable {
         onState?(.running(detail: jit ? "JIT" : "interp"))
     }
 
-    // Detaches the machine from the UI at once and tears it down in the background.
     @MainActor
     func stop() {
-        guard let machine, let context else { return }
+        let waiting = startAfterTeardown != nil
+        startAfterTeardown = nil
+        if detach() || waiting { onState?(.stopped("Stopped")) }
+    }
+
+    // Detaches the machine from the UI at once and tears it down in the background. False if
+    // there is none.
+    @MainActor
+    @discardableResult
+    private func detach() -> Bool {
+        guard let machine, let context else { return false }
         self.machine = nil
         self.context = nil
         lock.lock()
@@ -232,8 +255,22 @@ final class NativeEngine: MachineEngine, @unchecked Sendable {
         ua_stop(machine)
         let teardown = Teardown(machine: machine, context: context, network: network)
         network = nil
-        DispatchQueue.global(qos: .userInitiated).async { teardown.run() }
-        onState?(.stopped("Stopped"))
+        teardowns += 1
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            teardown.run()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.tornDown() }
+            }
+        }
+        return true
+    }
+
+    @MainActor
+    private func tornDown() {
+        teardowns -= 1
+        guard teardowns == 0, let settings = startAfterTeardown else { return }
+        startAfterTeardown = nil
+        begin(settings)
     }
 
     // The machine stays attached: its exit, with the snapshot complete, is what ends the run.
@@ -331,6 +368,10 @@ final class NativeEngine: MachineEngine, @unchecked Sendable {
 
     @MainActor
     func resize(cols: Int, rows: Int) {
+        if cols > 0, rows > 0 {
+            startAfterTeardown?.cols = UInt16(clamping: cols)
+            startAfterTeardown?.rows = UInt16(clamping: rows)
+        }
         guard let machine, cols > 0, rows > 0 else { return }
         ua_resize(machine, UInt16(clamping: cols), UInt16(clamping: rows))
     }
