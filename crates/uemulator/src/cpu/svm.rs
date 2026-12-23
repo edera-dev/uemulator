@@ -2529,6 +2529,92 @@ impl Cpu {
     }
 }
 
+/// For the JIT's fuzzer: any state can become a guest's.
+#[cfg(test)]
+pub(crate) mod fuzz_support {
+    use super::*;
+
+    /// The instructions `Cpu::enter_guest_as_it_is` intercepts, all with a `next_rip`.
+    const INTERCEPTS: u32 =
+        INTERCEPT_RDTSC | INTERCEPT_PUSHF | INTERCEPT_POPF | INTERCEPT_CPUID | INTERCEPT_PAUSE;
+
+    impl Cpu {
+        /// Goes on as a guest of the VMCB at `vmcb`, in the state the CPU is in, under the nested
+        /// tables at `nested_cr3`. After its #VMEXIT the host is at `host_rip`, with the same state
+        /// otherwise, at CPL 0.
+        pub(crate) fn enter_guest_as_it_is(&mut self, vmcb: u64, nested_cr3: u64, host_rip: u64) {
+            for (offset, index) in [
+                (SAVE_ES, SEG_ES),
+                (SAVE_CS, SEG_CS),
+                (SAVE_SS, SEG_SS),
+                (SAVE_DS, SEG_DS),
+            ] {
+                let segment = self.seg[index];
+                self.vmcb_set_segment(vmcb, offset, &segment);
+            }
+            let (gdtr, idtr) = (self.gdtr, self.idtr);
+            self.vmcb_set_table(vmcb, SAVE_GDTR, &gdtr);
+            self.vmcb_set_table(vmcb, SAVE_IDTR, &idtr);
+            self.efer |= EFER_SVME;
+            for (offset, value) in [
+                (SAVE_EFER, self.efer),
+                (SAVE_CR0, self.cr0),
+                (SAVE_CR2, self.cr2),
+                (SAVE_CR3, self.cr3),
+                (SAVE_CR4, self.cr4),
+                (SAVE_DR6, self.dr[6]),
+                (SAVE_DR7, self.dr[7]),
+                (SAVE_RFLAGS, self.eflags_full()),
+                (SAVE_RIP, self.rip),
+                (SAVE_RSP, self.gpr[GPR_RSP]),
+                (SAVE_RAX, self.gpr[RAX]),
+                (SAVE_S_CET, self.cet.s_cet),
+                (SAVE_SSP, self.cet.ssp),
+                (SAVE_ISST_ADDR, self.cet.isst_addr),
+                (SAVE_G_PAT, self.pat),
+                (VMCB_NP_ENABLE, NP_ENABLE),
+                (VMCB_N_CR3, nested_cr3),
+                (VMCB_INTERCEPT3, INTERCEPTS as u64),
+                (VMCB_INTERCEPT4, INTERCEPT_VMRUN as u64),
+                (VMCB_ASID, 1),
+            ] {
+                self.vmcb_write(vmcb, offset, 8, value);
+            }
+            self.vmcb_write(vmcb, SAVE_CPL, 1, self.cpl as u64);
+            self.set_cpl(0);
+            self.enter_guest_again(vmcb, true, host_rip);
+        }
+
+        pub(crate) fn enter_guest_again(&mut self, vmcb: u64, flush: bool, host_rip: u64) {
+            let control = if flush {
+                TLB_CONTROL_FLUSH_GUEST
+            } else {
+                TLB_CONTROL_NOTHING
+            };
+            self.vmcb_write(vmcb, VMCB_TLB_CONTROL, 1, control);
+            self.gpr[RAX] = vmcb;
+            self.vmrun(host_rip).expect("a host may run a guest");
+            assert!(self.svm.guest.is_some(), "the VMCB is consistent");
+        }
+
+        pub(crate) fn runs_guest(&self) -> bool {
+            self.svm.guest.is_some()
+        }
+
+        /// The guest-physical address the guest at `vmcb` left for a nested page fault on.
+        pub(crate) fn nested_fault_address(&mut self, vmcb: u64) -> Option<u64> {
+            (self.vmcb_read(vmcb, VMCB_EXITCODE, 8) == VMEXIT_NPF)
+                .then(|| self.vmcb_read(vmcb, VMCB_EXITINFO2, 8))
+        }
+
+        /// Puts the guest after the instruction it left at.
+        pub(crate) fn skip_intercepted(&mut self, vmcb: u64) {
+            let next = self.vmcb_read(vmcb, VMCB_NEXT_RIP, 8);
+            self.vmcb_write(vmcb, SAVE_RIP, 8, next);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Host snippet: `vmrun; hlt`. The guest runs on the host's own page tables and GDT (the VMCB

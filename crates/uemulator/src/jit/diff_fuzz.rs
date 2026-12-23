@@ -34,6 +34,7 @@ use crate::cpu::{SEG_FS, SEG_GS};
 use crate::testkit::*;
 use std::collections::VecDeque;
 
+mod guest;
 mod memory;
 #[cfg(all(target_arch = "x86_64", unix))]
 mod native;
@@ -146,11 +147,15 @@ struct Config {
     /// Runs of accesses through rsp and pointers to pages that share a TLB slot, with changes to
     /// the pages in between (`memory.rs`).
     memory: bool,
+    /// Runs as an SVM guest whose nested pages miss rights (`guest.rs`).
+    guest: bool,
+    /// `system` programs also return and call with the frames of `system::far_transfer`.
+    far_transfers: bool,
 }
 
 /// A (configuration, seed) names a program in reports: add configurations at the end, and draw
 /// nothing more from the random numbers of the ones there are.
-const CONFIGS: [Config; 32] = {
+const CONFIGS: [Config; 38] = {
     const PLAIN: Config = Config {
         legacy: false,
         smap: false,
@@ -168,6 +173,8 @@ const CONFIGS: [Config; 32] = {
         system: false,
         rare_forms: false,
         memory: false,
+        guest: false,
+        far_transfers: false,
     };
     [
         PLAIN,
@@ -350,6 +357,46 @@ const CONFIGS: [Config; 32] = {
             devices: true,
             vectors: true,
             ordered: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            memory: true,
+            vectors: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            shapes: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            legacy: true,
+            shapes: true,
+            vectors: true,
+            ..PLAIN
+        },
+        Config {
+            guest: true,
+            shadow_stack: true,
+            shapes: true,
+            smap: true,
+            ..PLAIN
+        },
+        Config {
+            far_transfers: true,
+            system: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            far_transfers: true,
+            system: true,
+            shapes: true,
+            vectors: true,
             ..PLAIN
         },
     ]
@@ -1949,6 +1996,8 @@ struct Machine {
     table: u64,
     /// `Cpu::cr3` of every round.
     page_tables: u64,
+    /// The descriptor tables and handlers of `system.rs`, for every round.
+    system_image: Vec<u8>,
 }
 
 impl Machine {
@@ -1975,9 +2024,13 @@ impl Machine {
             harness,
             table,
             page_tables,
+            system_image: Vec::new(),
         };
         if config.system {
             machine.install_system(config);
+        }
+        if config.guest {
+            machine.install_guest();
         }
         let mut rng = Rng(seed | 1);
         for page in 0..WINDOW_PAGES {
@@ -2288,6 +2341,7 @@ struct Coverage {
     protection_faults: u64,
     invalid_opcodes: u64,
     other_faults: u64,
+    vm_exits: u64,
     instructions: u64,
 }
 
@@ -2352,6 +2406,9 @@ impl Lockstep {
             ("page table", table, PAGE),
             ("code", slot_address, CODE_SLOT_BYTES),
         ];
+        if self.config.guest {
+            ranges.extend(guest::CHANGING_MEMORY);
+        }
         if self.config.system {
             ranges.extend(system::changing_memory(slot_address));
             let (ours, oracle) = (
@@ -2403,6 +2460,11 @@ impl Lockstep {
         let config = self.config;
         let mut rng = Rng(plan.seed ^ 0xc3c3_3c3c | 1);
         rng.next();
+        if config.guest {
+            for machine in self.both() {
+                machine.leave_guest();
+            }
+        }
         if plan.index != 0 && rng.below(5) == 0 {
             let page = rng.below(WINDOW_PAGES);
             let frame = rng.below(WINDOW_PAGES - SHADOW_PAGES);
@@ -2434,6 +2496,9 @@ impl Lockstep {
                 machine.write_code(slot_address + offset + system::TWIN_DISTANCE, twin);
             }
             machine.begin_round(config, roles, base, plan.seed);
+            if config.guest {
+                machine.enter_guest(slot_address, plan.seed);
+            }
         }
         self.round_start = if self.describe_rounds {
             self.interpreter.harness.cpu.dump_regs()
@@ -2506,6 +2571,16 @@ impl Lockstep {
                 starts.contains(&(at as usize))
             };
             match stop {
+                Stop::Halted if config.guest && !self.jit.harness.cpu.runs_guest() => {
+                    self.coverage.vm_exits += 1;
+                    let seed = rng.next();
+                    let entered = self
+                        .both()
+                        .map(|machine| machine.handle_exit(slot_address, seed));
+                    if entered != [true, true] {
+                        break;
+                    }
+                }
                 Stop::Halted | Stop::Exit(_) => break,
                 Stop::Fault {
                     vector,
@@ -2660,7 +2735,18 @@ impl Case {
                     .wrapping_add(index.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
                 deadlines,
             };
-            lockstep.round(&self.program, &self.roles, slot_address, self.offset, &plan)
+            // An assertion in either engine is a failure like any other, to be reduced. (Where a
+            // panic aborts, as in WebAssembly, it ends the run.)
+            let round = std::panic::AssertUnwindSafe(|| {
+                lockstep.round(&self.program, &self.roles, slot_address, self.offset, &plan)
+            });
+            std::panic::catch_unwind(round).unwrap_or_else(|panic| {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+                Some(format!("panicked: {}", message.unwrap_or_default()))
+            })
         })
     }
 
@@ -2795,6 +2881,9 @@ fuzz_tests! {
     memory_programs_with_remapped_pages_at_both_privileges => 26,
     memory_programs_under_smap => 28,
     flat_32_bit_memory_programs_at_both_privileges => 29,
+    memory_programs_in_a_guest_at_both_privileges => 32,
+    shaped_flat_32_bit_vector_programs_in_a_guest => 34,
+    programs_with_far_transfers_at_both_privileges => 36,
 }
 
 #[test]

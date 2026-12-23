@@ -36,8 +36,10 @@ const PER_CPU: u64 = 4 * PAGE;
 const WINDOW_TABLE_PAGE: u64 = 5 * PAGE;
 const ALIAS_TABLE_PAGE: u64 = 6 * PAGE;
 
-/// The system's pages that a run changes.
-const CHANGING: std::ops::Range<u64> = KERNEL_STACK - 0x800..PER_CPU + PAGE;
+/// The descriptor tables, task state and handlers. Only a wild store or stack changes them.
+const FIXED_BYTES: u64 = 3 * PAGE;
+/// The rest: stacks and `PER_CPU`.
+const CHANGING: std::ops::Range<u64> = FIXED_BYTES..PER_CPU + PAGE;
 
 /// In the order `sysretq` wants: data right before code.
 const USER_DS: u16 = 0x20 | 3;
@@ -219,6 +221,10 @@ impl Machine {
         cpu.cr4 |= CR4_FSGSBASE;
         cpu.star = STAR;
         cpu.sfmask = TF | IF | DF | AC;
+        self.system_image = self
+            .harness
+            .read(SYSTEM_PHYS, FIXED_BYTES as usize)
+            .to_vec();
         self.reset_alias(config);
     }
 
@@ -235,6 +241,10 @@ impl Machine {
     /// Undoes what a program may have done to the system in the round before.
     pub(super) fn begin_system_round(&mut self, config: Config, user: bool, rng: &mut Rng) {
         self.reset_alias(config);
+        // A program can read LSTAR and store through it.
+        let image = std::mem::take(&mut self.system_image);
+        self.write_code(SYSTEM_PHYS, &image);
+        self.system_image = image;
         let cpu = &mut self.harness.cpu;
         cpu.cr0 &= !CR0_TASK_SWITCHED;
         // A store into the code can leave a `mov cr3` or `lgdt` of anything.
@@ -299,8 +309,9 @@ pub(super) fn random_interrupt(rng: &mut Rng) -> u8 {
 }
 
 /// The physical ranges of the system for `Lockstep::compare`.
-pub(super) fn changing_memory(slot_address: u64) -> [(&'static str, u64, u64); 3] {
+pub(super) fn changing_memory(slot_address: u64) -> [(&'static str, u64, u64); 4] {
     [
+        ("system tables", SYSTEM_PHYS, FIXED_BYTES),
         (
             "system",
             SYSTEM_PHYS + CHANGING.start,
@@ -386,7 +397,11 @@ impl Generator<'_> {
                 target,
                 register: *self.rng.pick(&[0, 1, 2, 3, 6, 7]),
                 route: Route::Privileged {
-                    way: self.rng.below(4) as u8,
+                    way: if self.config.far_transfers && self.chance(75) {
+                        FIRST_FAR_TRANSFER + self.rng.below(4) as u8
+                    } else {
+                        self.rng.below(4) as u8
+                    },
                     user: self.config.user && self.chance(50),
                 },
             },
@@ -514,7 +529,11 @@ impl Generator<'_> {
     }
 }
 
-/// `iretq`, `lretq` or `sysretq` to the address in `register`, at either privilege level.
+/// The first `way` of `privileged_route` that is a `far_transfer`.
+const FIRST_FAR_TRANSFER: u8 = 4;
+
+/// `iretq`, `lretq` or `sysretq` to the address in `register`, at either privilege level, or a
+/// `far_transfer`.
 pub(super) fn privileged_route(way: u8, user: bool, register: u8) -> Vec<u8> {
     let (code, stack) = if user {
         (USER_CS as u8, USER_DS as u8)
@@ -536,6 +555,7 @@ pub(super) fn privileged_route(way: u8, user: bool, register: u8) -> Vec<u8> {
         ],
         // push cs; push register; lretq
         2 => vec![0x6a, KERNEL_CS as u8, 0x50 | register, 0x48, 0xcb],
+        FIRST_FAR_TRANSFER.. => far_transfer(way - FIRST_FAR_TRANSFER, code, stack, register),
         // mov rcx, register; pushf; pop r11; sysretq
         _ => vec![
             0x48,
@@ -549,4 +569,46 @@ pub(super) fn privileged_route(way: u8, user: bool, register: u8) -> Vec<u8> {
             0x07,
         ],
     }
+}
+
+/// `iret` or `lret` without REX.W, or `call` or `jmp` through a far pointer: 64-bit code with a
+/// frame or pointer of doublewords, which is written below rsp first.
+fn far_transfer(way: u8, code: u8, stack: u8, register: u8) -> Vec<u8> {
+    /// Every arithmetic flag and IF.
+    const FLAGS: [u8; 4] = [0xd7, 0x0a, 0, 0];
+    const RSP: u8 = 4;
+    // mov [rsp + displacement], r32 and mov dword ptr [rsp + displacement], immediate
+    let store =
+        |displacement: i8, register: u8| vec![0x89, 0x44 | register << 3, 0x24, displacement as u8];
+    let set = |displacement: i8, value: [u8; 4]| {
+        [&[0xc7, 0x44, 0x24, displacement as u8][..], &value].concat()
+    };
+    let lower_rsp = |bytes: i8| vec![0x48, 0x8d, 0x64, 0x24, -bytes as u8];
+    let (code, stack) = ([code, 0, 0, 0], [stack, 0, 0, 0]);
+    let parts = match way {
+        0 => vec![
+            store(-20, register),
+            set(-16, code),
+            set(-12, FLAGS),
+            store(-8, RSP),
+            set(-4, stack),
+            lower_rsp(20),
+            vec![0xcf],
+        ],
+        1 => vec![
+            store(-16, register),
+            set(-12, code),
+            store(-8, RSP),
+            set(-4, stack),
+            lower_rsp(16),
+            vec![0xcb],
+        ],
+        _ => vec![
+            store(-8, register),
+            set(-4, code),
+            // call or jmp far [rsp - 8]
+            vec![0xff, if way == 2 { 0x5c } else { 0x6c }, 0x24, 0xf8],
+        ],
+    };
+    parts.concat()
 }
