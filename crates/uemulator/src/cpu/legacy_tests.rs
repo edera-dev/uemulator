@@ -1876,3 +1876,30 @@ fn monitor_of_an_unmapped_address_is_a_page_fault() {
         assert!(!h.cpu.monitor_armed, "{name}");
     }
 }
+
+/// A fault while a virtual-8086 interrupt is delivered, the last one the shadow stack's, finds the
+/// interrupted code's data segments: the frame of the second delivery has them.
+#[test]
+fn a_delivery_from_v86_that_faults_on_the_shadow_stack_keeps_the_data_segments() {
+    const MISALIGNED_SSP: u64 = 0x1001;
+    let mut h = prot(&[HLT]);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    set_idt_gate(&mut h, 0x21, LEGACY_CS, HANDLER as u32, 0x8e);
+    enter_ring3(&mut h, RING3_STACK);
+    h.cpu.eflags |= flags::VM;
+    for (index, selector) in [
+        (SEG_ES, 0x4000),
+        (SEG_DS, 0x5000),
+        (SEG_FS, 0x6000),
+        (SEG_GS, 0x7000),
+    ] {
+        h.cpu.seg[index].sel = selector;
+    }
+    h.cpu.cr0 |= super::CR0_WP;
+    h.cpu.cr4 |= super::cet::CR4_CET;
+    h.cpu.cet.s_cet = super::cet::CET_SH_STK_EN;
+    h.cpu.cet.pl_ssp[0] = MISALIGNED_SSP;
+    let before = format!("{:?}", h.cpu.seg);
+    assert!(h.cpu.deliver_legacy(0x21, None, false).is_err());
+    assert_eq!(format!("{:?}", h.cpu.seg), before);
+}

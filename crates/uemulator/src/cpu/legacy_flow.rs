@@ -274,11 +274,6 @@ impl Cpu {
                 } else {
                     (self.gpr[GPR_RSP] & !WORD_MASK) | sp
                 };
-                if from_v86 {
-                    for index in [SEG_ES, SEG_DS, SEG_FS, SEG_GS] {
-                        self.seg[index] = Seg::default();
-                    }
-                }
             } else {
                 let mut sp = self.stack_pointer();
                 self.push_implicit(&mut sp, size, old_flags)?;
@@ -307,6 +302,13 @@ impl Cpu {
             }
         };
         shadow_stack.commit(self);
+        // Not before: a fault above is delivered from virtual-8086 mode too, and its frame holds
+        // these selectors.
+        if from_v86 {
+            for index in [SEG_ES, SEG_DS, SEG_FS, SEG_GS] {
+                self.seg[index] = Seg::default();
+            }
+        }
         self.seg[SEG_CS] = new_cs;
         self.set_cpl(new_cpl);
         self.rip = offset;
