@@ -843,7 +843,7 @@ impl Cpu {
             flags: SEG_FLAGS_CODE32,
         };
         self.seg[SEG_SS] = Seg {
-            sel: selector + SYSENTER_STACK_OFFSET,
+            sel: selector.wrapping_add(SYSENTER_STACK_OFFSET),
             base: 0,
             limit: FLAT_LIMIT,
             flags: SEG_FLAGS_FLAT_DATA,
@@ -873,13 +873,13 @@ impl Cpu {
         let selector = cs as u16 & !SELECTOR_RPL_MASK;
         let user_ssp = self.shadow_stack_fast_return(false)?;
         self.seg[SEG_CS] = Seg {
-            sel: (selector + SYSEXIT_CODE_OFFSET) | SELECTOR_RPL_USER,
+            sel: selector.wrapping_add(SYSEXIT_CODE_OFFSET) | SELECTOR_RPL_USER,
             base: 0,
             limit: FLAT_LIMIT,
             flags: SEG_FLAGS_CODE32 | DESC_DPL_USER,
         };
         self.seg[SEG_SS] = Seg {
-            sel: (selector + SYSEXIT_STACK_OFFSET) | SELECTOR_RPL_USER,
+            sel: selector.wrapping_add(SYSEXIT_STACK_OFFSET) | SELECTOR_RPL_USER,
             base: 0,
             limit: FLAT_LIMIT,
             flags: USER_DATA_FLAGS,
@@ -1120,6 +1120,9 @@ impl Cpu {
     ) -> ExecResult<Option<(u32, u32)>> {
         const LAR_TYPES: [u32; 8] = [1, 2, 3, 4, 5, 9, 0xb, 0xc];
         const LSL_TYPES: [u32; 5] = [1, 2, 3, 9, 0xb];
+        /// 16-bit TSSs and call gates and the task gate, which IA-32e mode does not have (SDM
+        /// vol. 2, LAR and LSL).
+        const LEGACY_ONLY_TYPES: [u32; 4] = [1, 3, 4, 5];
         if selector & !SELECTOR_RPL_MASK == 0 {
             return Ok(None);
         }
@@ -1141,12 +1144,14 @@ impl Cpu {
         let privileged_enough =
             conforming_code || (dpl >= self.cpl && dpl >= (selector & SELECTOR_RPL_MASK) as u8);
         let type_field = (flags >> DESC_TYPE_SHIFT) & DESC_TYPE_MASK;
+        let type_exists = self.efer & EFER_LMA == 0 || !LEGACY_ONLY_TYPES.contains(&type_field);
         let type_ok = flags & SEG_NON_SYSTEM != 0
-            || if wants_limit {
-                LSL_TYPES.contains(&type_field)
-            } else {
-                LAR_TYPES.contains(&type_field)
-            };
+            || type_exists
+                && if wants_limit {
+                    LSL_TYPES.contains(&type_field)
+                } else {
+                    LAR_TYPES.contains(&type_field)
+                };
         if !privileged_enough || !type_ok {
             return Ok(None);
         }
@@ -1190,6 +1195,10 @@ impl Cpu {
         const GROUP7_RSTORSSP: u8 = 5;
         let reg = i.reg & 7;
         if i.op == OP_GROUP6 {
+            // Not recognized in real-address and virtual-8086 mode (SDM vol. 2, SLDT to VERW).
+            if self.cr0 & CR0_PE == 0 || self.eflags & VM != 0 {
+                return Err(Exception::invalid_opcode());
+            }
             let loc = self.modrm_location(i, next)?;
             // a register destination takes the operand size, memory is always 16 bits
             let size = if i.md == 3 { i.opsize } else { 2 };
@@ -1231,6 +1240,9 @@ impl Cpu {
         if i.md == 3 && reg != 4 && reg != 6 {
             match i.modrm {
                 MODRM_SWAPGS => {
+                    if !self.is_long64() {
+                        return Err(Exception::invalid_opcode());
+                    }
                     self.need_cpl0()?;
                     core::mem::swap(&mut self.seg[SEG_GS].base, &mut self.kgsbase);
                 }
@@ -1311,6 +1323,11 @@ impl Cpu {
                     4 => self.read(addr.wrapping_add(2), 4)?,
                     _ => self.read(addr.wrapping_add(2), 4)? & TABLE_BASE_24_MASK,
                 };
+                // As AMD's manual (APM vol. 3, LGDT and LIDT) and KVM have it; the SDM only names
+                // a non-canonical memory operand.
+                if !is_canonical(base) {
+                    return Err(Exception::general_protection(0));
+                }
                 let table = DescriptorTable { base, limit };
                 if reg == 2 {
                     self.gdtr = table;
@@ -2743,6 +2760,72 @@ mod sys_tests {
             h.cpu.halted = false;
             assert_eq!(h.run(1000), page_fault(1));
             assert_eq!(h.cpu.rip, CODE_BASE + 7);
+        }
+
+        /// #GP(0), as in AMD's manual (APM vol. 3, LGDT and LIDT) and KVM.
+        #[test]
+        fn a_non_canonical_table_base_does_not_load() {
+            const NON_CANONICAL: u64 = 1 << 63;
+            // lgdt [rsi]; lidt [rsi]
+            for code in [&[0x0f, 0x01, 0x16, 0xf4], &[0x0f, 0x01, 0x1e, 0xf4]] {
+                let h = assert_general_protection_zero(code, |h| {
+                    h.cpu.gpr[RSI] = DATA;
+                    h.write_u64(DATA + 2, NON_CANONICAL);
+                });
+                assert_ne!(h.cpu.gdtr.base, NON_CANONICAL);
+                assert_ne!(h.cpu.idtr.base, NON_CANONICAL);
+            }
+        }
+
+        /// IA-32e mode has no 16-bit TSS, 16-bit call gate or task gate (SDM vol. 2, LAR).
+        #[test]
+        fn lar_and_lsl_refuse_the_legacy_system_types_in_long_mode() {
+            const TABLE: u64 = DATA;
+            const PRESENT: u8 = 0x80;
+            // lar ebx, ax; hlt and lsl ebx, ax; hlt, on selector 8
+            for (opcode, valid) in [(0x02, &[2, 9, 0xb, 0xc][..]), (0x03, &[2, 9, 0xb])] {
+                for descriptor_type in 0..16u8 {
+                    let h = run_ok(&[0x0f, opcode, 0xd8, 0xf4], |h| {
+                        h.write(
+                            TABLE + 8,
+                            &descriptor(0x1000, 0x67, PRESENT | descriptor_type, 0),
+                        );
+                        h.cpu.gdtr = DescriptorTable {
+                            base: TABLE,
+                            limit: 31,
+                        };
+                        h.cpu.gpr[RAX] = 8;
+                    });
+                    assert_eq!(
+                        h.cpu.eflags_full() & ZF != 0,
+                        valid.contains(&descriptor_type),
+                        "0f {opcode:02x} on type {descriptor_type:#x}"
+                    );
+                }
+            }
+        }
+
+        /// An interrupt taken right after popf cleared AC, before the next step.
+        #[test]
+        fn a_cached_user_page_translation_cannot_outlive_ac_for_an_interrupt_frame() {
+            const VECTOR: u8 = 0x40;
+            // stac; mov rax,[rsi]; hlt
+            const STAC_LOAD_HLT: &[u8] = &[0x0f, 0x01, 0xcb, 0x48, 0x8b, 0x06, 0xf4];
+            for hardware in [true, false] {
+                let (mut h, stop) = run_with(STAC_LOAD_HLT, smap_kernel);
+                assert_eq!(stop, Stop::Halted);
+                assert_eq!(supervisor_slot(&h, DATA).tag_r, DATA);
+                h.cpu.eflags &= !AC_BIT;
+                // With no IDT nothing is delivered, but the entry must be gone before a push
+                // could be.
+                h.cpu.idtr.limit = 0;
+                let _ = if hardware {
+                    h.cpu.deliver_hardware_interrupt(VECTOR)
+                } else {
+                    h.cpu.deliver_event(crate::cpu::NMI_VECTOR, None, false)
+                };
+                assert_ne!(supervisor_slot(&h, DATA).tag_r, DATA);
+            }
         }
 
         #[test]

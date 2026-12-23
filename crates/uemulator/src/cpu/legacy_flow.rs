@@ -186,11 +186,6 @@ impl Cpu {
         let lo = self.read_sys(self.idtr.base.wrapping_add(entry_offset), 8)?;
         let gate_type = descriptor_type(lo);
         let dpl = descriptor_dpl(lo);
-        // INT n in virtual-8086 mode needs IOPL 3, unless VME sent it to the task's own vector
-        // table already (`redirect_software_interrupt`).
-        if software && self.eflags & VM != 0 && self.iopl() < USER_CPL {
-            return Err(Exception::general_protection(0));
-        }
         if !matches!(
             gate_type,
             TYPE_TASK_GATE
@@ -364,6 +359,9 @@ impl Cpu {
         let size = operand_size.min(4);
         let offset = offset & mask(size);
         if !self.segments_are_protected() {
+            // Before the pushes and the load of CS, so that the fault leaves the branch
+            // restartable (SDM vol. 2, far JMP; its CALL only checks that the upper half of a
+            // 32-bit offset is zero, the same with a 64 KiB limit).
             if offset > self.seg[SEG_CS].limit as u64 {
                 return Err(Exception::general_protection(0));
             }
@@ -659,6 +657,10 @@ impl Cpu {
         let released = sp.wrapping_add(2 * size as u64).wrapping_add(extra) & stack_mask;
         if !self.segments_are_protected() {
             let old = self.seg[SEG_CS];
+            // Before CS and rIP are loaded (SDM vol. 2, RET, exceptions in real-address mode).
+            if offset > old.limit as u64 {
+                return Err(Exception::general_protection(0));
+            }
             self.seg[SEG_CS] = Seg {
                 sel: selector,
                 base: (selector as u64) << 4,

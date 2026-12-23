@@ -710,3 +710,26 @@ fn sha256_rounds_on_other_registers_after_a_pair_match_the_interpreter() {
     }
     assert!(wrong.is_empty(), "differs from the interpreter: {wrong:?}");
 }
+
+/// A device operand always misses the probe, and the interpreter then reads the clock: the
+/// instructions before this one count (as in
+/// `hpet_counter_read_after_other_instructions_sees_the_same_tick`).
+#[test]
+fn a_device_operand_is_read_at_the_right_time() {
+    const HPET_TICK_NS: usize = 70;
+    const NOP: u8 = 0x90;
+    // Each with xmm0, [rbx + 0xf0]. The WebAssembly backend has its own code for pshufd with SIMD
+    // and runs the sha instruction in `helper_whole_vector`.
+    const PSHUFD: &[u8] = &[0x66, 0x0f, 0x70, 0x83, 0xf0, 0, 0, 0, 0xe4];
+    const SHA256MSG1: &[u8] = &[0x0f, 0x38, 0xcc, 0x83, 0xf0, 0, 0, 0];
+    for instruction in [PSHUFD, SHA256MSG1] {
+        for nops in (0..HPET_TICK_NS * 2).step_by(HPET_TICK_NS / 10) {
+            // mov ebx, 0xfed00000; mov dword ptr [rbx + 0x10], 1 (start the counter)
+            let mut code = vec![0xbb, 0x00, 0x00, 0xd0, 0xfe, 0xc7, 0x43, 0x10, 1, 0, 0, 0];
+            code.extend(core::iter::repeat_n(NOP, nops));
+            code.extend(instruction);
+            code.push(HLT);
+            assert_jit_matches_interpreter(&code, sse_setup);
+        }
+    }
+}
