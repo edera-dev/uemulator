@@ -3006,24 +3006,41 @@ impl<'a> Gen<'a> {
         rip: u64,
         stack: bool,
     ) {
-        let slow = self.a.label();
-        let resume = self.a.label();
+        if cfg!(test) {
+            assert!(
+                !self.pending_flags.is_some_and(|pending| pending.reads(dst)),
+                "a load over a register the deferred flag record names"
+            );
+        }
+        let kind = SlowKind::Ld {
+            dst,
+            size,
+            signed,
+            stack,
+        };
+        let (slow, resume) = self.slow_path(kind, insn_index, rip);
         let host = self.probe_operand(address, size, TLB_TAG_READ, slow);
         self.a.ld_ext(dst, host, size, signed);
         self.a.bind(resume);
+    }
+
+    /// Registers a slow path and returns its entry and where it comes back to (bind that where
+    /// the inline code ends). Call it before the first branch to the entry and before the
+    /// instruction writes a register: the write may store the deferred flag record, on the inline
+    /// path only (`flush_flags_reading`), and this is where the slow path learns that it must
+    /// store it too.
+    fn slow_path(&mut self, kind: SlowKind, insn_index: u32, rip: u64) -> (Label, Label) {
+        let slow = self.a.label();
+        let resume = self.a.label();
         self.slows.push(Slow {
             flags: self.pending_flags,
             slow,
             resume,
-            kind: SlowKind::Ld {
-                dst,
-                size,
-                signed,
-                stack,
-            },
+            kind,
             insn_index,
             rip,
         });
+        (slow, resume)
     }
 
     /// Store the low `size` bytes of `VALUE` at `address`, the last thing the instruction does.
@@ -3064,28 +3081,20 @@ impl<'a> Gen<'a> {
         rip: u64,
         push: bool,
     ) {
-        let slow = self.a.label();
-        let resume = self.a.label();
+        let rsp_step = if push { -PUSH_POP_SIZE } else { 0 };
+        let kind = SlowKind::St {
+            size,
+            stack: push,
+            rsp_step,
+            next_rip,
+        };
+        let (slow, resume) = self.slow_path(kind, insn_index, rip);
         let host = self.probe_operand(address, size, TLB_TAG_WRITE, slow);
         self.a.st(host, VALUE, size);
-        let rsp_step = if push { -PUSH_POP_SIZE } else { 0 };
         if push {
             self.move_rsp(rsp_step);
         }
         self.a.bind(resume);
-        self.slows.push(Slow {
-            flags: self.pending_flags,
-            slow,
-            resume,
-            kind: SlowKind::St {
-                size,
-                stack: push,
-                rsp_step,
-                next_rip,
-            },
-            insn_index,
-            rip,
-        });
     }
 
     /// CET: with a shadow stack in use, pushes the return address `return_rip` on it too. The
@@ -3185,19 +3194,10 @@ impl<'a> Gen<'a> {
 
     /// Registers a `SlowKind::ExecAndLeave` fallback and returns its entry.
     fn exec_and_leave(&mut self, insn_index: u32, rip: u64) -> Label {
-        let slow = self.a.label();
-        let resume = self.a.label();
-        self.slows.push(Slow {
-            flags: self.pending_flags,
-            slow,
-            resume,
-            kind: SlowKind::ExecAndLeave {
-                prepaid_insns: self.prepaid_insns,
-            },
-            insn_index,
-            rip,
-        });
-        slow
+        let kind = SlowKind::ExecAndLeave {
+            prepaid_insns: self.prepaid_insns,
+        };
+        self.slow_path(kind, insn_index, rip).0
     }
 
     /// After a helper that may have set `block_exit_requested`: if it did, leave the block.
@@ -4673,19 +4673,10 @@ impl<'a> Gen<'a> {
     /// back to `resume` (bind it where the inline code ends). Nothing of the instruction may be
     /// committed before a branch to the entry: the interpreter starts it over.
     fn exec_fallback(&mut self, insn_index: u32, rip: u64) -> (Label, Label) {
-        let slow = self.a.label();
-        let resume = self.a.label();
-        self.slows.push(Slow {
-            flags: self.pending_flags,
-            slow,
-            resume,
-            kind: SlowKind::Exec {
-                prepaid_insns: self.prepaid_insns,
-            },
-            insn_index,
-            rip,
-        });
-        (slow, resume)
+        let kind = SlowKind::Exec {
+            prepaid_insns: self.prepaid_insns,
+        };
+        self.slow_path(kind, insn_index, rip)
     }
 
     /// div and idiv r/m at 32 and 64 bits: rdx:rax (edx:eax) by r/m, quotient to rax and

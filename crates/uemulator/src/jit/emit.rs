@@ -4075,6 +4075,16 @@ impl<'a> Gen<'a> {
             self.finish_host_address(host);
             return;
         }
+        if cfg!(test)
+            && let Transfer::Load { dst, .. } = transfer
+        {
+            assert!(
+                !self.pending_flags.is_some_and(|pending| pending.reads(dst)),
+                "a load over a register the deferred flag record names"
+            );
+        }
+        // For the slow path, which branches off before the transfer.
+        let flags = self.pending_flags;
         let entry = self.asm.label();
         let resume = self.asm.label();
         let (tag, access) = match transfer {
@@ -4121,7 +4131,7 @@ impl<'a> Gen<'a> {
             extra_claimed: self.extra_is_claimed(),
             insn_index,
             rip,
-            flags: self.pending_flags,
+            flags,
             lanes: self.vector_cache.lanes,
             resume_lanes: self.vector_cache.lanes,
             keeps_nzcv: false,
