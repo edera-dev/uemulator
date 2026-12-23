@@ -23,6 +23,7 @@ pub(crate) const BLOCK_I64: u8 = I64;
 
 /// Opcodes (WebAssembly core spec, "Binary Format: Instructions"), named as in the text format.
 pub(crate) mod op {
+    pub const UNREACHABLE: u8 = 0x00;
     #[cfg(test)]
     pub const NOP: u8 = 0x01;
     pub const BLOCK: u8 = 0x02;
@@ -432,7 +433,7 @@ pub(crate) fn measure_operator(code: &[u8]) -> Option<(usize, bool)> {
     let leb = |at: usize| Some(at + 1 + code[at..].iter().position(|byte| byte & 0x80 == 0)?);
     let counted = !matches!(
         *code.first()?,
-        op::BLOCK | op::LOOP | op::ELSE | op::END | 0x01
+        op::UNREACHABLE | op::BLOCK | op::LOOP | op::ELSE | op::END | 0x01
     );
     let length = match code[0] {
         // `block`, `loop` and `if` with a one-byte block type.

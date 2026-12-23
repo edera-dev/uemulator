@@ -6,7 +6,9 @@
 // The page starts it (main.js): a worker started by the emulator's worker never runs in Chrome,
 // whose thread is busy in `uw_run` from the start. hack/wasm/jit_compiler.mjs runs it under Node.
 
-import { QUEUE, QUEUE_HEADER_WORDS, QUEUE_WRAP, alignRecord } from "./jit_host.js";
+import {
+  BLOCK_STATE, QUEUE, QUEUE_WRAP, TICKET_MASK, TRACKED_MODULES, alignRecord, blockStateIndex, openCompileQueue,
+} from "./jit_host.js";
 
 const RECORD_HEADER_BYTES = 4;
 // Modules kept alive after they are compiled. The cache holds a module only while someone does;
@@ -28,11 +30,19 @@ const NULL_CPU = 0;
 // can see; `baselineSize` fits the 25,000 blocks of an Alpine boot on arm64, nine in ten of them
 // within 19%. A wrong guess is harmless: the block is optimized at once, or somewhat later.
 const TIERING_BUDGET = 13_000_000;
-const BUDGET_LEFT = 3_000_000;
+// Less left makes blocks fast sooner and costs more CPU time on code that never gets hot: with 1
+// million against 3, starting processes took 15% less time and an Alpine boot 20% more cycles, all
+// threads together (docs/plans/13-web.md).
+const BUDGET_LEFT = 1_000_000;
 const baselineSize = (bodySize) => 3.25 * bodySize + 390;
 // Blocks waiting to be warmed up, at most: each keeps its module alive. The newest go first, since
 // the oldest have had the most time to warm up by themselves.
 const MAX_COLD = 4096;
+// Below this many cores nothing is warmed up. Not measured on such a machine: with all but about two
+// of 18 cores kept busy a warm-up still never made anything slower. But it makes a boot take 1.5
+// times the CPU cycles, and with few cores the emulator's thread (one, however many vCPUs the guest
+// has), this one and the engine's own compile threads would share them.
+const MIN_CORES_TO_WARM_UP = 4;
 
 // `(module (import "env" "blocks" (table 1 funcref))
 //    (func (export "run") (param $count i32)
@@ -84,10 +94,50 @@ function bodySizes(bytes) {
   return [];
 }
 
-export function runJitCompiler(buffer) {
-  const header = new Int32Array(buffer, 0, QUEUE_HEADER_WORDS);
-  const ring = new Uint8Array(buffer, QUEUE_HEADER_WORDS * 4);
-  const view = new DataView(buffer, QUEUE_HEADER_WORDS * 4);
+// Whether to warm blocks up on a machine with this many cores.
+export const warmUpPays = (cores) => cores >= MIN_CORES_TO_WARM_UP;
+
+// The compiled blocks that wait to be warmed up, by what the emulator's thread says of them in
+// `blockStates` (jit_host.js, `BLOCK_STATE`). `next` is the ticket the next module will have.
+export function createColdBlocks(blockStates) {
+  // Oldest first.
+  let cold = [];
+  const stateOf = ({ ticket, index }, next) =>
+    ((next - ticket) & TICKET_MASK) <= TRACKED_MODULES
+      ? Atomics.load(blockStates, blockStateIndex(ticket, index))
+      : BLOCK_STATE.RELEASED;
+  return {
+    add(block, size, ticket, index) {
+      cold.push({ block, size, ticket, index });
+    },
+    trim(next) {
+      if (cold.length <= MAX_COLD) return;
+      cold = cold.filter((block) => stateOf(block, next) !== BLOCK_STATE.RELEASED);
+      if (cold.length > MAX_COLD) cold = cold.slice(-MAX_COLD / 2);
+    },
+    // Takes out the newest block the emulator has installed, or returns null, and drops the
+    // released ones it passes. The library has one module out at a time (`MAX_IN_FLIGHT`), so a
+    // block still waiting when a later module is here never was installed: its page was written
+    // first, say.
+    take(next) {
+      const newest = (next - 1) & TICKET_MASK;
+      for (let at = cold.length - 1; at >= 0; at--) {
+        const state = stateOf(cold[at], next);
+        if (state === BLOCK_STATE.WAITING && cold[at].ticket === newest) continue;
+        const [block] = cold.splice(at, 1);
+        if (state === BLOCK_STATE.INSTALLED) return block;
+      }
+      return null;
+    },
+    get length() {
+      return cold.length;
+    },
+  };
+}
+
+export function runJitCompiler(buffer, cores = globalThis.navigator?.hardwareConcurrency ?? 1) {
+  const { header, blockStates, ring, view } = openCompileQueue(buffer);
+  const warmsUp = warmUpPays(cores);
   const imports = {
     env: {
       memory: new WebAssembly.Memory({ initial: 1 }),
@@ -99,20 +149,21 @@ export function runJitCompiler(buffer) {
   const running = new WebAssembly.Table({ initial: 1, element: "anyfunc" });
   const { run } = new WebAssembly.Instance(new WebAssembly.Module(RUNNER), { env: { blocks: running } }).exports;
   const kept = new Array(KEEP_MODULES);
-  // Compiled blocks not warmed up yet, with the sizes of their bodies.
-  const cold = [];
-  let compiled = 0;
+  const cold = createColdBlocks(blockStates);
+  // Also the ticket of the module being compiled.
+  let compiled = Atomics.load(header, QUEUE.FINISHED) & TICKET_MASK;
   let read = Atomics.load(header, QUEUE.READ);
   Atomics.store(header, QUEUE.STARTED, 1);
   for (;;) {
-    const write = Atomics.load(header, QUEUE.WRITE);
-    if (read === write) {
-      const next = cold.pop();
+    // Read before looking for work, so that whatever comes after the look ends the wait.
+    const events = Atomics.load(header, QUEUE.EVENTS);
+    if (read === Atomics.load(header, QUEUE.WRITE)) {
+      const next = cold.take(compiled);
       if (next) {
         running.set(0, next.block);
         run(Math.ceil((TIERING_BUDGET - BUDGET_LEFT) / baselineSize(next.size)));
       } else {
-        Atomics.wait(header, QUEUE.WRITE, write);
+        Atomics.wait(header, QUEUE.EVENTS, events);
       }
       continue;
     }
@@ -132,14 +183,14 @@ export function runJitCompiler(buffer) {
       const sizes = bodySizes(bytes);
       Object.values(instance.exports).forEach((block, index) => {
         block(NULL_CPU);
-        cold.push({ block, size: sizes[index] });
+        if (warmsUp) cold.add(block, sizes[index], compiled, index);
       });
-      if (cold.length > MAX_COLD) cold.splice(0, cold.length - MAX_COLD / 2);
+      cold.trim((compiled + 1) & TICKET_MASK);
       kept[compiled % KEEP_MODULES] = module;
     } catch {
       // The emulator's thread will find out for itself, and interpret these blocks.
     }
-    compiled++;
+    compiled = (compiled + 1) & TICKET_MASK;
     Atomics.add(header, QUEUE.FINISHED, 1);
   }
 }

@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
-import { QUEUE, createCompileQueue, createJitHost } from "../../crates/uemulator-web/www/jit_host.js";
+import { createColdBlocks, warmUpPays } from "../../crates/uemulator-web/www/jit_compiler.js";
+import { QUEUE, createCompileQueue, createJitHost, openCompileQueue } from "../../crates/uemulator-web/www/jit_host.js";
 
 // Where the "machine" keeps its Cpu, with a counter in its second word, and the module's bytes.
 const CPU = 1024;
@@ -65,7 +66,7 @@ test("warming a block up on the worker does not touch the machine running it", a
       const ticket = jit.host.host_jit_submit(MODULE, bytes.length);
       assert.notEqual(ticket, -1);
       while (!jit.host.host_jit_ready(ticket)) await pause(0);
-      assert.equal(jit.host.host_jit_compile(MODULE, bytes.length, SLOTS, 1), 0);
+      assert.equal(jit.host.host_jit_compile(MODULE, bytes.length, SLOTS, 1, ticket), 0);
       slots.push(new Uint32Array(memory.buffer, SLOTS, 1)[0]);
     }
     new Uint8Array(memory.buffer).fill(0);
@@ -101,4 +102,55 @@ test("a module is ready only once the worker has finished it, also when the tick
     Atomics.add(header, QUEUE.FINISHED, 1);
     assert.deepEqual(ready(), [1, 1]);
   }
+});
+
+test("only blocks the machine has installed and not released are warmed up", () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const table = new WebAssembly.Table({ initial: 4, element: "anyfunc" });
+  const jit = createJitHost();
+  jit.attach({ memory, __indirect_function_table: table });
+  const buffer = createCompileQueue();
+  const { header, blockStates } = openCompileQueue(buffer);
+  header[QUEUE.STARTED] = 1;
+  jit.useCompileQueue(buffer);
+  const cold = createColdBlocks(blockStates);
+  const bytes = blockModule(1);
+  new Uint8Array(memory.buffer).set(bytes, MODULE);
+  const submit = (name) => {
+    const ticket = jit.host.host_jit_submit(MODULE, bytes.length);
+    cold.add(name, 1, ticket, 0);
+    header[QUEUE.READ] = header[QUEUE.WRITE];
+    return ticket;
+  };
+  const install = (ticket) => {
+    assert.equal(jit.host.host_jit_compile(MODULE, bytes.length, SLOTS, 1, ticket), 0);
+    return new Uint32Array(memory.buffer, SLOTS, 1)[0];
+  };
+
+  const first = submit("first");
+  assert.equal(cold.take(first + 1), null);
+  assert.equal(cold.length, 1);
+  const events = header[QUEUE.EVENTS];
+  const firstSlot = install(first);
+  assert.notEqual(header[QUEUE.EVENTS], events);
+
+  // Released before its turn, as by a write to its page or by dropping the machine.
+  jit.host.host_jit_release(install(submit("released")));
+  const third = submit("third");
+  assert.equal(cold.take(third + 1).block, "first");
+  // The newest may still be installed, the released one is gone.
+  assert.equal(cold.length, 1);
+  jit.host.host_jit_release(firstSlot);
+  // Never installed, and a later module is out.
+  const last = submit("last");
+  install(last);
+  assert.equal(cold.take(last + 1).block, "last");
+  assert.equal(cold.take(last + 1), null);
+  assert.equal(cold.length, 0);
+});
+
+test("a machine with few cores warms nothing up", () => {
+  assert.equal(warmUpPays(1), false);
+  assert.equal(warmUpPays(2), false);
+  assert.equal(warmUpPays(8), true);
 });

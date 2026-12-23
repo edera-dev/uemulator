@@ -36,13 +36,13 @@ function slotImports(table) {
   return new Proxy({}, { get: (_, name) => (name === "0" ? unboundImport : table.get(Number(name))) });
 }
 
-// The compile queue: a SharedArrayBuffer of `QUEUE_HEADER_WORDS` Int32 words, then a byte ring
-// of modules the worker reads in order. Each record is its length (an Int32) and its bytes,
+// The compile queue: a SharedArrayBuffer of `QUEUE_HEADER_WORDS` Int32 words, the block states
+// (`BLOCK_STATE`) and a byte ring of modules the worker reads in order. Each record is its length (an Int32) and its bytes,
 // padded to 4; a length of `QUEUE_WRAP` sends the reader back to the ring's start. The writer
 // never fills the ring completely (`WRITE == READ` means empty), and a module that does not fit
 // is compiled by the emulator's thread instead.
 export const QUEUE = {
-  // Ring offset where the next record goes; the worker waits on this word.
+  // Ring offset where the next record goes.
   WRITE: 0,
   // Ring offset of the next record the worker reads.
   READ: 1,
@@ -50,8 +50,31 @@ export const QUEUE = {
   STARTED: 2,
   // Modules the worker has finished, in order: ticket t is done once this exceeds t.
   FINISHED: 3,
+  // Goes up, with a wake-up, when the worker may have something to do: a module was queued or
+  // installed. The worker waits on this word.
+  EVENTS: 4,
 };
 export const QUEUE_HEADER_WORDS = 8;
+// What became of each block of the last `TRACKED_MODULES` modules, a byte each (`BLOCK_STATE`) at
+// `blockStateIndex`, between the header and the ring: the worker warms up only blocks the guest can
+// still run. A stale byte costs a warm-up or the lack of one, nothing else.
+export const BLOCK_STATE = { WAITING: 0, INSTALLED: 1, RELEASED: 2 };
+export const TRACKED_MODULES = 4096;
+// At least `MAX_BATCH_BLOCKS` in jit/wasm.rs.
+const BLOCKS_PER_MODULE = 64;
+export const blockStateIndex = (ticket, block) => (ticket % TRACKED_MODULES) * BLOCKS_PER_MODULE + block;
+const BLOCK_STATES_START = QUEUE_HEADER_WORDS * 4;
+const RING_START = BLOCK_STATES_START + TRACKED_MODULES * BLOCKS_PER_MODULE;
+
+// The parts of a queue made by `createCompileQueue`.
+export function openCompileQueue(buffer) {
+  return {
+    header: new Int32Array(buffer, 0, QUEUE_HEADER_WORDS),
+    blockStates: new Uint8Array(buffer, BLOCK_STATES_START, RING_START - BLOCK_STATES_START),
+    ring: new Uint8Array(buffer, RING_START),
+    view: new DataView(buffer, RING_START),
+  };
+}
 export const QUEUE_WRAP = -1;
 const QUEUE_RING_BYTES = 8 << 20;
 const RECORD_HEADER_BYTES = 4;
@@ -59,7 +82,7 @@ const RECORD_HEADER_BYTES = 4;
 // thread then compiles the module itself (or waits for V8 to finish the worker's compile of it)
 // rather than interpret the block indefinitely.
 const READY_TIMEOUT_MS = 250;
-const TICKET_MASK = 0x7fffffff;
+export const TICKET_MASK = 0x7fffffff;
 // When each recent ticket was handed out, by ticket modulo this. The library has at most a few
 // tickets out at a time (`MAX_IN_FLIGHT` in jit/wasm.rs), so older ones are never asked about.
 const SUBMIT_TIMES = 1024;
@@ -67,7 +90,7 @@ const SUBMIT_TIMES = 1024;
 export const alignRecord = (length) => (length + 3) & ~3;
 
 export function createCompileQueue() {
-  return new SharedArrayBuffer(QUEUE_HEADER_WORDS * 4 + QUEUE_RING_BYTES);
+  return new SharedArrayBuffer(RING_START + QUEUE_RING_BYTES);
 }
 
 // Whether a compile worker pays here: V8 shares compiled modules across threads by their bytes.
@@ -114,6 +137,13 @@ export function createJitHost() {
   let queue = null;
   let chaining = true;
   let imports = null;
+  // The ticket and number of each block from a queued module, by its table slot.
+  const queuedBlocks = new Map();
+
+  function wakeWorker() {
+    Atomics.add(queue.header, QUEUE.EVENTS, 1);
+    Atomics.notify(queue.header, QUEUE.EVENTS);
+  }
 
   function allocateSlot(table) {
     if (nextSlot === 0) nextSlot = table.length;
@@ -129,8 +159,8 @@ export function createJitHost() {
     // `ptr`/`len` locate the module's bytes in the emulator's memory; its exports "0" to
     // `count - 1` go into table slots whose numbers are written to `slotsPtr` (u32 each).
     // Returns 0, or -1 if the engine rejected the module (a bug in the generator; the library
-    // then interprets those blocks).
-    host_jit_compile(ptr, len, slotsPtr, count) {
+    // then interprets those blocks). `ticket` is what `host_jit_submit` returned for it, or -1.
+    host_jit_compile(ptr, len, slotsPtr, count, ticket) {
       const { memory, __indirect_function_table: table } = exports;
       try {
         // Copied out: the memory may grow (and move its buffer) before the engine is done with it,
@@ -144,7 +174,12 @@ export function createJitHost() {
           const slot = allocateSlot(table);
           table.set(slot, instance.exports[index]);
           slots[index] = slot;
+          if (queue && ticket !== NO_TICKET) {
+            queuedBlocks.set(slot, { ticket, index });
+            Atomics.store(queue.blockStates, blockStateIndex(ticket, index), BLOCK_STATE.INSTALLED);
+          }
         }
+        if (queue && ticket !== NO_TICKET) wakeWorker();
         return COMPILE_OK;
       } catch (error) {
         host.lastError = error;
@@ -157,6 +192,13 @@ export function createJitHost() {
     host_jit_release(slot) {
       exports.__indirect_function_table.set(slot, null);
       freeSlots.push(slot);
+      const block = queuedBlocks.get(slot);
+      if (!block) return;
+      queuedBlocks.delete(slot);
+      // An older module's bytes are another module's by now.
+      if (((queue.submitted - block.ticket) & TICKET_MASK) <= TRACKED_MODULES) {
+        Atomics.store(queue.blockStates, blockStateIndex(block.ticket, block.index), BLOCK_STATE.RELEASED);
+      }
     },
     host_jit_table_imports_freed() {
       return tableImportsFreed() ? 1 : 0;
@@ -191,10 +233,12 @@ export function createJitHost() {
       queue.view.setInt32(write, len, true);
       queue.ring.set(new Uint8Array(exports.memory.buffer, ptr >>> 0, len), write + RECORD_HEADER_BYTES);
       write = (write + record) % size;
+      const ticket = queue.submitted;
+      const states = blockStateIndex(ticket, 0);
+      queue.blockStates.fill(BLOCK_STATE.WAITING, states, states + BLOCKS_PER_MODULE);
       queue.write = write;
       Atomics.store(queue.header, QUEUE.WRITE, write);
-      Atomics.notify(queue.header, QUEUE.WRITE);
-      const ticket = queue.submitted;
+      wakeWorker();
       queue.submitted = (queue.submitted + 1) & TICKET_MASK;
       queue.submittedAt[ticket % SUBMIT_TIMES] = performance.now();
       return ticket;
@@ -225,14 +269,11 @@ export function createJitHost() {
     // Hand modules to the compile worker reading `buffer` (`createCompileQueue`) from now on.
     useCompileQueue(buffer) {
       if (!buffer || !compileWorkerHelps()) return;
-      const header = new Int32Array(buffer, 0, QUEUE_HEADER_WORDS);
-      const ring = new Uint8Array(buffer, QUEUE_HEADER_WORDS * 4);
+      const parts = openCompileQueue(buffer);
       queue = {
-        header,
-        ring,
-        view: new DataView(buffer, QUEUE_HEADER_WORDS * 4),
-        write: Atomics.load(header, QUEUE.WRITE),
-        submitted: Atomics.load(header, QUEUE.FINISHED),
+        ...parts,
+        write: Atomics.load(parts.header, QUEUE.WRITE),
+        submitted: Atomics.load(parts.header, QUEUE.FINISHED) & TICKET_MASK,
         submittedAt: new Float64Array(SUBMIT_TIMES),
       };
     },

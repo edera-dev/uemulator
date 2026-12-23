@@ -36,7 +36,7 @@ use crate::prelude::*;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use super::blocks::{
     BlockKey, CODE_TAG_MASK, Decoded, JUMP_CACHE_BITS, MAX_INSNS, NO_SECOND_PAGE, PAGE_MASK,
@@ -59,7 +59,15 @@ unsafe extern "C" {
     /// Instantiates the module at `ptr..ptr + len` against the emulator's memory and function
     /// table and puts its exports "0" to `count - 1` in table slots, whose numbers it writes to
     /// `slots`. Returns 0, or -1 if the engine refused the module.
-    fn host_jit_compile(ptr: *const u8, len: usize, slots: *mut u32, count: usize) -> i32;
+    /// `ticket` is the one `host_jit_submit` returned for the module, or -1: the compile worker
+    /// warms up only blocks installed here and not released since.
+    fn host_jit_compile(
+        ptr: *const u8,
+        len: usize,
+        slots: *mut u32,
+        count: usize,
+        ticket: i32,
+    ) -> i32;
     /// Gives a slot back; the host empties it so the engine can free the instance.
     fn host_jit_release(slot: i32);
     /// Nonzero if blocks may chain through the tail-calling stubs. An engine that cannot compile
@@ -163,17 +171,26 @@ fn block_pages(key: BlockKey) -> impl Iterator<Item = u64> {
         .chain((second_page != NO_SECOND_PAGE).then_some(second_page >> PAGE_SHIFT))
 }
 
-/// The table slots of `module`'s `count` functions, or `None` if the engine refused it.
-fn compile_functions(module: &[u8], count: usize) -> Option<Vec<u32>> {
+/// The table slots of `module`'s `count` functions, or `None` if the engine refused it. `ticket` is
+/// the compile worker's, if it had the module.
+fn compile_functions(module: &[u8], count: usize, ticket: Option<u32>) -> Option<Vec<u32>> {
+    const NO_TICKET: i32 = -1;
     let mut slots = vec![0u32; count];
     // SAFETY: the host only reads the bytes and writes `count` slots during the call.
-    let status =
-        unsafe { host_jit_compile(module.as_ptr(), module.len(), slots.as_mut_ptr(), count) };
+    let status = unsafe {
+        host_jit_compile(
+            module.as_ptr(),
+            module.len(),
+            slots.as_mut_ptr(),
+            count,
+            ticket.map_or(NO_TICKET, |ticket| ticket as i32),
+        )
+    };
     (status == 0).then_some(slots)
 }
 
 fn compile_module(module: &[u8]) -> Option<u32> {
-    compile_functions(module, 1).map(|slots| slots[0])
+    compile_functions(module, 1, None).map(|slots| slots[0])
 }
 
 fn release_slot(slot: u32) {
@@ -256,7 +273,7 @@ fn addrs(shared: &SharedJit) -> Addrs {
         chain_link: shared.chain_link_slot,
         valid: shared.valid.as_ptr() as usize as u32,
         simd: shared.simd,
-        warmable: shared.warmable,
+        warmable: shared.warmable.load(Ordering::Relaxed),
         crc32c_tables: crate::cpu::crc32c_tables().as_ptr() as usize as u32,
     }
 }
@@ -395,7 +412,7 @@ struct Pending {
 
 /// One module handed to the compile worker: the blocks' functions in order, exported as "0", "1"...
 struct Batch {
-    ticket: u32,
+    ticket: Option<u32>,
     module: Vec<u8>,
     blocks: Vec<PendingBlock>,
 }
@@ -446,7 +463,7 @@ struct SharedJit {
     simd: bool,
     /// Blocks get the way through that the compile worker warms them up by
     /// (`Code::enter_unless_warming`). Without a worker it would only cost every block a branch.
-    warmable: bool,
+    warmable: AtomicBool,
     /// Counts `invalidate_page` calls: a translation decodes outside the lock, so it compares this
     /// before and after to see a write to a page it read (see `native.rs`).
     invalidations: AtomicU64,
@@ -880,7 +897,7 @@ impl State {
     /// module did not fit: the caller flushes the cache, which also drops it.
     fn pump(&mut self, shared: &SharedJit, waiting: Option<u64>) -> bool {
         while let Some(batch) = self.in_flight.front() {
-            if !shared.ready(batch.ticket) {
+            if batch.ticket.is_some_and(|ticket| !shared.ready(ticket)) {
                 break;
             }
             let batch = self.in_flight.pop_front().unwrap();
@@ -903,7 +920,7 @@ impl State {
                             &shared.calls,
                         );
                         Batch {
-                            ticket: 0,
+                            ticket: None,
                             module,
                             blocks: vec![block],
                         }
@@ -922,7 +939,7 @@ impl State {
             let functions: Vec<_> = blocks.iter().map(|b| b.compiled.function()).collect();
             let module = wasm_encode::module_of_functions(&functions, &shared.calls);
             let batch = Batch {
-                ticket: 0,
+                ticket: None,
                 module,
                 blocks,
             };
@@ -932,7 +949,10 @@ impl State {
                     shared
                         .compile_threshold
                         .fetch_min(COMPILE_THRESHOLD_WITH_WORKER, Ordering::Relaxed);
-                    self.in_flight.push_back(Batch { ticket, ..batch });
+                    self.in_flight.push_back(Batch {
+                        ticket: Some(ticket),
+                        ..batch
+                    });
                 }
                 None => {
                     if !self.install_batch(shared, batch) {
@@ -949,7 +969,11 @@ impl State {
     /// longer pending, so they are translated again once they get hot: the caller makes room,
     /// which need not flush (and so forget them) any more than the module comes back.
     fn install_batch(&mut self, shared: &SharedJit, batch: Batch) -> bool {
-        let Batch { module, blocks, .. } = batch;
+        let Batch {
+            ticket,
+            module,
+            blocks,
+        } = batch;
         let (live, live_bytes) = blocks
             .iter()
             .filter(|b| self.is_pending(b))
@@ -969,7 +993,7 @@ impl State {
             self.stats.abandoned += blocks.len() as u64;
             return false;
         }
-        let Some(slots) = compile_functions(&module, blocks.len()) else {
+        let Some(slots) = compile_functions(&module, blocks.len(), ticket) else {
             // A bug in the generator: these blocks stay interpreted.
             for block in &blocks {
                 if !self.is_pending(block) {
@@ -1128,7 +1152,7 @@ impl Jit {
             simd: probe_simd(),
             // Always in tests, so that the corpus runs blocks as V8 gets them.
             // SAFETY: returns a plain integer.
-            warmable: cfg!(test) || unsafe { host_jit_compile_worker() } != 0,
+            warmable: AtomicBool::new(unsafe { host_jit_compile_worker() } != 0),
             invalidations: AtomicU64::new(0),
             out: Box::new(AtomicU64::new(0)),
             block_calls: AtomicU64::new(0),
@@ -1216,6 +1240,12 @@ impl Jit {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_compile_threshold(&self, runs: u32) {
         self.shared.compile_threshold.store(runs, Ordering::Relaxed);
+    }
+
+    /// Generates blocks as for a host with a compile worker, or without one.
+    #[cfg(test)]
+    pub fn set_warmable(&self, warmable: bool) {
+        self.shared.warmable.store(warmable, Ordering::Relaxed);
     }
 
     /// The native knob that keeps aarch64 on exclusive loops instead of LSE atomics; the
@@ -1952,6 +1982,22 @@ mod tests {
         assert_eq!(stats.inlined, stats.total - 2);
     }
 
+    /// The way out for the compile worker is a second shape of every block; the test host has no
+    /// worker, so the rest of the tests run the shape without it.
+    #[test]
+    fn a_loop_runs_compiled_with_and_without_a_way_out_for_the_compile_worker() {
+        for warmable in [false, true] {
+            let mut harness = Harness::new(&COUNTDOWN_LOOP);
+            assert!(harness.enable_jit());
+            harness.cpu.jit.as_ref().unwrap().set_warmable(warmable);
+            assert_eq!(harness.run(10_000), Stop::Halted);
+            assert_eq!(harness.cpu.gpr[1], 0);
+            let stats = harness.cpu.jit.as_ref().unwrap().stats();
+            assert_eq!(stats.compile_failures, 0, "{warmable} {stats:?}");
+            assert_eq!(stats.cold_steps, 0, "{warmable} {stats:?}");
+        }
+    }
+
     #[test]
     fn cold_blocks_are_interpreted_until_they_run_often_enough() {
         let mut harness = Harness::new(&COUNTDOWN_LOOP);
@@ -2284,6 +2330,7 @@ mod tests {
         const RUNS: usize = 5000;
         let mut harness = Harness::new(&PATCH_THEN_JUMP);
         assert!(harness.enable_jit());
+        harness.cpu.jit.as_ref().unwrap().set_warmable(true);
         harness.run(100);
         let jit = harness.cpu.jit.as_ref().unwrap().sibling();
         let state = |harness: &Harness| {
@@ -2313,7 +2360,7 @@ mod tests {
             .collect();
         assert!(slots.len() >= 2, "blocks to warm up: {}", slots.len());
         for slot in slots {
-            // SAFETY: the slot holds a live block, and `warmable` is on in tests.
+            // SAFETY: the slot holds a live block, and `warmable` is on.
             let block: extern "C" fn(*mut Cpu) -> u64 =
                 unsafe { core::mem::transmute(slot as usize) };
             for _ in 0..RUNS {

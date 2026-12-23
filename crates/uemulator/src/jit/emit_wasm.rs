@@ -936,6 +936,9 @@ impl<'a> Gen<'a> {
     fn finish(&mut self) {
         if self.self_loop.is_some() {
             self.end();
+            // Never reached, but to the validator the end of a loop without a result is, and the
+            // function owes an i64 there.
+            self.c.op(op::UNREACHABLE);
         }
         self.end();
     }

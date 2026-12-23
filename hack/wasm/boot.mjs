@@ -169,9 +169,9 @@ function report() {
 
 const host = {
   ...jit.host,
-  host_jit_compile(ptr, len, slots, count) {
+  host_jit_compile(...module) {
     const before = performance.now();
-    const status = jit.host.host_jit_compile(ptr, len, slots, count);
+    const status = jit.host.host_jit_compile(...module);
     compileMs += performance.now() - before;
     compiled++;
     if (status < 0) console.error("jit: module refused:", jit.host.lastError);
