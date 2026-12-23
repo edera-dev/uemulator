@@ -38,7 +38,7 @@ use super::blocks::{self, RegionPlan, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLE
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
-    Dst, Lower, Lowering, NarrowMultiply, Product, Src,
+    Dst, Lower, Lowering, NarrowMultiply, Product, Src, has_segment_base,
 };
 use super::recorder::Role;
 use super::transitions::{self, ExitSource, Transition};
@@ -68,8 +68,8 @@ use crate::cpu::flags::{
 };
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{
-    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_FS, SEG_GS,
-    SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
+    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_GS, SEG_PRESENT, Seg,
+    TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
 // Offsets into `Cpu` baked into generated code; see the same list in `emit_x64.rs`. They come from
@@ -465,10 +465,6 @@ struct Fused {
 
 fn opcode_register(insn: &Insn) -> u8 {
     (insn.op as u8 & OPCODE_REG_MASK) | ((insn.rex & GUEST_REX_B) << REX_B_REG_SHIFT)
-}
-
-fn has_fs_gs_override(insn: &Insn) -> bool {
-    matches!(insn.seg as usize, SEG_FS | SEG_GS)
 }
 
 fn register_offset(reg: u8, high: bool) -> u32 {
@@ -3861,7 +3857,7 @@ impl<'a> Gen<'a> {
             return;
         }
         // In 64-bit mode only the FS and GS bases apply; other overrides are ignored.
-        if has_fs_gs_override(insn) {
+        if has_segment_base(insn) {
             self.c
                 .local_get(CPU)
                 .mem(op::I64_LOAD, SEG_BASE + SEG_SIZE * insn.seg as u32)
@@ -3879,7 +3875,7 @@ impl<'a> Gen<'a> {
     /// `compile` opened around it (`segment_exit`), so it must come before anything of the
     /// instruction is committed.
     fn legacy_segment(&mut self, insn: &Insn) {
-        if !has_fs_gs_override(insn) {
+        if !has_segment_base(insn) {
             return;
         }
         let exit = self
@@ -7687,7 +7683,7 @@ impl<'a> Gen<'a> {
     /// the fallback path never computed them.
     fn lower_inline(&mut self, index: usize, rip: u64, next: u64) -> bool {
         self.current = (index, rip);
-        if !(self.legacy32 && has_fs_gs_override(&self.insns[index])) {
+        if !(self.legacy32 && has_segment_base(&self.insns[index])) {
             return self.try_inline(index, rip, next);
         }
         self.c.begin_block();
@@ -8448,7 +8444,7 @@ impl<'a> Gen<'a> {
             // lea; `ea` would add a segment base, which lea must not
             0x8d if wide && is_mem => {
                 // a 32-bit one adds no base (`ea`)
-                if has_fs_gs_override(&insn) && !self.legacy32 {
+                if has_segment_base(&insn) && !self.legacy32 {
                     return false;
                 }
                 self.ea(&insn, next);

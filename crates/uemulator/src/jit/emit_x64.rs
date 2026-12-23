@@ -1,7 +1,8 @@
 //! x86-64 block generator. Mirrors `emit.rs` (read its module docs for the exit protocol and the
 //! lazy flags); the guest flags map straight onto host flags, so a conditional jump, setcc or
 //! cmovcc right after an inlined add/sub/logic/inc/dec/neg tests them directly (`Gen::live`).
-//! Anything that clobbers host flags (TLB probes, helper calls) ends that window; then the condition comes from the lazy flags via `helper_cond`.
+//! Anything that clobbers host flags (TLB probes, helper calls) ends that window; then the
+//! condition comes from the lazy flags via `helper_cond`.
 //!
 //! Instructions without an inline lowering call `helper_exec` (the interpreter). Every way out of a
 //! block jumps to a shared stub in `arch_x64::prologue`: `exit_ok` with rax = `retired <<
@@ -32,7 +33,7 @@ use super::blocks::{self, RegionPlan};
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
-    Dst, Lower, Lowering, NarrowMultiply, Product, Src,
+    Dst, Lower, Lowering, NarrowMultiply, Product, Src, has_segment_base,
 };
 use super::native::{LinkEntry, LinkSite, ResolveTarget};
 use super::probe_groups::{self, AddressKey, GuestAddress};
@@ -60,7 +61,7 @@ use crate::cpu::flags::{
 use crate::cpu::sys::{CR8_MASK, CR8_TPR_SHIFT};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{
-    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, SEG_FS, SEG_GS, Seg, TLB_ENTRIES_PER_MODE,
+    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, SEG_GS, Seg, TLB_ENTRIES_PER_MODE,
     TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
@@ -1428,10 +1429,6 @@ fn opcode_register(insn: &Insn) -> u8 {
     (insn.op as u8 & OPCODE_REG_MASK) | ((insn.rex & GUEST_REX_B) << REX_B_REG_SHIFT)
 }
 
-fn has_fs_gs_override(insn: &Insn) -> bool {
-    matches!(insn.seg as usize, SEG_FS | SEG_GS)
-}
-
 /// The frame slot of translation `slot` (`Translation`).
 fn translation_slot(slot: usize) -> Mem {
     mem(RSP, TRANSLATION_SLOTS + 8 * slot as i32)
@@ -2199,7 +2196,7 @@ impl<'a> Gen<'a> {
             self.a.mov_imm(ADDR, insn.disp as u64);
         }
         // In 64-bit mode only the FS and GS bases apply; other overrides are ignored.
-        if has_fs_gs_override(insn) {
+        if has_segment_base(insn) {
             self.a
                 .ld(SCRATCH_A, mem(CPU, SEG_BASE + SEG_SIZE * insn.seg as i32));
             self.a.lea(ADDR, mem_idx(ADDR, SCRATCH_A, 0, 0));
@@ -2753,8 +2750,8 @@ impl<'a> Gen<'a> {
         mem_idx(address.register, ADDEND, 0, address.displacement)
     }
 
-    /// `tlb_probe` of the address in `ADDR` that makes it the host pointer. For lowerings that need `SCRATCH_A` or
-    /// every register they can get, and have an `exec_fallback` for `slow`: the guest address is
+    /// `tlb_probe` of the address in `ADDR` that makes it the host pointer. For lowerings that
+    /// need `SCRATCH_A` or every register they can get, and have an `exec_fallback` for `slow`: the guest address is
     /// gone afterwards. The host pointer has the guest address's offset in its page.
     fn host_probe(&mut self, size: u8, kind: i32, slow: Label) {
         let outer = self.a.enter_role(Role::Probe);
@@ -4131,9 +4128,8 @@ impl<'a> Gen<'a> {
     /// other vCPU wrote the location in between. The loop is what leaves the new value in a
     /// register for the lazy flag record, which the host's `lock add` and friends would not. A
     /// misaligned operand (a split lock, which raises #DB under DEBUGCTL.BLD, as Linux sets it)
-    /// and a TLB miss go to the interpreter, which does the locked access its own way. Returns
-    /// true: it always stores.
-    fn memory_rmw(&mut self, insn: &Insn, op: RmwOp, next: u64, insn_index: u32, rip: u64) -> bool {
+    /// and a TLB miss go to the interpreter, which does the locked access its own way.
+    fn memory_rmw(&mut self, insn: &Insn, op: RmwOp, next: u64, insn_index: u32, rip: u64) {
         let size = rmw_operand_size(insn);
         let is64 = size == 8;
         let (named, named_high) = Self::named_register(insn, insn.reg, size);
@@ -4249,7 +4245,6 @@ impl<'a> Gen<'a> {
         self.a.bind(resume);
         // The interpreter fallback joins here with the host flags clobbered.
         self.live = false;
-        true
     }
 
     /// Replaces CF in `Cpu::eflags` (already materialized) with `carry`, 0 or 1. Uses `flags`.
@@ -4478,7 +4473,7 @@ impl<'a> Gen<'a> {
     /// misaligned operand (#GP) and a TLB miss go to the interpreter. The host instruction
     /// takes the new low half in rbx, which is `CPU`: the pointer waits in `SCRATCH_D` meanwhile,
     /// and nothing between the two moves may use `CPU`.
-    fn cmpxchg16b(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) -> bool {
+    fn cmpxchg16b(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
         const _: () = assert!(CPU == RBX);
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         let (host, zero, flags) = (SCRATCH_B, SCRATCH_C, VALUE);
@@ -4510,7 +4505,6 @@ impl<'a> Gen<'a> {
         self.a.st(mem(CPU, EFLAGS), flags, 8);
         self.a.bind(resume);
         self.live = false;
-        true
     }
 
     /// Registers an out-of-line fallback that runs the instruction in the interpreter and comes
@@ -4829,8 +4823,8 @@ impl<'a> Gen<'a> {
     /// movd/movq xmm, r/m (`to_vector`: the low 32 or 64 bits, the rest of the 128 cleared and
     /// anything above left alone, as legacy SSE does) or r/m, xmm. A memory operand is one
     /// naturally sized access through the TLB probe; a miss (and the SSE gate failing) runs the
-    /// instruction in the interpreter. Returns whether it stores to memory.
-    fn movd(&mut self, insn: &Insn, to_vector: bool, next: u64, insn_index: u32, rip: u64) -> bool {
+    /// instruction in the interpreter.
+    fn movd(&mut self, insn: &Insn, to_vector: bool, next: u64, insn_index: u32, rip: u64) {
         let size: u8 = if insn.opsize == 8 { 8 } else { 4 };
         let (slow, resume) = self.sse_entry(insn_index, rip);
         let xmm = XMM + XMM_SIZE * insn.reg as i32;
@@ -4866,7 +4860,6 @@ impl<'a> Gen<'a> {
         }
         self.a.bind(resume);
         self.live = false;
-        memory && !to_vector
     }
 
     /// bzhi: ModRM.reg = r/m with the bits from index (vvvv bits 7:0) up cleared; an index at or
@@ -5549,7 +5542,6 @@ impl<'a> Gen<'a> {
         let plain = addressing_ok && !insn.lock;
         // A 66 prefix alone: a 16-bit operation (REX.W would have made it 64-bit).
         let word = plain && insn.p66 && osz == 2;
-        let mut store = false;
         match insn.op {
             // rep movs and rep stos, forward and within a page
             0xa4 | 0xa5 | 0xaa | 0xab if inline_rep_string(&insn) => {
@@ -5570,7 +5562,7 @@ impl<'a> Gen<'a> {
                 }) =>
             {
                 let op = Self::memory_rmw_op(&insn).unwrap();
-                store = self.memory_rmw(&insn, op, next, insn_index, rip);
+                self.memory_rmw(&insn, op, next, insn_index, rip);
             }
             // mov r/m, sreg: the selector, into a register at the operand size (zero-extended at
             // 32 and 64 bits, merged at 16) or 2 bytes of memory
@@ -5641,7 +5633,7 @@ impl<'a> Gen<'a> {
             }
             // cmpxchg16b m128 (REX.W 0f c7 /1), with or without LOCK
             0x1c7 if is_mem && insn.reg & 7 == 1 && osz == 8 && !insn.addr32 => {
-                store = self.cmpxchg16b(&insn, next, insn_index, rip);
+                self.cmpxchg16b(&insn, next, insn_index, rip);
             }
             // add/or/adc/sbb/and/sub/xor/cmp and test (`Lowering::Alu`), 8- and
             // 16-bit mul and imul (`Lowering::NarrowMultiply`)
@@ -6052,7 +6044,7 @@ impl<'a> Gen<'a> {
             }
             // lea; `ea` would add a segment base, which lea must not
             0x8d if wide && is_mem => {
-                if has_fs_gs_override(&insn) {
+                if has_segment_base(&insn) {
                     return false;
                 }
                 self.ea(&insn, next);
@@ -6174,7 +6166,7 @@ impl<'a> Gen<'a> {
             MOVD_TO_VECTOR | MOVD_FROM_VECTOR
                 if plain && !insn.vex && !insn.evex && insn.p66 && insn.rep == 0 =>
             {
-                store = self.movd(&insn, insn.op == MOVD_TO_VECTOR, next, insn_index, rip);
+                self.movd(&insn, insn.op == MOVD_TO_VECTOR, next, insn_index, rip);
             }
             // push r64. The register is read before rsp moves, so `push rsp` pushes the old value.
             0x50..=0x57 if !insn.p66 => {
@@ -6277,12 +6269,12 @@ impl<'a> Gen<'a> {
                 if plain && vector_move(&insn).is_some() =>
             {
                 let form = vector_move(&insn).unwrap();
-                store = self.vector_move(&insn, form, next, insn_index, rip);
+                self.vector_move(&insn, form, next, insn_index, rip);
             }
             // MMX moves, lane arithmetic, punpckl* and pshufw (`MmxForm`)
             _ if plain && mmx_form(&insn).is_some_and(|form| self.mmx_form_supported(form)) => {
                 let form = mmx_form(&insn).unwrap();
-                store = self.mmx(&insn, form, next, insn_index, rip);
+                self.mmx(&insn, form, next, insn_index, rip);
             }
             // pxor/por/pand/pandn, pcmpeq*, pminub/pmaxub, padd*, psub*, pmovmskb (66 prefix)
             0x1d4
@@ -6301,7 +6293,7 @@ impl<'a> Gen<'a> {
                         .is_some_and(|form| form.op != VectorOp::MoveMask || !is_mem) =>
             {
                 let form = vector_alu(&insn).unwrap();
-                store = self.vector_alu(&insn, form, next, insn_index, rip);
+                self.vector_alu(&insn, form, next, insn_index, rip);
             }
             // psrlq/psllq/psrldq/pslldq xmm, imm8 (66 0f 73 /2 /6 /3 /7)
             PSHIFT_QUADWORD_IMMEDIATE if plain => {
@@ -6312,12 +6304,12 @@ impl<'a> Gen<'a> {
             }
             // movq xmm/m64, xmm (66 0f d6)
             MOVQ_STORE if plain && is_movq_store(&insn) => {
-                store = self.movq_store(&insn, next, insn_index, rip);
+                self.movq_store(&insn, next, insn_index, rip);
             }
             // movss/movsd, movlps/movlpd, movhps/movhpd and movq xmm, xmm/m64 (`partial_move`)
             _ if plain && partial_move(&insn).is_some() => {
                 let form = partial_move(&insn).unwrap();
-                store = self.partial_move(&insn, form, next, insn_index, rip);
+                self.partial_move(&insn, form, next, insn_index, rip);
             }
             // movmskps/movmskpd (`float_move_mask`)
             _ if plain && float_move_mask_form(&insn).is_some() => {
@@ -6332,7 +6324,7 @@ impl<'a> Gen<'a> {
                 }) =>
             {
                 let form = insert_extract_form(&insn).unwrap();
-                store = self.insert_extract(&insn, form, next, insn_index, rip);
+                self.insert_extract(&insn, form, next, insn_index, rip);
             }
             // pmovzx/pmovsx in every encoding (`extend`), on SSE4.1's
             _ if plain
@@ -6369,7 +6361,7 @@ impl<'a> Gen<'a> {
                     .is_some_and(|form| self.lane_form_supported(&form.form)) =>
             {
                 let form = evex_broadcast_form(&insn).unwrap();
-                store = self.evex(
+                self.evex(
                     &insn,
                     form.form,
                     Some(form.element_log2),
@@ -6413,7 +6405,7 @@ impl<'a> Gen<'a> {
                 && legacy_form(&insn).is_some_and(|form| self.lane_form_supported(&form)) =>
             {
                 let form = legacy_form(&insn).unwrap();
-                store = self.evex(&insn, form, None, next, insn_index, rip);
+                self.evex(&insn, form, None, next, insn_index, rip);
             }
             // AES-NI and PCLMULQDQ in every encoding, where the host has them (`crypto`)
             _ if plain && crypto_form(&insn).is_some_and(|form| self.crypto_supported(form)) => {
@@ -6423,7 +6415,7 @@ impl<'a> Gen<'a> {
             // `vector_alu` leaves, pshuflw/pshufhw, pblendw, movhlps/movlhps: see `whole_vector`
             _ if plain && whole_vector(&insn).is_some() => {
                 let form = whole_vector(&insn).unwrap();
-                store = self.whole_vector(&insn, form, next, insn_index, rip);
+                self.whole_vector(&insn, form, next, insn_index, rip);
             }
             // vextracti128 and its kin between registers (`lane_extract_form`)
             _ if plain && lane_extract_form(&insn).is_some() => {
@@ -6440,12 +6432,9 @@ impl<'a> Gen<'a> {
                 if is_mem && !plain || !self.lane_form_supported(&form) {
                     return false;
                 }
-                store = self.evex(&insn, form, None, next, insn_index, rip);
+                self.evex(&insn, form, None, next, insn_index, rip);
             }
             _ => return false,
-        }
-        if store {
-            self.smc_check(insn_index, next);
         }
         self.inlined += 1;
         true
@@ -8048,7 +8037,7 @@ impl<'a> Gen<'a> {
     /// vector inside the page the TLB vouches for, which cannot fault, so the elements the mask
     /// drops are read and discarded. With `broadcast` (`vector::evex_broadcast_form`) the memory
     /// operand is one element of `1 << broadcast` bytes, which `broadcast_memory` repeats over a
-    /// whole vector first. Returns whether the instruction stores to memory.
+    /// whole vector first.
     fn evex(
         &mut self,
         insn: &Insn,
@@ -8057,7 +8046,7 @@ impl<'a> Gen<'a> {
         next: u64,
         insn_index: u32,
         rip: u64,
-    ) -> bool {
+    ) {
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         // From here on the operand is a whole vector, wherever the code below reads it.
         let element_bytes = form.memory_bytes;
@@ -8080,7 +8069,6 @@ impl<'a> Gen<'a> {
         let lanes = form.bytes / XMM_SIZE as u32;
         let lane_offset = |register: u8, lane: u32| vector_lane_offset(register, lane) as i32;
         let lane_in_memory = |lane: u32| mem(ADDR, (lane * XMM_SIZE as u32) as i32);
-        let mut store = false;
         let writes_vector = matches!(
             form.kind,
             EvexKind::Alu { .. }
@@ -8195,7 +8183,6 @@ impl<'a> Gen<'a> {
                         let source = self.lane_source(lane_offset(insn.reg, lane));
                         self.a.xmm_st(lane_in_memory(lane), source);
                     }
-                    store = true;
                 }
             }
             EvexKind::Alu { .. }
@@ -8286,22 +8273,13 @@ impl<'a> Gen<'a> {
         }
         self.a.bind(resume);
         self.live = false;
-        store
     }
 
     /// A 128-bit whole-register move (`VectorMove`). The fast path needs the memory operand
     /// inside one page and, for the aligned forms, 16-byte aligned; anything else, and the SSE
     /// gate (#UD/#NM) failing, runs the instruction in the interpreter so faults and the
-    /// partial-store rules (`Cpu::write128` probes both pages first) stay in one place. Returns
-    /// whether the instruction stores to memory (the caller then polls for self-modifying code).
-    fn vector_move(
-        &mut self,
-        insn: &Insn,
-        form: VectorMove,
-        next: u64,
-        insn_index: u32,
-        rip: u64,
-    ) -> bool {
+    /// partial-store rules (`Cpu::write128` probes both pages first) stay in one place.
+    fn vector_move(&mut self, insn: &Insn, form: VectorMove, next: u64, insn_index: u32, rip: u64) {
         let (slow, resume) = self.sse_entry(insn_index, rip);
         let xmm = |reg: u8| XMM + XMM_SIZE * reg as i32;
         if insn.md == MODRM_MOD_REGISTER {
@@ -8314,7 +8292,7 @@ impl<'a> Gen<'a> {
             self.store_lane(HOST_XMM_DST, xmm(to));
             self.a.bind(resume);
             self.live = false;
-            return false;
+            return;
         }
         let register = xmm(insn.reg);
         let alignment = if form.aligned { VECTOR_ALIGNMENT } else { 1 };
@@ -8333,21 +8311,13 @@ impl<'a> Gen<'a> {
         }
         self.a.bind(resume);
         self.live = false;
-        !form.load
     }
 
     /// A lane-wise integer vector instruction (`VectorAlu`) on xmm registers, the source being a
     /// register or a 16-byte aligned memory operand (misaligned, page-crossing and gate failures
     /// run in the interpreter, as for `vector_move`). Register operands come from the vector
     /// cache (`VectorCache`).
-    fn vector_alu(
-        &mut self,
-        insn: &Insn,
-        form: VectorAlu,
-        next: u64,
-        insn_index: u32,
-        rip: u64,
-    ) -> bool {
+    fn vector_alu(&mut self, insn: &Insn, form: VectorAlu, next: u64, insn_index: u32, rip: u64) {
         let (slow, resume) = self.sse_entry(insn_index, rip);
         let xmm = |reg: u8| XMM + XMM_SIZE * reg as i32;
         if form.op == VectorOp::MoveMask {
@@ -8356,7 +8326,7 @@ impl<'a> Gen<'a> {
             self.write_reg(insn.reg, false, 4, VALUE);
             self.a.bind(resume);
             self.live = false;
-            return false;
+            return;
         }
         self.load_lane(HOST_XMM_DST, xmm(insn.reg));
         let source = if insn.md == MODRM_MOD_REGISTER {
@@ -8374,7 +8344,6 @@ impl<'a> Gen<'a> {
         self.store_lane(HOST_XMM_DST, xmm(insn.reg));
         self.a.bind(resume);
         self.live = false;
-        false
     }
 
     /// psrlq/psllq/psrldq/pslldq of xmm `rm` by an immediate (`vector_shift`): the host's own SSE2
@@ -8392,8 +8361,8 @@ impl<'a> Gen<'a> {
 
     /// movq xmm/m64, xmm (`is_movq_store`): the low quadword of xmm `reg` to memory inside one
     /// page (no alignment rule; a miss or a page crossing runs in the interpreter), or to xmm `rm`
-    /// with its high quadword cleared. Returns whether it stores to memory.
-    fn movq_store(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) -> bool {
+    /// with its high quadword cleared.
+    fn movq_store(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
         const QUADWORD_BYTES: u8 = 8;
         let (slow, resume) = self.sse_entry(insn_index, rip);
         let xmm = |reg: u8| XMM + XMM_SIZE * reg as i32;
@@ -8414,7 +8383,6 @@ impl<'a> Gen<'a> {
         self.uses_vector_cache = true;
         self.a.bind(resume);
         self.live = false;
-        memory
     }
 
     /// Whether the host has the instruction of an `MmxForm`'s lane operation: SSE2 has all of
@@ -8432,8 +8400,8 @@ impl<'a> Gen<'a> {
     /// An `MmxForm`, as in `emit.rs`: the mm register is the low 8 bytes of a `Cpu::st` entry,
     /// values go through general registers and, for the lane forms, host xmm0 and xmm1 on the
     /// low quadword (the vector cache holds xmm registers only and stays). A memory operand
-    /// takes the TLB probe at any alignment. Returns whether it stores to memory.
-    fn mmx(&mut self, insn: &Insn, form: MmxForm, next: u64, insn_index: u32, rip: u64) -> bool {
+    /// takes the TLB probe at any alignment.
+    fn mmx(&mut self, insn: &Insn, form: MmxForm, next: u64, insn_index: u32, rip: u64) {
         const MMX_REGISTER_MASK: u8 = 7;
         const X87_REGISTER_BYTES: i32 = 10;
         const QUADWORD_BYTES: i32 = 8;
@@ -8527,12 +8495,11 @@ impl<'a> Gen<'a> {
         self.uses_vector_cache = true;
         self.a.bind(resume);
         self.live = false;
-        stores
     }
 
     /// A `PartialMove`: 4 or 8 bytes between part of an xmm register and memory (one access
     /// through the TLB probe, at any alignment that stays in the page) or another xmm register,
-    /// behind the SSE gate. Returns whether it stores to memory.
+    /// behind the SSE gate.
     fn partial_move(
         &mut self,
         insn: &Insn,
@@ -8540,7 +8507,7 @@ impl<'a> Gen<'a> {
         next: u64,
         insn_index: u32,
         rip: u64,
-    ) -> bool {
+    ) {
         let (slow, resume) = self.sse_entry(insn_index, rip);
         let xmm = |reg: u8| XMM + XMM_SIZE * reg as i32;
         let memory = insn.md != MODRM_MOD_REGISTER;
@@ -8602,7 +8569,6 @@ impl<'a> Gen<'a> {
         self.uses_vector_cache = true;
         self.a.bind(resume);
         self.live = false;
-        memory && form.from_register
     }
 
     /// A `WholeVector` instruction (the SHA extensions, pshufd, palignr, pshufb and the rest of
@@ -8618,7 +8584,7 @@ impl<'a> Gen<'a> {
         next: u64,
         insn_index: u32,
         rip: u64,
-    ) -> bool {
+    ) {
         let (slow, resume) = self.sse_entry(insn_index, rip);
         let xmm = |reg: u8| XMM + XMM_SIZE * reg as i32;
         let half = XMM_SIZE / 2;
@@ -8702,7 +8668,6 @@ impl<'a> Gen<'a> {
         self.a.bind(resume);
         // The probe, and the call when there is one, clobbered the host flags.
         self.live = false;
-        false
     }
 
     /// Whether the host has `op` as an instruction of its own: SSSE3 for palignr and pshufb,
@@ -8732,7 +8697,8 @@ impl<'a> Gen<'a> {
     /// The memory operand of an EVEX.b instruction: the element of `1 << element_log2` bytes
     /// (dwords or quadwords) at the operand's address, its disp8 scaled by the element,
     /// repeated over the `bytes` of a whole vector at `BROADCAST_SLOT`, with `ADDR`
-    /// left pointing there so that what follows reads an ordinary vector operand. Reads the guest's memory once, as the guest does.
+    /// left pointing there so that what follows reads an ordinary vector operand. Reads the
+    /// guest's memory once, as the guest does.
     fn broadcast_memory(
         &mut self,
         insn: &Insn,
@@ -8807,7 +8773,7 @@ impl<'a> Gen<'a> {
     /// own, which the caller checked it has (SSE4.1 but for words; extractps is pextrd). A
     /// general register is read or written whole: the extracts zero-extend to 32 bits, a write
     /// that clears the upper half too, or to 64 for pextrq; one to memory stores just the
-    /// element. Returns whether it stored.
+    /// element.
     fn insert_extract(
         &mut self,
         insn: &Insn,
@@ -8815,7 +8781,7 @@ impl<'a> Gen<'a> {
         next: u64,
         insn_index: u32,
         rip: u64,
-    ) -> bool {
+    ) {
         let (slow, resume) = self.evex_entry(form.gate, insn_index, rip);
         let element_bytes = 1u8 << form.element_log2;
         let memory = insn.md != MODRM_MOD_REGISTER;
@@ -8878,7 +8844,6 @@ impl<'a> Gen<'a> {
         }
         self.a.bind(resume);
         self.live = false;
-        memory && !form.insert
     }
 
     /// pmovzx/pmovsx (`ExtendForm`) on SSE4.1's, which the caller checked: result lane `n`
@@ -9614,8 +9579,8 @@ impl Lower for Gen<'_> {
         match multiply.factor {
             Src::Reg(reg, high) => self.read_reg_extended(factor, reg, high, size, signed),
             _ => {
-                self.ea(insn, next);
-                self.mem_load(factor, size, signed, index, rip);
+                let address = self.operand_address(insn, next);
+                self.mem_load(address, factor, size, signed, index, rip);
             }
         }
         match multiply.other {

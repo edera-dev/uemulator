@@ -66,7 +66,7 @@ use super::blocks::{self, RegionPlan};
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
-    Dst, Lower, Lowering, NarrowMultiply, Product, Src,
+    Dst, Lower, Lowering, NarrowMultiply, Product, Src, has_segment_base,
 };
 use super::native::{LinkEntry, LinkSite, RETURN_RING_ENTRIES, ResolveTarget};
 use super::probe_groups::{self, AddressKey, GuestAddress};
@@ -95,8 +95,8 @@ use crate::cpu::sys::{CR8_MASK, CR8_TPR_SHIFT};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE};
 use crate::cpu::{
-    Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_FS, SEG_GS, SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE,
-    TLB_EXEC_OFFSET, TLB_TAG_READ_ONLY, TLB_TAG_SHADOW_STACK, TlbEntry,
+    Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_GS, SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET,
+    TLB_TAG_READ_ONLY, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
 // Byte offsets into the `#[repr(C)]` `Cpu` and `TlbEntry`, burned into the generated code.
@@ -2022,12 +2022,6 @@ struct StackFallback {
 /// The register embedded in the low three opcode bits (push/pop/mov r, imm), extended by REX.B.
 fn opcode_register(insn: &Insn) -> u8 {
     (insn.op as u8 & OPCODE_REG_MASK) | ((insn.rex & REX_B) << REX_B_REG_SHIFT)
-}
-
-/// ES, CS, SS and DS bases are zero in 64-bit mode (the interpreter's `Cpu::linear_address` ignores them
-/// too), so only FS and GS add a base.
-pub(super) fn has_segment_base(insn: &Insn) -> bool {
-    insn.seg == SEG_FS as u8 || insn.seg == SEG_GS as u8
 }
 
 /// Absolute addresses the generated code reaches with a direct `bl`/`b`: stubs and thunks that
@@ -15845,7 +15839,7 @@ mod tests {
         for seg in [0u8, 1, 2, 3, NO_SEG] {
             assert!(!has_segment_base(&insn_with(0, 0, seg)), "seg {seg}");
         }
-        assert!(has_segment_base(&insn_with(0, 0, SEG_FS as u8)));
+        assert!(has_segment_base(&insn_with(0, 0, crate::cpu::SEG_FS as u8)));
         assert!(has_segment_base(&insn_with(0, 0, SEG_GS as u8)));
     }
 
