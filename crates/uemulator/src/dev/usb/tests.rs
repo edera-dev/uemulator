@@ -460,3 +460,26 @@ fn hid_class_requests_keep_idle_and_protocol() {
         0
     ));
 }
+
+/// More data than wLength is a protocol error, and a guest that never gets to the status stage must
+/// not have all it sends kept.
+#[test]
+fn a_data_stage_longer_than_the_request_said_stalls() {
+    const SET_REPORT_OF_ONE_BYTE: [u8; 8] = [0x21, 0x09, 0, 2, 0, 0, 1, 0];
+    let mut keyboard = UsbDevice::new(HidFunction::keyboard());
+    let setup = keyboard.transfer(Pid::Setup, 0, &SET_REPORT_OF_ONE_BYTE, 8);
+    assert_eq!(setup, Handshake::Ack(SET_REPORT_OF_ONE_BYTE.to_vec()));
+    assert_eq!(
+        keyboard.transfer(Pid::Out, 0, &[1], 1),
+        Handshake::Ack(vec![1])
+    );
+    assert_eq!(
+        keyboard.transfer(Pid::Out, 0, &[0; 4096], 4096),
+        Handshake::Stall
+    );
+    assert_eq!(
+        keyboard.transfer(Pid::In, 0, &[], 0),
+        Handshake::Stall,
+        "until the next SETUP"
+    );
+}
