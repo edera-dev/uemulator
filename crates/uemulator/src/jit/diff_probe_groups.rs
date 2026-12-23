@@ -363,12 +363,7 @@ fn a_misaligned_operand_that_mm_allows_leaves_the_alignment_unknown() {
 // The allocator need not align guest RAM to a page: what an address is a multiple of and how far
 // it is from the end of its page are the guest address's, never the host's.
 
-/// Real allocators give 16 bytes, which the ordered accesses of the aarch64 blocks need.
-const RAM_PAGE_OFFSETS: [usize; 4] = if cfg!(target_arch = "aarch64") {
-    [0, 16, 32, 48]
-} else {
-    [0, 8, 16, 32]
-};
+const RAM_PAGE_OFFSETS: [usize; 4] = [0, 8, 16, 32];
 /// Aligned operands of a group, for an rsi that is a multiple of 32.
 const ALIGNED_OPERANDS: [&[u8]; 7] = [
     // mov rax,[rsi+8]; vmovdqa ymm1,[rsi]; vmovdqa ymm2,[rsi+64]; vmovdqa [rsi+32],ymm1
@@ -474,6 +469,24 @@ fn rep_strings_stop_at_the_end_of_the_guest_page_wherever_the_ram_is() {
     }
 }
 
+/// Misaligned loads and stores, which an aarch64 host makes at once only inside one of its own
+/// 16-byte granules and faults on across two.
+#[test]
+fn misaligned_accesses_match_wherever_the_ram_is() {
+    // mov rax,[rsi]; mov [r15],rax; mov ecx,[rsi+6]; add [rsi+17],ecx; mov dx,[rsi+31]
+    let body = [
+        0x48, 0x8b, 0x06, 0x49, 0x89, 0x07, 0x8b, 0x4e, 0x06, 0x01, 0x4e, 0x11, 0x66, 0x8b, 0x56,
+        0x1f,
+    ];
+    for offset in 0x400..0x410 {
+        for ram_offset in RAM_PAGE_OFFSETS {
+            check_body_with(&body, RW_BEFORE_UNMAPPED + offset, |harness| {
+                harness.place_ram_at_page_offset(ram_offset);
+            });
+        }
+    }
+}
+
 /// The host's 16-byte atomics fault on the RAM that is 8 bytes off.
 #[test]
 fn locked_instructions_match_wherever_the_ram_is() {
@@ -483,7 +496,7 @@ fn locked_instructions_match_wherever_the_ram_is() {
     ];
     for offset in [0x400, 0x408, 0xff0] {
         for ram_offset in RAM_PAGE_OFFSETS {
-            check_body_with(&body, RW_AFTER_READ_ONLY + offset, |harness| {
+            check_body_with(&body, RW_BEFORE_UNMAPPED + offset, |harness| {
                 harness.place_ram_at_page_offset(ram_offset);
             });
         }

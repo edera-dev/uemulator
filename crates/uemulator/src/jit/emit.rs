@@ -339,8 +339,8 @@ const PREFIX_F3: u8 = 1;
 /// The widest access `ldar`/`stlr` make, so the widest that can stay inline with
 /// `Gen::ordered_memory` (aligned, or with `Gen::lse2` inside one granule).
 const MAX_ORDERED_ACCESS_BYTES: u8 = 8;
-/// The granule FEAT_LSE2 keeps a misaligned acquire or release inside (`Gen::lse2`); as a mask
-/// it is the bit an access's first and last byte differ in when it crosses one.
+/// The granule FEAT_LSE2 keeps a misaligned acquire or release inside (`Gen::lse2`); as a mask it
+/// is the bit set in the last byte's distance from the first one's granule when it crosses one.
 const LSE2_GRANULE_BYTES: u64 = 16;
 const PREFIX_F2: u8 = 2;
 /// movd/movq xmm, r/m (66 0f 6e) and r/m, xmm (66 0f 7e).
@@ -876,8 +876,8 @@ struct Translation {
     /// the dirty log watches, all of which a store must miss.
     writable: bool,
     /// What `key + origin`, the guest address, was found to be a multiple of. The host address in
-    /// the register is one too up to 16, all that the allocator aligns guest RAM to; the ordered
-    /// and exclusive accesses rely on that.
+    /// the register is one too only up to what guest RAM is aligned to: the ordered accesses
+    /// (`Gen::can_use`) count on 8 bytes and no more.
     alignment: u64,
     /// What is left of `probe_groups::Group::reuse`, to pick which one to give up.
     expected_uses: u32,
@@ -3678,7 +3678,7 @@ impl<'a> Gen<'a> {
             tag_bits,
             1,
         );
-        self.tlb_probe_alignment(ADDRESS, size, slow);
+        self.tlb_probe_alignment(ADDRESS, Some(SCRATCH_B), size, slow);
     }
 
     /// The lookup of `tlb_probe`: the slot of the address in `slot_from`, whose tag must name the
@@ -3851,8 +3851,9 @@ impl<'a> Gen<'a> {
     }
 
     /// The end of `tlb_probe_tagged`: under `ordered_memory`, the accesses `ldar`/`stlr` cannot
-    /// make at the address in `address` go to `slow`.
-    fn tlb_probe_alignment(&mut self, address: u32, size: u8, slow: Label) {
+    /// make at the address in `address` go to `slow`: a guest address with the addend that makes
+    /// it the host's, or the host address itself.
+    fn tlb_probe_alignment(&mut self, address: u32, addend: Option<u32>, size: u8, slow: Label) {
         #[cfg(jit_profile)]
         let outer = self.asm.enter_role(Role::Probe);
         let page = SCRATCH_C;
@@ -3869,8 +3870,16 @@ impl<'a> Gen<'a> {
                 // Aligned accesses, nearly all of them, still pass on the first test.
                 let aligned = self.asm.label();
                 self.asm.cbz(page, aligned, true);
-                self.asm.add_imm(page, address, size as u32 - 1, true);
-                self.asm.eor(page, page, address, true);
+                // The host's granules: guest RAM need not start at one.
+                let host = match addend {
+                    Some(addend) => {
+                        self.asm.add(page, address, addend, true);
+                        page
+                    }
+                    None => address,
+                };
+                self.and_constant(page, host, LSE2_GRANULE_BYTES - 1);
+                self.asm.add_imm(page, page, size as u32 - 1, true);
                 self.and_constant(page, page, LSE2_GRANULE_BYTES);
                 self.asm.cbnz(page, slow, true);
                 self.asm.bind(aligned);
@@ -4099,7 +4108,7 @@ impl<'a> Gen<'a> {
                 self.probe_page(address, address, last, tag, entry, 0, 1);
             }
             if check == SpanCheck::Whole {
-                self.tlb_probe_alignment(address, size, entry);
+                self.tlb_probe_alignment(address, Some(SCRATCH_B), size, entry);
             }
         }
         self.probed_transfer(address, transfer, size);
@@ -9220,7 +9229,8 @@ impl<'a> Gen<'a> {
     /// cmpxchg16b: rdx:rax against the 16 aligned bytes; equal, they become rcx:rbx and ZF is
     /// set, else rdx:rax takes them and ZF is clear (the only flag that changes, so the flags
     /// are materialized first). Exclusive pair accesses with threads, as `memory_rmw`; a
-    /// misaligned operand (#GP) and a TLB miss go to the interpreter.
+    /// misaligned operand (#GP) and a TLB miss go to the interpreter, and so does one that only
+    /// host memory has misaligned.
     fn cmpxchg16b(&mut self, insn: &Insn, next_rip: u64, insn_index: u32, rip: u64) -> bool {
         const OPERAND_BYTES: u8 = 16;
         // The guest registers are read straight from their pinned host registers.
@@ -9238,6 +9248,12 @@ impl<'a> Gen<'a> {
         self.asm.cbnz(SCRATCH_A, slow, true);
         self.tlb_probe(OPERAND_BYTES, TLB_TAG_WRITE_OFFSET, slow);
         self.asm.add(host, ADDRESS, host, true);
+        if self.ordered_memory {
+            // An allocator need not align guest RAM to 16 bytes, and the host's atomics fault on
+            // what it leaves misaligned.
+            self.and_constant(SCRATCH_A, host, OPERAND_BYTES as u64 - 1);
+            self.asm.cbnz(SCRATCH_A, slow, true);
+        }
         if self.ordered_memory && self.lse {
             self.cmpxchg16b_lse(host);
             self.asm.bind(resume);
@@ -12036,7 +12052,7 @@ impl<'a> Gen<'a> {
         let host = self.vector_memory(insn, bytes, aligned, write, next_rip, slow);
         self.finish_host_address(host);
         // For the ordered accesses of `insert_extract`, which are up to 8 bytes.
-        self.tlb_probe_alignment(SCRATCH_B, bytes as u8, slow);
+        self.tlb_probe_alignment(SCRATCH_B, None, bytes as u8, slow);
     }
 
     /// `evex_memory`, but where the host address is left to `read_vector` and `write_vector`.
@@ -14795,7 +14811,7 @@ impl<'a> Gen<'a> {
         if memory {
             let host = self.host_address(insn, next_rip, QUADWORD_BYTES, true, 1, slow);
             self.finish_host_address(host);
-            self.tlb_probe_alignment(SCRATCH_B, QUADWORD_BYTES, slow);
+            self.tlb_probe_alignment(SCRATCH_B, None, QUADWORD_BYTES, slow);
             let source = self.lane_source(xmm(insn.reg));
             if self.ordered_memory {
                 self.asm.fmov_general_from_vector(VALUE, source, true);
