@@ -287,6 +287,8 @@ mod diff_crypto;
 #[cfg(test)]
 mod diff_evex;
 #[cfg(test)]
+mod diff_flag_records;
+#[cfg(test)]
 mod diff_flags;
 #[cfg(test)]
 mod diff_float;

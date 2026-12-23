@@ -35,7 +35,7 @@ use crate::jit_cache::{JitCacheStats, JitCacheStore};
 
 const MAGIC: [u8; 8] = *b"UEMJITC\0";
 /// Bumped whenever the record layout below changes.
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 const HEADER_BYTES: usize = 8 + 4 + 4 + 8 + 8 + 8 + 8;
 /// Before each record in the file: the run that last used it and the record's length.
 const ENTRY_PREFIX_BYTES: usize = 8;
@@ -47,6 +47,7 @@ const NO_WORD: u32 = u32::MAX;
 const ENTRY_CHECKED: u8 = 0;
 const ENTRY_BODY: u8 = 1;
 const ENTRY_LOOP: u8 = 2;
+const ENTRY_FLAGS_UNSTORED: u8 = 3;
 /// A block is placed at an address with the same remainder modulo this as when it was compiled:
 /// the x86-64 generator pads literals and link words to alignments up to 32 bytes from the
 /// address it compiles for.
@@ -274,6 +275,7 @@ impl Record {
                 LinkEntry::Checked => (ENTRY_CHECKED, 0),
                 LinkEntry::Body => (ENTRY_BODY, 0),
                 LinkEntry::Loop(offset) => (ENTRY_LOOP, offset),
+                LinkEntry::FlagsUnstored => (ENTRY_FLAGS_UNSTORED, 0),
             };
             out.push(kind);
             out.extend_from_slice(&offset.to_le_bytes());
@@ -329,6 +331,7 @@ impl Record {
             let entry = match (reader.u8()?, reader.u32()?) {
                 (ENTRY_CHECKED, 0) => LinkEntry::Checked,
                 (ENTRY_BODY, 0) => LinkEntry::Body,
+                (ENTRY_FLAGS_UNSTORED, 0) => LinkEntry::FlagsUnstored,
                 (ENTRY_LOOP, offset) if (offset as usize) < code_len => LinkEntry::Loop(offset),
                 _ => return None,
             };

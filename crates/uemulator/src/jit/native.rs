@@ -225,9 +225,14 @@ pub(crate) enum LinkEntry {
     Checked,
     /// Past them; see `LinkSite::entry`.
     Body,
+    /// Past them, with the guest's flags nowhere but in the block that leaves: only for a target
+    /// that overwrites them all before anything can look (`Block::overwrites_flags`). The exit has
+    /// made the checks itself, or needs none, and stores the flags where the slot stays empty.
+    FlagsUnstored,
     /// The target is the block the slot is in, at this offset, where it expects the vector
-    /// registers of its last round in host registers (`emit::Gen::vector_loop`). Another block at the same
-    /// address expects nothing there, so once taken out such a link never comes back.
+    /// registers and the flag record of its last round in host registers and the frame
+    /// (`emit::Gen::vector_loop`). Another block at the same address expects nothing there, so
+    /// once taken out such a link never comes back.
     Loop(u32),
 }
 
@@ -296,6 +301,8 @@ pub(crate) struct Block {
     code_addr: u64,
     /// The first byte of the block: the entry direct links jump to.
     link_addr: u64,
+    /// `helpers::flags_dead_from`: a link may come here without the guest's flags.
+    overwrites_flags: bool,
     /// Generated code calls `helper_exec` with raw pointers into this slice, so it must outlive the
     /// code. Heap storage keeps the addresses stable when `blocks` reallocates.
     _insns: Box<[Insn]>,
@@ -662,6 +669,9 @@ impl State {
         let link_addr = match site.entry {
             LinkEntry::Checked => block.link_addr,
             LinkEntry::Body => block.code_addr,
+            // Not taken: another slot behind this one is for such a target.
+            LinkEntry::FlagsUnstored if !block.overwrites_flags => return false,
+            LinkEntry::FlagsUnstored => block.code_addr,
             LinkEntry::Loop(offset) => block.link_addr + offset as u64,
         };
         let Some(word) = arch::link_word(slot_addr, link_addr) else {
@@ -1427,6 +1437,7 @@ impl Jit {
             key,
             code_addr,
             link_addr,
+            overwrites_flags: super::helpers::flags_dead_from(&insns, 0),
             _insns: insns,
         };
         let index = match state.free_blocks.pop() {

@@ -1027,7 +1027,18 @@ pub(crate) fn flag_record_needed(insns: &[Insn]) -> Vec<bool> {
     target_arch = "wasm32"
 ))]
 pub(crate) fn flags_dead_after(insns: &[Insn], index: usize) -> bool {
-    for insn in &insns[index + 1..] {
+    flags_dead_from(insns, index + 1)
+}
+
+/// `flags_dead_after` for the flags as instruction `index` finds them. At 0 they are those the
+/// block is entered with.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32"
+))]
+pub(crate) fn flags_dead_from(insns: &[Insn], index: usize) -> bool {
+    for insn in &insns[index..] {
         if writes_all_flags(insn) {
             return true;
         }
@@ -1036,6 +1047,12 @@ pub(crate) fn flags_dead_after(insns: &[Insn], index: usize) -> bool {
         }
     }
     false
+}
+
+/// `writes_all_flags`, whatever the operands: a memory form too, which can fault before it does.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn replaces_all_flags(insn: &Insn) -> bool {
+    writes_all_flags(&Insn { md: 3, ..*insn })
 }
 
 const ALU_ADC: u16 = 2;

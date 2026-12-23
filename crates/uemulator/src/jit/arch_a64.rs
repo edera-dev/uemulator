@@ -148,7 +148,7 @@ const _: () = assert!(ICOUNT == FRAME_POINTER);
 /// 16-byte aligned frame: fp/lr, then the callee-saved registers the blocks use. Those are x19 and
 /// x20 (`CPU`, `TLB_BASE`), x21 (`PAGE_BASE`) and x22..x28 (guest registers), then the slots
 /// below.
-const FRAME_SIZE: i32 = 384;
+const FRAME_SIZE: i32 = 400;
 const SAVE_X21: u32 = 88;
 /// The jump cache of the vCPU running the block, which the run loop passes to the trampoline: the
 /// code (and so the chain stub) is shared by every vCPU, the cache is not.
@@ -203,8 +203,13 @@ const EFLAGS_STUB_SLOTS: i32 = 296;
 const _: () = assert!(
     SAVE_VECTORS + 16 * SAVED_VECTORS.len() as i32 <= SHIFT_OPERAND_SLOT as i32
         && OVERFLOW_SLOT as i32 + 8 <= EFLAGS_STUB_SLOTS
-        && EFLAGS_STUB_SLOTS + 10 * 8 <= FRAME_SIZE
+        && EFLAGS_STUB_SLOTS + 10 * 8 <= SAVED_FLAG_RESULT_SLOT as i32
+        && SAVED_FLAG_SOURCE_SLOT as i32 + 8 <= FRAME_SIZE
 );
+/// What a pending flag record names, once the guest register it was in has been written: the
+/// result or first operand, and the second operand (`emit::FlagOperand::Saved`).
+pub(crate) const SAVED_FLAG_RESULT_SLOT: u32 = 376;
+pub(crate) const SAVED_FLAG_SOURCE_SLOT: u32 = 384;
 
 /// Builds `extern "C" fn(cpu: *mut Cpu, block: u64, jump_cache: u64, valid: u64)
 /// -> u64` (the call in `Cpu::step_block`).

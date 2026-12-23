@@ -56,7 +56,7 @@ const JMP_REL8: u16 = 0xeb;
 
 /// A direct branch the generators lower inline, whose target can become an internal edge of a
 /// region (`RegionPlan`): jcc, jrcxz and jmp rel.
-fn is_direct_branch(insn: &Insn) -> bool {
+pub(super) fn is_direct_branch(insn: &Insn) -> bool {
     (helpers::is_conditional_branch(insn) || matches!(insn.op, JMP_REL32 | JMP_REL8))
         && helpers::inlinable_in_mode(insn)
 }
