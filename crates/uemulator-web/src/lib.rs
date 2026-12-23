@@ -612,7 +612,7 @@ pub unsafe extern "C" fn uw_set_nvram(log: *mut u8, len: usize) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn uw_set_jit_cache(image: *mut u8, len: usize, max_mib: u32) {
     let image = unsafe { take_buffer(image, len) };
-    let max_bytes = max_mib as usize * MIB;
+    let max_bytes = (max_mib as usize).saturating_mul(MIB);
     PENDING_JIT_CACHE.with(|pending| *pending.borrow_mut() = Some((image, max_bytes)));
 }
 
