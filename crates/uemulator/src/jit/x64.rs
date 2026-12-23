@@ -857,6 +857,15 @@ impl Asm {
         }
     }
 
+    /// `mov_rr_narrow` from memory.
+    pub fn ld_narrow(&mut self, d: u8, m: Mem, size: u8) {
+        self.writes(d);
+        match size {
+            1 => self.op_rm(false, false, true, &[0x8a], d, m),
+            _ => self.op_rm(true, false, false, &[0x8b], d, m),
+        }
+    }
+
     /// Picks the shortest encoding. Deliberately a `mov` even for zero (never `xor`): emitted
     /// blocks load constants while host flags are still live for a following `jcc`.
     /// `movabs r64, imm64` whatever the value, with the immediate recorded as a relocation
@@ -5968,6 +5977,9 @@ fn compare_and_immediate_store_to_memory_match_the_assembler() {
         ("cmp qword ptr [rbx + rcx*2 + 32], r9", |a| { a.cmp_mr(mem_idx(RBX, RCX, 1, 32), R9); }, &[0x4c, 0x39, 0x4c, 0x4b, 0x20]),
         ("test byte ptr [rbx + 0x101], 4", |a| { a.test_m8_imm(mem(RBX, 0x101), 4); }, &[0xf6, 0x83, 0x01, 0x01, 0x00, 0x00, 0x04]),
         ("test byte ptr [r8], 0x80", |a| { a.test_m8_imm(mem(R8, 0), 0x80); }, &[0x41, 0xf6, 0x00, 0x80]),
+        ("mov sil, byte ptr [rsp + rcx]", |a| { a.ld_narrow(RSI, mem_idx(RSP, RCX, 0, 0), 1); }, &[0x40, 0x8a, 0x34, 0x0c]),
+        ("mov r12b, byte ptr [r13]", |a| { a.ld_narrow(R12, mem(R13, 0), 1); }, &[0x45, 0x8a, 0x65, 0x00]),
+        ("mov r15w, word ptr [rdx + 8]", |a| { a.ld_narrow(R15, mem(RDX, 8), 2); }, &[0x66, 0x44, 0x8b, 0x7a, 0x08]),
         ("cmp byte ptr [rax], 0", |a| { a.cmp_m8_imm(mem(RAX, 0), 0); }, &[0x80, 0x38, 0x00]),
         ("cmp byte ptr [rax], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, 0), 0x7f); }, &[0x80, 0x38, 0x7f]),
         ("mov qword ptr [rsp + 128], 0", |a| { a.st_imm32_sign_extended(mem(RSP, 128), 0); }, &[0x48, 0xc7, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),

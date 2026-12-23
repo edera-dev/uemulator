@@ -941,7 +941,7 @@ enum SlowKind {
     Ld {
         dst: u8,
         size: u8,
-        signed: bool,
+        extension: Extension,
         stack: bool,
     },
     /// Nothing of the instruction is left after `resume`: if the store changed translated code,
@@ -954,6 +954,24 @@ enum SlowKind {
         rsp_step: i32,
         next_rip: u64,
     },
+}
+
+/// What a load does with the rest of the register it is narrower than.
+#[derive(Clone, Copy, PartialEq)]
+enum Extension {
+    Zero,
+    Sign,
+    /// Nothing.
+    Keep,
+}
+
+impl Extension {
+    fn load(self, a: &mut Asm, dst: u8, address: Mem, size: u8) {
+        match self {
+            Extension::Keep => a.ld_narrow(dst, address, size),
+            _ => a.ld_ext(dst, address, size, self == Extension::Sign),
+        }
+    }
 }
 
 /// What a store writes, the low bytes of it: nothing below looks at the rest, and a device never
@@ -3630,7 +3648,12 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) {
-        self.load_access(address, dst, size, signed, insn_index, rip, false);
+        let extension = if signed {
+            Extension::Sign
+        } else {
+            Extension::Zero
+        };
+        self.load_access(address, dst, size, extension, insn_index, rip, false);
     }
 
     /// Loads `source_size` bytes at `address`, extended to `size`, into guest register `reg`, which
@@ -3646,6 +3669,14 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) {
+        if size == source_size
+            && size < 4
+            && let Some(target) = self.gpr_target(reg)
+        {
+            let keep = Extension::Keep;
+            self.load_access(address, target, size, keep, insn_index, rip, false);
+            return;
+        }
         let target = if size >= 4 {
             self.gpr_target(reg)
         } else {
@@ -3668,7 +3699,7 @@ impl<'a> Gen<'a> {
             address,
             dst,
             PUSH_POP_SIZE as u8,
-            false,
+            Extension::Zero,
             insn_index,
             rip,
             true,
@@ -3681,7 +3712,7 @@ impl<'a> Gen<'a> {
         address: OperandAddress,
         dst: u8,
         size: u8,
-        signed: bool,
+        extension: Extension,
         insn_index: u32,
         rip: u64,
         stack: bool,
@@ -3701,13 +3732,13 @@ impl<'a> Gen<'a> {
         let kind = SlowKind::Ld {
             dst,
             size,
-            signed,
+            extension,
             stack,
         };
         let (slow, resume) = self.slow_path(kind, insn_index, rip);
         let host = self.probe_operand(address, size, TLB_TAG_READ, slow);
         // `dst` may be a pinned register (`load_to_gpr`).
-        self.a.write_pinned(|a| a.ld_ext(dst, host, size, signed));
+        self.a.write_pinned(|a| extension.load(a, dst, host, size));
         self.a.bind(resume);
     }
 
@@ -4096,7 +4127,7 @@ impl<'a> Gen<'a> {
                 SlowKind::Ld {
                     dst,
                     size,
-                    signed,
+                    extension,
                     stack,
                 } => {
                     self.a.mov_imm(ARGS[2], size as u64);
@@ -4109,7 +4140,7 @@ impl<'a> Gen<'a> {
                     self.a.test_rr(ACC, ACC, true);
                     self.a.jcc(NE, fail);
                     self.a
-                        .write_pinned(|a| a.ld_ext(dst, mem(RSP, OUT), size, signed));
+                        .write_pinned(|a| extension.load(a, dst, mem(RSP, OUT), size));
                     self.zero_translations();
                 }
                 SlowKind::St {
