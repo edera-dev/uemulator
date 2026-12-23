@@ -2980,11 +2980,17 @@ impl<'a> Gen<'a> {
     /// record. If the block soon replaces the record, what it needs of the register goes to the
     /// frame, one store for the usual four of the record, and the record stays pending for the
     /// out-of-line paths until then. Otherwise the record is stored.
+    ///
+    /// It is stored too between a branch to a slow path and the place that path comes back to:
+    /// the path stored the record before its call, and does not pass the store to the frame.
     fn release_host(&mut self, host: u32) {
         let Some(pending) = self.pending_flags.filter(|pending| pending.reads(host)) else {
             return;
         };
-        if self.flag_record_replaced[self.current.0 as usize]
+        let skipped_by_a_slow_path =
+            (self.slow_paths.iter()).any(|path| self.asm.label_offset(path.resume).is_none());
+        if !skipped_by_a_slow_path
+            && self.flag_record_replaced[self.current.0 as usize]
             && let Some((saved, stores)) = pending.without(host)
         {
             #[cfg(jit_profile)]

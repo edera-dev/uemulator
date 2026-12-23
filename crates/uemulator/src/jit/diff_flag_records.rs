@@ -165,6 +165,48 @@ fn a_fault_after_the_result_was_overwritten_shows_its_flags() {
     }
 }
 
+/// An instruction that writes a register of the record and goes to the interpreter for some
+/// operands: that way does not pass the store which would have kept the old value. The conversions
+/// have such operands where the host's own do not serve: without FEAT_AFP, and here because an
+/// exception is unmasked (`Cpu::code_tag`).
+#[test]
+fn a_fault_after_the_interpreter_overwrote_the_result_shows_its_flags() {
+    const MXCSR_DIVIDE_BY_ZERO_UNMASKED: u32 = 0x1d80;
+    // cmp eax, ecx | sub eax, ecx
+    for writer in [[0x39, 0xc8], [0x29, 0xc8]] {
+        // cvttsd2si eax, xmm0 | cvtsd2si eax, xmm0 | cvttsd2si rax, xmm0
+        for convert in [
+            &[0xf2, 0x0f, 0x2c, 0xc0][..],
+            &[0xf2, 0x0f, 0x2d, 0xc0],
+            &[0xf2, 0x48, 0x0f, 0x2c, 0xc0],
+        ] {
+            // The first compare leaves an eax with other flags where the second one's is expected;
+            // the load after it might fault, or nothing would keep that eax.
+            //   movq xmm0, rsi; mov eax, 0x80000005; cmp eax, ecx; mov eax, 1; mov rdx, [rbx];
+            //   <writer>; <convert>; mov rdx, [r13] (faults); add rdx, rdx; hlt
+            let code = [
+                &[0x66, 0x48, 0x0f, 0x6e, 0xc6][..],
+                &[0xb8, 0x05, 0, 0, 0x80, 0x39, 0xc8, 0xb8, 1, 0, 0, 0],
+                &[0x48, 0x8b, 0x13],
+                &writer[..],
+                convert,
+                &[0x49, 0x8b, 0x55, 0x00, 0x48, 0x01, 0xd2, HLT],
+            ]
+            .concat();
+            for operand in [3.0, 1.5, 1e12, 1e300, f64::NAN] {
+                run_checked(&code, |harness| {
+                    seeded(harness);
+                    harness.cpu.mxcsr = MXCSR_DIVIDE_BY_ZERO_UNMASKED;
+                    harness.cpu.gpr[RCX] = 0x8000_0001;
+                    harness.cpu.gpr[RSI] = operand.to_bits();
+                    // Not canonical.
+                    harness.cpu.gpr[R13] = 1 << 63;
+                });
+            }
+        }
+    }
+}
+
 /// Loops of random flag writers, readers, moves and loads with branches over some of them, which
 /// end after `R15` rounds or at a load through a pointer that leaves memory.
 #[test]
