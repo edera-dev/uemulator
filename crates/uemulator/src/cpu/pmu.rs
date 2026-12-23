@@ -717,7 +717,7 @@ impl Cpu {
 
     /// Runs `insn`, counting it if it is a branch and recording it in the branch stack if
     /// taken. A branch that always transfers is counted before it runs and taken back if it
-    /// faults, so one that changes CPL (syscall, iret) is counted in the mode it started in,
+    /// faults or exits, so one that changes CPL (syscall, iret) is counted in the mode it started in,
     /// like the instruction itself.
     fn exec_counting_branches(&mut self, insn: &Insn) -> ExecResult<()> {
         let from = self.rip;
@@ -746,9 +746,13 @@ impl Cpu {
                     self.pmu.record_branch(kind, from, to, source_cpl);
                 }
             }
-            Err(Exception::Fault {
-                software: false, ..
-            }) if always_taken => {
+            // One that leaves an SVM guest runs again, or the hypervisor completes it.
+            Err(
+                Exception::Fault {
+                    software: false, ..
+                }
+                | Exception::Vmexit { .. },
+            ) if always_taken => {
                 self.pmu.branches = self.pmu.branches.wrapping_sub(1);
                 self.pmu.taken_branches = self.pmu.taken_branches.wrapping_sub(1);
             }

@@ -14,7 +14,7 @@
 //! intercept the instruction is #UD).
 
 use super::decode::{Insn, NO_SEG};
-use super::exception::{Exception, VECTOR_BREAKPOINT, VECTOR_OVERFLOW};
+use super::exception::{Exception, SoftwareInterrupt, VECTOR_BREAKPOINT, VECTOR_OVERFLOW};
 use super::flags::*;
 use super::mem::AccessKind;
 use super::sys::{CR0_TS, CR4_MCE, EFER_AIBRSE, EFER_SCE, RAX, RCX, RDX};
@@ -792,7 +792,9 @@ impl NestedLeafCache {
             .or_else(|| self.large.iter().find(covers))?;
         let rights = leaf.rights(supervisor);
         let allowed = match access {
-            super::mem::AccessKind::Write => rights.store,
+            super::mem::AccessKind::Write | super::mem::AccessKind::ShadowStackStore => {
+                rights.store
+            }
             super::mem::AccessKind::Exec => rights.fetch,
             super::mem::AccessKind::Read => true,
         };
@@ -1390,7 +1392,10 @@ impl Cpu {
                 || (event_type == EVENT_TYPE_EXCEPTION
                     && matches!(vector, VECTOR_BREAKPOINT | VECTOR_OVERFLOW))
             {
-                self.software_interrupt_start = Some(self.rip);
+                self.software_interrupt = Some(SoftwareInterrupt {
+                    start: self.rip,
+                    int_n: event_type == EVENT_TYPE_SOFTWARE,
+                });
                 self.rip = self.vmcb_read(vmcb, VMCB_NEXT_RIP, 8);
             }
             let reason = match event_type {
@@ -1419,6 +1424,19 @@ impl Cpu {
             } if info1 & NPF_FINAL_ADDRESS != 0 => {
                 self.request_vmexit(VMEXIT_NPF, info1, info2 | offset, next_rip)
             }
+            other => other,
+        }
+    }
+
+    /// Notes in a nested fault that the access was one to a shadow stack.
+    pub(super) fn nested_shadow_stack_fault(&mut self, error: Exception) -> Exception {
+        match error {
+            Exception::Vmexit {
+                code: VMEXIT_NPF,
+                info1,
+                info2,
+                next_rip,
+            } => self.request_vmexit(VMEXIT_NPF, info1 | NPF_SHADOW_STACK, info2, next_rip),
             other => other,
         }
     }
@@ -1738,8 +1756,12 @@ impl Cpu {
         let Some(guest) = &self.svm.guest else {
             return false;
         };
-        // `int n` is not an exception; `int3` is, for the #BP intercept.
-        if (software && vector != VECTOR_BREAKPOINT)
+        // `int n` is not an exception, whatever its vector; `int3` and `into` are (APM Vol. 2
+        // 15.12).
+        if (software
+            && self
+                .software_interrupt
+                .is_none_or(|interrupt| interrupt.int_n))
             || vector as u32 >= VECTOR_INTERCEPT_BITMAP_BITS
             || guest.intercept_exceptions >> vector & 1 == 0
         {
@@ -1751,8 +1773,8 @@ impl Cpu {
             0
         };
         let next = self.rip;
-        if software && let Some(start) = self.software_interrupt_start.take() {
-            self.rip = start;
+        if software && let Some(interrupt) = self.software_interrupt.take() {
+            self.rip = interrupt.start;
         }
         self.vmexit(
             VMEXIT_EXCEPTION + vector as u64,
@@ -2259,8 +2281,12 @@ impl Cpu {
     fn svm_checks_before_intercept(&mut self, i: &Insn) -> ExecResult<()> {
         let reg = (i.reg & 7) as u32;
         match i.op {
-            // hlt, invd, wbinvd, wrmsr, rdmsr, clts, mov to and from CR and DR
-            0xf4 | 0x108 | 0x109 | 0x130 | 0x132 | 0x106 | 0x120..=0x123 => self.need_cpl0(),
+            // hlt, invd, wbinvd, wrmsr, rdmsr, clts, mov to and from CR; mov to and from DR
+            0xf4 | 0x108 | 0x109 | 0x130 | 0x132 | 0x106 | 0x120 | 0x122 => self.need_cpl0(),
+            0x121 | 0x123 => {
+                self.need_cpl0()?;
+                self.checked_debug_register(i).map(|_| ())
+            }
             0x131 => self.time_stamp_check(),
             0x133 => self.performance_counter_check(),
             0xe4..=0xe7 | 0xec..=0xef | 0x6c..=0x6f => {
@@ -2309,6 +2335,7 @@ const NPF_WRITE: u64 = 1 << 1;
 const NPF_USER: u64 = 1 << 2;
 const NPF_RESERVED: u64 = 1 << 3;
 const NPF_FETCH: u64 = 1 << 4;
+const NPF_SHADOW_STACK: u64 = 1 << 6;
 /// The fault happened on the final guest-physical address / while walking the guest's tables.
 const NPF_FINAL_ADDRESS: u64 = 1 << 32;
 const NPF_GUEST_TABLE_WALK: u64 = 1 << 33;
@@ -5548,6 +5575,218 @@ mod tests {
         }
     }
 
+    const GUEST_WRITABLE: u64 = 1 << 1;
+
+    /// Where the guest's 2 MiB page table entry for `NESTED_REMAPPED_GPA` is.
+    fn guest_leaf_of_the_remapped_page(h: &Harness) -> u64 {
+        const TABLE: u64 = 0x000f_ffff_ffff_f000;
+        let pdpt = h.read_u64(h.cpu.cr3 & TABLE) & TABLE;
+        (h.read_u64(pdpt) & TABLE) + (NESTED_REMAPPED_GPA >> 21) * 8
+    }
+
+    /// `nested_rig` whose guest has a kernel shadow stack, on the page the nested tables remap.
+    fn nested_shadow_stack_rig(code: &[u8]) -> Harness {
+        const ACCESSED_AND_DIRTY: u64 = 3 << 5;
+        let mut h = nested_rig(code);
+        let entry = guest_leaf_of_the_remapped_page(&h);
+        let leaf = h.read_u64(entry);
+        h.write_u64(entry, leaf & !GUEST_WRITABLE | ACCESSED_AND_DIRTY);
+        let (cr0, cr4) = (get(&h, SAVE_CR0, 8), get(&h, SAVE_CR4, 8));
+        put(&mut h, SAVE_CR0, 8, cr0 | CR0_WP);
+        put(&mut h, SAVE_CR4, 8, cr4 | super::super::cet::CR4_CET);
+        put(&mut h, SAVE_S_CET, 8, super::super::cet::CET_SH_STK_EN);
+        put(&mut h, SAVE_SSP, 8, NESTED_REMAPPED_GPA + 0x800);
+        h
+    }
+
+    /// incsspq rcx
+    const ASM_INCSSPQ_RCX: [u8; 5] = [0xf3, 0x48, 0x0f, 0xae, 0xe9];
+    /// call $+6; nop; cpuid (a call to the next instruction pushes nothing on a shadow stack)
+    const ASM_CALL_THEN_CPUID: [u8; 8] = [0xe8, 1, 0, 0, 0, 0x90, 0x0f, 0xa2];
+
+    /// A page is writable to the guest only if the nested tables say so too (APM Vol. 2 15.25.7),
+    /// which is how a hypervisor logs dirty pages: the shadow stacks among them.
+    #[test]
+    fn a_shadow_stack_store_needs_a_writable_nested_page() {
+        const READ_ONLY: u64 = NESTED_REMAPPED_HPA | 5;
+        // incsspq rcx (which reads the shadow stack); call $+6; nop; cpuid
+        let code = [&ASM_INCSSPQ_RCX[..], &ASM_CALL_THEN_CPUID].concat();
+        let mut h = nested_shadow_stack_rig(&code);
+        h.write_u64(NPT + 0x3000, READ_ONLY);
+        h.cpu.gpr[RCX] = 1;
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF);
+        assert_eq!(
+            get(&h, VMCB_EXITINFO1, 8),
+            NPF_PRESENT | NPF_WRITE | NPF_USER | NPF_SHADOW_STACK | NPF_FINAL_ADDRESS
+        );
+        assert_eq!(get(&h, VMCB_EXITINFO2, 8), NESTED_REMAPPED_GPA + 0x800);
+        assert_eq!(
+            get(&h, SAVE_RIP, 8),
+            GUEST_CODE + ASM_INCSSPQ_RCX.len() as u64
+        );
+        assert_eq!(get(&h, SAVE_RSP, 8), GUEST_STACK);
+    }
+
+    #[test]
+    fn a_shadow_stack_store_sets_the_nested_dirty_bit() {
+        const CLEAN: u64 = NESTED_REMAPPED_HPA | 7;
+        for (code, dirty) in [
+            ([&ASM_INCSSPQ_RCX[..], &[0x0f, 0xa2]].concat(), false),
+            ([&ASM_INCSSPQ_RCX[..], &ASM_CALL_THEN_CPUID].concat(), true),
+        ] {
+            let mut h = nested_shadow_stack_rig(&code);
+            h.write_u64(NPT + 0x3000, CLEAN);
+            h.cpu.gpr[RCX] = 1;
+            run(&mut h);
+            assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
+            assert_eq!(h.read_u64(NPT + 0x3000) & NPT_DIRTY != 0, dirty);
+        }
+    }
+
+    /// A call through memory writes the shadow stack first and, if that faults, looks whether the
+    /// ordinary push faults too, which comes first. When the shadow stack's is a nested fault and
+    /// the push's is the guest's own, only the guest's happens: no exit may be left over from the
+    /// other, to be taken in the middle of the guest's handler.
+    #[test]
+    fn a_call_whose_push_faults_asks_for_no_exit_for_its_shadow_stack() {
+        // call [rbx]
+        const CALL_THROUGH_MEMORY: &[u8] = &[0xff, 0x13];
+        let mut h = nested_shadow_stack_rig(CALL_THROUGH_MEMORY);
+        h.write_u64(SCRATCH, GUEST_CODE);
+        h.cpu.gpr[RBX] = SCRATCH;
+        put(&mut h, SAVE_RSP, 8, UNMAPPED);
+        h.write_u64(NPT + 0x3000, 0);
+        enter_guest(&mut h);
+        assert!(matches!(
+            h.cpu.step(),
+            Err(Exception::Fault { vector: 14, .. })
+        ));
+        assert_eq!(h.cpu.cr2, UNMAPPED - 8);
+        h.cpu.assert_no_vmexit_was_lost();
+    }
+
+    /// The other way round: the push's nested fault wins, and the guest finds its CR2 as it was.
+    #[test]
+    fn a_call_whose_push_exits_leaves_no_trace_of_its_shadow_stacks_fault() {
+        const CALL_THROUGH_MEMORY: &[u8] = &[0xff, 0x13];
+        const GUEST_CR2: u64 = 0x1234;
+        let mut h = nested_shadow_stack_rig(CALL_THROUGH_MEMORY);
+        let entry = guest_leaf_of_the_remapped_page(&h);
+        let leaf = h.read_u64(entry);
+        h.write_u64(entry, leaf | GUEST_WRITABLE);
+        h.write_u64(NPT + 0x3000, 0);
+        h.write_u64(SCRATCH, GUEST_CODE);
+        h.cpu.gpr[RBX] = SCRATCH;
+        put(&mut h, SAVE_RSP, 8, NESTED_REMAPPED_GPA + 0x100);
+        put(&mut h, SAVE_SSP, 8, UNMAPPED);
+        put(&mut h, SAVE_CR2, 8, GUEST_CR2);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF);
+        assert_eq!(get(&h, VMCB_EXITINFO2, 8), NESTED_REMAPPED_GPA + 0x100 - 8);
+        assert_eq!(get(&h, SAVE_CR2, 8), GUEST_CR2);
+    }
+
+    /// The guest's own tables come first (APM Vol. 2 15.25.6): a shadow stack on an ordinary page
+    /// is the guest's #PF whatever the nested tables say of the page.
+    #[test]
+    fn a_shadow_stack_store_to_an_ordinary_page_is_the_guests_fault() {
+        let mut h = nested_shadow_stack_rig(&ASM_CALL_THEN_CPUID);
+        h.write_u64(NPT + 0x3000, NESTED_REMAPPED_HPA | 5);
+        let entry = guest_leaf_of_the_remapped_page(&h);
+        let leaf = h.read_u64(entry);
+        h.write_u64(entry, leaf | GUEST_WRITABLE);
+        put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 1 << 14);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_EXCEPTION + 14);
+    }
+
+    /// APM Vol. 2 15.12 and 15.12.4: `int n` checks no exception intercept, whatever its vector,
+    /// and the #BP one is for opcode CC.
+    #[test]
+    fn the_two_byte_int_3_is_not_the_exception() {
+        for (code, exit) in [
+            (&[0xcd, 0x03][..], VMEXIT_CPUID),
+            (&[0xcc], VMEXIT_EXCEPTION + 3),
+            // with a needless operand-size prefix
+            (&[0x66, 0xcc], VMEXIT_EXCEPTION + 3),
+        ] {
+            let mut h = rig_with_handler(code, ASM_CPUID, &[3]);
+            put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 1 << 3);
+            run(&mut h);
+            assert_eq!(get(&h, VMCB_EXITCODE, 8), exit, "{code:02x?}");
+        }
+    }
+
+    /// APM Vol. 2 15.12.5; RIP is `into`'s own (15.12).
+    #[test]
+    fn an_into_that_traps_is_the_intercepted_overflow_exception() {
+        let mut h = rig(&[0xce]);
+        let (efer, cr0, cr3, cr4) = (h.cpu.efer, h.cpu.cr0, h.cpu.cr3, h.cpu.cr4);
+        set_guest_mode(&mut h, efer, cr0, cr3, cr4, FLAT_CODE32);
+        put(&mut h, SAVE_RFLAGS, 8, RESERVED_ONE | OF);
+        put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 1 << 4);
+        put(&mut h, SAVE_IDTR + SEGMENT_LIMIT, 4, 0);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_EXCEPTION + 4);
+        assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE);
+    }
+
+    /// APM Vol. 2 table 15-7: a DR move's exceptions come before its intercept. Without that a
+    /// hypervisor that performs the move for the guest skips the guest's own general detect.
+    #[test]
+    fn a_debug_register_moves_faults_come_before_its_intercept() {
+        const CR4_DE: u64 = 1 << 3;
+        const GENERAL_DETECT: u64 = 1 << 13;
+        const READ_DR6: [u8; 3] = [0x0f, 0x21, 0xf0];
+        const WRITE_DR7: [u8; 3] = [0x0f, 0x23, 0xf8];
+        const READ_DR4: [u8; 3] = [0x0f, 0x21, 0xe0];
+        let exit_of = |code: &[u8], dr7: u64, cr4: u64, rax: u64| {
+            let mut h = rig(code);
+            put(&mut h, VMCB_INTERCEPT_DR, 4, 0xffff_ffff);
+            put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 0xffff_ffff);
+            put(&mut h, SAVE_DR7, 8, dr7 | 1 << 10);
+            put(&mut h, SAVE_RAX, 8, rax);
+            let guest_cr4 = get(&h, SAVE_CR4, 8);
+            put(&mut h, SAVE_CR4, 8, guest_cr4 | cr4);
+            run(&mut h);
+            get(&h, VMCB_EXITCODE, 8)
+        };
+        assert_eq!(exit_of(&READ_DR6, 0, 0, 0), VMEXIT_DR_READ + 6);
+        assert_eq!(
+            exit_of(&READ_DR6, GENERAL_DETECT, 0, 0),
+            VMEXIT_EXCEPTION + 1
+        );
+        assert_eq!(
+            exit_of(&WRITE_DR7, GENERAL_DETECT, 0, 0),
+            VMEXIT_EXCEPTION + 1
+        );
+        assert_eq!(exit_of(&WRITE_DR7, 0, 0, 1 << 32), VMEXIT_EXCEPTION + 13);
+        assert_eq!(exit_of(&READ_DR4, 0, 0, 0), VMEXIT_DR_READ + 4);
+        assert_eq!(exit_of(&READ_DR4, 0, CR4_DE, 0), VMEXIT_EXCEPTION + 6);
+    }
+
+    /// The hypervisor maps the page and the guest runs the call again: one branch, not two.
+    #[test]
+    fn a_branch_that_exits_is_counted_when_it_completes() {
+        const MSR_PERF_CTL0: u32 = 0xc001_0200;
+        const MSR_PERF_CTR0: u32 = 0xc001_0201;
+        const RETIRED_BRANCHES_EVERYWHERE: u64 = 0xc2 | 3 << 16 | 1 << 22;
+        let mut h = nested_rig(&ASM_CALL_THEN_CPUID);
+        put(&mut h, SAVE_RSP, 8, NESTED_REMAPPED_GPA + 0x800);
+        h.write_u64(NPT + 0x3000, 0);
+        h.cpu
+            .wrmsr(MSR_PERF_CTL0, RETIRED_BRANCHES_EVERYWHERE)
+            .unwrap();
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF);
+        assert_eq!(h.cpu.rdmsr(MSR_PERF_CTR0).unwrap(), 0);
+        h.write_u64(NPT + 0x3000, NESTED_REMAPPED_HPA | 7);
+        resume(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
+        assert_eq!(h.cpu.rdmsr(MSR_PERF_CTR0).unwrap(), 1);
+    }
+
     #[test]
     fn the_avic_doorbell_is_write_only() {
         let mut h = rig(ASM_HLT);
@@ -5624,6 +5863,9 @@ mod tests {
         a_debug_trap_held_back_by_mov_ss_does_not_reach_the_host,
         a_deferred_exit_leaves_nothing_of_a_32_bit_guest_in_the_host,
         decode_assists_describe_the_guests_instruction,
+        an_exit_in_an_interrupt_shadow_reports_the_shadow,
+        a_shadow_stack_store_needs_a_writable_nested_page,
+        a_shadow_stack_store_sets_the_nested_dirty_bit,
     );
     #[test]
     fn mcommit_exits_when_intercepted_and_is_ud_without_efer_mcommit_otherwise() {
@@ -6679,6 +6921,11 @@ mod tests {
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_EXCEPTION + 14);
         assert_eq!(get(&h, VMCB_INTERRUPT_SHADOW, 8), INTERRUPT_SHADOW);
         let mut h = rig(&[0xfb, 0x0f, 0xa2]);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
+        assert_eq!(get(&h, VMCB_INTERRUPT_SHADOW, 8), INTERRUPT_SHADOW);
+        // nop; mov ss, ax (16-bit selector 0); cpuid, with the mov inside a JIT block
+        let mut h = rig(&[0x90, 0x31, 0xc0, 0x8e, 0xd0, 0x0f, 0xa2]);
         run(&mut h);
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_CPUID);
         assert_eq!(get(&h, VMCB_INTERRUPT_SHADOW, 8), INTERRUPT_SHADOW);

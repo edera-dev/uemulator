@@ -18,6 +18,16 @@ pub(crate) const VECTOR_GENERAL_PROTECTION: u8 = 13;
 pub(crate) const VECTOR_PAGE_FAULT: u8 = 14;
 pub(crate) const VECTOR_MACHINE_CHECK: u8 = 18;
 
+/// An instruction that raises its own vector (`Cpu::software_interrupt`).
+#[derive(Clone, Copy)]
+pub(crate) struct SoftwareInterrupt {
+    /// Where it starts: `rip` is already past it.
+    pub start: u64,
+    /// `int n`, rather than `int3` or `into`. SVM takes those two for exceptions, and `int 3`
+    /// (CD 03) not.
+    pub int_n: bool,
+}
+
 /// Long-mode IDT entries are 16 bytes.
 const IDT_ENTRY_BYTES: u64 = 16;
 /// Error codes for faults caused by an IDT entry are `vector * 8` with this bit (IDT) set.
@@ -225,12 +235,10 @@ impl Cpu {
         // delivered cannot rewind a later delivery.
         // `vmrun` injects `int3` and `into` as exceptions.
         let breakpoint_or_overflow = matches!(vector, VECTOR_BREAKPOINT | VECTOR_OVERFLOW);
-        let software_interrupt_start = self
-            .software_interrupt_start
+        let software_interrupt = self
+            .software_interrupt
             .take()
             .filter(|_| software || (first_is_exception && breakpoint_or_overflow));
-        let one_byte =
-            software_interrupt_start.is_some_and(|start| self.rip.wrapping_sub(start) == 1);
         let mut class = if first_is_exception {
             fault_class(vector)
         } else {
@@ -238,9 +246,8 @@ impl Cpu {
         };
         for _ in 0..MAX_DELIVERY_ATTEMPTS {
             self.svm_note_guest_cr2();
-            // No exception uses vector 2, so a hardware event there is an NMI. `int3` and `into`,
-            // one byte long, are exceptions to SVM.
-            let kind = if software && !(breakpoint_or_overflow && one_byte) {
+            // No exception uses vector 2, so a hardware event there is an NMI.
+            let kind = if software && software_interrupt.is_none_or(|interrupt| interrupt.int_n) {
                 super::svm::EVENT_TYPE_SOFTWARE
             } else if vector == super::NMI_VECTOR {
                 super::svm::EVENT_TYPE_NMI
@@ -252,7 +259,7 @@ impl Cpu {
             let result = self.deliver(vector, error_code, software);
             // Whatever comes instead of the handler finds the CPU on the `int` instruction.
             if result.is_err()
-                && let Some(start) = software_interrupt_start
+                && let Some(SoftwareInterrupt { start, .. }) = software_interrupt
             {
                 self.rip = start;
             }

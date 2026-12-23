@@ -1,7 +1,7 @@
 use super::debug::{OP_SYSCALL, OP_SYSRET};
 use super::decode::*;
 use super::exception::{
-    Exception, VECTOR_BREAKPOINT, VECTOR_SEGMENT_NOT_PRESENT, VECTOR_STACK_FAULT,
+    Exception, SoftwareInterrupt, VECTOR_BREAKPOINT, VECTOR_SEGMENT_NOT_PRESENT, VECTOR_STACK_FAULT,
 };
 use super::flags::*;
 use super::mem::AccessKind;
@@ -1944,7 +1944,10 @@ impl Cpu {
             }
             // int3
             0xcc => {
-                self.software_interrupt_start = Some(self.rip);
+                self.software_interrupt = Some(SoftwareInterrupt {
+                    start: self.rip,
+                    int_n: false,
+                });
                 self.rip = next;
                 return Err(Exception::Fault {
                     vector: VECTOR_BREAKPOINT,
@@ -1957,7 +1960,10 @@ impl Cpu {
                 if self.redirect_software_interrupt(i.imm as u8, next)? {
                     return Ok(());
                 }
-                self.software_interrupt_start = Some(self.rip);
+                self.software_interrupt = Some(SoftwareInterrupt {
+                    start: self.rip,
+                    int_n: true,
+                });
                 self.rip = next;
                 return Err(Exception::Fault {
                     vector: i.imm as u8,
