@@ -804,7 +804,7 @@ impl Cpu {
             flags: SEG_FLAGS_CODE64,
         };
         self.seg[SEG_SS] = Seg {
-            sel: selector_base + 8,
+            sel: selector_base.wrapping_add(8),
             base: 0,
             limit: FLAT_LIMIT,
             flags: SEG_FLAGS_FLAT_DATA,
@@ -903,7 +903,11 @@ impl Cpu {
         self.need_cpl0()?;
         let selector_base = (self.star >> STAR_SYSRET_SELECTOR_SHIFT) as u16 & !SELECTOR_RPL_MASK;
         let (code_selector, code_flags, target) = if i.opsize == 8 {
-            (selector_base + 16, USER_CODE64_FLAGS, self.gpr[RCX])
+            (
+                selector_base.wrapping_add(16),
+                USER_CODE64_FLAGS,
+                self.gpr[RCX],
+            )
         } else {
             (
                 selector_base,
@@ -920,7 +924,7 @@ impl Cpu {
             flags: code_flags,
         };
         self.seg[SEG_SS] = Seg {
-            sel: (selector_base + 8) | SELECTOR_RPL_USER,
+            sel: selector_base.wrapping_add(8) | SELECTOR_RPL_USER,
             base: 0,
             limit: FLAT_LIMIT,
             flags: USER_DATA_FLAGS,
@@ -977,8 +981,10 @@ impl Cpu {
             return Err(Exception::general_protection(0));
         }
         let mut seg = self.load_system_descriptor(sel, SYSTEM_TYPE_TSS64_AVAILABLE)?;
-        let high_dword_address =
-            self.gdtr.base + (sel & SELECTOR_OFFSET_MASK) as u64 + DESC_HIGH_DWORD_OFFSET;
+        let high_dword_address = self
+            .gdtr
+            .base
+            .wrapping_add((sel & SELECTOR_OFFSET_MASK) as u64 + DESC_HIGH_DWORD_OFFSET);
         // The write comes before the TR update so a faulting store leaves TR as it was.
         let high_dword = self.read_sys(high_dword_address, 4)?;
         self.write_sys(
@@ -1286,10 +1292,10 @@ impl Cpu {
                 let table = if reg == 0 { self.gdtr } else { self.idtr };
                 self.write(addr, 2, table.limit as u64)?;
                 match self.table_register_base_bytes(i) {
-                    8 => self.write(addr + 2, 8, table.base)?,
-                    4 => self.write(addr + 2, 4, table.base)?,
+                    8 => self.write(addr.wrapping_add(2), 8, table.base)?,
+                    4 => self.write(addr.wrapping_add(2), 4, table.base)?,
                     // 16-bit operand size stores a 24-bit base, with the top byte zero
-                    _ => self.write(addr + 2, 4, table.base & TABLE_BASE_24_MASK)?,
+                    _ => self.write(addr.wrapping_add(2), 4, table.base & TABLE_BASE_24_MASK)?,
                 }
             }
             // lgdt, lidt
@@ -1301,9 +1307,9 @@ impl Cpu {
                 };
                 let limit = self.read(addr, 2)? as u16;
                 let base = match self.table_register_base_bytes(i) {
-                    8 => self.read(addr + 2, 8)?,
-                    4 => self.read(addr + 2, 4)?,
-                    _ => self.read(addr + 2, 4)? & TABLE_BASE_24_MASK,
+                    8 => self.read(addr.wrapping_add(2), 8)?,
+                    4 => self.read(addr.wrapping_add(2), 4)?,
+                    _ => self.read(addr.wrapping_add(2), 4)? & TABLE_BASE_24_MASK,
                 };
                 let table = DescriptorTable { base, limit };
                 if reg == 2 {

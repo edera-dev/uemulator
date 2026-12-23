@@ -904,10 +904,11 @@ impl Cpu {
         let mut raw = [0u8; 10];
         if address.is_multiple_of(EXTENDED_ALIGNMENT) {
             raw[..8].copy_from_slice(&self.read(address, 8)?.to_le_bytes());
-            raw[8..].copy_from_slice(&(self.read(address + 8, 2)? as u16).to_le_bytes());
+            raw[8..]
+                .copy_from_slice(&(self.read(address.wrapping_add(8), 2)? as u16).to_le_bytes());
         } else {
             for (offset, byte) in raw.iter_mut().enumerate() {
-                *byte = self.read(address + offset as u64, 1)? as u8;
+                *byte = self.read(address.wrapping_add(offset as u64), 1)? as u8;
             }
         }
         Ok(raw)
@@ -921,10 +922,10 @@ impl Cpu {
                 significand,
             } = Extended::from_bytes(raw);
             self.write(address, 8, significand)?;
-            return self.write(address + 8, 2, sign_exponent as u64);
+            return self.write(address.wrapping_add(8), 2, sign_exponent as u64);
         }
         for (offset, byte) in raw.iter().enumerate() {
-            self.write(address + offset as u64, 1, *byte as u64)?;
+            self.write(address.wrapping_add(offset as u64), 1, *byte as u64)?;
         }
         Ok(())
     }
@@ -1039,7 +1040,7 @@ impl Cpu {
                 4 => {
                     let mut bcd = [0u8; BCD_BYTES];
                     for (offset, byte) in bcd.iter_mut().enumerate() {
-                        *byte = self.read(a + offset as u64, 1)? as u8;
+                        *byte = self.read(a.wrapping_add(offset as u64), 1)? as u8;
                     }
                     self.x87_load(env, |_| Extended::from_bytes(bcd_to_ext(bcd)));
                 }
@@ -1050,7 +1051,7 @@ impl Cpu {
                     };
                     if env.proceeds() {
                         for (offset, byte) in bcd.iter().enumerate() {
-                            self.write(a + offset as u64, 1, *byte as u64)?;
+                            self.write(a.wrapping_add(offset as u64), 1, *byte as u64)?;
                         }
                         self.fpop();
                     }
@@ -1100,11 +1101,11 @@ impl Cpu {
     fn fnstenv(&mut self, a: u64, word: u8) -> ExecResult<()> {
         let step = word as u64;
         self.write(a, word, self.fcw as u64)?;
-        self.write(a + ENV_FSW_INDEX * step, word, self.fsw as u64)?;
+        self.write(a.wrapping_add(ENV_FSW_INDEX * step), word, self.fsw as u64)?;
         let tag_word = self.full_tag();
-        self.write(a + ENV_FTW_INDEX * step, word, tag_word as u64)?;
+        self.write(a.wrapping_add(ENV_FTW_INDEX * step), word, tag_word as u64)?;
         for index in ENV_POINTER_FIRST_INDEX..ENV_WORDS {
-            self.write(a + index * step, word, 0)?;
+            self.write(a.wrapping_add(index * step), word, 0)?;
         }
         // fnstenv masks all exceptions after saving the environment, so nothing is pending any
         // more (the image keeps ES; loading it back makes the exception pending again).
@@ -1171,10 +1172,10 @@ impl Cpu {
         Ok(())
     }
 
-    /// #GP(0) unless the 512-byte area is 16-byte aligned, checked on the linear address before
+    /// #GP(0) unless the 512-byte area is 16-byte aligned (or if it wraps), checked on the linear address before
     /// anything is read or written.
     pub(super) fn check_fxsave_alignment(&self, a: u64) -> ExecResult<()> {
-        if a & (FXSAVE_ALIGNMENT - 1) != 0 {
+        if a & (FXSAVE_ALIGNMENT - 1) != 0 || a.checked_add(FXSAVE_AREA_SIZE - 1).is_none() {
             return Err(Exception::general_protection(0));
         }
         Ok(())

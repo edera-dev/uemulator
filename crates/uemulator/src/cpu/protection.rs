@@ -52,7 +52,7 @@ impl Cpu {
             return Err(Exception::general_protection(0));
         }
         let low = self.read(address, 8)?;
-        let linear = self.read(address + 8, 8)?;
+        let linear = self.read(address.wrapping_add(8), 8)?;
         if low & INVPCID_DESCRIPTOR_RESERVED != 0 {
             return Err(Exception::general_protection(0));
         }
