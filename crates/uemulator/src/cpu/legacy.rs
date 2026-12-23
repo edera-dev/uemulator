@@ -9,9 +9,10 @@
 //! les/lds), and the segment loads.
 
 use super::decode::{CodeMode, Insn, NO_SEG};
-use super::exception::Exception;
+use super::exception::{Exception, SoftwareInterrupt, VECTOR_OVERFLOW};
 use super::exec::{Loc, address_mask};
 use super::flags::*;
+use super::mem::AccessKind;
 use super::modes::real_mode_segment;
 use super::*;
 
@@ -27,7 +28,6 @@ const WORD_MASK: u64 = 0xffff;
 const DWORD_MASK: u64 = 0xffff_ffff;
 const ENTER_LEVEL_MASK: u16 = 31;
 const VECTOR_BOUND_RANGE: u8 = 5;
-const VECTOR_OVERFLOW: u8 = 4;
 /// Registers pusha stores, in push order; popa reads them back in reverse and skips SP.
 const PUSHA_ORDER: [usize; 8] = [
     GPR_RAX, GPR_RCX, GPR_RDX, GPR_RBX, GPR_RSP, GPR_RBP, 6, GPR_RDI,
@@ -95,9 +95,13 @@ impl Cpu {
         let osz = i.opsize;
         let saved_rsp = self.gpr[GPR_RSP];
         let saved_ssp = self.cet.ssp;
-        let result = self
-            .push_return_address(osz, next & mask(osz), shadow)
-            .and_then(|()| self.branch_near(i, target));
+        let return_address = next & mask(osz);
+        let pushed = if i.is_call_through_memory() {
+            self.push_return_address_past_operand(osz, return_address)
+        } else {
+            self.push_return_address(osz, return_address, shadow)
+        };
+        let result = pushed.and_then(|()| self.branch_near(i, target));
         if result.is_err() {
             self.gpr[GPR_RSP] = saved_rsp;
             self.cet.ssp = saved_ssp;
@@ -313,7 +317,10 @@ impl Cpu {
             }
             0xce => {
                 if self.eflags_full() & OF != 0 {
-                    self.software_interrupt_start = Some(self.rip);
+                    self.software_interrupt = Some(SoftwareInterrupt {
+                        start: self.rip,
+                        int_n: false,
+                    });
                     self.rip = next;
                     return Err(Exception::Fault {
                         vector: VECTOR_OVERFLOW,
@@ -490,8 +497,16 @@ impl Cpu {
                 }
                 _ => return Ok(false),
             },
-            0xa4..=0xa7 | 0xaa..=0xaf => return self.string_op_legacy(i, next).map(|()| true),
-            0x6c..=0x6f => return self.string_io(i, next).map(|()| true),
+            0xa4..=0xa7 | 0xaa..=0xaf => {
+                return self
+                    .count_iterations(i, next, Self::string_iterations_legacy)
+                    .map(|()| true);
+            }
+            0x6c..=0x6f => {
+                return self
+                    .count_iterations(i, next, Self::string_io_iterations)
+                    .map(|()| true);
+            }
             _ => return Ok(false),
         }
         self.rip = next;
@@ -541,7 +556,8 @@ impl Cpu {
         Ok(())
     }
 
-    /// daa / das (`subtract` selects das). SDM: the final CF depends only on the original AL and CF.
+    /// daa / das (`subtract` selects das). In the pseudocode of SDM vol. 2, DAA and DAS, daa's
+    /// final CF depends only on the original AL and CF, but das also keeps the borrow of the low digit's adjustment.
     fn decimal_adjust(&mut self, subtract: bool) {
         let flags = self.eflags_full();
         let original = self.gpr[GPR_RAX] & BYTE_MASK;
@@ -555,8 +571,8 @@ impl Cpu {
                 al.wrapping_add(BCD_ADJUST_LOW)
             } & BYTE_MASK;
         }
-        let carry = original > BCD_BYTE_LIMIT || old_carry;
-        if carry {
+        let adjust_high = original > BCD_BYTE_LIMIT || old_carry;
+        if adjust_high {
             al = if subtract {
                 al.wrapping_sub(BCD_ADJUST_HIGH)
             } else {
@@ -565,7 +581,8 @@ impl Cpu {
         }
         self.write_gpr(0, 1, true, al);
         let mut result = szp_flags(al, 1);
-        if carry {
+        let low_borrowed = subtract && aux && original < BCD_ADJUST_LOW;
+        if adjust_high || low_borrowed {
             result |= CF;
         }
         if aux {
@@ -599,7 +616,12 @@ impl Cpu {
 
     /// movs/cmps/stos/lods/scas outside 64-bit mode: SI/DI/CX by the address size, the source
     /// through DS (or the override) and the destination always through ES.
-    fn string_op_legacy(&mut self, i: &Insn, next: u64) -> ExecResult<()> {
+    fn string_iterations_legacy(
+        &mut self,
+        i: &Insn,
+        next: u64,
+        iterations: &mut u64,
+    ) -> ExecResult<()> {
         let op = i.op as u8;
         let size = if op & 1 == 0 { 1 } else { i.opsize };
         let amask = address_mask(i);
@@ -615,7 +637,6 @@ impl Cpu {
         } else {
             SEG_DS
         };
-        let mut iterations = 0;
         loop {
             if rep && self.gpr[GPR_RCX] & amask == 0 {
                 break;
@@ -677,27 +698,29 @@ impl Cpu {
             }
             let count = self.gpr[GPR_RCX].wrapping_sub(1) & amask;
             self.write_address_register(GPR_RCX, count, i);
-            iterations += 1;
+            *iterations += 1;
             if compares {
                 let zf = self.eflags_full() & ZF != 0;
                 if (i.rep == REP_REPE && !zf) || (i.rep == REP_REPNE && zf) {
                     break;
                 }
             }
-            if (iterations >= REP_ITERATIONS_PER_SLICE || self.rep_must_pause()) && count != 0 {
-                self.icount += iterations;
-                self.pmu.unretired += iterations + 1;
+            if (*iterations >= REP_ITERATIONS_PER_SLICE || self.rep_must_pause()) && count != 0 {
+                self.pmu.unretired += 1;
                 return Ok(());
             }
         }
-        self.icount += iterations;
-        self.pmu.unretired += iterations;
         self.rip = next;
         Ok(())
     }
 
     /// ins / outs, in every mode: the port is DX, the memory side is ES:DI (ins) or DS:SI (outs).
-    pub(super) fn string_io(&mut self, i: &Insn, next: u64) -> ExecResult<()> {
+    pub(super) fn string_io_iterations(
+        &mut self,
+        i: &Insn,
+        next: u64,
+        iterations: &mut u64,
+    ) -> ExecResult<()> {
         let op = i.op as u8;
         let input = op < 0x6e;
         let size = if op & 1 == 0 {
@@ -720,7 +743,6 @@ impl Cpu {
         } else {
             SEG_DS
         };
-        let mut iterations = 0;
         loop {
             if rep && self.gpr[GPR_RCX] & amask == 0 {
                 break;
@@ -730,6 +752,10 @@ impl Cpu {
             if input {
                 let destination = self.gpr[GPR_RDI] & amask;
                 let to = self.segment_access(SEG_ES, destination, size, true)?;
+                // Reading a port can take the byte from the device, so the store must not fault
+                // after it: the instruction would run again and lose data.
+                self.translate(to, AccessKind::Write, false)?;
+                self.translate(to.wrapping_add(size as u64 - 1), AccessKind::Write, false)?;
                 let value = self.dev.lock().io_in(port, size, now);
                 self.write(to, size, value as u64)?;
                 self.write_address_register(GPR_RDI, destination.wrapping_add(step), i);
@@ -753,15 +779,12 @@ impl Cpu {
             }
             let count = self.gpr[GPR_RCX].wrapping_sub(1) & amask;
             self.write_address_register(GPR_RCX, count, i);
-            iterations += 1;
-            if (iterations >= REP_ITERATIONS_PER_SLICE || self.rep_must_pause()) && count != 0 {
-                self.icount += iterations;
-                self.pmu.unretired += iterations + 1;
+            *iterations += 1;
+            if (*iterations >= REP_ITERATIONS_PER_SLICE || self.rep_must_pause()) && count != 0 {
+                self.pmu.unretired += 1;
                 return Ok(());
             }
         }
-        self.icount += iterations;
-        self.pmu.unretired += iterations;
         self.rip = next;
         Ok(())
     }

@@ -30,7 +30,7 @@ use crate::cpu::{Cpu, TLB_DISPLACED_OFFSET, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSE
 /// to the entry address with one `add_imm_lsl12`.
 const TLB_EXEC_PAGES: u32 = (TLB_EXEC_OFFSET >> 12) as u32;
 
-pub(crate) use super::emit::Addrs;
+pub(crate) use super::emit::{Addrs, Scratch};
 
 /// The trampoline placed at the start of the code buffer, followed by the stubs and thunks
 /// every block reaches with a direct branch. See the module docs of `emit.rs`.
@@ -134,8 +134,11 @@ fn reload_pinned(asm: &mut Asm) {
     }
 }
 
-fn bytes(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+fn bytes(words: &[u32]) -> &[u8] {
+    // The host is little-endian too, so the words' bytes are in order already.
+    const _: () = assert!(cfg!(target_endian = "little"));
+    // SAFETY: any initialized word is four bytes.
+    unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, size_of_val(words)) }
 }
 
 const JUMP_CACHE_ARGUMENT: u32 = 2;
@@ -148,7 +151,7 @@ const _: () = assert!(ICOUNT == FRAME_POINTER);
 /// 16-byte aligned frame: fp/lr, then the callee-saved registers the blocks use. Those are x19 and
 /// x20 (`CPU`, `TLB_BASE`), x21 (`PAGE_BASE`) and x22..x28 (guest registers), then the slots
 /// below.
-const FRAME_SIZE: i32 = 384;
+const FRAME_SIZE: i32 = 400;
 const SAVE_X21: u32 = 88;
 /// The jump cache of the vCPU running the block, which the run loop passes to the trampoline: the
 /// code (and so the chain stub) is shared by every vCPU, the cache is not.
@@ -203,8 +206,13 @@ const EFLAGS_STUB_SLOTS: i32 = 296;
 const _: () = assert!(
     SAVE_VECTORS + 16 * SAVED_VECTORS.len() as i32 <= SHIFT_OPERAND_SLOT as i32
         && OVERFLOW_SLOT as i32 + 8 <= EFLAGS_STUB_SLOTS
-        && EFLAGS_STUB_SLOTS + 10 * 8 <= FRAME_SIZE
+        && EFLAGS_STUB_SLOTS + 10 * 8 <= SAVED_FLAG_RESULT_SLOT as i32
+        && SAVED_FLAG_SOURCE_SLOT as i32 + 8 <= FRAME_SIZE
 );
+/// What a pending flag record names, once the guest register it was in has been written: the
+/// result or first operand, and the second operand (`emit::FlagOperand::Saved`).
+pub(crate) const SAVED_FLAG_RESULT_SLOT: u32 = 376;
+pub(crate) const SAVED_FLAG_SOURCE_SLOT: u32 = 384;
 
 /// Builds `extern "C" fn(cpu: *mut Cpu, block: u64, jump_cache: u64, valid: u64)
 /// -> u64` (the call in `Cpu::step_block`).
@@ -372,10 +380,12 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         displaced_probe: [false, true].map(|stores| {
             core::array::from_fn(|shift| displaced_probe(&mut asm, stores, 1 << shift))
         }),
+        stack_refill: [false, true]
+            .map(|stores| core::array::from_fn(|shift| stack_refill(&mut asm, stores, 1 << shift))),
     };
     asm.finish();
     Prologue {
-        code: bytes(&asm.code),
+        code: bytes(&asm.code).to_vec(),
         addrs,
     }
 }
@@ -990,8 +1000,8 @@ fn thunk(asm: &mut Asm, access: Access, exit_fail: u64, arm_float: Stub, disarm:
         call_if_armed(asm, disarm);
         asm.mov_imm(CALL_TARGET, helper);
         asm.blr(CALL_TARGET);
-        // Before the status check: the fail path's exit stub stores them again, and a nested
-        // page fault taken as a #VMEXIT inside the helper changed rsp and rax in `Cpu`.
+        // Before the status check: the fail path's exit stub stores them again, and the call
+        // clobbered the caller-saved ones.
         reload_pinned(asm);
         asm.cbnz(LOAD_STATUS, fail, true);
         extend_result(asm, access, 0);
@@ -1147,6 +1157,59 @@ fn displaced_probe(asm: &mut Asm, stores: bool, alignment: u64) -> Stub {
     asm.ret();
     asm.bind(swap);
     asm.mov_imm(page, 1);
+    asm.ret();
+    Stub(start)
+}
+
+/// Where a probe of the stack entry (`Gen::probe_stack_entry`) goes that missed: looks for the
+/// range in the slot's data and displaced entries, and copies one that lets stores through to the
+/// stack entry, for the next. In: the range's start in `SCRATCH_A` and its last access's in
+/// `SCRATCH_C`, both multiples of `alignment` or neither. Out: as `displaced_probe`, and it touches
+/// no more than that either.
+fn stack_refill(asm: &mut Asm, stores: bool, alignment: u64) -> Stub {
+    const STACK_ENTRY: i32 = -(core::mem::size_of::<TlbEntry>() as i32);
+    const TLB_ENTRY_SHIFT: u32 = core::mem::size_of::<TlbEntry>().trailing_zeros();
+    const SLOT_BITS: u32 = TLB_ENTRIES_PER_MODE.trailing_zeros();
+    let (tag, addend, page) = (SCRATCH_A, SCRATCH_B, SCRATCH_C);
+    let start = asm.here();
+    let (miss, copy, hit) = (asm.label(), asm.label(), asm.label());
+    // In two pages.
+    asm.eor(tag, tag, page, true);
+    asm.lsr_imm(tag, tag, PAGE_SHIFT);
+    asm.cbnz(tag, miss, true);
+    if alignment > 1 {
+        assert!(asm.and_imm(tag, page, alignment - 1, true));
+        asm.cbnz(tag, miss, true);
+    }
+    // The page's number from here on.
+    asm.lsr_imm(page, page, PAGE_SHIFT);
+    asm.ubfx(tag, page, 0, SLOT_BITS, true);
+    asm.add_lsl(tag, TLB_BASE, tag, TLB_ENTRY_SHIFT);
+    asm.ldp_off(tag, addend, tag, 0);
+    asm.eor_lsl(tag, tag, page, PAGE_SHIFT);
+    asm.cbz(tag, copy, true);
+    if !stores {
+        // Rights bits alone do not stop a load, but such an entry is not for the stack's.
+        asm.lsr_imm(tag, tag, PAGE_SHIFT);
+        asm.cbz(tag, hit, true);
+    }
+    asm.lsl_imm(tag, page, PAGE_SHIFT);
+    load_displaced_entry(asm, tag, addend, tag);
+    asm.eor_lsl(tag, tag, page, PAGE_SHIFT);
+    asm.cbz(tag, copy, true);
+    if !stores {
+        asm.lsr_imm(tag, tag, PAGE_SHIFT);
+        asm.cbnz(tag, miss, true);
+        count_displaced_hit(asm, tag, miss);
+        asm.b(hit);
+    }
+    asm.bind(miss);
+    asm.mov_imm(page, 1);
+    asm.ret();
+    asm.bind(copy);
+    asm.stp_off(page, addend, TLB_BASE, STACK_ENTRY);
+    asm.bind(hit);
+    asm.mov(page, a64::XZR);
     asm.ret();
     Stub(start)
 }
@@ -1395,9 +1458,10 @@ pub(crate) fn compile_block(
     shadow_stack: bool,
     host_float: bool,
     resolve: ResolveTarget,
+    scratch: &mut Scratch,
 ) -> CompiledBlock {
-    let compile = |far_test_branches: bool| {
-        let mut generator = Gen::new(addr, addrs, insns);
+    let compile = |far_test_branches: bool, scratch: Scratch| {
+        let mut generator = Gen::reusing(addr, addrs, insns, scratch);
         generator.asm.far_test_branches = far_test_branches;
         generator.ordered_memory = ordered;
         generator.rcpc = ordered && host_has_rcpc();
@@ -1431,9 +1495,10 @@ pub(crate) fn compile_block(
     let far = FAR_TEST_BRANCHES.with(|far| far.get());
     #[cfg(not(test))]
     let far = false;
-    let mut generator = compile(far);
+    let mut code = core::mem::take(&mut scratch.code);
+    let mut generator = compile(far, core::mem::take(scratch));
     if generator.asm.test_branch_out_of_reach {
-        generator = compile(true);
+        generator = compile(true, generator.into_scratch());
         debug_assert!(
             !generator.asm.test_branch_out_of_reach,
             "a tbz without a long form"
@@ -1441,7 +1506,7 @@ pub(crate) fn compile_block(
     }
     #[cfg(jit_profile)]
     {
-        generator.profile.code = bytes(&generator.asm.code);
+        generator.profile.code = bytes(&generator.asm.code).to_vec();
         generator.profile.host = core::mem::take(&mut generator.asm.roles)
             .into_iter()
             .enumerate()
@@ -1452,18 +1517,24 @@ pub(crate) fn compile_block(
             })
             .collect();
     }
-    CompiledBlock {
-        code: bytes(&generator.asm.code),
+    code.extend_from_slice(bytes(&generator.asm.code));
+    let compiled = CompiledBlock {
+        code,
         inlined: generator.inlined,
         body_offset: generator.body_offset,
-        links: generator.links,
+        links: core::mem::take(&mut generator.links),
         flag_records_skipped: generator.flag_records_skipped,
-        relocs: generator.asm.relocs,
+        relocs: core::mem::take(&mut generator.asm.relocs),
         #[cfg(test)]
         instruction_words: generator.asm.instruction_words,
         #[cfg(jit_profile)]
-        profile: Some(generator.profile),
-    }
+        profile: Some(core::mem::replace(
+            &mut generator.profile,
+            super::profile::BlockProfile::new(&[], &[], 0),
+        )),
+    };
+    *scratch = generator.into_scratch();
+    compiled
 }
 
 /// Every host address a block compiled against `addrs` may name in a relocation
@@ -1497,7 +1568,8 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     symbols.push(addrs.arm_float.address());
     symbols.push(addrs.load_stack[stack_slot_index(4)].address());
     symbols.push(addrs.store_stack[stack_slot_index(4)].address());
-    let displaced_probes = addrs.displaced_probe.iter().flatten();
+    let displaced_probes = addrs.displaced_probe.iter().chain(&addrs.stack_refill);
+    let displaced_probes = displaced_probes.flatten();
     symbols.extend(displaced_probes.map(|stub| stub.address()));
     symbols
 }

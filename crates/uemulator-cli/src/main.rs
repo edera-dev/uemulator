@@ -1,6 +1,7 @@
 mod args;
 mod bootstrap;
 mod checkpoints;
+mod console_writer;
 mod firmware;
 mod frontend;
 mod gpu;
@@ -904,10 +905,9 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
             remove,
             source,
             uefi,
-            mut runtime,
+            runtime,
         } => {
             let machine = machines::load(&home, &name)?;
-            // Before `prepare_boot` copies a checkpoint's disks back.
             run::refuse_runtime_conflicts(&runtime)?;
             let boot = machines::boot_settings(&machine, &hardware, &linux, &remove)?;
             if boot.gpu {
@@ -922,10 +922,6 @@ fn quick_command(cmd: QuickCmd) -> Result<Option<ExitReason>, String> {
                 runtime.resume_from.as_deref(),
                 quick::download,
             )?;
-            runtime.checkpoint_files_restored = runtime
-                .resume_from
-                .as_deref()
-                .is_some_and(checkpoints::is_checkpoint);
             if let Some(hint) = machines::installer_hint(&machine, &launch) {
                 eprintln!("{hint}");
             }

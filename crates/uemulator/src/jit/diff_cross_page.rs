@@ -243,4 +243,8 @@ fn writing_the_target_page_unlinks_the_cross_page_links_into_it() {
     assert_same(&jitted.harness, &interpreted.harness);
     assert_eq!(jitted.harness.cpu.gpr[RAX], 20 + 20 * 3);
     assert!(stats(&jitted.harness).cross_page_linked > before.cross_page_linked);
+    // The new block's own link is one of the two; the other is in the first page's block, which
+    // is still the old one and was only waiting for a block to lead to.
+    jitted.harness.cpu.jit.as_mut().unwrap().clear_jump_cache();
+    assert_eq!(run_loop(&mut jitted.harness, 1000), 1);
 }

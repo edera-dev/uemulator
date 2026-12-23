@@ -4,11 +4,13 @@
  *
  *   x86_64-linux-musl-gcc -O2 -static -o target/perf-guest/ubench hack/perf/guest/ubench.c
  *
- * `ubench [all|sys|mem|disk|net|netmany|netrr|randread] [path or host]`; `net` needs `netsrv.py` on the host.
+ * `ubench [all|sys|mem|disk|blockdev|net|netmany|netrr|randread] [path or host]`; `net` needs `netsrv.py` on
+ * the host, and `blockdev DEVICE` (disk.py runs it) overwrites the disk it is given.
  * Every line is `name value unit`, which `ab.py` collects. Times are the guest's own clock, which
  * follows the host's on the realtime clock (the default).
  */
 #define _GNU_SOURCE
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,6 +76,93 @@ static void bench_disk(const char *path, size_t total_mb) {
     for (long i = 0; i < n / 4; i++) { s = s * 1103515245 + 12345; if (pwrite(fd, buf, 4096, (off_t)(s % blocks) * 4096) != 4096) { perror("pwrite"); return; } }
     report("disk rand write 4K", n / 4 / (now() - t), "IOPS");
     close(fd); unlink(path);
+}
+
+/* A whole block device without a file system, so the host side is as large a part as it gets. The
+ * first pass writes blocks the image has never held, which is where a udisk image allocates. */
+static void bench_blockdev(const char *path) {
+    size_t bs = 1 << 20, mb = 256; char *buf = aligned_alloc(4096, bs); memset(buf, 0x5a, bs);
+    int fd = open(path, O_RDWR | O_DIRECT); if (fd < 0) { perror("open"); return; }
+    for (int pass = 0; pass < 2; pass++) {
+        double t = now();
+        for (size_t i = 0; i < mb; i++) if (pwrite(fd, buf, bs, i << 20) != (ssize_t)bs) { perror("write"); return; }
+        report(pass ? "seq overwrite 1M" : "seq first write 1M", mb / (now() - t), "MB/s");
+    }
+    fsync(fd);
+    double t = now();
+    for (size_t i = 0; i < 4 * mb; i++) if (pread(fd, buf, bs, (i % mb) << 20) != (ssize_t)bs) { perror("read"); return; }
+    report("seq read 1M", 4 * mb / (now() - t), "MB/s");
+    long blocks = mb * 256, n = 40000; unsigned s = 12345;
+    t = now();
+    for (long i = 0; i < n; i++) { s = s * 1103515245 + 12345; if (pread(fd, buf, 4096, (off_t)(s / 65536 * 7 % blocks) * 4096) != 4096) { perror("pread"); return; } }
+    report("rand read 4K", n / (now() - t), "IOPS");
+    memset(buf, 0x5a, bs); t = now();
+    for (long i = 0; i < n; i++) { s = s * 1103515245 + 12345; if (pwrite(fd, buf, 4096, (off_t)(s / 65536 * 7 % blocks) * 4096) != 4096) { perror("pwrite"); return; } }
+    report("rand write 4K", n / (now() - t), "IOPS");
+    memset(buf, 0, bs); t = now();
+    for (size_t i = 0; i < mb; i++) if (pwrite(fd, buf, bs, (off_t)(mb + i) << 20) != (ssize_t)bs) { perror("write"); return; }
+    report("seq zero write 1M", mb / (now() - t), "MB/s");
+    memset(buf, 0x5a, bs); fsync(fd); t = now();
+    for (long i = 0; i < 100; i++) { pwrite(fd, buf, 4096, (off_t)(2 * mb + i) << 20); fsync(fd); }
+    report("fsync after a new block", 100 / (now() - t), "per_s");
+    t = now();
+    for (long i = 0; i < 100; i++) { pwrite(fd, buf, 4096, (off_t)(2 * mb + i) << 20); fsync(fd); }
+    report("fsync after an overwrite", 100 / (now() - t), "per_s");
+    close(fd);
+}
+
+/* How late a 1 ms timer's signal reaches a CPU that computes. */
+static double timer_due, late_sum, late_max; static long late_count; static timer_t lateness_timer;
+static void on_timer(int signal) {
+    (void)signal; double late = now() - timer_due;
+    late_sum += late; late_count++; if (late > late_max) late_max = late;
+    timer_due += 1e-3 * (1 + timer_getoverrun(lateness_timer));
+}
+static void start_timer(void) {
+    struct sigaction action = { .sa_handler = on_timer, .sa_flags = SA_RESTART }; sigaction(SIGALRM, &action, NULL);
+    struct sigevent event = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGALRM };
+    timer_create(CLOCK_MONOTONIC, &event, &lateness_timer);
+    struct itimerspec at = { .it_interval = { 0, 1000000 } }; clock_gettime(CLOCK_MONOTONIC, &at.it_value);
+    at.it_value.tv_sec++; timer_due = at.it_value.tv_sec + at.it_value.tv_nsec * 1e-9;
+    timer_settime(lateness_timer, TIMER_ABSTIME, &at, NULL);
+}
+
+/* Two CPUs read random blocks of `bs` bytes while two others compute, each pinned to its own: what
+ * the readers cost the others, through whatever the emulator makes its vCPUs share. */
+static void bench_shared(const char *path, size_t bs, double seconds) {
+    enum { CHILDREN = 4, READERS = 2 };
+    size_t span = 256 << 20; char *buf = aligned_alloc(4096, 1 << 20); memset(buf, 0x5a, 1 << 20);
+    int fd = open(path, O_RDWR | O_DIRECT); if (fd < 0) { perror("open"); return; }
+    for (size_t at = 0; at < span; at += 1 << 20) if (pwrite(fd, buf, 1 << 20, at) != 1 << 20) { perror("write"); return; }
+    fsync(fd);
+    struct { int reader; long done, timers; double late_sum, late_max; } result;
+    int results[2]; if (pipe(results)) return;
+    for (int i = 0; i < CHILDREN; i++) {
+        if (fork()) continue;
+        unsigned long cpus = 1ul << i; syscall(SYS_sched_setaffinity, 0, sizeof cpus, &cpus);
+        long done = 0; unsigned s = i + 1; volatile unsigned sink;
+        if (i >= READERS) start_timer();
+        for (double end = now() + seconds; now() < end; done++) {
+            if (i < READERS) { s = s * 1103515245 + 12345; if (pread(fd, buf, bs, (off_t)(s / 65536 * 7 % (span / bs)) * bs) != (ssize_t)bs) { perror("pread"); break; } }
+            else { for (int k = 0; k < 1000000; k++) s = s * 1103515245 + 12345; sink = s; }
+        }
+        (void)sink; signal(SIGALRM, SIG_IGN);
+        memset(&result, 0, sizeof result); result.reader = i < READERS; result.done = done;
+        result.timers = late_count; result.late_sum = late_sum; result.late_max = late_max;
+        write(results[1], &result, sizeof result); _exit(0);
+    }
+    long total[2] = { 0, 0 };
+    for (int i = 0; i < CHILDREN; i++) {
+        if (read(results[0], &result, sizeof result) != sizeof result) continue;
+        total[result.reader] += result.done; late_sum += result.late_sum; late_count += result.timers;
+        if (result.late_max > late_max) late_max = result.late_max;
+    }
+    while (wait(NULL) > 0) {}
+    report("reads beside computing", total[1] / seconds, "IOPS");
+    report("computing beside reads", total[0] / seconds, "Mloops/s");
+    report("timer lateness mean", late_sum / late_count * 1e9, "ns");
+    report("timer lateness max", late_max * 1e6, "us");
+    close(fd);
 }
 
 static int dial(const char *ip, int port) {
@@ -145,6 +234,8 @@ int main(int argc, char **argv) {
     if (!strcmp(what, "all") || !strcmp(what, "sys")) bench_syscall(2000000);
     if (!strcmp(what, "all") || !strcmp(what, "mem")) { bench_mem(4096, 200000, "4K"); bench_mem(64 << 10, 20000, "64K"); bench_mem(64 << 20, 10, "64M"); }
     if (!strcmp(what, "all") || !strcmp(what, "disk")) bench_disk(argc > 2 ? argv[2] : "/root/bench.dat", 512);
+    if (!strcmp(what, "blockdev") && argc > 2) bench_blockdev(argv[2]);
+    if (!strcmp(what, "shared") && argc > 4) bench_shared(argv[2], atol(argv[3]), atof(argv[4]));
     if (!strcmp(what, "randread")) {
         const char *path = argc > 2 ? argv[2] : "/root/bench.dat";
         int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_DIRECT, 0644); char *buf = aligned_alloc(4096, 1 << 20); memset(buf, 1, 1 << 20);

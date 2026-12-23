@@ -620,7 +620,10 @@ impl Cpu {
             REG_FS_BASE => self.seg[SEG_FS].base = value64,
             REG_GS_BASE => self.seg[SEG_GS].base = value64,
             REG_KERNEL_GS_BASE => self.kgsbase = value64,
-            REG_CR2 => self.cr2 = value64,
+            REG_CR2 => {
+                self.cr2 = value64;
+                self.svm_note_guest_cr2();
+            }
             REG_DR0..=REG_DR3 => self.dr[register - REG_DR0] = value64,
             // Checked above, so the write cannot fault; it applies the fixed bits as MOV DR does.
             REG_DR6 => _ = self.write_debug_register(DR6, value64),

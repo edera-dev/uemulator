@@ -1,19 +1,20 @@
 //! Hardware task switching with 32-bit TSSes: `jmp`/`call` to a TSS or task gate, an interrupt
 //! through a task gate, and `iret` with EFLAGS.NT set. 16-bit TSSes are not switched to.
 
-use super::exception::{Exception, VECTOR_INVALID_TSS, VECTOR_SEGMENT_NOT_PRESENT};
+use super::exception::{
+    Exception, VECTOR_GENERAL_PROTECTION, VECTOR_INVALID_TSS, VECTOR_SEGMENT_NOT_PRESENT,
+};
 use super::flags::*;
 use super::legacy::selector_is_null;
 use super::legacy_flow::TaskSwitchSource;
 use super::modes::real_mode_segment;
+use super::sys::DR7;
 use super::*;
 
 const SELECTOR_RPL_MASK: u16 = 3;
 const SELECTOR_ERROR_CODE_MASK: u16 = 0xfffc;
 const SELECTOR_OFFSET_MASK: u16 = 0xfff8;
 const SELECTOR_TI_LDT: u16 = 1 << 2;
-const WORD_MASK: u64 = 0xffff;
-const DWORD_MASK: u64 = 0xffff_ffff;
 const TSS_TYPE_SHIFT: u32 = 8;
 const TSS_TYPE_MASK: u32 = 0xf;
 const TSS_TYPE_32_AVAILABLE: u32 = 9;
@@ -33,11 +34,25 @@ const TSS_LDT: u64 = 96;
 const TSS_TRAP_WORD: u64 = 100;
 const TSS_TRAP_BIT: u64 = 1;
 const TSS_MIN_LIMIT: u64 = 0x67;
+/// DR7 bits L0-L3.
+const DR7_LOCAL_ENABLES: u64 = 0x55;
 /// TSS segment slots in memory order.
 const TSS_SEGMENT_ORDER: [usize; 6] = [SEG_ES, SEG_CS, SEG_SS, SEG_DS, SEG_FS, SEG_GS];
 
 fn type_of(seg: &Seg) -> u32 {
     (seg.flags >> TSS_TYPE_SHIFT) & TSS_TYPE_MASK
+}
+
+/// A selector or descriptor that does not fit a new task or an inner stack is #TS where a segment
+/// load raises #GP. What can be repaired and tried again keeps its own vector: a page fault on the
+/// table, a segment that is not present.
+pub(super) fn general_protection_as_invalid_tss(error: Exception, selector: u16) -> Exception {
+    match error {
+        Exception::Fault { vector, .. } if vector == VECTOR_GENERAL_PROTECTION => {
+            Cpu::tss_selector_fault(VECTOR_INVALID_TSS, selector)
+        }
+        other => other,
+    }
 }
 
 impl Cpu {
@@ -52,7 +67,7 @@ impl Cpu {
         }
         let (lo, _) = self
             .read_desc(selector)
-            .map_err(|_| Self::tss_selector_fault(VECTOR_INVALID_TSS, selector))?;
+            .map_err(|error| general_protection_as_invalid_tss(error, selector))?;
         let dword0 = lo as u32;
         let dword1 = (lo >> 32) as u32;
         let base = ((dword0 >> 16) | ((dword1 & 0xff) << 16) | (dword1 & 0xff00_0000)) as u64;
@@ -168,10 +183,15 @@ impl Cpu {
         loaded_tss.flags |= TSS_BUSY_BIT as u32;
         self.tr = loaded_tss;
         self.cr0 |= super::sys::CR0_TS;
-        if self.cr0 & CR0_PG != 0 && self.cr3 != incoming_cr3 {
-            self.cr3 = incoming_cr3;
-            self.flush_tlb();
-            self.flush_decode();
+        // A task's own breakpoints end with it (SDM Vol. 3B 18.2.4, L0-L3).
+        self.dr[DR7] &= !DR7_LOCAL_ENABLES;
+        if self.cr0 & CR0_PG != 0 {
+            // As a MOV to CR3: PAE paging reads the PDPTEs of the new tables, even for the same CR3.
+            let changed = self.cr3 != incoming_cr3;
+            self.write_cr3(incoming_cr3)?;
+            if changed {
+                self.flush_decode();
+            }
         }
         self.gpr[..8].copy_from_slice(&registers);
         self.rip = incoming_eip;
@@ -186,7 +206,8 @@ impl Cpu {
             let mask = self.stack_mask();
             sp = sp.wrapping_sub(4) & mask;
             let linear = self.stack_linear(sp, 4, true)?;
-            self.write_sys(linear, 4, code as u64)?;
+            // With the new task's rights: its CPL is in force.
+            self.write_stack(linear, 4, code as u64)?;
             self.set_stack_pointer(sp);
         }
         if debug_trap {
@@ -195,7 +216,9 @@ impl Cpu {
         Ok(())
     }
 
-    /// Loads LDTR and the segment registers of the incoming task; any bad one is #TS.
+    /// Loads LDTR and the segment registers of the incoming task. A selector or descriptor that
+    /// does not fit its register is #TS; a segment that is not present is #NP, or #SS for the stack
+    /// and #TS for the LDT (SDM Vol. 3A, "Exception Conditions Checked During a Task Switch").
     fn load_task_segments(&mut self, selectors: [u16; 6], ldt: u16, v86: bool) -> ExecResult<()> {
         if v86 {
             for (slot, register) in TSS_SEGMENT_ORDER.into_iter().enumerate() {
@@ -210,7 +233,7 @@ impl Cpu {
                 return Err(Self::tss_selector_fault(VECTOR_INVALID_TSS, ldt));
             }
             let seg = self.tss_descriptor(ldt)?;
-            if seg.flags & SEG_NON_SYSTEM != 0 || type_of(&seg) != TSS_TYPE_LDT {
+            if seg.flags & SEG_NON_SYSTEM != 0 || type_of(&seg) != TSS_TYPE_LDT || !seg.present() {
                 return Err(Self::tss_selector_fault(VECTOR_INVALID_TSS, ldt));
             }
             self.ldtr = seg;
@@ -221,9 +244,21 @@ impl Cpu {
         let new_cpl = (code_selector & SELECTOR_RPL_MASK) as u8;
         let code = self
             .load_desc_seg(code_selector, false)
-            .map_err(|_| Self::tss_selector_fault(VECTOR_INVALID_TSS, code_selector))?;
-        if selector_is_null(code_selector) || !code.is_code() || !code.present() {
+            .map_err(|error| general_protection_as_invalid_tss(error, code_selector))?;
+        let conforming = code.flags & super::exec::SEG_TYPE_CONFORMING != 0;
+        let privilege_fits = if conforming {
+            code.dpl() <= new_cpl
+        } else {
+            code.dpl() == new_cpl
+        };
+        if selector_is_null(code_selector) || !code.is_code() || !privilege_fits {
             return Err(Self::tss_selector_fault(VECTOR_INVALID_TSS, code_selector));
+        }
+        if !code.present() {
+            return Err(Self::tss_selector_fault(
+                VECTOR_SEGMENT_NOT_PRESENT,
+                code_selector,
+            ));
         }
         self.seg[SEG_CS] = code;
         self.set_cpl(new_cpl);
@@ -235,20 +270,9 @@ impl Cpu {
             let selector = selectors[slot];
             let loaded = self
                 .checked_data_seg(register, selector, new_cpl)
-                .map_err(|error| match error {
-                    Exception::Fault {
-                        vector,
-                        error_code,
-                        software,
-                    } if vector != 14 => {
-                        let _ = (error_code, software);
-                        Self::tss_selector_fault(VECTOR_INVALID_TSS, selector)
-                    }
-                    other => other,
-                })?;
+                .map_err(|error| general_protection_as_invalid_tss(error, selector))?;
             self.seg[register] = loaded;
         }
-        let _ = (WORD_MASK, DWORD_MASK);
         Ok(())
     }
 }

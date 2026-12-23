@@ -938,6 +938,58 @@ fn contexts_save_and_load_objects_and_sessions() {
     assert!(client.tpm.session(session.handle).is_none());
 }
 
+/// `TPM_CAP_HANDLES` from `first`.
+fn listed_handles(client: &mut Client, first: u32) -> Vec<u32> {
+    const CAP_HANDLES: u32 = 1;
+    let query = marshal(|writer| {
+        writer.u32(CAP_HANDLES);
+        writer.u32(first);
+        writer.u32(16);
+    });
+    let answer = client
+        .call(CC_GET_CAPABILITY, &[], &mut [], &query, 0)
+        .unwrap()
+        .parameters;
+    let mut reader = Reader::new(&answer);
+    reader.u8().unwrap();
+    reader.u32().unwrap();
+    let count = reader.u32().unwrap();
+    (0..count).map(|_| reader.u32().unwrap()).collect()
+}
+
+const LOADED_SESSION_FIRST: u32 = 0x0200_0000;
+const SAVED_SESSION_FIRST: u32 = 0x0300_0000;
+
+/// `tpm2_flushcontext --saved-session` finds the sessions to flush this way; one it cannot see
+/// holds its slot until the next TPM Reset.
+#[test]
+fn a_saved_hmac_session_is_listed_with_the_saved_sessions() {
+    let mut client = Client::new(store());
+    let hmac = client.start_session(RH_NULL, SE_HMAC, SESSION_CONTINUE);
+    assert_eq!(listed_handles(&mut client, SAVED_SESSION_FIRST), []);
+    client
+        .call(CC_CONTEXT_SAVE, &[hmac.handle], &mut [], &[], 0)
+        .unwrap();
+    assert_eq!(listed_handles(&mut client, LOADED_SESSION_FIRST), []);
+    assert_eq!(
+        listed_handles(&mut client, SAVED_SESSION_FIRST),
+        [hmac.handle]
+    );
+}
+
+#[test]
+fn a_session_listing_goes_on_after_the_number_it_is_given() {
+    let mut client = Client::new(store());
+    let policy = client.start_session(RH_NULL, SE_POLICY, SESSION_CONTINUE);
+    let hmac = client.start_session(RH_NULL, SE_HMAC, SESSION_CONTINUE);
+    assert_eq!(
+        listed_handles(&mut client, LOADED_SESSION_FIRST),
+        [policy.handle, hmac.handle]
+    );
+    let next = LOADED_SESSION_FIRST + (policy.handle & 0xff_ffff) + 1;
+    assert_eq!(listed_handles(&mut client, next), [hmac.handle]);
+}
+
 #[test]
 fn the_linux_hmac_session_sequence_works() {
     // drivers/char/tpm/tpm2-sessions.c: the null primary, saved and flushed, loaded for each

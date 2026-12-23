@@ -60,7 +60,7 @@ x86-64: a 4-core Intel Xeon VM (AVX-512, VAES, VPCLMULQDQ, SHA), every vector lo
 | scalar FMA, `vfmadd*sd`/`ss` register and memory forms (9) | partial | partial | interpreter | WebAssembly has no fused multiply-add that rounds once |
 | AES-NI, VAES, PCLMULQDQ, VPCLMULQDQ (11) | inline | inline | interpreter | WebAssembly has no AES or carry-less multiply instruction; each goes through the whole interpreter instead of a helper |
 
-1077 forms go to the interpreter on every backend; the most executed in the corpus are the scalar FMA memory forms, `mul r/m8`, VEX `vmovd`/`vmovq` between general and vector registers, `mulss`/`mulsd` with a memory operand, `vroundsd`, x87 arithmetic and `vextracti128`. Those are coverage, not drift: project 4's burn-down of the plan-45 rows decides which matter.
+1077 forms go to the interpreter on every backend; the most executed in the corpus are the scalar FMA memory forms, `mul r/m8`, VEX `vmovd`/`vmovq` between general and vector registers, `mulss`/`mulsd` with a memory operand, `vroundsd`, x87 arithmetic and `vextracti128`. Those are coverage, not drift: project 4's burn-down of the plan-45 rows decides which matter. (It did: the 8- and 16-bit multiplies are lowered since, `vmovd`/`vmovq` already were, x87 got a short path in the helper, and none of the others shows on any row or in a Debian boot; see 06-jit.md, "What the exec helper does before the interpreter".)
 
 ## The shared lowering layer
 

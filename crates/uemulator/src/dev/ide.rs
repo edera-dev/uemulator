@@ -448,6 +448,7 @@ impl Channel {
                 self.set_signature();
                 self.raise();
             }
+            CMD_SET_FEATURES if self.features == FEATURE_DISABLE_WRITE_CACHE => self.abort(),
             CMD_RECALIBRATE_FIRST..=CMD_RECALIBRATE_LAST
             | CMD_SEEK
             | CMD_INITIALIZE_DEVICE_PARAMETERS

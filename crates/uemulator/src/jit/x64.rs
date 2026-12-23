@@ -6,6 +6,8 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+use super::blocks::emptied;
+
 use super::recorder::{Interrupted, Recorder, Role};
 use super::reloc::{Reloc, RelocEncoding, RelocTarget};
 
@@ -441,7 +443,7 @@ const OPCODE_GROUP9: u8 = 0xc7;
 const GROUP9_CMPXCHG16B: u8 = 1;
 
 /// A memory operand `[base + index << scale + disp]`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Mem {
     base: u8,
     /// `(register, log2 scale)`.
@@ -478,7 +480,7 @@ pub fn mem_idx(base: u8, index: u8, scale: u8, disp: i32) -> Mem {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Label(usize);
 
 pub struct Asm {
@@ -507,6 +509,12 @@ pub struct Asm {
     pub written: u16,
     /// What the `jit-profile` feature notes; empty without it.
     pub recorder: Recorder,
+}
+
+impl Default for Asm {
+    fn default() -> Asm {
+        Asm::new(0)
+    }
 }
 
 impl Asm {
@@ -593,6 +601,29 @@ impl Asm {
                 "block code may only call Rust through a spilling prologue stub (Gen::call)"
             );
         }
+    }
+
+    /// An assembler for code at `base` with nothing of this one but the memory of its lists.
+    pub fn restart(self, base: u64) -> Asm {
+        Asm {
+            code: emptied(self.code),
+            labels: emptied(self.labels),
+            fixups: emptied(self.fixups),
+            literals: emptied(self.literals),
+            wide_literals: emptied(self.wide_literals),
+            relocs: emptied(self.relocs),
+            ..Asm::new(base)
+        }
+    }
+
+    /// Makes room for what a block of `count` guest instructions usually takes, all at once.
+    pub fn expect_instructions(&mut self, count: usize) {
+        const USUAL_BYTES: usize = 96;
+        const USUAL_LABELS: usize = 4;
+        self.code.reserve(count * USUAL_BYTES);
+        self.labels.reserve(count * USUAL_LABELS);
+        self.fixups.reserve(count * USUAL_LABELS);
+        self.relocs.reserve(count);
     }
 
     /// What the instructions emitted until `leave_role` are for (`jit/profile.rs`).
@@ -927,6 +958,12 @@ impl Asm {
 
     pub fn st_imm16(&mut self, m: Mem, v: u16) {
         self.op_rm(true, false, false, &[0xc7], 0, m);
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// `mov m64, imm32`, which sign-extends the immediate.
+    pub fn st_imm32_sign_extended(&mut self, m: Mem, v: i32) {
+        self.op_rm(false, true, false, &[0xc7], 0, m);
         self.code.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -5917,6 +5954,7 @@ fn compare_and_immediate_store_to_memory_match_the_assembler() {
         ("cmp qword ptr [rbx + rcx*2 + 32], r9", |a| { a.cmp_mr(mem_idx(RBX, RCX, 1, 32), R9); }, &[0x4c, 0x39, 0x4c, 0x4b, 0x20]),
         ("cmp byte ptr [rax], 0", |a| { a.cmp_m8_imm(mem(RAX, 0), 0); }, &[0x80, 0x38, 0x00]),
         ("cmp byte ptr [rax], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, 0), 0x7f); }, &[0x80, 0x38, 0x7f]),
+        ("mov qword ptr [rsp + 128], 0", |a| { a.st_imm32_sign_extended(mem(RSP, 128), 0); }, &[0x48, 0xc7, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
         ("mov word ptr [rax], 0x1234", |a| { a.st_imm16(mem(RAX, 0), 0x1234); }, &[0x66, 0xc7, 0x00, 0x34, 0x12]),
         ("cmp byte ptr [rax - 305419896], 0", |a| { a.cmp_m8_imm(mem(RAX, -305419896), 0); }, &[0x80, 0xb8, 0x88, 0xa9, 0xcb, 0xed, 0x00]),
         ("cmp byte ptr [rax - 305419896], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, -305419896), 0x7f); }, &[0x80, 0xb8, 0x88, 0xa9, 0xcb, 0xed, 0x7f]),
