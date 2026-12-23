@@ -27,14 +27,16 @@ const NULL_CPU = 0;
 // once a block is compiled this thread, when it has nothing to compile, uses up most of the
 // budget with runs that only enter and leave it; the emulator's own runs of the block then use
 // up the rest. How much a run takes is the size of the block's baseline code, which nothing here
-// can see; `baselineSize` fits the 25,000 blocks of an Alpine boot on arm64, nine in ten of them
-// within 19%. A wrong guess is harmless: the block is optimized at once, or somewhat later.
+// can see; `baselineSize` is a line fitted to the 21,000 blocks of an Alpine boot on arm64. A wrong
+// guess is harmless for one block, which is optimized at once or somewhat later, but fit the line
+// again when what blocks look like changes (docs/plans/13-web.md): 13% too low for the median block
+// had two in three optimized at once, and a boot take 25% more instructions.
 const TIERING_BUDGET = 13_000_000;
 // Less left makes blocks fast sooner and costs more CPU time on code that never gets hot: with 1
 // million against 3, starting processes took 15% less time and an Alpine boot 20% more cycles, all
 // threads together (docs/plans/13-web.md).
 const BUDGET_LEFT = 1_000_000;
-const baselineSize = (bodySize) => 3.25 * bodySize + 390;
+const baselineSize = (bodySize) => 3.84 * bodySize + 438;
 // Blocks waiting to be warmed up, at most: each keeps its module alive. The newest go first, since
 // the oldest have had the most time to warm up by themselves.
 const MAX_COLD = 4096;
