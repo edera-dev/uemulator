@@ -2667,10 +2667,13 @@ impl<'a> Gen<'a> {
     /// Ends the block by continuing at the fixed page offset `target`, with `retired` instructions
     /// done, through a link slot in front of the chain stub's sequence. Within the block's page
     /// it is the slot alone; for another page see `cross_page_check`.
+    ///
+    /// A flag record still pending is stored behind a first slot, for successors that overwrite
+    /// the flags unread (`LinkSite::flags_unstored`).
     fn chain_to(&mut self, target: u64, retired: u32) {
         let outer = self.a.enter_role(Role::Exit);
-        self.flush_flags();
         if self.addrs.chain == 0 {
+            self.flush_flags();
             self.set_rip(target);
             self.exit_ok(retired);
             self.a.leave_role(outer);
@@ -2685,10 +2688,24 @@ impl<'a> Gen<'a> {
                 LinkEntry::Checked
             };
             self.pay_icount(retired);
+            let mut flags_unstored = None;
+            if let Some(pending) = self.pending_flags {
+                self.link_slot(target, None, entry);
+                flags_unstored = self.links.pop().map(|site| site.code_offset);
+                self.a.count_from(None, "exit storing flags");
+                self.flush_flags();
+                if pending.flush_clobbers_host_flags() && entry == LinkEntry::Checked {
+                    self.a.alu_mi(CMP, mem(RSP, ICOUNT_SLOT), 0);
+                }
+            }
             self.link_slot(target, None, entry);
+            if let Some(site) = self.links.last_mut() {
+                site.flags_unstored = flags_unstored;
+            }
             self.rip_to(OPERAND, target);
             self.count_transition(Transition::StubSamePage);
         } else {
+            self.flush_flags();
             let page = SCRATCH_A;
             self.rip_to(page, target & !PAGE_OFFSET_MASK);
             self.cross_page_check(target, page, retired);
