@@ -218,7 +218,7 @@ fn identify_lands_in_the_prds_and_ends_with_a_pio_setup_fis() {
     rig.issue(DISK_PORT, 3);
     assert_eq!(rig.read_port(DISK_PORT, PORT_CI), 0);
     assert_eq!(rig.byte_count(DISK_PORT, 3), 512);
-    let expected = identify_disk(DISK_SECTORS, MAX_MULTIPLE_SECTORS, Link::Serial);
+    let expected = identify_disk(DISK_SECTORS, MAX_MULTIPLE_SECTORS, 0, Link::Serial);
     assert_eq!(rig.get(DATA, 256), &expected[..256]);
     assert_eq!(rig.get(DATA + 0x1000, 256), &expected[256..]);
     let fis = rig.received(DISK_PORT, RECEIVED_PIO_SETUP);
@@ -432,7 +432,10 @@ fn identify_device_on_the_cd_aborts_with_the_packet_signature() {
     );
     rig.issue(CD_PORT, 0);
     assert_eq!(rig.byte_count(CD_PORT, 0), 512);
-    assert_eq!(rig.get(DATA, 2), &identify_packet_device(Link::Serial)[..2]);
+    assert_eq!(
+        rig.get(DATA, 2),
+        &identify_packet_device(0, Link::Serial)[..2]
+    );
 }
 
 #[test]
@@ -611,4 +614,28 @@ fn a_transfer_longer_than_the_buffer_moves_whole_and_a_short_one_after_it_is_exa
     rig.issue(DISK_PORT, 2);
     assert_eq!(rig.get(BACK, 512), [0xee; 512]);
     assert_eq!(rig.get(BACK + 512, 16), &payload[512..528]);
+}
+
+#[test]
+fn every_device_has_a_serial_number_of_its_own() {
+    /// IDENTIFY words 10-19.
+    const SERIAL: core::ops::Range<usize> = 20..40;
+    let image = || Disk::memory(vec![0; 16 * CD_SECTOR_BYTES]);
+    let mut rig = Rig::new();
+    rig.ahci = Ahci::new(vec![image(), image()], vec![image(), image()]);
+    let mut serials = Vec::new();
+    for port in 0..4 {
+        let command = if port < 2 {
+            CMD_IDENTIFY
+        } else {
+            CMD_IDENTIFY_PACKET
+        };
+        rig.start(port);
+        rig.prepare(port, 0, command_fis(command, 0, 0), None, &[(DATA, 512)]);
+        rig.issue(port, 0);
+        serials.push(rig.get(DATA, 512)[SERIAL].to_vec());
+    }
+    serials.sort();
+    serials.dedup();
+    assert_eq!(serials.len(), 4);
 }

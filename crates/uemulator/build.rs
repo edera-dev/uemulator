@@ -4,7 +4,7 @@
 //!
 //! Also defines `cfg(jit_stats)`: the `jit-stats` feature on a host with a JIT backend, which
 //! compiles the block transition counters into generated code (`src/jit/transitions.rs`), and
-//! `cfg(jit_profile)`, the `jit-profile` feature on aarch64 (`src/jit/profile.rs`).
+//! `cfg(jit_profile)`, the `jit-profile` feature likewise (`src/jit/profile.rs`).
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(freestanding)");
@@ -20,8 +20,7 @@ fn main() {
     if has_backend && std::env::var_os("CARGO_FEATURE_JIT_STATS").is_some() {
         println!("cargo:rustc-cfg=jit_stats");
     }
-    if arch == "aarch64" && os != "uefi" && std::env::var_os("CARGO_FEATURE_JIT_PROFILE").is_some()
-    {
+    if has_backend && os != "uefi" && std::env::var_os("CARGO_FEATURE_JIT_PROFILE").is_some() {
         println!("cargo:rustc-cfg=jit_profile");
     }
 }

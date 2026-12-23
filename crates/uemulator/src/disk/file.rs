@@ -198,6 +198,21 @@ impl ImageFile {
         })
     }
 
+    /// Claims the file for this handle until it is closed; false when another one, of this process
+    /// or another, has claimed it. A udisk image has one writer (the spec's "Writing"): a second
+    /// one overwrites the clusters the first appended. Advisory: readers are not kept out. Always
+    /// true on Windows, where a lock would refuse the others' reads too, and on file systems
+    /// without locks.
+    pub fn claim(&self) -> bool {
+        #[cfg(unix)]
+        return !matches!(
+            self.file.file.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        );
+        #[cfg(not(unix))]
+        true
+    }
+
     /// A new, empty file; fails if `path` exists, so an image is never created over another.
     pub fn create(path: impl AsRef<Path>) -> io::Result<ImageFile> {
         let file = OpenOptions::new()

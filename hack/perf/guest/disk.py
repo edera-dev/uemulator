@@ -65,7 +65,7 @@ def initramfs(args, out):
     if args.idle:
         work = "sleep %d" % args.idle
     elif args.serial:
-        work = "yes 0123456789abcdefghijklmnopqrstuvwxyz | head -c %d" % (args.serial << 10)
+        work = "yes 0123456789abcdefghijklmnopqrstuvwxyz | head -c %d; echo" % (args.serial << 10)
     with open(os.path.join(out, "tree", "init"), "w") as f:
         f.write(INIT % (" ".join(MODULES), work))
     os.chmod(os.path.join(out, "tree", "init"), 0o755)

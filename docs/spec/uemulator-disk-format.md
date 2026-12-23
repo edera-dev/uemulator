@@ -92,6 +92,10 @@ URL. It may be empty when whoever opens the overlay supplies the base itself, as
 for an in-memory overlay. The base may be a raw image or another udisk image, which may in turn
 have a base of its own.
 
+Nothing but the magic tells a raw image from a udisk one, so whatever lets a guest write a raw image
+must refuse a write that would leave the magic at its start. Otherwise the guest could write itself
+a header whose locator names any file of the host's, and read that file at the next boot.
+
 When the overlay is opened, the base must be exactly `backing_size` bytes long, and if
 `backing_id` is not all zeros, the base must be a udisk image whose `image_id` equals it. A
 mismatch is an error, not a warning: an overlay over a different base reads as a mix of two disks.

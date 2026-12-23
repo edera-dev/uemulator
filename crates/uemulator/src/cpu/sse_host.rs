@@ -607,20 +607,78 @@ fn fused_single(x: u64, y: u64, z: u64) -> Option<(u64, bool)> {
 }
 
 /// The exponent band in which `fused_double`'s error terms cannot underflow or overflow: products
-/// and results between 2^-900 and 2^1000 leave 106 bits of headroom below and a little above.
+/// and results between 2^-900 and 2^990 leave 106 bits of headroom below, and above what
+/// `exact_product` needs to split a factor (it multiplies it by 2^27).
 const FUSED_DOUBLE_MIN_EXPONENT: i32 = -900;
-const FUSED_DOUBLE_MAX_EXPONENT: i32 = 1000;
+const FUSED_DOUBLE_MAX_EXPONENT: i32 = 990;
 
-fn unbiased_exponent(bits: u64) -> i32 {
+pub(super) fn unbiased_exponent(bits: u64) -> i32 {
     ((bits >> DOUBLE.fraction_bits) & DOUBLE.exponent_mask()) as i32 - DOUBLE.bias()
 }
 
-fn in_fused_band(exponent: i32) -> bool {
+pub(super) fn in_fused_band(exponent: i32) -> bool {
     (FUSED_DOUBLE_MIN_EXPONENT..=FUSED_DOUBLE_MAX_EXPONENT).contains(&exponent)
 }
 
+/// Veltkamp's constant for splitting a double into two halves of at most 26 bits.
+const DOUBLE_SPLITTER: f64 = ((1u64 << 27) + 1) as f64;
+
+/// `x * y` as a rounded product and its exact error (Dekker), without a fused multiply-add. Exact
+/// while the factors are in `in_fused_band` (the split overflows past it) and the product is far enough
+/// above the smallest normal for its error to be a double.
+#[inline]
+fn exact_product(x: f64, y: f64) -> (f64, f64) {
+    let split = |value: f64| {
+        let scaled = DOUBLE_SPLITTER * value;
+        let high = scaled - (scaled - value);
+        (high, value - high)
+    };
+    let product = x * y;
+    let ((x_high, x_low), (y_high, y_low)) = (split(x), split(y));
+    let error = x_low * y_low - (((product - x_high * y_high) - x_low * y_high) - x_high * y_low);
+    (product, error)
+}
+
+/// `x + y` rounded to odd: truncated toward zero, with the last bit set when that was inexact.
+/// Also tells whether it was. Rounding the result again, to nearest and with at least two bits
+/// fewer, gives what rounding the exact sum once would have.
+#[inline]
+fn sum_to_odd(x: f64, y: f64) -> (f64, bool) {
+    let sum = x + y;
+    let error = sum_error!(x, y, sum);
+    let mut bits = sum.to_bits();
+    if error != 0.0 && bits & 1 == 0 {
+        // One ulp toward the error: away from zero when they have the same sign.
+        if (error > 0.0) == (sum > 0.0) {
+            bits += 1;
+        } else {
+            bits -= 1;
+        }
+    }
+    (f64::from_bits(bits), error != 0.0)
+}
+
+/// Double-precision fused multiply-add from ordinary additions and multiplications, and whether it
+/// was inexact: Boldo and Melquiond, "Emulation of a FMA and Correctly Rounded Sums: Proved
+/// Algorithms Using Rounding to Odd" (IEEE TC 2008), figure 6. The factors, the product and the
+/// addend must be in `in_fused_band` or zero, so that no error term underflows or overflows.
+pub(super) fn emulated_fused_double(x: f64, y: f64, z: f64) -> (f64, bool) {
+    let (product, product_error) = exact_product(x, y);
+    let low = z + product_error;
+    let low_error = sum_error!(z, product_error, low);
+    let high = product + low;
+    let high_error = sum_error!(product, low, high);
+    let (rest, rest_inexact) = sum_to_odd(low_error, high_error);
+    let result = high + rest;
+    // `rest` is at most about an ulp of `high`, so bits lost from it are below the result's too.
+    (
+        result,
+        rest_inexact || sum_error!(high, rest, result) != 0.0,
+    )
+}
+
 /// Double-precision fused multiply-add on a host instruction that rounds once, where there is
-/// one; elsewhere the soft engine does it.
+/// one; elsewhere `emulated_fused_double` does it.
 #[cfg(target_arch = "aarch64")]
 fn host_fused_double(x: f64, y: f64, z: f64) -> Option<f64> {
     let result: f64;
@@ -666,19 +724,26 @@ fn host_fused_double(_: f64, _: f64, _: f64) -> Option<f64> {
 /// underflows, which the exponent band guarantees.
 fn fused_double<const EXACT: bool>(x: u64, y: u64, z: u64) -> Option<(u64, bool)> {
     let (a, b, c) = (double(x), double(y), double(z));
-    let product_is_zero = is_zero(DOUBLE, x) || is_zero(DOUBLE, y);
-    if !product_is_zero && !in_fused_band(unbiased_exponent(x) + unbiased_exponent(y)) {
+    if is_zero(DOUBLE, x) || is_zero(DOUBLE, y) {
+        // The sum is the addend, or a zero by the add rule: exact.
+        return Some(((a * b + c).to_bits(), false));
+    }
+    if !in_fused_band(unbiased_exponent(x) + unbiased_exponent(y)) {
         return None;
     }
     if !is_zero(DOUBLE, z) && !in_fused_band(unbiased_exponent(z)) {
         return None;
     }
-    let result = host_fused_double(a, b, c)?;
+    let (result, emulated_inexact) = match host_fused_double(a, b, c) {
+        Some(result) => (result, None),
+        // The factors one by one too: `exact_product` splits them.
+        None if in_fused_band(unbiased_exponent(x)) && in_fused_band(unbiased_exponent(y)) => {
+            let (result, inexact) = emulated_fused_double(a, b, c);
+            (result, Some(inexact))
+        }
+        None => return None,
+    };
     let bits = result.to_bits();
-    if product_is_zero {
-        // The sum is the addend, or a zero by the add rule: exact.
-        return Some((bits, false));
-    }
     if result == 0.0 {
         // Inside the band the exact sum is a multiple of 2^-1005 or so, a normal number when it is
         // not zero, so a zero result is an exact cancellation (+0, as in the soft engine). Outside
@@ -691,6 +756,9 @@ fn fused_double<const EXACT: bool>(x: u64, y: u64, z: u64) -> Option<(u64, bool)
     }
     if !EXACT {
         return Some((bits, false));
+    }
+    if let Some(inexact) = emulated_inexact {
+        return Some((bits, inexact));
     }
     let product_high = a * b;
     let product_low = host_fused_double(a, b, -product_high)?;

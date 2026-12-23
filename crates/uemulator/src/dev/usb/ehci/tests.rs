@@ -342,6 +342,36 @@ fn a_short_in_follows_the_alternate_next_pointer() {
     );
 }
 
+/// Section 4.10.2 decides from the overlay, so also when the alternate qTD becomes active only
+/// after the walk that saw the short packet.
+#[test]
+fn a_short_in_waits_for_an_alternate_that_is_not_active_yet() {
+    let mut bus = Bus::new(vec![HidFunction::keyboard()]);
+    bus.take_and_reset_port(0);
+    bus.write(USBCMD, 0);
+    bus.ram[BUFFERS as usize..BUFFERS as usize + 8].copy_from_slice(&get_descriptor(1, 64));
+    let status = bus.qtd(3, LINK_TERMINATE, PID_OUT, 0, 0, true);
+    let active = bus.peek(status + QTD_TOKEN);
+    bus.poke(status + QTD_TOKEN, active & !TOKEN_ACTIVE);
+    let extra = bus.qtd(2, status as u32, PID_IN, 64, BUFFERS + 0x200, false);
+    let data = bus.qtd(1, extra as u32, PID_IN, 64, BUFFERS + 0x100, true);
+    bus.poke(data + 4, status as u32);
+    let setup = bus.qtd(0, data as u32, PID_SETUP, 8, BUFFERS, false);
+    bus.queue_head(ASYNC_QH, ASYNC_QH as u32 | LINK_TYPE_QH, 0, 0, 0, setup);
+    bus.write(ASYNCLISTADDR, ASYNC_QH as u32);
+    bus.write(USBCMD, USBCMD_RUN | USBCMD_ASYNC_ENABLE);
+    bus.advance(FRAME_NS);
+    assert_eq!(bus.peek(data + QTD_TOKEN) & TOKEN_ACTIVE, 0);
+    assert_ne!(bus.peek(extra + QTD_TOKEN) & TOKEN_ACTIVE, 0, "skipped");
+    bus.poke(status + QTD_TOKEN, active);
+    bus.advance(FRAME_NS);
+    assert_ne!(bus.peek(extra + QTD_TOKEN) & TOKEN_ACTIVE, 0, "skipped");
+    assert_eq!(
+        bus.peek(status + QTD_TOKEN) & (TOKEN_ACTIVE | TOKEN_HALTED),
+        0
+    );
+}
+
 #[test]
 fn the_doorbell_answers_with_interrupt_on_async_advance() {
     let mut bus = Bus::new(vec![]);

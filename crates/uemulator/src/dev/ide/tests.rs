@@ -445,3 +445,86 @@ fn the_pci_function_keeps_its_timing_registers() {
     config.write(0x00, 4, 0);
     assert_eq!(&config.config()[..2], &[0x86, 0x80]);
 }
+
+fn write_sector_bytes(ide: &mut Ide, base: u16, byte: u8) {
+    for _ in 0..ATA_SECTOR_BYTES / 2 {
+        ide.write(base, 2, u16::from_le_bytes([byte; 2]) as u32);
+    }
+}
+
+#[test]
+fn data_written_after_the_other_device_is_selected_reaches_no_disk() {
+    const MASTER: u32 = 0xe0;
+    const SLAVE: u32 = 0xf0;
+    let base = PRIMARY_COMMAND_BASE;
+    // One disk: the slave is absent. Three: the master and the slave of the primary channel
+    // are both disks (`positions`).
+    for disks in [1, 3] {
+        let images = (0..disks).map(|_| patterned(DISK_SECTORS, ATA_SECTOR_BYTES));
+        let mut ide = Ide::new(images.collect(), Vec::new());
+        ide.write(port(base, REG_DEVICE), 1, MASTER);
+        ide.write(port(base, REG_SECTOR_COUNT), 1, 1);
+        ide.write(port(base, REG_LBA_LOW), 1, 3);
+        ide.write(port(base, REG_STATUS_COMMAND), 1, CMD_WRITE_SECTORS as u32);
+        ide.write(port(base, REG_DEVICE), 1, SLAVE);
+        write_sector_bytes(&mut ide, base, 0xee);
+        assert_eq!(ide.read(base, 2), FLOATING_BUS);
+        // The master still waits for its sector.
+        ide.write(port(base, REG_DEVICE), 1, MASTER);
+        assert_eq!(status(&mut ide, base) & STATUS_DRQ, STATUS_DRQ);
+        write_sector_bytes(&mut ide, base, 0xdd);
+        assert_eq!(status(&mut ide, base), STATUS_DRDY | STATUS_DSC);
+        let offset = 3 * ATA_SECTOR_BYTES;
+        for (index, mut disk) in ide.into_disks().0.into_iter().enumerate() {
+            let mut sector = vec![0; ATA_SECTOR_BYTES];
+            disk.backend.read_at(offset as u64, &mut sector).unwrap();
+            let want = if index == 0 {
+                vec![0xdd; ATA_SECTOR_BYTES]
+            } else {
+                expected(ATA_SECTOR_BYTES, offset, ATA_SECTOR_BYTES)
+            };
+            assert!(sector == want, "disk {index} of {disks}");
+        }
+    }
+}
+
+#[test]
+fn a_packet_sent_to_an_absent_device_is_ignored() {
+    let mut ide = disk_and_cd();
+    let base = SECONDARY_COMMAND_BASE;
+    ide.write(port(base, REG_STATUS_COMMAND), 1, CMD_PACKET as u32);
+    ide.write(port(base, REG_DEVICE), 1, 0xb0);
+    for _ in 0..PACKET_BYTES / 2 {
+        ide.write(base, 2, 0);
+    }
+    assert_eq!(ide.read(base, 2), FLOATING_BUS);
+}
+
+#[test]
+fn every_device_has_a_serial_number_of_its_own() {
+    /// IDENTIFY words 10-19.
+    const SERIAL: core::ops::Range<usize> = 20..40;
+    let image = |sector_bytes| patterned(8, sector_bytes);
+    let mut ide = Ide::new(
+        vec![image(ATA_SECTOR_BYTES), image(ATA_SECTOR_BYTES)],
+        vec![image(CD_SECTOR_BYTES), image(CD_SECTOR_BYTES)],
+    );
+    let mut serials = Vec::new();
+    for base in [PRIMARY_COMMAND_BASE, SECONDARY_COMMAND_BASE] {
+        for device in [0xe0, 0xf0] {
+            ide.write(port(base, REG_DEVICE), 1, device);
+            ide.write(port(base, REG_STATUS_COMMAND), 1, CMD_IDENTIFY as u32);
+            if status(&mut ide, base) & STATUS_DRQ == 0 {
+                ide.write(
+                    port(base, REG_STATUS_COMMAND),
+                    1,
+                    CMD_IDENTIFY_PACKET as u32,
+                );
+            }
+            serials.push(read_bytes(&mut ide, base, ATA_SECTOR_BYTES)[SERIAL].to_vec());
+        }
+    }
+    serials.sort();
+    serials.dedup();
+    assert_eq!(serials.len(), 4);
+}

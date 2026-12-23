@@ -5,7 +5,7 @@
 use crate::prelude::*;
 use alloc::collections::BTreeMap;
 
-use super::{BlockBackend, io};
+use super::{BlockBackend, io, udisk};
 
 /// The bytes of an image file: a host file, a `Vec`, or ranges fetched over HTTP. Unlike a
 /// `BlockBackend` it may grow: a write past `len()` extends it, and the gap reads as zeros.
@@ -78,7 +78,8 @@ impl ImageStorage for Vec<u8> {
 }
 
 /// A raw disk image (the guest's bytes, nothing else) in any storage. Its capacity is the
-/// storage's length when it was opened; writes are refused when the storage is read-only.
+/// storage's length when it was opened; writes are refused when the storage is read-only, and so is
+/// one that would make the image look like a udisk (`forges_udisk`).
 pub struct RawImage {
     storage: Box<dyn ImageStorage>,
     len: u64,
@@ -91,6 +92,24 @@ impl RawImage {
             storage: Box::new(storage),
             len,
         }
+    }
+
+    /// Whether the image would start with the udisk magic after this write. Openers tell the
+    /// formats apart by it, so a guest that wrote a udisk header over its raw disk would choose
+    /// what the next boot opens as the image's base: any file of the host's.
+    fn forges_udisk(&mut self, offset: u64, data: &[u8]) -> io::Result<bool> {
+        const MAGIC_BYTES: usize = udisk::MAGIC.len();
+        if offset >= MAGIC_BYTES as u64 || data.is_empty() || self.len < MAGIC_BYTES as u64 {
+            return Ok(false);
+        }
+        let start = offset as usize;
+        let count = data.len().min(MAGIC_BYTES - start);
+        let mut head = [0; MAGIC_BYTES];
+        if count < MAGIC_BYTES {
+            self.storage.read_at(0, &mut head)?;
+        }
+        head[start..start + count].copy_from_slice(&data[..count]);
+        Ok(head == *udisk::MAGIC)
     }
 }
 
@@ -108,6 +127,9 @@ impl BlockBackend for RawImage {
         }
         // A write past the capacity would grow the storage, which `BlockBackend` forbids.
         super::checked_range(self.len, offset, data.len())?;
+        if self.forges_udisk(offset, data)? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.storage.write_at(offset, data)
     }
     fn flush(&mut self) -> io::Result<()> {

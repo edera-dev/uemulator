@@ -72,6 +72,8 @@ fn is_url(text: &str) -> bool {
 /// `relative` resolved against the URL `base` the way a browser resolves a relative link: an
 /// absolute path replaces the path, anything else replaces the last segment.
 fn join_url(base: &str, relative: &str) -> String {
+    // The query may have slashes of its own (a signed URL), and is not part of the path.
+    let base = base.split(['?', '#']).next().unwrap_or(base);
     let after_scheme = base.find("://").map_or(0, |at| at + 3);
     let path_start = base[after_scheme..]
         .find('/')
@@ -150,9 +152,13 @@ fn open_url(url: &str) -> Result<RemoteImage, String> {
 
 fn open_storage(location: &Location, read_only: bool) -> Result<Box<dyn ImageStorage>, String> {
     match location {
-        Location::File(path) => ImageFile::open(path, read_only)
-            .map(|file| Box::new(file) as Box<dyn ImageStorage>)
-            .map_err(|e| e.to_string()),
+        Location::File(path) => {
+            let file = ImageFile::open(path, read_only).map_err(|e| e.to_string())?;
+            if !read_only && !file.claim() {
+                return Err("another running machine is using it".into());
+            }
+            Ok(Box::new(file))
+        }
         Location::Url(_) if !read_only => Err(format!("{location} can only be opened read-only")),
         Location::Url(url) => open_url(url).map(|remote| Box::new(remote) as Box<dyn ImageStorage>),
     }
@@ -345,6 +351,13 @@ fn copy_to_raw(input: &mut dyn BlockBackend, path: &Path) -> Result<(), String> 
         .map_err(|e| e.to_string())?;
     file.set_len(input.len()).map_err(|e| e.to_string())?;
     copy_chunks(input, |offset, bytes| {
+        // A raw image is one without the udisk magic: with it, the copy would be opened as a udisk
+        // whose base the guest that wrote the disk chose.
+        if offset == 0 && !matches!(Udisk::probe(&mut bytes.to_vec()), Ok(None)) {
+            return Err(io::Error::other(
+                "the disk itself starts with a udisk header, so a raw copy would be taken for a udisk image; convert it to .udisk",
+            ));
+        }
         for (index, piece) in bytes.chunks(RAW_HOLE_BYTES).enumerate() {
             if piece.iter().any(|byte| *byte != 0) {
                 write_at(&file, piece, offset + (index * RAW_HOLE_BYTES) as u64)?;
@@ -456,6 +469,47 @@ mod tests {
         (0..len).map(|index| (index % 253) as u8).collect()
     }
 
+    /// The guest's disk holds a udisk header: as a raw file it would be opened as that udisk, and
+    /// its base, which the guest named, with it.
+    #[test]
+    fn a_disk_that_holds_a_udisk_header_is_not_converted_to_raw() {
+        let dir = TempDir::new("images-nested");
+        let inner = dir.path().join("inner.udisk");
+        create_udisk(&inner, Some(1 << 20), None, None).unwrap();
+        let header = fs::read(&inner).unwrap();
+        let outer = dir.path().join("outer.udisk");
+        create_udisk(&outer, Some(1 << 20), None, None).unwrap();
+        let mut disk = open_disk(&Location::File(outer.clone()), false).unwrap();
+        disk.write_at(0, &header[..4096]).unwrap();
+        disk.flush().unwrap();
+        drop(disk);
+        let raw = dir.path().join("out.raw");
+        let error = convert(&Location::File(outer), &raw, ImageFormat::Raw, None).unwrap_err();
+        assert!(error.contains("starts with a udisk header"), "{error}");
+        assert!(!raw.exists());
+    }
+
+    /// Booting a machine twice would have two writers append to one image.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_has_one_writer_at_a_time() {
+        let dir = TempDir::new("images-writers");
+        for name in ["disk.udisk", "disk.raw"] {
+            let path = dir.path().join(name);
+            match name {
+                "disk.raw" => write(&path, &[0; 4096]),
+                _ => drop(create_udisk(&path, Some(1 << 20), None, None).unwrap()),
+            }
+            let location = Location::File(path);
+            let writer = open_disk(&location, false).unwrap();
+            let refused = open_disk(&location, false).err().unwrap();
+            assert!(refused.contains("another running machine"), "{refused}");
+            assert!(open_disk(&location, true).is_ok(), "reading is allowed");
+            drop(writer);
+            assert!(open_disk(&location, false).is_ok());
+        }
+    }
+
     #[test]
     fn urls_join_like_links() {
         assert_eq!(
@@ -471,6 +525,12 @@ mod tests {
             "https://h:8080/c.udisk"
         );
         assert_eq!(join_url("http://h/", "c"), "http://h/c");
+        // A signed URL's query may hold slashes and is not part of the path.
+        assert_eq!(
+            join_url("http://h/a/b.udisk?sig=x/y#z", "c.udisk"),
+            "http://h/a/c.udisk"
+        );
+        assert_eq!(join_url("http://h?sig=x/y", "c"), "http://h/c");
     }
 
     #[test]

@@ -142,6 +142,9 @@ struct AhciDrive {
     #[snapshot(skip)]
     disk: DiskPort<()>,
     atapi: bool,
+    /// Among the disks, or among the CD/DVD drives.
+    #[snapshot(skip)]
+    index: usize,
     /// READ/WRITE MULTIPLE's block size; it only matters to IDENTIFY word 59 here.
     multiple_sectors: u16,
     /// The last packet command's sense: key, additional sense code.
@@ -633,7 +636,12 @@ impl Port {
         }
         match command {
             CMD_IDENTIFY => {
-                let data = identify_disk(drive.sectors(), drive.multiple_sectors, Link::Serial);
+                let data = identify_disk(
+                    drive.sectors(),
+                    drive.multiple_sectors,
+                    drive.index,
+                    Link::Serial,
+                );
                 transfer.scatter(&data, mem);
                 Ending::PioSetup(TaskFile::ok())
             }
@@ -709,7 +717,7 @@ fn atapi_command(
 ) -> Ending {
     match command {
         CMD_IDENTIFY_PACKET => {
-            transfer.scatter(&identify_packet_device(Link::Serial), mem);
+            transfer.scatter(&identify_packet_device(drive.index, Link::Serial), mem);
             Ending::PioSetup(TaskFile::ok())
         }
         CMD_PACKET => packet_ending(drive, packet, transfer, mem),
@@ -965,12 +973,19 @@ impl Ahci {
     pub fn new(disks: Vec<Disk>, cdroms: Vec<Disk>) -> Self {
         let mut drives: Vec<Option<AhciDrive>> = disks
             .into_iter()
-            .map(|disk| (disk, false))
-            .chain(cdroms.into_iter().map(|disk| (disk, true)))
-            .map(|(disk, atapi)| {
+            .enumerate()
+            .map(|(index, disk)| (disk, index, false))
+            .chain(
+                cdroms
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, disk)| (disk, index, true)),
+            )
+            .map(|(disk, index, atapi)| {
                 Some(AhciDrive {
                     disk: DiskPort::new(disk),
                     atapi,
+                    index,
                     multiple_sectors: MAX_MULTIPLE_SECTORS,
                     sense: (0, 0),
                     scratch: Vec::new(),
