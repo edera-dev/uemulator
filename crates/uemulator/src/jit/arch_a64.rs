@@ -1441,8 +1441,16 @@ pub(crate) fn compile_block(
     }
     #[cfg(jit_profile)]
     {
-        generator.profile.code = generator.asm.code.clone();
-        generator.profile.roles = core::mem::take(&mut generator.asm.roles);
+        generator.profile.code = bytes(&generator.asm.code);
+        generator.profile.host = core::mem::take(&mut generator.asm.roles)
+            .into_iter()
+            .enumerate()
+            .map(|(word, role)| super::profile::HostInsn {
+                start: word as u32 * 4,
+                length: 4,
+                role: Some(role),
+            })
+            .collect();
     }
     CompiledBlock {
         code: bytes(&generator.asm.code),

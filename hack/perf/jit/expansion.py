@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""How many host instructions the aarch64 JIT runs per guest instruction, on the guest
-hack/perf/tcg/image.py built (docs/plans/49-jit-one-to-one.md).
+"""How many host instructions the JIT runs per guest instruction, on the guest
+hack/perf/tcg/image.py built (docs/plans/49-jit-one-to-one.md, 50-jit-three-backends.md).
 
-    cargo build --release -p uemulator-cli --features jit-profile
+    cargo build --release -p uemulator-cli --features jit-profile [--target x86_64-apple-darwin]
+    cargo build --release -p uemulator-web --features jit-profile --target wasm32-unknown-unknown
     hack/perf/jit/expansion.py [--only ROW] [--binary UEMU] [--repeat N] [--save FILE] [--load FILE]
         [--against FILE] [--forms 40] [--blocks 0] [--grep REGEX]
 
@@ -19,6 +20,13 @@ they cost. `--repeat N` boots N times (and `none` N times) and gives the median 
 guest instruction; the tables are the median run's. Do that before believing a small difference, or
 one in a form or exit the change does not touch. The guest's addresses are the same in every boot
 (FIXED_LAYOUT in ../tcg/run.py); files saved before that was so do not compare.
+
+BINARY is an aarch64 or x86-64 uemulator, or a uemulator_web.wasm, which runs under Node through
+hack/wasm/boot.mjs. On x86-64 the counts are of the x86-64 instructions the JIT emitted, whether or not
+Rosetta translates them again. On WebAssembly they are wasm operators, NOT host instructions: V8 makes
+no code of most `local.get`s and constants and several instructions of others, so they say what a change
+to the generator did, not what it costs (ab.py --counters does), and compare only with another wasm
+build's. `block`, `loop`, `else` and `end` are listed (`-`) and not counted.
 
 Counts cover block code only, and every instruction emitted for a guest one, run or jumped over
 (jit/profile.rs)."""
@@ -47,12 +55,14 @@ def profile(binary, only):
     bench.UEMU = binary
     command = bench.uemu_command(command_line(only), False, "")
     result = subprocess.run(command + ["--debug"], stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
-    rows, roles, blocks = {}, [], {}
+    rows, roles, blocks, host = {}, [], {}, "aarch64"
     for line in (result.stdout + result.stderr).decode(errors="replace").splitlines():
         if not line.startswith("jitprofile\t"):
             continue
         _, kind, *fields = line.rstrip("\r").split("\t")
-        if kind == "roles":
+        if kind == "host":
+            host = fields[0]
+        elif kind == "roles":
             roles = fields
         elif kind in ("form", "tail"):
             rows[f"{kind} {fields[0]}"] = [int(value) for value in fields[1:]]
@@ -67,7 +77,7 @@ def profile(binary, only):
                 blocks[key] = [[[span[0], span[2], span[3]] for span in spans], counts]
     if not rows:
         sys.exit(f"expansion: no profile in the output of {binary}; build it with --features jit-profile")
-    return {"roles": roles, "rows": rows, "blocks": blocks}
+    return {"host": host, "roles": roles, "rows": rows, "blocks": blocks}
 
 
 def baselines(binary, count):
@@ -108,7 +118,7 @@ def subtract(row, none):
         if len(before) != len(counts):
             before = [0] * len(counts)
         blocks[key] = [spans, [max(0, a - b) for a, b in zip(counts, before)]]
-    return {"roles": row["roles"], "rows": rows, "blocks": blocks}
+    return {"host": row["host"], "roles": row["roles"], "rows": rows, "blocks": blocks}
 
 
 def disassemble(triple, chunks):
@@ -126,13 +136,92 @@ def disassemble(triple, chunks):
     return output
 
 
-def host_words(text):
-    """aarch64 words are printed as numbers; the disassembler wants memory order."""
-    return "".join(bytes.fromhex(text[at:at + 8])[::-1].hex() for at in range(0, len(text), 8))
+def wasm_names():
+    """{opcode: name} and the same for the SIMD opcodes, from the encoder's own constants."""
+    with open(os.path.join(bench.ROOT, "crates/uemulator/src/jit/wasm_encode.rs")) as f:
+        source = f.read()
+    tables = []
+    for module in ("op", "simd"):
+        body = source.split(f"pub(crate) mod {module} {{", 1)[1].split("\n}", 1)[0]
+        constants = re.findall(r"pub const (\w+): u(?:8|32) = (0x[0-9a-f]+);", body)
+        tables.append({int(value, 16): re.sub(r"^(local|[iv]\d+(?:x\d+)?|f\d+(?:x\d+)?)_", r"\1.", name.lower())
+                       for name, value in constants})
+    return tables
+
+
+def wasm_operators(text, names):
+    """The operators of `text` (hex), one string each, split as `measure_operator` does."""
+    code, at, output = bytes.fromhex(text), 0, []
+
+    def leb(signed=False):
+        nonlocal at
+        value = shift = 0
+        while True:
+            byte = code[at]
+            at += 1
+            value |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80:
+                return value - (1 << shift) if signed and byte & 0x40 else value
+
+    while at < len(code):
+        opcode = code[at]
+        at += 1
+        name, operands = names[0].get(opcode, f"op_{opcode:02x}"), []
+        if opcode in (0x02, 0x03, 0x04):
+            at += 1
+        elif opcode in (0x0C, 0x0D, 0x10, 0x12, 0x20, 0x21, 0x22, 0x23, 0x24):
+            operands = [leb()]
+        elif opcode in (0x41, 0x42):
+            operands = [leb(True)]
+        elif opcode in (0x11, 0x13):
+            operands = [leb()]
+            leb()
+        elif 0x28 <= opcode <= 0x3E:
+            leb()
+            operands = [f"+{leb()}"]
+        elif opcode == 0x0E:
+            operands = [leb() for _ in range(leb() + 1)]
+        elif opcode == 0x43 or opcode == 0x44:
+            size = 4 if opcode == 0x43 else 8
+            operands, at = ["0x" + code[at:at + size][::-1].hex()], at + size
+        elif opcode == 0xFC:
+            operands = [leb()]
+            at += {10: 2, 11: 1}.get(operands[0], 0)
+        elif opcode == 0xFE:
+            operands = [f"atomic_{leb():02x}"]
+            if operands[0] == "atomic_03":
+                at += 1
+            else:
+                leb()
+                operands.append(f"+{leb()}")
+        elif opcode == 0xFD:
+            simd = leb()
+            name = names[1].get(simd, f"simd_{simd:02x}")
+            if simd <= 0x0B or simd in (0x5C, 0x5D) or 0x54 <= simd <= 0x5B:
+                leb()
+                operands = [f"+{leb()}"]
+            if 0x15 <= simd <= 0x22 or 0x54 <= simd <= 0x5B:
+                operands.append(code[at])
+                at += 1
+            elif simd in (0x0C, 0x0D):
+                data, at = code[at:at + 16], at + 16
+                operands = ["0x" + data[::-1].hex()] if simd == 0x0C else list(data)
+        output.append(" ".join([name] + [str(operand) for operand in operands]))
+    return output
+
+
+def disassemble_host(host, chunks):
+    if host == "wasm32":
+        names = wasm_names()
+        return [wasm_operators(chunk, names) for chunk in chunks]
+    return disassemble(host, chunks)
 
 
 def print_blocks(result, count, pattern):
     ranked = sorted(result["blocks"].values(), key=lambda block: -block_cost(block))
+    if "host" not in result:
+        sys.exit("expansion: saved by an expansion.py that kept host code another way; its blocks cannot be shown")
     shown = 0
     for spans, counts in ranked:
         if shown == count:
@@ -140,18 +229,22 @@ def print_blocks(result, count, pattern):
         guest = disassemble("x86_64", [span[0] if not span[0].startswith("tail") else "" for span in spans])
         if pattern and not any(re.search(pattern, " ".join(text)) for text in guest):
             continue
-        host = disassemble("aarch64", [host_words(span[1]) for span in spans])
+        host = disassemble_host(result["host"], [span[1] for span in spans])
         shown += 1
-        print(f"\nblock {shown}: {block_cost([spans, counts]) / 1e6:.0f}M host instructions")
+        print(f"\nblock {shown}: {block_cost([spans, counts]) / 1e6:.0f}M {unit(result)}")
         for span, executions, guest_text, host_text in zip(spans, counts, guest, host):
             name = span[0] if span[0].startswith("tail") else "; ".join(guest_text) or span[0]
-            print(f"  {name}    [{executions / 1e6:.1f}M x {len(span[2])}]")
+            print(f"  {name}    [{executions / 1e6:.1f}M x {counted(span[2])}]")
             for role, instruction in zip(span[2], host_text):
-                print(f"        {result['roles'][int(role)]:<12} {instruction}")
+                print(f"        {'-' if role == '-' else result['roles'][int(role)]:<12} {instruction}")
+
+
+def counted(roles):
+    return len(roles) - roles.count("-")
 
 
 def block_cost(block):
-    return sum(len(span[2]) * count for span, count in zip(*block))
+    return sum(counted(span[2]) * count for span, count in zip(*block))
 
 
 def totals(result):
@@ -164,6 +257,10 @@ def ratio(result):
     return host / guest
 
 
+def unit(result):
+    return "wasm operators" if result.get("host") == "wasm32" else "host instructions"
+
+
 def spread(result):
     ratios = result.get("ratios", [ratio(result)])
     if len(ratios) == 1:
@@ -173,7 +270,7 @@ def spread(result):
 
 def print_summary(result, forms):
     guest, host = totals(result)
-    print(f"guest instructions {guest / 1e9:.3f}G, host instructions in blocks {host / 1e9:.3f}G: {spread(result)} per guest instruction\n")
+    print(f"guest instructions {guest / 1e9:.3f}G, {unit(result)} in blocks {host / 1e9:.3f}G: {spread(result)} per guest instruction\n")
     roles = collections.Counter()
     for values in result["rows"].values():
         for name, value in zip(result["roles"], values[2:]):
@@ -189,6 +286,8 @@ def print_summary(result, forms):
 
 
 def print_comparison(result, other, forms):
+    if result.get("host", "aarch64") != other.get("host", "aarch64"):
+        sys.exit("expansion: the two are of different backends")
     if result.get("command_line") != other.get("command_line"):
         print("expansion: the two runs had different guest command lines (or one was saved by an older "
               "expansion.py), so their counts do not compare", file=sys.stderr)

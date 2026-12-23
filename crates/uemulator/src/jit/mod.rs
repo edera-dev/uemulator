@@ -67,6 +67,11 @@ mod native;
 mod persist;
 #[cfg(jit_profile)]
 pub(crate) mod profile;
+#[cfg(any(
+    jit_profile,
+    all(feature = "jit", any(target_arch = "x86_64", target_arch = "wasm32"))
+))]
+mod recorder;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod reloc;
 #[cfg(all(feature = "jit", target_arch = "aarch64"))]
