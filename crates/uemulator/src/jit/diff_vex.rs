@@ -416,6 +416,77 @@ fn misaligned_vmovdqa_faults_alike() {
     }
 }
 
+/// The allocator need not align guest RAM to a vector, so its host address says nothing about an
+/// operand's alignment: `Gen::require_alignment` in `emit_wasm.rs`.
+const RAM_PAGE_OFFSETS: [usize; 4] = [0, 8, 16, 32];
+
+#[test]
+fn misaligned_vmovdqa_faults_wherever_the_ram_is() {
+    const GP: u8 = 13;
+    // vmovdqa ymm4, [rbx+16] | vmovdqa xmm6, [rbx+8] | vmovdqa64 zmm4, [rbx+32], whose
+    // displacement is not a multiple of 64 and so takes four bytes
+    for code in [
+        &[0xc5, 0xfd, 0x6f, 0x63, 0x10, 0xf4][..],
+        &[0xc5, 0xf9, 0x6f, 0x73, 0x08, 0xf4],
+        &[
+            0x62, 0xf1, 0xfd, 0x48, 0x6f, 0xa3, 0x20, 0x00, 0x00, 0x00, 0xf4,
+        ],
+    ] {
+        for offset in RAM_PAGE_OFFSETS {
+            check_stop_with(
+                &warmed(code),
+                |harness| {
+                    setup(harness, 0);
+                    harness.place_ram_at_page_offset(offset);
+                },
+                fault(GP, Some(0)),
+            );
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
+#[test]
+fn aligned_vector_operands_stay_in_generated_code_wherever_the_ram_is() {
+    use super::helpers::SLOW_ACCESSES;
+    use crate::testkit::{Harness, RDX};
+    const ITERATIONS: u64 = 1000;
+    const FIRST_TOUCHES: u64 = 8;
+    // vmovdqa ymm4, [rbx+32]; vmovdqa [rbx+32], ymm4; vmovdqa xmm6, [rbx+16];
+    // vmovdqa64 zmm5, [rbx+64]; vmovdqa ymm3, [rip+34] (byte 64 of the code); dec edx; jnz to the
+    // start; hlt, padded for what the RIP-relative operand reads
+    let mut code = vec![
+        0xc5, 0xfd, 0x6f, 0x63, 0x20, 0xc5, 0xfd, 0x7f, 0x63, 0x20, 0xc5, 0xf9, 0x6f, 0x73, 0x10,
+        0x62, 0xf1, 0xfd, 0x48, 0x6f, 0x6b, 0x01, 0xc5, 0xfd, 0x6f, 0x1d, 0x22, 0x00, 0x00, 0x00,
+        0xff, 0xca, 0x75, 0xde, 0xf4,
+    ];
+    code.resize(96, 0);
+    for offset in RAM_PAGE_OFFSETS {
+        let mut harness = Harness::new(&code);
+        setup(&mut harness, 0);
+        harness.place_ram_at_page_offset(offset);
+        harness.cpu.gpr[RDX] = ITERATIONS;
+        if !harness.enable_jit() {
+            return;
+        }
+        SLOW_ACCESSES.set(0);
+        harness.run_to_halt();
+        let in_rust = SLOW_ACCESSES.get();
+        assert!(
+            in_rust <= FIRST_TOUCHES,
+            "RAM {offset} bytes into a page: {in_rust} accesses and instructions left \
+             generated code in {ITERATIONS} iterations"
+        );
+    }
+}
+
 const UD: u8 = 6;
 const NM: u8 = 7;
 const CR0_EM_BIT: u64 = 1 << 2;

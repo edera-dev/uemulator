@@ -33,7 +33,7 @@ use super::blocks::{self, RegionPlan, emptied};
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
-    Dst, Lower, Lowering, NarrowMultiply, Product, Src,
+    Dst, Lower, Lowering, NarrowMultiply, Product, Src, has_segment_base,
 };
 use super::native::{CompiledBlock, LinkEntry, LinkSite, ResolveTarget};
 use super::recorder::Role;
@@ -59,7 +59,7 @@ use crate::cpu::flags::{
 use crate::cpu::sys::{CR8_MASK, CR8_TPR_SHIFT};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{
-    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, SEG_FS, SEG_GS, Seg, TLB_ENTRIES_PER_MODE,
+    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, SEG_GS, Seg, TLB_ENTRIES_PER_MODE,
     TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
@@ -1309,10 +1309,6 @@ fn opcode_register(insn: &Insn) -> u8 {
     (insn.op as u8 & OPCODE_REG_MASK) | ((insn.rex & GUEST_REX_B) << REX_B_REG_SHIFT)
 }
 
-fn has_fs_gs_override(insn: &Insn) -> bool {
-    matches!(insn.seg as usize, SEG_FS | SEG_GS)
-}
-
 /// Memory slot of a guest register that is not pinned, or of its bits 15:8 for ah/ch/dh/bh.
 /// Block code goes through `read_reg`/`write_reg` instead; the slot of a pinned register is
 /// stale while a block runs.
@@ -2082,7 +2078,7 @@ impl<'a> Gen<'a> {
             self.a.mov_imm(ADDR, insn.disp as u64);
         }
         // In 64-bit mode only the FS and GS bases apply; other overrides are ignored.
-        if has_fs_gs_override(insn) {
+        if has_segment_base(insn) {
             self.a
                 .ld(SCRATCH_A, mem(CPU, SEG_BASE + SEG_SIZE * insn.seg as i32));
             self.a.lea(ADDR, mem_idx(ADDR, SCRATCH_A, 0, 0));
@@ -3321,7 +3317,7 @@ impl<'a> Gen<'a> {
     /// rcx = 0 does nothing; DF set, a TLB miss, or more elements than the page holds or
     /// `INLINE_REP_MAX_BYTES` allows go whole to `helper_exec`, so the interpreter's slices stay
     /// where they would be (`Gen::rep_string` on aarch64 says why).
-    /// Each element is one iteration in `icount` and `pmu.unretired`, as `Cpu::string_op` counts.
+    /// Each element is one iteration in `icount` and `pmu.unretired`, as `Cpu::string_iterations` counts.
     /// The host string instruction uses rsi, rdi, rcx and rax, all scratch here
     /// (`SCRATCH_A`, `SCRATCH_B`, `OPERAND`, `ACC`), and generated code runs with DF clear.
     fn rep_string(&mut self, insn: &Insn, insn_index: u32, rip: u64) {
@@ -5345,7 +5341,7 @@ impl<'a> Gen<'a> {
             }
             // lea; `ea` would add a segment base, which lea must not
             0x8d if wide && is_mem => {
-                if has_fs_gs_override(&insn) {
+                if has_segment_base(&insn) {
                     return false;
                 }
                 self.ea(&insn, next);

@@ -1141,6 +1141,56 @@ impl Cpu {
         Ok(elements)
     }
 
+    /// A forward `rep stos` of one repeated byte that is short but not for the JIT's inline loop:
+    /// across a page boundary, or to a page whose translation another one displaced
+    /// (`displaced_hit`). musl's memset is one, and its stack and data share TLB slots, so a shell
+    /// does both by the million. False, with nothing written, when it is over `longest` bytes,
+    /// needs a page walk or a store that is not plain, for `string_iterations` to do from the start.
+    #[cfg(feature = "jit")]
+    pub(crate) fn rep_stos_short(&mut self, i: &Insn, next: u64, longest: u64) -> bool {
+        let size = if i.op & 1 == 0 { 1 } else { i.opsize as u64 };
+        let (count, start) = (self.gpr[GPR_RCX], self.gpr[GPR_RDI]);
+        let value = self.read_gpr(0, size as u8, true);
+        let byte = value as u8;
+        if count == 0
+            || count > longest / size
+            || value != u64::from_le_bytes([byte; 8]) & mask(size as u8)
+            || self.eflags & DF != 0
+            || self.debug.watch_accesses
+        {
+            return false;
+        }
+        let bytes = count * size;
+        let first_bytes = bytes.min(PAGE_SIZE - (start & PAGE_OFFSET_MASK));
+        let Some(first) = self.cached_store_address(start) else {
+            return false;
+        };
+        let second = if first_bytes < bytes {
+            let Some(second) = self.cached_store_address(start.wrapping_add(first_bytes)) else {
+                return false;
+            };
+            Some(second)
+        } else {
+            None
+        };
+        if self.ordered_memory {
+            fence(Ordering::Release);
+        }
+        // SAFETY: a TLB hit for a store is a page of RAM, and neither run leaves its page.
+        unsafe {
+            core::ptr::write_bytes(first as *mut u8, byte, first_bytes as usize);
+            if let Some(second) = second {
+                core::ptr::write_bytes(second as *mut u8, byte, (bytes - first_bytes) as usize);
+            }
+        }
+        self.gpr[GPR_RDI] = start.wrapping_add(bytes);
+        self.gpr[GPR_RCX] = 0;
+        self.icount += count;
+        self.pmu.unretired += count;
+        self.rip = next;
+        true
+    }
+
     /// How many bytes past `dst_linear` (and `src_linear`, for a copy) `rep_bulk` may take in the
     /// same host copy: whole pages, at most `limit` bytes, while both continue at the next host
     /// address (guest-physically contiguous RAM, as the guest kernel's huge pages and fresh
@@ -1195,9 +1245,24 @@ impl Cpu {
         more
     }
 
+    /// Runs a string instruction. Every iteration of a `rep` is a tick of the clock, those before a
+    /// fault or #VMEXIT too, but the performance counters see one instruction.
+    pub(super) fn count_iterations(
+        &mut self,
+        i: &Insn,
+        next: u64,
+        run: impl FnOnce(&mut Self, &Insn, u64, &mut u64) -> ExecResult<()>,
+    ) -> ExecResult<()> {
+        let mut iterations = 0;
+        let result = run(self, i, next, &mut iterations);
+        self.icount += iterations;
+        self.pmu.unretired += iterations;
+        result
+    }
+
     /// movs/stos/lods/cmps/scas with optional rep. State is committed per iteration, so a fault
     /// mid-rep leaves GPR_RSI/GPR_RDI/GPR_RCX consistent with the iterations already done.
-    fn string_op(&mut self, i: &Insn, next: u64) -> ExecResult<()> {
+    fn string_iterations(&mut self, i: &Insn, next: u64, iterations: &mut u64) -> ExecResult<()> {
         let op = i.op as u8;
         let size = if op & 1 == 0 { 1 } else { i.opsize };
         let amask = address_mask(i);
@@ -1215,21 +1280,19 @@ impl Cpu {
         let rep = i.rep != 0;
         let compares = matches!(op, 0xa6 | 0xa7 | 0xae | 0xaf);
         let slice = REP_BYTES_PER_SLICE / size as u64;
-        let mut iterations = 0;
         loop {
             if rep && self.gpr[GPR_RCX] & amask == 0 {
                 break;
             }
             if rep && matches!(op, 0xa4 | 0xa5 | 0xaa | 0xab) && !i.addr32 {
-                let done = self.rep_bulk(i, op, size, slice - iterations)?;
+                let done = self.rep_bulk(i, op, size, slice - *iterations)?;
                 if done > 0 {
-                    iterations += done;
+                    *iterations += done;
                     if self.gpr[GPR_RCX] == 0 {
                         break;
                     }
-                    if iterations >= slice {
-                        self.icount += iterations;
-                        self.pmu.unretired += iterations + 1;
+                    if *iterations >= slice {
+                        self.pmu.unretired += 1;
                         return Ok(());
                     }
                     continue;
@@ -1292,22 +1355,19 @@ impl Cpu {
             }
             let count = self.gpr[GPR_RCX].wrapping_sub(1);
             self.gpr[GPR_RCX] = if i.addr32 { count & DWORD_MASK } else { count };
-            iterations += 1;
+            *iterations += 1;
             if compares {
                 let zf = self.eflags_full() & ZF != 0;
                 if (i.rep == REP_REPE && !zf) || (i.rep == REP_REPNE && zf) {
                     break;
                 }
             }
-            if (iterations >= slice || self.rep_must_pause()) && self.gpr[GPR_RCX] & amask != 0 {
+            if (*iterations >= slice || self.rep_must_pause()) && self.gpr[GPR_RCX] & amask != 0 {
                 // RIP stays on the instruction; the run loop re-executes it after servicing events.
-                self.icount += iterations;
-                self.pmu.unretired += iterations + 1;
+                self.pmu.unretired += 1;
                 return Ok(());
             }
         }
-        self.icount += iterations;
-        self.pmu.unretired += iterations;
         self.rip = next;
         Ok(())
     }
@@ -1848,7 +1908,9 @@ impl Cpu {
                 }
             }
             // movs, cmps, stos, lods, scas
-            0xa4..=0xa7 | 0xaa..=0xaf => return self.string_op(i, next),
+            0xa4..=0xa7 | 0xaa..=0xaf => {
+                return self.count_iterations(i, next, Self::string_iterations);
+            }
             // test al/eax, imm
             0xa8 | 0xa9 => {
                 let size = if op == 0xa8 { 1 } else { osz };
@@ -2004,7 +2066,7 @@ impl Cpu {
             // in/out with imm8 port (e4..e7) or DX (ec..ef)
             0xe4..=0xe7 | 0xec..=0xef => return self.port_io(i, next),
             // insb/insw/insd, outsb/outsw/outsd
-            0x6c..=0x6f => return self.string_io(i, next),
+            0x6c..=0x6f => return self.count_iterations(i, next, Self::string_io_iterations),
             // call rel32
             0xe8 => {
                 self.push_return_address(8, next, i.imm != 0)?;
@@ -9818,6 +9880,19 @@ mod exec_tests {
             // One step for the rep instruction, one tick per iteration, one for the hlt.
             assert_eq!(pair.cpu().icount, expected_icount, "count {count}");
         }
+    }
+
+    #[test]
+    fn rep_string_iterations_before_a_fault_count_too() {
+        const BEFORE: u64 = 5;
+        let mut pair = Pair::new(code::REP_STOSB_COUNTED);
+        let stop = pair.run_for(1, |h| {
+            h.cpu.gpr[RDI] = UNMAPPED - BEFORE;
+            h.cpu.gpr[RCX] = BEFORE * 2;
+        });
+        assert!(matches!(stop, Stop::Fault { .. }), "{stop:?}");
+        assert_eq!(pair.cpu().gpr[RCX], BEFORE);
+        assert_eq!(pair.cpu().icount, 1 + BEFORE);
     }
 
     #[test]

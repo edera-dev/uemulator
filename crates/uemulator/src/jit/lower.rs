@@ -16,6 +16,7 @@
 
 use super::helpers::plain_address_size;
 use crate::cpu::decode::Insn;
+use crate::cpu::{SEG_FS, SEG_GS};
 
 /// ModRM `mod` of a register operand.
 const MODRM_MOD_REGISTER: u8 = 3;
@@ -193,6 +194,12 @@ impl NarrowMultiply {
             product,
         })
     }
+}
+
+/// ES, CS, SS and DS bases are zero in 64-bit mode (the interpreter's `Cpu::linear_address` ignores them
+/// too), so only FS and GS add a base.
+pub(crate) fn has_segment_base(insn: &Insn) -> bool {
+    insn.seg == SEG_FS as u8 || insn.seg == SEG_GS as u8
 }
 
 /// A form the shared layer recognizes, described for the generators.

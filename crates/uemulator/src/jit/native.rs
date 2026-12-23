@@ -26,7 +26,7 @@ use crate::cpu::exception::Exception;
 use crate::cpu::mem::AccessKind;
 use crate::cpu::modes::{JitMode, SHADOW_STACK_CODE_TAG};
 use crate::ram::CodePages;
-use crate::sys::ExecMem;
+use crate::sys::{ExecMem, WordPatches};
 
 /// The code buffer is a few segments, each starting with its own copy of the prologue (entry
 /// trampoline, exit/chain stubs, memory thunks). On aarch64 every block reaches those with a
@@ -271,6 +271,9 @@ pub(crate) struct CompiledBlock {
 /// destination, which is its `BlockKey` (never a straddling block, see `Jit::install`).
 #[derive(Clone)]
 struct LinkedSite {
+    /// Index of the block the slot is in. Its index stays its own while a site names it: an
+    /// eviction, which frees it, drops its sites.
+    source: u32,
     /// Offset into `ExecMem` of the slot (the instruction or jump `arch::LinkSite` describes).
     exec_offset: usize,
     destination: u64,
@@ -282,6 +285,8 @@ struct LinkedSite {
 /// A cross-page exit waiting in `State::unresolved`: offsets into `ExecMem` of its slot and of
 /// its expected-host-page word.
 struct UnresolvedSite {
+    /// `LinkedSite::source`.
+    source: u32,
     slot_offset: usize,
     word_offset: usize,
 }
@@ -660,13 +665,23 @@ impl State {
     }
 
     /// Points the slot at `destination`'s block, if the jump reaches. Returns whether it did.
-    fn patch_link(&mut self, shared: &SharedJit, site: &LinkedSite, destination: u32) -> bool {
+    ///
+    /// Not for a site whose block was invalidated while it waited: that hardly ever runs again, and
+    /// its slot falls through to the chain stub.
+    fn patch_link(
+        &mut self,
+        shared: &SharedJit,
+        site: &LinkedSite,
+        destination: u32,
+        patches: &mut WordPatches,
+    ) -> bool {
+        if shared.valid[site.source as usize].load(Ordering::Relaxed) == 0 {
+            return false;
+        }
         let Some(word) = self.record_link(shared, site, destination) else {
             return false;
         };
-        shared
-            .exec_mem
-            .write_word(site.exec_offset + arch::LINK_WORD_OFFSET, word);
+        patches.write(site.exec_offset + arch::LINK_WORD_OFFSET, word);
         self.code_writes += 1;
         true
     }
@@ -991,16 +1006,19 @@ impl Jit {
         // Declared after `state` so it drops first: the scope's flag is shared, but write
         // protection is per thread, and a scope still open when the lock passes to another thread
         // would let that thread's writes skip lifting it (SIGBUS on macOS).
-        let _writable = shared.exec_mem.writable();
-        for index in indices {
+        let mut patches = shared.exec_mem.patches();
+        for &index in &indices {
             shared.valid[index as usize].store(0, Ordering::Release);
+        }
+        for index in indices {
             let key = state.blocks[index as usize].key;
             state.block_map.remove(&key);
             // A direct jump into the block would skip every lookup, so it goes back to
             // falling through to the chain stub, and waits for the block to be translated
-            // again. The invalidated block's own slots stay patched: it never runs again.
+            // again. That goes for slots in blocks of this page too: another vCPU, or a `ret` to a
+            // landing in one, may yet run it. Slots that lead to other pages' blocks stay patched.
             for site in state.incoming.remove(&index).unwrap_or_default() {
-                shared.exec_mem.write_word(
+                patches.write(
                     site.exec_offset + arch::LINK_WORD_OFFSET,
                     arch::unlink_word(),
                 );
@@ -1008,7 +1026,9 @@ impl Jit {
                 // `&self` and an extra barrier after an invalidation is cheap.
                 state.code_writes += 1;
                 state.stats.unlinked += 1;
-                if let LinkEntry::Loop(_) = site.entry {
+                // Most links stay within a page, so most of these are in blocks that are gone too:
+                // not worth linking again.
+                if shared.valid[site.source as usize].load(Ordering::Relaxed) == 0 {
                     continue;
                 }
                 state
@@ -1093,16 +1113,18 @@ impl Jit {
             return;
         };
         let host_page = state.ram_base + (phys_addr & !PAGE_MASK & !CODE_TAG_MASK);
+        let mut patches = self.shared.exec_mem.patches();
         for site in sites {
             self.shared.exec_mem.write_u64(site.word_offset, host_page);
             state.code_writes += 1;
             let linked = LinkedSite {
+                source: site.source,
                 exec_offset: site.slot_offset,
                 destination: phys_addr,
                 cross_page: true,
                 entry: LinkEntry::Checked,
             };
-            state.patch_link(&self.shared, &linked, index);
+            state.patch_link(&self.shared, &linked, index, &mut patches);
         }
     }
 
@@ -1474,6 +1496,7 @@ impl Jit {
                         .entry((target, tag))
                         .or_default()
                         .push(UnresolvedSite {
+                            source: index,
                             slot_offset: block_offset + link.code_offset as usize,
                             word_offset: block_offset + word_offset as usize,
                         });
@@ -1482,6 +1505,7 @@ impl Jit {
                 let target_page = link.phys_page.unwrap_or(page_base);
                 let destination = target_page | (link.target_rip & PAGE_MASK) | tag;
                 let site = LinkedSite {
+                    source: index,
                     exec_offset: block_offset + link.code_offset as usize,
                     destination,
                     cross_page: link.word_offset.is_some(),
@@ -1514,9 +1538,11 @@ impl Jit {
         shared.valid[index as usize].store(1, Ordering::Release);
         // Only now that the code is there: other vCPUs may be running the slots that wait for it.
         if !crosses_page {
+            let mut patches = shared.exec_mem.patches();
             for site in state.pending.remove(&phys_addr).unwrap_or_default() {
-                state.patch_link(&shared, &site, index);
+                state.patch_link(&shared, &site, index, &mut patches);
             }
+            drop(patches);
             self.link_unresolved(&mut state, rip, phys_addr, index);
         }
         // The bytes from the entry to `end_rip`, into the second page for a straddling
@@ -3671,6 +3697,8 @@ mod tests {
             .invalidate_page(CODE_BASE >> PAGE_SHIFT, &flags);
         let invalidated = cpu.jit.as_ref().unwrap().stats();
         assert_eq!(invalidated.unlinked, before.linked);
+        // The slots were in the page as well, so none waits to be linked again.
+        assert_eq!(cpu.jit.as_ref().unwrap().link_state_len(), (0, 0));
         steps_to_halt(&mut cpu);
         assert_eq!(cpu.gpr[1], 0);
         assert_eq!(cpu.icount, COUNTDOWN_LOOP_INSNS);

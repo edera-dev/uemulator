@@ -1369,6 +1369,20 @@ impl Cpu {
         hit.then_some(entry.addend)
     }
 
+    /// The host address of a store to `linear` that needs no walk and no code-page or dirty-log
+    /// check: what the inline probes accept, and the displaced entries.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(super) fn cached_store_address(&mut self, linear: u64) -> Option<u64> {
+        let slot = tlb_slot(linear, self.cpl == USER_CPL);
+        let page = linear & !PAGE_OFFSET_MASK;
+        let addend = match self.tlb_hit(slot, page, AccessKind::Write) {
+            Some(addend) => addend,
+            None => self.displaced_hit(slot, page, AccessKind::Write)?,
+        };
+        Some(linear.wrapping_add(addend))
+    }
+
     /// `tlb_hit` in the slot's displaced entry, for what missed there. Swaps the two data entries
     /// every `TLB_DISPLACED_HITS_PER_SWAP` hits; the exec entry stays, whichever page it is for.
     fn displaced_hit(&mut self, slot: usize, page: u64, access: AccessKind) -> Option<u64> {
