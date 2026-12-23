@@ -38,6 +38,9 @@ const ATTENTION_EXIT: u32 = 1 << 5;
 /// Another vCPU waits until no generated code is in use (`VcpuLinks::code_replacers`).
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
 const ATTENTION_REPLACE_CODE: u32 = 1 << 6;
+/// The AVIC doorbell: the SVM guest here may have an interrupt in its APIC backing page, which a
+/// halted vCPU would not look at again on its own.
+const ATTENTION_DOORBELL: u32 = 1 << 7;
 
 /// How long a thread sleeps between looks at something that comes without a wake-up: a store to
 /// the line `mwait` watches, a debugger, an embedder's poll hook.
@@ -408,7 +411,9 @@ impl VcpuLinks {
         self.links.iter().all(|link| {
             link.halted.load(Ordering::SeqCst)
                 && !link.wakeable.load(Ordering::SeqCst)
-                && link.attention.load(Ordering::SeqCst) & (ATTENTION_NMI | ATTENTION_START) == 0
+                && link.attention.load(Ordering::SeqCst)
+                    & (ATTENTION_NMI | ATTENTION_START | ATTENTION_DOORBELL)
+                    == 0
         })
     }
 
@@ -574,6 +579,10 @@ impl Cpu {
             return None;
         }
         let links = self.links();
+        // Cleared before `svm_before_step` reads the backing page: a later interrupt rings again.
+        if attention & ATTENTION_DOORBELL != 0 {
+            self.clear_attention(ATTENTION_DOORBELL);
+        }
         // Cleared before the count is read: a replacer that comes later sets it again.
         let mut code_is_replaced = attention & ATTENTION_REPLACE_CODE != 0;
         if code_is_replaced {
@@ -842,12 +851,33 @@ impl Cpu {
         }
     }
 
+    /// The AVIC doorbell of the vCPU with host APIC id `apic_id`, after the interrupt is in the
+    /// backing page. Without threads there is nothing to tell: `Smp::runnable` looks at the page.
+    pub(super) fn ring_avic_doorbell(&self, apic_id: u64) {
+        let Some(runtime) = &self.threads else {
+            return;
+        };
+        if let Some(link) = runtime.links.links.get(apic_id as usize) {
+            link.attention
+                .fetch_or(ATTENTION_DOORBELL, Ordering::SeqCst);
+            link.waker.wake();
+        }
+    }
+
     /// Whether a halted vCPU has something to wake it, from the device bits and local state.
     pub(super) fn wake_condition(&mut self, attention: u32) -> bool {
         // An exclusive section or stale translations do not wake a halted vCPU: it is not
         // running, and it deals with both before it executes anything (`thread_attention`).
         if attention & ATTENTION_EXIT != 0 {
             return true;
+        }
+        if attention & ATTENTION_DOORBELL != 0 {
+            if self.avic_page_open_to_interrupts().is_some() {
+                return true;
+            }
+            // Lost on a vCPU that takes no virtual interrupts; kept, it would count as a wake-up
+            // to come (`all_dead`).
+            self.clear_attention(ATTENTION_DOORBELL);
         }
         // An INIT held while GIF is clear does not wake the vCPU: it would only halt again.
         if attention & ATTENTION_START != 0 && (self.svm.gif || self.wait_for_sipi) {
