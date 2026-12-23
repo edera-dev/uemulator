@@ -75,6 +75,9 @@ pub(crate) const CMD_FLUSH_CACHE: u8 = 0xe7;
 pub(crate) const CMD_IDENTIFY: u8 = 0xec;
 pub(crate) const CMD_FLUSH_CACHE_EXT: u8 = 0xea;
 pub(crate) const CMD_SET_FEATURES: u8 = 0xef;
+/// SET FEATURES: disable the write cache. Aborted, for writes go on needing a flush, as IDENTIFY
+/// keeps saying; a guest that was told otherwise would stop sending them.
+pub(crate) const FEATURE_DISABLE_WRITE_CACHE: u8 = 0x82;
 pub(crate) const CMD_NOP: u8 = 0x00;
 
 /// CHECK POWER MODE's answer in the sector count: active or idle.
