@@ -12,7 +12,7 @@ use super::exception::{
 use super::exec::Loc;
 use super::flags::*;
 use super::legacy::selector_is_null;
-use super::legacy_task::invalid_tss_unless_page_fault;
+use super::legacy_task::general_protection_as_invalid_tss;
 use super::modes::real_mode_segment;
 use super::*;
 
@@ -137,7 +137,7 @@ impl Cpu {
         let invalid = selector_fault(VECTOR_INVALID_TSS, selector);
         let (lo, _) = self
             .read_desc(selector)
-            .map_err(|error| invalid_tss_unless_page_fault(error, selector))?;
+            .map_err(|error| general_protection_as_invalid_tss(error, selector))?;
         let seg = self.load_desc_seg(selector, false)?;
         if (selector & SELECTOR_RPL_MASK) as u8 != cpl
             || is_system(lo)
@@ -274,11 +274,6 @@ impl Cpu {
                 } else {
                     (self.gpr[GPR_RSP] & !WORD_MASK) | sp
                 };
-                if from_v86 {
-                    for index in [SEG_ES, SEG_DS, SEG_FS, SEG_GS] {
-                        self.seg[index] = Seg::default();
-                    }
-                }
             } else {
                 let mut sp = self.stack_pointer();
                 self.push_implicit(&mut sp, size, old_flags)?;
@@ -307,6 +302,13 @@ impl Cpu {
             }
         };
         shadow_stack.commit(self);
+        // Not before: a fault above is delivered from virtual-8086 mode too, and its frame holds
+        // these selectors.
+        if from_v86 {
+            for index in [SEG_ES, SEG_DS, SEG_FS, SEG_GS] {
+                self.seg[index] = Seg::default();
+            }
+        }
         self.seg[SEG_CS] = new_cs;
         self.set_cpl(new_cpl);
         self.rip = offset;
@@ -418,7 +420,7 @@ impl Cpu {
                     return_eip,
                 )
             }
-            TYPE_TASK_GATE => {
+            TYPE_TASK_GATE if self.efer & EFER_LMA == 0 => {
                 if descriptor_dpl(lo) < self.cpl.max(rpl) {
                     return Err(Exception::general_protection(selector_error));
                 }
@@ -436,7 +438,8 @@ impl Cpu {
                 };
                 self.task_switch(tss_selector, source, return_eip, None)
             }
-            TYPE_TSS16_AVAILABLE | TYPE_TSS32_AVAILABLE => {
+            // In long mode type 9 is a 64-bit TSS, and nothing switches tasks.
+            TYPE_TSS16_AVAILABLE | TYPE_TSS32_AVAILABLE if self.efer & EFER_LMA == 0 => {
                 if descriptor_dpl(lo) < self.cpl.max(rpl) {
                     return Err(Exception::general_protection(selector_error));
                 }
@@ -805,14 +808,18 @@ impl Cpu {
             self.lazy_op = LazyFlagsOp::Eflags;
             return Ok(());
         }
+        let long_mode = self.efer & EFER_LMA != 0;
         if self.eflags & NT != 0 {
+            if long_mode {
+                return Err(Exception::general_protection(0));
+            }
             return self.task_return(next);
         }
         let eip = read(self, sp, size)?;
         let selector = read(self, sp.wrapping_add(step), size)? as u16;
         let flags = read(self, sp.wrapping_add(2 * step), size)?;
         let old_cpl = self.cpl;
-        if size == 4 && flags & VM != 0 && old_cpl == 0 {
+        if size == 4 && flags & VM != 0 && old_cpl == 0 && !long_mode {
             return self.return_to_virtual_8086(sp, eip, selector, flags);
         }
         let new_cs = self.checked_return_code_segment(selector)?;

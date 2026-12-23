@@ -212,6 +212,7 @@ fn probe_module(code: &[u8]) -> Vec<u8> {
     let function = wasm_encode::Function {
         type_index: wasm_encode::BLOCK_TYPE,
         code,
+        hints: &[],
         i32_locals: 0,
         i64_locals: 0,
         v128_locals: 0,
@@ -278,6 +279,7 @@ fn import_slots(chain: u32, chain_link: u32, dispatch: u32) -> ImportSlots {
     slots[import::CHAIN as usize] = chain;
     slots[import::CHAIN_LINK as usize] = chain_link;
     slots[import::DISPATCH as usize] = dispatch;
+    slots[import::TLB_ENTRY as usize] = slot(helpers::helper_tlb_entry as *const ());
     slots
 }
 
@@ -1383,13 +1385,15 @@ impl Jit {
         if self.shared.valid[(block & SLOT_BLOCK_MASK) as usize].load(Ordering::Relaxed) == 0 {
             return None;
         }
-        let next_page = cpu
-            .translate(
-                (rip & !PAGE_MASK).wrapping_add(PAGE_SIZE),
-                AccessKind::Exec,
-                false,
-            )
-            .ok()?;
+        let Ok(next_page) = cpu.translate(
+            (rip & !PAGE_MASK).wrapping_add(PAGE_SIZE),
+            AccessKind::Exec,
+            false,
+        ) else {
+            // Decoding the instruction again meets the same fault and reports it.
+            cpu.drop_vmexit_request();
+            return None;
+        };
         ((next_page >> PAGE_SHIFT) == block >> SLOT_BLOCK_BITS).then_some(slot as u64)
     }
 
@@ -1527,7 +1531,8 @@ impl Jit {
             // before the bytes are read.
             cpu.mark_code(code_addr);
             let generation = self.shared.invalidations.load(Ordering::Acquire);
-            let decoded = decode_block(cpu, rip, code_addr, mode)?;
+            let mut decoded = Decoded::default();
+            decode_block(cpu, rip, code_addr, mode, &mut decoded)?;
             #[cfg(jit_profile)]
             {
                 let length = decoded.end_rip - (rip & PAGE_MASK);

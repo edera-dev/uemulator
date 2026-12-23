@@ -132,6 +132,7 @@ const FEATURE_POWER_MANAGEMENT: u32 = 0x02;
 const FEATURE_TEMPERATURE_THRESHOLD: u32 = 0x04;
 const FEATURE_ERROR_RECOVERY: u32 = 0x05;
 const FEATURE_VOLATILE_WRITE_CACHE: u32 = 0x06;
+const WRITE_CACHE_ENABLE: u32 = 1;
 const FEATURE_NUMBER_OF_QUEUES: u32 = 0x07;
 const FEATURE_INTERRUPT_COALESCING: u32 = 0x08;
 const FEATURE_INTERRUPT_VECTOR: u32 = 0x09;
@@ -153,6 +154,9 @@ const CREATE_CQ_INTERRUPTS: u32 = 1 << 1;
 const CREATE_UPPER_SHIFT: u32 = 16;
 /// Write Zeroes and Dataset Management bound the work they do with the same limit as a read.
 const NLB_MASK: u32 = 0xffff;
+/// CDW12 of a write: Force Unit Access, the data is durable before the command completes. Linux
+/// writes a journal's commit block this way and sends no flush after it.
+const FORCE_UNIT_ACCESS: u32 = 1 << 30;
 
 /// Status: SC in 7:0, SCT in 10:8, DNR in bit 14 (do not retry: none of these would change).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,7 +243,7 @@ impl Features {
         power_management: 0,
         temperature_threshold: DEFAULT_TEMPERATURE_THRESHOLD,
         error_recovery: 0,
-        volatile_write_cache: 1,
+        volatile_write_cache: WRITE_CACHE_ENABLE,
         queue_counts: (MAX_IO_QUEUES as u32 - 1) | (MAX_IO_QUEUES as u32 - 1) << 16,
         interrupt_coalescing: 0,
         interrupt_vector: 0,
@@ -332,6 +336,10 @@ impl Nvme {
 
     pub fn disk_port(&mut self) -> &mut DiskPort<QueuedCommand> {
         &mut self.disk
+    }
+
+    fn write_cache_enabled(&self) -> bool {
+        self.features.volatile_write_cache & WRITE_CACHE_ENABLE != 0
     }
 
     fn blocks(&self) -> u64 {
@@ -721,9 +729,7 @@ impl Nvme {
     fn identify(&mut self, entry: &[u8], cdw10: u32, mem: &mut GuestMem) -> Outcome {
         let namespace = dword(entry, SQE_NSID);
         let data = match cdw10 & 0xff {
-            IDENTIFY_CONTROLLER => {
-                identify::controller(self.serial, self.features.volatile_write_cache != 0)
-            }
+            IDENTIFY_CONTROLLER => identify::controller(self.serial, self.write_cache_enabled()),
             IDENTIFY_NAMESPACE if namespace == NAMESPACE_ID => {
                 identify::namespace(self.serial, self.blocks())
             }
@@ -807,6 +813,10 @@ impl Nvme {
             return Status::INVALID_QUEUE_ID;
         }
         self.submission_queues[id] = None;
+        // Those a full completion queue still held back: the next queue of this ID must not get
+        // the completion of a command it never had.
+        self.disk
+            .forget_finished(|command| command.submission_queue == id);
         Status::SUCCESS
     }
 
@@ -935,6 +945,13 @@ impl Nvme {
             DiskOperation::Flush => (0, 0),
             _ => (first * LBA_BYTES, bytes as usize),
         };
+        // With the write cache turned off the driver sends no flushes: every write is durable.
+        let durable =
+            dword(entry, SQE_CDW10 + 8) & FORCE_UNIT_ACCESS != 0 || !self.write_cache_enabled();
+        let operation = match operation {
+            DiskOperation::Write if durable => DiskOperation::DurableWrite,
+            operation => operation,
+        };
         let on_worker = self.disk.wants_worker(operation, length);
         let mut buffer = if on_worker {
             vec![0; length]
@@ -948,7 +965,7 @@ impl Nvme {
         let data = &mut buffer[..length];
         if entry[0] == IO_WRITE_ZEROES {
             data.fill(0);
-        } else if operation == DiskOperation::Write && !gather(mem, &segments, data) {
+        } else if operation.is_write() && !gather(mem, &segments, data) {
             self.keep_scratch(buffer);
             return done(Status::DATA_TRANSFER_ERROR);
         }
@@ -963,14 +980,7 @@ impl Nvme {
                 .submit(DiskJob::new(operation, offset, buffer, command));
             return None;
         }
-        let result = {
-            let backend = &mut self.disk.disk().backend;
-            match operation {
-                DiskOperation::Read => backend.read_at(offset, data),
-                DiskOperation::Write => backend.write_at(offset, data),
-                DiskOperation::Flush => backend.flush(),
-            }
-        };
+        let result = operation.run(self.disk.disk().backend.as_mut(), offset, data);
         let status = match (operation, result) {
             (DiskOperation::Read, Ok(())) => scatter(mem, &segments, data),
             (DiskOperation::Read, Err(_)) => Status::UNRECOVERED_READ_ERROR,

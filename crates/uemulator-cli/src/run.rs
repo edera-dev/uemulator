@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use uemulator::{
-    ConsoleKind, Disk, DisplayMode, EmulatedMachine, ExitReason, FileSnapshotSink,
+    BlockBackend, ConsoleKind, Disk, DisplayMode, EmulatedMachine, ExitReason, FileSnapshotSink,
     FileSnapshotSource, GdbStub, JitMode, MachineConfig, NetHandle, NetOffloads, SmpMode,
     StopHandle,
 };
@@ -208,9 +208,98 @@ fn spawn_gateway(net: NetHandle) {
     });
 }
 
+/// What a machine's configuration is made for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Run,
+    /// `go_back`'s check that the checkpoint loads into this machine, before its disks and nvram
+    /// are put back. The live ones are not opened: they may be unreadable, which is a reason to
+    /// go back, and the check must not write them.
+    CheckResume,
+}
+
+/// Stands in for a disk under `Purpose::CheckResume`: loading a snapshot does not look at one.
+struct NoDisk {
+    read_only: bool,
+}
+
+impl BlockBackend for NoDisk {
+    fn len(&self) -> u64 {
+        /// Any size a disk can have.
+        const NOMINAL_BYTES: u64 = 1 << 20;
+        NOMINAL_BYTES
+    }
+    fn read_at(&mut self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::UnexpectedEof.into())
+    }
+    fn write_at(&mut self, _: u64, _: &[u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::UnexpectedEof.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+}
+
+/// Resuming a checkpoint, puts its disks and nvram back over the machine's, once the library has
+/// read the whole snapshot into the machine `check` configures. That is the resume's own loading
+/// code: a checkpoint of another build, another machine or a damaged one is only found out
+/// there, and by then the current disks must still be the current ones. Returns why it was
+/// refused, with nothing replaced; `None` to go on.
+fn go_back(
+    runtime: &RuntimeArgs,
+    files: &MachineFiles,
+    check: impl FnOnce() -> Result<MachineConfig, String>,
+) -> Result<Option<ExitReason>, String> {
+    let Some(checkpoint) = runtime
+        .resume_from
+        .as_deref()
+        .filter(|path| checkpoints::is_checkpoint(path))
+    else {
+        return Ok(None);
+    };
+    files.check_copies(checkpoint)?;
+    files.refuse_in_use()?;
+    let machine = EmulatedMachine::new(check()?).map_err(|e| e.to_string())?;
+    match machine.check_resume() {
+        ExitReason::Stopped => files.restore_from(checkpoint).map(|()| None),
+        refused => {
+            eprintln!(
+                "{}\nthe machine's disks and variables were left as they are",
+                exit_message(&refused)
+            );
+            Ok(Some(refused))
+        }
+    }
+}
+
+/// Goes back to a checkpoint if one is resumed, then runs the machine `configure` makes.
+fn run_configured(
+    settings: &Settings,
+    runtime: &RuntimeArgs,
+    nvram: Option<&std::path::Path>,
+    mut configure: impl FnMut(Purpose) -> Result<MachineConfig, String>,
+) -> Result<ExitReason, String> {
+    let tty = std::io::stdin().is_terminal();
+    let files = machine_files(settings, nvram);
+    if let Some(refused) = go_back(runtime, &files, || configure(Purpose::CheckResume))? {
+        return Ok(refused);
+    }
+    run_config(configure(Purpose::Run)?, settings, runtime, tty, &files)
+}
+
+/// The kernel or initramfs for a configuration: the run takes it, a check before that copies it.
+fn image_for(purpose: Purpose, image: &mut Vec<u8>) -> Vec<u8> {
+    match purpose {
+        Purpose::Run => std::mem::take(image),
+        Purpose::CheckResume => image.clone(),
+    }
+}
+
 /// The combinations of run options that are refused. Checked before a checkpoint's disks are
-/// copied back (here and in `machines::prepare_boot`): a resume that is refused must leave the
-/// disks as they are.
+/// copied back: a resume that is refused must leave the disks as they are.
 pub(crate) fn refuse_runtime_conflicts(runtime: &RuntimeArgs) -> Result<(), String> {
     if runtime.checkpoint_every.is_some() && checkpoint_directory(runtime).is_none() {
         return Err("--checkpoint-every needs --checkpoint-dir".into());
@@ -239,7 +328,7 @@ fn build_config(
     initramfs: Option<Vec<u8>>,
     settings: &Settings,
     runtime: &RuntimeArgs,
-    files: &MachineFiles,
+    purpose: Purpose,
 ) -> Result<MachineConfig, String> {
     let mut cfg = MachineConfig::new()
         .kernel(kernel)
@@ -251,13 +340,8 @@ fn build_config(
     }
     refuse_runtime_conflicts(runtime)?;
     match &runtime.resume_from {
-        // Before the disks are opened below: they go back to what the checkpoint saw.
         Some(path) if checkpoints::is_checkpoint(path) => {
-            let chain = checkpoints::sources(path)?;
-            if !runtime.checkpoint_files_restored {
-                files.restore_from(path)?;
-            }
-            cfg = cfg.resume_from_chain(chain);
+            cfg = cfg.resume_from_chain(checkpoints::sources(path)?);
         }
         Some(path) => {
             cfg = cfg.resume_from(FileSnapshotSource::open(path).map_err(|e| e.to_string())?);
@@ -281,6 +365,12 @@ fn build_config(
         cfg = cfg.cmdline_append(extra.clone());
     }
     for disk in &settings.disks {
+        if purpose == Purpose::CheckResume {
+            cfg = cfg.disk(Disk::from_backend(NoDisk {
+                read_only: disk.read_only,
+            }));
+            continue;
+        }
         let path = disk.path.display();
         let location = crate::images::Location::File(disk.path.clone());
         let backend = crate::images::open_disk(&location, disk.read_only)
@@ -328,7 +418,9 @@ fn build_config(
     if settings.disable_jit {
         cfg = cfg.jit(JitMode::Off);
     }
-    if let Some((path, bytes)) = jit_cache(settings, runtime) {
+    if purpose == Purpose::Run
+        && let Some((path, bytes)) = jit_cache(settings, runtime)
+    {
         cfg = cfg.jit_cache(uemulator::FileJitCacheStore::new(path), bytes);
     }
     cfg = cfg
@@ -384,6 +476,8 @@ pub(crate) fn refuse_gpu_conflicts(
     Ok(())
 }
 
+const BYTES_PER_MIB: usize = 1 << 20;
+
 /// Where this run keeps its persistent JIT cache and how big it may grow, if it has one: the
 /// `--jit-cache` file, else the named machine's; none with the JIT, the persistence or the size
 /// turned off.
@@ -398,7 +492,9 @@ pub(crate) fn jit_cache(
     let mib = settings
         .jit_cache_size
         .unwrap_or(uemulator::DEFAULT_JIT_CACHE_MIB);
-    (!settings.disable_jit && !settings.disable_jit_persist && mib > 0).then_some((path, mib << 20))
+    // Saturating: a size past what the host can count means no limit, not a small or empty cache.
+    (!settings.disable_jit && !settings.disable_jit_persist && mib > 0)
+        .then_some((path, mib.saturating_mul(BYTES_PER_MIB)))
 }
 
 /// The line printed when the machine ends: a guest power-off and a guest reset (only seen with
@@ -419,16 +515,17 @@ pub(crate) fn exit_message(reason: &ExitReason) -> String {
 /// Runs the machine to its end and reports why it ended. `Err` is a setup failure; the machine's
 /// own failures come back as an `ExitReason` for `main` to map to a status.
 pub fn run(
-    kernel: Vec<u8>,
-    initramfs: Option<Vec<u8>>,
+    mut kernel: Vec<u8>,
+    mut initramfs: Option<Vec<u8>>,
     settings: &Settings,
     runtime: &RuntimeArgs,
 ) -> Result<ExitReason, String> {
-    let tty = std::io::stdin().is_terminal();
     refuse_secure_boot_without_uefi(settings)?;
-    let files = machine_files(settings, None);
-    let cfg = build_config(kernel, initramfs, settings, runtime, &files)?;
-    run_config(cfg, settings, runtime, tty, &files)
+    run_configured(settings, runtime, None, |purpose| {
+        let kernel = image_for(purpose, &mut kernel);
+        let initramfs = initramfs.as_mut().map(|image| image_for(purpose, image));
+        build_config(kernel, initramfs, settings, runtime, purpose)
+    })
 }
 
 /// Secure Boot is the UEFI firmware's: the direct boot and the BIOS check nothing.
@@ -442,24 +539,23 @@ fn refuse_secure_boot_without_uefi(settings: &Settings) -> Result<(), String> {
 /// Like `run`, for the machine's first disk booted through the library's BIOS: the disk's own boot
 /// loader loads the system, so there is no kernel, initramfs or command line here.
 pub fn run_disk(settings: &Settings, runtime: &RuntimeArgs) -> Result<ExitReason, String> {
-    let tty = std::io::stdin().is_terminal();
     refuse_secure_boot_without_uefi(settings)?;
-    let files = machine_files(settings, None);
-    let cfg = build_config(Vec::new(), None, settings, runtime, &files)?.boot_disk(true);
-    run_config(cfg, settings, runtime, tty, &files)
+    run_configured(settings, runtime, None, |purpose| {
+        Ok(build_config(Vec::new(), None, settings, runtime, purpose)?.boot_disk(true))
+    })
 }
 
 /// Like `run`, for a firmware image started in real mode at the reset vector.
 pub fn run_firmware(
-    image: Vec<u8>,
+    mut image: Vec<u8>,
     settings: &Settings,
     runtime: &RuntimeArgs,
 ) -> Result<ExitReason, String> {
-    let tty = std::io::stdin().is_terminal();
     refuse_secure_boot_without_uefi(settings)?;
-    let files = machine_files(settings, None);
-    let cfg = build_config(Vec::new(), None, settings, runtime, &files)?.firmware(image);
-    run_config(cfg, settings, runtime, tty, &files)
+    run_configured(settings, runtime, None, |purpose| {
+        let image = image_for(purpose, &mut image);
+        Ok(build_config(Vec::new(), None, settings, runtime, purpose)?.firmware(image))
+    })
 }
 
 /// A hypervisor for `run_uefi`, as read from disk (gzipped or not).
@@ -485,30 +581,46 @@ fn serial_console_first(settings: &mut Settings) {
 /// `boot_entry` (loader path, load options) is written into it first so that a boot goes where
 /// the caller asked.
 pub fn run_uefi(
-    kernel: Vec<u8>,
-    initramfs: Option<Vec<u8>>,
-    hypervisor: Option<Hypervisor>,
+    mut kernel: Vec<u8>,
+    mut initramfs: Option<Vec<u8>>,
+    mut hypervisor: Option<Hypervisor>,
     settings: &Settings,
     runtime: &RuntimeArgs,
     nvram: Option<&std::path::Path>,
     nvram_setup: &crate::firmware::NvramSetup,
 ) -> Result<ExitReason, String> {
-    let tty = std::io::stdin().is_terminal();
     let mut settings = settings.clone();
     if hypervisor.is_some() {
         serial_console_first(&mut settings);
     }
     let settings = &settings;
-    let files = machine_files(settings, nvram);
-    let mut cfg = build_config(kernel, initramfs, settings, runtime, &files)?
-        .uefi_firmware(crate::firmware::IMAGE);
-    if let Some(hypervisor) = hypervisor {
-        cfg = cfg.hypervisor(hypervisor.image);
-        if let Some(cmdline) = hypervisor.cmdline {
-            cfg = cfg.hypervisor_cmdline(cmdline);
+    run_configured(settings, runtime, nvram, |purpose| {
+        let kernel = image_for(purpose, &mut kernel);
+        let initramfs = initramfs.as_mut().map(|image| image_for(purpose, image));
+        let mut cfg = build_config(kernel, initramfs, settings, runtime, purpose)?;
+        if let Some(hypervisor) = &mut hypervisor {
+            cfg = cfg.hypervisor(image_for(purpose, &mut hypervisor.image));
+            if let Some(cmdline) = &hypervisor.cmdline {
+                cfg = cfg.hypervisor_cmdline(cmdline.clone());
+            }
         }
-    }
+        with_uefi_firmware(cfg, nvram, nvram_setup, purpose)
+    })
+}
+
+/// Adds the built-in UEFI firmware and the store its variables and the TPM's state live in.
+fn with_uefi_firmware(
+    cfg: MachineConfig,
+    nvram: Option<&std::path::Path>,
+    nvram_setup: &crate::firmware::NvramSetup,
+    purpose: Purpose,
+) -> Result<MachineConfig, String> {
+    let mut cfg = cfg.uefi_firmware(crate::firmware::IMAGE);
     match nvram {
+        // The machine has a store; what is in it is not part of a snapshot.
+        Some(_) if purpose == Purpose::CheckResume => {
+            cfg = cfg.key_value_store(uemulator::MemoryKeyValueStore::new());
+        }
         Some(path) => {
             let mut store = uemulator::FileKeyValueStore::open(path).map_err(|e| e.to_string())?;
             nvram_setup.apply(&mut store).map_err(|e| e.to_string())?;
@@ -525,7 +637,7 @@ pub fn run_uefi(
         }
         None => {}
     }
-    run_config(cfg, settings, runtime, tty, &files)
+    Ok(cfg)
 }
 
 /// Where the viewer was asked to listen: `--viewer-address`, or `--viewer-host` and
@@ -811,6 +923,28 @@ fn after_unless_ended(delay: Duration, ended: &AtomicBool, action: impl FnOnce()
     }
 }
 
+/// A checkpoint of the machine `settings` and `nvram` describe, just powered on, with the copies
+/// of its first disk and its nvram: what `checkpoints::take` leaves.
+#[cfg(test)]
+pub(crate) fn write_test_checkpoint(
+    checkpoint: &std::path::Path,
+    settings: &Settings,
+    runtime: &RuntimeArgs,
+    nvram: &std::path::Path,
+) {
+    let cfg = build_config(Vec::new(), None, settings, runtime, Purpose::Run).unwrap();
+    let cfg = with_uefi_firmware(cfg, Some(nvram), &Default::default(), Purpose::Run)
+        .unwrap()
+        .suspend_to(FileSnapshotSink::new(checkpoint));
+    let mut machine = EmulatedMachine::new(cfg).unwrap();
+    machine.suspend();
+    machine.start().unwrap();
+    assert_eq!(machine.wait(), ExitReason::Suspended);
+    drop(machine);
+    std::fs::copy(&settings.disks[0].path, checkpoint.with_extension("disk-0")).unwrap();
+    std::fs::copy(nvram, checkpoint.with_extension("nvram")).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -864,6 +998,14 @@ mod tests {
             ..machine.clone()
         };
         assert_eq!(super::jit_cache(&small, &runtime).unwrap().1, 16 << 20);
+        let boundless = Settings {
+            jit_cache_size: Some(1 << (usize::BITS - 20)),
+            ..machine.clone()
+        };
+        assert_eq!(
+            super::jit_cache(&boundless, &runtime).unwrap().1,
+            usize::MAX
+        );
     }
 
     #[test]
@@ -964,13 +1106,7 @@ mod tests {
 
     fn build(extra: &[&str], initramfs: Option<Vec<u8>>) -> Result<MachineConfig, String> {
         let (settings, runtime) = boot_args(extra);
-        build_config(
-            Vec::new(),
-            initramfs,
-            &settings,
-            &runtime,
-            &MachineFiles::default(),
-        )
+        build_config(Vec::new(), initramfs, &settings, &runtime, Purpose::Run)
     }
 
     #[test]
@@ -987,11 +1123,79 @@ mod tests {
         let (settings, runtime) =
             boot_args(&["--resume-from", &checkpoint_arg, "--checkpoint-every", "0"]);
         let files = MachineFiles::new(std::slice::from_ref(&disk), None);
-        let error = build_config(Vec::new(), None, &settings, &runtime, &files)
-            .err()
-            .unwrap();
+        let error = go_back(&runtime, &files, || {
+            build_config(Vec::new(), None, &settings, &runtime, Purpose::CheckResume)
+        })
+        .unwrap_err();
         assert!(error.contains("at least 1 second"), "{error}");
         assert_eq!(fs::read(&disk).unwrap(), b"now");
+    }
+
+    #[test]
+    fn a_checkpoint_of_another_build_replaces_nothing_and_one_that_loads_does() {
+        let directory = TempDir::new("run-other-build");
+        let path = |name: &str| directory.path().join(name);
+        let (disk, nvram, checkpoint) =
+            (path("disk.img"), path("nvram.kv"), path("0001.checkpoint"));
+        fs::write(&disk, vec![0x11; 1 << 20]).unwrap();
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        let resume = [
+            "uemulator",
+            "advanced",
+            "boot-uefi",
+            "--nvram",
+            &text(&nvram),
+            "--disk",
+            &text(&disk),
+            "--resume-from",
+            &text(&checkpoint),
+            // Only reached if a resume that must be refused is not.
+            "--timeout",
+            "1",
+        ];
+        let Cmd::Advanced {
+            cmd: AdvancedCmd::BootUefi {
+                hardware, runtime, ..
+            },
+        } = crate::parse_cli(resume).unwrap().cmd
+        else {
+            unreachable!()
+        };
+        let settings = crate::settings_of(&hardware, &Default::default()).unwrap();
+        let fresh = boot_args(&[]).1;
+        write_test_checkpoint(&checkpoint, &settings, &fresh, &nvram);
+        let (then_disk, then_nvram) = (fs::read(&disk).unwrap(), fs::read(&nvram).unwrap());
+        fs::write(&disk, vec![0x22; 1 << 20]).unwrap();
+        fs::write(&nvram, b"written since").unwrap();
+
+        let good = fs::read(&checkpoint).unwrap();
+        crate::test_support::change_snapshot_layout(&checkpoint);
+        let reason = crate::execute(crate::parse_cli(resume).unwrap()).unwrap();
+        let Some(ExitReason::ResumeFailed(why)) = reason else {
+            panic!("{reason:?}");
+        };
+        assert!(why.contains("it comes from another build"), "{why}");
+        assert_eq!(fs::read(&disk).unwrap(), vec![0x22; 1 << 20]);
+        assert_eq!(fs::read(&nvram).unwrap(), b"written since");
+
+        fs::write(&checkpoint, good).unwrap();
+        #[cfg(unix)]
+        {
+            let running = uemulator::ImageFile::open(&disk, false).unwrap();
+            assert!(running.claim());
+            let error = crate::execute(crate::parse_cli(resume).unwrap()).unwrap_err();
+            assert!(error.contains("another running machine"), "{error}");
+            assert_eq!(fs::read(&disk).unwrap(), vec![0x22; 1 << 20]);
+        }
+        let files = machine_files(&settings, Some(&nvram));
+        let refused = go_back(&runtime, &files, || {
+            let purpose = Purpose::CheckResume;
+            let cfg = build_config(Vec::new(), None, &settings, &runtime, purpose)?;
+            with_uefi_firmware(cfg, Some(&nvram), &Default::default(), purpose)
+        });
+        assert_eq!(refused, Ok(None));
+        assert!(fs::read(&disk).unwrap() == then_disk);
+        assert!(fs::read(&nvram).unwrap() == then_nvram);
     }
 
     /// What the library says about `cfg` before it looks at the kernel. The kernel is empty, so

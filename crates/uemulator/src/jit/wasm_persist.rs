@@ -54,6 +54,9 @@ struct Inner {
     max_bytes: usize,
     run: u32,
     entries: BTreeMap<u64, Entry>,
+    /// How many of them this run used or made. Only these count against `max_bytes`: the next
+    /// save drops the others first.
+    used: usize,
     dirty: bool,
     recording: bool,
     stats: JitCacheStats,
@@ -99,6 +102,7 @@ impl PersistentCache {
                 max_bytes,
                 run: run.wrapping_add(1),
                 entries,
+                used: 0,
                 dirty: false,
                 recording: true,
                 stats,
@@ -129,6 +133,7 @@ impl PersistentCache {
         let touched = entry.last_used != run;
         entry.last_used = run;
         let loaded = entry.loaded;
+        inner.used += usize::from(touched);
         inner.dirty |= touched;
         if loaded {
             inner.stats.hits += 1;
@@ -145,7 +150,7 @@ impl PersistentCache {
         if !inner.recording || inner.entries.contains_key(&key) {
             return;
         }
-        if (inner.entries.len() + 1) * ENTRY_BYTES + HEADER_BYTES > inner.max_bytes {
+        if (inner.used + 1) * ENTRY_BYTES + HEADER_BYTES > inner.max_bytes {
             inner.stats.not_recorded += 1;
             return;
         }
@@ -155,6 +160,7 @@ impl PersistentCache {
             loaded: false,
         };
         inner.entries.insert(key, entry);
+        inner.used += 1;
         inner.stats.recorded += 1;
         inner.dirty = true;
     }
@@ -303,5 +309,27 @@ mod tests {
         cache.stop_recording();
         cache.record(9);
         assert_eq!(cache.stats().recorded, 0);
+    }
+
+    /// Hints of code that is gone (another kernel, an updated system) make room for new ones.
+    #[test]
+    fn a_full_cache_still_learns_and_forgets_what_is_not_used() {
+        let store = MemoryJitCacheStore::new();
+        let room = 3;
+        let max_bytes = HEADER_BYTES + room * ENTRY_BYTES;
+        let first = cache(&store, max_bytes);
+        (0..3).for_each(|key| first.record(key));
+        first.save();
+        let second = cache(&store, max_bytes);
+        assert!(second.known(1));
+        (10..13).for_each(|key| second.record(key));
+        assert_eq!(second.stats().recorded, 2);
+        assert_eq!(second.stats().not_recorded, 1, "one run makes no more");
+        assert!(second.save());
+        let third = cache(&store, max_bytes);
+        assert_eq!(third.stats().loaded, 3);
+        for (key, kept) in [(0, false), (1, true), (2, false), (10, true), (11, true)] {
+            assert_eq!(third.known(key), kept, "{key}");
+        }
     }
 }

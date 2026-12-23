@@ -563,7 +563,10 @@ impl Cpu {
                 let v = self.gpr[gpr] & width;
                 match register {
                     0 => self.write_cr0(v)?,
-                    2 => self.cr2 = v,
+                    2 => {
+                        self.cr2 = v;
+                        self.svm_note_guest_cr2();
+                    }
                     3 => self.write_cr3(v)?,
                     4 => {
                         // PAE cannot be turned off under IA-32e paging, nor LA57 changed. PCIDE
@@ -622,13 +625,11 @@ impl Cpu {
                 }
             }
             OP_MOV_FROM_DR => {
-                let index = self.debug_register_index(register)?;
-                self.general_detect()?;
+                let index = self.checked_debug_register(i)?;
                 self.gpr[gpr] = self.dr[index] & width;
             }
             _ => {
-                let index = self.debug_register_index(register)?;
-                self.general_detect()?;
+                let index = self.checked_debug_register(i)?;
                 let v = self.gpr[gpr] & width;
                 self.write_debug_register(index, v)?;
                 self.serialize();
@@ -759,6 +760,25 @@ impl Cpu {
             _ if register < DEBUG_REGISTER_COUNT => Ok(register),
             _ => Err(Exception::invalid_opcode()),
         }
+    }
+
+    /// The checks of a MOV to or from a debug register at CPL 0, all of which come before an SVM
+    /// intercept of it; returns the register's slot in `dr`.
+    pub(super) fn checked_debug_register(&mut self, i: &Insn) -> ExecResult<usize> {
+        const OP_MOV_TO_DR: u16 = 0x123;
+        let index = self.debug_register_index(i.reg as usize)?;
+        self.general_detect()?;
+        let mask = if self.is_long64() {
+            u64::MAX
+        } else {
+            DWORD_MASK
+        };
+        if i.op == OP_MOV_TO_DR
+            && !debug_register_value_is_valid(index, self.gpr[i.rm as usize] & mask)
+        {
+            return Err(Exception::general_protection(0));
+        }
+        Ok(index)
     }
 
     /// MOV to DR`index` (after `debug_register_index`). The GDB stub writes the guest's debug

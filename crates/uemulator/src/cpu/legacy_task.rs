@@ -2,7 +2,7 @@
 //! through a task gate, and `iret` with EFLAGS.NT set. 16-bit TSSes are not switched to.
 
 use super::exception::{
-    Exception, VECTOR_INVALID_TSS, VECTOR_PAGE_FAULT, VECTOR_SEGMENT_NOT_PRESENT,
+    Exception, VECTOR_GENERAL_PROTECTION, VECTOR_INVALID_TSS, VECTOR_SEGMENT_NOT_PRESENT,
 };
 use super::flags::*;
 use super::legacy::selector_is_null;
@@ -43,12 +43,12 @@ fn type_of(seg: &Seg) -> u32 {
     (seg.flags >> TSS_TYPE_SHIFT) & TSS_TYPE_MASK
 }
 
-/// A descriptor that cannot be loaded for a new task or an inner stack is #TS, whatever the load
-/// itself would raise. A page fault on the table keeps its own vector, and a #VMEXIT has already
-/// switched to the hypervisor.
-pub(super) fn invalid_tss_unless_page_fault(error: Exception, selector: u16) -> Exception {
+/// A selector or descriptor that does not fit a new task or an inner stack is #TS where a segment
+/// load raises #GP. What can be repaired and tried again keeps its own vector: a page fault on the
+/// table, a segment that is not present.
+pub(super) fn general_protection_as_invalid_tss(error: Exception, selector: u16) -> Exception {
     match error {
-        Exception::Fault { vector, .. } if vector != VECTOR_PAGE_FAULT => {
+        Exception::Fault { vector, .. } if vector == VECTOR_GENERAL_PROTECTION => {
             Cpu::tss_selector_fault(VECTOR_INVALID_TSS, selector)
         }
         other => other,
@@ -67,7 +67,7 @@ impl Cpu {
         }
         let (lo, _) = self
             .read_desc(selector)
-            .map_err(|error| invalid_tss_unless_page_fault(error, selector))?;
+            .map_err(|error| general_protection_as_invalid_tss(error, selector))?;
         let dword0 = lo as u32;
         let dword1 = (lo >> 32) as u32;
         let base = ((dword0 >> 16) | ((dword1 & 0xff) << 16) | (dword1 & 0xff00_0000)) as u64;
@@ -215,7 +215,9 @@ impl Cpu {
         Ok(())
     }
 
-    /// Loads LDTR and the segment registers of the incoming task; any bad one is #TS.
+    /// Loads LDTR and the segment registers of the incoming task. A selector or descriptor that
+    /// does not fit its register is #TS; a segment that is not present is #NP, or #SS for the stack
+    /// and #TS for the LDT (SDM Vol. 3A, "Exception Conditions Checked During a Task Switch").
     fn load_task_segments(&mut self, selectors: [u16; 6], ldt: u16, v86: bool) -> ExecResult<()> {
         if v86 {
             for (slot, register) in TSS_SEGMENT_ORDER.into_iter().enumerate() {
@@ -230,7 +232,7 @@ impl Cpu {
                 return Err(Self::tss_selector_fault(VECTOR_INVALID_TSS, ldt));
             }
             let seg = self.tss_descriptor(ldt)?;
-            if seg.flags & SEG_NON_SYSTEM != 0 || type_of(&seg) != TSS_TYPE_LDT {
+            if seg.flags & SEG_NON_SYSTEM != 0 || type_of(&seg) != TSS_TYPE_LDT || !seg.present() {
                 return Err(Self::tss_selector_fault(VECTOR_INVALID_TSS, ldt));
             }
             self.ldtr = seg;
@@ -241,9 +243,21 @@ impl Cpu {
         let new_cpl = (code_selector & SELECTOR_RPL_MASK) as u8;
         let code = self
             .load_desc_seg(code_selector, false)
-            .map_err(|error| invalid_tss_unless_page_fault(error, code_selector))?;
-        if selector_is_null(code_selector) || !code.is_code() || !code.present() {
+            .map_err(|error| general_protection_as_invalid_tss(error, code_selector))?;
+        let conforming = code.flags & super::exec::SEG_TYPE_CONFORMING != 0;
+        let privilege_fits = if conforming {
+            code.dpl() <= new_cpl
+        } else {
+            code.dpl() == new_cpl
+        };
+        if selector_is_null(code_selector) || !code.is_code() || !privilege_fits {
             return Err(Self::tss_selector_fault(VECTOR_INVALID_TSS, code_selector));
+        }
+        if !code.present() {
+            return Err(Self::tss_selector_fault(
+                VECTOR_SEGMENT_NOT_PRESENT,
+                code_selector,
+            ));
         }
         self.seg[SEG_CS] = code;
         self.set_cpl(new_cpl);
@@ -255,7 +269,7 @@ impl Cpu {
             let selector = selectors[slot];
             let loaded = self
                 .checked_data_seg(register, selector, new_cpl)
-                .map_err(|error| invalid_tss_unless_page_fault(error, selector))?;
+                .map_err(|error| general_protection_as_invalid_tss(error, selector))?;
             self.seg[register] = loaded;
         }
         Ok(())

@@ -11,6 +11,25 @@ pub(crate) enum AccessKind {
     Read,
     Write,
     Exec,
+    /// Only for `Cpu::walk`, from `shadow_stack_translate`: a read in the guest's tables, whose
+    /// shadow-stack pages are read-only, and a write in the nested ones.
+    ShadowStackStore,
+}
+
+impl AccessKind {
+    /// The kind of the final nested translation of an access, made for a `user` access, whose
+    /// guest leaf has `flags`. A shadow-stack store to anything but a shadow-stack page of its
+    /// privilege is the guest's #PF, which `shadow_stack_translate` raises after the walk: the
+    /// nested tables must not see that store.
+    fn in_nested_leaf(self, flags: TlbFlags, user: bool) -> AccessKind {
+        if self != AccessKind::ShadowStackStore {
+            self
+        } else if flags & TLB_FLAG_SHADOW_STACK != 0 && (flags & TLB_FLAG_USER != 0) == user {
+            AccessKind::Write
+        } else {
+            AccessKind::Read
+        }
+    }
 }
 
 /// Which page-table format the MMU walks, from CR0.PG, CR4.PAE and EFER.LMA.
@@ -463,7 +482,7 @@ impl Cpu {
         if let Some(hit) = self.large_page_lookup(linear, access, user) {
             return Ok(hit);
         }
-        match self.paging_mode() {
+        let result = match self.paging_mode() {
             // Linear is guest-physical; a nested-paging guest's addresses still go through nCR3.
             PagingMode::Off => {
                 let (page_pa, nested) =
@@ -475,7 +494,8 @@ impl Cpu {
             }
             PagingMode::Legacy => self.walk_legacy(linear, access, user),
             mode => self.walk_wide(linear, access, user, mode == PagingMode::Pae),
-        }
+        };
+        result.map_err(|error| self.nested_fault_at(error, linear & PAGE_OFFSET_MASK))
     }
 
     /// The cached large leaf holding `linear`, as `walk` would return it, unless the access must
@@ -725,8 +745,19 @@ impl Cpu {
                 let leaf_offset_mask = (1u64 << leaf_shift) - 1;
                 let leaf_base = pte & PTE_ADDRESS_MASK & !leaf_offset_mask;
                 let guest_page = leaf_base | (linear & leaf_offset_mask & !PAGE_OFFSET_MASK);
-                let (page_pa, nested) =
-                    self.nested_translate_with_rights(guest_page, access, user)?;
+                let flags = self.leaf_tlb_flags(
+                    writable,
+                    user_allowed,
+                    no_execute,
+                    pte,
+                    protection_key,
+                    upper_levels_writable,
+                );
+                let (page_pa, nested) = self.nested_translate_with_rights(
+                    guest_page,
+                    access.in_nested_leaf(flags, user),
+                    user,
+                )?;
                 if level > 0 {
                     self.large_page_insert(
                         linear,
@@ -742,17 +773,7 @@ impl Cpu {
                 }
                 return Ok((
                     page_pa,
-                    restrict_to_nested(
-                        self.leaf_tlb_flags(
-                            writable,
-                            user_allowed,
-                            no_execute,
-                            pte,
-                            protection_key,
-                            upper_levels_writable,
-                        ),
-                        nested,
-                    ) | if level > 0 { TLB_FLAG_LARGE } else { 0 },
+                    restrict_to_nested(flags, nested) | if level > 0 { TLB_FLAG_LARGE } else { 0 },
                 ));
             }
             if pte & PTE_ACCESSED == 0 {
@@ -839,24 +860,22 @@ impl Cpu {
                 } else {
                     pte & LEGACY_TABLE_MASK
                 };
+                let flags = self.leaf_tlb_flags(
+                    writable,
+                    user_allowed,
+                    false,
+                    pte,
+                    0,
+                    upper_levels_writable,
+                );
                 let (page_pa, nested) = self.nested_translate_with_rights(
                     leaf_base | page_offset_in_leaf,
-                    access,
+                    access.in_nested_leaf(flags, user),
                     user,
                 )?;
                 return Ok((
                     page_pa,
-                    restrict_to_nested(
-                        self.leaf_tlb_flags(
-                            writable,
-                            user_allowed,
-                            false,
-                            pte,
-                            0,
-                            upper_levels_writable,
-                        ),
-                        nested,
-                    ) | if large { TLB_FLAG_LARGE } else { 0 },
+                    restrict_to_nested(flags, nested) | if large { TLB_FLAG_LARGE } else { 0 },
                 ));
             }
             if pte & PTE_ACCESSED == 0 {
@@ -1109,10 +1128,9 @@ impl Cpu {
     /// with the shadow-stack write tag (`TLB_TAG_SHADOW_STACK`), which serves reads and writes
     /// alike, here and in the JIT's inline `call`/`ret`.
     ///
-    /// Not modelled: a nested page must be writable for a shadow-stack access too, and a store
-    /// would set the nested Dirty bit. The walk here asks the nested tables for read access, so
-    /// a hypervisor that write-protects a guest shadow-stack page (dirty logging) misses those
-    /// stores.
+    /// The nested tables see a shadow-stack store as the write it is: the page must be writable
+    /// there (APM Vol. 2 15.25.7) and gets its Dirty bit, or a hypervisor that logs dirty pages
+    /// misses it.
     pub(super) fn shadow_stack_translate(
         &mut self,
         linear: u64,
@@ -1140,13 +1158,15 @@ impl Cpu {
             },
             other => other,
         };
-        let access = if write {
-            AccessKind::Write
-        } else {
-            AccessKind::Read
-        };
         if self.paging_mode() == PagingMode::Off {
-            let page = self.nested_translate(linear & !PAGE_OFFSET_MASK, access, false)?;
+            let access = if write {
+                AccessKind::Write
+            } else {
+                AccessKind::Read
+            };
+            let page = self
+                .nested_translate(linear & !PAGE_OFFSET_MASK, access, false)
+                .map_err(|error| self.nested_shadow_stack_fault(error))?;
             if write {
                 self.page_has_code
                     .dirty_log()
@@ -1162,7 +1182,14 @@ impl Cpu {
                 .wrapping_add(entry.addend)
                 .wrapping_sub(self.ram_base));
         }
-        let (page, flags) = self.walk(linear, AccessKind::Read, user).map_err(mark)?;
+        let access = if write {
+            AccessKind::ShadowStackStore
+        } else {
+            AccessKind::Read
+        };
+        let (page, flags) = self
+            .walk(linear, access, user)
+            .map_err(|error| self.nested_shadow_stack_fault(mark(error)))?;
         // As in `translate`: the shadow-stack tag below serves stores too.
         if write {
             self.page_has_code
@@ -1326,7 +1353,7 @@ impl Cpu {
     #[inline]
     fn tlb_hit(&self, slot: usize, page: u64, access: AccessKind) -> Option<u64> {
         let (entry, hit) = match access {
-            AccessKind::Read => {
+            AccessKind::Read | AccessKind::ShadowStackStore => {
                 let entry = &self.tlb[tlb_data_index(slot)];
                 (entry, entry.reads(page))
             }
@@ -1347,7 +1374,7 @@ impl Cpu {
     fn displaced_hit(&mut self, slot: usize, page: u64, access: AccessKind) -> Option<u64> {
         let entry = self.tlb[tlb_displaced_index(slot)];
         let hit = match access {
-            AccessKind::Read => entry.reads(page),
+            AccessKind::Read | AccessKind::ShadowStackStore => entry.reads(page),
             AccessKind::Write => entry.writes(page),
             AccessKind::Exec => false,
         };
@@ -1361,6 +1388,40 @@ impl Cpu {
                 .swap(tlb_data_index(slot), tlb_displaced_index(slot));
         }
         Some(entry.addend)
+    }
+
+    /// The entry that lets an access of the current privilege to every byte from `linear` to `last`
+    /// through, the slot's data entry or its displaced one (which may just have become the data
+    /// entry, as in `displaced_hit`). `None` across a page.
+    #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+    pub fn tlb_entry_for(
+        &mut self,
+        linear: u64,
+        last: u64,
+        stores: bool,
+    ) -> Option<*const TlbEntry> {
+        let page = linear & !PAGE_OFFSET_MASK;
+        if last & !PAGE_OFFSET_MASK != page {
+            return None;
+        }
+        let slot = tlb_slot(linear, self.cpl == USER_CPL);
+        let access = if stores {
+            AccessKind::Write
+        } else {
+            AccessKind::Read
+        };
+        let index = tlb_data_index(slot);
+        if self.tlb_hit(slot, page, access).is_some() {
+            return Some(&self.tlb[index]);
+        }
+        self.displaced_hit(slot, page, access)?;
+        let swapped = self.tlb_hit(slot, page, access).is_some();
+        let index = if swapped {
+            index
+        } else {
+            tlb_displaced_index(slot)
+        };
+        Some(&self.tlb[index])
     }
 
     /// Slot `slot` as the three tags it stands for, `TLB_TAG_INVALID` for an access it does not
@@ -1527,7 +1588,7 @@ impl Cpu {
         let page = linear & !PAGE_OFFSET_MASK;
         let displaced = self.tlb[tlb_displaced_index(slot)];
         let displaced_addend = match kind {
-            AccessKind::Read => displaced.reads(page),
+            AccessKind::Read | AccessKind::ShadowStackStore => displaced.reads(page),
             AccessKind::Write => displaced.writes(page),
             AccessKind::Exec => false,
         }
@@ -1988,6 +2049,7 @@ impl Cpu {
             }
             // Of a fault that may be none now.
             self.cr2 = cr2;
+            self.drop_vmexit_request();
         }
     }
 
