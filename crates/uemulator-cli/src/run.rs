@@ -260,6 +260,7 @@ fn go_back(
         return Ok(None);
     };
     files.check_copies(checkpoint)?;
+    files.refuse_in_use()?;
     let machine = EmulatedMachine::new(check()?).map_err(|e| e.to_string())?;
     match machine.check_resume() {
         ExitReason::Stopped => files.restore_from(checkpoint).map(|()| None),
@@ -1133,6 +1134,9 @@ mod tests {
             &text(&disk),
             "--resume-from",
             &text(&checkpoint),
+            // Only reached if a resume that must be refused is not.
+            "--timeout",
+            "1",
         ];
         let Cmd::Advanced {
             cmd: AdvancedCmd::BootUefi {
@@ -1160,6 +1164,14 @@ mod tests {
         assert_eq!(fs::read(&nvram).unwrap(), b"written since");
 
         fs::write(&checkpoint, good).unwrap();
+        #[cfg(unix)]
+        {
+            let running = uemulator::ImageFile::open(&disk, false).unwrap();
+            assert!(running.claim());
+            let error = crate::execute(crate::parse_cli(resume).unwrap()).unwrap_err();
+            assert!(error.contains("another running machine"), "{error}");
+            assert_eq!(fs::read(&disk).unwrap(), vec![0x22; 1 << 20]);
+        }
         let files = machine_files(&settings, Some(&nvram));
         let refused = go_back(&runtime, &files, || {
             let purpose = Purpose::CheckResume;

@@ -19,8 +19,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use uemulator::{
-    FileSnapshotSink, FileSnapshotSource, SnapshotError, SnapshotId, SnapshotInfo, SnapshotSink,
-    SnapshotSource, StopHandle, read_snapshot_info,
+    FileSnapshotSink, FileSnapshotSource, ImageFile, SnapshotError, SnapshotId, SnapshotInfo,
+    SnapshotSink, SnapshotSource, StopHandle, read_snapshot_info,
 };
 
 pub const EXTENSION: &str = "checkpoint";
@@ -76,6 +76,23 @@ impl MachineFiles {
                     checkpoint.display(),
                     path.display(),
                     copy.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// An error if another running machine writes one of the disks. It would go on writing the
+    /// replaced file, which nothing names any more. A file that does not open is not in use as
+    /// far as this can tell: going back may be how it gets repaired.
+    pub fn refuse_in_use(&self) -> Result<(), String> {
+        for (path, _) in &self.files {
+            if let Ok(file) = ImageFile::open(path, false)
+                && !file.claim()
+            {
+                return Err(format!(
+                    "{}: another running machine is using it; stop it before going back",
+                    path.display()
                 ));
             }
         }
@@ -352,6 +369,23 @@ mod tests {
                 .unwrap_err()
                 .contains("other disks")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_a_running_machine_writes_is_in_use_until_it_ends() {
+        let directory = TempDir::new("checkpoint-in-use");
+        let disk = directory.path().join("disk.img");
+        let files = MachineFiles::new(std::slice::from_ref(&disk), None);
+        assert_eq!(files.refuse_in_use(), Ok(()), "a missing disk");
+        fs::write(&disk, b"disk").unwrap();
+        assert_eq!(files.refuse_in_use(), Ok(()));
+        let running = ImageFile::open(&disk, false).unwrap();
+        assert!(running.claim());
+        let error = files.refuse_in_use().unwrap_err();
+        assert!(error.contains("another running machine"), "{error}");
+        drop(running);
+        assert_eq!(files.refuse_in_use(), Ok(()));
     }
 
     #[test]
