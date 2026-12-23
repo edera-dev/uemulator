@@ -1781,7 +1781,7 @@ impl Cpu {
             if self.multi {
                 return BeforeStep::Halted;
             }
-            let may_wake = self.interrupts_end_a_halt() || self.dev.lock().nmi_pending();
+            let may_wake = self.physical_interrupts_enabled() || self.dev.lock().nmi_pending();
             return match self.idle(may_wake) {
                 Some(reason) => BeforeStep::Exit(reason),
                 None => BeforeStep::Idled,

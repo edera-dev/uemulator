@@ -1748,17 +1748,13 @@ impl Cpu {
 
     /// Whether a physical interrupt can be taken, an interrupt shadow aside. In a guest with
     /// V_INTR_MASKING the mask is the host's IF at VMRUN, and the guest's own IF holds back only
-    /// its virtual interrupts (APM Vol. 2 15.21.1).
+    /// its virtual interrupts (APM Vol. 2 15.21.1). Also whether one ends a halt: a masked one
+    /// must not, or the vCPU would find it pending, not take it and look again for ever.
     pub(super) fn physical_interrupts_enabled(&self) -> bool {
         match &self.svm.guest {
             Some(guest) if guest.interrupt_masking => guest.host.eflags & IF != 0,
             _ => self.eflags & IF != 0,
         }
-    }
-
-    /// Whether an interrupt, physical or virtual, can end a halt.
-    pub(super) fn interrupts_end_a_halt(&self) -> bool {
-        self.eflags & IF != 0 || self.physical_interrupts_enabled()
     }
 
     /// Housekeeping before each guest instruction: physical NMIs and interrupts (the NMI and INTR
@@ -5800,6 +5796,33 @@ mod tests {
         run(&mut h);
         assert_eq!(exit(&h), (VMEXIT_INVPCID, SCRATCH, 2));
         assert_eq!(get(&h, VMCB_NEXT_RIP, 8), GUEST_CODE + 5);
+    }
+
+    /// A physical interrupt the host has masked leaves a halted guest halted, though the guest's
+    /// own IF is set. Nothing else can wake this one, so the machine ends as for `cli; hlt`.
+    #[test]
+    fn a_masked_physical_interrupt_does_not_end_a_guests_halt() {
+        const MORE_THAN_THE_GUEST_NEEDS: usize = 100;
+        let mut h = rig(&[0xf4, 0x0f, 0xa2]);
+        init_pic(&mut h);
+        let intercepts = INTERCEPT_CPUID | INTERCEPT_INTR;
+        put(&mut h, VMCB_INTERCEPT3, 4, intercepts as u64);
+        put(&mut h, VMCB_V_INTR, 8, V_INTR_MASKING);
+        put(&mut h, SAVE_RFLAGS, 8, RESERVED_ONE | IF);
+        h.cpu.eflags = RESERVED_ONE;
+        enter_guest(&mut h);
+        h.cpu.dev.pic.raise(1);
+        let exit = (0..MORE_THAN_THE_GUEST_NEEDS).find_map(|_| match h.cpu.before_step() {
+            BeforeStep::Exit(reason) => Some(reason),
+            BeforeStep::Execute => {
+                let result = h.cpu.dispatch_step();
+                h.cpu.after_step(result)
+            }
+            _ => None,
+        });
+        assert!(matches!(exit, Some(ExitReason::Shutdown)), "{exit:?}");
+        assert!(h.cpu.halted && h.cpu.svm.guest.is_some());
+        assert!(!h.cpu.wake_condition(crate::cpu::vcpus::ATTENTION_IRQ));
     }
 
     /// SLDT, STR, LLDT and LTR do not exist in real and virtual-8086 mode: #UD, whatever is

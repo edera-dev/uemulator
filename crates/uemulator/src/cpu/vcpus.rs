@@ -822,7 +822,7 @@ impl Cpu {
     }
 
     /// Whether a halted vCPU has something to wake it, from the device bits and local state.
-    fn wake_condition(&mut self, attention: u32) -> bool {
+    pub(super) fn wake_condition(&mut self, attention: u32) -> bool {
         // An exclusive section or stale translations do not wake a halted vCPU: it is not
         // running, and it deals with both before it executes anything (`thread_attention`).
         if attention & ATTENTION_EXIT != 0 {
@@ -838,7 +838,7 @@ impl Cpu {
         if attention & ATTENTION_NMI != 0 {
             return true;
         }
-        if attention & ATTENTION_IRQ != 0 && self.interrupts_end_a_halt() && self.svm.gif {
+        if attention & ATTENTION_IRQ != 0 && self.physical_interrupts_enabled() && self.svm.gif {
             return true;
         }
         self.mwait_watch.is_some_and(|(line, contents)| {
@@ -855,7 +855,7 @@ impl Cpu {
         let links = self.links();
         let link = &links.links[self.cpu_index as usize];
         link.wakeable.store(
-            !self.wait_for_sipi && self.interrupts_end_a_halt() && self.svm.gif,
+            !self.wait_for_sipi && self.physical_interrupts_enabled() && self.svm.gif,
             Ordering::SeqCst,
         );
         link.halted.store(true, Ordering::SeqCst);
