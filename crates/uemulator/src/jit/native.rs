@@ -327,6 +327,10 @@ pub(crate) struct Jit {
     /// The guest bytes of the block being translated, for the persistent cache's key; kept to
     /// spare an allocation per translation.
     guest_bytes: Vec<u8>,
+    /// The memory of the last block's lists, for the next one's. Each handle has its own: a vCPU
+    /// decodes outside the lock.
+    decoded: Decoded,
+    scratch: arch::Scratch,
 }
 
 /// What every handle shares. Blocks and links are added and patched under `state`; the chain
@@ -814,6 +818,8 @@ impl Jit {
             // barrier, whatever its thread's core ran before.
             synced_writes: u64::MAX,
             guest_bytes: Vec::new(),
+            decoded: Decoded::default(),
+            scratch: Default::default(),
             #[cfg(target_arch = "aarch64")]
             returns: ReturnRings::new(shared.segment_addrs[0].chain),
             shared,
@@ -1180,14 +1186,15 @@ impl Jit {
             }
             let generation = self.shared.invalidations.load(Ordering::Acquire);
             let cr2 = cpu.cr2;
-            let decoded = decode_block(cpu, rip, phys_addr, mode);
+            let mut decoded = core::mem::take(&mut self.decoded);
+            let result = decode_block(cpu, rip, phys_addr, mode, &mut decoded);
             // Also an instruction across two pages was then not read from `phys_addr`: it must
             // not be registered there.
             if cpu.shootdowns_taken != shootdowns {
                 cpu.cr2 = cr2;
                 continue;
             }
-            let decoded = decoded?;
+            result?;
             // The persistent cache's key: the bytes just decoded, copied before the generation
             // check in `install`, which throws the decode away if any of them was written since.
             self.guest_bytes.clear();
@@ -1227,7 +1234,7 @@ impl Jit {
                     })
             };
             let installed = self.install(
-                decoded,
+                &decoded,
                 rip,
                 key_addr,
                 generation,
@@ -1239,6 +1246,7 @@ impl Jit {
                 },
             );
             self.guest_bytes = guest_bytes;
+            self.decoded = decoded;
             match installed {
                 Install::Ready(code_addr) => return Ok(code_addr),
                 Install::Stale => {}
@@ -1252,7 +1260,7 @@ impl Jit {
     /// then compile, write and register the block.
     fn install(
         &mut self,
-        decoded: Decoded,
+        decoded: &Decoded,
         rip: u64,
         phys_addr: u64,
         generation: u64,
@@ -1305,14 +1313,11 @@ impl Jit {
             Room::Full => return Install::Full,
         }
         let Decoded {
-            insns,
-            insn_rips,
-            end_rip,
-            crosses_page,
-            second_page,
-            pages,
+            insn_rips, pages, ..
         } = decoded;
-        let insns: Box<[Insn]> = insns.into_boxed_slice();
+        let (end_rip, crosses_page, second_page) =
+            (decoded.end_rip, decoded.crosses_page, decoded.second_page);
+        let insns: Box<[Insn]> = decoded.insns.as_slice().into();
         let segment = state.used_bytes / SEGMENT_SIZE;
         state.used_bytes = (state.used_bytes + BLOCK_ALIGN - 1) & !(BLOCK_ALIGN - 1);
         let ordered = shared.ordered_memory.load(Ordering::Acquire);
@@ -1355,20 +1360,21 @@ impl Jit {
             )
         });
         let code_addr = base + state.used_bytes as u64;
-        let compiled = match reused {
+        let mut compiled = match reused {
             Some(compiled) => compiled,
             None => {
                 let compiled = arch::compile_block(
                     code_addr,
                     &shared.segment_addrs[segment],
                     &insns,
-                    &insn_rips,
+                    insn_rips,
                     end_rip,
                     ordered,
                     exclusive_loops,
                     shadow_stack,
                     host_float,
                     resolve,
+                    &mut self.scratch,
                 );
                 let record = || {
                     persist::Record::from_compiled(
@@ -1403,7 +1409,7 @@ impl Jit {
                         segment,
                         code_addr,
                         &insns,
-                        &insn_rips,
+                        insn_rips,
                         end_rip,
                         (ordered, exclusive_loops, shadow_stack, host_float),
                         resolve,
@@ -1418,14 +1424,10 @@ impl Jit {
             }
         };
         #[cfg(jit_profile)]
-        let compiled = {
-            let mut compiled = compiled;
-            if let Some(mut profile) = compiled.profile.take() {
-                profile.guest = guest.to_vec();
-                state.profiles.push(profile);
-            }
-            compiled
-        };
+        if let Some(mut profile) = compiled.profile.take() {
+            profile.guest = guest.to_vec();
+            state.profiles.push(profile);
+        }
         state.stats.inlined += compiled.inlined as u64;
         state.stats.flag_records_skipped += compiled.flag_records_skipped as u64;
         state.stats.total += insns.len() as u64;
@@ -1450,7 +1452,6 @@ impl Jit {
         };
         state.block_map.insert(key, index);
         state.segment_blocks[segment].push(index);
-        let mut code = compiled.code;
         // A direct jump skips the chain stub's TLB probe and key check. That is sound within a
         // page: the destination is in the page the jumping block was entered through. A cross-page
         // exit probes the TLB itself and takes its slot only when the target page maps to the
@@ -1462,7 +1463,7 @@ impl Jit {
         // afterwards would cost an instruction cache flush each.
         if !crosses_page {
             let page_base = phys_addr & !PAGE_MASK & !CODE_TAG_MASK;
-            for link in compiled.links {
+            for link in compiled.links.drain(..) {
                 if let (Some(word_offset), None) = (link.word_offset, link.phys_page) {
                     let target = (rip & !PAGE_MASK).wrapping_add(link.target_rip);
                     state
@@ -1491,7 +1492,7 @@ impl Jit {
                     Some(target) => {
                         if let Some(word) = state.record_link(&shared, &site, target) {
                             let start = link.code_offset as usize + arch::LINK_WORD_OFFSET;
-                            code[start..start + size_of::<u32>()]
+                            compiled.code[start..start + size_of::<u32>()]
                                 .copy_from_slice(&word.to_le_bytes());
                         }
                     }
@@ -1502,9 +1503,9 @@ impl Jit {
         // One lift of write protection for the block and every link patch below; it must drop
         // before `state` releases the lock (see `invalidate_page`).
         let _writable = shared.exec_mem.writable();
-        shared.exec_mem.write_bytes(block_offset, &code);
+        shared.exec_mem.write_bytes(block_offset, &compiled.code);
         state.code_writes += 1;
-        state.used_bytes += code.len();
+        state.used_bytes += compiled.code.len();
         // After the code only as a precaution: nobody has the block's address before `install`
         // lets go of the lock it was entered in the tables under.
         shared.valid[index as usize].store(1, Ordering::Release);
@@ -1520,7 +1521,7 @@ impl Jit {
         // marked too, which only makes a write to them invalidate the block for nothing.
         let start = (rip & PAGE_MASK) as usize;
         let end = end_rip as usize;
-        for (nth, page) in pages.into_iter().enumerate() {
+        for (nth, &page) in pages.iter().enumerate() {
             state.page_blocks.entry(page).or_default().push(index);
             let (from, to) = if nth == 0 {
                 (start, end.min(PAGE_SIZE as usize))
@@ -1540,6 +1541,7 @@ impl Jit {
         state.stats.translated += 1;
         // Everything since the barrier above was this handle's own writing.
         self.synced_writes = state.code_writes;
+        self.scratch.reclaim(compiled);
         self.fill_jump_cache(rip, phys_addr, second_page, code_addr, index);
         Install::Ready(code_addr)
     }
@@ -1643,6 +1645,7 @@ fn check_relocations(
         shadow_stack,
         host_float,
         resolve,
+        &mut Default::default(),
     );
     let relocated = record
         .instantiate(
@@ -2448,6 +2451,7 @@ mod tests {
             false,
             false,
             &|_| None,
+            &mut Default::default(),
         );
         let written =
             unsafe { core::slice::from_raw_parts(code_addr as *const u8, expected.code.len()) };
@@ -2487,6 +2491,7 @@ mod tests {
             false,
             false,
             &|_| None,
+            &mut Default::default(),
         );
         let operations: Vec<u32> = instructions(&compiled)
             .into_iter()
@@ -2533,6 +2538,7 @@ mod tests {
                 false,
                 false,
                 &|_| None,
+                &mut Default::default(),
             );
             let words = instructions(&compiled);
             let count = |pattern: u32| {
@@ -2580,6 +2586,7 @@ mod tests {
                 false,
                 false,
                 &|_| None,
+                &mut Default::default(),
             );
             instructions(&compiled)
                 .into_iter()
@@ -2630,6 +2637,7 @@ mod tests {
                 false,
                 false,
                 &|_| None,
+                &mut Default::default(),
             );
             instructions(&compiled)
         };
@@ -2705,6 +2713,7 @@ mod tests {
                 false,
                 false,
                 &|_| None,
+                &mut Default::default(),
             );
             instructions(&compiled)
                 .into_iter()
@@ -2761,6 +2770,7 @@ mod tests {
                 false,
                 false,
                 &|_| None,
+                &mut Default::default(),
             );
             instructions(&compiled)
                 .into_iter()
@@ -2796,6 +2806,7 @@ mod tests {
                 false,
                 false,
                 &|_| None,
+                &mut Default::default(),
             );
             let found = compiled.code.windows(3).any(|bytes| bytes == MFENCE);
             assert_eq!(found, ordered);
@@ -3569,6 +3580,68 @@ mod tests {
             assert_eq!((cpu.gpr[0], cpu.gpr[1]), (7, 1));
         }
         assert_eq!(cpu.jit.as_ref().unwrap().stats().linked, 1);
+    }
+
+    /// The next block is generated in the lists of the last one (`arch::Scratch`), where anything
+    /// left over would end up in its code. `check_relocations` compares every block the tests
+    /// translate the same way.
+    #[test]
+    fn a_block_after_a_large_one_is_the_one_a_fresh_handle_makes() {
+        // mov eax, [rsi]; jz +4; push rax; push rcx; pop rcx; pop rax; movaps xmm1, xmm0;
+        // addss xmm0, [rsi]; ror eax, 3; nop
+        const PIECE: [u8; 19] = [
+            0x8b, 0x06, 0x74, 0x04, 0x50, 0x51, 0x59, 0x58, 0x0f, 0x28, 0xc8, 0xf3, 0x0f, 0x58,
+            0x06, 0xc1, 0xc8, 0x03, 0x90,
+        ];
+        // add rax, rcx; jz to the hlt; mov [rdi], rax; hlt
+        const SMALL: [u8; 9] = [0x48, 0x01, 0xc8, 0x74, 0x03, 0x48, 0x89, 0x07, 0xf4];
+        let _guard = serialize_jit_tests();
+        let jit = new_jit();
+        let block_addr = jit.shared.exec_mem.base() + jit.shared.blocks_start as u64;
+        let compile = |code: &[u8], decoded: &mut Decoded, scratch: &mut arch::Scratch| {
+            let mut cpu = cpu_running(code);
+            decode_block(
+                &mut cpu,
+                CODE_BASE,
+                CODE_BASE,
+                crate::cpu::decode::CodeMode::Long64,
+                decoded,
+            )
+            .unwrap();
+            // The code names the instructions by address: the same ones for both handles.
+            arch::compile_block(
+                block_addr,
+                &jit.shared.segment_addrs[0],
+                &decoded.insns,
+                &decoded.insn_rips,
+                decoded.end_rip,
+                false,
+                false,
+                false,
+                false,
+                &|_| None,
+                scratch,
+            )
+        };
+        let (mut decoded, mut scratch) = (Decoded::default(), arch::Scratch::default());
+        let large = compile(&PIECE.repeat(8), &mut decoded, &mut scratch);
+        let large_bytes = large.code.len();
+        scratch.reclaim(large);
+        let small = compile(&SMALL, &mut decoded, &mut scratch);
+        let fresh = compile(&SMALL, &mut decoded, &mut arch::Scratch::default());
+        assert!(large_bytes > 4 * small.code.len());
+        assert_eq!(decoded.insns.len(), 4);
+        assert_eq!(decoded.pages, [CODE_BASE >> PAGE_SHIFT]);
+        assert_eq!(small.code, fresh.code);
+        assert_eq!(small.relocs, fresh.relocs);
+        assert_eq!(small.body_offset, fresh.body_offset);
+        let offsets = |block: &CompiledBlock| -> Vec<(u32, u64)> {
+            let links = block.links.iter();
+            links
+                .map(|link| (link.code_offset, link.target_rip))
+                .collect()
+        };
+        assert_eq!(offsets(&small), offsets(&fresh));
     }
 
     #[test]

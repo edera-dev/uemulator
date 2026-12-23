@@ -11,6 +11,8 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+use super::blocks::emptied;
+
 #[cfg(jit_profile)]
 use super::profile::Role;
 use super::reloc::{Reloc, RelocEncoding, RelocTarget};
@@ -404,6 +406,12 @@ pub(super) fn is_bitmask_immediate(value: u64, is64: bool) -> bool {
     encode_bitmask(value, is64).is_some()
 }
 
+impl Default for Asm {
+    fn default() -> Asm {
+        Asm::new(0)
+    }
+}
+
 impl Asm {
     /// What the instructions emitted until `leave_role` are for (`jit/profile.rs`).
     #[cfg(jit_profile)]
@@ -442,6 +450,19 @@ impl Asm {
             test_branch_out_of_reach: false,
             far_test_branches: false,
             reserved_slots: Vec::new(),
+        }
+    }
+
+    /// An assembler for code at `base` with nothing of this one but the memory of its lists.
+    pub fn restart(self, base: u64) -> Asm {
+        Asm {
+            code: emptied(self.code),
+            labels: emptied(self.labels),
+            fixes: emptied(self.fixes),
+            pool: emptied(self.pool),
+            relocs: emptied(self.relocs),
+            reserved_slots: emptied(self.reserved_slots),
+            ..Asm::new(base)
         }
     }
 
@@ -621,7 +642,8 @@ impl Asm {
         if self.code.len() % 2 == 1 {
             self.put(NOP_WORD, Writes::Nothing);
         }
-        for (label, value, target) in core::mem::take(&mut self.pool) {
+        let mut pool = core::mem::take(&mut self.pool);
+        for (label, value, target) in pool.drain(..) {
             if let Some(label) = label {
                 self.bind(label);
             }
@@ -635,6 +657,7 @@ impl Asm {
             self.put(value as u32, Writes::Nothing);
             self.put((value >> 32) as u32, Writes::Nothing);
         }
+        self.pool = pool;
     }
 
     /// A 64-bit constant stored after the code; the label addresses it for `adr` and

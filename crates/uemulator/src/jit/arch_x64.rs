@@ -1,5 +1,5 @@
 use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
-pub(crate) use super::emit_x64::Addrs;
+pub(crate) use super::emit_x64::{Addrs, Scratch};
 use super::emit_x64::{
     CPU, FRAME, Gen, JUMP_CACHE_SLOT, PAGE_BASE_SLOT, PINNED, PRESERVES_VECTOR_CACHE, TLB_BASE,
     VALID_SLOT, VECTOR_CACHE_FIRST, VECTOR_CACHE_SAVE_SLOT, VECTOR_CACHE_SLOTS, XMM_SIZE,
@@ -496,8 +496,9 @@ pub(crate) fn compile_block(
     _shadow_stack: bool,
     _host_float: bool,
     resolve: ResolveTarget,
+    scratch: &mut Scratch,
 ) -> CompiledBlock {
-    let mut generator = Gen::new(addr, addrs, insns);
+    let mut generator = Gen::reusing(addr, addrs, insns, core::mem::take(scratch));
     generator.ordered_memory = ordered;
     generator.resolve = resolve;
     #[cfg(jit_profile)]
@@ -505,19 +506,21 @@ pub(crate) fn compile_block(
         generator.a.recorder.profile = Some(super::profile::BlockProfile::for_block(insns, rips));
     }
     generator.compile(rips, end_rip);
-    CompiledBlock {
+    let compiled = CompiledBlock {
         #[cfg(jit_profile)]
         profile: generator
             .a
             .recorder
             .finish(&generator.a.code, host_instruction_length),
-        code: generator.a.code,
+        code: core::mem::take(&mut generator.a.code),
         inlined: generator.inlined,
         body_offset: generator.body_offset,
-        links: generator.links,
+        links: core::mem::take(&mut generator.links),
         flag_records_skipped: generator.flag_records_skipped,
-        relocs: generator.a.relocs,
-    }
+        relocs: core::mem::take(&mut generator.a.relocs),
+    };
+    *scratch = generator.into_scratch();
+    compiled
 }
 
 /// `Recorder::finish`'s `measure`. The guest decoder reads the host's instructions as well.
