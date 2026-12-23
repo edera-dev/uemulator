@@ -599,10 +599,12 @@ const ACC: u8 = RAX;
 const OPERAND: u8 = RCX;
 /// Guest linear address of the memory operand being accessed.
 const ADDR: u8 = RDX;
-/// Scratch: TLB entry pointer during a probe, index/segment base in `ea`.
+/// Scratch: the slot's byte offset during a probe, index/segment base in `ea`.
 const SCRATCH_A: u8 = RSI;
-/// Scratch: the TLB addend while completing an access.
+/// Scratch: the TLB addend after a probe, while completing an access.
 const SCRATCH_B: u8 = RDI;
+/// The host address minus the guest address, after `tlb_probe`.
+const ADDEND: u8 = SCRATCH_A;
 /// Scratch: the page tag compared against the TLB entry, and the carry bit of shifts and imul.
 const SCRATCH_C: u8 = R8;
 /// Scratch for 64-bit constants stored to `Cpu` (rip, icount), and the overflow bit of shifts.
@@ -931,6 +933,18 @@ enum SlowKind {
     },
 }
 
+/// A probe that goes on to the slot's displaced entry (`TLB_DISPLACED_OFFSET`) when it misses, out
+/// of line (`Gen::tlb_entry`).
+struct DisplacedProbe {
+    entry: Label,
+    /// Right after the inline probe: `SCRATCH_A` leads to the entry that hit.
+    hit: Label,
+    miss: Label,
+    /// From `ADDR` to the last byte of the access.
+    last_byte: i32,
+    stores: bool,
+}
+
 struct Slow {
     /// The deferred flag record where the path branches off, which it stores first.
     flags: Option<PendingFlags>,
@@ -1107,6 +1121,8 @@ pub(crate) struct Addrs {
     pub pinned_call: u64,
     /// `arch_x64::flags_stub` (`Gen::host_flags_from_record`).
     pub flags: u64,
+    /// `arch_x64::displaced_probe` for a load's probe and for a store's.
+    pub displaced_probe: [u64; 2],
 }
 
 /// A branch into the region, for `emit_slows` to finish (`Gen::internal_branch`).
@@ -1156,6 +1172,7 @@ pub(crate) struct Gen<'a> {
     /// it alive as long as the block.
     insns: &'a [Insn],
     slows: Vec<Slow>,
+    displaced_probes: Vec<DisplacedProbe>,
     /// Out-of-line `(label, insn_index, next rip)` exits taken when a store requested a block exit.
     /// With the deferred flag record where it branches off.
     smc: Vec<(Label, u32, u64, Option<PendingFlags>)>,
@@ -1304,6 +1321,7 @@ impl<'a> Gen<'a> {
             addrs,
             insns,
             slows: Vec::new(),
+            displaced_probes: Vec::new(),
             smc: Vec::new(),
             side_exits: Vec::new(),
             plan: RegionPlan::default(),
@@ -2016,20 +2034,50 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Inline mirror of the fast path in `Cpu::mem_read`/`mem_write`. Jumps to `slow` on a miss;
-    /// on a hit falls through with `SCRATCH_A` pointing at the TLB entry. Clobbers host flags.
-    /// `kind` is `TLB_TAG_READ` or `TLB_TAG_WRITE`.
+    /// Inline mirror of the fast path in `Cpu::mem_read`/`mem_write`: on a hit in the slot's data
+    /// entry, or out of line in its displaced one, falls through with `ADDEND`, which turns the
+    /// guest linear address in `ADDR` into a host pointer. Jumps to `slow` on a miss, with `ADDR`
+    /// as it was. Clobbers host flags and `SCRATCH_C`. `kind` is `TLB_TAG_READ` or
+    /// `TLB_TAG_WRITE`.
     fn tlb_probe(&mut self, size: u8, kind: i32, slow: Label) {
-        self.tlb_probe_tagged(size, kind, slow, 0);
+        let entry = self.tlb_entry(size, kind, slow);
+        self.a.ld(ADDEND, entry.plus(TLB_ADDEND));
     }
 
-    /// `tlb_probe` for a store whose tag is the page plus `tag_bits` (`TLB_TAG_SHADOW_STACK`).
-    fn tlb_probe_tagged(&mut self, size: u8, kind: i32, slow: Label, tag_bits: u64) {
+    /// `tlb_probe` that makes `ADDR` the host pointer. For lowerings that need `SCRATCH_A` or
+    /// every register they can get, and have an `exec_fallback` for `slow`: the guest address is
+    /// gone afterwards. The host pointer has the guest address's offset in its page.
+    fn host_probe(&mut self, size: u8, kind: i32, slow: Label) {
+        let entry = self.tlb_entry(size, kind, slow);
+        self.a.alu_rm(ADD, ADDR, entry.plus(TLB_ADDEND));
+    }
+
+    /// The TLB entry, data or displaced, that maps the `size` bytes at `ADDR` for `kind`.
+    fn tlb_entry(&mut self, size: u8, kind: i32, slow: Label) -> Mem {
+        let displaced = self.a.label();
+        let entry = self.tlb_probe_tagged(size, kind, displaced, 0);
+        let hit = self.a.label();
+        self.a.bind(hit);
+        self.displaced_probes.push(DisplacedProbe {
+            entry: displaced,
+            hit,
+            miss: slow,
+            last_byte: size as i32 - 1,
+            stores: kind == TLB_TAG_WRITE,
+        });
+        entry
+    }
+
+    /// `tlb_probe` for a store whose tag is the page plus `tag_bits` (`TLB_TAG_SHADOW_STACK`),
+    /// in the data entry only. Returns that entry, whose address goes by `SCRATCH_A`.
+    fn tlb_probe_tagged(&mut self, size: u8, kind: i32, slow: Label, tag_bits: u64) -> Mem {
         self.live = false;
-        self.a.mov_rr(SCRATCH_A, ADDR, true);
-        self.a.shift_ri(SHR, SCRATCH_A, TLB_SLOT_SHIFT, true);
-        self.a.alu_ri(AND, SCRATCH_A, TLB_SLOT_BYTES_MASK, true);
-        self.a.alu_rr(ADD, SCRATCH_A, TLB_BASE, true);
+        // The slot's bits are all in the low half: the 32-bit forms are shorter.
+        const { assert!(TLB_SLOT_BYTES_MASK as u64 <= (u32::MAX >> TLB_SLOT_SHIFT) as u64) };
+        self.a.mov_rr(SCRATCH_A, ADDR, false);
+        self.a.shift_ri(SHR, SCRATCH_A, TLB_SLOT_SHIFT, false);
+        self.a.alu_ri(AND, SCRATCH_A, TLB_SLOT_BYTES_MASK, false);
+        let entry = mem_idx(TLB_BASE, SCRATCH_A, 0, 0);
         // Compare the page of the access's last byte against the tag. The entry was picked by the
         // first byte's page, so an access that crosses a page can never match (the next page
         // maps to a different slot) and takes the slow path, which splits it. This replaces the
@@ -2042,21 +2090,43 @@ impl<'a> Gen<'a> {
         }
         if kind == TLB_TAG_READ && tag_bits == 0 {
             // Any rights bits let a read through: equal above the page offset is a hit.
-            self.a.alu_rm(XOR, SCRATCH_C, mem(SCRATCH_A, TLB_TAG));
+            self.a.alu_rm(XOR, SCRATCH_C, entry.plus(TLB_TAG));
             self.a.shift_ri(SHR, SCRATCH_C, PAGE_SHIFT, true);
-            self.a.jcc(NE, slow);
-            return;
+        } else {
+            debug_assert_eq!(
+                kind, TLB_TAG_WRITE,
+                "a tagged probe is a shadow-stack store's"
+            );
+            self.a.alu_ri(AND, SCRATCH_C, PAGE_MASK, true);
+            if tag_bits != 0 {
+                self.a.alu_ri(OR, SCRATCH_C, tag_bits as i32, true);
+            }
+            self.a.cmp_mr(entry.plus(TLB_TAG), SCRATCH_C);
         }
-        debug_assert_eq!(
-            kind, TLB_TAG_WRITE,
-            "a tagged probe is a shadow-stack store's"
-        );
-        self.a.alu_ri(AND, SCRATCH_C, PAGE_MASK, true);
-        if tag_bits != 0 {
-            self.a.alu_ri(OR, SCRATCH_C, tag_bits as i32, true);
-        }
-        self.a.cmp_mr(mem(SCRATCH_A, TLB_TAG), SCRATCH_C);
         self.a.jcc(NE, slow);
+        entry
+    }
+
+    /// The ways to the displaced entries of the probes that miss to `slow`, which comes right
+    /// after them. The probe left the slot in `SCRATCH_A` and a store's tag in `SCRATCH_C`.
+    fn emit_displaced_probes(&mut self, slow: Label) {
+        let probes = core::mem::take(&mut self.displaced_probes);
+        let (missing_here, others): (Vec<_>, Vec<_>) =
+            probes.into_iter().partition(|probe| probe.miss == slow);
+        self.displaced_probes = others;
+        let count = missing_here.len();
+        for (index, probe) in missing_here.into_iter().enumerate() {
+            self.a.bind(probe.entry);
+            if !probe.stores {
+                self.a.lea(SCRATCH_C, mem(ADDR, probe.last_byte));
+            }
+            self.a
+                .call_abs(self.addrs.displaced_probe[probe.stores as usize]);
+            self.a.jcc(E, probe.hit);
+            if index + 1 < count {
+                self.a.jmp(slow);
+            }
+        }
     }
 
     /// Load `size` bytes at `ADDR` into `dst`. A TLB miss runs the helper out of line and resumes
@@ -2082,10 +2152,8 @@ impl<'a> Gen<'a> {
         let slow = self.a.label();
         let resume = self.a.label();
         self.tlb_probe(size, TLB_TAG_READ, slow);
-        // The addend turns a guest linear address into a host pointer: host = la + addend.
-        self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
         self.a
-            .ld_ext(dst, mem_idx(ADDR, SCRATCH_B, 0, 0), size, signed);
+            .ld_ext(dst, mem_idx(ADDR, ADDEND, 0, 0), size, signed);
         self.a.bind(resume);
         self.slows.push(Slow {
             flags: self.pending_flags,
@@ -2123,8 +2191,7 @@ impl<'a> Gen<'a> {
         let slow = self.a.label();
         let resume = self.a.label();
         self.tlb_probe(size, TLB_TAG_WRITE, slow);
-        self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
-        self.a.st(mem_idx(ADDR, SCRATCH_B, 0, 0), VALUE, size);
+        self.a.st(mem_idx(ADDR, ADDEND, 0, 0), VALUE, size);
         self.a.bind(resume);
         self.slows.push(Slow {
             flags: self.pending_flags,
@@ -2154,9 +2221,9 @@ impl<'a> Gen<'a> {
         self.a.mov_rr(SCRATCH_D, ADDR, true);
         self.a.ld(ADDR, mem(CPU, SSP));
         self.a.lea(ADDR, mem(ADDR, -SHADOW_STACK_ENTRY));
-        self.tlb_probe_tagged(8, TLB_TAG_WRITE, fallback, TLB_TAG_SHADOW_STACK);
-        self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
-        self.a.st(mem_idx(ADDR, SCRATCH_B, 0, 0), VALUE, 8);
+        let entry = self.tlb_probe_tagged(8, TLB_TAG_WRITE, fallback, TLB_TAG_SHADOW_STACK);
+        self.a.ld(ADDEND, entry.plus(TLB_ADDEND));
+        self.a.st(mem_idx(ADDR, ADDEND, 0, 0), VALUE, 8);
         self.a.st(mem(CPU, SSP), ADDR, 8);
         self.a.mov_rr(ADDR, SCRATCH_D, true);
         self.a.bind(skip);
@@ -2173,9 +2240,9 @@ impl<'a> Gen<'a> {
         self.a.jcc(E, skip);
         self.a.mov_rr(SCRATCH_D, ADDR, true);
         self.a.ld(ADDR, mem(CPU, SSP));
-        self.tlb_probe_tagged(8, TLB_TAG_WRITE, fallback, TLB_TAG_SHADOW_STACK);
-        self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
-        self.a.ld(SCRATCH_C, mem_idx(ADDR, SCRATCH_B, 0, 0));
+        let entry = self.tlb_probe_tagged(8, TLB_TAG_WRITE, fallback, TLB_TAG_SHADOW_STACK);
+        self.a.ld(ADDEND, entry.plus(TLB_ADDEND));
+        self.a.ld(SCRATCH_C, mem_idx(ADDR, ADDEND, 0, 0));
         self.a.alu_rr(CMP, SCRATCH_C, VALUE, true);
         self.a.jcc(NE, fallback);
         self.a.lea(ADDR, mem(ADDR, SHADOW_STACK_ENTRY));
@@ -2283,6 +2350,7 @@ impl<'a> Gen<'a> {
         let reloads = core::mem::take(&mut self.slow_reloads);
         for (index, slow) in slows.into_iter().enumerate() {
             let reload = reloads.get(index).copied().unwrap_or_default();
+            self.emit_displaced_probes(slow.slow);
             self.a.bind(slow.slow);
             // Stored before anything can fault or read it; the inline code it resumes still
             // has it pending, which costs one more store at worst.
@@ -2407,6 +2475,7 @@ impl<'a> Gen<'a> {
             self.a.bind(fail);
             self.fail_exit(slow.insn_index);
         }
+        debug_assert!(self.displaced_probes.is_empty());
         self.a.finish();
     }
 
@@ -3195,16 +3264,13 @@ impl<'a> Gen<'a> {
         self.a.jcc(NE, slow);
         // The room left in each page, in bytes, then in whole elements: rcx must fit.
         self.read_reg(ADDR, GUEST_RDI, false, 8);
-        self.tlb_probe(1, TLB_TAG_WRITE, slow);
-        self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
-        self.a.lea(SCRATCH_B, mem_idx(ADDR, SCRATCH_B, 0, 0));
-        self.a.st(mem(RSP, REP_DESTINATION_SLOT), SCRATCH_B, 8);
+        self.host_probe(1, TLB_TAG_WRITE, slow);
+        self.a.st(mem(RSP, REP_DESTINATION_SLOT), ADDR, 8);
         self.page_room(room);
         if copies {
             self.read_reg(ADDR, GUEST_RSI, false, 8);
-            self.tlb_probe(1, TLB_TAG_READ, slow);
-            self.a.ld(source, mem(SCRATCH_A, TLB_ADDEND));
-            self.a.lea(source, mem_idx(ADDR, source, 0, 0));
+            self.host_probe(1, TLB_TAG_READ, slow);
+            self.a.mov_rr(source, ADDR, true);
             self.page_room(elements);
             self.a.alu_rr(CMP, elements, room, true);
             self.a.cmov_rr(B, room, elements, true);
@@ -3270,7 +3336,7 @@ impl<'a> Gen<'a> {
         let size = rmw_operand_size(insn);
         let is64 = size == 8;
         let (named, named_high) = Self::named_register(insn, insn.reg, size);
-        let host = mem(SCRATCH_B, 0);
+        let host = mem(ADDR, 0);
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         if matches!(op, RmwOp::BitTest(..)) {
             // Only CF changes, in `Cpu::eflags` (see `bit_test`).
@@ -3287,9 +3353,7 @@ impl<'a> Gen<'a> {
             self.a.test_ri(ADDR, size as i32 - 1, true);
             self.a.jcc(NE, slow);
         }
-        self.tlb_probe(size, TLB_TAG_WRITE, slow);
-        self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
-        self.a.lea(SCRATCH_B, mem_idx(ADDR, SCRATCH_B, 0, 0));
+        self.host_probe(size, TLB_TAG_WRITE, slow);
         match op {
             RmwOp::Alu(_, Src::Imm(immediate)) => self.a.mov_imm(OPERAND, immediate),
             RmwOp::Alu(_, Src::Reg(reg, high)) => self.read_reg(OPERAND, reg, high, size),
@@ -3625,9 +3689,8 @@ impl<'a> Gen<'a> {
         self.ea(insn, next);
         self.a.test_ri(ADDR, CMPXCHG16B_BYTES as i32 - 1, true);
         self.a.jcc(NE, slow);
-        self.tlb_probe(CMPXCHG16B_BYTES, TLB_TAG_WRITE, slow);
-        self.a.ld(host, mem(SCRATCH_A, TLB_ADDEND));
-        self.a.lea(host, mem_idx(ADDR, host, 0, 0));
+        self.host_probe(CMPXCHG16B_BYTES, TLB_TAG_WRITE, slow);
+        self.a.mov_rr(host, ADDR, true);
         self.ld_gpr(RAX, GUEST_RAX);
         self.ld_gpr(RDX, GUEST_RDX);
         self.ld_gpr(RCX, GUEST_RCX);
@@ -3975,13 +4038,12 @@ impl<'a> Gen<'a> {
             } else {
                 TLB_TAG_WRITE
             };
-            self.tlb_probe(size, tag, slow);
-            self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
+            self.host_probe(size, tag, slow);
         }
         if to_vector {
             if memory {
                 self.a
-                    .ld_ext(VALUE, mem_idx(ADDR, SCRATCH_B, 0, 0), size, false);
+                    .ld_ext(VALUE, mem(ADDR, 0), size, false);
             } else {
                 self.read_reg(VALUE, insn.rm, false, size);
             }
@@ -3992,7 +4054,7 @@ impl<'a> Gen<'a> {
         } else {
             self.a.ld_ext(VALUE, mem(CPU, xmm), size, false);
             if memory {
-                self.a.st(mem_idx(ADDR, SCRATCH_B, 0, 0), VALUE, size);
+                self.a.st(mem(ADDR, 0), VALUE, size);
             } else {
                 self.write_reg(insn.rm, false, size, VALUE);
             }
@@ -5718,8 +5780,8 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Leaves `ADDR` (the guest address) and `SCRATCH_B` (its TLB addend) set up for the memory
-    /// operand of an inline AVX-512 instruction, `bytes` long and inside one page; an `aligned`
+    /// Leaves in `ADDR` the host pointer to the memory operand
+    /// of an inline AVX-512 instruction, `bytes` long and inside one page; an `aligned`
     /// operand off a `bytes` boundary, a TLB miss or a page crossing jumps to `slow`, the
     /// interpreter. The compressed disp8 is scaled by the vector length, as in
     /// `Cpu::evex_address`.
@@ -5743,8 +5805,7 @@ impl<'a> Gen<'a> {
             self.a.jcc(NE, slow);
         }
         let tag = if write { TLB_TAG_WRITE } else { TLB_TAG_READ };
-        self.tlb_probe(bytes as u8, tag, slow);
-        self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
+        self.host_probe(bytes as u8, tag, slow);
     }
 
     /// Per byte, `predicate` (the vpcmp immediate) of xmm0 against xmm1 into xmm0, all ones where
@@ -5936,7 +5997,7 @@ impl<'a> Gen<'a> {
     /// `evex_memory` set up, whose `memory_bytes` below 16 are read alone and zero-extended.
     fn load_operand_lane(&mut self, x: u8, insn: &Insn, form: &EvexForm, source: ShuffleSource) {
         let lane = source.lane as u32;
-        let memory = mem_idx(ADDR, SCRATCH_B, 0, 0);
+        let memory = mem(ADDR, 0);
         match source.operand {
             ShuffleOperand::First => {
                 self.load_lane(x, vector_lane_offset(form.first(insn), lane) as i32);
@@ -6066,7 +6127,7 @@ impl<'a> Gen<'a> {
                 self.load_lanes(x, insn.rm, lane);
             }
             ShuffleOperand::Second => {
-                self.load_memory_lanes(x, mem_idx(ADDR, SCRATCH_B, 0, lane as i32 * XMM_SIZE))
+                self.load_memory_lanes(x, mem(ADDR, lane as i32 * XMM_SIZE))
             }
         }
     }
@@ -6271,7 +6332,7 @@ impl<'a> Gen<'a> {
         let source_bytes = form.memory_bytes() as u8;
         if memory {
             self.a
-                .ld_ext(VALUE, mem_idx(ADDR, SCRATCH_B, 0, 0), source_bytes, false);
+                .ld_ext(VALUE, mem(ADDR, 0), source_bytes, false);
         } else if form.op == ScalarFloatOp::FromInteger {
             self.read_reg(VALUE, insn.rm & GENERAL_REGISTER_MASK, false, source_bytes);
         } else {
@@ -6575,7 +6636,7 @@ impl<'a> Gen<'a> {
         };
         let source_piece = |index: u32, bytes: u32| {
             if memory {
-                mem_idx(ADDR, SCRATCH_B, 0, (index * bytes) as i32)
+                mem(ADDR, (index * bytes) as i32)
             } else {
                 let byte = index * bytes;
                 let lane = byte / XMM_SIZE as u32;
@@ -7040,7 +7101,7 @@ impl<'a> Gen<'a> {
         let fused = matches!(form.op, FloatOp::Fused { .. });
         let lane_of = |register: u8, lane: u32| vector_lane_offset(register, lane) as i32;
         let staging = |lane: u32| mem(RSP, LANE_STAGING_SLOT + lane as i32 * XMM_SIZE);
-        let operand_memory = mem_idx(ADDR, SCRATCH_B, 0, 0);
+        let operand_memory = mem(ADDR, 0);
         for lane in (0..lanes).step_by(if wide { 2 } else { 1 }) {
             // Register operands are read where they are, in their cache slots, and never
             // written; the three of a lane stay in their slots (`lane_source`).
@@ -7242,7 +7303,7 @@ impl<'a> Gen<'a> {
         let lanes = form.bytes / XMM_SIZE as u32;
         let lane_offset = |register: u8, lane: u32| vector_lane_offset(register, lane) as i32;
         let lane_in_memory =
-            |lane: u32| mem_idx(ADDR, SCRATCH_B, 0, (lane * XMM_SIZE as u32) as i32);
+            |lane: u32| mem(ADDR, (lane * XMM_SIZE as u32) as i32);
         let mut store = false;
         let writes_vector = matches!(
             form.kind,
@@ -7487,15 +7548,13 @@ impl<'a> Gen<'a> {
         }
         let register = xmm(insn.reg);
         if form.load {
-            self.tlb_probe(XMM_SIZE as u8, TLB_TAG_READ, slow);
-            self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
-            self.a.xmm_ld(HOST_XMM_DST, mem_idx(ADDR, SCRATCH_B, 0, 0));
+            self.host_probe(XMM_SIZE as u8, TLB_TAG_READ, slow);
+            self.a.xmm_ld(HOST_XMM_DST, mem(ADDR, 0));
             self.store_lane(HOST_XMM_DST, register);
         } else {
-            self.tlb_probe(XMM_SIZE as u8, TLB_TAG_WRITE, slow);
-            self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
+            self.host_probe(XMM_SIZE as u8, TLB_TAG_WRITE, slow);
             let source = self.lane_source(register);
-            self.a.xmm_st(mem_idx(ADDR, SCRATCH_B, 0, 0), source);
+            self.a.xmm_st(mem(ADDR, 0), source);
         }
         self.a.bind(resume);
         self.live = false;
@@ -7533,9 +7592,8 @@ impl<'a> Gen<'a> {
             self.a.mov_rr(SCRATCH_A, ADDR, true);
             self.a.alu_ri(AND, SCRATCH_A, VECTOR_ALIGNMENT - 1, true);
             self.a.jcc(NE, slow);
-            self.tlb_probe(XMM_SIZE as u8, TLB_TAG_READ, slow);
-            self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
-            self.a.xmm_ld(HOST_XMM_SRC, mem_idx(ADDR, SCRATCH_B, 0, 0));
+            self.host_probe(XMM_SIZE as u8, TLB_TAG_READ, slow);
+            self.a.xmm_ld(HOST_XMM_SRC, mem(ADDR, 0));
             HOST_XMM_SRC
         };
         // The guest and host are the same `66 0f xx` instruction, so the opcode byte carries over
@@ -7570,11 +7628,10 @@ impl<'a> Gen<'a> {
         let memory = insn.md != MODRM_MOD_REGISTER;
         if memory {
             self.ea(insn, next);
-            self.tlb_probe(QUADWORD_BYTES, TLB_TAG_WRITE, slow);
-            self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
+            self.host_probe(QUADWORD_BYTES, TLB_TAG_WRITE, slow);
             self.a.ld(VALUE, mem(CPU, xmm(insn.reg)));
             self.a
-                .st(mem_idx(ADDR, SCRATCH_B, 0, 0), VALUE, QUADWORD_BYTES);
+                .st(mem(ADDR, 0), VALUE, QUADWORD_BYTES);
         } else {
             self.a.ld(VALUE, mem(CPU, xmm(insn.reg)));
             self.a.st(mem(CPU, xmm(insn.rm)), VALUE, QUADWORD_BYTES);
@@ -7626,10 +7683,9 @@ impl<'a> Gen<'a> {
         if memory {
             let tag = if stores { TLB_TAG_WRITE } else { TLB_TAG_READ };
             self.ea(insn, next);
-            self.tlb_probe(bytes, tag, slow);
-            self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
+            self.host_probe(bytes, tag, slow);
         }
-        let operand = mem_idx(ADDR, SCRATCH_B, 0, 0);
+        let operand = mem(ADDR, 0);
         // The r/m operand into `rd`, zero-extended: memory, an mm register, or for
         // `FromGeneral` a general register.
         let load_source = |this: &mut Self, rd: u8| {
@@ -7728,11 +7784,10 @@ impl<'a> Gen<'a> {
                 TLB_TAG_READ
             };
             self.ea(insn, next);
-            self.tlb_probe(bytes, tag, slow);
-            self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
+            self.host_probe(bytes, tag, slow);
         }
         let other = if memory {
-            mem_idx(ADDR, SCRATCH_B, 0, 0)
+            mem(ADDR, 0)
         } else {
             mem(CPU, xmm(insn.rm))
         };
@@ -7811,9 +7866,8 @@ impl<'a> Gen<'a> {
             self.a.mov_rr(SCRATCH_A, ADDR, true);
             self.a.alu_ri(AND, SCRATCH_A, VECTOR_ALIGNMENT - 1, true);
             self.a.jcc(NE, slow);
-            self.tlb_probe(XMM_SIZE as u8, TLB_TAG_READ, slow);
-            self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
-            mem_idx(ADDR, SCRATCH_B, 0, 0)
+            self.host_probe(XMM_SIZE as u8, TLB_TAG_READ, slow);
+            mem(ADDR, 0)
         };
         if self.whole_vector_on_host(form.op) {
             // The host instruction is the guest's own, computed in a copy of the destination
@@ -7916,9 +7970,8 @@ impl<'a> Gen<'a> {
 
     /// The memory operand of an EVEX.b instruction: the element of `1 << element_log2` bytes
     /// (dwords or quadwords) at the operand's address, its disp8 scaled by the element,
-    /// repeated over the `bytes` of a whole vector at `BROADCAST_SLOT`, with `ADDR` and
-    /// `SCRATCH_B` left pointing there so that what follows reads an ordinary vector operand at
-    /// `mem_idx(ADDR, SCRATCH_B, 0, 0)`. Reads the guest's memory once, as the guest does.
+    /// repeated over the `bytes` of a whole vector at `BROADCAST_SLOT`, with `ADDR`
+    /// left pointing there so that what follows reads an ordinary vector operand. Reads the guest's memory once, as the guest does.
     fn broadcast_memory(
         &mut self,
         insn: &Insn,
@@ -7931,7 +7984,7 @@ impl<'a> Gen<'a> {
         const QUADWORDS: u32 = 3;
         const FIRST_DWORD_EVERYWHERE: u8 = 0;
         self.evex_memory(insn, 1 << element_log2, false, false, next, slow);
-        let element = mem_idx(ADDR, SCRATCH_B, 0, 0);
+        let element = mem(ADDR, 0);
         let slot = |offset: u32| mem(RSP, BROADCAST_SLOT + offset as i32);
         if self.addrs.vector_features.avx2 {
             // 32-byte stores, which a wide load of a lane pair can be forwarded from whole: one
@@ -7960,7 +8013,6 @@ impl<'a> Gen<'a> {
             }
         }
         self.a.lea(ADDR, mem(RSP, BROADCAST_SLOT));
-        self.a.mov_imm(SCRATCH_B, 0);
     }
 
     /// `ACC` = `bits`, the mask bits of lane 0 (`elements_per_lane` of them), or for a later
@@ -8009,7 +8061,7 @@ impl<'a> Gen<'a> {
         if memory {
             self.evex_memory(insn, element_bytes as u32, false, !form.insert, next, slow);
         }
-        let operand = mem_idx(ADDR, SCRATCH_B, 0, 0);
+        let operand = mem(ADDR, 0);
         let vector = vector_lane_offset(form.vector_source(insn), 0) as i32;
         let index = form.index as u8;
         if form.insertps {
@@ -8094,7 +8146,7 @@ impl<'a> Gen<'a> {
                 self.a.xmm_op38_mem(
                     opcode,
                     HOST_XMM_DST,
-                    mem_idx(ADDR, SCRATCH_B, 0, start as i32),
+                    mem(ADDR, start as i32),
                 );
             } else {
                 let piece = start / XMM_SIZE as u32;
@@ -8142,7 +8194,7 @@ impl<'a> Gen<'a> {
         } else if memory {
             self.evex_memory(insn, form.bytes, false, false, next, slow);
         }
-        let operand_lane = |lane: u32| mem_idx(ADDR, SCRATCH_B, 0, (lane * XMM_SIZE as u32) as i32);
+        let operand_lane = |lane: u32| mem(ADDR, (lane * XMM_SIZE as u32) as i32);
         let on_host = self.addrs.vector_features.avx2
             && size != WORDS
             && !(form.shift == ElementShift::RightArithmetic && size == QUADWORDS);
@@ -8211,7 +8263,7 @@ impl<'a> Gen<'a> {
             self.a
                 .ld_ext(VALUE, at(insn.vex_v), element_bytes, arithmetic);
             let count = if memory {
-                mem_idx(ADDR, SCRATCH_B, 0, byte as i32)
+                mem(ADDR, byte as i32)
             } else {
                 at(insn.rm)
             };
@@ -8366,7 +8418,7 @@ impl<'a> Gen<'a> {
             let b = if memory {
                 self.a.xmm_ld(
                     HOST_XMM_SRC,
-                    mem_idx(ADDR, SCRATCH_B, 0, (lane * XMM_SIZE as u32) as i32),
+                    mem(ADDR, (lane * XMM_SIZE as u32) as i32),
                 );
                 HOST_XMM_SRC
             } else {
@@ -8577,7 +8629,7 @@ impl<'a> Gen<'a> {
             let c = if memory {
                 self.a.xmm_ld(
                     HOST_XMM_SRC,
-                    mem_idx(ADDR, SCRATCH_B, 0, (lane * XMM_SIZE as u32) as i32),
+                    mem(ADDR, (lane * XMM_SIZE as u32) as i32),
                 );
                 HOST_XMM_SRC
             } else {
@@ -8636,7 +8688,7 @@ impl<'a> Gen<'a> {
             self.begin_wide();
         }
         for lane in (0..form.lanes).step_by(if wide { 2 } else { 1 }) {
-            let operand_memory = mem_idx(ADDR, SCRATCH_B, 0, lane as i32 * XMM_SIZE);
+            let operand_memory = mem(ADDR, lane as i32 * XMM_SIZE);
             if !form.op.unary() {
                 self.load_lanes(HOST_XMM_DST, first, lane);
             }
@@ -8784,6 +8836,7 @@ mod tests {
     const DUMMY_ADDRESSES: Addrs = Addrs {
         exec: 0,
         sti: 0,
+        displaced_probe: [0; 2],
         ld: 0,
         st: 0,
         ld_stack: 0,
@@ -8950,24 +9003,8 @@ mod tests {
     }
 
     const DUMMY_ADDRESSES_WITH_CHAIN: Addrs = Addrs {
-        exec: 0,
-        sti: 0,
-        ld: 0,
-        st: 0,
-        ld_stack: 0,
-        st_stack: 0,
-        cond: 0,
-        whole_vector: 0,
-        materialize_flags: 0,
-        rdtsc: 0,
-        pause: 0,
-        rotate_flags: 0,
-        vector_features: HostVectorFeatures::SSE2_ONLY,
-        exit_ok: 0,
-        exit_fail: 0,
         chain: 1,
-        pinned_call: 0,
-        flags: 0,
+        ..DUMMY_ADDRESSES
     };
 
     /// SSE4.2, the oldest host that compiles every lane form, plus whatever `extra` turns on.
@@ -9052,8 +9089,8 @@ mod tests {
         const VPADDD_BROADCAST: [u8; 7] = [0x62, 0xf1, 0x6d, 0x58, 0xfe, 0x0b, 0xf4];
         const HOST_SHL_R9_CL: [u8; 3] = [0x49, 0xd3, 0xe1];
         const HOST_PSHUFD_XMM1_SPLAT: [u8; 5] = [0x66, 0x0f, 0x70, 0xc9, 0x00];
-        // vpbroadcastd ymm1, [rdx + rdi]
-        const HOST_VPBROADCASTD: [u8; 6] = [0xc4, 0xe2, 0x7d, 0x58, 0x0c, 0x3a];
+        // vpbroadcastd ymm1, [rdx]
+        const HOST_VPBROADCASTD: [u8; 5] = [0xc4, 0xe2, 0x7d, 0x58, 0x0a];
         // a VEX.128 0f38 instruction with opcode 47 (vpsllvd), or EVEX.128 0f3a 25 (vpternlogd)
         let host_vpsllvd = |code: &[u8]| {
             code.windows(4)

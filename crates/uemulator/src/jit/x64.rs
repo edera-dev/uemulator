@@ -476,7 +476,7 @@ pub fn mem_idx(base: u8, index: u8, scale: u8, disp: i32) -> Mem {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Label(usize);
 
 pub struct Asm {

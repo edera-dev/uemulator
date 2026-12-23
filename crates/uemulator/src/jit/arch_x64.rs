@@ -13,7 +13,9 @@ use super::transitions::{self, Transition};
 use super::x64::*;
 use crate::cpu::decode::Insn;
 use crate::cpu::flags::{ARITH, LazyFlagsOp};
-use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
+use crate::cpu::{
+    Cpu, TLB_DISPLACED_OFFSET, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry,
+};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
@@ -31,6 +33,8 @@ pub(crate) struct Prologue {
     pub pinned_call: u64,
     /// See `flags_stub`.
     pub flags: u64,
+    /// See `displaced_probe`, by whether the access stores.
+    pub displaced_probe: [u64; 2],
 }
 
 /// Pushed in this order and popped in reverse. This is the Win64 callee-saved set (RSI/RDI are
@@ -99,6 +103,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     let chain = chain_stub(&mut a, exit_ok);
     let pinned_call = pinned_call(&mut a);
     let flags = flags_stub(&mut a);
+    let displaced_probe = [false, true].map(|stores| displaced_probe(&mut a, stores));
     a.finish();
     Prologue {
         code: a.code,
@@ -107,7 +112,44 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         chain,
         pinned_call,
         flags,
+        displaced_probe,
     }
+}
+
+/// The lookup of `Gen::tlb_entry` in the slot's displaced entry (`TLB_DISPLACED_OFFSET`), for a
+/// probe that missed the data entry; `arch_a64::displaced_probe` is the same. Called with the
+/// slot's byte offset in rsi and in r8 the address of the access's last byte for a load, the tag
+/// it needs for a store. Moves rsi on to the displaced entry and returns ZF set for a hit.
+/// Clobbers r8 only besides.
+///
+/// The hit that makes a swap due (`TLB_DISPLACED_HITS_PER_SWAP`) is a miss: the access then goes
+/// to Rust, whose `Cpu::displaced_hit` counts it and swaps the slot's entries.
+fn displaced_probe(a: &mut Asm, stores: bool) -> u64 {
+    let (slot, page) = (RSI, R8);
+    let hits_left = mem(CPU, offset_of!(Cpu, tlb_displaced_hits_left) as i32);
+    let start = a.here();
+    let (miss, swap) = (a.label(), a.label());
+    a.alu_ri(ADD, slot, TLB_DISPLACED_OFFSET as i32, false);
+    let tag = mem_idx(TLB_BASE, slot, 0, offset_of!(TlbEntry, tag) as i32);
+    if stores {
+        a.cmp_mr(tag, page);
+    } else {
+        // A read ignores the tag's rights bits.
+        a.alu_rm(XOR, page, tag);
+        a.shift_ri(SHR, page, PAGE_SHIFT, true);
+    }
+    a.jcc(NE, miss);
+    a.ld(page, hits_left);
+    a.alu_ri(SUB, page, 1, true);
+    a.jcc(E, swap);
+    a.st(hits_left, page, 8);
+    a.alu_rr(CMP, page, page, false);
+    a.bind(miss);
+    a.ret();
+    a.bind(swap);
+    a.alu_ri(OR, page, 1, false);
+    a.ret();
+    start
 }
 
 /// Puts the guest's arithmetic flags into the host's from the lazy record, for a condition the
@@ -443,6 +485,7 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
         chain: if chaining { prologue.chain } else { 0 },
         pinned_call: prologue.pinned_call,
         flags: prologue.flags,
+        displaced_probe: prologue.displaced_probe,
     }
 }
 
@@ -471,6 +514,7 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     symbols.push(addrs.pinned_call);
     symbols.push(addrs.flags);
     symbols.push(addrs.sti);
+    symbols.extend(addrs.displaced_probe);
     symbols
 }
 
