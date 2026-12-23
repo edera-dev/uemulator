@@ -813,6 +813,10 @@ impl Nvme {
             return Status::INVALID_QUEUE_ID;
         }
         self.submission_queues[id] = None;
+        // Those a full completion queue still held back: the next queue of this ID must not get
+        // the completion of a command it never had.
+        self.disk
+            .forget_finished(|command| command.submission_queue == id);
         Status::SUCCESS
     }
 

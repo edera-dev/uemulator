@@ -815,6 +815,52 @@ fn a_write_with_force_unit_access_does_its_flush_on_the_worker() {
     );
 }
 
+#[test]
+fn a_recreated_submission_queue_gets_no_completion_of_its_predecessors_commands() {
+    let (disk, gate, _log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
+    let mut rig = Rig::with_io_queues_on(disk);
+    rig.nvme
+        .disk_port()
+        .set_notifier(Some(std::sync::Arc::new(|| {})));
+    // One command more than the completion queue has room for.
+    for _ in 0..IO_ENTRIES {
+        rig.submit(IO_QUEUE, &flush_command());
+        gate.send(()).unwrap();
+    }
+    rig.nvme.disk_port().settle();
+    rig.complete_disk_jobs();
+    // Neither admin completion is acknowledged in between: that doorbell would look for finished
+    // jobs while the queue is gone, and drop this one.
+    let delete = Command {
+        opcode: ADMIN_DELETE_SQ,
+        cdw: [IO_QUEUE as u32, 0, 0, 0, 0, 0],
+        ..Command::default()
+    };
+    let create = Command {
+        opcode: ADMIN_CREATE_SQ,
+        prp1: IO_SQ,
+        cdw: [
+            IO_QUEUE as u32 | (IO_ENTRIES as u32 - 1) << 16,
+            CREATE_CONTIGUOUS | (IO_QUEUE as u32) << 16,
+            0,
+            0,
+            0,
+            0,
+        ],
+        ..Command::default()
+    };
+    for command in [delete, create] {
+        rig.submit(ADMIN_QUEUE, &command);
+        let completion = rig.completion(ADMIN_QUEUE).expect("the command completed");
+        assert_eq!(completion.status, Status::SUCCESS);
+    }
+    for _ in 0..IO_ENTRIES - 1 {
+        assert!(rig.completion(IO_QUEUE).is_some());
+    }
+    rig.consume(IO_QUEUE);
+    assert!(rig.completion(IO_QUEUE).is_none());
+}
+
 fn flush_command() -> Command {
     Command {
         opcode: IO_FLUSH,

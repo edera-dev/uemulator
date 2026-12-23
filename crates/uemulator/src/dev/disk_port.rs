@@ -256,6 +256,18 @@ impl<T: Send + 'static> DiskPort<T> {
         self.finished.push_front(job);
     }
 
+    /// Forgets the finished jobs `belongs` picks, whose completions have nobody to go to.
+    pub fn forget_finished(&mut self, belongs: impl Fn(&T) -> bool) {
+        let queued_bytes = &mut self.queued_bytes;
+        self.finished.retain(|job| {
+            let forgotten = belongs(&job.request);
+            if forgotten {
+                *queued_bytes -= job.data.len();
+            }
+            !forgotten
+        });
+    }
+
     /// Waits until the worker has run everything it was given. The jobs still have to be
     /// completed (`take_finished`).
     pub fn settle(&mut self) {
