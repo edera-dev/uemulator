@@ -28,6 +28,10 @@ no code of most `local.get`s and constants and several instructions of others, s
 to the generator did, not what it costs (ab.py --counters does), and compare only with another wasm
 build's. `block`, `loop`, `else` and `end` are listed (`-`) and not counted.
 
+A form whose "made of" says `interpreter` has no inline lowering on that backend: the count is only of the
+call, and the interpreter runs a hundred instructions and more behind it (`--debug`'s histogram has the
+forms that go there).
+
 Counts cover block code only, and every instruction emitted for a guest one, run or jumped over
 (jit/profile.rs)."""
 import argparse
@@ -236,7 +240,7 @@ def print_blocks(result, count, pattern):
             name = span[0] if span[0].startswith("tail") else "; ".join(guest_text) or span[0]
             print(f"  {name}    [{executions / 1e6:.1f}M x {counted(span[2])}]")
             for role, instruction in zip(span[2], host_text):
-                print(f"        {'-' if role == '-' else result['roles'][int(role)]:<12} {instruction}")
+                print(f"        {'-' if role == '-' else result['roles'][int(role, 16)]:<12} {instruction}")
 
 
 def counted(roles):

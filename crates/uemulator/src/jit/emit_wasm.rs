@@ -1271,11 +1271,13 @@ impl<'a> Gen<'a> {
         self.flush_flags();
         let insn = &self.insns[insn_index] as *const Insn as usize as i32;
         self.prepay(insn_index);
+        let outer = self.c.enter_role(Role::Interpreter);
         self.c.local_get(CPU).i32_const(insn);
         self.rip_to(rip);
         self.c.call_import(import::EXEC, &self.addrs.calls);
         self.vector_clobbering_calls += 1;
         self.check_status(insn_index as u32, true);
+        self.c.leave_role(outer);
         if terminal && chains_after(&self.insns[insn_index]) {
             // `exec` left the target in `Cpu::rip`; the next block loads its own TLB base.
             self.count_transition(Transition::Indirect);

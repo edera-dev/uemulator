@@ -33,7 +33,7 @@ use core::fmt::Write;
 #[cfg(not(freestanding))]
 use std::collections::BTreeMap;
 
-pub(crate) const ROLE_COUNT: usize = Role::Exit as usize + 1;
+pub(crate) const ROLE_COUNT: usize = Role::Interpreter as usize + 1;
 const ROLE_NAMES: [&str; ROLE_COUNT] = [
     "compute",
     "address",
@@ -45,6 +45,7 @@ const ROLE_NAMES: [&str; ROLE_COUNT] = [
     "shadow-stack",
     "code-check",
     "exit",
+    "interpreter",
 ];
 const HOST: &str = if cfg!(target_arch = "aarch64") {
     "aarch64"
@@ -252,8 +253,8 @@ impl Totals {
 /// - `jitprofile roles NAME...`
 /// - `jitprofile form LABEL EXECUTIONS HOST ROLE...` and `jitprofile tail KIND ...` alike;
 /// - `jitprofile block HOST OFFSET SPAN...`, the costliest blocks, with a span
-///   `GUESTHEX:EXECUTIONS:HOSTHEX:ROLES` (`tail KIND` for the guest bytes of an exit, one digit
-///   per role, `-` for a host instruction that is not counted).
+///   `GUESTHEX:EXECUTIONS:HOSTHEX:ROLES` (`tail KIND` for the guest bytes of an exit, one hex
+///   digit per role, `-` for a host instruction that is not counted).
 pub(crate) fn report(blocks: &[BlockProfile]) -> String {
     let mut forms: BTreeMap<u64, Totals> = BTreeMap::new();
     let mut tails: BTreeMap<&str, Totals> = BTreeMap::new();
@@ -336,7 +337,7 @@ pub(crate) fn report(blocks: &[BlockProfile]) -> String {
             text.push(':');
             for insn in host {
                 let _ = match insn.role {
-                    Some(role) => write!(text, "{}", role as u8),
+                    Some(role) => write!(text, "{:x}", role as u8),
                     None => write!(text, "-"),
                 };
             }

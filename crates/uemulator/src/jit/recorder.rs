@@ -35,6 +35,9 @@ pub(crate) enum Role {
     CodeCheck,
     /// Leaving the block: `icount`, links, the return ring.
     Exit,
+    /// Calling the interpreter for an instruction without an inline lowering. The call only: what
+    /// the interpreter then runs, a hundred host instructions and more, is not counted.
+    Interpreter,
 }
 
 /// The profile of the block being emitted, and the role in force from each offset on. Offsets

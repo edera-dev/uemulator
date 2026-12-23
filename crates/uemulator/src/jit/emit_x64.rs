@@ -1936,6 +1936,7 @@ impl<'a> Gen<'a> {
     fn helper(&mut self, insn_index: usize, rip: u64, terminal: bool) {
         let insn = &self.insns[insn_index] as *const Insn as u64;
         self.prepay(insn_index);
+        let outer = self.a.enter_role(Role::Interpreter);
         self.a.mov_rr(ARGS[0], CPU, true);
         self.a
             .mov_imm64_relocated(ARGS[1], insn, RelocTarget::Insn(insn_index as u32));
@@ -1946,6 +1947,7 @@ impl<'a> Gen<'a> {
         self.a.jcc(E, ok);
         self.fail_exit(insn_index as u32);
         self.a.bind(ok);
+        self.a.leave_role(outer);
         if terminal && chains_after(&self.insns[insn_index]) {
             // The instruction may have changed the privilege level, which picks the TLB half.
             self.a.ld(TLB_BASE, mem(CPU, TLB_ACTIVE_BASE));
