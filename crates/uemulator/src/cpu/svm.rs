@@ -2668,19 +2668,10 @@ pub(crate) mod fuzz_support {
 
         /// Has the next entry inject the event whose delivery ended in the #VMEXIT, if one did.
         /// `next_rip` is the end of the `int n` or `int3` if it was one: a hypervisor decodes it.
-        /// An injected exception skips the check of the gate's DPL, which an `int3` of a program
-        /// at CPL 3 is still owed, so that one goes in as `int 3`.
         pub(crate) fn inject_event_in_flight(&mut self, vmcb: u64, next_rip: u64) -> bool {
-            const EXCEPTION: u32 = EVENTINJ_VALID | (EVENT_TYPE_EXCEPTION << EVENTINJ_TYPE_SHIFT);
-            const SOFTWARE: u32 = EVENTINJ_VALID | (EVENT_TYPE_SOFTWARE << EVENTINJ_TYPE_SHIFT);
-            let mut info = self.vmcb_read(vmcb, VMCB_EXIT_INT_INFO, 4) as u32;
+            let info = self.vmcb_read(vmcb, VMCB_EXIT_INT_INFO, 4) as u32;
             if info & EVENTINJ_VALID == 0 {
                 return false;
-            }
-            if info == EXCEPTION | VECTOR_BREAKPOINT as u32
-                && self.vmcb_read(vmcb, SAVE_CPL, 1) == 3
-            {
-                info = SOFTWARE | VECTOR_BREAKPOINT as u32;
             }
             let error = self.vmcb_read(vmcb, VMCB_EXIT_INT_INFO_ERROR, 4);
             self.vmcb_write(vmcb, VMCB_EVENTINJ, 4, info as u64);
