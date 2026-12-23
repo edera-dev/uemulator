@@ -4102,9 +4102,9 @@ pub(crate) fn crc32c_tables() -> &'static [[u32; 256]; 4] {
 }
 
 /// The AES round tables and S-boxes, for the WebAssembly JIT, which has no AES instructions.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn aes_tables() -> &'static AesTables {
     &sse::ext::crypto::AES_TABLES
 }
-#[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
+#[allow(unused_imports)]
 pub(crate) use sse::ext::crypto::{AES_INVERSE_SBOX, AES_SBOX, AesTables, gf_inverse};
