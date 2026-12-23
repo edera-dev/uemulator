@@ -89,6 +89,30 @@ fn jit_stores_mark_their_pages() {
     stores_mark_after_arming(true);
 }
 
+/// Stores through rsp have a TLB entry of their own on aarch64 (`TLB_HEADER_ENTRIES`), which a
+/// checkpoint must take too: the second run's push must mark the page again.
+#[test]
+fn a_push_after_a_checkpoint_marks_its_page() {
+    /// mov rsp, rdi; push rax; mov rsp, rdi; push rax; hlt
+    const PUSH_TWICE: [u8; 9] = [0x48, 0x89, 0xfc, 0x50, 0x48, 0x89, 0xfc, 0x50, 0xf4];
+    for jit in [false, true] {
+        let mut h = Harness::new(&PUSH_TWICE);
+        if jit && !h.enable_jit() {
+            continue;
+        }
+        h.cpu.gpr[RDI] = FIRST + 0x100;
+        h.run_to_halt();
+        for value in 1..4 {
+            arm(&mut h.cpu);
+            h.cpu.gpr[RAX] = value;
+            rerun(&mut h);
+            assert_eq!(h.read_u64(FIRST + 0xf8), value);
+            assert!(dirty(&h.cpu, FIRST), "jit {jit}, checkpoint {value}");
+            assert!(!dirty(&h.cpu, UNTOUCHED), "jit {jit}");
+        }
+    }
+}
+
 /// A load fills the TLB entry first; it must not hand out the write tag of a clean page that the
 /// store after it would then use without marking. The first run sets the page's Dirty bit, so
 /// only the dirty log can withhold the tag.

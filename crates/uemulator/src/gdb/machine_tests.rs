@@ -569,12 +569,17 @@ impl crate::snapshot::SnapshotSink for SharedSink {
 
 #[test]
 fn a_snapshot_resumes_under_a_stub_that_stops_and_breaks_in_it() {
-    // 0: inc rax; 3: mov [SCRATCH], rax; 11: jmp 0
-    const COUNT: [u8; 13] = [
+    // 0: mov dx, 0x3f8; 4: mov eax, FIRST; 9: mov [SCRATCH], rax; 17: out dx, al
+    // 18: inc rax; 21: mov [SCRATCH], rax; 29: jmp 18
+    const FIRST: u8 = b'.';
+    #[rustfmt::skip]
+    const COUNT: [u8; 31] = [
+        0x66, 0xba, 0xf8, 0x03, 0xb8, FIRST, 0x00, 0x00, 0x00,
+        0x48, 0x89, 0x04, 0x25, 0x00, 0x00, 0x40, 0x00, 0xee,
         0x48, 0xff, 0xc0, 0x48, 0x89, 0x04, 0x25, 0x00, 0x00, 0x40, 0x00, 0xeb, 0xf3,
     ];
-    const STORE: u64 = 3;
-    const JUMP: u64 = 11;
+    const STORE: u64 = 21;
+    const JUMP: u64 = 29;
     let entry = crate::testkit::CODE_BASE;
     for (jit, smp, clock) in every_engine() {
         let base = || {
@@ -591,7 +596,18 @@ fn a_snapshot_resumes_under_a_stub_that_stops_and_breaks_in_it() {
         let sink = SharedSink::default();
         let mut machine = EmulatedMachine::new(base().suspend_to(sink.clone())).unwrap();
         let handle = machine.stop_handle();
+        let output = Arc::new(StdMutex::new(Vec::new()));
+        let console = output.clone();
+        machine
+            .console()
+            .on_output(move |bytes| console.lock().unwrap().extend_from_slice(bytes));
         machine.start().unwrap();
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        while output.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the guest never printed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Long enough for the loop to get compiled, but nothing below depends on it.
         std::thread::sleep(Duration::from_millis(50));
         handle.suspend();
         assert_eq!(machine.wait(), crate::machine::ExitReason::Suspended);
@@ -611,7 +627,7 @@ fn a_snapshot_resumes_under_a_stub_that_stops_and_breaks_in_it() {
             "{jit:?} {smp:?}: {rip:#x}"
         );
         let count = client.register(0);
-        assert_ne!(count, 0, "the loop ran before the suspend");
+        assert!(count >= u64::from(FIRST), "{count:#x}");
         let stored = u64::from_str_radix(&client.ask(&format!("m{SCRATCH:x},1")), 16).unwrap();
         assert!(
             stored as u8 == count as u8 || stored as u8 == count.wrapping_sub(1) as u8,

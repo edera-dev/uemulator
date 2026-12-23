@@ -6,6 +6,8 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+use super::blocks::emptied;
+
 use super::recorder::{Interrupted, Recorder, Role};
 use super::reloc::{Reloc, RelocEncoding, RelocTarget};
 
@@ -319,11 +321,6 @@ pub const VEX_INSERTI128: VexOp = VexOp {
     w: false,
     opcode: 0x38,
 };
-/// `vextracti128 xmm1/m128, ymm2, imm8` (AVX2): ModRM.reg is the ymm source.
-pub const VEX_EXTRACTI128: VexOp = VexOp {
-    opcode: 0x39,
-    ..VEX_INSERTI128
-};
 /// `vpmovmskb r32, ymm` (AVX2): the sign bit of each of the 32 bytes.
 pub const VEX_PMOVMSKB: VexOp = VexOp::sse2(0xd7);
 /// `vpbroadcastd ymm, m32` and `vpbroadcastq ymm, m64` (AVX2): the element in every element.
@@ -442,7 +439,7 @@ const OPCODE_GROUP9: u8 = 0xc7;
 const GROUP9_CMPXCHG16B: u8 = 1;
 
 /// A memory operand `[base + index << scale + disp]`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Mem {
     base: u8,
     /// `(register, log2 scale)`.
@@ -479,7 +476,7 @@ pub fn mem_idx(base: u8, index: u8, scale: u8, disp: i32) -> Mem {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Label(usize);
 
 pub struct Asm {
@@ -503,6 +500,12 @@ pub struct Asm {
     pub recorder: Recorder,
 }
 
+impl Default for Asm {
+    fn default() -> Asm {
+        Asm::new(0)
+    }
+}
+
 impl Asm {
     pub fn new(base: u64) -> Asm {
         Asm {
@@ -515,6 +518,29 @@ impl Asm {
             relocs: Vec::new(),
             recorder: Recorder::default(),
         }
+    }
+
+    /// An assembler for code at `base` with nothing of this one but the memory of its lists.
+    pub fn restart(self, base: u64) -> Asm {
+        Asm {
+            code: emptied(self.code),
+            labels: emptied(self.labels),
+            fixups: emptied(self.fixups),
+            literals: emptied(self.literals),
+            wide_literals: emptied(self.wide_literals),
+            relocs: emptied(self.relocs),
+            ..Asm::new(base)
+        }
+    }
+
+    /// Makes room for what a block of `count` guest instructions usually takes, all at once.
+    pub fn expect_instructions(&mut self, count: usize) {
+        const USUAL_BYTES: usize = 96;
+        const USUAL_LABELS: usize = 4;
+        self.code.reserve(count * USUAL_BYTES);
+        self.labels.reserve(count * USUAL_LABELS);
+        self.fixups.reserve(count * USUAL_LABELS);
+        self.relocs.reserve(count);
     }
 
     /// What the instructions emitted until `leave_role` are for (`jit/profile.rs`).
@@ -840,6 +866,12 @@ impl Asm {
 
     pub fn st_imm16(&mut self, m: Mem, v: u16) {
         self.op_rm(true, false, false, &[0xc7], 0, m);
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// `mov m64, imm32`, which sign-extends the immediate.
+    pub fn st_imm32_sign_extended(&mut self, m: Mem, v: i32) {
+        self.op_rm(false, true, false, &[0xc7], 0, m);
         self.code.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -5148,8 +5180,6 @@ fn float_forms_match_the_assembler() {
             ("vpshufb ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(OPCODE38_PSHUFB), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0x00, 0xc1]),
             ("vinserti128 ymm0, ymm9, xmm12, 1", |a| { a.vex_rri(VEX_INSERTI128, true, 0, 9, 12, 1); }, &[0xc4, 0xc3, 0x35, 0x38, 0xc4, 0x01]),
             ("vinserti128 ymm1, ymm1, xmmword ptr [rdx + rdi + 16], 1", |a| { a.vex_rmi(VEX_INSERTI128, true, 1, 1, mem_idx(RDX, RDI, 0, 16), 1); }, &[0xc4, 0xe3, 0x75, 0x38, 0x4c, 0x3a, 0x10, 0x01]),
-            ("vextracti128 xmm1, ymm0, 1", |a| { a.vex_rri(VEX_EXTRACTI128, true, 0, 0, 1, 1); }, &[0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0x01]),
-            ("vextracti128 xmmword ptr [rbx + 0x100], ymm0, 1", |a| { a.vex_rmi(VEX_EXTRACTI128, true, 0, 0, mem(RBX, 0x100), 1); }, &[0xc4, 0xe3, 0x7d, 0x39, 0x83, 0x00, 0x01, 0x00, 0x00, 0x01]),
             ("vmovdqu ymm1, ymmword ptr [rdx + rdi]", |a| { a.vex_rm(VEX_MOVDQU_LOAD, true, 1, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0xc5, 0xfe, 0x6f, 0x0c, 0x3a]),
             ("vmovdqu ymmword ptr [rsp + 0x48], ymm2", |a| { a.vex_rm(VEX_MOVDQU_STORE, true, 2, 0, mem(RSP, 0x48)); }, &[0xc5, 0xfe, 0x7f, 0x54, 0x24, 0x48]),
             ("vmovdqu ymm0, ymmword ptr [r8 + r9 + 32]", |a| { a.vex_rm(VEX_MOVDQU_LOAD, true, 0, 0, mem_idx(R8, R9, 0, 32)); }, &[0xc4, 0x81, 0x7e, 0x6f, 0x44, 0x08, 0x20]),
@@ -5631,6 +5661,7 @@ fn compare_and_immediate_store_to_memory_match_the_assembler() {
         ("cmp qword ptr [rbx + rcx*2 + 32], r9", |a| { a.cmp_mr(mem_idx(RBX, RCX, 1, 32), R9); }, &[0x4c, 0x39, 0x4c, 0x4b, 0x20]),
         ("cmp byte ptr [rax], 0", |a| { a.cmp_m8_imm(mem(RAX, 0), 0); }, &[0x80, 0x38, 0x00]),
         ("cmp byte ptr [rax], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, 0), 0x7f); }, &[0x80, 0x38, 0x7f]),
+        ("mov qword ptr [rsp + 128], 0", |a| { a.st_imm32_sign_extended(mem(RSP, 128), 0); }, &[0x48, 0xc7, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
         ("mov word ptr [rax], 0x1234", |a| { a.st_imm16(mem(RAX, 0), 0x1234); }, &[0x66, 0xc7, 0x00, 0x34, 0x12]),
         ("cmp byte ptr [rax - 305419896], 0", |a| { a.cmp_m8_imm(mem(RAX, -305419896), 0); }, &[0x80, 0xb8, 0x88, 0xa9, 0xcb, 0xed, 0x00]),
         ("cmp byte ptr [rax - 305419896], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, -305419896), 0x7f); }, &[0x80, 0xb8, 0x88, 0xa9, 0xcb, 0xed, 0x7f]),

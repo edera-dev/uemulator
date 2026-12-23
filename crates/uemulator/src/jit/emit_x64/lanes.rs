@@ -471,6 +471,8 @@ impl Gen<'_> {
         self.first_join = self.insns.len();
         self.live = false;
         self.take_checked_state(&state);
+        // `JoinState::fits` does not compare them, so a round must not count on any.
+        self.translations = Default::default();
         self.later_rounds = Some((start, state));
         // The statistics count guest instructions, not copies.
         let counted = (self.inlined, self.flag_records_skipped);

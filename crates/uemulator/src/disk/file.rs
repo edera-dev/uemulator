@@ -4,8 +4,107 @@ use std::path::Path;
 
 use super::{BlockBackend, Disk, ImageStorage, checked_range};
 
-struct FileDisk {
+/// A host file and whether it holds writes no `sync` has made durable.
+struct SyncedFile {
     file: File,
+    /// True from the start: whoever wrote the file before may not have synced it.
+    unsynced: bool,
+    /// A sync failed. The host kernel may have dropped the pages it could not write and forgotten
+    /// about them, so the next sync can succeed with their data gone (Linux clears the error once
+    /// it is reported): no later one says that the data is safe. QEMU's `file-posix.c` does the
+    /// same (`page_cache_inconsistent`).
+    lost_writes: bool,
+    #[cfg(test)]
+    syncs: u32,
+    /// Makes the next sync fail, once.
+    #[cfg(test)]
+    fail_next_sync: bool,
+}
+
+impl SyncedFile {
+    fn new(file: File) -> Self {
+        SyncedFile {
+            file,
+            unsynced: true,
+            lost_writes: false,
+            #[cfg(test)]
+            syncs: 0,
+            #[cfg(test)]
+            fail_next_sync: false,
+        }
+    }
+
+    fn write_all_at(&mut self, data: &[u8], offset: u64) -> io::Result<()> {
+        // Before the write: one that fails may have stored a part.
+        self.unsynced = true;
+        write_all_at(&self.file, data, offset)
+    }
+
+    /// Guests flush after each of the few writes of a journal commit and again when they
+    /// unmount, and `F_FULLFSYNC` empties the drive's whole cache each time, so a flush with
+    /// nothing behind it is left out, as QEMU does (`bdrv_co_flush`'s `flushed_gen`).
+    fn sync(&mut self) -> io::Result<()> {
+        self.check_lost_writes()?;
+        if !self.unsynced {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.syncs += 1;
+        }
+        self.sync_file().inspect_err(|_| self.lost_writes = true)?;
+        self.unsynced = false;
+        Ok(())
+    }
+
+    fn sync_file(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if core::mem::take(&mut self.fail_next_sync) {
+            return Err(io::Error::other("injected"));
+        }
+        self.file.sync_data()
+    }
+
+    fn check_lost_writes(&self) -> io::Result<()> {
+        match self.lost_writes {
+            true => Err(io::Error::other(
+                "an earlier sync of this file failed, so writes may be lost",
+            )),
+            false => Ok(()),
+        }
+    }
+
+    /// Orders the writes so far before later ones. `F_BARRIERFSYNC` does that without waiting
+    /// for the drive to empty its cache, which `sync_data`'s `F_FULLFSYNC` does; file systems
+    /// without it (anything but APFS and HFS+) get the sync.
+    fn barrier(&mut self) -> io::Result<()> {
+        self.check_lost_writes()?;
+        #[cfg(all(target_vendor = "apple", feature = "jit"))]
+        if self.unsynced {
+            use std::os::fd::AsRawFd;
+            // SAFETY: a plain call on a descriptor this file keeps open; the command takes no
+            // argument.
+            if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            // Only a refusal of the command itself may be tried another way: after a write
+            // error the next sync can succeed with the data gone.
+            let unsupported = [libc::ENOTSUP, libc::EINVAL, libc::ENOTTY];
+            if !error
+                .raw_os_error()
+                .is_some_and(|code| unsupported.contains(&code))
+            {
+                self.lost_writes = true;
+                return Err(error);
+            }
+        }
+        self.sync()
+    }
+}
+
+struct FileDisk {
+    file: SyncedFile,
     /// Captured at open; a file that grows or shrinks afterwards does not change the capacity
     /// the guest was told.
     len: u64,
@@ -73,7 +172,7 @@ impl BlockBackend for FileDisk {
     }
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         checked_range(self.len, offset, buf.len())?;
-        read_exact_at(&self.file, buf, offset)
+        read_exact_at(&self.file.file, buf, offset)
     }
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         if self.read_only {
@@ -81,13 +180,13 @@ impl BlockBackend for FileDisk {
         }
         // A write past the captured capacity would grow the file, which the trait forbids.
         checked_range(self.len, offset, data.len())?;
-        write_all_at(&self.file, data, offset)
+        self.file.write_all_at(data, offset)
     }
     fn flush(&mut self) -> io::Result<()> {
         if self.read_only {
             Ok(())
         } else {
-            self.file.sync_data()
+            self.file.sync()
         }
     }
     fn read_only(&self) -> bool {
@@ -103,7 +202,7 @@ impl Disk {
         let len = file.metadata()?.len();
         Ok(Disk {
             backend: Box::new(FileDisk {
-                file,
+                file: SyncedFile::new(file),
                 len,
                 read_only,
             }),
@@ -114,7 +213,7 @@ impl Disk {
 /// A host file as image storage (the container of a udisk image, or a raw image through
 /// `RawImage`). Writes past the end grow the file; `flush` is `sync_data`.
 pub struct ImageFile {
-    file: File,
+    file: SyncedFile,
     len: u64,
     read_only: bool,
 }
@@ -124,7 +223,7 @@ impl ImageFile {
         let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
         let len = file.metadata()?.len();
         Ok(ImageFile {
-            file,
+            file: SyncedFile::new(file),
             len,
             read_only,
         })
@@ -137,7 +236,10 @@ impl ImageFile {
     /// without locks.
     pub fn claim(&self) -> bool {
         #[cfg(unix)]
-        return !matches!(self.file.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+        return !matches!(
+            self.file.file.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        );
         #[cfg(not(unix))]
         true
     }
@@ -150,7 +252,7 @@ impl ImageFile {
             .create_new(true)
             .open(path)?;
         Ok(ImageFile {
-            file,
+            file: SyncedFile::new(file),
             len: 0,
             read_only: false,
         })
@@ -163,7 +265,7 @@ impl ImageStorage for ImageFile {
     }
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         checked_range(self.len, offset, buf.len())?;
-        read_exact_at(&self.file, buf, offset)
+        read_exact_at(&self.file.file, buf, offset)
     }
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         if self.read_only {
@@ -172,17 +274,74 @@ impl ImageStorage for ImageFile {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(io::ErrorKind::InvalidInput)?;
-        write_all_at(&self.file, data, offset)?;
+        self.file.write_all_at(data, offset)?;
         self.len = self.len.max(end);
         Ok(())
     }
     fn flush(&mut self) -> io::Result<()> {
         match self.read_only {
             true => Ok(()),
-            false => self.file.sync_data(),
+            false => self.file.sync(),
+        }
+    }
+    fn write_barrier(&mut self) -> io::Result<()> {
+        match self.read_only {
+            true => Ok(()),
+            false => self.file.barrier(),
         }
     }
     fn read_only(&self) -> bool {
         self.read_only
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_a_failed_sync_no_flush_or_barrier_says_that_the_data_is_safe() {
+        let path = std::env::temp_dir().join(format!("uemulator-lost-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut image = ImageFile::create(&path).unwrap();
+        image.write_at(0, &[1; 512]).unwrap();
+        image.file.fail_next_sync = true;
+        assert!(image.flush().is_err());
+        assert!(image.flush().is_err(), "the retry");
+        image.write_at(0, &[2; 512]).unwrap();
+        assert!(image.write_barrier().is_err());
+        assert!(image.flush().is_err());
+        drop(image);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_flush_syncs_the_file_once_per_batch_of_writes_and_a_barrier_does_not_count() {
+        let path = std::env::temp_dir().join(format!("uemulator-sync-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut image = ImageFile::create(&path).unwrap();
+        image.flush().unwrap();
+        assert_eq!(
+            image.file.syncs, 1,
+            "what is in it at open may not be synced"
+        );
+        image.flush().unwrap();
+        assert_eq!(image.file.syncs, 1, "nothing was written");
+        image.write_at(0, &[1; 512]).unwrap();
+        image.write_barrier().unwrap();
+        let before = image.file.syncs;
+        image.write_at(512, &[2; 512]).unwrap();
+        image.flush().unwrap();
+        assert_eq!(image.file.syncs, before + 1, "a barrier is no sync");
+        image.write_at(0, &[1; 512]).unwrap();
+        image.write_barrier().unwrap();
+        #[cfg(all(target_vendor = "apple", feature = "jit"))]
+        {
+            let before = image.file.syncs;
+            image.flush().unwrap();
+            assert_eq!(image.file.syncs, before + 1, "after a barrier too");
+        }
+        drop(image);
+        std::fs::remove_file(&path).unwrap();
     }
 }

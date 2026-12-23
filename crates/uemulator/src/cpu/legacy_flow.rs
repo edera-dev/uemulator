@@ -12,6 +12,7 @@ use super::exception::{
 use super::exec::Loc;
 use super::flags::*;
 use super::legacy::selector_is_null;
+use super::legacy_task::general_protection_as_invalid_tss;
 use super::modes::real_mode_segment;
 use super::*;
 
@@ -87,12 +88,13 @@ fn selector_fault(vector: u8, selector: u16) -> Exception {
 }
 
 impl Cpu {
-    /// Pushes on the current stack as an implicit supervisor access (interrupt delivery).
-    fn push_implicit(&mut self, sp: &mut u64, size: u8, value: u64) -> ExecResult<()> {
+    /// Pushes part of an event's frame on the current stack, with the rights of the current CPL,
+    /// which the handler keeps.
+    fn push_frame(&mut self, sp: &mut u64, size: u8, value: u64) -> ExecResult<()> {
         let mask = self.stack_mask();
         *sp = sp.wrapping_sub(size as u64) & mask;
         let linear = self.stack_linear(*sp, size, true)?;
-        self.write_sys(linear, size, value)
+        self.write_stack(linear, size, value)
     }
 
     /// Pushes onto a stack segment other than the current one (a privilege-changing transfer).
@@ -107,7 +109,7 @@ impl Cpu {
             return Err(selector_fault(VECTOR_STACK_FAULT, stack.sel));
         }
         let linear = stack.base.wrapping_add(*sp) & DWORD_MASK;
-        self.write_sys(linear, size, value)
+        self.write_sys_stack(linear, size, value)
     }
 
     /// Reads the stack pointer and segment for privilege level `cpl` from the TSS.
@@ -136,7 +138,7 @@ impl Cpu {
         let invalid = selector_fault(VECTOR_INVALID_TSS, selector);
         let (lo, _) = self
             .read_desc(selector)
-            .map_err(|_| selector_fault(VECTOR_INVALID_TSS, selector))?;
+            .map_err(|error| general_protection_as_invalid_tss(error, selector))?;
         let seg = self.load_desc_seg(selector, false)?;
         if (selector & SELECTOR_RPL_MASK) as u8 != cpl
             || is_system(lo)
@@ -185,11 +187,6 @@ impl Cpu {
         let lo = self.read_sys(self.idtr.base.wrapping_add(entry_offset), 8)?;
         let gate_type = descriptor_type(lo);
         let dpl = descriptor_dpl(lo);
-        // INT n in virtual-8086 mode needs IOPL 3, unless VME sent it to the task's own vector
-        // table already (`redirect_software_interrupt`).
-        if software && self.eflags & VM != 0 && self.iopl() < USER_CPL {
-            return Err(Exception::general_protection(0));
-        }
         if !matches!(
             gate_type,
             TYPE_TASK_GATE
@@ -278,18 +275,13 @@ impl Cpu {
                 } else {
                     (self.gpr[GPR_RSP] & !WORD_MASK) | sp
                 };
-                if from_v86 {
-                    for index in [SEG_ES, SEG_DS, SEG_FS, SEG_GS] {
-                        self.seg[index] = Seg::default();
-                    }
-                }
             } else {
                 let mut sp = self.stack_pointer();
-                self.push_implicit(&mut sp, size, old_flags)?;
-                self.push_implicit(&mut sp, size, old_cs)?;
-                self.push_implicit(&mut sp, size, old_rip)?;
+                self.push_frame(&mut sp, size, old_flags)?;
+                self.push_frame(&mut sp, size, old_cs)?;
+                self.push_frame(&mut sp, size, old_rip)?;
                 if let Some(code) = error_code {
-                    self.push_implicit(&mut sp, size, code as u64)?;
+                    self.push_frame(&mut sp, size, code as u64)?;
                 }
                 self.set_stack_pointer(sp);
             }
@@ -311,6 +303,13 @@ impl Cpu {
             }
         };
         shadow_stack.commit(self);
+        // Not before: a fault above is delivered from virtual-8086 mode too, and its frame holds
+        // these selectors.
+        if from_v86 {
+            for index in [SEG_ES, SEG_DS, SEG_FS, SEG_GS] {
+                self.seg[index] = Seg::default();
+            }
+        }
         self.seg[SEG_CS] = new_cs;
         self.set_cpl(new_cpl);
         self.rip = offset;
@@ -334,9 +333,9 @@ impl Cpu {
         let old_cs = self.seg[SEG_CS].sel as u64;
         let old_ip = self.rip & WORD_MASK;
         let mut sp = self.stack_pointer();
-        self.push_implicit(&mut sp, 2, flags)?;
-        self.push_implicit(&mut sp, 2, old_cs)?;
-        self.push_implicit(&mut sp, 2, old_ip)?;
+        self.push_frame(&mut sp, 2, flags)?;
+        self.push_frame(&mut sp, 2, old_cs)?;
+        self.push_frame(&mut sp, 2, old_ip)?;
         self.set_stack_pointer(sp);
         let old = self.seg[SEG_CS];
         self.seg[SEG_CS] = Seg {
@@ -363,14 +362,15 @@ impl Cpu {
         let size = operand_size.min(4);
         let offset = offset & mask(size);
         if !self.segments_are_protected() {
+            // Before the pushes and the load of CS, so that the fault leaves the branch
+            // restartable (SDM vol. 2, far JMP; its CALL only checks that the upper half of a
+            // 32-bit offset is zero, the same with a 64 KiB limit).
+            if offset > self.seg[SEG_CS].limit as u64 {
+                return Err(Exception::general_protection(0));
+            }
             if transfer == Transfer::Call {
-                let old_cs = self.seg[SEG_CS].sel as u64;
-                let saved = self.gpr[GPR_RSP];
-                self.push(size, old_cs)?;
-                if let Err(error) = self.push(size, return_eip & mask(size)) {
-                    self.gpr[GPR_RSP] = saved;
-                    return Err(error);
-                }
+                self.check_far_call_pushes(size)?;
+                self.push_far_return_address(size, return_eip)?;
             }
             let old = self.seg[SEG_CS];
             self.seg[SEG_CS] = Seg {
@@ -378,9 +378,6 @@ impl Cpu {
                 base: (selector as u64) << 4,
                 ..old
             };
-            if offset > self.seg[SEG_CS].limit as u64 {
-                return Err(Exception::general_protection(0));
-            }
             self.rip = offset;
             return Ok(());
         }
@@ -419,7 +416,7 @@ impl Cpu {
                     return_eip,
                 )
             }
-            TYPE_TASK_GATE => {
+            TYPE_TASK_GATE if self.efer & EFER_LMA == 0 => {
                 if descriptor_dpl(lo) < self.cpl.max(rpl) {
                     return Err(Exception::general_protection(selector_error));
                 }
@@ -437,7 +434,8 @@ impl Cpu {
                 };
                 self.task_switch(tss_selector, source, return_eip, None)
             }
-            TYPE_TSS16_AVAILABLE | TYPE_TSS32_AVAILABLE => {
+            // In long mode type 9 is a 64-bit TSS, and nothing switches tasks.
+            TYPE_TSS16_AVAILABLE | TYPE_TSS32_AVAILABLE if self.efer & EFER_LMA == 0 => {
                 if descriptor_dpl(lo) < self.cpl.max(rpl) {
                     return Err(Exception::general_protection(selector_error));
                 }
@@ -502,30 +500,43 @@ impl Cpu {
         if target.flags & SEG_LONG == 0 && offset > target.limit as u64 {
             return Err(Exception::general_protection(0));
         }
-        let mut new_ssp = self.cet.ssp;
         if transfer == Transfer::Call {
-            let old_cs = self.seg[SEG_CS].sel as u64;
-            let saved = self.gpr[GPR_RSP];
+            self.check_far_call_pushes(size)?;
             let target_long = target.flags & SEG_LONG != 0;
-            let pushed = self
-                .push(size, old_cs)
-                .and_then(|()| self.push(size, return_eip & mask(size)))
-                .and_then(|()| self.shadow_stack_far_call(return_eip & mask(size), target_long));
-            match pushed {
-                Ok(ssp) => new_ssp = ssp,
-                Err(error) => {
-                    self.gpr[GPR_RSP] = saved;
-                    return Err(error);
-                }
-            }
+            let ssp = self.shadow_stack_far_call(return_eip & mask(size), target_long)?;
+            self.mark_descriptor_accessed(selector)?;
+            self.push_far_return_address(size, return_eip)?;
+            self.cet.ssp = ssp;
+        } else {
+            self.mark_descriptor_accessed(selector)?;
         }
-        self.mark_descriptor_accessed(selector)?;
-        self.cet.ssp = new_ssp;
         let mut loaded = target;
         loaded.sel = (selector & !SELECTOR_RPL_MASK) | self.cpl as u16;
         self.seg[SEG_CS] = loaded;
         self.rip = offset;
         Ok(())
+    }
+
+    /// The faults the two pushes of a far call would raise. The return address may go over the
+    /// operand the call read its target from (`call far [esp - 8]`), so nothing is pushed before
+    /// everything else that can fault: the handler starts the call again. What the shadow stack
+    /// gets no one sees while SSP is above it.
+    fn check_far_call_pushes(&mut self, size: u8) -> ExecResult<()> {
+        self.check_push(size, 1)?;
+        self.check_push(size, 2)
+    }
+
+    /// Pushes CS and the return address, after `check_far_call_pushes`.
+    fn push_far_return_address(&mut self, size: u8, return_eip: u64) -> ExecResult<()> {
+        let saved = self.gpr[GPR_RSP];
+        let old_cs = self.seg[SEG_CS].sel as u64;
+        let pushed = self
+            .push(size, old_cs)
+            .and_then(|()| self.push(size, return_eip & mask(size)));
+        if pushed.is_err() {
+            self.gpr[GPR_RSP] = saved;
+        }
+        pushed
     }
 
     fn through_call_gate(
@@ -574,15 +585,15 @@ impl Cpu {
             let new_ss = self.checked_stack_segment(stack_selector, new_cpl)?;
             let old_ss = self.seg[SEG_SS].sel as u64;
             let old_sp = self.stack_pointer();
-            let old_ss_seg = self.seg[SEG_SS];
             let mut sp = stack_pointer;
             self.push_on(&new_ss, &mut sp, size, old_ss)?;
             self.push_on(&new_ss, &mut sp, size, old_sp)?;
-            // Parameters are copied from the old stack, last one first.
+            // Parameters are copied from the old stack, last one first, with the caller's rights:
+            // ring 3 chose the address.
             for index in (0..parameters as u64).rev() {
                 let source = old_sp.wrapping_add(index * size as u64) & self.stack_mask();
-                let linear = old_ss_seg.base.wrapping_add(source) & DWORD_MASK;
-                let value = self.read_sys(linear, size)?;
+                let linear = self.stack_linear(source, size, false)?;
+                let value = self.read_stack(linear, size)?;
                 self.push_on(&new_ss, &mut sp, size, value)?;
             }
             self.push_on(&new_ss, &mut sp, size, old_cs)?;
@@ -598,18 +609,10 @@ impl Cpu {
             self.gpr[GPR_RSP] = sp;
             self.set_cpl(new_cpl);
         } else {
-            let saved = self.gpr[GPR_RSP];
-            let pushed = self
-                .push(size, old_cs)
-                .and_then(|()| self.push(size, return_eip & mask(size)))
-                .and_then(|()| self.shadow_stack_far_call(return_eip & mask(size), false));
-            match pushed {
-                Ok(ssp) => self.cet.ssp = ssp,
-                Err(error) => {
-                    self.gpr[GPR_RSP] = saved;
-                    return Err(error);
-                }
-            }
+            self.check_far_call_pushes(size)?;
+            let ssp = self.shadow_stack_far_call(return_eip & mask(size), false)?;
+            self.push_far_return_address(size, return_eip)?;
+            self.cet.ssp = ssp;
         }
         self.seg[SEG_CS] = new_cs;
         self.rip = offset;
@@ -658,6 +661,10 @@ impl Cpu {
         let released = sp.wrapping_add(2 * size as u64).wrapping_add(extra) & stack_mask;
         if !self.segments_are_protected() {
             let old = self.seg[SEG_CS];
+            // Before CS and rIP are loaded (SDM vol. 2, RET, exceptions in real-address mode).
+            if offset > old.limit as u64 {
+                return Err(Exception::general_protection(0));
+            }
             self.seg[SEG_CS] = Seg {
                 sel: selector,
                 base: (selector as u64) << 4,
@@ -689,8 +696,7 @@ impl Cpu {
         self.seg[SEG_SS] = new_ss;
         self.set_cpl(new_cpl);
         self.rip = offset;
-        let stack_mask = self.stack_mask();
-        self.gpr[GPR_RSP] = (new_sp.wrapping_add(extra)) & stack_mask;
+        self.set_stack_pointer(new_sp.wrapping_add(extra));
         self.null_inaccessible_after_outer_return(new_cpl);
         Ok(())
     }
@@ -793,7 +799,7 @@ impl Cpu {
             self.rip = ip;
             self.set_stack_pointer(sp.wrapping_add(3 * step));
             // IOPL and VM are not changed by an iret in virtual-8086 mode.
-            let mut loadable = self.loadable_eflags(self.cpl) & !IOPL;
+            let mut loadable = self.loadable_eflags(self.cpl) & !IOPL | RF;
             if size == 2 {
                 loadable &= WORD_MASK;
             }
@@ -802,14 +808,18 @@ impl Cpu {
             self.lazy_op = LazyFlagsOp::Eflags;
             return Ok(());
         }
+        let long_mode = self.efer & EFER_LMA != 0;
         if self.eflags & NT != 0 {
+            if long_mode {
+                return Err(Exception::general_protection(0));
+            }
             return self.task_return(next);
         }
         let eip = read(self, sp, size)?;
         let selector = read(self, sp.wrapping_add(step), size)? as u16;
         let flags = read(self, sp.wrapping_add(2 * step), size)?;
         let old_cpl = self.cpl;
-        if size == 4 && flags & VM != 0 && old_cpl == 0 {
+        if size == 4 && flags & VM != 0 && old_cpl == 0 && !long_mode {
             return self.return_to_virtual_8086(sp, eip, selector, flags);
         }
         let new_cs = self.checked_return_code_segment(selector)?;
@@ -842,12 +852,7 @@ impl Cpu {
             self.seg[SEG_SS] = new_ss;
             self.set_cpl(new_cpl);
             self.rip = eip;
-            let stack_mask = self.stack_mask();
-            self.gpr[GPR_RSP] = if size == 2 {
-                (self.gpr[GPR_RSP] & !WORD_MASK) | (new_sp & WORD_MASK)
-            } else {
-                new_sp & stack_mask
-            };
+            self.set_stack_pointer(new_sp);
             self.null_inaccessible_after_outer_return(new_cpl);
         }
         let current = self.eflags_full();
@@ -876,7 +881,7 @@ impl Cpu {
         let fs = read(self, sp.wrapping_add(28))? as u16;
         let gs = read(self, sp.wrapping_add(32))? as u16;
         self.shadow_stack_leave_for_virtual_8086()?;
-        let loadable = self.loadable_eflags(0) | VM | VIF | VIP;
+        let loadable = self.loadable_eflags(0) | RF | VM | VIF | VIP;
         let current = self.eflags_full();
         self.eflags = ((current & !loadable) | (flags & loadable)) | RESERVED_ONE;
         self.lazy_op = LazyFlagsOp::Eflags;

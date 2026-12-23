@@ -441,6 +441,79 @@ fn a_damaged_snapshot_is_refused_and_nothing_runs() {
 }
 
 #[test]
+fn a_check_of_a_resume_says_what_the_resume_would_and_keeps_the_snapshot() {
+    let (snapshot, _) = suspend_mid_checksum(config(&CHECKSUM_GUEST, JitMode::Off));
+    let check = |config: MachineConfig, bytes: Vec<u8>| {
+        let finished = Arc::new(AtomicBool::new(false));
+        let source = Consumed {
+            inner: MemorySnapshot::new(bytes),
+            finished: finished.clone(),
+        };
+        let machine = EmulatedMachine::new(config.resume_from(source)).unwrap();
+        let console = machine.console();
+        let reason = machine.check_resume();
+        assert_eq!(
+            console.read(&mut [0; 16], Some(Duration::ZERO)),
+            0,
+            "the guest ran"
+        );
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "the snapshot was consumed"
+        );
+        reason
+    };
+    let machine = || config(&CHECKSUM_GUEST, JitMode::Off);
+    assert_eq!(check(machine(), snapshot.clone()), ExitReason::Stopped);
+    let mut damaged = snapshot.clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    for (config, bytes) in [
+        (machine(), damaged),
+        (machine().memory_mib(MIN_MEMORY_MIB * 2 + 1), snapshot),
+    ] {
+        assert!(matches!(check(config, bytes), ExitReason::ResumeFailed(_)));
+    }
+    let nothing = EmulatedMachine::new(machine()).unwrap().check_resume();
+    assert!(matches!(nothing, ExitReason::ResumeFailed(_)));
+}
+
+/// A build from before `Queue::next_used` wrote another layout tag for its virtqueues. What
+/// follows the tag does not matter: nothing past it is read.
+#[test]
+fn a_snapshot_with_an_older_layout_is_refused_and_kept() {
+    fn tag(fields: &str) -> [u8; 4] {
+        let hash = format!("Queue{{{fields}}}")
+            .bytes()
+            .fold(0x811c_9dc5u32, |hash, byte| {
+                (hash ^ byte as u32).wrapping_mul(0x0100_0193)
+            });
+        hash.to_le_bytes()
+    }
+    const BEFORE: &str = "size,enabled,desc,avail,used,last_avail";
+    const AFTER: &str = "broken,interrupt_due,indirect_desc,event_idx";
+    let current = tag(&format!("{BEFORE},next_used,{AFTER}"));
+    let older = tag(&format!("{BEFORE},{AFTER}"));
+    let (mut snapshot, _) = suspend_mid_checksum(config(&CHECKSUM_GUEST, JitMode::Off));
+    let at = snapshot
+        .windows(4)
+        .position(|bytes| bytes == current)
+        .expect("a virtqueue in the snapshot");
+    snapshot[at..at + 4].copy_from_slice(&older);
+    let (run, consumed) = resume(config(&CHECKSUM_GUEST, JitMode::Off), snapshot);
+    let ExitReason::ResumeFailed(message) = run.exit else {
+        panic!("resumed an older layout: {:?}", run.exit);
+    };
+    assert!(
+        message.contains("Queue is laid out differently")
+            && message.contains("it comes from another build"),
+        "{message}"
+    );
+    assert!(run.output.is_empty(), "the guest ran");
+    assert!(!consumed, "the older build can still resume it");
+}
+
+#[test]
 fn suspend_without_a_sink_is_a_plain_stop() {
     let run = run(config(&CHECKSUM_GUEST, JitMode::Off), Some(STARTED));
     assert_eq!(run.exit, ExitReason::Stopped);

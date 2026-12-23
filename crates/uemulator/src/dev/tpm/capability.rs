@@ -321,12 +321,17 @@ impl Tpm {
                 .collect(),
             _ => return Err(parameter_error(RC_VALUE, 2)),
         };
-        handles.sort_unstable();
-        // A saved or loaded session is listed under its own handle, whose type may be either.
-        let session_listing = matches!(handle_type(first), HT_HMAC_SESSION | HT_POLICY_SESSION);
-        handles.retain(|handle| {
-            *handle >= first && (session_listing || handle_type(*handle) == handle_type(first))
-        });
+        // A saved or loaded session is listed under its own handle, whose type may be either: only
+        // the number below the type says where the caller's list goes on (the reference
+        // implementation's `SessionCapGetSaved`).
+        if matches!(handle_type(first), HT_HMAC_SESSION | HT_POLICY_SESSION) {
+            let index = |handle: u32| handle & ((1 << HANDLE_TYPE_SHIFT) - 1);
+            handles.sort_unstable_by_key(|handle| index(*handle));
+            handles.retain(|handle| index(*handle) >= index(first));
+        } else {
+            handles.sort_unstable();
+            handles.retain(|handle| *handle >= first && handle_type(*handle) == handle_type(first));
+        }
         Ok(handles)
     }
 

@@ -326,10 +326,11 @@ impl Gen<'_> {
     }
 
     /// `source` as an operand legacy SSE takes: loaded into `HOST_XMM_SRC` when it is a vector in
-    /// memory that may not be aligned.
-    pub(super) fn packed_source(&mut self, source: Source, aligned: bool) -> Source {
+    /// memory. Even one the guest had to align: guest RAM need not start at a multiple of 16
+    /// bytes in the host (`Gen::require_alignment`), and the host would fault.
+    pub(super) fn packed_source(&mut self, source: Source) -> Source {
         match source {
-            Source::Memory(m) if !aligned && !self.addrs.vector_features.avx2 => {
+            Source::Memory(m) if !self.addrs.vector_features.avx2 => {
                 self.a.xmm_ld(HOST_XMM_SRC, m);
                 Source::Register(HOST_XMM_SRC)
             }
@@ -363,7 +364,7 @@ impl Gen<'_> {
             ShuffleOperand::First => form.first(insn),
             ShuffleOperand::Second if insn.md == MODRM_MOD_REGISTER => insn.rm,
             ShuffleOperand::Second => {
-                let memory = mem_idx(ADDR, SCRATCH_B, 0, 0);
+                let memory = mem(ADDR, 0);
                 match form.memory_bytes {
                     1 | 2 => {
                         self.a.ld_ext(VALUE, memory, form.memory_bytes as u8, false);
@@ -373,7 +374,7 @@ impl Gen<'_> {
                     8 => self.a.movq_xmm_mem(HOST_XMM_SRC, memory),
                     _ => {
                         let vector = Source::Memory(memory.plus(lane as i32 * XMM_SIZE));
-                        return self.packed_source(vector, form.aligned_memory());
+                        return self.packed_source(vector);
                     }
                 }
                 return Source::Register(HOST_XMM_SRC);

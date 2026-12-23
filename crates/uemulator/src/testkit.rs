@@ -216,6 +216,13 @@ impl Harness {
         self.cpu.jit.is_some()
     }
 
+    /// Moves the RAM so that its byte 0 is `offset` bytes into a host page. Before the first run.
+    pub fn place_ram_at_page_offset(&mut self, offset: usize) {
+        self.cpu.ram = self.cpu.ram.copy_at_page_offset(offset);
+        self.cpu.ram_base = self.cpu.ram.as_ptr() as u64;
+        self.cpu.flush_tlb();
+    }
+
     pub fn write(&mut self, addr: u64, bytes: &[u8]) {
         let start = addr as usize;
         self.cpu.ram[start..start + bytes.len()].copy_from_slice(bytes);
@@ -263,8 +270,13 @@ impl Harness {
                     };
                 }
                 Err(Exception::Exit(reason)) => return Stop::Exit(format!("{reason:?}")),
-                // an SVM #VMEXIT switched back to the host; execution simply continues there
-                Err(Exception::Vmexit) => {}
+                // execution simply continues in the host
+                Err(Exception::Vmexit {
+                    code,
+                    info1,
+                    info2,
+                    next_rip,
+                }) => self.cpu.vmexit(code, info1, info2, next_rip),
                 Err(Exception::AtomicRetry) => unreachable!("exec retries locked instructions"),
             }
         }

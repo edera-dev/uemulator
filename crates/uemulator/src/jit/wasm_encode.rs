@@ -16,15 +16,14 @@ pub(crate) const I64: u8 = 0x7e;
 /// Only in functions that use SIMD: an engine without it refuses a module that declares one.
 pub(crate) const V128: u8 = 0x7b;
 
-/// Block types of `if`: no result, or one i64.
+/// Block types of `if` and `block`: no result, or one i32 or i64.
 pub(crate) const BLOCK_VOID: u8 = 0x40;
+pub(crate) const BLOCK_I32: u8 = I32;
 pub(crate) const BLOCK_I64: u8 = I64;
 
 /// Opcodes (WebAssembly core spec, "Binary Format: Instructions"), named as in the text format.
-/// There is no `loop` here, and block code must not get one without a look at
-/// `www/jit_compiler.js`: the compile worker runs every block once against a memory without the
-/// `Cpu` to make the engine compile it, which only ends because block code cannot loop.
 pub(crate) mod op {
+    pub const UNREACHABLE: u8 = 0x00;
     #[cfg(test)]
     pub const NOP: u8 = 0x01;
     pub const BLOCK: u8 = 0x02;
@@ -64,6 +63,8 @@ pub(crate) mod op {
     pub const I64_CONST: u8 = 0x42;
     pub const I32_EQZ: u8 = 0x45;
     pub const I32_NE: u8 = 0x47;
+    pub const I32_LT_S: u8 = 0x48;
+    pub const I32_LE_S: u8 = 0x4c;
     pub const I32_LE_U: u8 = 0x4d;
     pub const I64_GE_U: u8 = 0x5a;
     pub const I64_EQZ: u8 = 0x50;
@@ -73,6 +74,7 @@ pub(crate) mod op {
     pub const I64_LT_U: u8 = 0x54;
     pub const I64_GT_U: u8 = 0x56;
     pub const I64_GE_S: u8 = 0x59;
+    pub const I64_LE_S: u8 = 0x57;
     pub const I64_LE_U: u8 = 0x58;
     /// The float compares are ordered: false with a NaN operand.
     pub const F32_EQ: u8 = 0x5b;
@@ -83,10 +85,12 @@ pub(crate) mod op {
     pub const I32_CTZ: u8 = 0x68;
     pub const I32_ADD: u8 = 0x6a;
     pub const I32_MUL: u8 = 0x6c;
+    pub const I32_SUB: u8 = 0x6b;
     pub const I32_AND: u8 = 0x71;
     pub const I32_OR: u8 = 0x72;
     pub const I32_XOR: u8 = 0x73;
     pub const I32_SHL: u8 = 0x74;
+    pub const I32_SHR_S: u8 = 0x75;
     pub const I32_SHR_U: u8 = 0x76;
     pub const I32_ROTL: u8 = 0x77;
     pub const I32_ROTR: u8 = 0x78;
@@ -125,6 +129,8 @@ pub(crate) mod op {
     pub const F64_REINTERPRET_I64: u8 = 0xbf;
     pub const I64_EXTEND_I32_S: u8 = 0xac;
     pub const I64_EXTEND_I32_U: u8 = 0xad;
+    pub const I32_EXTEND8_S: u8 = 0xc0;
+    pub const I32_EXTEND16_S: u8 = 0xc1;
     pub const I64_EXTEND8_S: u8 = 0xc2;
     pub const I64_EXTEND16_S: u8 = 0xc3;
     pub const I64_EXTEND32_S: u8 = 0xc4;
@@ -360,9 +366,22 @@ pub(crate) struct Code {
     /// Structured constructs (`block`, `if`, `loop`) open at the end of `bytes`, for branch
     /// label depths (`Code::depth`).
     depth: u32,
+    pub hints: Vec<BranchHint>,
     /// What the `jit-profile` feature notes; empty without it.
     #[cfg(target_arch = "wasm32")]
     pub recorder: Recorder,
+}
+
+/// Which way a conditional branch of a function nearly always goes, for the engine's optimizing
+/// compiler (the branch hinting proposal, on in V8 since 13.x): the other side then goes out of
+/// line, and what lives across a call there is spilled there, not on the way everything takes.
+/// An engine that does not know the section skips it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct BranchHint {
+    /// Offset of the `if` or `br_if` in `Code::bytes`.
+    pub at: u32,
+    /// The condition is nearly always not zero, rather than zero.
+    pub likely: bool,
 }
 
 /// What the `jit-profile` feature counts (`jit/profile.rs`); nothing without it.
@@ -420,7 +439,7 @@ pub(crate) fn measure_operator(code: &[u8]) -> Option<(usize, bool)> {
     let leb = |at: usize| Some(at + 1 + code[at..].iter().position(|byte| byte & 0x80 == 0)?);
     let counted = !matches!(
         *code.first()?,
-        op::BLOCK | op::LOOP | op::ELSE | op::END | 0x01
+        op::UNREACHABLE | op::BLOCK | op::LOOP | op::ELSE | op::END | 0x01
     );
     let length = match code[0] {
         // `block`, `loop` and `if` with a one-byte block type.
@@ -535,6 +554,16 @@ impl Code {
         self
     }
 
+    /// Says of the `if` or `br_if` emitted next that its condition nearly always holds, or
+    /// (`likely` false) that it hardly ever does (`BranchHint`).
+    pub fn hint(&mut self, likely: bool) -> &mut Self {
+        self.hints.push(BranchHint {
+            at: self.bytes.len() as u32,
+            likely,
+        });
+        self
+    }
+
     /// `loop`: a `br` to it goes back to its start.
     pub fn begin_loop(&mut self, block_type: u8) -> &mut Self {
         self.bytes.push(op::LOOP);
@@ -638,8 +667,12 @@ impl Code {
 
     /// `block` with no result; `br_if(0)` inside it leaves it.
     pub fn begin_block(&mut self) -> &mut Self {
+        self.begin_block_of(BLOCK_VOID)
+    }
+
+    pub fn begin_block_of(&mut self, block_type: u8) -> &mut Self {
         self.bytes.push(op::BLOCK);
-        self.bytes.push(BLOCK_VOID);
+        self.bytes.push(block_type);
         self.depth += 1;
         self
     }
@@ -648,6 +681,25 @@ impl Code {
         self.bytes.push(op::BR_IF);
         leb_u32(&mut self.bytes, label);
         self
+    }
+
+    /// Starts a block function whose parameter `cpu` is null only when the compile worker warms
+    /// it up (`www/jit_compiler.js`): it then goes straight to its end and returns 0. The worker
+    /// calls it so a few thousand times, which makes V8 optimize it after far fewer runs here.
+    /// The way out has to be at the very end (`end_of_warming`), whatever comes in between: V8
+    /// charges a run for the machine code between the function's start and where it returned.
+    pub fn enter_unless_warming(&mut self, cpu: u32) -> &mut Self {
+        self.begin_block()
+            .local_get(cpu)
+            .op(op::I32_EQZ)
+            .hint(false)
+            .br_if(0)
+    }
+
+    /// Ends the function `enter_unless_warming` started, after the `end` of its body, which
+    /// closed that one's `block` instead.
+    pub fn end_of_warming(&mut self) -> &mut Self {
+        self.i64_const(0).op(op::END)
     }
 }
 
@@ -686,13 +738,15 @@ pub(crate) mod import {
     pub const CHAIN_LINK: u32 = 13;
     /// `emit_wasm::compile_dispatch`: tail-calls the block in a table slot, for link cells.
     pub const DISPATCH: u32 = 14;
-    pub const COUNT: usize = 15;
+    /// `helpers::helper_tlb_entry`: the TLB entry an inline probe did not find.
+    pub const TLB_ENTRY: u32 = 15;
+    pub const COUNT: usize = 16;
 }
 
 /// The type of each `import`, by index.
 const IMPORT_TYPES: [u32; import::COUNT] = [
     EXEC_TYPE, LOAD_TYPE, STORE_TYPE, LOAD_TYPE, STORE_TYPE, COND_TYPE, COND_TYPE, STORE_TYPE,
-    COND_TYPE, COND_TYPE, COND_TYPE, COND_TYPE, BLOCK_TYPE, LINK_TYPE, LINK_TYPE,
+    COND_TYPE, COND_TYPE, COND_TYPE, COND_TYPE, BLOCK_TYPE, LINK_TYPE, LINK_TYPE, EXEC_TYPE,
 ];
 
 /// The table slot of each `import`, by index.
@@ -723,6 +777,7 @@ const FUNCTION_TYPES: [(&[u8], &[u8]); 6] = [
     (&[I32, I32], &[I64]),
 ];
 
+const SECTION_CUSTOM: u8 = 0;
 const SECTION_TYPE: u8 = 1;
 const SECTION_IMPORT: u8 = 2;
 const SECTION_FUNCTION: u8 = 3;
@@ -754,6 +809,7 @@ fn section(module: &mut Vec<u8>, id: u8, contents: &[u8]) {
 pub(crate) struct Function<'a> {
     pub type_index: u32,
     pub code: &'a [u8],
+    pub hints: &'a [BranchHint],
     pub i32_locals: u32,
     pub i64_locals: u32,
     pub v128_locals: u32,
@@ -817,6 +873,7 @@ pub(crate) fn table_module_of_type(
     table_module(&[Function {
         type_index: function_type,
         code,
+        hints: &[],
         i32_locals,
         i64_locals,
         v128_locals: 0,
@@ -858,7 +915,13 @@ fn module(functions: &[Function], import_section: &[u8], imported_functions: u32
 
     let mut code_section = Vec::new();
     leb_u32(&mut code_section, functions.len() as u32);
-    for function in functions {
+    let mut hint_section = Vec::new();
+    name(&mut hint_section, "metadata.code.branch_hint");
+    let hinted = functions
+        .iter()
+        .filter(|function| !function.hints.is_empty());
+    leb_u32(&mut hint_section, hinted.count() as u32);
+    for (index, function) in functions.iter().enumerate() {
         let mut body = Vec::new();
         let local_groups = [
             (function.i32_locals, I32),
@@ -874,9 +937,22 @@ fn module(functions: &[Function], import_section: &[u8], imported_functions: u32
             leb_u32(&mut body, *count);
             body.push(*ty);
         }
+        if !function.hints.is_empty() {
+            leb_u32(&mut hint_section, imported_functions + index as u32);
+            leb_u32(&mut hint_section, function.hints.len() as u32);
+            for hint in function.hints {
+                // From the start of the body, the locals' declarations included.
+                leb_u32(&mut hint_section, body.len() as u32 + hint.at);
+                hint_section.extend_from_slice(&[1, hint.likely as u8]);
+            }
+        }
         body.extend_from_slice(function.code);
         leb_u32(&mut code_section, body.len() as u32);
         code_section.extend_from_slice(&body);
+    }
+    if functions.iter().any(|function| !function.hints.is_empty()) {
+        // It belongs right before the code section.
+        section(&mut module, SECTION_CUSTOM, &hint_section);
     }
     section(&mut module, SECTION_CODE, &code_section);
     module
@@ -946,6 +1022,7 @@ mod tests {
         let function = Function {
             type_index: BLOCK_TYPE,
             code,
+            hints: &[],
             i32_locals,
             i64_locals,
             v128_locals: 0,
@@ -1036,6 +1113,7 @@ mod tests {
             .map(|(i, code)| Function {
                 type_index: if i == 1 { LINK_TYPE } else { BLOCK_TYPE },
                 code,
+                hints: &[],
                 i32_locals: i as u32,
                 i64_locals: 0,
                 v128_locals: 0,
@@ -1141,6 +1219,7 @@ mod tests {
         let function = Function {
             type_index: BLOCK_TYPE,
             code: &[op::END],
+            hints: &[],
             i32_locals: 0,
             i64_locals: 0,
             v128_locals: 0,
@@ -1218,12 +1297,38 @@ mod tests {
         let function = Function {
             type_index: BLOCK_TYPE,
             code: &[op::END],
+            hints: &[],
             i32_locals: 0,
             i64_locals: 1,
             v128_locals: 3,
         };
         let module = module_of_functions(&[function], &Calls::Imported([0; import::COUNT]));
         assert!(module.ends_with(&[0x02, 0x01, I64, 0x03, V128, op::END]));
+    }
+
+    #[test]
+    fn branch_hints_go_right_before_the_code_with_offsets_into_the_body() {
+        let mut code = Code::default();
+        code.i32_const(1).hint(true).begin_if(BLOCK_VOID);
+        code.op(op::END).op(op::END);
+        let function = Function {
+            type_index: BLOCK_TYPE,
+            code: &code.bytes,
+            hints: &code.hints,
+            i32_locals: 0,
+            i64_locals: 1,
+            v128_locals: 0,
+        };
+        let module = module_of_functions(&[function], &Calls::Table([0; import::COUNT]));
+        let sections = sections(&module);
+        let position = sections.iter().position(|(id, _)| *id == SECTION_CUSTOM);
+        let hints = position.expect("a hint section");
+        assert_eq!(sections[hints + 1].0, SECTION_CODE);
+        let mut expected = Vec::new();
+        name(&mut expected, "metadata.code.branch_hint");
+        // one function, number 0, one hint: 3 bytes of locals and 2 of i32.const before the if
+        expected.extend_from_slice(&[1, 0, 1, 5, 1, 1]);
+        assert_eq!(sections[hints].1, expected);
     }
 
     #[test]

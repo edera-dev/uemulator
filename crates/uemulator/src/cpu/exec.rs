@@ -1,9 +1,11 @@
 use super::debug::{OP_SYSCALL, OP_SYSRET};
 use super::decode::*;
-use super::exception::{Exception, VECTOR_SEGMENT_NOT_PRESENT, VECTOR_STACK_FAULT};
+use super::exception::{
+    Exception, SoftwareInterrupt, VECTOR_BREAKPOINT, VECTOR_SEGMENT_NOT_PRESENT, VECTOR_STACK_FAULT,
+};
 use super::flags::*;
 use super::mem::AccessKind;
-use super::sys::{CR0_TS, CR4_TSD};
+use super::sys::CR0_TS;
 use super::*;
 
 // Indices into `Cpu::gpr` (architectural register numbers); GPR_RSP and GPR_RSI come from mod.rs.
@@ -45,8 +47,6 @@ const REP_BYTES_PER_SLICE: u64 = 32768;
 /// more cycles in runs of up to `REP_BYTES_PER_SLICE` on an M5 Max, where macOS's `memset` alone
 /// is also slower at 16 KiB than at 4 KiB. x86-64 hosts gain from the runs.
 const FILLS_SPAN_PAGES: bool = !cfg!(all(target_arch = "aarch64", target_vendor = "apple"));
-
-const VECTOR_BREAKPOINT: u8 = 3;
 
 /// The low two bits of a selector are the RPL; the rest (index and TI) identify the descriptor.
 const SELECTOR_RPL_MASK: u16 = 3;
@@ -108,6 +108,7 @@ const GROUP3_DIV: u8 = 6;
 const GROUP5_INC: u8 = 0;
 const GROUP5_DEC: u8 = 1;
 const GROUP5_CALL_NEAR: u8 = 2;
+const GROUP5_CALL_FAR: u8 = 3;
 const GROUP5_JMP_NEAR: u8 = 4;
 const GROUP5_JMP_FAR: u8 = 5;
 const GROUP5_PUSH: u8 = 6;
@@ -1140,6 +1141,56 @@ impl Cpu {
         Ok(elements)
     }
 
+    /// A forward `rep stos` of one repeated byte that is short but not for the JIT's inline loop:
+    /// across a page boundary, or to a page whose translation another one displaced
+    /// (`displaced_hit`). musl's memset is one, and its stack and data share TLB slots, so a shell
+    /// does both by the million. False, with nothing written, when it is over `longest` bytes,
+    /// needs a page walk or a store that is not plain, for `string_iterations` to do from the start.
+    #[cfg(feature = "jit")]
+    pub(crate) fn rep_stos_short(&mut self, i: &Insn, next: u64, longest: u64) -> bool {
+        let size = if i.op & 1 == 0 { 1 } else { i.opsize as u64 };
+        let (count, start) = (self.gpr[GPR_RCX], self.gpr[GPR_RDI]);
+        let value = self.read_gpr(0, size as u8, true);
+        let byte = value as u8;
+        if count == 0
+            || count > longest / size
+            || value != u64::from_le_bytes([byte; 8]) & mask(size as u8)
+            || self.eflags & DF != 0
+            || self.debug.watch_accesses
+        {
+            return false;
+        }
+        let bytes = count * size;
+        let first_bytes = bytes.min(PAGE_SIZE - (start & PAGE_OFFSET_MASK));
+        let Some(first) = self.cached_store_address(start) else {
+            return false;
+        };
+        let second = if first_bytes < bytes {
+            let Some(second) = self.cached_store_address(start.wrapping_add(first_bytes)) else {
+                return false;
+            };
+            Some(second)
+        } else {
+            None
+        };
+        if self.ordered_memory {
+            fence(Ordering::Release);
+        }
+        // SAFETY: a TLB hit for a store is a page of RAM, and neither run leaves its page.
+        unsafe {
+            core::ptr::write_bytes(first as *mut u8, byte, first_bytes as usize);
+            if let Some(second) = second {
+                core::ptr::write_bytes(second as *mut u8, byte, (bytes - first_bytes) as usize);
+            }
+        }
+        self.gpr[GPR_RDI] = start.wrapping_add(bytes);
+        self.gpr[GPR_RCX] = 0;
+        self.icount += count;
+        self.pmu.unretired += count;
+        self.rip = next;
+        true
+    }
+
     /// How many bytes past `dst_linear` (and `src_linear`, for a copy) `rep_bulk` may take in the
     /// same host copy: whole pages, at most `limit` bytes, while both continue at the next host
     /// address (guest-physically contiguous RAM, as the guest kernel's huge pages and fresh
@@ -1194,9 +1245,24 @@ impl Cpu {
         more
     }
 
+    /// Runs a string instruction. Every iteration of a `rep` is a tick of the clock, those before a
+    /// fault or #VMEXIT too, but the performance counters see one instruction.
+    pub(super) fn count_iterations(
+        &mut self,
+        i: &Insn,
+        next: u64,
+        run: impl FnOnce(&mut Self, &Insn, u64, &mut u64) -> ExecResult<()>,
+    ) -> ExecResult<()> {
+        let mut iterations = 0;
+        let result = run(self, i, next, &mut iterations);
+        self.icount += iterations;
+        self.pmu.unretired += iterations;
+        result
+    }
+
     /// movs/stos/lods/cmps/scas with optional rep. State is committed per iteration, so a fault
     /// mid-rep leaves GPR_RSI/GPR_RDI/GPR_RCX consistent with the iterations already done.
-    fn string_op(&mut self, i: &Insn, next: u64) -> ExecResult<()> {
+    fn string_iterations(&mut self, i: &Insn, next: u64, iterations: &mut u64) -> ExecResult<()> {
         let op = i.op as u8;
         let size = if op & 1 == 0 { 1 } else { i.opsize };
         let amask = address_mask(i);
@@ -1214,21 +1280,19 @@ impl Cpu {
         let rep = i.rep != 0;
         let compares = matches!(op, 0xa6 | 0xa7 | 0xae | 0xaf);
         let slice = REP_BYTES_PER_SLICE / size as u64;
-        let mut iterations = 0;
         loop {
             if rep && self.gpr[GPR_RCX] & amask == 0 {
                 break;
             }
             if rep && matches!(op, 0xa4 | 0xa5 | 0xaa | 0xab) && !i.addr32 {
-                let done = self.rep_bulk(i, op, size, slice - iterations)?;
+                let done = self.rep_bulk(i, op, size, slice - *iterations)?;
                 if done > 0 {
-                    iterations += done;
+                    *iterations += done;
                     if self.gpr[GPR_RCX] == 0 {
                         break;
                     }
-                    if iterations >= slice {
-                        self.icount += iterations;
-                        self.pmu.unretired += iterations + 1;
+                    if *iterations >= slice {
+                        self.pmu.unretired += 1;
                         return Ok(());
                     }
                     continue;
@@ -1291,22 +1355,19 @@ impl Cpu {
             }
             let count = self.gpr[GPR_RCX].wrapping_sub(1);
             self.gpr[GPR_RCX] = if i.addr32 { count & DWORD_MASK } else { count };
-            iterations += 1;
+            *iterations += 1;
             if compares {
                 let zf = self.eflags_full() & ZF != 0;
                 if (i.rep == REP_REPE && !zf) || (i.rep == REP_REPNE && zf) {
                     break;
                 }
             }
-            if (iterations >= slice || self.rep_must_pause()) && self.gpr[GPR_RCX] & amask != 0 {
+            if (*iterations >= slice || self.rep_must_pause()) && self.gpr[GPR_RCX] & amask != 0 {
                 // RIP stays on the instruction; the run loop re-executes it after servicing events.
-                self.icount += iterations;
-                self.pmu.unretired += iterations + 1;
+                self.pmu.unretired += 1;
                 return Ok(());
             }
         }
-        self.icount += iterations;
-        self.pmu.unretired += iterations;
         self.rip = next;
         Ok(())
     }
@@ -1425,26 +1486,25 @@ impl Cpu {
         }
     }
 
-    /// 64-bit iretq: pops RIP, CS, RFLAGS, RSP, SS (always all five in 64-bit mode). Only the
-    /// 8-byte operand size is implemented. Every check is made before any state changes, so a
-    /// fault leaves CS, SS, CPL, RSP, RIP and the flags as they were. The SS checks are made
-    /// against the CPL being returned to.
+    /// `iret` in 64-bit mode: pops RIP, CS, RFLAGS, RSP, SS (always all five there). Every check is
+    /// made before any state changes, so a fault leaves CS, SS, CPL, RSP, RIP and the flags as
+    /// they were. The SS checks are made against the CPL being returned to.
     fn iretq(&mut self, i: &Insn) -> ExecResult<()> {
-        const FRAME_CS: u64 = 8;
-        const FRAME_RFLAGS: u64 = 16;
-        const FRAME_RSP: u64 = 24;
-        const FRAME_SS: u64 = 32;
-        if i.opsize != 8 {
-            return Err(Exception::invalid_opcode());
+        // A return from a nested task, and long mode has no task switches (SDM vol. 2, IRET).
+        if self.eflags & NT != 0 {
+            return Err(Exception::general_protection(0));
         }
+        let size = i.opsize;
         let sp = self.gpr[GPR_RSP];
-        let rip = self.read_stack(sp, 8)?;
-        let cs = self.read_stack(sp.wrapping_add(FRAME_CS), 8)? as u16;
-        let new_rflags = self.read_stack(sp.wrapping_add(FRAME_RFLAGS), 8)?;
+        // The frame: rip, cs, rflags, rsp, ss, each of the operand size.
+        let slot = |index: u64| sp.wrapping_add(index * size as u64);
+        let rip = self.read_stack(sp, size)?;
+        let cs = self.read_stack(slot(1), size)? as u16;
+        let new_rflags = self.read_stack(slot(2), size)?;
         let new_cs = self.checked_return_code_seg(cs)?;
         Self::check_compatibility_target(&new_cs, rip)?;
-        let new_rsp = self.read_stack(sp.wrapping_add(FRAME_RSP), 8)?;
-        let ss = self.read_stack(sp.wrapping_add(FRAME_SS), 8)? as u16;
+        let new_rsp = self.read_stack(slot(3), size)?;
+        let ss = self.read_stack(slot(4), size)? as u16;
         let new_cpl = (cs & SELECTOR_RPL_MASK) as u8;
         let new_ss = self.checked_data_seg(SEG_SS, ss, new_cpl)?;
         let mut returning_to = new_cs;
@@ -1460,11 +1520,13 @@ impl Cpu {
         // VIP only change from ring 0. RF is loaded too (popf never loads it): a #DB handler sets
         // it in the frame to step over the instruction breakpoint it returns to.
         let loadable =
-            self.loadable_eflags(old_cpl) | RF | if old_cpl == 0 { VIF | VIP } else { 0 };
+            (self.loadable_eflags(old_cpl) | RF | if old_cpl == 0 { VIF | VIP } else { 0 })
+                & mask(size);
         let current = self.eflags_full();
         self.eflags = ((current & !loadable) | (new_rflags & loadable)) | RESERVED_ONE;
         self.lazy_op = LazyFlagsOp::Eflags;
-        self.gpr[GPR_RSP] = new_rsp;
+        // By the new SS.B in compatibility mode: a 16-bit stack keeps the rest of RSP.
+        self.set_stack_pointer(new_rsp);
         self.rip = rip;
         if new_cpl > old_cpl {
             self.null_inaccessible_data_segments(new_cpl);
@@ -1472,22 +1534,17 @@ impl Cpu {
         Ok(())
     }
 
-    /// Far return (0xca/0xcb) with `imm` extra bytes released after CS. Only the 8-byte operand
-    /// size (REX.W) is implemented. For a return to an outer ring RSP:SS sit above the released
-    /// bytes, and the bytes are released from the new stack as well. Validation comes before any
-    /// state change, as for `iretq`.
+    /// Far return (0xca/0xcb) with `imm` extra bytes released after CS. For a return to an outer
+    /// ring RSP:SS sit above the released bytes, and the bytes are released from the new stack as
+    /// well. Validation comes before any state change, as for `iretq`.
     fn far_return(&mut self, i: &Insn, imm: u64) -> ExecResult<()> {
-        // Frame: rip, cs, `imm` released bytes, then (outer-ring returns only) rsp and ss.
-        // FRAME_RSP and FRAME_SS are offsets from RSP before `imm` is added.
-        const FRAME_CS: u64 = 8;
-        const FRAME_RSP: u64 = 16;
-        const FRAME_SS: u64 = 24;
-        if i.opsize != 8 {
-            return Err(Exception::invalid_opcode());
-        }
+        let size = i.opsize;
+        // Frame: rip, cs, `imm` released bytes, then (outer-ring returns only) rsp and ss, each
+        // but the released bytes of the operand size.
         let sp = self.gpr[GPR_RSP];
-        let rip = self.read_stack(sp, 8)?;
-        let cs = self.read_stack(sp.wrapping_add(FRAME_CS), 8)? as u16;
+        let slot = |index: u64| sp.wrapping_add(index * size as u64);
+        let rip = self.read_stack(sp, size)?;
+        let cs = self.read_stack(slot(1), size)? as u16;
         let new_cs = self.checked_return_code_seg(cs)?;
         Self::check_compatibility_target(&new_cs, rip)?;
         let new_cpl = (cs & SELECTOR_RPL_MASK) as u8;
@@ -1496,16 +1553,16 @@ impl Cpu {
         if new_cpl == self.cpl {
             self.cet.ssp = self.shadow_stack_return(new_cpl, &returning_to, rip, false)?;
             self.seg[SEG_CS] = new_cs;
-            self.gpr[GPR_RSP] = sp.wrapping_add(FRAME_RSP).wrapping_add(imm);
+            self.gpr[GPR_RSP] = slot(2).wrapping_add(imm);
         } else {
-            let new_rsp = self.read_stack(sp.wrapping_add(FRAME_RSP).wrapping_add(imm), 8)?;
-            let ss = self.read_stack(sp.wrapping_add(FRAME_SS).wrapping_add(imm), 8)? as u16;
+            let new_rsp = self.read_stack(slot(2).wrapping_add(imm), size)?;
+            let ss = self.read_stack(slot(3).wrapping_add(imm), size)? as u16;
             let new_ss = self.checked_data_seg(SEG_SS, ss, new_cpl)?;
             self.cet.ssp = self.shadow_stack_return(new_cpl, &returning_to, rip, false)?;
             self.seg[SEG_CS] = new_cs;
             self.seg[SEG_SS] = new_ss;
             self.set_cpl(new_cpl);
-            self.gpr[GPR_RSP] = new_rsp.wrapping_add(imm);
+            self.set_stack_pointer(new_rsp.wrapping_add(imm));
             self.null_inaccessible_data_segments(new_cpl);
         }
         self.rip = rip;
@@ -1852,7 +1909,9 @@ impl Cpu {
                 }
             }
             // movs, cmps, stos, lods, scas
-            0xa4..=0xa7 | 0xaa..=0xaf => return self.string_op(i, next),
+            0xa4..=0xa7 | 0xaa..=0xaf => {
+                return self.count_iterations(i, next, Self::string_iterations);
+            }
             // test al/eax, imm
             0xa8 | 0xa9 => {
                 let size = if op == 0xa8 { 1 } else { osz };
@@ -1948,7 +2007,10 @@ impl Cpu {
             }
             // int3
             0xcc => {
-                self.software_interrupt_start = Some(self.rip);
+                self.software_interrupt = Some(SoftwareInterrupt {
+                    start: self.rip,
+                    int_n: false,
+                });
                 self.rip = next;
                 return Err(Exception::Fault {
                     vector: VECTOR_BREAKPOINT,
@@ -1961,7 +2023,10 @@ impl Cpu {
                 if self.redirect_software_interrupt(i.imm as u8, next)? {
                     return Ok(());
                 }
-                self.software_interrupt_start = Some(self.rip);
+                self.software_interrupt = Some(SoftwareInterrupt {
+                    start: self.rip,
+                    int_n: true,
+                });
                 self.rip = next;
                 return Err(Exception::Fault {
                     vector: i.imm as u8,
@@ -2002,7 +2067,7 @@ impl Cpu {
             // in/out with imm8 port (e4..e7) or DX (ec..ef)
             0xe4..=0xe7 | 0xec..=0xef => return self.port_io(i, next),
             // insb/insw/insd, outsb/outsw/outsd
-            0x6c..=0x6f => return self.string_io(i, next),
+            0x6c..=0x6f => return self.count_iterations(i, next, Self::string_io_iterations),
             // call rel32
             0xe8 => {
                 self.push_return_address(8, next, i.imm != 0)?;
@@ -2085,7 +2150,7 @@ impl Cpu {
             // cld / std
             0xfc => self.eflags &= !DF,
             0xfd => self.eflags |= DF,
-            // group 4/5: inc, dec, call, jmp, push (far call is not implemented in 64-bit mode)
+            // group 4/5: inc, dec, call, jmp, push
             0xfe | 0xff => {
                 let size = if op == 0xfe { 1 } else { osz };
                 let loc = self.modrm_location(i, next)?;
@@ -2106,7 +2171,11 @@ impl Cpu {
                     GROUP5_CALL_NEAR if op == 0xff => {
                         // The target is read before the push so `call [rsp+x]` sees the old GPR_RSP.
                         let target = self.load_operand(loc, 8, i)?;
-                        self.push_return_address(8, next, true)?;
+                        if i.is_call_through_memory() {
+                            self.push_return_address_past_operand(8, next)?;
+                        } else {
+                            self.push_return_address(8, next, true)?;
+                        }
                         self.rip = target;
                         return Ok(());
                     }
@@ -2114,8 +2183,8 @@ impl Cpu {
                         self.rip = self.load_operand(loc, 8, i)?;
                         return Ok(());
                     }
-                    GROUP5_JMP_FAR if op == 0xff => {
-                        // m16:32 even with REX.W: AMD has no m16:64 form of the far jump
+                    GROUP5_CALL_FAR | GROUP5_JMP_FAR if op == 0xff => {
+                        // m16:32 even with REX.W: AMD has no m16:64 form of the far jump or call
                         // (APM 3, JMP (Far)), and the modeled CPU is AMD. A 16-bit operand
                         // size stays m16:16.
                         let mut far = *i;
@@ -2281,9 +2350,7 @@ impl Cpu {
             0x2f5 if i.rep == 0 && i.p66 => self.write_shadow_stack_operand(i, next, true)?,
             // rdtsc
             0x131 => {
-                if self.cr4 & CR4_TSD != 0 && self.cpl != 0 {
-                    return Err(Exception::general_protection(0));
-                }
+                self.time_stamp_check()?;
                 let t = self.tsc();
                 self.set_edx_eax(t);
             }
@@ -8165,10 +8232,8 @@ mod exec_tests {
     }
 
     #[test]
-    fn far_indirect_call_and_odd_group_5_and_4_forms_are_undefined() {
-        // The far indirect jump is implemented (`far_jump_through_memory_*`).
+    fn odd_group_5_and_4_forms_are_undefined() {
         for snippet in [
-            code::CALL_FAR_IND,
             code::GROUP5_REG7,
             code::GROUP4_CALL,
             code::GROUP4_PUSH,
@@ -9819,6 +9884,19 @@ mod exec_tests {
     }
 
     #[test]
+    fn rep_string_iterations_before_a_fault_count_too() {
+        const BEFORE: u64 = 5;
+        let mut pair = Pair::new(code::REP_STOSB_COUNTED);
+        let stop = pair.run_for(1, |h| {
+            h.cpu.gpr[RDI] = UNMAPPED - BEFORE;
+            h.cpu.gpr[RCX] = BEFORE * 2;
+        });
+        assert!(matches!(stop, Stop::Fault { .. }), "{stop:?}");
+        assert_eq!(pair.cpu().gpr[RCX], BEFORE);
+        assert_eq!(pair.cpu().icount, 1 + BEFORE);
+    }
+
+    #[test]
     fn syscall_needs_efer_sce_and_loads_rcx_r11_and_the_kernel_segments() {
         let (_, stop) = run_regs_stop(code::SYSCALL_, &[]);
         assert_eq!(stop, ud(), "EFER.SCE is clear by default");
@@ -11211,6 +11289,33 @@ mod exec_tests {
         }
     }
 
+    /// SS.B decides what of RSP the return writes. Linux's espfix hides the bits a 16-bit stack
+    /// keeps of the kernel's RSP.
+    #[test]
+    fn a_return_to_a_sixteen_bit_stack_writes_sp_only() {
+        const CODE32_DPL3: u64 = 0x00cf_fa00_0000_ffff;
+        const DATA16_DPL3: u64 = 0x0000_f200_0000_ffff;
+        const NEW_ESP: u64 = 0x1234_5678;
+        for kind in BOTH_RETURNS {
+            let mut pair = Pair::new(kind.code());
+            let stop = pair.run_for(1, |h| {
+                enter_cpl(h, 0);
+                h.write_u64(GDT_BASE + SEL_UCODE as u64, CODE32_DPL3);
+                h.write_u64(GDT_BASE + SEL_UDATA as u64, DATA16_DPL3);
+                kind.write_frame(h, SEL_UCODE | 3, SEL_UDATA | 3);
+                let slot = match kind {
+                    ReturnKind::Iretq => 3,
+                    ReturnKind::FarReturn => 2,
+                };
+                h.write_u64(FRAME + slot * 8, NEW_ESP);
+            });
+            assert_eq!(stop, Stop::Limit, "{kind:?}");
+            assert_eq!(pair.cpu().cpl, 3, "{kind:?}");
+            let expected = FRAME & !0xffff | NEW_ESP & 0xffff;
+            assert_eq!(pair.reg(RSP), expected, "{kind:?}");
+        }
+    }
+
     #[test]
     fn return_to_a_32_bit_code_segment_enters_compatibility_mode() {
         for kind in BOTH_RETURNS {
@@ -11474,13 +11579,15 @@ mod exec_tests {
         );
     }
 
-    /// Runs `code`, a far jump through the m16:32 pointer at DATA, and returns the CPU after it.
+    /// Runs `code`, a far jump or call through the m16:32 pointer at DATA, and returns the CPU
+    /// after it.
     #[track_caller]
     fn run_far_jump(code: &[u8], selector: u16, landing: u64) -> Pair {
         let mut pair = Pair::new(code);
         let stop = pair.run_for(1, |h| {
             enter_cpl(h, 0);
             h.cpu.gpr[RSI] = DATA;
+            h.cpu.gpr[RDX] = DATA;
             put_words(h, DATA, &[landing | ((selector as u64) << 32)]);
         });
         assert_eq!(stop, Stop::Limit, "{}", pair.cpu().dump_regs());
@@ -11503,6 +11610,38 @@ mod exec_tests {
         let cpu = pair.cpu();
         assert_eq!(cpu.seg[SEG_CS].sel, SEL_CODE32);
         assert_eq!(cpu.code_mode(), CodeMode::Bits32);
+    }
+
+    #[test]
+    fn far_call_through_memory_in_64_bit_mode_pushes_a_32_bit_frame() {
+        let pair = run_far_jump(code::CALL_FAR_IND, SEL_CONFORMING_DPL0, CODE_BASE + 2);
+        let cpu = pair.cpu();
+        assert_eq!(cpu.rip, CODE_BASE + 2);
+        assert_eq!(cpu.seg[SEG_CS].sel, SEL_CONFORMING_DPL0);
+        assert_eq!(cpu.gpr[RSP], STACK_TOP - 8);
+        let frame = pair.interp.read_u64(STACK_TOP - 8);
+        assert_eq!(frame, (CODE_BASE + 2) | (SEL_KCODE as u64) << 32);
+    }
+
+    /// There is no task switching in long mode, neither through a TSS (type 9 is a 64-bit one) nor
+    /// a task gate.
+    #[test]
+    fn task_switches_are_general_protection_faults_in_long_mode() {
+        const TYPE_TSS_AVAILABLE: u8 = 9;
+        const TYPE_TASK_GATE: u8 = 5;
+        for system_type in [TYPE_TSS_AVAILABLE, TYPE_TASK_GATE] {
+            assert_fault_changes_nothing(
+                code::LJMP_INDIRECT,
+                |h| {
+                    enter_cpl(h, 0);
+                    let descriptor = h.cpu.gdtr.base + SEL_SYSTEM as u64;
+                    h.write(descriptor + 5, &[0x80 | system_type]);
+                    h.cpu.gpr[RSI] = DATA;
+                    put_words(h, DATA, &[CODE_BASE | ((SEL_SYSTEM as u64) << 32)]);
+                },
+                gp(selector_code(SEL_SYSTEM)),
+            );
+        }
     }
 
     #[test]
@@ -11611,6 +11750,18 @@ mod exec_tests {
         assert_eq!(f & RESERVED_ONE, RESERVED_ONE);
     }
 
+    /// SDM vol. 2, IRET: #GP(0) in IA-32e mode.
+    #[test]
+    fn iretq_with_nested_task_set_is_general_protection() {
+        let mut pair = Pair::new(code::IRETQ);
+        let stop = pair.run_for(1, |h| {
+            enter_cpl(h, 0);
+            h.cpu.eflags = RESERVED_ONE | NT;
+            ReturnKind::Iretq.write_frame(h, SEL_KCODE, SEL_KDATA);
+        });
+        assert_eq!(stop, gp(0));
+    }
+
     #[test]
     fn iretq_and_far_return_near_the_top_of_the_address_space_wrap_instead_of_overflowing() {
         // The frame straddles 2^64: the last word is read from linear address 0.
@@ -11667,11 +11818,62 @@ mod exec_tests {
         assert_eq!(pair.reg(RSP), NEW_RSP + 16);
     }
 
+    /// `iret` and `lret` without REX.W, as assemblers write them for 64-bit code too: a frame of
+    /// dwords, or of words with a 66 prefix, and still RSP and SS in every `iret` frame.
     #[test]
-    fn iret_and_far_return_without_rex_w_are_not_implemented() {
-        for snippet in [code::IRETD, code::RETF_32] {
-            let (_, stop) = run_regs_stop(snippet, &[]);
-            assert_eq!(stop, ud(), "{snippet:02x?}");
+    fn iret_and_far_return_without_rex_w_pop_a_narrower_frame() {
+        const LANDING_16: u64 = 0x5678;
+        let frame = |h: &mut Harness, size: usize, words: &[u64]| {
+            h.cpu.gpr[RSP] = FRAME;
+            for (index, word) in words.iter().enumerate() {
+                h.write(FRAME + (index * size) as u64, &word.to_le_bytes()[..size]);
+            }
+        };
+        for (snippet, size) in [(&[0xcf_u8][..], 4_usize), (&[0x66, 0xcf], 2)] {
+            let landing = if size == 4 { LANDING } else { LANDING_16 };
+            let mut pair = Pair::new(snippet);
+            let stop = pair.run_for(1, |h| {
+                enter_cpl(h, 0);
+                let (cs, ss) = ((SEL_UCODE | 3) as u64, (SEL_UDATA | 3) as u64);
+                h.cpu.eflags = RESERVED_ONE | EFLAGS_ID;
+                frame(h, size, &[landing, cs, RFLAGS_IMAGE | IF, 0x7ff0, ss]);
+            });
+            assert_eq!(stop, Stop::Limit, "{snippet:02x?}");
+            assert_eq!(pair.cpu().rip, landing, "{snippet:02x?}");
+            assert_eq!(pair.cpu().cpl, 3, "{snippet:02x?}");
+            assert_eq!(pair.reg(RSP), 0x7ff0, "{snippet:02x?}");
+            assert_eq!(pair.cpu().seg[SEG_SS].sel, SEL_UDATA | 3, "{snippet:02x?}");
+            let flags = pair.cpu().eflags_full();
+            assert_eq!(flags & IF, IF, "{snippet:02x?}");
+            let id = if size == 2 { EFLAGS_ID } else { 0 };
+            assert_eq!(flags & EFLAGS_ID, id, "{snippet:02x?}");
+        }
+        for (snippet, size, outer) in [
+            (&[0xcb_u8][..], 4_usize, false),
+            (&[0xcb], 4, true),
+            (&[0xca, 0x10, 0x00], 4, false),
+            (&[0x66, 0xcb], 2, false),
+        ] {
+            let landing = if size == 4 { LANDING } else { LANDING_16 };
+            let released = if snippet[0] == 0xca { 16 } else { 0 };
+            let mut pair = Pair::new(snippet);
+            let stop = pair.run_for(1, |h| {
+                enter_cpl(h, 0);
+                let (cs, ss) = if outer {
+                    (SEL_UCODE | 3, SEL_UDATA | 3)
+                } else {
+                    (SEL_KCODE, SEL_KDATA)
+                };
+                frame(h, size, &[landing, cs as u64, 0x7ff0, ss as u64]);
+            });
+            assert_eq!(stop, Stop::Limit, "{snippet:02x?}");
+            assert_eq!(pair.cpu().rip, landing, "{snippet:02x?}");
+            let rsp = if outer {
+                0x7ff0
+            } else {
+                FRAME + 2 * size as u64 + released
+            };
+            assert_eq!(pair.reg(RSP), rsp, "{snippet:02x?}");
         }
     }
 
@@ -14962,7 +15164,7 @@ mod exec_tests {
             let stop = pair.run(|h| {
                 enter_cpl(h, cpl);
                 if tsd {
-                    h.cpu.cr4 |= CR4_TSD;
+                    h.cpu.cr4 |= crate::cpu::sys::CR4_TSD;
                 }
             });
             // An allowed rdtsc runs on to the ud2 behind it; a denied one faults itself.
@@ -18096,12 +18298,6 @@ mod code {
     // rex64 retf 16
     // hlt
     pub(super) const RETFQ_IMM: &[u8] = &[0x48, 0xca, 0x10, 0x00, 0xf4];
-    // iretd
-    // hlt
-    pub(super) const IRETD: &[u8] = &[0xcf, 0xf4];
-    // retf
-    // hlt
-    pub(super) const RETF_32: &[u8] = &[0xcb, 0xf4];
     // mov rax, [rbx]
     // hlt
     pub(super) const MOV_RAX_MEM_RBX: &[u8] = &[0x48, 0x8b, 0x03, 0xf4];

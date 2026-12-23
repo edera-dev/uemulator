@@ -561,7 +561,7 @@ The plan 45 guest and harness (`hack/perf/tcg`), on an x86-64 Linux VM (4 cores 
 | cpu-int, aes-128-ctr, chacha20 | the same, plus `helper_set_rotate_flags` | 10-11% |
 | cpu-fp | generated code: about 20 vector instructions per scalar op proving the host-exact domain, and `movsd` loads through general registers into `Cpu` (a failed store forward on the next read) | most |
 | memset, memcpy | one host copy per guest page in `rep_bulk` | about 30% |
-| fork+exec | kernel `rep movs`/`stos` element by element (`string_op`, `mem_write`) | 6% |
+| fork+exec | kernel `rep movs`/`stos` element by element (`string_iterations`, `mem_write`) | 6% |
 
 What was built, in four PRs. Each has differential cases against the interpreter and a mutation check showing they fail without it:
 

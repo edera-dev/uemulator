@@ -1,5 +1,5 @@
 use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
-pub(crate) use super::emit_x64::Addrs;
+pub(crate) use super::emit_x64::{Addrs, Scratch};
 use super::emit_x64::{
     CPU, FRAME, Gen, JUMP_CACHE_SLOT, PAGE_BASE_SLOT, PINNED, PRESERVES_VECTOR_CACHE, TLB_BASE,
     VALID_SLOT, VECTOR_CACHE_FIRST, VECTOR_CACHE_SAVE_SLOT, VECTOR_CACHE_SLOTS, XMM_SIZE,
@@ -14,7 +14,7 @@ use super::x64::*;
 use crate::cpu::decode::Insn;
 use crate::cpu::flags::{ARITH, LazyFlagsOp};
 use crate::cpu::modes::{MXCSR_GUARDED_BITS, MXCSR_HOST_FLOAT};
-use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
+use crate::cpu::{Cpu, TLB_DISPLACED_OFFSET, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
@@ -34,6 +34,8 @@ pub(crate) struct Prologue {
     pub flags: u64,
     /// See `arm_float_stub`.
     pub arm_float: u64,
+    /// See `displaced_probe`, by whether the access stores.
+    pub displaced_probe: [u64; 2],
 }
 
 /// Pushed in this order and popped in reverse. This is the Win64 callee-saved set (RSI/RDI are
@@ -108,6 +110,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     let pinned_call = pinned_call(&mut a);
     let flags = flags_stub(&mut a);
     let arm_float = arm_float_stub(&mut a);
+    let displaced_probe = [false, true].map(|stores| displaced_probe(&mut a, stores));
     a.finish();
     Prologue {
         code: a.code,
@@ -117,7 +120,44 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         pinned_call,
         flags,
         arm_float,
+        displaced_probe,
     }
+}
+
+/// The lookup of `Gen::tlb_entry` in the slot's displaced entry (`TLB_DISPLACED_OFFSET`), for a
+/// probe that missed the data entry; `arch_a64::displaced_probe` is the same. Called with the
+/// slot's byte offset in rsi and in r8 the address of the access's last byte for a load, the tag
+/// it needs for a store. Moves rsi on to the displaced entry and returns ZF set for a hit.
+/// Clobbers r8 only besides.
+///
+/// The hit that makes a swap due (`TLB_DISPLACED_HITS_PER_SWAP`) is a miss: the access then goes
+/// to Rust, whose `Cpu::displaced_hit` counts it and swaps the slot's entries.
+fn displaced_probe(a: &mut Asm, stores: bool) -> u64 {
+    let (slot, page) = (RSI, R8);
+    let hits_left = mem(CPU, offset_of!(Cpu, tlb_displaced_hits_left) as i32);
+    let start = a.here();
+    let (miss, swap) = (a.label(), a.label());
+    a.alu_ri(ADD, slot, TLB_DISPLACED_OFFSET as i32, false);
+    let tag = mem_idx(TLB_BASE, slot, 0, offset_of!(TlbEntry, tag) as i32);
+    if stores {
+        a.cmp_mr(tag, page);
+    } else {
+        // A read ignores the tag's rights bits.
+        a.alu_rm(XOR, page, tag);
+        a.shift_ri(SHR, page, PAGE_SHIFT, true);
+    }
+    a.jcc(NE, miss);
+    a.ld(page, hits_left);
+    a.alu_ri(SUB, page, 1, true);
+    a.jcc(E, swap);
+    a.st(hits_left, page, 8);
+    a.alu_rr(CMP, page, page, false);
+    a.bind(miss);
+    a.ret();
+    a.bind(swap);
+    a.alu_ri(OR, page, 1, false);
+    a.ret();
+    start
 }
 
 /// Puts the guest's arithmetic flags into the host's from the lazy record, for a condition the
@@ -505,6 +545,7 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
         pinned_call: prologue.pinned_call,
         flags: prologue.flags,
         arm_float: prologue.arm_float,
+        displaced_probe: prologue.displaced_probe,
     }
 }
 
@@ -534,6 +575,7 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     symbols.push(addrs.flags);
     symbols.push(addrs.sti);
     symbols.push(addrs.arm_float);
+    symbols.extend(addrs.displaced_probe);
     symbols
 }
 
@@ -558,8 +600,9 @@ pub(crate) fn compile_block(
     _shadow_stack: bool,
     host_float: bool,
     resolve: ResolveTarget,
+    scratch: &mut Scratch,
 ) -> CompiledBlock {
-    let mut generator = Gen::new(addr, addrs, insns);
+    let mut generator = Gen::reusing(addr, addrs, insns, core::mem::take(scratch));
     generator.ordered_memory = ordered;
     generator.host_float = host_float;
     generator.resolve = resolve;
@@ -568,19 +611,21 @@ pub(crate) fn compile_block(
         generator.a.recorder.profile = Some(super::profile::BlockProfile::for_block(insns, rips));
     }
     generator.compile(rips, end_rip);
-    CompiledBlock {
+    let compiled = CompiledBlock {
         #[cfg(jit_profile)]
         profile: generator
             .a
             .recorder
             .finish(&generator.a.code, host_instruction_length),
-        code: generator.a.code,
+        code: core::mem::take(&mut generator.a.code),
         inlined: generator.inlined,
         body_offset: generator.body_offset,
-        links: generator.links,
+        links: core::mem::take(&mut generator.links),
         flag_records_skipped: generator.flag_records_skipped,
-        relocs: generator.a.relocs,
-    }
+        relocs: core::mem::take(&mut generator.a.relocs),
+    };
+    *scratch = generator.into_scratch();
+    compiled
 }
 
 /// `Recorder::finish`'s `measure`. The guest decoder reads the host's instructions as well.

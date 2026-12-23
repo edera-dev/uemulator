@@ -123,7 +123,16 @@ impl Cpu {
         Ok(())
     }
 
-    /// `int n` in virtual-8086 mode with VME: when the TSS redirection bitmap has bit `vector`
+    /// `int n` needs IOPL 3 in virtual-8086 mode. Not checked at delivery, because int3 and into
+    /// arrive there as software interrupts too and are not IOPL-sensitive (SDM vol. 2, INT n).
+    fn check_int_n_iopl(&self) -> ExecResult<bool> {
+        if self.iopl() < USER_CPL {
+            return Err(Exception::general_protection(0));
+        }
+        Ok(false)
+    }
+
+    /// `int n` in virtual-8086 mode, first with VME: when the TSS redirection bitmap has bit `vector`
     /// clear, the interrupt goes through the task's real-mode vector table at linear 0, like an
     /// 8086 `int`, and `Ok(true)` says it is done (with rIP at the handler). Below IOPL 3 the
     /// pushed FLAGS carry VIF as IF and IOPL 3, and VIF instead of IF is cleared. `Ok(false)`: the
@@ -134,8 +143,11 @@ impl Cpu {
         vector: u8,
         next: u64,
     ) -> ExecResult<bool> {
-        if self.eflags & VM == 0 || self.cr4 & CR4_VME == 0 {
+        if self.eflags & VM == 0 {
             return Ok(false);
+        }
+        if self.cr4 & CR4_VME == 0 {
+            return self.check_int_n_iopl();
         }
         let limit = self.tr.limit as u64;
         if limit < TSS32_IO_MAP_BASE_OFFSET + 1 {
@@ -150,7 +162,7 @@ impl Cpu {
         }
         let byte = self.read_sys(self.tr.base.wrapping_add(byte_offset), 1)?;
         if byte & (1 << (vector % 8)) != 0 {
-            return Ok(false);
+            return self.check_int_n_iopl();
         }
         let entry = self.read(vector as u64 * IVT_ENTRY_BYTES, 4)?;
         let flags = self.eflags_full();
@@ -366,19 +378,9 @@ mod tests {
     fn int_with_a_set_bitmap_bit_below_iopl_3_faults() {
         let mut h = v86(&[0xcd, 0x13]);
         with_redirection_bitmap(&mut h, &[0x13]);
-        // Not redirected: the protected-mode path, whose delivery refuses it below IOPL 3.
-        assert_eq!(
-            h.run(10),
-            Stop::Fault {
-                vector: 0x13,
-                error_code: None,
-                software: true
-            }
-        );
-        assert_eq!(
-            crate::cpu::test_support::fault_of(h.cpu.deliver_legacy(0x13, None, true)),
-            (VECTOR_GENERAL_PROTECTION, Some(0))
-        );
+        // Not redirected: the protected-mode path, which int n may not take below IOPL 3.
+        assert_eq!(h.run(10), gp());
+        assert_eq!(h.cpu.rip, 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use super::ahci::function::AhciFunction;
 use super::data_fabric::{self, RootComplex};
-use super::disk_port::JobNotifier;
+use super::disk_port::{CallerJobs, DoorbellCaller, JobNotifier};
 use super::e1000e::function::E1000eFunction;
 use super::fch;
 use super::guestmem::GuestMem;
@@ -21,6 +21,7 @@ use crate::display::InputHandle;
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::snapshot::Snapshot;
+use crate::sync::Arc;
 
 /// Start of the MMIO window, which is the PCI hole in the RAM layout: guest RAM is never mapped
 /// from here up to 4 GiB (`ram::flat_bytes`), and accesses there dispatch to the devices.
@@ -634,6 +635,40 @@ fn collect_messages(function: &mut PciFunction, messages: &mut Vec<InterruptRequ
     }
 }
 
+fn poll_virtio(
+    function: &mut PciFunction,
+    iommu: &mut Option<Iommu>,
+    mem: &mut GuestMem,
+    raise: &mut Vec<u8>,
+    messages: &mut Vec<InterruptRequest>,
+) {
+    let requester = function.devfn as u16;
+    let interrupted = match iommu {
+        Some(iommu) => mem.with_dma(iommu, requester, |mem| function.transport.poll(mem)),
+        None => function.transport.poll(mem),
+    };
+    if interrupted && function.intx_enabled() {
+        raise.push(function.int_line);
+    }
+    collect_messages(function, messages);
+}
+
+fn poll_nvme(
+    function: &mut NvmeFunction,
+    iommu: &mut Option<Iommu>,
+    mem: &mut GuestMem,
+    raise: &mut Vec<u8>,
+    messages: &mut Vec<InterruptRequest>,
+) {
+    let requester = function.devfn() as u16;
+    let line = match iommu {
+        Some(iommu) => mem.with_dma(iommu, requester, |mem| function.poll(mem)),
+        None => function.poll(mem),
+    };
+    raise.extend(line);
+    collect_nvme_messages(function, messages);
+}
+
 impl PciHost {
     /// The storage of the `index`-th virtio-blk function, in slot order (the order `into_disks`
     /// returns them in).
@@ -693,7 +728,7 @@ impl PciHost {
         }
     }
 
-    /// Lets the virtio and NVMe disks run slow requests on worker threads, which call `notifier`
+    /// Lets the disks (but IDE ones) run slow requests on worker threads, which call `notifier`
     /// when `poll_collecting` has one to complete; `None` ends the workers. Not a virtio disk
     /// whose doorbells are deferred: its backend may only be called from the device thread.
     pub fn set_disk_notifier(&mut self, notifier: Option<JobNotifier>) {
@@ -706,6 +741,55 @@ impl PciHost {
                 .controller()
                 .disk_port()
                 .set_notifier(notifier.clone());
+        }
+        if let Some(ahci) = &mut self.ahci {
+            ahci.controller().set_disk_notifier(notifier);
+        }
+    }
+
+    /// For the disks whose doorbells a vCPU rings: the virtio and the NVMe ones. SATA moves a
+    /// command's data in pieces as it walks its PRDT, so it stays in place, as IDE does.
+    pub fn set_doorbell_caller(&mut self, caller: &Arc<DoorbellCaller>) {
+        for function in &mut self.funcs {
+            function.transport.dev.set_doorbell_caller(caller.clone());
+        }
+        for function in &mut self.nvme {
+            let disk = function.controller().disk_port();
+            disk.set_doorbell_caller(caller.clone());
+        }
+    }
+
+    /// What the last doorbell left for its vCPU to run. One doorbell belongs to one disk.
+    pub fn take_caller_jobs(&mut self) -> Option<CallerJobs> {
+        let nvme = &mut self.nvme;
+        self.funcs
+            .iter_mut()
+            .find_map(|function| function.transport.dev.take_caller_jobs())
+            .or_else(|| {
+                nvme.iter_mut()
+                    .find_map(|function| function.controller().disk_port().take_caller_jobs())
+            })
+    }
+
+    /// `poll_collecting` for the disks with finished requests only.
+    pub fn complete_disk_jobs(
+        &mut self,
+        mem: &mut GuestMem,
+        raise: &mut Vec<u8>,
+        messages: &mut Vec<InterruptRequest>,
+    ) {
+        let PciHost {
+            funcs, nvme, iommu, ..
+        } = self;
+        for function in funcs {
+            if function.transport.dev.has_finished_disk_jobs() {
+                poll_virtio(function, iommu, mem, raise, messages);
+            }
+        }
+        for function in nvme {
+            if function.controller().disk_port().collects_finished() {
+                poll_nvme(function, iommu, mem, raise, messages);
+            }
         }
     }
 
@@ -1336,7 +1420,8 @@ impl PciHost {
     }
 
     /// Whether a write to `phys_addr` rings a disk's doorbell, which the write itself serves to the
-    /// end: the data is transferred, the completion posted and the interrupt sent.
+    /// end: the data is transferred, the completion posted and the interrupt sent. That is so of
+    /// every AHCI register; its driver writes four of them per command.
     pub fn serves_doorbell_inline(&self, phys_addr: u64) -> bool {
         self.funcs
             .iter()
@@ -1347,6 +1432,10 @@ impl PciHost {
                 .iter()
                 .find_map(|nvme| nvme.decodes(phys_addr))
                 .is_some_and(Nvme::is_doorbell)
+            || self
+                .ahci
+                .as_ref()
+                .is_some_and(|ahci| ahci.decodes(phys_addr).is_some())
     }
 
     /// None if the EHCI BAR does not decode `phys_addr`.
@@ -1454,18 +1543,16 @@ impl PciHost {
         raise: &mut Vec<u8>,
         messages: &mut Vec<InterruptRequest>,
     ) {
-        let PciHost { funcs, iommu, .. } = self;
-        for f in funcs {
-            let interrupted = match iommu {
-                Some(iommu) => mem.with_dma(iommu, f.devfn as u16, |mem| f.transport.poll(mem)),
-                None => f.transport.poll(mem),
-            };
-            if interrupted && f.intx_enabled() {
-                raise.push(f.int_line);
-            }
-            collect_messages(f, messages);
+        let PciHost {
+            funcs, ahci, iommu, ..
+        } = self;
+        for function in funcs {
+            poll_virtio(function, iommu, mem, raise, messages);
         }
         for function in &mut self.nvme {
+            poll_nvme(function, iommu, mem, raise, messages);
+        }
+        if let Some(function) = ahci {
             let line = match iommu {
                 Some(iommu) => {
                     mem.with_dma(iommu, function.devfn() as u16, |mem| function.poll(mem))
@@ -1473,7 +1560,6 @@ impl PciHost {
                 None => function.poll(mem),
             };
             raise.extend(line);
-            collect_nvme_messages(function, messages);
         }
         for function in &mut self.e1000e {
             let line = match iommu {

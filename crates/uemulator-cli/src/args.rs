@@ -743,11 +743,6 @@ pub struct RuntimeArgs {
     /// guest then writes its disks and the file no longer matches them
     #[arg(long, value_name = "FILE")]
     pub resume_from: Option<std::path::PathBuf>,
-    /// Set by `quick boot`, which puts a checkpoint's disks and nvram back itself before it
-    /// looks at the disk to choose between the installer and the install: the run must not
-    /// copy them a second time.
-    #[arg(skip)]
-    pub checkpoint_files_restored: bool,
     /// Set by `quick bootstrap` for its installer run: the console sink feeds it, and it records
     /// whether the installer's completion marker showed up. The run goes on regardless; the run
     /// loop reads it after the reset to choose between booting the disk and an error.

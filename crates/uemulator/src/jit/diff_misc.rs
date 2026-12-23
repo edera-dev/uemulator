@@ -282,6 +282,218 @@ fn x87_basic_arithmetic_through_the_helper() {
     ]);
 }
 
+/// `Cpu::x87_common` (the JIT's helper) against `Cpu::x87` (the interpreter): the forms it takes,
+/// on the values and in the states it takes and on those it must leave alone.
+mod x87_common {
+    use super::*;
+
+    const FCW_DEFAULT: u16 = 0x037f;
+    const FCW_DOUBLE_PRECISION: u16 = 0x027f;
+    const FCW_ROUND_UP: u16 = 0x0b7f;
+    const FCW_INVALID_UNMASKED: u16 = 0x037e;
+    const FCW_ALL_UNMASKED: u16 = 0x0340;
+    const FSW_TOP_SHIFT: u32 = 11;
+    const FSW_C1: u16 = 1 << 9;
+    const FSW_PENDING: u16 = 1 << 7 | 1;
+    const ALL_IN_USE: u16 = 0xff;
+    const CR0_TS: u64 = 1 << 3;
+    const HLT: u8 = 0xf4;
+    const MODRM_REGISTER: u8 = 0xc0;
+    /// `[rbx]`, and `[rbx + disp8]`.
+    const MODRM_RBX: u8 = 0x03;
+    const MODRM_RBX_DISP8: u8 = 0x43;
+
+    /// 1, 3 (of the other sign), 0.1 to 64 bits, all ones, -0, 0, the smallest and largest
+    /// normal numbers, a denormal, infinity, a QNaN, an SNaN and an unnormal.
+    const VALUES: [(u16, u64); 13] = [
+        (0x3fff, 1 << 63),
+        (0xc000, 0xc000_0000_0000_0000),
+        (0x3ffb, 0xcccc_cccc_cccc_cccd),
+        (0x3fbf, u64::MAX),
+        (0x8000, 0),
+        (0, 0),
+        (1, 1 << 63),
+        (0x7ffe, u64::MAX),
+        (0, 0x1234),
+        (0xffff, 1 << 63),
+        (0x7fff, 0xc000_0000_0000_0001),
+        (0x7fff, 0x8000_0000_0000_0001),
+        (0x4000, 0x1234),
+    ];
+
+    /// `(fcw, status besides TOP, top, tags in use)`.
+    const STATES: [(u16, u16, u16, u16); 9] = [
+        (FCW_DEFAULT, FSW_C1, 0, 0),
+        (FCW_DEFAULT, 0, 6, 0b1100_0000),
+        (FCW_DEFAULT, FSW_C1, 3, ALL_IN_USE),
+        (FCW_DEFAULT, 0, 7, 0b0000_0001),
+        (FCW_DOUBLE_PRECISION, 0, 6, 0b1100_0000),
+        (FCW_ROUND_UP, 0, 6, 0b1100_0000),
+        (FCW_INVALID_UNMASKED, 0, 6, 0b1100_0000),
+        (FCW_ALL_UNMASKED, 0, 3, ALL_IN_USE),
+        (FCW_DEFAULT, FSW_PENDING, 6, 0b1100_0000),
+    ];
+
+    fn stack(harness: &mut Harness, state: (u16, u16, u16, u16), first: usize, second: usize) {
+        let (fcw, status, top, tags) = state;
+        harness.cpu.fcw = fcw;
+        harness.cpu.fsw = status | top << FSW_TOP_SHIFT;
+        harness.cpu.ftw = tags;
+        for register in 0..harness.cpu.st.len() {
+            let (sign_exponent, significand) = VALUES[if register == top as usize {
+                first
+            } else {
+                second
+            }];
+            harness.cpu.st[register][..8].copy_from_slice(&significand.to_le_bytes());
+            harness.cpu.st[register][8..].copy_from_slice(&sign_exponent.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn sums_and_products_match_the_interpreter() {
+        for op in [0xd8, 0xdc, 0xde] {
+            for group in [0, 1, 4, 5] {
+                for sti in [0, 1] {
+                    let code = [op, MODRM_REGISTER | group << 3 | sti, HLT];
+                    // The three opcodes share everything but where the operands and the result go.
+                    let pairs = if (op, sti) == (0xde, 1) {
+                        VALUES.len() * VALUES.len()
+                    } else {
+                        0
+                    };
+                    for pair in 0..pairs {
+                        let (first, second) = (pair / VALUES.len(), pair % VALUES.len());
+                        assert_jit_matches_interpreter(&code, |harness| {
+                            stack(harness, STATES[1], first, second);
+                        });
+                    }
+                    for state in STATES {
+                        assert_jit_matches_interpreter(&code, |harness| {
+                            stack(harness, state, 2, 1);
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// What musl makes of a small number: fild dword [rbx]; fild qword [rbx]; fmulp;
+    /// fstp qword [rbx]. The tests above pass as well if `x87_common` takes nothing.
+    #[cfg(feature = "jit")]
+    #[test]
+    fn the_common_forms_take_the_short_path() {
+        let forms: [&[u8]; 6] = [
+            &[0xdb, 0x03],
+            &[0xdf, 0x2b],
+            &[0xde, 0xc9],
+            &[0xdd, 0x1b],
+            &[0xdb, 0x2b],
+            &[0xdb, 0x3b],
+        ];
+        for bytes in forms {
+            for (state, taken) in [(STATES[1], true), (STATES[4], false), (STATES[8], false)] {
+                let mut harness = Harness::new(bytes);
+                stack(&mut harness, state, 2, 1);
+                harness.cpu.gpr[RBX] = SCRATCH;
+                let insn = crate::cpu::decode::decode(bytes).expect("decodes");
+                let next = CODE_BASE + bytes.len() as u64;
+                let outcome = harness.cpu.x87_common(&insn, next);
+                assert_eq!(outcome.is_some(), taken, "{bytes:02x?} {state:x?}");
+                assert_eq!(harness.cpu.rip == next, taken, "{bytes:02x?} {state:x?}");
+            }
+        }
+    }
+
+    #[test]
+    fn loads_and_stores_match_the_interpreter() {
+        const LOADS: [(u8, u8); 6] = [
+            (0xd9, 0),
+            (0xdd, 0),
+            (0xdb, 0),
+            (0xdb, 5),
+            (0xdf, 0),
+            (0xdf, 5),
+        ];
+        const STORES: [(u8, u8); 5] = [(0xd9, 2), (0xd9, 3), (0xdd, 2), (0xdd, 3), (0xdb, 7)];
+        let singles = [
+            0.0f32,
+            -1.5,
+            1e-42,
+            f32::MAX,
+            f32::INFINITY,
+            f32::from_bits(0x7f80_0001),
+        ];
+        let doubles = [
+            0.0f64,
+            0.1,
+            -4e-320,
+            f64::MAX,
+            f64::NAN,
+            f64::from_bits(0x7ff0 << 48 | 1),
+        ];
+        for (op, group) in LOADS {
+            let code = [op, MODRM_RBX | group << 3, HLT];
+            for state in STATES {
+                for index in 0..singles.len() {
+                    assert_jit_matches_interpreter(&code, |harness| {
+                        stack(harness, state, 0, 1);
+                        harness.cpu.gpr[RBX] = SCRATCH;
+                        let mut operand = [0x91u8; 16];
+                        if op == 0xd9 {
+                            operand[..4].copy_from_slice(&singles[index].to_le_bytes());
+                        } else {
+                            operand[..8].copy_from_slice(&doubles[index].to_le_bytes());
+                        }
+                        harness.write(SCRATCH, &operand);
+                    });
+                }
+            }
+        }
+        for (op, group) in STORES {
+            let code = [op, MODRM_RBX | group << 3, HLT];
+            for state in STATES {
+                for value in 0..VALUES.len() {
+                    assert_jit_matches_interpreter(&code, |harness| {
+                        stack(harness, state, value, 1);
+                        harness.cpu.gpr[RBX] = SCRATCH;
+                    });
+                }
+            }
+        }
+    }
+
+    /// Operands across a page, off alignment, through FS, with a 67 prefix and not mapped, and
+    /// #NM.
+    #[test]
+    fn addressing_and_faults_match_the_interpreter() {
+        const UNMAPPED: u64 = 0x7000_0000_0000;
+        const FS_PREFIX: u8 = 0x64;
+        const ADDRESS_SIZE_PREFIX: u8 = 0x67;
+        for (op, group) in [(0xdd, 0), (0xdb, 5), (0xdf, 5), (0xdd, 3), (0xdb, 7)] {
+            for prefix in [None, Some(FS_PREFIX), Some(ADDRESS_SIZE_PREFIX)] {
+                let mut code: Vec<u8> = prefix.into_iter().collect();
+                code.extend([op, MODRM_RBX_DISP8 | group << 3, 8, HLT]);
+                for (base, cr0) in [
+                    (SCRATCH, 0),
+                    (SCRATCH + 3, 0),
+                    (SCRATCH + 0xff2, 0),
+                    (UNMAPPED, 0),
+                    (1 << 63, 0),
+                    (SCRATCH, CR0_TS),
+                ] {
+                    assert_jit_matches_interpreter(&code, |harness| {
+                        stack(harness, STATES[1], 2, 1);
+                        harness.cpu.gpr[RBX] = base;
+                        harness.cpu.cr0 |= cr0;
+                        harness.cpu.seg[crate::cpu::SEG_FS].base = 0x100;
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn x87_control_and_status_words() {
     // fninit; fnstcw word ptr [rbx]; fnstsw ax; fld1; fnstsw word ptr [rbx + 2]; hlt
@@ -455,6 +667,55 @@ fn a_user_page_cached_under_stac_faults_after_clac_or_popf_in_the_same_block() {
         smap_kernel_setup,
         Stop::Halted,
     );
+}
+
+/// Accesses after a clac, inside the range one probe checked before it. The clac goes to the
+/// interpreter, which empties the TLB of user pages, and comes back to a block that must forget
+/// that probe. The access through rdi fills the TLB, or the shared probe would miss and there
+/// would be nothing to forget.
+#[test]
+fn clac_ends_what_a_shared_probe_established() {
+    const WRITE: u32 = 1 << 1;
+    for (code, access) in [
+        // stac; mov rdi,rsi; mov r8,[rdi]; mov rax,[rsi]; mov rdx,[rsi+8]; mov rcx,[rsi+16];
+        // clac; mov rbx,[rsi+8]; hlt
+        (
+            &[
+                0x0f, 0x01, 0xcb, 0x48, 0x89, 0xf7, 0x4c, 0x8b, 0x07, 0x48, 0x8b, 0x06, 0x48, 0x8b,
+                0x56, 0x08, 0x48, 0x8b, 0x4e, 0x10, 0x0f, 0x01, 0xca, 0x48, 0x8b, 0x5e, 0x08, 0xf4,
+            ][..],
+            0,
+        ),
+        // stac; mov rdi,rsi; mov [rdi],r8; mov [rsi],rax; mov [rsi+8],rdx; mov [rsi+16],rcx;
+        // clac; mov [rsi+8],rbx; hlt
+        (
+            &[
+                0x0f, 0x01, 0xcb, 0x48, 0x89, 0xf7, 0x4c, 0x89, 0x07, 0x48, 0x89, 0x06, 0x48, 0x89,
+                0x56, 0x08, 0x48, 0x89, 0x4e, 0x10, 0x0f, 0x01, 0xca, 0x48, 0x89, 0x5e, 0x08, 0xf4,
+            ],
+            WRITE,
+        ),
+        // stac; lea rdi,[rsp-8]; mov [rdi],r8; mov [rsp-8],rax; mov [rsp-16],rcx; mov [rsp-24],rdx;
+        // clac; push rbx; push rcx; hlt
+        (
+            &[
+                0x0f, 0x01, 0xcb, 0x48, 0x8d, 0x7c, 0x24, 0xf8, 0x4c, 0x89, 0x07, 0x48, 0x89, 0x44,
+                0x24, 0xf8, 0x48, 0x89, 0x4c, 0x24, 0xf0, 0x48, 0x89, 0x54, 0x24, 0xe8, 0x0f, 0x01,
+                0xca, 0x53, 0x51, 0xf4,
+            ],
+            WRITE,
+        ),
+    ] {
+        check_stop_with(
+            code,
+            smap_kernel_setup,
+            Stop::Fault {
+                vector: 14,
+                error_code: Some(1 | access),
+                software: false,
+            },
+        );
+    }
 }
 
 #[test]

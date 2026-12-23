@@ -6,6 +6,8 @@ use super::{
 use crate::machine::ExitReason;
 
 pub(crate) const VECTOR_DIVIDE_ERROR: u8 = 0;
+pub(crate) const VECTOR_BREAKPOINT: u8 = 3;
+pub(crate) const VECTOR_OVERFLOW: u8 = 4;
 pub(crate) const VECTOR_INVALID_OPCODE: u8 = 6;
 pub(crate) const VECTOR_DEVICE_NOT_AVAILABLE: u8 = 7;
 pub(crate) const VECTOR_DOUBLE_FAULT: u8 = 8;
@@ -16,10 +18,23 @@ pub(crate) const VECTOR_GENERAL_PROTECTION: u8 = 13;
 pub(crate) const VECTOR_PAGE_FAULT: u8 = 14;
 pub(crate) const VECTOR_MACHINE_CHECK: u8 = 18;
 
+/// An instruction that raises its own vector (`Cpu::software_interrupt`).
+#[derive(Clone, Copy)]
+pub(crate) struct SoftwareInterrupt {
+    /// Where it starts: `rip` is already past it.
+    pub start: u64,
+    /// `int n`, rather than `int3` or `into`. SVM takes those two for exceptions, and `int 3`
+    /// (CD 03) not.
+    pub int_n: bool,
+}
+
 /// Long-mode IDT entries are 16 bytes.
 const IDT_ENTRY_BYTES: u64 = 16;
 /// Error codes for faults caused by an IDT entry are `vector * 8` with this bit (IDT) set.
 const IDT_ERROR_CODE_FLAG: u32 = 2;
+/// EXT: the fault came up while delivering an event that no `int n`, `int3` or `into` asked for
+/// (SDM vol. 2, INT n, whose pseudocode has EXT in every error code of its #GP, #SS, #NP and #TS).
+const EXTERNAL_ERROR_CODE_FLAG: u32 = 1;
 /// Clears the RPL bits of a selector, leaving index and table indicator, which is the form that
 /// segment-related error codes use.
 const SELECTOR_ERROR_CODE_MASK: u16 = 0xfffc;
@@ -65,9 +80,16 @@ pub(crate) enum Exception {
     },
     /// Not a guest exception: ends the run loop with this reason.
     Exit(ExitReason),
-    /// An SVM #VMEXIT already switched the CPU back to the host: the instruction that raised it is
-    /// fully accounted for and nothing is delivered.
-    Vmexit,
+    /// The guest's instruction or memory access ends in an SVM #VMEXIT. The CPU still has the
+    /// guest's state, so that whoever passes this on can take back what the instruction did so
+    /// far, as for a fault: `Cpu::vmexit` runs once nobody has anything left to take back
+    /// (`Cpu::after_step`, `Cpu::deliver_until_handled`).
+    Vmexit {
+        code: u64,
+        info1: u64,
+        info2: u64,
+        next_rip: u64,
+    },
     /// A locked read-modify-write lost its compare-and-swap to another vCPU, or its operand needs
     /// the other vCPUs stopped. `Cpu::exec` catches it, puts the registers back and runs the
     /// instruction again; it never reaches the run loop.
@@ -158,14 +180,6 @@ impl Cpu {
         error_code: Option<u32>,
         software: bool,
     ) -> Option<ExitReason> {
-        // A fault-class exception pushes RF set, so the instruction it returns to does not hit
-        // its instruction breakpoint a second time (SDM 18.3.1.1; KVM's `inject_pending_event`
-        // does the same for what it injects). #DB is not one: an instruction breakpoint leaves RF
-        // to the handler.
-        if !software && sets_resume_flag(vector) {
-            self.materialize_lazy_flags();
-            self.eflags |= RF;
-        }
         if self.pmu.precise {
             let source = self.pmu_event_delivering();
             let exit = self.deliver_chain(vector, error_code, software, !software);
@@ -194,33 +208,90 @@ impl Cpu {
         software: bool,
         first_is_exception: bool,
     ) -> Option<ExitReason> {
+        // Generated code's popf may just have cleared AC, and an interrupt or NMI is delivered
+        // before the next `dispatch_step`: with a stale entry its frame could go to a user page.
+        self.forget_ac_translations();
+        let exit = self.deliver_until_handled(vector, error_code, software, first_is_exception);
+        if matches!(exit, Some(ExitReason::TripleFault)) && self.svm_shutdown_exit() {
+            return None;
+        }
+        exit
+    }
+
+    fn deliver_until_handled(
+        &mut self,
+        vector: u8,
+        error_code: Option<u32>,
+        software: bool,
+        first_is_exception: bool,
+    ) -> Option<ExitReason> {
         let (mut vector, mut error_code, mut software) = (vector, error_code, software);
         // Taken unconditionally so a value left by an instruction whose fault was never
         // delivered cannot rewind a later delivery.
-        let software_interrupt_start = self.software_interrupt_start.take();
+        // `vmrun` injects `int3` and `into` as exceptions.
+        let breakpoint_or_overflow = matches!(vector, VECTOR_BREAKPOINT | VECTOR_OVERFLOW);
+        let software_interrupt = self
+            .software_interrupt
+            .take()
+            .filter(|_| software || (first_is_exception && breakpoint_or_overflow));
         let mut class = if first_is_exception {
             fault_class(vector)
         } else {
             FaultClass::Benign
         };
+        // For a hypervisor. `int3` and `into` are exceptions there, `int n` is not (APM Vol. 2
+        // 15.7.2).
+        let int_n = software && software_interrupt.is_none_or(|interrupt| interrupt.int_n);
+        let mut kind = if int_n {
+            super::svm::EVENT_TYPE_SOFTWARE
+        } else if vector == super::NMI_VECTOR {
+            // No exception uses vector 2, so a hardware event there is an NMI.
+            super::svm::EVENT_TYPE_NMI
+        } else if software || first_is_exception {
+            super::svm::EVENT_TYPE_EXCEPTION
+        } else {
+            super::svm::EVENT_TYPE_INTERRUPT
+        };
         for _ in 0..MAX_DELIVERY_ATTEMPTS {
-            match self.deliver(vector, error_code, software) {
-                Ok(()) => return None,
+            self.svm_note_guest_cr2();
+            // A fault-class exception pushes RF set, so the instruction it returns to does not hit
+            // its instruction breakpoint a second time (SDM 18.3.1.1; KVM's `inject_pending_event`
+            // does the same for what it injects). #DB is not one: an instruction breakpoint leaves
+            // RF to the handler.
+            let sets_rf = kind == super::svm::EVENT_TYPE_EXCEPTION
+                && sets_resume_flag(vector)
+                && self.eflags & RF == 0;
+            if sets_rf {
+                self.materialize_lazy_flags();
+                self.eflags |= RF;
+            }
+            let result = self.deliver(vector, error_code, software);
+            // Only the frame's: a #DF that follows, and a hypervisor, see the program's.
+            if sets_rf && result.is_err() {
+                self.eflags &= !RF;
+            }
+            // Whatever comes instead of the handler finds the CPU on the `int` instruction.
+            if result.is_err()
+                && let Some(SoftwareInterrupt { start, .. }) = software_interrupt
+            {
+                self.rip = start;
+            }
+            // An exit during the delivery reports the event to the hypervisor, which injects it
+            // again.
+            match result {
+                Ok(()) => {
+                    self.interrupt_shadow = false;
+                    return None;
+                }
                 Err(Exception::Exit(reason)) => return Some(reason),
-                // a nested-paging fault while delivering switched to the host already; the event
-                // being delivered is reported to the hypervisor so it can inject it again
                 Err(Exception::AtomicRetry) => unreachable!("exec retries locked instructions"),
-                Err(Exception::Vmexit) => {
-                    // No exception uses vector 2, so a hardware event there is an NMI.
-                    let kind = if software {
-                        super::svm::EVENT_TYPE_SOFTWARE
-                    } else if vector == super::NMI_VECTOR {
-                        super::svm::EVENT_TYPE_NMI
-                    } else if class != FaultClass::Benign || first_is_exception {
-                        super::svm::EVENT_TYPE_EXCEPTION
-                    } else {
-                        super::svm::EVENT_TYPE_INTERRUPT
-                    };
+                Err(Exception::Vmexit {
+                    code,
+                    info1,
+                    info2,
+                    next_rip,
+                }) => {
+                    self.vmexit(code, info1, info2, next_rip);
                     self.svm_event_in_flight(vector, error_code, kind);
                     return None;
                 }
@@ -229,18 +300,27 @@ impl Cpu {
                     error_code: nested_error,
                     ..
                 }) => {
+                    let nested_error =
+                        Self::nested_error_code(nested_vector, nested_error, software);
+                    // The hypervisor sees the second exception before the two become a double
+                    // fault or a shutdown.
+                    if self.svm_exception_exit(nested_vector, nested_error, false) {
+                        self.svm_event_in_flight(vector, error_code, kind);
+                        return None;
+                    }
                     if vector == VECTOR_DOUBLE_FAULT {
                         return Some(ExitReason::TripleFault);
                     }
-                    if software && let Some(start) = software_interrupt_start {
-                        self.rip = start;
-                    }
                     software = false;
+                    kind = super::svm::EVENT_TYPE_EXCEPTION;
                     let nested_class = fault_class(nested_vector);
                     if escalates_to_double_fault(class, nested_class) {
                         vector = VECTOR_DOUBLE_FAULT;
                         error_code = Some(0);
                         class = FaultClass::Benign;
+                        if self.svm_exception_exit(vector, error_code, false) {
+                            return None;
+                        }
                     } else {
                         vector = nested_vector;
                         error_code = nested_error;
@@ -250,6 +330,21 @@ impl Cpu {
             }
         }
         Some(ExitReason::TripleFault)
+    }
+
+    /// The error code of a fault that delivering an event raised; `software` as for `deliver`.
+    fn nested_error_code(vector: u8, error_code: Option<u32>, software: bool) -> Option<u32> {
+        let has_ext = matches!(
+            vector,
+            VECTOR_INVALID_TSS
+                | VECTOR_SEGMENT_NOT_PRESENT
+                | VECTOR_STACK_FAULT
+                | VECTOR_GENERAL_PROTECTION
+        );
+        if software || !has_ext {
+            return error_code;
+        }
+        error_code.map(|code| code | EXTERNAL_ERROR_CODE_FLAG)
     }
 
     /// 64-bit-mode interrupt/trap gate delivery. Nothing is committed (RSP, CS, SS, RIP, flags)
@@ -444,7 +539,6 @@ impl Cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cpu::TLB_HALF_BYTES;
     use crate::cpu::test_support::*;
     use crate::testkit::{HLT, Harness, STACK_TOP};
 
@@ -503,6 +597,56 @@ mod tests {
         ] {
             let upper = flags | PTE_U;
             tables.map(&mut h.cpu, page, page, &[upper, upper, upper, flags]);
+        }
+    }
+
+    /// SDM vol. 3, 4.6.1 and APM vol. 2, 5.6.6: AC lets the kernel's own accesses to user pages
+    /// through, not the processor's to the tables, nor its pushes from ring 3.
+    #[test]
+    fn ac_does_not_lift_smap_for_the_processors_own_accesses() {
+        const VECTOR: u8 = 0x20;
+        const DENIED_READ: u32 = PF_P;
+        const DENIED_WRITE: u32 = PF_P | PF_W;
+        let stack_page = RSP0 - PAGE;
+        for from_user in [true, false] {
+            for cached in [false, true] {
+                for (user_page, denied) in [
+                    (IDT_BASE, Some(DENIED_READ)),
+                    (GDT_BASE, Some(DENIED_READ)),
+                    (TSS_BASE, from_user.then_some(DENIED_READ)),
+                    (stack_page, from_user.then_some(DENIED_WRITE)),
+                ] {
+                    let mut h = if from_user { user_base() } else { base() };
+                    let mut tables = PageTables::new(&mut h.cpu);
+                    for page in [IDT_BASE, GDT_BASE, TSS_BASE, stack_page] {
+                        let leaf =
+                            SUPERVISOR_ONLY_FLAGS | if page == user_page { PTE_U } else { 0 };
+                        let upper = SUPERVISOR_ONLY_FLAGS | PTE_U;
+                        tables.map(&mut h.cpu, page, page, &[upper, upper, upper, leaf]);
+                    }
+                    h.cpu.cr4 |= crate::cpu::sys::CR4_SMAP;
+                    h.cpu.eflags |= AC;
+                    if !from_user {
+                        h.cpu.gpr[GPR_RSP] = RSP0;
+                    }
+                    if cached {
+                        let cpl = h.cpu.cpl;
+                        h.cpu.set_cpl(0);
+                        let value = h.cpu.read(user_page, 8).unwrap();
+                        h.cpu.write(user_page, 8, value).unwrap();
+                        h.cpu.set_cpl(cpl);
+                    }
+                    let result = h.cpu.deliver(VECTOR, None, false);
+                    let case = format!("{user_page:#x}, ring 3 {from_user}, cached {cached}");
+                    match denied {
+                        Some(code) => {
+                            assert_eq!(fault_of(result), (VECTOR_PAGE_FAULT, Some(code)), "{case}");
+                            assert_eq!(h.cpu.cr2 & !(PAGE - 1), user_page, "{case}");
+                        }
+                        None => result.expect(&case),
+                    }
+                }
+            }
         }
     }
 
@@ -870,7 +1014,6 @@ mod tests {
         #[test]
         fn a_fault_pushes_rf_set_and_traps_and_interrupts_push_it_as_it_was() {
             const VECTOR_DEBUG: u8 = 1;
-            const VECTOR_BREAKPOINT: u8 = 3;
             for (vector, error_code, software, rf) in [
                 (VECTOR_GENERAL_PROTECTION, Some(0), false, RF),
                 (VECTOR_PAGE_FAULT, Some(0), false, RF),
@@ -1399,10 +1542,9 @@ mod tests {
         #[test]
         fn privilege_change_switches_the_tlb_half() {
             let mut h = user_base();
-            let user_half = h.cpu.tlb.as_ptr() as u64 + TLB_HALF_BYTES as u64;
-            assert_eq!(h.cpu.tlb_active_base, user_half);
+            assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb_half_base(true));
             h.cpu.deliver_event(0x20, None, false);
-            assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb.as_ptr() as u64);
+            assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb_half_base(false));
         }
 
         #[test]
@@ -1484,10 +1626,7 @@ mod tests {
                 "SS is not replaced without a stack switch"
             );
             assert_eq!(h.cpu.seg[SEG_CS].sel, CONFORMING_CS_DPL0 | 3);
-            assert_eq!(
-                h.cpu.tlb_active_base,
-                h.cpu.tlb.as_ptr() as u64 + TLB_HALF_BYTES as u64
-            );
+            assert_eq!(h.cpu.tlb_active_base, h.cpu.tlb_half_base(true));
         }
 
         #[test]
@@ -1927,12 +2066,51 @@ mod tests {
         fn benign_exceptions_are_followed_serially_by_whatever_faults() {
             for first in [1u8, 3, 4, 6, 7, 9, 16, 32, 128, 255] {
                 for how in ALL_BREAKS {
-                    check_pair(
-                        first,
-                        how,
-                        nested_vector(how),
-                        nested_error_code(how, first),
+                    let nested = nested_vector(how);
+                    let ext = (nested != VECTOR_PAGE_FAULT) as u32;
+                    check_pair(first, how, nested, nested_error_code(how, first) | ext);
+                }
+            }
+        }
+
+        /// The fault returns to the interrupted instruction or the `int n`, which must not hit its
+        /// instruction breakpoint again. The other frames have the RF of the program: a #DF is an
+        /// abort, and an interrupt is no fault even with the vector of one (SDM 18.3.1.1).
+        #[test]
+        fn only_a_faults_own_frame_has_rf_set() {
+            const INTERRUPT: u8 = 0x20;
+            for guest_rf in [0, RF] {
+                let pushed = |h: &mut Harness, vector: u8, hardware: bool, error_code: bool| {
+                    h.cpu.eflags |= guest_rf;
+                    let result = if hardware {
+                        h.cpu.deliver_hardware_interrupt(vector)
+                    } else {
+                        let software = vector == INTERRUPT;
+                        let code = (!software).then_some(0);
+                        h.cpu.deliver_event(vector, code, software)
+                    };
+                    assert!(result.is_none(), "{result:?}");
+                    read_frame(h, h.cpu.gpr[GPR_RSP], error_code).rflags & RF
+                };
+                for hardware in [false, true] {
+                    assert_eq!(pushed(&mut base(), INTERRUPT, hardware, false), guest_rf);
+                }
+                assert_eq!(
+                    pushed(&mut base(), VECTOR_GENERAL_PROTECTION, true, false),
+                    guest_rf
+                );
+                for how in ALL_BREAKS {
+                    for hardware in [false, true] {
+                        let mut h = broken(INTERRUPT, how);
+                        assert_eq!(pushed(&mut h, INTERRUPT, hardware, true), RF, "{how:?}");
+                    }
+                    let mut h = broken(VECTOR_PAGE_FAULT, how);
+                    assert_eq!(
+                        pushed(&mut h, VECTOR_PAGE_FAULT, false, true),
+                        guest_rf,
+                        "{how:?}"
                     );
+                    assert_eq!(h.cpu.rip, handler_for(VECTOR_DOUBLE_FAULT));
                 }
             }
         }
@@ -2103,12 +2281,25 @@ mod tests {
         }
 
         #[test]
+        fn the_nested_fault_has_the_ext_bit_unless_a_program_asked_for_the_event() {
+            for (software, ext) in [(true, 0), (false, 1)] {
+                let mut h = broken(0x41, Break::NotPresent);
+                assert!(h.cpu.deliver_event(0x41, None, software).is_none());
+                assert_eq!(h.cpu.rip, handler_for(VECTOR_SEGMENT_NOT_PRESENT));
+                assert_eq!(pushed_error_code(&h), (idt_error_code(0x41) | ext) as u64);
+            }
+            let mut h = broken(0x41, Break::NotPresent);
+            assert!(h.cpu.deliver_hardware_interrupt(0x41).is_none());
+            assert_eq!(pushed_error_code(&h), (idt_error_code(0x41) | 1) as u64);
+        }
+
+        #[test]
         fn the_nested_fault_replaces_the_original_error_code() {
             // Benign first vector 3 with a broken gate: the #GP's code, not the original, is pushed.
             let mut h = broken(3, Break::InvalidType);
             h.cpu.deliver_event(3, Some(0x1234), false);
             assert_eq!(h.cpu.rip, handler_for(VECTOR_GENERAL_PROTECTION));
-            assert_eq!(pushed_error_code(&h), idt_error_code(3) as u64);
+            assert_eq!(pushed_error_code(&h), (idt_error_code(3) | 1) as u64);
         }
 
         #[test]

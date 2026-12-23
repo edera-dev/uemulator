@@ -35,6 +35,8 @@ const MAX_QUEUE_ENTRIES: u32 = 1024;
 /// MDTS as a power of two of pages: 2^7 * 4 KiB = 512 KiB a command, which bounds the host
 /// buffer one command needs and the PRP list walk.
 const MDTS_PAGES_SHIFT: u8 = 7;
+/// One entry of a PRP list.
+const PRP_BYTES: u64 = 8;
 const MAX_TRANSFER_BYTES: u64 = PAGE_BYTES << MDTS_PAGES_SHIFT;
 
 /// BAR0: the registers, then the doorbells, then the MSI-X table and its pending bits.
@@ -130,6 +132,7 @@ const FEATURE_POWER_MANAGEMENT: u32 = 0x02;
 const FEATURE_TEMPERATURE_THRESHOLD: u32 = 0x04;
 const FEATURE_ERROR_RECOVERY: u32 = 0x05;
 const FEATURE_VOLATILE_WRITE_CACHE: u32 = 0x06;
+const WRITE_CACHE_ENABLE: u32 = 1;
 const FEATURE_NUMBER_OF_QUEUES: u32 = 0x07;
 const FEATURE_INTERRUPT_COALESCING: u32 = 0x08;
 const FEATURE_INTERRUPT_VECTOR: u32 = 0x09;
@@ -151,6 +154,9 @@ const CREATE_CQ_INTERRUPTS: u32 = 1 << 1;
 const CREATE_UPPER_SHIFT: u32 = 16;
 /// Write Zeroes and Dataset Management bound the work they do with the same limit as a read.
 const NLB_MASK: u32 = 0xffff;
+/// CDW12 of a write: Force Unit Access, the data is durable before the command completes. Linux
+/// writes a journal's commit block this way and sends no flush after it.
+const FORCE_UNIT_ACCESS: u32 = 1 << 30;
 
 /// Status: SC in 7:0, SCT in 10:8, DNR in bit 14 (do not retry: none of these would change).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,7 +243,7 @@ impl Features {
         power_management: 0,
         temperature_threshold: DEFAULT_TEMPERATURE_THRESHOLD,
         error_recovery: 0,
-        volatile_write_cache: 1,
+        volatile_write_cache: WRITE_CACHE_ENABLE,
         queue_counts: (MAX_IO_QUEUES as u32 - 1) | (MAX_IO_QUEUES as u32 - 1) << 16,
         interrupt_coalescing: 0,
         interrupt_vector: 0,
@@ -270,7 +276,7 @@ fn done(status: Status) -> Outcome {
     Some((status, 0))
 }
 
-/// A command the disk's worker runs: where it came from, and where its data goes.
+/// A command that runs off the device lock: where it came from, and where its data goes.
 pub(crate) struct QueuedCommand {
     submission_queue: usize,
     command_id: u32,
@@ -298,9 +304,6 @@ pub(crate) struct Nvme {
     msix_control: u16,
     msix_table: Vec<MsixEntry>,
     messages: Vec<(u64, u32)>,
-    /// Data of the command being served, kept between commands so a read does not allocate.
-    #[snapshot(skip)]
-    scratch: Vec<u8>,
 }
 
 impl Nvme {
@@ -320,7 +323,6 @@ impl Nvme {
             msix_control: 0,
             msix_table: vec![MsixEntry::RESET; MSIX_VECTORS],
             messages: Vec::new(),
-            scratch: Vec::new(),
         }
     }
 
@@ -330,6 +332,10 @@ impl Nvme {
 
     pub fn disk_port(&mut self) -> &mut DiskPort<QueuedCommand> {
         &mut self.disk
+    }
+
+    fn write_cache_enabled(&self) -> bool {
+        self.features.volatile_write_cache & WRITE_CACHE_ENABLE != 0
     }
 
     fn blocks(&self) -> u64 {
@@ -551,7 +557,7 @@ impl Nvme {
         }
     }
 
-    /// Posts the completions of the commands the disk's worker has run. One whose completion queue
+    /// Posts the completions of the commands that have run off the device lock. One whose completion queue
     /// is full waits for the driver to make room (its head doorbell comes back here); one whose
     /// queue is gone has nobody to tell.
     pub fn complete_disk_jobs(&mut self, mem: &mut GuestMem) {
@@ -571,7 +577,7 @@ impl Nvme {
                 None => continue,
             }
             let status = match (job.request.operation, job.succeeded) {
-                (DiskOperation::Read, true) => scatter(mem, &job.request.segments, &job.data),
+                (DiskOperation::Read, true) => scatter(mem, &job.request.segments, job.bytes()),
                 (DiskOperation::Read, false) => Status::UNRECOVERED_READ_ERROR,
                 (_, true) => Status::SUCCESS,
                 (_, false) => Status::WRITE_FAULT,
@@ -586,6 +592,7 @@ impl Nvme {
                 mem,
             );
             signalled[completion_index] = true;
+            self.disk.keep_buffer(job.data);
         }
         self.signal(&signalled);
     }
@@ -719,9 +726,7 @@ impl Nvme {
     fn identify(&mut self, entry: &[u8], cdw10: u32, mem: &mut GuestMem) -> Outcome {
         let namespace = dword(entry, SQE_NSID);
         let data = match cdw10 & 0xff {
-            IDENTIFY_CONTROLLER => {
-                identify::controller(self.serial, self.features.volatile_write_cache != 0)
-            }
+            IDENTIFY_CONTROLLER => identify::controller(self.serial, self.write_cache_enabled()),
             IDENTIFY_NAMESPACE if namespace == NAMESPACE_ID => {
                 identify::namespace(self.serial, self.blocks())
             }
@@ -805,6 +810,10 @@ impl Nvme {
             return Status::INVALID_QUEUE_ID;
         }
         self.submission_queues[id] = None;
+        // Those a full completion queue still held back: the next queue of this ID must not get
+        // the completion of a command it never had.
+        self.disk
+            .forget_finished(|command| command.submission_queue == id);
         Status::SUCCESS
     }
 
@@ -890,7 +899,7 @@ impl Nvme {
         }
     }
 
-    /// `None` when the disk's worker has the command and will complete it.
+    /// `None` when the disk's port has the command, which `complete_disk_jobs` will complete.
     fn io(&mut self, entry: &[u8], queue: usize, mem: &mut GuestMem) -> Outcome {
         if (dword(entry, 0) >> CDW0_PSDT_SHIFT) & CDW0_PSDT_MASK != 0 {
             return done(Status::INVALID_FIELD);
@@ -928,59 +937,47 @@ impl Nvme {
             IO_DATASET_MANAGEMENT => return done(Status::SUCCESS),
             _ => return done(Status::INVALID_OPCODE),
         };
-        let length = match operation {
-            DiskOperation::Flush => 0,
-            _ => bytes as usize,
+        // A flush has no block address: those dwords are reserved, and nothing checked them.
+        let (offset, length) = match operation {
+            DiskOperation::Flush => (0, 0),
+            _ => (first * LBA_BYTES, bytes as usize),
         };
-        let on_worker = self.disk.wants_worker(operation, length);
-        let mut data = if on_worker {
-            vec![0; length]
-        } else {
-            let mut data = core::mem::take(&mut self.scratch);
-            data.resize(length, 0);
-            data
+        // With the write cache turned off the driver sends no flushes: every write is durable.
+        let durable =
+            dword(entry, SQE_CDW10 + 8) & FORCE_UNIT_ACCESS != 0 || !self.write_cache_enabled();
+        let operation = match operation {
+            DiskOperation::Write if durable => DiskOperation::DurableWrite,
+            operation => operation,
         };
+        let queued = self.disk.queues(operation, length);
+        let mut buffer = self.disk.take_buffer(length);
+        let data = &mut buffer[..length];
         if entry[0] == IO_WRITE_ZEROES {
             data.fill(0);
-        } else if operation == DiskOperation::Write && !gather(mem, &segments, &mut data) {
-            self.keep_scratch(data);
+        } else if operation.is_write() && !gather(mem, &segments, data) {
+            self.disk.keep_buffer(buffer);
             return done(Status::DATA_TRANSFER_ERROR);
         }
-        let offset = first * LBA_BYTES;
-        if on_worker {
+        if queued {
             let command = QueuedCommand {
                 submission_queue: queue,
                 command_id: dword(entry, 0) >> CDW0_COMMAND_ID_SHIFT,
                 operation,
                 segments,
             };
-            self.disk
-                .submit(DiskJob::new(operation, offset, data, command));
+            let job = DiskJob::new(operation, offset, buffer, command);
+            self.disk.submit(job.with_length(length));
             return None;
         }
-        let result = {
-            let backend = &mut self.disk.disk().backend;
-            match operation {
-                DiskOperation::Read => backend.read_at(offset, &mut data),
-                DiskOperation::Write => backend.write_at(offset, &data),
-                DiskOperation::Flush => backend.flush(),
-            }
-        };
+        let result = self.disk.run_in_place(operation, offset, data);
         let status = match (operation, result) {
-            (DiskOperation::Read, Ok(())) => scatter(mem, &segments, &data),
+            (DiskOperation::Read, Ok(())) => scatter(mem, &segments, data),
             (DiskOperation::Read, Err(_)) => Status::UNRECOVERED_READ_ERROR,
             (_, Ok(())) => Status::SUCCESS,
             (_, Err(_)) => Status::WRITE_FAULT,
         };
-        self.keep_scratch(data);
+        self.disk.keep_buffer(buffer);
         done(status)
-    }
-
-    /// Takes the buffer of a command served in place back for the next one.
-    fn keep_scratch(&mut self, data: Vec<u8>) {
-        if data.capacity() > self.scratch.capacity() {
-            self.scratch = data;
-        }
     }
 }
 
@@ -1073,25 +1070,36 @@ fn prp_segments(
         segments.push((prp2, remaining as usize));
         return Ok(segments);
     }
-    if !prp2.is_multiple_of(8) {
+    if !prp2.is_multiple_of(PRP_BYTES) {
         return Err(Status::PRP_OFFSET_INVALID);
     }
     let mut list = prp2;
     while remaining > 0 {
-        let entries = (PAGE_BYTES - list % PAGE_BYTES) / 8;
+        // The rest of the list's page, or as many entries as the transfer still needs.
+        let room = (PAGE_BYTES - list % PAGE_BYTES) / PRP_BYTES;
+        let entries = remaining.div_ceil(PAGE_BYTES).min(room);
+        let mut page = [0u8; PAGE_BYTES as usize];
+        let page = &mut page[..(entries * PRP_BYTES) as usize];
+        if !mem.read(list, page) {
+            return Err(Status::DATA_TRANSFER_ERROR);
+        }
         for index in 0..entries {
-            let pointer = mem
-                .try_read_u64(list + index * 8)
-                .ok_or(Status::DATA_TRANSFER_ERROR)?;
-            if pointer % PAGE_BYTES != 0 {
+            let pointer = qword(page, (index * PRP_BYTES) as usize);
+            if !pointer.is_multiple_of(PAGE_BYTES) {
                 return Err(Status::PRP_OFFSET_INVALID);
             }
-            if index == entries - 1 && remaining > PAGE_BYTES {
+            if index == room - 1 && remaining > PAGE_BYTES {
                 list = pointer;
                 break;
             }
             let length = remaining.min(PAGE_BYTES);
-            segments.push((pointer, length as usize));
+            match segments.last_mut() {
+                // Large folios and buffers in huge pages come as runs of adjacent pages.
+                Some((address, bytes)) if address.checked_add(*bytes as u64) == Some(pointer) => {
+                    *bytes += length as usize
+                }
+                _ => segments.push((pointer, length as usize)),
+            }
             remaining -= length;
             if remaining == 0 {
                 break;

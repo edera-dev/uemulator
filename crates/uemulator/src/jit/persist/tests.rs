@@ -340,12 +340,14 @@ fn records_round_trip_through_the_image() {
     record.links.push(StoredLink {
         code_offset: 4,
         target_rip: 0x123,
+        flags_unstored: None,
         word_offset: Some(16),
         entry: LinkEntry::Checked,
     });
     record.links.push(StoredLink {
         code_offset: 8,
         target_rip: 0,
+        flags_unstored: Some(12),
         word_offset: None,
         entry: LinkEntry::Loop(12),
     });

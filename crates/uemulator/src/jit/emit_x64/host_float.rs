@@ -99,11 +99,11 @@ impl Gen<'_> {
         let lanes = form.bytes / XMM_SIZE as u32;
         for lane in 0..lanes {
             let second = if memory {
-                let m = mem_idx(ADDR, SCRATCH_B, 0, lane as i32 * XMM_SIZE);
+                let m = mem(ADDR, lane as i32 * XMM_SIZE);
                 if form.scalar {
                     Source::Memory(m)
                 } else {
-                    self.packed_source(Source::Memory(m), form.aligned_memory())
+                    self.packed_source(Source::Memory(m))
                 }
             } else {
                 Source::Register(self.lane_source(vector_lane_offset(insn.rm, lane) as i32))
@@ -391,7 +391,7 @@ impl Gen<'_> {
         let general = insn.rm & GENERAL_REGISTER_MASK;
         let source = if insn.md != MODRM_MOD_REGISTER {
             self.evex_memory(insn, form.memory_bytes(), false, false, next, slow);
-            Source::Memory(mem_idx(ADDR, SCRATCH_B, 0, 0))
+            Source::Memory(mem(ADDR, 0))
         } else if from_integer {
             Source::Register(pinned_host(general).unwrap_or_else(|| {
                 self.read_reg(VALUE, general, false, form.integer_bytes as u8);
@@ -500,10 +500,10 @@ impl Gen<'_> {
             self.evex_memory(insn, form.source_bytes, aligned, false, next, slow);
         }
         let (shape, opcode) = convert_instruction(form.op);
-        let piece = |byte: u32| mem_idx(ADDR, SCRATCH_B, 0, byte as i32);
+        let piece = |byte: u32| mem(ADDR, byte as i32);
         let source_lane = |this: &mut Self, lane: u32| {
             if memory {
-                this.packed_source(Source::Memory(piece(lane * XMM_SIZE as u32)), aligned)
+                this.packed_source(Source::Memory(piece(lane * XMM_SIZE as u32)))
             } else {
                 Source::Register(this.lane_source(vector_lane_offset(insn.rm, lane) as i32))
             }
