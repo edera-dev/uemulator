@@ -77,18 +77,6 @@ enum HostShuffle {
     },
 }
 
-impl HostShuffle {
-    fn reads(self, operand: usize) -> bool {
-        match self {
-            HostShuffle::Zero => false,
-            HostShuffle::Copy(read) => read == operand,
-            HostShuffle::Unary { operand: read, .. }
-            | HostShuffle::ByteShift { operand: read, .. } => read == operand,
-            HostShuffle::Binary { operands, .. } => operands.contains(&operand),
-        }
-    }
-}
-
 /// The instruction for `table`, or `None` where it takes pshufb. `same` says that both sources
 /// are one lane.
 fn host_shuffle(
@@ -511,7 +499,10 @@ impl Gen<'_> {
         let sources = shuffle.sources[lane];
         let same = sources[0] == sources[1];
         let mut table = shuffle.tables[lane];
-        if insn.md != MODRM_MOD_REGISTER && form.memory_bytes < XMM_SIZE as u32 {
+        if insn.md != MODRM_MOD_REGISTER
+            && form.memory_bytes < XMM_SIZE as u32
+            && sources[1].operand == ShuffleOperand::Second
+        {
             // The load cleared what is past the operand, as the table asks for with explicit
             // zeros: name them alike, which makes most of these a plain load.
             for (byte, index) in table.iter_mut().enumerate() {
@@ -521,19 +512,15 @@ impl Gen<'_> {
             }
         }
         if let Some(shuffle) = host_shuffle(table, same, self.addrs.vector_features) {
-            let operands = [0, 1].map(|operand| {
-                shuffle
-                    .reads(operand)
-                    .then(|| self.operand_source(insn, form, sources[operand]))
-            });
-            let read = |operand: usize| operands[operand].expect("an operand it reads");
+            let read =
+                |this: &mut Self, operand: usize| this.operand_source(insn, form, sources[operand]);
             match shuffle {
                 HostShuffle::Zero => {
                     let out = result(self);
                     self.a.xmm_op(OPCODE_PXOR, out, out);
                 }
                 HostShuffle::Copy(operand) => {
-                    let source = read(operand);
+                    let source = read(self, operand);
                     let out = result(self);
                     match source {
                         Source::Register(source) => self.lane_copy(out, source),
@@ -541,12 +528,11 @@ impl Gen<'_> {
                     }
                 }
                 HostShuffle::Unary { op, imm, operand } => {
-                    let source = if op == MOVQ {
-                        // Its memory form is another instruction.
-                        Source::Register(self.source_register(read(operand)))
-                    } else {
-                        read(operand)
-                    };
+                    let mut source = read(self, operand);
+                    if op == MOVQ {
+                        // Its memory form reads 8 bytes, not the 16 of `Source::Memory`.
+                        source = Source::Register(self.source_register(source));
+                    }
                     let out = result(self);
                     self.unary_operation(op, imm, out, source);
                 }
@@ -555,7 +541,8 @@ impl Gen<'_> {
                     count,
                     operand,
                 } => {
-                    let source = self.source_register(read(operand));
+                    let source = read(self, operand);
+                    let source = self.source_register(source);
                     let out = result(self);
                     self.shift_operation(
                         OPCODE_SHIFT_QUADWORDS_IMMEDIATE,
@@ -566,11 +553,17 @@ impl Gen<'_> {
                     );
                 }
                 HostShuffle::Binary { op, imm, operands } => {
-                    let first = self.source_register(read(operands[0]));
+                    let first = read(self, operands[0]);
+                    let mut first = self.source_register(first);
                     let second = if operands[0] == operands[1] {
                         Source::Register(first)
                     } else {
-                        read(operands[1])
+                        if first == HOST_XMM_SRC {
+                            // The other may come from memory too.
+                            self.a.xmm_op(OPCODE_MOVDQA, HOST_XMM_DST, HOST_XMM_SRC);
+                            first = HOST_XMM_DST;
+                        }
+                        read(self, operands[1])
                     };
                     let out = result(self);
                     self.vector_operation(op, imm, out, first, second);
@@ -594,13 +587,13 @@ impl Gen<'_> {
             self.shuffle_bytes(out, source, table);
             return;
         }
+        let only = |range: core::ops::Range<u8>| shuffle_table_only(table, range);
+        // One after the other: both may be lanes of an operand in memory.
         let first = self.operand_source(insn, form, sources[0]);
+        let first = self.source_register(first);
+        self.shuffle_bytes(HOST_XMM_DST, first, only(0..SHUFFLE_SECOND));
         let second = self.operand_source(insn, form, sources[1]);
         let second = self.source_register(second);
-        let only = |range: core::ops::Range<u8>| shuffle_table_only(table, range);
-        // Only the second operand can be in memory, so `first` is not in `HOST_XMM_SRC`.
-        let first = self.source_register(first);
-        self.shuffle_bytes(TEMPORARY, first, only(0..SHUFFLE_SECOND));
         self.shuffle_bytes(
             HOST_XMM_SRC,
             second,
@@ -611,7 +604,7 @@ impl Gen<'_> {
             VexOp::sse2(OPCODE_POR),
             None,
             out,
-            TEMPORARY,
+            HOST_XMM_DST,
             Source::Register(HOST_XMM_SRC),
         );
     }
