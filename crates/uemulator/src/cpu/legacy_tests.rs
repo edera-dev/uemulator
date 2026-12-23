@@ -1903,3 +1903,50 @@ fn a_delivery_from_v86_that_faults_on_the_shadow_stack_keeps_the_data_segments()
     assert!(h.cpu.deliver_legacy(0x21, None, false).is_err());
     assert_eq!(format!("{:?}", h.cpu.seg), before);
 }
+
+/// SDM vol. 3, table "Exception Conditions Checked During a Task Switch": what is wrong with a
+/// segment of the new task decides the vector, as a handler that pages segments in needs.
+#[test]
+fn a_task_switch_faults_by_what_is_wrong_with_the_new_segment() {
+    const NEW: u16 = 0x38;
+    const PRESENT: u8 = 0x80;
+    const CS_SLOT: usize = 76;
+    const SS_SLOT: usize = 80;
+    const DS_SLOT: usize = 84;
+    const LDT_SLOT: usize = 96;
+    let faults = |slot: usize, selector: u16, access: u8| {
+        let mut h = prot(&JUMP_TO_SECOND_TASK);
+        install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+        set_descriptor(
+            &mut h,
+            NEW,
+            super::test_support::descriptor(0, 0xfffff, access, 0xc),
+        );
+        let mut image = task_image(0, LEGACY_CS, 0);
+        image[slot..slot + 2].copy_from_slice(&selector.to_le_bytes());
+        h.write(LEGACY_SECOND_TSS_BASE, &image);
+        h.write(HANDLER, &[HLT]);
+        match h.run(100) {
+            Stop::Fault {
+                vector, error_code, ..
+            } => Some((vector, error_code)),
+            _ => None,
+        }
+    };
+    let new = Some(NEW as u32);
+    let (code, conforming, data) = (0x9a, 0x9e, 0x92);
+    assert_eq!(faults(CS_SLOT, NEW, code), None);
+    assert_eq!(faults(CS_SLOT, NEW, data), Some((10, new)));
+    assert_eq!(faults(CS_SLOT, NEW, code & !PRESENT), Some((11, new)));
+    // DPL 3 code through a selector with RPL 0
+    assert_eq!(faults(CS_SLOT, NEW, code | 0x60), Some((10, new)));
+    assert_eq!(faults(CS_SLOT, NEW, conforming), None);
+    assert_eq!(faults(CS_SLOT, NEW, conforming | 0x60), Some((10, new)));
+    assert_eq!(faults(SS_SLOT, NEW, data & !PRESENT), Some((12, new)));
+    assert_eq!(faults(SS_SLOT, NEW, code), Some((10, new)));
+    assert_eq!(faults(DS_SLOT, NEW, data & !PRESENT), Some((11, new)));
+    assert_eq!(faults(DS_SLOT, 0x1000, data), Some((10, Some(0x1000))));
+    let ldt = 0x82;
+    assert_eq!(faults(LDT_SLOT, NEW, ldt), None);
+    assert_eq!(faults(LDT_SLOT, NEW, ldt & !PRESENT), Some((10, new)));
+}

@@ -12,7 +12,7 @@ use super::exception::{
 use super::exec::Loc;
 use super::flags::*;
 use super::legacy::selector_is_null;
-use super::legacy_task::invalid_tss_unless_page_fault;
+use super::legacy_task::general_protection_as_invalid_tss;
 use super::modes::real_mode_segment;
 use super::*;
 
@@ -137,7 +137,7 @@ impl Cpu {
         let invalid = selector_fault(VECTOR_INVALID_TSS, selector);
         let (lo, _) = self
             .read_desc(selector)
-            .map_err(|error| invalid_tss_unless_page_fault(error, selector))?;
+            .map_err(|error| general_protection_as_invalid_tss(error, selector))?;
         let seg = self.load_desc_seg(selector, false)?;
         if (selector & SELECTOR_RPL_MASK) as u8 != cpl
             || is_system(lo)
