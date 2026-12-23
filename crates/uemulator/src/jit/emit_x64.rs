@@ -2186,19 +2186,55 @@ impl<'a> Gen<'a> {
         self.a.jcc(E, skip);
         let arm = self.a.count_arm("shadow stack");
         // The ordinary push's slow path clobbers `VALUE`.
-        self.rip_to(VALUE, return_rip);
         self.a.mov_rr(SCRATCH_D, ADDR, true);
-        self.a.ld(ADDR, mem(CPU, SSP));
-        self.a.lea(ADDR, mem(ADDR, -SHADOW_STACK_ENTRY));
-        self.tlb_probe_tagged(8, TLB_TAG_WRITE, fallback, TLB_TAG_SHADOW_STACK);
-        self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
-        self.a.st(mem_idx(ADDR, SCRATCH_B, 0, 0), VALUE, 8);
+        self.shadow_stack_entry(return_rip, fallback);
         self.a.st(mem(CPU, SSP), ADDR, 8);
         self.a.mov_rr(ADDR, SCRATCH_D, true);
         self.a.bind(skip);
         self.a.resume_count(arm);
         self.a.leave_role(outer);
         self.live = false;
+    }
+
+    /// Stores `return_rip` in the shadow-stack entry below SSP, and leaves SSP alone. The entry's
+    /// address goes to `ADDR`, the return address to `VALUE`.
+    fn shadow_stack_entry(&mut self, return_rip: u64, fallback: Label) {
+        self.rip_to(VALUE, return_rip);
+        self.a.ld(ADDR, mem(CPU, SSP));
+        self.a.lea(ADDR, mem(ADDR, -SHADOW_STACK_ENTRY));
+        self.tlb_probe_tagged(8, TLB_TAG_WRITE, fallback, TLB_TAG_SHADOW_STACK);
+        self.a.ld(SCRATCH_B, mem(SCRATCH_A, TLB_ADDEND));
+        self.a.st(mem_idx(ADDR, SCRATCH_B, 0, 0), VALUE, 8);
+    }
+
+    /// Both pushes of a near call that read its target from memory, up to the write of rsp, whose
+    /// value it leaves in `ADDR`; see `push_past_operand` in `emit.rs`. The store is emitted twice
+    /// so that code without a shadow stack still pays for one test.
+    fn push_past_operand(&mut self, return_rip: u64, insn_index: u32, rip: u64) {
+        let (plain, done) = (self.a.label(), self.a.label());
+        let fallback = self.shadow_stack_fallback(insn_index, rip);
+        self.a.cmp_m8_imm(mem(CPU, SHADOW_STACK_ON), 0);
+        self.a.jcc(E, plain);
+        let arm = self.a.count_arm("shadow stack");
+        self.shadow_stack_entry(return_rip, fallback);
+        self.store_return_address(return_rip, insn_index, rip);
+        self.a.ld(SCRATCH_A, mem(CPU, SSP));
+        self.a.lea(SCRATCH_A, mem(SCRATCH_A, -SHADOW_STACK_ENTRY));
+        self.a.st(mem(CPU, SSP), SCRATCH_A, 8);
+        self.a.jmp(done);
+        self.a.resume_count(arm);
+        self.a.bind(plain);
+        self.store_return_address(return_rip, insn_index, rip);
+        self.a.bind(done);
+        self.live = false;
+    }
+
+    /// A near call's ordinary push, up to the write of rsp, whose value it leaves in `ADDR`.
+    fn store_return_address(&mut self, return_rip: u64, insn_index: u32, rip: u64) {
+        self.ld_gpr(ADDR, GUEST_RSP);
+        self.a.lea(ADDR, mem(ADDR, -PUSH_POP_SIZE));
+        self.rip_to(VALUE, return_rip);
+        self.stack_store(insn_index, rip);
     }
 
     /// The shadow-stack half of a near `ret` whose target is in `VALUE`: pops the shadow stack's
@@ -5200,11 +5236,12 @@ impl<'a> Gen<'a> {
                         // The target is read before the push, so `call [rsp + n]` sees the old
                         // rsp. It waits in the frame across the push's slow path.
                         self.a.st(mem(RSP, KEPT_SLOT), VALUE, 8);
-                        self.ld_gpr(ADDR, GUEST_RSP);
-                        self.a.lea(ADDR, mem(ADDR, -PUSH_POP_SIZE));
-                        self.rip_to(VALUE, next);
-                        self.stack_store(insn_index, rip);
-                        self.shadow_stack_push(next, insn_index, rip);
+                        if insn.is_call_through_memory() {
+                            self.push_past_operand(next, insn_index, rip);
+                        } else {
+                            self.store_return_address(next, insn_index, rip);
+                            self.shadow_stack_push(next, insn_index, rip);
+                        }
                         self.st_gpr(GUEST_RSP, ADDR);
                         self.a.ld(OPERAND, mem(RSP, KEPT_SLOT));
                         self.chain_exit(retired);
@@ -5464,10 +5501,7 @@ impl<'a> Gen<'a> {
             // call rel32. The block ends here, so no `smc_check` is needed after the push: the
             // chain stub looks at `block_exit_requested` itself.
             0xe8 => {
-                self.ld_gpr(ADDR, GUEST_RSP);
-                self.a.lea(ADDR, mem(ADDR, -PUSH_POP_SIZE));
-                self.rip_to(VALUE, next);
-                self.stack_store(insn_index, rip);
+                self.store_return_address(next, insn_index, rip);
                 // `call` to the next instruction (getting rip) leaves the shadow stack alone.
                 if insn.imm != 0 {
                     self.shadow_stack_push(next, insn_index, rip);
@@ -8851,7 +8885,7 @@ impl Lower for Gen<'_> {
         rip: u64,
     ) {
         let NarrowMultiply { size, signed, .. } = multiply;
-        let bits = 8 * size as u8;
+        let bits = 8 * size;
         let (factor, other, overflow) = (ACC, OPERAND, SCRATCH_C);
         match multiply.factor {
             Src::Reg(reg, high) => self.read_reg_extended(factor, reg, high, size, signed),

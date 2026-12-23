@@ -516,3 +516,25 @@ fn every_device_has_a_serial_number_of_its_own() {
     serials.dedup();
     assert_eq!(serials.len(), 4);
 }
+
+#[test]
+fn a_prd_that_shrinks_under_its_transfer_takes_no_more_data() {
+    const PRDT: usize = 0x100;
+    let mut ram = vec![0u8; 0x4000];
+    let put_prd = |ram: &mut [u8], index: usize, address: u64, bytes: u32| {
+        let at = PRDT + index * PRD_BYTES as usize;
+        ram[at..at + 8].copy_from_slice(&address.to_le_bytes());
+        ram[at + 12..at + 16].copy_from_slice(&(bytes - 1).to_le_bytes());
+    };
+    put_prd(&mut ram, 0, 0x1000, 1024);
+    put_prd(&mut ram, 1, 0x2000, 512);
+    let mut transfer = Transfer::new(Prdt {
+        base: PRDT as u64,
+        entries: 2,
+    });
+    assert_eq!(transfer.scatter(&[1; 512], &mut test_mem(&mut ram)), 512);
+    put_prd(&mut ram, 0, 0x1000, 100);
+    assert_eq!(transfer.scatter(&[2; 512], &mut test_mem(&mut ram)), 512);
+    assert_eq!(ram[0x1200..0x1400], [0; 512], "past the entry's end");
+    assert_eq!(ram[0x2000..0x2200], [2; 512]);
+}

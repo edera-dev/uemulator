@@ -3680,16 +3680,16 @@ mod tests {
     }
 
     #[test]
-    fn one_operand_mul_and_imul_are_lowered_inline_at_32_and_64_bits_only() {
+    fn one_operand_mul_and_imul_are_lowered_inline_at_every_size() {
         let _guard = serialize_jit_tests();
         for (code, inlined) in [
             // mul rcx | imul dword ptr [rsi] | mul ecx
             (&[0x48, 0xf7, 0xe1][..], 1),
             (&[0xf7, 0x2e], 1),
             (&[0xf7, 0xe1], 1),
-            // mul cx | mul cl; div cx and div cl are lowered at every size
-            (&[0x66, 0xf7, 0xe1], 0),
-            (&[0xf6, 0xe1], 0),
+            // mul cx | mul cl | div cx | div cl
+            (&[0x66, 0xf7, 0xe1], 1),
+            (&[0xf6, 0xe1], 1),
             (&[0x66, 0xf7, 0xf1], 1),
             (&[0xf6, 0xf1], 1),
         ] {
