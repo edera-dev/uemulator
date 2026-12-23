@@ -351,6 +351,13 @@ fn copy_to_raw(input: &mut dyn BlockBackend, path: &Path) -> Result<(), String> 
             }
         }
         Ok(())
+        // A raw image is one without the udisk magic: with it, the copy would be opened as a udisk
+        // whose base the guest that wrote the disk chose.
+        if offset == 0 && !matches!(Udisk::probe(&mut bytes.to_vec()), Ok(None)) {
+            return Err(io::Error::other(
+                "the disk itself starts with a udisk header, so a raw copy would be taken for a udisk image; convert it to .udisk",
+            ));
+        }
     })?;
     file.sync_all().map_err(|e| e.to_string())
 }
@@ -462,6 +469,47 @@ mod tests {
             join_url("http://h/a/b.udisk", "c.udisk"),
             "http://h/a/c.udisk"
         );
+    /// The guest's disk holds a udisk header: as a raw file it would be opened as that udisk, and
+    /// its base, which the guest named, with it.
+    #[test]
+    fn a_disk_that_holds_a_udisk_header_is_not_converted_to_raw() {
+        let dir = TempDir::new("images-nested");
+        let inner = dir.path().join("inner.udisk");
+        create_udisk(&inner, Some(1 << 20), None, None).unwrap();
+        let header = fs::read(&inner).unwrap();
+        let outer = dir.path().join("outer.udisk");
+        create_udisk(&outer, Some(1 << 20), None, None).unwrap();
+        let mut disk = open_disk(&Location::File(outer.clone()), false).unwrap();
+        disk.write_at(0, &header[..4096]).unwrap();
+        disk.flush().unwrap();
+        drop(disk);
+        let raw = dir.path().join("out.raw");
+        let error = convert(&Location::File(outer), &raw, ImageFormat::Raw, None).unwrap_err();
+        assert!(error.contains("starts with a udisk header"), "{error}");
+        assert!(!raw.exists());
+    }
+
+    /// Booting a machine twice would have two writers append to one image.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_has_one_writer_at_a_time() {
+        let dir = TempDir::new("images-writers");
+        for name in ["disk.udisk", "disk.raw"] {
+            let path = dir.path().join(name);
+            match name {
+                "disk.raw" => write(&path, &[0; 4096]),
+                _ => drop(create_udisk(&path, Some(1 << 20), None, None).unwrap()),
+            }
+            let location = Location::File(path);
+            let writer = open_disk(&location, false).unwrap();
+            let refused = open_disk(&location, false).err().unwrap();
+            assert!(refused.contains("another running machine"), "{refused}");
+            assert!(open_disk(&location, true).is_ok(), "reading is allowed");
+            drop(writer);
+            assert!(open_disk(&location, false).is_ok());
+        }
+    }
+
         assert_eq!(
             join_url("http://h/a/b.udisk", "/x/c.udisk"),
             "http://h/x/c.udisk"
