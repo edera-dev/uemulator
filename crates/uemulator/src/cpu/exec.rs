@@ -1525,7 +1525,8 @@ impl Cpu {
         let current = self.eflags_full();
         self.eflags = ((current & !loadable) | (new_rflags & loadable)) | RESERVED_ONE;
         self.lazy_op = LazyFlagsOp::Eflags;
-        self.gpr[GPR_RSP] = new_rsp;
+        // By the new SS.B in compatibility mode: a 16-bit stack keeps the rest of RSP.
+        self.set_stack_pointer(new_rsp);
         self.rip = rip;
         if new_cpl > old_cpl {
             self.null_inaccessible_data_segments(new_cpl);
@@ -1561,7 +1562,7 @@ impl Cpu {
             self.seg[SEG_CS] = new_cs;
             self.seg[SEG_SS] = new_ss;
             self.set_cpl(new_cpl);
-            self.gpr[GPR_RSP] = new_rsp.wrapping_add(imm);
+            self.set_stack_pointer(new_rsp.wrapping_add(imm));
             self.null_inaccessible_data_segments(new_cpl);
         }
         self.rip = rip;
@@ -11285,6 +11286,33 @@ mod exec_tests {
             );
             assert_eq!(cpu.cpl, 0, "{kind:?}");
             assert_eq!(cpu.gpr[RSP], kind.same_privilege_rsp(), "{kind:?}");
+        }
+    }
+
+    /// SS.B decides what of RSP the return writes. Linux's espfix hides the bits a 16-bit stack
+    /// keeps of the kernel's RSP.
+    #[test]
+    fn a_return_to_a_sixteen_bit_stack_writes_sp_only() {
+        const CODE32_DPL3: u64 = 0x00cf_fa00_0000_ffff;
+        const DATA16_DPL3: u64 = 0x0000_f200_0000_ffff;
+        const NEW_ESP: u64 = 0x1234_5678;
+        for kind in BOTH_RETURNS {
+            let mut pair = Pair::new(kind.code());
+            let stop = pair.run_for(1, |h| {
+                enter_cpl(h, 0);
+                h.write_u64(GDT_BASE + SEL_UCODE as u64, CODE32_DPL3);
+                h.write_u64(GDT_BASE + SEL_UDATA as u64, DATA16_DPL3);
+                kind.write_frame(h, SEL_UCODE | 3, SEL_UDATA | 3);
+                let slot = match kind {
+                    ReturnKind::Iretq => 3,
+                    ReturnKind::FarReturn => 2,
+                };
+                h.write_u64(FRAME + slot * 8, NEW_ESP);
+            });
+            assert_eq!(stop, Stop::Limit, "{kind:?}");
+            assert_eq!(pair.cpu().cpl, 3, "{kind:?}");
+            let expected = FRAME & !0xffff | NEW_ESP & 0xffff;
+            assert_eq!(pair.reg(RSP), expected, "{kind:?}");
         }
     }
 
