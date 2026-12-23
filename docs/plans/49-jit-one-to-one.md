@@ -21,7 +21,7 @@ Comparing two copies of one binary with `ab.py` gave medians up to 5% apart over
 
 `hack/perf/lock.py` keeps measurements and builds from disturbing each other, across all worktrees of the repository (the lock files are in the common git directory):
 
-- `lock.py work -- CMD` for builds, tests and instruction counts. A few run at once.
+- `lock.py work -- CMD` for builds, tests and instruction counts. Half as many run at once as there are CPUs, first come, first served.
 - `lock.py quiet -- CMD` for anything timed. It waits for running work to finish, holds new work back, waits for the load to settle, and runs alone. Keep it short: everyone waits.
 
 Nothing timed outside `lock.py quiet` is evidence.
