@@ -643,6 +643,62 @@ fn fused_multiply_add_matches_the_soft_engine() {
     }
 }
 
+/// The hosts with a fused multiply-add never take `emulated_fused_double` through `fused_lane`, so
+/// it is checked here on its own, inside the band `fused_double` allows it: result and exactness.
+#[test]
+fn the_emulated_double_fma_matches_the_soft_engine() {
+    use super::host::{emulated_fused_double, in_fused_band, unbiased_exponent};
+    let mut rng = XorShift(0x3c6e_f372_fe94_f82b);
+    let edges = edge_values(DOUBLE);
+    let mut checked = 0;
+    for _ in 0..CASES * 50 {
+        let x = random_value(DOUBLE, &mut rng, &edges);
+        let y = random_value(DOUBLE, &mut rng, &edges);
+        let mut env = FpEnv::new(ALL_MASKED);
+        let product = soft_arithmetic(&mut env, DOUBLE, Arithmetic::Multiply, x, y);
+        let z = match rng.below(4) {
+            // near-total cancellation
+            0 => (product ^ DOUBLE.sign_bit())
+                .wrapping_add(rng.below(5))
+                .wrapping_sub(2),
+            // about half an ulp of the product, or a multiple of it: ties and near ties
+            1 => {
+                product
+                    .wrapping_sub((52 + rng.below(4)) << DOUBLE.fraction_bits)
+                    .wrapping_add(rng.below(3))
+                    & (u64::MAX << rng.below(53))
+            }
+            _ => random_value(DOUBLE, &mut rng, &edges),
+        };
+        let exponents = [x, y, z].map(unbiased_exponent);
+        if !exponents.into_iter().all(in_fused_band) || !in_fused_band(exponents[0] + exponents[1])
+        {
+            continue;
+        }
+        let mut env = FpEnv::new(ALL_MASKED);
+        let expected = soft_fused_lane(
+            &mut env,
+            DOUBLE,
+            [x, y, z],
+            FmaForm::Form213,
+            false,
+            FmaSign::Add,
+        );
+        if expected << 1 != 0 && !in_fused_band(unbiased_exponent(expected)) {
+            continue;
+        }
+        let (result, inexact) =
+            emulated_fused_double(f64::from_bits(x), f64::from_bits(y), f64::from_bits(z));
+        assert_eq!(
+            (result.to_bits(), inexact),
+            (expected, env.flags & FLAG_PRECISION != 0),
+            "{x:#x} * {y:#x} + {z:#x}"
+        );
+        checked += 1;
+    }
+    assert!(checked > CASES * 10, "only {checked} cases in the band");
+}
+
 #[test]
 fn conversions_match_the_soft_engine() {
     let mut rng = XorShift(0xd1b5_4a32_d192_ed03);
