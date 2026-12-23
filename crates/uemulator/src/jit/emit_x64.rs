@@ -2695,6 +2695,7 @@ impl<'a> Gen<'a> {
                 self.a.count_from(None, "exit storing flags");
                 self.flush_flags();
                 if pending.flush_clobbers_host_flags() && entry == LinkEntry::Checked {
+                    // The link goes by the SF of `pay_icount`.
                     self.a.alu_mi(CMP, mem(RSP, ICOUNT_SLOT), 0);
                 }
             }

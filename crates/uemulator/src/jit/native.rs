@@ -3204,6 +3204,27 @@ mod tests {
         }
     }
 
+    /// The loop reads the flags of its last round, so its link comes behind the store of their
+    /// record. On x86-64 the store of a shl's clobbers the host flags the link goes by, and a link
+    /// that was not taken for that would send every round to the chain stub.
+    #[test]
+    fn a_link_behind_the_store_of_a_flag_record_is_taken() {
+        // mov edx, 0x04000000; 1: adc eax, 0; shl edx, 2; jnz 1b; hlt
+        const LOOP_READING_FLAGS: [u8; 14] = [
+            0xba, 0x00, 0x00, 0x00, 0x04, 0x83, 0xd0, 0x00, 0xc1, 0xe2, 0x02, 0x75, 0xf8, 0xf4,
+        ];
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&LOOP_READING_FLAGS);
+        cpu.jit = Some(Box::new(new_jit()));
+        cpu.next_event = u64::MAX;
+        steps_to_halt(&mut cpu);
+        cpu.halted = false;
+        cpu.rip = CODE_BASE;
+        // Without it the stub finds nothing and goes back to the run loop.
+        cpu.jit.as_mut().unwrap().clear_jump_cache();
+        assert_eq!(steps_to_halt(&mut cpu), 1);
+    }
+
     #[test]
     fn step_block_clears_the_exit_request_and_the_prepaid_count() {
         let _guard = serialize_jit_tests();
