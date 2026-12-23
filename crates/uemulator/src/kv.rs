@@ -11,6 +11,12 @@ use core::fmt;
 pub const MAX_KEY_BYTES: usize = 1024;
 /// Longest value the guest device accepts (a variable's attributes plus its data).
 pub const MAX_VALUE_BYTES: usize = 256 * 1024;
+/// What a store holds in all, keys, values and `ENTRY_OVERHEAD_BYTES` each. The guest's kernel can
+/// drive the device itself, past the firmware's own quota, and would otherwise fill the host's
+/// memory and disk. A store that is already larger (from an older version) still opens.
+const MAX_STORE_BYTES: usize = 16 << 20;
+/// About what an entry takes in memory besides its bytes, so that empty values count too.
+const ENTRY_OVERHEAD_BYTES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyValueError(pub String);
@@ -48,6 +54,19 @@ impl MemoryKeyValueStore {
     fn live_bytes(&self) -> usize {
         self.entries.iter().map(|(k, v)| k.len() + v.len()).sum()
     }
+
+    /// Whether `value` fits under `key`, in place of what is there now.
+    fn check_room(&self, key: &[u8], value: &[u8]) -> Result<(), KeyValueError> {
+        let entry = |key: &[u8], value: &[u8]| key.len() + value.len() + ENTRY_OVERHEAD_BYTES;
+        let used = self.live_bytes() + self.entries.len() * ENTRY_OVERHEAD_BYTES;
+        let replaced = self.entries.get(key).map_or(0, |old| entry(key, old));
+        let new = entry(key, value);
+        // One that does not grow always fits, also in a store that is over the limit already.
+        if new > replaced && used - replaced + new > MAX_STORE_BYTES {
+            return Err(KeyValueError("the store is full".into()));
+        }
+        Ok(())
+    }
 }
 
 impl KeyValueStore for MemoryKeyValueStore {
@@ -56,6 +75,7 @@ impl KeyValueStore for MemoryKeyValueStore {
     }
 
     fn set(&mut self, key: &[u8], value: &[u8]) -> Result<(), KeyValueError> {
+        self.check_room(key, value)?;
         self.entries.insert(key.to_vec(), value.to_vec());
         Ok(())
     }
@@ -248,6 +268,7 @@ impl<L: KeyValueLog> KeyValueStore for LogKeyValueStore<L> {
 
     fn set(&mut self, key: &[u8], value: &[u8]) -> Result<(), KeyValueError> {
         check_sizes(key, value)?;
+        self.memory.check_room(key, value)?;
         // Durable before visible: a failed append leaves the in-memory copy unchanged.
         self.append(&encode_record(OP_SET, key, value))?;
         self.memory.set(key, value)
@@ -728,5 +749,30 @@ mod tests {
         store.delete(b"k").unwrap();
         store.delete(b"k").unwrap();
         assert_eq!(store.get(b"k"), None);
+    }
+
+    /// The guest reaches the store with plain port writes, so nothing but the store itself keeps
+    /// it from filling the host's memory and disk with keys.
+    #[test]
+    fn a_full_store_refuses_more_keys_but_still_replaces_and_deletes() {
+        let value = vec![7; MAX_VALUE_BYTES];
+        let stores: [Box<dyn KeyValueStore>; 2] = [
+            Box::new(MemoryKeyValueStore::new()),
+            Box::new(LogKeyValueStore::new(VecLog::default()).unwrap()),
+        ];
+        for mut store in stores {
+            let stored = (0..1000u32)
+                .take_while(|index| store.set(&index.to_le_bytes(), &value).is_ok())
+                .count();
+            assert!(
+                stored >= 32,
+                "{stored} is too few for a machine's variables"
+            );
+            assert!(stored < 1000, "no limit");
+            store.set(&0u32.to_le_bytes(), b"small").unwrap();
+            store.set(&0u32.to_le_bytes(), &value).unwrap();
+            store.delete(&1u32.to_le_bytes()).unwrap();
+            store.set(b"another", b"value").unwrap();
+        }
     }
 }

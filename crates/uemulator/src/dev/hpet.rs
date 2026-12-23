@@ -110,8 +110,13 @@ fn ticks_in(nanoseconds: u64) -> u64 {
     (nanoseconds as u128 * FEMTOSECONDS_PER_NANOSECOND / CLOCK_PERIOD_FEMTOSECONDS as u128) as u64
 }
 
-fn nanoseconds_for(ticks: u64) -> u64 {
-    (ticks as u128 * CLOCK_PERIOD_FEMTOSECONDS as u128).div_ceil(FEMTOSECONDS_PER_NANOSECOND) as u64
+/// `None` when they are more nanoseconds than a `u64` holds: about 8 % of the counter's range.
+fn nanoseconds_for(ticks: u64) -> Option<u64> {
+    let femtoseconds = ticks as u128 * CLOCK_PERIOD_FEMTOSECONDS as u128;
+    femtoseconds
+        .div_ceil(FEMTOSECONDS_PER_NANOSECOND)
+        .try_into()
+        .ok()
 }
 
 impl Hpet {
@@ -180,7 +185,10 @@ impl Hpet {
         }
         // The exact time the counter reaches the comparator, from the epoch it counts from, so
         // a periodic timer does not drift by the rounding of each period.
-        timer.deadline_ns = Some(epoch_ns + nanoseconds_for(ticks_since_epoch + ahead));
+        timer.deadline_ns = ticks_since_epoch
+            .checked_add(ahead)
+            .and_then(nanoseconds_for)
+            .and_then(|nanoseconds| epoch_ns.checked_add(nanoseconds));
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
@@ -199,9 +207,21 @@ impl Hpet {
             self.fire(index);
             // A periodic timer that was not serviced for several periods fires once per tick
             // call, not once per missed period: the guest only sees "interrupt pending" anyway.
+            // The comparator goes past the counter in whole periods: left behind it, a 64-bit one
+            // would never match again.
+            let counter = self.counter(now_ns);
             let timer = &mut self.timers[index];
             if timer.config & TIMER_PERIODIC != 0 && timer.period != 0 {
-                timer.comparator = timer.comparator.wrapping_add(timer.period);
+                let mask = if timer.config & TIMER_32BIT_MODE != 0 {
+                    MASK_32BIT
+                } else {
+                    u64::MAX
+                };
+                let behind = counter.wrapping_sub(timer.comparator) & mask;
+                let missed = behind.checked_div(timer.period & mask).unwrap_or(0);
+                timer.comparator = timer
+                    .comparator
+                    .wrapping_add(timer.period.wrapping_mul(missed + 1));
                 self.arm(index, now_ns);
             } else {
                 self.timers[index].deadline_ns = None;
@@ -229,6 +249,13 @@ impl Hpet {
         } else {
             self.outputs.push(HpetOutput::Pulse { pin });
         }
+    }
+
+    /// The pin timer `index` drives by level, if it does.
+    fn level_pin(&self, index: usize) -> Option<u8> {
+        let config = self.timers[index].config;
+        (config & (TIMER_LEVEL_TRIGGERED | TIMER_FSB_ENABLE) == TIMER_LEVEL_TRIGGERED)
+            .then_some(((config >> TIMER_ROUTE_SHIFT) & TIMER_ROUTE_MASK) as u8)
     }
 
     pub fn take_outputs(&mut self) -> Vec<HpetOutput> {
@@ -333,6 +360,7 @@ impl Hpet {
     }
 
     fn write_timer_config(&mut self, index: usize, new: u64, now_ns: u64) {
+        let asserted_pin = self.level_pin(index);
         let timer = &mut self.timers[index];
         timer.config = (timer.config & TIMER_READ_ONLY) | (new & TIMER_WRITABLE);
         // The route field only takes pins the timer is capable of.
@@ -340,9 +368,14 @@ impl Hpet {
         if TIMER_ROUTE_CAPABILITY >> route & 1 == 0 {
             timer.config &= !(TIMER_ROUTE_MASK << TIMER_ROUTE_SHIFT);
         }
-        // Switching to edge mode drops an asserted level.
-        if timer.config & TIMER_LEVEL_TRIGGERED == 0 {
+        // An asserted timer that goes to edge or FSB delivery, or to another pin, lets go of its
+        // line. The status bit goes with it, or the guest's clearing it would lower the new pin.
+        if let Some(pin) = asserted_pin
+            && self.interrupt_status & (1 << index) != 0
+            && self.level_pin(index) != asserted_pin
+        {
             self.interrupt_status &= !(1 << index);
+            self.outputs.push(HpetOutput::Level { pin, high: false });
         }
         self.arm(index, now_ns);
     }
@@ -382,6 +415,10 @@ mod tests {
 
     const NOW: u64 = 1_000_000;
     const PIN: u8 = 22;
+
+    fn nanoseconds_for(ticks: u64) -> u64 {
+        super::nanoseconds_for(ticks).unwrap()
+    }
 
     fn read(hpet: &Hpet, offset: u64, size: u8, now: u64) -> u64 {
         hpet.mmio_read(HPET_BASE + offset, size, now)
@@ -582,5 +619,56 @@ mod tests {
         enable(&mut hpet, 0);
         program_oneshot(&mut hpet, 0, 0x10, TIMER_32BIT_MODE, 0);
         assert_eq!(hpet.next_deadline(), Some(nanoseconds_for(0x110)));
+    }
+
+    fn program_periodic(hpet: &mut Hpet, first: u64, period: u64) {
+        let config = TIMER_INTERRUPT_ENABLE
+            | TIMER_PERIODIC
+            | TIMER_SET_VALUE
+            | (PIN as u64) << TIMER_ROUTE_SHIFT;
+        write(hpet, timer_offset(0, TIMER_CONFIG), 8, config, 0);
+        write(hpet, timer_offset(0, TIMER_COMPARATOR), 8, first, 0);
+        write(hpet, timer_offset(0, TIMER_COMPARATOR), 8, period, 0);
+    }
+
+    /// A host that stalls for a few periods must not stop the timer for good: its comparator has
+    /// to move past the counter, not just one period on.
+    #[test]
+    fn a_periodic_timer_serviced_several_periods_late_keeps_its_phase() {
+        let mut hpet = Hpet::new();
+        enable(&mut hpet, 0);
+        program_periodic(&mut hpet, 500, 200);
+        hpet.tick(nanoseconds_for(1250));
+        assert_eq!(hpet.take_outputs().len(), 1);
+        assert_eq!(hpet.next_deadline(), Some(nanoseconds_for(1300)));
+    }
+
+    /// 2^62 ticks are more nanoseconds than fit in 64 bits.
+    #[test]
+    fn a_comparator_centuries_away_does_not_fire_early() {
+        let mut hpet = Hpet::new();
+        enable(&mut hpet, 0);
+        program_oneshot(&mut hpet, 0, 1 << 62, 0, NOW);
+        assert_eq!(hpet.next_deadline(), None);
+    }
+
+    #[test]
+    fn an_asserted_level_is_lowered_when_the_timer_leaves_its_pin() {
+        let lowered = vec![HpetOutput::Level {
+            pin: PIN,
+            high: false,
+        }];
+        // To edge mode, and to another pin.
+        for (extra, pin) in [(0, PIN), (TIMER_LEVEL_TRIGGERED, PIN + 1)] {
+            let mut hpet = Hpet::new();
+            enable(&mut hpet, 0);
+            program_oneshot(&mut hpet, 2, 100, TIMER_LEVEL_TRIGGERED, 0);
+            hpet.tick(nanoseconds_for(100));
+            hpet.take_outputs();
+            let config = TIMER_INTERRUPT_ENABLE | (pin as u64) << TIMER_ROUTE_SHIFT | extra;
+            write(&mut hpet, timer_offset(2, TIMER_CONFIG), 8, config, 0);
+            assert_eq!(hpet.take_outputs(), lowered);
+            assert_eq!(read(&hpet, REG_INTERRUPT_STATUS, 8, 0), 0);
+        }
     }
 }

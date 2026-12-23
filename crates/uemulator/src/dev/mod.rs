@@ -562,8 +562,10 @@ impl Devices {
                 (None, Vec::new())
             }
             DiskBus::Virtio => {
-                for disk in cfg.disks {
-                    let block = VirtioBlk::new(disk).with_queue_per_cpu(cfg.cpus);
+                for (index, disk) in cfg.disks.into_iter().enumerate() {
+                    let block = VirtioBlk::new(disk)
+                        .with_queue_per_cpu(cfg.cpus)
+                        .with_index(index);
                     virtio_devices.push(Transport::new(Box::new(block)));
                 }
                 (None, cfg.cdroms)
@@ -880,8 +882,7 @@ impl Devices {
     pub fn next_device_deadline(&self, now: u64) -> Option<u64> {
         [
             self.pit.next_deadline(),
-            self.rtc_next_periodic
-                .filter(|_| self.cmos[CMOS_STATUS_B] & CMOS_STATUS_B_PERIODIC_INTERRUPT != 0),
+            self.rtc_deadline(),
             self.uart.next_deadline(),
             self.hpet.next_deadline(),
             self.pm.next_deadline(now),
@@ -909,8 +910,7 @@ impl Devices {
     pub fn next_deadline(&self, now: u64) -> Option<u64> {
         [
             self.pit.next_deadline(),
-            self.rtc_next_periodic
-                .filter(|_| self.cmos[CMOS_STATUS_B] & CMOS_STATUS_B_PERIODIC_INTERRUPT != 0),
+            self.rtc_deadline(),
             self.uart.next_deadline(),
             self.hpet.next_deadline(),
             self.pm.next_deadline(now),
@@ -1818,6 +1818,17 @@ impl Devices {
         Some((1u64 << (rate - 1)) * NS_PER_SECOND / RTC_TIME_BASE_HZ)
     }
 
+    /// When the next RTC interrupt that status B enables is due.
+    fn rtc_deadline(&self) -> Option<u64> {
+        let status_b = self.cmos[CMOS_STATUS_B];
+        let periodic = self
+            .rtc_next_periodic
+            .filter(|_| status_b & CMOS_STATUS_B_PERIODIC_INTERRUPT != 0);
+        let update = (status_b & CMOS_STATUS_B_UPDATE_INTERRUPT != 0)
+            .then(|| (self.rtc_updated_second + 1) * NS_PER_SECOND);
+        [periodic, update].into_iter().flatten().min()
+    }
+
     /// Raises the RTC's periodic and update-ended flags that came due by `now`, with IRQ 8 when
     /// status B enables them. The periodic flag is set whether or not its interrupt is on: the
     /// MC146818 counts regardless, and guests poll it.
@@ -2374,6 +2385,21 @@ mod tests {
             cmos_read(&mut dev, CMOS_STATUS_C as u8, NS_PER_SECOND) & 0x90,
             0x90
         );
+    }
+
+    /// A halted guest on the virtual clock skips to the next deadline: without one it would wait
+    /// for the interrupt with time standing still.
+    #[test]
+    fn the_rtc_update_ended_interrupt_has_a_deadline() {
+        let mut dev = bus();
+        cmos_write(&mut dev, CMOS_STATUS_B as u8, 0x12);
+        assert_eq!(dev.next_deadline(0), Some(NS_PER_SECOND));
+        assert_eq!(dev.next_device_deadline(0), Some(NS_PER_SECOND));
+        let mut ram = vec![0u8; 4096];
+        dev.tick(NS_PER_SECOND, &mut test_mem(&mut ram));
+        assert_eq!(dev.next_deadline(NS_PER_SECOND), Some(2 * NS_PER_SECOND));
+        cmos_write(&mut dev, CMOS_STATUS_B as u8, CMOS_STATUS_B_VALUE);
+        assert_eq!(dev.next_deadline(NS_PER_SECOND), None);
     }
 
     #[test]
