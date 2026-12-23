@@ -2172,6 +2172,9 @@ impl Cpu {
                 self.check_io_permission(port, size)
             }
             // sldt, str; lldt, ltr
+            0x100 if self.cr0 & CR0_PE == 0 || self.eflags & VM != 0 => {
+                Err(Exception::invalid_opcode())
+            }
             0x100 if reg < 2 => self.umip_check(),
             0x100 => self.need_cpl0(),
             0x101 if reg == GROUP7_SMSW => self.umip_check(),
@@ -5797,6 +5800,35 @@ mod tests {
         run(&mut h);
         assert_eq!(exit(&h), (VMEXIT_INVPCID, SCRATCH, 2));
         assert_eq!(get(&h, VMCB_NEXT_RIP, 8), GUEST_CODE + 5);
+    }
+
+    /// SLDT, STR, LLDT and LTR do not exist in real and virtual-8086 mode: #UD, whatever is
+    /// intercepted.
+    #[test]
+    fn system_segment_instructions_are_undefined_before_their_intercept_without_segments() {
+        const UD: u64 = 6;
+        for (cr0, flags) in [(0, 0), (CR0_PE, VM)] {
+            let cpl = if flags == VM { USER_CPL } else { 0 };
+            for reg in 0..4 {
+                let mut h = rig(&[]);
+                h.write(0x7c00, &[0x0f, 0x00, 0xc0 | reg << 3]);
+                intercept_everything(&mut h);
+                set_guest_mode(&mut h, 0, cr0, 0, 0, 0);
+                let segment = crate::cpu::modes::real_mode_segment(0, cpl);
+                for offset in [SAVE_ES, SAVE_CS, SAVE_SS, SAVE_DS] {
+                    put_segment(&mut h, offset, segment);
+                }
+                put(&mut h, SAVE_CPL, 1, cpl as u64);
+                put(&mut h, SAVE_RFLAGS, 8, flags | RESERVED_ONE);
+                put(&mut h, SAVE_RIP, 8, 0x7c00);
+                run(&mut h);
+                assert_eq!(
+                    get(&h, VMCB_EXITCODE, 8),
+                    VMEXIT_EXCEPTION + UD,
+                    "0f 00 /{reg}, flags {flags:#x}"
+                );
+            }
+        }
     }
 
     /// VMRUN loads the VMCB's RFLAGS whole: a guest that exited in virtual-8086 mode goes back to
