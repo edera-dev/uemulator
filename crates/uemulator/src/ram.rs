@@ -83,15 +83,26 @@ pub(crate) fn zeroed_bytes(len: usize) -> Option<Vec<u8>> {
 
 const PAGE_BYTES: usize = 4096;
 
+/// The longest block for RAM, its alignment included, that comes from the allocator.
+/// WebAssembly's writes zeros over the block even when its memory is new, which commits all of
+/// it: larger RAM is grown there, so it costs what the guest touches. But that is never given
+/// back, so the small machines of tests stay below.
+const LARGEST_ALLOCATED: usize = if cfg!(target_arch = "wasm32") {
+    256 << 20
+} else {
+    isize::MAX as usize
+};
+
 /// What keeps a `GuestRam`'s memory alive.
 enum Backing {
     /// From the global allocator. Never touched except to free it on drop; a `Vec` does not move
     /// its heap buffer, so the block's pointer stays valid.
     Allocated(#[allow(dead_code)] Vec<u8>),
-    /// Pages added to the module's memory with `memory.grow`, for RAM the allocator cannot hand
-    /// out (more than `isize::MAX` bytes). WebAssembly memory never shrinks, so these are never
-    /// freed: the web page runs one machine per instance, and `GuestRam::zeroed_again` reuses
-    /// them across a guest reboot instead of growing a second copy that would not fit.
+    /// Pages added to the module's memory with `memory.grow`, for RAM past `LARGEST_ALLOCATED`,
+    /// some of it more than the allocator could hand out (`isize::MAX` bytes). WebAssembly memory
+    /// never shrinks, so these are never freed: the web page, the Apple app and `hack/wasm` make
+    /// an instance for every machine, and `GuestRam::zeroed_again` reuses them across a guest
+    /// reboot instead of growing a second copy that would not fit.
     #[cfg(target_arch = "wasm32")]
     Grown,
 }
@@ -145,7 +156,7 @@ impl GuestRam {
         // Not a `Layout` with that alignment: the standard library would clear the memory itself
         // then, which commits every page the guest has not touched.
         const TO_ALIGN: usize = PAGE_BYTES - 1;
-        if length <= isize::MAX as usize - TO_ALIGN {
+        if length <= LARGEST_ALLOCATED - TO_ALIGN {
             let bytes = zeroed_bytes(length + TO_ALIGN)?;
             let start = bytes.as_ptr().align_offset(PAGE_BYTES);
             return Some(GuestRam::inside(bytes, start, length));
@@ -805,13 +816,23 @@ mod tests {
     #[test]
     fn zeroed_ram_starts_a_page() {
         // Small ones too, which no allocator aligns by itself.
-        for length in [1, 100, 1 << 12, (1 << 16) + 1, 1 << 24] {
+        let grown = cfg!(target_arch = "wasm32").then_some(LARGEST_ALLOCATED + 1);
+        let lengths = [1, 100, 1 << 12, (1 << 16) + 1, 1 << 24];
+        for length in lengths.into_iter().chain(grown) {
             let ram = GuestRam::zeroed(length).unwrap();
             assert_eq!(ram.base() as usize % PAGE_BYTES, 0, "{length}");
             assert_eq!(ram.len(), length);
             assert_eq!(ram.zeroed_again().unwrap().base() as usize % PAGE_BYTES, 0);
         }
         assert_eq!(GuestRam::zeroed(0).unwrap().len(), 0);
+        #[cfg(target_arch = "wasm32")]
+        for (length, is_grown) in [
+            (LARGEST_ALLOCATED - PAGE_BYTES, false),
+            (LARGEST_ALLOCATED, true),
+        ] {
+            let ram = GuestRam::zeroed(length).unwrap();
+            assert_eq!(matches!(ram.block.backing, Backing::Grown), is_grown);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         for length in [isize::MAX as usize - 1, isize::MAX as usize, usize::MAX] {
             assert!(GuestRam::zeroed(length).is_none());
