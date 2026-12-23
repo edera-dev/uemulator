@@ -2437,8 +2437,9 @@ struct RoundPlan {
 impl Lockstep {
     /// Machines for the batch of the program `seed`; `None` on a host without a JIT.
     fn new(config: Config, seed: u64) -> Option<Lockstep> {
-        /// Where the JIT's RAM starts in a host page: WebAssembly's allocator promises 8 bytes,
-        /// a native mapping whole pages, of which cmpxchg16b needs 16.
+        /// Where the JIT's RAM starts in a host page. A machine's starts one (`GuestRam::zeroed`),
+        /// which would hide a test of the host address where the guest's counts. The host's
+        /// atomics need 8 bytes, natively cmpxchg16b's 16.
         const RAM_PAGE_OFFSETS: [usize; 4] = if cfg!(target_arch = "wasm32") {
             [0, 8, 16, 40]
         } else {

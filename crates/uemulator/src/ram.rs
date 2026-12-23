@@ -81,6 +81,8 @@ pub(crate) fn zeroed_bytes(len: usize) -> Option<Vec<u8>> {
     Some(unsafe { Vec::from_raw_parts(pointer, len, len) })
 }
 
+const PAGE_BYTES: usize = 4096;
+
 /// What keeps a `GuestRam`'s memory alive.
 enum Backing {
     /// From the global allocator. Never touched except to free it on drop; a `Vec` does not move
@@ -118,12 +120,16 @@ pub(crate) struct GuestRam {
 }
 
 impl GuestRam {
-    pub fn new(mut bytes: Vec<u8>) -> Self {
-        let pointer = bytes.as_mut_ptr();
+    pub fn new(bytes: Vec<u8>) -> Self {
         let length = bytes.len();
+        GuestRam::inside(bytes, 0, length)
+    }
+
+    /// The RAM is `length` bytes of `bytes`, from `start` on.
+    fn inside(mut bytes: Vec<u8>, start: usize, length: usize) -> Self {
         GuestRam {
             block: Arc::new(RamBlock {
-                pointer,
+                pointer: bytes[start..][..length].as_mut_ptr(),
                 length,
                 vga_window: AtomicBool::new(false),
                 backing: Backing::Allocated(bytes),
@@ -131,10 +137,18 @@ impl GuestRam {
         }
     }
 
-    /// `length` zeroed bytes, or `None` when the host refuses.
+    /// `length` zeroed bytes from the start of a page, or `None` when the host refuses. In a page
+    /// of the host's a guest access crosses a page or a cache line only where the guest's does,
+    /// and an atomic one is as aligned as the guest has it; glibc puts large allocations 16 bytes
+    /// into a page. Generated code still has to test the guest address (`copy_at_page_offset`).
     pub fn zeroed(length: usize) -> Option<Self> {
-        if length <= isize::MAX as usize {
-            return zeroed_bytes(length).map(GuestRam::new);
+        // Not a `Layout` with that alignment: the standard library would clear the memory itself
+        // then, which commits every page the guest has not touched.
+        const TO_ALIGN: usize = PAGE_BYTES - 1;
+        if length <= isize::MAX as usize - TO_ALIGN {
+            let bytes = zeroed_bytes(length + TO_ALIGN)?;
+            let start = bytes.as_ptr().align_offset(PAGE_BYTES);
+            return Some(GuestRam::inside(bytes, start, length));
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -190,23 +204,16 @@ impl GuestRam {
         Some(copy)
     }
 
-    /// A copy whose byte 0 is `offset` bytes into a host page. The allocator promises no more than
-    /// a few bytes of alignment, and generated code must not count on what it happens to give.
+    /// A copy whose byte 0 is `offset` bytes into a page. Generated code that mistakes a host
+    /// address for the guest's is right as long as `zeroed` aligns the RAM.
     #[cfg(test)]
     pub fn copy_at_page_offset(&self, offset: usize) -> Self {
-        const HOST_PAGE_BYTES: usize = 4096;
-        let mut bytes = vec![0; self.len() + 2 * HOST_PAGE_BYTES];
-        let to_page = bytes.as_ptr().align_offset(HOST_PAGE_BYTES);
-        let start = to_page + offset;
+        let mut bytes = vec![0; self.len() + 2 * PAGE_BYTES];
+        let start = bytes.as_ptr().align_offset(PAGE_BYTES) + offset;
         bytes[start..start + self.len()].copy_from_slice(&self[0..]);
-        GuestRam {
-            block: Arc::new(RamBlock {
-                pointer: bytes[start..].as_mut_ptr(),
-                length: self.len(),
-                vga_window: AtomicBool::new(self.has_vga_window()),
-                backing: Backing::Allocated(bytes),
-            }),
-        }
+        let copy = GuestRam::inside(bytes, start, self.len());
+        copy.set_vga_window(self.has_vga_window());
+        copy
     }
 
     /// Host address of byte 0.
@@ -793,6 +800,22 @@ mod tests {
         let again = ram.zeroed_again().unwrap();
         assert_eq!(again.len(), 1 << 16);
         assert!(again[0..1 << 16].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn zeroed_ram_starts_a_page() {
+        // Small ones too, which no allocator aligns by itself.
+        for length in [1, 100, 1 << 12, (1 << 16) + 1, 1 << 24] {
+            let ram = GuestRam::zeroed(length).unwrap();
+            assert_eq!(ram.base() as usize % PAGE_BYTES, 0, "{length}");
+            assert_eq!(ram.len(), length);
+            assert_eq!(ram.zeroed_again().unwrap().base() as usize % PAGE_BYTES, 0);
+        }
+        assert_eq!(GuestRam::zeroed(0).unwrap().len(), 0);
+        #[cfg(not(target_arch = "wasm32"))]
+        for length in [isize::MAX as usize - 1, isize::MAX as usize, usize::MAX] {
+            assert!(GuestRam::zeroed(length).is_none());
+        }
     }
 
     #[test]
