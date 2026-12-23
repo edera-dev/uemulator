@@ -1,9 +1,9 @@
 use super::*;
-use crate::cpu::exception::{VECTOR_GENERAL_PROTECTION, VECTOR_INVALID_OPCODE};
+use crate::cpu::exception::{VECTOR_GENERAL_PROTECTION, VECTOR_INVALID_OPCODE, VECTOR_PAGE_FAULT};
 use crate::cpu::test_support::*;
 use crate::machine::ExitReason;
 use crate::testkit::{
-    CODE_BASE, HLT, Harness, R8, RAX, RCX, SCRATCH, STACK_TOP, assert_jit_matches_interpreter,
+    CODE_BASE, HLT, Harness, R8, RAX, RCX, RDI, SCRATCH, STACK_TOP, assert_jit_matches_interpreter,
     run_both,
 };
 
@@ -319,6 +319,33 @@ fn a_faulting_instruction_does_not_retire() {
         program(&mut h, 0, INSTRUCTIONS, 0);
         assert_eq!(run_machine_loop(&mut h), ExitReason::Shutdown);
         assert_eq!(h.cpu.gpr[RAX], 1, "jit {jit}: only the xor retired");
+    }
+}
+
+/// Its finished iterations took cycles, but the instruction did not retire.
+#[test]
+fn a_rep_string_that_faults_partway_does_not_retire() {
+    const HANDLER: u64 = SCRATCH + 0x2000;
+    const UNMAPPED: u64 = 1 << 32;
+    const BEFORE: u64 = 5;
+    for jit in [false, true] {
+        // rep stosb
+        let mut h = Harness::new(&[0xf3, 0xaa]);
+        if jit && !h.enable_jit() {
+            continue;
+        }
+        install_idt(&mut h);
+        h.cpu.seg[SEG_CS] = h.cpu.load_desc_seg(KERNEL_CS, true).unwrap();
+        set_gate(&mut h, VECTOR_PAGE_FAULT, Gate::interrupt(HANDLER));
+        h.write(HANDLER, &READ_COUNTERS_0_AND_1);
+        h.cpu.gpr[RDI] = UNMAPPED - BEFORE;
+        h.cpu.gpr[RCX] = BEFORE * 2;
+        program(&mut h, 0, INSTRUCTIONS, 0);
+        program(&mut h, 1, CYCLES, 0);
+        assert_eq!(run_machine_loop(&mut h), ExitReason::Shutdown);
+        assert_eq!(h.cpu.gpr[R8], 1, "jit {jit}: only the xor retired");
+        // The rep, its iterations, and xor, rdpmc, mov, mov.
+        assert_eq!(h.cpu.gpr[RAX], 1 + BEFORE + 4, "jit {jit}");
     }
 }
 

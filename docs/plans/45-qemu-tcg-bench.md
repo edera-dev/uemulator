@@ -377,7 +377,7 @@ That is the same order of magnitude as round 8 of `20-jit-perf.md`, which put a 
 - **What happens:** musl's x86_64 `memcpy` (disassembled from the static tcgbench) copies the unaligned head and the tail below 8 bytes with a single `movsb` in a loop. A 4-byte copy costs `rep movsq` with rcx = 0 and then four bare `movsb`.
   - musl's `qsort` moves its 4-byte elements with `memcpy` (its `cycle` calls `memcpy` twice per element moved, checked in the disassembly), so sorting 1M of them sends 114.7M bare `movsb` to the interpreter.
   - Round 10 lowered `rep movs`/`rep stos` up to 512 bytes, but not the forms without a rep prefix.
-- **Fix:** lower bare movs/stos (and lods, which costs nothing extra) at every element size on all three backends. A bare movs is the inline rep path with one element and no rcx update. It needs the same direction-flag handling and segment rules (`helpers.rs`, `string_op`).
+- **Fix:** lower bare movs/stos (and lods, which costs nothing extra) at every element size on all three backends. A bare movs is the inline rep path with one element and no rcx update. It needs the same direction-flag handling and segment rules (`helpers.rs`, `string_iterations`).
 - **Expected:**
   - At 9 ns per fallback this is about 1 s, which would bring the row to about 2.8 s, ahead of QEMU's 3.30 s.
   - It also helps every musl binary in this guest: 24M of the baseline's fallbacks (making the corpus), 2.3M in shell-builtins, 1.6M in shell-text and some in rsa.

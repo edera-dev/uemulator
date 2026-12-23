@@ -449,6 +449,35 @@ fn a_repeated_string_instruction_traps_between_iterations() {
     );
 }
 
+/// Single-stepped, each iteration is a step of its own, so the one that faults has none before it.
+#[test]
+fn a_single_stepped_string_instruction_faults_after_a_trap_for_each_iteration() {
+    const UNMAPPED: u64 = 1 << 32;
+    const BEFORE: u64 = 2;
+    on_both_engines(
+        &REP_STOSB,
+        |h| {
+            h.cpu.eflags |= TF;
+            h.cpu.gpr[RCX] = 16;
+            h.cpu.gpr[7] = UNMAPPED - BEFORE;
+        },
+        |h, engine| {
+            for done in 1..=BEFORE {
+                assert_eq!(h.run(100), DEBUG_TRAP, "{engine}");
+                assert_eq!(h.cpu.rip, CODE_BASE, "{engine}");
+                assert_eq!(h.cpu.gpr[RCX], 16 - done, "{engine}");
+                assert_eq!(h.cpu.icount, 2 * done, "{engine}");
+                assert_eq!(h.cpu.pmu.unretired, 2 * done, "{engine}");
+            }
+            let stop = h.run(100);
+            assert!(matches!(stop, Stop::Fault { vector: 14, .. }), "{stop:?}");
+            assert_eq!(h.cpu.gpr[RCX], 16 - BEFORE, "{engine}");
+            assert_eq!(h.cpu.icount, 2 * BEFORE + 1, "{engine}");
+            assert_eq!(h.cpu.pmu.unretired, 2 * BEFORE, "{engine}");
+        },
+    );
+}
+
 #[test]
 fn bus_lock_detect_traps_after_a_split_lock_and_clears_dr6_bit_11() {
     on_both_engines(
