@@ -37,6 +37,71 @@ impl Drop for Writable<'_> {
     }
 }
 
+/// Patches of single words (`ExecMem::write_word`) that share the barriers of their cache
+/// maintenance, most of what flushing one word costs. The words are in memory at once, but other
+/// cores may run the old ones until this is dropped: a caller that needs them gone (an unlinked
+/// block) or something written before them (the block a link goes to) must see to that order.
+pub(crate) struct WordPatches<'a> {
+    memory: &'a ExecMem,
+    _writable: Writable<'a>,
+    patched: [*const u32; PATCHES_PER_FLUSH],
+    count: usize,
+}
+
+/// macOS's `sys_icache_invalidate` puts a barrier after every 20 lines on some chips; so does this.
+const PATCHES_PER_FLUSH: usize = 20;
+
+impl WordPatches<'_> {
+    /// `ExecMem::write_word`, its flush put off.
+    pub fn write(&mut self, offset: usize, word: u32) {
+        if self.count == PATCHES_PER_FLUSH {
+            self.flush();
+        }
+        self.patched[self.count] = self.memory.store_word(offset, word);
+        self.count += 1;
+    }
+
+    fn flush(&mut self) {
+        // SAFETY: `store_word` checked that the words are in the mapping.
+        unsafe { flush_words(&self.patched[..self.count]) };
+        self.count = 0;
+    }
+}
+
+impl Drop for WordPatches<'_> {
+    fn drop(&mut self) {
+        if self.count != 0 {
+            self.flush();
+        }
+    }
+}
+
+/// `imp::flush` for single words anywhere, with one set of barriers. An aligned word is in one
+/// cache line, so the line's size does not matter. Apple cores need no `dc cvau`, nor does any
+/// with CTR_EL0.IDC, but macOS does not let a program read that register.
+#[cfg(all(target_arch = "aarch64", not(windows)))]
+unsafe fn flush_words(words: &[*const u32]) {
+    use core::arch::asm;
+    unsafe {
+        #[cfg(not(target_vendor = "apple"))]
+        for &word in words {
+            asm!("dc cvau, {}", in(reg) word, options(nostack, preserves_flags));
+        }
+        asm!("dsb ish", options(nostack, preserves_flags));
+        for &word in words {
+            asm!("ic ivau, {}", in(reg) word, options(nostack, preserves_flags));
+        }
+        asm!("dsb ish", "isb", options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(not(all(target_arch = "aarch64", not(windows))))]
+unsafe fn flush_words(words: &[*const u32]) {
+    for &word in words {
+        unsafe { imp::flush(word as *mut u8, core::mem::size_of::<u32>()) };
+    }
+}
+
 // The mapping is owned by this value. It is shared between threads on purpose: they execute
 // blocks while another thread writes new ones and patches links. Writers must be serialized by
 // the caller (`Jit`'s lock) and write only code no thread can reach yet, except through
@@ -97,6 +162,21 @@ impl ExecMem {
     /// other threads may be executing (a block link): they run either the old word or the new,
     /// never a mix. Same write protection and cache handling as `write_bytes`.
     pub fn write_word(&self, offset: usize, word: u32) {
+        self.patches().write(offset, word);
+    }
+
+    /// Starts a run of `write_word`s; like `writable`, only while holding the JIT's lock.
+    pub fn patches(&self) -> WordPatches<'_> {
+        WordPatches {
+            memory: self,
+            _writable: self.writable(),
+            patched: [core::ptr::null(); PATCHES_PER_FLUSH],
+            count: 0,
+        }
+    }
+
+    /// The caller holds a `writable` scope and flushes.
+    fn store_word(&self, offset: usize, word: u32) -> *const u32 {
         assert!(
             offset.is_multiple_of(core::mem::size_of::<u32>())
                 && offset
@@ -107,10 +187,9 @@ impl ExecMem {
         );
         unsafe {
             let target = self.ptr.add(offset) as *mut u32;
-            let _writable = self.writable();
             core::sync::atomic::AtomicU32::from_ptr(target)
                 .store(word, core::sync::atomic::Ordering::Release);
-            imp::flush(target as *mut u8, core::mem::size_of::<u32>());
+            target
         }
     }
 
@@ -578,6 +657,22 @@ mod tests {
         mem.write_bytes(0, &[1, 1, 1, 1]);
         mem.write_bytes(2, &[2, 2]);
         assert_eq!(contents(&mem, 0, 4), [1, 1, 2, 2]);
+    }
+
+    #[test]
+    fn patches_land_at_once_and_go_on_past_one_flush() {
+        const PATCHES: usize = 2 * PATCHES_PER_FLUSH + 1;
+        let mem = mapping();
+        let mut patches = mem.patches();
+        for index in 0..PATCHES {
+            patches.write(4 * index, index as u32 + 1);
+        }
+        assert_eq!(patches.count, 1);
+        let written = contents(&mem, 0, 4 * PATCHES);
+        drop(patches);
+        for (index, word) in written.chunks(4).enumerate() {
+            assert_eq!(word, (index as u32 + 1).to_le_bytes());
+        }
     }
 
     #[test]

@@ -566,6 +566,117 @@ impl Cpu {
         Ok(())
     }
 
+    /// `x87` for what long double code is made of (musl parses and prints every number through
+    /// it), in the state such code runs in: 64-bit code, FCW as fninit leaves it, nothing
+    /// pending, operands present, and for the arithmetic normal numbers or zeros. `None`, with
+    /// nothing changed or accessed, leaves the instruction to `x87`, which gives the same results
+    /// here; only the JIT's helper asks this first, so that comparing the JIT with the
+    /// interpreter compares the two.
+    #[cfg(feature = "jit")]
+    pub(crate) fn x87_common(&mut self, i: &Insn, next: u64) -> Option<ExecResult<()>> {
+        if self.cr0 & (CR0_EM | CR0_TS) != 0
+            || self.fcw != FCW_RESET
+            || self.fsw & FSW_ERROR_SUMMARY != 0
+        {
+            return None;
+        }
+        let mut env = Env::new(FCW_RESET);
+        let group = i.reg & 7;
+        if i.md == 3 {
+            let (first, second, reg, destination, pops) = match (i.op, group) {
+                (0xd8, 0 | 1 | 4 | 5) => (0, (i.rm & 7) as usize, group, 0, false),
+                // The swapped encodings `x87_register_form` describes; swapping the operands of
+                // the subtraction instead comes to the same.
+                (0xdc | 0xde, 0 | 1 | 4 | 5) => {
+                    let sti = (i.rm & 7) as usize;
+                    (0, sti, group, sti, i.op == 0xde)
+                }
+                _ => return None,
+            };
+            if self.st_is_empty(first) || self.st_is_empty(second) {
+                return None;
+            }
+            let (operation, reversed) = arithmetic_for(reg);
+            let mut a = Extended::from_bytes(self.st_raw(first));
+            let mut b = Extended::from_bytes(self.st_raw(second));
+            if reversed {
+                core::mem::swap(&mut a, &mut b);
+            }
+            let result = soft::normal_arithmetic(&mut env, operation, a, b)?;
+            self.set_st(destination, result);
+            if pops {
+                self.fpop();
+            }
+        } else {
+            if i.addr32 || matches!(i.seg as usize, SEG_FS | SEG_GS) {
+                return None;
+            }
+            let load = match (i.op, group) {
+                (0xd9 | 0xdd | 0xdb, 0) | (0xdb | 0xdf, 5) => true,
+                (0xd9 | 0xdd, 2 | 3) | (0xdb, 7) => false,
+                _ => return None,
+            };
+            // The register the push lands on, or ST(0): in use for a store only.
+            let register = if load { STACK_DEPTH - 1 } else { 0 };
+            if self.st_is_empty(register) != load {
+                return None;
+            }
+            let address = self.effective_address(i, next);
+            let outcome = if load {
+                self.x87_common_load(&mut env, i.op, group, address)
+            } else {
+                self.x87_common_store(&mut env, i.op, group, address)
+            };
+            if let Err(fault) = outcome {
+                return Some(Err(fault));
+            }
+        }
+        self.x87_finish(&env);
+        self.rip = next;
+        Some(Ok(()))
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn x87_common_load(
+        &mut self,
+        env: &mut Env,
+        op: u16,
+        group: u8,
+        address: u64,
+    ) -> ExecResult<()> {
+        let value = match (op, group) {
+            (0xd9, _) => soft::load_format(env, SINGLE, self.read(address, 4)?),
+            (0xdd, _) => soft::load_format(env, DOUBLE, self.read(address, 8)?),
+            (0xdb, 0) => Extended::from_integer(self.read(address, 4)? as u32 as i32 as i64),
+            (0xdb, _) => Extended::from_bytes(self.read_extended(address)?),
+            _ => Extended::from_integer(self.read(address, 8)? as i64),
+        };
+        self.fpush_raw(value.to_bytes());
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn x87_common_store(
+        &mut self,
+        env: &mut Env,
+        op: u16,
+        group: u8,
+        address: u64,
+    ) -> ExecResult<()> {
+        let value = Extended::from_bytes(self.st_raw(0));
+        match op {
+            0xd9 => self.write(address, 4, soft::to_format(env, SINGLE, value))?,
+            0xdd => self.write(address, 8, soft::to_format(env, DOUBLE, value))?,
+            _ => self.write_extended(address, value.to_bytes())?,
+        }
+        if group != 2 {
+            self.fpop();
+        }
+        Ok(())
+    }
+
     /// Opcodes d8-df. Register forms (mod == 3) are selected by opcode and the whole ModRM
     /// byte or ModRM.reg; memory forms by opcode and ModRM.reg.
     pub fn x87(&mut self, i: &Insn, next: u64) -> ExecResult<()> {
