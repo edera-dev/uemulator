@@ -83,6 +83,9 @@ const VMEXIT_MCOMMIT: u64 = 0xa3;
 const VMEXIT_TLBSYNC: u64 = 0xa4;
 const VMCB_IOPM_BASE: u64 = 0x40;
 const VMCB_MSRPM_BASE: u64 = 0x48;
+const IOPM_BYTES: u64 = 3 * PAGE_SIZE;
+const MSRPM_BYTES: u64 = 2 * PAGE_SIZE;
+const PHYSICAL_ADDRESS_LIMIT: u64 = 1 << super::sys::PHYSICAL_ADDRESS_BITS;
 const VMCB_TSC_OFFSET: u64 = 0x50;
 const VMCB_ASID: u64 = 0x58;
 /// One byte: which translations VMRUN flushes before it starts the guest (APM 15.16.1).
@@ -1165,6 +1168,9 @@ impl Cpu {
         let guest_s_cet = self.vmcb_read(vmcb, SAVE_S_CET, 8);
         let asid = self.vmcb_read(vmcb, VMCB_ASID, 4);
         let cs = self.vmcb_segment(vmcb, SAVE_CS);
+        // The low bits of a permission map's address are ignored.
+        let iopm = self.vmcb_read(vmcb, VMCB_IOPM_BASE, 8) & !(PAGE_SIZE - 1);
+        let msrpm = self.vmcb_read(vmcb, VMCB_MSRPM_BASE, 8) & !(PAGE_SIZE - 1);
         let long_mode_paging = guest_efer & EFER_LME != 0 && guest_cr0 & CR0_PG_BIT != 0;
         // Consistency checks (APM 15.5.1).
         let invalid = guest_efer & EFER_SVME == 0
@@ -1179,6 +1185,8 @@ impl Cpu {
             || guest_dr7 & DR_HIGH_BITS != 0
             || intercept4 & INTERCEPT_VMRUN == 0
             || asid == 0
+            || iopm > PHYSICAL_ADDRESS_LIMIT - IOPM_BYTES
+            || msrpm > PHYSICAL_ADDRESS_LIMIT - MSRPM_BYTES
             || (long_mode_paging
                 && (guest_cr0 & CR0_PE_BIT == 0
                     || guest_cr4 & CR4_PAE == 0
@@ -1235,8 +1243,8 @@ impl Cpu {
             intercept3,
             intercept4,
             intercept5: self.vmcb_read(vmcb, VMCB_INTERCEPT5, 4) as u32,
-            iopm: self.vmcb_read(vmcb, VMCB_IOPM_BASE, 8),
-            msrpm: self.vmcb_read(vmcb, VMCB_MSRPM_BASE, 8),
+            iopm,
+            msrpm,
             tsc_offset: self.vmcb_read(vmcb, VMCB_TSC_OFFSET, 8),
             nested_cr3: nested.then(|| self.vmcb_read(vmcb, VMCB_N_CR3, 8)),
             nested_walk_controls: if nested {
@@ -3021,6 +3029,9 @@ mod tests {
     fn an_inconsistent_vmcb_is_vmexit_invalid_and_the_host_carries_on() {
         consistency_failure(|h| put(h, SAVE_EFER, 8, EFER_LME | EFER_LMA)); // SVME clear
         consistency_failure(|h| put(h, VMCB_ASID, 4, 0));
+        // a permission map that ends beyond physical memory's limit
+        consistency_failure(|h| put(h, VMCB_IOPM_BASE, 8, (1 << 52) - 0x2000));
+        consistency_failure(|h| put(h, VMCB_MSRPM_BASE, 8, (1 << 52) - 0x1000));
         consistency_failure(|h| put(h, VMCB_INTERCEPT4, 4, 0)); // VMRUN not intercepted
         consistency_failure(|h| put(h, SAVE_CR0, 8, 1 << 32));
         consistency_failure(|h| {
