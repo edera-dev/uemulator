@@ -85,6 +85,42 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
             }
         };
     }
+    // x87 comes first and skips `Cpu::exec`'s prologue for the reason the float arithmetic below
+    // does (musl's number conversions are long double arithmetic). It changes neither AC nor
+    // anything the checks after `exec` look at, but for the code page a store may hit. A lock
+    // prefix is `Cpu::exec`'s.
+    const X87_ESCAPES: core::ops::RangeInclusive<u16> = 0xd8..=0xdf;
+    if X87_ESCAPES.contains(&insn.op)
+        && insn.mode == CodeMode::Long64
+        && !insn.lock
+        && cpu.svm.guest.is_none()
+    {
+        let next = rip.wrapping_add(insn.len as u64);
+        let outcome = match cpu.x87_common(insn, next) {
+            Some(outcome) => outcome,
+            None => cpu.x87(insn, next),
+        };
+        return match outcome {
+            Ok(()) if cpu.block_exit_requested => STATUS_EXIT_REQUESTED,
+            Ok(()) => STATUS_OK,
+            Err(exception) => {
+                cpu.pending = Some(exception);
+                STATUS_EXCEPTION
+            }
+        };
+    }
+    if matches!(insn.op, 0xaa | 0xab)
+        && inline_rep_string(insn)
+        && insn.mode == CodeMode::Long64
+        && cpu.svm.guest.is_none()
+        && cpu.rep_stos_short(
+            insn,
+            rip.wrapping_add(insn.len as u64),
+            INLINE_REP_MAX_BYTES,
+        )
+    {
+        return STATUS_OK;
+    }
     // The register forms of the float arithmetic skip `Cpu::exec`'s prologue, which is most of
     // their cost once the lanes run on the host (`docs/plans/31-host-fpu.md`). What the prologue
     // does that they need is the SVM intercept check and the legacy-mode decode, hence the two
@@ -102,21 +138,7 @@ pub(crate) extern "C" fn helper_exec(cpu: &mut Cpu, insn: &Insn, rip: u64) -> u6
             }
         };
     }
-    // x87 skips it for the same reason (musl's number conversions are long double arithmetic),
-    // but its stores need the checks after the instruction, and a lock prefix `Cpu::exec`.
-    const X87_ESCAPES: core::ops::RangeInclusive<u16> = 0xd8..=0xdf;
-    let result = if insn.mode == CodeMode::Long64
-        && X87_ESCAPES.contains(&insn.op)
-        && !insn.lock
-        && cpu.svm.guest.is_none()
-    {
-        let result = cpu.x87(insn, rip.wrapping_add(insn.len as u64));
-        cpu.forget_ac_translations();
-        result
-    } else {
-        cpu.exec(insn)
-    };
-    match result {
+    match cpu.exec(insn) {
         Ok(()) => {
             // An instruction that set TF, RF, DR7 or DEBUGCTL hands the rest to `step_debug`:
             // generated code never checks for breakpoints. A rep string instruction that stopped

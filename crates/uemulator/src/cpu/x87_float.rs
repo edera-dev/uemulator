@@ -124,6 +124,11 @@ impl Extended {
         }
     }
 
+    fn is_normal(self) -> bool {
+        (1..EXPONENT_SPECIAL).contains(&self.exponent_field())
+            && self.significand & INTEGER_BIT != 0
+    }
+
     fn quieted(self) -> Extended {
         Extended {
             significand: self.significand | QUIET_BIT,
@@ -535,6 +540,113 @@ pub(super) fn arithmetic(
     b: Extended,
 ) -> Extended {
     let before = env.begin();
+    if let Some(result) = normal_arithmetic(env, operation, a, b) {
+        return result;
+    }
+    general_arithmetic(env, operation, a, b, before)
+}
+
+/// The sums and products long double code is made of: normal (or zero) operands and a normal
+/// result, to 64 bits and to nearest. `None`, with nothing raised, leaves the rest to `general_arithmetic`,
+/// which gives the same answers here.
+#[inline]
+pub(super) fn normal_arithmetic(
+    env: &mut Env,
+    operation: Arithmetic,
+    a: Extended,
+    b: Extended,
+) -> Option<Extended> {
+    if env.precision_bits != EXTENDED_PRECISION_BITS || env.rounding != ROUND_NEAREST_EVEN {
+        return None;
+    }
+    if !a.is_normal() || !b.is_normal() {
+        return arithmetic_with_a_zero(operation, a, b);
+    }
+    let (sign, exponent_field, wide) = match operation {
+        Arithmetic::Multiply => (
+            a.sign() != b.sign(),
+            a.exponent_field() as i32 + b.exponent_field() as i32 - EXPONENT_BIAS + 1,
+            a.significand as u128 * b.significand as u128,
+        ),
+        Arithmetic::Add | Arithmetic::Subtract => {
+            let b = if operation == Arithmetic::Subtract {
+                b.negated()
+            } else {
+                b
+            };
+            let magnitude = |x: Extended| (x.exponent_field(), x.significand);
+            let (large, small) = if magnitude(b) > magnitude(a) {
+                (b, a)
+            } else {
+                (a, b)
+            };
+            let widen = |x: Extended| (x.significand as u128) << 63;
+            let aligned = shift_right_sticky(
+                widen(small),
+                (large.exponent_field() - small.exponent_field()) as u32,
+            );
+            let sum = if a.sign() == b.sign() {
+                widen(large) + aligned
+            } else {
+                widen(large) - aligned
+            };
+            if sum == 0 {
+                return Some(Extended::zero(false));
+            }
+            (large.sign(), large.exponent_field() as i32 + 1, sum)
+        }
+        Arithmetic::Divide => return None,
+    };
+    // Bit 127 weighs 2^exponent_field from here on.
+    let shift = wide.leading_zeros();
+    let wide = wide << shift;
+    let exponent_field = exponent_field - shift as i32;
+    let (kept, remainder) = ((wide >> 64) as u64, wide as u64);
+    const HALF: u64 = 1 << 63;
+    let rounded_up = remainder > HALF || remainder == HALF && kept & 1 != 0;
+    let (mut significand, carried) = kept.overflowing_add(rounded_up as u64);
+    if carried {
+        significand = INTEGER_BIT;
+    }
+    // Before the carry too: a result that only rounds up to the smallest normal number is rounded
+    // where a subnormal one is.
+    let rounded_field = exponent_field + carried as i32;
+    if exponent_field < 1 || rounded_field >= EXPONENT_SPECIAL as i32 {
+        return None;
+    }
+    env.condition_1 = Some(rounded_up);
+    if remainder != 0 {
+        env.flags |= EXCEPTION_PRECISION;
+    }
+    Some(Extended::pack(sign, rounded_field as u16, significand))
+}
+
+/// A product with a zero and the sum of a zero and a normal number, which are exact.
+fn arithmetic_with_a_zero(operation: Arithmetic, a: Extended, b: Extended) -> Option<Extended> {
+    let is_zero = |x: Extended| x.exponent_field() == 0 && x.significand == 0;
+    let is_ordinary = |x: Extended| is_zero(x) || x.is_normal();
+    if !is_ordinary(a) || !is_ordinary(b) {
+        return None;
+    }
+    match operation {
+        Arithmetic::Multiply => Some(Extended::zero(a.sign() != b.sign())),
+        // The sign of a zero sum depends on both.
+        Arithmetic::Add | Arithmetic::Subtract if is_zero(a) && is_zero(b) => None,
+        Arithmetic::Add if is_zero(a) => Some(b),
+        Arithmetic::Subtract if is_zero(a) => Some(b.negated()),
+        Arithmetic::Add | Arithmetic::Subtract => Some(a),
+        Arithmetic::Divide => None,
+    }
+}
+
+/// `arithmetic` for any operands and control word. `before` is what `Env::begin` returned.
+fn general_arithmetic(
+    env: &mut Env,
+    operation: Arithmetic,
+    a: Extended,
+    b: Extended,
+    before: u16,
+) -> Extended {
     let x = unpack(env, a);
     let y = unpack(env, b);
     if let Some(nan) = propagate_nan(env, &x, &y) {
@@ -1072,6 +1184,40 @@ pub(super) fn load_format(env: &mut Env, format: Format, bits: u64) -> Extended 
 /// fst m32/m64: `value` rounded to `format` under the rounding control (precision control does
 /// not apply). A NaN keeps the top of its payload; a denormal source raises no DE.
 pub(super) fn to_format(env: &mut Env, format: Format, value: Extended) -> u64 {
+    if let Some(bits) = normal_to_format(env, format, value) {
+        return bits;
+    }
+    general_to_format(env, format, value)
+}
+
+/// `to_format` to nearest for a value well inside the format's normal range; `None`, with nothing
+/// raised, for the rest.
+#[inline]
+fn normal_to_format(env: &mut Env, format: Format, value: Extended) -> Option<u64> {
+    let exponent = value.exponent_field() as i32 - EXPONENT_BIAS + format.bias();
+    // One short of the largest exponent, so that rounding up cannot overflow.
+    if env.rounding != ROUND_NEAREST_EVEN
+        || !value.is_normal()
+        || !(1..format.exponent_mask() as i32 - 1).contains(&exponent)
+    {
+        return None;
+    }
+    let dropped_bits = format.fraction_to_extended();
+    let kept = value.significand >> dropped_bits;
+    let remainder = value.significand & ((1 << dropped_bits) - 1);
+    let half = 1 << (dropped_bits - 1);
+    let rounded_up = remainder > half || remainder == half && kept & 1 != 0;
+    env.condition_1 = Some(rounded_up);
+    if remainder != 0 {
+        env.flags |= EXCEPTION_PRECISION;
+    }
+    // A carry out of the fraction moves on to the exponent.
+    let magnitude = ((exponent as u64) << format.fraction_bits | kept & format.fraction_mask())
+        + rounded_up as u64;
+    Some(format.signed(value.sign(), magnitude))
+}
+
+fn general_to_format(env: &mut Env, format: Format, value: Extended) -> u64 {
     let x = decode(value);
     match x.kind {
         Kind::Unsupported => {
@@ -1156,6 +1302,76 @@ mod tests {
             sign_exponent,
             significand,
         }
+    }
+
+    /// Every shortcut against the general path, on operands whose exponents and significands sit
+    /// near each other, near rounding ties and near the ends of the range.
+    #[test]
+    fn the_paths_for_normal_numbers_match_the_general_ones() {
+        const ROUNDS: usize = 200_000;
+        const EXPONENTS: [u16; 8] = [1, 2, 0x3bff, 0x3c02, 0x3ffe, 0x3fff, 0x43fd, 0x7ffd];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut operand = |near: u16| {
+            let exponent = (near + (random() % 70) as u16).min(EXPONENT_SPECIAL);
+            let sign = (random() as u16) & SIGN_BIT;
+            let low = random();
+            let significand = match random() % 6 {
+                0 => INTEGER_BIT,
+                1 => u64::MAX,
+                2 => INTEGER_BIT | 1 << (low % 63),
+                3 => INTEGER_BIT | 1 << (low % 63) | 1 << (low >> 8 & 31),
+                4 => u64::MAX << (low % 63),
+                _ => INTEGER_BIT | low,
+            };
+            match random() % 16 {
+                0 => raw(sign, 0),
+                _ => raw(exponent | sign, significand),
+            }
+        };
+        let observed = |env: &Env, value: u64| (value, env.flags, env.condition_1);
+        let mut shortcuts = [0usize; 5];
+        for round in 0..ROUNDS {
+            let near = EXPONENTS[round % EXPONENTS.len()];
+            let (a, b) = (operand(near), operand(near));
+            let operations = [Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply];
+            for (index, operation) in operations.into_iter().enumerate() {
+                let mut fast = Env::new(ALL_MASKED);
+                let Some(result) = normal_arithmetic(&mut fast, operation, a, b) else {
+                    assert_eq!((fast.flags, fast.condition_1), (0, Some(false)));
+                    continue;
+                };
+                shortcuts[index] += 1;
+                let mut general = Env::new(ALL_MASKED);
+                let expected = general_arithmetic(&mut general, operation, a, b, 0);
+                assert_eq!(result, expected, "{a:?} {operation:?} {b:?}");
+                assert_eq!(
+                    observed(&fast, 0),
+                    observed(&general, 0),
+                    "{a:?} {operation:?} {b:?}"
+                );
+            }
+            for (index, format) in [SINGLE, DOUBLE].into_iter().enumerate() {
+                let mut fast = Env::new(ALL_MASKED);
+                let Some(bits) = normal_to_format(&mut fast, format, a) else {
+                    assert_eq!((fast.flags, fast.condition_1), (0, Some(false)));
+                    continue;
+                };
+                shortcuts[3 + index] += 1;
+                let mut general = Env::new(ALL_MASKED);
+                let expected = general_to_format(&mut general, format, a);
+                assert_eq!(observed(&fast, bits), observed(&general, expected), "{a:?}");
+            }
+        }
+        assert!(
+            shortcuts.iter().all(|&count| count > ROUNDS / 20),
+            "{shortcuts:?}"
+        );
     }
 
     #[test]
