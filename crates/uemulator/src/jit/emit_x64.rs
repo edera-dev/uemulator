@@ -53,7 +53,8 @@ use super::x64::*;
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{CodeMode, Insn, NO_REG, VEX_OP_FLAG};
 use crate::cpu::flags::{
-    AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, RF, SZP_CF_OF_SRC_CF_BIT, SZP_CF_OF_SRC_OF_BIT, VM, ZF,
+    AC, ARITH, CF, DF, IF, LazyFlagsOp, OF, PF, RF, SF, SZP_CF_OF_SRC_CF_BIT, SZP_CF_OF_SRC_OF_BIT,
+    VM, ZF,
 };
 use crate::cpu::sys::{CR8_MASK, CR8_TPR_SHIFT};
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
@@ -607,6 +608,9 @@ const SCRATCH_B: u8 = RDI;
 const SCRATCH_C: u8 = R8;
 /// Scratch for 64-bit constants stored to `Cpu` (rip, icount), and the overflow bit of shifts.
 const SCRATCH_D: u8 = R10;
+/// The register `Gen::flush_flags` works in: no lowering keeps a value in it across a write to a
+/// guest register, a call or an exit.
+const RECORD_SCRATCH: u8 = SCRATCH_C;
 /// Value being stored to memory or just loaded; moves between a guest register and memory.
 const VALUE: u8 = R9;
 /// Holds the helper address for `call`; helpers are too far away for a rel32 call.
@@ -718,7 +722,12 @@ const KEPT_SLOT: i32 = SAVED_OPERAND_SLOT + 8;
 const HIGH_BYTE_SLOT: i32 = KEPT_SLOT + 8;
 /// `rep_string`'s host destination pointer, for want of a free register.
 const REP_DESTINATION_SLOT: i32 = HIGH_BYTE_SLOT + 8;
-const PARK_BYTES: i32 = REP_DESTINATION_SLOT + 16 - SAVED_ADDR_SLOT;
+/// What a pending flag record names that is in no guest register (`FlagOperand::Saved`, `Carry`):
+/// a quadword, and a byte that is 0 or 1. Written only where the record that names them replaces
+/// the one before: an older one may still be stored from them on an earlier path.
+const FLAG_VALUE_SLOT: i32 = REP_DESTINATION_SLOT + 8;
+const FLAG_CARRY_SLOT: i32 = FLAG_VALUE_SLOT + 8;
+const PARK_BYTES: i32 = FLAG_CARRY_SLOT + 16 - SAVED_ADDR_SLOT;
 /// Where the trampoline keeps the caller's xmm6-15 on hosts whose ABI preserves them
 /// (`PRESERVES_VECTOR_CACHE`), which block code uses for `VectorCache`.
 pub(crate) const VECTOR_CACHE_SAVE_SLOT: i32 = SAVED_ADDR_SLOT + PARK_BYTES;
@@ -969,28 +978,43 @@ enum RmwOp {
     BitTest(u8, u8),
 }
 
-/// An operand of a deferred flag record: a pinned guest register's host register or a constant.
+/// A value a flag record names (`PendingFlags`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum FlagOperand {
-    Host(u8),
+    /// What a guest register holds, pinned or not.
+    Guest(u8),
     Imm(u64),
+    /// A scratch register, for a record stored at once: nothing keeps one past its instruction.
+    Scratch(u8),
+    /// The quadword in `FLAG_VALUE_SLOT`: a value no guest register holds any more.
+    Saved,
+    /// 0 or 1, from the byte in `FLAG_CARRY_SLOT`.
+    Carry,
+    /// CF and OF of a shift by a constant, as `LazyFlagsOp::SzpCfOf` packs them: CF from
+    /// `FLAG_CARRY_SLOT` and OF from the record's result (`Gen::shift_out_to_scratch`).
+    ShiftOut {
+        kind: ShiftKind,
+        count: u8,
+    },
+    /// CF and OF of an imul, both the byte in `FLAG_CARRY_SLOT`.
+    Overflow,
 }
 
-/// The result of a deferred flag record: a pinned guest register's host register holding it,
-/// or a cmp's difference, worked out again when the record is stored.
+/// The result of a flag record: a value, or a cmp's difference, which is worked out when the
+/// record is stored.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum PendingResult {
-    Host(u8),
-    Sub(u8, FlagOperand),
+    Value(FlagOperand),
+    Sub(FlagOperand, FlagOperand),
 }
 
-/// The lazy flag record of a register-only ALU instruction, kept out of `Cpu` while every value
-/// it names still sits in a pinned guest register (or is a constant), as `emit.rs` does on
-/// aarch64: most records are replaced by a later ALU instruction before anything reads them,
-/// and each store cost three. Only the low `size` bytes of the values count (`flags::compute`
-/// and `arch_x64::flags_stub` mask them), so a byte or word result merged into its register
-/// is as good as the narrow value. `Gen::flush_flags` stores it; see `Gen::pending_flags` for
-/// when.
+/// The lazy flag record of a register-only instruction, kept out of `Cpu` while the values it
+/// names stay where they are, as `emit.rs` does on aarch64: most records are replaced by a later
+/// instruction before anything reads them, and each store cost three. Only the low `size` bytes
+/// of the values count (`flags::compute` and `arch_x64::flags_stub` mask them), so a byte or
+/// word result merged into its register is as good as the narrow value. The record of an adc or
+/// sbb has its carry-in in `FLAG_CARRY_SLOT`. `Gen::flush_flags` stores it; see
+/// `Gen::pending_flags` for when.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct PendingFlags {
     lazy_op: LazyFlagsOp,
@@ -1000,13 +1024,71 @@ struct PendingFlags {
 }
 
 impl PendingFlags {
-    fn reads(&self, host: u8) -> bool {
-        let operand = |operand: FlagOperand| operand == FlagOperand::Host(host);
-        let result = match self.result {
-            PendingResult::Host(register) => register == host,
-            PendingResult::Sub(register, other) => register == host || operand(other),
+    fn operands(&self) -> [FlagOperand; 3] {
+        let (first, second) = match self.result {
+            PendingResult::Value(value) => (value, value),
+            PendingResult::Sub(first, second) => (first, second),
         };
-        result || operand(self.source)
+        [first, second, self.source]
+    }
+
+    fn reads(&self, reg: u8) -> bool {
+        self.operands().contains(&FlagOperand::Guest(reg))
+    }
+
+    fn names_scratch(&self) -> bool {
+        self.operands()
+            .iter()
+            .any(|operand| matches!(operand, FlagOperand::Scratch(_)))
+    }
+
+    /// Whether the record is stored without a load: every register it names is pinned.
+    fn names_pinned_only(&self) -> bool {
+        self.operands().iter().all(|operand| match operand {
+            FlagOperand::Guest(reg) => pinned_host(*reg).is_some(),
+            FlagOperand::Saved => false,
+            _ => true,
+        })
+    }
+
+    /// Whether storing the record needs arithmetic that sets the host flags.
+    fn flush_clobbers_host_flags(&self) -> bool {
+        matches!(
+            self.source,
+            FlagOperand::ShiftOut {
+                kind: ShiftKind::Shl | ShiftKind::Shr,
+                ..
+            }
+        ) || match self.result {
+            PendingResult::Value(_) => false,
+            PendingResult::Sub(first, second) => !difference_by_lea(first, second),
+        }
+    }
+}
+
+/// Whether `first - second` takes `lea`, `not` and moves alone (`Gen::difference_to_scratch`),
+/// which leave the host flags as they are.
+fn difference_by_lea(first: FlagOperand, second: FlagOperand) -> bool {
+    let pinned = |operand| matches!(operand, FlagOperand::Guest(reg) if pinned_host(reg).is_some());
+    matches!(second, FlagOperand::Imm(_)) || pinned(first) && pinned(second)
+}
+
+/// The host flags the conditions read, by EFLAGS bit: what `Gen::live_flags` is made of.
+const CONDITION_FLAGS: u64 = CF | PF | ZF | SF | OF;
+/// Those that depend on the result alone.
+const RESULT_FLAGS: u64 = PF | ZF | SF;
+
+/// The EFLAGS bits condition code `cc` reads.
+fn condition_reads(cc: u8) -> u64 {
+    match cc >> 1 & 7 {
+        0 => OF,
+        1 => CF,
+        2 => ZF,
+        3 => CF | ZF,
+        4 => SF,
+        5 => PF,
+        6 => SF | OF,
+        _ => ZF | SF | OF,
     }
 }
 
@@ -1017,24 +1099,29 @@ impl PendingFlags {
 /// `write_reg`, and leave the block only through the exit functions, which store it. Adding an
 /// opcode here means checking its lowering for the same.
 fn keeps_pending_flags(insn: &Insn) -> bool {
-    const ALU_ADC_ROW: u8 = 2;
-    const ALU_SBB_ROW: u8 = 3;
     if insn.lock || insn.rep != 0 {
         return false;
     }
     let group_row = insn.reg & 7;
     match insn.op {
-        0x00..=0x3f if insn.op & 7 < 6 => {
-            !matches!((insn.op >> 3) as u8 & 7, ALU_ADC_ROW | ALU_SBB_ROW)
-        }
-        0x80 | 0x81 | 0x83 => !matches!(group_row, ALU_ADC_ROW | ALU_SBB_ROW),
+        0x00..=0x3f if insn.op & 7 < 6 => true,
+        0x80 | 0x81 | 0x83 => true,
         0x84 | 0x85 | 0xa8 | 0xa9 => true,
-        // test r/m, imm
-        0xf6 | 0xf7 => group_row <= 1,
+        // test r/m, imm; not; neg
+        0xf6 | 0xf7 => group_row <= 3,
+        // inc, dec
+        0xfe | 0xff => group_row <= 1,
+        // Shifts and rotates (rcl and rcr are the interpreter's)
+        0xc0 | 0xc1 | 0xd0..=0xd3 => !matches!(group_row, 2 | 3),
+        // imul r, r/m and imul r, r/m, imm
+        0x69 | 0x6b | 0x1af => true,
         0x88..=0x8b | 0x8d | 0xb0..=0xbf | 0x50..=0x5f | 0x63 | 0x90 => true,
         0xc6 | 0xc7 => group_row == 0,
+        // cdqe, cqo, bswap
+        0x98 | 0x99 | 0x1c8..=0x1cf => true,
         0x1b6 | 0x1b7 | 0x1be | 0x1bf => true,
-        0x70..=0x7f | 0x180..=0x18f => true,
+        // jcc, cmovcc, setcc
+        0x70..=0x7f | 0x180..=0x18f | 0x140..=0x14f | 0x190..=0x19f => true,
         _ => false,
     }
 }
@@ -1056,10 +1143,27 @@ fn record_replaced_later(insns: &[Insn], index: usize) -> bool {
         match insn.op {
             0x70..=0x7f | 0x180..=0x18f if at == last || insn.imm < 0 => return false,
             0x70..=0x7f | 0x180..=0x18f => {}
-            // The ALU group, test r/m, imm and test, which `keeps_pending_flags` allows only
-            // without adc and sbb: every one sets all the flags from its own operands.
-            0x00..=0x3f | 0x80 | 0x81 | 0x83 | 0x84 | 0x85 | 0xa8 | 0xa9 | 0xf6 | 0xf7 => {
-                return true;
+            // cmovcc and setcc read the record, or the host flags, without storing it.
+            0x140..=0x14f | 0x190..=0x19f => {}
+            // The ALU group, test, neg, imul, inc and dec: every one replaces the record. adc,
+            // sbb, inc and dec take the carry from it first.
+            0x00..=0x3f
+            | 0x80
+            | 0x81
+            | 0x83
+            | 0x84
+            | 0x85
+            | 0xa8
+            | 0xa9
+            | 0x69
+            | 0x6b
+            | 0x1af
+            | 0xfe
+            | 0xff => return true,
+            0xf6 | 0xf7 if insn.reg & 7 != 2 => return true,
+            // A shift by a constant replaces it, a rotate or a shift by cl keeps some of it.
+            0xc0 | 0xc1 | 0xd0..=0xd3 => {
+                return insn.op < 0xd2 && insn.reg & 7 >= SHIFT_SHL;
             }
             _ => {}
         }
@@ -1067,7 +1171,18 @@ fn record_replaced_later(insns: &[Insn], index: usize) -> bool {
     false
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// Where the carry-in of an instruction waits (`Gen::begin_carry_in`).
+#[derive(Clone, Copy)]
+enum CarryIn {
+    /// In the host's CF, or a known record gives it back after a memory access.
+    Remade,
+    /// 0 or 1 in `VALUE`.
+    Value,
+    /// 0 or 1 in the byte at `CARRY_IN_SLOT`.
+    Frame,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum ShiftKind {
     Shl,
     Shr,
@@ -1125,6 +1240,8 @@ struct InternalBranch {
 #[derive(Clone, Copy, Default)]
 struct JoinState {
     live: bool,
+    live_flags: u64,
+    stored_flags: Option<(LazyFlagsOp, u8)>,
     pending_flags: Option<PendingFlags>,
     sse_gated: bool,
     mmx_gated: bool,
@@ -1137,6 +1254,10 @@ impl JoinState {
     fn meet(self, other: JoinState) -> JoinState {
         JoinState {
             live: self.live && other.live,
+            live_flags: self.live_flags & other.live_flags,
+            stored_flags: self
+                .stored_flags
+                .filter(|_| self.stored_flags == other.stored_flags),
             pending_flags: self
                 .pending_flags
                 .filter(|_| self.pending_flags == other.pending_flags),
@@ -1178,6 +1299,14 @@ pub(crate) struct Gen<'a> {
     /// instruction). Every instruction that emits code which may clobber them must clear this;
     /// the memory access paths do it in `tlb_probe`.
     live: bool,
+    /// With `live`, which guest flags the host's equal, among `CONDITION_FLAGS`: a shift by more
+    /// than one leaves the host's OF undefined, an imul all but CF and OF.
+    live_flags: u64,
+    /// The operation and size of the record in `Cpu`, where the block itself stored it and nothing
+    /// since could have changed it: a condition then needs no test of `lazy_op`. None while a
+    /// record is pending or was left out, and after any instruction `keeps_pending_flags` does
+    /// not list, which may leave a record by a path of its own (`helper_exec`).
+    stored_flags: Option<(LazyFlagsOp, u8)>,
     /// An inline SSE instruction of this block already checks CR0.EM/TS and CR4.OSFXSR. Whatever
     /// changes them (mov to cr, clts, lmsw, vmrun...) ends a block, so the first check covers the
     /// rest.
@@ -1241,8 +1370,6 @@ pub(crate) struct Gen<'a> {
     /// that it is stored), and the block exits. Out-of-line paths (slow paths, side and SMC
     /// exits) carry the record as it was where they branch off and store it first.
     pending_flags: Option<PendingFlags>,
-    /// Set by `alu` for `store_lazy_op`: the instruction's record can be deferred, naming these.
-    defer_flag_record: Option<(PendingResult, FlagOperand)>,
 }
 
 /// The register embedded in the low three opcode bits (push/pop/mov r, imm), extended by REX.B.
@@ -1311,6 +1438,8 @@ impl<'a> Gen<'a> {
             internal_branches: Vec::new(),
             calls_before_instruction: 0,
             live: false,
+            live_flags: 0,
+            stored_flags: None,
             sse_gated: false,
             mmx_gated: false,
             evex_gated: false,
@@ -1333,7 +1462,6 @@ impl<'a> Gen<'a> {
             wide: false,
             uppers_dirty: false,
             pending_flags: None,
-            defer_flag_record: None,
         }
     }
 
@@ -1362,6 +1490,8 @@ impl<'a> Gen<'a> {
 
     fn call_with(&mut self, addr: u64, spills: bool) {
         self.flush_flags();
+        // The interpreter may leave any record; `rotate_flags` and `materialize_flags` do.
+        self.stored_flags = None;
         if self.uppers_dirty {
             self.a.vzeroupper();
             self.uppers_dirty = false;
@@ -1385,54 +1515,357 @@ impl<'a> Gen<'a> {
     }
 
     /// Stores a deferred flag record (`pending_flags`) into `Cpu`, as `store_lazy` would have.
-    /// Touches neither the host flags nor any register but `SCRATCH_D`, which no lowering keeps
-    /// a value in across a point that may store the record.
+    /// Touches no register but `RECORD_SCRATCH`, which no lowering keeps a value in across a
+    /// point that may store the record, and the host flags only for the records
+    /// `flush_clobbers_host_flags` names, after which they are no longer live.
     fn flush_flags(&mut self) {
         let Some(pending) = self.pending_flags.take() else {
             return;
         };
+        if pending.flush_clobbers_host_flags() {
+            self.live = false;
+        }
         self.a.st_imm16(
             mem(CPU, LAZY_OP),
             (pending.lazy_op as u32 | (pending.size as u32) << LAZY_SIZE_SHIFT) as u16,
         );
-        let result = match pending.result {
-            PendingResult::Host(register) => register,
-            PendingResult::Sub(register, other) => {
-                // register - other without touching the flags: + (-imm), or + !other + 1.
-                match other {
-                    FlagOperand::Imm(value) => {
-                        self.a.mov_imm(SCRATCH_D, value.wrapping_neg());
-                        self.a.lea(SCRATCH_D, mem_idx(register, SCRATCH_D, 0, 0));
-                    }
-                    FlagOperand::Host(other) => {
-                        self.a.mov_rr(SCRATCH_D, other, true);
-                        self.a.not_r(SCRATCH_D, 8);
-                        self.a.lea(SCRATCH_D, mem_idx(register, SCRATCH_D, 0, 1));
-                    }
-                }
-                SCRATCH_D
+        match pending.result {
+            PendingResult::Value(value) => self.store_flag_operand(LAZY_DST, value, pending.size),
+            PendingResult::Sub(first, second) => {
+                self.difference_to_scratch(first, second, pending.size);
+                self.a.st(mem(CPU, LAZY_DST), RECORD_SCRATCH, 8);
             }
-        };
-        self.a.st(mem(CPU, LAZY_DST), result, 8);
-        let source = match pending.source {
-            FlagOperand::Host(register) => register,
-            FlagOperand::Imm(value) => {
-                self.a.mov_imm(SCRATCH_D, value);
-                SCRATCH_D
+        }
+        match (pending.lazy_op, pending.source) {
+            // `flags::compute` takes a logic record's flags from the result alone.
+            (LazyFlagsOp::Logic, _) => {}
+            (_, FlagOperand::ShiftOut { kind, count }) => {
+                self.shift_out_to_scratch(pending, kind, count);
+                self.a.st(mem(CPU, LAZY_SRC), RECORD_SCRATCH, 8);
             }
-        };
-        self.a.st(mem(CPU, LAZY_SRC), source, 8);
+            (_, source) => self.store_flag_operand(LAZY_SRC, source, pending.size),
+        }
+        if matches!(pending.lazy_op, LazyFlagsOp::Adc | LazyFlagsOp::Sbb) {
+            self.store_flag_operand(LAZY_SRC2, FlagOperand::Carry, pending.size);
+        }
+        self.stored_flags = Some((pending.lazy_op, pending.size));
     }
 
-    /// Stores the deferred flag record if it names pinned host register `host`, which is about
-    /// to be written.
-    fn flush_flags_reading(&mut self, host: u8) {
-        if self
-            .pending_flags
-            .is_some_and(|pending| pending.reads(host))
+    /// Stores `operand`, of which the low `size` bytes count, in the quadword at `Cpu` offset
+    /// `offset`. Leaves the host flags alone.
+    fn store_flag_operand(&mut self, offset: i32, operand: FlagOperand, size: u8) {
+        let register = match operand {
+            FlagOperand::Imm(value) => match Asm::immediate_for(value, size) {
+                Some(value) => {
+                    self.a.st_imm64(mem(CPU, offset), value);
+                    return;
+                }
+                None => {
+                    self.a.mov_imm(RECORD_SCRATCH, value);
+                    RECORD_SCRATCH
+                }
+            },
+            FlagOperand::Guest(reg) => pinned_host(reg).unwrap_or_else(|| {
+                self.ld_gpr(RECORD_SCRATCH, reg);
+                RECORD_SCRATCH
+            }),
+            FlagOperand::Scratch(register) => register,
+            FlagOperand::Saved => {
+                self.a.ld(RECORD_SCRATCH, mem(RSP, FLAG_VALUE_SLOT));
+                RECORD_SCRATCH
+            }
+            FlagOperand::Carry => {
+                self.a
+                    .ld_ext(RECORD_SCRATCH, mem(RSP, FLAG_CARRY_SLOT), 1, false);
+                RECORD_SCRATCH
+            }
+            FlagOperand::Overflow => {
+                // CF and OF: 3 times the byte.
+                self.a
+                    .ld_ext(RECORD_SCRATCH, mem(RSP, FLAG_CARRY_SLOT), 1, false);
+                self.a.lea(
+                    RECORD_SCRATCH,
+                    mem_idx(RECORD_SCRATCH, RECORD_SCRATCH, 1, 0),
+                );
+                RECORD_SCRATCH
+            }
+            FlagOperand::ShiftOut { .. } => unreachable!("needs the record's result"),
+        };
+        self.a.st(mem(CPU, offset), register, 8);
+    }
+
+    /// `RECORD_SCRATCH = first - second`, right in the low `size` bytes. Sets the host flags unless
+    /// `difference_by_lea`.
+    fn difference_to_scratch(&mut self, first: FlagOperand, second: FlagOperand, size: u8) {
+        let pinned = match first {
+            FlagOperand::Guest(reg) => pinned_host(reg),
+            _ => None,
+        };
+        match (pinned, second) {
+            (_, FlagOperand::Imm(value)) => {
+                let host = pinned.unwrap_or_else(|| {
+                    self.load_flag_operand(RECORD_SCRATCH, first);
+                    RECORD_SCRATCH
+                });
+                let value = Asm::immediate_for(value, size).expect("a cmp's immediate has 32 bits");
+                match value.checked_neg() {
+                    Some(displacement) => self.a.lea(RECORD_SCRATCH, mem(host, displacement)),
+                    None => {
+                        const HALF: i32 = 1 << 30;
+                        self.a.lea(RECORD_SCRATCH, mem(host, HALF));
+                        self.a.lea(RECORD_SCRATCH, mem(RECORD_SCRATCH, HALF));
+                    }
+                }
+            }
+            // first + !second + 1
+            (Some(host), _) if difference_by_lea(first, second) => {
+                self.load_flag_operand(RECORD_SCRATCH, second);
+                self.a.not_r(RECORD_SCRATCH, 8);
+                self.a
+                    .lea(RECORD_SCRATCH, mem_idx(host, RECORD_SCRATCH, 0, 1));
+            }
+            _ => {
+                self.load_flag_operand(RECORD_SCRATCH, first);
+                self.alu_with_flag_operand(SUB, RECORD_SCRATCH, second, 8);
+            }
+        }
+    }
+
+    /// The `lazy_src` word of a shift's `SzpCfOf` record: CF as the host left it, and OF as the
+    /// interpreter defines it for every count, where the host does for 1 only. That is for shl
+    /// the top bit of the result xor CF, for shr the top bit of the operand, which is bit `width -
+    /// 1 - count` of the result, and 0 for sar.
+    fn shift_out_to_scratch(&mut self, pending: PendingFlags, kind: ShiftKind, count: u8) {
+        let bits = 8 * pending.size;
+        let carry = mem(RSP, FLAG_CARRY_SLOT);
+        if kind == ShiftKind::Sar {
+            self.a.ld_ext(RECORD_SCRATCH, carry, 1, false);
+            return;
+        }
+        let PendingResult::Value(result) = pending.result else {
+            unreachable!("a shift has a result");
+        };
+        self.load_flag_operand(RECORD_SCRATCH, result);
+        if pending.size < 4 {
+            self.a
+                .ext_rr(RECORD_SCRATCH, RECORD_SCRATCH, pending.size, false);
+        }
+        let is64 = pending.size == 8;
+        if kind == ShiftKind::Shl {
+            self.a.shift_ri(SHR, RECORD_SCRATCH, bits - 1, is64);
+            self.a.alu_rm_sized(XOR, RECORD_SCRATCH, carry, 1);
+        } else if bits - 1 != count {
+            self.a.shift_ri(SHR, RECORD_SCRATCH, bits - 1 - count, is64);
+        }
+        const _: () = assert!(SZP_CF_OF_SRC_CF_BIT == 0 && SZP_CF_OF_SRC_OF_BIT == 1);
+        self.a.alu_rr(ADD, RECORD_SCRATCH, RECORD_SCRATCH, false);
+        self.a.alu_rm_sized(OR, RECORD_SCRATCH, carry, 1);
+    }
+
+    /// Loads all of `operand` into `rd`, leaving the host flags alone.
+    fn load_flag_operand(&mut self, rd: u8, operand: FlagOperand) {
+        match operand {
+            FlagOperand::Guest(reg) => self.ld_gpr(rd, reg),
+            FlagOperand::Imm(value) => self.a.mov_imm(rd, value),
+            FlagOperand::Scratch(register) => self.a.mov_rr(rd, register, true),
+            FlagOperand::Saved => self.a.ld(rd, mem(RSP, FLAG_VALUE_SLOT)),
+            FlagOperand::Carry | FlagOperand::Overflow | FlagOperand::ShiftOut { .. } => {
+                unreachable!("not an operand of an addition")
+            }
+        }
+    }
+
+    /// `op register, operand` at `size`, with `operand` where it is. A constant that is no
+    /// immediate of the instruction goes through `ACC`.
+    fn alu_with_flag_operand(&mut self, op: u8, register: u8, operand: FlagOperand, size: u8) {
+        match operand {
+            FlagOperand::Guest(reg) => match pinned_host(reg) {
+                Some(host) => self.a.alu_rr_sized(op, register, host, size),
+                None => self
+                    .a
+                    .alu_rm_sized(op, register, register_slot(reg, false), size),
+            },
+            FlagOperand::Imm(value) => match Asm::immediate_for(value, size) {
+                Some(value) => self.a.alu_ri_sized(op, register, value, size),
+                None => {
+                    debug_assert_ne!(register, ACC);
+                    self.a.mov_imm(ACC, value);
+                    self.a.alu_rr_sized(op, register, ACC, size);
+                }
+            },
+            FlagOperand::Scratch(other) => self.a.alu_rr_sized(op, register, other, size),
+            FlagOperand::Saved => {
+                self.a
+                    .alu_rm_sized(op, register, mem(RSP, FLAG_VALUE_SLOT), size)
+            }
+            FlagOperand::Carry | FlagOperand::Overflow | FlagOperand::ShiftOut { .. } => {
+                unreachable!("not an operand of an addition")
+            }
+        }
+    }
+
+    /// Stores the deferred flag record if it names guest register `reg`, which is about to be
+    /// written.
+    fn flush_flags_reading(&mut self, reg: u8) {
+        if self.pending_flags.is_some_and(|pending| pending.reads(reg)) {
+            self.flush_flags();
+        }
+    }
+
+    /// The host register guest register `reg` is pinned to, for an instruction that writes it
+    /// in place: `write_reg` for a result that is made where it belongs. The host flags survive
+    /// unless a record that names the register is stored first (`flush_clobbers_host_flags`).
+    fn gpr_target(&mut self, reg: u8) -> Option<u8> {
+        let host = pinned_host(reg)?;
+        self.flush_flags_reading(reg);
+        Some(host)
+    }
+
+    /// Whether the host flags hold the guest's in every bit of `flags` (`CONDITION_FLAGS`).
+    fn host_flags_hold(&self, flags: u64) -> bool {
+        self.live && self.live_flags & flags == flags
+    }
+
+    /// Makes the host flags hold the guest's in `flags`, if that takes a few instructions and no
+    /// branch: they already do, or the record is known while translating (pending, or stored by
+    /// this block) and simple. Clobbers `SCRATCH_C` alone. A false return emitted nothing.
+    fn want_host_flags(&mut self, flags: u64) -> bool {
+        if self.host_flags_hold(flags) {
+            return true;
+        }
+        let Some(held) = self.remake_host_flags(flags, true) else {
+            return false;
+        };
+        debug_assert_eq!(held & flags, flags);
+        self.live = true;
+        self.live_flags = held;
+        true
+    }
+
+    /// Whether `want_host_flags(flags)` would succeed if the host flags were lost first.
+    fn can_remake_host_flags(&mut self, flags: u64) -> bool {
+        self.remake_host_flags(flags, false).is_some()
+    }
+
+    /// The guest flags among `CONDITION_FLAGS` the host's hold after redoing the instruction the
+    /// known record describes, or None when that would not cover `flags`. Emits only with `emit`.
+    fn remake_host_flags(&mut self, flags: u64, emit: bool) -> Option<u64> {
+        let scratch = SCRATCH_C;
+        let (op, size, pending) = match (self.pending_flags, self.stored_flags) {
+            (Some(pending), _) => (pending.lazy_op, pending.size, Some(pending)),
+            (None, Some((op, size))) => (op, size, None),
+            (None, None) => return None,
+        };
+        if op == LazyFlagsOp::Eflags || op == LazyFlagsOp::HostCompare {
+            return None;
+        }
+        if let Some(PendingFlags {
+            result: PendingResult::Sub(first, second),
+            ..
+        }) = pending
+        {
+            if emit {
+                let first = match first {
+                    FlagOperand::Guest(reg) if pinned_host(reg).is_some() => {
+                        pinned_host(reg).unwrap()
+                    }
+                    _ => {
+                        self.load_flag_operand(scratch, first);
+                        scratch
+                    }
+                };
+                self.compare_with_flag_operand(first, second, size);
+            }
+            return Some(CONDITION_FLAGS);
+        }
+        let logic = op == LazyFlagsOp::Logic;
+        if logic || flags & !RESULT_FLAGS == 0 {
+            if emit {
+                match pending.map(|pending| pending.result) {
+                    Some(PendingResult::Value(FlagOperand::Guest(reg))) => match pinned_host(reg) {
+                        Some(host) => self.a.test_rr_sized(host, host, size),
+                        None => self.a.cmp_mi_sized(register_slot(reg, false), 0, size),
+                    },
+                    Some(_) => self.a.cmp_mi_sized(mem(RSP, FLAG_VALUE_SLOT), 0, size),
+                    None => self.a.cmp_mi_sized(mem(CPU, LAZY_DST), 0, size),
+                }
+            }
+            return Some(if logic { CONDITION_FLAGS } else { RESULT_FLAGS });
+        }
+        let carry_in_source = matches!(
+            op,
+            LazyFlagsOp::Inc | LazyFlagsOp::Dec | LazyFlagsOp::SzpCfOf
+        );
+        if carry_in_source {
+            if flags != CF {
+                return None;
+            }
+            if emit {
+                match pending.map(|pending| pending.source) {
+                    Some(FlagOperand::Imm(value)) => self.a.mov_imm(scratch, value),
+                    Some(_) => self.a.ld_ext(scratch, mem(RSP, FLAG_CARRY_SLOT), 1, false),
+                    None => self.a.ld_ext(scratch, mem(CPU, LAZY_SRC), 1, false),
+                }
+                self.a.bt_ri(scratch, 0, false);
+            }
+            return Some(CF);
+        }
+        // Back to the first operand and forth again.
+        let (undo, redo) = match op {
+            LazyFlagsOp::Add => (SUB, ADD),
+            LazyFlagsOp::Sub => (ADD, SUB),
+            _ => return None,
+        };
+        if emit {
+            match pending {
+                Some(PendingFlags {
+                    result: PendingResult::Value(result),
+                    source,
+                    ..
+                }) => {
+                    self.load_flag_operand(scratch, result);
+                    self.alu_with_flag_operand(undo, scratch, source, size);
+                    self.alu_with_flag_operand(redo, scratch, source, size);
+                }
+                _ => {
+                    self.a.ld(scratch, mem(CPU, LAZY_DST));
+                    for op in [undo, redo] {
+                        self.a.alu_rm_sized(op, scratch, mem(CPU, LAZY_SRC), size);
+                    }
+                }
+            }
+        }
+        Some(CONDITION_FLAGS)
+    }
+
+    /// `cmp register, operand` at `size`.
+    fn compare_with_flag_operand(&mut self, register: u8, operand: FlagOperand, size: u8) {
+        self.alu_with_flag_operand(CMP, register, operand, size);
+    }
+
+    /// The record of the instruction just emitted, whose result is where it belongs: left out
+    /// when a later instruction replaces it before anything looks (`dead`), else deferred or
+    /// stored. Storing at once pays when the record names a scratch register, and when it is
+    /// likely to be stored anyway and that would take a load or a subtraction later on.
+    fn record_flags(&mut self, dead: bool, replaced: bool, record: PendingFlags) {
+        self.stored_flags = None;
+        if dead {
+            self.flag_records_skipped += 1;
+            self.pending_flags = None;
+            return;
+        }
+        self.pending_flags = Some(record);
+        if record.names_scratch()
+            || !replaced && !record.names_pinned_only() && !record.flush_clobbers_host_flags()
         {
             self.flush_flags();
         }
+    }
+
+    /// The host flags are those of the instruction just emitted, in the bits of `flags`.
+    fn host_flags_now_hold(&mut self, flags: u64) {
+        self.live = true;
+        self.live_flags = flags;
     }
 
     /// Loads the slots of `reload` from `Cpu`, after a call that clobbered them (`VectorCache`).
@@ -1913,6 +2346,7 @@ impl<'a> Gen<'a> {
     /// Run instruction `insn_index` through the interpreter. `terminal` ends the block after it.
     fn helper(&mut self, insn_index: usize, rip: u64, terminal: bool) {
         let insn = &self.insns[insn_index] as *const Insn as u64;
+        self.flush_flags();
         self.prepay(insn_index);
         self.a.mov_rr(ARGS[0], CPU, true);
         self.a
@@ -2016,6 +2450,40 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// lea without a segment override: the address straight into the destination, truncated to
+    /// 32 bits when `size` is 4. Leaves the host flags alone, except as `flush_flags` does.
+    fn lea(&mut self, insn: &Insn, size: u8, next: u64) {
+        let target = self.gpr_target(insn.reg);
+        let result = target.unwrap_or(ADDR);
+        if insn.base == NO_REG || insn.rip_rel {
+            self.ea(insn, next);
+            self.a.mov_rr(result, ADDR, size == 8);
+        } else {
+            let disp = insn.disp as i32;
+            let base = pinned_host(insn.base).unwrap_or_else(|| {
+                self.ld_gpr(ADDR, insn.base);
+                ADDR
+            });
+            let address = if insn.index == NO_REG {
+                mem(base, disp)
+            } else {
+                let index = pinned_host(insn.index).unwrap_or_else(|| {
+                    self.ld_gpr(SCRATCH_A, insn.index);
+                    SCRATCH_A
+                });
+                mem_idx(base, index, insn.scale, disp)
+            };
+            if size == 8 {
+                self.a.lea(result, address);
+            } else {
+                self.a.lea32(result, address);
+            }
+        }
+        if target.is_none() {
+            self.write_reg(insn.reg, false, size, result);
+        }
+    }
+
     /// Inline mirror of the fast path in `Cpu::mem_read`/`mem_write`. Jumps to `slow` on a miss;
     /// on a hit falls through with `SCRATCH_A` pointing at the TLB entry. Clobbers host flags.
     /// `kind` is `TLB_TAG_READ` or `TLB_TAG_WRITE`.
@@ -2063,6 +2531,32 @@ impl<'a> Gen<'a> {
     /// after the load with `ADDR` intact.
     fn mem_load(&mut self, dst: u8, size: u8, signed: bool, insn_index: u32, rip: u64) {
         self.load_access(dst, size, signed, insn_index, rip, false);
+    }
+
+    /// Loads `source_size` bytes at `ADDR`, extended to `size`, into guest register `reg`, which
+    /// keeps its value if the load faults.
+    fn load_to_gpr(
+        &mut self,
+        reg: u8,
+        size: u8,
+        source_size: u8,
+        signed: bool,
+        insn_index: u32,
+        rip: u64,
+    ) {
+        let target = if size >= 4 {
+            self.gpr_target(reg)
+        } else {
+            None
+        };
+        let result = target.unwrap_or(VALUE);
+        self.mem_load(result, source_size, signed, insn_index, rip);
+        if signed && size == 4 {
+            self.a.mov_rr(result, result, false);
+        }
+        if target.is_none() {
+            self.write_reg(reg, false, size, result);
+        }
     }
 
     /// `mem_load` for an implicit stack access: only the slow path differs (#SS, not #GP).
@@ -2421,6 +2915,7 @@ impl<'a> Gen<'a> {
     fn store_lazy(&mut self, op: LazyFlagsOp, size: u8) {
         // A deferred record of an earlier instruction is replaced as a whole.
         self.pending_flags = None;
+        self.stored_flags = Some((op, size));
         self.a.st_imm16(
             mem(CPU, LAZY_OP),
             (op as u32 | (size as u32) << LAZY_SIZE_SHIFT) as u16,
@@ -2433,24 +2928,18 @@ impl<'a> Gen<'a> {
     /// instruction wrote memory after computing its flags: the probe of that store clobbered
     /// them, so they are no longer live.
     fn store_lazy_op(&mut self, op: LazyFlagsOp, size: u8, stored: bool) {
-        let deferred = self.defer_flag_record.take();
         if self.skip_flag_record {
             // A later instruction of the block overwrites these flags before anything can read
             // them; the host flags (`live`) still serve a jcc that follows. Whatever an earlier
             // instruction left pending is replaced by these, so nothing can read it either.
             self.flag_records_skipped += 1;
             self.pending_flags = None;
-        } else if let Some((result, source)) = deferred {
-            self.pending_flags = Some(PendingFlags {
-                lazy_op: op,
-                size,
-                result,
-                source,
-            });
+            self.stored_flags = None;
         } else {
             self.store_lazy(op, size);
         }
         self.live = !stored;
+        self.live_flags = CONDITION_FLAGS;
     }
 
     /// An immediate as the operand of an operation of `size` bytes: truncated to the width,
@@ -2502,9 +2991,7 @@ impl<'a> Gen<'a> {
     /// merged into the register, wider ones replace all of it, so a 4-byte `rs` must already be
     /// zero-extended (a 32-bit write clears the upper half). No host flag is touched.
     fn write_reg(&mut self, reg: u8, high: bool, size: u8, rs: u8) {
-        if let Some(host) = pinned_host(reg) {
-            self.flush_flags_reading(host);
-        }
+        self.flush_flags_reading(reg);
         match pinned_host(reg) {
             Some(host) if high => {
                 self.a.st(mem(RSP, HIGH_BYTE_SLOT), host, 8);
@@ -2523,6 +3010,65 @@ impl<'a> Gen<'a> {
                 rs,
                 if size >= 4 { 8 } else { size },
             ),
+        }
+    }
+
+    /// `dst = src` at `size`; each is a guest register and whether its bits 15:8 are meant. No
+    /// host flag is touched, except as `flush_flags` does.
+    fn copy_reg(&mut self, dst: (u8, bool), src: (u8, bool), size: u8) {
+        if size >= 4
+            && let Some(host) = self.gpr_target(dst.0)
+        {
+            self.read_reg(host, src.0, false, size);
+            return;
+        }
+        // The low part or whole of a pinned register is written from where it is.
+        if !src.1
+            && size != 4
+            && let Some(source) = pinned_host(src.0)
+        {
+            self.write_reg(dst.0, dst.1, size, source);
+            return;
+        }
+        self.read_reg(VALUE, src.0, src.1, size);
+        self.write_reg(dst.0, dst.1, size, VALUE);
+    }
+
+    /// `write_reg` of a constant, already truncated to `size` bytes.
+    fn set_reg(&mut self, reg: u8, high: bool, size: u8, value: u64) {
+        if size >= 4 {
+            if let Some(host) = self.gpr_target(reg) {
+                self.a.mov_imm(host, value);
+                return;
+            }
+            if let Ok(value) = i32::try_from(value as i64) {
+                self.flush_flags_reading(reg);
+                self.a.st_imm64(register_slot(reg, false), value);
+                return;
+            }
+        }
+        self.a.mov_imm(VALUE, value);
+        self.write_reg(reg, high, size, VALUE);
+    }
+
+    /// The low `source_size` bytes of guest register `source` (or its bits 15:8), extended to
+    /// `size` (4 or 8), into guest register `reg`.
+    fn extend_reg(&mut self, reg: u8, size: u8, source: (u8, bool), source_size: u8, signed: bool) {
+        let target = self.gpr_target(reg);
+        let result = target.unwrap_or(VALUE);
+        match pinned_host(source.0) {
+            Some(host) if signed && size == 4 && !source.1 => {
+                self.a.sign_extend_rr32(result, host, source_size)
+            }
+            _ => {
+                self.read_reg_extended(result, source.0, source.1, source_size, signed);
+                if signed && size == 4 {
+                    self.a.mov_rr(result, result, false);
+                }
+            }
+        }
+        if target.is_none() {
+            self.write_reg(reg, false, size, result);
         }
     }
 
@@ -2580,10 +3126,10 @@ impl<'a> Gen<'a> {
     /// is a group-1 number or `ALU_TEST`; `ALU_CMP` and `ALU_TEST` discard the result. Returns
     /// true if it stored to memory (the caller follows with `smc_check`).
     ///
-    /// Operand order matters: the memory operand is loaded first because its slow path calls a
-    /// helper that clobbers the working registers, and only then is the register or immediate
-    /// operand loaded. The host op runs at the operand's own width, so the host flags describe
-    /// exactly the narrow operation.
+    /// The host instruction runs at the operand's own width, so the host flags are the guest's,
+    /// and on the guest register itself where that is pinned, with the other operand where it
+    /// is. A memory operand is loaded first: its slow path calls a helper that clobbers the
+    /// working registers.
     #[allow(clippy::too_many_arguments)]
     fn alu(
         &mut self,
@@ -2596,122 +3142,326 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) -> bool {
-        // adc and sbb take the guest CF as their carry-in: taken from the host flags when they
-        // are live, else from `helper_cond`, before the operands are loaded (which clobbers the
-        // host flags). It waits in `VALUE`, which nothing else here uses, until the record of
-        // the flags is written, or in `CARRY_IN_SLOT` when a memory operand's slow path could
-        // clobber the register.
         let carry_in = matches!(alu_op, ALU_ADC | ALU_SBB);
-        let carry_in_memory = matches!(dst, Dst::Mem) || matches!(src, Src::Mem);
-        if !carry_in && !carry_in_memory {
-            // This instruction replaces every flag and cannot fault before it does, so an
-            // earlier record still pending is dead, and must not be stored by the write below.
-            self.pending_flags = None;
+        let loads = matches!(dst, Dst::Mem) || matches!(src, Src::Mem);
+        let carry = carry_in.then(|| self.begin_carry_in(loads));
+        // The first operand, in `ACC` unless it is a whole guest register's low part.
+        let (left, high) = match dst {
+            Dst::Reg(reg, false) => (Some(reg), None),
+            Dst::Reg(reg, true) => (None, Some(reg)),
+            Dst::Mem => (None, None),
+        };
+        if let Dst::Mem = dst {
+            self.load_dst(insn, dst, ACC, size, next, insn_index, rip);
         }
-        if carry_in {
-            self.condition_to_register(CONDITION_BELOW as u8, VALUE);
-            if carry_in_memory {
-                self.a.st(mem(RSP, CARRY_IN_SLOT), VALUE, 8);
-            }
-        }
-        match (dst, src) {
-            (Dst::Mem, Src::Reg(reg, high)) => {
-                self.load_dst(insn, dst, ACC, size, next, insn_index, rip);
-                self.read_reg(OPERAND, reg, high, size);
-            }
-            (Dst::Mem, Src::Imm(v)) => {
-                self.load_dst(insn, dst, ACC, size, next, insn_index, rip);
-                self.a.mov_imm(OPERAND, v);
-            }
-            (Dst::Reg(reg, high), Src::Mem) => {
+        let operand = match src {
+            Src::Mem => {
                 self.ea(insn, next);
                 self.mem_load(OPERAND, size, false, insn_index, rip);
-                self.read_reg(ACC, reg, high, size);
+                FlagOperand::Scratch(OPERAND)
             }
-            (Dst::Reg(dst_reg, dst_high), Src::Reg(src_reg, src_high)) => {
-                self.read_reg(ACC, dst_reg, dst_high, size);
-                self.read_reg(OPERAND, src_reg, src_high, size);
+            Src::Reg(reg, true) => {
+                self.read_reg(OPERAND, reg, true, size);
+                FlagOperand::Scratch(OPERAND)
             }
-            (Dst::Reg(reg, high), Src::Imm(v)) => {
-                self.read_reg(ACC, reg, high, size);
-                self.a.mov_imm(OPERAND, v);
+            Src::Reg(reg, false) => FlagOperand::Guest(reg),
+            Src::Imm(value) if Asm::immediate_for(value, size).is_some() => FlagOperand::Imm(value),
+            Src::Imm(value) => {
+                self.a.mov_imm(OPERAND, value);
+                FlagOperand::Scratch(OPERAND)
             }
-            (Dst::Mem, Src::Mem) => unreachable!(),
+        };
+        if let Some(reg) = high {
+            self.read_reg(ACC, reg, true, size);
         }
-        // cmp and test run as sub and and on the scratch copy: the result feeds the lazy flags
+        // A store may leave the block after it (`smc_check`), with the flags for all to see.
+        let dead = !matches!(dst, Dst::Mem) && flags_dead_after(self.insns, insn_index as usize);
+        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        if let Some(carry) = carry {
+            self.finish_carry_in(carry);
+        }
+        if let ALU_CMP | ALU_TEST = alu_op {
+            // Nothing past the operands' loads can fault, so the record before is dead.
+            self.pending_flags = None;
+            let left = left.map_or(FlagOperand::Scratch(ACC), FlagOperand::Guest);
+            self.compare(alu_op == ALU_TEST, left, operand, size, dead, replaced);
+            return false;
+        }
         let (host_op, lazy_op) = match alu_op {
             ALU_ADD => (ADD, LazyFlagsOp::Add),
             ALU_ADC => (ADC, LazyFlagsOp::Adc),
             ALU_SBB => (SBB, LazyFlagsOp::Sbb),
             ALU_OR => (OR, LazyFlagsOp::Logic),
-            ALU_AND | ALU_TEST => (AND, LazyFlagsOp::Logic),
-            ALU_SUB | ALU_CMP => (SUB, LazyFlagsOp::Sub),
+            ALU_AND => (AND, LazyFlagsOp::Logic),
+            ALU_SUB => (SUB, LazyFlagsOp::Sub),
             _ => (XOR, LazyFlagsOp::Logic),
         };
-        if carry_in {
-            if carry_in_memory {
-                self.a.ld(VALUE, mem(RSP, CARRY_IN_SLOT));
+        if let Dst::Mem = dst {
+            // The record before stays pending until the store has succeeded. The carry-in goes
+            // where the new record wants it only then, too: the old one may name the slot.
+            if carry_in && !dead {
+                self.a.setcc(B, VALUE);
+                self.a.st(mem(RSP, CARRY_IN_SLOT), VALUE, 1);
             }
-            // Host CF = the carry-in; `bt` leaves the other flags for the instruction to set.
-            self.a.bt_ri(VALUE, 0, false);
-        }
-        self.a.alu_rr_sized(host_op, ACC, OPERAND, size);
-        let stored = alu_op != ALU_CMP
-            && alu_op != ALU_TEST
-            && self.store_dst(dst, size, true, insn_index, rip);
-        if !carry_in && !carry_in_memory && record_replaced_later(self.insns, insn_index as usize) {
-            self.defer_flag_record = Self::deferred_alu_record(alu_op, dst, src);
-        }
-        self.store_lazy_op(lazy_op, size, stored);
-        if carry_in && !self.skip_flag_record {
-            // The record carries the carry-in. A store moved `VALUE` and its slow path may have
-            // clobbered it, so it comes from the slot again.
-            if stored {
-                self.a.ld(VALUE, mem(RSP, CARRY_IN_SLOT));
+            self.alu_with_flag_operand(host_op, ACC, operand, size);
+            self.store_dst(dst, size, true, insn_index, rip);
+            if carry_in && !dead {
+                self.a.ld_ext(VALUE, mem(RSP, CARRY_IN_SLOT), 1, false);
+                self.a.st(mem(RSP, FLAG_CARRY_SLOT), VALUE, 1);
             }
-            self.a.st(mem(CPU, LAZY_SRC2), VALUE, 8);
+            let result = if replaced && !matches!(operand, FlagOperand::Scratch(_)) {
+                self.a.st(mem(RSP, FLAG_VALUE_SLOT), ACC, 8);
+                FlagOperand::Saved
+            } else {
+                FlagOperand::Scratch(ACC)
+            };
+            self.record_flags(
+                dead,
+                replaced,
+                PendingFlags {
+                    lazy_op,
+                    size,
+                    result: PendingResult::Value(result),
+                    source: if lazy_op == LazyFlagsOp::Logic {
+                        FlagOperand::Imm(0)
+                    } else {
+                        operand
+                    },
+                },
+            );
+            self.live = false;
+            return true;
         }
-        stored
+        self.pending_flags = None;
+        if carry_in && !dead {
+            self.a.setcc_m(B, mem(RSP, FLAG_CARRY_SLOT));
+        }
+        // What the record needs of an operand that is about to be overwritten or forgotten.
+        let logic = lazy_op == LazyFlagsOp::Logic;
+        let mut source = operand;
+        if logic {
+            source = FlagOperand::Imm(0);
+        } else if !dead {
+            let lost = match operand {
+                FlagOperand::Guest(reg) if left == Some(reg) => Some(pinned_host(reg)),
+                FlagOperand::Scratch(register) if replaced && left.is_some() => {
+                    Some(Some(register))
+                }
+                _ => None,
+            };
+            if let Some(register) = lost {
+                let register = register.unwrap_or_else(|| {
+                    self.load_flag_operand(OPERAND, operand);
+                    OPERAND
+                });
+                if replaced {
+                    self.a.st(mem(RSP, FLAG_VALUE_SLOT), register, 8);
+                    source = FlagOperand::Saved;
+                } else {
+                    if register != OPERAND {
+                        self.a.mov_rr(OPERAND, register, true);
+                    }
+                    source = FlagOperand::Scratch(OPERAND);
+                }
+            }
+        }
+        let result = match (left, left.and_then(|reg| self.gpr_target(reg))) {
+            (Some(reg), Some(host)) => {
+                self.alu_with_flag_operand(host_op, host, operand, size);
+                FlagOperand::Guest(reg)
+            }
+            (Some(reg), None) => {
+                self.read_reg(ACC, reg, false, size);
+                self.alu_with_flag_operand(host_op, ACC, operand, size);
+                self.write_reg(reg, false, size, ACC);
+                if replaced {
+                    FlagOperand::Guest(reg)
+                } else {
+                    FlagOperand::Scratch(ACC)
+                }
+            }
+            (None, _) => {
+                self.alu_with_flag_operand(host_op, ACC, operand, size);
+                self.store_dst(dst, size, false, insn_index, rip);
+                FlagOperand::Scratch(ACC)
+            }
+        };
+        self.host_flags_now_hold(CONDITION_FLAGS);
+        self.record_flags(
+            dead,
+            replaced,
+            PendingFlags {
+                lazy_op,
+                size,
+                result: PendingResult::Value(result),
+                source,
+            },
+        );
+        false
     }
 
-    /// What the flag record of a register-only ALU instruction can be deferred as
-    /// (`PendingFlags`), if every value it needs stays in a pinned register or is a constant:
-    /// the destination is pinned, and so is the source unless it is an immediate. A writer's
-    /// result is its destination register; a cmp's is worked out again from the operands, which
-    /// it does not change; a test's only when both operands are one register (the result is
-    /// that register). A writer whose source is its own destination has lost the source, which
-    /// only a logic operation (whose flags come from the result alone) can do without.
-    fn deferred_alu_record(alu_op: u8, dst: Dst, src: Src) -> Option<(PendingResult, FlagOperand)> {
-        let Dst::Reg(destination, false) = dst else {
-            return None;
+    /// cmp (or test) of `left` and `right`, which stay as they are.
+    fn compare(
+        &mut self,
+        test: bool,
+        left: FlagOperand,
+        right: FlagOperand,
+        size: u8,
+        dead: bool,
+        replaced: bool,
+    ) {
+        let in_register = |operand| match operand {
+            FlagOperand::Guest(reg) => pinned_host(reg),
+            FlagOperand::Scratch(register) => Some(register),
+            _ => None,
         };
-        let destination_host = pinned_host(destination)?;
-        let (source, same) = match src {
-            Src::Reg(register, false) => (
-                FlagOperand::Host(pinned_host(register)?),
-                register == destination,
-            ),
-            Src::Imm(value) => (FlagOperand::Imm(value), false),
-            _ => return None,
+        let lazy_op = if test {
+            LazyFlagsOp::Logic
+        } else {
+            LazyFlagsOp::Sub
         };
-        let logic = matches!(alu_op, ALU_OR | ALU_AND | ALU_XOR);
-        match alu_op {
-            ALU_CMP => Some((PendingResult::Sub(destination_host, source), source)),
-            ALU_TEST if same => Some((PendingResult::Host(destination_host), source)),
-            ALU_TEST => None,
-            _ if same && !logic => None,
-            _ => Some((PendingResult::Host(destination_host), source)),
+        if test && left == right {
+            // Flags of the register's own value, which the record can name.
+            match (left, in_register(left)) {
+                (_, Some(register)) => self.a.test_rr_sized(register, register, size),
+                (FlagOperand::Guest(reg), _) => {
+                    self.a.cmp_mi_sized(register_slot(reg, false), 0, size)
+                }
+                _ => unreachable!("a value in a register or a slot"),
+            }
+            self.host_flags_now_hold(CONDITION_FLAGS);
+            self.record_flags(
+                dead,
+                replaced,
+                PendingFlags {
+                    lazy_op,
+                    size,
+                    result: PendingResult::Value(left),
+                    source: FlagOperand::Imm(0),
+                },
+            );
+            return;
         }
+        // A cmp is deferred as its operands. A memory operand goes to the frame for that; with
+        // both there is none (ah with bh, or a memory operand with ah).
+        let scratches = [left, right]
+            .iter()
+            .filter(|operand| matches!(operand, FlagOperand::Scratch(_)))
+            .count();
+        if dead || !test && replaced && scratches < 2 {
+            let register = in_register(left).unwrap_or_else(|| {
+                self.load_flag_operand(ACC, left);
+                ACC
+            });
+            let save = |generator: &mut Self, operand| match operand {
+                FlagOperand::Scratch(register) if !dead => {
+                    generator.a.st(mem(RSP, FLAG_VALUE_SLOT), register, 8);
+                    FlagOperand::Saved
+                }
+                operand => operand,
+            };
+            let saved = (save(self, left), save(self, right));
+            if test {
+                self.test_with_flag_operand(register, right, size);
+            } else {
+                self.alu_with_flag_operand(CMP, register, right, size);
+            }
+            self.host_flags_now_hold(CONDITION_FLAGS);
+            self.record_flags(
+                dead,
+                replaced,
+                PendingFlags {
+                    lazy_op,
+                    size,
+                    result: PendingResult::Sub(saved.0, saved.1),
+                    source: saved.1,
+                },
+            );
+            return;
+        }
+        // The record wants the result: a sub or and on a copy.
+        if left != FlagOperand::Scratch(ACC) {
+            self.load_flag_operand(ACC, left);
+        }
+        self.alu_with_flag_operand(if test { AND } else { SUB }, ACC, right, size);
+        let result = if test && replaced {
+            self.a.st(mem(RSP, FLAG_VALUE_SLOT), ACC, 8);
+            FlagOperand::Saved
+        } else {
+            FlagOperand::Scratch(ACC)
+        };
+        self.host_flags_now_hold(CONDITION_FLAGS);
+        self.record_flags(
+            dead,
+            replaced,
+            PendingFlags {
+                lazy_op,
+                size,
+                result: PendingResult::Value(result),
+                source: right,
+            },
+        );
+    }
+
+    /// `test register, operand` at `size`.
+    fn test_with_flag_operand(&mut self, register: u8, operand: FlagOperand, size: u8) {
+        match operand {
+            FlagOperand::Guest(reg) => match pinned_host(reg) {
+                Some(host) => self.a.test_rr_sized(register, host, size),
+                None => self
+                    .a
+                    .test_mr_sized(register_slot(reg, false), register, size),
+            },
+            FlagOperand::Imm(value) => {
+                let value = Asm::immediate_for(value, size).expect("a test's immediate");
+                self.a.test_ri_sized(register, value, size);
+            }
+            FlagOperand::Scratch(other) => self.a.test_rr_sized(register, other, size),
+            _ => unreachable!("an operand of the instruction"),
+        }
+    }
+
+    /// First half of making the guest's CF the host's for adc, sbb, inc or dec: before the
+    /// instruction's memory access (`across_memory`), which clobbers the host flags and may
+    /// clobber every scratch register. `finish_carry_in` does the rest.
+    fn begin_carry_in(&mut self, across_memory: bool) -> CarryIn {
+        if across_memory {
+            if self.can_remake_host_flags(CF) {
+                return CarryIn::Remade;
+            }
+        } else if self.want_host_flags(CF) {
+            return CarryIn::Remade;
+        }
+        self.condition_to_register(CONDITION_BELOW as u8, VALUE);
+        if !across_memory {
+            return CarryIn::Value;
+        }
+        self.a.st(mem(RSP, CARRY_IN_SLOT), VALUE, 1);
+        CarryIn::Frame
+    }
+
+    /// Host CF = the guest's. Clobbers `VALUE` and `SCRATCH_C`.
+    fn finish_carry_in(&mut self, carry: CarryIn) {
+        match carry {
+            CarryIn::Remade => {
+                let remade = self.want_host_flags(CF);
+                debug_assert!(remade);
+                return;
+            }
+            CarryIn::Value => {}
+            CarryIn::Frame => self.a.ld_ext(VALUE, mem(RSP, CARRY_IN_SLOT), 1, false),
+        }
+        self.a.bt_ri(VALUE, 0, false);
     }
 
     /// Puts 1 or 0 into `rd` according to guest condition code `cc`: from the host flags when
     /// they are live, otherwise from `helper_cond` over the lazy flags (which leaves the host
     /// flags dead). `rd` must not be a register the helper call uses for arguments.
     fn condition_to_register(&mut self, cc: u8, rd: u8) {
-        if !self.live {
+        if !self.want_host_flags(condition_reads(cc)) {
             self.flush_flags();
         }
-        if self.live {
+        if self.host_flags_hold(condition_reads(cc)) {
             // A `mov`, never an `xor`, so the flags survive until the setcc reads them.
             self.a.mov_imm(rd, 0);
             self.a.setcc(cc & 15, rd);
@@ -2739,14 +3489,13 @@ impl<'a> Gen<'a> {
             self.call_pure(self.addrs.cond);
             self.a.mov_rr(rd, ACC, true);
             self.a.bind(done);
+            self.live = false;
         }
     }
 
-    /// `inc`/`dec` of a register or memory operand. x86 leaves CF alone, so the lazy flags carry
-    /// the current CF in as their second operand and the host CF is re-established from it
-    /// (`bt`) right before the instruction: after the operand's memory access, which clobbers
-    /// the host flags, CF would otherwise be lost. The carry is taken from the host flags when
-    /// they are live, else from `helper_cond`; either way before the operand load.
+    /// `inc`/`dec` of a register or memory operand. x86 leaves CF alone, on the host too, so the
+    /// host flags are the guest's if CF was before; the record carries that CF as its second
+    /// operand.
     #[allow(clippy::too_many_arguments)]
     fn inc_dec(
         &mut self,
@@ -2758,34 +3507,104 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) -> bool {
-        // A register operand is read without touching `OPERAND`; a memory operand's slow path
-        // clobbers it, so then the carry waits in `CARRY_IN_SLOT`.
-        if matches!(dst, Dst::Mem) {
-            self.condition_to_register(CONDITION_BELOW as u8, OPERAND);
-            self.a.st(mem(RSP, CARRY_IN_SLOT), OPERAND, 8);
-            self.load_dst(insn, dst, ACC, size, next, insn_index, rip);
-            self.a.ld(OPERAND, mem(RSP, CARRY_IN_SLOT));
-        } else {
-            self.condition_to_register(CONDITION_BELOW as u8, OPERAND);
-            self.load_dst(insn, dst, ACC, size, next, insn_index, rip);
-        }
-        self.a.bt_ri(OPERAND, 0, false);
-        if decrement {
-            self.a.dec_r(ACC, size);
-        } else {
-            self.a.inc_r(ACC, size);
-        }
-        let stored = self.store_dst(dst, size, true, insn_index, rip);
-        self.store_lazy_op(
+        let step = |generator: &mut Self, register| {
             if decrement {
-                LazyFlagsOp::Dec
+                generator.a.dec_r(register, size);
             } else {
-                LazyFlagsOp::Inc
+                generator.a.inc_r(register, size);
+            }
+        };
+        let lazy_op = if decrement {
+            LazyFlagsOp::Dec
+        } else {
+            LazyFlagsOp::Inc
+        };
+        let memory = matches!(dst, Dst::Mem);
+        // A store may leave the block after it (`smc_check`), with the flags for all to see.
+        let dead = !memory && flags_dead_after(self.insns, insn_index as usize);
+        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        let Dst::Reg(reg, false) = dst else {
+            let carry = self.begin_carry_in(memory);
+            self.load_dst(insn, dst, ACC, size, next, insn_index, rip);
+            self.finish_carry_in(carry);
+            step(self, ACC);
+            // The carry rides in `OPERAND`, which a preserving slow-path store gives back.
+            self.a.mov_imm(OPERAND, 0);
+            self.a.setcc(B, OPERAND);
+            if !memory {
+                // Else writing the register would store it first, over the host flags.
+                self.pending_flags = None;
+            }
+            let stored = self.store_dst(dst, size, true, insn_index, rip);
+            self.pending_flags = None;
+            self.host_flags_now_hold(CONDITION_FLAGS);
+            self.live = !stored;
+            self.record_flags(
+                dead,
+                replaced,
+                PendingFlags {
+                    lazy_op,
+                    size,
+                    result: PendingResult::Value(FlagOperand::Scratch(ACC)),
+                    source: FlagOperand::Scratch(OPERAND),
+                },
+            );
+            return stored;
+        };
+        // The carry of the record before, where that is a constant or already in the frame.
+        let known_carry = match (self.pending_flags, self.stored_flags) {
+            (Some(pending), _) => match pending.lazy_op {
+                LazyFlagsOp::Logic => Some(FlagOperand::Imm(0)),
+                LazyFlagsOp::Inc | LazyFlagsOp::Dec => Some(pending.source),
+                LazyFlagsOp::SzpCfOf if !matches!(pending.source, FlagOperand::Imm(_)) => {
+                    Some(FlagOperand::Carry)
+                }
+                _ => None,
             },
-            size,
-            stored,
+            (None, Some((LazyFlagsOp::Logic, _))) => Some(FlagOperand::Imm(0)),
+            _ => None,
+        };
+        let carry_held = self.host_flags_hold(CF);
+        let mut carry = None;
+        if !dead && known_carry.is_none() && !carry_held {
+            carry = Some(self.begin_carry_in(false));
+        }
+        self.pending_flags = None;
+        let host = self.gpr_target(reg);
+        if host.is_none() {
+            self.read_reg(ACC, reg, false, size);
+        }
+        if let Some(carry) = carry {
+            self.finish_carry_in(carry);
+        }
+        step(self, host.unwrap_or(ACC));
+        if host.is_none() {
+            self.write_reg(reg, false, size, ACC);
+        }
+        let source = known_carry.unwrap_or(FlagOperand::Carry);
+        if !dead && known_carry.is_none() {
+            self.a.setcc_m(B, mem(RSP, FLAG_CARRY_SLOT));
+        }
+        self.host_flags_now_hold(if carry_held || carry.is_some() {
+            CONDITION_FLAGS
+        } else {
+            CONDITION_FLAGS & !CF
+        });
+        self.record_flags(
+            dead,
+            replaced,
+            PendingFlags {
+                lazy_op,
+                size,
+                result: PendingResult::Value(if host.is_some() || replaced {
+                    FlagOperand::Guest(reg)
+                } else {
+                    FlagOperand::Scratch(ACC)
+                }),
+                source,
+            },
         );
-        stored
+        false
     }
 
     /// `neg`: flags are those of `0 - operand`, recorded as a subtraction whose second operand
@@ -2799,9 +3618,36 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) -> bool {
+        let dead = flags_dead_after(self.insns, insn_index as usize);
+        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        if let Dst::Reg(reg, false) = dst
+            && let Some(host) = pinned_host(reg)
+        {
+            self.pending_flags = None;
+            if !dead {
+                self.a.st(mem(RSP, FLAG_VALUE_SLOT), host, 8);
+            }
+            self.a.neg_r(host, size);
+            self.host_flags_now_hold(CONDITION_FLAGS);
+            self.record_flags(
+                dead,
+                replaced,
+                PendingFlags {
+                    lazy_op: LazyFlagsOp::Sub,
+                    size,
+                    result: PendingResult::Value(FlagOperand::Guest(reg)),
+                    source: FlagOperand::Saved,
+                },
+            );
+            return false;
+        }
         self.load_dst(insn, dst, ACC, size, next, insn_index, rip);
         self.a.mov_rr(OPERAND, ACC, true);
         self.a.neg_r(ACC, size);
+        if matches!(dst, Dst::Reg(..)) {
+            // Else writing the register would store it first, over the host flags.
+            self.pending_flags = None;
+        }
         let stored = self.store_dst(dst, size, true, insn_index, rip);
         self.store_lazy_op(LazyFlagsOp::Sub, size, stored);
         stored
@@ -2817,6 +3663,12 @@ impl<'a> Gen<'a> {
         insn_index: u32,
         rip: u64,
     ) -> bool {
+        if let Dst::Reg(reg, false) = dst
+            && let Some(host) = self.gpr_target(reg)
+        {
+            self.a.not_r(host, size);
+            return false;
+        }
         self.load_dst(insn, dst, ACC, size, next, insn_index, rip);
         self.a.not_r(ACC, size);
         self.store_dst(dst, size, false, insn_index, rip)
@@ -2878,6 +3730,23 @@ impl<'a> Gen<'a> {
             ShiftKind::Shr => SHR,
             ShiftKind::Sar => SAR,
         };
+        let dead = flags_dead_after(self.insns, insn_index as usize);
+        if let Dst::Reg(reg, false) = dst {
+            if let Some(count) = count {
+                self.shift_register(kind, host_op, reg, count as u8, size, insn_index, dead);
+                return false;
+            }
+            if dead && size >= 4 {
+                self.pending_flags = None;
+                self.stored_flags = None;
+                self.shift_register_by_cl(host_op, reg, size);
+                return false;
+            }
+        }
+        if count.is_none() {
+            // A count of zero keeps the record before.
+            self.flush_flags();
+        }
         let (carry, overflow) = (SCRATCH_C, SCRATCH_D);
         let narrow = size < 4;
         let operand_bits = 8 * size;
@@ -2932,6 +3801,7 @@ impl<'a> Gen<'a> {
             self.a.alu_ri(AND, OPERAND, CF_OF_MASK, false);
             self.store_lazy(LazyFlagsOp::SzpCfOf, size);
             self.a.bind(unchanged);
+            self.stored_flags = None;
         } else {
             self.store_lazy(LazyFlagsOp::SzpCfOf, size);
         }
@@ -2939,6 +3809,65 @@ impl<'a> Gen<'a> {
         // also the right state for the CL form, but the code above clobbered them).
         self.live = false;
         stored
+    }
+
+    /// A shift of the low `size` bytes of guest register `reg` by the constant `count`, in place.
+    #[allow(clippy::too_many_arguments)]
+    fn shift_register(
+        &mut self,
+        kind: ShiftKind,
+        host_op: u8,
+        reg: u8,
+        count: u8,
+        size: u8,
+        insn_index: u32,
+        dead: bool,
+    ) {
+        self.pending_flags = None;
+        let host = self.gpr_target(reg);
+        if host.is_none() {
+            self.read_reg(ACC, reg, false, size);
+        }
+        self.a
+            .shift_ri_sized(host_op, host.unwrap_or(ACC), count, size);
+        if !dead {
+            self.a.setcc_m(B, mem(RSP, FLAG_CARRY_SLOT));
+        }
+        if host.is_none() {
+            self.write_reg(reg, false, size, ACC);
+        }
+        // The host defines OF for a count of 1 only, where it is what the interpreter computes.
+        self.host_flags_now_hold(if count == 1 {
+            CONDITION_FLAGS
+        } else {
+            CONDITION_FLAGS & !OF
+        });
+        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        self.record_flags(
+            dead,
+            replaced,
+            PendingFlags {
+                lazy_op: LazyFlagsOp::SzpCfOf,
+                size,
+                result: PendingResult::Value(FlagOperand::Guest(reg)),
+                source: FlagOperand::ShiftOut { kind, count },
+            },
+        );
+    }
+
+    /// A shift or rotate of guest register `reg` by the guest's cl, at 32 or 64 bits and without
+    /// flags: a count of zero, too, zero-extends a 32-bit register.
+    fn shift_register_by_cl(&mut self, host_op: u8, reg: u8, size: u8) {
+        self.ld_gpr(OPERAND, GUEST_RCX);
+        match self.gpr_target(reg) {
+            Some(host) => self.a.shift_cl(host_op, host, size == 8),
+            None => {
+                self.read_reg(ACC, reg, false, size);
+                self.a.shift_cl(host_op, ACC, size == 8);
+                self.write_reg(reg, false, size, ACC);
+            }
+        }
+        self.live = false;
     }
 
     /// `rol`/`ror` of a 32- or 64-bit operand by an immediate (`count` is Some: masked, not zero)
@@ -2967,6 +3896,36 @@ impl<'a> Gen<'a> {
         let is64 = size == 8;
         let bits = 8 * size;
         let host_op = if left { ROL } else { ROR };
+        if let Dst::Reg(reg, false) = dst
+            && !merge_flags
+        {
+            match count {
+                Some(count) => {
+                    // The host masks a narrow count to five bits and rotates by it modulo the
+                    // width, as the guest does.
+                    self.pending_flags = None;
+                    self.live = false;
+                    if let Some(host) = self.gpr_target(reg) {
+                        self.a.shift_ri_sized(host_op, host, count as u8, size);
+                    } else {
+                        self.read_reg(ACC, reg, false, size);
+                        self.a.shift_ri_sized(host_op, ACC, count as u8, size);
+                        self.write_reg(reg, false, size, ACC);
+                    }
+                    self.stored_flags = None;
+                    return false;
+                }
+                None if size >= 4 => {
+                    self.pending_flags = None;
+                    self.stored_flags = None;
+                    self.shift_register_by_cl(host_op, reg, size);
+                    return false;
+                }
+                None => {}
+            }
+        }
+        // The flags a rotate keeps are in the record before.
+        self.flush_flags();
         let (carry, overflow) = (SCRATCH_C, SCRATCH_D);
         // A byte or word is copied into every byte or word of the doubleword, which the host
         // then rotates as 32 bits: by any count up to 31 (the masked narrow count) that leaves
@@ -3042,6 +4001,7 @@ impl<'a> Gen<'a> {
             self.call_pure(self.addrs.rotate_flags);
             self.a.bind(unchanged);
         }
+        self.stored_flags = None;
         self.live = false;
         stored
     }
@@ -4310,32 +5270,57 @@ impl<'a> Gen<'a> {
     /// computes; SF/ZF/PF are undefined on the host, so they come from the truncated result
     /// (`LazyFlagsOp::SzpCfOf`).
     fn imul(&mut self, insn: &Insn, size: u8, next: u64, insn_index: u32, rip: u64) {
-        // `0f af` multiplies the destination register (ACC) by r/m (OPERAND); the three-operand
-        // forms multiply r/m (ACC) by the immediate (OPERAND). The memory source goes first so
-        // its slow path cannot clobber the other operand.
-        let source = if insn.op == 0x1af { OPERAND } else { ACC };
-        match Self::rm_src(insn, size) {
-            Src::Reg(reg, _) => self.read_reg(source, reg, false, size),
+        // The memory source goes first: its slow path clobbers every scratch register.
+        let is64 = size == 8;
+        let source = match Self::rm_src(insn, size) {
+            Src::Reg(reg, _) => pinned_host(reg).ok_or(reg),
             _ => {
                 self.ea(insn, next);
-                self.mem_load(source, size, false, insn_index, rip);
+                self.mem_load(OPERAND, size, false, insn_index, rip);
+                Ok(OPERAND)
             }
-        }
+        };
+        let dead = flags_dead_after(self.insns, insn_index as usize);
+        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        self.pending_flags = None;
+        let target = self.gpr_target(insn.reg);
+        let product = target.unwrap_or(ACC);
         if insn.op == 0x1af {
-            self.read_reg(ACC, insn.reg, false, size);
+            if target.is_none() {
+                self.read_reg(ACC, insn.reg, false, size);
+            }
+            match source {
+                Ok(register) => self.a.imul_rr(product, register, is64),
+                Err(reg) => self.a.imul_rm(product, register_slot(reg, false), is64),
+            }
         } else {
-            self.a.mov_imm(OPERAND, Self::imm_for(size, insn.imm));
+            let source = source.unwrap_or_else(|reg| {
+                self.read_reg(OPERAND, reg, false, size);
+                OPERAND
+            });
+            self.a.imul_rri(product, source, insn.imm as i32, is64);
         }
-        self.a.imul_rr(ACC, OPERAND, size == 8);
-        // CF = OF = (the product does not fit): OPERAND = 3 or 0 for `store_lazy`.
-        let overflow = SCRATCH_C;
-        self.a.setcc(O, overflow);
-        self.a.ext_rr(overflow, overflow, 1, false);
-        self.a.mov_imm(OPERAND, IMUL_OVERFLOW_FLAGS as u64);
-        self.a.imul_rr(OPERAND, overflow, false);
-        self.st_gpr(insn.reg, ACC);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, size);
-        self.live = false;
+        if !dead {
+            self.a.setcc_m(O, mem(RSP, FLAG_CARRY_SLOT));
+        }
+        if target.is_none() {
+            self.write_reg(insn.reg, false, size, ACC);
+        }
+        self.host_flags_now_hold(CF | OF);
+        self.record_flags(
+            dead,
+            replaced,
+            PendingFlags {
+                lazy_op: LazyFlagsOp::SzpCfOf,
+                size,
+                result: PendingResult::Value(if target.is_some() || replaced {
+                    FlagOperand::Guest(insn.reg)
+                } else {
+                    FlagOperand::Scratch(ACC)
+                }),
+                source: FlagOperand::Overflow,
+            },
+        );
     }
 
     /// With no live host flags, sets them from the record the previous flag writer left in `Cpu`
@@ -4499,12 +5484,21 @@ impl<'a> Gen<'a> {
         // The last jcc's two exits are emitted one after the other, and the first one's store
         // would count for both; before the branch it serves both. Before a jcc that reads `Cpu`
         // it has to be there anyway.
-        if last || !self.live {
+        let reads = condition_reads(cc);
+        if last
+            && self
+                .pending_flags
+                .is_some_and(|pending| !pending.flush_clobbers_host_flags())
+        {
             self.flush_flags();
         }
-        if self.live {
+        if !self.want_host_flags(reads) {
+            self.flush_flags();
+        }
+        if self.host_flags_hold(reads) {
             self.a.jcc(cc & 15, taken);
         } else {
+            self.live = false;
             self.count_transition(Transition::LazyCondition);
             let resume = self.a.label();
             let generic = self.a.label();
@@ -4564,9 +5558,11 @@ impl<'a> Gen<'a> {
             ));
             return;
         }
+        let flags = self.pending_flags;
         self.count_exit(ExitSource::FallThrough, next, next);
         self.chain_to(next, retired);
         self.a.bind(taken);
+        self.pending_flags = flags;
         self.count_exit(ExitSource::Branch, next, target);
         self.chain_to(target, retired);
     }
@@ -4588,6 +5584,8 @@ impl<'a> Gen<'a> {
     fn join_state(&self) -> JoinState {
         JoinState {
             live: self.live,
+            live_flags: self.live_flags,
+            stored_flags: self.stored_flags,
             pending_flags: self.pending_flags,
             sse_gated: self.sse_gated,
             mmx_gated: self.mmx_gated,
@@ -4626,8 +5624,24 @@ impl<'a> Gen<'a> {
         }
         let mut state = state.unwrap_or_default();
         if falls_into && state.pending_flags.is_none() {
-            // `flush_flags` leaves the host flags alone.
             self.flush_flags();
+            state.live &= self.live;
+        }
+        if state.pending_flags.is_none() {
+            // Each branch stores its own record in its stub, which may cost it the host flags,
+            // and what is then in `Cpu` is not one record.
+            for pending in self
+                .internal_branches
+                .iter()
+                .filter(|branch| branch.target == index)
+                .filter_map(|branch| branch.state.pending_flags)
+            {
+                state.live &= !pending.flush_clobbers_host_flags();
+                state.stored_flags = None;
+            }
+            if self.stored_flags != state.stored_flags {
+                state.stored_flags = None;
+            }
         }
         if falls_into && prepaid > self.prepaid_insns {
             self.prepay(prepaid as usize);
@@ -4640,6 +5654,8 @@ impl<'a> Gen<'a> {
         self.prepaid_insns = prepaid;
         self.pending_flags = state.pending_flags;
         self.live = state.live;
+        self.live_flags = state.live_flags;
+        self.stored_flags = state.stored_flags;
         self.sse_gated = state.sse_gated;
         self.mmx_gated = state.mmx_gated;
         self.evex_gated = state.evex_gated;
@@ -4841,9 +5857,14 @@ impl<'a> Gen<'a> {
             // bswap r32 / r64 (the 16-bit form is undefined and stays in the interpreter)
             0x1c8..=0x1cf if wide => {
                 let reg = opcode_register(&insn);
-                self.ld_gpr(VALUE, reg);
-                self.a.bswap_r(VALUE, osz == 8);
-                self.st_gpr(reg, VALUE);
+                match self.gpr_target(reg) {
+                    Some(host) => self.a.bswap_r(host, osz == 8),
+                    None => {
+                        self.ld_gpr(VALUE, reg);
+                        self.a.bswap_r(VALUE, osz == 8);
+                        self.st_gpr(reg, VALUE);
+                    }
+                }
             }
             // xchg r8, r8 (86 register form), ah..bh included
             0x86 if !is_mem && !insn.lock => {
@@ -5023,25 +6044,29 @@ impl<'a> Gen<'a> {
                 let size = if insn.op & 1 == 0 { 1 } else { osz };
                 if insn.op < 0x8a {
                     let (src_reg, src_high) = Self::named_register(&insn, insn.reg, size);
-                    self.read_reg(VALUE, src_reg, src_high, size);
                     match Self::rm_dst(&insn, size) {
                         Dst::Mem => {
+                            self.read_reg(VALUE, src_reg, src_high, size);
                             self.ea(&insn, next);
                             self.mem_store(size, insn_index, rip);
                             store = true;
                         }
-                        Dst::Reg(reg, high) => self.write_reg(reg, high, size, VALUE),
+                        Dst::Reg(reg, high) => self.copy_reg((reg, high), (src_reg, src_high), size),
                     }
                 } else {
-                    let (dst_reg, dst_high) = Self::named_register(&insn, insn.reg, size);
+                    let dst = Self::named_register(&insn, insn.reg, size);
                     match Self::rm_src(&insn, size) {
-                        Src::Reg(reg, high) => self.read_reg(VALUE, reg, high, size),
+                        Src::Reg(reg, high) => self.copy_reg(dst, (reg, high), size),
                         _ => {
                             self.ea(&insn, next);
-                            self.mem_load(VALUE, size, false, insn_index, rip);
+                            if dst.1 {
+                                self.mem_load(VALUE, size, false, insn_index, rip);
+                                self.write_reg(dst.0, true, size, VALUE);
+                            } else {
+                                self.load_to_gpr(dst.0, size, size, false, insn_index, rip);
+                            }
                         }
                     }
-                    self.write_reg(dst_reg, dst_high, size, VALUE);
                 }
             }
             // group 11 /0: mov r/m8, imm8 (c6) and mov r/m, imm (c7)
@@ -5055,24 +6080,36 @@ impl<'a> Gen<'a> {
                         self.mem_store(size, insn_index, rip);
                         store = true;
                     }
-                    Dst::Reg(reg, high) => {
-                        self.a.mov_imm(VALUE, v);
-                        self.write_reg(reg, high, size, VALUE);
-                    }
+                    Dst::Reg(reg, high) => self.set_reg(reg, high, size, v),
                 }
             }
             // mov r8, imm8 and mov r, imm32/imm64 (register in the opcode, extended by REX.B)
             0xb0..=0xbf if plain => {
                 let size = if insn.op < 0xb8 { 1 } else { osz };
                 let (reg, high) = Self::named_register(&insn, opcode_register(&insn), size);
-                self.a.mov_imm(VALUE, Self::imm_for(size, insn.imm));
-                self.write_reg(reg, high, size, VALUE);
+                self.set_reg(reg, high, size, Self::imm_for(size, insn.imm));
             }
             // setcc r/m8. The condition goes into VALUE before the address is formed: for a
             // memory destination the store's probe would clobber the host flags.
             0x190..=0x19f if plain => {
-                self.condition_to_register((insn.op & 15) as u8, VALUE);
-                match Self::rm_dst(&insn, 1) {
+                let cc = (insn.op & 15) as u8;
+                let dst = Self::rm_dst(&insn, 1);
+                if let Dst::Reg(reg, _) = dst {
+                    // Before the condition is in the host flags, which storing may clobber.
+                    self.flush_flags_reading(reg);
+                }
+                if let Dst::Reg(reg, false) = dst
+                    && self.want_host_flags(condition_reads(cc))
+                {
+                    match pinned_host(reg) {
+                        Some(host) => self.a.setcc(cc, host),
+                        None => self.a.setcc_m(cc, register_slot(reg, false)),
+                    }
+                    self.inlined += 1;
+                    return true;
+                }
+                self.condition_to_register(cc, VALUE);
+                match dst {
                     Dst::Reg(reg, high) => self.write_reg(reg, high, 1, VALUE),
                     Dst::Mem => {
                         self.ea(&insn, next);
@@ -5090,9 +6127,41 @@ impl<'a> Gen<'a> {
             0x140..=0x14f if wide || word => {
                 let cc = (insn.op & 15) as u8;
                 let source = Self::rm_src(&insn, osz);
+                let reads = condition_reads(cc);
+                // Before the condition is in the host flags, which storing may clobber.
+                self.flush_flags_reading(insn.reg);
+                let ready = match source {
+                    Src::Reg(..) => self.want_host_flags(reads),
+                    // The load clobbers the host flags.
+                    _ => self.can_remake_host_flags(reads),
+                };
                 match source {
-                    Src::Reg(reg, _) if self.live => {
-                        self.read_reg(VALUE, reg, false, osz);
+                    Src::Reg(reg, _) if ready && osz >= 4 => {
+                        let target = pinned_host(insn.reg);
+                        if target.is_none() {
+                            self.read_reg(ACC, insn.reg, false, osz);
+                        }
+                        let result = target.unwrap_or(ACC);
+                        match pinned_host(reg) {
+                            Some(host) => self.a.cmov_rr(cc, result, host, osz == 8),
+                            None => self
+                                .a
+                                .cmov_rm(cc, result, register_slot(reg, false), osz == 8),
+                        }
+                        if target.is_some() {
+                            self.inlined += 1;
+                            return true;
+                        }
+                    }
+                    _ if ready => {
+                        match source {
+                            Src::Reg(reg, _) => self.read_reg(VALUE, reg, false, osz),
+                            _ => {
+                                self.ea(&insn, next);
+                                self.mem_load(VALUE, osz, false, insn_index, rip);
+                            }
+                        }
+                        self.want_host_flags(reads);
                         self.read_reg(ACC, insn.reg, false, osz);
                         self.a.cmov_rr(cc, ACC, VALUE, osz == 8);
                     }
@@ -5170,22 +6239,14 @@ impl<'a> Gen<'a> {
             // cdqe / cwde: sign-extend eax (ax) into rax (eax). Loads and `mov`s only, so the
             // host flags survive.
             0x98 if wide => {
-                if osz == 8 {
-                    self.read_reg_extended(VALUE, GUEST_RAX, false, 4, true);
-                } else {
-                    self.read_reg_extended(VALUE, GUEST_RAX, false, 2, true);
-                    self.a.mov_rr(VALUE, VALUE, false);
-                }
-                self.st_gpr(GUEST_RAX, VALUE);
+                self.extend_reg(GUEST_RAX, osz, (GUEST_RAX, false), osz / 2, true);
             }
             // cqo / cdq: rdx (edx, zero-extended) gets the sign of rax (eax). The host `cdq`
             // leaves the flags alone.
             0x99 if wide => {
                 self.read_reg(ACC, GUEST_RAX, false, osz);
+                // `cdq` writes edx, which clears the upper half.
                 self.a.cdq(osz == 8);
-                if osz == 4 {
-                    self.a.mov_rr(ADDR, ADDR, false);
-                }
                 self.st_gpr(GUEST_RDX, ADDR);
             }
             // lea; `ea` would add a segment base, which lea must not
@@ -5193,40 +6254,33 @@ impl<'a> Gen<'a> {
                 if has_fs_gs_override(&insn) {
                     return false;
                 }
-                self.ea(&insn, next);
-                if osz == 4 {
-                    self.a.mov_rr(ADDR, ADDR, false);
-                }
-                self.st_gpr(insn.reg, ADDR);
+                self.lea(&insn, osz, next);
             }
             // movsxd r64, r/m32
             0x63 if osz == 8 && !insn.addr32 && !insn.lock && !insn.p66 && (!is_mem || plain) => {
                 if is_mem {
                     self.ea(&insn, next);
-                    self.mem_load(VALUE, 4, true, insn_index, rip);
+                    self.load_to_gpr(insn.reg, 8, 4, true, insn_index, rip);
                 } else {
-                    self.ld_gpr(VALUE, insn.rm);
-                    self.a.ext_rr(VALUE, VALUE, 4, true);
+                    self.extend_reg(insn.reg, 8, (insn.rm, false), 4, true);
                 }
-                self.st_gpr(insn.reg, VALUE);
             }
             // movzx (0f b6, b7) / movsx (0f be, bf) from a byte (even opcode) or word source; a
             // 16-bit destination (66) keeps bits 63:16
             0x1b6 | 0x1b7 | 0x1be | 0x1bf if (wide || word) && (!is_mem || plain) => {
                 let source_size: u8 = if insn.op & 1 == 0 { 1 } else { 2 };
                 let signed = insn.op >= 0x1b8;
+                // An ah/ch/dh/bh source is bits 15:8.
+                let source = Self::named_register(&insn, insn.rm, source_size);
                 if is_mem {
                     self.ea(&insn, next);
-                    self.mem_load(VALUE, source_size, signed, insn_index, rip);
+                    self.load_to_gpr(insn.reg, osz, source_size, signed, insn_index, rip);
+                } else if osz == 2 {
+                    self.read_reg_extended(VALUE, source.0, source.1, source_size, signed);
+                    self.write_reg(insn.reg, false, osz, VALUE);
                 } else {
-                    // Extended as it is read: an ah/ch/dh/bh source is bits 15:8.
-                    let (source, high) = Self::named_register(&insn, insn.rm, source_size);
-                    self.read_reg_extended(VALUE, source, high, source_size, signed);
+                    self.extend_reg(insn.reg, osz, source, source_size, signed);
                 }
-                if osz == 4 {
-                    self.a.mov_rr(VALUE, VALUE, false);
-                }
-                self.write_reg(insn.reg, false, osz, VALUE);
             }
             // bsf/bsr (no prefix) and tzcnt/lzcnt (F3) at 32 and 64 bits
             0x1bc | 0x1bd if wide && plain && matches!(insn.rep, 0 | 1) => {
@@ -8720,6 +9774,9 @@ impl<'a> Gen<'a> {
             let calls_before = self.calls;
             self.calls_before_instruction = calls_before;
             let inline = self.try_inline(index, rip, next);
+            if !keeps_pending_flags(&self.insns[index]) {
+                self.stored_flags = None;
+            }
             if !inline {
                 self.helper(index, rip, terminal);
             }
@@ -8986,6 +10043,55 @@ mod tests {
     }
 
     /// Generated code for the one instruction `bytes` on `addrs`'s host (compiled, not run).
+    /// The host code of `bytes`, the first instruction of a block that goes on with `after`.
+    fn lowered(bytes: &[u8], after: &[u8]) -> Vec<u8> {
+        let insns = [bytes, after].map(|code| crate::cpu::decode::decode(code).unwrap());
+        let mut generator = Gen::new(0, &DUMMY_ADDRESSES, &insns);
+        generator.joins = vec![None; insns.len()];
+        generator.plan = RegionPlan::of(&insns, &[0, bytes.len() as u64]);
+        assert!(generator.try_inline(0, 0, bytes.len() as u64));
+        generator.a.code
+    }
+
+    /// A register-only instruction whose flags nobody reads is itself on the host registers.
+    #[test]
+    fn instructions_on_pinned_registers_compile_to_themselves() {
+        /// `xor eax, ecx`, which replaces the flags of the instruction before it.
+        const REPLACES_FLAGS: [u8; 2] = [0x31, 0xc8];
+        let (rax, rcx) = (pinned_host(0).unwrap(), pinned_host(1).unwrap());
+        type Emit = fn(&mut Asm, u8, u8);
+        #[rustfmt::skip]
+        let forms: [(&str, &[u8], Emit); 21] = [
+            ("mov rax, rcx", &[0x48, 0x89, 0xc8], |a, d, s| a.mov_rr(d, s, true)),
+            ("mov eax, ecx", &[0x89, 0xc8], |a, d, s| a.mov_rr(d, s, false)),
+            ("mov eax, 5", &[0xb8, 5, 0, 0, 0], |a, d, _| a.mov_imm(d, 5)),
+            ("movzx eax, cl", &[0x0f, 0xb6, 0xc1], |a, d, s| a.ext_rr(d, s, 1, false)),
+            ("movsx eax, cx", &[0x0f, 0xbf, 0xc1], |a, d, s| a.sign_extend_rr32(d, s, 2)),
+            ("movsxd rax, ecx", &[0x48, 0x63, 0xc1], |a, d, s| a.ext_rr(d, s, 4, true)),
+            ("cdqe", &[0x48, 0x98], |a, d, _| a.ext_rr(d, d, 4, true)),
+            ("lea rax, [rcx + 8]", &[0x48, 0x8d, 0x41, 8], |a, d, s| a.lea(d, mem(s, 8))),
+            ("lea eax, [rax + rcx * 4]", &[0x8d, 0x04, 0x88],
+             |a, d, s| a.lea32(d, mem_idx(d, s, 2, 0))),
+            ("add rax, rcx", &[0x48, 0x01, 0xc8], |a, d, s| a.alu_rr_sized(ADD, d, s, 8)),
+            ("sub al, cl", &[0x28, 0xc8], |a, d, s| a.alu_rr_sized(SUB, d, s, 1)),
+            ("and eax, 0x1000", &[0x25, 0, 0x10, 0, 0], |a, d, _| a.alu_ri_sized(AND, d, 0x1000, 4)),
+            ("cmp ax, cx", &[0x66, 0x39, 0xc8], |a, d, s| a.alu_rr_sized(CMP, d, s, 2)),
+            ("test eax, eax", &[0x85, 0xc0], |a, d, _| a.test_rr_sized(d, d, 4)),
+            ("inc rax", &[0x48, 0xff, 0xc0], |a, d, _| a.inc_r(d, 8)),
+            ("neg eax", &[0xf7, 0xd8], |a, d, _| a.neg_r(d, 4)),
+            ("not rax", &[0x48, 0xf7, 0xd0], |a, d, _| a.not_r(d, 8)),
+            ("shl eax, 5", &[0xc1, 0xe0, 5], |a, d, _| a.shift_ri_sized(SHL, d, 5, 4)),
+            ("ror rax, 14", &[0x48, 0xc1, 0xc8, 14], |a, d, _| a.shift_ri_sized(ROR, d, 14, 8)),
+            ("imul rax, rcx", &[0x48, 0x0f, 0xaf, 0xc1], |a, d, s| a.imul_rr(d, s, true)),
+            ("bswap eax", &[0x0f, 0xc8], |a, d, _| a.bswap_r(d, false)),
+        ];
+        for (name, bytes, emit) in forms {
+            let mut expected = Asm::new(0);
+            emit(&mut expected, rax, rcx);
+            assert_eq!(lowered(bytes, &REPLACES_FLAGS), expected.code, "{name}");
+        }
+    }
+
     fn compiled(addrs: &Addrs, bytes: &[u8]) -> Vec<u8> {
         let insn = crate::cpu::decode::decode(bytes).unwrap();
         let insns = [insn];

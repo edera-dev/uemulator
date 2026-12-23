@@ -757,6 +757,15 @@ impl Asm {
         }
     }
 
+    /// Sign-extends the low `size` (1 or 2) bytes of `s` to 32 bits, and clears the upper half.
+    pub fn sign_extend_rr32(&mut self, d: u8, s: u8, size: u8) {
+        if size == 1 {
+            self.op_rr(false, false, true, &[0x0f, 0xbe], d, s);
+        } else {
+            self.op_rr(false, false, false, &[0x0f, 0xbf], d, s);
+        }
+    }
+
     /// Store the low `size` bytes of `s`; `size` outside 1/2/4 means 8. The byte form forces REX
     /// so that `s` = rsi/rdi means sil/dil rather than dh/bh.
     pub fn st(&mut self, m: Mem, s: u8, size: u8) {
@@ -766,6 +775,12 @@ impl Asm {
             4 => self.op_rm(false, false, false, &[0x89], s, m),
             _ => self.op_rm(false, true, false, &[0x89], s, m),
         }
+    }
+
+    /// Stores the quadword `v` sign-extended.
+    pub fn st_imm64(&mut self, m: Mem, v: i32) {
+        self.op_rm(false, true, false, &[0xc7], 0, m);
+        self.code.extend_from_slice(&v.to_le_bytes());
     }
 
     pub fn st_imm16(&mut self, m: Mem, v: u16) {
@@ -1236,6 +1251,11 @@ impl Asm {
         self.op_rm(false, true, false, &[0x8d], d, m);
     }
 
+    /// `lea` whose result is truncated to 32 bits and zero-extended.
+    pub fn lea32(&mut self, d: u8, m: Mem) {
+        self.op_rm(false, false, false, &[0x8d], d, m);
+    }
+
     /// `op d, s` for ADD/OR/AND/SUB/XOR/CMP (the `op r/m, r` forms).
     pub fn alu_rr(&mut self, op: u8, d: u8, s: u8, w: bool) {
         self.op_rr(false, w, false, &[op << 3 | ALU_RM_REG], s, d);
@@ -1262,6 +1282,72 @@ impl Asm {
     /// leave the upper bits of `d` alone. The flags are those of an operation of that width.
     pub fn alu_rr_sized(&mut self, op: u8, d: u8, s: u8, size: u8) {
         self.op_rr_sized(size, op << 3, s, d);
+    }
+
+    /// `op d, [m]` at operand `size`, as `alu_rr_sized`.
+    pub fn alu_rm_sized(&mut self, op: u8, d: u8, m: Mem, size: u8) {
+        const LOAD_FORM: u8 = 2;
+        let opcode = op << 3 | LOAD_FORM | if size == 1 { 0 } else { WIDE_FORM };
+        self.op_rm(size == 2, size == 8, size == 1, &[opcode], d, m);
+    }
+
+    /// `imm` as the sign-extended immediate of an operation of `size` bytes, if it fits one: only
+    /// a quadword's may not.
+    pub fn immediate_for(imm: u64, size: u8) -> Option<i32> {
+        match size {
+            1 => Some(imm as i8 as i32),
+            2 => Some(imm as i16 as i32),
+            4 => Some(imm as i32),
+            _ => i32::try_from(imm as i64).ok(),
+        }
+    }
+
+    fn immediate(&mut self, imm: i32, size: u8) {
+        match size {
+            1 => self.code.push(imm as u8),
+            2 => self.code.extend_from_slice(&(imm as u16).to_le_bytes()),
+            _ => self.code.extend_from_slice(&imm.to_le_bytes()),
+        }
+    }
+
+    /// `op d, imm` at operand `size`, as `alu_rr_sized`, with an `imm` from `immediate_for`.
+    pub fn alu_ri_sized(&mut self, op: u8, d: u8, imm: i32, size: u8) {
+        const GROUP1_BYTE: u8 = 0x80;
+        const GROUP1_WIDE: u8 = 0x81;
+        const GROUP1_WIDE_IMM8: u8 = 0x83;
+        let (opcode, immediate_size) = if size == 1 {
+            (GROUP1_BYTE, 1)
+        } else if i8::try_from(imm).is_ok() {
+            (GROUP1_WIDE_IMM8, 1)
+        } else {
+            (GROUP1_WIDE, size)
+        };
+        self.op_rr(size == 2, size == 8, size == 1, &[opcode], op, d);
+        self.immediate(imm, immediate_size);
+    }
+
+    /// `cmp [m], imm8` (sign-extended) at operand `size`.
+    pub fn cmp_mi_sized(&mut self, m: Mem, imm: i8, size: u8) {
+        let opcode = if size == 1 { 0x80 } else { 0x83 };
+        self.op_rm(size == 2, size == 8, false, &[opcode], CMP, m);
+        self.code.push(imm as u8);
+    }
+
+    /// `test a, b` at operand `size`.
+    pub fn test_rr_sized(&mut self, a: u8, b: u8, size: u8) {
+        self.op_rr_sized(size, 0x84, b, a);
+    }
+
+    /// `test [m], r` at operand `size`.
+    pub fn test_mr_sized(&mut self, m: Mem, r: u8, size: u8) {
+        let opcode = if size == 1 { 0x84 } else { 0x85 };
+        self.op_rm(size == 2, size == 8, size == 1, &[opcode], r, m);
+    }
+
+    /// `test r, imm` at operand `size`, with an `imm` from `immediate_for`.
+    pub fn test_ri_sized(&mut self, r: u8, imm: i32, size: u8) {
+        self.op_rr_sized(size, 0xf6, UNARY_TEST, r);
+        self.immediate(imm, size);
     }
 
     /// `test r, imm32` (sign-extended with `w`) at 32 or 64 bits.
@@ -1335,6 +1421,17 @@ impl Asm {
     /// other flags are undefined.
     pub fn imul_rr(&mut self, d: u8, s: u8, w: bool) {
         self.op_rr(false, w, false, &[0x0f, 0xaf], d, s);
+    }
+
+    /// `imul_rr` with a memory source.
+    pub fn imul_rm(&mut self, d: u8, m: Mem, w: bool) {
+        self.op_rm(false, w, false, &[0x0f, 0xaf], d, m);
+    }
+
+    /// `d = s * imm`, with the flags of `imul_rr`.
+    pub fn imul_rri(&mut self, d: u8, s: u8, imm: i32, w: bool) {
+        self.op_rr(false, w, false, &[0x69], d, s);
+        self.code.extend_from_slice(&imm.to_le_bytes());
     }
 
     /// `shld d, s, count` (`left`) or `shrd d, s, count`: shifts `d` by `count` (1 to the width
@@ -1437,6 +1534,11 @@ impl Asm {
         self.op_rr(false, w, false, &[0x0f, 0x40 | cc], d, s);
     }
 
+    /// `cmov_rr` with a memory source, which is read whether or not `cc` holds.
+    pub fn cmov_rm(&mut self, cc: u8, d: u8, m: Mem, w: bool) {
+        self.op_rm(false, w, false, &[0x0f, 0x40 | cc], d, m);
+    }
+
     /// Shift `r` by `cl`; the CPU masks the count to 5 bits, or 6 with `w`.
     pub fn shift_cl(&mut self, op: u8, r: u8, w: bool) {
         self.op_rr(false, w, false, &[0xd3], op, r);
@@ -1467,6 +1569,14 @@ impl Asm {
         self.code.push(count);
     }
 
+    /// Shift or rotate `r` at operand `size` by `count`, below its width in bits: a byte or word
+    /// leaves the rest of the register alone, a doubleword zero-extends. The flags are those of
+    /// that width.
+    pub fn shift_ri_sized(&mut self, op: u8, r: u8, count: u8, size: u8) {
+        self.op_rr_sized(size, 0xc0, op, r);
+        self.code.push(count);
+    }
+
     /// 64-bit `op r, [m]` for ADD/OR/AND/SUB/XOR/CMP (the `op r, r/m` forms).
     pub fn alu_rm(&mut self, op: u8, r: u8, m: Mem) {
         self.op_rm(false, true, false, &[op << 3 | ALU_REG_RM], r, m);
@@ -1491,6 +1601,11 @@ impl Asm {
     /// left alone, and so are the flags. REX is forced for sil/dil.
     pub fn setcc(&mut self, cc: u8, r: u8) {
         self.op_rr(false, false, true, &[0x0f, 0x90 | cc], 0, r);
+    }
+
+    /// `setcc` into a byte of memory.
+    pub fn setcc_m(&mut self, cc: u8, m: Mem) {
+        self.op_rm(false, false, false, &[0x0f, 0x90 | cc], 0, m);
     }
 
     pub fn sete(&mut self, r: u8) {
@@ -7635,6 +7750,38 @@ fn sized_unary_and_conditional_forms_match_the_assembler() {
         ("setne r10b", |a| a.setcc(NE, R10), &[0x41, 0x0f, 0x95, 0xc2]),
         ("setbe dil", |a| a.setcc(CONDITION_BE, RDI), &[0x40, 0x0f, 0x96, 0xc7]),
         ("cdq", |a| a.cdq(false), &[0x99]),
+        ("movsx r12d, dil", |a| a.sign_extend_rr32(R12, RDI, 1), &[0x44, 0x0f, 0xbe, 0xe7]),
+        ("movsx r12d, r13w", |a| a.sign_extend_rr32(R12, R13, 2), &[0x45, 0x0f, 0xbf, 0xe5]),
+        ("add r12b, sil", |a| a.alu_rr_sized(ADD, R12, RSI, 1), &[0x41, 0x00, 0xf4]),
+        ("add r12b, byte ptr [rbx + 24]", |a| a.alu_rm_sized(ADD, R12, mem(RBX, 24), 1), &[0x44, 0x02, 0x63, 0x18]),
+        ("cmp r13w, word ptr [rbx + 24]", |a| a.alu_rm_sized(CMP, R13, mem(RBX, 24), 2), &[0x66, 0x44, 0x3b, 0x6b, 0x18]),
+        ("xor r14d, dword ptr [rbx + 24]", |a| a.alu_rm_sized(XOR, R14, mem(RBX, 24), 4), &[0x44, 0x33, 0x73, 0x18]),
+        ("sub r15, qword ptr [rbx + 24]", |a| a.alu_rm_sized(SUB, R15, mem(RBX, 24), 8), &[0x4c, 0x2b, 0x7b, 0x18]),
+        ("cmp dil, -1", |a| a.alu_ri_sized(CMP, RDI, -1, 1), &[0x40, 0x80, 0xff, 0xff]),
+        ("add r12w, 0x1234", |a| a.alu_ri_sized(ADD, R12, 0x1234, 2), &[0x66, 0x41, 0x81, 0xc4, 0x34, 0x12]),
+        ("add r12w, -2", |a| a.alu_ri_sized(ADD, R12, -2, 2), &[0x66, 0x41, 0x83, 0xc4, 0xfe]),
+        ("and r12d, 0x12345678", |a| a.alu_ri_sized(AND, R12, 0x1234_5678, 4), &[0x41, 0x81, 0xe4, 0x78, 0x56, 0x34, 0x12]),
+        ("or r12, -129", |a| a.alu_ri_sized(OR, R12, -129, 8), &[0x49, 0x81, 0xcc, 0x7f, 0xff, 0xff, 0xff]),
+        ("cmp byte ptr [rbx + 24], 0", |a| a.cmp_mi_sized(mem(RBX, 24), 0, 1), &[0x80, 0x7b, 0x18, 0x00]),
+        ("cmp word ptr [rbx + 24], 0", |a| a.cmp_mi_sized(mem(RBX, 24), 0, 2), &[0x66, 0x83, 0x7b, 0x18, 0x00]),
+        ("cmp dword ptr [rbx + 24], 0", |a| a.cmp_mi_sized(mem(RBX, 24), 0, 4), &[0x83, 0x7b, 0x18, 0x00]),
+        ("cmp qword ptr [rbx + 24], 0", |a| a.cmp_mi_sized(mem(RBX, 24), 0, 8), &[0x48, 0x83, 0x7b, 0x18, 0x00]),
+        ("test r12b, dil", |a| a.test_rr_sized(R12, RDI, 1), &[0x41, 0x84, 0xfc]),
+        ("test r12w, r13w", |a| a.test_rr_sized(R12, R13, 2), &[0x66, 0x45, 0x85, 0xec]),
+        ("test byte ptr [rbx + 24], dil", |a| a.test_mr_sized(mem(RBX, 24), RDI, 1), &[0x40, 0x84, 0x7b, 0x18]),
+        ("test qword ptr [rbx + 24], r12", |a| a.test_mr_sized(mem(RBX, 24), R12, 8), &[0x4c, 0x85, 0x63, 0x18]),
+        ("test dil, 8", |a| a.test_ri_sized(RDI, 8, 1), &[0x40, 0xf6, 0xc7, 0x08]),
+        ("test r12w, 0x1234", |a| a.test_ri_sized(R12, 0x1234, 2), &[0x66, 0x41, 0xf7, 0xc4, 0x34, 0x12]),
+        ("test r12, -2", |a| a.test_ri_sized(R12, -2, 8), &[0x49, 0xf7, 0xc4, 0xfe, 0xff, 0xff, 0xff]),
+        ("imul r12, qword ptr [rbx + 24]", |a| a.imul_rm(R12, mem(RBX, 24), true), &[0x4c, 0x0f, 0xaf, 0x63, 0x18]),
+        ("imul r12d, r9d, 0x12345", |a| a.imul_rri(R12, R9, 0x12345, false), &[0x45, 0x69, 0xe1, 0x45, 0x23, 0x01, 0x00]),
+        ("cmovne r12d, dword ptr [rbx + 24]", |a| a.cmov_rm(NE, R12, mem(RBX, 24), false), &[0x44, 0x0f, 0x45, 0x63, 0x18]),
+        ("shl r12b, 3", |a| a.shift_ri_sized(SHL, R12, 3, 1), &[0x41, 0xc0, 0xe4, 0x03]),
+        ("sar r12w, 3", |a| a.shift_ri_sized(SAR, R12, 3, 2), &[0x66, 0x41, 0xc1, 0xfc, 0x03]),
+        ("ror r12, 41", |a| a.shift_ri_sized(ROR, R12, 41, 8), &[0x49, 0xc1, 0xcc, 0x29]),
+        ("setb byte ptr [rsp + 24]", |a| a.setcc_m(B, mem(RSP, 24)), &[0x0f, 0x92, 0x44, 0x24, 0x18]),
+        ("lea r12d, [r13 + 4*r14 + 24]", |a| a.lea32(R12, mem_idx(R13, R14, 2, 24)), &[0x47, 0x8d, 0x64, 0xb5, 0x18]),
+        ("mov qword ptr [rbx + 24], -2", |a| a.st_imm64(mem(RBX, 24), -2), &[0x48, 0xc7, 0x43, 0x18, 0xfe, 0xff, 0xff, 0xff]),
         ("cqo", |a| a.cdq(true), &[0x48, 0x99]),
     ];
     check_encodings(cases);
