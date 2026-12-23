@@ -561,8 +561,10 @@ pub(crate) mod tests {
     }
 
     struct Rig {
-        port: DiskPort<u32>,
+        /// Dropped first: the port's drop waits for a flush, which ends when the gate is gone, so a
+        /// failing test fails instead of hanging.
         gate: std::sync::mpsc::Sender<()>,
+        port: DiskPort<u32>,
         log: Arc<Mutex<Vec<DiskOperation>>>,
         notified: Arc<AtomicUsize>,
     }
