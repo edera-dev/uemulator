@@ -8749,19 +8749,9 @@ impl<'a> Gen<'a> {
         self.forget_lane(vector_lane_offset(insn.reg, 0) as u32);
         if conditions > 0 {
             // Not `helper`: that pays for the instructions before this one at translation time,
-            // which a path that is only sometimes taken cannot do (the native generators' slow
-            // paths are the same).
+            // which a path that is only sometimes taken cannot do.
             self.c.op(op::ELSE);
-            // A record `keeps_pending_record` left pending reaches `Cpu` here, so a fault the
-            // interpreter raises (and the flags it reads) see it, as on `helper_in_branch`'s paths
-            self.materialize_flags();
-            self.c
-                .local_get(CPU)
-                .i32_const(&self.insns[k as usize] as *const Insn as usize as i32);
-            self.rip_to(rip);
-            self.c.call_import(import::EXEC, &self.addrs.calls);
-            self.check_status(k, true);
-            self.reload_vector_cache();
+            self.helper_in_branch(k as usize, rip);
             self.end();
         }
     }
