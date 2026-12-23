@@ -243,14 +243,7 @@ impl VirtioBlk {
                         .submit(DiskJob::new(operation, offset, data, request));
                     return None;
                 } else {
-                    let result = {
-                        let backend = &mut self.disk.disk().backend;
-                        match operation {
-                            DiskOperation::Read => backend.read_at(offset, buf),
-                            DiskOperation::Write => backend.write_at(offset, buf),
-                            DiskOperation::Flush => backend.flush(),
-                        }
-                    };
+                    let result = operation.run(self.disk.disk().backend.as_mut(), offset, buf);
                     let answer = Self::transfer_in(mem, chain, operation, result.is_ok(), buf);
                     self.scratch = data;
                     answer
@@ -275,7 +268,7 @@ impl VirtioBlk {
                 let whole = written == data.len();
                 (if whole { STATUS_OK } else { STATUS_IOERR }, written)
             }
-            DiskOperation::Write | DiskOperation::Flush => (STATUS_OK, 0),
+            _ => (STATUS_OK, 0),
         }
     }
 

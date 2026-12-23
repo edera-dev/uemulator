@@ -753,6 +753,68 @@ fn a_finished_command_waits_for_room_in_a_full_completion_queue() {
     assert!(!rig.nvme.disk.has_finished());
 }
 
+fn write_command(flags: u32) -> Command {
+    Command {
+        opcode: IO_WRITE,
+        namespace: NAMESPACE_ID,
+        prp1: DATA,
+        cdw: [0, 0, flags, 0, 0, 0],
+        ..Command::default()
+    }
+}
+
+#[test]
+fn a_write_with_force_unit_access_or_no_write_cache_flushes_before_it_completes() {
+    let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
+    let mut rig = Rig::with_io_queues_on(disk);
+    for _ in 0..3 {
+        gate.send(()).unwrap();
+    }
+    let write_then_flush = [DiskOperation::Write, DiskOperation::Flush];
+    rig.run(IO_QUEUE, write_command(0));
+    assert_eq!(*log.lock().unwrap(), [DiskOperation::Write]);
+    log.lock().unwrap().clear();
+    let write = rig.run(IO_QUEUE, write_command(FORCE_UNIT_ACCESS));
+    assert_eq!(write.status, Status::SUCCESS);
+    assert_eq!(*log.lock().unwrap(), write_then_flush);
+    log.lock().unwrap().clear();
+    let zeroes = Command {
+        opcode: IO_WRITE_ZEROES,
+        ..write_command(FORCE_UNIT_ACCESS)
+    };
+    rig.run(IO_QUEUE, zeroes);
+    assert_eq!(*log.lock().unwrap(), write_then_flush);
+    log.lock().unwrap().clear();
+    rig.admin(Command {
+        opcode: ADMIN_SET_FEATURES,
+        cdw: [FEATURE_VOLATILE_WRITE_CACHE, 0, 0, 0, 0, 0],
+        ..Command::default()
+    });
+    rig.run(IO_QUEUE, write_command(0));
+    assert_eq!(*log.lock().unwrap(), write_then_flush);
+}
+
+#[test]
+fn a_write_with_force_unit_access_does_its_flush_on_the_worker() {
+    let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
+    let mut rig = Rig::with_io_queues_on(disk);
+    rig.nvme
+        .disk_port()
+        .set_notifier(Some(std::sync::Arc::new(|| {})));
+    let write = rig.submit(IO_QUEUE, &write_command(FORCE_UNIT_ACCESS));
+    assert!(rig.completion(IO_QUEUE).is_none());
+    gate.send(()).unwrap();
+    rig.nvme.disk_port().settle();
+    rig.complete_disk_jobs();
+    let completion = rig.completion(IO_QUEUE).expect("completed");
+    assert_eq!(completion.command_id, write);
+    assert_eq!(completion.status, Status::SUCCESS);
+    assert_eq!(
+        *log.lock().unwrap(),
+        [DiskOperation::Write, DiskOperation::Flush]
+    );
+}
+
 fn flush_command() -> Command {
     Command {
         opcode: IO_FLUSH,

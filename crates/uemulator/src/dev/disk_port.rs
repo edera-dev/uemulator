@@ -31,7 +31,37 @@ pub(crate) enum DiskOperation {
     /// Fills `DiskJob::data`.
     Read,
     Write,
+    /// A write that is durable when it completes: NVMe's Force Unit Access.
+    DurableWrite,
     Flush,
+}
+
+impl DiskOperation {
+    /// Fills `data` for a read, stores it for a write.
+    pub fn run(
+        self,
+        backend: &mut dyn BlockBackend,
+        offset: u64,
+        data: &mut [u8],
+    ) -> crate::disk::io::Result<()> {
+        match self {
+            DiskOperation::Read => backend.read_at(offset, data),
+            DiskOperation::Write => backend.write_at(offset, data),
+            DiskOperation::DurableWrite => {
+                backend.write_at(offset, data)?;
+                backend.flush()
+            }
+            DiskOperation::Flush => backend.flush(),
+        }
+    }
+
+    pub fn is_write(self) -> bool {
+        matches!(self, DiskOperation::Write | DiskOperation::DurableWrite)
+    }
+
+    fn flushes(self) -> bool {
+        matches!(self, DiskOperation::Flush | DiskOperation::DurableWrite)
+    }
 }
 
 /// One request, from the controller to the worker and back. `request` is what the controller
@@ -56,12 +86,10 @@ impl<T> DiskJob<T> {
     }
 
     fn run(&mut self, disk: &mut Disk) {
-        self.succeeded = match self.operation {
-            DiskOperation::Read => disk.backend.read_at(self.offset, &mut self.data),
-            DiskOperation::Write => disk.backend.write_at(self.offset, &self.data),
-            DiskOperation::Flush => disk.backend.flush(),
-        }
-        .is_ok();
+        self.succeeded = self
+            .operation
+            .run(disk.backend.as_mut(), self.offset, &mut self.data)
+            .is_ok();
     }
 }
 
@@ -150,7 +178,7 @@ impl<T: Send + 'static> DiskPort<T> {
             return false;
         }
         self.collect();
-        if operation != DiskOperation::Flush && self.outstanding == 0 {
+        if !operation.flushes() && self.outstanding == 0 {
             return false;
         }
         if self.queued_bytes.saturating_add(bytes) > MAX_QUEUED_BYTES
