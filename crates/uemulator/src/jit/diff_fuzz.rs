@@ -2429,7 +2429,8 @@ impl Machine {
                 let byte = if rng.below(2) == 0 { 0 } else { rng.below(8) };
                 return WINDOW + *rng.pick(&DEVICE_PAGES) * PAGE + register + byte;
             }
-            let page = if rng.below(12) == 0 {
+            // A program can have cleared the whole page table (`rep stos` at CR3).
+            let page = if rng.below(12) == 0 || usable.is_empty() {
                 rng.below(WINDOW_PAGES)
             } else {
                 *rng.pick(&usable[..usable.len().min(12)])
