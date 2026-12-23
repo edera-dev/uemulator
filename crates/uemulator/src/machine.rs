@@ -1011,6 +1011,8 @@ struct Vcpu {
     suspend_to: Option<Box<dyn SnapshotSink>>,
     /// Taken by the first run: a reboot after resuming boots afresh.
     resume_from: Vec<Box<dyn SnapshotSource>>,
+    /// Only load `resume_from`, for `EmulatedMachine::check_resume`; nothing runs.
+    check_resume: bool,
     check_dirty_tracking: bool,
     /// The GDB stub's side of the vCPUs; every `Cpu` of every boot gets it.
     debugger: Option<Arc<crate::gdb::DebugLink>>,
@@ -1741,7 +1743,12 @@ impl Vcpu {
                     vec![cpu]
                 };
                 let mut sources = core::mem::take(&mut self.resume_from);
-                let resumed = if sources.is_empty() {
+                let resumed = if self.check_resume {
+                    Err(match suspend::load(&mut cpus, &mut sources) {
+                        Ok(_) => ExitReason::Stopped,
+                        Err(error) => ExitReason::ResumeFailed(error.to_string()),
+                    })
+                } else if sources.is_empty() {
                     Ok(())
                 } else {
                     match suspend::restore(&mut cpus, threaded, &mut sources) {
@@ -2378,6 +2385,7 @@ impl EmulatedMachine {
                 requests: requests.clone(),
                 suspend_to: cfg.suspend_to,
                 resume_from: cfg.resume_from,
+                check_resume: false,
                 check_dirty_tracking: cfg.check_dirty_tracking,
                 debugger: debugger.clone(),
             }),
@@ -2455,6 +2463,26 @@ impl EmulatedMachine {
     /// `StopHandle::suspend`.
     pub fn suspend(&self) {
         self.stop_handle().suspend();
+    }
+
+    /// Reads the snapshots of `MachineConfig::resume_from` as `start` would, runs nothing and
+    /// throws the machine away: `Stopped` when it would resume, else `ResumeFailed` and why. The
+    /// snapshots are kept (no `SnapshotSource::finish`).
+    ///
+    /// For a host that has to replace the machine's disks before it can resume: a snapshot of
+    /// another build is only found out by reading it. The disks' contents do not matter here, so
+    /// they can be stand-ins.
+    pub fn check_resume(mut self) -> ExitReason {
+        let Some(mut vcpu) = self.vcpu.take() else {
+            return ExitReason::Internal("the machine was already started".into());
+        };
+        vcpu.check_resume = true;
+        // Not this machine's to write, and its dump is of no run.
+        vcpu.jit_cache = None;
+        vcpu.debug = false;
+        // `run_once` takes a `Stopped` without it for a checkpoint request.
+        self.stop();
+        vcpu.run()
     }
 
     /// Hosted: spawns the vCPU thread and returns. UEFI has no threads, so this only marks the

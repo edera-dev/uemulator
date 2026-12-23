@@ -8,8 +8,9 @@
 //! copies are made while the machine is paused and its disks flushed, before the snapshot is
 //! renamed into place, so a checkpoint file never exists without its disks.
 //!
-//! Resuming `DIR/NNNN.checkpoint` copies its disks back over the machine's, finds its parents by
-//! the ids in the headers, and keeps every file: a checkpoint can be gone back to any number of
+//! Resuming `DIR/NNNN.checkpoint` finds its parents by the ids in the headers, has the library
+//! check that the chain loads (`run::go_back`), copies its disks back over the machine's, and
+//! keeps every file: a checkpoint can be gone back to any number of
 //! times. Numbers only grow, so a branch taken after going back never overwrites another.
 
 use std::fs;
@@ -58,12 +59,16 @@ impl MachineFiles {
             .map(move |(path, suffix)| (path.as_path(), checkpoint.with_extension(suffix.as_str())))
     }
 
-    /// Puts the machine's files back as `checkpoint` had them, before anything opens them. A
-    /// file without a copy is an error: the checkpoint was taken with other disks.
-    ///
-    /// Going back replaces the disks as they are now: that is what a revert is. Every copy is
-    /// checked first, so a checkpoint with a copy missing changes nothing.
-    pub fn restore_from(&self, checkpoint: &Path) -> Result<(), String> {
+    /// `path` as `checkpoint` had it: its copy, or `path` itself when it is not one of the files
+    /// a checkpoint copies (a read-only disk).
+    pub fn as_of(&self, checkpoint: &Path, path: &Path) -> PathBuf {
+        self.copies(checkpoint)
+            .find(|(file, _)| *file == path)
+            .map_or_else(|| path.to_path_buf(), |(_, copy)| copy)
+    }
+
+    /// An error if `checkpoint` lacks a copy of one of the files: it was taken with other disks.
+    pub fn check_copies(&self, checkpoint: &Path) -> Result<(), String> {
         for (path, copy) in self.copies(checkpoint) {
             if !copy.is_file() {
                 return Err(format!(
@@ -74,8 +79,30 @@ impl MachineFiles {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Puts the machine's files back as `checkpoint` had them, before anything opens them.
+    ///
+    /// Going back replaces the disks as they are now, for good: that is what a revert is. So the
+    /// caller first makes sure the checkpoint can be resumed (`run::go_back`), and every copy is
+    /// made before the first file is replaced, so a full disk changes nothing.
+    pub fn restore_from(&self, checkpoint: &Path) -> Result<(), String> {
+        self.check_copies(checkpoint)?;
+        let mut ready: Vec<(PathBuf, &Path)> = Vec::new();
         for (path, copy) in self.copies(checkpoint) {
-            copy_file(&copy, path)?;
+            match copy_beside(&copy, path) {
+                Ok(temporary) => ready.push((temporary, path)),
+                Err(why) => {
+                    for (temporary, _) in &ready {
+                        let _ = fs::remove_file(temporary);
+                    }
+                    return Err(why);
+                }
+            }
+        }
+        for (temporary, path) in ready {
+            put_in_place(&temporary, path)?;
         }
         Ok(())
     }
@@ -85,13 +112,28 @@ impl MachineFiles {
 /// on Linux file systems with reflinks `fs::copy` clones, which costs no space until either side
 /// is written.
 fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
+    put_in_place(&copy_beside(from, to)?, to)
+}
+
+/// `copy_file`'s first half: the copy under its temporary name, which is returned.
+fn copy_beside(from: &Path, to: &Path) -> Result<PathBuf, String> {
     let mut temporary = to.as_os_str().to_owned();
     temporary.push(".tmp");
     let temporary = PathBuf::from(temporary);
     let _ = fs::remove_file(&temporary);
-    fs::copy(from, &temporary)
-        .map_err(|e| format!("copy {} to {}: {e}", from.display(), temporary.display()))?;
-    fs::rename(&temporary, to).map_err(|e| format!("rename to {}: {e}", to.display()))
+    if let Err(e) = fs::copy(from, &temporary) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!(
+            "copy {} to {}: {e}",
+            from.display(),
+            temporary.display()
+        ));
+    }
+    Ok(temporary)
+}
+
+fn put_in_place(temporary: &Path, to: &Path) -> Result<(), String> {
+    fs::rename(temporary, to).map_err(|e| format!("rename to {}: {e}", to.display()))
 }
 
 /// The snapshots to restore for `checkpoint`, oldest (the full one) first, found by the ids in
