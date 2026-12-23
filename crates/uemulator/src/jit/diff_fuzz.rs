@@ -2493,10 +2493,10 @@ impl Lockstep {
         /// Where the JIT's RAM starts in a host page. A machine's starts one (`GuestRam::zeroed`),
         /// which would hide a test of the host address where the guest's counts. The host's
         /// atomics need 8 bytes, natively cmpxchg16b's 16.
-        const RAM_PAGE_OFFSETS: [usize; 4] = if cfg!(target_arch = "wasm32") {
-            [0, 8, 16, 40]
+        const RAM_PAGE_OFFSETS: &[usize] = if cfg!(target_arch = "wasm32") {
+            &[0, 8, 16, 40]
         } else {
-            [0, 16, 32, 48]
+            &[0, 8, 16, 32, 40]
         };
         let mut interpreter = Machine::new(config, MACHINE_SEED);
         let mut jit = Machine::new(config, MACHINE_SEED);
