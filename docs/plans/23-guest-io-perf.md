@@ -199,7 +199,7 @@ What changed:
 - **An idle guest woke the host 500 (one vCPU) or 1000 times a second** to look for console input and the stop flag. Both wake the sleeper now ("The device thread" in plan 22), which looks up every 10 ms.
 - **The boot framebuffer's scan** compares rows in place instead of copying each out first.
 
-Host cost of the runs, counted on a busy machine, one round (instructions vary by about 1%):
+Host cost of the runs, counted on a busy machine (`blockdev` one round, the serial console three and two, idle two; instructions vary by about 1% but for the idle guest). The fsync rates are times and only rough:
 
 | | base | new | |
 |---|---:|---:|---:|
@@ -208,8 +208,10 @@ Host cost of the runs, counted on a busy machine, one round (instructions vary b
 | `blockdev` on udisk, SATA | 21.1 | 18.7 | 0.89x |
 | `blockdev` on raw, virtio / NVMe / SATA | 17.0 / 16.6 / 20.0 | 16.8 / 16.7 / 18.9 | 0.99x / 1.00x / 0.95x |
 | fsync after a new block, udisk, per second: virtio / NVMe / SATA | 140 / 132 / 141 | 203 / 219 / 234 | 1.5-1.7x |
-| 10 s idle, one vCPU: CPU ms, wake-ups | 112, 3836 | 81, 1111 | 0.72x, 0.29x |
-| 10 s idle, four vCPUs: CPU ms, wake-ups | 214, 7438 | 105, 1661 | 0.49x, 0.22x |
+| 1 MiB to the serial console, one vCPU: Ginstructions, CPU ms | 11.3, 1079 | 8.0, 538 | 0.71x, 0.50x |
+| the same, four vCPUs | 11.4, 1379 | 7.7, 1004 | 0.68x, 0.73x |
+| 10 s idle, one vCPU: CPU ms, wake-ups | 118, 3692 | 86, 1128 | 0.72x, 0.31x |
+| 10 s idle, four vCPUs: CPU ms, wake-ups | 203, 8324 | 101, 1650 | 0.50x, 0.20x |
 
 Looked at and left: NVMe on a raw image already cost what virtio does (the PRP change does not show in its count). SATA has INTx only and no NCQ, so it stays a little behind. IDE flushes in place.
 
