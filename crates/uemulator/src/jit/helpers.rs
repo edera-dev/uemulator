@@ -193,9 +193,24 @@ pub(crate) extern "C" fn helper_exec_pair(cpu: &mut Cpu, pair: &[u64; 2], page_b
     helper_exec(cpu, insn, page_base.wrapping_add(pair[1]))
 }
 
+/// Bits of `helper_set_rotate_flags`'s word. The bit of a flag that is kept must be clear.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32"
+))]
+pub(crate) const ROTATE_KEEPS_CF: u64 = 1 << 2;
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32"
+))]
+pub(crate) const ROTATE_KEEPS_OF: u64 = 1 << 3;
+
 /// Finishes an inlined `rol`/`ror`: they replace CF and OF and leave SF/ZF/PF/AF as the
 /// instructions before them made them (`Cpu::shift_rotate`), which only the interpreter can
-/// resolve from the lazy flags. `packed` has CF in bit 0 and OF in bit 1.
+/// resolve from the lazy flags. `packed` has CF in bit 0 and OF in bit 1; `ROTATE_KEEPS_CF` and
+/// `ROTATE_KEEPS_OF` in it leave that flag alone too (a bit test changes only CF).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) extern "C" fn helper_set_rotate_flags(cpu: &mut Cpu, packed: u64) {
     merge_rotate_flags(cpu, packed);
@@ -217,7 +232,14 @@ pub(crate) extern "C" fn helper_set_rotate_flags(cpu: &mut Cpu, packed: u64) -> 
 ))]
 fn merge_rotate_flags(cpu: &mut Cpu, packed: u64) {
     use crate::cpu::flags::{AF, CF, OF, PF, SF, ZF};
-    let mut flags = cpu.eflags_full() & (PF | AF | ZF | SF);
+    let mut kept = PF | AF | ZF | SF;
+    if packed & ROTATE_KEEPS_CF != 0 {
+        kept |= CF;
+    }
+    if packed & ROTATE_KEEPS_OF != 0 {
+        kept |= OF;
+    }
+    let mut flags = cpu.eflags_full() & kept;
     if packed & 1 != 0 {
         flags |= CF;
     }
@@ -1080,7 +1102,17 @@ pub(crate) fn flag_record_needed(insns: &[Insn], mut needed: Vec<bool>) -> Vec<b
     target_arch = "wasm32"
 ))]
 pub(crate) fn flags_dead_after(insns: &[Insn], index: usize) -> bool {
-    for insn in &insns[index + 1..] {
+    flags_dead_before(&insns[index + 1..])
+}
+
+/// `flags_dead_after` for code that starts with `insns`.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32"
+))]
+pub(crate) fn flags_dead_before(insns: &[Insn]) -> bool {
+    for insn in insns {
         if writes_all_flags(insn) {
             return true;
         }

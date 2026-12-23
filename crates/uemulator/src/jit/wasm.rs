@@ -41,7 +41,7 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use super::blocks::{
     BlockKey, CODE_TAG_MASK, Decoded, JUMP_CACHE_BITS, MAX_INSNS, NO_SECOND_PAGE, PAGE_MASK,
     PAGE_SHIFT, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG, decode_block,
-    jump_cache_hash,
+    flag_dead_exits, jump_cache_hash,
 };
 use super::emit_wasm::{self, Addrs, ChainTables, LINK_CELL_SIZE, link_cells_for};
 use super::helpers;
@@ -1591,6 +1591,7 @@ impl Jit {
             let generation = self.shared.invalidations.load(Ordering::Acquire);
             let mut decoded = Decoded::default();
             decode_block(cpu, rip, code_addr, mode, &mut decoded)?;
+            let flag_dead_exits = flag_dead_exits(cpu, &decoded, code_addr, mode);
             #[cfg(jit_profile)]
             {
                 let length = decoded.end_rip - (rip & PAGE_MASK);
@@ -1602,7 +1603,14 @@ impl Jit {
             }
             // Read before `install`, which may run a module whose code writes this page.
             let key = persistent_key(cpu, phys_addr);
-            match self.install(decoded, rip, phys_addr, generation, &cpu.page_has_code) {
+            match self.install(
+                decoded,
+                &flag_dead_exits,
+                rip,
+                phys_addr,
+                generation,
+                &cpu.page_has_code,
+            ) {
                 Install::Ready(slot) => {
                     self.record_persistent(key);
                     return Ok(Some(slot as u64));
@@ -1648,6 +1656,7 @@ impl Jit {
     fn install(
         &mut self,
         decoded: Decoded,
+        flag_dead_exits: &[u64],
         rip: u64,
         phys_addr: u64,
         generation: u64,
@@ -1704,6 +1713,7 @@ impl Jit {
             } else {
                 links.as_ptr() as usize as u32
             },
+            flag_dead_exits,
         );
         #[cfg(jit_profile)]
         let compiled = {
