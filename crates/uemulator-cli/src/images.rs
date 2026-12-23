@@ -150,9 +150,13 @@ fn open_url(url: &str) -> Result<RemoteImage, String> {
 
 fn open_storage(location: &Location, read_only: bool) -> Result<Box<dyn ImageStorage>, String> {
     match location {
-        Location::File(path) => ImageFile::open(path, read_only)
-            .map(|file| Box::new(file) as Box<dyn ImageStorage>)
-            .map_err(|e| e.to_string()),
+        Location::File(path) => {
+            let file = ImageFile::open(path, read_only).map_err(|e| e.to_string())?;
+            if !read_only && !file.claim() {
+                return Err("another running machine is using it".into());
+            }
+            Ok(Box::new(file))
+        }
         Location::Url(_) if !read_only => Err(format!("{location} can only be opened read-only")),
         Location::Url(url) => open_url(url).map(|remote| Box::new(remote) as Box<dyn ImageStorage>),
     }
