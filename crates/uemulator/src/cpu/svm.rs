@@ -14,7 +14,7 @@
 //! intercept the instruction is #UD).
 
 use super::decode::{Insn, NO_SEG};
-use super::exception::{Exception, VECTOR_BREAKPOINT, VECTOR_OVERFLOW};
+use super::exception::{Exception, SoftwareInterrupt, VECTOR_BREAKPOINT, VECTOR_OVERFLOW};
 use super::flags::*;
 use super::mem::AccessKind;
 use super::sys::{CR0_TS, CR4_MCE, EFER_AIBRSE, EFER_SCE, RAX, RCX, RDX};
@@ -1392,7 +1392,10 @@ impl Cpu {
                 || (event_type == EVENT_TYPE_EXCEPTION
                     && matches!(vector, VECTOR_BREAKPOINT | VECTOR_OVERFLOW))
             {
-                self.software_interrupt_start = Some(self.rip);
+                self.software_interrupt = Some(SoftwareInterrupt {
+                    start: self.rip,
+                    int_n: event_type == EVENT_TYPE_SOFTWARE,
+                });
                 self.rip = self.vmcb_read(vmcb, VMCB_NEXT_RIP, 8);
             }
             let reason = match event_type {
@@ -1753,8 +1756,12 @@ impl Cpu {
         let Some(guest) = &self.svm.guest else {
             return false;
         };
-        // `int n` is not an exception; `int3` is, for the #BP intercept.
-        if (software && vector != VECTOR_BREAKPOINT)
+        // `int n` is not an exception, whatever its vector; `int3` and `into` are (APM Vol. 2
+        // 15.12).
+        if (software
+            && self
+                .software_interrupt
+                .is_none_or(|interrupt| interrupt.int_n))
             || vector as u32 >= VECTOR_INTERCEPT_BITMAP_BITS
             || guest.intercept_exceptions >> vector & 1 == 0
         {
@@ -1766,8 +1773,8 @@ impl Cpu {
             0
         };
         let next = self.rip;
-        if software && let Some(start) = self.software_interrupt_start.take() {
-            self.rip = start;
+        if software && let Some(interrupt) = self.software_interrupt.take() {
+            self.rip = interrupt.start;
         }
         self.vmexit(
             VMEXIT_EXCEPTION + vector as u64,
@@ -5602,6 +5609,37 @@ mod tests {
         put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 1 << 14);
         run(&mut h);
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_EXCEPTION + 14);
+    }
+
+    /// APM Vol. 2 15.12 and 15.12.4: `int n` checks no exception intercept, whatever its vector,
+    /// and the #BP one is for opcode CC.
+    #[test]
+    fn the_two_byte_int_3_is_not_the_exception() {
+        for (code, exit) in [
+            (&[0xcd, 0x03][..], VMEXIT_CPUID),
+            (&[0xcc], VMEXIT_EXCEPTION + 3),
+            // with a needless operand-size prefix
+            (&[0x66, 0xcc], VMEXIT_EXCEPTION + 3),
+        ] {
+            let mut h = rig_with_handler(code, ASM_CPUID, &[3]);
+            put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 1 << 3);
+            run(&mut h);
+            assert_eq!(get(&h, VMCB_EXITCODE, 8), exit, "{code:02x?}");
+        }
+    }
+
+    /// APM Vol. 2 15.12.5; RIP is `into`'s own (15.12).
+    #[test]
+    fn an_into_that_traps_is_the_intercepted_overflow_exception() {
+        let mut h = rig(&[0xce]);
+        let (efer, cr0, cr3, cr4) = (h.cpu.efer, h.cpu.cr0, h.cpu.cr3, h.cpu.cr4);
+        set_guest_mode(&mut h, efer, cr0, cr3, cr4, FLAT_CODE32);
+        put(&mut h, SAVE_RFLAGS, 8, RESERVED_ONE | OF);
+        put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 1 << 4);
+        put(&mut h, SAVE_IDTR + SEGMENT_LIMIT, 4, 0);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_EXCEPTION + 4);
+        assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE);
     }
 
     #[test]
