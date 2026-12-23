@@ -18,7 +18,7 @@ At `EmulatedMachine::new` when `JitMode != Off`, on aarch64 and x86_64 hosts (`j
 ## Memory protection (macOS)
 
 - Per-thread write protection: `pthread_jit_write_protect_np(0)` before writing code, `(1)` after, then `sys_icache_invalidate(ptr,len)`. Linux: `__builtin___clear_cache` equivalent via `libc` symbol `__clear_cache`.
-- Every write goes through `ExecMem::write_bytes`/`write_word`/`write_u64` (`sys.rs`), which flip the switch, copy and flush per call (`write_u64` does not flush: its word is loaded, never run). Writers are serialized by the shared cache's lock (several vCPUs translate, see "Several vCPUs"); code other threads may be running is only ever changed by one aligned atomic store (`write_word`, `write_u64`).
+- Every write goes through `ExecMem::write_bytes`/`write_word`/`write_u64` (`sys.rs`), which flip the switch, copy and flush per call (`write_u64` flushes only off aarch64: there its word is data the code loads, on x86-64 it is the immediate of a `movabs`, and Rosetta keeps a translation of that). Writers are serialized by the shared cache's lock (several vCPUs translate, see "Several vCPUs"); code other threads may be running is only ever changed by one aligned atomic store (`write_word`, `write_u64`).
 - Take exact FFI signatures from the SDK headers (`pthread.h`, `libkern/OSCacheControl.h`), not from memory. Edition 2024: `unsafe extern "C" { ... }`.
 - Hardened-runtime binaries need the `com.apple.security.cs.allow-jit` entitlement; document for embedders. Unsigned dev builds (cargo run) work with MAP_JIT.
 
