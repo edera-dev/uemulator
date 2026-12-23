@@ -72,6 +72,8 @@ fn is_url(text: &str) -> bool {
 /// `relative` resolved against the URL `base` the way a browser resolves a relative link: an
 /// absolute path replaces the path, anything else replaces the last segment.
 fn join_url(base: &str, relative: &str) -> String {
+    // The query may have slashes of its own (a signed URL), and is not part of the path.
+    let base = base.split(['?', '#']).next().unwrap_or(base);
     let after_scheme = base.find("://").map_or(0, |at| at + 3);
     let path_start = base[after_scheme..]
         .find('/')
@@ -349,12 +351,6 @@ fn copy_to_raw(input: &mut dyn BlockBackend, path: &Path) -> Result<(), String> 
         .map_err(|e| e.to_string())?;
     file.set_len(input.len()).map_err(|e| e.to_string())?;
     copy_chunks(input, |offset, bytes| {
-        for (index, piece) in bytes.chunks(RAW_HOLE_BYTES).enumerate() {
-            if piece.iter().any(|byte| *byte != 0) {
-                write_at(&file, piece, offset + (index * RAW_HOLE_BYTES) as u64)?;
-            }
-        }
-        Ok(())
         // A raw image is one without the udisk magic: with it, the copy would be opened as a udisk
         // whose base the guest that wrote the disk chose.
         if offset == 0 && !matches!(Udisk::probe(&mut bytes.to_vec()), Ok(None)) {
@@ -362,6 +358,12 @@ fn copy_to_raw(input: &mut dyn BlockBackend, path: &Path) -> Result<(), String> 
                 "the disk itself starts with a udisk header, so a raw copy would be taken for a udisk image; convert it to .udisk",
             ));
         }
+        for (index, piece) in bytes.chunks(RAW_HOLE_BYTES).enumerate() {
+            if piece.iter().any(|byte| *byte != 0) {
+                write_at(&file, piece, offset + (index * RAW_HOLE_BYTES) as u64)?;
+            }
+        }
+        Ok(())
     })?;
     file.sync_all().map_err(|e| e.to_string())
 }
@@ -467,12 +469,6 @@ mod tests {
         (0..len).map(|index| (index % 253) as u8).collect()
     }
 
-    #[test]
-    fn urls_join_like_links() {
-        assert_eq!(
-            join_url("http://h/a/b.udisk", "c.udisk"),
-            "http://h/a/c.udisk"
-        );
     /// The guest's disk holds a udisk header: as a raw file it would be opened as that udisk, and
     /// its base, which the guest named, with it.
     #[test]
@@ -514,6 +510,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn urls_join_like_links() {
+        assert_eq!(
+            join_url("http://h/a/b.udisk", "c.udisk"),
+            "http://h/a/c.udisk"
+        );
         assert_eq!(
             join_url("http://h/a/b.udisk", "/x/c.udisk"),
             "http://h/x/c.udisk"
@@ -523,6 +525,12 @@ mod tests {
             "https://h:8080/c.udisk"
         );
         assert_eq!(join_url("http://h/", "c"), "http://h/c");
+        // A signed URL's query may hold slashes and is not part of the path.
+        assert_eq!(
+            join_url("http://h/a/b.udisk?sig=x/y#z", "c.udisk"),
+            "http://h/a/c.udisk"
+        );
+        assert_eq!(join_url("http://h?sig=x/y", "c"), "http://h/c");
     }
 
     #[test]
