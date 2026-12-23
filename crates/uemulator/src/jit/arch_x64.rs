@@ -29,12 +29,14 @@ pub(crate) struct Prologue {
     pub chain: u64,
     /// See `pinned_call`.
     pub pinned_call: u64,
+    /// See `pure_call`.
+    pub pure_call: u64,
     /// See `flags_stub`.
     pub flags: u64,
 }
 
 /// Pushed in this order and popped in reverse. This is the Win64 callee-saved set (RSI/RDI are
-/// callee-saved there and blocks use them as scratch); on System V the extra saves are harmless.
+/// callee-saved there and blocks write both); on System V the extra saves are harmless.
 const SAVED_REGS: [u8; 8] = [RBX, RBP, RSI, RDI, R12, R13, R14, R15];
 
 /// Builds `enter(cpu: *mut Cpu, code: u64, jump_cache: u64, valid: u64) -> exit_code`, which `Cpu::step_block` calls through a
@@ -60,7 +62,6 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         }
     }
     a.mov_rr(CPU, ARGS[0], true);
-    load_pinned(&mut a);
     a.st(mem(RSP, JUMP_CACHE_SLOT), ARGS[2], 8);
     a.st(mem(RSP, VALID_SLOT), ARGS[3], 8);
     a.ld(TLB_BASE, mem(CPU, offset_of!(Cpu, tlb_active_base) as i32));
@@ -69,7 +70,10 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     a.ld(RAX, mem(CPU, offset_of!(Cpu, rip) as i32));
     a.alu_ri(AND, RAX, PAGE_BASE_MASK, true);
     a.st(mem(RSP, PAGE_BASE_SLOT), RAX, 8);
-    a.jmp_reg(ARGS[1]);
+    // The argument registers are pinned ones on some ABI, so the block's address moves out first.
+    a.mov_rr(RAX, ARGS[1], true);
+    load_pinned(&mut a);
+    a.jmp_reg(RAX);
     // rax = helper status, rcx = index of the failing instruction. Fold into the exit code
     // `(retired << EXIT_COUNT_SHIFT) | status`: an exception means rcx instructions retired, but
     // STATUS_EXIT_REQUESTED means the instruction itself retired too. The xor runs before the cmp
@@ -98,6 +102,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     a.ret();
     let chain = chain_stub(&mut a, exit_ok);
     let pinned_call = pinned_call(&mut a);
+    let pure_call = pure_call(&mut a);
     let flags = flags_stub(&mut a);
     a.finish();
     Prologue {
@@ -106,6 +111,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         exit_fail,
         chain,
         pinned_call,
+        pure_call,
         flags,
     }
 }
@@ -126,10 +132,10 @@ pub(crate) fn prologue(base: u64) -> Prologue {
 /// host's own flags with only the arithmetic ones replaced, so the host's DF, TF, AC, IF and IOPL
 /// stay as they were (at ring 0 `popfq` would otherwise clear IF).
 ///
-/// Clobbers rax, rcx, rdx, r8 and r10 (block code keeps nothing in them across a condition) and
+/// Clobbers rax, rcx, rdx, rsi and r8 (block code keeps nothing in them across a condition) and
 /// the 8 bytes below the return address.
 fn flags_stub(a: &mut Asm) -> u64 {
-    let (first, second, shift, kind, carry) = (RAX, RDX, RCX, R10, R8);
+    let (first, second, shift, kind, carry) = (RAX, RDX, RCX, RSI, R8);
     const LAZY_SIZE_SHIFT: u8 = 8;
     const BYTE_BITS: u8 = 3;
     let start = a.here();
@@ -246,23 +252,52 @@ fn store_pinned(a: &mut Asm) {
     }
 }
 
-/// Stack bytes `pinned_call` reserves around its call: the 32 bytes of Win64 shadow space, plus
-/// 8 to bring rsp back to a multiple of 16 after the `call` that entered it (blocks call from
-/// an aligned rsp, see `emit_x64::FRAME`).
-const PINNED_CALL_FRAME: i32 = 40;
+/// Stack bytes the call stubs reserve around their call: the 32 bytes of Win64 shadow space, plus
+/// 8 to bring rsp back to a multiple of 16 after the `call` that entered the stub (blocks call
+/// from an aligned rsp, see `emit_x64::FRAME`).
+const STUB_CALL_FRAME: i32 = 40;
 
-/// Entered by `call` from block code with the helper's arguments in place and its address in
-/// r11 (`emit_x64::Gen::call`): stores the pinned guest registers to `Cpu`, calls the helper,
-/// and loads them back, so the helper sees and may change every guest register in `Cpu`. Leaves
-/// rax (the helper's result) alone. A call and a `ret` each, so the return predictor stays
-/// balanced. One shared copy instead of eight moves at every call site keeps blocks small.
+/// Entered by `call` from block code with the helper's arguments but the first in place and its
+/// address in rax (`emit_x64::Gen::call`; no ABI passes an argument there): stores the pinned
+/// guest registers to `Cpu`, calls the helper with `CPU` as its first argument, and loads them
+/// back, so the helper sees and may change every guest register in `Cpu`. Leaves rax (the
+/// helper's result) alone. A call and a `ret` each, so the return predictor stays balanced. One
+/// shared copy instead of the moves at every call site keeps blocks small.
+///
+/// The first argument register is set only here because on System V it is rdi, a pinned one.
 fn pinned_call(a: &mut Asm) -> u64 {
     let start = a.here();
     store_pinned(a);
-    a.alu_ri(SUB, RSP, PINNED_CALL_FRAME, true);
-    a.call_reg(R11);
-    a.alu_ri(ADD, RSP, PINNED_CALL_FRAME, true);
+    a.mov_rr(ARGS[0], CPU, true);
+    a.alu_ri(SUB, RSP, STUB_CALL_FRAME, true);
+    a.call_reg(RAX);
+    a.alu_ri(ADD, RSP, STUB_CALL_FRAME, true);
     load_pinned(a);
+    a.ret();
+    start
+}
+
+/// `pinned_call` for a helper that neither reads nor writes guest registers: only the pinned ones
+/// a callee may clobber are kept, in the same slots. rdi counts as one on Win64 too, where it is
+/// callee-saved, for the sake of one stub.
+fn pure_call(a: &mut Asm) -> u64 {
+    const CALLEE_SAVED: [u8; 4] = [R12, R13, R14, R15];
+    let clobbered = || {
+        PINNED
+            .into_iter()
+            .filter(|(_, host)| !CALLEE_SAVED.contains(host))
+    };
+    let start = a.here();
+    for (guest, host) in clobbered() {
+        a.st(gpr_slot(guest), host, 8);
+    }
+    a.mov_rr(ARGS[0], CPU, true);
+    a.alu_ri(SUB, RSP, STUB_CALL_FRAME, true);
+    a.call_reg(RAX);
+    a.alu_ri(ADD, RSP, STUB_CALL_FRAME, true);
+    for (guest, host) in clobbered() {
+        a.ld(host, gpr_slot(guest));
+    }
     a.ret();
     start
 }
@@ -308,7 +343,7 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     const TLB_ADDEND_EXEC: i32 = (TLB_EXEC_OFFSET + offset_of!(TlbEntry, addend)) as i32;
     // `jump_cache_hash` in `native.rs`: rip ^ (rip >> bits), masked.
     const JUMP_HASH_FOLD_SHIFT: u8 = JUMP_CACHE_BITS as u8;
-    let (entry, page, phys, slot, key) = (RDX, RSI, RDX, RSI, RDI);
+    let (entry, page, phys, slot, key) = (RDX, RSI, RDX, RSI, R8);
     let (miss, other_block) = (a.label(), a.label());
     let start = a.here();
     a.ld(entry, mem(CPU, offset_of!(Cpu, next_event) as i32));
@@ -346,11 +381,10 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     a.ld(key, mem(slot, JUMP_ENTRY_CODE_OFFSET as i32));
     a.test_rr(key, key, true);
     a.jcc(E, miss);
-    // The slot may name a block whose page was written since (`Jit::valid`). r8 and r9 are
-    // caller-saved scratch the blocks keep nothing in.
-    a.ld(R8, mem(slot, JUMP_ENTRY_BLOCK_OFFSET as i32));
-    a.ld(R9, mem(RSP, VALID_SLOT));
-    a.cmp_m8_imm(mem_idx(R9, R8, 0, 0), 0);
+    // The slot may name a block whose page was written since (`Jit::valid`).
+    a.ld(R9, mem(slot, JUMP_ENTRY_BLOCK_OFFSET as i32));
+    a.alu_rm(ADD, R9, mem(RSP, VALID_SLOT));
+    a.cmp_m8_imm(mem(R9, 0), 0);
     a.jcc(E, miss);
     count_transition(a, Transition::StubHit);
     a.jmp_reg(key);
@@ -442,6 +476,7 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
         exit_fail: prologue.exit_fail,
         chain: if chaining { prologue.chain } else { 0 },
         pinned_call: prologue.pinned_call,
+        pure_call: prologue.pure_call,
         flags: prologue.flags,
     }
 }
@@ -471,6 +506,7 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     symbols.push(addrs.pinned_call);
     symbols.push(addrs.flags);
     symbols.push(addrs.sti);
+    symbols.push(addrs.pure_call);
     symbols
 }
 

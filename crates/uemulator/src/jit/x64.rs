@@ -496,6 +496,13 @@ pub struct Asm {
     /// Places that depend on where the code or host data is (`jit/reloc.rs`), for the persistent
     /// translation cache: `jmp_abs` displacements and `mov_imm64_relocated` immediates.
     pub relocs: Vec<Reloc>,
+    /// Host general registers (bit = number) only `write_pinned` may write (`reserve`).
+    reserved: u16,
+    /// Displacements from a base register that must not be named (`reserve_slot`).
+    reserved_slots: Vec<(u8, i32)>,
+    pinned_write_allowed: bool,
+    /// Every host general register written so far, as a mask.
+    pub written: u16,
 }
 
 impl Asm {
@@ -508,6 +515,72 @@ impl Asm {
             literals: Vec::new(),
             wide_literals: Vec::new(),
             relocs: Vec::new(),
+            reserved: 0,
+            reserved_slots: Vec::new(),
+            pinned_write_allowed: false,
+            written: 0,
+        }
+    }
+
+    /// Makes a write to the host registers of `mask` a bug outside `write_pinned`: block code
+    /// keeps guest registers there (`emit_x64::PINNED`). The prologue's stubs reserve nothing.
+    pub fn reserve(&mut self, mask: u16) {
+        self.reserved = mask;
+    }
+
+    /// Makes naming the quadword at `[base + disp]` a bug: in block code a pinned register's slot
+    /// in `Cpu::gpr` is only right at the trampoline and in the stubs.
+    pub fn reserve_slot(&mut self, base: u8, disp: i32) {
+        self.reserved_slots.push((base, disp));
+    }
+
+    /// Lets `emit` write reserved registers: the generator's own guest register writes.
+    pub fn write_pinned<R>(&mut self, emit: impl FnOnce(&mut Asm) -> R) -> R {
+        let outer = core::mem::replace(&mut self.pinned_write_allowed, true);
+        let result = emit(self);
+        self.pinned_write_allowed = outer;
+        result
+    }
+
+    /// Every encoder that writes a general register says so here. A write to a reserved one would
+    /// silently corrupt a guest register, so tests panic on it (each differential case compiles
+    /// through here). Release builds do not check: the guest decides which lowerings run, and the
+    /// library never panics on guest behavior.
+    fn writes(&mut self, r: u8) {
+        self.written |= 1 << r;
+        if cfg!(test) {
+            assert!(
+                self.reserved & 1 << r == 0 || self.pinned_write_allowed,
+                "write of host register {r}, reserved for a guest register (mask {:#x}); see \
+                 docs/plans/06-jit.md, \"Pinned guest registers\"",
+                self.reserved
+            );
+        }
+    }
+
+    /// Panics in tests on an operand in a reserved slot (see `reserve_slot`).
+    fn check_slot(&self, m: Mem) {
+        const SLOT_BYTES: i32 = 8;
+        if cfg!(test) && m.index.is_none() {
+            for &(base, disp) in &self.reserved_slots {
+                assert!(
+                    m.base != base || !(disp..disp + SLOT_BYTES).contains(&m.disp),
+                    "operand at {:#x} is a guest register held in a host register; use \
+                     Gen::read_reg/write_reg (docs/plans/06-jit.md, \"Pinned guest registers\")",
+                    m.disp
+                );
+            }
+        }
+    }
+
+    /// Block code may call Rust only through the prologue's spilling stubs (`Gen::call`): a
+    /// direct call would clobber the caller-saved registers that hold guest registers.
+    fn check_leaves_through_stub(&self) {
+        if cfg!(test) {
+            assert!(
+                self.reserved == 0,
+                "block code may only call Rust through a spilling prologue stub (Gen::call)"
+            );
         }
     }
 
@@ -601,6 +674,7 @@ impl Asm {
     }
 
     fn modrm_mem(&mut self, reg: u8, m: Mem) {
+        self.check_slot(m);
         let base = m.base & 7;
         let sib = m.index.is_some() || base == RM_NEEDS_SIB;
         let mode = if m.disp == 0 && base != BASE_DISP32_ONLY {
@@ -676,6 +750,7 @@ impl Asm {
     /// With `w == false` this is a 32-bit move that zero-extends into the upper half, which is
     /// how the JIT truncates a value to 32 bits (also with `d == s`).
     pub fn mov_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.writes(d);
         self.op_rr(false, w, false, &[0x89], s, d);
     }
 
@@ -683,6 +758,7 @@ impl Asm {
     /// and the flags alone: how a byte or word write merges into a guest register that lives in
     /// a host register. The byte form forces REX so that rsi/rdi mean sil/dil, never dh/bh.
     pub fn mov_rr_narrow(&mut self, d: u8, s: u8, size: u8) {
+        self.writes(d);
         match size {
             1 => self.op_rr(false, false, true, &[0x88], s, d),
             _ => self.op_rr(true, false, false, &[0x89], s, d),
@@ -695,6 +771,7 @@ impl Asm {
     /// (`jit/reloc.rs`): a host address or a decoded instruction's, which another process has
     /// elsewhere, so the encoding must not depend on the value.
     pub fn mov_imm64_relocated(&mut self, r: u8, v: u64, target: RelocTarget) {
+        self.writes(r);
         self.rex(true, 0, 0, r, false);
         self.code.push(0xb8 | (r & 7));
         self.relocs.push(Reloc {
@@ -706,6 +783,7 @@ impl Asm {
     }
 
     pub fn mov_imm(&mut self, r: u8, v: u64) {
+        self.writes(r);
         if v <= u32::MAX as u64 {
             // mov r32, imm32 zero-extends.
             self.rex(false, 0, 0, r, false);
@@ -725,12 +803,14 @@ impl Asm {
 
     /// 64-bit load.
     pub fn ld(&mut self, d: u8, m: Mem) {
+        self.writes(d);
         self.op_rm(false, true, false, &[0x8b], d, m);
     }
 
     /// Load `size` bytes, zero- or sign-extended to 64 bits. The 32-bit zero-extending form
     /// relies on the CPU clearing the upper half; `size` outside 1/2/4 means 8.
     pub fn ld_ext(&mut self, d: u8, m: Mem, size: u8, signed: bool) {
+        self.writes(d);
         match (size, signed) {
             (1, false) => self.op_rm(false, false, false, &[0x0f, 0xb6], d, m),
             (1, true) => self.op_rm(false, true, false, &[0x0f, 0xbe], d, m),
@@ -746,6 +826,7 @@ impl Asm {
     /// Register-to-register counterpart of `ld_ext`. For `size == 1` the source is a byte
     /// register, so REX is forced to reach sil/dil.
     pub fn ext_rr(&mut self, d: u8, s: u8, size: u8, signed: bool) {
+        self.writes(d);
         match (size, signed) {
             (1, false) => self.op_rr(false, false, true, &[0x0f, 0xb6], d, s),
             (1, true) => self.op_rr(false, true, true, &[0x0f, 0xbe], d, s),
@@ -827,6 +908,7 @@ impl Asm {
 
     /// `movq r64, xmm`: the low 64 bits of `x`.
     pub fn movq_gpr_xmm(&mut self, r: u8, x: u8) {
+        self.writes(r);
         self.code.push(OPERAND_SIZE_PREFIX);
         self.rex(true, x, 0, r, false);
         self.code
@@ -843,6 +925,7 @@ impl Asm {
 
     /// `pmovmskb r32, xmm`.
     pub fn pmovmskb(&mut self, d: u8, x: u8) {
+        self.writes(d);
         self.sse_rr(OPERAND_SIZE_PREFIX, OPCODE_PMOVMSKB, d, x);
     }
 
@@ -958,6 +1041,7 @@ impl Asm {
     /// which clears the upper half too, or 64 for pextrq). SSE4.1 but for words, as
     /// `insert_element`.
     pub fn extract_element(&mut self, element_log2: u32, r: u8, x: u8, index: u8) {
+        self.writes(r);
         match element_log2 {
             0 => self.sse3a_rri(false, OPCODE3A_PEXTRB, x, r, index),
             1 => {
@@ -971,6 +1055,7 @@ impl Asm {
     /// movmskps/movmskpd: the sign bits of the singles (`double` false) or doubles of `x` into
     /// the low bits of general register `r`, zero-extended.
     pub fn float_move_mask(&mut self, double: bool, r: u8, x: u8) {
+        self.writes(r);
         self.float_op(FloatShape::new(double, false), OPCODE_FLOAT_MOVE_MASK, r, x);
     }
 
@@ -1021,6 +1106,9 @@ impl Asm {
     /// the prefix of `shape` and REX.W for a 64-bit general register: `reg` is the ModRM.reg
     /// operand (the destination), `rm` the source, whichever of the two is the general one.
     pub fn float_convert(&mut self, shape: FloatShape, opcode: u8, wide: bool, reg: u8, rm: u8) {
+        if opcode != OPCODE_CONVERT_FROM_INTEGER {
+            self.writes(reg);
+        }
         if let Some(prefix) = shape.prefix() {
             self.code.push(prefix);
         }
@@ -1032,6 +1120,7 @@ impl Asm {
 
     /// `movd r32, xmm`: the low dword of `x`, zero-extended into `r`.
     pub fn movd_gpr_xmm(&mut self, r: u8, x: u8) {
+        self.writes(r);
         self.sse_rr(OPERAND_SIZE_PREFIX, OPCODE_MOVD_FROM_XMM, x, r);
     }
 
@@ -1097,6 +1186,9 @@ impl Asm {
     /// A VEX instruction between registers: ModRM.reg `d`, vvvv `v` (0 when the form has none,
     /// which encodes as the required 1111) and ModRM.rm `s`.
     pub fn vex_rr(&mut self, op: VexOp, wide: bool, d: u8, v: u8, s: u8) {
+        if op.opcode == VEX_PMOVMSKB.opcode && op.map == VEX_PMOVMSKB.map {
+            self.writes(d);
+        }
         self.vex_prefix(op, wide, d, v, 0, s);
         self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
     }
@@ -1233,11 +1325,15 @@ impl Asm {
     /// Does not touch host flags, which is why the block generator computes effective addresses
     /// with it.
     pub fn lea(&mut self, d: u8, m: Mem) {
+        self.writes(d);
         self.op_rm(false, true, false, &[0x8d], d, m);
     }
 
     /// `op d, s` for ADD/OR/AND/SUB/XOR/CMP (the `op r/m, r` forms).
     pub fn alu_rr(&mut self, op: u8, d: u8, s: u8, w: bool) {
+        if op != CMP {
+            self.writes(d);
+        }
         self.op_rr(false, w, false, &[op << 3 | ALU_RM_REG], s, d);
     }
 
@@ -1261,6 +1357,9 @@ impl Asm {
     /// `size` bytes of the registers take part; a 4-byte result zero-extends, narrower ones
     /// leave the upper bits of `d` alone. The flags are those of an operation of that width.
     pub fn alu_rr_sized(&mut self, op: u8, d: u8, s: u8, size: u8) {
+        if op != CMP {
+            self.writes(d);
+        }
         self.op_rr_sized(size, op << 3, s, d);
     }
 
@@ -1271,19 +1370,23 @@ impl Asm {
     }
 
     pub fn not_r(&mut self, r: u8, size: u8) {
+        self.writes(r);
         self.op_rr_sized(size, 0xf6, UNARY_NOT, r);
     }
 
     pub fn neg_r(&mut self, r: u8, size: u8) {
+        self.writes(r);
         self.op_rr_sized(size, 0xf6, UNARY_NEG, r);
     }
 
     /// Leaves CF alone, like the guest instruction.
     pub fn inc_r(&mut self, r: u8, size: u8) {
+        self.writes(r);
         self.op_rr_sized(size, 0xfe, UNARY_INC, r);
     }
 
     pub fn dec_r(&mut self, r: u8, size: u8) {
+        self.writes(r);
         self.op_rr_sized(size, 0xfe, UNARY_DEC, r);
     }
 
@@ -1295,6 +1398,9 @@ impl Asm {
     /// bt, bts, btr or btc (`operation`) of `r` at the immediate bit `bit`: group 8's /4../7.
     /// CF = the bit before it changes; the other flags are undefined.
     pub fn bit_op_ri(&mut self, operation: u8, r: u8, bit: u8, w: bool) {
+        if operation != BIT_TEST {
+            self.writes(r);
+        }
         self.op_rr(false, w, false, &[0x0f, 0xba], BT_IMMEDIATE + operation, r);
         self.code.push(bit);
     }
@@ -1302,24 +1408,36 @@ impl Asm {
     /// `lock cmpxchg [m], r` at 32 bits or, with `w`, 64: if rAX equals the memory operand it
     /// becomes `r` and ZF is set, else rAX takes it (32-bit: zero-extended) and ZF is clear.
     pub fn lock_cmpxchg_mr(&mut self, m: Mem, r: u8, size: u8) {
+        self.writes(RAX);
         self.code.push(LOCK_PREFIX);
         self.op_rm_sized(size, &[TWO_BYTE_OPCODE, OPCODE_CMPXCHG], r, m);
     }
 
     /// `lock xadd [m], r`: the memory operand becomes the sum and `r` its old value.
     pub fn lock_xadd_mr(&mut self, m: Mem, r: u8, size: u8) {
+        self.writes(r);
         self.code.push(LOCK_PREFIX);
         self.op_rm_sized(size, &[TWO_BYTE_OPCODE, OPCODE_XADD], r, m);
     }
 
     /// `xchg [m], r`, atomic without a LOCK prefix. No flags.
     pub fn xchg_mr(&mut self, m: Mem, r: u8, size: u8) {
+        self.writes(r);
         self.op_rm_sized(size, &[OPCODE_XCHG], r, m);
+    }
+
+    /// `xchg a, b` at 64 bits. No flags.
+    pub fn xchg_rr(&mut self, a: u8, b: u8) {
+        self.writes(a);
+        self.writes(b);
+        self.op_rr(false, true, false, &[OPCODE_XCHG], a, b);
     }
 
     /// `lock cmpxchg16b [m]`: rdx:rax against the 16 bytes at `m` (which must be 16-byte
     /// aligned, else #GP); equal, they become rcx:rbx and ZF is set, else rdx:rax takes them.
     pub fn lock_cmpxchg16b(&mut self, m: Mem) {
+        self.writes(RAX);
+        self.writes(RDX);
         self.code.push(LOCK_PREFIX);
         self.op_rm(
             false,
@@ -1334,6 +1452,7 @@ impl Asm {
     /// `d = d * s` truncated, signed. CF and OF are set when the full product does not fit; the
     /// other flags are undefined.
     pub fn imul_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.writes(d);
         self.op_rr(false, w, false, &[0x0f, 0xaf], d, s);
     }
 
@@ -1341,6 +1460,7 @@ impl Asm {
     /// minus 1) and fills the vacated bits from `s`. CF is the last bit shifted out; OF is defined
     /// only for a count of 1.
     pub fn double_shift_ri(&mut self, left: bool, d: u8, s: u8, count: u8, w: bool) {
+        self.writes(d);
         let opcode = if left { 0xa4 } else { 0xac };
         self.op_rr(false, w, false, &[0x0f, opcode], s, d);
         self.code.push(count);
@@ -1349,6 +1469,7 @@ impl Asm {
     /// `shld d, s, cl` (`left`) or `shrd d, s, cl`; the host masks CL as the guest does. A masked
     /// count of zero changes neither `d` nor the flags.
     pub fn double_shift_cl(&mut self, left: bool, d: u8, s: u8, w: bool) {
+        self.writes(d);
         let opcode = if left { 0xa5 } else { 0xad };
         self.op_rr(false, w, false, &[0x0f, opcode], s, d);
     }
@@ -1356,11 +1477,15 @@ impl Asm {
     /// One-operand `mul r`: rDX:rAX = rAX * r (unsigned; EDX:EAX without `w`, both zero-extended).
     /// CF = OF = the high half is not zero; the other flags are undefined.
     pub fn mul_r(&mut self, r: u8, w: bool) {
+        self.writes(RAX);
+        self.writes(RDX);
         self.op_rr(false, w, false, &[0xf7], UNARY_MUL, r);
     }
 
     /// One-operand `imul r`: the signed `mul_r`. CF = OF = the product does not fit the low half.
     pub fn imul_r(&mut self, r: u8, w: bool) {
+        self.writes(RAX);
+        self.writes(RDX);
         self.op_rr(false, w, false, &[0xf7], UNARY_IMUL, r);
     }
 
@@ -1368,16 +1493,21 @@ impl Asm {
     /// `w`, both zero-extended). Raises #DE on a zero divisor or a quotient that does not fit,
     /// which generated code must rule out first. The flags are undefined.
     pub fn div_r(&mut self, r: u8, w: bool) {
+        self.writes(RAX);
+        self.writes(RDX);
         self.op_rr(false, w, false, &[0xf7], UNARY_DIV, r);
     }
 
     /// The signed `div_r`, with the same #DE cases (including the most negative dividend by -1).
     pub fn idiv_r(&mut self, r: u8, w: bool) {
+        self.writes(RAX);
+        self.writes(RDX);
         self.op_rr(false, w, false, &[0xf7], UNARY_IDIV, r);
     }
 
     /// Reverses the bytes of `r` (the 32-bit form zero-extends). No flags.
     pub fn bswap_r(&mut self, r: u8, w: bool) {
+        self.writes(r);
         self.rex(w, 0, 0, r, false);
         self.code
             .extend_from_slice(&[TWO_BYTE_OPCODE, OPCODE_BSWAP | (r & 7)]);
@@ -1387,18 +1517,23 @@ impl Asm {
     /// bit `bit` names, modulo the width: CF = the bit before it is set, cleared or flipped. The
     /// other flags are undefined.
     pub fn bit_op_rr(&mut self, operation: u8, r: u8, bit: u8, w: bool) {
+        if operation != BIT_TEST {
+            self.writes(r);
+        }
         let opcode = OPCODE_BT_REGISTER | operation << BIT_OP_OPCODE_STRIDE_SHIFT;
         self.op_rr(false, w, false, &[TWO_BYTE_OPCODE, opcode], bit, r);
     }
 
     /// `d = index of the lowest set bit of s`; ZF is set (and `d` undefined) when `s` is zero.
     pub fn bsf_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.writes(d);
         self.op_rr(false, w, false, &[0x0f, 0xbc], d, s);
     }
 
     /// SSE4.2 `crc32 d32, s` (`d64` under `w`, the result zero-extended either way) with a
     /// `size`-byte source register: the CRC-32C of its low bytes accumulated into `d`.
     pub fn crc32_rr(&mut self, d: u8, s: u8, size: u8) {
+        self.writes(d);
         if size == 2 {
             self.code.push(OPERAND_SIZE_PREFIX);
         }
@@ -1410,12 +1545,14 @@ impl Asm {
 
     /// `d = number of set bits of s` (the host's POPCNT); ZF is set when `s` is zero.
     pub fn popcnt_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.writes(d);
         self.code.push(MANDATORY_PREFIX_F3);
         self.op_rr(false, w, false, &[0x0f, 0xb8], d, s);
     }
 
     /// `d = index of the highest set bit of s`; ZF is set (and `d` undefined) when `s` is zero.
     pub fn bsr_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.writes(d);
         self.op_rr(false, w, false, &[0x0f, 0xbd], d, s);
     }
 
@@ -1423,6 +1560,9 @@ impl Asm {
     /// `rep movs` or `rep stos` (`opcode` 0xa4 or 0xaa) on `size`-byte elements: rcx elements
     /// from [rsi] to [rdi], or of rax to [rdi], in the direction of DF (clear in generated code).
     pub fn rep_string(&mut self, opcode: u8, size: u8) {
+        for r in [RCX, RSI, RDI] {
+            self.writes(r);
+        }
         if size == 2 {
             self.code.push(OPERAND_SIZE_PREFIX);
         }
@@ -1434,16 +1574,19 @@ impl Asm {
     }
 
     pub fn cmov_rr(&mut self, cc: u8, d: u8, s: u8, w: bool) {
+        self.writes(d);
         self.op_rr(false, w, false, &[0x0f, 0x40 | cc], d, s);
     }
 
     /// Shift `r` by `cl`; the CPU masks the count to 5 bits, or 6 with `w`.
     pub fn shift_cl(&mut self, op: u8, r: u8, w: bool) {
+        self.writes(r);
         self.op_rr(false, w, false, &[0xd3], op, r);
     }
 
     /// `edx:eax` sign extension (`cdq`) or `rdx:rax` (`cqo`). Does not touch flags.
     pub fn cdq(&mut self, w: bool) {
+        self.writes(RDX);
         if w {
             self.code.push(REX_BASE | REX_W);
         }
@@ -1453,6 +1596,9 @@ impl Asm {
     /// Uses the sign-extended imm8 form when the value fits. With `w` the imm32 is
     /// sign-extended to 64 bits.
     pub fn alu_ri(&mut self, op: u8, r: u8, imm: i32, w: bool) {
+        if op != CMP {
+            self.writes(r);
+        }
         if let Ok(imm8) = i8::try_from(imm) {
             self.op_rr(false, w, false, &[0x83], op, r);
             self.code.push(imm8 as u8);
@@ -1463,12 +1609,16 @@ impl Asm {
     }
 
     pub fn shift_ri(&mut self, op: u8, r: u8, count: u8, w: bool) {
+        self.writes(r);
         self.op_rr(false, w, false, &[0xc1], op, r);
         self.code.push(count);
     }
 
     /// 64-bit `op r, [m]` for ADD/OR/AND/SUB/XOR/CMP (the `op r, r/m` forms).
     pub fn alu_rm(&mut self, op: u8, r: u8, m: Mem) {
+        if op != CMP {
+            self.writes(r);
+        }
         self.op_rm(false, true, false, &[op << 3 | ALU_REG_RM], r, m);
     }
 
@@ -1490,6 +1640,7 @@ impl Asm {
     /// Byte register `r` is set to 1 if condition `cc` holds, else 0; the rest of the register is
     /// left alone, and so are the flags. REX is forced for sil/dil.
     pub fn setcc(&mut self, cc: u8, r: u8) {
+        self.writes(r);
         self.op_rr(false, false, true, &[0x0f, 0x90 | cc], 0, r);
     }
 
@@ -1564,6 +1715,7 @@ impl Asm {
 
     /// REX.B (if `r >= 8`) is the only prefix needed: indirect call/jump default to 64-bit.
     pub fn call_reg(&mut self, r: u8) {
+        self.check_leaves_through_stub();
         self.op_rr(false, false, false, &[0xff], 2, r);
     }
 
@@ -1577,6 +1729,7 @@ impl Asm {
     }
 
     pub fn pop(&mut self, r: u8) {
+        self.writes(r);
         self.rex(false, 0, 0, r, false);
         self.code.push(0x58 | (r & 7));
     }
@@ -1590,6 +1743,53 @@ impl Asm {
 mod tests {
     use super::*;
     use crate::sys::ExecMem;
+
+    fn reserving_r12() -> Asm {
+        let mut a = Asm::new(0);
+        a.reserve(1 << R12);
+        a.reserve_slot(RBX, 0x40);
+        a
+    }
+
+    #[test]
+    fn reserved_registers_may_be_read_and_written_through_write_pinned() {
+        let mut a = reserving_r12();
+        a.mov_rr(RAX, R12, true);
+        a.alu_rr(CMP, R12, RAX, true);
+        a.alu_ri(CMP, R12, 1, true);
+        a.bt_ri(R12, 3, true);
+        a.st(mem(RSP, 8), R12, 8);
+        a.st(mem(RBX, 0x48), R12, 8);
+        assert_eq!(a.written, 1 << RAX);
+        a.write_pinned(|a| a.ld(R12, mem(RSP, 8)));
+        assert_eq!(a.written, 1 << RAX | 1 << R12);
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved for a guest register")]
+    fn a_stray_write_of_a_reserved_register_panics() {
+        reserving_r12().alu_ri(ADD, R12, 1, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved for a guest register")]
+    fn write_pinned_ends_with_its_closure() {
+        let mut a = reserving_r12();
+        a.write_pinned(|a| a.mov_imm(R12, 0));
+        a.mov_imm(R12, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "held in a host register")]
+    fn an_operand_inside_a_reserved_slot_panics() {
+        reserving_r12().ld_ext(RAX, mem(RBX, 0x41), 1, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "through a spilling prologue stub")]
+    fn block_code_cannot_call_through_a_register() {
+        reserving_r12().call_reg(RAX);
+    }
 
     fn run(f: impl FnOnce(&mut Asm), a0: u64, a1: u64) -> u64 {
         let _guard = crate::jit::serialize_jit_tests();
