@@ -1,12 +1,13 @@
-//! Floating point on a host with FEAT_AFP (`emit/host_float.rs`), against the interpreter, whose
-//! own arithmetic is software: values, NaNs and every MXCSR flag, for each form over all pairs of
+//! Floating point on the host's own instructions with the guest's MXCSR in the host (an x86-64,
+//! `emit_x64/host_float.rs`, or an aarch64 with FEAT_AFP, `emit/host_float.rs`), against the
+//! interpreter, whose own arithmetic is software: values, NaNs and every MXCSR flag, for each form over all pairs of
 //! edge values in every rounding, DAZ and FTZ mode, then the forms where registers overlap, and
-//! the places where the flags held in the host's FPSR must show up in the guest's MXCSR. On other
+//! the places where the flags held in the host's FPSR or MXCSR must show up in the guest's MXCSR. On other
 //! hosts these run whatever the backend has. `diff_float.rs` covers the forms' operands and
 //! encodings; the assembly is the string in each entry (`hack/asm.sh`).
 
 use super::diff_evex::warmed;
-use super::diff_float::{Operands, fill};
+use super::diff_float::{Operands, fill, without_host_denormal_flag};
 use super::diff_tests::{HOT_RAM, Rng, difference_in, run_serialized};
 use crate::testkit::{Harness, assert_jit_matches_interpreter};
 
@@ -24,6 +25,8 @@ const MXCSR_ALL_FLAGS_FTZ_DAZ: u32 = 0xffff;
 const SWEEP_INPUT: u64 = 0x140_0000;
 const SWEEP_OUTPUT: u64 = 0x180_0000;
 const INPUT_BYTES: usize = 48;
+/// Where `SWEEP_STORE` puts MXCSR in an output.
+const MXCSR_BYTES: std::ops::Range<usize> = 16..20;
 const RANDOM_TRIPLES: usize = 600;
 
 /// ldmxcsr [rbx]; movups xmm1..xmm3, [rsi + 0, 16, 32]; mov rax, [rsi + 16]
@@ -126,7 +129,7 @@ fn every_form_matches_the_interpreter_on_all_pairs_of_edges() {
             mxcsr |= if mode & 2 != 0 { MXCSR_FTZ } else { 0 };
             let input = &inputs[takes_doubles(name) as usize][mode as usize % 2];
             let count = input.len() / INPUT_BYTES;
-            let result = run_serialized(&code, |harness| {
+            let mut result = run_serialized(&code, |harness| {
                 fill(harness, Operands::Ordinary, false, 0, mxcsr);
                 let state = harness.cpu.gpr[3];
                 harness.write(state, &mxcsr.to_le_bytes());
@@ -135,13 +138,21 @@ fn every_form_matches_the_interpreter_on_all_pairs_of_edges() {
                 harness.cpu.gpr[6] = SWEEP_INPUT;
                 harness.cpu.gpr[7] = SWEEP_OUTPUT;
             });
-            let Some((jit, _)) = &result.jit else { return };
+            let Some((jit, _)) = &mut result.jit else {
+                return;
+            };
+            let expected = result.interpreter.cpu.mxcsr;
+            jit.cpu.mxcsr = without_host_denormal_flag(name, jit.cpu.mxcsr, expected);
             for index in 0..count {
                 let output = |harness: &Harness| harness.read(SWEEP_OUTPUT + 32 * index as u64, 32);
                 let operands = &input[index * INPUT_BYTES..][..INPUT_BYTES];
+                let (mut from_jit, expected) = (output(jit), output(&result.interpreter));
+                let flags = |bytes: &[u8]| u32::from_le_bytes(bytes[MXCSR_BYTES].try_into().unwrap());
+                let allowed = without_host_denormal_flag(name, flags(&from_jit), flags(&expected));
+                from_jit[MXCSR_BYTES].copy_from_slice(&allowed.to_le_bytes());
                 assert_eq!(
-                    output(jit),
-                    output(&result.interpreter),
+                    from_jit,
+                    expected,
                     "`{name}`, mxcsr {mxcsr:#x}, operands {operands:02x?}: jit, interpreter"
                 );
             }
@@ -176,10 +187,14 @@ fn run_cases(table: &[(&str, &[u8])]) {
         for operands in CLASSES {
             for double in [false, true] {
                 for (mxcsr, guarded) in MODES {
-                    let result = run_serialized(&code, |harness| {
+                    let mut result = run_serialized(&code, |harness| {
                         fill(harness, operands, double, 0, mxcsr);
                         harness.cpu.test_guarded_float = guarded;
                     });
+                    if let Some((jit, _)) = &mut result.jit {
+                        let expected = result.interpreter.cpu.mxcsr;
+                        jit.cpu.mxcsr = without_host_denormal_flag(name, jit.cpu.mxcsr, expected);
+                    }
                     if let Some(difference) = difference_in(&result, HOT_RAM) {
                         panic!(
                             "`{name}`, {operands:?}, double {double}, mxcsr {mxcsr:#x}, \

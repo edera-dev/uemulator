@@ -13,6 +13,7 @@ use super::transitions::{self, Transition};
 use super::x64::*;
 use crate::cpu::decode::Insn;
 use crate::cpu::flags::{ARITH, LazyFlagsOp};
+use crate::cpu::modes::{MXCSR_GUARDED_BITS, MXCSR_HOST_FLOAT};
 use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
 #[cfg(freestanding)]
 use crate::prelude::*;
@@ -31,6 +32,8 @@ pub(crate) struct Prologue {
     pub pinned_call: u64,
     /// See `flags_stub`.
     pub flags: u64,
+    /// See `arm_float_stub`.
+    pub arm_float: u64,
 }
 
 /// Pushed in this order and popped in reverse. This is the Win64 callee-saved set (RSI/RDI are
@@ -84,6 +87,11 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     let exit_ok = a.here();
     // Every way out of generated code comes through here: `exit_fail` falls into it, and the
     // chain stub's miss path and the blocks' own exits jump to it.
+    let disarmed = a.label();
+    a.cmp_m8_imm(mem(CPU, HOST_FLOAT_ARMED), 0);
+    a.jcc(E, disarmed);
+    disarm_float(&mut a);
+    a.bind(disarmed);
     store_pinned(&mut a);
     if PRESERVES_VECTOR_CACHE {
         for slot in 0..VECTOR_CACHE_SLOTS {
@@ -99,6 +107,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     let chain = chain_stub(&mut a, exit_ok);
     let pinned_call = pinned_call(&mut a);
     let flags = flags_stub(&mut a);
+    let arm_float = arm_float_stub(&mut a);
     a.finish();
     Prologue {
         code: a.code,
@@ -107,6 +116,7 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         chain,
         pinned_call,
         flags,
+        arm_float,
     }
 }
 
@@ -256,15 +266,66 @@ const PINNED_CALL_FRAME: i32 = 40;
 /// and loads them back, so the helper sees and may change every guest register in `Cpu`. Leaves
 /// rax (the helper's result) alone. A call and a `ret` each, so the return predictor stays
 /// balanced. One shared copy instead of eight moves at every call site keeps blocks small.
+///
+/// A block that armed the host's floating point (`arm_float_stub`) gets it back armed, with what
+/// the helper made of the guest's MXCSR, so the generator arms once per block. Unless the helper
+/// left MXCSR such that the block must not go on (`Cpu::float_code_tag`), in which case it does
+/// not: `helper_exec` said so in its status.
 fn pinned_call(a: &mut Asm) -> u64 {
+    const ENABLED: u8 = RCX;
     let start = a.here();
+    let (armed, done) = (a.label(), a.label());
     store_pinned(a);
     a.alu_ri(SUB, RSP, PINNED_CALL_FRAME, true);
+    a.cmp_m8_imm(mem(CPU, HOST_FLOAT_ARMED), 0);
+    a.jcc(NE, armed);
     a.call_reg(R11);
+    a.bind(done);
     a.alu_ri(ADD, RSP, PINNED_CALL_FRAME, true);
     load_pinned(a);
     a.ret();
+    a.bind(armed);
+    disarm_float(a);
+    a.call_reg(R11);
+    a.ld_ext(ENABLED, mem(CPU, MXCSR), 4, false);
+    a.alu_ri(AND, ENABLED, MXCSR_GUARDED_BITS as i32, false);
+    a.alu_ri(CMP, ENABLED, MXCSR_HOST_FLOAT as i32, false);
+    a.jcc(NE, done);
+    arm_float(a);
+    a.jmp(done);
     start
+}
+
+const HOST_FLOAT_ARMED: i32 = offset_of!(Cpu, host_float_armed) as i32;
+const HOST_MXCSR: i32 = offset_of!(Cpu, host_fpcr) as i32;
+const MXCSR: i32 = offset_of!(Cpu, mxcsr) as i32;
+
+/// Arms the host's floating point for the guest: the guest's MXCSR becomes the host's, which
+/// from then on collects the guest's exception flags. `disarm_float` undoes it.
+///
+/// Blocks arm at their first float instruction and leave it armed for the next block: `stmxcsr`
+/// and `ldmxcsr` cost some 5 ns each under Rosetta and tens of cycles elsewhere. **No Rust code
+/// that computes with floats or looks at `Cpu::mxcsr` runs while it is armed**: `exit_ok` and
+/// `pinned_call` disarm. What `Gen::call_pure` calls directly is integer code only. Keep it so.
+/// The host faults on an unmasked exception, and an Intel one on loading AMD's MXCSR.MM, so
+/// neither may be set (`Cpu::float_code_tag`).
+fn arm_float(a: &mut Asm) {
+    a.stmxcsr(mem(CPU, HOST_MXCSR));
+    a.ldmxcsr(mem(CPU, MXCSR));
+    a.st_imm8(mem(CPU, HOST_FLOAT_ARMED), 1);
+}
+
+fn arm_float_stub(a: &mut Asm) -> u64 {
+    let start = a.here();
+    arm_float(a);
+    a.ret();
+    start
+}
+
+fn disarm_float(a: &mut Asm) {
+    a.stmxcsr(mem(CPU, MXCSR));
+    a.ldmxcsr(mem(CPU, HOST_MXCSR));
+    a.st_imm8(mem(CPU, HOST_FLOAT_ARMED), 0);
 }
 
 const PAGE_SHIFT: u8 = 12;
@@ -443,6 +504,7 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
         chain: if chaining { prologue.chain } else { 0 },
         pinned_call: prologue.pinned_call,
         flags: prologue.flags,
+        arm_float: prologue.arm_float,
     }
 }
 
@@ -471,19 +533,19 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     symbols.push(addrs.pinned_call);
     symbols.push(addrs.flags);
     symbols.push(addrs.sti);
+    symbols.push(addrs.arm_float);
     symbols
 }
 
-/// Whether the blocks of a code tag run on the host's floating point unchecked: aarch64 only.
-pub(crate) fn host_float_blocks(_tag: u64) -> bool {
-    false
+/// Whether the blocks of code tag `tag` run on the host's floating point unchecked.
+pub(crate) fn host_float_blocks(tag: u64) -> bool {
+    Cpu::host_float_blocks(tag)
 }
 
 /// Generates host code for one block placed at `addr`, which must be its final address
 /// (`jmp_abs` encodes displacements relative to it). Returns the code and the number of
 /// instructions lowered inline. `insns` must outlive the code, which points into it.
-/// `exclusive_loops` and `host_float` are the aarch64 generator's; locked instructions here are
-/// the host's own.
+/// `exclusive_loops` is the aarch64 generator's; locked instructions here are the host's own.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_block(
     addr: u64,
@@ -494,11 +556,12 @@ pub(crate) fn compile_block(
     ordered: bool,
     _exclusive_loops: bool,
     _shadow_stack: bool,
-    _host_float: bool,
+    host_float: bool,
     resolve: ResolveTarget,
 ) -> CompiledBlock {
     let mut generator = Gen::new(addr, addrs, insns);
     generator.ordered_memory = ordered;
+    generator.host_float = host_float;
     generator.resolve = resolve;
     generator.compile(rips, end_rip);
     CompiledBlock {

@@ -1030,6 +1030,15 @@ impl Asm {
             .push(MOD_REGISTER << 6 | (reg & 7) << 3 | (rm & 7));
     }
 
+    /// `float_op` or `float_convert` (`wide` as there) with a memory source, which a packed
+    /// instruction needs aligned to 16 bytes.
+    pub fn float_op_mem(&mut self, shape: FloatShape, opcode: u8, wide: bool, reg: u8, m: Mem) {
+        if let Some(prefix) = shape.prefix() {
+            self.code.push(prefix);
+        }
+        self.op_rm(false, wide, false, &[TWO_BYTE_OPCODE, opcode], reg, m);
+    }
+
     /// `movd r32, xmm`: the low dword of `x`, zero-extended into `r`.
     pub fn movd_gpr_xmm(&mut self, r: u8, x: u8) {
         self.sse_rr(OPERAND_SIZE_PREFIX, OPCODE_MOVD_FROM_XMM, x, r);
@@ -1485,6 +1494,41 @@ impl Asm {
     pub fn cmp_m8_imm(&mut self, m: Mem, v: u8) {
         self.op_rm(false, false, false, &[0x80], CMP, m);
         self.code.push(v);
+    }
+
+    pub fn and_m8_imm(&mut self, m: Mem, v: u8) {
+        self.op_rm(false, false, false, &[0x80], AND, m);
+        self.code.push(v);
+    }
+
+    /// `mov m8, imm8`.
+    pub fn st_imm8(&mut self, m: Mem, v: u8) {
+        self.op_rm(false, false, false, &[0xc6], 0, m);
+        self.code.push(v);
+    }
+
+    /// `lahf; mov [base + disp], ah`: SF, ZF, AF, PF and CF in their EFLAGS places, bit 1 set.
+    /// Leaves the flags alone; clobbers ah.
+    pub fn store_flags_byte(&mut self, m: Mem) {
+        const LAHF: u8 = 0x9f;
+        self.code.push(LAHF);
+        self.move_ah(0x88, m);
+    }
+
+    /// The host flags from what `store_flags_byte` left at `m`, with OF clear. Clobbers ah.
+    pub fn load_flags_byte(&mut self, m: Mem) {
+        const SAHF: u8 = 0x9e;
+        self.move_ah(0x8a, m);
+        // OF, which `sahf` leaves as it is.
+        self.test_rr(RAX, RAX, false);
+        self.code.push(SAHF);
+    }
+
+    fn move_ah(&mut self, opcode: u8, m: Mem) {
+        /// ModRM.reg of ah, which a REX prefix would turn into spl.
+        const AH: u8 = 4;
+        debug_assert!(m.base < 8 && m.index.is_none());
+        self.op_rm(false, false, false, &[opcode], AH, m);
     }
 
     /// Byte register `r` is set to 1 if condition `cc` holds, else 0; the rest of the register is

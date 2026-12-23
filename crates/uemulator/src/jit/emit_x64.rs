@@ -62,6 +62,8 @@ use crate::cpu::{
     TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
 
+mod host_float;
+
 // Offsets into `Cpu` baked into generated code. They come from `offset_of!`, so they always match
 // the compiled layout; what has to stay true is the shape of the `#[repr(C)]` `Cpu` and `TlbEntry`:
 // `gpr` is indexed by guest register number, `rip`/`icount`/`prepaid_icount`/`lazy_dst`/`lazy_src`
@@ -102,6 +104,7 @@ const OPMASK: i32 = offset_of!(Cpu, opmask) as i32;
 const OPMASK_SIZE: i32 = size_of::<u64>() as i32;
 const XCR0: i32 = offset_of!(Cpu, xcr0) as i32;
 const MXCSR: i32 = offset_of!(Cpu, mxcsr) as i32;
+const HOST_FLOAT_ARMED: i32 = offset_of!(Cpu, host_float_armed) as i32;
 /// MXCSR's six exception flags (IE, DE, ZE, OE, UE, PE); each one's mask bit is seven above it.
 const MXCSR_EXCEPTION_FLAGS: u32 = 0x3f;
 const MXCSR_MASK_SHIFT: u8 = 7;
@@ -332,6 +335,28 @@ impl HostVectorInstruction {
             HostVectorInstruction::Map38(isa, _) => isa,
         }
     }
+}
+
+/// The host instruction of each packed conversion; the shape only picks its prefix.
+fn convert_instruction(op: ConvertOp) -> (FloatShape, u8) {
+    match op {
+            ConvertOp::IntToSingle => (FloatShape::PackedSingle, OPCODE_CONVERT_DWORDS_SINGLES),
+            ConvertOp::SingleToInt { truncate: false } => {
+                (FloatShape::PackedDouble, OPCODE_CONVERT_DWORDS_SINGLES)
+            }
+            ConvertOp::SingleToInt { truncate: true } => {
+                (FloatShape::ScalarSingle, OPCODE_CONVERT_DWORDS_SINGLES)
+            }
+            ConvertOp::IntToDouble => (FloatShape::ScalarSingle, OPCODE_CONVERT_DWORDS_DOUBLES),
+            ConvertOp::SingleToDouble => (FloatShape::PackedSingle, OPCODE_FLOAT_CONVERT_PRECISION),
+            ConvertOp::DoubleToSingle => (FloatShape::PackedDouble, OPCODE_FLOAT_CONVERT_PRECISION),
+            ConvertOp::DoubleToInt { truncate: true } => {
+                (FloatShape::PackedDouble, OPCODE_CONVERT_DWORDS_DOUBLES)
+            }
+            ConvertOp::DoubleToInt { truncate: false } => {
+                (FloatShape::ScalarDouble, OPCODE_CONVERT_DWORDS_DOUBLES)
+            }
+        }
 }
 
 /// The legacy predicate (0 to 7, SDM Table 3-1) of cmpps/cmppd for each relation
@@ -1107,6 +1132,8 @@ pub(crate) struct Addrs {
     pub pinned_call: u64,
     /// `arch_x64::flags_stub` (`Gen::host_flags_from_record`).
     pub flags: u64,
+    /// `arch_x64::arm_float_stub` (`Gen::arm_float`).
+    pub arm_float: u64,
 }
 
 /// A branch into the region, for `emit_slows` to finish (`Gen::internal_branch`).
@@ -1130,6 +1157,7 @@ struct JoinState {
     mmx_gated: bool,
     evex_gated: bool,
     vex_gated: bool,
+    float_armed: bool,
     vector_cache: VectorCache,
 }
 
@@ -1145,6 +1173,7 @@ impl JoinState {
             mmx_gated: self.mmx_gated && other.mmx_gated,
             evex_gated: self.evex_gated && other.evex_gated,
             vex_gated: self.vex_gated && other.vex_gated,
+            float_armed: self.float_armed && other.float_armed,
         }
     }
 }
@@ -1189,6 +1218,16 @@ pub(crate) struct Gen<'a> {
     /// The block already checked the AVX state gate (`VectorGate::Avx`), or the AVX-512 one,
     /// which implies it. Not implied by `sse_gated`: the SSE gate checks other bits.
     vex_gated: bool,
+    /// Float instructions run on the host's own with the guest's MXCSR loaded
+    /// (`emit_x64/host_float.rs`), instead of checking each one's operands and flags.
+    pub host_float: bool,
+    /// The host's MXCSR is the guest's from here on: `arm_float` came by.
+    float_armed: bool,
+    /// Out-of-line entries of `arm_float`, and where they come back.
+    float_gates: Vec<(Label, Label)>,
+    /// Compares whose slow path has to load the host flags the code after it takes for the
+    /// guest's: where it goes, and where that comes back.
+    flag_reloads: Vec<(Label, Label)>,
     /// Block index of the last instruction whose clock read was paid for in advance; see
     /// `Gen::helper` and the field of the same name in `emit.rs`.
     prepaid_insns: u32,
@@ -1315,6 +1354,10 @@ impl<'a> Gen<'a> {
             mmx_gated: false,
             evex_gated: false,
             vex_gated: false,
+            host_float: false,
+            float_armed: false,
+            float_gates: Vec::new(),
+            flag_reloads: Vec::new(),
             prepaid_insns: 0,
             inlined: 0,
             entry_rip: 0,
@@ -1480,6 +1523,20 @@ impl<'a> Gen<'a> {
         self.lane_store(mem(CPU, offset), x);
         let held = VECTOR_CACHE_FIRST + self.vector_cache.claim(offset) as u8;
         self.lane_copy(held, x);
+    }
+
+    /// The host register to compute the guest lane at `Cpu` offset `offset` in, its cache slot,
+    /// whose old value is only there if an operand has loaded it. `lane_written` has to follow
+    /// before anything else claims a slot.
+    fn lane_destination(&mut self, offset: i32) -> u8 {
+        self.uses_vector_cache = true;
+        VECTOR_CACHE_FIRST + self.vector_cache.claim(offset) as u8
+    }
+
+    /// The slot of the guest lane at `offset` has its new value.
+    fn lane_written(&mut self, offset: i32) {
+        let slot = self.vector_cache.slot_of(offset).unwrap();
+        self.lane_store(mem(CPU, offset), VECTOR_CACHE_FIRST + slot as u8);
     }
 
     /// For a lane written to `Cpu` without `store_lane`.
@@ -2278,6 +2335,16 @@ impl<'a> Gen<'a> {
             self.a.st(mem(CPU, ICOUNT), ACC, 8);
             self.set_rip(self.entry_rip);
             self.exit_ok(1);
+        }
+        for (entry, resume) in core::mem::take(&mut self.float_gates) {
+            self.a.bind(entry);
+            self.a.call_abs(self.addrs.arm_float);
+            self.a.jmp(resume);
+        }
+        for (entry, resume) in core::mem::take(&mut self.flag_reloads) {
+            self.a.bind(entry);
+            self.a.load_flags_byte(mem(CPU, EFLAGS));
+            self.a.jmp(resume);
         }
         let slows = core::mem::take(&mut self.slows);
         let reloads = core::mem::take(&mut self.slow_reloads);
@@ -4593,6 +4660,7 @@ impl<'a> Gen<'a> {
             mmx_gated: self.mmx_gated,
             evex_gated: self.evex_gated,
             vex_gated: self.vex_gated,
+            float_armed: self.float_armed,
             vector_cache: if self.calls == self.calls_before_instruction {
                 self.vector_cache
             } else {
@@ -4644,6 +4712,7 @@ impl<'a> Gen<'a> {
         self.mmx_gated = state.mmx_gated;
         self.evex_gated = state.evex_gated;
         self.vex_gated = state.vex_gated;
+        self.float_armed = state.float_armed;
         self.vector_cache = state.vector_cache;
     }
 
@@ -5539,12 +5608,20 @@ impl<'a> Gen<'a> {
                     .is_some_and(|form| self.float_form_supported(&form)) =>
             {
                 let form = float_broadcast_form(&insn).unwrap();
-                self.float_vector(&insn, form, true, next, insn_index, rip);
+                if self.host_float {
+                    self.host_float_vector(&insn, form, true, next, insn_index, rip);
+                } else {
+                    self.float_vector(&insn, form, true, next, insn_index, rip);
+                }
             }
             // ucomis/comis and the scalar conversions in every encoding (`scalar_float`)
             _ if plain && scalar_float_form(&insn).is_some() => {
                 let form = scalar_float_form(&insn).unwrap();
-                self.scalar_float(&insn, form, next, insn_index, rip);
+                if self.host_float {
+                    self.host_scalar_float(&insn, form, next, insn_index, rip);
+                } else {
+                    self.scalar_float(&insn, form, next, insn_index, rip);
+                }
             }
             // Packed conversions between dwords, singles and doubles (`float_convert`), where
             // the host can check their operands
@@ -5552,7 +5629,11 @@ impl<'a> Gen<'a> {
                 && convert_form(&insn).is_some_and(|form| self.convert_form_supported(&form)) =>
             {
                 let form = convert_form(&insn).unwrap();
-                self.float_convert(&insn, form, next, insn_index, rip);
+                if self.host_float {
+                    self.host_float_convert(&insn, form, next, insn_index, rip);
+                } else {
+                    self.float_convert(&insn, form, next, insn_index, rip);
+                }
             }
             // Floating-point sqrt/add/mul/sub/min/div/max in every encoding and the FMAs
             // (`float_vector`), where the host has the instructions
@@ -5560,7 +5641,11 @@ impl<'a> Gen<'a> {
                 && float_form(&insn).is_some_and(|form| self.float_form_supported(&form)) =>
             {
                 let form = float_form(&insn).unwrap();
-                self.float_vector(&insn, form, false, next, insn_index, rip);
+                if self.host_float {
+                    self.host_float_vector(&insn, form, false, next, insn_index, rip);
+                } else {
+                    self.float_vector(&insn, form, false, next, insn_index, rip);
+                }
             }
             // The legacy SSE forms of the lane engine (`vector::legacy_form`): arithmetic, packs,
             // unpacks, shuffles, blends and shifts the paths above do not take, where the host
@@ -5837,7 +5922,6 @@ impl<'a> Gen<'a> {
             self.store_lane(value, offset);
             return;
         }
-        let bits_per_half = 8 >> element_log2;
         let elements_per_lane = 16 >> element_log2;
         if self.addrs.vector_features.avx512 {
             // The lane's mask bits straight into a host opmask register, and one masked move:
@@ -5862,9 +5946,40 @@ impl<'a> Gen<'a> {
             }
             return;
         }
+        self.select_masked_elements(ACC, element_log2, lane);
+        // value = new & select, then merged with the old & !select unless zeroing
+        self.a.xmm_op(OPCODE_PAND, value, HOST_XMM_SELECT);
+        if !insn.evex_zeroing {
+            self.load_lane(HOST_XMM_OLD, offset);
+            self.a.xmm_op(OPCODE_PANDN, HOST_XMM_SELECT, HOST_XMM_OLD);
+            self.a.xmm_op(OPCODE_POR, value, HOST_XMM_SELECT);
+        }
+        self.store_lane(value, offset);
+    }
+
+    /// `HOST_XMM_SELECT` = all ones in the elements of lane `lane` whose bit in the write mask in
+    /// `mask` is set, zero in the others (`begin_masked_write` came first). Clobbers `SCRATCH_A`,
+    /// `VALUE` and `HOST_XMM_OLD`.
+    fn select_masked_elements(&mut self, mask: u8, element_log2: u32, lane: u32) {
+        let bits_per_half = 8 >> element_log2;
+        let elements_per_lane = 16 >> element_log2;
+        if self.addrs.vector_features.avx512 {
+            const HOST_OPMASK: u8 = 1;
+            let select = HOST_XMM_SELECT;
+            self.a.mov_rr(SCRATCH_A, mask, true);
+            if lane != 0 {
+                let shift = (lane * elements_per_lane) as u8;
+                self.a.shift_ri(SHR, SCRATCH_A, shift, true);
+            }
+            self.a.kmovq_from_gpr(HOST_OPMASK, SCRATCH_A);
+            self.a.xmm_op(OPCODE_PCMPEQD, select, select);
+            self.a
+                .masked_move(element_log2, select, select, HOST_OPMASK, true);
+            return;
+        }
         for half in 0..2u32 {
             let shift = lane * elements_per_lane + half * bits_per_half;
-            self.a.mov_rr(SCRATCH_A, ACC, true);
+            self.a.mov_rr(SCRATCH_A, mask, true);
             if shift != 0 {
                 self.a.shift_ri(SHR, SCRATCH_A, shift as u8, true);
             }
@@ -5880,14 +5995,6 @@ impl<'a> Gen<'a> {
         }
         self.a
             .xmm_op(OPCODE_PUNPCKLQDQ, HOST_XMM_SELECT, HOST_XMM_OLD);
-        // value = new & select, then merged with the old & !select unless zeroing
-        self.a.xmm_op(OPCODE_PAND, value, HOST_XMM_SELECT);
-        if !insn.evex_zeroing {
-            self.load_lane(HOST_XMM_OLD, offset);
-            self.a.xmm_op(OPCODE_PANDN, HOST_XMM_SELECT, HOST_XMM_OLD);
-            self.a.xmm_op(OPCODE_POR, value, HOST_XMM_SELECT);
-        }
-        self.store_lane(value, offset);
     }
 
     /// Whether this backend lowers `form`: the host has the instructions it needs (SSSE3 for
@@ -6585,25 +6692,7 @@ impl<'a> Gen<'a> {
                 )
             }
         };
-        // The host instruction of each conversion: the shape only picks its prefix.
-        let (shape, opcode) = match form.op {
-            ConvertOp::IntToSingle => (FloatShape::PackedSingle, OPCODE_CONVERT_DWORDS_SINGLES),
-            ConvertOp::SingleToInt { truncate: false } => {
-                (FloatShape::PackedDouble, OPCODE_CONVERT_DWORDS_SINGLES)
-            }
-            ConvertOp::SingleToInt { truncate: true } => {
-                (FloatShape::ScalarSingle, OPCODE_CONVERT_DWORDS_SINGLES)
-            }
-            ConvertOp::IntToDouble => (FloatShape::ScalarSingle, OPCODE_CONVERT_DWORDS_DOUBLES),
-            ConvertOp::SingleToDouble => (FloatShape::PackedSingle, OPCODE_FLOAT_CONVERT_PRECISION),
-            ConvertOp::DoubleToSingle => (FloatShape::PackedDouble, OPCODE_FLOAT_CONVERT_PRECISION),
-            ConvertOp::DoubleToInt { truncate: true } => {
-                (FloatShape::PackedDouble, OPCODE_CONVERT_DWORDS_DOUBLES)
-            }
-            ConvertOp::DoubleToInt { truncate: false } => {
-                (FloatShape::ScalarDouble, OPCODE_CONVERT_DWORDS_DOUBLES)
-            }
-        };
+        let (shape, opcode) = convert_instruction(form.op);
         let staging = |lane: u32| mem(RSP, LANE_STAGING_SLOT + lane as i32 * XMM_SIZE);
         let result_lanes = form.destination_bytes.div_ceil(XMM_SIZE as u32);
         // The conversions between dwords and singles keep each element in its lane, so an AVX2
@@ -8346,6 +8435,13 @@ impl<'a> Gen<'a> {
         rip: u64,
     ) {
         const ZERO: u8 = HOST_XMM_OLD;
+        /// The write mask of a float compare, whose table is in `OPERAND`: `ACC` gathers bits.
+        const MASK: u8 = SCRATCH_C;
+        let float = matches!(form.predicate, MaskPredicate::Float(_));
+        let host_float = float && self.host_float;
+        if host_float {
+            self.arm_float();
+        }
         let (slow, resume) = self.evex_entry(VectorGate::Avx512, insn_index, rip);
         let lanes = form.bytes / XMM_SIZE as u32;
         let size = form.element_log2;
@@ -8356,8 +8452,13 @@ impl<'a> Gen<'a> {
             self.evex_memory(insn, form.bytes, false, false, next, slow);
         }
         let double = size == 3;
-        let float = matches!(form.predicate, MaskPredicate::Float(_));
-        if float {
+        let checked = float && !host_float;
+        let masked = host_float && insn.evex_mask != 0;
+        if masked {
+            self.begin_masked_write(insn, size);
+            self.a.mov_rr(MASK, ACC, true);
+        }
+        if checked {
             self.a.xmm_op(OPCODE_PXOR, FLOAT_REFUSED, FLOAT_REFUSED);
         }
         let elements_per_lane = XMM_SIZE as u32 >> size;
@@ -8385,6 +8486,15 @@ impl<'a> Gen<'a> {
                     self.compare_into(true, size, HOST_XMM_DST, ZERO);
                     !negate
                 }
+                MaskPredicate::Float(_) if host_float => {
+                    let (a, b) = if masked {
+                        self.mask_compare_operands(MASK, size, lane, (a, b))
+                    } else {
+                        (a, b)
+                    };
+                    self.mask_compare_lane(double, insn.imm as u8, a, b);
+                    false
+                }
                 MaskPredicate::Float(relation) => {
                     self.refuse_float_operand(double, a, true);
                     self.refuse_float_operand(double, b, true);
@@ -8404,7 +8514,7 @@ impl<'a> Gen<'a> {
             }
             self.gather_lane_bits(VALUE, lane, elements_per_lane);
         }
-        if float {
+        if checked {
             self.a.pmovmskb(SCRATCH_A, FLOAT_REFUSED);
             self.a.test_rr(SCRATCH_A, SCRATCH_A, false);
             self.a.jcc(NE, slow);
@@ -8800,6 +8910,7 @@ mod tests {
         chain: 0,
         pinned_call: 0,
         flags: 0,
+        arm_float: 0,
     };
 
     /// `extern "C" fn(page_base) -> rip_to(offset)`, with the frame slot set up as the
@@ -8968,6 +9079,7 @@ mod tests {
         chain: 1,
         pinned_call: 0,
         flags: 0,
+        arm_float: 0,
     };
 
     /// SSE4.2, the oldest host that compiles every lane form, plus whatever `extra` turns on.

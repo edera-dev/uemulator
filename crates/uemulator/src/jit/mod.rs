@@ -153,9 +153,18 @@ pub(crate) fn host_has_afp() -> bool {
     }
 }
 
-#[cfg(all(test, not(all(feature = "jit", target_arch = "aarch64"))))]
-pub(crate) fn host_has_afp() -> bool {
-    false
+/// Whether guest float instructions run on the host's floating point with nothing checked, while
+/// every exception is masked: an x86 host's is the guest's (`emit_x64/host_float.rs`), an Arm
+/// one's with FEAT_AFP.
+#[cfg(any(
+    test,
+    all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+pub(crate) fn host_float_is_exact() -> bool {
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    return host_has_afp();
+    #[cfg(not(all(feature = "jit", target_arch = "aarch64")))]
+    cfg!(all(feature = "jit", target_arch = "x86_64"))
 }
 
 /// Whether a writable+executable mapping can be created and run on this host.

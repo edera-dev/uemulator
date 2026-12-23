@@ -681,11 +681,11 @@ pub(crate) struct Cpu {
     #[snapshot(skip)]
     pub shadow_stack_on: bool,
     /// Generated code has put the guest's floating-point mode in the host's FPCR and lets FPSR
-    /// collect the guest's exception flags (`jit/arch_a64.rs`, `arm_float_stub`): `mxcsr` lacks
-    /// the flags raised since. Never set while Rust runs, except in the few helpers named there.
+    /// collect the guest's exception flags, or both in an x86 host's MXCSR (`arm_float_stub` in
+    /// `jit/arch_a64.rs` and `jit/arch_x64.rs`): `mxcsr` lacks the flags raised since. Never set while Rust runs, except in the few helpers named there.
     #[snapshot(skip)]
     pub host_float_armed: bool,
-    /// The host's own FPCR, to put back when `host_float_armed` goes.
+    /// The host's own FPCR or MXCSR, to put back when `host_float_armed` goes.
     #[snapshot(skip)]
     pub host_fpcr: u64,
     /// Instructions the JIT already added to `icount` in the middle of a block, before

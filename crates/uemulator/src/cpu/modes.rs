@@ -47,11 +47,19 @@ const FLAT32_CODE_TAG: u64 = 1 << 62;
 )]
 pub(crate) const SHADOW_STACK_CODE_TAG: u64 = 1 << 61;
 /// With the same constraints, on hosts whose floating point can stand in for the guest's
-/// (`jit::host_has_afp`): MXCSR unmasks an exception. Those blocks check every operation before
-/// they commit it, as on other hosts, because the host only collects flags and could not fault at
-/// the instruction. The blocks without it never look at the masks.
-#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+/// (`jit::host_float_is_exact`): MXCSR unmasks an exception, or has a bit the host may not take.
+/// Those blocks check every operation before they commit it, as on other hosts, because the host
+/// only collects flags (an x86 one would fault, but in the emulator). The blocks without it never
+/// look at the masks.
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 const GUARDED_FLOAT_CODE_TAG: u64 = 1 << 60;
+/// What of MXCSR decides that: the six exception masks and AMD's MM (bit 17), which `ldmxcsr`
+/// faults on where the host is Intel's. Blocks without the tag run with `MXCSR_HOST_FLOAT` in
+/// these bits.
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const MXCSR_GUARDED_BITS: u32 = MXCSR_HOST_FLOAT | super::fpu::MXCSR_MISALIGNED_MASK;
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) const MXCSR_HOST_FLOAT: u32 = 0x1f80;
 /// The limit of a flat segment (4 GiB with the granularity bit).
 const FLAT_LIMIT: u32 = 0xffff_ffff;
 
@@ -123,21 +131,21 @@ impl Cpu {
     }
 
     /// `code_tag`'s part for floating point.
-    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     fn float_code_tag(&self) -> u64 {
-        const EXCEPTION_MASKS: u32 = 0x1f80;
         #[cfg(test)]
         if self.test_guarded_float {
             return GUARDED_FLOAT_CODE_TAG;
         }
-        if self.mxcsr & EXCEPTION_MASKS != EXCEPTION_MASKS && crate::jit::host_has_afp() {
+        if self.mxcsr & MXCSR_GUARDED_BITS != MXCSR_HOST_FLOAT && crate::jit::host_float_is_exact()
+        {
             GUARDED_FLOAT_CODE_TAG
         } else {
             0
         }
     }
 
-    #[cfg(not(all(feature = "jit", target_arch = "aarch64")))]
+    #[cfg(not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))))]
     fn float_code_tag(&self) -> u64 {
         0
     }
@@ -145,16 +153,16 @@ impl Cpu {
     /// Whether the running chain's blocks are for exception masks that MXCSR no longer has.
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub(crate) fn left_float_blocks(&self) -> bool {
-        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         return self.float_code_tag() != self.jit_code_tag & GUARDED_FLOAT_CODE_TAG;
-        #[cfg(not(all(feature = "jit", target_arch = "aarch64")))]
+        #[cfg(not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))))]
         false
     }
 
     /// Whether blocks with code tag `tag` run on the host's own floating point.
-    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub(crate) fn host_float_blocks(tag: u64) -> bool {
-        tag & GUARDED_FLOAT_CODE_TAG == 0 && crate::jit::host_has_afp()
+        tag & GUARDED_FLOAT_CODE_TAG == 0 && crate::jit::host_float_is_exact()
     }
 
     /// The mode the JIT can compile the code at CS:rip in, or `None` for the interpreter. Asked
@@ -187,10 +195,10 @@ impl Cpu {
     }
 
     /// What goes into the key of a block compiled for the code about to run (`jit/blocks.rs`,
-    /// `BlockKey`), 0 if the JIT does not compile it: the mode's tag and, on aarch64, whether a
-    /// shadow stack is in use, so near calls and returns there test nothing at run time, and
-    /// whether MXCSR unmasks an exception (`GUARDED_FLOAT_CODE_TAG`). The other generators test
-    /// `Cpu::shadow_stack_on` instead.
+    /// `BlockKey`), 0 if the JIT does not compile it: the mode's tag, whether MXCSR unmasks an
+    /// exception (`GUARDED_FLOAT_CODE_TAG`; not on WebAssembly) and, on aarch64, whether a shadow
+    /// stack is in use, so near calls and returns there test nothing at run time. The other
+    /// generators test `Cpu::shadow_stack_on` instead.
     #[cfg_attr(
         not(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))),
         allow(dead_code)
