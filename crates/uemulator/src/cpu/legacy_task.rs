@@ -180,10 +180,13 @@ impl Cpu {
         loaded_tss.flags |= TSS_BUSY_BIT as u32;
         self.tr = loaded_tss;
         self.cr0 |= super::sys::CR0_TS;
-        if self.cr0 & CR0_PG != 0 && self.cr3 != incoming_cr3 {
-            self.cr3 = incoming_cr3;
-            self.flush_tlb();
-            self.flush_decode();
+        if self.cr0 & CR0_PG != 0 {
+            // As a MOV to CR3: PAE paging reads the PDPTEs of the new tables, even for the same CR3.
+            let changed = self.cr3 != incoming_cr3;
+            self.write_cr3(incoming_cr3)?;
+            if changed {
+                self.flush_decode();
+            }
         }
         self.gpr[..8].copy_from_slice(&registers);
         self.rip = incoming_eip;

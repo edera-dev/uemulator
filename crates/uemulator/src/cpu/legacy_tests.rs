@@ -1631,3 +1631,34 @@ fn an_unmapped_descriptor_table_is_a_page_fault_not_an_invalid_tss() {
     assert_eq!(h.cpu.tr.sel, LEGACY_SECOND_TSS, "the inner stack segment");
     assert_eq!(h.cpu.cr2, UNMAPPED + 8);
 }
+
+/// A task switch loads CR3 as a mov does: the PAE PDPT entries with it.
+#[test]
+fn a_task_switch_loads_the_pdpt_entries_of_the_new_page_tables() {
+    const GIB: u64 = 1 << 30;
+    const PRESENT_WRITABLE_LARGE: u64 = 0x83;
+    let mut h = prot(&JUMP_TO_SECOND_TASK);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    let mut tables = super::test_support::PaeTables::new(&mut h.cpu);
+    tables.identity_map(&mut h.cpu, 32);
+    tables.latch(&mut h.cpu);
+    let second_pdpt = tables.alloc(&mut h.cpu);
+    let directory = tables.alloc(&mut h.cpu);
+    let low = h.read_u64(tables.pdpt);
+    h.write_u64(second_pdpt, low);
+    h.write_u64(second_pdpt + 8, directory | 1);
+    h.write_u64(directory, 0x60_0000 | PRESENT_WRITABLE_LARGE);
+    h.write_u64(DATA, 0x1234_5678);
+    h.write(
+        LEGACY_SECOND_TSS_BASE,
+        &task_image(second_pdpt, LEGACY_CS, 0),
+    );
+    let alias = (GIB + DATA - 0x60_0000) as u32;
+    let mut handler = vec![0xa1];
+    handler.extend(alias.to_le_bytes());
+    handler.push(HLT);
+    h.write(HANDLER, &handler);
+    halted(&mut h);
+    assert_eq!(h.cpu.gpr[RAX], 0x1234_5678);
+    assert_eq!(h.cpu.cr3, second_pdpt);
+}
