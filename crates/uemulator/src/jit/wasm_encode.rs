@@ -22,10 +22,8 @@ pub(crate) const BLOCK_I32: u8 = I32;
 pub(crate) const BLOCK_I64: u8 = I64;
 
 /// Opcodes (WebAssembly core spec, "Binary Format: Instructions"), named as in the text format.
-/// There is no `loop` here, and block code must not get one without a look at
-/// `www/jit_compiler.js`: the compile worker runs every block once against a memory without the
-/// `Cpu` to make the engine compile it, which only ends because block code cannot loop.
 pub(crate) mod op {
+    pub const UNREACHABLE: u8 = 0x00;
     #[cfg(test)]
     pub const NOP: u8 = 0x01;
     pub const BLOCK: u8 = 0x02;
@@ -65,6 +63,8 @@ pub(crate) mod op {
     pub const I64_CONST: u8 = 0x42;
     pub const I32_EQZ: u8 = 0x45;
     pub const I32_NE: u8 = 0x47;
+    pub const I32_LT_S: u8 = 0x48;
+    pub const I32_LE_S: u8 = 0x4c;
     pub const I32_LE_U: u8 = 0x4d;
     pub const I64_GE_U: u8 = 0x5a;
     pub const I64_EQZ: u8 = 0x50;
@@ -74,6 +74,7 @@ pub(crate) mod op {
     pub const I64_LT_U: u8 = 0x54;
     pub const I64_GT_U: u8 = 0x56;
     pub const I64_GE_S: u8 = 0x59;
+    pub const I64_LE_S: u8 = 0x57;
     pub const I64_LE_U: u8 = 0x58;
     /// The float compares are ordered: false with a NaN operand.
     pub const F32_EQ: u8 = 0x5b;
@@ -89,6 +90,7 @@ pub(crate) mod op {
     pub const I32_OR: u8 = 0x72;
     pub const I32_XOR: u8 = 0x73;
     pub const I32_SHL: u8 = 0x74;
+    pub const I32_SHR_S: u8 = 0x75;
     pub const I32_SHR_U: u8 = 0x76;
     pub const I32_ROTL: u8 = 0x77;
     pub const I32_ROTR: u8 = 0x78;
@@ -127,6 +129,8 @@ pub(crate) mod op {
     pub const F64_REINTERPRET_I64: u8 = 0xbf;
     pub const I64_EXTEND_I32_S: u8 = 0xac;
     pub const I64_EXTEND_I32_U: u8 = 0xad;
+    pub const I32_EXTEND8_S: u8 = 0xc0;
+    pub const I32_EXTEND16_S: u8 = 0xc1;
     pub const I64_EXTEND8_S: u8 = 0xc2;
     pub const I64_EXTEND16_S: u8 = 0xc3;
     pub const I64_EXTEND32_S: u8 = 0xc4;
@@ -435,7 +439,7 @@ pub(crate) fn measure_operator(code: &[u8]) -> Option<(usize, bool)> {
     let leb = |at: usize| Some(at + 1 + code[at..].iter().position(|byte| byte & 0x80 == 0)?);
     let counted = !matches!(
         *code.first()?,
-        op::BLOCK | op::LOOP | op::ELSE | op::END | 0x01
+        op::UNREACHABLE | op::BLOCK | op::LOOP | op::ELSE | op::END | 0x01
     );
     let length = match code[0] {
         // `block`, `loop` and `if` with a one-byte block type.
@@ -677,6 +681,25 @@ impl Code {
         self.bytes.push(op::BR_IF);
         leb_u32(&mut self.bytes, label);
         self
+    }
+
+    /// Starts a block function whose parameter `cpu` is null only when the compile worker warms
+    /// it up (`www/jit_compiler.js`): it then goes straight to its end and returns 0. The worker
+    /// calls it so a few thousand times, which makes V8 optimize it after far fewer runs here.
+    /// The way out has to be at the very end (`end_of_warming`), whatever comes in between: V8
+    /// charges a run for the machine code between the function's start and where it returned.
+    pub fn enter_unless_warming(&mut self, cpu: u32) -> &mut Self {
+        self.begin_block()
+            .local_get(cpu)
+            .op(op::I32_EQZ)
+            .hint(false)
+            .br_if(0)
+    }
+
+    /// Ends the function `enter_unless_warming` started, after the `end` of its body, which
+    /// closed that one's `block` instead.
+    pub fn end_of_warming(&mut self) -> &mut Self {
+        self.i64_const(0).op(op::END)
     }
 }
 

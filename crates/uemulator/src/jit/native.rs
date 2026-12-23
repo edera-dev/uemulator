@@ -216,6 +216,14 @@ pub(crate) struct LinkSite {
     /// edges: a store to a code page unlinks every slot into its blocks (`invalidate_page`), and
     /// a helper that asks for an exit ends its block itself (`STATUS_EXIT_REQUESTED`).
     pub entry: LinkEntry,
+    /// Offset of an earlier slot of the same exit, before it stores the guest's flags: used in
+    /// place of `code_offset` for a target that overwrites them all before anything can look
+    /// (`Block::overwrites_flags`). It lands past the target's entry checks whatever `entry` says,
+    /// since a miss there would show the flags; the exit has made them itself, or needs none.
+    ///
+    /// Part of the one site, so that an exit costs one entry in the tables and one patch, each
+    /// with a cache flush, however many slots it has.
+    pub flags_unstored: Option<u32>,
 }
 
 /// Where in its target block a direct link lands.
@@ -226,8 +234,9 @@ pub(crate) enum LinkEntry {
     /// Past them; see `LinkSite::entry`.
     Body,
     /// The target is the block the slot is in, at this offset, where it expects the vector
-    /// registers of its last round in host registers (`emit::Gen::vector_loop`). Another block at the same
-    /// address expects nothing there, so once taken out such a link never comes back.
+    /// registers and the flag record of its last round in host registers and the frame
+    /// (`emit::Gen::vector_loop`). Another block at the same address expects nothing there, so
+    /// once taken out such a link never comes back.
     Loop(u32),
 }
 
@@ -280,6 +289,25 @@ struct LinkedSite {
     /// Behind a cross-page mapping check (`LinkSite::phys_page`), for the statistics.
     cross_page: bool,
     entry: LinkEntry,
+    /// `LinkSite::flags_unstored`, as an offset into `ExecMem`.
+    unstored_offset: Option<usize>,
+}
+
+impl LinkedSite {
+    /// The slot a link to `block` goes in, and where it lands.
+    fn slot_and_entry(&self, block: &Block) -> (usize, u64) {
+        if let Some(slot) = self.unstored_offset
+            && block.overwrites_flags
+        {
+            return (slot, block.code_addr);
+        }
+        let entry = match self.entry {
+            LinkEntry::Checked => block.link_addr,
+            LinkEntry::Body => block.code_addr,
+            LinkEntry::Loop(offset) => block.link_addr + offset as u64,
+        };
+        (self.exec_offset, entry)
+    }
 }
 
 /// A cross-page exit waiting in `State::unresolved`: offsets into `ExecMem` of its slot and of
@@ -301,6 +329,8 @@ pub(crate) struct Block {
     code_addr: u64,
     /// The first byte of the block: the entry direct links jump to.
     link_addr: u64,
+    /// `helpers::flags_dead_before`: a link may come here without the guest's flags.
+    overwrites_flags: bool,
     /// Generated code calls `helper_exec` with raw pointers into this slice, so it must outlive the
     /// code. Heap storage keeps the addresses stable when `blocks` reallocates.
     _insns: Box<[Insn]>,
@@ -633,10 +663,10 @@ impl State {
                 if in_segment(site.exec_offset) {
                     continue;
                 }
-                shared.exec_mem.write_word(
-                    site.exec_offset + arch::LINK_WORD_OFFSET,
-                    arch::unlink_word(),
-                );
+                let (slot, _) = site.slot_and_entry(&self.blocks[index as usize]);
+                shared
+                    .exec_mem
+                    .write_word(slot + arch::LINK_WORD_OFFSET, arch::unlink_word());
                 self.code_writes += 1;
                 self.stats.unlinked += 1;
                 self.pending.entry(site.destination).or_default().push(site);
@@ -678,30 +708,25 @@ impl State {
         if shared.valid[site.source as usize].load(Ordering::Relaxed) == 0 {
             return false;
         }
-        let Some(word) = self.record_link(shared, site, destination) else {
+        let Some((slot, word)) = self.record_link(shared, site, destination) else {
             return false;
         };
-        patches.write(site.exec_offset + arch::LINK_WORD_OFFSET, word);
+        patches.write(slot + arch::LINK_WORD_OFFSET, word);
         self.code_writes += 1;
         true
     }
 
-    /// Enters the link from `site` to `destination`'s block in the tables and returns the word
-    /// that makes it, for the caller to put in the slot; `None`, with nothing entered, when the
+    /// Enters the link from `site` to `destination`'s block in the tables and returns the slot and
+    /// the word that makes it, for the caller to put there; `None`, with nothing entered, when the
     /// jump does not reach.
     fn record_link(
         &mut self,
         shared: &SharedJit,
         site: &LinkedSite,
         destination: u32,
-    ) -> Option<u32> {
-        let slot_addr = shared.exec_mem.base() + site.exec_offset as u64;
-        let block = &self.blocks[destination as usize];
-        let link_addr = match site.entry {
-            LinkEntry::Checked => block.link_addr,
-            LinkEntry::Body => block.code_addr,
-            LinkEntry::Loop(offset) => block.link_addr + offset as u64,
-        };
+    ) -> Option<(usize, u32)> {
+        let (slot, link_addr) = site.slot_and_entry(&self.blocks[destination as usize]);
+        let slot_addr = shared.exec_mem.base() + slot as u64;
         let Some(word) = arch::link_word(slot_addr, link_addr) else {
             self.stats.out_of_reach += 1;
             return None;
@@ -712,7 +737,7 @@ impl State {
             .push(site.clone());
         self.stats.linked += 1;
         self.stats.cross_page_linked += site.cross_page as u64;
-        Some(word)
+        Some((slot, word))
     }
 
     /// Drops every block and rewinds the bump pointer, keeping the prologue. No generated code may
@@ -1018,10 +1043,8 @@ impl Jit {
             // again. That goes for slots in blocks of this page too: another vCPU, or a `ret` to a
             // landing in one, may yet run it. Slots that lead to other pages' blocks stay patched.
             for site in state.incoming.remove(&index).unwrap_or_default() {
-                patches.write(
-                    site.exec_offset + arch::LINK_WORD_OFFSET,
-                    arch::unlink_word(),
-                );
+                let (slot, _) = site.slot_and_entry(&state.blocks[index as usize]);
+                patches.write(slot + arch::LINK_WORD_OFFSET, arch::unlink_word());
                 // Counted as another handle's write even for this one: `invalidate_page` takes
                 // `&self` and an extra barrier after an invalidation is cheap.
                 state.code_writes += 1;
@@ -1123,6 +1146,7 @@ impl Jit {
                 destination: phys_addr,
                 cross_page: true,
                 entry: LinkEntry::Checked,
+                unstored_offset: None,
             };
             state.patch_link(&self.shared, &linked, index, &mut patches);
         }
@@ -1463,6 +1487,7 @@ impl Jit {
             key,
             code_addr,
             link_addr,
+            overwrites_flags: super::helpers::flags_dead_before(&insns),
             _insns: insns,
         };
         let index = match state.free_blocks.pop() {
@@ -1510,6 +1535,8 @@ impl Jit {
                     destination,
                     cross_page: link.word_offset.is_some(),
                     entry: link.entry,
+                    unstored_offset: (link.flags_unstored)
+                        .map(|offset| block_offset + offset as usize),
                 };
                 let target = match link.entry {
                     LinkEntry::Loop(_) => Some(index),
@@ -1517,8 +1544,8 @@ impl Jit {
                 };
                 match target {
                     Some(target) => {
-                        if let Some(word) = state.record_link(&shared, &site, target) {
-                            let start = link.code_offset as usize + arch::LINK_WORD_OFFSET;
+                        if let Some((slot, word)) = state.record_link(&shared, &site, target) {
+                            let start = slot - block_offset + arch::LINK_WORD_OFFSET;
                             compiled.code[start..start + size_of::<u32>()]
                                 .copy_from_slice(&word.to_le_bytes());
                         }

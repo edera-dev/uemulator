@@ -18,6 +18,8 @@ const LINEAR_MASK_32: u64 = 0xffff_ffff;
 const INC_REG32_FIRST: u16 = 0x40;
 const DEC_REG32_FIRST: u16 = 0x48;
 const DEC_REG32_LAST: u16 = 0x4f;
+#[cfg(target_arch = "wasm32")]
+const CALL_REL32: u16 = 0xe8;
 /// Group 5 (`ff`): /0 inc, /1 dec.
 const GROUP5: u16 = 0xff;
 const MODRM_MOD_REGISTER: u8 = 3;
@@ -56,7 +58,7 @@ const JMP_REL8: u16 = 0xeb;
 
 /// A direct branch the generators lower inline, whose target can become an internal edge of a
 /// region (`RegionPlan`): jcc, jrcxz and jmp rel.
-fn is_direct_branch(insn: &Insn) -> bool {
+pub(super) fn is_direct_branch(insn: &Insn) -> bool {
     (helpers::is_conditional_branch(insn) || matches!(insn.op, JMP_REL32 | JMP_REL8))
         && helpers::inlinable_in_mode(insn)
 }
@@ -231,6 +233,57 @@ pub(super) struct Decoded {
     pub(super) pages: Vec<u64>,
     /// Page offsets later in the page that a decoded forward branch goes to.
     forward_targets: Vec<u64>,
+}
+
+/// Which of the page offsets a block goes on at start with code that replaces every arithmetic flag
+/// before anything can look at one or leave the block (`helpers::flags_dead_before`): on the way
+/// there the flags need not be stored. The caller has marked the page as code and checks, as for
+/// the block's own bytes, that nothing has written it since.
+///
+/// The generated code relies on bytes that are not the block's own. That holds only as long as a
+/// store anywhere in the page drops the block (`wasm::Jit::write_misses_code`); the native cache
+/// keeps blocks over stores beside them and may not use this.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn flag_dead_exits(
+    cpu: &Cpu,
+    decoded: &Decoded,
+    phys_addr: u64,
+    mode: CodeMode,
+) -> Vec<u64> {
+    // A move or two before a compare is common; more is not worth decoding for.
+    const MAX_LOOKAHEAD: usize = 4;
+    const _: () = assert!(MAX_LOOKAHEAD <= MAX_INSNS);
+    let page = phys_addr & !PAGE_MASK;
+    let starts_with_dead_flags = |target: u64| {
+        let mut insns: Vec<Insn> = Vec::with_capacity(MAX_LOOKAHEAD);
+        let mut offset = target;
+        while insns.len() < MAX_LOOKAHEAD && offset < PAGE_SIZE {
+            let start = (page + offset) as usize;
+            let window = ((PAGE_SIZE - offset) as usize).min(MAX_INSN_LEN);
+            let Ok(insn) = decode::decode_in_mode(&cpu.ram[start..start + window], mode) else {
+                return false;
+            };
+            offset += insn.len as u64;
+            insns.push(insn);
+            if helpers::flags_dead_before(&insns) {
+                return true;
+            }
+        }
+        false
+    };
+    let branches = decoded
+        .insns
+        .iter()
+        .zip(&decoded.insn_rips)
+        .filter(|(insn, _)| {
+            is_direct_branch(insn) || (insn.op == CALL_REL32 && helpers::inlinable_in_mode(insn))
+        })
+        .map(|(insn, &rip)| branch_target(insn, rip));
+    let mut exits: Vec<u64> = branches.chain([decoded.end_rip]).collect();
+    exits.sort_unstable();
+    exits.dedup();
+    exits.retain(|&target| target < PAGE_SIZE && starts_with_dead_flags(target));
+    exits
 }
 
 /// Reads the instructions of one block from guest RAM. Takes no lock.
