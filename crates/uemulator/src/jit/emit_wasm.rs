@@ -40,6 +40,7 @@ use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
     Dst, Lower, Lowering, Src,
 };
+use super::recorder::Role;
 use super::transitions::{self, ExitSource, Transition};
 use super::vector::{
     CompareRelation, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED, ElementShift, FloatForm,
@@ -411,6 +412,8 @@ pub(crate) struct CompiledBlock {
     pub flag_records_skipped: u32,
     /// `V128_LOCALS` when the body uses them, else 0 (see `VECTOR_FIRST`).
     pub v128_locals: u32,
+    #[cfg(jit_profile)]
+    pub profile: Option<super::profile::BlockProfile>,
 }
 
 /// The read-modify-write of a memory operand that `Gen::memory_rmw` lowers.
@@ -754,6 +757,7 @@ impl<'a> Gen<'a> {
     /// Loads every slot of the vector cache from `Cpu`, after a call that may have written the
     /// lanes they hold.
     fn reload_vector_cache(&mut self) {
+        let outer = self.c.enter_role(Role::VectorMove);
         for (slot, offset) in self.vector_cache.offsets.into_iter().enumerate() {
             if let Some(offset) = offset {
                 self.c
@@ -762,14 +766,17 @@ impl<'a> Gen<'a> {
                     .local_set(VECTOR_CACHE_FIRST + slot as u32);
             }
         }
+        self.c.leave_role(outer);
     }
 
     /// Pushes the guest lane at `Cpu` offset `offset`, from its slot, or from memory into one.
     fn load_lane(&mut self, offset: u32) {
+        let outer = self.c.enter_role(Role::VectorMove);
         self.vector_locals = true;
         if let Some(slot) = self.vector_cache.slot_of(offset) {
             self.vector_cache.touch(slot);
             self.c.local_get(VECTOR_CACHE_FIRST + slot as u32);
+            self.c.leave_role(outer);
             return;
         }
         let slot = self.vector_cache.claim(offset);
@@ -777,16 +784,19 @@ impl<'a> Gen<'a> {
             .local_get(CPU)
             .simd_mem(simd::V128_LOAD, offset)
             .local_tee(VECTOR_CACHE_FIRST + slot as u32);
+        self.c.leave_role(outer);
     }
 
     /// Stores the v128 on the stack (above a `CPU` pushed before it) to the guest lane at `Cpu`
     /// offset `offset`, and keeps it in a slot.
     fn store_lane(&mut self, offset: u32) {
+        let outer = self.c.enter_role(Role::VectorMove);
         self.vector_locals = true;
         let slot = self.vector_cache.claim(offset);
         self.c
             .local_tee(VECTOR_CACHE_FIRST + slot as u32)
             .simd_mem(simd::V128_STORE, offset);
+        self.c.leave_role(outer);
     }
 
     /// For a lane written to `Cpu` other than through `store_lane`.
@@ -974,6 +984,7 @@ impl<'a> Gen<'a> {
         }
         for (position, &(branch, branch_prepaid, branch_state)) in branches.iter().enumerate() {
             self.end();
+            self.c.count_from(None, "internal branch");
             if state.pending_record.is_none()
                 && let Some((lazy, size, src)) = branch_state.pending_record
             {
@@ -1020,11 +1031,13 @@ impl<'a> Gen<'a> {
 
     /// Ends the block at a fixed guest address.
     fn chain_to(&mut self, rip: u64, retired: u32) {
+        let outer = self.c.enter_role(Role::Exit);
         self.materialize_flags();
         if let Some(loop_depth) = self.self_loop
             && rip == self.entry_rip
         {
             self.back_edge(loop_depth, retired);
+            self.c.leave_role(outer);
             return;
         }
         self.store_rip(rip);
@@ -1039,6 +1052,7 @@ impl<'a> Gen<'a> {
                 self.chain_exit(retired)
             }
         }
+        self.c.leave_role(outer);
     }
 
     /// One more of `kind` (`jit::transitions`), with the `jit-stats` feature; nothing without.
@@ -1084,6 +1098,7 @@ impl<'a> Gen<'a> {
     /// The valid byte is checked before the slot is used: an empty cell names the sentinel
     /// block `wasm::NO_BLOCK`, never valid, and holds slot 0, the null function, which traps.
     fn linked_exit(&mut self, cell: u32, retired: u32) {
+        let outer = self.c.enter_role(Role::Exit);
         let owed = retired - self.prepaid_insns;
         self.c
             .local_get(CPU)
@@ -1126,6 +1141,7 @@ impl<'a> Gen<'a> {
             .local_get(CPU)
             .i32_const(cell as i32)
             .return_call_import(import::CHAIN_LINK, &self.addrs.calls);
+        self.c.leave_role(outer);
     }
 
     /// Goes round a block that jumps back to its own start again without leaving it: the exit
@@ -1137,6 +1153,7 @@ impl<'a> Gen<'a> {
     /// this check all see. The loop's head starts from the state a block starts from: no fused
     /// flags (the lazy record is always stored before an exit) and nothing prepaid (paid here).
     fn back_edge(&mut self, loop_depth: u32, retired: u32) {
+        let outer = self.c.enter_role(Role::Exit);
         let owed = retired - self.prepaid_insns;
         self.c
             .local_get(CPU)
@@ -1167,10 +1184,12 @@ impl<'a> Gen<'a> {
         self.c
             .local_get(CPU)
             .return_call_import(import::CHAIN, &self.addrs.calls);
+        self.c.leave_role(outer);
     }
 
     /// Ends the block at the guest address in local `target`.
     fn chain_to_local(&mut self, target: u32, retired: u32) {
+        let outer = self.c.enter_role(Role::Exit);
         self.count_transition(Transition::Indirect);
         self.count_transition(Transition::StubIndirect);
         self.materialize_flags();
@@ -1179,6 +1198,7 @@ impl<'a> Gen<'a> {
             .local_get(target)
             .mem(op::I64_STORE, RIP);
         self.chain_exit(retired);
+        self.c.leave_role(outer);
     }
 
     /// Leaves for the block at `Cpu::rip`, with `retired` instructions done. With chaining that
@@ -1188,8 +1208,10 @@ impl<'a> Gen<'a> {
     /// this block's first instruction stands in for the successor's). Without chaining it returns
     /// to the run loop.
     fn chain_exit(&mut self, retired: u32) {
+        let outer = self.c.enter_role(Role::Exit);
         if self.addrs.chain == 0 {
             self.exit_ok(retired);
+            self.c.leave_role(outer);
             return;
         }
         let owed = retired - self.prepaid_insns;
@@ -1207,11 +1229,13 @@ impl<'a> Gen<'a> {
         self.c
             .local_get(CPU)
             .return_call_import(import::CHAIN, &self.addrs.calls);
+        self.c.leave_role(outer);
     }
 
     /// With the helper status in `STATUS` non-zero, leaves the block reporting `insn_index`
     /// instructions retired (one more for `STATUS_EXIT_REQUESTED`, which retires the instruction).
     fn fail_exit(&mut self, insn_index: u32, status_can_request_exit: bool) {
+        let outer = self.c.enter_role(Role::Exit);
         if status_can_request_exit {
             self.c
                 .local_get(STATUS)
@@ -1226,6 +1250,7 @@ impl<'a> Gen<'a> {
             self.c.i64_const((insn_index as i64) << EXIT_COUNT_SHIFT);
         }
         self.c.local_get(STATUS).op(op::I64_OR).op(op::RETURN);
+        self.c.leave_role(outer);
     }
 
     /// With a helper's status on the stack, leaves the block when it is not zero.
@@ -1235,7 +1260,9 @@ impl<'a> Gen<'a> {
             .op(op::I64_EQZ)
             .op(op::I32_EQZ)
             .begin_if(BLOCK_VOID);
+        let arm = self.c.count_arm("failed helper");
         self.fail_exit(insn_index, status_can_request_exit);
+        self.c.resume_count(arm);
         self.end();
     }
 
@@ -1244,11 +1271,13 @@ impl<'a> Gen<'a> {
         self.flush_flags();
         let insn = &self.insns[insn_index] as *const Insn as usize as i32;
         self.prepay(insn_index);
+        let outer = self.c.enter_role(Role::Interpreter);
         self.c.local_get(CPU).i32_const(insn);
         self.rip_to(rip);
         self.c.call_import(import::EXEC, &self.addrs.calls);
         self.vector_clobbering_calls += 1;
         self.check_status(insn_index as u32, true);
+        self.c.leave_role(outer);
         if terminal && chains_after(&self.insns[insn_index]) {
             // `exec` left the target in `Cpu::rip`; the next block loads its own TLB base.
             self.count_transition(Transition::Indirect);
@@ -1266,6 +1295,7 @@ impl<'a> Gen<'a> {
     /// `prepaid_icount` not to count them again. Only on a path every later instruction of the
     /// block runs on: the prepayment is a translation-time fact from here on.
     fn prepay(&mut self, insn_index: usize) {
+        let outer = self.c.enter_role(Role::Exit);
         if insn_index as u32 > self.prepaid_insns {
             let owed = insn_index as u32 - self.prepaid_insns;
             self.c
@@ -1278,6 +1308,7 @@ impl<'a> Gen<'a> {
             self.store_cpu_u64(PREPAID_ICOUNT, insn_index as u64);
             self.prepaid_insns = insn_index as u32;
         }
+        self.c.leave_role(outer);
     }
 
     /// Runs instruction `insn_index` through the interpreter from inside a branch, as the slow
@@ -1286,6 +1317,7 @@ impl<'a> Gen<'a> {
     /// which `helper` would advance for good. Here the clock is prepaid only for the call and
     /// handed back after it, so the code after the merge sees the same `icount` on both paths.
     fn helper_in_branch(&mut self, insn_index: usize, rip: u64) {
+        let arm = self.c.count_arm("slow path");
         self.materialize_flags();
         let insn = &self.insns[insn_index] as *const Insn as usize as i32;
         let owed = insn_index as u32 - self.prepaid_insns;
@@ -1302,6 +1334,7 @@ impl<'a> Gen<'a> {
             self.add_to_icount(-(owed as i64));
             self.store_cpu_u64(PREPAID_ICOUNT, self.prepaid_insns as u64);
         }
+        self.c.resume_count(arm);
     }
 
     fn add_to_icount(&mut self, count: i64) {
@@ -3791,6 +3824,7 @@ impl<'a> Gen<'a> {
 
     /// Guest linear address of `insn`'s memory operand into `ADDR`.
     fn ea(&mut self, insn: &Insn, next: u64) {
+        let outer = self.c.enter_role(Role::Address);
         let disp = insn.disp as i32 as i64;
         if insn.rip_rel {
             self.rip_to(next.wrapping_add(insn.disp as u64));
@@ -3823,6 +3857,7 @@ impl<'a> Gen<'a> {
             if insn.op != LEA {
                 self.legacy_segment(insn);
             }
+            self.c.leave_role(outer);
             return;
         }
         // In 64-bit mode only the FS and GS bases apply; other overrides are ignored.
@@ -3833,6 +3868,7 @@ impl<'a> Gen<'a> {
                 .op(op::I64_ADD);
         }
         self.c.local_set(ADDR);
+        self.c.leave_role(outer);
     }
 
     /// Turns the 32-bit offset in `ADDR` into the linear address of an FS or GS operand in
@@ -3999,7 +4035,9 @@ impl<'a> Gen<'a> {
     /// an empty tag differs from every address of its slot and the next (`TlbEntry::empty`).
     /// `kind` is `TLB_TAG_READ` or `TLB_TAG_WRITE`.
     fn tlb_probe(&mut self, size: u8, kind: u32) {
+        let outer = self.c.enter_role(Role::Probe);
         self.tlb_probe_tagged(size, kind, 0);
+        self.c.leave_role(outer);
     }
 
     /// `tlb_probe` for a store whose tag is the page plus `tag_bits` (`TLB_TAG_SHADOW_STACK`).
@@ -4043,12 +4081,14 @@ impl<'a> Gen<'a> {
     /// The host address of `ADDR` through the entry `tlb_probe` selected: `la + addend`, wrapped to
     /// the 32 bits of a wasm address.
     fn host_address(&mut self) {
+        let outer = self.c.enter_role(Role::Probe);
         self.c
             .local_get(ADDR)
             .local_get(SLOT)
             .mem(op::I64_LOAD, TLB_ADDEND)
             .op(op::I64_ADD)
             .op(op::I32_WRAP_I64);
+        self.c.leave_role(outer);
     }
 
     /// What the slow-path helpers need that they do not set themselves: the faulting instruction's
@@ -4067,6 +4107,7 @@ impl<'a> Gen<'a> {
         self.host_address();
         self.c.mem(load_opcode(size, signed), 0);
         self.c.op(op::ELSE);
+        let arm = self.c.count_arm("slow path");
         // The helper may fault, and the exception frame takes the flags from the record.
         self.materialize_flags();
         self.prepare_slow_access(insn_index, rip);
@@ -4088,6 +4129,7 @@ impl<'a> Gen<'a> {
         if signed && let Some(extend) = sign_extend_opcode(size) {
             self.c.op(extend);
         }
+        self.c.resume_count(arm);
         self.end();
     }
 
@@ -4100,6 +4142,7 @@ impl<'a> Gen<'a> {
         self.host_address();
         self.c.local_get(value).mem(memory_store_opcode(size), 0);
         self.c.op(op::ELSE);
+        let arm = self.c.count_arm("slow path");
         self.materialize_flags();
         self.prepare_slow_access(insn_index, rip);
         self.c
@@ -4116,35 +4159,44 @@ impl<'a> Gen<'a> {
                 &self.addrs.calls,
             );
         self.check_status(insn_index, false);
+        self.c.resume_count(arm);
         self.end();
     }
 
     /// After a store: if it invalidated translated code (`Cpu::code_written` sets
     /// `block_exit_requested`), leave the block so the rest of it does not run from stale code.
     fn smc_check(&mut self, insn_index: u32, next: u64) {
+        let outer = self.c.enter_role(Role::CodeCheck);
         self.c
             .local_get(CPU)
             .mem(op::I32_LOAD8_U, BLOCK_EXIT_REQUESTED)
             .begin_if(BLOCK_VOID);
+        let arm = self.c.count_arm("code-check exit");
         self.materialize_flags();
         self.store_rip(next);
         self.exit_ok(insn_index + 1);
+        self.c.resume_count(arm);
         self.end();
+        self.c.leave_role(outer);
     }
 
     /// Pushes the low `size` bytes of guest register `reg` (or its bits 15:8), zero-extended.
     fn read_reg(&mut self, reg: u8, high: bool, size: u8) {
+        let outer = self.c.enter_role(Role::Registers);
         self.c
             .local_get(CPU)
             .mem(load_opcode(size, false), register_offset(reg, high));
+        self.c.leave_role(outer);
     }
 
     /// Writes the low `size` bytes of local `value` to guest register `reg`.
     fn write_reg(&mut self, reg: u8, high: bool, size: u8, value: u32) {
+        let outer = self.c.enter_role(Role::Registers);
         self.c
             .local_get(CPU)
             .local_get(value)
             .mem(register_store_opcode(size), register_offset(reg, high));
+        self.c.leave_role(outer);
     }
 
     fn named_register(insn: &Insn, reg: u8, size: u8) -> (u8, bool) {
@@ -4216,6 +4268,7 @@ impl<'a> Gen<'a> {
     /// logic ops the interpreter stores 0 in `lazy_src` while this stores the operand; that is
     /// equivalent because `flags::compute` derives a Logic result from the result alone.
     fn store_lazy(&mut self, lazy: LazyFlagsOp, size: u8, src: u32) {
+        let outer = self.c.enter_role(Role::FlagRecord);
         self.c
             .local_get(CPU)
             .i32_const((lazy as u32 | (size as u32) << LAZY_SIZE_SHIFT) as i32)
@@ -4228,6 +4281,7 @@ impl<'a> Gen<'a> {
             .local_get(CPU)
             .local_get(src)
             .mem(op::I64_STORE, LAZY_SRC);
+        self.c.leave_role(outer);
     }
 
     /// Defers the record of an instruction whose flags `Fused` can also serve (`pending_record`).
@@ -4380,6 +4434,7 @@ impl<'a> Gen<'a> {
     /// when the flags are still the ones the last flag writer left in them, else from
     /// `helper_cond` over the lazy record.
     fn condition(&mut self, cc: u8) {
+        let outer = self.c.enter_role(Role::FlagRead);
         let cc = cc & 15;
         let Some(fused) = self.flags.filter(|fused| Self::fused_serves(*fused, cc)) else {
             // `helper_cond` reads the record.
@@ -4390,6 +4445,7 @@ impl<'a> Gen<'a> {
                 .i64_const(cc as i64)
                 .call_import(import::COND, &self.addrs.calls)
                 .op(op::I32_WRAP_I64);
+            self.c.leave_role(outer);
             return;
         };
         let negate = cc & 1 != 0;
@@ -4420,6 +4476,7 @@ impl<'a> Gen<'a> {
         if negate {
             self.c.op(op::I32_EQZ);
         }
+        self.c.leave_role(outer);
     }
 
     /// Emits `dst = dst <alu_op> src` at `size` (1, 2, 4 or 8) and records its flags. `alu_op` is
@@ -7534,10 +7591,12 @@ impl<'a> Gen<'a> {
     /// explained at `shadow_stack_push` in `emit.rs`. Runs after the ordinary push's store and
     /// before rsp is written; keeps `ADDR` (through `SCRATCH_B`).
     fn shadow_stack_push(&mut self, index: u32, rip: u64) {
+        let outer = self.c.enter_role(Role::ShadowStack);
         self.c
             .local_get(CPU)
             .mem(op::I32_LOAD8_U, SHADOW_STACK_ON)
             .begin_if(BLOCK_VOID);
+        let arm = self.c.count_arm("shadow stack");
         self.c.local_get(ADDR).local_set(SCRATCH_B);
         self.c
             .local_get(CPU)
@@ -7557,17 +7616,21 @@ impl<'a> Gen<'a> {
         self.leave_through_interpreter(index, rip);
         self.end();
         self.c.local_get(SCRATCH_B).local_set(ADDR);
+        self.c.resume_count(arm);
         self.end();
+        self.c.leave_role(outer);
     }
 
     /// The shadow-stack half of a near `ret` whose target is in local `VALUE`: pops the shadow
     /// stack's copy and compares, leaving a mismatch (#CP) to the interpreter like a TLB miss.
     /// Keeps `ADDR` (through `SCRATCH_B`).
     fn shadow_stack_pop(&mut self, index: u32, rip: u64) {
+        let outer = self.c.enter_role(Role::ShadowStack);
         self.c
             .local_get(CPU)
             .mem(op::I32_LOAD8_U, SHADOW_STACK_ON)
             .begin_if(BLOCK_VOID);
+        let arm = self.c.count_arm("shadow stack");
         self.c.local_get(ADDR).local_set(SCRATCH_B);
         self.c.local_get(CPU).mem(op::I64_LOAD, SSP).local_set(ADDR);
         self.tlb_probe_tagged(8, TLB_TAG_WRITE, TLB_TAG_SHADOW_STACK);
@@ -7590,12 +7653,15 @@ impl<'a> Gen<'a> {
         self.leave_through_interpreter(index, rip);
         self.end();
         self.c.local_get(SCRATCH_B).local_set(ADDR);
+        self.c.resume_count(arm);
         self.end();
+        self.c.leave_role(outer);
     }
 
     /// Runs instruction `index` again in the interpreter from scratch and leaves the block at the
     /// `rip` it sets. Only right while nothing of the instruction is committed yet.
     fn leave_through_interpreter(&mut self, index: u32, rip: u64) {
+        let arm = self.c.count_arm("slow path");
         self.materialize_flags();
         let insn = &self.insns[index as usize] as *const Insn as usize as i32;
         self.c.local_get(CPU).i32_const(insn);
@@ -7603,6 +7669,7 @@ impl<'a> Gen<'a> {
         self.c.call_import(import::EXEC, &self.addrs.calls);
         self.check_status(index, true);
         self.exit_ok(index + 1);
+        self.c.resume_count(arm);
     }
 
     /// `pop` into local `VALUE`; `rsp` moves after the load succeeded.
@@ -8702,6 +8769,7 @@ impl<'a> Gen<'a> {
     pub fn compile(&mut self, rips: &[u64], end_rip: u64) {
         let count = self.insns.len();
         self.entry_rip = rips[0];
+        self.c.count_from(None, "block entry");
         self.c
             .local_get(CPU)
             .mem(op::I32_LOAD, TLB_ACTIVE_BASE)
@@ -8731,6 +8799,7 @@ impl<'a> Gen<'a> {
             if self.plan.joins[index] {
                 self.enter_join(index);
             }
+            self.c.count_from(Some(index), "");
             self.last = index + 1 == count;
             let terminal = ends_block(&self.insns[index]);
             let clobbering_before = self.vector_clobbering_calls;
@@ -9043,8 +9112,17 @@ pub(crate) fn compile_block(
     link_cells: u32,
 ) -> CompiledBlock {
     let mut generator = Gen::new(addrs, insns, link_cells, link_cells_for(insns));
+    #[cfg(jit_profile)]
+    {
+        generator.c.recorder.profile = Some(super::profile::BlockProfile::for_block(insns, rips));
+    }
     generator.compile(rips, end_rip);
     CompiledBlock {
+        #[cfg(jit_profile)]
+        profile: generator
+            .c
+            .recorder
+            .finish(&generator.c.bytes, super::wasm_encode::measure_operator),
         code: generator.c.bytes,
         inlined: generator.inlined,
         flag_records_skipped: generator.flag_records_skipped,

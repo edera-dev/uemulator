@@ -194,6 +194,7 @@ impl Gen<'_> {
     /// also serves paths taken only sometimes. Leaves the host flags alone; clobbers
     /// `HOST_XMM_ZERO`.
     pub(super) fn write_back_lanes(&mut self, lanes: &LaneState) {
+        let outer = self.a.enter_role(Role::VectorMove);
         for slot in 0..VECTOR_CACHE_SLOTS {
             if lanes.is_dirty(slot) {
                 let offset = lanes.slots[slot].expect("a dirty slot holds a lane");
@@ -201,27 +202,29 @@ impl Gen<'_> {
                     .xmm_st(mem(CPU, offset), VECTOR_CACHE_FIRST + slot as u8);
             }
         }
-        if lanes.zero_unwritten == 0 {
-            return;
+        if lanes.zero_unwritten != 0 {
+            self.a.xmm_op(OPCODE_PXOR, HOST_XMM_ZERO, HOST_XMM_ZERO);
         }
-        self.a.xmm_op(OPCODE_PXOR, HOST_XMM_ZERO, HOST_XMM_ZERO);
         for lane in 0..u128::BITS as i32 {
             if lanes.zero_unwritten >> lane & 1 != 0 {
                 self.a
                     .xmm_st(mem(CPU, XMM + XMM_SIZE * lane), HOST_XMM_ZERO);
             }
         }
+        self.a.leave_role(outer);
     }
 
     /// Loads the slots of `lanes` from `Cpu`, after a call that clobbered them. Leaves the host
     /// flags alone.
     pub(super) fn reload_lanes(&mut self, lanes: &LaneState) {
+        let outer = self.a.enter_role(Role::VectorMove);
         for (slot, offset) in lanes.slots.into_iter().enumerate() {
             if let Some(offset) = offset {
                 self.a
                     .xmm_ld(VECTOR_CACHE_FIRST + slot as u8, mem(CPU, offset));
             }
         }
+        self.a.leave_role(outer);
     }
 
     /// Makes `Cpu` hold every vector lane, on the way the block goes on: the slots stay.
@@ -286,9 +289,11 @@ impl Gen<'_> {
     }
 
     fn write_back_slot(&mut self, slot: usize) {
+        let outer = self.a.enter_role(Role::VectorMove);
         let offset = self.vector_cache.lanes.slots[slot].expect("a dirty slot holds a lane");
         self.lane_store(mem(CPU, offset), VECTOR_CACHE_FIRST + slot as u8);
         self.vector_cache.lanes.dirty &= !(1 << slot);
+        self.a.leave_role(outer);
     }
 
     /// The slot of the lane at `offset`, one taken from another lane if it has none, and whether
@@ -320,11 +325,13 @@ impl Gen<'_> {
         let (slot, held) = self.claim_slot(offset);
         let register = VECTOR_CACHE_FIRST + slot as u8;
         if !held {
+            let outer = self.a.enter_role(Role::VectorMove);
             if self.vector_cache.lanes.is_zero(offset) {
                 self.lane_zero(register);
             } else {
                 self.lane_load(register, mem(CPU, offset));
             }
+            self.a.leave_role(outer);
         }
         register
     }
@@ -453,6 +460,7 @@ impl Gen<'_> {
         let exit = self.side_exits.remove(first);
         let state = exit.loop_state.expect("just found");
         self.a.bind(exit.label);
+        self.a.count_from(None, "loop entry");
         self.vector_cache = VectorCache::default();
         self.pending_flags = exit.flags;
         self.flush_flags();
@@ -477,9 +485,11 @@ impl Gen<'_> {
     /// `link_entry` for a branch back to the start that keeps `lanes` in their slots, with
     /// `icount` just paid and in `ACC`.
     fn loop_checks(&mut self, lanes: LaneState) {
+        let outer = self.a.enter_role(Role::Exit);
         let miss = self.a.label();
         self.entry_checks(miss);
         self.loop_misses.push((miss, lanes));
+        self.a.leave_role(outer);
     }
 
     /// The taken side of a branch back to the start, `exit`, once its flag record is stored: on
@@ -489,6 +499,7 @@ impl Gen<'_> {
     /// another vCPU that writes to this code sets nothing this one looks at, but takes the
     /// links into the block out, and the loop then leaves through the chain stub.
     pub(super) fn next_round(&mut self, exit: &SideExit, start: Label, lanes: &LaneState) {
+        let outer = self.a.enter_role(Role::Exit);
         self.pay_icount(exit.retired);
         self.loop_checks(exit.lanes);
         self.match_lanes(&exit.lanes, lanes);
@@ -499,11 +510,13 @@ impl Gen<'_> {
         self.count_transition(Transition::StubSamePage);
         self.a.ld(ACC, mem(CPU, ICOUNT));
         self.a.jmp_abs(self.addrs.chain);
+        self.a.leave_role(outer);
     }
 
     /// Brings the slots and `Cpu` from the state `from` to `to`, whose zero lanes are all zero in
     /// `from` too (`JoinState::fits`). Every value that has to move goes through `Cpu`.
     fn match_lanes(&mut self, from: &LaneState, to: &LaneState) {
+        let outer = self.a.enter_role(Role::VectorMove);
         let mut left = *from;
         for slot in 0..VECTOR_CACHE_SLOTS {
             // A slot `to` has as clean must be in `Cpu`: nothing after this stores it.
@@ -525,6 +538,7 @@ impl Gen<'_> {
                 }
             }
         }
+        self.a.leave_role(outer);
     }
 
     /// Panics if a slow path stores a slot that has a later value where the path branches off:
