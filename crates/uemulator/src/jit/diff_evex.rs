@@ -392,15 +392,6 @@ const FALLBACKS: &[(&str, &[u8])] = &[
         "vpbroadcastb zmm1, eax",
         &[0x62, 0xf2, 0x7d, 0x48, 0x7a, 0xc8, 0xf4],
     ),
-    // The byte and word broadcasts are EVEX.W0 only: #UD, unlike most byte and word forms.
-    (
-        "vpbroadcastb xmm1, xmm2 with W1",
-        &[0x62, 0xf2, 0xfd, 0x08, 0x78, 0xca, 0xf4],
-    ),
-    (
-        "vpbroadcastw ymm1, ymm2 with W1",
-        &[0x62, 0xf2, 0xfd, 0x28, 0x79, 0xca, 0xf4],
-    ),
 ];
 
 const ALIGNED_MOVE: &[u8] = &[

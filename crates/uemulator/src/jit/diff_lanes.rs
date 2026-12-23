@@ -24,6 +24,31 @@ fn evex_lane_forms_match_the_interpreter() {
     run_table(EVEX);
 }
 
+/// Most byte and word forms ignore EVEX.W; vpbroadcastb and vpbroadcastw have W0 only.
+#[test]
+fn byte_and_word_broadcasts_with_w1_are_undefined() {
+    use super::diff_tests::run_checked;
+    use crate::testkit::Stop;
+    const INVALID_OPCODE: u8 = 6;
+    for opcode in [0x78, 0x79] {
+        for length in [0x08, 0x28, 0x48] {
+            let code = [0x62, 0xf2, 0xfd, length, opcode, 0xca, 0xf4];
+            let result = run_checked(&code, |harness| setup(harness, 0));
+            assert!(
+                matches!(
+                    result.interpreter_stop,
+                    Stop::Fault {
+                        vector: INVALID_OPCODE,
+                        ..
+                    }
+                ),
+                "{code:02x?}: {:?}",
+                result.interpreter_stop
+            );
+        }
+    }
+}
+
 /// Every opcode of the first three maps with each prefix and W, two lengths, with and without
 /// vvvv: a form that `vector.rs` takes for too many encodings runs what must be #UD.
 #[test]
