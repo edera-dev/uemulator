@@ -23,8 +23,9 @@ set -e
 cd "$(dirname "${0}")/.." || exit 1
 
 out=target/web
-# The emulator's module, and the render worker's (guest 3D: www/render.js, www/virgl.js).
-cargo build --release -p uemulator-web -p uemulator-render-web --target wasm32-unknown-unknown
+# The emulator's module, and the render worker's (guest 3D: www/render.js, www/virgl.js), in the
+# `web` profile (Cargo.toml).
+cargo build --profile web -p uemulator-web -p uemulator-render-web --target wasm32-unknown-unknown
 # Its own target dir, as in crates/uemulator-cli/build.rs: the firmware's build.rs links a flat
 # image only for this target, and the binary is that image.
 cargo build --release -p uemulator-firmware --target x86_64-unknown-none --target-dir target/firmware
@@ -32,8 +33,8 @@ cargo build --release -p uemulator-firmware --target x86_64-unknown-none --targe
 rm -rf "$out"
 mkdir -p "$out"
 cp crates/uemulator-web/www/* "$out/"
-cp target/wasm32-unknown-unknown/release/uemulator_web.wasm "$out/"
-cp target/wasm32-unknown-unknown/release/uemulator_render_web.wasm "$out/"
+cp target/wasm32-unknown-unknown/web/uemulator_web.wasm "$out/"
+cp target/wasm32-unknown-unknown/web/uemulator_render_web.wasm "$out/"
 cp target/firmware/x86_64-unknown-none/release/uemulator-firmware "$out/uemulator-firmware.bin"
 
 cache="${UEMULATOR_HOME:-$HOME/.uemulator}/machines/${UEMULATOR_MACHINE:-alpine}/artifacts"
