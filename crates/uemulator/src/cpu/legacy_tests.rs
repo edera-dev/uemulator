@@ -1676,3 +1676,17 @@ fn a_task_switch_clears_the_local_breakpoint_enables() {
     assert_eq!(h.run(100), Stop::Halted);
     assert_eq!(h.cpu.dr[7], 0x400);
 }
+
+/// ljmp and lcall to an offset beyond the limit fault with nothing changed.
+#[test]
+fn a_real_mode_far_transfer_beyond_the_limit_changes_nothing() {
+    for opcode in [&[0x66, 0xea][..], &[0x66, 0x9a]] {
+        let mut code = opcode.to_vec();
+        code.extend([0x00, 0x00, 0x01, 0x00, 0x00, 0x20]);
+        let mut h = Harness::real(&code);
+        let before = (h.cpu.seg[SEG_CS].sel, h.cpu.seg[SEG_CS].base);
+        assert_eq!(prot_fault(&mut h), (13, Some(0)));
+        assert_eq!((h.cpu.seg[SEG_CS].sel, h.cpu.seg[SEG_CS].base), before);
+        assert_eq!(h.cpu.gpr[RSP], REAL_STACK);
+    }
+}

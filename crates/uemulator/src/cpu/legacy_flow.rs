@@ -364,6 +364,9 @@ impl Cpu {
         let size = operand_size.min(4);
         let offset = offset & mask(size);
         if !self.segments_are_protected() {
+            if offset > self.seg[SEG_CS].limit as u64 {
+                return Err(Exception::general_protection(0));
+            }
             if transfer == Transfer::Call {
                 let old_cs = self.seg[SEG_CS].sel as u64;
                 let saved = self.gpr[GPR_RSP];
@@ -379,9 +382,6 @@ impl Cpu {
                 base: (selector as u64) << 4,
                 ..old
             };
-            if offset > self.seg[SEG_CS].limit as u64 {
-                return Err(Exception::general_protection(0));
-            }
             self.rip = offset;
             return Ok(());
         }
