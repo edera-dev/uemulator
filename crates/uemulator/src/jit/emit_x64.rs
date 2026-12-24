@@ -29,13 +29,16 @@
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
 
+use super::arch::LINK_WORD_OFFSET;
 use super::blocks::{self, RegionPlan, emptied};
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
     Dst, Lower, Lowering, NarrowMultiply, Product, Src, has_segment_base,
 };
-use super::native::{CompiledBlock, LinkEntry, LinkSite, ResolveTarget};
+use super::native::{
+    CompiledBlock, LinkEntry, LinkSite, RETURN_LANDING_OFFSET, RETURN_RING_ENTRIES, ResolveTarget,
+};
 use super::probe_groups::{self, AddressKey, GuestAddress};
 use super::recorder::Role;
 use super::reloc::RelocTarget;
@@ -89,13 +92,14 @@ const RIP: i32 = offset_of!(Cpu, rip) as i32;
 const PMU_UNRETIRED: i32 =
     (offset_of!(Cpu, pmu) + offset_of!(crate::cpu::pmu::Pmu, unretired)) as i32;
 const BLOCK_EXIT_REQUESTED: i32 = offset_of!(Cpu, block_exit_requested) as i32;
-/// A link slot: `jmp rel32` to the very next instruction, until `Jit` points it at a successor
-/// block. The jump is always there and only its 32-bit displacement is rewritten, in one aligned
-/// atomic store (`ExecMem::write_word`), because another vCPU may be executing the slot while it
-/// is patched and a five-byte rewrite could be seen half done.
-pub(crate) const LINK_JMP: [u8; 5] = [0xe9, 0x00, 0x00, 0x00, 0x00];
-const LINK_JMP_OPCODE_BYTES: u64 = 1;
+/// The opcodes of a link slot: a `jmp rel32` or `js rel32` (`Gen::link_slot`) to the very next
+/// instruction, until `Jit` points it at a successor block. The jump is always there and only its
+/// 32-bit displacement is rewritten, in one aligned atomic store (`ExecMem::write_word`), because
+/// another vCPU may be executing the slot while it changes.
+pub(crate) const LINK_JMP: [u8; 1] = [0xe9];
+const LINK_JS: [u8; 2] = [0x0f, 0x80 | S];
 const LINK_WORD_ALIGN: u64 = 4;
+const RETURN_RING: i32 = offset_of!(Cpu, return_ring) as i32;
 const PREPAID_ICOUNT: i32 = offset_of!(Cpu, prepaid_icount) as i32;
 const REGION_SKIPPED: i32 = offset_of!(Cpu, region_skipped) as i32;
 const SLOW_ACCESS_INSN: i32 = offset_of!(Cpu, slow_access_insn) as i32;
@@ -551,7 +555,6 @@ const CPL: i32 = offset_of!(Cpu, cpl) as i32;
 const TASK_PRIORITY_ADDRESS: i32 = offset_of!(Cpu, task_priority_address) as i32;
 const TLB_ACTIVE_BASE: i32 = offset_of!(Cpu, tlb_active_base) as i32;
 const TLB_HOLDS_AC: i32 = offset_of!(Cpu, tlb_holds_ac_translations) as i32;
-const SHADOW_STACK_ON: i32 = offset_of!(Cpu, shadow_stack_on) as i32;
 const SSP: i32 = (offset_of!(Cpu, cet) + offset_of!(Cet, ssp)) as i32;
 /// Bytes a near call pushes on the shadow stack in 64-bit mode, the only mode compiled.
 const SHADOW_STACK_ENTRY: i32 = 8;
@@ -590,6 +593,7 @@ const TLB_SLOT_BYTES_MASK: i32 = ((TLB_ENTRIES_PER_MODE - 1) << TLB_ENTRY_SHIFT)
 const PAGE_SHIFT: u8 = 12;
 /// Sign-extends to `!0xfff` in a 64-bit `and`.
 const PAGE_MASK: i32 = !((1 << PAGE_SHIFT) - 1);
+const PAGE_OFFSET_MASK: u64 = (1 << PAGE_SHIFT) - 1;
 
 // Host register roles. RBX, RBP and R12..R15 are callee-saved on both ABIs and the prologue saves
 // them (and the Win64 callee-saved RSI/RDI too); everything else is clobbered by any helper call.
@@ -673,9 +677,9 @@ const PUSH_POP_SIZE: i32 = 8;
 const CONDITION_BELOW: u64 = 2;
 
 const NOP: u8 = 0x90;
-/// `mov r8, imm64` (REX.WB B8), the expected host page of a cross-page link (`fixed_exit`).
-const MOVABS_R8: [u8; 2] = [0x49, 0xb8];
-const MOVABS_IMMEDIATE_OFFSET: u64 = MOVABS_R8.len() as u64;
+/// `mov rax, imm64`, the expected host page of a cross-page link (`cross_page_check`).
+const MOVABS_RAX: [u8; 2] = [0x48, 0xb8];
+const MOVABS_IMMEDIATE_OFFSET: u64 = MOVABS_RAX.len() as u64;
 const CROSS_PAGE_WORD_ALIGN: u64 = 8;
 
 /// Stack frame the prologue reserves below its saved registers. The eight pushes leave rsp at
@@ -686,7 +690,7 @@ pub(crate) const FRAME: i32 = VECTOR_CACHE_SAVE_SLOT + VECTOR_CACHE_SAVE_BYTES;
 /// Offset from rsp of the 8-byte slot holding the guest address of the page the running block
 /// belongs to (`rip & !0xfff`), where aarch64 keeps it in a register (`PAGE_BASE` in `emit.rs`;
 /// every host register here has a role). The trampoline sets it from `Cpu::rip`, the chain stub
-/// from its target, a cross-page link's check (`Gen::fixed_exit`) from the page it checked, and a
+/// from its target, a cross-page link's check (`Gen::cross_page_check`) from the page it checked, and a
 /// same-page link keeps it. Above `OUT`, in the
 /// frame's spare bytes, which no callee touches.
 pub(crate) const PAGE_BASE_SLOT: i32 = 40;
@@ -1469,6 +1473,7 @@ pub(crate) struct Scratch {
     joins: Vec<Option<(Label, u32, bool, LaneState)>>,
     internal_branches: Vec<InternalBranch>,
     links: Vec<LinkSite>,
+    return_landings: Vec<(Label, u64)>,
     flag_record_needed: Vec<bool>,
 }
 
@@ -1522,8 +1527,8 @@ pub(crate) struct Gen<'a> {
     /// In the second copy of a block's body (`vector_loop`): where it starts, and the state it
     /// was generated from.
     later_rounds: Option<(Label, JoinState)>,
-    /// Failed checks between two rounds of the loop, with the lanes to store.
-    loop_misses: Vec<(Label, LaneState)>,
+    /// Where the first copy goes if it may not go on into the second, with the lanes to store.
+    loop_miss: Option<(Label, LaneState)>,
     /// The block's internal branches and joins (`blocks::RegionPlan`), set by `compile`.
     plan: RegionPlan,
     /// The label of each join, the `prepaid_insns` it starts with, whether it keeps the
@@ -1576,11 +1581,12 @@ pub(crate) struct Gen<'a> {
     /// Offset of the block's first instruction in its page; every `rip` here is such an offset
     /// (see `rip_to`).
     entry_rip: u64,
-    /// Byte offset of the body entry; the bytes before it are the link entry's checks (none
-    /// without chaining). See `emit.rs`.
-    pub body_offset: u32,
-    /// Label of the link entry's out-of-line exit, bound by `emit_slows`.
-    link_entry_miss: Option<Label>,
+    /// The landings of the near calls this block wrote to the return ring, and the return
+    /// address each continues at (`return_landing`).
+    return_landings: Vec<(Label, u64)>,
+    /// The block runs only while a shadow stack is in use, else only while none is
+    /// (`Cpu::code_tag`).
+    pub shadow_stack: bool,
     /// Patchable slots of exits to fixed addresses in the block's own page.
     pub links: Vec<LinkSite>,
     /// Where the targets of cross-page exits are mapped as the block is translated (see
@@ -1712,6 +1718,7 @@ impl<'a> Gen<'a> {
             joins: emptied(self.joins),
             internal_branches: emptied(self.internal_branches),
             links: emptied(self.links),
+            return_landings: emptied(self.return_landings),
             flag_record_needed: emptied(self.flag_record_needed),
         }
     }
@@ -1751,7 +1758,7 @@ impl<'a> Gen<'a> {
             first_join: 0,
             ends_vector_loop: false,
             later_rounds: None,
-            loop_misses: Vec::new(),
+            loop_miss: None,
             live: false,
             live_flags: 0,
             stored_flags: None,
@@ -1766,8 +1773,8 @@ impl<'a> Gen<'a> {
             prepaid_insns: 0,
             inlined: 0,
             entry_rip: 0,
-            body_offset: 0,
-            link_entry_miss: None,
+            return_landings: scratch.return_landings,
+            shadow_stack: false,
             links: scratch.links,
             resolve: &|_| None,
             ordered_memory: false,
@@ -2459,19 +2466,12 @@ impl<'a> Gen<'a> {
     }
 
     /// Ends the block by continuing at the guest address in `OPERAND` (rcx), with `retired`
-    /// instructions done. With chaining that is a jump through the chain stub, which wants the
-    /// count to include the successor's first instruction already (see
-    /// `arch_x64::chain_stub`): the block pays for its own instructions except those paid ahead
-    /// of a helper, plus that one. Without chaining it stores rip and returns to the run loop.
-    /// Clobbers the host flags, so conditional exits call it only after the branch.
+    /// instructions done. With chaining that is a jump through the chain stub. Without it stores
+    /// rip and returns to the run loop. Clobbers the host flags, so conditional exits call it only
+    /// after the branch.
     fn chain_exit(&mut self, retired: u32) {
-        self.count_transition(Transition::Indirect);
-        self.chain_exit_to(retired, None);
-    }
-
-    /// `chain_exit`; with a fixed `target` the exit also gets a link slot (`link_slot`).
-    fn chain_exit_to(&mut self, retired: u32, target: Option<u64>) {
         let outer = self.a.enter_role(Role::Exit);
+        self.count_transition(Transition::Indirect);
         self.flush_flags();
         if self.addrs.chain == 0 {
             self.a.st(mem(CPU, RIP), OPERAND, 8);
@@ -2480,28 +2480,25 @@ impl<'a> Gen<'a> {
             return;
         }
         self.write_back_current_lanes();
+        self.count_transition(Transition::StubIndirect);
+        self.forget_prepayment();
         self.pay_icount(retired);
-        if let Some(target) = target {
-            self.fixed_exit(target);
-        }
-        self.count_transition(match target {
-            None => Transition::StubIndirect,
-            Some(target) if target >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT => {
-                Transition::StubSamePage
-            }
-            Some(_) => Transition::StubCrossPage,
-        });
         self.a.jmp_abs(self.addrs.chain);
         self.a.leave_role(outer);
     }
 
-    /// Adds what the block owes when it chains after `retired` instructions to `ICOUNT_SLOT`.
-    /// Clobbers the host flags.
+    /// Pays at a chained exit for the block's instructions except those paid ahead of a helper,
+    /// plus the successor's first, which the run loop would have charged. Leaves the host's SF
+    /// set if the guest may go on without the run loop (`ICOUNT_SLOT`), which a link tests
+    /// (`link_slot`): only moves, `lea` and jumps between the two.
     fn pay_icount(&mut self, retired: u32) {
         let owed = retired - self.prepaid_insns;
         self.a.alu_mi(ADD, mem(RSP, ICOUNT_SLOT), owed as i32);
+    }
+
+    /// The next block's own accounting must not subtract this block's prepayment.
+    fn forget_prepayment(&mut self) {
         if self.prepaid_insns > 0 {
-            // The next block's own accounting must not subtract this block's prepayment.
             self.a.st_imm(mem(CPU, PREPAID_ICOUNT), 0);
         }
     }
@@ -2531,112 +2528,219 @@ impl<'a> Gen<'a> {
         ));
     }
 
-    /// The slot in front of the `jmp chain` of an exit to the fixed guest address `target` (in
-    /// rcx, `icount` paid). Within the block's page it is the slot alone. For another page it sits
-    /// behind an inline check that the target's page still maps to the host page `resolve` found
-    /// at translation, which also sets the page base for the successor; see `emit.rs`
-    /// (`Gen::fixed_exit`) and `arch_a64::cross_page_check` for why. Inline here: x86 code is
-    /// compact, and a call that does not return would unbalance the return predictor. rdx, rsi
-    /// and r8 are free at an exit, as for the chain stub.
-    fn fixed_exit(&mut self, target: u64) {
-        if target >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
-            self.link_slot(target, None, None);
-            return;
-        }
+    /// Ends the block by continuing at the fixed page offset `target`, with `retired` instructions
+    /// done, through a link slot in front of the chain stub's sequence. Within the block's page
+    /// it is the slot alone; for another page see `cross_page_check`.
+    ///
+    /// A flag record still pending is stored behind a first slot, for successors that overwrite
+    /// the flags unread (`LinkSite::flags_unstored`).
+    fn chain_to(&mut self, target: u64, retired: u32) {
+        let outer = self.a.enter_role(Role::Exit);
         if self.addrs.chain == 0 {
+            self.flush_flags();
+            self.set_rip(target);
+            self.exit_ok(retired);
+            self.a.leave_role(outer);
             return;
         }
+        self.write_back_current_lanes();
+        self.forget_prepayment();
+        if target >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
+            // A forward link within the page cannot close a cycle.
+            let entry = if target > self.entry_rip {
+                LinkEntry::Body
+            } else {
+                LinkEntry::Checked
+            };
+            self.pay_icount(retired);
+            let mut flags_unstored = None;
+            if let Some(pending) = self.pending_flags {
+                self.link_slot(target, None, entry);
+                flags_unstored = self.links.pop().map(|site| site.code_offset);
+                self.a.count_from(None, "exit storing flags");
+                self.flush_flags();
+                if pending.flush_clobbers_host_flags() && entry == LinkEntry::Checked {
+                    // The link goes by the SF of `pay_icount`.
+                    self.a.alu_mi(CMP, mem(RSP, ICOUNT_SLOT), 0);
+                }
+            }
+            self.link_slot(target, None, entry);
+            if let Some(site) = self.links.last_mut() {
+                site.flags_unstored = flags_unstored;
+            }
+            self.rip_to(OPERAND, target);
+            self.count_transition(Transition::StubSamePage);
+        } else {
+            self.flush_flags();
+            let page = SCRATCH_A;
+            self.rip_to(page, target & !PAGE_OFFSET_MASK);
+            self.cross_page_check(target, page, retired);
+            self.a
+                .lea(OPERAND, mem(page, (target & PAGE_OFFSET_MASK) as i32));
+            self.count_transition(Transition::StubCrossPage);
+        }
+        self.a.jmp_abs(self.addrs.chain);
+        self.a.leave_role(outer);
+    }
+
+    /// Pays for `retired` instructions and goes to `target`, in the guest page whose address is
+    /// in `page`, by a link slot that is reached only while the exec TLB maps that page to the
+    /// host page `resolve` found at translation; sets the page base for the successor there. Falls
+    /// through otherwise. See `emit.rs` (`Gen::fixed_exit`) and `arch_a64::cross_page_check` for
+    /// why. Inline here: x86 code is compact, and a call that does not return would unbalance
+    /// the return predictor. Keeps `page`.
+    fn cross_page_check(&mut self, target: u64, page: u8, retired: u32) {
         let resolved = (self.resolve)(target);
-        let (entry, page, expected) = (RDX, RSI, R8);
-        let elsewhere = self.a.label();
-        // `mov r8, imm64` with the immediate 8-byte aligned, so `Jit::link_unresolved` can
+        let (entry, expected) = (ADDR, ACC);
+        let (elsewhere, done) = (self.a.label(), self.a.label());
+        self.a.mov_rr(entry, page, false);
+        self.a.shift_ri(SHR, entry, TLB_SLOT_SHIFT, false);
+        self.a.alu_ri(AND, entry, TLB_SLOT_BYTES_MASK, false);
+        self.a
+            .cmp_mr(mem_idx(TLB_BASE, entry, 0, TLB_TAG_EXEC), page);
+        self.a.jcc(NE, elsewhere);
+        // `mov rax, imm64` with the immediate 8-byte aligned, so `Jit::link_unresolved` can
         // replace it with one atomic store while another vCPU runs past it.
         while !(self.a.here() + MOVABS_IMMEDIATE_OFFSET).is_multiple_of(CROSS_PAGE_WORD_ALIGN) {
             self.a.code.push(NOP);
         }
         let word_offset = (self.a.here() - self.a.base()) as u32 + MOVABS_IMMEDIATE_OFFSET as u32;
-        self.a.code.extend_from_slice(&MOVABS_R8);
+        self.a.code.extend_from_slice(&MOVABS_RAX);
         self.a.code.extend_from_slice(
             &resolved
                 .map_or(0, |resolved| resolved.host_page)
                 .to_le_bytes(),
         );
-        self.a.mov_rr(entry, OPERAND, true);
-        self.a.shift_ri(SHR, entry, TLB_SLOT_SHIFT, true);
-        self.a.alu_ri(AND, entry, TLB_SLOT_BYTES_MASK, true);
-        self.a.alu_rr(ADD, entry, TLB_BASE, true);
-        self.a.mov_rr(page, OPERAND, true);
-        self.a.alu_ri(AND, page, PAGE_MASK, true);
-        self.a.cmp_mr(mem(entry, TLB_TAG_EXEC), page);
-        self.a.jcc(NE, elsewhere);
-        self.a.ld(entry, mem(entry, TLB_ADDEND_EXEC));
-        self.a.alu_rr(ADD, entry, page, true);
-        self.a.alu_rr(CMP, entry, expected, true);
+        // The host page less the addend is the guest's page, if it is still that host page.
+        self.a
+            .alu_rm(SUB, expected, mem_idx(TLB_BASE, entry, 0, TLB_ADDEND_EXEC));
+        self.a.alu_rr(CMP, expected, page, true);
         self.a.jcc(NE, elsewhere);
         self.a.st(mem(RSP, PAGE_BASE_SLOT), page, 8);
-        self.link_slot(target, resolved.map(|resolved| resolved.phys_page), None);
+        self.pay_icount(retired);
+        self.link_slot(
+            target,
+            resolved.map(|resolved| resolved.phys_page),
+            LinkEntry::Checked,
+        );
         if let Some(link) = self.links.last_mut() {
             link.word_offset = Some(word_offset);
         }
+        self.a.jmp(done);
         self.a.bind(elsewhere);
+        self.pay_icount(retired);
+        self.a.bind(done);
     }
 
-    /// Emits the `jmp rel32` that `Jit::translate` points at the block for `target_rip` once it
-    /// exists, when `target_rip` is in this block's page; see `emit.rs`. It sits right before the
-    /// `jmp chain`, so while it is unpatched (a jump to the next instruction) the stub path runs.
+    /// Emits the jump that `Jit::translate` points at the block for `target_rip` once it
+    /// exists; see `emit.rs`. What follows it goes to the chain stub, which therefore runs while
+    /// the slot is unpatched (a jump to the next instruction). It comes right after `pay_icount`
+    /// and is a `js`, not taken once the deadline has passed or the block was asked to leave:
+    /// the stub then finds the same and returns to the run loop. An `entry` of `Body`, for a link
+    /// that cannot close a cycle, is a `jmp` that asks nothing.
     /// The displacement is padded to a 4-byte boundary so one store replaces it.
-    /// `entry` is where it lands in that block, None for past or at its checks as the target
-    /// allows.
-    fn link_slot(&mut self, target_rip: u64, phys_page: Option<u64>, entry: Option<LinkEntry>) {
-        if self.addrs.chain == 0 {
-            return;
-        }
-        while !(self.a.here() + LINK_JMP_OPCODE_BYTES).is_multiple_of(LINK_WORD_ALIGN) {
+    fn link_slot(&mut self, target_rip: u64, phys_page: Option<u64>, entry: LinkEntry) {
+        let opcode = match entry {
+            LinkEntry::Body => &LINK_JMP[..],
+            _ => &LINK_JS[..],
+        };
+        while !(self.a.here() + opcode.len() as u64).is_multiple_of(LINK_WORD_ALIGN) {
             self.a.code.push(NOP);
         }
+        self.a.code.extend_from_slice(opcode);
         self.links.push(LinkSite {
-            code_offset: (self.a.here() - self.a.base()) as u32,
+            // `Jit` finds the displacement one byte into the slot, as in the `jmp`.
+            code_offset: (self.a.here() - self.a.base()) as u32 - LINK_WORD_OFFSET as u32,
             target_rip,
             word_offset: None,
             phys_page,
-            // Only a same-page target the slot names by offset (a landing passes its page,
-            // and an unresolved cross-page target has none yet but another page).
-            entry: entry.unwrap_or(
-                if phys_page.is_none()
-                    && target_rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT
-                    && target_rip > self.entry_rip
-                {
-                    LinkEntry::Body
-                } else {
-                    LinkEntry::Checked
-                },
-            ),
+            entry,
             flags_unstored: None,
         });
-        self.a.code.extend_from_slice(&LINK_JMP);
+        self.a
+            .code
+            .extend_from_slice(&[0; LINK_WORD_ALIGN as usize]);
     }
 
-    /// The checks `chain_stub` does before it jumps into a block, for a block reached by a direct
-    /// link: see `emit.rs`.
-    fn link_entry(&mut self) {
+    /// The return-ring entry (`native::ReturnRings`) for the return address `offset` bytes from
+    /// guest rsp: one per stack slot. Clobbers `ADDR` and `SCRATCH_A`, which the operand uses.
+    fn return_entry(&mut self, offset: i32) -> Mem {
+        const SLOTS: i32 = (RETURN_RING_ENTRIES as i32 - 1) * PUSH_POP_SIZE;
+        const ENTRY_PER_SLOT_LOG2: u8 = 1;
+        let rsp = self.guest_register(GUEST_RSP, ADDR);
+        if offset == 0 {
+            self.a.mov_rr(ADDR, rsp, false);
+        } else {
+            self.a.lea(ADDR, mem(rsp, offset));
+        }
+        self.a.alu_ri(AND, ADDR, SLOTS, false);
+        self.a.ld(SCRATCH_A, mem(CPU, RETURN_RING));
+        mem_idx(SCRATCH_A, ADDR, ENTRY_PER_SLOT_LOG2, 0)
+    }
+
+    /// Notes (`VALUE`, the return address just pushed; a landing that continues there) in the
+    /// return ring for the near call just lowered, after its pushes and the write of rsp: a call
+    /// that faulted, or that the interpreter ran again, never gets here. Keeps `OPERAND`.
+    fn push_return(&mut self, next_rip: u64) {
+        if self.addrs.chain == 0 {
+            return;
+        }
         let outer = self.a.enter_role(Role::Exit);
-        let miss = self.a.label();
-        self.entry_checks(miss);
-        self.link_entry_miss = Some(miss);
+        let landing = self.a.label();
+        self.return_landings.push((landing, next_rip));
+        let entry = self.return_entry(0);
+        self.a.st(entry, VALUE, 8);
+        self.a.lea_label(ACC, landing);
+        self.a.st(entry.plus(RETURN_LANDING_OFFSET), ACC, 8);
         self.a.leave_role(outer);
     }
 
-    /// To `miss` if the deadline has passed or the block was asked to leave.
-    fn entry_checks(&mut self, miss: Label) {
-        self.a.alu_mi(CMP, mem(RSP, ICOUNT_SLOT), 0);
-        self.a.jcc(NS, miss);
+    /// Ends the block at a near ret, `OPERAND` = the popped rip and rsp past it: enters the
+    /// landing of that place's return-ring entry if it was made for this rip, else the chain
+    /// stub. The landing goes by the flags of `pay_icount`.
+    fn return_exit(&mut self, retired: u32) {
+        if self.addrs.chain == 0 {
+            self.chain_exit(retired);
+            return;
+        }
+        let outer = self.a.enter_role(Role::Exit);
+        self.flush_flags();
+        self.write_back_current_lanes();
+        self.count_transition(Transition::Indirect);
+        self.forget_prepayment();
+        let miss = self.a.label();
+        let entry = self.return_entry(-PUSH_POP_SIZE);
+        self.a.cmp_mr(entry, OPERAND);
+        self.a.jcc(NE, miss);
+        self.count_transition(Transition::ReturnStackHit);
+        self.pay_icount(retired);
+        self.a.jmp_mem(entry.plus(RETURN_LANDING_OFFSET));
+        self.a.bind(miss);
+        self.count_transition(Transition::StubIndirect);
+        self.pay_icount(retired);
+        self.a.jmp_abs(self.addrs.chain);
+        self.a.leave_role(outer);
     }
 
-    /// `chain_exit` to a fixed guest address.
-    fn chain_to(&mut self, rip: u64, retired: u32) {
+    /// Where a ret that matched this block's call lands, `OPERAND` = `next_rip` as the ret popped
+    /// it, the page base still the ret's block's and the flags `pay_icount`'s.
+    ///
+    /// A continuation in this block's page needs no look at the TLB: the call ran in that page at
+    /// this linear address, at this privilege, and nothing has dropped the translation since, or
+    /// the entry would be gone (`native::ReturnRings`). For another page (a call that ends its
+    /// page) nothing says it was ever executable, and the chain stub finds out.
+    fn return_landing(&mut self, next_rip: u64) {
         let outer = self.a.enter_role(Role::Exit);
-        self.rip_to(OPERAND, rip);
-        self.chain_exit_to(retired, Some(rip));
+        if next_rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
+            self.a.lea(
+                SCRATCH_A,
+                mem(OPERAND, -((next_rip & PAGE_OFFSET_MASK) as i32)),
+            );
+            self.a.st(mem(RSP, PAGE_BASE_SLOT), SCRATCH_A, 8);
+            self.link_slot(next_rip, None, LinkEntry::Checked);
+            self.count_transition(Transition::StubSamePage);
+        }
+        self.a.jmp_abs(self.addrs.chain);
         self.a.leave_role(outer);
     }
 
@@ -3736,29 +3840,25 @@ impl<'a> Gen<'a> {
         self.a.bind(resume);
     }
 
-    /// CET: with a shadow stack in use, pushes the return address `return_rip` on it too. The
-    /// run-time test of `Cpu::shadow_stack_on`, the shadow-stack TLB tag and the whole-instruction
-    /// fallback are explained at `shadow_stack_push` in `emit.rs`. Emit after the ordinary push's
-    /// store and before rsp is written.
-    fn shadow_stack_push(&mut self, return_rip: u64, insn_index: u32, rip: u64) {
+    /// CET: in a block for code with a shadow stack (`shadow_stack`; otherwise nothing), pushes
+    /// the return address in `VALUE` on it too. The shadow-stack TLB tag and the
+    /// whole-instruction fallback are explained at `shadow_stack_push` in `emit.rs`. Emit after
+    /// the ordinary push's store and before rsp is written.
+    fn shadow_stack_push(&mut self, insn_index: u32, rip: u64) {
+        if !self.shadow_stack {
+            return;
+        }
         let outer = self.a.enter_role(Role::ShadowStack);
-        let skip = self.a.label();
         let fallback = self.exec_and_leave(insn_index, rip);
-        self.a.cmp_m8_imm(mem(CPU, SHADOW_STACK_ON), 0);
-        self.a.jcc(E, skip);
-        let arm = self.a.count_arm("shadow stack");
-        self.shadow_stack_entry(return_rip, fallback);
+        self.shadow_stack_entry(fallback);
         self.a.st(mem(CPU, SSP), ADDR, 8);
-        self.a.bind(skip);
-        self.a.resume_count(arm);
         self.a.leave_role(outer);
         self.live = false;
     }
 
-    /// Stores `return_rip` in the shadow-stack entry below SSP, and leaves SSP alone. The entry's
-    /// address goes to `ADDR`, the return address to `VALUE`.
-    fn shadow_stack_entry(&mut self, return_rip: u64, fallback: Label) {
-        self.rip_to(VALUE, return_rip);
+    /// Stores the return address in `VALUE` in the shadow-stack entry below SSP, and leaves SSP
+    /// alone. The entry's address goes to `ADDR`.
+    fn shadow_stack_entry(&mut self, fallback: Label) {
         self.a.ld(ADDR, mem(CPU, SSP));
         self.a.lea(ADDR, mem(ADDR, -SHADOW_STACK_ENTRY));
         let entry = self.tlb_probe_tagged(
@@ -3775,42 +3875,37 @@ impl<'a> Gen<'a> {
     /// Both pushes of a near call that read its target from memory, whose operand the return
     /// address may go over (`call [rsp - 8]`; see `push_past_operand` in `emit.rs`). The
     /// interpreter starts the call again when a probe misses, so both come before either store.
-    /// Leaves rsp alone, and keeps `OPERAND`.
+    /// Leaves rsp alone, keeps `OPERAND` and puts the return address in `VALUE`.
     fn push_past_operand(&mut self, return_rip: u64, insn_index: u32, rip: u64) {
         /// The host address of the ordinary slot, which no probe touches.
         const SLOT: u8 = ACC;
         let fallback = self.exec_and_leave(insn_index, rip);
         let slot = Self::register_address(GUEST_RSP, -PUSH_POP_SIZE);
         let host = self.probe_operand(slot, PUSH_POP_SIZE as u8, TLB_TAG_WRITE, fallback);
-        let outer = self.a.enter_role(Role::ShadowStack);
-        let (plain, done) = (self.a.label(), self.a.label());
-        self.a.cmp_m8_imm(mem(CPU, SHADOW_STACK_ON), 0);
-        self.a.jcc(E, plain);
-        let arm = self.a.count_arm("shadow stack");
-        self.a.lea(SLOT, host);
-        self.shadow_stack_entry(return_rip, fallback);
-        self.a.st(mem(SLOT, 0), VALUE, PUSH_POP_SIZE as u8);
-        self.a.st(mem(CPU, SSP), ADDR, 8);
-        self.a.jmp(done);
-        self.a.resume_count(arm);
-        self.a.leave_role(outer);
-        self.a.bind(plain);
-        self.rip_to(VALUE, return_rip);
-        self.a.st(host, VALUE, PUSH_POP_SIZE as u8);
-        self.a.bind(done);
+        if self.shadow_stack {
+            let outer = self.a.enter_role(Role::ShadowStack);
+            self.a.lea(SLOT, host);
+            self.rip_to(VALUE, return_rip);
+            self.shadow_stack_entry(fallback);
+            self.a.st(mem(SLOT, 0), VALUE, PUSH_POP_SIZE as u8);
+            self.a.st(mem(CPU, SSP), ADDR, 8);
+            self.a.leave_role(outer);
+        } else {
+            self.rip_to(VALUE, return_rip);
+            self.a.st(host, VALUE, PUSH_POP_SIZE as u8);
+        }
         self.live = false;
     }
 
-    /// The shadow-stack half of a near `ret` whose target is in `VALUE`: pops the shadow stack's
-    /// copy and compares, leaving a mismatch (#CP) to the interpreter like a TLB miss. Keeps
-    /// `VALUE`.
+    /// The shadow-stack half of a near `ret` whose target is in `OPERAND`: pops the shadow
+    /// stack's copy and compares, leaving a mismatch (#CP) to the interpreter like a TLB miss.
+    /// Keeps `OPERAND`.
     fn shadow_stack_pop(&mut self, insn_index: u32, rip: u64) {
+        if !self.shadow_stack {
+            return;
+        }
         let outer = self.a.enter_role(Role::ShadowStack);
-        let skip = self.a.label();
         let fallback = self.exec_and_leave(insn_index, rip);
-        self.a.cmp_m8_imm(mem(CPU, SHADOW_STACK_ON), 0);
-        self.a.jcc(E, skip);
-        let arm = self.a.count_arm("shadow stack");
         self.a.ld(ADDR, mem(CPU, SSP));
         let entry = self.tlb_probe_tagged(
             LinearAddress::COMPUTED,
@@ -3821,12 +3916,10 @@ impl<'a> Gen<'a> {
         );
         self.a.ld(ADDEND, entry.plus(TLB_ADDEND));
         self.a.ld(SCRATCH_C, mem_idx(ADDR, ADDEND, 0, 0));
-        self.a.alu_rr(CMP, SCRATCH_C, VALUE, true);
+        self.a.alu_rr(CMP, SCRATCH_C, OPERAND, true);
         self.a.jcc(NE, fallback);
         self.a.lea(ADDR, mem(ADDR, SHADOW_STACK_ENTRY));
         self.a.st(mem(CPU, SSP), ADDR, 8);
-        self.a.bind(skip);
-        self.a.resume_count(arm);
         self.a.leave_role(outer);
         self.live = false;
     }
@@ -3932,18 +4025,13 @@ impl<'a> Gen<'a> {
         self.smc = smc;
         // The block's own exits stored whatever was pending at its end.
         self.pending_flags = None;
-        let loop_misses = core::mem::take(&mut self.loop_misses);
-        let entry_miss = self.link_entry_miss.take();
-        let entry_miss = entry_miss.map(|miss| (miss, LaneState::default()));
-        for (miss, lanes) in loop_misses.into_iter().chain(entry_miss) {
-            // Give back the pre-charge and return to the run loop at this block's first
-            // instruction, as the stub's miss path does.
+        if let Some((miss, lanes)) = self.loop_miss.take() {
+            // The chain stub finds the deadline passed too and leaves.
             self.a.bind(miss);
-            self.a.count_from(None, "link entry miss");
+            self.a.count_from(None, "loop entry miss");
             self.write_back_lanes(&lanes);
-            self.a.alu_mi(SUB, mem(RSP, ICOUNT_SLOT), 1);
-            self.set_rip(self.entry_rip);
-            self.exit_ok(1);
+            self.rip_to(OPERAND, self.entry_rip);
+            self.a.jmp_abs(self.addrs.chain);
         }
         for (entry, resume) in core::mem::take(&mut self.float_gates) {
             self.a.bind(entry);
@@ -3955,6 +4043,13 @@ impl<'a> Gen<'a> {
             self.a.load_flags_byte(mem(CPU, EFLAGS));
             self.a.jmp(resume);
         }
+        let mut return_landings = core::mem::take(&mut self.return_landings);
+        for (landing, next_rip) in return_landings.drain(..) {
+            self.a.bind(landing);
+            self.a.count_from(None, "return landing");
+            self.return_landing(next_rip);
+        }
+        self.return_landings = return_landings;
         let mut stack_fallbacks = core::mem::take(&mut self.stack_fallbacks);
         for fallback in stack_fallbacks.drain(..) {
             self.stack_fallback(fallback);
@@ -7558,9 +7653,10 @@ impl<'a> Gen<'a> {
                         } else {
                             self.rip_to(VALUE, next);
                             self.store_return_address(insn_index, rip);
-                            self.shadow_stack_push(next, insn_index, rip);
+                            self.shadow_stack_push(insn_index, rip);
                         }
                         self.move_rsp(-PUSH_POP_SIZE);
+                        self.push_return(next);
                         self.chain_exit(retired);
                         self.inlined += 1;
                         return true;
@@ -7799,9 +7895,12 @@ impl<'a> Gen<'a> {
                 self.store_return_address(insn_index, rip);
                 // `call` to the next instruction (getting rip) leaves the shadow stack alone.
                 if insn.imm != 0 {
-                    self.shadow_stack_push(next, insn_index, rip);
+                    self.shadow_stack_push(insn_index, rip);
                 }
                 self.move_rsp(-PUSH_POP_SIZE);
+                if insn.imm != 0 {
+                    self.push_return(next);
+                }
                 let target = next.wrapping_add(insn.imm as u64);
                 self.count_exit(ExitSource::Call, next, target);
                 self.chain_to(target, retired);
@@ -7811,11 +7910,10 @@ impl<'a> Gen<'a> {
             // ret
             0xc3 => {
                 let slot = Self::register_address(GUEST_RSP, 0);
-                self.stack_load(slot, VALUE, insn_index, rip);
+                self.stack_load(slot, OPERAND, insn_index, rip);
                 self.shadow_stack_pop(insn_index, rip);
                 self.move_rsp(PUSH_POP_SIZE);
-                self.a.mov_rr(OPERAND, VALUE, true);
-                self.chain_exit(retired);
+                self.return_exit(retired);
                 self.inlined += 1;
                 return true;
             }
@@ -10786,11 +10884,6 @@ impl<'a> Gen<'a> {
         self.rips.extend_from_slice(rips);
         self.joins.resize(2 * count, None);
         self.a.expect_instructions(count);
-        self.a.count_from(None, "link entry");
-        if self.addrs.chain != 0 {
-            self.link_entry();
-        }
-        self.body_offset = (self.a.here() - self.a.base()) as u32;
         self.compile_body(rips, end_rip);
         self.vector_loop(rips, end_rip);
         self.emit_slows();
@@ -11117,14 +11210,19 @@ mod tests {
             for _ in 0..padding {
                 generator.a.code.push(0x90);
             }
-            generator.link_slot(0x10, None, None);
-            let site = generator.links[0].code_offset as u64;
-            assert_eq!(
-                (memory.base() + padding + site + 1) % 4,
-                0,
-                "padding {padding}"
-            );
-            assert_eq!(&generator.a.code[site as usize..][..5], LINK_JMP);
+            generator.link_slot(0x10, None, LinkEntry::Body);
+            generator.link_slot(0x10, None, LinkEntry::Checked);
+            for (link, opcode) in generator.links.iter().zip([&LINK_JMP[..], &LINK_JS[..]]) {
+                let displacement = link.code_offset as usize + LINK_WORD_OFFSET;
+                assert_eq!(
+                    (memory.base() + padding + displacement as u64) % 4,
+                    0,
+                    "padding {padding}"
+                );
+                let code = &generator.a.code;
+                assert_eq!(&code[displacement - opcode.len()..displacement], opcode);
+                assert_eq!(code[displacement..displacement + 4], [0; 4]);
+            }
         }
     }
 

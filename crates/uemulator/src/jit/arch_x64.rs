@@ -485,48 +485,44 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     const TLB_ADDEND_EXEC: i32 = (TLB_EXEC_OFFSET + offset_of!(TlbEntry, addend)) as i32;
     // `jump_cache_hash` in `native.rs`: rip ^ (rip >> bits), masked.
     const JUMP_HASH_FOLD_SHIFT: u8 = JUMP_CACHE_BITS as u8;
-    let (entry, page, phys, slot, key) = (RDX, RSI, RDX, RSI, R8);
+    // Caller-saved scratch the blocks keep nothing in.
+    let (entry, page, phys, slot, block, valid) = (RDX, RSI, RDX, RSI, R8, R9);
     let (miss, other_block) = (a.label(), a.label());
     let start = a.here();
     a.alu_mi(CMP, mem(RSP, ICOUNT_SLOT), 0);
     a.jcc(NS, miss);
-    a.mov_rr(entry, CHAIN_RIP, true);
-    a.shift_ri(SHR, entry, TLB_SLOT_SHIFT, true);
-    a.alu_ri(AND, entry, TLB_SLOT_BYTES_MASK, true);
-    a.alu_rr(ADD, entry, TLB_BASE, true);
     a.mov_rr(page, CHAIN_RIP, true);
     a.alu_ri(AND, page, PAGE_BASE_MASK, true);
     // The successor is entered with its own page as the page base. Stored before the checks (a
     // miss leaves the block anyway, and the next entry sets it again).
     a.st(mem(RSP, PAGE_BASE_SLOT), page, 8);
-    a.cmp_mr(mem(entry, TLB_TAG_EXEC), page);
+    a.mov_rr(entry, CHAIN_RIP, false);
+    a.shift_ri(SHR, entry, TLB_SLOT_SHIFT, false);
+    a.alu_ri(AND, entry, TLB_SLOT_BYTES_MASK, false);
+    a.cmp_mr(mem_idx(TLB_BASE, entry, 0, TLB_TAG_EXEC), page);
     a.jcc(NE, miss);
     // phys = rip + addend - ram_base, with the vCPU's code tag ORed in (`Cpu::chain_phys_bias`)
-    a.ld(phys, mem(entry, TLB_ADDEND_EXEC));
+    a.ld(phys, mem_idx(TLB_BASE, entry, 0, TLB_ADDEND_EXEC));
     a.alu_rr(ADD, phys, CHAIN_RIP, true);
-    a.ld(key, mem(CPU, offset_of!(Cpu, chain_phys_bias) as i32));
-    a.alu_rr(SUB, phys, key, true);
+    a.alu_rm(SUB, phys, mem(CPU, offset_of!(Cpu, chain_phys_bias) as i32));
     a.mov_rr(slot, CHAIN_RIP, true);
     a.shift_ri(SHR, slot, JUMP_HASH_FOLD_SHIFT, true);
-    a.alu_rr(XOR, slot, CHAIN_RIP, true);
+    a.alu_rr(XOR, slot, CHAIN_RIP, false);
     a.alu_ri(AND, slot, jump_cache_mask() as i32, false);
-    a.shift_ri(SHL, slot, JUMP_ENTRY_SHIFT as u8, true);
-    a.ld(key, mem(RSP, JUMP_CACHE_SLOT));
-    a.alu_rr(ADD, slot, key, true);
+    a.shift_ri(SHL, slot, JUMP_ENTRY_SHIFT as u8, false);
+    a.alu_rm(ADD, slot, mem(RSP, JUMP_CACHE_SLOT));
     a.cmp_mr(mem(slot, 0), CHAIN_RIP);
     a.jcc(NE, miss);
     a.cmp_mr(mem(slot, JUMP_ENTRY_PHYS_OFFSET as i32), phys);
     a.jcc(NE, other_block);
-    a.ld(key, mem(slot, JUMP_ENTRY_CODE_OFFSET as i32));
-    a.test_rr(key, key, true);
-    a.jcc(E, miss);
-    // The slot may name a block whose page was written since (`Jit::valid`).
-    a.ld(R9, mem(slot, JUMP_ENTRY_BLOCK_OFFSET as i32));
-    a.alu_rm(ADD, R9, mem(RSP, VALID_SLOT));
-    a.cmp_m8_imm(mem(R9, 0), 0);
+    // The slot may name a block whose page was written since (`Jit::valid`). An empty slot has a
+    // physical address no guest page has, so it never gets here.
+    a.ld(block, mem(slot, JUMP_ENTRY_BLOCK_OFFSET as i32));
+    a.ld(valid, mem(RSP, VALID_SLOT));
+    a.cmp_m8_imm(mem_idx(valid, block, 0, 0), 0);
     a.jcc(E, miss);
     count_transition(a, Transition::StubHit);
-    a.jmp_reg(key);
+    a.jmp_mem(mem(slot, JUMP_ENTRY_CODE_OFFSET as i32));
     a.bind(miss);
     count_transition(a, Transition::StubMiss);
     a.alu_mi(SUB, mem(RSP, ICOUNT_SLOT), 1);
@@ -670,7 +666,7 @@ pub(crate) fn compile_block(
     end_rip: u64,
     ordered: bool,
     _exclusive_loops: bool,
-    _shadow_stack: bool,
+    shadow_stack: bool,
     host_float: bool,
     resolve: ResolveTarget,
     scratch: &mut Scratch,
@@ -678,6 +674,7 @@ pub(crate) fn compile_block(
     let mut generator = Gen::reusing(addr, addrs, insns, core::mem::take(scratch));
     generator.ordered_memory = ordered;
     generator.host_float = host_float;
+    generator.shadow_stack = shadow_stack;
     generator.resolve = resolve;
     #[cfg(jit_profile)]
     {
@@ -692,7 +689,7 @@ pub(crate) fn compile_block(
             .finish(&generator.a.code, host_instruction_length),
         code: core::mem::take(&mut generator.a.code),
         inlined: generator.inlined,
-        body_offset: generator.body_offset,
+        body_offset: 0,
         links: core::mem::take(&mut generator.links),
         flag_records_skipped: generator.flag_records_skipped,
         relocs: core::mem::take(&mut generator.a.relocs),
@@ -712,7 +709,8 @@ fn host_instruction_length(code: &[u8]) -> Option<(usize, bool)> {
 }
 
 const JMP_REL32_BYTES: i64 = 5;
-/// A link slot is `jmp rel32` (`emit_x64::LINK_JMP`); only the displacement after the opcode is
+/// A link slot is a `jmp rel32` or `js rel32` (`emit_x64::Gen::link_slot`), taken to begin one byte
+/// before its displacement; only the displacement is
 /// rewritten, as one aligned 32-bit store.
 pub(crate) const LINK_WORD_OFFSET: usize = 1;
 
@@ -860,6 +858,7 @@ mod tests {
     #[test]
     fn the_patched_word_is_the_displacement_after_the_opcode_byte() {
         assert_eq!(LINK_WORD_OFFSET, 1);
+        assert_eq!(super::super::emit_x64::LINK_JMP.len(), LINK_WORD_OFFSET);
         assert_eq!(
             super::super::emit_x64::LINK_JMP[0],
             JMP_REL32_OPCODE_FOR_TEST

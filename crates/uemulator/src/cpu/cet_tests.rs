@@ -391,6 +391,44 @@ mod near_transfers {
         assert_eq!(h.read_u64(SHADOW_TOP - 8), CODE_BASE + 2);
     }
 
+    /// The push of `call [rsp - 8]` overwrites the operand, and a JIT finds out only after it that
+    /// the shadow stack is not in the TLB and hands the call to the interpreter: it must not go by
+    /// the overwritten operand, nor leave the call in the return ring. The call that finds the
+    /// page cached is there.
+    #[test]
+    fn a_call_through_its_own_return_slot_survives_a_shadow_stack_miss() {
+        // call qword ptr [rsp - 8]; add eax, 1; hlt; f: add eax, 5; ret
+        const CALL_THROUGH_THE_PUSH: &[u8] = &[
+            0xff, 0x54, 0x24, 0xf8, 0x83, 0xc0, 0x01, 0xf4, 0x83, 0xc0, 0x05, 0xc3,
+        ];
+        const RETURN_ADDRESS: u64 = CODE_BASE + 4;
+        const CALLEE: u64 = CODE_BASE + 8;
+        for jit in [false, true] {
+            let mut h = kernel_shadow_stack(CALL_THROUGH_THE_PUSH);
+            if jit && !h.enable_jit() {
+                return;
+            }
+            let stack = h.cpu.gpr[GPR_RSP];
+            for shadow_stack_cached in [false, true] {
+                h.write_u64(stack - 8, CALLEE);
+                h.cpu.gpr[RAX] = 0;
+                h.cpu.rip = CODE_BASE;
+                h.cpu.halted = false;
+                assert_eq!(h.run(100), Stop::Halted);
+                let case = format!("jit {jit}, shadow stack cached {shadow_stack_cached}");
+                assert_eq!(h.cpu.gpr[RAX], 6, "{case}");
+                assert_eq!(h.cpu.gpr[GPR_RSP], stack, "{case}");
+                assert_eq!(h.cpu.cet.ssp, SHADOW_TOP, "{case}");
+                assert_eq!(h.read_u64(SHADOW_TOP - 8), RETURN_ADDRESS, "{case}");
+                #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+                if let Some(jit) = &h.cpu.jit {
+                    let noted = jit.has_noted_return(RETURN_ADDRESS);
+                    assert_eq!(noted, shadow_stack_cached, "{case}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn without_cet_nothing_touches_ssp() {
         let mut h = Harness::new(CALL_THEN_STOP);

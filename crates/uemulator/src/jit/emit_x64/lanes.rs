@@ -22,9 +22,9 @@ pub(crate) const VECTOR_CACHE_SLOTS: usize = 10;
 ///   `store_lane`, `lane_destination`, `zero_vector_lanes` and the pair forms of these, or at
 ///   their `Cpu` offsets through `lane_in_memory`;
 /// - whatever leaves the block or calls Rust stores the unwritten lanes first: `call_with`,
-///   `helper`, `exit_ok`, `chain_exit_to`, `fail_exit`, the flush `compile_body` puts before an
-///   instruction that ends the block, and every out-of-line path, which carries the state of the
-///   place it branched off at;
+///   `helper`, `exit_ok`, `chain_exit`, `chain_to`, `return_exit`, `fail_exit`, the flush
+///   `compile_body` puts before an instruction that ends the block, and every out-of-line path,
+///   which carries the state of the place it branched off at;
 /// - an instruction's slow path runs it again in the interpreter, so where it branches off the
 ///   registers must still hold what `Cpu` lacks: no dirty slot is reused before the last such
 ///   branch (`Gen::make_room`), and nothing is written before it (`check_lane_writes`);
@@ -471,9 +471,14 @@ impl Gen<'_> {
         self.pending_flags = exit.flags;
         self.flush_flags();
         self.prepaid_insns = exit.prepaid;
-        self.pay_icount(exit.retired);
         self.count_exit(ExitSource::Branch, exit.next, exit.target);
-        self.loop_checks(exit.lanes);
+        let outer = self.a.enter_role(Role::Exit);
+        let miss = self.a.label();
+        self.forget_prepayment();
+        self.pay_icount(exit.retired);
+        self.a.jcc(NS, miss);
+        self.loop_miss = Some((miss, exit.lanes));
+        self.a.leave_role(outer);
         let start = self.a.label();
         self.a.bind(start);
 
@@ -492,16 +497,6 @@ impl Gen<'_> {
         (self.inlined, self.flag_records_skipped) = counted;
     }
 
-    /// `link_entry` for a branch back to the start that keeps `lanes` in their slots, with
-    /// `icount` just paid.
-    fn loop_checks(&mut self, lanes: LaneState) {
-        let outer = self.a.enter_role(Role::Exit);
-        let miss = self.a.label();
-        self.entry_checks(miss);
-        self.loop_misses.push((miss, lanes));
-        self.a.leave_role(outer);
-    }
-
     /// The taken side of a branch back to the start, `exit`, once its flag record is stored: on
     /// to `start`, which expects `lanes`.
     ///
@@ -510,11 +505,11 @@ impl Gen<'_> {
     /// links into the block out, and the loop then leaves through the chain stub.
     pub(super) fn next_round(&mut self, exit: &SideExit, start: Label, lanes: &LaneState) {
         let outer = self.a.enter_role(Role::Exit);
-        self.pay_icount(exit.retired);
-        self.loop_checks(exit.lanes);
         self.match_lanes(&exit.lanes, lanes);
+        self.forget_prepayment();
+        self.pay_icount(exit.retired);
         let start = self.a.label_offset(start).expect("bound before its loop");
-        self.link_slot(exit.target, None, Some(LinkEntry::Loop(start)));
+        self.link_slot(exit.target, None, LinkEntry::Loop(start));
         self.write_back_lanes(lanes);
         self.rip_to(OPERAND, exit.target);
         self.count_transition(Transition::StubSamePage);

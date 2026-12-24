@@ -395,9 +395,9 @@ fn a_lone_handle_runs_its_own_blocks_without_instruction_barriers() {
     assert_eq!(cpu.jit.as_ref().unwrap().stats().barriers, before);
 }
 
-/// A block that ends in a call has a second slot on aarch64, in its return landing
+/// A block that ends in a call has a second slot, in its return landing
 /// (`Gen::return_landing`), here for a continuation nothing translates.
-const LANDING_SLOTS: usize = cfg!(target_arch = "aarch64") as usize;
+const LANDING_SLOTS: usize = 1;
 
 #[test]
 fn a_block_waiting_for_its_destination_is_linked_when_another_handle_translates_it() {

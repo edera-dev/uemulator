@@ -2877,6 +2877,30 @@ mod tests {
         assert_eq!(h.cpu.tlb[stack], EMPTY_STACK_ENTRY, "AC");
     }
 
+    /// A generated `ret` skips the TLB (`jit::native::ReturnRings`), so each world must forget the
+    /// other's returns, also when both TLBs are kept and nothing is flushed. The harness has no
+    /// JIT here, which leaves the note that `step_block` acts on.
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[test]
+    fn a_world_switch_that_keeps_both_tlbs_still_forgets_the_generated_returns() {
+        let space = GuestAddressSpace {
+            asid: 1,
+            nested_cr3: None,
+            nested_walk_controls: 0,
+            cr0: 0,
+            cr3: 0,
+            cr4: 0,
+            efer: 0,
+        };
+        let mut h = Harness::new(&[0xf4]);
+        h.cpu.enter_guest_tlb(space, TLB_CONTROL_NOTHING);
+        assert!(core::mem::take(&mut h.cpu.returns_outdated));
+        h.cpu.leave_guest_tlb(space);
+        assert!(core::mem::take(&mut h.cpu.returns_outdated));
+        h.cpu.enter_guest_tlb(space, TLB_CONTROL_NOTHING);
+        assert!(h.cpu.returns_outdated);
+    }
+
     fn under_jit(test: fn()) {
         USE_JIT.with(|flag| flag.set(true));
         test();
