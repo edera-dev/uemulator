@@ -154,6 +154,8 @@ struct Config {
     /// Runs as an SVM guest whose nested pages miss rights (`guest.rs`).
     guest: bool,
     /// Only the JIT's machine is a guest, which must make no difference.
+    /// One it may make, so rare that nothing looks for it: a `rep stos` that has overwritten
+    /// itself is fetched again after a #VMEXIT, and without one runs to its end.
     transparent: bool,
     /// `system` programs also return and call with the frames of `system::far_transfer`.
     far_transfers: bool,
@@ -161,11 +163,14 @@ struct Config {
     /// at the addresses whose mapping it changes: what the JIT remembers of where jumps led is
     /// still there when it goes stale. A store to code, or a flush, would have emptied it.
     repeats: bool,
+    /// With `floats`: operands and MXCSR are mostly such that the JITs compute in line, which a
+    /// packed instruction does only if every lane allows it, and more FMA, AES and pclmulqdq.
+    ordinary_floats: bool,
 }
 
 /// A (configuration, seed) names a program in reports: add configurations at the end, and draw
 /// nothing more from the random numbers of the ones there are.
-const CONFIGS: [Config; 48] = {
+const CONFIGS: [Config; 50] = {
     const PLAIN: Config = Config {
         legacy: false,
         smap: false,
@@ -187,6 +192,7 @@ const CONFIGS: [Config; 48] = {
         transparent: false,
         far_transfers: false,
         repeats: false,
+        ordinary_floats: false,
     };
     [
         PLAIN,
@@ -490,6 +496,21 @@ const CONFIGS: [Config; 48] = {
             system: true,
             user: true,
             guest: true,
+            ..PLAIN
+        },
+        Config {
+            ordinary_floats: true,
+            floats: true,
+            vectors: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            ordinary_floats: true,
+            floats: true,
+            vectors: true,
+            flags: true,
+            shapes: true,
             ..PLAIN
         },
     ]
@@ -1597,6 +1618,23 @@ impl Generator<'_> {
 
     /// An opcode of the SSE, AVX and AVX-512 parts of map 1, 2 or 3.
     fn vector_opcode(&mut self) -> (u8, u8) {
+        if self.config.ordinary_floats && self.chance(30) {
+            const CRYPTOGRAPHY: [(u8, u8); 7] = [
+                (2, 0xdb),
+                (2, 0xdc),
+                (2, 0xdd),
+                (2, 0xde),
+                (2, 0xdf),
+                (3, 0xdf),
+                (3, 0x44),
+            ];
+            if self.chance(35) {
+                return *self.rng.pick(&CRYPTOGRAPHY);
+            }
+            // The fused multiply-adds, as in `float_opcode`.
+            let row = 0x90 + 0x10 * self.rng.below(3) as u8;
+            return (2, row + 6 + self.rng.below(10) as u8);
+        }
         if self.config.floats && self.chance(70) {
             return self.float_opcode();
         }
@@ -1662,7 +1700,7 @@ impl Generator<'_> {
             // push rax; stmxcsr [rsp]; pop rax
             return vec![0x50, 0x0f, 0xae, 0x1c, 0x24, 0x58];
         }
-        let value = random_mxcsr(&mut self.rng);
+        let value = random_mxcsr_for(self.config, &mut self.rng);
         let mut code = vec![0x68];
         code.extend(value.to_le_bytes());
         // ldmxcsr [rsp]; pop rax
@@ -2124,6 +2162,62 @@ fn random_segment(rng: &mut Rng) -> crate::cpu::Seg {
     segment
 }
 
+fn random_mxcsr_for(config: Config, rng: &mut Rng) -> u32 {
+    /// Round to nearest, every exception masked, precision already raised.
+    const EXACT: u32 = 0x1fa0;
+    /// The other flags, DAZ and FTZ.
+    const FREE: u32 = 0x805f;
+    /// Every exception's mask but precision's.
+    const OTHER_MASKS: u32 = 0x0f80;
+    if !config.ordinary_floats || rng.below(8) == 0 {
+        return random_mxcsr(rng);
+    }
+    let mut value = EXACT | rng.next() as u32 & FREE;
+    if rng.below(4) == 0 {
+        value &= !(rng.next() as u32 & OTHER_MASKS);
+    }
+    value
+}
+
+/// A double or two singles, mostly near 1 and often with few bits, so that results stay normal
+/// and some cancel out; now and then with an exponent near an end of the range.
+fn ordinary_quadword(rng: &mut Rng) -> u64 {
+    fn float(rng: &mut Rng, exponent_bits: u32, mantissa_bits: u32) -> u64 {
+        const NEAR: u64 = 6;
+        let infinity = (1u64 << exponent_bits) - 1;
+        let exponent = match rng.below(40) {
+            0 => rng.below(NEAR),
+            1 => infinity - rng.below(NEAR),
+            // The product of two such is near an end.
+            2 => infinity / 4 + rng.below(NEAR),
+            3 => infinity / 4 * 3 + rng.below(NEAR),
+            _ => infinity / 2 - NEAR / 2 + rng.below(NEAR),
+        };
+        let mantissa = rng.next() & ((1 << mantissa_bits) - 1);
+        let mantissa = match rng.below(4) {
+            0 => 0,
+            1 => mantissa & (0xf << (mantissa_bits - 4)),
+            _ => mantissa,
+        };
+        if rng.below(40) == 0 {
+            return 0;
+        }
+        rng.below(2) << (exponent_bits + mantissa_bits) | exponent << mantissa_bits | mantissa
+    }
+    if rng.below(2) == 0 {
+        float(rng, 11, 52)
+    } else {
+        float(rng, 8, 23) | float(rng, 8, 23) << 32
+    }
+}
+
+fn ordinary_lane(rng: &mut Rng) -> u128 {
+    if rng.below(10) == 0 {
+        return random_lane(rng);
+    }
+    ordinary_quadword(rng) as u128 | (ordinary_quadword(rng) as u128) << 64
+}
+
 /// A vector lane pair: random bits, or floats that make every kind of result.
 fn random_lane(rng: &mut Rng) -> u128 {
     const DOUBLES: [f64; 10] = [
@@ -2354,11 +2448,15 @@ impl Machine {
             .collect()
     }
 
-    fn fill_window(&mut self, seed: u64) {
+    fn fill_window(&mut self, config: Config, seed: u64) {
         let mut rng = Rng(seed ^ 0x5555_aaaa | 1);
         let mut data = vec![0u8; (WINDOW_PAGES * PAGE) as usize];
         for chunk in data.chunks_mut(8) {
-            let value = if rng.0 & 3 == 0 { 0 } else { rng.next() };
+            let value = match rng.0 & 3 {
+                0 => 0,
+                _ if config.ordinary_floats => ordinary_quadword(&mut rng),
+                _ => rng.next(),
+            };
             chunk.copy_from_slice(&value.to_le_bytes());
             rng.next();
         }
@@ -2383,7 +2481,8 @@ impl Machine {
                 let byte = if rng.below(2) == 0 { 0 } else { rng.below(8) };
                 return WINDOW + *rng.pick(&DEVICE_PAGES) * PAGE + register + byte;
             }
-            let page = if rng.below(12) == 0 {
+            // A program can have cleared the whole page table (`rep stos` at CR3).
+            let page = if rng.below(12) == 0 || usable.is_empty() {
                 rng.below(WINDOW_PAGES)
             } else {
                 *rng.pick(&usable[..usable.len().min(12)])
@@ -2439,16 +2538,21 @@ impl Machine {
                 value
             };
         }
+        let lane = if config.ordinary_floats {
+            ordinary_lane
+        } else {
+            random_lane
+        };
         for register in 0..16 {
-            cpu.xmm[register] = random_lane(&mut rng);
-            cpu.ymm_hi[register] = random_lane(&mut rng);
-            cpu.zmm_hi[register] = [random_lane(&mut rng), random_lane(&mut rng)];
-            cpu.zmm_extra[register] = std::array::from_fn(|_| random_lane(&mut rng));
+            cpu.xmm[register] = lane(&mut rng);
+            cpu.ymm_hi[register] = lane(&mut rng);
+            cpu.zmm_hi[register] = [lane(&mut rng), lane(&mut rng)];
+            cpu.zmm_extra[register] = std::array::from_fn(|_| lane(&mut rng));
         }
         for mask in &mut cpu.opmask {
             *mask = random_value(&mut rng);
         }
-        cpu.mxcsr = random_mxcsr(&mut rng);
+        cpu.mxcsr = random_mxcsr_for(config, &mut rng);
         cpu.fcw = 0x37f;
         cpu.fsw = 0;
         cpu.ftw = 0;
@@ -3038,7 +3142,7 @@ impl Case {
     fn run(&self, lockstep: &mut Lockstep, rounds: &[u64], deadlines: bool) -> Option<String> {
         let slot_address = self.slot_address();
         for machine in lockstep.both() {
-            machine.fill_window(self.seed);
+            machine.fill_window(self.config, self.seed);
         }
         lockstep.gave_up = false;
         rounds.iter().find_map(|&index| {
@@ -3213,6 +3317,8 @@ fuzz_tests! {
     memory_programs_with_shadow_stacks_that_must_not_notice_a_hypervisor => 41,
     repeated_programs_with_remapped_code_at_both_privileges => 44,
     repeated_programs_that_must_not_notice_a_hypervisor => 46,
+    float_programs_the_jit_computes_in_line => 48,
+    float_programs_the_jit_computes_in_line_with_flags_in_flight => 49,
 }
 
 #[test]
@@ -3287,8 +3393,8 @@ fn run_hunt() {
     'hunt: loop {
         for (index, &config) in CONFIGS.iter().enumerate() {
             let config = Config {
-                ordered,
-                flags,
+                ordered: config.ordered || ordered,
+                flags: config.flags || flags,
                 sequences: config.sequences || (sequences && config.vectors),
                 uncommon: config.uncommon || uncommon,
                 devices: config.devices || devices,
