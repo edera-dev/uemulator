@@ -1105,7 +1105,7 @@ pub(crate) fn flags_dead_after(insns: &[Insn], index: usize) -> bool {
     flags_dead_before(&insns[index + 1..])
 }
 
-/// `flags_dead_after` for code that starts with `insns`.
+/// `flags_dead_after` for the flags that code starting with `insns` is entered with.
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "x86_64",
@@ -1121,6 +1121,12 @@ pub(crate) fn flags_dead_before(insns: &[Insn]) -> bool {
         }
     }
     false
+}
+
+/// `writes_all_flags`, whatever the operands: a memory form too, which can fault before it does.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn replaces_all_flags(insn: &Insn) -> bool {
+    writes_all_flags(&Insn { md: 3, ..*insn })
 }
 
 const ALU_ADC: u16 = 2;

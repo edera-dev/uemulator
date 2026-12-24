@@ -24,6 +24,84 @@ fn evex_lane_forms_match_the_interpreter() {
     run_table(EVEX);
 }
 
+/// Most byte and word forms ignore EVEX.W; vpbroadcastb and vpbroadcastw have W0 only.
+#[test]
+fn byte_and_word_broadcasts_with_w1_are_undefined() {
+    use super::diff_tests::run_checked;
+    use crate::testkit::Stop;
+    const INVALID_OPCODE: u8 = 6;
+    for opcode in [0x78, 0x79] {
+        for length in [0x08, 0x28, 0x48] {
+            let code = [0x62, 0xf2, 0xfd, length, opcode, 0xca, 0xf4];
+            let result = run_checked(&code, |harness| setup(harness, 0));
+            assert!(
+                matches!(
+                    result.interpreter_stop,
+                    Stop::Fault {
+                        vector: INVALID_OPCODE,
+                        ..
+                    }
+                ),
+                "{code:02x?}: {:?}",
+                result.interpreter_stop
+            );
+        }
+    }
+}
+
+/// Every opcode of the first three maps with each prefix and W, two lengths, with and without
+/// vvvv: a form that `vector.rs` takes for too many encodings runs what must be #UD.
+#[test]
+#[ignore = "a minute: for a change to the forms in `vector.rs`"]
+fn every_vector_opcode_exists_in_both_engines_or_neither() {
+    use crate::testkit::run_both;
+    let mut wrong = Vec::new();
+    for evex in [true, false] {
+        for map in 1..=3u8 {
+            for opcode in 0..=255u8 {
+                for rest in 0..32u8 {
+                    let (pp, w, no_vvvv, long) =
+                        (rest & 3, rest << 5 & 0x80, rest & 8 != 0, rest >> 4);
+                    let vvvv = if no_vvvv { 0x78 } else { 0x68 };
+                    // The immediate, for the opcodes with one, is a hlt as well.
+                    let code: &[u8] = if evex {
+                        &[
+                            0x62,
+                            0xf0 | map,
+                            w | vvvv | 4 | pp,
+                            0x08 | long << 5,
+                            opcode,
+                            0xca,
+                            0xf4,
+                            0xf4,
+                        ]
+                    } else {
+                        &[
+                            0xc4,
+                            0xe0 | map,
+                            w | vvvv | long << 2 | pp,
+                            opcode,
+                            0xca,
+                            0xf4,
+                            0xf4,
+                        ]
+                    };
+                    let result = run_both(code, |harness| setup(harness, 0));
+                    if let Some((_, stop)) = result.jit
+                        && stop != result.interpreter_stop
+                    {
+                        wrong.push(format!(
+                            "{code:02x?}: jit {stop:?}, interpreter {:?}",
+                            result.interpreter_stop
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// A legacy SSE memory operand off a 16-byte boundary goes to the interpreter, which raises #GP;
 /// the JIT must leave every register and memory byte as the interpreter does.
 #[test]

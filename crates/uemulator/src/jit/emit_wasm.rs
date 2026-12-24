@@ -1883,9 +1883,8 @@ impl<'a> Gen<'a> {
     }
 
     /// Leaves the access just begun for its slow side unless the operand's guest address is a
-    /// multiple of `bytes`. The host address does not tell: the allocator aligns guest RAM to a few
-    /// bytes only (`Vec<u8>`), so there half the aligned operands can look misaligned, and the
-    /// misaligned ones that must raise #GP aligned.
+    /// multiple of `bytes`. Never the host address: it tells only while guest RAM starts a page of
+    /// the host (`GuestRam::zeroed`, but not every test), and a misaligned operand must raise #GP.
     fn require_alignment(&mut self, bytes: u32) {
         let low_bits = bytes as i64 - 1;
         match self.operand {

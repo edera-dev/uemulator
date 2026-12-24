@@ -201,7 +201,7 @@ impl NvmeFunction {
         self.controller.disk.has_finished()
     }
 
-    /// Completes the commands the disk's worker has run. Returns the line to raise like
+    /// Completes the commands that have run off the device lock. Returns the line to raise like
     /// `mmio_write`.
     pub fn poll(&mut self, mem: &mut GuestMem) -> Option<u8> {
         self.controller.complete_disk_jobs(mem);

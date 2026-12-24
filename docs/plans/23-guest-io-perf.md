@@ -180,7 +180,7 @@ So the busy host overstated the gain with four vCPUs (three threads per request 
 
 Looked at and left:
 
-- With four readers about half of the vCPU threads' time goes to yielding for the device lock (`sample`: 48% in `swtch_pri`, 5 to 7% in `pread`). The lock is held across the `pread`; running reads outside it is the next step for parallel I/O.
+- With four readers about half of the vCPU threads' time goes to yielding for the device lock (`sample`: 48% in `swtch_pri`, 5 to 7% in `pread`). The lock is held across the `pread`; round 7 runs reads outside it.
 - `fault`, `fork` and `exec` in parallel scale badly, and their yields come from the guest's `pause`: it contends for its own kernel locks (lruvec, zone, run queue). Parallel `exec` also shows 5 to 8% parked in the JIT cache's mutex, which `Jit::lookup` takes at every jump-cache miss.
 - Misaligned accesses that cross 16 bytes cost about 3.4 times as much per thread with several vCPUs as with one, because ordered memory sends them through the slow path (aarch64).
 - NVMe disks got the same flush worker and quiet doorbell, checked by unit tests only: the benchmark guest has no NVMe driver (round 7's has).
@@ -199,19 +199,73 @@ What changed:
 - **An idle guest woke the host 500 (one vCPU) or 1000 times a second** to look for console input and the stop flag. Both wake the sleeper now ("The device thread" in plan 22), which looks up every 10 ms.
 - **The boot framebuffer's scan** compares rows in place instead of copying each out first.
 
-Host cost of the runs, counted on a busy machine (`blockdev` one round, the serial console three and two, idle two; instructions vary by about 1% but for the idle guest). The fsync rates are times and only rough:
+- **Reads and writes leave the device lock** while they are slow (virtio and NVMe): the vCPU that rang the doorbell runs them between two holds of it (`dev/disk_port.rs`, and plan 22). The numbers are under "The device lock across a read" below.
+
+Timed on a quiet machine, medians of three rounds, before the last item (`disk.py`, one vCPU):
 
 | | base | new | |
 |---|---:|---:|---:|
-| `blockdev` on udisk, virtio, Ginstructions | 18.5 | 16.6 | 0.90x |
-| `blockdev` on udisk, NVMe | 18.3 | 16.5 | 0.90x |
-| `blockdev` on udisk, SATA | 21.1 | 18.7 | 0.89x |
-| `blockdev` on raw, virtio / NVMe / SATA | 17.0 / 16.6 / 20.0 | 16.8 / 16.7 / 18.9 | 0.99x / 1.00x / 0.95x |
-| fsync after a new block, udisk, per second: virtio / NVMe / SATA | 140 / 132 / 141 | 203 / 219 / 234 | 1.5-1.7x |
-| 1 MiB to the serial console, one vCPU: Ginstructions, CPU ms | 11.3, 1079 | 8.0, 538 | 0.71x, 0.50x |
-| the same, four vCPUs | 11.4, 1379 | 7.7, 1004 | 0.68x, 0.73x |
-| 10 s idle, one vCPU: CPU ms, wake-ups | 118, 3692 | 86, 1128 | 0.72x, 0.31x |
-| 10 s idle, four vCPUs: CPU ms, wake-ups | 203, 8324 | 101, 1650 | 0.50x, 0.20x |
+| udisk, first write 1 MiB, MB/s: virtio / NVMe / SATA | 3530 / 3577 / 4068 | 5841 / 5930 / 5636 | 1.65x / 1.66x / 1.39x |
+| udisk, overwrite 1 MiB | 4503 / 4458 / 5009 | 7320 / 7380 / 6814 | 1.63x / 1.66x / 1.36x |
+| udisk, writing zeros 1 MiB | 2520 / 2506 / 2583 | 11570 / 11401 / 10644 | 4.6x / 4.5x / 4.1x |
+| udisk, fsync after a new block, per second | 144 / 145 / 144 | 249 / 248 / 248 | 1.7x |
+| udisk, random read 4 KiB, IOPS | 109065 / 113693 / 84298 | 110290 / 115406 / 94293 | 1.01x / 1.02x / 1.12x |
+| udisk, host CPU of the whole run, ms | 1301 / 1276 / 1490 | 1129 / 1097 / 1249 | 0.87x / 0.86x / 0.84x |
+| raw, SATA: first write / random read / host CPU | 5037 / 84766 / 1407 | 6008 / 93992 / 1293 | 1.19x / 1.11x / 0.92x |
+| 1 MiB to the serial console: wall ms, CPU ms | 780, 753 | 288, 288 | 0.37x, 0.38x |
+| 10 s idle, one vCPU: CPU ms, wake-ups | 93, 4198 | 75, 1520 | 0.81x, 0.36x |
+| 10 s idle, four vCPUs | 162, 9786 | 145, 3581 | 0.90x, 0.37x |
+
+Raw images on virtio and NVMe, sequential reads and fsync after an overwrite are within 6% either way.
+
+### The device lock across a read
+
+`disk.py --shared 4096 -- --cpus 4` has two vCPUs read random 4 KiB blocks and two compute. A build that timed `DevHandle::lock` (not kept) gave each vCPU's share of time spent waiting for the lock, on a machine busy with other work, so the times are rough; the difference is not. "Uncached" is the disk file opened with `F_NOCACHE`: each read goes to the SSD, about 80 us.
+
+| | cached: before | after | uncached: before | after |
+|---|---:|---:|---:|---:|
+| virtio, a computing vCPU waits | 7.9% | 0.3% | 17% | 0.06% |
+| virtio, a reading vCPU waits | 33% | 3.9% | 47% | 0.01% |
+| NVMe, a computing vCPU waits | 21% | 0.3% | 82% | 0.06% |
+| NVMe, a reading vCPU waits | 45% | 3.9% | 49% | 0.01% |
+
+A computing vCPU takes the lock about 5000 times a second for its timer. The lock is not fair, so one that waited behind an uncached read often lost the next race too: NVMe's mean wait was 1.1 ms, a dozen reads. Reads of one disk still go one at a time (its mutex), so uncached reads per second did not rise.
+
+Those counts are of the first version, which took every read and write out of the lock. On a quiet machine it did nothing for a disk the host has cached, and cost a little (medians of three rounds):
+
+| cached, raw | in place | off the lock | |
+|---|---:|---:|---:|
+| two vCPUs reading beside two computing, IOPS: virtio / NVMe | 254714 / 274939 | 257623 / 270551 | 1.01x / 0.98x |
+| the computing ones, million loops per second | 2015 / 2016 | 2022 / 2017 | 1.00x / 1.00x |
+| `blockdev`, four vCPUs, random read 4 KiB | 206821 / 244267 | 208090 / 229740 | 1.01x / 0.94x |
+| the same, random write 4 KiB | 164777 / 176898 | 158586 / 170478 | 0.96x / 0.96x |
+| `blockdev`, one vCPU | | | 0.99-1.03x |
+
+So a request leaves the lock only while the disk's recent ones were slow (`SLOW_REQUEST`, 10 us).
+
+On a quiet machine (medians, raw images; "every request" is the first version, "while slow" the one kept). `disk.py --shared` also has the computing vCPUs time a 1 ms timer, "lateness" below:
+
+| uncached, two vCPUs reading beside two computing, three rounds | in place | every request | while slow | kept against in place |
+|---|---:|---:|---:|---:|
+| virtio: 4 KiB reads per second | 13427 | 14463 | 14471 | 1.08x |
+| virtio: computing, million loops per second | 1704 | 2008 | 2010 | 1.18x |
+| virtio: a timer's lateness, mean us / max us | 108.5 / 1266 | 6.8 / 795 | 5.7 / 775 | |
+| virtio: host CPU, ms | 18369 | 13528 | 13536 | 0.74x |
+| NVMe: 4 KiB reads per second | 13536 | 14678 | 14625 | 1.08x |
+| NVMe: computing, million loops per second | 1691 | 2016 | 2016 | 1.19x |
+| NVMe: a timer's lateness, mean us / max us | 103.3 / 1242 | 5.9 / 908 | 5.3 / 803 | |
+| NVMe: host CPU, ms | 18293 | 13449 | 13449 | 0.74x |
+
+| cached, `blockdev`, four vCPUs, four rounds | in place | every request | while slow | kept against in place |
+|---|---:|---:|---:|---:|
+| virtio: random 4 KiB reads per second | 208821 | 204171 | 210899 | 1.01x |
+| virtio: random 4 KiB writes per second | 159565 | 155403 | 157866 | 0.99x |
+| NVMe: random 4 KiB reads per second | 234674 | 219770 | 234464 | 1.00x |
+| NVMe: random 4 KiB writes per second | 172520 | 167359 | 169210 | 0.98x |
+
+The cached rows' ranges overlap between "in place" and "while slow"; sequential transfers were 0.97-1.16x with ranges wider than that.
+
+What leaving the lock changes for the guest, all of it allowed: a flush does not wait for a write that has not completed yet, because it covers those that had when it was submitted (virtio 1.2, 5.2.6.2, and NVMe's Flush; QEMU does the same), and two disks on one raw file, which the CLI refuses (`ImageFile::claim`) but `Disk::open` does not, now reach it at the same time. A disk error, or a panic in an embedder's disk, is the status of that one request.
 
 Looked at and left: NVMe on a raw image already cost what virtio does (the PRP change does not show in its count). SATA has INTx only and no NCQ, so it stays a little behind. IDE flushes in place.
 

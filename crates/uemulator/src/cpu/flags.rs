@@ -63,10 +63,11 @@ pub(crate) enum LazyFlagsOp {
     /// `ucomis`/`comis` on an aarch64 host: `lazy_dst` holds the host's NZCV of the compare, in
     /// bits 31:28 (`HOST_COMPARE_*`). CF is less or unordered, ZF equal or unordered, PF
     /// unordered; AF, SF and OF are clear. Only the aarch64 JIT makes one; any host may have to
-    /// read it, from a snapshot. The number is for `keep_old_carry` in `jit/emit.rs` and
-    /// `rebuild_zero_and_sign` in `jit/emit_x64.rs`.
+    /// read it, from a snapshot. The number is for `keep_old_carry` in `jit/emit.rs` and, in
+    /// `jit/emit_x64.rs`, `rebuild_zero_and_sign` and `keep_recorded_carry`, for which it is a
+    /// negative byte.
     #[cfg_attr(not(all(feature = "jit", target_arch = "aarch64")), allow(dead_code))]
-    HostCompare = 16,
+    HostCompare = 0x80,
 }
 
 /// The NZCV bits of `LazyFlagsOp::HostCompare` that matter: N is less, Z equal, V unordered.

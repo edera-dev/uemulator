@@ -1397,6 +1397,79 @@ fn adcx_and_adox_chains_leave_their_carries_to_every_reader() {
     );
 }
 
+/// Two flag writers in a row, where the second takes something from the first (a carry-in, the
+/// flags a count of zero keeps) or writes a register the first one's record names, on registers
+/// that are pinned to host registers and on some that are not on any backend.
+#[test]
+fn a_flag_writer_after_another_takes_its_carry_and_replaces_its_record() {
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0x48, 0x01, 0xc0],             // add rax, rax
+        &[0x4d, 0x01, 0xc9],             // add r9, r9
+        &[0x41, 0x29, 0xc1],             // sub r9d, eax
+        &[0x4c, 0x11, 0xc8],             // adc rax, r9
+        &[0x41, 0x19, 0xc9],             // sbb r9d, ecx
+        &[0x66, 0x11, 0xc0],             // adc ax, ax
+        &[0x10, 0xe1],                   // adc cl, ah
+        &[0x18, 0xc4],                   // sbb ah, al
+        &[0x48, 0x83, 0xd1, 0x00],       // adc rcx, 0
+        &[0x48, 0x13, 0x03],             // adc rax, [rbx]
+        &[0x11, 0x03],                   // adc [rbx], eax
+        &[0x48, 0x83, 0x1b, 0x01],       // sbb qword [rbx], 1
+        &[0x48, 0xff, 0xc0],             // inc rax
+        &[0x41, 0xff, 0xc9],             // dec r9d
+        &[0xfe, 0xcc],                   // dec ah
+        &[0xfe, 0x03],                   // inc byte [rbx]
+        &[0xd1, 0xe0],                   // shl eax, 1
+        &[0x48, 0xc1, 0xe0, 0x05],       // shl rax, 5
+        &[0x41, 0xc1, 0xe9, 0x03],       // shr r9d, 3
+        &[0xc0, 0xe8, 0x07],             // shr al, 7
+        &[0x66, 0xc1, 0xe0, 0x0f],       // shl ax, 15
+        &[0x49, 0xc1, 0xf9, 0x21],       // sar r9, 33
+        &[0xd3, 0xe8],                   // shr eax, cl
+        &[0xc1, 0xc0, 0x03],             // rol eax, 3
+        &[0x49, 0x0f, 0xaf, 0xc1],       // imul rax, r9
+        &[0x44, 0x6b, 0xc8, 0x11],       // imul r9d, eax, 17
+        &[0x49, 0xf7, 0xd9],             // neg r9
+        &[0xf7, 0xd8],                   // neg eax
+        &[0xf6, 0xdc],                   // neg ah
+        &[0x4c, 0x39, 0xc8],             // cmp rax, r9
+        &[0x41, 0x80, 0xf9, 0x80],       // cmp r9b, 0x80
+        &[0x4d, 0x85, 0xc9],             // test r9, r9
+        &[0x41, 0x85, 0xc1],             // test r9d, eax
+        &[0x3a, 0x23],                   // cmp ah, [rbx]
+        &[0x0f, 0x9f, 0xc0],             // setg al
+        &[0x41, 0x0f, 0x92, 0xc1],       // setb r9b
+        &[0x0f, 0x9d, 0xc4],             // setge ah
+        &[0x4c, 0x0f, 0x4f, 0xc8],       // cmovg r9, rax
+        &[0x41, 0x0f, 0x46, 0xc1],       // cmovbe eax, r9d
+        &[0x48, 0x0f, 0x42, 0x03],       // cmovb rax, [rbx]
+        &[0x66, 0x41, 0x0f, 0x48, 0xc1], // cmovs ax, r9w
+        &[0x0f, 0xc8],                   // bswap eax
+        &[0x48, 0x8d, 0x44, 0x88, 0x03], // lea rax, [rax + rcx * 4 + 3]
+    ];
+    let mut producers = Vec::new();
+    for first in writers {
+        for second in writers {
+            // mov r9, rdx
+            producers.push([&[0x49, 0x89, 0xd1][..], first, second].concat());
+        }
+    }
+    let producers: Vec<&[u8]> = producers.iter().map(|code| &code[..]).collect();
+    let mut readers = every_condition();
+    readers.push(vec![0x90]);
+    let operands = [
+        (0x8000_0000_8000_8080, 1, u64::MAX),
+        (0x7fff_ffff_ffff_ffff, 0x20, 0x7fff_ffff),
+    ];
+    check_flag_paths(
+        &producers,
+        &[&[], &[0x48, 0x8b, 0x37]], // mov rsi, [rdi] (faults)
+        &readers,
+        &operands,
+    );
+}
+
 #[test]
 fn multiplies_and_negations_reach_every_reader_from_a_pending_record() {
     #[rustfmt::skip]
@@ -1930,5 +2003,107 @@ fn runs_of_accesses_keep_the_flags_from_before_them() {
                 }
             }
         }
+    }
+}
+
+/// Records that name rsp, which the stack access after them moves: `(code, step of rsp)`.
+#[rustfmt::skip]
+const STACK_POINTER_RECORDS: &[(&[u8], i64)] = &[
+    (&[0x48, 0x83, 0xc4, 0x08], 8),     // add rsp, 8
+    (&[0x48, 0x83, 0xec, 0x40], -0x40), // sub rsp, 0x40
+    (&[0x48, 0x01, 0xcc], 0x18),        // add rsp, rcx
+    (&[0x48, 0x29, 0xcc], -0x18),       // sub rsp, rcx
+    (&[0x48, 0x39, 0xcc], 0),           // cmp rsp, rcx
+    (&[0x48, 0x85, 0xe4], 0),           // test rsp, rsp
+];
+
+/// Runs every record of `STACK_POINTER_RECORDS`, `access` with rsp (and rbp) at `stack`, one jcc
+/// of each pair of conditions and an add. The add replaces the record, so it is one worth
+/// deferring. The TLB is cold, so the access takes its slow path.
+fn check_stack_pointer_records(access: &[u8], stack: u64, faults: bool) {
+    use super::diff_memory::layout_setup;
+    const COUNT: u64 = 0x18;
+    let mut reader = Vec::new();
+    for condition in (0..16).step_by(2) {
+        // jcc +7; lea r9, [r9 + (1 << condition)]
+        reader.extend([0x70 | condition, 0x07, 0x4d, 0x8d, 0x89]);
+        reader.extend((1u32 << condition).to_le_bytes());
+    }
+    reader.extend([0x48, 0x01, 0xd8, HLT]); // add rax, rbx
+    for &(producer, step) in STACK_POINTER_RECORDS {
+        let code = [producer, access, &reader].concat();
+        for stale_flags in [0, ARITH] {
+            let result = run_serialized(&code, |harness| {
+                layout_setup(harness);
+                harness.cpu.gpr[RCX] = COUNT;
+                harness.cpu.gpr[RSP] = stack.wrapping_add_signed(-step);
+                harness.cpu.gpr[RBP] = stack;
+                harness.cpu.set_lazy_flags(LazyFlagsOp::Eflags, 8, 0, 0, 0);
+                harness.cpu.eflags = harness.cpu.eflags & !ARITH | stale_flags;
+            });
+            let context =
+                format!("{producer:02x?} then {access:02x?} at {stack:#x}, flags {stale_flags:#x}");
+            assert_eq!(
+                matches!(result.interpreter_stop, Stop::Fault { .. }),
+                faults,
+                "{context}: {:?}",
+                result.interpreter_stop
+            );
+            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                panic!("{context}: {difference}");
+            }
+        }
+    }
+}
+
+#[rustfmt::skip]
+const PUSHES: &[&[u8]] = &[
+    &[0x57],                         // push rdi
+    &[0x54],                         // push rsp
+    &[0x41, 0x54, 0x41, 0x55],       // push r12; push r13
+    &[0x6a, 0x05],                   // push 5
+    &[0xff, 0x33],                   // push qword [rbx]
+    &[0x9c],                         // pushfq
+    &[0xe8, 0x00, 0x00, 0x00, 0x00], // call +0
+    &[0xc8, 0x08, 0x00, 0x00],       // enter 8, 0
+    &[0x48, 0x89, 0x3c, 0x24],       // mov [rsp], rdi
+    &[0x48, 0x87, 0x24, 0x24],       // xchg [rsp], rsp
+    &[0x48, 0x01, 0x24, 0x24],       // add [rsp], rsp
+    &[0x48, 0x0f, 0xb1, 0x24, 0x24], // cmpxchg [rsp], rsp
+];
+#[rustfmt::skip]
+const POPS: &[&[u8]] = &[
+    &[0x5a],                   // pop rdx
+    &[0x5c],                   // pop rsp
+    &[0x41, 0x5c, 0x41, 0x5d], // pop r12; pop r13
+    &[0xc9],                   // leave
+    &[0x48, 0x8b, 0x24, 0x24], // mov rsp, [rsp]
+    &[0x48, 0x03, 0x24, 0x24], // add rsp, [rsp]
+];
+
+/// The fault's frame holds the flags of the instruction before the push.
+#[test]
+fn a_faulting_stack_access_reports_the_flags_of_the_rsp_arithmetic_before_it() {
+    use super::diff_memory::{READ_ONLY, RW_BEFORE_UNMAPPED};
+    const ABSENT: u64 = RW_BEFORE_UNMAPPED + 0x1000;
+    for push in PUSHES {
+        check_stack_pointer_records(push, READ_ONLY + 0x800, true);
+        check_stack_pointer_records(push, ABSENT + 0x800, true);
+    }
+    for pop in POPS {
+        check_stack_pointer_records(pop, ABSENT + 0x800, true);
+    }
+}
+
+/// A slow path that succeeds, in a page the TLB does not have and in the code's own, comes back
+/// with the flags the fast path would have.
+#[test]
+fn a_stack_access_on_its_slow_path_keeps_the_flags_of_the_rsp_arithmetic_before_it() {
+    use super::diff_memory::RW_AFTER_READ_ONLY;
+    const PAGE: u64 = 4096;
+    let own_page = (CODE_BASE & !(PAGE - 1)) + 0x800;
+    for access in PUSHES.iter().chain(POPS) {
+        check_stack_pointer_records(access, RW_AFTER_READ_ONLY + 0x800, false);
+        check_stack_pointer_records(access, own_page, false);
     }
 }

@@ -678,6 +678,7 @@ fn doorbells_before_ready_or_past_the_queue_are_ignored() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn a_flush_on_the_worker_completes_after_the_disk_flushed_and_in_submission_order() {
     let (disk, gate, _log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
     let mut rig = Rig::with_io_queues_on(disk);
@@ -707,6 +708,72 @@ fn a_flush_on_the_worker_completes_after_the_disk_flushed_and_in_submission_orde
 }
 
 #[test]
+fn a_vcpu_that_runs_its_own_reads_gets_them_completed_afterwards() {
+    let mut rig = Rig::with_io_queues_on(Disk::memory(vec![0x5a; 64 * LBA_BYTES as usize]));
+    let caller = std::sync::Arc::new(crate::dev::disk_port::DoorbellCaller::default());
+    let port = rig.nvme.disk_port();
+    port.set_notifier(Some(std::sync::Arc::new(|| {})));
+    port.set_doorbell_caller(caller.clone());
+    port.have_been_slow();
+    caller.set_runs_jobs(true);
+    let command = Command {
+        opcode: IO_READ,
+        namespace: NAMESPACE_ID,
+        prp1: 0x2_0000,
+        ..Command::default()
+    };
+    let read = rig.submit(IO_QUEUE, &command);
+    assert!(rig.completion(IO_QUEUE).is_none());
+    let run = rig.nvme.disk_port().take_caller_jobs().unwrap();
+    run();
+    assert_eq!(rig.ram[0x2_0000], 0);
+    rig.complete_disk_jobs();
+    let completion = rig.completion(IO_QUEUE).expect("completed");
+    assert_eq!(completion.command_id, read);
+    assert_eq!(completion.status, Status::SUCCESS);
+    assert_eq!(
+        rig.ram[0x2_0000..][..LBA_BYTES as usize],
+        [0x5a; LBA_BYTES as usize]
+    );
+}
+
+#[test]
+fn a_disk_error_off_the_lock_is_the_commands_status() {
+    for (opcode, error) in [
+        (IO_READ, Status::UNRECOVERED_READ_ERROR),
+        (IO_WRITE, Status::WRITE_FAULT),
+    ] {
+        let mut rig = Rig::with_io_queues_on(Disk::from_backend(
+            crate::dev::disk_port::tests::FailsOnce {
+                panics: false,
+                failed: false,
+            },
+        ));
+        let caller = std::sync::Arc::new(crate::dev::disk_port::DoorbellCaller::default());
+        let port = rig.nvme.disk_port();
+        port.set_notifier(Some(std::sync::Arc::new(|| {})));
+        port.set_doorbell_caller(caller.clone());
+        port.have_been_slow();
+        caller.set_runs_jobs(true);
+        for status in [error, Status::SUCCESS] {
+            let command = Command {
+                opcode,
+                namespace: NAMESPACE_ID,
+                prp1: 0x2_0000,
+                ..Command::default()
+            };
+            let command_id = rig.submit(IO_QUEUE, &command);
+            rig.nvme.disk_port().take_caller_jobs().unwrap()();
+            rig.complete_disk_jobs();
+            let completion = rig.completion(IO_QUEUE).expect("completed");
+            assert_eq!(completion.command_id, command_id);
+            assert_eq!(completion.status, status);
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn a_controller_reset_forgets_the_commands_on_the_worker() {
     let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
     let mut rig = Rig::with_io_queues_on(disk);
@@ -723,6 +790,7 @@ fn a_controller_reset_forgets_the_commands_on_the_worker() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn a_finished_command_waits_for_room_in_a_full_completion_queue() {
     let (disk, gate, _log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
     let mut rig = Rig::with_io_queues_on(disk);
@@ -795,6 +863,7 @@ fn a_write_with_force_unit_access_or_no_write_cache_flushes_before_it_completes(
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn a_write_with_force_unit_access_does_its_flush_on_the_worker() {
     let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
     let mut rig = Rig::with_io_queues_on(disk);
@@ -816,6 +885,7 @@ fn a_write_with_force_unit_access_does_its_flush_on_the_worker() {
 }
 
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
 fn a_recreated_submission_queue_gets_no_completion_of_its_predecessors_commands() {
     let (disk, gate, _log) = crate::dev::disk_port::tests::gated_disk(64 * LBA_BYTES as usize);
     let mut rig = Rig::with_io_queues_on(disk);

@@ -30,7 +30,7 @@ use crate::cpu::flags::{AC, ARITH, DF};
 use crate::cpu::legacy_support::{enter_protected32, enter_ring3};
 use crate::cpu::test_support::{FOUR_MIB, LegacyTables, PTE_P, PTE_U, PTE_W};
 use crate::cpu::xsave::{XCR0_AVX512, XCR0_SUPPORTED};
-use crate::cpu::{SEG_FS, SEG_GS};
+use crate::cpu::{SEG_FS, SEG_GS, Seg};
 use crate::testkit::*;
 use std::collections::VecDeque;
 
@@ -100,6 +100,8 @@ const VECTOR_DEBUG: u8 = 1;
 
 const ROUNDS: u64 = 12;
 const ROUND_BUDGET: u64 = 1500;
+/// How often a round starts its program again with `Config::repeats`.
+const REPEATS: u32 = 8;
 /// Stops of one round, after which it is over whatever is left of the budget.
 const MAX_STOPS: usize = 40;
 
@@ -150,14 +152,23 @@ struct Config {
     /// Runs as an SVM guest whose nested pages miss rights (`guest.rs`).
     guest: bool,
     /// Only the JIT's machine is a guest, which must make no difference.
+    /// One it may make, so rare that nothing looks for it: a `rep stos` that has overwritten
+    /// itself is fetched again after a #VMEXIT, and without one runs to its end.
     transparent: bool,
     /// `system` programs also return and call with the frames of `system::far_transfer`.
     far_transfers: bool,
+    /// Runs the program over and over in a round, with nothing flushed or rewritten in between,
+    /// at the addresses whose mapping it changes: what the JIT remembers of where jumps led is
+    /// still there when it goes stale. A store to code, or a flush, would have emptied it.
+    repeats: bool,
+    /// With `floats`: operands and MXCSR are mostly such that the JITs compute in line, which a
+    /// packed instruction does only if every lane allows it, and more FMA, AES and pclmulqdq.
+    ordinary_floats: bool,
 }
 
 /// A (configuration, seed) names a program in reports: add configurations at the end, and draw
 /// nothing more from the random numbers of the ones there are.
-const CONFIGS: [Config; 44] = {
+const CONFIGS: [Config; 50] = {
     const PLAIN: Config = Config {
         legacy: false,
         smap: false,
@@ -178,6 +189,8 @@ const CONFIGS: [Config; 44] = {
         guest: false,
         transparent: false,
         far_transfers: false,
+        repeats: false,
+        ordinary_floats: false,
     };
     [
         PLAIN,
@@ -449,6 +462,53 @@ const CONFIGS: [Config; 44] = {
             shapes: true,
             vectors: true,
             far_transfers: true,
+            ..PLAIN
+        },
+        Config {
+            repeats: true,
+            system: true,
+            shapes: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            repeats: true,
+            system: true,
+            shapes: true,
+            vectors: true,
+            far_transfers: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            repeats: true,
+            system: true,
+            shapes: true,
+            user: true,
+            guest: true,
+            transparent: true,
+            ..PLAIN
+        },
+        Config {
+            repeats: true,
+            system: true,
+            user: true,
+            guest: true,
+            ..PLAIN
+        },
+        Config {
+            ordinary_floats: true,
+            floats: true,
+            vectors: true,
+            user: true,
+            ..PLAIN
+        },
+        Config {
+            ordinary_floats: true,
+            floats: true,
+            vectors: true,
+            flags: true,
+            shapes: true,
             ..PLAIN
         },
     ]
@@ -1506,6 +1566,23 @@ impl Generator<'_> {
 
     /// An opcode of the SSE, AVX and AVX-512 parts of map 1, 2 or 3.
     fn vector_opcode(&mut self) -> (u8, u8) {
+        if self.config.ordinary_floats && self.chance(30) {
+            const CRYPTOGRAPHY: [(u8, u8); 7] = [
+                (2, 0xdb),
+                (2, 0xdc),
+                (2, 0xdd),
+                (2, 0xde),
+                (2, 0xdf),
+                (3, 0xdf),
+                (3, 0x44),
+            ];
+            if self.chance(35) {
+                return *self.rng.pick(&CRYPTOGRAPHY);
+            }
+            // The fused multiply-adds, as in `float_opcode`.
+            let row = 0x90 + 0x10 * self.rng.below(3) as u8;
+            return (2, row + 6 + self.rng.below(10) as u8);
+        }
         if self.config.floats && self.chance(70) {
             return self.float_opcode();
         }
@@ -1571,7 +1648,7 @@ impl Generator<'_> {
             // push rax; stmxcsr [rsp]; pop rax
             return vec![0x50, 0x0f, 0xae, 0x1c, 0x24, 0x58];
         }
-        let value = random_mxcsr(&mut self.rng);
+        let value = random_mxcsr_for(self.config, &mut self.rng);
         let mut code = vec![0x68];
         code.extend(value.to_le_bytes());
         // ldmxcsr [rsp]; pop rax
@@ -1854,6 +1931,17 @@ impl Generator<'_> {
         let ahead = |generator: &mut Self, reach: u64| {
             (index + 1 + generator.rng.below(reach) as usize).min(end)
         };
+        if self.config.repeats && self.chance(12) {
+            return Item::Indirect {
+                target: if index < functions[0] {
+                    *self.rng.pick(functions)
+                } else {
+                    ahead(self, 6)
+                },
+                register: *self.rng.pick(&[0, 1, 2, 3, 6, 7]),
+                call: index < functions[0],
+            };
+        }
         if self.config.system && self.chance(14) {
             let target = ahead(self, 6);
             return self.system_item(target);
@@ -1903,7 +1991,7 @@ impl Generator<'_> {
             25 | 26 => Item::Raw(self.patchable()),
             // Few: a patch in a loop makes the JIT translate and link everything again each time
             // round, which is most of the run time.
-            27 if self.chance(40) => Item::Patch {
+            27 if self.chance(if self.config.repeats { 5 } else { 40 }) => Item::Patch {
                 // `program` picks one.
                 target: 0,
                 value: self.rng.next() as u32,
@@ -2022,6 +2110,62 @@ fn random_segment(rng: &mut Rng) -> crate::cpu::Seg {
     segment
 }
 
+fn random_mxcsr_for(config: Config, rng: &mut Rng) -> u32 {
+    /// Round to nearest, every exception masked, precision already raised.
+    const EXACT: u32 = 0x1fa0;
+    /// The other flags, DAZ and FTZ.
+    const FREE: u32 = 0x805f;
+    /// Every exception's mask but precision's.
+    const OTHER_MASKS: u32 = 0x0f80;
+    if !config.ordinary_floats || rng.below(8) == 0 {
+        return random_mxcsr(rng);
+    }
+    let mut value = EXACT | rng.next() as u32 & FREE;
+    if rng.below(4) == 0 {
+        value &= !(rng.next() as u32 & OTHER_MASKS);
+    }
+    value
+}
+
+/// A double or two singles, mostly near 1 and often with few bits, so that results stay normal
+/// and some cancel out; now and then with an exponent near an end of the range.
+fn ordinary_quadword(rng: &mut Rng) -> u64 {
+    fn float(rng: &mut Rng, exponent_bits: u32, mantissa_bits: u32) -> u64 {
+        const NEAR: u64 = 6;
+        let infinity = (1u64 << exponent_bits) - 1;
+        let exponent = match rng.below(40) {
+            0 => rng.below(NEAR),
+            1 => infinity - rng.below(NEAR),
+            // The product of two such is near an end.
+            2 => infinity / 4 + rng.below(NEAR),
+            3 => infinity / 4 * 3 + rng.below(NEAR),
+            _ => infinity / 2 - NEAR / 2 + rng.below(NEAR),
+        };
+        let mantissa = rng.next() & ((1 << mantissa_bits) - 1);
+        let mantissa = match rng.below(4) {
+            0 => 0,
+            1 => mantissa & (0xf << (mantissa_bits - 4)),
+            _ => mantissa,
+        };
+        if rng.below(40) == 0 {
+            return 0;
+        }
+        rng.below(2) << (exponent_bits + mantissa_bits) | exponent << mantissa_bits | mantissa
+    }
+    if rng.below(2) == 0 {
+        float(rng, 11, 52)
+    } else {
+        float(rng, 8, 23) | float(rng, 8, 23) << 32
+    }
+}
+
+fn ordinary_lane(rng: &mut Rng) -> u128 {
+    if rng.below(10) == 0 {
+        return random_lane(rng);
+    }
+    ordinary_quadword(rng) as u128 | (ordinary_quadword(rng) as u128) << 64
+}
+
 /// A vector lane pair: random bits, or floats that make every kind of result.
 fn random_lane(rng: &mut Rng) -> u128 {
     const DOUBLES: [f64; 10] = [
@@ -2057,8 +2201,13 @@ struct Machine {
     page_tables: u64,
     /// The descriptor tables and handlers of `system.rs`, for every round.
     system_image: Vec<u8>,
+    /// CS and SS of CPL 0 and 3, for `start_again`.
+    privileges: [(Seg, Seg); 2],
     /// The end of the last `int n` or `int3` delivered.
     after_interrupt: u64,
+    /// The window page that the instruction bytes of an exit reached into, this round
+    /// (`Lockstep::allow_read_ahead`).
+    read_ahead: Vec<u64>,
 }
 
 impl Machine {
@@ -2086,7 +2235,9 @@ impl Machine {
             table,
             page_tables,
             system_image: Vec::new(),
+            privileges: Default::default(),
             after_interrupt: 0,
+            read_ahead: Vec::new(),
         };
         if config.system {
             machine.install_system(config);
@@ -2245,11 +2396,15 @@ impl Machine {
             .collect()
     }
 
-    fn fill_window(&mut self, seed: u64) {
+    fn fill_window(&mut self, config: Config, seed: u64) {
         let mut rng = Rng(seed ^ 0x5555_aaaa | 1);
         let mut data = vec![0u8; (WINDOW_PAGES * PAGE) as usize];
         for chunk in data.chunks_mut(8) {
-            let value = if rng.0 & 3 == 0 { 0 } else { rng.next() };
+            let value = match rng.0 & 3 {
+                0 => 0,
+                _ if config.ordinary_floats => ordinary_quadword(&mut rng),
+                _ => rng.next(),
+            };
             chunk.copy_from_slice(&value.to_le_bytes());
             rng.next();
         }
@@ -2274,7 +2429,8 @@ impl Machine {
                 let byte = if rng.below(2) == 0 { 0 } else { rng.below(8) };
                 return WINDOW + *rng.pick(&DEVICE_PAGES) * PAGE + register + byte;
             }
-            let page = if rng.below(12) == 0 {
+            // A program can have cleared the whole page table (`rep stos` at CR3).
+            let page = if rng.below(12) == 0 || usable.is_empty() {
                 rng.below(WINDOW_PAGES)
             } else {
                 *rng.pick(&usable[..usable.len().min(12)])
@@ -2330,16 +2486,21 @@ impl Machine {
                 value
             };
         }
+        let lane = if config.ordinary_floats {
+            ordinary_lane
+        } else {
+            random_lane
+        };
         for register in 0..16 {
-            cpu.xmm[register] = random_lane(&mut rng);
-            cpu.ymm_hi[register] = random_lane(&mut rng);
-            cpu.zmm_hi[register] = [random_lane(&mut rng), random_lane(&mut rng)];
-            cpu.zmm_extra[register] = std::array::from_fn(|_| random_lane(&mut rng));
+            cpu.xmm[register] = lane(&mut rng);
+            cpu.ymm_hi[register] = lane(&mut rng);
+            cpu.zmm_hi[register] = [lane(&mut rng), lane(&mut rng)];
+            cpu.zmm_extra[register] = std::array::from_fn(|_| lane(&mut rng));
         }
         for mask in &mut cpu.opmask {
             *mask = random_value(&mut rng);
         }
-        cpu.mxcsr = random_mxcsr(&mut rng);
+        cpu.mxcsr = random_mxcsr_for(config, &mut rng);
         cpu.fcw = 0x37f;
         cpu.fsw = 0;
         cpu.ftw = 0;
@@ -2389,9 +2550,11 @@ struct Lockstep {
     /// The registers the last round began with.
     round_start: String,
     describe_rounds: bool,
-    /// An exit the harness has no answer to (`Machine::handle_exit`) ended `Config::transparent`'s
-    /// comparison for this program.
+    /// The engines may differ from here on, so the rest of the program says nothing: after an exit
+    /// the harness has no answer to (`run_jit`), or where they used a stale translation.
     gave_up: bool,
+    /// How far apart the clocks may be after the last `run_jit` (`cut_long_rep`).
+    clock_slack: u64,
     coverage: Coverage,
 }
 
@@ -2409,6 +2572,14 @@ struct Coverage {
     vm_exits: u64,
     /// Of `vm_exits`, those from the middle of an event's delivery.
     delivery_exits: u64,
+    /// Programs that `run_jit` gave up on, and differences dropped because of a page-table entry
+    /// changed without its `invlpg`. Either hides bugs if it is more than a tiny share.
+    given_up: u64,
+    stale_translations: u64,
+    /// Stops after such a change without a difference, where both TLBs were flushed.
+    stale_translations_flushed: u64,
+    /// Stops where the clocks differed by a tick a cut `rep` explains.
+    clock_differences: u64,
     instructions: u64,
 }
 
@@ -2423,12 +2594,13 @@ struct RoundPlan {
 impl Lockstep {
     /// Machines for the batch of the program `seed`; `None` on a host without a JIT.
     fn new(config: Config, seed: u64) -> Option<Lockstep> {
-        /// Where the JIT's RAM starts in a host page: WebAssembly's allocator promises 8 bytes,
-        /// a native mapping whole pages, of which cmpxchg16b needs 16.
-        const RAM_PAGE_OFFSETS: [usize; 4] = if cfg!(target_arch = "wasm32") {
-            [0, 8, 16, 40]
+        /// Where the JIT's RAM starts in a host page. A machine's starts one (`GuestRam::zeroed`),
+        /// which would hide a test of the host address where the guest's counts. The host's
+        /// atomics need 8 bytes, natively cmpxchg16b's 16.
+        const RAM_PAGE_OFFSETS: &[usize] = if cfg!(target_arch = "wasm32") {
+            &[0, 8, 16, 40]
         } else {
-            [0, 16, 32, 48]
+            &[0, 8, 16, 32, 40]
         };
         let mut interpreter = Machine::new(config, MACHINE_SEED);
         let mut jit = Machine::new(config, MACHINE_SEED);
@@ -2452,6 +2624,7 @@ impl Lockstep {
             round_start: String::new(),
             describe_rounds: false,
             gave_up: false,
+            clock_slack: 0,
             coverage: Coverage::default(),
         })
     }
@@ -2460,7 +2633,38 @@ impl Lockstep {
         [&mut self.interpreter, &mut self.jit]
     }
 
-    fn compare(&self, slot_address: u64) -> Option<String> {
+    /// Runs the interpreter's machine for the `retired` ticks the JIT's took to `stop`. Where the
+    /// clocks may differ (`clock_slack`) it goes to the same state instead, if one is that near,
+    /// and takes over the JIT's clock.
+    fn run_interpreter(&mut self, retired: u64, stop: &Stop, slot_address: u64) -> Stop {
+        let slack = std::mem::take(&mut self.clock_slack);
+        if slack == 0 {
+            return self.interpreter.harness.run(retired);
+        }
+        let clock = self.jit.harness.cpu.icount;
+        let mut expected = self
+            .interpreter
+            .harness
+            .run(retired.saturating_sub(slack).max(1));
+        loop {
+            let ticks = self.interpreter.harness.cpu.icount;
+            if ticks.abs_diff(clock) <= slack && expected == *stop {
+                self.interpreter.harness.cpu.icount = clock;
+                if self.compare(slot_address).is_none() {
+                    self.coverage.clock_differences += (ticks != clock) as u64;
+                    return expected;
+                }
+                self.interpreter.harness.cpu.icount = ticks;
+            }
+            if expected != Stop::Limit || ticks >= clock + slack {
+                return expected;
+            }
+            expected = self.interpreter.harness.run(1);
+        }
+    }
+
+    fn compare(&mut self, slot_address: u64) -> Option<String> {
+        self.allow_read_ahead();
         let (jit, interpreter) = (&self.jit.harness, &self.interpreter.harness);
         let (ours, oracle) = (jit.snapshot(), interpreter.snapshot());
         if ours != oracle {
@@ -2553,6 +2757,7 @@ impl Lockstep {
         if config.guest {
             for machine in self.both() {
                 machine.leave_guest();
+                machine.read_ahead.clear();
             }
         }
         if plan.index != 0 && rng.below(5) == 0 {
@@ -2564,7 +2769,7 @@ impl Lockstep {
                 machine.harness.cpu.flush_tlb();
             }
         }
-        let code_base = if rng.below(3) == 0 {
+        let code_base = if rng.below(3) == 0 || config.repeats {
             CODE_ALIAS + (slot_address - CODE_AREA)
         } else {
             slot_address
@@ -2576,7 +2781,13 @@ impl Lockstep {
         // For a program that runs off its end (a reduced one may).
         code.extend([HLT; TRAILING_HALTS]);
         let twin = config.system.then(|| {
-            let (mut twin, _) = program.twin(plan.seed).assemble(base);
+            // The same one every round with `Config::repeats`, or writing it would drop its blocks.
+            let seed = if config.repeats {
+                slot_address
+            } else {
+                plan.seed
+            };
+            let (mut twin, _) = program.twin(seed).assemble(base);
             twin.extend([HLT; TRAILING_HALTS]);
             twin
         });
@@ -2599,6 +2810,8 @@ impl Lockstep {
             String::new()
         };
         self.coverage.rounds += 1;
+        let first_registers = self.interpreter.harness.cpu.gpr;
+        let mut repeats = if config.repeats { REPEATS } else { 0 };
         let begin = self.interpreter.harness.cpu.icount;
         for _ in 0..MAX_STOPS {
             let used = self.interpreter.harness.cpu.icount - begin;
@@ -2611,8 +2824,10 @@ impl Lockstep {
                 ROUND_BUDGET - used
             };
             let from = self.interpreter.harness.cpu.rip;
+            let mapped = config.system.then(|| self.interpreter.mappings());
             let stop = self.run_jit(slot_address, budget, &mut rng);
             if self.gave_up {
+                self.coverage.given_up += 1;
                 return None;
             }
             let retired = self
@@ -2627,14 +2842,32 @@ impl Lockstep {
                     retired as i64
                 ));
             }
-            let expected = self.interpreter.harness.run(retired);
+            let expected = self.run_interpreter(retired, &stop, slot_address);
+            // Without the `invlpg` of a `remap` either translation may be used (SDM 3A 4.10), and
+            // each engine's TLB holds what it happens to hold.
+            if mapped.is_some_and(|mapped| {
+                self.interpreter.has_stray_mapping(
+                    &mapped,
+                    slot_address + offset,
+                    &code,
+                    twin.as_deref(),
+                )
+            }) {
+                if stop != expected || self.compare(slot_address).is_some() {
+                    self.coverage.stale_translations += 1;
+                    self.gave_up = true;
+                    return None;
+                }
+                for machine in self.both() {
+                    machine.harness.cpu.flush_tlb();
+                }
+                self.coverage.stale_translations_flushed += 1;
+            }
             if stop != expected {
+                let difference = self.compare(slot_address).unwrap_or_default();
                 return Some(format!(
-                    "round {} from {from:#x}, {retired} instructions: jit {stop:?} at {:#x}, interpreter {expected:?} at {:#x}, {}",
-                    plan.index,
-                    self.jit.harness.cpu.rip,
-                    self.interpreter.harness.cpu.rip,
-                    self.compare(slot_address).unwrap_or_default(),
+                    "round {} from {from:#x}, {retired} instructions: jit {stop:?} at {:#x}, interpreter {expected:?} at {:#x}, {difference}",
+                    plan.index, self.jit.harness.cpu.rip, self.interpreter.harness.cpu.rip,
                 ));
             }
             if let Some(difference) = self.compare(slot_address) {
@@ -2679,6 +2912,13 @@ impl Lockstep {
                     }
                     if !entered {
                         break;
+                    }
+                }
+                Stop::Halted if repeats > 0 => {
+                    repeats -= 1;
+                    let user = config.user && rng.below(2) == 0;
+                    for machine in self.both() {
+                        machine.start_again(base, first_registers, user);
                     }
                 }
                 Stop::Halted | Stop::Exit(_) => break,
@@ -2737,6 +2977,13 @@ impl Lockstep {
                                 {
                                     return end;
                                 }
+                            }
+                        }
+                        _ if repeats > 0 => {
+                            repeats -= 1;
+                            let user = config.user && rng.below(2) == 0;
+                            for machine in self.both() {
+                                machine.start_again(base, first_registers, user);
                             }
                         }
                         _ => break,
@@ -2843,7 +3090,7 @@ impl Case {
     fn run(&self, lockstep: &mut Lockstep, rounds: &[u64], deadlines: bool) -> Option<String> {
         let slot_address = self.slot_address();
         for machine in lockstep.both() {
-            machine.fill_window(self.seed);
+            machine.fill_window(self.config, self.seed);
         }
         lockstep.gave_up = false;
         rounds.iter().find_map(|&index| {
@@ -2940,8 +3187,9 @@ impl Case {
 const MACHINE_SEED: u64 = 0x1357_9bdf;
 
 /// Runs programs `first..first + count` of `config`; returns the first failure.
-fn run_batch(config: Config, first: u64, count: u64, report: bool) -> Option<String> {
+fn run_batch(config: Config, first: u64, count: u64, coverage: &mut Coverage) -> Option<String> {
     let mut lockstep = Lockstep::new(config, first)?;
+    lockstep.coverage = std::mem::take(coverage);
     let mut probe = Probe::new(config);
     let rounds: Vec<u64> = (0..ROUNDS).collect();
     for index in 0..count {
@@ -2953,14 +3201,12 @@ fn run_batch(config: Config, first: u64, count: u64, report: bool) -> Option<Str
         }
         let case = Case::new(config, first + index, index % CODE_SLOTS, &mut probe);
         if let Some(difference) = case.run(&mut lockstep, &rounds, true) {
+            *coverage = std::mem::take(&mut lockstep.coverage);
             drop(lockstep);
             return Some(case.reduce(difference));
         }
     }
-    if report {
-        let stats = lockstep.jit.harness.cpu.jit.as_ref().unwrap().stats();
-        println!("{config:?}\n  {:?}\n  {stats:?}", lockstep.coverage);
-    }
+    *coverage = lockstep.coverage;
     None
 }
 
@@ -2968,7 +3214,7 @@ fn run_batch(config: Config, first: u64, count: u64, report: bool) -> Option<Str
 fn check_config(config: Config) {
     const PROGRAMS: u64 = 48;
     let _guard = super::serialize_jit_tests();
-    if let Some(failure) = run_batch(config, 1, PROGRAMS, false) {
+    if let Some(failure) = run_batch(config, 1, PROGRAMS, &mut Coverage::default()) {
         panic!("{failure}");
     }
 }
@@ -3017,6 +3263,10 @@ fuzz_tests! {
     programs_with_interrupts_in_a_guest_at_both_privileges => 38,
     programs_with_interrupts_that_must_not_notice_a_hypervisor => 40,
     memory_programs_with_shadow_stacks_that_must_not_notice_a_hypervisor => 41,
+    repeated_programs_with_remapped_code_at_both_privileges => 44,
+    repeated_programs_that_must_not_notice_a_hypervisor => 46,
+    float_programs_the_jit_computes_in_line => 48,
+    float_programs_the_jit_computes_in_line_with_flags_in_flight => 49,
 }
 
 #[test]
@@ -3087,12 +3337,12 @@ fn run_hunt() {
     let started = std::time::Instant::now();
     let mut failures = 0;
     let mut programs = 0;
-    let first = seed;
+    let mut coverage: [Coverage; CONFIGS.len()] = std::array::from_fn(|_| Coverage::default());
     'hunt: loop {
         for (index, &config) in CONFIGS.iter().enumerate() {
             let config = Config {
-                ordered,
-                flags,
+                ordered: config.ordered || ordered,
+                flags: config.flags || flags,
                 sequences: config.sequences || (sequences && config.vectors),
                 uncommon: config.uncommon || uncommon,
                 devices: config.devices || devices,
@@ -3104,7 +3354,7 @@ fn run_hunt() {
             if started.elapsed().as_secs() >= seconds {
                 break 'hunt;
             }
-            if let Some(failure) = run_batch(config, seed, CODE_SLOTS, seed == first) {
+            if let Some(failure) = run_batch(config, seed, CODE_SLOTS, &mut coverage[index]) {
                 println!("FAILURE config {index}: {failure}\n");
                 failures += 1;
                 if failures >= MAX_FAILURES {
@@ -3114,6 +3364,11 @@ fn run_hunt() {
             programs += CODE_SLOTS;
         }
         seed += CODE_SLOTS;
+    }
+    for (index, coverage) in coverage.iter().enumerate() {
+        if coverage.rounds != 0 {
+            println!("config {index}: {coverage:?}");
+        }
     }
     println!("{programs} programs up to seed {seed}, {failures} failures");
     assert_eq!(failures, 0);

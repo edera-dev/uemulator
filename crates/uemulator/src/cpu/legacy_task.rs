@@ -206,7 +206,8 @@ impl Cpu {
             let mask = self.stack_mask();
             sp = sp.wrapping_sub(4) & mask;
             let linear = self.stack_linear(sp, 4, true)?;
-            self.write_sys(linear, 4, code as u64)?;
+            // With the new task's rights: its CPL is in force.
+            self.write_stack(linear, 4, code as u64)?;
             self.set_stack_pointer(sp);
         }
         if debug_trap {

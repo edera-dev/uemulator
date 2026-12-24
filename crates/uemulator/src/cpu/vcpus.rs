@@ -323,6 +323,19 @@ impl VcpuLinks {
         self.device_waker.register_current();
     }
 
+    /// The device thread's tick, after which it sleeps unless there is work by then. The flag goes
+    /// up before the tick, not after it: what a vCPU gives the devices once the tick has let go of
+    /// their lock finds it up, and its wake-up ends the sleep before it starts.
+    pub fn tick_before_sleep(
+        &self,
+        devices: &crate::dev::handle::DevHandle,
+        now: u64,
+        mem: &mut GuestMem,
+    ) {
+        self.device_sleeping.store(true, Ordering::SeqCst);
+        devices.lock().tick(now, mem);
+    }
+
     #[cfg(test)]
     pub fn set_device_sleeping(&self) {
         self.device_sleeping.store(true, Ordering::SeqCst);
@@ -1207,16 +1220,13 @@ pub(crate) fn run_threaded(
             continue;
         }
         let now = wall.as_ref().map_or(0, WallClock::elapsed_ns);
-        // Before the tick, not after it: what a vCPU gives the devices once the tick has let go of
-        // their lock finds the flag up, and its wake-up ends the sleep below before it starts.
-        links.device_sleeping.store(true, Ordering::SeqCst);
         // A device can write code and then publish a used-ring entry in this tick. The barrier
         // stays up until the JIT and decode invalidations are visible, even though the device
         // lock is released before the JIT cache lock is taken.
         let written_code_pages = {
             let mut mem = GuestMem::for_pages(&mut ram, &flags)
                 .with_code_write_barrier(Some(&links.dma_in_flight));
-            device_handle.lock().tick(now, &mut mem);
+            links.tick_before_sleep(&device_handle, now, &mut mem);
             mem.code_pages_written
         };
         links.finish_device_writes(written_code_pages, device_jit.as_deref(), &flags);

@@ -677,7 +677,7 @@ impl Port {
                 Ending::Register(TaskFile::ok())
             }
             CMD_FLUSH_CACHE | CMD_FLUSH_CACHE_EXT => {
-                if drive.disk.wants_worker(DiskOperation::Flush, 0) {
+                if drive.disk.queues(DiskOperation::Flush, 0) {
                     let job = DiskJob::new(DiskOperation::Flush, 0, Vec::new(), ());
                     drive.disk.submit(job);
                     return Ending::Pending;

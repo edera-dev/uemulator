@@ -586,6 +586,9 @@ impl MachineConfig {
 
     /// Guest RAM, `MIN_MEMORY_MIB` to `MAX_MEMORY_MIB` (default 512). RAM beyond 3 GiB is placed
     /// above 4 GiB, as on a PC: the memory map the guest gets has a hole between them.
+    ///
+    /// In WebAssembly, RAM of 256 MiB or more is grown memory that stays with the instance when the
+    /// machine is dropped: make an instance for every machine.
     pub fn memory_mib(mut self, n: usize) -> Self {
         self.memory_mib = n;
         self

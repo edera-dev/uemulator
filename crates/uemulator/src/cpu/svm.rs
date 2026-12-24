@@ -1388,10 +1388,9 @@ impl Cpu {
         if event & EVENTINJ_VALID != 0 {
             // `int n`, `int3` and `into` return to the nRIP the hypervisor gives; RIP is on the
             // instruction, where an exit during the delivery leaves it.
-            if event_type == EVENT_TYPE_SOFTWARE
-                || (event_type == EVENT_TYPE_EXCEPTION
-                    && matches!(vector, VECTOR_BREAKPOINT | VECTOR_OVERFLOW))
-            {
+            let breakpoint_or_overflow = event_type == EVENT_TYPE_EXCEPTION
+                && matches!(vector, VECTOR_BREAKPOINT | VECTOR_OVERFLOW);
+            if event_type == EVENT_TYPE_SOFTWARE || breakpoint_or_overflow {
                 self.software_interrupt = Some(SoftwareInterrupt {
                     start: self.rip,
                     int_n: event_type == EVENT_TYPE_SOFTWARE,
@@ -1401,7 +1400,10 @@ impl Cpu {
             let reason = match event_type {
                 EVENT_TYPE_INTERRUPT => self.deliver_hardware_interrupt(vector),
                 EVENT_TYPE_NMI => self.deliver_virtual_nmi(),
-                EVENT_TYPE_EXCEPTION => self.deliver_event(vector, error_code, false),
+                // `int3` and `into` have the gate's DPL checked (APM vol. 2, 15.20).
+                EVENT_TYPE_EXCEPTION => {
+                    self.deliver_event(vector, error_code, breakpoint_or_overflow)
+                }
                 EVENT_TYPE_SOFTWARE => self.deliver_event(vector, None, true),
                 _ => None,
             };
@@ -2481,6 +2483,10 @@ impl Cpu {
                 };
             Err(cpu.request_vmexit(VMEXIT_NPF, info, guest_physical, 0))
         };
+        // A guest-physical address has up to 52 bits; four levels reach 48 of them.
+        if guest_physical >> (NPT_PAGE_SHIFT + NPT_INDEX_BITS * levels) != 0 {
+            return fault(self, false, false);
+        }
         let mut table = root & NPT_ADDRESS_MASK;
         let mut writable = true;
         let mut no_execute = false;
@@ -2564,14 +2570,14 @@ pub(crate) mod fuzz_support {
     /// The instructions `Cpu::enter_guest_as_it_is` intercepts, all with a `next_rip`.
     const INTERCEPTS: u32 =
         INTERCEPT_RDTSC | INTERCEPT_PUSHF | INTERCEPT_POPF | INTERCEPT_CPUID | INTERCEPT_PAUSE;
-    /// Those of SVM itself, which code that changed itself can come to have.
+    /// Those of SVM itself, which code that changed itself can come to have. Not skinit, #UD
+    /// without the intercept: its CPL check comes before that and would make it #GP.
     const SVM_INTERCEPTS: u32 = INTERCEPT_VMRUN
         | INTERCEPT_VMMCALL
         | INTERCEPT_VMLOAD
         | INTERCEPT_VMSAVE
         | INTERCEPT_STGI
-        | INTERCEPT_CLGI
-        | INTERCEPT_SKINIT;
+        | INTERCEPT_CLGI;
     /// In `VMCB_INTERCEPT5`, the upper half of the same quadword.
     const BROADCAST_INTERCEPTS: u32 = INTERCEPT_INVLPGB | INTERCEPT_TLBSYNC;
 
@@ -2696,6 +2702,20 @@ pub(crate) mod fuzz_support {
 
         pub(crate) fn guest_rip(&mut self, vmcb: u64) -> u64 {
             self.vmcb_read(vmcb, SAVE_RIP, 8)
+        }
+
+        /// The bytes at the guest's rip, as many as could be fetched at a nested page fault: none
+        /// at a fault for a page table that the fetch needs as well.
+        pub(crate) fn guest_instruction(&mut self, vmcb: u64) -> Vec<u8> {
+            let count = self.vmcb_read(vmcb, VMCB_INSTRUCTION_BYTES_FETCHED, 1);
+            (0..count)
+                .map(|at| self.vmcb_read(vmcb, VMCB_INSTRUCTION_BYTES + at, 1) as u8)
+                .collect()
+        }
+
+        /// Whether the nested page fault that the guest left for was an instruction fetch's.
+        pub(crate) fn guest_was_fetching(&mut self, vmcb: u64) -> bool {
+            self.vmcb_read(vmcb, VMCB_EXITINFO1, 8) & NPF_FETCH != 0
         }
 
         /// Puts the guest after the instruction it left at.
@@ -4416,6 +4436,23 @@ mod tests {
         assert_eq!(get(&h, SAVE_RAX, 8), 0xfeed_face_cafe_beef);
     }
 
+    /// Four levels translate 48 bits: the rest of a guest-physical address must not be dropped, or
+    /// it names another page.
+    #[test]
+    fn a_guest_physical_address_beyond_the_nested_tables_is_a_nested_page_fault() {
+        const BEYOND_FOUR_LEVELS: u64 = 1 << 48;
+        let mut h = nested_rig(&[0x0f, 0xa2]);
+        let table = get(&h, SAVE_CR3, 8) | BEYOND_FOUR_LEVELS;
+        put(&mut h, SAVE_CR3, 8, table);
+        run(&mut h);
+        assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_NPF);
+        let address = get(&h, VMCB_EXITINFO2, 8);
+        assert_eq!(address & !(PAGE_SIZE - 1), table & NPT_ADDRESS_MASK);
+        let info = get(&h, VMCB_EXITINFO1, 8);
+        assert_eq!(info & (NPF_PRESENT | NPF_RESERVED), 0);
+        assert_ne!(info & NPF_GUEST_TABLE_WALK, 0);
+    }
+
     #[test]
     fn a_guest_without_paging_still_goes_through_the_nested_tables() {
         // Real mode, CS.base = the remapped guest-physical page; the code exists only at the
@@ -5548,6 +5585,7 @@ mod tests {
     /// Another vCPU's interrupt ends the `hlt` of a guest with AVIC, through the doorbell MSR or an
     /// IPI from its own guest, although the halted vCPU's host has physical interrupts masked.
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "needs threads")]
     fn an_avic_doorbell_ends_a_guests_halt() {
         use crate::cpu::smp_tests::start_in_long_mode;
         use crate::testkit::{run_smp_with, run_threads_with};
@@ -6979,6 +7017,36 @@ mod tests {
         assert_eq!(get(&h, VMCB_EXITCODE, 8), VMEXIT_EXCEPTION + 3);
         assert_eq!(get(&h, SAVE_RIP, 8), GUEST_CODE + 1);
         assert_eq!(get(&h, VMCB_NEXT_RIP, 8), GUEST_CODE + 2);
+    }
+
+    /// APM vol. 2, 15.20: injecting vector 3 or 4 as an exception is `int3` or `into`, whose gate
+    /// has to let the guest's CPL in.
+    #[test]
+    fn an_injected_int3_or_into_checks_the_gates_dpl() {
+        const GATE_DPL_3: u8 = 3 << 5;
+        for vector in [3u8, 4] {
+            for dpl3 in [false, true] {
+                let mut h = rig_with_handler(ASM_HLT, ASM_CPUID, &[vector]);
+                if dpl3 {
+                    let attributes = IDT + vector as u64 * 16 + 5;
+                    let value = h.read(attributes, 1)[0];
+                    h.write(attributes, &[value | GATE_DPL_3]);
+                }
+                put(&mut h, SAVE_CPL, 1, 3);
+                // No TSS: past the gate, the delivery ends in #TS.
+                put(&mut h, VMCB_INTERCEPT_EXCEPTIONS, 4, 1 << 13 | 1 << 10);
+                let event = EVENTINJ_VALID | (EVENT_TYPE_EXCEPTION << EVENTINJ_TYPE_SHIFT);
+                put(&mut h, VMCB_EVENTINJ, 4, (event | vector as u32) as u64);
+                run(&mut h);
+                let (exit, error_code) = if dpl3 {
+                    (VMEXIT_EXCEPTION + 10, 0)
+                } else {
+                    (VMEXIT_EXCEPTION + 13, vector as u64 * 8 + 2)
+                };
+                assert_eq!(get(&h, VMCB_EXITCODE, 8), exit, "{vector} {dpl3}");
+                assert_eq!(get(&h, VMCB_EXITINFO1, 8), error_code, "{vector} {dpl3}");
+            }
+        }
     }
 
     /// What an injected `int n`, `int3` or `into` pushes is the VMCB's nRIP: the hypervisor leaves

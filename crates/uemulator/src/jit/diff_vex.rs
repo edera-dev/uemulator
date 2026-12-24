@@ -417,8 +417,8 @@ fn misaligned_vmovdqa_faults_alike() {
     }
 }
 
-/// The allocator need not align guest RAM to a vector, so its host address says nothing about an
-/// operand's alignment: `Gen::require_alignment` in `emit_wasm.rs`.
+/// A machine's RAM starts a page of the host (`GuestRam::zeroed`), where a test of the host address
+/// for an operand's alignment would go unnoticed: `Gen::require_alignment` in `emit_wasm.rs`.
 const RAM_PAGE_OFFSETS: [usize; 4] = [0, 8, 16, 32];
 
 #[test]
