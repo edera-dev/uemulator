@@ -248,6 +248,8 @@ const SCRATCH: u32 = 12;
 const SCRATCH_B: u32 = 13;
 /// Where an exit goes (`Gen::exit_to_known_rip`), when no helper's status can matter any more.
 const EXIT_RIP: u32 = STATUS;
+/// The `Transition` such an exit counts as if it falls to the stub, with the `jit-stats` feature.
+const EXIT_KIND: u32 = SCRATCH_B;
 /// The carry-in of an adc or sbb, and the CF an inc or dec keeps and records in `lazy_src`.
 const CARRY: u32 = 14;
 /// CF and OF, 0 or 1, where an instruction replaced them alone (`Gen::split_carry`).
@@ -614,6 +616,10 @@ pub(crate) struct Gen<'a> {
     /// The block jumps back to its own first instruction, and its body is a wasm `loop` opened
     /// at this `Code::depth` (`Gen::back_edge`).
     self_loop: Option<u32>,
+    /// The `Code::depth` of the wasm `block` around the body, behind which `finish` puts the one
+    /// copy of what every exit without a link does (`Gen::unlinked_exits`); `None` without
+    /// chaining.
+    unlinked_exits: Option<u32>,
     /// The block's internal branches and joins (`blocks::RegionPlan`), set by `compile`.
     plan: RegionPlan,
     /// For each internal branch (by its instruction's index), the `Code::depth` of the wasm
@@ -836,6 +842,7 @@ impl<'a> Gen<'a> {
             flag_dead_exits: &[],
             last: false,
             self_loop: None,
+            unlinked_exits: None,
             plan: RegionPlan::default(),
             branch_landings: Vec::new(),
             join_blocks: Vec::new(),
@@ -960,13 +967,18 @@ impl<'a> Gen<'a> {
         self.c.op(op::END);
     }
 
-    /// Closes the function body, and the self-loop around it if there is one.
+    /// Closes the function body, and the self-loop around it if there is one, and puts the unlinked
+    /// exits' code behind it.
     fn finish(&mut self) {
         if self.self_loop.is_some() {
             self.end();
             // Never reached, but to the validator the end of a loop without a result is, and the
             // function owes an i64 there.
             self.c.op(op::UNREACHABLE);
+        }
+        if self.unlinked_exits.is_some() {
+            self.end();
+            self.unlinked_exits();
         }
         self.end();
     }
@@ -1220,10 +1232,8 @@ impl<'a> Gen<'a> {
     }
 
     /// Pays `icount` for an exit after `retired` instructions, the successor's first included, and
-    /// opens a wasm `block` around the way straight to the successor, which the caller ends in
-    /// front of its stub call: the event budget and `block_exit_requested` checks the stub would
-    /// make leave it (in that order: a store of this very block may have invalidated the target).
-    fn pay_and_check(&mut self, retired: u32) {
+    /// leaves it in `SCRATCH`.
+    fn pay(&mut self, retired: u32) {
         let owed = retired - self.prepaid_insns;
         self.c
             .local_get(CPU)
@@ -1237,6 +1247,13 @@ impl<'a> Gen<'a> {
             // The next block's own accounting must not subtract this block's prepayment.
             self.store_cpu_u64(PREPAID_ICOUNT, 0);
         }
+    }
+
+    /// With the `icount` just paid in `SCRATCH`, opens a wasm `block` around the way straight to the
+    /// successor, which the caller ends in front of its stub call: the event budget and
+    /// `block_exit_requested` checks the stub would make leave it (in that order: a store of this
+    /// very block may have invalidated the target).
+    fn begin_checked_exit(&mut self) {
         self.c.begin_block();
         self.c
             .local_get(SCRATCH)
@@ -1272,7 +1289,8 @@ impl<'a> Gen<'a> {
         if !flags_dead {
             self.materialize_flags();
         }
-        self.pay_and_check(retired);
+        self.pay(retired);
+        self.begin_checked_exit();
         self.c
             .i32_const(cell as i32)
             .mem(op::I32_LOAD, LINK_CELL_SLOT)
@@ -1306,7 +1324,8 @@ impl<'a> Gen<'a> {
         if !flags_dead {
             self.materialize_flags();
         }
-        self.pay_and_check(retired);
+        self.pay(retired);
+        self.begin_checked_exit();
         let label = self.c.depth() - loop_depth;
         self.c.br(label);
         self.end();
@@ -1344,20 +1363,34 @@ impl<'a> Gen<'a> {
         self.exit_to_known_rip(Transition::StubIndirect, retired);
     }
 
-    /// `chain_exit` with `Cpu::rip` in `EXIT_RIP` too. With chaining that is a tail call of the
-    /// block the jump targets have for that rip, else (counted as `stub_kind`) of the stub, which
-    /// wants `icount` as just stored and already including the successor's first instruction (see
-    /// `compile_chain_stub`): the block pays for its own instructions except those paid ahead of a
-    /// helper, plus that one (the run loop's charge for this block's first instruction stands in
-    /// for the successor's). Without chaining it returns to the run loop.
+    /// `chain_exit` with `Cpu::rip` in `EXIT_RIP` too. With chaining it pays for its own instructions
+    /// except those paid ahead of a helper, plus the successor's first (the run loop's charge for
+    /// this block's first instruction stands in for that one), and goes on in `unlinked_exits`.
+    /// Without, it returns to the run loop.
     fn exit_to_known_rip(&mut self, stub_kind: Transition, retired: u32) {
         let outer = self.c.enter_role(Role::Exit);
-        if self.addrs.chain == 0 {
-            self.exit_ok(retired);
-            self.c.leave_role(outer);
-            return;
+        match self.unlinked_exits {
+            None => self.exit_ok(retired),
+            Some(exits_depth) => {
+                self.pay(retired);
+                if transitions::counter_offset(stub_kind).is_some() {
+                    self.c.i64_const(stub_kind as i64).local_set(EXIT_KIND);
+                }
+                let label = self.c.depth() - exits_depth;
+                self.c.br(label);
+            }
         }
-        self.pay_and_check(retired);
+        self.c.leave_role(outer);
+    }
+
+    /// Where the exits that have no link meet, with the rip in `EXIT_RIP` and the `icount` just paid
+    /// in `SCRATCH`: a tail call of the block the jump targets have for that rip, else of the stub,
+    /// which wants `icount` as stored, already including the successor's first instruction (see
+    /// `compile_chain_stub`). Once per block, not at each of its exits, few of which ever run.
+    fn unlinked_exits(&mut self) {
+        self.c.count_from(None, "unlinked exits");
+        let outer = self.c.enter_role(Role::Exit);
+        self.begin_checked_exit();
         if self.addrs.jump_targets != 0 {
             jump_target_entry(&mut self.c, self.addrs.jump_targets, EXIT_RIP, SLOT);
             self.c
@@ -1384,7 +1417,21 @@ impl<'a> Gen<'a> {
             self.call_slot();
         }
         self.end();
-        self.count_transition(stub_kind);
+        for kind in [
+            Transition::StubSamePage,
+            Transition::StubCrossPage,
+            Transition::StubIndirect,
+        ] {
+            if transitions::counter_offset(kind).is_some() {
+                self.c
+                    .local_get(EXIT_KIND)
+                    .i64_const(kind as i64)
+                    .op(op::I64_EQ)
+                    .begin_if(BLOCK_VOID);
+                self.count_transition(kind);
+                self.end();
+            }
+        }
         self.c
             .local_get(CPU)
             .return_call_import(import::CHAIN, &self.addrs.calls);
@@ -8953,6 +9000,10 @@ impl<'a> Gen<'a> {
             .i64_const(PAGE_MASK_NEG)
             .op(op::I64_AND)
             .local_set(PAGE_BASE);
+        if self.addrs.chain != 0 {
+            self.c.begin_block();
+            self.unlinked_exits = Some(self.c.depth());
+        }
         // Without chaining (the lockstep verifier) every block runs once per call; a straddler
         // has no loop to speak of.
         if self.addrs.chain != 0
