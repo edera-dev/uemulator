@@ -701,8 +701,8 @@ pub(crate) struct Cpu {
     #[snapshot(skip)]
     pub tlb_holds_ac_translations: bool,
     /// `shadow_stack_active()` as of entering the running chain of JIT blocks, which near calls and
-    /// returns generated for x86-64 and WebAssembly test to decide whether to touch the shadow
-    /// stack (aarch64 has separate blocks, `code_tag`). `step_block` sets it; within a chain it
+    /// returns generated for WebAssembly test to decide whether to touch the shadow stack (the
+    /// native backends have separate blocks, `code_tag`). `step_block` sets it; within a chain it
     /// cannot go stale because everything that changes the answer (a CPL change, mov to CR0/CR4,
     /// wrmsr, VMRUN, #VMEXIT) ends the block through the run loop. A byte the generated code reads
     /// with one load, rather than CR4, CPL and U_CET/S_CET.
@@ -751,7 +751,7 @@ pub(crate) struct Cpu {
     pub chain_phys_bias: u64,
     /// The return ring generated calls and rets use (`jit::native::ReturnRings`), set by
     /// `set_code_tag`.
-    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     #[snapshot(skip)]
     pub return_ring: u64,
     /// What the jump targets generated code may use were made under (`jit::wasm::JumpTargets`),
@@ -994,11 +994,11 @@ pub(crate) struct Cpu {
     /// `icount` at which `service_events` runs next.
     #[snapshot(skip)]
     pub next_event: u64,
-    /// The `icount` at which running generated code stops: `next_event`, or one below
-    /// any count once `block_exit_requested`. Its count register is relative to this, and it is worked out again
+    /// The `icount` at which running generated code stops: `next_event`, or one below any count
+    /// once `block_exit_requested`. Its own count is relative to this, and it is worked out again
     /// each time Rust returns to generated code (`arch_a64::reload_pinned`,
-    /// `arch_x64::load_icount`), so whoever changes
-    /// either of those two on the vCPU's own thread need not know. Nothing changes them from
+    /// `arch_x64::load_icount`), so whoever changes either of those two on the vCPU's own thread
+    /// need not know. Nothing changes them from
     /// another thread; that goes through `attention`.
     #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     #[snapshot(skip)]
@@ -1480,7 +1480,7 @@ impl Cpu {
             #[cfg(test)]
             test_guarded_float: false,
             jit_code_tag: 0,
-            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             return_ring: 0,
             chain_phys_bias: 0,
             #[cfg(all(feature = "jit", target_arch = "wasm32"))]
@@ -1592,7 +1592,7 @@ impl Cpu {
             && self.nothing_waits();
         if goes_on {
             self.shadow_stack_on = self.shadow_stack_active();
-            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             self.set_code_tag(self.code_tag());
         } else {
             self.eflags |= resume;
@@ -3401,6 +3401,46 @@ mod cpu_tests {
             h.cpu.tick_devices(deadline);
             assert!(matches!(h.cpu.before_step(), BeforeStep::Execute));
             assert_eq!(h.cpu.rip, handler_for(0x40));
+        }
+
+        /// No device access moves `next_event`: a timer armed from the middle of a block that
+        /// links to itself fires at the event tick the block was already running towards.
+        #[test]
+        fn a_timer_armed_inside_a_self_looping_block_interrupts_it_on_time() {
+            // l: mov rdi, rsi; cmp rcx, r8; cmove rdi, rbx; mov [rdi], eax; inc rcx; jmp l
+            const ARM_ONCE_AND_SPIN: [u8; 17] = [
+                0x48, 0x89, 0xf7, 0x4c, 0x39, 0xc1, 0x48, 0x0f, 0x44, 0xfb, 0x89, 0x07, 0x48, 0xff,
+                0xc1, 0xeb, 0xef,
+            ];
+            const LOOP_INSNS: u64 = 6;
+            const ARMING_ROUND: u64 = 1_000;
+            const TIMER_VECTOR: u8 = 0x40;
+            const TIMER_TICKS: u64 = 100;
+            for jit in [false, true] {
+                let mut h = Harness::new(&ARM_ONCE_AND_SPIN);
+                if jit && !h.enable_jit() {
+                    return;
+                }
+                install_idt(&mut h);
+                install_reset_handler(&mut h, TIMER_VECTOR);
+                apic_write(&mut h, APIC_SVR, SVR_ENABLE_ALL);
+                apic_write(&mut h, APIC_LVT_TIMER, TIMER_VECTOR as u32);
+                apic_write(&mut h, APIC_TIMER_DIVIDE, DIVIDE_BY_ONE);
+                h.cpu.gpr[crate::testkit::RAX] = TIMER_TICKS;
+                h.cpu.gpr[crate::testkit::RCX] = 0;
+                h.cpu.gpr[crate::testkit::R8] = ARMING_ROUND;
+                h.cpu.gpr[RBX] = APIC_BASE + APIC_TIMER_INITIAL;
+                h.cpu.gpr[crate::testkit::RSI] = SCRATCH;
+                h.cpu.eflags = RESERVED_ONE | IF;
+                assert!(matches!(h.cpu.run(), ExitReason::Reset));
+                let due =
+                    ARMING_ROUND * LOOP_INSNS + TIMER_TICKS * BUS_CLOCK_PERIOD_NS / NS_PER_INSN;
+                let taken = h.cpu.gpr[crate::testkit::RCX] * LOOP_INSNS;
+                assert!(
+                    (due..=due + EVENT_INTERVAL + 2 * LOOP_INSNS).contains(&taken),
+                    "jit {jit}: due at {due}, taken at {taken}"
+                );
+            }
         }
 
         #[test]

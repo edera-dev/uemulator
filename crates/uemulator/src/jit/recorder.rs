@@ -54,7 +54,7 @@ pub(crate) struct Recorder {
 }
 
 /// What `Recorder::interrupt` interrupted.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy)]
 pub(crate) struct Interrupted {
     #[cfg(jit_profile)]
@@ -115,6 +115,7 @@ impl Recorder {
     }
 
     /// The span open now, for `resume` once the arm inside it (counted apart) is emitted.
+    #[cfg(target_arch = "wasm32")]
     #[inline]
     pub fn interrupt(&self) -> Interrupted {
         Interrupted {
@@ -124,6 +125,7 @@ impl Recorder {
     }
 
     /// Goes on with the span an arm interrupted, whose counter counts the code from `at` on too.
+    #[cfg(target_arch = "wasm32")]
     #[inline]
     pub fn resume(&mut self, interrupted: Interrupted, at: usize) {
         #[cfg(jit_profile)]
