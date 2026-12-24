@@ -3,7 +3,7 @@
 // and for checking the WebAssembly JIT against a real guest without a browser.
 //
 //   node hack/wasm/boot.mjs [--kernel K] [--initrd I] [--disk D [--overlay O]]... [--cdrom ISO]... [--cmdline S] [--memory MiB]
-//                           [--firmware none|uefi|bios] [--cpus N] [--iommu] [--tpm] [--secure-boot] [--no-acpi] [--serial]
+//                           [--firmware none|uefi|bios] [--cpus N] [--iommu] [--tpm] [--secure-boot] [--no-acpi] [--serial] [--reboot]
 //                           [--nvram FILE] [--suspend-to FILE] [--resume-from FILE]
 //                           [--jit-cache FILE [--jit-cache-size MIB]]
 //                           [--hypervisor XEN [--hypervisor-cmdline S]]
@@ -53,6 +53,7 @@
 // JIT host did to stderr. --mark prints the time since the start when its text first shows up, for
 // timing the stages of a boot. --keys types TEXT on the console (JSON string escapes: "\r" is Enter)
 // once --keys-after's text has shown up, or at once: a boot loader menu that waits for a key.
+// --reboot restarts the machine when the guest resets it, as the page can, instead of ending the run.
 // --report prints the same numbers every SECONDS while it runs, with the length of the function
 // table the JIT's blocks occupy: whether a long run's memory stays bounded.
 import {
@@ -88,6 +89,7 @@ const { values } = parseArgs({
     "secure-boot": { type: "boolean", default: false },
     "no-acpi": { type: "boolean", default: false },
     serial: { type: "boolean", default: false },
+    reboot: { type: "boolean", default: false },
     nvram: { type: "string" },
     "jit-cache": { type: "string" },
     "jit-cache-size": { type: "string", default: "128" },
@@ -464,6 +466,7 @@ if (values.gpu) {
 const options =
   (values.gpu ? OPTION.DISPLAY : 0) | (values["no-jit"] ? 0 : OPTION.JIT) | (values["no-acpi"] ? 0 : OPTION.ACPI) |
   (values.iommu ? OPTION.IOMMU : 0) | (values.serial ? OPTION.SERIAL_CONSOLE : 0) | OPTION.RNG |
+  (values.reboot ? OPTION.REBOOT : 0) |
   (values.debug ? OPTION.DEBUG : 0) | (values.tpm ? OPTION.TPM : 0) | (values["secure-boot"] ? OPTION.SECURE_BOOT : 0);
 const failed = wasm.uw_create(
   upload(kernel), kernel.length, upload(initrd), initrd.length, upload(cmdline), cmdline.length,
