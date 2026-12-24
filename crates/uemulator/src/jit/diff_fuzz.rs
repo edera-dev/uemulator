@@ -152,6 +152,8 @@ struct Config {
     /// Runs as an SVM guest whose nested pages miss rights (`guest.rs`).
     guest: bool,
     /// Only the JIT's machine is a guest, which must make no difference.
+    /// One it may make, so rare that nothing looks for it: a `rep stos` that has overwritten
+    /// itself is fetched again after a #VMEXIT, and without one runs to its end.
     transparent: bool,
     /// `system` programs also return and call with the frames of `system::far_transfer`.
     far_transfers: bool,
@@ -2427,7 +2429,8 @@ impl Machine {
                 let byte = if rng.below(2) == 0 { 0 } else { rng.below(8) };
                 return WINDOW + *rng.pick(&DEVICE_PAGES) * PAGE + register + byte;
             }
-            let page = if rng.below(12) == 0 {
+            // A program can have cleared the whole page table (`rep stos` at CR3).
+            let page = if rng.below(12) == 0 || usable.is_empty() {
                 rng.below(WINDOW_PAGES)
             } else {
                 *rng.pick(&usable[..usable.len().min(12)])
