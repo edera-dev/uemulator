@@ -249,19 +249,18 @@ pub(crate) unsafe fn compare_exchange_u128(
         let (new_low, new_high) = (new as u64, (new >> 64) as u64);
         let (found_low, found_high): (u64, u64);
         // Load-exclusive pair, compare both halves, store-exclusive pair; retry when another
-        // observer broke the reservation. A mismatch leaves the loop with `clrex`.
+        // observer broke the reservation. A mismatch stores what was read: without FEAT_LSE2 the
+        // two halves are one read only if the store-exclusive succeeds, and x86 writes the
+        // destination back too. The JIT's exclusive loop does the same.
         core::arch::asm!(
             "2:",
             "ldaxp {found_low}, {found_high}, [{host}]",
             "cmp {found_low}, {expected_low}",
             "ccmp {found_high}, {expected_high}, #0, eq",
-            "b.ne 3f",
-            "stlxp {status:w}, {new_low}, {new_high}, [{host}]",
+            "csel {stored_low}, {new_low}, {found_low}, eq",
+            "csel {stored_high}, {new_high}, {found_high}, eq",
+            "stlxp {status:w}, {stored_low}, {stored_high}, [{host}]",
             "cbnz {status:w}, 2b",
-            "b 4f",
-            "3:",
-            "clrex",
-            "4:",
             host = in(reg) host,
             expected_low = in(reg) expected_low,
             expected_high = in(reg) expected_high,
@@ -269,6 +268,8 @@ pub(crate) unsafe fn compare_exchange_u128(
             new_high = in(reg) new_high,
             found_low = out(reg) found_low,
             found_high = out(reg) found_high,
+            stored_low = out(reg) _,
+            stored_high = out(reg) _,
             status = out(reg) _,
             options(nostack),
         );
@@ -522,5 +523,34 @@ mod tests {
             }
             assert_eq!(reader.join().unwrap(), 0, "{form}");
         }
+    }
+
+    /// The two halves a failed compare returns must be one read: an `ldaxp` pair is single-copy
+    /// atomic only if the `stlxp` after it succeeds (Arm ARM, B2.2.1; FEAT_LSE2 promises more, so
+    /// a host that has it, as every one that runs the tests, cannot show the torn value). So no
+    /// path out of the loop may skip the store.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_failed_16_byte_exchange_stores_what_it_read() {
+        const LDAXP_MASK: u32 = 0xffff_8000;
+        const LDAXP: u32 = 0xc87f_8000;
+        const STLXP_MASK: u32 = 0xffe0_8000;
+        const STLXP: u32 = 0xc820_8000;
+        const CONDITIONAL_BRANCH_MASK: u32 = 0xff00_0000;
+        const CONDITIONAL_BRANCH: u32 = 0x5400_0000;
+        const FUNCTION_WORDS: usize = 256;
+        let function = compare_exchange_u128 as *const () as *const u32;
+        let code = (0..FUNCTION_WORDS).map(|index| unsafe { function.add(index).read() });
+        let exchange: Vec<u32> = code
+            .skip_while(|word| word & LDAXP_MASK != LDAXP)
+            .take_while(|word| word & STLXP_MASK != STLXP)
+            .collect();
+        assert!(!exchange.is_empty() && exchange.len() < 10);
+        assert!(
+            exchange
+                .iter()
+                .all(|word| word & CONDITIONAL_BRANCH_MASK != CONDITIONAL_BRANCH),
+            "{exchange:x?}"
+        );
     }
 }

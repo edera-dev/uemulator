@@ -477,18 +477,16 @@ impl Ehci {
     /// Runs the queue head's transfers in order until one is NAKed, one halts, or there are no
     /// more active qTDs (section 4.10).
     fn run_queue_head(&mut self, qh: u64, mem: &mut GuestMem) {
-        let mut short_packet = false;
         for _ in 0..MAX_QTDS_PER_QUEUE_HEAD {
             let token = mem.read_u32(qh + QH_OVERLAY_TOKEN);
             if token & TOKEN_HALTED != 0 {
                 return;
             }
-            if token & TOKEN_ACTIVE == 0 && !self.fetch_next_qtd(qh, short_packet, mem) {
+            if token & TOKEN_ACTIVE == 0 && !self.fetch_next_qtd(qh, mem) {
                 return;
             }
-            match self.execute(qh, mem) {
-                Some(short) => short_packet = short,
-                None => return,
+            if !self.execute(qh, mem) {
+                return;
             }
         }
     }
@@ -497,7 +495,12 @@ impl Ehci {
     /// next pointer if it has one, else the next pointer. False when there is no active one.
     /// The pointer is followed afresh each time: drivers append by activating the qTD the
     /// last one already points at.
-    fn fetch_next_qtd(&mut self, qh: u64, short_packet: bool, mem: &mut GuestMem) -> bool {
+    fn fetch_next_qtd(&mut self, qh: u64, mem: &mut GuestMem) -> bool {
+        // Read off the overlay, not remembered from `execute`: the driver may activate the qTD the
+        // alternate points at frames later, and the short packet still decides which one is next.
+        let token = mem.read_u32(qh + QH_OVERLAY_TOKEN);
+        let short_packet = (token >> TOKEN_PID_SHIFT) & TOKEN_PID_MASK == PID_IN
+            && (token >> TOKEN_BYTES_SHIFT) & TOKEN_BYTES_MASK != 0;
         let alternate = mem.read_u32(qh + QH_OVERLAY_ALTERNATE);
         let next = if short_packet && alternate & LINK_TERMINATE == 0 {
             alternate
@@ -518,7 +521,7 @@ impl Ehci {
         let characteristics = mem.read_u32(qh + QH_CHARACTERISTICS);
         if characteristics & QH_DATA_TOGGLE_FROM_QTD == 0 {
             // The queue head keeps the toggle across qTDs (bulk and interrupt endpoints).
-            let toggle = mem.read_u32(qh + QH_OVERLAY_TOKEN) & TOKEN_DATA_TOGGLE;
+            let toggle = token & TOKEN_DATA_TOGGLE;
             dwords[2] = (dwords[2] & !TOKEN_DATA_TOGGLE) | toggle;
         }
         mem.write_u32(qh + QH_CURRENT_QTD, qtd as u32);
@@ -528,9 +531,8 @@ impl Ehci {
         true
     }
 
-    /// The transaction in the overlay. None when the queue head stops here (NAK, halt), else
-    /// whether it ended short.
-    fn execute(&mut self, qh: u64, mem: &mut GuestMem) -> Option<bool> {
+    /// The transaction in the overlay. False when the queue head stops here (NAK, halt).
+    fn execute(&mut self, qh: u64, mem: &mut GuestMem) -> bool {
         let characteristics = mem.read_u32(qh + QH_CHARACTERISTICS);
         let address = (characteristics & QH_DEVICE_ADDRESS_MASK) as u8;
         let endpoint = ((characteristics >> QH_ENDPOINT_SHIFT) & QH_ENDPOINT_MASK) as u8;
@@ -559,7 +561,7 @@ impl Ehci {
             data
         };
         match device.transfer(pid, endpoint, &out_data, length) {
-            Handshake::Nak => None,
+            Handshake::Nak => false,
             Handshake::Stall => self.fail(qh, token, mem),
             Handshake::Ack(data) => {
                 let moved = data.len().min(length);
@@ -579,21 +581,21 @@ impl Ehci {
                 if token & TOKEN_INTERRUPT_ON_COMPLETE != 0 || short {
                     self.status |= USBSTS_INTERRUPT;
                 }
-                Some(short)
+                true
             }
         }
     }
 
     /// A transfer that failed: a STALL, or no device answering. The qTD and the queue halt, and
-    /// USBERRINT is raised. Always None: the queue head stops.
-    fn fail(&mut self, qh: u64, token: u32, mem: &mut GuestMem) -> Option<bool> {
+    /// USBERRINT is raised. Always false: the queue head stops.
+    fn fail(&mut self, qh: u64, token: u32, mem: &mut GuestMem) -> bool {
         let halted = (token & !(TOKEN_ACTIVE | TOKEN_ERROR_COUNTER)) | TOKEN_HALTED;
         self.write_back(qh, halted, mem);
         self.status |= USBSTS_ERROR;
         if token & TOKEN_INTERRUPT_ON_COMPLETE != 0 {
             self.status |= USBSTS_INTERRUPT;
         }
-        None
+        false
     }
 
     /// The token goes into the overlay and into the qTD it came from.

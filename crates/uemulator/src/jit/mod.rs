@@ -14,7 +14,14 @@ pub(crate) mod a64;
 mod arch;
 #[cfg(all(feature = "jit", target_arch = "aarch64"))]
 mod emit;
-#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
 mod probe_groups;
 
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
@@ -67,9 +74,21 @@ mod native;
 mod persist;
 #[cfg(jit_profile)]
 pub(crate) mod profile;
+#[cfg(any(
+    jit_profile,
+    all(feature = "jit", any(target_arch = "x86_64", target_arch = "wasm32"))
+))]
+mod recorder;
 #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod reloc;
-#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
 mod stack_run;
 #[cfg(all(
     feature = "jit",
@@ -153,9 +172,18 @@ pub(crate) fn host_has_afp() -> bool {
     }
 }
 
-#[cfg(all(test, not(all(feature = "jit", target_arch = "aarch64"))))]
-pub(crate) fn host_has_afp() -> bool {
-    false
+/// Whether guest float instructions run on the host's floating point with nothing checked, while
+/// every exception is masked: an x86 host's is the guest's (`emit_x64/host_float.rs`), an Arm
+/// one's with FEAT_AFP.
+#[cfg(any(
+    test,
+    all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+pub(crate) fn host_float_is_exact() -> bool {
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    return host_has_afp();
+    #[cfg(not(all(feature = "jit", target_arch = "aarch64")))]
+    cfg!(all(feature = "jit", target_arch = "x86_64"))
 }
 
 /// Whether a writable+executable mapping can be created and run on this host.
@@ -279,13 +307,19 @@ mod diff_coverage;
 #[cfg(all(
     test,
     feature = "jit",
-    any(target_arch = "aarch64", target_arch = "x86_64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
 ))]
 mod diff_cross_page;
 #[cfg(test)]
 mod diff_crypto;
 #[cfg(test)]
 mod diff_evex;
+#[cfg(test)]
+mod diff_flag_records;
 #[cfg(test)]
 mod diff_flags;
 #[cfg(test)]

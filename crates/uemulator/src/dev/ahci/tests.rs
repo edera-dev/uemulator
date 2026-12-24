@@ -218,7 +218,7 @@ fn identify_lands_in_the_prds_and_ends_with_a_pio_setup_fis() {
     rig.issue(DISK_PORT, 3);
     assert_eq!(rig.read_port(DISK_PORT, PORT_CI), 0);
     assert_eq!(rig.byte_count(DISK_PORT, 3), 512);
-    let expected = identify_disk(DISK_SECTORS, MAX_MULTIPLE_SECTORS, Link::Serial);
+    let expected = identify_disk(DISK_SECTORS, MAX_MULTIPLE_SECTORS, 0, Link::Serial);
     assert_eq!(rig.get(DATA, 256), &expected[..256]);
     assert_eq!(rig.get(DATA + 0x1000, 256), &expected[256..]);
     let fis = rig.received(DISK_PORT, RECEIVED_PIO_SETUP);
@@ -258,6 +258,7 @@ fn dma_writes_and_reads_scatter_over_several_prds() {
     let drive = rig.ahci.ports[DISK_PORT].drive.as_mut().unwrap();
     drive
         .disk
+        .disk()
         .backend
         .read_at(5 * ATA_SECTOR_BYTES as u64, &mut on_disk)
         .unwrap();
@@ -283,6 +284,24 @@ fn dma_writes_and_reads_scatter_over_several_prds() {
         rig.read_port(DISK_PORT, PORT_IS) & INTERRUPT_REGISTER_FIS,
         0
     );
+}
+
+#[test]
+fn turning_the_write_cache_off_is_refused_and_other_features_are_set() {
+    const SET_TRANSFER_MODE: u8 = 0x03;
+    for (feature, refused) in [
+        (FEATURE_DISABLE_WRITE_CACHE, true),
+        (SET_TRANSFER_MODE, false),
+    ] {
+        let mut rig = Rig::new();
+        rig.start(DISK_PORT);
+        let mut fis = command_fis(CMD_SET_FEATURES, 0, 0);
+        fis[3] = feature;
+        rig.prepare(DISK_PORT, 0, fis, None, &[]);
+        rig.issue(DISK_PORT, 0);
+        let status = rig.read_port(DISK_PORT, PORT_TFD);
+        assert_eq!(status & STATUS_ERR as u32 != 0, refused);
+    }
 }
 
 #[test]
@@ -431,7 +450,10 @@ fn identify_device_on_the_cd_aborts_with_the_packet_signature() {
     );
     rig.issue(CD_PORT, 0);
     assert_eq!(rig.byte_count(CD_PORT, 0), 512);
-    assert_eq!(rig.get(DATA, 2), &identify_packet_device(Link::Serial)[..2]);
+    assert_eq!(
+        rig.get(DATA, 2),
+        &identify_packet_device(0, Link::Serial)[..2]
+    );
 }
 
 #[test]
@@ -488,4 +510,174 @@ fn issued_commands_wait_for_the_port_to_start() {
         0,
         "PxCI ignores writes while stopped"
     );
+}
+
+fn worker_rig() -> (
+    Rig,
+    std::sync::mpsc::Sender<()>,
+    std::sync::Arc<std::sync::Mutex<Vec<DiskOperation>>>,
+) {
+    let (disk, gate, log) = crate::dev::disk_port::tests::gated_disk(64 * ATA_SECTOR_BYTES);
+    let mut rig = Rig {
+        ram: vec![0; RAM_BYTES],
+        ahci: Ahci::new(vec![disk], Vec::new()),
+    };
+    rig.ahci.set_disk_notifier(Some(std::sync::Arc::new(|| {})));
+    rig.start(DISK_PORT);
+    rig.write_port(DISK_PORT, PORT_IE, INTERRUPT_REGISTER_FIS);
+    rig.write(REG_GHC, GHC_INTERRUPT_ENABLE);
+    (rig, gate, log)
+}
+
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
+fn a_flush_on_the_worker_keeps_the_port_busy_and_the_commands_behind_it_wait() {
+    let (mut rig, gate, log) = worker_rig();
+    rig.prepare(
+        DISK_PORT,
+        0,
+        command_fis(CMD_FLUSH_CACHE_EXT, 0, 0),
+        None,
+        &[],
+    );
+    rig.prepare(
+        DISK_PORT,
+        1,
+        command_fis(CMD_READ_DMA_EXT, 0, 1),
+        None,
+        &[(DATA, ATA_SECTOR_BYTES as u32)],
+    );
+    rig.issue(DISK_PORT, 0);
+    rig.issue(DISK_PORT, 1);
+    rig.ahci.complete_flushes(&mut test_mem(&mut rig.ram));
+    assert_eq!(rig.read_port(DISK_PORT, PORT_CI), 0b11);
+    assert_ne!(rig.read_port(DISK_PORT, PORT_TFD) & STATUS_BUSY as u32, 0);
+    assert!(!rig.ahci.interrupt_asserted());
+    assert!(log.lock().unwrap().is_empty());
+    gate.send(()).unwrap();
+    // Ending the worker waits for it, as the end of a run does.
+    rig.ahci.set_disk_notifier(None);
+    rig.ahci.complete_flushes(&mut test_mem(&mut rig.ram));
+    assert_eq!(rig.read_port(DISK_PORT, PORT_CI), 0);
+    assert_eq!(rig.read_port(DISK_PORT, PORT_TFD) & STATUS_BUSY as u32, 0);
+    assert!(rig.ahci.interrupt_asserted());
+    assert_eq!(
+        *log.lock().unwrap(),
+        [DiskOperation::Flush, DiskOperation::Read]
+    );
+}
+
+#[test]
+#[cfg_attr(target_os = "wasi", ignore = "needs threads")]
+fn stopping_the_port_or_resetting_the_controller_forgets_a_flush_on_the_worker() {
+    for reset in [false, true] {
+        let (mut rig, gate, log) = worker_rig();
+        rig.prepare(
+            DISK_PORT,
+            0,
+            command_fis(CMD_FLUSH_CACHE_EXT, 0, 0),
+            None,
+            &[],
+        );
+        rig.issue(DISK_PORT, 0);
+        gate.send(()).unwrap();
+        if reset {
+            rig.write(REG_GHC, GHC_RESET);
+        } else {
+            rig.write_port(DISK_PORT, PORT_CMD, CMD_FIS_RECEIVE);
+        }
+        assert_eq!(
+            log.lock().unwrap().len(),
+            1,
+            "it ran before the write returned"
+        );
+        rig.ahci.complete_flushes(&mut test_mem(&mut rig.ram));
+        assert_eq!(rig.read_port(DISK_PORT, PORT_IS), 0);
+        assert_eq!(rig.read_port(DISK_PORT, PORT_CI), 0);
+    }
+}
+
+/// More than one chunk each way through the kept transfer buffer, then a short read, which must
+/// not see what the buffer held.
+#[test]
+fn a_transfer_longer_than_the_buffer_moves_whole_and_a_short_one_after_it_is_exact() {
+    const SECTORS: usize = (2 * CHUNK_BYTES + CHUNK_BYTES / 2) / ATA_SECTOR_BYTES;
+    const BYTES: usize = SECTORS * ATA_SECTOR_BYTES;
+    const BACK: u64 = DATA + BYTES as u64 + 512;
+    let mut rig = Rig {
+        ram: vec![0; 2 * BYTES + (1 << 20)],
+        ahci: Ahci::new(vec![Disk::memory(vec![0xee; BYTES + 512])], Vec::new()),
+    };
+    rig.start(DISK_PORT);
+    // Not repeating at the chunk's size, so a chunk in the wrong place shows.
+    let payload: Vec<u8> = (0..BYTES).map(|index| (index % 251) as u8).collect();
+    rig.put(DATA, &payload);
+    for (slot, command, address) in [(0, CMD_WRITE_DMA_EXT, DATA), (1, CMD_READ_DMA_EXT, BACK)] {
+        rig.prepare(
+            DISK_PORT,
+            slot,
+            command_fis(command, 0, SECTORS as u16),
+            None,
+            &[(address, BYTES as u32)],
+        );
+        rig.issue(DISK_PORT, slot);
+        assert_eq!(rig.byte_count(DISK_PORT, slot), BYTES as u32);
+    }
+    assert!(rig.get(BACK, BYTES) == payload);
+    rig.prepare(
+        DISK_PORT,
+        2,
+        command_fis(CMD_READ_DMA_EXT, SECTORS as u64, 1),
+        None,
+        &[(BACK, ATA_SECTOR_BYTES as u32)],
+    );
+    rig.issue(DISK_PORT, 2);
+    assert_eq!(rig.get(BACK, 512), [0xee; 512]);
+    assert_eq!(rig.get(BACK + 512, 16), &payload[512..528]);
+}
+
+#[test]
+fn every_device_has_a_serial_number_of_its_own() {
+    /// IDENTIFY words 10-19.
+    const SERIAL: core::ops::Range<usize> = 20..40;
+    let image = || Disk::memory(vec![0; 16 * CD_SECTOR_BYTES]);
+    let mut rig = Rig::new();
+    rig.ahci = Ahci::new(vec![image(), image()], vec![image(), image()]);
+    let mut serials = Vec::new();
+    for port in 0..4 {
+        let command = if port < 2 {
+            CMD_IDENTIFY
+        } else {
+            CMD_IDENTIFY_PACKET
+        };
+        rig.start(port);
+        rig.prepare(port, 0, command_fis(command, 0, 0), None, &[(DATA, 512)]);
+        rig.issue(port, 0);
+        serials.push(rig.get(DATA, 512)[SERIAL].to_vec());
+    }
+    serials.sort();
+    serials.dedup();
+    assert_eq!(serials.len(), 4);
+}
+
+#[test]
+fn a_prd_that_shrinks_under_its_transfer_takes_no_more_data() {
+    const PRDT: usize = 0x100;
+    let mut ram = vec![0u8; 0x4000];
+    let put_prd = |ram: &mut [u8], index: usize, address: u64, bytes: u32| {
+        let at = PRDT + index * PRD_BYTES as usize;
+        ram[at..at + 8].copy_from_slice(&address.to_le_bytes());
+        ram[at + 12..at + 16].copy_from_slice(&(bytes - 1).to_le_bytes());
+    };
+    put_prd(&mut ram, 0, 0x1000, 1024);
+    put_prd(&mut ram, 1, 0x2000, 512);
+    let mut transfer = Transfer::new(Prdt {
+        base: PRDT as u64,
+        entries: 2,
+    });
+    assert_eq!(transfer.scatter(&[1; 512], &mut test_mem(&mut ram)), 512);
+    put_prd(&mut ram, 0, 0x1000, 100);
+    assert_eq!(transfer.scatter(&[2; 512], &mut test_mem(&mut ram)), 512);
+    assert_eq!(ram[0x1200..0x1400], [0; 512], "past the entry's end");
+    assert_eq!(ram[0x2000..0x2200], [2; 512]);
 }

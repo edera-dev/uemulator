@@ -22,6 +22,10 @@ const LOOP_START: usize = 6;
 const LOOP_TAIL: [u8; 16] = [
     0x41, 0xff, 0xc9, 0x41, 0x83, 0xf9, 0x02, 0x4d, 0x0f, 0x44, 0xf5, 0x45, 0x85, 0xc9, 0x0f, 0x85,
 ];
+/// Where a loop over rsp has its `mov rsp, r14`, after the cmove: a block that starts with the
+/// body then starts with the rsp the body has.
+const TAIL_AFTER_CMOVE: usize = 11;
+const MOV_RSP_R14: [u8; 3] = [0x4c, 0x89, 0xf4];
 const REL32_BYTES: usize = 4;
 const HLT: u8 = 0xf4;
 
@@ -47,11 +51,38 @@ fn assert_same_fault_address(result: &Differential, address: u64) {
     }
 }
 
-/// Runs `body` twice with rsi (and r14) at `WARM_ADDRESS` and twice at `address`, also with the
-/// ordered accesses of a guest with several vCPUs.
 #[track_caller]
 fn check_body(body: &[u8], address: u64) {
-    let mut code = [&LOOP_HEAD[..], body, &LOOP_TAIL[..]].concat();
+    check_body_with(body, address, |_| {});
+}
+
+/// Runs `body` twice with rsi (and r14) at `WARM_ADDRESS` and twice at `address`, also with the
+/// ordered accesses of a guest with several vCPUs. `prepare` has the last word on the state it
+/// starts from.
+#[track_caller]
+fn check_body_with(body: &[u8], address: u64, prepare: impl Fn(&mut Harness)) {
+    let looped = [&LOOP_HEAD[..], body, &LOOP_TAIL[..]].concat();
+    check_loop(looped, RSI, WARM_ADDRESS, address, prepare);
+}
+
+/// `check_body` through rsp, whose probes are the stack entry's (`Gen::probe_stack_entry`),
+/// starting at either address.
+#[track_caller]
+fn check_stack_body(body: &[u8], address: u64) {
+    let (step, back) = LOOP_TAIL.split_at(TAIL_AFTER_CMOVE);
+    let looped = [&LOOP_HEAD[..LOOP_START], body, step, &MOV_RSP_R14, back].concat();
+    check_loop(looped.clone(), RSP, WARM_ADDRESS, address, |_| {});
+    check_loop(looped, RSP, address, WARM_ADDRESS, |_| {});
+}
+
+#[track_caller]
+fn check_loop(
+    mut code: Vec<u8>,
+    base: usize,
+    first: u64,
+    address: u64,
+    prepare: impl Fn(&mut Harness),
+) {
     let back = LOOP_START as i64 - (code.len() + REL32_BYTES) as i64;
     code.extend_from_slice(&(back as i32).to_le_bytes());
     code.push(HLT);
@@ -59,10 +90,11 @@ fn check_body(body: &[u8], address: u64) {
         layout_setup(harness);
         harness.cpu.cr4 |= CR4_OSFXSR | CR4_OSXSAVE;
         harness.cpu.xcr0 = XCR0_SUPPORTED;
-        harness.cpu.gpr[RSI] = WARM_ADDRESS;
-        harness.cpu.gpr[R14] = WARM_ADDRESS;
+        harness.cpu.gpr[base] = first;
+        harness.cpu.gpr[R14] = first;
         harness.cpu.gpr[R13] = address;
         harness.cpu.gpr[R15] = OTHER_BUFFER;
+        prepare(harness);
     };
     let mut result = run_serialized(&code, setup);
     if let Some(difference) = difference_in(&result, HOT_RAM) {
@@ -105,12 +137,15 @@ fn check_body(body: &[u8], address: u64) {
 
 macro_rules! bodies {
     ($($(#[$attribute:meta])* $name:ident => $body:expr,)*) => {
+        bodies! { check_body: $($(#[$attribute])* $name => $body,)* }
+    };
+    ($check:ident: $($(#[$attribute:meta])* $name:ident => $body:expr,)*) => {
         $($(#[$attribute])*
         #[test]
         fn $name() {
             for page in LAYOUT_PAGES {
                 for offset in OFFSETS {
-                    check_body(&$body, page + offset);
+                    $check(&$body, page + offset);
                 }
             }
         })*
@@ -156,6 +191,9 @@ bodies! {
     a_base_replaced => [0x48, 0x8b, 0x06, 0x49, 0x8d, 0x76, 0x20, 0x48, 0x8b, 0x0e, 0x48, 0x8b, 0x56, 0x08, 0x40, 0xb6, 0x40, 0x48, 0x8b, 0x06, 0x48, 0x8b, 0x5e, 0x08, 0x83, 0xc6, 0x10, 0x4c, 0x8b, 0x06],
     /// `mov [rsi],r14; mov rsi,[rsi]; mov rcx,[rsi+8]; mov rsi,[rsi]; mov rdx,[rsi+16]`
     a_base_loaded_through_itself => [0x4c, 0x89, 0x36, 0x48, 0x8b, 0x36, 0x48, 0x8b, 0x4e, 0x08, 0x48, 0x8b, 0x36, 0x48, 0x8b, 0x56, 0x10],
+    /// The exchanges store through the group and replace its base.
+    /// `mov rax,[rsi]; mov [rsi+8],r14; xchg [rsi+8],rsi; mov rcx,[rsi+8]; mov [rsi+16],rax; mov [rsi+24],r14; mov rdx,[rsi+24]; xchg rsi,[rsi+24]; mov rbx,[rsi]`
+    a_base_replaced_by_a_store => [0x48, 0x8b, 0x06, 0x4c, 0x89, 0x76, 0x08, 0x48, 0x87, 0x76, 0x08, 0x48, 0x8b, 0x4e, 0x08, 0x48, 0x89, 0x46, 0x10, 0x4c, 0x89, 0x76, 0x18, 0x48, 0x8b, 0x56, 0x18, 0x48, 0x87, 0x76, 0x18, 0x48, 0x8b, 0x1e],
     /// `mov rbx,3; mov rax,[rsi+rbx*8]; mov rcx,[rsi+rbx*8+8]; add rbx,1; mov rdx,[rsi+rbx*8-16]; add rsi,8; dec rbx; mov [rsi+rbx*8],rcx`
     a_scaled_index => [0x48, 0xc7, 0xc3, 0x03, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x04, 0xde, 0x48, 0x8b, 0x4c, 0xde, 0x08, 0x48, 0x83, 0xc3, 0x01, 0x48, 0x8b, 0x54, 0xde, 0xf0, 0x48, 0x83, 0xc6, 0x08, 0x48, 0xff, 0xcb, 0x48, 0x89, 0x0c, 0xde],
     /// `mov rbx,rsi; shr rbx,1; mov rax,[rbx+rbx]; mov rcx,[rbx+rbx+8]; add rbx,4; mov rdx,[rbx+rbx]; mov r8,[rbx*2+8]; mov r12,[rbx*2]`
@@ -246,6 +284,19 @@ const RIP_RELATIVE_LOADS: [u8; 47] = [
     0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99,
 ];
 
+bodies! {
+    check_stack_body:
+    /// `mov rax,[rsp]; mov [rsp+16],rcx; mov dl,[rsp+40]; mov [rsp+100],rdi`
+    a_frame_of_loads_and_stores_shares_a_probe => [0x48, 0x8b, 0x04, 0x24, 0x48, 0x89, 0x4c, 0x24, 0x10, 0x8a, 0x54, 0x24, 0x28, 0x48, 0x89, 0x7c, 0x24, 0x64],
+    /// `movups xmm0,[rsp+8]; movups [rsp+24],xmm0; mov rax,[rsp+32]; mov rcx,[rsp+48]`
+    vectors_in_a_frame_share_a_probe => [0x0f, 0x10, 0x44, 0x24, 0x08, 0x0f, 0x11, 0x44, 0x24, 0x18, 0x48, 0x8b, 0x44, 0x24, 0x20, 0x48, 0x8b, 0x4c, 0x24, 0x30],
+    /// `push rcx; push rdx; sub rsp,48; mov [rsp+8],rax; mov rdi,[rsp+56]; add rsp,48; pop rdx;
+    /// pop rcx`
+    a_call_frame_with_its_pushes => [0x51, 0x52, 0x48, 0x83, 0xec, 0x30, 0x48, 0x89, 0x44, 0x24, 0x08, 0x48, 0x8b, 0x7c, 0x24, 0x38, 0x48, 0x83, 0xc4, 0x30, 0x5a, 0x59],
+    /// `push rcx; push rdx; push rbx; push rdi; pop rdi; pop rbx; pop rdx; pop rcx`
+    pushes_and_pops_around_the_end_of_a_page => [0x51, 0x52, 0x53, 0x57, 0x5f, 0x5b, 0x5a, 0x59],
+}
+
 #[test]
 fn rip_relative_loads_share_a_probe() {
     let result = check(&RIP_RELATIVE_LOADS);
@@ -268,4 +319,267 @@ fn a_store_of_a_group_still_sees_a_code_page() {
         harness.cpu.gpr[10] = 0;
     });
     assert_eq!(result.interpreter.cpu.gpr[10], 0x101 + 0x102 + 0x103);
+}
+
+// What a probe shared by a group established must not outlive an instruction that went to Rust
+// and came back into the block.
+
+/// `paddb xmm0,[rsi]; movaps [rsi+16],xmm0; movaps xmm1,[rsi+32]`
+const AN_OPERAND_THEN_ALIGNED_MOVES: [u8; 12] = [
+    0x66, 0x0f, 0xfc, 0x06, 0x0f, 0x29, 0x46, 0x10, 0x0f, 0x28, 0x4e, 0x20,
+];
+/// `mov rax,[rsi]; paddd xmm0,[rsi+16]; mov [rsi+8],rax; movaps xmm1,[rsi+32]; movaps [rsi+48],xmm0`
+const AN_OPERAND_AMONG_SCALARS: [u8; 20] = [
+    0x48, 0x8b, 0x06, 0x66, 0x0f, 0xfe, 0x46, 0x10, 0x48, 0x89, 0x46, 0x08, 0x0f, 0x28, 0x4e, 0x20,
+    0x0f, 0x29, 0x46, 0x30,
+];
+/// `movups xmm1,[rsi]; pxor xmm1,[rsi+16]; por xmm1,[rsi+32]; movntdq [rsi+48],xmm1`
+const TWO_OPERANDS_THEN_AN_ALIGNED_STORE: [u8; 18] = [
+    0x0f, 0x10, 0x0e, 0x66, 0x0f, 0xef, 0x4e, 0x10, 0x66, 0x0f, 0xeb, 0x4e, 0x20, 0x66, 0x0f, 0xe7,
+    0x4e, 0x30,
+];
+
+/// With MXCSR.MM the interpreter runs a misaligned operand and the block goes on: that says
+/// nothing about the alignment of the moves after it, which are #GP all the same.
+#[test]
+fn a_misaligned_operand_that_mm_allows_leaves_the_alignment_unknown() {
+    const MXCSR_MISALIGNED: u32 = 1 << 17;
+    for body in [
+        &AN_OPERAND_THEN_ALIGNED_MOVES[..],
+        &AN_OPERAND_AMONG_SCALARS,
+        &TWO_OPERANDS_THEN_AN_ALIGNED_STORE,
+    ] {
+        for offset in [0x400, 0x401, 0x408, 0xfc8, 0xfe8] {
+            for ram_offset in RAM_PAGE_OFFSETS {
+                check_body_with(body, RW_AFTER_READ_ONLY + offset, |harness| {
+                    harness.cpu.mxcsr |= MXCSR_MISALIGNED;
+                    harness.place_ram_at_page_offset(ram_offset);
+                });
+            }
+        }
+    }
+}
+
+// The allocator need not align guest RAM to a page: what an address is a multiple of and how far
+// it is from the end of its page are the guest address's, never the host's.
+
+const RAM_PAGE_OFFSETS: [usize; 4] = [0, 8, 16, 32];
+/// Aligned operands of a group, for an rsi that is a multiple of 32.
+const ALIGNED_OPERANDS: [&[u8]; 7] = [
+    // mov rax,[rsi+8]; vmovdqa ymm1,[rsi]; vmovdqa ymm2,[rsi+64]; vmovdqa [rsi+32],ymm1
+    &[
+        0x48, 0x8b, 0x46, 0x08, 0xc5, 0xfd, 0x6f, 0x0e, 0xc5, 0xfd, 0x6f, 0x56, 0x40, 0xc5, 0xfd,
+        0x7f, 0x4e, 0x20,
+    ],
+    &AN_OPERAND_THEN_ALIGNED_MOVES,
+    &AN_OPERAND_AMONG_SCALARS,
+    // mov rax,[rsi+8]; movaps xmm0,[rsi+16]; movaps [rsi+32],xmm0; paddd xmm0,[rsi+48]
+    &[
+        0x48, 0x8b, 0x46, 0x08, 0x0f, 0x28, 0x46, 0x10, 0x0f, 0x29, 0x46, 0x20, 0x66, 0x0f, 0xfe,
+        0x46, 0x30,
+    ],
+    // mov rbx,rsi; movaps xmm0,[rbx+16]; movaps xmm1,[rbx+32]; movaps [rbx+48],xmm0
+    &[
+        0x48, 0x89, 0xf3, 0x0f, 0x28, 0x43, 0x10, 0x0f, 0x28, 0x4b, 0x20, 0x0f, 0x29, 0x43, 0x30,
+    ],
+    // mov ecx,16; movaps xmm0,[rsi+rcx]; movaps [rsi+rcx+16],xmm0; paddd xmm1,[rsi+rcx+32]
+    &[
+        0xb9, 0x10, 0x00, 0x00, 0x00, 0x0f, 0x28, 0x04, 0x0e, 0x0f, 0x29, 0x44, 0x0e, 0x10, 0x66,
+        0x0f, 0xfe, 0x4c, 0x0e, 0x20,
+    ],
+    // mov ecx,8; movaps xmm0,[rsi+rcx+8]; movaps [rsi+rcx+24],xmm0; mov rax,[rsi+rcx+32]
+    &[
+        0xb9, 0x08, 0x00, 0x00, 0x00, 0x0f, 0x28, 0x44, 0x0e, 0x08, 0x0f, 0x29, 0x44, 0x0e, 0x18,
+        0x48, 0x8b, 0x44, 0x0e, 0x20,
+    ],
+];
+
+#[test]
+fn aligned_operands_of_a_group_fault_alike_wherever_the_ram_is() {
+    for body in ALIGNED_OPERANDS {
+        for offset in [0x400, 0x401, 0x408, 0x410, 0xfc8] {
+            for ram_offset in RAM_PAGE_OFFSETS {
+                // The warm rounds' page: a miss would have the operand probe, and check, alone.
+                check_body_with(body, RW_BEFORE_UNMAPPED + offset, |harness| {
+                    harness.place_ram_at_page_offset(ram_offset);
+                });
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
+#[test]
+fn aligned_operands_of_a_group_stay_in_generated_code_wherever_the_ram_is() {
+    use super::helpers::SLOW_ACCESSES;
+    const ITERATIONS: u64 = 1000;
+    const FIRST_TOUCHES: u64 = 8;
+    const R9: usize = 9;
+    for body in ALIGNED_OPERANDS {
+        // dec r9d; jnz to the start
+        let mut code = [body, &[0x41, 0xff, 0xc9, 0x75]].concat();
+        code.extend([(-(code.len() as i64 + 1)) as u8, HLT]);
+        for ram_offset in RAM_PAGE_OFFSETS {
+            let mut harness = Harness::new(&code);
+            layout_setup(&mut harness);
+            harness.cpu.cr4 |= CR4_OSFXSR | CR4_OSXSAVE;
+            harness.cpu.xcr0 = XCR0_SUPPORTED;
+            harness.cpu.gpr[RSI] = WARM_ADDRESS;
+            harness.cpu.gpr[R9] = ITERATIONS;
+            harness.place_ram_at_page_offset(ram_offset);
+            if !harness.enable_jit() {
+                return;
+            }
+            SLOW_ACCESSES.set(0);
+            harness.run_to_halt();
+            let in_rust = SLOW_ACCESSES.get();
+            assert!(
+                in_rust <= FIRST_TOUCHES,
+                "{body:02x?}, RAM {ram_offset} bytes into a page: {in_rust} accesses and \
+                 instructions left generated code in {ITERATIONS} iterations"
+            );
+        }
+    }
+}
+
+#[test]
+fn rep_strings_stop_at_the_end_of_the_guest_page_wherever_the_ram_is() {
+    for body in [
+        // mov rdi,rsi; mov ecx,32; rep stosb
+        &[0x48, 0x89, 0xf7, 0xb9, 0x20, 0x00, 0x00, 0x00, 0xf3, 0xaa][..],
+        // mov rdi,r15; mov ecx,32; rep movsb
+        &[0x4c, 0x89, 0xff, 0xb9, 0x20, 0x00, 0x00, 0x00, 0xf3, 0xa4],
+    ] {
+        for page in LAYOUT_PAGES {
+            for offset in [0xfe0, 0xfe8, 0xff0, 0xff8] {
+                for ram_offset in RAM_PAGE_OFFSETS {
+                    check_body_with(body, page + offset, |harness| {
+                        harness.place_ram_at_page_offset(ram_offset);
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Misaligned loads and stores, which an aarch64 host makes at once only inside one of its own
+/// 16-byte granules and faults on across two.
+#[test]
+fn misaligned_accesses_match_wherever_the_ram_is() {
+    // mov rax,[rsi]; mov [r15],rax; mov ecx,[rsi+6]; add [rsi+17],ecx; mov dx,[rsi+31]
+    let body = [
+        0x48, 0x8b, 0x06, 0x49, 0x89, 0x07, 0x8b, 0x4e, 0x06, 0x01, 0x4e, 0x11, 0x66, 0x8b, 0x56,
+        0x1f,
+    ];
+    for offset in 0x400..0x410 {
+        for ram_offset in RAM_PAGE_OFFSETS {
+            check_body_with(&body, RW_BEFORE_UNMAPPED + offset, |harness| {
+                harness.place_ram_at_page_offset(ram_offset);
+            });
+        }
+    }
+}
+
+/// The host's 16-byte atomics fault on the RAM that is 8 bytes off.
+#[test]
+fn locked_instructions_match_wherever_the_ram_is() {
+    // lock add [rsi],rax; lock cmpxchg16b [rsi]; xchg [rsi+8],rdx
+    let body = [
+        0xf0, 0x48, 0x01, 0x06, 0xf0, 0x48, 0x0f, 0xc7, 0x0e, 0x48, 0x87, 0x56, 0x08,
+    ];
+    for offset in [0x400, 0x408, 0xff0] {
+        for ram_offset in RAM_PAGE_OFFSETS {
+            check_body_with(&body, RW_BEFORE_UNMAPPED + offset, |harness| {
+                harness.place_ram_at_page_offset(ram_offset);
+            });
+        }
+    }
+}
+
+/// Loads and stores of a device between those of a group, and a group in the device's page.
+#[test]
+fn a_device_access_among_those_of_a_group() {
+    const TASK_PRIORITY: u64 = 0xfee0_0080;
+    // mov rax,[rsi]; mov rcx,[rsi+8]; mov edx,[r15]; mov [rsi+16],rax; mov rbx,[rsi+8]
+    // mov [r15],edx; mov [rsi+24],rcx; mov r8,[rsi+16]
+    let around = [
+        0x48, 0x8b, 0x06, 0x48, 0x8b, 0x4e, 0x08, 0x41, 0x8b, 0x17, 0x48, 0x89, 0x46, 0x10, 0x48,
+        0x8b, 0x5e, 0x08, 0x41, 0x89, 0x17, 0x48, 0x89, 0x4e, 0x18, 0x4c, 0x8b, 0x46, 0x10,
+    ];
+    for page in LAYOUT_PAGES {
+        for offset in [0, 0x400, 0xfe8, 0xff4] {
+            check_body_with(&around, page + offset, |harness| {
+                harness.cpu.gpr[R15] = TASK_PRIORITY;
+            });
+        }
+    }
+    // mov eax,[rsi]; mov ecx,[rsi+16]; add edx,[rsi]; mov ebx,[rsi+16]
+    let inside = [0x8b, 0x06, 0x8b, 0x4e, 0x10, 0x03, 0x16, 0x8b, 0x5e, 0x10];
+    check_body(&inside, TASK_PRIORITY);
+}
+
+/// Every store of the group takes its slow path and comes back, for it changes no code.
+#[test]
+fn a_group_in_a_page_with_other_code() {
+    const FREE_IN_CODE_PAGE: u64 = (CODE_BASE & !0xfff) + 0xe00;
+    // mov [rsi],rax; mov rcx,[rsi+8]; mov [rsi+16],rcx; add [rsi+24],rcx; mov rdx,[rsi+16]
+    // movups [rsi+32],xmm1; push rdx; pop rbx; mov [rsi+48],rbx
+    let body = [
+        0x48, 0x89, 0x06, 0x48, 0x8b, 0x4e, 0x08, 0x48, 0x89, 0x4e, 0x10, 0x48, 0x01, 0x4e, 0x18,
+        0x48, 0x8b, 0x56, 0x10, 0x0f, 0x11, 0x4e, 0x20, 0x52, 0x5b, 0x48, 0x89, 0x5e, 0x30,
+    ];
+    check_body(&body, FREE_IN_CODE_PAGE);
+}
+
+/// An access that fails the group's checks may still succeed on the slow path, after which the
+/// block goes on: what a probe that passed would have proved (the alignment, the right to store, a
+/// host address) must not be taken as known by the accesses after it.
+#[test]
+fn an_access_the_slow_path_completes_proves_nothing_to_its_group() {
+    const MXCSR_DEFAULT: u32 = 0x1f80;
+    /// AMD's misaligned mode: only the moves that ask for alignment still fault.
+    const MXCSR_MM: u32 = 1 << 17;
+    const HPET_TIMER_0: u64 = crate::dev::hpet::HPET_BASE + 0x100;
+    const NO_RAM: u64 = 0x2000_0000;
+    // paddb xmm0, [rsi]; mov rax, [rsi+8]; mov [rsi+0x20], rax; mov cl, [rsi+0x2f]
+    // movups xmm1, [rsi+0x18]; movups [rsi+0x30], xmm1; mov edx, [rsi+0x34]; movaps xmm2, [rsi]
+    // movaps [rsi+0x40], xmm2; mov rbx, [rsi+0x40]
+    const ALIGNED_LATER: [u8; 37] = [
+        0x66, 0x0f, 0xfc, 0x06, 0x48, 0x8b, 0x46, 0x08, 0x48, 0x89, 0x46, 0x20, 0x8a, 0x4e, 0x2f,
+        0x0f, 0x10, 0x4e, 0x18, 0x0f, 0x11, 0x4e, 0x30, 0x8b, 0x56, 0x34, 0x0f, 0x28, 0x16, 0x0f,
+        0x29, 0x56, 0x40, 0x48, 0x8b, 0x5e, 0x40,
+    ];
+    // mov rax, [rsi]; mov ecx, [rsi+0x10]; mov [rsi+0x40], edx; mov ebx, [rsi+0x40]
+    // movups xmm0, [rsi]; mov edi, [rsi+4]
+    const STORE_IN_THE_MIDDLE: [u8; 18] = [
+        0x48, 0x8b, 0x06, 0x8b, 0x4e, 0x10, 0x89, 0x56, 0x40, 0x8b, 0x5e, 0x40, 0x0f, 0x10, 0x06,
+        0x8b, 0x7e, 0x04,
+    ];
+    for body in [&ALIGNED_LATER[..], &STORE_IN_THE_MIDDLE] {
+        for address in [
+            WARM_ADDRESS,
+            // Supervisor stores go through without CR0.WP, but no TLB entry says so.
+            READ_ONLY + 0x800,
+            // The page of the block itself.
+            CODE_BASE + 0x400,
+            HPET_TIMER_0,
+            NO_RAM,
+        ] {
+            for misaligned in [0, 1] {
+                for mxcsr in [MXCSR_DEFAULT, MXCSR_DEFAULT | MXCSR_MM] {
+                    check_body_with(body, address + misaligned, |harness| {
+                        harness.cpu.cr0 &= !CR0_WRITE_PROTECT;
+                        harness.cpu.mxcsr = mxcsr;
+                    });
+                }
+            }
+        }
+    }
 }

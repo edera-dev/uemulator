@@ -6,6 +6,9 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 
+use super::blocks::emptied;
+
+use super::recorder::{Recorder, Role};
 use super::reloc::{Reloc, RelocEncoding, RelocTarget};
 
 pub const RAX: u8 = 0;
@@ -61,6 +64,9 @@ pub const B: u8 = 2;
 pub const AE: u8 = 3;
 pub const E: u8 = 4;
 pub const NE: u8 = 5;
+pub const S: u8 = 8;
+pub const NS: u8 = 9;
+pub const L: u8 = 12;
 pub const O: u8 = 0;
 
 const REGISTER_COUNT: u8 = 16;
@@ -225,6 +231,8 @@ const MANDATORY_PREFIX_F2: u8 = 0xf2;
 const OPCODE_MOVD_XMM: u8 = 0x6e;
 /// `f3 0f 7e`: movq xmm, xmm/m64 (the high quadword cleared).
 const OPCODE_MOVQ_XMM_LOAD: u8 = 0x7e;
+const OPCODE_MOVQ_XMM_STORE: u8 = 0xd6;
+const OPCODE_MOVHPD_STORE: u8 = 0x17;
 const OPERAND_SIZE_PREFIX: u8 = 0x66;
 /// Bytes of a `literal16` constant, which is placed at a multiple of its size: a legacy-SSE
 /// memory operand such as pshufb's faults unless 16-byte aligned.
@@ -315,11 +323,6 @@ pub const VEX_INSERTI128: VexOp = VexOp {
     prefix: VexPrefix::Operand,
     w: false,
     opcode: 0x38,
-};
-/// `vextracti128 xmm1/m128, ymm2, imm8` (AVX2): ModRM.reg is the ymm source.
-pub const VEX_EXTRACTI128: VexOp = VexOp {
-    opcode: 0x39,
-    ..VEX_INSERTI128
 };
 /// `vpmovmskb r32, ymm` (AVX2): the sign bit of each of the 32 bytes.
 pub const VEX_PMOVMSKB: VexOp = VexOp::sse2(0xd7);
@@ -439,7 +442,7 @@ const OPCODE_GROUP9: u8 = 0xc7;
 const GROUP9_CMPXCHG16B: u8 = 1;
 
 /// A memory operand `[base + index << scale + disp]`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Mem {
     base: u8,
     /// `(register, log2 scale)`.
@@ -457,7 +460,7 @@ impl Mem {
     }
 }
 
-pub fn mem(base: u8, disp: i32) -> Mem {
+pub const fn mem(base: u8, disp: i32) -> Mem {
     Mem {
         base,
         index: None,
@@ -476,7 +479,7 @@ pub fn mem_idx(base: u8, index: u8, scale: u8, disp: i32) -> Mem {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Label(usize);
 
 pub struct Asm {
@@ -496,6 +499,21 @@ pub struct Asm {
     /// Places that depend on where the code or host data is (`jit/reloc.rs`), for the persistent
     /// translation cache: `jmp_abs` displacements and `mov_imm64_relocated` immediates.
     pub relocs: Vec<Reloc>,
+    /// Host general registers (bit = number) only `write_pinned` may write (`reserve`).
+    reserved: u16,
+    /// Displacements from a base register that must not be named (`reserve_slot`).
+    reserved_slots: Vec<(u8, i32)>,
+    pinned_write_allowed: bool,
+    /// Every host general register written so far, as a mask.
+    pub written: u16,
+    /// What the `jit-profile` feature notes; empty without it.
+    pub recorder: Recorder,
+}
+
+impl Default for Asm {
+    fn default() -> Asm {
+        Asm::new(0)
+    }
 }
 
 impl Asm {
@@ -508,7 +526,138 @@ impl Asm {
             literals: Vec::new(),
             wide_literals: Vec::new(),
             relocs: Vec::new(),
+            reserved: 0,
+            reserved_slots: Vec::new(),
+            pinned_write_allowed: false,
+            written: 0,
+            recorder: Recorder::default(),
         }
+    }
+
+    /// Makes a write to the host registers of `mask` a bug outside `write_pinned`: block code
+    /// keeps guest registers there (`emit_x64::PINNED`). The prologue's stubs reserve nothing.
+    pub fn reserve(&mut self, mask: u16) {
+        self.reserved = mask;
+    }
+
+    /// Makes naming the quadword at `[base + disp]` a bug: in block code a pinned register's slot
+    /// in `Cpu::gpr` is only right at the trampoline and in the stubs.
+    pub fn reserve_slot(&mut self, base: u8, disp: i32) {
+        self.reserved_slots.push((base, disp));
+    }
+
+    /// Lets `emit` write reserved registers: the generator's own guest register writes.
+    pub fn write_pinned<R>(&mut self, emit: impl FnOnce(&mut Asm) -> R) -> R {
+        let outer = self.allow_pinned_writes(true);
+        let result = emit(self);
+        self.allow_pinned_writes(outer);
+        result
+    }
+
+    /// `write_pinned` for a caller that is no closure over the assembler (`Gen::in_place`):
+    /// returns what was allowed before, to be put back.
+    pub fn allow_pinned_writes(&mut self, allowed: bool) -> bool {
+        core::mem::replace(&mut self.pinned_write_allowed, allowed)
+    }
+
+    /// Every encoder that writes a general register says so here. A write to a reserved one would
+    /// silently corrupt a guest register, so tests panic on it (each differential case compiles
+    /// through here). Release builds do not check: the guest decides which lowerings run, and the
+    /// library never panics on guest behavior.
+    fn writes(&mut self, r: u8) {
+        self.written |= 1 << r;
+        if cfg!(test) {
+            assert!(
+                self.reserved & 1 << r == 0 || self.pinned_write_allowed,
+                "write of host register {r}, reserved for a guest register (mask {:#x}); see \
+                 docs/plans/06-jit.md, \"Pinned guest registers\"",
+                self.reserved
+            );
+        }
+    }
+
+    /// Panics in tests on an operand in a reserved slot (see `reserve_slot`).
+    fn check_slot(&self, m: Mem) {
+        const SLOT_BYTES: i32 = 8;
+        if cfg!(test) && m.index.is_none() {
+            for &(base, disp) in &self.reserved_slots {
+                assert!(
+                    m.base != base || !(disp..disp + SLOT_BYTES).contains(&m.disp),
+                    "operand at {:#x} is a guest register held in a host register; use \
+                     Gen::read_reg/write_reg (docs/plans/06-jit.md, \"Pinned guest registers\")",
+                    m.disp
+                );
+            }
+        }
+    }
+
+    /// Block code may call Rust only through the prologue's spilling stubs (`Gen::call`): a
+    /// direct call would clobber the caller-saved registers that hold guest registers.
+    fn check_leaves_through_stub(&self) {
+        if cfg!(test) {
+            assert!(
+                self.reserved == 0,
+                "block code may only call Rust through a spilling prologue stub (Gen::call)"
+            );
+        }
+    }
+
+    /// An assembler for code at `base` with nothing of this one but the memory of its lists.
+    pub fn restart(self, base: u64) -> Asm {
+        Asm {
+            code: emptied(self.code),
+            labels: emptied(self.labels),
+            fixups: emptied(self.fixups),
+            literals: emptied(self.literals),
+            wide_literals: emptied(self.wide_literals),
+            relocs: emptied(self.relocs),
+            ..Asm::new(base)
+        }
+    }
+
+    /// Makes room for what a block of `count` guest instructions usually takes, all at once.
+    pub fn expect_instructions(&mut self, count: usize) {
+        const USUAL_BYTES: usize = 96;
+        const USUAL_LABELS: usize = 4;
+        self.code.reserve(count * USUAL_BYTES);
+        self.labels.reserve(count * USUAL_LABELS);
+        self.fixups.reserve(count * USUAL_LABELS);
+        self.relocs.reserve(count);
+    }
+
+    /// What the instructions emitted until `leave_role` are for (`jit/profile.rs`).
+    #[inline]
+    pub fn enter_role(&mut self, role: Role) -> Role {
+        self.recorder.enter_role(self.code.len(), role)
+    }
+
+    #[inline]
+    pub fn leave_role(&mut self, outer: Role) {
+        self.recorder.leave_role(self.code.len(), outer);
+    }
+
+    /// With the `jit-profile` feature, counts the executions of the code from here to the next
+    /// `count_from` or `count_end`: that of guest instruction `insn`, or an out-of-line `tail`.
+    /// Leaves every register and the host flags alone. Nothing without the feature.
+    #[cfg_attr(not(jit_profile), inline, allow(unused_variables))]
+    pub fn count_from(&mut self, insn: Option<usize>, tail: &'static str) {
+        #[cfg(jit_profile)]
+        if let Some((counter, address)) = self.recorder.claim_counter(self.code.len()) {
+            self.push(RAX);
+            self.push(RCX);
+            self.mov_imm(RCX, address);
+            self.ld(RAX, mem(RCX, 0));
+            self.lea(RAX, mem(RAX, 1));
+            self.st(mem(RCX, 0), RAX, 8);
+            self.pop(RCX);
+            self.pop(RAX);
+            self.recorder.begin(insn, tail, counter, self.code.len());
+        }
+    }
+
+    #[inline]
+    pub fn count_end(&mut self) {
+        self.recorder.end(self.code.len());
     }
 
     pub fn here(&self) -> u64 {
@@ -527,6 +676,21 @@ impl Asm {
 
     pub fn bind(&mut self, label: Label) {
         self.labels[label.0] = Some(self.code.len());
+    }
+
+    /// The byte offset `label` is bound to.
+    pub fn label_offset(&self, label: Label) -> Option<u32> {
+        self.labels[label.0].map(|offset| offset as u32)
+    }
+
+    /// The byte offset of the last branch to `label` so far, if any.
+    #[cfg(test)]
+    pub fn last_branch_to(&self, label: Label) -> Option<usize> {
+        let branches = self.fixups.iter().rev();
+        branches
+            .filter(|&&(_, target)| target == label.0)
+            .map(|&(at, _)| at)
+            .next()
     }
 
     /// Places the constants not yet placed (`literal16`) after the code, then patches every label
@@ -601,6 +765,7 @@ impl Asm {
     }
 
     fn modrm_mem(&mut self, reg: u8, m: Mem) {
+        self.check_slot(m);
         let base = m.base & 7;
         let sib = m.index.is_some() || base == RM_NEEDS_SIB;
         let mode = if m.disp == 0 && base != BASE_DISP32_ONLY {
@@ -676,6 +841,7 @@ impl Asm {
     /// With `w == false` this is a 32-bit move that zero-extends into the upper half, which is
     /// how the JIT truncates a value to 32 bits (also with `d == s`).
     pub fn mov_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.writes(d);
         self.op_rr(false, w, false, &[0x89], s, d);
     }
 
@@ -683,9 +849,19 @@ impl Asm {
     /// and the flags alone: how a byte or word write merges into a guest register that lives in
     /// a host register. The byte form forces REX so that rsi/rdi mean sil/dil, never dh/bh.
     pub fn mov_rr_narrow(&mut self, d: u8, s: u8, size: u8) {
+        self.writes(d);
         match size {
             1 => self.op_rr(false, false, true, &[0x88], s, d),
             _ => self.op_rr(true, false, false, &[0x89], s, d),
+        }
+    }
+
+    /// `mov_rr_narrow` from memory.
+    pub fn ld_narrow(&mut self, d: u8, m: Mem, size: u8) {
+        self.writes(d);
+        match size {
+            1 => self.op_rm(false, false, true, &[0x8a], d, m),
+            _ => self.op_rm(true, false, false, &[0x8b], d, m),
         }
     }
 
@@ -695,6 +871,7 @@ impl Asm {
     /// (`jit/reloc.rs`): a host address or a decoded instruction's, which another process has
     /// elsewhere, so the encoding must not depend on the value.
     pub fn mov_imm64_relocated(&mut self, r: u8, v: u64, target: RelocTarget) {
+        self.writes(r);
         self.rex(true, 0, 0, r, false);
         self.code.push(0xb8 | (r & 7));
         self.relocs.push(Reloc {
@@ -706,6 +883,7 @@ impl Asm {
     }
 
     pub fn mov_imm(&mut self, r: u8, v: u64) {
+        self.writes(r);
         if v <= u32::MAX as u64 {
             // mov r32, imm32 zero-extends.
             self.rex(false, 0, 0, r, false);
@@ -725,12 +903,14 @@ impl Asm {
 
     /// 64-bit load.
     pub fn ld(&mut self, d: u8, m: Mem) {
+        self.writes(d);
         self.op_rm(false, true, false, &[0x8b], d, m);
     }
 
     /// Load `size` bytes, zero- or sign-extended to 64 bits. The 32-bit zero-extending form
     /// relies on the CPU clearing the upper half; `size` outside 1/2/4 means 8.
     pub fn ld_ext(&mut self, d: u8, m: Mem, size: u8, signed: bool) {
+        self.writes(d);
         match (size, signed) {
             (1, false) => self.op_rm(false, false, false, &[0x0f, 0xb6], d, m),
             (1, true) => self.op_rm(false, true, false, &[0x0f, 0xbe], d, m),
@@ -746,6 +926,7 @@ impl Asm {
     /// Register-to-register counterpart of `ld_ext`. For `size == 1` the source is a byte
     /// register, so REX is forced to reach sil/dil.
     pub fn ext_rr(&mut self, d: u8, s: u8, size: u8, signed: bool) {
+        self.writes(d);
         match (size, signed) {
             (1, false) => self.op_rr(false, false, true, &[0x0f, 0xb6], d, s),
             (1, true) => self.op_rr(false, true, true, &[0x0f, 0xbe], d, s),
@@ -754,6 +935,16 @@ impl Asm {
             (4, false) => self.mov_rr(d, s, false),
             (4, true) => self.op_rr(false, true, false, &[0x63], d, s),
             _ => self.mov_rr(d, s, true),
+        }
+    }
+
+    /// Sign-extends the low `size` (1 or 2) bytes of `s` to 32 bits, and clears the upper half.
+    pub fn sign_extend_rr32(&mut self, d: u8, s: u8, size: u8) {
+        self.writes(d);
+        if size == 1 {
+            self.op_rr(false, false, true, &[0x0f, 0xbe], d, s);
+        } else {
+            self.op_rr(false, false, false, &[0x0f, 0xbf], d, s);
         }
     }
 
@@ -768,8 +959,27 @@ impl Asm {
         }
     }
 
+    /// `mov qword [m], v`, `v` sign-extended. Leaves the flags alone.
+    pub fn st_imm(&mut self, m: Mem, v: i32) {
+        self.op_rm(false, true, false, &[0xc7], 0, m);
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// `mov [m], v` of `size` bytes, with a `v` from `immediate_for`. Leaves the flags alone.
+    pub fn st_imm_sized(&mut self, m: Mem, v: i32, size: u8) {
+        let opcode = if size == 1 { 0xc6 } else { 0xc7 };
+        self.op_rm(size == 2, size == 8, false, &[opcode], 0, m);
+        self.immediate(v, size);
+    }
+
     pub fn st_imm16(&mut self, m: Mem, v: u16) {
         self.op_rm(true, false, false, &[0xc7], 0, m);
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// `mov m64, imm32`, which sign-extends the immediate.
+    pub fn st_imm32_sign_extended(&mut self, m: Mem, v: i32) {
+        self.op_rm(false, true, false, &[0xc7], 0, m);
         self.code.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -827,6 +1037,7 @@ impl Asm {
 
     /// `movq r64, xmm`: the low 64 bits of `x`.
     pub fn movq_gpr_xmm(&mut self, r: u8, x: u8) {
+        self.writes(r);
         self.code.push(OPERAND_SIZE_PREFIX);
         self.rex(true, x, 0, r, false);
         self.code
@@ -843,6 +1054,7 @@ impl Asm {
 
     /// `pmovmskb r32, xmm`.
     pub fn pmovmskb(&mut self, d: u8, x: u8) {
+        self.writes(d);
         self.sse_rr(OPERAND_SIZE_PREFIX, OPCODE_PMOVMSKB, d, x);
     }
 
@@ -868,56 +1080,35 @@ impl Asm {
         self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
     }
 
-    /// A legacy SSE instruction `d = d op s` between xmm registers in the guest's own encoding:
-    /// its mandatory prefix (66, f2, f3) if any, the map after `0f` (none, 38 or 3a, as the
-    /// `Insn::op` map number 1, 2 or 3), the opcode and the immediate if it has one. For forms
-    /// whose host instruction is exactly the guest's; the caller must know the host has it.
-    pub fn sse_guest_rr(
-        &mut self,
-        prefix: Option<u8>,
-        map: u8,
-        opcode: u8,
-        d: u8,
-        s: u8,
-        imm: Option<u8>,
-    ) {
-        const MAP_0F38: u8 = 2;
-        const MAP_0F3A: u8 = 3;
-        if let Some(prefix) = prefix {
-            self.code.push(prefix);
-        }
-        self.rex(false, d, 0, s, false);
-        self.code.push(TWO_BYTE_OPCODE);
-        match map {
-            MAP_0F38 => self.code.push(THREE_BYTE_OPCODE_38),
-            MAP_0F3A => self.code.push(THREE_BYTE_OPCODE_3A),
-            _ => {}
-        }
-        self.code.push(opcode);
+    /// The legacy SSE encoding of `op` between xmm registers, `d = d op s`, or `d = op s` for an
+    /// instruction of one operand. An imm8 is the caller's to push, and to know that the host has
+    /// the instruction.
+    pub fn legacy_rr(&mut self, op: VexOp, d: u8, s: u8) {
+        self.legacy_opcode(op, d, 0, s);
         self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
-        if let Some(imm) = imm {
-            self.code.push(imm);
-        }
     }
 
-    /// `66 0f 3a opcode /r ib` between xmm registers (pclmulqdq, aeskeygenassist).
-    pub fn xmm_op3a(&mut self, opcode: u8, d: u8, s: u8, imm: u8) {
-        self.code.push(OPERAND_SIZE_PREFIX);
-        self.rex(false, d, 0, s, false);
-        self.code
-            .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_3A, opcode]);
-        self.code
-            .extend_from_slice(&[MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7), imm]);
-    }
-
-    /// `xmm_op3a` with a memory source (insertps, which reads an m32).
-    pub fn xmm_op3a_mem(&mut self, opcode: u8, d: u8, m: Mem, imm: u8) {
-        self.code.push(OPERAND_SIZE_PREFIX);
-        self.rex(false, d, m.index.map_or(0, |i| i.0), m.base, false);
-        self.code
-            .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_3A, opcode]);
+    /// `legacy_rr` with the source in memory.
+    pub fn legacy_rm(&mut self, op: VexOp, d: u8, m: Mem) {
+        self.legacy_opcode(op, d, m.index.map_or(0, |i| i.0), m.base);
         self.modrm_mem(d, m);
-        self.code.push(imm);
+    }
+
+    fn legacy_opcode(&mut self, op: VexOp, reg: u8, index: u8, base: u8) {
+        self.code.extend(match op.prefix {
+            VexPrefix::None => None,
+            VexPrefix::Operand => Some(OPERAND_SIZE_PREFIX),
+            VexPrefix::RepeatF3 => Some(MANDATORY_PREFIX_F3),
+            VexPrefix::RepeatF2 => Some(MANDATORY_PREFIX_F2),
+        });
+        self.rex(op.w, reg, index, base, false);
+        self.code.push(TWO_BYTE_OPCODE);
+        self.code.extend(match op.map {
+            VexMap::Map0F => None,
+            VexMap::Map0F38 => Some(THREE_BYTE_OPCODE_38),
+            VexMap::Map0F3A => Some(THREE_BYTE_OPCODE_3A),
+        });
+        self.code.push(op.opcode);
     }
 
     /// `xmm_op38` with a memory source (pmovzx/pmovsx, which read only what they widen).
@@ -958,6 +1149,7 @@ impl Asm {
     /// which clears the upper half too, or 64 for pextrq). SSE4.1 but for words, as
     /// `insert_element`.
     pub fn extract_element(&mut self, element_log2: u32, r: u8, x: u8, index: u8) {
+        self.writes(r);
         match element_log2 {
             0 => self.sse3a_rri(false, OPCODE3A_PEXTRB, x, r, index),
             1 => {
@@ -971,6 +1163,7 @@ impl Asm {
     /// movmskps/movmskpd: the sign bits of the singles (`double` false) or doubles of `x` into
     /// the low bits of general register `r`, zero-extended.
     pub fn float_move_mask(&mut self, double: bool, r: u8, x: u8) {
+        self.writes(r);
         self.float_op(FloatShape::new(double, false), OPCODE_FLOAT_MOVE_MASK, r, x);
     }
 
@@ -1021,6 +1214,9 @@ impl Asm {
     /// the prefix of `shape` and REX.W for a 64-bit general register: `reg` is the ModRM.reg
     /// operand (the destination), `rm` the source, whichever of the two is the general one.
     pub fn float_convert(&mut self, shape: FloatShape, opcode: u8, wide: bool, reg: u8, rm: u8) {
+        if opcode != OPCODE_CONVERT_FROM_INTEGER {
+            self.writes(reg);
+        }
         if let Some(prefix) = shape.prefix() {
             self.code.push(prefix);
         }
@@ -1030,8 +1226,18 @@ impl Asm {
             .push(MOD_REGISTER << 6 | (reg & 7) << 3 | (rm & 7));
     }
 
+    /// `float_op` or `float_convert` (`wide` as there) with a memory source, which a packed
+    /// instruction needs aligned to 16 bytes.
+    pub fn float_op_mem(&mut self, shape: FloatShape, opcode: u8, wide: bool, reg: u8, m: Mem) {
+        if let Some(prefix) = shape.prefix() {
+            self.code.push(prefix);
+        }
+        self.op_rm(false, wide, false, &[TWO_BYTE_OPCODE, opcode], reg, m);
+    }
+
     /// `movd r32, xmm`: the low dword of `x`, zero-extended into `r`.
     pub fn movd_gpr_xmm(&mut self, r: u8, x: u8) {
+        self.writes(r);
         self.sse_rr(OPERAND_SIZE_PREFIX, OPCODE_MOVD_FROM_XMM, x, r);
     }
 
@@ -1097,6 +1303,9 @@ impl Asm {
     /// A VEX instruction between registers: ModRM.reg `d`, vvvv `v` (0 when the form has none,
     /// which encodes as the required 1111) and ModRM.rm `s`.
     pub fn vex_rr(&mut self, op: VexOp, wide: bool, d: u8, v: u8, s: u8) {
+        if op.opcode == VEX_PMOVMSKB.opcode && op.map == VEX_PMOVMSKB.map {
+            self.writes(d);
+        }
         self.vex_prefix(op, wide, d, v, 0, s);
         self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
     }
@@ -1214,6 +1423,26 @@ impl Asm {
         self.sse_rm(MANDATORY_PREFIX_F3, OPCODE_MOVQ_XMM_LOAD, x, m);
     }
 
+    /// `movq xmm, xmm`: the low quadword, zero-extended.
+    pub fn movq_xmm_xmm(&mut self, d: u8, s: u8) {
+        self.sse_rr(MANDATORY_PREFIX_F3, OPCODE_MOVQ_XMM_LOAD, d, s);
+    }
+
+    /// `movd m32, xmm`: the low dword.
+    pub fn movd_mem_xmm(&mut self, m: Mem, x: u8) {
+        self.sse_rm(OPERAND_SIZE_PREFIX, OPCODE_MOVD_FROM_XMM, x, m);
+    }
+
+    /// `movq m64, xmm`: the low quadword.
+    pub fn movq_mem_xmm(&mut self, m: Mem, x: u8) {
+        self.sse_rm(OPERAND_SIZE_PREFIX, OPCODE_MOVQ_XMM_STORE, x, m);
+    }
+
+    /// `movhpd m64, xmm`: the high quadword.
+    pub fn movhpd_mem_xmm(&mut self, m: Mem, x: u8) {
+        self.sse_rm(OPERAND_SIZE_PREFIX, OPCODE_MOVHPD_STORE, x, m);
+    }
+
     /// The mandatory prefix comes before REX.
     fn sse_rm(&mut self, prefix: u8, opcode: u8, reg: u8, m: Mem) {
         self.code.push(prefix);
@@ -1230,14 +1459,31 @@ impl Asm {
             .push(MOD_REGISTER << 6 | (reg & 7) << 3 | (rm & 7));
     }
 
+    /// The address of `label`, rip-relative. Leaves the host flags alone, like `lea`.
+    pub fn lea_label(&mut self, d: u8, label: Label) {
+        self.rex(true, d, 0, 0, false);
+        self.code.push(0x8d);
+        self.rip_relative(d, label);
+    }
+
     /// Does not touch host flags, which is why the block generator computes effective addresses
     /// with it.
     pub fn lea(&mut self, d: u8, m: Mem) {
+        self.writes(d);
         self.op_rm(false, true, false, &[0x8d], d, m);
+    }
+
+    /// `lea` whose result is truncated to 32 bits and zero-extended.
+    pub fn lea32(&mut self, d: u8, m: Mem) {
+        self.writes(d);
+        self.op_rm(false, false, false, &[0x8d], d, m);
     }
 
     /// `op d, s` for ADD/OR/AND/SUB/XOR/CMP (the `op r/m, r` forms).
     pub fn alu_rr(&mut self, op: u8, d: u8, s: u8, w: bool) {
+        if op != CMP {
+            self.writes(d);
+        }
         self.op_rr(false, w, false, &[op << 3 | ALU_RM_REG], s, d);
     }
 
@@ -1261,7 +1507,82 @@ impl Asm {
     /// `size` bytes of the registers take part; a 4-byte result zero-extends, narrower ones
     /// leave the upper bits of `d` alone. The flags are those of an operation of that width.
     pub fn alu_rr_sized(&mut self, op: u8, d: u8, s: u8, size: u8) {
+        if op != CMP {
+            self.writes(d);
+        }
         self.op_rr_sized(size, op << 3, s, d);
+    }
+
+    /// `op d, [m]` at operand `size`, as `alu_rr_sized`.
+    pub fn alu_rm_sized(&mut self, op: u8, d: u8, m: Mem, size: u8) {
+        if op != CMP {
+            self.writes(d);
+        }
+        const LOAD_FORM: u8 = 2;
+        let opcode = op << 3 | LOAD_FORM | if size == 1 { 0 } else { WIDE_FORM };
+        self.op_rm(size == 2, size == 8, size == 1, &[opcode], d, m);
+    }
+
+    /// `imm` as the sign-extended immediate of an operation of `size` bytes, if it fits one: only
+    /// a quadword's may not.
+    pub fn immediate_for(imm: u64, size: u8) -> Option<i32> {
+        match size {
+            1 => Some(imm as i8 as i32),
+            2 => Some(imm as i16 as i32),
+            4 => Some(imm as i32),
+            _ => i32::try_from(imm as i64).ok(),
+        }
+    }
+
+    fn immediate(&mut self, imm: i32, size: u8) {
+        match size {
+            1 => self.code.push(imm as u8),
+            2 => self.code.extend_from_slice(&(imm as u16).to_le_bytes()),
+            _ => self.code.extend_from_slice(&imm.to_le_bytes()),
+        }
+    }
+
+    /// `op d, imm` at operand `size`, as `alu_rr_sized`, with an `imm` from `immediate_for`.
+    pub fn alu_ri_sized(&mut self, op: u8, d: u8, imm: i32, size: u8) {
+        if op != CMP {
+            self.writes(d);
+        }
+        const GROUP1_BYTE: u8 = 0x80;
+        const GROUP1_WIDE: u8 = 0x81;
+        const GROUP1_WIDE_IMM8: u8 = 0x83;
+        let (opcode, immediate_size) = if size == 1 {
+            (GROUP1_BYTE, 1)
+        } else if i8::try_from(imm).is_ok() {
+            (GROUP1_WIDE_IMM8, 1)
+        } else {
+            (GROUP1_WIDE, size)
+        };
+        self.op_rr(size == 2, size == 8, size == 1, &[opcode], op, d);
+        self.immediate(imm, immediate_size);
+    }
+
+    /// `cmp [m], imm8` (sign-extended) at operand `size`.
+    pub fn cmp_mi_sized(&mut self, m: Mem, imm: i8, size: u8) {
+        let opcode = if size == 1 { 0x80 } else { 0x83 };
+        self.op_rm(size == 2, size == 8, false, &[opcode], CMP, m);
+        self.code.push(imm as u8);
+    }
+
+    /// `test a, b` at operand `size`.
+    pub fn test_rr_sized(&mut self, a: u8, b: u8, size: u8) {
+        self.op_rr_sized(size, 0x84, b, a);
+    }
+
+    /// `test [m], r` at operand `size`.
+    pub fn test_mr_sized(&mut self, m: Mem, r: u8, size: u8) {
+        let opcode = if size == 1 { 0x84 } else { 0x85 };
+        self.op_rm(size == 2, size == 8, size == 1, &[opcode], r, m);
+    }
+
+    /// `test r, imm` at operand `size`, with an `imm` from `immediate_for`.
+    pub fn test_ri_sized(&mut self, r: u8, imm: i32, size: u8) {
+        self.op_rr_sized(size, 0xf6, UNARY_TEST, r);
+        self.immediate(imm, size);
     }
 
     /// `test r, imm32` (sign-extended with `w`) at 32 or 64 bits.
@@ -1271,19 +1592,23 @@ impl Asm {
     }
 
     pub fn not_r(&mut self, r: u8, size: u8) {
+        self.writes(r);
         self.op_rr_sized(size, 0xf6, UNARY_NOT, r);
     }
 
     pub fn neg_r(&mut self, r: u8, size: u8) {
+        self.writes(r);
         self.op_rr_sized(size, 0xf6, UNARY_NEG, r);
     }
 
     /// Leaves CF alone, like the guest instruction.
     pub fn inc_r(&mut self, r: u8, size: u8) {
+        self.writes(r);
         self.op_rr_sized(size, 0xfe, UNARY_INC, r);
     }
 
     pub fn dec_r(&mut self, r: u8, size: u8) {
+        self.writes(r);
         self.op_rr_sized(size, 0xfe, UNARY_DEC, r);
     }
 
@@ -1295,6 +1620,9 @@ impl Asm {
     /// bt, bts, btr or btc (`operation`) of `r` at the immediate bit `bit`: group 8's /4../7.
     /// CF = the bit before it changes; the other flags are undefined.
     pub fn bit_op_ri(&mut self, operation: u8, r: u8, bit: u8, w: bool) {
+        if operation != BIT_TEST {
+            self.writes(r);
+        }
         self.op_rr(false, w, false, &[0x0f, 0xba], BT_IMMEDIATE + operation, r);
         self.code.push(bit);
     }
@@ -1302,24 +1630,36 @@ impl Asm {
     /// `lock cmpxchg [m], r` at 32 bits or, with `w`, 64: if rAX equals the memory operand it
     /// becomes `r` and ZF is set, else rAX takes it (32-bit: zero-extended) and ZF is clear.
     pub fn lock_cmpxchg_mr(&mut self, m: Mem, r: u8, size: u8) {
+        self.writes(RAX);
         self.code.push(LOCK_PREFIX);
         self.op_rm_sized(size, &[TWO_BYTE_OPCODE, OPCODE_CMPXCHG], r, m);
     }
 
     /// `lock xadd [m], r`: the memory operand becomes the sum and `r` its old value.
     pub fn lock_xadd_mr(&mut self, m: Mem, r: u8, size: u8) {
+        self.writes(r);
         self.code.push(LOCK_PREFIX);
         self.op_rm_sized(size, &[TWO_BYTE_OPCODE, OPCODE_XADD], r, m);
     }
 
     /// `xchg [m], r`, atomic without a LOCK prefix. No flags.
     pub fn xchg_mr(&mut self, m: Mem, r: u8, size: u8) {
+        self.writes(r);
         self.op_rm_sized(size, &[OPCODE_XCHG], r, m);
+    }
+
+    /// `xchg a, b` at 64 bits. No flags.
+    pub fn xchg_rr(&mut self, a: u8, b: u8) {
+        self.writes(a);
+        self.writes(b);
+        self.op_rr(false, true, false, &[OPCODE_XCHG], a, b);
     }
 
     /// `lock cmpxchg16b [m]`: rdx:rax against the 16 bytes at `m` (which must be 16-byte
     /// aligned, else #GP); equal, they become rcx:rbx and ZF is set, else rdx:rax takes them.
     pub fn lock_cmpxchg16b(&mut self, m: Mem) {
+        self.writes(RAX);
+        self.writes(RDX);
         self.code.push(LOCK_PREFIX);
         self.op_rm(
             false,
@@ -1334,13 +1674,28 @@ impl Asm {
     /// `d = d * s` truncated, signed. CF and OF are set when the full product does not fit; the
     /// other flags are undefined.
     pub fn imul_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.writes(d);
         self.op_rr(false, w, false, &[0x0f, 0xaf], d, s);
+    }
+
+    /// `imul_rr` with a memory source.
+    pub fn imul_rm(&mut self, d: u8, m: Mem, w: bool) {
+        self.writes(d);
+        self.op_rm(false, w, false, &[0x0f, 0xaf], d, m);
+    }
+
+    /// `d = s * imm`, with the flags of `imul_rr`.
+    pub fn imul_rri(&mut self, d: u8, s: u8, imm: i32, w: bool) {
+        self.writes(d);
+        self.op_rr(false, w, false, &[0x69], d, s);
+        self.code.extend_from_slice(&imm.to_le_bytes());
     }
 
     /// `shld d, s, count` (`left`) or `shrd d, s, count`: shifts `d` by `count` (1 to the width
     /// minus 1) and fills the vacated bits from `s`. CF is the last bit shifted out; OF is defined
     /// only for a count of 1.
     pub fn double_shift_ri(&mut self, left: bool, d: u8, s: u8, count: u8, w: bool) {
+        self.writes(d);
         let opcode = if left { 0xa4 } else { 0xac };
         self.op_rr(false, w, false, &[0x0f, opcode], s, d);
         self.code.push(count);
@@ -1349,6 +1704,7 @@ impl Asm {
     /// `shld d, s, cl` (`left`) or `shrd d, s, cl`; the host masks CL as the guest does. A masked
     /// count of zero changes neither `d` nor the flags.
     pub fn double_shift_cl(&mut self, left: bool, d: u8, s: u8, w: bool) {
+        self.writes(d);
         let opcode = if left { 0xa5 } else { 0xad };
         self.op_rr(false, w, false, &[0x0f, opcode], s, d);
     }
@@ -1356,11 +1712,15 @@ impl Asm {
     /// One-operand `mul r`: rDX:rAX = rAX * r (unsigned; EDX:EAX without `w`, both zero-extended).
     /// CF = OF = the high half is not zero; the other flags are undefined.
     pub fn mul_r(&mut self, r: u8, w: bool) {
+        self.writes(RAX);
+        self.writes(RDX);
         self.op_rr(false, w, false, &[0xf7], UNARY_MUL, r);
     }
 
     /// One-operand `imul r`: the signed `mul_r`. CF = OF = the product does not fit the low half.
     pub fn imul_r(&mut self, r: u8, w: bool) {
+        self.writes(RAX);
+        self.writes(RDX);
         self.op_rr(false, w, false, &[0xf7], UNARY_IMUL, r);
     }
 
@@ -1368,16 +1728,21 @@ impl Asm {
     /// `w`, both zero-extended). Raises #DE on a zero divisor or a quotient that does not fit,
     /// which generated code must rule out first. The flags are undefined.
     pub fn div_r(&mut self, r: u8, w: bool) {
+        self.writes(RAX);
+        self.writes(RDX);
         self.op_rr(false, w, false, &[0xf7], UNARY_DIV, r);
     }
 
     /// The signed `div_r`, with the same #DE cases (including the most negative dividend by -1).
     pub fn idiv_r(&mut self, r: u8, w: bool) {
+        self.writes(RAX);
+        self.writes(RDX);
         self.op_rr(false, w, false, &[0xf7], UNARY_IDIV, r);
     }
 
     /// Reverses the bytes of `r` (the 32-bit form zero-extends). No flags.
     pub fn bswap_r(&mut self, r: u8, w: bool) {
+        self.writes(r);
         self.rex(w, 0, 0, r, false);
         self.code
             .extend_from_slice(&[TWO_BYTE_OPCODE, OPCODE_BSWAP | (r & 7)]);
@@ -1387,18 +1752,23 @@ impl Asm {
     /// bit `bit` names, modulo the width: CF = the bit before it is set, cleared or flipped. The
     /// other flags are undefined.
     pub fn bit_op_rr(&mut self, operation: u8, r: u8, bit: u8, w: bool) {
+        if operation != BIT_TEST {
+            self.writes(r);
+        }
         let opcode = OPCODE_BT_REGISTER | operation << BIT_OP_OPCODE_STRIDE_SHIFT;
         self.op_rr(false, w, false, &[TWO_BYTE_OPCODE, opcode], bit, r);
     }
 
     /// `d = index of the lowest set bit of s`; ZF is set (and `d` undefined) when `s` is zero.
     pub fn bsf_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.writes(d);
         self.op_rr(false, w, false, &[0x0f, 0xbc], d, s);
     }
 
     /// SSE4.2 `crc32 d32, s` (`d64` under `w`, the result zero-extended either way) with a
     /// `size`-byte source register: the CRC-32C of its low bytes accumulated into `d`.
     pub fn crc32_rr(&mut self, d: u8, s: u8, size: u8) {
+        self.writes(d);
         if size == 2 {
             self.code.push(OPERAND_SIZE_PREFIX);
         }
@@ -1410,12 +1780,14 @@ impl Asm {
 
     /// `d = number of set bits of s` (the host's POPCNT); ZF is set when `s` is zero.
     pub fn popcnt_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.writes(d);
         self.code.push(MANDATORY_PREFIX_F3);
         self.op_rr(false, w, false, &[0x0f, 0xb8], d, s);
     }
 
     /// `d = index of the highest set bit of s`; ZF is set (and `d` undefined) when `s` is zero.
     pub fn bsr_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.writes(d);
         self.op_rr(false, w, false, &[0x0f, 0xbd], d, s);
     }
 
@@ -1423,6 +1795,9 @@ impl Asm {
     /// `rep movs` or `rep stos` (`opcode` 0xa4 or 0xaa) on `size`-byte elements: rcx elements
     /// from [rsi] to [rdi], or of rax to [rdi], in the direction of DF (clear in generated code).
     pub fn rep_string(&mut self, opcode: u8, size: u8) {
+        for r in [RCX, RSI, RDI] {
+            self.writes(r);
+        }
         if size == 2 {
             self.code.push(OPERAND_SIZE_PREFIX);
         }
@@ -1434,16 +1809,25 @@ impl Asm {
     }
 
     pub fn cmov_rr(&mut self, cc: u8, d: u8, s: u8, w: bool) {
+        self.writes(d);
         self.op_rr(false, w, false, &[0x0f, 0x40 | cc], d, s);
+    }
+
+    /// `cmov_rr` with a memory source, which is read whether or not `cc` holds.
+    pub fn cmov_rm(&mut self, cc: u8, d: u8, m: Mem, w: bool) {
+        self.writes(d);
+        self.op_rm(false, w, false, &[0x0f, 0x40 | cc], d, m);
     }
 
     /// Shift `r` by `cl`; the CPU masks the count to 5 bits, or 6 with `w`.
     pub fn shift_cl(&mut self, op: u8, r: u8, w: bool) {
+        self.writes(r);
         self.op_rr(false, w, false, &[0xd3], op, r);
     }
 
     /// `edx:eax` sign extension (`cdq`) or `rdx:rax` (`cqo`). Does not touch flags.
     pub fn cdq(&mut self, w: bool) {
+        self.writes(RDX);
         if w {
             self.code.push(REX_BASE | REX_W);
         }
@@ -1453,6 +1837,9 @@ impl Asm {
     /// Uses the sign-extended imm8 form when the value fits. With `w` the imm32 is
     /// sign-extended to 64 bits.
     pub fn alu_ri(&mut self, op: u8, r: u8, imm: i32, w: bool) {
+        if op != CMP {
+            self.writes(r);
+        }
         if let Ok(imm8) = i8::try_from(imm) {
             self.op_rr(false, w, false, &[0x83], op, r);
             self.code.push(imm8 as u8);
@@ -1463,12 +1850,41 @@ impl Asm {
     }
 
     pub fn shift_ri(&mut self, op: u8, r: u8, count: u8, w: bool) {
+        self.writes(r);
         self.op_rr(false, w, false, &[0xc1], op, r);
         self.code.push(count);
     }
 
+    /// Shift or rotate `r` at operand `size` by `count`, below its width in bits: a byte or word
+    /// leaves the rest of the register alone, a doubleword zero-extends. The flags are those of
+    /// that width.
+    pub fn shift_ri_sized(&mut self, op: u8, r: u8, count: u8, size: u8) {
+        self.writes(r);
+        self.op_rr_sized(size, 0xc0, op, r);
+        self.code.push(count);
+    }
+
+    /// 64-bit `op [m], imm`, encoded as `alu_ri`.
+    pub fn alu_mi(&mut self, op: u8, m: Mem, imm: i32) {
+        if let Ok(imm8) = i8::try_from(imm) {
+            self.op_rm(false, true, false, &[0x83], op, m);
+            self.code.push(imm8 as u8);
+        } else {
+            self.op_rm(false, true, false, &[0x81], op, m);
+            self.code.extend_from_slice(&imm.to_le_bytes());
+        }
+    }
+
+    /// 64-bit `op [m], r`.
+    pub fn alu_mr(&mut self, op: u8, m: Mem, r: u8) {
+        self.op_rm(false, true, false, &[op << 3 | 1], r, m);
+    }
+
     /// 64-bit `op r, [m]` for ADD/OR/AND/SUB/XOR/CMP (the `op r, r/m` forms).
     pub fn alu_rm(&mut self, op: u8, r: u8, m: Mem) {
+        if op != CMP {
+            self.writes(r);
+        }
         self.op_rm(false, true, false, &[op << 3 | ALU_REG_RM], r, m);
     }
 
@@ -1482,15 +1898,62 @@ impl Asm {
         self.op_rm(false, true, false, &[0xff], 0, m);
     }
 
+    /// `test byte [m], v`.
+    pub fn test_m8_imm(&mut self, m: Mem, v: u8) {
+        self.op_rm(false, false, false, &[0xf6], UNARY_TEST, m);
+        self.code.push(v);
+    }
+
     pub fn cmp_m8_imm(&mut self, m: Mem, v: u8) {
         self.op_rm(false, false, false, &[0x80], CMP, m);
         self.code.push(v);
     }
 
+    pub fn and_m8_imm(&mut self, m: Mem, v: u8) {
+        self.op_rm(false, false, false, &[0x80], AND, m);
+        self.code.push(v);
+    }
+
+    /// `mov m8, imm8`.
+    pub fn st_imm8(&mut self, m: Mem, v: u8) {
+        self.op_rm(false, false, false, &[0xc6], 0, m);
+        self.code.push(v);
+    }
+
+    /// `lahf; mov [base + disp], ah`: SF, ZF, AF, PF and CF in their EFLAGS places, bit 1 set.
+    /// Leaves the flags alone; clobbers ah.
+    pub fn store_flags_byte(&mut self, m: Mem) {
+        const LAHF: u8 = 0x9f;
+        self.code.push(LAHF);
+        self.move_ah(0x88, m);
+    }
+
+    /// The host flags from what `store_flags_byte` left at `m`, with OF clear. Clobbers ah.
+    pub fn load_flags_byte(&mut self, m: Mem) {
+        const SAHF: u8 = 0x9e;
+        self.move_ah(0x8a, m);
+        // OF, which `sahf` leaves as it is.
+        self.test_rr(RAX, RAX, false);
+        self.code.push(SAHF);
+    }
+
+    fn move_ah(&mut self, opcode: u8, m: Mem) {
+        /// ModRM.reg of ah, which a REX prefix would turn into spl.
+        const AH: u8 = 4;
+        debug_assert!(m.base < 8 && m.index.is_none());
+        self.op_rm(false, false, false, &[opcode], AH, m);
+    }
+
     /// Byte register `r` is set to 1 if condition `cc` holds, else 0; the rest of the register is
     /// left alone, and so are the flags. REX is forced for sil/dil.
     pub fn setcc(&mut self, cc: u8, r: u8) {
+        self.writes(r);
         self.op_rr(false, false, true, &[0x0f, 0x90 | cc], 0, r);
+    }
+
+    /// `setcc` into a byte of memory.
+    pub fn setcc_m(&mut self, cc: u8, m: Mem) {
+        self.op_rm(false, false, false, &[0x0f, 0x90 | cc], 0, m);
     }
 
     pub fn sete(&mut self, r: u8) {
@@ -1564,11 +2027,17 @@ impl Asm {
 
     /// REX.B (if `r >= 8`) is the only prefix needed: indirect call/jump default to 64-bit.
     pub fn call_reg(&mut self, r: u8) {
+        self.check_leaves_through_stub();
         self.op_rr(false, false, false, &[0xff], 2, r);
     }
 
     pub fn jmp_reg(&mut self, r: u8) {
         self.op_rr(false, false, false, &[0xff], 4, r);
+    }
+
+    /// `jmp qword [m]`. Leaves the flags alone.
+    pub fn jmp_mem(&mut self, m: Mem) {
+        self.op_rm(false, false, false, &[0xff], 4, m);
     }
 
     pub fn push(&mut self, r: u8) {
@@ -1577,6 +2046,7 @@ impl Asm {
     }
 
     pub fn pop(&mut self, r: u8) {
+        self.writes(r);
         self.rex(false, 0, 0, r, false);
         self.code.push(0x58 | (r & 7));
     }
@@ -1590,6 +2060,53 @@ impl Asm {
 mod tests {
     use super::*;
     use crate::sys::ExecMem;
+
+    fn reserving_r12() -> Asm {
+        let mut a = Asm::new(0);
+        a.reserve(1 << R12);
+        a.reserve_slot(RBX, 0x40);
+        a
+    }
+
+    #[test]
+    fn reserved_registers_may_be_read_and_written_through_write_pinned() {
+        let mut a = reserving_r12();
+        a.mov_rr(RAX, R12, true);
+        a.alu_rr(CMP, R12, RAX, true);
+        a.alu_ri(CMP, R12, 1, true);
+        a.bt_ri(R12, 3, true);
+        a.st(mem(RSP, 8), R12, 8);
+        a.st(mem(RBX, 0x48), R12, 8);
+        assert_eq!(a.written, 1 << RAX);
+        a.write_pinned(|a| a.ld(R12, mem(RSP, 8)));
+        assert_eq!(a.written, 1 << RAX | 1 << R12);
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved for a guest register")]
+    fn a_stray_write_of_a_reserved_register_panics() {
+        reserving_r12().alu_ri(ADD, R12, 1, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved for a guest register")]
+    fn write_pinned_ends_with_its_closure() {
+        let mut a = reserving_r12();
+        a.write_pinned(|a| a.mov_imm(R12, 0));
+        a.mov_imm(R12, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "held in a host register")]
+    fn an_operand_inside_a_reserved_slot_panics() {
+        reserving_r12().ld_ext(RAX, mem(RBX, 0x41), 1, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "through a spilling prologue stub")]
+    fn block_code_cannot_call_through_a_register() {
+        reserving_r12().call_reg(RAX);
+    }
 
     fn run(f: impl FnOnce(&mut Asm), a0: u64, a1: u64) -> u64 {
         let _guard = crate::jit::serialize_jit_tests();
@@ -4981,6 +5498,10 @@ fn float_forms_match_the_assembler() {
         ("divsd xmm2, xmm1", |a| { a.float_op(FloatShape::ScalarDouble, OPCODE_FLOAT_DIVIDE, 2, 1); }, &[0xf2, 0x0f, 0x5e, 0xd1]),
         ("minps xmm2, xmm1", |a| { a.float_op(FloatShape::PackedSingle, OPCODE_FLOAT_MINIMUM, 2, 1); }, &[0x0f, 0x5d, 0xd1]),
         ("maxpd xmm2, xmm1", |a| { a.float_op(FloatShape::PackedDouble, OPCODE_FLOAT_MAXIMUM, 2, 1); }, &[0x66, 0x0f, 0x5f, 0xd1]),
+        ("movq xmm12, xmm3", |a| { a.movq_xmm_xmm(12, 3); }, &[0xf3, 0x44, 0x0f, 0x7e, 0xe3]),
+        ("movd [rdx+rdi], xmm9", |a| { a.movd_mem_xmm(mem_idx(RDX, RDI, 0, 0), 9); }, &[0x66, 0x44, 0x0f, 0x7e, 0x0c, 0x3a]),
+        ("movq [rdx+rdi], xmm9", |a| { a.movq_mem_xmm(mem_idx(RDX, RDI, 0, 0), 9); }, &[0x66, 0x44, 0x0f, 0xd6, 0x0c, 0x3a]),
+        ("movhpd [rdx+rdi], xmm9", |a| { a.movhpd_mem_xmm(mem_idx(RDX, RDI, 0, 0), 9); }, &[0x66, 0x44, 0x0f, 0x17, 0x0c, 0x3a]),
         ("movss xmm4, xmm2", |a| { a.float_op(FloatShape::ScalarSingle, OPCODE_FLOAT_MOVE_LOW, 4, 2); }, &[0xf3, 0x0f, 0x10, 0xe2]),
         ("movsd xmm4, xmm2", |a| { a.float_op(FloatShape::ScalarDouble, OPCODE_FLOAT_MOVE_LOW, 4, 2); }, &[0xf2, 0x0f, 0x10, 0xe2]),
         ("vfmadd231ps xmm2, xmm4, xmm1", |a| { a.fma231(OPCODE38_FMADD231_PACKED, false, false, 2, 4, 1); }, &[0xc4, 0xe2, 0x59, 0xb8, 0xd1]),
@@ -5031,8 +5552,6 @@ fn float_forms_match_the_assembler() {
             ("vpshufb ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(OPCODE38_PSHUFB), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0x00, 0xc1]),
             ("vinserti128 ymm0, ymm9, xmm12, 1", |a| { a.vex_rri(VEX_INSERTI128, true, 0, 9, 12, 1); }, &[0xc4, 0xc3, 0x35, 0x38, 0xc4, 0x01]),
             ("vinserti128 ymm1, ymm1, xmmword ptr [rdx + rdi + 16], 1", |a| { a.vex_rmi(VEX_INSERTI128, true, 1, 1, mem_idx(RDX, RDI, 0, 16), 1); }, &[0xc4, 0xe3, 0x75, 0x38, 0x4c, 0x3a, 0x10, 0x01]),
-            ("vextracti128 xmm1, ymm0, 1", |a| { a.vex_rri(VEX_EXTRACTI128, true, 0, 0, 1, 1); }, &[0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0x01]),
-            ("vextracti128 xmmword ptr [rbx + 0x100], ymm0, 1", |a| { a.vex_rmi(VEX_EXTRACTI128, true, 0, 0, mem(RBX, 0x100), 1); }, &[0xc4, 0xe3, 0x7d, 0x39, 0x83, 0x00, 0x01, 0x00, 0x00, 0x01]),
             ("vmovdqu ymm1, ymmword ptr [rdx + rdi]", |a| { a.vex_rm(VEX_MOVDQU_LOAD, true, 1, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0xc5, 0xfe, 0x6f, 0x0c, 0x3a]),
             ("vmovdqu ymmword ptr [rsp + 0x48], ymm2", |a| { a.vex_rm(VEX_MOVDQU_STORE, true, 2, 0, mem(RSP, 0x48)); }, &[0xc5, 0xfe, 0x7f, 0x54, 0x24, 0x48]),
             ("vmovdqu ymm0, ymmword ptr [r8 + r9 + 32]", |a| { a.vex_rm(VEX_MOVDQU_LOAD, true, 0, 0, mem_idx(R8, R9, 0, 32)); }, &[0xc4, 0x81, 0x7e, 0x6f, 0x44, 0x08, 0x20]),
@@ -5121,10 +5640,10 @@ fn crypto_forms_match_the_assembler() {
         ("aesdec xmm10, xmm1", |a| { a.xmm_op38(AESDEC_OPCODE, 10, 1); }, &[0x66, 0x44, 0x0f, 0x38, 0xde, 0xd1]),
         ("aesdeclast xmm0, xmm15", |a| { a.xmm_op38(AESDECLAST_OPCODE, 0, 15); }, &[0x66, 0x41, 0x0f, 0x38, 0xdf, 0xc7]),
         ("aesimc xmm0, xmm6", |a| { a.xmm_op38(OPCODE38_AESIMC, 0, 6); }, &[0x66, 0x0f, 0x38, 0xdb, 0xc6]),
-        ("aeskeygenassist xmm0, xmm1, 0x36", |a| { a.xmm_op3a(OPCODE3A_AESKEYGENASSIST, 0, 1, 0x36); }, &[0x66, 0x0f, 0x3a, 0xdf, 0xc1, 0x36]),
-        ("aeskeygenassist xmm0, xmm12, 0", |a| { a.xmm_op3a(OPCODE3A_AESKEYGENASSIST, 0, 12, 0); }, &[0x66, 0x41, 0x0f, 0x3a, 0xdf, 0xc4, 0x00]),
-        ("pclmulqdq xmm0, xmm1, 0x11", |a| { a.xmm_op3a(OPCODE3A_PCLMULQDQ, 0, 1, 0x11); }, &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x11]),
-        ("pclmulqdq xmm0, xmm11, 0x10", |a| { a.xmm_op3a(OPCODE3A_PCLMULQDQ, 0, 11, 0x10); }, &[0x66, 0x41, 0x0f, 0x3a, 0x44, 0xc3, 0x10]),
+        ("aeskeygenassist xmm0, xmm1, 0x36", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_AESKEYGENASSIST), 0, 1); a.code.push(0x36); }, &[0x66, 0x0f, 0x3a, 0xdf, 0xc1, 0x36]),
+        ("aeskeygenassist xmm0, xmm12, 0", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_AESKEYGENASSIST), 0, 12); a.code.push(0); }, &[0x66, 0x41, 0x0f, 0x3a, 0xdf, 0xc4, 0x00]),
+        ("pclmulqdq xmm0, xmm1, 0x11", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_PCLMULQDQ), 0, 1); a.code.push(0x11); }, &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x11]),
+        ("pclmulqdq xmm0, xmm11, 0x10", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_PCLMULQDQ), 0, 11); a.code.push(0x10); }, &[0x66, 0x41, 0x0f, 0x3a, 0x44, 0xc3, 0x10]),
         ("vaesenc ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(AESENC_OPCODE), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdc, 0xc1]),
         ("vaesdeclast ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(AESDECLAST_OPCODE), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdf, 0xc1]),
         ("vpclmulqdq ymm0, ymm0, ymm1, 0x01", |a| { a.vex_rri(VexOp::map3a(OPCODE3A_PCLMULQDQ), true, 0, 0, 1, 0x01); }, &[0xc4, 0xe3, 0x7d, 0x44, 0xc1, 0x01]),
@@ -5152,8 +5671,8 @@ fn element_forms_match_the_assembler() {
         ("pmovsxdq xmm10, xmm1", |a| { a.xmm_op38(0x25, 10, 1); }, &[0x66, 0x44, 0x0f, 0x38, 0x25, 0xd1]),
         ("pmovzxbq xmm0, word ptr [rdx+rdi]", |a| { a.xmm_op38_mem(0x32, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0x66, 0x0f, 0x38, 0x32, 0x04, 0x3a]),
         ("pmovsxwd xmm0, qword ptr [rdx+rdi+8]", |a| { a.xmm_op38_mem(0x23, 0, mem_idx(RDX, RDI, 0, 8)); }, &[0x66, 0x0f, 0x38, 0x23, 0x44, 0x3a, 0x08]),
-        ("insertps xmm9, dword ptr [rax+rcx], 0x5a", |a| { a.xmm_op3a_mem(OPCODE3A_INSERTPS, 9, mem_idx(RAX, RCX, 0, 0), 0x5a); }, &[0x66, 0x44, 0x0f, 0x3a, 0x21, 0x0c, 0x08, 0x5a]),
-        ("insertps xmm0, xmm9, 0x9d", |a| { a.xmm_op3a(OPCODE3A_INSERTPS, 0, 9, 0x9d); }, &[0x66, 0x41, 0x0f, 0x3a, 0x21, 0xc1, 0x9d]),
+        ("insertps xmm9, dword ptr [rax+rcx], 0x5a", |a| { a.legacy_rm(VexOp::map3a(OPCODE3A_INSERTPS), 9, mem_idx(RAX, RCX, 0, 0)); a.code.push(0x5a); }, &[0x66, 0x44, 0x0f, 0x3a, 0x21, 0x0c, 0x08, 0x5a]),
+        ("insertps xmm0, xmm9, 0x9d", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_INSERTPS), 0, 9); a.code.push(0x9d); }, &[0x66, 0x41, 0x0f, 0x3a, 0x21, 0xc1, 0x9d]),
         ("vpternlogd xmm0, xmm9, xmm1, 0x96", |a| { a.ternary_logic(0, 9, 1, 0x96); }, &[0x62, 0xf3, 0x35, 0x08, 0x25, 0xc1, 0x96]),
         ("vpternlogd xmm10, xmm1, xmm15, 0xe8", |a| { a.ternary_logic(10, 1, 15, 0xe8); }, &[0x62, 0x53, 0x75, 0x08, 0x25, 0xd7, 0xe8]),
         ("vpbroadcastd ymm1, dword ptr [rdx+rdi]", |a| { a.vex_rm(VEX_PBROADCASTD, true, 1, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0xc4, 0xe2, 0x7d, 0x58, 0x0c, 0x3a]),
@@ -5512,8 +6031,18 @@ fn compare_and_immediate_store_to_memory_match_the_assembler() {
         ("cmp qword ptr [r15 + rbp*1], r9", |a| { a.cmp_mr(mem_idx(R15, RBP, 0, 0), R9); }, &[0x4d, 0x39, 0x0c, 0x2f]),
         ("cmp qword ptr [r15 + r12*1], r9", |a| { a.cmp_mr(mem_idx(R15, R12, 0, 0), R9); }, &[0x4f, 0x39, 0x0c, 0x27]),
         ("cmp qword ptr [rbx + rcx*2 + 32], r9", |a| { a.cmp_mr(mem_idx(RBX, RCX, 1, 32), R9); }, &[0x4c, 0x39, 0x4c, 0x4b, 0x20]),
+        ("test byte ptr [rbx + 0x101], 4", |a| { a.test_m8_imm(mem(RBX, 0x101), 4); }, &[0xf6, 0x83, 0x01, 0x01, 0x00, 0x00, 0x04]),
+        ("test byte ptr [r8], 0x80", |a| { a.test_m8_imm(mem(R8, 0), 0x80); }, &[0x41, 0xf6, 0x00, 0x80]),
+        ("mov sil, byte ptr [rsp + rcx]", |a| { a.ld_narrow(RSI, mem_idx(RSP, RCX, 0, 0), 1); }, &[0x40, 0x8a, 0x34, 0x0c]),
+        ("mov r12b, byte ptr [r13]", |a| { a.ld_narrow(R12, mem(R13, 0), 1); }, &[0x45, 0x8a, 0x65, 0x00]),
+        ("mov r15w, word ptr [rdx + 8]", |a| { a.ld_narrow(R15, mem(RDX, 8), 2); }, &[0x66, 0x44, 0x8b, 0x7a, 0x08]),
         ("cmp byte ptr [rax], 0", |a| { a.cmp_m8_imm(mem(RAX, 0), 0); }, &[0x80, 0x38, 0x00]),
         ("cmp byte ptr [rax], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, 0), 0x7f); }, &[0x80, 0x38, 0x7f]),
+        ("mov qword ptr [rsp + 128], 0", |a| { a.st_imm32_sign_extended(mem(RSP, 128), 0); }, &[0x48, 0xc7, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+        ("mov byte ptr [rsp + rcx], -2", |a| { a.st_imm_sized(mem_idx(RSP, RCX, 0, 0), -2, 1); }, &[0xc6, 0x04, 0x0c, 0xfe]),
+        ("mov word ptr [r15 - 8], 0x1234", |a| { a.st_imm_sized(mem(R15, -8), 0x1234, 2); }, &[0x66, 0x41, 0xc7, 0x47, 0xf8, 0x34, 0x12]),
+        ("mov dword ptr [r13], -2", |a| { a.st_imm_sized(mem(R13, 0), -2, 4); }, &[0x41, 0xc7, 0x45, 0x00, 0xfe, 0xff, 0xff, 0xff]),
+        ("mov qword ptr [rdx + r8*4 + 0x100], -2", |a| { a.st_imm_sized(mem_idx(RDX, R8, 2, 0x100), -2, 8); }, &[0x4a, 0xc7, 0x84, 0x82, 0x00, 0x01, 0x00, 0x00, 0xfe, 0xff, 0xff, 0xff]),
         ("mov word ptr [rax], 0x1234", |a| { a.st_imm16(mem(RAX, 0), 0x1234); }, &[0x66, 0xc7, 0x00, 0x34, 0x12]),
         ("cmp byte ptr [rax - 305419896], 0", |a| { a.cmp_m8_imm(mem(RAX, -305419896), 0); }, &[0x80, 0xb8, 0x88, 0xa9, 0xcb, 0xed, 0x00]),
         ("cmp byte ptr [rax - 305419896], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, -305419896), 0x7f); }, &[0x80, 0xb8, 0x88, 0xa9, 0xcb, 0xed, 0x7f]),
@@ -5593,6 +6122,39 @@ fn compare_and_immediate_store_to_memory_match_the_assembler() {
     ];
     check_encodings(cases);
 }
+
+    /// Immediate stores and arithmetic with a memory destination, and jmp through memory.
+#[rustfmt::skip]
+#[test]
+fn memory_destination_forms_and_indirect_jumps_match_the_assembler() {
+    let cases: &[EncodeCase] = &[
+        ("mov qword ptr [rsp + 72], 0", |a| { a.st_imm(mem(RSP, 72), 0); }, &[0x48, 0xc7, 0x44, 0x24, 0x48, 0x00, 0x00, 0x00, 0x00]),
+        ("mov qword ptr [r13 + 0x1234], -5", |a| { a.st_imm(mem(R13, 0x1234), -5); }, &[0x49, 0xc7, 0x85, 0x34, 0x12, 0x00, 0x00, 0xfb, 0xff, 0xff, 0xff]),
+        ("add qword ptr [rsp + 72], 7", |a| { a.alu_mi(ADD, mem(RSP, 72), 7); }, &[0x48, 0x83, 0x44, 0x24, 0x48, 0x07]),
+        ("sub qword ptr [rbx], 1", |a| { a.alu_mi(SUB, mem(RBX, 0), 1); }, &[0x48, 0x83, 0x2b, 0x01]),
+        ("cmp qword ptr [rsp + 72], 0", |a| { a.alu_mi(CMP, mem(RSP, 72), 0); }, &[0x48, 0x83, 0x7c, 0x24, 0x48, 0x00]),
+        ("add qword ptr [r12 + 0x1234], 0x12345", |a| { a.alu_mi(ADD, mem(R12, 0x1234), 0x12345); }, &[0x49, 0x81, 0x84, 0x24, 0x34, 0x12, 0x00, 0x00, 0x45, 0x23, 0x01, 0x00]),
+        ("add qword ptr [rsp + 72], rcx", |a| { a.alu_mr(ADD, mem(RSP, 72), RCX); }, &[0x48, 0x01, 0x4c, 0x24, 0x48]),
+        ("add qword ptr [rbx + 0x1234], r9", |a| { a.alu_mr(ADD, mem(RBX, 0x1234), R9); }, &[0x4c, 0x01, 0x8b, 0x34, 0x12, 0x00, 0x00]),
+        ("sub qword ptr [r13], r8", |a| { a.alu_mr(SUB, mem(R13, 0), R8); }, &[0x4d, 0x29, 0x45, 0x00]),
+        ("jmp qword ptr [rsi + rdx*2 + 8]", |a| { a.jmp_mem(mem_idx(RSI, RDX, 1, 8)); }, &[0xff, 0x64, 0x56, 0x08]),
+        ("jmp qword ptr [r8 + r9*2 + 8]", |a| { a.jmp_mem(mem_idx(R8, R9, 1, 8)); }, &[0x43, 0xff, 0x64, 0x48, 0x08]),
+        ("jmp qword ptr [rsp + 8]", |a| { a.jmp_mem(mem(RSP, 8)); }, &[0xff, 0x64, 0x24, 0x08]),
+    ];
+    check_encodings(cases);
+}
+
+    #[test]
+    fn a_label_is_loaded_rip_relative() {
+        let mut a = Asm::new(BASE_ADDRESS);
+        let target = a.label();
+        a.lea_label(R9, target);
+        a.ret();
+        a.bind(target);
+        a.finish();
+        // lea r9, [rip + 1]; ret
+        assert_eq!(a.code, [0x4c, 0x8d, 0x0d, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    }
 
     /// Mov, the six group-1 operations and test, 64- and 32-bit, with the corner registers.
 #[rustfmt::skip]
@@ -7635,6 +8197,38 @@ fn sized_unary_and_conditional_forms_match_the_assembler() {
         ("setne r10b", |a| a.setcc(NE, R10), &[0x41, 0x0f, 0x95, 0xc2]),
         ("setbe dil", |a| a.setcc(CONDITION_BE, RDI), &[0x40, 0x0f, 0x96, 0xc7]),
         ("cdq", |a| a.cdq(false), &[0x99]),
+        ("movsx r12d, dil", |a| a.sign_extend_rr32(R12, RDI, 1), &[0x44, 0x0f, 0xbe, 0xe7]),
+        ("movsx r12d, r13w", |a| a.sign_extend_rr32(R12, R13, 2), &[0x45, 0x0f, 0xbf, 0xe5]),
+        ("add r12b, sil", |a| a.alu_rr_sized(ADD, R12, RSI, 1), &[0x41, 0x00, 0xf4]),
+        ("add r12b, byte ptr [rbx + 24]", |a| a.alu_rm_sized(ADD, R12, mem(RBX, 24), 1), &[0x44, 0x02, 0x63, 0x18]),
+        ("cmp r13w, word ptr [rbx + 24]", |a| a.alu_rm_sized(CMP, R13, mem(RBX, 24), 2), &[0x66, 0x44, 0x3b, 0x6b, 0x18]),
+        ("xor r14d, dword ptr [rbx + 24]", |a| a.alu_rm_sized(XOR, R14, mem(RBX, 24), 4), &[0x44, 0x33, 0x73, 0x18]),
+        ("sub r15, qword ptr [rbx + 24]", |a| a.alu_rm_sized(SUB, R15, mem(RBX, 24), 8), &[0x4c, 0x2b, 0x7b, 0x18]),
+        ("cmp dil, -1", |a| a.alu_ri_sized(CMP, RDI, -1, 1), &[0x40, 0x80, 0xff, 0xff]),
+        ("add r12w, 0x1234", |a| a.alu_ri_sized(ADD, R12, 0x1234, 2), &[0x66, 0x41, 0x81, 0xc4, 0x34, 0x12]),
+        ("add r12w, -2", |a| a.alu_ri_sized(ADD, R12, -2, 2), &[0x66, 0x41, 0x83, 0xc4, 0xfe]),
+        ("and r12d, 0x12345678", |a| a.alu_ri_sized(AND, R12, 0x1234_5678, 4), &[0x41, 0x81, 0xe4, 0x78, 0x56, 0x34, 0x12]),
+        ("or r12, -129", |a| a.alu_ri_sized(OR, R12, -129, 8), &[0x49, 0x81, 0xcc, 0x7f, 0xff, 0xff, 0xff]),
+        ("cmp byte ptr [rbx + 24], 0", |a| a.cmp_mi_sized(mem(RBX, 24), 0, 1), &[0x80, 0x7b, 0x18, 0x00]),
+        ("cmp word ptr [rbx + 24], 0", |a| a.cmp_mi_sized(mem(RBX, 24), 0, 2), &[0x66, 0x83, 0x7b, 0x18, 0x00]),
+        ("cmp dword ptr [rbx + 24], 0", |a| a.cmp_mi_sized(mem(RBX, 24), 0, 4), &[0x83, 0x7b, 0x18, 0x00]),
+        ("cmp qword ptr [rbx + 24], 0", |a| a.cmp_mi_sized(mem(RBX, 24), 0, 8), &[0x48, 0x83, 0x7b, 0x18, 0x00]),
+        ("test r12b, dil", |a| a.test_rr_sized(R12, RDI, 1), &[0x41, 0x84, 0xfc]),
+        ("test r12w, r13w", |a| a.test_rr_sized(R12, R13, 2), &[0x66, 0x45, 0x85, 0xec]),
+        ("test byte ptr [rbx + 24], dil", |a| a.test_mr_sized(mem(RBX, 24), RDI, 1), &[0x40, 0x84, 0x7b, 0x18]),
+        ("test qword ptr [rbx + 24], r12", |a| a.test_mr_sized(mem(RBX, 24), R12, 8), &[0x4c, 0x85, 0x63, 0x18]),
+        ("test dil, 8", |a| a.test_ri_sized(RDI, 8, 1), &[0x40, 0xf6, 0xc7, 0x08]),
+        ("test r12w, 0x1234", |a| a.test_ri_sized(R12, 0x1234, 2), &[0x66, 0x41, 0xf7, 0xc4, 0x34, 0x12]),
+        ("test r12, -2", |a| a.test_ri_sized(R12, -2, 8), &[0x49, 0xf7, 0xc4, 0xfe, 0xff, 0xff, 0xff]),
+        ("imul r12, qword ptr [rbx + 24]", |a| a.imul_rm(R12, mem(RBX, 24), true), &[0x4c, 0x0f, 0xaf, 0x63, 0x18]),
+        ("imul r12d, r9d, 0x12345", |a| a.imul_rri(R12, R9, 0x12345, false), &[0x45, 0x69, 0xe1, 0x45, 0x23, 0x01, 0x00]),
+        ("cmovne r12d, dword ptr [rbx + 24]", |a| a.cmov_rm(NE, R12, mem(RBX, 24), false), &[0x44, 0x0f, 0x45, 0x63, 0x18]),
+        ("shl r12b, 3", |a| a.shift_ri_sized(SHL, R12, 3, 1), &[0x41, 0xc0, 0xe4, 0x03]),
+        ("sar r12w, 3", |a| a.shift_ri_sized(SAR, R12, 3, 2), &[0x66, 0x41, 0xc1, 0xfc, 0x03]),
+        ("ror r12, 41", |a| a.shift_ri_sized(ROR, R12, 41, 8), &[0x49, 0xc1, 0xcc, 0x29]),
+        ("setb byte ptr [rsp + 24]", |a| a.setcc_m(B, mem(RSP, 24)), &[0x0f, 0x92, 0x44, 0x24, 0x18]),
+        ("lea r12d, [r13 + 4*r14 + 24]", |a| a.lea32(R12, mem_idx(R13, R14, 2, 24)), &[0x47, 0x8d, 0x64, 0xb5, 0x18]),
+        ("mov qword ptr [rbx + 24], -2", |a| a.st_imm(mem(RBX, 24), -2), &[0x48, 0xc7, 0x43, 0x18, 0xfe, 0xff, 0xff, 0xff]),
         ("cqo", |a| a.cdq(true), &[0x48, 0x99]),
     ];
     check_encodings(cases);

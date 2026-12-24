@@ -55,23 +55,18 @@ pub(crate) struct Shuffle {
 const SHUFFLE_SOURCE_BYTES: u8 = 2 * SHUFFLE_SECOND;
 
 // The aarch64 backend's `tbl` needs none of these: an index past the table reads zero, and
-// loading both sources costs nothing extra there. The x86-64 and wasm backends use them.
+// loading both sources costs nothing extra there. The x86-64 backend looks for one instruction per
+// table instead (`emit_x64/lane_operations.rs`). The wasm backend uses them.
 impl Shuffle {
     /// Whether table `lane` reads only its first source (so a backend may load just that one).
-    #[cfg_attr(
-        not(any(target_arch = "x86_64", target_family = "wasm")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     pub fn first_only(&self, lane: usize) -> bool {
         self.tables[lane]
             .iter()
             .all(|&index| !(SHUFFLE_SECOND..SHUFFLE_SOURCE_BYTES).contains(&index))
     }
     /// Whether table `lane` reads only its second source.
-    #[cfg_attr(
-        not(any(target_arch = "x86_64", target_family = "wasm")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     pub fn second_only(&self, lane: usize) -> bool {
         self.tables[lane]
             .iter()
@@ -1466,8 +1461,8 @@ pub(crate) fn evex_lane_form(insn: &Insn, bytes: u32) -> Option<EvexForm> {
             && register
         {
             let (element_log2, w) = match opcode {
-                0x78 => (0, None),
-                0x79 => (1, None),
+                0x78 => (0, Some(false)),
+                0x79 => (1, Some(false)),
                 0x58 | 0x18 => (2, Some(false)),
                 _ => (3, Some(true)),
             };
@@ -2286,10 +2281,12 @@ pub(crate) fn float_move_mask_form(insn: &Insn) -> Option<FloatMoveMaskForm> {
     })
 }
 
-/// Whether an instruction leaves every vector register alone, so a backend's vector register
-/// cache (`emit::VectorCache` and the x86-64 and wasm ones) may stay across it: the one-byte opcodes and the 0F general-register ones compilers put inside vector
-/// loops. Anything else that the cache does not see (fxrstor, xrstor, ldmxcsr-free helpers,
-/// the vector forms compiled without the cache) empties it.
+/// Whether an instruction leaves every vector register alone, so what a backend keeps of them
+/// (wasm's cache, aarch64's SHA-256 state) may stay across it: the one-byte opcodes and the 0F
+/// general-register ones compilers put inside vector loops. Anything else that the cache does not
+/// see (fxrstor, xrstor, ldmxcsr-free helpers, the vector forms compiled without the cache)
+/// empties it.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 pub(crate) fn leaves_vector_registers_alone(insn: &Insn) -> bool {
     const MAP_SHIFT: u32 = 8;
     const MAP_ONE_BYTE: u16 = 0;
@@ -2489,25 +2486,17 @@ mod tests {
 
 /// The AES-NI opcodes in map 0F38 (`CryptoOp::Round` carries one of the first four, which the
 /// x86-64 backend emits as the host's own) and aeskeygenassist and pclmulqdq in 0F3A.
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const AESIMC_OPCODE: u8 = 0xdb;
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const AESENC_OPCODE: u8 = 0xdc;
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const AESENCLAST_OPCODE: u8 = 0xdd;
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const AESDEC_OPCODE: u8 = 0xde;
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const AESDECLAST_OPCODE: u8 = 0xdf;
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 const AESKEYGENASSIST_OPCODE: u8 = 0xdf;
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 const PCLMULQDQ_OPCODE: u8 = 0x44;
 
 /// An AES-NI or PCLMULQDQ instruction (`crypto_form`), each 128-bit lane of the result computed
 /// from the same lane of the operands.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) enum CryptoOp {
     /// aesenc, aesenclast, aesdec or aesdeclast (`AES*_OPCODE`): the state is the first
     /// operand, the round key the second.
@@ -2520,7 +2509,6 @@ pub(crate) enum CryptoOp {
     CarrylessMultiply(u8),
 }
 
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 impl CryptoOp {
     /// aesimc and aeskeygenassist do not read the first operand (and have no vvvv).
     pub fn unary(self) -> bool {
@@ -2532,7 +2520,6 @@ impl CryptoOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) struct CryptoForm {
     pub op: CryptoOp,
     /// 128-bit lanes: 1, or 2 and 4 for the VAES and VPCLMULQDQ forms.
@@ -2546,7 +2533,6 @@ pub(crate) struct CryptoForm {
 /// EVEX forms without a mask or broadcast (which these never take). Anything else of the
 /// opcodes, a #UD included (VEX.L or a vvvv on aesimc, a mask on VAES), is left to the
 /// interpreter.
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) fn crypto_form(insn: &Insn) -> Option<CryptoForm> {
     const MAP_SHIFT: u32 = 8;
     // The EVEX vector length past 512 bits is reserved.

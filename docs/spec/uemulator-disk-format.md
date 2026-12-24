@@ -92,6 +92,10 @@ URL. It may be empty when whoever opens the overlay supplies the base itself, as
 for an in-memory overlay. The base may be a raw image or another udisk image, which may in turn
 have a base of its own.
 
+Nothing but the magic tells a raw image from a udisk one, so whatever lets a guest write a raw image
+must refuse a write that would leave the magic at its start. Otherwise the guest could write itself
+a header whose locator names any file of the host's, and read that file at the next boot.
+
 When the overlay is opened, the base must be exactly `backing_size` bytes long, and if
 `backing_id` is not all zeros, the base must be a udisk image whose `image_id` equals it. A
 mismatch is an error, not a warning: an overlay over a different base reads as a mix of two disks.
@@ -163,8 +167,9 @@ a crash at any point leave a consistent image.
    before (zeros or the base) and stores the full sub-block. A write to a sub-block already in
    state data changes just the bytes written.
 3. **Map changes wait for a flush.** Changed map entries stay in memory. On a flush (the guest's
-   flush request, or closing the image) the writer, in this order: makes the data it wrote
-   durable (`fsync`), writes the changed map pages, and makes them durable.
+   flush request, or closing the image) the writer makes sure the data it wrote reaches the medium
+   before the map can (`fsync`, or a write barrier such as macOS's `F_BARRIERFSYNC`), writes the
+   changed map pages, and then makes everything durable before it reports the flush done.
 
 A crash before step 3 completes loses the writes since the last flush, which a guest that did not
 flush may not rely on, and may leave appended clusters that nothing points to; those cost space

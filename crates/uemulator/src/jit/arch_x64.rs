@@ -1,8 +1,8 @@
 use super::blocks::{JUMP_CACHE_BITS, PAGE_SIZE, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
-pub(crate) use super::emit_x64::Addrs;
+pub(crate) use super::emit_x64::{Addrs, Scratch};
 use super::emit_x64::{
-    CPU, FRAME, Gen, JUMP_CACHE_SLOT, PAGE_BASE_SLOT, PINNED, PRESERVES_VECTOR_CACHE, TLB_BASE,
-    VALID_SLOT, VECTOR_CACHE_FIRST, VECTOR_CACHE_SAVE_SLOT, VECTOR_CACHE_SLOTS, XMM_SIZE,
+    CPU, FRAME, Gen, ICOUNT_SLOT, JUMP_CACHE_SLOT, PAGE_BASE_SLOT, PINNED, PRESERVES_VECTOR_CACHE,
+    TLB_BASE, VALID_SLOT, VECTOR_CACHE_FIRST, VECTOR_CACHE_SAVE_SLOT, VECTOR_CACHE_SLOTS, XMM_SIZE,
 };
 use super::helpers::{self, EXIT_COUNT_SHIFT, STATUS_EXIT_REQUESTED};
 use super::native::{
@@ -13,7 +13,8 @@ use super::transitions::{self, Transition};
 use super::x64::*;
 use crate::cpu::decode::Insn;
 use crate::cpu::flags::{ARITH, LazyFlagsOp};
-use crate::cpu::{Cpu, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
+use crate::cpu::modes::{MXCSR_GUARDED_BITS, MXCSR_HOST_FLOAT};
+use crate::cpu::{Cpu, TLB_DISPLACED_OFFSET, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TlbEntry};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
@@ -29,12 +30,18 @@ pub(crate) struct Prologue {
     pub chain: u64,
     /// See `pinned_call`.
     pub pinned_call: u64,
+    /// See `pure_call`.
+    pub pure_call: u64,
     /// See `flags_stub`.
     pub flags: u64,
+    /// See `arm_float_stub`.
+    pub arm_float: u64,
+    /// See `displaced_probe`, by whether the access stores.
+    pub displaced_probe: [u64; 2],
 }
 
 /// Pushed in this order and popped in reverse. This is the Win64 callee-saved set (RSI/RDI are
-/// callee-saved there and blocks use them as scratch); on System V the extra saves are harmless.
+/// callee-saved there and blocks write both); on System V the extra saves are harmless.
 const SAVED_REGS: [u8; 8] = [RBX, RBP, RSI, RDI, R12, R13, R14, R15];
 
 /// Builds `enter(cpu: *mut Cpu, code: u64, jump_cache: u64, valid: u64) -> exit_code`, which `Cpu::step_block` calls through a
@@ -60,7 +67,6 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         }
     }
     a.mov_rr(CPU, ARGS[0], true);
-    load_pinned(&mut a);
     a.st(mem(RSP, JUMP_CACHE_SLOT), ARGS[2], 8);
     a.st(mem(RSP, VALID_SLOT), ARGS[3], 8);
     a.ld(TLB_BASE, mem(CPU, offset_of!(Cpu, tlb_active_base) as i32));
@@ -69,7 +75,11 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     a.ld(RAX, mem(CPU, offset_of!(Cpu, rip) as i32));
     a.alu_ri(AND, RAX, PAGE_BASE_MASK, true);
     a.st(mem(RSP, PAGE_BASE_SLOT), RAX, 8);
-    a.jmp_reg(ARGS[1]);
+    // The argument registers are pinned ones on some ABI, so the block's address moves out first.
+    a.mov_rr(RAX, ARGS[1], true);
+    load_icount(&mut a, 0);
+    load_pinned(&mut a);
+    a.jmp_reg(RAX);
     // rax = helper status, rcx = index of the failing instruction. Fold into the exit code
     // `(retired << EXIT_COUNT_SHIFT) | status`: an exception means rcx instructions retired, but
     // STATUS_EXIT_REQUESTED means the instruction itself retired too. The xor runs before the cmp
@@ -84,7 +94,13 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     let exit_ok = a.here();
     // Every way out of generated code comes through here: `exit_fail` falls into it, and the
     // chain stub's miss path and the blocks' own exits jump to it.
+    let disarmed = a.label();
+    a.cmp_m8_imm(mem(CPU, HOST_FLOAT_ARMED), 0);
+    a.jcc(E, disarmed);
+    disarm_float(&mut a);
+    a.bind(disarmed);
     store_pinned(&mut a);
+    store_icount(&mut a, 0);
     if PRESERVES_VECTOR_CACHE {
         for slot in 0..VECTOR_CACHE_SLOTS {
             let (register, save) = vector_cache_save(slot);
@@ -98,7 +114,10 @@ pub(crate) fn prologue(base: u64) -> Prologue {
     a.ret();
     let chain = chain_stub(&mut a, exit_ok);
     let pinned_call = pinned_call(&mut a);
+    let pure_call = pure_call(&mut a);
     let flags = flags_stub(&mut a);
+    let arm_float = arm_float_stub(&mut a);
+    let displaced_probe = [false, true].map(|stores| displaced_probe(&mut a, stores));
     a.finish();
     Prologue {
         code: a.code,
@@ -106,8 +125,47 @@ pub(crate) fn prologue(base: u64) -> Prologue {
         exit_fail,
         chain,
         pinned_call,
+        pure_call,
         flags,
+        arm_float,
+        displaced_probe,
     }
+}
+
+/// The lookup of `Gen::tlb_entry` in the slot's displaced entry (`TLB_DISPLACED_OFFSET`), for a
+/// probe that missed the data entry; `arch_a64::displaced_probe` is the same. Called with the
+/// slot's byte offset in rsi and in r8 the address of the access's last byte for a load, the tag
+/// it needs for a store. Moves rsi on to the displaced entry and returns ZF set for a hit.
+/// Clobbers r8 only besides.
+///
+/// The hit that makes a swap due (`TLB_DISPLACED_HITS_PER_SWAP`) is a miss: the access then goes
+/// to Rust, whose `Cpu::displaced_hit` counts it and swaps the slot's entries.
+fn displaced_probe(a: &mut Asm, stores: bool) -> u64 {
+    let (slot, page) = (RSI, R8);
+    let hits_left = mem(CPU, offset_of!(Cpu, tlb_displaced_hits_left) as i32);
+    let start = a.here();
+    let (miss, swap) = (a.label(), a.label());
+    a.alu_ri(ADD, slot, TLB_DISPLACED_OFFSET as i32, false);
+    let tag = mem_idx(TLB_BASE, slot, 0, offset_of!(TlbEntry, tag) as i32);
+    if stores {
+        a.cmp_mr(tag, page);
+    } else {
+        // A read ignores the tag's rights bits.
+        a.alu_rm(XOR, page, tag);
+        a.shift_ri(SHR, page, PAGE_SHIFT, true);
+    }
+    a.jcc(NE, miss);
+    a.ld(page, hits_left);
+    a.alu_ri(SUB, page, 1, true);
+    a.jcc(E, swap);
+    a.st(hits_left, page, 8);
+    a.alu_rr(CMP, page, page, false);
+    a.bind(miss);
+    a.ret();
+    a.bind(swap);
+    a.alu_ri(OR, page, 1, false);
+    a.ret();
+    start
 }
 
 /// Puts the guest's arithmetic flags into the host's from the lazy record, for a condition the
@@ -126,10 +184,10 @@ pub(crate) fn prologue(base: u64) -> Prologue {
 /// host's own flags with only the arithmetic ones replaced, so the host's DF, TF, AC, IF and IOPL
 /// stay as they were (at ring 0 `popfq` would otherwise clear IF).
 ///
-/// Clobbers rax, rcx, rdx, r8 and r10 (block code keeps nothing in them across a condition) and
+/// Clobbers rax, rcx, rdx, rsi and r8 (block code keeps nothing in them across a condition) and
 /// the 8 bytes below the return address.
 fn flags_stub(a: &mut Asm) -> u64 {
-    let (first, second, shift, kind, carry) = (RAX, RDX, RCX, R10, R8);
+    let (first, second, shift, kind, carry) = (RAX, RDX, RCX, RSI, R8);
     const LAZY_SIZE_SHIFT: u8 = 8;
     const BYTE_BITS: u8 = 3;
     let start = a.here();
@@ -246,25 +304,145 @@ fn store_pinned(a: &mut Asm) {
     }
 }
 
-/// Stack bytes `pinned_call` reserves around its call: the 32 bytes of Win64 shadow space, plus
-/// 8 to bring rsp back to a multiple of 16 after the `call` that entered it (blocks call from
-/// an aligned rsp, see `emit_x64::FRAME`).
-const PINNED_CALL_FRAME: i32 = 40;
+/// `Cpu::icount_limit` is less than 2 to this. No machine lives to retire that many
+/// instructions, and with both below it the sign of `ICOUNT_SLOT` says which is larger, for a
+/// `next_event` of `u64::MAX` too.
+const ICOUNT_LIMIT_BITS: u8 = 62;
+/// `Cpu::icount_limit` once the block was asked to leave: minus 2^62, below any count. Not 0,
+/// which a count can be below in the first block or two of a vCPU: a jump inside a block takes
+/// what it skipped off the count before the block pays for what ran.
+const ICOUNT_LIMIT_EXIT_REQUESTED: u64 = (1u64 << ICOUNT_LIMIT_BITS).wrapping_neg();
+/// What the `call` that entered a stub pushed below the block's frame.
+const RETURN_ADDRESS_BYTES: i32 = 8;
 
-/// Entered by `call` from block code with the helper's arguments in place and its address in
-/// r11 (`emit_x64::Gen::call`): stores the pinned guest registers to `Cpu`, calls the helper,
-/// and loads them back, so the helper sees and may change every guest register in `Cpu`. Leaves
-/// rax (the helper's result) alone. A call and a `ret` each, so the return predictor stays
-/// balanced. One shared copy instead of eight moves at every call site keeps blocks small.
+/// Stores `Cpu::icount` from `ICOUNT_SLOT`, with rsp `below` bytes under the block's frame. After
+/// `store_pinned`: uses pinned host registers, since the argument and result registers are taken.
+fn store_icount(a: &mut Asm, below: i32) {
+    let count = PINNED[0].1;
+    a.ld(count, mem(RSP, below + ICOUNT_SLOT));
+    a.alu_rm(ADD, count, mem(CPU, offset_of!(Cpu, icount_limit) as i32));
+    a.st(mem(CPU, offset_of!(Cpu, icount) as i32), count, 8);
+}
+
+/// The reverse, with a new `Cpu::icount_limit`: Rust may have moved the deadline, asked the block
+/// to stop or advanced the count (the interpreter's `rep`). Before `load_pinned`, for the same
+/// reason.
+fn load_icount(a: &mut Asm, below: i32) {
+    let (limit, other) = (PINNED[0].1, PINNED[1].1);
+    const UNUSED_BITS: u8 = u64::BITS as u8 - ICOUNT_LIMIT_BITS;
+    a.ld(limit, mem(CPU, offset_of!(Cpu, next_event) as i32));
+    a.shift_ri(SHL, limit, UNUSED_BITS, true);
+    a.shift_ri(SHR, limit, UNUSED_BITS, true);
+    a.mov_imm(other, ICOUNT_LIMIT_EXIT_REQUESTED);
+    a.cmp_m8_imm(mem(CPU, offset_of!(Cpu, block_exit_requested) as i32), 0);
+    a.cmov_rr(NE, limit, other, true);
+    a.st(mem(CPU, offset_of!(Cpu, icount_limit) as i32), limit, 8);
+    a.ld(other, mem(CPU, offset_of!(Cpu, icount) as i32));
+    a.alu_rr(SUB, other, limit, true);
+    a.st(mem(RSP, below + ICOUNT_SLOT), other, 8);
+}
+
+/// Stack bytes the call stubs reserve around their call: the 32 bytes of Win64 shadow space, plus
+/// 8 to bring rsp back to a multiple of 16 after the `call` that entered the stub (blocks call
+/// from an aligned rsp, see `emit_x64::FRAME`).
+const STUB_CALL_FRAME: i32 = 40;
+
+/// Entered by `call` from block code with the helper's arguments but the first in place and its
+/// address in rax (`emit_x64::Gen::call`; no ABI passes an argument there): stores the pinned
+/// guest registers to `Cpu`, calls the helper with `CPU` as its first argument, and loads them
+/// back, so the helper sees and may change every guest register in `Cpu`. Leaves rax (the
+/// helper's result) alone. A call and a `ret` each, so the return predictor stays balanced. One
+/// shared copy instead of the moves at every call site keeps blocks small.
+///
+/// The first argument register is set only here because on System V it is rdi, a pinned one.
+///
+/// A block that armed the host's floating point (`arm_float_stub`) gets it back armed, with what
+/// the helper made of the guest's MXCSR, so the generator arms once per block. Unless the helper
+/// left MXCSR such that the block must not go on (`Cpu::float_code_tag`), in which case it does
+/// not: `helper_exec` said so in its status.
 fn pinned_call(a: &mut Asm) -> u64 {
+    const ENABLED: u8 = RCX;
     let start = a.here();
+    let (armed, done) = (a.label(), a.label());
     store_pinned(a);
-    a.alu_ri(SUB, RSP, PINNED_CALL_FRAME, true);
-    a.call_reg(R11);
-    a.alu_ri(ADD, RSP, PINNED_CALL_FRAME, true);
+    store_icount(a, RETURN_ADDRESS_BYTES);
+    a.mov_rr(ARGS[0], CPU, true);
+    a.alu_ri(SUB, RSP, STUB_CALL_FRAME, true);
+    a.cmp_m8_imm(mem(CPU, HOST_FLOAT_ARMED), 0);
+    a.jcc(NE, armed);
+    a.call_reg(RAX);
+    a.bind(done);
+    a.alu_ri(ADD, RSP, STUB_CALL_FRAME, true);
+    load_icount(a, RETURN_ADDRESS_BYTES);
     load_pinned(a);
     a.ret();
+    a.bind(armed);
+    disarm_float(a);
+    a.call_reg(RAX);
+    a.ld_ext(ENABLED, mem(CPU, MXCSR), 4, false);
+    a.alu_ri(AND, ENABLED, MXCSR_GUARDED_BITS as i32, false);
+    a.alu_ri(CMP, ENABLED, MXCSR_HOST_FLOAT as i32, false);
+    a.jcc(NE, done);
+    arm_float(a);
+    a.jmp(done);
     start
+}
+
+/// `pinned_call` for a helper that neither reads nor writes guest registers: only the pinned ones
+/// a callee may clobber are kept, in the same slots. rdi counts as one on Win64 too, where it is
+/// callee-saved, for the sake of one stub.
+fn pure_call(a: &mut Asm) -> u64 {
+    const CALLEE_SAVED: [u8; 4] = [R12, R13, R14, R15];
+    let clobbered = || {
+        PINNED
+            .into_iter()
+            .filter(|(_, host)| !CALLEE_SAVED.contains(host))
+    };
+    let start = a.here();
+    for (guest, host) in clobbered() {
+        a.st(gpr_slot(guest), host, 8);
+    }
+    a.mov_rr(ARGS[0], CPU, true);
+    a.alu_ri(SUB, RSP, STUB_CALL_FRAME, true);
+    a.call_reg(RAX);
+    a.alu_ri(ADD, RSP, STUB_CALL_FRAME, true);
+    for (guest, host) in clobbered() {
+        a.ld(host, gpr_slot(guest));
+    }
+    a.ret();
+    start
+}
+
+const HOST_FLOAT_ARMED: i32 = offset_of!(Cpu, host_float_armed) as i32;
+const HOST_MXCSR: i32 = offset_of!(Cpu, host_fpcr) as i32;
+const MXCSR: i32 = offset_of!(Cpu, mxcsr) as i32;
+
+/// Arms the host's floating point for the guest: the guest's MXCSR becomes the host's, which
+/// from then on collects the guest's exception flags. `disarm_float` undoes it.
+///
+/// Blocks arm at their first float instruction and leave it armed for the next block: `stmxcsr`
+/// and `ldmxcsr` cost some 5 ns each under Rosetta and tens of cycles elsewhere. **No Rust code
+/// that computes with floats or looks at `Cpu::mxcsr` runs while it is armed**: `exit_ok` and
+/// `pinned_call` disarm. What `Gen::call_pure` calls is integer code only. Keep it so.
+/// The host faults on an unmasked exception, and an Intel one on loading AMD's MXCSR.MM, so
+/// neither may be set (`Cpu::float_code_tag`).
+fn arm_float(a: &mut Asm) {
+    a.stmxcsr(mem(CPU, HOST_MXCSR));
+    a.ldmxcsr(mem(CPU, MXCSR));
+    a.st_imm8(mem(CPU, HOST_FLOAT_ARMED), 1);
+}
+
+fn arm_float_stub(a: &mut Asm) -> u64 {
+    let start = a.here();
+    arm_float(a);
+    a.ret();
+    start
+}
+
+fn disarm_float(a: &mut Asm) {
+    a.stmxcsr(mem(CPU, MXCSR));
+    a.ldmxcsr(mem(CPU, HOST_MXCSR));
+    a.st_imm8(mem(CPU, HOST_FLOAT_ARMED), 0);
 }
 
 const PAGE_SHIFT: u8 = 12;
@@ -274,11 +452,10 @@ const PAGE_BASE_MASK: i32 = !((1 << PAGE_SHIFT) - 1);
 /// Registers of the chain stub's calling convention (see `Gen::chain_exit`). The scratch
 /// registers are caller-saved on both ABIs and hold nothing a block needs across the jump;
 /// rbx and rbp (`CPU`, `TLB_BASE`) are read, never written.
-const CHAIN_ICOUNT: u8 = RAX;
 const CHAIN_RIP: u8 = RCX;
 
 /// Block-to-block transfer, the equivalent of QEMU's `lookup_and_goto_ptr`. Entered by a `jmp`
-/// with `rax` = `Cpu::icount` as just stored by the block (already charged for the first
+/// with `ICOUNT_SLOT` as just paid by the block (already charged for the first
 /// instruction of the successor, as `Cpu::run` does before `step_block`) and `rcx` = the guest
 /// rip to continue at. The stack is as the prologue left it, so a successor block starts exactly
 /// like one entered from `enter`.
@@ -287,7 +464,7 @@ const CHAIN_RIP: u8 = RCX;
 /// the run loop with `Cpu::rip` set, which then takes the normal path (event servicing,
 /// interrupts, page walk, translation):
 /// - `icount` has not reached `Cpu::next_event`, so the device tick and interrupt check the loop
-///   does at block boundaries are not starved;
+///   does at block boundaries are not starved (`ICOUNT_SLOT`'s sign, with the next one);
 /// - `block_exit_requested` is clear: a store of the block just left (for example the push of a
 ///   `call`) hit a page holding translated code, and the successor may be stale;
 /// - the exec TLB (the half `TLB_BASE` selects) has the page, so the
@@ -308,56 +485,47 @@ fn chain_stub(a: &mut Asm, exit_ok: u64) -> u64 {
     const TLB_ADDEND_EXEC: i32 = (TLB_EXEC_OFFSET + offset_of!(TlbEntry, addend)) as i32;
     // `jump_cache_hash` in `native.rs`: rip ^ (rip >> bits), masked.
     const JUMP_HASH_FOLD_SHIFT: u8 = JUMP_CACHE_BITS as u8;
-    let (entry, page, phys, slot, key) = (RDX, RSI, RDX, RSI, RDI);
+    // Caller-saved scratch the blocks keep nothing in.
+    let (entry, page, phys, slot, block, valid) = (RDX, RSI, RDX, RSI, R8, R9);
     let (miss, other_block) = (a.label(), a.label());
     let start = a.here();
-    a.ld(entry, mem(CPU, offset_of!(Cpu, next_event) as i32));
-    a.alu_rr(CMP, CHAIN_ICOUNT, entry, true);
-    a.jcc(AE, miss);
-    a.cmp_m8_imm(mem(CPU, offset_of!(Cpu, block_exit_requested) as i32), 0);
-    a.jcc(NE, miss);
-    a.mov_rr(entry, CHAIN_RIP, true);
-    a.shift_ri(SHR, entry, TLB_SLOT_SHIFT, true);
-    a.alu_ri(AND, entry, TLB_SLOT_BYTES_MASK, true);
-    a.alu_rr(ADD, entry, TLB_BASE, true);
+    a.alu_mi(CMP, mem(RSP, ICOUNT_SLOT), 0);
+    a.jcc(NS, miss);
     a.mov_rr(page, CHAIN_RIP, true);
     a.alu_ri(AND, page, PAGE_BASE_MASK, true);
     // The successor is entered with its own page as the page base. Stored before the checks (a
     // miss leaves the block anyway, and the next entry sets it again).
     a.st(mem(RSP, PAGE_BASE_SLOT), page, 8);
-    a.cmp_mr(mem(entry, TLB_TAG_EXEC), page);
+    a.mov_rr(entry, CHAIN_RIP, false);
+    a.shift_ri(SHR, entry, TLB_SLOT_SHIFT, false);
+    a.alu_ri(AND, entry, TLB_SLOT_BYTES_MASK, false);
+    a.cmp_mr(mem_idx(TLB_BASE, entry, 0, TLB_TAG_EXEC), page);
     a.jcc(NE, miss);
     // phys = rip + addend - ram_base, with the vCPU's code tag ORed in (`Cpu::chain_phys_bias`)
-    a.ld(phys, mem(entry, TLB_ADDEND_EXEC));
+    a.ld(phys, mem_idx(TLB_BASE, entry, 0, TLB_ADDEND_EXEC));
     a.alu_rr(ADD, phys, CHAIN_RIP, true);
-    a.ld(key, mem(CPU, offset_of!(Cpu, chain_phys_bias) as i32));
-    a.alu_rr(SUB, phys, key, true);
+    a.alu_rm(SUB, phys, mem(CPU, offset_of!(Cpu, chain_phys_bias) as i32));
     a.mov_rr(slot, CHAIN_RIP, true);
     a.shift_ri(SHR, slot, JUMP_HASH_FOLD_SHIFT, true);
-    a.alu_rr(XOR, slot, CHAIN_RIP, true);
+    a.alu_rr(XOR, slot, CHAIN_RIP, false);
     a.alu_ri(AND, slot, jump_cache_mask() as i32, false);
-    a.shift_ri(SHL, slot, JUMP_ENTRY_SHIFT as u8, true);
-    a.ld(key, mem(RSP, JUMP_CACHE_SLOT));
-    a.alu_rr(ADD, slot, key, true);
+    a.shift_ri(SHL, slot, JUMP_ENTRY_SHIFT as u8, false);
+    a.alu_rm(ADD, slot, mem(RSP, JUMP_CACHE_SLOT));
     a.cmp_mr(mem(slot, 0), CHAIN_RIP);
     a.jcc(NE, miss);
     a.cmp_mr(mem(slot, JUMP_ENTRY_PHYS_OFFSET as i32), phys);
     a.jcc(NE, other_block);
-    a.ld(key, mem(slot, JUMP_ENTRY_CODE_OFFSET as i32));
-    a.test_rr(key, key, true);
-    a.jcc(E, miss);
-    // The slot may name a block whose page was written since (`Jit::valid`). r8 and r9 are
-    // caller-saved scratch the blocks keep nothing in.
-    a.ld(R8, mem(slot, JUMP_ENTRY_BLOCK_OFFSET as i32));
-    a.ld(R9, mem(RSP, VALID_SLOT));
-    a.cmp_m8_imm(mem_idx(R9, R8, 0, 0), 0);
+    // The slot may name a block whose page was written since (`Jit::valid`). An empty slot has a
+    // physical address no guest page has, so it never gets here.
+    a.ld(block, mem(slot, JUMP_ENTRY_BLOCK_OFFSET as i32));
+    a.ld(valid, mem(RSP, VALID_SLOT));
+    a.cmp_m8_imm(mem_idx(valid, block, 0, 0), 0);
     a.jcc(E, miss);
     count_transition(a, Transition::StubHit);
-    a.jmp_reg(key);
+    a.jmp_mem(mem(slot, JUMP_ENTRY_CODE_OFFSET as i32));
     a.bind(miss);
     count_transition(a, Transition::StubMiss);
-    a.alu_ri(SUB, CHAIN_ICOUNT, 1, true);
-    a.st(mem(CPU, offset_of!(Cpu, icount) as i32), CHAIN_ICOUNT, 8);
+    a.alu_mi(SUB, mem(RSP, ICOUNT_SLOT), 1);
     a.st(mem(CPU, offset_of!(Cpu, rip) as i32), CHAIN_RIP, 8);
     a.mov_imm(RAX, 1 << EXIT_COUNT_SHIFT);
     a.jmp_abs(exit_ok);
@@ -442,7 +610,10 @@ pub(crate) fn addrs(prologue: &Prologue, chaining: bool) -> Addrs {
         exit_fail: prologue.exit_fail,
         chain: if chaining { prologue.chain } else { 0 },
         pinned_call: prologue.pinned_call,
+        pure_call: prologue.pure_call,
         flags: prologue.flags,
+        arm_float: prologue.arm_float,
+        displaced_probe: prologue.displaced_probe,
     }
 }
 
@@ -471,19 +642,21 @@ pub(crate) fn relocation_symbols(addrs: &Addrs) -> Vec<u64> {
     symbols.push(addrs.pinned_call);
     symbols.push(addrs.flags);
     symbols.push(addrs.sti);
+    symbols.push(addrs.arm_float);
+    symbols.extend(addrs.displaced_probe);
+    symbols.push(addrs.pure_call);
     symbols
 }
 
-/// Whether the blocks of a code tag run on the host's floating point unchecked: aarch64 only.
-pub(crate) fn host_float_blocks(_tag: u64) -> bool {
-    false
+/// Whether the blocks of code tag `tag` run on the host's floating point unchecked.
+pub(crate) fn host_float_blocks(tag: u64) -> bool {
+    Cpu::host_float_blocks(tag)
 }
 
 /// Generates host code for one block placed at `addr`, which must be its final address
 /// (`jmp_abs` encodes displacements relative to it). Returns the code and the number of
 /// instructions lowered inline. `insns` must outlive the code, which points into it.
-/// `exclusive_loops` and `host_float` are the aarch64 generator's; locked instructions here are
-/// the host's own.
+/// `exclusive_loops` is the aarch64 generator's; locked instructions here are the host's own.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_block(
     addr: u64,
@@ -493,26 +666,51 @@ pub(crate) fn compile_block(
     end_rip: u64,
     ordered: bool,
     _exclusive_loops: bool,
-    _shadow_stack: bool,
-    _host_float: bool,
+    shadow_stack: bool,
+    host_float: bool,
     resolve: ResolveTarget,
+    scratch: &mut Scratch,
 ) -> CompiledBlock {
-    let mut generator = Gen::new(addr, addrs, insns);
+    let mut generator = Gen::reusing(addr, addrs, insns, core::mem::take(scratch));
     generator.ordered_memory = ordered;
+    generator.host_float = host_float;
+    generator.shadow_stack = shadow_stack;
     generator.resolve = resolve;
-    generator.compile(rips, end_rip);
-    CompiledBlock {
-        code: generator.a.code,
-        inlined: generator.inlined,
-        body_offset: generator.body_offset,
-        links: generator.links,
-        flag_records_skipped: generator.flag_records_skipped,
-        relocs: generator.a.relocs,
+    #[cfg(jit_profile)]
+    {
+        generator.a.recorder.profile = Some(super::profile::BlockProfile::for_block(insns, rips));
     }
+    generator.compile(rips, end_rip);
+    let compiled = CompiledBlock {
+        #[cfg(jit_profile)]
+        profile: generator
+            .a
+            .recorder
+            .finish(&generator.a.code, host_instruction_length),
+        code: core::mem::take(&mut generator.a.code),
+        inlined: generator.inlined,
+        body_offset: 0,
+        links: core::mem::take(&mut generator.links),
+        flag_records_skipped: generator.flag_records_skipped,
+        relocs: core::mem::take(&mut generator.a.relocs),
+    };
+    *scratch = generator.into_scratch();
+    compiled
+}
+
+/// `Recorder::finish`'s `measure`. The guest decoder reads the host's instructions as well.
+#[cfg(jit_profile)]
+fn host_instruction_length(code: &[u8]) -> Option<(usize, bool)> {
+    use crate::cpu::decode::{CodeMode, decode_in_mode};
+    const MAX_INSTRUCTION_BYTES: usize = 15;
+    let code = &code[..code.len().min(MAX_INSTRUCTION_BYTES)];
+    let insn = decode_in_mode(code, CodeMode::Long64).ok()?;
+    Some((insn.len as usize, true))
 }
 
 const JMP_REL32_BYTES: i64 = 5;
-/// A link slot is `jmp rel32` (`emit_x64::LINK_JMP`); only the displacement after the opcode is
+/// A link slot is a `jmp rel32` or `js rel32` (`emit_x64::Gen::link_slot`), taken to begin one byte
+/// before its displacement; only the displacement is
 /// rewritten, as one aligned 32-bit store.
 pub(crate) const LINK_WORD_OFFSET: usize = 1;
 
@@ -660,6 +858,7 @@ mod tests {
     #[test]
     fn the_patched_word_is_the_displacement_after_the_opcode_byte() {
         assert_eq!(LINK_WORD_OFFSET, 1);
+        assert_eq!(super::super::emit_x64::LINK_JMP.len(), LINK_WORD_OFFSET);
         assert_eq!(
             super::super::emit_x64::LINK_JMP[0],
             JMP_REL32_OPCODE_FOR_TEST

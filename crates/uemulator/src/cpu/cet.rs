@@ -11,9 +11,9 @@
 //! are claimed through a token at their top whose bit 0 says "busy".
 //!
 //! The JIT compiles near `call` and `ret` with their shadow-stack push and pop inline; every
-//! other instruction here runs in the interpreter through `helper_exec`. On aarch64 a block is
-//! compiled for running with a shadow stack or without one (`Cpu::code_tag`); elsewhere generated
-//! code asks `Cpu::shadow_stack_on`. `step_block` sets both from `shadow_stack_active` on every
+//! other instruction here runs in the interpreter through `helper_exec`. On aarch64 and
+//! x86-64 a block is compiled for running with a shadow stack or without one (`Cpu::code_tag`);
+//! WebAssembly code asks `Cpu::shadow_stack_on`. `step_block` sets both from `shadow_stack_active` on every
 //! entry from the run loop. What can change the answer (a CPL change, mov to CR0/CR4, wrmsr, VMRUN and
 //! #VMEXIT) always ends a block and goes back to the run loop, so a chain of blocks never runs
 //! with a stale one. xrstors can load U_CET, but it runs at CPL 0 and U_CET only matters at CPL
@@ -294,6 +294,45 @@ impl Cpu {
             }
         }
         Ok(())
+    }
+
+    /// `push_return_address` for a call that reads its target from memory. The return address may
+    /// go over the operand (`call [rsp - 8]`), so nothing may be left stored when the shadow
+    /// stack faults: the handler maps the page and the call starts again, reading its target. The
+    /// shadow stack's entry is written first, which no one sees while SSP is above it. If both
+    /// pushes fault, the ordinary one's fault wins: it comes first (SDM vol. 2, CALL).
+    pub(super) fn push_return_address_past_operand(
+        &mut self,
+        size: u8,
+        value: u64,
+    ) -> ExecResult<()> {
+        let cr2 = self.cr2;
+        let ssp = match self.shadow_stack_call(value) {
+            Ok(ssp) => ssp,
+            Err(_) => {
+                // Nothing of this fault may be left, CR2 or a requested #VMEXIT, if the push has
+                // its own.
+                self.cr2 = cr2;
+                self.drop_vmexit_request();
+                self.check_push(size, 1)?;
+                self.shadow_stack_call(value)?
+            }
+        };
+        self.push(size, value)?;
+        self.cet.ssp = ssp;
+        Ok(())
+    }
+
+    /// The fault the `count`th of several pushes of `size` bytes would raise.
+    pub(super) fn check_push(&mut self, size: u8, count: u64) -> ExecResult<()> {
+        let pushed = size as u64 * count;
+        let linear = if self.is_long64() {
+            self.gpr[GPR_RSP].wrapping_sub(pushed)
+        } else {
+            let sp = self.stack_pointer().wrapping_sub(pushed) & self.stack_mask();
+            self.stack_linear(sp, size, true)?
+        };
+        self.check_stack_store(linear, size)
     }
 
     /// Pushes the CS, linear return address and SSP frame of a far call or event delivery onto

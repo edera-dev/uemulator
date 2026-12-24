@@ -1,9 +1,10 @@
-use super::disk_port::JobNotifier;
+use super::disk_port::{CallerJobs, DoorbellCaller, JobNotifier};
 use super::guestmem::GuestMem;
 use super::msix::{self, MsixEntry};
 #[cfg(freestanding)]
 use crate::prelude::*;
 use crate::snapshot::Snapshot;
+use crate::sync::Arc;
 
 /// Largest queue size offered. Must be a power of two: `push_used` and `pop` index the
 /// rings with `index % size` while the 16-bit indices wrap at 65536.
@@ -157,6 +158,11 @@ pub(crate) struct Queue {
     pub used: u64,
     /// Free-running count of available entries consumed; compared against the ring's `idx`.
     pub last_avail: u16,
+    /// Free-running count of entries published in the used ring. Kept here, not read back from
+    /// the ring's `idx`: a guest that puts the used ring on top of the available one would make
+    /// every completion publish another chain, and a device that works until the ring is empty
+    /// would never come back.
+    pub next_used: u16,
     /// The driver broke the virtqueue rules (overrun of the available ring, a descriptor loop,
     /// an index or address outside the queue or RAM). The queue yields nothing more until the
     /// device is reset; `Transport` turns this into DEVICE_NEEDS_RESET.
@@ -358,6 +364,10 @@ impl Queue {
     /// the ring is long, head or `next` index out of range, descriptor loop, a malformed or
     /// unnegotiated indirect table, buffer outside RAM) is not worked around: the queue is
     /// marked `broken` and yields nothing from then on.
+    ///
+    /// Known limit: devices pop until the ring is empty, and nothing bounds how long a guest can
+    /// keep it from being empty. One whose DMA rewrites its own descriptors and available index,
+    /// or whose other vCPUs keep posting, keeps the kicking vCPU in the device that long.
     pub fn pop(&mut self, mem: &mut GuestMem) -> Option<Chain> {
         if !self.ready() || self.broken {
             return None;
@@ -458,7 +468,7 @@ impl Queue {
             self.broken = true;
             return;
         }
-        let used_idx = mem.read_u16(self.used + USED_IDX);
+        let used_idx = self.next_used;
         let mut next = used_idx;
         for &(head, len) in entries {
             let entry = self.used + USED_RING + USED_ENTRY_SIZE * (next % self.size) as u64;
@@ -466,6 +476,7 @@ impl Queue {
             mem.write_u32(entry + USED_ENTRY_LEN, len);
             next = next.wrapping_add(1);
         }
+        self.next_used = next;
         mem.write_u16(self.used + USED_IDX, next);
         // Read after publishing `idx` (the write fences), as the spec orders it: the driver may
         // change its mind concurrently and we must see the value that applies to this
@@ -565,6 +576,15 @@ pub(crate) trait VirtioDev: Send + Snapshot {
     }
     /// Where a disk's slow requests may run (`DiskPort::set_notifier`). Only virtio-blk has one.
     fn set_disk_notifier(&mut self, _notifier: Option<JobNotifier>) {}
+    /// The three `DiskPort` functions a doorbell's vCPU runs its disk requests through. Only
+    /// virtio-blk has them.
+    fn set_doorbell_caller(&mut self, _caller: Arc<DoorbellCaller>) {}
+    fn take_caller_jobs(&mut self) -> Option<CallerJobs> {
+        None
+    }
+    fn has_finished_disk_jobs(&mut self) -> bool {
+        false
+    }
     /// Why the device's state cannot go into a snapshot, if it cannot: state that lives outside
     /// the emulator (a 3D renderer's contexts).
     fn snapshot_blocker(&self) -> Option<&'static str> {
@@ -1007,6 +1027,7 @@ impl Transport {
                 if let Some(queue) = self.selected_queue() {
                     queue.enabled = val & 1 != 0;
                     queue.last_avail = 0;
+                    queue.next_used = 0;
                 }
             }
             (_, 4)
@@ -2785,14 +2806,27 @@ mod tests {
     #[test]
     fn used_index_wrap_around_at_65536_keeps_working() {
         let mut q = QueueRig::new(8);
-        let used = USED0 as usize;
-        q.ram[used + 2..used + 4].copy_from_slice(&u16::MAX.to_le_bytes());
+        q.queue.next_used = u16::MAX;
         q.push_used(6, 0x1234);
         assert_eq!(used_idx(&q.ram, USED0), 0);
         assert_eq!(used_entry(&q.ram, USED0, 7), (6, 0x1234));
         q.push_used(1, 9);
         assert_eq!(used_idx(&q.ram, USED0), 1);
         assert_eq!(used_entry(&q.ram, USED0, 0), (1, 9));
+    }
+
+    #[test]
+    fn a_used_ring_on_top_of_the_available_ring_does_not_feed_itself() {
+        let mut q = QueueRig::new(8);
+        q.queue.used = AVAIL0;
+        post(&mut q.ram, AVAIL0, 8, 0);
+        let mut taken = 0;
+        while let Some(chain) = q.pop() {
+            q.push_used(chain.head, 0);
+            taken += 1;
+            assert!(taken <= 8, "each completion is taken as another chain");
+        }
+        assert_eq!(taken, 1);
     }
 
     #[test]
@@ -2812,8 +2846,7 @@ mod tests {
     #[test]
     fn push_used_all_publishes_every_entry_with_one_index_update() {
         let mut q = QueueRig::new(4);
-        let used = USED0 as usize;
-        q.ram[used + 2..used + 4].copy_from_slice(&u16::MAX.to_le_bytes());
+        q.queue.next_used = u16::MAX;
         let mut mem = test_mem(&mut q.ram);
         q.queue.push_used_all(&mut mem, &[(3, 30), (0, 1), (2, 22)]);
         assert_eq!(used_idx(&q.ram, USED0), 2, "65535 + 3 wraps to 2");

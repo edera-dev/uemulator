@@ -272,6 +272,50 @@ fn daa_and_aam_adjust_decimal_values() {
     assert_eq!(reg16(&h, RAX), 0x0205);
 }
 
+/// The pseudocode of SDM vol. 2, DAA and DAS, for every AL, AF and CF. daa ends with CF clear when the high digit needed
+/// no adjustment; das keeps the borrow of the low digit's.
+#[test]
+fn daa_and_das_follow_the_manual_for_every_input() {
+    const FLAGS: u64 = flags::CF | flags::AF;
+    for opcode in [0x27u8, 0x2f] {
+        let mut h = Harness::real(&[opcode, HLT]);
+        for al in 0..=0xffu8 {
+            for flags_before in [0, flags::CF, flags::AF, FLAGS] {
+                let (old_carry, old_aux) =
+                    (flags_before & flags::CF != 0, flags_before & flags::AF != 0);
+                let low = al & 0xf > 9 || old_aux;
+                let high = al > 0x99 || old_carry;
+                let (step, borrow) = if low {
+                    if opcode == 0x27 {
+                        (al.wrapping_add(6), false)
+                    } else {
+                        al.overflowing_sub(6)
+                    }
+                } else {
+                    (al, false)
+                };
+                let expected = match (high, opcode) {
+                    (false, _) => step,
+                    (true, 0x27) => step.wrapping_add(0x60),
+                    (true, _) => step.wrapping_sub(0x60),
+                };
+                h.cpu.halted = false;
+                h.cpu.rip = REAL_CODE;
+                h.cpu.gpr[RAX] = al as u64;
+                h.cpu.set_eflags_arith(flags_before);
+                h.run_to_halt();
+                let after = h.cpu.eflags_full();
+                let context = format!("{opcode:#x} al {al:#x} flags {flags_before:#x}");
+                assert_eq!(h.cpu.gpr[RAX], expected as u64, "{context}");
+                assert_eq!(after & flags::CF != 0, high || borrow, "CF: {context}");
+                assert_eq!(after & flags::AF != 0, low, "AF: {context}");
+                assert_eq!(after & flags::ZF != 0, expected == 0, "ZF: {context}");
+                assert_eq!(after & flags::SF != 0, expected >= 0x80, "SF: {context}");
+            }
+        }
+    }
+}
+
 #[test]
 fn loop_and_jcxz_count_in_cx() {
     let code = [
@@ -566,6 +610,68 @@ fn int_n_in_virtual_8086_mode_through_a_dpl0_gate_faults_at_the_int() {
         V86_IP as u64 + 6,
         "saved IP is the int 0x10"
     );
+}
+
+/// The vector whose handler `code` reaches from virtual-8086 mode at IOPL 0, where every IDT gate
+/// has DPL 3.
+fn vector_reached_from_v86_at_iopl_zero(code: &[u8]) -> u64 {
+    const OVERFLOW_SET: u32 = 1 << 11;
+    let mut h = prot(&[0xcf]);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    for vector in [3u8, 4, 13, 0x21] {
+        let handler = HANDLER + vector as u64 * 0x10;
+        set_idt_gate(&mut h, vector, LEGACY_CS, handler as u32, 0xee);
+        // mov bl, vector; hlt
+        h.write(handler, &[0xb3, vector, 0xf4]);
+    }
+    h.write(0x20000, code);
+    let eflags = flags::VM as u32 | 0x2 | OVERFLOW_SET;
+    let frame: [u32; 9] = [0, 0x2000, eflags, 0x1000, 0x3000, 0, 0, 0, 0];
+    let frame_base = 0x50_0000u64;
+    for (word, at) in frame.iter().zip((frame_base..).step_by(4)) {
+        h.write(at, &word.to_le_bytes());
+    }
+    h.cpu.gpr[RSP] = frame_base;
+    halted(&mut h);
+    h.cpu.gpr[RBX] & 0xff
+}
+
+/// SDM vol. 2, INT n/INTO/INT3/INT1: only `int n` is IOPL-sensitive.
+#[test]
+fn int3_and_into_do_not_need_iopl_three_in_virtual_8086_mode() {
+    assert_eq!(vector_reached_from_v86_at_iopl_zero(&[0xcc]), 3);
+    assert_eq!(vector_reached_from_v86_at_iopl_zero(&[0xce]), 4);
+    assert_eq!(vector_reached_from_v86_at_iopl_zero(&[0xcd, 0x21]), 13);
+    assert_eq!(vector_reached_from_v86_at_iopl_zero(&[0xcd, 0x03]), 13);
+}
+
+/// SDM vol. 2, real-address mode: far JMP's limit check, far CALL's check of the offset's upper
+/// half, and RET's exception list.
+#[test]
+fn a_real_mode_far_branch_past_64_kib_faults_with_nothing_changed() {
+    // jmp far, call far to 1000:00010000 with a 32-bit offset
+    for opcode in [0xeau8, 0x9a] {
+        let mut h = Harness::real(&[0x66, opcode, 0, 0, 1, 0, 0, 0x10]);
+        assert_eq!(h.run(10), gp_zero());
+        assert_eq!(h.cpu.seg[SEG_CS].sel, 0, "{opcode:#x}");
+        assert_eq!(h.cpu.rip, REAL_CODE, "{opcode:#x}");
+        assert_eq!(reg16(&h, RSP), REAL_STACK, "{opcode:#x}");
+    }
+    // push dword 1000h; push dword 10000h; retfd
+    let mut h = Harness::real(&[
+        0x66, 0x68, 0, 0x10, 0, 0, 0x66, 0x68, 0, 0, 1, 0, 0x66, 0xcb,
+    ]);
+    assert_eq!(h.run(10), gp_zero());
+    assert_eq!(h.cpu.seg[SEG_CS].sel, 0);
+    assert_eq!(reg16(&h, RSP), REAL_STACK - 8);
+}
+
+fn gp_zero() -> Stop {
+    Stop::Fault {
+        vector: 13,
+        error_code: Some(0),
+        software: false,
+    }
 }
 
 #[test]
@@ -998,6 +1104,22 @@ fn lar_with_an_unusable_selector_clears_zf_and_keeps_the_destination() {
 fn lar_is_undefined_in_real_mode() {
     let code = [0x0f, 0x02, 0xc3, 0xf4];
     assert_eq!(real_fault(&code), (6, None));
+}
+
+/// SDM vol. 2, SLDT, STR, LLDT, LTR, VERR/VERW: not recognized in real-address mode, #UD.
+#[test]
+fn system_segment_instructions_are_undefined_in_real_mode() {
+    // sldt ax; str ax; lldt ax; ltr ax; verr ax; verw ax
+    for modrm in [0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8] {
+        assert_eq!(real_fault(&[0x0f, 0x00, modrm, 0xf4]), (6, None));
+    }
+}
+
+/// SDM vol. 2, SWAPGS: #UD in every mode but 64-bit mode.
+#[test]
+fn swapgs_is_undefined_outside_64_bit_mode() {
+    let mut h = prot(&[0x0f, 0x01, 0xf8, 0xf4]);
+    assert!(matches!(h.run(1), Stop::Fault { vector: 6, .. }));
 }
 
 #[test]
@@ -1558,4 +1680,503 @@ fn an_inner_stack_can_be_an_expand_down_segment() {
             assert_eq!(dword(&h, h.cpu.gpr[RSP]), STACK_SELECTOR as u32);
         }
     }
+}
+
+/// Nothing is mapped here in the tests below that turn paging on.
+const UNMAPPED: u64 = 0x4000_0000;
+const ALIAS: u64 = 0x5000_0000;
+const NOT_PRESENT_READ: (u8, Option<u32>) = (14, Some(0));
+
+/// `protected32` with 32-bit paging, everything up to `UNMAPPED` that is RAM identity-mapped.
+fn paged(code: &[u8]) -> Harness {
+    paged_with(code, 0, 0)
+}
+
+/// `paged` with `frame` mapped at `ALIAS` too, with the table entry flags `flags`.
+fn paged_with(code: &[u8], frame: u64, flags: u64) -> Harness {
+    use super::test_support::{LegacyTables, PTE_P, PTE_U, PTE_W};
+    const IDENTITY_MIB: u64 = 32;
+    let mut h = prot(code);
+    let mut tables = LegacyTables::new(&mut h.cpu);
+    tables.identity_map(&mut h.cpu, IDENTITY_MIB);
+    tables.map_4k(&mut h.cpu, ALIAS, frame, PTE_P | PTE_W | PTE_U, flags);
+    h
+}
+
+/// A 32-bit TSS image entering `HANDLER` with flat segments.
+fn task_image(cr3: u64, cs: u16, ldt: u16) -> [u8; 0x68] {
+    let mut tss = [0u8; 0x68];
+    let mut put = |offset: usize, value: u32| {
+        tss[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put(28, cr3 as u32);
+    put(32, HANDLER as u32);
+    put(36, 2);
+    put(56, KERNEL_STACK as u32);
+    for offset in [72, 80, 84] {
+        put(offset, LEGACY_DS as u32);
+    }
+    put(76, cs as u32);
+    put(96, ldt as u32);
+    tss
+}
+
+/// ljmp LEGACY_SECOND_TSS:0
+const JUMP_TO_SECOND_TASK: [u8; 7] = [0xea, 0, 0, 0, 0, LEGACY_SECOND_TSS as u8, 0];
+
+/// A descriptor table that is not mapped is a page fault the guest can repair, whatever fault a
+/// bad descriptor would be.
+#[test]
+fn an_unmapped_descriptor_table_is_a_page_fault_not_an_invalid_tss() {
+    let mut h = paged(&[0xcf]);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    h.write(LEGACY_TSS_BASE, &LEGACY_SECOND_TSS.to_le_bytes());
+    h.cpu.eflags |= flags::NT;
+    h.cpu.gdtr.base = UNMAPPED;
+    assert_eq!(prot_fault(&mut h), NOT_PRESENT_READ, "iret to a task");
+    assert_eq!(h.cpu.cr2, UNMAPPED + LEGACY_SECOND_TSS as u64);
+
+    const FIRST_LDT_SELECTOR: u16 = 0xc;
+    let mut h = paged(&JUMP_TO_SECOND_TASK);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    let ldt = super::test_support::descriptor(UNMAPPED as u32, 0xff, 0x82, 0);
+    set_descriptor(&mut h, LEGACY_LDT, ldt);
+    let image = task_image(h.cpu.cr3, FIRST_LDT_SELECTOR, LEGACY_LDT);
+    h.write(LEGACY_SECOND_TSS_BASE, &image);
+    assert_eq!(prot_fault(&mut h), NOT_PRESENT_READ, "the new task's CS");
+    assert_eq!(h.cpu.cr2, UNMAPPED + 8);
+
+    let mut h = paged(&[HLT]);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, FIRST_LDT_SELECTOR);
+    h.cpu.ldtr = seg_from_descriptor(LEGACY_LDT, ldt);
+    set_idt_gate(&mut h, 0x30, LEGACY_CS, HANDLER as u32, 0xee);
+    set_idt_gate(&mut h, 14, LEGACY_SECOND_TSS, 0, 0x85);
+    let image = task_image(h.cpu.cr3, LEGACY_CS, 0);
+    h.write(LEGACY_SECOND_TSS_BASE, &image);
+    h.write(HANDLER, &[HLT]);
+    h.write(RING3_CODE, &[0xcd, 0x30]);
+    enter_ring3(&mut h, RING3_STACK);
+    h.cpu.rip = RING3_CODE;
+    halted(&mut h);
+    assert_eq!(h.cpu.tr.sel, LEGACY_SECOND_TSS, "the inner stack segment");
+    assert_eq!(h.cpu.cr2, UNMAPPED + 8);
+}
+
+/// A task switch loads CR3 as a mov does: the PAE PDPT entries with it.
+#[test]
+fn a_task_switch_loads_the_pdpt_entries_of_the_new_page_tables() {
+    const GIB: u64 = 1 << 30;
+    const PRESENT_WRITABLE_LARGE: u64 = 0x83;
+    let mut h = prot(&JUMP_TO_SECOND_TASK);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    let mut tables = super::test_support::PaeTables::new(&mut h.cpu);
+    tables.identity_map(&mut h.cpu, 32);
+    tables.latch(&mut h.cpu);
+    let second_pdpt = tables.alloc(&mut h.cpu);
+    let directory = tables.alloc(&mut h.cpu);
+    let low = h.read_u64(tables.pdpt);
+    h.write_u64(second_pdpt, low);
+    h.write_u64(second_pdpt + 8, directory | 1);
+    h.write_u64(directory, 0x60_0000 | PRESENT_WRITABLE_LARGE);
+    h.write_u64(DATA, 0x1234_5678);
+    h.write(
+        LEGACY_SECOND_TSS_BASE,
+        &task_image(second_pdpt, LEGACY_CS, 0),
+    );
+    let alias = (GIB + DATA - 0x60_0000) as u32;
+    let mut handler = vec![0xa1];
+    handler.extend(alias.to_le_bytes());
+    handler.push(HLT);
+    h.write(HANDLER, &handler);
+    halted(&mut h);
+    assert_eq!(h.cpu.gpr[RAX], 0x1234_5678);
+    assert_eq!(h.cpu.cr3, second_pdpt);
+}
+
+/// SDM vol. 3 18.2.4: a task switch clears L0-L3, so a debugger's breakpoints stay in its task.
+#[test]
+fn a_task_switch_clears_the_local_breakpoint_enables() {
+    let mut h = prot(&JUMP_TO_SECOND_TASK);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    h.write(LEGACY_SECOND_TSS_BASE, &task_image(0, LEGACY_CS, 0));
+    h.write(HANDLER, &[HLT]);
+    h.cpu.dr[0] = HANDLER;
+    h.cpu.write_debug_register(7, 0x455).unwrap();
+    h.cpu.write_debug_register(3, 0x1000).unwrap();
+    assert_eq!(h.run(100), Stop::Halted);
+    assert_eq!(h.cpu.dr[7], 0x400);
+}
+
+/// Outside 64-bit mode a mov to a debug or control register takes the low 32 bits of the
+/// register: what 64-bit code left above them is not there.
+#[test]
+fn mov_to_debug_registers_ignores_the_upper_halves_outside_64_bit_mode() {
+    // mov dr7, eax; mov dr0, eax; mov ebx, dr0; hlt
+    let code = [0x0f, 0x23, 0xf8, 0x0f, 0x23, 0xc0, 0x0f, 0x21, 0xc3, HLT];
+    let mut h = prot(&code);
+    h.cpu.gpr[RAX] = 0xffff_ffff_0000_0400;
+    halted(&mut h);
+    assert_eq!(h.cpu.dr[7], 0x400);
+    assert_eq!(h.cpu.dr[0], 0x400);
+
+    let mut h = Harness::new(&[]);
+    h.write(CODE_BASE, &code);
+    install_legacy_gdt(&mut h);
+    h.cpu.seg[SEG_CS] = flat_segment(LEGACY_COMPAT_CS, 0x9a, 0xc);
+    h.cpu.set_cpl(0);
+    h.cpu.gpr[RAX] = 0xffff_ffff_0000_0400;
+    halted(&mut h);
+    assert_eq!(h.cpu.dr[7], 0x400, "compatibility mode");
+}
+
+/// SDM vol. 2, IRET: in IA-32e mode NT is a general protection fault, not a task to return to.
+#[test]
+fn iret_with_nt_set_is_a_general_protection_fault_in_compatibility_mode() {
+    let mut h = Harness::new(&[]);
+    h.write(CODE_BASE, &[0xcf]);
+    install_legacy_gdt(&mut h);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    h.write(LEGACY_TSS_BASE, &LEGACY_SECOND_TSS.to_le_bytes());
+    h.cpu.seg[SEG_CS] = flat_segment(LEGACY_COMPAT_CS, 0x9a, 0xc);
+    h.cpu.set_cpl(0);
+    h.cpu.eflags |= flags::NT;
+    assert_eq!(prot_fault(&mut h), (13, Some(0)));
+}
+
+/// A string input whose store faults must not have read the port: a device that hands out its
+/// data once (an IDE data register, a UART) would lose it.
+#[test]
+fn a_faulting_string_input_leaves_the_device_alone() {
+    const PIT_CHANNEL_0: u16 = 0x40;
+    const PIT_COMMAND: u16 = 0x43;
+    const COUNT_HIGH: u32 = 0x12;
+    let mut h = Harness::new(&[0x6c, HLT]);
+    let now = h.cpu.now_ns();
+    {
+        let mut devices = h.cpu.dev.lock();
+        // Channel 0, low then high byte, mode 2; then latch the count.
+        devices.io_out(PIT_COMMAND, 1, 0x34, now);
+        devices.io_out(PIT_CHANNEL_0, 1, 0xff, now);
+        devices.io_out(PIT_CHANNEL_0, 1, COUNT_HIGH, now);
+        devices.io_out(PIT_COMMAND, 1, 0, now);
+    }
+    h.cpu.gpr[RDX] = PIT_CHANNEL_0 as u64;
+    h.cpu.gpr[RDI] = 0x40_0000_0000;
+    assert_eq!(prot_fault(&mut h), (14, Some(2)));
+    let mut devices = h.cpu.dev.lock();
+    devices.io_in(PIT_CHANNEL_0, 1, now);
+    assert_eq!(devices.io_in(PIT_CHANNEL_0, 1, now), COUNT_HIGH);
+}
+
+/// MONITOR checks its address as a byte load does (SDM vol. 2, MONITOR).
+#[test]
+fn monitor_of_an_unmapped_address_is_a_page_fault() {
+    for (code, name) in [
+        ([0x0f, 0x01, 0xc8], "monitor"),
+        ([0x0f, 0x01, 0xfa], "monitorx"),
+    ] {
+        let mut h = paged(&code);
+        h.cpu.gpr[RAX] = UNMAPPED;
+        h.cpu.gpr[RCX] = 0;
+        h.cpu.gpr[RDX] = 0;
+        assert_eq!(prot_fault(&mut h), NOT_PRESENT_READ, "{name}");
+        assert_eq!(h.cpu.cr2, UNMAPPED, "{name}");
+        assert!(!h.cpu.monitor_armed, "{name}");
+    }
+}
+
+/// A fault while a virtual-8086 interrupt is delivered, the last one the shadow stack's, finds the
+/// interrupted code's data segments: the frame of the second delivery has them.
+#[test]
+fn a_delivery_from_v86_that_faults_on_the_shadow_stack_keeps_the_data_segments() {
+    const MISALIGNED_SSP: u64 = 0x1001;
+    let mut h = prot(&[HLT]);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    set_idt_gate(&mut h, 0x21, LEGACY_CS, HANDLER as u32, 0x8e);
+    enter_ring3(&mut h, RING3_STACK);
+    h.cpu.eflags |= flags::VM;
+    for (index, selector) in [
+        (SEG_ES, 0x4000),
+        (SEG_DS, 0x5000),
+        (SEG_FS, 0x6000),
+        (SEG_GS, 0x7000),
+    ] {
+        h.cpu.seg[index].sel = selector;
+    }
+    h.cpu.cr0 |= super::CR0_WP;
+    h.cpu.cr4 |= super::cet::CR4_CET;
+    h.cpu.cet.s_cet = super::cet::CET_SH_STK_EN;
+    h.cpu.cet.pl_ssp[0] = MISALIGNED_SSP;
+    let before = format!("{:?}", h.cpu.seg);
+    assert!(h.cpu.deliver_legacy(0x21, None, false).is_err());
+    assert_eq!(format!("{:?}", h.cpu.seg), before);
+}
+
+/// SDM vol. 3, table "Exception Conditions Checked During a Task Switch": what is wrong with a
+/// segment of the new task decides the vector, as a handler that pages segments in needs.
+#[test]
+fn a_task_switch_faults_by_what_is_wrong_with_the_new_segment() {
+    const NEW: u16 = 0x38;
+    const PRESENT: u8 = 0x80;
+    const CS_SLOT: usize = 76;
+    const SS_SLOT: usize = 80;
+    const DS_SLOT: usize = 84;
+    const LDT_SLOT: usize = 96;
+    let faults = |slot: usize, selector: u16, access: u8| {
+        let mut h = prot(&JUMP_TO_SECOND_TASK);
+        install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+        set_descriptor(
+            &mut h,
+            NEW,
+            super::test_support::descriptor(0, 0xfffff, access, 0xc),
+        );
+        let mut image = task_image(0, LEGACY_CS, 0);
+        image[slot..slot + 2].copy_from_slice(&selector.to_le_bytes());
+        h.write(LEGACY_SECOND_TSS_BASE, &image);
+        h.write(HANDLER, &[HLT]);
+        match h.run(100) {
+            Stop::Fault {
+                vector, error_code, ..
+            } => Some((vector, error_code)),
+            _ => None,
+        }
+    };
+    let new = Some(NEW as u32);
+    let (code, conforming, data) = (0x9a, 0x9e, 0x92);
+    assert_eq!(faults(CS_SLOT, NEW, code), None);
+    assert_eq!(faults(CS_SLOT, NEW, data), Some((10, new)));
+    assert_eq!(faults(CS_SLOT, NEW, code & !PRESENT), Some((11, new)));
+    // DPL 3 code through a selector with RPL 0
+    assert_eq!(faults(CS_SLOT, NEW, code | 0x60), Some((10, new)));
+    assert_eq!(faults(CS_SLOT, NEW, conforming), None);
+    assert_eq!(faults(CS_SLOT, NEW, conforming | 0x60), Some((10, new)));
+    assert_eq!(faults(SS_SLOT, NEW, data & !PRESENT), Some((12, new)));
+    assert_eq!(faults(SS_SLOT, NEW, code), Some((10, new)));
+    assert_eq!(faults(DS_SLOT, NEW, data & !PRESENT), Some((11, new)));
+    assert_eq!(faults(DS_SLOT, 0x1000, data), Some((10, Some(0x1000))));
+    let ldt = 0x82;
+    assert_eq!(faults(LDT_SLOT, NEW, ldt), None);
+    assert_eq!(faults(LDT_SLOT, NEW, ldt & !PRESENT), Some((10, new)));
+}
+
+/// #PF error codes of refused accesses to a page that is present.
+const DENIED_USER_READ: (u8, Option<u32>) = (14, Some(5));
+const DENIED_USER_WRITE: (u8, Option<u32>) = (14, Some(7));
+const DENIED_SUPERVISOR_WRITE: (u8, Option<u32>) = (14, Some(3));
+
+/// The call through a gate reads its parameters with the caller's rights: ring 3 cannot point ESP
+/// at the kernel's memory, or past its stack segment, and have the call copy from there.
+#[test]
+fn call_gate_parameters_are_read_with_the_callers_rights() {
+    use super::test_support::{PTE_P, PTE_W};
+    const CALL_GATE: [u8; 7] = [0x9a, 0, 0, 0, 0, STACK_SELECTOR as u8 | 3, 0];
+    let ring3_call = |esp: u64| {
+        let mut h = paged_with(&[HLT], DATA, PTE_P | PTE_W);
+        install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+        let gate = gate_descriptor(LEGACY_CS, HANDLER as u32, 0xec, 1);
+        set_descriptor(&mut h, STACK_SELECTOR, gate);
+        h.write(HANDLER, &[HLT]);
+        h.write(RING3_CODE, &CALL_GATE);
+        enter_ring3(&mut h, esp);
+        h.cpu.rip = RING3_CODE;
+        h
+    };
+    let mut h = ring3_call(ALIAS + 0x100);
+    assert_eq!(prot_fault(&mut h), DENIED_USER_READ);
+    assert_eq!(h.cpu.cr2, ALIAS + 0x100);
+    assert_eq!(h.cpu.cpl, 3);
+    let mut h = ring3_call(RING3_STACK);
+    h.cpu.seg[SEG_SS].limit = RING3_STACK as u32 + 2;
+    assert_eq!(prot_fault(&mut h), (12, Some(0)));
+}
+
+/// An event that ring 3 handles itself pushes with ring 3's rights, and so does a task gate on
+/// the stack of a ring 3 task: `int n` cannot write to the kernel's memory.
+#[test]
+fn a_frame_for_ring_three_is_written_with_its_rights() {
+    use super::test_support::{PTE_P, PTE_W, fault_of};
+    let mut h = paged_with(&[HLT], DATA, PTE_P | PTE_W);
+    install_legacy_tss(&mut h, KERNEL_STACK as u32, LEGACY_DS);
+    set_idt_gate(&mut h, 0x30, LEGACY_USER_CS, HANDLER as u32, 0xee);
+    enter_ring3(&mut h, ALIAS + 0x100);
+    let delivered = h.cpu.deliver_legacy(0x30, None, true);
+    assert_eq!(fault_of(delivered), DENIED_USER_WRITE);
+    assert_eq!(h.read(DATA + 0xf0, 16), [0; 16]);
+
+    let mut h = paged_with(&[HLT], DATA, PTE_P | PTE_W);
+    install_task_gate(&mut h, 13, KERNEL_STACK);
+    let mut image = task_image(h.cpu.cr3, LEGACY_USER_CS, 0);
+    image[56..60].copy_from_slice(&(ALIAS as u32 + 0x100).to_le_bytes());
+    for offset in [72, 80, 84] {
+        image[offset..offset + 2].copy_from_slice(&LEGACY_USER_DS.to_le_bytes());
+    }
+    h.write(LEGACY_SECOND_TSS_BASE, &image);
+    let delivered = h.cpu.deliver_legacy(13, Some(0), false);
+    assert_eq!(fault_of(delivered), DENIED_USER_WRITE);
+}
+
+/// SDM vol. 2, INT n: the EXT bit of a fault raised by a delivery is clear for `int n`, `int3` and
+/// `into`, and set for everything the program did not ask for.
+#[test]
+fn a_fault_during_delivery_has_the_ext_bit_unless_the_program_asked_for_the_event() {
+    // pop ebx; hlt
+    const POP_ERROR_CODE: [u8; 2] = [0x5b, HLT];
+    let rig = |code: &[u8]| {
+        let mut h = prot(code);
+        set_idt_gate(&mut h, 13, LEGACY_CS, HANDLER as u32, 0x8e);
+        h.write(HANDLER, &POP_ERROR_CODE);
+        h
+    };
+    for (code, error_code) in [
+        (&[0xcd, 0x30][..], 0x30 * 8 + 2),
+        (&[0xcc], 3 * 8 + 2),
+        (&[0x0f, 0x0b], 6 * 8 + 2 + 1),
+    ] {
+        let mut h = rig(code);
+        halted(&mut h);
+        assert_eq!(h.cpu.gpr[RBX], error_code, "{code:02x?}");
+    }
+    let mut h = rig(&[HLT]);
+    assert!(h.cpu.deliver_hardware_interrupt(0x30).is_none());
+    halted(&mut h);
+    assert_eq!(h.cpu.gpr[RBX], 0x30 * 8 + 2 + 1);
+    // ud2 through a gate with a null selector.
+    let mut h = rig(&[0x0f, 0x0b]);
+    set_idt_gate(&mut h, 6, 0, HANDLER as u32, 0x8e);
+    halted(&mut h);
+    assert_eq!(h.cpu.gpr[RBX], 1);
+}
+
+/// SDM vol. 2, IRET: a 32-bit one loads RF going into virtual-8086 mode and inside it; a 16-bit
+/// one has no RF to load.
+#[test]
+fn iretd_loads_rf_into_and_in_virtual_8086_mode() {
+    const V86_FLAGS: u64 = flags::VM | flags::RF | 0x3002;
+    let put = |h: &mut Harness, at: u64, words: &[u64], size: usize| {
+        for (index, word) in words.iter().enumerate() {
+            h.write(at + (index * size) as u64, &word.to_le_bytes()[..size]);
+        }
+    };
+    for (code, size, loads) in [(&[0x66, 0xcf][..], 4, true), (&[0xcf], 2, false)] {
+        let mut h = prot(&[0xcf]);
+        h.write(0x20000, code);
+        let frame = [0, 0x2000, V86_FLAGS, 0x1000, 0x3000, 0, 0, 0, 0];
+        h.cpu.gpr[RSP] = DATA;
+        put(&mut h, DATA, &frame, 4);
+        assert_eq!(h.run(1), Stop::Limit);
+        assert_ne!(h.cpu.eflags_full() & flags::VM, 0);
+        assert_ne!(h.cpu.eflags_full() & flags::RF, 0, "entering");
+        put(&mut h, 0x31000, &[0x10, 0x2000, V86_FLAGS], size);
+        assert_eq!(h.run(1), Stop::Limit);
+        assert_eq!(h.cpu.rip, 0x10);
+        assert_eq!(h.cpu.eflags_full() & flags::RF != 0, loads, "{code:02x?}");
+    }
+}
+
+/// A return to an outer stack writes what SS.B makes the stack pointer: SP leaves the rest of ESP
+/// as it was, whatever the operand size (the leak Linux's espfix hides).
+#[test]
+fn an_outer_return_to_a_sixteen_bit_stack_writes_sp_only() {
+    const NEW_ESP: u64 = 0x1234_5678;
+    const RELEASED: u64 = 4;
+    const EFLAGS: u64 = 2;
+    let code = |size: usize| if size == 4 { RING3_CODE } else { 0x7000 };
+    for size in [4usize, 2] {
+        for iret in [true, false] {
+            for wide_stack in [false, true] {
+                let mut snippet = if size == 2 { vec![0x66] } else { vec![] };
+                if iret {
+                    snippet.push(0xcf);
+                } else {
+                    snippet.extend([0xca, RELEASED as u8, 0]);
+                }
+                let mut h = prot(&snippet);
+                let flags = if wide_stack { 0xc } else { 0 };
+                let stack = super::test_support::descriptor(0, 0xffff, 0xf2, flags);
+                set_descriptor(&mut h, STACK_SELECTOR, stack);
+                let (cs, ss) = (LEGACY_USER_CS as u64, STACK_SELECTOR as u64 | 3);
+                let frame = if iret {
+                    vec![code(size), cs, EFLAGS, NEW_ESP, ss]
+                } else {
+                    // The released bytes.
+                    let mut frame = vec![code(size), cs];
+                    frame.extend(vec![0; RELEASED as usize / size]);
+                    frame.extend([NEW_ESP, ss]);
+                    frame
+                };
+                h.cpu.gpr[RSP] = DATA;
+                for (index, word) in frame.iter().enumerate() {
+                    h.write(DATA + (index * size) as u64, &word.to_le_bytes()[..size]);
+                }
+                assert_eq!(h.run(1), Stop::Limit, "{snippet:02x?}");
+                assert_eq!(h.cpu.cpl, 3);
+                let popped = NEW_ESP & if size == 4 { 0xffff_ffff } else { 0xffff };
+                let new = popped + if iret { 0 } else { RELEASED };
+                let expected = if wide_stack {
+                    new
+                } else {
+                    DATA & !0xffff | new & 0xffff
+                };
+                assert_eq!(h.cpu.gpr[RSP], expected, "{snippet:02x?}, B {wide_stack}");
+            }
+        }
+    }
+}
+
+/// call far [esp - 8]: the return address goes over the operand, which the call has to find again
+/// after its fault.
+const CALL_FAR_BELOW_ESP: [u8; 4] = [0xff, 0x5c, 0x24, 0xf8];
+
+/// The descriptor's accessed bit is the last thing that can fault.
+#[test]
+fn a_far_call_that_cannot_mark_its_descriptor_changes_nothing() {
+    use super::test_support::{GDT_BASE, PTE_P};
+    let mut h = paged_with(&CALL_FAR_BELOW_ESP, GDT_BASE, PTE_P);
+    h.cpu.cr0 |= CR0_WP;
+    h.cpu.gdtr.base = ALIAS;
+    h.cpu.gpr[RSP] = KERNEL_STACK;
+    let mut operand = (HANDLER as u32).to_le_bytes().to_vec();
+    operand.extend((LEGACY_CS as u32).to_le_bytes());
+    h.write(KERNEL_STACK - 8, &operand);
+    assert_eq!(prot_fault(&mut h), DENIED_SUPERVISOR_WRITE);
+    assert_eq!(h.cpu.cr2, ALIAS + LEGACY_CS as u64);
+    assert_eq!(h.cpu.gpr[RSP], KERNEL_STACK);
+    assert_eq!(h.read(KERNEL_STACK - 8, 8), operand);
+}
+
+#[test]
+fn a_far_call_with_a_faulting_shadow_stack_leaves_its_operand() {
+    // Not below 4 GiB, as a far call to 32-bit code needs it: #GP(0).
+    const HIGH_SSP: u64 = 1 << 32;
+    const SH_STK_EN: u64 = 1;
+    for selector in [LEGACY_CS, STACK_SELECTOR] {
+        let mut h = prot(&CALL_FAR_BELOW_ESP);
+        let gate = gate_descriptor(LEGACY_CS, HANDLER as u32, 0x8c, 0);
+        set_descriptor(&mut h, STACK_SELECTOR, gate);
+        h.cpu.cr0 |= CR0_WP;
+        h.cpu.cr4 |= super::cet::CR4_CET;
+        h.cpu.cet.s_cet = SH_STK_EN;
+        h.cpu.cet.ssp = HIGH_SSP;
+        h.cpu.gpr[RSP] = KERNEL_STACK;
+        let mut operand = (HANDLER as u32).to_le_bytes().to_vec();
+        operand.extend((selector as u32).to_le_bytes());
+        h.write(KERNEL_STACK - 8, &operand);
+        assert_eq!(prot_fault(&mut h), (13, Some(0)), "{selector:#x}");
+        assert_eq!(h.cpu.gpr[RSP], KERNEL_STACK);
+        assert_eq!(h.read(KERNEL_STACK - 8, 8), operand, "{selector:#x}");
+    }
+}
+
+/// Real mode, call far [bx] with the first slot over the operand and the second across the end of
+/// the stack segment.
+#[test]
+fn a_real_mode_far_call_whose_second_push_faults_stores_nothing() {
+    let mut h = Harness::real(&[0xff, 0x1f]);
+    let operand = [0x00, 0x7d, 0x34, 0x12];
+    h.write(1, &operand);
+    h.cpu.gpr[RBX] = 1;
+    h.cpu.gpr[RSP] = 3;
+    assert!(matches!(h.run(1), Stop::Fault { vector: 12, .. }));
+    assert_eq!(reg16(&h, RSP), 3);
+    assert_eq!(h.read(1, 4), operand);
 }

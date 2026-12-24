@@ -13,7 +13,8 @@ extensions both CPUs offer with OPENSSL_ia32cap (IA32CAP), since QEMU's TCG has 
 Checksums the workloads print must agree between the two; a row whose results differ is
 marked `(results differ)` and named on stderr.
 
-env: QEMU (default qemu-system-x86_64), UEMU (default target/release/uemulator),
+env: QEMU (default qemu-system-x86_64), UEMU (default target/release/uemulator; a path ending in .wasm
+     is a uemulator_web.wasm and runs under Node through hack/wasm/boot.mjs),
      IMAGE (default target/tcg-bench), OVMF (QEMU's edk2-x86_64-code.fd, or Ubuntu's
      /usr/share/OVMF/OVMF_CODE_4M.fd), OVMF_VARS (found beside OVMF when unset)."""
 import argparse
@@ -95,6 +96,12 @@ def qemu_command(cmdline, uefi, scratch):
 
 
 def uemu_command(cmdline, uefi, scratch):
+    if UEMU.endswith(".wasm"):
+        # The browser build under Node. `UEMU` is a uemulator_web.wasm (hack/web.sh); its firmware
+        # image is looked for beside it.
+        return ["node", os.path.join(ROOT, "hack", "wasm", "boot.mjs"), "--wasm", UEMU, "--serial",
+                "--firmware", "uefi" if uefi else "none", "--kernel", KERNEL, "--initrd", INITRAMFS,
+                "--memory", str(MEMORY_MIB), "--seconds", str(RUN_TIMEOUT), "--cmdline", cmdline]
     return [UEMU, "advanced", "boot", "--firmware", "uefi" if uefi else "none", "--kernel", KERNEL,
             "--initramfs", INITRAMFS, "--memory", str(MEMORY_MIB), "--cpus", "1", "--console", "serial",
             "--disable-rng", "--cmdline", cmdline]

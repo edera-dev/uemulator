@@ -28,7 +28,7 @@ pub struct JitCacheFile {
     max_bytes: usize,
 }
 
-const MIB_SHIFT: u32 = 20;
+const BYTES_PER_MIB: usize = 1 << 20;
 
 impl JitCacheFile {
     /// `None` when the cache is off (`size_mib` 0).
@@ -45,7 +45,7 @@ impl JitCacheFile {
             path: path.into(),
             loaded,
             store,
-            max_bytes: size_mib << MIB_SHIFT,
+            max_bytes: size_mib.saturating_mul(BYTES_PER_MIB),
         })
     }
 
@@ -119,6 +119,8 @@ mod tests {
         let mut volume = Fake::default();
         let first = JitCacheFile::open(&mut volume, PATH, 64).unwrap();
         assert_eq!(first.store().1, 64 << 20);
+        let boundless = JitCacheFile::open(&mut volume, PATH, usize::MAX).unwrap();
+        assert_eq!(boundless.store().1, usize::MAX);
         assert_eq!(run_saving(&first, Some(b"image one")), None);
         assert_eq!(first.write_back(&mut volume), Ok(true));
         let second = JitCacheFile::open(&mut volume, PATH, 64).unwrap();

@@ -624,8 +624,9 @@ impl PassthroughFunction {
         }
         self.bars.iter().enumerate().find_map(|(index, bar)| {
             let bar = bar.as_ref()?;
-            (bar.base != 0 && (bar.base..bar.base + bar.host.size).contains(&phys_addr))
-                .then(|| (index as u8, phys_addr - bar.base))
+            // A guest that sizes a 64-bit BAR with decoding on has it end at 2^64.
+            let offset = phys_addr.wrapping_sub(bar.base);
+            (bar.base != 0 && offset < bar.host.size).then_some((index as u8, offset))
         })
     }
 
@@ -971,6 +972,20 @@ mod tests {
         let mut messages = Vec::new();
         function.poll(&mut mem, &mut messages);
         messages
+    }
+
+    #[test]
+    fn a_64_bit_bar_sized_with_decoding_on_ends_at_the_top_of_the_address_space() {
+        let (mut function, _) = function();
+        enable(&mut function);
+        let assigned = bar_base(&mut function, 0);
+        for register in [CFG_BAR0, CFG_BAR0 + 4] {
+            function.config_write(register, 4, u32::MAX);
+        }
+        assert!(!function.decodes(assigned));
+        assert!(function.decodes(u64::MAX - BAR0_SIZE + 1));
+        assert!(function.decodes(u64::MAX));
+        assert!(!function.decodes(0));
     }
 
     #[test]

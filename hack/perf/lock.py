@@ -13,7 +13,7 @@ own. `quiet` is ended after --limit seconds, since everyone else is waiting for 
 Only times and cycles need `quiet`. Host instruction counts (ab.py --counters,
 hack/perf/jit/expansion.py) do not depend on how busy the machine is: run those as `work`.
 
-env: PERF_LOCK_DIR (default GIT_COMMON_DIR/perf-lock), WORK_SLOTS (default 4)."""
+env: PERF_LOCK_DIR (default GIT_COMMON_DIR/perf-lock), WORK_SLOTS (default half the CPUs)."""
 import argparse
 import fcntl
 import os
@@ -42,6 +42,13 @@ def hold(path, mode):
 
 
 def work_slot(directory, slots):
+    # One waiter at a time looks for a free slot, the rest queue in flock's order: when all of
+    # them polled, a newcomer could keep taking the slot a job had waited a quarter of an hour for.
+    with hold(os.path.join(directory, "queue"), fcntl.LOCK_EX):
+        return free_slot(directory, slots)
+
+
+def free_slot(directory, slots):
     while True:
         for index in range(slots):
             handle = open(os.path.join(directory, f"slot{index}"), "a")
@@ -72,9 +79,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=["work", "quiet"])
     parser.add_argument("--limit", type=int, default=900, help="seconds a quiet command may run")
-    parser.add_argument("command", nargs=argparse.REMAINDER)
-    args = parser.parse_args()
-    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    # Split by hand: argparse.REMAINDER would take a --limit after the mode for the command.
+    split = sys.argv.index("--") if "--" in sys.argv else len(sys.argv)
+    args = parser.parse_args(sys.argv[1:split])
+    command = sys.argv[split + 1:]
     if not command:
         parser.error("give a command after --")
     directory = lock_directory()
@@ -83,7 +91,7 @@ def main():
     # A quiet command holds the gate while it waits for the machine, so new work queues behind it.
     # Work takes its slot first: waiting for one while holding the gate would block quiet ones.
     if args.mode == "work":
-        held = [work_slot(directory, int(os.environ.get("WORK_SLOTS", "4")))]
+        held = [work_slot(directory, int(os.environ.get("WORK_SLOTS", max(4, (os.cpu_count() or 0) // 2))))]
         with hold(gate, fcntl.LOCK_SH):
             held.append(hold(machine, fcntl.LOCK_SH))
     else:

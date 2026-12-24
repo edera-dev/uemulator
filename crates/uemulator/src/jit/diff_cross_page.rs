@@ -4,6 +4,9 @@
 //! page still maps to the same host page. Each case runs a loop whose two halves are in different
 //! pages, warms it up so the links exist, then changes something under it (the mapping of the
 //! second page, its code) and compares the rest of the run with the interpreter's.
+//!
+//! WebAssembly has no such links. Its exits look in the jump targets (`wasm::JumpTargets`), which
+//! must notice the same changes.
 
 use crate::cpu::test_support::*;
 use crate::testkit::*;
@@ -88,6 +91,7 @@ fn run_loop(harness: &mut Harness, iterations: u64) -> u64 {
     entries
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn stats(harness: &Harness) -> crate::jit::JitStats {
     harness.cpu.jit.as_ref().unwrap().stats()
 }
@@ -97,6 +101,7 @@ fn assert_same(jitted: &Harness, interpreted: &Harness) {
     assert_eq!(jitted.snapshot(), interpreted.snapshot());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_loop_across_two_pages_runs_through_its_links_without_the_jump_cache() {
     let mut interpreted = rig(false).unwrap();
@@ -127,6 +132,7 @@ fn a_loop_across_two_pages_runs_through_its_links_without_the_jump_cache() {
 /// the target's address; the block already exists, and a vCPU that has translated nothing yet
 /// (another handle on the cache) finds it in the block map. The link it makes must name the host
 /// page the exit will compare with, which takes `Cpu::ram_base` from the cache, not the handle.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_vcpu_that_has_translated_nothing_links_a_waiting_exit_to_an_existing_block() {
     let Some(mut jitted) = rig(true) else {
@@ -229,6 +235,7 @@ fn writing_the_target_page_unlinks_the_cross_page_links_into_it() {
     for rig in [&mut interpreted, &mut jitted] {
         run_loop(&mut rig.harness, 20);
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let before = stats(&jitted.harness);
     for rig in [&mut interpreted, &mut jitted] {
         // What a guest store to the page does after writing it.
@@ -236,11 +243,163 @@ fn writing_the_target_page_unlinks_the_cross_page_links_into_it() {
         rig.harness.cpu.code_written((FRAME_B >> 12) as usize);
         rig.harness.cpu.block_exit_requested = false;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     assert!(stats(&jitted.harness).unlinked > before.unlinked);
     for rig in [&mut interpreted, &mut jitted] {
         run_loop(&mut rig.harness, 20);
     }
     assert_same(&jitted.harness, &interpreted.harness);
     assert_eq!(jitted.harness.cpu.gpr[RAX], 20 + 20 * 3);
+    #[cfg(not(target_arch = "wasm32"))]
     assert!(stats(&jitted.harness).cross_page_linked > before.cross_page_linked);
+    // The new block's own link is one of the two; the other is in the first page's block, which
+    // is still the old one and was only waiting for a block to lead to.
+    jitted.harness.cpu.jit.as_mut().unwrap().clear_jump_cache();
+    assert_eq!(run_loop(&mut jitted.harness, 1000), 1);
+}
+
+/// Compares runs of the code at `PAGE_A` and `PAGE_B` from a warm cache, stopped every `budget`
+/// instructions for every small budget, until both stop at `end`.
+fn check_stopped_everywhere(first: &[u8], second: &[u8], setup: impl Fn(&mut Harness), end: Stop) {
+    let load = |jit| {
+        let mut rig = rig(jit)?;
+        rig.harness.write(FRAME_A, first);
+        rig.harness.write(FRAME_B, second);
+        Some(rig.harness)
+    };
+    let start = |harness: &mut Harness| {
+        harness.cpu.halted = false;
+        harness.cpu.rip = PAGE_A;
+        harness.cpu.gpr = [0; 16];
+        harness.cpu.gpr[RSP] = STACK_TOP - 0x100;
+        setup(harness);
+    };
+    let Some(mut jitted) = load(true) else {
+        return;
+    };
+    let mut interpreted = load(false).unwrap();
+    const WARM_UPS: u32 = 3;
+    const BUDGETS: u64 = 24;
+    for _ in 0..WARM_UPS {
+        for harness in [&mut jitted, &mut interpreted] {
+            start(harness);
+            assert_eq!(harness.run(100_000), end);
+        }
+        assert_eq!(jitted.snapshot(), interpreted.snapshot());
+    }
+    for budget in 1..BUDGETS {
+        start(&mut jitted);
+        start(&mut interpreted);
+        loop {
+            let stop = jitted.run(budget);
+            while stop == Stop::Limit && interpreted.cpu.icount < jitted.cpu.icount {
+                assert_eq!(interpreted.run(1), Stop::Limit);
+            }
+            if stop != Stop::Limit {
+                assert_eq!(stop, end);
+                assert_eq!(interpreted.run(100_000), end);
+            }
+            assert_eq!(jitted.cpu.icount, interpreted.cpu.icount, "{budget}");
+            assert_eq!(jitted.snapshot(), interpreted.snapshot(), "{budget}");
+            if stop != Stop::Limit {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn calls_returns_and_side_exits_between_pages_stop_where_the_budget_ends() {
+    const CALL_REL32: u8 = 0xe8;
+    // l: call PAGE_B; add rbx, rax; dec r8; jnz l; hlt
+    let first = [
+        &[CALL_REL32][..],
+        &rel32(PAGE_A + 5, PAGE_B),
+        &[0x48, 0x01, 0xc3, 0x49, 0xff, 0xc8, 0x75, 0xf3, HLT],
+    ]
+    .concat();
+    // inc rax; test al, 1; jz e; push rax; pop rcx; ret; e: add rax, 2; ret
+    let second = [
+        0x48, 0xff, 0xc0, 0xa8, 0x01, 0x74, 0x03, 0x50, 0x59, 0xc3, 0x48, 0x83, 0xc0, 0x02, 0xc3,
+    ];
+    check_stopped_everywhere(
+        &first,
+        &second,
+        |harness| harness.cpu.gpr[R8] = 9,
+        Stop::Halted,
+    );
+}
+
+/// The block an exit leads to faults: at its own `rip`, with the count and flags of there.
+#[test]
+fn a_fault_after_an_exit_to_another_page_is_the_next_blocks() {
+    const VECTOR_PF: u8 = 14;
+    // add rsi, 8; jmp PAGE_B
+    let first = [
+        &[0x48, 0x83, 0xc6, 0x08, JMP_REL32][..],
+        &rel32(PAGE_A + 9, PAGE_B),
+    ]
+    .concat();
+    // add rax, [rsi]; jmp PAGE_A
+    let second = [
+        &[0x48, 0x03, 0x06, JMP_REL32][..],
+        &rel32(PAGE_B + 8, PAGE_A),
+    ]
+    .concat();
+    // The page above the stack's is not mapped.
+    check_stopped_everywhere(
+        &first,
+        &second,
+        |harness| harness.cpu.gpr[RSI] = STACK_TOP - 0x80,
+        Stop::Fault {
+            vector: VECTOR_PF,
+            error_code: Some(0),
+            software: false,
+        },
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
+mod jump_targets {
+    use super::*;
+    use crate::jit::wasm::LAST_GENERATION;
+
+    #[test]
+    fn a_loop_across_two_pages_runs_through_its_jump_targets_without_the_jump_cache() {
+        let mut interpreted = rig(false).unwrap();
+        let mut jitted = rig(true).unwrap();
+        run_loop(&mut interpreted.harness, 20);
+        run_loop(&mut jitted.harness, 20);
+        let jit = jitted.harness.cpu.jit.as_ref().unwrap();
+        jit.clear_jump_cache();
+        assert_eq!(run_loop(&mut jitted.harness, 1000), 1);
+        run_loop(&mut interpreted.harness, 1000);
+        assert_same(&jitted.harness, &interpreted.harness);
+    }
+
+    /// A stamp that comes round again must not find what was made under it the first time.
+    #[test]
+    fn the_jump_targets_go_when_the_generations_start_over() {
+        let mut interpreted = rig(false).unwrap();
+        let mut jitted = rig(true).unwrap();
+        for rig in [&mut interpreted, &mut jitted] {
+            // Right after the turn, so that the next one brings the same generation back.
+            rig.harness.cpu.jump_generation = LAST_GENERATION;
+            rig.harness.cpu.flush_tlb();
+            let first = rig.harness.cpu.jump_generation;
+            run_loop(&mut rig.harness, 20);
+            rig.tables.map_4k(
+                &mut rig.harness.cpu,
+                PAGE_B,
+                FRAME_B_OTHER,
+                PTE_PRESENT_WRITABLE_USER,
+            );
+            rig.harness.cpu.jump_generation = LAST_GENERATION;
+            rig.harness.cpu.invlpg(PAGE_B);
+            assert_eq!(rig.harness.cpu.jump_generation, first);
+            run_loop(&mut rig.harness, 20);
+        }
+        assert_same(&jitted.harness, &interpreted.harness);
+        assert_eq!(jitted.harness.cpu.gpr[RAX], 20 + 20 * 0x10);
+    }
 }

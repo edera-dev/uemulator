@@ -4,6 +4,8 @@ and prints a Markdown table of each row's median, with every build's ratio to th
 
     hack/perf/tcg/ab.py [--rounds 5] [--only a,b] [--counters] [--random-layout] [--json FILE] NAME=BINARY NAME=BINARY...
 
+A BINARY ending in .wasm is a uemulator_web.wasm, run under Node (hack/wasm/boot.mjs): --counters then
+counts all of Node, V8's compiler threads included.
 Rows, timing and result checks are run.py's. The order of the builds rotates every round, so a
 host that slows down over a run does not always slow the same build. The `range` columns are
 (max - min) over the value: a median ratio smaller than them is noise.

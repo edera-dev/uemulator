@@ -7,10 +7,11 @@
 #[cfg(freestanding)]
 use crate::prelude::*;
 use alloc::collections::BTreeSet;
+use core::ops::Range;
 
 use super::{BlockBackend, ImageStorage, io};
 
-const MAGIC: &[u8; 8] = b"UEMUDISK";
+pub(super) const MAGIC: &[u8; 8] = b"UEMUDISK";
 const VERSION: u32 = 1;
 const HEADER_BYTES: usize = 4096;
 
@@ -172,6 +173,42 @@ impl Entry {
             SubBlock::Unallocated
         }
     }
+}
+
+/// Part of a request whose bytes lie side by side where its sub-blocks' state says they are.
+struct Run {
+    state: SubBlock,
+    /// In the image file for data, else on the disk (which is where the base has it).
+    offset: u64,
+    /// In the request's buffer.
+    range: Range<usize>,
+}
+
+impl Run {
+    /// Extends `pending` by `next` if it continues it, else hands `next` back. The pieces of a
+    /// request come in order, so their ranges always continue each other for a read; a write
+    /// skips what it does not store.
+    fn join(pending: &mut Option<Run>, next: Run) -> Option<Run> {
+        match pending {
+            Some(run)
+                if run.state == next.state
+                    && run.range.end == next.range.start
+                    && run.offset + run.range.len() as u64 == next.offset =>
+            {
+                run.range.end = next.range.end;
+                None
+            }
+            _ => Some(next),
+        }
+    }
+}
+
+/// In blocks the compiler can vectorize; most data is told from zeros by the first one.
+fn all_zero(bytes: &[u8]) -> bool {
+    const BLOCK: usize = 256;
+    bytes
+        .chunks(BLOCK)
+        .all(|block| block.iter().fold(0, |seen, byte| seen | byte) == 0)
 }
 
 fn corrupt(message: impl Into<String>) -> io::Error {
@@ -610,12 +647,37 @@ impl Udisk {
         Ok(())
     }
 
-    /// Reads `buf.len()` bytes at `within` in `cluster`, one run of same-state sub-blocks at a
-    /// time.
-    fn read_cluster(&mut self, cluster: u64, within: usize, buf: &mut [u8]) -> io::Result<()> {
+    /// Reads what `run` describes into its part of the request's buffer.
+    fn read_run(&mut self, run: Option<Run>, buf: &mut [u8]) -> io::Result<()> {
+        let Some(run) = run else {
+            return Ok(());
+        };
+        let piece = &mut buf[run.range];
+        match run.state {
+            SubBlock::Data => self.storage.read_at(run.offset, piece),
+            SubBlock::Zero => {
+                piece.fill(0);
+                Ok(())
+            }
+            SubBlock::Unallocated => self.read_backing(run.offset, piece),
+        }
+    }
+
+    /// Adds the part `range` of a read request, `within` in `cluster`, to `pending`, reading what
+    /// it held when a piece does not continue it. A guest that wrote its disk front to back has
+    /// its clusters side by side in the file, and one read of a megabyte costs the host much less
+    /// than sixteen of a cluster.
+    fn read_cluster(
+        &mut self,
+        cluster: u64,
+        within: usize,
+        range: Range<usize>,
+        buf: &mut [u8],
+        pending: &mut Option<Run>,
+    ) -> io::Result<()> {
         let entry = self.entry(cluster)?;
         let sub_block = self.sub_block_bytes();
-        let end = within + buf.len();
+        let end = within + range.len();
         let mut position = within;
         while position < end {
             let state = entry.state(position / sub_block);
@@ -624,93 +686,101 @@ impl Udisk {
                 run_end += sub_block;
             }
             let run_end = run_end.min(end);
-            let piece = &mut buf[position - within..run_end - within];
-            match state {
-                SubBlock::Data => self.storage.read_at(
-                    (entry.data_cluster << self.cluster_shift) + position as u64,
-                    piece,
-                )?,
-                SubBlock::Zero => piece.fill(0),
-                SubBlock::Unallocated => {
-                    self.read_backing((cluster << self.cluster_shift) + position as u64, piece)?
-                }
+            let start = match state {
+                SubBlock::Data => entry.data_cluster,
+                SubBlock::Zero | SubBlock::Unallocated => cluster,
+            };
+            let next = Run {
+                state,
+                offset: (start << self.cluster_shift) + position as u64,
+                range: range.start + position - within..range.start + run_end - within,
+            };
+            if let Some(next) = Run::join(pending, next) {
+                self.read_run(pending.replace(next), buf)?;
             }
             position = run_end;
         }
         Ok(())
     }
 
-    /// Writes `data` at `within` in `cluster`. Sub-blocks that become data are written whole,
-    /// completed from what they read as before; all-zero sub-blocks that are not data yet are
-    /// not stored (spec, "Writing").
-    fn write_cluster(&mut self, cluster: u64, within: usize, data: &[u8]) -> io::Result<()> {
+    fn write_run(&mut self, run: Option<Run>, data: &[u8]) -> io::Result<()> {
+        let Some(run) = run else {
+            return Ok(());
+        };
+        self.data_unflushed = true;
+        self.storage.write_at(run.offset, &data[run.range])
+    }
+
+    /// Stores the part `range` of a write request at `within` in `cluster`, except for what it
+    /// leaves in `pending` for the next cluster to continue, and returns the cluster's new map
+    /// entry if it changes. Sub-blocks that become data are written whole, completed from what
+    /// they read as before; all-zero sub-blocks that are not data yet are not stored (spec,
+    /// "Writing").
+    fn write_cluster(
+        &mut self,
+        cluster: u64,
+        within: usize,
+        range: Range<usize>,
+        data: &[u8],
+        pending: &mut Option<Run>,
+    ) -> io::Result<Option<Entry>> {
         let mut entry = self.entry(cluster)?;
         let original = entry;
         let sub_block = self.sub_block_bytes();
-        let end = within + data.len();
-        let span_start = within / sub_block * sub_block;
-        let span_end = end.div_ceil(sub_block) * sub_block;
-        let mut buffer = vec![0u8; span_end - span_start];
-        buffer[within - span_start..end - span_start].copy_from_slice(data);
-        // Byte ranges within the cluster to store, merged when adjacent.
-        let mut writes: Vec<(usize, usize)> = Vec::new();
-        let mut scratch = Vec::new();
-        for index in span_start / sub_block..span_end / sub_block {
+        let end = within + range.len();
+        for index in within / sub_block..end.div_ceil(sub_block) {
             let (start, stop) = (index * sub_block, (index + 1) * sub_block);
             let (from, to) = (within.max(start), end.min(stop));
+            let piece = range.start + from - within..range.start + to - within;
             let bit = 1u16 << index;
-            let range = match entry.state(index) {
-                SubBlock::Data => (from, to),
-                state => {
-                    if state == SubBlock::Unallocated && (from, to) != (start, stop) {
-                        scratch.resize(sub_block, 0);
+            let state = entry.state(index);
+            let mut completed = None;
+            if state != SubBlock::Data {
+                if (from, to) != (start, stop) {
+                    let mut whole = vec![0u8; sub_block];
+                    if state == SubBlock::Unallocated {
                         self.read_backing(
                             (cluster << self.cluster_shift) + start as u64,
-                            &mut scratch,
+                            &mut whole,
                         )?;
-                        let local = &mut buffer[start - span_start..stop - span_start];
-                        local[..from - start].copy_from_slice(&scratch[..from - start]);
-                        local[to - start..].copy_from_slice(&scratch[to - start..]);
                     }
-                    if buffer[start - span_start..stop - span_start]
-                        .iter()
-                        .all(|byte| *byte == 0)
-                    {
-                        // Without a base, unallocated already reads as zeros.
-                        if self.backing.is_some() {
-                            entry.zero_mask |= bit;
-                        }
-                        continue;
-                    }
-                    entry.zero_mask &= !bit;
-                    entry.data_mask |= bit;
-                    (start, stop)
+                    whole[from - start..to - start].copy_from_slice(&data[piece.clone()]);
+                    completed = Some(whole);
                 }
+                if all_zero(completed.as_deref().unwrap_or(&data[piece.clone()])) {
+                    // Without a base, unallocated already reads as zeros.
+                    if self.backing.is_some() {
+                        entry.zero_mask |= bit;
+                    }
+                    continue;
+                }
+                entry.zero_mask &= !bit;
+                entry.data_mask |= bit;
+            }
+            if entry.data_cluster == 0 {
+                if self.next_cluster > ENTRY_CLUSTER_MASK {
+                    return Err(io::Error::other("udisk image is full"));
+                }
+                entry.data_cluster = self.next_cluster;
+                self.next_cluster += 1;
+            }
+            let base = entry.data_cluster << self.cluster_shift;
+            if let Some(whole) = completed {
+                self.write_run(pending.take(), data)?;
+                self.data_unflushed = true;
+                self.storage.write_at(base + start as u64, &whole)?;
+                continue;
+            }
+            let next = Run {
+                state: SubBlock::Data,
+                offset: base + from as u64,
+                range: piece,
             };
-            match writes.last_mut() {
-                Some(last) if last.1 == range.0 => last.1 = range.1,
-                _ => writes.push(range),
+            if let Some(next) = Run::join(pending, next) {
+                self.write_run(pending.replace(next), data)?;
             }
         }
-        if !writes.is_empty() && entry.data_cluster == 0 {
-            if self.next_cluster > ENTRY_CLUSTER_MASK {
-                return Err(io::Error::other("udisk image is full"));
-            }
-            entry.data_cluster = self.next_cluster;
-            self.next_cluster += 1;
-        }
-        let base = entry.data_cluster << self.cluster_shift;
-        for (from, to) in writes {
-            self.data_unflushed = true;
-            self.storage.write_at(
-                base + from as u64,
-                &buffer[from - span_start..to - span_start],
-            )?;
-        }
-        if entry != original {
-            self.set_entry(cluster, entry)?;
-        }
-        Ok(())
+        Ok((entry != original).then_some(entry))
     }
 
     /// Calls `body(cluster, offset within it, byte range of the request)` for each cluster the
@@ -719,7 +789,7 @@ impl Udisk {
         &mut self,
         offset: u64,
         length: usize,
-        mut body: impl FnMut(&mut Self, u64, usize, core::ops::Range<usize>) -> io::Result<()>,
+        mut body: impl FnMut(&mut Self, u64, usize, Range<usize>) -> io::Result<()>,
     ) -> io::Result<()> {
         super::checked_range(self.info.virtual_size, offset, length)?;
         let mut done = 0;
@@ -764,28 +834,44 @@ impl BlockBackend for Udisk {
         self.info.virtual_size
     }
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut pending = None;
         self.for_each_cluster(offset, buf.len(), |disk, cluster, within, range| {
-            disk.read_cluster(cluster, within, &mut buf[range])
-        })
+            disk.read_cluster(cluster, within, range, buf, &mut pending)
+        })?;
+        self.read_run(pending, buf)
     }
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         if self.storage.read_only() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        let mut pending = None;
+        // The map learns of new sub-blocks once all their data is stored: a request that fails
+        // half way must not leave entries for data that never reached the file.
+        let mut changed = Vec::new();
         self.for_each_cluster(offset, data.len(), |disk, cluster, within, range| {
-            disk.write_cluster(cluster, within, &data[range])
-        })
+            let entry = disk.write_cluster(cluster, within, range, data, &mut pending)?;
+            changed.extend(entry.map(|entry| (cluster, entry)));
+            Ok(())
+        })?;
+        self.write_run(pending, data)?;
+        for (cluster, entry) in changed {
+            self.set_entry(cluster, entry)?;
+        }
+        Ok(())
     }
-    /// Data first, then the map (spec, "Writing", rule 3).
+    /// Data first, then the map (spec, "Writing", rule 3). The data needs no flush of its own when
+    /// the map follows: the one at the end makes both durable, and the barrier keeps the map from
+    /// getting there first.
     fn flush(&mut self) -> io::Result<()> {
         if self.storage.read_only() {
             return Ok(());
         }
-        self.storage.flush()?;
-        self.data_unflushed = false;
         if self.dirty.is_empty() {
+            self.storage.flush()?;
+            self.data_unflushed = false;
             return Ok(());
         }
+        self.storage.write_barrier()?;
         let dirty: Vec<u64> = self.dirty.iter().copied().collect();
         for page in dirty {
             let bytes: Vec<u8> = self.pages[page as usize]
@@ -800,6 +886,7 @@ impl BlockBackend for Udisk {
             )?;
         }
         self.storage.flush()?;
+        self.data_unflushed = false;
         self.dirty.clear();
         Ok(())
     }

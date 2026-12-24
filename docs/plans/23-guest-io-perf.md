@@ -1,6 +1,6 @@
 # Guest-visible performance: syscalls, memory, disk, network
 
-**Status:** implemented: two rounds of measurements and fixes, a third that checks the move of usernet's protocol code into the library, a fourth with scaled TCP windows, a fifth on the kernel's entry and exit instructions, and a sixth for disk I/O with several vCPUs; "What bounds the rest, and what is left" lists the open items.
+**Status:** implemented: two rounds of measurements and fixes, a third that checks the move of usernet's protocol code into the library, a fourth with scaled TCP windows, a fifth on the kernel's entry and exit instructions, a sixth for disk I/O with several vCPUs, and a seventh for NVMe, SATA, udisk images, the serial console and idle guests; "What bounds the rest, and what is left" lists the open items.
 
 Round 1 (2026-10-31). Measured from inside an Alpine guest (`quick create perf-test --install alpine`, installed to disk, logs in as root by itself) with the tools in `hack/perf/guest/`:
 
@@ -56,7 +56,7 @@ The serial-console boot of the same kernel (`hack/perf/unpack.sh` with the `perf
 - **Network round trips were timer-bound.** A frame from the host waited for whoever ran the devices to wake up on its own: the halted vCPU slept in 2 ms `thread::sleep` slices (one vCPU) or the device thread in 1 ms parks (threads). The usernet worker looked at its host sockets only when a guest frame arrived or its 2 ms wait ran out. A round trip was about 4.3 ms, and with no TCP window scaling 64 KiB per round trip capped bulk transfers near 64 MB/s. Now `NetHandle::send_frame` unparks the thread that runs the devices (installed in `Vcpu::run_once`; the idle wait parks instead of sleeping), and usernet waits in `poll(2)` on its sockets plus a socket pair that guest frames (`NetHandle::on_guest_frame`, written only while the worker waits) and finished connects write to. Without `poll(2)` (Windows) the old timed loop stays.
 - **The kernel's syscall path was cut into tiny blocks.** `ends_block` ended a block after `cli` and after every group-7 instruction, so `swapgs`, `clac`, `stac` and `rdtscp` each cost a trip through the run loop and a block lookup. They now continue the block: the GS base is read from `Cpu` on every access, the soft TLB never caches a supervisor access to a user page while SMAP is on, so AC is checked afresh, and interrupts are only taken between blocks, so `cli` changes nothing for the rest of the block. `sti` still ends one (its shadow). `push imm8/imm32` (four per syscall entry), `swapgs`, `clac`, `stac` and `cli` are lowered inline on aarch64 and x86_64 at CPL 0, with the interpreter as the out-of-line fallback that raises the fault elsewhere; `push imm` is also lowered on WebAssembly.
 - **`rep stos` of 2, 4 or 8 bytes filled element by element**, and musl's `memset` is `rep stosq`. A fill of identical bytes (memset's widened byte) is now one host `memset`; any other pattern is written once and doubled with `memcpy`.
-- **A bulk `rep` slice counts 32K instructions, so the devices were ticked every 32 KiB of copying** (and every 4096 instructions otherwise), about a tenth of the time in the memory benchmarks. On the realtime clock `service_events` now ticks at most once per `MIN_DEVICE_TICK_NS` (20 us); the virtual clock is unchanged, so `--verify` and time-sharing determinism are not affected.
+- **A bulk `rep` slice counts 32K instructions, so the devices were ticked every 32 KiB of copying** (and every 4096 instructions otherwise), about a tenth of the time in the memory benchmarks. On the realtime clock `service_events` now ticks at most once per `MIN_DEVICE_TICK_NS` (20 us), and a machine with one vCPU runs up to `MAX_EVENT_INTERVAL` (32K) instructions between looks at the clock (`Cpu::instructions_until_tick`); the virtual clock is unchanged, so `--verify` and time-sharing determinism are not affected.
 - **virtio-blk zeroed a fresh buffer for every read and copied every write, header included, into a new one.** It keeps one scratch buffer and reads write data past the header (`Chain::read_from`).
 
 ## Round 2: virtio-net offloads (2026-10-31)
@@ -180,10 +180,94 @@ So the busy host overstated the gain with four vCPUs (three threads per request 
 
 Looked at and left:
 
-- With four readers about half of the vCPU threads' time goes to yielding for the device lock (`sample`: 48% in `swtch_pri`, 5 to 7% in `pread`). The lock is held across the `pread`; running reads outside it is the next step for parallel I/O.
+- With four readers about half of the vCPU threads' time goes to yielding for the device lock (`sample`: 48% in `swtch_pri`, 5 to 7% in `pread`). The lock is held across the `pread`; round 7 runs reads outside it.
 - `fault`, `fork` and `exec` in parallel scale badly, and their yields come from the guest's `pause`: it contends for its own kernel locks (lruvec, zone, run queue). Parallel `exec` also shows 5 to 8% parked in the JIT cache's mutex, which `Jit::lookup` takes at every jump-cache miss.
 - Misaligned accesses that cross 16 bytes cost about 3.4 times as much per thread with several vCPUs as with one, because ordered memory sends them through the slow path (aarch64).
-- NVMe disks got the same flush worker and quiet doorbell, checked by unit tests only: the benchmark guest has no NVMe driver.
+- NVMe disks got the same flush worker and quiet doorbell, checked by unit tests only: the benchmark guest has no NVMe driver (round 7's has).
+
+## Round 7: NVMe, SATA, udisk images, the serial console and idle guests (2026-12-23)
+
+`hack/perf/guest/disk.py` boots a small Alpine kernel with the modules of all three controllers and runs `ubench blockdev` on the bare device, per bus and image format, interleaving binaries. It also reads the host's side of each run from the kernel (`hack/perf/hostcounters.py`): CPU time, instructions and wake-ups. `--idle SECONDS` and `--serial KIB` measure a sleeping guest and one that writes to its serial console.
+
+What changed:
+
+- **One host read or write per contiguous run.** A udisk image served every 64 KiB cluster with a `pread` or `pwrite` of its own, and copied what it wrote into a zeroed buffer first. Clusters that lie side by side in the file, as those of a disk written front to back do, are now one call (`Run` in `disk/udisk.rs`), straight from the request's buffer. The map learns of new sub-blocks after all of a request's data is stored.
+- **One drive flush per guest flush.** A flush with new map pages flushed the drive twice, once to put the data before the map and once for the map. Only the order matters in the middle, so it is a write barrier now (`ImageStorage::write_barrier`, `F_BARRIERFSYNC` on macOS; a full sync elsewhere), and the one flush at the end makes both durable before the guest hears of it. A flush of a file that has not been written since its last successful sync does nothing.
+- **SATA** moved 64 KiB at a time through a buffer allocated per command: up to 1 MiB now, through a kept one. Its flush runs on the disk's worker like the others', and its registers do not wake the device thread.
+- **NVMe** read PRP lists an entry at a time, copied each 4 KiB page on its own and zeroed its buffer when requests grew: a page of entries per read, adjacent pages joined, no zeroing.
+- **The CLI wrote the serial console a byte at a time**, a `write(2)` per character on the vCPU under the device lock. A thread writes it now (`console_writer.rs`), gathering for 1 ms after each write; a terminal that is too slow holds the guest back once 1 MiB waits.
+- **An idle guest woke the host 500 (one vCPU) or 1000 times a second** to look for console input and the stop flag. Both wake the sleeper now ("The device thread" in plan 22), which looks up every 10 ms.
+- **The boot framebuffer's scan** compares rows in place instead of copying each out first.
+
+- **Reads and writes leave the device lock** while they are slow (virtio and NVMe): the vCPU that rang the doorbell runs them between two holds of it (`dev/disk_port.rs`, and plan 22). The numbers are under "The device lock across a read" below.
+
+Timed on a quiet machine, medians of three rounds, before the last item (`disk.py`, one vCPU):
+
+| | base | new | |
+|---|---:|---:|---:|
+| udisk, first write 1 MiB, MB/s: virtio / NVMe / SATA | 3530 / 3577 / 4068 | 5841 / 5930 / 5636 | 1.65x / 1.66x / 1.39x |
+| udisk, overwrite 1 MiB | 4503 / 4458 / 5009 | 7320 / 7380 / 6814 | 1.63x / 1.66x / 1.36x |
+| udisk, writing zeros 1 MiB | 2520 / 2506 / 2583 | 11570 / 11401 / 10644 | 4.6x / 4.5x / 4.1x |
+| udisk, fsync after a new block, per second | 144 / 145 / 144 | 249 / 248 / 248 | 1.7x |
+| udisk, random read 4 KiB, IOPS | 109065 / 113693 / 84298 | 110290 / 115406 / 94293 | 1.01x / 1.02x / 1.12x |
+| udisk, host CPU of the whole run, ms | 1301 / 1276 / 1490 | 1129 / 1097 / 1249 | 0.87x / 0.86x / 0.84x |
+| raw, SATA: first write / random read / host CPU | 5037 / 84766 / 1407 | 6008 / 93992 / 1293 | 1.19x / 1.11x / 0.92x |
+| 1 MiB to the serial console: wall ms, CPU ms | 780, 753 | 288, 288 | 0.37x, 0.38x |
+| 10 s idle, one vCPU: CPU ms, wake-ups | 93, 4198 | 75, 1520 | 0.81x, 0.36x |
+| 10 s idle, four vCPUs | 162, 9786 | 145, 3581 | 0.90x, 0.37x |
+
+Raw images on virtio and NVMe, sequential reads and fsync after an overwrite are within 6% either way.
+
+### The device lock across a read
+
+`disk.py --shared 4096 -- --cpus 4` has two vCPUs read random 4 KiB blocks and two compute. A build that timed `DevHandle::lock` (not kept) gave each vCPU's share of time spent waiting for the lock, on a machine busy with other work, so the times are rough; the difference is not. "Uncached" is the disk file opened with `F_NOCACHE`: each read goes to the SSD, about 80 us.
+
+| | cached: before | after | uncached: before | after |
+|---|---:|---:|---:|---:|
+| virtio, a computing vCPU waits | 7.9% | 0.3% | 17% | 0.06% |
+| virtio, a reading vCPU waits | 33% | 3.9% | 47% | 0.01% |
+| NVMe, a computing vCPU waits | 21% | 0.3% | 82% | 0.06% |
+| NVMe, a reading vCPU waits | 45% | 3.9% | 49% | 0.01% |
+
+A computing vCPU takes the lock about 5000 times a second for its timer. The lock is not fair, so one that waited behind an uncached read often lost the next race too: NVMe's mean wait was 1.1 ms, a dozen reads. Reads of one disk still go one at a time (its mutex), so uncached reads per second did not rise.
+
+Those counts are of the first version, which took every read and write out of the lock. On a quiet machine it did nothing for a disk the host has cached, and cost a little (medians of three rounds):
+
+| cached, raw | in place | off the lock | |
+|---|---:|---:|---:|
+| two vCPUs reading beside two computing, IOPS: virtio / NVMe | 254714 / 274939 | 257623 / 270551 | 1.01x / 0.98x |
+| the computing ones, million loops per second | 2015 / 2016 | 2022 / 2017 | 1.00x / 1.00x |
+| `blockdev`, four vCPUs, random read 4 KiB | 206821 / 244267 | 208090 / 229740 | 1.01x / 0.94x |
+| the same, random write 4 KiB | 164777 / 176898 | 158586 / 170478 | 0.96x / 0.96x |
+| `blockdev`, one vCPU | | | 0.99-1.03x |
+
+So a request leaves the lock only while the disk's recent ones were slow (`SLOW_REQUEST`, 10 us).
+
+On a quiet machine (medians, raw images; "every request" is the first version, "while slow" the one kept). `disk.py --shared` also has the computing vCPUs time a 1 ms timer, "lateness" below:
+
+| uncached, two vCPUs reading beside two computing, three rounds | in place | every request | while slow | kept against in place |
+|---|---:|---:|---:|---:|
+| virtio: 4 KiB reads per second | 13427 | 14463 | 14471 | 1.08x |
+| virtio: computing, million loops per second | 1704 | 2008 | 2010 | 1.18x |
+| virtio: a timer's lateness, mean us / max us | 108.5 / 1266 | 6.8 / 795 | 5.7 / 775 | |
+| virtio: host CPU, ms | 18369 | 13528 | 13536 | 0.74x |
+| NVMe: 4 KiB reads per second | 13536 | 14678 | 14625 | 1.08x |
+| NVMe: computing, million loops per second | 1691 | 2016 | 2016 | 1.19x |
+| NVMe: a timer's lateness, mean us / max us | 103.3 / 1242 | 5.9 / 908 | 5.3 / 803 | |
+| NVMe: host CPU, ms | 18293 | 13449 | 13449 | 0.74x |
+
+| cached, `blockdev`, four vCPUs, four rounds | in place | every request | while slow | kept against in place |
+|---|---:|---:|---:|---:|
+| virtio: random 4 KiB reads per second | 208821 | 204171 | 210899 | 1.01x |
+| virtio: random 4 KiB writes per second | 159565 | 155403 | 157866 | 0.99x |
+| NVMe: random 4 KiB reads per second | 234674 | 219770 | 234464 | 1.00x |
+| NVMe: random 4 KiB writes per second | 172520 | 167359 | 169210 | 0.98x |
+
+The cached rows' ranges overlap between "in place" and "while slow"; sequential transfers were 0.97-1.16x with ranges wider than that.
+
+What leaving the lock changes for the guest, all of it allowed: a flush does not wait for a write that has not completed yet, because it covers those that had when it was submitted (virtio 1.2, 5.2.6.2, and NVMe's Flush; QEMU does the same), and two disks on one raw file, which the CLI refuses (`ImageFile::claim`) but `Disk::open` does not, now reach it at the same time. A disk error, or a panic in an embedder's disk, is the status of that one request.
+
+Looked at and left: NVMe on a raw image already cost what virtio does (the PRP change does not show in its count). SATA has INTx only and no NCQ, so it stays a little behind. IDE flushes in place.
 
 ## What bounds the rest, and what is left
 

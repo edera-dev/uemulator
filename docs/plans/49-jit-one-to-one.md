@@ -13,7 +13,7 @@ Host instructions per guest instruction, counted where blocks execute. It does n
 | `hack/perf/jit/expansion.py --binary UEMU --only ROW` | expansion of one plan-45 row by role and by guest form, hot blocks with guest and host code side by side; `--save`, `--load`, `--against` compare two builds | no |
 | `hack/perf/tcg/ab.py --counters` | seconds, host instructions and cycles of whole rows, builds interleaved | instructions no; time and cycles yes |
 
-`expansion.py` needs a build with `--features jit-profile` (`cargo build --release -p uemulator-cli --features jit-profile`), whose blocks count their executions; it subtracts a run of `bench.only=none`, the boot. `jit/profile.rs` has the roles. `a64.rs` attributes each emitted word to the innermost role; code that no role wraps counts as compute, which includes flag handling on live flags and the vector gates.
+`expansion.py` needs a build with `--features jit-profile` (`cargo build --release -p uemulator-cli --features jit-profile`), whose blocks count their executions; it subtracts a run of `bench.only=none`, the boot. `jit/profile.rs` has the roles. `a64.rs` attributes each emitted word to the innermost role; code that no role wraps counts as compute, which includes flag handling on live flags and the vector gates. It works on the x86-64 and WebAssembly JITs too (`06-jit.md`, "Counting what generated code costs").
 
 Comparing two copies of one binary with `ab.py` gave medians up to 5% apart over six rounds, lowest cycles 1–3% apart and lowest instructions 0.03% apart. So: report the lowest round, use at least six, and do not believe a time difference under 3%.
 
@@ -21,7 +21,7 @@ Comparing two copies of one binary with `ab.py` gave medians up to 5% apart over
 
 `hack/perf/lock.py` keeps measurements and builds from disturbing each other, across all worktrees of the repository (the lock files are in the common git directory):
 
-- `lock.py work -- CMD` for builds, tests and instruction counts. A few run at once.
+- `lock.py work -- CMD` for builds, tests and instruction counts. Half as many run at once as there are CPUs, first come, first served.
 - `lock.py quiet -- CMD` for anything timed. It waits for running work to finish, holds new work back, waits for the load to settle, and runs alone. Keep it short: everyone waits.
 
 Nothing timed outside `lock.py quiet` is evidence.

@@ -427,6 +427,10 @@ fn open_disk(path: &str, read_only: bool) -> Result<Disk, Error> {
 fn open_backend(path: &str, read_only: bool) -> Result<Box<dyn BlockBackend>, Error> {
     let failed = |what: String| Error::BadConfig(format!("{path}: {what}"));
     let mut file = ImageFile::open(path, read_only).map_err(|e| failed(e.to_string()))?;
+    // Two writers of one udisk image overwrite each other's clusters.
+    if !read_only && !file.claim() {
+        return Err(failed("another running machine is using it".into()));
+    }
     let backend: Box<dyn BlockBackend> =
         match Udisk::probe(&mut file).map_err(|e| failed(e.to_string()))? {
             Some(info) if info.backing.is_some() => {
@@ -1327,6 +1331,47 @@ mod tests {
             unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
         );
         unsafe { ua_destroy(machine) };
+    }
+
+    #[test]
+    fn a_writable_disk_belongs_to_one_machine_until_it_is_destroyed() {
+        let kernel = halting_kernel();
+        let file =
+            std::env::temp_dir().join(format!("uemulator-apple-claim-{}.img", std::process::id()));
+        std::fs::write(&file, vec![0u8; 1 << 20]).unwrap();
+        let path = CString::new(file.to_str().unwrap()).unwrap();
+        let disks = [DiskConfig {
+            path: path.as_ptr(),
+            read_only: 0,
+        }];
+        let mut config = config(&kernel);
+        config.disks = disks.as_ptr();
+        config.disk_count = disks.len();
+        let create = || {
+            let mut error = [0 as c_char; 256];
+            let machine = unsafe {
+                ua_create(
+                    &config,
+                    ignore_output,
+                    ignore_exit,
+                    std::ptr::null_mut(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            let error = unsafe { CStr::from_ptr(error.as_ptr()) };
+            (machine, error.to_string_lossy().into_owned())
+        };
+        let (first, error) = create();
+        assert!(!first.is_null(), "{error}");
+        let (second, error) = create();
+        assert!(second.is_null());
+        assert!(error.contains("another running machine"), "{error}");
+        unsafe { ua_destroy(first) };
+        let (third, error) = create();
+        assert!(!third.is_null(), "{error}");
+        unsafe { ua_destroy(third) };
+        std::fs::remove_file(&file).unwrap();
     }
 
     extern "C" fn count_packets(context: *mut c_void, _: *const u8, _: usize) {

@@ -18,6 +18,8 @@ const LINEAR_MASK_32: u64 = 0xffff_ffff;
 const INC_REG32_FIRST: u16 = 0x40;
 const DEC_REG32_FIRST: u16 = 0x48;
 const DEC_REG32_LAST: u16 = 0x4f;
+#[cfg(target_arch = "wasm32")]
+const CALL_REL32: u16 = 0xe8;
 /// Group 5 (`ff`): /0 inc, /1 dec.
 const GROUP5: u16 = 0xff;
 const MODRM_MOD_REGISTER: u8 = 3;
@@ -56,7 +58,7 @@ const JMP_REL8: u16 = 0xeb;
 
 /// A direct branch the generators lower inline, whose target can become an internal edge of a
 /// region (`RegionPlan`): jcc, jrcxz and jmp rel.
-fn is_direct_branch(insn: &Insn) -> bool {
+pub(super) fn is_direct_branch(insn: &Insn) -> bool {
     (helpers::is_conditional_branch(insn) || matches!(insn.op, JMP_REL32 | JMP_REL8))
         && helpers::inlinable_in_mode(insn)
 }
@@ -130,12 +132,44 @@ pub(super) struct RegionPlan {
     pub(super) falls_into: Vec<bool>,
 }
 
+/// The most memory one list of a `Jit` handle's scratch keeps from one block to the next. The lists
+/// of nearly every block fit; one that is longer costs the next block an allocation, and no block
+/// can leave the handle holding its memory for good.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) const KEPT_LIST_BYTES: usize = 64 << 10;
+
+/// `list` without its elements, to be filled again for the next block.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn emptied<T>(mut list: Vec<T>) -> Vec<T> {
+    if list.capacity() * size_of::<T>() > KEPT_LIST_BYTES {
+        return Vec::new();
+    }
+    list.clear();
+    list
+}
+
 impl RegionPlan {
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub(super) fn of(insns: &[Insn], rips: &[u64]) -> RegionPlan {
+        let mut plan = RegionPlan::default();
+        plan.set(insns, rips);
+        plan
+    }
+
+    /// Replaces the plan of another block, in its lists.
+    pub(super) fn set(&mut self, insns: &[Insn], rips: &[u64]) {
         let count = insns.len();
-        let mut targets = vec![None; count];
-        let mut joins = vec![false; count];
-        let mut falls_into = vec![false; count];
+        let RegionPlan {
+            targets,
+            joins,
+            falls_into,
+        } = self;
+        targets.clear();
+        targets.resize(count, None);
+        for list in [&mut *joins, &mut *falls_into] {
+            list.clear();
+            list.resize(count, false);
+        }
         for index in 0..count {
             let insn = &insns[index];
             if is_direct_branch(insn) {
@@ -164,11 +198,6 @@ impl RegionPlan {
                 joins[index] = true;
             }
         }
-        RegionPlan {
-            targets,
-            joins,
-            falls_into,
-        }
     }
 
     /// Whether the instruction at `index` is an internal `jmp` to the instruction right after
@@ -186,6 +215,7 @@ pub(super) fn next_rip(insns: &[Insn], rips: &[u64], index: usize) -> u64 {
 }
 
 /// The guest instructions of one block, decoded and not yet compiled.
+#[derive(Default)]
 pub(super) struct Decoded {
     pub(super) insns: Vec<Insn>,
     /// Offset in the block's page of each entry in `insns`: the code works in offsets from the
@@ -201,6 +231,59 @@ pub(super) struct Decoded {
     pub(super) second_page: u64,
     /// Physical page numbers the bytes came from.
     pub(super) pages: Vec<u64>,
+    /// Page offsets later in the page that a decoded forward branch goes to.
+    forward_targets: Vec<u64>,
+}
+
+/// Which of the page offsets a block goes on at start with code that replaces every arithmetic flag
+/// before anything can look at one or leave the block (`helpers::flags_dead_before`): on the way
+/// there the flags need not be stored. The caller has marked the page as code and checks, as for
+/// the block's own bytes, that nothing has written it since.
+///
+/// The generated code relies on bytes that are not the block's own. That holds only as long as a
+/// store anywhere in the page drops the block (`wasm::Jit::write_misses_code`); the native cache
+/// keeps blocks over stores beside them and may not use this.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn flag_dead_exits(
+    cpu: &Cpu,
+    decoded: &Decoded,
+    phys_addr: u64,
+    mode: CodeMode,
+) -> Vec<u64> {
+    // A move or two before a compare is common; more is not worth decoding for.
+    const MAX_LOOKAHEAD: usize = 4;
+    const _: () = assert!(MAX_LOOKAHEAD <= MAX_INSNS);
+    let page = phys_addr & !PAGE_MASK;
+    let starts_with_dead_flags = |target: u64| {
+        let mut insns: Vec<Insn> = Vec::with_capacity(MAX_LOOKAHEAD);
+        let mut offset = target;
+        while insns.len() < MAX_LOOKAHEAD && offset < PAGE_SIZE {
+            let start = (page + offset) as usize;
+            let window = ((PAGE_SIZE - offset) as usize).min(MAX_INSN_LEN);
+            let Ok(insn) = decode::decode_in_mode(&cpu.ram[start..start + window], mode) else {
+                return false;
+            };
+            offset += insn.len as u64;
+            insns.push(insn);
+            if helpers::flags_dead_before(&insns) {
+                return true;
+            }
+        }
+        false
+    };
+    let branches = decoded
+        .insns
+        .iter()
+        .zip(&decoded.insn_rips)
+        .filter(|(insn, _)| {
+            is_direct_branch(insn) || (insn.op == CALL_REL32 && helpers::inlinable_in_mode(insn))
+        })
+        .map(|(insn, &rip)| branch_target(insn, rip));
+    let mut exits: Vec<u64> = branches.chain([decoded.end_rip]).collect();
+    exits.sort_unstable();
+    exits.dedup();
+    exits.retain(|&target| target < PAGE_SIZE && starts_with_dead_flags(target));
+    exits
 }
 
 /// Reads the instructions of one block from guest RAM. Takes no lock.
@@ -233,21 +316,33 @@ pub(super) struct Decoded {
 ///
 /// `mode` is the decoding mode of the block's JIT mode (`JitMode::code_mode`): the same bytes
 /// decode to different instructions in 32-bit code.
+///
+/// `decoded` may hold another block, whose lists are used again. After an error it holds nothing of use.
 pub(super) fn decode_block(
     cpu: &mut Cpu,
     rip: u64,
     phys_addr: u64,
     mode: CodeMode,
-) -> Result<Decoded, Exception> {
+    decoded: &mut Decoded,
+) -> Result<(), Exception> {
     let bytes_left_in_page = (PAGE_SIZE - (phys_addr & PAGE_MASK)) as usize;
-    let mut insns: Vec<Insn> = Vec::new();
-    let mut insn_rips: Vec<u64> = Vec::new();
+    let Decoded {
+        insns,
+        insn_rips,
+        pages,
+        forward_targets,
+        ..
+    } = decoded;
+    insns.clear();
+    insn_rips.clear();
+    pages.clear();
+    forward_targets.clear();
+    insns.reserve(MAX_INSNS);
+    insn_rips.reserve(MAX_INSNS);
     let entry_rip = rip & PAGE_MASK;
     let mut offset = 0usize;
     let mut crosses_page = false;
     let mut end_rip = entry_rip;
-    // Page offsets later in the page that a decoded forward branch goes to.
-    let mut forward_targets: Vec<u64> = Vec::new();
     while insns.len() < MAX_INSNS {
         let window = (bytes_left_in_page - offset).min(MAX_INSN_LEN);
         if window == 0 {
@@ -323,7 +418,7 @@ pub(super) fn decode_block(
     // and either pushes an instruction, returns, or takes the first-instruction `Truncated`
     // arm, so a block is never empty. An empty one would compile to "jump to `rip`" and spin.
     debug_assert!(!insns.is_empty());
-    let mut pages = vec![phys_addr >> PAGE_SHIFT];
+    pages.push(phys_addr >> PAGE_SHIFT);
     let mut second_page = NO_SECOND_PAGE;
     if crosses_page {
         let mut next_page = (rip & !PAGE_MASK).wrapping_add(PAGE_SIZE);
@@ -335,14 +430,10 @@ pub(super) fn decode_block(
         pages.push(next_page_phys >> PAGE_SHIFT);
         second_page = next_page_phys & !PAGE_MASK;
     }
-    Ok(Decoded {
-        insns,
-        insn_rips,
-        end_rip,
-        crosses_page,
-        second_page,
-        pages,
-    })
+    decoded.end_rip = end_rip;
+    decoded.crosses_page = crosses_page;
+    decoded.second_page = second_page;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -354,12 +445,27 @@ mod tests {
     /// relative to the first one, and its region plan.
     fn region_of(code: &[u8]) -> (Vec<u64>, RegionPlan) {
         let mut cpu = Harness::new(code).cpu;
-        let decoded =
-            decode_block(&mut cpu, CODE_BASE, CODE_BASE, CodeMode::Long64).expect("decodes");
+        let mut decoded = Decoded::default();
+        decode_block(
+            &mut cpu,
+            CODE_BASE,
+            CODE_BASE,
+            CodeMode::Long64,
+            &mut decoded,
+        )
+        .expect("decodes");
         let start = decoded.insn_rips[0];
         let plan = RegionPlan::of(&decoded.insns, &decoded.insn_rips);
         let offsets = decoded.insn_rips.iter().map(|rip| rip - start).collect();
         (offsets, plan)
+    }
+
+    #[test]
+    fn a_list_keeps_its_memory_only_up_to_the_cap() {
+        let list = emptied(vec![1u8; KEPT_LIST_BYTES]);
+        assert!(list.is_empty() && list.capacity() == KEPT_LIST_BYTES);
+        let list = emptied(vec![1u8; KEPT_LIST_BYTES + 1]);
+        assert_eq!(list.capacity(), 0);
     }
 
     #[test]

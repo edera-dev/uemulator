@@ -11,6 +11,43 @@ pub(crate) enum AccessKind {
     Read,
     Write,
     Exec,
+    /// Only for `Cpu::walk`, from `shadow_stack_translate`: a read in the guest's tables, whose
+    /// shadow-stack pages are read-only, and a write in the nested ones.
+    ShadowStackStore,
+}
+
+impl AccessKind {
+    /// The kind of the final nested translation of an access, made for a `user` access, whose
+    /// guest leaf has `flags`. A shadow-stack store to anything but a shadow-stack page of its
+    /// privilege is the guest's #PF, which `shadow_stack_translate` raises after the walk: the
+    /// nested tables must not see that store.
+    fn in_nested_leaf(self, flags: TlbFlags, user: bool) -> AccessKind {
+        if self != AccessKind::ShadowStackStore {
+            self
+        } else if flags & TLB_FLAG_SHADOW_STACK != 0 && (flags & TLB_FLAG_USER != 0) == user {
+            AccessKind::Write
+        } else {
+            AccessKind::Read
+        }
+    }
+}
+
+/// On whose behalf memory is accessed: what a walk checks a page's permissions against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Accessor {
+    User,
+    /// An instruction at CPL 0 to 2.
+    Supervisor,
+    /// The processor itself, whatever the CPL: descriptor tables, the TSS, the frame of an event
+    /// that leaves ring 3. EFLAGS.AC does not lift SMAP for it (SDM vol. 3, 4.6.1, "implicit
+    /// supervisor-mode accesses"; APM vol. 2, 5.6.6), or ring 3 would with its own AC.
+    Processor,
+}
+
+impl Accessor {
+    fn is_user(self) -> bool {
+        self == Accessor::User
+    }
 }
 
 /// Which page-table format the MMU walks, from CR0.PG, CR4.PAE and EFER.LMA.
@@ -144,11 +181,28 @@ pub(crate) fn tlb_slot(linear: u64, user: bool) -> usize {
         | ((linear >> PAGE_SHIFT) as usize & (TLB_ENTRIES_PER_MODE - 1))
 }
 
-/// Where a slot's data entry is in `Cpu::tlb`: the user half starts after the supervisor's data
-/// and exec entries.
+/// Where a slot's data entry is in `Cpu::tlb`: the user half starts after the whole supervisor's.
 #[inline]
 pub(crate) fn tlb_data_index(slot: usize) -> usize {
-    slot + (slot & !(TLB_ENTRIES_PER_MODE - 1)) * (TLB_HALF_BYTES / TLB_EXEC_OFFSET - 1)
+    TLB_HEADER_ENTRIES
+        + (slot >> TLB_INDEX_BITS) * TLB_HALF_ENTRIES
+        + (slot & (TLB_ENTRIES_PER_MODE - 1))
+}
+
+/// Where a half's stack entry is in `Cpu::tlb` (`TLB_HEADER_ENTRIES`): right before its data
+/// entries.
+#[inline]
+pub(crate) fn tlb_stack_index(user: bool) -> usize {
+    user as usize * TLB_HALF_ENTRIES + TLB_HEADER_ENTRIES - 1
+}
+
+/// Empties the stack entries of both halves of `tlb`. The next access through one copies what the
+/// other entries still allow, so doing it once too often costs little.
+#[inline]
+pub(super) fn empty_stack_entries(tlb: &mut [TlbEntry]) {
+    for user in [false, true] {
+        tlb[tlb_stack_index(user)] = EMPTY_STACK_ENTRY;
+    }
 }
 
 /// Where a slot's exec entry is in `Cpu::tlb`: `TLB_EXEC_OFFSET` bytes past its data entry.
@@ -328,22 +382,23 @@ impl Cpu {
 
     /// Whether a leaf with these accumulated permissions refuses the access. Supervisor writes to
     /// read-only pages only fault with CR0.WP. SMEP/SMAP: a supervisor-mode access to a page that
-    /// is user-accessible at every level; SMAP is waived by EFLAGS.AC for explicit accesses, and
-    /// implicit ones (descriptor tables) are indistinguishable here and get the same waiver.
+    /// is user-accessible at every level; EFLAGS.AC waives SMAP, but not for the processor's own.
     fn leaf_denied(
         &self,
         access: AccessKind,
-        user: bool,
+        accessor: Accessor,
         writable: bool,
         user_allowed: bool,
         no_execute: bool,
     ) -> bool {
+        let user = accessor.is_user();
         let supervisor_on_user_page = !user && user_allowed;
         let smep_smap_denied = supervisor_on_user_page
             && if access == AccessKind::Exec {
                 self.cr4 & CR4_SMEP != 0
             } else {
-                self.cr4 & CR4_SMAP != 0 && self.eflags & AC == 0
+                self.cr4 & CR4_SMAP != 0
+                    && (self.eflags & AC == 0 || accessor == Accessor::Processor)
             };
         let nxe = self.efer & EFER_NXE != 0;
         smep_smap_denied
@@ -441,11 +496,17 @@ impl Cpu {
     /// Long mode and PAE share one loop (same 8-byte entries; PAE just starts at the PDPT
     /// latched in `pdpte`); 32-bit paging has its own because everything about its entries is
     /// narrower.
-    fn walk(&mut self, linear: u64, access: AccessKind, user: bool) -> ExecResult<(u64, TlbFlags)> {
-        if let Some(hit) = self.large_page_lookup(linear, access, user) {
+    fn walk(
+        &mut self,
+        linear: u64,
+        access: AccessKind,
+        accessor: Accessor,
+    ) -> ExecResult<(u64, TlbFlags)> {
+        if let Some(hit) = self.large_page_lookup(linear, access, accessor) {
             return Ok(hit);
         }
-        match self.paging_mode() {
+        let user = accessor.is_user();
+        let result = match self.paging_mode() {
             // Linear is guest-physical; a nested-paging guest's addresses still go through nCR3.
             PagingMode::Off => {
                 let (page_pa, nested) =
@@ -455,9 +516,10 @@ impl Cpu {
                     restrict_to_nested(TLB_FLAG_WRITABLE | TLB_FLAG_USER | TLB_FLAG_DIRTY, nested),
                 ))
             }
-            PagingMode::Legacy => self.walk_legacy(linear, access, user),
-            mode => self.walk_wide(linear, access, user, mode == PagingMode::Pae),
-        }
+            PagingMode::Legacy => self.walk_legacy(linear, access, accessor),
+            mode => self.walk_wide(linear, access, accessor, mode == PagingMode::Pae),
+        };
+        result.map_err(|error| self.nested_fault_at(error, linear & PAGE_OFFSET_MASK))
     }
 
     /// The cached large leaf holding `linear`, as `walk` would return it, unless the access must
@@ -467,8 +529,9 @@ impl Cpu {
         &self,
         linear: u64,
         access: AccessKind,
-        user: bool,
+        accessor: Accessor,
     ) -> Option<(u64, TlbFlags)> {
+        let user = accessor.is_user();
         let holds = |leaf: &LargePage| {
             leaf.shift != 0 && linear >> leaf.shift == leaf.linear_base >> leaf.shift
         };
@@ -483,7 +546,7 @@ impl Cpu {
         if (access == AccessKind::Write && !cached.dirty)
             || self.leaf_denied(
                 access,
-                user,
+                accessor,
                 cached.writable,
                 cached.user_allowed,
                 cached.no_execute,
@@ -576,17 +639,17 @@ impl Cpu {
         &mut self,
         linear: u64,
         access: AccessKind,
-        user: bool,
+        accessor: Accessor,
         pae: bool,
     ) -> ExecResult<(u64, TlbFlags)> {
-        let result = self.walk_wide_from(linear, access, user, pae, true);
+        let result = self.walk_wide_from(linear, access, accessor, pae, true);
         if result.is_err() {
             let slot = (linear >> PAGE_TABLE_REGION_SHIFT) as usize % PAGE_TABLE_CACHE_ENTRIES;
             if self.page_tables[slot].generation == self.page_table_generation
                 && self.page_tables[slot].region == linear >> PAGE_TABLE_REGION_SHIFT
             {
                 self.page_tables[slot] = PageTableCacheEntry::default();
-                return self.walk_wide_from(linear, access, user, pae, false);
+                return self.walk_wide_from(linear, access, accessor, pae, false);
             }
         }
         result
@@ -596,10 +659,11 @@ impl Cpu {
         &mut self,
         linear: u64,
         access: AccessKind,
-        user: bool,
+        accessor: Accessor,
         pae: bool,
         use_page_table_cache: bool,
     ) -> ExecResult<(u64, TlbFlags)> {
+        let user = accessor.is_user();
         let write = access == AccessKind::Write;
         let nxe = self.efer & EFER_NXE != 0;
         let mut table = self.cr3 & PTE_ADDRESS_MASK;
@@ -686,7 +750,8 @@ impl Cpu {
                 };
                 let key_denied =
                     self.protection_key_denies(access, user, user_allowed, protection_key);
-                if key_denied || self.leaf_denied(access, user, writable, user_allowed, no_execute)
+                if key_denied
+                    || self.leaf_denied(access, accessor, writable, user_allowed, no_execute)
                 {
                     return Err(self.leaf_fault(linear, access, user, key_denied));
                 }
@@ -699,7 +764,7 @@ impl Cpu {
                     let pte_address =
                         self.nested_translate(guest_pte_address, AccessKind::Write, true)?;
                     if !self.update_ram_u64(pte_address, pte, updated) {
-                        return self.walk(linear, access, user);
+                        return self.walk(linear, access, accessor);
                     }
                     pte = updated;
                 }
@@ -707,8 +772,19 @@ impl Cpu {
                 let leaf_offset_mask = (1u64 << leaf_shift) - 1;
                 let leaf_base = pte & PTE_ADDRESS_MASK & !leaf_offset_mask;
                 let guest_page = leaf_base | (linear & leaf_offset_mask & !PAGE_OFFSET_MASK);
-                let (page_pa, nested) =
-                    self.nested_translate_with_rights(guest_page, access, user)?;
+                let flags = self.leaf_tlb_flags(
+                    writable,
+                    user_allowed,
+                    no_execute,
+                    pte,
+                    protection_key,
+                    upper_levels_writable,
+                );
+                let (page_pa, nested) = self.nested_translate_with_rights(
+                    guest_page,
+                    access.in_nested_leaf(flags, user),
+                    user,
+                )?;
                 if level > 0 {
                     self.large_page_insert(
                         linear,
@@ -724,24 +800,14 @@ impl Cpu {
                 }
                 return Ok((
                     page_pa,
-                    restrict_to_nested(
-                        self.leaf_tlb_flags(
-                            writable,
-                            user_allowed,
-                            no_execute,
-                            pte,
-                            protection_key,
-                            upper_levels_writable,
-                        ),
-                        nested,
-                    ) | if level > 0 { TLB_FLAG_LARGE } else { 0 },
+                    restrict_to_nested(flags, nested) | if level > 0 { TLB_FLAG_LARGE } else { 0 },
                 ));
             }
             if pte & PTE_ACCESSED == 0 {
                 let pte_address =
                     self.nested_translate(guest_pte_address, AccessKind::Write, true)?;
                 if !self.update_ram_u64(pte_address, pte, pte | PTE_ACCESSED) {
-                    return self.walk(linear, access, user);
+                    return self.walk(linear, access, accessor);
                 }
                 pte |= PTE_ACCESSED;
             }
@@ -767,8 +833,9 @@ impl Cpu {
         &mut self,
         linear: u64,
         access: AccessKind,
-        user: bool,
+        accessor: Accessor,
     ) -> ExecResult<(u64, TlbFlags)> {
+        let user = accessor.is_user();
         let write = access == AccessKind::Write;
         let mut table = self.cr3 & LEGACY_TABLE_MASK;
         let mut writable = true;
@@ -793,7 +860,7 @@ impl Cpu {
             writable &= pte & PTE_WRITABLE != 0;
             user_allowed &= pte & PTE_USER != 0;
             if large || level == 0 {
-                if self.leaf_denied(access, user, writable, user_allowed, false) {
+                if self.leaf_denied(access, accessor, writable, user_allowed, false) {
                     return Err(self.page_fault(linear, access, user, true, false));
                 }
                 let mut updated = pte | PTE_ACCESSED;
@@ -804,7 +871,7 @@ impl Cpu {
                     let pte_address =
                         self.nested_translate(guest_pte_address, AccessKind::Write, true)?;
                     if !self.update_ram_u32(pte_address, pte as u32, updated as u32) {
-                        return self.walk_legacy(linear, access, user);
+                        return self.walk_legacy(linear, access, accessor);
                     }
                     pte = updated;
                 }
@@ -821,31 +888,29 @@ impl Cpu {
                 } else {
                     pte & LEGACY_TABLE_MASK
                 };
+                let flags = self.leaf_tlb_flags(
+                    writable,
+                    user_allowed,
+                    false,
+                    pte,
+                    0,
+                    upper_levels_writable,
+                );
                 let (page_pa, nested) = self.nested_translate_with_rights(
                     leaf_base | page_offset_in_leaf,
-                    access,
+                    access.in_nested_leaf(flags, user),
                     user,
                 )?;
                 return Ok((
                     page_pa,
-                    restrict_to_nested(
-                        self.leaf_tlb_flags(
-                            writable,
-                            user_allowed,
-                            false,
-                            pte,
-                            0,
-                            upper_levels_writable,
-                        ),
-                        nested,
-                    ) | if large { TLB_FLAG_LARGE } else { 0 },
+                    restrict_to_nested(flags, nested) | if large { TLB_FLAG_LARGE } else { 0 },
                 ));
             }
             if pte & PTE_ACCESSED == 0 {
                 let pte_address =
                     self.nested_translate(guest_pte_address, AccessKind::Write, true)?;
                 if !self.update_ram_u32(pte_address, pte as u32, (pte | PTE_ACCESSED) as u32) {
-                    return self.walk_legacy(linear, access, user);
+                    return self.walk_legacy(linear, access, accessor);
                 }
                 pte |= PTE_ACCESSED;
             }
@@ -968,7 +1033,8 @@ impl Cpu {
     /// Linear to physical address for one access, refilling the TLB on a miss.
     ///
     /// `supervisor` marks implicit accesses by the CPU itself (descriptor tables, TSS,
-    /// interrupt delivery): they ignore CPL and use the supervisor TLB half even at CPL 3.
+    /// interrupt delivery): they ignore CPL and use the supervisor TLB half even at CPL 3, and
+    /// SMAP holds for them even with EFLAGS.AC set.
     /// Only the canonical check (48 bits, or 57 with CR4.LA57) is done, and it raises #GP(0) even
     /// for stack accesses where hardware raises #SS.
     pub fn translate(
@@ -990,13 +1056,23 @@ impl Cpu {
         let user = self.cpl == USER_CPL && !supervisor;
         let page = linear & !PAGE_OFFSET_MASK;
         let slot = tlb_slot(linear, user);
-        if let Some(addend) = self.tlb_hit(slot, page, access) {
-            return Ok(linear.wrapping_add(addend).wrapping_sub(self.ram_base));
+        // What AC let into the TLB is not for the processor's own accesses.
+        if !(supervisor && self.slot_needs_ac(slot)) {
+            if let Some(addend) = self.tlb_hit(slot, page, access) {
+                return Ok(linear.wrapping_add(addend).wrapping_sub(self.ram_base));
+            }
+            if let Some(addend) = self.displaced_hit(slot, page, access) {
+                return Ok(linear.wrapping_add(addend).wrapping_sub(self.ram_base));
+            }
         }
-        if let Some(addend) = self.displaced_hit(slot, page, access) {
-            return Ok(linear.wrapping_add(addend).wrapping_sub(self.ram_base));
-        }
-        let (page_pa, walk_flags) = self.walk(linear, access, user)?;
+        let accessor = if supervisor {
+            Accessor::Processor
+        } else if user {
+            Accessor::User
+        } else {
+            Accessor::Supervisor
+        };
+        let (page_pa, walk_flags) = self.walk(linear, access, accessor)?;
         // A resolved store is about to happen, through this TLB entry or through the host
         // pointer the caller forms (locked RMW, `rep_bulk`), so the page is dirty now. This is
         // what lets the write tag below go to a page while the dirty log is armed.
@@ -1091,10 +1167,9 @@ impl Cpu {
     /// with the shadow-stack write tag (`TLB_TAG_SHADOW_STACK`), which serves reads and writes
     /// alike, here and in the JIT's inline `call`/`ret`.
     ///
-    /// Not modelled: a nested page must be writable for a shadow-stack access too, and a store
-    /// would set the nested Dirty bit. The walk here asks the nested tables for read access, so
-    /// a hypervisor that write-protects a guest shadow-stack page (dirty logging) misses those
-    /// stores.
+    /// The nested tables see a shadow-stack store as the write it is: the page must be writable
+    /// there (APM Vol. 2 15.25.7) and gets its Dirty bit, or a hypervisor that logs dirty pages
+    /// misses it.
     pub(super) fn shadow_stack_translate(
         &mut self,
         linear: u64,
@@ -1122,13 +1197,15 @@ impl Cpu {
             },
             other => other,
         };
-        let access = if write {
-            AccessKind::Write
-        } else {
-            AccessKind::Read
-        };
         if self.paging_mode() == PagingMode::Off {
-            let page = self.nested_translate(linear & !PAGE_OFFSET_MASK, access, false)?;
+            let access = if write {
+                AccessKind::Write
+            } else {
+                AccessKind::Read
+            };
+            let page = self
+                .nested_translate(linear & !PAGE_OFFSET_MASK, access, false)
+                .map_err(|error| self.nested_shadow_stack_fault(error))?;
             if write {
                 self.page_has_code
                     .dirty_log()
@@ -1144,7 +1221,19 @@ impl Cpu {
                 .wrapping_add(entry.addend)
                 .wrapping_sub(self.ram_base));
         }
-        let (page, flags) = self.walk(linear, AccessKind::Read, user).map_err(mark)?;
+        let access = if write {
+            AccessKind::ShadowStackStore
+        } else {
+            AccessKind::Read
+        };
+        let accessor = if user {
+            Accessor::User
+        } else {
+            Accessor::Supervisor
+        };
+        let (page, flags) = self
+            .walk(linear, access, accessor)
+            .map_err(|error| self.nested_shadow_stack_fault(mark(error)))?;
         // As in `translate`: the shadow-stack tag below serves stores too.
         if write {
             self.page_has_code
@@ -1215,18 +1304,22 @@ impl Cpu {
 
     /// Generated returns go to code in the page they were called from without a TLB check
     /// (`jit::native::ReturnRings`), so they are forgotten with the translations: here all of
-    /// them, for a flush or a change of TLB.
+    /// them, for a flush or a change of TLB. So are WebAssembly's jump targets
+    /// (`jit::wasm::JumpTargets`), which name blocks in any page.
     pub(crate) fn forget_returns(&mut self) {
-        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if let Some(jit) = &mut self.jit {
             jit.forget_returns();
         } else {
             self.returns_outdated = true;
         }
+        #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+        self.forget_jump_targets();
     }
 
     fn empty_tlb_slots(&mut self, including_global: bool) {
         self.forget_returns();
+        empty_stack_entries(&mut self.tlb);
         let mut large_left = 0;
         for (word_index, ((filled_word, global_word), large_word)) in self
             .tlb_filled
@@ -1286,6 +1379,7 @@ impl Cpu {
             return;
         }
         self.tlb_holds_ac_translations = false;
+        empty_stack_entries(&mut self.tlb);
         let mut words = core::mem::take(&mut self.tlb_needs_ac_words);
         while words != 0 {
             let word_index = words.trailing_zeros() as usize;
@@ -1301,12 +1395,18 @@ impl Cpu {
         }
     }
 
+    /// Whether an entry of the slot may be there only because EFLAGS.AC was set (`tlb_needs_ac`).
+    fn slot_needs_ac(&self, slot: usize) -> bool {
+        self.tlb_holds_ac_translations
+            && self.tlb_needs_ac[slot / u64::BITS as usize] >> (slot % u64::BITS as usize) & 1 != 0
+    }
+
     /// The addend for an access of kind `access` to `page` through slot `slot`, if the TLB lets
     /// it through without a walk.
     #[inline]
     fn tlb_hit(&self, slot: usize, page: u64, access: AccessKind) -> Option<u64> {
         let (entry, hit) = match access {
-            AccessKind::Read => {
+            AccessKind::Read | AccessKind::ShadowStackStore => {
                 let entry = &self.tlb[tlb_data_index(slot)];
                 (entry, entry.reads(page))
             }
@@ -1322,12 +1422,26 @@ impl Cpu {
         hit.then_some(entry.addend)
     }
 
+    /// The host address of a store to `linear` that needs no walk and no code-page or dirty-log
+    /// check: what the inline probes accept, and the displaced entries.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(super) fn cached_store_address(&mut self, linear: u64) -> Option<u64> {
+        let slot = tlb_slot(linear, self.cpl == USER_CPL);
+        let page = linear & !PAGE_OFFSET_MASK;
+        let addend = match self.tlb_hit(slot, page, AccessKind::Write) {
+            Some(addend) => addend,
+            None => self.displaced_hit(slot, page, AccessKind::Write)?,
+        };
+        Some(linear.wrapping_add(addend))
+    }
+
     /// `tlb_hit` in the slot's displaced entry, for what missed there. Swaps the two data entries
     /// every `TLB_DISPLACED_HITS_PER_SWAP` hits; the exec entry stays, whichever page it is for.
     fn displaced_hit(&mut self, slot: usize, page: u64, access: AccessKind) -> Option<u64> {
         let entry = self.tlb[tlb_displaced_index(slot)];
         let hit = match access {
-            AccessKind::Read => entry.reads(page),
+            AccessKind::Read | AccessKind::ShadowStackStore => entry.reads(page),
             AccessKind::Write => entry.writes(page),
             AccessKind::Exec => false,
         };
@@ -1341,6 +1455,40 @@ impl Cpu {
                 .swap(tlb_data_index(slot), tlb_displaced_index(slot));
         }
         Some(entry.addend)
+    }
+
+    /// The entry that lets an access of the current privilege to every byte from `linear` to `last`
+    /// through, the slot's data entry or its displaced one (which may just have become the data
+    /// entry, as in `displaced_hit`). `None` across a page.
+    #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+    pub fn tlb_entry_for(
+        &mut self,
+        linear: u64,
+        last: u64,
+        stores: bool,
+    ) -> Option<*const TlbEntry> {
+        let page = linear & !PAGE_OFFSET_MASK;
+        if last & !PAGE_OFFSET_MASK != page {
+            return None;
+        }
+        let slot = tlb_slot(linear, self.cpl == USER_CPL);
+        let access = if stores {
+            AccessKind::Write
+        } else {
+            AccessKind::Read
+        };
+        let index = tlb_data_index(slot);
+        if self.tlb_hit(slot, page, access).is_some() {
+            return Some(&self.tlb[index]);
+        }
+        self.displaced_hit(slot, page, access)?;
+        let swapped = self.tlb_hit(slot, page, access).is_some();
+        let index = if swapped {
+            index
+        } else {
+            tlb_displaced_index(slot)
+        };
+        Some(&self.tlb[index])
     }
 
     /// Slot `slot` as the three tags it stands for, `TLB_TAG_INVALID` for an access it does not
@@ -1403,6 +1551,11 @@ impl Cpu {
             *displaced = TlbEntry::empty(slot);
         }
         let shared = displaced.page().is_some();
+        // A copy of the page's older rights.
+        let stack = &mut self.tlb[tlb_stack_index(slot >= TLB_ENTRIES_PER_MODE)];
+        if stack.tag == page >> PAGE_SHIFT {
+            *stack = EMPTY_STACK_ENTRY;
+        }
         self.tlb[tlb_data_index(slot)] = data;
         self.tlb[tlb_exec_index(slot)] = exec;
         let word = slot / u64::BITS as usize;
@@ -1443,12 +1596,15 @@ impl Cpu {
             }
         }
         // By region, like the large-leaf entries below: the page may have been part of a leaf.
-        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if let Some(jit) = &mut self.jit {
             jit.forget_returns_near(linear, TLB_LARGE_REGION_SHIFT);
         } else {
             self.returns_outdated = true;
         }
+        #[cfg(all(feature = "jit", target_arch = "wasm32"))]
+        self.forget_jump_targets();
+        empty_stack_entries(&mut self.tlb);
         let slot = tlb_slot(linear, false);
         self.empty_tlb_slot(slot);
         self.empty_tlb_slot(TLB_ENTRIES_PER_MODE + slot);
@@ -1501,7 +1657,7 @@ impl Cpu {
         let page = linear & !PAGE_OFFSET_MASK;
         let displaced = self.tlb[tlb_displaced_index(slot)];
         let displaced_addend = match kind {
-            AccessKind::Read => displaced.reads(page),
+            AccessKind::Read | AccessKind::ShadowStackStore => displaced.reads(page),
             AccessKind::Write => displaced.writes(page),
             AccessKind::Exec => false,
         }
@@ -1542,7 +1698,7 @@ impl Cpu {
     }
 
     /// Counterpart of `phys_read`; writes to unmapped space are dropped.
-    pub(super) fn phys_write(&mut self, pa: u64, size: u8, val: u64) {
+    pub(crate) fn phys_write(&mut self, pa: u64, size: u8, val: u64) {
         let pa = if pa & super::svm::AVIC_MMIO_WINDOW != 0 {
             self.avic_window_address(pa)
         } else {
@@ -1573,11 +1729,15 @@ impl Cpu {
                 let barrier = self.threads.as_ref().map(|t| &t.links.dma_in_flight);
                 let mut mem = GuestMem::for_pages(&mut self.ram, &self.page_has_code)
                     .with_code_write_barrier(barrier);
-                let handled = {
+                let (handled, disk_jobs) = {
                     let mut devices = self.dev.lock();
                     devices.set_time(now);
-                    devices.mmio_write(pa, size, val, &mut mem)
+                    devices.mmio_write_by_vcpu(pa, size, val, &mut mem)
                 };
+                if let Some(run) = disk_jobs {
+                    run();
+                    self.dev.lock().complete_disk_jobs(&mut mem);
+                }
                 if handled {
                     mem.code_pages_written
                 } else {
@@ -1714,7 +1874,8 @@ impl Cpu {
 
     /// Visits every data entry `flush_tlb` would empty, in the running TLB and the parked one: the
     /// others are empty. The TLB is too big to scan whole at every page that gains code. Exec
-    /// entries are left out: what visitors change is whether stores go through.
+    /// entries are left out: what visitors change is whether stores go through. The stack entries,
+    /// which let stores through and are copies of what is visited, are emptied.
     pub(super) fn for_each_filled_tlb_entry(&mut self, mut visit: impl FnMut(&mut TlbEntry)) {
         let parked = self
             .svm
@@ -1722,6 +1883,7 @@ impl Cpu {
             .as_deref_mut()
             .map(|parked| parked.entries_and_filled());
         for (entries, filled) in core::iter::once((&mut self.tlb, &self.tlb_filled)).chain(parked) {
+            empty_stack_entries(entries);
             for (word_index, word) in filled.iter().enumerate() {
                 let mut bits = *word;
                 while bits != 0 {
@@ -1743,8 +1905,10 @@ impl Cpu {
         }
         let user = self.cpl == USER_CPL && !supervisor;
         let entry = &self.tlb[tlb_data_index(tlb_slot(linear, user))];
+        // `translate` tells which entries are not for `supervisor` accesses.
         if entry.reads(linear & !PAGE_OFFSET_MASK)
             && (linear & PAGE_OFFSET_MASK) + size as u64 <= PAGE_SIZE
+            && !(supervisor && self.tlb_holds_ac_translations)
         {
             let host = linear.wrapping_add(entry.addend);
             if self.ordered_memory {
@@ -1789,6 +1953,7 @@ impl Cpu {
         let entry = &self.tlb[tlb_data_index(tlb_slot(linear, user))];
         if entry.writes(linear & !PAGE_OFFSET_MASK)
             && (linear & PAGE_OFFSET_MASK) + size as u64 <= PAGE_SIZE
+            && !(supervisor && self.tlb_holds_ac_translations)
         {
             let host = linear.wrapping_add(entry.addend);
             if self.ordered_memory {
@@ -1877,6 +2042,15 @@ impl Cpu {
             .map_err(stack_fault_for_non_canonical)
     }
 
+    /// The fault `write_stack` would raise, without the store.
+    pub(super) fn check_stack_store(&mut self, linear: u64, size: u8) -> ExecResult<()> {
+        for byte in [linear, linear.wrapping_add(size as u64 - 1)] {
+            self.translate(byte, AccessKind::Write, false)
+                .map_err(stack_fault_for_non_canonical)?;
+        }
+        Ok(())
+    }
+
     /// Access by the CPU itself (see `translate`), independent of CPL.
     pub fn read_sys(&mut self, linear: u64, size: u8) -> ExecResult<u64> {
         self.mem_read(linear, size, true)
@@ -1886,9 +2060,13 @@ impl Cpu {
         self.mem_write(linear, size, val, true)
     }
 
-    /// Implicit supervisor store to the stack, as interrupt delivery does: non-canonical is
-    /// #SS(0), like `write_stack`.
+    /// Store to the stack of a more privileged level than the current one, or of ring 0 to 2
+    /// itself, as event delivery does: non-canonical is #SS(0), like `write_stack`. Only from ring
+    /// 3 is it the processor's own access, which AC does not let onto a user page under SMAP.
     pub fn write_sys_stack(&mut self, linear: u64, size: u8, val: u64) -> ExecResult<()> {
+        if self.cpl != USER_CPL {
+            return self.write_stack(linear, size, val);
+        }
         self.write_sys(linear, size, val)
             .map_err(stack_fault_for_non_canonical)
     }
@@ -1906,7 +2084,10 @@ impl Cpu {
     pub fn read128(&mut self, linear: u64) -> ExecResult<u128> {
         if self.is_wide_access(linear) {
             let pa = self.translate(linear, AccessKind::Read, false)?;
-            if let Some(source) = self.ram.slice(pa, WIDE_ACCESS_BYTES) {
+            // The guest address is aligned; the host's is too only if the RAM starts aligned.
+            if let Some(source) = self.ram.slice(pa, WIDE_ACCESS_BYTES)
+                && source.as_ptr() as usize & (WIDE_ACCESS_BYTES - 1) == 0
+            {
                 return Ok(unsafe { atomic::load_u128(source.as_ptr()) });
             }
         }
@@ -1919,7 +2100,11 @@ impl Cpu {
         // Probe both pages first: the stores below must not start if the second one faults.
         // The probe uses the page base, like a straddling `write`, so CR2 agrees.
         let pa = self.translate(linear, AccessKind::Write, false)?;
-        if self.is_wide_access(linear) && self.ram.contains(pa, WIDE_ACCESS_BYTES as u64) {
+        if self.is_wide_access(linear)
+            && self.ram.contains(pa, WIDE_ACCESS_BYTES as u64)
+            // The guest address is aligned; the host's is too only if the RAM starts aligned.
+            && (self.ram.as_ptr() as usize).wrapping_add(pa as usize) & (WIDE_ACCESS_BYTES - 1) == 0
+        {
             let slot = tlb_slot(linear, self.cpl == USER_CPL);
             let has_write_tag = self.tlb[tlb_data_index(slot)].writes(linear & !PAGE_OFFSET_MASK);
             let host = self.ram[pa as usize..][..WIDE_ACCESS_BYTES].as_mut_ptr();
@@ -1951,6 +2136,7 @@ impl Cpu {
             }
             // Of a fault that may be none now.
             self.cr2 = cr2;
+            self.drop_vmexit_request();
         }
     }
 
@@ -3218,9 +3404,7 @@ mod tests {
             h.cpu.translate(VA, AccessKind::Read, false).unwrap();
             h.cpu.flush_tlb();
             assert_eq!(h.cpu.tlb.len(), TLB_LEN);
-            for (index, entry) in h.cpu.tlb.iter().enumerate() {
-                assert_eq!(*entry, TlbEntry::empty(index));
-            }
+            assert_eq!(h.cpu.tlb, crate::cpu::empty_tlb());
         }
 
         #[test]
@@ -3299,7 +3483,7 @@ mod tests {
         #[test]
         fn set_cpl_switches_the_active_tlb_half() {
             let mut h = harness();
-            let base = h.cpu.tlb.as_ptr() as u64;
+            let base = h.cpu.tlb_half_base(false);
             let half = TLB_HALF_BYTES as u64;
             assert_eq!(h.cpu.tlb_active_base, base);
             h.cpu.set_cpl(3);

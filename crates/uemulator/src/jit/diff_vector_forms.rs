@@ -147,6 +147,29 @@ fn variable_shifts_match_the_interpreter() {
     }
 }
 
+/// Rosetta 2's vpsllvq and vpsrlvq look only at the low half of a quadword count, so one of 2^32
+/// and more shifts where it should clear. Only with `ROSETTA_ADVERTISE_AVX=1` does it say it has
+/// them.
+pub(super) fn host_shifts_by_half_a_count() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        let shifted: u64;
+        // SAFETY: the host has AVX2, and the block writes only its operands.
+        unsafe {
+            std::arch::asm!(
+                "vmovq {value}, {count}",
+                "vpsllvq {value}, {value}, {value}",
+                "vmovq {shifted}, {value}",
+                count = in(reg) 1u64 << 32 | 1,
+                shifted = out(reg) shifted,
+                value = out(xmm_reg) _,
+            );
+        }
+        return shifted != 0;
+    }
+    false
+}
+
 /// Counts in zmm3, the register the cases shift by, and in the memory at `rbx`: mostly below
 /// the element width, but also at it and just past it, past 255, and ones whose low byte is
 /// small while the element is not (`ushl`/`sshl` read only the low byte), seen as words,
@@ -167,9 +190,16 @@ fn shift_counts(harness: &mut Harness, filling: u64) {
             _ => small,
         }
     };
+    let whole = !host_shifts_by_half_a_count();
     let mut bytes = [0u8; COUNT_BYTES];
     for chunk in bytes.chunks_mut(8) {
-        chunk.copy_from_slice(&count().to_le_bytes());
+        let count = count();
+        let count = if whole || count == u64::MAX {
+            count
+        } else {
+            count & u32::MAX as u64
+        };
+        chunk.copy_from_slice(&count.to_le_bytes());
     }
     let address = harness.cpu.gpr[3];
     harness.write(address, &bytes);

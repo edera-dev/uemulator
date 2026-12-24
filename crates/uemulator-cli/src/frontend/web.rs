@@ -10,7 +10,7 @@
 mod png;
 mod websocket;
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -186,7 +186,12 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
     let mut total = 0;
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
+        // One byte past the limit is enough to see that the head is too long, and a client that
+        // never ends its line must not have it all kept in memory.
+        let read = reader
+            .by_ref()
+            .take((MAX_REQUEST_HEAD + 1 - total) as u64)
+            .read_line(&mut line)?;
         if read == 0 {
             return if lines.is_empty() {
                 Ok(None)
@@ -325,6 +330,10 @@ fn route(request: &Request, allowed: &AllowedHosts) -> Route {
     }
 }
 
+/// The page passes keys and clicks to the guest, so no other site may put it in a frame and have
+/// the user type into it unawares.
+const NO_FRAMING: &str = "X-Frame-Options: DENY";
+
 fn write_response(
     stream: &mut impl Write,
     status: &str,
@@ -334,7 +343,7 @@ fn write_response(
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+         Cache-Control: no-store\r\n{NO_FRAMING}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)?;

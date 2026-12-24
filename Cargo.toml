@@ -11,3 +11,10 @@ opt-level = 3
 
 [profile.test]
 opt-level = 3
+
+# What hack/web.sh builds the page's modules with: the interpreter's hot paths are 5% faster for it,
+# and the build takes three times as long, which is why it is not `release` (docs/plans/13-web.md).
+[profile.web]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

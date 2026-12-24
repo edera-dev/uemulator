@@ -9,37 +9,48 @@
 //!   through a slot read at run time, a linked exit's, goes through the dispatcher
 //!   (`compile_dispatch`).
 //! - There is no host flags register, so nothing mirrors guest flags except the lazy record in
-//!   `Cpu` (`store_lazy`). To still make `cmp; jcc` cheap, the operands and result of the last
-//!   flag-writing instruction stay in the locals `LHS`, `RHS` and `RES`, and a condition is
-//!   computed from them (`Fused`) instead of calling `helper_cond`. The record of an add, sub,
-//!   logic op, inc, dec or neg is stored only where something can read it (`Gen::pending_record`):
-//!   before a helper call, on a slow-path access and on every way out of the block.
+//!   `Cpu`. To still make `cmp; jcc` cheap, the operands and result of the last flag-writing
+//!   instruction stay in the locals `LHS`, `RHS` and `RES`, and a condition is computed from them
+//!   instead of calling `helper_cond` (`emit_wasm/flags.rs`). The record is stored only where
+//!   something can read it: before a helper call, on a slow-path access and on a way out of the
+//!   block.
 //! - A block leaves for its successor by a tail call to the chain stub (`compile_chain_stub`), the
 //!   `lookup_and_goto_ptr` of the native backends: it checks the same things (the event budget,
 //!   the exec TLB, the jump cache, the block's validity) and tail-calls the successor, or returns
 //!   to the run loop. An exit to a fixed address in the block's own page goes through a link
 //!   cell instead (`Gen::linked_exit`): once the stub has found the successor it is tail-called
-//!   directly from there. Every other way out stores `Cpu::rip` and returns
+//!   directly from there. An exit to anywhere else looks for it in the jump targets first
+//!   (`Gen::chain_exit`). Every other way out stores `Cpu::rip` and returns
 //!   `retired << 8 | status`, and so does every exit when chaining is off (`Addrs::chain == 0`,
 //!   the lockstep verifier).
-//! - The slow path of a memory access is inline (`if`/`else` around the TLB hit), not out of line,
-//!   as wasm has no jump to a label in another place.
+//! - The slow path of a memory access follows its fast one (`Gen::begin_access`), as wasm has no
+//!   jump to a label in another place. A branch hint (`Code::hint`) has the engine move it out of
+//!   line. A probe that misses asks `helper_tlb_entry` for the displaced entry before it gives up.
 //!
 //! Every guest instruction without an inline lowering runs through `helper_exec`, so coverage can
 //! only matter for speed, never for correctness. A wrong helper type or an out-of-bounds access
 //! traps and takes the whole emulator down, which is why the TLB probe mirrors `Cpu::mem_read`
 //! exactly and the function types are pinned in `wasm_encode`.
 
+mod crypto;
+mod float;
+
 #[cfg(freestanding)]
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
+
+pub(crate) use float::FusedHost;
+use float::OrdinaryLanes;
 
 use super::blocks::{self, RegionPlan, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::helpers::*;
 use super::lower::{
     self, ALU_ADC, ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SBB, ALU_SUB, ALU_TEST, ALU_XOR, Alu,
-    Dst, Lower, Lowering, Src,
+    Dst, Lower, Lowering, NarrowMultiply, Product, Src, has_segment_base,
 };
+use super::probe_groups::{self, AddressKey, GuestAddress};
+use super::recorder::Role;
+use super::stack_run::{self, StackStep};
 use super::transitions::{self, ExitSource, Transition};
 use super::vector::{
     CompareRelation, DOUBLE_INFINITY_DOUBLED, DOUBLE_MIN_NORMAL_DOUBLED, ElementShift, FloatForm,
@@ -47,8 +58,8 @@ use super::vector::{
     SINGLE_MIN_NORMAL_DOUBLED, Shuffle, ShuffleOperand, ShuffleSource, float_form, legacy_form,
 };
 use super::vector::{
-    ConvertForm, ConvertOp, MXCSR_PRECISION_FLAG, MXCSR_PRECISION_MASK, ScalarFloatForm,
-    ScalarFloatOp, convert_form, scalar_float_form,
+    ConvertForm, ConvertOp, MXCSR_PRECISION_FLAG, MXCSR_PRECISION_MASK, MXCSR_ROUNDING_CONTROL,
+    ScalarFloatForm, ScalarFloatOp, convert_form, crypto_form, scalar_float_form,
 };
 use super::vector::{
     ExtendForm, FloatMoveMaskForm, InsertExtractForm, MaskCompareForm, MaskPredicate,
@@ -57,8 +68,8 @@ use super::vector::{
     ternary_logic_form, variable_shift_form,
 };
 use super::wasm_encode::{
-    BLOCK_I64, BLOCK_TYPE, BLOCK_VOID, Calls, Code, Function, LINK_TYPE, import, op, simd,
-    table_module_of_type,
+    BLOCK_I32, BLOCK_I64, BLOCK_TYPE, BLOCK_VOID, BranchHint, Calls, Code, Function, LINK_TYPE,
+    import, op, simd, table_module_of_type,
 };
 use crate::cpu::cet::Cet;
 use crate::cpu::decode::{CodeMode, Insn, NO_REG, VEX_OP_FLAG};
@@ -67,9 +78,12 @@ use crate::cpu::flags::{
 };
 use crate::cpu::xsave::{XCR0_AVX, XCR0_AVX512, XCR0_SSE};
 use crate::cpu::{
-    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_FS, SEG_GS,
-    SEG_PRESENT, Seg, TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
+    CR0_EM, CR0_TS, CR4_OSFXSR, CR4_OSXSAVE, Cpu, EFLAGS_ALWAYS_LOADABLE, SEG_GS, SEG_PRESENT, Seg,
+    TLB_ENTRIES_PER_MODE, TLB_EXEC_OFFSET, TLB_TAG_SHADOW_STACK, TlbEntry,
 };
+
+mod flags;
+use flags::{Arithmetic, FlagKind, FlagState, NewFlags};
 
 // Offsets into `Cpu` baked into generated code; see the same list in `emit_x64.rs`. They come from
 // `offset_of!` on the wasm32 layout, so they match what the module is instantiated against.
@@ -90,6 +104,7 @@ const RAM_BASE: u32 = offset_of!(Cpu, ram_base) as u32;
 const CHAIN_PHYS_BIAS: u32 = offset_of!(Cpu, chain_phys_bias) as u32;
 const BLOCK_EXIT_REQUESTED: u32 = offset_of!(Cpu, block_exit_requested) as u32;
 const SLOW_ACCESS_INSN: u32 = offset_of!(Cpu, slow_access_insn) as u32;
+const JUMP_STAMP: u32 = offset_of!(Cpu, jump_stamp) as u32;
 /// `tlb_active_base` is a `u64` holding a 32-bit address here; the low word is the address.
 const TLB_ACTIVE_BASE: u32 = offset_of!(Cpu, tlb_active_base) as u32;
 const LAZY_OP: u32 = offset_of!(Cpu, lazy_op) as u32;
@@ -197,10 +212,6 @@ const _: () = assert!(LazyFlagsOp::Eflags as u8 == 0);
 const _: () = assert!(offset_of!(Cpu, lazy_size) == offset_of!(Cpu, lazy_op) + 1);
 const _: () = assert!(offset_of!(Cpu, gpr) == 0 || offset_of!(Cpu, gpr) < 1 << 16);
 
-// `TLB_TAG_READ` and `TLB_TAG_WRITE` name the comparison `tlb_probe` makes on the one data tag
-// (`TlbEntry`): a read ignores the tag's rights bits, a store needs the bare page.
-const TLB_TAG_READ: u32 = 0;
-const TLB_TAG_WRITE: u32 = 1;
 const TLB_TAG: u32 = offset_of!(TlbEntry, tag) as u32;
 const TLB_ADDEND: u32 = offset_of!(TlbEntry, addend) as u32;
 /// A slot's exec entry is `TLB_EXEC_OFFSET` past its data entry.
@@ -220,44 +231,69 @@ const CPU: u32 = 0;
 const TLB_BASE: u32 = 1;
 /// The TLB entry a probe selected.
 const SLOT: u32 = 2;
-const I32_LOCALS: u32 = 2;
+/// `TRANSLATION_HOSTS + slot`: the host address of a `Translation`, or 0.
+const TRANSLATION_HOSTS: u32 = 3;
+const TRANSLATION_SLOTS: usize = 2;
+const I32_LOCALS: u32 = 2 + TRANSLATION_SLOTS as u32;
 /// `rip & !0xfff` of the page the block runs in; every rip in the block is an offset from it
 /// (`Gen::rip_to`), which is what makes blocks position independent.
-const PAGE_BASE: u32 = 3;
+const PAGE_BASE: u32 = 5;
 /// Guest linear address of the memory operand being accessed.
-const ADDR: u32 = 4;
+const ADDR: u32 = 6;
 /// The value a mov-style instruction moves, or an operand being built.
-const VALUE: u32 = 5;
-/// Operands and result of the last flag-writing instruction (`Fused`), zero-extended to the
-/// operand size. Only flag writers touch them, so a fused condition stays valid across anything
-/// else that does not change the flags.
-const LHS: u32 = 6;
-const RHS: u32 = 7;
-const RES: u32 = 8;
+const VALUE: u32 = 7;
+/// Operands and result of the last flag-writing instruction (`flags::FlagKind`), zero-extended
+/// to the operand size. Only flag writers touch them, and only once they cannot fault any more,
+/// so conditions and the record can be made from them across anything else.
+const LHS: u32 = 8;
+const RHS: u32 = 9;
+const RES: u32 = 10;
 /// Status returned by a helper.
-const STATUS: u32 = 9;
-const SCRATCH: u32 = 10;
-const SCRATCH_B: u32 = 11;
-/// The carry-in of an inc/dec, which keep CF and record it in `lazy_src`.
-const CARRY: u32 = 12;
-const I64_LOCALS: u32 = 10;
+const STATUS: u32 = 11;
+const SCRATCH: u32 = 12;
+const SCRATCH_B: u32 = 13;
+/// Where an exit goes (`Gen::exit_to_known_rip`), when no helper's status can matter any more.
+const EXIT_RIP: u32 = STATUS;
+/// The `Transition` such an exit counts as if it falls to the stub, with the `jit-stats` feature.
+const EXIT_KIND: u32 = SCRATCH_B;
+/// The carry-in of an adc or sbb, and the CF an inc or dec keeps and records in `lazy_src`.
+const CARRY: u32 = 14;
+/// CF and OF, 0 or 1, where an instruction replaced them alone (`Gen::split_carry`).
+const SPLIT_CARRY: u32 = 15;
+const SPLIT_OVERFLOW: u32 = 16;
+/// The masked count of the last shift by CL, while its flags are wanted.
+const COUNT: u32 = 17;
+/// For working out flags and storing their record, which happens in the middle of other
+/// lowerings (a slow-path access): nothing else may use them.
+const FLAG_TEMP: u32 = 18;
+const FLAG_TEMP_B: u32 = 19;
+/// The carry-in of the instruction being lowered, until its operands are loaded and it may go in
+/// `CARRY`.
+const NEXT_CARRY: u32 = 20;
+/// `flags::PREVIOUS`.
+const PREVIOUS_FIRST: u32 = 21;
+const I64_LOCALS: u32 = PREVIOUS_FIRST + flags::BANK_LOCALS - PAGE_BASE;
 /// v128 locals, which only a block that uses them declares (`Gen::vector_locals`): a module
 /// with one does not validate on an engine without SIMD. They hold a lane-engine instruction's
 /// operand lanes (`Gen::lane_alu`, `Gen::shuffle_lane`), a memory operand of at most one
 /// lane, read once (`Gen::lane_rearrange`), and the floating-point forms' refused elements and
 /// per-lane results (`Gen::float_vector`); nothing but the vector cache's slots
 /// (`VectorCache`) lives in them across instructions.
-const VECTOR_FIRST: u32 = 13;
-const VECTOR_SECOND: u32 = 14;
-const VECTOR_MEMORY: u32 = 15;
-const VECTOR_REFUSED: u32 = 16;
+const VECTOR_FIRST: u32 = 1 + I32_LOCALS + I64_LOCALS;
+const VECTOR_SECOND: u32 = VECTOR_FIRST + 1;
+const VECTOR_MEMORY: u32 = VECTOR_FIRST + 2;
+const VECTOR_REFUSED: u32 = VECTOR_FIRST + 3;
 /// `VECTOR_RESULTS + lane` for the four 128-bit lanes of a zmm register.
-const VECTOR_RESULTS: u32 = 17;
+const VECTOR_RESULTS: u32 = VECTOR_FIRST + 4;
 /// `VECTOR_CACHE_FIRST + slot` for the slots of `VectorCache`.
 const VECTOR_CACHE_FIRST: u32 = VECTOR_RESULTS + VECTOR_LANES;
 const VECTOR_CACHE_SLOTS: usize = 10;
 const V128_LOCALS: u32 = VECTOR_CACHE_FIRST + VECTOR_CACHE_SLOTS as u32 - VECTOR_FIRST;
-const _: () = assert!(VECTOR_FIRST == 1 + I32_LOCALS + I64_LOCALS);
+/// More v128 locals for the lowerings in `emit_wasm/`, free between instructions too, which name
+/// them themselves. Declared only in a block that has one of those (`Gen::extra_vector_locals`):
+/// every declared local is set to zero whenever the block runs.
+const VECTOR_EXTRA_FIRST: u32 = VECTOR_FIRST + V128_LOCALS;
+const VECTOR_EXTRA_LOCALS: u32 = 14;
 
 const GUEST_RAX: u8 = 0;
 const GUEST_RCX: u8 = 1;
@@ -283,8 +319,6 @@ const PARITY_BYTE_MASK: i64 = 0xff;
 const LOW_DWORD: i64 = 0xffff_ffff;
 /// An arithmetic shift by this fills every bit with the sign (`cdq`, `cqo`).
 const SIGN_FILL_SHIFT: i64 = 63;
-/// The `SzpCfOf` word for CF = OF = 1.
-const CF_AND_OF: i64 = 3;
 
 const SHIFT_ROL: u8 = 0;
 const SHIFT_ROR: u8 = 1;
@@ -294,6 +328,7 @@ const SHIFT_SAL_ALIAS: u8 = 6;
 const SHIFT_SAR: u8 = 7;
 /// `SzpCfOf` packs CF in bit 0 and OF in bit 1 of `lazy_src`.
 const SHIFT_OF_BIT: i64 = 1;
+const CF_AND_OF: i64 = 3;
 /// Shift counts of 8-, 16- and 32-bit operands are masked to five bits, not to the width (SDM,
 /// SHL), so a narrow shift can move every bit out.
 const NARROW_SHIFT_COUNT_MASK: i64 = 0x1f;
@@ -365,22 +400,58 @@ pub(crate) struct Addrs {
     /// Table slot of the chain stub that also fills a link cell (`compile_chain_stub`), or 0
     /// when exits are not linked.
     pub chain_link: u32,
-    /// Address of `SharedJit::valid`, the per-block validity bytes a linked exit checks.
-    pub valid: u32,
+    /// Address of the jump targets (`wasm::JumpTargets`), or 0 when exits do not look there.
+    pub jump_targets: u32,
     /// The host compiles fixed-width SIMD, which the vector lowerings other than moves need.
     pub simd: bool,
+    pub fused: FusedHost,
+    /// Blocks start with the way out that the compile worker warms them up by
+    /// (`Code::enter_unless_warming`).
+    pub warmable: bool,
     /// Address of the CRC-32C slicing-by-4 tables (`cpu::crc32c_tables`, 1 KiB each, the byte
     /// table first) that crc32 looks bytes up in.
     pub crc32c_tables: u32,
 }
 
+/// The jump targets: a direct-mapped table from guest rip to the block last entered there, which
+/// the exits that cannot be linked (indirect ones, and those to other pages) look in themselves
+/// before they ask the chain stub (`Gen::chain_exit`). An entry is the rip, then a word that is
+/// the block's table slot with the stamp (`Cpu::jump_stamp`) it was made under above it: exact
+/// for as long as that stamp stands, without a look at the exec TLB or the block's validity.
+/// Only the chain stub makes entries, after its full hit path.
+const JUMP_TARGET_RIP: u32 = 0;
+const JUMP_TARGET_WORD: u32 = 8;
+pub(crate) const JUMP_TARGET_SHIFT: u32 = 4;
+pub(crate) const JUMP_TARGET_BITS: u32 = 12;
+/// The bits of an entry's word below the stamp.
+pub(crate) const JUMP_TARGET_SLOT_BITS: u32 = 24;
+
+/// Leaves the address of the jump target entry for the guest address in `rip` in `entry`.
+fn jump_target_entry(c: &mut Code, jump_targets: u32, rip: u32, entry: u32) {
+    // The page's low bits over the offset in it.
+    c.local_get(rip)
+        .op(op::I32_WRAP_I64)
+        .local_tee(entry)
+        .local_get(entry)
+        .i32_const(JUMP_TARGET_BITS as i32)
+        .op(op::I32_SHR_U)
+        .op(op::I32_XOR)
+        .i32_const((1 << JUMP_TARGET_BITS) - 1)
+        .op(op::I32_AND)
+        .i32_const(JUMP_TARGET_SHIFT as i32)
+        .op(op::I32_SHL)
+        .i32_const(jump_targets as i32)
+        .op(op::I32_ADD)
+        .local_set(entry);
+}
+
 /// A link cell: where a block's exit to a fixed address in its own page remembers the block it
 /// leads to, so the next time it can tail-call it directly instead of going through the chain
 /// stub. The block index sits at offset 0 and the table slot at offset 4 (one little-endian
-/// `u64` on the Rust side, `wasm::Block::_links`). Only the linking stub writes a cell, and only
-/// after its full hit path; a cell is trusted as long as the block it names is valid, which is
-/// enough because cells belong to their block and are freed with it at a flush, the only time
-/// block indices are reused.
+/// `u64` on the Rust side, `wasm::Block::_links`); slot 0, the null function, is an empty cell.
+/// Only the linking stub writes a cell, and only after its full hit path. A cell is trusted for as
+/// long as its own block is valid: the block it names decoded from the same page, and a page's
+/// blocks are dropped together.
 pub(crate) const LINK_CELL_BLOCK: u32 = 0;
 pub(crate) const LINK_CELL_SLOT: u32 = 4;
 pub(crate) const LINK_CELL_SIZE: u32 = 8;
@@ -405,12 +476,38 @@ pub(crate) struct CompiledBlock {
     /// The block's function body, a `BLOCK_TYPE` function with `I32_LOCALS` and `I64_LOCALS`
     /// (`function`); `wasm_encode::module_of_functions` wraps one or several in a module.
     pub code: Vec<u8>,
+    pub hints: Vec<BranchHint>,
     /// Guest instructions lowered inline.
     pub inlined: u32,
     /// Flag records the block leaves out because a later instruction overwrites them.
     pub flag_records_skipped: u32,
-    /// `V128_LOCALS` when the body uses them, else 0 (see `VECTOR_FIRST`).
+    /// `V128_LOCALS`, and `VECTOR_EXTRA_LOCALS` more, when the body uses them, else 0.
     pub v128_locals: u32,
+    #[cfg(jit_profile)]
+    pub profile: Option<super::profile::BlockProfile>,
+}
+
+/// What an instruction still has to do when its store is done, as `Gen::mem_store` wants it.
+#[derive(Clone, Copy)]
+struct Completion<'a, 'f> {
+    next: u64,
+    /// Everything but `Cpu::rip`; it runs on a path that leaves the block, so it must not change
+    /// the generator's state.
+    finish: &'f dyn Fn(&mut Gen<'a>),
+}
+
+/// The blocks `Gen::begin_access` opens.
+const ACCESS_BLOCKS: u32 = 2;
+
+/// What `Gen::begin_vector_access` opened.
+#[derive(Clone, Copy, PartialEq)]
+enum VectorAccess {
+    /// Nothing: a register operand, and the block checked the gate before.
+    Unconditional,
+    /// An `if` on the gate.
+    Gated,
+    /// `Gen::begin_access`, for a memory operand.
+    Memory,
 }
 
 /// The read-modify-write of a memory operand that `Gen::memory_rmw` lowers.
@@ -428,7 +525,7 @@ enum RmwOp {
     BitTest(u8, u32),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum ShiftKind {
     Shl,
     Shr,
@@ -443,29 +540,8 @@ enum BitScan {
     Lzcnt,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum FusedOp {
-    Add,
-    Sub,
-    Logic,
-}
-
-/// What the locals `LHS`, `RHS` and `RES` hold: the operands and (masked) result of the last
-/// flag-writing instruction, so conditions need no call.
-#[derive(Clone, Copy, PartialEq)]
-struct Fused {
-    op: FusedOp,
-    size: u8,
-    /// False after inc/dec: CF is the carry-in, which only the lazy record knows.
-    carry_known: bool,
-}
-
 fn opcode_register(insn: &Insn) -> u8 {
     (insn.op as u8 & OPCODE_REG_MASK) | ((insn.rex & GUEST_REX_B) << REX_B_REG_SHIFT)
-}
-
-fn has_fs_gs_override(insn: &Insn) -> bool {
-    matches!(insn.seg as usize, SEG_FS | SEG_GS)
 }
 
 fn register_offset(reg: u8, high: bool) -> u32 {
@@ -531,30 +607,31 @@ pub(crate) struct Gen<'a> {
     /// Generated code embeds addresses into this slice (for `helper_exec`), so the caller must
     /// keep it alive as long as the block.
     insns: &'a [Insn],
-    flags: Option<Fused>,
+    flags: FlagState,
     /// Block index of the last instruction whose clock read was paid for in advance; see
     /// `Gen::helper`.
     prepaid_insns: u32,
     pub inlined: u32,
     /// Offset of the block's first instruction in its page.
     entry_rip: u64,
-    /// The lazy record of the last flag writer, not stored yet: its operation and size, with
-    /// `RES` and this local (`RHS`, or `CARRY` for inc/dec) holding its values. Stored where
-    /// something can read the record (`Gen::flush_flags`, `Gen::materialize_flags`), and dropped
-    /// when the next flag writer replaces it, which is most of the time.
-    pending_record: Option<(LazyFlagsOp, u8, u32)>,
     pub flag_records_skipped: u32,
     /// Address of the block's `link_count` link cells (`link_cells_for`), or 0 when its exits
     /// are not linked.
     link_cells: u32,
     link_count: u32,
     links_used: u32,
+    /// Exits whose target replaces the flags unseen (`blocks::flag_dead_exits`).
+    flag_dead_exits: &'a [u64],
     /// Whether the instruction being lowered is the block's last: a conditional branch anywhere
     /// else is a side exit, and the block goes on after it.
     last: bool,
     /// The block jumps back to its own first instruction, and its body is a wasm `loop` opened
     /// at this `Code::depth` (`Gen::back_edge`).
     self_loop: Option<u32>,
+    /// The `Code::depth` of the wasm `block` around the body, behind which `finish` puts the one
+    /// copy of what every exit without a link does (`Gen::unlinked_exits`); `None` without
+    /// chaining.
+    unlinked_exits: Option<u32>,
     /// The block's internal branches and joins (`blocks::RegionPlan`), set by `compile`.
     plan: RegionPlan,
     /// For each internal branch (by its instruction's index), the `Code::depth` of the wasm
@@ -571,8 +648,14 @@ pub(crate) struct Gen<'a> {
     evex_gated: bool,
     /// The same for `Cpu::vex_gate`, which the AVX-512 gate implies and the SSE one does not.
     vex_gated: bool,
+    /// MXCSR has the bits of `MXCSR_HOST_EXACT` (`Gen::float_vector`). What the interpreter runs
+    /// on an inline instruction's slow path only sets more of its flags; what loads it runs
+    /// through `helper`, after which nothing is known (`Gen::after_instruction`).
+    mxcsr_exact: bool,
     /// The block uses the v128 locals (`VECTOR_FIRST`...), so its function declares them.
     vector_locals: bool,
+    /// ... and those from `VECTOR_EXTRA_FIRST`. Set together with `vector_locals`.
+    extra_vector_locals: bool,
     vector_cache: VectorCache,
     /// Set by an instruction whose lowering keeps the vector cache right itself: it writes
     /// guest vector lanes only through `commit_lane`, `store_lane` or `forget_lane`.
@@ -587,40 +670,99 @@ pub(crate) struct Gen<'a> {
     legacy32: bool,
     /// The instruction being lowered and its rip, for `legacy_segment`'s fallback.
     current: (usize, u64),
+    /// The `Code::depth` where its lowering starts, for `reach`.
+    instruction_depth: u32,
     /// The `Code::depth` of the wasm `block` around an instruction with an FS or GS override in
     /// 32-bit code: `legacy_segment`'s interpreter fallback branches out of it, past the inline
     /// code. `None` outside such an instruction.
     segment_exit: Option<u32>,
     /// `legacy_segment` emitted its check for the current instruction.
     segment_checked: bool,
+    /// The guest `rip` of every instruction, as `compile` got them.
+    rips: Vec<u64>,
+    /// The memory operand that `mem_load` and `mem_store` access; `None` when it is in `ADDR`.
+    operand: Option<GuestAddress>,
+    translations: [Option<Translation>; TRANSLATION_SLOTS],
+    /// Slots that ever held one, a bit each.
+    translations_used: u32,
+    /// Guest registers written since `sync_translations`, a bit each.
+    written: u16,
+}
+
+/// A page translation that `TRANSLATION_HOSTS + slot` holds, checked by one probe for a range of
+/// guest addresses so that the accesses inside it need none (`Gen::reach`, the aarch64
+/// `emit::Translation`). At run time the local is right for that whole range or 0, which every use
+/// tests: a miss of the shared probe leaves 0, and so does every slow path that comes back into the
+/// block (`Gen::zero_translations`), as what it calls may fault pages in, flush the TLB or make a
+/// code page read-only. A call on the way everything takes has the generator forget it instead
+/// (`Gen::helper`). Nothing else changes this vCPU's TLB inside a block.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Translation {
+    key: AddressKey,
+    /// Displacements from `key` of the first and last byte checked. The local holds the address of
+    /// the first, so every access is at an offset that a memarg can hold.
+    low: i64,
+    high: i64,
+    /// The probe was a store's. A load's does not see read-only pages, code pages and pages the
+    /// dirty log watches, all of which a store must miss.
+    writable: bool,
+    /// What is left of `probe_groups::Group::reuse`, to pick which one to give up.
+    expected_uses: u32,
+}
+
+impl Translation {
+    fn covers(&self, address: GuestAddress, bytes: u32, stores: bool) -> bool {
+        self.key == address.key
+            && address.displacement >= self.low
+            && address
+                .displacement
+                .checked_add(bytes as i64 - 1)
+                .is_some_and(|last| last <= self.high)
+            && (self.writable || !stores)
+    }
 }
 
 /// What the generator knows at a join that it may keep when every way in knows the same
 /// (`Gen::enter_join`).
 #[derive(Clone, Copy, Default)]
 struct JoinState {
-    flags: Option<Fused>,
-    pending_record: Option<(LazyFlagsOp, u8, u32)>,
+    /// `None` when the ways in disagree: the flags are then in `Cpu`.
+    flags: Option<FlagState>,
     sse_gated: bool,
     /// The block already checked `VectorGate::Mmx`, alone or in the SSE gate.
     mmx_gated: bool,
     evex_gated: bool,
     vex_gated: bool,
+    mxcsr_exact: bool,
     vector_cache: VectorCache,
+    translations: [Option<Translation>; TRANSLATION_SLOTS],
 }
 
 impl JoinState {
     fn meet(self, other: JoinState) -> JoinState {
         JoinState {
-            flags: self.flags.filter(|_| self.flags == other.flags),
+            flags: self.flags.zip(other.flags).and_then(|(a, b)| a.meet(b)),
             vector_cache: self.vector_cache.meet(other.vector_cache),
-            pending_record: self
-                .pending_record
-                .filter(|_| self.pending_record == other.pending_record),
+            // How much use is left is a guess, which does not have to agree.
+            translations: core::array::from_fn(|slot| {
+                let (held, others) = (self.translations[slot]?, other.translations[slot]?);
+                let expected_uses = held.expected_uses.min(others.expected_uses);
+                let held = Translation {
+                    expected_uses,
+                    ..held
+                };
+                (held
+                    == Translation {
+                        expected_uses,
+                        ..others
+                    })
+                .then_some(held)
+            }),
             sse_gated: self.sse_gated && other.sse_gated,
             mmx_gated: self.mmx_gated && other.mmx_gated,
             evex_gated: self.evex_gated && other.evex_gated,
             vex_gated: self.vex_gated && other.vex_gated,
+            mxcsr_exact: self.mxcsr_exact && other.mxcsr_exact,
         }
     }
 }
@@ -648,6 +790,8 @@ impl JoinState {
 #[derive(Clone, Copy, Default)]
 struct VectorCache {
     offsets: [Option<u32>; VECTOR_CACHE_SLOTS],
+    /// What the floating-point lowerings know about the values, nothing for an empty slot.
+    ordinary: [OrdinaryLanes; VECTOR_CACHE_SLOTS],
     last_used: [u32; VECTOR_CACHE_SLOTS],
     clock: u32,
 }
@@ -661,6 +805,7 @@ impl VectorCache {
             if *held != other.offsets[slot] {
                 *held = None;
             }
+            met.ordinary[slot] = met.ordinary[slot].meet(other.ordinary[slot]);
         }
         met
     }
@@ -687,9 +832,24 @@ impl VectorCache {
                         .unwrap_or(0)
                 })
         });
-        self.offsets[slot] = Some(offset);
+        if self.offsets[slot] != Some(offset) {
+            self.offsets[slot] = Some(offset);
+            self.ordinary[slot] = OrdinaryLanes::default();
+        }
         self.touch(slot);
         slot
+    }
+
+    fn ordinary(&self, offset: u32) -> OrdinaryLanes {
+        self.slot_of(offset)
+            .map_or_else(OrdinaryLanes::default, |slot| self.ordinary[slot])
+    }
+
+    /// Records what is known of the value last stored to `offset`.
+    fn set_ordinary(&mut self, offset: u32, known: OrdinaryLanes) {
+        if let Some(slot) = self.slot_of(offset) {
+            self.ordinary[slot] = known;
+        }
     }
 
     fn forget(&mut self, offset: u32) {
@@ -709,17 +869,18 @@ impl<'a> Gen<'a> {
             c: Code::default(),
             addrs,
             insns,
-            flags: None,
+            flags: FlagState::default(),
             prepaid_insns: 0,
             inlined: 0,
             entry_rip: 0,
-            pending_record: None,
             flag_records_skipped: 0,
             link_cells,
             link_count,
             links_used: 0,
+            flag_dead_exits: &[],
             last: false,
             self_loop: None,
+            unlinked_exits: None,
             plan: RegionPlan::default(),
             branch_landings: Vec::new(),
             join_blocks: Vec::new(),
@@ -727,7 +888,9 @@ impl<'a> Gen<'a> {
             mmx_gated: false,
             evex_gated: false,
             vex_gated: false,
+            mxcsr_exact: false,
             vector_locals: false,
+            extra_vector_locals: false,
             vector_cache: VectorCache::default(),
             uses_vector_cache: false,
             vector_clobbering_calls: 0,
@@ -735,8 +898,14 @@ impl<'a> Gen<'a> {
                 .first()
                 .is_some_and(|insn| insn.mode != CodeMode::Long64),
             current: (0, 0),
+            instruction_depth: 0,
             segment_exit: None,
             segment_checked: false,
+            rips: Vec::new(),
+            operand: None,
+            translations: [None; TRANSLATION_SLOTS],
+            translations_used: 0,
+            written: 0,
         }
     }
 
@@ -744,16 +913,20 @@ impl<'a> Gen<'a> {
     /// `vector_clobbering_calls` was `clobbering_before` (see `VectorCache`).
     fn after_instruction(&mut self, index: usize, clobbering_before: u32) {
         let uses_cache = core::mem::take(&mut self.uses_vector_cache);
+        self.mxcsr_exact &= self.vector_clobbering_calls == clobbering_before;
         if self.vector_clobbering_calls != clobbering_before
             || !(uses_cache || super::vector::leaves_vector_registers_alone(&self.insns[index]))
         {
             self.vector_cache.clear();
         }
+        self.sync_translations(Some(index));
+        self.operand = None;
     }
 
     /// Loads every slot of the vector cache from `Cpu`, after a call that may have written the
     /// lanes they hold.
     fn reload_vector_cache(&mut self) {
+        let outer = self.c.enter_role(Role::VectorMove);
         for (slot, offset) in self.vector_cache.offsets.into_iter().enumerate() {
             if let Some(offset) = offset {
                 self.c
@@ -762,14 +935,17 @@ impl<'a> Gen<'a> {
                     .local_set(VECTOR_CACHE_FIRST + slot as u32);
             }
         }
+        self.c.leave_role(outer);
     }
 
     /// Pushes the guest lane at `Cpu` offset `offset`, from its slot, or from memory into one.
     fn load_lane(&mut self, offset: u32) {
+        let outer = self.c.enter_role(Role::VectorMove);
         self.vector_locals = true;
         if let Some(slot) = self.vector_cache.slot_of(offset) {
             self.vector_cache.touch(slot);
             self.c.local_get(VECTOR_CACHE_FIRST + slot as u32);
+            self.c.leave_role(outer);
             return;
         }
         let slot = self.vector_cache.claim(offset);
@@ -777,16 +953,21 @@ impl<'a> Gen<'a> {
             .local_get(CPU)
             .simd_mem(simd::V128_LOAD, offset)
             .local_tee(VECTOR_CACHE_FIRST + slot as u32);
+        self.c.leave_role(outer);
     }
 
     /// Stores the v128 on the stack (above a `CPU` pushed before it) to the guest lane at `Cpu`
     /// offset `offset`, and keeps it in a slot.
     fn store_lane(&mut self, offset: u32) {
+        let outer = self.c.enter_role(Role::VectorMove);
         self.vector_locals = true;
         let slot = self.vector_cache.claim(offset);
+        self.vector_cache
+            .set_ordinary(offset, OrdinaryLanes::default());
         self.c
             .local_tee(VECTOR_CACHE_FIRST + slot as u32)
             .simd_mem(simd::V128_STORE, offset);
+        self.c.leave_role(outer);
     }
 
     /// For a lane written to `Cpu` other than through `store_lane`.
@@ -815,6 +996,25 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Stores the i64 on the stack (above a `CPU` pushed before it) as the `bytes` (4 or 8) at
+    /// byte `offset` of 128-bit lane 0 of vector register `register`, the rest of it from
+    /// register `rest`. The whole lane goes to `Cpu` and its slot: a load of 16 bytes right after
+    /// a store of part of them waits for the store. Clobbers `VALUE`.
+    fn merge_register_part(&mut self, register: u8, rest: u8, offset: u32, bytes: u8) {
+        self.c.local_set(VALUE);
+        self.push_register_lane(rest, 0);
+        self.c.local_get(VALUE);
+        if bytes == 8 {
+            self.c
+                .extract_lane(simd::I64X2_REPLACE_LANE, (offset / 8) as u8);
+        } else {
+            self.c
+                .op(op::I32_WRAP_I64)
+                .extract_lane(simd::I32X4_REPLACE_LANE, (offset / 4) as u8);
+        }
+        self.store_lane(vector_lane_offset(register, 0) as u32);
+    }
+
     /// Turns the i64 on the stack into a v128 with it as the low quadword and zero above, the
     /// lane a zero-extending move (movd, movq, movss and movsd from memory) leaves.
     fn low_quadword_lane(&mut self) {
@@ -829,10 +1029,18 @@ impl<'a> Gen<'a> {
         self.c.op(op::END);
     }
 
-    /// Closes the function body, and the self-loop around it if there is one.
+    /// Closes the function body, and the self-loop around it if there is one, and puts the unlinked
+    /// exits' code behind it.
     fn finish(&mut self) {
         if self.self_loop.is_some() {
             self.end();
+            // Never reached, but to the validator the end of a loop without a result is, and the
+            // function owes an i64 there.
+            self.c.op(op::UNREACHABLE);
+        }
+        if self.unlinked_exits.is_some() {
+            self.end();
+            self.unlinked_exits();
         }
         self.end();
     }
@@ -918,24 +1126,25 @@ impl<'a> Gen<'a> {
     }
 
     /// What a join keeps when every way in agrees on it (`enter_join`).
-    fn join_state(&self) -> JoinState {
+    fn join_state(&mut self) -> JoinState {
+        self.sync_translations(None);
         JoinState {
-            flags: self.flags,
-            pending_record: self.pending_record,
+            flags: Some(self.flags),
             sse_gated: self.sse_gated,
             mmx_gated: self.mmx_gated,
             evex_gated: self.evex_gated,
             vex_gated: self.vex_gated,
+            mxcsr_exact: self.mxcsr_exact,
             vector_cache: self.vector_cache,
+            translations: self.translations,
         }
     }
 
     /// Starts instruction `index`, a join of the region: closes the landings of the branches to
     /// it, each with the code that makes its accounting what the join expects, and the join's
-    /// own block. The join keeps what every way in agrees on (`JoinState`): the fused flag locals
-    /// and the deferred record, which name locals that hold on each way in the values they were
-    /// made from, the gates checked and the vector cache's common slots. Otherwise each way in
-    /// stores its record. Every way in pays up to the same `prepaid_insns`.
+    /// own block. The join keeps what every way in agrees on (`JoinState`): the flags, whose
+    /// locals hold on each way in the values they were made from, the gates checked and the
+    /// vector cache's common slots. Otherwise each way in stores its flag record. Every way in pays up to the same `prepaid_insns`.
     ///
     /// `icount` accounting in a region counts list positions, which is what every exit and
     /// prepayment already does with the instruction index. A branch that jumps over `s`
@@ -961,7 +1170,7 @@ impl<'a> Gen<'a> {
         let state = state.unwrap_or_default();
         let join_depth = self.join_blocks[index].expect("every join has a block");
         if falls_into {
-            if state.pending_record.is_none() {
+            if state.flags.is_none() {
                 self.flush_flags();
             }
             if prepaid > self.prepaid_insns {
@@ -974,10 +1183,11 @@ impl<'a> Gen<'a> {
         }
         for (position, &(branch, branch_prepaid, branch_state)) in branches.iter().enumerate() {
             self.end();
-            if state.pending_record.is_none()
-                && let Some((lazy, size, src)) = branch_state.pending_record
+            self.c.count_from(None, "internal branch");
+            if state.flags.is_none()
+                && let Some(flags) = branch_state.flags
             {
-                self.store_lazy(lazy, size, src);
+                self.store_flags(flags);
             }
             let skipped = (index - branch - 1) as i64;
             let adjustment = prepaid as i64 - branch_prepaid as i64 - skipped;
@@ -1008,37 +1218,47 @@ impl<'a> Gen<'a> {
             }
         }
         self.end();
-        self.pending_record = state.pending_record;
-        self.flags = state.flags;
+        self.flags = state.flags.unwrap_or_default();
         self.prepaid_insns = prepaid;
         self.sse_gated = state.sse_gated;
         self.mmx_gated = state.mmx_gated;
         self.evex_gated = state.evex_gated;
         self.vex_gated = state.vex_gated;
+        self.mxcsr_exact = state.mxcsr_exact;
         self.vector_cache = state.vector_cache;
+        self.translations = state.translations;
     }
 
     /// Ends the block at a fixed guest address.
+    ///
+    /// When the code there replaces the flags unseen, only the ways that do not go straight to
+    /// it, where an interrupt may be delivered first, store the record.
     fn chain_to(&mut self, rip: u64, retired: u32) {
-        self.materialize_flags();
+        let outer = self.c.enter_role(Role::Exit);
+        let flags_dead = self.flag_dead_exits.contains(&rip);
         if let Some(loop_depth) = self.self_loop
             && rip == self.entry_rip
         {
-            self.back_edge(loop_depth, retired);
+            self.back_edge(loop_depth, retired, flags_dead);
+            self.c.leave_role(outer);
             return;
         }
-        self.store_rip(rip);
+        self.c.local_get(CPU);
+        self.rip_to(rip);
+        self.c.local_tee(EXIT_RIP).mem(op::I64_STORE, RIP);
         match self.next_link_cell(rip) {
-            Some(cell) => self.linked_exit(cell, retired),
+            Some(cell) => self.linked_exit(cell, retired, flags_dead),
             None => {
-                self.count_transition(if rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
+                self.materialize_flags();
+                let kind = if rip >> PAGE_SHIFT == self.entry_rip >> PAGE_SHIFT {
                     Transition::StubSamePage
                 } else {
                     Transition::StubCrossPage
-                });
-                self.chain_exit(retired)
+                };
+                self.exit_to_known_rip(kind, retired);
             }
         }
+        self.c.leave_role(outer);
     }
 
     /// One more of `kind` (`jit::transitions`), with the `jit-stats` feature; nothing without.
@@ -1075,15 +1295,9 @@ impl<'a> Gen<'a> {
         Some(cell)
     }
 
-    /// `chain_exit` through link cell `cell`, with `Cpu::rip` stored: the event budget and
-    /// `block_exit_requested` checks the stub would make (in that order: a store of this very
-    /// block may have invalidated the target), then the cell's block, if still valid, is
-    /// tail-called directly. Otherwise the linking stub runs the full lookup and, on a hit,
-    /// fills the cell for next time.
-    ///
-    /// The valid byte is checked before the slot is used: an empty cell names the sentinel
-    /// block `wasm::NO_BLOCK`, never valid, and holds slot 0, the null function, which traps.
-    fn linked_exit(&mut self, cell: u32, retired: u32) {
+    /// Pays `icount` for an exit after `retired` instructions, the successor's first included, and
+    /// leaves it in `SCRATCH`.
+    fn pay(&mut self, retired: u32) {
         let owed = retired - self.prepaid_insns;
         self.c
             .local_get(CPU)
@@ -1094,8 +1308,16 @@ impl<'a> Gen<'a> {
             .local_tee(SCRATCH)
             .mem(op::I64_STORE, ICOUNT);
         if self.prepaid_insns > 0 {
+            // The next block's own accounting must not subtract this block's prepayment.
             self.store_cpu_u64(PREPAID_ICOUNT, 0);
         }
+    }
+
+    /// With the `icount` just paid in `SCRATCH`, opens a wasm `block` around the way straight to the
+    /// successor, which the caller ends in front of its stub call: the event budget and
+    /// `block_exit_requested` checks the stub would make leave it (in that order: a store of this
+    /// very block may have invalidated the target).
+    fn begin_checked_exit(&mut self) {
         self.c.begin_block();
         self.c
             .local_get(SCRATCH)
@@ -1107,25 +1329,49 @@ impl<'a> Gen<'a> {
             .local_get(CPU)
             .mem(op::I32_LOAD8_U, BLOCK_EXIT_REQUESTED)
             .br_if(0);
-        self.c
-            .i32_const(cell as i32)
-            .mem(op::I32_LOAD, LINK_CELL_BLOCK)
-            .mem(op::I32_LOAD8_U, self.addrs.valid)
-            .op(op::I32_EQZ)
-            .br_if(0);
-        self.c
-            .local_get(CPU)
-            .i32_const(cell as i32)
-            .mem(op::I32_LOAD, LINK_CELL_SLOT);
+    }
+
+    /// Tail-calls the block in the table slot on the stack, with the `Cpu` below it.
+    fn call_slot(&mut self) {
         match self.addrs.calls {
             Calls::Table(_) => self.c.return_call_indirect(BLOCK_TYPE),
             Calls::Imported(_) => self.c.return_call(import::DISPATCH),
         };
+    }
+
+    /// The exit through link cell `cell`, with `Cpu::rip` stored: a tail call of the block in it,
+    /// or else of the linking stub, which runs the full lookup and, on a hit, fills the cell for
+    /// next time.
+    ///
+    /// The block in the cell needs no validity check: it decoded from the page this one did, and
+    /// a page's blocks are dropped together (`wasm::State::invalidate_blocks_of`). A write that
+    /// drops them while this block runs sets `block_exit_requested`.
+    ///
+    /// The stub may stop for an interrupt, so `flags_dead` flags are stored in front of it.
+    fn linked_exit(&mut self, cell: u32, retired: u32, flags_dead: bool) {
+        let outer = self.c.enter_role(Role::Exit);
+        if !flags_dead {
+            self.materialize_flags();
+        }
+        self.pay(retired);
+        self.begin_checked_exit();
+        self.c
+            .i32_const(cell as i32)
+            .mem(op::I32_LOAD, LINK_CELL_SLOT)
+            .local_tee(SLOT)
+            .op(op::I32_EQZ)
+            .br_if(0);
+        self.c.local_get(CPU).local_get(SLOT);
+        self.call_slot();
         self.end();
+        if flags_dead {
+            self.materialize_flags();
+        }
         self.c
             .local_get(CPU)
             .i32_const(cell as i32)
             .return_call_import(import::CHAIN_LINK, &self.addrs.calls);
+        self.c.leave_role(outer);
     }
 
     /// Goes round a block that jumps back to its own start again without leaving it: the exit
@@ -1134,84 +1380,132 @@ impl<'a> Gen<'a> {
     /// (which then returns to the run loop) when one fails, with `Cpu::rip` stored only then.
     /// The validity check is not needed: only a write to the block's page invalidates it, and
     /// that sets `block_exit_requested`, which `smc_check` after a store, a helper's status and
-    /// this check all see. The loop's head starts from the state a block starts from: no fused
-    /// flags (the lazy record is always stored before an exit) and nothing prepaid (paid here).
-    fn back_edge(&mut self, loop_depth: u32, retired: u32) {
-        let owed = retired - self.prepaid_insns;
-        self.c
-            .local_get(CPU)
-            .local_get(CPU)
-            .mem(op::I64_LOAD, ICOUNT)
-            .i64_const(owed as i64)
-            .op(op::I64_ADD)
-            .local_tee(SCRATCH)
-            .mem(op::I64_STORE, ICOUNT);
-        if self.prepaid_insns > 0 {
-            self.store_cpu_u64(PREPAID_ICOUNT, 0);
+    /// this check all see. The loop's head starts from the state a block starts from: the flags
+    /// in `Cpu` (stored here, unless the head replaces them unseen) and nothing prepaid (paid
+    /// here).
+    fn back_edge(&mut self, loop_depth: u32, retired: u32, flags_dead: bool) {
+        let outer = self.c.enter_role(Role::Exit);
+        if !flags_dead {
+            self.materialize_flags();
         }
-        self.c.begin_block();
-        self.c
-            .local_get(SCRATCH)
-            .local_get(CPU)
-            .mem(op::I64_LOAD, NEXT_EVENT)
-            .op(op::I64_GE_U)
-            .br_if(0);
-        self.c
-            .local_get(CPU)
-            .mem(op::I32_LOAD8_U, BLOCK_EXIT_REQUESTED)
-            .br_if(0);
+        self.pay(retired);
+        self.begin_checked_exit();
         let label = self.c.depth() - loop_depth;
         self.c.br(label);
         self.end();
+        if flags_dead {
+            self.materialize_flags();
+        }
         self.store_rip(self.entry_rip);
         self.c
             .local_get(CPU)
             .return_call_import(import::CHAIN, &self.addrs.calls);
+        self.c.leave_role(outer);
     }
 
     /// Ends the block at the guest address in local `target`.
     fn chain_to_local(&mut self, target: u32, retired: u32) {
+        let outer = self.c.enter_role(Role::Exit);
         self.count_transition(Transition::Indirect);
-        self.count_transition(Transition::StubIndirect);
         self.materialize_flags();
         self.c
             .local_get(CPU)
             .local_get(target)
+            .local_tee(EXIT_RIP)
             .mem(op::I64_STORE, RIP);
-        self.chain_exit(retired);
+        self.exit_to_known_rip(Transition::StubIndirect, retired);
+        self.c.leave_role(outer);
     }
 
-    /// Leaves for the block at `Cpu::rip`, with `retired` instructions done. With chaining that
-    /// is a tail call to the stub, which wants `icount` as just stored and already including the
-    /// successor's first instruction (see `compile_chain_stub`): the block pays for its own
-    /// instructions except those paid ahead of a helper, plus that one (the run loop's charge for
-    /// this block's first instruction stands in for the successor's). Without chaining it returns
-    /// to the run loop.
+    /// Leaves for the block at `Cpu::rip`, wherever that is, with `retired` instructions done. The
+    /// flags must be in `Cpu`: what the block there does with them is not known.
     fn chain_exit(&mut self, retired: u32) {
-        if self.addrs.chain == 0 {
-            self.exit_ok(retired);
-            return;
-        }
-        let owed = retired - self.prepaid_insns;
         self.c
             .local_get(CPU)
-            .local_get(CPU)
-            .mem(op::I64_LOAD, ICOUNT)
-            .i64_const(owed as i64)
-            .op(op::I64_ADD)
-            .mem(op::I64_STORE, ICOUNT);
-        if self.prepaid_insns > 0 {
-            // The next block's own accounting must not subtract this block's prepayment.
-            self.store_cpu_u64(PREPAID_ICOUNT, 0);
+            .mem(op::I64_LOAD, RIP)
+            .local_set(EXIT_RIP);
+        self.exit_to_known_rip(Transition::StubIndirect, retired);
+    }
+
+    /// `chain_exit` with `Cpu::rip` in `EXIT_RIP` too. With chaining it pays for its own instructions
+    /// except those paid ahead of a helper, plus the successor's first (the run loop's charge for
+    /// this block's first instruction stands in for that one), and goes on in `unlinked_exits`.
+    /// Without, it returns to the run loop.
+    fn exit_to_known_rip(&mut self, stub_kind: Transition, retired: u32) {
+        let outer = self.c.enter_role(Role::Exit);
+        match self.unlinked_exits {
+            None => self.exit_ok(retired),
+            Some(exits_depth) => {
+                self.pay(retired);
+                if transitions::counter_offset(stub_kind).is_some() {
+                    self.c.i64_const(stub_kind as i64).local_set(EXIT_KIND);
+                }
+                let label = self.c.depth() - exits_depth;
+                self.c.br(label);
+            }
+        }
+        self.c.leave_role(outer);
+    }
+
+    /// Where the exits that have no link meet, with the rip in `EXIT_RIP` and the `icount` just paid
+    /// in `SCRATCH`: a tail call of the block the jump targets have for that rip, else of the stub,
+    /// which wants `icount` as stored, already including the successor's first instruction (see
+    /// `compile_chain_stub`). Once per block, not at each of its exits, few of which ever run.
+    fn unlinked_exits(&mut self) {
+        self.c.count_from(None, "unlinked exits");
+        let outer = self.c.enter_role(Role::Exit);
+        self.begin_checked_exit();
+        if self.addrs.jump_targets != 0 {
+            jump_target_entry(&mut self.c, self.addrs.jump_targets, EXIT_RIP, SLOT);
+            self.c
+                .local_get(SLOT)
+                .mem(op::I64_LOAD, JUMP_TARGET_RIP)
+                .local_get(EXIT_RIP)
+                .op(op::I64_NE)
+                .br_if(0);
+            // Under the same stamp this leaves the slot; any other leaves bits above it.
+            self.c
+                .local_get(SLOT)
+                .mem(op::I64_LOAD, JUMP_TARGET_WORD)
+                .local_get(CPU)
+                .mem(op::I64_LOAD, JUMP_STAMP)
+                .op(op::I64_XOR)
+                .local_tee(SCRATCH)
+                .i64_const(1 << JUMP_TARGET_SLOT_BITS)
+                .op(op::I64_GE_U)
+                .br_if(0);
+            self.c
+                .local_get(CPU)
+                .local_get(SCRATCH)
+                .op(op::I32_WRAP_I64);
+            self.call_slot();
+        }
+        self.end();
+        for kind in [
+            Transition::StubSamePage,
+            Transition::StubCrossPage,
+            Transition::StubIndirect,
+        ] {
+            if transitions::counter_offset(kind).is_some() {
+                self.c
+                    .local_get(EXIT_KIND)
+                    .i64_const(kind as i64)
+                    .op(op::I64_EQ)
+                    .begin_if(BLOCK_VOID);
+                self.count_transition(kind);
+                self.end();
+            }
         }
         self.c
             .local_get(CPU)
             .return_call_import(import::CHAIN, &self.addrs.calls);
+        self.c.leave_role(outer);
     }
 
     /// With the helper status in `STATUS` non-zero, leaves the block reporting `insn_index`
     /// instructions retired (one more for `STATUS_EXIT_REQUESTED`, which retires the instruction).
     fn fail_exit(&mut self, insn_index: u32, status_can_request_exit: bool) {
+        let outer = self.c.enter_role(Role::Exit);
         if status_can_request_exit {
             self.c
                 .local_get(STATUS)
@@ -1226,6 +1520,7 @@ impl<'a> Gen<'a> {
             self.c.i64_const((insn_index as i64) << EXIT_COUNT_SHIFT);
         }
         self.c.local_get(STATUS).op(op::I64_OR).op(op::RETURN);
+        self.c.leave_role(outer);
     }
 
     /// With a helper's status on the stack, leaves the block when it is not zero.
@@ -1234,30 +1529,35 @@ impl<'a> Gen<'a> {
             .local_tee(STATUS)
             .op(op::I64_EQZ)
             .op(op::I32_EQZ)
+            .hint(false)
             .begin_if(BLOCK_VOID);
+        let arm = self.c.count_arm("failed helper");
         self.fail_exit(insn_index, status_can_request_exit);
+        self.c.resume_count(arm);
         self.end();
     }
 
     /// Run instruction `insn_index` through the interpreter. `terminal` ends the block after it.
     fn helper(&mut self, insn_index: usize, rip: u64, terminal: bool) {
+        self.translations = [None; TRANSLATION_SLOTS];
         self.flush_flags();
         let insn = &self.insns[insn_index] as *const Insn as usize as i32;
         self.prepay(insn_index);
+        let outer = self.c.enter_role(Role::Interpreter);
         self.c.local_get(CPU).i32_const(insn);
         self.rip_to(rip);
         self.c.call_import(import::EXEC, &self.addrs.calls);
         self.vector_clobbering_calls += 1;
         self.check_status(insn_index as u32, true);
+        self.c.leave_role(outer);
         if terminal && chains_after(&self.insns[insn_index]) {
             // `exec` left the target in `Cpu::rip`; the next block loads its own TLB base.
             self.count_transition(Transition::Indirect);
-            self.count_transition(Transition::StubIndirect);
             self.chain_exit(insn_index as u32 + 1);
         } else if terminal {
             self.exit_ok(insn_index as u32 + 1);
         }
-        self.flags = None;
+        self.flags_in_cpu();
     }
 
     /// The run loop already counted one instruction for the block. The interpreter (or inline
@@ -1266,6 +1566,7 @@ impl<'a> Gen<'a> {
     /// `prepaid_icount` not to count them again. Only on a path every later instruction of the
     /// block runs on: the prepayment is a translation-time fact from here on.
     fn prepay(&mut self, insn_index: usize) {
+        let outer = self.c.enter_role(Role::Exit);
         if insn_index as u32 > self.prepaid_insns {
             let owed = insn_index as u32 - self.prepaid_insns;
             self.c
@@ -1278,14 +1579,16 @@ impl<'a> Gen<'a> {
             self.store_cpu_u64(PREPAID_ICOUNT, insn_index as u64);
             self.prepaid_insns = insn_index as u32;
         }
+        self.c.leave_role(outer);
     }
 
     /// Runs instruction `insn_index` through the interpreter from inside a branch, as the slow
     /// path of an inline lowering, leaving the generator's state as the fast path leaves it: the
-    /// flags (the instruction must leave them alone), the fused locals, and the prepaid clock,
+    /// flags (the instruction must leave them alone), the flag locals, and the prepaid clock,
     /// which `helper` would advance for good. Here the clock is prepaid only for the call and
     /// handed back after it, so the code after the merge sees the same `icount` on both paths.
     fn helper_in_branch(&mut self, insn_index: usize, rip: u64) {
+        let arm = self.c.count_arm("slow path");
         self.materialize_flags();
         let insn = &self.insns[insn_index] as *const Insn as usize as i32;
         let owed = insn_index as u32 - self.prepaid_insns;
@@ -1297,11 +1600,13 @@ impl<'a> Gen<'a> {
         self.rip_to(rip);
         self.c.call_import(import::EXEC, &self.addrs.calls);
         self.check_status(insn_index as u32, true);
+        self.zero_translations();
         self.reload_vector_cache();
         if owed > 0 {
             self.add_to_icount(-(owed as i64));
             self.store_cpu_u64(PREPAID_ICOUNT, self.prepaid_insns as u64);
         }
+        self.c.resume_count(arm);
     }
 
     fn add_to_icount(&mut self, count: i64) {
@@ -1393,7 +1698,7 @@ impl<'a> Gen<'a> {
     /// zero the register's lanes above `bytes`). The inline path needs the gate to hold, an aligned form's
     /// operand to be aligned to `bytes`, and the operand to be inside one page with a TLB hit;
     /// otherwise the interpreter runs the instruction (`helper_in_branch`), which also raises
-    /// every fault. Returns true for a store to memory.
+    /// every fault.
     #[allow(clippy::too_many_arguments)]
     fn vector_move(
         &mut self,
@@ -1405,7 +1710,7 @@ impl<'a> Gen<'a> {
         next: u64,
         index: usize,
         rip: u64,
-    ) -> bool {
+    ) {
         let lanes = bytes / LANE_BYTES;
         let lane = |register: u8, lane: u32| vector_lane_offset(register, lane) as u32;
         // without SIMD the lanes move as i64 pairs and the written ones are forgotten (the cache
@@ -1441,7 +1746,9 @@ impl<'a> Gen<'a> {
                 if simd {
                     self.c.local_get(CPU);
                     self.push_register_lane(from, source_lane);
+                    let known = self.vector_cache.ordinary(lane(from, source_lane));
                     self.store_lane(lane(to, source_lane));
+                    self.vector_cache.set_ordinary(lane(to, source_lane), known);
                     continue;
                 }
                 self.forget_lane(lane(to, source_lane));
@@ -1459,33 +1766,17 @@ impl<'a> Gen<'a> {
                 self.helper_in_branch(index, rip);
                 self.end();
             }
-            return false;
+            return;
         }
         // EVEX compresses an 8-bit displacement: it counts in units of the operand size.
         let mut scaled = *insn;
         if insn.evex_disp8 {
             scaled.disp *= bytes as i64;
         }
-        self.ea(&scaled, next);
-        let gated = self.vector_gate(gate);
-        if aligned {
-            self.c
-                .local_get(ADDR)
-                .i64_const(bytes as i64 - 1)
-                .op(op::I64_AND)
-                .op(op::I64_EQZ);
-            if gated {
-                self.c.op(op::I32_AND);
-            }
-        }
-        self.tlb_probe(bytes as u8, if load { TLB_TAG_READ } else { TLB_TAG_WRITE });
-        if gated || aligned {
-            self.c.op(op::I32_AND);
-        }
-        self.c.begin_if(BLOCK_VOID);
-        // SLOT is done with once the addend is read: it holds the host address from here.
-        self.host_address();
-        self.c.local_set(SLOT);
+        self.operand(&scaled, next);
+        self.begin_access(BLOCK_VOID);
+        self.require_gate(gate);
+        self.host_operand(bytes, aligned, !load);
         for memory_lane in 0..lanes {
             let at = memory_lane * LANE_BYTES;
             if simd {
@@ -1526,10 +1817,9 @@ impl<'a> Gen<'a> {
         if load {
             zero_upper(self, insn.reg);
         }
-        self.c.op(op::ELSE);
+        self.slow_side();
         self.helper_in_branch(index, rip);
         self.end();
-        !load
     }
 
     /// kmov between an opmask register and a general register (`MaskToGeneral`: `reg` gets
@@ -1574,8 +1864,8 @@ impl<'a> Gen<'a> {
     /// the block has not checked it yet (`vector_gate`), and for a memory operand of `bytes`
     /// computes its address (an EVEX disp8 scaled by `bytes`), requires it aligned to `bytes`
     /// when `aligned`, and requires a TLB hit for all of it, leaving the host address in `SLOT`
-    /// inside the branch. Returns whether a branch was opened; `end_vector_access` closes it with
-    /// the interpreter as the other side.
+    /// inside the branch. Returns what was opened; `end_vector_access` closes it with the
+    /// interpreter as the other side.
     #[allow(clippy::too_many_arguments)]
     fn begin_vector_access(
         &mut self,
@@ -1585,49 +1875,88 @@ impl<'a> Gen<'a> {
         write: bool,
         gate: Option<VectorGate>,
         next: u64,
-    ) -> bool {
+    ) -> VectorAccess {
         if insn.md == MODRM_MOD_REGISTER {
-            let gated = self.vector_gate(gate);
-            if gated {
-                self.c.begin_if(BLOCK_VOID);
+            if self.vector_gate(gate) {
+                self.c.hint(true).begin_if(BLOCK_VOID);
+                return VectorAccess::Gated;
             }
-            return gated;
+            return VectorAccess::Unconditional;
         }
         let mut scaled = *insn;
         if insn.evex && insn.evex_disp8 {
             scaled.disp *= bytes as i64;
         }
-        self.ea(&scaled, next);
-        let gated = self.vector_gate(gate);
-        if aligned {
-            self.c
-                .local_get(ADDR)
-                .i64_const(bytes as i64 - 1)
-                .op(op::I64_AND)
-                .op(op::I64_EQZ);
-            if gated {
-                self.c.op(op::I32_AND);
-            }
-        }
-        self.tlb_probe(
-            bytes as u8,
-            if write { TLB_TAG_WRITE } else { TLB_TAG_READ },
-        );
-        if gated || aligned {
-            self.c.op(op::I32_AND);
-        }
-        self.c.begin_if(BLOCK_VOID);
-        self.host_address();
-        self.c.local_set(SLOT);
-        true
+        self.operand(&scaled, next);
+        self.begin_access(BLOCK_VOID);
+        self.require_gate(gate);
+        self.host_operand(bytes, aligned, write);
+        VectorAccess::Memory
     }
 
-    fn end_vector_access(&mut self, opened: bool, index: usize, rip: u64) {
-        if opened {
-            self.c.op(op::ELSE);
-            self.helper_in_branch(index, rip);
-            self.end();
+    fn end_vector_access(&mut self, opened: VectorAccess, index: usize, rip: u64) {
+        match opened {
+            VectorAccess::Unconditional => return,
+            VectorAccess::Gated => {
+                self.c.op(op::ELSE);
+            }
+            VectorAccess::Memory => self.slow_side(),
         }
+        self.helper_in_branch(index, rip);
+        self.end();
+    }
+
+    /// `vector_gate` as a condition of the access just begun.
+    fn require_gate(&mut self, gate: Option<VectorGate>) {
+        if self.vector_gate(gate) {
+            self.require();
+        }
+    }
+
+    /// Points `SLOT` at the host address of the operand's `bytes`, which must be aligned to
+    /// `bytes` when `aligned`, or leaves the access just begun for its slow side.
+    fn host_operand(&mut self, bytes: u32, aligned: bool, stores: bool) {
+        let offset = self.reach(bytes, stores);
+        if offset != 0 {
+            self.c
+                .local_get(SLOT)
+                .i32_const(offset as i32)
+                .op(op::I32_ADD)
+                .local_set(SLOT);
+        }
+        if aligned {
+            self.require_alignment(bytes);
+        }
+    }
+
+    /// Leaves the access just begun for its slow side unless the operand's guest address is a
+    /// multiple of `bytes`. Never the host address: it tells only while guest RAM starts a page of
+    /// the host (`GuestRam::zeroed`, but not every test), and a misaligned operand must raise #GP.
+    fn require_alignment(&mut self, bytes: u32) {
+        let low_bits = bytes as i64 - 1;
+        match self.operand {
+            // Decided here: the block's page is aligned to more than any operand.
+            Some(GuestAddress {
+                key: AddressKey::Page,
+                displacement,
+            }) if displacement & low_bits == 0 => return,
+            Some(address) => self.push_address(match address.key {
+                AddressKey::Page => address,
+                AddressKey::Registers { .. } => GuestAddress {
+                    displacement: address.displacement & low_bits,
+                    ..address
+                },
+            }),
+            None => {
+                self.c.local_get(ADDR);
+            }
+        }
+        self.c
+            .op(op::I32_WRAP_I64)
+            .i32_const(low_bits as i32)
+            .op(op::I32_AND)
+            .op(op::I32_EQZ);
+        self.require();
     }
 
     /// Pushes 128-bit lane `lane` of the r/m operand: vector register `rm`, or the memory
@@ -2056,176 +2385,6 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// sqrt/add/mul/sub/min/div/max ps/pd/ss/sd (`FloatForm`) on wasm's own floating point,
-    /// inside the host-exact domain of `docs/plans/31-host-fpu.md`, where every host computes the
-    /// soft engine's bits (the aarch64 `Gen::float_vector` says why): zero or normal operands
-    /// (for min and max, not NaN either), and for the rounding operations, under the MXCSR of
-    /// `MXCSR_HOST_EXACT`, results that are normal and above the smallest normal. Outside it
-    /// the interpreter runs the whole instruction: every lane is computed into `VECTOR_RESULTS`
-    /// and checked before any is written. min and max are an ordered compare and a bitselect,
-    /// x86's "first < second ? first : second" (a NaN or two zeros give the second), never
-    /// wasm's min/max, whose NaN and signed-zero rules differ. A scalar form checks element 0
-    /// alone; the rest of its lane is the first operand's.
-    fn float_vector(
-        &mut self,
-        insn: &Insn,
-        form: FloatForm,
-        broadcast: bool,
-        next: u64,
-        index: usize,
-        rip: u64,
-    ) {
-        let double = form.double;
-        let rounds = form.op.rounds();
-        let unary = form.op == FloatOp::SquareRoot;
-        let lanes = form.bytes / LANE_BYTES;
-        let memory = insn.md != MODRM_MOD_REGISTER;
-        self.vector_locals = true;
-        self.uses_vector_cache = true;
-        // a broadcast reads one element, which EVEX never needs aligned
-        let opened = self.begin_vector_access(
-            insn,
-            if broadcast {
-                1 << form.element_log2()
-            } else {
-                form.memory_bytes()
-            },
-            form.aligned_memory() && !broadcast,
-            false,
-            Some(form.gate),
-            next,
-        );
-        self.load_broadcast(insn, broadcast, form.element_log2());
-        self.c.v128_const(0).local_set(VECTOR_REFUSED);
-        let first = form.first(insn);
-        for lane in 0..lanes {
-            if !unary || form.scalar {
-                self.push_register_lane(first, lane);
-                self.c.local_set(VECTOR_FIRST);
-            }
-            if !memory || broadcast {
-                self.push_second_lane(insn, broadcast, lane);
-            } else if form.scalar {
-                self.c.local_get(SLOT).simd_mem(
-                    if double {
-                        simd::V128_LOAD64_ZERO
-                    } else {
-                        simd::V128_LOAD32_ZERO
-                    },
-                    0,
-                );
-            } else {
-                self.c
-                    .local_get(SLOT)
-                    .simd_mem(simd::V128_LOAD, lane * LANE_BYTES);
-            }
-            self.c.local_set(VECTOR_SECOND);
-            if !unary {
-                self.refuse_outside_domain(VECTOR_FIRST, double, rounds);
-            }
-            self.refuse_outside_domain(VECTOR_SECOND, double, rounds);
-            let arithmetic = |single, double_op| if double { double_op } else { single };
-            match form.op {
-                FloatOp::SquareRoot => {
-                    self.c
-                        .local_get(VECTOR_SECOND)
-                        .simd(arithmetic(simd::F32X4_SQRT, simd::F64X2_SQRT));
-                }
-                FloatOp::Minimum | FloatOp::Maximum => {
-                    let compare = match (form.op, double) {
-                        (FloatOp::Minimum, false) => simd::F32X4_LT,
-                        (FloatOp::Minimum, true) => simd::F64X2_LT,
-                        (_, false) => simd::F32X4_GT,
-                        (_, true) => simd::F64X2_GT,
-                    };
-                    self.c
-                        .local_get(VECTOR_FIRST)
-                        .local_get(VECTOR_SECOND)
-                        .local_get(VECTOR_FIRST)
-                        .local_get(VECTOR_SECOND)
-                        .simd(compare)
-                        .simd(simd::V128_BITSELECT);
-                }
-                // NaN operands were refused, so the ordered compares are x86's predicates
-                FloatOp::Compare(relation) => self.float_compare(relation, double),
-                _ => {
-                    let opcode = match form.op {
-                        FloatOp::Add => arithmetic(simd::F32X4_ADD, simd::F64X2_ADD),
-                        FloatOp::Subtract => arithmetic(simd::F32X4_SUB, simd::F64X2_SUB),
-                        FloatOp::Multiply => arithmetic(simd::F32X4_MUL, simd::F64X2_MUL),
-                        FloatOp::Divide => arithmetic(simd::F32X4_DIV, simd::F64X2_DIV),
-                        _ => unreachable!("{:?} is not lowered (`float_form_inline`)", form.op),
-                    };
-                    self.c
-                        .local_get(VECTOR_FIRST)
-                        .local_get(VECTOR_SECOND)
-                        .simd(opcode);
-                }
-            }
-            let result = VECTOR_RESULTS + lane;
-            self.c.local_set(result);
-            if rounds {
-                let result_only = [result];
-                let zero_sources: &[u32] = match form.op {
-                    FloatOp::Add | FloatOp::Subtract | FloatOp::SquareRoot => &result_only,
-                    FloatOp::Multiply => &[VECTOR_FIRST, VECTOR_SECOND],
-                    FloatOp::Divide => &[VECTOR_FIRST],
-                    _ => &[],
-                };
-                self.refuse_result_outside_domain(result, double, zero_sources);
-            }
-            if form.scalar {
-                // element 0 of the result, the rest of the first operand
-                let element = 1u8 << form.element_log2();
-                self.c
-                    .local_get(result)
-                    .local_get(VECTOR_FIRST)
-                    .shuffle(core::array::from_fn(|byte| {
-                        let byte = byte as u8;
-                        if byte < element {
-                            byte
-                        } else {
-                            LANE_BYTES as u8 + byte
-                        }
-                    }))
-                    .local_set(result);
-            }
-        }
-        // the inline result stands when nothing was refused (in element 0 alone for a scalar
-        // form) and, for the rounding operations, MXCSR is the host-exact one
-        self.c.local_get(VECTOR_REFUSED);
-        if form.scalar {
-            let element_bits = 8u32 << form.element_log2();
-            self.c
-                .v128_const(u128::MAX >> (u128::BITS - element_bits))
-                .simd(simd::V128_AND);
-        }
-        self.c.simd(simd::V128_ANY_TRUE).op(op::I32_EQZ);
-        if rounds {
-            self.c
-                .local_get(CPU)
-                .mem(op::I32_LOAD, MXCSR)
-                .i32_const(MXCSR_HOST_EXACT_BITS as i32)
-                .op(op::I32_AND)
-                .i32_const(MXCSR_HOST_EXACT as i32)
-                .op(op::I32_XOR)
-                .op(op::I32_EQZ)
-                .op(op::I32_AND);
-        }
-        self.c.begin_if(BLOCK_VOID);
-        for lane in 0..lanes {
-            self.c.local_get(CPU).local_get(VECTOR_RESULTS + lane);
-            self.commit_lane(insn, form.element_log2(), insn.reg, lane);
-        }
-        if !form.legacy() {
-            self.zero_vector_lanes(insn.reg, lanes);
-        }
-        self.c.op(op::ELSE);
-        self.helper_in_branch(index, rip);
-        self.end();
-        self.end_vector_access(opened, index, rip);
-    }
-
     /// Pushes 128-bit lane `lane` of the second source of an instruction that may broadcast:
     /// for an EVEX.b memory operand the element `load_broadcast` put in every element of
     /// `VECTOR_MEMORY`, else ModRM.rm's lane or the memory's (`push_rm_lane`).
@@ -2316,8 +2475,7 @@ impl<'a> Gen<'a> {
     /// replace_lane with 0). An insert keeps the rest of its vector source's
     /// lane (legacy SSE: the destination's, whose upper lanes it leaves; VEX: vvvv's, the upper
     /// lanes cleared). An extract to a general register writes it whole, zero-extended (the
-    /// 32-bit write of pextrb/w/d does too); one to memory stores just the element. Returns
-    /// whether it stored.
+    /// 32-bit write of pextrb/w/d does too); one to memory stores just the element.
     fn insert_extract(
         &mut self,
         insn: &Insn,
@@ -2325,7 +2483,7 @@ impl<'a> Gen<'a> {
         next: u64,
         index: usize,
         rip: u64,
-    ) -> bool {
+    ) {
         const QUADWORDS: u32 = 3;
         let element_bytes = 1u8 << form.element_log2;
         let memory = insn.md != MODRM_MOD_REGISTER;
@@ -2407,7 +2565,6 @@ impl<'a> Gen<'a> {
             }
         }
         self.end_vector_access(opened, index, rip);
-        memory && !form.insert
     }
 
     /// pmovzx/pmovsx (`ExtendForm`): result lane `n` widens the source bytes from
@@ -2954,7 +3111,7 @@ impl<'a> Gen<'a> {
         rip: u64,
     ) {
         // Not `RES`: these leave the flags alone, and a condition after one may still read the
-        // flags from `RES` (`Fused`).
+        // flags from `RES`.
         const RESULT: u32 = SCRATCH_B;
         let double = form.double;
         let wide = form.integer_bytes == 8;
@@ -2989,6 +3146,17 @@ impl<'a> Gen<'a> {
                 .mem(load, vector_lane_offset(insn.rm, 0) as u32);
         }
         self.c.local_set(VALUE);
+        // What an earlier instruction checked. An infinity is ordinary there, and every use here
+        // takes one or refuses it by another bound.
+        let source_is_double = match form.op {
+            ScalarFloatOp::Widen => false,
+            ScalarFloatOp::Narrow => true,
+            _ => double,
+        };
+        let value_known = insn.md == MODRM_MOD_REGISTER
+            && !integer
+            && self.element_is_ordinary(insn.rm, source_is_double);
+        let mxcsr_known = self.mxcsr_exact;
         // the condition for the inline path
         match form.op {
             ScalarFloatOp::Compare { .. } => {
@@ -3003,20 +3171,43 @@ impl<'a> Gen<'a> {
                         vector_lane_offset(insn.reg, 0) as u32,
                     )
                     .local_set(LHS);
-                self.push_ordinary(VALUE, double, false);
-                self.push_ordinary(LHS, double, false);
-                self.c.op(op::I32_AND);
+                let known = [
+                    (VALUE, value_known),
+                    (LHS, self.element_is_ordinary(insn.reg, double)),
+                ];
+                self.c.i32_const(1);
+                for (local, _) in known.into_iter().filter(|(_, known)| !known) {
+                    self.push_ordinary(local, double, false);
+                    self.c.op(op::I32_AND);
+                }
             }
             ScalarFloatOp::ToInteger { truncate } => {
                 // inexact results raise only the precision flag, which must be sticky and
                 // masked; rounding must also be nearest-even
-                self.push_mxcsr_is(if truncate {
-                    MXCSR_PRECISION_MASK | MXCSR_PRECISION_FLAG
+                if mxcsr_known {
+                    self.c.i32_const(1);
                 } else {
-                    MXCSR_HOST_EXACT_BITS
-                });
-                self.push_ordinary(VALUE, double, false);
-                self.c.op(op::I32_AND);
+                    self.push_mxcsr_is(if truncate {
+                        MXCSR_PRECISION_MASK | MXCSR_PRECISION_FLAG
+                    } else {
+                        MXCSR_HOST_EXACT_BITS
+                    });
+                    // An integer already raises nothing and rounds to itself.
+                    self.push_float(VALUE, double);
+                    self.c.op(if double {
+                        op::F64_NEAREST
+                    } else {
+                        op::F32_NEAREST
+                    });
+                    self.push_float(VALUE, double);
+                    self.c
+                        .op(if double { op::F64_EQ } else { op::F32_EQ })
+                        .op(op::I32_OR);
+                }
+                if !value_known {
+                    self.push_ordinary(VALUE, double, false);
+                    self.c.op(op::I32_AND);
+                }
                 // |x| below 2^(bits - 1), or 2^(bits - 2) when rounding can carry it up a unit
                 let limit_exponent = 8 * form.integer_bytes as u64 - if truncate { 1 } else { 2 };
                 let (shift, limit) = if double {
@@ -3059,6 +3250,9 @@ impl<'a> Gen<'a> {
                     self.c.i32_const(1);
                 }
             }
+            ScalarFloatOp::Widen if value_known => {
+                self.c.i32_const(1);
+            }
             ScalarFloatOp::Widen => self.push_ordinary(VALUE, false, true),
             ScalarFloatOp::Narrow => {
                 // the single into RESULT first: it must be normal, above the smallest normal and
@@ -3069,10 +3263,16 @@ impl<'a> Gen<'a> {
                     .op(op::I32_REINTERPRET_F32)
                     .op(op::I64_EXTEND_I32_U)
                     .local_set(RESULT);
-                self.push_mxcsr_is(MXCSR_HOST_EXACT_BITS);
-                self.push_ordinary(VALUE, true, false);
+                if mxcsr_known {
+                    self.c.i32_const(1);
+                } else {
+                    self.push_mxcsr_is(MXCSR_HOST_EXACT_BITS);
+                }
+                if !value_known {
+                    self.push_ordinary(VALUE, true, false);
+                    self.c.op(op::I32_AND);
+                }
                 self.c
-                    .op(op::I32_AND)
                     .i64_const(((SINGLE_MIN_NORMAL_DOUBLED as u64) << u32::BITS) as i64)
                     .local_get(RESULT)
                     .i64_const(u32::BITS as i64 + 1)
@@ -3158,8 +3358,11 @@ impl<'a> Gen<'a> {
                 // destination's own)
                 let first = if form.legacy() { insn.reg } else { insn.vex_v };
                 let destination = vector_lane_offset(insn.reg, 0) as u32;
-                self.forget_lane(destination);
-                if first != insn.reg {
+                let simd = self.addrs.simd;
+                if !simd {
+                    self.forget_lane(destination);
+                }
+                if !simd && first != insn.reg {
                     let source = vector_lane_offset(first, 0) as u32;
                     for half in [0, HALF_LANE_BYTES] {
                         self.c
@@ -3193,14 +3396,23 @@ impl<'a> Gen<'a> {
                         false
                     }
                 };
-                self.c.mem(
-                    if written_double {
-                        op::I64_STORE
-                    } else {
-                        op::I64_STORE32
-                    },
-                    destination,
-                );
+                if simd {
+                    let bytes = if written_double { 8 } else { 4 };
+                    self.merge_register_part(insn.reg, first, 0, bytes);
+                } else {
+                    self.c.mem(
+                        if written_double {
+                            op::I64_STORE
+                        } else {
+                            op::I64_STORE32
+                        },
+                        destination,
+                    );
+                }
+                if form.op == ScalarFloatOp::FromInteger {
+                    // the interpreter's result too
+                    self.set_element_ordinary(insn.reg, double);
+                }
                 if !form.legacy() {
                     self.zero_vector_lanes(insn.reg, 1);
                 }
@@ -3211,7 +3423,7 @@ impl<'a> Gen<'a> {
         self.end();
         self.end_vector_access(opened, index, rip);
         if matches!(form.op, ScalarFloatOp::Compare { .. }) {
-            self.flags = None;
+            self.flags_in_cpu();
         }
     }
 
@@ -3283,6 +3495,8 @@ impl<'a> Gen<'a> {
             };
             if memory {
                 this.c.local_get(SLOT).simd_mem(opcode, index * bytes);
+            } else if bytes == LANE_BYTES {
+                this.push_register_lane(insn.rm, index);
             } else {
                 let lane = index * bytes / LANE_BYTES;
                 let offset = vector_lane_offset(insn.rm, lane) as u32 + index * bytes % LANE_BYTES;
@@ -3439,7 +3653,6 @@ impl<'a> Gen<'a> {
     /// read and discarded; anything else (a page crossing, a TLB miss, a misaligned aligned move
     /// or legacy SSE operand, a failing gate) runs in the interpreter. Every source lane is read
     /// before its destination lane is written, so a destination that is also a source is fine.
-    /// Returns true for a store to memory.
     fn evex_vector(
         &mut self,
         insn: &Insn,
@@ -3448,7 +3661,7 @@ impl<'a> Gen<'a> {
         next: u64,
         index: usize,
         rip: u64,
-    ) -> bool {
+    ) {
         let lanes = form.bytes / LANE_BYTES;
         let (access_bytes, aligned, write) = match form.kind {
             EvexKind::Move { load, aligned } => (form.bytes, aligned, !load),
@@ -3617,7 +3830,6 @@ impl<'a> Gen<'a> {
             }
         }
         self.end_vector_access(opened, index, rip);
-        write && memory
     }
 
     /// A legacy `66 0f xx` integer instruction on a whole xmm register (`VectorAlu`):
@@ -3714,8 +3926,8 @@ impl<'a> Gen<'a> {
 
     /// movq xmm/m64, xmm (`is_movq_store`): the low quadword of xmm `reg` to memory inside one
     /// page (no alignment rule; otherwise the interpreter), or to xmm `rm` with its high quadword
-    /// cleared. Returns true for a store to memory.
-    fn movq_store(&mut self, insn: &Insn, next: u64, index: usize, rip: u64) -> bool {
+    /// cleared.
+    fn movq_store(&mut self, insn: &Insn, next: u64, index: usize, rip: u64) {
         const QUADWORD_BYTES: u32 = 8;
         let source = vector_lane_offset(insn.reg, 0) as u32;
         let memory = insn.md != MODRM_MOD_REGISTER;
@@ -3743,13 +3955,12 @@ impl<'a> Gen<'a> {
                 .mem(op::I64_STORE, destination + HALF_LANE_BYTES);
         }
         self.end_vector_access(opened, index, rip);
-        memory
     }
 
     /// `66 [REX.W] 0f 6e` movd/movq xmm, r/m32/64 (the value zero-extended into all 128 bits of
     /// the xmm part; the ymm/zmm upper part stays, as for every legacy SSE write) and `0f 7e`
-    /// movd/movq r/m32/64, xmm (the low 32 or 64 bits). Returns true for a store to memory.
-    fn movd(&mut self, insn: &Insn, to_vector: bool, next: u64, index: usize, rip: u64) -> bool {
+    /// movd/movq r/m32/64, xmm (the low 32 or 64 bits).
+    fn movd(&mut self, insn: &Insn, to_vector: bool, next: u64, index: usize, rip: u64) {
         let size = if insn.opsize == 8 { 8 } else { 4 };
         let xmm = vector_lane_offset(insn.reg, 0) as u32;
         let memory = insn.md != MODRM_MOD_REGISTER;
@@ -3786,11 +3997,51 @@ impl<'a> Gen<'a> {
             }
         }
         self.end_vector_access(opened, index, rip);
-        memory && !to_vector
+    }
+
+    /// Makes `insn`'s memory operand the one that `mem_load`, `mem_store` and `host_operand`
+    /// access, which may use a translation for it. `ADDR` is not set.
+    fn operand(&mut self, insn: &Insn, next: u64) {
+        let address = GuestAddress::of_operand(insn, next);
+        if address.is_none() {
+            self.ea(insn, next);
+        }
+        self.operand = address;
+    }
+
+    /// Pushes the 64-bit sum `address` stands for.
+    fn push_address(&mut self, address: GuestAddress) {
+        let outer = self.c.enter_role(Role::Address);
+        let displacement = address.displacement;
+        let AddressKey::Registers { base, index } = address.key else {
+            self.rip_to(displacement as u64);
+            self.c.leave_role(outer);
+            return;
+        };
+        if let Some(base) = base {
+            self.read_reg(base, false, 8);
+        }
+        if let Some((index, scale)) = index {
+            self.read_reg(index, false, 8);
+            if scale != 0 {
+                self.c.i64_const(scale as i64).op(op::I64_SHL);
+            }
+            if base.is_some() {
+                self.c.op(op::I64_ADD);
+            }
+        }
+        if base.is_none() && index.is_none() {
+            self.c.i64_const(displacement);
+        } else if displacement != 0 {
+            self.c.i64_const(displacement).op(op::I64_ADD);
+        }
+        self.c.leave_role(outer);
     }
 
     /// Guest linear address of `insn`'s memory operand into `ADDR`.
     fn ea(&mut self, insn: &Insn, next: u64) {
+        let outer = self.c.enter_role(Role::Address);
+        self.operand = None;
         let disp = insn.disp as i32 as i64;
         if insn.rip_rel {
             self.rip_to(next.wrapping_add(insn.disp as u64));
@@ -3823,16 +4074,18 @@ impl<'a> Gen<'a> {
             if insn.op != LEA {
                 self.legacy_segment(insn);
             }
+            self.c.leave_role(outer);
             return;
         }
         // In 64-bit mode only the FS and GS bases apply; other overrides are ignored.
-        if has_fs_gs_override(insn) {
+        if has_segment_base(insn) {
             self.c
                 .local_get(CPU)
                 .mem(op::I64_LOAD, SEG_BASE + SEG_SIZE * insn.seg as u32)
                 .op(op::I64_ADD);
         }
         self.c.local_set(ADDR);
+        self.c.leave_role(outer);
     }
 
     /// Turns the 32-bit offset in `ADDR` into the linear address of an FS or GS operand in
@@ -3843,7 +4096,7 @@ impl<'a> Gen<'a> {
     /// `compile` opened around it (`segment_exit`), so it must come before anything of the
     /// instruction is committed.
     fn legacy_segment(&mut self, insn: &Insn) {
-        if !has_fs_gs_override(insn) {
+        if !has_segment_base(insn) {
             return;
         }
         let exit = self
@@ -3938,7 +4191,7 @@ impl<'a> Gen<'a> {
             }
             self.read_reg(GUEST_RDI, false, address_size);
             self.c.local_set(ADDR);
-            self.mem_store(size, VALUE, index, rip, false);
+            self.mem_store(size, VALUE, index, rip, false, None);
             stored = true;
         } else if loads.contains(&op) {
             self.write_reg(GUEST_RAX, false, size, VALUE);
@@ -3960,7 +4213,7 @@ impl<'a> Gen<'a> {
                 .op(op::I64_AND)
                 .local_set(RES);
             self.store_lazy(LazyFlagsOp::Sub, size, RHS);
-            self.flags = None;
+            self.flags_in_cpu();
         }
         // step = size - 2 * size * DF
         self.c
@@ -3991,19 +4244,279 @@ impl<'a> Gen<'a> {
         stored
     }
 
-    /// Leaves 1 on the stack if the TLB entry for `ADDR` holds the page of the access's last byte
-    /// (and selects that entry in `SLOT`). Mirrors the fast path of `Cpu::mem_read`/`mem_write`:
-    /// the entry is picked by the first byte's page, so an access that crosses a page never
-    /// matches (the next page maps to a different slot) and takes the slow path, which splits it.
-    /// A load hits when the tag names that page, a store when it is the bare page (`TlbEntry`);
-    /// an empty tag differs from every address of its slot and the next (`TlbEntry::empty`).
-    /// `kind` is `TLB_TAG_READ` or `TLB_TAG_WRITE`.
-    fn tlb_probe(&mut self, size: u8, kind: u32) {
-        self.tlb_probe_tagged(size, kind, 0);
+    /// Opens a guest access, whose value has type `result`: its fast side, which a check that
+    /// fails (`require`, `probe`) leaves for the slow one. `slow_side` ends the fast side and
+    /// begins the other, and `end` closes both.
+    fn begin_access(&mut self, result: u8) {
+        self.c.begin_block_of(result).begin_block();
+    }
+
+    /// Goes to the slow side of the access just begun unless the i32 on the stack is set.
+    fn require(&mut self) {
+        self.c.op(op::I32_EQZ).hint(false).br_if(0);
+    }
+
+    fn slow_side(&mut self) {
+        self.c.br(1).op(op::END);
+    }
+
+    /// Leaves in `SLOT` a host address that is the operand's minus the offset returned, or goes to
+    /// the slow side of the access just begun with the operand's guest address in `ADDR`. Through a
+    /// translation the block holds, or with a probe that makes one when later accesses can use it
+    /// (`probe_groups::plan`), or with its own.
+    fn reach(&mut self, bytes: u32, stores: bool) -> u32 {
+        // What the instruction has written so far, not how: an address through it is a new one.
+        self.sync_translations(None);
+        let Some(address) = self.operand else {
+            self.probe(bytes, stores);
+            self.host_address();
+            self.c.local_set(SLOT);
+            return 0;
+        };
+        let held = self
+            .translations
+            .iter()
+            .position(|held| held.is_some_and(|held| held.covers(address, bytes, stores)));
+        let made = match held {
+            Some(_) => None,
+            // Not in an arm of the instruction: the code after it would use what only that arm set.
+            None if self.c.depth() == self.instruction_depth + ACCESS_BLOCKS => {
+                self.translation_slot(address, bytes, stores)
+            }
+            None => None,
+        };
+        let slot = match (held, made) {
+            (Some(slot), _) => slot,
+            (None, Some((slot, translation))) => {
+                self.translations[slot] = Some(translation);
+                self.translations_used |= 1 << slot;
+                slot
+            }
+            (None, None) => {
+                self.push_address(address);
+                self.c.local_set(ADDR);
+                self.probe(bytes, stores);
+                self.host_address();
+                self.c.local_set(SLOT);
+                return 0;
+            }
+        };
+        let translation = self.translations[slot]
+            .as_mut()
+            .expect("just found or made");
+        translation.expected_uses = translation
+            .expected_uses
+            .saturating_sub(probe_groups::CERTAIN);
+        let Translation {
+            key,
+            low,
+            high,
+            writable,
+            ..
+        } = *translation;
+        let host = TRANSLATION_HOSTS + slot as u32;
+        let offset = (address.displacement - low) as u32;
+        let outer = self.c.enter_role(Role::Probe);
+        self.c.begin_block();
+        if made.is_some() {
+            let range = (high - low + 1) as u32;
+            self.push_address(GuestAddress {
+                key,
+                displacement: low,
+            });
+            self.c.local_set(ADDR);
+            self.c.begin_block().begin_block();
+            self.tlb_probe(range, writable);
+            self.c.hint(true).br_if(0);
+            let arm = self.c.count_arm("displaced entry");
+            self.find_tlb_entry(range, writable);
+            self.c.op(op::I32_EQZ).br_if(1);
+            self.c.resume_count(arm);
+            self.end();
+            self.host_address();
+            self.c.local_tee(SLOT).local_set(host).br(1);
+            self.end();
+            self.c.i32_const(0).local_set(host);
+        } else {
+            self.c.local_get(host).local_tee(SLOT).hint(true).br_if(0);
+        }
+        // No translation for the whole range: this access looks for its own.
+        let arm = self.c.count_arm("no translation held");
+        self.push_address(address);
+        self.c.local_set(ADDR);
+        self.find_tlb_entry(bytes, stores);
+        self.c.op(op::I32_EQZ).br_if(1);
+        // RAM is never in the first bytes of the wasm memory, so this does not wrap.
+        self.host_address();
+        self.c
+            .i32_const(offset as i32)
+            .op(op::I32_SUB)
+            .local_set(SLOT);
+        self.c.resume_count(arm);
+        self.end();
+        self.c.leave_role(outer);
+        offset
+    }
+
+    /// The translation the access should make for others to use, and in which slot.
+    fn translation_slot(
+        &self,
+        address: GuestAddress,
+        bytes: u32,
+        stores: bool,
+    ) -> Option<(usize, Translation)> {
+        let index = self.current.0;
+        let mut group = probe_groups::plan(
+            self.insns,
+            &self.rips,
+            &self.plan,
+            index,
+            address,
+            bytes as u8,
+            stores,
+        );
+        // Pushes and pops are no operands to `plan`. A run of them moves rsp by constants, which
+        // the translation follows.
+        if let Some(run) = stack_run::stack_run(self.insns, &self.plan, index)
+            && run.accesses > 1
+            && self.is_stack_slot(address)
+        {
+            let low = group.low.min(run.low);
+            let high = group.high.max(run.low + run.span - 1);
+            if high - low < probe_groups::GROUP_BYTES {
+                (group.low, group.high) = (low, high);
+                group.stores |= run.stores;
+                group.reuse += (run.accesses as u32 - 1) * probe_groups::CERTAIN;
+            }
+        }
+        if !group.is_worthwhile() {
+            return None;
+        }
+        // The one with the least left to do; a worse trade is not made.
+        let uses = |slot: usize| self.translations[slot].map_or(0, |held| held.expected_uses);
+        let slot = (0..TRANSLATION_SLOTS)
+            .min_by_key(|&slot| (uses(slot), self.translations[slot].is_some()))?;
+        if uses(slot) >= group.reuse {
+            return None;
+        }
+        let translation = Translation {
+            key: address.key,
+            low: group.low,
+            high: group.high,
+            writable: group.stores,
+            // The access that makes it takes one off again.
+            expected_uses: group.reuse + probe_groups::CERTAIN,
+        };
+        translation
+            .covers(address, bytes, stores)
+            .then_some((slot, translation))
+    }
+
+    /// Whether the current instruction is a push or a pop, and `address` the slot it accesses.
+    fn is_stack_slot(&self, address: GuestAddress) -> bool {
+        matches!(
+            stack_run::stack_step(&self.insns[self.current.0]),
+            Some(StackStep::PushRegister(_) | StackStep::PushImmediate(_) | StackStep::Pop(_))
+        ) && address.key.reads(GUEST_RSP)
+    }
+
+    /// Forgets the translations through a register written since the last time. After the whole
+    /// of `instruction`, one it only moved by a constant takes its translations along.
+    fn sync_translations(&mut self, instruction: Option<usize>) {
+        let written = core::mem::take(&mut self.written);
+        let step = instruction.and_then(|index| probe_groups::constant_step(&self.insns[index]));
+        for held in &mut self.translations {
+            let Some(translation) = held else {
+                continue;
+            };
+            let mut moved = Some(0i64);
+            for register in 0..u16::BITS as u8 {
+                if written >> register & 1 == 0 || !translation.key.reads(register) {
+                    continue;
+                }
+                moved = match (moved, step) {
+                    (Some(moved), Some((stepped, step))) if stepped == register => {
+                        Some(moved.wrapping_add(translation.key.shift(register, step)))
+                    }
+                    _ => None,
+                };
+            }
+            let shifted = moved.and_then(|moved| {
+                Some(Translation {
+                    low: translation.low.checked_sub(moved)?,
+                    high: translation.high.checked_sub(moved)?,
+                    ..*translation
+                })
+            });
+            *held = shifted;
+        }
+    }
+
+    /// After a call on a slow path that comes back into the block: see `Translation`.
+    fn zero_translations(&mut self) {
+        for slot in 0..TRANSLATION_SLOTS as u32 {
+            if self.translations_used >> slot & 1 != 0 {
+                self.c.i32_const(0).local_set(TRANSLATION_HOSTS + slot);
+            }
+        }
+    }
+
+    /// Selects in `SLOT` the TLB entry that lets an access of `bytes` at `ADDR` through, the
+    /// displaced one too, or goes to the slow side of the access just begun.
+    fn probe(&mut self, bytes: u32, stores: bool) {
+        let outer = self.c.enter_role(Role::Probe);
+        self.c.begin_block();
+        self.tlb_probe(bytes, stores);
+        self.c.hint(true).br_if(0);
+        let arm = self.c.count_arm("displaced entry");
+        self.find_tlb_entry(bytes, stores);
+        self.c.op(op::I32_EQZ).br_if(1);
+        self.c.resume_count(arm);
+        self.end();
+        self.c.leave_role(outer);
+    }
+
+    /// `probe` as an i32 condition.
+    fn probe_condition(&mut self, bytes: u32, stores: bool) {
+        let outer = self.c.enter_role(Role::Probe);
+        self.tlb_probe(bytes, stores);
+        self.c.hint(true).begin_if(BLOCK_I32).i32_const(1);
+        self.c.op(op::ELSE);
+        let arm = self.c.count_arm("displaced entry");
+        self.find_tlb_entry(bytes, stores);
+        self.c.i32_const(0).op(op::I32_NE);
+        self.c.resume_count(arm);
+        self.end();
+        self.c.leave_role(outer);
+    }
+
+    /// `SLOT`, left on the stack too, from `helper_tlb_entry`: 0 when no entry will do.
+    fn find_tlb_entry(&mut self, bytes: u32, stores: bool) {
+        let access = (bytes - 1) | if stores { TLB_ENTRY_STORES } else { 0 };
+        self.c
+            .local_get(CPU)
+            .i32_const(access as i32)
+            .local_get(ADDR)
+            .call_import(import::TLB_ENTRY, &self.addrs.calls)
+            .op(op::I32_WRAP_I64)
+            .local_tee(SLOT);
+    }
+
+    /// Leaves 1 on the stack if the data entry for `ADDR` lets an access of `bytes` through (and
+    /// selects that entry in `SLOT`). Mirrors the fast path of `Cpu::mem_read`/`mem_write`: the
+    /// entry is picked by the first byte's page and compared with the last byte's, so an access
+    /// that crosses a page never matches (the next page maps to a different slot) and takes the
+    /// slow path, which splits it. A load hits when the tag names that page, a store when it is
+    /// the bare page (`TlbEntry`); an empty tag differs from every address of its slot and the
+    /// next (`TlbEntry::empty`).
+    fn tlb_probe(&mut self, bytes: u32, stores: bool) {
+        let outer = self.c.enter_role(Role::Probe);
+        self.tlb_probe_tagged(bytes, stores, 0);
+        self.c.leave_role(outer);
     }
 
     /// `tlb_probe` for a store whose tag is the page plus `tag_bits` (`TLB_TAG_SHADOW_STACK`).
-    fn tlb_probe_tagged(&mut self, size: u8, kind: u32, tag_bits: u64) {
+    fn tlb_probe_tagged(&mut self, bytes: u32, stores: bool, tag_bits: u64) {
         self.c
             .local_get(ADDR)
             .i64_const(PAGE_SHIFT)
@@ -4015,15 +4528,13 @@ impl<'a> Gen<'a> {
             .op(op::I32_SHL)
             .local_get(TLB_BASE)
             .op(op::I32_ADD)
-            .local_set(SLOT);
-        self.c
-            .local_get(SLOT)
+            .local_tee(SLOT)
             .mem(op::I64_LOAD, TLB_TAG)
             .local_get(ADDR);
-        if size > 1 {
-            self.c.i64_const(size as i64 - 1).op(op::I64_ADD);
+        if bytes > 1 {
+            self.c.i64_const(bytes as i64 - 1).op(op::I64_ADD);
         }
-        if kind == TLB_TAG_READ && tag_bits == 0 {
+        if !stores {
             // Any rights bits let a read through: equal above the page offset is a hit.
             self.c
                 .op(op::I64_XOR)
@@ -4032,7 +4543,6 @@ impl<'a> Gen<'a> {
                 .op(op::I64_EQZ);
             return;
         }
-        debug_assert_eq!(kind, TLB_TAG_WRITE, "a tagged probe is a store's");
         self.c.i64_const(PAGE_MASK_NEG).op(op::I64_AND);
         if tag_bits != 0 {
             self.c.i64_const(tag_bits as i64).op(op::I64_OR);
@@ -4043,12 +4553,14 @@ impl<'a> Gen<'a> {
     /// The host address of `ADDR` through the entry `tlb_probe` selected: `la + addend`, wrapped to
     /// the 32 bits of a wasm address.
     fn host_address(&mut self) {
+        let outer = self.c.enter_role(Role::Probe);
         self.c
             .local_get(ADDR)
             .local_get(SLOT)
             .mem(op::I64_LOAD, TLB_ADDEND)
             .op(op::I64_ADD)
             .op(op::I32_WRAP_I64);
+        self.c.leave_role(outer);
     }
 
     /// What the slow-path helpers need that they do not set themselves: the faulting instruction's
@@ -4059,14 +4571,16 @@ impl<'a> Gen<'a> {
         self.store_cpu_u64(SLOW_ACCESS_INSN, insn_index as u64 + 1);
     }
 
-    /// Leaves the `size`-byte value at guest address `ADDR` on the stack as an i64 (zero- or
+    /// Leaves the operand's `size`-byte value on the stack as an i64 (zero- or
     /// sign-extended). A TLB miss runs the helper inline; a fault leaves the block.
     fn mem_load(&mut self, size: u8, signed: bool, insn_index: u32, rip: u64, stack: bool) {
-        self.tlb_probe(size, TLB_TAG_READ);
-        self.c.begin_if(BLOCK_I64);
-        self.host_address();
-        self.c.mem(load_opcode(size, signed), 0);
-        self.c.op(op::ELSE);
+        self.begin_access(BLOCK_I64);
+        let offset = self.reach(size as u32, false);
+        self.c
+            .local_get(SLOT)
+            .mem(load_opcode(size, signed), offset);
+        self.slow_side();
+        let arm = self.c.count_arm("slow path");
         // The helper may fault, and the exception frame takes the flags from the record.
         self.materialize_flags();
         self.prepare_slow_access(insn_index, rip);
@@ -4084,22 +4598,40 @@ impl<'a> Gen<'a> {
                 &self.addrs.calls,
             );
         self.check_status(insn_index, false);
+        self.zero_translations();
         self.c.i32_const(self.addrs.out as i32).mem(op::I64_LOAD, 0);
         if signed && let Some(extend) = sign_extend_opcode(size) {
             self.c.op(extend);
         }
+        self.c.resume_count(arm);
         self.end();
     }
 
-    /// Stores the low `size` bytes of local `value` at guest address `ADDR`. The write tag is
+    /// Stores the low `size` bytes of local `value` in the operand. The write tag is
     /// invalidated for pages holding translated code, so stores to code always miss and reach
     /// `Cpu::code_written`.
-    fn mem_store(&mut self, size: u8, value: u32, insn_index: u32, rip: u64, stack: bool) {
-        self.tlb_probe(size, TLB_TAG_WRITE);
-        self.c.begin_if(BLOCK_VOID);
-        self.host_address();
-        self.c.local_get(value).mem(memory_store_opcode(size), 0);
-        self.c.op(op::ELSE);
+    ///
+    /// Such a store asks for the block to end (`block_exit_requested`), so that the rest of it does
+    /// not run from stale code, and nothing but a slow path can: `completion` is what is left of
+    /// the instruction, with the `rip` after it, for the way out from there. Without one the
+    /// caller follows with `smc_check` or an exit of the block, which checks it.
+    fn mem_store(
+        &mut self,
+        size: u8,
+        value: u32,
+        insn_index: u32,
+        rip: u64,
+        stack: bool,
+        completion: Option<Completion<'a, '_>>,
+    ) {
+        self.begin_access(BLOCK_VOID);
+        let offset = self.reach(size as u32, true);
+        self.c
+            .local_get(SLOT)
+            .local_get(value)
+            .mem(memory_store_opcode(size), offset);
+        self.slow_side();
+        let arm = self.c.count_arm("slow path");
         self.materialize_flags();
         self.prepare_slow_access(insn_index, rip);
         self.c
@@ -4116,35 +4648,64 @@ impl<'a> Gen<'a> {
                 &self.addrs.calls,
             );
         self.check_status(insn_index, false);
+        self.zero_translations();
+        if let Some(Completion { next, finish }) = completion {
+            // The flags from before the instruction are in `Cpu` already.
+            self.exit_if_requested(insn_index, next, finish);
+        }
+        self.c.resume_count(arm);
         self.end();
+    }
+
+    /// `mem_store` as the last thing an instruction does.
+    fn final_store(&mut self, size: u8, value: u32, next: u64, insn_index: u32, rip: u64) {
+        let completion = Completion {
+            next,
+            finish: &|_| {},
+        };
+        self.mem_store(size, value, insn_index, rip, false, Some(completion));
     }
 
     /// After a store: if it invalidated translated code (`Cpu::code_written` sets
     /// `block_exit_requested`), leave the block so the rest of it does not run from stale code.
     fn smc_check(&mut self, insn_index: u32, next: u64) {
+        self.exit_if_requested(insn_index, next, &Self::materialize_flags);
+    }
+
+    fn exit_if_requested(&mut self, insn_index: u32, next: u64, finish: &dyn Fn(&mut Self)) {
+        let outer = self.c.enter_role(Role::CodeCheck);
         self.c
             .local_get(CPU)
             .mem(op::I32_LOAD8_U, BLOCK_EXIT_REQUESTED)
+            .hint(false)
             .begin_if(BLOCK_VOID);
-        self.materialize_flags();
+        let arm = self.c.count_arm("code-check exit");
+        finish(self);
         self.store_rip(next);
         self.exit_ok(insn_index + 1);
+        self.c.resume_count(arm);
         self.end();
+        self.c.leave_role(outer);
     }
 
     /// Pushes the low `size` bytes of guest register `reg` (or its bits 15:8), zero-extended.
     fn read_reg(&mut self, reg: u8, high: bool, size: u8) {
+        let outer = self.c.enter_role(Role::Registers);
         self.c
             .local_get(CPU)
             .mem(load_opcode(size, false), register_offset(reg, high));
+        self.c.leave_role(outer);
     }
 
     /// Writes the low `size` bytes of local `value` to guest register `reg`.
     fn write_reg(&mut self, reg: u8, high: bool, size: u8, value: u32) {
+        let outer = self.c.enter_role(Role::Registers);
+        self.written |= 1 << reg;
         self.c
             .local_get(CPU)
             .local_get(value)
             .mem(register_store_opcode(size), register_offset(reg, high));
+        self.c.leave_role(outer);
     }
 
     fn named_register(insn: &Insn, reg: u8, size: u8) -> (u8, bool) {
@@ -4186,249 +4747,47 @@ impl<'a> Gen<'a> {
         match dst {
             Dst::Reg(reg, high) => self.read_reg(reg, high, size),
             Dst::Mem => {
-                self.ea(insn, next);
+                self.operand(insn, next);
                 self.mem_load(size, false, index, rip, false);
             }
         }
         self.c.local_set(into);
     }
 
-    /// Writes local `value` to the operand `dst` names. A memory write returns true: the caller
-    /// must follow with `smc_check`. The address is the one `load_dst` computed (`ADDR` survives
-    /// everything in between), and the store may fault, which is why flags are recorded only after
-    /// it. Instructions that leave the flags alone must not use `LHS`, `RHS` or `RES` for their
-    /// value (`Fused`).
-    fn store_dst(&mut self, dst: Dst, size: u8, value: u32, index: u32, rip: u64) -> bool {
-        match dst {
-            Dst::Reg(reg, high) => {
-                self.write_reg(reg, high, size, value);
-                false
-            }
-            Dst::Mem => {
-                self.mem_store(size, value, index, rip, false);
-                true
-            }
-        }
-    }
-
-    /// Records the flags of the instruction just emitted: result in `RES`, second operand in local
-    /// `src`. `lazy_op` and `lazy_size` are adjacent bytes, written with one 16-bit store. For
-    /// logic ops the interpreter stores 0 in `lazy_src` while this stores the operand; that is
-    /// equivalent because `flags::compute` derives a Logic result from the result alone.
-    fn store_lazy(&mut self, lazy: LazyFlagsOp, size: u8, src: u32) {
-        self.c
-            .local_get(CPU)
-            .i32_const((lazy as u32 | (size as u32) << LAZY_SIZE_SHIFT) as i32)
-            .mem(op::I32_STORE16, LAZY_OP);
-        self.c
-            .local_get(CPU)
-            .local_get(RES)
-            .mem(op::I64_STORE, LAZY_DST);
-        self.c
-            .local_get(CPU)
-            .local_get(src)
-            .mem(op::I64_STORE, LAZY_SRC);
-    }
-
-    /// Defers the record of an instruction whose flags `Fused` can also serve (`pending_record`).
-    /// Its record replaces the pending one whole (an inc or dec carries CF in `CARRY`), so that
-    /// one is dropped unstored.
-    fn record_flags(
+    /// Writes local `value` to the operand `dst` names, and then makes `flags` the flags. The
+    /// address is the one `load_dst` computed (`ADDR` survives everything in between). The store
+    /// may fault, which is why the operands of `flags` are in scratch locals until it is done.
+    #[allow(clippy::too_many_arguments)]
+    fn store_dst(
         &mut self,
-        lazy: LazyFlagsOp,
-        fused: FusedOp,
+        dst: Dst,
         size: u8,
-        carry_known: bool,
-        src: u32,
+        value: u32,
+        next: u64,
+        index: u32,
+        rip: u64,
+        flags: NewFlags,
     ) {
-        if self.pending_record.replace((lazy, size, src)).is_some() {
-            self.flag_records_skipped += 1;
-        }
-        self.flags = Some(Fused {
-            op: fused,
-            size,
-            carry_known,
-        });
-    }
-
-    /// Stores the pending record, here where every path from now on has it in `Cpu`: before a
-    /// helper call or an instruction lowered without deferring its flags.
-    fn flush_flags(&mut self) {
-        if let Some((lazy, size, src)) = self.pending_record.take() {
-            self.store_lazy(lazy, size, src);
-        }
-    }
-
-    /// Stores the pending record on a path that leaves the block or calls out (inside a branch,
-    /// like a slow-path access or a side exit), leaving it pending for the path that does not.
-    fn materialize_flags(&mut self) {
-        if let Some((lazy, size, src)) = self.pending_record {
-            self.store_lazy(lazy, size, src);
-        }
-    }
-
-    /// The pieces of a condition from the fused locals, each leaving an i32 0/1.
-    fn zero_flag(&mut self) {
-        self.c.local_get(RES).op(op::I64_EQZ);
-    }
-
-    fn sign_flag(&mut self, size: u8) {
-        self.c
-            .local_get(RES)
-            .i64_const(sign_bit(size))
-            .op(op::I64_AND)
-            .op(op::I64_EQZ)
-            .op(op::I32_EQZ);
-    }
-
-    fn carry_flag(&mut self, fused: Fused) {
-        match fused.op {
-            FusedOp::Sub => {
-                self.c.local_get(LHS).local_get(RHS).op(op::I64_LT_U);
-            }
-            FusedOp::Add => {
-                self.c.local_get(RES).local_get(LHS).op(op::I64_LT_U);
-            }
-            FusedOp::Logic => {
-                self.c.i32_const(0);
+        match dst {
+            Dst::Reg(reg, high) => self.write_reg(reg, high, size, value),
+            Dst::Mem => {
+                let completion = Completion {
+                    next,
+                    finish: &|generator| generator.store_new_flags(flags),
+                };
+                self.mem_store(size, value, index, rip, false, Some(completion));
             }
         }
+        self.accept_new_flags(flags);
     }
 
-    fn overflow_flag(&mut self, fused: Fused) {
-        match fused.op {
-            FusedOp::Sub => {
-                // ((a ^ b) & (a ^ res)) sign
-                self.c
-                    .local_get(LHS)
-                    .local_get(RHS)
-                    .op(op::I64_XOR)
-                    .local_get(LHS)
-                    .local_get(RES)
-                    .op(op::I64_XOR)
-                    .op(op::I64_AND);
-            }
-            FusedOp::Add => {
-                // ((a ^ res) & (b ^ res)) sign
-                self.c
-                    .local_get(LHS)
-                    .local_get(RES)
-                    .op(op::I64_XOR)
-                    .local_get(RHS)
-                    .local_get(RES)
-                    .op(op::I64_XOR)
-                    .op(op::I64_AND);
-            }
-            FusedOp::Logic => {
-                self.c.i32_const(0);
-                return;
-            }
-        }
-        self.c
-            .i64_const(sign_bit(fused.size))
-            .op(op::I64_AND)
-            .op(op::I64_EQZ)
-            .op(op::I32_EQZ);
-    }
-
-    fn parity_flag(&mut self) {
-        self.c
-            .local_get(RES)
-            .i64_const(PARITY_BYTE_MASK)
-            .op(op::I64_AND)
-            .op(op::I64_POPCNT)
-            .i64_const(1)
-            .op(op::I64_AND)
-            .op(op::I64_EQZ);
-    }
-
-    /// `sf != of`, the condition of `l`.
-    fn sign_differs_from_overflow(&mut self, fused: Fused) {
-        match fused.op {
-            // after a subtraction, a signed compare of the operands is exactly that (the operands
-            // of a narrow one are zero-extended, so they are first moved to the top of the word)
-            FusedOp::Sub => {
-                if fused.size == 8 {
-                    self.c.local_get(LHS).local_get(RHS).op(op::I64_LT_S);
-                } else {
-                    let align = 64 - 8 * fused.size as i64;
-                    self.c
-                        .local_get(LHS)
-                        .i64_const(align)
-                        .op(op::I64_SHL)
-                        .local_get(RHS)
-                        .i64_const(align)
-                        .op(op::I64_SHL)
-                        .op(op::I64_LT_S);
-                }
-            }
-            FusedOp::Add | FusedOp::Logic => {
-                self.sign_flag(fused.size);
-                self.overflow_flag(fused);
-                self.c.op(op::I32_XOR);
-            }
-        }
-    }
-
-    /// Whether `condition` can compute guest condition code `cc` without a call.
-    fn fused_serves(fused: Fused, cc: u8) -> bool {
-        // B, AE, BE and A read CF, which inc and dec do not recompute.
-        fused.carry_known || !matches!(cc & 15, 2 | 3 | 6 | 7)
-    }
-
-    /// Leaves 1 or 0 on the stack (i32) according to guest condition code `cc`: from the locals
-    /// when the flags are still the ones the last flag writer left in them, else from
-    /// `helper_cond` over the lazy record.
-    fn condition(&mut self, cc: u8) {
-        let cc = cc & 15;
-        let Some(fused) = self.flags.filter(|fused| Self::fused_serves(*fused, cc)) else {
-            // `helper_cond` reads the record.
-            self.count_transition(Transition::LazyCondition);
-            self.flush_flags();
-            self.c
-                .local_get(CPU)
-                .i64_const(cc as i64)
-                .call_import(import::COND, &self.addrs.calls)
-                .op(op::I32_WRAP_I64);
-            return;
-        };
-        let negate = cc & 1 != 0;
-        match cc >> 1 {
-            0 => self.overflow_flag(fused),
-            1 => self.carry_flag(fused),
-            2 => self.zero_flag(),
-            3 => {
-                // be: CF or ZF. After a subtraction that is a <= b unsigned.
-                if fused.op == FusedOp::Sub {
-                    self.c.local_get(LHS).local_get(RHS).op(op::I64_LE_U);
-                } else {
-                    self.carry_flag(fused);
-                    self.zero_flag();
-                    self.c.op(op::I32_OR);
-                }
-            }
-            4 => self.sign_flag(fused.size),
-            5 => self.parity_flag(),
-            6 => self.sign_differs_from_overflow(fused),
-            _ => {
-                // le: ZF or SF != OF
-                self.zero_flag();
-                self.sign_differs_from_overflow(fused);
-                self.c.op(op::I32_OR);
-            }
-        }
-        if negate {
-            self.c.op(op::I32_EQZ);
-        }
-    }
-
-    /// Emits `dst = dst <alu_op> src` at `size` (1, 2, 4 or 8) and records its flags. `alu_op` is
-    /// a group-1 number or `ALU_TEST`; `ALU_CMP` and `ALU_TEST` discard the result. Returns true
-    /// if it stored to memory (the caller follows with `smc_check`).
+    /// Emits `dst = dst <alu_op> src` at `size` (1, 2, 4 or 8) and leaves its flags in the flag
+    /// locals. `alu_op` is a group-1 number or `ALU_TEST`; `ALU_CMP` and `ALU_TEST` discard the
+    /// result.
     ///
-    /// adc and sbb take CF first, before the operand loads overwrite the fused locals it may be
-    /// computed from, and record `Adc`/`Sbb` with the carry-in in `lazy_src2`. The fused locals
-    /// cannot express a borrow with a carry-in, so conditions after them use the record.
+    /// Until the last access that can fault, the flag locals still have the flags from before
+    /// the instruction, for the exception frame: a memory destination's operands are in scratch
+    /// locals until its store is done.
     #[allow(clippy::too_many_arguments)]
     fn alu(
         &mut self,
@@ -4440,95 +4799,156 @@ impl<'a> Gen<'a> {
         next: u64,
         index: u32,
         rip: u64,
-    ) -> bool {
+    ) {
+        let discards_result = matches!(alu_op, ALU_CMP | ALU_TEST);
         let with_carry = matches!(alu_op, ALU_ADC | ALU_SBB);
         if with_carry {
-            self.condition(CONDITION_BELOW);
-            self.c.op(op::I64_EXTEND_I32_U).local_set(CARRY);
+            self.push_carry_in();
+            self.c.local_set(NEXT_CARRY);
         }
+        if let (Dst::Reg(reg, high), Src::Reg(src_reg, src_high)) = (dst, src)
+            && (reg, high) == (src_reg, src_high)
+        {
+            match alu_op {
+                // Zero, with the flags of zero, whatever the register holds.
+                ALU_XOR | ALU_SUB | ALU_CMP => {
+                    self.c.i64_const(0).local_set(RES);
+                    if !discards_result {
+                        self.write_reg(reg, high, size, RES);
+                    }
+                    self.set_flags(FlagKind::Logic, size);
+                    return;
+                }
+                // 0 or all ones, by CF alone. Any two equal operands make the same flags.
+                ALU_SBB => {
+                    self.c
+                        .i64_const(0)
+                        .local_set(LHS)
+                        .i64_const(0)
+                        .local_set(RHS)
+                        .local_get(NEXT_CARRY)
+                        .local_set(CARRY);
+                    self.push_arithmetic(size, LHS, CARRY, Arithmetic::Sub);
+                    self.c.local_set(RES);
+                    self.write_reg(reg, high, size, RES);
+                    self.set_flags(FlagKind::Sbb, size);
+                    return;
+                }
+                ALU_AND | ALU_OR | ALU_TEST => {
+                    self.read_reg(reg, high, size);
+                    self.c.local_set(RES);
+                    if !discards_result {
+                        self.write_reg(reg, high, size, RES);
+                    }
+                    self.set_flags(FlagKind::Logic, size);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let stores = dst == Dst::Mem && !discards_result;
+        let [lhs, rhs, res] = Self::flag_operands(if stores { dst } else { Dst::Reg(0, false) });
         // The memory operand is loaded first: it may fault, and nothing has been written yet.
-        match (dst, src) {
-            (Dst::Mem, Src::Reg(reg, high)) => {
-                self.load_dst(insn, dst, LHS, size, next, index, rip);
-                self.read_reg(reg, high, size);
-                self.c.local_set(RHS);
-            }
-            (Dst::Mem, Src::Imm(value)) => {
-                self.load_dst(insn, dst, LHS, size, next, index, rip);
-                self.c.i64_const(value as i64).local_set(RHS);
-            }
-            (Dst::Reg(reg, high), Src::Mem) => {
-                self.ea(insn, next);
-                self.mem_load(size, false, index, rip, false);
-                self.c.local_set(RHS);
-                self.read_reg(reg, high, size);
-                self.c.local_set(LHS);
-            }
-            (Dst::Reg(dst_reg, dst_high), Src::Reg(src_reg, src_high)) => {
-                self.read_reg(dst_reg, dst_high, size);
-                self.c.local_set(LHS);
-                self.read_reg(src_reg, src_high, size);
-                self.c.local_set(RHS);
-            }
-            (Dst::Reg(reg, high), Src::Imm(value)) => {
-                self.read_reg(reg, high, size);
-                self.c.local_set(LHS);
-                self.c.i64_const(value as i64).local_set(RHS);
-            }
-            (Dst::Mem, Src::Mem) => unreachable!(),
+        if src == Src::Mem {
+            self.operand(insn, next);
+            self.mem_load(size, false, index, rip, false);
+            self.c.local_set(rhs);
         }
-        self.c.local_get(LHS).local_get(RHS);
-        let (lazy, fused) = match alu_op {
+        self.load_dst(insn, dst, lhs, size, next, index, rip);
+        match src {
+            Src::Reg(reg, high) => {
+                self.read_reg(reg, high, size);
+                self.c.local_set(rhs);
+            }
+            Src::Imm(value) => {
+                self.c.i64_const(value as i64).local_set(rhs);
+            }
+            Src::Mem => {}
+        }
+        let kind = match alu_op {
             ALU_ADD => {
-                self.c.op(op::I64_ADD);
-                self.mask_to(size);
-                (LazyFlagsOp::Add, FusedOp::Add)
+                self.push_arithmetic(size, lhs, rhs, Arithmetic::Add);
+                FlagKind::Add
+            }
+            ALU_SUB => {
+                self.push_arithmetic(size, lhs, rhs, Arithmetic::Sub);
+                FlagKind::Sub
+            }
+            ALU_CMP => {
+                self.set_flags(FlagKind::Compare, size);
+                return;
             }
             ALU_ADC | ALU_SBB => {
-                let (arithmetic, lazy) = if alu_op == ALU_ADC {
-                    (op::I64_ADD, LazyFlagsOp::Adc)
+                let (arithmetic, kind) = if alu_op == ALU_ADC {
+                    (op::I64_ADD, FlagKind::Adc)
                 } else {
-                    (op::I64_SUB, LazyFlagsOp::Sbb)
+                    (op::I64_SUB, FlagKind::Sbb)
                 };
-                self.c.op(arithmetic).local_get(CARRY).op(arithmetic);
-                self.mask_to(size);
-                self.c.local_set(RES);
-                let stored = self.store_dst(dst, size, RES, index, rip);
-                self.store_lazy(lazy, size, RHS);
                 self.c
-                    .local_get(CPU)
-                    .local_get(CARRY)
-                    .mem(op::I64_STORE, LAZY_SRC2);
-                self.flags = None;
-                return stored;
-            }
-            ALU_SUB | ALU_CMP => {
-                self.c.op(op::I64_SUB);
+                    .local_get(lhs)
+                    .local_get(rhs)
+                    .op(arithmetic)
+                    .local_get(NEXT_CARRY)
+                    .op(arithmetic);
                 self.mask_to(size);
-                (LazyFlagsOp::Sub, FusedOp::Sub)
-            }
-            ALU_OR => {
-                self.c.op(op::I64_OR);
-                (LazyFlagsOp::Logic, FusedOp::Logic)
-            }
-            ALU_AND | ALU_TEST => {
-                self.c.op(op::I64_AND);
-                (LazyFlagsOp::Logic, FusedOp::Logic)
+                kind
             }
             _ => {
-                self.c.op(op::I64_XOR);
-                (LazyFlagsOp::Logic, FusedOp::Logic)
+                self.c.local_get(lhs).local_get(rhs).op(match alu_op {
+                    ALU_OR => op::I64_OR,
+                    ALU_AND | ALU_TEST => op::I64_AND,
+                    _ => op::I64_XOR,
+                });
+                FlagKind::Logic
             }
         };
-        self.c.local_set(RES);
-        let stored =
-            alu_op != ALU_CMP && alu_op != ALU_TEST && self.store_dst(dst, size, RES, index, rip);
-        self.record_flags(lazy, fused, size, true, RHS);
-        stored
+        self.c.local_set(res);
+        if discards_result {
+            self.set_flags(kind, size);
+        } else {
+            self.write_flagged(dst, kind, size, next, index, rip);
+        }
     }
 
-    /// `inc`/`dec` of a register or memory operand. x86 leaves CF alone, so the lazy record
-    /// carries the current CF in as its second operand; it is read before the operand load.
+    /// Where an instruction with destination `dst` puts the two operands and the result that its
+    /// flags are made of: straight in the flag locals when nothing can fault after that, else in
+    /// those of `NewFlags`. `write_flagged` goes on from there.
+    fn flag_operands(dst: Dst) -> [u32; 3] {
+        match dst {
+            Dst::Reg(..) => [LHS, RHS, RES],
+            Dst::Mem => [VALUE, SCRATCH, SCRATCH_B],
+        }
+    }
+
+    /// Writes the result in `flag_operands` to `dst` and makes `kind` the flags. A carry-in is
+    /// in `NEXT_CARRY`.
+    fn write_flagged(
+        &mut self,
+        dst: Dst,
+        kind: FlagKind,
+        size: u8,
+        next: u64,
+        index: u32,
+        rip: u64,
+    ) {
+        let [_, _, res] = Self::flag_operands(dst);
+        match dst {
+            Dst::Mem => {
+                let flags = NewFlags::made(kind, size);
+                self.store_dst(dst, size, res, next, index, rip, flags);
+            }
+            Dst::Reg(reg, high) => {
+                self.write_reg(reg, high, size, res);
+                if kind.takes_carry() {
+                    self.c.local_get(NEXT_CARRY).local_set(CARRY);
+                }
+                self.set_flags(kind, size);
+            }
+        }
+    }
+
+    /// `inc`/`dec` of a register or memory operand. x86 leaves CF alone, so the flags carry the
+    /// current one along, or leave it in `Cpu` (`FlagKind::Inc`).
     #[allow(clippy::too_many_arguments)]
     fn inc_dec(
         &mut self,
@@ -4539,69 +4959,47 @@ impl<'a> Gen<'a> {
         next: u64,
         index: u32,
         rip: u64,
-    ) -> bool {
-        self.condition(CONDITION_BELOW);
-        self.c.op(op::I64_EXTEND_I32_U).local_set(CARRY);
-        self.load_dst(insn, dst, LHS, size, next, index, rip);
-        self.c.i64_const(1).local_set(RHS);
-        self.c.local_get(LHS).local_get(RHS);
-        self.c.op(if decrement { op::I64_SUB } else { op::I64_ADD });
-        self.mask_to(size);
-        self.c.local_set(RES);
-        let stored = self.store_dst(dst, size, RES, index, rip);
-        self.record_flags(
-            if decrement {
-                LazyFlagsOp::Dec
-            } else {
-                LazyFlagsOp::Inc
-            },
-            if decrement {
-                FusedOp::Sub
-            } else {
-                FusedOp::Add
-            },
-            size,
-            false,
-            CARRY,
-        );
-        stored
+    ) {
+        let carry_in_cpu = self.kept_carry(NEXT_CARRY);
+        let [lhs, rhs, res] = Self::flag_operands(dst);
+        self.load_dst(insn, dst, lhs, size, next, index, rip);
+        self.c.i64_const(1).local_set(rhs);
+        self.push_arithmetic(size, lhs, rhs, Arithmetic::by_one(decrement));
+        self.c.local_set(res);
+        let kind = if decrement {
+            FlagKind::Dec { carry_in_cpu }
+        } else {
+            FlagKind::Inc { carry_in_cpu }
+        };
+        self.write_flagged(dst, kind, size, next, index, rip);
     }
 
     /// `neg`: flags are those of `0 - operand`, recorded as a subtraction whose second operand is
     /// the original value.
-    fn neg(&mut self, insn: &Insn, dst: Dst, size: u8, next: u64, index: u32, rip: u64) -> bool {
-        self.load_dst(insn, dst, RHS, size, next, index, rip);
-        self.c.i64_const(0).local_set(LHS);
-        self.c.local_get(LHS).local_get(RHS).op(op::I64_SUB);
-        self.mask_to(size);
-        self.c.local_set(RES);
-        let stored = self.store_dst(dst, size, RES, index, rip);
-        self.record_flags(LazyFlagsOp::Sub, FusedOp::Sub, size, true, RHS);
-        stored
+    fn neg(&mut self, insn: &Insn, dst: Dst, size: u8, next: u64, index: u32, rip: u64) {
+        let [lhs, rhs, res] = Self::flag_operands(dst);
+        self.load_dst(insn, dst, rhs, size, next, index, rip);
+        self.c.i64_const(0).local_set(lhs);
+        self.push_arithmetic(size, lhs, rhs, Arithmetic::Sub);
+        self.c.local_set(res);
+        self.write_flagged(dst, FlagKind::Sub, size, next, index, rip);
     }
 
     /// `not`: no flags change.
-    fn not(&mut self, insn: &Insn, dst: Dst, size: u8, next: u64, index: u32, rip: u64) -> bool {
+    fn not(&mut self, insn: &Insn, dst: Dst, size: u8, next: u64, index: u32, rip: u64) {
         self.load_dst(insn, dst, SCRATCH, size, next, index, rip);
         self.c.local_get(SCRATCH).i64_const(-1).op(op::I64_XOR);
         self.mask_to(size);
         self.c.local_set(SCRATCH_B);
-        self.store_dst(dst, size, SCRATCH_B, index, rip)
+        self.store_dst(dst, size, SCRATCH_B, next, index, rip, NewFlags::Unchanged);
     }
 
     /// `shl`/`shr`/`sar` of an operand of any size by an immediate (`count` is Some: already
-    /// masked, non-zero and below the width) or by CL. The flags are recorded as
-    /// `LazyFlagsOp::SzpCfOf` with CF the last bit shifted out and OF as `Cpu::shift_rotate`
-    /// computes it for every count: shl = MSB of the result xor CF, shr = MSB of the original,
-    /// sar = 0. A CL count of zero changes neither flags nor value; the destination is still
-    /// written, as the interpreter does (a 32-bit destination zero-extends, which the
-    /// zero-extending load did).
-    ///
-    /// A CL count of an 8- or 16-bit operand is masked to five bits, so it can reach past the
-    /// width. The i64 arithmetic of `shift_value` gives the interpreter's answer there without a
-    /// special case: the operand is zero-extended (sign-extended for sar), so the result is 0 or
-    /// the sign, and shl's CF position `bits - count` goes negative, which wasm takes modulo 64,
-    /// far above the operand's bits.
+    /// masked, non-zero and below the width) or by CL. CF is the last bit shifted out and OF as
+    /// `Cpu::shift_rotate` computes it for every count: shl = MSB of the result xor CF, shr = MSB
+    /// of the original, sar = 0 (`FlagKind::Shift`). A CL count of zero changes neither flags nor
+    /// value; the destination is still written, as the interpreter does (a 32-bit destination
+    /// zero-extends).
     #[allow(clippy::too_many_arguments)]
     fn shift(
         &mut self,
@@ -4613,187 +5011,120 @@ impl<'a> Gen<'a> {
         next: u64,
         index: u32,
         rip: u64,
-    ) -> bool {
-        let bits = 8 * size as i64;
-        self.load_dst(insn, dst, LHS, size, next, index, rip);
-        // RES = the value as the destination will hold it if the count is zero.
-        self.c.local_get(LHS).local_set(RES);
-        match count {
-            Some(count) => {
-                self.c.i64_const(count as i64).local_set(SCRATCH);
-                self.shift_value(kind, size, bits);
-            }
-            None => {
-                self.read_reg(GUEST_RCX, false, 8);
-                self.c
-                    .i64_const(if size == 8 {
-                        WIDE_SHIFT_COUNT_MASK
-                    } else {
-                        NARROW_SHIFT_COUNT_MASK
-                    })
-                    .op(op::I64_AND)
-                    .local_set(SCRATCH);
-                self.c
-                    .local_get(SCRATCH)
-                    .op(op::I64_EQZ)
-                    .op(op::I32_EQZ)
-                    .begin_if(BLOCK_VOID);
-                self.shift_value(kind, size, bits);
-                self.end();
-            }
+    ) {
+        if let Some(count) = count {
+            let [lhs, _, res] = Self::flag_operands(dst);
+            self.load_dst(insn, dst, lhs, size, next, index, rip);
+            self.push_shifted(kind, lhs, size, Some(count));
+            self.c.local_set(res);
+            let kind = FlagKind::Shift(kind, count as u8);
+            self.write_flagged(dst, kind, size, next, index, rip);
+            return;
         }
-        let stored = self.store_dst(dst, size, RES, index, rip);
-        if count.is_none() {
-            self.c
-                .local_get(SCRATCH)
-                .op(op::I64_EQZ)
-                .op(op::I32_EQZ)
-                .begin_if(BLOCK_VOID);
-            self.store_lazy(LazyFlagsOp::SzpCfOf, size, SCRATCH_B);
-            self.end();
+        self.load_dst(insn, dst, VALUE, size, next, index, rip);
+        // Read before the store: `shl rcx, cl` overwrites it.
+        self.read_reg(GUEST_RCX, false, 8);
+        self.c
+            .i64_const(if size == 8 {
+                WIDE_SHIFT_COUNT_MASK
+            } else {
+                NARROW_SHIFT_COUNT_MASK
+            })
+            .op(op::I64_AND)
+            .local_set(SCRATCH);
+        self.push_shifted(kind, VALUE, size, None);
+        self.c.local_set(SCRATCH_B);
+        // After a store the block may end right here (`Completion`), with these flags.
+        let flags = if dst != Dst::Mem && flags_dead_after(self.insns, index as usize) {
+            // Nothing looks at the flags, neither older ones nor these.
+            NewFlags::Unchanged
         } else {
-            self.store_lazy(LazyFlagsOp::SzpCfOf, size, SCRATCH_B);
-        }
-        self.flags = None;
-        stored
+            NewFlags::Made {
+                kind: FlagKind::ShiftByCount(kind),
+                size,
+                count: Some(SCRATCH),
+            }
+        };
+        self.store_dst(dst, size, SCRATCH_B, next, index, rip, flags);
     }
 
-    /// With the count in `SCRATCH` (1..bits) and the operand in `LHS`: sets `RES` to the shifted
-    /// value and `SCRATCH_B` to the `SzpCfOf` word (CF in bit 0, OF in bit 1).
-    fn shift_value(&mut self, kind: ShiftKind, size: u8, bits: i64) {
-        // The value to shift: sar works on the sign-extended operand.
-        self.c.local_get(LHS);
+    /// Pushes the operand in `VALUE` shifted by `count`, or by the masked count in `SCRATCH`.
+    ///
+    /// The mask of an 8- or 16-bit operand's count is five bits, so it can reach past the width.
+    /// 64-bit arithmetic then gives the interpreter's answer without a special case, the operand
+    /// being zero-extended (sign-extended for sar): 0 or the sign.
+    fn push_shifted(&mut self, kind: ShiftKind, value: u32, size: u8, count: Option<u32>) {
+        self.c.local_get(value);
+        if size == 4 {
+            // The i32 shifts clear the upper half too.
+            self.c.op(op::I32_WRAP_I64);
+            match count {
+                Some(count) => {
+                    self.c.i32_const(count as i32);
+                }
+                None => {
+                    self.c.local_get(SCRATCH).op(op::I32_WRAP_I64);
+                }
+            }
+            self.c
+                .op(match kind {
+                    ShiftKind::Shl => op::I32_SHL,
+                    ShiftKind::Shr => op::I32_SHR_U,
+                    ShiftKind::Sar => op::I32_SHR_S,
+                })
+                .op(op::I64_EXTEND_I32_U);
+            return;
+        }
         if kind == ShiftKind::Sar
             && let Some(extend) = sign_extend_opcode(size)
         {
             self.c.op(extend);
         }
-        self.c.local_set(VALUE);
-        // CF: shl takes bit `bits - count` of the operand, shr and sar bit `count - 1`.
-        self.c.local_get(VALUE);
-        match kind {
-            ShiftKind::Shl => {
-                self.c.i64_const(bits).local_get(SCRATCH).op(op::I64_SUB);
+        match count {
+            Some(count) => {
+                self.c.i64_const(count as i64);
             }
-            _ => {
-                self.c.local_get(SCRATCH).i64_const(1).op(op::I64_SUB);
+            None => {
+                self.c.local_get(SCRATCH);
             }
         }
-        self.c
-            .op(op::I64_SHR_U)
-            .i64_const(1)
-            .op(op::I64_AND)
-            .local_set(SCRATCH_B);
-        self.c.local_get(VALUE).local_get(SCRATCH);
         self.c.op(match kind {
             ShiftKind::Shl => op::I64_SHL,
             ShiftKind::Shr => op::I64_SHR_U,
             ShiftKind::Sar => op::I64_SHR_S,
         });
-        self.mask_to(size);
+        if kind != ShiftKind::Shr {
+            self.mask_to(size);
+        }
+    }
+
+    /// `imul r, r/m` and the three-operand `imul r, r/m, imm` at 32 and 64 bits. The product is
+    /// one instruction; CF and OF, which say that it was truncated and which almost nothing
+    /// reads, are worked out from the factors only then (`FlagKind::Product`).
+    fn imul(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
+        let size = insn.opsize;
+        self.bmi_source(insn, next, index, rip);
+        self.c.local_set(LHS);
+        if insn.op == 0x1af {
+            self.read_reg(insn.reg, false, size);
+        } else {
+            self.c.i64_const(Self::imm_for(size, insn.imm) as i64);
+        }
+        self.c.local_set(RHS);
+        self.c.local_get(LHS);
+        if size == 8 {
+            self.c.local_get(RHS).op(op::I64_MUL);
+        } else {
+            self.c
+                .op(op::I32_WRAP_I64)
+                .local_get(RHS)
+                .op(op::I32_WRAP_I64)
+                .op(op::I32_MUL)
+                .op(op::I64_EXTEND_I32_U);
+        }
         self.c.local_set(RES);
-        match kind {
-            ShiftKind::Shl => {
-                // OF = MSB(result) ^ CF
-                self.c
-                    .local_get(RES)
-                    .i64_const(bits - 1)
-                    .op(op::I64_SHR_U)
-                    .local_get(SCRATCH_B)
-                    .op(op::I64_XOR)
-                    .i64_const(SHIFT_OF_BIT)
-                    .op(op::I64_SHL)
-                    .local_get(SCRATCH_B)
-                    .op(op::I64_OR)
-                    .local_set(SCRATCH_B);
-            }
-            ShiftKind::Shr => {
-                // OF = MSB(original)
-                self.c
-                    .local_get(LHS)
-                    .i64_const(bits - 1)
-                    .op(op::I64_SHR_U)
-                    .i64_const(SHIFT_OF_BIT)
-                    .op(op::I64_SHL)
-                    .local_get(SCRATCH_B)
-                    .op(op::I64_OR)
-                    .local_set(SCRATCH_B);
-            }
-            ShiftKind::Sar => {}
-        }
-    }
-
-    /// `imul r, r/m` and the three-operand `imul r, r/m, imm` at 32 bits: the product of the
-    /// sign-extended operands fits in 64 bits, so CF = OF = (it differs from its own low 32 bits
-    /// sign-extended), which is what the interpreter computes. The 64-bit forms need the high half
-    /// of a 128-bit product, which wasm lacks, and go to the interpreter.
-    fn imul32(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
-        let (first, second) = if insn.op == 0x1af {
-            (RHS, LHS)
-        } else {
-            (LHS, RHS)
-        };
-        match Self::rm_src(insn, 4) {
-            Src::Reg(reg, _) => self.read_reg(reg, false, 4),
-            _ => {
-                self.ea(insn, next);
-                self.mem_load(4, false, index, rip, false);
-            }
-        }
-        self.c.op(op::I64_EXTEND32_S).local_set(first);
-        if insn.op == 0x1af {
-            self.read_reg(insn.reg, false, 4);
-            self.c.op(op::I64_EXTEND32_S).local_set(second);
-        } else {
-            self.c.i64_const(insn.imm as i32 as i64).local_set(second);
-        }
-        self.c
-            .local_get(LHS)
-            .local_get(RHS)
-            .op(op::I64_MUL)
-            .local_set(VALUE);
-        // truncated result
-        self.c
-            .local_get(VALUE)
-            .i64_const(LOW_DWORD)
-            .op(op::I64_AND)
-            .local_set(RES);
-        self.write_reg(insn.reg, false, 4, RES);
-        // CF = OF = 3 when the product does not fit
-        self.c
-            .local_get(VALUE)
-            .local_get(VALUE)
-            .op(op::I64_EXTEND32_S)
-            .op(op::I64_NE)
-            .op(op::I64_EXTEND_I32_U)
-            .i64_const(CF_AND_OF)
-            .op(op::I64_MUL)
-            .local_set(SCRATCH_B);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, 4, SCRATCH_B);
-        self.flags = None;
-    }
-
-    /// The 64-bit `imul r, r/m` and `imul r, r/m, imm` when their flags are dead
-    /// (`flags_dead_after`): the low half of the product is one `i64.mul`, and CF/OF, which need
-    /// the high half wasm has no instruction for, are never computed. The flags the record holds
-    /// are then stale, which is fine because the instruction that overwrites them comes before
-    /// anything that could look.
-    fn imul64_without_flags(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
-        match Self::rm_src(insn, 8) {
-            Src::Reg(reg, _) => self.read_reg(reg, false, 8),
-            _ => {
-                self.ea(insn, next);
-                self.mem_load(8, false, index, rip, false);
-            }
-        }
-        if insn.op == 0x1af {
-            self.read_reg(insn.reg, false, 8);
-        } else {
-            self.c.i64_const(insn.imm as i32 as i64);
-        }
-        self.c.op(op::I64_MUL).local_set(VALUE);
-        self.write_reg(insn.reg, false, 8, VALUE);
-        self.flags = None;
+        self.write_reg(insn.reg, false, 8, RES);
+        self.set_flags(FlagKind::Product, size);
     }
 
     /// Pushes the high 64 bits of the 128-bit product of locals `first` and `second`, signed or
@@ -4801,10 +5132,10 @@ impl<'a> Gen<'a> {
     /// wasm has no such instruction, so it is schoolbook multiplication on 32-bit limbs (each
     /// partial product fits in 64 bits, and the middle column, three 32-bit values, in 34), then
     /// the signed correction: as a two's complement number a negative operand stands for itself
-    /// plus 2^64, which adds the other operand to the high half. Clobbers `SCRATCH` and
-    /// `SCRATCH_B`.
-    fn mul_high(&mut self, signed: bool, first: u32, second: u32) {
-        // SCRATCH = lo(first) * hi(second), SCRATCH_B = hi(first) * lo(second)
+    /// plus 2^64, which adds the other operand to the high half. Clobbers the locals `temps`.
+    fn mul_high(&mut self, signed: bool, first: u32, second: u32, temps: [u32; 2]) {
+        let [low_high, high_low] = temps;
+        // low_high = lo(first) * hi(second), high_low = hi(first) * lo(second)
         self.c
             .local_get(first)
             .i64_const(LOW_DWORD)
@@ -4813,7 +5144,7 @@ impl<'a> Gen<'a> {
             .i64_const(LIMB_BITS)
             .op(op::I64_SHR_U)
             .op(op::I64_MUL)
-            .local_set(SCRATCH);
+            .local_set(low_high);
         self.c
             .local_get(first)
             .i64_const(LIMB_BITS)
@@ -4822,8 +5153,8 @@ impl<'a> Gen<'a> {
             .i64_const(LOW_DWORD)
             .op(op::I64_AND)
             .op(op::I64_MUL)
-            .local_set(SCRATCH_B);
-        // hi(first) * hi(second) + hi(SCRATCH) + hi(SCRATCH_B)
+            .local_set(high_low);
+        // hi(first) * hi(second) + hi(low_high) + hi(high_low)
         self.c
             .local_get(first)
             .i64_const(LIMB_BITS)
@@ -4832,15 +5163,15 @@ impl<'a> Gen<'a> {
             .i64_const(LIMB_BITS)
             .op(op::I64_SHR_U)
             .op(op::I64_MUL)
-            .local_get(SCRATCH)
+            .local_get(low_high)
             .i64_const(LIMB_BITS)
             .op(op::I64_SHR_U)
             .op(op::I64_ADD)
-            .local_get(SCRATCH_B)
+            .local_get(high_low)
             .i64_const(LIMB_BITS)
             .op(op::I64_SHR_U)
             .op(op::I64_ADD);
-        // + the carry out of the middle column: hi(lo * lo) + lo(SCRATCH) + lo(SCRATCH_B)
+        // + the carry out of the middle column: hi(lo * lo) + lo(low_high) + lo(high_low)
         self.c
             .local_get(first)
             .i64_const(LOW_DWORD)
@@ -4851,11 +5182,11 @@ impl<'a> Gen<'a> {
             .op(op::I64_MUL)
             .i64_const(LIMB_BITS)
             .op(op::I64_SHR_U)
-            .local_get(SCRATCH)
+            .local_get(low_high)
             .i64_const(LOW_DWORD)
             .op(op::I64_AND)
             .op(op::I64_ADD)
-            .local_get(SCRATCH_B)
+            .local_get(high_low)
             .i64_const(LOW_DWORD)
             .op(op::I64_AND)
             .op(op::I64_ADD)
@@ -4880,47 +5211,9 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// The 64-bit `imul r, r/m` and `imul r, r/m, imm` with their flags: SF/ZF/PF from the
-    /// truncated product and CF = OF set when the full product does not fit, that is when its
-    /// high half is not the sign of the low one (`LazyFlagsOp::SzpCfOf`, as the interpreter).
-    fn imul64(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
-        match Self::rm_src(insn, 8) {
-            Src::Reg(reg, _) => self.read_reg(reg, false, 8),
-            _ => {
-                self.ea(insn, next);
-                self.mem_load(8, false, index, rip, false);
-            }
-        }
-        self.c.local_set(LHS);
-        if insn.op == 0x1af {
-            self.read_reg(insn.reg, false, 8);
-        } else {
-            self.c.i64_const(insn.imm as i32 as i64);
-        }
-        self.c.local_set(RHS);
-        self.c
-            .local_get(LHS)
-            .local_get(RHS)
-            .op(op::I64_MUL)
-            .local_set(RES);
-        self.mul_high(true, LHS, RHS);
-        self.c
-            .local_get(RES)
-            .i64_const(SIGN_FILL_SHIFT)
-            .op(op::I64_SHR_S)
-            .op(op::I64_NE)
-            .op(op::I64_EXTEND_I32_U)
-            .i64_const(CF_AND_OF)
-            .op(op::I64_MUL)
-            .local_set(SCRATCH_B);
-        self.write_reg(insn.reg, false, 8, RES);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, 8, SCRATCH_B);
-        self.flags = None;
-    }
-
     /// One-operand `mul` and `imul` (group 3 /4 and /5) at 32 and 64 bits: rDX:rAX = rAX * r/m.
     /// CF = OF = (the high half is not zero for `mul`, not the sign of the low half for `imul`),
-    /// SF/ZF/PF from the low half: `LazyFlagsOp::SzpCfOf`, as `Cpu::mul_div` leaves them. The
+    /// SF/ZF/PF from the low half (`FlagKind::WideProduct`), as `Cpu::mul_div` leaves them. The
     /// memory operand is read first (it may fault; nothing is written yet).
     fn mul_wide(&mut self, insn: &Insn, signed: bool, next: u64, index: u32, rip: u64) {
         let size = insn.opsize;
@@ -4934,17 +5227,8 @@ impl<'a> Gen<'a> {
                 .local_get(RHS)
                 .op(op::I64_MUL)
                 .local_set(RES);
-            self.mul_high(signed, LHS, RHS);
-            self.c.local_tee(VALUE);
-            if signed {
-                self.c
-                    .local_get(RES)
-                    .i64_const(SIGN_FILL_SHIFT)
-                    .op(op::I64_SHR_S)
-                    .op(op::I64_NE);
-            } else {
-                self.c.op(op::I64_EQZ).op(op::I32_EQZ);
-            }
+            self.mul_high(signed, LHS, RHS, [SCRATCH, SCRATCH_B]);
+            self.c.local_set(VALUE);
         } else {
             // Two 32-bit operands extended to 64 bits multiply exactly in 64 bits.
             if signed {
@@ -4970,31 +5254,17 @@ impl<'a> Gen<'a> {
                 .i64_const(LOW_DWORD)
                 .op(op::I64_AND)
                 .local_set(RES);
-            if signed {
-                self.c
-                    .local_get(SCRATCH)
-                    .local_get(SCRATCH)
-                    .op(op::I64_EXTEND32_S)
-                    .op(op::I64_NE);
-            } else {
-                self.c.local_get(VALUE).op(op::I64_EQZ).op(op::I32_EQZ);
-            }
         }
-        self.c
-            .op(op::I64_EXTEND_I32_U)
-            .i64_const(CF_AND_OF)
-            .op(op::I64_MUL)
-            .local_set(SCRATCH_B);
         self.write_reg(GUEST_RAX, false, 8, RES);
         self.write_reg(GUEST_RDX, false, 8, VALUE);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, size, SCRATCH_B);
-        self.flags = None;
+        self.c.local_get(VALUE).local_set(LHS);
+        self.set_flags(FlagKind::WideProduct { signed }, size);
     }
 
     /// mulx: rdx times r/m, unsigned, the low half to vvvv and then the high half to ModRM.reg
     /// (which wins when they are one register), at 32 or 64 bits. No flags change, so the
     /// operands go in `VALUE` and `ADDR` (free once the memory operand is loaded), not in the
-    /// fused locals.
+    /// flag locals.
     fn mulx(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
         let size = insn.opsize;
         self.bmi_source(insn, next, index, rip);
@@ -5009,8 +5279,9 @@ impl<'a> Gen<'a> {
                 .op(op::I64_MUL)
                 .mem(op::I64_STORE, register_offset(insn.vex_v, false));
             self.c.local_get(CPU);
-            self.mul_high(false, VALUE, ADDR);
+            self.mul_high(false, VALUE, ADDR, [SCRATCH, SCRATCH_B]);
             self.c.mem(op::I64_STORE, register_offset(insn.reg, false));
+            self.written |= 1 << insn.reg | 1 << insn.vex_v;
         } else {
             // Two zero-extended 32-bit operands multiply exactly in 64 bits.
             self.c
@@ -5030,96 +5301,77 @@ impl<'a> Gen<'a> {
                 .i64_const(LIMB_BITS)
                 .op(op::I64_SHR_U)
                 .mem(op::I64_STORE, register_offset(insn.reg, false));
+            self.written |= 1 << insn.reg | 1 << insn.vex_v;
         }
     }
 
     /// adcx (`overflow` false) and adox: ModRM.reg += r/m + CF (OF), and only that flag takes
-    /// the carry out. The other flags must survive, which only `Cpu::eflags` can hold, so the
-    /// lazy record is materialized there first (`helper_materialize_flags`, skipped when
-    /// `lazy_op` is already `Eflags`, as after the previous adcx or adox: bignum code interleaves
-    /// a chain of them) and the carry is then a bit of `eflags`. The caller has stored any
-    /// pending record (`keeps_pending_record` is false for this opcode), so the helper sees it.
+    /// the carry out. Bignum code interleaves a chain of each, which then live in two locals
+    /// (`Gen::split_carry`) beside whatever has the other flags.
     fn add_carry_chain(&mut self, insn: &Insn, overflow: bool, next: u64, index: u32, rip: u64) {
         // The 66 or F3 is part of the opcode, so `opsize` may say 2: the size is 8 or 4.
         let size = if insn.opsize == 8 { 8 } else { 4 };
-        let chain_bit = if overflow { OF } else { CF }.trailing_zeros() as i64;
-        // The source first: a faulting load leaves the record as it was.
         if insn.md == MODRM_MOD_REGISTER {
             self.read_reg(insn.rm, false, size);
         } else {
-            self.ea(insn, next);
+            self.operand(insn, next);
             self.mem_load(size, false, index, rip, false);
         }
         self.c.local_set(VALUE);
-        self.materialize_eflags();
-        // SCRATCH = eflags, CARRY = the chain flag's bit.
-        self.c
-            .local_get(CPU)
-            .mem(op::I64_LOAD, EFLAGS)
-            .local_tee(SCRATCH)
-            .i64_const(chain_bit)
-            .op(op::I64_SHR_U)
-            .i64_const(1)
-            .op(op::I64_AND)
-            .local_set(CARRY);
+        if overflow {
+            self.push_overflow_in();
+        } else {
+            self.push_carry_in();
+        }
+        self.c.local_set(NEXT_CARRY);
+        self.read_reg(insn.reg, false, size);
+        self.c.local_get(VALUE).op(op::I64_ADD);
         if size == 8 {
             // SCRATCH_B = dst + src, which wrapped exactly when it is below src; adding the
             // carry-in wraps it again only from all ones, and the two never both wrap.
-            self.read_reg(insn.reg, false, 8);
             self.c
-                .local_get(VALUE)
-                .op(op::I64_ADD)
                 .local_tee(SCRATCH_B)
+                .local_get(NEXT_CARRY)
+                .op(op::I64_ADD)
+                .local_set(SCRATCH);
+            self.write_reg(insn.reg, false, 8, SCRATCH);
+            self.c
+                .local_get(SCRATCH_B)
                 .local_get(VALUE)
                 .op(op::I64_LT_U)
-                .local_get(SCRATCH_B)
-                .local_get(CARRY)
-                .op(op::I64_ADD)
-                .local_tee(VALUE)
+                .local_get(SCRATCH)
                 .local_get(SCRATCH_B)
                 .op(op::I64_LT_U)
                 .op(op::I32_OR)
-                .op(op::I64_EXTEND_I32_U)
-                .local_set(CARRY);
+                .op(op::I64_EXTEND_I32_U);
         } else {
             // Zero-extended 32-bit operands sum exactly in 64 bits; bit 32 is the carry out.
-            self.read_reg(insn.reg, false, 4);
             self.c
-                .local_get(VALUE)
-                .op(op::I64_ADD)
-                .local_get(CARRY)
+                .local_get(NEXT_CARRY)
                 .op(op::I64_ADD)
                 .local_tee(SCRATCH_B)
-                .i64_const(LIMB_BITS)
-                .op(op::I64_SHR_U)
-                .local_set(CARRY);
-            self.c
-                .local_get(SCRATCH_B)
                 .i64_const(LOW_DWORD)
                 .op(op::I64_AND)
-                .local_set(VALUE);
+                .local_set(SCRATCH);
+            // A 32-bit destination is zero-extended, so both sizes store all 64 bits.
+            self.write_reg(insn.reg, false, 8, SCRATCH);
+            self.c
+                .local_get(SCRATCH_B)
+                .i64_const(LIMB_BITS)
+                .op(op::I64_SHR_U);
         }
-        // A 32-bit destination is zero-extended, so both sizes store all 64 bits.
-        self.write_reg(insn.reg, false, 8, VALUE);
-        self.c
-            .local_get(CPU)
-            .local_get(SCRATCH)
-            .i64_const(!(1i64 << chain_bit))
-            .op(op::I64_AND)
-            .local_get(CARRY)
-            .i64_const(chain_bit)
-            .op(op::I64_SHL)
-            .op(op::I64_OR)
-            .mem(op::I64_STORE, EFLAGS);
-        self.flags = None;
+        if overflow {
+            self.split_overflow();
+        } else {
+            self.split_carry();
+        }
     }
 
     /// Makes `Cpu::eflags` hold the arithmetic flags (`helper_materialize_flags`) unless they
     /// already do (`lazy_op` is `Eflags`), for code that reads or replaces single flags there.
-    /// The helper reads the record from `Cpu`, so a pending one must have been stored first
-    /// (`try_inline` does that for everything `keeps_pending_record` does not list).
+    /// The helper reads the record from `Cpu`, so what the locals have is stored first.
     fn materialize_eflags(&mut self) {
-        debug_assert!(self.pending_record.is_none());
+        self.flush_flags();
         self.c
             .local_get(CPU)
             .mem(op::I32_LOAD8_U, LAZY_OP)
@@ -5182,7 +5434,7 @@ impl<'a> Gen<'a> {
     /// seen (`Cpu::translate`). DF set, a TLB miss, or more elements than the page holds go whole
     /// to `helper_exec`, so the interpreter's slices stay where they would be (the aarch64
     /// `Gen::rep_string` says why). Each element is one iteration in `icount` and `pmu.unretired`,
-    /// as `Cpu::string_op` counts them. Uses the fused-flag locals, so the flags are flushed.
+    /// as `Cpu::string_iterations` counts them. Uses the flag locals, so the flags are flushed.
     fn rep_string(&mut self, insn: &Insn, index: u32, rip: u64) {
         let size = string_element_size(insn);
         let shift = size.trailing_zeros() as i64;
@@ -5194,7 +5446,7 @@ impl<'a> Gen<'a> {
         // halves off (compatibility mode keeps them).
         let index_size = if self.legacy32 { 4 } else { 8 };
         self.flush_flags();
-        self.flags = None;
+        self.flags_in_cpu();
         let room = |generator: &mut Self, dst: u32| {
             generator
                 .c
@@ -5228,7 +5480,7 @@ impl<'a> Gen<'a> {
             .begin_if(BLOCK_VOID);
         self.read_reg(GUEST_RDI, false, index_size);
         self.c.local_set(ADDR);
-        self.tlb_probe(1, TLB_TAG_WRITE);
+        self.probe_condition(1, true);
         self.c.begin_if(BLOCK_VOID);
         self.host_address();
         self.c.op(op::I64_EXTEND_I32_U).local_set(destination);
@@ -5236,7 +5488,7 @@ impl<'a> Gen<'a> {
         if copies {
             self.read_reg(GUEST_RSI, false, index_size);
             self.c.local_set(ADDR);
-            self.tlb_probe(1, TLB_TAG_READ);
+            self.probe_condition(1, false);
             self.c.begin_if(BLOCK_VOID);
             self.host_address();
             self.c.op(op::I64_EXTEND_I32_U).local_set(source);
@@ -5358,14 +5610,14 @@ impl<'a> Gen<'a> {
         self.helper_in_branch(index as usize, rip);
         self.end();
         self.end();
-        self.flags = None;
+        self.flags_in_cpu();
     }
 
     /// `repe`/`repne` cmps and scas in 32-bit code (`helpers::inline_rep_compare`), scanned
     /// without committing anything while the elements lie in the current destination (and
     /// source) page, and committed only when the scan stops on its own: the aarch64
     /// `Gen::rep_compare` says why. `STATUS` is 1 once the instruction is done (or ECX was 0,
-    /// which changes nothing); otherwise the interpreter runs it whole. Flushes the fused flags.
+    /// which changes nothing); otherwise the interpreter runs it whole. Stores the flags first.
     fn rep_compare(&mut self, insn: &Insn, index: u32, rip: u64) {
         let size = string_element_size(insn);
         let shift = size.trailing_zeros() as i64;
@@ -5373,7 +5625,7 @@ impl<'a> Gen<'a> {
         let (destination, source, limit, offset, count_bytes, first, second) =
             (VALUE, LHS, CARRY, SCRATCH, SCRATCH_B, ADDR, RHS);
         self.flush_flags();
-        self.flags = None;
+        self.flags_in_cpu();
         let room = |generator: &mut Self, dst: u32| {
             generator
                 .c
@@ -5404,7 +5656,7 @@ impl<'a> Gen<'a> {
             .br_if(0);
         self.read_reg(GUEST_RDI, false, 4);
         self.c.local_set(ADDR);
-        self.tlb_probe(1, TLB_TAG_READ);
+        self.probe_condition(1, false);
         self.c.op(op::I32_EQZ).br_if(0);
         self.host_address();
         self.c.op(op::I64_EXTEND_I32_U).local_set(destination);
@@ -5412,7 +5664,7 @@ impl<'a> Gen<'a> {
         if compares {
             self.read_reg(GUEST_RSI, false, 4);
             self.c.local_set(ADDR);
-            self.tlb_probe(1, TLB_TAG_READ);
+            self.probe_condition(1, false);
             self.c.op(op::I32_EQZ).br_if(0);
             self.host_address();
             self.c.op(op::I64_EXTEND_I32_U).local_set(source);
@@ -5542,7 +5794,7 @@ impl<'a> Gen<'a> {
             .begin_if(BLOCK_VOID);
         self.helper_in_branch(index as usize, rip);
         self.end();
-        self.flags = None;
+        self.flags_in_cpu();
     }
 
     /// One step of `rep_string`'s loops: `size` bytes from `source + offset` (or of `value`) to
@@ -5603,39 +5855,33 @@ impl<'a> Gen<'a> {
     /// and LOCK changes nothing here; were the build to get threads, this would need wasm's
     /// atomic read-modify-writes. A misaligned operand (a split lock, which raises #DB under
     /// DEBUGCTL.BLD, as Linux sets it) and a write-TLB miss go to the interpreter, which does the
-    /// locked access its own way. The fast path stores its flag record at once: the interpreter
-    /// path writes its own, so none can stay pending across the merge.
+    /// locked access its own way; the flag locals are then loaded from the record it made
+    /// (`Gen::reload_flags`), so both ways go on alike.
     fn memory_rmw(&mut self, insn: &Insn, operation: RmwOp, next: u64, index: u32, rip: u64) {
         let size = rmw_operand_size(insn);
         let (named, named_high) = Self::named_register(insn, insn.reg, size);
         // A register write of the old value: zero-extended at 32 bits, merged below that.
         let register_write_size = if size == 4 { 8 } else { size };
-        if matches!(operation, RmwOp::BitTest(..)) {
-            // Only CF changes, in `Cpu::eflags` (see `bit_test`).
-            self.materialize_eflags();
-        }
-        if matches!(operation, RmwOp::Inc | RmwOp::Dec) {
-            // The CF they keep goes into the record as its second operand, as in `inc_dec`. It
-            // is read first: fused flags compute it from LHS and RHS, which the load below
-            // overwrites.
-            self.condition(CONDITION_BELOW);
-            self.c.op(op::I64_EXTEND_I32_U).local_set(CARRY);
-        }
+        // Asked before the paths part, since it may store the record.
+        let carry_in_cpu =
+            matches!(operation, RmwOp::Inc | RmwOp::Dec) && self.kept_carry(NEXT_CARRY);
         self.ea(insn, next);
         self.c
             .local_get(ADDR)
             .i64_const(size as i64 - 1)
             .op(op::I64_AND)
             .op(op::I64_EQZ);
-        self.tlb_probe(size, TLB_TAG_WRITE);
+        self.probe_condition(size as u32, true);
         self.c.op(op::I32_AND).begin_if(BLOCK_VOID);
         self.host_address();
         self.c.local_set(SLOT);
         self.c
             .local_get(SLOT)
             .mem(load_opcode(size, false), 0)
-            .local_set(LHS);
-        match operation {
+            .local_set(VALUE);
+        // Nothing can fault any more: the flag locals may be written. The slow path below, which
+        // still stores the flags from before, is another way through the function.
+        let flags = match operation {
             RmwOp::Alu(alu_op, source) => {
                 match source {
                     Src::Reg(reg, high) => self.read_reg(reg, high, size),
@@ -5644,105 +5890,117 @@ impl<'a> Gen<'a> {
                     }
                     Src::Mem => unreachable!("an ALU source of a memory destination is not memory"),
                 }
-                self.c.local_set(RHS).local_get(LHS).local_get(RHS);
-                let lazy = match alu_op {
+                self.c.local_set(RHS);
+                self.c.local_get(VALUE).local_set(LHS);
+                let kind = match alu_op {
                     ALU_ADD => {
-                        self.c.op(op::I64_ADD);
-                        LazyFlagsOp::Add
+                        self.push_arithmetic(size, LHS, RHS, Arithmetic::Add);
+                        FlagKind::Add
                     }
                     ALU_SUB => {
-                        self.c.op(op::I64_SUB);
-                        LazyFlagsOp::Sub
-                    }
-                    ALU_OR => {
-                        self.c.op(op::I64_OR);
-                        LazyFlagsOp::Logic
-                    }
-                    ALU_AND => {
-                        self.c.op(op::I64_AND);
-                        LazyFlagsOp::Logic
+                        self.push_arithmetic(size, LHS, RHS, Arithmetic::Sub);
+                        FlagKind::Sub
                     }
                     _ => {
-                        self.c.op(op::I64_XOR);
-                        LazyFlagsOp::Logic
+                        self.c.local_get(LHS).local_get(RHS).op(match alu_op {
+                            ALU_OR => op::I64_OR,
+                            ALU_AND => op::I64_AND,
+                            _ => op::I64_XOR,
+                        });
+                        FlagKind::Logic
                     }
                 };
-                self.mask_to(size);
                 self.c.local_set(RES);
                 self.store_to_slot(size, RES);
-                self.store_lazy(lazy, size, RHS);
+                Some(kind)
             }
             RmwOp::Inc | RmwOp::Dec => {
                 let decrement = matches!(operation, RmwOp::Dec);
-                self.c.local_get(LHS).i64_const(1).op(if decrement {
-                    op::I64_SUB
-                } else {
-                    op::I64_ADD
-                });
-                self.mask_to(size);
+                self.c.local_get(VALUE).local_set(LHS);
+                self.c.i64_const(1).local_set(RHS);
+                self.push_arithmetic(size, LHS, RHS, Arithmetic::by_one(decrement));
                 self.c.local_set(RES);
                 self.store_to_slot(size, RES);
-                let lazy = if decrement {
-                    LazyFlagsOp::Dec
+                if !carry_in_cpu {
+                    self.c.local_get(NEXT_CARRY).local_set(CARRY);
+                }
+                Some(if decrement {
+                    FlagKind::Dec { carry_in_cpu }
                 } else {
-                    LazyFlagsOp::Inc
-                };
-                self.store_lazy(lazy, size, CARRY);
+                    FlagKind::Inc { carry_in_cpu }
+                })
             }
             RmwOp::Xadd => {
                 self.read_reg(named, named_high, size);
-                self.c.local_tee(RHS).local_get(LHS).op(op::I64_ADD);
-                self.mask_to(size);
+                self.c.local_set(RHS);
+                self.c.local_get(VALUE).local_set(LHS);
+                self.push_arithmetic(size, LHS, RHS, Arithmetic::Add);
                 self.c.local_set(RES);
                 self.store_to_slot(size, RES);
-                self.write_reg(named, named_high, register_write_size, LHS);
-                self.store_lazy(LazyFlagsOp::Add, size, RHS);
+                self.write_reg(named, named_high, register_write_size, VALUE);
+                Some(FlagKind::Add)
             }
             RmwOp::Xchg => {
                 self.read_reg(named, named_high, size);
-                self.c.local_set(RHS);
-                self.store_to_slot(size, RHS);
-                self.write_reg(named, named_high, register_write_size, LHS);
+                self.c.local_set(SCRATCH);
+                self.store_to_slot(size, SCRATCH);
+                self.write_reg(named, named_high, register_write_size, VALUE);
+                None
             }
             RmwOp::Cmpxchg => {
                 // The flags of `cmp accumulator, old`.
                 self.read_reg(GUEST_RAX, false, size);
-                self.c.local_get(LHS).op(op::I64_SUB);
-                self.mask_to(size);
-                self.c.local_set(RES);
-                self.store_lazy(LazyFlagsOp::Sub, size, LHS);
+                self.c.local_set(LHS);
+                self.c.local_get(VALUE).local_set(RHS);
                 // Equal, the source is stored; else the accumulator takes the old value and
                 // nothing is stored (writing the old value back, as hardware does, would only
                 // matter for a write fault, which the write-tag probe already ruled out).
-                self.c.local_get(RES).op(op::I64_EQZ).begin_if(BLOCK_VOID);
-                self.read_reg(named, named_high, size);
-                self.c.local_set(RHS);
-                self.store_to_slot(size, RHS);
-                self.c.op(op::ELSE);
-                self.write_reg(GUEST_RAX, false, register_write_size, LHS);
-                self.end();
-            }
-            RmwOp::BitTest(operation, bit) => {
                 self.c
                     .local_get(LHS)
+                    .local_get(RHS)
+                    .op(op::I64_EQ)
+                    .begin_if(BLOCK_VOID);
+                self.read_reg(named, named_high, size);
+                self.c.local_set(SCRATCH);
+                self.store_to_slot(size, SCRATCH);
+                self.c.op(op::ELSE);
+                self.write_reg(GUEST_RAX, false, register_write_size, VALUE);
+                self.end();
+                Some(FlagKind::Compare)
+            }
+            RmwOp::BitTest(operation, bit) => {
+                self.c.local_get(VALUE);
+                self.bit_update(operation, |generator| {
+                    generator.c.i64_const(1 << bit);
+                });
+                self.c.local_set(SCRATCH);
+                self.store_to_slot(size, SCRATCH);
+                self.c
+                    .local_get(VALUE)
                     .i64_const(bit as i64)
                     .op(op::I64_SHR_U)
                     .i64_const(1)
                     .op(op::I64_AND)
-                    .local_set(CARRY);
-                self.c.local_get(LHS);
-                self.bit_update(operation, |generator| {
-                    generator.c.i64_const(1 << bit);
-                });
-                self.c.local_set(RES);
-                self.store_to_slot(size, RES);
-                self.set_eflags_bit(CF, CARRY);
+                    .local_set(NEXT_CARRY);
+                None
             }
-        }
+        };
         self.c.op(op::ELSE);
         self.helper_in_branch(index as usize, rip);
+        let bit_test = matches!(operation, RmwOp::BitTest(..));
+        if let Some(kind) = flags {
+            self.reload_flags(kind, size, index, next);
+        } else if bit_test {
+            // Only CF changed, in `Cpu::eflags`.
+            self.reload_carry(NEXT_CARRY, index, next);
+        }
         self.end();
-        self.flags = None;
+        if let Some(kind) = flags {
+            self.set_flags(kind, size);
+        } else if bit_test {
+            self.c.local_get(NEXT_CARRY);
+            self.split_carry();
+        }
     }
 
     /// With the operand on the stack, applies bts (`BIT_SET`), btr (`BIT_RESET`) or btc to it
@@ -5765,8 +6023,7 @@ impl<'a> Gen<'a> {
     /// bt, bts, btr and btc (`operation` 0..3) at 16, 32 and 64 bits without LOCK: CF takes the
     /// selected bit, which the last three then set, clear or flip; every other flag stays (the
     /// interpreter keeps them; the architecture leaves OF/SF/AF/PF undefined and ZF alone), so
-    /// the flags are materialized first and CF is replaced in `Cpu::eflags` once the store has
-    /// succeeded. With a register offset into memory the operand is the operand-size word at the
+    /// CF is split from them (`Gen::split_carry`) once the store has succeeded. With a register offset into memory the operand is the operand-size word at the
     /// address plus the sign-extended offset divided by the width, rounded down, as for a bit
     /// string. Returns true for a store to memory.
     #[allow(clippy::too_many_arguments)]
@@ -5778,11 +6035,10 @@ impl<'a> Gen<'a> {
         next: u64,
         index: u32,
         rip: u64,
-    ) -> bool {
+    ) {
         let size = insn.opsize;
         let bits = 8 * size as i64;
         let memory = insn.md != MODRM_MOD_REGISTER;
-        self.materialize_eflags();
         // SCRATCH = the bit offset, sign-extended
         match immediate_offset {
             Some(offset) => {
@@ -5797,8 +6053,10 @@ impl<'a> Gen<'a> {
         }
         self.c.local_set(SCRATCH);
         if memory {
-            self.ea(insn, next);
-            if immediate_offset.is_none() {
+            if immediate_offset.is_some() {
+                self.operand(insn, next);
+            } else {
+                self.ea(insn, next);
                 self.c
                     .local_get(ADDR)
                     .local_get(SCRATCH)
@@ -5827,31 +6085,28 @@ impl<'a> Gen<'a> {
             .op(op::I64_SHR_U)
             .i64_const(1)
             .op(op::I64_AND)
-            .local_set(CARRY);
-        let mut stored = false;
-        if operation != 0 {
-            self.c.local_get(VALUE);
-            self.bit_update(operation, |generator| {
-                generator.c.i64_const(1).local_get(SCRATCH).op(op::I64_SHL);
-            });
-            self.c.local_set(SCRATCH_B);
-            if memory {
-                self.mem_store(size, SCRATCH_B, index, rip, false);
-                stored = true;
-            } else {
-                // A 32-bit result, already zero-extended, replaces the register (as a 4-byte
-                // `write_reg` does); a 16-bit one is merged into it.
-                self.write_reg(insn.rm, false, size, SCRATCH_B);
-            }
+            .local_set(NEXT_CARRY);
+        let flags = NewFlags::Carry(NEXT_CARRY);
+        if operation == 0 {
+            self.accept_new_flags(flags);
+            return;
         }
-        self.set_eflags_bit(CF, CARRY);
-        self.flags = None;
-        stored
+        self.c.local_get(VALUE);
+        self.bit_update(operation, |generator| {
+            generator.c.i64_const(1).local_get(SCRATCH).op(op::I64_SHL);
+        });
+        self.c.local_set(SCRATCH_B);
+        let dst = if memory {
+            Dst::Mem
+        } else {
+            Dst::Reg(insn.rm, false)
+        };
+        self.store_dst(dst, size, SCRATCH_B, next, index, rip, flags);
     }
 
     /// div and idiv r/m at 32 and 64 bits: rdx:rax (edx:eax) by r/m, quotient to rax and
     /// remainder to rdx; the flags stay as they are (the interpreter leaves them alone, which
-    /// the architecture allows: they are undefined), and so do the fused locals, which this
+    /// the architecture allows: they are undefined), and so do the flag locals, which this
     /// does not touch. A zero divisor and a quotient that does not fit raise #DE, which the
     /// interpreter does; so does a 64-bit form whose dividend needs 128 bits (rdx not zero for
     /// div, not the sign of rax for idiv), which wasm cannot divide and which compiled code does
@@ -5866,7 +6121,7 @@ impl<'a> Gen<'a> {
         if insn.md == MODRM_MOD_REGISTER {
             self.read_reg(insn.rm, false, size);
         } else {
-            self.ea(insn, next);
+            self.operand(insn, next);
             self.mem_load(size, false, index, rip, false);
         }
         if signed && !wide {
@@ -5957,7 +6212,7 @@ impl<'a> Gen<'a> {
 
     /// div and idiv r/m8 (ax by r/m8, quotient to al and remainder to ah) and r/m16 (dx:ax by
     /// r/m16, to ax and dx), merged into the registers' other bits by narrow stores; the flags
-    /// and the fused locals stay, as in `divide`. The dividend has at most 32 bits, so the
+    /// and the flag locals stay, as in `divide`. The dividend has at most 32 bits, so the
     /// 64-bit division of the extended operands only traps on a zero divisor: it runs with 1 in
     /// its place, and a zero divisor or a quotient outside the operand width goes to the
     /// interpreter, which raises #DE.
@@ -5982,7 +6237,7 @@ impl<'a> Gen<'a> {
             let (reg, high) = Self::named_register(insn, insn.rm, size);
             self.read_reg(reg, high, size);
         } else {
-            self.ea(insn, next);
+            self.operand(insn, next);
             self.mem_load(size, false, index, rip, false);
         }
         if signed {
@@ -6050,7 +6305,7 @@ impl<'a> Gen<'a> {
 
     /// pause: nothing with one vCPU; with more, `helper_pause`, which may ask the block to end
     /// (so the exit check follows). In an SVM guest the interpreter runs it: the intercept and
-    /// its pause filter. Touches neither the flags nor the fused locals.
+    /// its pause filter. Touches neither the flags nor the flag locals.
     fn pause(&mut self, index: u32, next: u64, rip: u64) {
         self.svm_guest_running();
         self.c.begin_if(BLOCK_VOID);
@@ -6065,6 +6320,7 @@ impl<'a> Gen<'a> {
             .i64_const(0)
             .call_import(import::PAUSE, &self.addrs.calls)
             .op(op::DROP);
+        self.translations = [None; TRANSLATION_SLOTS];
         self.vector_clobbering_calls += 1;
         self.end();
         self.end();
@@ -6139,7 +6395,7 @@ impl<'a> Gen<'a> {
 
     /// pushf: the flags with RF and VM clear, pushed as 8 bytes, the arithmetic ones
     /// materialized first. An SVM guest goes to the interpreter (its host may intercept pushf).
-    fn pushf(&mut self, index: u32, rip: u64) {
+    fn pushf(&mut self, next: u64, index: u32, rip: u64) {
         self.svm_guest_running();
         self.c.begin_if(BLOCK_VOID);
         self.helper_in_branch(index as usize, rip);
@@ -6151,9 +6407,9 @@ impl<'a> Gen<'a> {
             .i64_const(!PUSHF_CLEARED as i64)
             .op(op::I64_AND)
             .local_set(VALUE);
-        self.push_value(index, rip);
+        self.push_value(next, index, rip);
         self.end();
-        self.flags = None;
+        self.flags_in_cpu();
     }
 
     /// popf (64-bit, or 32-bit in 32-bit code): the popped image replaces the flags this
@@ -6163,7 +6419,7 @@ impl<'a> Gen<'a> {
     fn popf(&mut self, index: u32, rip: u64) {
         let (image, flags, loadable) = (VALUE, SCRATCH, SCRATCH_B);
         self.flush_flags();
-        self.flags = None;
+        self.flags_in_cpu();
         self.svm_guest_running();
         // It may clear AC, which must empty the TLB's `tlb_needs_ac` entries.
         self.c
@@ -6230,7 +6486,7 @@ impl<'a> Gen<'a> {
             .local_get(CPU)
             .local_get(flags)
             .mem(op::I64_STORE, EFLAGS);
-        self.set_rsp_from_address(self.stack_slot());
+        self.set_rsp(GUEST_RSP, self.stack_slot());
         self.c.op(op::ELSE);
         self.helper_in_branch(index as usize, rip);
         self.end();
@@ -6245,7 +6501,7 @@ impl<'a> Gen<'a> {
         const OPERAND_BYTES: u8 = 8;
         let (found, expected, half) = (LHS, RHS, SCRATCH);
         self.flush_flags();
-        self.flags = None;
+        self.flags_in_cpu();
         self.materialize_eflags();
         self.ea(insn, next);
         self.c
@@ -6254,7 +6510,7 @@ impl<'a> Gen<'a> {
             .op(op::I64_AND)
             .op(op::I64_EQZ);
         // An aligned 8-byte access never crosses a page.
-        self.tlb_probe(OPERAND_BYTES, TLB_TAG_WRITE);
+        self.probe_condition(OPERAND_BYTES as u32, true);
         self.c.op(op::I32_AND).begin_if(BLOCK_VOID);
         self.host_address();
         self.c.local_set(SLOT);
@@ -6294,7 +6550,7 @@ impl<'a> Gen<'a> {
         self.c.op(op::ELSE);
         self.helper_in_branch(index as usize, rip);
         self.end();
-        self.flags = None;
+        self.flags_in_cpu();
     }
 
     /// sti at CPL <= IOPL: nothing when IF is set, else `helper_sti`, which may ask the block to
@@ -6327,6 +6583,7 @@ impl<'a> Gen<'a> {
             .i64_const(ends_block as i64)
             .call_import(import::STI, &self.addrs.calls)
             .op(op::DROP);
+        self.translations = [None; TRANSLATION_SLOTS];
         self.vector_clobbering_calls += 1;
         self.end();
         self.c.op(op::ELSE);
@@ -6472,7 +6729,7 @@ impl<'a> Gen<'a> {
             self.helper_in_branch(index, rip);
             self.end();
         }
-        self.flags = None;
+        self.flags_in_cpu();
     }
 
     /// vzeroupper (`all` false: bits 511:128 of zmm0-15) and vzeroall (all of them), behind the
@@ -6516,7 +6773,7 @@ impl<'a> Gen<'a> {
             .op(op::I64_AND)
             .op(op::I64_EQZ);
         // An aligned 16-byte access never crosses a page, so the probe's one entry covers it.
-        self.tlb_probe(DOUBLE_QUADWORD_BYTES, TLB_TAG_WRITE);
+        self.probe_condition(DOUBLE_QUADWORD_BYTES as u32, true);
         self.c.op(op::I32_AND).begin_if(BLOCK_VOID);
         self.host_address();
         self.c.local_set(SLOT);
@@ -6549,7 +6806,7 @@ impl<'a> Gen<'a> {
         self.c.op(op::ELSE);
         self.helper_in_branch(index as usize, rip);
         self.end();
-        self.flags = None;
+        self.flags_in_cpu();
     }
 
     /// Whether `mmx` lowers `form` here: the lane forms need SIMD and a lane operation
@@ -6573,9 +6830,8 @@ impl<'a> Gen<'a> {
     /// An `MmxForm`, as in `emit.rs`: the mm register is the low 8 bytes of a `Cpu::st` entry
     /// and goes through an i64; the lane forms splat it into `VECTOR_FIRST` and the source into
     /// `VECTOR_SECOND` and keep the low quadword of the result. `pshufw` picks its words with
-    /// i64 shifts. The vector cache holds xmm registers only and stays. Returns true for a
-    /// store to memory.
-    fn mmx(&mut self, insn: &Insn, form: MmxForm, next: u64, index: usize, rip: u64) -> bool {
+    /// i64 shifts. The vector cache holds xmm registers only and stays.
+    fn mmx(&mut self, insn: &Insn, form: MmxForm, next: u64, index: usize, rip: u64) {
         const MMX_REGISTER_MASK: u8 = 7;
         const X87_REGISTER_BYTES: u32 = 10;
         const QUADWORD_BYTES: u32 = 8;
@@ -6712,20 +6968,12 @@ impl<'a> Gen<'a> {
             .mem(op::I64_STORE16, FTW);
         self.uses_vector_cache = true;
         self.end_vector_access(opened, index, rip);
-        stores
     }
 
     /// A `PartialMove`: 4 or 8 bytes between part of an xmm register and memory (one access
     /// through the TLB probe, at any alignment that stays in the page) or another xmm register,
-    /// behind the SSE gate. Returns true for a store to memory.
-    fn partial_move(
-        &mut self,
-        insn: &Insn,
-        form: PartialMove,
-        next: u64,
-        index: usize,
-        rip: u64,
-    ) -> bool {
+    /// behind the SSE gate.
+    fn partial_move(&mut self, insn: &Insn, form: PartialMove, next: u64, index: usize, rip: u64) {
         let xmm = |register: u8| vector_lane_offset(register, 0) as u32;
         let memory = insn.md != MODRM_MOD_REGISTER;
         let bytes = form.bytes;
@@ -6740,6 +6988,11 @@ impl<'a> Gen<'a> {
                 self.c.local_get(CPU);
             }
             self.push_register_part(insn.reg, form.offset as u32, bytes);
+            if !memory && self.addrs.simd {
+                self.merge_register_part(insn.rm, insn.rm, 0, bytes);
+                self.end_vector_access(opened, index, rip);
+                return;
+            }
             // after the read, which may have cached the same lane (`rm` = `reg`)
             if !memory {
                 self.forget_lane(xmm(insn.rm));
@@ -6758,7 +7011,12 @@ impl<'a> Gen<'a> {
                 self.low_quadword_lane();
                 self.store_lane(xmm(insn.reg));
                 self.end_vector_access(opened, index, rip);
-                return memory && form.from_register;
+                return;
+            }
+            if !form.zero_rest && self.addrs.simd {
+                self.merge_register_part(insn.reg, insn.reg, form.offset as u32, bytes);
+                self.end_vector_access(opened, index, rip);
+                return;
             }
             self.forget_lane(xmm(insn.reg));
             self.c.mem(memory_store_opcode(bytes), part);
@@ -6776,7 +7034,6 @@ impl<'a> Gen<'a> {
             }
         }
         self.end_vector_access(opened, index, rip);
-        memory && form.from_register
     }
 
     /// Pushes the r/m operand of a BMI-style instruction at its operand size, zero-extended.
@@ -6784,13 +7041,13 @@ impl<'a> Gen<'a> {
         if insn.md == MODRM_MOD_REGISTER {
             self.read_reg(insn.rm, false, insn.opsize);
         } else {
-            self.ea(insn, next);
+            self.operand(insn, next);
             self.mem_load(insn.opsize, false, index, rip, false);
         }
     }
 
     /// shlx/shrx/sarx: ModRM.reg = r/m shifted by the count in vvvv, modulo the width. No flags,
-    /// so the fused locals stay as they are and are not touched.
+    /// so the flag locals stay as they are and are not touched.
     fn bmi_shift(&mut self, insn: &Insn, kind: ShiftKind, next: u64, index: u32, rip: u64) {
         let size = insn.opsize;
         self.bmi_source(insn, next, index, rip);
@@ -6811,7 +7068,7 @@ impl<'a> Gen<'a> {
 
     /// bzhi: ModRM.reg = r/m with the bits from index (vvvv bits 7:0) up cleared; an index at or
     /// above the width leaves it whole and sets CF. SF/ZF/PF follow the result, OF and AF clear:
-    /// `LazyFlagsOp::SzpCfOf` with CF in the packed word.
+    /// `FlagKind::Word` with CF in the packed word.
     fn bzhi(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
         let size = insn.opsize;
         self.bmi_source(insn, next, index, rip);
@@ -6842,11 +7099,11 @@ impl<'a> Gen<'a> {
             .op(op::SELECT)
             .local_set(RES);
         self.write_reg(insn.reg, false, 8, RES);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, size, SCRATCH_B);
-        self.flags = None;
+        self.c.local_get(SCRATCH_B).local_set(RHS);
+        self.set_flags(FlagKind::Word, size);
     }
 
-    /// rorx: ModRM.reg = r/m rotated right by imm8 modulo the width. No flags, so the fused
+    /// rorx: ModRM.reg = r/m rotated right by imm8 modulo the width. No flags, so the flag
     /// locals stay as they are. A 32-bit rotate has to be an i32 one: i64.rotr would bring the
     /// low bits round into bits 63:32.
     fn rorx(&mut self, insn: &Insn, next: u64, index: u32, rip: u64) {
@@ -6876,10 +7133,8 @@ impl<'a> Gen<'a> {
             .op(op::I64_XOR)
             .op(op::I64_AND)
             .local_set(RES);
-        self.c.i64_const(0).local_set(SCRATCH_B);
         self.write_reg(insn.reg, false, 8, RES);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, size, SCRATCH_B);
-        self.flags = None;
+        self.set_flags(FlagKind::Logic, size);
     }
 
     /// blsr, blsmsk and blsi (`group` 1, 2 and 3): vvvv = r/m with its lowest set bit cleared,
@@ -6907,14 +7162,14 @@ impl<'a> Gen<'a> {
         self.mask_to(size);
         self.c.local_set(RES);
         self.write_reg(insn.vex_v, false, 8, RES);
-        self.store_lazy(LazyFlagsOp::SzpCfOf, size, SCRATCH_B);
-        self.flags = None;
+        self.c.local_get(SCRATCH_B).local_set(RHS);
+        self.set_flags(FlagKind::Word, size);
     }
 
     /// bsf, bsr, tzcnt and lzcnt of a 32- or 64-bit operand. tzcnt/lzcnt write the count (the
     /// width for a zero source) with CF = (source is zero) and SF/ZF/PF from the count; bsf/bsr
     /// leave the whole destination alone for a zero source, else write the bit index, and take
-    /// SF/ZF/PF from the source with CF clear. Both are `LazyFlagsOp::SzpCfOf`, which is what the
+    /// SF/ZF/PF from the source with CF clear. Both are `FlagKind::Word`, which is what the
     /// interpreter leaves (every flag but ZF is undefined for bsf/bsr, and QEMU does the same).
     fn bit_scan(&mut self, insn: &Insn, scan: BitScan, next: u64, index: u32, rip: u64) {
         let size = insn.opsize;
@@ -6967,8 +7222,8 @@ impl<'a> Gen<'a> {
                 self.c.i64_const(0).local_set(SCRATCH_B);
             }
         }
-        self.store_lazy(LazyFlagsOp::SzpCfOf, size, SCRATCH_B);
-        self.flags = None;
+        self.c.local_get(SCRATCH_B).local_set(RHS);
+        self.set_flags(FlagKind::Word, size);
     }
 
     /// popcnt of a 32- or 64-bit operand (`bmi_source` leaves it zero-extended, so `i64.popcnt`
@@ -7001,7 +7256,7 @@ impl<'a> Gen<'a> {
             let (reg, high) = Self::named_register(insn, insn.rm, size);
             self.read_reg(reg, high, size);
         } else {
-            self.ea(insn, next);
+            self.operand(insn, next);
             self.mem_load(size, false, index, rip, false);
         }
         self.c.local_set(VALUE);
@@ -7074,27 +7329,16 @@ impl<'a> Gen<'a> {
     }
 
     /// The flags of popcnt and bextr: ZF from the local `result`, every other arithmetic flag
-    /// clear. No lazy record makes a zero result with PF clear, so they go straight into
-    /// `Cpu::eflags`.
+    /// clear. No lazy record makes a zero result with PF clear, so it is `FlagKind::Eflags`.
     fn only_zero_flag(&mut self, result: u32) {
         self.c
-            .local_get(CPU)
-            .local_get(CPU)
-            .mem(op::I64_LOAD, EFLAGS)
-            .i64_const(!ARITH as i64)
-            .op(op::I64_AND)
             .local_get(result)
             .op(op::I64_EQZ)
             .op(op::I64_EXTEND_I32_U)
             .i64_const(ZF.trailing_zeros() as i64)
             .op(op::I64_SHL)
-            .op(op::I64_OR)
-            .mem(op::I64_STORE, EFLAGS);
-        self.c
-            .local_get(CPU)
-            .i64_const(LazyFlagsOp::Eflags as i64)
-            .mem(op::I64_STORE8, LAZY_OP);
-        self.flags = None;
+            .local_set(RES);
+        self.set_flags(FlagKind::Eflags, 8);
     }
 
     /// bextr: ModRM.reg = r/m shifted right by start (vvvv bits 7:0) with only its low length
@@ -7159,55 +7403,56 @@ impl<'a> Gen<'a> {
         next: u64,
         index: u32,
         rip: u64,
-    ) -> bool {
+    ) {
         let size = insn.opsize;
         let bits = 8 * size as i64;
-        self.load_dst(insn, dst, LHS, size, next, index, rip);
+        self.load_dst(insn, dst, VALUE, size, next, index, rip);
         self.read_reg(insn.reg, false, size);
-        self.c.local_set(RHS);
-        // A CL count goes in `CARRY`, masked as x86 masks it, as `rotate` keeps its count (the
-        // pending inc/dec record that uses it was flushed: this is no `keeps_pending_record`
-        // instruction). A masked CL count of zero writes the destination back unchanged and
-        // records no flags.
+        self.c.local_set(SCRATCH);
+        // A CL count goes in `NEXT_CARRY`, masked as x86 masks it. A masked count of zero writes
+        // the destination back unchanged and leaves the flags.
         if count.is_none() {
             self.read_reg(GUEST_RCX, false, 8);
-            self.c.i64_const(bits - 1).op(op::I64_AND).local_set(CARRY);
+            self.c
+                .i64_const(bits - 1)
+                .op(op::I64_AND)
+                .local_set(NEXT_CARRY);
         }
         let push_count = |generator: &mut Self| match count {
             Some(count) => {
                 generator.c.i64_const(count as i64);
             }
             None => {
-                generator.c.local_get(CARRY);
+                generator.c.local_get(NEXT_CARRY);
             }
         };
-        // RES = left: LHS << n | RHS >> (bits - n); right: LHS >> n | RHS << (bits - n). For a
+        // SCRATCH_B = left: VALUE << n | SCRATCH >> (bits - n); right: VALUE >> n | SCRATCH << (bits - n). For a
         // zero count the second shift is by `bits`, which wasm takes modulo 64: a 64-bit operand
-        // would OR in RHS itself, so it is selected away below.
+        // would OR in SCRATCH itself, so it is selected away below.
         let (dst_op, src_op) = if left {
             (op::I64_SHL, op::I64_SHR_U)
         } else {
             (op::I64_SHR_U, op::I64_SHL)
         };
-        self.c.local_get(LHS);
+        self.c.local_get(VALUE);
         push_count(self);
-        self.c.op(dst_op).local_get(RHS).i64_const(bits);
+        self.c.op(dst_op).local_get(SCRATCH).i64_const(bits);
         push_count(self);
         self.c.op(op::I64_SUB).op(src_op).op(op::I64_OR);
         self.mask_to(size);
         if count.is_none() {
             // `select` keeps the shifted value when the count is not zero, else the original.
             self.c
-                .local_get(LHS)
-                .local_get(CARRY)
+                .local_get(VALUE)
+                .local_get(NEXT_CARRY)
                 .op(op::I64_EQZ)
                 .op(op::I32_EQZ)
                 .op(op::SELECT);
         }
-        self.c.local_set(RES);
-        // SCRATCH_B = CF | OF << 1, OF = MSB(result ^ original); CF is bit bits - n (left) or
+        self.c.local_set(SCRATCH_B);
+        // SCRATCH = CF | OF << 1, OF = MSB(result ^ original); CF is bit bits - n (left) or
         // n - 1 (right) of the original.
-        self.c.local_get(LHS);
+        self.c.local_get(VALUE);
         if left {
             self.c.i64_const(bits);
             push_count(self);
@@ -7220,8 +7465,8 @@ impl<'a> Gen<'a> {
             .op(op::I64_SHR_U)
             .i64_const(1)
             .op(op::I64_AND)
-            .local_get(RES)
-            .local_get(LHS)
+            .local_get(SCRATCH_B)
+            .local_get(VALUE)
             .op(op::I64_XOR)
             .i64_const(bits - 1)
             .op(op::I64_SHR_U)
@@ -7230,21 +7475,13 @@ impl<'a> Gen<'a> {
             .i64_const(SHIFT_OF_BIT)
             .op(op::I64_SHL)
             .op(op::I64_OR)
-            .local_set(SCRATCH_B);
-        let stored = self.store_dst(dst, size, RES, index, rip);
-        if count.is_none() {
-            self.c
-                .local_get(CARRY)
-                .op(op::I64_EQZ)
-                .op(op::I32_EQZ)
-                .begin_if(BLOCK_VOID);
-        }
-        self.store_lazy(LazyFlagsOp::SzpCfOf, size, SCRATCH_B);
-        if count.is_none() {
-            self.end();
-        }
-        self.flags = None;
-        stored
+            .local_set(SCRATCH);
+        let flags = NewFlags::Made {
+            kind: FlagKind::Word,
+            size,
+            count: count.is_none().then_some(NEXT_CARRY),
+        };
+        self.store_dst(dst, size, SCRATCH_B, next, index, rip, flags);
     }
 
     /// `bswap r32`/`bswap r64`: swap neighbouring bytes, then neighbouring 16-bit words, then
@@ -7312,14 +7549,13 @@ impl<'a> Gen<'a> {
     /// sizes; a CL count of zero still writes the destination, zero-extending a 32-bit one, as the
     /// interpreter does, and changes no flag.
     ///
-    /// A rotate replaces CF and OF and keeps SF/ZF/PF/AF, which only the lazy record of whatever
-    /// wrote them can tell, so with `merge_flags` CF and OF are packed (CF in bit 0, OF in bit 1,
-    /// OF for every count as `Cpu::shift_rotate` computes it) for `helper_set_rotate_flags`, which
-    /// merges them after the store succeeded. Without it (`flags_dead_after`: a later instruction
-    /// of the block overwrites every flag, and the destination is a register, since a store can
-    /// end the block) the flags are not computed at all. A rotate whose block
-    /// ends right after it (`rol; jmp`, Linux's PV start-up runs 134M of them) needs the merge:
-    /// the successor, an interrupt frame or `--verify` may look.
+    /// A rotate replaces CF and OF (OF for every count as `Cpu::shift_rotate` computes it) and
+    /// keeps SF/ZF/PF/AF, so the two are split from whatever has the others
+    /// (`Gen::split_carry`). By CL the count may be zero, which keeps all: the old CF and OF
+    /// are then selected, where the locals know them, and else the record is stored and
+    /// `helper_set_rotate_flags` changes it if the count is not zero. Without `merge_flags`
+    /// (`flags_dead_after`: a later instruction of the block overwrites every flag, and the
+    /// destination is a register, since a store can end the block) the flags are not computed.
     #[allow(clippy::too_many_arguments)]
     fn rotate(
         &mut self,
@@ -7332,7 +7568,7 @@ impl<'a> Gen<'a> {
         index: u32,
         rip: u64,
         merge_flags: bool,
-    ) -> bool {
+    ) {
         self.load_dst(insn, dst, VALUE, size, next, index, rip);
         self.c.local_get(VALUE);
         if size == 8 {
@@ -7363,9 +7599,8 @@ impl<'a> Gen<'a> {
                     self.c.i32_const(count as i32);
                 }
                 None => {
-                    self.c
-                        .local_get(CPU)
-                        .mem(op::I32_LOAD8_U, register_offset(GUEST_RCX, false));
+                    self.read_reg(GUEST_RCX, false, 1);
+                    self.c.op(op::I32_WRAP_I64);
                 }
             }
             self.c
@@ -7373,51 +7608,33 @@ impl<'a> Gen<'a> {
                 .op(op::I64_EXTEND_I32_U);
         }
         self.c.local_set(SCRATCH_B);
-        self.flags = None;
-        if merge_flags {
-            // SCRATCH = CF | OF << 1. A left rotation's CF is the new low bit and OF the new
-            // msb ^ CF; a right rotation's CF is the new msb and OF the msb ^ the bit below it.
-            let msb = 8 * size as i64 - 1;
-            let (carry_bit, other_bit) = if left { (0, msb) } else { (msb, msb - 1) };
-            self.result_bit(carry_bit);
-            self.c.local_tee(SCRATCH);
-            self.result_bit(other_bit);
+        if merge_flags && count.is_none() {
+            // The masked count, read before the store: `rol rcx, cl` overwrites it. Narrow counts
+            // are masked to 5 bits too.
+            self.read_reg(GUEST_RCX, false, 1);
             self.c
-                .op(op::I64_XOR)
-                .i64_const(1)
-                .op(op::I64_SHL)
-                .local_get(SCRATCH)
-                .op(op::I64_OR)
+                .i64_const(8 * size.max(4) as i64 - 1)
+                .op(op::I64_AND)
                 .local_set(SCRATCH);
-            if count.is_none() {
-                // The masked count, read before the store: `rol rcx, cl` overwrites it. Narrow
-                // counts are masked to 5 bits too.
-                self.read_reg(GUEST_RCX, false, 1);
-                self.c
-                    .i64_const(8 * size.max(4) as i64 - 1)
-                    .op(op::I64_AND)
-                    .local_set(CARRY);
-            }
         }
-        let stored = self.store_dst(dst, size, SCRATCH_B, index, rip);
-        if merge_flags {
-            if count.is_none() {
-                self.c
-                    .local_get(CARRY)
-                    .op(op::I64_EQZ)
-                    .op(op::I32_EQZ)
-                    .begin_if(BLOCK_VOID);
-            }
-            self.c
-                .local_get(CPU)
-                .local_get(SCRATCH)
-                .call_import(import::ROTATE_FLAGS, &self.addrs.calls)
-                .op(op::DROP);
-            if count.is_none() {
-                self.end();
-            }
+        if !merge_flags {
+            self.store_dst(dst, size, SCRATCH_B, next, index, rip, NewFlags::Unchanged);
+            return;
         }
-        stored
+        // A left rotation's CF is the new low bit and OF the new msb ^ CF; a right rotation's CF
+        // is the new msb and OF the msb ^ the bit below it.
+        let msb = 8 * size as i64 - 1;
+        let (carry_bit, other_bit) = if left { (0, msb) } else { (msb, msb - 1) };
+        self.result_bit(carry_bit);
+        self.c.local_tee(VALUE);
+        self.result_bit(other_bit);
+        self.c.op(op::I64_XOR).local_set(NEXT_CARRY);
+        let flags = NewFlags::Rotated {
+            carry: VALUE,
+            overflow: NEXT_CARRY,
+            count: count.is_none().then_some(SCRATCH),
+        };
+        self.store_dst(dst, size, SCRATCH_B, next, index, rip, flags);
     }
 
     /// Pushes bit `bit` of the rotated value in `SCRATCH_B` as an i64 0 or 1.
@@ -7449,35 +7666,53 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// `ADDR` = rsp moved by `delta` (wrapping at 4 GiB in 32-bit code).
+    /// The operand is rsp moved by `delta` (wrapping at 4 GiB in 32-bit code).
     fn stack_address(&mut self, delta: i64) {
-        self.read_reg(GUEST_RSP, false, 8);
-        if delta != 0 {
-            self.c.i64_const(delta).op(op::I64_ADD);
-        }
-        self.wrap_to_32_bits();
-        self.c.local_set(ADDR);
+        self.register_address(GUEST_RSP, delta);
     }
 
-    /// rsp = `ADDR` + `delta` (wrapping at 4 GiB in 32-bit code).
-    fn set_rsp_from_address(&mut self, delta: i64) {
-        self.c.local_get(CPU).local_get(ADDR);
-        if delta != 0 {
-            self.c.i64_const(delta).op(op::I64_ADD);
+    /// The operand is guest register `base` plus `delta` (wrapping at 4 GiB in 32-bit code).
+    fn register_address(&mut self, base: u8, delta: i64) {
+        let address = GuestAddress {
+            key: AddressKey::Registers {
+                base: Some(base),
+                index: None,
+            },
+            displacement: delta,
+        };
+        self.operand = (!self.legacy32).then_some(address);
+        if self.legacy32 {
+            self.push_address(address);
+            self.wrap_to_32_bits();
+            self.c.local_set(ADDR);
         }
+    }
+
+    /// rsp = guest register `base` + `delta` (wrapping at 4 GiB in 32-bit code).
+    fn set_rsp(&mut self, base: u8, delta: i64) {
+        self.written |= 1 << GUEST_RSP;
+        self.c.local_get(CPU);
+        self.read_reg(base, false, 8);
+        self.c.i64_const(delta).op(op::I64_ADD);
         self.wrap_to_32_bits();
         self.c.mem(op::I64_STORE, register_offset(GUEST_RSP, false));
     }
 
-    /// One stack slot (`stack_slot`) from `ADDR`.
+    /// One stack slot (`stack_slot`) from the operand.
     fn stack_load(&mut self, index: u32, rip: u64) {
         let size = self.stack_slot() as u8;
         self.mem_load(size, false, index, rip, true);
     }
 
-    fn stack_store(&mut self, value: u32, index: u32, rip: u64) {
+    fn stack_store(
+        &mut self,
+        value: u32,
+        index: u32,
+        rip: u64,
+        completion: Option<Completion<'a, '_>>,
+    ) {
         let size = self.stack_slot() as u8;
-        self.mem_store(size, value, index, rip, true);
+        self.mem_store(size, value, index, rip, true, completion);
     }
 
     /// In 32-bit code, sends a near call or ret to the interpreter while a shadow stack is in use
@@ -7496,11 +7731,15 @@ impl<'a> Gen<'a> {
 
     /// `push` of the value in local `VALUE` onto the guest stack. `rsp` is updated only after the
     /// store succeeded.
-    fn push_value(&mut self, index: u32, rip: u64) {
+    fn push_value(&mut self, next: u64, index: u32, rip: u64) {
         let slot = self.stack_slot();
         self.stack_address(-slot);
-        self.stack_store(VALUE, index, rip);
-        self.set_rsp_from_address(0);
+        let completion = Completion {
+            next,
+            finish: &|generator| generator.set_rsp(GUEST_RSP, -slot),
+        };
+        self.stack_store(VALUE, index, rip, Some(completion));
+        self.set_rsp(GUEST_RSP, -slot);
     }
 
     /// A near call's push of the return address in local `VALUE`, on the shadow stack too when
@@ -7508,12 +7747,17 @@ impl<'a> Gen<'a> {
     /// checked `legacy_shadow_stack_guard` instead.
     fn push_return_address(&mut self, index: u32, rip: u64, shadow: bool) {
         let slot = self.stack_slot();
+        if !self.legacy32 && self.insns[index as usize].is_call_through_memory() {
+            self.push_past_operand(index, rip);
+            self.set_rsp(GUEST_RSP, -slot);
+            return;
+        }
         self.stack_address(-slot);
-        self.stack_store(VALUE, index, rip);
+        self.stack_store(VALUE, index, rip, None);
         if shadow && !self.legacy32 {
             self.shadow_stack_push(index, rip);
         }
-        self.set_rsp_from_address(0);
+        self.set_rsp(GUEST_RSP, -slot);
     }
 
     /// A near `ret`'s pop of its target into local `VALUE`, checked against the shadow stack,
@@ -7526,51 +7770,86 @@ impl<'a> Gen<'a> {
         if !self.legacy32 {
             self.shadow_stack_pop(index, rip);
         }
-        self.set_rsp_from_address(slot + release);
+        self.set_rsp(GUEST_RSP, slot + release);
     }
 
     /// CET: with a shadow stack in use, pushes local `VALUE` on it too. The run-time test of
     /// `Cpu::shadow_stack_on`, the shadow-stack TLB tag and the whole-instruction fallback are
     /// explained at `shadow_stack_push` in `emit.rs`. Runs after the ordinary push's store and
-    /// before rsp is written; keeps `ADDR` (through `SCRATCH_B`).
+    /// before rsp is written.
     fn shadow_stack_push(&mut self, index: u32, rip: u64) {
+        let outer = self.c.enter_role(Role::ShadowStack);
         self.c
             .local_get(CPU)
             .mem(op::I32_LOAD8_U, SHADOW_STACK_ON)
             .begin_if(BLOCK_VOID);
-        self.c.local_get(ADDR).local_set(SCRATCH_B);
+        let arm = self.c.count_arm("shadow stack");
+        self.shadow_stack_entry(index, rip);
+        self.c
+            .local_get(CPU)
+            .local_get(ADDR)
+            .mem(op::I64_STORE, SSP);
+        self.c.resume_count(arm);
+        self.end();
+        self.c.leave_role(outer);
+    }
+
+    /// Stores local `VALUE` in the shadow-stack entry below SSP, whose address it leaves in `ADDR`,
+    /// and leaves SSP alone.
+    fn shadow_stack_entry(&mut self, index: u32, rip: u64) {
         self.c
             .local_get(CPU)
             .mem(op::I64_LOAD, SSP)
             .i64_const(SHADOW_STACK_ENTRY)
             .op(op::I64_SUB)
             .local_set(ADDR);
-        self.tlb_probe_tagged(8, TLB_TAG_WRITE, TLB_TAG_SHADOW_STACK);
+        self.tlb_probe_tagged(8, true, TLB_TAG_SHADOW_STACK);
         self.c.begin_if(BLOCK_VOID);
         self.host_address();
         self.c.local_get(VALUE).mem(op::I64_STORE, 0);
-        self.c
-            .local_get(CPU)
-            .local_get(ADDR)
-            .mem(op::I64_STORE, SSP);
         self.c.op(op::ELSE);
         self.leave_through_interpreter(index, rip);
         self.end();
-        self.c.local_get(SCRATCH_B).local_set(ADDR);
+    }
+
+    /// Both pushes of a near call that read its target from memory, of local `VALUE`, up to the
+    /// write of rsp; see `push_past_operand` in `emit.rs`. The store is emitted twice so that code
+    /// without a shadow stack still pays for one test.
+    fn push_past_operand(&mut self, index: u32, rip: u64) {
+        let slot = self.stack_slot();
+        self.c
+            .local_get(CPU)
+            .mem(op::I32_LOAD8_U, SHADOW_STACK_ON)
+            .begin_if(BLOCK_VOID);
+        let arm = self.c.count_arm("shadow stack");
+        self.shadow_stack_entry(index, rip);
+        self.stack_address(-slot);
+        self.stack_store(VALUE, index, rip, None);
+        self.c
+            .local_get(CPU)
+            .local_get(CPU)
+            .mem(op::I64_LOAD, SSP)
+            .i64_const(SHADOW_STACK_ENTRY)
+            .op(op::I64_SUB)
+            .mem(op::I64_STORE, SSP);
+        self.c.resume_count(arm);
+        self.c.op(op::ELSE);
+        self.stack_address(-slot);
+        self.stack_store(VALUE, index, rip, None);
         self.end();
     }
 
     /// The shadow-stack half of a near `ret` whose target is in local `VALUE`: pops the shadow
     /// stack's copy and compares, leaving a mismatch (#CP) to the interpreter like a TLB miss.
-    /// Keeps `ADDR` (through `SCRATCH_B`).
     fn shadow_stack_pop(&mut self, index: u32, rip: u64) {
+        let outer = self.c.enter_role(Role::ShadowStack);
         self.c
             .local_get(CPU)
             .mem(op::I32_LOAD8_U, SHADOW_STACK_ON)
             .begin_if(BLOCK_VOID);
-        self.c.local_get(ADDR).local_set(SCRATCH_B);
+        let arm = self.c.count_arm("shadow stack");
         self.c.local_get(CPU).mem(op::I64_LOAD, SSP).local_set(ADDR);
-        self.tlb_probe_tagged(8, TLB_TAG_WRITE, TLB_TAG_SHADOW_STACK);
+        self.tlb_probe_tagged(8, true, TLB_TAG_SHADOW_STACK);
         self.c.begin_if(BLOCK_VOID);
         self.host_address();
         self.c
@@ -7589,13 +7868,15 @@ impl<'a> Gen<'a> {
         self.c.op(op::ELSE);
         self.leave_through_interpreter(index, rip);
         self.end();
-        self.c.local_get(SCRATCH_B).local_set(ADDR);
+        self.c.resume_count(arm);
         self.end();
+        self.c.leave_role(outer);
     }
 
     /// Runs instruction `index` again in the interpreter from scratch and leaves the block at the
     /// `rip` it sets. Only right while nothing of the instruction is committed yet.
     fn leave_through_interpreter(&mut self, index: u32, rip: u64) {
+        let arm = self.c.count_arm("slow path");
         self.materialize_flags();
         let insn = &self.insns[index as usize] as *const Insn as usize as i32;
         self.c.local_get(CPU).i32_const(insn);
@@ -7603,6 +7884,7 @@ impl<'a> Gen<'a> {
         self.c.call_import(import::EXEC, &self.addrs.calls);
         self.check_status(index, true);
         self.exit_ok(index + 1);
+        self.c.resume_count(arm);
     }
 
     /// `pop` into local `VALUE`; `rsp` moves after the load succeeded.
@@ -7611,16 +7893,17 @@ impl<'a> Gen<'a> {
         self.stack_address(0);
         self.stack_load(index, rip);
         self.c.local_set(VALUE);
-        self.set_rsp_from_address(slot);
+        self.set_rsp(GUEST_RSP, slot);
     }
 
     /// `try_inline`, inside a wasm `block` when the instruction may need the inline FS/GS
     /// check's interpreter fallback (`legacy_segment`), which leaves the block having run the
-    /// whole instruction. Both paths join after it with the flags in `Cpu` and no fused locals:
+    /// whole instruction. Both paths join after it with the flags in `Cpu` and in no flag local:
     /// the fallback path never computed them.
     fn lower_inline(&mut self, index: usize, rip: u64, next: u64) -> bool {
         self.current = (index, rip);
-        if !(self.legacy32 && has_fs_gs_override(&self.insns[index])) {
+        self.instruction_depth = self.c.depth();
+        if !(self.legacy32 && has_segment_base(&self.insns[index])) {
             return self.try_inline(index, rip, next);
         }
         self.c.begin_block();
@@ -7633,7 +7916,7 @@ impl<'a> Gen<'a> {
         );
         if self.segment_checked {
             self.flush_flags();
-            self.flags = None;
+            self.flags_in_cpu();
         }
         self.segment_exit = None;
         self.end();
@@ -7643,8 +7926,7 @@ impl<'a> Gen<'a> {
     /// Lower instruction `index` inline if it is a supported form. Returns false with nothing
     /// emitted otherwise (callers fall back to `helper_exec`), so every `return false` below must
     /// come before the first emit for that arm. Which forms are lowered follows the aarch64
-    /// backend (`emit.rs`), plus bswap; a 64-bit imul whose flags are dead (`flags_dead_after`)
-    /// skips the high half of the product.
+    /// backend (`emit.rs`), plus bswap.
     fn try_inline(&mut self, index: usize, rip: u64, next: u64) -> bool {
         // Outside 64-bit mode only the forms checked for it (docs/plans/42-legacy-jit.md).
         if !inlinable_in_mode(&self.insns[index]) {
@@ -7677,7 +7959,6 @@ impl<'a> Gen<'a> {
             }
             0xa4 | 0xa5 | 0xaa | 0xab if inline_rep_string(&insn) => {
                 self.rep_string(&insn, k, rip);
-                store = true;
             }
             // Memory read-modify-writes with LOCK (add/or/and/sub/xor, inc/dec, xadd, cmpxchg,
             // bts/btr/btc with an immediate), xchg with memory (always locked), and cmpxchg/xadd
@@ -7690,12 +7971,10 @@ impl<'a> Gen<'a> {
             {
                 let operation = Self::memory_rmw_op(&insn).unwrap();
                 self.memory_rmw(&insn, operation, next, k, rip);
-                store = true;
             }
             // cmpxchg16b m128 (REX.W 0f c7 /1), with or without LOCK
             0x1c7 if is_mem && insn.reg & 7 == 1 && osz == 8 && !insn.addr32 => {
                 self.cmpxchg16b(&insn, next, k, rip);
-                store = true;
             }
             // cmpxchg8b m64 (0f c7 /1), with or without LOCK
             0x1c7
@@ -7706,7 +7985,6 @@ impl<'a> Gen<'a> {
                     && plain_address_size(&insn) =>
             {
                 self.cmpxchg8b(&insn, next, k, rip);
-                store = true;
             }
             // group 3 /6 div and /7 idiv r/m at 32 and 64 bits
             0xf7 if wide && plain && matches!(insn.reg & 7, GROUP3_DIV | GROUP3_IDIV) => {
@@ -7727,25 +8005,23 @@ impl<'a> Gen<'a> {
                     .iter()
                     .position(|&op| op == insn.op)
                     .unwrap() as u8;
-                store = self.bit_test(&insn, operation, None, next, k, rip);
+                self.bit_test(&insn, operation, None, next, k, rip);
             }
             BIT_TEST_IMMEDIATE
                 if (wide && plain || word) && insn.reg & 7 >= GROUP8_FIRST_BIT_OP =>
             {
                 let operation = (insn.reg & 7) - GROUP8_FIRST_BIT_OP;
                 let offset = insn.imm as u32 & (8 * osz as u32 - 1);
-                store = self.bit_test(&insn, operation, Some(offset), next, k, rip);
+                self.bit_test(&insn, operation, Some(offset), next, k, rip);
             }
             // leave: rsp = rbp, then pop rbp. The load comes first, so a faulting one changes
             // neither register.
             0xc9 if !insn.p66 => {
                 let slot = self.stack_slot();
-                self.read_reg(GUEST_RBP, false, 8);
-                self.wrap_to_32_bits();
-                self.c.local_set(ADDR);
+                self.register_address(GUEST_RBP, 0);
                 self.stack_load(k, rip);
                 self.c.local_set(VALUE);
-                self.set_rsp_from_address(slot);
+                self.set_rsp(GUEST_RBP, slot);
                 self.write_reg(GUEST_RBP, false, 8, VALUE);
             }
             // xchg r8, r8 (86 register form), high bytes included. The memory form is
@@ -7762,7 +8038,7 @@ impl<'a> Gen<'a> {
             }
             // xchg r, r (87 register form) and xchg rax, r (91..97, or 90 with REX.B) at 32 and
             // 64 bits; a 32-bit one zero-extends both, even `xchg eax, eax`. The memory form is
-            // `memory_rmw`'s. Neither touches the fused locals (90 keeps a pending record).
+            // `memory_rmw`'s. Neither touches the flag locals (90 keeps a pending record).
             0x87 | 0x90..=0x97
                 if wide
                     && (insn.op != 0x87 || !is_mem)
@@ -7796,8 +8072,7 @@ impl<'a> Gen<'a> {
             0xfa if !insn.lock => self.ring0_system(&insn, k, rip),
             // pushf (64-bit operand)
             0x9c if !insn.p66 => {
-                self.pushf(k, rip);
-                store = true;
+                self.pushf(next, k, rip);
             }
             0xfb if !insn.lock => self.sti(k, next, rip),
             // popf; it ends the block like sti
@@ -7827,9 +8102,8 @@ impl<'a> Gen<'a> {
                     )
                     .local_set(VALUE);
                 if is_mem {
-                    self.ea(&insn, next);
-                    self.mem_store(SELECTOR_BYTES, VALUE, k, rip, false);
-                    store = true;
+                    self.operand(&insn, next);
+                    self.final_store(SELECTOR_BYTES, VALUE, next, k, rip);
                 } else {
                     let size = if osz == SELECTOR_BYTES {
                         SELECTOR_BYTES
@@ -7847,17 +8121,17 @@ impl<'a> Gen<'a> {
             KORTEST | KTEST if insn.vex && insn.rep == 0 && !insn.vex_l && !is_mem => {
                 self.opmask_test(&insn, insn.op == KORTEST, index, rip);
             }
-            // add/or/adc/sbb/and/sub/xor/cmp and test (`lower::Lowering::Alu`)
+            // add/or/adc/sbb/and/sub/xor/cmp and test (`Lowering::Alu`), 8- and
+            // 16-bit mul and imul (`Lowering::NarrowMultiply`)
             _ if Lowering::of(&insn).is_some() => {
-                let Some(stored) = lower::emit(self, &insn, next, k, rip) else {
+                if lower::emit(self, &insn, next, k, rip).is_none() {
                     return false;
-                };
-                store = stored;
+                }
             }
             0xf6 | 0xf7 if plain && matches!(insn.reg & 7, 0 | 2 | 3) => {
                 let size = if insn.op == 0xf6 { 1 } else { osz };
                 let dst = Self::rm_dst(&insn, size);
-                store = match insn.reg & 7 {
+                match insn.reg & 7 {
                     0 => self.alu(
                         &insn,
                         ALU_TEST,
@@ -7874,7 +8148,7 @@ impl<'a> Gen<'a> {
             }
             0xfe | 0xff if plain && insn.reg & 7 <= 1 => {
                 let size = if insn.op == 0xfe { 1 } else { osz };
-                store = self.inc_dec(
+                self.inc_dec(
                     &insn,
                     insn.reg & 7 == 1,
                     Self::rm_dst(&insn, size),
@@ -7900,7 +8174,7 @@ impl<'a> Gen<'a> {
                 if count == Some(0) {
                     return false;
                 }
-                store = self.rotate(
+                self.rotate(
                     &insn,
                     insn.reg & 7 == SHIFT_ROL,
                     Self::rm_dst(&insn, size),
@@ -7912,8 +8186,7 @@ impl<'a> Gen<'a> {
                     insn.md != 3 || !flags_dead_after(self.insns, index),
                 );
             }
-            // rol/ror at 32 and 64 bits; CF and OF are merged into the flags by a helper unless
-            // a later instruction of the block overwrites them all.
+            // rol/ror at 32 and 64 bits
             0xc1 | 0xd1 | 0xd3 if wide && matches!(insn.reg & 7, SHIFT_ROL | SHIFT_ROR) => {
                 let count = match insn.op {
                     0xc1 => Some(insn.imm as u32 & (8 * osz as u32 - 1)),
@@ -7923,7 +8196,7 @@ impl<'a> Gen<'a> {
                 if count == Some(0) {
                     return false;
                 }
-                store = self.rotate(
+                self.rotate(
                     &insn,
                     insn.reg & 7 == SHIFT_ROL,
                     Self::rm_dst(&insn, osz),
@@ -7956,7 +8229,7 @@ impl<'a> Gen<'a> {
                     SHIFT_SHR => ShiftKind::Shr,
                     _ => ShiftKind::Sar,
                 };
-                store = self.shift(
+                self.shift(
                     &insn,
                     kind,
                     Self::rm_dst(&insn, size),
@@ -7981,7 +8254,7 @@ impl<'a> Gen<'a> {
                 if count == Some(0) {
                     return false;
                 }
-                store = self.shift(
+                self.shift(
                     &insn,
                     kind,
                     Self::rm_dst(&insn, osz),
@@ -8000,9 +8273,8 @@ impl<'a> Gen<'a> {
                     self.c.local_set(VALUE);
                     match Self::rm_dst(&insn, size) {
                         Dst::Mem => {
-                            self.ea(&insn, next);
-                            self.mem_store(size, VALUE, k, rip, false);
-                            store = true;
+                            self.operand(&insn, next);
+                            self.final_store(size, VALUE, next, k, rip);
                         }
                         Dst::Reg(reg, high) => self.write_reg(reg, high, size, VALUE),
                     }
@@ -8011,7 +8283,7 @@ impl<'a> Gen<'a> {
                     match Self::rm_src(&insn, size) {
                         Src::Reg(reg, high) => self.read_reg(reg, high, size),
                         _ => {
-                            self.ea(&insn, next);
+                            self.operand(&insn, next);
                             self.mem_load(size, false, k, rip, false);
                         }
                     }
@@ -8026,9 +8298,8 @@ impl<'a> Gen<'a> {
                     .local_set(VALUE);
                 match Self::rm_dst(&insn, size) {
                     Dst::Mem => {
-                        self.ea(&insn, next);
-                        self.mem_store(size, VALUE, k, rip, false);
-                        store = true;
+                        self.operand(&insn, next);
+                        self.final_store(size, VALUE, next, k, rip);
                     }
                     Dst::Reg(reg, high) => self.write_reg(reg, high, size, VALUE),
                 }
@@ -8048,9 +8319,8 @@ impl<'a> Gen<'a> {
                 match Self::rm_dst(&insn, 1) {
                     Dst::Reg(reg, high) => self.write_reg(reg, high, 1, VALUE),
                     Dst::Mem => {
-                        self.ea(&insn, next);
-                        self.mem_store(1, VALUE, k, rip, false);
-                        store = true;
+                        self.operand(&insn, next);
+                        self.final_store(1, VALUE, next, k, rip);
                     }
                 }
             }
@@ -8061,7 +8331,7 @@ impl<'a> Gen<'a> {
                 match Self::rm_src(&insn, osz) {
                     Src::Reg(reg, _) => self.read_reg(reg, false, osz),
                     _ => {
-                        self.ea(&insn, next);
+                        self.operand(&insn, next);
                         self.mem_load(osz, false, k, rip, false);
                     }
                 }
@@ -8070,11 +8340,7 @@ impl<'a> Gen<'a> {
                 self.c.op(op::SELECT).local_set(VALUE);
                 self.write_reg(insn.reg, false, if word { 2 } else { 8 }, VALUE);
             }
-            0x1af | 0x69 | 0x6b if wide && osz == 4 => self.imul32(&insn, next, k, rip),
-            0x1af | 0x69 | 0x6b if wide && osz == 8 && flags_dead_after(self.insns, index) => {
-                self.imul64_without_flags(&insn, next, k, rip);
-            }
-            0x1af | 0x69 | 0x6b if wide && osz == 8 => self.imul64(&insn, next, k, rip),
+            0x1af | 0x69 | 0x6b if wide => self.imul(&insn, next, k, rip),
             // group 3 /4 mul and /5 imul r/m, one operand, at 32 and 64 bits
             0xf7 if wide && matches!(insn.reg & 7, 4 | 5) => {
                 self.mul_wide(&insn, insn.reg & 7 == 5, next, k, rip);
@@ -8089,7 +8355,7 @@ impl<'a> Gen<'a> {
                 if count == Some(0) {
                     return false;
                 }
-                store = self.double_shift(
+                self.double_shift(
                     &insn,
                     matches!(insn.op, 0x1a4 | 0x1a5),
                     Self::rm_dst(&insn, osz),
@@ -8169,8 +8435,7 @@ impl<'a> Gen<'a> {
                 if plain && vector_move(&insn).is_some() =>
             {
                 let form = vector_move(&insn).unwrap();
-                store =
-                    self.vector_move(&insn, form.load, form.aligned, 16, None, next, index, rip);
+                self.vector_move(&insn, form.load, form.aligned, 16, None, next, index, rip);
             }
             // pxor/por/pand/pandn, pcmpeq*, pminub/pmaxub, padd*, psub*, pmovmskb (66 prefix)
             0x1d4
@@ -8202,11 +8467,11 @@ impl<'a> Gen<'a> {
             }
             // movq xmm/m64, xmm (66 0f d6)
             MOVQ_STORE if plain && is_movq_store(&insn) => {
-                store = self.movq_store(&insn, next, index, rip);
+                self.movq_store(&insn, next, index, rip);
             }
             // movd/movq between xmm and a general register or memory
             MOVD_TO_VECTOR | MOVD_FROM_VECTOR if plain && insn.p66 && insn.rep == 0 => {
-                store = self.movd(&insn, insn.op == MOVD_TO_VECTOR, next, index, rip);
+                self.movd(&insn, insn.op == MOVD_TO_VECTOR, next, index, rip);
             }
             // movmskps/movmskpd (`float_move_mask`)
             _ if plain && self.addrs.simd && float_move_mask_form(&insn).is_some() => {
@@ -8216,7 +8481,7 @@ impl<'a> Gen<'a> {
             // pinsrb/w/d/q, pextrb/w/d/q, insertps and extractps (`insert_extract`)
             _ if plain && self.addrs.simd && insert_extract_form(&insn).is_some() => {
                 let form = insert_extract_form(&insn).unwrap();
-                store = self.insert_extract(&insn, form, next, index, rip);
+                self.insert_extract(&insn, form, next, index, rip);
             }
             // pmovzx/pmovsx in every encoding (`extend`)
             _ if plain && self.addrs.simd && extend_form(&insn).is_some() => {
@@ -8244,12 +8509,9 @@ impl<'a> Gen<'a> {
                 && evex_broadcast_form(&insn).is_some_and(|form| lane_form_inline(&form.form)) =>
             {
                 let form = evex_broadcast_form(&insn).unwrap();
-                store = self.evex_vector(&insn, form.form, true, next, index, rip);
+                self.evex_vector(&insn, form.form, true, next, index, rip);
             }
-            _ if plain
-                && self.addrs.simd
-                && float_broadcast_form(&insn).is_some_and(|form| float_form_inline(&form)) =>
-            {
+            _ if plain && self.addrs.simd && float_broadcast_form(&insn).is_some() => {
                 let form = float_broadcast_form(&insn).unwrap();
                 self.float_vector(&insn, form, true, next, index, rip);
             }
@@ -8264,12 +8526,14 @@ impl<'a> Gen<'a> {
                 self.float_convert(&insn, form, next, index, rip);
             }
             // Floating-point sqrt/add/mul/sub/min/div/max in every encoding (`float_vector`)
-            _ if plain
-                && self.addrs.simd
-                && float_form(&insn).is_some_and(|form| float_form_inline(&form)) =>
-            {
+            _ if plain && self.addrs.simd && float_form(&insn).is_some() => {
                 let form = float_form(&insn).unwrap();
                 self.float_vector(&insn, form, false, next, index, rip);
+            }
+            // AES-NI, VAES and carry-less multiplication (`crypto`)
+            _ if plain && self.addrs.simd && crypto_form(&insn).is_some() => {
+                let form = crypto_form(&insn).unwrap();
+                self.crypto(&insn, form, next, index, rip);
             }
             // vextracti128 and its kin between registers (`lane_extract_form`)
             _ if plain && self.addrs.simd && lane_extract_form(&insn).is_some() => {
@@ -8285,7 +8549,7 @@ impl<'a> Gen<'a> {
                 };
                 match form.kind {
                     EvexKind::Move { load, aligned } if insn.evex_mask == 0 => {
-                        store = self.vector_move(
+                        self.vector_move(
                             &insn,
                             load,
                             aligned,
@@ -8300,7 +8564,7 @@ impl<'a> Gen<'a> {
                         self.kmov(&insn, form.kind, index, rip);
                     }
                     _ if self.addrs.simd && lane_form_inline(&form) => {
-                        store = self.evex_vector(&insn, form, false, next, index, rip);
+                        self.evex_vector(&insn, form, false, next, index, rip);
                     }
                     _ => return false,
                 }
@@ -8316,7 +8580,7 @@ impl<'a> Gen<'a> {
                 match Self::rm_src(&insn, slot) {
                     Src::Reg(reg, _) => self.read_reg(reg, false, slot),
                     _ => {
-                        self.ea(&insn, next);
+                        self.operand(&insn, next);
                         self.mem_load(slot, false, k, rip, false);
                     }
                 }
@@ -8339,8 +8603,7 @@ impl<'a> Gen<'a> {
                     }
                     _ => {
                         self.c.local_set(VALUE);
-                        self.push_value(k, rip);
-                        store = true;
+                        self.push_value(next, k, rip);
                     }
                 }
             }
@@ -8380,7 +8643,7 @@ impl<'a> Gen<'a> {
             // lea; `ea` would add a segment base, which lea must not
             0x8d if wide && is_mem => {
                 // a 32-bit one adds no base (`ea`)
-                if has_fs_gs_override(&insn) && !self.legacy32 {
+                if has_segment_base(&insn) && !self.legacy32 {
                     return false;
                 }
                 self.ea(&insn, next);
@@ -8394,7 +8657,7 @@ impl<'a> Gen<'a> {
             // movsxd r64, r/m32
             0x63 if osz == 8 && !insn.addr32 && !insn.lock && !insn.p66 && (!is_mem || plain) => {
                 if is_mem {
-                    self.ea(&insn, next);
+                    self.operand(&insn, next);
                     self.mem_load(4, true, k, rip, false);
                 } else {
                     self.read_reg(insn.rm, false, 4);
@@ -8409,7 +8672,7 @@ impl<'a> Gen<'a> {
                 let source_size: u8 = if insn.op & 1 == 0 { 1 } else { 2 };
                 let signed = insn.op >= 0x1b8;
                 if is_mem {
-                    self.ea(&insn, next);
+                    self.operand(&insn, next);
                     self.mem_load(source_size, signed, k, rip, false);
                 } else {
                     let (reg, high) = if source_size == 1 {
@@ -8433,14 +8696,12 @@ impl<'a> Gen<'a> {
             0x50..=0x57 if !insn.p66 => {
                 self.read_reg(opcode_register(&insn), false, 8);
                 self.c.local_set(VALUE);
-                self.push_value(k, rip);
-                store = true;
+                self.push_value(next, k, rip);
             }
             // push imm32 / imm8, sign-extended to 64 bits by the decoder.
             0x68 | 0x6a if !insn.p66 && !insn.lock => {
                 self.c.i64_const(insn.imm).local_set(VALUE);
-                self.push_value(k, rip);
-                store = true;
+                self.push_value(next, k, rip);
             }
             // pop r64. The register is written last so `pop rsp` ends up with the popped value.
             0x58..=0x5f if !insn.p66 => {
@@ -8470,7 +8731,7 @@ impl<'a> Gen<'a> {
                     self.jcc((insn.op & 15) as u8, target, next, retired);
                 } else {
                     // A side exit; the not-taken path goes on in this block, with the flags (and
-                    // the fused locals) as they were.
+                    // the flag locals) as they were.
                     self.condition((insn.op & 15) as u8);
                     self.c.begin_if(BLOCK_VOID);
                     self.count_exit(ExitSource::Branch, next, target);
@@ -8480,9 +8741,7 @@ impl<'a> Gen<'a> {
                 self.inlined += 1;
                 return true;
             }
-            // jrcxz rel8, or jecxz with 67: the jcc shape on rcx (ecx) being zero. It is not in
-            // `keeps_pending_record`, so a deferred flag record was flushed above and both exits
-            // find it in `Cpu`.
+            // jrcxz rel8, or jecxz with 67: the jcc shape on rcx (ecx) being zero.
             JRCXZ => {
                 let target = next.wrapping_add(insn.imm as u64);
                 let count_size = if insn.addr32 { 4 } else { 8 };
@@ -8566,19 +8825,18 @@ impl<'a> Gen<'a> {
                 } else {
                     self.read_reg(GUEST_RAX, false, size);
                     self.c.local_set(VALUE);
-                    self.mem_store(size, VALUE, k, rip, false);
-                    store = true;
+                    self.final_store(size, VALUE, next, k, rip);
                 }
             }
             // MMX moves, lane arithmetic, punpckl* and pshufw (`MmxForm`)
             _ if plain && mmx_form(&insn).is_some_and(|form| self.mmx_form_inline(form)) => {
                 let form = mmx_form(&insn).unwrap();
-                store = self.mmx(&insn, form, next, index, rip);
+                self.mmx(&insn, form, next, index, rip);
             }
             // movss/movsd, movlps/movlpd, movhps/movhpd and movq xmm, xmm/m64 (`partial_move`)
             _ if plain && partial_move(&insn).is_some() => {
                 let form = partial_move(&insn).unwrap();
-                store = self.partial_move(&insn, form, next, index, rip);
+                self.partial_move(&insn, form, next, index, rip);
             }
             // The legacy SSE forms of the lane engine (`vector::legacy_form`): arithmetic, packs,
             // unpacks, shuffles, blends and shifts the paths above do not take
@@ -8587,7 +8845,7 @@ impl<'a> Gen<'a> {
                 && legacy_form(&insn).is_some_and(|form| lane_form_inline(&form)) =>
             {
                 let form = legacy_form(&insn).unwrap();
-                store = self.evex_vector(&insn, form, false, next, index, rip);
+                self.evex_vector(&insn, form, false, next, index, rip);
             }
             // The SHA extensions, pshufd, palignr, pshufb, the SSE2 integer instructions that
             // `vector_alu` leaves, pshuflw/pshufhw, pblendw, movhlps/movlhps: see `whole_vector`
@@ -8640,7 +8898,7 @@ impl<'a> Gen<'a> {
                 .op(op::I64_AND)
                 .op(op::I64_EQZ);
             // An aligned 16-byte access never crosses a page, so the probe's one entry covers it.
-            self.tlb_probe(XMM_SIZE as u8, TLB_TAG_READ);
+            self.probe_condition(XMM_SIZE, false);
             self.c.op(op::I32_AND);
             if conditions > 0 {
                 self.c.op(op::I32_AND);
@@ -8681,19 +8939,9 @@ impl<'a> Gen<'a> {
         self.forget_lane(vector_lane_offset(insn.reg, 0) as u32);
         if conditions > 0 {
             // Not `helper`: that pays for the instructions before this one at translation time,
-            // which a path that is only sometimes taken cannot do (the native generators' slow
-            // paths are the same).
+            // which a path that is only sometimes taken cannot do.
             self.c.op(op::ELSE);
-            // A record `keeps_pending_record` left pending reaches `Cpu` here, so a fault the
-            // interpreter raises (and the flags it reads) see it, as on `helper_in_branch`'s paths
-            self.materialize_flags();
-            self.c
-                .local_get(CPU)
-                .i32_const(&self.insns[k as usize] as *const Insn as usize as i32);
-            self.rip_to(rip);
-            self.c.call_import(import::EXEC, &self.addrs.calls);
-            self.check_status(k, true);
-            self.reload_vector_cache();
+            self.helper_in_branch(k as usize, rip);
             self.end();
         }
     }
@@ -8702,6 +8950,8 @@ impl<'a> Gen<'a> {
     pub fn compile(&mut self, rips: &[u64], end_rip: u64) {
         let count = self.insns.len();
         self.entry_rip = rips[0];
+        self.c.count_from(None, "block entry");
+        self.rips = rips.to_vec();
         self.c
             .local_get(CPU)
             .mem(op::I32_LOAD, TLB_ACTIVE_BASE)
@@ -8712,15 +8962,18 @@ impl<'a> Gen<'a> {
             .i64_const(PAGE_MASK_NEG)
             .op(op::I64_AND)
             .local_set(PAGE_BASE);
+        if self.addrs.chain != 0 {
+            self.c.begin_block();
+            self.unlinked_exits = Some(self.c.depth());
+        }
         // Without chaining (the lockstep verifier) every block runs once per call; a straddler
         // has no loop to speak of.
         if self.addrs.chain != 0
             && self.link_cells != 0
             && jumps_to(self.insns, rips, self.entry_rip)
         {
-            // Of type i64 like the function: every way out of the loop leaves the block, so
-            // its end is never reached, and the function's result type checks after it.
-            self.c.begin_loop(BLOCK_I64);
+            // Every way out of the loop leaves the block, so its end is never reached.
+            self.c.begin_loop(BLOCK_VOID);
             self.self_loop = Some(self.c.depth());
         }
         self.plan = RegionPlan::of(self.insns, rips);
@@ -8731,6 +8984,7 @@ impl<'a> Gen<'a> {
             if self.plan.joins[index] {
                 self.enter_join(index);
             }
+            self.c.count_from(Some(index), "");
             self.last = index + 1 == count;
             let terminal = ends_block(&self.insns[index]);
             let clobbering_before = self.vector_clobbering_calls;
@@ -8772,40 +9026,45 @@ impl<'a> Gen<'a> {
     }
 }
 
-/// Whether `insn`, lowered inline, can leave a pending flag record (`Gen::pending_record`) where
-/// it is: it either replaces the record by deferring its own (add, sub, logic ops, cmp, test,
-/// inc, dec, neg into a register), or leaves the flags alone and neither reads the record from
-/// `Cpu` nor writes `RES`, `RHS` or `CARRY`, which hold its values. Anything else stores the
-/// record first; so does anything not lowered inline (`Gen::helper`).
-///
-/// A flag writer with a memory destination must store the old record first: it computes its
-/// result into `RES` (and `RHS`) before the store, and if the store faults the exception frame
-/// must get the flags from before the instruction.
+/// Whether the lowering of `insn` can start with flags that only the locals have
+/// (`Gen::flags`): it replaces them once it cannot fault any more, reads them through
+/// `Gen::condition`, or leaves the flags alone and neither reads the record from `Cpu` nor writes
+/// a flag local (`LHS`, `RHS`, `RES`, `CARRY`, `SPLIT_CARRY`, `SPLIT_OVERFLOW`, `COUNT` and
+/// `flags::PREVIOUS`). Before anything else the record is stored; so it is before what is not
+/// lowered inline (`Gen::helper`).
 fn keeps_pending_record(insn: &Insn) -> bool {
-    let register_destination = insn.md == MODRM_MOD_REGISTER;
     match insn.op {
-        0x00..=0x3f if insn.op & 7 < 6 => {
-            let alu_op = ((insn.op >> 3) & 7) as u8;
-            let writes_memory = insn.op & 7 < 2 && !register_destination && alu_op != ALU_CMP;
-            !matches!(alu_op, ALU_ADC | ALU_SBB) && !writes_memory
-        }
-        0x80 | 0x81 | 0x83 => {
-            let alu_op = insn.reg & 7;
-            !matches!(alu_op, ALU_ADC | ALU_SBB) && (register_destination || alu_op == ALU_CMP)
-        }
+        // the ALU group, test, inc and dec, with or without a memory destination or LOCK
+        0x00..=0x3f if insn.op & 7 < 6 => true,
+        0x80 | 0x81 | 0x83 => true,
         0x84 | 0x85 | 0xa8 | 0xa9 => true,
-        // test, not (no flags), neg
-        0xf6 | 0xf7 => match insn.reg & 7 {
-            0 | 2 => true,
-            3 => register_destination,
-            _ => false,
-        },
+        // test, not (no flags), neg, mul, imul; div and idiv, which have their own fallback
+        0xf6 | 0xf7 => true,
         // inc, dec; call, jmp and push r/m
         0xfe | 0xff => match insn.reg & 7 {
-            0 | 1 => register_destination,
+            0 | 1 => true,
             2 | 4 | 6 => insn.op == 0xff,
             _ => false,
         },
+        // shifts and rotates (rcl and rcr go to the interpreter), shld and shrd
+        0xc0 | 0xc1 | 0xd0..=0xd3 => !matches!(insn.reg & 7, 2 | 3),
+        0x1a4 | 0x1a5 | 0x1ac | 0x1ad => true,
+        // imul r, r/m and imul r, r/m, imm
+        0x69 | 0x6b | 0x1af => true,
+        // bt, bts, btr, btc; xchg, cmpxchg, xadd
+        0x1a3 | 0x1ab | 0x1b3 | 0x1bb | BIT_TEST_IMMEDIATE => true,
+        0x86 | 0x87 | 0x91..=0x97 | 0x1b0 | 0x1b1 | 0x1c0 | 0x1c1 => true,
+        // popcnt, bsf, bsr, tzcnt and lzcnt; adcx and adox; crc32
+        0x1b8 | 0x1bc | 0x1bd | ADCX_ADOX => true,
+        CRC32_BYTE | CRC32 => true,
+        // the BMI group
+        VEX_BMI_SHIFT_OR_BEXTR
+        | VEX_BMI_BZHI_PEXT_PDEP
+        | VEX_BMI_ANDN
+        | VEX_BMI_GROUP17
+        | VEX_BMI_RORX => true,
+        // leave, ret imm16, jrcxz
+        0xc9 | 0xc2 | JRCXZ => true,
         // mov, lea, movsxd, cbw/cdq family, push, pop, nops, fences, setcc, cmovcc, movzx/movsx,
         // the jumps, call and ret, bswap, shlx/shrx/sarx
         0x88..=0x8b
@@ -8836,9 +9095,6 @@ fn keeps_pending_record(insn: &Insn) -> bool {
         | 0xeb
         | 0xc3
         | 0x1c8..=0x1cf => true,
-        // shlx, shrx and sarx leave the flags alone; bextr writes `Cpu::eflags` and `RES` itself,
-        // so a record pending before it must be flushed first
-        VEX_BMI_SHIFT_OR_BEXTR => insn.p66 || insn.rep != 0,
         VEX_BMI_MULX => insn.rep == PREFIX_F2,
         // they write `Cpu::eflags` and set `lazy_op` to `Eflags` directly
         KORTEST | KTEST => false,
@@ -8858,6 +9114,7 @@ fn keeps_pending_record(insn: &Insn) -> bool {
                 || (insn.vex && evex_form(insn).is_some())
                 || legacy_form(insn).is_some()
                 || float_form(insn).is_some()
+                || crypto_form(insn).is_some()
         }
     }
 }
@@ -8976,13 +9233,6 @@ fn absolute_opcode(lane_log2: u32) -> Option<u32> {
         .copied()
 }
 
-/// Whether `Gen::float_vector` lowers `form`: everything but the FMAs, which need one rounding of
-/// the exact product and sum. Wasm has no fused multiply-add but relaxed SIMD's, whose result
-/// the engine may round once or twice, so they stay in the interpreter.
-fn float_form_inline(form: &FloatForm) -> bool {
-    !matches!(form.op, FloatOp::Fused { .. })
-}
-
 /// Whether `Gen::evex_vector` lowers `form` (with wasm SIMD): every lane-wise operation, shift and
 /// absolute value at a width wasm has an instruction (or a short sequence) for, which is every one
 /// the classifiers produce; anything else is left to the interpreter rather than miscompiled.
@@ -9026,6 +9276,7 @@ impl CompiledBlock {
         Function {
             type_index: BLOCK_TYPE,
             code: &self.code,
+            hints: &self.hints,
             i32_locals: I32_LOCALS,
             i64_locals: I64_LOCALS,
             v128_locals: self.v128_locals,
@@ -9035,23 +9286,42 @@ impl CompiledBlock {
 
 /// Generates the function for one block. `insns` must outlive the code, which points into it, and
 /// so must the `link_cells_for(insns)` cells at `link_cells` (0: the exits are not linked).
+/// `flag_dead_exits` is `blocks::flag_dead_exits`.
 pub(crate) fn compile_block(
     addrs: &Addrs,
     insns: &[Insn],
     rips: &[u64],
     end_rip: u64,
     link_cells: u32,
+    flag_dead_exits: &[u64],
 ) -> CompiledBlock {
     let mut generator = Gen::new(addrs, insns, link_cells, link_cells_for(insns));
+    generator.flag_dead_exits = flag_dead_exits;
+    #[cfg(jit_profile)]
+    {
+        generator.c.recorder.profile = Some(super::profile::BlockProfile::for_block(insns, rips));
+    }
+    if addrs.warmable {
+        generator.c.enter_unless_warming(CPU);
+    }
     generator.compile(rips, end_rip);
+    if addrs.warmable {
+        generator.c.end_of_warming();
+    }
     CompiledBlock {
+        #[cfg(jit_profile)]
+        profile: generator
+            .c
+            .recorder
+            .finish(&generator.c.bytes, super::wasm_encode::measure_operator),
         code: generator.c.bytes,
+        hints: generator.c.hints,
         inlined: generator.inlined,
         flag_records_skipped: generator.flag_records_skipped,
-        v128_locals: if generator.vector_locals {
-            V128_LOCALS
-        } else {
-            0
+        v128_locals: match (generator.vector_locals, generator.extra_vector_locals) {
+            (_, true) => V128_LOCALS + VECTOR_EXTRA_LOCALS,
+            (true, false) => V128_LOCALS,
+            (false, false) => 0,
         },
     }
 }
@@ -9126,6 +9396,8 @@ fn straddler_check(
 pub(crate) struct ChainTables {
     pub jump_cache: u32,
     pub valid: u32,
+    /// `Addrs::jump_targets`.
+    pub jump_targets: u32,
     /// log2 of the size of one jump cache entry, and the offsets of its fields.
     pub entry_shift: u32,
     pub entry_phys: u32,
@@ -9278,6 +9550,21 @@ pub(crate) fn compile_chain_stub(tables: &ChainTables, link: bool) -> Vec<u8> {
             .mem(op::I32_STORE, LINK_CELL_SLOT);
         c.op(op::END);
     }
+    if !link && tables.jump_targets != 0 {
+        // The next exit to here finds it by itself. A straddler too: whatever changes its second
+        // page's mapping changes the stamp.
+        jump_target_entry(&mut c, tables.jump_targets, stub_rip, tlb_entry);
+        c.local_get(tlb_entry)
+            .local_get(stub_rip)
+            .mem(op::I64_STORE, JUMP_TARGET_RIP);
+        c.local_get(tlb_entry)
+            .local_get(CPU)
+            .mem(op::I64_LOAD, JUMP_STAMP)
+            .local_get(block_slot)
+            .op(op::I64_EXTEND_I32_U)
+            .op(op::I64_OR)
+            .mem(op::I64_STORE, JUMP_TARGET_WORD);
+    }
     count_transition(&mut c, Transition::StubHit);
     c.local_get(CPU)
         .local_get(block_slot)
@@ -9315,14 +9602,86 @@ pub(crate) fn compile_dispatch() -> Vec<u8> {
 impl Lower for Gen<'_> {
     fn accepts(&self, lowering: &Lowering) -> bool {
         match lowering {
-            Lowering::Alu(_) => true,
+            Lowering::Alu(_) | Lowering::NarrowMultiply(_) => true,
         }
     }
 
     fn alu(&mut self, insn: &Insn, alu: Alu, next: u64, index: u32, rip: u64) -> bool {
         Gen::alu(
             self, insn, alu.op, alu.dst, alu.src, alu.size, next, index, rip,
-        )
+        );
+        // `mem_store` had the block's exit checked where it can be asked for.
+        false
+    }
+
+    fn narrow_multiply(
+        &mut self,
+        insn: &Insn,
+        multiply: NarrowMultiply,
+        next: u64,
+        index: u32,
+        rip: u64,
+    ) {
+        let NarrowMultiply { size, signed, .. } = multiply;
+        let bits = 8 * size as i64;
+        // The value on the stack, zero-extended, to the extension the multiply needs.
+        let extend = |c: &mut Code| {
+            match (signed, size) {
+                (false, _) => c,
+                (true, 1) => c.op(op::I64_EXTEND8_S),
+                (true, _) => c.op(op::I64_EXTEND16_S),
+            };
+        };
+        match multiply.factor {
+            Src::Reg(reg, high) => self.read_reg(reg, high, size),
+            _ => {
+                self.operand(insn, next);
+                self.mem_load(size, false, index, rip, false);
+            }
+        }
+        extend(&mut self.c);
+        match multiply.other {
+            Src::Reg(reg, high) => {
+                self.read_reg(reg, high, size);
+                extend(&mut self.c);
+            }
+            Src::Imm(value) => {
+                self.c.i64_const(value as i64);
+            }
+            Src::Mem => unreachable!("only the first factor is in memory"),
+        }
+        self.c.op(op::I64_MUL).local_set(RES);
+        match (multiply.product, size) {
+            (Product::Low(reg), _) => self.write_reg(reg, false, size, RES),
+            // AX is written as one word: AL and AH of the product are where they belong.
+            (Product::Accumulator, 1) => self.write_reg(GUEST_RAX, false, 2, RES),
+            (Product::Accumulator, _) => {
+                self.write_reg(GUEST_RAX, false, 2, RES);
+                self.c
+                    .local_get(RES)
+                    .i64_const(bits)
+                    .op(op::I64_SHR_U)
+                    .local_set(VALUE);
+                self.write_reg(GUEST_RDX, false, 2, VALUE);
+            }
+        }
+        // Bits 0 and 1, CF and OF, are set when the product is not its own low half extended.
+        self.c.local_get(RES).local_get(RES);
+        if signed {
+            extend(&mut self.c);
+        } else {
+            self.mask_to(size);
+        }
+        self.c
+            .op(op::I64_NE)
+            .op(op::I64_EXTEND_I32_U)
+            .i64_const(CF_AND_OF)
+            .op(op::I64_MUL)
+            .local_set(RHS);
+        self.c.local_get(RES);
+        self.mask_to(size);
+        self.c.local_set(RES);
+        self.set_flags(FlagKind::Word, size);
     }
 }
 

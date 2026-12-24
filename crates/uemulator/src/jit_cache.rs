@@ -60,16 +60,62 @@ impl JitCacheStore for MemoryJitCacheStore {
 }
 
 /// The cache in a file, read whole and replaced atomically (written beside it, then renamed), so
-/// a crash leaves the old image or the new one.
+/// a crash leaves the old image or the new one. Several machines, in one process or more, may
+/// have the same file: the last to save wins.
 #[cfg(not(freestanding))]
 pub struct FileJitCacheStore {
     path: std::path::PathBuf,
 }
 
+/// A save takes seconds: an image still under its temporary name after this long is what a
+/// process that died left.
+#[cfg(not(freestanding))]
+const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 #[cfg(not(freestanding))]
 impl FileJitCacheStore {
     pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
         FileJitCacheStore { path: path.into() }
+    }
+
+    /// `path` with an ending no other store uses, whichever process it is in. Under one name for
+    /// all, one store truncates and renames the image another is writing. (The process id would
+    /// not do: containers that share a directory have the same ones.)
+    fn temporary(&self) -> std::path::PathBuf {
+        use std::hash::BuildHasher;
+        let random = std::collections::hash_map::RandomState::new().hash_one(0);
+        let mut temporary = self.path.clone().into_os_string();
+        temporary.push(format!(".tmp-{random:016x}"));
+        temporary.into()
+    }
+
+    /// Deletes what crashed saves left, each as large as the cache.
+    fn remove_abandoned(&self) {
+        let Some(name) = self.path.file_name() else {
+            return;
+        };
+        let mut prefix = name.to_os_string();
+        prefix.push(".tmp");
+        let directory = match self.path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => std::path::Path::new("."),
+        };
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let ours = entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(prefix.as_encoded_bytes());
+            let abandoned = || {
+                let age = entry.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+                Some(age > ABANDONED_AFTER)
+            };
+            if ours && abandoned() == Some(true) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 }
 
@@ -80,10 +126,15 @@ impl JitCacheStore for FileJitCacheStore {
     }
 
     fn save(&mut self, image: &[u8]) -> bool {
-        let mut staging = self.path.clone().into_os_string();
-        staging.push(".tmp");
-        let staging = std::path::PathBuf::from(staging);
-        std::fs::write(&staging, image).is_ok() && std::fs::rename(&staging, &self.path).is_ok()
+        self.remove_abandoned();
+        let temporary = self.temporary();
+        let saved = std::fs::write(&temporary, image)
+            .and_then(|()| std::fs::rename(&temporary, &self.path))
+            .is_ok();
+        if !saved {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        saved
     }
 }
 
@@ -169,5 +220,81 @@ impl JitCacheHandle {
 
     pub fn stats(&self) -> JitCacheStats {
         self.cache.stats()
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    fn directory(name: &str) -> std::path::PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("uemulator-jit-cache-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        directory
+    }
+
+    /// Two machines on one cache file, as two processes with the same `--jit-cache` are.
+    #[test]
+    fn two_stores_on_one_file_do_not_write_into_each_others_image() {
+        const ROUNDS: usize = 200;
+        const IMAGE_BYTES: usize = 1 << 20;
+        let directory = directory("shared");
+        let path = directory.join("jit-cache.bin");
+        let failed: usize = std::thread::scope(|scope| {
+            let writers = [1u8, 2].map(|fill| {
+                let mut store = FileJitCacheStore::new(&path);
+                scope.spawn(move || {
+                    let image = vec![fill; IMAGE_BYTES + fill as usize];
+                    let mut failed = 0;
+                    for _ in 0..ROUNDS {
+                        failed += usize::from(!store.save(&image));
+                        let loaded = store.load().unwrap_or_default();
+                        let whole = loaded.len() > IMAGE_BYTES
+                            && loaded.len() == IMAGE_BYTES + loaded[0] as usize
+                            && loaded.iter().all(|&byte| byte == loaded[0]);
+                        failed += usize::from(!whole);
+                    }
+                    failed
+                })
+            });
+            writers.map(|writer| writer.join().unwrap()).iter().sum()
+        });
+        assert_eq!(failed, 0);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A process killed while saving leaves its image behind, up to the size of the cache.
+    #[test]
+    fn a_save_clears_what_a_crashed_one_left_and_nothing_else() {
+        let directory = directory("crashed");
+        let path = directory.join("jit-cache.bin");
+        let age = |name: &str, age: std::time::Duration| {
+            let file = std::fs::File::create(directory.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        };
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        age("jit-cache.bin.tmp", day);
+        age("jit-cache.bin.tmp-0123456789abcdef", day);
+        age("jit-cache.bin.tmp-being-written", std::time::Duration::ZERO);
+        age("other.bin.tmp", day);
+        assert!(FileJitCacheStore::new(&path).save(b"image"));
+        let mut left: Vec<String> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "jit-cache.bin",
+                "jit-cache.bin.tmp-being-written",
+                "other.bin.tmp"
+            ]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

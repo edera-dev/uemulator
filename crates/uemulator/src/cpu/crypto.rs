@@ -104,7 +104,7 @@ pub(super) fn crc32c_table(mut crc: u32, data: u64, bytes: u8) -> u32 {
 }
 
 /// Multiplication in GF(2^8) with the AES reduction polynomial x^8 + x^4 + x^3 + x + 1.
-pub(in crate::cpu::sse) const fn gf_multiply(mut a: u8, mut b: u8) -> u8 {
+pub(crate) const fn gf_multiply(mut a: u8, mut b: u8) -> u8 {
     const REDUCTION: u8 = 0x1b;
     let mut product = 0;
     while b != 0 {
@@ -162,89 +162,129 @@ const fn aes_inverse_sbox_table(sbox: &[u8; 256]) -> [u8; 256] {
     table
 }
 
-static AES_SBOX: [u8; 256] = aes_sbox_table();
-static AES_INVERSE_SBOX: [u8; 256] = aes_inverse_sbox_table(&AES_SBOX);
+pub(crate) const AES_SBOX: [u8; 256] = aes_sbox_table();
+pub(crate) const AES_INVERSE_SBOX: [u8; 256] = aes_inverse_sbox_table(&AES_SBOX);
 
 /// AES state as a vector register: byte `row + 4 * column` of the little-endian value is the
 /// state matrix entry in that row and column, which is how the instructions lay out the block.
 const AES_COLUMNS: usize = 4;
 const AES_ROWS: usize = 4;
 
-fn sub_bytes(state: [u8; 16], table: &[u8; 256]) -> [u8; 16] {
-    state.map(|byte| table[byte as usize])
+/// MixColumns, or InvMixColumns, multiplies each column by the circulant matrix whose first column
+/// this is.
+const MIX_COLUMN: [u8; AES_ROWS] = [2, 1, 1, 3];
+const INVERSE_MIX_COLUMN: [u8; AES_ROWS] = [14, 9, 13, 11];
+
+/// The substitution and the column mix of a round in one lookup: entry `[row][byte]` is what the
+/// byte in that row of a column (after the row shift) adds to the mixed column, row 0 in the low
+/// byte.
+const fn aes_round_tables(sbox: &[u8; 256], mix: [u8; AES_ROWS]) -> [[u32; 256]; AES_ROWS] {
+    let mut tables = [[0; 256]; AES_ROWS];
+    let mut value = 0;
+    while value < 256 {
+        let byte = sbox[value];
+        let column = u32::from_le_bytes([
+            gf_multiply(mix[0], byte),
+            gf_multiply(mix[1], byte),
+            gf_multiply(mix[2], byte),
+            gf_multiply(mix[3], byte),
+        ]);
+        let mut row = 0;
+        while row < AES_ROWS {
+            tables[row][value] = column.rotate_left(8 * row as u32);
+            row += 1;
+        }
+        value += 1;
+    }
+    tables
 }
 
-/// ShiftRows rotates row `r` left by `r` columns; the inverse rotates right.
-fn shift_rows(state: [u8; 16], inverse: bool) -> [u8; 16] {
-    let mut result = [0u8; 16];
+pub(crate) struct AesTables {
+    pub encrypt: [[u32; 256]; AES_ROWS],
+    pub decrypt: [[u32; 256]; AES_ROWS],
+    pub sbox: [u8; 256],
+    pub inverse_sbox: [u8; 256],
+}
+
+pub(in crate::cpu) static AES_TABLES: AesTables = AesTables {
+    encrypt: aes_round_tables(&AES_SBOX, MIX_COLUMN),
+    decrypt: aes_round_tables(&AES_INVERSE_SBOX, INVERSE_MIX_COLUMN),
+    sbox: AES_SBOX,
+    inverse_sbox: AES_INVERSE_SBOX,
+};
+
+/// The column that the byte in row `row` of result column `column` comes from. ShiftRows rotates
+/// row `r` left by `r` columns; the inverse rotates right.
+const fn shifted_column(column: usize, row: usize, inverse: bool) -> usize {
+    if inverse {
+        (column + AES_COLUMNS - row) % AES_COLUMNS
+    } else {
+        (column + row) % AES_COLUMNS
+    }
+}
+
+/// A round without its AddRoundKey: `tables` for one that mixes columns, else `sbox` alone.
+#[inline(always)]
+fn aes_round(
+    state: u128,
+    inverse: bool,
+    last: bool,
+    sbox: &[u8; 256],
+    tables: &[[u32; 256]; AES_ROWS],
+) -> u128 {
+    let state = state.to_le_bytes();
+    let mut result = 0;
     for column in 0..AES_COLUMNS {
+        let mut mixed = 0;
         for row in 0..AES_ROWS {
-            let source_column = if inverse {
-                (column + AES_COLUMNS - row) % AES_COLUMNS
+            let byte = state[row + AES_ROWS * shifted_column(column, row, inverse)] as usize;
+            mixed ^= if last {
+                (sbox[byte] as u32) << (8 * row)
             } else {
-                (column + row) % AES_COLUMNS
+                tables[row][byte]
             };
-            result[row + AES_ROWS * column] = state[row + AES_ROWS * source_column];
         }
+        result |= (mixed as u128) << (u32::BITS as usize * column);
     }
     result
-}
-
-/// MixColumns, or InvMixColumns: each column is multiplied by the circulant matrix whose first
-/// row is (2 3 1 1), or (14 11 13 9) for the inverse.
-fn mix_columns(state: [u8; 16], inverse: bool) -> [u8; 16] {
-    const FORWARD: [u8; 4] = [2, 3, 1, 1];
-    const INVERSE: [u8; 4] = [14, 11, 13, 9];
-    let coefficients = if inverse { INVERSE } else { FORWARD };
-    let mut result = [0u8; 16];
-    for column in 0..AES_COLUMNS {
-        for row in 0..AES_ROWS {
-            let mut sum = 0;
-            for k in 0..AES_ROWS {
-                // Entry (row, k) of the circulant matrix is the first row rotated right by `row`.
-                let coefficient = coefficients[(k + AES_ROWS - row) % AES_ROWS];
-                sum ^= gf_multiply(coefficient, state[k + AES_ROWS * column]);
-            }
-            result[row + AES_ROWS * column] = sum;
-        }
-    }
-    result
-}
-
-fn xor_blocks(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
-    core::array::from_fn(|k| a[k] ^ b[k])
 }
 
 /// aesenc / aesenclast: one encryption round and the AddRoundKey with `round_key`; the last
 /// round has no MixColumns.
 pub(super) fn aes_encrypt_round(state: u128, round_key: u128, last: bool) -> u128 {
-    let mut block = shift_rows(sub_bytes(state.to_le_bytes(), &AES_SBOX), false);
-    if !last {
-        block = mix_columns(block, false);
-    }
-    u128::from_le_bytes(xor_blocks(block, round_key.to_le_bytes()))
+    aes_round(state, false, last, &AES_TABLES.sbox, &AES_TABLES.encrypt) ^ round_key
 }
 
 /// aesdec / aesdeclast: one round of the equivalent inverse cipher (InvShiftRows, InvSubBytes,
 /// then InvMixColumns unless last, then AddRoundKey).
 pub(super) fn aes_decrypt_round(state: u128, round_key: u128, last: bool) -> u128 {
-    let mut block = sub_bytes(shift_rows(state.to_le_bytes(), true), &AES_INVERSE_SBOX);
-    if !last {
-        block = mix_columns(block, true);
-    }
-    u128::from_le_bytes(xor_blocks(block, round_key.to_le_bytes()))
+    aes_round(
+        state,
+        true,
+        last,
+        &AES_TABLES.inverse_sbox,
+        &AES_TABLES.decrypt,
+    ) ^ round_key
 }
 
-/// aesimc: InvMixColumns of a round key, to prepare it for the equivalent inverse cipher.
+/// aesimc: InvMixColumns of a round key, to prepare it for the equivalent inverse cipher. The
+/// S-box undoes the inverse one in the tables.
 pub(super) fn aes_inverse_mix_columns(state: u128) -> u128 {
-    u128::from_le_bytes(mix_columns(state.to_le_bytes(), true))
+    let state = state.to_le_bytes();
+    (0..AES_COLUMNS).fold(0, |result, column| {
+        let mixed = (0..AES_ROWS).fold(0, |mixed, row| {
+            let byte = AES_TABLES.sbox[state[row + AES_ROWS * column] as usize];
+            mixed ^ AES_TABLES.decrypt[row][byte as usize]
+        });
+        result | (mixed as u128) << (u32::BITS as usize * column)
+    })
 }
 
 /// aeskeygenassist: SubWord of dwords 1 and 3 of the source, the odd results also rotated by a
 /// byte and XORed with the round constant.
 pub(super) fn aes_key_generation_assist(source: u128, round_constant: u8) -> u128 {
     let substitute =
-        |word: u32| u32::from_le_bytes(word.to_le_bytes().map(|b| AES_SBOX[b as usize]));
+        |word: u32| u32::from_le_bytes(word.to_le_bytes().map(|b| AES_TABLES.sbox[b as usize]));
     let word = |index: u32| (source >> (32 * index)) as u32;
     let (x1, x3) = (substitute(word(1)), substitute(word(3)));
     let rotated = |value: u32| value.rotate_right(8) ^ round_constant as u32;
@@ -313,7 +353,7 @@ pub(super) fn carry_less_multiply_portable(a: u64, b: u64) -> u128 {
 
 /// Multiplicative inverse in GF(2^8) (a^254); 0 has no inverse and maps to 0, as gf2p8affineinvqb
 /// defines it.
-pub(in crate::cpu::sse) fn gf_inverse(a: u8) -> u8 {
+pub(crate) const fn gf_inverse(a: u8) -> u8 {
     /// The multiplicative group has order 255, so a^254 = a^-1.
     const INVERSE_EXPONENT: u32 = 254;
     if a == 0 {

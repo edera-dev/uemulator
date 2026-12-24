@@ -75,6 +75,9 @@ pub(crate) const CMD_FLUSH_CACHE: u8 = 0xe7;
 pub(crate) const CMD_IDENTIFY: u8 = 0xec;
 pub(crate) const CMD_FLUSH_CACHE_EXT: u8 = 0xea;
 pub(crate) const CMD_SET_FEATURES: u8 = 0xef;
+/// SET FEATURES: disable the write cache. Aborted, for writes go on needing a flush, as IDENTIFY
+/// keeps saying; a guest that was told otherwise would stop sending them.
+pub(crate) const FEATURE_DISABLE_WRITE_CACHE: u8 = 0x82;
 pub(crate) const CMD_NOP: u8 = 0x00;
 
 /// CHECK POWER MODE's answer in the sector count: active or idle.
@@ -187,10 +190,27 @@ pub(crate) enum Link {
     Serial,
 }
 
+/// Serial numbers, which udev's `/dev/disk/by-id` and Windows tell two drives of a model apart by.
+/// Disks take the odd numbers and CD-ROMs the even ones, so that the first of each keeps the number
+/// it had when all shared one: installed guests refer to their disk by it.
+fn disk_serial(index: usize) -> String {
+    format!("UEMU{:016}", 2 * index + 1)
+}
+
+fn cdrom_serial(index: usize) -> String {
+    format!("UEMU{:016}", 2 * index + 2)
+}
+
 /// IDENTIFY DEVICE (ATA/ATAPI-6 8.15) of a disk of `sectors` 512-byte sectors: LBA48, PIO modes
 /// up to 4, READ/WRITE MULTIPLE up to `MAX_MULTIPLE_SECTORS` (`multiple_sectors` the current
-/// setting), and on a serial link multiword DMA 2 and UDMA 6.
-pub(crate) fn identify_disk(sectors: u64, multiple_sectors: u16, link: Link) -> Vec<u8> {
+/// setting), and on a serial link multiword DMA 2 and UDMA 6. `index` counts the disks of the
+/// controller, for the serial number.
+pub(crate) fn identify_disk(
+    sectors: u64,
+    multiple_sectors: u16,
+    index: usize,
+    link: Link,
+) -> Vec<u8> {
     let cylinders = (sectors / (CHS_HEADS * CHS_SECTORS_PER_TRACK)).clamp(1, CHS_MAX_CYLINDERS);
     let chs_sectors = cylinders * CHS_HEADS * CHS_SECTORS_PER_TRACK;
     let lba28 = sectors.min(LBA28_MAX_SECTORS) as u32;
@@ -199,7 +219,7 @@ pub(crate) fn identify_disk(sectors: u64, multiple_sectors: u16, link: Link) -> 
     words[1] = cylinders as u16;
     words[3] = CHS_HEADS as u16;
     words[6] = CHS_SECTORS_PER_TRACK as u16;
-    put_string(&mut words[10..20], "UEMU0000000000000001");
+    put_string(&mut words[10..20], &disk_serial(index));
     put_string(&mut words[23..27], "1.0");
     put_string(&mut words[27..47], "uemulator ATA disk");
     words[47] = 0x8000 | MAX_MULTIPLE_SECTORS;
@@ -257,11 +277,11 @@ fn serial_link_words(words: &mut [u16; 256]) {
 
 /// IDENTIFY PACKET DEVICE: a removable CD/DVD drive taking 12-byte packets, PIO only on a
 /// parallel link.
-pub(crate) fn identify_packet_device(link: Link) -> Vec<u8> {
+pub(crate) fn identify_packet_device(index: usize, link: Link) -> Vec<u8> {
     let mut words = [0u16; 256];
     // ATAPI, CD-ROM, removable, DRQ within 50 us of PACKET (QEMU's value), 12-byte packets.
     words[0] = 0x85c0;
-    put_string(&mut words[10..20], "UEMU0000000000000002");
+    put_string(&mut words[10..20], &cdrom_serial(index));
     put_string(&mut words[23..27], "1.0");
     put_string(&mut words[27..47], "uemulator ATAPI CD-ROM");
     words[49] = 1 << 9; // LBA

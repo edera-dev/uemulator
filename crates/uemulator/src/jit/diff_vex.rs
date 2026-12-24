@@ -8,6 +8,7 @@
 
 use super::diff_evex::{CR4_OSFXSR, CR4_OSXSAVE, run_table, setup, warmed};
 use super::diff_tests::*;
+use crate::testkit::Harness;
 
 #[test]
 fn vex_whole_vector_moves_match_the_interpreter() {
@@ -416,6 +417,159 @@ fn misaligned_vmovdqa_faults_alike() {
     }
 }
 
+/// A machine's RAM starts a page of the host (`GuestRam::zeroed`), where a test of the host address
+/// for an operand's alignment would go unnoticed: `Gen::require_alignment` in `emit_wasm.rs`.
+const RAM_PAGE_OFFSETS: [usize; 4] = [0, 8, 16, 32];
+
+#[test]
+fn misaligned_vmovdqa_faults_wherever_the_ram_is() {
+    const GP: u8 = 13;
+    // vmovdqa ymm4, [rbx+16] | vmovdqa xmm6, [rbx+8] | vmovdqa64 zmm4, [rbx+32], whose
+    // displacement is not a multiple of 64 and so takes four bytes
+    for code in [
+        &[0xc5, 0xfd, 0x6f, 0x63, 0x10, 0xf4][..],
+        &[0xc5, 0xf9, 0x6f, 0x73, 0x08, 0xf4],
+        &[
+            0x62, 0xf1, 0xfd, 0x48, 0x6f, 0xa3, 0x20, 0x00, 0x00, 0x00, 0xf4,
+        ],
+    ] {
+        for offset in RAM_PAGE_OFFSETS {
+            check_stop_with(
+                &warmed(code),
+                |harness| {
+                    setup(harness, 0);
+                    harness.place_ram_at_page_offset(offset);
+                },
+                fault(GP, Some(0)),
+            );
+        }
+    }
+}
+
+/// `setup` with numbers that every float form computes in generated code, singles or doubles.
+fn setup_ordinary_floats(harness: &mut Harness) {
+    /// Precision exceptions masked and their flag already set.
+    const MXCSR_PRECISION_STICKY: u32 = 0x1fa0;
+    /// 1.5 as a single, about 0.12 as a double.
+    const ORDINARY: u32 = 0x3fc0_0000;
+    const DWORDS: u64 = 64;
+    setup(harness, 0);
+    let ordinary = ORDINARY as u128 * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+    harness.cpu.xmm = [ordinary; 16];
+    harness.cpu.ymm_hi = [ordinary; 16];
+    harness.cpu.mxcsr = MXCSR_PRECISION_STICKY;
+    let address = harness.cpu.gpr[3];
+    for dword in 0..DWORDS {
+        harness.write(address + 4 * dword, &ORDINARY.to_le_bytes());
+    }
+}
+
+/// A legacy operand of 16 bytes must be aligned, a scalar's or a VEX one need not be.
+#[test]
+fn misaligned_float_and_crypto_operands_match_wherever_the_ram_is() {
+    const GP: u8 = 13;
+    // addps xmm0, [rbx+8]; divpd xmm1, [rbx+8]; sqrtps xmm1, [rbx+4]; cmpps xmm0, [rbx+8], 1;
+    // aesenc xmm0, [rbx+8]; pclmulqdq xmm0, [rbx+8], 1
+    for code in [
+        &[0x0f, 0x58, 0x43, 0x08, 0xf4][..],
+        &[0x66, 0x0f, 0x5e, 0x4b, 0x08, 0xf4],
+        &[0x0f, 0x51, 0x4b, 0x04, 0xf4],
+        &[0x0f, 0xc2, 0x43, 0x08, 0x01, 0xf4],
+        &[0x66, 0x0f, 0x38, 0xdc, 0x43, 0x08, 0xf4],
+        &[0x66, 0x0f, 0x3a, 0x44, 0x43, 0x08, 0x01, 0xf4],
+    ] {
+        for offset in RAM_PAGE_OFFSETS {
+            check_stop_with(
+                &warmed(code),
+                |harness| {
+                    setup_ordinary_floats(harness);
+                    harness.place_ram_at_page_offset(offset);
+                },
+                fault(GP, Some(0)),
+            );
+        }
+    }
+    // addsd xmm1, [rbx+4]; vfmadd213ps ymm0, ymm1, [rbx+8]; vaesenc ymm0, ymm1, [rbx+8]
+    for code in [
+        &[0xf2, 0x0f, 0x58, 0x4b, 0x04, 0xf4][..],
+        &[0xc4, 0xe2, 0x75, 0xa8, 0x43, 0x08, 0xf4],
+        &[0xc4, 0xe2, 0x75, 0xdc, 0x43, 0x08, 0xf4],
+    ] {
+        for offset in RAM_PAGE_OFFSETS {
+            check_with(&warmed(code), |harness| {
+                setup_ordinary_floats(harness);
+                harness.place_ram_at_page_offset(offset);
+            });
+        }
+    }
+}
+
+#[test]
+fn unmapped_float_and_crypto_operands_fault_alike() {
+    const PF: u8 = 14;
+    const UNMAPPED: u64 = 0x1_0000_0000;
+    // addps xmm0, [rsi]; addsd xmm1, [rsi]; vfmadd213ps ymm0, ymm1, [rsi]; aesenc xmm0, [rsi];
+    // pclmulqdq xmm0, [rsi], 1
+    for code in [
+        &[0x0f, 0x58, 0x06, 0xf4][..],
+        &[0xf2, 0x0f, 0x58, 0x0e, 0xf4],
+        &[0xc4, 0xe2, 0x75, 0xa8, 0x06, 0xf4],
+        &[0x66, 0x0f, 0x38, 0xdc, 0x06, 0xf4],
+        &[0x66, 0x0f, 0x3a, 0x44, 0x06, 0x01, 0xf4],
+    ] {
+        check_stop_with(
+            &warmed(code),
+            |harness| {
+                setup_ordinary_floats(harness);
+                harness.cpu.gpr[6] = UNMAPPED;
+            },
+            fault(PF, Some(0)),
+        );
+    }
+}
+
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
+))]
+#[test]
+fn aligned_vector_operands_stay_in_generated_code_wherever_the_ram_is() {
+    use super::helpers::SLOW_ACCESSES;
+    use crate::testkit::RDX;
+    const ITERATIONS: u64 = 1000;
+    const FIRST_TOUCHES: u64 = 8;
+    // vmovdqa ymm4, [rbx+32]; vmovdqa [rbx+32], ymm4; vmovdqa xmm6, [rbx+16];
+    // vmovdqa64 zmm5, [rbx+64]; vmovdqa ymm3, [rip+34] (byte 64 of the code); dec edx; jnz to the
+    // start; hlt, padded for what the RIP-relative operand reads
+    let mut code = vec![
+        0xc5, 0xfd, 0x6f, 0x63, 0x20, 0xc5, 0xfd, 0x7f, 0x63, 0x20, 0xc5, 0xf9, 0x6f, 0x73, 0x10,
+        0x62, 0xf1, 0xfd, 0x48, 0x6f, 0x6b, 0x01, 0xc5, 0xfd, 0x6f, 0x1d, 0x22, 0x00, 0x00, 0x00,
+        0xff, 0xca, 0x75, 0xde, 0xf4,
+    ];
+    code.resize(96, 0);
+    for offset in RAM_PAGE_OFFSETS {
+        let mut harness = Harness::new(&code);
+        setup(&mut harness, 0);
+        harness.place_ram_at_page_offset(offset);
+        harness.cpu.gpr[RDX] = ITERATIONS;
+        if !harness.enable_jit() {
+            return;
+        }
+        SLOW_ACCESSES.set(0);
+        harness.run_to_halt();
+        let in_rust = SLOW_ACCESSES.get();
+        assert!(
+            in_rust <= FIRST_TOUCHES,
+            "RAM {offset} bytes into a page: {in_rust} accesses and instructions left \
+             generated code in {ITERATIONS} iterations"
+        );
+    }
+}
+
 const UD: u8 = 6;
 const NM: u8 = 7;
 const CR0_EM_BIT: u64 = 1 << 2;
@@ -510,7 +664,7 @@ const KMOV: &[u8] = &[0xc5, 0xfb, 0x93, 0xc1];
 #[test]
 fn the_sse_avx_and_avx512_gates_of_one_block_stay_apart() {
     let instructions = [LEGACY, VEX, EVEX, KMOV];
-    let states: [&dyn Fn(&mut crate::testkit::Harness); 4] = [
+    let states: [&dyn Fn(&mut Harness); 4] = [
         &|harness| harness.cpu.cr0 |= CR0_EM_BIT,
         &|harness| harness.cpu.cr4 &= !CR4_OSFXSR,
         &|harness| harness.cpu.xcr0 &= !crate::cpu::xsave::XCR0_AVX512,
@@ -546,7 +700,7 @@ fn the_sse_avx_and_avx512_gates_of_one_block_stay_apart() {
 #[test]
 #[cfg(feature = "jit")]
 fn the_lowered_forms_run_without_the_interpreter() {
-    use crate::testkit::{Harness, Stop};
+    use crate::testkit::Stop;
     const REPEATS: usize = 3;
     let instructions: &[&[u8]] = &[
         // vmovdqu ymm1, [rbx] | vmovdqu [rbx+32], ymm2 | vpcmpeqb ymm1, ymm2, [rbx]

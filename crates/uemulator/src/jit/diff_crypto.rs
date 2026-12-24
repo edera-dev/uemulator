@@ -4,8 +4,8 @@
 //! runs that read the result back through the vector cache. The aarch64 backend runs them on
 //! FEAT_AES and FEAT_PMULL (`emit::Gen::crypto`), x86-64 on AES-NI and PCLMULQDQ
 //! (`emit_x64::Gen::crypto`, whose own tests check which host instructions it picks), and wasm
-//! leaves them to the interpreter, which the same cases check. The assembly is the string in
-//! each entry (`hack/asm.sh`).
+//! on table lookups and integer multiplications (`emit_wasm/crypto.rs`). The assembly is the
+//! string in each entry (`hack/asm.sh`).
 
 use super::diff_evex::run_table;
 
@@ -21,7 +21,7 @@ fn aes_results_are_read_back_through_the_vector_cache() {
 
 /// Every case runs without the interpreter where the host has the instructions: a form that is
 /// classified but whose fast path is never taken shows up here.
-#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(feature = "jit")]
 #[test]
 fn the_crypto_forms_run_without_the_interpreter() {
     #[cfg(target_arch = "aarch64")]
@@ -31,6 +31,8 @@ fn the_crypto_forms_run_without_the_interpreter() {
         let features = super::emit_x64::HostVectorFeatures::detect();
         features.aes && features.pclmulqdq
     };
+    #[cfg(target_family = "wasm")]
+    let host = true;
     if host {
         super::diff_lanes::assert_inline(FORMS, &[]);
     }
