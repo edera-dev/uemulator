@@ -334,12 +334,15 @@ impl<P: Store> Variables<P> {
             .as_ref()
             .and_then(|(_, value)| split_value(value))
             .map(|(old_attributes, old_data)| (old_attributes, old_data.to_vec()));
+        // A value too short for its attributes is damaged: the guest's kernel can write the store
+        // past the firmware. `get` fails on it, but it can be replaced and deleted.
+        let damaged = existing.is_some() && existing_parts.is_none();
         // A variable hidden from runtime callers does not exist for them.
         let existing_parts = existing_parts.filter(|(old, _)| Self::visible(*old, runtime));
         // Zero attributes or no data deletes; appending nothing does nothing.
         let access = attributes & (BOOTSERVICE_ACCESS | RUNTIME_ACCESS);
         if !append && (data.is_empty() || access == 0) {
-            return self.remove(&key, existing_parts.is_some());
+            return self.remove(&key, damaged || existing_parts.is_some());
         }
         if append && data.is_empty() {
             return Ok(());
@@ -356,7 +359,7 @@ impl<P: Store> Variables<P> {
         }
         // Nor may they replace one: shim trusts its boot-services-only variables (MokList)
         // because the OS cannot write them. EDK2 answers the same.
-        if existing.is_some() && existing_parts.is_none() {
+        if existing.is_some() && existing_parts.is_none() && !damaged {
             return Err(VariableError::InvalidParameter);
         }
         let mut combined = Vec::new();
@@ -1018,6 +1021,31 @@ mod tests {
             variables.get(&name("Owner"), &CUSTOM, false),
             Ok((boot_only, b"keys".to_vec()))
         );
+    }
+
+    /// The guest's kernel can write the store past the firmware, and the host's file can be
+    /// damaged: a value too short for its attributes must not make its name unusable.
+    #[test]
+    fn a_damaged_variable_can_be_replaced_and_deleted() {
+        for runtime in [false, true] {
+            for length in 0..4 {
+                let mut variables = variables();
+                let owner = name("Owner");
+                let key = key_for(&owner, &CUSTOM);
+                persistent(&mut variables).insert(key.clone(), vec![7; length]);
+                variables
+                    .set(&owner, &CUSTOM, NV_BS_RT, b"new", runtime)
+                    .unwrap();
+                assert_eq!(
+                    variables.get(&owner, &CUSTOM, runtime),
+                    Ok((NV_BS_RT, b"new".to_vec()))
+                );
+
+                persistent(&mut variables).insert(key.clone(), vec![7; length]);
+                variables.set(&owner, &CUSTOM, 0, &[], runtime).unwrap();
+                assert!(!persistent(&mut variables).contains_key(&key));
+            }
+        }
     }
 
     /// Linux asks for the free space before every write, so a store the guest filled must not
