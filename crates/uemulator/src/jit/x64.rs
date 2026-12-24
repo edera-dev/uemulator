@@ -1439,15 +1439,15 @@ impl Asm {
             .push(MOD_REGISTER << 6 | (reg & 7) << 3 | (rm & 7));
     }
 
-    /// Does not touch host flags, which is why the block generator computes effective addresses
-    /// with it.
-    /// The address of `label`, rip-relative.
+    /// The address of `label`, rip-relative. Leaves the host flags alone, like `lea`.
     pub fn lea_label(&mut self, d: u8, label: Label) {
         self.rex(true, d, 0, 0, false);
         self.code.push(0x8d);
         self.rip_relative(d, label);
     }
 
+    /// Does not touch host flags, which is why the block generator computes effective addresses
+    /// with it.
     pub fn lea(&mut self, d: u8, m: Mem) {
         self.writes(d);
         self.op_rm(false, true, false, &[0x8d], d, m);
