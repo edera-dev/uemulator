@@ -1,6 +1,6 @@
 # One-to-one on all three JIT backends
 
-**Status:** in progress (2026-12-22). `49-jit-one-to-one.md` took aarch64 from 10.2 to 4.8 host instructions per guest instruction; x86-64 and WebAssembly got its fixes but few of its gains. This round brings them up to it, takes what plan 49 left open on aarch64, and looks for bugs and cheap wins elsewhere.
+**Status:** done (2026-12-24), except what "Left open" lists. Over the 21 benchmark rows (geometric means) aarch64 is 1.10x as fast as at `97d8f9b`, x86-64 1.74x (under Rosetta, the only x86-64 host at hand) and WebAssembly 2.21x. `49-jit-one-to-one.md` took aarch64 from 10.2 to 4.8 host instructions per guest instruction; it is at 4.4 now and x86-64 at 6.0. How the generators work is in `06-jit.md`, `39-vector-jit.md` and `13-web.md`.
 
 ## Rules for every workstream
 
@@ -73,3 +73,70 @@ At `97d8f9b`, Apple M5 Max, one vCPU, three interleaved rounds:
 | vec-avx512 | 0.20 | 12.39 | 18.68 | 4.8 | 443.8 | 491.6 |
 
 Guest addresses fixed (`FIXED_LAYOUT`), so the shell rows have two hot pages in one TLB slot. What stands out: vec-avx2 and vec-avx512 are 60 to 90 times slower than on aarch64 on both other backends, the AES rows 70 to 80 times on WebAssembly, cpu-fp 28 times on x86-64, and the shell rows 5 to 17 times on both.
+
+## Results
+
+`7403071` against `97d8f9b`, Apple M5 Max, one vCPU, guest addresses fixed. Median seconds of three interleaved rounds under `lock.py quiet`; the four native builds ran together, the two WebAssembly ones after them, each with its own tree's JavaScript.
+
+| Row | aarch64 before | after | | x86-64 (Rosetta, no AVX) before | after | | wasm (Node) before | after | |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| boot | 0.75 | 0.63 | 1.19x | 5.33 | 4.94 | 1.08x | 2.77 | 2.59 | 1.07x |
+| gzip-compress | 1.93 | 1.86 | 1.04x | 2.91 | 2.41 | 1.21x | 5.18 | 4.54 | 1.14x |
+| gzip-decompress | 0.49 | 0.47 | 1.05x | 1.35 | 0.97 | 1.39x | 3.05 | 2.09 | 1.46x |
+| openssl-sha256 | 0.50 | 0.48 | 1.03x | 2.79 | 1.86 | 1.50x | 3.73 | 3.46 | 1.08x |
+| openssl-sha512 | 0.22 | 0.20 | 1.07x | 1.44 | 0.65 | 2.22x | 1.77 | 1.12 | 1.58x |
+| openssl-aes-256-cbc | 0.63 | 0.60 | 1.04x | 1.66 | 0.99 | 1.68x | 44.95 | 3.39 | 13.3x |
+| openssl-aes-128-ctr | 0.53 | 0.50 | 1.06x | 1.72 | 1.02 | 1.69x | 40.85 | 2.88 | 14.2x |
+| openssl-chacha20 | 0.35 | 0.34 | 1.04x | 1.08 | 0.65 | 1.66x | 1.84 | 1.63 | 1.13x |
+| openssl-rsa2048-sign | 1.14 | 1.06 | 1.07x | 5.03 | 3.23 | 1.56x | 7.13 | 5.35 | 1.33x |
+| shell-fork-exec | 0.52 | 0.48 | 1.09x | 4.18 | 2.01 | 2.08x | 8.72 | 5.49 | 1.59x |
+| shell-builtins | 2.46 | 1.84 | 1.34x | 17.26 | 5.59 | 3.09x | 18.65 | 8.13 | 2.29x |
+| shell-text | 3.69 | 2.82 | 1.31x | 16.57 | 7.68 | 2.16x | 23.44 | 14.42 | 1.63x |
+| cpu-int | 0.90 | 0.83 | 1.08x | 2.04 | 1.45 | 1.41x | 4.12 | 3.40 | 1.21x |
+| cpu-fp | 0.22 | 0.20 | 1.11x | 6.19 | 0.32 | 19.3x | 1.67 | 0.78 | 2.14x |
+| mem-memcpy | 0.56 | 0.52 | 1.09x | 0.85 | 0.86 | 0.99x | 0.62 | 0.59 | 1.05x |
+| mem-memset | 0.41 | 0.40 | 1.03x | 0.62 | 0.62 | 1.00x | 0.54 | 0.50 | 1.07x |
+| mem-read | 0.53 | 0.46 | 1.15x | 1.39 | 0.75 | 1.85x | 1.83 | 1.78 | 1.03x |
+| mem-latency | 2.44 | 2.40 | 1.02x | 2.73 | 2.65 | 1.03x | 2.58 | 2.57 | 1.00x |
+| vec-sse2 | 0.79 | 0.71 | 1.12x | 5.24 | 1.32 | 3.97x | 3.79 | 2.85 | 1.33x |
+| vec-avx2 | 0.18 | 0.15 | 1.20x | 11.52 | 12.30 | 0.94x | 16.28 | 0.77 | 21.1x |
+| vec-avx512 | 0.20 | 0.19 | 1.03x | 12.31 | 12.67 | 0.97x | 18.78 | 0.50 | 37.4x |
+
+The aarch64 boot varies by 25% from round to round; its instructions, which do not, went from 12.0 to 10.2 G (1.17x). On WebAssembly a boot executes 1.6 times the instructions and cycles it did, on V8's compiler threads: more is compiled, sooner.
+
+vec-avx2 and vec-avx512 use FMA, which a host without it interprets, so nothing was gained there without AVX, and each trip to the interpreter now also puts the host's MXCSR back and loads the guest's again. With `ROSETTA_ADVERTISE_AVX=1`, before and after: vec-avx2 3.40 and 0.40 s (8.5x), vec-avx512 2.79 and 0.40 (6.9x), cpu-fp 6.14 and 0.36 (17.1x), openssl-sha512 4.13 and 0.71 (5.8x), openssl-chacha20 2.79 and 0.70 (4.0x), vec-sse2 5.26 and 1.35 (3.9x), openssl-aes-128-ctr 1.81 and 1.12 (1.6x), openssl-sha256 2.75 and 1.71 (1.6x).
+
+Host instructions per guest instruction in blocks (`expansion.py`, one boot each, x86-64 with AVX):
+
+| Row | aarch64 | x86-64 | Row | aarch64 | x86-64 |
+|---|---:|---:|---|---:|---:|
+| gzip-compress | 3.78 | 5.11 | shell-text | 4.26 | 5.82 |
+| gzip-decompress | 3.35 | 4.35 | cpu-int | 5.65 | 6.78 |
+| openssl-sha256 | 3.23 | 14.31 | cpu-fp | 3.72 | 4.22 |
+| openssl-sha512 | 2.28 | 4.26 | mem-memcpy | 7.57 | 8.16 |
+| openssl-aes-256-cbc | 3.53 | 5.41 | mem-memset | 6.75 | 7.29 |
+| openssl-aes-128-ctr | 2.81 | 3.54 | mem-read | 4.21 | 4.62 |
+| openssl-chacha20 | 3.32 | 4.13 | mem-latency | 4.03 | 6.64 |
+| openssl-rsa2048-sign | 4.71 | 6.00 | vec-sse2 | 4.65 | 5.40 |
+| shell-fork-exec | 4.27 | 5.55 | vec-avx2 | 6.69 | 8.15 |
+| shell-builtins | 4.96 | 6.62 | vec-avx512 | 10.14 | 12.08 |
+
+openssl-sha256 stands out because Rosetta has no SHA-NI: `sha256rnds2` is worked out in general registers (`emit_x64/sha256.rs`). WebAssembly has no such number, as V8 makes the instructions.
+
+### Costs taken
+
+- **x86-64 return rings and links** (X4) made shell-fork-exec 1.20x and rsa 1.09x faster and the boot under Rosetta 0.97x: Rosetta translates a page of code again after a link in it is patched, and there are 1.8 times as many patches. No real x86-64 host was at hand to show whether it costs anything there; aarch64, which has the same design, lost nothing.
+- **WebAssembly exits that look for their successor themselves** (W4) made shell-text and shell-builtins 1.11x faster and shell-fork-exec 0.97x: the lookup is paid in code that seldom gets warm.
+- Neither shows in the table as a loss, because other steps gained more on the same rows.
+
+### Bugs fixed on the way
+
+The differential fuzzer (B1) ran some 39 million programs over the three backends. What it, the reviews of CPU, paging, SVM, SMP, snapshots, devices, firmware, CLI and page (B2, B3) and the final checks found is fixed; `git log 97d8f9b..7403071` has them one by one.
+
+## Left open
+
+- **A real x86-64 host.** Nothing here ran on one. The AVX-512, SHA-NI, VAES and VPCLMULQDQ lowerings have never run at all: `hack/avx/run.sh` checks them in lockstep on such a host.
+- **FMA on an x86-64 host without it** is interpreted, and 3 to 6% slower than before in a loop of nothing else.
+- **Fuzzing.** x87, `rep stos` and batched flushes are not generated. x86-64 with AVX advertised hung once, not reproduced, cause unknown.
+- **WebAssembly guest registers in locals across a block** (W1) was not done: it waited for W4's exits to settle.
+- **The guest's clock after a reboot in the page.** The page passes `unix_time`, which `MachineConfig::reboot` applies again at every reset, so the RTC goes back to when the machine was started. A guest that keeps no other time is then behind by as long as it had run.
