@@ -199,8 +199,6 @@ const fn aes_round_tables(sbox: &[u8; 256], mix: [u8; AES_ROWS]) -> [[u32; 256];
     tables
 }
 
-/// `repr(C)` because the WebAssembly JIT reads the tables by address (`cpu::aes_tables`).
-#[repr(C)]
 pub(crate) struct AesTables {
     pub encrypt: [[u32; 256]; AES_ROWS],
     pub decrypt: [[u32; 256]; AES_ROWS],

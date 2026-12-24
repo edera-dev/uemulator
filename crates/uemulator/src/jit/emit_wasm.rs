@@ -32,9 +32,15 @@
 //! traps and takes the whole emulator down, which is why the TLB probe mirrors `Cpu::mem_read`
 //! exactly and the function types are pinned in `wasm_encode`.
 
+mod crypto;
+mod float;
+
 #[cfg(freestanding)]
 use crate::prelude::*;
 use core::mem::{offset_of, size_of};
+
+pub(crate) use float::FusedHost;
+use float::OrdinaryLanes;
 
 use super::blocks::{self, RegionPlan, SLOT_BLOCK_BITS, SLOT_BLOCK_MASK, STRADDLER_TAG};
 use super::helpers::*;
@@ -52,8 +58,8 @@ use super::vector::{
     SINGLE_MIN_NORMAL_DOUBLED, Shuffle, ShuffleOperand, ShuffleSource, float_form, legacy_form,
 };
 use super::vector::{
-    ConvertForm, ConvertOp, MXCSR_PRECISION_FLAG, MXCSR_PRECISION_MASK, ScalarFloatForm,
-    ScalarFloatOp, convert_form, scalar_float_form,
+    ConvertForm, ConvertOp, MXCSR_PRECISION_FLAG, MXCSR_PRECISION_MASK, MXCSR_ROUNDING_CONTROL,
+    ScalarFloatForm, ScalarFloatOp, convert_form, crypto_form, scalar_float_form,
 };
 use super::vector::{
     ExtendForm, FloatMoveMaskForm, InsertExtractForm, MaskCompareForm, MaskPredicate,
@@ -283,6 +289,11 @@ const VECTOR_RESULTS: u32 = VECTOR_FIRST + 4;
 const VECTOR_CACHE_FIRST: u32 = VECTOR_RESULTS + VECTOR_LANES;
 const VECTOR_CACHE_SLOTS: usize = 10;
 const V128_LOCALS: u32 = VECTOR_CACHE_FIRST + VECTOR_CACHE_SLOTS as u32 - VECTOR_FIRST;
+/// More v128 locals for the lowerings in `emit_wasm/`, free between instructions too, which name
+/// them themselves. Declared only in a block that has one of those (`Gen::extra_vector_locals`):
+/// every declared local is set to zero whenever the block runs.
+const VECTOR_EXTRA_FIRST: u32 = VECTOR_FIRST + V128_LOCALS;
+const VECTOR_EXTRA_LOCALS: u32 = 14;
 
 const GUEST_RAX: u8 = 0;
 const GUEST_RCX: u8 = 1;
@@ -393,6 +404,7 @@ pub(crate) struct Addrs {
     pub jump_targets: u32,
     /// The host compiles fixed-width SIMD, which the vector lowerings other than moves need.
     pub simd: bool,
+    pub fused: FusedHost,
     /// Blocks start with the way out that the compile worker warms them up by
     /// (`Code::enter_unless_warming`).
     pub warmable: bool,
@@ -469,7 +481,7 @@ pub(crate) struct CompiledBlock {
     pub inlined: u32,
     /// Flag records the block leaves out because a later instruction overwrites them.
     pub flag_records_skipped: u32,
-    /// `V128_LOCALS` when the body uses them, else 0 (see `VECTOR_FIRST`).
+    /// `V128_LOCALS`, and `VECTOR_EXTRA_LOCALS` more, when the body uses them, else 0.
     pub v128_locals: u32,
     #[cfg(jit_profile)]
     pub profile: Option<super::profile::BlockProfile>,
@@ -636,8 +648,14 @@ pub(crate) struct Gen<'a> {
     evex_gated: bool,
     /// The same for `Cpu::vex_gate`, which the AVX-512 gate implies and the SSE one does not.
     vex_gated: bool,
+    /// MXCSR has the bits of `MXCSR_HOST_EXACT` (`Gen::float_vector`). What the interpreter runs
+    /// on an inline instruction's slow path only sets more of its flags; what loads it runs
+    /// through `helper`, after which nothing is known (`Gen::after_instruction`).
+    mxcsr_exact: bool,
     /// The block uses the v128 locals (`VECTOR_FIRST`...), so its function declares them.
     vector_locals: bool,
+    /// ... and those from `VECTOR_EXTRA_FIRST`. Set together with `vector_locals`.
+    extra_vector_locals: bool,
     vector_cache: VectorCache,
     /// Set by an instruction whose lowering keeps the vector cache right itself: it writes
     /// guest vector lanes only through `commit_lane`, `store_lane` or `forget_lane`.
@@ -715,6 +733,7 @@ struct JoinState {
     mmx_gated: bool,
     evex_gated: bool,
     vex_gated: bool,
+    mxcsr_exact: bool,
     vector_cache: VectorCache,
     translations: [Option<Translation>; TRANSLATION_SLOTS],
 }
@@ -743,6 +762,7 @@ impl JoinState {
             mmx_gated: self.mmx_gated && other.mmx_gated,
             evex_gated: self.evex_gated && other.evex_gated,
             vex_gated: self.vex_gated && other.vex_gated,
+            mxcsr_exact: self.mxcsr_exact && other.mxcsr_exact,
         }
     }
 }
@@ -770,6 +790,8 @@ impl JoinState {
 #[derive(Clone, Copy, Default)]
 struct VectorCache {
     offsets: [Option<u32>; VECTOR_CACHE_SLOTS],
+    /// What the floating-point lowerings know about the values, nothing for an empty slot.
+    ordinary: [OrdinaryLanes; VECTOR_CACHE_SLOTS],
     last_used: [u32; VECTOR_CACHE_SLOTS],
     clock: u32,
 }
@@ -783,6 +805,7 @@ impl VectorCache {
             if *held != other.offsets[slot] {
                 *held = None;
             }
+            met.ordinary[slot] = met.ordinary[slot].meet(other.ordinary[slot]);
         }
         met
     }
@@ -809,9 +832,24 @@ impl VectorCache {
                         .unwrap_or(0)
                 })
         });
-        self.offsets[slot] = Some(offset);
+        if self.offsets[slot] != Some(offset) {
+            self.offsets[slot] = Some(offset);
+            self.ordinary[slot] = OrdinaryLanes::default();
+        }
         self.touch(slot);
         slot
+    }
+
+    fn ordinary(&self, offset: u32) -> OrdinaryLanes {
+        self.slot_of(offset)
+            .map_or_else(OrdinaryLanes::default, |slot| self.ordinary[slot])
+    }
+
+    /// Records what is known of the value last stored to `offset`.
+    fn set_ordinary(&mut self, offset: u32, known: OrdinaryLanes) {
+        if let Some(slot) = self.slot_of(offset) {
+            self.ordinary[slot] = known;
+        }
     }
 
     fn forget(&mut self, offset: u32) {
@@ -850,7 +888,9 @@ impl<'a> Gen<'a> {
             mmx_gated: false,
             evex_gated: false,
             vex_gated: false,
+            mxcsr_exact: false,
             vector_locals: false,
+            extra_vector_locals: false,
             vector_cache: VectorCache::default(),
             uses_vector_cache: false,
             vector_clobbering_calls: 0,
@@ -873,6 +913,7 @@ impl<'a> Gen<'a> {
     /// `vector_clobbering_calls` was `clobbering_before` (see `VectorCache`).
     fn after_instruction(&mut self, index: usize, clobbering_before: u32) {
         let uses_cache = core::mem::take(&mut self.uses_vector_cache);
+        self.mxcsr_exact &= self.vector_clobbering_calls == clobbering_before;
         if self.vector_clobbering_calls != clobbering_before
             || !(uses_cache || super::vector::leaves_vector_registers_alone(&self.insns[index]))
         {
@@ -921,6 +962,8 @@ impl<'a> Gen<'a> {
         let outer = self.c.enter_role(Role::VectorMove);
         self.vector_locals = true;
         let slot = self.vector_cache.claim(offset);
+        self.vector_cache
+            .set_ordinary(offset, OrdinaryLanes::default());
         self.c
             .local_tee(VECTOR_CACHE_FIRST + slot as u32)
             .simd_mem(simd::V128_STORE, offset);
@@ -951,6 +994,25 @@ impl<'a> Gen<'a> {
                 .extract_lane(simd::I32X4_EXTRACT_LANE, (offset / 4) as u8)
                 .op(op::I64_EXTEND_I32_U);
         }
+    }
+
+    /// Stores the i64 on the stack (above a `CPU` pushed before it) as the `bytes` (4 or 8) at
+    /// byte `offset` of 128-bit lane 0 of vector register `register`, the rest of it from
+    /// register `rest`. The whole lane goes to `Cpu` and its slot: a load of 16 bytes right after
+    /// a store of part of them waits for the store. Clobbers `VALUE`.
+    fn merge_register_part(&mut self, register: u8, rest: u8, offset: u32, bytes: u8) {
+        self.c.local_set(VALUE);
+        self.push_register_lane(rest, 0);
+        self.c.local_get(VALUE);
+        if bytes == 8 {
+            self.c
+                .extract_lane(simd::I64X2_REPLACE_LANE, (offset / 8) as u8);
+        } else {
+            self.c
+                .op(op::I32_WRAP_I64)
+                .extract_lane(simd::I32X4_REPLACE_LANE, (offset / 4) as u8);
+        }
+        self.store_lane(vector_lane_offset(register, 0) as u32);
     }
 
     /// Turns the i64 on the stack into a v128 with it as the low quadword and zero above, the
@@ -1072,6 +1134,7 @@ impl<'a> Gen<'a> {
             mmx_gated: self.mmx_gated,
             evex_gated: self.evex_gated,
             vex_gated: self.vex_gated,
+            mxcsr_exact: self.mxcsr_exact,
             vector_cache: self.vector_cache,
             translations: self.translations,
         }
@@ -1161,6 +1224,7 @@ impl<'a> Gen<'a> {
         self.mmx_gated = state.mmx_gated;
         self.evex_gated = state.evex_gated;
         self.vex_gated = state.vex_gated;
+        self.mxcsr_exact = state.mxcsr_exact;
         self.vector_cache = state.vector_cache;
         self.translations = state.translations;
     }
@@ -1682,7 +1746,9 @@ impl<'a> Gen<'a> {
                 if simd {
                     self.c.local_get(CPU);
                     self.push_register_lane(from, source_lane);
+                    let known = self.vector_cache.ordinary(lane(from, source_lane));
                     self.store_lane(lane(to, source_lane));
+                    self.vector_cache.set_ordinary(lane(to, source_lane), known);
                     continue;
                 }
                 self.forget_lane(lane(to, source_lane));
@@ -2317,176 +2383,6 @@ impl<'a> Gen<'a> {
             self.unsigned_compare(double, 0, infinity, false);
             self.c.simd(simd::V128_OR).local_set(VECTOR_REFUSED);
         }
-    }
-
-    /// sqrt/add/mul/sub/min/div/max ps/pd/ss/sd (`FloatForm`) on wasm's own floating point,
-    /// inside the host-exact domain of `docs/plans/31-host-fpu.md`, where every host computes the
-    /// soft engine's bits (the aarch64 `Gen::float_vector` says why): zero or normal operands
-    /// (for min and max, not NaN either), and for the rounding operations, under the MXCSR of
-    /// `MXCSR_HOST_EXACT`, results that are normal and above the smallest normal. Outside it
-    /// the interpreter runs the whole instruction: every lane is computed into `VECTOR_RESULTS`
-    /// and checked before any is written. min and max are an ordered compare and a bitselect,
-    /// x86's "first < second ? first : second" (a NaN or two zeros give the second), never
-    /// wasm's min/max, whose NaN and signed-zero rules differ. A scalar form checks element 0
-    /// alone; the rest of its lane is the first operand's.
-    fn float_vector(
-        &mut self,
-        insn: &Insn,
-        form: FloatForm,
-        broadcast: bool,
-        next: u64,
-        index: usize,
-        rip: u64,
-    ) {
-        let double = form.double;
-        let rounds = form.op.rounds();
-        let unary = form.op == FloatOp::SquareRoot;
-        let lanes = form.bytes / LANE_BYTES;
-        let memory = insn.md != MODRM_MOD_REGISTER;
-        self.vector_locals = true;
-        self.uses_vector_cache = true;
-        // a broadcast reads one element, which EVEX never needs aligned
-        let opened = self.begin_vector_access(
-            insn,
-            if broadcast {
-                1 << form.element_log2()
-            } else {
-                form.memory_bytes()
-            },
-            form.aligned_memory() && !broadcast,
-            false,
-            Some(form.gate),
-            next,
-        );
-        self.load_broadcast(insn, broadcast, form.element_log2());
-        self.c.v128_const(0).local_set(VECTOR_REFUSED);
-        let first = form.first(insn);
-        for lane in 0..lanes {
-            if !unary || form.scalar {
-                self.push_register_lane(first, lane);
-                self.c.local_set(VECTOR_FIRST);
-            }
-            if !memory || broadcast {
-                self.push_second_lane(insn, broadcast, lane);
-            } else if form.scalar {
-                self.c.local_get(SLOT).simd_mem(
-                    if double {
-                        simd::V128_LOAD64_ZERO
-                    } else {
-                        simd::V128_LOAD32_ZERO
-                    },
-                    0,
-                );
-            } else {
-                self.c
-                    .local_get(SLOT)
-                    .simd_mem(simd::V128_LOAD, lane * LANE_BYTES);
-            }
-            self.c.local_set(VECTOR_SECOND);
-            if !unary {
-                self.refuse_outside_domain(VECTOR_FIRST, double, rounds);
-            }
-            self.refuse_outside_domain(VECTOR_SECOND, double, rounds);
-            let arithmetic = |single, double_op| if double { double_op } else { single };
-            match form.op {
-                FloatOp::SquareRoot => {
-                    self.c
-                        .local_get(VECTOR_SECOND)
-                        .simd(arithmetic(simd::F32X4_SQRT, simd::F64X2_SQRT));
-                }
-                FloatOp::Minimum | FloatOp::Maximum => {
-                    let compare = match (form.op, double) {
-                        (FloatOp::Minimum, false) => simd::F32X4_LT,
-                        (FloatOp::Minimum, true) => simd::F64X2_LT,
-                        (_, false) => simd::F32X4_GT,
-                        (_, true) => simd::F64X2_GT,
-                    };
-                    self.c
-                        .local_get(VECTOR_FIRST)
-                        .local_get(VECTOR_SECOND)
-                        .local_get(VECTOR_FIRST)
-                        .local_get(VECTOR_SECOND)
-                        .simd(compare)
-                        .simd(simd::V128_BITSELECT);
-                }
-                // NaN operands were refused, so the ordered compares are x86's predicates
-                FloatOp::Compare(relation) => self.float_compare(relation, double),
-                _ => {
-                    let opcode = match form.op {
-                        FloatOp::Add => arithmetic(simd::F32X4_ADD, simd::F64X2_ADD),
-                        FloatOp::Subtract => arithmetic(simd::F32X4_SUB, simd::F64X2_SUB),
-                        FloatOp::Multiply => arithmetic(simd::F32X4_MUL, simd::F64X2_MUL),
-                        FloatOp::Divide => arithmetic(simd::F32X4_DIV, simd::F64X2_DIV),
-                        _ => unreachable!("{:?} is not lowered (`float_form_inline`)", form.op),
-                    };
-                    self.c
-                        .local_get(VECTOR_FIRST)
-                        .local_get(VECTOR_SECOND)
-                        .simd(opcode);
-                }
-            }
-            let result = VECTOR_RESULTS + lane;
-            self.c.local_set(result);
-            if rounds {
-                let result_only = [result];
-                let zero_sources: &[u32] = match form.op {
-                    FloatOp::Add | FloatOp::Subtract | FloatOp::SquareRoot => &result_only,
-                    FloatOp::Multiply => &[VECTOR_FIRST, VECTOR_SECOND],
-                    FloatOp::Divide => &[VECTOR_FIRST],
-                    _ => &[],
-                };
-                self.refuse_result_outside_domain(result, double, zero_sources);
-            }
-            if form.scalar {
-                // element 0 of the result, the rest of the first operand
-                let element = 1u8 << form.element_log2();
-                self.c
-                    .local_get(result)
-                    .local_get(VECTOR_FIRST)
-                    .shuffle(core::array::from_fn(|byte| {
-                        let byte = byte as u8;
-                        if byte < element {
-                            byte
-                        } else {
-                            LANE_BYTES as u8 + byte
-                        }
-                    }))
-                    .local_set(result);
-            }
-        }
-        // the inline result stands when nothing was refused (in element 0 alone for a scalar
-        // form) and, for the rounding operations, MXCSR is the host-exact one
-        self.c.local_get(VECTOR_REFUSED);
-        if form.scalar {
-            let element_bits = 8u32 << form.element_log2();
-            self.c
-                .v128_const(u128::MAX >> (u128::BITS - element_bits))
-                .simd(simd::V128_AND);
-        }
-        self.c.simd(simd::V128_ANY_TRUE).op(op::I32_EQZ);
-        if rounds {
-            self.c
-                .local_get(CPU)
-                .mem(op::I32_LOAD, MXCSR)
-                .i32_const(MXCSR_HOST_EXACT_BITS as i32)
-                .op(op::I32_AND)
-                .i32_const(MXCSR_HOST_EXACT as i32)
-                .op(op::I32_XOR)
-                .op(op::I32_EQZ)
-                .op(op::I32_AND);
-        }
-        self.c.begin_if(BLOCK_VOID);
-        for lane in 0..lanes {
-            self.c.local_get(CPU).local_get(VECTOR_RESULTS + lane);
-            self.commit_lane(insn, form.element_log2(), insn.reg, lane);
-        }
-        if !form.legacy() {
-            self.zero_vector_lanes(insn.reg, lanes);
-        }
-        self.c.op(op::ELSE);
-        self.helper_in_branch(index, rip);
-        self.end();
-        self.end_vector_access(opened, index, rip);
     }
 
     /// Pushes 128-bit lane `lane` of the second source of an instruction that may broadcast:
@@ -3250,6 +3146,17 @@ impl<'a> Gen<'a> {
                 .mem(load, vector_lane_offset(insn.rm, 0) as u32);
         }
         self.c.local_set(VALUE);
+        // What an earlier instruction checked. An infinity is ordinary there, and every use here
+        // takes one or refuses it by another bound.
+        let source_is_double = match form.op {
+            ScalarFloatOp::Widen => false,
+            ScalarFloatOp::Narrow => true,
+            _ => double,
+        };
+        let value_known = insn.md == MODRM_MOD_REGISTER
+            && !integer
+            && self.element_is_ordinary(insn.rm, source_is_double);
+        let mxcsr_known = self.mxcsr_exact;
         // the condition for the inline path
         match form.op {
             ScalarFloatOp::Compare { .. } => {
@@ -3264,20 +3171,43 @@ impl<'a> Gen<'a> {
                         vector_lane_offset(insn.reg, 0) as u32,
                     )
                     .local_set(LHS);
-                self.push_ordinary(VALUE, double, false);
-                self.push_ordinary(LHS, double, false);
-                self.c.op(op::I32_AND);
+                let known = [
+                    (VALUE, value_known),
+                    (LHS, self.element_is_ordinary(insn.reg, double)),
+                ];
+                self.c.i32_const(1);
+                for (local, _) in known.into_iter().filter(|(_, known)| !known) {
+                    self.push_ordinary(local, double, false);
+                    self.c.op(op::I32_AND);
+                }
             }
             ScalarFloatOp::ToInteger { truncate } => {
                 // inexact results raise only the precision flag, which must be sticky and
                 // masked; rounding must also be nearest-even
-                self.push_mxcsr_is(if truncate {
-                    MXCSR_PRECISION_MASK | MXCSR_PRECISION_FLAG
+                if mxcsr_known {
+                    self.c.i32_const(1);
                 } else {
-                    MXCSR_HOST_EXACT_BITS
-                });
-                self.push_ordinary(VALUE, double, false);
-                self.c.op(op::I32_AND);
+                    self.push_mxcsr_is(if truncate {
+                        MXCSR_PRECISION_MASK | MXCSR_PRECISION_FLAG
+                    } else {
+                        MXCSR_HOST_EXACT_BITS
+                    });
+                    // An integer already raises nothing and rounds to itself.
+                    self.push_float(VALUE, double);
+                    self.c.op(if double {
+                        op::F64_NEAREST
+                    } else {
+                        op::F32_NEAREST
+                    });
+                    self.push_float(VALUE, double);
+                    self.c
+                        .op(if double { op::F64_EQ } else { op::F32_EQ })
+                        .op(op::I32_OR);
+                }
+                if !value_known {
+                    self.push_ordinary(VALUE, double, false);
+                    self.c.op(op::I32_AND);
+                }
                 // |x| below 2^(bits - 1), or 2^(bits - 2) when rounding can carry it up a unit
                 let limit_exponent = 8 * form.integer_bytes as u64 - if truncate { 1 } else { 2 };
                 let (shift, limit) = if double {
@@ -3320,6 +3250,9 @@ impl<'a> Gen<'a> {
                     self.c.i32_const(1);
                 }
             }
+            ScalarFloatOp::Widen if value_known => {
+                self.c.i32_const(1);
+            }
             ScalarFloatOp::Widen => self.push_ordinary(VALUE, false, true),
             ScalarFloatOp::Narrow => {
                 // the single into RESULT first: it must be normal, above the smallest normal and
@@ -3330,10 +3263,16 @@ impl<'a> Gen<'a> {
                     .op(op::I32_REINTERPRET_F32)
                     .op(op::I64_EXTEND_I32_U)
                     .local_set(RESULT);
-                self.push_mxcsr_is(MXCSR_HOST_EXACT_BITS);
-                self.push_ordinary(VALUE, true, false);
+                if mxcsr_known {
+                    self.c.i32_const(1);
+                } else {
+                    self.push_mxcsr_is(MXCSR_HOST_EXACT_BITS);
+                }
+                if !value_known {
+                    self.push_ordinary(VALUE, true, false);
+                    self.c.op(op::I32_AND);
+                }
                 self.c
-                    .op(op::I32_AND)
                     .i64_const(((SINGLE_MIN_NORMAL_DOUBLED as u64) << u32::BITS) as i64)
                     .local_get(RESULT)
                     .i64_const(u32::BITS as i64 + 1)
@@ -3419,8 +3358,11 @@ impl<'a> Gen<'a> {
                 // destination's own)
                 let first = if form.legacy() { insn.reg } else { insn.vex_v };
                 let destination = vector_lane_offset(insn.reg, 0) as u32;
-                self.forget_lane(destination);
-                if first != insn.reg {
+                let simd = self.addrs.simd;
+                if !simd {
+                    self.forget_lane(destination);
+                }
+                if !simd && first != insn.reg {
                     let source = vector_lane_offset(first, 0) as u32;
                     for half in [0, HALF_LANE_BYTES] {
                         self.c
@@ -3454,14 +3396,23 @@ impl<'a> Gen<'a> {
                         false
                     }
                 };
-                self.c.mem(
-                    if written_double {
-                        op::I64_STORE
-                    } else {
-                        op::I64_STORE32
-                    },
-                    destination,
-                );
+                if simd {
+                    let bytes = if written_double { 8 } else { 4 };
+                    self.merge_register_part(insn.reg, first, 0, bytes);
+                } else {
+                    self.c.mem(
+                        if written_double {
+                            op::I64_STORE
+                        } else {
+                            op::I64_STORE32
+                        },
+                        destination,
+                    );
+                }
+                if form.op == ScalarFloatOp::FromInteger {
+                    // the interpreter's result too
+                    self.set_element_ordinary(insn.reg, double);
+                }
                 if !form.legacy() {
                     self.zero_vector_lanes(insn.reg, 1);
                 }
@@ -3544,6 +3495,8 @@ impl<'a> Gen<'a> {
             };
             if memory {
                 this.c.local_get(SLOT).simd_mem(opcode, index * bytes);
+            } else if bytes == LANE_BYTES {
+                this.push_register_lane(insn.rm, index);
             } else {
                 let lane = index * bytes / LANE_BYTES;
                 let offset = vector_lane_offset(insn.rm, lane) as u32 + index * bytes % LANE_BYTES;
@@ -7035,6 +6988,11 @@ impl<'a> Gen<'a> {
                 self.c.local_get(CPU);
             }
             self.push_register_part(insn.reg, form.offset as u32, bytes);
+            if !memory && self.addrs.simd {
+                self.merge_register_part(insn.rm, insn.rm, 0, bytes);
+                self.end_vector_access(opened, index, rip);
+                return;
+            }
             // after the read, which may have cached the same lane (`rm` = `reg`)
             if !memory {
                 self.forget_lane(xmm(insn.rm));
@@ -7052,6 +7010,11 @@ impl<'a> Gen<'a> {
             if form.zero_rest && form.offset == 0 && self.addrs.simd {
                 self.low_quadword_lane();
                 self.store_lane(xmm(insn.reg));
+                self.end_vector_access(opened, index, rip);
+                return;
+            }
+            if !form.zero_rest && self.addrs.simd {
+                self.merge_register_part(insn.reg, insn.reg, form.offset as u32, bytes);
                 self.end_vector_access(opened, index, rip);
                 return;
             }
@@ -8548,10 +8511,7 @@ impl<'a> Gen<'a> {
                 let form = evex_broadcast_form(&insn).unwrap();
                 self.evex_vector(&insn, form.form, true, next, index, rip);
             }
-            _ if plain
-                && self.addrs.simd
-                && float_broadcast_form(&insn).is_some_and(|form| float_form_inline(&form)) =>
-            {
+            _ if plain && self.addrs.simd && float_broadcast_form(&insn).is_some() => {
                 let form = float_broadcast_form(&insn).unwrap();
                 self.float_vector(&insn, form, true, next, index, rip);
             }
@@ -8566,12 +8526,14 @@ impl<'a> Gen<'a> {
                 self.float_convert(&insn, form, next, index, rip);
             }
             // Floating-point sqrt/add/mul/sub/min/div/max in every encoding (`float_vector`)
-            _ if plain
-                && self.addrs.simd
-                && float_form(&insn).is_some_and(|form| float_form_inline(&form)) =>
-            {
+            _ if plain && self.addrs.simd && float_form(&insn).is_some() => {
                 let form = float_form(&insn).unwrap();
                 self.float_vector(&insn, form, false, next, index, rip);
+            }
+            // AES-NI, VAES and carry-less multiplication (`crypto`)
+            _ if plain && self.addrs.simd && crypto_form(&insn).is_some() => {
+                let form = crypto_form(&insn).unwrap();
+                self.crypto(&insn, form, next, index, rip);
             }
             // vextracti128 and its kin between registers (`lane_extract_form`)
             _ if plain && self.addrs.simd && lane_extract_form(&insn).is_some() => {
@@ -9152,6 +9114,7 @@ fn keeps_pending_record(insn: &Insn) -> bool {
                 || (insn.vex && evex_form(insn).is_some())
                 || legacy_form(insn).is_some()
                 || float_form(insn).is_some()
+                || crypto_form(insn).is_some()
         }
     }
 }
@@ -9270,13 +9233,6 @@ fn absolute_opcode(lane_log2: u32) -> Option<u32> {
         .copied()
 }
 
-/// Whether `Gen::float_vector` lowers `form`: everything but the FMAs, which need one rounding of
-/// the exact product and sum. Wasm has no fused multiply-add but relaxed SIMD's, whose result
-/// the engine may round once or twice, so they stay in the interpreter.
-fn float_form_inline(form: &FloatForm) -> bool {
-    !matches!(form.op, FloatOp::Fused { .. })
-}
-
 /// Whether `Gen::evex_vector` lowers `form` (with wasm SIMD): every lane-wise operation, shift and
 /// absolute value at a width wasm has an instruction (or a short sequence) for, which is every one
 /// the classifiers produce; anything else is left to the interpreter rather than miscompiled.
@@ -9362,10 +9318,10 @@ pub(crate) fn compile_block(
         hints: generator.c.hints,
         inlined: generator.inlined,
         flag_records_skipped: generator.flag_records_skipped,
-        v128_locals: if generator.vector_locals {
-            V128_LOCALS
-        } else {
-            0
+        v128_locals: match (generator.vector_locals, generator.extra_vector_locals) {
+            (_, true) => V128_LOCALS + VECTOR_EXTRA_LOCALS,
+            (true, false) => V128_LOCALS,
+            (false, false) => 0,
         },
     }
 }

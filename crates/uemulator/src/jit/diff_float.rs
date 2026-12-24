@@ -11,7 +11,7 @@
 
 use super::diff_evex::{setup, warmed};
 use super::diff_tests::{self, HOT_RAM, Rng, difference_in};
-use crate::testkit::{Differential, Harness, Stop};
+use crate::testkit::{Differential, HLT, Harness, RAX, RDX, RSI, Stop};
 
 /// MXCSR values each case runs under: reset (PE clear), PE set and masked (the inline steady
 /// state), PE set but unmasked, PE set with rounding down, and PE set with DAZ and FTZ.
@@ -332,13 +332,13 @@ fn fma_forms_match_the_interpreter() {
 #[test]
 fn the_float_forms_run_without_the_interpreter() {
     // The FMAs need the host's own fused multiply-add with one rounding (never a multiply and
-    // an add): every aarch64, an x86-64 with FMA3 (not Rosetta), never WebAssembly, whose
-    // relaxed `madd` may round twice. Without it they rightly stay interpreted. On x86-64 ask
-    // the generator, not the CPU: `UEMULATOR_TEST_HOST_VECTOR=sse` takes FMA3 away from it.
+    // an add) or an exact emulation: every aarch64, WebAssembly, an x86-64 with FMA3 (not
+    // Rosetta). Without it they rightly stay interpreted. On x86-64 ask the generator, not the
+    // CPU: `UEMULATOR_TEST_HOST_VECTOR=sse` takes FMA3 away from it.
     #[cfg(target_arch = "x86_64")]
     let host_fma = super::emit_x64::HostVectorFeatures::detect().fma;
     #[cfg(not(target_arch = "x86_64"))]
-    let host_fma = cfg!(target_arch = "aarch64");
+    let host_fma = true;
     let tables: &[&[(&str, &[u8])]] = if host_fma {
         &[
             LEGACY, VEX, EVEX, SCALAR, CONVERT, COMPARE, FMA_VEX, FMA_EVEX,
@@ -359,6 +359,155 @@ fn the_float_forms_run_without_the_interpreter() {
 /// min and max round nothing, so they stay inline whatever MXCSR says; the rounding forms go to
 /// the interpreter under directed rounding and, except for aarch64's scalar ones
 /// (`FloatCheckKind::Precision`), before the precision flag is set.
+/// FMAs from ordinary operations while this lives, as on an engine whose relaxed_madd rounds
+/// twice; the tests of the wasm backend run on one thread.
+#[cfg(target_family = "wasm")]
+struct EmulatedFused;
+
+#[cfg(target_family = "wasm")]
+impl EmulatedFused {
+    fn new() -> EmulatedFused {
+        super::wasm::EMULATE_FUSED.store(true, core::sync::atomic::Ordering::Relaxed);
+        EmulatedFused
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for EmulatedFused {
+    fn drop(&mut self) {
+        super::wasm::EMULATE_FUSED.store(false, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_family = "wasm")]
+#[test]
+fn emulated_fma_forms_match_the_interpreter() {
+    let _emulated = EmulatedFused::new();
+    run_table(FMA_VEX);
+    run_table(FMA_EVEX);
+    for table in [FMA_VEX, FMA_EVEX] {
+        for (name, code) in table {
+            assert_inline(name, code, MXCSR_PRECISION_STICKY, true);
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+#[test]
+fn hard_emulated_fmas_match_the_interpreter() {
+    let _emulated = EmulatedFused::new();
+    check_hard_fmas();
+}
+
+#[test]
+fn hard_fmas_match_the_interpreter() {
+    check_hard_fmas();
+}
+
+/// Triples x * y + z where rounding twice, a lost error term or a zero's sign shows: sums a hair
+/// off halfway between two floats, exact and near cancellations, and zeros and tiny values, whose
+/// zero results may be underflows.
+fn check_hard_fmas() {
+    const ROUNDS: u64 = 60;
+    for (index, (name, code)) in FUSED_REGISTERS.iter().enumerate() {
+        let double = is_double(name);
+        let (significand_bits, _) = layout(double);
+        let element_bits = if double { 64 } else { 32 };
+        let mut rng = Rng(0x0f3a_0000_0000_0001 ^ (index as u64) << 20);
+        let mut triple = || -> [u64; 3] {
+            // 1 + n units in the last place, times 2^exponent
+            let near_one = |rng: &mut Rng, exponent: i64| {
+                let units = rng.below(5) as i64 - 2;
+                let exponent = exponent - (units < 0) as i64;
+                compose(double, rng.below(2) == 1, exponent, (units * 2) as u64)
+            };
+            let values = match rng.below(4) {
+                0 => {
+                    let half_unit = -(significand_bits as i64) - 1;
+                    let z = compose(double, rng.below(2) == 1, 0, rng.next());
+                    [near_one(&mut rng, half_unit), near_one(&mut rng, 0), z]
+                }
+                1 => {
+                    let exponent = rng.below(8) as i64 - 4;
+                    let (x, y) = (near_one(&mut rng, exponent), near_one(&mut rng, -exponent));
+                    [x, y, near_one(&mut rng, 0)]
+                }
+                _ => {
+                    let limits = if double {
+                        [-1022, -900, -801, -799, -500, -401, -399, 399, 401, 511]
+                    } else {
+                        [-126, -100, -70, -61, -59, -30, 20, 40, 60, 63]
+                    };
+                    [0; 3].map(|_| match rng.below(3) {
+                        0 => compose(double, rng.below(2) == 1, 0, 0) & sign_bit(double),
+                        1 => near_one(&mut rng, 0),
+                        _ => {
+                            let exponent = limits[rng.below(10) as usize];
+                            compose(double, rng.below(2) == 1, exponent, 0)
+                        }
+                    })
+                }
+            };
+            // the same values in every order, whichever operand is the addend
+            let turn = rng.below(3) as usize;
+            [0, 1, 2].map(|place| values[(place + turn) % 3])
+        };
+        let code = warmed(code);
+        for round in 0..ROUNDS {
+            let mut registers = [0u128; 3];
+            for element in 0..128 / element_bits {
+                for (register, value) in registers.iter_mut().zip(triple()) {
+                    *register |= (value as u128) << (element_bits * element);
+                }
+            }
+            let mxcsr = MXCSRS[(round % 2) as usize];
+            let result = run_serialized(&code, |harness| {
+                fill(harness, Operands::Ordinary, double, round, mxcsr);
+                harness.cpu.xmm[1..4].copy_from_slice(&registers);
+            });
+            if let Some(difference) = difference_in(&result, HOT_RAM) {
+                panic!("`{name}` of {registers:x?}, mxcsr {mxcsr:#x}: {difference}");
+            }
+        }
+    }
+}
+
+#[rustfmt::skip]
+const FUSED_REGISTERS: &[(&str, &[u8])] = &[
+    ("vfmadd132ps xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0x98, 0xcb, 0xf4]),
+    ("vfmsub132ps xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0x9a, 0xcb, 0xf4]),
+    ("vfnmadd132ps xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0x9c, 0xcb, 0xf4]),
+    ("vfnmsub132ps xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0x9e, 0xcb, 0xf4]),
+    ("vfmadd213ps xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0xa8, 0xcb, 0xf4]),
+    ("vfmsub213ps xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0xaa, 0xcb, 0xf4]),
+    ("vfnmadd213ps xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0xac, 0xcb, 0xf4]),
+    ("vfnmsub213ps xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0xae, 0xcb, 0xf4]),
+    ("vfmadd231ps xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0xb8, 0xcb, 0xf4]),
+    ("vfmsub231ps xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0xba, 0xcb, 0xf4]),
+    ("vfnmadd231ps xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0xbc, 0xcb, 0xf4]),
+    ("vfnmsub231ps xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0xbe, 0xcb, 0xf4]),
+    ("vfmadd132pd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0x98, 0xcb, 0xf4]),
+    ("vfmsub132pd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0x9a, 0xcb, 0xf4]),
+    ("vfnmadd132pd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0x9c, 0xcb, 0xf4]),
+    ("vfnmsub132pd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0x9e, 0xcb, 0xf4]),
+    ("vfmadd213pd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xa8, 0xcb, 0xf4]),
+    ("vfmsub213pd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xaa, 0xcb, 0xf4]),
+    ("vfnmadd213pd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xac, 0xcb, 0xf4]),
+    ("vfnmsub213pd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xae, 0xcb, 0xf4]),
+    ("vfmadd231pd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xb8, 0xcb, 0xf4]),
+    ("vfmsub231pd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xba, 0xcb, 0xf4]),
+    ("vfnmadd231pd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xbc, 0xcb, 0xf4]),
+    ("vfnmsub231pd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xbe, 0xcb, 0xf4]),
+    ("vfmadd231ss xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0xb9, 0xcb, 0xf4]),
+    ("vfmsub231ss xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0xbb, 0xcb, 0xf4]),
+    ("vfnmadd231ss xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0xbd, 0xcb, 0xf4]),
+    ("vfnmsub231ss xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0x69, 0xbf, 0xcb, 0xf4]),
+    ("vfmadd213sd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xa9, 0xcb, 0xf4]),
+    ("vfmsub213sd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xab, 0xcb, 0xf4]),
+    ("vfnmadd213sd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xad, 0xcb, 0xf4]),
+    ("vfnmsub213sd xmm1, xmm2, xmm3", &[0xc4, 0xe2, 0xe9, 0xaf, 0xcb, 0xf4]),
+];
+
 #[cfg(feature = "jit")] // `histogram_key`
 #[test]
 fn only_min_and_max_ignore_mxcsr() {
@@ -367,8 +516,179 @@ fn only_min_and_max_ignore_mxcsr() {
         assert_inline(name, code, MXCSR_ROUND_DOWN_STICKY, selects);
         let mnemonic = name.split(' ').next().unwrap();
         let scalar = mnemonic.ends_with("ss") || mnemonic.ends_with("sd");
+        // There some of these operands give an exact result, which stays inline.
+        if cfg!(target_family = "wasm") && !selects {
+            continue;
+        }
         let raises_inline = cfg!(target_arch = "aarch64") && scalar;
         assert_inline(name, code, MXCSR_RESET, selects || raises_inline);
+    }
+}
+
+/// Results whose rounding error is far below the smallest denormal, or none: a test for an exact
+/// result that computes the error (`emit_wasm/float.rs`, `push_inexact`) sees zero in both.
+#[test]
+fn results_with_a_vanishing_error_match_the_interpreter() {
+    #[rustfmt::skip]
+    const FORMS: [(&str, [&[u8]; 4]); 5] = [
+        ("add", [&[0xf3, 0x0f, 0x58, 0xca, 0xf4], &[0xf2, 0x0f, 0x58, 0xca, 0xf4], &[0x0f, 0x58, 0xca, 0xf4], &[0x66, 0x0f, 0x58, 0xca, 0xf4]]),
+        ("sub", [&[0xf3, 0x0f, 0x5c, 0xca, 0xf4], &[0xf2, 0x0f, 0x5c, 0xca, 0xf4], &[0x0f, 0x5c, 0xca, 0xf4], &[0x66, 0x0f, 0x5c, 0xca, 0xf4]]),
+        ("mul", [&[0xf3, 0x0f, 0x59, 0xca, 0xf4], &[0xf2, 0x0f, 0x59, 0xca, 0xf4], &[0x0f, 0x59, 0xca, 0xf4], &[0x66, 0x0f, 0x59, 0xca, 0xf4]]),
+        ("div", [&[0xf3, 0x0f, 0x5e, 0xca, 0xf4], &[0xf2, 0x0f, 0x5e, 0xca, 0xf4], &[0x0f, 0x5e, 0xca, 0xf4], &[0x66, 0x0f, 0x5e, 0xca, 0xf4]]),
+        ("sqrt", [&[0xf3, 0x0f, 0x51, 0xca, 0xf4], &[0xf2, 0x0f, 0x51, 0xca, 0xf4], &[0x0f, 0x51, 0xca, 0xf4], &[0x66, 0x0f, 0x51, 0xca, 0xf4]]),
+    ];
+    for double in [false, true] {
+        let one_up = |exponent, ulps| compose(double, false, exponent, ulps);
+        // About half the lowest normal exponent, and just above all of it (even, for the root).
+        let (half, lowest) = if double { (-490, -1000) } else { (-55, -120) };
+        let pairs = [
+            (one_up(half, 1), one_up(half - 10, 1)),
+            (one_up(lowest, 2), one_up(0, 1)),
+            (one_up(lowest, 1 << 20), one_up(0, 1 << 10)),
+            (one_up(0, 2), one_up(lowest, 2)),
+            (one_up(0, 0), one_up(if double { -60 } else { -30 }, 0)),
+            (one_up(0, 1), one_up(0, 1)),
+            (one_up(3, 0), one_up(1, 0)),
+            (one_up(2, 0), one_up(4, 0)),
+        ];
+        for (name, encodings) in FORMS {
+            for packed in [false, true] {
+                let code = warmed(encodings[2 * packed as usize + double as usize]);
+                for (first, second) in pairs {
+                    for mxcsr in MXCSRS {
+                        let every = |value: u64| {
+                            if double {
+                                value as u128 | (value as u128) << 64
+                            } else {
+                                value as u128 * 0x0000_0001_0000_0001_0000_0001_0000_0001
+                            }
+                        };
+                        let result = run_serialized(&code, |harness| {
+                            fill(harness, Operands::Positive, double, 0, mxcsr);
+                            harness.cpu.xmm[1] = every(first);
+                            harness.cpu.xmm[2] = every(second);
+                        });
+                        if let Some(difference) = difference_in(&result, HOT_RAM) {
+                            panic!(
+                                "{name}, double {double}, packed {packed}, {first:#x} and \
+                                 {second:#x}, mxcsr {mxcsr:#x}: {difference}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whole numbers in doubles never set the precision flag (awk, JavaScript), and need not go to
+/// the interpreter for it. aarch64 and x86-64 have their own ways and tests.
+#[cfg(target_family = "wasm")]
+#[test]
+fn exact_results_stay_in_generated_code_before_the_precision_flag() {
+    #[rustfmt::skip]
+    let table: &[(&str, &[u8])] = &[
+        ("addsd xmm1, xmm2", &[0xf2, 0x0f, 0x58, 0xca, 0xf4]),
+        ("subsd xmm1, [rbx]", &[0xf2, 0x0f, 0x5c, 0x0b, 0xf4]),
+        ("mulsd xmm1, xmm2", &[0xf2, 0x0f, 0x59, 0xca, 0xf4]),
+        ("divsd xmm1, xmm2", &[0xf2, 0x0f, 0x5e, 0xca, 0xf4]),
+        ("sqrtsd xmm1, xmm2", &[0xf2, 0x0f, 0x51, 0xca, 0xf4]),
+        ("addpd xmm1, xmm2", &[0x66, 0x0f, 0x58, 0xca, 0xf4]),
+        ("cvttsd2si eax, xmm1", &[0xf2, 0x0f, 0x2c, 0xc1, 0xf4]),
+        ("cvtsd2si rax, xmm1", &[0xf2, 0x48, 0x0f, 0x2d, 0xc1, 0xf4]),
+    ];
+    const TWELVE: u64 = 0x4028_0000_0000_0000;
+    const FOUR: u64 = 0x4010_0000_0000_0000;
+    for (name, code) in table {
+        assert_inline_with(name, code, |harness| {
+            fill(harness, Operands::Positive, true, 0, MXCSR_RESET);
+            harness.cpu.xmm[1] = TWELVE as u128 | (TWELVE as u128) << 64;
+            harness.cpu.xmm[2] = FOUR as u128 | (FOUR as u128) << 64;
+            let address = harness.cpu.gpr[3];
+            harness.write_u64(address, FOUR);
+        });
+    }
+}
+
+/// A float instruction between one that writes flags and the jcc that reads them, where the exact
+/// result, the interpreter's (which may fault) or a budget that runs out ends the block: every
+/// way out hands over the flags from before it. Stopped after every few instructions.
+#[test]
+fn pending_flags_survive_every_way_out_of_a_float_instruction() {
+    #[rustfmt::skip]
+    const PRODUCERS: &[&[u8]] = &[
+        &[0x48, 0x29, 0xf0],                   // sub rax, rsi
+        &[0x48, 0x39, 0xf0],                   // cmp rax, rsi
+        &[0x48, 0xd1, 0xe0],                   // shl rax, 1 (CF from the operand)
+        &[0x48, 0x11, 0xf0],                   // adc rax, rsi
+        &[0x85, 0xf0],                         // test eax, esi
+        &[0x48, 0xff, 0xc6],                   // inc rsi (CF is older)
+        &[0x48, 0x01, 0xf0, 0x48, 0xd3, 0xe6], // add rax, rsi; shl rsi, cl
+        &[0x48, 0x0f, 0xba, 0xe6, 0x3f],       // bt rsi, 63
+    ];
+    #[rustfmt::skip]
+    const FLOATS: &[(&str, bool, &[u8])] = &[
+        ("addsd xmm1, xmm2", true, &[0xf2, 0x0f, 0x58, 0xca]),
+        ("mulsd xmm1, qword ptr [rbx+8]", true, &[0xf2, 0x0f, 0x59, 0x4b, 0x08]),
+        ("divpd xmm1, xmm2", true, &[0x66, 0x0f, 0x5e, 0xca]),
+        ("sqrtsd xmm1, xmm2", true, &[0xf2, 0x0f, 0x51, 0xca]),
+        ("addps xmm1, xmm2", false, &[0x0f, 0x58, 0xca]),
+        ("vfmadd231sd xmm1, xmm2, xmm3", true, &[0xc4, 0xe2, 0xe9, 0xb9, 0xcb]),
+        ("cvttsd2si edi, xmm1", true, &[0xf2, 0x0f, 0x2c, 0xf9]),
+        ("ucomisd xmm1, xmm2", true, &[0x66, 0x0f, 0x2e, 0xca]),
+    ];
+    /// Every exception unmasked.
+    const UNMASKED: u32 = 0;
+    const LONGEST_SLICE: u64 = 9;
+    let _guard = super::serialize_jit_tests();
+    for producer in PRODUCERS {
+        for (name, double, float) in FLOATS {
+            let body = [
+                producer,
+                *float,
+                &[0x76, 0x04],             // jbe +4
+                &[0x48, 0x8d, 0x52, 0x01], // lea rdx, [rdx + 1]
+                &[0x41, 0x0f, 0x98, 0xc0], // sets r8b
+                &[0xff, 0xc9],             // dec ecx
+            ]
+            .concat();
+            let mut code = vec![0xb9, 3, 0, 0, 0]; // mov ecx, 3
+            code.extend(&body);
+            code.extend([0x75, (body.len() as u8 + 2).wrapping_neg(), HLT]); // jnz body
+            for operands in [Operands::Ordinary, Operands::Exact, Operands::Edges] {
+                for mxcsr in MXCSRS.into_iter().chain([UNMASKED]) {
+                    for slice in 1..=LONGEST_SLICE {
+                        let start = || {
+                            let mut harness = Harness::new(&code);
+                            fill(&mut harness, operands, *double, slice, mxcsr);
+                            harness.cpu.gpr[RAX] = 0x8000_0000_0000_0001;
+                            harness.cpu.gpr[RDX] = 0;
+                            harness.cpu.gpr[RSI] = 0xc000_0000_0000_0003;
+                            harness
+                        };
+                        let (mut oracle, mut jit) = (start(), start());
+                        if !jit.enable_jit() {
+                            return;
+                        }
+                        loop {
+                            let stop = jit.run(slice);
+                            let behind = jit.cpu.icount - oracle.cpu.icount;
+                            let expected = oracle.run(behind);
+                            assert!(
+                                stop == expected && jit.snapshot() == oracle.snapshot(),
+                                "{producer:02x?}, `{name}`, {operands:?}, mxcsr {mxcsr:#x}, \
+                                 slices of {slice}: {stop:?}\n{}\ninterpreter: {expected:?}\n{}",
+                                jit.cpu.dump_regs(),
+                                oracle.cpu.dump_regs()
+                            );
+                            if stop != Stop::Limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2737,8 +3057,83 @@ const CHAINED: &[(&str, &[u8])] = &[
     ("movq xmm2, xmm1 (66 0f d6)", &[0x66, 0x0f, 0xd6, 0xca]),
 ];
 
+/// `CHAINED` for the packed forms: what is known of a whole lane, or of its element 0 alone, with
+/// lanes that are replaced behind it, vectors of different lengths, and more lanes than the
+/// vector cache has slots.
+#[rustfmt::skip]
+const PACKED_CHAINED: &[(&str, &[u8])] = &[
+    ("addps xmm1, xmm2", &[0x0f, 0x58, 0xca]),
+    ("subps xmm2, xmm1", &[0x0f, 0x5c, 0xd1]),
+    ("mulps xmm1, xmm3", &[0x0f, 0x59, 0xcb]),
+    ("divps xmm3, xmm1", &[0x0f, 0x5e, 0xd9]),
+    ("sqrtps xmm2, xmm1", &[0x0f, 0x51, 0xd1]),
+    ("addpd xmm1, xmm2", &[0x66, 0x0f, 0x58, 0xca]),
+    ("mulpd xmm3, xmm1", &[0x66, 0x0f, 0x59, 0xd9]),
+    ("divpd xmm2, xmm3", &[0x66, 0x0f, 0x5e, 0xd3]),
+    ("subpd xmm2, xmm1", &[0x66, 0x0f, 0x5c, 0xd1]),
+    ("minpd xmm1, xmm3", &[0x66, 0x0f, 0x5d, 0xcb]),
+    ("maxps xmm3, xmm2", &[0x0f, 0x5f, 0xda]),
+    ("minps xmm2, xmmword ptr [rbx+16]", &[0x0f, 0x5d, 0x53, 0x10]),
+    ("addps xmm1, xmmword ptr [rbx]", &[0x0f, 0x58, 0x0b]),
+    ("mulpd xmm2, xmmword ptr [rbx+32]", &[0x66, 0x0f, 0x59, 0x53, 0x20]),
+    ("addss xmm1, xmm2", &[0xf3, 0x0f, 0x58, 0xca]),
+    ("mulsd xmm3, xmm1", &[0xf2, 0x0f, 0x59, 0xd9]),
+    ("vaddps ymm1, ymm2, ymm3", &[0xc5, 0xec, 0x58, 0xcb]),
+    ("vmulpd ymm3, ymm1, ymm2", &[0xc5, 0xf5, 0x59, 0xda]),
+    ("vsubpd ymm2, ymm3, ymmword ptr [rbx+40]", &[0xc5, 0xe5, 0x5c, 0x53, 0x28]),
+    ("vmaxpd ymm1, ymm1, ymm3", &[0xc5, 0xf5, 0x5f, 0xcb]),
+    ("vminps ymm3, ymm3, ymmword ptr [rbx+8]", &[0xc5, 0xe4, 0x5d, 0x5b, 0x08]),
+    ("vcmpltps ymm3, ymm1, ymm2", &[0xc5, 0xf4, 0xc2, 0xda, 0x01]),
+    ("vcmpunordpd xmm2, xmm1, xmm3", &[0xc5, 0xf1, 0xc2, 0xd3, 0x03]),
+    ("vaddps zmm1, zmm2, zmm3", &[0x62, 0xf1, 0x6c, 0x48, 0x58, 0xcb]),
+    ("vmulpd zmm2, zmm1, zmmword ptr [rbx]", &[0x62, 0xf1, 0xf5, 0x48, 0x59, 0x13]),
+    ("vaddpd zmm3, zmm2, qword ptr [rbx+8]{1to8}", &[0x62, 0xf1, 0xed, 0x58, 0x58, 0x5b, 0x01]),
+    ("vmulps zmm1, zmm3, dword ptr [rbx+12]{1to16}", &[0x62, 0xf1, 0x64, 0x58, 0x59, 0x4b, 0x03]),
+    ("vfmadd231ps ymm1, ymm2, ymm3", &[0xc4, 0xe2, 0x6d, 0xb8, 0xcb]),
+    ("vfmadd213pd ymm2, ymm1, ymmword ptr [rbx+32]", &[0xc4, 0xe2, 0xf5, 0xa8, 0x53, 0x20]),
+    ("vfnmadd132ps zmm3, zmm1, zmm2", &[0x62, 0xf2, 0x75, 0x48, 0x9c, 0xda]),
+    ("vfmsub231pd zmm1, zmm2, zmm3", &[0x62, 0xf2, 0xed, 0x48, 0xba, 0xcb]),
+    ("vfnmsub213ps xmm2, xmm1, xmm3", &[0xc4, 0xe2, 0x71, 0xae, 0xd3]),
+    ("vfmadd231sd xmm3, xmm1, xmm2", &[0xc4, 0xe2, 0xf1, 0xb9, 0xda]),
+    ("vfmsub132ss xmm1, xmm3, xmm2", &[0xc4, 0xe2, 0x61, 0x9b, 0xca]),
+    ("vfmadd231ps zmm3, zmm1, dword ptr [rbx+20]{1to16}", &[0x62, 0xf2, 0x75, 0x58, 0xb8, 0x5b, 0x05]),
+    ("movaps xmm1, xmm2", &[0x0f, 0x28, 0xca]),
+    ("movapd xmm3, xmm1", &[0x66, 0x0f, 0x28, 0xd9]),
+    ("vmovaps ymm2, ymm1", &[0xc5, 0xfc, 0x28, 0xd1]),
+    ("vmovupd zmm3, zmm2", &[0x62, 0xf1, 0xfd, 0x48, 0x10, 0xda]),
+    ("movups xmm1, xmmword ptr [rbx+64]", &[0x0f, 0x10, 0x4b, 0x40]),
+    ("movaps xmmword ptr [rbx+192], xmm3", &[0x0f, 0x29, 0x9b, 0xc0, 0x00, 0x00, 0x00]),
+    ("shufps xmm1, xmm2, 0x4e", &[0x0f, 0xc6, 0xca, 0x4e]),
+    ("unpcklpd xmm3, xmm1", &[0x66, 0x0f, 0x14, 0xd9]),
+    ("movhlps xmm2, xmm3", &[0x0f, 0x12, 0xd3]),
+    ("vperm2f128 ymm1, ymm2, ymm3, 0x21", &[0xc4, 0xe3, 0x6d, 0x06, 0xcb, 0x21]),
+    ("vextractf128 xmm2, ymm1, 1", &[0xc4, 0xe3, 0x7d, 0x19, 0xca, 0x01]),
+    ("vbroadcastss ymm3, dword ptr [rbx+4]", &[0xc4, 0xe2, 0x7d, 0x18, 0x5b, 0x04]),
+    ("xorps xmm3, xmm3", &[0x0f, 0x57, 0xdb]),
+    ("xorps xmm2, xmm1", &[0x0f, 0x57, 0xd1]),
+    ("psllq xmm1, 1", &[0x66, 0x0f, 0x73, 0xf1, 0x01]),
+    ("psrld xmm2, 3", &[0x66, 0x0f, 0x72, 0xd2, 0x03]),
+    ("ldmxcsr dword ptr [rbx+128]", &[0x0f, 0xae, 0x93, 0x80, 0x00, 0x00, 0x00]),
+    ("ldmxcsr dword ptr [rbx+132]", &[0x0f, 0xae, 0x93, 0x84, 0x00, 0x00, 0x00]),
+    ("ldmxcsr dword ptr [rbx+136]", &[0x0f, 0xae, 0x93, 0x88, 0x00, 0x00, 0x00]),
+    ("stmxcsr dword ptr [rbx+140]", &[0x0f, 0xae, 0x9b, 0x8c, 0x00, 0x00, 0x00]),
+    ("cvtps2pd xmm1, xmm2", &[0x0f, 0x5a, 0xca]),
+    ("cvtpd2ps xmm3, xmm1", &[0x66, 0x0f, 0x5a, 0xd9]),
+    ("movmskps eax, xmm1", &[0x0f, 0x50, 0xc1]),
+    ("adc eax, ecx", &[0x11, 0xc8]),
+];
+
 #[test]
 fn random_chains_of_scalar_float_forms_match_the_interpreter() {
+    run_random_chains(CHAINED);
+}
+
+#[test]
+fn random_chains_of_packed_float_forms_match_the_interpreter() {
+    run_random_chains(PACKED_CHAINED);
+}
+
+fn run_random_chains(forms: &[(&str, &[u8])]) {
     const PROGRAMS: u64 = if cfg!(target_family = "wasm") {
         60
     } else {
@@ -2757,7 +3152,7 @@ fn random_chains_of_scalar_float_forms_match_the_interpreter() {
         let body = code.len();
         let mut names = Vec::new();
         for _ in 0..INSTRUCTIONS {
-            let (name, bytes) = *rng.pick(CHAINED);
+            let (name, bytes) = *rng.pick(forms);
             if rng.below(5) == 0 {
                 let condition = rng.below(16) as u8;
                 names.push(format!("j{condition:x} over"));

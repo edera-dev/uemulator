@@ -32,7 +32,7 @@ Forms (`vector::float_form`, `scalar_float_form`, `convert_form`):
 |---|---|---|
 | add, sub, mul, div, sqrt (ps, pd, ss, sd) | legacy, VEX, EVEX with masks | the result check |
 | min, max | same | NaNs refused; no MXCSR guard. On aarch64 `fcmgt` + `bsl`, on x86-64 the host's own (same operand order), on wasm a compare + `bitselect` (wasm's min/max differ on zeros and NaNs) |
-| vfmadd/vfmsub/vfnmadd/vfnmsub 132/213/231 | VEX, EVEX | the destination is an operand too. aarch64 `fmla`/`fmls` on a (negated) copy of the addend; x86-64 only with the host's FMA3 (`HostVectorFeatures::fma`, never a multiply and an add); wasm has no deterministic fused multiply-add, so FMAs stay interpreted there |
+| vfmadd/vfmsub/vfnmadd/vfnmsub 132/213/231 | VEX, EVEX | the destination is an operand too. aarch64 `fmla`/`fmls` on a (negated) copy of the addend; x86-64 only with the host's FMA3 (`HostVectorFeatures::fma`, never a multiply and an add); wasm by relaxed_madd where it rounds once, else exactly from ordinary operations ("The WebAssembly float path") |
 | cmpps/pd/ss/sd | legacy (predicates 0-7), VEX (0-31) | NaNs refused; then all 32 predicates are one of eight relations (`CompareRelation`). EVEX writes an opmask and is not lowered |
 | ucomis, comis | legacy, VEX, EVEX | eflags written directly, `LazyFlagsOp::Eflags` |
 | cvtsi2ss/sd | same | the integer within 2^24 / 2^53 |
@@ -64,6 +64,31 @@ CPU cycles per loop iteration, `jit::bench` on the M5 Max, minimum of three inte
 | fp-exact (whole numbers, precision flag clear) | 263.7 | 17.0 |
 
 `diff_float.rs` has the tests: random chains of scalar forms, moves, conversions, MXCSR loads and branches in a loop; every kind of vector write between two scalar additions; conditions after a compare with a denormal.
+
+### The WebAssembly float path
+
+`emit_wasm/float.rs`. The checks above cost some 25 v128 instructions an operand pair, more than the arithmetic, so they run in two stages:
+
+- The first refuses zeros along with denormals and NaNs, which makes it one integer minimum of the magnitudes (operands and result) against the smallest normal, one compare of the result with infinity and one `all_true`. A NaN or infinite operand of an operation that rounds shows in the result.
+- Only what that refuses gets the exact check, from the operands again, which accepts the exact zeros; only what that refuses goes to the interpreter.
+- A vector cache slot remembers that its lane is ordinary (neither denormal nor NaN, `OrdinaryLanes`: all of it, or element 0), and the block that MXCSR was checked (`Gen::mxcsr_exact`). A slow path that ran the interpreter leaves the block when its result or MXCSR does not fit what the code after it takes as known (`Gen::leave_unless_ordinary`).
+
+Scalar add, sub, mul, div and sqrt run on the engine's scalar instructions, first check included (`on_scalar_unit`), because a v128 constant costs more than an integer one, and the result goes into the lane with a replace_lane, not a shuffle. The exact check stays the vector one.
+
+Before anything inexact set the precision flag, a sum, difference, product, quotient or root of one lane is still finished in generated code when it is exact (`finish_exact_result`: the rounding error from a two-sum or `relaxed_nmadd`, which must not be able to underflow). An exact result raises nothing, so no exception mask matters. It leaves the block, whose rest takes MXCSR as checked. cvt(t)sd2si and cvt(t)ss2si do the same for operands that are whole numbers. awk's sums in the `shell-text` row all went to the interpreter for this.
+
+movss and movsd between registers, movlps and movhps loads and the scalar conversions write the whole lane (`merge_register_part`): a 16-byte load right after an 8-byte store into it waits for the store.
+
+FMA: relaxed SIMD's `relaxed_madd` may round once or twice, but the specification fixes which for the whole execution environment, so `wasm::probe_fused` runs both widths once when a `Jit` is made and compares the bits. Where it rounds twice or does not exist:
+
+- Singles go through doubles: the product is exact, and the sum rounded to a double and then to a single is wrong only where the double fell exactly halfway between two singles. The first stage refuses that pattern of low bits; the second rounds the sum to odd first.
+- Doubles are Boldo and Melquiond's algorithm (Dekker's product, two TwoSums, a sum rounded to odd) on operands between 2^-400 and 2^400 or zero, where no error term can underflow. The interpreter has the same in Rust (`emulated_fused_double`, `31-host-fpu.md`).
+
+`EMULATE_FUSED` makes the tests take these paths on a host that fuses. `hard_fmas_match_the_interpreter` has the operands that catch a second rounding, a lost error term and the sign of a zero.
+
+### AES and carry-less multiplication on WebAssembly
+
+`emit_wasm/crypto.rs`. An AES round is Hamburg's vector-permute S-box (vpaes) with `i8x16.swizzle`. Sixteen lookups in the interpreter's 32-bit round tables, with a third of the latency, were tried for one block at a time (CBC encryption) and took 9% more instructions and no fewer cycles. The output tables are solved for at compile time from the S-box, and checked against it there. pclmulqdq is integer multiplication with holes: four masks an operand, sixteen `i64x2.extmul_low_i32x4_u` for the parallel halves and sixteen for the crossed ones.
 
 ## The vector register cache
 
@@ -123,10 +148,9 @@ Each item names where the work goes and how to know it is right. The method thro
 
 ### Still open
 
-- Packed float forms that round under a clear precision flag still go to the interpreter on every backend (not on aarch64 with FEAT_AFP), and the scalar ones on x86-64 and wasm. The check would be `Gen::float_check`'s, lane by lane; no plan 45 row was seen to need it.
-- FMAs with a zero in any lane of the result are interpreted, exact or not (`accept_exact_zeros`; not on aarch64 with FEAT_AFP). `vec-avx512` (plan 45) interprets four FMAs a repetition of its 1,024, all of them exact zeros (three elements where both inputs are zero, and the first step of the dot product). Accepting them needs a zero factor and a zero addend checked.
+- Packed float forms that round under a clear precision flag still go to the interpreter on every backend (not on aarch64 with FEAT_AFP), and the scalar ones on x86-64 (on wasm only inexact ones, and packed forms wider than a lane). The check would be `Gen::float_check`'s, lane by lane; no plan 45 row was seen to need it.
+- FMAs with a zero in any lane of the result are interpreted, exact or not (`accept_exact_zeros`; not on aarch64 with FEAT_AFP, nor on wasm, `mark_exact_fused_zeros`). `vec-avx512` (plan 45) interprets four FMAs a repetition of its 1,024, all of them exact zeros (three elements where both inputs are zero, and the first step of the dot product). Accepting them needs a zero factor and a zero addend checked.
 - Forms still interpreted: the vextract* to memory, the scalar EVEX moves with a mask, roundps/roundsd, pblendvb and blendvps/pd, scalar vcmpss/sd into k, broadcasts on the packs and movddup-style forms, masked or broadcast EVEX AES/CLMUL.
-- FMA on wasm is interpreted by design: wasm has no fused multiply-add with one rounding outside relaxed SIMD, whose results may differ between engines. Leave it unless a deterministic `f64x2.fma` lands.
 - Cache slots stay 128-bit on x86-64 even with AVX2 (a ymm lane is two slots); widening them to ymm would save a vinserti128 per wide operand. Measure on a real AVX2 machine first: Rosetta cannot run it (it has no AVX), and no such machine was at hand on 2026-12-13, so neither the widening nor the timing has been done.
 - Timing on a real x86-64 host with AVX2: the x86-64 backend's vector lowerings have only ever run under Rosetta, which takes the SSE paths. On such a host, `hack/avx/run.sh` (below) checks the AVX2/AVX-512 lowerings of that backend in lockstep, and `jit::bench` plus the Alpine demo boot (`hack/perf/guest/ab.py`) time them.
 

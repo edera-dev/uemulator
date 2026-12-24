@@ -2489,25 +2489,17 @@ mod tests {
 
 /// The AES-NI opcodes in map 0F38 (`CryptoOp::Round` carries one of the first four, which the
 /// x86-64 backend emits as the host's own) and aeskeygenassist and pclmulqdq in 0F3A.
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const AESIMC_OPCODE: u8 = 0xdb;
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const AESENC_OPCODE: u8 = 0xdc;
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const AESENCLAST_OPCODE: u8 = 0xdd;
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const AESDEC_OPCODE: u8 = 0xde;
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const AESDECLAST_OPCODE: u8 = 0xdf;
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 const AESKEYGENASSIST_OPCODE: u8 = 0xdf;
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 const PCLMULQDQ_OPCODE: u8 = 0x44;
 
 /// An AES-NI or PCLMULQDQ instruction (`crypto_form`), each 128-bit lane of the result computed
 /// from the same lane of the operands.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) enum CryptoOp {
     /// aesenc, aesenclast, aesdec or aesdeclast (`AES*_OPCODE`): the state is the first
     /// operand, the round key the second.
@@ -2520,7 +2512,6 @@ pub(crate) enum CryptoOp {
     CarrylessMultiply(u8),
 }
 
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 impl CryptoOp {
     /// aesimc and aeskeygenassist do not read the first operand (and have no vvvv).
     pub fn unary(self) -> bool {
@@ -2532,7 +2523,6 @@ impl CryptoOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) struct CryptoForm {
     pub op: CryptoOp,
     /// 128-bit lanes: 1, or 2 and 4 for the VAES and VPCLMULQDQ forms.
@@ -2546,7 +2536,6 @@ pub(crate) struct CryptoForm {
 /// EVEX forms without a mask or broadcast (which these never take). Anything else of the
 /// opcodes, a #UD included (VEX.L or a vvvv on aesimc, a mask on VAES), is left to the
 /// interpreter.
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) fn crypto_form(insn: &Insn) -> Option<CryptoForm> {
     const MAP_SHIFT: u32 = 8;
     // The EVEX vector length past 512 bits is reserved.

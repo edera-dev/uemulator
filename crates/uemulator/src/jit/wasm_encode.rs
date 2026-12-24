@@ -64,8 +64,10 @@ pub(crate) mod op {
     pub const I32_EQZ: u8 = 0x45;
     pub const I32_NE: u8 = 0x47;
     pub const I32_LT_S: u8 = 0x48;
+    pub const I32_LT_U: u8 = 0x49;
     pub const I32_LE_S: u8 = 0x4c;
     pub const I32_LE_U: u8 = 0x4d;
+    pub const I32_GE_U: u8 = 0x4f;
     pub const I64_GE_U: u8 = 0x5a;
     pub const I64_EQZ: u8 = 0x50;
     pub const I64_EQ: u8 = 0x51;
@@ -112,7 +114,17 @@ pub(crate) mod op {
     pub const I64_ROTR: u8 = 0x8a;
     /// Round to the nearest integer, ties to even.
     pub const F32_NEAREST: u8 = 0x90;
+    pub const F32_SQRT: u8 = 0x91;
+    pub const F32_ADD: u8 = 0x92;
+    pub const F32_SUB: u8 = 0x93;
+    pub const F32_MUL: u8 = 0x94;
+    pub const F32_DIV: u8 = 0x95;
     pub const F64_NEAREST: u8 = 0x9e;
+    pub const F64_SQRT: u8 = 0x9f;
+    pub const F64_ADD: u8 = 0xa0;
+    pub const F64_SUB: u8 = 0xa1;
+    pub const F64_MUL: u8 = 0xa2;
+    pub const F64_DIV: u8 = 0xa3;
     pub const I32_WRAP_I64: u8 = 0xa7;
     /// The truncations trap on a NaN or an out-of-range value: only reach them in range.
     pub const I32_TRUNC_F32_S: u8 = 0xa8;
@@ -169,6 +181,10 @@ pub(crate) mod simd {
     pub const I32X4_REPLACE_LANE: u32 = 0x1c;
     pub const I64X2_EXTRACT_LANE: u32 = 0x1d;
     pub const I64X2_REPLACE_LANE: u32 = 0x1e;
+    pub const F32X4_EXTRACT_LANE: u32 = 0x1f;
+    pub const F32X4_REPLACE_LANE: u32 = 0x20;
+    pub const F64X2_EXTRACT_LANE: u32 = 0x21;
+    pub const F64X2_REPLACE_LANE: u32 = 0x22;
     pub const I8X16_EQ: u32 = 0x23;
     pub const I8X16_NE: u32 = 0x24;
     pub const I8X16_LT_S: u32 = 0x25;
@@ -237,6 +253,8 @@ pub(crate) mod simd {
     pub const I8X16_NARROW_I16X8_U: u32 = 0x66;
     /// Round to the nearest integer, ties to even.
     pub const F32X4_NEAREST: u32 = 0x6a;
+    pub const I8X16_SHR_S: u32 = 0x6c;
+    pub const I8X16_SHR_U: u32 = 0x6d;
     pub const I8X16_ADD: u32 = 0x6e;
     pub const I8X16_ADD_SAT_S: u32 = 0x6f;
     pub const I8X16_ADD_SAT_U: u32 = 0x70;
@@ -273,6 +291,8 @@ pub(crate) mod simd {
     pub const I16X8_MAX_U: u32 = 0x99;
     pub const I16X8_AVGR_U: u32 = 0x9b;
     pub const I32X4_ABS: u32 = 0xa0;
+    /// 1 when no element is zero.
+    pub const I32X4_ALL_TRUE: u32 = 0xa3;
     pub const I32X4_BITMASK: u32 = 0xa4;
     pub const I32X4_EXTEND_LOW_I16X8_S: u32 = 0xa7;
     pub const I32X4_EXTEND_LOW_I16X8_U: u32 = 0xa9;
@@ -293,6 +313,7 @@ pub(crate) mod simd {
     pub const I32X4_EXTMUL_HIGH_I16X8_S: u32 = 0xbd;
     pub const I32X4_EXTMUL_LOW_I16X8_U: u32 = 0xbe;
     pub const I32X4_EXTMUL_HIGH_I16X8_U: u32 = 0xbf;
+    pub const I64X2_ALL_TRUE: u32 = 0xc3;
     pub const I64X2_BITMASK: u32 = 0xc4;
     pub const I64X2_EXTEND_LOW_I32X4_S: u32 = 0xc7;
     pub const I64X2_EXTEND_LOW_I32X4_U: u32 = 0xc9;
@@ -311,6 +332,11 @@ pub(crate) mod simd {
     /// The 64-bit products of the low two dwords of both operands.
     pub const I64X2_EXTMUL_LOW_I32X4_S: u32 = 0xdc;
     pub const I64X2_EXTMUL_LOW_I32X4_U: u32 = 0xde;
+    /// Clear and flip the sign bit, of a NaN too.
+    pub const F32X4_ABS: u32 = 0xe0;
+    pub const F32X4_NEG: u32 = 0xe1;
+    pub const F64X2_ABS: u32 = 0xec;
+    pub const F64X2_NEG: u32 = 0xed;
     /// The float arithmetic rounds to nearest-even, as IEEE 754 defines it; a NaN result's bits
     /// are not deterministic.
     pub const F32X4_SQRT: u32 = 0xe3;
@@ -323,6 +349,8 @@ pub(crate) mod simd {
     pub const F64X2_SUB: u32 = 0xf1;
     pub const F64X2_MUL: u32 = 0xf2;
     pub const F64X2_DIV: u32 = 0xf3;
+    /// `b < a ? b : a`: a NaN gives the first operand.
+    pub const F64X2_PMIN: u32 = 0xf6;
     /// Saturating truncations toward zero (a NaN gives 0), and the signed conversions.
     pub const I32X4_TRUNC_SAT_F32X4_S: u32 = 0xf8;
     pub const F32X4_CONVERT_I32X4_S: u32 = 0xfa;
@@ -330,6 +358,12 @@ pub(crate) mod simd {
     pub const I32X4_TRUNC_SAT_F64X2_S_ZERO: u32 = 0xfc;
     /// The low two dwords.
     pub const F64X2_CONVERT_LOW_I32X4_S: u32 = 0xfe;
+    /// Relaxed SIMD: `a * b + c` and `-(a * b) + c`, rounded once or twice as the engine likes
+    /// (`wasm::probe_fused`).
+    pub const F32X4_RELAXED_MADD: u32 = 0x105;
+    pub const F32X4_RELAXED_NMADD: u32 = 0x106;
+    pub const F64X2_RELAXED_MADD: u32 = 0x107;
+    pub const F64X2_RELAXED_NMADD: u32 = 0x108;
 }
 
 /// Appends `value` as unsigned LEB128.
