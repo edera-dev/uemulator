@@ -65,6 +65,7 @@ pub const AE: u8 = 3;
 pub const E: u8 = 4;
 pub const NE: u8 = 5;
 pub const NS: u8 = 9;
+pub const L: u8 = 12;
 pub const O: u8 = 0;
 
 const REGISTER_COUNT: u8 = 16;
@@ -856,6 +857,15 @@ impl Asm {
         }
     }
 
+    /// `mov_rr_narrow` from memory.
+    pub fn ld_narrow(&mut self, d: u8, m: Mem, size: u8) {
+        self.writes(d);
+        match size {
+            1 => self.op_rm(false, false, true, &[0x8a], d, m),
+            _ => self.op_rm(true, false, false, &[0x8b], d, m),
+        }
+    }
+
     /// Picks the shortest encoding. Deliberately a `mov` even for zero (never `xor`): emitted
     /// blocks load constants while host flags are still live for a following `jcc`.
     /// `movabs r64, imm64` whatever the value, with the immediate recorded as a relocation
@@ -954,6 +964,13 @@ impl Asm {
     pub fn st_imm(&mut self, m: Mem, v: i32) {
         self.op_rm(false, true, false, &[0xc7], 0, m);
         self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// `mov [m], v` of `size` bytes, with a `v` from `immediate_for`. Leaves the flags alone.
+    pub fn st_imm_sized(&mut self, m: Mem, v: i32, size: u8) {
+        let opcode = if size == 1 { 0xc6 } else { 0xc7 };
+        self.op_rm(size == 2, size == 8, false, &[opcode], 0, m);
+        self.immediate(v, size);
     }
 
     pub fn st_imm16(&mut self, m: Mem, v: u16) {
@@ -1865,6 +1882,12 @@ impl Asm {
     /// `inc qword [m]`: changes the arithmetic flags but CF.
     pub fn inc_m64(&mut self, m: Mem) {
         self.op_rm(false, true, false, &[0xff], 0, m);
+    }
+
+    /// `test byte [m], v`.
+    pub fn test_m8_imm(&mut self, m: Mem, v: u8) {
+        self.op_rm(false, false, false, &[0xf6], UNARY_TEST, m);
+        self.code.push(v);
     }
 
     pub fn cmp_m8_imm(&mut self, m: Mem, v: u8) {
@@ -5952,9 +5975,18 @@ fn compare_and_immediate_store_to_memory_match_the_assembler() {
         ("cmp qword ptr [r15 + rbp*1], r9", |a| { a.cmp_mr(mem_idx(R15, RBP, 0, 0), R9); }, &[0x4d, 0x39, 0x0c, 0x2f]),
         ("cmp qword ptr [r15 + r12*1], r9", |a| { a.cmp_mr(mem_idx(R15, R12, 0, 0), R9); }, &[0x4f, 0x39, 0x0c, 0x27]),
         ("cmp qword ptr [rbx + rcx*2 + 32], r9", |a| { a.cmp_mr(mem_idx(RBX, RCX, 1, 32), R9); }, &[0x4c, 0x39, 0x4c, 0x4b, 0x20]),
+        ("test byte ptr [rbx + 0x101], 4", |a| { a.test_m8_imm(mem(RBX, 0x101), 4); }, &[0xf6, 0x83, 0x01, 0x01, 0x00, 0x00, 0x04]),
+        ("test byte ptr [r8], 0x80", |a| { a.test_m8_imm(mem(R8, 0), 0x80); }, &[0x41, 0xf6, 0x00, 0x80]),
+        ("mov sil, byte ptr [rsp + rcx]", |a| { a.ld_narrow(RSI, mem_idx(RSP, RCX, 0, 0), 1); }, &[0x40, 0x8a, 0x34, 0x0c]),
+        ("mov r12b, byte ptr [r13]", |a| { a.ld_narrow(R12, mem(R13, 0), 1); }, &[0x45, 0x8a, 0x65, 0x00]),
+        ("mov r15w, word ptr [rdx + 8]", |a| { a.ld_narrow(R15, mem(RDX, 8), 2); }, &[0x66, 0x44, 0x8b, 0x7a, 0x08]),
         ("cmp byte ptr [rax], 0", |a| { a.cmp_m8_imm(mem(RAX, 0), 0); }, &[0x80, 0x38, 0x00]),
         ("cmp byte ptr [rax], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, 0), 0x7f); }, &[0x80, 0x38, 0x7f]),
         ("mov qword ptr [rsp + 128], 0", |a| { a.st_imm32_sign_extended(mem(RSP, 128), 0); }, &[0x48, 0xc7, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+        ("mov byte ptr [rsp + rcx], -2", |a| { a.st_imm_sized(mem_idx(RSP, RCX, 0, 0), -2, 1); }, &[0xc6, 0x04, 0x0c, 0xfe]),
+        ("mov word ptr [r15 - 8], 0x1234", |a| { a.st_imm_sized(mem(R15, -8), 0x1234, 2); }, &[0x66, 0x41, 0xc7, 0x47, 0xf8, 0x34, 0x12]),
+        ("mov dword ptr [r13], -2", |a| { a.st_imm_sized(mem(R13, 0), -2, 4); }, &[0x41, 0xc7, 0x45, 0x00, 0xfe, 0xff, 0xff, 0xff]),
+        ("mov qword ptr [rdx + r8*4 + 0x100], -2", |a| { a.st_imm_sized(mem_idx(RDX, R8, 2, 0x100), -2, 8); }, &[0x4a, 0xc7, 0x84, 0x82, 0x00, 0x01, 0x00, 0x00, 0xfe, 0xff, 0xff, 0xff]),
         ("mov word ptr [rax], 0x1234", |a| { a.st_imm16(mem(RAX, 0), 0x1234); }, &[0x66, 0xc7, 0x00, 0x34, 0x12]),
         ("cmp byte ptr [rax - 305419896], 0", |a| { a.cmp_m8_imm(mem(RAX, -305419896), 0); }, &[0x80, 0xb8, 0x88, 0xa9, 0xcb, 0xed, 0x00]),
         ("cmp byte ptr [rax - 305419896], 0x7f", |a| { a.cmp_m8_imm(mem(RAX, -305419896), 0x7f); }, &[0x80, 0xb8, 0x88, 0xa9, 0xcb, 0xed, 0x7f]),
