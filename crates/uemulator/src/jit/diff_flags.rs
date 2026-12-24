@@ -1765,10 +1765,49 @@ fn flags_a_successor_replaces_are_whole_wherever_the_run_stops() {
         0x75, 0xf1,                   // jnz itself
         HLT,
     ];
+    check_flags_wherever_the_run_stops(CODE);
+}
+
+/// The same for more exits than a block has link cells (`emit_wasm::link_cells_for`): the last ones
+/// find their target another way.
+#[test]
+fn flags_a_successor_replaces_are_whole_without_a_link() {
+    const EXITS: u8 = 11;
+    const TARGET_LENGTH: usize = 9;
+    const COMPARE_LENGTH: usize = 9;
+    // mov ecx, EXITS; jmp main
+    let mut code = vec![0xb9, EXITS, 0, 0, 0, 0xe9];
+    let targets = code.len() + 4;
+    let main = targets + EXITS as usize * TARGET_LENGTH;
+    let next = main + 2 + EXITS as usize * COMPARE_LENGTH;
+    let rel32 = |after: usize, to: usize| (to as i32 - after as i32).to_le_bytes();
+    code.extend(rel32(targets, main));
+    for exit in 0..EXITS {
+        // add rdx, exit; jmp next
+        code.extend([0x48, 0x83, 0xc2, exit, 0xe9]);
+        code.extend(rel32(code.len() + 4, next));
+    }
+    code.extend([0x89, 0xc8]); // main: mov eax, ecx
+    for exit in 0..EXITS {
+        // cmp eax, exit; je its target
+        code.extend([0x83, 0xf8, exit, 0x0f, 0x84]);
+        code.extend(rel32(
+            code.len() + 4,
+            targets + exit as usize * TARGET_LENGTH,
+        ));
+    }
+    // next: sub ecx, 1; jns main; hlt
+    code.extend([0x83, 0xe9, 0x01, 0x0f, 0x89]);
+    code.extend(rel32(code.len() + 4, main));
+    code.push(HLT);
+    check_flags_wherever_the_run_stops(&code);
+}
+
+fn check_flags_wherever_the_run_stops(code: &[u8]) {
     let _guard = super::serialize_jit_tests();
     for slice in 1..=23 {
-        let mut oracle = Harness::new(CODE);
-        let mut jit = Harness::new(CODE);
+        let mut oracle = Harness::new(code);
+        let mut jit = Harness::new(code);
         assert!(jit.enable_jit());
         for harness in [&mut oracle, &mut jit] {
             harness.cpu.gpr[RAX] = 0x1234_5678_9abc_def1;

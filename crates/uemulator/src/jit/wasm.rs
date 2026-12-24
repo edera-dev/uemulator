@@ -46,11 +46,11 @@ use super::blocks::{
 use super::emit_wasm::{self, Addrs, ChainTables, LINK_CELL_SIZE, link_cells_for};
 use super::helpers;
 use super::wasm_encode::{self, Calls, Code, ImportSlots, op};
-use crate::cpu::Cpu;
 use crate::cpu::decode::Insn;
 use crate::cpu::exception::Exception;
 use crate::cpu::mem::AccessKind;
 use crate::cpu::modes::JitMode;
+use crate::cpu::{Cpu, USER_CPL};
 use crate::ram::CodePages;
 use crate::sync::{Arc, Mutex};
 
@@ -136,10 +136,6 @@ const RECLAIM_MIN_FRACTION: usize = 8;
 /// just now, and most were never looked up through the jump cache (linked exits skip it).
 const RECENT_FRACTION: u64 = 4;
 const _: () = assert!(MAX_BLOCKS as u64 <= 1 << SLOT_BLOCK_BITS);
-/// The block an empty link cell names (`emit_wasm::LINK_CELL_BLOCK`): one past the last real
-/// index, whose validity byte is never set, so a linked exit through an empty cell always takes
-/// the stub.
-const NO_BLOCK: u32 = MAX_BLOCKS as u32;
 const _: () = assert!(LINK_CELL_SIZE as usize == size_of::<AtomicU64>());
 
 /// What the probe module returns.
@@ -271,7 +267,7 @@ fn addrs(shared: &SharedJit) -> Addrs {
         out: shared.out.as_ptr() as usize as u32,
         chain: shared.chain_slot,
         chain_link: shared.chain_link_slot,
-        valid: shared.valid.as_ptr() as usize as u32,
+        jump_targets: shared.jump_targets_address(),
         simd: shared.simd,
         warmable: shared.warmable.load(Ordering::Relaxed),
         crc32c_tables: crate::cpu::crc32c_tables().as_ptr() as usize as u32,
@@ -426,6 +422,51 @@ enum PendingAt {
     Outside,
 }
 
+/// The jump targets (`emit_wasm::JUMP_TARGET_RIP`): pairs of a guest rip and a word. Made and read
+/// by generated code only, under the `Cpu::jump_stamp` that names the translations and the mode
+/// of the vCPU running it, and emptied here whenever a block's slot is given back.
+struct JumpTargets(Box<[UnsafeCell<[u64; 2]>]>);
+
+const _: () = assert!(size_of::<[u64; 2]>() == 1 << emit_wasm::JUMP_TARGET_SHIFT);
+
+// SAFETY: one thread at a time uses a wasm-backed `Jit`.
+unsafe impl Sync for JumpTargets {}
+
+impl JumpTargets {
+    fn new() -> JumpTargets {
+        JumpTargets(
+            (0..1 << emit_wasm::JUMP_TARGET_BITS)
+                .map(|_| UnsafeCell::new([0; 2]))
+                .collect(),
+        )
+    }
+
+    /// No stamp is zero, so an entry of zeros matches nothing.
+    fn clear(&self) {
+        for entry in self.0.iter() {
+            unsafe { *entry.get() = [0; 2] };
+        }
+    }
+
+    fn base(&self) -> u32 {
+        self.0.as_ptr() as usize as u32
+    }
+}
+
+/// `Cpu::jump_stamp` above the slot (`emit_wasm::JUMP_TARGET_SLOT_BITS`), from its low bit up:
+/// the TLB half, the JIT mode, the vCPU (time-shared ones use one table) and, in the rest, the
+/// generation of the translations.
+const STAMP_USER: u64 = 1 << emit_wasm::JUMP_TARGET_SLOT_BITS;
+const STAMP_FLAT32: u64 = STAMP_USER << 1;
+const STAMP_VCPU_SHIFT: u32 = emit_wasm::JUMP_TARGET_SLOT_BITS + 2;
+const STAMP_VCPU_BITS: u32 = 10;
+const STAMP_GENERATION_SHIFT: u32 = STAMP_VCPU_SHIFT + STAMP_VCPU_BITS;
+pub(super) const LAST_GENERATION: u32 = u32::MAX >> (STAMP_GENERATION_SHIFT - u32::BITS);
+const _: () = assert!(crate::machine::MAX_CPUS <= 1 << STAMP_VCPU_BITS);
+/// Slots are table indices: those of the live blocks, of some dead ones, and of the emulator's own
+/// functions.
+const _: () = assert!(MAX_BLOCKS * 16 <= 1 << emit_wasm::JUMP_TARGET_SLOT_BITS);
+
 /// Stands in for the host's compile worker in tests: modules are done only when the test says
 /// (`Jit::finish_compiles`), or after `finish_after_polls` asks.
 #[cfg(test)]
@@ -446,9 +487,9 @@ pub(crate) struct Jit {
 
 struct SharedJit {
     /// Per block index: 1 while the block may run, 0 once its page was written (or after a flush).
-    /// One longer than `MAX_BLOCKS`: the last byte is `NO_BLOCK`'s, which stays 0.
     valid: Box<[AtomicU8]>,
     jump_cache: JumpCache,
+    jump_targets: JumpTargets,
     /// Table slot of the chain stub, or 0 without chaining.
     chain_slot: u32,
     /// Table slot of the linking chain stub, or 0 when exits are not linked.
@@ -644,6 +685,16 @@ impl SharedJit {
         // SAFETY: plain call; the host only looks the ticket up.
         unsafe { host_jit_ready(ticket as i32) != 0 }
     }
+
+    /// `Addrs::jump_targets`. Without the table, an exit reaches a slot through the dispatcher.
+    fn jump_targets_address(&self) -> u32 {
+        let can_enter = matches!(self.calls, Calls::Table(_)) || self.dispatch_slot != 0;
+        if self.chain_slot != 0 && can_enter {
+            self.jump_targets.base()
+        } else {
+            0
+        }
+    }
 }
 
 impl State {
@@ -662,6 +713,7 @@ impl State {
         }
         // The entries name blocks that are gone, and their indices are about to be reused.
         shared.jump_cache.clear();
+        shared.jump_targets.clear();
         self.block_map.clear();
         self.page_blocks.clear();
         self.code_bytes = 0;
@@ -814,6 +866,9 @@ impl State {
         let Some(indices) = self.page_blocks.remove(&page) else {
             return;
         };
+        // They hold slots, about to be given back, and no index to check. Seldom: the page has
+        // no blocks until the guest runs it hot again.
+        shared.jump_targets.clear();
         for index in indices {
             let block = &self.blocks[index as usize];
             if block.slot == 0 || !block_pages(block.key).any(|p| p == page) {
@@ -1100,13 +1155,15 @@ impl Jit {
         if !probe() {
             return None;
         }
-        let valid: Box<[AtomicU8]> = (0..=MAX_BLOCKS).map(|_| AtomicU8::new(0)).collect();
+        let valid: Box<[AtomicU8]> = (0..MAX_BLOCKS).map(|_| AtomicU8::new(0)).collect();
         let jump_cache = JumpCache::new();
+        let jump_targets = JumpTargets::new();
         // SAFETY: takes and returns plain integers.
         let (chain_slot, chain_link_slot) = if chaining && unsafe { host_jit_chaining() } != 0 {
             let tables = ChainTables {
                 jump_cache: jump_cache.base(),
                 valid: valid.as_ptr() as usize as u32,
+                jump_targets: jump_targets.base(),
                 entry_shift: size_of::<JumpEntry>().trailing_zeros(),
                 entry_phys: offset_of!(JumpEntry, phys_addr) as u32,
                 entry_block: offset_of!(JumpEntry, block) as u32,
@@ -1145,6 +1202,7 @@ impl Jit {
         let shared = Arc::new(SharedJit {
             valid,
             jump_cache,
+            jump_targets,
             chain_slot,
             chain_link_slot,
             dispatch_slot,
@@ -1268,7 +1326,7 @@ impl Jit {
     }
 
     #[cfg(test)]
-    fn clear_jump_cache_for_tests(&self) {
+    pub fn clear_jump_cache(&self) {
         self.shared.jump_cache.clear();
     }
 
@@ -1679,7 +1737,7 @@ impl Jit {
         let insns: Box<[Insn]> = insns.into_boxed_slice();
         let links: Box<[AtomicU64]> = if second_page == NO_SECOND_PAGE {
             (0..link_cells_for(&insns))
-                .map(|_| AtomicU64::new(NO_BLOCK as u64))
+                .map(|_| AtomicU64::new(0))
                 .collect()
         } else {
             Box::new([])
@@ -1843,6 +1901,32 @@ impl Cpu {
         Ok(())
     }
 
+    /// Sets `jump_stamp` for the mode, privilege level and translations there are now.
+    pub(crate) fn renew_jump_stamp(&mut self) {
+        let mut stamp = (self.jump_generation as u64) << STAMP_GENERATION_SHIFT
+            | (self.cpu_index as u64) << STAMP_VCPU_SHIFT;
+        if self.cpl == USER_CPL {
+            stamp |= STAMP_USER;
+        }
+        if self.jit_code_tag != 0 {
+            stamp |= STAMP_FLAT32;
+        }
+        self.jump_stamp = stamp;
+    }
+
+    /// The jump targets made so far were found through translations that are gone. The next exit
+    /// already sees the new stamp. When the generations run out, old entries would match again:
+    /// they go before another block runs.
+    pub(crate) fn forget_jump_targets(&mut self) {
+        if self.jump_generation == LAST_GENERATION {
+            self.jump_generation = 0;
+            self.returns_outdated = true;
+            self.block_exit_requested = true;
+        }
+        self.jump_generation += 1;
+        self.renew_jump_stamp();
+    }
+
     /// Runs one block (or, on a miss, translates then runs it) starting at `self.rip`; a block that
     /// is not hot yet is not compiled, and runs in the interpreter instead (`step_cold_block`).
     ///
@@ -1859,6 +1943,12 @@ impl Cpu {
         self.chain_phys_bias = self.ram_base.wrapping_sub(tag);
         // What `helpers::left_jit_mode` compares the mode after a helper with.
         self.jit_code_tag = tag;
+        if core::mem::take(&mut self.returns_outdated)
+            && let Some(jit) = &self.jit
+        {
+            jit.shared.jump_targets.clear();
+        }
+        self.renew_jump_stamp();
         // `translate` needs `&mut Cpu`, hence the take. The Jit is put back before the block runs
         // because stores inside it reach `Cpu::code_written`, which needs `self.jit` to invalidate.
         let mut jit = self.jit.take().unwrap();
@@ -1950,6 +2040,8 @@ mod tests {
     use super::*;
     use crate::testkit::*;
 
+    /// What `Jit::link_cells` says of a cell nothing was linked in.
+    const EMPTY_CELL: (u32, u32) = (0, 0);
     // add rax, rcx; hlt
     const ADD_THEN_HLT: [u8; 4] = [0x48, 0x01, 0xc8, 0xf4];
     // mov ecx, 100; l: sub ecx, 1; jnz l; hlt
@@ -2237,7 +2329,7 @@ mod tests {
         // [mov, sub, jnz, hlt]: the jnz into the loop is a side exit, taken once a run
         assert_eq!(
             jit.link_cells(setup)[0],
-            (NO_BLOCK, 0),
+            EMPTY_CELL,
             "the body did not exist yet"
         );
         run_countdown_and_rewind(&mut harness);
@@ -2247,7 +2339,7 @@ mod tests {
         // The body, [sub, jnz, hlt], jumps back to its own start: it goes round inside its
         // function (`Gen::back_edge`), and leaves through the hlt, so no cell was ever used.
         let cells = jit.link_cells(body);
-        assert!(cells.iter().all(|&cell| cell == (NO_BLOCK, 0)), "{cells:?}");
+        assert!(cells.iter().all(|&cell| cell == EMPTY_CELL), "{cells:?}");
     }
 
     #[test]
@@ -2438,7 +2530,7 @@ mod tests {
         run_from(&mut harness, COLD);
         run_from(&mut harness, CODE_BASE);
         let jit = harness.cpu.jit.as_ref().unwrap();
-        jit.clear_jump_cache_for_tests();
+        jit.clear_jump_cache();
         run_from(&mut harness, CODE_BASE);
         let jit = harness.cpu.jit.as_ref().unwrap();
         assert!(jit.block_index(COLD).is_some());
@@ -2493,7 +2585,7 @@ mod tests {
         run_from(&mut harness, COLD);
         run_from(&mut harness, CODE_BASE);
         let jit = harness.cpu.jit.as_ref().unwrap();
-        jit.clear_jump_cache_for_tests();
+        jit.clear_jump_cache();
         run_from(&mut harness, CODE_BASE);
         let jit = harness.cpu.jit.as_ref().unwrap();
         let loop_block = jit.block_index(CODE_BASE).unwrap();
@@ -2533,7 +2625,7 @@ mod tests {
         run_from(&mut harness, COLD);
         run_from(&mut harness, RECENT);
         let jit = harness.cpu.jit.as_ref().unwrap();
-        jit.clear_jump_cache_for_tests();
+        jit.clear_jump_cache();
         run_from(&mut harness, CODE_BASE);
         let jit = harness.cpu.jit.as_ref().unwrap();
         let loop_block = jit.block_index(CODE_BASE).unwrap();

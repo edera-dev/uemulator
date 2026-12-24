@@ -298,7 +298,11 @@ mod diff_coverage;
 #[cfg(all(
     test,
     feature = "jit",
-    any(target_arch = "aarch64", target_arch = "x86_64")
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "wasm32"
+    )
 ))]
 mod diff_cross_page;
 #[cfg(test)]
