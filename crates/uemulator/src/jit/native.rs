@@ -3354,6 +3354,35 @@ mod tests {
         assert_eq!(cpu.xmm[0], rounds as u128);
     }
 
+    /// The way from a loop's first copy into the second asks for the deadline like a link: going on
+    /// without would take an interrupt a round late.
+    #[test]
+    fn a_vector_loop_stops_in_the_round_that_meets_an_event() {
+        // mov ecx, 0x7fffffff; 1: paddd xmm0, xmm1; sub ecx, 1; jnz 1b; hlt
+        const LOOP: [u8; 15] = [
+            0xb9, 0xff, 0xff, 0xff, 0x7f, 0x66, 0x0f, 0xfe, 0xc1, 0x83, 0xe9, 0x01, 0x75, 0xf7,
+            0xf4,
+        ];
+        const ROUND_INSNS: u64 = 3;
+        const CR4_OSFXSR: u64 = 1 << 9;
+        let _guard = serialize_jit_tests();
+        let mut cpu = cpu_running(&LOOP);
+        cpu.cr4 |= CR4_OSFXSR;
+        cpu.jit = Some(Box::new(new_jit()));
+        warm_up_loop(&mut cpu);
+        for until_event in 1..=4 * ROUND_INSNS {
+            cpu.next_event = cpu.icount + until_event;
+            while cpu.icount < cpu.next_event {
+                step_once(&mut cpu);
+            }
+            assert!(
+                cpu.icount < cpu.next_event + ROUND_INSNS,
+                "{until_event} instructions before the event, {} after",
+                cpu.icount - cpu.next_event
+            );
+        }
+    }
+
     /// Runs the countdown loop a few iterations, so its blocks exist and chain into each other,
     /// and stops mid-loop.
     fn warm_up_loop(cpu: &mut Cpu) {
