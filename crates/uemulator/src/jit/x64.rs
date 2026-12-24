@@ -231,6 +231,8 @@ const MANDATORY_PREFIX_F2: u8 = 0xf2;
 const OPCODE_MOVD_XMM: u8 = 0x6e;
 /// `f3 0f 7e`: movq xmm, xmm/m64 (the high quadword cleared).
 const OPCODE_MOVQ_XMM_LOAD: u8 = 0x7e;
+const OPCODE_MOVQ_XMM_STORE: u8 = 0xd6;
+const OPCODE_MOVHPD_STORE: u8 = 0x17;
 const OPERAND_SIZE_PREFIX: u8 = 0x66;
 /// Bytes of a `literal16` constant, which is placed at a multiple of its size: a legacy-SSE
 /// memory operand such as pshufb's faults unless 16-byte aligned.
@@ -321,11 +323,6 @@ pub const VEX_INSERTI128: VexOp = VexOp {
     prefix: VexPrefix::Operand,
     w: false,
     opcode: 0x38,
-};
-/// `vextracti128 xmm1/m128, ymm2, imm8` (AVX2): ModRM.reg is the ymm source.
-pub const VEX_EXTRACTI128: VexOp = VexOp {
-    opcode: 0x39,
-    ..VEX_INSERTI128
 };
 /// `vpmovmskb r32, ymm` (AVX2): the sign bit of each of the 32 bytes.
 pub const VEX_PMOVMSKB: VexOp = VexOp::sse2(0xd7);
@@ -463,7 +460,7 @@ impl Mem {
     }
 }
 
-pub fn mem(base: u8, disp: i32) -> Mem {
+pub const fn mem(base: u8, disp: i32) -> Mem {
     Mem {
         base,
         index: None,
@@ -679,6 +676,21 @@ impl Asm {
 
     pub fn bind(&mut self, label: Label) {
         self.labels[label.0] = Some(self.code.len());
+    }
+
+    /// The byte offset `label` is bound to.
+    pub fn label_offset(&self, label: Label) -> Option<u32> {
+        self.labels[label.0].map(|offset| offset as u32)
+    }
+
+    /// The byte offset of the last branch to `label` so far, if any.
+    #[cfg(test)]
+    pub fn last_branch_to(&self, label: Label) -> Option<usize> {
+        let branches = self.fixups.iter().rev();
+        branches
+            .filter(|&&(_, target)| target == label.0)
+            .map(|&(at, _)| at)
+            .next()
     }
 
     /// Places the constants not yet placed (`literal16`) after the code, then patches every label
@@ -1068,56 +1080,35 @@ impl Asm {
         self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
     }
 
-    /// A legacy SSE instruction `d = d op s` between xmm registers in the guest's own encoding:
-    /// its mandatory prefix (66, f2, f3) if any, the map after `0f` (none, 38 or 3a, as the
-    /// `Insn::op` map number 1, 2 or 3), the opcode and the immediate if it has one. For forms
-    /// whose host instruction is exactly the guest's; the caller must know the host has it.
-    pub fn sse_guest_rr(
-        &mut self,
-        prefix: Option<u8>,
-        map: u8,
-        opcode: u8,
-        d: u8,
-        s: u8,
-        imm: Option<u8>,
-    ) {
-        const MAP_0F38: u8 = 2;
-        const MAP_0F3A: u8 = 3;
-        if let Some(prefix) = prefix {
-            self.code.push(prefix);
-        }
-        self.rex(false, d, 0, s, false);
-        self.code.push(TWO_BYTE_OPCODE);
-        match map {
-            MAP_0F38 => self.code.push(THREE_BYTE_OPCODE_38),
-            MAP_0F3A => self.code.push(THREE_BYTE_OPCODE_3A),
-            _ => {}
-        }
-        self.code.push(opcode);
+    /// The legacy SSE encoding of `op` between xmm registers, `d = d op s`, or `d = op s` for an
+    /// instruction of one operand. An imm8 is the caller's to push, and to know that the host has
+    /// the instruction.
+    pub fn legacy_rr(&mut self, op: VexOp, d: u8, s: u8) {
+        self.legacy_opcode(op, d, 0, s);
         self.code.push(MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7));
-        if let Some(imm) = imm {
-            self.code.push(imm);
-        }
     }
 
-    /// `66 0f 3a opcode /r ib` between xmm registers (pclmulqdq, aeskeygenassist).
-    pub fn xmm_op3a(&mut self, opcode: u8, d: u8, s: u8, imm: u8) {
-        self.code.push(OPERAND_SIZE_PREFIX);
-        self.rex(false, d, 0, s, false);
-        self.code
-            .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_3A, opcode]);
-        self.code
-            .extend_from_slice(&[MOD_REGISTER << 6 | (d & 7) << 3 | (s & 7), imm]);
-    }
-
-    /// `xmm_op3a` with a memory source (insertps, which reads an m32).
-    pub fn xmm_op3a_mem(&mut self, opcode: u8, d: u8, m: Mem, imm: u8) {
-        self.code.push(OPERAND_SIZE_PREFIX);
-        self.rex(false, d, m.index.map_or(0, |i| i.0), m.base, false);
-        self.code
-            .extend_from_slice(&[TWO_BYTE_OPCODE, THREE_BYTE_OPCODE_3A, opcode]);
+    /// `legacy_rr` with the source in memory.
+    pub fn legacy_rm(&mut self, op: VexOp, d: u8, m: Mem) {
+        self.legacy_opcode(op, d, m.index.map_or(0, |i| i.0), m.base);
         self.modrm_mem(d, m);
-        self.code.push(imm);
+    }
+
+    fn legacy_opcode(&mut self, op: VexOp, reg: u8, index: u8, base: u8) {
+        self.code.extend(match op.prefix {
+            VexPrefix::None => None,
+            VexPrefix::Operand => Some(OPERAND_SIZE_PREFIX),
+            VexPrefix::RepeatF3 => Some(MANDATORY_PREFIX_F3),
+            VexPrefix::RepeatF2 => Some(MANDATORY_PREFIX_F2),
+        });
+        self.rex(op.w, reg, index, base, false);
+        self.code.push(TWO_BYTE_OPCODE);
+        self.code.extend(match op.map {
+            VexMap::Map0F => None,
+            VexMap::Map0F38 => Some(THREE_BYTE_OPCODE_38),
+            VexMap::Map0F3A => Some(THREE_BYTE_OPCODE_3A),
+        });
+        self.code.push(op.opcode);
     }
 
     /// `xmm_op38` with a memory source (pmovzx/pmovsx, which read only what they widen).
@@ -1233,6 +1224,15 @@ impl Asm {
         self.code.extend_from_slice(&[TWO_BYTE_OPCODE, opcode]);
         self.code
             .push(MOD_REGISTER << 6 | (reg & 7) << 3 | (rm & 7));
+    }
+
+    /// `float_op` or `float_convert` (`wide` as there) with a memory source, which a packed
+    /// instruction needs aligned to 16 bytes.
+    pub fn float_op_mem(&mut self, shape: FloatShape, opcode: u8, wide: bool, reg: u8, m: Mem) {
+        if let Some(prefix) = shape.prefix() {
+            self.code.push(prefix);
+        }
+        self.op_rm(false, wide, false, &[TWO_BYTE_OPCODE, opcode], reg, m);
     }
 
     /// `movd r32, xmm`: the low dword of `x`, zero-extended into `r`.
@@ -1421,6 +1421,26 @@ impl Asm {
     /// `movq xmm, m64`: the quadword zero-extended to the whole register.
     pub fn movq_xmm_mem(&mut self, x: u8, m: Mem) {
         self.sse_rm(MANDATORY_PREFIX_F3, OPCODE_MOVQ_XMM_LOAD, x, m);
+    }
+
+    /// `movq xmm, xmm`: the low quadword, zero-extended.
+    pub fn movq_xmm_xmm(&mut self, d: u8, s: u8) {
+        self.sse_rr(MANDATORY_PREFIX_F3, OPCODE_MOVQ_XMM_LOAD, d, s);
+    }
+
+    /// `movd m32, xmm`: the low dword.
+    pub fn movd_mem_xmm(&mut self, m: Mem, x: u8) {
+        self.sse_rm(OPERAND_SIZE_PREFIX, OPCODE_MOVD_FROM_XMM, x, m);
+    }
+
+    /// `movq m64, xmm`: the low quadword.
+    pub fn movq_mem_xmm(&mut self, m: Mem, x: u8) {
+        self.sse_rm(OPERAND_SIZE_PREFIX, OPCODE_MOVQ_XMM_STORE, x, m);
+    }
+
+    /// `movhpd m64, xmm`: the high quadword.
+    pub fn movhpd_mem_xmm(&mut self, m: Mem, x: u8) {
+        self.sse_rm(OPERAND_SIZE_PREFIX, OPCODE_MOVHPD_STORE, x, m);
     }
 
     /// The mandatory prefix comes before REX.
@@ -1887,6 +1907,41 @@ impl Asm {
     pub fn cmp_m8_imm(&mut self, m: Mem, v: u8) {
         self.op_rm(false, false, false, &[0x80], CMP, m);
         self.code.push(v);
+    }
+
+    pub fn and_m8_imm(&mut self, m: Mem, v: u8) {
+        self.op_rm(false, false, false, &[0x80], AND, m);
+        self.code.push(v);
+    }
+
+    /// `mov m8, imm8`.
+    pub fn st_imm8(&mut self, m: Mem, v: u8) {
+        self.op_rm(false, false, false, &[0xc6], 0, m);
+        self.code.push(v);
+    }
+
+    /// `lahf; mov [base + disp], ah`: SF, ZF, AF, PF and CF in their EFLAGS places, bit 1 set.
+    /// Leaves the flags alone; clobbers ah.
+    pub fn store_flags_byte(&mut self, m: Mem) {
+        const LAHF: u8 = 0x9f;
+        self.code.push(LAHF);
+        self.move_ah(0x88, m);
+    }
+
+    /// The host flags from what `store_flags_byte` left at `m`, with OF clear. Clobbers ah.
+    pub fn load_flags_byte(&mut self, m: Mem) {
+        const SAHF: u8 = 0x9e;
+        self.move_ah(0x8a, m);
+        // OF, which `sahf` leaves as it is.
+        self.test_rr(RAX, RAX, false);
+        self.code.push(SAHF);
+    }
+
+    fn move_ah(&mut self, opcode: u8, m: Mem) {
+        /// ModRM.reg of ah, which a REX prefix would turn into spl.
+        const AH: u8 = 4;
+        debug_assert!(m.base < 8 && m.index.is_none());
+        self.op_rm(false, false, false, &[opcode], AH, m);
     }
 
     /// Byte register `r` is set to 1 if condition `cc` holds, else 0; the rest of the register is
@@ -5443,6 +5498,10 @@ fn float_forms_match_the_assembler() {
         ("divsd xmm2, xmm1", |a| { a.float_op(FloatShape::ScalarDouble, OPCODE_FLOAT_DIVIDE, 2, 1); }, &[0xf2, 0x0f, 0x5e, 0xd1]),
         ("minps xmm2, xmm1", |a| { a.float_op(FloatShape::PackedSingle, OPCODE_FLOAT_MINIMUM, 2, 1); }, &[0x0f, 0x5d, 0xd1]),
         ("maxpd xmm2, xmm1", |a| { a.float_op(FloatShape::PackedDouble, OPCODE_FLOAT_MAXIMUM, 2, 1); }, &[0x66, 0x0f, 0x5f, 0xd1]),
+        ("movq xmm12, xmm3", |a| { a.movq_xmm_xmm(12, 3); }, &[0xf3, 0x44, 0x0f, 0x7e, 0xe3]),
+        ("movd [rdx+rdi], xmm9", |a| { a.movd_mem_xmm(mem_idx(RDX, RDI, 0, 0), 9); }, &[0x66, 0x44, 0x0f, 0x7e, 0x0c, 0x3a]),
+        ("movq [rdx+rdi], xmm9", |a| { a.movq_mem_xmm(mem_idx(RDX, RDI, 0, 0), 9); }, &[0x66, 0x44, 0x0f, 0xd6, 0x0c, 0x3a]),
+        ("movhpd [rdx+rdi], xmm9", |a| { a.movhpd_mem_xmm(mem_idx(RDX, RDI, 0, 0), 9); }, &[0x66, 0x44, 0x0f, 0x17, 0x0c, 0x3a]),
         ("movss xmm4, xmm2", |a| { a.float_op(FloatShape::ScalarSingle, OPCODE_FLOAT_MOVE_LOW, 4, 2); }, &[0xf3, 0x0f, 0x10, 0xe2]),
         ("movsd xmm4, xmm2", |a| { a.float_op(FloatShape::ScalarDouble, OPCODE_FLOAT_MOVE_LOW, 4, 2); }, &[0xf2, 0x0f, 0x10, 0xe2]),
         ("vfmadd231ps xmm2, xmm4, xmm1", |a| { a.fma231(OPCODE38_FMADD231_PACKED, false, false, 2, 4, 1); }, &[0xc4, 0xe2, 0x59, 0xb8, 0xd1]),
@@ -5493,8 +5552,6 @@ fn float_forms_match_the_assembler() {
             ("vpshufb ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(OPCODE38_PSHUFB), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0x00, 0xc1]),
             ("vinserti128 ymm0, ymm9, xmm12, 1", |a| { a.vex_rri(VEX_INSERTI128, true, 0, 9, 12, 1); }, &[0xc4, 0xc3, 0x35, 0x38, 0xc4, 0x01]),
             ("vinserti128 ymm1, ymm1, xmmword ptr [rdx + rdi + 16], 1", |a| { a.vex_rmi(VEX_INSERTI128, true, 1, 1, mem_idx(RDX, RDI, 0, 16), 1); }, &[0xc4, 0xe3, 0x75, 0x38, 0x4c, 0x3a, 0x10, 0x01]),
-            ("vextracti128 xmm1, ymm0, 1", |a| { a.vex_rri(VEX_EXTRACTI128, true, 0, 0, 1, 1); }, &[0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0x01]),
-            ("vextracti128 xmmword ptr [rbx + 0x100], ymm0, 1", |a| { a.vex_rmi(VEX_EXTRACTI128, true, 0, 0, mem(RBX, 0x100), 1); }, &[0xc4, 0xe3, 0x7d, 0x39, 0x83, 0x00, 0x01, 0x00, 0x00, 0x01]),
             ("vmovdqu ymm1, ymmword ptr [rdx + rdi]", |a| { a.vex_rm(VEX_MOVDQU_LOAD, true, 1, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0xc5, 0xfe, 0x6f, 0x0c, 0x3a]),
             ("vmovdqu ymmword ptr [rsp + 0x48], ymm2", |a| { a.vex_rm(VEX_MOVDQU_STORE, true, 2, 0, mem(RSP, 0x48)); }, &[0xc5, 0xfe, 0x7f, 0x54, 0x24, 0x48]),
             ("vmovdqu ymm0, ymmword ptr [r8 + r9 + 32]", |a| { a.vex_rm(VEX_MOVDQU_LOAD, true, 0, 0, mem_idx(R8, R9, 0, 32)); }, &[0xc4, 0x81, 0x7e, 0x6f, 0x44, 0x08, 0x20]),
@@ -5583,10 +5640,10 @@ fn crypto_forms_match_the_assembler() {
         ("aesdec xmm10, xmm1", |a| { a.xmm_op38(AESDEC_OPCODE, 10, 1); }, &[0x66, 0x44, 0x0f, 0x38, 0xde, 0xd1]),
         ("aesdeclast xmm0, xmm15", |a| { a.xmm_op38(AESDECLAST_OPCODE, 0, 15); }, &[0x66, 0x41, 0x0f, 0x38, 0xdf, 0xc7]),
         ("aesimc xmm0, xmm6", |a| { a.xmm_op38(OPCODE38_AESIMC, 0, 6); }, &[0x66, 0x0f, 0x38, 0xdb, 0xc6]),
-        ("aeskeygenassist xmm0, xmm1, 0x36", |a| { a.xmm_op3a(OPCODE3A_AESKEYGENASSIST, 0, 1, 0x36); }, &[0x66, 0x0f, 0x3a, 0xdf, 0xc1, 0x36]),
-        ("aeskeygenassist xmm0, xmm12, 0", |a| { a.xmm_op3a(OPCODE3A_AESKEYGENASSIST, 0, 12, 0); }, &[0x66, 0x41, 0x0f, 0x3a, 0xdf, 0xc4, 0x00]),
-        ("pclmulqdq xmm0, xmm1, 0x11", |a| { a.xmm_op3a(OPCODE3A_PCLMULQDQ, 0, 1, 0x11); }, &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x11]),
-        ("pclmulqdq xmm0, xmm11, 0x10", |a| { a.xmm_op3a(OPCODE3A_PCLMULQDQ, 0, 11, 0x10); }, &[0x66, 0x41, 0x0f, 0x3a, 0x44, 0xc3, 0x10]),
+        ("aeskeygenassist xmm0, xmm1, 0x36", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_AESKEYGENASSIST), 0, 1); a.code.push(0x36); }, &[0x66, 0x0f, 0x3a, 0xdf, 0xc1, 0x36]),
+        ("aeskeygenassist xmm0, xmm12, 0", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_AESKEYGENASSIST), 0, 12); a.code.push(0); }, &[0x66, 0x41, 0x0f, 0x3a, 0xdf, 0xc4, 0x00]),
+        ("pclmulqdq xmm0, xmm1, 0x11", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_PCLMULQDQ), 0, 1); a.code.push(0x11); }, &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x11]),
+        ("pclmulqdq xmm0, xmm11, 0x10", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_PCLMULQDQ), 0, 11); a.code.push(0x10); }, &[0x66, 0x41, 0x0f, 0x3a, 0x44, 0xc3, 0x10]),
         ("vaesenc ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(AESENC_OPCODE), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdc, 0xc1]),
         ("vaesdeclast ymm0, ymm0, ymm1", |a| { a.vex_rr(VexOp::map38(AESDECLAST_OPCODE), true, 0, 0, 1); }, &[0xc4, 0xe2, 0x7d, 0xdf, 0xc1]),
         ("vpclmulqdq ymm0, ymm0, ymm1, 0x01", |a| { a.vex_rri(VexOp::map3a(OPCODE3A_PCLMULQDQ), true, 0, 0, 1, 0x01); }, &[0xc4, 0xe3, 0x7d, 0x44, 0xc1, 0x01]),
@@ -5614,8 +5671,8 @@ fn element_forms_match_the_assembler() {
         ("pmovsxdq xmm10, xmm1", |a| { a.xmm_op38(0x25, 10, 1); }, &[0x66, 0x44, 0x0f, 0x38, 0x25, 0xd1]),
         ("pmovzxbq xmm0, word ptr [rdx+rdi]", |a| { a.xmm_op38_mem(0x32, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0x66, 0x0f, 0x38, 0x32, 0x04, 0x3a]),
         ("pmovsxwd xmm0, qword ptr [rdx+rdi+8]", |a| { a.xmm_op38_mem(0x23, 0, mem_idx(RDX, RDI, 0, 8)); }, &[0x66, 0x0f, 0x38, 0x23, 0x44, 0x3a, 0x08]),
-        ("insertps xmm9, dword ptr [rax+rcx], 0x5a", |a| { a.xmm_op3a_mem(OPCODE3A_INSERTPS, 9, mem_idx(RAX, RCX, 0, 0), 0x5a); }, &[0x66, 0x44, 0x0f, 0x3a, 0x21, 0x0c, 0x08, 0x5a]),
-        ("insertps xmm0, xmm9, 0x9d", |a| { a.xmm_op3a(OPCODE3A_INSERTPS, 0, 9, 0x9d); }, &[0x66, 0x41, 0x0f, 0x3a, 0x21, 0xc1, 0x9d]),
+        ("insertps xmm9, dword ptr [rax+rcx], 0x5a", |a| { a.legacy_rm(VexOp::map3a(OPCODE3A_INSERTPS), 9, mem_idx(RAX, RCX, 0, 0)); a.code.push(0x5a); }, &[0x66, 0x44, 0x0f, 0x3a, 0x21, 0x0c, 0x08, 0x5a]),
+        ("insertps xmm0, xmm9, 0x9d", |a| { a.legacy_rr(VexOp::map3a(OPCODE3A_INSERTPS), 0, 9); a.code.push(0x9d); }, &[0x66, 0x41, 0x0f, 0x3a, 0x21, 0xc1, 0x9d]),
         ("vpternlogd xmm0, xmm9, xmm1, 0x96", |a| { a.ternary_logic(0, 9, 1, 0x96); }, &[0x62, 0xf3, 0x35, 0x08, 0x25, 0xc1, 0x96]),
         ("vpternlogd xmm10, xmm1, xmm15, 0xe8", |a| { a.ternary_logic(10, 1, 15, 0xe8); }, &[0x62, 0x53, 0x75, 0x08, 0x25, 0xd7, 0xe8]),
         ("vpbroadcastd ymm1, dword ptr [rdx+rdi]", |a| { a.vex_rm(VEX_PBROADCASTD, true, 1, 0, mem_idx(RDX, RDI, 0, 0)); }, &[0xc4, 0xe2, 0x7d, 0x58, 0x0c, 0x3a]),

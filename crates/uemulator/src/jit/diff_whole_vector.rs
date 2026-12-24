@@ -304,6 +304,56 @@ fn every_form_is_lowered_without_the_interpreter() {
     );
 }
 
+/// Random states and message words through sha256rnds2, sha256msg1 and sha256msg2, with the
+/// destination, the source and xmm0 the same register in every way, and a source in memory.
+#[test]
+fn sha256_on_random_words_matches_the_interpreter() {
+    const REGISTERS: [(u8, u8); 7] = [(1, 2), (2, 1), (0, 3), (4, 0), (5, 5), (0, 0), (9, 14)];
+    const MEMORY: u8 = 3;
+    const RBX_MEMORY_MODRM: u8 = 3;
+    const ROUNDS: u64 = 40;
+    let mut code = Vec::new();
+    for opcode in [0xcb, 0xcc, 0xcd] {
+        for (reg, rm) in REGISTERS {
+            code.extend(register_form(false, Some(MAP_0F38), opcode, reg, rm, None));
+        }
+        // xmm3, [rbx]
+        code.extend([0x0f, MAP_0F38, opcode, MEMORY << 3 | RBX_MEMORY_MODRM]);
+    }
+    let code = with_hlt(code);
+    for seed in 1..=ROUNDS {
+        check_with(&code, |harness| {
+            sse_setup(harness);
+            let mut random = Rng(seed);
+            for xmm in harness.cpu.xmm.iter_mut() {
+                *xmm = (random.next() as u128) << 64 | random.next() as u128;
+            }
+        });
+    }
+}
+
+/// The x86-64 generator keeps the last SHA-256 state in the frame while nothing writes its two
+/// registers. Two ways into the same code, each with another state kept.
+#[test]
+fn sha256_rounds_count_on_no_state_another_path_kept() {
+    // mov ecx, 9; 1: sha256rnds2 xmm1, xmm2; sha256rnds2 xmm2, xmm1; sub ecx, 1; jz 2f
+    // test cl, 1; jnz 1b; sha256rnds2 xmm3, xmm4; test ecx, ecx; jnz 1b; 2: hlt
+    const TWO_WAYS_BACK: &[u8] = &[
+        0xb9, 0x09, 0x00, 0x00, 0x00, 0x0f, 0x38, 0xcb, 0xca, 0x0f, 0x38, 0xcb, 0xd1, 0x83, 0xe9,
+        0x01, 0x74, 0x0d, 0xf6, 0xc1, 0x01, 0x75, 0xee, 0x0f, 0x38, 0xcb, 0xdc, 0x85, 0xc9, 0x75,
+        0xe6, HLT,
+    ];
+    // mov ecx, 9; 1: test cl, 1; jz 2f; sha256rnds2 xmm3, xmm4; 2: sha256rnds2 xmm4, xmm3
+    // sha256rnds2 xmm1, xmm2; sub ecx, 1; jnz 1b; hlt
+    const SKIPPED: &[u8] = &[
+        0xb9, 0x09, 0x00, 0x00, 0x00, 0xf6, 0xc1, 0x01, 0x74, 0x04, 0x0f, 0x38, 0xcb, 0xdc, 0x0f,
+        0x38, 0xcb, 0xe3, 0x0f, 0x38, 0xcb, 0xca, 0x83, 0xe9, 0x01, 0x75, 0xea, HLT,
+    ];
+    for code in [TWO_WAYS_BACK, SKIPPED] {
+        check_with(code, sse_setup);
+    }
+}
+
 #[test]
 fn sha256_block_loop_matches_the_interpreter() {
     // The SHA-256 compression loop of `uemulator-crypto` (Intel's SHA extensions white paper

@@ -10,8 +10,9 @@
 //! interpreter mid-block (a slow path, which must reload the cache). Every sequence must leave
 //! the JIT's state equal to the interpreter's.
 use super::diff_evex::warmed;
-use super::diff_float::{Operands, fill};
+use super::diff_float::{Operands, fill, host_compares_flag_denormals_beside_nans};
 use super::diff_tests::{HOT_RAM, Rng, difference_in, run_serialized};
+use crate::cpu::flags::{HOST_COMPARE_LESS_BIT, LazyFlagsOp};
 
 const SEQUENCES: u64 = 400;
 const LONGEST: u64 = 40;
@@ -152,6 +153,19 @@ enum Rm {
     Memory(u8),
 }
 
+/// A compare's predicate below `predicates`, without the ordered and unordered ones (3 and 7, and
+/// 0x13 and 0x17) on a host that sets the wrong flags for them: a whole sequence's flags are
+/// compared, so no allowance for one instruction can be made afterwards.
+fn compare_predicate(rng: &mut Rng, predicates: u64) -> u8 {
+    const ORDERED_OR_NOT: u8 = 3;
+    let predicate = rng.below(predicates) as u8;
+    if predicate & ORDERED_OR_NOT == ORDERED_OR_NOT && host_compares_flag_denormals_beside_nans() {
+        predicate & !ORDERED_OR_NOT
+    } else {
+        predicate
+    }
+}
+
 fn instruction(rng: &mut Rng) -> Vec<u8> {
     let reg = rng.below(16) as u8;
     let other = rng.below(16) as u8;
@@ -180,7 +194,13 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
         11 => legacy(Some(0xf3), &[0x5c], reg, register, None), // subss
         12 => legacy(Some(0xf2), &[0x5f], reg, register, None), // maxsd
         13 => legacy(None, &[0x51], reg, register, None), // sqrtps
-        14 => legacy(None, &[0xc2], reg, register, Some(rng.below(8) as u8)), // cmpps
+        14 => legacy(
+            None,
+            &[0xc2],
+            reg,
+            register,
+            Some(compare_predicate(rng, 8)),
+        ), // cmpps
         15 => legacy(None, &[0x5b], reg, register, None), // cvtdq2ps
         16 => legacy(None, &[0x5a], reg, register, None), // cvtps2pd
         17 => legacy(Some(0xf3), &[0x5b], reg, register, None), // cvttps2dq
@@ -315,7 +335,7 @@ fn instruction(rng: &mut Rng) -> Vec<u8> {
             pp: 0,
             reg: low,
             zeroing: false,
-            imm: Some(rng.below(32) as u8),
+            imm: Some(compare_predicate(rng, 32)),
             ..evex_operands(rng, 1, false, 2, 0xc2)
         }), // vcmpps k, zmm, zmm/m512
         67 => evex(Evex {
@@ -772,6 +792,123 @@ fn a_fault_in_a_vector_loop_has_its_registers_in_cpu() {
     ));
     if let Some(difference) = difference_in(&result, HOT_RAM) {
         panic!("{difference}");
+    }
+}
+
+/// A page translation outlives the `add` to its base register, for addresses that much lower. The
+/// loop's later rounds make one more each and must not take a slot of the frame for the one it
+/// held a round before, which from the third round on it does not.
+#[test]
+fn a_vector_loop_counts_on_no_translation_of_the_round_before() {
+    const RBX: usize = 3;
+    // mov ecx, 6; 1: paddd xmm1, xmm2; add rax, [rbx - 16]; xor rdx, [rbx - 8]; add rax, [rbx];
+    // xor rdx, [rbx + 8]; add rbx, 16; sub ecx, 1; jnz 1b; hlt
+    let code = [
+        0xb9, 0x06, 0x00, 0x00, 0x00, 0x66, 0x0f, 0xfe, 0xca, 0x48, 0x03, 0x43, 0xf0, 0x48, 0x33,
+        0x53, 0xf8, 0x48, 0x03, 0x03, 0x48, 0x33, 0x53, 0x08, 0x48, 0x83, 0xc3, 0x10, 0x83, 0xe9,
+        0x01, 0x75, 0xe4, HLT,
+    ];
+    let result = run_serialized(&warmed(&code), |harness| {
+        fill(harness, Operands::Ordinary, false, 1, MXCSR_RESET);
+        harness.cpu.gpr[RBX] += 16;
+    });
+    assert_eq!(result.interpreter_stop, crate::testkit::Stop::Halted);
+    if let Some(difference) = difference_in(&result, HOT_RAM) {
+        panic!("{difference}");
+    }
+}
+
+/// Two branches back to the start leave different flag records for the first instruction of the
+/// next round, which reads the flags. The first branch is on parity, so that both are taken in
+/// turns: `dec edx` stays a known record up to there, and its carry is the low bit of what a
+/// `cmp` keeps its operand in.
+#[test]
+fn a_vector_loop_counts_on_no_flag_record_of_the_round_before() {
+    const RCX: usize = 1;
+    const RSI: usize = 6;
+    const RDI: usize = 7;
+    const ROUNDS: u64 = 12;
+    /// Added again and again, these carry and overflow in some rounds and not in others.
+    const ADDENDS: [(usize, u64); 2] = [(RSI, 0x6d2b_79f5), (RDI, 0x9e37_79b9)];
+    const READERS: [(&str, &[u8]); 5] = [
+        ("adc eax, eax", &[0x11, 0xc0]),
+        ("inc eax; adc eax, eax", &[0xff, 0xc0, 0x11, 0xc0]),
+        ("setb al; shl eax, 1", &[0x0f, 0x92, 0xc0, 0xd1, 0xe0]),
+        ("cmovb eax, ecx", &[0x0f, 0x42, 0xc1]),
+        ("lahf; add eax, eax", &[0x9f, 0x01, 0xc0]),
+    ];
+    const RECORDS: [(&str, &[u8]); 7] = [
+        ("test cl, 1", &[0xf6, 0xc1, 0x01]),
+        ("cmp ecx, 7", &[0x83, 0xf9, 0x07]),
+        ("cmp cl, 50", &[0x80, 0xf9, 0x32]),
+        ("sub dl, cl", &[0x28, 0xca]),
+        ("dec edx", &[0xff, 0xca]),
+        // The chain's carries are in the frame, not in `Cpu`, until something stores them.
+        (
+            "adcx edx, edi; adox edx, esi",
+            &[0x66, 0x0f, 0x38, 0xf6, 0xd7, 0xf3, 0x0f, 0x38, 0xf6, 0xd6],
+        ),
+        (
+            "add edx, edi; adox edx, esi",
+            &[0x01, 0xfa, 0xf3, 0x0f, 0x38, 0xf6, 0xd6],
+        ),
+    ];
+    const PADDD_XMM1_XMM2: [u8; 4] = [0x66, 0x0f, 0xfe, 0xca];
+    const SUB_ECX_1: [u8; 3] = [0x83, 0xe9, 0x01];
+    const JZ: u8 = 0x74;
+    const JNZ: u8 = 0x75;
+    const JP: u8 = 0x7a;
+    for (reader, reader_code) in READERS {
+        for (first, first_code) in RECORDS {
+            for (second, second_code) in RECORDS {
+                // 1: reader; paddd xmm1, xmm2; sub ecx, 1; jz 2f; first; jp 1b; second; jnz 1b
+                // 2: hlt
+                let mut code = [reader_code, &PADDD_XMM1_XMM2, &SUB_ECX_1].concat();
+                let branches = first_code.len() + second_code.len() + 4;
+                code.extend([JZ, branches as u8]);
+                for (record, branch) in [(first_code, JP), (second_code, JNZ)] {
+                    code.extend(record);
+                    code.extend([branch, (code.len() as u8 + 2).wrapping_neg()]);
+                }
+                code.push(HLT);
+                let result = run_serialized(&code, |harness| {
+                    fill(harness, Operands::Ordinary, false, 1, MXCSR_RESET);
+                    harness.cpu.gpr[RCX] = ROUNDS;
+                    for (register, value) in ADDENDS {
+                        harness.cpu.gpr[register] = value;
+                    }
+                });
+                assert_eq!(result.interpreter_stop, crate::testkit::Stop::Halted);
+                if let Some(difference) = difference_in(&result, HOT_RAM) {
+                    panic!("{reader} after {first} or {second}: {difference}");
+                }
+            }
+        }
+    }
+}
+
+/// An `inc` that keeps the carry of a record only Rust reads (`SlowKind::KeepCarry`), here one a
+/// snapshot brought from an aarch64 host, asks for it with the lanes in their slots.
+#[test]
+fn an_inc_that_asks_for_the_carry_keeps_the_lanes() {
+    // paddd xmm1, xmm2; pxor xmm3, xmm3; inc eax; paddd xmm1, xmm3; paddd xmm2, xmm1
+    // adc edx, edx; hlt
+    let code = [
+        0x66, 0x0f, 0xfe, 0xca, 0x66, 0x0f, 0xef, 0xdb, 0xff, 0xc0, 0x66, 0x0f, 0xfe, 0xcb, 0x66,
+        0x0f, 0xfe, 0xd1, 0x11, 0xd2, HLT,
+    ];
+    for less in [0, 1] {
+        let result = run_serialized(&code, |harness| {
+            fill(harness, Operands::Ordinary, false, 1, MXCSR_RESET);
+            let compared = less << HOST_COMPARE_LESS_BIT;
+            harness
+                .cpu
+                .set_lazy_flags(LazyFlagsOp::HostCompare, 8, compared, 0, 0);
+        });
+        assert_eq!(result.interpreter_stop, crate::testkit::Stop::Halted);
+        if let Some(difference) = difference_in(&result, HOT_RAM) {
+            panic!("less {less}: {difference}");
+        }
     }
 }
 

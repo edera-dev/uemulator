@@ -55,23 +55,18 @@ pub(crate) struct Shuffle {
 const SHUFFLE_SOURCE_BYTES: u8 = 2 * SHUFFLE_SECOND;
 
 // The aarch64 backend's `tbl` needs none of these: an index past the table reads zero, and
-// loading both sources costs nothing extra there. The x86-64 and wasm backends use them.
+// loading both sources costs nothing extra there. The x86-64 backend looks for one instruction per
+// table instead (`emit_x64/lane_operations.rs`). The wasm backend uses them.
 impl Shuffle {
     /// Whether table `lane` reads only its first source (so a backend may load just that one).
-    #[cfg_attr(
-        not(any(target_arch = "x86_64", target_family = "wasm")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     pub fn first_only(&self, lane: usize) -> bool {
         self.tables[lane]
             .iter()
             .all(|&index| !(SHUFFLE_SECOND..SHUFFLE_SOURCE_BYTES).contains(&index))
     }
     /// Whether table `lane` reads only its second source.
-    #[cfg_attr(
-        not(any(target_arch = "x86_64", target_family = "wasm")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     pub fn second_only(&self, lane: usize) -> bool {
         self.tables[lane]
             .iter()
@@ -2286,10 +2281,12 @@ pub(crate) fn float_move_mask_form(insn: &Insn) -> Option<FloatMoveMaskForm> {
     })
 }
 
-/// Whether an instruction leaves every vector register alone, so a backend's vector register
-/// cache (`emit::VectorCache` and the x86-64 and wasm ones) may stay across it: the one-byte opcodes and the 0F general-register ones compilers put inside vector
-/// loops. Anything else that the cache does not see (fxrstor, xrstor, ldmxcsr-free helpers,
-/// the vector forms compiled without the cache) empties it.
+/// Whether an instruction leaves every vector register alone, so what a backend keeps of them
+/// (wasm's cache, aarch64's SHA-256 state) may stay across it: the one-byte opcodes and the 0F
+/// general-register ones compilers put inside vector loops. Anything else that the cache does not
+/// see (fxrstor, xrstor, ldmxcsr-free helpers, the vector forms compiled without the cache)
+/// empties it.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 pub(crate) fn leaves_vector_registers_alone(insn: &Insn) -> bool {
     const MAP_SHIFT: u32 = 8;
     const MAP_ONE_BYTE: u16 = 0;

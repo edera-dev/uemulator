@@ -48,7 +48,7 @@ pub(crate) struct LoadResult {
 }
 
 /// In test builds, that Rust code entered from a block runs with the host's own floating-point
-/// mode and not the one `arch_a64.rs`'s `arm_float_stub` sets for the guest. Every helper that is
+/// mode and not the one the backend's `arm_float_stub` sets for the guest. Every helper that is
 /// called disarmed asks, and `Cpu::step_block` after each run of blocks, so any test that runs
 /// generated code checks it.
 #[inline(always)]
@@ -60,6 +60,20 @@ pub(crate) fn check_host_float_mode(_cpu: &Cpu) {
         unsafe { core::arch::asm!("mrs {}, fpcr", out(reg) control, options(nomem, nostack)) };
         assert!(!_cpu.host_float_armed, "Rust runs while armed");
         assert_eq!(control, 0, "Rust runs with the guest's FPCR");
+    }
+    #[cfg(all(test, target_arch = "x86_64"))]
+    {
+        const EXCEPTION_FLAGS: u32 = 0x3f;
+        const RESET: u32 = 0x1f80;
+        let mut control = 0u32;
+        // SAFETY: writes the four bytes.
+        unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &raw mut control, options(nostack)) };
+        assert!(!_cpu.host_float_armed, "Rust runs while armed");
+        assert_eq!(
+            control & !EXCEPTION_FLAGS,
+            RESET,
+            "Rust runs with the guest's MXCSR"
+        );
     }
 }
 

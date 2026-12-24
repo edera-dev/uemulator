@@ -247,10 +247,9 @@ fn is_double(name: &str) -> bool {
 }
 
 /// `diff_tests::run_serialized`, first on the blocks for unmasked exceptions where the backend has
-/// others for masked ones (`Cpu::code_tag`): with FEAT_AFP the checked lowerings that
-/// everyone else runs would go untested here. Returns that run if it went wrong.
+/// others for masked ones (`Cpu::code_tag`): the checked lowerings would go untested otherwise. Returns that run if it went wrong.
 fn run_serialized(code: &[u8], setup: impl Fn(&mut Harness)) -> Differential {
-    if super::host_has_afp() {
+    if super::host_float_is_exact() {
         let guarded = diff_tests::run_serialized(code, |harness| {
             setup(harness);
             harness.cpu.test_guarded_float = true;
@@ -262,6 +261,51 @@ fn run_serialized(code: &[u8], setup: impl Fn(&mut Harness)) -> Differential {
     diff_tests::run_serialized(code, setup)
 }
 
+/// Rosetta 2 raises the denormal flag for a denormal beside a NaN in cmpunord and cmpord, where
+/// the SDM (volume 1, 4.9.2) and every other compare of Rosetta's put the NaN first. Real CPUs
+/// answer false here and get no allowance.
+pub(super) fn host_compares_flag_denormals_beside_nans() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        const DENORMAL_FLAG: u32 = 1 << 1;
+        let (denormal, nan) = (1u32, f32::NAN.to_bits());
+        let (reset, mut flags, mut host) = (0x1f80u32, 0u32, 0u32);
+        // SAFETY: SSE is part of x86-64, and the host's MXCSR is put back.
+        unsafe {
+            std::arch::asm!(
+                "stmxcsr [{host}]",
+                "ldmxcsr [{reset}]",
+                "movd {a}, {denormal:e}",
+                "movd {b}, {nan:e}",
+                "cmpunordss {a}, {b}",
+                "stmxcsr [{flags}]",
+                "ldmxcsr [{host}]",
+                host = in(reg) &mut host,
+                reset = in(reg) &reset,
+                flags = in(reg) &mut flags,
+                denormal = in(reg) denormal,
+                nan = in(reg) nan,
+                a = out(xmm_reg) _,
+                b = out(xmm_reg) _,
+            );
+        }
+        flags & DENORMAL_FLAG != 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// `mxcsr` of a run of the JIT without the denormal flag such a host added to `expected`.
+pub(super) fn without_host_denormal_flag(name: &str, mxcsr: u32, expected: u32) -> u32 {
+    const DENORMAL_FLAG: u32 = 1 << 1;
+    let compares = name.starts_with("cmp") || name.starts_with("vcmp");
+    if compares && mxcsr == expected | DENORMAL_FLAG && host_compares_flag_denormals_beside_nans() {
+        expected
+    } else {
+        mxcsr
+    }
+}
+
 fn run_table(table: &[(&str, &[u8])]) {
     for (name, code) in table {
         let code = warmed(code);
@@ -269,9 +313,13 @@ fn run_table(table: &[(&str, &[u8])]) {
         for operands in OPERANDS {
             for mxcsr in MXCSRS {
                 for seed in 0..SEEDS {
-                    let result = run_serialized(&code, |harness| {
+                    let mut result = run_serialized(&code, |harness| {
                         fill(harness, operands, double, seed, mxcsr)
                     });
+                    if let Some((jit, _)) = &mut result.jit {
+                        let expected = result.interpreter.cpu.mxcsr;
+                        jit.cpu.mxcsr = without_host_denormal_flag(name, jit.cpu.mxcsr, expected);
+                    }
                     if let Some(difference) = difference_in(&result, HOT_RAM) {
                         panic!(
                             "`{name}`, {operands:?}, mxcsr {mxcsr:#x}, seed {seed}: jit differs \
@@ -810,17 +858,23 @@ fn interpreted_runs(harness: &mut Harness, instruction: &[u8]) -> Option<u64> {
         .copied()
 }
 
-/// With FEAT_AFP and every exception masked, nothing about the operands or MXCSR sends a form
-/// to the interpreter.
+/// With an exact host and every exception masked, nothing about the operands or MXCSR sends a
+/// form to the interpreter, bar the FMAs on an x86-64 without FMA3.
 #[cfg(feature = "jit")] // `histogram_key`
 #[test]
-fn no_operand_or_mode_leaves_the_host_with_afp() {
-    if !super::host_has_afp() {
+fn no_operand_or_mode_leaves_an_exact_host() {
+    if !super::host_float_is_exact() {
         return;
     }
-    for table in [
-        LEGACY, VEX, EVEX, SCALAR, CONVERT, COMPARE, FMA_VEX, FMA_EVEX,
-    ] {
+    #[cfg(target_arch = "x86_64")]
+    let host_fma = super::emit_x64::HostVectorFeatures::detect().fma;
+    #[cfg(not(target_arch = "x86_64"))]
+    let host_fma = true;
+    let fused: &[_] = if host_fma { &[FMA_VEX, FMA_EVEX] } else { &[] };
+    for &table in [LEGACY, VEX, EVEX, SCALAR, CONVERT, COMPARE]
+        .iter()
+        .chain(fused)
+    {
         for (name, code) in table {
             for mxcsr in [MXCSR_RESET, MXCSR_ROUND_DOWN_STICKY, MXCSR_DAZ_FTZ_STICKY] {
                 let mut harness = Harness::new(&warmed(code));

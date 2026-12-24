@@ -20,7 +20,9 @@
 //! A failure is reduced to the items that matter and printed as bytes, a register file and the
 //! difference (disassemble with `objdump -D -b binary -m i386:x86-64`).
 
+use super::diff_float::host_compares_flag_denormals_beside_nans;
 use super::diff_tests::{Rng, without_bit_count_instructions};
+use super::diff_vector_forms::host_shifts_by_half_a_count;
 use crate::cpu::cet::{CET_SH_STK_EN, CR4_CET};
 use crate::cpu::decode::{self, CodeMode, DecodeErr};
 use crate::cpu::exception::{
@@ -780,22 +782,72 @@ enum Back {
 }
 
 /// An interpreter that says whether an encoding is an instruction.
-struct Probe(Machine);
+struct Probe {
+    machine: Machine,
+    mode: CodeMode,
+    host_flags_wrongly: bool,
+    host_shifts_wrongly: bool,
+}
 
 impl Probe {
     fn new(config: Config) -> Probe {
-        Probe(Machine::new(config, MACHINE_SEED))
+        Probe {
+            machine: Machine::new(config, MACHINE_SEED),
+            mode: if config.legacy {
+                CodeMode::Bits32
+            } else {
+                CodeMode::Long64
+            },
+            host_flags_wrongly: host_compares_flag_denormals_beside_nans(),
+            host_shifts_wrongly: host_shifts_by_half_a_count(),
+        }
+    }
+
+    /// Whether the instruction is one Rosetta runs in another way than a CPU, which generated
+    /// code then shows.
+    fn host_gets_wrong(&self, bytes: &[u8]) -> bool {
+        const OPCODE_BITS: u16 = 0xfff;
+        const COMPARE_FLOATS: u16 = 0x1c2;
+        /// cmpunord and cmpord, in the low three bits of all the predicates of that kind.
+        const UNORDERED: u64 = 3;
+        /// Bits of the predicates only VEX and EVEX have.
+        const AVX_PREDICATES: u64 = 0x18;
+        const SHIFT_RIGHT_BY_ELEMENTS: u16 = 0x245;
+        const SHIFT_LEFT_BY_ELEMENTS: u16 = 0x247;
+        if !self.host_flags_wrongly && !self.host_shifts_wrongly {
+            return false;
+        }
+        let mut padded = bytes.to_vec();
+        padded.resize(bytes.len() + IMMEDIATE_BYTES, 0);
+        let Ok(insn) = decode::decode_in_mode(&padded, self.mode) else {
+            return false;
+        };
+        match insn.op & OPCODE_BITS {
+            COMPARE_FLOATS => {
+                let predicate = insn.imm as u64;
+                self.host_flags_wrongly
+                    && (predicate & UNORDERED == UNORDERED
+                        || (insn.vex || insn.evex) && predicate & AVX_PREDICATES != 0)
+            }
+            SHIFT_RIGHT_BY_ELEMENTS | SHIFT_LEFT_BY_ELEMENTS => {
+                self.host_shifts_wrongly && insn.opsize == 8
+            }
+            _ => false,
+        }
     }
 
     fn accepts(&mut self, bytes: &[u8]) -> bool {
-        self.0.write_code(CODE_AREA, bytes);
-        let cpu = &mut self.0.harness.cpu;
+        if self.host_gets_wrong(bytes) {
+            return false;
+        }
+        self.machine.write_code(CODE_AREA, bytes);
+        let cpu = &mut self.machine.harness.cpu;
         cpu.rip = CODE_AREA;
         cpu.gpr = [WINDOW; 16];
         cpu.eflags = 0;
         cpu.mxcsr = random_mxcsr(&mut Rng(1));
         !matches!(
-            self.0.harness.run(1),
+            self.machine.harness.run(1),
             Stop::Fault {
                 vector: VECTOR_INVALID_OPCODE,
                 ..
@@ -1603,7 +1655,7 @@ impl Generator<'_> {
     /// and a program of those would never get anywhere.
     fn vector(&mut self) -> Option<Vec<u8>> {
         let bytes = self.vector_encoding()?;
-        if self.chance(1) || self.probe.accepts(&bytes) {
+        if self.probe.accepts(&bytes) || self.chance(1) && !self.probe.host_gets_wrong(&bytes) {
             Some(bytes)
         } else {
             None
