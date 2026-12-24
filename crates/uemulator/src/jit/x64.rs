@@ -460,7 +460,7 @@ impl Mem {
     }
 }
 
-pub fn mem(base: u8, disp: i32) -> Mem {
+pub const fn mem(base: u8, disp: i32) -> Mem {
     Mem {
         base,
         index: None,

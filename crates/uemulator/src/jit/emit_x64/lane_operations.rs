@@ -41,8 +41,8 @@ const PALIGNR: VexOp = VexOp::map3a(0x0f);
 const UNPACK_LOW: [u8; 4] = [0x60, 0x61, 0x62, 0x6c];
 const UNPACK_HIGH: [u8; 4] = [0x68, 0x69, 0x6a, 0x6d];
 /// pslldq and psrldq in the `66 0f 73` group.
-const SHIFT_GROUP_LEFT_BYTES: u8 = 7;
-const SHIFT_GROUP_RIGHT_BYTES: u8 = 3;
+pub(super) const SHIFT_GROUP_LEFT_BYTES: u8 = 7;
+pub(super) const SHIFT_GROUP_RIGHT_BYTES: u8 = 3;
 
 const LANE_BYTES: usize = XMM_SIZE as usize;
 
@@ -339,7 +339,7 @@ impl Gen<'_> {
     }
 
     /// `source` in a register: `HOST_XMM_SRC` for a vector in memory.
-    fn source_register(&mut self, source: Source) -> u8 {
+    pub(super) fn source_register(&mut self, source: Source) -> u8 {
         match source {
             Source::Register(register) => register,
             Source::Memory(m) => {

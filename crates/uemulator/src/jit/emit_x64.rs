@@ -72,6 +72,7 @@ use crate::cpu::{
 mod host_float;
 mod lane_operations;
 mod lanes;
+mod sha256;
 
 use lane_operations::Source;
 #[cfg(test)]
@@ -745,9 +746,11 @@ const FLAG_CARRY_SLOT: i32 = FLAG_VALUE_SLOT + 8;
 /// CF with one load of the size it was stored with (a `bt` would load a dword around it and wait
 /// for the store).
 const SPLIT_CARRY_SLOTS: [i32; 2] = [FLAG_CARRY_SLOT, FLAG_CARRY_SLOT + 1];
+/// The two halves of a SHA-256 state on a host without SHA-NI (`Gen::sha256_rounds`).
+const SHA256_STATE_SLOTS: [i32; 2] = [FLAG_CARRY_SLOT + 16, FLAG_CARRY_SLOT + 16 + XMM_SIZE];
 /// Where the trampoline keeps the caller's xmm6-15 on hosts whose ABI preserves them
 /// (`PRESERVES_VECTOR_CACHE`), which block code uses for `VectorCache`.
-pub(crate) const VECTOR_CACHE_SAVE_SLOT: i32 = FLAG_CARRY_SLOT + 16;
+pub(crate) const VECTOR_CACHE_SAVE_SLOT: i32 = SHA256_STATE_SLOTS[1] + XMM_SIZE;
 const VECTOR_CACHE_SAVE_BYTES: i32 = XMM_SIZE * VECTOR_CACHE_SLOTS as i32;
 const _: () = assert!(FRAME % 16 == 8);
 const _: () = assert!(
@@ -7112,6 +7115,8 @@ impl<'a> Gen<'a> {
         self.vex_gated = state.vex_gated;
         self.float_armed = state.float_armed;
         self.vector_cache = state.vector_cache;
+        // `JoinState::fits` does not compare it.
+        self.vector_cache.lanes.sha256_state = [None; 2];
         self.translations = state.translations;
     }
 
@@ -10014,9 +10019,10 @@ impl<'a> Gen<'a> {
     /// A `WholeVector` instruction (the SHA extensions, pshufd, palignr, pshufb and the rest of
     /// `WholeVectorOp`), the source being a register or a 16-byte aligned memory operand with the
     /// fallbacks of `vector_alu`. Each is a host instruction with the guest's own encoding, run
-    /// as that where the host has it (`whole_vector_on_host`); otherwise the source goes into
-    /// the last two argument registers for `helper_whole_vector`, which skips the interpreter's
-    /// decode and dispatch.
+    /// as that where the host has it (`whole_vector_on_host`). Otherwise SHA-256 is worked out
+    /// inline (`sha256_without_host_support`) and for the rest the source goes into the last two
+    /// argument registers for `helper_whole_vector`, which skips the interpreter's decode and
+    /// dispatch.
     fn whole_vector(
         &mut self,
         insn: &Insn,
@@ -10067,6 +10073,19 @@ impl<'a> Gen<'a> {
             };
             let destination = self.lane_destination(xmm(insn.reg));
             self.legacy_operation(legacy_encoding(insn), imm, destination, source);
+        } else if matches!(
+            form.op,
+            WholeVectorOp::Sha256Rounds2
+                | WholeVectorOp::Sha256Message1
+                | WholeVectorOp::Sha256Message2
+        ) {
+            let source = if insn.md == MODRM_MOD_REGISTER {
+                Source::Register(self.lane_source(xmm(insn.rm)))
+            } else {
+                Source::Memory(source)
+            };
+            let source_lane = (insn.md == MODRM_MOD_REGISTER).then_some(xmm(insn.rm));
+            self.sha256_without_host_support(form.op, xmm(insn.reg), source, source_lane);
         } else {
             self.forget_vector_registers();
             let source_high = source.plus(half);

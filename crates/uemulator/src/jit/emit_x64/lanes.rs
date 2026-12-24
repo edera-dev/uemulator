@@ -44,6 +44,8 @@ pub(super) struct LaneState {
     zero: u128,
     /// The lanes of `zero` that are not zero in `Cpu` yet.
     zero_unwritten: u128,
+    /// The lanes whose values `SHA256_STATE_SLOTS` hold as well (`Gen::sha256_rounds`).
+    pub sha256_state: [Option<i32>; 2],
 }
 
 /// The bit of a lane in `LaneState::zero`: the 128 lanes of zmm0-31, in the order they have in
@@ -84,6 +86,12 @@ impl LaneState {
     fn forget_zero(&mut self, offset: i32) {
         self.zero &= !zero_lane_bit(offset);
         self.zero_unwritten &= !zero_lane_bit(offset);
+        // Every new value of a lane comes through here.
+        for kept in &mut self.sha256_state {
+            if *kept == Some(offset) {
+                *kept = None;
+            }
+        }
     }
 
     /// The lane at `offset` becomes zero.
@@ -111,6 +119,7 @@ impl LaneState {
         }
         met.zero &= other.zero;
         met.zero_unwritten = (self.zero_unwritten | other.zero_unwritten) & met.zero;
+        met.sha256_state = [None; 2];
         met
     }
 
