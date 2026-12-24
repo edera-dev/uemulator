@@ -1050,7 +1050,10 @@ const FMA_VARIANTS: &[(&str, &str, &str)] = &[
     ("231", "MSUBADD", "PD_Y"),
 ];
 
+// The WASI target's `mul_add` is software that loses the sign of a product that underflows:
+// -(1.7e-26 * 1e-310) + 0.0 is -0.0, and it says 0.0.
 #[test]
+#[cfg_attr(target_os = "wasi", ignore = "the host's mul_add is wrong")]
 fn fma_matches_the_host_fused_multiply_add_for_every_form() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let samples = float_samples(&mut rng, 24);
