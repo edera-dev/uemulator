@@ -455,6 +455,36 @@ mod tests {
             assert_eq!(image.contents(), contents);
         }
 
+        /// Openers tell the formats apart by the magic, and a udisk names a base on the host.
+        #[test]
+        fn a_guest_cannot_turn_the_file_into_a_udisk() {
+            let image = TempImage::with_contents(&[0; SECTOR]);
+            let mut backend = open(&image, false);
+            let mut sector = [0; SECTOR];
+            sector[..udisk::MAGIC.len()].copy_from_slice(udisk::MAGIC);
+            assert_eq!(
+                kind(backend.write_at(0, &sector)),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(image.contents(), [0; SECTOR]);
+        }
+
+        // Windows has no advisory locks, and WASI no locks at all.
+        #[cfg(unix)]
+        #[test]
+        fn one_writer_at_a_time_has_the_file() {
+            let image = TempImage::with_contents(&[0; SECTOR]);
+            let writer = open(&image, false);
+            assert_eq!(
+                Disk::open(&image.0, false).err().map(|e| e.kind()),
+                Some(io::ErrorKind::ResourceBusy)
+            );
+            assert!(!ImageFile::open(&image.0, false).unwrap().claim());
+            open(&image, true);
+            drop(writer);
+            open(&image, false);
+        }
+
         #[test]
         fn read_only_flush_is_a_no_op_success() {
             let image = TempImage::with_contents(&[0; SECTOR]);
