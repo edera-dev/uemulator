@@ -307,8 +307,8 @@ impl Machine {
         cpu.idtr.limit = PAGE as u16 - 1;
         cpu.set_cpl(0);
         cpu.flush_tlb();
-        for index in 0..6 {
-            cpu.seg[index] = Default::default();
+        for seg in &mut cpu.seg {
+            *seg = Default::default();
         }
         self.privileges = [(KERNEL_CS, KERNEL_DS), (USER_CS, USER_DS)].map(|(code, stack)| {
             let code = cpu.load_desc_seg(code, true).unwrap();
