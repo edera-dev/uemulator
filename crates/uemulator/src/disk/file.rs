@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-use super::{BlockBackend, Disk, ImageStorage, checked_range};
+use super::{Disk, ImageStorage, RawImage, checked_range};
 
 /// A host file and whether it holds writes no `sync` has made durable.
 struct SyncedFile {
@@ -103,14 +103,6 @@ impl SyncedFile {
     }
 }
 
-struct FileDisk {
-    file: SyncedFile,
-    /// Captured at open; a file that grows or shrinks afterwards does not change the capacity
-    /// the guest was told.
-    len: u64,
-    read_only: bool,
-}
-
 // Positional I/O (no shared seek offset). Unix has it natively; Windows `seek_*` can return
 // short counts and moves the file pointer, so loop to match `read_exact_at`/`write_all_at`. WASI's
 // positional calls are unstable in `std`, and a WASI module has one thread, so seeking is safe.
@@ -166,47 +158,20 @@ pub(super) fn write_all_at(file: &File, mut data: &[u8], mut offset: u64) -> io:
     Ok(())
 }
 
-impl BlockBackend for FileDisk {
-    fn len(&self) -> u64 {
-        self.len
-    }
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        checked_range(self.len, offset, buf.len())?;
-        read_exact_at(&self.file.file, buf, offset)
-    }
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        if self.read_only {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
-        // A write past the captured capacity would grow the file, which the trait forbids.
-        checked_range(self.len, offset, data.len())?;
-        self.file.write_all_at(data, offset)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        if self.read_only {
-            Ok(())
-        } else {
-            self.file.sync()
-        }
-    }
-    fn read_only(&self) -> bool {
-        self.read_only
-    }
-}
-
 impl Disk {
-    /// Raw image file, opened for writing unless `read_only`. Guest writes go straight to the file;
-    /// `flush` is `sync_data`.
+    /// Raw image file, opened for writing unless `read_only`. Guest writes go straight to the file,
+    /// but one that would make it look like a udisk is refused (`RawImage`); `flush` is
+    /// `sync_data`. A writable disk claims the file (`ImageFile::claim`) until it is dropped:
+    /// `ResourceBusy` when another writer has it.
     pub fn open(path: impl AsRef<Path>, read_only: bool) -> io::Result<Disk> {
-        let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
-        let len = file.metadata()?.len();
-        Ok(Disk {
-            backend: Box::new(FileDisk {
-                file: SyncedFile::new(file),
-                len,
-                read_only,
-            }),
-        })
+        let file = ImageFile::open(path, read_only)?;
+        if !read_only && !file.claim() {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "another writer is using this disk image",
+            ));
+        }
+        Ok(Disk::from_backend(RawImage::new(file)))
     }
 }
 
