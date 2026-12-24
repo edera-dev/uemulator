@@ -2084,7 +2084,10 @@ impl Cpu {
     pub fn read128(&mut self, linear: u64) -> ExecResult<u128> {
         if self.is_wide_access(linear) {
             let pa = self.translate(linear, AccessKind::Read, false)?;
-            if let Some(source) = self.ram.slice(pa, WIDE_ACCESS_BYTES) {
+            // The guest address is aligned; the host's is too only if the RAM starts aligned.
+            if let Some(source) = self.ram.slice(pa, WIDE_ACCESS_BYTES)
+                && source.as_ptr() as usize & (WIDE_ACCESS_BYTES - 1) == 0
+            {
                 return Ok(unsafe { atomic::load_u128(source.as_ptr()) });
             }
         }
@@ -2097,7 +2100,11 @@ impl Cpu {
         // Probe both pages first: the stores below must not start if the second one faults.
         // The probe uses the page base, like a straddling `write`, so CR2 agrees.
         let pa = self.translate(linear, AccessKind::Write, false)?;
-        if self.is_wide_access(linear) && self.ram.contains(pa, WIDE_ACCESS_BYTES as u64) {
+        if self.is_wide_access(linear)
+            && self.ram.contains(pa, WIDE_ACCESS_BYTES as u64)
+            // The guest address is aligned; the host's is too only if the RAM starts aligned.
+            && (self.ram.as_ptr() as usize).wrapping_add(pa as usize) & (WIDE_ACCESS_BYTES - 1) == 0
+        {
             let slot = tlb_slot(linear, self.cpl == USER_CPL);
             let has_write_tag = self.tlb[tlb_data_index(slot)].writes(linear & !PAGE_OFFSET_MASK);
             let host = self.ram[pa as usize..][..WIDE_ACCESS_BYTES].as_mut_ptr();
