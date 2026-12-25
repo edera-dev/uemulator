@@ -253,6 +253,29 @@ def fault_cases():
                  "0xf2, 0xf3, 0x0f, 0x58, 0xc1", "0x66, 0xf3, 0x0f, 0x58, 0xc1",
                  "0xf3, 0x66, 0x0f, 0x58, 0xc1", "0x66, 0xf2, 0x0f, 0x10, 0xc1"):
         c.add(MODE_USER64, "prefix_order", f".byte {code}")
+
+    # The privileged of these are #GP(0) before their operand is looked at.
+    for text in ("verr word ptr [{}]", "verw word ptr [{}]", "lar eax, word ptr [{}]",
+                 "lldt word ptr [{}]", "ltr word ptr [{}]", "lgdt [{}]", "lmsw word ptr [{}]",
+                 "invlpg byte ptr [{}]"):
+        for base in ("rbx", "rbp", "rsp"):
+            c.add(MODE_USER64, "canonical_system", text.format(base),
+                  {RBX: first_bad, RBP: first_bad, RSP: first_bad})
+    # An element's address is what counts, and its index is a vector register, up to zmm31.
+    for text in ("vpgatherdd zmm17 {{k1}}, [{} + 4*zmm16]", "vpgatherqq zmm17 {{k1}}, [{} + 8*zmm31]",
+                 "vpscatterdd [{} + 4*zmm16] {{k1}}, zmm17", "vpgatherdd xmm1, [{} + xmm0], xmm3",
+                 "vpgatherqq ymm1, [{} + 8*ymm0], ymm3",
+                 # destination and index the same: #UD
+                 "{{evex}} vpgatherdd zmm0 {{k1}}, [{} + 4*zmm0]"):
+        for base in ("rbx", "rbp", "rsp"):
+            c.add(MODE_USER64, "canonical_gather",
+                  "vpxor xmm0, xmm0, xmm0\nvmovdqa64 zmm16, zmm0\nvmovdqa64 zmm31, zmm0\n"
+                  "vpcmpeqd ymm3, ymm3, ymm3\nkxnorw k1, k1, k1\n" + text.format(base),
+                  {RBX: first_bad, RBP: first_bad, RSP: first_bad})
+    # vpgatherdd zmm1 {k1}, [esp + 4*zmm2] with one bit of vvvv clear.
+    for mode in (MODE_USER64, MODE_COMPAT32):
+        for p1 in (0x3D, 0x5D, 0x75):
+            c.add(mode, "gather_vvvv", f".byte 0x62, 0xf2, {p1:#x}, 0x49, 0x90, 0x0c, 0x94")
     return c.by_name(), []
 
 

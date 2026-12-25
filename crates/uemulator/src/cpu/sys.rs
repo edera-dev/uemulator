@@ -2652,6 +2652,35 @@ mod sys_tests {
             }
         }
 
+        /// verr is not privileged, so its operand is looked at in ring 3; ltr's is not. sldt's is
+        /// unless UMIP makes it privileged.
+        #[test]
+        fn system_instructions_report_a_non_canonical_stack_operand_unless_privileged() {
+            const FIRST_NON_CANONICAL: u64 = 1 << 47;
+            const STACK_FAULT: Stop = Stop::Fault {
+                vector: 12,
+                error_code: Some(0),
+                software: false,
+            };
+            const VERR: &[u8] = &[0x0f, 0x00, 0x24, 0x24, 0xf4];
+            const LTR: &[u8] = &[0x0f, 0x00, 0x1c, 0x24, 0xf4];
+            const SLDT: &[u8] = &[0x0f, 0x00, 0x04, 0x24, 0xf4];
+            for (code, umip, expected) in [
+                (VERR, true, STACK_FAULT),
+                (LTR, false, general_protection(0)),
+                (SLDT, false, STACK_FAULT),
+                (SLDT, true, general_protection(0)),
+            ] {
+                let mut h = Harness::new(code);
+                user_mode(&mut h);
+                if umip {
+                    h.cpu.cr4 |= CR4_UMIP_BIT;
+                }
+                h.cpu.gpr[4] = FIRST_NON_CANONICAL;
+                assert_eq!(h.run(1), expected, "{code:02x?}, UMIP {umip}");
+            }
+        }
+
         #[test]
         fn umip_blocks_the_descriptor_table_reads_outside_cpl0() {
             for code in [SGDT, SIDT, SMSW, SLDT, STR] {

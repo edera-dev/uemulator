@@ -469,6 +469,12 @@ fn is_gather_opcode(opcode: u8, evex: bool) -> bool {
     (0x90..=0x93).contains(&opcode) || (evex && (0xa0..=0xa3).contains(&opcode))
 }
 
+/// Whether `Insn::index` names a vector register (up to 31) instead of a general one.
+pub(crate) fn has_vector_index(i: &Insn) -> bool {
+    let op = i.op & !(VEX_OP_FLAG | EVEX_OP_FLAG);
+    (i.vex || i.evex) && op >> 8 == MAP_0F38 && is_gather_opcode(op as u8, i.evex)
+}
+
 /// One-byte opcodes that are invalid in 64-bit mode, plus EVEX (`62`), which is not supported.
 /// `c4`/`c5` are `les`/`lds` outside 64-bit mode and VEX prefixes here; `decode` consumes them
 /// before this check.
@@ -632,6 +638,7 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
     let (mut high_reg, mut high_rm, mut high_vvvv) = (0u8, 0u8, 0u8);
     // Whether vvvv (with EVEX.V') is anything but all ones, as encoded.
     let mut vvvv_used = false;
+    let mut evex_vvvv = 0;
     // Outside 64-bit mode 62 is `bound` unless ModRM.mod would be 3, as with les and VEX.
     let is_evex = op == EVEX_PREFIX
         && (long
@@ -664,7 +671,8 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
         }
         high_vvvv = (p2 & EVEX_V_PRIME == 0) as u8;
         i.evex = true;
-        i.vex_v = (!(p1 >> VEX_VVVV_SHIFT) & VEX_VVVV_MASK) | high_vvvv << 4;
+        evex_vvvv = !(p1 >> VEX_VVVV_SHIFT) & VEX_VVVV_MASK;
+        i.vex_v = evex_vvvv | high_vvvv << 4;
         vvvv_used = i.vex_v != 0;
         if long {
             rex = synthesized;
@@ -890,7 +898,7 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
     if i.vex || i.evex {
         // V' belongs to the index of a gather or scatter, whose vvvv must still be all ones.
         if i.evex && is_gather_opcode(opb, true) && map == MAP_0F38 {
-            vvvv_used = i.vex_v & VEX_VVVV_MASK != 0;
+            vvvv_used = evex_vvvv != 0;
         }
         if !vector_forms::exists(&i, map, opb, vvvv_used) {
             return Err(DecodeErr::Invalid);
@@ -2215,6 +2223,24 @@ mod decode_tests {
                     decode(&[0x0f, opcode, 0xc0, 0x90, 0x90, 0x90, 0x90, 0x90]).is_ok(),
                     "0f {opcode:#x}"
                 );
+            }
+        }
+
+        /// All four bits of a gather's vvvv must be set in 32-bit code too, though the top one is
+        /// ignored where it names a register.
+        #[test]
+        fn a_gather_with_any_bit_of_vvvv_clear_is_invalid() {
+            // vpgatherdd zmm1{k1}, [esp + zmm2*4], with each vvvv in turn
+            for mode in [CodeMode::Long64, CodeMode::Bits32] {
+                for vvvv in 0..=VEX_VVVV_MASK {
+                    let p1 = vvvv << VEX_VVVV_SHIFT | EVEX_P1_MUST_BE_ONE | VEX_PP_66;
+                    let code = [0x62, 0xf2, p1, 0x49, 0x90, 0x0c, 0x94];
+                    assert_eq!(
+                        decode_in_mode(&code, mode).is_ok(),
+                        vvvv == VEX_VVVV_MASK,
+                        "{mode:?}, vvvv {vvvv:#x}"
+                    );
+                }
             }
         }
 

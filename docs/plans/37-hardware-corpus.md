@@ -1,6 +1,6 @@
 # Hardware corpus: instruction and program tests recorded on real silicon
 
-**Status:** implemented. 44,313 cases in 27 categories (`crates/uemulator/src/cpu/hwcorpus/`), each run on the interpreter and on the JIT, and every one matches the hardware but the three `canonical_target` cases below; and a map of which encodings are #UD over the whole opcode space. The 667 x87 and long-double cases that once failed against the f64 x87 pass on the exact 80-bit one (below).
+**Status:** implemented. 44,361 cases in 27 categories (`crates/uemulator/src/cpu/hwcorpus/`), each run on the interpreter and on the JIT, and every one matches the hardware but the three `canonical_target` cases below; and a map of which encodings are #UD over the whole opcode space. The 667 x87 and long-double cases that once failed against the f64 x87 pass on the exact 80-bit one (below).
 
 The other instruction tests take their expected values from scalar models written next to them, and the differential tests (08) compare the JIT with the interpreter. Neither catches a misreading of the manual that the model's author shares. The corpus takes its expectations from an x86 CPU instead: snippets and compiled C programs run natively, the full architectural state afterwards is recorded, and each case becomes a unit test that replays the same start on the emulator and compares everything.
 
@@ -50,7 +50,7 @@ What a sweep leaves out is listed at the top of `sweep.py`: results that are not
 | lanes | 343 | VEX and EVEX forms whose immediate or data crosses 128-bit lanes |
 | x87 | 882 | x87 arithmetic, conversions, comparisons, BCD and stack faults under every precision and rounding control |
 | mmx | 302 | MMX arithmetic and its aliasing of the x87 register stack |
-| faults | 1145 | every kind of memory access across the end of mapped memory, to read-only and to non-canonical addresses; alignment; partial progress of string instructions, gathers and masked moves |
+| faults | 1193 | every kind of memory access across the end of mapped memory, to read-only and to non-canonical addresses; alignment; partial progress of string instructions, gathers and masked moves |
 | system | 1069 | privileged instructions, I/O and system registers from user mode, segment loads, far transfers, flags a program may change, the trap flag, #DE and FS and GS bases |
 | addressing | 1594 | every ModRM and SIB form with address-size and segment prefixes, 16-bit addressing, and rip-relative operands |
 | state | 424 | fxsave, xsave and their kin, x87 environment images and MXCSR |

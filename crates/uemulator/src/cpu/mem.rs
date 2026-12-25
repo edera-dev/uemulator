@@ -2,7 +2,9 @@ use super::decode::{self, CodeMode, DecodeErr, Insn};
 use super::exception::{Exception, VECTOR_GENERAL_PROTECTION, VECTOR_PAGE_FAULT};
 use super::flags::*;
 use super::pku::{PKRU_ACCESS_DISABLE, PKRU_WRITE_DISABLE};
-use super::sys::{CR4_LA57, CR4_PGE, CR4_PKE, CR4_PSE, CR4_SMAP, CR4_SMEP, PHYSICAL_ADDRESS_BITS};
+use super::sys::{
+    CR4_LA57, CR4_PGE, CR4_PKE, CR4_PSE, CR4_SMAP, CR4_SMEP, CR4_UMIP, PHYSICAL_ADDRESS_BITS,
+};
 use super::*;
 use crate::dev::guestmem::GuestMem;
 
@@ -2071,9 +2073,6 @@ impl Cpu {
     /// instruction, so this looks at it again afterwards, with the registers it started from.
     #[cold]
     pub(crate) fn operand_fault(&self, i: &Insn, exception: Exception) -> Exception {
-        // Of the instructions that take an operand like that, the privileged ones (lgdt, ltr, ...)
-        // check CPL before they look at it.
-        const PRIVILEGED_GROUPS: [u16; 2] = [0x100, 0x101];
         const LONGEST_OPERAND: u64 = 64;
         const MODRM_MOD_REGISTER: u8 = 3;
         const GPR_RBP: usize = 5;
@@ -2081,8 +2080,13 @@ impl Cpu {
             && i.md != MODRM_MOD_REGISTER
             && (i.base == GPR_RSP as u8 || i.base == GPR_RBP as u8)
             && !matches!(i.seg as usize, SEG_FS | SEG_GS);
-        if !through_ss || (self.cpl != 0 && PRIVILEGED_GROUPS.contains(&i.op)) {
+        if !through_ss || self.checks_privilege_first(i) {
             return exception;
+        }
+        if decode::has_vector_index(i) {
+            // There is an address per element, and `effective_address` would look for the index
+            // among the general registers. A gather or scatter has no other reason for #GP(0).
+            return stack_fault_for_non_canonical(exception);
         }
         let start = self.effective_address(i, self.rip.wrapping_add(i.len as u64));
         if self.is_canonical_linear(start)
@@ -2091,6 +2095,21 @@ impl Cpu {
             return exception;
         }
         stack_fault_for_non_canonical(exception)
+    }
+
+    /// Whether `i` raised #GP(0) for CPL (or UMIP) before it looked at its memory operand.
+    fn checks_privilege_first(&self, i: &Insn) -> bool {
+        const GROUP6: u16 = 0x100;
+        const GROUP7: u16 = 0x101;
+        let umip = self.cr4 & CR4_UMIP != 0;
+        self.cpl != 0
+            && match (i.op, i.reg & 7) {
+                // sldt, str; sgdt, sidt, smsw
+                (GROUP6, 0 | 1) | (GROUP7, 0 | 1 | 4) => umip,
+                // lldt, ltr; lgdt, lidt, lmsw, invlpg
+                (GROUP6, 2 | 3) | (GROUP7, 2 | 3 | 6 | 7) => true,
+                _ => false,
+            }
     }
 
     /// `operand_fault` for a fault from generated code, which leaves `rip` on the instruction.

@@ -2180,3 +2180,65 @@ fn a_real_mode_far_call_whose_second_push_faults_stores_nothing() {
     assert_eq!(reg16(&h, RSP), 3);
     assert_eq!(h.read(1, 4), operand);
 }
+
+/// The SDM's VEX and EVEX chapters: both prefixes are #UD in real and virtual-8086 mode, whatever
+/// CR4 and XCR0 enable, though 16-bit protected mode has them.
+#[test]
+fn vex_and_evex_do_not_exist_in_real_or_virtual_8086_mode() {
+    // vpxor xmm1, xmm1, xmm1; vpxord zmm1, zmm1, zmm1; andn eax, eax, eax
+    let snippets: [&[u8]; 3] = [
+        &[0xc5, 0xf1, 0xef, 0xc9, 0xf4],
+        &[0x62, 0xf1, 0x75, 0x48, 0xef, 0xc9, 0xf4],
+        &[0xc4, 0xe2, 0x78, 0xf2, 0xc0, 0xf4],
+    ];
+    let undefined = |stop: Stop| {
+        matches!(
+            stop,
+            Stop::Fault {
+                vector: exception::VECTOR_INVALID_OPCODE,
+                ..
+            }
+        )
+    };
+    for code in snippets {
+        let enable = |h: &mut Harness| {
+            h.cpu.cr4 |= sys::CR4_OSFXSR | sys::CR4_OSXSAVE;
+            h.cpu.xcr0 = xsave::XCR0_SUPPORTED;
+        };
+        let mut h = Harness::real(code);
+        enable(&mut h);
+        assert!(undefined(h.run(1)), "real mode, {code:02x?}");
+        let mut h = Harness::real(code);
+        enable(&mut h);
+        h.cpu.cr0 |= CR0_PE;
+        assert_eq!(h.run(1), Stop::Limit, "protected mode, {code:02x?}");
+        let mut h = Harness::real(code);
+        enable(&mut h);
+        h.cpu.cr0 |= CR0_PE;
+        h.cpu.eflags |= flags::VM;
+        assert!(undefined(h.run(1)), "virtual-8086 mode, {code:02x?}");
+    }
+}
+
+/// The last dword of the 32-bit x87 environment has a reserved half in protected mode only; in the
+/// real-address format, which virtual-8086 mode uses too, there are zeros above the pointer.
+#[test]
+fn fnstenv_ends_in_zeros_in_real_and_virtual_8086_mode() {
+    const IMAGE: u64 = 0x3000;
+    const LAST_WORD: u64 = IMAGE + 24;
+    // fnstenv [bx] with a 32-bit operand size; hlt
+    const CODE: [u8; 4] = [0x66, 0xd9, 0x37, 0xf4];
+    for (cr0, eflags, upper_half) in [
+        (0, 0, [0, 0]),
+        (CR0_PE, 0, [0xff, 0xff]),
+        (CR0_PE, flags::VM, [0, 0]),
+    ] {
+        let mut h = Harness::real(&CODE);
+        h.cpu.gpr[RBX] = IMAGE;
+        h.cpu.cr0 |= cr0;
+        h.cpu.eflags |= eflags;
+        h.write(IMAGE, &[0xaa; 28]);
+        assert_eq!(h.run(1), Stop::Limit);
+        assert_eq!(h.read(LAST_WORD + 2, 2), upper_half, "{cr0:#x} {eflags:#x}");
+    }
+}

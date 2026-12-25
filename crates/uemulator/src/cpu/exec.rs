@@ -1653,6 +1653,11 @@ impl Cpu {
             self.svm_intercept(i, next)?;
         }
         if i.mode != CodeMode::Long64 {
+            // The decoder does not know real and virtual-8086 mode, which have no VEX or EVEX
+            // (SDM vol. 2, 2.6 exception class tables), from 16-bit protected mode.
+            if (i.vex || i.evex) && (self.cr0 & CR0_PE == 0 || self.eflags & VM != 0) {
+                return Err(Exception::invalid_opcode());
+            }
             self.pending_operand.set(None);
             if self.exec_legacy(i, next)? {
                 return Ok(());
@@ -7764,6 +7769,36 @@ mod exec_tests {
         // mov rax, [rbx] with a non-canonical rbx goes through DS, not SS.
         let (_, stop) = run_regs_stop(code::MOV_RAX_MEM_RBX, &[(RBX, NON_CANONICAL)]);
         assert_eq!(stop, gp(0));
+    }
+
+    /// The index of a gather or scatter is a vector register, up to zmm31: `operand_fault` must not
+    /// look for it among the general ones, whatever the instruction raised.
+    #[test]
+    fn a_faulting_gather_through_rsp_with_a_high_index_register_is_reported() {
+        // vpgatherdd zmm16{k1}, [rsp + zmm16*4]: destination and index are the same, #UD
+        const SAME_REGISTER: &[u8] = &[0x62, 0xe2, 0x7d, 0x41, 0x90, 0x04, 0x84, 0xf4];
+        // vpgatherdd zmm17{k1}, [rsp + zmm16*4]
+        const THROUGH_RSP: &[u8] = &[0x62, 0xe2, 0x7d, 0x41, 0x90, 0x0c, 0x84, 0xf4];
+        // vpgatherdd zmm17{k1}, [rbx + zmm16*4]
+        const THROUGH_RBX: &[u8] = &[0x62, 0xe2, 0x7d, 0x41, 0x90, 0x0c, 0x83, 0xf4];
+        for (code, expected) in [
+            (SAME_REGISTER, ud()),
+            (THROUGH_RSP, ss_fault(0)),
+            (THROUGH_RBX, gp(0)),
+        ] {
+            for jit in [false, true] {
+                let mut h = Harness::new(code);
+                if jit && !h.enable_jit() {
+                    continue;
+                }
+                h.cpu.cr4 |= crate::cpu::sys::CR4_OSFXSR | crate::cpu::sys::CR4_OSXSAVE;
+                h.cpu.xcr0 = crate::cpu::xsave::XCR0_SUPPORTED;
+                h.cpu.opmask[1] = 1;
+                h.cpu.gpr[RSP] = NON_CANONICAL;
+                h.cpu.gpr[RBX] = NON_CANONICAL;
+                assert_eq!(h.run(10), expected, "{code:02x?}, jit {jit}");
+            }
+        }
     }
 
     #[test]

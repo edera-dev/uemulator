@@ -1438,3 +1438,23 @@ fn prefix_evex() {
 fn prefix_order() {
     CORPUS.check_range(1134, 11);
 }
+
+#[test]
+fn canonical_system() {
+    CORPUS.check_range(1145, 24);
+}
+
+#[test]
+fn canonical_gather() {
+    CORPUS.check_range(1169, 18);
+}
+
+#[test]
+fn gather_vvvv() {
+    CORPUS.check_range(1187, 3);
+}
+
+#[test]
+fn gather_vvvv_32() {
+    CORPUS.check_range(1190, 3);
+}

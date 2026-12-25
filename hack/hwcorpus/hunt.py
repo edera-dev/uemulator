@@ -11,7 +11,7 @@ import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
-from hwcorpus import BUILD, REPO, assemble, corpus_bytes, run_on_host
+from hwcorpus import BUILD, REPO, assemble, corpus_bytes, run_on_host, runner_path
 import categories_user
 import sweep
 
@@ -22,6 +22,7 @@ RECORDERS = 4
 def record(cases):
     assemble(cases)
     size = len(cases) // RECORDERS + 1
+    runner_path()  # builds it: the recorders must not all try to
     with ThreadPoolExecutor(RECORDERS) as pool:
         list(pool.map(lambda at: run_on_host(cases[at:at + size], []),
                       range(0, len(cases), size)))

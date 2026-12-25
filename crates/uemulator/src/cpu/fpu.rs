@@ -1249,8 +1249,8 @@ impl Cpu {
         let step = word as u64;
         self.probe(a, ENV_WORDS * step, mem::AccessKind::Write)?;
         // The last word holds the data pointer's selector in protected mode but more of its
-        // offset in real mode, with zeros above it.
-        let last_reserved = if self.cr0 & CR0_PE != 0 {
+        // offset in real and virtual-8086 mode, with zeros above it.
+        let last_reserved = if self.cr0 & CR0_PE != 0 && self.eflags & VM == 0 {
             RESERVED_HALF
         } else {
             0
