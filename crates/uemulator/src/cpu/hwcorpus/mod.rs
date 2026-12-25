@@ -14,27 +14,41 @@
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
+use crate::cpu::exception::{VECTOR_GENERAL_PROTECTION, VECTOR_PAGE_FAULT};
 use crate::cpu::flags::ARITH;
 use crate::cpu::sys::{CR4_OSFXSR, CR4_OSXMMEXCPT, CR4_OSXSAVE};
 use crate::cpu::xsave::XCR0_SUPPORTED;
-use crate::testkit::{CODE_BASE, Harness, SCRATCH, SCRATCH_BYTES, STACK_TOP, Stop};
+use crate::testkit::{CODE_BASE, HLT, Harness, SCRATCH, SCRATCH_BYTES, STACK_TOP, Stop};
 
+mod addressing;
 mod alu;
 mod avx;
 mod avx512;
 mod bits;
 mod bmi;
 mod crypto;
+mod environment;
+mod faults;
 mod flow;
+mod hunt;
 mod lanes;
 mod mmx;
 mod moves;
 mod muldiv;
+mod opcode_map;
 mod programs;
 mod shifts;
 mod sse_fp;
 mod sse_int;
+mod state;
 mod strings;
+mod sweep32;
+mod sweep64;
+mod sweep_evex;
+mod sweep_evex32;
+mod sweep_vex;
+mod sweep_vex32;
+mod system;
 mod x87;
 
 /// The bytes of scratch memory the seed fills; the rest of `SCRATCH_BYTES` starts zero.
@@ -46,6 +60,11 @@ const STACK_MAP_END: u64 = 0x81_0000;
 const OVERRIDE_RFLAGS: u8 = 16;
 const OVERRIDE_MXCSR: u8 = 17;
 const OVERRIDE_FCW: u8 = 18;
+/// How the case runs: absent, at CPL 0 on the harness's identity map; otherwise as the
+/// recorder's user process did (`environment`), in one of these modes.
+const OVERRIDE_MODE: u8 = 19;
+const MODE_USER64: u64 = 1;
+const MODE_COMPAT32: u64 = 2;
 const MXCSR_RESET: u32 = 0x1f80;
 const FCW_RESET: u16 = 0x37f;
 const FSW_TOP_SHIFT: u16 = 11;
@@ -60,19 +79,24 @@ const INSTRUCTION_LIMIT: u64 = 400_000_000;
 /// `runner.c` drops the changed runs of a region past this many bytes and keeps only its hash.
 const RUNS_OMITTED: u32 = u32::MAX;
 
+/// `Expected::stop` of a case that ended in a fault.
+const STOP_FAULT: u8 = 1;
+
 /// The longest x86 instruction.
 #[cfg(feature = "jit")]
 const MAX_INSN_BYTES: usize = 15;
 
 /// Every category, for walking the whole corpus (`Corpus::take_census`).
 #[cfg(feature = "jit")]
-pub(crate) static CORPORA: [&Corpus; 17] = [
+pub(crate) static CORPORA: [&Corpus; 27] = [
+    &addressing::CORPUS,
     &alu::CORPUS,
     &avx::CORPUS,
     &avx512::CORPUS,
     &bits::CORPUS,
     &bmi::CORPUS,
     &crypto::CORPUS,
+    &faults::CORPUS,
     &flow::CORPUS,
     &lanes::CORPUS,
     &mmx::CORPUS,
@@ -82,7 +106,15 @@ pub(crate) static CORPORA: [&Corpus; 17] = [
     &shifts::CORPUS,
     &sse_fp::CORPUS,
     &sse_int::CORPUS,
+    &state::CORPUS,
     &strings::CORPUS,
+    &sweep32::CORPUS,
+    &sweep64::CORPUS,
+    &sweep_evex::CORPUS,
+    &sweep_evex32::CORPUS,
+    &sweep_vex::CORPUS,
+    &sweep_vex32::CORPUS,
+    &system::CORPUS,
     &x87::CORPUS,
 ];
 
@@ -136,6 +168,8 @@ struct Expected {
     zmm: [Option<[u8; 64]>; 32],
     opmask: [Option<u64>; 8],
     regions: Vec<Region>,
+    /// Recorded for page faults only.
+    cr2: Option<u64>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -272,6 +306,7 @@ fn parse_expected(r: &mut Reader) -> Expected {
             }
         })
         .collect();
+    let cr2 = (stop == STOP_FAULT && vector == VECTOR_PAGE_FAULT).then(|| r.u64());
     Expected {
         stop,
         vector,
@@ -284,6 +319,7 @@ fn parse_expected(r: &mut Reader) -> Expected {
         zmm,
         opmask,
         regions,
+        cr2,
     }
 }
 
@@ -414,6 +450,7 @@ struct State {
     opmask: [u64; 8],
     mxcsr: u32,
     fcw: u16,
+    mode: Option<u64>,
     scratch: Vec<u8>,
 }
 
@@ -437,12 +474,14 @@ impl State {
         gpr[crate::testkit::RSP] = STACK_TOP;
         let mut mxcsr = MXCSR_RESET;
         let mut fcw = FCW_RESET;
+        let mut mode = None;
         for &(register, value) in overrides {
             match register {
                 0..16 => gpr[register as usize] = value,
                 OVERRIDE_RFLAGS => rflags = value & ARITH,
                 OVERRIDE_MXCSR => mxcsr = value as u32,
                 OVERRIDE_FCW => fcw = value as u16,
+                OVERRIDE_MODE => mode = Some(value),
                 _ => panic!("unknown override {register}"),
             }
         }
@@ -453,6 +492,7 @@ impl State {
             opmask,
             mxcsr,
             fcw,
+            mode,
             scratch,
         }
     }
@@ -631,6 +671,28 @@ impl Corpus {
     /// the hardware's result.
     #[track_caller]
     pub(super) fn check(&self, index: usize) {
+        if let Some(failure) = self.failure(index) {
+            panic!("{failure}");
+        }
+    }
+
+    /// `check` for `count` cases from `first` on: every way to encode and address one instruction.
+    #[track_caller]
+    pub(super) fn check_range(&self, first: usize, count: usize) {
+        let failures: Vec<String> = (first..first + count)
+            .filter_map(|index| self.failure(index))
+            .collect();
+        if !failures.is_empty() {
+            panic!(
+                "{} of {count} cases:\n{}",
+                failures.len(),
+                failures.join("\n")
+            );
+        }
+    }
+
+    /// Replays case `index` on both engines and describes how they differ from the hardware.
+    fn failure(&self, index: usize) -> Option<String> {
         let parsed = self.parsed();
         let case = &parsed.cases[index];
         let mut report = String::new();
@@ -644,17 +706,18 @@ impl Corpus {
                 }
             }
         }
-        if !report.is_empty() {
-            let state = State::derive(case.seed, &case.overrides);
-            panic!(
-                "{}/{} differs from hardware (seed {:#x}):\n{}\ninitial operands:\n{}{report}",
-                self.category,
-                case.name,
-                case.seed,
-                case.source,
-                describe_operands(case.source, &state)
-            );
+        if report.is_empty() {
+            return None;
         }
+        let state = State::derive(case.seed, &case.overrides);
+        Some(format!(
+            "{}/{} differs from hardware (seed {:#x}):\n{}\ninitial operands:\n{}{report}",
+            self.category,
+            case.name,
+            case.seed,
+            case.source,
+            describe_operands(case.source, &state)
+        ))
     }
 
     /// A harness for `case` in its initial state, ready to run, or `None` when `engine` is not
@@ -681,6 +744,13 @@ impl Corpus {
         h.cpu.st = [[0; 10]; X87_REGISTERS];
         h.write(SCRATCH, &state.scratch);
         h.write(STACK_MAP, &vec![0; (STACK_MAP_END - STACK_MAP) as usize]);
+        match state.mode {
+            None => {}
+            Some(mode @ (MODE_USER64 | MODE_COMPAT32)) => {
+                environment::enter_user_process(&mut h, mode == MODE_COMPAT32);
+            }
+            Some(mode) => panic!("unknown mode {mode}"),
+        }
         Some(h)
     }
 
@@ -708,7 +778,8 @@ impl Corpus {
                 let Some(bytes) = interpreted.cpu.ram.get(at..at + MAX_INSN_BYTES) else {
                     break;
                 };
-                if let Ok(insn) = crate::cpu::decode::decode(bytes) {
+                let mode = interpreted.cpu.code_mode();
+                if let Ok(insn) = crate::cpu::decode::decode_in_mode(bytes, mode) {
                     let key = insn.histogram_key();
                     *census.executed.entry(key).or_default() += 1;
                     census
@@ -729,7 +800,15 @@ impl Corpus {
     fn replay(&self, parsed: &Parsed, case: &Case, engine: Engine) -> Option<Vec<String>> {
         let state = State::derive(case.seed, &case.overrides);
         let mut h = Self::harness(parsed, case, &state, engine)?;
-        let stop = h.run(INSTRUCTION_LIMIT);
+        let mut stop = h.run(INSTRUCTION_LIMIT);
+        // In ring 3 the hlt that ends a case is a #GP; the recorder reports it as the end too.
+        if state.mode.is_some()
+            && matches!(stop, Stop::Fault { vector, .. } if vector == VECTOR_GENERAL_PROTECTION)
+            && h.cpu.ram.get(h.cpu.rip as usize..h.cpu.rip as usize + 1) == Some(&[HLT])
+        {
+            h.cpu.rip += 1;
+            stop = Stop::Halted;
+        }
         let expected = &case.expected;
         let mut differences = Vec::new();
         let expected_stop = match expected.stop {
@@ -763,6 +842,11 @@ impl Corpus {
                 "rip: hardware {:#x}, emulator {:#x}",
                 expected.rip, h.cpu.rip
             ));
+        }
+        if let Some(cr2) = expected.cr2
+            && h.cpu.cr2 != cr2
+        {
+            differences.push(format!("cr2: hardware {cr2:#x}, emulator {:#x}", h.cpu.cr2));
         }
         for (i, name) in GPR_NAMES.iter().enumerate() {
             let want = expected.gpr[i].unwrap_or(state.gpr[i]);
@@ -847,21 +931,24 @@ impl Corpus {
         }
         for region in &expected.regions {
             let actual = h.read(region.base, region.len);
-            if fnv(&actual) == region.hash {
+            // The hash is only for what has no runs: it takes much longer than the comparison.
+            if region.runs.is_none() && fnv(&actual) == region.hash {
                 continue;
             }
-            let initial: Vec<u8> = if region.base == SCRATCH {
+            let mut want: Vec<u8> = if region.base == SCRATCH {
                 state.scratch.clone()
             } else if region.base == CODE_BASE {
                 parsed.blobs[case.blob].to_vec()
             } else {
                 vec![0; region.len]
             };
-            let mut want = initial.clone();
             match &region.runs {
                 Some(runs) => {
                     for &(offset, bytes) in runs {
                         want[offset..offset + bytes.len()].copy_from_slice(bytes);
+                    }
+                    if actual == want {
+                        continue;
                     }
                     let mut shown = 0;
                     let mut offset = 0;
@@ -882,12 +969,6 @@ impl Corpus {
                         ));
                         shown += 1;
                         offset = end;
-                    }
-                    if shown == 0 {
-                        differences.push(format!(
-                            "memory at {:#x}: hash differs, contents match the recorded runs",
-                            region.base
-                        ));
                     }
                 }
                 None => differences.push(format!(
