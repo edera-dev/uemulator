@@ -8114,7 +8114,14 @@ impl<'a> Gen<'a> {
                 }
             }
             // vzeroupper / vzeroall
-            VZERO if insn.vex && insn.rep == 0 && !insn.p66 && insn.vex_v == 0 => {
+            // Elsewhere only registers 0-7 are cleared, which the interpreter does.
+            VZERO
+                if insn.vex
+                    && insn.rep == 0
+                    && !insn.p66
+                    && insn.vex_v == 0
+                    && insn.mode == CodeMode::Long64 =>
+            {
                 self.vzero(insn.vex_l, index, rip);
             }
             // kortest and ktest k, k

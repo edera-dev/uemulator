@@ -229,11 +229,14 @@ impl Cpu {
         // Taken unconditionally so a value left by an instruction whose fault was never
         // delivered cannot rewind a later delivery.
         // `vmrun` injects `int3` and `into` as exceptions.
-        let breakpoint_or_overflow = matches!(vector, VECTOR_BREAKPOINT | VECTOR_OVERFLOW);
+        let own_vector = matches!(
+            vector,
+            super::debug::VECTOR_DEBUG | VECTOR_BREAKPOINT | VECTOR_OVERFLOW
+        );
         let software_interrupt = self
             .software_interrupt
             .take()
-            .filter(|_| software || (first_is_exception && breakpoint_or_overflow));
+            .filter(|_| software || (first_is_exception && own_vector));
         let mut class = if first_is_exception {
             fault_class(vector)
         } else {

@@ -821,7 +821,7 @@ pub(crate) fn chains_after(insn: &Insn) -> bool {
 pub(crate) fn ends_block(insn: &Insn) -> bool {
     match insn.op {
         // jcc rel8, loopnz/loopz/loop/jcxz, call rel32, jmp rel32/rel8, ret near/far (with and
-        // without imm16), int3, int imm8, iret, hlt
+        // without imm16), int3, int imm8, iret, int1, hlt, lss/lfs/lgs
         0x70..=0x7f
         | 0xe0..=0xe3
         | 0xe8
@@ -834,7 +834,11 @@ pub(crate) fn ends_block(insn: &Insn) -> bool {
         | 0xcc
         | 0xcd
         | 0xcf
-        | 0xf4 => true,
+        | 0xf1
+        | 0xf4
+        | LSS
+        | LFS
+        | LGS => true,
         // ins/outs, in/out imm8, in/out dx, popf, mov sreg. `cli` is not here: interrupts
         // are only taken between blocks, so the rest of the block runs exactly as it would with
         // IF already clear. Nor is `sti`: it leaves the block itself when an interrupt is
@@ -908,8 +912,9 @@ const SYSEXIT: u16 = 0x135;
 /// (`docs/plans/42-legacy-jit.md`).
 fn ends_legacy_block(insn: &Insn) -> bool {
     match insn.op {
-        POP_ES | POP_SS | POP_DS | CALL_FAR_DIRECT | JMP_FAR_DIRECT | INTO | LSS | LFS | LGS
-        | SYSENTER | SYSEXIT => true,
+        POP_ES | POP_SS | POP_DS | CALL_FAR_DIRECT | JMP_FAR_DIRECT | INTO | SYSENTER | SYSEXIT => {
+            true
+        }
         LES | LDS => !insn.vex,
         _ => false,
     }

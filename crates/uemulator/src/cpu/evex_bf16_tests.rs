@@ -164,7 +164,8 @@ fn reference_dot_product(accumulator: u32, first: u32, second: u32) -> u32 {
     let widen = |pair: u32, half: u32| flush(f32::from_bits((pair >> (16 * half) & 0xffff) << 16));
     let mut sum = flush(f32::from_bits(accumulator));
     for half in [1, 0] {
-        sum = flush(sum + flush(widen(first, half) * widen(second, half)));
+        // fused: a product too small for binary32 still counts
+        sum = flush(widen(first, half).mul_add(widen(second, half), sum));
     }
     sum.to_bits()
 }

@@ -6,6 +6,7 @@
 //! raised or consulted. So each instruction runs on a private `FpEnv` whose flags are dropped
 //! instead of committed.
 
+use super::super::fma::{FmaForm, FmaSign, fused_lane};
 use super::*;
 
 const OPCODE_MAP_0F38: u16 = 2;
@@ -44,22 +45,23 @@ fn single_to_bfloat16(bits: u32) -> u16 {
     (bits.wrapping_add(ROUND_TO_NEAREST_EVEN_BIAS + lowest_kept_bit) >> BFLOAT16_SHIFT) as u16
 }
 
-/// One accumulator dword of vdpbf16ps: the odd bfloat16 pair is multiplied and added first, then
-/// the even pair, each as a separate binary32 operation (so the intermediate sum rounds).
+/// One accumulator dword of vdpbf16ps: the odd bfloat16 pair first, then the even pair, each a
+/// fused multiply-add. The SDM's pseudocode reads as if the product were rounded on its own, but
+/// hardware keeps one that overflows or underflows binary32 until the addition.
 fn dot_product_accumulate(accumulator: u32, first: u32, second: u32) -> u32 {
     let mut env = FpEnv::new(FIXED_ENVIRONMENT);
     let widen =
         |pair: u32, half: u32| ((pair >> (BFLOAT16_SHIFT * half)) & 0xffff) << BFLOAT16_SHIFT;
     let mut sum = accumulator as u64;
     for half in [1, 0] {
-        let product = arithmetic(
+        sum = fused_lane(
             &mut env,
             SINGLE,
-            Arithmetic::Multiply,
-            widen(first, half) as u64,
-            widen(second, half) as u64,
+            [sum, widen(first, half) as u64, widen(second, half) as u64],
+            FmaForm::Form231,
+            false,
+            FmaSign::Add,
         );
-        sum = arithmetic(&mut env, SINGLE, Arithmetic::Add, sum, product);
     }
     sum as u32
 }

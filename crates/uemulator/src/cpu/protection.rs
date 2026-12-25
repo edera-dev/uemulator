@@ -72,11 +72,19 @@ impl Cpu {
         Ok(())
     }
 
+    /// monitor and mwait are #UD above CPL 0, not #GP (APM vol. 3, MONITOR).
+    pub(super) fn monitor_privilege_check(&self) -> ExecResult<()> {
+        if self.cpl != 0 {
+            return Err(Exception::invalid_opcode());
+        }
+        Ok(())
+    }
+
     /// 0F 01 C8. CPL 0 only. With one vCPU nothing but device DMA writes guest RAM while it
     /// waits, so MWAIT only wakes on interrupts; with several, the armed line is watched
     /// (`monitor_snapshot`, then `mwait_watch`) and a store to it by another vCPU wakes it.
     pub(super) fn monitor(&mut self) -> ExecResult<()> {
-        self.need_cpl0()?;
+        self.monitor_privilege_check()?;
         if self.gpr[RCX] != MONITOR_NO_EXTENSIONS
             || self.gpr[super::sys::RDX] != MONITOR_NO_EXTENSIONS
         {
@@ -127,7 +135,7 @@ impl Cpu {
     /// `hlt`-style stop there would be the machine-shutdown case in the run loop and MWAIT may
     /// always return early.
     pub(super) fn mwait(&mut self) -> ExecResult<()> {
-        self.need_cpl0()?;
+        self.monitor_privilege_check()?;
         if self.gpr[RCX] & !MWAIT_ECX_INTERRUPT_BREAK != 0 {
             return Err(Exception::general_protection(0));
         }

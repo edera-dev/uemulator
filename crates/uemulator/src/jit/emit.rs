@@ -10836,7 +10836,14 @@ impl<'a> Gen<'a> {
             // loop, where an interrupt that IF lets in is taken
             0x9d if !insn.p66 && !insn.lock => self.popf(insn_index, rip),
             // vzeroupper / vzeroall: bits 511:128 (vzeroall: all) of zmm0-15 cleared
-            VZERO if insn.vex && insn.rep == 0 && !insn.p66 && insn.vex_v == 0 => {
+            // Elsewhere only registers 0-7 are cleared, which the interpreter does.
+            VZERO
+                if insn.vex
+                    && insn.rep == 0
+                    && !insn.p66
+                    && insn.vex_v == 0
+                    && insn.mode == CodeMode::Long64 =>
+            {
                 let (_, resume) = self.evex_entry(VectorGate::Avx, insn_index, rip);
                 const VECTOR_REGISTERS: u8 = 16;
                 for register in 0..VECTOR_REGISTERS {
@@ -10938,7 +10945,7 @@ impl<'a> Gen<'a> {
             0x87 | 0x90..=0x97
                 if wide_operand
                     && (insn.op != 0x87 || !is_memory)
-                    && (insn.op != 0x90 || insn.rex & REX_B != 0) =>
+                    && (insn.op != 0x90 || insn.rex & REX_B != 0 && insn.rep == 0) =>
             {
                 let (first, second) = if insn.op == 0x87 {
                     (insn.reg, insn.rm)

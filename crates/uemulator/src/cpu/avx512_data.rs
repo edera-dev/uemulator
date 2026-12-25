@@ -76,6 +76,12 @@ impl Cpu {
         Ok(())
     }
 
+    /// Whether the write mask picks any of `count` elements: vmovap* and vmovdqa* take a
+    /// misaligned address when it does not, as they touch no memory then.
+    fn selects_any(&self, i: &Insn, count: usize) -> bool {
+        self.write_mask(i) & (u64::MAX >> (u64::BITS as usize - count)) != 0
+    }
+
     /// vmovups/vmovdqu*/vmovdqa* loads (reg <- reg/mem) with merge or zero masking.
     fn vector_load(
         &mut self,
@@ -88,7 +94,7 @@ impl Cpu {
             return Err(Exception::invalid_opcode());
         }
         let bytes = self.vector_bytes(i, Rounding::None)?;
-        if aligned {
+        if aligned && self.selects_any(i, bytes / element) {
             self.check_move_alignment(i, next, bytes)?;
         }
         let mask = self.write_mask(i);
@@ -125,7 +131,7 @@ impl Cpu {
         if i.evex_zeroing && maskable {
             return Err(Exception::invalid_opcode());
         }
-        if aligned {
+        if aligned && self.selects_any(i, bytes / element) {
             self.check_move_alignment(i, next, bytes)?;
         }
         let address = self.evex_address(i, next, bytes)?;

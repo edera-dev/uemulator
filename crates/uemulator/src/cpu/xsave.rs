@@ -231,6 +231,12 @@ impl Cpu {
         in_use
     }
 
+    /// zmm16-31 have no name outside 64-bit mode, and are saved there as if in their initial
+    /// configuration, whatever they hold.
+    fn unreachable_components(&self) -> u64 {
+        if self.is_long64() { 0 } else { XCR0_HI16_ZMM }
+    }
+
     /// 0F 01 D1. CPL 0 only; x87 must stay enabled, unknown components and the AVX-without-SSE
     /// combination are #GP.
     pub(super) fn xsetbv(&mut self) -> ExecResult<()> {
@@ -290,12 +296,16 @@ impl Cpu {
             requested & XCR0_X87 != 0,
             requested & XCR0_SSE != 0,
         )?;
+        // MXCSR and its mask go with either of SSE and AVX (SDM vol. 1 13.7), in this format only.
+        if requested & (XCR0_SSE | XCR0_AVX) == XCR0_AVX {
+            self.save_mxcsr(address)?;
+        }
         self.save_vector_components(address, requested, Layout::Standard)?;
         let previous = self.read(address + XSTATE_BV_OFFSET, 8)?;
         self.write(
             address + XSTATE_BV_OFFSET,
             8,
-            (previous & !requested) | requested,
+            (previous & !requested) | (requested & !self.unreachable_components()),
         )
     }
 
@@ -360,14 +370,24 @@ impl Cpu {
         };
         for part in &COMPONENTS {
             match component(part.bit) {
-                // `component` never asks for MxcsrOnly, which only fast fxrstor uses
-                LegacyRestore::Skip | LegacyRestore::MxcsrOnly => {}
-                LegacyRestore::Init => pending.initialize(part.bit),
+                LegacyRestore::Skip => {}
+                LegacyRestore::Init => {
+                    pending.initialize(part.bit, self.state_image_registers());
+                }
                 LegacyRestore::Load => self.load_component(address, part, layout, &mut pending)?,
             }
         }
         let cet = self.load_cet_components(address, components, component)?;
-        self.restore_legacy_region(address, component(XCR0_X87), component(XCR0_SSE))?;
+        // The standard format loads MXCSR for either of SSE and AVX, whatever XSTATE_BV says of
+        // them; in the compacted one it is part of the SSE component (SDM vol. 1 13.8).
+        let mxcsr = if compacted {
+            component(XCR0_SSE)
+        } else if requested & (XCR0_SSE | XCR0_AVX) != 0 {
+            LegacyRestore::Load
+        } else {
+            LegacyRestore::Skip
+        };
+        self.restore_legacy_region(address, component(XCR0_X87), component(XCR0_SSE), mxcsr)?;
         self.ymm_hi = pending.ymm_hi;
         self.opmask = pending.opmask;
         self.zmm_hi = pending.zmm_hi;
@@ -391,8 +411,7 @@ impl Cpu {
         for part in &SUPERVISOR_COMPONENTS {
             let base = address + supervisor_component_offset(components, part);
             let values: [u64; 3] = match restore(part.bit) {
-                // `restore` never says MxcsrOnly, which only fast fxrstor uses
-                LegacyRestore::Skip | LegacyRestore::MxcsrOnly => continue,
+                LegacyRestore::Skip => continue,
                 LegacyRestore::Init => [0; 3],
                 LegacyRestore::Load => {
                     let mut values = [0; 3];
@@ -482,7 +501,9 @@ impl Cpu {
         // read back each time. x87 and SSE count as in use, which XINUSE allows (SDM 13.6), so
         // the legacy region is always written; the offsets stay those of XCOMP_BV, which is
         // still `requested`.
-        let saved = requested & !(INIT_OPTIMIZED_COMPONENTS & !self.xinuse());
+        let saved = requested
+            & !(INIT_OPTIMIZED_COMPONENTS & !self.xinuse())
+            & !self.unreachable_components();
         let layout = Layout::Compacted {
             components: requested,
         };
@@ -503,7 +524,7 @@ impl Cpu {
         layout: Layout,
     ) -> ExecResult<()> {
         if requested & XCR0_AVX != 0 {
-            for k in 0..self.ymm_hi.len() {
+            for k in 0..self.state_image_registers() {
                 let at = address + layout.offset(&COMPONENTS[0]) + k as u64 * YMM_HIGH_STRIDE;
                 self.write128(at, self.ymm_hi[k])?;
             }
@@ -515,13 +536,13 @@ impl Cpu {
             }
         }
         if requested & XCR0_ZMM_HI256 != 0 {
-            for k in 0..self.zmm_hi.len() {
+            for k in 0..self.state_image_registers() {
                 let at = address + layout.offset(&COMPONENTS[2]) + k as u64 * ZMM_HI256_STRIDE;
                 self.write128(at, self.zmm_hi[k][0])?;
                 self.write128(at + 16, self.zmm_hi[k][1])?;
             }
         }
-        if requested & XCR0_HI16_ZMM != 0 {
+        if requested & XCR0_HI16_ZMM != 0 && self.is_long64() {
             for k in 0..self.zmm_extra.len() {
                 let at = address + layout.offset(&COMPONENTS[3]) + k as u64 * HI16_ZMM_STRIDE;
                 for (lane, value) in self.zmm_extra[k].into_iter().enumerate() {
@@ -546,8 +567,9 @@ impl Cpu {
         let base = address + layout.offset(part);
         match part.bit {
             XCR0_AVX => {
-                for k in 0..pending.ymm_hi.len() {
-                    pending.ymm_hi[k] = self.read128(base + k as u64 * YMM_HIGH_STRIDE)?;
+                let registers = self.state_image_registers();
+                for (k, half) in pending.ymm_hi[..registers].iter_mut().enumerate() {
+                    *half = self.read128(base + k as u64 * YMM_HIGH_STRIDE)?;
                 }
             }
             XCR0_OPMASK => {
@@ -556,12 +578,15 @@ impl Cpu {
                 }
             }
             XCR0_ZMM_HI256 => {
-                for k in 0..pending.zmm_hi.len() {
+                let registers = self.state_image_registers();
+                for (k, half) in pending.zmm_hi[..registers].iter_mut().enumerate() {
                     let at = base + k as u64 * ZMM_HI256_STRIDE;
-                    pending.zmm_hi[k] = [self.read128(at)?, self.read128(at + 16)?];
+                    *half = [self.read128(at)?, self.read128(at + 16)?];
                 }
             }
             XCR0_PKRU => pending.pkru = self.read(base, 4)? as u32,
+            // zmm16-31 cannot be named outside 64-bit mode, and keep their values.
+            _ if !self.is_long64() => {}
             _ => {
                 for k in 0..pending.zmm_extra.len() {
                     let at = base + k as u64 * HI16_ZMM_STRIDE;
@@ -586,12 +611,14 @@ struct VectorState {
 }
 
 impl VectorState {
-    fn initialize(&mut self, bit: u64) {
+    /// `registers`: `Cpu::state_image_registers`.
+    fn initialize(&mut self, bit: u64, registers: usize) {
         match bit {
             XCR0_PKRU => self.pkru = 0,
-            XCR0_AVX => self.ymm_hi = [0; 16],
+            XCR0_AVX => self.ymm_hi[..registers].fill(0),
             XCR0_OPMASK => self.opmask = [0; 8],
-            XCR0_ZMM_HI256 => self.zmm_hi = [[0; 2]; 16],
+            XCR0_ZMM_HI256 => self.zmm_hi[..registers].fill([0; 2]),
+            _ if registers < self.zmm_extra.len() => {}
             _ => self.zmm_extra = [[0; 4]; 16],
         }
     }

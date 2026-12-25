@@ -61,6 +61,7 @@ pub(crate) mod sys;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod vcpus;
+mod vector_forms;
 mod vme;
 mod wall_clock;
 mod x87_float;
@@ -2227,9 +2228,12 @@ impl Cpu {
     /// instruction (`pmu.rs`).
     pub(crate) fn exec_interpreted(&mut self, insn: &decode::Insn) -> ExecResult<()> {
         if self.pmu.precise {
-            return self.exec_observed(insn);
+            return self
+                .exec_observed(insn)
+                .map_err(|exception| self.operand_fault(insn, exception));
         }
         self.exec(insn)
+            .map_err(|exception| self.operand_fault(insn, exception))
     }
 
     /// Records the instruction about to run in `trace`, when tracing.

@@ -1,3 +1,4 @@
+use super::vector_forms;
 use super::{SEG_CS, SEG_DS, SEG_ES, SEG_FS, SEG_GS, SEG_SS};
 
 /// What decoding depends on: the code segment's default sizes, and whether REX and the 64-bit
@@ -480,7 +481,7 @@ fn invalid_in_long_mode(opcode: u8) -> bool {
             | 0x1e | 0x1f // push/pop ds
             | 0x27 | 0x2f | 0x37 | 0x3f // daa das aaa aas
             | 0x60 | 0x61 // pusha popa
-            | 0x62 // bound (EVEX, not supported)
+            | 0x62 // bound (EVEX is not in this map)
             | 0x82 // group 1 alias
             | 0x9a // far call
             | 0xce // into
@@ -493,6 +494,39 @@ fn invalid_in_long_mode(opcode: u8) -> bool {
 #[cfg(test)]
 pub(crate) fn decode(bytes: &[u8]) -> Result<Insn, DecodeErr> {
     decode_in_mode(bytes, CodeMode::Long64)
+}
+
+/// Whether the instruction exists under the 66, F2 and F3 prefixes it has. Most opcodes ignore the
+/// ones they have no use for; these are assigned with none only (the SDM writes them "NP"), or
+/// mean something else under one, and are #UD under the rest.
+fn prefixes_exist(i: &Insn) -> bool {
+    const MOVNTI: u16 = 0x1c3;
+    const GROUP7: u16 = 0x101;
+    const MODRM_XGETBV: u8 = 0xd0;
+    const MODRM_XSETBV: u8 = 0xd1;
+    const GROUP9: u16 = 0x1c7;
+    const GROUP15: u16 = 0x1ae;
+    const INVPCID: u16 = 0x282;
+    let none = !i.p66 && i.rep == 0;
+    let memory = i.md != MODRM_MOD_REGISTER;
+    match (i.op, i.reg & 7) {
+        (MOVNTI, _) => none,
+        (GROUP7, _) if matches!(i.modrm, MODRM_XGETBV | MODRM_XSETBV) => none,
+        // xrstors, xsavec, xsaves
+        (GROUP9, 3..=5) if memory => none,
+        // fxsave, fxrstor, ldmxcsr, stmxcsr, xsave, xrstor
+        (GROUP15, 0..=5) if memory => none,
+        // xsaveopt, with 66 clwb, with F3 clrssbsy
+        (GROUP15, 6) if memory => i.rep != REP_F2,
+        // clflush, with 66 clflushopt
+        (GROUP15, 7) if memory => i.rep == 0,
+        // rdfsbase and its kin under F3 are for 64-bit code; incssp
+        (GROUP15, 0..=3) => i.rep == 0 || i.mode == CodeMode::Long64,
+        // lfence, mfence, sfence
+        (GROUP15, _) => i.rep != 0 || !i.p66,
+        (INVPCID, _) => i.rep == 0,
+        _ => true,
+    }
 }
 
 /// The instructions LOCK is allowed on (SDM vol. 2, LOCK), and only with a memory destination;
@@ -596,8 +630,15 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
                 .is_some_and(|&b| b >> 6 == MODRM_MOD_REGISTER));
     // Registers 16-31 (EVEX.R', V' and X on a register operand); added once ModRM is known.
     let (mut high_reg, mut high_rm, mut high_vvvv) = (0u8, 0u8, 0u8);
-    // Outside 64-bit mode 62 is `bound`.
-    if long && op == EVEX_PREFIX {
+    // Whether vvvv (with EVEX.V') is anything but all ones, as encoded.
+    let mut vvvv_used = false;
+    // Outside 64-bit mode 62 is `bound` unless ModRM.mod would be 3, as with les and VEX.
+    let is_evex = op == EVEX_PREFIX
+        && (long
+            || bytes
+                .get(r.pos)
+                .is_some_and(|&b| b >> 6 == MODRM_MOD_REGISTER));
+    if is_evex {
         // Same restriction as VEX: legacy operand-size, repeat, lock and REX prefixes are #UD.
         if i.p66 || i.rep != 0 || i.lock || rex != 0 {
             return Err(DecodeErr::Invalid);
@@ -607,6 +648,7 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
         if p0 & EVEX_P0_MUST_BE_ZERO != 0
             || p1 & EVEX_P1_MUST_BE_ONE == 0
             || !(MAP_0F..=MAP_0F3A).contains(&evex_map)
+            || (!long && p2 & EVEX_V_PRIME == 0)
         {
             return Err(DecodeErr::Invalid);
         }
@@ -620,12 +662,19 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
         if w {
             synthesized |= REX_W;
         }
-        rex = synthesized;
-        high_reg = (p0 & EVEX_R_PRIME == 0) as u8;
-        high_rm = (p0 & EVEX_X == 0) as u8;
         high_vvvv = (p2 & EVEX_V_PRIME == 0) as u8;
         i.evex = true;
         i.vex_v = (!(p1 >> VEX_VVVV_SHIFT) & VEX_VVVV_MASK) | high_vvvv << 4;
+        vvvv_used = i.vex_v != 0;
+        if long {
+            rex = synthesized;
+            high_reg = (p0 & EVEX_R_PRIME == 0) as u8;
+            high_rm = (p0 & EVEX_X == 0) as u8;
+        } else {
+            // Registers 8-31 do not exist: B, R' and the top bit of vvvv are ignored.
+            rex = synthesized & REX_W | REX_FIRST;
+            i.vex_v &= 7;
+        }
         match p1 & VEX_PP_MASK {
             VEX_PP_66 => i.p66 = true,
             VEX_PP_F3 => i.rep = 1,
@@ -680,6 +729,7 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
         };
         i.vex = true;
         i.vex_v = !(payload >> VEX_VVVV_SHIFT) & VEX_VVVV_MASK;
+        vvvv_used = i.vex_v != 0;
         if !long {
             i.vex_v &= 7;
         }
@@ -834,12 +884,58 @@ pub(crate) fn decode_in_mode(bytes: &[u8], mode: CodeMode) -> Result<Insn, Decod
         }
     }
     // Last, so that a fault fetching the rest of the instruction comes before the #UD.
-    if i.lock && !takes_lock_prefix(map, opb, &i) {
+    if i.lock && !takes_lock_prefix(map, opb, &i) || !prefixes_exist(&i) {
         return Err(DecodeErr::Invalid);
+    }
+    if i.vex || i.evex {
+        // V' belongs to the index of a gather or scatter, whose vvvv must still be all ones.
+        if i.evex && is_gather_opcode(opb, true) && map == MAP_0F38 {
+            vvvv_used = i.vex_v & VEX_VVVV_MASK != 0;
+        }
+        if !vector_forms::exists(&i, map, opb, vvvv_used) {
+            return Err(DecodeErr::Invalid);
+        }
+        if !long {
+            if ignores_w_outside_long_mode(map, opb, &i) {
+                i.rex &= !REX_W;
+                i.opsize = 4;
+            }
+            if i.vex && map == MAP_0F3A && matches!(opb, OP_VBLENDVPS..=OP_VPBLENDVB) {
+                // The register number in imm8[7:4] has no high half to name either.
+                i.imm &= 0x7f;
+            }
+        }
     }
     i.ss_default = !long && (i.base == REG_RSP || i.base == REG_RBP);
     i.len = r.pos as u8;
     Ok(i)
+}
+
+const OP_VBLENDVPS: u8 = 0x4a;
+const OP_VPBLENDVB: u8 = 0x4c;
+
+/// VEX and EVEX instructions whose W is the size of a general register or of memory moved like
+/// one. Outside 64-bit code hardware ignores it; the SDM's opcode tables call W=1 not encodable.
+fn ignores_w_outside_long_mode(map: u16, opcode: u8, i: &Insn) -> bool {
+    let scalar = i.rep != 0;
+    match (map, opcode) {
+        // vcvtsi2ss family, vcvt(t)ss2si; EVEX adds the unsigned ones
+        (MAP_0F, 0x2a | 0x2c | 0x2d) => scalar,
+        (MAP_0F, 0x78 | 0x79 | 0x7b) => i.evex && scalar,
+        // vmovd/vmovq to and from a general register
+        (MAP_0F, 0x6e | 0x7e) => i.p66,
+        // kmovd/kmovq to and from a general register
+        (MAP_0F, 0x92 | 0x93) => i.vex && scalar,
+        // andn, blsr group, bzhi/pext/pdep, mulx, bextr and the flagless shifts
+        (MAP_0F38, 0xf2 | 0xf3 | 0xf5 | 0xf6 | 0xf7) => i.vex,
+        // vpbroadcastd/q from a general register
+        (MAP_0F38, 0x7c) => i.evex,
+        // vpextrd/q, vpinsrd/q
+        (MAP_0F3A, 0x16 | 0x22) => true,
+        // rorx
+        (MAP_0F3A, 0xf0) => i.vex,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

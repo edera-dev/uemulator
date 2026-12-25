@@ -1,4 +1,4 @@
-use super::decode::{self, DecodeErr, Insn};
+use super::decode::{self, CodeMode, DecodeErr, Insn};
 use super::exception::{Exception, VECTOR_GENERAL_PROTECTION, VECTOR_PAGE_FAULT};
 use super::flags::*;
 use super::pku::{PKRU_ACCESS_DISABLE, PKRU_WRITE_DISABLE};
@@ -2049,6 +2049,71 @@ impl Cpu {
                 .map_err(stack_fault_for_non_canonical)?;
         }
         Ok(())
+    }
+
+    /// Raises the fault an access to any of these bytes would, without the access. What stores
+    /// more than one `write` does calls it first: a store that faults has written nothing, and CR2
+    /// is the first byte that could not be reached.
+    pub(super) fn probe(&mut self, linear: u64, bytes: u64, access: AccessKind) -> ExecResult<()> {
+        self.translate(linear, access, false)?;
+        let last_page = linear.wrapping_add(bytes - 1) & !PAGE_OFFSET_MASK;
+        let mut page = linear & !PAGE_OFFSET_MASK;
+        while page != last_page {
+            page = page.wrapping_add(PAGE_SIZE);
+            self.translate(page, access, false)?;
+        }
+        Ok(())
+    }
+
+    /// The fault `i` reports for `exception`: a memory operand at a non-canonical address is
+    /// #SS(0) rather than #GP(0) if its base register is rsp or rbp (SDM vol. 3 6.15, vector 12),
+    /// although segments mean nothing else in 64-bit mode. The accesses themselves do not know the
+    /// instruction, so this looks at it again afterwards, with the registers it started from.
+    #[cold]
+    pub(crate) fn operand_fault(&self, i: &Insn, exception: Exception) -> Exception {
+        // Of the instructions that take an operand like that, the privileged ones (lgdt, ltr, ...)
+        // check CPL before they look at it.
+        const PRIVILEGED_GROUPS: [u16; 2] = [0x100, 0x101];
+        const LONGEST_OPERAND: u64 = 64;
+        const MODRM_MOD_REGISTER: u8 = 3;
+        const GPR_RBP: usize = 5;
+        let through_ss = i.mode == CodeMode::Long64
+            && i.md != MODRM_MOD_REGISTER
+            && (i.base == GPR_RSP as u8 || i.base == GPR_RBP as u8)
+            && !matches!(i.seg as usize, SEG_FS | SEG_GS);
+        if !through_ss || (self.cpl != 0 && PRIVILEGED_GROUPS.contains(&i.op)) {
+            return exception;
+        }
+        let start = self.effective_address(i, self.rip.wrapping_add(i.len as u64));
+        if self.is_canonical_linear(start)
+            && self.is_canonical_linear(start.wrapping_add(LONGEST_OPERAND - 1))
+        {
+            return exception;
+        }
+        stack_fault_for_non_canonical(exception)
+    }
+
+    /// `operand_fault` for a fault from generated code, which leaves `rip` on the instruction.
+    #[cfg(feature = "jit")]
+    pub(crate) fn block_fault(&mut self, exception: Exception) -> Exception {
+        let general_protection = matches!(
+            exception,
+            Exception::Fault {
+                vector: VECTOR_GENERAL_PROTECTION,
+                error_code: Some(0),
+                ..
+            }
+        );
+        if !general_protection || !self.is_long64() {
+            return exception;
+        }
+        match self.fetch_decode() {
+            Ok(insn) => self.operand_fault(&insn, exception),
+            Err(_) => {
+                self.drop_vmexit_request();
+                exception
+            }
+        }
     }
 
     /// Access by the CPU itself (see `translate`), independent of CPL.

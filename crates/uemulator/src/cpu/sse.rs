@@ -134,6 +134,7 @@ struct FpEnv {
     denormals_are_zero: bool,
     flush_to_zero: bool,
     underflow_masked: bool,
+    overflow_masked: bool,
     flags: u32,
     /// MXCSR already holds the precision flag and masks it, the steady state of float-heavy code:
     /// whether this instruction is inexact cannot change MXCSR or raise anything, so the host
@@ -148,6 +149,7 @@ impl FpEnv {
             denormals_are_zero: mxcsr & MXCSR_DAZ != 0,
             flush_to_zero: mxcsr & MXCSR_FTZ != 0,
             underflow_masked: mxcsr & MXCSR_UNDERFLOW_MASK != 0,
+            overflow_masked: mxcsr & FLAG_OVERFLOW << MXCSR_MASK_SHIFT != 0,
             flags: 0,
             precision_sticky: mxcsr & FLAG_PRECISION != 0
                 && mxcsr & FLAG_PRECISION << MXCSR_MASK_SHIFT != 0,
@@ -377,7 +379,9 @@ pub(super) fn split_significand(significand: u128, shift: u32) -> (u128, u128, u
 /// Tininess is detected after rounding with an unbounded exponent, as on x86 (SDM vol. 1,
 /// 4.9.1.5): a value whose coarser subnormal grid alone rounds it up to the smallest normal is
 /// still tiny. FTZ (with underflow masked) replaces any tiny result, even an exact one, by a
-/// signed zero and reports underflow and precision, as hardware does.
+/// signed zero and reports underflow and precision, as hardware does. An overflow or underflow
+/// that is not masked delivers no result, so precision then says whether the value fits the
+/// format's precision with an unbounded exponent, not whether it survived being forced into range.
 fn round_pack(
     env: &mut FpEnv,
     format: Format,
@@ -399,6 +403,7 @@ fn round_pack(
     let mut kept = kept as u64;
     let mut exponent = exponent;
     let sign_bits = if sign { format.sign_bit() } else { 0 };
+    let flags_before = env.flags;
     if inexact {
         env.flags |= FLAG_PRECISION;
     }
@@ -410,7 +415,14 @@ fn round_pack(
                 env.flags |= FLAG_UNDERFLOW | FLAG_PRECISION;
                 return format.zero(sign);
             }
-            if inexact || !env.underflow_masked {
+            if !env.underflow_masked {
+                let (_, lost, _) = split_significand(significand, WIDE_LEADING_BIT - fraction_bits);
+                env.flags &= !FLAG_PRECISION;
+                env.flags |= FLAG_UNDERFLOW | flags_before;
+                if lost != 0 {
+                    env.flags |= FLAG_PRECISION;
+                }
+            } else if inexact {
                 env.flags |= FLAG_UNDERFLOW;
             }
         }
@@ -422,7 +434,10 @@ fn round_pack(
         exponent += 1;
     }
     if exponent > format.max_exponent() {
-        env.flags |= FLAG_OVERFLOW | FLAG_PRECISION;
+        env.flags |= FLAG_OVERFLOW;
+        if env.overflow_masked {
+            env.flags |= FLAG_PRECISION;
+        }
         let to_infinity = match env.rounding {
             ROUND_NEAREST_EVEN => true,
             ROUND_DOWN => sign,
@@ -973,6 +988,7 @@ fn reciprocal(format: Format, bits: u64, square_root: bool) -> u64 {
         denormals_are_zero: true,
         flush_to_zero: true,
         underflow_masked: true,
+        overflow_masked: true,
         flags: 0,
         precision_sticky: false,
     };
@@ -1253,6 +1269,14 @@ impl Cpu {
             0xf7 => {
                 let data = self.mm_get(reg);
                 let selector = self.mm_get(rm);
+                // A byte that cannot be stored faults before any is.
+                for k in 0..MMX_QWORD_BYTES as u64 {
+                    if (selector >> (8 * k + 7)) & 1 != 0 {
+                        let offset = self.gpr[GPR_RDI].wrapping_add(k) & address_mask(i);
+                        let addr = self.linear_address(i, offset)?;
+                        self.translate(addr, super::mem::AccessKind::Write, false)?;
+                    }
+                }
                 for k in 0..MMX_QWORD_BYTES as u64 {
                     if (selector >> (8 * k + 7)) & 1 != 0 {
                         let offset = self.gpr[GPR_RDI].wrapping_add(k) & address_mask(i);
@@ -1292,7 +1316,10 @@ impl Cpu {
                     r
                 };
                 self.fp_commit(&fp)?;
-                self.mmx_enter();
+                // Only an mm operand touches the x87 stack.
+                if mem_addr.is_none() {
+                    self.mmx_enter();
+                }
                 self.xmm[reg as usize] = r;
             }
             // cvtps2pi/cvttps2pi mm, xmm/m64 (Np) and cvtpd2pi/cvttpd2pi mm, xmm/m128 (66)
@@ -1828,6 +1855,14 @@ impl Cpu {
             0xf7 => {
                 let data = dst;
                 let selector = self.xmm[rm_reg];
+                // A byte that cannot be stored faults before any is.
+                for k in 0..16u64 {
+                    if (selector >> (8 * k + 7)) & 1 != 0 {
+                        let offset = self.gpr[GPR_RDI].wrapping_add(k) & address_mask(i);
+                        let addr = self.linear_address(i, offset)?;
+                        self.translate(addr, super::mem::AccessKind::Write, false)?;
+                    }
+                }
                 for k in 0..16u64 {
                     if (selector >> (8 * k + 7)) & 1 != 0 {
                         let offset = self.gpr[GPR_RDI].wrapping_add(k) & address_mask(i);
@@ -5037,6 +5072,56 @@ mod tests {
             MIN_NORMAL_SINGLE
         );
         assert_eq!(env.flags, 0);
+    }
+
+    /// Recorded on hardware: an unmasked overflow or underflow delivers no result, so precision
+    /// is only what rounding to the format's precision lost.
+    #[test]
+    fn unmasked_range_exceptions_report_precision_for_an_unbounded_exponent() {
+        const OVERFLOW_UNMASKED: u32 = MXCSR_RESET & !(FLAG_OVERFLOW << MXCSR_MASK_SHIFT);
+        const UNDERFLOW_UNMASKED: u32 = MXCSR_RESET & !(FLAG_UNDERFLOW << MXCSR_MASK_SHIFT);
+        let above_one = 1.0 + f64::EPSILON;
+        let smallest_normal = f64::MIN_POSITIVE;
+        let cases = [
+            (OVERFLOW_UNMASKED, 2f64.powi(1023), 2.0, FLAG_OVERFLOW),
+            (
+                OVERFLOW_UNMASKED,
+                2f64.powi(1023) * above_one,
+                2.0 * above_one,
+                FLAG_OVERFLOW | FLAG_PRECISION,
+            ),
+            (UNDERFLOW_UNMASKED, smallest_normal, 0.5, FLAG_UNDERFLOW),
+            // loses its last bit as a subnormal only
+            (
+                UNDERFLOW_UNMASKED,
+                smallest_normal * above_one,
+                0.5,
+                FLAG_UNDERFLOW,
+            ),
+            (
+                UNDERFLOW_UNMASKED,
+                2f64.powi(-1000) * above_one,
+                2f64.powi(-1000) * above_one,
+                FLAG_UNDERFLOW | FLAG_PRECISION,
+            ),
+            (
+                MXCSR_RESET,
+                smallest_normal * above_one,
+                0.5,
+                FLAG_UNDERFLOW | FLAG_PRECISION,
+            ),
+        ];
+        for (mxcsr, a, b, flags) in cases {
+            let mut env = FpEnv::new(mxcsr);
+            arithmetic(
+                &mut env,
+                DOUBLE,
+                Arithmetic::Multiply,
+                a.to_bits(),
+                b.to_bits(),
+            );
+            assert_eq!(env.flags, flags, "{a:e} * {b:e} with mxcsr {mxcsr:#x}");
+        }
     }
 
     #[test]

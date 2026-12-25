@@ -28,6 +28,7 @@ const BYTE_MASK: u64 = 0xff;
 const WORD_MASK: u64 = 0xffff;
 const DWORD_MASK: u64 = 0xffff_ffff;
 
+const REX_W: u8 = 8;
 const REX_B: u8 = 1;
 pub(crate) const OP_IRET: u16 = 0xcf;
 
@@ -166,10 +167,15 @@ fn selector_error_code(sel: u16) -> u32 {
     (sel & !SELECTOR_RPL_MASK) as u32
 }
 
-/// Operand size of push/pop/pushf/popf in 64-bit mode: 8 bytes, or 2 with a 66 prefix. REX.W
-/// is irrelevant and 4 is not encodable, so `Insn::opsize` must not be used for these.
+/// `Insn::rep` of the f3 prefix that makes 90 a pause.
+const REP_PAUSE: u8 = 1;
+
+/// Operand size of push/pop/pushf/popf in 64-bit mode: 8 bytes, or 2 with a 66 prefix and no
+/// REX.W. 4 is not encodable, so `Insn::opsize` must not be used for these.
 fn stack_operand_size(i: &Insn) -> u8 {
     match (i.mode, i.p66) {
+        // REX.W wins over an operand size prefix, as everywhere.
+        (CodeMode::Long64, _) if i.rex & REX_W != 0 => 8,
         (CodeMode::Long64, false) => 8,
         (CodeMode::Long64, true) => 2,
         (CodeMode::Bits32, false) | (CodeMode::Bits16, true) => 4,
@@ -1253,8 +1259,29 @@ impl Cpu {
         next: u64,
         run: impl FnOnce(&mut Self, &Insn, u64, &mut u64) -> ExecResult<()>,
     ) -> ExecResult<()> {
+        const CMPS_AND_SCAS: [u16; 4] = [0xa6, 0xa7, 0xae, 0xaf];
+        let flags_before = (
+            self.eflags,
+            self.lazy_op,
+            self.lazy_size,
+            self.lazy_dst,
+            self.lazy_src,
+            self.lazy_src2,
+        );
         let mut iterations = 0;
         let result = run(self, i, next, &mut iterations);
+        if result.is_err() && CMPS_AND_SCAS.contains(&i.op) {
+            // SDM REP: a fault on a later element leaves the flags as they were before the
+            // instruction, while rsi, rdi and rcx have advanced.
+            (
+                self.eflags,
+                self.lazy_op,
+                self.lazy_size,
+                self.lazy_dst,
+                self.lazy_src,
+                self.lazy_src2,
+            ) = flags_before;
+        }
         self.icount += iterations;
         self.pmu.unretired += iterations;
         result
@@ -1820,9 +1847,10 @@ impl Cpu {
                 }
             }
             // nop, or xchg r8, rax with REX.B. pause (f3 90) is a nop to this vCPU, but a spin
-            // loop is waiting for another one, so it gives up the rest of its quantum.
+            // loop is waiting for another one, so it gives up the rest of its quantum. REX.B does
+            // not turn pause into an xchg.
             0x90 => {
-                if i.rex & REX_B != 0 {
+                if i.rex & REX_B != 0 && i.rep != REP_PAUSE {
                     let r = 8;
                     let a = self.read_gpr(0, osz, true);
                     let b = self.read_gpr(r, osz, true);
@@ -2017,6 +2045,16 @@ impl Cpu {
                     error_code: None,
                     software: true,
                 });
+            }
+            // int1 (icebp): a #DB with trap semantics that marks nothing in DR6 and, unlike int3,
+            // ignores the gate's DPL.
+            0xf1 => {
+                self.software_interrupt = Some(SoftwareInterrupt {
+                    start: self.rip,
+                    int_n: false,
+                });
+                self.rip = next;
+                return Err(Exception::fault(super::debug::VECTOR_DEBUG, None));
             }
             // int imm8
             0xcd => {
@@ -2315,6 +2353,7 @@ impl Cpu {
             0x134 => return self.do_sysenter(),
             0x135 => return self.do_sysexit(),
             OP_SYSRET => return self.do_sysret(i),
+            0x1b2 | 0x1b4 | 0x1b5 => self.load_far_pointer(i, next)?,
             // clts
             0x106 => {
                 self.need_cpl0()?;
@@ -2465,8 +2504,9 @@ impl Cpu {
                 let r = self.imul_truncated(a, b, osz);
                 self.write_gpr(i.reg, osz, true, r);
             }
-            // cmpxchg r/m, r. The destination is stored even when the compare fails, as on
-            // hardware, so a write fault is taken either way.
+            // cmpxchg r/m, r. A memory destination is stored even when the compare fails, as on
+            // hardware, so a write fault is taken either way. A register is left alone, bits
+            // 63:32 included.
             0x1b0 | 0x1b1 => {
                 let size = if op == 0x1b0 { 1 } else { osz };
                 let loc = self.modrm_location(i, next)?;
@@ -2479,7 +2519,9 @@ impl Cpu {
                     let src = self.read_gpr(i.reg, size, rex);
                     self.store_result(loc, size, i, src, saved)?;
                 } else {
-                    self.store_result(loc, size, i, dest, saved)?;
+                    if let Loc::Mem(_) = loc {
+                        self.store_result(loc, size, i, dest, saved)?;
+                    }
                     self.write_gpr(0, size, true, dest);
                 }
             }
@@ -14968,11 +15010,18 @@ mod exec_tests {
     }
 
     #[test]
-    fn into_and_the_one_byte_int1_are_not_available_in_64_bit_mode() {
+    fn into_is_not_available_in_64_bit_mode() {
         let (_, stop) = run_regs_stop(code::INTO, &[]);
         assert_eq!(stop, ud());
-        let (_, stop) = run_regs_stop(code::INT1, &[]);
-        assert_eq!(stop, ud(), "icebp (f1) is not implemented");
+    }
+
+    #[test]
+    fn int1_raises_a_debug_trap_that_marks_nothing_in_dr6() {
+        let dr6 = Harness::new(&[]).cpu.dr[6];
+        let (pair, stop) = run_regs_stop(code::INT1, &[]);
+        assert!(matches!(stop, Stop::Fault { vector: 1, .. }), "{stop:?}");
+        assert_eq!(pair.cpu().rip, CODE_BASE + 1);
+        assert_eq!(pair.cpu().dr[6], dr6);
     }
 
     #[test]

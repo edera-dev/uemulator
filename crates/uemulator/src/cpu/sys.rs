@@ -534,6 +534,10 @@ impl Cpu {
         const OP_MOV_FROM_DR: u16 = 0x121;
         const OP_MOV_TO_CR: u16 = 0x122;
         const CR8: usize = 8;
+        // A control register that does not exist is #UD at any CPL.
+        if matches!(i.op, OP_MOV_FROM_CR | OP_MOV_TO_CR) && !matches!(i.reg, 0 | 2..=4 | 8) {
+            return Err(Exception::invalid_opcode());
+        }
         self.need_cpl0()?;
         // Outside 64-bit mode, compatibility mode included, the moves are 32 bits wide: a read
         // clears the register's upper half and a write ignores it.
@@ -2977,7 +2981,7 @@ mod sys_tests {
         #[test]
         fn monitor_and_mwait_are_privileged_and_check_ecx() {
             for code in [MONITOR, MWAIT] {
-                assert_general_protection_zero(code, user_mode);
+                assert_invalid_opcode(code, user_mode);
             }
             assert_general_protection_zero(MONITOR, |h| h.cpu.gpr[RCX] = 1);
             assert_general_protection_zero(MONITOR, |h| h.cpu.gpr[RDX] = 1);

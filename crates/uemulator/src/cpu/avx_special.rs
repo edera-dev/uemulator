@@ -196,6 +196,7 @@ impl Cpu {
             mask[half] = (mask[half] & !element_mask) | if set { element_mask } else { 0 };
         }
         let mut failure = None;
+        let mut loaded = false;
         for k in 0..count {
             let (half, shift) = (
                 k * element_bytes / LANE_BYTES,
@@ -222,6 +223,7 @@ impl Cpu {
                     let element_mask = ((1u128 << (element_bytes * 8)) - 1) << shift;
                     dest[half] = (dest[half] & !element_mask) | ((value as u128) << shift);
                     mask[half] &= !element_mask;
+                    loaded = true;
                 }
                 Err(error) => {
                     failure = Some(error);
@@ -239,10 +241,20 @@ impl Cpu {
                 }
             }
         }
-        (self.xmm[reg], self.ymm_hi[reg]) = (dest[0], dest[1]);
+        if !i.vex_l {
+            mask[1] = 0;
+        }
         (self.xmm[mask_reg], self.ymm_hi[mask_reg]) = (mask[0], mask[1]);
-        self.clear_zmm_upper(reg);
         self.clear_zmm_upper(mask_reg);
+        // Each element that arrives is a write of the whole destination, zeroing what lies above
+        // the vector length: a fault on the first one leaves the register alone.
+        if loaded || failure.is_none() {
+            if !i.vex_l {
+                dest[1] = 0;
+            }
+            (self.xmm[reg], self.ymm_hi[reg]) = (dest[0], dest[1]);
+            self.clear_zmm_upper(reg);
+        }
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -301,27 +313,33 @@ impl Cpu {
                 self.write_gpr(i.reg, 4, true, mask);
             }
             // cvtps2pd / cvtdq2pd widen; cvtpd2ps / cvt(t)pd2dq narrow. Each half goes through
-            // the legacy kernel, which owns rounding, exceptions and MXCSR.
+            // the legacy kernel, which owns rounding and exceptions; MXCSR is one instruction's.
             (OPCODE_MAP_0F, 0x5a, Np) | (OPCODE_MAP_0F, 0xe6, F3) => {
                 gate!();
                 require!(i.vex_v == 0);
                 let (source, _) = self.vector_operand(i, next, if l { 16 } else { 8 })?;
-                let low = self.run_legacy_registers(i, 0, source)?;
-                let high = if l {
-                    self.run_legacy_registers(i, 0, source >> 64)?
-                } else {
-                    0
-                };
+                let (low, high) = self.gathering_fp_flags(|cpu| {
+                    let low = cpu.run_legacy_registers(i, 0, source)?;
+                    let high = if l {
+                        cpu.run_legacy_registers(i, 0, source >> 64)?
+                    } else {
+                        0
+                    };
+                    Ok((low, high))
+                })?;
                 self.set_vector(reg, low, high, l);
             }
             (OPCODE_MAP_0F, 0x5a, P66) | (OPCODE_MAP_0F, 0xe6, P66 | F2) => {
                 gate!();
                 require!(i.vex_v == 0);
                 let (low, high) = self.vector_operand(i, next, operand_bytes)?;
-                let mut result = self.run_legacy_registers(i, 0, low)? & u64::MAX as u128;
-                if l {
-                    result |= (self.run_legacy_registers(i, 0, high)? & u64::MAX as u128) << 64;
-                }
+                let result = self.gathering_fp_flags(|cpu| {
+                    let mut result = cpu.run_legacy_registers(i, 0, low)? & u64::MAX as u128;
+                    if l {
+                        result |= (cpu.run_legacy_registers(i, 0, high)? & u64::MAX as u128) << 64;
+                    }
+                    Ok(result)
+                })?;
                 self.set_vector(reg, result, 0, false);
             }
             // psllw/pslld/psllq/psrlw/psrld/psrlq/psraw/psrad by the low quadword of an xmm/m128
