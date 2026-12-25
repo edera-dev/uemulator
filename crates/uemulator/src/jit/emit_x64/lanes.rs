@@ -148,6 +148,8 @@ pub(super) struct VectorCache {
     pub lanes: LaneState,
     last_used: [u32; VECTOR_CACHE_SLOTS],
     clock: u32,
+    /// `clock` when the current instruction began: a slot used since may be an operand's.
+    instruction_began: u32,
 }
 
 impl VectorCache {
@@ -266,6 +268,7 @@ impl Gen<'_> {
         /// xmm0 as an implicit operand, and one so that a lane is not claimed over the operands
         /// next to it.
         const SPARE_LANES: u32 = 2;
+        self.vector_cache.instruction_began = self.vector_cache.clock;
         let insn = &self.insns[index as usize];
         let lanes = if insn.evex {
             VECTOR_LANES
@@ -311,12 +314,25 @@ impl Gen<'_> {
         self.a.leave_role(outer);
     }
 
+    /// In the later rounds of a loop, the slot the lane at `offset` has to be in for the next
+    /// round (`match_lanes`), if that is there for the taking.
+    fn slot_next_round_wants(&self, offset: i32) -> Option<usize> {
+        let (_, start) = self.later_rounds.as_ref()?;
+        let slot = start.vector_cache.lanes.slot_of(offset)?;
+        let cache = &self.vector_cache;
+        let unused = cache.lanes.slots[slot].is_none()
+            || !cache.lanes.is_dirty(slot) && cache.last_used[slot] <= cache.instruction_began;
+        unused.then_some(slot)
+    }
+
     /// The slot of the lane at `offset`, one taken from another lane if it has none, and whether
     /// it holds the lane's value.
     fn claim_slot(&mut self, offset: i32) -> (usize, bool) {
         let held = self.vector_cache.lanes.slot_of(offset);
         let slot = held.unwrap_or_else(|| {
-            let slot = self.vector_cache.victim();
+            let slot = self
+                .slot_next_round_wants(offset)
+                .unwrap_or_else(|| self.vector_cache.victim());
             // Otherwise the instruction's slow path would store the wrong lane.
             debug_assert!(
                 !self.vector_cache.lanes.is_dirty(slot),
@@ -447,19 +463,23 @@ impl Gen<'_> {
     }
 
     /// Whether the generator is at a branch back to the block's start, `target`, that
-    /// `vector_loop` can keep something across. Never without chaining, where one block is one
+    /// `vector_loop` can keep vector lanes or a flag record across. Never without chaining, where one block is one
     /// step (`--verify`).
     pub(super) fn is_vector_loop_branch(&self, target: u64) -> bool {
         self.addrs.chain != 0
             && target == self.entry_rip
-            && self.vector_cache.lanes.holds_something()
+            && (self.vector_cache.lanes.holds_something()
+                || self
+                    .pending_flags
+                    .is_some_and(|pending| pending.outlives_round()))
     }
 
-    /// If the block just generated branches back to its own start with vector lanes in slots,
-    /// generates it a second time from the state at that branch, for all rounds of the loop but
-    /// the first: what the first left in the slots stays there, and the state gates it passed
-    /// and the lanes it zeroed need no second look. The loop stores its registers only where it
-    /// leaves.
+    /// If the block just generated branches back to its own start with vector lanes in slots or a
+    /// flag record pending, generates it a second time from the state at that branch, for all
+    /// rounds of the loop but the first: what the first left in the slots stays there, the
+    /// state gates it passed and the lanes it zeroed need no second look, and the record stays
+    /// pending for the next round to replace. The loop stores its registers and flags only where
+    /// it leaves.
     ///
     /// The first copy is the only way in, so nothing has to establish that state but the branch
     /// itself. Whatever leaves the generated code in the middle of the loop comes back to the
@@ -473,12 +493,15 @@ impl Gen<'_> {
             return;
         };
         let exit = self.side_exits.remove(first);
-        let state = exit.loop_state.expect("just found");
+        let mut state = exit.loop_state.expect("just found");
         self.a.bind(exit.label);
         self.a.count_from(None, "loop entry");
         self.vector_cache = VectorCache::default();
         self.pending_flags = exit.flags;
-        self.flush_flags();
+        if !exit.flags.is_some_and(|pending| pending.outlives_round()) {
+            self.flush_flags();
+        }
+        state.pending_flags = self.pending_flags;
         self.prepaid_insns = exit.prepaid;
         self.count_exit(ExitSource::Branch, exit.next, exit.target);
         let outer = self.a.enter_role(Role::Exit);
@@ -486,7 +509,7 @@ impl Gen<'_> {
         self.forget_prepayment();
         self.pay_icount(exit.retired);
         self.a.jcc(NS, miss);
-        self.loop_miss = Some((miss, exit.lanes));
+        self.loop_miss = Some((miss, exit.lanes, state.pending_flags));
         self.a.leave_role(outer);
         let start = self.a.label();
         self.a.bind(start);
@@ -494,7 +517,8 @@ impl Gen<'_> {
         self.prepaid_insns = 0;
         self.first_join = self.insns.len();
         self.live = false;
-        // The later rounds come with whatever record their own branch left.
+        // The later rounds come with the same record pending, or with whatever their own branch
+        // stored.
         self.stored_flags = None;
         self.take_checked_state(&state);
         // `JoinState::fits` does not compare them, so a round must not count on any.
@@ -506,8 +530,8 @@ impl Gen<'_> {
         (self.inlined, self.flag_records_skipped) = counted;
     }
 
-    /// The taken side of a branch back to the start, `exit`, once its flag record is stored: on
-    /// to `start`, which expects `lanes`.
+    /// The taken side of a branch back to the start, `exit`, with its flag record stored or as
+    /// `start`, which expects `lanes`, has it: on to there.
     ///
     /// Through a link slot, which `Jit::install` fills in at once, and not a plain branch:
     /// another vCPU that writes to this code sets nothing this one looks at, but takes the
@@ -519,6 +543,8 @@ impl Gen<'_> {
         self.pay_icount(exit.retired);
         let start = self.a.label_offset(start).expect("bound before its loop");
         self.link_slot(exit.target, None, LinkEntry::Loop(start));
+        self.a.count_from(None, "unlinked loop");
+        self.flush_flags();
         self.write_back_lanes(lanes);
         self.rip_to(OPERAND, exit.target);
         self.count_transition(Transition::StubSamePage);
@@ -527,21 +553,53 @@ impl Gen<'_> {
     }
 
     /// Brings the slots and `Cpu` from the state `from` to `to`, whose zero lanes are all zero in
-    /// `from` too (`JoinState::fits`). Every value that has to move goes through `Cpu`.
+    /// `from` too (`JoinState::fits`). A value in another slot than `to` wants moves straight
+    /// there.
     fn match_lanes(&mut self, from: &LaneState, to: &LaneState) {
         let outer = self.a.enter_role(Role::VectorMove);
         let mut left = *from;
-        for slot in 0..VECTOR_CACHE_SLOTS {
+        for (slot, held) in from.slots.iter().enumerate() {
             // A slot `to` has as clean must be in `Cpu`: nothing after this stores it.
-            if from.slots[slot] == to.slots[slot] && to.is_dirty(slot) {
+            if held
+                .and_then(|offset| to.slot_of(offset))
+                .is_some_and(|wanted| to.is_dirty(wanted))
+            {
                 left.dirty &= !(1 << slot);
             }
         }
         left.zero_unwritten &= !to.zero_unwritten;
         self.write_back_lanes(&left);
+
+        // `sources[slot]`: the register `slot` still has to be copied from.
+        let mut sources = [None; VECTOR_CACHE_SLOTS];
+        for (slot, &wanted) in to.slots.iter().enumerate() {
+            sources[slot] = wanted
+                .and_then(|offset| from.slot_of(offset))
+                .filter(|&held| held != slot)
+                .map(|held| VECTOR_CACHE_FIRST + held as u8);
+        }
+        while let Some(pending) = sources.iter().position(Option::is_some) {
+            let is_read = |slot: usize| sources.contains(&Some(VECTOR_CACHE_FIRST + slot as u8));
+            let free =
+                (0..VECTOR_CACHE_SLOTS).find(|&slot| sources[slot].is_some() && !is_read(slot));
+            let Some(slot) = free else {
+                // Only cycles are left: one register of one of them waits elsewhere.
+                let register = VECTOR_CACHE_FIRST + pending as u8;
+                self.lane_copy(HOST_XMM_DST, register);
+                for source in sources
+                    .iter_mut()
+                    .filter(|source| **source == Some(register))
+                {
+                    *source = Some(HOST_XMM_DST);
+                }
+                continue;
+            };
+            let source = sources[slot].take().expect("just found");
+            self.lane_copy(VECTOR_CACHE_FIRST + slot as u8, source);
+        }
         for (slot, &wanted) in to.slots.iter().enumerate() {
             if let Some(offset) = wanted
-                && from.slots[slot] != wanted
+                && from.slot_of(offset).is_none()
             {
                 let register = VECTOR_CACHE_FIRST + slot as u8;
                 if from.is_zero(offset) {

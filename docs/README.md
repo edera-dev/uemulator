@@ -81,6 +81,7 @@ The design plans in [`plans/`](plans/README.md) are the source of truth for how 
 - [48-jit-lowering-layer.md](plans/48-jit-lowering-layer.md): one lowering for the three JIT backends: the parity census of which forms each lowers inline (`hack/jit/parity.sh`), the shared lowering layer, and x86-64 pinned registers and deferred flags (in progress).
 - [49-jit-one-to-one.md](plans/49-jit-one-to-one.md): toward one host instruction per guest instruction: how expansion is measured, how parallel measurements share the machine, the baseline, the results, what was dropped and what is left.
 - [50-jit-three-backends.md](plans/50-jit-three-backends.md): the same goal on aarch64, x86-64 and WebAssembly together: the rules parallel work follows, the workstreams, the baseline and the results.
+- [51-jit-x86-host.md](plans/51-jit-x86-host.md): the x86-64 JIT measured on a real x86-64 host for the first time: what became the host's own instruction, the counts and what is left.
 - [30-gdb-stub.md](plans/30-gdb-stub.md): the GDB remote stub, a sans-I/O protocol engine in the library that gdb and lldb attach to.
 - [`CLAUDE.md`](../CLAUDE.md): the project's test rules and the real-guest checks to run after touching particular subsystems.
 

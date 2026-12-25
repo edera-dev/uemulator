@@ -914,6 +914,57 @@ fn div_r64_quotient_and_remainder() {
     ]);
 }
 
+/// Every pair of edges, with the high half zero, the sign of the low half, or one that decides
+/// whether the quotient fits: the host's own division must raise no #DE of its own.
+#[test]
+fn division_edges() {
+    use crate::testkit::assert_jit_matches_interpreter;
+    const EDGES: [u64; 6] = [0, 1, 7, 0x8000_0000, 0x8000_0000_0000_0000, u64::MAX];
+    // The divisor in a pinned register, in one that is not, in memory, and in rax or rdx.
+    #[rustfmt::skip]
+    let forms: &[&[u8]] = &[
+        &[0xf7, 0xf1], // div ecx
+        &[0x48, 0xf7, 0xf1], // div rcx
+        &[0xf7, 0xf9], // idiv ecx
+        &[0x48, 0xf7, 0xf9], // idiv rcx
+        &[0x49, 0xf7, 0xf0], // div r8
+        &[0x41, 0xf7, 0xf8], // idiv r8d
+        &[0x48, 0xf7, 0x33], // div qword [rbx]
+        &[0xf7, 0x3b], // idiv dword [rbx]
+        &[0x48, 0xf7, 0xf0], // div rax
+        &[0x48, 0xf7, 0xfa], // idiv rdx
+    ];
+    for form in forms {
+        for divisor in EDGES {
+            for low in EDGES {
+                let signs = [
+                    ((low as i64) >> 63) as u64,
+                    (low as i32 >> 31) as u32 as u64,
+                ];
+                let below = divisor.wrapping_sub(1);
+                let mut highs = vec![0, signs[0], signs[1], below, divisor];
+                highs.sort_unstable();
+                highs.dedup();
+                for high in highs {
+                    // add r9, r9; <form>; setc r10b; hlt: a record waits across the division.
+                    let mut code = vec![0x4d, 0x01, 0xc9];
+                    code.extend_from_slice(form);
+                    code.extend_from_slice(&[0x41, 0x0f, 0x92, 0xc2, 0xf4]);
+                    // mov [rbx], rcx first, for the memory forms.
+                    code.splice(0..0, [0x48, 0x89, 0x0b]);
+                    assert_jit_matches_interpreter(&code, |harness| {
+                        seed_registers_and_memory(harness);
+                        harness.cpu.gpr[0] = low;
+                        harness.cpu.gpr[1] = divisor;
+                        harness.cpu.gpr[2] = high;
+                        harness.cpu.gpr[8] = divisor;
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn div_r64_with_a_128_bit_dividend() {
     // mov rdx, 1; xor eax, eax; mov rcx, 3; div rcx; hlt

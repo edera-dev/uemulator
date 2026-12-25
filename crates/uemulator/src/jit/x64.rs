@@ -64,6 +64,7 @@ pub const B: u8 = 2;
 pub const AE: u8 = 3;
 pub const E: u8 = 4;
 pub const NE: u8 = 5;
+pub const BE: u8 = 6;
 pub const S: u8 = 8;
 pub const NS: u8 = 9;
 pub const L: u8 = 12;
@@ -335,6 +336,27 @@ pub const VEX_PBROADCASTQ: VexOp = VexOp::map38(0x59);
 pub const VEX_PSRLVD: VexOp = VexOp::map38(0x45);
 pub const VEX_PSRAVD: VexOp = VexOp::map38(0x46);
 pub const VEX_PSLLVD: VexOp = VexOp::map38(0x47);
+/// The BMI1 and BMI2 instructions, on general registers (`Asm::bmi_rr`); VEX.W picks 64 bits.
+const fn bmi(map: VexMap, prefix: VexPrefix, opcode: u8) -> VexOp {
+    VexOp {
+        map,
+        prefix,
+        w: false,
+        opcode,
+    }
+}
+pub const BMI_ANDN: VexOp = bmi(VexMap::Map0F38, VexPrefix::None, 0xf2);
+/// blsr, blsmsk and blsi: ModRM.reg picks one and vvvv is the destination.
+pub const BMI_GROUP17: VexOp = bmi(VexMap::Map0F38, VexPrefix::None, 0xf3);
+pub const BMI_BZHI: VexOp = bmi(VexMap::Map0F38, VexPrefix::None, 0xf5);
+/// ModRM.reg and vvvv get the high and the low half of rdx times r/m.
+pub const BMI_MULX: VexOp = bmi(VexMap::Map0F38, VexPrefix::RepeatF2, 0xf6);
+pub const BMI_BEXTR: VexOp = bmi(VexMap::Map0F38, VexPrefix::None, 0xf7);
+pub const BMI_SHLX: VexOp = bmi(VexMap::Map0F38, VexPrefix::Operand, 0xf7);
+pub const BMI_SHRX: VexOp = bmi(VexMap::Map0F38, VexPrefix::RepeatF2, 0xf7);
+pub const BMI_SARX: VexOp = bmi(VexMap::Map0F38, VexPrefix::RepeatF3, 0xf7);
+/// Followed by an imm8, which the caller pushes.
+pub const BMI_RORX: VexOp = bmi(VexMap::Map0F3A, VexPrefix::RepeatF2, 0xf0);
 /// `kmovq k1, r64` (AVX512BW).
 const VEX_KMOVQ_FROM_GPR: VexOp = VexOp {
     map: VexMap::Map0F,
@@ -1316,6 +1338,29 @@ impl Asm {
         self.code.push(imm);
     }
 
+    /// A BMI instruction (`BMI_ANDN` and its kin): ModRM.reg `d`, vvvv `v` (0 without one) and
+    /// ModRM.rm `s`.
+    pub fn bmi_rr(&mut self, op: VexOp, d: u8, v: u8, s: u8) {
+        self.bmi_writes(op, d, v);
+        self.vex_rr(op, false, d, v, s);
+    }
+
+    /// `bmi_rr` with ModRM.rm in memory.
+    pub fn bmi_rm(&mut self, op: VexOp, d: u8, v: u8, m: Mem) {
+        self.bmi_writes(op, d, v);
+        self.vex_rm(op, false, d, v, m);
+    }
+
+    fn bmi_writes(&mut self, op: VexOp, d: u8, v: u8) {
+        let writes_vvvv = [BMI_GROUP17.opcode, BMI_MULX.opcode].contains(&op.opcode);
+        if op.opcode != BMI_GROUP17.opcode {
+            self.writes(d);
+        }
+        if writes_vvvv {
+            self.writes(v);
+        }
+    }
+
     /// A VEX instruction with a memory operand as ModRM.rm.
     pub fn vex_rm(&mut self, op: VexOp, wide: bool, d: u8, v: u8, m: Mem) {
         self.vex_prefix(op, wide, d, v, m.index.map_or(0, |i| i.0), m.base);
@@ -1650,9 +1695,14 @@ impl Asm {
 
     /// `xchg a, b` at 64 bits. No flags.
     pub fn xchg_rr(&mut self, a: u8, b: u8) {
+        self.xchg_rr_sized(a, b, true);
+    }
+
+    /// `xchg_rr` of 64 bits (`w`) or 32, which clears both upper halves.
+    pub fn xchg_rr_sized(&mut self, a: u8, b: u8, w: bool) {
         self.writes(a);
         self.writes(b);
-        self.op_rr(false, true, false, &[OPCODE_XCHG], a, b);
+        self.op_rr(false, w, false, &[OPCODE_XCHG], a, b);
     }
 
     /// `lock cmpxchg16b [m]`: rdx:rax against the 16 bytes at `m` (which must be 16-byte
@@ -1785,6 +1835,18 @@ impl Asm {
         self.op_rr(false, w, false, &[0x0f, 0xb8], d, s);
     }
 
+    /// `tzcnt d, s` (BMI1) and `lzcnt d, s`: the width for a zero `s`, which CF says; ZF is for a
+    /// zero result.
+    pub fn tzcnt_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.code.push(MANDATORY_PREFIX_F3);
+        self.bsf_rr(d, s, w);
+    }
+
+    pub fn lzcnt_rr(&mut self, d: u8, s: u8, w: bool) {
+        self.code.push(MANDATORY_PREFIX_F3);
+        self.bsr_rr(d, s, w);
+    }
+
     /// `d = index of the highest set bit of s`; ZF is set (and `d` undefined) when `s` is zero.
     pub fn bsr_rr(&mut self, d: u8, s: u8, w: bool) {
         self.writes(d);
@@ -1853,6 +1915,17 @@ impl Asm {
         self.writes(r);
         self.op_rr(false, w, false, &[0xc1], op, r);
         self.code.push(count);
+    }
+
+    /// 64-bit `shift_ri` of a quadword in memory.
+    pub fn shift_mi(&mut self, op: u8, m: Mem, count: u8) {
+        self.op_rm(false, true, false, &[0xc1], op, m);
+        self.code.push(count);
+    }
+
+    /// `inc` or `dec` of a quadword in memory. CF stays as it is.
+    pub fn inc_dec_m(&mut self, m: Mem, decrement: bool) {
+        self.op_rm(false, true, false, &[0xff], decrement as u8, m);
     }
 
     /// Shift or rotate `r` at operand `size` by `count`, below its width in bits: a byte or word
