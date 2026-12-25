@@ -135,7 +135,7 @@ The differential fuzzer (B1) ran some 39 million programs over the three backend
 
 ## Left open
 
-- **A real x86-64 host.** Nothing here ran on one. The AVX-512, SHA-NI, VAES and VPCLMULQDQ lowerings have never run at all: `hack/avx/run.sh` checks them in lockstep on such a host.
+- **A real x86-64 host.** Nothing here ran on one; `51-jit-x86-host.md` did afterwards. The AVX-512, SHA-NI, VAES and VPCLMULQDQ lowerings have never run at all: `hack/avx/run.sh` checks them in lockstep on such a host.
 - **FMA on an x86-64 host without it** is interpreted, and 3 to 6% slower than before in a loop of nothing else.
 - **Fuzzing.** x87, `rep stos` and batched flushes are not generated. x86-64 with AVX advertised hung once, not reproduced, cause unknown.
 - **WebAssembly guest registers in locals across a block** (W1) was not done: it waited for W4's exits to settle.

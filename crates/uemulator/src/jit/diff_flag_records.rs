@@ -3,6 +3,7 @@
 //! was in). Whoever does look must still see the right flags: a deadline between any two blocks,
 //! where an interrupt would push them, and a fault between two writers.
 
+use super::diff_evex::setup;
 use super::diff_tests::*;
 use crate::cpu::cet::{CET_SH_STK_EN, CR4_CET};
 use crate::testkit::*;
@@ -204,6 +205,318 @@ fn a_fault_after_the_interpreter_overwrote_the_result_shows_its_flags() {
                     harness.cpu.gpr[R13] = 1 << 63;
                 });
             }
+        }
+    }
+}
+
+/// A record stays pending across the vector instructions and the BMI ones without flags, and is
+/// replaced by popcnt, the bit scans and the other BMI ones. Those that
+/// write a general register take it from there, and some have a path through the interpreter or
+/// through a checked conversion, which differ with MXCSR.
+#[test]
+fn a_reader_after_an_instruction_the_record_outlives_sees_the_flags() {
+    const MXCSR_DEFAULT: u32 = 0x1f80;
+    const MXCSR_INEXACT_UNMASKED: u32 = 0x0f80;
+    const MXCSR_ROUND_UP_WITH_PRECISION_FLAG: u32 = 0x5fa0;
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0x48, 0x01, 0xc8],                   // add rax, rcx
+        &[0x48, 0x39, 0xc1],                   // cmp rcx, rax
+        &[0x41, 0x39, 0xc0],                   // cmp r8d, eax
+        &[0xff, 0xc8],                         // dec eax
+        &[0xc1, 0xe0, 0x03],                   // shl eax, 3
+        &[0x0f, 0xaf, 0xc1],                   // imul eax, ecx
+        &[0x48, 0x11, 0xc8],                   // adc rax, rcx
+        &[0x66, 0x0f, 0x38, 0xf6, 0xc1],       // adcx eax, ecx
+    ];
+    #[rustfmt::skip]
+    let instructions: &[&[u8]] = &[
+        &[0x66, 0x0f, 0xd7, 0xc1], // pmovmskb eax, xmm1
+        &[0x66, 0x0f, 0xd7, 0xca], // pmovmskb ecx, xmm2
+        &[0xc5, 0xfd, 0xd7, 0xc1], // vpmovmskb eax, ymm1
+        &[0x0f, 0x50, 0xc9], // movmskps ecx, xmm1
+        &[0xc5, 0xfd, 0x50, 0xc1], // vmovmskpd eax, ymm1
+        &[0x66, 0x0f, 0x7e, 0xc8], // movd eax, xmm1
+        &[0x66, 0x48, 0x0f, 0x7e, 0xc9], // movq rcx, xmm1
+        &[0x66, 0x0f, 0xc5, 0xc1, 0x03], // pextrw eax, xmm1, 0x3
+        &[0x66, 0x48, 0x0f, 0x3a, 0x16, 0xc9, 0x01], // pextrq rcx, xmm1, 0x1
+        &[0xf2, 0x0f, 0x2c, 0xc1], // cvttsd2si eax, xmm1
+        &[0xf3, 0x48, 0x0f, 0x2d, 0xc9], // cvtss2si rcx, xmm1
+        &[0xf3, 0x48, 0x0f, 0x2c, 0x03], // cvttss2si rax, [rbx]
+        &[0xc5, 0xfb, 0x93, 0xc1], // kmovd eax, k1
+        &[0xc4, 0xe1, 0xfb, 0x93, 0xc9], // kmovq rcx, k1
+        &[0xf3, 0x0f, 0xb8, 0xc1], // popcnt eax, ecx
+        &[0xf3, 0x48, 0x0f, 0xb8, 0xc9], // popcnt rcx, rcx
+        &[0x66, 0xf3, 0x0f, 0xb8, 0xc8], // popcnt cx, ax
+        &[0xf3, 0x48, 0x0f, 0xb8, 0x03], // popcnt rax, [rbx]
+        &[0xf3, 0x4d, 0x0f, 0xb8, 0xc1], // popcnt r8, r9
+        &[0xc4, 0xe2, 0x70, 0xf7, 0xc1], // bextr eax, ecx, ecx
+        &[0xc4, 0xe2, 0xfb, 0xf6, 0xc9], // mulx rcx, rax, rcx
+        &[0x0f, 0x11, 0x4b, 0x10], // movups [rbx+0x10], xmm1
+        &[0x0f, 0x28, 0x1b], // movaps xmm3, [rbx]
+        &[0x66, 0x0f, 0x38, 0, 0xca], // pshufb xmm1, xmm2
+        &[0x66, 0x0f, 0x3a, 0x0f, 0xca, 0x05], // palignr xmm1, xmm2, 0x5
+        &[0x0f, 0x38, 0xcb, 0xca], // sha256rnds2 xmm1, xmm2, xmm0
+        &[0x0f, 0x38, 0xcd, 0xca], // sha256msg2 xmm1, xmm2
+        &[0x0f, 0x3a, 0xcc, 0xca, 0x01], // sha1rnds4 xmm1, xmm2, 0x1
+        &[0x66, 0x0f, 0x38, 0xdc, 0xca], // aesenc xmm1, xmm2
+        &[0x0f, 0x58, 0xca], // addps xmm1, xmm2
+        &[0xc5, 0xed, 0x58, 0x0b], // vaddpd ymm1, ymm2, [rbx]
+        &[0xf2, 0x0f, 0x51, 0xca], // sqrtsd xmm1, xmm2
+        &[0x0f, 0x5b, 0xca], // cvtdq2ps xmm1, xmm2
+        &[0xf2, 0x48, 0x0f, 0x2a, 0xc9], // cvtsi2sd xmm1, rcx
+        &[0xc5, 0xed, 0xfe, 0xcb], // vpaddd ymm1, ymm2, ymm3
+        &[0x62, 0xf3, 0x6d, 0x48, 0x25, 0xcb, 0x96], // vpternlogd zmm1, zmm2, zmm3, 0x96
+        &[0x62, 0xf1, 0x75, 0x48, 0x74, 0xca], // vpcmpeqb k1, zmm1, zmm2
+        &[0x62, 0xf3, 0x75, 0x48, 0x1f, 0xca, 0x01], // vpcmpltd k1, zmm1, zmm2
+        &[0x62, 0xf2, 0x7d, 0x48, 0x7a, 0xc8], // vpbroadcastb zmm1, eax
+        &[0xc5, 0xfb, 0x92, 0xc9], // kmovd k1, ecx
+        &[0x66, 0x0f, 0x3a, 0x22, 0xc9, 0x02], // pinsrd xmm1, ecx, 0x2
+        &[0xc5, 0xf8, 0x77], // vzeroupper
+        &[0xc4, 0xe2, 0x7d, 0x20, 0xca], // vpmovsxbw ymm1, xmm2
+        &[0x62, 0xf1, 0x7f, 0x48, 0x7f, 0x0b], // vmovdqu8 [rbx], zmm1
+        &[0x0f, 0xfc, 0xca], // paddb mm1, mm2
+        &[0x0f, 0x7e, 0xc8], // movd eax, mm1
+        &[0xc4, 0xe2, 0x70, 0xf2, 0xc0], // andn eax, ecx, eax
+        &[0xc4, 0xe2, 0xb8, 0xf2, 0x0b], // andn rcx, r8, [rbx]
+        &[0xc4, 0xe2, 0x78, 0xf5, 0xc1], // bzhi eax, ecx, eax
+        &[0xc4, 0x62, 0xf0, 0xf5, 0xc0], // bzhi r8, rax, rcx
+        &[0xc4, 0xe2, 0x78, 0xf3, 0xc9], // blsr eax, ecx
+        &[0xc4, 0xe2, 0xf0, 0xf3, 0xd9], // blsi rcx, rcx
+        &[0xc4, 0xe2, 0xb8, 0xf3, 0x13], // blsmsk r8, [rbx]
+        &[0xc4, 0xe2, 0xf0, 0xf7, 0x03], // bextr rax, [rbx], rcx
+        &[0xc4, 0x42, 0xf0, 0xf7, 0xc1], // bextr r8, r9, rcx
+        &[0xc4, 0xe3, 0x7b, 0xf0, 0xc1, 0x07], // rorx eax, ecx, 0x7
+        &[0xc4, 0x63, 0xfb, 0xf0, 0x03, 0x21], // rorx r8, [rbx], 0x21
+        &[0xc4, 0xe2, 0x71, 0xf7, 0xc8], // shlx ecx, eax, ecx
+        &[0xc4, 0xc2, 0xf2, 0xf7, 0xc1], // sarx rax, r9, rcx
+        &[0xc4, 0x42, 0xab, 0xf7, 0xc1], // shrx r8, r9, r10
+        &[0xc4, 0xc2, 0xfb, 0xf6, 0xc1], // mulx rax, rax, r9
+        &[0xc4, 0xe2, 0xbb, 0xf6, 0x13], // mulx rdx, r8, [rbx]
+        &[0xf3, 0x0f, 0xbc, 0xc1], // tzcnt eax, ecx
+        &[0xf3, 0x4c, 0x0f, 0xbc, 0xc0], // tzcnt r8, rax
+        &[0xf3, 0x48, 0x0f, 0xbd, 0xc9], // lzcnt rcx, rcx
+        &[0xf3, 0x0f, 0xbd, 0x03], // lzcnt eax, [rbx]
+        &[0x0f, 0xbc, 0xc1], // bsf eax, ecx
+        &[0x48, 0x0f, 0xbc, 0xc1], // bsf rax, rcx
+        &[0x48, 0x0f, 0xbc, 0xc9], // bsf rcx, rcx
+        &[0x0f, 0xbd, 0xc8], // bsr ecx, eax
+        &[0x48, 0x0f, 0xbd, 0x03], // bsr rax, [rbx]
+        &[0x4d, 0x0f, 0xbd, 0xc1], // bsr r8, r9
+        &[0x48, 0x91], // xchg rcx, rax
+        &[0x91], // xchg ecx, eax
+        &[0x49, 0x90], // xchg r8, rax
+        &[0x44, 0x87, 0xc9], // xchg ecx, r9d
+        &[0x45, 0x31, 0xc0], // xor r8d, r8d
+        &[0x4d, 0x31, 0xc0], // xor r8, r8
+        &[0x49, 0x31, 0xc0], // xor r8, rax
+        &[0x4d, 0x01, 0xc8], // add r8, r9
+        &[0x49, 0x11, 0xc8], // adc r8, rcx
+        &[0x49, 0x81, 0xe8, 0x45, 0x23, 0x01, 0], // sub r8, 0x12345
+        &[0x49, 0x83, 0xd8, 0xff], // sbb r8, 0xffffffffffffffff
+        &[0x49, 0xff, 0xc0], // inc r8
+        &[0x49, 0xff, 0xc9], // dec r9
+        &[0x49, 0xc1, 0xe0, 0x05], // shl r8, 0x5
+        &[0x49, 0xc1, 0xf9, 0x3f], // sar r9, 0x3f
+    ];
+    #[rustfmt::skip]
+    let endings: &[&[u8]] = &[
+        // mov rdx, [r13] (faults); add rdx, rdx; hlt
+        &[0x49, 0x8b, 0x55, 0x00, 0x48, 0x01, 0xd2, HLT],
+        // adc rdx, [r13] (faults); hlt
+        &[0x49, 0x13, 0x55, 0x00, HLT],
+        // jc +2; jle +0; add rdx, rdx; hlt
+        &[0x72, 0x02, 0x7e, 0x00, 0x48, 0x01, 0xd2, HLT],
+        // setbe dl; hlt
+        &[0x0f, 0x96, 0xc2, HLT],
+        // add rcx, rcx; hlt
+        &[0x48, 0x01, 0xc9, HLT],
+    ];
+    for writer in writers {
+        for instruction in instructions {
+            for (index, ending) in endings.iter().enumerate() {
+                let code = [&[0xf9], *writer, *instruction, *ending].concat();
+                let states = [
+                    (0, MXCSR_DEFAULT),
+                    (3, MXCSR_INEXACT_UNMASKED),
+                    (1, MXCSR_ROUND_UP_WITH_PRECISION_FLAG),
+                ];
+                // The way through the instruction does not depend on what follows it.
+                for &(filling, mxcsr) in &states[..if index == 0 { 3 } else { 1 }] {
+                    let result = run_serialized(&code, |harness| {
+                        setup(harness, filling);
+                        harness.cpu.mxcsr = mxcsr;
+                        harness.cpu.gpr[RAX] = 0x8000_0000;
+                        harness.cpu.gpr[RCX] = if filling == 3 { 0 } else { u64::MAX };
+                        // Values the conversions take and round.
+                        harness.cpu.xmm[1] = 2.5f64.to_bits() as u128 | 1 << 127;
+                        // Not canonical.
+                        harness.cpu.gpr[R13] = 1 << 63;
+                    });
+                    if let Some(difference) = difference_in(&result, HOT_RAM) {
+                        panic!("{code:02x?} filling {filling} mxcsr {mxcsr:#x}: {difference}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// bt behind a logic instruction, whose record it turns into one with a CF, both while that is
+/// pending and once it is stored (`Gen::bit_test_after_logic`).
+#[test]
+fn a_bit_test_after_a_logic_instruction_replaces_only_its_carry() {
+    #[rustfmt::skip]
+    let logic: &[&[u8]] = &[
+        &[0x21, 0xc8],             // and eax, ecx
+        &[0x48, 0x31, 0xc8],       // xor rax, rcx
+        &[0x4d, 0x09, 0xc8],       // or r8, r9
+        &[0x84, 0xc9],             // test cl, cl
+        &[0x66, 0x85, 0xc8],       // test ax, cx
+        &[0x31, 0xc0],             // xor eax, eax
+        &[0x48, 0x85, 0x03],       // test [rbx], rax
+    ];
+    #[rustfmt::skip]
+    let middles: &[&[u8]] = &[
+        &[],
+        &[0x4c, 0x89, 0xc8, 0x4d, 0x89, 0xd0, 0x4c, 0x89, 0xc9], // mov rax, r9; mov r8, r10; mov rcx, r9
+    ];
+    #[rustfmt::skip]
+    let tests: &[&[u8]] = &[
+        &[0x0f, 0xba, 0xe0, 0x05],       // bt eax, 5
+        &[0x48, 0x0f, 0xba, 0xe1, 0x3f], // bt rcx, 63
+        &[0x41, 0x0f, 0xa3, 0xc8],       // bt r8d, ecx
+        &[0x4c, 0x0f, 0xa3, 0xc2],       // bt rdx, r8
+        &[0x66, 0x0f, 0xa3, 0xc8],       // bt ax, cx
+        &[0x0f, 0xba, 0x23, 0x07],       // bt dword [rbx], 7
+        &[0x0f, 0xba, 0xe8, 0x05],       // bts eax, 5
+    ];
+    #[rustfmt::skip]
+    let endings: &[&[u8]] = &[
+        &[HLT],
+        &[0x72, 0x03, 0x48, 0xff, 0xc2, HLT],              // jc +3; inc rdx; hlt
+        &[0x76, 0x03, 0x48, 0xff, 0xc2, HLT],              // jbe +3; inc rdx; hlt
+        &[0x7c, 0x03, 0x48, 0xff, 0xc2, HLT],              // jl +3; inc rdx; hlt
+        &[0x48, 0x11, 0xd2, HLT],                          // adc rdx, rdx; hlt
+        &[0x0f, 0x42, 0xd1, 0x48, 0x01, 0xc9, HLT],        // cmovc edx, ecx; add rcx, rcx; hlt
+        &[0x49, 0x8b, 0x55, 0x00, 0x48, 0x01, 0xd2, HLT],  // mov rdx, [r13] (faults); ...
+    ];
+    for logic in logic {
+        for middle in middles {
+            for test in tests {
+                for ending in endings {
+                    let code = [&[0xf9], *logic, *middle, *test, *ending].concat();
+                    for (rax, rcx) in [
+                        (0x20, 0xffff_ffff_ffff_ffe5),
+                        (0xf0f0, 0x8000_0000_0000_0f04),
+                    ] {
+                        assert_jit_matches_interpreter(&code, |harness| {
+                            seeded(harness);
+                            harness.cpu.gpr[RAX] = rax;
+                            harness.cpu.gpr[RCX] = rcx;
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A block that loops to itself hands its record on from round to round (`Gen::vector_loop`),
+/// where a load of the next round faults, or a deadline ends the run.
+#[test]
+fn a_loop_to_itself_shows_the_flags_of_the_round_before() {
+    const R14: usize = 14;
+    #[rustfmt::skip]
+    let writers: &[&[u8]] = &[
+        &[0x48, 0x01, 0xc8],                   // add rax, rcx
+        &[0x48, 0x39, 0xc1],                   // cmp rcx, rax
+        &[0x41, 0x39, 0xc0],                   // cmp r8d, eax
+        &[0x49, 0x83, 0xf8, 0x05],             // cmp r8, 5
+        &[0xff, 0xc9],                         // dec ecx
+        &[0x49, 0xff, 0xc0],                   // inc r8
+        &[0x48, 0x39, 0xc1, 0xff, 0xc9],       // cmp rcx, rax; dec ecx
+        &[0xc1, 0xe0, 0x03],                   // shl eax, 3
+        &[0x0f, 0xaf, 0xc1],                   // imul eax, ecx
+        &[0x48, 0x11, 0xc8],                   // adc rax, rcx
+        &[0xf7, 0xd8],                         // neg eax
+        &[0x85, 0xc9],                         // test ecx, ecx
+        &[0x31, 0xc8, 0x89, 0xf0],             // xor eax, ecx; mov eax, esi
+        &[0x48, 0x3b, 0x03],                   // cmp rax, [rbx]
+        &[0xf3, 0x0f, 0xb8, 0xc1],             // popcnt eax, ecx
+        &[0xf3, 0x0f, 0xbc, 0xc1],             // tzcnt eax, ecx
+        &[0x66, 0x0f, 0x38, 0xf6, 0xc1],       // adcx eax, ecx
+    ];
+    // What the round does before the writer: nothing, or a vector instruction.
+    let middles: &[&[u8]] = &[&[], &[0x66, 0x0f, 0xef, 0xc1]];
+    for (seed, writer) in writers.iter().enumerate() {
+        for middle in middles {
+            // The branch ends the block, or a jmp back does.
+            for (condition, jumps_back) in [0x2, 0x3, 0x4, 0x5, 0x8, 0x9, 0xa, 0xb, 0xe, 0xf]
+                .into_iter()
+                .flat_map(|condition| [(condition, false), (condition, true)])
+            {
+                // top: mov rdx, [r14] (faults in the end); lea r14, [r14 + r14]; <middle>;
+                //      <writer>; jcc top; jmp top or hlt
+                let mut code = [
+                    &[0x49, 0x8b, 0x16, 0x4f, 0x8d, 0x34, 0x36],
+                    *middle,
+                    *writer,
+                ]
+                .concat();
+                code.push(0x70 | condition);
+                code.push((-(code.len() as i64 + 1)) as u8);
+                if jumps_back {
+                    code.push(0xeb);
+                    code.push((-(code.len() as i64 + 1)) as u8);
+                } else {
+                    code.push(HLT);
+                }
+                let setup = |harness: &mut Harness| {
+                    seeded(harness);
+                    harness.cpu.gpr[RAX] = 0x8000_0001;
+                    harness.cpu.gpr[RCX] = 7;
+                    harness.cpu.gpr[R14] = harness.cpu.gpr[RBX] & !0xfff; // Not canonical in the end.
+                };
+                check_every_stop(&code, setup, &mut Rng(seed as u64 + 1));
+            }
+        }
+    }
+}
+
+/// More vector registers than there are slots, each round moving them on: the slots at the end of
+/// a round are not those at its start, and the values change places.
+#[test]
+fn a_loop_moves_its_vector_registers_between_slots() {
+    const COPY: [u8; 2] = [0x0f, 0x6f];
+    for used in 2..=14u8 {
+        for step in 1..used.min(5) {
+            // top: movdqa xmm15, xmm0; movdqa xmm0, xmm(step); ...; paddd xmm0, xmm15; dec ecx;
+            //      jne top; hlt
+            let mut code = Vec::new();
+            let mut copy = |to: u8, from: u8| {
+                code.push(0x66);
+                let rex = 0x40 | (to >> 3) << 2 | from >> 3;
+                code.push(rex);
+                code.extend_from_slice(&COPY);
+                code.push(0xc0 | (to & 7) << 3 | from & 7);
+            };
+            copy(15, 0);
+            for register in 0..used - step {
+                copy(register, register + step);
+            }
+            copy(used - 1, 15);
+            code.extend_from_slice(&[0x66, 0x41, 0x0f, 0xfe, 0xc7, 0xff, 0xc9, 0x75]);
+            code.push((-(code.len() as i64 + 1)) as u8);
+            code.push(HLT);
+            check_every_stop(
+                &code,
+                |harness| {
+                    setup(harness, 0);
+                    harness.cpu.gpr[RCX] = 40;
+                },
+                &mut Rng(u64::from(used * 8 + step)),
+            );
         }
     }
 }

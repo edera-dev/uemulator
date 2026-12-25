@@ -201,6 +201,10 @@ pub(crate) struct HostVectorFeatures {
     /// SHA-NI: `Gen::whole_vector` runs the guest's SHA-1 and SHA-256 instructions as the
     /// host's own.
     pub sha: bool,
+    /// BMI1 and BMI2, which need no state of the OS: the guest's as they are, and rorx in the TLB
+    /// probe.
+    pub bmi: bool,
+    pub lzcnt: bool,
 }
 
 impl HostVectorFeatures {
@@ -215,6 +219,8 @@ impl HostVectorFeatures {
         aes: false,
         pclmulqdq: false,
         sha: false,
+        bmi: false,
+        lzcnt: false,
     };
 
     pub fn detect() -> Self {
@@ -231,7 +237,9 @@ impl HostVectorFeatures {
         const CPUID_HIGHEST_LEAF: u32 = 0;
         // CPUID.(EAX=07H, ECX=0):EBX, the structured extended features.
         const CPUID_EXTENDED_FEATURES: u32 = 7;
+        const EBX_BMI1: u32 = 1 << 3;
         const EBX_AVX2: u32 = 1 << 5;
+        const EBX_BMI2: u32 = 1 << 8;
         const EBX_AVX512F: u32 = 1 << 16;
         const EBX_AVX512BW: u32 = 1 << 30;
         const EBX_AVX512VL: u32 = 1 << 31;
@@ -251,6 +259,12 @@ impl HostVectorFeatures {
             } else {
                 0
             };
+        const CPUID_HIGHEST_EXTENDED_LEAF: u32 = 0x8000_0000;
+        const CPUID_EXTENDED_PROCESSOR: u32 = 0x8000_0001;
+        const ECX_LZCNT: u32 = 1 << 5;
+        let lzcnt = core::arch::x86_64::__cpuid(CPUID_HIGHEST_EXTENDED_LEAF).eax
+            >= CPUID_EXTENDED_PROCESSOR
+            && core::arch::x86_64::__cpuid(CPUID_EXTENDED_PROCESSOR).ecx & ECX_LZCNT != 0;
         let detected = HostVectorFeatures {
             ssse3: ecx & ECX_SSSE3 != 0,
             sse41: ecx & ECX_SSE41 != 0,
@@ -262,6 +276,8 @@ impl HostVectorFeatures {
             aes: ecx & ECX_AES != 0,
             pclmulqdq: ecx & ECX_PCLMULQDQ != 0,
             sha: extended & EBX_SHA != 0,
+            bmi: extended & (EBX_BMI1 | EBX_BMI2) == EBX_BMI1 | EBX_BMI2,
+            lzcnt,
         };
         #[cfg(test)]
         let detected = detected.capped_for_tests();
@@ -270,7 +286,8 @@ impl HostVectorFeatures {
 
     /// In tests, `UEMULATOR_TEST_HOST_VECTOR` caps what the generator may use, so one host runs
     /// the differential corpus through each lowering: `sse` (no VEX at all: the 128-bit SSE
-    /// paths, no FMA; AES-NI and PCLMULQDQ stay, being legacy SSE), `avx2` (no AVX-512),
+    /// paths, no FMA, no BMI or lzcnt; AES-NI and PCLMULQDQ stay, being legacy SSE), `avx2` (no
+    /// AVX-512),
     /// `noaes` (no AES-NI, PCLMULQDQ or SHA-NI in any form: the interpreter or
     /// `helper_whole_vector` runs them), or unset for
     /// everything the host has. Running the `jit::` tests once per level on an x86-64 host with
@@ -282,6 +299,8 @@ impl HostVectorFeatures {
                 fma: false,
                 avx2: false,
                 avx512: false,
+                bmi: false,
+                lzcnt: false,
                 ..self
             },
             Ok("noaes") => HostVectorFeatures {
@@ -307,6 +326,15 @@ impl HostVectorFeatures {
             VectorIsa::Fma => self.fma,
         }
     }
+}
+
+/// What a BMI instruction that writes flags sets them to (`Gen::bmi_flags`).
+#[derive(Clone, Copy)]
+enum BmiFlags {
+    /// Those of a logic operation.
+    Logic,
+    /// Those of the result, and the host's CF.
+    Carry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -801,6 +829,10 @@ const GROUP8_FIRST_BIT_OP: u8 = 4;
 const GROUP3_DIV: u8 = 6;
 const GROUP3_IDIV: u8 = 7;
 /// VEX 0f 98 kortest and 0f 99 ktest (the opmask register tests).
+const POPCNT: u16 = 0x1b8;
+/// bsf and tzcnt, bsr and lzcnt.
+const BIT_SCAN_FORWARD: u16 = 0x1bc;
+const BIT_SCAN_REVERSE: u16 = 0x1bd;
 const KORTEST: u16 = VEX_OP_FLAG | 0x198;
 const KTEST: u16 = VEX_OP_FLAG | 0x199;
 /// VEX 0f 77: vzeroupper (VEX.L 0) and vzeroall (VEX.L 1).
@@ -1145,6 +1177,12 @@ impl PendingFlags {
         }
     }
 
+    /// Whether a round of a loop can hand the record to the next (`Gen::vector_loop`): what it
+    /// names is where the next round leaves it.
+    fn outlives_round(&self) -> bool {
+        !self.names_scratch() && self.source != FlagOperand::SplitCarries
+    }
+
     fn names_scratch(&self) -> bool {
         self.operands()
             .iter()
@@ -1183,6 +1221,12 @@ fn difference_by_lea(first: FlagOperand, second: FlagOperand) -> bool {
     matches!(second, FlagOperand::Imm(_)) || pinned(first) && pinned(second)
 }
 
+/// The condition code of a jcc, setcc or cmovcc.
+fn condition_code(insn: &Insn) -> Option<u8> {
+    matches!(insn.op, 0x70..=0x7f | 0x140..=0x14f | 0x180..=0x18f | 0x190..=0x19f)
+        .then_some(insn.op as u8 & 0xf)
+}
+
 /// The host flags the conditions read, by EFLAGS bit: what `Gen::live_flags` is made of.
 const CONDITION_FLAGS: u64 = CF | PF | ZF | SF | OF;
 /// Those that depend on the result alone.
@@ -1213,23 +1257,30 @@ fn keeps_pending_flags(insn: &Insn) -> bool {
     // mulx leave the flags alone, and andn replaces them.
     let carry_chain = insn.op == ADCX_ADOX && (insn.p66 || insn.rep == PREFIX_F3);
     let moves = match insn.op {
-        VEX_BMI_SHIFT_OR_BEXTR => insn.rep != 0 || insn.p66,
-        VEX_BMI_RORX | VEX_BMI_MULX | VEX_BMI_ANDN => true,
+        // The rest replace the record.
+        VEX_BMI_SHIFT_OR_BEXTR | VEX_BMI_GROUP17 | VEX_BMI_ANDN => true,
+        VEX_BMI_RORX | VEX_BMI_MULX => true,
+        VEX_BMI_BZHI_PEXT_PDEP => insn.rep == 0,
         _ => false,
     };
-    if carry_chain || moves {
+    if carry_chain || moves || is_vector_operation(insn) {
         return true;
     }
-    if insn.lock || insn.rep != 0 {
+    if insn.lock {
         return false;
+    }
+    if insn.rep != 0 {
+        // popcnt, tzcnt and lzcnt replace the record.
+        return matches!(insn.op, POPCNT | BIT_SCAN_FORWARD | BIT_SCAN_REVERSE)
+            && insn.rep == PREFIX_F3;
     }
     let group_row = insn.reg & 7;
     match insn.op {
         0x00..=0x3f if insn.op & 7 < 6 => true,
         0x80 | 0x81 | 0x83 => true,
         0x84 | 0x85 | 0xa8 | 0xa9 => true,
-        // test r/m, imm; not; neg; mul; imul
-        0xf6 | 0xf7 => group_row <= 5,
+        // test r/m, imm; not; neg; mul; imul; div; idiv
+        0xf6 | 0xf7 => true,
         // inc, dec
         0xfe | 0xff => group_row <= 1,
         // Shifts and rotates (rcl and rcr are the interpreter's)
@@ -1241,10 +1292,49 @@ fn keeps_pending_flags(insn: &Insn) -> bool {
         // cdqe, cqo, bswap
         0x98 | 0x99 | 0x1c8..=0x1cf => true,
         0x1b6 | 0x1b7 | 0x1be | 0x1bf => true,
+        BIT_SCAN_FORWARD | BIT_SCAN_REVERSE => true,
+        // bt, which may go on with the record; the forms that do not store it.
+        0x1a3 | BIT_TEST_IMMEDIATE => true,
         // jcc, cmovcc, setcc
         0x70..=0x7f | 0x180..=0x18f | 0x140..=0x14f | 0x190..=0x19f => true,
         _ => false,
     }
+}
+
+/// The SSE, AVX and AVX-512 instructions that neither read nor write the arithmetic flags: all but
+/// comis, ucomis, ptest, vtestps, vtestpd, the string compares, kortest and ktest. Their lowerings
+/// keep no value in `RECORD_SCRATCH` across a write of a general register, and make one from a
+/// branch that is not always taken only once the record that names it is stored.
+fn is_vector_operation(insn: &Insn) -> bool {
+    const MAP_AND_OPCODE: u16 = 0xfff;
+    if insn.lock || insn.op <= 0xff {
+        return false;
+    }
+    let opcode = insn.op & MAP_AND_OPCODE;
+    match opcode {
+        0x12e | 0x12f | 0x20e | 0x20f | 0x217 | 0x360..=0x363 => return false,
+        _ if insn.evex => return true,
+        0x198 | 0x199 if insn.vex => return false,
+        // The BMI instructions: `keeps_pending_flags` has those that qualify.
+        0x2f0..=0x2ff | 0x3f0 => return false,
+        _ if insn.vex => return true,
+        _ => {}
+    }
+    matches!(
+        opcode,
+        0x110..=0x117
+            | 0x128..=0x12d
+            | 0x150..=0x176
+            | 0x17c..=0x17f
+            | 0x1c2
+            | 0x1c4..=0x1c6
+            | 0x1d0..=0x1fe
+            | 0x200..=0x241
+            | 0x2c8..=0x2df
+            | 0x308..=0x344
+            | 0x3cc
+            | 0x3df
+    )
 }
 
 /// Whether a flag writer later in the block replaces the record of instruction `index` before
@@ -1254,20 +1344,24 @@ fn keeps_pending_flags(insn: &Insn) -> bool {
 /// stored at once. It is stored anyway before an instruction that does not keep a pending
 /// record, at the block's end and on the taken side of a conditional branch; a backward branch
 /// is taken to the head of a loop, so its side exit is the hot path (mem-read's whole loop is
-/// `cmp; jne` back to one block, which deferring made 12% slower).
-fn record_replaced_later(insns: &[Insn], index: usize) -> bool {
+/// `cmp; jne` back to one block, which deferring made 12% slower). The exception is a branch
+/// that `loops` to the block's start: the next round goes on with the record
+/// (`Gen::vector_loop`), so what replaces it may come before `index`.
+fn record_replaced_later(insns: &[Insn], index: usize, loops: impl Fn(usize) -> bool) -> bool {
     let last = insns.len() - 1;
-    for (at, insn) in insns.iter().enumerate().skip(index + 1) {
+    let next_round = insns.iter().enumerate().take(index + 1);
+    for (at, insn) in insns.iter().enumerate().skip(index + 1).chain(next_round) {
         if !keeps_pending_flags(insn) {
             return false;
         }
         match insn.op {
+            0x70..=0x7f | 0x180..=0x18f if at == last && at > index && loops(at) => {}
             0x70..=0x7f | 0x180..=0x18f if at == last || insn.imm < 0 => return false,
             0x70..=0x7f | 0x180..=0x18f => {}
             // cmovcc and setcc read the record, or the host flags, without storing it.
             0x140..=0x14f | 0x190..=0x19f => {}
-            // The first of a chain wants all flags in `Cpu`.
-            ADCX_ADOX => return false,
+            // The first of a chain wants all flags in `Cpu`, and so does bt, mostly.
+            ADCX_ADOX | 0x1a3 | BIT_TEST_IMMEDIATE => return false,
             // The ALU group, test, neg, mul, imul, andn, inc and dec: every one replaces the record. adc,
             // sbb, inc and dec take the carry from it first.
             0x00..=0x3f
@@ -1282,9 +1376,15 @@ fn record_replaced_later(insns: &[Insn], index: usize) -> bool {
             | 0x6b
             | 0x1af
             | VEX_BMI_ANDN
+            | VEX_BMI_GROUP17
+            | VEX_BMI_BZHI_PEXT_PDEP
+            | POPCNT
+            | BIT_SCAN_FORWARD
+            | BIT_SCAN_REVERSE
             | 0xfe
             | 0xff => return true,
-            0xf6 | 0xf7 if insn.reg & 7 != 2 => return true,
+            0xf6 | 0xf7 if !matches!(insn.reg & 7, 2 | GROUP3_DIV | GROUP3_IDIV) => return true,
+            VEX_BMI_SHIFT_OR_BEXTR if insn.rep == 0 && !insn.p66 => return true,
             // A shift by a constant replaces it, a rotate or a shift by cl keeps some of it.
             0xc0 | 0xc1 | 0xd0..=0xd3 => {
                 return insn.op < 0xd2 && insn.reg & 7 >= SHIFT_SHL;
@@ -1409,6 +1509,7 @@ impl JoinState {
             live: _,
             live_flags: _,
             stored_flags: _,
+            // `Gen::emit_slows` compares it.
             pending_flags: _,
             translations: _,
             sse_gated,
@@ -1531,7 +1632,7 @@ pub(crate) struct Gen<'a> {
     /// was generated from.
     later_rounds: Option<(Label, JoinState)>,
     /// Where the first copy goes if it may not go on into the second, with the lanes to store.
-    loop_miss: Option<(Label, LaneState)>,
+    loop_miss: Option<(Label, LaneState, Option<PendingFlags>)>,
     /// The block's internal branches and joins (`blocks::RegionPlan`), set by `compile`.
     plan: RegionPlan,
     /// The label of each join, the `prepaid_insns` it starts with, whether it keeps the
@@ -2100,7 +2201,7 @@ impl<'a> Gen<'a> {
         };
         if self.slows_before_instruction != Some(self.slows.len())
             || pending.operands().contains(&FlagOperand::Saved)
-            || !record_replaced_later(self.insns, self.lowering)
+            || !self.record_replaced_later(self.lowering)
         {
             return false;
         }
@@ -3561,12 +3662,18 @@ impl<'a> Gen<'a> {
         self.live = false;
         // The slot's bits are all in the low half: the 32-bit forms are shorter.
         const { assert!(TLB_SLOT_BYTES_MASK as u64 <= (u32::MAX >> TLB_SLOT_SHIFT) as u64) };
-        if address.displacement == 0 {
-            self.a.mov_rr(SCRATCH_A, address.register, false);
+        if address.displacement == 0 && self.addrs.vector_features.bmi {
+            // What it rotates into the top is above the slot's bits.
+            self.a.bmi_rr(BMI_RORX, SCRATCH_A, 0, address.register);
+            self.a.code.push(TLB_SLOT_SHIFT);
         } else {
-            self.a.lea(SCRATCH_A, address.operand());
+            if address.displacement == 0 {
+                self.a.mov_rr(SCRATCH_A, address.register, false);
+            } else {
+                self.a.lea(SCRATCH_A, address.operand());
+            }
+            self.a.shift_ri(SHR, SCRATCH_A, TLB_SLOT_SHIFT, false);
         }
-        self.a.shift_ri(SHR, SCRATCH_A, TLB_SLOT_SHIFT, false);
         self.a.alu_ri(AND, SCRATCH_A, TLB_SLOT_BYTES_MASK, false);
         let entry = mem_idx(TLB_BASE, SCRATCH_A, 0, 0);
         // Compare the page of the access's last byte against the tag. The entry was picked by the
@@ -4006,8 +4113,11 @@ impl<'a> Gen<'a> {
             if let Some((start, expected)) = self.later_rounds
                 && let Some(state) = exit.loop_state
                 && expected.fits(&state)
+                && (expected.pending_flags.is_none() || expected.pending_flags == exit.flags)
             {
-                self.flush_flags();
+                if expected.pending_flags.is_none() {
+                    self.flush_flags();
+                }
                 self.next_round(&exit, start, &expected.vector_cache.lanes);
                 continue;
             }
@@ -4028,10 +4138,12 @@ impl<'a> Gen<'a> {
         self.smc = smc;
         // The block's own exits stored whatever was pending at its end.
         self.pending_flags = None;
-        if let Some((miss, lanes)) = self.loop_miss.take() {
+        if let Some((miss, lanes, flags)) = self.loop_miss.take() {
             // The chain stub finds the deadline passed too and leaves.
             self.a.bind(miss);
             self.a.count_from(None, "loop entry miss");
+            self.pending_flags = flags;
+            self.flush_flags();
             self.write_back_lanes(&lanes);
             self.rip_to(OPERAND, self.entry_rip);
             self.a.jmp_abs(self.addrs.chain);
@@ -4502,7 +4614,7 @@ impl<'a> Gen<'a> {
             self.read_reg(ACC, reg, true, size);
         }
         let dead = flags_dead_after(self.insns, insn_index as usize);
-        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        let replaced = !dead && self.record_replaced_later(insn_index as usize);
         if let Some(carry) = carry {
             self.finish_carry_in(carry);
         }
@@ -4555,11 +4667,16 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        let mut in_slot_zeroed = false;
         let result = match (left, left.and_then(|reg| self.gpr_target(reg))) {
             (Some(reg), Some(host)) => {
                 self.in_place(|generator| {
                     generator.alu_with_flag_operand(host_op, host, operand, size)
                 });
+                FlagOperand::Guest(reg)
+            }
+            (Some(reg), None) if self.alu_in_slot(host_op, reg, operand, size) => {
+                in_slot_zeroed = host_op == XOR && operand == FlagOperand::Guest(reg);
                 FlagOperand::Guest(reg)
             }
             (Some(reg), None) => {
@@ -4579,6 +4696,9 @@ impl<'a> Gen<'a> {
             }
         };
         self.host_flags_now_hold(CONDITION_FLAGS);
+        if in_slot_zeroed {
+            self.live = false;
+        }
         self.record_flags(
             dead,
             replaced,
@@ -4589,6 +4709,40 @@ impl<'a> Gen<'a> {
                 source,
             },
         );
+    }
+
+    /// `op slot, operand` for a guest register that has no host register: at 64 bits, where
+    /// nothing is left of the old value to clear, and `xor r, r` at 32 too, as a store of zero
+    /// that sets no host flag. False with nothing emitted for the rest.
+    fn alu_in_slot(&mut self, op: u8, reg: u8, operand: FlagOperand, size: u8) -> bool {
+        debug_assert!(pinned_host(reg).is_none());
+        let slot = register_slot(reg, false);
+        if op == XOR && operand == FlagOperand::Guest(reg) && size >= 4 {
+            self.before_write(reg);
+            self.a.st_imm(slot, 0);
+            return true;
+        }
+        if size != 8 {
+            return false;
+        }
+        match operand {
+            FlagOperand::Imm(value) => {
+                let value = Asm::immediate_for(value, size).expect("checked by the caller");
+                self.before_write(reg);
+                self.a.alu_mi(op, slot, value);
+            }
+            FlagOperand::Guest(other) => {
+                self.before_write(reg);
+                let register = self.guest_register(other, ACC);
+                self.a.alu_mr(op, slot, register);
+            }
+            FlagOperand::Scratch(register) => {
+                self.before_write(reg);
+                self.a.alu_mr(op, slot, register);
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// How a flag record names a result that is in `ACC` and in memory or a high byte: through
@@ -4824,7 +4978,7 @@ impl<'a> Gen<'a> {
         };
         let memory = matches!(dst, Dst::Mem);
         let dead = flags_dead_after(self.insns, insn_index as usize);
-        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        let replaced = !dead && self.record_replaced_later(insn_index as usize);
         // The carry of the record before, where that is a constant or already in the frame.
         let mut known_carry = match (self.pending_flags, self.stored_flags) {
             (Some(pending), _) => match pending.lazy_op {
@@ -4861,23 +5015,31 @@ impl<'a> Gen<'a> {
             self.pending_flags = None;
             host = self.gpr_target(reg);
         }
-        if host.is_none() {
+        let slot = register
+            .filter(|_| host.is_none() && size == 8)
+            .map(|reg| register_slot(reg, false));
+        if host.is_none() && slot.is_none() {
             self.load_dst(insn, dst, ACC, size, next, insn_index, rip);
         }
         if let Some(carry) = carry {
             self.finish_carry_in(carry);
         }
         self.pending_flags = None;
-        self.in_place(|generator| step(generator, host.unwrap_or(ACC)));
-        if host.is_none() {
-            self.store_dst(dst, size);
+        if let Some(slot) = slot {
+            self.before_write(register.unwrap());
+            self.a.inc_dec_m(slot, decrement);
+        } else {
+            self.in_place(|generator| step(generator, host.unwrap_or(ACC)));
+            if host.is_none() {
+                self.store_dst(dst, size);
+            }
         }
         let source = known_carry.unwrap_or(FlagOperand::Carry);
         if !dead && known_carry.is_none() {
             self.a.setcc_m(B, mem(RSP, FLAG_CARRY_SLOT));
         }
         let result = match register {
-            Some(reg) if host.is_some() || replaced => FlagOperand::Guest(reg),
+            Some(reg) if host.is_some() || slot.is_some() || replaced => FlagOperand::Guest(reg),
             Some(_) => FlagOperand::Scratch(ACC),
             None => self.result_of_no_register(replaced),
         };
@@ -4935,7 +5097,7 @@ impl<'a> Gen<'a> {
     /// is the original value.
     fn neg(&mut self, insn: &Insn, dst: Dst, size: u8, next: u64, insn_index: u32, rip: u64) {
         let dead = flags_dead_after(self.insns, insn_index as usize);
-        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        let replaced = !dead && self.record_replaced_later(insn_index as usize);
         if let Dst::Reg(reg, false) = dst
             && let Some(host) = pinned_host(reg)
         {
@@ -4967,6 +5129,34 @@ impl<'a> Gen<'a> {
         }
         self.store_dst(dst, size);
         self.store_lazy_op(LazyFlagsOp::Sub, size, false);
+    }
+
+    /// `xchg first, second` at 32 or 64 bits.
+    fn exchange_registers(&mut self, first: u8, second: u8, size: u8) {
+        let wide = size == 8;
+        let mut hosts = [first, second].map(|reg| (reg, self.gpr_target(reg)));
+        if hosts[0].1.is_none() {
+            hosts.swap(0, 1);
+        }
+        match hosts {
+            [(_, Some(first)), (_, Some(second))] => {
+                self.a
+                    .write_pinned(|a| a.xchg_rr_sized(first, second, wide));
+            }
+            [(_, Some(host)), (other, None)] => {
+                self.a.mov_rr(ACC, host, wide);
+                self.a
+                    .write_pinned(|a| a.ld_ext(host, register_slot(other, false), size, false));
+                self.write_reg(other, false, size, ACC);
+            }
+            _ => {
+                // A 4-byte read zero-extends and a 4-byte write fills the whole slot.
+                self.read_reg(ACC, first, false, size);
+                self.read_reg(OPERAND, second, false, size);
+                self.write_reg(first, false, size, OPERAND);
+                self.write_reg(second, false, size, ACC);
+            }
+        }
     }
 
     /// `not`: no flags change, and neither do the host flags unless the operand is in memory.
@@ -5136,15 +5326,21 @@ impl<'a> Gen<'a> {
     ) {
         self.pending_flags = None;
         let host = self.gpr_target(reg);
-        if host.is_none() {
-            self.read_reg(ACC, reg, false, size);
+        let in_slot = host.is_none() && size == 8;
+        if in_slot {
+            self.before_write(reg);
+            self.a.shift_mi(host_op, register_slot(reg, false), count);
+        } else {
+            if host.is_none() {
+                self.read_reg(ACC, reg, false, size);
+            }
+            self.a
+                .write_pinned(|a| a.shift_ri_sized(host_op, host.unwrap_or(ACC), count, size));
         }
-        self.a
-            .write_pinned(|a| a.shift_ri_sized(host_op, host.unwrap_or(ACC), count, size));
         if !dead {
             self.a.setcc_m(B, mem(RSP, FLAG_CARRY_SLOT));
         }
-        if host.is_none() {
+        if host.is_none() && !in_slot {
             self.write_reg(reg, false, size, ACC);
         }
         // The host defines OF for a count of 1 only, where it is what the interpreter computes.
@@ -5153,7 +5349,7 @@ impl<'a> Gen<'a> {
         } else {
             CONDITION_FLAGS & !OF
         });
-        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        let replaced = !dead && self.record_replaced_later(insn_index as usize);
         self.record_flags(
             dead,
             replaced,
@@ -5387,9 +5583,105 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// The r/m operand of a BMI instruction where the host's own can take it: the guest register
+    /// where it is, or a memory operand in `ACC`.
+    fn bmi_operand(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) -> Source {
+        if insn.md == MODRM_MOD_REGISTER {
+            return match pinned_host(insn.rm) {
+                Some(host) => Source::Register(host),
+                None => Source::Memory(register_slot(insn.rm, false)),
+            };
+        }
+        self.bmi_source(insn, next, insn_index, rip);
+        Source::Register(ACC)
+    }
+
+    /// The host BMI instruction `op` at `size`: ModRM.reg `d`, vvvv `v`.
+    fn bmi_on_host(&mut self, op: VexOp, size: u8, d: u8, v: u8, source: Source) {
+        let op = VexOp { w: size == 8, ..op };
+        self.a.write_pinned(|a| match source {
+            Source::Register(s) => a.bmi_rr(op, d, v, s),
+            Source::Memory(m) => a.bmi_rm(op, d, v, m),
+        });
+    }
+
+    /// An instruction of BMI1 or BMI2 as itself: `destination` = `op` of the r/m operand and guest
+    /// register `other`, if it has one. With `flags`, those the host leaves right and the record
+    /// has: the result's with `carry`. False with nothing emitted where the host lacks it.
+    #[allow(clippy::too_many_arguments)]
+    fn bmi_natively(
+        &mut self,
+        insn: &Insn,
+        op: VexOp,
+        destination: u8,
+        other: Option<u8>,
+        flags: Option<BmiFlags>,
+        next: u64,
+        insn_index: u32,
+        rip: u64,
+    ) -> bool {
+        if !self.addrs.vector_features.bmi {
+            return false;
+        }
+        let source = self.bmi_operand(insn, next, insn_index, rip);
+        let other = other.map_or(0, |reg| self.guest_register(reg, OPERAND));
+        if flags.is_some() {
+            // Nothing can fault any more, and these replace the record.
+            self.pending_flags = None;
+            self.stored_flags = None;
+        }
+        let target = self.gpr_target(destination);
+        self.bmi_on_host(op, insn.opsize, target.unwrap_or(ACC), other, source);
+        if target.is_none() {
+            self.st_gpr(destination, ACC);
+        }
+        self.bmi_flags(destination, insn.opsize, flags, insn_index);
+        true
+    }
+
+    /// The flags of a BMI instruction the host just ran, whose result is in guest register `result`.
+    /// The host leaves PF and AF undefined, which the record defines.
+    fn bmi_flags(&mut self, result: u8, size: u8, flags: Option<BmiFlags>, insn_index: u32) {
+        let Some(flags) = flags else {
+            return;
+        };
+        let index = insn_index as usize;
+        let dead = flags_dead_after(self.insns, index);
+        let replaced = !dead && self.record_replaced_later(index);
+        self.host_flags_now_hold(CF | ZF | SF | OF);
+        let (lazy_op, source) = match flags {
+            BmiFlags::Logic => (LazyFlagsOp::Logic, FlagOperand::Imm(0)),
+            BmiFlags::Carry => {
+                if !dead {
+                    self.a.setcc_m(B, mem(RSP, FLAG_CARRY_SLOT));
+                }
+                (LazyFlagsOp::SzpCfOf, FlagOperand::Carry)
+            }
+        };
+        self.record_flags(
+            dead,
+            replaced,
+            PendingFlags {
+                lazy_op,
+                size,
+                result: PendingResult::Value(FlagOperand::Guest(result)),
+                source,
+            },
+        );
+    }
+
     /// shlx/shrx/sarx: ModRM.reg = r/m shifted by the count in vvvv, modulo the width, which is
     /// what the host shift by CL does. No flags.
     fn bmi_shift(&mut self, insn: &Insn, host_op: u8, next: u64, insn_index: u32, rip: u64) {
+        let host = match host_op {
+            SHL => BMI_SHLX,
+            SHR => BMI_SHRX,
+            _ => BMI_SARX,
+        };
+        let count = Some(insn.vex_v);
+        if self.bmi_natively(insn, host, insn.reg, count, None, next, insn_index, rip) {
+            return;
+        }
         // The count is read after the source, whose slow path clobbers `OPERAND`.
         let target = if insn.vex_v == insn.reg {
             None
@@ -5712,11 +6004,11 @@ impl<'a> Gen<'a> {
                         self.store_lazy_op(lazy, size, true);
                     }
                     RmwOp::BitTest(_, bit) => {
-                        let (carry, flags) = (SCRATCH_C, SCRATCH_A);
+                        let carry = SCRATCH_C;
                         self.a.bt_ri(ACC, bit, is64);
                         self.a.setcc(B, carry);
                         self.a.ext_rr(carry, carry, 1, false);
-                        self.replace_carry(carry, flags);
+                        self.replace_carry(carry);
                     }
                     _ => unreachable!(),
                 }
@@ -5727,14 +6019,12 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
-    /// Replaces CF in `Cpu::eflags` (already materialized) with `carry`, 0 or 1. Uses `flags`.
-    fn replace_carry(&mut self, carry: u8, flags: u8) {
+    /// Replaces CF in `Cpu::eflags` (already materialized) with `carry`, 0 or 1.
+    fn replace_carry(&mut self, carry: u8) {
         // CF is bit 0, so the 0/1 carry ORs straight in.
         const { assert!(CF == 1) };
-        self.a.ld(flags, mem(CPU, EFLAGS));
-        self.a.alu_ri(AND, flags, !(CF as i32), true);
-        self.a.alu_rr(OR, flags, carry, true);
-        self.a.st(mem(CPU, EFLAGS), flags, 8);
+        self.a.alu_mi(AND, mem(CPU, EFLAGS), !(CF as i32));
+        self.a.alu_mr(OR, mem(CPU, EFLAGS), carry);
     }
 
     /// Branches to `slow` while an SVM guest runs (its host may intercept the instruction).
@@ -5999,76 +6289,40 @@ impl<'a> Gen<'a> {
 
     /// div and idiv r/m at 32 and 64 bits: rdx:rax (edx:eax) by r/m, quotient to rax and
     /// remainder to rdx; the guest flags stay as they are (the interpreter leaves them alone,
-    /// which the architecture allows: they are undefined). The host's own division does the
-    /// work, but it must never raise #DE in the host: a zero divisor, a quotient that does not
-    /// fit, and a 64-bit dividend that needs 128 bits (rdx not zero for div, not the sign of rax
-    /// for idiv; compiled code puts `xor edx, edx` or `cqo` first) all go to the interpreter,
-    /// which raises the guest's #DE or divides the rare wide dividend. A 32-bit division runs as
-    /// a 64-bit one of the exact edx:eax, whose quotient is then checked against 32 bits.
+    /// which the architecture allows: they are undefined). The host's own division of that width
+    /// does the work, but it must never raise #DE in the host. A div does not when its high half is
+    /// below the divisor, which is then not zero either; an idiv does not when the high half is
+    /// just the sign (compiled code puts `cdq` or `cqo` first) and the divisor is neither 0 nor
+    /// -1. The rest goes to the interpreter, which divides or raises the guest's #DE.
     fn divide(&mut self, insn: &Insn, signed: bool, next: u64, insn_index: u32, rip: u64) {
-        let is64 = insn.opsize == 8;
-        let (divisor, scratch) = (OPERAND, SCRATCH_C);
+        let size = insn.opsize;
+        let is64 = size == 8;
+        let scratch = SCRATCH_C;
         // The memory operand first: its slow path clobbers every scratch register.
-        self.bmi_source(insn, next, insn_index, rip);
-        self.a.mov_rr(divisor, ACC, true);
+        let divisor = if insn.md == MODRM_MOD_REGISTER {
+            self.guest_register(insn.rm, OPERAND)
+        } else {
+            let address = self.operand_address(insn, next);
+            self.mem_load(address, OPERAND, size, false, insn_index, rip);
+            OPERAND
+        };
         let (slow, resume) = self.exec_fallback(insn_index, rip);
         self.ld_gpr(ACC, GUEST_RAX);
         self.ld_gpr(ADDR, GUEST_RDX);
-        if !is64 {
-            // rax = the 64-bit dividend edx:eax.
-            self.a.mov_rr(scratch, ADDR, true);
-            self.a.shift_ri(SHL, scratch, 32, true);
-            self.a.mov_rr(ACC, ACC, false);
-            self.a.alu_rr(OR, ACC, scratch, true);
-            if signed {
-                self.a.ext_rr(divisor, divisor, 4, true);
-            }
-        }
-        self.a.test_rr(divisor, divisor, true);
-        self.a.jcc(E, slow);
         if signed {
-            if is64 {
-                self.a.mov_rr(scratch, ACC, true);
-                self.a.shift_ri(SAR, scratch, 63, true);
-                self.a.alu_rr(CMP, scratch, ADDR, true);
-                self.a.jcc(NE, slow);
-            }
-            // The most negative dividend by -1 is the one 64-bit quotient that overflows (a
-            // 32-bit edx:eax can be that dividend too).
-            let fits = self.a.label();
-            self.a.alu_ri(CMP, divisor, -1, true);
-            self.a.jcc(NE, fits);
-            self.a.mov_imm(scratch, i64::MIN as u64);
-            self.a.alu_rr(CMP, ACC, scratch, true);
-            self.a.jcc(E, slow);
-            self.a.bind(fits);
-            self.a.cdq(true);
-            self.a.idiv_r(divisor, true);
-            if !is64 {
-                self.a.ext_rr(scratch, ACC, 4, true);
-                self.a.alu_rr(CMP, scratch, ACC, true);
-                self.a.jcc(NE, slow);
-            }
+            self.a.mov_rr(scratch, ACC, is64);
+            self.a.shift_ri(SAR, scratch, 8 * size - 1, is64);
+            self.a.alu_rr(CMP, scratch, ADDR, is64);
+            self.a.jcc(NE, slow);
+            // divisor + 1 is 1 or 0 for 0 and -1.
+            self.a.lea(scratch, mem(divisor, 1));
+            self.a.alu_ri(CMP, scratch, 1, is64);
+            self.a.jcc(BE, slow);
+            self.a.idiv_r(divisor, is64);
         } else {
-            if is64 {
-                self.a.test_rr(ADDR, ADDR, true);
-                self.a.jcc(NE, slow);
-            } else {
-                self.a.mov_imm(ADDR, 0);
-            }
-            self.a.div_r(divisor, true);
-            if !is64 {
-                self.a.mov_rr(scratch, ACC, true);
-                self.a.shift_ri(SHR, scratch, 32, true);
-                self.a.test_rr(scratch, scratch, true);
-                self.a.jcc(NE, slow);
-            }
-        }
-        if !is64 {
-            // Both fit 32 bits (the remainder is smaller than the divisor), so this only clears
-            // the upper halves, as a 32-bit register write does.
-            self.a.mov_rr(ACC, ACC, false);
-            self.a.mov_rr(ADDR, ADDR, false);
+            self.a.alu_rr(CMP, ADDR, divisor, is64);
+            self.a.jcc(AE, slow);
+            self.a.div_r(divisor, is64);
         }
         self.st_gpr(GUEST_RAX, ACC);
         self.st_gpr(GUEST_RDX, ADDR);
@@ -6163,7 +6417,12 @@ impl<'a> Gen<'a> {
         let size = insn.opsize;
         let is64 = size == 8;
         let bits = 8 * size as u32;
-        let (carry, flags) = (SCRATCH_C, VALUE);
+        let carry = SCRATCH_C;
+        if operation == BIT_TEST
+            && self.bit_test_after_logic(insn, immediate_offset, insn_index as usize)
+        {
+            return;
+        }
         self.materialize_flags();
         let memory = insn.md != MODRM_MOD_REGISTER;
         if memory {
@@ -6216,8 +6475,73 @@ impl<'a> Gen<'a> {
             };
             self.store_dst(destination, size);
         }
-        self.replace_carry(OPERAND, flags);
+        self.replace_carry(OPERAND);
         self.live = false;
+        if self
+            .insns
+            .get(insn_index as usize + 1)
+            .and_then(condition_code)
+            .is_some_and(|cc| condition_reads(cc) == CF)
+        {
+            self.a.bt_ri(OPERAND, 0, false);
+            self.host_flags_now_hold(CF);
+        }
+    }
+
+    /// bt of a register of 32 or 64 bits where the record before is a logic operation's: that
+    /// has CF = OF = AF = 0, so with the new CF it is a `SzpCfOf` record of the same result. False
+    /// with nothing emitted elsewhere, where the flags bt keeps have to be worked out.
+    fn bit_test_after_logic(&mut self, insn: &Insn, offset: Option<u8>, index: usize) -> bool {
+        const _: () = assert!(SZP_CF_OF_SRC_CF_BIT == 0);
+        let size = insn.opsize;
+        if insn.md != MODRM_MOD_REGISTER || size < 4 {
+            return false;
+        }
+        let pending = match (self.pending_flags, self.stored_flags) {
+            (Some(pending), _) if pending.lazy_op == LazyFlagsOp::Logic => Some(pending),
+            (None, Some((LazyFlagsOp::Logic, _))) => None,
+            _ => return false,
+        };
+        if pending.is_some_and(|pending| matches!(pending.result, PendingResult::Sub(..))) {
+            return false;
+        }
+        let tested = self.guest_register(insn.rm, ACC);
+        match offset {
+            Some(offset) => self.a.bt_ri(tested, offset, size == 8),
+            None => {
+                let offset = self.guest_register(insn.reg, OPERAND);
+                self.a.bit_op_rr(BIT_TEST, tested, offset, size == 8);
+            }
+        }
+        self.host_flags_now_hold(CF);
+        let outer = self.a.enter_role(Role::FlagRecord);
+        match (pending, self.stored_flags) {
+            (Some(pending), _) => {
+                self.a.setcc_m(B, mem(RSP, FLAG_CARRY_SLOT));
+                let replaced = self.record_replaced_later(index);
+                self.record_flags(
+                    false,
+                    replaced,
+                    PendingFlags {
+                        lazy_op: LazyFlagsOp::SzpCfOf,
+                        source: FlagOperand::Carry,
+                        ..pending
+                    },
+                );
+            }
+            (None, Some((_, size))) => {
+                // The result is in `Cpu` already.
+                self.a.setcc(B, ACC);
+                self.a.ext_rr(ACC, ACC, 1, false);
+                self.a.st(mem(CPU, LAZY_SRC), ACC, 8);
+                self.a
+                    .st_imm_sized(mem(CPU, LAZY_OP), LazyFlagsOp::SzpCfOf as i32, 1);
+                self.stored_flags = Some((LazyFlagsOp::SzpCfOf, size));
+            }
+            _ => unreachable!("checked above"),
+        }
+        self.a.leave_role(outer);
+        true
     }
 
     /// mulx: vvvv and ModRM.reg get the low and high halves of rdx times r/m, unsigned, guest
@@ -6225,6 +6549,23 @@ impl<'a> Gen<'a> {
     /// `mul`, by rdx in its own register, leaves the halves in rax and rdx (`ADDR`, free once the operand is loaded). The high
     /// half is stored last, so it wins when both name the same register, as on hardware.
     fn mulx(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
+        if self.addrs.vector_features.bmi {
+            // The host's has rdx (`ADDR`) as its implicit operand too, and may write it: the
+            // operand is loaded.
+            let source = self.bmi_operand(insn, next, insn_index, rip);
+            self.ld_gpr(ADDR, GUEST_RDX);
+            let low = self.gpr_target(insn.vex_v);
+            let high = self.gpr_target(insn.reg);
+            let (low_result, high_result) = (low.unwrap_or(OPERAND), high.unwrap_or(ADDR));
+            self.bmi_on_host(BMI_MULX, insn.opsize, high_result, low_result, source);
+            if low.is_none() {
+                self.st_gpr(insn.vex_v, OPERAND);
+            }
+            if high.is_none() {
+                self.st_gpr(insn.reg, ADDR);
+            }
+            return;
+        }
         self.bmi_source(insn, next, insn_index, rip);
         let multiplier = self.guest_register(GUEST_RDX, OPERAND);
         self.a.mul_r(multiplier, insn.opsize == 8);
@@ -6361,6 +6702,12 @@ impl<'a> Gen<'a> {
     /// above the width leaves it whole and sets CF. SF/ZF/PF follow the result, OF and AF clear:
     /// `LazyFlagsOp::SzpCfOf` with CF in the packed word.
     fn bzhi(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
+        let (index, carry) = (Some(insn.vex_v), Some(BmiFlags::Carry));
+        if self.bmi_natively(
+            insn, BMI_BZHI, insn.reg, index, carry, next, insn_index, rip,
+        ) {
+            return;
+        }
         let is64 = insn.opsize == 8;
         let (mask, all_ones) = (SCRATCH_C, VALUE);
         self.bmi_source(insn, next, insn_index, rip);
@@ -6378,15 +6725,26 @@ impl<'a> Gen<'a> {
         self.a.setcc(AE, OPERAND);
         self.a.ext_rr(OPERAND, OPERAND, 1, false);
         self.a.alu_rr(AND, ACC, mask, is64);
+        self.pending_flags = None;
         self.st_gpr(insn.reg, ACC);
         self.store_lazy(LazyFlagsOp::SzpCfOf, insn.opsize);
         self.live = false;
     }
 
     /// rorx: ModRM.reg = r/m rotated right by imm8 modulo the width, no guest flags. The host
-    /// `ror` stands in for the host's own rorx (BMI2, which this backend does not assume); a
-    /// 32-bit one zero-extends as x86 does.
+    /// `ror` stands in where it has no rorx; a 32-bit one zero-extends as x86 does.
     fn rorx(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
+        if self.addrs.vector_features.bmi {
+            let source = self.bmi_operand(insn, next, insn_index, rip);
+            let target = self.gpr_target(insn.reg);
+            let count = insn.imm as u8 & (8 * insn.opsize - 1);
+            self.bmi_on_host(BMI_RORX, insn.opsize, target.unwrap_or(ACC), 0, source);
+            self.a.code.push(count);
+            if target.is_none() {
+                self.st_gpr(insn.reg, ACC);
+            }
+            return;
+        }
         let target = self.gpr_target(insn.reg);
         let result = target.unwrap_or(ACC);
         self.bmi_source_to(result, insn, next, insn_index, rip);
@@ -6402,10 +6760,16 @@ impl<'a> Gen<'a> {
 
     /// andn: ModRM.reg = r/m & !vvvv, flags from the result with CF and OF clear.
     fn andn(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
+        let (inverted, logic) = (Some(insn.vex_v), Some(BmiFlags::Logic));
+        if self.bmi_natively(
+            insn, BMI_ANDN, insn.reg, inverted, logic, next, insn_index, rip,
+        ) {
+            return;
+        }
         let is64 = insn.opsize == 8;
         self.bmi_source_to(OPERAND, insn, next, insn_index, rip);
         let dead = flags_dead_after(self.insns, insn_index as usize);
-        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        let replaced = !dead && self.record_replaced_later(insn_index as usize);
         self.ld_gpr(ACC, insn.vex_v);
         self.a.not_r(ACC, 8);
         self.a.alu_rr(AND, ACC, OPERAND, is64);
@@ -6433,6 +6797,20 @@ impl<'a> Gen<'a> {
     /// the mask up to and including it, or just it. Flags from the result; CF is set when the
     /// source is zero (blsr, blsmsk) or not zero (blsi).
     fn lowest_set_bit(&mut self, insn: &Insn, group: u8, next: u64, insn_index: u32, rip: u64) {
+        if self.addrs.vector_features.bmi {
+            // ModRM.reg is the group and vvvv the destination.
+            let source = self.bmi_operand(insn, next, insn_index, rip);
+            self.pending_flags = None;
+            self.stored_flags = None;
+            let target = self.gpr_target(insn.vex_v);
+            let result = target.unwrap_or(ACC);
+            self.bmi_on_host(BMI_GROUP17, insn.opsize, group, result, source);
+            if target.is_none() {
+                self.st_gpr(insn.vex_v, ACC);
+            }
+            self.bmi_flags(insn.vex_v, insn.opsize, Some(BmiFlags::Carry), insn_index);
+            return;
+        }
         let is64 = insn.opsize == 8;
         let scratch = SCRATCH_C;
         self.bmi_source(insn, next, insn_index, rip);
@@ -6452,6 +6830,7 @@ impl<'a> Gen<'a> {
             scratch,
             is64,
         );
+        self.pending_flags = None;
         self.st_gpr(insn.vex_v, ACC);
         self.store_lazy(LazyFlagsOp::SzpCfOf, insn.opsize);
         self.live = false;
@@ -6464,7 +6843,12 @@ impl<'a> Gen<'a> {
         let is64 = insn.opsize == 8;
         let bits = 8 * insn.opsize as u64;
         let (index, other) = (SCRATCH_C, VALUE);
+        if self.bit_scan_in_place(insn, scan, next, insn_index, rip) {
+            return;
+        }
         self.bmi_source(insn, next, insn_index, rip);
+        // Every path below replaces the record, and can no longer fault.
+        self.pending_flags = None;
         match scan {
             BitScan::Tzcnt => {
                 self.a.bsf_rr(index, ACC, is64);
@@ -6509,6 +6893,84 @@ impl<'a> Gen<'a> {
         self.live = false;
     }
 
+    /// `bit_scan` on the host's tzcnt or lzcnt, and its bsf or bsr into the guest register itself.
+    /// False with nothing emitted for the forms that have none, or flags the record cannot name.
+    fn bit_scan_in_place(
+        &mut self,
+        insn: &Insn,
+        scan: BitScan,
+        next: u64,
+        insn_index: u32,
+        rip: u64,
+    ) -> bool {
+        let is64 = insn.opsize == 8;
+        let index = insn_index as usize;
+        let dead = flags_dead_after(self.insns, index);
+        let features = self.addrs.vector_features;
+        let native = match scan {
+            BitScan::Tzcnt => features.bmi,
+            BitScan::Lzcnt => features.lzcnt,
+            BitScan::Bsf | BitScan::Bsr => pinned_host(insn.reg).is_some(),
+        };
+        // The flags of bsf and bsr are the source's.
+        let source_named = insn.md == MODRM_MOD_REGISTER && insn.rm != insn.reg;
+        let counts = matches!(scan, BitScan::Tzcnt | BitScan::Lzcnt);
+        if !native || !counts && !dead && !source_named {
+            return false;
+        }
+        let source = if insn.md == MODRM_MOD_REGISTER {
+            self.guest_register(insn.rm, ACC)
+        } else {
+            self.bmi_source(insn, next, insn_index, rip);
+            ACC
+        };
+        self.pending_flags = None;
+        self.stored_flags = None;
+        let replaced = !dead && self.record_replaced_later(index);
+        let target = self.gpr_target(insn.reg);
+        let (result, flag_source, held) = if counts {
+            let result = target.unwrap_or(ACC);
+            self.a.write_pinned(|a| match scan {
+                BitScan::Tzcnt => a.tzcnt_rr(result, source, is64),
+                _ => a.lzcnt_rr(result, source, is64),
+            });
+            if target.is_none() {
+                self.st_gpr(insn.reg, ACC);
+            }
+            if !dead {
+                self.a.setcc_m(B, mem(RSP, FLAG_CARRY_SLOT));
+            }
+            (insn.reg, FlagOperand::Carry, CF | ZF)
+        } else {
+            // A zero source leaves all of the destination as it was, which hosts do for certain
+            // at 64 bits only.
+            let target = target.expect("checked above");
+            let scanned = if is64 { target } else { SCRATCH_C };
+            self.a.write_pinned(|a| {
+                match scan {
+                    BitScan::Bsf => a.bsf_rr(scanned, source, is64),
+                    _ => a.bsr_rr(scanned, source, is64),
+                }
+                if !is64 {
+                    a.cmov_rr(NE, target, scanned, true);
+                }
+            });
+            (insn.rm, FlagOperand::Imm(0), ZF)
+        };
+        self.host_flags_now_hold(held);
+        self.record_flags(
+            dead,
+            replaced,
+            PendingFlags {
+                lazy_op: LazyFlagsOp::SzpCfOf,
+                size: insn.opsize,
+                result: PendingResult::Value(FlagOperand::Guest(result)),
+                source: flag_source,
+            },
+        );
+        true
+    }
+
     /// crc32 on the host's own instruction: the source (a byte for f0, else the operand size)
     /// into `OPERAND`, the guest's CRC into `ACC`. The host `crc32` leaves the flags alone, so
     /// `live` stays as it is.
@@ -6530,16 +6992,38 @@ impl<'a> Gen<'a> {
         self.st_gpr(insn.reg, ACC);
     }
 
-    /// popcnt of a 32- or 64-bit operand on the host's POPCNT. As on aarch64 the flags (all clear
-    /// but ZF, for a zero source) go straight into `Cpu::eflags`: no lazy record has them.
+    /// popcnt on the host's POPCNT. As on aarch64 the flags (all clear but ZF, for a zero
+    /// source) go straight into `Cpu::eflags`: no lazy record has them.
     fn popcnt(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
-        let (count, flags) = (SCRATCH_C, SCRATCH_A);
-        self.bmi_source(insn, next, insn_index, rip);
+        let (count, zero, flags) = (ACC, OPERAND, SCRATCH_A);
+        let narrow = insn.opsize < 4;
+        let source = if insn.md == MODRM_MOD_REGISTER && !narrow {
+            self.guest_register(insn.rm, ACC)
+        } else {
+            self.bmi_source(insn, next, insn_index, rip);
+            ACC
+        };
+        // Nothing reads the flags before this any more, on this path.
+        self.pending_flags = None;
+        self.stored_flags = None;
+        let target = if narrow {
+            None
+        } else {
+            self.gpr_target(insn.reg)
+        };
         // A 16-bit source arrives zero-extended, so the 32-bit count is the 16-bit one.
-        self.a.popcnt_rr(count, ACC, insn.opsize == 8);
-        self.a.setcc(E, ACC);
-        self.write_reg(insn.reg, false, insn.opsize, count);
-        self.only_zero_flag(ACC, flags);
+        self.a.write_pinned(|a| {
+            a.popcnt_rr(target.unwrap_or(count), source, insn.opsize == 8);
+        });
+        // The host's flags are the guest's.
+        self.host_flags_now_hold(CONDITION_FLAGS);
+        if target.is_none() {
+            self.write_reg(insn.reg, false, insn.opsize, count);
+        }
+        if !flags_dead_after(self.insns, insn_index as usize) {
+            self.a.setcc(E, zero);
+            self.only_zero_flag(zero, flags);
+        }
     }
 
     /// The flags of popcnt and bextr, with the host ZF of the result already in the low byte
@@ -6563,6 +7047,17 @@ impl<'a> Gen<'a> {
     /// everything. Host shifts by CL (`OPERAND` is rcx) rather than the host's own bextr, which
     /// not every x86-64 host has. Only ZF can be set.
     fn bextr(&mut self, insn: &Insn, next: u64, insn_index: u32, rip: u64) {
+        let control = Some(insn.vex_v);
+        if flags_dead_after(self.insns, insn_index as usize)
+            && self.bmi_natively(
+                insn, BMI_BEXTR, insn.reg, control, None, next, insn_index, rip,
+            )
+        {
+            self.live = false;
+            self.pending_flags = None;
+            self.stored_flags = None;
+            return;
+        }
         let (control, mask) = (SCRATCH_C, SCRATCH_A);
         let (cleared, masked) = (self.a.label(), self.a.label());
         self.bmi_source(insn, next, insn_index, rip);
@@ -6587,10 +7082,15 @@ impl<'a> Gen<'a> {
         self.a.bind(cleared);
         self.a.alu_rr(XOR, ACC, ACC, false);
         self.a.bind(masked);
+        self.pending_flags = None;
+        self.stored_flags = None;
         self.st_gpr(insn.reg, ACC);
-        self.a.test_rr(ACC, ACC, true);
-        self.a.setcc(E, ACC);
-        self.only_zero_flag(ACC, mask);
+        self.live = false;
+        if !flags_dead_after(self.insns, insn_index as usize) {
+            self.a.test_rr(ACC, ACC, true);
+            self.a.setcc(E, ACC);
+            self.only_zero_flag(ACC, mask);
+        }
     }
 
     /// `shld`/`shrd r/m, r, imm8` at 32 and 64 bits with a count of 1 to the width minus 1, or by
@@ -6662,7 +7162,7 @@ impl<'a> Gen<'a> {
         let is64 = insn.opsize == 8;
         self.bmi_source(insn, next, insn_index, rip);
         let dead = flags_dead_after(self.insns, insn_index as usize);
-        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        let replaced = !dead && self.record_replaced_later(insn_index as usize);
         // The product does not care which factor is in host rax.
         let factor = self.guest_register(GUEST_RAX, OPERAND);
         if signed {
@@ -6706,7 +7206,7 @@ impl<'a> Gen<'a> {
             }
         };
         let dead = flags_dead_after(self.insns, insn_index as usize);
-        let replaced = !dead && record_replaced_later(self.insns, insn_index as usize);
+        let replaced = !dead && self.record_replaced_later(insn_index as usize);
         self.pending_flags = None;
         let target = self.gpr_target(insn.reg);
         let product = target.unwrap_or(ACC);
@@ -7120,6 +7620,15 @@ impl<'a> Gen<'a> {
         self.translations = state.translations;
     }
 
+    /// `record_replaced_later` in this block.
+    fn record_replaced_later(&self, index: usize) -> bool {
+        record_replaced_later(self.insns, index, |branch| {
+            let next = blocks::next_rip(self.insns, &self.rips, branch);
+            self.addrs.chain != 0
+                && next.wrapping_add(self.insns[branch].imm as u64) == self.entry_rip
+        })
+    }
+
     /// Lower instruction `index` inline if it is a supported form. Returns false with nothing
     /// emitted otherwise (callers fall back to `helper_exec`), so every `return false` below must come
     /// before the first emit for that arm. Which forms are lowered mirrors `emit.rs`, which the
@@ -7339,11 +7848,7 @@ impl<'a> Gen<'a> {
                 } else {
                     (GUEST_RAX, opcode_register(&insn))
                 };
-                // A 4-byte read zero-extends and a 4-byte write fills the whole slot.
-                self.read_reg(ACC, first, false, osz);
-                self.read_reg(OPERAND, second, false, osz);
-                self.write_reg(first, false, osz, OPERAND);
-                self.write_reg(second, false, osz, ACC);
+                self.exchange_registers(first, second, osz);
             }
             // group 3 /4 mul and /5 imul r/m, one operand, at 32 and 64 bits
             0xf7 if wide && plain && matches!(insn.reg & 7, 4 | 5) => {
@@ -7731,17 +8236,17 @@ impl<'a> Gen<'a> {
                 }
             }
             // bsf/bsr (no prefix) and tzcnt/lzcnt (F3) at 32 and 64 bits
-            0x1bc | 0x1bd if wide && plain && matches!(insn.rep, 0 | 1) => {
+            BIT_SCAN_FORWARD | BIT_SCAN_REVERSE if wide && plain && matches!(insn.rep, 0 | 1) => {
                 let scan = match (insn.op, insn.rep) {
-                    (0x1bc, 0) => BitScan::Bsf,
-                    (0x1bd, 0) => BitScan::Bsr,
-                    (0x1bc, _) => BitScan::Tzcnt,
+                    (BIT_SCAN_FORWARD, 0) => BitScan::Bsf,
+                    (BIT_SCAN_REVERSE, 0) => BitScan::Bsr,
+                    (BIT_SCAN_FORWARD, _) => BitScan::Tzcnt,
                     _ => BitScan::Lzcnt,
                 };
                 self.bit_scan(&insn, scan, next, insn_index, rip);
             }
             // popcnt r, r/m at 32 and 64 bits (F3), on the host's own where it has one
-            0x1b8 if (wide || word) && insn.rep == PREFIX_F3 && host_has_popcnt() => {
+            POPCNT if (wide || word) && insn.rep == PREFIX_F3 && host_has_popcnt() => {
                 self.popcnt(&insn, next, insn_index, rip);
             }
             // BMI1/BMI2 (VEX.LZ, map 0f38): shlx/shrx/sarx f7 with 66/F2/F3, bzhi f5, andn f2,
@@ -8158,15 +8663,20 @@ impl<'a> Gen<'a> {
         if !self.sse_gated {
             self.sse_gated = true;
             self.mmx_gated = true;
-            self.a.ld(SCRATCH_A, mem(CPU, CR0));
-            self.a
-                .alu_ri(AND, SCRATCH_A, (CR0_EM | CR0_TS) as i32, true);
+            self.test_control_bits(CR0, CR0_EM | CR0_TS);
             self.a.jcc(NE, slow);
-            self.a.ld(SCRATCH_A, mem(CPU, CR4));
-            self.a.alu_ri(AND, SCRATCH_A, CR4_OSFXSR as i32, true);
+            self.test_control_bits(CR4, CR4_OSFXSR);
             self.a.jcc(E, slow);
         }
         (slow, resume)
+    }
+
+    /// Host ZF = none of `bits`, which are in one byte, is set in the control register at `Cpu`
+    /// offset `register`.
+    fn test_control_bits(&mut self, register: i32, bits: u64) {
+        let byte = bits.trailing_zeros() / u8::BITS;
+        let bits = u8::try_from(bits >> (byte * u8::BITS)).expect("bits of one byte");
+        self.a.test_m8_imm(mem(CPU, register + byte as i32), bits);
     }
 
     /// Starts an inline AVX or AVX-512 instruction: registers its out-of-line interpreter fallback
@@ -8186,9 +8696,7 @@ impl<'a> Gen<'a> {
         if gate == VectorGate::Mmx {
             if !self.mmx_gated {
                 self.mmx_gated = true;
-                self.a.ld(SCRATCH_A, mem(CPU, CR0));
-                self.a
-                    .alu_ri(AND, SCRATCH_A, (CR0_EM | CR0_TS) as i32, true);
+                self.test_control_bits(CR0, CR0_EM | CR0_TS);
                 self.a.jcc(NE, slow);
             }
             return (slow, resume);
@@ -8202,15 +8710,13 @@ impl<'a> Gen<'a> {
         if !gated {
             self.vex_gated = true;
             self.evex_gated |= gate == VectorGate::Avx512;
-            self.a.ld(SCRATCH_A, mem(CPU, CR4));
-            self.a.alu_ri(AND, SCRATCH_A, CR4_OSXSAVE as i32, true);
+            self.test_control_bits(CR4, CR4_OSXSAVE);
             self.a.jcc(E, slow);
             self.a.ld(SCRATCH_A, mem(CPU, XCR0));
             self.a.alu_ri(AND, SCRATCH_A, state as i32, true);
             self.a.alu_ri(CMP, SCRATCH_A, state as i32, true);
             self.a.jcc(NE, slow);
-            self.a.ld(SCRATCH_A, mem(CPU, CR0));
-            self.a.alu_ri(AND, SCRATCH_A, CR0_TS as i32, true);
+            self.test_control_bits(CR0, CR0_TS);
             self.a.jcc(NE, slow);
         }
         (slow, resume)
@@ -8599,6 +9105,8 @@ impl<'a> Gen<'a> {
                 let flags_refused = self.a.label();
                 let converted = self.a.label();
                 const RESULT: u8 = SCRATCH_C;
+                // Both paths below write it, the first from `RECORD_SCRATCH`.
+                self.before_write(insn.reg & GENERAL_REGISTER_MASK);
                 self.a.ld_ext(SCRATCH_A, mem(CPU, MXCSR), 4, false);
                 self.a.test_ri(SCRATCH_A, MXCSR_HOST_CONTROL as i32, false);
                 self.a.jcc(NE, checked);
@@ -10087,6 +10595,7 @@ impl<'a> Gen<'a> {
             let source_lane = (insn.md == MODRM_MOD_REGISTER).then_some(xmm(insn.rm));
             self.sha256_without_host_support(form.op, xmm(insn.reg), source, source_lane);
         } else {
+            self.flush_flags();
             self.forget_vector_registers();
             let source_high = source.plus(half);
             // Loaded into registers that are not the first two arguments on either ABI, then
@@ -11313,6 +11822,62 @@ mod tests {
             emit(&mut expected, rax, rcx);
             assert_eq!(lowered(bytes, &REPLACES_FLAGS), expected.code, "{name}");
         }
+    }
+
+    /// So are the BMI instructions and bit counts where the host has them.
+    #[test]
+    fn bmi_on_pinned_registers_compiles_to_itself() {
+        let addrs = host_with(|features| {
+            features.bmi = true;
+            features.lzcnt = true;
+        });
+        const REPLACES_FLAGS: [u8; 2] = [0x31, 0xc8]; // xor eax, ecx
+        let (rax, rcx, rdx) = (
+            pinned_host(0).unwrap(),
+            pinned_host(1).unwrap(),
+            pinned_host(2).unwrap(),
+        );
+        let bmi = |op: VexOp, d: u8, v: u8, s: u8| {
+            let mut asm = Asm::new(0);
+            asm.bmi_rr(VexOp { w: true, ..op }, d, v, s);
+            asm.code
+        };
+        #[rustfmt::skip]
+        let forms: [(&str, &[u8], Vec<u8>); 8] = [
+            ("andn rax, rcx, rdx", &[0xc4, 0xe2, 0xf0, 0xf2, 0xc2], bmi(BMI_ANDN, rax, rcx, rdx)),
+            ("bzhi rax, rdx, rcx", &[0xc4, 0xe2, 0xf0, 0xf5, 0xc2], bmi(BMI_BZHI, rax, rcx, rdx)),
+            ("bextr rax, rdx, rcx", &[0xc4, 0xe2, 0xf0, 0xf7, 0xc2], bmi(BMI_BEXTR, rax, rcx, rdx)),
+            ("shlx rax, rdx, rcx", &[0xc4, 0xe2, 0xf1, 0xf7, 0xc2], bmi(BMI_SHLX, rax, rcx, rdx)),
+            ("sarx rax, rdx, rcx", &[0xc4, 0xe2, 0xf2, 0xf7, 0xc2], bmi(BMI_SARX, rax, rcx, rdx)),
+            ("blsr rax, rcx", &[0xc4, 0xe2, 0xf8, 0xf3, 0xc9], bmi(BMI_GROUP17, 1, rax, rcx)),
+            ("tzcnt rax, rcx", &[0xf3, 0x48, 0x0f, 0xbc, 0xc1], {
+                let mut asm = Asm::new(0);
+                asm.tzcnt_rr(rax, rcx, true);
+                asm.code
+            }),
+            ("lzcnt rax, rcx", &[0xf3, 0x48, 0x0f, 0xbd, 0xc1], {
+                let mut asm = Asm::new(0);
+                asm.lzcnt_rr(rax, rcx, true);
+                asm.code
+            }),
+        ];
+        for (name, bytes, expected) in forms {
+            let code = compiled_before(&addrs, bytes, &REPLACES_FLAGS);
+            assert!(contains(&code, &expected), "{name}: {code:02x?}");
+            // Neither its own flags are kept nor those before it worked out.
+            let mut record = Asm::new(0);
+            record.setcc_m(B, mem(RSP, FLAG_CARRY_SLOT));
+            assert!(!contains(&code, &record.code), "{name}: {code:02x?}");
+        }
+    }
+
+    fn compiled_before(addrs: &Addrs, bytes: &[u8], next: &[u8]) -> Vec<u8> {
+        let insns = [bytes, next].map(|bytes| crate::cpu::decode::decode(bytes).unwrap());
+        let mut generator = Gen::new(0, addrs, &insns);
+        let first = insns[0].len as u64;
+        generator.compile(&[0, first], first + insns[1].len as u64);
+        generator.a.finish();
+        generator.a.code
     }
 
     fn compiled(addrs: &Addrs, bytes: &[u8]) -> Vec<u8> {
