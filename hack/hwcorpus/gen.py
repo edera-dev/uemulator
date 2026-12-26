@@ -23,6 +23,7 @@ import categories_misc
 import categories_user
 import opcode_map
 import programs
+import smc_categories
 import sweep
 
 CATEGORIES = {}
@@ -36,6 +37,7 @@ for module in (
 # Categories with a test per instruction form rather than per case.
 GROUPED = {
     **categories_user.CATEGORIES,
+    **smc_categories.CATEGORIES,
     **sweep.CATEGORIES,
 }
 CATEGORIES.update(GROUPED)
