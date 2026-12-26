@@ -102,7 +102,7 @@ Left out: code whose result rests on an undefined flag (one patch of `hidden_pat
 
 ### Undefined, vendor-specific and host-only behaviour
 
-All of it comes from one Intel processor (`hack/hwcorpus/provenance.json`, written by `provenance.py`: family, model, stepping, microcode as the hypervisor shows it, and the CPUID leaves a result can depend on; `--check` says whether the host is the same one). Nothing here was measured on an AMD processor. What the manuals say is written down from memory, in `undefined_table.py`, which marks the rows it is not sure of.
+All of this part comes from one Intel processor, family 6 model 207 ("Which processor" below). Nothing here was measured on an AMD processor. What the manuals say is written down from memory, in `undefined_table.py`, which marks the rows it is not sure of.
 
 **Undefined flags and results.** `hack/hwcorpus/undefined.json` has a row per mnemonic, operand size and condition on the count: what the SDM and the APM leave defined, unchanged or undefined, and for each undefined flag, C code or result the rule this processor follows, as a formula over the instruction's inputs. A rule is written only if it held for every sample, on operands with extra weight on the edges; every undefined item found had one, so none depends on anything but the instruction's own inputs and the old flags.
 
@@ -223,6 +223,14 @@ Flags that no case compares, for at least one covered form of each mnemonic:
 | OF | 32-bit | 26 | aaa aad aam aas bsf bsr bt btc btr bts daa das div idiv lzcnt rcl rcr rol ror sal6 sar shl shld shr shrd tzcnt |
 
 Most are undefined by the manuals. CF and OF of the shifts and rotates (and of `shld` and `shrd`) are not: they are the sweeps' masks, and `shifts` compares them for the forms it has.
+
+## Which processor
+
+`hack/hwcorpus/provenance.json`, written by `provenance.py`, describes each recording host (family, model, stepping, microcode as the hypervisor shows it, and the CPUID leaves a result can depend on) and says which one recorded each data file. A cloud machine can resume on other hardware between two commands, as this one did, so `write_corpus` notes the host for each file and refuses to overwrite another host's recording: an instruction this host lacks would be recorded as #UD.
+
+The second host calls itself family 6 model 85 (Cascade Lake), but executes SHA, GFNI, VBMI and others that its CPUID does not show, so the hypervisor describes it as less than it is. Probe for a feature; do not trust CPUID.
+
+`python3 hack/hwcorpus/crosshost.py` replays the recorded cases on the host it runs on. On the second host 47,148 of 47,234 cases gave the same record to the last bit, the flags the manuals leave undefined included. The other 86 use AVX-VNNI, BF16, movdiri or movdir64b, which it lacks. So nothing recorded so far is known to depend on which of these two Intel processors ran it; AMD remains unmeasured.
 
 ## Not reachable
 

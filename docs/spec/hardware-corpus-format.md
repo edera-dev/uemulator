@@ -178,7 +178,7 @@ The high half has the x87 status word bits to *ignore*, shifted left by 16: the 
 ### What to be careful with
 
 - In 32-bit code r8 to r15 and the upper halves of the other registers are not architectural. The files have what the processor kept there: zero above a 32-bit result, and otherwise the starting value.
-- The file does not name the processor it was recorded on. The committed files are from an Intel Xeon, family 6 model 207. Where Intel and AMD are known to differ the case was left out or the flag masked.
+- The file does not name the processor it was recorded on; `hack/hwcorpus/provenance.json` does, for each file. All are Intel Xeons. Where Intel and AMD are known to differ the case was left out or the flag masked.
 - The recorder drops what is not a function of the starting state (the time stamp counter, `cpuid`) and what the vendors approximate differently.
 
 ## Opcode maps (`opcodes_<space>.bin`)

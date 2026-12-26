@@ -584,7 +584,7 @@ def verify(options):
     """Measures with another seed; the rules must be the ones in the file."""
     with open(OUTPUT) as f:
         recorded = json.load(f)
-    if not provenance.same_processor():
+    if not provenance.same_processor(recorded["processor"]):
         print(f"recorded on another processor: {recorded['processor']}")
     fresh = record(options)
 

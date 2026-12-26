@@ -332,7 +332,7 @@ int main(int argc, char **argv) {
         else entry = first;
         if (!derived) first = entry;
         derived = 1;
-        uint64_t alias = 0;
+        volatile uint64_t alias = 0; // read after the longjmp back
         for (int i = 0; i < overrides; i++) {
             uint8_t reg;
             uint64_t value;

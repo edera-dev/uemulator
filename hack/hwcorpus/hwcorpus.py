@@ -235,6 +235,9 @@ def corpus_bytes(cases, blobs):
 
 def write_corpus(category, cases, blobs, doc, grouped=False):
     """Writes data/<category>.bin and the module of tests over it."""
+    import provenance  # which imports this module
+
+    provenance.claim([f"{category}.bin"])
     os.makedirs(os.path.join(OUT, "data"), exist_ok=True)
     with open(os.path.join(OUT, "data", f"{category}.bin"), "wb") as f:
         f.write(corpus_bytes(cases, blobs))
