@@ -1896,7 +1896,8 @@ fn check_relocations(
 }
 
 /// Test builds compile every block for the direct tier too, whatever it runs on, and prove that the
-/// guest cannot get at the library's memory with it (`emit_x64::direct_check`).
+/// guest cannot get at the library's memory with it (`emit_x64::direct_check`). But for blocks with a
+/// shadow stack, whose accesses have no direct form: `Cpu::runs_direct` keeps them out of the VM.
 #[cfg(all(test, host_mmu, target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 fn check_direct(
@@ -1909,6 +1910,9 @@ fn check_direct(
     (ordered, exclusive_loops, shadow_stack, host_float): (bool, bool, bool, bool),
     resolve: ResolveTarget,
 ) {
+    if shadow_stack {
+        return;
+    }
     let addrs = &shared.direct[segment].addrs;
     let compiled = arch::compile_block(
         code_addr,
@@ -1923,6 +1927,25 @@ fn check_direct(
         resolve,
         &mut Default::default(),
     );
+    // The tests translate the same few blocks over and over.
+    static CHECKED: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut code = compiled.code.clone();
+    for reloc in &compiled.relocs {
+        code[reloc.offset as usize..][..reloc.encoding.bytes()].fill(0);
+    }
+    let digest = {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(&code)
+    };
+    let checked = || {
+        CHECKED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    if checked().contains(&digest) {
+        return;
+    }
     let block = super::emit_x64::direct_check::Block {
         addr: code_addr,
         compiled: &compiled,
@@ -1930,6 +1953,7 @@ fn check_direct(
         addrs,
     };
     super::emit_x64::direct_check::check(&block);
+    checked().insert(digest);
 }
 
 impl Cpu {

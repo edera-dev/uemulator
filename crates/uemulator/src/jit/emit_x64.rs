@@ -3368,7 +3368,13 @@ impl<'a> Gen<'a> {
     /// Checks `address` and remembers it for the accesses after this one.
     fn prove_address(&mut self, address: GuestAddress, slow: Label) -> LinearAddress {
         let linear = self.linear_address(address);
+        // A lowering that went to `slow` before this point (the CR0 and CR4 bits of an SSE
+        // instruction, say) comes back from there without the check.
+        let passed_by_all = !self.a.is_target(slow);
         let check = self.check_address(linear.register, linear.operand(), slow);
+        if !passed_by_all {
+            return linear;
+        }
         let slot = self
             .proofs
             .iter()
